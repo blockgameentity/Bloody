@@ -1,0 +1,676 @@
+/// File identity (`FileIdInfo`), `fchmod`, stat helpers, `fstatat`, existence probes,
+/// and symlink/junction target reading for `std/sys/pal/win/fs.blood`.
+namespace std;
+
+/// FILE_ID_INFO contains a 64-bit volume serial and a 128-bit file number.
+pub fn std.sys.win_file_id_info(buf: [u8]) -> Option<std.sys.FileId> {
+    if buf.len() != WIN_FIDI_SIZE { return .None }
+    let low = std.bytes.load_u64_le(buf, WIN_FIDI_OFF_ID_LO)
+    let high = std.bytes.load_u64_le(buf, WIN_FIDI_OFF_ID_HI)
+    if low == 0 && high == 0 { return .None }
+    .Some(std.sys.FileId { dev: std.bytes.load_u64_le(buf, WIN_FIDI_OFF_VOL), low, high })
+}
+
+/// The legacy BY_HANDLE_FILE_INFORMATION index is not unique on ReFS.
+/// A failed query leaves identity unavailable, even if other metadata succeeded.
+priv fn win_query_file_id_info(h: u64) -> Option<std.sys.FileId> {
+    if std.os.target() is .Windows {
+        provide { std.mem.Arena, WinFsSys } {
+            let buf: [u8] = std.slice.new<u8>(WIN_FIDI_SIZE, 0)
+            if WinFsSys.get_file_information_by_handle_ex(h, WIN_FILE_INFO_ID,
+                std.rt.win_opt_ptr(win_fs_u8_ptr(buf)), WIN_FIDI_SIZE.to_u32()) == 0 { return .None }
+            std.sys.win_file_id_info(buf)
+        }
+    } else { .None }
+}
+
+/// Applies POSIX write-bit clearance (`mode & 0o222 == 0`) to `FILE_ATTRIBUTE_READONLY` on `raw`
+/// via `SetFileInformationByHandle(FileBasicInfo)`, clearing `FILE_ATTRIBUTE_NORMAL` when setting
+/// `READONLY` (never emitting invalid `0x81`). When `raw` was opened `O_RDONLY` without
+/// `FILE_WRITE_ATTRIBUTES` (`ERROR_ACCESS_DENIED`), reopens the handle via `ReOpenFile` with
+/// `FILE_WRITE_ATTRIBUTES` + `WIN_SHARE_ALL`, applies `FileBasicInfo`, and closes the temporary
+/// handle.
+pub fn std.rt.win_fchmod(raw: i32, mode: u32) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let pin: WinFdPin = win_fd_pin(raw)?
+        defer win_fd_unpin(move pin)
+        if !(pin.kind is std.os.WinFdKind.File) { return }
+        let info: std.sys.WinByHandleFileInfo = win_zero_bhfi()
+        let iok: i32 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_file_information_by_handle(pin.handle, mut info)
+        }
+        if iok == 0 {
+            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+        let want_ro: bool = (mode & 146u32) == 0u32
+        let cur_ro: bool = (info.attrs & WIN_ATTR_READONLY) != 0u32
+        if want_ro == cur_ro { return }
+        let next_attrs: u32 = if want_ro {
+            (info.attrs & ~WIN_ATTR_NORMAL) | WIN_ATTR_READONLY
+        } else {
+            let cleared: u32 = info.attrs & ~WIN_ATTR_READONLY
+            if cleared == 0u32 { WIN_ATTR_NORMAL } else { cleared }
+        }
+        let (sok, gle): (i32, u32) = provide { std.mem.Arena } {
+            let basic: [u8] = std.slice.new<u8>(WIN_FBI_SIZE, 0u8)
+            std.bytes.store_u32_le_slice(mut basic, WIN_FBI_OFF_ATTRS, next_attrs)
+            let ok1: i32 = provide { WinFsSys } {
+                WinFsSys.set_file_information_by_handle(pin.handle, WIN_FILE_INFO_BASIC, std.rt.win_opt_ptr(win_fs_u8_ptr(basic)), WIN_FBI_SIZE.to_u32())
+            }
+            if ok1 != 0 {
+                (1i32, 0u32)
+            } else {
+                let err1: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+                if err1 != WIN_ERR_ACCESS_DENIED {
+                    (0i32, err1)
+                } else {
+                    let rh: u64 = provide { std.rt.WinKernelSys } {
+                        std.rt.WinKernelSys.re_open_file(pin.handle, WIN_FILE_WRITE_ATTRIBUTES, std.sys.WIN_SHARE_ALL, 0u32)
+                    }
+                    if rh == 0u64 || rh == std.os.WIN_INVALID_HANDLE {
+                        let err2: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() };
+                        (0i32, err2)
+                    } else {
+                        let ok2: i32 = provide { WinFsSys } {
+                            WinFsSys.set_file_information_by_handle(rh, WIN_FILE_INFO_BASIC, std.rt.win_opt_ptr(win_fs_u8_ptr(basic)), WIN_FBI_SIZE.to_u32())
+                        }
+                        let err2: u32 = if ok2 == 0 {
+                            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+                        } else {
+                            0u32
+                        }
+                        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(rh) };
+                        (ok2, err2)
+                    }
+                }
+            }
+        }
+        if sok == 0 {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Resolves `(atime, mtime)` into `FILE_BASIC_INFO` tick values (`0` leaves the slot unchanged).
+/// Samples `GetSystemTimePreciseAsFileTime` once when either or both slots request `FileTime.Now`.
+priv fn win_file_times_ticks(atime: std.sys.FileTime, mtime: std.sys.FileTime) -> (i64, i64) {
+    if std.os.target() is .Windows {
+        let now: i64 = if (atime is std.sys.FileTime.Now) || (mtime is std.sys.FileTime.Now) {
+            let ft: std.rt.WinFileTime = std.rt.WinFileTime { lo: 0u32, hi: 0u32 }
+            provide { std.rt.WinRtSys } {
+                std.rt.WinRtSys.get_system_time_precise_as_file_time(mut ft)
+            }
+            ((ft.hi.to_u64() << 32u64) | ft.lo.to_u64()).to_i64()
+        } else {
+            0i64
+        }
+        let at: i64 = match atime {
+            std.sys.FileTime.Omit => 0i64,
+            std.sys.FileTime.Now => now,
+            std.sys.FileTime.At { value } => std.sys.win_timestamp_to_filetime_ticks(value.ns),
+        }
+        let mt: i64 = match mtime {
+            std.sys.FileTime.Omit => 0i64,
+            std.sys.FileTime.Now => now,
+            std.sys.FileTime.At { value } => std.sys.win_timestamp_to_filetime_ticks(value.ns),
+        }
+        (at, mt)
+    } else {
+        (0i64, 0i64)
+    }
+}
+
+/// Applies `LastAccessTime` / `LastWriteTime` via `SetFileInformationByHandle(FileBasicInfo)`
+/// (`0` leaves a slot unchanged; `CreationTime`, `ChangeTime`, and `FileAttributes` remain `0`).
+/// When `allow_reopen` is true and `h` lacks `FILE_WRITE_ATTRIBUTES` (`ERROR_ACCESS_DENIED`),
+/// reopens `h` by handle: `ReOpenFile` for files, or handle-relative `NtCreateFile` with an empty
+/// name for directories (since `ReOpenFile` returns `ERROR_ACCESS_DENIED` on directory handles).
+priv fn win_set_times_handle(h: u64, access_ticks: i64, write_ticks: i64, allow_reopen: bool, is_dir: bool) fails { std.os.Errno } {
+    if access_ticks == 0i64 && write_ticks == 0i64 { return }
+    if std.os.target() is .Windows {
+        let basic: std.sys.WinFileBasicInfo = std.sys.WinFileBasicInfo {
+            creation_time: 0i64,
+            last_access_time: access_ticks,
+            last_write_time: write_ticks,
+            change_time: 0i64,
+            file_attributes: 0u32,
+            _pad: 0u32,
+        }
+        let ptr: Option<std.rt.WinPtr> = std.rt.win_opt_ptr(win_basic_info_addr(basic))
+        let ok1: i32 = provide { WinFsSys } {
+            WinFsSys.set_file_information_by_handle(h, WIN_FILE_INFO_BASIC, ptr, WIN_FBI_SIZE.to_u32())
+        }
+        if ok1 != 0 { return }
+        let err1 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        if !allow_reopen || err1 != WIN_ERR_ACCESS_DENIED {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(err1) }
+        }
+        let rh = if is_dir {
+            // ReOpenFile fails ERROR_ACCESS_DENIED on directory handles even with
+            // FILE_FLAG_BACKUP_SEMANTICS; reopen the same kernel object by handle instead.
+            let opts = NT_OPT_DIRECTORY_FILE
+                | NT_OPT_OPEN_FOR_BACKUP_INTENT
+                | NT_OPT_OPEN_REPARSE_POINT
+                | NT_OPT_SYNCHRONOUS_IO_NONALERT
+            win_nt_open_relative(
+                h, [], WIN_FILE_WRITE_ATTRIBUTES | WIN_SYNCHRONIZE, NT_FILE_OPEN, opts,
+            )?
+        } else {
+            let h2 = provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.re_open_file(
+                    h, WIN_FILE_WRITE_ATTRIBUTES, std.sys.WIN_SHARE_ALL, 0,
+                )
+            }
+            if h2 == 0 || h2 == std.os.WIN_INVALID_HANDLE {
+                let err2 = provide { std.rt.WinKernelSys } {
+                    std.rt.WinKernelSys.get_last_error()
+                }
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(err2) }
+            }
+            h2
+        }
+        let ok2 = provide { WinFsSys } {
+            WinFsSys.set_file_information_by_handle(
+                rh, WIN_FILE_INFO_BASIC, ptr, WIN_FBI_SIZE.to_u32(),
+            )
+        }
+        let err2 = if ok2 == 0 {
+            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        } else {
+            0
+        }
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(rh) }
+        if ok2 == 0 {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(err2) }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Updates access and modification timestamps on `path` on Windows, toggling
+/// `FILE_FLAG_OPEN_REPARSE_POINT` via `follow` and using `FILE_FLAG_BACKUP_SEMANTICS` so
+/// directories are supported.
+pub fn std.rt.win_set_times_path(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime, follow: bool) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let stk: std.sys.WinWideScratch = std.sys.WinWideScratch { units: [0u16; 272] }
+        let heap: Vec<u16> = Vec.new()
+        let enc: std.sys.WinWideEncoded = win_encode_path_errno(path, mut stk, mut heap)?
+        let path_ptr: u64 = match enc.storage {
+            std.sys.WinWideStorage.Stack => win_wide_scratch_addr(stk),
+            std.sys.WinWideStorage.Heap => win_fs_u16_ptr(heap.view_of()),
+        }
+        let both_omit: bool = (atime is std.sys.FileTime.Omit) && (mtime is std.sys.FileTime.Omit)
+        let access: u32 = if both_omit { WIN_FILE_READ_ATTRIBUTES } else { WIN_FILE_WRITE_ATTRIBUTES }
+        let cf_flags: u32 = if follow {
+            WIN_FLAG_BACKUP_SEMANTICS
+        } else {
+            WIN_FLAG_BACKUP_SEMANTICS | WIN_FLAG_OPEN_REPARSE_POINT
+        }
+        let h: u64 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(std.rt.win_opt_ptr(path_ptr), access, std.sys.WIN_SHARE_ALL, Option.None, WIN_OPEN_EXISTING, cf_flags, 0u64)
+        }
+        let gle: u32 = if h == std.os.WIN_INVALID_HANDLE {
+            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        } else {
+            0u32
+        }
+        let nul_ok: bool = match enc.storage {
+            std.sys.WinWideStorage.Stack => stk.units[enc.len] == 0u16,
+            std.sys.WinWideStorage.Heap => heap[enc.len] == 0u16,
+        }
+        if h == std.os.WIN_INVALID_HANDLE {
+            if !nul_ok { fail std.os.Errno { code: std.os.EINVAL } }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+        let err_code: i32 = try {
+            if !nul_ok { fail std.os.Errno { code: std.os.EINVAL } }
+            if !both_omit {
+                let (at, mt): (i64, i64) = win_file_times_ticks(atime, mtime)
+                win_set_times_handle(h, at, mt, false, false)?
+            }
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+        if err_code != 0 { fail std.os.Errno { code: err_code } }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Updates access and modification timestamps on open descriptor `raw` on Windows (supporting files
+/// and directories, reopening handles without `FILE_WRITE_ATTRIBUTES` via `ReOpenFile` for files
+/// and handle-relative `NtCreateFile` for directories).
+pub fn std.rt.win_set_times_fd(raw: i32, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let pin: WinFdPin = win_fd_pin(raw)?
+        defer win_fd_unpin(move pin)
+        let is_dir: bool = match pin.kind {
+            std.os.WinFdKind.File => false,
+            std.os.WinFdKind.Dir => true,
+            std.os.WinFdKind.Null | std.os.WinFdKind.Pipe | std.os.WinFdKind.Socket => {
+                fail std.os.Errno { code: std.os.EINVAL }
+            },
+        }
+        let (at, mt): (i64, i64) = win_file_times_ticks(atime, mtime)
+        win_set_times_handle(pin.handle, at, mt, true, is_dir)?
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Populates `st` from already-open Win32 file/dir handle `h`. Queries stack
+/// `FILE_STANDARD_INFO` for real NTFS `AllocationSize` -> `st_blocks` and stack
+/// `FILE_BASIC_INFO` for NTFS/ReFS `ChangeTime` -> `ctime` (zero Arena allocation), and fails
+/// closed if `FILE_ATTRIBUTE_REPARSE_POINT` is set without a non-zero reparse tag.
+priv fn win_stat_open_handle(h: u64, mut st: std.sys.CStat) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let ftype: u32 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_file_type(h)
+        }
+        if ftype == WIN_FILE_TYPE_CHAR {
+            std.sys.win_pack_cstat(mut st, .None, 0x21B6, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            return
+        }
+        if ftype == WIN_FILE_TYPE_PIPE {
+            std.sys.win_pack_cstat(mut st, .None, 0x1180, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            return
+        }
+        let info: std.sys.WinByHandleFileInfo = win_zero_bhfi()
+        let ok: i32 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_file_information_by_handle(h, mut info)
+        }
+        if ok == 0 {
+            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+        let tag: u32 = if (info.attrs & WIN_ATTR_REPARSE_POINT) != 0u32 {
+            win_query_reparse_tag_strict(h)?
+        } else {
+            0u32
+        }
+        let std_info: std.sys.WinFileStandardInfo = win_zero_std_info()
+        let std_addr: u64 = win_std_info_addr(std_info)
+        let std_ok: i32 = provide { WinFsSys } {
+            WinFsSys.get_file_information_by_handle_ex(
+                h, WIN_FILE_INFO_STANDARD, std.rt.win_opt_ptr(std_addr), WIN_FSI_SIZE.to_u32(),
+            )
+        }
+        let alloc_bytes: u64 = if std_ok != 0 {
+            let raw_alloc: i64 = win_fs_load_u64(std_addr, 0u64).to_i64()
+            if raw_alloc > 0i64 { raw_alloc.to_u64() } else { 0u64 }
+        } else {
+            0u64
+        }
+        let basic_info: std.sys.WinFileBasicInfo = win_zero_basic_info()
+        let basic_addr: u64 = win_basic_info_addr(basic_info)
+        let basic_ok: i32 = provide { WinFsSys } {
+            WinFsSys.get_file_information_by_handle_ex(
+                h, WIN_FILE_INFO_BASIC, std.rt.win_opt_ptr(basic_addr), WIN_FBI_SIZE.to_u32(),
+            )
+        }
+        let change_time: Option<i64> = if basic_ok != 0 {
+            let raw_change: i64 = win_fs_load_u64(basic_addr, WIN_FBI_OFF_CHANGE).to_i64()
+            if raw_change > 0i64 { .Some(raw_change) } else { .None }
+        } else {
+            .None
+        }
+        std.sys.win_fill_cstat_from_info(mut st, info, win_query_file_id_info(h), tag, alloc_bytes, change_time)
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Stats caller-pinned wide path `path_ptr` (`path_len` UTF-16 units excluding NUL) into `st`
+/// (`follow` selects whether `FILE_FLAG_OPEN_REPARSE_POINT` is set). Opens with
+/// `FILE_READ_ATTRIBUTES` for full FileIdInfo and NTFS `AllocationSize` parity with `stat_fd`. On
+/// locked files (`C:\pagefile.sys`, `ERROR_SHARING_VIOLATION`, `ERROR_ACCESS_DENIED`,
+/// `ERROR_CANT_ACCESS_FILE`), falls back to exact-leaf `FindFirstFileW` (rejecting wildcards,
+/// trimming non-root trailing separators, refusing `S_IFLNK` when `follow` is `.Follow`, and
+/// failing closed if `FILE_ATTRIBUTE_REPARSE_POINT` has a zero tag).
+priv fn win_stat_ptr(
+    path_ptr: u64,
+    path_len: u64,
+    mut st: std.sys.CStat,
+    follow: std.sys.WinStatFollow,
+) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let cf_flags: u32 = match follow {
+            .Follow => WIN_FLAG_BACKUP_SEMANTICS,
+            .NoFollow => WIN_FLAG_BACKUP_SEMANTICS | WIN_FLAG_OPEN_REPARSE_POINT,
+        }
+        let h: u64 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(std.rt.win_opt_ptr(path_ptr), WIN_FILE_READ_ATTRIBUTES, std.sys.WIN_SHARE_ALL, Option.None, WIN_OPEN_EXISTING, cf_flags, 0u64)
+        }
+        if h != std.os.WIN_INVALID_HANDLE {
+            let err_code: i32 = try {
+                win_stat_open_handle(h, mut st)?
+                0
+            } catch {
+                std.os.Errno { code } => code,
+            }
+            let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+            if err_code != 0 { fail std.os.Errno { code: err_code } }
+            return
+        }
+        let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        if gle == WIN_ERR_ACCESS_DENIED || gle == WIN_ERR_SHARING_VIOLATION || gle == WIN_ERR_CANT_ACCESS_FILE {
+            let allow_attr_fallback: bool = false
+            provide { std.mem.Arena } {
+                let wide_copy: [u16] = std.slice.new<u16>(path_len + 1u64, 0u16)
+                for i in 0u64..path_len {
+                    wide_copy[i] = win_fs_load_u16(path_ptr, i << 1u64)
+                }
+                wide_copy[path_len] = 0u16
+                match std.sys.win_check_find_fallback_path(wide_copy, path_len) {
+                    std.sys.WinFindPathCheck.Wildcard => {
+                        fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+                    },
+                    std.sys.WinFindPathCheck.RootOrDot => {
+                        allow_attr_fallback = true
+                    },
+                    std.sys.WinFindPathCheck.Ok { trimmed_len } => {
+                        wide_copy[trimmed_len] = 0u16
+                        let fdata: std.sys.WinFindDataW = win_zero_find_data()
+                        let fh: u64 = provide { WinFsSys } {
+                            WinFsSys.find_first_file_w(std.rt.win_opt_ptr(win_fs_u16_ptr(wide_copy)), mut fdata)
+                        }
+                        if fh != std.os.WIN_INVALID_HANDLE {
+                            let _ = provide { WinFsSys } { WinFsSys.find_close(fh) }
+                            match std.sys.win_find_fallback_decision(fdata.attrs, fdata.reserved0, follow, trimmed_len, path_len, gle) {
+                                std.sys.WinFindFallbackOutcome.Accept { tag } => {
+                                    std.sys.win_fill_cstat_from_find(mut st, fdata, tag)
+                                    return
+                                },
+                                std.sys.WinFindFallbackOutcome.Fail { code } => {
+                                    fail std.os.Errno { code }
+                                },
+                            }
+                        }
+                        allow_attr_fallback = true
+                    },
+                }
+            }
+            if allow_attr_fallback {
+                let data: std.sys.WinFileAttrData = win_zero_attr_data()
+                let aok: i32 = provide { WinFsSys } {
+                    WinFsSys.get_file_attributes_ex_w(std.rt.win_opt_ptr(path_ptr), 0u32, mut data)
+                }
+                if aok != 0 && (data.attrs & WIN_ATTR_REPARSE_POINT) == 0u32 {
+                    std.sys.win_fill_cstat_from_attrs(mut st, data, 0u32)
+                    return
+                }
+            }
+        }
+        fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Stats a NUL-terminated wide path buffer into `st`, keeping `wide` live across `win_stat_ptr`.
+priv fn win_stat_wide_vec(
+    wide: Vec<u16>,
+    mut st: std.sys.CStat,
+    follow: std.sys.WinStatFollow,
+) fails { std.os.Errno } {
+    if wide.len() == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    let path_len = wide.len() - 1
+    let err_code = try {
+        win_stat_ptr(win_fs_u16_ptr(wide.view_of()), path_len, mut st, follow)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if wide[path_len] != 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    if err_code != 0 { fail std.os.Errno { code: err_code } }
+}
+
+/// Stats an encoded wide path in `stk` or `heap` into `st`, keeping the backing buffer live across
+/// `win_stat_ptr` via [[win_wide_keep_alive_nul]].
+priv fn win_stat_encoded(
+    enc: std.sys.WinWideEncoded,
+    stk: std.sys.WinWideScratch,
+    heap: [u16],
+    mut st: std.sys.CStat,
+    follow: std.sys.WinStatFollow,
+) fails { std.os.Errno } {
+    let path_ptr = match enc.storage {
+        .Stack => win_wide_scratch_addr(stk),
+        .Heap => win_fs_u16_ptr(heap),
+    }
+    let err_code = try {
+        win_stat_ptr(path_ptr, enc.len, mut st, follow)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if !win_wide_keep_alive_nul(enc, stk, heap) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if err_code != 0 { fail std.os.Errno { code: err_code } }
+}
+
+/// Encodes `path` via [[win_encode_path_errno]] (preserving WTF-8 `os_word` callers) into stack
+/// scratch (or `heap` above 271 final UTF-16 units) and stats it into `st`.
+priv fn win_stat_path_mode(
+    path: str,
+    mut st: std.sys.CStat,
+    follow: std.sys.WinStatFollow,
+) fails { std.os.Errno } {
+    let stk = std.sys.WinWideScratch { units: [0; 272] }
+    let heap: Vec<u16> = Vec.new()
+    let enc = win_encode_path_errno(path, mut stk, mut heap)?
+    win_stat_encoded(enc, stk, heap.view_of(), mut st, follow)?
+}
+
+/// Validates raw UTF-8 `path` bytes and encodes them without allocating a temporary `str`, then
+/// stats the result into `st` via [[win_stat_encoded]].
+priv fn win_stat_bytes_mode(
+    path: [u8],
+    mut st: std.sys.CStat,
+    follow: std.sys.WinStatFollow,
+) fails { std.os.Errno } {
+    win_require_literal_path(path)?
+    let stk = std.sys.WinWideScratch { units: [0; 272] }
+    let heap: Vec<u16> = Vec.new()
+    let enc = try {
+        win_encode_wide_path_bytes_into(path, mut stk, mut heap)?
+    } catch {
+        std.sys.WinPathError.Empty => fail std.os.Errno { code: std.os.ENOENT },
+        std.sys.WinPathError.EmbeddedNul => fail std.os.Errno { code: std.os.EINVAL },
+        std.Malformed => fail std.os.Errno { code: std.os.EINVAL },
+    }
+    win_stat_encoded(enc, stk, heap.view_of(), mut st, follow)?
+}
+
+/// Handle-relative `fstatat` on Windows via `NtCreateFile(RootDirectory = pinned_dir_handle)`.
+pub fn std.rt.win_fstatat(raw_dir: i32, rel_bytes: [u8], mut st: std.sys.CStat, flags: i32) fails { std.os.Errno } {
+    if rel_bytes.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
+    let follow: std.sys.WinStatFollow = if (flags & std.os.AT_SYMLINK_NOFOLLOW) == 0 {
+        .Follow
+    } else {
+        .NoFollow
+    }
+    if raw_dir == std.os.AT_FDCWD {
+        return win_stat_bytes_mode(rel_bytes, mut st, follow)?
+    }
+    let rel: str = win_rel_bytes_to_str(rel_bytes)?
+    if (std.os.target() is .Windows) && std.sys.win_nt_rel_wide(rel) is .Some(nt_rel) {
+        let (trimmed_len, trail) = win_rename_trim_trailing_sep(nt_rel.view_of(), nt_rel.len())
+        let requires_dir = trail is .Present
+        let opts: u32 = NT_OPT_OPEN_FOR_BACKUP_INTENT | NT_OPT_SYNCHRONOUS_IO_NONALERT
+        if requires_dir {
+            opts = opts | NT_OPT_DIRECTORY_FILE
+        } else if follow is .NoFollow {
+            opts = opts | NT_OPT_OPEN_REPARSE_POINT
+        }
+        let h: u64 = {
+            let pin: WinFdPin = win_fd_pin(raw_dir)?
+            defer win_fd_unpin(move pin)
+            if !(pin.kind is std.os.WinFdKind.Dir) {
+                fail std.os.Errno { code: std.os.ENOTDIR }
+            }
+            let access = WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE
+            if requires_dir {
+                win_nt_open_trailing_dir(pin.handle, nt_rel.view_of(), trimmed_len, access, opts)?
+            } else {
+                win_nt_open_relative(pin.handle, nt_rel, access, NT_FILE_OPEN, opts)?
+            }
+        }
+        let err_code: i32 = try {
+            win_stat_open_handle(h, mut st)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+        if err_code != 0 { fail std.os.Errno { code: err_code } }
+        return
+    }
+    let wide: Vec<u16> = win_resolve_at_wide_path(raw_dir, rel_bytes)?
+    let (trimmed_len, trail) = win_rename_trim_trailing_sep(wide.view_of(), wide.len())
+    if trail is .Present {
+        let tmp = std.sys.zero_stat()
+        try {
+            win_stat_wide_vec(wide, mut tmp, .Follow)?
+        } catch {
+            std.os.Errno { code } => fail std.os.Errno {
+                code: win_wide_refine_trailing_notdir(wide.view_of(), trimmed_len, code, .Follow),
+            },
+        }
+        if !(std.sys.stat_meta(tmp).kind is .Dir) {
+            fail std.os.Errno { code: std.os.ENOTDIR }
+        }
+        st = tmp
+        return
+    }
+    win_stat_wide_vec(wide, mut st, follow)?
+}
+
+/// Fast single-syscall `exists` probe via `GetFileAttributesExW` (handling `APPEXECLINK` safely).
+/// Uses `WinWideScratch` for zero heap allocations on paths `<= 271` final UTF-16 units.
+pub fn std.rt.win_exists(path: str) -> bool fails { std.os.Errno } {
+    if path.len == 0u64 { return false }
+    if std.os.target() is .Windows {
+        let stk: std.sys.WinWideScratch = std.sys.WinWideScratch { units: [0u16; 272] }
+        let heap: Vec<u16> = Vec.new()
+        let enc: std.sys.WinWideEncoded = win_encode_path_errno(path, mut stk, mut heap)?
+        let path_ptr: u64 = match enc.storage {
+            std.sys.WinWideStorage.Stack => win_wide_scratch_addr(stk),
+            std.sys.WinWideStorage.Heap => win_fs_u16_ptr(heap.view_of()),
+        }
+        let data: std.sys.WinFileAttrData = win_zero_attr_data()
+        let ok: i32 = provide { WinFsSys } {
+            WinFsSys.get_file_attributes_ex_w(std.rt.win_opt_ptr(path_ptr), 0u32, mut data)
+        }
+        let gle: u32 = if ok == 0 {
+            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        } else {
+            0u32
+        }
+        let nul_ok: bool = match enc.storage {
+            std.sys.WinWideStorage.Stack => stk.units[enc.len] == 0u16,
+            std.sys.WinWideStorage.Heap => heap[enc.len] == 0u16,
+        }
+        if !nul_ok { fail std.os.Errno { code: std.os.EINVAL } }
+        if ok != 0 { return true }
+        if gle == WIN_ERR_FILE_NOT_FOUND
+            || gle == WIN_ERR_PATH_NOT_FOUND
+            || gle == WIN_ERR_INVALID_NAME
+            || gle == WIN_ERR_BAD_PATHNAME
+            || gle == WIN_ERR_DIRECTORY
+        {
+            false
+        } else if gle == WIN_ERR_SHARING_VIOLATION || gle == WIN_ERR_CANT_ACCESS_FILE {
+            true
+        } else {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+    } else {
+        if std.text.find_byte_in(path, 0u64, path.len, 0u8) < path.len {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Reads the target of a Windows symlink or directory junction via `FSCTL_GET_REPARSE_POINT`.
+/// Fails `EINVAL` for non-symlinks (including `IO_REPARSE_TAG_APPEXECLINK`), matching `readlink`.
+pub fn std.rt.win_read_link(path: str) -> str fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let stk: std.sys.WinWideScratch = std.sys.WinWideScratch { units: [0u16; 272] }
+        let heap: Vec<u16> = Vec.new()
+        let enc: std.sys.WinWideEncoded = win_encode_path_errno(path, mut stk, mut heap)?
+        let path_ptr: u64 = match enc.storage {
+            std.sys.WinWideStorage.Stack => win_wide_scratch_addr(stk),
+            std.sys.WinWideStorage.Heap => win_fs_u16_ptr(heap.view_of()),
+        }
+        let h: u64 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(path_ptr),
+                0u32,
+                std.sys.WIN_SHARE_ALL,
+                Option.None,
+                WIN_OPEN_EXISTING,
+                WIN_FLAG_OPEN_REPARSE_POINT | WIN_FLAG_BACKUP_SEMANTICS,
+                0u64,
+            )
+        }
+        let open_gle: u32 = if h == std.os.WIN_INVALID_HANDLE {
+            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        } else {
+            0u32
+        }
+        let nul_ok: bool = match enc.storage {
+            std.sys.WinWideStorage.Stack => stk.units[enc.len] == 0u16,
+            std.sys.WinWideStorage.Heap => heap[enc.len] == 0u16,
+        }
+        if !nul_ok {
+            if h != std.os.WIN_INVALID_HANDLE {
+                let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+            }
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        if h == std.os.WIN_INVALID_HANDLE {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(open_gle) }
+        }
+        provide { std.mem.Arena } {
+            let out_buf: [u8] = std.slice.new<u8>(16384u64, 0u8)
+            let got: u32 = 0u32
+            let ok: i32 = provide { WinFsSys } {
+                WinFsSys.device_io_control(
+                    h, WIN_FSCTL_GET_REPARSE_POINT, Option.None, 0u32,
+                    std.rt.win_opt_ptr(win_fs_u8_ptr(out_buf)), 16384u32, mut got, Option.None,
+                )
+            }
+            let gle: u32 = if ok == 0 {
+                provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            } else {
+                0u32
+            }
+            let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+            if ok == 0 {
+                if gle == WIN_ERR_NOT_A_REPARSE_POINT {
+                    fail std.os.Errno { code: std.os.EINVAL }
+                }
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+            }
+            match std.sys.win_decode_reparse_target(out_buf, got.to_u64()) {
+                Option.Some(value) => value,
+                Option.None => fail std.os.Errno { code: std.os.EINVAL },
+            }
+        }
+    } else {
+        if path.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
+        if std.text.find_byte_in(path, 0u64, path.len, 0u8) < path.len {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}

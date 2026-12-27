@@ -1,0 +1,530 @@
+/// Production Planned -> `blood.cfg.emit_bir` -> `blood.Unit` pipeline for `blood.link` and `blood.drive`.
+namespace blood.link;
+
+/// Optional worker-elapsed (`monotonic_ns`) sub-phase timings returned by [[plan_unit]] on success.
+/// Every field stays `0` when timing is off (no clock is read).
+@derive(Copy)
+pub struct PlanUnitTiming {
+    pub translate_types_ns: u64 = 0
+    pub plan_cfg_ns: u64 = 0
+    pub emit_bir_ns: u64 = 0
+    pub bir_verify_ns: u64 = 0
+    pub write_table_ns: u64 = 0
+}
+
+priv fn plan_clock(timed: bool) -> u64 { if timed { std.rt.monotonic_ns() } else { 0 } }
+priv fn plan_elapsed(timed: bool, start: u64) -> u64 {
+    if !timed { return 0 }
+    let now = std.rt.monotonic_ns()
+    if now >= start { now - start } else { 0 }
+}
+
+/// `function` is the BIR `unit.body` packs, handed back so a caller that reads the body
+/// (`prepare_unit`) skips decoding the bytes `plan_finish` just wrote (`unit_body_or_decode`).
+pub struct PlanUnitResult { unit: blood.Unit, has_linear: bool, function: compiler.BirFunction, pub timing: PlanUnitTiming = PlanUnitTiming {} }
+
+priv fn plan_gap(feature: blood.Feature) -> blood.Unsupported { blood.Unsupported { feature, site: blood.Site.Whole } }
+
+priv fn foreign_gap_from(g: blood.check.ForeignCallGap) -> blood.Unsupported {
+    plan_gap(match g { blood.check.ForeignCallGap.Declaration => blood.Feature.Construct { what: blood.Construct.ForeignDeclaration }, blood.check.ForeignCallGap.Refused => blood.Feature.Effects })
+}
+
+priv fn write_gap_from(g: blood.cfg.WriteGap) -> blood.Unsupported {
+    match g {
+        blood.cfg.WriteGap.At { feature, site } => blood.Unsupported { feature, site }
+        blood.cfg.WriteGap.SlotRows | blood.cfg.WriteGap.Place => plan_gap(blood.Feature.Ownership)
+        blood.cfg.WriteGap.Arena => plan_gap(blood.Feature.Region)
+        other => plan_gap(blood.cfg.write_gap_feature(other))
+    }
+}
+
+/// Matches `PROVIDE_EV_MAX_DEPTH` in `compiler/check/provide/reach.blood` and `evidence_layout`.
+priv const MAX_EV_DEPTH: u32 = 64
+
+priv fn plan_impl_ref_id(mut ps: PlanTyState, g: blood.cfg.Cfg, env: blood.Sigs, e: blood.EvidenceId, mut memo: Map<blood.EvidenceId, (u32, u32)>) -> u32 fails { blood.Unsupported } {
+    let (id, _) = plan_impl_ref(mut ps, g, env, e, 0u32, mut memo)?
+    id
+}
+
+/// Intern `e`'s `UnitRef.Impl`, memoizing `(ref_id, height)` per `EvidenceId` across the call
+/// (strictly decreasing `Ordinal.index` prevents cycles; `depth + height <= MAX_EV_DEPTH` keeps
+/// the cap exact when a node is reached deeper after an earlier shallower visit).
+priv fn plan_impl_ref(mut ps: PlanTyState, g: blood.cfg.Cfg, env: blood.Sigs, e: blood.EvidenceId, depth: u32, mut memo: Map<blood.EvidenceId, (u32, u32)>) -> (u32, u32) fails { blood.Unsupported } {
+    let idx = blood.Ordinal.index(e)
+    if depth > MAX_EV_DEPTH || idx >= g.evidence.len() { fail plan_gap(blood.Feature.TraitCall) }
+    if memo.len() != 0 && memo.lookup(e) is Option.Some((id, ht)) {
+        if depth + ht > MAX_EV_DEPTH { fail plan_gap(blood.Feature.TraitCall) }
+        return (id, ht)
+    }
+    match g.evidence[idx] {
+        blood.Evidence.Impl { slot, args, inner } => {
+            let row = blood.row_at(env, slot) ?? fail plan_gap(blood.Feature.TraitCall)
+            if row.to_u64() >= env.sig_count() { fail plan_gap(blood.Feature.TraitCall) }
+            let sig = env.sig_view(row.to_u64())
+            if !(sig.node is blood.SigNode.Impl || sig.node is blood.SigNode.Layer || blood.structural_trait_sig(sig)) { fail plan_gap(blood.Feature.TraitCall) }
+            let inner_refs: Vec<u32> = Vec.with_capacity(inner.len())
+            let ht: u32 = 0u32
+            for k in inner {
+                if blood.Ordinal.index(k) >= idx { fail plan_gap(blood.Feature.TraitCall) }
+                let (kr, kh) = self(mut ps, g, env, k, depth + 1, mut memo)?
+                if kh + 1u32 > ht { ht = kh + 1u32 }
+                inner_refs.push(kr)
+            }
+            let id = plan_intern_ref(mut ps, env, blood.UnitRef.Impl { slot: slot.clone(), type_args: plan_detach_trees(g.types, args)?, inner: inner_refs }, PlanRole.Code)?
+            memo.insert(e, (id, ht))
+            (id, ht)
+        }
+        blood.Evidence.Bound => fail plan_gap(blood.Feature.Generics)
+    }
+}
+
+priv fn plan_is_foreign_op(env: blood.Sigs, callee: blood.Callee) -> bool {
+    match callee {
+        blood.Callee.Op { slot, .. } => {
+            if slot.to_u64() >= env.slot.len() { return false }
+            let row = env.slot[slot.to_u64()].to_u64()
+            row < env.sig_count() && { let sig = env.sig_view(row); sig.node is blood.SigNode.Service { foreign: true } }
+        }
+        blood.Callee.Slot | blood.Callee.SelfRef | blood.Callee.Member | blood.Callee.Local => false
+    }
+}
+
+priv fn plan_add_state_count(total: u64, add: u64) -> u64 fails { blood.Unsupported } {
+    if add > std.u64.MAX - total { fail plan_gap(blood.Feature.Service) }
+    total + add
+}
+
+/// Per-`EvidenceId` memo entry for [[plan_ev_state_count_memo]]: `Visiting` detects active
+/// cycles in O(1) so branching evidence cycles fail immediately instead of O(2^MAX_EV_DEPTH), and
+/// `Done` stores the cached `(count, height)`.
+@derive(Copy)
+priv enum PlanEvStateMemo {
+    Visiting,
+    Done { count: u64, height: u32 },
+}
+
+/// Count a complete subtree in the same pre-order as inst_ev_state_tys.
+pub fn plan_ev_state_count(evs: Vec<blood.Evidence>, env: blood.Sigs, id: blood.EvidenceId, depth: u32) -> u64 fails { blood.Unsupported } {
+    let memo = Map.new<blood.EvidenceId, PlanEvStateMemo>()
+    let (n, _) = plan_ev_state_count_memo(evs, env, id, depth, mut memo)?
+    n
+}
+
+priv fn plan_ev_state_count_memo(evs: Vec<blood.Evidence>, env: blood.Sigs, id: blood.EvidenceId, depth: u32, mut memo: Map<blood.EvidenceId, PlanEvStateMemo>) -> (u64, u32) fails { blood.Unsupported } {
+    let idx = blood.Ordinal.index(id)
+    if depth > MAX_EV_DEPTH || idx >= evs.len() { fail plan_gap(blood.Feature.Service) }
+    if memo.len() != 0 && memo.lookup(id) is Option.Some(entry) {
+        match entry {
+            PlanEvStateMemo.Done { count, height } => {
+                if height > MAX_EV_DEPTH - depth { fail plan_gap(blood.Feature.Service) }
+                return (count, height)
+            }
+            PlanEvStateMemo.Visiting => fail plan_gap(blood.Feature.Service)
+        }
+    }
+    let blood.Evidence.Impl { slot, inner, .. } = evs[idx] else { return (0u64, 0u32) }
+    let row = blood.row_at(env, slot) ?? return (0u64, 0u32)
+    let r = row.to_u64()
+    if r >= env.sig_count() { return (0u64, 0u32) }
+    let sig = env.sig_view(r)
+    let n: u64 = match sig.node {
+        blood.SigNode.Layer { state, .. } => state.len()
+        blood.SigNode.Fn | blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Const
+        | blood.SigNode.Test | blood.SigNode.Service | blood.SigNode.Trait | blood.SigNode.Impl
+        | blood.SigNode.Refined | blood.SigNode.Bundle => 0u64
+    }
+    if inner.len() == 0 { return (n, 0u32) }
+    memo.insert(id, PlanEvStateMemo.Visiting)
+    errdefer { let _ = memo.remove(id) }
+    let ht: u32 = 0u32
+    for child in inner {
+        let (cn, ch) = self(evs, env, child, depth + 1, mut memo)?
+        n = plan_add_state_count(n, cn)?
+        if ch + 1u32 > ht { ht = ch + 1u32 }
+    }
+    memo.insert(id, PlanEvStateMemo.Done { count: n, height: ht })
+    (n, ht)
+}
+
+/// Only the root impl dispatches an op. Bounds and selected services keep their entire subtrees.
+priv fn plan_op_ev_state_count(evs: Vec<blood.Evidence>, env: blood.Sigs, id: blood.EvidenceId, op: u32) -> u64 fails { blood.Unsupported } {
+    let memo = Map.new<blood.EvidenceId, PlanEvStateMemo>()
+    plan_op_ev_state_count_memo(evs, env, id, op, mut memo)?
+}
+
+priv fn plan_op_ev_state_count_memo(evs: Vec<blood.Evidence>, env: blood.Sigs, id: blood.EvidenceId, op: u32, mut memo: Map<blood.EvidenceId, PlanEvStateMemo>) -> u64 fails { blood.Unsupported } {
+    if blood.Ordinal.index(id) >= evs.len() { fail plan_gap(blood.Feature.Service) }
+    let blood.Evidence.Impl { slot, inner, .. } = evs[blood.Ordinal.index(id)] else { return 0u64 }
+    let row = blood.row_at(env, slot) ?? return 0u64
+    if row.to_u64() >= env.sig_count() || { let sig = env.sig_view(row.to_u64()); !(sig.node is .Impl) } {
+        let (n, _) = plan_ev_state_count_memo(evs, env, id, 0, mut memo)?
+        return n
+    }
+    let (positions, _) = impl_op_positions(env, row.to_u64(), op, inner.len())?
+    let .Some(indices) = positions else {
+        let (n, _) = plan_ev_state_count_memo(evs, env, id, 0, mut memo)?
+        return n
+    }
+    let n: u64 = 0u64
+    for pos in indices {
+        let (cn, _) = plan_ev_state_count_memo(evs, env, inner[pos], 1, mut memo)?
+        n = plan_add_state_count(n, cn)?
+    }
+    n
+}
+
+/// A written View parameter is not a substitute for a missing state read.
+pub fn call_written_arity(env: blood.Sigs, callee: blood.Callee) -> Option<u64> {
+    let slot = match callee { .Op { slot, .. } | .Slot { slot } => slot, .SelfRef | .Member | .Local => return .None }
+    let row = blood.row_at(env, blood.SlotPath { slots: [slot] }) ?? return .None
+    if row.to_u64() >= env.sig_count() { return .None }
+    let sig = env.sig_view(row.to_u64())
+    match sig.node {
+        // An Op must index a trait or service; a function at its slot cannot supply its arity.
+        blood.SigNode.Fn { params, .. } => if callee is .Slot { .Some(params.len()) } else { .None }
+        blood.SigNode.Trait { ops, .. } | blood.SigNode.Service { ops, .. } =>
+            if callee is .Op { op, .. } && op.to_u64() < ops.len() { .Some(ops[op.to_u64()].params.len()) } else { .None }
+        blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Const | blood.SigNode.Test
+        | blood.SigNode.Layer | blood.SigNode.Impl | blood.SigNode.Refined | blood.SigNode.Bundle => .None
+    }
+}
+
+/// A self-call still carrying evidence names another instance of its fn (`instantiate` drops
+/// the evidence when it is this instance's own), so it is a service gap, never `UnitRef.Here`.
+priv fn plan_bind_refs(mut ps: PlanTyState, g: blood.cfg.Cfg, env: blood.Sigs, mut call_refs: Map<blood.cfg.OpId, u32>, mut const_refs: Map<blood.cfg.OpId, u32>, mut forwarded_calls: Vec<(blood.cfg.OpId, blood.cfg.MethodTarget)>) fails { blood.Unsupported } {
+    let impl_memo = Map.new<blood.EvidenceId, (u32, u32)>()
+    let state_memo = Map.new<blood.EvidenceId, PlanEvStateMemo>()
+    for i: u64 in 0..g.ops.rows.len() {
+        let oi: blood.cfg.OpId = blood.Ordinal.of(i)
+        match g.ops.rows[i] {
+            blood.cfg.Op.Call { callee, type_args, evidence, conventions, .. } => if !(callee is blood.Callee.Local) && !plan_is_foreign_op(env, callee) {
+                let state_n: u64 = 0
+                if callee is .Op { op, .. } {
+                    if evidence.len() != 1 { fail plan_gap(blood.Feature.TraitCall) }
+                    state_n = plan_op_ev_state_count_memo(g.evidence, env, evidence[0], op, mut state_memo)?
+                } else {
+                    for e in evidence {
+                        let (cn, _) = plan_ev_state_count_memo(g.evidence, env, e, 0, mut state_memo)?
+                        state_n = plan_add_state_count(state_n, cn)?
+                    }
+                }
+                if state_n != 0 || callee is .Op {
+                    if conventions.len() < state_n { fail plan_gap(blood.Feature.Service) }
+                    let written = conventions.len() - state_n
+                    if call_written_arity(env, callee) is .Some(n) && written != n { fail plan_gap(blood.Feature.Service) }
+                    for k in written..conventions.len() {
+                        if !(conventions[k] is blood.Binder.View) { fail plan_gap(blood.Feature.Service) }
+                    }
+                }
+                let target: blood.UnitRef = match callee {
+                    blood.Callee.SelfRef => {
+                        if type_args.len() != 0 { fail plan_gap(blood.Feature.Generics) }
+                        if evidence.len() != 0 { fail plan_gap(blood.Feature.Service) }
+                        blood.UnitRef.Here
+                    }
+                    blood.Callee.Slot { slot } => blood.UnitRef.Slot { slot: blood.SlotPath { slots: [slot] }, type_args: plan_detach_trees(g.types, type_args)?, evidence: [plan_impl_ref_id(mut ps, g, env, e, mut impl_memo)? for e in evidence] }
+                    blood.Callee.Member { index } => blood.UnitRef.Member { index, type_args: plan_detach_trees(g.types, type_args)?, evidence: [plan_impl_ref_id(mut ps, g, env, e, mut impl_memo)? for e in evidence] }
+                    blood.Callee.Op { slot, op } => {
+                        let selected = blood.cfg.select_method(env, g.evidence, evidence[0], slot, op) ?? fail plan_gap(blood.Feature.Service)
+                        if selected.receiver != evidence[0] { forwarded_calls.push((oi, selected)) }
+                        let imp = plan_impl_ref_id(mut ps, g, env, selected.receiver, mut impl_memo)?
+                        blood.UnitRef.ImplOp { imp, op: selected.flat }
+                    }
+                    blood.Callee.Local => fail plan_gap(blood.Feature.Closure)
+                }
+                call_refs.insert(oi, plan_intern_ref(mut ps, env, target, PlanRole.Code)?)
+            }
+            blood.cfg.Op.Closure { dst, closure, captures } => {
+                let dt_idx = blood.Ordinal.index(g.temp_ty(dst))
+                let is_callable = dt_idx < g.types.nodes.len() && (g.types.nodes[dt_idx] is blood.TyNode.Closure || g.types.nodes[dt_idx] is blood.TyNode.Fn)
+                if is_callable || captures.len() != 0 {
+                    call_refs.insert(oi, plan_intern_ref(mut ps, env, blood.UnitRef.Closure { index: blood.Ordinal.index(closure).to_u32() }, PlanRole.Code)?)
+                }
+            }
+            blood.cfg.Op.Pure { scalar, .. } => match scalar {
+                blood.cfg.Scalar.QuoteDef { slot } => const_refs.insert(oi, plan_intern_ref(mut ps, env, blood.UnitRef.QuoteDef { slot }, PlanRole.Code)?)
+                blood.cfg.Scalar.Const { target } => match target {
+                    blood.Callee.Slot { slot } => const_refs.insert(oi, plan_intern_ref(mut ps, env, blood.UnitRef.Slot { slot: blood.SlotPath { slots: [slot] }, type_args: [], evidence: [] }, PlanRole.Code)?)
+                    blood.Callee.SelfRef | blood.Callee.Member | blood.Callee.Op | blood.Callee.Local => ()
+                }
+                blood.cfg.Scalar.Lit | blood.cfg.Scalar.Text | blood.cfg.Scalar.Unary | blood.cfg.Scalar.Binary => ()
+            }
+            blood.cfg.Op.Read | blood.cfg.Op.Fill | blood.cfg.Op.Bind | blood.cfg.Op.Make
+            | blood.cfg.Op.Intrinsic | blood.cfg.Op.Assert | blood.cfg.Op.Enter | blood.cfg.Op.Leave
+            | blood.cfg.Op.ScopeEnd | blood.cfg.Op.SpliceMut => ()
+        }
+    }
+}
+
+priv fn plan_bir_budget(b: Option<blood.DefBudget>) -> Option<compiler.BirBudget> {
+    match b {
+        Option.Some { value } => Option.Some { value: compiler.BirBudget { max_buffer_copies: value.copies, max_heap_allocs: value.allocs, max_steps: value.steps, runtime: value.runtime } }
+        Option.None => Option.None
+    }
+}
+
+priv fn plan_bir_overflow(o: std.meta.OverflowMode) -> Option<compiler.Overflow> {
+    match o { std.meta.OverflowMode.Default => Option.None, std.meta.OverflowMode.Wrap => Option.Some { value: compiler.Overflow.Wrap }, std.meta.OverflowMode.Trap => Option.Some { value: compiler.Overflow.Trap } }
+}
+
+priv fn plan_frames_for(m: compiler.BirModule, f: compiler.BirFunction, flags: Vec<blood.cfg.TempFlags>, loans: u32) -> compiler.BirFrames fails { std.Malformed } {
+    let slots: Vec<compiler.BirSlotOwn> = [s.ownership for s: compiler.BirSlot in f.slots]
+    let regs: Vec<compiler.BirRegOwn> = [match fl.kind.own {
+        blood.cfg.TempOwn.Plain => compiler.BirRegOwn.Plain
+        blood.cfg.TempOwn.Owned => compiler.BirRegOwn.Owned
+        blood.cfg.TempOwn.Static => compiler.BirRegOwn.Static
+        blood.cfg.TempOwn.Borrowed { loan } => compiler.BirRegOwn.Borrowed { loan: blood.Ordinal.index(loan).to_u32() }
+    } for fl in flags]
+    // Trailing registers synthesized after ownership planning (`lower_switch_tags`, `loop_stride`)
+    // may only be unborrowed scalar/bool values; any other register count mismatch is Malformed.
+    if regs.len() > f.reg_types.len() { fail std.Malformed { at: regs.len() } }
+    for r: u64 in regs.len()..f.reg_types.len() {
+        let ty = f.reg_types[r].to_u64()
+        if ty >= m.types.len() { fail std.Malformed { at: r } }
+        if !(m.types[ty] is compiler.BirTypeNode.Scalar || m.types[ty] is compiler.BirTypeNode.Bool) { fail std.Malformed { at: r } }
+        if f.counted is Option.Some { value: c } && (r >= c.regs.len() || c.regs[r].borrowed || c.regs[r].needs_zero) { fail std.Malformed { at: r } }
+        regs.push(compiler.BirRegOwn.Plain)
+    }
+    let blocks: Vec<compiler.BirBlockEffects> = []
+    for b in f.blocks {
+        let result: Option<compiler.BirValueUse> = match b.term {
+            compiler.BirTerminator.Return { value } => {
+                if value.to_u64() >= regs.len() { fail std.Malformed { at: 0 } }
+                Option.Some { value: if regs[value.to_u64()] is compiler.BirRegOwn.Owned { compiler.BirValueUse.Consume { reg: value } } else { compiler.BirValueUse.Inspect { reg: value } } }
+            }
+            compiler.BirTerminator.Jump | compiler.BirTerminator.Branch | compiler.BirTerminator.Switch | compiler.BirTerminator.Trap | compiler.BirTerminator.Interrupt => Option.None
+        }
+        blocks.push(compiler.BirBlockEffects { insts: Vec.filled(b.insts.len(), compiler.BirInstEffects { before: [], after: [] }), result, edges: Vec.filled(edge_count(b.term), Vec.new<compiler.OwnershipOp>()) })
+    }
+    compiler.BirFrames { slots, regs, loans, flags: [], pairs: 0, tokens: 0, blocks }
+}
+
+priv const STR_SWITCH_MIN_OPS: u64 = 4u64
+
+priv fn plan_ensure_scalar(mut m: compiler.BirModule, scalar: compiler.BirScalar) {
+    let node = compiler.BirTypeNode.Scalar { scalar }
+    for t in m.types {
+        if std.Eq.eq(t, node) { return }
+    }
+    m.types.push(node)
+}
+
+priv fn plan_arg_is_text(g: blood.cfg.Cfg, ty_map: Vec<u32>, m: compiler.BirModule, arg: blood.cfg.Arg) -> bool {
+    let ty_id = g.arg_ty(arg) ?? return false
+    let idx = blood.Ordinal.index(ty_id)
+    if idx >= ty_map.len() { return false }
+    let bt = ty_map[idx]
+    (bt.to_u64() < m.types.len() && m.types[bt.to_u64()] is compiler.BirTypeNode.Str) || blood.cfg.bir_is_view_str(m, bt)
+}
+
+/// Whether `g` can reach `lower_str_eq_switches` (`>= 4` text `Eq`/`Ne` ops, no `@budget`),
+/// so `plan_start` interns `U64`, `U32`, and `U8` before `emit_bir` runs.
+priv fn plan_needs_str_switch_scalars(g: blood.cfg.Cfg, ty_map: Vec<u32>, m: compiler.BirModule) -> bool {
+    if g.header.budget is Option.Some || g.ops.rows.len() < STR_SWITCH_MIN_OPS { return false }
+    let count: u64 = 0u64
+    for op in g.ops.rows {
+        let blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Binary { op: bop }, args, .. } = op else { continue }
+        if !(bop is std.meta.BinOp.Eq || bop is std.meta.BinOp.Ne) || args.len() != 2u64 { continue }
+        if plan_arg_is_text(g, ty_map, m, args[0]) && plan_arg_is_text(g, ty_map, m, args[1]) {
+            count = count + 1u64
+            if count >= STR_SWITCH_MIN_OPS { return true }
+        }
+    }
+    false
+}
+
+/// The writer environment for `g`: its types and layouts translated, one ref per call and const.
+priv fn plan_start(g: blood.cfg.Cfg, env: blood.Sigs, timed: bool = false) -> PlanStart fails { blood.Unsupported, std.Malformed, compiler.InvalidBir } {
+    g.validate()?
+    if g.header.holes != 0 { fail plan_gap(.Construct(.Todo)) }
+    let cx = TypeCx { plan: PlanTyState { refs: [blood.UnitRef.Here], mod_refs: [plan_symbol_ref("plan.here")] } }
+    let t_ty = plan_clock(timed)
+    let layout_state = plan_translate_types(mut cx, g, env)?
+    let translate_types_ns = plan_elapsed(timed, t_ty)
+    let call_refs: Map<blood.cfg.OpId, u32> = Map.new()
+    let const_refs: Map<blood.cfg.OpId, u32> = Map.new()
+    let forwarded_calls: Vec<(blood.cfg.OpId, blood.cfg.MethodTarget)> = []
+    plan_bind_refs(mut cx.plan, g, env, mut call_refs, mut const_refs, mut forwarded_calls)?
+    let ret_idx = blood.Ordinal.index(g.header.ret)
+    if ret_idx >= cx.plan.ty_map.len() { fail link_stop(.BadIndex) }
+    let ret_ty = cx.plan.ty_map[ret_idx]
+    let m = match layout_state {
+        LayoutState.Complete { structs, struct_order, enums, enum_order } => compiler.BirModule { types: cx.types, refs: cx.plan.mod_refs, structs, struct_order, enums, enum_order, ..compiler.empty_module() }
+        LayoutState.DeferredToLink => compiler.BirModule { types: cx.types, refs: cx.plan.mod_refs, enums: cx.plan.cb_enums.clone(), ..compiler.empty_module() }
+    }
+    if blood.cfg.bir_is_view_str(m, ret_ty) {
+        plan_ensure_scalar(mut m, compiler.BirScalar.U64)
+    }
+    if plan_needs_str_switch_scalars(g, cx.plan.ty_map, m) {
+        plan_ensure_scalar(mut m, compiler.BirScalar.U64)
+        plan_ensure_scalar(mut m, compiler.BirScalar.U32)
+        plan_ensure_scalar(mut m, compiler.BirScalar.U8)
+    }
+    let header = compiler.BirFunction {
+        def: 0, always_inline: g.header.always_inline, inline_hint: g.header.inline_hint, cold: g.header.cold, inline_never: g.header.inline_never, budget: plan_bir_budget(g.header.budget),
+        export_name: g.header.export_name.clone(), target_mask: g.header.target_mask, signal_safe: g.header.signal_safe, trusted_abi: g.header.trusted_abi, target_features: g.header.target_features, overflow: plan_bir_overflow(g.header.overflow),
+        params: [], return_type: ret_ty, slots: [], reg_types: [], blocks: [],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    let write_env = blood.cfg.WriteEnv { module: m, header, types: cx.plan.ty_map, call_refs, const_refs, forwarded_calls, unit_refs: cx.plan.refs, type_facts: blood.cfg.type_arg_facts(g, env) }
+    PlanStart { write_env, has_linear: cx.plan.has_linear, translate_types_ns }
+}
+
+priv struct PlanStart { write_env: blood.cfg.WriteEnv, has_linear: bool, translate_types_ns: u64 = 0 }
+
+/// Attach baked integer/bool `BirConstDef` rows for referenced `const`s whose signature folded a
+/// single literal (`SigConstValue.Bits`, hashed in `Sig.hash`). Never inserts into `m.types` (which
+/// feeds `Unit.types`; only upgraded body bytes change `solved_hash`), so a const whose type is absent stays unknown to proof.
+priv fn plan_attach_sig_consts(mut m: compiler.BirModule, unit_refs: Vec<blood.UnitRef>, env: blood.Sigs) {
+    for id: u64 in 0..unit_refs.len() {
+        let blood.UnitRef.Slot { slot: sp, type_args, evidence } = unit_refs[id] else { continue }
+        if sp.slots.len() != 1 || type_args.len() != 0 || evidence.len() != 0 { continue }
+        if id >= m.refs.len() || !(m.refs[id] is compiler.BirRef.Callee) { continue }
+        if m.consts.any(|c: compiler.BirConstDef| -> bool { c.def == id.to_u32() }) { continue }
+        let si = sp.slots[0].to_u64()
+        if si >= env.slot.len() { continue }
+        let row = env.slot[si].to_u64()
+        if row >= env.sig_count() { continue }
+        let sig = env.sig_view(row)
+        if sig.generics.len() != 0 { continue }
+        let blood.SigNode.Const { ty, value: blood.SigConstValue.Bits { bits }, .. } = sig.node else { continue }
+        let ti = blood.Ordinal.index(ty)
+        if ti >= sig.types.nodes.len() { continue }
+        let tnode = sig.types.nodes[ti]
+        let spec: Option<(compiler.BirTypeNode, compiler.BirConstNode)> = match tnode {
+            blood.TyNode.Bool => if bits <= 1u64 {
+                Option.Some { value: (compiler.BirTypeNode.Bool, compiler.BirConstNode.Bool { value: bits != 0u64 }) }
+            } else { Option.None }
+            blood.TyNode.Int => match bir_scalar_of(tnode) {
+                Option.Some { value: sc } => if !compiler.is_float(sc) && compiler.canonical_scalar_bits(sc, bits) == bits {
+                    let w = compiler.bit_width(sc)
+                    if w > 0u64 && w <= 64u64 {
+                        let masked = bits & (std.u64.MAX >> (64u64 - w))
+                        Option.Some { value: (compiler.BirTypeNode.Scalar { scalar: sc }, compiler.BirConstNode.Scalar { scalar: sc, bits: masked }) }
+                    } else { Option.None }
+                } else { Option.None }
+                Option.None => Option.None
+            }
+            blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Float | blood.TyNode.Str
+            | blood.TyNode.Named | blood.TyNode.Param | blood.TyNode.Slice | blood.TyNode.Array
+            | blood.TyNode.Tuple | blood.TyNode.Simd | blood.TyNode.Buf | blood.TyNode.Fn
+            | blood.TyNode.Closure | blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Variant
+            | blood.TyNode.Infer => Option.None
+        }
+        let Option.Some { value: (want_ty, node) } = spec else { continue }
+        let tid_o: Option<u32> = for k: u64 in 0..m.types.len() {
+            if std.Eq.eq(m.types[k], want_ty) { break Option.Some { value: k.to_u32() } }
+        } else { Option.None }
+        let Option.Some { value: tid } = tid_o else { continue }
+        let init_fn = compiler.BirFunction { counted: Option.None, def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 0, slots: [], reg_types: [], blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+        let at = m.baked.len().to_u32()
+        m.baked.push(node)
+        m.const_order.push(id.to_u32())
+        m.consts.push(compiler.BirConstDef { def: id.to_u32(), ty: tid, init_fn, value: Option.None, blob: Option.None, baked: Option.Some { value: compiler.BirConstValue.Value { value: at } } })
+    }
+}
+
+/// Planned -> `emit_bir` -> `infer_and_verify_unit` -> the unit's bytes.
+priv fn plan_finish(move write_env: blood.cfg.WriteEnv, move planned: blood.cfg.Planned, move abi_memo: Option<compiler.AbiMemo>, g: blood.cfg.Cfg, type_args: Vec<blood.TyTree>, env: blood.Sigs, has_linear: bool, timed: bool, mut timing: PlanUnitTiming) -> PlanUnitResult fails { blood.Unsupported, std.Malformed, compiler.InvalidBir } {
+    let t_emit = plan_clock(timed)
+    let f_raw = try { blood.cfg.emit_bir(write_env, planned)? } catch { gap => fail write_gap_from(gap) }
+    timing.emit_bir_ns = plan_elapsed(timed, t_emit)
+    // `plan_attach_sig_consts` only appends `baked`/`const_order`/`consts`, leaving `abi_memo` valid.
+    plan_attach_sig_consts(mut write_env.module, write_env.unit_refs, env)
+    let t_verify = plan_clock(timed)
+    let f = try {
+        match move abi_memo {
+            Option.Some { value: abi } => blood.prove.infer_and_verify_unit_with_abi(write_env.module, move abi, move f_raw)?
+            Option.None => blood.prove.infer_and_verify_unit(write_env.module, move f_raw)?
+        }
+    } catch {
+        blood.prove.BirFault { kind: blood.prove.VerifyKind.Structural { rule }, .. } => fail compiler.InvalidBir { rule }
+        blood.prove.BirFault { kind: blood.prove.VerifyKind.Proof { .. }, origin, .. } => fail blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.Malformed }, site: blood.prove.origin_site(origin) }
+        blood.prove.BirFault { kind: blood.prove.VerifyKind.Ownership { rule }, origin, .. } => fail blood.Unsupported { feature: blood.Feature.Ownership, site: blood.prove.origin_site(origin), rule: blood.prove.own_rule_code(rule) }
+    }
+    timing.bir_verify_ns = plan_elapsed(timed, t_verify)
+    let frames = plan_frames_for(write_env.module, f, planned.plan.temps.flags, planned.plan.loans.rows.len().to_u32())?
+    let strings: Vec<str> = write_env.module.strings
+    let index = compiler.TableIndex.new()
+    let t_write = plan_clock(timed)
+    let (function, body) = write_exact_table_owned(move f, move frames, mut strings, mut index, 0)?
+    timing.write_table_ns = plan_elapsed(timed, t_write)
+    let forwarded_caps: u32 = 0
+    for (_, target) in write_env.forwarded_calls { forwarded_caps |= target.forwarded_caps }
+    for call in g.spliced_calls { forwarded_caps |= call.forwarded_caps }
+    let hash = solved_hash(strings, write_env.module.types, write_env.unit_refs, body, type_args, g.header.group, forwarded_caps)?
+    let unit = blood.Unit { hash, strings, types: write_env.module.types, refs: write_env.unit_refs, body, type_args: type_args.clone(), group: g.header.group, forwarded_caps }
+    PlanUnitResult { unit, has_linear, function, timing }
+}
+
+/// `lu`'s body: the function `plan_unit` handed back with the bytes it packed, checked against
+/// `lu` exactly as `decode_unit_frame` checks a frame it reads, or else `decode_unit_body`.
+/// Reading the packed bytes back yields the same function bit for bit. A read rewrites only slot
+/// ownership, from frames `plan_frames_for` copies off these slots, and `guarded`, set on a
+/// `.Lexical` slot a flagged drop names; `infer_and_verify_unit` refuses every `.Lexical` or
+/// `guarded` slot before planning packs it.
+pub fn unit_body_or_decode(lu: LinkUnit, move planned: Option<compiler.BirFunction>) -> compiler.BirFunction fails { blood.Unsupported, std.Malformed } {
+    let f = match move planned {
+        .Some(function) => function
+        .None => return decode_unit_body(lu)?
+    }
+    if lu.refs.len() != lu.unit.refs.len() || f.def.to_u64() >= lu.refs.len() { fail link_stop(LinkStop.BadFrame) }
+    match lu.refs[f.def.to_u64()] { Option.Some(value) => if value.eq(lu.id) { f } else { fail link_stop(LinkStop.BadFrame) }, Option.None => fail link_stop(LinkStop.BadFrame) }
+}
+
+/// The planned, emitted and proof-inferred BIR `plan_unit` judges, for a caller that needs to
+/// inspect which checked trap operations the proof left unproved.
+pub fn plan_unit_bir(checked: blood.own.CheckedBody, env: blood.Sigs) -> Option<compiler.BirFunction> {
+    try {
+        let g = checked.cfg
+        let st = plan_start(g, env)?
+        let write_env = st.write_env
+        let extern_sigs: Map<blood.cfg.OpId, compiler.CSignature> = Map.new()
+        for i: u64 in 0..g.ops.rows.len() {
+            if g.ops.rows[i] is blood.cfg.Op.Call {
+                let found = blood.check.foreign_call_sig(env, write_env, g, g.ops.rows[i])?
+                if found is Option.Some { value: sig } { extern_sigs.insert(blood.Ordinal.of(i), sig) }
+            }
+        }
+        let planned = blood.own.plan_cfg(g, env, checked.domains, checked.mode, checked.flow, checked.live, checked.facts, extern_sigs, mut write_env)?
+        let raw = blood.cfg.emit_bir(write_env, planned)?
+        plan_attach_sig_consts(mut write_env.module, write_env.unit_refs, env)
+        let f = blood.prove.infer_and_verify_unit(write_env.module, raw)?
+        Option.Some { value: f }
+    } catch {
+        blood.Unsupported { .. }
+        | std.Malformed { .. }
+        | compiler.InvalidBir { .. }
+        | blood.prove.BirFault { .. }
+        | blood.check.ForeignCallGap.Declaration
+        | blood.check.ForeignCallGap.Refused
+        | blood.cfg.WriteGap.SlotRows
+        | blood.cfg.WriteGap.Shape
+        | blood.cfg.WriteGap.Expansion
+        | blood.cfg.WriteGap.Place
+        | blood.cfg.WriteGap.Control
+        | blood.cfg.WriteGap.Call
+        | blood.cfg.WriteGap.Arena
+        | blood.cfg.WriteGap.At { .. } => Option.None
+    }
+}
+
+/// Plans a body the one-model checker decided (`blood.own`), over the very graph it judged: its
+/// foreign C calls resolved once, then `blood.own.plan_cfg`, emit and proof.
+pub fn plan_unit(checked: blood.own.CheckedBody, type_args: Vec<blood.TyTree>, env: blood.Sigs, timed: bool = false) -> PlanUnitResult fails { blood.Unsupported, std.Malformed, compiler.InvalidBir } {
+    let g = checked.cfg
+    let st = plan_start(g, env, timed)?
+    let timing = PlanUnitTiming { translate_types_ns: st.translate_types_ns }
+    let write_env = st.write_env
+    let extern_sigs: Map<blood.cfg.OpId, compiler.CSignature> = Map.new()
+    for i: u64 in 0..g.ops.rows.len() {
+        if g.ops.rows[i] is blood.cfg.Op.Call {
+            let found = try { blood.check.foreign_call_sig(env, write_env, g, g.ops.rows[i])? } catch { gap => fail foreign_gap_from(gap) }
+            if found is Option.Some { value: sig } { extern_sigs.insert(blood.Ordinal.of(i), sig) }
+        }
+    }
+    let t_cfg = plan_clock(timed)
+    let (planned, abi_memo) = blood.own.plan_cfg_with_memo(g, env, checked.domains, checked.mode, checked.flow, checked.live, checked.facts, extern_sigs, mut write_env)?
+    timing.plan_cfg_ns = plan_elapsed(timed, t_cfg)
+    plan_finish(write_env, planned, move abi_memo, g, type_args, env, st.has_linear, timed, mut timing)?
+}

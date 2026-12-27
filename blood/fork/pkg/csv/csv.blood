@@ -1,0 +1,1150 @@
+namespace csv
+
+/// How a field's bytes sit in `data[start..end]`: raw, between quotes, or with `""` to collapse.
+@derive(Eq, Show, Copy)
+pub enum Quoting { Plain, Quoted, Escaped }
+
+/// One field of a record as byte bounds into `data`; quoted spans exclude their outer quote bytes.
+@derive(Eq, Show, Copy)
+pub struct FieldSpan { pub start: u64, pub end: u64, pub quoting: Quoting }
+
+/// Borrow the raw slice of `data` bounded by `sp` (`data[sp.start..sp.end]`, safely clamped to
+/// empty if out of range, zero traps). For `Quoting.Escaped`, pass the span to [[unescape_into]].
+@inline(always)
+@overflow(wrap)
+pub fn FieldSpan.slice(sp: FieldSpan, data: [u8]) -> [u8] {
+    if sp.start <= sp.end && sp.end <= data.len { data[sp.start..sp.end] } else { data[0..0] }
+}
+
+/// Record syntax and explicit overflow-proof bounds. `delimiter` must differ from `quote`, `\n`,
+/// and `\r`; `strict_quotes` rejects bare quotes inside unquoted fields and text after a closing quote.
+@derive(Eq, Show, Copy)
+pub struct Options {
+    pub delimiter: u8 = ','
+    pub quote: u8 = '"'
+    pub strict_quotes: bool = false
+    pub max_field_bytes: u64 = 16_777_216
+    pub max_fields_per_row: u64 = 65_536
+    /// Track exact 1-based line numbers on every [[Row]] and [[ScanStats]] (default `true`).
+    /// When `false`, whole-buffer/cursor/row-visitor hot loops skip newline counting (`Row.line`
+    /// and `ScanStats.line` are `0`), while errors still compute exact 1-based lines lazily;
+    /// [[StreamReader]] always tracks exact stream lines across compacted chunks.
+    pub track_lines: bool = true
+}
+
+/// RFC 4180: comma, `"`, 16 MiB fields, 65,536 fields a row.
+pub fn Options.rfc4180() -> Options { Options {} }
+
+/// Tab-separated: tab, `"`, the same caps.
+pub fn Options.tsv() -> Options { Options { delimiter: '\t' } }
+
+/// A record the parser cannot read, with the 1-based line and byte offset the trouble starts at.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    UnclosedQuote { line: u64, offset: u64 }
+    BareQuote { line: u64, offset: u64 }
+    TrailingAfterQuote { line: u64, offset: u64 }
+    FieldTooLarge { line: u64, offset: u64 }
+    TooManyFields { line: u64, offset: u64 }
+}
+
+/// One parsed record: next byte offset, field count, and 1-based line of the next record.
+@derive(Eq, Show, Copy)
+pub struct Row { pub next: u64, pub fields: u64, pub line: u64 }
+
+/// Whole-buffer totals from [[scan_all]]: records, fields, and 1-based line after the last record.
+@derive(Eq, Show, Copy)
+pub struct ScanStats { pub rows: u64, pub fields: u64, pub line: u64 }
+
+/// Prefix record count returned by [[count_rows_prefix]] for chunked streaming counters.
+@derive(Eq, Show, Copy)
+pub struct CountResult { pub consumed: u64, pub rows: u64, pub line: u64 }
+
+/// Zero-allocation field and record consumer monomorphized into [[Cursor.scan_row]] and [[scan_all]].
+/// When `unescape` returns `true`, `Quoting.Escaped` fields arrive in `field` already collapsed
+/// (`""` -> `"`) from a hoisted scratch slice; span-only sinks return `false` for zero unescape work.
+/// `unescape` is sampled once at entry to each scan, [[fold_all]], [[StreamReader.drain_sink]],
+/// feed (including [[StreamReader.feed_projected]]), or finish call; toggling it in `on_field`,
+/// `on_row`, or [[PlainSink]] / [[QuotedSink]] callbacks takes effect on the next call, not
+/// mid-pass.
+pub trait FieldSink {
+    fn unescape(s: Self) -> bool
+    fn on_field(mut s: Self, field: [u8], opts: Options, span: FieldSpan)
+    fn on_row(mut s: Self, row: Row)
+}
+
+/// Zero-allocation record visitor monomorphized into [[scan_rows]] and [[fold_rows]].
+/// Receives the source buffer, active options, completed [[Row]], and a borrowed `[FieldSpan]`
+/// slice backed by a reusable stack batch buffer (zero heap allocations for normal rows).
+pub trait RowSink {
+    fn on_row(mut s: Self, data: [u8], opts: Options, row: Row, fields: [FieldSpan])
+}
+
+/// Sink discarding field spans while validating syntax and counting records and lines.
+@derive(Copy)
+pub struct NoopSink {}
+
+impl FieldSink for NoopSink {
+    @inline
+    fn unescape(_s: NoopSink) -> bool { false }
+    @inline
+    fn on_field(mut _s: NoopSink, _field: [u8], _opts: Options, _span: FieldSpan) {}
+    @inline
+    fn on_row(mut _s: NoopSink, _row: Row) {}
+}
+
+impl FieldSink for Vec<FieldSpan> {
+    @inline(always)
+    fn unescape(_s: Vec<FieldSpan>) -> bool { false }
+    @inline(always)
+    fn on_field(mut s: Vec<FieldSpan>, _field: [u8], _opts: Options, span: FieldSpan) { s.push(span) }
+    @inline(always)
+    fn on_row(mut _s: Vec<FieldSpan>, _row: Row) {}
+}
+
+/// One record's field bytes owned in a single reused buffer: `field(i)` is field `i` with `""`
+/// collapsed, `raw()` the row run the fields were copied from, and `byte_len()` their total.
+///
+/// Reused across rows, an owned read allocates only when a wider row or more fields arrive:
+/// quoted fields cost one tail copy of the row's byte run plus one bounds pair per field (never a
+/// copy per field), and only a field carrying `""` is rewritten, straight from the parse buffer
+/// into this record's tail. Bounds pairs are plain stores into a fixed-length table.
+pub struct OwnedRecord {
+    priv buf: std.bytes.Bytes
+    priv offs: Vec<u64>
+    priv raw_len: u64
+    priv total: u64
+    priv nfields: u64
+    priv clean: bool
+    priv clean_delim: u8
+    priv clean_quote: u8
+    priv spans: Vec<FieldSpan>
+}
+
+/// An empty record; the first [[for_each_record]] or [[Cursor.next_record]] sizes it to the row.
+pub fn OwnedRecord.new() -> OwnedRecord {
+    OwnedRecord {
+        buf: std.bytes.Bytes.new(), offs: Vec.new<u64>(), raw_len: 0, total: 0, nfields: 0,
+        clean: false, clean_delim: 0u8, clean_quote: 0u8, spans: Vec.new<FieldSpan>(),
+    }
+}
+
+/// An empty record with room for one record of roughly `bytes` field bytes.
+pub fn OwnedRecord.with_capacity(bytes: u64) -> OwnedRecord {
+    let r = OwnedRecord.new()
+    r.buf.resize(if bytes > 64u64 { bytes + 64u64 } else { 128u64 }, 0u8)
+    r.offs = Vec.filled(128u64, 0u64)
+    r
+}
+
+/// How many fields the record holds.
+@inline
+pub fn OwnedRecord.len(r: OwnedRecord) -> u64 { r.nfields }
+
+/// Whether the record holds no field at all (a blank line is one such record).
+@inline
+pub fn OwnedRecord.is_empty(r: OwnedRecord) -> bool { r.nfields == 0 }
+
+/// The record's total field bytes, `""` already collapsed.
+@inline
+pub fn OwnedRecord.byte_len(r: OwnedRecord) -> u64 { r.total }
+
+/// The row's contiguous byte run as copied from the parse buffer (delimiters and outer quotes
+/// included). A field carrying `""` is rewritten into the buffer's tail, so it is not part of
+/// this run; read fields through [[OwnedRecord.field]].
+@inline
+pub fn OwnedRecord.raw(r: OwnedRecord) -> [u8] { r.buf.view_range(0, r.raw_len) }
+
+/// Field `i` as owned bytes, `""` collapsed, or empty past the last field.
+@inline
+@overflow(wrap)
+pub fn OwnedRecord.field(r: OwnedRecord, i: u64) -> [u8] {
+    if i >= r.nfields { return r.buf.view_range(0, 0) }
+    let offs = r.offs.view_of()
+    r.buf.view_range(offs[i * 2], offs[i * 2 + 1])
+}
+
+/// Drop every field, keeping the buffer and its bounds table for the next record.
+@inline
+pub fn OwnedRecord.clear(mut r: OwnedRecord) {
+    r.nfields = 0; r.total = 0; r.raw_len = 0; r.clean = false
+}
+
+@cold
+priv fn record_buf_grow(mut r: OwnedRecord, want: u64) {
+    let next = if r.buf.len() == 0 { 256 } else { r.buf.len() * 2 }
+    if next < want { next = want }
+    r.buf.resize(next, 0u8)
+}
+
+@cold
+priv fn record_reserve_slow(mut r: OwnedRecord, fields: u64) {
+    let cap = if r.offs.len() == 0 { 16 } else { r.offs.len() / 2 }
+    while cap < fields { cap = cap * 2 }
+    r.offs = Vec.filled(cap * 2, 0u64)
+}
+
+@inline(always)
+priv fn record_reserve(mut r: OwnedRecord, fields: u64) {
+    if r.offs.len() < fields * 2 { record_reserve_slow(mut r, fields) }
+}
+
+@cold
+@overflow(wrap)
+priv fn record_fill_escaped(mut buf: std.bytes.Bytes, raw: [u8], qch: u8, tail: u64) -> (u64, u64, u64) {
+    let t_want = tail + raw.len + 64
+    if buf.len() < t_want {
+        let next = if buf.len() * 2 > t_want { buf.len() * 2 } else { t_want }
+        buf.resize(next, 0u8)
+    }
+    let dst = buf.slice_mut(tail, buf.len())
+    let w = unescape_to_slice(raw, qch, mut dst)
+    (tail, w, tail + w)
+}
+
+/// Fill `r` from one record's borrowed `fields`: one copy of the row's byte run (a single
+/// 64-byte store for a short row), then one bounds pair per field. A field carrying `""` is
+/// unescaped straight from `data` into the buffer tail, so no field is ever copied twice.
+@inline
+@overflow(wrap)
+priv fn record_fill(mut r: OwnedRecord, data: [u8], fields: [FieldSpan], qch: u8) {
+    let n = fields.len
+    r.nfields = 0; r.total = 0; r.raw_len = 0; r.clean = false
+    if n == 0 { return }
+    let first = fields[0]
+    let last = fields[n - 1]
+    let lo = if first.quoting is .Plain || first.start == 0 { first.start } else { first.start - 1 }
+    let hi = if last.quoting is .Plain || last.end >= data.len { last.end } else { last.end + 1 }
+    let need = if hi > lo { hi - lo } else { 0 }
+    let want = need + 64
+    if r.buf.len() < want {
+        record_buf_grow(mut r, want)
+    }
+    if need <= 64 && lo + 64 <= data.len {
+        let row64 = r.buf.slice_mut(0, 64)
+        std.simd.u8x64.store(std.simd.u8x64.load(data, lo), mut row64, 0)
+    } else if need <= 128 && lo + 128 <= data.len && r.buf.len() >= 128 {
+        let src128 = data[lo..lo + 128]
+        let dst128 = r.buf.slice_mut(0, 128)
+        std.simd.u8x64.store(std.simd.u8x64.load(src128, 0), mut dst128, 0)
+        std.simd.u8x64.store(std.simd.u8x64.load(src128, 64), mut dst128, 64)
+    } else if need > 0 {
+        r.buf.copy_from_slice(0, data, lo, need)
+    }
+    r.raw_len = need
+    record_reserve(mut r, n)
+    // Write-only view of the bounds table: every pair is stored, none is read back here.
+    let _offs = r.offs.slice_mut(0, n * 2)
+    let tail = want
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let sp = fields[i]
+        let o = i * 2
+        if sp.quoting is .Escaped && sp.start < sp.end {
+            let (at, w, nt) = record_fill_escaped(mut r.buf, data[sp.start..sp.end], qch, tail)
+            _offs[o] = at
+            _offs[o + 1] = at + w
+            total += w
+            tail = nt
+        } else {
+            _offs[o] = sp.start - lo
+            _offs[o + 1] = sp.end - lo
+            total += sp.end - sp.start
+        }
+        i += 1
+    }
+    r.nfields = n
+    r.total = total
+}
+
+/// Cached 64-byte structural masks reused across rows inside one block (`nl = lf | cr`).
+@derive(Copy)
+priv struct Block { priv base: u64, priv delim: u64, priv quote: u64, priv lf: u64, priv cr: u64 }
+
+/// Reusable cursor caching the current 64-byte structural block and growable unescape scratch
+/// across rows of one buffer. Mutating `at`, switching delimiter/quote, or passing a shorter slice
+/// invalidates the block cache safely.
+pub struct Cursor {
+    pub at: u64
+    pub line: u64
+    priv anchor: LineOrigin
+    priv blk: Block
+    priv mask_at: u64
+    priv delim: u8
+    priv quote: u8
+    priv valid: bool
+    priv ubuf: UnescBuf
+}
+
+/// Start a cursor at byte offset `at` (typically `0`) and 1-based `line` (typically `1`).
+@inline
+pub fn Cursor.new(at: u64, line: u64) -> Cursor {
+    Cursor {
+        at,
+        line,
+        anchor: LineOrigin { at, line },
+        blk: Block { base: 0, delim: 0, quote: 0, lf: 0, cr: 0 },
+        mask_at: 0,
+        delim: 0,
+        quote: 0,
+        valid: false,
+        ubuf: unesc_buf_new(),
+    }
+}
+
+@inline(always)
+priv fn save_cursor(mut c: Cursor, at: u64, line: u64, b: Block, keep: bool, dch: u8, qch: u8) {
+    c.at = at; c.line = line
+    if keep { c.blk = b; c.mask_at = at; c.delim = dch; c.quote = qch }
+    c.valid = keep
+}
+
+@inline(always)
+priv fn reset_cursor(mut c: Cursor, at: u64, line: u64) {
+    c.at = at; c.line = line; c.anchor = LineOrigin { at, line }; c.valid = false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn emit_delim_mask<S: FieldSink>(mut sink: S, data: [u8], o: Options, base: u64, mask: u64, mut fstart: u64) -> u64 {
+    let d = mask; let cnt = d.popcount()
+    while d != 0 {
+        let stop = base + (d.trailing_zeros() & 63); d = d.clear_lowest()
+        emit_clamped(mut sink, data, o, fstart, stop, .Plain); fstart = stop + 1
+    }
+    cnt
+}
+
+@inline
+@overflow(wrap)
+priv fn cursor_try_plain_row<S: FieldSink>(mut c: Cursor, data: [u8], o: Options, track: bool, mut sink: S) -> Option<Row> {
+    let at = c.at; let line = c.line
+    if is_bad_opts(data.len, o) || at > data.len - 64 || (line == 0 && track) { return .None }
+    let dch = o.delimiter; let qch = o.quote; let lim64 = data.len - 64; let pb = c.blk
+    if !(c.valid && c.mask_at == at && c.delim == dch && c.quote == qch && at >= pb.base && at - pb.base < 64 && pb.base <= lim64) {
+        let v = std.simd.u8x64.load(data[at..at + 64], 0)
+        if ((v == qch) | (v == '\r')).any() { return .None }
+        pb = Block { base: at, delim: (v == dch).bitmask(), quote: 0, lf: (v == '\n').bitmask(), cr: 0 }
+    } else if pb.quote != 0 || pb.cr != 0 { return .None }
+    let shift = ALL << ((at - pb.base) & 63); let lf0 = pb.lf & shift
+    let fs = at; let rf: u64 = 0; let stop: u64 = 0; let end_blk = pb; let blk_ok = true
+    if lf0 != 0 {
+        let ebit = lf0.trailing_zeros() & 63
+        rf = emit_delim_mask(mut sink, data, o, pb.base, pb.delim & shift & ((1u64 << ebit) - 1), mut fs)
+        stop = pb.base + ebit
+    } else {
+        let b1 = pb.base + 64; let sfrom = b1
+        let lim = if o.max_field_bytes < o.max_fields_per_row { o.max_field_bytes } else { o.max_fields_per_row - 1 }
+        let cap = if data.len - at > lim { at + lim } else { data.len }
+        if b1 <= lim64 && lim >= 128 {
+            let v1 = std.simd.u8x64.load(data[b1..b1 + 64], 0)
+            if ((v1 == qch) | (v1 == '\r')).any() { return .None }
+            let lf1 = (v1 == '\n').bitmask()
+            if lf1 != 0 {
+                let d1 = (v1 == dch).bitmask(); let e1 = lf1.trailing_zeros() & 63
+                rf = emit_delim_mask(mut sink, data, o, pb.base, pb.delim & shift, mut fs)
+                rf += emit_delim_mask(mut sink, data, o, b1, d1 & ((1u64 << e1) - 1), mut fs)
+                stop = b1 + e1; end_blk = Block { base: b1, delim: d1, quote: 0, lf: lf1, cr: 0 }
+            } else { sfrom = b1 + 64 }
+        }
+        if stop == 0 {
+            let hit = if sfrom < cap { std.bytes.find_byte3(data, sfrom, cap, '\n', qch, '\r') } else { cap }
+            if hit >= cap || data[hit] != '\n' { return .None }
+            rf = emit_delim_mask(mut sink, data, o, pb.base, pb.delim & shift, mut fs)
+            let p = b1
+            while p <= lim64 && p + 64 <= hit { rf += emit_delim_mask(mut sink, data, o, p, std.bytes.mask64(data, p, dch), mut fs); p += 64 }
+            while p < hit { if data[p] == dch { emit_clamped(mut sink, data, o, fs, p, .Plain); rf += 1; fs = p + 1 }; p += 1 }
+            blk_ok = false; stop = hit
+        }
+    }
+    if rf != 0 || stop != fs { rf += 1; emit_clamped(mut sink, data, o, fs, stop, .Plain) }
+    let next = stop + 1; let nline: u64 = if track { line + 1 } else { 0 }
+    let row = Row { next, fields: rf, line: nline }
+    FieldSink.on_row(mut sink, row)
+    if line != 0 { c.anchor = LineOrigin { at, line } }
+    save_cursor(mut c, next, nline, end_blk, blk_ok && next - end_blk.base < 64, dch, qch)
+    .Some(row)
+}
+
+/// Scan one record from `c.at` into `sink`, reusing `c`'s cached 64-byte structural block and
+/// growable unescape scratch buffer with zero per-field heap allocations.
+@overflow(wrap)
+pub fn Cursor.scan_row<S: FieldSink>(mut c: Cursor, data: [u8], o: Options, mut sink: S) -> Option<Row> fails { Error } {
+    let unesc = unescape_mode(sink)
+    let at = c.at
+    if at >= data.len { return .None }
+    if data[at] != o.quote && cursor_try_plain_row(mut c, data, o, o.track_lines, mut sink) is .Some(row) { return .Some(row) }
+    let dch = o.delimiter; let qch = o.quote
+    let b_valid = false
+    let b = Block { base: 0, delim: 0, quote: 0, lf: 0, cr: 0 }
+    if !is_bad_opts(data.len, o) && at <= data.len - 64 {
+        let lim64 = data.len - 64
+        if c.valid && c.mask_at == at && c.delim == dch && c.quote == qch && at >= c.blk.base && at - c.blk.base < 64 && c.blk.base <= lim64 {
+            b = c.blk
+            b_valid = true
+        }
+    }
+    let line = c.line
+    let origin = if line != 0 {
+        LineOrigin { at: at, line }
+    } else {
+        c.anchor
+    }
+    let start_line = if line == 0 && o.track_lines {
+        line_at(data, c.anchor.at, c.anchor.line, at)
+    } else {
+        line
+    }
+    let plan = ScanPlan { start_at: at, start_line, origin, base_offset: 0, blk: b, blk_valid: b_valid }
+    let res = scan_direct(data, mut sink, mut plan, o, unesc, mut c.ubuf, OneRow {})?
+    if line != 0 {
+        c.anchor = origin
+    }
+    save_cursor(mut c, res.consumed, res.line, plan.blk, plan.blk_valid, dch, qch)
+    .Some(Row { next: res.consumed, fields: res.fields, line: res.line })
+}
+
+/// Fold every record of `data` through an owned `sink` by value: the owned-sink counterpart of
+/// [[scan_all]], driven by the same one [[scan_core]] pass. `o.track_lines` picks the compile-time
+/// line policy, so the lazy pass carries no line counter at all.
+pub fn fold_all<S: FieldSink>(data: [u8], o: Options, move sink_in: S) -> (ScanStats, S) fails { Error } {
+    let sink = move sink_in
+    let stats = scan_all(data, o, mut sink)?
+    (stats, move sink)
+}
+
+@inline @overflow(wrap)
+priv fn plain_all_kind(data: [u8], o: Options) -> u8 {
+    let n = data.len
+    if n == 0 || !can_probe(o) { return 0u8 }
+    let sn = if n < 256 { n } else { 256 }
+    let hit = std.bytes.find_byte2(data, 0, sn, o.quote, '\r')
+    if hit < sn && (data[hit] != '\r' || std.bytes.find_byte(data, hit, sn, o.quote) < sn) { return 0u8 }
+    let has_cr = hit < sn
+    if n <= 256 { return if n <= o.max_field_bytes && n < o.max_fields_per_row { if has_cr { 2u8 } else { 1u8 } } else { 0u8 } }
+    let e = bounded_end(data, o, has_cr)
+    if e == 0 { return 0u8 }
+    let ok = e <= 256 || (if has_cr { std.bytes.find_byte(data, 256, e, o.quote) == e } else { std.bytes.find_byte2(data, 256, e, o.quote, '\r') == e })
+    if !ok { 0u8 } else if has_cr { 2u8 } else { 1u8 }
+}
+
+@overflow(wrap)
+priv fn scan_plain<S: FieldSink, L: LinePolicy, C: CrMode>(data: [u8], o: Options, start_line: u64, mut sink: S, lp: L, crm: C) -> ScanStats {
+    let track = LinePolicy.enabled(lp); let allow_cr = CrMode.allow(crm); let dch = o.delimiter; let n = data.len
+    let rows: u64 = 0; let total: u64 = 0; let fs: u64 = 0; let rf: u64 = 0; let base: u64 = 0; let prev_cr: u64 = 0
+    if n >= 64 {
+        let lim64 = n - 64
+        while base <= lim64 {
+            let v = std.simd.u8x64.load(data, base)
+            let d_all = (v == dch).bitmask(); let lf = (v == '\n').bitmask()
+            let cr: u64 = if allow_cr { (v == '\r').bitmask() } else { 0 }
+            let nl = if allow_cr { cr | (lf & ~((cr << 1) | prev_cr)) } else { lf }
+            let crlf: u64 = if allow_cr { crlf_mask(data, base, lf, cr) } else { 0 }
+            while nl != 0 {
+                let ebit = nl.trailing_zeros() & 63; nl = nl.clear_lowest()
+                let before = (1u64 << ebit) - 1; let dm = d_all & before
+                if dm != 0 { rf += emit_delim_mask(mut sink, data, o, base, dm, mut fs); d_all = d_all & ~before }
+                let stop = base + ebit
+                if rf != 0 || stop != fs { rf += 1; emit_clamped(mut sink, data, o, fs, stop, .Plain) }
+                let next = if allow_cr { stop + 1 + ((crlf >> ebit) & 1) } else { stop + 1 }
+                rows += 1; total += rf
+                FieldSink.on_row(mut sink, Row { next, fields: rf, line: if track { start_line + rows } else { 0 } })
+                fs = next; rf = 0
+            }
+            if d_all != 0 { rf += emit_delim_mask(mut sink, data, o, base, d_all, mut fs) }
+            if allow_cr { prev_cr = cr >> 63 }
+            base += 64
+        }
+    }
+    if allow_cr && prev_cr != 0 && base < n && data[base] == '\n' { base += 1 }
+    while base < n {
+        let b = data[base]
+        if b == dch { emit_clamped(mut sink, data, o, fs, base, .Plain); rf += 1; fs = base + 1; base += 1 }
+        else if b == '\n' || (allow_cr && b == '\r') {
+            if rf != 0 || base != fs { emit_clamped(mut sink, data, o, fs, base, .Plain); rf += 1 }
+            let next = if allow_cr && b == '\r' { skip_cr(data, base) } else { base + 1 }
+            rows += 1; total += rf
+            FieldSink.on_row(mut sink, Row { next, fields: rf, line: if track { start_line + rows } else { 0 } })
+            fs = next; rf = 0; base = next
+        } else { base += 1 }
+    }
+    let line = if track { start_line + rows } else { 0 }
+    if rf != 0 || n != fs {
+        emit_clamped(mut sink, data, o, fs, n, .Plain); rf += 1
+        FieldSink.on_row(mut sink, Row { next: n, fields: rf, line })
+        rows += 1; total += rf
+    }
+    ScanStats { rows, fields: total, line }
+}
+
+/// Scan every record of `data` into `sink` using linear 64-byte block streaming and reusable
+/// growable unescape scratch.
+pub fn scan_all<S: FieldSink>(data: [u8], o: Options, mut sink: S) -> ScanStats fails { Error } {
+    let unesc = unescape_mode(sink)
+    if data.len == 0 { return ScanStats { rows: 0, fields: 0, line: if o.track_lines { 1 } else { 0 } } }
+    let pk = plain_all_kind(data, o)
+    if pk == 1u8 {
+        return if o.track_lines { scan_plain(data, o, 1, mut sink, EagerLinePolicy {}, NoCr {}) }
+               else { scan_plain(data, o, 1, mut sink, LazyLinePolicy {}, NoCr {}) }
+    }
+    if pk == 2u8 {
+        return if o.track_lines { scan_plain(data, o, 1, mut sink, EagerLinePolicy {}, AnyCr {}) }
+               else { scan_plain(data, o, 1, mut sink, LazyLinePolicy {}, AnyCr {}) }
+    }
+    let plan = scan_plan(1, 0)
+    let ubuf = unesc_buf_new()
+    let res = scan_direct(data, mut sink, mut plan, o, unesc, mut ubuf, AllRows {})?
+    ScanStats { rows: res.rows, fields: res.fields, line: res.line }
+}
+
+/// Parse the next record from `c.at` into `spans` (cleared first), reusing `c`'s cached 64-byte
+/// structural block across rows. `.None` at EOF; on error `c` is left untouched.
+pub fn Cursor.next_row(mut c: Cursor, data: [u8], opts: Options, mut spans: Vec<FieldSpan>) -> Option<Row> fails { Error } {
+    spans.clear()
+    try { c.scan_row(data, opts, mut spans)? } catch {
+        e => { spans.clear(); fail e },
+    }
+}
+
+/// Parse one record starting at byte `at` into `spans` (cleared first); `.None` at EOF.
+pub fn parse_row(data: [u8], at: u64, opts: Options, line: u64, mut spans: Vec<FieldSpan>) -> Option<Row> fails { Error } {
+    let cur = Cursor.new(at, line); cur.next_row(data, opts, mut spans)?
+}
+
+/// Parse the next record from `c.at` into an owned [[OwnedRecord]], reusing the cursor's cached
+/// 64-byte structural block. `.None` at EOF; on error `c` is left untouched.
+pub fn Cursor.next_record(mut c: Cursor, data: [u8], opts: Options, mut rec: OwnedRecord) -> Option<Row> fails { Error } {
+    record_step(mut c, data, opts, mut rec)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn write_plain_offs(mut _offs: [u64], at: u64, base: u64, mask: u64, mut fs: u64, mut i: u64) {
+    let d = mask
+    while d != 0 {
+        let s = base + (d.trailing_zeros() & 63); d = d.clear_lowest()
+        _offs[i] = fs - at; _offs[i + 1] = s - at; i += 2; fs = s + 1
+    }
+}
+
+@inline @overflow(wrap)
+priv fn record_try_plain_row(mut c: Cursor, data: [u8], o: Options, mut r: OwnedRecord) -> Option<Row> {
+    let at = c.at; let line = c.line; let track = o.track_lines
+    if is_bad_opts(data.len, o) || at > data.len - 64 || (line == 0 && track) { return .None }
+    let dch = o.delimiter; let qch = o.quote; let lim64 = data.len - 64; let pb = c.blk
+    if !(c.valid && c.mask_at == at && c.delim == dch && c.quote == qch && at >= pb.base && at - pb.base < 64 && pb.base <= lim64) {
+        let v = std.simd.u8x64.load(data, at)
+        if ((v == qch) | (v == '\r')).any() { return .None }
+        pb = Block { base: at, delim: (v == dch).bitmask(), quote: 0, lf: (v == '\n').bitmask(), cr: 0 }
+    } else if pb.quote != 0 || pb.cr != 0 { return .None }
+    let shift = ALL << ((at - pb.base) & 63); let lf0 = pb.lf & shift
+    let d0: u64 = 0; let d1: u64 = 0; let b1 = pb.base + 64; let stop: u64 = 0; let end_blk = pb
+    if lf0 != 0 {
+        let ebit = lf0.trailing_zeros() & 63; d0 = pb.delim & shift & ((1u64 << ebit) - 1); stop = pb.base + ebit
+    } else {
+        if b1 > lim64 || o.max_field_bytes < 128 || o.max_fields_per_row < 129 { return .None }
+        let v1 = std.simd.u8x64.load(data, b1)
+        if ((v1 == qch) | (v1 == '\r')).any() { return .None }
+        let lf1 = (v1 == '\n').bitmask()
+        if lf1 == 0 { return .None }
+        let d1_all = (v1 == dch).bitmask(); let e1 = lf1.trailing_zeros() & 63
+        d0 = pb.delim & shift; d1 = d1_all & ((1u64 << e1) - 1); stop = b1 + e1
+        end_blk = Block { base: b1, delim: d1_all, quote: 0, lf: lf1, cr: 0 }
+    }
+    let need = stop - at; let dc = d0.popcount() + d1.popcount()
+    let nf: u64 = if dc != 0 || need != 0 { dc + 1 } else { 0 }
+    if r.buf.len() < 128 { record_buf_grow(mut r, 256) }
+    if need <= 64 {
+        let dst = r.buf.slice_mut(0, 64); std.simd.u8x64.store(std.simd.u8x64.load(data, at), mut dst, 0)
+    } else if at + 128 <= data.len {
+        let dst = r.buf.slice_mut(0, 128)
+        std.simd.u8x64.store(std.simd.u8x64.load(data, at), mut dst, 0)
+        std.simd.u8x64.store(std.simd.u8x64.load(data, at + 64), mut dst, 64)
+    } else { r.buf.copy_from_slice(0, data, at, need) }
+    r.raw_len = need; record_reserve(mut r, nf)
+    if nf > 0 {
+        let _offs = r.offs.slice_mut(0, nf * 2)
+        let fs = at
+        let i = 0
+        if d0 != 0 { write_plain_offs(mut _offs, at, pb.base, d0, mut fs, mut i) }
+        if d1 != 0 { write_plain_offs(mut _offs, at, b1, d1, mut fs, mut i) }
+        _offs[i] = fs - at; _offs[i + 1] = need
+    }
+    r.nfields = nf; r.total = need - dc; r.clean = true; r.clean_delim = dch; r.clean_quote = qch
+    let next = stop + 1; let nline: u64 = if track { line + 1 } else { 0 }
+    if line != 0 { c.anchor = LineOrigin { at, line } }
+    save_cursor(mut c, next, nline, end_blk, next - end_blk.base < 64, dch, qch)
+    .Some(Row { next, fields: nf, line: nline })
+}
+
+/// One pull step of [[Cursor.next_record]], kept a free function so it is at home for the record's
+/// private field bounds: parse into the record's reused span scratch, then fill the record.
+priv fn record_step(mut c: Cursor, data: [u8], opts: Options, mut rec: OwnedRecord) -> Option<Row> fails { Error } {
+    if c.at >= data.len { return .None }
+    if data[c.at] != opts.quote && record_try_plain_row(mut c, data, opts, mut rec) is .Some(row) { return .Some(row) }
+    let step = c.next_row(data, opts, mut rec.spans)?
+    match step {
+        .None => Option.None,
+        .Some(r) => {
+            let fields: [FieldSpan] = rec.spans.view_of()
+            record_fill(mut rec, data, fields, opts.quote)
+            Option.Some(r)
+        },
+    }
+}
+
+/// Pull one decoded record. Only a Row step replaces the previous record; its bytes
+/// remain valid across feed calls, including a NeedMore followed by buffer compaction.
+pub fn StreamReader.next_record(mut r: StreamReader, mut rec: OwnedRecord) -> StreamStep fails { Error } {
+    stream_record_step(mut r, mut rec)?
+}
+
+priv fn stream_record_step(mut r: StreamReader, mut rec: OwnedRecord) -> StreamStep fails { Error } {
+    let step = r.next_row(mut rec.spans)?
+    if step is .Row { .. } {
+        let fields = rec.spans.view_of()
+        record_fill(mut rec, r.buffer(), fields, r.opts.quote)
+    }
+    step
+}
+
+/// Parse one record starting at byte `at` into an owned [[OwnedRecord]]; `.None` at EOF.
+pub fn parse_record(data: [u8], at: u64, opts: Options, line: u64, mut rec: OwnedRecord) -> Option<Row> fails { Error } {
+    let cur = Cursor.new(at, line); cur.next_record(data, opts, mut rec)?
+}
+
+priv struct BatchSink {
+    priv rows: [Row; 64]
+    priv row_ends: [u64; 64]
+    priv spans: [FieldSpan; 256]
+    priv n_rows: u64
+    priv n_spans: u64
+    priv spilled: bool
+    priv spill: Vec<FieldSpan>
+}
+
+@cold
+priv fn batch_sink_spill_push(mut s: BatchSink, span: FieldSpan) {
+    if !s.spilled {
+        s.spilled = true
+        s.spill.reserve(512)
+        for i in 0..s.n_spans { s.spill.push(s.spans[i]) }
+    }
+    s.spill.push(span)
+    s.n_spans = s.spill.len()
+}
+
+impl FieldSink for BatchSink {
+    @inline
+    fn unescape(_s: BatchSink) -> bool { false }
+    @inline(always)
+    @overflow(wrap)
+    fn on_field(mut s: BatchSink, _field: [u8], _opts: Options, span: FieldSpan) {
+        let n = s.n_spans
+        if !s.spilled && n < 256 {
+            s.spans[n].start = span.start
+            s.spans[n].end = span.end
+            s.spans[n].quoting = span.quoting
+            s.n_spans = n + 1
+        } else {
+            batch_sink_spill_push(mut s, span)
+        }
+    }
+    @inline(always)
+    @overflow(wrap)
+    fn on_row(mut s: BatchSink, row: Row) {
+        let r = s.n_rows
+        if r < 64 {
+            s.rows[r].next = row.next
+            s.rows[r].fields = row.fields
+            s.rows[r].line = row.line
+            s.row_ends[r] = if s.spilled { s.spill.len() } else { s.n_spans }
+            s.n_rows = r + 1
+        }
+    }
+}
+
+priv fn batch_sink_new() -> BatchSink {
+    let blank_row = Row { next: 0, fields: 0, line: 0 }
+    let blank_span = FieldSpan { start: 0, end: 0, quoting: .Plain }
+    BatchSink {
+        rows: [blank_row; 64],
+        row_ends: [0u64; 64],
+        spans: [blank_span; 256],
+        n_rows: 0,
+        n_spans: 0,
+        spilled: false,
+        spill: [],
+    }
+}
+@inline(always)
+priv fn batch_sink_reset(mut b: BatchSink) {
+    b.n_rows = 0
+    b.n_spans = 0
+    if b.spilled {
+        b.spill.clear()
+        b.spilled = false
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn batch_push_plain_mask(mut b: BatchSink, base: u64, mask: u64, mut fs: u64) -> u64 {
+    let d = mask; let cnt = d.popcount(); let n = b.n_spans
+    if !b.spilled && n + cnt <= 256 {
+        while d != 0 {
+            let stop = base + (d.trailing_zeros() & 63); d = d.clear_lowest()
+            b.spans[n].start = fs; b.spans[n].end = stop; b.spans[n].quoting = .Plain
+            n += 1; fs = stop + 1
+        }
+        b.n_spans = n
+    } else {
+        while d != 0 {
+            let stop = base + (d.trailing_zeros() & 63); d = d.clear_lowest()
+            batch_sink_spill_push(mut b, FieldSpan { start: fs, end: stop, quoting: .Plain }); fs = stop + 1
+        }
+    }
+    cnt
+}
+
+@overflow(wrap)
+priv fn next_batch_plain(data: [u8], opts: Options, mut plan: ScanPlan, mut batch: BatchSink, mut ubuf: UnescBuf) -> PrefixResult fails { Error } {
+    batch_sink_reset(mut batch)
+    let n = data.len; let dch = opts.delimiter; let track = opts.track_lines; let at = plan.start_at; let line = plan.start_line
+    if at > n || n - at < 64 { return next_batch(data, opts, mut plan, mut batch, mut ubuf)? }
+    let lim64 = n - 64; let cached = plan.blk_valid && at >= plan.blk.base && at - plan.blk.base < 64
+    let base = if cached { plan.blk.base } else { at }
+    let shift = ALL << ((at - base) & 63)
+    let d_all = if cached { plan.blk.delim & shift } else { 0 }; let nl = if cached { plan.blk.lf & shift } else { 0 }
+    let fs = at; let rf: u64 = 0; let rows: u64 = 0; let total: u64 = 0; let blk = plan.blk
+    while base <= lim64 {
+        if !cached {
+            let v = std.simd.u8x64.load(data, base)
+            d_all = (v == dch).bitmask(); nl = (v == '\n').bitmask()
+            blk = Block { base, delim: d_all, quote: 0, lf: nl, cr: 0 }
+        }
+        cached = false
+        while nl != 0 {
+            let ebit = nl.trailing_zeros() & 63; nl = nl.clear_lowest()
+            let before = (1u64 << ebit) - 1; let dm = d_all & before
+            if dm != 0 { rf += batch_push_plain_mask(mut batch, base, dm, mut fs); d_all = d_all & ~before }
+            let stop = base + ebit
+            if rf != 0 || stop != fs { rf += 1; FieldSink.on_field(mut batch, data[0..0], opts, FieldSpan { start: fs, end: stop, quoting: .Plain }) }
+            let next = stop + 1; if track { line += 1 }
+            let rline: u64 = if track { line } else { 0 }
+            FieldSink.on_row(mut batch, Row { next, fields: rf, line: rline })
+            rows += 1; total += rf; fs = next; rf = 0
+            if batch_full(64, rows, total) {
+                plan.start_at = next; plan.start_line = rline; cache_block(mut plan, blk, next)
+                return PrefixResult { consumed: next, rows, fields: total, line: rline }
+            }
+        }
+        if d_all != 0 { rf += batch_push_plain_mask(mut batch, base, d_all, mut fs) }
+        base += 64
+    }
+    while base < n {
+        let b = data[base]
+        if b == dch { FieldSink.on_field(mut batch, data[0..0], opts, FieldSpan { start: fs, end: base, quoting: .Plain }); rf += 1; fs = base + 1 }
+        else if b == '\n' {
+            if rf != 0 || base != fs { FieldSink.on_field(mut batch, data[0..0], opts, FieldSpan { start: fs, end: base, quoting: .Plain }); rf += 1 }
+            let next = base + 1; if track { line += 1 }; let rline: u64 = if track { line } else { 0 }
+            FieldSink.on_row(mut batch, Row { next, fields: rf, line: rline }); rows += 1; total += rf; fs = next; rf = 0
+            if batch_full(64, rows, total) { plan.start_at = next; plan.start_line = rline; plan.blk_valid = false; return PrefixResult { consumed: next, rows, fields: total, line: rline } }
+        }
+        base += 1
+    }
+    let end_line: u64 = if track { line } else { 0 }
+    if rf != 0 || n != fs { FieldSink.on_field(mut batch, data[0..0], opts, FieldSpan { start: fs, end: n, quoting: .Plain }); FieldSink.on_row(mut batch, Row { next: n, fields: rf + 1, line: end_line }); rows += 1; total += rf + 1 }
+    plan.start_at = n; plan.start_line = end_line; plan.blk_valid = false
+    PrefixResult { consumed: n, rows, fields: total, line: end_line }
+}
+
+priv fn next_batch(data: [u8], opts: Options, mut plan: ScanPlan, mut batch: BatchSink, mut ubuf: UnescBuf) -> PrefixResult fails { Error } {
+    batch_sink_reset(mut batch)
+    let res = scan_direct(data, mut batch, mut plan, opts, unescape_mode(batch), mut ubuf, RowBatch {})?
+    plan.start_at = res.consumed
+    plan.start_line = res.line
+    res
+}
+
+/// Scan every record of `data` into `sink`, delivering each complete [[Row]] and its `[FieldSpan]`
+/// slice from a reused stack batch buffer (zero heap allocations for normal rows).
+@overflow(wrap)
+pub fn scan_rows<R: RowSink>(data: [u8], o: Options, mut sink: R) -> ScanStats fails { Error } {
+    if data.len == 0 { return ScanStats { rows: 0, fields: 0, line: if o.track_lines { 1 } else { 0 } } }
+    let batch = batch_sink_new()
+    let ubuf = unesc_buf_new()
+    let plan = scan_plan(1, 0)
+    let tot_rows: u64 = 0; let tot_fields: u64 = 0; let plain = plain_all_kind(data, o) == 1u8
+    while plan.start_at < data.len {
+        let res = if plain { next_batch_plain(data, o, mut plan, mut batch, mut ubuf)? } else { next_batch(data, o, mut plan, mut batch, mut ubuf)? }
+        tot_rows += res.rows
+        tot_fields += res.fields
+        let sv: [FieldSpan] = batch_spans(batch)
+        let nr = batch.n_rows
+        let si: u64 = 0
+        for r in 0..nr {
+            let ei = batch.row_ends[r]
+            RowSink.on_row(mut sink, data, o, batch.rows[r], sv[si..ei])
+            si = ei
+        }
+    }
+    ScanStats { rows: tot_rows, fields: tot_fields, line: if o.track_lines { plan.start_line } else { 0 } }
+}
+
+/// Fold every record of `data` through an owned [[RowSink]] in a zero-allocation batched SIMD pass.
+pub fn fold_rows<R: RowSink>(data: [u8], o: Options, move sink_in: R) -> (ScanStats, R) fails { Error } {
+    let sink = move sink_in
+    let stats = scan_rows(data, o, mut sink)?
+    (stats, move sink)
+}
+
+@inline
+priv fn batch_spans(batch: BatchSink) -> [FieldSpan] from { batch } {
+    let sv_arr: [FieldSpan] = batch.spans
+    if !batch.spilled { sv_arr } else { batch.spill.view_of() }
+}
+
+/// Visit every record of `data` without heap allocation on normal rows (`> 256` batched fields spill once).
+@inline
+pub fn for_each_row(data: [u8], opts: Options, visit: (Row, [FieldSpan]) -> ()) fails { Error } {
+    if data.len == 0 { return }
+    let batch = batch_sink_new()
+    let ubuf = unesc_buf_new()
+    let plan = scan_plan(1, 0)
+    let plain = plain_all_kind(data, opts) == 1u8
+    // Invoke `visit` directly, not via a nested block literal: expand_cfg splices nested blocks
+    // via x_splice_block_closure, which rejects caller return/fail/? and disables slot adapters.
+    while plan.start_at < data.len {
+        let _ = if plain { next_batch_plain(data, opts, mut plan, mut batch, mut ubuf)? } else { next_batch(data, opts, mut plan, mut batch, mut ubuf)? }
+        let sv: [FieldSpan] = batch_spans(batch)
+        let nr = batch.n_rows
+        let si: u64 = 0
+        for r in 0..nr {
+            let ei = batch.row_ends[r]
+            visit(batch.rows[r], sv[si..ei])
+            si = ei
+        }
+    }
+}
+
+/// Visit every record of `data` as an owned [[OwnedRecord]] that one reused buffer backs: the
+/// owned counterpart of [[for_each_row]], with the same zero-allocation, validation-only scan.
+///
+/// `visit` may keep what it reads but not the record: the next record refills the same buffer.
+pub fn for_each_record(data: [u8], opts: Options, visit: (Row, OwnedRecord) -> ()) fails { Error } {
+    if data.len == 0 { return }
+    let rec = OwnedRecord.new()
+    if plain_all_kind(data, opts) == 1u8 {
+        let cur = Cursor.new(0, 1)
+        while record_step(mut cur, data, opts, mut rec)? is .Some(row) { visit(row, rec) }
+        return
+    }
+    let batch = batch_sink_new()
+    let ubuf = unesc_buf_new()
+    let plan = scan_plan(1, 0)
+    // Invoke `visit` directly, not via a nested block literal: expand_cfg splices nested blocks
+    // via x_splice_block_closure, which rejects caller return/fail/? and disables slot adapters.
+    while plan.start_at < data.len {
+        let _ = next_batch(data, opts, mut plan, mut batch, mut ubuf)?
+        let sv: [FieldSpan] = batch_spans(batch)
+        let nr = batch.n_rows
+        let si: u64 = 0
+        for r in 0..nr {
+            let ei = batch.row_ends[r]
+            record_fill(mut rec, data, sv[si..ei], opts.quote)
+            visit(batch.rows[r], rec)
+            si = ei
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn swar4(w: u64, bd: u64, bq: u64) -> u64 {
+    let o = 0x0101_0101_0101_0101u64; let h = 0x8080_8080_8080_8080u64
+    let a = w ^ bd; let b = w ^ bq; let c = w ^ 0x0a0a_0a0a_0a0a_0a0au64; let d = w ^ 0x0d0d_0d0d_0d0d_0d0du64
+    (((a - o) & ~a) | ((b - o) & ~b) | ((c - o) & ~c) | ((d - o) & ~d)) & h
+}
+
+/// Offset of the first byte in `field` matching `delim`, `quote`, `'\n'`, or `'\r'`, or
+/// `field.len` when none occurs (single-pass SIMD replacing separate `find_byte3` + `find_byte`).
+@inline(always) @overflow(wrap)
+priv fn find_quote_need(field: [u8], delim: u8, quote: u8) -> u64 {
+    let n: u64 = field.len
+    if n >= 8u64 { return find_quote_need_wide(field, delim, quote) }
+    let hi0 = if delim > quote { delim } else { quote }
+    let hi = if hi0 > 13u8 { hi0 } else { 13u8 }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = field[i]
+        if b <= hi && (b == delim || b == quote || b == 10u8 || b == 13u8) { return i }
+        i += 1u64
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn find_quote_need_wide(field: [u8], delim: u8, quote: u8) -> u64 {
+    let n: u64 = field.len; let i: u64 = 0u64
+    if n >= 32u64 {
+        let vd: simd<u8, 32> = std.simd.u8x32.splat(delim)
+        let vq: simd<u8, 32> = std.simd.u8x32.splat(quote)
+        let vlf: simd<u8, 32> = std.simd.u8x32.splat(10u8)
+        let vcr: simd<u8, 32> = std.simd.u8x32.splat(13u8)
+        let lim: u64 = n - 32u64
+        while i <= lim {
+            let v: simd<u8, 32> = std.simd.u8x32.load(field, i)
+            let m: u32 = ((v == vd) | (v == vq) | (v == vlf) | (v == vcr)).bitmask()
+            if m != 0u32 { return i + m.to_u64().trailing_zeros() }
+            i += 32u64
+        }
+        let v: simd<u8, 32> = std.simd.u8x32.load(field, lim)
+        let m: u32 = ((v == vd) | (v == vq) | (v == vlf) | (v == vcr)).bitmask()
+        return if m != 0u32 { lim + m.to_u64().trailing_zeros() } else { n }
+    }
+    if n >= 16u64 {
+        let vd: simd<u8, 16> = std.simd.u8x16.splat(delim)
+        let vq: simd<u8, 16> = std.simd.u8x16.splat(quote)
+        let vlf: simd<u8, 16> = std.simd.u8x16.splat(10u8)
+        let vcr: simd<u8, 16> = std.simd.u8x16.splat(13u8)
+        let v0: simd<u8, 16> = std.simd.u8x16.load(field, 0u64)
+        let m0: u32 = ((v0 == vd) | (v0 == vq) | (v0 == vlf) | (v0 == vcr)).bitmask()
+        if m0 != 0u32 { return m0.to_u64().trailing_zeros() }
+        let lim: u64 = n - 16u64
+        let v1: simd<u8, 16> = std.simd.u8x16.load(field, lim)
+        let m1: u32 = ((v1 == vd) | (v1 == vq) | (v1 == vlf) | (v1 == vcr)).bitmask()
+        return if m1 != 0u32 { lim + m1.to_u64().trailing_zeros() } else { n }
+    }
+    if n >= 8u64 {
+        let rep = 0x0101_0101_0101_0101u64
+        let bd = delim.to_u64() * rep; let bq = quote.to_u64() * rep
+        let w0 = std.bytes.load_u64_le(field, 0u64)
+        let m0 = swar4(w0, bd, bq)
+        if m0 != 0u64 { return m0.trailing_zeros() >> 3u64 }
+        let lim = n - 8u64
+        let m1 = swar4(std.bytes.load_u64_le(field, lim), bd, bq)
+        return if m1 != 0u64 { lim + (m1.trailing_zeros() >> 3u64) } else { n }
+    }
+    n
+}
+
+@inline
+@overflow(wrap)
+priv fn write_quoted_spare(mut w: std.bytes.SpareWriter, field: [u8], first: u64, q: u8) {
+    let n = field.len; let at: u64 = 0u64; let sf: u64 = first
+    w.push(q)
+    while at < n {
+        let stop: u64 = n
+        if field[sf] == q { stop = sf } else {
+            let p = sf + 1u64
+            if n - p >= 16u64 {
+                let lim16 = n - 16u64
+                while p <= lim16 {
+                    let m = (std.simd.u8x16.load(field, p) == q).bitmask()
+                    if m != 0u32 { stop = p + m.to_u64().trailing_zeros(); break }
+                    p += 16u64
+                }
+            }
+            if stop == n { while p < n { if field[p] == q { stop = p; break }; p += 1u64 } }
+        }
+        w.push_bytes(field[at..stop])
+        if stop == n { break }
+        w.push(q); w.push(q); at = stop + 1u64; sf = at
+    }
+    w.push(q)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_field_spare(mut w: std.bytes.SpareWriter, field: [u8], delim: u8, q: u8) {
+    let first = find_quote_need(field, delim, q)
+    if first == field.len { w.push_bytes(field) }
+    else { write_quoted_spare(mut w, field, first, q) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_clean_plain_row(row: [u8], delim: u8, q: u8, need_delims: u64) -> bool {
+    let n = row.len; let i: u64 = 0u64; let dcnt: u64 = 0u64
+    if n >= 32u64 {
+        let lim = n - 32u64
+        while i <= lim {
+            let v = std.simd.u8x32.load(row, i)
+            if ((v == q) | (v == 10u8) | (v == 13u8)).bitmask() != 0u32 { return false }
+            dcnt += (v == delim).bitmask().popcount().to_u64()
+            i += 32u64
+        }
+    }
+    if n >= 16u64 && i <= n - 16u64 {
+        let v = std.simd.u8x16.load(row, i)
+        if ((v == q) | (v == 10u8) | (v == 13u8)).bitmask() != 0u32 { return false }
+        dcnt += (v == delim).bitmask().popcount().to_u64(); i += 16u64
+    }
+    while i < n {
+        let b = row[i]
+        if b == q || b == 10u8 || b == 13u8 { return false }
+        if b == delim { dcnt += 1u64 }
+        i += 1u64
+    }
+    dcnt == need_delims
+}
+
+@inline(always)
+priv fn write_line_bytes(mut out: std.bytes.Bytes, row: [u8]) { out.reserve(row.len + 1u64); out.push_bytes(row); out.push_byte('\n') }
+
+@overflow(wrap)
+priv fn try_write_transcoded_row(mut out: std.bytes.Bytes, row: [u8], in_d: u8, d: u8, q: u8, need_delims: u64) -> bool {
+    let n = row.len
+    if n > 64u64 || in_d == q || in_d == 10u8 || in_d == 13u8 || in_d == d { return false }
+    let tmp: [u8; 65] = [0u8; 65]; let i: u64 = 0u64; let dcnt: u64 = 0u64
+    if n >= 32u64 {
+        let vd = std.simd.u8x32.splat(d); let lim = n - 32u64
+        while i <= lim {
+            let v = std.simd.u8x32.load(row, i)
+            if ((v == q) | (v == 10u8) | (v == 13u8) | (v == d)).bitmask() != 0u32 { return false }
+            let dm = v == in_d; dcnt += dm.bitmask().popcount().to_u64()
+            std.simd.u8x32.store(std.simd.u8x32.select(dm, vd, v), mut tmp, i); i += 32u64
+        }
+    }
+    while i < n {
+        let b = row[i]
+        if b == q || b == 10u8 || b == 13u8 || b == d { return false }
+        if b == in_d { dcnt += 1u64; tmp[i] = d } else { tmp[i] = b }
+        i += 1u64
+    }
+    if dcnt != need_delims { return false }
+    tmp[n] = '\n'; let tv: [u8] = tmp; out.push_bytes(tv[0..n + 1u64]); true
+}
+
+/// Whether a field contains a delimiter, quote, or line break.
+@inline
+pub fn needs_quotes(field: [u8], opts: Options) -> bool {
+    find_quote_need(field, opts.delimiter, opts.quote) < field.len
+}
+
+@cold
+priv fn write_field_huge(mut out: std.bytes.Bytes, field: [u8], first: u64, q: u8) {
+    let n = field.len; out.reserve(n + 2u64); out.push_byte(q); let at: u64 = 0u64; let sf: u64 = first
+    while at < n {
+        let stop: u64 = std.bytes.find_byte(field, sf, n, q)
+        out.push_bytes(field[at..stop]); if stop == n { break }
+        out.push_byte(q); out.push_byte(q); at = stop + 1u64; sf = at
+    }
+    out.push_byte(q)
+}
+
+@inline
+priv fn write_quoted_field(mut out: std.bytes.Bytes, field: [u8], first: u64, q: u8) {
+    if field.len <= 65536u64 { let _ = out.write_spare(field.len * 2u64 + 2u64, { mut w => write_quoted_spare(mut w, field, first, q) }) }
+    else { write_field_huge(mut out, field, first, q) }
+}
+
+/// Append one decoded field. Copy runs between quotes in bulk.
+@inline
+pub fn write_field(mut out: std.bytes.Bytes, field: [u8], opts: Options) {
+    let first: u64 = find_quote_need(field, opts.delimiter, opts.quote)
+    if first == field.len { out.push_bytes(field); return }
+    write_quoted_field(mut out, field, first, opts.quote)
+}
+
+/// Append a parsed span with the same quote byte. Escaped spans are already doubled.
+pub fn write_span(mut out: std.bytes.Bytes, data: [u8], span: FieldSpan, opts: Options) {
+    let field = span.slice(data)
+    if span.quoting is .Escaped && field.len > 0 {
+        out.push_byte(opts.quote)
+        out.push_bytes(field)
+        out.push_byte(opts.quote)
+    } else {
+        write_field(mut out, field, opts)
+    }
+}
+
+priv fn finish_row(mut out: std.bytes.Bytes, start: u64, fields: u64, q: u8) {
+    if fields == 1 && out.len() == start {
+        out.push_byte(q)
+        out.push_byte(q)
+    }
+    out.push_byte('\n')
+}
+
+/// Append a borrowed row and LF. A single empty field emits two quotes, distinct from blank.
+pub fn write_row(mut out: std.bytes.Bytes, data: [u8], spans: [FieldSpan], opts: Options) {
+    let n = spans.len; let d = opts.delimiter; let q = opts.quote
+    if n == 0u64 || (n == 1u64 && spans[0u64].slice(data).len == 0u64) { finish_row(mut out, out.len(), n, q); return }
+    let in_d: u8 = if n > 1u64 && spans[0u64].end < data.len { data[spans[0u64].end] } else { d }
+    let tot: u64 = 0u64; let contig = true; let prev_end: u64 = 0u64
+    for i in 0..n {
+        let sp = spans[i]
+        if sp.start <= sp.end && sp.end <= data.len {
+            let fl = sp.end - sp.start
+            if fl > 65536u64 || tot > 65536u64 - fl { contig = false; tot = 65537u64; break }
+            tot += fl
+            if !(sp.quoting is .Plain) || (i > 0u64 && (sp.start != prev_end + 1u64 || data[prev_end] != in_d)) { contig = false }
+            prev_end = sp.end
+        } else { contig = false }
+    }
+    if contig {
+        let row = data[spans[0u64].start..prev_end]
+        if in_d == d && is_clean_plain_row(row, d, q, n - 1u64) { write_line_bytes(mut out, row); return }
+        if in_d != d && try_write_transcoded_row(mut out, row, in_d, d, q, n - 1u64) { return }
+    }
+    if tot <= 65536u64 && n <= 4096u64 {
+        let _ = out.write_spare(tot * 2u64 + n * 3u64 + 1u64, { mut w =>
+            for k in 0..n {
+                if k > 0u64 { w.push(d) }
+                let sp = spans[k]; let f = sp.slice(data)
+                if sp.quoting is .Escaped && f.len > 0u64 { w.push(q); w.push_bytes(f); w.push(q) }
+                else { write_field_spare(mut w, f, d, q) }
+            }
+            w.push('\n')
+        })
+        return
+    }
+    let start = out.len()
+    for k in 0..n { if k > 0u64 { out.push_byte(d) }; write_span(mut out, data, spans[k], opts) }
+    finish_row(mut out, start, n, q)
+}
+
+/// Append a decoded record and LF. The output dialect may differ from the input.
+pub fn write_record(mut out: std.bytes.Bytes, rec: OwnedRecord, opts: Options) {
+    let n = rec.nfields; let d = opts.delimiter; let q = opts.quote
+    if n == 0u64 || (n == 1u64 && rec.total == 0u64) { finish_row(mut out, out.len(), n, q); return }
+    let bv = rec.buf.view_of()
+    if rec.clean && rec.clean_quote == q && rec.raw_len <= bv.len {
+        let row = bv[0u64..rec.raw_len]
+        if rec.clean_delim == d { write_line_bytes(mut out, row); return }
+        if n > 1u64 && try_write_transcoded_row(mut out, row, rec.clean_delim, d, q, n - 1u64) { return }
+    }
+    let offs = rec.offs.view_of()[0..n * 2]
+    let lo = offs[0u64]; let prev_end = offs[1u64]
+    let contig = lo <= prev_end && prev_end <= bv.len
+    let in_d: u8 = if contig && n > 1u64 && prev_end < bv.len { bv[prev_end] } else { d }
+    let i: u64 = 1u64
+    while contig && i < n {
+        let s = offs[i * 2u64]; let e = offs[i * 2u64 + 1u64]
+        if s != prev_end + 1u64 || e < s || e > bv.len || bv[prev_end] != in_d { contig = false }
+        prev_end = e; i += 1u64
+    }
+    if contig {
+        let row = bv[lo..prev_end]
+        if in_d == d && is_clean_plain_row(row, d, q, n - 1u64) { write_line_bytes(mut out, row); return }
+        if in_d != d && try_write_transcoded_row(mut out, row, in_d, d, q, n - 1u64) { return }
+    }
+    if rec.total <= 65536u64 && n <= 4096u64 {
+        let _ = out.write_spare(rec.total * 2u64 + n * 3u64 + 1u64, { mut w =>
+            for k in 0..n {
+                if k > 0u64 { w.push(d) }
+                let s = offs[k * 2u64]; let e = offs[k * 2u64 + 1u64]
+                write_field_spare(mut w, if s <= e && e <= bv.len { bv[s..e] } else { bv[0u64..0u64] }, d, q)
+            }
+            w.push('\n')
+        })
+        return
+    }
+    let start = out.len()
+    for k in 0..n { if k > 0u64 { out.push_byte(d) }; write_field(mut out, rec.field(k), opts) }
+    finish_row(mut out, start, n, q)
+}
+
+/// Leading UTF-8 BOM length: `3` for `EF BB BF`, else `0`.
+pub fn bom_len(data: [u8]) -> u64 { if data.len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF { 3 } else { 0 } }

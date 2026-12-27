@@ -1,0 +1,189 @@
+/// Shared constant unit emission (`consts.ll`) and typed integer-array and mirror rendering
+/// (`CONST_MIRROR_MAX_BYTES` stays in `llvm_unit_rt.blood`; nominal unit module builders live
+/// in `codegen/unit_input.blood`).
+namespace compiler;
+
+priv fn blob_from_parts(bytes: Vec<u8>, ptrs: Vec<ConstPtr>, names: Map<str, str>, ptr: PtrWidth) -> ConstBlob {
+    let out_ptrs: Vec<(u64, str)> = if ptrs.len() > 0u64 {
+        let ps: Vec<(u64, str)> = Vec.with_capacity(ptrs.len())
+        let scoped = names.len() > 0u64
+        for p in ptrs {
+            ps.push((p.at, if scoped { names.get_cloned(p.sym) ?? p.sym.clone() } else { p.sym.clone() }))
+        }
+        ps
+    } else {
+        Vec.new()
+    }
+    ConstBlob { bytes: std.Vec.into_buf(bytes.clone()), ptrs: out_ptrs, ptr }
+}
+
+/// A const unit's records: typedefs, strings, side globals, and the constant itself. When `owner`
+/// is non-empty, local string and side-global symbols are scoped directly before rendering.
+priv fn const_unit_rows(input: ConstUnitInput, owner: str) -> Vec<EmitRow> fails { BodyGap } {
+    const_unit_rows_linkage(input, owner, "hidden")?
+}
+
+priv fn const_unit_rows_linkage(input: ConstUnitInput, owner: str, linkage: str) -> Vec<EmitRow> fails { BodyGap } {
+    check_const_parts(input, input.types.len())?
+    let target = target_from_triple(input.target) ?? fail BodyGap { reason: "unknown const unit target: ${input.target}" }
+    let m = nominal_unit_module(input.types, input.structs, input.enums, 1)
+    let memo = unit_emit_memo_for(m, target, const_emit_syms(m, compute_nominal_layouts(layout_env_from_module(m))))
+    const_rows_in_linkage(input, m, mut memo, owner, linkage, Option.Some(target))?
+}
+
+/// A const unit's symbol table: none of a function's, only `m`'s nominal `layouts`.
+priv fn const_emit_syms(m: BirModule, move layouts: Map<u32, LayoutHash>) -> EmitSyms {
+    let es = empty_emit_syms("")
+    if m.structs.len() > 0 || m.enums.len() > 0 { es.nominal_layouts = move layouts }
+    es.nominal_layouts_ready = true
+    es
+}
+
+priv fn const_rows_in_linkage(input: ConstUnitInput, m: BirModule, mut memo: EmitMemo, owner: str, linkage: str, known_target: Option<LlvmTarget>) -> Vec<EmitRow> fails { BodyGap } {
+    let names: Map<str, str> = Map.new()
+    let scoped = owner.len() > 0u64 && (input.strings.len() > 0u64 || input.side.len() > 0u64)
+    if scoped {
+        let scope = derive_hex64("blood.llvm.private.v1", owner)
+        for s in input.strings { let body = if s.sym.starts_with("@") { s.sym[1..s.sym.len()] } else { s.sym[0..s.sym.len()] }; names.insert(s.sym.clone(), "@.u_${scope}_${body}") }
+        for s in input.side { let body = if s.sym.starts_with("@") { s.sym[1..s.sym.len()] } else { s.sym[0..s.sym.len()] }; names.insert(s.sym.clone(), "@.u_${scope}_${body}") }
+    }
+    let rows: Vec<EmitRow> = Vec.new()
+    push_unit_typedef_rows(mut rows, m, mut memo, [input.ty], Vec.new<u32>(), Vec.new<u32>())?
+    if input.strings.len() > 0u64 {
+        let texts: Vec<str> = Vec.with_capacity(input.strings.len())
+        let syms: Vec<str> = Vec.with_capacity(input.strings.len())
+        for s in input.strings {
+            texts.push(s.text.clone())
+            syms.push(if scoped { names.get_cloned(s.sym) ?? s.sym.clone() } else { s.sym.clone() })
+        }
+        push_string_globals(mut rows, StaticStrings { texts, syms })
+    }
+    if input.side.len() > 0u64 {
+        let sides: Vec<(str, ConstSide)> = Vec.with_capacity(input.side.len())
+        for row in input.side {
+            let blob = blob_from_parts(row.bytes, row.ptrs, names, memo.abi.ptr)
+            let sym = if scoped { names.get_cloned(row.sym) ?? row.sym.clone() } else { row.sym.clone() }
+            sides.push((sym, if row.hdr { ConstSide.Hdr { len: row.len, blob, align: row.align } } else { ConstSide.Cell { blob, align: row.align } }))
+        }
+        rows.append_move(const_side_rows(sides))
+    }
+    let line = if input.zeroed {
+        let zty: str = mem_ty(m, mut memo, input.ty)
+        const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage, ty: zty, init: "zeroinitializer" }, input.align)
+    } else {
+        let target = match known_target {
+            Option.Some(t) => t
+            Option.None => target_from_triple(input.target) ?? fail BodyGap { reason: "unknown const unit target: ${input.target}" }
+        }
+        let (ty, init): (str, str) = render_const_payload(input.bytes, input.ptrs, names, memo.abi.ptr, input.ty, m.types, target)
+        const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage, ty, init }, input.align)
+    }
+    rows.push(global_row(input.sym.raw, line, false))
+    rows
+}
+
+/// Renders a flat, relocation-free baked 1-D integer array of 16-, 32-, or 64-bit scalars (up to
+/// [[CONST_MIRROR_MAX_BYTES]]) as a typed `[N x iW]` initializer rather than `[B x i8] c"..."`.
+/// LLVM's constant-range tracking (`ValueTracking`) folds dynamic-index bounds checks on typed
+/// `ConstantDataArray` globals whose element width matches the load, whereas widening `load i64`
+/// out of `[B x i8]` misses range tracking and leaves per-lookup traps in loops. Every
+/// `target_profile(target).arch` (exhaustive over `Aarch64`, `X86_64`, `Wasm32`) is little-endian,
+/// so the emitted `.rodata` bytes are identical to `render_blob`. Relocation-free non-typed
+/// `u8`/`i8` arrays use `bytes_field` (`[N x i8] c"..."`), and all-zero payloads emit
+/// `zeroinitializer` to avoid expanding zero tables in mirrored shards.
+priv fn render_typed_int_array_const(bytes: Vec<u8>, ty: u32, types: Vec<BirTypeNode>, target: LlvmTarget) -> Option<(str, str)> {
+    match target_profile(target).arch {
+        TargetArch.Aarch64 | TargetArch.X86_64 | TargetArch.Wasm32 => ()
+    }
+    let nbytes = bytes.len()
+    if nbytes == 0u64 || nbytes > CONST_MIRROR_MAX_BYTES || ty.to_u64() >= types.len() { return .None }
+    let BirTypeNode.Array { elem, len } = types[ty.to_u64()] else { return .None }
+    let n = len.to_u64()
+    if n == 0u64 || elem.to_u64() >= types.len() { return .None }
+    let BirTypeNode.Scalar { scalar } = types[elem.to_u64()] else { return .None }
+    let (elem_ty, width): (str, u64) = match scalar {
+        BirScalar.U16 | BirScalar.I16 => ("i16", 2u64)
+        BirScalar.U32 | BirScalar.I32 => ("i32", 4u64)
+        BirScalar.U64 | BirScalar.I64 => ("i64", 8u64)
+        _ => return .None
+    }
+    if nbytes % width != 0u64 || nbytes / width != n { return .None }
+    let all_zero = for b in bytes { if b != 0u8 { break false } } else { true }
+    if all_zero { return .Some(("[${n} x ${elem_ty}]", "zeroinitializer")) }
+    let init: str = str_cap_seed(2u64 + n * (elem_ty.len() + 12u64), "[")
+    for i in 0..n {
+        if i > 0u64 { init.push(", ") }
+        init.push(elem_ty)
+        init.push(" ")
+        let off = i * width
+        let v: u64 = 0u64
+        for b in 0..width { v = v | (bytes[off + b].to_u64() << (b * 8u64)) }
+        init.push_u64(v)
+    }
+    init.push("]")
+    .Some(("[${n} x ${elem_ty}]", init))
+}
+
+/// Payload renderer for [[const_rows_in_linkage]] and [[unit_const_mirror_line]]. Uses the typed
+/// integer-array form whenever `ptrs` is empty (note `unit_const_mirror_line` additionally
+/// requires empty `side` and `strings` before mirroring); callers pass `m.types` in batch mode,
+/// where `input.types` is empty, and `input.types` for standalone mirrors.
+priv fn render_const_payload(bytes: Vec<u8>, ptrs: Vec<ConstPtr>, names: Map<str, str>, pw: PtrWidth, ty: u32, types: Vec<BirTypeNode>, target: LlvmTarget) -> (str, str) {
+    if ptrs.len() == 0u64 {
+        if render_typed_int_array_const(bytes, ty, types, target) is Option.Some(typed) { return typed }
+        let n = bytes.len()
+        return bytes_field(bytes.items, 0u64, n)
+    }
+    render_blob(blob_from_parts(bytes, ptrs, names, pw))
+}
+
+/// Borrowed fields for [[const_global_def_line]].
+@derive(Copy)
+priv struct ConstGlobalDef { priv sym: view str, priv linkage: view str, priv ty: view str, priv init: view str }
+
+/// Shared formatter for canonical (`hidden`) and mirrored (`available_externally hidden`) baked
+/// constant global definitions so both stay byte-identical aside from linkage.
+priv fn const_global_def_line(d: ConstGlobalDef, align: u64) -> str {
+    let line: str = str_cap_seed(d.sym.len() + d.linkage.len() + d.ty.len() + d.init.len() + 32u64, d.sym)
+    line.push(" = ")
+    line.push(d.linkage)
+    line.push(" constant ")
+    line.push(d.ty)
+    line.push(" ")
+    line.push(d.init)
+    line.push(", align ")
+    line.push_u64(align)
+    line.push("\n")
+    line
+}
+
+/// Returns the `available_externally hidden constant` IR line for `input` when it is a
+/// non-zeroed, relocation-free, side-global-free, string-free baked constant of size
+/// `1..=CONST_MIRROR_MAX_BYTES`, matching the canonical `const_shard_*` definition's type,
+/// bytes, and alignment via [[render_const_payload]] and [[const_global_def_line]]. Returns `.None`
+/// otherwise.
+pub fn unit_const_mirror_line(input: ConstUnitInput) -> Option<str> {
+    if input.zeroed || input.bytes.len() == 0u64 || input.bytes.len() > CONST_MIRROR_MAX_BYTES { return .None }
+    if input.ptrs.len() > 0u64 || input.side.len() > 0u64 || input.strings.len() > 0u64 { return .None }
+    if !unit_sym_ok(input.sym.raw) { return .None }
+    try { check_const_align(input.align, "const")? } catch { BodyGap { .. } => return .None }
+    let target = target_from_triple(input.target) ?? return .None
+    let empty = Map.new<str, str>()
+    let (ty, init): (str, str) = render_const_payload(input.bytes, [], empty, target_ptr_width(target), input.ty, input.types, target)
+    .Some(const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage: "available_externally hidden", ty, init }, input.align))
+}
+
+/// A const unit's records, its local symbols scoped directly to `owner`.
+pub fn unit_const_rows(input: ConstUnitInput, owner: str) -> Vec<EmitRow> fails { BodyGap } {
+    const_unit_rows(input, owner)?
+}
+
+/// A content-identified const unit's file name (the driver's `UnitId.Content`); a module's own
+/// consts are named by symbol (`symbol_const_file_name`).
+pub fn unit_const_file_name(def: DefHash) -> str { "const_${hash_hex(def, 64)}" }
+
+/// Like [[unit_const_rows]], emitting the top-level constant with `weak_odr hidden` linkage so
+/// strong `hidden` definitions in a linking program's `ConstShard` override an archived `std` copy.
+pub fn unit_const_rows_weak(input: ConstUnitInput, owner: str) -> Vec<EmitRow> fails { BodyGap } {
+    const_unit_rows_linkage(input, owner, "weak_odr hidden")?
+}

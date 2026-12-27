@@ -1,0 +1,209 @@
+/// In-memory `Signals.TestControl` and `Signals.Test` layer.
+namespace std.sys;
+
+/// One live watcher a `std.sys.Signals.Test` answers for: its mock id, the signals it watches and
+/// the ones still pending as mask bits, and the pending signals in arrival order. Closed slots are
+/// swap-removed so memory stays proportional to live watchers.
+priv struct SignalsTestSlot {
+    id: u64,
+    watched: u8,
+    pending: u8,
+    queue: std.Vec<std.sys.Signal>,
+}
+
+/// The state behind one `std.sys.Signals.Test`: the id the next watcher takes, and the currently
+/// open slots.
+priv struct SignalsTestState {
+    priv next_id: u64,
+    priv slots: std.Vec<SignalsTestSlot>,
+}
+
+@inline
+priv fn signals_test_empty() -> SignalsTestState {
+    SignalsTestState {
+        next_id: 1u64,
+        slots: std.Vec.new<SignalsTestSlot>(),
+    }
+}
+
+/// Where watcher `id` sits in `st`, or `None` when no live slot has `id`.
+priv fn signals_test_slot_at(st: SignalsTestState, id: u64) -> std.Option<u64> {
+    for i in 0..st.slots.len() {
+        if st.slots[i].id == id {
+            return std.Option.Some { value: i }
+        }
+    }
+    std.Option.None
+}
+
+@inline
+priv fn signals_test_inject(state: std.sync.Shared<std.sync.Mutex<SignalsTestState>>, sig: std.sys.Signal) {
+    std.sync.Shared.with_mutex<SignalsTestState, ()>(state, |mut st: SignalsTestState| {
+        let bit: u8 = std.sys.Signal.mask_bit(sig)
+        for slot in mut st.slots {
+            if (slot.watched & bit) == bit && (slot.pending & bit) == 0 {
+                slot.pending = slot.pending | bit
+                slot.queue.push(sig)
+            }
+        }
+    })
+}
+
+@inline
+priv fn signals_test_open_count(state: std.sync.Shared<std.sync.Mutex<SignalsTestState>>) -> u64 {
+    std.sync.Shared.with_mutex<SignalsTestState, u64>(state, |mut st: SignalsTestState| -> u64 {
+        st.slots.len()
+    })
+}
+
+@inline
+priv fn signals_test_is_watching(state: std.sync.Shared<std.sync.Mutex<SignalsTestState>>, sig: std.sys.Signal) -> bool {
+    let bit: u8 = std.sys.Signal.mask_bit(sig)
+    std.sync.Shared.with_mutex<SignalsTestState, bool>(state, |mut st: SignalsTestState| -> bool {
+        let found: bool = false
+        for i in 0..st.slots.len() {
+            if (st.slots[i].watched & bit) == bit {
+                found = true
+            }
+        }
+        found
+    })
+}
+
+@inline
+priv fn signals_test_open(state: std.sync.Shared<std.sync.Mutex<SignalsTestState>>, signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher {
+    let mask: u8 = signal_mask_of(signals)
+    let id: u64 = std.sync.Shared.with_mutex<SignalsTestState, u64>(state, |mut st: SignalsTestState| -> u64 {
+        let got: u64 = st.next_id
+        st.next_id = got + 1u64
+        st.slots.push(SignalsTestSlot {
+            id: got,
+            watched: mask,
+            pending: 0u8,
+            queue: std.Vec.new<std.sys.Signal>(),
+        })
+        got
+    })
+    mock_signal_watcher(id, mask)
+}
+
+@inline
+priv fn signals_test_try_recv(state: std.sync.Shared<std.sync.Mutex<SignalsTestState>>, id: u64) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+    let got: std.Option<std.sys.Signal> = std.Option.None
+    let missing: bool = false
+    std.sync.Shared.with_mutex<SignalsTestState, ()>(state, |mut st: SignalsTestState| {
+        match signals_test_slot_at(st, id) {
+            std.Option.None {} => missing = true,
+            std.Option.Some { value: at } => {
+                if !st.slots[at].queue.is_empty() {
+                    let sig: std.sys.Signal = st.slots[at].queue[0]
+                    st.slots[at].queue.drop_front(1u64)
+                    st.slots[at].pending = st.slots[at].pending & (~std.sys.Signal.mask_bit(sig))
+                    got = std.Option.Some { value: sig }
+                }
+            }
+        }
+    })
+    if missing {
+        fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher")
+    }
+    got
+}
+
+@inline
+priv fn signals_test_close(state: std.sync.Shared<std.sync.Mutex<SignalsTestState>>, id: u64) fails { std.sys.IoError } {
+    let missing: bool = false
+    std.sync.Shared.with_mutex<SignalsTestState, ()>(state, |mut st: SignalsTestState| {
+        match signals_test_slot_at(st, id) {
+            std.Option.None {} => missing = true,
+            std.Option.Some { value: at } => {
+                let _ = try st.slots.swap_remove(at)
+            }
+        }
+    })
+    if missing {
+        fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher")
+    }
+}
+
+/// Internal control service for `std.sys.Signals.Test` (no duplicate `std.sys.Signals` ops).
+/// Call `std.sys.Signals.Test.{inject, open_count, is_watching}` rather than its ops directly;
+/// list `std.sys.Signals.TestControl` in `needs { ... }` on helpers that drive test signals.
+pub service std.sys.Signals.TestControl {
+    /// Raises `sig` for every open watcher that watches it. A raise while the signal is already
+    /// pending is coalesced, as a blocked signal is: the mask bit stays set and the queue keeps
+    /// one delivery.
+    fn inject(sig: std.sys.Signal);
+    /// How many watchers are still open.
+    fn open_count() -> u64;
+    /// Whether any open watcher watches `sig`.
+    fn is_watching(sig: std.sys.Signal) -> bool;
+}
+
+/// A `std.sys.Signals` answered from memory: a test raises signals with `std.sys.Signals.Test.inject`
+/// while code under test sees only `std.sys.Signals`. `poll_fd` answers `None` because a test
+/// watcher owns no kernel descriptor (so `serve_on_signals` works cleanly over `Poll.Live` +
+/// `Signals.Test` without `EBADF`). Nothing blocks, so `wait` answers the oldest pending signal or
+/// `None` at once, with first-raised-first-read delivery and one pending delivery per signal (a
+/// second raise before reading coalesces). Provide `std.sys.Signals.Test` alone — each `provide`
+/// creates fresh state shared by `std.sys.Signals` and `std.sys.Signals.TestControl`. Close OS
+/// watchers with `std.sys.Signals.Live` (`Signals.Test` holds no `Process` capability and fails `Invalid`
+/// on a mislayered OS watcher).
+pub layer std.sys.Signals.Test: std.sys.Signals, std.sys.Signals.TestControl {
+    let state: std.sync.Shared<std.sync.Mutex<SignalsTestState>> =
+        std.sync.Shared.new_mutex<SignalsTestState>(signals_test_empty())
+    fn open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher {
+        signals_test_open(state, signals)
+    }
+    fn poll_fd(w: view std.sys.SignalWatcher) -> std.Option<std.os.BorrowedFd> {
+        let _ = w
+        std.Option.None
+    }
+    fn try_recv(w: std.sys.SignalWatcher) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+        if w.mock_id == 0u64 || w.fd is std.Option.Some { .. } || w.win_cursor != 0u64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher")
+        }
+        signals_test_try_recv(state, w.mock_id)?
+    }
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+        let _ = timeout_ns
+        if w.mock_id == 0u64 || w.fd is std.Option.Some { .. } || w.win_cursor != 0u64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher")
+        }
+        signals_test_try_recv(state, w.mock_id)?
+    }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        let (id, had_os_fd): (u64, bool) = consume_mock_signal_watcher(move w)
+        if id == 0u64 || had_os_fd {
+            fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher")
+        }
+        signals_test_close(state, id)?
+    }
+    fn inject(sig: std.sys.Signal) {
+        signals_test_inject(state, sig)
+    }
+    fn open_count() -> u64 {
+        signals_test_open_count(state)
+    }
+    fn is_watching(sig: std.sys.Signal) -> bool {
+        signals_test_is_watching(state, sig)
+    }
+}
+
+/// Raises `sig` for every open watcher watching it on the active `std.sys.Signals.Test`.
+@inline
+pub fn std.sys.Signals.Test.inject(sig: std.sys.Signal) needs { std.sys.Signals.TestControl } {
+    std.sys.Signals.TestControl.inject(sig)
+}
+
+/// Returns how many watchers are still open on the active `std.sys.Signals.Test`.
+@inline
+pub fn std.sys.Signals.Test.open_count() -> u64 needs { std.sys.Signals.TestControl } {
+    std.sys.Signals.TestControl.open_count()
+}
+
+/// Returns whether any open watcher on the active `std.sys.Signals.Test` watches `sig`.
+@inline
+pub fn std.sys.Signals.Test.is_watching(sig: std.sys.Signal) -> bool needs { std.sys.Signals.TestControl } {
+    std.sys.Signals.TestControl.is_watching(sig)
+}

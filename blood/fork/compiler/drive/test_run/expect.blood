@@ -1,0 +1,1191 @@
+/// In-source expect snapshot rewriting for `blood test --update` and stderr marker stripping.
+///
+/// Matches the record contract emitted by `std.test.expect_at` in `std/asserts.blood`:
+/// `<file>:<line>: \x1eBLOOD_EXPECT_V2\x1f<got-len>\x1f<got-hex>\x1f<want-len>\x1f<want-hex>\x1e`
+/// followed by `\n`.
+namespace blood.drive;
+
+priv const EXPECT_MARKER_SEP: str = ": \x1eBLOOD_EXPECT_V2\x1f"
+priv const EXPECT_ASSERT_FAIL_TAG: str = "blood failure: assert failed"
+priv const EXPECT_DIFF_CONTEXT: u64 = 2
+priv const EXPECT_DIFF_MAX_LINES: u64 = 80
+
+/// One decoded mismatch record reported by a failing `std.test.expect` call.
+/// `want` carries the expected snapshot for multiline diff rendering and is ignored by
+/// [[expect_plan_records]] and [[expect_rewrite_source]].
+@derive(Eq)
+pub struct ExpectRecord {
+    file: str
+    line: u64
+    got: str
+    pub want: str = ""
+}
+
+/// Result of parsing a single stderr line for an expect mismatch marker.
+@derive(Eq)
+pub enum ExpectParseLine {
+    Ignore
+    Record(ExpectRecord)
+    Malformed { why: str }
+}
+
+/// Outcome of scanning one `.Failed` observation's `stderr` for framed, `\n`-terminated records.
+@derive(Eq)
+pub struct ExpectStderrScan {
+    records: Vec<ExpectRecord> = []
+    malformed: Vec<str> = []
+}
+
+/// Records, warnings, and honesty flags harvested from a `K2Receipt` before rewriting files.
+pub struct ExpectHarvest {
+    records: Vec<ExpectRecord> = []
+    warnings: Vec<str> = []
+    any_failed: bool = false
+    all_failed_expect_only: bool = true
+    clear_output: Vec<u64> = []
+}
+
+/// Deduplicated, conflict-free update sites sorted by `(file asc, line desc)`.
+pub struct ExpectPlan {
+    edits: Vec<ExpectRecord> = []
+    warnings: Vec<str> = []
+}
+
+/// Result of patching one source file's text in memory.
+pub struct ExpectRewrite {
+    text: str
+    updated: u64 = 0u64
+    warnings: Vec<str> = []
+}
+
+priv struct ExpectPendingEdit {
+    lit: ExpectContentLit
+    edit_idx: u64
+}
+
+@derive(Copy, Eq)
+priv enum QuoteEscape {
+    All
+    TripleRuns
+}
+
+@derive(Copy, Eq)
+priv enum ExpectDecodeError {
+    Invalid
+    Interpolated
+}
+
+priv enum ExpectLitKind {
+    Plain
+    Block { margin: str, eol: str }
+    Raw { hashes: u64 }
+}
+
+priv struct ExpectContentLit {
+    lo: u64
+    hi: u64
+    kind: ExpectLitKind
+}
+
+/// Strip inline failure markers from `obs.detail` unless `obs.stop` is `.Skipped` (out-of-band
+/// reason already sanitized) or `.Timeout` (native detail is already stripped once in
+/// [[blood.runner.format_timeout_detail]] before escaping; VM timeout detail holds only `limit_ms`).
+/// For a `.Failed` observation carrying a runner-verified [[blood.drive_core.ExpectFrame]],
+/// replaces only that comparison span with a compact unified line diff.
+priv fn clean_observation_detail(obs: blood.runner.TestObservation) -> str {
+    if obs.stop is .Skipped | .Timeout { return obs.detail.clone() }
+    if obs.stop is .Failed && obs.expect_frame is .Some(frame) {
+        if expect_render_detail_diff(obs.detail, frame) is .Some(rendered) { return rendered }
+    }
+    blood.runner.strip_expect_markers(obs.detail)
+}
+
+/// Apply [[blood.runner.strip_expect_markers]] (`EXPECT_MARKER` lines, `EXPECT_LEAD` sentinels,
+/// inline `std.test.fail_tagged` prefixes, and framed native `std.test.fail_msg` / `assert_msg`
+/// payloads) to every observation's `stderr` and `detail` (except `.Skipped` and `.Timeout`
+/// `detail`, keeping stripping single-pass) in `receipt` so persisted run logs (`blood test --last`)
+/// and renderers never keep raw markers while preserving already-sanitized details verbatim.
+pub fn expect_sanitize_receipt(mut receipt: K2Receipt) {
+    if receipt.sanitized { return }
+    for i in 0u64..receipt.choices.len() {
+        let replacement: Option<blood.runner.TestObservation> = match receipt.choices[i].observation {
+            Option.Some(obs) => {
+                let has_err = blood.runner.has_expect_marker(obs.stderr)
+                let has_det = !(obs.stop is .Skipped | .Timeout) && blood.runner.has_expect_marker(obs.detail)
+                let has_frame = obs.expect_frame is .Some(_)
+                if has_err || has_det || has_frame {
+                    let cleaned = obs.clone()
+                    if has_err { cleaned.stderr = blood.runner.strip_expect_markers(cleaned.stderr) }
+                    if has_det { cleaned.detail = clean_observation_detail(obs) }
+                    cleaned.expect_frame = .None
+                    Option.Some(move cleaned)
+                } else {
+                    Option.None
+                }
+            }
+            Option.None => Option.None,
+        }
+        if move replacement is Option.Some(cleaned) {
+            receipt.choices[i].observation = Option.Some(move cleaned)
+        }
+    }
+    receipt.sanitized = true
+}
+
+priv fn expect_find_last_sub(hay: str, needle: str) -> Option<u64> {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0u64 || m > n { return Option.None }
+    let found: Option<u64> = Option.None
+    let pos: u64 = 0u64
+    while pos + m <= n {
+        let Option.Some(hit) = hay.find_sub_in(pos, n, needle) else { break }
+        found = Option.Some(hit)
+        pos = hit + 1u64
+    }
+    found
+}
+
+priv fn expect_cap_diff_lines(patch: str, max_lines: u64) -> str {
+    let n = patch.len()
+    let end = if n > 0 && patch.byte(n - 1) == '\n' { n - 1 } else { n }
+    if end == 0 { return "" }
+    let lines: u64 = 0
+    let cut: u64 = end
+    let pos: u64 = 0
+    while pos <= end {
+        lines += 1
+        let nl = if pos < end { patch.find_byte_in(pos, end, '\n') } else { end }
+        if lines == max_lines { cut = nl }
+        if nl >= end { break }
+        pos = nl + 1
+    }
+    if lines <= max_lines {
+        patch[0..end].clone()
+    } else {
+        "${patch[0..cut]}\n... (${lines - max_lines} more diff line(s))"
+    }
+}
+
+priv fn expect_format_multiline_diff(loc: Option<(str, u64)>, got: str, want: str) -> Option<str> {
+    if got == want { return .None }
+    if !got.contains("\n") && !want.contains("\n") { return .None }
+    let max_in = blood.runner.EXPECT_DIFF_MAX_INPUT_BYTES
+    if want.len() > max_in || got.len() > max_in - want.len() {
+        return .None
+    }
+    let want_bytes: [u8] = want
+    let got_bytes: [u8] = got
+    let raw_patch = diff.format_unified(want_bytes, got_bytes, "expected", "actual", EXPECT_DIFF_CONTEXT)
+    if raw_patch.len() == 0 { return .None }
+    let patch = std.text.from_utf8_lossy(raw_patch.view_of())
+    let capped = expect_cap_diff_lines(patch, EXPECT_DIFF_MAX_LINES)
+    let header = match loc {
+        .Some((file, line)) => {
+            let safe_file = k2_sanitize_terminal_text(file.clone(), false)
+            "expect mismatch at ${safe_file}:${line}:"
+        }
+        .None => "expect mismatch:"
+    }
+    let full = "${header}\n${capped}"
+    // Fall back to the runner's `format_assert_str_cmp` first-diff window when escaping or long
+    // context lines would make `format_fail_msg` truncate (it exceeds FAIL_MSG_MAX_OUT_BYTES iff
+    // it appends its truncation suffix), so the actual mismatch is never cut off.
+    if full.len() > blood.FAIL_MSG_MAX_OUT_BYTES { return .None }
+    let formatted = blood.format_fail_msg(full)
+    if formatted.len() > blood.FAIL_MSG_MAX_OUT_BYTES { return .None }
+    .Some(formatted)
+}
+
+/// Replace the runner-verified `std.test.expect` comparison span named by `frame` with a compact
+/// unified line diff, stripping markers once from surrounding output and preserving any trailing
+/// lines. Fails closed (`.None`) when `frame` is out of order, out of bounds, or splits UTF-8.
+priv fn expect_render_detail_diff(detail: str, frame: blood.drive_core.ExpectFrame) -> Option<str> {
+    if frame.marker_to > frame.body_from { return .None }
+    let marker_line = std.text.get_view(detail, frame.marker_from, frame.marker_to) ?? return .None
+    let _ = std.text.get_view(detail, frame.body_from, frame.body_to) ?? return .None
+    let (loc, got, want): (Option<(str, u64)>, str, str) = if marker_line.starts_with(blood.runner.EXPECT_MARKER) {
+        let payload = marker_line[blood.runner.EXPECT_MARKER.len()..marker_line.len()]
+        let (g, w) = blood.runner.parse_expect_payload(payload) ?? return .None
+        (.None, g, w)
+    } else {
+        let .Record(rec) = expect_parse_stderr_line(detail[frame.marker_from..frame.marker_to].clone()) else { return .None }
+        (.Some((rec.file, rec.line)), rec.got, rec.want)
+    }
+    let rendered = expect_format_multiline_diff(loc, got, want) ?? return .None
+    let head = blood.runner.strip_expect_markers(detail[0..frame.body_from].clone())
+    let tail = blood.runner.strip_expect_markers(detail[frame.body_to..detail.len()].clone())
+    .Some("${head}${rendered}${tail}")
+}
+
+/// Parse one line of stderr for
+/// `<file>:<line>: \x1eBLOOD_EXPECT_V2\x1f<got-len>\x1f<got-hex>\x1f<want-len>\x1f<want-hex>\x1e`.
+/// Allows a single optional trailing `\r` (from CRLF) and rejects anything after the closing `\x1e`.
+/// Splits backwards from the marker separator so file paths containing colons stay intact.
+pub fn expect_parse_stderr_line(raw_line: str) -> ExpectParseLine {
+    let line = if raw_line.len() > 0u64 && raw_line.byte(raw_line.len() - 1u64) == '\r' {
+        raw_line[0u64..(raw_line.len() - 1u64)]
+    } else {
+        raw_line
+    }
+    if !line.contains(blood.runner.EXPECT_MARKER) { return ExpectParseLine.Ignore }
+    let Option.Some(sep_at) = expect_find_last_sub(line, EXPECT_MARKER_SEP) else {
+        return ExpectParseLine.Malformed { why: "missing source location (test compiled without located site)" }
+    }
+    let loc = line[0u64..sep_at]
+    if loc.find_byte_in(0u64, loc.len(), 0x1eu8) < loc.len() || loc.find_byte_in(0u64, loc.len(), 0x1fu8) < loc.len() {
+        return ExpectParseLine.Malformed { why: "malformed location prefix (interleaved record delimiter)" }
+    }
+    let colon: Option<u64> = Option.None
+    let k = loc.len()
+    while k > 0u64 {
+        k -= 1u64
+        if loc.byte(k) == ':' { colon = Option.Some(k); break }
+    }
+    let Option.Some(colon_at) = colon else {
+        return ExpectParseLine.Malformed { why: "malformed location prefix (missing `:line`)" }
+    }
+    let file = loc[0u64..colon_at].clone()
+    let line_str = loc[(colon_at + 1u64)..loc.len()]
+    if file.len() == 0u64 || line_str.len() == 0u64 {
+        return ExpectParseLine.Malformed { why: "malformed location prefix (empty file or line)" }
+    }
+    let line_no: u64 = try { std.num.parse_u64(line_str)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return ExpectParseLine.Malformed { why: "malformed line number `${line_str}`" }
+    }
+    if line_no == 0u64 {
+        return ExpectParseLine.Malformed { why: "line number must be >= 1" }
+    }
+    let payload = line[(sep_at + EXPECT_MARKER_SEP.len())..line.len()]
+    try {
+        let (got, want) = blood.runner.parse_expect_payload(payload)?
+        .Record(ExpectRecord { file, line: line_no, got, want })
+    } catch {
+        blood.runner.ExpectPayloadError { message } => .Malformed { why: message }
+    }
+}
+
+/// Scan `stderr` strictly over `\n`-terminated lines. A trailing fragment without `\n` is never
+/// decoded as a record (preventing truncation at capture limits or mid-write kills from applying
+/// partial snapshots); if it contains `EXPECT_MARKER`, it is recorded as malformed.
+pub fn expect_scan_stderr(stderr: str) -> ExpectStderrScan {
+    let out = ExpectStderrScan {}
+    if !stderr.contains(blood.runner.EXPECT_MARKER) { return out }
+    let n = stderr.len()
+    let i: u64 = 0u64
+    let prev_lead = false
+    while i < n {
+        let nl = stderr.find_byte_in(i, n, '\n')
+        if nl >= n {
+            if stderr[i..n].contains(blood.runner.EXPECT_MARKER) {
+                out.malformed.push("unterminated expect marker line (truncated output)")
+            }
+            break
+        }
+        let slice = stderr[i..nl]
+        let trimmed = if slice.len() > 0u64 && slice.byte(slice.len() - 1u64) == '\r' {
+            slice[0u64..(slice.len() - 1u64)]
+        } else {
+            slice
+        }
+        if slice.contains(blood.runner.EXPECT_MARKER) {
+            if !prev_lead {
+                out.malformed.push("expect marker line missing preceding begin sentinel")
+            } else {
+                let raw_line = slice.clone()
+                match expect_parse_stderr_line(raw_line) {
+                    ExpectParseLine.Ignore => ()
+                    ExpectParseLine.Record(rec) => out.records.push(rec)
+                    ExpectParseLine.Malformed { why } => out.malformed.push(why)
+                }
+            }
+            prev_lead = false
+        } else {
+            prev_lead = trimmed.ends_with(blood.runner.EXPECT_LEAD)
+        }
+        i = nl + 1u64
+    }
+    out
+}
+
+priv fn expect_record_before(a: ExpectRecord, b: ExpectRecord) -> bool {
+    if a.file != b.file { return a.file < b.file }
+    a.line > b.line
+}
+
+/// Deduplicate identical `(file, line, got)` records, refuse sites that report conflicting `got`
+/// values, and sort surviving edits by `(file asc, line desc)`.
+pub fn expect_plan_records(records: Vec<ExpectRecord>, initial_warnings: Vec<str>) -> ExpectPlan {
+    let warnings = initial_warnings.clone()
+    let by_site: Map<(str, u64), Option<str>> = Map.new()
+    let keys: Vec<(str, u64)> = []
+    for rec in records {
+        let key = (rec.file.clone(), rec.line)
+        match by_site.get_cloned(key.clone()) {
+            Option.None => {
+                by_site.insert(key.clone(), Option.Some(rec.got.clone()))
+                keys.push(key)
+            }
+            Option.Some(Option.Some(prev)) => {
+                if prev != rec.got {
+                    by_site.insert(key, Option.None)
+                    warnings.push("expect update skipped ${rec.file}:${rec.line}: conflicting values reported at the same site")
+                }
+            }
+            Option.Some(Option.None) => ()
+        }
+    }
+    let edits: Vec<ExpectRecord> = []
+    for key in keys {
+        if by_site.get_cloned(key.clone()) is Option.Some(Option.Some(got)) {
+            edits.push(ExpectRecord { file: key.0.clone(), line: key.1, got })
+        }
+    }
+    // Insertion sort by `(file asc, line desc)` for deterministic bottom-up patching.
+    let n = edits.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = edits[i].clone()
+        let j = i
+        while j > 0u64 && expect_record_before(cur, edits[j - 1u64]) {
+            edits[j] = edits[j - 1u64].clone()
+            j -= 1u64
+        }
+        edits[j] = cur
+        i += 1u64
+    }
+    ExpectPlan { edits, warnings }
+}
+
+priv fn expect_add_within(used: u64, add: u64, max_bytes: u64) -> Option<u64> {
+    if used > max_bytes || add > max_bytes - used { .None } else { .Some(used + add) }
+}
+
+priv fn expect_push_within(mut out: str, chunk: str, max_bytes: u64) -> bool {
+    if expect_add_within(out.len(), chunk.len(), max_bytes) is .None { return false }
+    out.push(chunk)
+    true
+}
+
+priv fn expect_push_escaped(mut out: str, s: str, quotes: QuoteEscape, max_bytes: u64) -> bool {
+    let bytes: [u8] = s
+    let n = bytes.len
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == '"' && quotes is .TripleRuns {
+            let qend = i + 1
+            while qend < n && bytes[qend] == '"' { qend += 1 }
+            if qend - i >= 3 {
+                if i > run && !expect_push_within(mut out, s[run..i], max_bytes) { return false }
+                if out.len() > max_bytes || qend - i > (max_bytes - out.len()) / 2 { return false }
+                for _ in i..qend { out.push("\\\"") }
+                run = qend
+            }
+            i = qend
+            continue
+        }
+        let esc: Option<str> = match b {
+            '\\' => .Some("\\\\")
+            '"' => .Some("\\\"")
+            '\n' => .Some("\\n")
+            '\r' => .Some("\\r")
+            '\t' => .Some("\\t")
+            0u8 => .Some("\\0")
+            '$' => .Some("$$$$")
+            _ => if b < 0x20u8 || b == 0x7fu8 {
+                let one: [u8; 1] = [b]
+                .Some("\\x${std.enc.hex_str(one)}")
+            } else {
+                .None
+            }
+        }
+        if esc is .Some(rep) {
+            if i > run && !expect_push_within(mut out, s[run..i], max_bytes) { return false }
+            if !expect_push_within(mut out, rep, max_bytes) { return false }
+            run = i + 1
+        }
+        i += 1
+    }
+    if n > run { expect_push_within(mut out, s[run..n], max_bytes) } else { true }
+}
+
+/// Encode `s` as a valid plain Blood double-quoted string literal (`"..."`) matching
+/// `compiler/syntax/parse/string/scan.blood`: `\\`, `\"`, `\n`, `\r`, `\t`, `\0`, `$$` (Blood
+/// writes `$$` for a literal `$`, never `\$`), and `\xNN` for other ASCII control bytes,
+/// returning `.None` when the encoded literal would exceed `max_bytes`.
+priv fn expect_escape_str(s: str, max_bytes: u64 = std.u64.MAX) -> Option<str> {
+    let min_len = expect_add_within(s.len(), 2, max_bytes) ?? return .None
+    let out = std.text.with_capacity(min_len)
+    out.push("\"")
+    if !expect_push_escaped(mut out, s, .All, max_bytes - 1) { return .None }
+    out.push("\"")
+    .Some(out)
+}
+
+/// Encode `s` as a Blood `"""..."""` block string preserving the closer's `margin` and `eol`.
+/// Rejects margin/EOL repetition and unescaped minimum length above `max_bytes` before allocating,
+/// then bounds escape expansion incrementally while writing. Empty lines omit `margin` so no
+/// trailing whitespace is written; runs of three or more `"` are escaped as `\"` while single and
+/// double `"` stay verbatim.
+priv fn expect_format_block_str(s: str, margin: str, eol: str, max_bytes: u64) -> Option<str> {
+    let n = s.len()
+    let min_len = expect_add_within(6, eol.len(), max_bytes) ?? return .None
+    min_len = expect_add_within(min_len, margin.len(), max_bytes) ?? return .None
+    if n > 0 {
+        let lines: u64 = 1
+        let nonempty: u64 = 0
+        let has_byte = false
+        for i: u64 in 0..n {
+            if s.byte(i) == '\n' {
+                if has_byte { nonempty += 1; has_byte = false }
+                lines += 1
+            } else {
+                has_byte = true
+            }
+        }
+        if has_byte { nonempty += 1 }
+        min_len = expect_add_within(min_len, n - (lines - 1), max_bytes) ?? return .None
+        if margin.len() > 0 && nonempty > (max_bytes - min_len) / margin.len() { return .None }
+        min_len += nonempty * margin.len()
+        if eol.len() > 0 && lines > (max_bytes - min_len) / eol.len() { return .None }
+        min_len += lines * eol.len()
+    }
+    let body_max = max_bytes - margin.len() - 3
+    let out = std.text.with_capacity(min_len)
+    out.push("\"\"\"")
+    out.push(eol)
+    if n > 0 {
+        let pos: u64 = 0
+        while pos <= n {
+            let nl = if pos < n { s.find_byte_in(pos, n, '\n') } else { n }
+            let seg_end = if nl < n { nl } else { n }
+            if seg_end > pos {
+                if !expect_push_within(mut out, margin, body_max) { return .None }
+                if !expect_push_escaped(mut out, s[pos..seg_end], .TripleRuns, body_max) { return .None }
+            }
+            if !expect_push_within(mut out, eol, body_max) { return .None }
+            if nl >= n { break }
+            pos = nl + 1
+        }
+    }
+    out.push(margin)
+    out.push("\"\"\"")
+    .Some(out)
+}
+
+/// Encode `s` as a Blood raw string (`r"..."`, `r#"..."#`, ...), preserving at least `min_hashes`
+/// and widening `#` count whenever `s` contains `"` followed by that many `#` bytes. Falls back to
+/// a bounded plain quoted string when `s` contains ASCII control bytes other than `\n` and `\t`
+/// (such as NUL, `\r`, ESC, or DEL), and returns `.None` when the result would exceed `max_bytes`.
+priv fn expect_format_raw_str(s: str, min_hashes: u64, max_bytes: u64) -> Option<str> {
+    let bytes: [u8] = s
+    let n = bytes.len
+    if n > max_bytes { return .None }
+    let hashes = min_hashes
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if (b < 0x20u8 && b != '\n' && b != '\t') || b == 0x7fu8 {
+            return expect_escape_str(s, max_bytes)
+        }
+        if b == '"' {
+            let k: u64 = 0
+            while i + 1 + k < n && bytes[i + 1 + k] == '#' { k += 1 }
+            if k + 1 > hashes { hashes = k + 1 }
+            i = i + 1 + k
+            continue
+        }
+        i += 1
+    }
+    let total = expect_add_within(3, n, max_bytes) ?? return .None
+    total = expect_add_within(total, hashes, max_bytes) ?? return .None
+    let _ = expect_add_within(total, hashes, max_bytes) ?? return .None
+    let fence = std.text.repeat("#", hashes)
+    .Some("r${fence}\"${s}\"${fence}")
+}
+
+priv fn expect_decode_plain_literal(raw: str) -> Result<str, ExpectDecodeError> {
+    let frame = try { blood.string_frame(raw, 0)? } catch {
+        blood.Rejected { .. } => return .Err(.Invalid)
+    }
+    if frame.end != raw.len() { return .Err(.Invalid) }
+    try {
+        .Ok(blood.resolve.frame_text(raw, frame, blood.TextSpan { lo: 0, hi: 0 })?)
+    } catch {
+        blood.Unsupported { .. } => .Err(.Interpolated)
+    }
+}
+
+priv fn expect_classify_literal(raw: str, file: str, target_line: u64) -> Result<ExpectLitKind, str> {
+    let bytes: [u8] = raw
+    let n = bytes.len
+    let rq = blood.raw_string_quote(bytes, 0)
+    if rq != 0 {
+        let end = try { blood.raw_string_scan_end(bytes, 0)? } catch {
+            blood.Rejected { .. } => return .Err("invalid string literal on ${file}:${target_line}")
+        }
+        if end != n { return .Err("invalid string literal on ${file}:${target_line}") }
+        return .Ok(.Raw { hashes: rq - 1 })
+    }
+    if n < 2 || bytes[0] != '"' || bytes[n - 1] != '"' {
+        return .Err("`content` argument on ${file}:${target_line} is not a string literal")
+    }
+    if n >= 3 && bytes[1] == '"' && bytes[2] == '"' {
+        match expect_decode_plain_literal(raw) {
+            .Ok(_) => ()
+            .Err(.Invalid) => return .Err("invalid string literal on ${file}:${target_line}")
+            .Err(.Interpolated) => return .Err("cannot update interpolated string literal on ${file}:${target_line}")
+        }
+        let open: u64 = 3
+        while open < n && (bytes[open] == ' ' || bytes[open] == '\t') { open += 1 }
+        let eol = if open + 1 < n && bytes[open] == '\r' && bytes[open + 1] == '\n' { "\r\n" } else { "\n" }
+        let close = n - 3
+        let m = close
+        while m > 0 && bytes[m - 1] != '\n' && bytes[m - 1] != '\r' { m -= 1 }
+        return .Ok(.Block { margin: raw[m..close].clone(), eol })
+    }
+    let plain = try { blood.string_ordinary_no_holes(raw, bytes)? } catch {
+        blood.Rejected { .. } => return .Err("invalid string literal on ${file}:${target_line}")
+    }
+    if !plain {
+        return .Err("cannot update interpolated string literal on ${file}:${target_line}")
+    }
+    .Ok(.Plain)
+}
+
+priv fn expect_format_literal(kind: ExpectLitKind, got: str, max_bytes: u64) -> Result<str, str> {
+    let encoded = match kind {
+        .Plain => expect_escape_str(got, max_bytes)
+        .Block { margin, eol } => expect_format_block_str(got, margin, eol, max_bytes)
+        .Raw { hashes } => expect_format_raw_str(got, hashes, max_bytes)
+    }
+    let .Some(rep) = encoded else {
+        return .Err("encoded string literal exceeds ${blood.drive_core.PKG_MANIFEST_MAX_BYTES}-byte source limit")
+    }
+    if expect_decode_plain_literal(rep) is .Ok(decoded) && decoded == got {
+        .Ok(rep)
+    } else {
+        .Err("encoded string literal did not round-trip cleanly")
+    }
+}
+
+/// Resolve `raw_file` to a normalized checkout-relative path strictly inside `root`.
+/// Rejects empty paths, NUL bytes, `..` escapes, and absolute paths outside `root`.
+pub fn expect_resolve_rel(root: str, raw_file: str) -> Result<str, str> {
+    if raw_file.len() == 0u64 { return Result.Err("empty file path") }
+    for i in 0u64..raw_file.len() {
+        if raw_file.byte(i) == 0u8 { return Result.Err("path contains a NUL byte") }
+    }
+    let flavor = std.path.host_flavor()
+    let norm = blood.drive_core.path_to_slashes(raw_file)
+    let is_abs = blood.drive_core.path_is_abs(norm) || blood.drive_core.path_is_drive_prefix(norm)
+    let rel: str = if is_abs {
+        let root_norm = blood.drive_core.path_to_slashes(root)
+        if root_norm.len() == 0u64 || (!blood.drive_core.path_is_abs(root_norm) && !blood.drive_core.path_is_drive_prefix(root_norm)) {
+            return Result.Err("absolute path outside checkout root")
+        }
+        let abs_root = blood.drive_core.path_to_slashes(std.path.normalize_in(flavor, root_norm))
+        let abs_file = blood.drive_core.path_to_slashes(std.path.normalize_in(flavor, norm))
+        let pref = if abs_root.ends_with("/") { abs_root.clone() } else { "${abs_root}/" }
+        if !abs_file.starts_with(pref) {
+            return Result.Err("path lies outside checkout root `${root}`")
+        }
+        abs_file[pref.len()..abs_file.len()].clone()
+    } else {
+        try { std.sys.canon_rel_path(norm)? } catch {
+            std.sys.PathEscape {} => return Result.Err("path escapes checkout root")
+        }
+    }
+    if rel == "" || rel == "." { return Result.Err("path names checkout root, not a file") }
+    if checkout_rel_fault(rel) is Option.Some(why) { return Result.Err(why) }
+    if blood.drive_core.pkg_external_dir(rel) { return .Err("refusing to update external package file") }
+    Result.Ok(rel)
+}
+
+priv fn source_line_starts(src: str) -> Vec<u64> {
+    let bytes: [u8] = src
+    let starts: Vec<u64> = [0u64]
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let nl = src.find_byte_in(i, bytes.len, '\n')
+        if nl >= bytes.len { break }
+        starts.push(nl + 1u64)
+        i = nl + 1u64
+    }
+    starts
+}
+
+priv fn source_line_of_offset(starts: [u64], offset: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = starts.len
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if starts[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    lo + 1u64
+}
+
+/// Byte offset of the written `expect` segment in a call, matching `expect_tail_span` in
+/// `compiler/resolve/call.blood` so qualified calls split across lines anchor on `expect`.
+priv fn expect_call_name_lo(fallback: blood.TextSpan, end_hi: u32) -> u64 {
+    let width = 6u32
+    if end_hi == 0u32 { return fallback.lo.to_u64() }
+    let lo = if end_hi >= width && end_hi - width >= fallback.lo { end_hi - width } else { fallback.lo }
+    lo.to_u64()
+}
+
+priv fn expect_call_site(tree: blood.Surface, expr: blood.SurfaceExpr) -> Option<u64> {
+    match expr.kind {
+        blood.SurfaceExprKind.Call { callee, type_args, args: _ } => {
+            if type_args.len() != 0u64 || callee.index() >= tree.exprs.len() { return .None }
+            let ce = tree.exprs[callee.index()]
+            if !(ce.kind is blood.SurfaceExprKind.Path { name } && name == "expect") { return .None }
+            if ce.span.hi < ce.span.lo || ce.span.hi - ce.span.lo != 6u32 { return .None }
+            .Some(expect_call_name_lo(expr.span, ce.span.hi))
+        }
+        blood.SurfaceExprKind.DotCall { recv: _, member, member_hi, type_args, args: _ } => {
+            if type_args.len() != 0u64 || member != "expect" { return .None }
+            .Some(expect_call_name_lo(expr.span, member_hi))
+        }
+        _ => .None
+    }
+}
+
+/// Extract the fields of a bare inferred struct literal (`name: value` tail or `.{ ... }`)
+/// produced by `expr_args_labeled`, matching `compiler/resolve/call.blood`.
+priv fn expect_labeled_fields(tree: blood.Surface, arg: blood.SurfaceArg) -> Option<Vec<blood.SurfaceExprField>> {
+    if !(arg.binder is blood.Binder.View) || arg.value.index() >= tree.exprs.len() { return .None }
+    let blood.SurfaceExprKind.Construct { head, fields, update: Option.None } = tree.exprs[arg.value.index()].kind else { return .None }
+    if head.index() >= tree.exprs.len() { return .None }
+    if tree.exprs[head.index()].kind is blood.SurfaceExprKind.ImplicitVariant { name: "" } {
+        .Some(fields.clone())
+    } else {
+        .None
+    }
+}
+
+/// Match the `content` argument of `expect(...)`, mirroring `expect_match_args` in
+/// `compiler/resolve/call.blood` (positional, trailing `content:`, or `got:`/`content:` in either order).
+priv fn expect_content_arg(tree: blood.Surface, args: [blood.SurfaceArg], file: str, target_line: u64) -> Result<blood.SurfaceArg, str> {
+    let n = args.len()
+    if n == 2u64 {
+        let a1 = args[1]
+        if expect_labeled_fields(tree, a1) is .Some(fields) {
+            if fields.len() == 0u64 {
+                return .Err("`content` argument on ${file}:${target_line} is not a string literal")
+            }
+            if fields.len() != 1u64 {
+                return .Err("expected 2 arguments in `expect(...)` on ${file}:${target_line}, found ${1u64 + fields.len()}")
+            }
+            if fields[0].name == "content" {
+                return .Ok(blood.SurfaceArg { binder: blood.Binder.View, value: fields[0].value })
+            }
+            return .Err("unexpected labeled argument `${fields[0].name}:` in `expect(...)` on ${file}:${target_line}")
+        }
+        return .Ok(a1)
+    }
+    if n == 1u64 && expect_labeled_fields(tree, args[0]) is .Some(fields) {
+        if fields.len() != 2u64 {
+            return .Err("expected 2 arguments in `expect(...)` on ${file}:${target_line}, found ${fields.len()}")
+        }
+        let f0 = fields[0]
+        let f1 = fields[1]
+        if f0.name == "got" && f1.name == "content" {
+            return .Ok(blood.SurfaceArg { binder: blood.Binder.View, value: f1.value })
+        }
+        if f0.name == "content" && f1.name == "got" {
+            return .Ok(blood.SurfaceArg { binder: blood.Binder.View, value: f0.value })
+        }
+        let bad = if f0.name != "got" && f0.name != "content" { f0.name } else { f1.name }
+        return .Err("unexpected labeled argument `${bad}:` in `expect(...)` on ${file}:${target_line}")
+    }
+    let found = if n > 0u64 && expect_labeled_fields(tree, args[n - 1u64]) is .Some(fields) {
+        n - 1u64 + fields.len()
+    } else {
+        n
+    }
+    .Err("expected 2 arguments in `expect(...)` on ${file}:${target_line}, found ${found}")
+}
+
+/// Locate the single unparenthesized, non-interpolated `content` string literal (plain, block
+/// `"""`, or raw `r#*"..."#*`) for the unique `expect(...)` call on `target_line` (1-based).
+priv fn expect_find_content_lit(tree: blood.Surface, starts: [u64], file: str, target_line: u64) -> Result<ExpectContentLit, str> {
+    let hits: Vec<u64> = []
+    for i in 0u64..tree.exprs.len() {
+        if expect_call_site(tree, tree.exprs[i]) is .Some(name_lo) {
+            if source_line_of_offset(starts, name_lo) == target_line {
+                hits.push(i)
+            }
+        }
+    }
+    if hits.len() != 1u64 {
+        return .Err("expected 1 `expect(...)` call on ${file}:${target_line}, found ${hits.len()}")
+    }
+    let content_arg = match tree.exprs[hits[0]].kind {
+        blood.SurfaceExprKind.Call { callee: _, type_args: _, args } => expect_content_arg(tree, args.view_of(), file, target_line)
+        blood.SurfaceExprKind.DotCall { recv: _, member: _, member_hi: _, type_args: _, args } => expect_content_arg(tree, args.view_of(), file, target_line)
+        _ => return .Err("expected 1 `expect(...)` call on ${file}:${target_line}, found 0")
+    }
+    let arg = match content_arg {
+        .Ok(a) => a
+        .Err(why) => return .Err(why)
+    }
+    if !(arg.binder is blood.Binder.View) {
+        return .Err("`content` argument on ${file}:${target_line} is not a single string literal")
+    }
+    if arg.value.index() >= tree.exprs.len() {
+        return .Err("invalid string literal span on ${file}:${target_line}")
+    }
+    let val = tree.exprs[arg.value.index()]
+    let lo = val.span.lo.to_u64()
+    let hi = val.span.hi.to_u64()
+    if hi < lo {
+        return .Err("invalid string literal span on ${file}:${target_line}")
+    }
+    let spelling = match val.kind {
+        blood.SurfaceExprKind.Lit { spelling } => spelling
+        blood.SurfaceExprKind.Format { spelling: _, parts: _ } => {
+            return .Err("cannot update interpolated string literal on ${file}:${target_line}")
+        }
+        _ => return .Err("`content` argument on ${file}:${target_line} is not a string literal")
+    }
+    if hi - lo != spelling.len() {
+        return .Err("`content` argument on ${file}:${target_line} is not a single string literal")
+    }
+    let kind = match expect_classify_literal(spelling, file, target_line) {
+        .Ok(k) => k
+        .Err(why) => return .Err(why)
+    }
+    .Ok(ExpectContentLit { lo, hi, kind })
+}
+
+/// Apply all planned `edits` for a single file `file` (whose edits should already be sorted by
+/// `line` descending) to `src`. Unpatchable sites are recorded as warnings without aborting valid
+/// updates in the same file.
+pub fn expect_rewrite_source(file: str, src: str, edits: Vec<ExpectRecord>) -> ExpectRewrite {
+    let warnings: Vec<str> = []
+    if edits.len() == 0u64 { return ExpectRewrite { text: src.clone(), updated: 0u64, warnings } }
+    let tree = try { blood.parse(src)? } catch {
+        blood.Rejected { diags: _ } => {
+            warnings.push("expect update skipped ${file}: could not parse source file")
+            return ExpectRewrite { text: src.clone(), updated: 0u64, warnings }
+        }
+    }
+    let starts = source_line_starts(src)
+    let pending: Vec<ExpectPendingEdit> = []
+    let src_len = src.len()
+    for ei: u64 in 0..edits.len() {
+        let ed = edits[ei]
+        match expect_find_content_lit(tree, starts.view_of(), file, ed.line) {
+            .Ok(lit) => {
+                if lit.hi > src_len || lit.lo > lit.hi {
+                    warnings.push("expect update skipped ${file}:${ed.line}: span out of bounds")
+                } else {
+                    pending.push(ExpectPendingEdit { lit, edit_idx: ei })
+                }
+            }
+            .Err(why) => warnings.push("expect update skipped: ${why}")
+        }
+    }
+    if pending.len() == 0 { return ExpectRewrite { text: src.clone(), updated: 0, warnings } }
+    // Sort `(lo, index)` ascending for a single linear splice without cloning margins.
+    let order: Vec<(u64, u64)> = [(pending[k].lit.lo, k) for k in 0..pending.len()]
+    order.sort_by({ a: (u64, u64), b: (u64, u64) => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+    let max_file = blood.drive_core.PKG_MANIFEST_MAX_BYTES
+    let projected = src_len
+    let out = std.text.with_capacity(src_len)
+    let cursor: u64 = 0
+    let updated: u64 = 0
+    for (_, pi) in order {
+        let item = pending[pi]
+        if item.lit.lo < cursor {
+            warnings.push("expect update skipped ${file}: overlapping replacement span")
+            continue
+        }
+        let ed = edits[item.edit_idx]
+        let without = projected - (item.lit.hi - item.lit.lo)
+        let max_rep = if without <= max_file { max_file - without } else { 0 }
+        match expect_format_literal(item.lit.kind, ed.got, max_rep) {
+            .Ok(replacement) => {
+                projected = without + replacement.len()
+                out.push(src[cursor..item.lit.lo])
+                out.push(replacement)
+                cursor = item.lit.hi
+                updated += 1
+            }
+            .Err(why) => warnings.push("expect update skipped ${file}:${ed.line}: ${why}")
+        }
+    }
+    if updated == 0 { return ExpectRewrite { text: src.clone(), updated: 0, warnings } }
+    out.push(src[cursor..src_len])
+    ExpectRewrite { text: out, updated, warnings }
+}
+
+priv fn expect_read_file_text(mut disk: blood.drive_core.Disk, root: str, rel: str) -> Result<str, str> needs { std.os.Libc } {
+    let full = cli_disk_for_rel(root, rel)
+    let read = try { ing_read_checkout(mut disk, root, rel, full, Option<u64>.Some(blood.drive_core.PKG_MANIFEST_MAX_BYTES))? } catch {
+        blood.drive_core.IoFailed { path, code } => return .Err(blood.drive_core.io_code_text(path, code))
+    }
+    match read {
+        CheckoutRead.Bytes { bytes } => {
+            try { Result.Ok(std.bytes.to_str(bytes.view_of())?) } catch {
+                std.Malformed { .. } => Result.Err("file is not valid UTF-8")
+            }
+        }
+        CheckoutRead.Missing => Result.Err("file not found")
+        CheckoutRead.Refused { why } => Result.Err(why)
+    }
+}
+
+priv fn expect_count_substr(hay: str, needle: str) -> u64 {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0u64 || m > n { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos + m <= n {
+        let Option.Some(hit) = hay.find_sub_in(pos, n, needle) else { break }
+        count += 1u64
+        pos = hit + m
+    }
+    count
+}
+
+/// Verify that `text` (just read from `rel`) matches the digest captured for `rel` when the
+/// executed workspace snapshot was admitted. Fails closed when no snapshot is available, when
+/// `rel` is absent from it, or when the file changed on disk during the test run.
+pub fn expect_check_sealed_digest(
+    sealed_files: Option<Map<str, blood_core.ContentDigest>>,
+    rel: str,
+    text: str,
+) -> Result<(), str> {
+    let Option.Some(pinned) = sealed_files else {
+        return Result.Err("no captured source snapshot available to verify against")
+    }
+    let Option.Some(want) = pinned.get_cloned(rel) else {
+        return Result.Err("not in the executed workspace snapshot")
+    }
+    let got = blood.query.as_digest(blood.ingest.source_digest(text))
+    if got != want {
+        return Result.Err("modified on disk during test run; re-run")
+    }
+    Result.Ok(())
+}
+
+/// Harvest expect mismatch records exclusively from `.Failed` observations in `receipt`.
+/// Non-`.Failed` observations (`.Complete`, `.Skipped`, `.Timeout`, `.Crash`, `.Gap`, `.Drift`) and refused
+/// choices never yield rewrites, while their captured `stdout`/`stderr` are still scheduled for
+/// clearing when `show_output` is false.
+pub fn expect_harvest_receipt(root: str, receipt: K2Receipt, show_output: bool) -> ExpectHarvest {
+    let out = ExpectHarvest {
+        all_failed_expect_only: receipt.refusals.len() == 0u64 && !receipt.stopped,
+    }
+    for i in 0u64..receipt.choices.len() {
+        let choice = receipt.choices[i]
+        let has_refusal = choice.refusal is Option.Some(_)
+        if has_refusal { out.all_failed_expect_only = false }
+        let Option.Some(obs) = choice.observation else { continue }
+        if !show_output && (obs.stdout != "" || obs.stderr != "") {
+            out.clear_output.push(i)
+        }
+        if has_refusal { continue }
+        match obs.stop {
+            .Failed => {
+                out.any_failed = true
+                let scan = expect_scan_stderr(obs.stderr)
+                let choice_markers: u64 = 0u64
+                let choice_malformed = scan.malformed.len()
+                for rec in scan.records {
+                    match expect_resolve_rel(root, rec.file) {
+                        Result.Ok(rel) => out.records.push(ExpectRecord { file: rel, line: rec.line, got: rec.got.clone(), want: rec.want.clone() })
+                        Result.Err(why) => out.warnings.push("expect update skipped ${rec.file}:${rec.line}: ${why}")
+                    }
+                    choice_markers += 1u64
+                }
+                for why in scan.malformed {
+                    out.warnings.push("expect update skipped (${choice.name}): ${why}")
+                }
+                let assert_fails = expect_count_substr(obs.stderr, EXPECT_ASSERT_FAIL_TAG)
+                if choice_markers == 0u64 || choice_malformed > 0u64 || assert_fails != choice_markers {
+                    out.all_failed_expect_only = false
+                }
+            }
+            .Timeout | .Crash => {
+                out.any_failed = true
+                out.all_failed_expect_only = false
+            }
+            .Gap | .Drift => {
+                out.all_failed_expect_only = false
+            }
+            .Complete | .Skipped => ()
+        }
+    }
+    out
+}
+
+priv enum ExpectFileOutcome {
+    Unchanged { warnings: Vec<str>, updated: u64 }
+    Skipped { warnings: Vec<str> }
+    /// `warnings` carries ordinary skipped-site warnings for the file; `note` names the file's
+    /// uncertain replacement status so skipped sites are not counted as uncertain files.
+    Uncertain { warnings: Vec<str>, note: str }
+    Published { warnings: Vec<str>, updated: u64, sync_warning: str }
+}
+
+priv fn expect_publish_warning(
+    rel: str,
+    rename_why: Option<str>,
+    sync_errno: Option<i32>,
+    close_errno: Option<i32>,
+) -> str {
+    let parts: Vec<str> = []
+    if rename_why is .Some(why) { parts.push("rename reported an error (${why})") }
+    if sync_errno is .Some(code) { parts.push("parent directory fsync failed (errno ${code})") }
+    if close_errno is .Some(code) { parts.push("closing temp file failed (errno ${code})") }
+    if parts.len() == 0 { return "" }
+    let detail = std.text.join(parts, "; ")
+    "expect update warning: wrote ${rel}, but ${detail}"
+}
+
+priv fn expect_update_file_posix_hooked(
+    root: str,
+    rel: str,
+    edits: Vec<ExpectRecord>,
+    sealed_files: Option<Map<str, blood_core.ContentDigest>>,
+) -> ExpectFileOutcome needs { std.os.Libc, std.sys.Fs, CheckoutStageHook } {
+    let parts = rel.split("/")
+    if parts.len() == 0u64 {
+        return ExpectFileOutcome.Skipped { warnings: ["expect update skipped ${rel}: empty path"] }
+    }
+    let parent = match move checkout_open_parent(root, parts.view_of()) {
+        Result.Ok(fd) => move fd
+        Result.Err(err) => return ExpectFileOutcome.Skipped { warnings: ["expect update skipped ${rel}: ${checkout_open_error_message(move err)}"] }
+    }
+    defer { std.os.DirFd.close_quiet(move parent) }
+    let base = parts[parts.len() - 1u64]
+    let orig = match move checkout_read_at(parent, base, Option<u64>.Some(blood.drive_core.PKG_MANIFEST_MAX_BYTES), .Writable) {
+        Result.Ok(f) => f
+        Result.Err(err) => return ExpectFileOutcome.Skipped { warnings: ["expect update skipped ${rel}: ${checkout_open_error_message(move err)}"] }
+    }
+    if expect_check_sealed_digest(sealed_files, rel, orig.text) is Result.Err(why) {
+        return ExpectFileOutcome.Skipped { warnings: ["expect update skipped ${rel}: ${why}"] }
+    }
+    let rw = expect_rewrite_source(rel, orig.text, edits)
+    if rw.updated == 0u64 { return ExpectFileOutcome.Unchanged { warnings: rw.warnings, updated: 0u64 } }
+    if rw.text == orig.text { return ExpectFileOutcome.Unchanged { warnings: rw.warnings, updated: rw.updated } }
+    let orig_id = orig.id
+    let writer = CheckedCheckoutWriter { temp_prefix: ".blood-expect" }
+    match move checkout_replace_at_pinned(writer, parent, base, orig, rw.text) {
+        .Published { sync_errno, pin, .. } => {
+            let close_errno = checkout_close_pin(move pin)
+            let sync_warning = expect_publish_warning(rel, .None, sync_errno, close_errno)
+            .Published { warnings: rw.warnings, updated: rw.updated, sync_warning }
+        }
+        .Stale => {
+            let warnings = rw.warnings
+            warnings.push("expect update skipped ${rel}: modified on disk during test run; re-run")
+            .Skipped { warnings }
+        }
+        .Failed { why } => {
+            let warnings = rw.warnings
+            warnings.push("expect update skipped ${rel}: ${why}")
+            .Skipped { warnings }
+        }
+        .RenameUncertain { why, id, pin } => {
+            let state = reconcile_uncertain_at(parent, base, orig.text, rw.text, id, orig_id)
+            match state {
+                .Ours => {
+                    let sync_errno = checkout_sync_parent(parent)
+                    let close_errno = checkout_close_pin(move pin)
+                    let sync_warning = expect_publish_warning(
+                        rel, .Some(why), sync_errno, close_errno,
+                    )
+                    .Published { warnings: rw.warnings, updated: rw.updated, sync_warning }
+                }
+                .Original => {
+                    std.os.close_quiet(move pin)
+                    let warnings = rw.warnings
+                    warnings.push("expect update skipped ${rel}: ${why}")
+                    .Skipped { warnings }
+                }
+                .Other => {
+                    std.os.close_quiet(move pin)
+                    let note = "expect update uncertain ${rel}: ${why}; "
+                    note.push("file may have been replaced, inspect before re-running")
+                    .Uncertain { warnings: rw.warnings, note }
+                }
+            }
+        }
+    }
+}
+
+priv fn expect_update_file_fallback(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    rel: str,
+    edits: Vec<ExpectRecord>,
+    sealed_files: Option<Map<str, blood_core.ContentDigest>>,
+) -> ExpectFileOutcome needs { std.os.Libc, std.sys.Fs } {
+    if !disk.is_system() {
+        return ExpectFileOutcome.Skipped {
+            warnings: ["expect update skipped ${rel}: refused to write (non-system disk)"],
+        }
+    }
+    let orig = match expect_read_file_text(mut disk, root, rel) {
+        Result.Ok(s) => s
+        Result.Err(why) => return ExpectFileOutcome.Skipped { warnings: ["expect update skipped ${rel}: ${why}"] }
+    }
+    if expect_check_sealed_digest(sealed_files, rel, orig) is Result.Err(why) {
+        return ExpectFileOutcome.Skipped { warnings: ["expect update skipped ${rel}: ${why}"] }
+    }
+    let rw = expect_rewrite_source(rel, orig, edits)
+    if rw.updated == 0u64 { return ExpectFileOutcome.Unchanged { warnings: rw.warnings, updated: 0u64 } }
+    if rw.text == orig { return ExpectFileOutcome.Unchanged { warnings: rw.warnings, updated: rw.updated } }
+    let full = cli_disk_for_rel(root, rel)
+    if !checkout_no_symlink_under(root, rel) || !k2_replace_regular_file(full, rw.text) {
+        let warnings = rw.warnings
+        warnings.push("expect update skipped ${rel}: refused to write (not a writable regular file or symlink in path)")
+        return ExpectFileOutcome.Skipped { warnings }
+    }
+    ExpectFileOutcome.Published { warnings: rw.warnings, updated: rw.updated, sync_warning: "" }
+}
+
+/// Apply all `std.test.expect` mismatch records captured in `receipt` to disk, sync modified
+/// files back into the K2 store via `qv2_accept` (skipped when `run_inv.read_only_store` is set),
+/// and append summary/warning notes to `receipt`.
+/// When `show_output` is false, clears captured `stdout`/`stderr` after harvesting markers so
+/// `--update` does not flood output for tests that did not ask for `--show-output`, while keeping
+/// `blood guard: ` fallback warnings when guard mode is enabled.
+pub fn k2_apply_expect_updates(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    run_inv: CliInvocation,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    mut receipt: K2Receipt,
+    show_output: bool,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    provide { NoCheckoutStageHook } {
+        k2_apply_expect_updates_hooked(
+            mut disk, root, run_inv, mut lib, identity, mut receipt, show_output,
+        )
+    }
+}
+
+priv fn k2_apply_expect_updates_hooked(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    run_inv: CliInvocation,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    mut receipt: K2Receipt,
+    show_output: bool,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Process, CheckoutStageHook } {
+    let sealed_files = move receipt.sealed_files
+    receipt.sealed_files = .None
+    let harvested = expect_harvest_receipt(root, receipt, show_output)
+    let receipt_guard = blood.runner.GuardMode.merge_engine(receipt.requested_engine, receipt.guard)
+    for idx in harvested.clear_output {
+        if receipt.choices[idx].observation is Option.Some(obs) {
+            let cleaned = obs.clone()
+            cleaned.stdout = ""
+            cleaned.stderr = ""
+            let guard = blood.runner.GuardMode.merge_engine(obs.engine, receipt_guard)
+            cleaned.append_guard_warnings(obs.stderr, guard)
+            receipt.choices[idx].observation = Option.Some(move cleaned)
+        }
+    }
+    if harvested.records.len() == 0u64 && harvested.warnings.len() == 0u64 { return }
+    let plan = expect_plan_records(harvested.records, harvested.warnings)
+    let all_warnings = plan.warnings
+    // Group normalized checkout-relative edits by file (already sorted bottom-up per file).
+    let by_file: Map<str, Vec<ExpectRecord>> = Map.new()
+    let file_order: Vec<str> = []
+    for ed in plan.edits {
+        if !by_file.contains(ed.file) {
+            by_file.insert(ed.file.clone(), [])
+            file_order.push(ed.file.clone())
+        }
+        let list = by_file.get_cloned(ed.file) ?? []
+        list.push(ed.clone())
+        by_file.insert(ed.file.clone(), list)
+    }
+    let use_dirfd = edit_io_mode(disk) is .DirFd
+    let total_updated: u64 = 0u64
+    let written: Vec<str> = []
+    let durability_warnings: Vec<str> = []
+    let uncertain_warnings: Vec<str> = []
+    for rel in file_order {
+        let edits = by_file.get_cloned(rel) ?? []
+        let outcome = if use_dirfd {
+            expect_update_file_posix_hooked(root, rel, edits, sealed_files)
+        } else {
+            expect_update_file_fallback(mut disk, root, rel, edits, sealed_files)
+        }
+        match outcome {
+            .Unchanged { warnings, updated } => {
+                for w in warnings { all_warnings.push(w.clone()) }
+                total_updated += updated
+            }
+            .Skipped { warnings } => {
+                for w in warnings { all_warnings.push(w.clone()) }
+            }
+            .Uncertain { warnings, note } => {
+                for w in warnings { all_warnings.push(w.clone()) }
+                uncertain_warnings.push(note)
+            }
+            .Published { warnings, updated, sync_warning: dir_warn } => {
+                for w in warnings { all_warnings.push(w.clone()) }
+                total_updated += updated
+                written.push(rel.clone())
+                if dir_warn != "" { durability_warnings.push(dir_warn) }
+            }
+        }
+    }
+    let sync_warning = ""
+    if written.len() > 0u64 && run_inv.db != "" && !run_inv.read_only_store {
+        let sync_names = [cli_disk_for_rel(root, rel) for rel in written]
+        let accept_inv = CliInvocation { cmd: Command.Check { names: sync_names }, ..run_inv.clone() }
+        match qv2_accept(accept_inv, root, mut lib, identity) {
+            Result.Ok { value: Option.Some(_) } => ()
+            Result.Ok { value: Option.None } => {
+                sync_warning = "${EXPECT_SYNC_NOTE_PREFIX}${written.len()} file(s), but the store head was not updated (check did not pass)"
+            }
+            Result.Err { error } => {
+                sync_warning = "${EXPECT_SYNC_NOTE_PREFIX}${written.len()}${EXPECT_SYNC_NOTE_SEP}${error.text.trim()}"
+            }
+        }
+    }
+    for w in all_warnings { receipt.expect_notes.push(w.clone()) }
+    for w in uncertain_warnings { receipt.expect_notes.push(w.clone()) }
+    for w in durability_warnings { receipt.expect_notes.push(w.clone()) }
+    let has_sync_warning = sync_warning != ""
+    if has_sync_warning { receipt.expect_notes.push(move sync_warning) }
+    let summary = "updated ${total_updated} expect snapshot(s) in ${written.len()} file(s)"
+    if all_warnings.len() > 0 { summary.push(", ${all_warnings.len()} skipped") }
+    if uncertain_warnings.len() > 0 { summary.push(", ${uncertain_warnings.len()} uncertain") }
+    if total_updated > 0
+        && all_warnings.len() == 0
+        && uncertain_warnings.len() == 0
+        && durability_warnings.len() == 0
+        && !has_sync_warning
+        && harvested.any_failed
+        && harvested.all_failed_expect_only
+    {
+        summary.push(" (all failing tests were expect-only updates; re-run to verify)")
+    }
+    receipt.expect_notes.push(summary)
+    if receipt.ok && (all_warnings.len() > 0 || uncertain_warnings.len() > 0) {
+        let why = if uncertain_warnings.len() > 0 {
+            "${uncertain_warnings.len()} expect file(s) had uncertain replacement status"
+        } else {
+            "${all_warnings.len()} expect site(s) could not be updated"
+        }
+        receipt.refusals.push(K2Notice { name: "expect-update", why })
+        receipt.refused = receipt.refusals.len()
+        receipt.ok = false
+        receipt.exit_code = 1
+    }
+}

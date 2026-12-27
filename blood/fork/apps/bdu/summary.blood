@@ -1,0 +1,696 @@
+/// Streaming zero-`Tree` summary scanner (`WalkSink` impl, `< 4 MiB` 1T / `~6 MiB` 8T Peak RSS on `/usr`)
+/// with hardlink-deduplicated `--by-ext` / `top_files` and `file_names` compaction.
+namespace bdu
+
+@derive(Copy)
+pub struct SumDir {
+    parent_ticket: u32, entry_ord: u32, depth: u32, hl_stamp: u32, only_child_ticket: u32,
+    dsize: u64, asize: u64, items: u64, name_off: NameOff, name_len: u16, present: bool,
+}
+@derive(Copy)
+pub struct SumTopFile {
+    parent_ticket: u32, entry_ord: u32, depth: u32, kind: EntryKind,
+    dsize: u64, asize: u64, name_off: NameOff, name_len: u16,
+}
+@derive(Copy)
+pub struct SumHlHit {
+    parent_ticket: u32, entry_ord: u32, depth: u32, kind: EntryKind,
+    dev: u64, ino: u64, dsize: u64, asize: u64, name_off: NameOff, name_len: u16,
+}
+@derive(Copy)
+priv struct SumWorkerDir {
+    priv ticket: u32, priv parent_ticket: u32, priv entry_ord: u32, priv depth: u32, priv only_child_ticket: u32,
+    priv dsize: u64, priv asize: u64, priv items: u64, priv name_off: NameOff, priv name_len: u16,
+}
+
+pub struct ExtTable { stats: Vec<ExtStat>, slots: Vec<u32>, scratch: std.bytes.Bytes }
+pub fn ExtTable.new() -> ExtTable { ExtTable { stats: [], slots: [], scratch: std.bytes.Bytes.new() } }
+pub struct SummaryReport {
+    root_path: str, root_raw: std.bytes.Bytes = std.bytes.Bytes.new(), root_is_dir: bool, root_kind: EntryKind = EntryKind.Dir, root_dsize: u64, root_asize: u64,
+    dirs: Vec<SumDir>, names: NameSlab, top_files: Vec<SumTopFile>, hl_dup_files: Vec<SumTopFile> = [],
+    exts: Vec<ExtStat>, diag_errors: Vec<ScanErrDiag>,
+    file_count: u64, symlink_count: u64, dir_count: u64, error_count: u64, excluded_count: u64, scan_ms: u64,
+    /// File rows the uncapped `entries` view would list (hardlinks counted at their credited
+    /// name), so `--json` can say how many rows a `--top` cut away.
+    file_rows: u64 = 0u64,
+    /// Non-zero when the root directory existed and was statted, but could not be opened for reading.
+    root_open_errno: i32 = 0,
+}
+
+@inline pub fn sum_file_sz(f: SumTopFile, apparent: bool) -> u64 { if apparent { f.asize } else { f.dsize } }
+@inline priv fn top_slab_thresh(limit: u64) -> u64 {
+    if limit > 4u64 { std.u64.saturating_mul(limit, 256u64) } else { 1024u64 }
+}
+@derive(Copy)
+pub struct RelSpan { off: u64, len: u64 }
+
+/// Bounded, compacted relative parent paths kept parallel to a worker's `top_files` so equal
+/// `(size, leaf)` cutoff ties break by path rather than dynamic `parent_ticket`.
+pub struct TopRelPaths {
+    spans: Vec<RelSpan>,
+    bytes: std.bytes.Bytes,
+    compact_at: u64,
+}
+pub fn TopRelPaths.new() -> TopRelPaths {
+    TopRelPaths { spans: [], bytes: std.bytes.Bytes.new(), compact_at: 0u64 }
+}
+priv fn TopRelPaths.insert_at(mut r: TopRelPaths, pos: u64, evicted: bool, limit: u64, rel: [u8]) {
+    let off: u64 = r.bytes.len()
+    let rlen: u64 = rel.len()
+    if rlen > 0u64 { r.bytes.push_bytes(rel) }
+    let span: RelSpan = RelSpan { off, len: rlen }
+    if !evicted { r.spans.push(span) }
+    let k: u64 = r.spans.len() - 1u64
+    while k > pos { r.spans[k] = r.spans[k - 1u64]; k -= 1u64 }
+    r.spans[pos] = span
+    let base: u64 = top_slab_thresh(limit)
+    let thresh: u64 = if r.compact_at > base { r.compact_at } else { base }
+    if evicted && r.bytes.len() > thresh {
+        let live: u64 = 0u64
+        for i in 0..r.spans.len() { live += r.spans[i].len }
+        let fresh: std.bytes.Bytes = std.bytes.Bytes.with_capacity(live)
+        for i in 0..r.spans.len() {
+            let sp: RelSpan = r.spans[i]
+            let noff: u64 = fresh.len()
+            if sp.len > 0u64 { fresh.push_bytes(r.bytes.view_range(sp.off, sp.off + sp.len)) }
+            r.spans[i] = RelSpan { off: noff, len: sp.len }
+        }
+        r.bytes = fresh
+        r.compact_at = std.u64.saturating_mul(live, 2u64)
+    }
+}
+
+pub fn compact_top_file_names(mut top: Vec<SumTopFile>, mut slab: NameSlab) {
+    let fresh: std.bytes.Bytes = std.bytes.Bytes.with_capacity(top.len() * 32u64)
+    for i in 0..top.len() {
+        let fo: u64 = top[i].name_off.raw.to_u64()
+        let new_off: u32 = fresh.len().to_u32()
+        fresh.push_bytes(slab.bytes.view_range(fo, fo + top[i].name_len.to_u64()))
+        top[i].name_off = NameOff { raw: new_off }
+    }
+    slab.bytes = fresh
+}
+
+/// Appends a worker's file row without a size-cap or insertion sort; `--sort name|count` needs
+/// every file before it can pick the leaders, exactly like the `Tree` rows it must match.
+priv fn push_worker_top_file_unranked(
+    mut top: Vec<SumTopFile>, mut slab: NameSlab,
+    parent_ticket: u32, entry_ord: u32, depth: u32, kind: EntryKind,
+    dsize: u64, asize: u64, raw_leaf: [u8],
+) {
+    let (noff, nlen) = slab.push_bytes(raw_leaf)
+    top.push(SumTopFile { parent_ticket, entry_ord, depth, kind, dsize, asize, name_off: noff, name_len: nlen })
+}
+
+@inline priv fn cmp_top_cand_at(
+    top: view Vec<SumTopFile>, slab: NameSlab, idx: u64,
+    apparent: bool, sz: u64, leaf: [u8],
+    tie_cmp: |u64, SumTopFile| -> std.Ordering,
+) -> std.Ordering {
+    let other: SumTopFile = top[idx]
+    let sc: std.Ordering = sum_file_sz(other, apparent).cmp(sz)
+    if !(sc is std.Ordering.Equal) { return sc }
+    let oo: u64 = other.name_off.raw.to_u64()
+    let nc: std.Ordering = cmp_byte_slices(leaf, slab.bytes.view_range(oo, oo + other.name_len.to_u64()))
+    if !(nc is std.Ordering.Equal) { return nc }
+    tie_cmp(idx, other)
+}
+
+/// Shared bounded insertion into `top` (`top.len() <= limit`), rejecting below-cutoff rows
+/// before writing to `slab` and compacting evicted leaf bytes past `top_slab_thresh(limit)`.
+/// `tie_cmp(idx, other)` receives `other`'s original index before any shift.
+priv fn consider_top_file(
+    mut top: Vec<SumTopFile>, mut slab: NameSlab, limit: u64, apparent: bool,
+    parent_ticket: u32, entry_ord: u32, depth: u32, kind: EntryKind,
+    dsize: u64, asize: u64, raw_leaf: [u8],
+    tie_cmp: |u64, SumTopFile| -> std.Ordering,
+) -> Option<u64> {
+    if limit == 0u64 { return .None }
+    let sz: u64 = if apparent { asize } else { dsize }
+    let full: bool = top.len() == limit
+    if full && sz < sum_file_sz(top[limit - 1u64], apparent) { return .None }
+    let leaf_n: u64 = if raw_leaf.len() <= 65535u64 { raw_leaf.len() } else if std.bytes.is_valid_utf8(raw_leaf) { clamp_utf8_prefix(raw_leaf, 65535u64) } else { 65535u64 }
+    let leaf: [u8] = raw_leaf[0..leaf_n]
+    if full && !(cmp_top_cand_at(top, slab, limit - 1u64, apparent, sz, leaf, tie_cmp) is std.Ordering.Less) {
+        return .None
+    }
+    let (noff, nlen) = slab.push_bytes(leaf)
+    let cand: SumTopFile = SumTopFile { parent_ticket, entry_ord, depth, kind, dsize, asize, name_off: noff, name_len: nlen }
+    let pos: u64 = if full { limit - 1u64 } else { top.push(cand); top.len() - 1u64 }
+    while pos > 0u64 {
+        if cmp_top_cand_at(top, slab, pos - 1u64, apparent, sz, leaf, tie_cmp) is std.Ordering.Less {
+            top[pos] = top[pos - 1u64]; pos -= 1u64
+        } else { break }
+    }
+    top[pos] = cand
+    if full && slab.bytes.len() > top_slab_thresh(limit) { compact_top_file_names(mut top, mut slab) }
+    .Some(pos)
+}
+
+pub fn consider_worker_top_file(
+    mut top: Vec<SumTopFile>, mut slab: NameSlab, mut rels: TopRelPaths, limit: u64, apparent: bool,
+    parent_ticket: u32, entry_ord: u32, depth: u32, kind: EntryKind,
+    dsize: u64, asize: u64, parent_rel: [u8], raw_leaf: [u8],
+) {
+    assert rels.spans.len() == top.len()
+    let was_full: bool = top.len() == limit
+    let ins: Option<u64> = consider_top_file(
+        mut top, mut slab, limit, apparent,
+        parent_ticket, entry_ord, depth, kind, dsize, asize, raw_leaf,
+        |idx: u64, other: SumTopFile| -> std.Ordering {
+            let sp: RelSpan = rels.spans[idx]
+            let pc: std.Ordering = cmp_byte_slices(parent_rel, rels.bytes.view_range(sp.off, sp.off + sp.len))
+            if !(pc is std.Ordering.Equal) { return pc }
+            parent_ticket.cmp(other.parent_ticket).then(entry_ord.cmp(other.entry_ord))
+        },
+    )
+    if ins is .Some(pos) { rels.insert_at(pos, was_full, limit, parent_rel) }
+}
+
+priv struct SummarySink {
+    priv rep_opts: ReportOpts, priv top_limit: u64, priv count_links: bool, priv deref: bool, priv keep_all_files: bool,
+    priv dirs: Vec<SumWorkerDir>, priv dir_names: NameSlab,
+    priv top_files: Vec<SumTopFile>, priv file_names: NameSlab, priv top_rels: TopRelPaths = TopRelPaths.new(),
+    priv hl_hits: Vec<SumHlHit>, priv hl_names: NameSlab,
+    priv ext_tab: ExtTable, priv diags: Vec<ScanErrDiag>,
+    priv files: u64, priv symlinks: u64, priv dirs_count: u64, priv errors: u64, priv excluded: u64, priv file_rows: u64,
+    priv cur_acc_d: u64, priv cur_acc_a: u64, priv cur_acc_items: u64, priv cur_direct_non_dirs: u32,
+}
+
+priv fn new_summary_sink(rep_opts: ReportOpts, count_links: bool, deref: bool) -> SummarySink { SummarySink.new(rep_opts, count_links, deref) }
+priv fn SummarySink.new(rep_opts: ReportOpts, count_links: bool, deref: bool) -> SummarySink {
+    SummarySink {
+        rep_opts, top_limit: rep_opts.top ?? 20u64, count_links, deref,
+        keep_all_files: (rep_opts.sort is SortKey.Name) || (rep_opts.sort is SortKey.Count),
+        dirs: [], dir_names: NameSlab.empty(), top_files: [], file_names: NameSlab.empty(), top_rels: TopRelPaths.new(),
+        hl_hits: [], hl_names: NameSlab.empty(), ext_tab: ExtTable.new(), diags: [],
+        files: 0u64, symlinks: 0u64, dirs_count: 0u64, errors: 0u64, excluded: 0u64, file_rows: 0u64,
+        cur_acc_d: 0u64, cur_acc_a: 0u64, cur_acc_items: 0u64, cur_direct_non_dirs: 0u32,
+    }
+}
+
+priv fn push_job_leaf_name(job: walk.DirJob, mut dir_names: NameSlab) -> (NameOff, u16) {
+    let nlen: u64 = job.leaf_len()
+    if nlen == 0u64 { return (NameOff { raw: 0u32 }, 0u16) }
+    let loff: u64 = job.leaf_off.to_u64()
+    dir_names.push_bytes(job.path_cstr.view_range(loff, loff + nlen))
+}
+
+impl WalkSink for SummarySink {
+    fn want_mtime(s: Self) -> bool { false }
+    fn on_open_err(mut s: Self, job: walk.DirJob, own_err: RawDirMeta) {
+        s.errors += 1u64
+        if own_err.errno_code != 0 { s.diags.push(ScanErrDiag { path: job_path_str(job), code: own_err.errno_code }) }
+        let (d_noff, d_nlen) = push_job_leaf_name(job, mut s.dir_names)
+        s.dirs.push(SumWorkerDir { ticket: job.ticket, parent_ticket: job.parent_ticket, entry_ord: job.entry_ord, depth: job.depth, only_child_ticket: 0u32, dsize: own_err.own_dsize, asize: 0u64, items: 0u64, name_off: d_noff, name_len: d_nlen })
+    }
+    fn begin_dir(mut s: Self, job: walk.DirJob, own: RawDirMeta) {
+        if own.read_err {
+            s.errors += 1u64
+            if own.errno_code != 0 { s.diags.push(ScanErrDiag { path: job_path_str(job), code: own.errno_code }) }
+        }
+        s.cur_acc_d = own.own_dsize; s.cur_acc_a = 0u64; s.cur_acc_items = 0u64; s.cur_direct_non_dirs = 0u32
+    }
+    fn on_dirent_err(mut s: Self, job: walk.DirJob, code: i32) { s.errors += 1u64; s.diags.push(ScanErrDiag { path: job_path_str(job), code }) }
+    fn on_entry(mut s: Self, job: walk.DirJob, cur_ord: u32, raw_leaf: [u8], valid_utf8: bool, e: RawEntry) -> u64 {
+        let _ = valid_utf8
+        let entry_ord: u32 = cur_ord
+        if !(e.exclude is ExcludeKind.None) { s.excluded += 1u64; return 0u64 }
+        s.cur_acc_items += 1u64
+        match e.kind {
+            EntryKind.Dir => { s.dirs_count += 1u64; if e.read_err { s.cur_direct_non_dirs += 1u32 } },
+            EntryKind.File => { s.files += 1u64; s.cur_direct_non_dirs += 1u32 },
+            EntryKind.Symlink => { s.symlinks += 1u64; s.cur_direct_non_dirs += 1u32 },
+            EntryKind.Other => { s.cur_direct_non_dirs += 1u32 },
+        }
+        if e.read_err {
+            s.errors += 1u64
+            if e.errno_code != 0 { s.diags.push(ScanErrDiag { path: job_child_path_str(job, raw_leaf), code: e.errno_code }) }
+            return 0u64
+        }
+        if e.kind is EntryKind.Dir { return 0u64 }
+        let child_depth: u32 = job.depth + 1u32
+        if should_dedupe_hardlink(s.count_links, s.deref, e.nlink, e.ino) {
+            let (hoff, hlen) = if s.top_limit > 0u64 || s.keep_all_files || s.rep_opts.by_ext { s.hl_names.push_bytes(raw_leaf) } else { (NameOff { raw: 0u32 }, 0u16) }
+            s.hl_hits.push(SumHlHit { parent_ticket: job.ticket, entry_ord, depth: child_depth, kind: e.kind, dev: e.dev, ino: e.ino, dsize: e.dsize, asize: e.asize, name_off: hoff, name_len: hlen })
+            return 0u64
+        }
+        s.cur_acc_d = add_sat(s.cur_acc_d, e.dsize); s.cur_acc_a = add_sat(s.cur_acc_a, e.asize)
+        let sz: u64 = if s.rep_opts.apparent { e.asize } else { e.dsize }
+        // Whether this file is a row at all is the filters' business, not the `--top` cap's: with
+        // `--top 0` no row is stored, yet `total_entries` must still count them.
+        if depth_ok(child_depth.to_u64(), s.rep_opts.max_depth) && size_ok(sz, s.rep_opts) {
+            s.file_rows += 1u64
+            if s.top_limit > 0u64 {
+                if s.keep_all_files {
+                    push_worker_top_file_unranked(mut s.top_files, mut s.file_names, job.ticket, entry_ord, child_depth, e.kind, e.dsize, e.asize, raw_leaf)
+                } else if s.top_files.len() < s.top_limit || sz >= sum_file_sz(s.top_files[s.top_limit - 1u64], s.rep_opts.apparent) {
+                    let parent_rel: [u8] = job.path_cstr.view_range(job.rel_off.to_u64(), job.full_len())
+                    consider_worker_top_file(mut s.top_files, mut s.file_names, mut s.top_rels, s.top_limit, s.rep_opts.apparent, job.ticket, entry_ord, child_depth, e.kind, e.dsize, e.asize, parent_rel, raw_leaf)
+                }
+            }
+        }
+        if s.rep_opts.by_ext { record_ext_bytes(mut s.ext_tab, raw_leaf, sz) }
+        0u64
+    }
+    fn on_child_ticket(mut s: Self, sink_idx: u64, child_ticket: u32) { let _ = sink_idx; let _ = child_ticket }
+    fn end_dir(mut s: Self, job: walk.DirJob, sub_count: u32, first_child_ticket: u32) {
+        let only_child: u32 = if sub_count == 1u32 && s.cur_direct_non_dirs == 0u32 { first_child_ticket } else { 0u32 }
+        let (d_noff, d_nlen) = push_job_leaf_name(job, mut s.dir_names)
+        s.dirs.push(SumWorkerDir { ticket: job.ticket, parent_ticket: job.parent_ticket, entry_ord: job.entry_ord, depth: job.depth, only_child_ticket: only_child, dsize: s.cur_acc_d, asize: s.cur_acc_a, items: s.cur_acc_items, name_off: d_noff, name_len: d_nlen })
+    }
+}
+
+@derive(Copy)
+priv struct SumHlBucket { priv ino: u64, priv dev: u64, priv rec: u32 }
+@derive(Copy)
+priv struct SumHlCanon { priv has_val: bool, priv worker_idx: u32, priv hit_idx: u32, priv parent_ticket: u32, priv entry_ord: u32 }
+@derive(Copy)
+priv struct SumHlRec { priv dsize: u64, priv asize: u64, priv best: SumHlCanon, priv lca: u32, priv has_lca: bool }
+
+/// Appends a directory ticket's relative path (root excluded) into `out` using a 256 B stack array.
+priv fn push_sum_rel_path(dirs: view Vec<SumDir>, names: NameSlab, ticket: u32, mut out: std.bytes.Bytes) {
+    if ticket == 0u32 || ticket.to_u64() >= dirs.len() { return }
+    let d0: SumDir = dirs[ticket.to_u64()]
+    if d0.parent_ticket == 0u32 { names.push_into(d0.name_off, d0.name_len, mut out); return }
+    let stack: [u32; 64] = [0u32; 64]
+    let depth: u64 = 0u64
+    let cur: u32 = ticket
+    while cur != 0u32 && cur.to_u64() < dirs.len() && depth < 64u64 {
+        stack[depth] = cur; depth += 1u64; cur = dirs[cur.to_u64()].parent_ticket
+    }
+    let sep: u8 = path_sep_in(std.path.host_flavor())
+    let start: u64 = out.len()
+    if cur != 0u32 && cur.to_u64() < dirs.len() {
+        let ov: Vec<u32> = []
+        while cur != 0u32 && cur.to_u64() < dirs.len() { ov.push(cur); cur = dirs[cur.to_u64()].parent_ticket }
+        let k: u64 = ov.len()
+        while k > 0u64 {
+            k -= 1u64
+            if out.len() > start { out.push_byte(sep) }
+            let d: SumDir = dirs[ov[k].to_u64()]
+            names.push_into(d.name_off, d.name_len, mut out)
+        }
+    }
+    let k: u64 = depth
+    while k > 0u64 {
+        k -= 1u64
+        if out.len() > start { out.push_byte(sep) }
+        let d: SumDir = dirs[stack[k].to_u64()]
+        names.push_into(d.name_off, d.name_len, mut out)
+    }
+}
+
+/// The lowest common ancestor ticket of two directories, walking the deeper one up first.
+priv fn sum_dir_lca(dirs: view Vec<SumDir>, a: u32, b: u32) -> u32 {
+    let x: u32 = a
+    let y: u32 = b
+    if x.to_u64() >= dirs.len() || y.to_u64() >= dirs.len() { return 0u32 }
+    let dx: u32 = dirs[x.to_u64()].depth
+    let dy: u32 = dirs[y.to_u64()].depth
+    while dx > dy {
+        x = dirs[x.to_u64()].parent_ticket
+        dx -= 1u32
+    }
+    while dy > dx {
+        y = dirs[y.to_u64()].parent_ticket
+        dy -= 1u32
+    }
+    while x != y {
+        x = dirs[x.to_u64()].parent_ticket
+        y = dirs[y.to_u64()].parent_ticket
+    }
+    x
+}
+/// Whether hit `a` comes strictly before hit `b` in traversal order (zero-alloc O(depth)).
+priv fn sum_hit_order_less(
+    dirs: view Vec<SumDir>, outs: view Vec<SummarySink>, a: SumHlCanon, b: SumHlCanon,
+) -> bool {
+    let _ = outs
+    let ax: u32 = a.parent_ticket; let bx: u32 = b.parent_ticket
+    let a_ord: u32 = a.entry_ord; let b_ord: u32 = b.entry_ord
+    if ax == bx { return a_ord < b_ord }
+    let nd: u64 = dirs.len()
+    let da0: u32 = if ax != 0u32 && ax.to_u64() < nd { dirs[ax.to_u64()].depth } else { 0u32 }
+    let db0: u32 = if bx != 0u32 && bx.to_u64() < nd { dirs[bx.to_u64()].depth } else { 0u32 }
+    let da: u32 = da0; let db: u32 = db0
+    while da > db && ax != 0u32 && ax.to_u64() < nd {
+        a_ord = dirs[ax.to_u64()].entry_ord; ax = dirs[ax.to_u64()].parent_ticket; da -= 1u32
+    }
+    while db > da && bx != 0u32 && bx.to_u64() < nd {
+        b_ord = dirs[bx.to_u64()].entry_ord; bx = dirs[bx.to_u64()].parent_ticket; db -= 1u32
+    }
+    while ax != bx && ax != 0u32 && bx != 0u32 && ax.to_u64() < nd && bx.to_u64() < nd {
+        a_ord = dirs[ax.to_u64()].entry_ord; b_ord = dirs[bx.to_u64()].entry_ord
+        ax = dirs[ax.to_u64()].parent_ticket; bx = dirs[bx.to_u64()].parent_ticket
+    }
+    if a_ord != b_ord { a_ord < b_ord } else { da0 < db0 }
+}
+
+/// Path-deterministic tie-breaker for merged summary files: breaks equal `(size, leaf)` ties by
+/// relative directory path instead of parallel worker ticket order.
+priv fn cmp_sum_file_parents(
+    dirs: view Vec<SumDir>, dir_names: NameSlab,
+    parent_ticket: u32, entry_ord: u32, other: SumTopFile,
+) -> std.Ordering {
+    if parent_ticket != other.parent_ticket {
+        let ab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+        let bb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+        push_sum_rel_path(dirs, dir_names, parent_ticket, mut ab)
+        push_sum_rel_path(dirs, dir_names, other.parent_ticket, mut bb)
+        let pc: std.Ordering = cmp_byte_slices(ab.view_of(), bb.view_of())
+        if !(pc is std.Ordering.Equal) { return pc }
+    }
+    parent_ticket.cmp(other.parent_ticket).then(entry_ord.cmp(other.entry_ord))
+}
+
+priv fn consider_merged_top_file(
+    dirs: view Vec<SumDir>, dir_names: NameSlab,
+    mut top: Vec<SumTopFile>, mut slab: NameSlab, limit: u64, apparent: bool,
+    parent_ticket: u32, entry_ord: u32, depth: u32, kind: EntryKind,
+    dsize: u64, asize: u64, raw_leaf: [u8],
+) {
+    let _ = consider_top_file(
+        mut top, mut slab, limit, apparent,
+        parent_ticket, entry_ord, depth, kind, dsize, asize, raw_leaf,
+        |_idx: u64, other: SumTopFile| -> std.Ordering {
+            cmp_sum_file_parents(dirs, dir_names, parent_ticket, entry_ord, other)
+        },
+    )
+}
+
+priv fn apply_summary_hardlinks(
+    mut dirs: Vec<SumDir>, names: NameSlab, outs: view Vec<SummarySink>, rep_opts: ReportOpts, top_limit: u64, keep_all_files: bool,
+    mut top_files: Vec<SumTopFile>, mut hl_dup_files: Vec<SumTopFile>, mut file_names: NameSlab, mut merged_exts: ExtTable, mut file_rows: u64,
+) {
+    let total_hits: u64 = 0u64
+    for w in 0..outs.len() { total_hits += outs[w].hl_hits.len() }
+    if total_hits == 0u64 { return }
+    let cap: u64 = 64u64
+    while cap * 7u64 <= total_hits * 10u64 { cap *= 2u64 }
+    let buckets: Vec<SumHlBucket> = Vec.filled<SumHlBucket>(cap, SumHlBucket { ino: 0u64, dev: 0u64, rec: 0u32 })
+    let recs: Vec<SumHlRec> = Vec.with_capacity(if total_hits > 32u64 { total_hits / 2u64 } else { total_hits })
+    let mask: u64 = cap - 1u64
+    let has_dups: bool = false
+    for w in 0..outs.len() {
+        for i in 0..outs[w].hl_hits.len() {
+            let h: SumHlHit = outs[w].hl_hits[i]
+            if h.ino == 0u64 { continue }
+            let slot: u64 = mix_dev_ino(h.dev, h.ino) & mask
+            let cand: SumHlCanon = SumHlCanon { has_val: true, worker_idx: w.to_u32(), hit_idx: i.to_u32(), parent_ticket: h.parent_ticket, entry_ord: h.entry_ord }
+            loop {
+                let b: SumHlBucket = buckets[slot]
+                if b.ino == 0u64 {
+                    let id: u32 = recs.len().to_u32()
+                    recs.push(SumHlRec { dsize: h.dsize, asize: h.asize, best: cand, lca: h.parent_ticket, has_lca: true })
+                    buckets[slot] = SumHlBucket { ino: h.ino, dev: h.dev, rec: id }
+                    break
+                }
+                if b.ino == h.ino && b.dev == h.dev {
+                    has_dups = true
+                    let ri: u64 = b.rec.to_u64()
+                    let prior: u32 = recs[ri].lca
+                    if prior != h.parent_ticket && prior != 0u32 { recs[ri].lca = sum_dir_lca(dirs, prior, h.parent_ticket) }
+                    if sum_hit_order_less(dirs, outs, cand, recs[ri].best) { recs[ri].best = cand }
+                    break
+                }
+                slot = (slot + 1u64) & mask
+            }
+        }
+    }
+    for r in 0..recs.len() {
+        let rec: SumHlRec = recs[r]
+        if !rec.best.has_val { continue }
+        let tk: u64 = rec.lca.to_u64()
+        if tk >= dirs.len() || !dirs[tk].present { continue }
+        let cur: u64 = tk
+        loop {
+            dirs[cur].dsize = add_sat(dirs[cur].dsize, rec.dsize); dirs[cur].asize = add_sat(dirs[cur].asize, rec.asize)
+            if cur == 0u64 { break }
+            cur = dirs[cur].parent_ticket.to_u64()
+        }
+        let h: SumHlHit = outs[rec.best.worker_idx.to_u64()].hl_hits[rec.best.hit_idx.to_u64()]
+        let ho: u64 = h.name_off.raw.to_u64()
+        let hname: [u8] = outs[rec.best.worker_idx.to_u64()].hl_names.bytes.view_range(ho, ho + h.name_len.to_u64())
+        if rep_opts.by_ext {
+            record_ext_bytes(mut merged_exts, hname, if rep_opts.apparent { h.asize } else { h.dsize })
+        }
+        let sz: u64 = if rep_opts.apparent { h.asize } else { h.dsize }
+        if (h.name_len > 0u16 || (top_limit == 0u64 && !keep_all_files && !rep_opts.by_ext)) && depth_ok(h.depth.to_u64(), rep_opts.max_depth) && size_ok(sz, rep_opts) {
+            // The credited hardlink name is a row even when `--top 0` stores none of them.
+            file_rows += 1u64
+            if h.name_len == 0u16 { continue }
+            if keep_all_files {
+                push_worker_top_file_unranked(mut top_files, mut file_names, h.parent_ticket, h.entry_ord, h.depth, h.kind, h.dsize, h.asize, hname)
+            } else {
+                consider_merged_top_file(dirs, names, mut top_files, mut file_names, top_limit, rep_opts.apparent, h.parent_ticket, h.entry_ord, h.depth, h.kind, h.dsize, h.asize, hname)
+            }
+        }
+    }
+    if has_dups && !rep_opts.skip_hl_dups && size_ok(0u64, rep_opts) && (keep_all_files || top_limit > 0u64) {
+        let dup_names: NameSlab = NameSlab.empty()
+        for w in 0..outs.len() {
+            for i in 0..outs[w].hl_hits.len() {
+                let h: SumHlHit = outs[w].hl_hits[i]
+                if h.ino == 0u64 || h.name_len == 0u16 || !depth_ok(h.depth.to_u64(), rep_opts.max_depth) { continue }
+                let ho: u64 = h.name_off.raw.to_u64()
+                let hname: [u8] = outs[w].hl_names.bytes.view_range(ho, ho + h.name_len.to_u64())
+                if !keep_all_files && hl_dup_files.len() == top_limit {
+                    let wf: SumTopFile = hl_dup_files[top_limit - 1u64]
+                    let wo: u64 = wf.name_off.raw.to_u64()
+                    if cmp_byte_slices(hname, dup_names.bytes.view_range(wo, wo + wf.name_len.to_u64())) is std.Ordering.Greater { continue }
+                }
+                let slot: u64 = mix_dev_ino(h.dev, h.ino) & mask
+                let rec_idx: u32 = loop {
+                    let b: SumHlBucket = buckets[slot]
+                    if b.ino == h.ino && b.dev == h.dev { break b.rec }
+                    slot = (slot + 1u64) & mask
+                }
+                let best: SumHlCanon = recs[rec_idx.to_u64()].best
+                if best.worker_idx == w.to_u32() && best.hit_idx == i.to_u32() { continue }
+                if keep_all_files {
+                    push_worker_top_file_unranked(mut hl_dup_files, mut dup_names, h.parent_ticket, h.entry_ord, h.depth, h.kind, 0u64, 0u64, hname)
+                } else {
+                    consider_merged_top_file(dirs, names, mut hl_dup_files, mut dup_names, top_limit, rep_opts.apparent, h.parent_ticket, h.entry_ord, h.depth, h.kind, 0u64, 0u64, hname)
+                }
+            }
+        }
+        let dbase: u32 = file_names.bytes.len().to_u32()
+        if dup_names.bytes.len() > 0u64 { file_names.bytes.push_bytes(dup_names.bytes.view_of()) }
+        for j in 0..hl_dup_files.len() { hl_dup_files[j].name_off = NameOff { raw: dbase + hl_dup_files[j].name_off.raw } }
+    }
+}
+
+priv fn scan_summary_body<H: OpenHook + ?Discard>(
+    raw_root: [u8], move opts_in: ScanOpts, rep_opts: ReportOpts,
+    start_ns: u64, plan: walk.FdPlan, prog: SlowProgress, hook: H,
+) -> Result<SummaryReport, i32> needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let opts: ScanOpts = move opts_in
+    let p: RootProbe = probe_root_bytes_with_hook<H>(raw_root, opts, false, hook)
+    SlowProgress.clear_active(prog, 0u64)
+    if p.root_err { return .Err(p.root_errno) }
+    opts.kern_dev = p.kern_dev
+    // A kernfs root and a `--exclude-caches` root are both scanned-but-excluded: their own bytes
+    // and every entry below them stay out of the totals and the listing.
+    let skipped_root: bool = p.root_is_kernfs || p.root_is_cache
+    if !skipped_root && (p.root_kind is EntryKind.Dir) && !p.can_open_dir {
+        let root_dir: SumDir = SumDir {
+            parent_ticket: 0u32, entry_ord: 0u32, depth: 0u32, hl_stamp: 0u32, only_child_ticket: 0u32,
+            dsize: p.own_d, asize: p.own_a, items: 0u64, name_off: NameOff { raw: 0u32 }, name_len: 0u16, present: true,
+        }
+        return .Ok(SummaryReport {
+            root_path: p.clean.clone(), root_raw: p.clean_raw, root_is_dir: true, root_kind: EntryKind.Dir,
+            root_dsize: p.own_d, root_asize: p.own_a,
+            dirs: [root_dir], names: NameSlab.new(), top_files: [], exts: [],
+            diag_errors: [ScanErrDiag { path: p.clean, code: p.root_errno }],
+            file_count: 0u64, symlink_count: 0u64, dir_count: 1u64,
+            error_count: 1u64, excluded_count: 0u64, scan_ms: (std.perf.now_ns() - start_ns) / 1_000_000u64,
+            file_rows: 0u64, root_open_errno: p.root_errno,
+        })
+    }
+    if skipped_root || !(p.root_kind is EntryKind.Dir) {
+        let (fc, sc) = if skipped_root { (0u64, 0u64) } else { match p.root_kind { EntryKind.File => (1u64, 0u64), EntryKind.Symlink => (0u64, 1u64), EntryKind.Dir | EntryKind.Other => (0u64, 0u64) } }
+        let exts: Vec<ExtStat> = if !skipped_root && rep_opts.by_ext {
+            let tab: ExtTable = ExtTable.new()
+            record_root_ext_bytes(mut tab, p.clean_raw.view_of(), if rep_opts.apparent { p.own_a } else { p.own_d })
+            finalize_ext_table(move tab)
+        } else {
+            []
+        }
+        return .Ok(SummaryReport {
+            root_path: p.clean, root_raw: p.clean_raw, root_is_dir: skipped_root, root_kind: p.root_kind,
+            root_dsize: if skipped_root { 0u64 } else { p.own_d }, root_asize: if skipped_root { 0u64 } else { p.own_a },
+            dirs: [], names: NameSlab.new(), top_files: [], exts, diag_errors: [],
+            file_count: fc, symlink_count: sc, dir_count: if skipped_root { 1u64 } else { 0u64 },
+            error_count: 0u64, excluded_count: if skipped_root { 1u64 } else { 0u64 }, scan_ms: (std.perf.now_ns() - start_ns) / 1_000_000u64,
+            file_rows: 0u64,
+        })
+    }
+    let root_dev: u64 = p.root_dev; let pin_budget: u32 = plan.pin_budget
+    let seeds: Vec<walk.DirJob> = [make_root_job_bytes(raw_root, p)]
+    let next_tk: u32 = 1u32
+    let sink0: SummarySink = SummarySink.new(rep_opts, opts.count_links, opts.deref)
+    let ws0: WorkerScratch = WorkerScratch.new()
+    let peel_opts: ScanOpts = opts.clone_opts()
+    peel_opts.stat_workers = plan.workers
+    peel_root_chain_into<SummarySink, H>(peel_opts, root_dev, 0u64, prog, hook, mut seeds, mut next_tk, mut ws0, mut sink0)
+    let outs: Vec<SummarySink> = Vec.with_capacity(plan.workers)
+    let final_tk: u32 = if seeds.len() == 0u64 {
+        outs.push(move sink0)
+        next_tk
+    } else {
+        let sh = walk.StealShared.new(mut seeds, next_tk, plan.workers, 0u64)
+        let w_opts: ScanOpts = opts.clone_opts()
+        w_opts.stat_workers = 1u64
+        if plan.workers <= 1u64 {
+            let (sink_done, _leftover) = run_walk_worker_with_scratch<SummarySink, H>(0u64, w_opts, root_dev, pin_budget, sh, prog, hook, move sink0, move ws0)
+            outs.push(move sink_done)
+        } else {
+            scope {
+                let rest_t: std.tasks.Task<Vec<SummarySink>, std.tasks.NoError> = fork {
+                    std.tasks.run_workers<SummarySink>(plan.workers - 1u64, |k: u64| -> SummarySink {
+                        let (sink, _leftover) = run_walk_worker_with_hook<SummarySink, H>(k + 1u64, w_opts, root_dev, pin_budget, sh, prog, hook, move SummarySink.new(rep_opts, w_opts.count_links, w_opts.deref))
+                        sink
+                    })
+                }
+                let (sink_done, _leftover) = run_walk_worker_with_scratch<SummarySink, H>(0u64, w_opts, root_dev, pin_budget, sh, prog, hook, move sink0, move ws0)
+                outs.push(move sink_done)
+                for s in move std.tasks.Task.join_ok<Vec<SummarySink>>(move rest_t) { outs.push(move s) }
+            }
+        }
+        let (ftk, _rem) = walk.StealShared.finish(move sh)
+        ftk
+    }
+    .Ok(finalize_summary_report(move p.clean, move p.clean_raw, p.own_d, p.own_a, rep_opts, start_ns, final_tk, move outs))
+}
+
+priv fn finalize_summary_report(
+    move root_path: str, move root_raw: std.bytes.Bytes, own_d: u64, own_a: u64,
+    rep_opts: ReportOpts, start_ns: u64, final_tk: u32, move outs: Vec<SummarySink>,
+) -> SummaryReport {
+    let total_dir_name_bytes: u64 = 0u64
+    let file_count: u64 = 0u64; let symlink_count: u64 = 0u64; let dir_count: u64 = 1u64
+    let error_count: u64 = 0u64; let excluded_count: u64 = 0u64; let file_rows: u64 = 0u64
+    for w in 0..outs.len() {
+        total_dir_name_bytes += outs[w].dir_names.bytes.len()
+        file_count += outs[w].files; symlink_count += outs[w].symlinks; dir_count += outs[w].dirs_count
+        error_count += outs[w].errors; excluded_count += outs[w].excluded; file_rows += outs[w].file_rows
+    }
+    let dirs: Vec<SumDir> = Vec.filled<SumDir>(final_tk.to_u64(), SumDir { parent_ticket: 0u32, entry_ord: 0u32, depth: 0u32, hl_stamp: 0u32, only_child_ticket: 0u32, dsize: 0u64, asize: 0u64, items: 0u64, name_off: NameOff { raw: 0u32 }, name_len: 0u16, present: false })
+    let names: NameSlab = NameSlab { bytes: std.bytes.Bytes.with_capacity(total_dir_name_bytes + 512u64) }
+    for w in 0..outs.len() {
+        let base_off: u32 = names.bytes.len().to_u32()
+        if outs[w].dir_names.bytes.len() > 0u64 { names.bytes.push_bytes(outs[w].dir_names.bytes.view_of()) }
+        outs[w].dir_names = NameSlab.empty()
+        for i in 0..outs[w].dirs.len() {
+            let wd: SumWorkerDir = outs[w].dirs[i]
+            if wd.ticket.to_u64() < dirs.len() {
+                dirs[wd.ticket.to_u64()] = SumDir { parent_ticket: wd.parent_ticket, entry_ord: wd.entry_ord, depth: wd.depth, hl_stamp: 0u32, only_child_ticket: wd.only_child_ticket, dsize: wd.dsize, asize: wd.asize, items: wd.items, name_off: NameOff { raw: base_off + wd.name_off.raw }, name_len: wd.name_len, present: true }
+            }
+        }
+        outs[w].dirs = []
+    }
+    let tk: u64 = dirs.len()
+    while tk > 1u64 {
+        tk -= 1u64
+        if !dirs[tk].present { continue }
+        let p_tk: u64 = dirs[tk].parent_ticket.to_u64()
+        let cd: u64 = dirs[tk].dsize; let ca: u64 = dirs[tk].asize; let ci: u64 = dirs[tk].items
+        dirs[p_tk].dsize = add_sat(dirs[p_tk].dsize, cd); dirs[p_tk].asize = add_sat(dirs[p_tk].asize, ca); dirs[p_tk].items = add_sat(dirs[p_tk].items, ci)
+    }
+    let top_limit: u64 = rep_opts.top ?? 20u64
+    let keep_all_files: bool = (rep_opts.sort is SortKey.Name) || (rep_opts.sort is SortKey.Count)
+    let top_files: Vec<SumTopFile> = Vec.with_capacity(top_limit)
+    let hl_dup_files: Vec<SumTopFile> = []
+    let tmp_fnames: NameSlab = NameSlab.empty()
+    if keep_all_files {
+        let tf_n: u64 = 0u64; let tf_b: u64 = 0u64
+        for w in 0..outs.len() { tf_n += outs[w].top_files.len(); tf_b += outs[w].file_names.bytes.len() }
+        top_files.reserve(tf_n); tmp_fnames.bytes.reserve(tf_b)
+        for w in 0..outs.len() {
+            let bo: u32 = tmp_fnames.bytes.len().to_u32()
+            if outs[w].file_names.bytes.len() > 0u64 { tmp_fnames.bytes.push_bytes(outs[w].file_names.bytes.view_of()) }
+            for i in 0..outs[w].top_files.len() {
+                let wf: SumTopFile = outs[w].top_files[i]
+                top_files.push(SumTopFile { parent_ticket: wf.parent_ticket, entry_ord: wf.entry_ord, depth: wf.depth, kind: wf.kind, dsize: wf.dsize, asize: wf.asize, name_off: NameOff { raw: bo + wf.name_off.raw }, name_len: wf.name_len })
+            }
+        }
+    } else {
+        for w in 0..outs.len() {
+            for i in 0..outs[w].top_files.len() {
+                let wf: SumTopFile = outs[w].top_files[i]
+                let fo: u64 = wf.name_off.raw.to_u64()
+                consider_merged_top_file(dirs, names, mut top_files, mut tmp_fnames, top_limit, rep_opts.apparent, wf.parent_ticket, wf.entry_ord, wf.depth, wf.kind, wf.dsize, wf.asize, outs[w].file_names.bytes.view_range(fo, fo + wf.name_len.to_u64()))
+            }
+        }
+    }
+    let merged_exts: ExtTable = ExtTable.new()
+    apply_summary_hardlinks(mut dirs, names, outs, rep_opts, top_limit, keep_all_files, mut top_files, mut hl_dup_files, mut tmp_fnames, mut merged_exts, mut file_rows)
+    let fbase: u32 = names.bytes.len().to_u32()
+    if tmp_fnames.bytes.len() > 0u64 { names.bytes.push_bytes(tmp_fnames.bytes.view_of()) }
+    for i in 0..top_files.len() { top_files[i].name_off = NameOff { raw: fbase + top_files[i].name_off.raw } }
+    for i in 0..hl_dup_files.len() { hl_dup_files[i].name_off = NameOff { raw: fbase + hl_dup_files[i].name_off.raw } }
+    let diags: Vec<ScanErrDiag> = []
+    for w_sink in move outs {
+        let SummarySink { ext_tab, diags: w_diags, .. } = move w_sink
+        if rep_opts.by_ext { merge_ext_table(mut merged_exts, ext_tab) }
+        for dg in move w_diags { diags.push(dg) }
+    }
+    SummaryReport {
+        root_path, root_raw, root_is_dir: true, root_kind: EntryKind.Dir,
+        root_dsize: if dirs.len() > 0u64 { dirs[0].dsize } else { own_d },
+        root_asize: if dirs.len() > 0u64 { dirs[0].asize } else { own_a },
+        dirs, names, top_files, hl_dup_files, exts: finalize_ext_table(move merged_exts), diag_errors: diags,
+        file_count, symlink_count, dir_count, error_count, excluded_count, scan_ms: (std.perf.now_ns() - start_ns) / 1_000_000u64, file_rows,
+    }
+}
+
+/// Runs streaming summary inline when `!opts_in.show_progress` (+0 ms, +0 B, +0 FDs), or forks
+/// `probe_root_bytes` + `run_workers` onto `Tasks` (`PoolTasks`) while the caller waits in
+/// `WaitFlag.wait_timeout(interval_ns)` and invokes `on_line` on each heartbeat.
+priv fn run_summary_scan_bg<H: OpenHook + ?Discard>(
+    raw_root: [u8], w_opts: ScanOpts, rep_opts: ReportOpts,
+    start_ns: u64, plan: walk.FdPlan, prog: SlowProgress, hook: H, done: std.sync.WaitFlag,
+) -> Result<SummaryReport, i32> needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    defer done.notify_all()
+    scan_summary_body<H>(raw_root, w_opts.clone_opts(), rep_opts, start_ns, plan, prog, hook)
+}
+
+/// Runs streaming summary inline when `!opts_in.show_progress` (+0 ms, +0 B, +0 FDs), or forks
+/// `probe_root_bytes` + `run_workers` onto `Tasks` (`PoolTasks`) while the caller waits in
+/// `WaitFlag.wait_timeout(interval_ns)` and notifies `ps` on each heartbeat.
+pub fn scan_summary_with_hooks<H: OpenHook + ?Discard, P: ProgressSink>(
+    raw_root: [u8], move opts_in: ScanOpts, rep_opts: ReportOpts,
+    interval_ns: u64, hook: H, mut ps: ProgressOut<P>,
+) -> Result<SummaryReport, i32> needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let start_ns: u64 = std.perf.now_ns()
+    let plan: walk.FdPlan = walk.compute_fd_plan_reserved(if opts_in.deref { 1u64 } else { opts_in.threads }, CLI_FD_RESERVE)
+    if !opts_in.show_progress {
+        let prog: SlowProgress = SlowProgress.new(plan.workers, start_ns, interval_ns, false)
+        let res: Result<SummaryReport, i32> = scan_summary_body<H>(raw_root, move opts_in, rep_opts, start_ns, plan, prog, hook)
+        SlowProgress.close(move prog)
+        return res
+    }
+    let prog: SlowProgress = SlowProgress.new(plan.workers, start_ns, interval_ns, true)
+    SlowProgress.set_active(prog, 0u64, raw_root, start_ns)
+    let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let res: Result<SummaryReport, i32> = scope {
+        let t = fork { run_summary_scan_bg<H>(raw_root, opts_in, rep_opts, start_ns, plan, prog, hook, done) }
+        let line: std.bytes.Bytes = std.bytes.Bytes.new()
+        while wait_progress_next(done, prog, mut line) is .Some(ts) {
+            ProgressOut.emit<P>(mut ps, line.view_of(), ts)
+        }
+        match std.tasks.Task.join<Result<SummaryReport, i32>, std.tasks.NoError>(move t) {
+            Result.Ok { value } => value,
+            Result.Err { .. } => .Err(std.os.EINTR),
+        }
+    }
+    std.sync.WaitFlag.close(move done)
+    SlowProgress.close(move prog)
+    res
+}
+
+pub fn scan_summary_bytes(raw_root: [u8], move opts: ScanOpts, rep_opts: ReportOpts) -> Result<SummaryReport, i32> needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let ps: ProgressOut<NoProgressSink> = ProgressOut<NoProgressSink>.Stderr
+    scan_summary_with_hooks<NoOpenHook, NoProgressSink>(raw_root, move opts, rep_opts, SLOW_SCAN_INTERVAL_NS, NoOpenHook {}, mut ps)
+}

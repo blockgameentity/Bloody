@@ -1,0 +1,1262 @@
+namespace blood.own;
+
+/// Whether a spliced call's retained `capture_facts` (or its flat inner closures) calls the group.
+priv fn sg_capture_facts_call_group(g: blood.cfg.Cfg, input: SccMemberInput) -> bool {
+    if g.spliced_calls.len() == 0 { return false }
+    for cf in g.capture_facts {
+        if sg_ops_call_group(cf.body.ops.rows, input) { return true }
+        for cl in cf.body.closures.rows { if sg_ops_call_group(cl.body.ops.rows, input) { return true } }
+    }
+    false
+}
+
+/// Whether the member calls itself or another member (a recursive body is never total).
+priv fn sg_calls_group(g: blood.cfg.Cfg, input: SccMemberInput) -> bool {
+    if sg_ops_call_group(g.ops.rows, input) || sg_capture_facts_call_group(g, input) { return true }
+    // A closure's (or its spliced capture snapshot's) call of the body or its group is the body's
+    // own: solved at the group's fixed point, never against the bottom summary (`sg_top_sig`).
+    for cl in g.closures.rows {
+        if sg_ops_call_group(cl.body.ops.rows, input) || sg_capture_facts_call_group(cl.body, input) { return true }
+    }
+    false
+}
+priv fn sg_ops_call_group(ops: Vec<blood.cfg.Op>, input: SccMemberInput) -> bool {
+    for op in ops {
+        if op is blood.cfg.Op.Call { callee, .. } {
+            match callee {
+                blood.Callee.SelfRef | blood.Callee.Member { .. } => return true
+                blood.Callee.Slot { slot } => {
+                    let k = slot.to_u64()
+                    if k < input.slot_to_member.len() && input.slot_to_member[k] is Option.Some { return true }
+                    if input.self_row is Option.Some { value: row } && k < input.env.slot.len() && input.env.slot[k] == row { return true }
+                }
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn sg_has_member_call(ops: Vec<blood.cfg.Op>) -> bool {
+    ops.any(|op| op is blood.cfg.Op.Call { callee: blood.Callee.Member, .. })
+}
+/// Whether a member's solve needs `group_sigs` at all: it builds closures, calls
+/// `Callee.Member` in its own ops, or retains `capture_facts` that call `Callee.Member`.
+priv fn sg_need_group(g: blood.cfg.Cfg) -> bool {
+    g.closures.rows.len() > 0 || sg_has_member_call(g.ops.rows) || sg_capture_facts_call_member(g)
+}
+/// Whether a spliced call's retained `capture_facts` (or its flat inner closures) calls `Callee.Member`.
+priv fn sg_capture_facts_call_member(g: blood.cfg.Cfg) -> bool {
+    if g.spliced_calls.len() == 0 { return false }
+    for cf in g.capture_facts {
+        if sg_has_member_call(cf.body.ops.rows) { return true }
+        for cl in cf.body.closures.rows { if sg_has_member_call(cl.body.ops.rows) { return true } }
+    }
+    false
+}
+
+priv struct SgMember { solved: CheckedBody, diags: Vec<blood.Diag> }
+
+/// One member solved under an assumption, before its judgments: the final pass finishes it as
+/// it stands when nothing it reads moved since (`sg_finish`).
+priv struct SgSolved { g: blood.cfg.Cfg, domains: BodyDomains, mode: ModeResult, oracle: CalleeOracle, flow: FlowResult, live: LiveResult, cross: Vec<CheckDiag>, sig: blood.FactsSig, breach: Option<u32> }
+
+priv struct SgSolvedCore { g: blood.cfg.Cfg, domains: BodyDomains, mode: ModeResult, oracle: CalleeOracle, flow: FlowResult, cross: Vec<CheckDiag>, sig: blood.FactsSig, breach: Option<u32> }
+
+/// What each `Callee.Member { index }` reads: the solved sig at its member's solve position.
+priv fn sg_group_sigs(input: SccMemberInput, cur: Vec<blood.FactsSig>) -> Vec<Option<blood.FactsSig>> { sg_group_sigs_in(input, cur, Option<Vec<bool>>.None) }
+
+/// `sg_group_sigs` filled only at the group indices `used` marks (`sg_member_uses`), every other
+/// entry `None`: a `Callee.Member` the body never names is never read, so a 128-member ring
+/// copies the few summaries a member calls instead of all of them on every solve. `None`: every
+/// index.
+priv fn sg_group_sigs_in(input: SccMemberInput, cur: Vec<blood.FactsSig>, used: Option<Vec<bool>>) -> Vec<Option<blood.FactsSig>> {
+    let span = sg_member_span(input, cur.len())
+    let out: Vec<Option<blood.FactsSig>> = Vec.with_capacity(span)
+    for index: u64 in 0..span {
+        let at = member_scc_slot(input, index)
+        let wanted = match used { Option.Some { value: mask } => index < mask.len() && mask[index], Option.None => true }
+        out.push(match at { Option.Some { value: k } if wanted && k.to_u64() < cur.len() => Option.Some { value: cur[k.to_u64()].clone() }, _ => Option<blood.FactsSig>.None })
+    }
+    out
+}
+
+/// The most nested bodies (closures and retained `capture_facts`, at any depth) `sg_member_uses`
+/// walks before it gives up and names every member.
+priv const SG_MEMBER_SCAN_BODIES: u64 = 4096
+
+/// Which group indices below `span` a body's `Callee.Member` calls name, in its own ops, its
+/// closures' bodies and its retained `capture_facts` (with their closures), at any depth. These
+/// bodies are the only ones a solve hands `group_sigs` to (the callee oracle, the closure and
+/// spliced-capture checks), so no other index is read. `None` past `SG_MEMBER_SCAN_BODIES`
+/// bodies: the caller then reads every member (fail-closed).
+priv fn sg_member_uses(g: blood.cfg.Cfg, span: u64) -> Option<Vec<bool>> {
+    let used = Vec.filled(span, false)
+    let budget: u64 = SG_MEMBER_SCAN_BODIES
+    if !sg_member_uses_into(g, mut used, mut budget) { return Option<Vec<bool>>.None }
+    Option.Some { value: used }
+}
+priv fn sg_member_uses_into(g: blood.cfg.Cfg, mut used: Vec<bool>, mut budget: u64) -> bool {
+    if budget == 0 { return false }
+    budget = budget - 1
+    for op in g.ops.rows {
+        let blood.cfg.Op.Call { callee } = op else { continue }
+        let blood.Callee.Member { index } = callee else { continue }
+        if index.to_u64() < used.len() { used[index.to_u64()] = true }
+    }
+    for cl in g.closures.rows { if !sg_member_uses_into(cl.body, mut used, mut budget) { return false } }
+    for cf in g.capture_facts { if !sg_member_uses_into(cf.body, mut used, mut budget) { return false } }
+    true
+}
+
+/// How many group indices member `input`'s `Callee.Member` calls range over.
+priv fn sg_member_span(input: SccMemberInput, n: u64) -> u64 { if input.member_to_scc.len() == 0 { n } else { input.member_to_scc.len() } }
+
+/// Map core group index `index` to its SCC solve position (identity when `member_to_scc` is empty;
+/// `None` when out of bounds of a non-empty map).
+@inline
+priv fn member_scc_slot(input: SccMemberInput, index: u64) -> Option<u32> {
+    if input.member_to_scc.len() == 0 {
+        Option.Some { value: index.to_u32() }
+    } else if index < input.member_to_scc.len() {
+        input.member_to_scc[index]
+    } else {
+        Option<u32>.None
+    }
+}
+
+/// What a member's solve reads from the group's summaries, precomputed once per SCC member.
+priv enum SgMemberUses {
+    Empty
+    Indices { items: Vec<(u64, u64)>, len: u64 }
+    All
+}
+
+/// Which slot-sig entries a member's oracle can read: only the slots its ops actually call,
+/// every slot when a closure/splice/impl-evidence/op may reach one indirectly, or none.
+priv enum SgSlotUses {
+    Empty
+    Indices { items: Vec<u64>, len: u64 }
+    All
+}
+
+/// One SCC member's loop-invariant solve facts, computed once before the rounds: the
+/// slot-to-member mapping, the unique members whose summaries feed `sg_solve_domains`
+/// (`seed_members`), the `Callee.Member` group uses, whether it calls the group, the slot
+/// sigs it can read, whether it needs `self_sig`, whether its cache key covers every input
+/// of `seed_oracle`, and its op-row count for longest-processing-time ordering.
+priv struct SgMemberPrep {
+    priv calls_group: bool
+    priv member_uses: SgMemberUses
+    priv slot_uses: SgSlotUses
+    priv slot_member: Vec<Option<u64>>
+    priv seed_members: Vec<u64>
+    priv uses_self: bool
+    priv cache_full: bool
+    priv op_cost: u64
+}
+
+/// Cached output of a member's solve, keyed by the monotonic `seed_gen[m]` of every member `m`
+/// in `prep.seed_members`. Cleared before `sg_run_close_slot` so cached bases do not overlap
+/// `CheckedBody`s in peak RSS.
+priv enum SgMemberBaseState {
+    /// Output of `sg_solve_domains` before `seed_oracle`, `validate`, and `build_mode_with`.
+    PreSeed { g: blood.cfg.Cfg, domains: BodyDomains }
+    /// Validated `g`, post-`seed_oracle` `domains`, and `ModeResult` for a closure-free,
+    /// `Callee.Op`-free member with bounded `member_uses`.
+    Ready { g: blood.cfg.Cfg, domains: BodyDomains, mode: ModeResult }
+}
+
+/// A member's preserved base state and the `seed_gen` values of its `seed_members` when built.
+priv struct SgMemberBase {
+    priv state: SgMemberBaseState
+    priv gens: Vec<u64>
+}
+
+/// True when `a` and `b` agree on the four `FactsSig` fields read by `seed_sig_paths`
+/// (`compiler/own/types/materialize.blood:100-137`).
+priv fn sg_sig_seed_same(a: blood.FactsSig, b: blood.FactsSig) -> bool {
+    a.reads == b.reads && a.changes == b.changes && a.escapes == b.escapes && a.result_origins == b.result_origins
+}
+
+priv fn sg_base_matches(base: SgMemberBase, seed_members: [u64], seed_gen: [u64]) -> bool {
+    if base.gens.len() != seed_members.len() { return false }
+    for k in 0u64..seed_members.len() {
+        let m = seed_members[k]
+        if m >= seed_gen.len() || base.gens[k] != seed_gen[m] { return false }
+    }
+    true
+}
+
+priv fn sg_collect_seed_gens(seed_members: [u64], seed_gen: [u64]) -> Option<Vec<u64>> {
+    let out: Vec<u64> = Vec.with_capacity(seed_members.len())
+    for m in seed_members {
+        if m >= seed_gen.len() { return Option<Vec<u64>>.None }
+        out.push(seed_gen[m])
+    }
+    Option.Some { value: out }
+}
+
+priv fn sg_make_base(move state: SgMemberBaseState, seed_members: [u64], seed_gen: [u64]) -> Option<SgMemberBase> {
+    let Option.Some { value: gens } = sg_collect_seed_gens(seed_members, seed_gen) else { return Option<SgMemberBase>.None }
+    Option.Some { value: SgMemberBase { state: move state, gens } }
+}
+
+/// `sg_group_sigs_in` from a precomputed use set: `Empty` allocates nothing, `Indices` fills only
+/// through the last used index, and `All` is the unfiltered fail-closed path.
+priv fn sg_group_sigs_prep(input: SccMemberInput, cur: Vec<blood.FactsSig>, uses: SgMemberUses) -> Vec<Option<blood.FactsSig>> {
+    match uses {
+        SgMemberUses.Empty => [],
+        SgMemberUses.All => sg_group_sigs_in(input, cur, Option<Vec<bool>>.None),
+        SgMemberUses.Indices { items, len } => {
+            let out: Vec<Option<blood.FactsSig>> = Vec.filled(len, Option<blood.FactsSig>.None)
+            for (idx, k) in items {
+                if k < cur.len() { out[idx] = Option.Some { value: cur[k].clone() } }
+            }
+            out
+        }
+    }
+}
+
+/// Number of slot entries a member's slot mapping can cover.
+priv fn sg_slot_count(input: SccMemberInput, me: u64, n_cur: u64) -> u64 {
+    let has_self = input.self_row is Option.Some && me < n_cur
+    let n0 = if input.base_callees.len() > input.slot_to_member.len() { input.base_callees.len() } else { input.slot_to_member.len() }
+    if has_self && input.env.slot.len() > n0 { input.env.slot.len() } else { n0 }
+}
+
+/// The SCC member a slot maps to: itself when the slot is the self row and in range, else the
+/// mapped group member, else `None`.
+priv fn sg_slot_member_at(input: SccMemberInput, k: u64, me: u64, n_cur: u64) -> Option<u64> {
+    if input.self_row is Option.Some { value: row } && me < n_cur && k < input.env.slot.len() && input.env.slot[k] == row {
+        Option.Some { value: me }
+    } else if k < input.slot_to_member.len() && input.slot_to_member[k] is Option.Some { value: m } && m.to_u64() < n_cur {
+        Option.Some { value: m.to_u64() }
+    } else {
+        Option.None
+    }
+}
+
+/// Precompute one member's loop-invariant solve facts. `slot_member` mirrors `sg_solve`'s slot
+/// mapping; `member_uses` mirrors `sg_group_sigs_in`'s mask, failing closed to `All` when the
+/// nested-body scan cap is hit; `seed_members` tracks only the inputs `seed_oracle` reads.
+/// `Callee.Op` stays `PreSeed` because trait/service op dispatch reads evidence slots.
+priv fn sg_build_member_prep(input: SccMemberInput, g: blood.cfg.Cfg, me: u64, n_cur: u64) -> SgMemberPrep {
+    let ns = sg_slot_count(input, me, n_cur)
+    let slot_member: Vec<Option<u64>> = Vec.with_capacity(ns)
+    for k: u64 in 0..ns { slot_member.push(sg_slot_member_at(input, k, me, n_cur)) }
+    let called_slots: Vec<bool> = Vec.filled(ns, false)
+    let has_closure_op = false
+    let has_op_call = false
+    let calls_self_ref = false
+    let calls_self_member = false
+    for op in g.ops.rows {
+        match op {
+            blood.cfg.Op.Call { callee, .. } => {
+                match callee {
+                    blood.Callee.Slot { slot } => {
+                        let k = slot.to_u64()
+                        if k < ns { called_slots[k] = true }
+                    }
+                    blood.Callee.SelfRef => calls_self_ref = true,
+                    blood.Callee.Member { index } => {
+                        if g.header.group is Option.Some { value: gm } && gm.index == index { calls_self_member = true }
+                    }
+                    blood.Callee.Op { .. } => has_op_call = true,
+                    _ => ()
+                }
+            }
+            blood.cfg.Op.Closure { .. } => has_closure_op = true,
+            _ => ()
+        }
+    }
+    let has_closures = g.closures.rows.len() > 0
+    let has_spliced = g.spliced_calls.len() != 0
+    let has_impl_ev = g.evidence.any(|e| e is blood.Evidence.Impl)
+    let all_slots = has_closures || has_closure_op || has_op_call || has_impl_ev || has_spliced
+    let slot_uses: SgSlotUses = if all_slots { SgSlotUses.All } else {
+        let items: Vec<u64> = []
+        let last: u64 = 0u64
+        for k in 0..called_slots.len() {
+            if called_slots[k] { items.push(k); last = k + 1u64 }
+        }
+        if items.len() == 0 { SgSlotUses.Empty } else { SgSlotUses.Indices { items, len: last } }
+    }
+    let uses_self = me < n_cur && (has_closures || has_closure_op || (has_spliced && g.capture_facts.len() != 0) || calls_self_ref || calls_self_member)
+    let need_group = sg_need_group(g)
+    let member_seed_targets: Vec<u64> = []
+    let member_uses: SgMemberUses = if !need_group { SgMemberUses.Empty } else {
+        match sg_member_uses(g, sg_member_span(input, n_cur)) {
+            Option.None => SgMemberUses.All
+            Option.Some { value: mask } => {
+                let items: Vec<(u64, u64)> = []
+                let max_len: u64 = 0
+                // Unmapped or out-of-range used indices still advance `max_len` past `idx`, so
+                // `oracle.blood` sees an in-bounds `None` instead of falling through to `self_sig`.
+                for idx: u64 in 0..mask.len() {
+                    if !mask[idx] { continue }
+                    max_len = idx + 1
+                    let at = member_scc_slot(input, idx)
+                    if at is Option.Some { value: k } && k.to_u64() < n_cur {
+                        items.push((idx, k.to_u64()))
+                        member_seed_targets.push(k.to_u64())
+                    }
+                }
+                if max_len == 0 { SgMemberUses.Empty } else { SgMemberUses.Indices { items, len: max_len } }
+            }
+        }
+    }
+    let cache_full = !has_closures && !has_closure_op && !has_op_call && !(member_uses is SgMemberUses.All)
+    // `seed_callee_sig_paths` reads only `Op.Call { callee: .Slot { slot } }`, so only called
+    // slots, self calls, and bounded `Callee.Member` targets can change a cached domains tree.
+    let seed_seen: Vec<bool> = Vec.filled(n_cur, false)
+    let seed_members: Vec<u64> = []
+    for k in 0..called_slots.len() {
+        if !called_slots[k] { continue }
+        if slot_member[k] is Option.Some { value: m } && m < n_cur && !seed_seen[m] {
+            seed_seen[m] = true
+            seed_members.push(m)
+        }
+    }
+    if cache_full {
+        if me < n_cur && (calls_self_ref || calls_self_member) && !seed_seen[me] {
+            seed_seen[me] = true
+            seed_members.push(me)
+        }
+        for m in member_seed_targets {
+            if m < n_cur && !seed_seen[m] {
+                seed_seen[m] = true
+                seed_members.push(m)
+            }
+        }
+    }
+    SgMemberPrep { calls_group: sg_calls_group(g, input), member_uses, slot_uses, slot_member, seed_members, uses_self, cache_full, op_cost: g.ops.rows.len() }
+}
+
+/// A member's domains, with their types and plan/enum places materialized into `g`.
+priv fn sg_solve_domains(input: SccMemberInput, mut g: blood.cfg.Cfg, slot_sigs: Vec<Option<blood.FactsSig>>, known: Vec<TypeOwn>, mut m: TypeMemo) -> BodyDomains fails { blood.Unsupported } {
+    let grants = type_grants(g.header.hash, g.types, input.env, g.evidence, g.header.linear_params)
+    let nt = g.types.nodes.len()
+    let type_own = if known.len() >= nt { [known[i] for i in 0..nt] } else { type_own_tail(grants, g.types, input.env, mut m, 0) }
+    let _ = copy_element_args(mut g, type_own)?
+    let _ = mut_slice_args(mut g)?
+    let domains = build_body_domains_in(g, input.env, slot_sigs, grants, move type_own, mut m)?
+    domains.materialize_types(mut g)
+    domains.materialize_plan_places(mut g)?
+    domains.materialize_enum_places(mut g)
+    domains
+}
+
+/// One member's pipeline up to its summary under the group's current assumption `cur`, reusing
+/// the member's precomputed slot mapping, group-use mask, and group-call flag.
+priv fn sg_solve_prepared(input: SccMemberInput, move g: blood.cfg.Cfg, cur: Vec<blood.FactsSig>, me: u64, known: Vec<TypeOwn>, prep: SgMemberPrep) -> SgSolved fails { blood.Unsupported } {
+    let SgSolvedCore { g, domains, mode, oracle, flow, cross, sig, breach } = sg_solve_prepared_core(input, move g, cur, me, known, prep)?
+    let live = solve_live(g, domains, mode, flow, oracle)
+    SgSolved { g, domains, mode, oracle, flow, live, cross, sig, breach }
+}
+
+/// One slot's callee sig under `cur`: the solved member summary, else the base callee sig.
+priv fn sg_slot_sig_at(input: SccMemberInput, cur: Vec<blood.FactsSig>, slot_member: Vec<Option<u64>>, k: u64) -> Option<blood.FactsSig> {
+    match slot_member[k] {
+        Option.Some { value: m } if m < cur.len() => Option.Some { value: cur[m].clone() },
+        _ => if k < input.base_callees.len() { input.base_callees[k].clone() } else { Option<blood.FactsSig>.None },
+    }
+}
+
+/// The per-solve summary inputs under `cur`: each called slot's callee sig, `self_sig` when
+/// the member reads it, and the `Callee.Member` group sigs.
+priv fn sg_prepared_sigs(input: SccMemberInput, cur: Vec<blood.FactsSig>, me: u64, prep: SgMemberPrep) -> (Vec<Option<blood.FactsSig>>, Option<blood.FactsSig>, Vec<Option<blood.FactsSig>>) {
+    let slot_sigs: Vec<Option<blood.FactsSig>> = match prep.slot_uses {
+        SgSlotUses.Empty => [],
+        SgSlotUses.Indices { items, len } => {
+            let out: Vec<Option<blood.FactsSig>> = Vec.filled(len, Option<blood.FactsSig>.None)
+            for k in items { out[k] = sg_slot_sig_at(input, cur, prep.slot_member, k) }
+            out
+        }
+        SgSlotUses.All => {
+            let out: Vec<Option<blood.FactsSig>> = Vec.with_capacity(prep.slot_member.len())
+            for k: u64 in 0..prep.slot_member.len() { out.push(sg_slot_sig_at(input, cur, prep.slot_member, k)) }
+            out
+        }
+    }
+    let self_sig: Option<blood.FactsSig> = if prep.uses_self && me < cur.len() { Option.Some { value: cur[me].clone() } } else { Option<blood.FactsSig>.None }
+    let group_sigs: Vec<Option<blood.FactsSig>> = sg_group_sigs_prep(input, cur, prep.member_uses)
+    (slot_sigs, self_sig, group_sigs)
+}
+
+/// A member's pipeline from its precomputed prep to its summary, without running `solve_live`.
+priv fn sg_solve_prepared_core(input: SccMemberInput, move g: blood.cfg.Cfg, cur: Vec<blood.FactsSig>, me: u64, known: Vec<TypeOwn>, prep: SgMemberPrep) -> SgSolvedCore fails { blood.Unsupported } {
+    let (slot_sigs, self_sig, group_sigs) = sg_prepared_sigs(input, cur, me, prep)
+    sg_solve_with_sigs(input, move g, move slot_sigs, move self_sig, move group_sigs, known, prep.calls_group)?
+}
+
+/// A member's pipeline from fresh summary inputs to its summary, without running `solve_live`.
+priv fn sg_solve_with_sigs(input: SccMemberInput, move g: blood.cfg.Cfg, move slot_sigs: Vec<Option<blood.FactsSig>>, move self_sig: Option<blood.FactsSig>, move group_sigs: Vec<Option<blood.FactsSig>>, known: Vec<TypeOwn>, calls_group: bool) -> SgSolvedCore fails { blood.Unsupported } {
+    let memo = type_memo_new()
+    let domains = sg_solve_domains(input, mut g, slot_sigs, known, mut memo)?
+    let oracle = build_callee_oracle_owned(g, input.self_row, input.env, mut domains, move slot_sigs, move self_sig, move group_sigs, mut memo, true, input.target_os_mask)?
+    sg_solve_core(input, move g, move domains, move oracle, calls_group)?
+}
+
+/// A member's pipeline from its preserved `g`/`domains`/`mode` to its summary.
+priv fn sg_solve_from_mode(input: SccMemberInput, g: blood.cfg.Cfg, domains: BodyDomains, mode: ModeResult, oracle: CalleeOracle, calls_group: bool) -> (Vec<CheckDiag>, blood.FactsSig, Option<u32>, FlowResult) fails { blood.Unsupported } {
+    let flow = solve_flow(g, input.env, domains, mode, oracle)?
+    let cross = crossing_judge_in(g, g, input.self_row, input.env, domains, oracle)?
+    let sig = summarize_body(g, input.env, domains, mode, flow, oracle, cross.slot_bounds)?
+    let breach = own_hold_declared(g, input.env, domains, mut sig)?
+    if calls_group && sig.total { sig.total = false; sig.hash = sig_hash(sig) }
+    (cross.diags, sig, breach, flow)
+}
+
+/// A member's pipeline from its precomputed prep to its summary, reusing `cached`'s preserved
+/// state when every member in `prep.seed_members` has the same `seed_gen` as when it was built.
+/// Returns the fresh base on a miss, `None` on a hit.
+priv fn sg_solve_prepared_cached(input: SccMemberInput, orig_cfg: blood.cfg.Cfg, cached: Option<SgMemberBase>, seed_gen: [u64], cur: Vec<blood.FactsSig>, me: u64, known: Vec<TypeOwn>, prep: SgMemberPrep) -> (SgSolvedCore, Option<SgMemberBase>) fails { blood.Unsupported } {
+    let (slot_sigs, self_sig, group_sigs) = sg_prepared_sigs(input, cur, me, prep)
+    if cached is Option.Some { value: b } && sg_base_matches(b, prep.seed_members.view_of(), seed_gen) {
+        match b.state {
+            SgMemberBaseState.Ready { g: bg, domains: bd, mode: bm } => {
+                let g = bg.clone()
+                let domains = bd.clone()
+                let mode = bm.clone()
+                let oracle = build_callee_oracle_owned_tables(g, input.self_row, input.env, domains, move slot_sigs, move self_sig, move group_sigs, input.target_os_mask)?
+                let (cross, sig, breach, flow) = sg_solve_from_mode(input, g, domains, mode, oracle, prep.calls_group)?
+                (SgSolvedCore { g, domains, mode, oracle, flow, cross, sig, breach }, Option<SgMemberBase>.None)
+            }
+            SgMemberBaseState.PreSeed { g: bg, domains: bd } => {
+                let g = bg.clone()
+                let domains = bd.clone()
+                let memo = type_memo_new()
+                let oracle = build_callee_oracle_owned(g, input.self_row, input.env, mut domains, move slot_sigs, move self_sig, move group_sigs, mut memo, true, input.target_os_mask)?
+                let core = sg_solve_core(input, move g, move domains, move oracle, prep.calls_group)?
+                (core, Option<SgMemberBase>.None)
+            }
+        }
+    } else {
+        let g = orig_cfg.clone()
+        let memo = type_memo_new()
+        let domains = sg_solve_domains(input, mut g, slot_sigs, known, mut memo)?
+        if prep.cache_full {
+            let oracle = build_callee_oracle_owned(g, input.self_row, input.env, mut domains, move slot_sigs, move self_sig, move group_sigs, mut memo, true, input.target_os_mask)?
+            g.validate()?
+            let mode = build_mode_with(g, input.env, domains, oracle)?
+            let base = sg_make_base(move SgMemberBaseState.Ready { g: g.clone(), domains: domains.clone(), mode: mode.clone() }, prep.seed_members.view_of(), seed_gen)
+            let (cross, sig, breach, flow) = sg_solve_from_mode(input, g, domains, mode, oracle, prep.calls_group)?
+            (SgSolvedCore { g, domains, mode, oracle, flow, cross, sig, breach }, base)
+        } else {
+            let base = sg_make_base(move SgMemberBaseState.PreSeed { g: g.clone(), domains: domains.clone() }, prep.seed_members.view_of(), seed_gen)
+            let oracle = build_callee_oracle_owned(g, input.self_row, input.env, mut domains, move slot_sigs, move self_sig, move group_sigs, mut memo, true, input.target_os_mask)?
+            let core = sg_solve_core(input, move g, move domains, move oracle, prep.calls_group)?
+            (core, base)
+        }
+    }
+}
+
+/// A member's pipeline from its callee oracle to its mode, flow, checks, and summary.
+priv fn sg_solve_core(input: SccMemberInput, move g: blood.cfg.Cfg, move domains: BodyDomains, move oracle: CalleeOracle, calls_group: bool) -> SgSolvedCore fails { blood.Unsupported } {
+    g.validate()?
+    let mode = build_mode_with(g, input.env, domains, oracle)?
+    let (cross, sig, breach, flow) = sg_solve_from_mode(input, g, domains, mode, oracle, calls_group)?
+    SgSolvedCore { g, domains, mode, oracle, flow, cross, sig, breach }
+}
+
+/// A member's pipeline from its callee oracle to its summary.
+priv fn sg_solve_rest(input: SccMemberInput, move g: blood.cfg.Cfg, move domains: BodyDomains, move oracle: CalleeOracle, calls_group: bool) -> SgSolved fails { blood.Unsupported } {
+    let SgSolvedCore { g, domains, mode, oracle, flow, cross, sig, breach } = sg_solve_core(input, move g, move domains, move oracle, calls_group)?
+    let live = solve_live(g, domains, mode, flow, oracle)
+    SgSolved { g, domains, mode, oracle, flow, live, cross, sig, breach }
+}
+
+/// One member's pipeline up to its summary under the group's current assumption `cur`.
+priv fn sg_solve(input: SccMemberInput, move g: blood.cfg.Cfg, cur: Vec<blood.FactsSig>, me: u64, known: Vec<TypeOwn>, recursive: bool) -> SgSolved fails { blood.Unsupported } {
+    if !recursive && g.closures.rows.len() == 0 {
+        let memo = type_memo_new()
+        let base = sg_solve_domains(input, mut g, input.base_callees, known, mut memo)?
+        let seen: Vec<u8> = []
+        let base_oracle = build_callee_oracle_rec_for_target(g, g, g, input.self_row, input.env, mut base, input.base_callees, Option<blood.FactsSig>.None, [], [], mut seen, mut memo, true, input.target_os_mask)?
+        return sg_solve_rest(input, move g, move base, move base_oracle, false)?
+    }
+    let n = sg_slot_count(input, me, cur.len())
+    let slot_sigs: Vec<Option<blood.FactsSig>> = Vec.with_capacity(n)
+    for k: u64 in 0..n {
+        match sg_slot_member_at(input, k, me, cur.len()) {
+            Option.Some { value: m } if m < cur.len() => slot_sigs.push(Option.Some { value: cur[m].clone() })
+            _ => slot_sigs.push(if k < input.base_callees.len() { input.base_callees[k].clone() } else { Option<blood.FactsSig>.None })
+        }
+    }
+    let self_sig: Option<blood.FactsSig> = if me < cur.len() { Option.Some { value: cur[me].clone() } } else { Option<blood.FactsSig>.None }
+    let need_group = sg_need_group(g)
+    let calls_group = sg_calls_group(g, input)
+    let group_sigs: Vec<Option<blood.FactsSig>> = if need_group { sg_group_sigs_in(input, cur, sg_member_uses(g, sg_member_span(input, cur.len()))) } else { [] }
+    let SgSolvedCore { g, domains, mode, oracle, flow, cross, sig, breach } = sg_solve_with_sigs(input, move g, move slot_sigs, move self_sig, move group_sigs, known, calls_group)?
+    let live = solve_live(g, domains, mode, flow, oracle)
+    SgSolved { g, domains, mode, oracle, flow, live, cross, sig, breach }
+}
+
+/// A solved member's judgments and plan facts. `publish` fixes the published sig (the
+/// converged one of a recursion group), else the member's own.
+priv fn sg_finish(input: SccMemberInput, move s: SgSolved, move publish: Option<blood.FactsSig>) -> SgMember fails { blood.Unsupported } {
+    let SgSolved { g, domains, mode, oracle, flow, live, cross, sig, breach } = s
+    let checked = check_body_rules_in(g, g, input.self_row, input.env, domains, mode, flow, live, oracle)?
+    let diags = own_judged_diags(g, input.env, domains, checked.diags, cross)
+    if breach is Option.Some { value: param } { diags.push(own_declared_breach(g, param)) }
+    if publish is Option.Some { value: held } && !sg_escapes_within(sig, held) {
+        diags.push(blood.Diag { code: blood.Code.ViewEscapes, site: sg_exit_site(g), args: [blood.DiagArg.Word { text: "a param keeps a borrow its published signature does not name" }] })
+    }
+    let final_may_interrupt: bool = if publish is Option.Some { value: held } { held.may_interrupt } else { sig.may_interrupt }
+    if g.header.export_name is Option.Some { value: cname } && final_may_interrupt {
+        diags.push(blood.Diag {
+            code: blood.Code.ExternSignature,
+            site: sg_exit_site(g),
+            args: [blood.DiagArg.Word { text: "@export(\"${cname}\") may exit via cooperative interruption, which cannot cross a C ABI boundary" }],
+        })
+    }
+    let facts = match move publish {
+        .Some(held) => plan_facts_owned(g, domains, mode, flow, live, oracle, move held)
+        .None => plan_facts_owned(g, domains, mode, flow, live, oracle, move sig)
+    }
+    SgMember { solved: CheckedBody { cfg: g, domains, mode, oracle, flow, live, facts }, diags }
+}
+
+/// Member `k`'s last solve, host reach masked where asked, finished under `publish`; a gap is
+/// that member's own.
+priv fn sg_close(input: SccMemberInput, k: u64, move s: SgSolved, move publish: Option<blood.FactsSig>) -> SgMember fails { SccGap } {
+    if input.host_reach_masked && s.sig.host_reach != 0u32 { s.sig.host_reach = 0u32; s.sig.hash = sig_hash(s.sig) }
+    try { sg_finish(input, move s, move publish)? } catch { blood.Unsupported { feature, site, rule } => fail SccGap { member: k, gap: blood.Unsupported { feature, site, rule } } }
+}
+
+/// Callee-first postorder over direct intra-SCC call edges so summary updates
+/// propagate along call chains within a single Gauss-Seidel sweep regardless of
+/// whether the caller passed members in declaration order or DFS call order.
+priv fn sg_solve_order(members: Vec<SccMemberInput>, cfgs: Vec<blood.cfg.Cfg>) -> Vec<u64> {
+    let n = members.len()
+    let callees: Vec<Vec<u64>> = [Vec.new<u64>() for _m: SccMemberInput in members]
+    for i: u64 in 0..n {
+        let seen = Vec.filled(n, false)
+        seen[i] = true
+        for s in members[i].slot_to_member {
+            if s is Option.Some { value: m } && m.to_u64() < n && !seen[m.to_u64()] {
+                seen[m.to_u64()] = true
+                callees[i].push(m.to_u64())
+            }
+        }
+        for op in cfgs[i].ops.rows {
+            let blood.cfg.Op.Call { callee } = op else { continue }
+            let blood.Callee.Member { index } = callee else { continue }
+            let at = member_scc_slot(members[i], index.to_u64())
+            if at is Option.Some { value: m } && m.to_u64() < n && !seen[m.to_u64()] {
+                seen[m.to_u64()] = true
+                callees[i].push(m.to_u64())
+            }
+        }
+    }
+    let visited = Vec.filled(n, false)
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let stack: Vec<(u64, u64)> = []
+    for start: u64 in 0..n {
+        if visited[start] { continue }
+        visited[start] = true
+        stack.push((start, 0u64))
+        while stack.len() > 0 {
+            let top = stack.len() - 1
+            let (node, next) = stack[top]
+            if next < callees[node].len() {
+                stack[top] = (node, next + 1)
+                let dst = callees[node][next]
+                if !visited[dst] {
+                    visited[dst] = true
+                    stack.push((dst, 0u64))
+                }
+            } else {
+                let _ = stack.pop() ?? break
+                order.push(node)
+            }
+        }
+    }
+    order
+}
+
+/// For each member, the members whose solve reads its summary: itself, a caller through a slot
+/// (`slot_to_member`) or a `Callee.Member` call (`member_to_scc`, or the position when that is
+/// empty) in its own ops, a closure's body or a retained `capture_facts` (`sg_member_uses`). A
+/// body too deep to walk reads them all.
+priv fn sg_member_readers(members: Vec<SccMemberInput>, cfgs: Vec<blood.cfg.Cfg>) -> Vec<Vec<u64>> {
+    let n = members.len()
+    let out: Vec<Vec<u64>> = [Vec.new<u64>() for _m: SccMemberInput in members]
+    for i: u64 in 0..n {
+        let reads = Vec.filled(n, false)
+        reads[i] = true
+        for s in members[i].slot_to_member { if s is Option.Some { value: m } && m.to_u64() < n { reads[m.to_u64()] = true } }
+        let all = match sg_member_uses(cfgs[i], sg_member_span(members[i], n)) {
+            Option.Some { value: used } => {
+                for index: u64 in 0..used.len() {
+                    if !used[index] { continue }
+                    let at = member_scc_slot(members[i], index)
+                    if at is Option.Some { value: m } && m.to_u64() < n { reads[m.to_u64()] = true }
+                }
+                false
+            }
+            Option.None => true
+        }
+        for m: u64 in 0..n { if all || reads[m] { out[m].push(i) } }
+    }
+    out
+}
+
+/// The recursion group's facts: a two-phase fixed point over the members' summaries
+/// (ascending may-sets with must-sets held at their top, then descending must-sets), at most
+/// `MAX_SCC_ROUNDS` rounds in all, then one judged and planned pass per member under the
+/// converged assumption. A lone non-recursive member is solved once.
+/// A recursion group member's body is rejected: `member` is its position in the solve's input, so
+/// the conductor faults that member alone and its callers wait on it (`NeedsCallee`).
+pub struct SccRejected { member: u64, diags: Vec<blood.Diag> }
+
+/// A recursion group member's body hits a gap this compiler cannot decide: `member` is its
+/// position in the solve's input, so the conductor faults that member alone at its own expression
+/// and its callers wait on it (`NeedsCallee`), never restamping one member's expression onto every
+/// innocent peer in the group.
+@derive(Copy)
+pub struct SccGap { member: u64, gap: blood.Unsupported }
+
+/// One member's cfg split for the group's solve. A gap here belongs to that member alone, so every
+/// caller names it on the way out.
+priv fn sg_cfg(m: SccMemberInput) -> blood.cfg.Cfg fails { blood.Unsupported } {
+    m.cfg.refuse_nonlocal()?
+    let g = m.cfg.clone()
+    split_critical_edges(mut g)?
+    g
+}
+
+/// Minimum batch size for parallel SCC work: gates Block Gauss-Seidel (`n >= SCC_PAR_MIN`),
+/// parallel solve batches, parallel joins, parallel close slots, and pooled `sg_drop_solved`
+/// teardown.
+priv const SCC_PAR_MIN: u64 = 4
+/// Members processed per Block Gauss-Seidel wave along `sg_solve_order` (independent of `width`),
+/// and the `keep_held` threshold (`members.len() < SCC_BLOCK_SIZE` in
+/// `solve_scc_sigs_with_fallback`).
+priv const SCC_BLOCK_SIZE: u64 = 64
+/// Round at which block updates fall back to full Gauss-Seidel (independent of `width`):
+/// starting at round 48 (after round 47), removing block-snapshot lag. Separately, Block
+/// Gauss-Seidel runs at most `SCC_BLOCK_PHASE_ROUNDS - 1` rounds per phase
+/// (`phase_rounds < SCC_BLOCK_PHASE_ROUNDS`) before full Gauss-Seidel takes over ahead of
+/// widening. Serial Gauss-Seidel propagates facts along the current sweep direction (back-edges
+/// wait for the next alternating round); `MAX_SCC_ROUNDS` (256) `FixedPoint` failures remain
+/// possible.
+priv const SCC_GS_FALLBACK_ROUND: u64 = 48
+/// Exclusive per-phase Block Gauss-Seidel cap (runs at most `SCC_BLOCK_PHASE_ROUNDS - 1` = 23
+/// block rounds per phase) before falling back to serial Gauss-Seidel (independent of `width`).
+/// Together with `SCC_GS_FALLBACK_ROUND = 48` (total across both
+/// phases), leaves >= 208 rounds below `MAX_SCC_ROUNDS` (256) for serial warmup (`widen_at`)
+/// and widening (`force_at`) in both phases while keeping large exact SCCs parallel past
+/// `widen_at` (which stays strictly gated on `!use_block` / `phase_gs_rounds`).
+priv const SCC_BLOCK_PHASE_ROUNDS: u64 = 24
+
+/// Chunk length that splits `n` slots into at most `width` chunks when `1 <= width < pool_w` (or
+/// `pool_w <= 1`), and into at most `min(n, 8 * pool_w)` dynamic chunks when `pool_w > 1 && width >= pool_w`.
+/// Always returns at least `1` and never overflows.
+priv fn sg_chunk_len(width: u64, pool_w: u64, n: u64) -> u64 {
+    if n <= 1 { return 1 }
+    let w = if width < 1 { 1 } else { width }
+    let chunks = if pool_w > 1 && w >= pool_w {
+        if pool_w <= std.u64.MAX / 8 { pool_w * 8 } else { n }
+    } else { w }
+    if n <= chunks { 1 } else { (n - 1) / chunks + 1 }
+}
+
+priv struct SgSolveOut {
+    priv sig: blood.FactsSig
+    priv type_own: Vec<TypeOwn>
+    priv solved: Option<SgSolved>
+    priv base: Option<SgMemberBase> = Option.None
+}
+
+/// Pack a held solve for commit. The full `SgSolved` is retained across rounds (small SCCs);
+/// `base` carries a freshly solved `SgMemberBase` on a cache miss so the next round can reuse
+/// its `sg_solve_domains` output.
+priv fn sg_pack_held(move s: SgSolved, need_known: bool, move base: Option<SgMemberBase>) -> SgSolveOut {
+    let type_own = if need_known { s.domains.type_own.clone() } else { [] }
+    SgSolveOut { sig: s.sig.clone(), type_own, solved: Option.Some { value: s }, base: move base }
+}
+
+priv struct SgSolveSlot {
+    priv member: u64
+    priv orig_pos: u64
+    priv out: Option<Result<SgSolveOut, blood.Unsupported>> = Option.None
+}
+
+priv fn sg_run_solve_slot(mut slot: SgSolveSlot, members: [SccMemberInput], cfgs: [blood.cfg.Cfg], preps: [SgMemberPrep], bases: [Option<SgMemberBase>], seed_gen: [u64], cur: Vec<blood.FactsSig>, known: [Vec<TypeOwn>], keep_held: bool) {
+    let i = slot.member
+    slot.out = Option.Some { value: try sg_solve_prepared_out(members[i], cfgs[i], bases[i], seed_gen, cur, i, known[i], preps[i], known[i].len() == 0, keep_held) }
+}
+
+/// Solve a member for commit: `keep_held` retains the full solve, otherwise only the summary and
+/// types cross back and `solve_live` is never run. Reuses a matching cached `SgMemberBase`
+/// when it agrees with `seed_gen`, returning a fresh base on a miss.
+priv fn sg_solve_prepared_out(input: SccMemberInput, cfg: blood.cfg.Cfg, cached: Option<SgMemberBase>, seed_gen: [u64], cur: Vec<blood.FactsSig>, me: u64, known: Vec<TypeOwn>, prep: SgMemberPrep, need_known: bool, keep_held: bool) -> SgSolveOut fails { blood.Unsupported } {
+    if !keep_held && prep.cache_full {
+        let (slot_sigs, self_sig, group_sigs) = sg_prepared_sigs(input, cur, me, prep)
+        if cached is Option.Some { value: b } && sg_base_matches(b, prep.seed_members.view_of(), seed_gen) && b.state is SgMemberBaseState.Ready { g, domains, mode } {
+            let oracle = build_callee_oracle_owned_tables(g, input.self_row, input.env, domains, move slot_sigs, move self_sig, move group_sigs, input.target_os_mask)?
+            let (_, sig, _, _) = sg_solve_from_mode(input, g, domains, mode, oracle, prep.calls_group)?
+            let type_own = if need_known { domains.type_own.clone() } else { [] }
+            return SgSolveOut { sig, type_own, solved: Option.None, base: Option.None }
+        }
+        let g = cfg.clone()
+        let memo = type_memo_new()
+        let domains = sg_solve_domains(input, mut g, slot_sigs, known, mut memo)?
+        let oracle = build_callee_oracle_owned(g, input.self_row, input.env, mut domains, move slot_sigs, move self_sig, move group_sigs, mut memo, true, input.target_os_mask)?
+        g.validate()?
+        let mode = build_mode_with(g, input.env, domains, oracle)?
+        let (_, sig, _, _) = sg_solve_from_mode(input, g, domains, mode, oracle, prep.calls_group)?
+        let type_own = if need_known { domains.type_own.clone() } else { [] }
+        let base = sg_make_base(move SgMemberBaseState.Ready { g: move g, domains: move domains, mode: move mode }, prep.seed_members.view_of(), seed_gen)
+        return SgSolveOut { sig, type_own, solved: Option.None, base: move base }
+    }
+    let (core, base) = sg_solve_prepared_cached(input, cfg, cached, seed_gen, cur, me, known, prep)?
+    if keep_held {
+        let SgSolvedCore { g, domains, mode, oracle, flow, cross, sig, breach } = core
+        let live = solve_live(g, domains, mode, flow, oracle)
+        let s = SgSolved { g, domains, mode, oracle, flow, live, cross, sig, breach }
+        return sg_pack_held(move s, need_known, move base)
+    }
+    let SgSolvedCore { domains, sig, .. } = core
+    let type_own = if need_known { domains.type_own } else { [] }
+    SgSolveOut { sig, type_own, solved: Option.None, base: move base }
+}
+
+priv struct SgCloseJob {
+    priv cfg: blood.cfg.Cfg
+    priv kept: Option<SgSolved>
+    priv dirty: bool
+    priv publish: Option<blood.FactsSig>
+}
+
+priv struct SgCloseSlot {
+    priv member: u64
+    priv job: Option<SgCloseJob> = Option.None
+    priv out: Option<Result<SgMember, SccGap>> = Option.None
+}
+
+priv fn sg_run_close_slot(mut slot: SgCloseSlot, members: [SccMemberInput], preps: [SgMemberPrep], cur: Vec<blood.FactsSig>, known: [Vec<TypeOwn>], recursive: bool) {
+    let job_opt = std.mem.replace<Option<SgCloseJob>>(mut slot.job, Option.None)
+    let Option.Some { value: job } = job_opt else { return }
+    let k = slot.member
+    let solved_opt: Result<SgSolved, SccGap> = match (job.dirty, move job.kept) {
+        (false, Option.Some { value: s }) => Result.Ok(s)
+        _ => {
+            let res = if recursive && k < preps.len() {
+                try sg_solve_prepared(members[k], move job.cfg, cur, k, known[k], preps[k])
+            } else {
+                try sg_solve(members[k], move job.cfg, cur, k, known[k], recursive)
+            }
+            match res {
+                Result.Ok(s) => Result.Ok(s)
+                Result.Err(gap) => Result.Err(SccGap { member: k, gap })
+            }
+        }
+    }
+    slot.out = Option.Some { value: match move solved_opt {
+        Result.Ok(s) => try sg_close(members[k], k, move s, move job.publish)
+        Result.Err(gap) => Result.Err(gap)
+    } }
+}
+
+priv struct SgJoinSlot {
+    priv member: u64
+    priv wstate: Option<SgWidenState> = Option.None
+    priv memo: Option<TypeMemo> = Option.None
+    priv out: Option<blood.FactsSig> = Option.None
+    priv prev_active: bool = false
+    priv malformed: bool = false
+}
+
+/// Parallel block join (only runs during non-widening Block GS, so `widen` is always `false`).
+/// `phase == 2` still selects the phase-2 join shape in `sg_join_in`.
+priv fn sg_run_join_slot(
+    mut slot: SgJoinSlot,
+    members: [SccMemberInput],
+    cfgs: [blood.cfg.Cfg],
+    cur: Vec<blood.FactsSig>,
+    last: [Option<blood.FactsSig>],
+    phase: u64,
+) {
+    let i = slot.member
+    let Option.Some { value: sig } = last[i] else { slot.malformed = true; return }
+    let ws_opt = std.mem.replace<Option<SgWidenState>>(mut slot.wstate, Option<SgWidenState>.None)
+    let Option.Some { value: ws } = ws_opt else { slot.malformed = true; return }
+    slot.prev_active = ws.active
+    let jm = std.mem.replace<Option<TypeMemo>>(mut slot.memo, Option<TypeMemo>.None)
+    let joined = sg_join_in(cfgs[i], members[i].env, cur[i], sig, phase == 2, false, true, mut ws, mut jm)
+    slot.wstate = Option.Some { value: ws }
+    slot.memo = jm
+    slot.out = Option.Some { value: joined }
+}
+
+/// Release invalidated entries across the pool once a batch reaches `SCC_PAR_MIN`, avoiding
+/// serial destructor pauses on large SCCs, then drop the outer backing slab.
+priv fn sg_drop_opts<T: std.Portable>(mut trash: Vec<Option<T>>, width: u64) {
+    let n = trash.len()
+    if n == 0 { return }
+    if width > 1 && n >= SCC_PAR_MIN {
+        let all: [Option<T>] = trash.view_of_mut()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let step = sg_chunk_len(width, std.tasks.Tasks.width(), n)
+            std.tasks.par_for_chunks_mut<Option<T>>(mut all, step, |_c: u64, mut part: [Option<T>]| -> () {
+                for j in 0..part.len() { part[j] = Option<T>.None }
+            })
+        }
+    }
+    trash = []
+}
+
+/// Release invalidated `SgSolved` entries across the pool once a batch reaches `SCC_PAR_MIN`.
+priv fn sg_drop_solved(mut trash: Vec<Option<SgSolved>>, width: u64) {
+    sg_drop_opts<SgSolved>(mut trash, width)
+}
+
+/// Commit one solved member: mask host reach, seed `known` once, remember `last`, store a
+/// freshly solved `out.base` in `bases[i]`, park the solve in `held` when `out.solved` is
+/// `Some`, else set `held[i]` to `None` (pushing any replaced solve into `trash` for pooled release).
+priv fn commit_solved(
+    i: u64,
+    move out: SgSolveOut,
+    host_reach_masked: bool,
+    mut known: Vec<Vec<TypeOwn>>,
+    mut bases: Vec<Option<SgMemberBase>>,
+    mut last: Vec<Option<blood.FactsSig>>,
+    mut held: Vec<Option<SgSolved>>,
+    mut dirty: Vec<bool>,
+    mut trash: Vec<Option<SgSolved>>,
+    mut base_trash: Vec<Option<SgMemberBase>>,
+) {
+    let SgSolveOut { sig, type_own, solved, base } = out
+    match move base {
+        Option.Some { value: nb } => {
+            let prev_base = std.mem.replace<Option<SgMemberBase>>(mut bases[i], Option.Some { value: move nb })
+            if prev_base is Option.Some { base_trash.push(move prev_base) }
+        }
+        Option.None => ()
+    }
+    if host_reach_masked && sig.host_reach != 0u32 { sig.host_reach = 0u32; sig.hash = sig_hash(sig) }
+    if known[i].len() == 0 { known[i] = move type_own }
+    last[i] = Option.Some { value: move sig }
+    let prev_held = std.mem.replace<Option<SgSolved>>(mut held[i], move solved)
+    if prev_held is Option.Some { trash.push(move prev_held) }
+    dirty[i] = false
+}
+
+/// Mark member `i`'s join settled for `phase` at `widen`.
+priv fn sg_mark_join_settled(i: u64, phase: u64, widen: bool, mut join_needed: Vec<bool>, mut last_join_phase: Vec<u64>, mut last_join_widen: Vec<bool>) {
+    join_needed[i] = false
+    last_join_phase[i] = phase
+    last_join_widen[i] = widen
+}
+
+/// Commit one member's joined summary, returning whether `cur[i]` moved. A move invalidates every
+/// reader (including `i`) and retires each reader's held solve into `trash` for pooled release.
+/// When any of the four `seed_sig_paths` fields moved, `seed_gen[i]` advances so cached
+/// `SgMemberBase` entries keyed on it miss. A member an earlier join in the same parallel
+/// `jslots` pass marked dirty keeps `join_needed[i]` set here, so it is never cleared before its turn.
+priv fn commit_joined(
+    i: u64,
+    move joined: blood.FactsSig,
+    active_after: bool,
+    prev_active: bool,
+    widen: bool,
+    phase: u64,
+    readers_i: [u64],
+    mut cur: Vec<blood.FactsSig>,
+    mut seed_gen: Vec<u64>,
+    mut dirty: Vec<bool>,
+    mut held: Vec<Option<SgSolved>>,
+    mut join_needed: Vec<bool>,
+    mut last_join_phase: Vec<u64>,
+    mut last_join_widen: Vec<bool>,
+    mut trash: Vec<Option<SgSolved>>,
+) -> bool {
+    if !joined.hash.eq(cur[i].hash) {
+        if !sg_sig_seed_same(cur[i], joined) { seed_gen[i] = seed_gen[i] + 1u64 }
+        cur[i] = joined
+        join_needed[i] = true
+        for r in readers_i {
+            dirty[r] = true
+            join_needed[r] = true
+            let old_held = std.mem.replace<Option<SgSolved>>(mut held[r], Option<SgSolved>.None)
+            if old_held is Option.Some { trash.push(move old_held) }
+        }
+        return true
+    }
+    if !dirty[i] && active_after == prev_active {
+        sg_mark_join_settled(i, phase, widen, mut join_needed, mut last_join_phase, mut last_join_widen)
+        return false
+    }
+    join_needed[i] = true
+    false
+}
+
+/// Join member `i`'s last summary into `cur[i]`, marking readers dirty on a move. Returns true
+/// when `cur[i]` moved. Runs only from the serial Gauss-Seidel sweep right after `dirty[i]` is
+/// cleared, so `dirty[i]` is always `false` on entry.
+priv fn sg_join_member(i: u64, was_dirty: bool, phase: u64, phase_widen: bool, force_widen: bool, member: SccMemberInput, cfg: blood.cfg.Cfg, readers_i: [u64], last_i: Option<blood.FactsSig>, mut cur: Vec<blood.FactsSig>, mut seed_gen: Vec<u64>, mut dirty: Vec<bool>, mut held: Vec<Option<SgSolved>>, mut wstate: Vec<Option<SgWidenState>>, mut join_memos: Vec<Option<TypeMemo>>, mut join_needed: Vec<bool>, mut last_join_phase: Vec<u64>, mut last_join_widen: Vec<bool>, mut trash: Vec<Option<SgSolved>>) -> bool fails { SccGap, blood.Unsupported } {
+    let Option.Some { value: sig } = last_i else { fail sg_malformed(0) }
+    if !was_dirty && !join_needed[i] && last_join_phase[i] == phase && !force_widen && !phase_widen { return false }
+    let widen = force_widen || (phase_widen && sg_sig_max_depth(sig) > sg_sig_max_depth(cur[i]))
+    if !was_dirty && !join_needed[i] && last_join_phase[i] == phase && last_join_widen[i] == widen { return false }
+    let ws_opt = std.mem.replace<Option<SgWidenState>>(mut wstate[i], Option<SgWidenState>.None)
+    let Option.Some { value: ws } = ws_opt else { fail sg_malformed(0) }
+    let prev_active = ws.active
+    let jm = std.mem.replace<Option<TypeMemo>>(mut join_memos[i], Option<TypeMemo>.None)
+    let joined = sg_join_in(cfg, member.env, cur[i], sig, phase == 2, widen, true, mut ws, mut jm)
+    let overflow = ws.esc_src_overflow
+    let active_after = ws.active
+    wstate[i] = Option.Some { value: ws }
+    let _ = std.mem.replace<Option<TypeMemo>>(mut join_memos[i], move jm)
+    if overflow { fail SccGap { member: i, gap: sg_gap(0, blood.Feature.Budget) } }
+    commit_joined(i, move joined, active_after, prev_active, widen, phase, readers_i, mut cur, mut seed_gen, mut dirty, mut held, mut join_needed, mut last_join_phase, mut last_join_widen, mut trash)
+}
+
+/// Serial Gauss-Seidel sweep: when `forward`, visits `order[blo..bhi]` forward; when
+/// `!forward`, visits `order[(n - bhi)..(n - blo)]` in reverse (via `order[n - 1 - idx]` for
+/// `idx in blo..bhi`). Solves dirty members under the live `cur`, commits each solve, then joins
+/// it into `cur`.
+priv fn sweep_serial_range(
+    blo: u64,
+    bhi: u64,
+    n: u64,
+    forward: bool,
+    order: Vec<u64>,
+    members: Vec<SccMemberInput>,
+    cfgs: Vec<blood.cfg.Cfg>,
+    preps: [SgMemberPrep],
+    readers: Vec<Vec<u64>>,
+    phase: u64,
+    phase_widen: bool,
+    force_widen: bool,
+    mut cur: Vec<blood.FactsSig>,
+    mut dirty: Vec<bool>,
+    mut known: Vec<Vec<TypeOwn>>,
+    mut bases: Vec<Option<SgMemberBase>>,
+    mut seed_gen: Vec<u64>,
+    mut held: Vec<Option<SgSolved>>,
+    mut last: Vec<Option<blood.FactsSig>>,
+    mut wstate: Vec<Option<SgWidenState>>,
+    mut join_memos: Vec<Option<TypeMemo>>,
+    mut join_needed: Vec<bool>,
+    mut last_join_phase: Vec<u64>,
+    mut last_join_widen: Vec<bool>,
+    width: u64,
+    keep_held: bool,
+    mut trash: Vec<Option<SgSolved>>,
+    mut base_trash: Vec<Option<SgMemberBase>>,
+) -> bool fails { SccGap, blood.Unsupported } {
+    let changed = false
+    for off in 0..(bhi - blo) {
+        let idx = blo + off
+        let i = if forward { order[idx] } else { order[n - 1 - idx] }
+        let was_dirty = dirty[i]
+        if dirty[i] {
+            let out = try { sg_solve_prepared_out(members[i], cfgs[i], bases[i], seed_gen.view_of(), cur, i, known[i], preps[i], known[i].len() == 0, keep_held)? } catch { blood.Unsupported { feature, site, rule } => fail SccGap { member: i, gap: blood.Unsupported { feature, site, rule } } }
+            commit_solved(i, move out, members[i].host_reach_masked, mut known, mut bases, mut last, mut held, mut dirty, mut trash, mut base_trash)
+        }
+        if sg_join_member(i, was_dirty, phase, phase_widen, force_widen, members[i], cfgs[i], readers[i], last[i], mut cur, mut seed_gen, mut dirty, mut held, mut wstate, mut join_memos, mut join_needed, mut last_join_phase, mut last_join_widen, mut trash)? { changed = true }
+        if trash.len() >= SCC_BLOCK_SIZE || (width <= 1 && trash.len() > 0) {
+            sg_drop_solved(mut trash, width)
+        }
+        if base_trash.len() >= SCC_BLOCK_SIZE || (width <= 1 && base_trash.len() > 0) {
+            sg_drop_opts<SgMemberBase>(mut base_trash, width)
+        }
+    }
+    changed
+}
+
+pub fn solve_scc_sigs(members: Vec<SccMemberInput>) -> Vec<CheckedBody> fails { SccRejected, SccGap, blood.Unsupported } {
+    solve_scc_sigs_with(members, 1)?
+}
+
+pub fn solve_scc_sigs_with(members: Vec<SccMemberInput>, width: u64) -> Vec<CheckedBody> fails { SccRejected, SccGap, blood.Unsupported } {
+    solve_scc_sigs_with_fallback(members, width, SCC_GS_FALLBACK_ROUND)?
+}
+
+priv fn solve_scc_sigs_with_fallback(members: Vec<SccMemberInput>, width: u64, fallback_round: u64) -> Vec<CheckedBody> fails { SccRejected, SccGap, blood.Unsupported } {
+    let keep_held = members.len() < SCC_BLOCK_SIZE
+    solve_scc_sigs_with_options(members, width, fallback_round, keep_held)?
+}
+
+priv fn solve_scc_sigs_with_options(members: Vec<SccMemberInput>, width: u64, fallback_round: u64, keep_held: bool) -> Vec<CheckedBody> fails { SccRejected, SccGap, blood.Unsupported } {
+    let n = members.len()
+    let cfgs: Vec<blood.cfg.Cfg> = []
+    for i: u64 in 0..n {
+        let g = try { sg_cfg(members[i])? } catch { blood.Unsupported { feature, site, rule } => fail SccGap { member: i, gap: blood.Unsupported { feature, site, rule } } }
+        cfgs.push(g)
+    }
+    let recursive = n > 1 || (n == 1 && sg_calls_group(cfgs[0], members[0]))
+    if recursive {
+        if check_scc_provider_cycle(members.view_of(), cfgs.view_of()) is .Some((member, diag)) {
+            fail SccRejected { member, diags: [diag] }
+        }
+    }
+    let cur: Vec<blood.FactsSig> = if recursive || (n == 1 && cfgs[0].closures.rows.len() > 0) { [sg_top_sig(g) for g: blood.cfg.Cfg in cfgs] } else { [] }
+    // A lone non-recursive member (nearly every call) solves once: no rounds, nothing to hold.
+    if n == 1 && !recursive {
+        let cfg = cfgs.pop() ?? fail sg_malformed(0)
+        let s = try { sg_solve(members[0], move cfg, cur, 0, [], false)? } catch { blood.Unsupported { feature, site, rule } => fail SccGap { member: 0, gap: blood.Unsupported { feature, site, rule } } }
+        let SgMember { solved, diags } = sg_close(members[0], 0, move s, Option<blood.FactsSig>.None)?
+        if diags.len() != 0 { fail SccRejected { member: 0, diags } }
+        return [solved]
+    }
+    // Each member's type table, worked out on its first round and reused by every later one.
+    let known: Vec<Vec<TypeOwn>> = [Vec.new<TypeOwn>() for _g: blood.cfg.Cfg in cfgs]
+    // A member's last solve, kept while nothing it reads moves: the final pass finishes it as is.
+    // Entries stay `None` when `keep_held` is false (default when `n >= SCC_BLOCK_SIZE`, or overridden via `solve_scc_sigs_with_options`), and the close pass
+    // re-solves each member once at the converged `cur`.
+    let held: Vec<Option<SgSolved>> = [Option<SgSolved>.None for _g: blood.cfg.Cfg in cfgs]
+    let dirty = Vec.filled(n, true)
+    let preps: Vec<SgMemberPrep> = if recursive { [sg_build_member_prep(members[i], cfgs[i], i, n) for i: u64 in 0..n] } else { [] }
+    // Each member's cached `sg_solve_domains` output, keyed by the per-member monotonic
+    // `seed_gen` of the members its slot sigs read. Cleared before the close pass below.
+    let bases: Vec<Option<SgMemberBase>> = if recursive { [Option<SgMemberBase>.None for _g: blood.cfg.Cfg in cfgs] } else { [] }
+    let seed_gen: Vec<u64> = if recursive { Vec.filled(n, 0u64) } else { [] }
+    if recursive {
+        // Small SCCs (n < SCC_PAR_MIN), sparse blocks (1..3 dirty members), and rounds at or past
+        // SCC_GS_FALLBACK_ROUND run serial Gauss-Seidel, which propagates facts along the current
+        // sweep direction (back-edges wait for the next alternating round) and removes block-snapshot
+        // lag rather than eliminating MAX_SCC_ROUNDS (256) FixedPoint failures. Larger blocks
+        // (SCC_BLOCK_SIZE along `order`) run deterministic Block Gauss-Seidel: parallel snapshot
+        // solve + parallel join per block, independent of `width`, and at most
+        // `SCC_BLOCK_PHASE_ROUNDS - 1` block rounds per phase (and only while `rounds < fallback_round`)
+        // before a full Gauss-Seidel sweep confirms growth ahead of widening. Only
+        // a member some summary it reads moved since its last solve re-solves: one whose inputs are
+        // unchanged solves to the same summary (`last`), so its join is all that is left. A round
+        // with no move leaves every member's last solve under the assumption it is published at.
+        let readers = sg_member_readers(members, cfgs)
+        let order = sg_solve_order(members, cfgs)
+        let last: Vec<Option<blood.FactsSig>> = Vec.filled(n, Option<blood.FactsSig>.None)
+        let wstate: Vec<Option<SgWidenState>> = [Option.Some { value: sg_widen_state(g) } for g in cfgs]
+        let join_memos: Vec<Option<TypeMemo>> = Vec.filled(n, Option<TypeMemo>.None)
+        let join_needed: Vec<bool> = Vec.filled(n, true)
+        let last_join_phase: Vec<u64> = Vec.filled(n, 0u64)
+        let last_join_widen: Vec<bool> = Vec.filled(n, false)
+        let warmup: u64 = if n + 2 < 6 { n + 2 } else { 6 }
+        let sum_params: u64 = 0u64
+        for g in cfgs { sum_params += g.header.param_count.to_u64() }
+        let max_exact: u64 = if warmup + sum_params < 16 { warmup + sum_params } else { 16 }
+        let rounds: u64 = 0
+        for phase: u64 in 1..3 {
+            let widen_at: u64 = if phase == 1 { warmup } else { warmup + 4 }
+            let force_at: u64 = if phase == 1 { max_exact } else { max_exact + 4 }
+            let phase_rounds: u64 = 0
+            let phase_gs_rounds: u64 = 0
+            let changed = true
+            while changed {
+                if rounds >= MAX_SCC_ROUNDS { fail blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.FixedPoint }, site: blood.Site.Whole } }
+                rounds = rounds + 1
+                phase_rounds = phase_rounds + 1
+                // Block Gauss-Seidel runs at most `SCC_BLOCK_PHASE_ROUNDS - 1` rounds per phase (and
+                // never at or past `fallback_round`), then switches to full Gauss-Seidel before
+                // widening can activate; only serial rounds count toward `widen_at`/`force_at`.
+                let use_block = n >= SCC_PAR_MIN && rounds < fallback_round && phase_rounds < SCC_BLOCK_PHASE_ROUNDS
+                if !use_block { phase_gs_rounds = phase_gs_rounds + 1 }
+                let phase_widen = !use_block && phase_gs_rounds >= widen_at
+                let force_widen = !use_block && phase_gs_rounds >= force_at
+                changed = false
+                let forward = (rounds & 1) == 1
+                let trash: Vec<Option<SgSolved>> = []
+                let base_trash: Vec<Option<SgMemberBase>> = []
+                if !use_block {
+                    if sweep_serial_range(0, n, n, forward, order, members, cfgs, preps.view_of(), readers, phase, phase_widen, force_widen, mut cur, mut dirty, mut known, mut bases, mut seed_gen, mut held, mut last, mut wstate, mut join_memos, mut join_needed, mut last_join_phase, mut last_join_widen, width, keep_held, mut trash, mut base_trash)? { changed = true }
+                } else {
+                    assert !phase_widen && !force_widen
+                    let blo: u64 = 0
+                    while blo < n {
+                        let bhi = if n - blo < SCC_BLOCK_SIZE { n } else { blo + SCC_BLOCK_SIZE }
+                        let blen = bhi - blo
+                        let dirty_block: Vec<u64> = []
+                        let solved_flag: Vec<bool> = Vec.filled(blen, false)
+                        for off in 0..blen {
+                            let idx = blo + off
+                            let i = if forward { order[idx] } else { order[n - 1 - idx] }
+                            if dirty[i] { dirty_block.push(i); solved_flag[off] = true }
+                        }
+                        let d = dirty_block.len()
+                        if d >= 1 && d < SCC_PAR_MIN {
+                            // Sparse block (1..3 dirty): Gauss-Seidel avoids pool overhead and propagates immediately.
+                            if sweep_serial_range(blo, bhi, n, forward, order, members, cfgs, preps.view_of(), readers, phase, phase_widen, force_widen, mut cur, mut dirty, mut known, mut bases, mut seed_gen, mut held, mut last, mut wstate, mut join_memos, mut join_needed, mut last_join_phase, mut last_join_widen, width, keep_held, mut trash, mut base_trash)? { changed = true }
+                            if trash.len() >= SCC_PAR_MIN { sg_drop_solved(mut trash, width) }
+                            if base_trash.len() >= SCC_PAR_MIN { sg_drop_opts<SgMemberBase>(mut base_trash, width) }
+                            blo = bhi
+                            continue
+                        }
+                        if d >= SCC_PAR_MIN {
+                            // Solve every dirty member in this block under the block-start `cur` snapshot.
+                            let slots: Vec<SgSolveSlot> = Vec.with_capacity(d)
+                            for j in 0..d {
+                                let i = dirty_block[j]
+                                slots.push(SgSolveSlot { member: i, orig_pos: j })
+                            }
+                            {
+                                let members_view = members.view_of()
+                                let cfgs_view = cfgs.view_of()
+                                let preps_view = preps.view_of()
+                                let bases_view = bases.view_of()
+                                let seed_gen_view = seed_gen.view_of()
+                                let known_view = known.view_of()
+                                if width > 1 {
+                                    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                                        let pool_w = std.tasks.Tasks.width()
+                                        let step = if width < pool_w { sg_chunk_len(width, pool_w, d) } else { 1u64 }
+                                        if pool_w > 1u64 && step == 1u64 {
+                                            // Longest-processing-time first (descending op cost, ties by
+                                            // original position) so dynamic 1-item dispatch keeps the tail
+                                            // short when `width >= Tasks.width()`; a caller capping
+                                            // `1 < width < Tasks.width()` falls back to `sg_chunk_len`,
+                                            // where sorting would pack the heaviest members into chunk 0.
+                                            slots.sort_by(|a: SgSolveSlot, b: SgSolveSlot| -> std.Ordering {
+                                                let ca = preps[a.member].op_cost
+                                                let cb = preps[b.member].op_cost
+                                                if ca > cb { std.Ordering.Less } else if ca < cb { std.Ordering.Greater } else { a.orig_pos.cmp(b.orig_pos) }
+                                            })
+                                        }
+                                        let all: [SgSolveSlot] = slots.view_of_mut()
+                                        std.tasks.par_for_chunks_mut<SgSolveSlot>(mut all, step, |_c: u64, mut part: [SgSolveSlot]| -> () {
+                                            for j in 0..part.len() { sg_run_solve_slot(mut part[j], members_view, cfgs_view, preps_view, bases_view, seed_gen_view, cur, known_view, keep_held) }
+                                        })
+                                    }
+                                } else {
+                                    for j in 0..d { sg_run_solve_slot(mut slots[j], members_view, cfgs_view, preps_view, bases_view, seed_gen_view, cur, known_view, keep_held) }
+                                }
+                            }
+                            // Inspect results in dirty_block order so gap choice is independent of width and LPT.
+                            let slot_of_pos: Vec<u64> = Vec.filled(d, 0u64)
+                            for s_idx: u64 in 0..d { slot_of_pos[slots[s_idx].orig_pos] = s_idx }
+                            for j in 0..d {
+                                let i = dirty_block[j]
+                                let out_opt = std.mem.replace<Option<Result<SgSolveOut, blood.Unsupported>>>(mut slots[slot_of_pos[j]].out, Option.None)
+                                let solved = out_opt ?? fail sg_malformed(i.to_u32())
+                                let out = match move solved {
+                                    Result.Ok(v) => v
+                                    Result.Err(gap) => fail SccGap { member: i, gap }
+                                }
+                                commit_solved(i, move out, members[i].host_reach_masked, mut known, mut bases, mut last, mut held, mut dirty, mut trash, mut base_trash)
+                            }
+                        }
+                        // Join all non-skipped members in this block in parallel (each reads only its own `cur[i]`/`last[i]`).
+                        // Runs for both `d >= SCC_PAR_MIN` and `d == 0` (e.g. `phase == 2` round 1).
+                        let jslots: Vec<SgJoinSlot> = Vec.with_capacity(blen)
+                        for off in 0..blen {
+                            let idx = blo + off
+                            let i = if forward { order[idx] } else { order[n - 1 - idx] }
+                            let was_dirty = solved_flag[off]
+                            if !was_dirty && !join_needed[i] && last_join_phase[i] == phase { continue }
+                            // Unchanged join contract (`sg_join_in` / `commit_joined`): settled, inactive, under cap, same hash as `last[i]`.
+                            if !dirty[i] && last[i] is Option.Some { value: lsig } && wstate[i] is Option.Some { value: ws_ref } && sg_join_can_skip_inactive(cur[i], lsig, ws_ref) {
+                                sg_mark_join_settled(i, phase, false, mut join_needed, mut last_join_phase, mut last_join_widen)
+                                continue
+                            }
+                            let ws_opt = std.mem.replace<Option<SgWidenState>>(mut wstate[i], Option<SgWidenState>.None)
+                            let jm = std.mem.replace<Option<TypeMemo>>(mut join_memos[i], Option<TypeMemo>.None)
+                            jslots.push(SgJoinSlot {
+                                member: i,
+                                wstate: ws_opt,
+                                memo: jm,
+                            })
+                        }
+                        let jn = jslots.len()
+                        if jn > 0 {
+                            {
+                                let members_view = members.view_of()
+                                let cfgs_view = cfgs.view_of()
+                                let last_view = last.view_of()
+                                if width > 1 && jn >= SCC_PAR_MIN {
+                                    let jall: [SgJoinSlot] = jslots.view_of_mut()
+                                    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                                        let step = sg_chunk_len(width, std.tasks.Tasks.width(), jn)
+                                        std.tasks.par_for_chunks_mut<SgJoinSlot>(mut jall, step, |_c: u64, mut part: [SgJoinSlot]| -> () {
+                                            for j in 0..part.len() { sg_run_join_slot(mut part[j], members_view, cfgs_view, cur, last_view, phase) }
+                                        })
+                                    }
+                                } else {
+                                    for j in 0..jn { sg_run_join_slot(mut jslots[j], members_view, cfgs_view, cur, last_view, phase) }
+                                }
+                            }
+                            for j in 0..jn {
+                                let i = jslots[j].member
+                                if jslots[j].malformed { fail sg_malformed(0) }
+                                let ws_back = std.mem.replace<Option<SgWidenState>>(mut jslots[j].wstate, Option<SgWidenState>.None)
+                                let jm_back = std.mem.replace<Option<TypeMemo>>(mut jslots[j].memo, Option<TypeMemo>.None)
+                                let Option.Some { value: ws } = ws_back else { fail sg_malformed(0) }
+                                let ws_overflow = ws.esc_src_overflow
+                                let ws_active = ws.active
+                                wstate[i] = Option.Some { value: ws }
+                                join_memos[i] = jm_back
+                                if ws_overflow { fail SccGap { member: i, gap: sg_gap(0, blood.Feature.Budget) } }
+                                let joined = std.mem.replace<Option<blood.FactsSig>>(mut jslots[j].out, Option.None) ?? fail sg_malformed(0)
+                                if commit_joined(i, move joined, ws_active, jslots[j].prev_active, false, phase, readers[i], mut cur, mut seed_gen, mut dirty, mut held, mut join_needed, mut last_join_phase, mut last_join_widen, mut trash) { changed = true }
+                            }
+                        }
+                        if trash.len() >= SCC_PAR_MIN { sg_drop_solved(mut trash, width) }
+                        if base_trash.len() >= SCC_PAR_MIN { sg_drop_opts<SgMemberBase>(mut base_trash, width) }
+                        blo = bhi
+                    }
+                }
+                if trash.len() > 0 { sg_drop_solved(mut trash, width) }
+                if base_trash.len() > 0 { sg_drop_opts<SgMemberBase>(mut base_trash, width) }
+            }
+        }
+    }
+    // Release cached bases before close_slots so they do not overlap `CheckedBody`s in peak RSS.
+    sg_drop_opts<SgMemberBase>(mut bases, width)
+    // Last member first, so each kept solve moves out of `held` by `pop`, never copied.
+    let close_slots: Vec<SgCloseSlot> = Vec.with_capacity(n)
+    let k = n
+    while k > 0 {
+        k = k - 1
+        let kept: Option<SgSolved> = held.pop() ?? Option<SgSolved>.None
+        let cfg_k = cfgs.pop() ?? fail sg_malformed(0)
+        let publish: Option<blood.FactsSig> = if recursive { Option.Some { value: cur[k].clone() } } else { Option<blood.FactsSig>.None }
+        let dirty_k = dirty[k]
+        close_slots.push(SgCloseSlot {
+            member: k,
+            job: Option.Some { value: SgCloseJob { cfg: cfg_k, kept, dirty: dirty_k, publish } },
+        })
+    }
+    let close_members = members.view_of()
+    let close_preps = preps.view_of()
+    let close_known = known.view_of()
+    if width > 1 && n >= SCC_PAR_MIN {
+        let close_all: [SgCloseSlot] = close_slots.view_of_mut()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let step = sg_chunk_len(width, std.tasks.Tasks.width(), n)
+            std.tasks.par_for_chunks_mut<SgCloseSlot>(mut close_all, step, |_c: u64, mut part: [SgCloseSlot]| -> () {
+                for j in 0..part.len() { sg_run_close_slot(mut part[j], close_members, close_preps, cur, close_known, recursive) }
+            })
+        }
+    } else {
+        for j in 0..n {
+            sg_run_close_slot(mut close_slots[j], close_members, close_preps, cur, close_known, recursive)
+        }
+    }
+    let solved_rev: Vec<CheckedBody> = []
+    let diags_rev: Vec<Vec<blood.Diag>> = []
+    for j in 0..n {
+        let out_opt = std.mem.replace<Option<Result<SgMember, SccGap>>>(mut close_slots[j].out, Option.None)
+        let out = out_opt ?? fail sg_malformed(j.to_u32())
+        match move out {
+            Result.Ok(member) => {
+                let SgMember { solved, diags } = member
+                solved_rev.push(solved)
+                diags_rev.push(diags)
+            }
+            Result.Err(gap) => fail gap
+        }
+    }
+    let out: Vec<CheckedBody> = Vec.with_capacity(n)
+    while solved_rev.len() > 0 { out.push(solved_rev.pop() ?? break) }
+    // The first rejected member in input order is the one named.
+    let member: u64 = 0
+    while diags_rev.len() > 0 {
+        let diags = diags_rev.pop() ?? break
+        if diags.len() != 0 { fail SccRejected { member, diags } }
+        member = member + 1
+    }
+    out
+}

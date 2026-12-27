@@ -1,0 +1,256 @@
+namespace grpc;
+
+priv fn test_response_head_fields() -> Vec<http.H2Field> {
+    [
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+    ]
+}
+
+priv fn test_ok_head() -> ResponseHead fails { Status } {
+    parse_response_headers(test_response_head_fields())?
+}
+
+test "client call state delivers queued prefix messages before a late streaming error" {
+    let limits = EnvelopeLimits.default()
+    let c = CallState.new(1u32, std.u64.MAX, .Identity, limits, 8, 1_000_000)
+    let head = test_ok_head()?
+    c.apply_initial_headers(move head)?
+    let a = frame_message(b"one", .Identity, limits)?
+    let b = frame_message(b"two", .Identity, limits)?
+    let chunk: Vec<u8> = []
+    chunk.push_bytes(a.view_of())
+    chunk.push_bytes(b.view_of())
+    c.feed_data(chunk.view_of())?
+    assert c.headers() is .Some(_)
+    let trailers = parse_trailers([
+        http.H2Field.new("grpc-status", "7"),
+        http.H2Field.new("grpc-message", "late failure after prefix"),
+        http.H2Field.new("x-last-seq", "2"),
+    ])?
+    c.apply_trailers(trailers)
+    let msg1: Vec<u8> = match c.take_message() { .Some(m) => m, .None => [] }
+    let msg2: Vec<u8> = match c.take_message() { .Some(m) => m, .None => [] }
+    assert std.bytes.eq(msg1.view_of(), b"one") && std.bytes.eq(msg2.view_of(), b"two")
+    assert c.take_message() is .None
+    let st: Status = match c.terminal_status() { .Some(s) => s, .None => Status.ok() }
+    assert st.code is .PermissionDenied && st.message == "late failure after prefix"
+    assert (c.trailers().get("x-last-seq") ?? "") == "2"
+}
+
+test "client call state bounds queued messages and fails ResourceExhausted" {
+    let limits = EnvelopeLimits.default()
+    let c = CallState.new(1u32, std.u64.MAX, .Identity, limits, 1, 1_000_000)
+    let head = test_ok_head()?
+    c.apply_initial_headers(move head)?
+    let a = frame_message(b"one", .Identity, limits)?
+    let b = frame_message(b"two", .Identity, limits)?
+    let chunk: Vec<u8> = []
+    chunk.push_bytes(a.view_of())
+    chunk.push_bytes(b.view_of())
+    let err: Option<Status> = try {
+        c.feed_data(chunk.view_of())?
+        .None
+    } catch { e => .Some(e) }
+    let .Some(st) = err else { fail Status.internal("expected queue failure") }
+    assert st.code is .ResourceExhausted
+    assert c.take_message() is .None
+    let term: Status = match c.terminal_status() { .Some(s) => s, .None => Status.ok() }
+    assert term.code is .ResourceExhausted
+}
+
+test "client call state handles trailers-only and missing status fallback" {
+    let only = parse_trailers_only([
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+        http.H2Field.new("grpc-status", "5"),
+        http.H2Field.new("grpc-message", "unknown run: missing-run"),
+    ])?
+    let limits = EnvelopeLimits.default()
+    let c = CallState.new(3u32, std.u64.MAX, .Identity, limits, 8, 1_000_000)
+    c.apply_trailers_only(only)
+    assert c.headers() is .None
+    let st: Status = match c.terminal_status() { .Some(s) => s, .None => Status.ok() }
+    assert st.code is .NotFound && st.message == "unknown run: missing-run"
+
+    let c2 = CallState.new(5u32, std.u64.MAX, .Identity, limits, 8, 1_000_000)
+    let head = test_ok_head()?
+    c2.apply_initial_headers(move head)?
+    c2.apply_end_without_trailers()
+    let fallback: Status = match c2.terminal_status() { .Some(s) => s, .None => Status.ok() }
+    assert fallback.code is .Unknown
+}
+
+test "client call state encodes requests and decodes split response frames incrementally" {
+    let limits = EnvelopeLimits.default()
+    let c = CallState.new(7u32, std.u64.MAX, .Identity, limits, 8, 1_000_000)
+    let framed = c.encode_request(b"hello")?
+    assert framed.len() == 10 && framed[0] == 0u8 && framed[4] == 5u8
+    assert std.bytes.eq(framed.view_of()[5..10], b"hello")
+    let head = test_ok_head()?
+    c.apply_initial_headers(move head)?
+    let a = frame_message(b"split", .Identity, limits)?
+    let b = frame_message(b"frames", .Identity, limits)?
+    let both: Vec<u8> = []
+    both.push_bytes(a.view_of())
+    both.push_bytes(b.view_of())
+    // Feed one byte at a time across both 5-byte prefixes and payloads.
+    for i in 0..both.len() {
+        let one = both[i]
+        c.feed_data([one])?
+    }
+    let msg1: Vec<u8> = match c.take_message() { .Some(m) => m, .None => [] }
+    let msg2: Vec<u8> = match c.take_message() { .Some(m) => m, .None => [] }
+    assert std.bytes.eq(msg1.view_of(), b"split") && std.bytes.eq(msg2.view_of(), b"frames")
+}
+test "client call state decodes gzip responses and tracks wire reset need" {
+    let limits = EnvelopeLimits.default()
+    let c = CallState.new(9u32, std.u64.MAX, .Identity, limits, 4, 1_000_000)
+    c.mark_half_closed()
+    let head = parse_response_headers([
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+        http.H2Field.new("grpc-encoding", "gzip"),
+    ])?
+    c.apply_initial_headers(move head)?
+    let framed = frame_message(b"compressed response", .Gzip, limits)?
+    c.feed_data(framed.view_of())?
+    let msg: Vec<u8> = match c.take_message() { .Some(m) => m, .None => [] }
+    assert std.bytes.eq(msg.view_of(), b"compressed response")
+    c.apply_trailers(parse_trailers([http.H2Field.new("grpc-status", "0")])?)
+    let st: Status = match c.terminal_status() { .Some(s) => s, .None => Status.ok() }
+    assert st.code is .Ok
+    assert !c.needs_wire_reset()
+
+    let early = CallState.new(11u32, std.u64.MAX, .Identity, limits, 4, 1_000_000)
+    early.apply_trailers_only(parse_trailers_only([
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+        http.H2Field.new("grpc-status", "0"),
+    ])?)
+    assert early.needs_wire_reset()
+    early.cancel()
+    let still_ok: Status = match early.terminal_status() { .Some(s) => s, .None => Status.ok() }
+    assert still_ok.code is .Ok
+    assert early.needs_wire_reset()
+}
+
+test "client call state rejects truncated and oversized response envelopes" {
+    let limits = EnvelopeLimits { max_recv_message_bytes: 16, max_send_message_bytes: 16 }
+    let truncated = CallState.new(13u32, std.u64.MAX, .Identity, limits, 4, 1_000_000)
+    truncated.apply_initial_headers(parse_response_headers([
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+    ])?)?
+    truncated.feed_data([0u8, 0u8, 0u8, 0u8, 5u8, 'a', 'b'])?
+    truncated.apply_trailers(parse_trailers([http.H2Field.new("grpc-status", "0")])?)
+    let t_status: Status = match truncated.terminal_status() { .Some(s) => s, .None => Status.ok() }
+    assert t_status.code is .Internal && t_status.message == "truncated gRPC message"
+
+    let oversized = CallState.new(15u32, std.u64.MAX, .Identity, limits, 4, 1_000_000)
+    oversized.apply_initial_headers(parse_response_headers([
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+    ])?)?
+    let err: Option<Status> = try {
+        oversized.feed_data([0u8, 0u8, 0u8, 0u8, 17u8])?
+        .None
+    } catch { e => .Some(e) }
+    let .Some(st) = err else { fail Status.internal("expected oversized response failure") }
+    assert st.code is .ResourceExhausted
+    assert oversized.take_message() is .None
+}
+
+test "client call state bounds gzip inflation to remaining queue bytes and allows straddling partial frame when drained" {
+    let limits = EnvelopeLimits { max_recv_message_bytes: 65_536, max_send_message_bytes: 65_536 }
+    let zeros: Vec<u8> = Vec.filled<u8>(8_192, 0u8)
+    let gz_8k = frame_message(zeros.view_of(), .Gzip, limits)?
+    let cg = CallState.new(21u32, std.u64.MAX, .Identity, limits, 4, 64)
+    cg.apply_initial_headers(parse_response_headers([
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+        http.H2Field.new("grpc-encoding", "gzip"),
+    ])?)?
+    let err: Option<Status> = try {
+        cg.feed_data(gz_8k.view_of())?
+        .None
+    } catch { e => .Some(e) }
+    let .Some(st) = err else { assert false; return }
+    assert st.code is .ResourceExhausted && st.message == "per-call receive queue limit exceeded"
+    assert cg.take_message() is .None
+
+    // With max_messages = 1, a partial second frame straddling a DATA boundary succeeds if frame 1 is drained first.
+    let cs = CallState.new(23u32, std.u64.MAX, .Identity, limits, 1, 16)
+    cs.apply_initial_headers(parse_response_headers([
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+    ])?)?
+    let f1 = frame_message(b"hello", .Identity, limits)?
+    let f2 = frame_message(b"world!", .Identity, limits)?
+    let part1: Vec<u8> = []
+    part1.push_bytes(f1.view_of())
+    part1.push_bytes(f2.view_of()[0..7])
+    cs.feed_data(part1.view_of())?
+    let m1 = cs.take_message()
+    assert m1 is .Some(_)
+    match m1 { .Some(v) => assert std.bytes.eq(v.view_of(), b"hello"), .None => assert false }
+    cs.feed_data(f2.view_of()[7..f2.len()])?
+    let m2 = cs.take_message()
+    match m2 { .Some(v) => assert std.bytes.eq(v.view_of(), b"world!"), .None => assert false }
+
+    // Same setup WITHOUT draining frame 1 rejects when frame 2's tail completes.
+    let cs2 = CallState.new(25u32, std.u64.MAX, .Identity, limits, 1, 16)
+    cs2.apply_initial_headers(parse_response_headers([
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+    ])?)?
+    cs2.feed_data(part1.view_of())?
+    let err2: Option<Status> = try {
+        cs2.feed_data(f2.view_of()[7..f2.len()])?
+        .None
+    } catch { e => .Some(e) }
+    let .Some(st2) = err2 else { assert false; return }
+    assert st2.code is .ResourceExhausted && cs2.take_message() is .None
+}
+
+test "channel_authority_of omits zero and default ports to match H2Socket" {
+    assert channel_authority_of(http.Url { scheme: .Http, host: "example.com", port: 0u16, target: "/" }) == "example.com"
+    assert channel_authority_of(http.Url { scheme: .Http, host: "example.com", port: 80u16, target: "/" }) == "example.com"
+    assert channel_authority_of(http.Url { scheme: .Http, host: "example.com", port: 8080u16, target: "/" }) == "example.com:8080"
+    assert channel_authority_of(http.Url { scheme: .Https, host: "example.com", port: 0u16, target: "/" }) == "example.com"
+    assert channel_authority_of(http.Url { scheme: .Https, host: "example.com", port: 443u16, target: "/" }) == "example.com"
+    assert channel_authority_of(http.Url { scheme: .Https, host: "example.com", port: 8443u16, target: "/" }) == "example.com:8443"
+    assert channel_authority_of(http.Url { scheme: .Https, host: "[::1]", port: 0u16, target: "/" }) == "[::1]"
+    assert channel_authority_of(http.Url { scheme: .Http, host: "[::1]", port: 50051u16, target: "/" }) == "[::1]:50051"
+}
+
+priv layer WrongNonceLen(len: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let got: u64 = if n == 8u64 { len } else { n }
+        Vec.filled<u8>(got, 0x11u8)
+    }
+}
+
+priv layer RefuseLookup: http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } {
+        fail http.FetchError.Timeout {}
+    }
+}
+
+test "Channel.open rejects wrong-length nonce before host lookup" {
+    let bad_lens: [u64; 3] = [0u64, 7u64, 9u64]
+    for i in 0..3 {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, WrongNonceLen(bad_lens[i]), RefuseLookup } {
+            let res: Result<Channel, Status> = try {
+                let cfg: ChannelConfig = ChannelConfig.cleartext("127.0.0.1", 8080)?.with_private_ips()
+                .Ok(Channel.open(move cfg)?)
+            } catch { err => .Err(err) }
+            match res {
+                .Err(status) => {
+                    assert status.code is .Unavailable && status.message == "random source unavailable"
+                },
+                .Ok(ch) => { Channel.close(move ch); assert false },
+            }
+        }
+    }
+}

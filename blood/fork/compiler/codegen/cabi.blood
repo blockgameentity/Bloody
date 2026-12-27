@@ -1,0 +1,899 @@
+/// Backend-neutral C aggregate classifiers (SysV AMD64 ABI §3.2.3, Win64 and WebAssembly32 basic C ABI).
+///
+/// Classifies a SysV64 C struct, union, or enum into one or two eightbytes (`NO_CLASS`, `SSE`,
+/// `INTEGER`, `SSEUP`) with typed [[SysvLeaf]] metadata, unwraps single-element Wasm32 records
+/// into typed [[WasmLeaf]] values, and classifies a Win64 record into [[Win64Agg]], with zero
+/// backend IR spelling. Both the native x86-64 backend (`compiler/asm/native/ffi.blood`) and the LLVM
+/// aggregate wrapper (`compiler/llvm/ffi/caggregate.blood`) read [[sysv_classify]]; the LLVM
+/// aggregate wrapper also reads [[wasm32_record_leaf]] and [[win64_record]].
+namespace compiler;
+
+/// One typed leaf recorded while classifying a SysV64 eightbyte, with no backend IR spelling.
+@derive(Eq, Copy)
+pub enum SysvLeaf {
+    Empty,
+    Scalar { scalar: BirScalar },
+    Bool,
+    Simd { lane: BirScalar, width: u32 },
+}
+
+/// One SysV64 eightbyte of a record: its class (0 `NO_CLASS`, 1 `SSE`, 2 `INTEGER`, 3 `SSEUP`),
+/// the byte after the last one any leaf covers, how many leaves it holds (saturating at
+/// `std.u64.MAX` for exponential union DAGs), the typed leaf that ends up alone in it
+/// (`SysvLeaf.Empty` when none or more than one), and the Clang-lowered scalar/wide
+/// markers (from each union's winning `CGRecordLowering::lowerUnion` member only, matching
+/// `X86_64ABIInfo::GetSSETypeAtOffset`): `has_wide` when a representative leaf is wider than
+/// `f32`/`f16` (or non-SSE), `f32_mask` (bit 0 at `+0`, bit 1 at `+4`), and `f16_mask`
+/// (bits 0, 1, 2 at `+0`, `+2`, `+4`).
+@derive(Eq, Copy)
+pub struct Eb { cls: u64, top: u64, leaves: u64, one: SysvLeaf, has_wide: bool = false, f32_mask: u8 = 0, f16_mask: u8 = 0 }
+
+/// A record's backend-neutral SysV64 classification. `pass` is `ZeroSized`, `ByVal`, or
+/// `Eightbytes`; `regs` is the byte span its registers carry starting at byte `skip` (8 when a
+/// record's low eightbyte is `NO_CLASS` and only its high one crosses). `gprs` and `sses` count
+/// the integer and vector registers a register-passed record takes, and `sse_mask` retains their
+/// order (bit zero is the first occupied eightbyte). `sseup` marks a 16-byte `SSE` + `SSEUP`
+/// vector pair; `lone` holds the sole leaf when one leaf fills the entire record.
+@derive(Copy)
+pub struct SysvAgg {
+    pass: CPass,
+    size: u64,
+    align: u64,
+    regs: u64,
+    lo: Eb,
+    hi: Eb,
+    skip: u64 = 0,
+    gprs: u64 = 0,
+    sses: u64 = 0,
+    sse_mask: u64 = 0,
+    sseup: bool = false,
+    lone: SysvLeaf = SysvLeaf.Empty,
+}
+
+priv fn sysv_empty_eb() -> Eb {
+    Eb { cls: 0, top: 0, leaves: 0, one: SysvLeaf.Empty }
+}
+
+priv fn sysv_empty_ebs() -> [Eb; 2] {
+    [sysv_empty_eb(), sysv_empty_eb()]
+}
+
+priv fn sysv_plain_agg(pass: CPass, l: TypeLayout) -> SysvAgg {
+    let empty = sysv_empty_eb()
+    SysvAgg { pass, size: l.size, align: l.align, regs: 0, lo: empty, hi: empty }
+}
+
+/// SysV64: one or two eightbytes, each `SSE` or `INTEGER`, with `lone` set when a single leaf
+/// fills all of the record's bytes. Anything larger than 16 bytes or containing an unaligned or
+/// unclassifiable leaf passes `CPass.ByVal`. An eightbyte that is `NO_CLASS` (only padding or
+/// empty fields) carries no register: a record whose eightbytes are all `NO_CLASS` is `ZeroSized`,
+/// and one whose low eightbyte alone is crosses as its high eightbyte's one register (`skip == 8`).
+pub fn sysv_classify(m: BirModule, mut memo: AbiMemo, def: u32, l: TypeLayout) -> SysvAgg {
+    let size = l.size
+    if size == 0 { return sysv_plain_agg(CPass.ZeroSized, l) }
+    if size > 16 { return sysv_plain_agg(.ByVal, l) }
+    let ebs = sysv_empty_ebs()
+    if !sysv_record(m, mut memo, def, 0, mut ebs) { return sysv_plain_agg(.ByVal, l) }
+    let lo: u64 = ebs[0].cls
+    let eb_hi: Eb = if size > 8 { ebs[1] } else { sysv_empty_eb() }
+    let hi: u64 = eb_hi.cls
+    if lo == 0 && hi == 0 { return sysv_plain_agg(CPass.ZeroSized, l) }
+    if lo == 0 {
+        if hi == 3 { hi = 1; eb_hi.cls = 1 }
+        return SysvAgg {
+            pass: CPass.Eightbytes,
+            size,
+            align: l.align,
+            regs: 8,
+            lo: ebs[0],
+            hi: eb_hi,
+            skip: 8,
+            gprs: if hi == 2 { 1 } else { 0 },
+            sses: eb_regs(hi, 1),
+            sse_mask: eb_regs(hi, 1),
+        }
+    }
+    // SysV AMD64 post-merge: SSEUP (3) not preceded by SSE (1) degrades to SSE (e.g. union { f32x4; i32; }).
+    if hi == 3 && lo != 1 { hi = 1; eb_hi.cls = 1 }
+    let sseup: bool = lo == 1 && hi == 3
+    let n: u64 = if hi != 0 { 2 } else { 1 }
+    let lone: SysvLeaf = sysv_classify_lone(m, mut memo, def, size, ebs)
+    let is_lone_simd: bool = match lone {
+        SysvLeaf.Simd { width, .. } => width > 0u32
+        _ => false
+    }
+    let (gprs, sses): (u64, u64) = if sseup || is_lone_simd { (0, 1) } else { (eb_regs(lo, 2) + eb_regs(hi, 2), eb_regs(lo, 1) + eb_regs(hi, 1)) }
+    SysvAgg {
+        pass: CPass.Eightbytes,
+        size,
+        align: l.align,
+        regs: 8 * n,
+        lo: ebs[0],
+        hi: eb_hi,
+        gprs,
+        sses,
+        sse_mask: eb_regs(lo, 1) + 2 * eb_regs(hi, 1),
+        sseup,
+        lone,
+    }
+}
+
+/// 1 when an eightbyte of class `cls` takes a register of class `want` (1 `SSE`, 2 `INTEGER`).
+/// `SSEUP` (3) shares the preceding `SSE` register, so it takes none of its own.
+priv fn eb_regs(cls: u64, want: u64) -> u64 { if cls == want { 1 } else { 0 } }
+
+/// Maximum nesting depth walked by `sysv_member_align_in`, `wasm32_record_leaf_in`, and
+/// `wasm32_ty_leaf_in`.
+priv const SYSV_ALIGN_MAX_DEPTH: u32 = 32u32
+
+/// Maximum nesting depth walked by `sysv_record_walk`, `sysv_field_walk`, and `sysv_enum_walk`.
+priv const SYSV_MAX_DEPTH: u32 = 64u32
+
+/// Kind tags distinguishing struct `def`, enum `def`, and `BirModule.types` indices in walk sets.
+priv const SYSV_KEY_STRUCT: u64 = 0u64
+priv const SYSV_KEY_ENUM: u64 = 1u64
+priv const SYSV_KEY_TYPE: u64 = 2u64
+
+/// Bitmask flags recording which eightbytes received at least one leaf during a cached subtree walk.
+priv const SYSV_TOUCH_LO: u8 = 1u8
+priv const SYSV_TOUCH_HI: u8 = 2u8
+
+/// Exact key for one SysV64 classification walk state: `(kind, id, in_ir, at)`.
+@derive(Copy, Eq, std.Hash)
+priv struct SysvVisitKey {
+    priv tag_id: u64
+    priv at: u64
+}
+
+/// Cached summary of one completed SysV64 subtree walk: subtree height, touched-eightbyte bitmask,
+/// and saturating per-eightbyte leaf-count deltas `(d0, d1)`.
+@derive(Copy)
+priv struct SysvVisitVal {
+    priv height: u32
+    priv touched: u8
+    priv d0: u64
+    priv d1: u64
+}
+
+/// Per-walk memoization and active-cycle guard shared across one SysV64 classification walk.
+/// `align` maps `(ty << 6) | remaining_height` to natural member alignment for `depth <= 32`.
+/// `visited` maps completed subtree keys to [[SysvVisitVal]] so replay preserves saturating leaf
+/// counts and `SYSV_MAX_DEPTH` bounds while remaining idempotent on monotonic eightbyte state.
+priv struct SysvWalkState {
+    priv align: Map<u64, u64> = Map.new<u64, u64>()
+    priv visited: Map<SysvVisitKey, SysvVisitVal> = Map.new<SysvVisitKey, SysvVisitVal>()
+    priv active: Set<u64> = Set.new<u64>()
+    priv deepest: u32 = 0u32
+}
+
+/// Memoized `leaves_of`-equivalent summary for one node: `count` capped at `2` (`0`, `1`, or
+/// multiple), relative offset and base metadata of the sole leaf when `count == 1`, whether the
+/// subtree stays HFA/HVA-homogeneous (matching `leaves_union`'s `mixed` rule), and relative height.
+@derive(Copy)
+priv struct SysvLoneVal {
+    priv count: u8 = 0u8
+    priv at: u64 = 0u64
+    priv size: u64 = 0u64
+    priv lane: BirScalar = BirScalar.U8
+    priv width: u32 = 0u32
+    priv hfa: bool = true
+    priv height: u32 = 0u32
+}
+
+/// Per-walk memoization and active-cycle guard shared across one `sysv_classify_lone` walk.
+priv struct SysvLoneState {
+    priv memo: Map<u64, SysvLoneVal> = Map.new<u64, SysvLoneVal>()
+    priv active: Set<u64> = Set.new<u64>()
+}
+
+@inline
+priv fn sysv_align_key(ty: u32, depth: u32) -> u64 {
+    (ty.to_u64() << 6u64) | (SYSV_ALIGN_MAX_DEPTH - depth).to_u64()
+}
+
+@inline
+priv fn sysv_node_key(kind: u64, id: u32) -> u64 {
+    (kind << 32u64) | id.to_u64()
+}
+
+@inline
+priv fn sysv_visit_key(kind: u64, id: u32, in_ir: bool, at: u64) -> SysvVisitKey {
+    let ir_bit: u64 = if in_ir { 1u64 << 32u64 } else { 0u64 }
+    SysvVisitKey { tag_id: (kind << 33u64) | ir_bit | id.to_u64(), at }
+}
+
+/// Checks whether `key` already completed in this walk. Returns `.Some(false)` when replaying its
+/// recorded subtree height from `depth` would exceed `SYSV_MAX_DEPTH`, or `.Some(true)` after
+/// replaying its saturating leaf-count deltas and updating `st.deepest`.
+priv fn sysv_visit_hit(key: SysvVisitKey, depth: u32, mut ebs: [Eb; 2], mut st: SysvWalkState) -> Option<bool> {
+    let val = st.visited.get_cloned(key) ?? return Option<bool>.None
+    if depth + val.height > SYSV_MAX_DEPTH { return Option.Some(false) }
+    if depth + val.height > st.deepest { st.deepest = depth + val.height }
+    if (val.touched & SYSV_TOUCH_LO) != 0 {
+        ebs[0].leaves = ebs[0].leaves.saturating_add(val.d0)
+        if ebs[0].leaves > 1u64 { ebs[0].one = SysvLeaf.Empty }
+    }
+    if (val.touched & SYSV_TOUCH_HI) != 0 {
+        ebs[1].leaves = ebs[1].leaves.saturating_add(val.d1)
+        if ebs[1].leaves > 1u64 { ebs[1].one = SysvLeaf.Empty }
+    }
+    Option.Some(true)
+}
+
+priv fn sysv_visit_finish(key: SysvVisitKey, depth: u32, prev_deepest: u32, lo0: u64, hi0: u64, ebs: [Eb; 2], mut st: SysvWalkState) {
+    let lo1 = ebs[0].leaves
+    let hi1 = ebs[1].leaves
+    let d0: u64 = if lo1 > lo0 { lo1 - lo0 } else { 0u64 }
+    let d1: u64 = if hi1 > hi0 { hi1 - hi0 } else { 0u64 }
+    let lo_bit: u8 = if d0 > 0u64 { SYSV_TOUCH_LO } else { 0u8 }
+    let hi_bit: u8 = if d1 > 0u64 { SYSV_TOUCH_HI } else { 0u8 }
+    let touched: u8 = lo_bit | hi_bit
+    let height: u32 = if st.deepest > depth { st.deepest - depth } else { 0u32 }
+    if prev_deepest > st.deepest { st.deepest = prev_deepest }
+    st.visited.insert(key, SysvVisitVal { height, touched, d0, d1 })
+}
+
+/// Returns the sole leaf filling all `size` bytes of struct `def` starting at offset 0 (matching
+/// `leaves_of` while staying memoized and depth-bounded on zero-sized and union DAGs), or
+/// `SysvLeaf.Empty` when the record is an enum, holds multiple leaves, has padding, carries a
+/// non-8/16-byte vector, contains a tagged or niche enum, or is a union whose `leaves_union`
+/// summary turns mixed.
+priv fn sysv_classify_lone(m: BirModule, mut memo: AbiMemo, def: u32, size: u64, ebs: [Eb; 2]) -> SysvLeaf {
+    if ebs[0].leaves != 1 { return .Empty }
+    let .Some(idx) = memo_struct_row(memo, def) else { return SysvLeaf.Empty }
+    let one = ebs[0].one
+    let leaf_size: u64 = match one {
+        SysvLeaf.Empty => return SysvLeaf.Empty
+        SysvLeaf.Bool => 1u64
+        SysvLeaf.Scalar { scalar } => scalar_layout(scalar).size
+        SysvLeaf.Simd { lane, width } => {
+            let bytes = scalar_layout(lane).size * width.to_u64()
+            if width > 0u32 && bytes != 8u64 && bytes != 16u64 { return SysvLeaf.Empty }
+            bytes
+        }
+    }
+    if leaf_size != size { return SysvLeaf.Empty }
+    if leaf_size <= 8u64 {
+        if ebs[0].top != leaf_size || ebs[1].leaves != 0 { return .Empty }
+    } else {
+        let lo_ok = ebs[0].top == leaf_size || (one is SysvLeaf.Simd { .. } && ebs[0].top == 8u64)
+        if !lo_ok || ebs[1].leaves != 1 || ebs[1].top != leaf_size { return .Empty }
+    }
+    let is_union = m.structs[idx.to_u64()].repr is BirRepr.Union
+    let fields = m.structs[idx.to_u64()].fields
+    if fields.len() == 1u64 {
+        let fty = fields[0].ty.to_u64()
+        if fty < m.types.len() {
+            match m.types[fty] {
+                BirTypeNode.Scalar { scalar } => {
+                    if !is_union || is_float(scalar) { return one }
+                    return SysvLeaf.Empty
+                }
+                BirTypeNode.Bool => {
+                    if !is_union { return one }
+                    return SysvLeaf.Empty
+                }
+                BirTypeNode.Simd { lane, width } => {
+                    let bytes = scalar_layout(lane).size * width.to_u64()
+                    if !is_union || bytes == 8u64 || bytes == 16u64 { return one }
+                    return SysvLeaf.Empty
+                }
+                _ => ()
+            }
+        }
+    }
+    let st = SysvLoneState {}
+    let .Some(root) = sysv_lone_record(m, mut memo, def, 0u32, mut st) else { return SysvLeaf.Empty }
+    if root.count != 1u8 || root.at != 0u64 || root.size != size { return SysvLeaf.Empty }
+    if root.width > 0u32 && root.size != 8u64 && root.size != 16u64 { return SysvLeaf.Empty }
+    if one is SysvLeaf.Bool { SysvLeaf.Bool }
+    else if root.width == 0u32 { SysvLeaf.Scalar { scalar: root.lane } }
+    else { SysvLeaf.Simd { lane: root.lane, width: root.width } }
+}
+
+priv fn sysv_lone_merge(mut acc: SysvLoneVal, sub: SysvLoneVal, off: u64) {
+    if acc.count >= 2u8 { return }
+    if sub.count == 0u8 {
+        if !sub.hfa { acc.hfa = false }
+        return
+    }
+    if acc.count == 0u8 && sub.count == 1u8 {
+        acc.count = 1u8
+        acc.at = off + sub.at
+        acc.size = sub.size
+        acc.lane = sub.lane
+        acc.width = sub.width
+        acc.hfa = acc.hfa && sub.hfa
+    } else {
+        acc.count = 2u8
+        acc.hfa = false
+    }
+}
+
+priv fn sysv_lone_record(m: BirModule, mut memo: AbiMemo, def: u32, depth: u32, mut st: SysvLoneState) -> Option<SysvLoneVal> {
+    if depth > SYSV_MAX_DEPTH { return Option<SysvLoneVal>.None }
+    let key = sysv_node_key(SYSV_KEY_STRUCT, def)
+    if st.memo.get_cloned(key) is .Some(cached) {
+        if depth + cached.height > SYSV_MAX_DEPTH { return Option<SysvLoneVal>.None }
+        return Option.Some(cached)
+    }
+    if st.active.contains(key) { return Option<SysvLoneVal>.None }
+    let _ = st.active.insert(key)
+    let res = sysv_lone_record_body(m, mut memo, def, depth, mut st)
+    let _ = st.active.remove(key)
+    let .Some(val) = res else { return Option<SysvLoneVal>.None }
+    st.memo.insert(key, val)
+    Option.Some(val)
+}
+
+priv fn sysv_lone_record_body(m: BirModule, mut memo: AbiMemo, def: u32, depth: u32, mut st: SysvLoneState) -> Option<SysvLoneVal> {
+    let .Some(index) = memo_struct_row(memo, def) else { return Option.Some(SysvLoneVal { hfa: false }) }
+    let .Some(plan) = struct_plan(m, mut memo, def) else { return Option.Some(SysvLoneVal { hfa: false }) }
+    let fields = m.structs[index.to_u64()].fields
+    if m.structs[index.to_u64()].repr is BirRepr.Union {
+        return sysv_lone_union(m, mut memo, fields, depth, mut st)
+    }
+    let acc = SysvLoneVal {}
+    let max_h: u32 = 0u32
+    for i in 0..fields.len() {
+        let sub = sysv_lone_field(m, mut memo, fields[i].ty, depth, mut st) ?? return Option<SysvLoneVal>.None
+        if sub.height > max_h { max_h = sub.height }
+        sysv_lone_merge(mut acc, sub, plan.offsets[i])
+    }
+    acc.height = max_h
+    Option.Some(acc)
+}
+
+priv fn sysv_lone_union(m: BirModule, mut memo: AbiMemo, fields: Vec<BirField>, depth: u32, mut st: SysvLoneState) -> Option<SysvLoneVal> {
+    let u = SysvLoneVal {}
+    let mixed = false
+    let max_h: u32 = 0u32
+    for i in 0..fields.len() {
+        let one = sysv_lone_field(m, mut memo, fields[i].ty, depth, mut st) ?? return Option<SysvLoneVal>.None
+        if one.height > max_h { max_h = one.height }
+        if !one.hfa { mixed = true }
+        if one.count == 0u8 { continue }
+        if one.count == 1u8 {
+            match type_layout(m, mut memo, fields[i].ty) {
+                Option.Some(ml) => if ml.size != one.size { mixed = true }
+                Option.None => { mixed = true }
+            }
+        }
+        if u.count == 0u8 {
+            u = one
+        } else if u.count == 1u8 && one.count == 1u8 {
+            if !leaves_same_base(one.size, one.width, one.lane, u.size, u.width, u.lane) { mixed = true }
+        } else {
+            u.count = 2u8
+        }
+    }
+    if u.count == 0u8 { return Option.Some(SysvLoneVal { hfa: !mixed, height: max_h }) }
+    if mixed || u.count >= 2u8 { return Option.Some(SysvLoneVal { count: 2u8, hfa: false, height: max_h }) }
+    Option.Some(sysv_lone_with_height(u, max_h))
+}
+
+@inline
+priv fn sysv_lone_with_height(v: SysvLoneVal, height: u32) -> SysvLoneVal {
+    SysvLoneVal { count: v.count, at: v.at, size: v.size, lane: v.lane, width: v.width, hfa: v.hfa, height }
+}
+
+priv fn sysv_lone_field(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32, mut st: SysvLoneState) -> Option<SysvLoneVal> {
+    if depth > SYSV_MAX_DEPTH || ty.to_u64() >= m.types.len() { return Option<SysvLoneVal>.None }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit => Option.Some(SysvLoneVal {})
+        BirTypeNode.Scalar { scalar } => Option.Some(SysvLoneVal { count: 1u8, size: scalar_layout(scalar).size, lane: scalar, hfa: is_float(scalar) })
+        BirTypeNode.Bool => Option.Some(SysvLoneVal { count: 1u8, size: 1u64, lane: BirScalar.U8, hfa: false })
+        BirTypeNode.Simd { lane, width } => {
+            let bytes = scalar_layout(lane).size * width.to_u64()
+            if bytes == 8u64 || bytes == 16u64 { Option.Some(SysvLoneVal { count: 1u8, size: bytes, lane, width, hfa: true }) }
+            else { Option.Some(SysvLoneVal { hfa: false }) }
+        }
+        BirTypeNode.Array { elem, len } => sysv_lone_array(m, mut memo, ty, elem, len, depth, mut st)
+        BirTypeNode.Tuple { items } => sysv_lone_tuple(m, mut memo, ty, items, depth, mut st)
+        BirTypeNode.Struct { def } => {
+            let sub = sysv_lone_record(m, mut memo, def, depth + 1u32, mut st) ?? return Option<SysvLoneVal>.None
+            Option.Some(sysv_lone_with_height(sub, sub.height + 1u32))
+        }
+        BirTypeNode.Enum { def } => {
+            if depth + 1u32 > SYSV_MAX_DEPTH { return Option<SysvLoneVal>.None }
+            let val = match enum_layout(m, mut memo, def) {
+                Option.Some(el) => match el.encoding {
+                    EnumEncoding.Fieldless => SysvLoneVal { count: 1u8, size: scalar_layout(el.tag).size, lane: el.tag, hfa: is_float(el.tag), height: 1u32 }
+                    EnumEncoding.Tagged => SysvLoneVal { count: 2u8, hfa: false, height: 1u32 }
+                    EnumEncoding.Uninhabited => SysvLoneVal { height: 1u32 }
+                    EnumEncoding.Niche { .. } => SysvLoneVal { hfa: false, height: 1u32 }
+                }
+                Option.None => SysvLoneVal { hfa: false, height: 1u32 }
+            }
+            Option.Some(val)
+        }
+        _ => Option.Some(SysvLoneVal { hfa: false })
+    }
+}
+
+priv fn sysv_lone_array(m: BirModule, mut memo: AbiMemo, ty: u32, elem: u32, len: u32, depth: u32, mut st: SysvLoneState) -> Option<SysvLoneVal> {
+    let e = type_layout(m, mut memo, elem) ?? return Option.Some(SysvLoneVal { hfa: false })
+    if e.size == 0u64 || len == 0u32 { return Option.Some(SysvLoneVal {}) }
+    let key = sysv_node_key(SYSV_KEY_TYPE, ty)
+    if st.memo.get_cloned(key) is .Some(cached) {
+        if depth + cached.height > SYSV_MAX_DEPTH { return Option<SysvLoneVal>.None }
+        return Option.Some(cached)
+    }
+    if st.active.contains(key) { return Option<SysvLoneVal>.None }
+    let _ = st.active.insert(key)
+    let sub_opt = sysv_lone_field(m, mut memo, elem, depth + 1u32, mut st)
+    let _ = st.active.remove(key)
+    let .Some(sub) = sub_opt else { return Option<SysvLoneVal>.None }
+    let height = sub.height + 1u32
+    let res = if sub.count == 0u8 { SysvLoneVal { hfa: sub.hfa, height } }
+        else if sub.count == 1u8 && len == 1u32 { sysv_lone_with_height(sub, height) }
+        else { SysvLoneVal { count: 2u8, hfa: false, height } }
+    st.memo.insert(key, res)
+    Option.Some(res)
+}
+
+priv fn sysv_lone_tuple(m: BirModule, mut memo: AbiMemo, ty: u32, items: Vec<u32>, depth: u32, mut st: SysvLoneState) -> Option<SysvLoneVal> {
+    let key = sysv_node_key(SYSV_KEY_TYPE, ty)
+    if st.memo.get_cloned(key) is .Some(cached) {
+        if depth + cached.height > SYSV_MAX_DEPTH { return Option<SysvLoneVal>.None }
+        return Option.Some(cached)
+    }
+    if st.active.contains(key) { return Option<SysvLoneVal>.None }
+    let _ = st.active.insert(key)
+    let res_opt = sysv_lone_tuple_body(m, mut memo, ty, items, depth, mut st)
+    let _ = st.active.remove(key)
+    let .Some(res) = res_opt else { return Option<SysvLoneVal>.None }
+    st.memo.insert(key, res)
+    Option.Some(res)
+}
+
+priv fn sysv_lone_tuple_body(m: BirModule, mut memo: AbiMemo, ty: u32, items: Vec<u32>, depth: u32, mut st: SysvLoneState) -> Option<SysvLoneVal> {
+    let .Some(plan) = tuple_plan(m, mut memo, ty) else { return Option.Some(SysvLoneVal { hfa: false }) }
+    let acc = SysvLoneVal {}
+    let max_h: u32 = 0u32
+    for i in 0..items.len() {
+        let sub = sysv_lone_field(m, mut memo, items[i], depth + 1u32, mut st) ?? return Option<SysvLoneVal>.None
+        if sub.height + 1u32 > max_h { max_h = sub.height + 1u32 }
+        sysv_lone_merge(mut acc, sub, plan.offsets[i])
+    }
+    acc.height = max_h
+    Option.Some(acc)
+}
+
+/// Natural member ABI alignment across a record's or enum variant's fields (ignoring per-field
+/// `@align`), matching `DataLayout::getABITypeAlign` inside Clang's `CGRecordLowering::lowerUnion`.
+priv fn sysv_fields_align(m: BirModule, mut memo: AbiMemo, fields: Vec<BirField>, depth: u32, mut align: Map<u64, u64>) -> u64 {
+    let best: u64 = 1
+    for i in 0..fields.len() {
+        let fa = sysv_member_align_in(m, mut memo, fields[i].ty, depth, mut align)
+        if fa > best { best = fa }
+    }
+    best
+}
+
+/// Memoized natural member ABI alignment of `ty` (ignoring `@align` on records and fields),
+/// matching `DataLayout::getABITypeAlign` inside Clang's `CGRecordLowering::lowerUnion`. Keyed in
+/// `align` by `(ty, SYSV_ALIGN_MAX_DEPTH - depth)` so truncated `depth > 32` evaluations never
+/// poison shallower queries.
+priv fn sysv_member_align_in(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32, mut align: Map<u64, u64>) -> u64 {
+    if depth > SYSV_ALIGN_MAX_DEPTH || ty.to_u64() >= m.types.len() { return 1 }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Array { elem, .. } => {
+            let key = sysv_align_key(ty, depth)
+            if align.get_cloned(key) is .Some(cached) { return cached }
+            let res = sysv_member_align_in(m, mut memo, elem, depth + 1u32, mut align)
+            align.insert(key, res)
+            res
+        }
+        BirTypeNode.Struct { def } => {
+            let key = sysv_align_key(ty, depth)
+            if align.get_cloned(key) is .Some(cached) { return cached }
+            let res = match memo_struct_row(memo, def) {
+                .None => 1
+                .Some(idx) => {
+                    let fields = m.structs[idx.to_u64()].fields
+                    sysv_fields_align(m, mut memo, fields, depth + 1u32, mut align)
+                }
+            }
+            align.insert(key, res)
+            res
+        }
+        BirTypeNode.Enum { def } => {
+            let key = sysv_align_key(ty, depth)
+            if align.get_cloned(key) is .Some(cached) { return cached }
+            let res = match memo_enum_row(memo, def) {
+                .None => 1
+                .Some(idx) => match enum_layout(m, mut memo, def) {
+                    .None => 1
+                    .Some(el) => match el.encoding {
+                        EnumEncoding.Tagged => {
+                            let best: u64 = scalar_layout(el.tag).align
+                            let e = m.enums[idx.to_u64()]
+                            for vi in 0..e.variants.len() {
+                                if !is_cell(e, m, vi.to_u32()) {
+                                    let fields = e.variants[vi].fields
+                                    let va = sysv_fields_align(m, mut memo, fields, depth + 1u32, mut align)
+                                    if va > best { best = va }
+                                }
+                            }
+                            best
+                        }
+                        EnumEncoding.Fieldless => scalar_layout(el.tag).align
+                        EnumEncoding.Uninhabited => 1
+                        EnumEncoding.Niche { .. } => el.total.align
+                    }
+                }
+            }
+            align.insert(key, res)
+            res
+        }
+        _ => match type_layout(m, mut memo, ty) { .Some(tl) => tl.align, .None => 1 }
+    }
+}
+
+/// Index of the member Clang's `CGRecordLowering::lowerUnion` picks as a union's representative:
+/// largest natural member ABI alignment, then largest total size, then first non-empty member.
+priv fn sysv_union_rep_idx(m: BirModule, mut memo: AbiMemo, fields: Vec<BirField>, mut align: Map<u64, u64>) -> u64 {
+    let best: u64 = fields.len()
+    let best_al: u64 = 0
+    let best_sz: u64 = 0
+    for i in 0..fields.len() {
+        let fty = fields[i].ty
+        match type_layout(m, mut memo, fty) {
+            .Some(tl) if tl.size > 0 => {
+                let al = sysv_member_align_in(m, mut memo, fty, 0u32, mut align)
+                if al > best_al || (al == best_al && tl.size > best_sz) {
+                    best = i
+                    best_al = al
+                    best_sz = tl.size
+                }
+            }
+            _ => ()
+        }
+    }
+    best
+}
+
+/// Index of the tagged-enum variant Clang's `CGRecordLowering::lowerUnion` picks as the payload
+/// union's representative (`struct { tag; union { <V>_Body v; ... } payload; }`): largest natural
+/// `<V>_Body` member ABI alignment, then largest total body size, then first non-empty variant,
+/// skipping fieldless variants, recursive cells, and zero-size bodies. Returns `e.variants.len()`
+/// when no eligible variant exists. Reuses `align` to memoize [[sysv_member_align_in]] queries.
+priv fn sysv_enum_rep_idx_in(m: BirModule, mut memo: AbiMemo, e: BirEnumDef, mut align: Map<u64, u64>) -> u64 {
+    let best: u64 = e.variants.len()
+    let best_al: u64 = 0
+    let best_sz: u64 = 0
+    for vi in 0..e.variants.len() {
+        if is_cell(e, m, vi.to_u32()) { continue }
+        let v = e.variants[vi]
+        if v.fields.len() == 0 { continue }
+        match aggregate_fields(m, mut memo, v.fields) {
+            .Some(tl) if tl.size > 0 => {
+                let al = sysv_fields_align(m, mut memo, v.fields, 1u32, mut align)
+                if al > best_al || (al == best_al && tl.size > best_sz) {
+                    best = vi
+                    best_al = al
+                    best_sz = tl.size
+                }
+            }
+            _ => ()
+        }
+    }
+    best
+}
+
+/// SysV AMD64 eightbyte class merge (ABI §3.2.3.3): 0 `NO_CLASS`, 1 `SSE`, 2 `INTEGER`, 3 `SSEUP`.
+priv fn sysv_merge(a: u64, b: u64) -> u64 {
+    if a == b { a } else if a == 0 { b } else if b == 0 { a } else if a == 2 || b == 2 { 2 } else { 1 }
+}
+
+/// SysV classes of the eightbytes record `def`'s leaves touch from byte `at`: 1 while every leaf
+/// in one is a float or a short vector, whatever its lanes (`SSE`), 2 once any is an integer
+/// (`INTEGER`), 3 for the upper half of a 16-byte vector (`SSEUP`). False for a leaf that is neither,
+/// which passes in memory. A `def` that is no struct is classified as an enum.
+priv fn sysv_record(m: BirModule, mut memo: AbiMemo, def: u32, at: u64, mut ebs: [Eb; 2]) -> bool {
+    sysv_record_in(m, mut memo, def, at, mut ebs, true)
+}
+
+priv fn sysv_record_in(m: BirModule, mut memo: AbiMemo, def: u32, at: u64, mut ebs: [Eb; 2], in_ir: bool) -> bool {
+    let st = SysvWalkState {}
+    sysv_record_walk(m, mut memo, def, at, mut ebs, in_ir, 0u32, mut st)
+}
+
+priv fn sysv_record_walk(m: BirModule, mut memo: AbiMemo, def: u32, at: u64, mut ebs: [Eb; 2], in_ir: bool, depth: u32, mut st: SysvWalkState) -> bool {
+    if depth > SYSV_MAX_DEPTH { return false }
+    let index = memo_struct_row(memo, def) ?? return sysv_enum_walk(m, mut memo, def, at, mut ebs, in_ir, depth, mut st)
+    let key = sysv_visit_key(SYSV_KEY_STRUCT, def, in_ir, at)
+    if sysv_visit_hit(key, depth, mut ebs, mut st) is .Some(done) { return done }
+    let node_key = sysv_node_key(SYSV_KEY_STRUCT, def)
+    if st.active.contains(node_key) { return false }
+    let _ = st.active.insert(node_key)
+    let prev_deepest = st.deepest
+    st.deepest = depth
+    let lo0 = ebs[0].leaves
+    let hi0 = ebs[1].leaves
+    let ok = sysv_record_body(m, mut memo, def, index, at, mut ebs, in_ir, depth, mut st)
+    let _ = st.active.remove(node_key)
+    if !ok { return false }
+    sysv_visit_finish(key, depth, prev_deepest, lo0, hi0, ebs, mut st)
+    true
+}
+
+priv fn sysv_record_body(m: BirModule, mut memo: AbiMemo, def: u32, index: u32, at: u64, mut ebs: [Eb; 2], in_ir: bool, depth: u32, mut st: SysvWalkState) -> bool {
+    let plan = struct_plan(m, mut memo, def) ?? return false
+    if plan.total.align > 1 && at % plan.total.align != 0 { return false }
+    let is_union = m.structs[index.to_u64()].repr is BirRepr.Union
+    let fields = m.structs[index.to_u64()].fields
+    let rep: u64 = if is_union && in_ir { sysv_union_rep_idx(m, mut memo, fields, mut st.align) } else { fields.len() }
+    for i in 0..fields.len() {
+        let fat = at + plan.offsets[i]
+        if fields[i].align > 1 && fat % fields[i].align.to_u64() != 0 { return false }
+        if !sysv_field_walk(m, mut memo, fields[i].ty, fat, mut ebs, in_ir && (!is_union || i == rep), depth, mut st) { return false }
+    }
+    true
+}
+
+priv fn sysv_field_walk(m: BirModule, mut memo: AbiMemo, ty: u32, at: u64, mut ebs: [Eb; 2], in_ir: bool, depth: u32, mut st: SysvWalkState) -> bool {
+    if depth > SYSV_MAX_DEPTH || ty.to_u64() >= m.types.len() { return false }
+    if depth > st.deepest { st.deepest = depth }
+    let tl = type_layout(m, mut memo, ty) ?? return false
+    if tl.align > 1 && at % tl.align != 0 { return false }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit => true
+        BirTypeNode.Scalar { scalar } => sysv_leaf_in(mut ebs, at, scalar_layout(scalar).size, if is_float(scalar) { 1 } else { 2 }, SysvLeaf.Scalar { scalar }, in_ir)
+        BirTypeNode.Bool => sysv_leaf_in(mut ebs, at, 1, 2, SysvLeaf.Bool, in_ir)
+        BirTypeNode.Simd { lane, width } => {
+            let bytes: u64 = tl.size
+            let leaf = SysvLeaf.Simd { lane, width }
+            if bytes == 16 { sysv_leaf_in(mut ebs, at, 8, 1, leaf, in_ir) && sysv_leaf_in(mut ebs, at + 8, 8, 3, leaf, in_ir) }
+            else { sysv_leaf_in(mut ebs, at, bytes, if bytes == 8 { 1 } else { 2 }, leaf, in_ir) }
+        }
+        BirTypeNode.Array { elem, len } => sysv_array_walk(m, mut memo, ty, elem, len, at, mut ebs, in_ir, depth, mut st)
+        BirTypeNode.Struct { def } => sysv_record_walk(m, mut memo, def, at, mut ebs, in_ir, depth + 1u32, mut st)
+        BirTypeNode.Enum { def } => sysv_enum_walk(m, mut memo, def, at, mut ebs, in_ir, depth + 1u32, mut st)
+        _ => false
+    }
+}
+
+priv fn sysv_array_walk(m: BirModule, mut memo: AbiMemo, ty: u32, elem: u32, len: u32, at: u64, mut ebs: [Eb; 2], in_ir: bool, depth: u32, mut st: SysvWalkState) -> bool {
+    let e = type_layout(m, mut memo, elem) ?? return false
+    if len == 0 { return true }
+    let key = sysv_visit_key(SYSV_KEY_TYPE, ty, in_ir, at)
+    if sysv_visit_hit(key, depth, mut ebs, mut st) is .Some(done) { return done }
+    let node_key = sysv_node_key(SYSV_KEY_TYPE, ty)
+    if st.active.contains(node_key) { return false }
+    let _ = st.active.insert(node_key)
+    let prev_deepest = st.deepest
+    st.deepest = depth
+    let lo0 = ebs[0].leaves
+    let hi0 = ebs[1].leaves
+    let ok = if e.size == 0 {
+        sysv_field_walk(m, mut memo, elem, at, mut ebs, in_ir, depth + 1u32, mut st)
+    } else {
+        for i in 0..len.to_u64() {
+            if !sysv_field_walk(m, mut memo, elem, at + i * e.size, mut ebs, in_ir, depth + 1u32, mut st) { break false }
+        } else { true }
+    }
+    let _ = st.active.remove(node_key)
+    if !ok { return false }
+    sysv_visit_finish(key, depth, prev_deepest, lo0, hi0, ebs, mut st)
+    true
+}
+
+/// SysV classes for an enum at offset `at`: fieldless is its tag integer, `@repr(C, uN)` tagged
+/// union merges its tag and every variant's fields at `payload_offset` while restricting `in_ir`
+/// markers to the single payload-union representative chosen by [[sysv_enum_rep_idx_in]], and a
+/// niche enum its dataful field and that field's niche word, all integer leaves. Bounded by
+/// `SYSV_MAX_DEPTH` via `depth`, sharing memoization and cycle state in `st`.
+priv fn sysv_enum_walk(m: BirModule, mut memo: AbiMemo, def: u32, at: u64, mut ebs: [Eb; 2], in_ir: bool, depth: u32, mut st: SysvWalkState) -> bool {
+    if depth > SYSV_MAX_DEPTH { return false }
+    let key = sysv_visit_key(SYSV_KEY_ENUM, def, in_ir, at)
+    if sysv_visit_hit(key, depth, mut ebs, mut st) is .Some(done) { return done }
+    let node_key = sysv_node_key(SYSV_KEY_ENUM, def)
+    if st.active.contains(node_key) { return false }
+    let _ = st.active.insert(node_key)
+    let prev_deepest = st.deepest
+    st.deepest = depth
+    let lo0 = ebs[0].leaves
+    let hi0 = ebs[1].leaves
+    let ok = sysv_enum_body(m, mut memo, def, at, mut ebs, in_ir, depth, mut st)
+    let _ = st.active.remove(node_key)
+    if !ok { return false }
+    sysv_visit_finish(key, depth, prev_deepest, lo0, hi0, ebs, mut st)
+    true
+}
+
+priv fn sysv_enum_body(m: BirModule, mut memo: AbiMemo, def: u32, at: u64, mut ebs: [Eb; 2], in_ir: bool, depth: u32, mut st: SysvWalkState) -> bool {
+    let idx = memo_enum_row(memo, def) ?? return false
+    let el = enum_layout(m, mut memo, def) ?? return false
+    if el.total.align > 1 && at % el.total.align != 0 { return false }
+    let e = m.enums[idx.to_u64()]
+    match el.encoding {
+        EnumEncoding.Fieldless => {
+            let tsl = scalar_layout(el.tag)
+            if tsl.align > 1 && at % tsl.align != 0 { return false }
+            sysv_leaf_in(mut ebs, at, tsl.size, 2, SysvLeaf.Scalar { scalar: el.tag }, in_ir)
+        }
+        EnumEncoding.Tagged => {
+            let tsl = scalar_layout(el.tag)
+            if tsl.align > 1 && at % tsl.align != 0 { return false }
+            if !sysv_leaf_in(mut ebs, at, tsl.size, 2, SysvLeaf.Scalar { scalar: el.tag }, in_ir) { return false }
+            let rep: u64 = if in_ir { sysv_enum_rep_idx_in(m, mut memo, e, mut st.align) } else { e.variants.len() }
+            for vi in 0..e.variants.len() {
+                // Recursive cell variants are heap-allocated pointers, not inline C scalars/vectors;
+                // match `sysv_field_walk` and classify the enum as memory without recursing into itself.
+                if is_cell(e, m, vi.to_u32()) { return false }
+                let v = e.variants[vi]
+                if v.fields.len() > 0 {
+                    let plan = plan_layout(m, mut memo, [f.ty for f in v.fields], [f.align for f in v.fields], 0) ?? return false
+                    let voff = variant_payload_offset_in(el, plan.total.align) ?? return false
+                    for i in 0..v.fields.len() {
+                        let fat = at + voff + plan.offsets[i]
+                        if v.fields[i].align > 1 && fat % v.fields[i].align.to_u64() != 0 { return false }
+                        if !sysv_field_walk(m, mut memo, v.fields[i].ty, fat, mut ebs, in_ir && vi == rep, depth, mut st) { return false }
+                    }
+                }
+            }
+            true
+        }
+        EnumEncoding.Niche { niche } => {
+            if is_cell(e, m, niche.dataful_variant) { return false }
+            let v = e.variants[niche.dataful_variant.to_u64()].clone()
+            if v.fields.len() > 0 {
+                let plan = plan_layout(m, mut memo, [f.ty for f in v.fields], [f.align for f in v.fields], 0) ?? return false
+                for i in 0..v.fields.len() {
+                    let fat = at + el.payload_offset + plan.offsets[i]
+                    if v.fields[i].align > 1 && fat % v.fields[i].align.to_u64() != 0 { return false }
+                    if !sysv_field_walk(m, mut memo, v.fields[i].ty, fat, mut ebs, in_ir, depth, mut st) { return false }
+                }
+            }
+            let nsl = scalar_layout(niche.scalar)
+            let nat = at + el.payload_offset + niche.offset
+            if nsl.align > 1 && nat % nsl.align != 0 { return false }
+            sysv_leaf_in(mut ebs, nat, nsl.size, 2, SysvLeaf.Scalar { scalar: niche.scalar }, in_ir)
+        }
+        // Zero bytes: no eightbyte to class.
+        EnumEncoding.Uninhabited => true
+    }
+}
+
+priv fn sysv_leaf_mark(mut ebs: [Eb; 2], e: u64, cls: u64, at: u64, end: u64, one: SysvLeaf, in_ir: bool) {
+    ebs[e].cls = sysv_merge(ebs[e].cls, cls)
+    if end > ebs[e].top { ebs[e].top = end }
+    if in_ir {
+        if cls != 1 {
+            ebs[e].has_wide = true
+        } else {
+            let base: u64 = e * 8
+            match one {
+                SysvLeaf.Scalar { scalar } => match scalar {
+                    BirScalar.F32 => {
+                        if at == base { ebs[e].f32_mask = ebs[e].f32_mask | 1u8 }
+                        else if at == base + 4 { ebs[e].f32_mask = ebs[e].f32_mask | 2u8 }
+                    }
+                    BirScalar.F16 => {
+                        if at == base { ebs[e].f16_mask = ebs[e].f16_mask | 1u8 }
+                        else if at == base + 2 { ebs[e].f16_mask = ebs[e].f16_mask | 2u8 }
+                        else if at == base + 4 { ebs[e].f16_mask = ebs[e].f16_mask | 4u8 }
+                    }
+                    _ => { ebs[e].has_wide = true }
+                }
+                _ => { ebs[e].has_wide = true }
+            }
+        }
+    }
+    if ebs[e].leaves == 0 { ebs[e].one = one } else { ebs[e].one = SysvLeaf.Empty }
+    ebs[e].leaves = ebs[e].leaves.saturating_add(1)
+}
+
+priv fn sysv_leaf_in(mut ebs: [Eb; 2], at: u64, size: u64, cls: u64, one: SysvLeaf, in_ir: bool) -> bool {
+    if size == 0 { return true }
+    if at >= 16 || size > 16 - at { return false }
+    let end: u64 = at + size
+    let first: u64 = at / 8; let last: u64 = (end - 1) / 8
+    sysv_leaf_mark(mut ebs, first, cls, at, end, one, in_ir)
+    if last > first { sysv_leaf_mark(mut ebs, last, cls, at, end, one, in_ir) }
+    true
+}
+
+/// One typed leaf recorded while classifying a WebAssembly32 C record, with no backend IR spelling.
+@derive(Eq, Copy)
+pub enum WasmLeaf {
+    Empty,
+    Bool,
+    Scalar { scalar: BirScalar },
+    Simd { lane: BirScalar, width: u32 },
+    Pointer,
+    Multi,
+}
+
+/// Single-leaf walk shared by structs and unions for the WebAssembly basic C ABI: Clang's
+/// `WebAssemblyABIInfo` calls `isSingleElementStruct`, so a single-field C `union`
+/// (`union { unsigned x; }`) unwraps to that scalar, while multi-field records, records whose sole
+/// leaf sits at a non-zero offset, unknown or cyclic layouts, and unsupported leaves return
+/// `WasmLeaf.Multi`. Callers compare the leaf's byte size against the record's total layout size to
+/// reject trailing padding (such as over-aligned single-field records).
+pub fn wasm32_record_leaf(m: BirModule, mut memo: AbiMemo, def: u32) -> WasmLeaf {
+    let seen = Map.new<u64, WasmLeaf>()
+    wasm32_record_leaf_in(m, mut memo, def, 0, mut seen)
+}
+
+priv fn wasm32_record_leaf_in(m: BirModule, mut memo: AbiMemo, def: u32, depth: u32, mut seen: Map<u64, WasmLeaf>) -> WasmLeaf {
+    if depth > SYSV_ALIGN_MAX_DEPTH { return WasmLeaf.Multi }
+    // Key by (def, remaining depth) via sysv_align_key so DAG-shared empty/single-leaf structs stay
+    // O(33 * N) while preserving the exact depth > 32 cutoff (depth strictly increases on recursion).
+    let key = sysv_align_key(def, depth)
+    if seen.get_cloned(key) is Option.Some(cached) { return cached }
+    let .Some(idx) = memo_struct_row(memo, def) else { seen.insert(key, WasmLeaf.Multi); return WasmLeaf.Multi }
+    let .Some(plan) = struct_plan(m, mut memo, def) else { seen.insert(key, WasmLeaf.Multi); return WasmLeaf.Multi }
+    let s = m.structs[idx.to_u64()]
+    let fields = s.fields
+    let found: WasmLeaf = WasmLeaf.Empty
+    for i in 0..fields.len() {
+        let leaf = match compact_c_words(m, memo, s.repr, fields[i].ty) {
+            .Some(0) => WasmLeaf.Empty
+            .Some(1) => WasmLeaf.Pointer
+            .Some(_) => WasmLeaf.Multi
+            .None => wasm32_ty_leaf_in(m, mut memo, fields[i].ty, depth, mut seen)
+        }
+        match leaf {
+            WasmLeaf.Empty => ()
+            WasmLeaf.Multi => { seen.insert(key, WasmLeaf.Multi); return WasmLeaf.Multi }
+            _ => {
+                if !(found is WasmLeaf.Empty) || plan.offsets[i] != 0 { seen.insert(key, WasmLeaf.Multi); return WasmLeaf.Multi }
+                found = leaf
+            }
+        }
+    }
+    seen.insert(key, found)
+    found
+}
+
+priv fn wasm32_ty_leaf_in(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32, mut seen: Map<u64, WasmLeaf>) -> WasmLeaf {
+    if depth > SYSV_ALIGN_MAX_DEPTH || ty.to_u64() >= m.types.len() { return WasmLeaf.Multi }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit => WasmLeaf.Empty
+        BirTypeNode.Bool => WasmLeaf.Bool
+        BirTypeNode.Scalar { scalar } => WasmLeaf.Scalar { scalar }
+        BirTypeNode.Simd { lane, width } => if width > 0 && (width & (width - 1)) == 0 {
+            WasmLeaf.Simd { lane, width }
+        } else { WasmLeaf.Multi }
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => if view_is_pair(m, elem) { WasmLeaf.Multi } else { WasmLeaf.Pointer }
+        BirTypeNode.RuntimeCell { .. } => WasmLeaf.Pointer
+        BirTypeNode.Array { elem, len } => if len == 0 { WasmLeaf.Empty } else if len == 1 { wasm32_ty_leaf_in(m, mut memo, elem, depth + 1, mut seen) } else { WasmLeaf.Multi }
+        BirTypeNode.Struct { def } => wasm32_record_leaf_in(m, mut memo, def, depth + 1, mut seen)
+        BirTypeNode.Enum { def } => match enum_layout(m, mut memo, def) {
+            .Some(el) => match el.encoding {
+                EnumEncoding.Uninhabited => WasmLeaf.Empty
+                EnumEncoding.Fieldless => WasmLeaf.Scalar { scalar: el.tag }
+                EnumEncoding.Niche { .. } => {
+                    if is_cell_niche(m, memo, def, el) || is_ptr_niche(el) {
+                        WasmLeaf.Pointer
+                    }
+                    else if el.total.size == scalar_layout(el.tag).size { WasmLeaf.Scalar { scalar: el.tag } } else { WasmLeaf.Multi }
+                }
+                EnumEncoding.Tagged => WasmLeaf.Multi
+            }
+            .None => WasmLeaf.Multi
+        }
+        _ => WasmLeaf.Multi
+    }
+}
+
+/// One Win64 C record's backend-neutral classification, with no backend IR spelling.
+@derive(Copy, Eq)
+pub enum Win64Agg {
+    ZeroSized,
+    Scalar,
+    Memory,
+}
+
+/// Win64: a record of 1, 2, 4 or 8 bytes passes and returns in a GPR of exactly that width, even a
+/// pair of floats; every other non-empty size (3, 5, 12, 16, 24 as much as 17) goes through a caller
+/// copy the callee reads behind a plain pointer, with `sret` for a result (`0` maps to
+/// `Win64Agg.ZeroSized`).
+pub fn win64_record(size: u64) -> Win64Agg {
+    if size == 0 { Win64Agg.ZeroSized }
+    else if size == 1 || size == 2 || size == 4 || size == 8 { Win64Agg.Scalar }
+    else { Win64Agg.Memory }
+}

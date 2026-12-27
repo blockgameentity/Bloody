@@ -1,0 +1,610 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// RFC 7693 BLAKE2s cryptographic hash function (`1..=32`-byte digest, optional `0..=32`-byte key).
+///
+/// Pure Blood, zero heap allocations for streaming [[Blake2s]], fixed-size [[blake2s_256]] /
+/// [[blake2s_256_keyed]], and slice-filling [[blake2s_into]] / [[blake2s_keyed_into]]; variable-size
+/// [[blake2s]] and [[blake2s_keyed]] allocate the returned `Vec<u8>` once (and allocate nothing when
+/// validation fails). The 10-round ARX compression function is fully unrolled with literal message
+/// word indices, so execution performs no secret-dependent branches, table lookups, or divisions.
+///
+/// All explicit stack and struct buffers holding chaining states or padded blocks are wiped in place
+/// via DSE-proof zeroization before return or on [[Blake2s.wipe]], [[Blake2s.finish]], and
+/// [[Blake2s.finish_into_wipe]]. Clearing CPU registers, LLVM backend spill slots, and unoptimized
+/// (`--dev` / `-O0`) aggregate-copy temporaries is best-effort.
+///
+/// Tests: `blake2s_tests.blood`.
+namespace std.crypto;
+
+/// BLAKE2s input block size in bytes (RFC 7693 §2.1).
+pub const BLAKE2S_BLOCK_LEN: u64 = 64
+
+/// Default (BLAKE2s-256) and maximum BLAKE2s digest length in bytes (RFC 7693 §2.1, `1..=32`).
+pub const BLAKE2S_OUT_LEN: u64 = 32
+
+/// Maximum BLAKE2s key length in bytes (RFC 7693 §2.1, `0..=32`).
+pub const BLAKE2S_MAX_KEY_LEN: u64 = 32
+
+/// Failure returned when constructing or calling BLAKE2s with an out-of-range key or digest length.
+@derive(std.Eq, std.Show, Copy)
+pub enum Blake2sError {
+    /// Requested digest length is `0` or exceeds [[BLAKE2S_OUT_LEN]] (`32`).
+    InvalidOutputLength,
+    /// Key length exceeds [[BLAKE2S_MAX_KEY_LEN]] (`32`).
+    InvalidKeyLength,
+}
+
+/// Traps when absorbing `add` more bytes would overflow the 64-bit RFC 7693 §2.1 byte counter.
+@inline
+priv fn b2s_len_ok(used: u64, add: u64) requires add <= std.u64.MAX - used { () }
+
+/// Shared read-only zero block used when finalizing an empty unkeyed one-shot input.
+priv const B2S_ZERO_BLOCK: [u8; 64] = [0u8; 64]
+
+/// Builds the initial BLAKE2s chaining state for sequential mode (`fanout = 1`, `depth = 1`),
+/// XORing `0x0101_0000 ^ (key_len << 8) ^ out_len` into `IV[0]` (RFC 7693 §2.5, §3.3).
+/// Stores two full 16-byte lanes matching `b2s_compress_blocks`'s loads to avoid partial STLF stalls.
+@inline
+priv fn b2s_init_state(key_len: u64, out_len: u64) -> [u32; 8]
+    requires key_len <= BLAKE2S_MAX_KEY_LEN && out_len >= 1 && out_len <= BLAKE2S_OUT_LEN {
+    let p0: u32 = SHA256_IV[0] ^ 0x0101_0000u32 ^ (key_len.to_u32() << 8) ^ out_len.to_u32()
+    let st: [u32; 8] = [0u32; 8]
+    std.simd.u32x4.store_slice(
+        std.simd.u32x4.from_array([p0, SHA256_IV[1], SHA256_IV[2], SHA256_IV[3]]),
+        mut st,
+        0u64,
+    )
+    std.simd.u32x4.store_slice(std.simd.u32x4.load_slice(SHA256_IV, 4u64), mut st, 4u64)
+    st
+}
+
+/// Rotates the four `u32` lanes of `v` left by 1, 2, or 3 lanes (`vpshufd` / `pshufd` / `ext`).
+@inline
+priv fn b2s_rl1(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a: [u32; 4] = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[1], a[2], a[3], a[0]])
+}
+
+@inline
+priv fn b2s_rl2(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a: [u32; 4] = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[2], a[3], a[0], a[1]])
+}
+
+@inline
+priv fn b2s_rl3(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a: [u32; 4] = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[3], a[0], a[1], a[2]])
+}
+
+/// Byte-aligned 16-bit lane rotate right via an explicit constant byte permutation
+/// (`shufflevector`): lowers to `vpshufb` on AVX2/SSSE3 and `pshuflw`/`pshufhw` on SSE2
+/// without invoking `simd_swizzle` (whose `SimdIsa.Generic` fallback is a 16-way lane sweep).
+@inline
+priv fn b2s_rotr16(v: simd<u32, 4>) -> simd<u32, 4> {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(v, mut tmp, 0u64)
+    let b: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(tmp, 0u64))
+    let r: simd<u8, 16> = std.simd.u8x16.from_array([
+        b[2], b[3], b[0], b[1], b[6], b[7], b[4], b[5],
+        b[10], b[11], b[8], b[9], b[14], b[15], b[12], b[13],
+    ])
+    std.simd.u8x16.store(r, mut tmp, 0u64)
+    std.simd.u32x4.load(tmp, 0u64)
+}
+
+/// Byte-aligned 8-bit lane rotate right via an explicit constant byte permutation (`shufflevector`).
+@inline
+priv fn b2s_rotr8(v: simd<u32, 4>) -> simd<u32, 4> {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(v, mut tmp, 0u64)
+    let b: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(tmp, 0u64))
+    let r: simd<u8, 16> = std.simd.u8x16.from_array([
+        b[1], b[2], b[3], b[0], b[5], b[6], b[7], b[4],
+        b[9], b[10], b[11], b[8], b[13], b[14], b[15], b[12],
+    ])
+    std.simd.u8x16.store(r, mut tmp, 0u64)
+    std.simd.u32x4.load(tmp, 0u64)
+}
+
+/// Four parallel RFC 7693 §3.1 BLAKE2s quarter-rounds across the four `simd<u32, 4>` state rows
+/// with rotations `(16, 12, 8, 7)`.
+@inline
+@overflow(wrap)
+priv fn b2s_g4(
+    mut a: simd<u32, 4>, mut b: simd<u32, 4>, mut c: simd<u32, 4>, mut d: simd<u32, 4>,
+    x: simd<u32, 4>, y: simd<u32, 4>,
+) {
+    a = (a + x) + b
+    d = b2s_rotr16(d ^ a)
+    c = c + d
+    b = std.simd.u32x4.rotate_right(b ^ c, 12u32)
+    a = (a + y) + b
+    d = b2s_rotr8(d ^ a)
+    c = c + d
+    b = std.simd.u32x4.rotate_right(b ^ c, 7u32)
+}
+
+/// Compresses one or more contiguous 64-byte blocks of `blocks` into `h`, keeping the chaining
+/// state and IV in `simd<u32, 4>` registers across the batch. Block counters advance by 64 from
+/// `t_first`, except the final block of the batch uses `t_last` and `last_mask` (so single-block
+/// and paired `key || tail` batches run in one call without overflow at `std.u64.MAX`).
+@overflow(wrap)
+priv fn b2s_compress_blocks(
+    mut h: [u32; 8], blocks: [u8], t_first: u64, t_last: u64, last_mask: u32,
+) {
+    let end: u64 = blocks.len
+    if end < BLAKE2S_BLOCK_LEN || (end & 63u64) != 0u64 { return }
+    let h0: simd<u32, 4> = std.simd.u32x4.load_slice(h, 0u64)
+    let h1: simd<u32, 4> = std.simd.u32x4.load_slice(h, 4u64)
+    let iv0: simd<u32, 4> = std.simd.u32x4.load_slice(SHA256_IV, 0u64)
+    let iv1: simd<u32, 4> = std.simd.u32x4.load_slice(SHA256_IV, 4u64)
+    let last_at: u64 = end - BLAKE2S_BLOCK_LEN
+    let at: u64 = 0u64
+    let t: u64 = t_first
+    while at < end {
+        let is_last: bool = at == last_at
+        let tb: u64 = if is_last { t_last } else { t }
+        let lm: u32 = if is_last { last_mask } else { 0u32 }
+        let b: [u8] = blocks[at..(at + BLAKE2S_BLOCK_LEN)]
+        let m0: [u32; 4] = std.simd.u32x4.to_array(std.simd.u32x4.load(b, 0u64))
+        let m1: [u32; 4] = std.simd.u32x4.to_array(std.simd.u32x4.load(b, 16u64))
+        let m2: [u32; 4] = std.simd.u32x4.to_array(std.simd.u32x4.load(b, 32u64))
+        let m3: [u32; 4] = std.simd.u32x4.to_array(std.simd.u32x4.load(b, 48u64))
+        let r0: simd<u32, 4> = h0
+        let r1: simd<u32, 4> = h1
+        let r2: simd<u32, 4> = iv0
+        let r3: simd<u32, 4> = iv1 ^ std.simd.u32x4.from_array([
+            (tb & 0xffff_ffffu64).to_u32(),
+            (tb >> 32).to_u32(),
+            lm,
+            0u32,
+        ])
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m0[0], m0[2], m1[0], m1[2]]), std.simd.u32x4.from_array([m0[1], m0[3], m1[1], m1[3]]))
+        r1 = b2s_rl1(r1); r2 = b2s_rl2(r2); r3 = b2s_rl3(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m2[0], m2[2], m3[0], m3[2]]), std.simd.u32x4.from_array([m2[1], m2[3], m3[1], m3[3]]))
+        r1 = b2s_rl3(r1); r2 = b2s_rl2(r2); r3 = b2s_rl1(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m3[2], m1[0], m2[1], m3[1]]), std.simd.u32x4.from_array([m2[2], m2[0], m3[3], m1[2]]))
+        r1 = b2s_rl1(r1); r2 = b2s_rl2(r2); r3 = b2s_rl3(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m0[1], m0[0], m2[3], m1[1]]), std.simd.u32x4.from_array([m3[0], m0[2], m1[3], m0[3]]))
+        r1 = b2s_rl3(r1); r2 = b2s_rl2(r2); r3 = b2s_rl1(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m2[3], m3[0], m1[1], m3[3]]), std.simd.u32x4.from_array([m2[0], m0[0], m0[2], m3[1]]))
+        r1 = b2s_rl1(r1); r2 = b2s_rl2(r2); r3 = b2s_rl3(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m2[2], m0[3], m1[3], m2[1]]), std.simd.u32x4.from_array([m3[2], m1[2], m0[1], m1[0]]))
+        r1 = b2s_rl3(r1); r2 = b2s_rl2(r2); r3 = b2s_rl1(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m1[3], m0[3], m3[1], m2[3]]), std.simd.u32x4.from_array([m2[1], m0[1], m3[0], m3[2]]))
+        r1 = b2s_rl1(r1); r2 = b2s_rl2(r2); r3 = b2s_rl3(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m0[2], m1[1], m1[0], m3[3]]), std.simd.u32x4.from_array([m1[2], m2[2], m0[0], m2[0]]))
+        r1 = b2s_rl3(r1); r2 = b2s_rl2(r2); r3 = b2s_rl1(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m2[1], m1[1], m0[2], m2[2]]), std.simd.u32x4.from_array([m0[0], m1[3], m1[0], m3[3]]))
+        r1 = b2s_rl1(r1); r2 = b2s_rl2(r2); r3 = b2s_rl3(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m3[2], m2[3], m1[2], m0[3]]), std.simd.u32x4.from_array([m0[1], m3[0], m2[0], m3[1]]))
+        r1 = b2s_rl3(r1); r2 = b2s_rl2(r2); r3 = b2s_rl1(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m0[2], m1[2], m0[0], m2[0]]), std.simd.u32x4.from_array([m3[0], m2[2], m2[3], m0[3]]))
+        r1 = b2s_rl1(r1); r2 = b2s_rl2(r2); r3 = b2s_rl3(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m1[0], m1[3], m3[3], m0[1]]), std.simd.u32x4.from_array([m3[1], m1[1], m3[2], m2[1]]))
+        r1 = b2s_rl3(r1); r2 = b2s_rl2(r2); r3 = b2s_rl1(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m3[0], m0[1], m3[2], m1[0]]), std.simd.u32x4.from_array([m1[1], m3[3], m3[1], m2[2]]))
+        r1 = b2s_rl1(r1); r2 = b2s_rl2(r2); r3 = b2s_rl3(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m0[0], m1[2], m2[1], m2[0]]), std.simd.u32x4.from_array([m1[3], m0[3], m0[2], m2[3]]))
+        r1 = b2s_rl3(r1); r2 = b2s_rl2(r2); r3 = b2s_rl1(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m3[1], m1[3], m3[0], m0[3]]), std.simd.u32x4.from_array([m2[3], m3[2], m0[1], m2[1]]))
+        r1 = b2s_rl1(r1); r2 = b2s_rl2(r2); r3 = b2s_rl3(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m1[1], m3[3], m2[0], m0[2]]), std.simd.u32x4.from_array([m0[0], m1[0], m1[2], m2[2]]))
+        r1 = b2s_rl3(r1); r2 = b2s_rl2(r2); r3 = b2s_rl1(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m1[2], m3[2], m2[3], m0[0]]), std.simd.u32x4.from_array([m3[3], m2[1], m0[3], m2[0]]))
+        r1 = b2s_rl1(r1); r2 = b2s_rl2(r2); r3 = b2s_rl3(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m3[0], m3[1], m0[1], m2[2]]), std.simd.u32x4.from_array([m0[2], m1[3], m1[0], m1[1]]))
+        r1 = b2s_rl3(r1); r2 = b2s_rl2(r2); r3 = b2s_rl1(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m2[2], m2[0], m1[3], m0[1]]), std.simd.u32x4.from_array([m0[2], m1[0], m1[2], m1[1]]))
+        r1 = b2s_rl1(r1); r2 = b2s_rl2(r2); r3 = b2s_rl3(r3)
+        b2s_g4(mut r0, mut r1, mut r2, mut r3, std.simd.u32x4.from_array([m3[3], m2[1], m0[3], m3[1]]), std.simd.u32x4.from_array([m2[3], m3[2], m3[0], m0[0]]))
+        r1 = b2s_rl3(r1); r2 = b2s_rl2(r2); r3 = b2s_rl1(r3)
+        h0 = h0 ^ r0 ^ r2
+        h1 = h1 ^ r1 ^ r3
+        at = at + BLAKE2S_BLOCK_LEN
+        t = t + BLAKE2S_BLOCK_LEN
+    }
+    std.simd.u32x4.store_slice(h0, mut h, 0u64)
+    std.simd.u32x4.store_slice(h1, mut h, 4u64)
+}
+
+/// RFC 7693 §3.2 BLAKE2s compression function `F` over the 64-byte block `blk[at..at + 64]`.
+/// `t` is the total number of bytes compressed including this block; `last_mask` is
+/// `0xffff_ffffu32` for the final block and `0u32` otherwise.
+@inline
+@overflow(wrap)
+priv fn b2s_compress(mut h: [u32; 8], blk: [u8], at: u64, t: u64, last_mask: u32)
+    requires at <= blk.len && blk.len - at >= BLAKE2S_BLOCK_LEN {
+    b2s_compress_blocks(mut h, blk[at..(at + BLAKE2S_BLOCK_LEN)], t, t, last_mask)
+}
+
+/// Writes the first `out_len` (`1..=32`) little-endian bytes of `st` into `out[0..out_len]`,
+/// leaving `out[out_len..]` untouched.
+@inline(always)
+priv fn b2s_store_digest(st: [u32; 8], mut out: [u8], out_len: u64)
+    requires out_len >= 1 && out_len <= BLAKE2S_OUT_LEN && out_len <= out.len {
+    if out_len == BLAKE2S_OUT_LEN {
+        std.simd.u32x4.store(std.simd.u32x4.load_slice(st, 0u64), mut out, 0u64)
+        std.simd.u32x4.store(std.simd.u32x4.load_slice(st, 4u64), mut out, 16u64)
+        return
+    }
+    let full_words: u64 = out_len >> 2
+    for i in 0..full_words {
+        std.bytes.store_u32_le_slice(mut out, i << 2, st[i])
+    }
+    let rem: u64 = out_len & 3u64
+    if rem > 0 {
+        let w: u32 = st[full_words]
+        let base: u64 = full_words << 2
+        for j in 0..rem {
+            out[base + j] = ((w >> (j << 3).to_u32()) & 0xffu32).to_u8()
+        }
+    }
+}
+
+/// A running RFC 7693 BLAKE2s digest (`1..=32`-byte output, optional `0..=32`-byte key).
+///
+/// Intentionally non-`Copy` so keyed or intermediate state is never copied implicitly; call
+/// [[Blake2s.fork]] to clone explicitly or [[Blake2s.finish_into]] to read an intermediate digest
+/// without consuming the hasher. Wiped in place by [[Blake2s.finish]], [[Blake2s.finish_into_wipe]],
+/// or [[Blake2s.wipe]]. Callers that want linear non-discardable enforcement can wrap it in
+/// [[Secret]] via its [[Wipe]] implementation.
+pub struct Blake2s {
+    priv state: [u32; 8]
+    priv block: [u8; 64]
+    priv fill: u64
+    priv total: u64
+    priv out_len: u64
+    priv wiped: bool
+}
+
+/// Starts an empty unkeyed BLAKE2s-256 digest (`32`-byte output).
+@inline
+pub fn Blake2s.new() -> Blake2s {
+    Blake2s {
+        state: b2s_init_state(0, BLAKE2S_OUT_LEN),
+        block: [0u8; 64],
+        fill: 0,
+        total: 0,
+        out_len: BLAKE2S_OUT_LEN,
+        wiped: false,
+    }
+}
+
+/// Starts an empty unkeyed BLAKE2s digest producing `out_len` bytes (`1..=32`).
+/// Fails [[Blake2sError.InvalidOutputLength]] when `out_len` is `0` or exceeds `32`.
+pub fn Blake2s.new_with_len(out_len: u64) -> Blake2s fails { Blake2sError } {
+    if out_len == 0 || out_len > BLAKE2S_OUT_LEN { fail .InvalidOutputLength }
+    Blake2s {
+        state: b2s_init_state(0, out_len),
+        block: [0u8; 64],
+        fill: 0,
+        total: 0,
+        out_len,
+        wiped: false,
+    }
+}
+
+/// Starts an empty keyed BLAKE2s digest using `key` (`0..=32` bytes) and producing `out_len` bytes
+/// (`1..=32`). An empty `key` produces the unkeyed BLAKE2s parameter block (RFC 7693 §2.5).
+/// Fails [[Blake2sError.InvalidKeyLength]] when `key.len() > 32`, then
+/// [[Blake2sError.InvalidOutputLength]] when `out_len` is `0` or exceeds `32`.
+pub fn Blake2s.new_keyed(key: [u8], out_len: u64) -> Blake2s fails { Blake2sError } {
+    let klen: u64 = key.len()
+    if klen > BLAKE2S_MAX_KEY_LEN { fail .InvalidKeyLength }
+    if out_len == 0 || out_len > BLAKE2S_OUT_LEN { fail .InvalidOutputLength }
+    let h: Blake2s = Blake2s {
+        state: b2s_init_state(klen, out_len),
+        block: [0u8; 64],
+        fill: 0,
+        total: 0,
+        out_len,
+        wiped: false,
+    }
+    if klen > 0 {
+        sha512_copy_lt128(mut h.block, 0, key)
+        h.fill = BLAKE2S_BLOCK_LEN
+    }
+    h
+}
+
+/// Configured digest length in bytes (`1..=32`), or `0` after `h` has been wiped.
+@inline
+pub fn Blake2s.out_len(h: Blake2s) -> u64 {
+    h.out_len
+}
+
+/// Whether `h` has been finished or wiped.
+@inline
+pub fn Blake2s.is_wiped(h: Blake2s) -> bool {
+    h.wiped
+}
+
+/// Out-of-line streaming compression path when `data` overflows the buffered 64-byte block.
+priv fn b2s_update_blocks(mut h: Blake2s, data: [u8]) requires !h.wiped {
+    let n: u64 = data.len()
+    let fill: u64 = h.fill
+    b2s_len_ok(h.total + fill, n)
+    let at: u64 = 0
+    if fill > 0 {
+        let room: u64 = BLAKE2S_BLOCK_LEN - fill
+        if room > 0 {
+            sha512_copy_lt128(mut h.block, fill, data[0..room])
+            at = room
+        }
+        h.total = h.total + BLAKE2S_BLOCK_LEN
+        b2s_compress_blocks(mut h.state, h.block, h.total, h.total, 0u32)
+        // Scrub the first compressed block immediately so raw key bytes do not linger in
+        // `h.block[tail..32]` during long keyed streams.
+        if h.total == BLAKE2S_BLOCK_LEN { std.mem.volatile_zero(mut h.block) }
+        h.fill = 0
+    }
+    let rem: u64 = n - at
+    if rem > BLAKE2S_BLOCK_LEN {
+        let span: u64 = (rem - 1) & ~63u64
+        let t_first: u64 = h.total + BLAKE2S_BLOCK_LEN
+        let t_last: u64 = h.total + span
+        b2s_compress_blocks(mut h.state, data[at..(at + span)], t_first, t_last, 0u32)
+        h.total = t_last
+        at = at + span
+    }
+    let tail: u64 = n - at
+    sha512_copy_lt128(mut h.block, 0, data[at..n])
+    h.fill = tail
+}
+
+/// Absorbs `data` of any length into `h`. A full 64-byte block remains buffered until at least one
+/// more byte arrives so finalization can set the RFC 7693 §3.2 final-block flag. Refuses a wiped
+/// state and traps if total compressed bytes (including the 64-byte padded key block in keyed mode)
+/// would exceed `std.u64.MAX`.
+pub fn Blake2s.update(mut h: Blake2s, data: [u8]) requires !h.wiped {
+    let n: u64 = data.len()
+    if n == 0 { return }
+    let fill: u64 = h.fill
+    let room: u64 = BLAKE2S_BLOCK_LEN - fill
+    if n <= room {
+        b2s_len_ok(h.total + fill, n)
+        sha512_copy_lt128(mut h.block, fill, data)
+        h.fill = fill + n
+        return
+    }
+    b2s_update_blocks(mut h, data)
+}
+
+/// Overwrites the chaining state and partial block of `h` in place, clears counters and `out_len`,
+/// and marks `h` wiped. Idempotent: wiping an already wiped state is safe.
+pub fn Blake2s.wipe(mut h: Blake2s) {
+    std.mem.volatile_zero(mut h.block)
+    sha_wipe_u32_8(mut h.state)
+    h.fill = 0
+    h.total = 0
+    h.out_len = 0
+    h.wiped = true
+}
+
+/// Explicitly copies a running `Blake2s` state; callers should wipe both copies when keyed or
+/// processing sensitive input.
+@inline
+pub fn Blake2s.fork(h: Blake2s) -> Blake2s {
+    Blake2s {
+        state: h.state,
+        block: h.block,
+        fill: h.fill,
+        total: h.total,
+        out_len: h.out_len,
+        wiped: h.wiped,
+    }
+}
+
+/// Finalizes `h` in place, writes `h.out_len()` bytes into `out[0..h.out_len()]` (leaving any
+/// trailing bytes untouched), and wipes `h`.
+pub fn Blake2s.finish_into_wipe(mut h: Blake2s, mut out: [u8])
+    requires !h.wiped && out.len >= h.out_len {
+    for i in h.fill..BLAKE2S_BLOCK_LEN { h.block[i] = 0u8 }
+    b2s_compress(mut h.state, h.block, 0, h.total + h.fill, 0xffff_ffffu32)
+    b2s_store_digest(h.state, mut out, h.out_len)
+    h.wipe()
+}
+
+/// Writes the digest of everything absorbed so far into `out` (`out.len() == h.out_len()`), leaving
+/// `h` usable and wiping temporary stack copies before returning.
+pub fn Blake2s.finish_into(h: Blake2s, mut out: [u8])
+    requires !h.wiped && out.len == h.out_len {
+    let st: [u32; 8] = h.state
+    if h.fill == BLAKE2S_BLOCK_LEN {
+        let fin_t: u64 = h.total + BLAKE2S_BLOCK_LEN
+        b2s_compress_blocks(mut st, h.block, fin_t, fin_t, 0xffff_ffffu32)
+    } else {
+        let blk: [u8; 64] = [0u8; 64]
+        if h.fill > 0 { sha512_copy_lt128(mut blk, 0, h.block[0..h.fill]) }
+        let fin_t: u64 = h.total + h.fill
+        b2s_compress_blocks(mut st, blk, fin_t, fin_t, 0xffff_ffffu32)
+        std.mem.volatile_zero(mut blk)
+    }
+    b2s_store_digest(st, mut out, h.out_len)
+    sha_wipe_u32_8(mut st)
+}
+
+/// Finishes a 32-byte `Blake2s` in place, wipes `h`, and returns the 32-byte digest.
+/// For digest lengths other than `32`, call [[Blake2s.finish_into]] or [[Blake2s.finish_into_wipe]].
+pub fn Blake2s.finish(mut h: Blake2s) -> [u8; 32]
+    requires !h.wiped && h.out_len == BLAKE2S_OUT_LEN {
+    let out: [u8; 32] = [0u8; 32]
+    h.finish_into_wipe(mut out)
+    out
+}
+
+impl Wipe for Blake2s {
+    @inline fn wipe_in_place(mut x: Self) { x.wipe() }
+    @inline fn wipe_blank() -> Self {
+        Blake2s {
+            state: [0u32; 8],
+            block: [0u8; 64],
+            fill: 0,
+            total: 0,
+            out_len: 0,
+            wiped: true,
+        }
+    }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) {
+        dst.wipe()
+        for i in 0..8 { dst.state[i] = src.state[i] }
+        let _ = std.slice.copy_bytes(mut dst.block, src.block)
+        dst.fill = src.fill
+        dst.total = src.total
+        dst.out_len = src.out_len
+        dst.wiped = src.wiped
+        src.wipe()
+    }
+}
+
+/// Unkeyed one-shot RFC 7693 BLAKE2s core after validating `out.len()`.
+priv fn b2s_oneshot_unkeyed_into(data: [u8], mut out: [u8])
+    requires out.len >= 1 && out.len <= BLAKE2S_OUT_LEN {
+    let olen: u64 = out.len()
+    let st: [u32; 8] = b2s_init_state(0, olen)
+    let n: u64 = data.len()
+    if n == 0 {
+        b2s_compress_blocks(mut st, B2S_ZERO_BLOCK, 0, 0, 0xffff_ffffu32)
+    } else if (n & 63u64) == 0u64 {
+        b2s_compress_blocks(mut st, data, BLAKE2S_BLOCK_LEN, n, 0xffff_ffffu32)
+    } else if n < BLAKE2S_BLOCK_LEN {
+        let blk: [u8; 64] = [0u8; 64]
+        sha512_copy_lt128(mut blk, 0, data)
+        b2s_compress_blocks(mut st, blk, n, n, 0xffff_ffffu32)
+        std.mem.volatile_zero(mut blk)
+    } else if n < 128u64 {
+        let pair: [u8; 128] = [0u8; 128]
+        sha512_copy_lt128(mut pair, 0, data[0..64])
+        sha512_copy_lt128(mut pair, 64, data[64..n])
+        b2s_compress_blocks(mut st, pair, BLAKE2S_BLOCK_LEN, n, 0xffff_ffffu32)
+        std.mem.volatile_zero(mut pair)
+    } else {
+        let full: u64 = n & ~63u64
+        b2s_compress_blocks(mut st, data[0..full], BLAKE2S_BLOCK_LEN, full, 0u32)
+        let blk: [u8; 64] = [0u8; 64]
+        sha512_copy_lt128(mut blk, 0, data[full..n])
+        b2s_compress_blocks(mut st, blk, n, n, 0xffff_ffffu32)
+        std.mem.volatile_zero(mut blk)
+    }
+    b2s_store_digest(st, mut out, olen)
+    sha_wipe_u32_8(mut st)
+}
+
+/// Keyed one-shot RFC 7693 BLAKE2s core after validating non-empty `key.len()` and `out.len()`.
+priv fn b2s_oneshot_keyed_into(key: [u8], data: [u8], mut out: [u8])
+    requires key.len >= 1 && key.len <= BLAKE2S_MAX_KEY_LEN && out.len >= 1 && out.len <= BLAKE2S_OUT_LEN {
+    let klen: u64 = key.len()
+    let olen: u64 = out.len()
+    let n: u64 = data.len()
+    b2s_len_ok(BLAKE2S_BLOCK_LEN, n)
+    let st: [u32; 8] = b2s_init_state(klen, olen)
+    if n == 0 {
+        let kblk: [u8; 64] = [0u8; 64]
+        sha512_copy_lt128(mut kblk, 0, key)
+        b2s_compress_blocks(mut st, kblk, BLAKE2S_BLOCK_LEN, BLAKE2S_BLOCK_LEN, 0xffff_ffffu32)
+        std.mem.volatile_zero(mut kblk)
+    } else if n <= BLAKE2S_BLOCK_LEN {
+        let pair: [u8; 128] = [0u8; 128]
+        sha512_copy_lt128(mut pair, 0, key)
+        sha512_copy_lt128(mut pair, 64, data)
+        b2s_compress_blocks(mut st, pair, BLAKE2S_BLOCK_LEN, BLAKE2S_BLOCK_LEN + n, 0xffff_ffffu32)
+        std.mem.volatile_zero(mut pair)
+    } else {
+        let kblk: [u8; 64] = [0u8; 64]
+        sha512_copy_lt128(mut kblk, 0, key)
+        b2s_compress_blocks(mut st, kblk, BLAKE2S_BLOCK_LEN, BLAKE2S_BLOCK_LEN, 0u32)
+        std.mem.volatile_zero(mut kblk)
+        if (n & 63u64) == 0u64 {
+            b2s_compress_blocks(mut st, data, 128u64, BLAKE2S_BLOCK_LEN + n, 0xffff_ffffu32)
+        } else {
+            let full: u64 = n & ~63u64
+            b2s_compress_blocks(mut st, data[0..full], 128u64, BLAKE2S_BLOCK_LEN + full, 0u32)
+            let blk: [u8; 64] = [0u8; 64]
+            sha512_copy_lt128(mut blk, 0, data[full..n])
+            let fin_t: u64 = BLAKE2S_BLOCK_LEN + n
+            b2s_compress_blocks(mut st, blk, fin_t, fin_t, 0xffff_ffffu32)
+            std.mem.volatile_zero(mut blk)
+        }
+    }
+    b2s_store_digest(st, mut out, olen)
+    sha_wipe_u32_8(mut st)
+}
+
+/// Computes unkeyed BLAKE2s-256(`data`) in one call with zero heap allocations, wiping temporary
+/// stack state before returning.
+@inline
+pub fn blake2s_256(data: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    b2s_oneshot_unkeyed_into(data, mut out)
+    out
+}
+
+/// Computes keyed BLAKE2s-256(`key`, `data`) in one call with zero heap allocations, wiping
+/// temporary stack state before returning. Fails [[Blake2sError.InvalidKeyLength]] when
+/// `key.len() > 32`.
+@inline
+pub fn blake2s_256_keyed(key: [u8], data: [u8]) -> [u8; 32] fails { Blake2sError } {
+    if key.len() > BLAKE2S_MAX_KEY_LEN { fail .InvalidKeyLength }
+    let out: [u8; 32] = [0u8; 32]
+    if key.len() == 0 {
+        b2s_oneshot_unkeyed_into(data, mut out)
+    } else {
+        b2s_oneshot_keyed_into(key, data, mut out)
+    }
+    out
+}
+
+/// Computes unkeyed BLAKE2s(`data`) of length `out.len()` (`1..=32`) directly into `out` with zero
+/// heap allocations, wiping temporary stack state before returning. Fails
+/// [[Blake2sError.InvalidOutputLength]] without modifying `out` when `out.len()` is `0` or `> 32`.
+@inline
+pub fn blake2s_into(data: [u8], mut out: [u8]) fails { Blake2sError } {
+    let olen: u64 = out.len()
+    if olen == 0 || olen > BLAKE2S_OUT_LEN { fail .InvalidOutputLength }
+    b2s_oneshot_unkeyed_into(data, mut out)
+}
+
+/// Computes keyed BLAKE2s(`key`, `data`) of length `out.len()` (`1..=32`) directly into `out` with
+/// zero heap allocations, wiping temporary stack state before returning. Fails
+/// [[Blake2sError.InvalidKeyLength]] when `key.len() > 32`, then
+/// [[Blake2sError.InvalidOutputLength]] when `out.len()` is `0` or `> 32`, without modifying `out`.
+@inline
+pub fn blake2s_keyed_into(key: [u8], data: [u8], mut out: [u8]) fails { Blake2sError } {
+    if key.len() > BLAKE2S_MAX_KEY_LEN { fail .InvalidKeyLength }
+    let olen: u64 = out.len()
+    if olen == 0 || olen > BLAKE2S_OUT_LEN { fail .InvalidOutputLength }
+    if key.len() == 0 {
+        b2s_oneshot_unkeyed_into(data, mut out)
+    } else {
+        b2s_oneshot_keyed_into(key, data, mut out)
+    }
+}
+
+/// Computes keyed BLAKE2s(`key`, `data`) returning an owned `out_len`-byte (`1..=32`) digest.
+/// Fails [[Blake2sError.InvalidKeyLength]] when `key.len() > 32`, then
+/// [[Blake2sError.InvalidOutputLength]] when `out_len` is `0` or `> 32`, before allocating.
+pub fn blake2s_keyed(key: [u8], data: [u8], out_len: u64) -> Vec<u8> fails { Blake2sError } {
+    if key.len() > BLAKE2S_MAX_KEY_LEN { fail .InvalidKeyLength }
+    if out_len == 0 || out_len > BLAKE2S_OUT_LEN { fail .InvalidOutputLength }
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0, out_len)
+    if key.len() == 0 {
+        b2s_oneshot_unkeyed_into(data, mut dst)
+    } else {
+        b2s_oneshot_keyed_into(key, data, mut dst)
+    }
+    out
+}
+
+/// Computes unkeyed BLAKE2s(`data`) returning an owned `out_len`-byte (`1..=32`) digest.
+/// Fails [[Blake2sError.InvalidOutputLength]] when `out_len` is `0` or `> 32`, before allocating.
+pub fn blake2s(data: [u8], out_len: u64) -> Vec<u8> fails { Blake2sError } {
+    if out_len == 0 || out_len > BLAKE2S_OUT_LEN { fail .InvalidOutputLength }
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0, out_len)
+    b2s_oneshot_unkeyed_into(data, mut dst)
+    out
+}

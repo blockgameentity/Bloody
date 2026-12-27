@@ -1,0 +1,180 @@
+/// Zero-allocation Lo-Fi & Character Stereo FX (`GritFx`):
+/// 1. **Sample-rate decimator** (`downsample >= 1.0`): fractional zero-order hold (`4.0` = 12 kHz SP-1200 crunch).
+/// 2. **Bit-depth crusher** (`bits in [1.5..24.0]`): mid-tread uniform quantizer (`0.0` stays dead silent!).
+/// 3. **Soft tape saturation** (`drive in [0.0..1.0]`): 2x oversampled asymmetric `TapeSaturator` + 10 Hz DC guard.
+/// 4. **2-tap LFO stereo chorus** (`chorus_mix in [0.0..1.0]`): Dimension-D inspired antiphase quadrature
+///    dual-tap 4-point Hermite fractional delay chorus (`7.5 ms` & `11.8 ms` center taps).
+namespace audio
+
+priv const GRIT_CHORUS_CAP: u64 = 2048
+priv const GRIT_CHORUS_MASK: u64 = 2047
+priv const GRIT_TAP1: f32 = 360.0
+priv const GRIT_TAP2: f32 = 566.0
+
+pub struct GritFx {
+    priv bits: f32
+    priv quant_levels: f32
+    priv downsample: f32
+    priv hold_step: f32
+    priv hold_acc: f32
+    priv hold_l: f32
+    priv hold_r: f32
+    priv latched: bool
+
+    priv drive: f32
+    priv sat: TapeSaturator
+
+    priv chorus_mix: f32
+    priv chorus_rate_hz: f32
+    priv chorus_depth_samps: f32
+    priv lfo_phase: f32
+    priv buf_l: Vec<f32>
+    priv buf_r: Vec<f32>
+    priv head: u64
+}
+
+/// Pre-allocates the 2048-frame stereo chorus ring once; all processing methods are
+/// zero-allocation.
+pub fn GritFx.new(bits: f32, downsample: f32, drive: f32, chorus_mix: f32) -> GritFx {
+    let fx = GritFx {
+        bits: 24.0
+        quant_levels: 8388608.0
+        downsample: 1.0
+        hold_step: 1.0
+        hold_acc: 0.0
+        hold_l: 0.0
+        hold_r: 0.0
+        latched: false
+        drive: 0.0
+        sat: TapeSaturator.new()
+        chorus_mix: 0.0
+        chorus_rate_hz: 0.65
+        chorus_depth_samps: 115.0
+        lfo_phase: 0.0
+        buf_l: Vec.filled(GRIT_CHORUS_CAP, 0.0)
+        buf_r: Vec.filled(GRIT_CHORUS_CAP, 0.0)
+        head: 0
+    }
+    fx.set_params(bits, downsample, drive, chorus_mix)
+    fx
+}
+
+pub fn GritFx.default() -> GritFx {
+    GritFx.new(24.0, 1.0, 0.0, 0.0)
+}
+
+pub fn GritFx.set_params(mut fx: GritFx, bits: f32, downsample: f32, drive: f32, chorus_mix: f32) {
+    let b = clamp_f32(bits, 1.5, 24.0)
+    fx.bits = b
+    fx.quant_levels = fast_exp2(b - 1.0)
+    let ds = clamp_f32(downsample, 1.0, 64.0)
+    fx.downsample = ds
+    fx.hold_step = 1.0 / ds
+    fx.drive = clamp_f32(drive, 0.0, 1.0)
+    fx.chorus_mix = clamp_f32(chorus_mix, 0.0, 1.0)
+}
+
+pub fn GritFx.set_chorus(mut fx: GritFx, rate_hz: f32, depth_ms: f32, mix: f32) {
+    fx.chorus_rate_hz = clamp_f32(rate_hz, 0.05, 8.0)
+    // Leave half a millisecond at the shortest tap so its sweep never flattens at the Hermite floor.
+    let max_depth = GRIT_TAP1 - 0.0005 * SR_F32
+    fx.chorus_depth_samps = clamp_f32(depth_ms * 0.001 * SR_F32, 0.0001 * SR_F32, max_depth)
+    fx.chorus_mix = clamp_f32(mix, 0.0, 1.0)
+}
+
+pub fn GritFx.reset(mut fx: GritFx) {
+    fx.hold_acc = 0.0
+    fx.hold_l = 0.0
+    fx.hold_r = 0.0
+    fx.latched = false
+    fx.sat = TapeSaturator.new()
+    fx.lfo_phase = 0.0
+    fx.head = 0
+    for i in 0..GRIT_CHORUS_CAP {
+        fx.buf_l[i] = 0.0
+        fx.buf_r[i] = 0.0
+    }
+}
+
+priv fn grit_crush_sample(x: f32, bits: f32, levels: f32) -> f32 {
+    if !std.f32.is_finite(x) { return 0.0 }
+    if bits >= 23.95 { return x }
+    let xc = clamp_f32(x, -1.5, 1.5)
+    std.f32.floor(xc * levels + 0.5) / levels
+}
+
+@inline
+priv fn grit_hermite_tap(buf: [f32], head: u64, delay_f: f32) -> f32 {
+    let delay = clamp_f32(delay_f, 2.0, (GRIT_CHORUS_CAP - 4).to_f32())
+    hermite_tap(buf, 0, GRIT_CHORUS_CAP, head, delay)
+}
+
+/// Processes one stereo frame `(l, r)` through decimator -> bitcrusher -> soft tape saturator -> 2-tap chorus.
+pub fn GritFx.step(mut fx: GritFx, l: f32, r: f32) -> (f32, f32) {
+    // 1. Fractional zero-order hold sample-rate decimator.
+    if fx.downsample <= 1.0005 {
+        fx.hold_l = l
+        fx.hold_r = r
+        fx.hold_acc = 0.0
+        fx.latched = true
+    } else if !fx.latched {
+        fx.hold_l = l
+        fx.hold_r = r
+        fx.latched = true
+        fx.hold_acc = 0.0
+    } else {
+        fx.hold_acc = fx.hold_acc + fx.hold_step
+        if fx.hold_acc >= 1.0 {
+            fx.hold_l = l
+            fx.hold_r = r
+            fx.hold_acc = fx.hold_acc - std.f32.floor(fx.hold_acc)
+        }
+    }
+
+    // 2. Mid-tread bit-depth crusher (0.0 maps strictly to 0.0).
+    let cr_l = grit_crush_sample(fx.hold_l, fx.bits, fx.quant_levels)
+    let cr_r = grit_crush_sample(fx.hold_r, fx.bits, fx.quant_levels)
+
+    // 3. At zero drive, keep the halfband filters and DC blocker in phase across bypass.
+    let (sat_l, sat_r) = fx.sat.step(cr_l, cr_r, fx.drive, fx.drive * 0.75)
+
+    // 4. Two-tap quadrature/antiphase LFO stereo chorus.
+    let w_idx = fx.head & GRIT_CHORUS_MASK
+    fx.buf_l[w_idx] = denorm_guard(sat_l)
+    fx.buf_r[w_idx] = denorm_guard(sat_r)
+    fx.head = (w_idx + 1) & GRIT_CHORUS_MASK
+
+    fx.lfo_phase = wrap01(fx.lfo_phase + fx.chorus_rate_hz / SR_F32)
+    if fx.chorus_mix <= 0.001 {
+        return (sat_l, sat_r)
+    }
+
+    let s1 = fast_sin01(fx.lfo_phase) * fx.chorus_depth_samps
+    let s2 = fast_sin01(wrap01(fx.lfo_phase + 0.25)) * fx.chorus_depth_samps * 0.82
+    let bl = fx.buf_l.view_of()
+    let br = fx.buf_r.view_of()
+
+    // Tap 1 & Tap 2 move in antiphase between L and R for wide Dimension-D stereo spread that sums mono-clean!
+    let l_t1 = grit_hermite_tap(bl, w_idx, GRIT_TAP1 + s1)
+    let l_t2 = grit_hermite_tap(br, w_idx, GRIT_TAP2 + s2)
+    let r_t1 = grit_hermite_tap(br, w_idx, GRIT_TAP1 - s1)
+    let r_t2 = grit_hermite_tap(bl, w_idx, GRIT_TAP2 - s2)
+
+    let wet_l = 0.58 * l_t1 + 0.42 * l_t2
+    let wet_r = 0.58 * r_t1 + 0.42 * r_t2
+    let mix = fx.chorus_mix
+    let dry_g = 1.0 - 0.38 * mix
+    let wet_g = 0.68 * mix
+    (sat_l * dry_g + wet_l * wet_g, sat_r * dry_g + wet_r * wet_g)
+}
+
+/// Processes an interleaved stereo `Buffer` in place with strictly zero heap allocations.
+pub fn GritFx.process_buffer(mut fx: GritFx, mut buf: Buffer) {
+    let frames = buf.frames()
+    for i in 0..frames {
+        let idx = i * 2
+        let (ol, or_s) = fx.step(buf.samples[idx], buf.samples[idx + 1])
+        buf.samples[idx] = ol
+        buf.samples[idx + 1] = or_s
+    }
+}

@@ -1,0 +1,227 @@
+/// Shared POSIX private cache directory traversal and bounded memo file reads.
+namespace blood.host
+
+/// Outcome of opening a private `0o700` cache subdirectory via [[open_private_cache_dir]].
+pub enum PrivateCacheDir {
+    Open { dir: std.os.DirFd, euid: u32, root: str },
+    Missing,
+    Invalid,
+}
+
+priv linear enum ChildDirOpen {
+    Open(std.os.DirFd, std.sys.CStat),
+    Missing,
+    Invalid,
+}
+
+/// Normalizes `raw` into an absolute POSIX cache root path with no trailing or repeated slashes and
+/// no `.` or `..` segments, returning `.None` outside Linux and macOS.
+///
+/// Trailing `/` separators are trimmed before checking for interior `//`. On macOS, `/tmp`, `/var`,
+/// and paths beneath them are remapped to `/private/tmp` and `/private/var`. Each segment is
+/// checked with [[is_single_cache_component]] under `.Posix`, so literal `\` stays allowed in
+/// ancestor components. Unlike [[cache_override_dir]], this function does not duplicate
+/// environment-variable whitespace or control-byte filtering.
+pub fn normalize_private_cache_root(raw: str) -> Option<str> {
+    if !(std.os.target() is .Linux | .MacOs) { return .None }
+    let trimmed = std.path.trim_dir_in(.Posix, raw)
+    let clean = if std.os.target() is .MacOs
+        && (trimmed == "/tmp" || trimmed.starts_with("/tmp/")
+            || trimmed == "/var" || trimmed.starts_with("/var/"))
+    {
+        "/private$trimmed"
+    } else {
+        trimmed
+    }
+    if clean == "" || clean == "/" || !clean.starts_with("/") || clean.contains("//") {
+        return .None
+    }
+    let rest = clean[1..clean.len()]
+    let seg_start = 0u64
+    for i in 0..(rest.len() + 1) {
+        if i == rest.len() || rest.byte(i) == '/' {
+            let seg = rest[seg_start..i]
+            if seg == "" || seg == "." || seg == ".." || !is_single_cache_component(.Posix, seg) {
+                return .None
+            }
+            seg_start = i + 1
+        }
+    }
+    .Some(clean)
+}
+
+priv fn open_cache_child_dir(
+    parent: std.os.DirFd,
+    seg: str,
+    create: StageDir.Create,
+    euid: u32,
+    parent_st: std.sys.CStat,
+) -> ChildDirOpen needs { std.os.Libc } {
+    let (child, created) = try {
+        (parent.open_dir_at_nofollow_bytes(seg)?, false)
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENOENT { return .Invalid }
+            if std.sys.stat_uid(parent_st) != euid
+                && (std.sys.stat_mode(parent_st) & STICKY_BIT) == 0
+            {
+                return .Invalid
+            }
+            if create is .Existing { return .Missing }
+            let made = try {
+                parent.mkdir_at_bytes(seg, PRIVATE_DIR_CREATE_MODE)?
+                true
+            } catch {
+                std.os.Errno { code: mk_code } => {
+                    if mk_code == std.os.EEXIST { false } else { return .Invalid }
+                }
+            }
+            let reopened = try {
+                parent.open_dir_at_nofollow_bytes(seg)?
+            } catch {
+                std.os.Errno { .. } => return .Invalid
+            }
+            (move reopened, made)
+        }
+    }
+    let st = try { child.borrow().fstat()? } catch {
+        std.os.Errno { .. } => {
+            std.os.DirFd.close_quiet(move child)
+            return .Invalid
+        }
+    }
+    let uid = std.sys.stat_uid(st)
+    if created && uid == euid && !is_private_dir_mode_uid(std.sys.stat_mode(st), uid, euid) {
+        try { std.os.fchmod(child.borrow().raw_fd(), PRIVATE_DIR_CREATE_MODE)? } catch {
+            std.os.Errno { .. } => {
+                std.os.DirFd.close_quiet(move child)
+                return .Invalid
+            }
+        }
+        st = try { child.borrow().fstat()? } catch {
+            std.os.Errno { .. } => {
+                std.os.DirFd.close_quiet(move child)
+                return .Invalid
+            }
+        }
+    }
+    .Open(move child, st)
+}
+
+/// Walks `cache_dir` from `/` without following symlinks, checks every ancestor with
+/// [[is_safe_cache_ancestor]], and opens `subdir` as an exact `0o700` directory owned by the
+/// current effective UID.
+///
+/// On `.Open`, `root` is the normalized `cache_dir` from [[normalize_private_cache_root]].
+/// `.Missing` is returned only under `.Existing` when a missing segment sits beneath verified
+/// ancestors whose deepest existing parent is `euid`-owned or carries [[STICKY_BIT]]; a failed
+/// `mkdir_at_bytes` under `.CreateMissing` returns `.Invalid`.
+pub fn open_private_cache_dir(
+    cache_dir: str,
+    subdir: str,
+    create: StageDir.Create = .Existing,
+) -> PrivateCacheDir needs { std.os.Libc } {
+    let .Some(root) = normalize_private_cache_root(cache_dir) else { return .Invalid }
+    if !StageDir.is_valid_leaf_in(.Posix, subdir) { return .Invalid }
+    let .Some(euid) = std.os.current_euid() else { return .Invalid }
+    let cur = try { std.os.DirFd.open_dir_nofollow("/")? } catch {
+        std.os.Errno { .. } => return .Invalid
+    }
+    let cur_st = try { cur.borrow().fstat()? } catch {
+        std.os.Errno { .. } => {
+            std.os.DirFd.close_quiet(move cur)
+            return .Invalid
+        }
+    }
+    if !is_safe_cache_ancestor(cur_st, euid) {
+        std.os.DirFd.close_quiet(move cur)
+        return .Invalid
+    }
+    let rest = root[1..root.len()]
+    let seg_start = 0u64
+    for i in 0..(rest.len() + 1) {
+        if i == rest.len() || rest.byte(i) == '/' {
+            let seg = rest[seg_start..i]
+            match open_cache_child_dir(cur, seg, create, euid, cur_st) {
+                .Open(next, next_st) => {
+                    if !is_safe_cache_ancestor(next_st, euid) {
+                        std.os.DirFd.close_quiet(move next)
+                        std.os.DirFd.close_quiet(move cur)
+                        return .Invalid
+                    }
+                    std.os.DirFd.close_quiet(move cur)
+                    cur = move next
+                    cur_st = next_st
+                }
+                .Missing => {
+                    std.os.DirFd.close_quiet(move cur)
+                    return .Missing
+                }
+                .Invalid => {
+                    std.os.DirFd.close_quiet(move cur)
+                    return .Invalid
+                }
+            }
+            seg_start = i + 1
+        }
+    }
+    let leaf = open_cache_child_dir(cur, subdir, create, euid, cur_st)
+    std.os.DirFd.close_quiet(move cur)
+    match move leaf {
+        .Open(dir, st) => {
+            if !is_private_dir_mode_uid(std.sys.stat_mode(st), std.sys.stat_uid(st), euid) {
+                std.os.DirFd.close_quiet(move dir)
+                return .Invalid
+            }
+            .Open { dir: move dir, euid, root }
+        }
+        .Missing => .Missing,
+        .Invalid => .Invalid,
+    }
+}
+
+/// Reads a non-empty regular memo file `leaf` beneath `dir` without following symlinks, bounded to
+/// `max_bytes` and returning `.None` outside Linux and macOS.
+///
+/// Requires `leaf` to pass [[StageDir.is_valid_leaf_in]] under `.Posix`, ownership by `owner_uid`,
+/// `nlink == 1`, exact permission bits `0o400` or `0o600`, and a final byte count matching the
+/// initial `fstat` size.
+pub fn read_private_memo_at(
+    dir: std.os.DirFd,
+    leaf: str,
+    owner_uid: u32,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if !(std.os.target() is .Linux | .MacOs) { return .None }
+    if !StageDir.is_valid_leaf_in(.Posix, leaf) { return .None }
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = try { dir.open_at_bytes(leaf, flags, 0)? } catch {
+        std.os.Errno { .. } => return .None
+    }
+    defer std.os.close_quiet(move fd)
+    let st = try { fd.borrow().fstat()? } catch {
+        std.os.Errno { .. } => return .None
+    }
+    if !(std.sys.stat_meta(st).kind is .File) { return .None }
+    let size_i = std.sys.stat_size(st)
+    if size_i <= 0 { return .None }
+    let len = size_i.to_u64()
+    if len > max_bytes { return .None }
+    if std.sys.stat_uid(st) != owner_uid || std.sys.stat_nlink(st) != 1 { return .None }
+    let perm = std.sys.stat_mode(st).to_u32() & STAGE_PERM_MASK
+    if perm != 0o400 && perm != 0o600 { return .None }
+    let init_cap = if len < STAGE_READ_INIT_CAP { len + 1 } else { STAGE_READ_INIT_CAP }
+    let buf: Vec<u8> = Vec.with_capacity(init_cap)
+    let limit = len + 1
+    loop {
+        let remaining = limit - buf.len()
+        if remaining == 0 { break }
+        let step = if remaining < STAGE_READ_INIT_CAP { remaining } else { STAGE_READ_INIT_CAP }
+        let got = try { buf.read_from_fd_upto(fd, step)? } catch {
+            std.os.Errno { .. } => return .None
+        }
+        if got == 0 { break }
+    }
+    if buf.len() != len { return .None }
+    .Some(move buf)
+}

@@ -1,0 +1,1787 @@
+/// Regression tests for the storage and recovery audit: WAL bit-rot inside zero-filled values,
+/// first-open crashes, write-before-flush ordering, manifest repair against the WAL, `u32` length
+/// caps, re-verification of `Pread` and remapped blocks, exclusive temp files, cross-handle
+/// snapshots, and `WriteBatch` overflow.
+namespace kv
+
+priv fn da_open(dir: str, opts: Config) -> std.Result<KvDb, Error> needs { std.sys.Fs } {
+    try { std.Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? } }
+    catch { e => std.Result<KvDb, Error>.Err { error: e } }
+}
+
+priv fn da_refused(dir: str, opts: Config) -> Option<Error> needs { std.sys.Fs } {
+    match da_open(dir, opts) {
+        std.Result.Ok { value: d } => { d.close_quiet(); Option<Error>.None }
+        std.Result.Err { error } => Option<Error>.Some { value: error }
+    }
+}
+
+priv fn da_holds(mut db: KvDb, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    match db.get(key)? {
+        Option.Some { value } => std.bytes.eq(value.view_of(), want)
+        Option.None => false
+    }
+}
+
+priv fn da_close(move db: KvDb, fault: Option<Error>) needs { std.sys.Fs } fails { Error } {
+    db.close()?
+    if fault is Option.Some { value: e } { fail e }
+}
+
+/// Flips bit `mask` of byte `at` in place through a second descriptor, as bit rot on the disk
+/// would: the handle's own descriptor and any later map see the changed byte.
+priv fn da_flip_in_place(path: str, at: u64, mask: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now: Vec<u8> = std.sys.Fs.read(path)?
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    let patch: Vec<u8> = [now[at] ^ mask]
+    let wrote: std.Result<u64, std.sys.IoError> = try { std.Result.Ok { value: std.sys.Fs.write_at(fd, at, patch.view_of())? } } catch { e => std.Result.Err { error: e } }
+    std.sys.Fs.close(move fd)?
+    match wrote {
+        std.Result.Ok { .. } => (),
+        std.Result.Err { error: e } => fail e,
+    }
+}
+
+// A 1-bit flip inside a frame whose value is all zeros was read as a lost sector and cut
+// off as a torn tail, taking every later Stable frame with it.
+
+test "a flipped bit in a zero-filled WAL value fails Corrupt and never truncates the Stable frames after it" {
+    provide { std.sys.MemFs } {
+        let opts: Config = Config { durability: Durability.Stable, auto_compact: false }
+        let zeros: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
+        let db: KvDb = KvDb.open_with("/rot", opts)?
+        let wp: str = db.active_wal_path()
+        let wrote: Option<Error> = try {
+            db.put(b"a", b"1")?
+            db.put(b"zeros", zeros.view_of())?
+            db.put(b"b", b"2")?
+            db.put(b"c", b"3")?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move db, wrote)?
+        let whole: Vec<u8> = std.sys.Fs.read(wp)?
+        // Every sector after the first starts with its mark, and one of them carries nothing but
+        // the value's zeros after it: the sector the old classifier took for a lost one.
+        let rot_sector: u64 = 0u64
+        let s: u64 = WAL_SECTOR
+        while s < whole.len() {
+            assert whole[s] == WAL_SECTOR_MARK
+            if rot_sector == 0u64 && s + WAL_SECTOR <= whole.len() {
+                let all_zero: bool = true
+                for i: u64 in (s + 1u64)..(s + WAL_SECTOR) { if whole[i] != 0u8 { all_zero = false } }
+                if all_zero { rot_sector = s }
+            }
+            s += WAL_SECTOR
+        }
+        assert rot_sector > 0u64
+        // The untouched log replays every write.
+        let re: KvDb = KvDb.open_with("/rot", opts)?
+        let seen: Option<Error> = try {
+            assert da_holds(mut re, b"zeros", zeros.view_of())? && da_holds(mut re, b"c", b"3")?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move re, seen)?
+        let rotted: Vec<u8> = std.sys.Fs.read(wp)?
+        rotted[rot_sector + 100u64] = rotted[rot_sector + 100u64] ^ 1u8
+        std.sys.Fs.write(wp, rotted)?
+        assert da_refused("/rot", opts) is Option.Some { value: Error.Corrupt }
+        let after: Vec<u8> = std.sys.Fs.read(wp)?
+        assert std.bytes.eq(after.view_of(), rotted.view_of())
+        assert !std.sys.Fs.exists("${wp}.torn-3")?
+    }
+}
+
+test "a zero-extended tail inside one sector is torn, a flipped written frame is not, and a bad sector mark is damage" {
+    let first: WriteBatch = WriteBatch.new()
+    first.put(b"k", b"v")
+    let start: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(first.view_of(), 1u32, 1u64, ChecksumKind.Xxh64, mut start)
+    let nb: WriteBatch = WriteBatch.new()
+    nb.put(b"x", b"yz")
+    let next: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(nb.view_of(), 1u32, 2u64, ChecksumKind.Xxh64, mut next)
+    assert start.len() + next.len() < 480u64
+    // The file grew to the frame's end but only its header (or part of its body) landed.
+    for kept: u64 in [32u64, 40u64] {
+        let log: Vec<u8> = []
+        log.push_bytes(start.view_of())
+        log.push_bytes(next.view_range(0u64, kept))
+        while log.len() < start.len() + next.len() { log.push(0u8) }
+        let scan: WalScan = wal_scan_and_check(log.view_of(), 0u64)?
+        assert scan.frame_count == 1u64 && scan.had_torn_tail && scan.valid_end == start.len()
+    }
+    // A written frame with one flipped body bit keeps its tag: damage.
+    let log: Vec<u8> = []
+    log.push_bytes(start.view_of())
+    log.push_bytes(next.view_of())
+    log[start.len() + 34u64] = log[start.len() + 34u64] ^ 4u8
+    assert (try { let _ = wal_scan_and_check(log.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+    // A sector mark that is neither the mark nor a lost sector's zero is damage.
+    let big: Vec<u8> = Vec.filled<u8>(2000u64, 7u8)
+    let bb: WriteBatch = WriteBatch.new()
+    bb.put(b"big", big.view_of())
+    let bf: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(bb.view_of(), 1u32, 1u64, ChecksumKind.Xxh64, mut bf)
+    let phys: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_mark_into(bf.view_of(), 0u64, mut phys)
+    let good: Vec<u8> = owned_vec(phys.view_of())
+    assert wal_scan_and_check(good.view_of(), 0u64)?.frame_count == 1u64
+    let bad_mark: Vec<u8> = owned_vec(phys.view_of())
+    bad_mark[480u64] = 7u8
+    assert (try { let _ = wal_scan_and_check(bad_mark.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+}
+
+// A first open that failed between creating `wal-00000001.log` and writing `CURRENT` left a
+// directory every later open refused as `Corrupt`.
+
+priv fn da_boot_cut(cut: u64, crash: bool) -> bool needs { std.sim.Disk } {
+    let opts: Config = Config { auto_compact: false }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+    provide { std.sys.SimFs } {
+        match da_open("/boot", opts) {
+            std.Result.Ok { value: db } => db.close_quiet()
+            std.Result.Err { .. } => ()
+        }
+    }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    if crash { std.sim.Disk.crash(cut.wrapping_mul(0x9e37_79b9_7f4a_7c15u64)) }
+    provide { std.sys.SimFs } {
+        match da_open("/boot", opts) {
+            std.Result.Err { .. } => false
+            std.Result.Ok { value: db } => {
+                let ok: bool = try {
+                    db.put(b"k", b"v")?
+                    da_holds(mut db, b"k", b"v")? && db.count()? == 1u64
+                } catch { e => { let _: Error = e; false } }
+                let closed: bool = (try db.close()).is_ok()
+                ok && closed
+            }
+        }
+    }
+}
+
+test "a first open cut at any disk op, with or without a power loss after it, opens cleanly next time" {
+    for cut: u64 in 1u64..56u64 {
+        assert provide { std.sim.SimDisk } { da_boot_cut(cut, false) }
+        assert provide { std.sim.SimDisk } { da_boot_cut(cut, true) }
+    }
+}
+
+test "engine temp files without CURRENT are cleared, while any committed WAL, MANIFEST, or SST without CURRENT is refused untouched" {
+    provide { std.sys.MemFs } {
+        let opts: Config = Config { auto_compact: false }
+        std.sys.Fs.make_dir_all("/temponly")?
+        std.sys.Fs.write("/temponly/CURRENT.tmp", b"half")?
+        std.sys.Fs.write("/temponly/.CURRENT.blood-tmp-0-0", b"half")?
+        std.sys.Fs.write("/temponly/MANIFEST-00000001.tmp", b"half")?
+        let db: KvDb = KvDb.open_with("/temponly", opts)?
+        let wrote: Option<Error> = try { db.put(b"a", b"1")?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+        da_close(move db, wrote)?
+        assert !std.sys.Fs.exists("/temponly/CURRENT.tmp")?
+            && !std.sys.Fs.exists("/temponly/.CURRENT.blood-tmp-0-0")?
+            && !std.sys.Fs.exists("/temponly/MANIFEST-00000001.tmp")?
+        // Even a header-only WAL or an empty MANIFEST without CURRENT is refused untouched, never wiped.
+        std.sys.Fs.make_dir_all("/hdrwal")?
+        let hdr_only: Vec<u8> = wal_encode_seg_header(1u32, 1u64)
+        std.sys.Fs.write(wal_file_path("/hdrwal", 1u32), hdr_only)?
+        assert da_refused("/hdrwal", opts) is Option.Some { value: Error.Corrupt }
+        let got_hdr: Vec<u8> = std.sys.Fs.read(wal_file_path("/hdrwal", 1u32))?
+        assert std.bytes.eq(got_hdr.view_of(), hdr_only.view_of())
+        std.sys.Fs.make_dir_all("/emptyman")?
+        let fresh: ManifestState = ManifestState.empty()
+        fresh.version_id = 2u32
+        fresh.next_file_id = 3u32
+        let mbytes: Vec<u8> = encode_manifest(fresh)
+        std.sys.Fs.write(manifest_file_path("/emptyman", 2u32), mbytes)?
+        assert da_refused("/emptyman", opts) is Option.Some { value: Error.Corrupt }
+        let got_man: Vec<u8> = std.sys.Fs.read(manifest_file_path("/emptyman", 2u32))?
+        assert std.bytes.eq(got_man.view_of(), mbytes.view_of())
+        // A WAL holding frames is data and refused untouched.
+        std.sys.Fs.make_dir_all("/withlog")?
+        let b: WriteBatch = WriteBatch.new()
+        b.put(b"x", b"y")
+        let frame: std.bytes.Bytes = std.bytes.Bytes.new()
+        wal_encode_frame_into(b.view_of(), 1u32, 1u64, ChecksumKind.Xxh64, mut frame)
+        let log: Vec<u8> = wal_encode_seg_header(1u32, 1u64)
+        log.push_bytes(frame.view_of())
+        std.sys.Fs.write(wal_file_path("/withlog", 1u32), log)?
+        assert da_refused("/withlog", opts) is Option.Some { value: Error.Corrupt }
+        let got_log: Vec<u8> = std.sys.Fs.read(wal_file_path("/withlog", 1u32))?
+        assert std.bytes.eq(got_log.view_of(), log.view_of())
+        // So is a table.
+        std.sys.Fs.make_dir_all("/withsst")?
+        std.sys.Fs.write(sst_file_path("/withsst", 2u32), b"table bytes")?
+        assert da_refused("/withsst", opts) is Option.Some { value: Error.Corrupt }
+        assert std.sys.Fs.exists(sst_file_path("/withsst", 2u32))?
+    }
+}
+
+// An automatic flush (or its compaction) failing after the WAL append reported a write as
+// failed that was already durable and visible.
+
+test "a failing automatic flush rejects the write before it touches the WAL or the memtable" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/autoflush"
+        let opts: Config = Config { memtable_bytes: 1024u64, auto_compact: false }
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let wp: str = db.active_wal_path()
+        let blocked: str = ""
+        let first: Option<Error> = try {
+            let i: u64 = 0u64
+            while db.stats().mem_bytes < 1024u64 {
+                let kb: Vec<u8> = std.bytes.of_str("k${i}")
+                db.put(kb.view_of(), b"0123456789abcdef0123456789abcdef")?
+                i += 1u64
+            }
+            // The write that filled the memtable did not flush it; the next write will, first.
+            assert db.stats().level_counts[0u64] == 0u32
+            // A directory where the flush's table goes makes that flush fail.
+            blocked = sst_file_path(dir, db.manifest.next_file_id)
+            try { std.sys.Fs.make_dir_all(blocked)?; std.sys.Fs.write(std.path.join(blocked, "x"), b"x")? } catch { _ => fail Error.Io }
+            let wal_len: u64 = try { std.sys.Fs.read(wp)?.len() } catch { _ => fail Error.Io }
+            let next_seq: u64 = db.stats().next_seq
+            assert (try { db.put(b"victim", b"1")?; false } catch { e => e is Error.Corrupt })
+            let batch: WriteBatch = WriteBatch.new()
+            batch.put(b"victim", b"2")
+            assert (try { db.write_batch(batch)?; false } catch { e => e is Error.Corrupt })
+            assert (try {
+                db.with_tx(|mut tx: WriteTx| -> std.Result<(), Error> {
+                    try { tx.put(b"victim", b"3")?; std.Result<(), Error>.Ok { value: () } } catch { e => std.Result<(), Error>.Err { error: e } }
+                })?
+                false
+            } catch { e => e is Error.Corrupt })
+            let wal_now: u64 = try { std.sys.Fs.read(wp)?.len() } catch { _ => fail Error.Io }
+            assert wal_now == wal_len && db.stats().next_seq == next_seq
+            assert !db.is_poisoned() && db.get(b"victim")? is Option.None
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move db, first)?
+        // Nothing of the refused writes comes back.
+        let re: KvDb = KvDb.open_with(dir, opts)?
+        let gone: Option<Error> = try {
+            assert re.get(b"victim")? is Option.None
+            try { std.sys.Fs.remove_tree(blocked)? } catch { _ => fail Error.Io }
+            re.put(b"victim", b"4")?
+            assert re.stats().level_counts[0u64] == 1u32 && da_holds(mut re, b"victim", b"4")?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move re, gone)?
+    }
+}
+
+// `repair_current` checked only the WAL's 32-byte header, so it adopted a newer manifest
+// whose log open then refused, over an older one that opens.
+
+test "repair_current skips a newer manifest whose WAL is damaged and adopts the older one that opens" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/repwal"
+        let opts: Config = Config { verify_on_open: VerifyMode.Full, auto_compact: false }
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let old_m: str = ""
+        let old_w: str = ""
+        let old_m_bytes: Vec<u8> = []
+        let old_w_bytes: Vec<u8> = []
+        let new_w: str = ""
+        let wrote: Option<Error> = try {
+            db.put(b"a", b"1")?
+            db.flush()?
+            db.put(b"b", b"2")?
+            old_m = db.active_manifest_path()
+            old_w = db.active_wal_path()
+            old_m_bytes = try { std.sys.Fs.read(old_m)? } catch { _ => fail Error.Io }
+            old_w_bytes = try { std.sys.Fs.read(old_w)? } catch { _ => fail Error.Io }
+            db.flush()?
+            db.put(b"c", b"3")?
+            new_w = db.active_wal_path()
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        let new_m: str = db.active_manifest_path()
+        da_close(move db, wrote)?
+        // Both states are on disk: the older manifest and its log, put back as a crash between
+        // the newer commit and its cleanup would leave them.
+        std.sys.Fs.write(old_m, old_m_bytes)?
+        std.sys.Fs.write(old_w, old_w_bytes)?
+        let wal: Vec<u8> = std.sys.Fs.read(new_w)?
+        wal[wal.len() - 12u64] = wal[wal.len() - 12u64] ^ 2u8
+        std.sys.Fs.write(new_w, wal)?
+        std.sys.Fs.remove(current_file_path(dir))?
+        let id: u32 = repair_current(dir)?
+        assert manifest_file_path(dir, id) == old_m
+        assert std.sys.Fs.exists("${new_m}.bad")?
+        let re: KvDb = KvDb.open_with(dir, opts)?
+        let seen: Option<Error> = try {
+            assert da_holds(mut re, b"a", b"1")? && da_holds(mut re, b"b", b"2")? && re.get(b"c")? is Option.None
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move re, seen)?
+    }
+}
+
+// Lengths the engine records as `u32` could wrap silently, and a `WriteBatch` op
+// count could trap on overflow.
+
+test "length caps leave u32 headroom and a WriteBatch that cannot hold an op fails instead of trapping or wrapping" {
+    // The largest key and value fit one block frame with room to spare; a value past the cap
+    // would not, and the builder refuses it before casting.
+    let empty: BlockBuilder = block_builder_new(4096u64)
+    assert block_builder_fits_frame(empty, block_builder_entry_cost(MAX_KEY_LEN, MAX_VAL_LEN))
+    assert !block_builder_fits_frame(empty, block_builder_entry_cost(MAX_KEY_LEN, 0xffff_ffffu64))
+    assert MAX_VAL_LEN < 0xffff_ffffu64 - MAX_KEY_LEN
+    // A full op count refuses the next op with Exhausted; the batch encodes nothing more.
+    let full: WriteBatch = WriteBatch { buf: std.bytes.Bytes.new(), op_count: 0xffff_ffffu32 }
+    full.put(b"k", b"v")
+    assert full.len() == 0xffff_ffffu32 && full.byte_len() == 0u64
+    assert full.fault() is Option.Some { value: Error.Exhausted }
+    let half: WriteBatch = WriteBatch { buf: std.bytes.Bytes.new(), op_count: 0x8000_0000u32 }
+    half.append_batch(WriteBatch { buf: std.bytes.Bytes.new(), op_count: 0x8000_0000u32 })
+    assert half.fault() is Option.Some { value: Error.Exhausted } && half.len() == 0x8000_0000u32
+    // A key past MAX_KEY_LEN fails the whole batch atomically: the good op before it is not written.
+    let long_key: Vec<u8> = Vec.filled<u8>(MAX_KEY_LEN + 1u64, 1u8)
+    let mixed: WriteBatch = WriteBatch.new()
+    mixed.put(b"good", b"1")
+    mixed.put(long_key.view_of(), b"2")
+    mixed.put(b"later", b"3")
+    assert mixed.len() == 1u32 && mixed.fault() is Option.Some { value: Error.KeyTooLarge }
+    provide { std.sys.MemFs } {
+        let db: KvDb = KvDb.open_with("/caps", Config { auto_compact: false })?
+        let r: Option<Error> = try {
+            assert (try { db.write_batch(mixed)?; false } catch { e => e is Error.KeyTooLarge })
+            assert (try { db.write_batch(full)?; false } catch { e => e is Error.Exhausted })
+            assert db.get(b"good")? is Option.None && db.stats().next_seq == 1u64
+            let bad: WriteBatch = WriteBatch.new()
+            bad.put(b"good", b"1")
+            bad.put(long_key.view_of(), b"2")
+            let grouped: Vec<WriteBatch> = [WriteBatch.new(), bad]
+            assert (try { db.write_group(grouped.view_of(), Durability.Stable)?; false } catch { e => e is Error.KeyTooLarge })
+            mixed.clear()
+            mixed.put(b"good", b"1")
+            db.write_batch(mixed)?
+            assert da_holds(mut db, b"good", b"1")?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move db, r)?
+    }
+}
+
+// A `Pread` block marked verified was never hashed again, though every read fetches it from
+// the disk anew; and `remap_tables` reopened files by name, kept those bits, and checked no blob seal.
+
+test "a block flipped on disk after a first Pread get is refused on the next get" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/pread_rot"
+        let opts: Config = Config { auto_compact: false, verify_on_open: VerifyMode.Fast }
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let r: Option<Error> = try {
+            db.put(b"k", b"0123456789abcdef")?
+            db.flush()?
+            assert da_holds(mut db, b"k", b"0123456789abcdef")?
+            // Block 0 starts the file: an 8-byte entry header, the key, its 8-byte trailer, then the
+            // value. Byte 20 is inside the value.
+            let sp: str = sst_file_path(dir, db.manifest.levels[0u64][0u64].id)
+            try { da_flip_in_place(sp, 20u64, 1u8)? } catch { _ => fail Error.Io }
+            assert (try { let _ = db.get(b"k")?; false } catch { e => e is Error.Corrupt })
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move db, r)?
+    }
+}
+
+// Streaming writers truncated a fixed `.tmp` name through whatever stood there, renamed an
+// open file, and `fs_refuse_symlink` passed any path it could not examine.
+
+test "streaming writers create their temp exclusively and never write through a planted link" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/planted"
+        let opts: Config = Config { auto_compact: false, blob_threshold: 64u64 }
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("/victim", b"precious")?
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let r: Option<Error> = try {
+            let big: Vec<u8> = Vec.filled<u8>(200u64, 9u8)
+            db.put(b"big", big.view_of())?
+            db.put(b"k", b"v")?
+            // The flush takes the next id for its table, then the one after for its blob file.
+            let sst_tmp: str = "${sst_file_path(dir, db.manifest.next_file_id)}.tmp"
+            let blob_tmp: str = "${blob_file_path(dir, db.manifest.next_file_id + 1u32)}.tmp"
+            try {
+                std.sys.Fs.link_os(std.path.OsPath.from_str("/victim"), std.path.OsPath.from_str(sst_tmp))?
+                std.sys.Fs.link_os(std.path.OsPath.from_str("/victim"), std.path.OsPath.from_str(blob_tmp))?
+            } catch { _ => fail Error.Io }
+            db.flush()?
+            assert da_holds(mut db, b"big", big.view_of())? && da_holds(mut db, b"k", b"v")?
+            let v: Vec<u8> = try { std.sys.Fs.read("/victim")? } catch { _ => fail Error.Io }
+            assert std.bytes.eq(v.view_of(), b"precious")
+            assert !(try { std.sys.Fs.exists(sst_tmp)? } catch { _ => fail Error.Io }) && !(try { std.sys.Fs.exists(blob_tmp)? } catch { _ => fail Error.Io })
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move db, r)?
+        // A directory, or anything that is not a regular file, is refused rather than passed.
+        std.sys.Fs.make_dir_all("/planted/sub")?
+        assert (try { fs_refuse_symlink("/planted/sub")?; false } catch { e => e is Error.Corrupt })
+        fs_refuse_symlink("/planted/missing")?
+        fs_refuse_symlink("/victim")?
+    }
+}
+
+/// Finishes a one-record blob file with the `cut`th disk op failing: either it is installed whole
+/// and reads back, or neither the `.tmp` nor the target is left behind, even when the failure
+/// comes after the rename (the directory sync).
+priv fn da_blob_finish_cut(cut: u64) -> bool needs { std.sim.Disk } {
+    provide { std.sys.SimFs } {
+        let made: bool = match (try std.sys.Fs.make_dir_all("/bw")) {
+            std.Result.Ok { .. } => true
+            std.Result.Err { .. } => false
+        }
+        if !made { return false }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+        let target: str = blob_file_path("/bw", 5u32)
+        let res: std.Result<bool, Error> = try {
+            let w: BlobFileWriter = BlobFileWriter.open("/bw", 5u32)?
+            let ptr: BlobPtr = try { w.add(b"key", 1u64, b"the value bytes")? } catch { e => { w.abort(); fail e } }
+            let (meta, ob) = w.finish()?
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+            let read: std.Result<bool, Error> = try {
+                blob_read_into(ob.backing, ptr, mut scratch, mut out)?
+                std.Result.Ok { value: std.bytes.eq(out.view_of(), b"the value bytes") && meta.record_count == 1u64 }
+            } catch { e => std.Result.Err { error: e } }
+            let OpenBlob { backing, .. } = ob
+            let _ = (try backing_close(move backing)).ok()
+            read
+        } catch { e => std.Result.Err { error: e } }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        let has_target: bool = match (try std.sys.Fs.exists(target)) {
+            std.Result.Ok { value } => value
+            std.Result.Err { .. } => true
+        }
+        let has_tmp: bool = match (try std.sys.Fs.exists("${target}.tmp")) {
+            std.Result.Ok { value } => value
+            std.Result.Err { .. } => true
+        }
+        match res {
+            std.Result.Ok { value } => value && has_target && !has_tmp
+            std.Result.Err { .. } => !has_target && !has_tmp
+        }
+    }
+}
+
+test "a blob file is installed whole or not at all whichever finish step fails" {
+    for cut: u64 in 1u64..8u64 {
+        assert provide { std.sim.SimDisk } { da_blob_finish_cut(cut) }
+    }
+}
+
+// Snapshot ids are per handle, so one handle's `Snapshot` could release another's pin.
+
+test "a snapshot from another handle, or from a closed one, cannot release this handle's pin" {
+    provide { std.sys.MemFs } {
+        let opts: Config = Config { auto_compact: false }
+        let a: KvDb = KvDb.open_with("/snap_a", opts)?
+        let b: KvDb = try { KvDb.open_with("/snap_b", opts)? } catch { e => { a.close()?; fail e } }
+        let b_put: Option<Error> = try {
+            b.put(b"kb", b"1")?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        if b_put is Option.Some { value: e } {
+            let a_err: Option<Error> = try { a.close()?; Option<Error>.None } catch { ae => Option<Error>.Some { value: ae } }
+            da_close(move b, a_err)?
+            fail e
+        }
+        let sa: Snapshot = a.snapshot()
+        let sb: Snapshot = b.snapshot()
+        let sb_seq: u64 = sb.seq()
+        let a_refused: bool = false
+        let a_kept: bool = false
+        let b_kept: bool = false
+        let b_freed: bool = false
+        match a.release_snapshot(move sb) {
+            std.Result.Err { error: back } => {
+                a_refused = sb_seq > 0u64 && back.seq() == sb_seq
+                a_kept = a.stats().active_snapshots == 1u64
+                b_kept = b.stats().active_snapshots == 1u64
+                match Snapshot.release_closed(move back) {
+                    std.Result.Err { error: still } => {
+                        b_kept = b_kept && still.seq() == sb_seq && b.stats().active_snapshots == 1u64
+                        match b.release_snapshot(move still) {
+                            std.Result.Ok { .. } => { b_freed = b.stats().active_snapshots == 0u64 }
+                            std.Result.Err { error: again } => {
+                                let _ = snapshot_unpin(move again)
+                                b_freed = false
+                            }
+                        }
+                    }
+                    std.Result.Ok { .. } => ()
+                }
+            }
+            std.Result.Ok { .. } => ()
+        }
+        let a_freed: bool = match a.release_snapshot(move sa) {
+            std.Result.Ok { .. } => a.stats().active_snapshots == 0u64
+            std.Result.Err { error: back } => {
+                let _ = snapshot_unpin(move back)
+                false
+            }
+        }
+        let a_res: Option<Error> = try { a.close()?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+        da_close(move b, a_res)?
+        assert a_refused && a_kept && b_kept && b_freed && a_freed
+        // A snapshot outliving its handle is refused by the next handle on the same directory.
+        let first: KvDb = KvDb.open_with("/snap_a", opts)?
+        let first_put: Option<Error> = try {
+            first.put(b"k1", b"1")?
+            first.put(b"k2", b"2")?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        if first_put is Option.Some { value: e } {
+            let _ = (try first.close()).ok()
+            fail e
+        }
+        let stale: Snapshot = first.snapshot()
+        let stale_seq: u64 = stale.seq()
+        let first_err: Option<Error> = try { first.close()?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+        let second_res: std.Result<KvDb, Error> = try { std.Result.Ok { value: KvDb.open_with("/snap_a", opts)? } } catch { e => std.Result.Err { error: e } }
+        let (stale_refused, kept, freed) = match second_res {
+            std.Result.Ok { value: second } => {
+                let live: Snapshot = second.snapshot()
+                let stale_refused: bool = match second.release_snapshot(move stale) {
+                    std.Result.Err { error: back } => {
+                        let seq_ok: bool = stale_seq > 0u64 && stale_seq != sb_seq && back.seq() == stale_seq
+                        let consumed: bool = match Snapshot.release_closed(move back) {
+                            std.Result.Ok { .. } => true
+                            std.Result.Err { error: stuck } => {
+                                let _ = snapshot_unpin(move stuck)
+                                false
+                            }
+                        }
+                        seq_ok && consumed
+                    }
+                    std.Result.Ok { .. } => false
+                }
+                let k: bool = second.stats().active_snapshots == 1u64
+                let f: bool = match second.release_snapshot(move live) {
+                    std.Result.Ok { .. } => second.stats().active_snapshots == 0u64
+                    std.Result.Err { error: back } => {
+                        let _ = snapshot_unpin(move back)
+                        false
+                    }
+                }
+                da_close(move second, first_err)?
+                (stale_refused, k, f)
+            }
+            std.Result.Err { error: e } => {
+                match Snapshot.release_closed(move stale) {
+                    std.Result.Ok { .. } => ()
+                    std.Result.Err { error: stuck } => {
+                        let _ = snapshot_unpin(move stuck)
+                    }
+                }
+                fail e
+            }
+        }
+        assert stale_refused && kept && freed
+    }
+}
+// Review follow-up: a sector mark must stand in every sector a whole frame spans.
+
+test "a WAL sector mark flipped to zero or an interior hole in a zero-filled value fails Corrupt untouched, while trailing sector loss cuts as torn" {
+    provide { std.sys.MemFs } {
+        let opts: Config = Config { auto_compact: false }
+        // Written data behind a zeroed mark: damage, refused with the file untouched.
+        let db: KvDb = KvDb.open_with("/mark", opts)?
+        let wp: str = db.active_wal_path()
+        let wrote: Option<Error> = try {
+            db.put(b"a", b"1")?
+            let data_v: Vec<u8> = Vec.filled<u8>(2048u64, 0x5au8)
+            db.put(b"data", data_v.view_of())?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move db, wrote)?
+        let whole: Vec<u8> = std.sys.Fs.read(wp)?
+        assert whole[WAL_SECTOR] == WAL_SECTOR_MARK
+        let unmarked: Vec<u8> = owned_vec(whole.view_of())
+        unmarked[WAL_SECTOR] = 0u8
+        std.sys.Fs.write(wp, unmarked)?
+        assert da_refused("/mark", opts) is Option.Some { value: Error.Corrupt }
+        let after: Vec<u8> = std.sys.Fs.read(wp)?
+        assert std.bytes.eq(after.view_of(), unmarked.view_of())
+        // An interior zero sector inside a zero-filled value (where later marked sectors and tag
+        // remain non-zero) fails Corrupt and preserves the file untouched.
+        let zdb: KvDb = KvDb.open_with("/lostzero", opts)?
+        let zp: str = zdb.active_wal_path()
+        let zwrote: Option<Error> = try {
+            zdb.put(b"a", b"1")?
+            let zzeros: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+            zdb.put(b"zeros", zzeros.view_of())?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move zdb, zwrote)?
+        let zbase: Vec<u8> = std.sys.Fs.read(zp)?
+        let zhole: Vec<u8> = owned_vec(zbase.view_of())
+        for i: u64 in WAL_SECTOR..(2u64 * WAL_SECTOR) { zhole[i] = 0u8 }
+        std.sys.Fs.write(zp, zhole)?
+        assert da_refused("/lostzero", opts) is Option.Some { value: Error.Corrupt }
+        let zhole_after: Vec<u8> = std.sys.Fs.read(zp)?
+        assert std.bytes.eq(zhole_after.view_of(), zhole.view_of())
+        assert !std.sys.Fs.exists("${zp}.torn-2")?
+        // Losing trailing sectors all the way to EOF leaves zero non-zero bytes after the first
+        // lost sector: open cuts it as a torn tail and keeps the earlier write.
+        let ztail: Vec<u8> = owned_vec(zbase.view_of())
+        for i: u64 in WAL_SECTOR..ztail.len() { ztail[i] = 0u8 }
+        std.sys.Fs.write(zp, ztail)?
+        let re: KvDb = KvDb.open_with("/lostzero", opts)?
+        let seen: Option<Error> = try {
+            assert da_holds(mut re, b"a", b"1")? && re.get(b"zeros")? is Option.None
+            assert re.stats().wal_torn_bytes > 0u64
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move re, seen)?
+        assert std.sys.Fs.exists("${zp}.torn-2")?
+    }
+}
+
+// Review follow-up: only the engine's own temps are its to delete, a kept torn tail is a store
+// file, and no manifest may claim version 0.
+
+test "format_hex_u32 and parse_hex_u32 cover fixed-width edges and invalid inputs" {
+    assert format_hex_u32(0u32) == "00000000"
+    assert format_hex_u32(0x1fu32) == "0000001f"
+    assert format_hex_u32(0x0123_4567u32) == "01234567"
+    assert format_hex_u32(0x89ab_cdefu32) == "89abcdef"
+    assert format_hex_u32(0xffff_ffffu32) == "ffffffff"
+
+    assert parse_hex_u32("00000000", 0u64, 8u64) == .Some(0u32)
+    assert parse_hex_u32("0aBcDeF9", 0u64, 8u64) == .Some(0x0abc_def9u32)
+    assert parse_hex_u32("sst-DeAdBeEf.sst", 4u64, 8u64) == .Some(0xdead_beefu32)
+    assert parse_hex_u32("ffffffff", 0u64, 8u64) == .Some(0xffff_ffffu32)
+
+    assert parse_hex_u32("0000001", 0u64, 7u64) is .None
+    assert parse_hex_u32("000000001", 0u64, 9u64) is .None
+    assert parse_hex_u32("0000000", 0u64, 8u64) is .None
+    assert parse_hex_u32("00000000", 1u64, 8u64) is .None
+    assert parse_hex_u32("+0000001", 0u64, 8u64) is .None
+    assert parse_hex_u32("-0000001", 0u64, 8u64) is .None
+    assert parse_hex_u32("0000000g", 0u64, 8u64) is .None
+    assert parse_hex_u32("0000000/", 0u64, 8u64) is .None
+    assert parse_hex_u32("0000000:", 0u64, 8u64) is .None
+    assert parse_hex_u32("é0000000", 1u64, 8u64) is .None
+}
+
+test "temp files that are not the engine's survive open and the sweep; a kept torn tail without CURRENT is refused" {
+    assert is_kv_temp_name("CURRENT.tmp") && is_kv_temp_name(".CURRENT.blood-tmp-0-0")
+    assert is_kv_temp_name("sst-00000002.sst.tmp") && is_kv_temp_name(".MANIFEST-00000003.blood-tmp-12-7")
+    assert is_kv_temp_name(".wal-00000001.log.torn-5.blood-tmp-0-0")
+    assert !is_kv_temp_name("notes.tmp") && !is_kv_temp_name(".notes.blood-tmp-1-2") && !is_kv_temp_name(".user.blood-tmp-1-2")
+    assert !is_kv_temp_name(".CURRENT.blood-tmp-x-0") && !is_kv_temp_name(".CURRENT.blood-tmp-1-") && !is_kv_temp_name(".blood-tmp-0-0")
+    assert is_torn_wal_name("wal-00000001.log.torn-5") && !is_torn_wal_name("notes.log.torn-5") && !is_torn_wal_name("wal-00000001.log.torn-")
+    provide { std.sys.MemFs } {
+        let opts: Config = Config { auto_compact: false }
+        std.sys.Fs.make_dir_all("/usertmp")?
+        std.sys.Fs.write("/usertmp/user.tmp", b"mine")?
+        std.sys.Fs.write("/usertmp/.user.blood-tmp-1-2", b"also mine")?
+        for _round: u64 in 0u64..2u64 {
+            let db: KvDb = KvDb.open_with("/usertmp", opts)?
+            let wrote: Option<Error> = try { db.put(b"k", b"v")?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+            da_close(move db, wrote)?
+        }
+        let mine: Vec<u8> = std.sys.Fs.read("/usertmp/user.tmp")?
+        let also: Vec<u8> = std.sys.Fs.read("/usertmp/.user.blood-tmp-1-2")?
+        assert std.bytes.eq(mine.view_of(), b"mine") && std.bytes.eq(also.view_of(), b"also mine")
+        std.sys.Fs.make_dir_all("/tornonly")?
+        std.sys.Fs.write("/tornonly/wal-00000001.log.torn-5", b"kept tail")?
+        assert da_refused("/tornonly", opts) is Option.Some { value: Error.Corrupt }
+        assert std.sys.Fs.exists("/tornonly/wal-00000001.log.torn-5")?
+    }
+}
+
+test "a MANIFEST with version 0 never decodes, so repair_current cannot adopt one" {
+    let zero: ManifestState = ManifestState.empty()
+    assert zero.version_id == 0u32
+    let bytes: Vec<u8> = encode_manifest(zero)
+    assert (try { let _ = decode_manifest(bytes.view_of(), 0u32)?; false } catch { e => e is Error.Corrupt })
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v0")?
+        std.sys.Fs.write(manifest_file_path("/v0", 0u32), bytes)?
+        std.sys.Fs.write(wal_file_path("/v0", 1u32), wal_encode_seg_header(1u32, 1u64))?
+        assert (try { let _ = repair_current("/v0")?; false } catch { e => e is Error.Corrupt })
+        assert !std.sys.Fs.exists(current_file_path("/v0"))?
+    }
+}
+
+test "write_group fails fast on a refused batch or a poisoned handle, before merging anything" {
+    provide { std.sys.MemFs } {
+        let db: KvDb = KvDb.open_with("/group", Config { auto_compact: false })?
+        let r: Option<Error> = try {
+            let bad: WriteBatch = WriteBatch.new()
+            let big_k: Vec<u8> = Vec.filled<u8>(MAX_KEY_LEN + 1u64, 1u8)
+            bad.put(big_k.view_of(), b"v")
+            let good: WriteBatch = WriteBatch.new()
+            good.put(b"g", b"1")
+            let grouped: Vec<WriteBatch> = [good, bad]
+            assert (try { db.write_group(grouped.view_of(), Durability.Stable)?; false } catch { e => e is Error.KeyTooLarge })
+            assert db.get(b"g")? is Option.None
+            kv.internal.poison(mut db)
+            let ok: WriteBatch = WriteBatch.new()
+            ok.put(b"h", b"2")
+            let only: Vec<WriteBatch> = [ok]
+            assert (try { db.write_group(only.view_of(), Durability.Stable)?; false } catch { e => e is Error.Poisoned })
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move db, r)?
+    }
+}
+
+priv fn da_boot_order_cut(cut: u64) -> (bool, bool) needs { std.sim.Disk } {
+    let opts: Config = Config { auto_compact: false, verify_on_open: VerifyMode.Full }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+    provide { std.sys.SimFs } {
+        match da_open("/mfirst", opts) {
+            std.Result.Ok { value: db } => db.close_quiet()
+            std.Result.Err { .. } => ()
+        }
+    }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    provide { std.sys.SimFs } {
+        let saw_empty_manifest_before_wal: bool = false
+        let shape_ok: bool = try {
+            let has_dir: bool = try { std.sys.Fs.exists("/mfirst")? } catch { std.sys.IoError { .. } => fail Error.Io }
+            if has_dir {
+                let has_cur: bool = try { std.sys.Fs.exists(current_file_path("/mfirst"))? } catch { std.sys.IoError { .. } => fail Error.Io }
+                let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("/mfirst")? } catch { std.sys.IoError { .. } => fail Error.Io }
+                let has_wal: bool = false
+                let has_man: bool = false
+                for i: u64 in 0u64..entries.len() {
+                    if !is_kv_temp_name(entries[i].name) {
+                        match parse_artifact_name(entries[i].name) {
+                            ArtifactName.Wal { .. } => { has_wal = true }
+                            ArtifactName.Manifest { .. } => { has_man = true }
+                            ArtifactName.Sst { .. } | ArtifactName.Blob { .. } => fail Error.Corrupt
+                            ArtifactName.Other => ()
+                        }
+                    }
+                }
+                // Without CURRENT, neither a committed MANIFEST-* nor any wal-*.log may exist.
+                if !has_cur && (has_wal || has_man) { fail Error.Corrupt }
+                if has_cur && !has_wal {
+                    match manifest_load("/mfirst")? {
+                        Option.Some { value: st } => {
+                            if st.version_id == 0u32 || st.wal_id != 0u32 || st.next_seq != 1u64 || st.flushed_seq != 0u64 {
+                                fail Error.Corrupt
+                            }
+                            saw_empty_manifest_before_wal = true
+                        }
+                        Option.None => fail Error.Corrupt
+                    }
+                }
+            }
+            let db: KvDb = KvDb.open_with("/mfirst", opts)?
+            let write_ok: bool = false
+            let wrote: Option<Error> = try {
+                db.put(b"boot", b"ok")?
+                write_ok = da_holds(mut db, b"boot", b"ok")?
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            da_close(move db, wrote)?
+            assert write_ok
+            let re: KvDb = KvDb.open_with("/mfirst", opts)?
+            let read_ok: bool = false
+            let check: Option<Error> = try {
+                read_ok = da_holds(mut re, b"boot", b"ok")?
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            da_close(move re, check)?
+            assert read_ok
+            true
+        } catch { e => { let _: Error = e; false } }
+        (shape_ok, saw_empty_manifest_before_wal)
+    }
+}
+
+test "initial bootstrap commits empty MANIFEST and CURRENT before creating any WAL segment" {
+    let saw_manifest_first: bool = false
+    for cut: u64 in 1u64..56u64 {
+        let (ok, saw) = provide { std.sim.SimDisk } { da_boot_order_cut(cut) }
+        assert ok
+        if saw { saw_manifest_first = true }
+    }
+    assert saw_manifest_first
+}
+
+priv fn da_flush_autocompact_cut(cut: u64) -> (bool, bool) needs { std.sim.Disk } {
+    let opts: Config = Config {
+        blob_threshold: 16u64, l0_trigger: 2u32, auto_compact: true, verify_on_open: VerifyMode.Full,
+    }
+    let dir: str = "/ac_cut"
+    let ready: bool = false
+    let flushed_ok: bool = false
+    let post_ok: bool = false
+    let isolated_compact_fault: bool = false
+    provide { std.sys.SimFs } {
+        match da_open(dir, opts) {
+            std.Result.Err { .. } => ()
+            std.Result.Ok { value: db } => {
+                ready = try {
+                    db.put(b"k1", b"0123456789abcdef_v1")?
+                    db.put(b"k2", b"0123456789abcdef_k2")?
+                    db.flush()?
+                    db.put(b"k1", b"0123456789abcdef_v2")?
+                    true
+                } catch { e => { let _: Error = e; false } }
+                if ready {
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+                    flushed_ok = try { db.flush()?; true } catch { e => { let _: Error = e; false } }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                    // A flush that returned Ok committed its new WAL and L0 table; any post-commit
+                    // auto_compact failure must be isolated and never leave `db.wal` poisoned.
+                    if flushed_ok && db.is_poisoned() {
+                        ready = false
+                    } else {
+                        if flushed_ok {
+                            let st: Stats = db.stats()
+                            if st.level_counts[0u64] == 2u32 {
+                                isolated_compact_fault = true
+                                if st.auto_compact_faults != 1u64 || !(st.last_auto_compact_fault is Option.Some { value: Error.Io }) {
+                                    ready = false
+                                }
+                            } else if st.auto_compact_faults != 0u64 || !(st.last_auto_compact_fault is Option.None) {
+                                ready = false
+                            }
+                        }
+                        post_ok = try {
+                            db.put(b"post", b"0123456789abcdef_three")?
+                            db.flush()?
+                            true
+                        } catch { e => { let _: Error = e; false } }
+                        if flushed_ok && !post_ok { ready = false }
+                    }
+                }
+                db.close_quiet()
+            }
+        }
+    }
+    if !ready { return (false, false) }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    provide { std.sys.SimFs } {
+        match da_open(dir, opts) {
+            std.Result.Err { .. } => (false, false)
+            std.Result.Ok { value: re } => {
+                let ok: bool = try {
+                    re.fsck()?
+                    let has1: bool = da_holds(mut re, b"k1", b"0123456789abcdef_v2")?
+                    let has2: bool = da_holds(mut re, b"k2", b"0123456789abcdef_k2")?
+                    let has_post: bool = da_holds(mut re, b"post", b"0123456789abcdef_three")?
+                    has1 && has2 && (!post_ok || has_post)
+                } catch { e => { let _: Error = e; false } }
+                re.close_quiet()
+                (ok, isolated_compact_fault)
+            }
+        }
+    }
+}
+
+test "flush opens the new WAL before committing CURRENT and isolates post-commit auto_compact errors without poisoning db.wal" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/ac_iso"
+        let opts: Config = Config {
+            memtable_bytes: 1024u64, l0_trigger: 2u32, auto_compact: true, verify_on_open: VerifyMode.Full,
+        }
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let r: Option<Error> = try {
+            db.put(b"k1", b"v1")?
+            db.flush()?
+            assert db.stats().level_counts[0u64] == 1u32
+            let sp0: str = sst_file_path(dir, db.manifest.levels[0u64][0u64].id)
+            // Corrupting L0 table 0 makes post-commit `auto_compact` fail Corrupt on the 2nd flush,
+            // after the 2nd flush itself has already durably committed its L0 table and new WAL.
+            try { da_flip_in_place(sp0, 5u64, 1u8)? } catch { std.sys.IoError { .. } => fail Error.Io }
+            let wal_before: u32 = db.stats().wal_id
+            assert db.stats().auto_compact_faults == 0u64 && (db.stats().last_auto_compact_fault is Option.None)
+            db.put(b"k2", b"v2")?
+            db.flush()?
+            assert !db.is_poisoned()
+            assert db.stats().wal_id > wal_before && db.stats().mem_entries == 0u64
+            assert db.stats().level_counts[0u64] == 2u32
+            assert db.stats().auto_compact_faults == 1u64
+                && (db.stats().last_auto_compact_fault is Option.Some { value: Error.Corrupt })
+            // Automatic flush_if_full on a full memtable also succeeds and appends the new write
+            // even when post-commit auto_compact hits the damaged older table.
+            let i: u64 = 0u64
+            while db.stats().mem_bytes < 1024u64 {
+                let kb: Vec<u8> = std.bytes.of_str("fill_${i}")
+                db.put(kb.view_of(), b"0123456789abcdef0123456789abcdef")?
+                i += 1u64
+            }
+            db.put(b"after_auto", b"live")?
+            assert !db.is_poisoned() && da_holds(mut db, b"after_auto", b"live")?
+            assert db.stats().level_counts[0u64] == 3u32
+            assert db.stats().auto_compact_faults == 2u64
+                && (db.stats().last_auto_compact_fault is Option.Some { value: Error.Corrupt })
+            // Flipping the byte back on the same inode lets explicit compaction merge cleanly.
+            try { da_flip_in_place(sp0, 5u64, 1u8)? } catch { std.sys.IoError { .. } => fail Error.Io }
+            db.compact()?
+            assert db.stats().level_counts[0u64] == 0u32
+            assert db.stats().auto_compact_faults == 2u64
+                && (db.stats().last_auto_compact_fault is Option.Some { value: Error.Corrupt })
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move db, r)?
+        let re: KvDb = KvDb.open_with(dir, opts)?
+        let check: Option<Error> = try {
+            re.fsck()?
+            assert da_holds(mut re, b"k1", b"v1")?
+                && da_holds(mut re, b"k2", b"v2")?
+                && da_holds(mut re, b"after_auto", b"live")?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move re, check)?
+    }
+    let saw_isolated: bool = false
+    for cut: u64 in 1u64..140u64 {
+        let (ok, isolated) = provide { std.sim.SimDisk } { da_flush_autocompact_cut(cut) }
+        assert ok
+        if isolated { saw_isolated = true }
+    }
+    assert saw_isolated
+}
+
+// Opening a store sweeps orphan/temp regular files, but never `rmdir`s directories named like
+// engine artifacts or temps.
+test "orphan and temp cleanup removes regular files but never directories named like KV artifacts" {
+    provide { std.sys.MemFs } {
+        let opts: Config = Config { auto_compact: false }
+        let dir: str = "/ns_dirs"
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let wrote: Option<Error> = try {
+            db.put(b"k", b"v")?
+            db.flush()?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move db, wrote)?
+
+        let artifact_dirs: [str; 5] = [
+            "/ns_dirs/sst-00000099.sst",
+            "/ns_dirs/blob-00000099.b2b",
+            "/ns_dirs/wal-00000099.log",
+            "/ns_dirs/MANIFEST-00000099",
+            "/ns_dirs/CURRENT.tmp",
+        ]
+        let orphan_files: [str; 5] = [
+            "/ns_dirs/sst-00000098.sst",
+            "/ns_dirs/blob-00000098.b2b",
+            "/ns_dirs/wal-00000098.log",
+            "/ns_dirs/MANIFEST-00000098",
+            "/ns_dirs/.CURRENT.blood-tmp-0-0",
+        ]
+        for i: u64 in 0u64..5u64 {
+            std.sys.Fs.make_dir_all(artifact_dirs[i])?
+            std.sys.Fs.write(orphan_files[i], b"junk")?
+        }
+
+        let db2: KvDb = KvDb.open_with(dir, opts)?
+        let check: Option<Error> = try {
+            assert da_holds(mut db2, b"k", b"v")?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move db2, check)?
+
+        for i: u64 in 0u64..5u64 {
+            let st: std.sys.Stat = std.sys.Fs.stat(artifact_dirs[i])?
+            assert st.kind is std.sys.FileKind.Dir
+            assert !std.sys.Fs.exists(orphan_files[i])?
+        }
+
+        // A temp-named directory without CURRENT is refused as Corrupt without modifying disk.
+        std.sys.Fs.make_dir_all("/ns_boot/CURRENT.tmp")?
+        std.sys.Fs.write("/ns_boot/sst-00000007.sst.tmp", b"half")?
+        let refused: bool = try {
+            let fresh: KvDb = KvDb.open_with("/ns_boot", opts)?
+            fresh.close_quiet()
+            false
+        } catch { Error.Corrupt => true, other => { let _ = other; false } }
+        assert refused
+        let st_boot: std.sys.Stat = std.sys.Fs.stat("/ns_boot/CURRENT.tmp")?
+        assert st_boot.kind is std.sys.FileKind.Dir
+        assert std.sys.Fs.exists("/ns_boot/sst-00000007.sst.tmp")?
+
+        // A clean bootstrap directory without CURRENT removes regular engine temp files
+        // that the manifest commit itself never touches.
+        std.sys.Fs.make_dir_all("/ns_boot_ok")?
+        std.sys.Fs.write("/ns_boot_ok/sst-00000007.sst.tmp", b"half")?
+        let fresh_ok: KvDb = KvDb.open_with("/ns_boot_ok", opts)?
+        da_close(move fresh_ok, Option<Error>.None)?
+        assert !std.sys.Fs.exists("/ns_boot_ok/sst-00000007.sst.tmp")?
+    }
+}
+
+test "staged Async WAL frames are never truncated or silently dropped on fault and close" {
+    let opts: Config = Config { durability: Durability.Async, auto_compact: false, verify_on_open: VerifyMode.Full }
+    let compact_failed: u64 = 0u64
+    for cut: u64 in 1u64..48u64 {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } {
+                let db: KvDb = KvDb.open_with("/async_fault", opts)?
+                let put_ok: bool = (try db.put(b"a", b"1")).is_ok()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+                if (try db.compact_step()).is_err() { compact_failed = compact_failed + 1u64 }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                let close_ok: bool = (try db.close()).is_ok()
+                assert put_ok && close_ok
+                std.sim.Disk.crash(cut)
+                let db2: KvDb = KvDb.open_with("/async_fault", opts)?
+                let check: Option<Error> = try {
+                    assert da_holds(mut db2, b"a", b"1")?
+                    Option<Error>.None
+                } catch { e => Option<Error>.Some { value: e } }
+                da_close(move db2, check)?
+            }
+        }
+    }
+    assert compact_failed >= 2u64
+    // While ENOSPC persists into close, close must report Err rather than silently dropping "a".
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let db: KvDb = KvDb.open_with("/async_stuck", opts)?
+            let put_ok: bool = (try db.put(b"a", b"1")).is_ok()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 1u64 })
+            let step_err: bool = (try db.compact_step()).is_err()
+            let close_err: bool = (try db.close()).is_err()
+            assert put_ok && step_err && close_err
+        }
+    }
+    // A failing Stable batch must never roll back an earlier acknowledged Async write.
+    let mix_failed: u64 = 0u64
+    for cut: u64 in 1u64..48u64 {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } {
+                let db: KvDb = KvDb.open_with("/async_mix", opts)?
+                let put_ok: bool = (try db.put(b"a", b"1")).is_ok()
+                let b2: WriteBatch = WriteBatch.new()
+                b2.put(b"b", b"2")
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+                let wb_err: bool = (try db.write_batch_with(b2, Durability.Stable)).is_err()
+                if wb_err { mix_failed = mix_failed + 1u64 }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                db.close()?
+                assert put_ok
+                std.sim.Disk.crash(cut)
+                let db2: KvDb = KvDb.open_with("/async_mix", opts)?
+                let check: Option<Error> = try {
+                    assert da_holds(mut db2, b"a", b"1")?
+                    if wb_err { assert db2.get(b"b")? is Option.None } else { assert da_holds(mut db2, b"b", b"2")? }
+                    Option<Error>.None
+                } catch { e => Option<Error>.Some { value: e } }
+                da_close(move db2, check)?
+            }
+        }
+    }
+    assert mix_failed >= 3u64
+    // Large (>= 64 KiB) Async writes that bypass pending_buf must still be synced on close after a
+    // sync_stable fault (and fail close if the fault persists).
+    let big_val: Vec<u8> = Vec.filled<u8>(70_000u64, 0x5au8)
+    let big_failed: u64 = 0u64
+    for cut: u64 in 1u64..48u64 {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } {
+                let db: KvDb = KvDb.open_with("/async_big", opts)?
+                let put_ok: bool = (try db.put(b"big", big_val.view_of())).is_ok()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+                if put_ok && (try db.compact_step()).is_err() { big_failed = big_failed + 1u64 }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                let close_ok: bool = (try db.close()).is_ok()
+                if put_ok {
+                    assert close_ok
+                    std.sim.Disk.crash(cut)
+                    let db2: KvDb = KvDb.open_with("/async_big", opts)?
+                    let check: Option<Error> = try {
+                        assert da_holds(mut db2, b"big", big_val.view_of())?
+                        Option<Error>.None
+                    } catch { e => Option<Error>.Some { value: e } }
+                    da_close(move db2, check)?
+                }
+            }
+        }
+    }
+    assert big_failed >= 1u64
+    // An untruncated rejected frame past written_bytes is stripped by repair_tail on close and
+    // never durably fsync'd; if repair_tail itself hits EIO, close fails without syncing it.
+    let tail_close_failed: u64 = 0u64
+    let tail_close_ok: u64 = 0u64
+    for cut: u64 in 1u64..48u64 {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } {
+                let db: KvDb = KvDb.open_with("/async_tail", opts)?
+                let prep_ok: bool = try {
+                    db.put(b"a", b"1")?
+                    db.put(b"big", big_val.view_of())?
+                    let wp: str = db.active_wal_path()
+                    let wal_len: u64 = try { std.sys.Fs.stat(wp)?.len } catch { std.sys.IoError { .. } => fail Error.Io }
+                    let w_extra: WalWriter = kv.internal.wal_open(wp, db.manifest.wal_id, opts.checksum, wal_len)?
+                    let ext_ok: bool = (try wal_append_one(mut w_extra, ValueKind.Put, b"rejected", b"no", 3u64, Durability.Async)).is_ok()
+                    let w_closed: bool = (try w_extra.close()).is_ok()
+                    ext_ok && w_closed
+                } catch { e => { let _: Error = e; false } }
+                db.wal.poisoned = true
+                db.wal.untruncated_tail = true
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+                let close_ok: bool = (try db.close()).is_ok()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                assert prep_ok
+                if close_ok {
+                    tail_close_ok = tail_close_ok + 1u64
+                    std.sim.Disk.crash(cut)
+                    let db2: KvDb = KvDb.open_with("/async_tail", opts)?
+                    let check: Option<Error> = try {
+                        assert da_holds(mut db2, b"a", b"1")?
+                        assert da_holds(mut db2, b"big", big_val.view_of())?
+                        assert db2.get(b"rejected")? is Option.None
+                        Option<Error>.None
+                    } catch { e => Option<Error>.Some { value: e } }
+                    da_close(move db2, check)?
+                } else {
+                    tail_close_failed = tail_close_failed + 1u64
+                }
+            }
+        }
+    }
+    assert tail_close_ok >= 1u64 && tail_close_failed >= 2u64
+}
+
+/// Fails rename/rename_os to fail_rename and remove under fail_remove_prefix with EIO, forwarding
+/// everything else to the base std.sys.Fs.
+priv layer DaFaultFs(fail_rename: str, fail_remove_prefix: str): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.Option.None }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if fail_remove_prefix.len > 0u64 && path.starts_with(fail_remove_prefix) {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, path)
+        }
+        std.sys.Fs.remove(path)?
+    }
+    fn rename(src_p: str, dst_p: str) fails { std.sys.IoError } {
+        if fail_rename.len > 0u64 && fail_rename == dst_p {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, dst_p)
+        }
+        std.sys.Fs.rename(src_p, dst_p)?
+    }
+    fn rename_os(src_p: std.path.OsPath, dst_p: std.path.OsPath) fails { std.sys.IoError } {
+        let dst_s: str = dst_p.display_safe()
+        if fail_rename.len > 0u64 && fail_rename == dst_s {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, dst_s)
+        }
+        std.sys.Fs.rename_os(src_p, dst_p)?
+    }
+    ..
+}
+
+priv struct DaMfState {
+    priv fail_rename: str,
+    priv fail_rename_after_prefix: str,
+    priv fail_remove_prefix: str,
+    priv fail_sync_dir: str,
+    priv sync_trigger: u64,
+    priv sync_trigger_path: str,
+    priv sync_armed: bool,
+}
+
+priv fn da_mf_state() -> DaMfState {
+    DaMfState {
+        fail_rename: "",
+        fail_rename_after_prefix: "",
+        fail_remove_prefix: "",
+        fail_sync_dir: "",
+        sync_trigger: 0u64,
+        sync_trigger_path: "",
+        sync_armed: false,
+    }
+}
+
+/// Controls [[DaMfFs]] fault injection for manifest commit and orphan-sweep sync/rename paths.
+/// Sync triggers: `2` = after a failed rename to `fail_rename`; `3` = after a successful rename
+/// to a destination starting with `trigger_path`; `4` = after a successful remove of a path
+/// starting with `trigger_path`.
+priv shareable service DaMfCtrl {
+    fn reset();
+    fn arm_fail_rename(path: str);
+    fn arm_fail_rename_after_prefix(prefix: str);
+    fn arm_fail_remove_prefix(prefix: str);
+    fn arm_fail_sync(dir: str, trigger: u64, trigger_path: str);
+    fn should_fail_rename_to(dst: str) -> bool;
+    fn should_fail_rename_after(dst: str) -> bool;
+    fn should_fail_remove(path: str) -> bool;
+    fn should_fail_sync(dir: str) -> bool;
+    fn note_rename_failed();
+    fn note_rename_done(dst: str);
+    fn note_remove_done(path: str);
+}
+
+priv layer DaMfCtrlMem(): DaMfCtrl {
+    let st: std.sync.Shared<std.sync.Mutex<DaMfState>> = std.sync.Shared.new_mutex<DaMfState>(da_mf_state())
+    fn reset() {
+        std.sync.Shared.with_mutex<DaMfState, ()>(st, |mut s: DaMfState| {
+            s.fail_rename = ""
+            s.fail_rename_after_prefix = ""
+            s.fail_remove_prefix = ""
+            s.fail_sync_dir = ""
+            s.sync_trigger = 0u64
+            s.sync_trigger_path = ""
+            s.sync_armed = false
+        })
+    }
+    fn arm_fail_rename(path: str) {
+        std.sync.Shared.with_mutex<DaMfState, ()>(st, |mut s: DaMfState| {
+            s.fail_rename = path.clone()
+        })
+    }
+    fn arm_fail_rename_after_prefix(prefix: str) {
+        std.sync.Shared.with_mutex<DaMfState, ()>(st, |mut s: DaMfState| {
+            s.fail_rename_after_prefix = prefix.clone()
+        })
+    }
+    fn arm_fail_remove_prefix(prefix: str) {
+        std.sync.Shared.with_mutex<DaMfState, ()>(st, |mut s: DaMfState| {
+            s.fail_remove_prefix = prefix.clone()
+        })
+    }
+    fn arm_fail_sync(dir: str, trigger: u64, trigger_path: str) {
+        std.sync.Shared.with_mutex<DaMfState, ()>(st, |mut s: DaMfState| {
+            s.fail_sync_dir = dir.clone()
+            s.sync_trigger = trigger
+            s.sync_trigger_path = trigger_path.clone()
+            s.sync_armed = false
+        })
+    }
+    fn should_fail_rename_to(dst: str) -> bool {
+        let hit: bool = false
+        std.sync.Shared.with_mutex<DaMfState, ()>(st, |mut s: DaMfState| {
+            hit = s.fail_rename.len > 0u64 && s.fail_rename == dst
+        })
+        hit
+    }
+    fn should_fail_rename_after(dst: str) -> bool {
+        let hit: bool = false
+        std.sync.Shared.with_mutex<DaMfState, ()>(st, |mut s: DaMfState| {
+            hit = s.fail_rename_after_prefix.len > 0u64 && dst.starts_with(s.fail_rename_after_prefix)
+        })
+        hit
+    }
+    fn should_fail_remove(path: str) -> bool {
+        let hit: bool = false
+        std.sync.Shared.with_mutex<DaMfState, ()>(st, |mut s: DaMfState| {
+            hit = s.fail_remove_prefix.len > 0u64 && path.starts_with(s.fail_remove_prefix)
+        })
+        hit
+    }
+    fn should_fail_sync(dir: str) -> bool {
+        let hit: bool = false
+        std.sync.Shared.with_mutex<DaMfState, ()>(st, |mut s: DaMfState| {
+            hit = s.fail_sync_dir.len > 0u64 && s.fail_sync_dir == dir && s.sync_armed
+        })
+        hit
+    }
+    fn note_rename_failed() {
+        std.sync.Shared.with_mutex<DaMfState, ()>(st, |mut s: DaMfState| {
+            if s.sync_trigger == 2u64 { s.sync_armed = true }
+        })
+    }
+    fn note_rename_done(dst: str) {
+        std.sync.Shared.with_mutex<DaMfState, ()>(st, |mut s: DaMfState| {
+            if s.sync_trigger == 3u64 && s.sync_trigger_path.len > 0u64
+                && dst.starts_with(s.sync_trigger_path) {
+                s.sync_armed = true
+            }
+        })
+    }
+    fn note_remove_done(path: str) {
+        std.sync.Shared.with_mutex<DaMfState, ()>(st, |mut s: DaMfState| {
+            if s.sync_trigger == 4u64 && s.sync_trigger_path.len > 0u64
+                && path.starts_with(s.sync_trigger_path) {
+                s.sync_armed = true
+            }
+        })
+    }
+}
+
+priv layer DaMfFs: std.sys.Fs needs { std.sys.Fs, DaMfCtrl } {
+    fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.Option.None }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if DaMfCtrl.should_fail_remove(path) {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, path)
+        }
+        std.sys.Fs.remove(path)?
+        DaMfCtrl.note_remove_done(path)
+    }
+    fn rename(src_p: str, dst_p: str) fails { std.sys.IoError } {
+        if DaMfCtrl.should_fail_rename_to(dst_p) {
+            DaMfCtrl.note_rename_failed()
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, dst_p)
+        }
+        std.sys.Fs.rename(src_p, dst_p)?
+        DaMfCtrl.note_rename_done(dst_p)
+        if DaMfCtrl.should_fail_rename_after(dst_p) {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, dst_p)
+        }
+    }
+    fn rename_os(src_p: std.path.OsPath, dst_p: std.path.OsPath) fails { std.sys.IoError } {
+        let dst_s: str = dst_p.display_safe()
+        if DaMfCtrl.should_fail_rename_to(dst_s) {
+            DaMfCtrl.note_rename_failed()
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, dst_s)
+        }
+        std.sys.Fs.rename_os(src_p, dst_p)?
+        DaMfCtrl.note_rename_done(dst_s)
+        if DaMfCtrl.should_fail_rename_after(dst_s) {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, dst_s)
+        }
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let shown: str = dir.display_safe()
+        if DaMfCtrl.should_fail_sync(shown) {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, shown)
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+priv fn da_has_manifest_above(dir: str, ver: u32) -> bool needs { std.sys.Fs } fails { Error } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail Error.Io }
+    for i: u64 in 0u64..entries.len() {
+        if parse_artifact_name(entries[i].name) is ArtifactName.Manifest { id } {
+            if id > ver { return true }
+        }
+    }
+    false
+}
+
+/// Plants a valid newer orphan MANIFEST-<old+1> plus its empty WAL, opens (whose sweep must
+/// durably unlink it), appends a Stable key on the old WAL, crashes, loses CURRENT, repairs,
+/// and checks repair_current adopts old_ver with both keys intact.
+priv fn da_orphan_sweep_seed(seed: u64) -> bool needs { std.sim.Disk } {
+    let dir: str = "/manifest_orphan"
+    let opts: Config = Config { durability: Durability.Stable, auto_compact: false, verify_on_open: VerifyMode.Full }
+    let old_ver: u32 = 0u32
+    let setup: bool = provide { std.sys.SimFs } {
+        let ok: bool = try {
+            let first: KvDb = KvDb.open_with(dir, opts)?
+            let e1: Option<Error> = try { first.put(b"a", b"1")?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+            da_close(move first, e1)?
+            let c_bytes: Vec<u8> = try { std.sys.Fs.read(current_file_path(dir))? } catch { std.sys.IoError { .. } => fail Error.Io }
+            old_ver = decode_current(c_bytes.view_of())?
+            let newer: u32 = old_ver + 1u32
+            let orphan_st: ManifestState = ManifestState.empty()
+            orphan_st.version_id = newer
+            orphan_st.wal_id = newer + 1u32
+            orphan_st.next_file_id = newer + 2u32
+            orphan_st.flushed_seq = 0u64
+            orphan_st.next_seq = 1u64
+            let wal_path: str = wal_file_path(dir, orphan_st.wal_id)
+            fs_write_durable(wal_path, wal_encode_seg_header(orphan_st.wal_id, orphan_st.next_seq))?
+            let m_bytes: Vec<u8> = encode_manifest(orphan_st)
+            fs_write_durable(manifest_file_path(dir, newer), m_bytes.view_of())?
+            assert repair_verifies(dir, newer)?
+            let db: KvDb = KvDb.open_with(dir, opts)?
+            let e2: Option<Error> = try {
+                let swept: bool = try { !std.sys.Fs.exists(manifest_file_path(dir, newer))? } catch { std.sys.IoError { .. } => fail Error.Io }
+                if !swept { fail Error.Corrupt }
+                db.put(b"b", b"2")?
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            da_close(move db, e2)?
+            true
+        } catch { e => { let _: Error = e; false } }
+        ok
+    }
+    if !setup { return false }
+    std.sim.Disk.crash(seed)
+    provide { std.sys.SimFs } {
+        let ok: bool = try {
+            if da_has_manifest_above(dir, old_ver)? { fail Error.Corrupt }
+            try { std.sys.Fs.remove(current_file_path(dir))? } catch { std.sys.IoError { .. } => fail Error.Io }
+            let picked: u32 = repair_current(dir)?
+            assert picked == old_ver
+            let re: KvDb = KvDb.open_with(dir, opts)?
+            let check: Option<Error> = try {
+                if !(da_holds(mut re, b"a", b"1")? && da_holds(mut re, b"b", b"2")?) { fail Error.Corrupt }
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            da_close(move re, check)?
+            true
+        } catch { e => { let _: Error = e; false } }
+        ok
+    }
+}
+
+test "failed manifest commit durably unlinks staged manifest or poisons handle so repair_current cannot drop Stable writes" {
+    let opts: Config = Config { durability: Durability.Stable, auto_compact: false, verify_on_open: VerifyMode.Full }
+
+    // (a) Clean CURRENT-rename failure durably removes MANIFEST-<new_id>, leaving the old manifest
+    // authoritative across a crash and repair_current while later Stable writes stay on the old WAL.
+    let dir_a: str = "/manifest_clean_fail"
+    let old_ver_a: u32 = 0u32
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let ok: bool = try {
+                let db: KvDb = KvDb.open_with(dir_a, opts)?
+                let r: Option<Error> = try {
+                    old_ver_a = db.manifest.version_id
+                    assert old_ver_a == 3u32
+                    db.put(b"a", b"1")?
+                    provide { DaFaultFs(current_file_path(dir_a), "") } {
+                        let failed: bool = try { db.flush()?; false } catch { e => e is Error.Io }
+                        assert failed
+                    }
+                    assert !db.is_poisoned()
+                    assert !da_has_manifest_above(dir_a, old_ver_a)?
+                    db.put(b"b", b"2")?
+                    Option<Error>.None
+                } catch { e => Option<Error>.Some { value: e } }
+                da_close(move db, r)?
+                true
+            } catch { e => { let _: Error = e; false } }
+            assert ok
+        }
+        std.sim.Disk.crash(0u64)
+        provide { std.sys.SimFs } {
+            let ok: bool = try {
+                assert !da_has_manifest_above(dir_a, old_ver_a)?
+                try { std.sys.Fs.remove(current_file_path(dir_a))? } catch { std.sys.IoError { .. } => fail Error.Io }
+                let picked: u32 = repair_current(dir_a)?
+                assert picked == old_ver_a
+                let re: KvDb = KvDb.open_with(dir_a, opts)?
+                let check: Option<Error> = try {
+                    assert da_holds(mut re, b"a", b"1")? && da_holds(mut re, b"b", b"2")?
+                    Option<Error>.None
+                } catch { e => Option<Error>.Some { value: e } }
+                da_close(move re, check)?
+                true
+            } catch { e => { let _: Error = e; false } }
+            assert ok
+        }
+    }
+
+    // (b) Open durably unlinks a planted valid newer orphan manifest before accepting writes.
+    for seed: u64 in 0u64..8u64 {
+        assert provide { std.sim.SimDisk } { da_orphan_sweep_seed(seed) }
+    }
+
+    // (c) CURRENT-rename failure that cannot remove MANIFEST-<new_id> poisons the handle, refusing
+    // diverging writes on the old WAL while reopen keeps the acknowledged key.
+    let dir_c: str = "/manifest_poison"
+    let old_ver_c: u32 = 0u32
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let ok: bool = try {
+                let db: KvDb = KvDb.open_with(dir_c, opts)?
+                let r: Option<Error> = try {
+                    old_ver_c = db.manifest.version_id
+                    db.put(b"a", b"1")?
+                    provide { DaFaultFs(current_file_path(dir_c), std.path.join(dir_c, "MANIFEST-")) } {
+                        let failed: bool = try { db.flush()?; false } catch { e => e is Error.Io }
+                        assert failed
+                    }
+                    assert db.is_poisoned() && db.current_ambiguous
+                    let refused: bool = try { db.put(b"b", b"2")?; false } catch { e => e is Error.Poisoned }
+                    assert refused && current_still_names(dir_c, old_ver_c)
+                    Option<Error>.None
+                } catch { e => Option<Error>.Some { value: e } }
+                db.close_quiet()
+                if r is Option.Some { value: e } { fail e }
+                true
+            } catch { e => { let _: Error = e; false } }
+            assert ok
+        }
+        provide { std.sys.SimFs } {
+            let ok: bool = try {
+                let re: KvDb = KvDb.open_with(dir_c, opts)?
+                let check: Option<Error> = try {
+                    assert da_holds(mut re, b"a", b"1")?
+                    assert re.get(b"b")? is Option.None && !da_has_manifest_above(dir_c, old_ver_c)?
+                    Option<Error>.None
+                } catch { e => Option<Error>.Some { value: e } }
+                da_close(move re, check)?
+                true
+            } catch { e => { let _: Error = e; false } }
+            assert ok
+        }
+    }
+
+    // (d) Open fails Io when the sweep cannot durably unlink a newer orphan manifest.
+    let dir_d: str = "/manifest_sweep_io"
+    let old_ver_d: u32 = 0u32
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let ok: bool = try {
+                let db: KvDb = KvDb.open_with(dir_d, opts)?
+                let r: Option<Error> = try {
+                    old_ver_d = db.manifest.version_id
+                    let newer: u32 = old_ver_d + 1u32
+                    let orphan_st: ManifestState = ManifestState.empty()
+                    orphan_st.version_id = newer
+                    orphan_st.wal_id = newer + 1u32
+                    orphan_st.next_file_id = newer + 2u32
+                    orphan_st.flushed_seq = 0u64
+                    orphan_st.next_seq = 1u64
+                    fs_write_durable(wal_file_path(dir_d, orphan_st.wal_id), wal_encode_seg_header(orphan_st.wal_id, orphan_st.next_seq))?
+                    let m_bytes: Vec<u8> = encode_manifest(orphan_st)
+                    fs_write_durable(manifest_file_path(dir_d, newer), m_bytes.view_of())?
+                    assert repair_verifies(dir_d, newer)?
+                    Option<Error>.None
+                } catch { e => Option<Error>.Some { value: e } }
+                db.close_quiet()
+                if r is Option.Some { value: e } { fail e }
+                true
+            } catch { e => { let _: Error = e; false } }
+            assert ok
+        }
+        provide { std.sys.SimFs } {
+            provide { DaFaultFs("", manifest_file_path(dir_d, old_ver_d + 1u32)) } {
+                let failed: bool = try {
+                    let unexpected: KvDb = KvDb.open_with(dir_d, opts)?
+                    unexpected.close_quiet()
+                    false
+                } catch { e => e is Error.Io }
+                assert failed
+            }
+        }
+    }
+}
+
+test "manifest cleanup sync_dir, post-effect MANIFEST rename, and orphan-sweep sync_dir failures surface Io and poison only ambiguous handles" {
+    let opts: Config = Config { durability: Durability.Stable, auto_compact: false, verify_on_open: VerifyMode.Full }
+    let man_prefix: str = "MANIFEST-"
+
+    // (e) CURRENT-rename failure whose durable cleanup unlinks MANIFEST-<new_id> but fails the
+    // cleanup dir sync: current_dirty stays true, so flush marks current_ambiguous and poisons wal.
+    let dir_e: str = "/manifest_cleanup_sync"
+    let old_ver_e: u32 = 0u32
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        let ok: bool = try {
+            let db: KvDb = KvDb.open_with(dir_e, opts)?
+            old_ver_e = db.manifest.version_id
+            let setup: Option<Error> = try { db.put(b"a", b"1")?; Option<Error>.None }
+                catch { e => Option<Error>.Some { value: e } }
+            if setup is Option.Some { value: e } { db.close_quiet(); fail e }
+            let flush_failed: bool = provide { DaMfCtrlMem } {
+                DaMfCtrl.reset()
+                DaMfCtrl.arm_fail_rename(current_file_path(dir_e))
+                DaMfCtrl.arm_fail_sync(dir_e, 2u64, "")
+                provide { DaMfFs } {
+                    try { db.flush()?; false } catch { e => e is Error.Io }
+                }
+            }
+            let poisoned: bool = db.is_poisoned()
+            let ambiguous: bool = db.current_ambiguous
+            let refused: bool = try { db.put(b"b", b"2")?; false } catch { e => e is Error.Poisoned }
+            db.close_quiet()
+            let staged_gone: bool = !da_has_manifest_above(dir_e, old_ver_e)?
+            if !(flush_failed && poisoned && ambiguous && refused && staged_gone && current_still_names(dir_e, old_ver_e)) {
+                fail Error.Corrupt
+            }
+            let re: KvDb = KvDb.open_with(dir_e, opts)?
+            let check: Option<Error> = try {
+                if !da_holds(mut re, b"a", b"1")? { fail Error.Corrupt }
+                if !(re.get(b"b")? is Option.None) { fail Error.Corrupt }
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            da_close(move re, check)?
+            true
+        } catch { e => { let _: Error = e; false } }
+        assert ok
+    } }
+
+    // (f) Post-effect MANIFEST rename failure (rename moved m_tmp to m_path, then reported Io) with
+    // a working cleanup removal + sync: current_dirty stays false, handle stays usable and clean.
+    let dir_f: str = "/manifest_post_rename_clean"
+    let old_ver_f: u32 = 0u32
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        let ok: bool = try {
+            let db: KvDb = KvDb.open_with(dir_f, opts)?
+            old_ver_f = db.manifest.version_id
+            let setup: Option<Error> = try { db.put(b"a", b"1")?; Option<Error>.None }
+                catch { e => Option<Error>.Some { value: e } }
+            if setup is Option.Some { value: e } { db.close_quiet(); fail e }
+            let prefix: str = std.path.join(dir_f, man_prefix)
+            let flush_failed: bool = provide { DaMfCtrlMem } {
+                DaMfCtrl.reset()
+                DaMfCtrl.arm_fail_rename_after_prefix(prefix)
+                provide { DaMfFs } {
+                    try { db.flush()?; false } catch { e => e is Error.Io }
+                }
+            }
+            let clean: bool = !db.is_poisoned() && !db.current_ambiguous
+            let staged_gone: bool = try { !da_has_manifest_above(dir_f, old_ver_f)? } catch { e => { let _: Error = e; false } }
+            let still_current: bool = current_still_names(dir_f, old_ver_f)
+            let put_ok: bool = try { db.put(b"b", b"2")?; true } catch { e => { let _: Error = e; false } }
+            let close_err: Option<Error> = try { db.close()?; Option<Error>.None }
+                catch { e => Option<Error>.Some { value: e } }
+            if !(flush_failed && clean && staged_gone && still_current && put_ok) { fail Error.Corrupt }
+            if close_err is Option.Some { value: e } { fail e }
+            let re: KvDb = KvDb.open_with(dir_f, opts)?
+            let check: Option<Error> = try {
+                if !(da_holds(mut re, b"a", b"1")? && da_holds(mut re, b"b", b"2")?) { fail Error.Corrupt }
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            da_close(move re, check)?
+            true
+        } catch { e => { let _: Error = e; false } }
+        assert ok
+    } }
+
+    // (g) Post-effect MANIFEST rename failure paired with a failing cleanup remove leaves
+    // MANIFEST-<new_id> on disk and poisons the handle as current_ambiguous.
+    let dir_g: str = "/manifest_post_rename_dirty"
+    let old_ver_g: u32 = 0u32
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        let ok: bool = try {
+            let db: KvDb = KvDb.open_with(dir_g, opts)?
+            old_ver_g = db.manifest.version_id
+            let setup: Option<Error> = try { db.put(b"a", b"1")?; Option<Error>.None }
+                catch { e => Option<Error>.Some { value: e } }
+            if setup is Option.Some { value: e } { db.close_quiet(); fail e }
+            let prefix: str = std.path.join(dir_g, man_prefix)
+            let flush_failed: bool = provide { DaMfCtrlMem } {
+                DaMfCtrl.reset()
+                DaMfCtrl.arm_fail_rename_after_prefix(prefix)
+                DaMfCtrl.arm_fail_remove_prefix(prefix)
+                provide { DaMfFs } {
+                    try { db.flush()?; false } catch { e => e is Error.Io }
+                }
+            }
+            let poisoned: bool = db.is_poisoned() && db.current_ambiguous
+            let refused: bool = try { db.put(b"b", b"2")?; false } catch { e => e is Error.Poisoned }
+            db.close_quiet()
+            let staged_left: bool = da_has_manifest_above(dir_g, old_ver_g)?
+            if !(flush_failed && poisoned && refused && staged_left && current_still_names(dir_g, old_ver_g)) {
+                fail Error.Corrupt
+            }
+            let re: KvDb = KvDb.open_with(dir_g, opts)?
+            let check: Option<Error> = try {
+                if !da_holds(mut re, b"a", b"1")? { fail Error.Corrupt }
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            da_close(move re, check)?
+            true
+        } catch { e => { let _: Error = e; false } }
+        assert ok
+    } }
+
+    // (h) Post-MANIFEST-rename dir-sync failure paired with a failing cleanup remove leaves the
+    // staged manifest on disk and poisons the handle as current_ambiguous.
+    let dir_h: str = "/manifest_sync_remove_fail"
+    let old_ver_h: u32 = 0u32
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        let ok: bool = try {
+            let db: KvDb = KvDb.open_with(dir_h, opts)?
+            old_ver_h = db.manifest.version_id
+            let setup: Option<Error> = try { db.put(b"a", b"1")?; Option<Error>.None }
+                catch { e => Option<Error>.Some { value: e } }
+            if setup is Option.Some { value: e } { db.close_quiet(); fail e }
+            let prefix: str = std.path.join(dir_h, man_prefix)
+            let flush_failed: bool = provide { DaMfCtrlMem } {
+                DaMfCtrl.reset()
+                DaMfCtrl.arm_fail_sync(dir_h, 3u64, prefix)
+                DaMfCtrl.arm_fail_remove_prefix(prefix)
+                provide { DaMfFs } {
+                    try { db.flush()?; false } catch { e => e is Error.Io }
+                }
+            }
+            let poisoned: bool = db.is_poisoned() && db.current_ambiguous
+            let refused: bool = try { db.put(b"b", b"2")?; false } catch { e => e is Error.Poisoned }
+            db.close_quiet()
+            let staged_left: bool = da_has_manifest_above(dir_h, old_ver_h)?
+            if !(flush_failed && poisoned && refused && staged_left && current_still_names(dir_h, old_ver_h)) {
+                fail Error.Corrupt
+            }
+            let re: KvDb = KvDb.open_with(dir_h, opts)?
+            let check: Option<Error> = try {
+                if !da_holds(mut re, b"a", b"1")? { fail Error.Corrupt }
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            da_close(move re, check)?
+            true
+        } catch { e => { let _: Error = e; false } }
+        assert ok
+    } }
+
+    // (i) Post-MANIFEST-rename dir-sync failure paired with a failing cleanup dir sync: cleanup
+    // unlinks the staged manifest, but the failed cleanup sync keeps current_dirty true.
+    let dir_i: str = "/manifest_sync_cleanup_sync_fail"
+    let old_ver_i: u32 = 0u32
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        let ok: bool = try {
+            let db: KvDb = KvDb.open_with(dir_i, opts)?
+            old_ver_i = db.manifest.version_id
+            let setup: Option<Error> = try { db.put(b"a", b"1")?; Option<Error>.None }
+                catch { e => Option<Error>.Some { value: e } }
+            if setup is Option.Some { value: e } { db.close_quiet(); fail e }
+            let prefix: str = std.path.join(dir_i, man_prefix)
+            let flush_failed: bool = provide { DaMfCtrlMem } {
+                DaMfCtrl.reset()
+                DaMfCtrl.arm_fail_sync(dir_i, 3u64, prefix)
+                provide { DaMfFs } {
+                    try { db.flush()?; false } catch { e => e is Error.Io }
+                }
+            }
+            let poisoned: bool = db.is_poisoned() && db.current_ambiguous
+            let refused: bool = try { db.put(b"b", b"2")?; false } catch { e => e is Error.Poisoned }
+            db.close_quiet()
+            let staged_gone: bool = !da_has_manifest_above(dir_i, old_ver_i)?
+            if !(flush_failed && poisoned && refused && staged_gone && current_still_names(dir_i, old_ver_i)) {
+                fail Error.Corrupt
+            }
+            let re: KvDb = KvDb.open_with(dir_i, opts)?
+            let check: Option<Error> = try {
+                if !da_holds(mut re, b"a", b"1")? { fail Error.Corrupt }
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            da_close(move re, check)?
+            true
+        } catch { e => { let _: Error = e; false } }
+        assert ok
+    } }
+
+    // (j) Open fails Io when manifest_sweep_orphans unlinks a newer orphan but its trailing dir
+    // sync fails; a plain reopen then succeeds and keeps the acknowledged key.
+    let dir_j: str = "/manifest_sweep_sync_io"
+    let old_ver_j: u32 = 0u32
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        let ok: bool = try {
+            let setup_db: KvDb = KvDb.open_with(dir_j, opts)?
+            old_ver_j = setup_db.manifest.version_id
+            let setup: Option<Error> = try {
+                setup_db.put(b"a", b"1")?
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            da_close(move setup_db, setup)?
+            let newer: u32 = old_ver_j + 1u32
+            let orphan_st: ManifestState = ManifestState.empty()
+            orphan_st.version_id = newer
+            orphan_st.wal_id = newer + 1u32
+            orphan_st.next_file_id = newer + 2u32
+            orphan_st.flushed_seq = 0u64
+            orphan_st.next_seq = 1u64
+            fs_write_durable(wal_file_path(dir_j, orphan_st.wal_id), wal_encode_seg_header(orphan_st.wal_id, orphan_st.next_seq))?
+            let m_bytes: Vec<u8> = encode_manifest(orphan_st)
+            fs_write_durable(manifest_file_path(dir_j, newer), m_bytes.view_of())?
+            let orphan_path: str = manifest_file_path(dir_j, newer)
+            let open_err: Option<Error> = provide { DaMfCtrlMem } {
+                DaMfCtrl.reset()
+                DaMfCtrl.arm_fail_sync(dir_j, 4u64, orphan_path)
+                provide { DaMfFs } {
+                    try {
+                        let unexpected: KvDb = KvDb.open_with(dir_j, opts)?
+                        unexpected.close_quiet()
+                        Option<Error>.None
+                    } catch { e => Option<Error>.Some { value: e } }
+                }
+            }
+            if !(open_err is Option.Some { value: Error.Io }) { fail Error.Corrupt }
+            let re: KvDb = KvDb.open_with(dir_j, opts)?
+            let check: Option<Error> = try {
+                if !da_holds(mut re, b"a", b"1")? { fail Error.Corrupt }
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            da_close(move re, check)?
+            true
+        } catch { e => { let _: Error = e; false } }
+        assert ok
+    } }
+}

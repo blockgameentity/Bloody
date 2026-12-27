@@ -1,0 +1,496 @@
+namespace bjq;
+
+/// One incremental token consumer serves --stream, --seq, `input`, and the
+/// cold path for syntax that jq accepts beyond strict JSON. A streaming frame
+/// retains only its current key/index. Keys need not be unique: --stream
+/// observes both occurrences, while a materialized object keeps the last.
+@derive(Copy)
+priv enum JsonMode { Values, Events, Errors }
+
+@derive(Copy)
+priv enum LexState { Normal, Bare, String, Escaped, SeekRecord, Resync, SkipLine }
+
+@derive(Copy)
+priv enum JsonPhase { Empty, AfterComma, Child }
+
+priv enum JsonSlot { Index { at: u64 }, Key, Field { name: str } }
+
+priv struct JsonLevel {
+    // Stack through this container. A pending field name occupies the next slot.
+    priv slots: u64,
+    priv slot: JsonSlot,
+    priv phase: JsonPhase = .Empty,
+    priv keys: buf<str>,
+    priv values: buf<Value>,
+}
+
+priv struct JsonReader {
+    priv mode: JsonMode,
+    priv seq: bool,
+    priv cap: u64,
+    priv line: u64 = 1,
+    priv col: u64 = 0,
+    priv state: LexState,
+    priv token: std.bytes.Bytes,
+    priv levels: Vec<JsonLevel>,
+    priv pending: Option<Value> = .None,
+    priv ready: buf<Value>,
+    priv last_ws: bool = false,
+    priv ended: bool = false,
+    priv abandoned: bool = false,
+}
+
+priv fn json_reader(mode: JsonMode, seq: bool, cap: u64) -> JsonReader {
+    JsonReader {
+        mode, seq, cap,
+        state: if seq { LexState.SeekRecord } else { LexState.Normal },
+        token: std.bytes.Bytes.new(),
+        levels: [],
+        ready: std.buf.new<Value>(),
+    }
+}
+
+priv fn reset_reader(mut r: JsonReader, state: LexState) {
+    r.state = state
+    r.last_ws = false
+    r.token.clear()
+    r.levels.truncate(0)
+    r.pending = .None
+    r.ready.truncate(0)
+}
+
+priv fn syntax(r: JsonReader, msg: str) -> Fault {
+    parse_fault("${msg} at line ${r.line}, column ${r.col}")
+}
+
+priv fn reader_path(r: JsonReader) -> Value {
+    let path = std.buf.new<Value>()
+    path.reserve(r.levels.len())
+    for level in r.levels {
+        path.push(match level.slot {
+            .Index { at } => number_of_u64(at),
+            .Key => .Null,
+            .Field { name } => .Str(name.clone()),
+        })
+    }
+    list_of(move path)
+}
+
+priv fn json_atom(data: [u8], eof: bool) -> Value fails { Fault } {
+    let text = std.text.from_utf8_lossy(data)
+    if text == "true" { return .Bool(true) }
+    if text == "false" { return .Bool(false) }
+    if text == "null" { return .Null }
+    try { loose_number(before_nul(text))? } catch {
+        Fault { .. } => {
+            let literal = text.len > 0 && (text.byte(0) == 't' || text.byte(0) == 'f'
+                || (text.len > 1 && text.byte(0) == 'n' && text.byte(1) == 'u'))
+            let msg = if literal { "Invalid literal" } else { "Invalid numeric literal" }
+            fail parse_fault(if eof { msg.concat(" at EOF") } else { msg.clone() })
+        },
+    }
+}
+
+/// A malformed quoted token is reported at its closing quote, naming the first invalid
+/// control byte, escape letter, `\uXXXX`, or unpaired high surrogate in left-to-right order.
+priv fn quote_error(data: [u8]) -> str {
+    let end = if data.len > 0 { data.len - 1 } else { 0 }
+    let i = 1u64
+    while i < end {
+        if data[i] < 32 { return "Invalid string: control characters from U+0000 through U+001F must be escaped" }
+        if data[i] == '\\' {
+            i += 1
+            let c = data[i]
+            if c == 'u' {
+                if i + 5 > end { return "Invalid \\uXXXX escape" }
+                let .Some(hi) = std.json.decode_hex4(data, i + 1) else {
+                    return "Invalid characters in \\uXXXX escape"
+                }
+                i += 5
+                if is_high_surrogate(hi) {
+                    if decode_surrogate_pair(hi, data[0..end], i) is .None { return PAIR_ERROR }
+                    i += 6
+                }
+                continue
+            } else if !std.json.is_simple_escape(c) {
+                return "Invalid escape"
+            }
+        }
+        i += 1
+    }
+    "Invalid string"
+}
+
+priv fn json_string(data: [u8]) -> Value fails { Fault } {
+    if bad_pair(data).is_some() { fail parse_fault(quote_error(data)) }
+    let at = 0u64
+    let raw = try { std.json.get_str_bytes(data, mut at)? } catch {
+        std.json.Bad { .. } => fail parse_fault(quote_error(data)),
+    };
+    .Str(jq_text(raw.view_of()))
+}
+
+/// Inside a container defer a scalar until its delimiter. A missing
+/// separator must not leak an uncommitted value onto the event stream.
+priv fn reader_scalar(mut r: JsonReader, move v: Value, eof: bool) fails { Fault } {
+    let n = r.levels.len()
+    if r.pending is .Some(_) || (n != 0 && r.levels[n - 1].phase is .Child) {
+        fail syntax(r, if eof { "Expected separator between values at EOF" } else { "Expected separator between values" })
+    }
+    if n != 0 {
+        r.pending = .Some(move v)
+    } else if r.mode is .Values {
+        r.ready.push(move v)
+    } else {
+        r.ready.push(event_pair(reader_path(r), move v))
+    }
+}
+
+priv fn reader_field(mut r: JsonReader) fails { Fault } {
+    let n = r.levels.len()
+    if r.mode is .Values {
+        if n == 0 || (r.pending is .None && !(r.levels[n - 1].phase is .Child)) {
+            fail syntax(r, "Expected string key before ':'")
+        }
+        if !(r.levels[n - 1].slot is .Key) { fail syntax(r, "':' not as part of an object") }
+    } else if n == 0 || r.levels[n - 1].slot is .Index {
+        fail syntax(r, "':' not as part of an object")
+    }
+    let value = move r.pending
+    r.pending = .None
+    let .Some(v) = value else { fail syntax(r, "Expected string key before ':'") }
+    let .Str(name) = v else { fail syntax(r, "Object keys must be strings") }
+    r.levels[n - 1].slot = .Field { name: move name }
+}
+
+priv fn attach_value(mut level: JsonLevel, move v: Value) {
+    if level.slot is .Field { name } { level.keys.push(name.clone()) }
+    level.values.push(move v)
+}
+
+priv fn complete_item(mut r: JsonReader, top: u64) fails { Fault } {
+    if r.levels[top].phase is .Child { return }
+    let pending = move r.pending
+    r.pending = .None
+    let .Some(v) = pending else { fail syntax(r, "Expected value before ','") }
+    if r.levels[top].slot is .Key { fail syntax(r, "Objects must consist of key:value pairs") }
+    if r.mode is .Values { attach_value(mut r.levels[top], move v) }
+    else { r.ready.push(event_pair(reader_path(r), move v)) }
+}
+
+priv fn reader_comma(mut r: JsonReader) fails { Fault } {
+    let n = r.levels.len()
+    if n == 0 { fail syntax(r, "Expected value before ','") }
+    let top = n - 1
+    complete_item(mut r, top)?
+    r.levels[top].slot = match r.levels[top].slot {
+        .Index { at } => .Index { at: at + 1 },
+        _ => .Key,
+    }
+    r.levels[top].phase = .AfterComma
+}
+
+priv fn reader_close(mut r: JsonReader, array: bool) fails { Fault } {
+    let n = r.levels.len()
+    let shape = if array { "Unmatched ']'" } else { "Unmatched '}'" }
+    if n == 0 {
+        fail syntax(r, if r.mode is .Values { shape } else { shape.concat(" at the top-level") })
+    }
+    let top = n - 1
+    let phase = r.levels[top].phase
+    let none = r.pending is .None
+    if r.mode is .Values && array != (r.levels[top].slot is .Index) {
+        if !array && (!none || phase is .Child) { fail syntax(r, "Objects must consist of key:value pairs") }
+        fail syntax(r, shape)
+    }
+    if none && phase is .AfterComma && !(r.levels[top].slot is .Field) {
+        if array { fail syntax(r, "Expected another array element") }
+        if r.mode is .Values { fail syntax(r, "Expected another key-value pair") }
+        fail syntax(r, "Expected another key:value pair")
+    }
+    if array != (r.levels[top].slot is .Index) {
+        if array { fail syntax(r, "Unmatched ']' in the middle of an object") }
+        fail syntax(r, "Unmatched '}' in the middle of an array")
+    }
+    if none && !(phase is .Child) && r.levels[top].slot is .Field {
+        fail syntax(r, if r.mode is .Values { shape } else { "Missing value in key:value pair" })
+    }
+    let empty = none && phase is .Empty
+    if !empty {
+        complete_item(mut r, top)?
+        if !(r.mode is .Values) { r.ready.push(event_mark(reader_path(r))) }
+    }
+    let level = r.levels.items.pop()
+    let key = top > 0 && r.levels[top - 1].slot is .Key
+    if top > 0 && !key { r.levels[top - 1].phase = .Child }
+    if empty || r.mode is .Values {
+        let value: Value = if array { .List { items: move level.values } }
+            else { decoded_object(move level.keys, move level.values) }
+        if !(r.mode is .Values) { r.ready.push(event_pair(reader_path(r), move value)) }
+        else if top == 0 { r.ready.push(move value) }
+        else if key { r.pending = .Some(move value) }
+        else { attach_value(mut r.levels[top - 1], move value) }
+    }
+    // The stack output slot pops the last scalar before its closing mark.
+    if r.ready.len() == 2 { r.ready.swap(0, 1) }
+}
+
+priv fn reader_open(mut r: JsonReader, array: bool) fails { Fault } {
+    let n = r.levels.len()
+    let held = if n == 0 { 0u64 }
+        else if r.levels[n - 1].slot is .Field { r.levels[n - 1].slots + 1 }
+        else { r.levels[n - 1].slots }
+    if r.mode is .Values {
+        if held >= r.cap { fail syntax(r, "Exceeds depth limit for parsing") }
+    } else if n >= MAX_TREE_DEPTH { fail syntax(r, "nesting depth limit exceeded") }
+    if r.pending is .Some(_) || (n > 0 && r.levels[n - 1].phase is .Child) {
+        fail syntax(r, if r.mode is .Values { "Expected separator between values" } else { "Expected a separator between values" })
+    }
+    if !(r.mode is .Values) && n > 0 && r.levels[n - 1].slot is .Key {
+        let after = if r.levels[n - 1].phase is .Empty { "'{'" } else { "',' in object" }
+        let found = if array { "[" } else { "{" }
+        fail syntax(r, "Expected string key after ${after}, not '${found}'")
+    }
+    let slot: JsonSlot = if array { .Index { at: 0 } } else { .Key }
+    r.levels.push(JsonLevel { slot, slots: held + 1, keys: std.buf.new<str>(), values: std.buf.new<Value>() })
+}
+
+priv fn finish_atom(mut r: JsonReader, eof: bool) fails { Fault } {
+    let value = try { json_atom(r.token.view_of(), eof)? } catch {
+        Fault { msg, .. } => fail syntax(r, msg),
+    }
+    if r.seq && r.mode is .Values && eof && value is .Number && r.levels.len() == 0 {
+        fail syntax(r, "Potentially truncated top-level numeric value at EOF")
+    }
+    r.token.clear()
+    r.state = .Normal
+    reader_scalar(mut r, move value, eof)?
+}
+
+priv fn reader_byte(mut r: JsonReader, c: u8) fails { Fault } {
+    // jq discards the rest of a rejected physical line without feeding
+    // it back to the JSON parser or advancing that parser's coordinates.
+    if r.state is .SkipLine {
+        if c == '\n' { r.state = .Normal }
+        return
+    }
+    if c == '\n' { r.line += 1; r.col = 0 } else { r.col += 1 }
+    let prev_ws = r.last_ws
+    if r.seq && c == 30 {
+        if !(r.mode is .Values) {
+            if r.levels.len() != 0 { fail syntax(r, "Truncated value") }
+            if r.state is .Bare { finish_atom(mut r, false)?; return }
+            if r.state is .String | .Escaped {
+                let body = r.token.view_of()
+                let inner = if body.len > 0 { body[1..body.len] } else { body }
+                if r.state is .Escaped || inner.len > 0 {
+                    let msg: str = try {
+                        let _ = json_atom(inner, false)?
+                        "Truncated value"
+                    } catch {
+                        Fault { msg: m, .. } => m,
+                    }
+                    fail syntax(r, msg)
+                }
+            }
+            reset_reader(mut r, .Normal)
+            return
+        }
+        if r.state is .String | .Escaped {
+            if r.state is .Escaped || r.token.len() > 1 { fail syntax(r, "Truncated value") }
+            reset_reader(mut r, .Normal)
+            return
+        }
+        if !prev_ws && r.levels.len() != 0 { fail syntax(r, "Truncated value") }
+        if r.state is .Bare {
+            let is_num = try {
+                json_atom(r.token.view_of(), false)? is .Number
+            } catch {
+                Fault { .. } => false,
+            }
+            fail syntax(r, if is_num { "Potentially truncated top-level numeric value" } else { "Truncated value" })
+        }
+        reset_reader(mut r, .Normal)
+        return
+    }
+    match r.state {
+        .SeekRecord | .Resync => return,
+        .String | .Escaped => {
+            r.last_ws = false
+            r.token.push_byte(c)
+            if r.state is .Escaped { r.state = .String }
+            else if c == '\\' { r.state = .Escaped }
+            else if c == '"' {
+                let v = try { json_string(r.token.view_of())? } catch {
+                    Fault { msg, .. } => fail syntax(r, msg),
+                }
+                r.state = .Normal
+                r.token.clear()
+                reader_scalar(mut r, move v, false)?
+            }
+            return
+        },
+        _ => (),
+    }
+    let space = is_json_space(c)
+    r.last_ws = space
+    if !space && c != '[' && c != ']' && c != '{' && c != '}' && c != ':' && c != ',' && c != '"' {
+        r.state = .Bare
+        r.token.push_byte(c)
+        return
+    }
+    if r.state is .Bare { finish_atom(mut r, false)? }
+    if c == '"' {
+        r.state = .String
+        r.token.push_byte(c)
+    } else if c == ':' { reader_field(mut r)? }
+    else if c == ',' { reader_comma(mut r)? }
+    else if c == '[' || c == '{' { reader_open(mut r, c == '[')? }
+    else if c == ']' || c == '}' { reader_close(mut r, c == ']')? }
+}
+
+priv fn reader_end(mut r: JsonReader) fails { Fault } {
+    r.ended = true
+    if r.state is .SeekRecord && (r.line != 1 || r.col != 0 || r.abandoned) {
+        fail syntax(r, "Unfinished abandoned text at EOF")
+    }
+    if r.state is .Bare { finish_atom(mut r, true)? }
+    if r.state is .String | .Escaped { fail syntax(r, "Unfinished string at EOF") }
+    if r.levels.len() != 0 { fail syntax(r, "Unfinished JSON term at EOF") }
+}
+
+@inline(always)
+priv fn is_reader_delim(d: u8) -> bool {
+    is_json_space(d) || d == '[' || d == ']' || d == '{' || d == '}' || d == ':' || d == ',' || d == '"'
+}
+
+/// Top-level bare scalars must not short-circuit ahead of `: , ] }` because
+/// `reader_byte` rejects those delimiters in the same step before returning an event.
+@inline(always)
+priv fn is_scalar_delim_at(ln: u64, d: u8) -> bool {
+    if ln == 0u64 {
+        is_json_space(d) || d == '[' || d == '{' || d == '"'
+    } else {
+        is_reader_delim(d)
+    }
+}
+
+@inline(always)
+priv fn reader_emit_scalar_unchecked(mut r: JsonReader, ln: u64, move v: Value) {
+    if ln != 0u64 { r.pending = .Some(move v) }
+    else if r.mode is .Values { r.ready.push(move v) }
+    else { r.ready.push(event_pair(reader_path(r), move v)) }
+}
+
+/// Stop as soon as a leaf or closing mark is available. Never read past
+/// that event to finish a container that a consumer might not need.
+@overflow(wrap)
+priv fn read_json(
+    mut r: JsonReader, data: [u8], mut at: u64, eof: bool,
+) -> Option<Value> fails { Fault } {
+    let n: u64 = data.len
+    while r.ready.len() == 0 {
+        if at >= n {
+            if eof && !r.ended { reader_end(mut r)?; continue }
+            return .None
+        }
+        if !r.seq && (r.state is .Normal) {
+            let c: u8 = data[at]
+            if is_json_space(c) {
+                r.last_ws = true
+                loop {
+                    if c == '\n' { r.line += 1u64; r.col = 0u64 } else { r.col += 1u64 }
+                    at += 1u64
+                    if at >= n { break }
+                    c = data[at]
+                    if !is_json_space(c) { break }
+                }
+                continue
+            }
+            if c == '"' {
+                let stop: u64 = std.json.stop_at(data, at + 1u64)
+                if stop < n && data[stop] == '"' {
+                    let ln: u64 = r.levels.len()
+                    if (r.pending is .None) && (ln == 0u64 || !(r.levels[ln - 1u64].phase is .Child)) {
+                        let s: str = if stop == at + 1u64 { "" } else { std.bytes.to_str(data[at + 1u64..stop]) ?? "" }
+                        let end: u64 = stop + 1u64
+                        r.last_ws = false
+                        if ln > 0u64 && (r.levels[ln - 1u64].slot is .Key) && end < n && data[end] == ':' {
+                            r.col += end - at + 1u64
+                            at = end + 1u64
+                            r.levels[ln - 1u64].slot = .Field { name: move s }
+                        } else {
+                            r.col += end - at
+                            at = end
+                            reader_emit_scalar_unchecked(mut r, ln, .Str(move s))
+                        }
+                        continue
+                    }
+                }
+            } else if c == ',' {
+                r.col += 1u64; at += 1u64; r.last_ws = false
+                reader_comma(mut r)?
+                continue
+            } else if c == ':' {
+                r.col += 1u64; at += 1u64; r.last_ws = false
+                reader_field(mut r)?
+                continue
+            } else if c == '{' || c == '[' {
+                r.col += 1u64; at += 1u64; r.last_ws = false
+                reader_open(mut r, c == '[')?
+                continue
+            } else if c == '}' || c == ']' {
+                r.col += 1u64; at += 1u64; r.last_ws = false
+                reader_close(mut r, c == ']')?
+                continue
+            } else {
+                let ln: u64 = r.levels.len()
+                if (r.pending is .None) && (ln == 0u64 || !(r.levels[ln - 1u64].phase is .Child)) {
+                    if c == 't' && at + 4u64 < n && std.bytes.load_u32_le(data, at) == 0x65757274u32 && is_scalar_delim_at(ln, data[at + 4u64]) {
+                        r.col += 4u64; at += 4u64; r.last_ws = false
+                        reader_emit_scalar_unchecked(mut r, ln, .Bool(true))
+                        continue
+                    }
+                    if c == 'f' && at + 5u64 < n && std.bytes.load_u32_le(data, at) == 0x736c6166u32 && data[at + 4u64] == 'e' && is_scalar_delim_at(ln, data[at + 5u64]) {
+                        r.col += 5u64; at += 5u64; r.last_ws = false
+                        reader_emit_scalar_unchecked(mut r, ln, .Bool(false))
+                        continue
+                    }
+                    if c == 'n' && at + 4u64 < n && std.bytes.load_u32_le(data, at) == 0x6c6c756eu32 && is_scalar_delim_at(ln, data[at + 4u64]) {
+                        r.col += 4u64; at += 4u64; r.last_ws = false
+                        reader_emit_scalar_unchecked(mut r, ln, .Null)
+                        continue
+                    }
+                    if c == '0' && at + 1u64 < n && is_scalar_delim_at(ln, data[at + 1u64]) {
+                        r.col += 1u64; at += 1u64; r.last_ws = false
+                        reader_emit_scalar_unchecked(mut r, ln, .Number { value: std.json.Number { text: "0" } })
+                        continue
+                    }
+                    if c >= '1' && c <= '9' {
+                        let p: u64 = at + 1u64
+                        let lim: u64 = if at + 18u64 < n { at + 18u64 } else { n }
+                        while p < lim && data[p] >= '0' && data[p] <= '9' { p += 1u64 }
+                        if p < n && is_scalar_delim_at(ln, data[p]) {
+                            let txt: str = std.bytes.to_str(data[at..p]) ?? "0"
+                            r.col += p - at; at = p; r.last_ws = false
+                            reader_emit_scalar_unchecked(mut r, ln, .Number { value: std.json.Number { text: move txt } })
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        let c = data[at]
+        at += 1
+        reader_byte(mut r, c)?
+    }
+    .Some(r.ready.pop())
+}
+
+priv fn loose_single(data: [u8], cap: u64) -> Value fails { Fault } {
+    let reader = json_reader(.Values, false, std.num.min(cap, MAX_DOCUMENT_DEPTH))
+    let at = 0u64
+    let .Some(v) = read_json(mut reader, data, mut at, true)? else { fail parse_fault("Expected JSON value") }
+    if read_json(mut reader, data, mut at, true)? is .Some(_) { fail parse_fault("Unexpected extra JSON values") }
+    move v
+}

@@ -1,0 +1,686 @@
+/// Call, place and exit rules shared by the checked native emitters.
+namespace compiler;
+
+/// The slots a return cleans up: everything that is neither lexical nor a borrowed parameter.
+/// `cleanup_slots` drops these, so a deferred loop refuses to return while one owns a buffer.
+pub fn dropped_at_return(s: BirSlot) -> bool {
+    !(s.ownership is BirSlotOwn.Lexical) && !(s.kind is BirSlotKind.ParamBorrow || s.kind is BirSlotKind.ParamInout)
+}
+
+/// Whether every argument that names `reg` passes it by value to a `Read` parameter.
+pub fn only_lent_by_value(args: Vec<BirCallArg>, reg: u32) -> bool {
+    let lent = false
+    for i in 0..args.len() {
+        if args[i] is BirCallArg.ByValue { reg: r, convention } && r == reg {
+            if !(convention is ParamConvention.Read) { return false }
+            lent = true
+        }
+    }
+    lent
+}
+
+/// Through.path proves coverage. Only `at` computes the runtime address.
+pub fn access_place(access: BirMem) -> BirPlace {
+    match access { BirMem.Root { at } => at.clone(), BirMem.Through { at, loan: _, path: _ } => at.clone() }
+}
+
+/// The destination register written by an ownership op (omits `BeginEdit`), if any.
+pub fn own_def_reg(own: Option<OwnershipOp>) -> Option<u32> {
+    match own {
+        .Some(value) => match value {
+            .Read { dst, .. } | .Copy { dst, .. } | .Take { dst, .. } | .CopyReg { dst, .. } => .Some(dst)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// The source register read by an ownership op, if any.
+pub fn own_read_reg(own: Option<OwnershipOp>) -> Option<u32> {
+    match own {
+        .Some(value) => match value {
+            .Fill { src, .. } | .Replace { src, .. } | .CopyReg { src, .. }
+            | .DropValue { src } | .CommitEdit { src, .. } => .Some(operand_reg(src))
+            .LendValue { src, .. } => .Some(src)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// Every slot an ownership effect names: its access root, or each slot a scope end closes.
+pub fn own_slots(own: Option<OwnershipOp>, mut out: Vec<u32>) {
+    match own {
+        .Some(value) => match value {
+            .Read { access, .. } | .Copy { access, .. } | .Take { access, .. }
+            | .Fill { access, .. } | .Replace { access, .. } | .Drop { access, .. }
+            | .Lend { access, .. } | .BeginEdit { access, .. } | .CommitEdit { access, .. } => out.push(access_place(access).root)
+            .ScopeEnd { slots } => { for s in slots { out.push(s) } }
+            _ => ()
+        }
+        .None => ()
+    }
+}
+
+/// Whether `inst` is a `ContractEnd` carrying an owning `DropValue(Consume)` of `reg`.
+pub fn is_consume_drop_value(inst: BirInst, reg: u32) -> bool {
+    inst.op is .ContractEnd
+        && inst.ownership is .Some(.DropValue { src: .Consume { reg: r } })
+        && r == reg
+}
+
+/// The result type produced by one `BirProj` step (shared by `codegen` and `llvm`).
+pub fn projection_ty(proj: BirProj) -> u32 {
+    match proj {
+        BirProj.Variant { variant_idx: _, field_idx: _, field_ty } => field_ty
+        BirProj.Field { field_idx: _, field_ty } => field_ty
+        BirProj.UnionField { field_idx: _, field_ty } => field_ty
+        BirProj.Index { index: _, elem_ty, bounds: _ } => elem_ty
+        BirProj.Deref { elem_ty, mutable: _ } => elem_ty
+    }
+}
+
+/// The type `place` names, walking its projections from its slot.
+pub fn place_type(f: BirFunction, place: BirPlace) -> u32 {
+    let ty = f.slots[place.root.to_u64()].ty
+    for i in 0..place.projections.len() { ty = projection_ty(place.projections[i]) }
+    ty
+}
+
+// Step limits narrow a thread's countdown during a call. Fork workers start their
+// own countdown; a coordinator, direct call, service or callback stays on this thread.
+@derive(bind.Pack, Copy)
+pub enum StepCount { Off, Shared, Own { limit: u64 } }
+
+/// Operands of the comparison that feeds this check; only scalar values survive a move.
+@derive(Copy)
+pub struct CheckFull { site: u64, ty: u32, l: u32, r: u32, op: BirBinOp }
+
+/// A comparison carries its operands; other checks retain their function and expression site.
+@derive(Copy)
+pub enum CheckState { Full { arm: CheckFull }, Miss, Prop }
+
+/// Instruction position keying a `CheckScan` entry; keeps the full `u64` index and orders numerically.
+@derive(std.Eq, std.Ord, std.Hash, Copy)
+pub struct CheckKey { block: u32, index: u64 }
+
+/// Check arms keyed by instruction position.
+pub struct CheckScan { state: Map<CheckKey, CheckState> }
+
+pub fn check_scan() -> CheckScan { CheckScan { state: Map.new<CheckKey, CheckState>() } }
+
+pub fn CheckScan.lookup_at(scan: CheckScan, block: u32, index: u64) -> Option<CheckState> {
+    scan.state.lookup(CheckKey { block, index })
+}
+
+/// Whether a binary op is one the driver's rows render operands for (b3617): the comparisons an
+/// assert can write.
+pub fn is_comparison(op: BirBinOp) -> bool {
+    op is BirBinOp.Eq || op is BirBinOp.Ne || op is BirBinOp.Lt || op is BirBinOp.Le || op is BirBinOp.Gt || op is BirBinOp.Ge
+}
+
+/// Complement of a comparison for `CheckFull.op` when a check is wrapped in `BoolNot`.
+/// `TestCheck` still branches on the un-inverted condition and prints only when `!(a op b)` is
+/// false (so `a op b` held), and `check_comparison(invert_comparison(op))` restores `op` as the
+/// observed relation — including for floats/NaN (`!(NaN < x)` passes; `!(NaN != x)` prints `!=`).
+priv fn invert_comparison(op: BirBinOp) -> BirBinOp {
+    match op {
+        BirBinOp.Eq => BirBinOp.Ne
+        BirBinOp.Ne => BirBinOp.Eq
+        BirBinOp.Lt => BirBinOp.Ge
+        BirBinOp.Le => BirBinOp.Gt
+        BirBinOp.Gt => BirBinOp.Le
+        BirBinOp.Ge => BirBinOp.Lt
+        _ => op
+    }
+}
+
+/// Invert the failed comparison: these are the values the assertion actually observed.
+pub fn check_comparison_index(op: BirBinOp) -> u64 {
+    match op { BirBinOp.Eq => 0, BirBinOp.Ne => 1, BirBinOp.Lt => 2, BirBinOp.Le => 3, BirBinOp.Gt => 4, BirBinOp.Ge => 5, _ => 6 }
+}
+
+pub fn check_comparison(op: BirBinOp) -> str {
+    match check_comparison_index(op) { 0 => "!=", 1 => "==", 2 => ">=", 3 => ">", 4 => "<=", 5 => "<", _ => "?" }
+}
+
+/// The native ownership plan can free a value between a comparison and the check that reads its
+/// operands: an op that writes, frees, moves or takes memory the operands read, an ownership row that
+/// drops, replaces, takes, fills, ends a loan or edits a cell, or a solved row that releases an
+/// owning register or whose unused definition the plan already dropped.
+///
+/// A borrowed register is the one exemption, and it is the row's own: a `view str` or a borrowed
+/// `str` names bytes it does not own, so `drop_reg` frees nothing for it when its last use passes
+/// and the `StrEq` under `assert view_s == "lit"` keeps promoting to `CheckState.Full`. Every real
+/// release is still barred, and by the op or row above: an owner's drop or slot release, the end of a
+/// loan, a buffer drop, a `RtFree`, an arena restore, or a load or store through a cell. Only a
+/// register the plan records as owning its bytes can make its own dead use a barrier.
+pub fn check_operand_barrier(f: BirFunction, b: u64, i: u64) -> bool {
+    let inst = f.blocks[b].insts[i]
+    if op_is_operand_barrier(inst.op) { return true }
+    if inst.ownership is Option.Some { value: OwnershipOp.Drop { .. } | OwnershipOp.DropValue { .. } | OwnershipOp.Replace { .. } | OwnershipOp.Take { .. } | OwnershipOp.Fill { .. } | OwnershipOp.BeginEdit { .. } | OwnershipOp.CommitEdit { .. } | OwnershipOp.End { .. } | OwnershipOp.ScopeEnd { .. } } { return true }
+    if f.counted is Option.Some(own) && b < own.blocks.len() && i < own.blocks[b].insts.len() {
+        let row = own.blocks[b].insts[i]
+        for reg in row.dead_uses {
+            if reg.to_u64() >= own.regs.len() || !own.regs[reg.to_u64()].borrowed { return true }
+        }
+        if row.unused_def is Option.Some { return true }
+    }
+    false
+}
+
+/// Whether `op` makes a value its operands read unsafe to read again: it writes memory, mutates or
+/// frees a buffer, takes a slot, record or string's parts, restores an arena, loads or stores
+/// through a cell (an owning non-view `CellLoad` zeroes its cell) or a device register, writes an
+/// atomic, hands a pointer to the host, or calls out. Every variant is named, with no catch-all,
+/// exactly as [[compiler.op_hands_pointer_on]] is: a new `BirOp` fails to compile here rather than
+/// defaulting to "leaves the operands alone", and only a pure, read-only op returns false, so a
+/// valid `CheckState.Full` promotion keeps working.
+priv fn op_is_operand_barrier(op: BirOp) -> bool {
+    match op {
+        // Pure: a value computed from registers, a read of memory, a bound check, an address, or a
+        // bookkeeping marker. None can release or overwrite what an operand names.
+        BirOp.Const { .. } | BirOp.LoadConstDef { .. } | BirOp.QuoteDef { .. } | BirOp.Copy { .. }
+        | BirOp.Unary { .. } | BirOp.Binary { .. } | BirOp.Cast { .. } | BirOp.MathUnary { .. } | BirOp.CarryArith { .. }
+        | BirOp.BlackBox { .. } | BirOp.LaneBinary { .. } | BirOp.LaneSplat { .. } | BirOp.LaneGet { .. }
+        | BirOp.ContractBegin | BirOp.ContractEnd | BirOp.UnwindBegin { .. } | BirOp.InterruptTake { .. } | BirOp.UnwindEnd { .. }
+        | BirOp.MonotonicNs { .. } | BirOp.WallNs { .. } | BirOp.PerfCounter { .. } | BirOp.TestCheck { .. }
+        | BirOp.TargetLinux { .. } | BirOp.SiteHere { .. } | BirOp.MakeStruct { .. } | BirOp.MakeTuple { .. }
+        | BirOp.MakeArrayRepeat { .. } | BirOp.ExtractField { .. } | BirOp.MakeEnum { .. }
+        | BirOp.ExtractEnumTag { .. } | BirOp.ExtractEnumField { .. } | BirOp.ConstructRec { .. }
+        | BirOp.ReadRecTag { .. } | BirOp.LoadPlace { .. } | BirOp.CheckBounds { .. } | BirOp.StrConst { .. }
+        | BirOp.StrLen { .. } | BirOp.StrSlice { .. } | BirOp.StrEq { .. } | BirOp.StrByte { .. }
+        | BirOp.StrConcat { .. } | BirOp.StrFromChar { .. } | BirOp.StrFromUtf8Unchecked { .. }
+        | BirOp.LoadLe { .. } | BirOp.SliceSub { .. } | BirOp.BufNew { .. } | BirOp.BufFilled { .. }
+        | BirOp.BufLen { .. } | BirOp.BufStrView { .. } | BirOp.SliceLen { .. }
+        | BirOp.ArenaSave { .. } | BirOp.ArenaAllocSlice { .. } | BirOp.ArenaEmptySlice { .. }
+        | BirOp.MakeFn { .. } | BirOp.RtLoadU8 { .. } | BirOp.RtLoadU64 { .. }
+        | BirOp.RtMemcmp { .. } | BirOp.RtAlloc { .. } | BirOp.RtAtomicLoadU64 { .. } | BirOp.RtStateGet { .. }
+        | BirOp.RtStrFromParts { .. } | BirOp.RtStrParts { .. } | BirOp.AtomicLoad { .. } | BirOp.AtomicFence { .. }
+        | BirOp.AtomicAddr { .. } | BirOp.LendPlace { .. }
+        | BirOp.RtSliceFromParts { .. } | BirOp.RtBindBorrow { .. } | BirOp.RtJobParts { .. } | BirOp.RtBufFromParts { .. }
+        | BirOp.TypeSize { .. } | BirOp.RtCellAddr { .. } | BirOp.CurrentTid { .. } | BirOp.TargetOs { .. } | BirOp.CpuHas { .. }
+        | BirOp.RtSlicePtr { .. } | BirOp.Crc32Ieee { .. } | BirOp.RtTrap { .. } => false,
+        // A buffer read only moves its element out when it takes it.
+        BirOp.BufGet { take, .. } => take,
+        // A writable buffer slice walks a mutable place and may cow-copy a static header in place.
+        BirOp.BufSlice { writable, .. } => writable,
+        // A capturing stack closure may drop or overwrite a prior capture cell, link a spill node,
+        // or walk a mutable captured place.
+        BirOp.MakeStackFn { captures, .. } => captures.len() > 0,
+        // A lane op is pure unless its kind writes through the place it names.
+        BirOp.LaneOp { kind, .. } => kind.stores_place(),
+        // Everything else writes memory, mutates or frees a buffer, takes a slot or a record's
+        // field, restores an arena, moves out of or stores through a cell (an owning non-view
+        // `CellLoad` zeroes its backing cell), writes an atomic, or calls out.
+        BirOp.TraceFail { .. } | BirOp.HostIo { .. } | BirOp.TakeRec { .. } | BirOp.StorePlace { .. }
+        | BirOp.DropSlot { .. } | BirOp.TakeSlot { .. } | BirOp.StoreLe { .. } | BirOp.StrPush { .. }
+        | BirOp.BufSet { .. } | BirOp.BufPush { .. } | BirOp.BufPushWithinCap { .. } | BirOp.BufPop { .. } | BirOp.BufTruncate { .. }
+        | BirOp.BufDropFrom { .. } | BirOp.BufCopyBytes { .. } | BirOp.BufGrowU8 { .. }
+        | BirOp.ArenaRestore { .. } | BirOp.Call { .. } | BirOp.CallFn { .. } | BirOp.CCall { .. }
+        | BirOp.RtStoreU8 { .. } | BirOp.RtStoreU64 { .. } | BirOp.RtMemcpy { .. } | BirOp.RtMemmove { .. }
+        | BirOp.RtFree { .. } | BirOp.RtFreeGuarded { .. } | BirOp.RtAtomicStoreU64 { .. } | BirOp.RtAtomicAddI64 { .. }
+        | BirOp.RtStateSet { .. } | BirOp.AtomicStore { .. } | BirOp.AtomicRmw { .. }
+        | BirOp.AtomicCmpXchg { .. } | BirOp.CellLoad { .. } | BirOp.CellStore { .. } | .VolatileLoad | .VolatileStore | BirOp.Park { .. } | BirOp.SwapPlaces { .. }
+        | BirOp.BufIntoStr { .. } | BirOp.VolatileZero { .. } | BirOp.CryptoSha256Blocks { .. } | BirOp.CryptoAesCtrXor { .. } | BirOp.CryptoGhashBlocks { .. } | BirOp.CryptoSha512Blocks { .. } | BirOp.CryptoSha1Blocks { .. } => true,
+    }
+}
+
+@derive(Copy)
+priv struct CheckCond { epoch: u64, ty: u32, l: u32, r: u32, op: BirBinOp }
+
+pub fn scan_checks_rows(f: BirFunction, ops: Vec<BirOp>) -> CheckScan {
+    let scan = check_scan()
+    let consts = Map.new<u32, u64>()
+    let conds = Map.new<u32, CheckCond>()
+    let epoch: u64 = 1u64
+    let next: u64 = 0u64
+    for b in 0..f.blocks.len() {
+        let ni = f.blocks[b].insts.len()
+        let last_check = ni
+        for j in 0..ni {
+            if ops[next + j] is BirOp.TestCheck { last_check = j }
+        }
+        if last_check < ni {
+            consts.clear()
+            epoch += 1u64
+            let bid = f.blocks[b].id
+            for j in 0..(last_check + 1u64) {
+                let op = ops[next + j]
+                if op is BirOp.TestCheck { site, ok } {
+                    let state: CheckState = if consts.lookup(site) is Option.Some(sv) {
+                        match conds.get_cloned(ok) {
+                            Option.Some(c) if c.epoch == epoch => CheckState.Full { arm: CheckFull { site: sv, ty: c.ty, l: c.l, r: c.r, op: c.op } }
+                            _ => CheckState.Miss
+                        }
+                    } else { CheckState.Prop }
+                    scan.state.insert(CheckKey { block: bid, index: j }, state)
+                }
+                if j == last_check { break }
+                let barrier = check_operand_barrier(f, b, j)
+                if barrier { epoch += 1u64 }
+                match op {
+                    BirOp.Const { dst, value: BirLiteral.Scalar { bits, .. } } => { consts.insert(dst, bits) }
+                    BirOp.Binary { dst, operand_ty, op: inst, lhs, rhs } if is_comparison(inst) && !barrier => {
+                        conds.insert(dst, CheckCond { epoch, ty: operand_ty, l: lhs, r: rhs, op: inst })
+                    }
+                    BirOp.StrEq { dst, lhs, rhs } if lhs.to_u64() < f.reg_types.len() && !barrier => {
+                        conds.insert(dst, CheckCond { epoch, ty: f.reg_types[lhs.to_u64()], l: lhs, r: rhs, op: BirBinOp.Eq })
+                    }
+                    BirOp.Unary { dst, op: BirUnaryOp.BoolNot, src, .. } => match conds.get_cloned(src) {
+                        Option.Some(c) if c.epoch == epoch => { conds.insert(dst, CheckCond { op: invert_comparison(c.op), ..c }) }
+                        _ => { let _ = conds.remove(dst) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        next += ni
+    }
+    scan
+}
+
+/// Scalar tags used only on a failing native assertion. The text payload is
+/// a borrowed pointer and length; floats use the low 32/64 raw register bits.
+pub const CHECK_PROP: u64 = 0
+pub const CHECK_MISS: u64 = 1
+pub const CHECK_TEXT: u64 = 2
+pub const CHECK_BOOL: u64 = 3
+pub const CHECK_UINT: u64 = 4
+pub const CHECK_SINT: u64 = 5
+pub const CHECK_F32: u64 = 6
+pub const CHECK_F64: u64 = 7
+pub const CHECK_OTHER: u64 = 8
+
+priv const BIR_RT_BIND_DEPTH: u64 = 64
+
+/// One queued nominal row visited behind `View`/`Slice`, paired with its entry depth.
+@derive(Copy)
+priv struct RtBindNominal { row: u64, is_enum: bool, depth: u64 }
+
+/// Walks non-nominal structural edges (`View`, `Slice`, `Buf`, `Array`, `Tuple`) with 3-color
+/// cycle detection (`1` active, `2` verified) and enqueues each resolved nominal once in `queue`.
+/// Separating nominal expansion from the structural DFS ensures guarded cycles crossing a `Struct`
+/// or `Enum` are accepted while every unguarded structural cycle is rejected in linear time.
+priv fn bir_rt_bind_elem_scan(
+    m: BirModule,
+    memo: AbiMemo,
+    ty: u32,
+    depth: u64,
+    mut color: Map<u32, u8>,
+    mut visited_nom: Set<u64>,
+    mut queue: Vec<RtBindNominal>,
+) -> bool {
+    let i = ty.to_u64()
+    if i >= m.types.len() || depth >= BIR_RT_BIND_DEPTH { return false }
+    match m.types[i] {
+        .Unit | .Bool | .Scalar | .Simd | .Str => return true
+        .Mut | .Fn | .Closure | .RuntimeCell => return false
+        .Struct { def } => {
+            let .Some(si) = memo_struct_row(memo, def) else { return false }
+            let su = si.to_u64()
+            if su >= m.structs.len() || m.structs[su].interior_mut { return false }
+            if visited_nom.insert(su << 1u64) { queue.push(RtBindNominal { row: su, is_enum: false, depth }) }
+            return true
+        }
+        .Enum { def } => {
+            let .Some(ei) = memo_enum_row(memo, def) else { return false }
+            let eu = ei.to_u64()
+            if eu >= m.enums.len() { return false }
+            if visited_nom.insert((eu << 1u64) | 1u64) { queue.push(RtBindNominal { row: eu, is_enum: true, depth }) }
+            return true
+        }
+        .View | .Slice | .Buf | .Array | .Tuple => ()
+    }
+    match color.lookup(ty) {
+        .Some(1u8) => return false
+        .Some(_) => return true
+        .None => ()
+    }
+    color.insert(ty, 1u8)
+    let ok = match m.types[i] {
+        .View { elem } | .Slice { elem } | .Buf { elem } | .Array { elem, .. } =>
+            bir_rt_bind_elem_scan(m, memo, elem, depth + 1u64, mut color, mut visited_nom, mut queue)
+        .Tuple { items } => for it in items {
+            if !bir_rt_bind_elem_scan(m, memo, it, depth + 1u64, mut color, mut visited_nom, mut queue) { break false }
+        } else { true }
+        .Unit | .Bool | .Scalar | .Simd | .Str | .Mut | .Fn | .Closure | .RuntimeCell | .Struct | .Enum => false
+    }
+    if ok { color.insert(ty, 2u8) }
+    ok
+}
+
+/// Whether `ty` (behind `View`/`Slice`, mirroring `rt_bind_elem_ok` in
+/// `compiler/own/types/placement.blood`) is free of nested `Mut`, `Fn`, `Closure`, `RuntimeCell`,
+/// `@interior_mut` structs, unresolved or out-of-range rows, unguarded structural cycles, and
+/// recursion depth >= `BIR_RT_BIND_DEPTH`.
+/// `Str`, `Buf`, non-copy, linear, and guarded recursive nominals remain allowed because the outer
+/// borrow is shared and non-owning; the caller checks inline copyability and linearity separately.
+priv fn bir_rt_bind_elem_ok(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
+    let color = Map.new<u32, u8>()
+    let visited_nom = Set.new<u64>()
+    let queue: Vec<RtBindNominal> = []
+    if !bir_rt_bind_elem_scan(m, memo, ty, 0u64, mut color, mut visited_nom, mut queue) { return false }
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let item = queue[qi]
+        qi += 1
+        let next_depth = item.depth + 1u64
+        if item.is_enum {
+            for v in m.enums[item.row].variants {
+                for fd in v.fields {
+                    if !bir_rt_bind_elem_scan(m, memo, fd.ty, next_depth, mut color, mut visited_nom, mut queue) { return false }
+                }
+            }
+        } else {
+            for fd in m.structs[item.row].fields {
+                if !bir_rt_bind_elem_scan(m, memo, fd.ty, next_depth, mut color, mut visited_nom, mut queue) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn bir_rt_bind_walk(m: BirModule, memo: AbiMemo, ty: u32, depth: u64, mut seen: Vec<u32>, mut ok_walk: Set<u32>, mut saw_ref: bool) -> bool {
+    let i = ty.to_u64()
+    if i >= m.types.len() || depth >= BIR_RT_BIND_DEPTH || seen.contains(ty) { return false }
+    if ok_walk.contains(ty) { return true }
+    let ok = match m.types[i] {
+        .Unit | .Bool | .Scalar | .Simd => true
+        .View | .Slice => { saw_ref = true; true }
+        .Str | .Buf | .Mut | .Fn | .Closure | .RuntimeCell => false
+        .Array { elem, .. } => {
+            seen.push(ty)
+            let r = bir_rt_bind_walk(m, memo, elem, depth + 1u64, mut seen, mut ok_walk, mut saw_ref)
+            seen.truncate(seen.len() - 1u64)
+            r
+        }
+        .Tuple { items } => {
+            seen.push(ty)
+            let r = for it in items { if !bir_rt_bind_walk(m, memo, it, depth + 1u64, mut seen, mut ok_walk, mut saw_ref) { break false } } else { true }
+            seen.truncate(seen.len() - 1u64)
+            r
+        }
+        .Struct { def } => {
+            let .Some(si) = memo_struct_row(memo, def) else { return false }
+            let su = si.to_u64()
+            if su >= m.structs.len() { return false }
+            let s = m.structs[su]
+            if !s.copy || s.linear || s.interior_mut { return false }
+            seen.push(ty)
+            let r = for fd in s.fields { if !bir_rt_bind_walk(m, memo, fd.ty, depth + 1u64, mut seen, mut ok_walk, mut saw_ref) { break false } } else { true }
+            seen.truncate(seen.len() - 1u64)
+            r
+        }
+        .Enum { def } => {
+            let .Some(ei) = memo_enum_row(memo, def) else { return false }
+            let eu = ei.to_u64()
+            if eu >= m.enums.len() { return false }
+            let e = m.enums[eu]
+            if !e.copy || e.linear || has_cells(e, m) { return false }
+            seen.push(ty)
+            let r = for v in e.variants {
+                if !(for fd in v.fields { if !bir_rt_bind_walk(m, memo, fd.ty, depth + 1u64, mut seen, mut ok_walk, mut saw_ref) { break false } } else { true }) { break false }
+            } else { true }
+            seen.truncate(seen.len() - 1u64)
+            r
+        }
+    }
+    if ok { let _ = ok_walk.insert(ty) }
+    ok
+}
+
+/// Whether `ty` is a valid BIR value/result type for `BirOp.RtBindBorrow`: a non-scalar,
+/// explicitly copyable, non-owning, non-linear, non-inline-cell borrow value. Rejects bare
+/// scalars/units/SIMD, `str`, `buf`, `mut`, `fn`, closures, `RuntimeCell`, `@interior_mut`
+/// structs, linear nominals, and unresolved nominal rows. Behind `View`/`Slice`, recursively
+/// checks elements for nested `mut`/`fn`/closures/`RuntimeCell`, `@interior_mut` structs,
+/// unresolved or out-of-range rows, unguarded structural cycles, and depth >= `BIR_RT_BIND_DEPTH`
+/// (while allowing `str`, `buf`, non-copy, linear, and guarded recursive nominals).
+pub fn bir_rt_bind_value_ok(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    let i = ty.to_u64()
+    if i >= m.types.len() { return false }
+    match m.types[i] {
+        .Unit | .Bool | .Scalar | .Simd | .Str | .Buf | .Mut | .Fn | .Closure | .RuntimeCell => false
+        .View { elem } | .Slice { elem } => {
+            let ei = elem.to_u64()
+            if ei >= m.types.len() { return false }
+            match m.types[ei] {
+                .Unit | .Bool | .Scalar | .Simd | .Str => true
+                .Mut | .Fn | .Closure | .RuntimeCell => false
+                .View | .Slice | .Buf | .Array | .Tuple | .Struct | .Enum => bir_rt_bind_elem_ok(m, memo, ty)
+            }
+        }
+        .Struct | .Enum | .Tuple | .Array => {
+            let seen: Vec<u32> = []
+            let ok_walk = Set.new<u32>()
+            let saw_ref = false
+            if !bir_rt_bind_walk(m, memo, ty, 0u64, mut seen, mut ok_walk, mut saw_ref) { return false }
+            if saw_ref && !bir_rt_bind_elem_ok(m, memo, ty) { return false }
+            // Run after the memoized walks so `inline_interior_mut_in` stays on its fast `interior_mut == false` path.
+            !owns_buf(m, ty, mut memo) && !inline_interior_mut_in(m, mut memo, ty)
+        }
+    }
+}
+
+/// Result of a by-value reachability walk over `BirTypeNode` and nominal layout tables.
+/// `Unknown` means at least one referenced type or nominal row was missing and no positive
+/// witness was found; soundness-sensitive callers must treat `Unknown` as `Yes`.
+@derive(Eq, Copy)
+pub enum ValueReach { No, Yes, Unknown }
+
+/// A recursive variant owns its cell even if no field contains a buffer.
+/// By contrast only headers stored *inline* need to be rehomed on borrow.
+/// Both are graph reachability questions over the same layout tables.
+pub fn owns_buf(m: BirModule, ty: u32, mut memo: AbiMemo) -> bool {
+    value_reaches_status(m, ty, mut memo, false) is ValueReach.Yes
+}
+
+/// Whether `ty` reaches a headerless recursive-enum cell on an owning path (fail-closed when a
+/// type or ABI memo row is missing). Shared by the buffer glue, which must detach static
+/// `.rodata` backing, and the BIR evaluator.
+pub fn type_has_rec_cell_in(m: BirModule, abi: AbiMemo, ty: u32) -> bool {
+    let seen: Vec<u32> = Vec.new()
+    let spill = SpillU32Set {}
+    type_has_rec_cell_walk(m, abi, ty, mut seen, mut spill)
+}
+
+priv fn type_has_rec_cell_walk(m: BirModule, abi: AbiMemo, ty: u32, mut seen: Vec<u32>, mut spill: SpillU32Set) -> bool {
+    if ty.to_u64() >= m.types.len() { return true }
+    if spill_u32_has(seen, mut spill, ty) { return false }
+    spill_u32_push(mut seen, mut spill, ty)
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Buf { elem } => type_has_rec_cell_walk(m, abi, elem, mut seen, mut spill)
+        BirTypeNode.Array { elem, len } => len > 0 && type_has_rec_cell_walk(m, abi, elem, mut seen, mut spill)
+        BirTypeNode.Tuple { items } => {
+            for idx in 0..items.len() {
+                if type_has_rec_cell_walk(m, abi, items[idx], mut seen, mut spill) { return true }
+            }
+            false
+        }
+        BirTypeNode.Struct { def } => {
+            let Option.Some(row) = memo_struct_row(abi, def) else { return true }
+            let s = m.structs[row.to_u64()]
+            // @repr(C, union) fields must be plain (`layout_fault`) and are never retained/dropped;
+            // skipping them matches `bc_ty_clone_mask` and `used_visit_struct` on synthetic BIR too.
+            if s.repr is BirRepr.Union { return false }
+            if is_std_box_struct(s.fields, s.field_ranges, m.types) { return true }
+            for fi in 0..s.fields.len() {
+                if type_has_rec_cell_walk(m, abi, s.fields[fi].ty, mut seen, mut spill) { return true }
+            }
+            false
+        }
+        BirTypeNode.Enum { def } => {
+            let Option.Some(row) = memo_enum_row(abi, def) else { return true }
+            let e = m.enums[row.to_u64()]
+            if has_cells(e, m) { return true }
+            for vi in 0..e.variants.len() {
+                for fi in 0..e.variants[vi].fields.len() {
+                    if type_has_rec_cell_walk(m, abi, e.variants[vi].fields[fi].ty, mut seen, mut spill) { return true }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Three-valued [[owns_buf]]: preserves `ValueReach.Unknown` when a nominal row or type index
+/// is missing from `m`, so soundness-critical callers can fail closed without poisoning the memo.
+pub fn owns_buf_status(m: BirModule, ty: u32, mut memo: AbiMemo) -> ValueReach {
+    value_reaches_status(m, ty, mut memo, false)
+}
+
+/// Fail-closed [[owns_buf]]: returns `true` both when `ty` owns a buffer/cell and when a
+/// missing nominal or type row leaves ownership unknown.
+pub fn owns_buf_or_unknown(m: BirModule, ty: u32, mut memo: AbiMemo) -> bool {
+    !(value_reaches_status(m, ty, mut memo, false) is ValueReach.No)
+}
+
+/// Whether `inst` is a storage-death marker with nothing to free: a `DropSlot` of a plain
+/// (`Ordinary`) slot whose type is known to own no buffer (failing closed when a nominal or type
+/// row is missing), paired with a whole-slot `Drop` row with no flag or reuse (`DropKind.ScopeEnd`
+/// in `compiler/own/plan.blood`). A backend without drop glue lowers it as the no-op `DropSlot` it
+/// carries instead of refusing the row.
+pub fn ownership_row_storage_end(m: BirModule, mut memo: AbiMemo, f: BirFunction, inst: BirInst) -> bool {
+    let BirOp.DropSlot { slot } = inst.op else { return false }
+    let Option.Some(row) = inst.ownership else { return false }
+    let OwnershipOp.Drop { access, flag, reuse } = row else { return false }
+    if flag is Option.Some || reuse is Option.Some { return false }
+    let BirMem.Root { at } = access else { return false }
+    if at.root != slot || at.projections.len() != 0 || slot.to_u64() >= f.slots.len() { return false }
+    let s = f.slots[slot.to_u64()]
+    s.ownership is BirSlotOwn.Ordinary && s.ty.to_u64() < m.types.len() && !owns_buf_or_unknown(m, s.ty, mut memo)
+}
+
+pub fn holds_inline_str(m: BirModule, ty: u32, mut memo: AbiMemo) -> bool {
+    value_reaches_status(m, ty, mut memo, true) is ValueReach.Yes
+}
+
+@inline priv fn value_answer(memo: AbiMemo, ty: u32, inline_only: bool) -> Option<bool> {
+    let i = ty.to_u64()
+    if inline_only {
+        memo_get(memo.inline_str, i)
+    } else {
+        if i >= memo.owns_buf.len() { return Option<bool>.None }
+        memo_answer(memo.owns_buf.get(i))
+    }
+}
+
+priv fn value_record(nt: u64, mut memo: AbiMemo, ty: u32, inline_only: bool, yes: bool) {
+    let slot = ty.to_u64()
+    if inline_only {
+        LazyBuf.set_lazy(mut memo.inline_str, nt, slot, MemoCell.Unseen, memo_cell(yes))
+    } else {
+        if slot >= memo.owns_buf.len() { return }
+        memo_record(mut memo.owns_buf, slot, yes)
+    }
+}
+
+/// Enqueue only by-value edges. A view does not own its pointee, and a
+/// recursive payload's headers live in its cell, never inside the enum.
+/// A missing type row or nominal row is no answer at all, so it marks the
+/// query `incomplete` instead of reporting that the value owns nothing:
+/// a row this module cannot resolve must not poison the memo with a "no".
+priv fn value_push_child(m: BirModule, memo: AbiMemo, ty: u32, inline_only: bool, mut work: Vec<u32>, mut incomplete: bool) -> bool {
+    let tu = ty.to_u64()
+    if tu >= m.types.len() { incomplete = true; return false }
+    if value_answer(memo, ty, inline_only) is .Some(ans) { return ans }
+    match m.types[tu] {
+        .Str => true
+        .Buf | .RuntimeCell => !inline_only
+        .Bool | .Unit | .Scalar | .Simd | .Slice | .View | .Mut | .Fn | .Closure => false
+        .Array | .Tuple | .Struct | .Enum => { work.push(ty); false }
+    }
+}
+
+priv fn value_edges(m: BirModule, memo: AbiMemo, ty: u32, inline_only: bool, mut work: Vec<u32>, mut incomplete: bool) -> bool {
+    if ty.to_u64() >= m.types.len() { incomplete = true; return false }
+    match m.types[ty.to_u64()] {
+        .Str => return true
+        .Buf | .RuntimeCell => return !inline_only
+        .Array { elem, len } => if (len != 0 || !inline_only) && value_push_child(m, memo, elem, inline_only, mut work, mut incomplete) { return true }
+        .Tuple { items } => for t in items { if value_push_child(m, memo, t, inline_only, mut work, mut incomplete) { return true } }
+        .Struct { def } => match memo_struct_row(memo, def) {
+            .None => incomplete = true
+            .Some(row) => for f in m.structs[row.to_u64()].fields { if value_push_child(m, memo, f.ty, inline_only, mut work, mut incomplete) { return true } }
+        }
+        .Enum { def } => match memo_enum_row(memo, def) {
+            .None => incomplete = true
+            .Some(row) => {
+                let e = m.enums[row.to_u64()]
+                for i in 0..e.variants.len() {
+                    if is_cell(e, m, i.to_u32()) {
+                        if !inline_only { return true }
+                    } else { for f in e.variants[i].fields { if value_push_child(m, memo, f.ty, inline_only, mut work, mut incomplete) { return true } } }
+                }
+            }
+        }
+        .Bool | .Unit | .Scalar | .Simd | .Slice | .View | .Mut | .Fn | .Closure => ()
+    }
+    false
+}
+
+/// Each type's outgoing edges are scanned at most once per query. On a
+/// negative result every visited type is negative; on success only the
+/// witness path is known positive. Never publish a provisional negative
+/// for a back edge: a later field of that cycle may still own storage.
+priv fn value_reaches_status(m: BirModule, root: u32, mut memo: AbiMemo, inline_only: bool) -> ValueReach {
+    if value_answer(memo, root, inline_only) is .Some(answer) {
+        return if answer { ValueReach.Yes } else { ValueReach.No }
+    }
+    let work: Vec<u32> = []
+    let incomplete = false
+    if value_edges(m, memo, root, inline_only, mut work, mut incomplete) {
+        value_record(m.types.len(), mut memo, root, inline_only, true)
+        return ValueReach.Yes
+    }
+    if work.len() == 0 {
+        // Only a fully resolved walk may answer "no": a row this module lacks says nothing, and
+        // caching its miss would outlive the rows a later pass populates.
+        if incomplete { return ValueReach.Unknown }
+        value_record(m.types.len(), mut memo, root, inline_only, false)
+        return ValueReach.No
+    }
+    let nt = m.types.len()
+    LazyBuf.ensure(mut memo.val_parent, nt, std.u32.MAX)
+    let visited: Vec<u32> = [root]
+    LazyBuf.set(mut memo.val_parent, root.to_u64(), root)
+    let from = Vec.filled(work.len(), root)
+    let i: u64 = 0
+    let found: Option<u32> = Option<u32>.None
+    while i < work.len() {
+        let t = work.items.get(i)
+        let caller = from.items.get(i)
+        i += 1
+        let tu = t.to_u64()
+        if tu >= LazyBuf.len(memo.val_parent) { incomplete = true; continue }
+        if LazyBuf.get(memo.val_parent, tu) != std.u32.MAX { continue }
+        let known = value_answer(memo, t, inline_only)
+        if known is .Some(false) { continue }
+        LazyBuf.set(mut memo.val_parent, tu, caller)
+        visited.push(t)
+        if known is .Some(true) || value_edges(m, memo, t, inline_only, mut work, mut incomplete) {
+            found = Option<u32>.Some(t)
+            break
+        }
+        grow_to(mut from, work.len(), t)
+    }
+    if found is .Some(t) {
+        let cursor = t
+        loop {
+            value_record(nt, mut memo, cursor, inline_only, true)
+            if cursor == root { break }
+            let cu = cursor.to_u64()
+            cursor = LazyBuf.get_or(memo.val_parent, cu, root)
+        }
+        for vi in 0..visited.len() { LazyBuf.set(mut memo.val_parent, visited.items.get(vi).to_u64(), std.u32.MAX) }
+        return ValueReach.Yes
+    }
+    for vi in 0..visited.len() {
+        let v = visited.items.get(vi)
+        if !incomplete { value_record(nt, mut memo, v, inline_only, false) }
+        LazyBuf.set(mut memo.val_parent, v.to_u64(), std.u32.MAX)
+    }
+    if incomplete { ValueReach.Unknown } else { ValueReach.No }
+}

@@ -1,0 +1,200 @@
+/// Foreign services are their own stateless layers. Their operations become C calls in lower,
+namespace blood.check;
+
+pub fn provide_arena_origin() -> blood.NominalOrigin { blood.own.STD_MEM_ARENA_ORIGIN }
+
+pub fn provide_is_arena_sig(sig: blood.Sig) -> bool {
+    match sig.node {
+        blood.SigNode.Service { origin, .. } => {
+            let want = provide_arena_origin()
+            origin.a == want.a && origin.b == want.b
+        }
+        _ => false
+    }
+}
+
+/// Whether the body being checked is a scoped or parallel closure (`Scoped` or `Parallel`).
+/// Such a body holds no provide authority of its own: like a plain `fn` closure it grants itself
+/// no capability and may call neither `main` nor a same-package `@export` root.
+pub fn body_no_authority(s: State) -> bool {
+    s.cur.to_u64() < s.bodies.len() && (s.bodies[s.cur.to_u64()].ambient is (BodyAmbient.Parallel | BodyAmbient.Scoped | BodyAmbient.Isolated))
+}
+
+/// Whether the body being checked is nested inside the enclosing definition (any closure, lambda,
+/// or task body opened via `v_open_body`, including `@inline` closures and `fork` jobs whose
+/// ambient mode is `BodyAmbient.Inherit`). Control-flow expressions and `provide` blocks stay in
+/// the root body (`s.cur == 0`).
+pub fn body_is_nested(s: State) -> bool {
+    s.cur.to_u64() != 0u64
+}
+
+pub fn provide_require(env: Env, s: State, r: Request, service: blood.SlotPath, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    reach_require(env, s, wiring_of(r, ImplNeed.All), service, at)?
+}
+
+/// `service` is in reach of a use wired by `w` (its `need` is not read): an open region's arena,
+/// the innermost provider of it around the use (one this body attained: `reach_attained`), or,
+/// outside a plain fn, one of the body's own `needs` (a test's: `std.test.Asserts`).
+pub fn reach_require(env: Env, s: State, w: Wiring, service: blood.SlotPath, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    reach_require_for(env, s, w, service, .None, at)?
+}
+
+priv fn reach_require_for(env: Env, s: State, w: Wiring, service: blood.SlotPath, callee: Option<u32>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if w.in_region && (if service.slots.len() == 0 { provide_is_arena_sig(env.own) } else { provide_is_arena_sig(env.sigs.sig_view(row_of(env, service, at)?)) }) { return }
+    // A worker can use Tasks or a shareable extern. The latter needs no caller-frame evidence.
+    if !service_forwardable(env, s, service, at)? { fail reject(at, blood.Code.ServiceWiring, closure_service_wiring_args(env, s, service)) }
+    let found = provider_index(env, w.provided, w.provided.len(), service, at)?
+    if found is Option.Some(i) {
+        reach_attained(env, s, w.provided, i, .None, at)?
+        return
+    }
+    let held = !w.in_plain_fn && match env.own.node {
+        blood.SigNode.Fn { needs, export_name, .. } => {
+            // An external callback holds only its own package's `extern service`s (`provide_callback_need_ok`).
+            let export_ok = export_name is Option.None || provide_platform_home(env) || (env.subject_kind is SubjectKind.TopFn && provide_export_allowed(env) && (!provide_external_callback(env) || provide_callback_need_ok(env, service)))
+            let by_needs = export_ok && effect_contains(env, needs, service, at)?
+            // A program root or local `@export`/`@c_fn` grants itself its needs without a Blood
+            // caller; the package's caps still bound that grant.
+            if by_needs {
+                if provide_checks_entry_needs(env) { provide_entry_need_caps(env, service, at)? }
+                provide_writer_need(env, service, callee, at)?
+            }
+            by_needs
+        }
+        blood.SigNode.Test => test_asserts(env, service, at)?
+        _ => false
+    }
+    if !held {
+        if w.in_plain_fn {
+            fail reject(at, blood.Code.ServiceWiring, closure_service_wiring_args(env, s, service))
+        }
+        fail reject(at, blood.Code.ServiceWiring, missing_service_wiring_args(env, service))
+    }
+}
+
+/// Law S1 where a use settles on `provided[i]`: not a bundle member the deferred item's `provide`
+/// held without attaining (`ReachBlock`). An eager use of one is refused where its `provide` is
+/// checked (`provide_items`). `via` is the wired layer whose `needs` reached `provided[i]`, when
+/// the use named another service; the refusal then names it.
+pub fn reach_attained(env: Env, s: State, provided: Vec<Provided>, i: u64, via: Option<blood.SlotPath>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    for id in s.elab.blocked {
+        let b = s.elab.reach_blocks[id.to_u64()]
+        if b.provide_check is Option.Some { continue }
+        if b.index == i && provided.len() >= b.depth && same_path(env, provided[i].path, b.layer, at)? {
+            let .Some(q) = via else { fail blood.Rejected { diags: b.diags.clone() } }
+            let (via_layer, via_service) = provide_needed_by(env, b.layer, q, at)?
+            if via_layer == "" { fail blood.Rejected { diags: b.diags.clone() } }
+            let diags = b.diags.clone()
+            if diags.len() != 0 { diags[0] = provide_refusal_via(diags[0], move via_layer, move via_service) }
+            fail blood.Rejected { diags }
+        }
+    }
+}
+
+/// `reach_attained`, plus recording deferred lazy bundle layers watched for `Access`-time
+/// `FactsSig.host_reach` enforcement into `s.provides`.
+pub fn reach_attained_record(env: Env, mut s: State, provided: Vec<Provided>, i: u64, via: Option<blood.SlotPath>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    reach_attained(env, s, provided, i, via, at)?
+    for id in s.elab.blocked {
+        let b = s.elab.reach_blocks[id.to_u64()]
+        let Option.Some(ci) = b.provide_check else { continue }
+        if ci.to_u64() >= s.provides.len() { continue }
+        if b.index == i && provided.len() >= b.depth && same_path(env, provided[i].path, b.layer, at)? {
+            let dup = for existing in s.provides[ci.to_u64()].layers {
+                if same_path(env, existing.path, b.layer, at)? { break true }
+            } else { false }
+            if !dup {
+                let (via_layer, via_service) = match via {
+                    .Some(q) => provide_needed_by(env, b.layer, q, at)?
+                    .None => ("", "")
+                }
+                s.provides[ci.to_u64()].layers.push(blood.ProvideLayer {
+                    path: b.layer.clone(), ffi_held: b.ffi_held, via_layer, via_service,
+                })
+            }
+        }
+    }
+}
+
+/// `diags` with the refused member's package-caps refusal naming the layer `via` pairs it with.
+fn provide_diags_via(env: Env, diags: Vec<blood.Diag>, via: Vec<(blood.SlotPath, blood.SlotPath)>, at: blood.Site) -> Vec<blood.Diag> fails { blood.Unsupported } {
+    if diags.len() == 0 || via.len() == 0 || diags[0].args.len() == 0 { return diags.clone() }
+    let blood.DiagArg.Def { slot: p } = diags[0].args[0] else { return diags.clone() }
+    let charged = for pair in via { if same_path(env, pair.0, p, at)? { break Option<blood.SlotPath>.Some(pair.1.clone()) } } else { Option<blood.SlotPath>.None }
+    let .Some(q) = charged else { return diags.clone() }
+    let (via_layer, via_service) = provide_needed_by(env, p, q, at)?
+    if via_layer == "" { return diags.clone() }
+    let out = diags.clone()
+    out[0] = provide_refusal_via(diags[0], move via_layer, move via_service)
+    out
+}
+
+/// `d` with its package-caps refusal naming the layer that charged it.
+fn provide_refusal_via(d: blood.Diag, move via_layer: str, move via_service: str) -> blood.Diag {
+    let found: Option<u64> = for k in 0..d.args.len() {
+        if d.args[k] is blood.DiagArg.Refusal { refusal: blood.ServiceRefusal.PackageCaps { .. } } { break Option<u64>.Some(k) }
+    } else { Option<u64>.None }
+    let .Some(k) = found else { return d.clone() }
+    let blood.DiagArg.Refusal { refusal: blood.ServiceRefusal.PackageCaps { layer, missing, own, is_test, external, test_caps, .. } } = d.args[k] else { return d.clone() }
+    let args = d.args.clone()
+    args[k] = blood.DiagArg.Refusal { refusal: blood.ServiceRefusal.PackageCaps { layer: layer.clone(), missing, own, is_test, external, test_caps, via_layer, via_service } }
+    blood.Diag { code: d.code, site: d.site, args }
+}
+
+/// `std.Unsafe` has no operations: providing it (`provide { std.Unsafe }`) is the whole act, so it is its own
+/// provider, and `provide_cost` charges `Cap.Unsafe` for it. Only a direct item takes this branch;
+/// `std.Unsafe` reached inside a bundle is rejected by `providers_at` with `Code.ServiceWiring`.
+priv fn provide_foreign_kind(env: Env, ref_: std.meta.Def, at: blood.Site) -> (Vec<blood.SlotPath>, bool) fails { blood.Rejected, blood.Unsupported } {
+    let t = target(env, ref_, at)?
+    if t.sig.node is blood.SigNode.Service { origin, .. } && origin == blood.STD_UNSAFE_ORIGIN { return ([t.path], false) }
+    (providers_at(env, t.path, 0, at)?, t.sig.node is blood.SigNode.Bundle)
+}
+
+priv fn provide_name_kind(env: Env, mut s: State, e: std.meta.Expr) -> (Vec<blood.SlotPath>, bool, Option<std.meta.Expr>) fails { blood.Rejected, blood.Unsupported } {
+    let at = site(e)
+    // A provider is a definition, not an instance: `provide { S<T> }` would otherwise check the
+    // instantiation and drop the arguments, handing over something nobody wrote.
+    if e.id < env.d.exprs.len() {
+        let has_targs = match env.d.exprs[e.id] {
+            std.meta.ExprNode.Def { type_args, .. } => type_args.len() != 0
+            std.meta.ExprNode.Call { type_args, .. } => type_args.len() != 0
+            _ => false
+        }
+        if has_targs {
+            fail reject(at, blood.Code.TypeArgument, [blood.DiagArg.Word { text: "a `provide` item names a provider, never an instantiation: write the provider bare (`provide { S }`), and name the type arguments where the service is used" }])
+        }
+    }
+    visit_expr(mut s, e)?
+    match env.d.exprs[e.id] {
+        std.meta.ExprNode.Def { target: ref_, .. } => {
+            let (ps, is_bundle) = provide_foreign_kind(env, ref_, at)?
+            (ps, is_bundle, Option.None)
+        }
+        std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
+            let t = target(env, callee, at)?
+            if has_member {
+                let owner = layer_service_label(env, t.path)
+                let name = if owner == "" { member.clone() } else { "$owner.$member" }
+                fail reject(at, blood.Code.UnboundName, [blood.DiagArg.Word { text: name.clone() }, blood.DiagArg.Word { text: blood.resolve.unknown_layer_message(name, "") }])
+            }
+            let blood.SigNode.Layer { self_ty, params, .. } = t.sig.node else { fail missing(at, blood.Construct.Provide) }
+            layer_state_refused(params, at)?
+            if self_ty is Option.Some { fail missing(at, blood.Construct.Layer) }
+            if args.len() != params.len() {
+                fail reject(at, blood.Code.ArgumentArityMismatch, [blood.DiagArg.Num { n: params.len() }, blood.DiagArg.Num { n: args.len() }])
+            }
+            ([t.path], false, Option.Some(e))
+        }
+        _ => fail missing(at, blood.Construct.Provide)
+    }
+}
+
+priv fn provide_unique(env: Env, services: Vec<Provided>, entry: Provided, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    let mine = provided_entry_services(env, entry, at)?
+    for other in services {
+        let theirs = provided_entry_services(env, other, at)?
+        for m in mine {
+            if effect_contains(env, theirs, m, at)? && !wraps_own(env, entry.path, m, at)? && !wraps_own(env, other.path, m, at)? { fail reject(at, blood.Code.AmbiguousProvider, [blood.DiagArg.Def { slot: m.clone() }]) }
+        }
+    }
+}

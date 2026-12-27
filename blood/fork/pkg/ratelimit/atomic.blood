@@ -1,0 +1,606 @@
+/// Lock-free single-key concurrent rate limiter (`AtomicLimiter`) backed by a cache-line-padded
+/// `Atomic<u64>` GCRA theoretical arrival time (TAT).
+namespace ratelimit
+
+priv const ATOMIC_MODE_UNLIMITED: u8 = 0
+priv const ATOMIC_MODE_ZERO: u8 = 1
+priv const ATOMIC_MODE_FAST_NS: u8 = 2
+priv const ATOMIC_MODE_SCALED: u8 = 3
+priv const ATOMIC_MODE_CEIL_NS: u8 = 4
+
+/// Maximum rational numerator kept exact in scaled-tick mode (`u64.MAX / 1024` > 208 days of ns).
+/// Larger coprime numerators fall back to conservative ceiling-nanosecond mode (never over-admits).
+priv const ATOMIC_MAX_EXACT_SCALE: u64 = 1024
+
+/// Lock-free concurrent single-key rate limiter (`Portable + Shareable`, zero heap allocations).
+///
+/// Uses a cache-line-padded `Atomic<u64>` GCRA theoretical arrival time (TAT) relative to an
+/// immutable origin timestamp so multiple threads can call `allow`, `allow_n`, `check`, `check_n`,
+/// `reserve`, and `reserve_n` concurrently via shared borrow (`&` / `Shared<AtomicLimiter>`) with
+/// zero mutex contention.
+///
+/// Precision and horizon:
+/// - Exact for [[Rate.unlimited]], [[Rate.zero]], every `1 / tau_ns` rate (including `Rate.every`
+///   and standard `per_second` / `per_minute` / `per_hour` rates), and reduced rational rates with
+///   numerator `<= 1024` whose `burst * period_ns` fits in `u64`.
+/// - Reduced rational rates with numerator `> 1024` use conservative ceiling nanoseconds per token
+///   (`ceil(den / num)`) so admitted throughput never exceeds the configured rate.
+/// - Timestamps must stay within `u64.MAX / scale` nanoseconds of `origin_ns` (~584 years when
+///   `scale == 1`); requests past that horizon fail closed with [[Decision.ExceedsBurst]] without
+///   trapping or wrapping.
+pub struct AtomicLimiter {
+    priv config: Config,
+    priv mode: u8,
+    priv burst: u64,
+    priv step_ticks: u64,
+    priv burst_ticks: u64,
+    priv max_debt_one: u64,
+    priv scale: u64,
+    priv origin_fixed: bool,
+    priv fixed_origin_ns: u64,
+    priv origin_state: std.sync.Atomic<u32>,
+    priv origin_ns: std.sync.Atomic<u64>,
+    priv tat: std.sync.CachePadded<std.sync.Atomic<u64>>,
+}
+
+/// Computes `(mode, step_ticks, burst_ticks, max_debt_one, scale)` for `config`.
+priv fn atomic_compute_params(config: Config) -> (u8, u64, u64, u64, u64) {
+    let r: Rate = config.rate
+    let b: u64 = config.burst
+    if r.is_unlimited() {
+        return (ATOMIC_MODE_UNLIMITED, 0, 0, 0, 1)
+    }
+    if r.is_zero() {
+        return (ATOMIC_MODE_ZERO, 1, b, 0, 1)
+    }
+    if r.num == 1 {
+        let w: std.u64.Wide = b.mul_wide(r.den)
+        if w.hi == 0 {
+            let max_one: u64 = if b >= 1 { w.lo - r.den } else { 0 }
+            return (ATOMIC_MODE_FAST_NS, r.den, w.lo, max_one, 1)
+        }
+        let max_one: u64 = if b >= 1 { std.u64.saturating_sub(std.u64.MAX, r.den) } else { 0 }
+        return (ATOMIC_MODE_CEIL_NS, r.den, std.u64.MAX, max_one, 1)
+    }
+    if r.num <= ATOMIC_MAX_EXACT_SCALE {
+        let w: std.u64.Wide = b.mul_wide(r.den)
+        if w.hi == 0 {
+            let max_one: u64 = if b >= 1 { std.u64.saturating_sub(w.lo, r.den) } else { 0 }
+            return (ATOMIC_MODE_SCALED, r.den, w.lo, max_one, r.num)
+        }
+    }
+    // Conservative ceiling nanoseconds per token: ceil(den / num) >= 1.
+    let q: u64 = r.den / r.num
+    let rem: u64 = r.den - q * r.num
+    let ceil_tau: u64 = if rem == 0 { q } else { std.u64.saturating_add(q, 1) }
+    let tau: u64 = if ceil_tau == 0 { 1 } else { ceil_tau }
+    let w: std.u64.Wide = b.mul_wide(tau)
+    let bt: u64 = if w.hi > 0 { std.u64.MAX } else { w.lo }
+    let max_one: u64 = if b >= 1 { std.u64.saturating_sub(bt, tau) } else { 0 }
+    (ATOMIC_MODE_CEIL_NS, tau, bt, max_one, 1)
+}
+
+/// Creates a new lock-free [[AtomicLimiter]] that lazily latches its origin timestamp on first
+/// use (so arbitrary starting timestamps including values near `std.u64.MAX` work seamlessly).
+pub fn AtomicLimiter.new(config: Config) -> AtomicLimiter {
+    let (mode, step_ticks, burst_ticks, max_debt_one, scale): (u8, u64, u64, u64, u64) =
+        atomic_compute_params(config)
+    let init_tat: u64 = if mode == ATOMIC_MODE_ZERO { config.burst } else { 0 }
+    AtomicLimiter {
+        config,
+        mode,
+        burst: config.burst,
+        step_ticks,
+        burst_ticks,
+        max_debt_one,
+        scale,
+        origin_fixed: false,
+        fixed_origin_ns: 0,
+        origin_state: std.sync.Atomic.new<u32>(0u32),
+        origin_ns: std.sync.Atomic.new<u64>(0u64),
+        tat: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(init_tat)),
+    }
+}
+
+/// Creates a new lock-free [[AtomicLimiter]] with an explicit pre-latched `origin_ns` timestamp.
+///
+/// Timestamps passed to `allow`/`check`/`reserve` earlier than `origin_ns` are clamped to
+/// `origin_ns` without underflow.
+pub fn AtomicLimiter.with_origin(config: Config, origin_ns: u64) -> AtomicLimiter {
+    let (mode, step_ticks, burst_ticks, max_debt_one, scale): (u8, u64, u64, u64, u64) =
+        atomic_compute_params(config)
+    let init_tat: u64 = if mode == ATOMIC_MODE_ZERO { config.burst } else { 0 }
+    AtomicLimiter {
+        config,
+        mode,
+        burst: config.burst,
+        step_ticks,
+        burst_ticks,
+        max_debt_one,
+        scale,
+        origin_fixed: true,
+        fixed_origin_ns: origin_ns,
+        origin_state: std.sync.Atomic.new<u32>(2u32),
+        origin_ns: std.sync.Atomic.new<u64>(origin_ns),
+        tat: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(init_tat)),
+    }
+}
+
+/// Returns `lim`'s configuration.
+@inline
+pub fn AtomicLimiter.config(lim: AtomicLimiter) -> Config {
+    lim.config
+}
+
+/// Returns `lim`'s replenishment rate.
+@inline
+pub fn AtomicLimiter.rate(lim: AtomicLimiter) -> Rate {
+    lim.config.rate
+}
+
+/// Returns `lim`'s burst capacity.
+@inline
+pub fn AtomicLimiter.burst(lim: AtomicLimiter) -> u64 {
+    lim.burst
+}
+
+@cold
+priv fn atomic_origin_init_slow(lim: AtomicLimiter, now_ns: u64) -> u64 {
+    let (_, won): (u32, bool) = std.sync.Atomic.compare_exchange<u32>(
+        lim.origin_state,
+        0u32,
+        1u32,
+        std.sync.Ordering.AcqRel,
+        std.sync.Ordering.Acquire,
+    )
+    if won {
+        std.sync.Atomic.store<u64>(lim.origin_ns, now_ns, std.sync.Ordering.Relaxed)
+        std.sync.Atomic.store<u32>(lim.origin_state, 2u32, std.sync.Ordering.Release)
+        return now_ns
+    }
+    while std.sync.Atomic.load<u32>(lim.origin_state, std.sync.Ordering.Acquire) != 2u32 {
+    }
+    std.sync.Atomic.load<u64>(lim.origin_ns, std.sync.Ordering.Relaxed)
+}
+
+@inline(always)
+priv fn atomic_origin(lim: AtomicLimiter, now_ns: u64) -> u64 {
+    if lim.origin_fixed {
+        return lim.fixed_origin_ns
+    }
+    if std.sync.Atomic.load<u32>(lim.origin_state, std.sync.Ordering.Acquire) == 2u32 {
+        return std.sync.Atomic.load<u64>(lim.origin_ns, std.sync.Ordering.Relaxed)
+    }
+    atomic_origin_init_slow(lim, now_ns)
+}
+
+/// Lock-free single-token check (`weight == 1`, `max_wait == 0`), returning `true` if admitted.
+@inline
+pub fn AtomicLimiter.allow(lim: AtomicLimiter, now_ns: u64) -> bool {
+    if lim.mode == ATOMIC_MODE_FAST_NS || lim.mode == ATOMIC_MODE_CEIL_NS {
+        if lim.burst == 0 {
+            return false
+        }
+        let origin: u64 = atomic_origin(lim, now_ns)
+        let rel_now: u64 = std.u64.saturating_sub(now_ns, origin)
+        let step: u64 = lim.step_ticks
+        let max_debt: u64 = lim.max_debt_one
+        let cur: u64 = std.sync.Atomic.load<u64>(lim.tat.value, std.sync.Ordering.Relaxed)
+        loop {
+            let base: u64 = if cur > rel_now { cur } else { rel_now }
+            let debt: u64 = base - rel_now
+            if debt > max_debt {
+                return false
+            }
+            if step > std.u64.MAX - base {
+                return false
+            }
+            let next_tat: u64 = base + step
+            let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+                lim.tat.value,
+                cur,
+                next_tat,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Relaxed,
+            )
+            if won {
+                return true
+            }
+            cur = prev
+        }
+    }
+    lim.check_n(now_ns, 1).is_allowed()
+}
+
+/// Lock-free weighted check, returning `true` if admitted.
+@inline
+pub fn AtomicLimiter.allow_n(lim: AtomicLimiter, now_ns: u64, weight: u64) -> bool {
+    if lim.mode == ATOMIC_MODE_FAST_NS {
+        if weight == 0 {
+            return true
+        }
+        if weight > lim.burst {
+            return false
+        }
+        // In ATOMIC_MODE_FAST_NS, burst * step_ticks <= u64.MAX, so weight * step_ticks never overflows.
+        let cost: u64 = weight.wrapping_mul(lim.step_ticks)
+        let max_debt: u64 = lim.burst_ticks - cost
+        let origin: u64 = atomic_origin(lim, now_ns)
+        let rel_now: u64 = std.u64.saturating_sub(now_ns, origin)
+        let cur: u64 = std.sync.Atomic.load<u64>(lim.tat.value, std.sync.Ordering.Relaxed)
+        loop {
+            let base: u64 = if cur > rel_now { cur } else { rel_now }
+            let debt: u64 = base - rel_now
+            if debt > max_debt {
+                return false
+            }
+            if cost > std.u64.MAX - base {
+                return false
+            }
+            let next_tat: u64 = base + cost
+            let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+                lim.tat.value,
+                cur,
+                next_tat,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Relaxed,
+            )
+            if won {
+                return true
+            }
+            cur = prev
+        }
+    }
+    lim.check_n(now_ns, weight).is_allowed()
+}
+
+/// Lock-free single-token check returning [[Decision]] with exact `retry_after_ns` on denial.
+@inline
+pub fn AtomicLimiter.check(lim: AtomicLimiter, now_ns: u64) -> Decision {
+    lim.check_n(now_ns, 1)
+}
+
+/// Lock-free weighted check returning [[Decision]] with exact `retry_after_ns` on denial.
+@inline
+pub fn AtomicLimiter.check_n(lim: AtomicLimiter, now_ns: u64, weight: u64) -> Decision {
+    if lim.mode == ATOMIC_MODE_FAST_NS {
+        if weight == 0 {
+            return .Allowed
+        }
+        if weight > lim.burst {
+            return .ExceedsBurst
+        }
+        let cost: u64 = weight.wrapping_mul(lim.step_ticks)
+        let max_debt: u64 = lim.burst_ticks - cost
+        let origin: u64 = atomic_origin(lim, now_ns)
+        let rel_now: u64 = std.u64.saturating_sub(now_ns, origin)
+        let cur: u64 = std.sync.Atomic.load<u64>(lim.tat.value, std.sync.Ordering.Relaxed)
+        loop {
+            let base: u64 = if cur > rel_now { cur } else { rel_now }
+            let debt: u64 = base - rel_now
+            if debt > max_debt {
+                return .Denied { retry_after_ns: debt - max_debt }
+            }
+            if cost > std.u64.MAX - base {
+                return .ExceedsBurst
+            }
+            let next_tat: u64 = base + cost
+            let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+                lim.tat.value,
+                cur,
+                next_tat,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Relaxed,
+            )
+            if won {
+                return .Allowed
+            }
+            cur = prev
+        }
+    }
+    atomic_check_n_slow(lim, now_ns, weight)
+}
+
+@cold
+priv fn atomic_check_n_slow(lim: AtomicLimiter, now_ns: u64, weight: u64) -> Decision {
+    if weight == 0 || lim.mode == ATOMIC_MODE_UNLIMITED {
+        return .Allowed
+    }
+    if lim.mode == ATOMIC_MODE_ZERO {
+        let cur: u64 = std.sync.Atomic.load<u64>(lim.tat.value, std.sync.Ordering.Relaxed)
+        loop {
+            if weight > cur {
+                return .ExceedsBurst
+            }
+            let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+                lim.tat.value,
+                cur,
+                cur - weight,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Relaxed,
+            )
+            if won {
+                return .Allowed
+            }
+            cur = prev
+        }
+    }
+    if weight > lim.burst {
+        return .ExceedsBurst
+    }
+    let cost_w: std.u64.Wide = weight.mul_wide(lim.step_ticks)
+    if cost_w.hi > 0 {
+        return .ExceedsBurst
+    }
+    let cost_ticks: u64 = cost_w.lo
+    if cost_ticks > lim.burst_ticks {
+        return .ExceedsBurst
+    }
+    let origin: u64 = atomic_origin(lim, now_ns)
+    let rel_ns: u64 = std.u64.saturating_sub(now_ns, origin)
+    let scale: u64 = lim.scale
+    let rel_ticks: u64 = if scale == 1 {
+        rel_ns
+    } else {
+        let rw: std.u64.Wide = rel_ns.mul_wide(scale)
+        if rw.hi > 0 {
+            return .ExceedsBurst
+        }
+        rw.lo
+    }
+    let max_debt: u64 = lim.burst_ticks - cost_ticks
+    let cur: u64 = std.sync.Atomic.load<u64>(lim.tat.value, std.sync.Ordering.Relaxed)
+    loop {
+        let base: u64 = if cur > rel_ticks { cur } else { rel_ticks }
+        let debt: u64 = base - rel_ticks
+        if debt > max_debt {
+            let wait_ticks: u64 = debt - max_debt
+            let wait_ns: u64 = if scale == 1 {
+                wait_ticks
+            } else {
+                (wait_ticks - 1) / scale + 1
+            }
+            return .Denied { retry_after_ns: wait_ns }
+        }
+        if cost_ticks > std.u64.MAX - base {
+            return .ExceedsBurst
+        }
+        let next_tat: u64 = base + cost_ticks
+        let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+            lim.tat.value,
+            cur,
+            next_tat,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Relaxed,
+        )
+        if won {
+            return .Allowed
+        }
+        cur = prev
+    }
+}
+
+/// Lock-free single-token pacing reservation with maximum acceptable wait `max_wait_ns`.
+@inline
+pub fn AtomicLimiter.reserve(lim: AtomicLimiter, now_ns: u64, max_wait_ns: u64) -> ReserveDecision {
+    lim.reserve_n(now_ns, 1, max_wait_ns)
+}
+
+/// Lock-free weighted pacing reservation with maximum acceptable wait `max_wait_ns`.
+@inline
+pub fn AtomicLimiter.reserve_n(
+    lim: AtomicLimiter,
+    now_ns: u64,
+    weight: u64,
+    max_wait_ns: u64,
+) -> ReserveDecision {
+    if lim.mode == ATOMIC_MODE_FAST_NS && weight > 0 {
+        if weight > lim.burst {
+            return .ExceedsBurst
+        }
+        let cost: u64 = weight.wrapping_mul(lim.step_ticks)
+        let origin: u64 = atomic_origin(lim, now_ns)
+        let rel_now: u64 = std.u64.saturating_sub(now_ns, origin)
+        let cur: u64 = std.sync.Atomic.load<u64>(lim.tat.value, std.sync.Ordering.Relaxed)
+        loop {
+            let base: u64 = if cur > rel_now { cur } else { rel_now }
+            if cost > std.u64.MAX - base {
+                return .ExceedsBurst
+            }
+            let next_tat: u64 = base + cost
+            let debt_after: u64 = next_tat - rel_now
+            let wait_ns: u64 = std.u64.saturating_sub(debt_after, lim.burst_ticks)
+            if wait_ns > max_wait_ns {
+                return .Denied { retry_after_ns: wait_ns }
+            }
+            let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+                lim.tat.value,
+                cur,
+                next_tat,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Relaxed,
+            )
+            if won {
+                return .Reserved(Reservation {
+                    issued_at_ns: now_ns,
+                    wait_ns,
+                    ready_at_ns: std.u64.saturating_add(now_ns, wait_ns),
+                    weight,
+                    cost_hi: 0,
+                    cost_lo: cost,
+                    cost_rem: 0,
+                    rate_num: 1,
+                    rate_den: lim.step_ticks,
+                    zero_rate: false,
+                })
+            }
+            cur = prev
+        }
+    }
+    atomic_reserve_n_slow(lim, now_ns, weight, max_wait_ns)
+}
+
+@cold
+priv fn atomic_reserve_n_slow(
+    lim: AtomicLimiter,
+    now_ns: u64,
+    weight: u64,
+    max_wait_ns: u64,
+) -> ReserveDecision {
+    if weight == 0 || lim.mode == ATOMIC_MODE_UNLIMITED {
+        return .Reserved(Reservation {
+            issued_at_ns: now_ns,
+            wait_ns: 0,
+            ready_at_ns: now_ns,
+            weight,
+            cost_hi: 0,
+            cost_lo: 0,
+            cost_rem: 0,
+            rate_num: lim.config.rate.num,
+            rate_den: lim.config.rate.den,
+            zero_rate: false,
+        })
+    }
+    if lim.mode == ATOMIC_MODE_ZERO {
+        let cur: u64 = std.sync.Atomic.load<u64>(lim.tat.value, std.sync.Ordering.Relaxed)
+        loop {
+            if weight > cur {
+                return .ExceedsBurst
+            }
+            let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+                lim.tat.value,
+                cur,
+                cur - weight,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Relaxed,
+            )
+            if won {
+                return .Reserved(Reservation {
+                    issued_at_ns: now_ns,
+                    wait_ns: 0,
+                    ready_at_ns: now_ns,
+                    weight,
+                    cost_hi: 0,
+                    cost_lo: weight,
+                    cost_rem: 0,
+                    rate_num: 0,
+                    rate_den: 1,
+                    zero_rate: true,
+                })
+            }
+            cur = prev
+        }
+    }
+    if weight > lim.burst {
+        return .ExceedsBurst
+    }
+    let cost_w: std.u64.Wide = weight.mul_wide(lim.step_ticks)
+    if cost_w.hi > 0 {
+        return .ExceedsBurst
+    }
+    let cost_ticks: u64 = cost_w.lo
+    if cost_ticks > lim.burst_ticks {
+        return .ExceedsBurst
+    }
+    let origin: u64 = atomic_origin(lim, now_ns)
+    let rel_ns: u64 = std.u64.saturating_sub(now_ns, origin)
+    let scale: u64 = lim.scale
+    let rel_ticks: u64 = if scale == 1 {
+        rel_ns
+    } else {
+        let rw: std.u64.Wide = rel_ns.mul_wide(scale)
+        if rw.hi > 0 {
+            return .ExceedsBurst
+        }
+        rw.lo
+    }
+    let cur: u64 = std.sync.Atomic.load<u64>(lim.tat.value, std.sync.Ordering.Relaxed)
+    loop {
+        let base: u64 = if cur > rel_ticks { cur } else { rel_ticks }
+        if cost_ticks > std.u64.MAX - base {
+            return .ExceedsBurst
+        }
+        let next_tat: u64 = base + cost_ticks
+        let debt_after: u64 = next_tat - rel_ticks
+        let wait_ticks: u64 = std.u64.saturating_sub(debt_after, lim.burst_ticks)
+        let wait_ns: u64 = if wait_ticks == 0 {
+            0
+        } else if scale == 1 {
+            wait_ticks
+        } else {
+            (wait_ticks - 1) / scale + 1
+        }
+        if wait_ns > max_wait_ns {
+            return .Denied { retry_after_ns: wait_ns }
+        }
+        let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+            lim.tat.value,
+            cur,
+            next_tat,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Relaxed,
+        )
+        if won {
+            let cost_rat: RatTime = mul_div_rat(weight, lim.config.rate.den, lim.config.rate.num)
+            return .Reserved(Reservation {
+                issued_at_ns: now_ns,
+                wait_ns,
+                ready_at_ns: std.u64.saturating_add(now_ns, wait_ns),
+                weight,
+                cost_hi: cost_rat.hi,
+                cost_lo: cost_rat.lo,
+                cost_rem: cost_rat.rem,
+                rate_num: lim.config.rate.num,
+                rate_den: lim.config.rate.den,
+                zero_rate: false,
+            })
+        }
+        cur = prev
+    }
+}
+
+/// Returns an approximate point-in-time snapshot of whole tokens available at `now_ns`.
+///
+/// Accounts for `u64` burst-tick clamping before the lazy origin latches and remaining tick
+/// headroom below `std.u64.MAX` afterward, returning `0` once past the single-word horizon.
+pub fn AtomicLimiter.available_tokens(lim: AtomicLimiter, now_ns: u64) -> u64 {
+    if lim.mode == ATOMIC_MODE_UNLIMITED {
+        return std.u64.MAX
+    }
+    if lim.mode == ATOMIC_MODE_ZERO {
+        return std.sync.Atomic.load<u64>(lim.tat.value, std.sync.Ordering.Acquire)
+    }
+    if std.sync.Atomic.load<u32>(lim.origin_state, std.sync.Ordering.Acquire) != 2u32 {
+        let cap: u64 = lim.burst_ticks / lim.step_ticks
+        return if cap > lim.burst { lim.burst } else { cap }
+    }
+    let origin: u64 = std.sync.Atomic.load<u64>(lim.origin_ns, std.sync.Ordering.Relaxed)
+    let rel_ns: u64 = std.u64.saturating_sub(now_ns, origin)
+    let scale: u64 = lim.scale
+    let rel_ticks: u64 = if scale == 1 {
+        rel_ns
+    } else {
+        let rw: std.u64.Wide = rel_ns.mul_wide(scale)
+        if rw.hi > 0 {
+            return 0
+        }
+        rw.lo
+    }
+    let cur: u64 = std.sync.Atomic.load<u64>(lim.tat.value, std.sync.Ordering.Acquire)
+    let base: u64 = if cur > rel_ticks { cur } else { rel_ticks }
+    let debt: u64 = base - rel_ticks
+    if debt >= lim.burst_ticks {
+        return 0
+    }
+    let rem: u64 = lim.burst_ticks - debt
+    let headroom: u64 = std.u64.MAX - base
+    let avail_ticks: u64 = if headroom < rem { headroom } else { rem }
+    let toks: u64 = avail_ticks / lim.step_ticks
+    if toks > lim.burst { lim.burst } else { toks }
+}
+
+/// Resets `lim`'s token state to full (retaining its configuration and origin timestamp).
+pub fn AtomicLimiter.reset(lim: AtomicLimiter) {
+    let init_tat: u64 = if lim.mode == ATOMIC_MODE_ZERO { lim.burst } else { 0 }
+    std.sync.Atomic.store<u64>(lim.tat.value, init_tat, std.sync.Ordering.Release)
+}

@@ -1,0 +1,1143 @@
+namespace bsqlite;
+
+// Leaf acceptance for bulk.blood: the test-only in-memory pack sink and its
+// cases, then the streaming builder, ordered runs, spool, sorted builds and VACUUM MAIN.
+
+/// The largest image the test-only pack sink will produce: 512 MiB.
+priv const MAX_PACK_IMAGE: u64 = 536_870_912
+
+priv fn bk_field(s: i64) -> Field fails { Error } {
+    if s == -1 { return .NullAlias }
+    if s == -2 { return .Rowid }
+    if s < 0 { fail Error.Usage }
+    if s > 4_294_967_295 { fail Error.Usage }
+    .Column(ColumnId { raw: s.to_u32() })
+}
+
+priv fn bk_row_index(order: [u64], rows: [WriteRow], j: u64) -> u64 fails { Error } {
+    if order.len == 0 {
+        if j >= rows.len { fail Error.Usage }
+        return j
+    }
+    if j >= order.len { fail Error.Usage }
+    let ri = order[j]
+    if ri >= rows.len { fail Error.Usage }
+    ri
+}
+
+/// Append a whole table or index tree to image, rooted at root, leaving page 1's
+/// first 100 bytes and every page's [U, S) bytes untouched. rows are taken in
+/// order ([] = all rows); slots: [] = declared values, -1 NULL, -2 rowid, k column k.
+/// Non-increasing table rowids are Corrupt; bad geometry or root is Usage.
+priv fn pack_tree(mut image: Vec<u8>, ps: u64, root: u32, kind: PayloadKind,
+                 rows: Vec<WriteRow>, order: Vec<u64>, slots: Vec<i64>) fails { Error } {
+    if !page_size_valid(ps) { fail Error.Usage }
+    if root == 0 { fail Error.Usage }
+    if image.len() == 0 || image.len() % ps != 0 { fail Error.Usage }
+    let pages0 = image.len() / ps
+    if root.to_u64() > pages0 { fail Error.Usage }
+    if image.len() > MAX_PACK_IMAGE { fail Error.ResourceLimit }
+    let reserved = image[20].to_u64()
+    if reserved >= ps || ps - reserved < MIN_USABLE_SIZE { fail Error.Usage }
+    let g = geometry(ps, image[20])?
+    let usable = g.usable
+    let fields: Vec<Field> = []
+    for s in slots { fields.push(bk_field(s)?) }
+    let seq = if order.len() > 0 { order.len() } else { rows.len() }
+    let prev = 0i64
+    let has = false
+    let scan = 0u64
+    while scan < seq {
+        let ri = bk_row_index(order.view_of(), rows.view_of(), scan)?
+        if kind is .Table {
+            let id = rows[ri].id
+            if has && id <= prev { fail Error.Corrupt }
+            prev = id
+            has = true
+        }
+        scan += 1
+    }
+    let b = builder(PageId { raw: root }, kind, g)
+    let payload = std.bytes.Bytes.new()
+    let input: Feed = .Finish
+    let j = 0u64
+    if seq > 0 {
+        let ri = bk_row_index(order.view_of(), rows.view_of(), 0)?
+        put_record(rows[ri].vals.view_of(), rows[ri].id, fields.view_of(), mut payload)?
+        input = .Cell(rows[ri].id, payload.view_of())
+    }
+    loop {
+        match feed(mut b, input)? {
+            .More => {
+                j += 1
+                input = .Finish
+                if j < seq {
+                    let ri = bk_row_index(order.view_of(), rows.view_of(), j)?
+                    put_record(rows[ri].vals.view_of(), rows[ri].id, fields.view_of(), mut payload)?
+                    input = .Cell(rows[ri].id, payload.view_of())
+                }
+            }
+            .Allocate(_) => {
+                if image.len() > MAX_PACK_IMAGE - ps { fail Error.ResourceLimit }
+                let zeros = std.bytes.Bytes.zeroed(ps)
+                image.push_bytes(zeros.view_of())
+                let next = image.len() / ps
+                if next > 0xffff_fffe { fail Error.ResourceLimit }
+                input = .Address(PageId { raw: next.to_u32() })
+            }
+            .Emit(id) => {
+                let view = pending_page(b)
+                let low = page_header_off(id.raw)
+                if view.len != usable || low > usable { fail Error.Corrupt }
+                if id.raw == 0 || id.raw.to_u64() > image.len() / ps { fail Error.Corrupt }
+                let base = (id.raw.to_u64() - 1) * ps
+                if base > image.len() || usable > image.len() - base { fail Error.Corrupt }
+                let k = low
+                while k < usable {
+                    image[base + k] = view[k]
+                    k += 1
+                }
+                input = .Written
+            }
+            .Done => return
+        }
+    }
+}
+
+priv fn bk_t16(mut b: Vec<u8>, at: u64, v: u64) {
+    b[at] = ((v >> 8) & 0xff).to_u8()
+    b[at + 1] = (v & 0xff).to_u8()
+}
+
+priv fn bk_t32(mut b: Vec<u8>, at: u64, v: u32) {
+    b[at] = (v >> 24).to_u8()
+    b[at + 1] = ((v >> 16) & 0xff).to_u8()
+    b[at + 2] = ((v >> 8) & 0xff).to_u8()
+    b[at + 3] = (v & 0xff).to_u8()
+}
+
+/// A valid page-1 header followed by `pages - 1` zero pages.
+priv fn bk_header_image(ps: u64, pages: u64) -> Vec<u8> {
+    let img: Vec<u8> = Vec.filled(pages * ps, 0u8)
+    for i in 0..16 { img[i] = DB_MAGIC[i] }
+    bk_t16(mut img, 16, if ps == MAX_PAGE_SIZE { 1 } else { ps })
+    img[18] = 1
+    img[19] = 1
+    img[20] = 0
+    img[21] = 64
+    img[22] = 32
+    img[23] = 32
+    bk_t32(mut img, 24, 1)
+    bk_t32(mut img, 28, pages.to_u32())
+    bk_t32(mut img, 44, 4)
+    bk_t32(mut img, 56, 1)
+    bk_t32(mut img, 92, 1)
+    img
+}
+
+priv fn bk_read_payload(image: Vec<u8>, ps: u64, total: u64, local: u64, page: [u8], start: u64) -> Vec<u8> fails { Error } {
+    if start > page.len || local > page.len - start { fail Error.Corrupt }
+    let out: Vec<u8> = []
+    out.push_bytes(page[start..(start + local)])
+    let left: u64 = total - local
+    let over: u32 = if local < total { be32(page, start + local)? } else { 0 }
+    while left > 0 {
+        if over == 0 { fail Error.Corrupt }
+        let base: u64 = (over.to_u64() - 1) * ps
+        if base + ps > image.len() { fail Error.Corrupt }
+        let opage: [u8] = image.view_of()[base..(base + ps)]
+        let take: u64 = if left < ps - 4 { left } else { ps - 4 }
+        out.push_bytes(opage[4..(4 + take)])
+        left -= take
+        over = be32(opage, 0)?
+    }
+    out
+}
+
+priv fn bk_walk_records(image: Vec<u8>, ps: u64, pgno: u32, depth: u64, mut out: Vec<Vec<u8>>) fails { Error } {
+    if depth > MAX_BTREE_DEPTH { fail Error.Corrupt }
+    let base: u64 = (pgno.to_u64() - 1) * ps
+    if base + ps > image.len() { fail Error.Corrupt }
+    let page: [u8] = image.view_of()[base..(base + ps)]
+    let hdr: u64 = if pgno == 1 { DB_HEADER_LEN } else { 0 }
+    let ty: u8 = page_type(page, hdr)?
+    let n: u64 = page_ncells(page, hdr)?
+    if ty == PAGE_LEAF_TABLE {
+        for i in 0..n {
+            let c: TableCell = table_leaf_cell(page, page_cell_off(page, hdr, i)?, ps)?
+            out.push(bk_read_payload(image, ps, c.total, c.local, page, c.payload_off)?)
+        }
+        return
+    }
+    if ty == PAGE_LEAF_INDEX {
+        for i in 0..n {
+            let c: IndexCell = index_leaf_cell(page, page_cell_off(page, hdr, i)?, ps)?
+            out.push(bk_read_payload(image, ps, c.total, c.local, page, c.payload_off)?)
+        }
+        return
+    }
+    if ty == PAGE_INTERIOR_TABLE {
+        for i in 0..n {
+            let child: u32 = interior_table_child(page, page_cell_off(page, hdr, i)?)?
+            bk_walk_records(image, ps, child, depth + 1, mut out)?
+        }
+        bk_walk_records(image, ps, page_right_child(page, hdr)?, depth + 1, mut out)?
+        return
+    }
+    if ty == PAGE_INTERIOR_INDEX {
+        for i in 0..n {
+            let at: u64 = page_cell_off(page, hdr, i)?
+            bk_walk_records(image, ps, be32(page, at)?, depth + 1, mut out)?
+            let (total, start) = varint(page, at + 4)?
+            let local: u64 = local_payload_size(.Index, total, ps)
+            out.push(bk_read_payload(image, ps, total, local, page, start)?)
+        }
+        bk_walk_records(image, ps, page_right_child(page, hdr)?, depth + 1, mut out)?
+        return
+    }
+    fail Error.Corrupt
+}
+
+priv fn bk_walk_ids(image: Vec<u8>, ps: u64, pgno: u32, depth: u64, mut out: Vec<i64>) fails { Error } {
+    if depth > MAX_BTREE_DEPTH { fail Error.Corrupt }
+    let base: u64 = (pgno.to_u64() - 1) * ps
+    if base + ps > image.len() { fail Error.Corrupt }
+    let page: [u8] = image.view_of()[base..(base + ps)]
+    let hdr: u64 = if pgno == 1 { DB_HEADER_LEN } else { 0 }
+    let ty: u8 = page_type(page, hdr)?
+    let n: u64 = page_ncells(page, hdr)?
+    if ty == PAGE_LEAF_TABLE {
+        for i in 0..n {
+            let c: TableCell = table_leaf_cell(page, page_cell_off(page, hdr, i)?, ps)?
+            out.push(c.rowid)
+        }
+        return
+    }
+    if ty != PAGE_INTERIOR_TABLE { fail Error.Corrupt }
+    for i in 0..n {
+        let child: u32 = interior_table_child(page, page_cell_off(page, hdr, i)?)?
+        bk_walk_ids(image, ps, child, depth + 1, mut out)?
+    }
+    bk_walk_ids(image, ps, page_right_child(page, hdr)?, depth + 1, mut out)?
+}
+
+priv fn bk_rec_int(payload: [u8], i: u64) -> i64 fails { Error } {
+    let rec: Rec = Rec { types: [], offs: [], body: 0 }
+    rec_fill(payload, i + 1, mut rec)?
+    match rec_val(payload, rec, i)? { .Int(n) => n, _ => -1 }
+}
+
+priv fn bk_rec_text(payload: [u8], i: u64) -> str fails { Error } {
+    let rec: Rec = Rec { types: [], offs: [], body: 0 }
+    rec_fill(payload, i + 1, mut rec)?
+    let v: Val = rec_val(payload, rec, i)?
+    let buf: Buf = Buf { row: payload, lits: b"", agg: b"" }
+    std.text.from_utf8_slice(val_bytes(v, buf)) ?? ""
+}
+
+priv fn bk_same(a: Vec<u8>, b: Vec<u8>) -> bool { std.slice.eq(a.view_of(), b.view_of()) }
+
+priv fn bk_record(vals: Vec<OwnedVal>, id: i64, slots: Vec<i64>) -> Vec<u8> fails { Error } { tt_record(vals, id, slots)? }
+
+/// Drive the builder protocol into an image: Allocate gets the next page past
+/// the image, Emit copies the pending usable bytes (page 1 keeps its header).
+priv fn bk_drive(mut image: std.bytes.Bytes, ps: u64, root: u32, kind: PayloadKind, ids: [i64], payloads: [std.bytes.Bytes]) -> u64 fails { Error } {
+    let g = geometry(ps, image.byte(20))?
+    let b = builder(pg(root), kind, g)
+    let i = 0u64
+    let input: Feed = if ids.len == 0 { .Finish } else { .Cell(ids[0], payloads[0].view_of()) }
+    let emitted = 0u64
+    loop {
+        match feed(mut b, input)? {
+            .More => {
+                i += 1
+                input = if i < ids.len { .Cell(ids[i], payloads[i].view_of()) } else { .Finish }
+            }
+            .Allocate(_) => {
+                let next = image.len() / ps + 1
+                image.resize(image.len() + ps, 0)
+                input = .Address(pg(next.to_u32()))
+            }
+            .Emit(id) => {
+                let low = page_header_off(id.raw)
+                let view = pending_page(b)
+                if view.len != g.usable || id.raw == 0 || id.raw.to_u64() * ps > image.len() { fail Error.Corrupt }
+                image.copy_from_slice((id.raw.to_u64() - 1) * ps + low, view, low, g.usable - low)
+                emitted += 1
+                input = .Written
+            }
+            .Done => return emitted
+        }
+    }
+}
+
+/// Seal an image's page count and open it as a pager.
+priv fn bk_open(dir: str, name: str, mut image: std.bytes.Bytes, ps: u64) -> Pager needs { std.sys.Fs } fails { Error } {
+    image.put_u32_le(28, (image.len() / ps).to_u32().swap_bytes())
+    lp_seed("$dir/$name", image.view_of())?
+    lp_open("$dir/$name", dir, 4)?
+}
+
+priv fn bk_catalog(mut p: Pager, roots: [u32]) -> Catalog needs { std.sys.Fs } fails { Error } {
+    let cat = read_catalog(mut p, .Current)?
+    for r in roots {
+        let ix = tt_index(r)
+        ix.id = TreeId { raw: cat.trees.len().to_u32() }
+        cat.trees.push(ix)
+    }
+    cat
+}
+
+priv fn bk_text(id: u64) -> Vec<u8> {
+    let t: Vec<u8> = b"v"
+    for d in [1000u64, 100, 10, 1] { t.push((48 + (id / d) % 10).to_u8()) }
+    t
+}
+
+/// A real schema (t with alias a and text b, index ix on b), n rows, then every
+/// row not divisible by 3 deleted in a second commit: a freelist and stamped trailers.
+priv fn bk_vacuum_seed(dir: str, name: str, n: u64, wal: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    let image = tt_image(512, 32, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
+    lp_seed("$dir/$name", image.view_of())?
+    let cfg = Settings {}
+    let w = tree_work()
+    let row = std.bytes.Bytes.new()
+    let key = std.bytes.Bytes.new()
+    {
+        let p = lp_open("$dir/$name", dir, 4)?
+        defer Pager.close(move p)
+        begin(mut p, .Explicit)?
+        let t: Vec<OwnedVal> = [OwnedVal.Text(b"table"), OwnedVal.Text(b"t"), OwnedVal.Text(b"t"), OwnedVal.Int(2),
+            OwnedVal.Text(b"CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)")]
+        put_record(t.view_of(), 1, [], mut row)?
+        change_cell(mut p, tt_schema(), .Add(.Rowid(1), row.view_of()), mut w)?
+        let ix: Vec<OwnedVal> = [OwnedVal.Text(b"index"), OwnedVal.Text(b"ix"), OwnedVal.Text(b"t"), OwnedVal.Int(3),
+            OwnedVal.Text(b"CREATE INDEX ix ON t(b)")]
+        put_record(ix.view_of(), 2, [], mut row)?
+        change_cell(mut p, tt_schema(), .Add(.Rowid(2), row.view_of()), mut w)?
+        tt_cookie(mut p)?
+        for i in 1..n + 1 {
+            let vals: Vec<OwnedVal> = [OwnedVal.Null, OwnedVal.Text(bk_text(i))]
+            put_record(vals.view_of(), i.to_i64(), [], mut row)?
+            change_cell(mut p, tt_table(2), .Add(.Rowid(i.to_i64()), row.view_of()), mut w)?
+            let kv: Vec<OwnedVal> = [OwnedVal.Text(bk_text(i)), OwnedVal.Int(i.to_i64())]
+            put_record(kv.view_of(), i.to_i64(), [], mut key)?
+            change_cell(mut p, tt_index(3), .Add(.Record(key.view_of(), 2), key.view_of()), mut w)?
+        }
+        match seal(mut p)? {
+            .Some(batch) => publish(mut p, move batch, cfg)?
+            .None => fail Error.Corrupt
+        }
+    }
+    // Stamp every committed page's [480..512) physical trailer in main before opening DELETE/WAL deletions
+    // so P06 verifies compact_main preserves real pre-existing destination trailers across every reused page.
+    let seeded = lp_read("$dir/$name")?
+    let pages = seeded.len() / 512
+    for pg_i in 0..pages {
+        for j in 480u64..512 { seeded[pg_i * 512 + j] = tt_stamp(pg_i + 1, j - 480) }
+    }
+    lp_seed("$dir/$name", seeded.view_of())?
+    let p = lp_open("$dir/$name", dir, 4)?
+    defer Pager.close(move p)
+    if wal { change_mode(mut p, .Wal, mut cfg)? }
+    begin(mut p, .Explicit)?
+    for i in 1..n + 1 {
+        if i % 3 == 0 { continue }
+        change_cell(mut p, tt_table(2), .Remove(.Rowid(i.to_i64())), mut w)?
+        let kv: Vec<OwnedVal> = [OwnedVal.Text(bk_text(i)), OwnedVal.Int(i.to_i64())]
+        put_record(kv.view_of(), i.to_i64(), [], mut key)?
+        change_cell(mut p, tt_index(3), .Remove(.Record(key.view_of(), 2)), mut w)?
+    }
+    match seal(mut p)? {
+        .Some(batch) => publish(mut p, move batch, cfg)?
+        .None => fail Error.Corrupt
+    }
+    page_count(p)
+}
+
+test "bulk pack non-increasing table rowids are Corrupt and bad geometry is Usage" {
+    let ps: u64 = 512
+    let img: Vec<u8> = bk_header_image(ps, 1)
+    let rows: Vec<WriteRow> = [WriteRow { id: 5, vals: [OwnedVal.Int(1)] }, WriteRow { id: 5, vals: [OwnedVal.Int(2)] }]
+    assert try { pack_tree(mut img, ps, 1, .Table, rows, [], [])?; false } catch { e => e is .Corrupt }
+    let none: Vec<WriteRow> = []
+    assert try { pack_tree(mut img, 1000, 1, .Table, none, [], [])?; false } catch { e => e is .Usage }
+    let none2: Vec<WriteRow> = []
+    assert try { pack_tree(mut img, ps, 0, .Table, none2, [], [])?; false } catch { e => e is .Usage }
+    let none3: Vec<WriteRow> = []
+    assert try { pack_tree(mut img, ps, 9, .Table, none3, [], [])?; false } catch { e => e is .Usage }
+}
+
+test "bulk pack keeps page 1's prefix and every page's reserved trailer" {
+    let ps: u64 = 512
+    let img: Vec<u8> = bk_header_image(ps, 1)
+    img[20] = 32
+    for j in 480u64..512 { img[j] = 0x5a }
+    let prefix: Vec<u8> = []
+    for i in 0..100u64 { prefix.push(img[i]) }
+    let rows: Vec<WriteRow> = []
+    for i in 0..400 { rows.push(WriteRow { id: i.to_i64() + 1, vals: [OwnedVal.Blob(Vec.filled(30 + i % 200, 7u8))] }) }
+    pack_tree(mut img, ps, 1, .Table, rows, [], [])?
+    for i in 0..100u64 { assert img[i] == prefix[i] }
+    for j in 480u64..512 { assert img[j] == 0x5a }
+    let ids: Vec<i64> = []
+    bk_walk_ids(img, ps, 1, 0, mut ids)?
+    assert ids.len() == 400
+}
+
+test "bulk builder streams a table tree through Allocate and Emit into a fixed root that proves" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-build")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = std.bytes.Bytes.from_vec(tt_image(512, 16, [PAGE_LEAF_TABLE], 0)?)
+        let ids: Vec<i64> = []
+        let rows: Vec<std.bytes.Bytes> = []
+        for i in 0..900u64 {
+            ids.push(i.to_i64() * 3 - 1000)
+            rows.push(tt_row(i.to_i64() * 3 - 1000, if i % 50 == 0 { 1500u64 } else { 10 + i % 60 })?)
+        }
+        let emitted = bk_drive(mut image, 512, 2, .Table, ids.view_of(), rows.view_of())?
+        assert emitted == image.len() / 512 - 1
+        let p = bk_open(dir, "db", mut image, 512)?
+        defer Pager.close(move p)
+        let got = tt_scan(mut p, tt_table(2), .Asc)?
+        assert got.len() == 900
+        for i in 0..900u64 { assert got[i] == ids[i] }
+        assert tt_account(mut p, [tt_table(2)], [1])?
+        assert tt_node(mut p, tt_table(2), 2)?.kind is .TableBranch
+        let unordered = builder(pg(2), .Table, geometry(512, 0)?)
+        let first = tt_row(5, 4)?
+        assert feed(mut unordered, .Cell(5, first.view_of()))? is .More
+        assert try { let _ = feed(mut unordered, .Cell(5, first.view_of()))?; false } catch { e => e is .Corrupt }
+    }
+}
+
+test "bulk builder promotes real index keys and forms the fixed root last, even at page 1" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-ibuild")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = std.bytes.Bytes.from_vec(tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?)
+        let ids: Vec<i64> = []
+        let keys: Vec<std.bytes.Bytes> = []
+        for k in 0..700u64 {
+            ids.push(k.to_i64())
+            keys.push(tt_key(k, k.to_i64(), if k % 97 == 0 { 300u64 } else { 20 + k % 40 })?)
+        }
+        let _ = bk_drive(mut image, 512, 3, .Index, ids.view_of(), keys.view_of())?
+        let p = bk_open(dir, "db", mut image, 512)?
+        defer Pager.close(move p)
+        let got = tt_kscan(mut p, tt_index(3), .Asc)?
+        assert got.len() == 700
+        for k in 0..700u64 { assert got[k] == k.to_i64() }
+        assert tt_account(mut p, [tt_table(2), tt_index(3)], [1])?
+        let root = tt_node(mut p, tt_index(3), 3)?
+        assert root.kind is .IndexBranch && root.count >= 1
+    }
+}
+
+test "bulk sorter orders by tree, semantic key and sequence, removal first for secondary changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-sort")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX, PAGE_LEAF_INDEX], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let cat = bk_catalog(mut p, [3, 4])?
+        let r = sort_new(.BuildKeys)
+        let n = 20000u64
+        for i in 0..n {
+            let k = tt_scramble(i, n)
+            let tree = TreeId { raw: if k % 2 == 0 { 1u32 } else { 2 } }
+            let key = tt_key(k % 9973, k.to_i64(), 40)?
+            sort_add(mut p.work, mut r, cat, tree, .Add, i, key.view_of())?
+        }
+        sort_seal(mut p.work, mut r, cat)?
+        let key = std.bytes.Bytes.new()
+        let count = 0u64
+        let last_tree = 0u32
+        let prev = std.bytes.Bytes.new()
+        let d = decode_new()
+        while sort_next(mut p.work, mut r, mut key)? is .Some(item) {
+            assert item.tree.raw >= last_tree && item.len == key.len()
+            if item.tree.raw == last_tree && prev.len() != 0 {
+                assert !(compare_split(tt_index(3), prev.view_of(), key.view_of(), 2, mut d.left, mut d.right)? is .Greater)
+            }
+            last_tree = item.tree.raw
+            prev.clear()
+            prev.push_bytes(key.view_of())
+            count += 1
+        }
+        assert count == n
+        let s = sort_new(.SecondaryChanges)
+        let same = tt_key(7, 7, 12)?
+        sort_add(mut p.work, mut s, cat, TreeId { raw: 1 }, .Add, 1, same.view_of())?
+        sort_add(mut p.work, mut s, cat, TreeId { raw: 1 }, .Remove, 2, same.view_of())?
+        let ties = sort_new(.BuildKeys)
+        sort_add(mut p.work, mut ties, cat, TreeId { raw: 1 }, .Add, 5, same.view_of())?
+        sort_add(mut p.work, mut ties, cat, TreeId { raw: 1 }, .Add, 3, same.view_of())?
+        sort_seal(mut p.work, mut s, cat)?
+        sort_seal(mut p.work, mut ties, cat)?
+        let .Some(a) = sort_next(mut p.work, mut s, mut key)? else { fail Error.Corrupt }
+        let .Some(b) = sort_next(mut p.work, mut s, mut key)? else { fail Error.Corrupt }
+        assert a.kind is .Remove && b.kind is .Add && sort_next(mut p.work, mut s, mut key)? is .None
+        let .Some(x) = sort_next(mut p.work, mut ties, mut key)? else { fail Error.Corrupt }
+        assert x.sequence == 3
+    }
+}
+
+test "bulk spool returns every row once in arrival order across the spill boundary" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-spool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let s = spool_new()
+        for i in 0..3000u64 {
+            let row = tt_text(i, (i * 37) % 2001)
+            spool_row(mut p.work, mut s, row.view_of())?
+        }
+        let got = std.bytes.Bytes.new()
+        for i in 0..3000u64 {
+            assert spool_next(mut p.work, mut s, mut got)?
+            let want = tt_text(i, (i * 37) % 2001)
+            assert got.view_of().eq(want.view_of())
+        }
+        assert !spool_next(mut p.work, mut s, mut got)?
+    }
+}
+
+test "bulk build_sorted fills an empty index root in order and refuses a repeated unique prefix" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-bsort")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let cat = bk_catalog(mut p, [3])?
+        let spec = tt_index(3)
+        spec.id = TreeId { raw: 1 }
+        let r = sort_new(.BuildKeys)
+        for i in 0..2000u64 {
+            let k = tt_scramble(i, 2000)
+            let key = tt_key(k, k.to_i64(), 25)?
+            sort_add(mut p.work, mut r, cat, spec.id, .Add, i, key.view_of())?
+        }
+        sort_seal(mut p.work, mut r, cat)?
+        let w = tree_work()
+        begin(mut p, .Explicit)?
+        build_sorted(mut p, spec, mut r, mut w)?
+        let got = tt_kscan(mut p, spec, .Asc)?
+        assert got.len() == 2000
+        for k in 0..2000u64 { assert got[k] == k.to_i64() }
+        assert tt_account(mut p, [tt_table(2), spec], [1])?
+        abort(mut p)?
+        let unique = tt_index(3)
+        unique.id = TreeId { raw: 1 }
+        unique.unique = .Terms(1)
+        let u = sort_new(.BuildKeys)
+        let a = tt_key(4, 1, 25)?
+        let b = tt_key(4, 2, 25)?
+        sort_add(mut p.work, mut u, cat, unique.id, .Add, 0, a.view_of())?
+        sort_add(mut p.work, mut u, cat, unique.id, .Add, 1, b.view_of())?
+        sort_seal(mut p.work, mut u, cat)?
+        begin(mut p, .Explicit)?
+        assert try { build_sorted(mut p, unique, mut u, mut w)?; false } catch { e => e is .Constraint }
+    }
+}
+
+test "bulk P06 compact_main empties the freelist, relocates roots and keeps every reused trailer in both modes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-vacuum")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        for wal in [false, true] {
+            let name = if wal { "wal" } else { "del" }
+            let old = bk_vacuum_seed(dir, name, 600, wal)?
+            let p = lp_open("$dir/$name", dir, 4)?
+            defer Pager.close(move p)
+            let cookie = header(p).schema_cookie
+            assert header(p).freelist_pages != 0
+            let cat = read_catalog(mut p, .Committed)?
+            let w = tree_work()
+            let sw = statement_work()
+            compact_main(mut p, cat, Settings {}, mut sw, mut w)?
+            assert !in_transaction(p) && header(p).freelist_pages == 0 && header(p).freelist_trunk == 0
+            assert header(p).schema_cookie == cookie + 1 && page_count(p) < old
+            let now = read_catalog(mut p, .Current)?
+            let ids = tt_scan(mut p, now.trees[1], .Asc)?
+            let keyed = tt_kscan(mut p, now.trees[2], .Asc)?
+            assert ids.len() == 200 && keyed.len() == 200
+            for i in 0..200u64 { assert ids[i] == (3 * (i + 1)).to_i64() && keyed[i] == ids[i] }
+            assert tt_account(mut p, [tt_schema(), now.trees[1].clone(), now.trees[2].clone()], [])?
+            let main = lp_read("$dir/$name")?
+            assert main.len() == page_count(p) * 512
+            for n in 0..page_count(p) {
+                for j in 480u64..512 { assert main[n * 512 + j] == tt_stamp(n + 1, j - 480) }
+            }
+            if wal { assert wal_pages(p) == 0 }
+            else { assert !lp_exists("$dir/$name-journal")? }
+        }
+    }
+}
+
+test "bulk pack a small table tree is a table leaf with every row in rowid order" {
+    let ps: u64 = 512
+    let img: Vec<u8> = bk_header_image(ps, 1)
+    let a: Vec<u8> = b"alpha"
+    let b: Vec<u8> = b"beta"
+    let c: Vec<u8> = b"gamma"
+    let rows: Vec<WriteRow> = [
+        WriteRow { id: 1, vals: [OwnedVal.Text(a)] },
+        WriteRow { id: 2, vals: [OwnedVal.Null] },
+        WriteRow { id: 3, vals: [OwnedVal.Text(b)] },
+        WriteRow { id: 9, vals: [OwnedVal.Text(c)] },
+    ]
+    pack_tree(mut img, ps, 1, .Table, rows, [], [])?
+    let page: [u8] = img.view_of()[0..ps]
+    assert page_type(page, DB_HEADER_LEN)? == PAGE_LEAF_TABLE
+    assert page_ncells(page, DB_HEADER_LEN)? == 4
+    let c0: TableCell = table_leaf_cell(page, page_cell_off(page, DB_HEADER_LEN, 0)?, ps)?
+    assert c0.rowid == 1
+    assert c0.local == c0.total
+    let p0: [u8] = page[c0.payload_off..(c0.payload_off + c0.total)]
+    assert bk_rec_text(p0, 0)? == "alpha"
+    let c3: TableCell = table_leaf_cell(page, page_cell_off(page, DB_HEADER_LEN, 3)?, ps)?
+    assert c3.rowid == 9
+    let p3: [u8] = page[c3.payload_off..(c3.payload_off + c3.total)]
+    assert bk_rec_text(p3, 0)? == "gamma"
+}
+
+test "bulk pack an index tree keeps dividers in interior pages and every record once" {
+    let ps: u64 = 512
+    let img: Vec<u8> = bk_header_image(ps, 1)
+    let rows: Vec<WriteRow> = []
+    for i in 0..300 {
+        let k: Vec<u8> = []
+        k.push((i >> 8).to_u8())
+        k.push((i & 0xff).to_u8())
+        rows.push(WriteRow { id: i.to_i64(), vals: [OwnedVal.Blob(k)] })
+    }
+    let slots: Vec<i64> = [0, -2]
+    let expected: Vec<Vec<u8>> = []
+    for i in 0..rows.len() { expected.push(bk_record(rows[i].vals, rows[i].id, slots)?) }
+    pack_tree(mut img, ps, 1, .Index, rows, [], slots)?
+    let page: [u8] = img.view_of()[0..ps]
+    assert page_type(page, DB_HEADER_LEN)? == PAGE_INTERIOR_INDEX
+    let got: Vec<Vec<u8>> = []
+    bk_walk_records(img, ps, 1, 0, mut got)?
+    assert got.len() == 300
+    for i in 0..300 { assert bk_same(got[i], expected[i]) }
+}
+
+test "bulk pack an overflow payload is split into a chain and reads back byte-exact" {
+    let ps: u64 = 512
+    let img: Vec<u8> = bk_header_image(ps, 1)
+    let blob: Vec<u8> = Vec.filled(2000, 0xab)
+    let row: WriteRow = WriteRow { id: 4, vals: [OwnedVal.Blob(blob)] }
+    let expected: Vec<u8> = bk_record(row.vals, 4, [])?
+    let rows: Vec<WriteRow> = [move row]
+    pack_tree(mut img, ps, 1, .Table, rows, [], [])?
+    let page: [u8] = img.view_of()[0..ps]
+    let c: TableCell = table_leaf_cell(page, page_cell_off(page, DB_HEADER_LEN, 0)?, ps)?
+    assert c.local < c.total
+    assert img.len() > 2 * ps
+    let got: Vec<Vec<u8>> = []
+    bk_walk_records(img, ps, 1, 0, mut got)?
+    assert got.len() == 1
+    assert bk_same(got[0], expected)
+}
+
+test "bulk pack negative and large rowids survive table interior keys" {
+    let ps: u64 = 512
+    let img: Vec<u8> = bk_header_image(ps, 1)
+    let rows: Vec<WriteRow> = []
+    for i in 0..200 {
+        let id: i64 = i.to_i64() - 100
+        rows.push(WriteRow { id, vals: [OwnedVal.Int(i.to_i64())] })
+    }
+    pack_tree(mut img, ps, 1, .Table, rows, [], [])?
+    let page: [u8] = img.view_of()[0..ps]
+    assert page_type(page, DB_HEADER_LEN)? == PAGE_INTERIOR_TABLE
+    let ids: Vec<i64> = []
+    bk_walk_ids(img, ps, 1, 0, mut ids)?
+    assert ids.len() == 200
+    for i in 0..200 { assert ids[i] == i.to_i64() - 100 }
+}
+
+test "bulk pack a table root leaf too large for page 1 grows a one-cell interior root" {
+    let ps: u64 = 512
+    let img: Vec<u8> = bk_header_image(ps, 1)
+    let rows: Vec<WriteRow> = []
+    for i in 0..75 { rows.push(WriteRow { id: i.to_i64() + 1, vals: [OwnedVal.Int(1)] }) }
+    pack_tree(mut img, ps, 1, .Table, rows, [], [])?
+    let page: [u8] = img.view_of()[0..ps]
+    assert page_type(page, DB_HEADER_LEN)? == PAGE_INTERIOR_TABLE
+    assert page_ncells(page, DB_HEADER_LEN)? == 1
+    let ids: Vec<i64> = []
+    bk_walk_ids(img, ps, 1, 0, mut ids)?
+    assert ids.len() == 75
+    for i in 0..75 { assert ids[i] == i.to_i64() + 1 }
+}
+
+test "bulk pack an index root leaf too large for page 1 also grows an interior root" {
+    let ps: u64 = 512
+    let img: Vec<u8> = bk_header_image(ps, 1)
+    let rows: Vec<WriteRow> = []
+    for i in 0..65 {
+        let k: Vec<u8> = []
+        k.push((i >> 8).to_u8())
+        k.push((i & 0xff).to_u8())
+        rows.push(WriteRow { id: i.to_i64(), vals: [OwnedVal.Blob(k)] })
+    }
+    let slots: Vec<i64> = [0, -2]
+    let expected: Vec<Vec<u8>> = []
+    for i in 0..rows.len() { expected.push(bk_record(rows[i].vals, rows[i].id, slots)?) }
+    pack_tree(mut img, ps, 1, .Index, rows, [], slots)?
+    let page: [u8] = img.view_of()[0..ps]
+    assert page_type(page, DB_HEADER_LEN)? == PAGE_INTERIOR_INDEX
+    let got: Vec<Vec<u8>> = []
+    bk_walk_records(img, ps, 1, 0, mut got)?
+    assert got.len() == 65
+    for i in 0..65 { assert bk_same(got[i], expected[i]) }
+}
+
+test "bulk pack an empty tree is a single empty leaf root" {
+    let ps: u64 = 4096
+    let img: Vec<u8> = bk_header_image(ps, 1)
+    pack_tree(mut img, ps, 1, .Table, [], [], [])?
+    let page: [u8] = img.view_of()[0..ps]
+    assert page_type(page, DB_HEADER_LEN)? == PAGE_LEAF_TABLE
+    assert page_ncells(page, DB_HEADER_LEN)? == 0
+    let got: Vec<Vec<u8>> = []
+    bk_walk_records(img, ps, 1, 0, mut got)?
+    assert got.len() == 0
+}
+
+test "bulk pack order selects rows and a 64K page keeps its content offset" {
+    let ps: u64 = 65_536
+    let img: Vec<u8> = bk_header_image(ps, 1)
+    let a: Vec<u8> = b"a"
+    let b: Vec<u8> = b"b"
+    let c: Vec<u8> = b"c"
+    let rows: Vec<WriteRow> = [
+        WriteRow { id: 3, vals: [OwnedVal.Text(c)] },
+        WriteRow { id: 1, vals: [OwnedVal.Text(a)] },
+        WriteRow { id: 2, vals: [OwnedVal.Text(b)] },
+    ]
+    pack_tree(mut img, ps, 1, .Table, rows, [1, 2, 0], [])?
+    let page: [u8] = img.view_of()[0..ps]
+    assert page_ncells(page, DB_HEADER_LEN)? == 3
+    let ids: Vec<i64> = []
+    bk_walk_ids(img, ps, 1, 0, mut ids)?
+    assert ids[0] == 1
+    assert ids[1] == 2
+    assert ids[2] == 3
+}
+
+test "bulk builder keeps at most about two pages of pending cells per level while streaming" {
+    let g = geometry(512, 0)?
+    let b = builder(pg(2), .Table, g)
+    let cap = node_capacity(.TableLeaf, 512, .Child)?
+    let next = 3u32
+    for i in 0..4000u64 {
+        let row = tt_row(i.to_i64() + 1, 10 + i % 70)?
+        let input: Feed = .Cell(i.to_i64() + 1, row.view_of())
+        loop {
+            match feed(mut b, input)? {
+                .More => break
+                .Allocate(_) => {
+                    input = .Address(pg(next))
+                    next += 1
+                }
+                .Emit(_) => input = .Written
+                .Done => fail Error.Corrupt
+            }
+        }
+        for l in 0..b.levels.len() {
+            let kind = if l == 0 { NodeKind.TableLeaf } else { NodeKind.TableBranch }
+            assert bl_used(b.levels[l].left, kind) <= 2 * cap
+        }
+    }
+    assert b.levels.len() >= 2 && next > 200
+}
+
+test "bulk compact_main keeps sqlite_schema rowids and refuses to run inside a transaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-vrowid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let w = tree_work()
+        let sw = statement_work()
+        let row = std.bytes.Bytes.new()
+        begin(mut p, .Explicit)?
+        let t: Vec<OwnedVal> = [OwnedVal.Text(b"table"), OwnedVal.Text(b"t"), OwnedVal.Text(b"t"), OwnedVal.Int(2),
+            OwnedVal.Text(b"CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)")]
+        put_record(t.view_of(), 7, [], mut row)?
+        change_cell(mut p, tt_schema(), .Add(.Rowid(7), row.view_of()), mut w)?
+        tt_cookie(mut p)?
+        for i in 1i64..300 { tt_put(mut p, tt_table(2), i, 30, mut w)? }
+        let cat = read_catalog(mut p, .Current)?
+        assert try { compact_main(mut p, cat, Settings {}, mut sw, mut w)?; false } catch { e => e is .Transaction }
+        match seal(mut p)? {
+            .Some(batch) => publish(mut p, move batch, Settings {})?
+            .None => fail Error.Corrupt
+        }
+        let committed = read_catalog(mut p, .Committed)?
+        compact_main(mut p, committed, Settings {}, mut sw, mut w)?
+        let ids = tt_scan(mut p, tt_schema(), .Asc)?
+        assert ids.len() == 1 && ids[0] == 7
+        let now = read_catalog(mut p, .Current)?
+        assert tt_scan(mut p, now.trees[1], .Asc)?.len() == 299
+        assert now.trees[1].root == pg(2)
+    }
+}
+
+priv fn bk_rec(vals: Vec<OwnedVal>, id: i64, slots: Vec<Field>) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    put_record(vals.view_of(), id, slots.view_of(), mut out)?
+    out
+}
+
+priv fn bk_sorted(mut p: Pager, cat: Catalog, spec: TreeSpec, keys: [std.bytes.Bytes]) -> Sorter needs { std.sys.Fs } fails { Error } {
+    let r = sort_new(.BuildKeys)
+    for i in 0..keys.len { sort_add(mut p.work, mut r, cat, spec.id, .Add, i, keys[i].view_of())? }
+    sort_seal(mut p.work, mut r, cat)?
+    r
+}
+
+test "bulk build_sorted lets NULLs repeat under a unique prefix and a real repeat leaves the transaction live" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-unulls")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX, PAGE_LEAF_INDEX], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let cat = bk_catalog(mut p, [3])?
+        let one: Vec<Field> = [.Column(ColumnId { raw: 0 }), .Rowid]
+        let two: Vec<Field> = [.Column(ColumnId { raw: 0 }), .Column(ColumnId { raw: 1 }), .Rowid]
+        // ix ON t(k) UNIQUE: (NULL,1) (NULL,2) ('alpha',3) (NULL,4), as stock accepts.
+        let spec = cat.trees[1].clone()
+        spec.unique = .Terms(1)
+        let keys: Vec<std.bytes.Bytes> = [
+            bk_rec([OwnedVal.Null], 1, one)?, bk_rec([OwnedVal.Null], 2, one)?,
+            bk_rec([OwnedVal.Text(b"alpha")], 3, one)?, bk_rec([OwnedVal.Null], 4, one)?,
+        ]
+        let r = bk_sorted(mut p, cat, spec, keys.view_of())?
+        let w = tree_work()
+        begin(mut p, .Explicit)?
+        build_sorted(mut p, spec, mut r, mut w)?
+        let got = tt_kscan(mut p, spec, .Asc)?
+        assert got.len() == 4 && got[0] == 1 && got[1] == 2 && got[2] == 4 && got[3] == 3
+        abort(mut p)?
+        // A composite unique prefix (a, b) with b NULL repeats freely too.
+        let pair = TreeSpec {
+            id: TreeId { raw: cat.trees.len().to_u32() }, root: pg(4), kind: .Secondary(IndexId { raw: 1 }),
+            slots: two.clone(),
+            order: [SortTerm { field: 0, coll: .Binary, direction: .Asc }, SortTerm { field: 1, coll: .Binary, direction: .Asc },
+                SortTerm { field: 2, coll: .Binary, direction: .Asc }],
+            unique: .Terms(2),
+        }
+        cat.trees.push(pair.clone())
+        let pkeys: Vec<std.bytes.Bytes> = [
+            bk_rec([OwnedVal.Int(1), OwnedVal.Null], 7, two)?, bk_rec([OwnedVal.Int(1), OwnedVal.Null], 8, two)?,
+        ]
+        let pr = bk_sorted(mut p, cat, pair, pkeys.view_of())?
+        begin(mut p, .Explicit)?
+        build_sorted(mut p, pair, mut pr, mut w)?
+        abort(mut p)?
+        // A non-NULL repeat is Constraint before any page moves; ROLLBACK TO works.
+        let dup: Vec<std.bytes.Bytes> = [bk_rec([OwnedVal.Text(b"a")], 1, one)?, bk_rec([OwnedVal.Text(b"a")], 2, one)?]
+        let d = bk_sorted(mut p, cat, spec, dup.view_of())?
+        begin(mut p, .Explicit)?
+        tt_put(mut p, tt_table(2), 9, 20, mut w)?
+        let pages = page_count(p)
+        let sp = push_mark(mut p, .Statement)?
+        assert try { build_sorted(mut p, spec, mut d, mut w)?; false } catch { e => e is .Constraint }
+        assert phase_name(p) == "Editing" && page_count(p) == pages
+        rollback_to(mut p, sp)?
+        assert tt_scan(mut p, tt_table(2), .Asc)?.len() == 1
+        match seal(mut p)? {
+            .Some(batch) => publish(mut p, move batch, Settings {})?
+            .None => fail Error.Corrupt
+        }
+        assert tt_scan(mut p, tt_table(2), .Asc)?.len() == 1
+    }
+}
+
+test "bulk build_sorted refuses a NULL WITHOUT ROWID primary term before writing any page" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-cnull")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let cat = read_catalog(mut p, .Current)?
+        let cols: Vec<Field> = [.Column(ColumnId { raw: 0 }), .Column(ColumnId { raw: 1 })]
+        let spec = TreeSpec {
+            id: TreeId { raw: cat.trees.len().to_u32() }, root: pg(3), kind: .Clustered(TableId { raw: 1 }),
+            slots: cols.clone(), order: [SortTerm { field: 0, coll: .Binary, direction: .Asc }], unique: .Terms(1),
+        }
+        cat.trees.push(spec.clone())
+        let bad: Vec<std.bytes.Bytes> = [bk_rec([OwnedVal.Int(1), OwnedVal.Text(b"x")], 0, cols)?,
+            bk_rec([OwnedVal.Null, OwnedVal.Text(b"y")], 0, cols)?]
+        let r = bk_sorted(mut p, cat, spec, bad.view_of())?
+        let w = tree_work()
+        begin(mut p, .Explicit)?
+        let pages = page_count(p)
+        assert try { build_sorted(mut p, spec, mut r, mut w)?; false } catch { e => e is .Constraint }
+        assert phase_name(p) == "Editing" && page_count(p) == pages
+        let one: Vec<std.bytes.Bytes> = [bk_rec([OwnedVal.Null, OwnedVal.Text(b"z")], 0, cols)?]
+        let r1 = bk_sorted(mut p, cat, spec, one.view_of())?
+        assert try { build_sorted(mut p, spec, mut r1, mut w)?; false } catch { e => e is .Constraint }
+        let good: Vec<std.bytes.Bytes> = [bk_rec([OwnedVal.Int(2), OwnedVal.Text(b"y")], 0, cols)?,
+            bk_rec([OwnedVal.Int(1), OwnedVal.Text(b"x")], 0, cols)?]
+        let g = bk_sorted(mut p, cat, spec, good.view_of())?
+        build_sorted(mut p, spec, mut g, mut w)?
+        assert tt_node(mut p, spec, 3)?.count == 2
+    }
+}
+
+test "bulk build_sorted reports Constraint for duplicate full unique keys and Corrupt for disorder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-fulldup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX, PAGE_LEAF_INDEX], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let cat = read_catalog(mut p, .Current)?
+        let cols: Vec<Field> = [.Column(ColumnId { raw: 0 }), .Column(ColumnId { raw: 1 })]
+        let clustered = TreeSpec {
+            id: TreeId { raw: cat.trees.len().to_u32() }, root: pg(3), kind: .Clustered(TableId { raw: 1 }),
+            slots: cols.clone(), order: [SortTerm { field: 0, coll: .Binary, direction: .Asc }], unique: .Terms(1),
+        }
+        cat.trees.push(clustered.clone())
+        let scol: Vec<Field> = [.Column(ColumnId { raw: 0 })]
+        let sec = TreeSpec {
+            id: TreeId { raw: cat.trees.len().to_u32() }, root: pg(4), kind: .Secondary(IndexId { raw: 1 }),
+            slots: scol.clone(), order: [SortTerm { field: 0, coll: .Binary, direction: .Asc }], unique: .Terms(1),
+        }
+        cat.trees.push(sec.clone())
+        let w = tree_work()
+        begin(mut p, .Explicit)?
+        let pages = page_count(p)
+        // Duplicate non-NULL key with unique == terms: PRIMARYKEY for clustered, UNIQUE for secondary.
+        let cdup_keys: Vec<std.bytes.Bytes> = [
+            bk_rec([OwnedVal.Int(1), OwnedVal.Text(b"x")], 0, cols)?,
+            bk_rec([OwnedVal.Int(1), OwnedVal.Text(b"y")], 0, cols)?,
+        ]
+        let cdup = bk_sorted(mut p, cat, clustered, cdup_keys.view_of())?
+        p.err_ext = 0
+        assert try { build_sorted(mut p, clustered, mut cdup, mut w)?; false } catch { e => e is .Constraint }
+        assert p.err_ext == EXT_CONSTRAINT_PRIMARYKEY && phase_name(p) == "Editing" && page_count(p) == pages
+        let sdup_keys: Vec<std.bytes.Bytes> = [bk_rec([OwnedVal.Int(1)], 0, scol)?, bk_rec([OwnedVal.Int(1)], 0, scol)?]
+        let sdup = bk_sorted(mut p, cat, sec, sdup_keys.view_of())?
+        p.err_ext = 0
+        assert try { build_sorted(mut p, sec, mut sdup, mut w)?; false } catch { e => e is .Constraint }
+        assert p.err_ext == EXT_CONSTRAINT_UNIQUE && phase_name(p) == "Editing" && page_count(p) == pages
+        // Duplicate NULL full key on a secondary index does not conflict under UNIQUE, so it stays Corrupt.
+        let ndup_keys: Vec<std.bytes.Bytes> = [bk_rec([OwnedVal.Null], 0, scol)?, bk_rec([OwnedVal.Null], 0, scol)?]
+        let ndup = bk_sorted(mut p, cat, sec, ndup_keys.view_of())?
+        p.err_ext = 0
+        assert try { build_sorted(mut p, sec, mut ndup, mut w)?; false } catch { e => e is .Corrupt }
+        assert p.err_ext == 0 && phase_name(p) == "Editing" && page_count(p) == pages
+        // Out-of-order keys (Greater) remain Corrupt on both clustered and secondary trees.
+        let cooo_keys: Vec<std.bytes.Bytes> = [
+            bk_rec([OwnedVal.Int(1), OwnedVal.Text(b"a")], 0, cols)?,
+            bk_rec([OwnedVal.Int(2), OwnedVal.Text(b"b")], 0, cols)?,
+        ]
+        let cooo = bk_sorted(mut p, cat, clustered, cooo_keys.view_of())?
+        let cfirst = cooo.items[0]
+        cooo.items[0] = cooo.items[1]
+        cooo.items[1] = cfirst
+        p.err_ext = 0
+        assert try { build_sorted(mut p, clustered, mut cooo, mut w)?; false } catch { e => e is .Corrupt }
+        assert p.err_ext == 0 && phase_name(p) == "Editing" && page_count(p) == pages
+        let sooo_keys: Vec<std.bytes.Bytes> = [bk_rec([OwnedVal.Int(1)], 0, scol)?, bk_rec([OwnedVal.Int(2)], 0, scol)?]
+        let sooo = bk_sorted(mut p, cat, sec, sooo_keys.view_of())?
+        let sfirst = sooo.items[0]
+        sooo.items[0] = sooo.items[1]
+        sooo.items[1] = sfirst
+        p.err_ext = 0
+        assert try { build_sorted(mut p, sec, mut sooo, mut w)?; false } catch { e => e is .Corrupt }
+        assert p.err_ext == 0 && phase_name(p) == "Editing" && page_count(p) == pages
+    }
+}
+
+test "bulk sorter serves a bounded batch from memory and merges spills between two fixed ranges" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-sortmem")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let cat = bk_catalog(mut p, [3])?
+        let tree = TreeId { raw: 1 }
+        let key = std.bytes.Bytes.new()
+        let small = sort_new(.BuildKeys)
+        let k1 = tt_key(7, 7, 20)?
+        sort_add(mut p.work, mut small, cat, tree, .Add, 0, k1.view_of())?
+        sort_seal(mut p.work, mut small, cat)?
+        assert sort_next(mut p.work, mut small, mut key)? is .Some(_)
+        assert key.view_of().eq(k1.view_of())
+        assert sort_next(mut p.work, mut small, mut key)? is .None
+        assert p.work.spool_top == 0 && p.work.spool_file is .None
+        let n = 15000u64
+        let r = sort_new(.BuildKeys)
+        for i in 0..n {
+            let k = tt_scramble(i, n)
+            let kb = tt_key(k, k.to_i64(), 40)?
+            sort_add(mut p.work, mut r, cat, tree, .Add, i, kb.view_of())?
+        }
+        sort_seal(mut p.work, mut r, cat)?
+        // More than eight runs takes two merge passes; they reuse one second
+        // range the size of the input instead of growing the spool per pass.
+        assert r.input.runs > 8
+        assert p.work.spool_top <= r.input.span.start + 2 * r.input.span.len
+        let prev = std.bytes.Bytes.new()
+        let d = decode_new()
+        let count = 0u64
+        while sort_next(mut p.work, mut r, mut key)? is .Some(_) {
+            if count > 0 { assert compare_split(cat.trees[1], prev.view_of(), key.view_of(), 2, mut d.left, mut d.right)? is .Less }
+            prev.clear()
+            prev.push_bytes(key.view_of())
+            count += 1
+        }
+        assert count == n
+    }
+}
+
+test "bulk compact_main refuses a stale catalog and compacts a virtual empty database to one page" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-vgen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let p = acquire("$dir/db", .Exclusive, dir)?
+        defer Pager.close(move p)
+        virtual_geometry(mut p, 512, 32)?
+        assert is_virtual(p)
+        let w = tree_work()
+        let sw = statement_work()
+        let cat = read_catalog(mut p, .Committed)?
+        compact_main(mut p, cat, Settings {}, mut sw, mut w)?
+        assert !is_virtual(p) && page_count(p) == 1 && header(p).freelist_pages == 0
+        assert tt_scan(mut p, tt_schema(), .Asc)?.len() == 0
+        // The cookie bump moved the schema epoch: the old catalog is stale.
+        assert try { compact_main(mut p, cat, Settings {}, mut sw, mut w)?; false } catch { e => e is .Corrupt }
+        assert phase_name(p) == "Snapshot"
+        let now = read_catalog(mut p, .Committed)?
+        compact_main(mut p, now, Settings {}, mut sw, mut w)?
+        assert page_count(p) == 1
+    }
+}
+
+test "bulk VACUUM MAIN honors PRAGMA synchronous and keeps unreserved pages, header and index intact" {
+    let cases: [(str, u64); 3] = [("FULL", 5), ("NORMAL", 3), ("OFF", 0)]
+    for pair in cases {
+        provide { TraceDisk } {
+            provide { std.sys.SimFs } {
+                let db = Database.open_writer("/db", "/")?
+                defer Database.close(move db)
+                let _ = db.exec("PRAGMA page_size=512; PRAGMA user_version=42; PRAGMA application_id=99; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT, pad TEXT); CREATE INDEX iv ON t(v)")?
+                let _ = db.exec("BEGIN")?
+                for i in 1i64..201 {
+                    let _ = db.exec("INSERT INTO t VALUES($i, ${i % 17}, 'row-padding-bytes-0123456789')")?
+                }
+                let _ = db.exec("COMMIT; DELETE FROM t WHERE k % 2 = 0")?
+                let _ = db.exec("PRAGMA synchronous=${pair.0}")?
+                let start = trace_lines()?.len()
+                let _ = db.exec("VACUUM MAIN")?
+                let ev = lp_events(start, ["/db", "/db-journal", "/"])?
+                let syncs = 0u64
+                for line in ev {
+                    if line.starts_with("sync ") { syncs += 1 }
+                }
+                assert syncs == pair.1
+                assert wr_pragma(mut db, "PRAGMA freelist_count")? == 0
+                assert wr_pragma(mut db, "PRAGMA user_version")? == 42
+                assert wr_pragma(mut db, "PRAGMA application_id")? == 99
+                assert rs_query_int(mut db, "SELECT count(*) FROM t")? == 100
+                assert rs_query_int(mut db, "SELECT sum(k) FROM t WHERE v >= 0")? == 10000
+            }
+        }
+    }
+}
+
+test "VACUUM MAIN preserves rows across borrowed and evicted source leaves including overflow" {
+    provide { std.sys.MemFs } {
+        for cache in [64i64, 4i64] {
+            let path = "/vac-$cache"
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; PRAGMA cache_size=$cache; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT, body TEXT); CREATE INDEX iv ON t(v);")?
+            let _ = db.exec("BEGIN")?
+            for i in 1i64..161 {
+                if i == 37 || i == 113 {
+                    let _ = db.exec("INSERT INTO t VALUES($i, ${i % 13}, hex(zeroblob(450)))")?
+                } else {
+                    let _ = db.exec("INSERT INTO t VALUES($i, ${i % 13}, 'payload-item-$i-padding')")?
+                }
+            }
+            let _ = db.exec("COMMIT; DELETE FROM t WHERE k % 3 = 0")?
+            let want_count = rs_query_int(mut db, "SELECT count(*) FROM t")?
+            let want_sum = rs_query_int(mut db, "SELECT sum(k) FROM t")?
+            let want_idx = rs_query_int(mut db, "SELECT count(*) FROM t WHERE v = 5")?
+            let _ = db.exec("VACUUM MAIN")?
+            assert wr_pragma(mut db, "PRAGMA freelist_count")? == 0
+            assert rs_query_int(mut db, "SELECT count(*) FROM t")? == want_count
+            assert rs_query_int(mut db, "SELECT sum(k) FROM t")? == want_sum
+            assert rs_query_int(mut db, "SELECT count(*) FROM t WHERE v = 5")? == want_idx
+            assert rs_query_int(mut db, "SELECT length(body) FROM t WHERE k = 37")? == 900
+            assert rs_query_int(mut db, "SELECT length(body) FROM t WHERE k = 113")? == 900
+        }
+    }
+}
+
+test "bulk compact_main rejects SharedWriter without tx_write_lock and succeeds once locked" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'a')")?
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        assert db.session.pager.lease.access is .SharedWriter && !db.session.pager.tx_write_lock
+        let cat = read_catalog(mut db.session.pager, .Committed)?
+        let sw = statement_work()
+        let tw = tree_work()
+        assert (try compact_main(mut db.session.pager, cat, Settings {}, mut sw, mut tw)) is .Err(.Transaction)
+        acquire_wal_write_lock(mut db.session.pager)?
+        defer release_tx_locks(mut db.session.pager)
+        assert db.session.pager.tx_write_lock
+        compact_main(mut db.session.pager, cat, Settings {}, mut sw, mut tw)?
+    }
+}
+
+test "bulk VACUUM MAIN forwards PRAGMA fullfsync when publishing to WAL" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'a'), (2, 'b');")?
+        let reader = Database.open_writer("/db", "/")?
+        defer Database.close(move reader)
+        let _ = reader.exec("BEGIN")?
+        assert rs_query_int(mut reader, "SELECT count(*) FROM t")? == 2
+
+        let writer = Database.open_writer("/db", "/")?
+        defer Database.close(move writer)
+        let _ = writer.exec("PRAGMA synchronous=FULL; PRAGMA fullfsync=OFF; VACUUM MAIN")?
+        assert ww_log(writer.session.pager)?.stable is .Unknown
+
+        let _ = writer.exec("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; VACUUM MAIN")?
+        assert ww_log(writer.session.pager)?.stable is .Through
+    }
+}

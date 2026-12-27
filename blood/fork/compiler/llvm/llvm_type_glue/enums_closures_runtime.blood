@@ -1,0 +1,997 @@
+/// Tagged, niche, and specialized iterative cell-drain enum glue, cell disposers,
+/// closure thunks, slice drops, and cell/arena drop runtime definitions.
+namespace compiler;
+
+/// Power-of-two capacity (`1 << CELL_DROP_INLINE_SHIFT`) of the inline deferred-drop stack shared
+/// by specialized cell drains (`write_specialized_cell_drop`) and `@__blood_dead_inline`.
+priv const CELL_DROP_INLINE_SHIFT: u64 = 6
+priv const CELL_DROP_INLINE_CAP: u64 = 1u64 << CELL_DROP_INLINE_SHIFT
+priv const CELL_DROP_SPILL_CAP: u64 = CELL_DROP_INLINE_CAP * 2
+
+/// Log2 bytes per `{ slot, clone_fn }` entry in the deep-copy clone side stack: 3 for 32-bit
+/// pointers (8 B/entry), 4 for 64-bit (16 B/entry).
+priv fn clone_stack_entry_shift(pal: u64) -> u64 {
+    if pal == 4 { 3u64 } else { 4u64 }
+}
+
+/// Inclusive `icmp ugt` overflow threshold on `{ slot, clone_fn }` entry count for the deep-copy
+/// clone side stack: `2^28 - 1` for 32-bit pointers and `2^58 - 1` for 64-bit. Because callers
+/// spill from 0 to `CELL_DROP_SPILL_CAP` (128, `2^7`) and strictly double without clamping, the
+/// largest reachable allocation is `2^27` entries (`2^30` bytes) for 32-bit and `2^57` entries
+/// (`2^61` bytes) for 64-bit.
+priv fn clone_stack_max_cap(pal: u64) -> u64 {
+    if pal == 4 { 268435455u64 } else { 288230376151711743u64 }
+}
+
+/// Emit the TLS deep-copy clone side-stack globals shared by [[write_cell_runtime]] (native
+/// targets and `wasm32-wasip1`) and freestanding `wasm32-unknown-unknown` ([[push_freestanding_cell_and_arena]],
+/// `pal == 4`). `inline_before_cloning` keeps each emitter's established declaration order
+/// byte-for-byte: freestanding Wasm declares `@__blood_clone_inline` before `@__blood_cloning`,
+/// while [[write_cell_runtime]] emits the reverse. Freestanding Wasm additionally declares
+/// `@__blood_clone_heap_free` itself.
+priv fn push_clone_stack_globals(mut out: str, tls: str, pal: u64, inline_before_cloning: bool) {
+    out.push("@__blood_clone_head = private ${tls} global ptr null, align ${pal}\n")
+    out.push("@__blood_clone_len = private ${tls} global i64 0, align 8\n")
+    out.push("@__blood_clone_cap = private ${tls} global i64 0, align 8\n")
+    let inline_decl = "@__blood_clone_inline = private ${tls} global [${CELL_DROP_INLINE_CAP} x { ptr, ptr }] zeroinitializer, align ${pal}\n"
+    let cloning_decl = "@__blood_cloning = private ${tls} global i1 false, align 1\n"
+    let (first, second): (str, str) = if inline_before_cloning { (inline_decl, cloning_decl) } else { (cloning_decl, inline_decl) }
+    out.push(first)
+    out.push(second)
+}
+
+@derive(Copy)
+priv struct CellDropPlan { priv vi: u64, priv self_count: u64 }
+
+/// Whether `e` (a tagged or cell-niche enum of type `ty`) can be dropped by a specialized iterative drain:
+/// exactly one owning variant, which is a boxed recursive cell holding at least one direct `ty`
+/// field, with all other owning fields provably acyclic (so dropping them cannot re-enter this
+/// drain and grow the C stack).
+priv fn specialized_cell_drop_plan(m: BirModule, mut abi: AbiMemo, ty: u32, e: BirEnumDef) -> Option<CellDropPlan> {
+    let found: bool = false
+    let cell_vi: u64 = 0
+    for vi in 0..e.variants.len() {
+        let cell = is_cell(e, m, vi.to_u32())
+        if cell || owning_variant(m, mut abi, e, vi) {
+            if !cell || found { return Option.None }
+            found = true
+            cell_vi = vi
+        }
+    }
+    if !found { return Option.None }
+    let self_count: u64 = 0
+    for f in e.variants[cell_vi].fields {
+        if f.ty == ty {
+            self_count = self_count + 1
+        } else {
+            match owns_buf_status(m, f.ty, mut abi) {
+                ValueReach.No => ()
+                ValueReach.Unknown => return Option.None
+                ValueReach.Yes => {
+                    if type_is_cyclic_or_unknown(m, abi, f.ty) { return Option.None }
+                }
+            }
+        }
+    }
+    if self_count == 0 { Option.None } else { Option.Some(CellDropPlan { vi: cell_vi, self_count }) }
+}
+
+/// Operands for [[cell_drop_nonnull_ir]]'s inline null check and branch.
+@derive(Copy)
+priv struct CellNonnullSpec {
+    priv pfx: view str
+    priv handle: view str
+    priv on_owned: view str
+    priv on_skip: view str
+}
+
+/// Inline null check shared by specialized cell drains and `@__blood_cell_drop`: branches to
+/// `spec.on_owned` with `spec.handle` live when non-null, else to `spec.on_skip`.
+priv fn cell_drop_nonnull_ir(spec: CellNonnullSpec) -> str {
+    "  %${spec.pfx}null = icmp eq ptr ${spec.handle}, null\n  br i1 %${spec.pfx}null, label %${spec.on_skip}, label %${spec.on_owned}\n"
+}
+
+/// Cold out-of-line growth helper for a specialized cell drain's pointer stack: doubles `cap`
+/// (starting from `CELL_DROP_INLINE_CAP`), copies `len` pointers, frees the prior heap buffer when
+/// `cap != CELL_DROP_INLINE_CAP`, and traps `arena_out_of_memory` on overflow or allocation
+/// failure (freeing any prior heap buffer first) through `@__blood_rt_trap`, so library builds
+/// unwind through the trap firewall and reuse `rt.ll`'s private `@.rt_site` without requiring it
+/// in split or hoisted glue shards.
+priv fn write_cell_drain_grow(mut out: GlueOut, mut memo: EmitMemo, sym: str, pal: u64) {
+    let (max_cap, alloc_ir): (str, str) = if pal == 4 {
+        ("536870911", "  %bytes = shl nuw i64 %new_cap, 2\n  %b32 = trunc i64 %bytes to i32\n  %fresh = call ptr @malloc(i32 %b32)\n")
+    } else {
+        ("1152921504606846975", "  %bytes = shl nuw i64 %new_cap, 3\n  %fresh = call ptr @malloc(i64 %bytes)\n")
+    }
+    let head = IrGlueHead {
+        sym: sym.clone(), fastcc: true, ret: "nonnull ptr",
+        params: [IrParam { ty: "ptr nonnull", name: "%cur" }, IrParam { ty: "i64", name: "%len" }, IrParam { ty: "i64", name: "%cap" }],
+        attrs: "cold noinline ",
+    }
+    glue_fn(mut out, mut memo, head, ["@malloc", "@free", "@__blood_rt_trap"],
+        "entry:\n  %new_cap = shl i64 %cap, 1\n  %ov = icmp ule i64 %new_cap, %cap\n  %too_big = icmp ugt i64 %new_cap, ${max_cap}\n  %bad = or i1 %ov, %too_big\n  br i1 %bad, label %oom, label %alloc\nalloc:\n${alloc_ir}  %null = icmp eq ptr %fresh, null\n  br i1 %null, label %oom, label %copy_loop\noom:\n  %oom_inl = icmp eq i64 %cap, ${CELL_DROP_INLINE_CAP}\n  br i1 %oom_inl, label %oom_trap, label %oom_free\noom_free:\n  call void @free(ptr %cur)\n  br label %oom_trap\noom_trap:\n  call void @__blood_rt_trap(i8 ${std.rt.TRAP_ARENA_OUT_OF_MEMORY}, i64 0) #1\n  unreachable\ncopy_loop:\n  %ci = phi i64 [ 0, %alloc ], [ %ci1, %copy_body ]\n  %more = icmp ult i64 %ci, %len\n  br i1 %more, label %copy_body, label %copy_done\ncopy_body:\n  %sp = getelementptr inbounds ptr, ptr %cur, i64 %ci\n  %dp = getelementptr inbounds ptr, ptr %fresh, i64 %ci\n  %cv = load ptr, ptr %sp, align ${pal}\n  store ptr %cv, ptr %dp, align ${pal}\n  %ci1 = add nuw i64 %ci, 1\n  br label %copy_loop\ncopy_done:\n  %was_inl = icmp eq i64 %cap, ${CELL_DROP_INLINE_CAP}\n  br i1 %was_inl, label %ret_blk, label %free_old\nfree_old:\n  call void @free(ptr %cur)\n  br label %ret_blk\nret_blk:\n  ret ptr %fresh\n}\n\n")
+}
+
+priv fn cell_drop_skip_preds(val: str, cur_blk: str, i: u64, is_tagged: bool) -> str {
+    if is_tagged { "[ ${val}, %${cur_blk} ], [ ${val}, %fc${i} ]" } else { "[ ${val}, %${cur_blk} ]" }
+}
+
+/// Whether a specialized cell drain starts from a tagged enum or a null-pointer cell-niche enum.
+@derive(Copy)
+priv enum CellDropKind {
+    Tagged { tagged: view TaggedEnum },
+    Niche,
+}
+
+/// Target enum identity, layout kind, symbol tag, escape mode, and drain plan for
+/// [[write_specialized_cell_drop]].
+priv struct CellDropSpec {
+    priv ty: u32
+    priv def: u32
+    priv e: view BirEnumDef
+    priv kind: CellDropKind
+    priv tag: view str
+    priv escape: PtrEscape
+    priv plan: CellDropPlan
+}
+
+/// Free symbol for heap-allocated drop cells: Windows cells always allocate via `@_aligned_malloc`,
+/// so they must free via `@__blood_cell_free` -> `_aligned_free` (never mixing `malloc`/`free`);
+/// Unix cells use `malloc`/`posix_memalign` and plain `@free`. `tracking.target` is read only while
+/// `tracking.on` holds.
+priv fn cell_free_sym(memo: EmitMemo) -> str {
+    if memo_is_windows(memo) { "@__blood_cell_free" } else { "@free" }
+}
+
+/// Emit a specialized iterative drop for a single-cell-variant self-recursive tagged or cell-niche
+/// enum: checks child tags (when `spec.kind` is `CellDropKind.Tagged`) inline, skips
+/// TLS worklist and indirect disposer calls, tail-loops on the last owned self-child (matching
+/// baseline LIFO order), and uses a stack-allocated `[64 x ptr]` buffer with a cold spill helper
+/// only when the cell has two or more self-fields.
+priv fn write_specialized_cell_drop(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, spec: CellDropSpec) fails { BodyGap } {
+    let pal = ptr_bytes(memo.abi.ptr)
+    let is_tagged = spec.kind is CellDropKind.Tagged
+    let (ety, tag_lty, tag_al, voff, vt): (str, str, u64, u64, str) = match spec.kind {
+        CellDropKind.Tagged { tagged } => (
+            enum_type_name(tagged),
+            llvm_scalar(tagged.layout.tag),
+            tagged.layout.tag_size,
+            require_variant_payload_offset(m, mut memo.abi, spec.def, spec.plan.vi.to_u32())?,
+            enum_variant_type_name(tagged, spec.plan.vi.to_u32()),
+        )
+        CellDropKind.Niche => ("", "", 0u64, 0u64, "")
+    }
+    let free_sym = cell_free_sym(memo)
+    let need_stk = spec.plan.self_count > 1
+    let drain_sym = "__blood_drop_${spec.tag}_drain"
+    let grow_sym = "__blood_drop_${spec.tag}_grow"
+    if need_stk { write_cell_drain_grow(mut out, mut memo, grow_sym, pal) }
+    let uses: Vec<str> = [free_sym.clone()]
+    if need_stk { uses.push("@free"); uses.push("@${grow_sym}") }
+    let body: str = ""
+    let (stk_v, len_v, cap_v, pend_v, cur_blk): (str, str, str, str, str) = ("%stk", "%len", "%cap", "null", "loop")
+    let seen_self: u64 = 0
+    let fields = spec.e.variants[spec.plan.vi].fields
+    for i in 0..fields.len() {
+        let fty = fields[i].ty
+        if !require_owns_buf(m, fty, mut memo.abi, "cell drop field")? { continue }
+        if is_tagged {
+            let slot = variant_field_slot(m, mut memo.abi, spec.def, spec.plan.vi.to_u32(), i)
+            body.push("  %f${i} = getelementptr inbounds ${vt}, ptr %cur, i64 0, i32 ${slot}\n")
+        } else {
+            let foff = variant_field_byte_offset(m, mut memo.abi, spec.def, spec.plan.vi.to_u32(), i) ?? fail BodyGap { reason: "specialized cell drop missing field offset" }
+            body.push("  %f${i} = getelementptr inbounds i8, ptr %cur, i64 ${foff}\n")
+        }
+        if fty != spec.ty {
+            let ctag = memo_glue_tag(m, memo, require_glue_in(ids, mut index, fty)?, fty)?
+            uses.push("@__blood_drop_${ctag}")
+            body.push("  call void @__blood_drop_${ctag}(ptr nonnull %f${i})\n")
+            continue
+        }
+        if is_tagged {
+            body.push("  %tp${i} = getelementptr inbounds ${ety}, ptr %f${i}, i64 0, i32 0\n  %tg${i} = load ${tag_lty}, ptr %tp${i}, align ${tag_al}\n  %is${i} = icmp eq ${tag_lty} %tg${i}, ${spec.plan.vi}\n  br i1 %is${i}, label %fc${i}, label %fj${i}\nfc${i}:\n  %cp${i} = getelementptr inbounds i8, ptr %f${i}, i64 ${voff}\n  %ch${i} = load ptr, ptr %cp${i}, align ${pal}\n")
+        } else {
+            body.push("  %ch${i} = load ptr, ptr %f${i}, align ${pal}\n")
+        }
+        let nn_pfx = "f${i}_"; let nn_h = "%ch${i}"; let nn_own = "fo${i}"; let nn_skip = "fj${i}"
+        body.push(cell_drop_nonnull_ir(CellNonnullSpec { pfx: nn_pfx, handle: nn_h, on_owned: nn_own, on_skip: nn_skip }))
+        let skip_p = cell_drop_skip_preds(pend_v, cur_blk, i, is_tagged)
+        if seen_self == 0 {
+            body.push("fo${i}:\n  br label %fj${i}\nfj${i}:\n  %p${i} = phi ptr ${skip_p}, [ %ch${i}, %fo${i} ]\n")
+        } else {
+            let skip_s = cell_drop_skip_preds(stk_v, cur_blk, i, is_tagged)
+            let skip_l = cell_drop_skip_preds(len_v, cur_blk, i, is_tagged)
+            let skip_c = cell_drop_skip_preds(cap_v, cur_blk, i, is_tagged)
+            body.push("fo${i}:\n  %hp${i} = icmp ne ptr ${pend_v}, null\n  br i1 %hp${i}, label %fchk${i}, label %fj${i}\nfchk${i}:\n  %full${i} = icmp eq i64 ${len_v}, ${cap_v}\n  br i1 %full${i}, label %fg${i}, label %fst${i}\nfg${i}:\n  %gs${i} = call fastcc nonnull ptr @${grow_sym}(ptr nonnull ${stk_v}, i64 ${len_v}, i64 ${cap_v}) cold\n  %gc${i} = shl nuw i64 ${cap_v}, 1\n  br label %fst${i}\nfst${i}:\n  %bs${i} = phi ptr [ ${stk_v}, %fchk${i} ], [ %gs${i}, %fg${i} ]\n  %bc${i} = phi i64 [ ${cap_v}, %fchk${i} ], [ %gc${i}, %fg${i} ]\n  %sl${i} = getelementptr inbounds ptr, ptr %bs${i}, i64 ${len_v}\n  store ptr ${pend_v}, ptr %sl${i}, align ${pal}\n  %nl${i} = add nuw nsw i64 ${len_v}, 1\n  br label %fj${i}\nfj${i}:\n  %s${i} = phi ptr ${skip_s}, [ ${stk_v}, %fo${i} ], [ %bs${i}, %fst${i} ]\n  %l${i} = phi i64 ${skip_l}, [ ${len_v}, %fo${i} ], [ %nl${i}, %fst${i} ]\n  %c${i} = phi i64 ${skip_c}, [ ${cap_v}, %fo${i} ], [ %bc${i}, %fst${i} ]\n  %p${i} = phi ptr ${skip_p}, [ %ch${i}, %fo${i} ], [ %ch${i}, %fst${i} ]\n")
+            stk_v = "%s${i}"; len_v = "%l${i}"; cap_v = "%c${i}"
+        }
+        pend_v = "%p${i}"; cur_blk = "fj${i}"; seen_self = seen_self + 1
+    }
+    let drain_ir: str = if need_stk {
+        "entry:\n  %inl = alloca [${CELL_DROP_INLINE_CAP} x ptr], align ${pal}\n  br label %loop\nloop:\n  %cur = phi ptr [ %root, %entry ], [ ${pend_v}, %${cur_blk} ], [ %pop_c, %pop ]\n  %stk = phi ptr [ %inl, %entry ], [ ${stk_v}, %${cur_blk} ], [ ${stk_v}, %pop ]\n  %len = phi i64 [ 0, %entry ], [ ${len_v}, %${cur_blk} ], [ %len_pop, %pop ]\n  %cap = phi i64 [ ${CELL_DROP_INLINE_CAP}, %entry ], [ ${cap_v}, %${cur_blk} ], [ ${cap_v}, %pop ]\n${body}  call void ${free_sym}(ptr %cur)\n  %has_n = icmp ne ptr ${pend_v}, null\n  br i1 %has_n, label %loop, label %chk_pop\nchk_pop:\n  %empty = icmp eq i64 ${len_v}, 0\n  br i1 %empty, label %finish, label %pop\npop:\n  %len_pop = sub nuw nsw i64 ${len_v}, 1\n  %pop_p = getelementptr inbounds ptr, ptr ${stk_v}, i64 %len_pop\n  %pop_c = load ptr, ptr %pop_p, align ${pal}\n  br label %loop\nfinish:\n  %spilled = icmp ne i64 ${cap_v}, ${CELL_DROP_INLINE_CAP}\n  br i1 %spilled, label %free_stk, label %done\nfree_stk:\n  call void @free(ptr ${stk_v})\n  br label %done\ndone:\n  ret void\n}\n\n"
+    } else {
+        "entry:\n  br label %loop\nloop:\n  %cur = phi ptr [ %root, %entry ], [ ${pend_v}, %${cur_blk} ]\n${body}  call void ${free_sym}(ptr %cur)\n  %has_n = icmp ne ptr ${pend_v}, null\n  br i1 %has_n, label %loop, label %done\ndone:\n  ret void\n}\n\n"
+    }
+    glue_fn(mut out, mut memo, glue_looping(IrGlueHead { sym: drain_sym.clone(), fastcc: true, params: [IrParam { ty: "ptr nonnull", name: "%root" }], attrs: "noinline " }, true), uses, drain_ir)
+    let entry_load: str = if is_tagged {
+        "entry:\n  %tp = getelementptr inbounds ${ety}, ptr %p, i64 0, i32 0\n  %tag = load ${tag_lty}, ptr %tp, align ${tag_al}\n  %is_c = icmp eq ${tag_lty} %tag, ${spec.plan.vi}\n  br i1 %is_c, label %chk, label %done\nchk:\n  %pay = getelementptr inbounds i8, ptr %p, i64 ${voff}\n  %rh = load ptr, ptr %pay, align ${pal}\n"
+    } else {
+        "entry:\n  %rh = load ptr, ptr %p, align ${pal}\n"
+    }
+    let root_dec = cell_drop_nonnull_ir(CellNonnullSpec { pfx: "r_", handle: "%rh", on_owned: "drain", on_skip: "done" })
+    glue_fn(mut out, mut memo, glue_ptr_head_for("__blood_drop_${spec.tag}", "noinline ", spec.escape), ["@${drain_sym}"],
+        "${entry_load}${root_dec}drain:\n  tail call fastcc void @${drain_sym}(ptr nonnull %rh)\n  ret void\ndone:\n  ret void\n}\n\n")
+}
+
+priv fn write_enum_glue_op(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, ty: u32, def: u32, tagged: TaggedEnum, tag: str, gop: GlueOp, escape: PtrEscape) fails { BodyGap } {
+    let op = glue_op_name(gop)
+    let ety = enum_type_name(tagged)
+    let tag_lty = llvm_scalar(tagged.layout.tag)
+    let e = m.enums[body_enum_row(memo.abi, def)?]
+    if gop is GlueOp.Drop {
+        if specialized_cell_drop_plan(m, mut memo.abi, ty, e) is Option.Some(plan) {
+            let spec = CellDropSpec { ty, def, e, kind: CellDropKind.Tagged { tagged }, tag, escape, plan }
+            write_specialized_cell_drop(mut out, m, mut memo, ids, mut index, spec)?
+            return
+        }
+    }
+    let owned_vs: Vec<u64> = Vec.new()
+    for vidx in 0..e.variants.len() { if owning_variant(m, mut memo.abi, e, vidx) { owned_vs.push(vidx) } }
+    glue_open(mut out, mut memo, glue_ptr_head_for("__blood_${op}_${tag}", "noinline ", escape))
+    out.body.push("entry:\n%tp = getelementptr inbounds ${ety}, ptr %p, i64 0, i32 0\n%tag = load ${tag_lty}, ptr %tp, align ${tagged.layout.tag_size}\nswitch ${tag_lty} %tag, label %done [\n")
+    for vidx in owned_vs { out.body.push("    ${tag_lty} ${vidx}, label %v_${vidx}\n") }
+    out.body.push("  ]\n")
+    for vidx in owned_vs {
+        let voff = require_variant_payload_offset(m, mut memo.abi, def, vidx.to_u32())?
+        out.body.push("v_${vidx}:\n  %pay_${vidx} = getelementptr inbounds i8, ptr %p, i64 ${voff}\n")
+        if is_cell(e, m, vidx.to_u32()) {
+            match gop {
+                GlueOp.Retain => {
+                    let pal = ptr_bytes(memo.abi.ptr)
+                    glue_use(mut out, "@__blood_schedule_clone")
+                    glue_use(mut out, "@__blood_retain_${tag}_cell_${vidx}")
+                    out.body.push("  %ch_${vidx} = load ptr, ptr %pay_${vidx}, align ${pal}\n  %cn_${vidx} = icmp eq ptr %ch_${vidx}, null\n  br i1 %cn_${vidx}, label %done, label %cl_${vidx}\ncl_${vidx}:\n  call void @__blood_schedule_clone(ptr nonnull %pay_${vidx}, ptr nonnull @__blood_retain_${tag}_cell_${vidx})\n")
+                }
+                GlueOp.Drop => {
+                    glue_use(mut out, "@__blood_cell_drop"); glue_use(mut out, "@__blood_dispose_cell_${tag}_${vidx}")
+                    out.body.push("  call void @__blood_cell_drop(ptr %pay_${vidx},ptr @__blood_dispose_cell_${tag}_${vidx})\n")
+                }
+            }
+        } else {
+            let vty = enum_variant_type_name(tagged, vidx.to_u32())
+            let fs = e.variants[vidx].fields
+            for fi in 0..fs.len() {
+                if require_owns_buf(m, fs[fi].ty, mut memo.abi, "enum field")? {
+                    let ftag = memo_glue_tag(m, memo, require_glue_in(ids, mut index, fs[fi].ty)?, fs[fi].ty)?
+                    glue_use(mut out, "@__blood_${op}_${ftag}")
+                    out.body.push("  %fp_${vidx}_${fi} = getelementptr inbounds ${vty}, ptr %pay_${vidx}, i64 0, i32 ${variant_field_slot(m, mut memo.abi, def, vidx.to_u32(), fi)}\ncall void @__blood_${op}_${ftag}(ptr nonnull %fp_${vidx}_${fi})\n")
+                }
+            }
+        }
+        out.body.push("  br label %done\n")
+    }
+    out.body.push("done:\n  ret void\n}\n\n")
+    glue_close(mut out, mut memo)
+    if gop is GlueOp.Retain {
+        for vidx in owned_vs {
+            if is_cell(e, m, vidx.to_u32()) {
+                write_cell_cloner(mut out, m, mut memo, ids, mut index, e, def, tag, vidx, Option.Some(tagged.clone()))?
+            }
+        }
+    }
+}
+
+/// Retain or drop glue for a 2-variant null-pointer cell-niche enum: retain checks `null` and
+/// schedules the deep-copy cloner through `@__blood_schedule_clone`; drop delegates to either
+/// [[write_specialized_cell_drop]] or `@__blood_cell_drop` (both treat `null` as a no-op).
+priv fn write_cell_niche_glue_op(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, ty: u32, def: u32, e: BirEnumDef, layout: EnumLayout, tag: str, gop: GlueOp, escape: PtrEscape) fails { BodyGap } {
+    let EnumEncoding.Niche { niche } = layout.encoding else { fail BodyGap { reason: "expected a cell-niche enum" } }
+    let dv = niche.dataful_variant.to_u64()
+    match gop {
+        GlueOp.Retain => {
+            let pal = ptr_bytes(memo.abi.ptr)
+            glue_fn(mut out, mut memo, glue_ptr_head_for("__blood_retain_${tag}", "noinline ", escape), ["@__blood_schedule_clone", "@__blood_retain_${tag}_cell_${dv}"],
+                "entry:\n  %h = load ptr, ptr %p, align ${pal}\n  %null = icmp eq ptr %h, null\n  br i1 %null, label %done, label %live\nlive:\n  call void @__blood_schedule_clone(ptr nonnull %p, ptr nonnull @__blood_retain_${tag}_cell_${dv})\n  br label %done\ndone:\n  ret void\n}\n\n")
+            write_cell_cloner(mut out, m, mut memo, ids, mut index, e, def, tag, dv, Option<TaggedEnum>.None)?
+        }
+        GlueOp.Drop => {
+            if specialized_cell_drop_plan(m, mut memo.abi, ty, e) is Option.Some(plan) {
+                let spec = CellDropSpec { ty, def, e, kind: CellDropKind.Niche, tag, escape, plan }
+                write_specialized_cell_drop(mut out, m, mut memo, ids, mut index, spec)?
+                return
+            }
+            glue_fn(mut out, mut memo, glue_ptr_head_for("__blood_drop_${tag}", "noinline ", escape), ["@__blood_cell_drop", "@__blood_dispose_cell_${tag}_${dv}"], "entry:\n  call void @__blood_cell_drop(ptr %p,ptr @__blood_dispose_cell_${tag}_${dv})\n  ret void\n}\n\n")
+        }
+    }
+}
+
+@derive(Copy)
+priv enum NicheOp { Glue { op: GlueOp }, Rehome }
+
+priv fn niche_ty_needs(m: BirModule, mut abi: AbiMemo, ty: u32, kind: NicheOp) -> bool {
+    if kind is NicheOp.Rehome { holds_inline_str(m, ty, mut abi) } else { owns_buf_or_unknown(m, ty, mut abi) }
+}
+
+/// A payload-wide niche enum's retain, drop, or rehome: the payload's own glue on the payload's
+/// bytes when the niche word holds a value the payload does (`cap < first`), so `Option<str>.None`
+/// never frees and `Some { value }` frees exactly as its `str` does. Any other niche value
+/// `first + j` is slot `j`'s variant, whose one field (under a shared niche) sits at byte 0 and
+/// gets its own glue.
+priv fn write_niche_glue_op(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, def: u32, e: BirEnumDef, layout: EnumLayout, move head: IrGlueHead, kind: NicheOp) fails { BodyGap } {
+    let EnumEncoding.Niche { niche } = layout.encoding else { fail BodyGap { reason: "expected a niche enum" } }
+    let (op, role, src, call_args): (str, str, str, str) = match kind {
+        NicheOp.Glue { op: gop } => (glue_op_name(gop), "glue", "%p", "ptr nonnull %p")
+        NicheOp.Rehome => ("rehome", "rehome", "%s", "ptr nonnull %d, ptr nonnull %s")
+    }
+    let pay = niche_payload_ty(m, memo.abi, def, layout) ?? fail BodyGap { reason: "a niche enum's $role needs its payload type" }
+    let ity = llvm_scalar(layout.tag)
+    let dv = niche.dataful_variant.to_u64()
+    let arms: str = ""
+    let blocks: str = ""
+    let uses: Vec<str> = []
+    for vi in 0..e.variants.len() {
+        let fs = e.variants[vi].fields
+        if vi != dv && fs.len() == 1 && niche_ty_needs(m, mut memo.abi, fs[0].ty, kind) {
+            let ftag = memo_glue_tag(m, memo, require_glue_in(ids, mut index, fs[0].ty)?, fs[0].ty)?
+            uses.push("@__blood_${op}_${ftag}")
+            let j: u64 = if vi > dv { vi - 1 } else { vi }
+            arms.push("    $ity $j, label %v_$vi\n")
+            blocks.push("v_$vi:\n  call void @__blood_${op}_${ftag}($call_args)\n  br label %done\n")
+        }
+    }
+    let live: str = if niche_ty_needs(m, mut memo.abi, pay, kind) {
+        let ptag = memo_glue_tag(m, memo, require_glue_in(ids, mut index, pay)?, pay)?
+        uses.push("@__blood_${op}_${ptag}")
+        "  call void @__blood_${op}_${ptag}($call_args)\n"
+    } else { "" }
+    let (miss, other): (str, str) = if arms.len() == 0 { ("done", "") } else { ("other", "other:\n  %k = sub $ity %nw, ${niche.first}\n  switch $ity %k, label %done [\n$arms  ]\n$blocks") }
+    let is_live = niche_live_ir(ity, niche, niche_run_tops(m, mut memo.abi, e, layout))
+    glue_fn(mut out, mut memo, head, uses, "entry:\n  %np = getelementptr inbounds i8, ptr $src, i64 ${niche.offset}\n  %nw = load $ity, ptr %np, align ${layout.tag_size}\n${is_live}  br i1 %live, label %pay, label %$miss\npay:\n${live}  br label %done\n${other}done:\n  ret void\n}\n\n")
+}
+
+@derive(Copy)
+priv enum NicheLiveStyle { Inline { n: u64 }, Glue }
+
+/// Append the niche-word liveness test, whether the niche word holds a payload value, so the
+/// payload's glue runs. A run reaching its scalar's top (`tops`, [[compiler.niche_run_tops]])
+/// tests `nw < first`; any other tests exactly its `unit_count` values from `first`, wrapping:
+/// `nw != first` for one, else `(nw - first) >= unit_count`. So a niche at 0, in a gap or across
+/// the top never skips a payload's drop, retain or rehome. `Glue` writes `%live` (and `%nk`)
+/// from `%nw` with `plain_frame()`; `Inline { n }` writes `%edwn_N` (and `%ednk_N`) from the
+/// already loaded `%ednw_N` carrying `fe`'s `!dbg` metadata.
+priv fn push_niche_live_ir(mut out: str, fe: FnEmitter, ity: str, niche: NicheEncoding, tops: bool, style: NicheLiveStyle) {
+    let (nw, live, nk) = match style {
+        NicheLiveStyle.Inline { n } => (ir_id("%ednw_", n), ir_id("%edwn_", n), ir_id("%ednk_", n))
+        NicheLiveStyle.Glue => ("%nw", "%live", "%nk")
+    }
+    let first_s = ir_id("", niche.first)
+    if tops {
+        push_ir_icmp(mut out, fe, live, IcmpPred.Ult, ity, nw, first_s)
+    } else if niche.unit_count == 1u32 {
+        push_ir_icmp(mut out, fe, live, IcmpPred.Ne, ity, nw, first_s)
+    } else {
+        inst_ir4(mut out, fe, "  ~0 = sub ~1 ~2, ~3", nk, ity, nw, first_s)
+        push_ir_icmp(mut out, fe, live, IcmpPred.Uge, ity, nk, ir_id("", niche.unit_count.to_u64()))
+    }
+}
+
+/// `%live`, whether the niche word `%nw` holds a payload value, so the payload's glue runs.
+/// Same test as [[push_niche_live_ir]]'s `Glue` style.
+pub fn niche_live_ir(ity: str, niche: NicheEncoding, tops: bool) -> str {
+    let out: str = ""
+    push_niche_live_ir(mut out, plain_frame(), ity, niche, tops, NicheLiveStyle.Glue)
+    out
+}
+
+pub fn owning_variant(m: BirModule, mut memo: AbiMemo, e: BirEnumDef, vi: u64) -> bool {
+    for f in e.variants[vi].fields { if owns_buf_or_unknown(m, f.ty, mut memo) { break true } } else { false }
+}
+
+/// GEP naming `%f$i` for owned field `i` of cell variant `vi` at `$data`.
+priv fn cell_field_gep_ir(m: BirModule, mut abi: AbiMemo, def: u32, vi: u64, i: u64, tagged: Option<TaggedEnum>, data: str, missing: str) -> str fails { BodyGap } {
+    match tagged {
+        Option.Some(te) => "  %f$i = getelementptr inbounds ${enum_variant_type_name(te, vi.to_u32())}, ptr $data, i64 0, i32 ${variant_field_slot(m, mut abi, def, vi.to_u32(), i)}\n"
+        Option.None => {
+            let foff = variant_field_byte_offset(m, mut abi, def, vi.to_u32(), i) ?? fail BodyGap { reason: "$missing" }
+            "  %f$i = getelementptr inbounds i8, ptr $data, i64 $foff\n"
+        }
+    }
+}
+
+/// Deep-copy a recursive cell variant in place: allocate a fresh headerless cell (no reference
+/// count), copy only the payload bytes, store the fresh pointer into `%slot`, and retain each
+/// owned field (which queues nested clones onto `@__blood_schedule_clone`'s TLS side stack).
+priv fn write_cell_cloner(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, e: BirEnumDef, def: u32, tag: str, vi: u64, tagged: Option<TaggedEnum>) fails { BodyGap } {
+    let pal = ptr_bytes(memo.abi.ptr)
+    let fs = e.variants[vi].fields
+    let owned: Vec<u64> = Vec.new()
+    for i in 0..fs.len() {
+        if require_owns_buf(m, fs[i].ty, mut memo.abi, "cell cloner field")? { owned.push(i) }
+    }
+    let pay = aggregate_fields(m, mut memo.abi, fs) ?? fail BodyGap { reason: "recursive payload size" }
+    let size: u64 = pay.size
+    let cell_align: u64 = if pay.align > 1 { pay.align } else { 1 }
+    glue_open(mut out, mut memo, IrGlueHead { sym: "__blood_retain_${tag}_cell_${vi}", params: [IrParam { ty: "ptr nonnull", name: "%slot" }] })
+    glue_use(mut out, "@__blood_cell_alloc")
+    out.body.push("entry:\n  %old = load ptr, ptr %slot, align ${pal}\n  %null = icmp eq ptr %old, null\n  br i1 %null, label %done, label %copy\ncopy:\n  %fresh = call ptr @__blood_cell_alloc(i64 ${size}, i64 ${cell_align}, ptr null)\n")
+    if pay.size > 0 {
+        glue_use(mut out, "@llvm.memcpy.p0.p0.i64")
+        out.body.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align ${cell_align} %fresh, ptr nonnull align ${cell_align} %old, i64 ${pay.size}, i1 false)\n")
+    }
+    out.body.push("  store ptr %fresh, ptr %slot, align ${pal}\n")
+    for oi in 0..owned.len() {
+        let i = owned[oi]
+        let fty = e.variants[vi].fields[i].ty
+        let ctag = memo_glue_tag(m, memo, require_glue_in(ids, mut index, fty)?, fty)?
+        glue_use(mut out, "@__blood_retain_${ctag}")
+        let fgep = cell_field_gep_ir(m, mut memo.abi, def, vi, i, tagged, "%fresh", "a cell cloner missing field offset")?
+        out.body.push("${fgep}  call void @__blood_retain_${ctag}(ptr nonnull %f${i})\n")
+    }
+    out.body.push("  br label %done\ndone:\n  ret void\n}\n\n")
+    glue_close(mut out, mut memo)
+}
+
+pub fn write_cell_disposers(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, id: u64) fails { BodyGap } {
+    let seen: Vec<u32> = Vec.new()
+    let spill = SpillU32Set {}
+    let index = GlueIndex {}
+    write_cell_disposers_in(mut out, m, mut memo, ids, mut index, id, mut seen, mut spill)?
+}
+
+/// Validate every recursive cell variant's payload layout (and enum tagging when not a cell niche)
+/// for `def`. Shared by [[write_cell_disposers_in]] and `ty:` shard-hit validation so a cached tag
+/// cannot bypass overflowing or cyclic cell payloads that `tagged_layout`/`niche_layout` size as a
+/// pointer. Returns early when `e` has no cell variants and suspends `memo.track_types` so a
+/// `ty:` shard hit never records unused `%E_` / `%EV_*` typedefs on the caller's unit.
+priv fn check_enum_cell_layouts(m: BirModule, mut memo: EmitMemo, def: u32, e: BirEnumDef) fails { BodyGap } {
+    if !has_cells(e, m) { return }
+    let was_track_types = memo.track_types
+    memo.track_types = false
+    defer { memo.track_types = was_track_types }
+    let tagged = tagged_enum(m, mut memo, def)
+    let cell_niche: bool = match tagged {
+        Option.Some(_) => false
+        Option.None => match enum_layout(m, mut memo.abi, def) {
+            Option.Some(layout) => is_cell_niche(m, memo.abi, def, layout)
+            Option.None => false
+        }
+    }
+    for vi in 0..e.variants.len() {
+        if is_cell(e, m, vi.to_u32()) {
+            if ensure_variant_plan(m, mut memo.abi, def, vi.to_u32()) is Option.None {
+                fail BodyGap { reason: "cell disposer variant ${vi} has no payload layout" }
+            }
+            if !cell_niche && tagged is Option.None { let _ = require_tagged(m, mut memo, def, "a cell disposer")? }
+        }
+    }
+}
+
+priv fn write_cell_disposers_in(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, id: u64, mut seen: Vec<u32>, mut spill: SpillU32Set) fails { BodyGap } {
+    if id >= ids.len() { fail BodyGap { reason: "cell disposer index ${id} out of bounds (len ${ids.len()})" } }
+    let ty = ids[id]
+    if ty.to_u64() >= m.types.len() { fail BodyGap { reason: "cell disposer type ${ty.to_u64()} is out of bounds" } }
+    if m.types[ty.to_u64()] is BirTypeNode.Enum { def } {
+        check_type_ids_with_seen(m, mut memo.abi, ty, "cell disposer", mut seen, mut spill)?
+        let tag = memo_glue_tag(m, memo, id, ty)?
+        let e = m.enums[body_enum_row(memo.abi, def)?]
+        // Check every cell variant's payload layout and enum tagging before emitting any disposer
+        // so a later overflow or missing tag fails before the first open (child glue lookup and
+        // field-offset checks still run per disposer).
+        check_enum_cell_layouts(m, mut memo, def, e)?
+        let tagged = tagged_enum(m, mut memo, def)
+        for vi in 0..e.variants.len() {
+            if is_cell(e, m, vi.to_u32()) {
+                glue_open(mut out, mut memo, IrGlueHead { sym: "__blood_dispose_cell_${tag}_$vi", params: [IrParam { ty: "ptr nocapture", name: "%node" }] })
+                out.body.push("entry:\n  %hdr = load ptr, ptr %node, align ${ptr_bytes(memo.abi.ptr)}\n")
+                let fields = e.variants[vi].fields
+                for i in 0..fields.len() {
+                    if require_owns_buf(m, fields[i].ty, mut memo.abi, "cell disposer field")? {
+                        let ctag = memo_glue_tag(m, memo, require_glue_in(ids, mut index, fields[i].ty)?, fields[i].ty)?
+                        glue_use(mut out, "@__blood_drop_$ctag")
+                        let fgep = cell_field_gep_ir(m, mut memo.abi, def, vi, i, tagged, "%hdr", "a cell disposer missing field offset")?
+                        out.body.push("${fgep}  call void @__blood_drop_$ctag(ptr %f$i)\n")
+                    }
+                }
+                let free_sym = cell_free_sym(memo)
+                glue_use(mut out, free_sym)
+                out.body.push("  call void ${free_sym}(ptr %hdr)\n  ret void\n}\n")
+                glue_close(mut out, mut memo)
+            }
+        }
+    }
+}
+
+/// A captured owned `str` keeps short bytes inline (SSO), so word 0 is text, not a pointer: the
+/// thunk reads pointer and length the way [[str_ptr_len_at]] does; any other capture is its pair.
+pub fn push_env_str_view(mut out: str, v: str, cell: str, ptr: PtrWidth) {
+    let ty: str = str_handle_ty(ptr)
+    let li = str_len_idx(ptr)
+    let ci = str_cap_idx(ptr)
+    out.push("  $v.sv = load $ty, ptr $cell, align 8\n  $v.own = extractvalue $ty $v.sv, $ci\n")
+    out.push("  $v.sso = icmp slt i64 $v.own, ${sso_ceil_word()}\n  $v.w0 = extractvalue $ty $v.sv, 0\n  $v.w1 = extractvalue $ty $v.sv, $li\n")
+    out.push("  $v.sh = lshr i64 $v.own, ${SSO_TAG_SHIFT}\n  $v.sl = and i64 $v.sh, ${SSO_LEN_MASK}\n")
+    out.push("  $v.p = select i1 $v.sso, ptr $cell, ptr $v.w0\n  $v.l = select i1 $v.sso, i64 $v.sl, i64 $v.w1\n")
+}
+
+/// Validate every type the closure thunk's ABI and spelled signature read, failing `BodyGap`
+/// before `for_fn_type` / `for_function` / `push_llvm_ty` can index a missing row or recurse
+/// into a self-cyclic type. A `Read` parameter also validates the pointee `param_abi` unwraps:
+/// a slice's element, a view-of-slice's element, or a thin view's element.
+priv fn check_closure_param_ty(m: BirModule, mut abi: AbiMemo, ty: u32, convention: ParamConvention, site: str, mut seen: Vec<u32>, mut spill: SpillU32Set) fails { BodyGap } {
+    check_type_ids_with_seen(m, mut abi, ty, site, mut seen, mut spill)?
+    let _ = layout_or_gap(m, mut abi, ty, site)?
+    if convention is ParamConvention.Read {
+        match m.types[ty.to_u64()] {
+            BirTypeNode.Slice { elem } => {
+                check_type_ids_with_seen(m, mut abi, elem, site, mut seen, mut spill)?
+                let _ = layout_or_gap(m, mut abi, elem, site)?
+            }
+            BirTypeNode.View { elem } => {
+                check_type_ids_with_seen(m, mut abi, elem, site, mut seen, mut spill)?
+                if view_is_pair(m, elem) {
+                    match m.types[elem.to_u64()] {
+                        BirTypeNode.Slice { elem: inner } => {
+                            check_type_ids_with_seen(m, mut abi, inner, site, mut seen, mut spill)?
+                            let _ = layout_or_gap(m, mut abi, inner, site)?
+                        }
+                        _ => ()
+                    }
+                } else {
+                    let _ = layout_or_gap(m, mut abi, elem, site)?
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn check_closure_ret_ty(m: BirModule, mut abi: AbiMemo, ret: u32, site: str, mut seen: Vec<u32>, mut spill: SpillU32Set) fails { BodyGap } {
+    check_type_ids_with_seen(m, mut abi, ret, site, mut seen, mut spill)?
+    let _ = layout_or_gap(m, mut abi, ret, site)?
+}
+
+/// Worst-case scratch-frame ceiling (bytes or alignment) past which a closure thunk drops
+/// `alwaysinline` and emits `noinline` to bound per-thunk inlined scratch growth at a caller.
+priv const CLOSURE_THUNK_INLINE_MAX_BYTES: u64 = 4096u64
+
+/// A closure whose thunk signature, parameters, captures, result, and task-packet layout have
+/// all been validated against its lifted body, ready for [[write_closure_helpers_checked]].
+priv struct CheckedClosure { priv body_row: u64, priv abi: FnAbi, priv body: FnAbi, priv large_frame: bool }
+
+/// Charge the entry-block scratch `alloca` emitted by [[env_capture_scratch_ty]] for capture type
+/// `ty` (passed as `pa`) against `(bytes, align)` via [[fn_frame_charge]].
+priv fn closure_capture_scratch_charge(m: BirModule, mut abi: AbiMemo, pa: ParamAbi, ty: u32, mut bytes: u64, mut align: u64) fails { BodyGap } {
+    match pa {
+        ParamAbi.Coerced => {
+            let sa = layout_or_gap(m, mut abi, ty, "closure thunk")?
+            if !pair_exact(sa.size, sa.align) {
+                fn_frame_charge(mut bytes, mut align, 16u64, 8u64, "closure thunk")?
+            }
+        }
+        ParamAbi.AggregateByMovePtr { size: pa_size, align: pa_align, .. } => {
+            let sa = layout_or_gap(m, mut abi, ty, "closure thunk")?
+            let sz = if sa.size > pa_size { sa.size } else { pa_size }
+            let al = if sa.align > pa_align { sa.align } else { pa_align }
+            fn_frame_charge(mut bytes, mut align, sz, al, "closure thunk")?
+        }
+        _ => ()
+    }
+}
+
+/// Fail closed on any closure whose thunk ABI or captures disagree with its lifted body:
+/// parameter types, conventions and ABI, capture types (and owning `Move` captures), result
+/// type and `fails` wrapper, task-packet size overflow, and thunk scratch-frame budget.
+priv fn validate_closure_glue(m: BirModule, mut abi: AbiMemo, code: u32, env: ClosureGlue, mut seen: Vec<u32>, mut spill: SpillU32Set) -> CheckedClosure fails { BodyGap } {
+    let body_row = fn_row_or_gap(abi.functions, code)?
+    let body_fn = m.functions[body_row].function
+    let np = env.params.len()
+    if env.caps.len() > body_fn.params.len() || np != body_fn.params.len() - env.caps.len() {
+        fail BodyGap { reason: "closure body takes ${body_fn.params.len()} parameters for $np closure parameters and ${env.caps.len()} captures" }
+    }
+    for p in env.params { check_closure_param_ty(m, mut abi, p.ty, p.convention, "closure glue", mut seen, mut spill)? }
+    check_closure_ret_ty(m, mut abi, env.ret, "closure glue", mut seen, mut spill)?
+    for p in body_fn.params { check_closure_param_ty(m, mut abi, p.ty, p.convention, "closure glue", mut seen, mut spill)? }
+    check_closure_ret_ty(m, mut abi, body_fn.return_type, "closure glue", mut seen, mut spill)?
+    let thunk_abi = for_fn_type(m, mut abi, env.params, env.ret)
+    let body_abi = callee_abi(m, mut abi, code, body_fn)
+    for i in 0..np {
+        if !same_bir_ty(m, env.params[i].ty, body_fn.params[i].ty) {
+            fail BodyGap { reason: "closure parameter $i type does not match body formal $i" }
+        }
+        let conv_ok: bool = std.Eq.eq(env.params[i].convention, body_fn.params[i].convention)
+            || (!(env.params[i].convention is ParamConvention.Inout)
+                && !(body_fn.params[i].convention is ParamConvention.Inout)
+                && reads_by_value_in(m, mut abi, env.params[i].ty))
+        if !conv_ok {
+            fail BodyGap { reason: "closure parameter $i convention does not match body formal $i" }
+        }
+        if !(thunk_abi.params[i] == body_abi.params[i]) {
+            fail BodyGap { reason: "closure parameter $i ABI does not match body formal $i" }
+        }
+    }
+    for i in 0..env.caps.len() {
+        let formal = body_fn.params[np + i]
+        if !same_bir_ty(m, env.caps[i], formal.ty) {
+            fail BodyGap { reason: "closure capture $i does not match body formal ${np + i}" }
+        }
+        if formal.convention is ParamConvention.Move && owns_buf_or_unknown(m, formal.ty, mut abi) {
+            fail BodyGap { reason: "a stack closure capture moves a buffer owner or unresolved type by value: every call would drop its handle words" }
+        }
+    }
+    if env.forwards_fails {
+        if body_fn.fails is Option.Some {
+            fail BodyGap { reason: "closure forwarding fails cannot wrap a fallible body" }
+        }
+        check_forwarding_closure(m, abi, env.params, env.ret)?
+    }
+    let ret_ok: bool = same_bir_ty(m, env.ret, body_fn.return_type) && match body_fn.fails {
+        Option.Some(fen) => m.types[env.ret.to_u64()] is BirTypeNode.Enum { def } && def == fen.def,
+        Option.None => true
+    }
+    // The thunk emits `ret void` for an sret body and forwards `sig.ret` otherwise, so thunk and
+    // body return ABIs must agree structurally (including duplicate-interned sret types).
+    if !ret_ok || !ret_abi_matches(m, thunk_abi.ret, body_abi.ret) {
+        fail BodyGap { reason: "closure result does not match the body result" }
+    }
+    let thunk_bytes: u64 = 0u64
+    let thunk_align: u64 = 16u64
+    if is_task_packet_closure(m, np, env.ret, env.caps.len()) {
+        let pkt = plan_task_packet_layout(m, mut abi, body_fn, body_abi, env.caps.len())?
+        for i in 0..pkt.caps.len() {
+            match pkt.caps[i].kind {
+                TaskCapLayoutKind.Ptr => closure_capture_scratch_charge(m, mut abi, body_abi.params[np + i], body_fn.params[np + i].ty, mut thunk_bytes, mut thunk_align)?
+                TaskCapLayoutKind.Plain { size, align, pkt_align } => if align > pkt_align {
+                    fn_frame_charge(mut thunk_bytes, mut thunk_align, size, align, "closure thunk")?
+                }
+                _ => ()
+            }
+        }
+    } else {
+        for i in 0..env.caps.len() {
+            closure_capture_scratch_charge(m, mut abi, body_abi.params[np + i], body_fn.params[np + i].ty, mut thunk_bytes, mut thunk_align)?
+        }
+    }
+    let thunk_slack: u64 = if thunk_align > 16u64 { thunk_align - 16u64 } else { 0u64 }
+    let thunk_rounded: u64 = align_up(thunk_bytes, thunk_align) ?? fail BodyGap { reason: "closure thunk: stack frame size overflow" }
+    let thunk_worst: u64 = checked_add(thunk_rounded, thunk_slack) ?? fail BodyGap { reason: "closure thunk: stack frame size overflow" }
+    let large_frame = thunk_worst > CLOSURE_THUNK_INLINE_MAX_BYTES || thunk_align > CLOSURE_THUNK_INLINE_MAX_BYTES
+    CheckedClosure { body_row, abi: thunk_abi, body: body_abi, large_frame }
+}
+
+priv fn forwarding_closure_gap(fault: ForwardingClosureFault) -> str {
+    match fault {
+        ForwardingClosureFault.MissingPublishParam => "forwarding closure requires a trailing Read bool publish parameter"
+        ForwardingClosureFault.InvalidPublishParam => "forwarding closure trailing parameter must be Read bool"
+        ForwardingClosureFault.ReturnNotEnum => "forwarding closure result must be a CallbackResult enum"
+        ForwardingClosureFault.InvalidEnumShape => "forwarding closure result enum does not match CallbackResult shape"
+        ForwardingClosureFault.InvalidErrPayload => "forwarding closure Err_1 payload must be Unit"
+    }
+}
+
+/// Verify the unified forwarding closure ABI via [[forwarding_closure_head]] and
+/// [[callback_result_enum_fault]] (shared with [[blood.prove.vb_req_forwarding_closure]]).
+/// Requires the nominal `CallbackResult` enum row to be present in `m.enums`.
+priv fn check_forwarding_closure(m: BirModule, abi: AbiMemo, params: Vec<BirFnParam>, ret: u32) fails { BodyGap } {
+    let def = match forwarding_closure_head(m, params, ret) {
+        ForwardingClosureHead.EnumDef { def } => def
+        ForwardingClosureHead.Fault { fault } => fail BodyGap { reason: forwarding_closure_gap(fault) }
+    }
+    let ei = memo_enum_row(abi, def) ?? fail BodyGap { reason: "forwarding closure result enum ${def.to_u64()} is missing" }
+    if callback_result_enum_fault(m, m.enums[ei.to_u64()]) is Option.Some(fault) {
+        fail BodyGap { reason: forwarding_closure_gap(fault) }
+    }
+}
+
+pub fn write_closure_helpers(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, code: u32, env: ClosureGlue) fails { BodyGap } {
+    let seen: Vec<u32> = Vec.new()
+    let spill = SpillU32Set {}
+    let checked = validate_closure_glue(m, mut memo.abi, code, env, mut seen, mut spill)?
+    write_closure_helpers_checked(mut out, m, mut memo, ids, code, env, move checked)?
+}
+
+priv fn write_closure_helpers_checked(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, code: u32, env: ClosureGlue, move checked: CheckedClosure) fails { BodyGap } {
+    let _ = ids
+    let thunk = memo_closure_thunk_symbol(m, memo, code)?
+    let callee = memo_fn_symbol(m, memo, code)?
+    let CheckedClosure { body_row, abi, body, large_frame } = move checked
+    let body_fn = m.functions[body_row].function
+    let sig = llvm_signature(abi)
+    let np = env.params.len()
+    let args: Vec<str> = Vec.new()
+    let params: Vec<IrParam> = Vec.new()
+    for i in 0..sig.params.len() {
+        let ty: str = match abi.ret {
+            RetAbi.Sret { ty: result_ty, align, .. } if i == 0 => render_sret_arg(llvm_ty(m, mut memo, result_ty), align, SretAccess.Blood, "")
+            _ => sig.params[i].clone()
+        }
+        args.push("$ty %t_$i")
+        params.push(IrParam { ty, name: "%t_$i" })
+    }
+    params.push(IrParam { ty: "ptr", name: "%env" })
+    let is_pkt = is_task_packet_closure(m, env.params.len(), env.ret, env.caps.len())
+    let attrs: str = if large_frame { "noinline " } else if !is_pkt { "alwaysinline " } else { "" }
+    glue_open(mut out, mut memo, IrGlueHead { sym: thunk[1..thunk.len()].clone(), fastcc: true, ret: sig.ret.clone(), params, attrs })
+    out.types = glue_types_of(m, mut memo, closure_glue_types(env, body_fn))
+    defer { out.types = Vec.new() }
+    glue_use(mut out, callee)
+    if body.caller_site { glue_use(mut out, "@.blame_host") }
+    out.body.push("entry:\n")
+    let st = "[${env.caps.len()} x ptr]"
+    let has_alloca: bool = false
+    if is_pkt {
+        let plan = task_packet_plan(m, mut memo, body_fn, body, env.caps.len())?
+        for i in 0..env.caps.len() {
+            match plan.kinds[i] {
+                TaskCapKind.ByPtr => if env_capture_scratch_ty(m, mut memo, body.params[np + i], body_fn.params[np + i].ty) is Option.Some((sty, sal)) { glue_use(mut out, "@llvm.memcpy.p0.p0.i64"); out.body.push("  %vw_$i = alloca $sty, align $sal\n"); has_alloca = true }
+                TaskCapKind.ByValPlain { size, align, pkt_align } => if align > pkt_align { out.body.push("  %av_$i = alloca [$size x i8], align $align\n"); has_alloca = true }
+                _ => ()
+            }
+        }
+        for i in 0..env.caps.len() {
+            out.body.push("  %cp_$i = getelementptr inbounds ${plan.pay_ty}, ptr %env, i64 0, i32 ${plan.slots[i]}\n")
+            match plan.kinds[i] {
+                TaskCapKind.ByValScalar { lty, mty, align } => {
+                    if mty == "{}" {
+                        args.push("$lty 0")
+                    } else {
+                        push_scalar_load(mut out.body, plain_frame(), "%v_$i", lty, "%cp_$i", align)
+                        args.push("$lty %v_$i")
+                    }
+                }
+                TaskCapKind.ByValCoerced => {
+                    out.body.push("  %v_$i = load { i64, i64 }, ptr %cp_$i, align 8\n")
+                    args.push("{ i64, i64 } %v_$i")
+                }
+                TaskCapKind.ByValSlice => {
+                    out.body.push("  %v_$i = load { ptr, i64 }, ptr %cp_$i, align 8\n  %v_$i.p = extractvalue { ptr, i64 } %v_$i, 0\n  %v_$i.l = extractvalue { ptr, i64 } %v_$i, 1\n")
+                    args.push("ptr %v_$i.p"); args.push("i64 %v_$i.l")
+                }
+                TaskCapKind.ByValThinPtr => {
+                    let (al, mutf): (u64, bool) = match body.params[np + i] { ParamAbi.RefPtr { align, access, .. } => (align, access.is_writable()), _ => (ptr_bytes(memo.abi.ptr), false) }
+                    let ro: str = if mutf { "" } else { " readonly" }
+                    out.body.push("  %v_$i = load ptr, ptr %cp_$i, align ${ptr_bytes(memo.abi.ptr)}\n")
+                    args.push("ptr nonnull$ro align $al %v_$i")
+                }
+                TaskCapKind.ByValStr => args.push("ptr nonnull readonly align 8 %cp_$i")
+                TaskCapKind.ByValPlain { size, align, pkt_align } => {
+                    if align > pkt_align {
+                        glue_use(mut out, "@llvm.memcpy.p0.p0.i64")
+                        out.body.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align $align %av_$i, ptr nonnull align $pkt_align %cp_$i, i64 $size, i1 false)\n")
+                        args.push("ptr nonnull readonly align $align %av_$i")
+                    } else {
+                        args.push("ptr nonnull readonly align $align %cp_$i")
+                    }
+                }
+                TaskCapKind.ByPtr => {
+                    out.body.push("  %c_$i = load ptr, ptr %cp_$i, align ${ptr_bytes(memo.abi.ptr)}\n")
+                    env_capture_arg(mut out.body, m, mut memo.abi, body.params[np + i], body_fn.params[np + i].ty, body_fn.params[np + i].ty, "%c_$i", "%v_$i", "%vw_$i", mut args)
+                }
+            }
+        }
+    } else {
+        for i in 0..env.caps.len() {
+            if env_capture_scratch_ty(m, mut memo, body.params[np + i], body_fn.params[np + i].ty) is Option.Some((sty, sal)) { glue_use(mut out, "@llvm.memcpy.p0.p0.i64"); out.body.push("  %vw_$i = alloca $sty, align $sal\n"); has_alloca = true }
+        }
+        for i in 0..env.caps.len() {
+            out.body.push("  %cp_$i = getelementptr inbounds $st, ptr %env, i64 0, i64 $i\n  %c_$i = load ptr, ptr %cp_$i, align ${ptr_bytes(memo.abi.ptr)}\n")
+            env_capture_arg(mut out.body, m, mut memo.abi, body.params[np + i], body_fn.params[np + i].ty, body_fn.params[np + i].ty, "%c_$i", "%v_$i", "%vw_$i", mut args)
+        }
+    }
+    push_caller_site(body, mut args, "@.blame_host", "-1")
+    let operands: str = ""; push_join(mut operands, args)
+    let tail_kw: str = if has_alloca { "" } else { "tail " }
+    if body.ret is RetAbi.Sret { out.body.push("  ${tail_kw}call fastcc void ${callee}($operands)\n  ret void\n}\n\n") }
+    else { out.body.push("  %r = ${tail_kw}call fastcc ${sig.ret} ${callee}($operands)\n  ret ${sig.ret} %r\n}\n\n") }
+    glue_close(mut out, mut memo)
+}
+
+/// The Blood types a closure's thunk spells: its parameters and result, and the body function's
+/// own parameters and result, whose ABI the thunk calls through.
+priv fn closure_glue_types(env: ClosureGlue, body_fn: BirFunction) -> Vec<u32> {
+    let tys: Vec<u32> = [p.ty for p in env.params]
+    tys.push(env.ret)
+    for p in body_fn.params { tys.push(p.ty) }
+    tys.push(body_fn.return_type)
+    tys
+}
+
+
+
+/// The `aligned:` block of Unix `__blood_cell_alloc`: `%pa`, the wide cell or null.
+priv fn cell_alloc_aligned(pal: u64) -> str {
+    if pal == 4 {
+        "  store ptr null, ptr %wslot, align 4\n  %al_hi = icmp ugt i64 %align, 2147483647\n  %al32 = trunc i64 %align to i32\n  %al_arg = select i1 %al_hi, i32 -1, i32 %al32\n  %sz_hi = icmp ugt i64 %sz, 2147483647\n  %sz32 = trunc i64 %sz to i32\n  %sz_arg = select i1 %sz_hi, i32 -1, i32 %sz32\n  %rc = call i32 @posix_memalign(ptr nonnull %wslot, i32 %al_arg, i32 %sz_arg)\n  %pa = load ptr, ptr %wslot, align 4\n"
+    } else {
+        "  store ptr null, ptr %wslot, align $pal\n  %rc = call i32 @posix_memalign(ptr nonnull %wslot, i64 %align, i64 %sz)\n  %pa = load ptr, ptr %wslot, align $pal\n"
+    }
+}
+
+/// SSA operands for the three payload words of a deferred-drop record `{ ptr, len, cap }`.
+priv struct DeadRecVal { priv ptr_ir: str, priv len_ir: str, priv cap_ir: str }
+
+/// Store one `{ ptr, i64, i64, ptr }` entry into `slot`. On 32-bit targets `zero_head` clears the
+/// 8-byte slot 0 before writing the 4-byte pointer.
+priv fn dead_slot_store_ir(slot: str, pal: u64, rec: DeadRecVal) -> str {
+    let zero_head: str = if pal == 4 { "  store i64 0, ptr ${slot}, align 8\n" } else { "" }
+    "${zero_head}  store ptr ${rec.ptr_ir}, ptr ${slot}, align 8\n  %s1 = getelementptr inbounds { ptr, i64, i64, ptr }, ptr ${slot}, i64 0, i32 1\n  store i64 ${rec.len_ir}, ptr %s1, align 8\n  %s2 = getelementptr inbounds { ptr, i64, i64, ptr }, ptr ${slot}, i64 0, i32 2\n  store i64 ${rec.cap_ir}, ptr %s2, align 8\n  %s3 = getelementptr inbounds { ptr, i64, i64, ptr }, ptr ${slot}, i64 0, i32 3\n  store ptr %dispose, ptr %s3, align 8\n"
+}
+
+/// Inline fast-path dispatch for a deferred drop once `rec` and `%dispose` are in SSA registers.
+/// Keeps the fast recursive push (draining, inline buffer, `len < CELL_DROP_INLINE_CAP`) leaf-only with zero stack
+/// frame and zero callee-saved spills; spilled/growing pushes and the outermost drain loop
+/// tail-call out-of-line `fastcc` helpers.
+priv fn dead_schedule_fast_ir(pal: u64, rec: DeadRecVal) -> str {
+    let store_entry = dead_slot_store_ir("%slotp", pal, rec)
+    "  %tls_draining = call ptr @llvm.threadlocal.address.p0(ptr @__blood_draining)\n  %busy = load i1, ptr %tls_draining, align 1\n  br i1 %busy, label %enqueue, label %start_drain\nenqueue:\n  %tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_len)\n  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_cap)\n  %dlen = load i64, ptr %tls_len, align 8\n  %dcap = load i64, ptr %tls_cap, align 8\n  %hi = lshr i64 %dlen, ${CELL_DROP_INLINE_SHIFT}\n  %slow_bits = or i64 %hi, %dcap\n  %is_slow = icmp ne i64 %slow_bits, 0\n  br i1 %is_slow, label %push_slow, label %push_inl\npush_inl:\n  %tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_inline)\n  %slotp = getelementptr inbounds { ptr, i64, i64, ptr }, ptr %tls_inline, i64 %dlen\n${store_entry}  %len1 = add nuw nsw i64 %dlen, 1\n  store i64 %len1, ptr %tls_len, align 8\n  ret void\npush_slow:\n  tail call fastcc void @__blood_dead_push_slow(ptr ${rec.ptr_ir}, i64 ${rec.len_ir}, i64 ${rec.cap_ir}, ptr %dispose) cold\n  ret void\nstart_drain:\n  tail call fastcc void @__blood_dead_drain(ptr ${rec.ptr_ir}, i64 ${rec.len_ir}, i64 ${rec.cap_ir}, ptr %dispose)\n  ret void\n"
+}
+
+/// Shared `ok:` accounting epilogue for `@__blood_cell_alloc` (Windows, Unix, and Wasm32).
+/// Adds the clamped `%sz` (never raw `%size`) to `@__blood_heap_bytes` so 0-byte cells charge
+/// the 1 byte actually allocated, matching `wire_alloc_cell` and `std.rt.cell_alloc_native`.
+priv fn cell_alloc_ok_insts() -> Vec<str> {
+    [
+        "%next = add i64 %count, 1",
+        "store i64 %next, ptr %tls_allocs, align 8",
+        "%tls_bytes = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_bytes)",
+        "%cur_b = load i64, ptr %tls_bytes, align 8",
+        "%next_b = add i64 %cur_b, %sz",
+        "store i64 %next_b, ptr %tls_bytes, align 8",
+        "ret ptr %p",
+    ]
+}
+
+priv fn push_cell_alloc_ok(mut out: str) {
+    out.push("ok:\n")
+    for inst in cell_alloc_ok_insts() {
+        out.push("  ")
+        out.push(inst)
+        out.push("\n")
+    }
+    out.push("}\n")
+}
+
+pub fn write_cell_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTarget, pal: u64) {
+    let windows = target_is_windows(target)
+    let tls = rt_tls_model(mode, target)
+    let zero_dead: str = if pal == 4 { "  store i64 0, ptr %dead, align 8\n" } else { "" }
+    out.push("; Per-thread growable side stack of { ptr, len, cap, dispose } (32 B/entry). An entry\n")
+    out.push("; holds the object and its length and capacity by value, so a deferred drop reads its own\n")
+    out.push("; record instead of words an earlier drop already freed. A disposer is handed a stable\n")
+    out.push("; frame copy of its own record: field 0 is the object. Shallow drops (<= ${CELL_DROP_INLINE_CAP} entries)\n")
+    out.push("; stay in TLS with zero allocation; deeper drops spill and free on finish.\n")
+    // Keep the four metadata words adjacent so head, len, cap, draining, and inline[0] share one
+    // 64-byte cache line instead of placing draining past the 2 KiB inline stack.
+    // Keep align 8 on the definition until RT_SIGS lowers pointer-global alignments to pal.
+    out.push("@__blood_dead_head = ${link}${tls} global ptr null, align 8\n")
+    out.push("@__blood_dead_len = private ${tls} global i64 0, align 8\n")
+    out.push("@__blood_dead_cap = private ${tls} global i64 0, align 8\n")
+    out.push("@__blood_draining = ${link}${tls} global i1 false, align 1\n")
+    out.push("@__blood_dead_inline = private ${tls} global [${CELL_DROP_INLINE_CAP} x { ptr, i64, i64, ptr }] zeroinitializer, align 8\n")
+    // Cold grow/OOM helper: kept out of line so its malloc/copy loop never forces callee-saved
+    // spills or AVX vzeroupper transitions onto the hot inline push or drain loop.
+    out.push("define private fastcc ptr @__blood_dead_grow(i64 %dlen, i64 %dcap, ptr %cur) cold noinline #0 {\n")
+    out.push("entry:\n  %use_inline = icmp eq i64 %dcap, 0\n  %doubled = shl i64 %dcap, 1\n")
+    out.push("  %new_cap = select i1 %use_inline, i64 ${CELL_DROP_SPILL_CAP}, i64 %doubled\n")
+    out.push("  %ov = icmp ule i64 %new_cap, %dcap\n  %too_big = icmp ugt i64 %new_cap, 288230376151711743\n")
+    out.push("  %bad = or i1 %ov, %too_big\n  br i1 %bad, label %oom, label %alloc\nalloc:\n")
+    if pal == 4 {
+        out.push("  %bytes = shl nuw i64 %new_cap, 5\n  %b_hi = icmp ugt i64 %bytes, 2147483647\n  %b32 = trunc i64 %bytes to i32\n  %b_arg = select i1 %b_hi, i32 -1, i32 %b32\n  %fresh = call ptr @malloc(i32 %b_arg)\n")
+    } else {
+        out.push("  %bytes = shl nuw i64 %new_cap, 5\n  %fresh = call ptr @malloc(i64 %bytes)\n")
+    }
+    out.push("  %null = icmp eq ptr %fresh, null\n  br i1 %null, label %oom, label %copy_hdr\noom:\n")
+    out.push("  call void @__blood_trap_arena_out_of_memory(ptr @.rt_site) #1\n  unreachable\ncopy_hdr:\n")
+    out.push("  br label %copy_loop\ncopy_loop:\n  %ci = phi i64 [ 0, %copy_hdr ], [ %ci1, %copy_body ]\n")
+    out.push("  %more = icmp ult i64 %ci, %dlen\n  br i1 %more, label %copy_body, label %copy_done\ncopy_body:\n")
+    out.push("  %sp = getelementptr inbounds { ptr, i64, i64, ptr }, ptr %cur, i64 %ci\n")
+    out.push("  %dp = getelementptr inbounds { ptr, i64, i64, ptr }, ptr %fresh, i64 %ci\n")
+    out.push("  %cv = load { ptr, i64, i64, ptr }, ptr %sp, align 8\n")
+    out.push("  store { ptr, i64, i64, ptr } %cv, ptr %dp, align 8\n  %ci1 = add nuw i64 %ci, 1\n  br label %copy_loop\n")
+    out.push("copy_done:\n  br i1 %use_inline, label %grow_store, label %free_old\nfree_old:\n")
+    out.push("  call void @free(ptr %cur)\n  br label %grow_store\ngrow_store:\n")
+    out.push("  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_head)\n")
+    out.push("  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_cap)\n")
+    out.push("  store ptr %fresh, ptr %tls_head, align $pal\n  store i64 %new_cap, ptr %tls_cap, align 8\n")
+    out.push("  ret ptr %fresh\n}\n")
+    // Cold push helper for the already-spilled heap stack (dcap != 0) or first spill (dlen >= CELL_DROP_INLINE_CAP).
+    out.push("define private fastcc void @__blood_dead_push_slow(ptr %recp, i64 %recl, i64 %recc, ptr %dispose) cold noinline #0 {\n")
+    out.push("entry:\n  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_head)\n")
+    out.push("  %tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_len)\n")
+    out.push("  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_cap)\n")
+    out.push("  %heap = load ptr, ptr %tls_head, align $pal\n  %dlen = load i64, ptr %tls_len, align 8\n  %dcap = load i64, ptr %tls_cap, align 8\n")
+    out.push("  %use_inline = icmp eq i64 %dcap, 0\n  br i1 %use_inline, label %grow_inl, label %chk_heap\n")
+    out.push("grow_inl:\n  %tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_inline)\n")
+    out.push("  %g_inl = call fastcc ptr @__blood_dead_grow(i64 %dlen, i64 0, ptr %tls_inline) cold\n  br label %store\n")
+    out.push("chk_heap:\n  %full = icmp uge i64 %dlen, %dcap\n  br i1 %full, label %grow_heap, label %store\n")
+    out.push("grow_heap:\n  %g_heap = call fastcc ptr @__blood_dead_grow(i64 %dlen, i64 %dcap, ptr %heap) cold\n  br label %store\n")
+    out.push("store:\n  %base = phi ptr [ %g_inl, %grow_inl ], [ %heap, %chk_heap ], [ %g_heap, %grow_heap ]\n")
+    out.push("  %slot = getelementptr inbounds { ptr, i64, i64, ptr }, ptr %base, i64 %dlen\n")
+    out.push(dead_slot_store_ir("%slot", pal, DeadRecVal { ptr_ir: "%recp", len_ir: "%recl", cap_ir: "%recc" }))
+    out.push("  %len1 = add nuw nsw i64 %dlen, 1\n  store i64 %len1, ptr %tls_len, align 8\n  ret void\n}\n")
+    out.push("define private fastcc void @__blood_dead_free_heap(ptr nonnull %f_heap) cold noinline #0 {\n")
+    out.push("entry:\n  call void @free(ptr %f_heap)\n")
+    out.push("  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_head)\n")
+    out.push("  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_cap)\n")
+    out.push("  store ptr null, ptr %tls_head, align $pal\n  store i64 0, ptr %tls_cap, align 8\n  ret void\n}\n")
+    // Iterative drain loop: disposes the root record directly without pushing and re-popping it,
+    // keeps the TLS slot addresses in registers across iterations, and selects inline vs heap from
+    // dead_head alone (head == null iff cap == 0), updating dead_len before each indirect disposer
+    // call so re-entrant pushes and @export trap unwinds always observe the exact queue depth.
+    out.push("define private fastcc void @__blood_dead_drain(ptr %recp, i64 %recl, i64 %recc, ptr %dispose) noinline #0 {\n")
+    out.push("entry:\n  %dead = alloca { ptr, i64, i64 }, align 8\n")
+    out.push("  %tls_draining = call ptr @llvm.threadlocal.address.p0(ptr @__blood_draining)\n")
+    out.push("  %tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_len)\n")
+    out.push("  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_head)\n")
+    out.push("  %tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_inline)\n")
+    out.push("  store i1 true, ptr %tls_draining, align 1\n")
+    out.push("${zero_dead}  store ptr %recp, ptr %dead, align 8\n")
+    out.push("  %d1 = getelementptr inbounds { ptr, i64, i64 }, ptr %dead, i64 0, i32 1\n  store i64 %recl, ptr %d1, align 8\n")
+    out.push("  %d2 = getelementptr inbounds { ptr, i64, i64 }, ptr %dead, i64 0, i32 2\n  store i64 %recc, ptr %d2, align 8\n")
+    out.push("  call void %dispose(ptr nonnull %dead)\n  br label %pop\npop:\n")
+    out.push("  %cur_len = load i64, ptr %tls_len, align 8\n  %empty = icmp eq i64 %cur_len, 0\n")
+    out.push("  br i1 %empty, label %finish, label %run\nrun:\n  %top = sub nuw nsw i64 %cur_len, 1\n")
+    out.push("  store i64 %top, ptr %tls_len, align 8\n  %r_heap = load ptr, ptr %tls_head, align $pal\n")
+    out.push("  %r_inl = icmp eq ptr %r_heap, null\n  %r_base = select i1 %r_inl, ptr %tls_inline, ptr %r_heap\n")
+    out.push("  %r_slot = getelementptr inbounds { ptr, i64, i64, ptr }, ptr %r_base, i64 %top\n")
+    out.push("  %recv = load { ptr, i64, i64 }, ptr %r_slot, align 8\n${zero_dead}  store { ptr, i64, i64 } %recv, ptr %dead, align 8\n")
+    out.push("  %fnp = getelementptr inbounds { ptr, i64, i64, ptr }, ptr %r_slot, i64 0, i32 3\n  %fn = load ptr, ptr %fnp, align 8\n")
+    out.push("  call void %fn(ptr nonnull %dead)\n  br label %pop\nfinish:\n")
+    out.push("  %f_heap = load ptr, ptr %tls_head, align $pal\n  %has_heap = icmp ne ptr %f_heap, null\n")
+    out.push("  br i1 %has_heap, label %free_stack, label %clear\nfree_stack:\n")
+    out.push("  call fastcc void @__blood_dead_free_heap(ptr nonnull %f_heap) cold\n  br label %clear\nclear:\n")
+    out.push("  store i1 false, ptr %tls_draining, align 1\n  ret void\n}\n")
+    out.push("define ${link}void @__blood_schedule_drop(ptr nonnull %hdr, ptr nonnull %dispose) noinline #0 {\n")
+    out.push("entry:\n  %rec = load { ptr, i64, i64 }, ptr %hdr, align 8\n  %recp = extractvalue { ptr, i64, i64 } %rec, 0\n  %recl = extractvalue { ptr, i64, i64 } %rec, 1\n  %recc = extractvalue { ptr, i64, i64 } %rec, 2\n")
+    out.push(dead_schedule_fast_ir(pal, DeadRecVal { ptr_ir: "%recp", len_ir: "%recl", cap_ir: "%recc" }))
+    out.push("}\n")
+    // On Windows every cell allocates through `_aligned_malloc(max(size, 1), max(align, 16))` and
+    // frees through `@__blood_cell_free` -> `_aligned_free`, keeping provenance uniform across all
+    // alignments (never mixing `malloc`/`free` with `_aligned_malloc`/`_aligned_free`). On Unix,
+    // cells <= 16 use `malloc` and wider ones use `posix_memalign`; `free` takes both.
+    if windows {
+        ensure_rt_decl(mut out, "@_aligned_malloc", "declare noalias ptr @_aligned_malloc(i64, i64) nounwind")
+        ensure_rt_decl(mut out, "@_aligned_free", "declare void @_aligned_free(ptr) nounwind")
+        out.push("define ${link}noalias nonnull ptr @__blood_cell_alloc(i64 %size, i64 %align, ptr %site) #0 {\nentry:\n  %site_z = icmp eq ptr %site, null\n  %eff_site = select i1 %site_z, ptr @.rt_site, ptr %site\n  %tls_allocs = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)\n  %tls_deadline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)\n  %count = load i64, ptr %tls_allocs, align 8\n  %limit = load i64, ptr %tls_deadline, align 8\n  %over = icmp uge i64 %count, %limit\n  br i1 %over, label %budget, label %alloc\nbudget:\n  call void @__blood_trap_heap_budget_exceeded(ptr %eff_site)\n  unreachable\nalloc:\n  %sz_z = icmp eq i64 %size, 0\n  %sz = select i1 %sz_z, i64 1, i64 %size\n  %al_gt = icmp ugt i64 %align, 16\n  %al = select i1 %al_gt, i64 %align, i64 16\n  %p = call ptr @_aligned_malloc(i64 %sz, i64 %al)\n  %null = icmp eq ptr %p, null\n  br i1 %null, label %fail, label %ok\nfail:\n  call void @__blood_trap_arena_out_of_memory(ptr %eff_site)\n  unreachable\n")
+        push_cell_alloc_ok(mut out)
+        out.push("define ${link}void @__blood_cell_free(ptr %p) #0 {\nentry:\n  call void @_aligned_free(ptr %p)\n  ret void\n}\n")
+    } else {
+        let plain_alloc: str = if pal == 4 {
+            "  %pm_hi = icmp ugt i64 %sz, 2147483647\n  %pm32 = trunc i64 %sz to i32\n  %pm_sz = select i1 %pm_hi, i32 -1, i32 %pm32\n  %pm = call ptr @malloc(i32 %pm_sz)\n"
+        } else {
+            "  %pm = call ptr @malloc(i64 %sz)\n"
+        }
+        out.push("define ${link}noalias nonnull ptr @__blood_cell_alloc(i64 %size, i64 %align, ptr %site) #0 {\nentry:\n  %site_z = icmp eq ptr %site, null\n  %eff_site = select i1 %site_z, ptr @.rt_site, ptr %site\n  %wslot = alloca ptr, align $pal\n  %tls_allocs = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)\n  %tls_deadline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)\n  %count = load i64, ptr %tls_allocs, align 8\n  %limit = load i64, ptr %tls_deadline, align 8\n  %over = icmp uge i64 %count, %limit\n  br i1 %over, label %budget, label %alloc\nbudget:\n  call void @__blood_trap_heap_budget_exceeded(ptr %eff_site)\n  unreachable\nalloc:\n  %sz_z = icmp eq i64 %size, 0\n  %sz = select i1 %sz_z, i64 1, i64 %size\n  %wide = icmp ugt i64 %align, 16\n  br i1 %wide, label %aligned, label %plain\nplain:\n${plain_alloc}  br label %got\naligned:\n${cell_alloc_aligned(pal)}  br label %got\ngot:\n  %p = phi ptr [ %pm, %plain ], [ %pa, %aligned ]\n  %null = icmp eq ptr %p, null\n  br i1 %null, label %fail, label %ok\nfail:\n  call void @__blood_trap_arena_out_of_memory(ptr %eff_site)\n  unreachable\n")
+        push_cell_alloc_ok(mut out)
+        out.push("define ${link}void @__blood_cell_free(ptr %p) #0 {\nentry:\n  call void @free(ptr %p)\n  ret void\n}\n")
+    }
+    // Stackless deep-copy clone side stack: the root clone runs directly and every recursive
+    // field clone queued while @__blood_cloning is true drains iteratively on TLS. Shallow
+    // clones (<= CELL_DROP_INLINE_CAP entries) stay inline; deeper clones spill and free on finish.
+    let clone_shift: u64 = clone_stack_entry_shift(pal)
+    let clone_max_cap: u64 = clone_stack_max_cap(pal)
+    out.push("; Per-thread growable side stack of { slot, clone_fn } for stackless deep-copy cloning.\n")
+    push_clone_stack_globals(mut out, tls, pal, false)
+    out.push("define private fastcc ptr @__blood_clone_grow(i64 %clen, i64 %ccap, ptr %cur) cold noinline #0 {\nentry:\n  %use_inline = icmp eq i64 %ccap, 0\n  %doubled = shl i64 %ccap, 1\n  %new_cap = select i1 %use_inline, i64 ${CELL_DROP_SPILL_CAP}, i64 %doubled\n  %ov = icmp ule i64 %new_cap, %ccap\n  %too_big = icmp ugt i64 %new_cap, ${clone_max_cap}\n  %bad = or i1 %ov, %too_big\n  br i1 %bad, label %oom, label %alloc\n")
+    if pal == 4 {
+        out.push("alloc:\n  %bytes = shl nuw i64 %new_cap, ${clone_shift}\n  %b_hi = icmp ugt i64 %bytes, 2147483647\n  %b32 = trunc i64 %bytes to i32\n  %b_arg = select i1 %b_hi, i32 -1, i32 %b32\n  %fresh = call ptr @malloc(i32 %b_arg)\n")
+    } else {
+        out.push("alloc:\n  %bytes = shl nuw i64 %new_cap, ${clone_shift}\n  %fresh = call ptr @malloc(i64 %bytes)\n")
+    }
+    out.push("  %null = icmp eq ptr %fresh, null\n  br i1 %null, label %oom, label %copy_hdr\noom:\n  call void @__blood_trap_arena_out_of_memory(ptr @.rt_site) #1\n  unreachable\ncopy_hdr:\n  br label %copy_loop\ncopy_loop:\n  %ci = phi i64 [ 0, %copy_hdr ], [ %ci1, %copy_body ]\n  %more = icmp ult i64 %ci, %clen\n  br i1 %more, label %copy_body, label %copy_done\ncopy_body:\n  %sp = getelementptr inbounds { ptr, ptr }, ptr %cur, i64 %ci\n  %dp = getelementptr inbounds { ptr, ptr }, ptr %fresh, i64 %ci\n  %cv = load { ptr, ptr }, ptr %sp, align ${pal}\n  store { ptr, ptr } %cv, ptr %dp, align ${pal}\n  %ci1 = add nuw i64 %ci, 1\n  br label %copy_loop\ncopy_done:\n  br i1 %use_inline, label %grow_store, label %free_old\nfree_old:\n  call void @free(ptr %cur)\n  br label %grow_store\ngrow_store:\n  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_head)\n  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_cap)\n  store ptr %fresh, ptr %tls_head, align ${pal}\n  store i64 %new_cap, ptr %tls_cap, align 8\n  ret ptr %fresh\n}\n")
+    out.push("define private fastcc void @__blood_clone_push_slow(ptr %slot, ptr %clone_fn) cold noinline #0 {\nentry:\n  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_head)\n  %tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_len)\n  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_cap)\n  %heap = load ptr, ptr %tls_head, align ${pal}\n  %clen = load i64, ptr %tls_len, align 8\n  %ccap = load i64, ptr %tls_cap, align 8\n  %use_inline = icmp eq i64 %ccap, 0\n  br i1 %use_inline, label %grow_inl, label %chk_heap\ngrow_inl:\n  %tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_inline)\n  %g_inl = call fastcc ptr @__blood_clone_grow(i64 %clen, i64 0, ptr %tls_inline) cold\n  br label %store\nchk_heap:\n  %full = icmp uge i64 %clen, %ccap\n  br i1 %full, label %grow_heap, label %store\ngrow_heap:\n  %g_heap = call fastcc ptr @__blood_clone_grow(i64 %clen, i64 %ccap, ptr %heap) cold\n  br label %store\nstore:\n  %base = phi ptr [ %g_inl, %grow_inl ], [ %heap, %chk_heap ], [ %g_heap, %grow_heap ]\n  %ent = getelementptr inbounds { ptr, ptr }, ptr %base, i64 %clen\n  store ptr %slot, ptr %ent, align ${pal}\n  %fnp = getelementptr inbounds { ptr, ptr }, ptr %ent, i64 0, i32 1\n  store ptr %clone_fn, ptr %fnp, align ${pal}\n  %len1 = add nuw nsw i64 %clen, 1\n  store i64 %len1, ptr %tls_len, align 8\n  ret void\n}\n")
+    out.push("define private fastcc void @__blood_clone_free_heap(ptr nonnull %f_heap) cold noinline #0 {\nentry:\n  call void @free(ptr %f_heap)\n  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_head)\n  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_cap)\n  store ptr null, ptr %tls_head, align ${pal}\n  store i64 0, ptr %tls_cap, align 8\n  ret void\n}\n")
+    out.push("define private fastcc void @__blood_clone_drain(ptr nonnull %slot, ptr nonnull %clone_fn) noinline #0 {\nentry:\n  %tls_cloning = call ptr @llvm.threadlocal.address.p0(ptr @__blood_cloning)\n  %tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_len)\n  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_head)\n  %tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_inline)\n  store i1 true, ptr %tls_cloning, align 1\n  call void %clone_fn(ptr nonnull %slot)\n  br label %pop\npop:\n  %cur_len = load i64, ptr %tls_len, align 8\n  %empty = icmp eq i64 %cur_len, 0\n  br i1 %empty, label %finish, label %run\nrun:\n  %top = sub nuw nsw i64 %cur_len, 1\n  store i64 %top, ptr %tls_len, align 8\n  %r_heap = load ptr, ptr %tls_head, align ${pal}\n  %r_inl = icmp eq ptr %r_heap, null\n  %r_base = select i1 %r_inl, ptr %tls_inline, ptr %r_heap\n  %r_slot = getelementptr inbounds { ptr, ptr }, ptr %r_base, i64 %top\n  %pslot = load ptr, ptr %r_slot, align ${pal}\n  %fnp = getelementptr inbounds { ptr, ptr }, ptr %r_slot, i64 0, i32 1\n  %fn = load ptr, ptr %fnp, align ${pal}\n  call void %fn(ptr nonnull %pslot)\n  br label %pop\nfinish:\n  %f_heap = load ptr, ptr %tls_head, align ${pal}\n  %has_heap = icmp ne ptr %f_heap, null\n  br i1 %has_heap, label %free_stack, label %clear\nfree_stack:\n  call fastcc void @__blood_clone_free_heap(ptr nonnull %f_heap) cold\n  br label %clear\nclear:\n  store i1 false, ptr %tls_cloning, align 1\n  ret void\n}\n")
+    out.push("define ${link}void @__blood_schedule_clone(ptr nonnull %slot, ptr nonnull %clone_fn) noinline #0 {\nentry:\n  %tls_cloning = call ptr @llvm.threadlocal.address.p0(ptr @__blood_cloning)\n  %busy = load i1, ptr %tls_cloning, align 1\n  br i1 %busy, label %enqueue, label %start_drain\nenqueue:\n  %tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_len)\n  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_cap)\n  %clen = load i64, ptr %tls_len, align 8\n  %ccap = load i64, ptr %tls_cap, align 8\n  %hi = lshr i64 %clen, ${CELL_DROP_INLINE_SHIFT}\n  %slow_bits = or i64 %hi, %ccap\n  %is_slow = icmp ne i64 %slow_bits, 0\n  br i1 %is_slow, label %push_slow, label %push_inl\npush_inl:\n  %tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_inline)\n  %ent = getelementptr inbounds { ptr, ptr }, ptr %tls_inline, i64 %clen\n  store ptr %slot, ptr %ent, align ${pal}\n  %fnp = getelementptr inbounds { ptr, ptr }, ptr %ent, i64 0, i32 1\n  store ptr %clone_fn, ptr %fnp, align ${pal}\n  %len1 = add nuw nsw i64 %clen, 1\n  store i64 %len1, ptr %tls_len, align 8\n  ret void\npush_slow:\n  tail call fastcc void @__blood_clone_push_slow(ptr %slot, ptr %clone_fn) cold\n  ret void\nstart_drain:\n  tail call fastcc void @__blood_clone_drain(ptr nonnull %slot, ptr nonnull %clone_fn)\n  ret void\n}\n")
+    let cell_dec = cell_drop_nonnull_ir(CellNonnullSpec { pfx: "", handle: "%h", on_owned: "free", on_skip: "done" })
+    let cell_fast = dead_schedule_fast_ir(pal, DeadRecVal { ptr_ir: "%h", len_ir: "0", cap_ir: "0" })
+    out.push("define ${link}void @__blood_cell_drop(ptr %slot, ptr %dispose) alwaysinline #0 {\nentry:\n  %h = load ptr, ptr %slot, align $pal\n${cell_dec}free:\n${cell_fast}done:\n  ret void\n}\n")
+}
+
+pub fn write_arena_drop_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTarget, pal: u64) {
+    push_rt_global_def(mut out, mode, target, link, "@__blood_arena_drops", "null")
+    out.push("\ndefine ${link}void @__blood_arena_link_drop(ptr %node, i64 %wm, ptr %data, i64 %len, ptr %drop_fn) #0 {\nentry:\n%tls_drops = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n%head = load ptr, ptr %tls_drops, align $pal\nstore ptr %head, ptr %node, align $pal\n%f1 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 1\nstore i64 %wm, ptr %f1, align 8\n%f2 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 2\nstore ptr %data, ptr %f2, align $pal\n%f3 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 3\nstore i64 %len, ptr %f3, align 8\n%f4 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 4\nstore ptr %drop_fn, ptr %f4, align $pal\nstore ptr %node, ptr %tls_drops, align $pal\nret void\n}\n\ndefine ${link}void @__blood_arena_restore(i64 %wm) noinline #0 {\nentry:\n%tls_drops = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n%tls_wm = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\nbr label %loop\nloop:\n%cur = load ptr, ptr %tls_drops, align $pal\n%empty = icmp eq ptr %cur, null\nbr i1 %empty, label %done, label %chk\nchk:\n%wmp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 1\n%nwm = load i64, ptr %wmp, align 8\n%pop = icmp uge i64 %nwm, %wm\nbr i1 %pop, label %run, label %done\nrun:\n%prev = load ptr, ptr %cur, align $pal\nstore ptr %prev, ptr %tls_drops, align $pal\n%dp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 2\n%data = load ptr, ptr %dp, align $pal\n%lp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 3\n%len = load i64, ptr %lp, align 8\n%fp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 4\n%fn = load ptr, ptr %fp, align $pal\ncall void %fn(ptr %data, i64 %len)\nbr label %loop\ndone:\nstore i64 %wm, ptr %tls_wm, align 8\nret void\n}\n\n")
+}
+
+pub fn write_slice_drop_fn_tag(mut out: GlueOut, mut memo: EmitMemo, tag: str, elty: str) {
+    glue_fn(mut out, mut memo, IrGlueHead { sym: "__blood_drop_slice_${tag}", params: [IrParam { ty: "ptr", name: "%base" }, IrParam { ty: "i64", name: "%len" }], looped: true }, ["@__blood_drop_${tag}"], "entry:\nbr label %loop\nloop:\n%i = phi i64 [ 0, %entry ], [ %n, %body ]\n%c = icmp ult i64 %i, %len\nbr i1 %c, label %body, label %done\nbody:\n%ep = getelementptr inbounds ${elty}, ptr %base, i64 %i\ncall void @__blood_drop_${tag}(ptr nonnull %ep)\n%n = add nuw i64 %i, 1\nbr label %loop\ndone:\nret void\n}\n\n")
+}

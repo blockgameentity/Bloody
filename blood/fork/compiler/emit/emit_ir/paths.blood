@@ -1,0 +1,410 @@
+/// Path normalization, UNC/absolute/relative/physical resolution, byte-class guards,
+/// and `Disk` I/O primitives for `blood build --emit-ir`.
+namespace blood.emit;
+
+priv fn emit_ir_pad4(n: u64) -> str {
+    let ds = "$n"
+    let z: str = match ds.len { 1 => "000", 2 => "00", 3 => "0", _ => "" }
+    "$z$ds"
+}
+
+priv fn emit_ir_is_sep(b: u8) -> bool { b == '/' || b == '\\' }
+
+priv fn emit_ir_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn emit_ir_is_ctrl(b: u8) -> bool { b < 32u8 || b == 127u8 }
+
+priv fn emit_ir_is_dot_relative(inc: str) -> bool {
+    inc.starts_with("./") || inc.starts_with(".\\") || inc.starts_with("../") || inc.starts_with("..\\")
+}
+
+priv fn emit_ir_parent(path: str) -> str {
+    let i: u64 = path.len
+    while i > 0u64 {
+        i = i - 1u64
+        if emit_ir_is_sep(path.byte(i)) {
+            return if i == 0u64 { path[0u64..1u64].clone() } else { path[0u64..i].clone() }
+        }
+    }
+    ""
+}
+
+priv fn emit_ir_basename(path: str) -> str {
+    let i: u64 = path.len
+    while i > 0u64 {
+        i = i - 1u64
+        if emit_ir_is_sep(path.byte(i)) {
+            return path[(i + 1u64)..path.len].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn emit_ir_join(dir: str, rel: str) -> str {
+    if dir == "" { return rel.clone() }
+    if std.path.win_is_verbatim_path(dir) {
+        let win_rel = std.text.replace(rel, "/", "\\")
+        if dir.ends_with("\\") { return "$dir$win_rel" }
+        return "$dir\\$win_rel"
+    }
+    if emit_ir_is_sep(dir.byte(dir.len - 1u64)) { "$dir$rel" } else { "$dir/$rel" }
+}
+
+priv fn emit_ir_write_bytes(mut disk: blood.drive_core.Disk, path: str, bytes: Vec<u8>) needs { std.os.Libc } fails { EmitFault } {
+    if disk.is_system() {
+        let parent = emit_ir_parent(path)
+        if parent != "" && !emit_ir_is_fs_root(parent) {
+            try { std.os.mkdir_all(parent)? } catch { std.os.Errno { code } => fail EmitFault.Io { op: .Mkdir, code, path: parent.clone() } }
+        }
+    }
+    try { blood.drive_core.disk_replace(mut disk, path, bytes)? } catch {
+        blood.drive_core.IoFailed { path: p, code } => fail EmitFault.StoreIo { path: p, code }
+    }
+}
+
+priv fn emit_ir_write(mut disk: blood.drive_core.Disk, path: str, text: str) needs { std.os.Libc } fails { EmitFault } {
+    emit_ir_write_bytes(mut disk, path, std.bytes.of_str(text))?
+}
+
+/// Probe whether `path` exists and can be opened for reading without blocking on a FIFO
+/// (direct or via symlink), preserving `ENOENT`/`ENOTDIR` as `false` and surfacing other
+/// errors (such as `EACCES` and `ELOOP`) as `EmitFault.StoreIo`.
+priv fn emit_ir_disk_has(mut disk: blood.drive_core.Disk, path: str) -> bool fails { EmitFault } {
+    if disk.is_system() {
+        return try {
+            provide { std.sys.SystemFs } {
+                let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+                std.sys.Fs.close(move fd) ?? ()
+            }
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.NotFound {
+                    false
+                } else {
+                    let err = blood.drive_core.fs_io(path, kind)
+                    if err.code == std.os.ENOENT || err.code == std.os.ENOTDIR { false }
+                    else { fail EmitFault.StoreIo { path: err.path, code: err.code } }
+                }
+            }
+        }
+    }
+    try { let _ = blood.drive_core.disk_size(mut disk, path)?; true } catch {
+        NotFound { .. } => false
+        blood.drive_core.IoFailed { path: p, code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR { return false }
+            fail EmitFault.StoreIo { path: p, code }
+        }
+    }
+}
+
+priv fn emit_ir_probe_cached(mut disk: blood.drive_core.Disk, path: str, mut cache: Map<str, bool>) -> bool fails { EmitFault } {
+    if cache.lookup(path) is .Some(hit) { return hit }
+    let hit = emit_ir_disk_has(mut disk, path)?
+    cache.insert(path.clone(), hit)
+    hit
+}
+
+priv fn emit_ir_read_bytes(mut disk: blood.drive_core.Disk, path: str) -> Vec<u8> fails { EmitFault } {
+    try { np_disk_read_regular(mut disk, path)? } catch {
+        NotFound {} => fail EmitFault.StoreIo { path: path.clone(), code: std.os.ENOENT }
+        blood.drive_core.IoFailed { path: p, code } => fail EmitFault.StoreIo { path: p, code }
+    }
+}
+
+priv fn emit_ir_has_ctrl(s: str) -> bool {
+    for i in 0u64..s.len {
+        if emit_ir_is_ctrl(s.byte(i)) { return true }
+    }
+    false
+}
+
+priv fn emit_ir_has_ws_or_ctrl(s: str) -> bool {
+    if s.len == 0u64 { return true }
+    for i in 0u64..s.len {
+        let b = s.byte(i)
+        if emit_ir_is_ctrl(b) || b == 32u8 { return true }
+        if b == 0xC2u8 && i + 1u64 < s.len {
+            let b1 = s.byte(i + 1u64)
+            if b1 == 0xA0u8 || b1 == 0x85u8 { return true }
+        }
+        if b == 0xE1u8 && i + 2u64 < s.len && s.byte(i + 1u64) == 0x9Au8 && s.byte(i + 2u64) == 0x80u8 { return true }
+        if b == 0xE2u8 && i + 2u64 < s.len {
+            let b1 = s.byte(i + 1u64)
+            let b2 = s.byte(i + 2u64)
+            if b1 == 0x80u8 && ((b2 >= 0x80u8 && b2 <= 0x8Au8) || b2 == 0xA8u8 || b2 == 0xA9u8 || b2 == 0xAFu8) { return true }
+            if b1 == 0x81u8 && b2 == 0x9Fu8 { return true }
+        }
+        if b == 0xE3u8 && i + 2u64 < s.len && s.byte(i + 1u64) == 0x80u8 && s.byte(i + 2u64) == 0x80u8 { return true }
+    }
+    false
+}
+
+priv enum RelResolve {
+    Ok { path: str }
+    Escapes
+    Unsafe { why: str }
+}
+
+priv enum PhysResolve {
+    Ok { path: str }
+    NotFound
+    Err { reason: str }
+}
+
+priv fn emit_ir_is_ascii_unc_at(path: str, pos: u64) -> bool {
+    if pos + 3u64 > path.len { return false }
+    let b0 = path.byte(pos)
+    let b1 = path.byte(pos + 1u64)
+    let b2 = path.byte(pos + 2u64)
+    (b0 == 'U' || b0 == 'u') && (b1 == 'N' || b1 == 'n') && (b2 == 'C' || b2 == 'c')
+}
+
+priv fn emit_ir_scan_unc_pair(path: str, start: u64) -> u64 {
+    let i = start
+    while i < path.len && !emit_ir_is_sep(path.byte(i)) { i = i + 1u64 }
+    if i == start { return path.len }
+    if i >= path.len { return i }
+    let srv_end = i
+    let share_start = i + 1u64
+    let j = share_start
+    while j < path.len && !emit_ir_is_sep(path.byte(j)) { j = j + 1u64 }
+    if j == share_start {
+        if share_start >= path.len { srv_end } else { path.len }
+    } else {
+        j
+    }
+}
+
+/// Byte length of a leading UNC, verbatim, or device root prefix (`\\server\share`,
+/// `//server/share`, `\\?\C:`, `\\?\UNC\server\share`, `\\.\device`, or their slash-normalized
+/// or incomplete forms), or 0 when `path` is not rooted by such a prefix. Checked before any
+/// separator conversion so `\\server\share` is never collapsed into POSIX `/server/share`, while
+/// `///...` stays POSIX.
+priv fn emit_ir_unc_root_len(path: str) -> u64 {
+    let is_bs = blood.drive_core.path_is_unc(path)
+    let is_fs = !is_bs && path.len >= 3u64 && path.byte(0u64) == '/' && path.byte(1u64) == '/' && path.byte(2u64) != '/'
+    if !is_bs && !is_fs { return 0u64 }
+    if path.len >= 3u64 && (path.byte(2u64) == '?' || path.byte(2u64) == '.') {
+        if path.len == 3u64 { return 3u64 }
+        if emit_ir_is_sep(path.byte(3u64)) {
+            if path.len == 4u64 { return 4u64 }
+            if emit_ir_is_ascii_unc_at(path, 4u64) && (path.len == 7u64 || emit_ir_is_sep(path.byte(7u64))) {
+                if path.len <= 8u64 { return 7u64 }
+                return emit_ir_scan_unc_pair(path, 8u64)
+            }
+            let d: u64 = 4u64
+            while d < path.len && !emit_ir_is_sep(path.byte(d)) { d = d + 1u64 }
+            return if d == 4u64 { path.len } else { d }
+        }
+    }
+    emit_ir_scan_unc_pair(path, 2u64)
+}
+
+priv fn emit_ir_is_unc_root(path: str) -> bool {
+    let n = emit_ir_unc_root_len(path)
+    if n == 0u64 { return false }
+    for i in n..path.len {
+        if !emit_ir_is_sep(path.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn emit_ir_trim_trailing_seps(path: str) -> str {
+    let end = path.len
+    while end > 0u64 && emit_ir_is_sep(path.byte(end - 1u64)) {
+        if emit_ir_is_fs_root(path[0u64..(end - 1u64)]) { break }
+        end = end - 1u64
+    }
+    if end == path.len { path.clone() } else { path[0u64..end].clone() }
+}
+
+priv fn emit_ir_is_abs(path: str) -> bool {
+    if path.len == 0u64 { return false }
+    if emit_ir_is_sep(path.byte(0u64)) { return true }
+    path.len >= 2u64 && path.byte(1u64) == ':'
+}
+
+priv fn emit_ir_is_fs_root(dir: str) -> bool {
+    if dir == "" || dir == "/" || dir == "\\" { return true }
+    if dir.len == 2u64 && dir.byte(1u64) == ':' { return true }
+    if dir.len == 3u64 && dir.byte(1u64) == ':' && emit_ir_is_sep(dir.byte(2u64)) { return true }
+    emit_ir_is_unc_root(dir)
+}
+
+priv fn emit_ir_push_base_segs(base_dir: str, mut segs: Vec<str>) {
+    let seg_start: u64 = 0u64
+    for i in 0u64..(base_dir.len + 1u64) {
+        let at_end = i == base_dir.len
+        let is_sep = !at_end && emit_ir_is_sep(base_dir.byte(i))
+        if at_end || is_sep {
+            let slen = i - seg_start
+            if slen > 0u64 && !(slen == 1u64 && base_dir.byte(seg_start) == '.') {
+                segs.push("${base_dir[seg_start..i]}")
+            }
+            seg_start = i + 1u64
+        }
+    }
+}
+
+/// Resolve `rel` lexically against `base_dir` (both inside a package or include root):
+/// allows `.` and parent-relative `..` that stay within the root, and rejects absolute paths,
+/// drive colons, NUL bytes, empty segments, or any `..` escaping above the root.
+priv fn emit_ir_resolve_rel(base_dir: str, rel: str) -> RelResolve {
+    if rel.len == 0u64 { return RelResolve.Unsafe { why: "empty path" } }
+    if emit_ir_is_sep(rel.byte(0u64)) { return RelResolve.Unsafe { why: "absolute path" } }
+    for i in 0u64..rel.len {
+        let b = rel.byte(i)
+        if b == 0u8 || b == ':' { return RelResolve.Unsafe { why: "drive colon or NUL byte" } }
+    }
+    let segs: Vec<str> = []
+    emit_ir_push_base_segs(base_dir, mut segs)
+    let seg_start: u64 = 0u64
+    for i in 0u64..(rel.len + 1u64) {
+        let at_end = i == rel.len
+        let is_sep = !at_end && emit_ir_is_sep(rel.byte(i))
+        if at_end || is_sep {
+            let slen = i - seg_start
+            if slen == 0u64 { return RelResolve.Unsafe { why: "empty path segment" } }
+            if slen == 1u64 && rel.byte(seg_start) == '.' {
+                ()
+            } else if slen == 2u64 && rel.byte(seg_start) == '.' && rel.byte(seg_start + 1u64) == '.' {
+                try { let _ = segs.pop()? } catch { NotFound {} => return RelResolve.Escapes }
+            } else {
+                segs.push("${rel[seg_start..i]}")
+            }
+            seg_start = i + 1u64
+        }
+    }
+    if segs.len() == 0u64 { return RelResolve.Unsafe { why: "resolves to directory root" } }
+    RelResolve.Ok { path: std.text.join(segs, "/") }
+}
+
+priv fn emit_ir_resolve_pkg_rel(root: str, raw_rel: str, src_path: str) -> (str, str) fails { EmitFault } {
+    match emit_ir_resolve_rel("", raw_rel) {
+        RelResolve.Ok { path: rel } => (root.clone(), rel)
+        RelResolve.Escapes => fail EmitFault.BodyGap { item: "$src_path", reason: "native source \"$src_path\" escapes package root" }
+        RelResolve.Unsafe { why } => fail EmitFault.BodyGap { item: "$src_path", reason: "unsafe native source \"$src_path\": $why" }
+    }
+}
+
+/// Locate the owning package root (nearest ancestor containing `package.blood`) and normalized
+/// package-relative path for `src_path`. When no `package.blood` exists on disk, a safe relative
+/// `src_path` roots at `""` (preserving its full relative path) and an unmanifested absolute path
+/// roots at its own parent directory.
+priv fn emit_ir_pkg_root_and_rel(mut disk: blood.drive_core.Disk, src_path: str) -> (str, str) fails { EmitFault } {
+    let cur = emit_ir_parent(src_path)
+    loop {
+        if cur == "" {
+            if !emit_ir_is_abs(src_path) && emit_ir_disk_has(mut disk, "package.blood")? {
+                return emit_ir_resolve_pkg_rel("", src_path, src_path)?
+            }
+            break
+        }
+        if emit_ir_disk_has(mut disk, emit_ir_join(cur, "package.blood"))? {
+            let rel_start = if cur.len < src_path.len && emit_ir_is_sep(src_path.byte(cur.len)) { cur.len + 1u64 } else { cur.len }
+            let raw_rel = if rel_start <= src_path.len { "${src_path[rel_start..src_path.len]}" } else { "" }
+            return emit_ir_resolve_pkg_rel(cur, raw_rel, src_path)?
+        }
+        if emit_ir_is_fs_root(cur) { break }
+        let next = emit_ir_parent(cur)
+        if next == cur { break }
+        cur = next
+    }
+    if !emit_ir_is_abs(src_path) {
+        emit_ir_resolve_pkg_rel("", src_path, src_path)?
+    } else {
+        (emit_ir_parent(src_path), emit_ir_basename(src_path))
+    }
+}
+
+priv fn emit_ir_clean_path(path: str, lower_win: bool) -> str {
+    let unc_n = emit_ir_unc_root_len(path)
+    let is_abs = false
+    let root = ""
+    let rest = ""
+    if unc_n > 0u64 {
+        is_abs = true
+        let raw_root = blood.drive_core.path_to_slashes(path[0u64..unc_n].clone())
+        root = if lower_win { std.text.lower(raw_root) } else { raw_root }
+        let after = unc_n
+        while after < path.len && emit_ir_is_sep(path.byte(after)) { after = after + 1u64 }
+        rest = path[after..path.len].clone()
+    } else {
+        let pr = blood.drive_core.path_split_root(path)
+        is_abs = pr.is_abs
+        rest = pr.rest
+        if is_abs && pr.root.len == 3u64 && pr.root.byte(1u64) == ':' {
+            let drive = pr.root[0u64..1u64]
+            root = if lower_win { "${std.text.lower(drive)}:/" } else { "$drive:/" }
+        } else if is_abs {
+            root = "/"
+        }
+    }
+    let parts: Vec<str> = []
+    for seg in blood.drive_core.path_split_seps(rest) {
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if parts.len() > 0u64 && parts[parts.len() - 1u64] != ".." {
+                parts.truncate(parts.len() - 1u64)
+                continue
+            }
+            if is_abs { continue }
+        }
+        parts.push(seg.clone())
+    }
+    if parts.len() == 0u64 {
+        return if is_abs { root } else { "." }
+    }
+    let tail = std.text.join(parts, "/")
+    if root == "" { tail } else if root.ends_with("/") { "$root$tail" } else { "$root/$tail" }
+}
+
+/// Clean `(root, dir)` with Windows-lowercased roots, returning `.None` when `root` cleans to a
+/// filesystem root or `dir` neither equals `root` nor sits below it on a `'/'` byte boundary.
+/// Kept separate from `np_has_path_prefix` because `emit_ir_clean_path` can emit `"///"` (for
+/// `"\\\\/"`), which ends with `'/'` while failing `emit_ir_is_fs_root`.
+priv fn emit_ir_clean_contained(root: str, dir: str) -> Option<(str, str)> {
+    let nr = emit_ir_clean_path(root, true)
+    if emit_ir_is_fs_root(nr) { return .None }
+    let nd = emit_ir_clean_path(dir, true)
+    if nd == nr || (nd.len > nr.len && nd.starts_with(nr) && nd.byte(nr.len) == '/') {
+        return .Some((nr, nd))
+    }
+    .None
+}
+
+priv fn emit_ir_is_under_root(dir: str, root: str) -> bool {
+    if !blood.drive_core.path_is_abs(root) || !blood.drive_core.path_is_abs(dir) { return false }
+    emit_ir_clean_contained(root, dir) is .Some(_)
+}
+
+priv fn emit_ir_resolve_phys(path: str) -> PhysResolve needs { std.os.Libc } {
+    if path == "" { return PhysResolve.NotFound }
+    try {
+        let r = provide { std.sys.SystemFs } { std.sys.Fs.resolve(path)? }
+        if r == "" { PhysResolve.NotFound } else { PhysResolve.Ok { path: r } }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                PhysResolve.NotFound
+            } else {
+                PhysResolve.Err { reason: kind.message() }
+            }
+        }
+    }
+}
+
+priv fn emit_ir_rel_under(root: str, dir: str) -> Option<str> {
+    if root == "" {
+        if emit_ir_is_abs(dir) { return .None }
+        if dir == "" || dir == "." { return .Some("") }
+        return match emit_ir_resolve_rel("", dir) {
+            RelResolve.Ok { path } => .Some(path)
+            _ => .None
+        }
+    }
+    if emit_ir_is_abs(root) != emit_ir_is_abs(dir) { return .None }
+    let .Some((nr, nd)) = emit_ir_clean_contained(root, dir) else { return .None }
+    if nd.len == nr.len { .Some("") } else { .Some(nd[(nr.len + 1u64)..nd.len].clone()) }
+}

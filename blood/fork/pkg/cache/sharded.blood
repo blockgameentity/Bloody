@@ -1,0 +1,420 @@
+/// Concurrent sharded caches (`ShardedLru<K, V>` and `ShardedCache<K, V>`) striped across
+/// power-of-two 128-byte cache-line-padded mutexes (`std.sync.CachePadded<std.sync.Mutex<...>>`).
+///
+/// Key properties:
+/// - **Zero `unsafe`, zero FFI, `caps: []`**: all shards live inline in one contiguous
+///   128-byte-aligned `Vec` (zero per-shard heap boxes, zero false sharing across CPU cores).
+///   `ShardedLru` and `ShardedCache` are `Shareable + Portable` whenever `K: Portable` and
+///   `V: Portable`, so callers can borrow them directly across `scope { fork { ... } }` with
+///   zero atomic refcounting or wrap them in `std.sync.Shared<...>`.
+/// - **Full shard access via `shard_for` / `shard_for_str`**: returns a `view std.sync.Mutex<...>`
+///   for the key's shard (routed by `shard_index_from_hash`, a full 64-bit avalanche independent
+///   of the low bits indexing the shard's hash table) so callers can run any `Lru` or `Cache` method (`get`,
+///   `put`, `get_str`, `put_str`, `with_get_mut`, `put_weighted_at`, `put_with_ttl`, etc.)
+///   inline inside `Mutex.with` with zero wrapper overhead.
+/// - **Eviction semantics**: sharding partitions total `max_entries` (and `max_weight`) evenly
+///   across `shards` independent caches; eviction is exact LRU / W-TinyLFU *per shard* rather
+///   than strictly global across shards.
+namespace cache
+
+/// Validates that `shards` is a power of two in `1..=MAX_SHARDS`.
+priv fn validate_shards(shards: u64) fails { Error } {
+    if shards == 0u64 || shards > MAX_SHARDS || (shards & (shards - 1u64)) != 0u64 {
+        fail Error.InvalidConfig
+    }
+}
+
+/// Computes the exact quota for shard `idx` when splitting `total` across `shards`.
+@inline
+priv fn shard_quota(total: u64, shards: u64, idx: u64) -> u64 {
+    let base: u64 = total / shards
+    let rem: u64 = total % shards
+    if idx < rem { base + 1u64 } else { base }
+}
+
+/// Accumulates shard stats `part` into `acc`.
+priv fn add_stats(mut acc: Stats, part: Stats) {
+    acc.entries = acc.entries + part.entries
+    acc.weight = acc.weight + part.weight
+    acc.hits = acc.hits + part.hits
+    acc.misses = acc.misses + part.misses
+    acc.inserts = acc.inserts + part.inserts
+    acc.updates = acc.updates + part.updates
+    acc.evicted_capacity = acc.evicted_capacity + part.evicted_capacity
+    acc.evicted_expired = acc.evicted_expired + part.evicted_expired
+    acc.rejected_oversized = acc.rejected_oversized + part.rejected_oversized
+    acc.rejected_admission = acc.rejected_admission + part.rejected_admission
+    acc.removed = acc.removed + part.removed
+}
+
+priv fn zero_stats() -> Stats {
+    Stats {
+        entries: 0u64,
+        weight: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        inserts: 0u64,
+        updates: 0u64,
+        evicted_capacity: 0u64,
+        evicted_expired: 0u64,
+        rejected_oversized: 0u64,
+        rejected_admission: 0u64,
+        removed: 0u64,
+    }
+}
+
+/// Drains a vector of cache-padded shard mutexes, unwrapping and dropping each inner value.
+priv fn drain_shards<T: std.Portable>(move shards: Vec<std.sync.CachePadded<std.sync.Mutex<T>>>) {
+    shards.drain_with { move p =>
+        let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move p))
+    }
+}
+
+// ============================================================================================
+// ShardedLru<K, V>
+// ============================================================================================
+
+/// Concurrent sharded bounded LRU cache striped across `shards` 128-byte cache-line-padded
+/// mutexes. `linear` (consume via [[ShardedLru.close]]); `Shareable + Portable` whenever
+/// `K: Portable` and `V: Portable`.
+pub struct ShardedLru<K, V> {
+    priv shards: Vec<std.sync.CachePadded<std.sync.Mutex<Lru<K, V>>>>,
+    priv shard_mask: u64,
+    priv total_capacity: u64,
+}
+
+@derive(Copy)
+priv enum ShardedLru.Alloc { Lazy, Eager }
+
+priv fn build_sharded_lru<K: Eq + Hash + std.Portable, V: std.Portable>(
+    max_entries: u64,
+    shards: u64,
+    alloc: ShardedLru.Alloc,
+) -> ShardedLru<K, V> fails { Error } {
+    validate_shards(shards)?
+    if max_entries < shards || max_entries > MAX_ENTRIES {
+        fail .InvalidConfig
+    }
+    let vec: Vec<std.sync.CachePadded<std.sync.Mutex<Lru<K, V>>>> = Vec.with_capacity(shards)
+    for i in 0..shards {
+        let cap_i = shard_quota(max_entries, shards, i)
+        let created = match alloc {
+            .Lazy => try Lru.new<K, V>(cap_i),
+            .Eager => try Lru.with_capacity<K, V>(cap_i),
+        }
+        let inner = match created {
+            .Ok(v) => move v,
+            .Err(e) => {
+                drain_shards(move vec)
+                fail e
+            },
+        }
+        vec.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(move inner)))
+    }
+    ShardedLru {
+        shards: move vec,
+        shard_mask: shards - 1,
+        total_capacity: max_entries,
+    }
+}
+
+/// Creates a [[ShardedLru]] partitioning `max_entries` across `shards` (power of two in
+/// `1..=MAX_SHARDS`, with `max_entries >= shards` and `max_entries <= MAX_ENTRIES`).
+pub fn ShardedLru.new<K: Eq + Hash + std.Portable, V: std.Portable>(
+    max_entries: u64,
+    shards: u64,
+) -> ShardedLru<K, V> fails { Error } {
+    build_sharded_lru(max_entries, shards, .Lazy)?
+}
+
+/// Creates a [[ShardedLru]] and pre-allocates every shard's entry arena and hash table up front.
+pub fn ShardedLru.with_capacity<K: Eq + Hash + std.Portable, V: std.Portable>(
+    max_entries: u64,
+    shards: u64,
+) -> ShardedLru<K, V> fails { Error } {
+    build_sharded_lru(max_entries, shards, .Eager)?
+}
+
+/// Consumes `c`, cleanly closing and freeing every shard mutex and its underlying [[Lru]].
+pub fn ShardedLru.close<K: std.Portable, V: std.Portable>(move c: ShardedLru<K, V>) {
+    let ShardedLru { shards, .. } = move c
+    drain_shards(move shards)
+}
+
+/// Number of shards in `c`.
+@inline
+pub fn ShardedLru.shard_count<K, V>(c: ShardedLru<K, V>) -> u64 {
+    c.shard_mask + 1u64
+}
+
+/// Total configured entry capacity across all shards.
+@inline
+pub fn ShardedLru.capacity<K, V>(c: ShardedLru<K, V>) -> u64 {
+    c.total_capacity
+}
+
+/// Returns the shard index (`0..c.shard_count()`) that owns `k`.
+@inline(always)
+@overflow(wrap)
+pub fn ShardedLru.shard_index<K: Hash, V>(c: ShardedLru<K, V>, k: K) -> u64 {
+    shard_index_from_hash(std.Hash.hash(k), c.shard_mask)
+}
+
+/// Borrows the `std.sync.Mutex<Lru<K, V>>` for shard `index`. Traps if `index >= shard_count`.
+@inline(always)
+pub fn ShardedLru.shard_at<K, V>(c: ShardedLru<K, V>, index: u64) -> view std.sync.Mutex<Lru<K, V>> from { c } {
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Lru<K, V>>>] = c.shards.view_linear()
+    shards[index].value
+}
+
+/// Borrows the `std.sync.Mutex<Lru<K, V>>` owning `k`, routed by `shard_index_from_hash`.
+///
+/// Typical usage:
+/// ```blood
+/// let v = std.sync.Mutex.with(c.shard_for(k), |mut s: cache.Lru<u64, u64>| { s.get(k) })
+/// ```
+@inline(always)
+@overflow(wrap)
+pub fn ShardedLru.shard_for<K: Hash, V>(c: ShardedLru<K, V>, k: K) -> view std.sync.Mutex<Lru<K, V>> from { c } {
+    let si: u64 = shard_index_from_hash(std.Hash.hash(k), c.shard_mask)
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Lru<K, V>>>] = c.shards.view_linear()
+    shards[si].value
+}
+
+/// Borrows the `std.sync.Mutex<Lru<str, V>>` owning borrowed `view str` key `key`.
+@inline(always)
+@overflow(wrap)
+pub fn ShardedLru.shard_for_str<V>(c: ShardedLru<str, V>, key: view str) -> view std.sync.Mutex<Lru<str, V>> from { c } {
+    let si: u64 = shard_index_from_hash(std.Hash.hash(key), c.shard_mask)
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Lru<str, V>>>] = c.shards.view_linear()
+    shards[si].value
+}
+
+/// Clears every shard sequentially.
+pub fn ShardedLru.clear<K: std.Portable, V: std.Portable>(c: ShardedLru<K, V>) {
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Lru<K, V>>>] = c.shards.view_linear()
+    for i in 0u64..shards.len {
+        std.sync.Mutex.with<Lru<K, V>, ()>(shards[i].value, |mut l: Lru<K, V>| { l.clear() })
+    }
+}
+
+/// Resets cumulative statistics on every shard sequentially.
+pub fn ShardedLru.reset_stats<K: std.Portable, V: std.Portable>(c: ShardedLru<K, V>) {
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Lru<K, V>>>] = c.shards.view_linear()
+    for i in 0u64..shards.len {
+        std.sync.Mutex.with<Lru<K, V>, ()>(shards[i].value, |mut l: Lru<K, V>| { l.reset_stats() })
+    }
+}
+
+/// Approximate live entry count summed across all shards.
+pub fn ShardedLru.len<K: std.Portable, V: std.Portable>(c: ShardedLru<K, V>) -> u64 {
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Lru<K, V>>>] = c.shards.view_linear()
+    let total: u64 = 0u64
+    for i in 0u64..shards.len {
+        total = total + std.sync.Mutex.with<Lru<K, V>, u64>(shards[i].value, |mut l: Lru<K, V>| -> u64 { l.len() })
+    }
+    total
+}
+
+/// Aggregated statistics summed across all shards (non-atomic snapshot across shards).
+pub fn ShardedLru.stats<K: std.Portable, V: std.Portable>(c: ShardedLru<K, V>) -> Stats {
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Lru<K, V>>>] = c.shards.view_linear()
+    let acc: Stats = zero_stats()
+    for i in 0u64..shards.len {
+        let part: Stats = std.sync.Mutex.with<Lru<K, V>, Stats>(shards[i].value, |mut l: Lru<K, V>| -> Stats { l.stats() })
+        add_stats(mut acc, part)
+    }
+    acc
+}
+
+// ============================================================================================
+// ShardedCache<K, V>
+// ============================================================================================
+
+/// Concurrent sharded bounded [[Cache]] striped across `shards` 128-byte cache-line-padded
+/// mutexes. Supports [[Policy.Lru]], [[Policy.TinyLfu]], weighted eviction, and TTL/TTI/custom
+/// expiration per shard. `linear` (consume via [[ShardedCache.close]]); `Shareable + Portable`
+/// whenever `K: Portable` and `V: Portable`.
+pub struct ShardedCache<K, V> {
+    priv shards: Vec<std.sync.CachePadded<std.sync.Mutex<Cache<K, V>>>>,
+    priv shard_mask: u64,
+    priv config: Config,
+}
+
+/// Creates a [[ShardedCache]] splitting `config.max_entries` and `config.max_weight` across
+/// `shards` (power of two in `1..=MAX_SHARDS`; each enabled bound must be `>= shards`).
+pub fn ShardedCache.new<K: Eq + Hash + std.Portable, V: std.Portable>(
+    config: Config,
+    shards: u64,
+) -> ShardedCache<K, V> fails { Error } {
+    ShardedCache.with_capacity<K, V>(config, 0u64, shards)?
+}
+
+/// Creates a [[ShardedCache]] and pre-allocates each shard's entry arena and hash table
+/// for its share of `initial_entries` entries.
+pub fn ShardedCache.with_capacity<K: Eq + Hash + std.Portable, V: std.Portable>(
+    config: Config,
+    initial_entries: u64,
+    shards: u64,
+) -> ShardedCache<K, V> fails { Error } {
+    config.validate()?
+    validate_shards(shards)?
+    if (config.max_entries > 0u64 && config.max_entries < shards)
+        || (config.max_weight > 0u64 && config.max_weight < shards)
+    {
+        fail Error.InvalidConfig
+    }
+    let vec: Vec<std.sync.CachePadded<std.sync.Mutex<Cache<K, V>>>> =
+        Vec.with_capacity<std.sync.CachePadded<std.sync.Mutex<Cache<K, V>>>>(shards)
+    for i in 0u64..shards {
+        let scfg: Config = Config {
+            max_entries: if config.max_entries > 0u64 { shard_quota(config.max_entries, shards, i) } else { 0u64 },
+            max_weight: if config.max_weight > 0u64 { shard_quota(config.max_weight, shards, i) } else { 0u64 },
+            ttl_ns: config.ttl_ns,
+            tti_ns: config.tti_ns,
+            policy: config.policy,
+        }
+        let init_i: u64 = if initial_entries > 0u64 { shard_quota(initial_entries, shards, i) } else { 0u64 }
+        let inner: Cache<K, V> = match (try Cache.with_capacity<K, V>(scfg, init_i)) {
+            .Ok(v) => move v,
+            .Err(e) => {
+                drain_shards(move vec)
+                fail e
+            },
+        }
+        vec.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new<Cache<K, V>>(move inner)))
+    }
+    ShardedCache<K, V> {
+        shards: move vec,
+        shard_mask: shards - 1u64,
+        config,
+    }
+}
+
+/// Consumes `c`, cleanly closing and freeing every shard mutex and its underlying [[Cache]].
+pub fn ShardedCache.close<K: std.Portable, V: std.Portable>(move c: ShardedCache<K, V>) {
+    let ShardedCache { shards, .. } = move c
+    drain_shards(move shards)
+}
+
+/// Number of shards in `c`.
+@inline
+pub fn ShardedCache.shard_count<K, V>(c: ShardedCache<K, V>) -> u64 {
+    c.shard_mask + 1u64
+}
+
+/// Global [[Config]] this sharded cache was created with.
+@inline
+pub fn ShardedCache.config<K, V>(c: ShardedCache<K, V>) -> Config {
+    c.config
+}
+
+/// Returns the shard index (`0..c.shard_count()`) that owns `k`.
+@inline(always)
+@overflow(wrap)
+pub fn ShardedCache.shard_index<K: Hash, V>(c: ShardedCache<K, V>, k: K) -> u64 {
+    shard_index_from_hash(std.Hash.hash(k), c.shard_mask)
+}
+
+/// Borrows the `std.sync.Mutex<Cache<K, V>>` for shard `index`. Traps if `index >= shard_count`.
+@inline(always)
+pub fn ShardedCache.shard_at<K, V>(c: ShardedCache<K, V>, index: u64) -> view std.sync.Mutex<Cache<K, V>> from { c } {
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Cache<K, V>>>] = c.shards.view_linear()
+    shards[index].value
+}
+
+/// Borrows the `std.sync.Mutex<Cache<K, V>>` owning `k`.
+@inline(always)
+@overflow(wrap)
+pub fn ShardedCache.shard_for<K: Hash, V>(c: ShardedCache<K, V>, k: K) -> view std.sync.Mutex<Cache<K, V>> from { c } {
+    let si: u64 = shard_index_from_hash(std.Hash.hash(k), c.shard_mask)
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Cache<K, V>>>] = c.shards.view_linear()
+    shards[si].value
+}
+
+/// Borrows the `std.sync.Mutex<Cache<str, V>>` owning borrowed `view str` key `key`.
+@inline(always)
+@overflow(wrap)
+pub fn ShardedCache.shard_for_str<V>(c: ShardedCache<str, V>, key: view str) -> view std.sync.Mutex<Cache<str, V>> from { c } {
+    let si: u64 = shard_index_from_hash(std.Hash.hash(key), c.shard_mask)
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Cache<str, V>>>] = c.shards.view_linear()
+    shards[si].value
+}
+
+/// Approximate live entry count summed across all shards.
+pub fn ShardedCache.len<K: std.Portable, V: std.Portable>(c: ShardedCache<K, V>) -> u64 {
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Cache<K, V>>>] = c.shards.view_linear()
+    let total: u64 = 0u64
+    for i in 0u64..shards.len {
+        total = total + std.sync.Mutex.with<Cache<K, V>, u64>(shards[i].value, |mut s: Cache<K, V>| -> u64 { s.len() })
+    }
+    total
+}
+
+/// Approximate live weight summed across all shards.
+pub fn ShardedCache.weight<K: std.Portable, V: std.Portable>(c: ShardedCache<K, V>) -> u64 {
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Cache<K, V>>>] = c.shards.view_linear()
+    let total: u64 = 0u64
+    for i in 0u64..shards.len {
+        total = total + std.sync.Mutex.with<Cache<K, V>, u64>(shards[i].value, |mut s: Cache<K, V>| -> u64 { s.weight() })
+    }
+    total
+}
+
+/// Resets cumulative statistics on every shard sequentially.
+pub fn ShardedCache.reset_stats<K: std.Portable, V: std.Portable>(c: ShardedCache<K, V>) {
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Cache<K, V>>>] = c.shards.view_linear()
+    for i in 0u64..shards.len {
+        std.sync.Mutex.with<Cache<K, V>, ()>(shards[i].value, |mut s: Cache<K, V>| { s.reset_stats() })
+    }
+}
+
+/// Returns the earliest known expiration timestamp across all shards, or `None`.
+pub fn ShardedCache.next_expiry_ns<K: std.Portable, V: std.Portable>(c: ShardedCache<K, V>) -> Option<u64> {
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Cache<K, V>>>] = c.shards.view_linear()
+    let best: u64 = std.u64.MAX
+    let found: bool = false
+    for i in 0u64..shards.len {
+        if std.sync.Mutex.with<Cache<K, V>, Option<u64>>(shards[i].value, |mut s: Cache<K, V>| -> Option<u64> { s.next_expiry_ns() }) is .Some(d) {
+            if !found || d < best {
+                best = d
+                found = true
+            }
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+/// Eagerly purges expired entries across all shards at `now_ns`, returning total removed.
+pub fn ShardedCache.purge_expired<K: std.Portable, V: std.Portable>(
+    c: ShardedCache<K, V>,
+    now_ns: u64,
+) -> u64 {
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Cache<K, V>>>] = c.shards.view_linear()
+    let total: u64 = 0u64
+    for i in 0u64..shards.len {
+        total = total + std.sync.Mutex.with<Cache<K, V>, u64>(shards[i].value, |mut s: Cache<K, V>| -> u64 {
+            s.purge_expired(now_ns)
+        })
+    }
+    total
+}
+
+/// Clears all shards sequentially.
+pub fn ShardedCache.clear<K: std.Portable, V: std.Portable>(c: ShardedCache<K, V>) {
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Cache<K, V>>>] = c.shards.view_linear()
+    for i in 0u64..shards.len {
+        std.sync.Mutex.with<Cache<K, V>, ()>(shards[i].value, |mut s: Cache<K, V>| { s.clear() })
+    }
+}
+
+/// Aggregated statistics summed across all shards (non-atomic snapshot across shards).
+pub fn ShardedCache.stats<K: std.Portable, V: std.Portable>(c: ShardedCache<K, V>) -> Stats {
+    let shards: [std.sync.CachePadded<std.sync.Mutex<Cache<K, V>>>] = c.shards.view_linear()
+    let acc: Stats = zero_stats()
+    for i in 0u64..shards.len {
+        let part: Stats = std.sync.Mutex.with<Cache<K, V>, Stats>(shards[i].value, |mut s: Cache<K, V>| -> Stats { s.stats() })
+        add_stats(mut acc, part)
+    }
+    acc
+}

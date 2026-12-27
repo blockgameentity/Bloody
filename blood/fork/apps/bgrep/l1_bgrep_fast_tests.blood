@@ -1,0 +1,883 @@
+/// Fast-path regressions: cached literal probes, active-block exact literal scanning
+/// with -w, and whole-buffer regex direct sink emission.
+namespace bgrep
+
+@overflow(wrap)
+priv fn l1_naive_span_count(data: [u8], needle: [u8], word: bool) -> u64 {
+    if needle.len == 0 || data.len < needle.len { return 0 }
+    let last: u64 = data.len - needle.len
+    let at: u64 = 0
+    let count: u64 = 0
+    while at <= last {
+        if lit_holds(data, at, needle) && (!word || word_ok(data, at, at + needle.len)) {
+            count += 1
+            at = at + needle.len
+        } else {
+            at += 1
+        }
+    }
+    count
+}
+
+priv fn l1_scan_span_count(data: [u8], e: Engine, opts: Options) -> u64 fails { std.os.Errno } {
+    let found: Scan = scan_block(data, opts, e, Option.None, true)?
+    submatch_total(found)
+}
+
+test "L1 exact literal active cursor matches naive across 256B and 128B blocks with -w" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let parts: [str] = ["fn ", "fn", "xfn", "fn_x", "_fn", " fnx ", "fn ", "\n"]
+    let i: u64 = 0
+    while i < 520 {
+        std.bytes.Bytes.push_str(mut buf, parts[i % parts.len])
+        i += 1
+    }
+    let data: [u8] = buf.view_of()
+    let needle: [u8] = b"fn"
+    let want: u64 = l1_naive_span_count(data, needle, true)
+    assert want > 100
+    let s: CollectSink = CollectSink.new()
+    drive_exact_pair_plan(data, needle, make_lit_probe(needle, false), MatchFlags { fold: false, word: true, spans: true }, Option.None, mut s)
+    assert submatch_total(Scan { lines: s.lines, binary: false }) == want
+}
+
+test "L1 cached Engine.Literal probe matches fallback probe for -w and small files" {
+    let opts: Options = t_opts(["-F", "-w", "fn"])?
+    let data: [u8] = std.bytes.of_str("fn fnx _fn fn\nfn_x fn\n")
+    let cached: Engine = make_literal_engine(std.bytes.of_str("fn"), false, false)
+    let fallback: Engine = Engine.Literal { needle: std.bytes.of_str("fn"), fold: false, fold_needle: Option.None }
+    let want: u64 = l1_naive_span_count(data, b"fn", true)
+    assert want == 3
+    assert l1_scan_span_count(data, cached, opts)? == want
+    assert l1_scan_span_count(data, fallback, opts)? == want
+    assert count_block(data, opts, cached, Option.None)? == 2
+    assert count_block(data, opts, fallback, Option.None)? == 2
+}
+
+test "L1 regex whole-buffer direct emit matches CollectSink line scan" {
+    let opts: Options = t_opts(["ab+c"])?
+    let e: Engine = Engine.new(opts)?
+    let data: [u8] = std.bytes.of_str("abbbc\nno\nabc\nabbbbbbc\nab\n")
+    let count: u64 = count_block(data, opts, e, Option.None)?
+    let found: Scan = scan_block(data, opts, e, Option.None, false)?
+    assert count == 3 && found.lines.len() == 3
+    assert found.lines[0].number == 1 && found.lines[1].number == 3 && found.lines[2].number == 4
+}
+
+priv fn l1_push_u16le(mut b: std.bytes.Bytes, s: str) {
+    for i in 0..s.len {
+        b.push_byte(s.byte(i))
+        b.push_byte(0u8)
+    }
+}
+
+test "L1 scan_human_block_reuse restores path and preserves buffers on PCRE error" {
+    let opts: Options = argv_opts(["-H", "-F", "hit"])?
+    let e: Engine = Engine.new(opts)?
+    let path_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    path_buf.push_str("dir/file.txt")
+    let orig_len: u64 = path_buf.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    out.push_str("before\n")
+    let hh: HumanHit = scan_human_block_reuse(b"hit\nmiss\n", mut path_buf, 1, opts, e, Option.None, mut out)?
+    assert hh.matched_lines == 1
+    assert path_buf.len() == orig_len
+    assert std.text.from_utf8_lossy(path_buf.view_of()) == "dir/file.txt"
+    assert std.text.from_utf8_lossy(out.view_of()) == "before\ndir/file.txt:1:hit\n"
+
+    let evil_b: Vec<u8> = Vec.filled(43, 'a')
+    evil_b[40] = '!'
+    evil_b[41] = 'b'
+    evil_b[42] = '\n'
+    let o_ev: Options = argv_opts(["-H", "-P", "((a+)+)b\\1"])?
+    let e_ev: Engine = Engine.new(o_ev)?
+    let path_ev: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    path_ev.push_str("dir/evil.txt")
+    let ev_len: u64 = path_ev.len()
+    let out_ev: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    out_ev.push_str("kept\n")
+    let code: i32 = 0
+    try {
+        let _ = scan_human_block_reuse(evil_b.view_of(), mut path_ev, 1, o_ev, e_ev, Option.None, mut out_ev)?
+    } catch {
+        std.os.Errno { code: c } => { code = c },
+    }
+    assert code == ERR_PCRE_MATCH_LIMIT
+    assert path_ev.len() == ev_len
+    assert std.text.from_utf8_lossy(path_ev.view_of()) == "dir/evil.txt"
+    assert std.text.from_utf8_lossy(out_ev.view_of()) == "kept\n"
+}
+
+test "L1 walked UTF-16LE BOM huge file keeps match before late NUL" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemStdio, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let root: str = std.os.temp_dir("/tmp", "b2_bgrep_u16_late_nul")?
+        defer t_cleanup(root)
+        let path: str = std.path.join(root, "u16.txt")
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(620000)
+        b.push_byte(0xFFu8)
+        b.push_byte(0xFEu8)
+        let line: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+        let chars: u64 = 0
+        while chars < 32800 {
+            l1_push_u16le(mut b, line)
+            chars += line.len
+        }
+        l1_push_u16le(mut b, "needle\n")
+        chars += 7
+        while chars < 40000 {
+            l1_push_u16le(mut b, line)
+            chars += line.len
+        }
+        b.push_byte(0u8)
+        b.push_byte(0u8)
+        chars += 1
+        while chars < 270000 {
+            l1_push_u16le(mut b, line)
+            chars += line.len
+        }
+        assert b.len() > 524288
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+        let opts: Options = argv_opts(["needle"])?
+        let (m, had_err, _, out): (bool, bool, Totals, str) = run_par_dir(root, opts, false, 2)?
+        assert m && !had_err
+        assert out.contains("needle")
+    }
+}
+
+test "L1 --passthru -v unterminated EOF line advances by terminators only" {
+    let opts: Options = argv_opts(["--passthru", "-v", "-n", "-I", "foo"])?
+    let e: Engine = Engine.new(opts)?
+    let st: StreamState = StreamState {
+        base: 0, line_no: 1, remaining: Option.None, matched_lines: 0, matches: 0,
+        started: false, stopped: Option.None, stop_line: 0, done: false, binary_offset: Option.None,
+    }
+    let sink: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    let ctx: Ctx = Ctx.new(opts.before, opts.after)
+    let shape: Shape = file_shape(opts)
+    let paint: Paint = make_paint(b"a.txt", opts, false, shape)
+    let data: Vec<u8> = text("foo\nbar")
+    stream_part(b"a.txt", opts, e, mut st, mut sink, mut ctx, paint, shape, data.view_of())?
+    assert st.line_no == 2
+    assert (sink).to_str()? == "1-foo\n2:bar\n"
+}
+
+test "L1 lean_read_in_dir continues past full buffer, BOM, and boundary NUL without reopening" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root: str = std.os.temp_dir("/tmp", "b2_bgrep_lean_read")?
+        defer t_cleanup(root)
+        let dir: std.os.DirFd = std.os.DirFd.open_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let trust: bool = lean_trusts_short_eof(dir, false)
+
+        // Exact boundary sizes around 64 KiB and 256 KiB.
+        let sizes: [u64] = [0, 1, 4095, 4096, 65535, 65536, 65537, 131072, 262143, 262144, 262145]
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_BLOCK)
+        let policy: ReadPolicy = ReadPolicy { binary: .Check, encoding: .Auto, known_size: .None, expect_reg: true }
+        for si in 0..sizes.len {
+            let sz: u64 = sizes[si]
+            let nm: str = "f_${sz}.txt"
+            let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sz)
+            for k in 0..sz { raw.push_byte(if k + 1 == sz { 'Z' } else { 'a' }) }
+            std.sys.Fs.write(std.path.join(root, nm), raw.into_vec())?
+            let nb: std.bytes.Bytes = make_cstr_bytes(std.bytes.of_str(nm))
+            let loaded: Load = lean_read_in_dir(dir, nb, 0, nm.len, mut scratch, policy, trust)
+            match move loaded {
+                Load.Whole => {
+                    assert sz < WALKED_WHOLE_MAX
+                    assert scratch.len() == sz
+                    if sz > 0 { assert scratch.byte(sz - 1) == 'Z' }
+                },
+                Load.Huge { fd, size } => {
+                    std.os.close_quiet(move fd)
+                    assert sz >= WALKED_WHOLE_MAX
+                    assert size == sz
+                    assert scratch.len() <= sz && scratch.len() >= READ_BLOCK
+                },
+                Load.HugeBom { fd, .. } => { std.os.close_quiet(move fd); assert false },
+                Load.Binary { .. } => assert false,
+                Load.Failed { .. } => assert false,
+            }
+        }
+
+        // UTF-8 BOM on small file and > 64 KiB file strips the 3-byte BOM once.
+        let bom_nm: str = "bom_big.txt"
+        let bom: std.bytes.Bytes = std.bytes.Bytes.with_capacity(70003)
+        bom.push_byte(0xEFu8); bom.push_byte(0xBBu8); bom.push_byte(0xBFu8)
+        for _k in 0..70000 { bom.push_byte('b') }
+        std.sys.Fs.write(std.path.join(root, bom_nm), bom.into_vec())?
+        let cold: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_BLOCK)
+        let bom_nb: std.bytes.Bytes = make_cstr_bytes(std.bytes.of_str(bom_nm))
+        let bl: Load = lean_read_in_dir(dir, bom_nb, 0, bom_nm.len, mut cold, policy, trust)
+        match move bl {
+            Load.Whole => assert cold.len() == 70000,
+            Load.Huge { fd, .. } => { std.os.close_quiet(move fd); assert false },
+            Load.HugeBom { fd, .. } => { std.os.close_quiet(move fd); assert false },
+            Load.Binary { .. } => assert false,
+            Load.Failed { .. } => assert false,
+        }
+
+        // NUL byte past READ_BLOCK on a 300 KiB file reports stream=true.
+        let bin_nm: str = "bin_late.dat"
+        let bin: std.bytes.Bytes = std.bytes.Bytes.with_capacity(300000)
+        for k in 0..300000 { bin.push_byte(if k == 100000 { 0u8 } else { 'c' }) }
+        std.sys.Fs.write(std.path.join(root, bin_nm), bin.into_vec())?
+        let bin_nb: std.bytes.Bytes = make_cstr_bytes(std.bytes.of_str(bin_nm))
+        let bres: Load = lean_read_in_dir(dir, bin_nb, 0, bin_nm.len, mut scratch, policy, trust)
+        match move bres {
+            Load.Binary { at, stream, .. } => { assert at == 100000 && stream },
+            Load.Huge { fd, .. } => { std.os.close_quiet(move fd); assert false },
+            Load.HugeBom { fd, .. } => { std.os.close_quiet(move fd); assert false },
+            Load.Whole => assert false,
+            Load.Failed { .. } => assert false,
+        }
+    }
+}
+
+priv fn l1_alt_dispatch(data: [u8], from: u64, plan: AltPlan, word: bool) -> Option<Submatch> {
+    let mode: u8 = 0u8
+    let fp: u64 = 0
+    alt_next_dispatch(data, from, plan, word, mut mode, mut fp)
+}
+
+test "L1 AltPlan common_pair matches leftmost-first, word, limit, suffix-shared, and fallbacks" {
+    let n1: Vec<Vec<u8>> = [text("kmalloc"), text("kzalloc"), text("kcalloc")]
+    let p1: AltPlan = AltPlan.build(n1, false)
+    match p1.common_pair {
+        Option.Some(cp) => assert cp.c1_rare,
+        Option.None => assert false,
+    }
+    // 1. Dense lone-'k' > 256B input (forces next_byte_hit256 -> next_pair_hit128 fallback at byte 0),
+    //    plus matches with/without word boundaries and a match ending right at EOF.
+    let hay: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    for _i in 0..40 { hay.push_str("k0 k1 k2 k3 ") }
+    // Prefix length is 480 bytes; matches start at 482, 490, 498, 508, and EOF-7.
+    hay.push_str("\nxkmalloc kmalloc kzalloc_2 kcalloc\n")
+    for _i in 0..40 { hay.push_str("XXXX YYYY ZZZZ ") }
+    hay.push_str("kcalloc")
+    let data: [u8] = hay.view_of()
+
+    let s_all: CollectSink = CollectSink.new()
+    drive_alternation_plan(data, p1, MatchFlags { fold: false, word: false, spans: true }, Option.None, mut s_all)
+    assert submatch_total(Scan { lines: s_all.lines, binary: false }) == 5
+
+    let s_word: CollectSink = CollectSink.new()
+    drive_alternation_plan(data, p1, MatchFlags { fold: false, word: true, spans: true }, Option.None, mut s_word)
+    assert submatch_total(Scan { lines: s_word.lines, binary: false }) == 3
+
+    let s_lim: CollectSink = CollectSink.new()
+    drive_alternation_plan(data, p1, MatchFlags { fold: false, word: false, spans: false }, Option.Some(1), mut s_lim)
+    assert s_lim.lines.len() == 1
+
+    // Same dense fallback input through alt_next_dispatch (exercises alt_next_common_pair + from > 0 + word + EOF).
+    match l1_alt_dispatch(data, 0, p1, false) {
+        Option.Some(m) => { assert m.start == 482 && m.end == 489 },
+        _ => assert false,
+    }
+    match l1_alt_dispatch(data, 0, p1, true) {
+        Option.Some(m) => { assert m.start == 490 && m.end == 497 },
+        _ => assert false,
+    }
+    match l1_alt_dispatch(data, 483, p1, false) {
+        Option.Some(m) => { assert m.start == 490 && m.end == 497 },
+        _ => assert false,
+    }
+    match l1_alt_dispatch(data, data.len - 7, p1, true) {
+        Option.Some(m) => { assert m.start == data.len - 7 && m.end == data.len },
+        _ => assert false,
+    }
+    assert l1_alt_dispatch(data, data.len - 6, p1, false) is Option.None
+
+    // 2. Sparse starts >= 256 input with zero lone 'k' before each match: hits inside next_byte_hit256
+    //    without triggering the fallback, for both drive_alternation_plan and alt_next_dispatch.
+    let sp_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(800)
+    for _i in 0..40 { sp_buf.push_str("abcd efgh ") }
+    sp_buf.push_str("kmalloc")
+    for _i in 0..30 { sp_buf.push_str("abcd efgh ") }
+    sp_buf.push_str("kzalloc")
+    let sp_data: [u8] = sp_buf.view_of()
+
+    let s_sp: CollectSink = CollectSink.new()
+    drive_alternation_plan(sp_data, p1, MatchFlags { fold: false, word: false, spans: true }, Option.None, mut s_sp)
+    assert submatch_total(Scan { lines: s_sp.lines, binary: false }) == 2
+
+    match l1_alt_dispatch(sp_data, 0, p1, false) {
+        Option.Some(m) => { assert m.start == 400 && m.end == 407 },
+        _ => assert false,
+    }
+    match l1_alt_dispatch(sp_data, 17, p1, false) {
+        Option.Some(m) => { assert m.start == 400 && m.end == 407 },
+        _ => assert false,
+    }
+    match l1_alt_dispatch(sp_data, 401, p1, false) {
+        Option.Some(m) => { assert m.start == 707 && m.end == 714 },
+        _ => assert false,
+    }
+    assert l1_alt_dispatch(sp_data, 708, p1, false) is Option.None
+    assert l1_alt_dispatch(sp_data[0..400], 0, p1, false) is Option.None
+    let s_sp_miss: CollectSink = CollectSink.new()
+    drive_alternation_plan(sp_data[0..400], p1, MatchFlags { fold: false, word: false, spans: true }, Option.None, mut s_sp_miss)
+    assert s_sp_miss.lines.len() == 0
+
+    // 3. Leftmost-first alternation tie-breaking via alt_next_dispatch (common_pair active).
+    let p_short: AltPlan = AltPlan.build([text("kfoo"), text("kfoobar")], false)
+    let p_long: AltPlan = AltPlan.build([text("kfoobar"), text("kfoo")], false)
+    assert p_short.common_pair is Option.Some
+    assert p_long.common_pair is Option.Some
+    match l1_alt_dispatch(b"xx kfoobar yy", 0, p_short, false) {
+        Option.Some(m) => { assert m.start == 3 && m.end == 7 },
+        _ => assert false,
+    }
+    match l1_alt_dispatch(b"xx kfoobar yy", 0, p_long, false) {
+        Option.Some(m) => { assert m.start == 3 && m.end == 10 },
+        _ => assert false,
+    }
+    match l1_alt_dispatch(b"kfoobar xx kfoobar yy", 1, p_short, false) {
+        Option.Some(m) => { assert m.start == 11 && m.end == 15 },
+        _ => assert false,
+    }
+    match l1_alt_dispatch(b"kfoobar xx kfoobar yy", 1, p_long, false) {
+        Option.Some(m) => { assert m.start == 11 && m.end == 18 },
+        _ => assert false,
+    }
+
+    // 4. Suffix-shared (k1 > k2) via alt_next_dispatch and drive_alternation_plan (short, from > 0, and sparse >= 256B).
+    let p_suf: AltPlan = AltPlan.build([text("malloc_k"), text("calloc_k")], false)
+    match p_suf.common_pair {
+        Option.Some(cp) => assert cp.k1 > cp.k2 && cp.c1_rare,
+        Option.None => assert false,
+    }
+    match l1_alt_dispatch(b"zz calloc_k", 0, p_suf, false) {
+        Option.Some(m) => { assert m.start == 3 && m.end == 11 },
+        _ => assert false,
+    }
+    match l1_alt_dispatch(b"malloc_k zz calloc_k", 1, p_suf, false) {
+        Option.Some(m) => { assert m.start == 12 && m.end == 20 },
+        _ => assert false,
+    }
+    let suf_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(420)
+    for _i in 0..40 { suf_buf.push_str("abcd efgh ") }
+    suf_buf.push_str("calloc_k")
+    let suf_data: [u8] = suf_buf.view_of()
+    match l1_alt_dispatch(suf_data, 13, p_suf, false) {
+        Option.Some(m) => { assert m.start == 400 && m.end == 408 },
+        _ => assert false,
+    }
+    let s_suf: CollectSink = CollectSink.new()
+    drive_alternation_plan(suf_data, p_suf, MatchFlags { fold: false, word: false, spans: true }, Option.None, mut s_suf)
+    assert submatch_total(Scan { lines: s_suf.lines, binary: false }) == 1
+
+    // 5. Empty arm and case-fold disable common_pair.
+    let p_empty: AltPlan = AltPlan.build([text("kmalloc"), text(""), text("kzalloc")], false)
+    assert p_empty.common_pair is Option.None
+    let p_fold: AltPlan = AltPlan.build([text("kmalloc"), text("kzalloc")], true)
+    assert p_fold.common_pair is Option.None
+}
+
+test "L1 common_pair_next scans dense false positives to EOF without bailing when small_pair and teddy are absent" {
+    let needles: Vec<Vec<u8>> = [text("kmalloc"), text("kzalloc")]
+    let plan: AltPlan = AltPlan.build(needles, false)
+    plan.small_pair = .None
+    plan.teddy = .None
+    let cp: AltCommonPair = match plan.common_pair { .Some(c) => c, .None => { assert false; return } }
+    let min_len: u64 = plan.min_len
+    let blocks: u64 = 60
+    let raw: Vec<u8> = Vec.filled<u8>(blocks * min_len, 113u8)
+    let bi: u64 = 0
+    while bi < blocks {
+        raw[bi * min_len + cp.k1] = cp.c1
+        raw[bi * min_len + cp.k2] = cp.c2
+        bi += 1
+    }
+    let pad_to: u64 = raw.len() + 32u64
+    while raw.len() < pad_to { raw.push('x') }
+    let data: [u8] = raw.view_of()
+    let starts: u64 = data.len() - min_len + 1u64
+    assert (blocks - 1u64) * min_len < starts - 1u64
+    let slot: [u8] = plan.slot.view_of()
+    let a: [u8] = data[cp.k1..cp.k1 + starts]
+    let b: [u8] = data[cp.k2..cp.k2 + starts]
+    let at: u64 = 0
+    let rare: bool = cp.c1_rare && starts >= 256
+    let fp: u64 = 0
+    let bailed: bool = true
+    let res: Option<Submatch> = common_pair_next(data, 0, a, b, starts, cp, plan, slot, false, mut at, mut rare, mut fp, mut bailed)
+    assert res is .None
+    assert !bailed
+    assert at == starts
+    assert fp >= 32
+
+    // Padded EOF reaches the pair-loop hit >= starts exit through alt_next_common_pair; with
+    // small_pair and teddy absent it does not bail, so mode stays unchanged.
+    let cm: u8 = 0u8
+    let cfp: u64 = 0u64
+    let cres: Option<Submatch> = alt_next_common_pair(data, 0, cp, plan, false, mut cm, mut cfp)
+    assert cres is .None && cm != 3u8
+
+    // Rare-loop EOF exit: 300 non-matching bytes with no c1 byte at all.
+    let xbuf: Vec<u8> = Vec.filled<u8>(300u64, 'x')
+    let xdata: [u8] = xbuf.view_of()
+    let xstarts: u64 = xdata.len() - min_len + 1u64
+    let xslot: [u8] = plan.slot.view_of()
+    let xa: [u8] = xdata[cp.k1..cp.k1 + xstarts]
+    let xb: [u8] = xdata[cp.k2..cp.k2 + xstarts]
+    let xat: u64 = 0u64
+    let xrare: bool = true
+    let xfp: u64 = 0u64
+    let xbailed: bool = false
+    let xres: Option<Submatch> = common_pair_next(xdata, 0, xa, xb, xstarts, cp, plan, xslot, false, mut xat, mut xrare, mut xfp, mut xbailed)
+    assert xres is .None && xat == xstarts && !xbailed
+
+    // A three-needle alternation keeps small_pair present, so dense false positives bail early
+    // and alt_next_common_pair switches to mode 3.
+    let bail_needles: Vec<Vec<u8>> = [text("kmalloc"), text("kzalloc"), text("kcalloc")]
+    let bail_plan: AltPlan = AltPlan.build(bail_needles, false)
+    assert bail_plan.common_pair is Option.Some
+    assert (bail_plan.small_pair is Option.Some) || (bail_plan.teddy is Option.Some)
+    let bcp: AltCommonPair = match bail_plan.common_pair { .Some(c) => c, .None => { assert false; return } }
+    let bmin: u64 = bail_plan.min_len
+    let braw: Vec<u8> = Vec.filled<u8>(blocks * bmin, 113u8)
+    let bj: u64 = 0
+    while bj < blocks {
+        braw[bj * bmin + bcp.k1] = bcp.c1
+        braw[bj * bmin + bcp.k2] = bcp.c2
+        bj += 1
+    }
+    let bpad_to: u64 = braw.len() + 32u64
+    while braw.len() < bpad_to { braw.push('x') }
+    let bdata: [u8] = braw.view_of()
+    let bstarts: u64 = bdata.len() - bmin + 1u64
+    let bslot: [u8] = bail_plan.slot.view_of()
+    let ba: [u8] = bdata[bcp.k1..bcp.k1 + bstarts]
+    let bb: [u8] = bdata[bcp.k2..bcp.k2 + bstarts]
+    let bat: u64 = 0u64
+    let brare: bool = bcp.c1_rare && bstarts >= 256
+    let bfp: u64 = 0u64
+    let bbailed: bool = false
+    let bres: Option<Submatch> = common_pair_next(bdata, 0, ba, bb, bstarts, bcp, bail_plan, bslot, false, mut bat, mut brare, mut bfp, mut bbailed)
+    assert bres is .None && bbailed && bat < bstarts && bfp >= 32
+    let bm: u8 = 0u8
+    let bcfp: u64 = 0u64
+    let bcres: Option<Submatch> = alt_next_common_pair(bdata, 0, bcp, bail_plan, false, mut bm, mut bcfp)
+    assert bcres is .None && bm == 3u8
+
+    // The 32nd false-positive pair at exactly starts - 1 reaches EOF without tripping the bailout.
+    let e32: Vec<u8> = Vec.filled<u8>(32u64 * bmin, 113u8)
+    let ej: u64 = 0
+    while ej < 32u64 {
+        e32[ej * bmin + bcp.k1] = bcp.c1
+        e32[ej * bmin + bcp.k2] = bcp.c2
+        ej += 1
+    }
+    let e32d: [u8] = e32.view_of()
+    let e32s: u64 = e32d.len() - bmin + 1u64
+    assert 31u64 * bmin == e32s - 1u64
+    let e32a: [u8] = e32d[bcp.k1..bcp.k1 + e32s]
+    let e32b: [u8] = e32d[bcp.k2..bcp.k2 + e32s]
+    let e32at: u64 = 0u64
+    let e32rare: bool = false
+    let e32fp: u64 = 0u64
+    let e32bailed: bool = false
+    let e32res: Option<Submatch> = common_pair_next(e32d, 0, e32a, e32b, e32s, bcp, bail_plan, bslot, false, mut e32at, mut e32rare, mut e32fp, mut e32bailed)
+    assert e32res is .None && e32at == e32s && !e32bailed && e32fp == 32u64
+}
+
+test "L1 lean unsorted walk donates huge-file siblings and preserves rel_off across nested dirs" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemStdio, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let root: str = std.os.temp_dir("/tmp", "b2_bgrep_lean_donate")?
+        defer t_cleanup(root)
+        let sub: str = std.path.join(root, "sub")
+        std.os.mkdir_all(sub)?
+        // One > 2 MiB file alongside 12 small sibling files forces huge-file sibling donation.
+        let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAR_HUGE_MIN + 64)
+        for _i in 0..(PAR_HUGE_MIN / 8) { big.push_str("aaaaaaaa") }
+        big.push_str("\nkmalloc(1)\n")
+        std.sys.Fs.write(std.path.join(sub, "00_big.c"), big.into_vec())?
+        for i in 0..12 {
+            let body: str = if i % 2 == 0 { "kzalloc(${i})\n" } else { "nothing\n" }
+            std.sys.Fs.write("${sub}/s_${i}.c", text(body))?
+        }
+        std.sys.Fs.write(std.path.join(root, "top.c"), text("kcalloc(1, 2)\n"))?
+        let opts: Options = argv_opts(["--no-ignore", "--hidden", "-a", "-H", "-n", "kmalloc|kzalloc|kcalloc"])?
+        let (m, had_err, _, out): (bool, bool, Totals, str) = run_par_dir(root, opts, false, 4)?
+        assert m && !had_err
+        assert std.bytes.count_byte(std.bytes.of_str(out), NL) == 8
+        assert out.contains("sub/00_big.c")
+        assert out.contains("top.c")
+
+        // Walked non-`-a` mmap parity: clean >= HUGE, late NUL at 64/256 KiB boundaries, BOM, -c/-n/-l/-L.
+        let mdir: str = std.path.join(root, "wm")
+        std.os.mkdir_all(mdir)?
+        let filler: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n"
+        let clean: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HUGE + 256u64)
+        clean.push_bytes(b"WM_TOP\n")
+        for _i in 0u64..16_384u64 { clean.push_str(filler) }
+        clean.push_bytes(b"WM_MID\n")
+        for _i in 0u64..16_384u64 { clean.push_str(filler) }
+        clean.push_bytes(b"WM_TAIL")
+        std.sys.Fs.write(std.path.join(mdir, "clean.txt"), clean.into_vec())?
+        let lnul: Vec<u8> = Vec.filled(HUGE + 128u64, 'x')
+        lnul[0] = 'W'; lnul[1] = 'M'; lnul[2] = '_'; lnul[3] = '\n'
+        lnul[READ_BLOCK] = 0u8
+        lnul[CHUNK + 8u64] = '\n'
+        std.sys.Fs.write(std.path.join(mdir, "nul64k.txt"), lnul)?
+        let bom: Vec<u8> = Vec.filled(HUGE + 64u64, 'b')
+        bom[0] = 0xEFu8; bom[1] = 0xBBu8; bom[2] = 0xBFu8; bom[3] = 'W'; bom[4] = 'M'; bom[5] = '_'; bom[6] = '\n'
+        std.sys.Fs.write(std.path.join(mdir, "bom.txt"), bom)?
+        let modes: [[str]] = [
+            ["--no-ignore", "--sort", "path", "-H", "-c", "-F", "WM_"],
+            ["--no-ignore", "--sort", "path", "-H", "-n", "-F", "WM_"],
+            ["--no-ignore", "--sort", "path", "-l", "-F", "WM_"],
+            ["--no-ignore", "--sort", "path", "--files-without-match", "-F", "WM_"],
+            ["--no-ignore", "--sort", "path", "-H", "-c", "-m", "2", "-F", "WM_"],
+        ]
+        for argv in modes {
+            let o_on: Options = argv_opts(argv)?; o_on.walk_mmap = true
+            let o_off: Options = argv_opts(argv)?; o_off.walk_mmap = false
+            let (m1, e1, t1, s1) = run_par_dir(mdir, o_on, false, 1u64)?
+            let (m2, e2, t2, s2) = run_par_dir(mdir, o_off, false, 1u64)?
+            assert m1 == m2 && !e1 && !e2 && t1.lines == t2.lines && s1 == s2
+            let (m3, e3, t3, s3) = run_par_dir(mdir, o_on, false, 4u64)?
+            let (m4, e4, t4, s4) = run_par_dir(mdir, o_off, false, 4u64)?
+            assert m3 == m4 && !e3 && !e4 && t3.lines == t4.lines && s3 == s4
+        }
+        // Flat-striped mapped path (>= FLAT_STRIPE_MIN): clean + late-NUL parity.
+        let fdir: str = std.path.join(root, "fs")
+        std.os.mkdir_all(fdir)?
+        let fsz: u64 = FLAT_STRIPE_MIN + 1024u64
+        let f1: Vec<u8> = Vec.filled(fsz, 'a')
+        f1[0] = 'W'; f1[1] = 'M'; f1[2] = '_'; f1[3] = '\n'
+        let k: u64 = 1024u64
+        while k < fsz { f1[k] = '\n'; k += 1024u64 }
+        std.sys.Fs.write(std.path.join(fdir, "a.txt"), f1)?
+        let f2: Vec<u8> = Vec.filled(fsz, 'b')
+        f2[0] = 'W'; f2[1] = 'M'; f2[2] = '_'; f2[3] = '\n'
+        f2[CHUNK + 5u64] = 0u8
+        let j: u64 = 1024u64
+        while j < fsz { f2[j] = '\n'; j += 1024u64 }
+        std.sys.Fs.write(std.path.join(fdir, "b.txt"), f2)?
+        let fc_on: Options = argv_opts(["--no-ignore", "--sort", "path", "-H", "-c", "-F", "WM_"])?; fc_on.walk_mmap = true
+        let fc_off: Options = argv_opts(["--no-ignore", "--sort", "path", "-H", "-c", "-F", "WM_"])?; fc_off.walk_mmap = false
+        let (fm1, fe1, ft1, fs1) = run_par_dir(fdir, fc_on, false, 4u64)?
+        let (fm2, fe2, ft2, fs2) = run_par_dir(fdir, fc_off, false, 4u64)?
+        assert fm1 && fm1 == fm2 && !fe1 && !fe2 && ft1.lines == 1u64 && ft2.lines == 1u64 && fs1 == fs2
+        // Late NUL after carry-shifted read (109226 * "xx\n" + "x\0"): Flush mode must abort cleanly (.None) before flushing.
+        if std.os.linux() {
+            let lsz: u64 = HUGE
+            let lbuf: Vec<u8> = Vec.filled(lsz, 'x')
+            let li: u64 = 0u64
+            while li < 109226u64 { lbuf[li * 3u64 + 2u64] = '\n'; li += 1u64 }
+            lbuf[109226u64 * 3u64 + 1u64] = 0u8
+            let lp: str = std.path.join(root, "late_flush.txt")
+            std.sys.Fs.write(lp, lbuf)?
+            let lo: Options = argv_opts(["-j1", "--block-buffered", "-I", "-F", "x"])?; lo.walk_mmap = true
+            let le: Engine = Engine.new(lo)?
+            let lfd: std.os.Fd = std.os.open(lp, std.os.O_RDONLY, 0u32)?
+            defer std.os.close_quiet(move lfd)
+            let lc: std.bytes.Bytes = std.bytes.Bytes.new()
+            let lsink: std.bytes.Bytes = std.bytes.Bytes.new()
+            let lctx: Ctx = Ctx.new(0u64, 0u64)
+            let lshape: Shape = file_shape(lo)
+            let lpaint: Paint = make_paint(lp, lo, false, lshape)
+            let lres: Option<FileHit> = try_search_walked_huge_mapped(lp, lo, le, lfd, lsz, mut lc, mut lsink, mut lctx, lpaint, lshape, SinkMode.Flush)?
+            assert lres is .None && lsink.len() == 0u64
+        }
+    }
+}
+
+priv fn l1_read_fifo_chunks(
+    dir: std.os.DirFd, root: str, name: str, script: str,
+    mut scratch: std.bytes.Bytes, policy: ReadPolicy,
+) -> Load needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let fifo: str = std.path.join(root, name)
+    let mk: std.sys.Command = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut mk, "sh")
+    std.sys.arg(mut mk, "-c")
+    std.sys.arg(mut mk, "mkfifo '${fifo}' && ( ( (${script}) > '${fifo}' ) </dev/null >/dev/null 2>&1 & )")
+    let _ = std.sys.Process.run_status(mk)?
+    let nb: std.bytes.Bytes = make_cstr_bytes(std.bytes.of_str(name))
+    lean_read_in_dir(dir, nb, 0, name.len, mut scratch, policy, true)
+}
+
+priv fn l1_drain_huge_decoded(move load: Load, mut scratch: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs { std.os.Libc } {
+    match move load {
+        Load.Huge { fd, size } => {
+            defer std.os.close_quiet(move fd)
+            if size != 0u64 { return .None }
+            let ok: bool = try {
+                loop {
+                    if scratch.read_from_fd(fd, READ_BLOCK)? == 0u64 { break }
+                }
+                true
+            } catch { std.os.Errno { .. } => false }
+            if !ok { return .None }
+            let (tc, bskip) = Transcoder.sniff(Encoding.Auto, scratch.view_of())
+            if !tc.needs_decode() { return .None }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let rv: [u8] = scratch.view_of()
+            if rv.len > bskip { tc.decode_chunk(rv[bskip..rv.len], true, mut out) }
+            .Some(move out)
+        }
+        other => {
+            let _ = close_load(move other)
+            .None
+        }
+    }
+}
+
+test "L1 lean_read_in_dir does not truncate short-read BOM files or miss split BOMs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if std.os.target_os() >= 2u8 { return }
+        let root: str = std.os.temp_dir("/tmp", "b2_bgrep_bom_short")?
+        defer t_cleanup(root)
+        let dir: std.os.DirFd = std.os.DirFd.open_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let policy: ReadPolicy = ReadPolicy { binary: .Check, encoding: .Auto, known_size: .None, expect_reg: true }
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_BLOCK)
+
+        // 1. UTF-8 BOM + head, then TAIL, then EOF (trust_short=true must not stop on the short head).
+        let t1: LoadTag = close_load(l1_read_fifo_chunks(
+            dir, root, "utf8_short.fifo",
+            "/usr/bin/env printf '\\357\\273\\277x\\n'; sleep 0.15; /usr/bin/env printf 'TAIL\\n'",
+            mut scratch, policy,
+        )?)
+        assert (t1 is LoadTag.Whole) && std.bytes.eq(scratch.view_of(), b"x\nTAIL\n")
+
+        // 2. Three chunks (verifies continuation past the first probe read).
+        let t2: LoadTag = close_load(l1_read_fifo_chunks(
+            dir, root, "utf8_3chunk.fifo",
+            "/usr/bin/env printf '\\357\\273\\277x\\n'; sleep 0.15; /usr/bin/env printf 'MID\\n'; sleep 0.15; /usr/bin/env printf 'TAIL\\n'",
+            mut scratch, policy,
+        )?)
+        assert (t2 is LoadTag.Whole) && std.bytes.eq(scratch.view_of(), b"x\nMID\nTAIL\n")
+
+        // 3. Split UTF-8 BOM: EF | BB BF x\n | TAIL\n.
+        let t3: LoadTag = close_load(l1_read_fifo_chunks(
+            dir, root, "utf8_split1.fifo",
+            "/usr/bin/env printf '\\357'; sleep 0.15; /usr/bin/env printf '\\273\\277x\\n'; sleep 0.15; /usr/bin/env printf 'TAIL\\n'",
+            mut scratch, policy,
+        )?)
+        assert (t3 is LoadTag.Whole) && std.bytes.eq(scratch.view_of(), b"x\nTAIL\n")
+
+        // 4. Split UTF-8 BOM: EF BB | BF x\n | TAIL\n.
+        let t4: LoadTag = close_load(l1_read_fifo_chunks(
+            dir, root, "utf8_split2.fifo",
+            "/usr/bin/env printf '\\357\\273'; sleep 0.15; /usr/bin/env printf '\\277x\\n'; sleep 0.15; /usr/bin/env printf 'TAIL\\n'",
+            mut scratch, policy,
+        )?)
+        assert (t4 is LoadTag.Whole) && std.bytes.eq(scratch.view_of(), b"x\nTAIL\n")
+
+        // 5. Split UTF-8 BOM one byte at a time: EF | BB | BF | TAIL\n.
+        let t5: LoadTag = close_load(l1_read_fifo_chunks(
+            dir, root, "utf8_split111.fifo",
+            "/usr/bin/env printf '\\357'; sleep 0.15; /usr/bin/env printf '\\273'; sleep 0.15; /usr/bin/env printf '\\277'; sleep 0.15; /usr/bin/env printf 'TAIL\\n'",
+            mut scratch, policy,
+        )?)
+        assert (t5 is LoadTag.Whole) && std.bytes.eq(scratch.view_of(), b"TAIL\n")
+
+        // 6. Truncated potential BOMs hit EOF cleanly without stripping.
+        let t6: LoadTag = close_load(l1_read_fifo_chunks(
+            dir, root, "trunc1.fifo",
+            "/usr/bin/env printf '\\357'",
+            mut scratch, policy,
+        )?)
+        assert (t6 is LoadTag.Whole) && scratch.len() == 1 && scratch.byte(0) == 0xEFu8
+
+        let t7: LoadTag = close_load(l1_read_fifo_chunks(
+            dir, root, "trunc2.fifo",
+            "/usr/bin/env printf '\\357'; sleep 0.15; /usr/bin/env printf '\\273'",
+            mut scratch, policy,
+        )?)
+        assert (t7 is LoadTag.Whole) && scratch.len() == 2 && scratch.byte(0) == 0xEFu8 && scratch.byte(1) == 0xBBu8
+
+        // 7. Split UTF-16LE BOM: FF | FE x\0 \n\0 | TAIL\n (UTF-16LE); transcoded non-regular
+        // FIFOs now hand off Load.Huge { size: 0 } for streaming decode even when expect_reg: true.
+        let l8: Load = l1_read_fifo_chunks(
+            dir, root, "utf16le_split.fifo",
+            "/usr/bin/env printf '\\377'; sleep 0.15; /usr/bin/env printf '\\376x\\000\\n\\000'; sleep 0.15; /usr/bin/env printf 'T\\000A\\000I\\000L\\000\\n\\000'",
+            mut scratch, policy,
+        )?
+        let d8: Option<std.bytes.Bytes> = l1_drain_huge_decoded(move l8, mut scratch)
+        let .Some(dec8) = d8 else { assert false; return }
+        assert std.bytes.eq(dec8.view_of(), b"x\nTAIL\n")
+
+        // 8. Split UTF-16BE BOM: FE | FF \0x \0\n | TAIL\n (UTF-16BE).
+        let l9: Load = l1_read_fifo_chunks(
+            dir, root, "utf16be_split.fifo",
+            "/usr/bin/env printf '\\376'; sleep 0.15; /usr/bin/env printf '\\377\\000x\\000\\n'; sleep 0.15; /usr/bin/env printf '\\000T\\000A\\000I\\000L\\000\\n'",
+            mut scratch, policy,
+        )?
+        let d9: Option<std.bytes.Bytes> = l1_drain_huge_decoded(move l9, mut scratch)
+        let .Some(dec9) = d9 else { assert false; return }
+        assert std.bytes.eq(dec9.view_of(), b"x\nTAIL\n")
+
+        // 8b. Small regular UTF-16LE and UTF-16BE files still finish whole via finish_read_transcoded_fd.
+        let le_reg: str = "utf16le_reg.txt"
+        let le_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+        le_b.push_byte(0xFFu8); le_b.push_byte(0xFEu8)
+        l1_push_u16le(mut le_b, "x\nTAIL\n")
+        std.sys.Fs.write(std.path.join(root, le_reg), le_b.into_vec())?
+        let le_nb: std.bytes.Bytes = make_cstr_bytes(std.bytes.of_str(le_reg))
+        let le_load: Load = lean_read_in_dir(dir, le_nb, 0, le_reg.len, mut scratch, policy, true)
+        let le_tag: LoadTag = close_load(move le_load)
+        assert (le_tag is LoadTag.Whole) && std.bytes.eq(scratch.view_of(), b"x\nTAIL\n")
+
+        let be_reg: str = "utf16be_reg.txt"
+        let be_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+        be_b.push_byte(0xFEu8); be_b.push_byte(0xFFu8)
+        let be_text: str = "x\nTAIL\n"
+        for i in 0..be_text.len {
+            be_b.push_byte(0u8)
+            be_b.push_byte(be_text.byte(i))
+        }
+        std.sys.Fs.write(std.path.join(root, be_reg), be_b.into_vec())?
+        let be_nb: std.bytes.Bytes = make_cstr_bytes(std.bytes.of_str(be_reg))
+        let be_load: Load = lean_read_in_dir(dir, be_nb, 0, be_reg.len, mut scratch, policy, true)
+        let be_tag: LoadTag = close_load(move be_load)
+        assert (be_tag is LoadTag.Whole) && std.bytes.eq(scratch.view_of(), b"x\nTAIL\n")
+
+        // 9. Non-BOM 0xEF prefix is preserved and read to EOF.
+        let t10: LoadTag = close_load(l1_read_fifo_chunks(
+            dir, root, "nonbom.fifo",
+            "/usr/bin/env printf '\\357'; sleep 0.15; /usr/bin/env printf 'AB\\n'",
+            mut scratch, policy,
+        )?)
+        assert (t10 is LoadTag.Whole) && scratch.len() == 4 && scratch.byte(0) == 0xEFu8 && std.bytes.eq(scratch.view_of()[1..4], b"AB\n")
+
+        // 10. expect_reg=false also reads past the short UTF-8 BOM head to EOF.
+        let noreg: ReadPolicy = ReadPolicy { binary: .Check, encoding: .Auto, known_size: .None, expect_reg: false }
+        let t11: LoadTag = close_load(l1_read_fifo_chunks(
+            dir, root, "utf8_short_noreg.fifo",
+            "/usr/bin/env printf '\\357\\273\\277x\\n'; sleep 0.15; /usr/bin/env printf 'TAIL\\n'",
+            mut scratch, noreg,
+        )?)
+        assert (t11 is LoadTag.Whole) && std.bytes.eq(scratch.view_of(), b"x\nTAIL\n")
+    }
+}
+
+test "find_uni_fold_small 2-needle tail with fwd_pad falls back to scalar" {
+    let n0_opt: Option<FoldNeedle> = build_fold_needle(b"\xC3\xA9abz")
+    let n1_opt: Option<FoldNeedle> = build_fold_needle(b"\xC3\xBCcdq")
+    let .Some(n0) = n0_opt else { assert false; return }
+    let .Some(n1) = n1_opt else { assert false; return }
+    assert n0.has_sec && n0.sec_off > n0.anchor_min_off
+    let min_off: u64 = if n0.anchor_min_off < n1.anchor_min_off { n0.anchor_min_off } else { n1.anchor_min_off }
+    let fwd0: u64 = n0.sec_off - n0.anchor_min_off
+    let fwd1: u64 = if n1.has_sec && n1.sec_off > n1.anchor_min_off { n1.sec_off - n1.anchor_min_off } else { 0u64 }
+    let fwd_pad: u64 = if fwd0 > fwd1 { fwd0 } else { fwd1 }
+    assert fwd_pad > 0u64
+    let fns: [FoldNeedle; 2] = [n0, n1]
+    for rem in 64u64..=(64u64 + fwd_pad + 2u64) {
+        let total: u64 = min_off + rem
+        let miss: Vec<u8> = Vec.filled(total, '.')
+        assert find_uni_fold_small(miss.view_of(), 0u64, total, fns, false) is .None
+        let hit: Vec<u8> = Vec.filled(total, '.')
+        let pos: u64 = total - 5u64
+        // Uppercase "ÉABZ" at tail so scalar fallback must match it.
+        hit[pos] = 0xC3u8
+        hit[pos + 1u64] = 0x89u8
+        hit[pos + 2u64] = 'A'
+        hit[pos + 3u64] = 'B'
+        hit[pos + 4u64] = 'Z'
+        let got: Option<Submatch> = find_uni_fold_small(hit.view_of(), 0u64, total, fns, false)
+        assert got is .Some(sm) && sm.start == pos && sm.end == pos + 5u64
+    }
+}
+
+test "align_up_read_block rounds up to READ_BLOCK and clamps to size" {
+    assert align_up_read_block(0u64, HUGE) == 0u64
+    assert align_up_read_block(1u64, HUGE) == READ_BLOCK
+    assert align_up_read_block(READ_BLOCK - 1u64, HUGE) == READ_BLOCK
+    assert align_up_read_block(READ_BLOCK, HUGE) == READ_BLOCK
+    assert align_up_read_block(READ_BLOCK + 1u64, HUGE) == READ_BLOCK * 2u64
+    assert align_up_read_block(HUGE - 1u64, HUGE) == HUGE
+    assert align_up_read_block(HUGE, HUGE) == HUGE
+    assert align_up_read_block(HUGE + 99u64, HUGE) == HUGE
+    assert align_up_read_block(READ_BLOCK + 5u64, READ_BLOCK + 10u64) == READ_BLOCK + 10u64
+}
+
+test "SmallQuad shared-pair SIMD matches scalar scan" {
+    let sets: [Vec<Vec<u8>>] = [
+        [text("500"), text("501"), text("502"), text("503")],
+        [text("500"), text("501"), text("502"), text("404")],
+        [text("500"), text("501"), text("404"), text("302")],
+        [text("500"), text("404"), text("302"), text("200")],
+        [text("5a"), text("5b"), text("5c"), text("5d")],
+        [text("q0x"), text("q1x"), text("q2x"), text("q3x")],
+    ]
+    let offs: [u64] = [0u64, 1u64, 31u64, 32u64, 33u64, 63u64, 64u64, 65u64, 127u64, 128u64, 129u64]
+    let decoy: [u8] = b"504 509 5x 409 309 209 q0y q9x 50 "
+    for ns in sets {
+        let plan: AltPlan = AltPlan.build(ns.clone(), false)
+        let .Some(sq) = plan.small_quad else { assert false; return }
+        let slot: [u8] = plan.slot.view_of()
+        let miss: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+        while miss.len() < 300u64 { miss.push_bytes(decoy) }
+        let mv: [u8] = miss.view_of()
+        assert alt_next_quad_exact(mv, 0u64, sq, plan, false) is .None
+        assert alt_next_quad_exact(mv, 0u64, sq, plan, true) is .None
+        for needle in ns {
+            let nv: [u8] = needle.view_of()
+            for off in offs {
+                let hay: std.bytes.Bytes = std.bytes.Bytes.with_capacity(off + nv.len() + 200u64)
+                for k in 0u64..off { hay.push_byte(if k % 3u64 == 0u64 { '5' } else { '.' }) }
+                hay.push_bytes(nv)
+                for _k in 0u64..160u64 { hay.push_byte('.') }
+                let hv: [u8] = hay.view_of()
+                let starts: u64 = hv.len() - plan.min_len + 1u64
+                for word in [false, true] {
+                    let want: Option<Submatch> = alt_scan_scalar(hv, 0u64, starts, plan, slot, word)
+                    let got: Option<Submatch> = alt_next_quad_exact(hv, 0u64, sq, plan, word)
+                    match (want, got) {
+                        (.None, .None) => (),
+                        (.Some(w), .Some(g)) => {
+                            assert g.start == w.start
+                            assert g.end == w.end
+                        },
+                        _ => assert false,
+                    }
+                }
+            }
+        }
+    }
+    // Pin preconditions on shared-pair sets and cover !has_c2, <32-byte tails, EOF hits, and from > 0.
+    let p50x: AltPlan = AltPlan.build([text("500"), text("501"), text("502"), text("503")], false)
+    let .Some(sq50x) = p50x.small_quad else { assert false; return }
+    assert sq50x.a0 == sq50x.a1 && sq50x.a0 == sq50x.a2 && sq50x.a0 == sq50x.a3
+    assert sq50x.b0 == sq50x.b1 && sq50x.b0 == sq50x.b2 && sq50x.b0 == sq50x.b3
+    assert sq50x.rare_c0
+    assert sq50x.has_c2
+    let pqx: AltPlan = AltPlan.build([text("q0x"), text("q1x"), text("q2x"), text("q3x")], false)
+    let .Some(sqqx) = pqx.small_quad else { assert false; return }
+    assert sqqx.a0 == sqqx.a1 && sqqx.a0 == sqqx.a2 && sqqx.a0 == sqqx.a3
+    assert sqqx.b0 == sqqx.b1 && sqqx.b0 == sqqx.b2 && sqqx.b0 == sqqx.b3
+    assert sqqx.rare_c0
+    assert sqqx.has_c2
+    let p2: AltPlan = AltPlan.build([text("50"), text("500"), text("501"), text("502")], false)
+    let .Some(sq2) = p2.small_quad else { assert false; return }
+    assert sq2.a0 == sq2.a1 && sq2.a0 == sq2.a2 && sq2.a0 == sq2.a3
+    assert sq2.b0 == sq2.b1 && sq2.b0 == sq2.b2 && sq2.b0 == sq2.b3
+    assert sq2.rare_c0
+    assert !sq2.has_c2
+    let tiny: [u8] = b"x50 50"
+    let .Some(t_any) = alt_next_quad_exact(tiny, 0u64, sq2, p2, false) else { assert false; return }
+    assert t_any.start == 1u64
+    assert t_any.end == 3u64
+    let .Some(t_word) = alt_next_quad_exact(tiny, 0u64, sq2, p2, true) else { assert false; return }
+    assert t_word.start == 4u64
+    assert t_word.end == 6u64
+    let .Some(t_from) = alt_next_quad_exact(tiny, 2u64, sq2, p2, false) else { assert false; return }
+    assert t_from.start == 4u64
+    assert t_from.end == 6u64
+    assert alt_next_quad_exact(tiny, 5u64, sq2, p2, false) is .None
+    // >64-byte haystack with an earlier match skipped by `from > 0` and a match at exact EOF.
+    let tail_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    tail_buf.push_bytes(b"500 ")
+    for _k in 0u64..70u64 { tail_buf.push_byte('.') }
+    tail_buf.push_bytes(b"509.503")
+    let tv: [u8] = tail_buf.view_of()
+    let .Some(tail_hit) = alt_next_quad_exact(tv, 3u64, sq50x, p50x, true) else { assert false; return }
+    assert tail_hit.start == tv.len() - 3u64
+    assert tail_hit.end == tv.len()
+    assert alt_next_quad_exact(b"509 502", 0u64, sq50x, p50x, true) is .Some(Submatch { start: 4u64, end: 7u64 })
+    assert alt_next_quad_exact(b"509 502", 5u64, sq50x, p50x, false) is .None
+}

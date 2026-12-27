@@ -1,0 +1,187 @@
+/// Aliasing-safe read-only view of a shared-memory file (for example a SQLite WAL `-shm` index)
+/// that another process may write while this process reads it.
+///
+/// Unlike [[std.ReadMap]], this type never hands out a plain `[u8]` slice: every read goes
+/// through a bounds-checked atomic load ([[std.SharedReadMap.load_u32_le]],
+/// [[std.SharedReadMap.load_u64_le]], [[std.SharedReadMap.copy_out]]) so LLVM never assumes the
+/// underlying bytes are immutable. It uniquely owns its mapping (or in-memory snapshot on virtual
+/// `Fs` layers) until [[std.SharedReadMap.close]].
+///
+/// `SystemFs` maps `PROT_READ | MAP_SHARED`, so another process or descriptor writing the file
+/// stays visible. Aligned word reads and `copy_out`'s aligned interior use one atomic load while
+/// unaligned loads and `copy_out`'s head/tail assemble atomic byte loads; a multi-word `copy_out`
+/// can still observe a torn mixture under concurrent modification. A concurrent truncation of
+/// the mapped file can raise the host `SIGBUS` on access (not an `IoError`). `MemFs`/`SimFs`
+/// return point-in-time snapshots of the open descriptor's bytes.
+namespace std;
+
+/// Linear aliasing-safe read-only mapping returned by `std.sys.Fs.mmap_shm_ro_fd`: a shared
+/// host mapping on `SystemFs`, or an owned in-memory snapshot on virtual `Fs` layers.
+pub linear struct std.SharedReadMap {
+    priv is_mapped: bool,
+    priv addr: u64,
+    priv bytes: u64,
+    priv mem: std.bytes.Bytes,
+}
+
+@inline
+priv fn shared_map_from_raw(addr: u64, bytes: u64) -> std.SharedReadMap {
+    std.SharedReadMap { is_mapped: true, addr, bytes, mem: std.bytes.Bytes.new() }
+}
+
+@inline
+pub fn std.SharedReadMap.empty() -> std.SharedReadMap {
+    std.SharedReadMap { is_mapped: false, addr: 0u64, bytes: 0u64, mem: std.bytes.Bytes.new() }
+}
+
+/// Wraps an owned `Bytes` snapshot as an in-memory `SharedReadMap` (used by virtual `Fs` layers).
+@inline
+pub fn std.SharedReadMap.from_bytes(move mem: std.bytes.Bytes) -> std.SharedReadMap {
+    let n: u64 = mem.len()
+    std.SharedReadMap { is_mapped: false, addr: 0u64, bytes: n, mem }
+}
+
+/// Copies `bytes` into an owned point-in-time in-memory `SharedReadMap` snapshot (used by
+/// virtual `Fs` layers; later writes to the virtual file do not change it).
+pub fn std.SharedReadMap.from_vec(bytes: Vec<u8>) -> std.SharedReadMap {
+    let mem: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    mem.push_bytes(bytes.view_of())
+    std.SharedReadMap.from_bytes(move mem)
+}
+
+/// Whether reads observe the shared file live (a `SystemFs` `MAP_SHARED` mapping) rather than a
+/// point-in-time snapshot taken by a virtual `Fs` layer.
+@inline
+pub fn std.SharedReadMap.is_live(m: std.SharedReadMap) -> bool { m.is_mapped }
+
+/// The mapped byte length: what every read is bounds-checked against.
+@inline
+pub fn std.SharedReadMap.len(m: std.SharedReadMap) -> u64 {
+    if m.is_mapped { m.bytes } else { m.mem.len() }
+}
+
+/// Whether `n` bytes at `offset` fit inside `len` bytes, without overflow.
+@inline
+priv fn shared_fits(len: u64, offset: u64, n: u64) -> bool { offset <= len && n <= len - offset }
+
+// The mapped accesses below are shared by [[std.SharedReadMap]] and [[std.SharedRwPin]].
+// All Blood targets are little-endian, so native atomic loads match LE byte order.
+
+/// The `u32` at `offset` in the mapping `(addr, len)`, or `0` outside it: one acquire word load
+/// at an aligned address, else four acquire byte loads that may tear.
+@inline
+@overflow(trap)
+priv fn shared_load_u32(addr: u64, len: u64, offset: u64) -> u32 {
+    if !shared_fits(len, offset, 4u64) { return 0u32 }
+    let at: u64 = addr + offset
+    if (at & 3u64) == 0u64 { return std.rt.atomic_load_at<u32>(at, std.sync.Ordering.Acquire) }
+    let out: u32 = 0u32
+    for i in 0u64..4u64 {
+        out = out | (std.rt.atomic_load_at<u8>(at + i, std.sync.Ordering.Acquire).to_u32() << (i * 8u64).to_u32())
+    }
+    out
+}
+
+/// `shared_load_u32` for a `u64`.
+@inline
+@overflow(trap)
+priv fn shared_load_u64(addr: u64, len: u64, offset: u64) -> u64 {
+    if !shared_fits(len, offset, 8u64) { return 0u64 }
+    let at: u64 = addr + offset
+    if (at & 7u64) == 0u64 { return std.rt.atomic_load_at<u64>(at, std.sync.Ordering.Acquire) }
+    let out: u64 = 0u64
+    for i in 0u64..8u64 {
+        out = out | (std.rt.atomic_load_at<u8>(at + i, std.sync.Ordering.Acquire).to_u64() << (i * 8u64))
+    }
+    out
+}
+
+/// Copies `dst.len` bytes at `offset` of the mapping `(addr, len)` into `dst` (bytewise head and
+/// tail, acquire `u64` then `u32` words between), answering `dst.len`, or `0` with `dst`
+/// untouched when the range is outside.
+@overflow(trap)
+priv fn shared_copy_out(addr: u64, len: u64, offset: u64, mut dst: [u8]) -> u64 {
+    let n: u64 = dst.len
+    if !shared_fits(len, offset, n) { return 0u64 }
+    let at: u64 = addr + offset
+    let i: u64 = 0u64
+    while i < n && ((at + i) & 7u64) != 0u64 {
+        dst[i] = std.rt.atomic_load_at<u8>(at + i, std.sync.Ordering.Acquire)
+        i += 1u64
+    }
+    while i + 8u64 <= n {
+        std.bytes.store_u64_le_slice(mut dst, i, std.rt.atomic_load_at<u64>(at + i, std.sync.Ordering.Acquire))
+        i += 8u64
+    }
+    while i + 4u64 <= n && ((at + i) & 3u64) == 0u64 {
+        std.bytes.store_u32_le_slice(mut dst, i, std.rt.atomic_load_at<u32>(at + i, std.sync.Ordering.Acquire))
+        i += 4u64
+    }
+    while i < n {
+        dst[i] = std.rt.atomic_load_at<u8>(at + i, std.sync.Ordering.Acquire)
+        i += 1u64
+    }
+    n
+}
+
+/// Reads the little-endian `u32` at byte `offset`, returning `0` when the four bytes fall
+/// outside the map. An aligned effective address uses one acquire atomic word load; an unaligned
+/// read assembles four acquire atomic byte loads and may tear under concurrent modification, so no
+/// read assumes immutability or alignment.
+@inline
+@overflow(trap)
+pub fn std.SharedReadMap.load_u32_le(m: std.SharedReadMap, offset: u64) -> u32 {
+    if m.is_mapped { return shared_load_u32(m.addr, m.bytes, offset) }
+    if !shared_fits(m.mem.len(), offset, 4u64) { return 0u32 }
+    let out: u32 = 0u32
+    for i in 0u64..4u64 {
+        out = out | (m.mem.byte(offset + i).to_u32() << (i * 8u64).to_u32())
+    }
+    out
+}
+
+/// Reads the little-endian `u64` at byte `offset`, returning `0` when the eight bytes fall
+/// outside the map. An aligned effective address uses one acquire atomic word load; an unaligned
+/// read assembles eight acquire atomic byte loads and may tear under concurrent modification, so no
+/// read assumes immutability or alignment.
+@inline
+@overflow(trap)
+pub fn std.SharedReadMap.load_u64_le(m: std.SharedReadMap, offset: u64) -> u64 {
+    if m.is_mapped { return shared_load_u64(m.addr, m.bytes, offset) }
+    if !shared_fits(m.mem.len(), offset, 8u64) { return 0u64 }
+    let out: u64 = 0u64
+    for i in 0u64..8u64 {
+        out = out | (m.mem.byte(offset + i).to_u64() << (i * 8u64))
+    }
+    out
+}
+
+/// Copies `dst.len` bytes at `offset` into caller-owned mutable `dst`, answering `dst.len`.
+/// Returns `0` and leaves `dst` untouched when the range falls outside the map (a zero-length
+/// `dst` always answers `0`). Mapped memory copies the unaligned head and tail bytewise and
+/// aligned interior spans as acquire atomic `u64` (then `u32`) loads, storing little-endian bytes
+/// matching the mapped memory; a multi-word copy can observe a torn mixture under concurrent
+/// modification.
+@inline
+@overflow(trap)
+pub fn std.SharedReadMap.copy_out(m: std.SharedReadMap, offset: u64, mut dst: [u8]) -> u64 {
+    if m.is_mapped { return shared_copy_out(m.addr, m.bytes, offset, mut dst) }
+    let n: u64 = dst.len
+    if !shared_fits(m.mem.len(), offset, n) { return 0u64 }
+    for i in 0u64..n {
+        dst[i] = m.mem.byte(offset + i)
+    }
+    n
+}
+
+/// Hands the mapping (or in-memory snapshot) back and gives the handle up: the last op, taking the
+/// handle by move so nothing can unmap it twice. An empty map needs no unmap.
+@inline
+@overflow(trap)
+pub fn std.SharedReadMap.close(move m: std.SharedReadMap) fails { std.os.Errno } {
+    match m {
+        std.SharedReadMap { is_mapped, addr, bytes, mem: _ } => if is_mapped {
+            std.rt.read_map_close_raw(addr, bytes)?
+        },
+    }
+}

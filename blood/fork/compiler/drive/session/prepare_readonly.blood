@@ -1,0 +1,1287 @@
+/// One prepared K2 evaluation shared by the read-only output verbs: `lint`, `bench` and
+/// `profile`. The capture, the bind, the close target and the check are the same steps
+/// `qv2_run` takes, with one difference: the evaluation publishes `.ReadOnly`, so a verb that
+/// only reads a proof never advances the durable K2 head. A generated benchmark driver is
+/// injected into this private capture before binding and discarded with it.
+namespace blood.drive
+
+/// One captured file's text replaced before the bind: a fix validates its own bytes in a
+/// private evaluation before it writes anything.
+pub struct Qv2Override { path: str, text: str }
+
+/// A file and package a verb adds to its private capture before the bind. Nothing here is
+/// written to the project checkout; the capture lives in the K2 store alone.
+pub struct Qv2Injection {
+    path: str
+    batch: str
+    text: str
+    pkg: blood.PkgMeta
+    /// The checkout the injection was planned against. Under `--frozen` this capture must hold
+    /// exactly those bytes beside the injected file, or the plan answers a different tree.
+    held: Map<str, blood_core.ContentDigest> = Map.new()
+}
+
+/// Everything a read verb needs after one prepared evaluation.
+pub struct Qv2Read {
+    cs: blood.query.QuerySession
+    sites: ImportSites
+    decls: Vec<V2Decl>
+    program: blood.drive_core.PkgProgram
+    request: blood.query.QueryRequest
+    roots: Vec<V2Root>
+    /// Every definition the prepared store admits, by identity: a reader resolves a name once
+    /// here instead of trusting a second lookup at another pin.
+    entries: Vec<blood_core.DefEntry>
+    /// The digest of each file's bytes as this evaluation captured them, before any override:
+    /// a writer compares against it so an edit lands only on the bytes that were checked.
+    observed: Map<str, blood_core.ContentDigest>
+    /// Whether std came from the mounted library pack rather than this checkout: only then is a
+    /// `.Std` definition someone else's code that lint and bench never report on.
+    mounted_std: bool
+    root: str
+    db: str
+    target: str
+    records: u64
+    /// Precomputed `unwired_export` wiring when scoped lint already settled Phase 2 over a
+    /// closed reverse-dependency package set.
+    priv wiring: Option<Map<blood_core.DefId, blood.lint.Wiring>> = Option.None
+}
+
+fn qv2_override_text(overrides: [Qv2Override], path: str) -> Option<str> {
+    for o in overrides { if o.path == path { return Option<str>.Some(o.text.clone()) } }
+    Option<str>.None
+}
+
+fn qv2_b2b_qfault(fault: blood.query.QueryFault, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    qv2_host_refused(HostRefusal { text: qv2_query_fault_text(fault) }, fmt, 2u8)
+}
+
+/// Whether `now`, less the injected `extra` file, holds exactly the files and digests of `held`.
+fn qv2_b2b_same_tree(held: Map<str, blood_core.ContentDigest>, now: Map<str, blood_core.ContentDigest>, extra: str) -> bool {
+    let n = if now.contains(extra) { now.len() - 1 } else { now.len() }
+    if n != held.len() { return false }
+    for path in held.keys_view() {
+        if now.lookup(path) != held.lookup(path) { return false }
+    }
+    true
+}
+
+/// A store or host fault, as one JSON document under `--json`.
+fn qv2_b2b_host_fault(text: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    qv2_host_refused(HostRefusal { text: text.clone() }, fmt, 2u8)
+}
+
+/// A refused evaluation, rendered the way `blood check` renders it: the same diagnostics with
+/// their source spans, and under `--json` the same one report document.
+fn qv2_b2b_verdict(mut read: Qv2Read, fmt: blood.diag.RenderFormat, verb: str) -> blood.diag.Rendered needs { std.sys.Fs } {
+    let contexts = query_issue_contexts(mut read.cs, read.sites)
+    if fmt is blood.diag.RenderFormat.Json { return qv2_json(mut read.cs, read.records, read.request, contexts, []) }
+    qv2_render_verdict(read.cs.result.issues.view_of(), fmt, verb, contexts)
+}
+
+/// Every runtime helper this checkout declares, as a root the close cone walks. The same set
+/// `qv2_runtime` collects, read from the prepared declarations the bind just registered.
+priv fn qv2_b2b_close_target(mut owner: blood.store_v2.Session, sites: ImportSites, decls: [V2Decl], mut request: blood.query.QueryRequest, fmt: blood.diag.RenderFormat) -> Result<str, blood.diag.Rendered> needs { std.sys.Fs } {
+    let key = blood.query.close_target_key()
+    let raw = request.parameters.get_cloned(key) ?? return .Err(qv2_host_refused(HostRefusal { text: "missing target" }, fmt, 2u8))
+    let target = blood_core.unpacked<blood.query.CloseTarget>(raw) ?? return .Err(qv2_host_refused(HostRefusal { text: "invalid target" }, fmt, 2u8))
+    let closed = if sites.reuse is .Some((_, runtime)) {
+        blood.query.CloseTarget { runtime: runtime.clone(), ..target }
+    } else if sites.library.catalog is .Some(c) {
+        blood.query.CloseTarget { runtime: c.runtime.clone(), ..target }
+    } else { qv2_b2b_runtime(mut owner, decls, target) }
+    request.parameters.insert(key, blood_core.packed(closed))
+    .Ok(move closed.triple)
+}
+
+fn qv2_b2b_runtime(
+    mut owner: blood.store_v2.Session,
+    decls: [V2Decl],
+    move target: blood.query.CloseTarget,
+) -> blood.query.CloseTarget needs { std.sys.Fs } {
+    collect_std_runtime_roots(mut owner, decls, move target)
+}
+
+/// How a verb names its link roots.
+pub enum Qv2Roots {
+    /// Exact non-test definitions a `--prove` target resolved. None keeps the workspace scope.
+    Defs(Vec<blood_core.DefName>)
+    /// Every non-test declaration with one of these dotted names, such as a generated driver's
+    /// entry. None keeps the workspace scope.
+    Named(Vec<str>)
+    /// The one definition a user's target names, resolved against the declarations before any
+    /// evaluation: none is `not_found` and one per package is `ambiguous_target`, each refused
+    /// in `verb`'s own words, never an empty selection.
+    Entry { name: str, verb: str }
+    /// All ordered `@export` functions in a package, directory, namespace, or single-symbol
+    /// library scope, matching `blood build --cdylib`. Anchors the link product on the first export
+    /// and sets `CloseTarget.exports` so the full `@export` closure is closed.
+    Cdylib { target: str }
+}
+
+/// Why an entry names no single definition: nothing, or these workspace-root-relative `<path>` candidates.
+enum Qv2Miss { NotFound, Ambiguous(Vec<str>) }
+
+/// A verb's refusal of its own request, as one JSON document under `--json`.
+fn qv2_b2b_refusal(verb: str, kind: str, message: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    match fmt {
+        blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => blood.diag.Rendered { text: "$verb: $message\n", code: 1u8 }
+        blood.diag.RenderFormat.Json => blood.diag.Rendered.json(blood.diag.ErrorJson { ok: false, error: kind.clone(), message: message.clone() }, 1u8)
+    }
+}
+
+/// An entry that names no single definition, refused in its verb's words.
+fn qv2_b2b_missed(verb: str, name: str, miss: Qv2Miss, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    match miss {
+        Qv2Miss.NotFound => qv2_b2b_refusal(verb, "not_found", "no definition named `$name`", fmt)
+        Qv2Miss.Ambiguous(cands) => qv2_b2b_refusal(verb, "ambiguous_target", "`$name` is declared by more than one package: ${std.text.join(cands, ", ")}", fmt)
+    }
+}
+
+/// One non-test candidate for exact dotted-name entry ranking, shared by [[qv2_b2b_entry_hits]]
+/// and `lint --dead --entry`.
+priv struct Qv2EntryCandidate {
+    priv idx: u64
+    priv name: blood_core.DefName
+    priv store_name: str
+}
+
+/// Deduplicate exact-name entry candidates by visibility (`name` for public, `store_name` for
+/// private) and prefer public declarations over another package's `priv` helper.
+priv fn qv2_rank_entry_candidates(candidates: [Qv2EntryCandidate]) -> Vec<u64> {
+    let pubs: Vec<u64> = []
+    let privs: Vec<u64> = []
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        if blood.ingest.vis_is_private(c.store_name) {
+            if !(for h in privs { if candidates[h].store_name == c.store_name { break true } } else { false }) { privs.push(i) }
+        } else {
+            if !(for h in pubs { if candidates[h].name == c.name { break true } } else { false }) { pubs.push(i) }
+        }
+    }
+    let won = if pubs.len() != 0 { move pubs } else { move privs }
+    [candidates[i].idx for i in won]
+}
+
+priv fn qv2_b2b_entry_hits(decls: [V2Decl], name: str) -> Vec<u64> {
+    let candidates: Vec<Qv2EntryCandidate> = []
+    for i in 0..decls.len() {
+        let d = decls[i]
+        if d.is_test || blood.declared_join(d.name.ns, d.name.label) != name { continue }
+        candidates.push(Qv2EntryCandidate { idx: i, name: d.name.clone(), store_name: d.store_name.clone() })
+    }
+    qv2_rank_entry_candidates(candidates.view_of())
+}
+
+/// The one non-test declaration whose dotted name is `name`: a unique public declaration wins over
+/// another package's `priv` helper, and two declarations at the winning visibility are two
+/// definitions, never one root. `d.path` is already workspace-root-relative.
+priv fn qv2_b2b_entry(decls: [V2Decl], name: str) -> Result<u64, Qv2Miss> {
+    let hits = qv2_b2b_entry_hits(decls, name)
+    if hits.len() == 0 {
+        let norm = normalize_raw_ident_path(name)
+        if norm != name { hits = qv2_b2b_entry_hits(decls, norm) }
+    }
+    if hits.len() == 0 { return Result<u64, Qv2Miss>.Err(Qv2Miss.NotFound) }
+    if hits.len() > 1 {
+        let cands: Vec<str> = [if decls[h].path != "" { decls[h].path.clone() } else { decls[h].name.pkg.clone() } for h in hits]
+        let ord = blood.sort_order<str>(cands)
+        return Result<u64, Qv2Miss>.Err(Qv2Miss.Ambiguous([cands[i].clone() for i in ord]))
+    }
+    Result<u64, Qv2Miss>.Ok(hits[0])
+}
+
+/// The `.Link` roots a verb asked for, resolved by package/namespace/label from the prepared
+/// declarations. A generated file the capture supplied has no project path to inspect for
+/// native inputs, so it links with the empty spec its own source requires. `takes_tests` controls
+/// whether `PkgNativeResolver.resolve` includes `allow_ffi: true` local `test_deps` (derived from
+/// the loaded program's `LoadPurpose`).
+fn qv2_b2b_roots(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.store_v2.Session, mut request: blood.query.QueryRequest, roots: Qv2Roots, decls: [V2Decl], injected: str, fmt: blood.diag.RenderFormat, takes_tests: bool) -> Result<Vec<V2Root>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    let picked: Vec<u64> = match roots {
+        Qv2Roots.Defs(wanted) => {
+            if wanted.len() == 0 { return Result<Vec<V2Root>, blood.diag.Rendered>.Ok([]) }
+            let exact = Set.new<blood_core.DefName>()
+            for name in wanted { let _ = exact.insert(name.clone()) }
+            [
+                i
+                for i in 0..decls.len()
+                if !decls[i].is_test && exact.contains(decls[i].name)
+            ]
+        }
+        Qv2Roots.Named(names) => {
+            // A verb that reads the whole workspace asks for no root and keeps the workspace scope.
+            if names.len() == 0 { return Result<Vec<V2Root>, blood.diag.Rendered>.Ok([]) }
+            let wanted = Set.new<str>()
+            for n in names { let _ = wanted.insert_str_view(n) }
+            [i for i in 0..decls.len() if !decls[i].is_test && wanted.contains(blood.declared_join(decls[i].name.ns, decls[i].name.label))]
+        }
+        Qv2Roots.Entry { name, verb } => match qv2_b2b_entry(decls, name) {
+            Result.Ok(value) => [value]
+            Result.Err(error) => return Result<Vec<V2Root>, blood.diag.Rendered>.Err(qv2_b2b_missed(verb, name, error, fmt))
+        }
+        Qv2Roots.Cdylib { .. } => return Result<Vec<V2Root>, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: "cdylib roots require qv2_b2b_prepare_at" }, fmt, 2u8))
+    }
+    let key = blood.query.close_target_key()
+    let raw = match request.parameters.get_cloned(key) {
+        Option.Some(value) => value
+        Option.None => return Result<Vec<V2Root>, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: "missing target" }, fmt, 1u8))
+    }
+    let target = blood_core.unpacked<blood.query.CloseTarget>(raw) ?? return Result<Vec<V2Root>, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: "invalid target" }, fmt, 1u8))
+    let selected: Vec<V2Root> = []
+    let products: Vec<blood_core.Product> = []
+    // Populate CloseTarget only when every selected root shares one identical non-empty
+    // `(ffi_packages, native_callbacks)` scope (e.g. `Entry`, same-package `Named`, or `Defs`),
+    // never unioning FFI grants or callbacks across unrelated packages in multi-package `Named`.
+    let scope_seen = false
+    let scope_uniform = true
+    let shared_ffi_pkgs: Vec<str> = []
+    let shared_native_cbs: Vec<str> = []
+    // Keep in-invocation memoization only; pass Option.None so no persistent FFI symbol cache is read.
+    let resolver = blood.drive_core.PkgNativeResolver.new(root, Option.None)
+    for i in picked {
+        let d = decls[i]
+        let full = blood.declared_join(d.name.ns, d.name.label)
+        let id = try { qv2_id(mut owner, d.name)? } catch { error => return Result<Vec<V2Root>, blood.diag.Rendered>.Err(qv2_host_refused(error, fmt, 1u8)) }
+        let product = blood.query.member_product(id, blood_core.Phase.Link)
+        products.push(product)
+        let (root_ffi, root_cbs, native): (Vec<str>, Vec<str>, blood.emit.NativeLinkSpec) = if d.path == injected {
+            ([], [], blood.emit.NativeLinkSpec {})
+        } else {
+            let l = try {
+                resolver.resolve(mut disk, d.path, target.triple, takes_tests)?
+            } catch { err => return Result<Vec<V2Root>, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: qv2_workspace_fault_text(err) }, fmt, 1u8)) }
+            let rf: Vec<str> = if l.native_callbacks.len() != 0 { std.mem.take(mut l.ffi_packages) } else { [] }
+            let rc: Vec<str> = if l.native_callbacks.len() != 0 { std.mem.take(mut l.native_callbacks) } else { [] }
+            (move rf, move rc, blood.emit.native_link_from_spec(move l))
+        }
+        if !scope_seen {
+            scope_seen = true
+            shared_ffi_pkgs = move root_ffi
+            shared_native_cbs = move root_cbs
+        } else if scope_uniform && (shared_ffi_pkgs != root_ffi || shared_native_cbs != root_cbs) {
+            scope_uniform = false
+            shared_ffi_pkgs = []
+            shared_native_cbs = []
+        }
+        selected.push(V2Root { product, name: move full, native })
+    }
+    if products.len() == 0 { return Result<Vec<V2Root>, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: "no matching definitions", reason: .EmptySelection }, fmt, 1u8)) }
+    if scope_uniform && shared_native_cbs.len() != 0 {
+        qv2_set_native_target(mut request, move target, move shared_ffi_pkgs, move shared_native_cbs)
+    }
+    request.scope = blood.query.QueryScope.Roots(products)
+    Result<Vec<V2Root>, blood.diag.Rendered>.Ok(selected)
+}
+
+priv fn qv2_b2b_cdylib_roots(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    mut owner: blood.store_v2.Session,
+    mut request: blood.query.QueryRequest,
+    decls: Vec<V2Decl>,
+    program: blood.drive_core.PkgProgram,
+    tgt: str,
+    fmt: blood.diag.RenderFormat,
+) -> Result<Vec<V2Root>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    // Under --frozen, discovery kept `.Test` batches so drift validation matches the full head;
+    // exclude declarations from `.Test` batch files so test-only `@export` items never enter the
+    // library closure (matching `blood build --cdylib`).
+    let prod_decls: Vec<V2Decl> = if blood.drive_core.load_purpose_takes_tests(program.purpose) {
+        let test_paths = Set.new<str>()
+        for f in program.files.view_of() {
+            if f.is_test { let _ = test_paths.insert_str_view(f.path) }
+        }
+        [d.clone() for d in decls if d.path == "" || !test_paths.contains(d.path)]
+    } else {
+        decls
+    }
+    let key = blood.query.close_target_key()
+    let raw = match request.parameters.get_cloned(key) {
+        Option.Some(value) => value
+        Option.None => return Result<Vec<V2Root>, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: "missing target" }, fmt, 1u8))
+    }
+    let target = blood_core.unpacked<blood.query.CloseTarget>(raw) ?? return Result<Vec<V2Root>, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: "invalid target" }, fmt, 1u8))
+    let triple = target.triple.clone()
+    let scope = try { qv2_library_exports(mut owner, prod_decls, program, tgt, false, triple)? } catch {
+        error => return Result<Vec<V2Root>, blood.diag.Rendered>.Err(qv2_host_refused(error, fmt, 1u8))
+    }
+    let closed = blood.query.CloseTarget { exports: scope.exports.clone(), ..target }
+    let anchor = scope.exports[0u64]
+    let .Some(apath) = move scope.anchor_path else {
+        return Result<Vec<V2Root>, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: "library root resolution names no admitted definition" }, fmt, 1u8))
+    }
+    let link = if apath == "" { blood.drive_core.LinkSpec {} } else {
+        try {
+            blood.drive_core.pkg_native_link(mut disk, root, apath, triple, program.purpose)?
+        } catch {
+            err => return Result<Vec<V2Root>, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: qv2_workspace_fault_text(err) }, fmt, 1u8))
+        }
+    }
+    let product = blood.query.member_product(anchor, blood_core.Phase.Link)
+    let native = qv2_library_link(mut request, move closed, move link, product, scope.consts.view_of())
+    let root_name = if scope.canonical_name != "" { scope.canonical_name } else { tgt.clone() }
+    .Ok([V2Root { product, name: root_name, native }])
+}
+
+/// `qv2_b2b_prepare_at` with every root named by its dotted name.
+pub fn qv2_b2b_prepare(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    cmd: Command,
+    roots: Vec<str>,
+    inject: Option<Qv2Injection>,
+    overrides: Vec<Qv2Override>,
+    mut prof: blood.drive_core.RunProfile,
+) -> Result<Qv2Read, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    qv2_b2b_prepare_at(inv, root, mut lib, identity, cmd, Qv2Roots.Named(roots.clone()), inject, overrides, mut prof)?
+}
+
+priv fn qv2_b2b_open_err(err: AdmitOpenError, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    match err {
+        .MissingHead => qv2_host_refused(HostRefusal { text: FROZEN_MISSING_HEAD_MESSAGE }, fmt, 1u8)
+        .OpenFailed { message } => qv2_host_refused(HostRefusal { text: "the store cannot be opened: $message" }, fmt, 2u8)
+        .WrongBranch => qv2_host_refused(HostRefusal { text: "this store belongs to another branch" }, fmt, 2u8)
+        .StaleBacking => qv2_host_refused(HostRefusal { text: STALE_BACKING_MESSAGE }, fmt, 2u8)
+        .Superseded => qv2_host_refused(HostRefusal { text: SUPERSEDED_MSG }, fmt, 2u8)
+    }
+}
+
+priv fn prepare_observed_digests(capture: QueryCapture) -> Map<str, blood_core.ContentDigest> {
+    let observed = Map.new<str, blood_core.ContentDigest>()
+    for i in 0..capture.digests.len() {
+        if i < capture.delta.ops.len() && capture.delta.ops[i] is .Upsert { unit } {
+            observed.insert_str_view(unit.path, capture.digests[i])
+        }
+    }
+    observed
+}
+
+priv fn prepare_apply_overrides(mut capture: QueryCapture, overrides: [Qv2Override]) {
+    if overrides.len() == 0 { return }
+    for i in 0..capture.delta.ops.len() {
+        if capture.delta.ops[i] is .Upsert { unit } {
+            let Option.Some(text) = qv2_override_text(overrides, unit.path) else { continue }
+            if i < capture.digests.len() {
+                capture.digests[i] = blood.query.as_digest(blood.ingest.source_digest(text))
+            }
+            // Clear `omitted` so `checkout_edit_with_disk` binds `text` instead of re-reading disk.
+            let _ = capture.omitted.remove(i)
+            capture.delta.ops[i] = .Upsert {
+                unit: blood.ingest.SourceUnit {
+                    path: unit.path.clone(), batch: unit.batch.clone(), text,
+                    default_ns: unit.default_ns.clone(),
+                },
+            }
+        }
+    }
+}
+
+/// Prepare one checkout for a read-only verb, at `root`, with `roots` selected before the
+/// check (a `.Link` product is only produced for a selected root). `inject` adds a generated
+/// file and its package to the private capture before binding; it never reaches the checkout.
+pub fn qv2_b2b_prepare_at(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    cmd: Command,
+    roots: Qv2Roots,
+    inject: Option<Qv2Injection>,
+    overrides: Vec<Qv2Override>,
+    mut prof: blood.drive_core.RunProfile,
+) -> Result<Qv2Read, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    match qv2_b2b_prepare_with_program(inv, root, mut lib, identity, cmd, roots, inject, overrides, .None, .CreateIfMissing, mut prof)? {
+        .Ok(read) => .Ok(read)
+        .Err(.StageRejected { rendered, .. } | .Fatal(rendered)) => .Err(rendered)
+    }
+}
+
+/// Separates source/overlay staging rejections (carrying pre-override `observed` digests so callers
+/// can still detect concurrent edits) from fatal host, capture, store, and query failures.
+priv enum Qv2PrepareError {
+    StageRejected { rendered: blood.diag.Rendered, observed: Map<str, blood_core.ContentDigest> }
+    Fatal(blood.diag.Rendered)
+}
+
+/// Like [[qv2_b2b_prepare_at]], optionally reusing a pre-discovered `PkgProgram` (such as
+/// `pkg_discover_tool`'s strict walk) and opening an existing store strictly via
+/// `admit_open_frozen` when `head_mode` is `.RequireExisting` (no directory creation or writer
+/// init, while still allowing ephemeral overlays ahead of `HEAD`).
+priv fn qv2_b2b_prepare_with_program(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    cmd: Command,
+    roots: Qv2Roots,
+    inject: Option<Qv2Injection>,
+    overrides: Vec<Qv2Override>,
+    move program_override: Option<blood.drive_core.PkgProgram>,
+    head_mode: StoreHeadMode,
+    mut prof: blood.drive_core.RunProfile,
+) -> Result<Qv2Read, Qv2PrepareError> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    if inv.read_only_store { lib.frozen = true }
+    let fmt = inv.format
+    let disk = blood.drive_core.system_disk()
+    let request = qv2_request(inv.db, cmd, identity)
+    request.copy_answers = false
+    request.profile = blood.drive_core.RunProfile.record_file_sub_stages(prof)
+    let std_cache = lib.pack_path(request.mode)
+    let is_cdylib_profile = roots is Qv2Roots.Cdylib { .. }
+    let include_tests = if is_cdylib_profile { inv.read_only_store } else { qv2_wants_tests(cmd, inv.read_only_store) }
+    let oracle = blood.drive.admit.OracleMode.from_cache(request.mode)
+    let policy = if inv.read_only_store { blood.drive.admit.AdmitPolicy.frozen_with(oracle) }
+        else { blood.drive.admit.AdmitPolicy.ephemeral(oracle) }
+    // Read `sources.stat` without writing it (neither `Frozen` nor `Ephemeral` holds a `WriteCap`).
+    let loaded_stats = admit_load_stats(mut disk, request.cache_dir, root, policy)
+    let reuse = loaded_stats.reuse
+    let stats = move loaded_stats.cache
+    // Mirror `qv2_run` (`session/execute.blood`): bracket pre/post discovery manifest hashes so a
+    // concurrent manifest edit yields `None` and fails closed as frozen drift on projection.
+    let (manifest_hash, program) = match move program_override {
+        .Some(prog) => (Option<blood.Hash>.None, prog)
+        .None => match checkout_discover_with_manifest(mut disk, root, mut stats, reuse, include_tests, inv.read_only_store && is_cdylib_profile, qv2_discover_image(identity, policy.is_frozen() || lib.frozen || head_mode is .RequireExisting, request.mode)) {
+            .Ok(value) => (value.manifest, value.program)
+            .Err(error) => return .Err(.Fatal(qv2_host_refused(HostRefusal { text: error, reason: .Workspace }, fmt, 1u8)))
+        }
+    }
+    let takes_tests = !is_cdylib_profile && blood.drive_core.load_purpose_takes_tests(program.purpose)
+    if lib.mount(mut program) is .Some(reason) {
+        return .Err(.Fatal(qv2_host_refused(HostRefusal { text: reason, reason: .Workspace }, fmt, 1u8)))
+    }
+    if reuse && roots is Qv2Roots.Cdylib { target } {
+        if admit_reload_root_manifest(mut disk, root, mut program, target, true) is .Err(text) {
+            return .Err(.Fatal(qv2_host_refused(HostRefusal { text, reason: .Workspace }, fmt, 1u8)))
+        }
+    }
+    if lib.paths.len() != 0 { request.upstream = .Some(lib.key) }
+    // Injected captures add a new package (so `checkout_edit` cannot keep the sealed layout), and
+    // frozen `--cdylib` profiles project back onto the ordinary snapshot; read full texts for both
+    // to avoid an omitted capture followed by an immediate full re-capture.
+    let reuse_capture = reuse && inject is .None && !(inv.read_only_store && is_cdylib_profile)
+    let capture = query_v2_capture_profiled(mut disk, root, program, mut stats, reuse_capture, mut prof)
+    let store_dir = k2_store_dir(inv.db)
+    // `--frozen` answers from the accepted K2 head alone: refuse a missing head before creating
+    // anything, and validate the original capture against any `BranchGreen` seal or staged
+    // checkout marker before a generated driver injection or private override mutates it.
+    let frozen_owner: Option<blood.store_v2.Session> = if policy.is_frozen() {
+        let opened = match admit_open_frozen(
+            store_dir, blood.query.K2_WRITER, inv.branch, query_std_backing(lib),
+        ) {
+            .Ok(value) => value
+            .Err(err) => return .Err(.Fatal(qv2_b2b_open_err(err, fmt)))
+        }
+        if capture.faults.len() == 0 {
+            let fq = request.clone()
+            qv2_pkg_parameters(program.names, capture.delta.pkgs, lib.packages, mut fq)
+            if admit_reject_frozen_drift(policy, 0u64, inv.db, opened, lib, capture, program, fq, cmd, root) {
+                return .Err(.Fatal(qv2_host_refused(HostRefusal { text: FROZEN_DRIFT_MESSAGE }, fmt, 1u8)))
+            }
+        }
+        Option<blood.store_v2.Session>.Some(move opened)
+    } else { Option<blood.store_v2.Session>.None }
+    if inject is .Some(add) {
+        // The generated package needs a name of its own: the binder refuses a file no named
+        // package owns, and only a named package carries its caps and entry allowance.
+        let taken = program.names.contains(add.pkg.id) || (for name in program.names.values_view() { if name == add.pkg.root { break true } } else { false })
+        if taken {
+            return .Err(.Fatal(qv2_host_refused(HostRefusal { text: "package '${add.pkg.root}' is reserved for a generated driver", reason: .Workspace }, fmt, 1u8)))
+        }
+        program.names.insert(add.pkg.id, add.pkg.root.clone())
+        capture.delta.ops.push(blood.ingest.DeltaOp.Upsert { unit: blood.ingest.SourceUnit { path: add.path.clone(), batch: add.batch.clone(), text: add.text.clone() } })
+        // Every operation keeps its digest at the same index: a refusal report binds the two.
+        capture.digests.push(blood.query.as_digest(blood.ingest.source_digest(add.text)))
+        capture.delta.pkgs.push(add.pkg.clone())
+    }
+    let observed = prepare_observed_digests(capture)
+    prepare_apply_overrides(mut capture, overrides.view_of())
+    // An injected capture is checked against the tree its plan read: the injection is this verb's
+    // own input, but every other byte must be the one the frozen discovery already accepted.
+    let drifted = match inject {
+        Option.Some(add) => inv.read_only_store && !qv2_b2b_same_tree(add.held, observed, add.path)
+        Option.None => false
+    }
+    if drifted {
+        return .Err(.Fatal(qv2_host_refused(HostRefusal { text: FROZEN_DRIFT_MESSAGE }, fmt, 1u8)))
+    }
+    let owner = match move frozen_owner {
+        Option.Some(value) => value
+        Option.None => match (match head_mode {
+            .RequireExisting => admit_open_frozen(
+                store_dir, blood.query.K2_WRITER, inv.branch, query_std_backing(lib),
+            )
+            .CreateIfMissing => {
+                let stale = admit_stale_policy(
+                    mut disk, inv.db, inv.branch, root, request.upstream,
+                )
+                admit_open_store(
+                    mut disk, policy, .Some(inv.db.clone()), store_dir, blood.query.K2_WRITER,
+                    inv.branch, .CreateIfMissing, inv.verb, query_std_backing(lib), stale,
+                )
+            }
+        }) {
+            .Ok(value) => value
+            .Err(err) => return .Err(.Fatal(qv2_b2b_open_err(err, fmt)))
+        }
+    }
+    let pre_edit_pin = blood.query.CacheStamp.of(owner)
+    request.scope = qv2_scope(cmd, program, lib.packages, request.upstream)
+    request.workers = ingest_workers()
+    qv2_pkg_parameters(program.names, capture.delta.pkgs, lib.packages, mut request)
+    if capture.faults.len() > 0 {
+        return .Err(.Fatal(qv2_refusal(.Rejected(capture.faults.clone()), owner.owner(), capture, request, fmt, inv.errors)))
+    }
+    let sites = ImportSites {}
+    let decls: Vec<V2Decl> = []
+    let workers = request.workers
+    let patch: Option<Vec<blood_core.EditOp>> = .None
+    let staged_ix: Option<CheckoutIndex> = .None
+    let changed = Set.new<str>()
+    let fallback = blood.drive_core.QueryFallback.NoFallback
+    // `demand = .Source` skips `checkout_edit_finish`'s `.Check`-only subset/lazy paths, so every
+    // `.Patch` already returns the full declaration table with `registry_is_subset == false`.
+    match admit_checkout_edit_or_recapture(
+        mut disk, root, mut owner, cmd, request, program, lib, std_cache, .Source, .Disabled,
+        reuse_capture, mut stats, mut capture, mut staged_ix, mut changed, mut prof, mut fallback,
+        mut decls, mut sites,
+    ) {
+        .Patch { ops, .. } => { patch = .Some(move ops) }
+        .Rejected(faults) => {
+            let rendered = qv2_refusal(enrich_migration_hints(disk, .Rejected(move faults)), owner.owner(), capture, request, fmt, inv.errors)
+            return .Err(.StageRejected { rendered, observed })
+        }
+        .CaptureFaults => {
+            return .Err(.Fatal(qv2_refusal(.Rejected(capture.faults.clone()), owner.owner(), capture, request, fmt, inv.errors)))
+        }
+        .Miss { recaptured } => {
+            if recaptured {
+                if policy.is_frozen() && admit_reject_frozen_drift(policy, 0u64, inv.db, owner, lib, capture, program, request, cmd, root) {
+                    return .Err(.Fatal(qv2_host_refused(HostRefusal { text: FROZEN_DRIFT_MESSAGE }, fmt, 1u8)))
+                }
+                observed = prepare_observed_digests(capture)
+                prepare_apply_overrides(mut capture, overrides.view_of())
+            }
+        }
+    }
+    if patch is .None {
+        // `QueryStd.overlay` owns which `Command` variants are eligible (`.Check`, `.Bench`, etc.).
+        patch = lib.overlay(
+            mut disk, root, std_cache, cmd, mut owner, capture.delta,
+            workers, program.names, mut decls, mut sites, capture.test_paths,
+        )
+    }
+    let imported = match move patch {
+        .Some(edits) => edits
+        .None => {
+            sites = ImportSites {}
+            decls = []
+            lib.load(mut disk, std_cache)?
+            let full_span = blood.drive_core.start_span(mut prof, .FallbackFullStage)
+            defer { let _ = blood.drive_core.finish_span(mut prof, full_span) }
+            try {
+                import_query_edits_profiled(
+                    mut owner, lib, capture.delta, .WhenClean, [], workers,
+                    program.names, mut decls, mut sites, mut prof, capture.test_paths,
+                )?
+            } catch {
+                fault => {
+                    let is_rejected = fault is .Rejected
+                    let err = qv2_refusal(
+                        enrich_migration_hints(disk, move fault), owner.owner(), capture, request, fmt, inv.errors,
+                    )
+                    if is_rejected { return .Err(.StageRejected { rendered: err, observed }) }
+                    return .Err(.Fatal(err))
+                }
+            }
+        }
+    }
+    let records = imported.len() + sites.library.records()
+    // The same guard `qv2_run` keeps: a frozen read never evaluates bytes the accepted head does
+    // not hold. A generated driver or a fix's private edit is this verb's own input, never the
+    // checkout's, and the evaluation that preceded it already held the checkout to the head.
+    if policy.is_frozen() && inject is .None && overrides.len() == 0 && records != 0 {
+        return .Err(.Fatal(qv2_host_refused(HostRefusal { text: FROZEN_DRIFT_MESSAGE }, fmt, 1u8)))
+    }
+    // Mirror `qv2_run` (`session/execute.blood`): after frozen drift validation succeeds against the full
+    // test-bearing head, project `--cdylib` back onto the ordinary snapshot so neither `.Test`
+    // `@export` roots nor `.Test`-only helpers are visible to the library graph.
+    let allow_staged = true
+    if inv.read_only_store && is_cdylib_profile && program.purpose is .Test {
+        let proj_span = blood.drive_core.start_span(mut prof, .Prepare)
+        let projected = qv2_project_frozen_ordinary(mut disk, root, blood.ingest.CommitRule.WhenClean, workers, std_cache, fmt, mut lib, mut owner, program, manifest_hash, capture, request, mut prof, mut proj_span, inv.errors)?
+        let _ = blood.drive_core.finish_span(mut prof, proj_span)
+        match move projected {
+            .Err(rendered) => return .Err(.Fatal(rendered))
+            .Ok(.Some(ord)) => {
+                program = move ord.program
+                capture = move ord.capture
+                imported = move ord.imported
+                decls = move ord.decls
+                sites = move ord.sites
+                request.scope = qv2_scope(cmd, program, lib.packages, request.upstream)
+                qv2_reset_pkg_parameters(program, capture.delta.pkgs, lib.packages, mut request)
+                request.checkout = .None
+                request.catalog = .None
+                request.proofs = .None
+                request.std_proof_dir = .None
+                allow_staged = false
+            }
+            .Ok(.None) => ()
+        }
+    }
+    let prefix = move sites.library.prefix
+    sites.library.prefix = .None
+    let _ = try { blood.query.ingest_mounted(mut owner, move imported, move prefix)? } catch {
+        fault => return .Err(.Fatal(qv2_b2b_qfault(fault, fmt)))
+    }
+    if !(cmd is .Bench { .. }) && sites.library.records() != 0 {
+        decls = k2_prepared_decls(mut owner, request.cache_dir, move decls, sites)
+    }
+    let entries = try { qv2_entries(mut owner)? } catch { fault => return .Err(.Fatal(qv2_b2b_qfault(fault, fmt))) }
+    let triple = match qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) { .Ok(v) => v, .Err(e) => return .Err(.Fatal(e)) }
+    let injected = match inject { .Some(add) => add.path.clone(), .None => "" }
+    let selected = match roots {
+        Qv2Roots.Cdylib { target: tgt } => match qv2_b2b_cdylib_roots(mut disk, root, mut owner, mut request, decls, program, tgt, fmt) {
+            Result.Ok(value) => value
+            Result.Err(error) => return .Err(.Fatal(error))
+        }
+        other => match qv2_b2b_roots(mut disk, root, mut owner, mut request, other, decls.view_of(), injected, fmt, takes_tests) {
+            Result.Ok(value) => value
+            Result.Err(error) => return .Err(.Fatal(error))
+        }
+    }
+    let staged_edit = allow_staged
+        && qv2_edited_from_staged(inv.db, pre_edit_pin, request, sites)
+    if qv2_wants_std_proofs(sites, request.upstream is .Some(_), staged_edit) {
+        lib.proofs(disk, std_cache, sites.library.prefetch.clone(), mut request)
+    }
+    lib.attach_proof_dir(std_cache, mut request)
+    let dispatch = blood.drive_core.start_span(mut prof, .Dispatch)
+    let evaluated = try {
+        Result<blood.query.QuerySession, blood.query.QueryFault>.Ok(blood.query.QuerySession.inspect(move owner, request)?)
+    } catch {
+        fault => Result<blood.query.QuerySession, blood.query.QueryFault>.Err(fault)
+    }
+    let cs = match evaluated {
+        Result.Ok(value) => value
+        Result.Err(error) => {
+            let _ = blood.drive_core.finish_span(mut prof, dispatch)
+            return .Err(.Fatal(qv2_b2b_qfault(error, fmt)))
+        }
+    }
+    let engine = cs.result.stats
+    let _ = blood.drive_core.finish_span_excluding(mut prof, dispatch, engine.wave_ns + engine.commit_ns + engine.install_ns)
+    qv2_profile_result(mut prof, engine)
+    if engine.library_changed { qv2_record_fallback(mut prof, .LibraryChanged) }
+    else if inv.read_only_store && engine.rebuilds != 0 { qv2_record_fallback(mut prof, .ReadonlyWorkspace) }
+    .Ok(Qv2Read {
+        cs, sites, decls, program, request, roots: selected, entries, observed, mounted_std: lib.paths.len() != 0, root: root.clone(), db: inv.db.clone(), target: triple, records
+    })
+}
+
+/// `blood lint`'s read, after the workspace check before it has accepted this checkout:
+/// the checkout is admitted exactly as `check` and `test` admit it (`qv2_admit_checkout`: stat
+/// reuse, the incremental checkout edit, the mounted library overlay, the full importer last),
+/// then every checkout member's `.Check` and `.Access` products are replayed read-only as `.Roots`
+/// against the workspace seal that check left. Nothing is re-checked that the seal already proves, mounted
+/// library members are never roots, and the accepted head stays where the check put it.
+/// `observed` is the sealed checkout's own file digests, so a fix writes only onto the bytes the
+/// seal checked. With no sealed checkout for the admitted program (a cold request, a cache the
+/// check could not write, or a checkout that moved since the check) this answers none, and the
+/// caller evaluates the checkout privately with `qv2_b2b_prepare` instead.
+pub fn qv2_b2b_prepare_lint(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    move owner: blood.store_v2.Session,
+    mut prof: blood.drive_core.RunProfile,
+) -> Result<Option<Qv2Read>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let fmt = inv.format
+    let disk = blood.drive_core.system_disk()
+    let check = CliInvocation { cmd: Command.Check { names: [] }, ..inv.clone() }
+    let request = qv2_request(inv.db, check.cmd, identity)
+    request.copy_answers = false
+    request.profile = blood.drive_core.RunProfile.record_file_sub_stages(prof)
+    let phase = blood.drive_core.start_span(mut prof, .Discover)
+    defer { let _ = blood.drive_core.finish_span(mut prof, phase) }
+    let pre_edit_pin = blood.query.CacheStamp.of(owner)
+    let prepared = try { qv2_admit_checkout(mut disk, check, root, mut lib, mut owner, mut request, mut prof, mut phase, .Some(identity.image))? } catch {
+        HostRefusal { text, reason } => return Result<Option<Qv2Read>, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text, reason }, fmt, 1u8))
+        _ => ?
+    }
+    let K2PreparedCheckout { program, decls: raw_decls, sites, edits_len } = prepared
+    let decls = k2_prepared_decls(mut owner, request.cache_dir, move raw_decls, sites)
+    let sealed = k2_sealed_checkout_map(k2_sealed_checkout_digests(inv.db, owner.owner()), program)
+    let Option.Some(observed) = sealed else { return Result<Option<Qv2Read>, blood.diag.Rendered>.Ok(Option<Qv2Read>.None) }
+    let entries = try { qv2_entries(mut owner)? } catch { fault => return Result<Option<Qv2Read>, blood.diag.Rendered>.Err(qv2_b2b_qfault(fault, fmt)) }
+    let triple = match qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    // Only this checkout's members are roots: a mounted library member is proven by its pack.
+    // When `std/` is a local workspace member (`!mounted_std`), `ingest_mounted` still places
+    // self-contained `.Std` definitions under `LIBRARY_WRITER`, so keep them in scope.
+    // Replay both `.Check` (`TypedCore` for lint rules) and `.Access` (ownership, borrows and
+    // capabilities) so `is_clean()` requires the full member proof before any verdict is cached.
+    let mounted_std = lib.paths.len() != 0
+    let products: Vec<blood_core.Product> = []
+    for e in entries {
+        if mounted_std && e.id.hi == blood.query.LIBRARY_WRITER { continue }
+        products.push(blood.query.member_product(e.id, .Check))
+        products.push(blood.query.member_product(e.id, .Access))
+    }
+    request.scope = blood.query.QueryScope.Roots(products)
+    let staged_edit = qv2_edited_from_staged(inv.db, pre_edit_pin, request, sites)
+    let proof_loc = lib.pack_path(request.mode)
+    if qv2_wants_std_proofs(sites, request.upstream is .Some(_), staged_edit) {
+        lib.proofs(disk, proof_loc, sites.library.prefetch.clone(), mut request)
+    }
+    lib.attach_proof_dir(proof_loc, mut request)
+    let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
+    let evaluated = try {
+        Result<blood.query.QuerySession, blood.query.QueryFault>.Ok(blood.query.QuerySession.inspect(move owner, request)?)
+    } catch {
+        fault => Result<blood.query.QuerySession, blood.query.QueryFault>.Err(fault)
+    }
+    let cs = match evaluated {
+        Result.Ok(value) => value
+        Result.Err(error) => return Result<Option<Qv2Read>, blood.diag.Rendered>.Err(qv2_b2b_qfault(error, fmt))
+    }
+    let engine = cs.result.stats
+    let _ = blood.drive_core.advance_excluding(mut prof, mut phase, .Prepare, engine.wave_ns + engine.commit_ns + engine.install_ns)
+    qv2_profile_result(mut prof, engine)
+    if engine.library_changed { qv2_record_fallback(mut prof, .LibraryChanged) }
+    else if inv.read_only_store && engine.rebuilds != 0 { qv2_record_fallback(mut prof, .ReadonlyWorkspace) }
+    Result<Option<Qv2Read>, blood.diag.Rendered>.Ok { value: Option.Some { value: Qv2Read {
+        cs, sites, decls, program, request, roots: [], entries, observed, mounted_std: lib.paths.len() != 0, root: root.clone(), db: inv.db.clone(), target: triple, records: edits_len
+    } } }
+}
+
+/// Outcome of preparing a read-only targeted or bare `blood lint` in one admission pass.
+enum Qv2LintPrep {
+    /// Ready read-only session; `paths` is `Some` when only a scoped subset was checked/replayed
+    /// (with any precomputed reverse-dep `unwired_export` result stored in `read.wiring`),
+    /// `exact_seal` records whether admission matched a single live `BranchGreen` seal across the
+    /// full checkout digest (including layout), and `cache_key` is derived solely from that seal.
+    Ready { read: Qv2Read, paths: Option<Set<str>>, cache_key: Option<LintCacheKey>, exact_seal: bool }
+    /// Verdict answered directly (cache hit, empty definition-free selection, or missing target).
+    Done(blood.diag.Rendered)
+    /// Delegate to the full-workspace check + replay path.
+    Fallback
+    /// Admission returned `HostRefusal`; delegate to check + replay while bypassing the verdict cache.
+    Refused
+}
+
+/// Subset of `program.files` digests matching `paths` (for `checkout_text_load_paths`).
+priv fn qv2_b2b_selected_files(
+    program: blood.drive_core.PkgProgram,
+    digests: [blood_core.ContentDigest],
+    paths: Set<str>,
+) -> Option<Map<str, blood_core.ContentDigest>> {
+    if digests.len() != program.files.len() { return .None }
+    let files = Map.with_capacity<str, blood_core.ContentDigest>(paths.len())
+    for i in 0..program.files.len() {
+        let p = program.files[i].path
+        if paths.contains(p) { files.insert_str_view(p, digests[i]) }
+    }
+    .Some(move files)
+}
+
+/// Restore only the untouched presentation pages needed for `scope_paths` (or every untouched
+/// workspace file when `scope_paths` is `None`). Paths in `changed` are already bound in `sites`.
+priv fn qv2_b2b_load_lint_sites(
+    cache_dir: str,
+    policy: blood_core.ContentDigest,
+    catalog: blood_core.ContentDigest,
+    program: blood.drive_core.PkgProgram,
+    digests: [blood_core.ContentDigest],
+    changed: Set<str>,
+    scope_paths: Option<Set<str>>,
+    mut sites: ImportSites,
+) -> bool needs { std.sys.Fs } {
+    let need = Set.new<str>()
+    match scope_paths {
+        Option.Some(wanted) => {
+            for p in wanted.items_view() {
+                if !changed.contains(p) { let _ = need.insert_str_view(p) }
+            }
+        }
+        Option.None => {
+            for i in 0..program.files.len() {
+                let p = program.files[i].path
+                if !changed.contains(p) { let _ = need.insert_str_view(p) }
+            }
+        }
+    }
+    if need.len() == 0 { return true }
+    let .Some(files) = qv2_b2b_selected_files(program, digests, need) else { return false }
+    checkout_text_load_paths(cache_dir, policy, catalog, files, need, mut sites)
+}
+
+/// Load presentation pages for any local issue member outside `sites.names` so diagnostics render
+/// with source snippets when a scoped lint hits a refusal in an untouched dependency.
+priv fn qv2_b2b_load_issue_sites(
+    cache_dir: str,
+    policy: blood_core.ContentDigest,
+    catalog: blood_core.ContentDigest,
+    program: blood.drive_core.PkgProgram,
+    digests: [blood_core.ContentDigest],
+    changed: Set<str>,
+    observed: Map<str, blood_core.ContentDigest>,
+    decls: [V2Decl],
+    mut cs: blood.query.QuerySession,
+    mut sites: ImportSites,
+) -> bool needs { std.sys.Fs } {
+    let missing_names = Set.new<blood_core.DefName>()
+    for i in 0..cs.result.issues.len() {
+        if cs.result.issues[i].member_id() is .Some(id) {
+            if cs.binding(id) is Option.Some(name) && !sites.names.contains(name) {
+                let _ = missing_names.insert(name.clone())
+            }
+        }
+    }
+    if missing_names.len() == 0 { return true }
+    let issue_paths = Set.new<str>()
+    for d in decls {
+        if missing_names.contains(d.name) && d.path != "" && observed.contains(d.path) && !changed.contains(d.path) {
+            let _ = issue_paths.insert_str_view(d.path)
+        }
+    }
+    if issue_paths.len() == 0 { return true }
+    let .Some(files) = qv2_b2b_selected_files(program, digests, issue_paths) else { return false }
+    checkout_text_load_paths(cache_dir, policy, catalog, files, issue_paths, mut sites)
+}
+
+priv fn qv2_b2b_retry_lint_source(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    move reusable: Option<blood.store_v2.Session>,
+    targets: Vec<str>,
+    cfg: blood.lint.LintConfig,
+    mut prof: blood.drive_core.RunProfile,
+    mut phase: blood.drive_core.ProfileSpan,
+) -> Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let next_owner = match move reusable {
+        Option.Some(s) => s
+        Option.None => {
+            let ldisk = blood.drive_core.system_disk()
+            let lstale = admit_stale_policy(
+                mut ldisk, inv.db, inv.branch, root, query_std_upstream(lib),
+            )
+            match lint_open_owner(inv, query_std_backing(lib), lstale) {
+                .Ok(s) => s
+                .Err(err) => return .Err(qv2_host_refused(
+                    HostRefusal { text: "the store cannot be opened: $err" }, inv.format, 2u8,
+                ))
+            }
+        }
+    }
+    let _ = blood.drive_core.advance_span(mut prof, mut phase, .Discover)
+    qv2_b2b_prepare_lint_scoped_with(inv, root, mut lib, identity, move next_owner, targets, Option.Some(cfg.clone()), mut prof, mut phase, .Source, true)?
+}
+
+/// Return a workspace scope matching `seal` so an exact-seal read-only lint opens the verified
+/// cache without replaying every `.Check` and `.Access` blob into `wave.computed`.
+priv fn qv2_b2b_reusable_lint_scope(
+    seal: blood.query.QueryIndex,
+    pin: blood.query.CacheStamp,
+    request: blood.query.QueryRequest,
+    mounted_std: bool,
+) -> Option<blood.query.QueryScope> {
+    if seal.unverified_roots { return Option<blood.query.QueryScope>.None }
+    let ws = blood.query.QueryScope.Workspace([])
+    if blood.query.reusable(seal, pin, blood.query.QueryRequest { scope: ws.clone(), ..request.clone() }) {
+        return Option.Some(ws)
+    }
+    if mounted_std {
+        let def = blood.query.QueryScope.Default(request.durable.clone())
+        if blood.query.reusable(seal, pin, blood.query.QueryRequest { scope: def.clone(), ..request.clone() }) {
+            return Option.Some(def)
+        }
+    }
+    Option<blood.query.QueryScope>.None
+}
+
+/// Single-pass read-only preparation for `blood lint` (targeted non-empty `targets` or warm bare
+/// `targets.len() == 0`, no `--dead`, `--entry`, or `--fix`). Admits the checkout with `.Check`
+/// demand first so a warm zero-delta `BranchGreen` hit skips unpacking the full catalog and every
+/// untouched presentation page before probing `k2-lint-cache`. On a cache miss it loads only the
+/// targeted files' presentation pages (plus any out-of-scope issue files), retrying once with
+/// `.Source` if the cached catalog or a needed page is unavailable. Derives `cache_key` strictly
+/// from that single matched `BranchGreen` seal when layout and every file digest match and
+/// `owner.current_on_disk()` holds (never falling back to `Selection`), falls back to the full
+/// check-then-replay path on `HostRefusal` (`Qv2LintPrep.Refused`) so structured admission and
+/// `--frozen` refusals match bare `blood lint`, and restricts `.Check` and `.Access` roots to `paths` whenever
+/// `lint_k2_scope_paths` proves `unwired_export` cannot fire on them. `Qv2LintPrep.Fallback` is
+/// returned on drift / non-reusable bare seal / missing cached bare presentation data; bare
+/// `blood lint` returns `Qv2LintPrep.Fallback` unless admission matches a single verified `BranchGreen` seal
+/// (`exact_seal && !seal.unverified_roots`) with a reusable workspace scope
+/// (`qv2_b2b_reusable_lint_scope`), using `LintScope.Full` instead of calling
+/// `lint_k2_scope_paths([])`.
+/// Accepts an optional pre-loaded config. Bare lint passes
+/// `Option.None` so `blood-lint.json` is only read after admission proves an exact verified
+/// `BranchGreen` seal; the resolved config comes back beside the prep so a fallback does not read
+/// it twice.
+priv fn qv2_b2b_prepare_lint_scoped_cfg(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    move owner: blood.store_v2.Session,
+    targets: Vec<str>,
+    cfg_opt: Option<blood.lint.LintConfig>,
+    mut prof: blood.drive_core.RunProfile,
+) -> Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let phase = blood.drive_core.start_span(mut prof, .Discover)
+    defer { let _ = blood.drive_core.finish_span(mut prof, phase) }
+    qv2_b2b_prepare_lint_scoped_with(inv, root, mut lib, identity, move owner, targets, cfg_opt, mut prof, mut phase, .Check, true)?
+}
+
+priv fn qv2_b2b_prepare_lint_scoped_with(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    move owner: blood.store_v2.Session,
+    targets: Vec<str>,
+    cfg_opt: Option<blood.lint.LintConfig>,
+    mut prof: blood.drive_core.RunProfile,
+    mut phase: blood.drive_core.ProfileSpan,
+    demand: CheckoutTextUse,
+    allow_local_wiring: bool,
+) -> Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let precomputed_wiring: Option<Map<blood_core.DefId, blood.lint.Wiring>> = Option.None
+    let fmt = inv.format
+    let disk = blood.drive_core.system_disk()
+    let check = CliInvocation { cmd: Command.Check { names: [] }, ..inv.clone() }
+    let request = qv2_request(inv.db, check.cmd, identity)
+    request.copy_answers = false
+    request.profile = blood.drive_core.RunProfile.record_file_sub_stages(prof)
+    let pre_edit_pin = blood.query.CacheStamp.of(owner)
+    let prepared = try { qv2_admit_checkout_with(mut disk, check, root, mut lib, mut owner, mut request, mut prof, mut phase, demand, .Some(identity.image))? } catch {
+        HostRefusal { .. } => return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Ok((Qv2LintPrep.Refused, Option<blood.lint.LintConfig>.None))
+        _ => ?
+    }
+    let K2PreparedCheckout { program, decls: raw_decls, sites, edits_len, matched_seal, checkout_policy, checkout_digests, changed_paths, .. } = prepared
+    let exact_seal = match matched_seal {
+        Option.Some(seal) => {
+            request.mode is .Incremental
+                && request.index is .BranchGreen
+                && edits_len == 0
+                && sites.reuse is .Some
+                && seal.pin == blood.query.CacheStamp.of(owner)
+                && (owner.current_on_disk() ?? false)
+        }
+        Option.None => false
+    }
+    let is_bare = targets.len() == 0
+    if is_bare {
+        let verified = exact_seal && match matched_seal {
+            Option.Some(seal) => !seal.unverified_roots
+            Option.None => false
+        }
+        if !verified {
+            return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Ok((Qv2LintPrep.Fallback, Option<blood.lint.LintConfig>.None))
+        }
+    }
+    // Bare lint defers reading `blood-lint.json` until after admission proves an exact verified
+    // seal, so a drifted or unverified checkout answers its check refusal first. Targeted lint
+    // already loaded its config before admission and passes it in.
+    let cfg = match cfg_opt {
+        Option.Some(value) => value,
+        Option.None => match lint_load_config(mut disk, root, targets, fmt) {
+            Result.Ok(value) => value,
+            Result.Err(error) => return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Err(error),
+        }
+    }
+    let cfg_out: Option<blood.lint.LintConfig> = Option.Some(cfg.clone())
+    let cache_key: Option<LintCacheKey> = if exact_seal {
+        match matched_seal {
+            Option.Some(seal) => lint_cache_key_for_seal(disk, inv, root, lib, identity, cfg, seal, owner.owner())
+            Option.None => Option<LintCacheKey>.None
+        }
+    } else { Option<LintCacheKey>.None }
+    if exact_seal {
+        if cache_key is Option.Some(k) {
+            if lint_cache_read(inv.db, k) is Option.Some(answer) {
+                qv2_record_seal_hit(mut prof)
+                blood.drive_core.RunProfile.add_receipt_stats(mut prof, 1, 0, 0)
+                return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Ok((Qv2LintPrep.Done(answer), cfg_out))
+            }
+        }
+    }
+    let _ = blood.drive_core.advance_span(mut prof, mut phase, .Select)
+    let reused_catalog: Option<(blood_core.ContentDigest, blood_core.ContentDigest)> = if demand is .Check {
+        if checkout_policy is Option.Some(pol) && sites.reuse is Option.Some((cat, _)) {
+            Option.Some((pol, cat))
+        } else { Option.None }
+    } else { Option.None }
+    let decls = if reused_catalog is Option.Some((_, cat_key)) && raw_decls.len() == 0 {
+        match checkout_directory_in(request.cache_dir, sites.reuse_slot, cat_key) {
+            Option.Some(cat) => move cat.declarations
+            Option.None => {
+                if is_bare { return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Ok((Qv2LintPrep.Fallback, cfg_out)) }
+                let keep: Option<blood.store_v2.Session> = if edits_len == 0 { Option.Some(move owner) } else { Option.None }
+                return qv2_b2b_retry_lint_source(inv, root, mut lib, identity, move keep, targets, cfg, mut prof, mut phase)?
+            }
+        }
+    } else { k2_prepared_decls(mut owner, request.cache_dir, move raw_decls, sites) }
+    // Bare lint resolves its reusable workspace scope before loading any presentation page so a
+    // seal whose coverage is not reusable falls back without loading every page; targeted lint
+    // still calls `qv2_b2b_close_target` below to keep `LintScope.Missing` and retry order.
+    let mounted_std = lib.paths.len() != 0
+    let bare_sealed: Option<(str, blood.query.QueryScope)> = if is_bare {
+        let bt = match qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let bs: Option<blood.query.QueryScope> = if owner.current().id() == owner.owner().head {
+            match matched_seal {
+                Option.Some(seal) => qv2_b2b_reusable_lint_scope(seal, blood.query.CacheStamp.of(owner), request, mounted_std)
+                Option.None => Option<blood.query.QueryScope>.None
+            }
+        } else { Option<blood.query.QueryScope>.None }
+        match bs {
+            Option.Some(ws) => Option.Some((bt, ws))
+            Option.None => return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Ok((Qv2LintPrep.Fallback, cfg_out))
+        }
+    } else { Option.None }
+    // Bare lint scans the full workspace and never consults path-keyed observed digests, so
+    // avoid allocating and filling a map it cannot use.
+    let observed: Map<str, blood_core.ContentDigest> = if is_bare {
+        Map.new()
+    } else {
+        let seen = Map.with_capacity<str, blood_core.ContentDigest>(program.files.len())
+        let zero = blood.query.as_digest(blood.zero_hash())
+        // Scoped lint is read-only (`fix` is `None`), so only path keys are consulted here.
+        for i in 0..program.files.len() {
+            seen.insert_str_view(program.files[i].path, zero)
+        }
+        seen
+    }
+    let scope = if is_bare {
+        LintScope.Full
+    } else {
+        let extra_nested: Vec<str> = []
+        lint_k2_collect_unlisted_ws_manifests(mut disk, root, targets.view_of(), program.nested_manifests, mut extra_nested)
+        if extra_nested.len() == 0 {
+            lint_k2_scope_paths(targets, root, observed, decls.view_of(), program, cfg, fmt)
+        } else {
+            let prog_scope = program.clone()
+            prog_scope.nested_manifests.append_move(move extra_nested)
+            lint_k2_scope_paths(targets, root, observed, decls.view_of(), prog_scope, cfg, fmt)
+        }
+    }
+    let (scope_paths, site_paths, is_scoped, needs_wiring) = match scope {
+        LintScope.Missing(err) => return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Ok((Qv2LintPrep.Done(err), cfg_out))
+        LintScope.Paths(wanted) => (Option<Set<str>>.Some(wanted.clone()), Option<Set<str>>.Some(wanted), true, false)
+        LintScope.PathsWired(wanted) => (Option<Set<str>>.None, Option<Set<str>>.Some(wanted), true, true)
+        LintScope.Full => (Option<Set<str>>.None, Option<Set<str>>.None, false, true)
+    }
+    if reused_catalog is Option.Some((pol, cat_key)) {
+        if !qv2_b2b_load_lint_sites(request.cache_dir, pol, cat_key, program, checkout_digests.view_of(), changed_paths, site_paths, mut sites) {
+            if is_bare { return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Ok((Qv2LintPrep.Fallback, cfg_out)) }
+            let keep: Option<blood.store_v2.Session> = if edits_len == 0 { Option.Some(move owner) } else { Option.None }
+            return qv2_b2b_retry_lint_source(inv, root, mut lib, identity, move keep, targets, cfg, mut prof, mut phase)?
+        }
+    }
+    let entries = try { qv2_entries(mut owner)? } catch { fault => return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Err(qv2_b2b_qfault(fault, fmt)) }
+    let wanted_decl_at: Map<blood_core.DefName, u64> = if bare_sealed is Option.None && site_paths is Option.Some(wanted) {
+        lint_wanted_decl_at(decls.view_of(), wanted)
+    } else { Map.new() }
+    let products: Vec<blood_core.Product> = if bare_sealed is Option.Some {
+        let has_entry = for e in entries.view_of() {
+            if !(mounted_std && e.id.hi == blood.query.LIBRARY_WRITER) { break true }
+        } else { false }
+        if !has_entry { return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Ok((Qv2LintPrep.Fallback, cfg_out)) }
+        []
+    } else {
+        let p = lint_k2_products(entries.view_of(), sites, decls.view_of(), wanted_decl_at, mounted_std, site_paths)
+        if p.len() == 0 {
+            if !is_scoped { return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Ok((Qv2LintPrep.Fallback, cfg_out)) }
+            let answer = blood.diag.render_lint_with_contexts(blood.lint.LintReport.empty(), Map.new(), fmt)
+            if !inv.read_only_store && exact_seal && (owner.current_on_disk() ?? false) && cache_key is Option.Some(k) { lint_cache_write(inv.db, k, answer) }
+            return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Ok((Qv2LintPrep.Done(answer), cfg_out))
+        }
+        move p
+    }
+    let (triple, sealed_scope): (str, Option<blood.query.QueryScope>) = match move bare_sealed {
+        Option.Some((bt, ws)) => (bt, Option.Some(ws))
+        Option.None => {
+            let t = match qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let s: Option<blood.query.QueryScope> = if exact_seal && owner.current().id() == owner.owner().head {
+                match matched_seal {
+                    Option.Some(seal) => qv2_b2b_reusable_lint_scope(seal, blood.query.CacheStamp.of(owner), request, mounted_std)
+                    Option.None => Option<blood.query.QueryScope>.None
+                }
+            } else { Option<blood.query.QueryScope>.None }
+            (t, s)
+        }
+    }
+    let local_probe: Option<LintLocalScope> = if allow_local_wiring && sealed_scope is Option.None && needs_wiring && site_paths is Option.Some(wanted) {
+        let probe = lint_k2_local_scope(entries.view_of(), sites, decls.view_of(), wanted_decl_at.clone(), mounted_std, wanted)
+        if probe.eligible { Option.Some(move probe) } else { Option.None }
+    } else { Option.None }
+    request.scope = match sealed_scope {
+        Option.Some(ws) => ws
+        Option.None => if local_probe is Option.Some(local) && site_paths is Option.Some(wanted) {
+            blood.query.QueryScope.Roots(lint_k2_local_wiring_products(entries.view_of(), sites, decls.view_of(), local, mounted_std, wanted))
+        } else if needs_wiring && site_paths is Option.Some(wanted) {
+            blood.query.QueryScope.Roots(lint_k2_wired_products(entries.view_of(), sites, decls.view_of(), wanted_decl_at, mounted_std, wanted))
+        } else {
+            blood.query.QueryScope.Roots(products)
+        }
+    }
+    let staged_edit = (!(demand is .Check) || checkout_policy is .Some(_)) &&
+        qv2_edited_from_staged(inv.db, pre_edit_pin, request, sites)
+    let proof_loc = lib.pack_path(request.mode)
+    if qv2_wants_std_proofs(sites, request.upstream is .Some(_), staged_edit) {
+        lib.proofs(disk, proof_loc, sites.library.prefetch.clone(), mut request)
+    }
+    lib.attach_proof_dir(proof_loc, mut request)
+    let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
+    let evaluated = try {
+        Result<blood.query.QuerySession, blood.query.QueryFault>.Ok(blood.query.QuerySession.inspect(move owner, request)?)
+    } catch {
+        fault => Result<blood.query.QuerySession, blood.query.QueryFault>.Err(fault)
+    }
+    let cs = match evaluated {
+        Result.Ok(value) => value
+        Result.Err(error) => return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Err(qv2_b2b_qfault(error, fmt))
+    }
+    if !cs.is_clean() && site_paths is Option.Some {
+        if reused_catalog is Option.Some { value: (pol, cat_key) } {
+            if !qv2_b2b_load_issue_sites(request.cache_dir, pol, cat_key, program, checkout_digests.view_of(), changed_paths, observed, decls.view_of(), mut cs, mut sites) {
+                cs.close()
+                return qv2_b2b_reopen_lint_scoped(inv, root, mut lib, identity, targets, cfg, mut prof, mut phase, .Source, allow_local_wiring)?
+            }
+        }
+    }
+    let final_scope_paths = scope_paths
+    if cs.is_clean() && local_probe is Option.Some(local) && site_paths is Option.Some(wanted) {
+        let settled = try {
+            lint_k2_local_wiring_settled(mut cs, sites, entries.view_of(), decls.view_of(), program, local, mounted_std, request.durable.view_of(), wanted)?
+        } catch {
+            fault => {
+                cs.close()
+                return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Err(qv2_b2b_qfault(fault, fmt))
+            }
+        }
+        if !settled {
+            let rev_pkgs = try {
+                lint_k2_rev_dep_scope(mut disk, root, program, entries.view_of(), mut cs, local.pkgs, mounted_std)?
+            } catch {
+                fault => {
+                    cs.close()
+                    return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Err(qv2_b2b_qfault(fault, fmt))
+                }
+            }
+            let resolved = false
+            if rev_pkgs is Option.Some(rp) {
+                let scoped_wired = lint_k2_wired_products_in(entries.view_of(), sites, decls.view_of(), wanted_decl_at, mounted_std, wanted, Option.Some(rp.clone()))
+                let scoped_req = blood.query.QueryRequest { scope: blood.query.QueryScope.Roots(scoped_wired.clone()), ..request.clone() }
+                let extended = try {
+                    cs.inspect_more(scoped_wired, scoped_req)?
+                } catch {
+                    fault => {
+                        cs.close()
+                        return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Err(qv2_b2b_qfault(fault, fmt))
+                    }
+                }
+                if !extended {
+                    cs.close()
+                    return qv2_b2b_reopen_lint_scoped(inv, root, mut lib, identity, targets, cfg, mut prof, mut phase, demand, false)?
+                }
+                request.scope = blood.query.QueryScope.Roots(scoped_wired)
+                if !cs.is_clean() {
+                    if reused_catalog is Option.Some { value: (pol, cat_key) } {
+                        if !qv2_b2b_load_issue_sites(request.cache_dir, pol, cat_key, program, checkout_digests.view_of(), changed_paths, observed, decls.view_of(), mut cs, mut sites) {
+                            cs.close()
+                            return qv2_b2b_reopen_lint_scoped(inv, root, mut lib, identity, targets, cfg, mut prof, mut phase, .Source, false)?
+                        }
+                    }
+                    final_scope_paths = Option.Some(wanted.clone())
+                    resolved = true
+                } else {
+                    let scoped_w = try {
+                        lint_k2_rev_dep_wiring(mut cs, sites, entries.view_of(), decls.view_of(), program, rp, mounted_std, request.durable.view_of(), wanted)?
+                    } catch {
+                        fault => {
+                            cs.close()
+                            return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Err(qv2_b2b_qfault(fault, fmt))
+                        }
+                    }
+                    if scoped_w is Option.Some(w) {
+                        precomputed_wiring = Option.Some(move w)
+                        final_scope_paths = Option.Some(wanted.clone())
+                        resolved = true
+                    }
+                }
+            }
+            if !resolved {
+                let all_wired = lint_k2_wired_products(entries.view_of(), sites, decls.view_of(), wanted_decl_at, mounted_std, wanted)
+                let phase2_req = blood.query.QueryRequest { scope: blood.query.QueryScope.Roots(all_wired.clone()), ..request.clone() }
+                let extended = try {
+                    cs.inspect_more(all_wired, phase2_req)?
+                } catch {
+                    fault => {
+                        cs.close()
+                        return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Err(qv2_b2b_qfault(fault, fmt))
+                    }
+                }
+                if !extended {
+                    cs.close()
+                    return qv2_b2b_reopen_lint_scoped(inv, root, mut lib, identity, targets, cfg, mut prof, mut phase, demand, false)?
+                }
+                request.scope = blood.query.QueryScope.Roots(all_wired)
+                if !cs.is_clean() {
+                    if reused_catalog is Option.Some { value: (pol, cat_key) } {
+                        if !qv2_b2b_load_issue_sites(request.cache_dir, pol, cat_key, program, checkout_digests.view_of(), changed_paths, observed, decls.view_of(), mut cs, mut sites) {
+                            cs.close()
+                            return qv2_b2b_reopen_lint_scoped(inv, root, mut lib, identity, targets, cfg, mut prof, mut phase, .Source, false)?
+                        }
+                    }
+                }
+            }
+        } else {
+            final_scope_paths = Option.Some(wanted.clone())
+        }
+    }
+    let engine = cs.result.stats
+    let nested = engine.wave_ns + engine.commit_ns + engine.install_ns
+    let _ = blood.drive_core.advance_excluding(mut prof, mut phase, .Select, nested)
+    qv2_profile_result(mut prof, engine)
+    if engine.library_changed { qv2_record_fallback(mut prof, .LibraryChanged) }
+    else if inv.read_only_store && engine.rebuilds != 0 { qv2_record_fallback(mut prof, .ReadonlyWorkspace) }
+    Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Ok((Qv2LintPrep.Ready {
+        read: Qv2Read {
+            cs, sites, decls, program, request, roots: [], entries, observed, mounted_std, root: root.clone(), db: inv.db.clone(), target: triple, records: edits_len, wiring: precomputed_wiring
+        },
+        paths: final_scope_paths,
+        cache_key,
+        exact_seal,
+    }, cfg_out))
+}
+
+priv fn qv2_b2b_reopen_lint_scoped(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    targets: Vec<str>,
+    cfg: blood.lint.LintConfig,
+    mut prof: blood.drive_core.RunProfile,
+    mut phase: blood.drive_core.ProfileSpan,
+    demand: CheckoutTextUse,
+    allow_local_wiring: bool,
+) -> Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let ldisk = blood.drive_core.system_disk()
+    let lstale = admit_stale_policy(
+        mut ldisk, inv.db, inv.branch, root, query_std_upstream(lib),
+    )
+    let next_owner = match lint_open_owner(inv, query_std_backing(lib), lstale) {
+        .Ok(s) => s
+        .Err(err) => return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: "the store cannot be opened: $err" }, inv.format, 2u8))
+    }
+    let _ = blood.drive_core.advance_span(mut prof, mut phase, .Discover)
+    qv2_b2b_prepare_lint_scoped_with(inv, root, mut lib, identity, move next_owner, targets, Option.Some(cfg.clone()), mut prof, mut phase, demand, allow_local_wiring)?
+}

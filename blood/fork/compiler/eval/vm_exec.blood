@@ -1,0 +1,1062 @@
+/// The run loop over `ByteCode`: while the trace ring is off, scalar words, `BC_DROP`, `BC_PERF`,
+/// leaf calls (`vm_leaf`), and fast-path heap, aggregate, and buffer words (`heap_read_fast`,
+/// `vm_alloc_agg_fast`, `vm_buf_mut_fast`) step directly; other words, and every word while the
+/// trace ring is on, run the `BirInst` path (`eval_perf_tag` for `PerfCounter`, `.Swap` for
+/// GC-enabled projected `SwapPlaces` outside const init, and `eval_inst` otherwise).
+namespace blood.eval
+
+priv const VM_SLOT_UNIT: u8 = 1
+priv const VM_SLOT_BOOL: u8 = 2
+priv const VM_SLOT_BITS: u8 = 3
+
+@inline
+priv fn eval_perf_tag<C: EvalDeadline>(tag: u64, clk: EvalClock, h: Heap, deadline: C) -> u64 fails { Gap } {
+    match tag {
+        BC_PERF_HEAP_ALLOCS => clk.allocs
+        BC_PERF_NOW_NS => {
+            if clk.const_stack.len() > 0 { fail Gap { what: "std.perf.now_ns is not allowed during const evaluation" } }
+            deadline.now_ns(clk.steps)
+        }
+        BC_PERF_HEAP_BYTES => fail Gap { what: "std.perf.heap_bytes requires native slab allocator" }
+        BC_PERF_BUFFER_COPIES => heap_copies_total(h)
+        BC_PERF_STEPS => clk.steps
+        _ => fail Gap { what: "unknown perf counter tag $tag" }
+    }
+}
+
+@inline
+priv fn vm_flush(mut f: EvalFrame, sw: [u64; 32], sk: [u8; 32], d0: u64) -> u64 {
+    let d = d0
+    while d != 0 {
+        let i = d.trailing_zeros()
+        d &= d - 1
+        f.slots[i] = vm_leaf_val(sk[i], sw[i])
+        if f.lent_bytes != 0 { eval_slot_lent_set(mut f, i, 0) }
+    }
+    0
+}
+
+/// Cold fail-exit sync: flushes buffered fast-path slot writes (`sw`/`sk`) and updates `pc` and
+/// `f.steps` before unwinding on `Trap` or `Gap`, matching the traced/slow-path frame state.
+priv fn vm_fast_fail_sync(mut f: EvalFrame, mut pc: EvalPc, bb: u64, ip: u64, steps: u64, sw: [u64; 32], sk: [u8; 32], sdirty: u64) {
+    if sdirty != 0 { let _ = vm_flush(mut f, sw, sk, sdirty) }
+    pc.bb = bb.to_u32()
+    pc.ip = ip
+    f.steps = steps
+}
+
+@inline
+priv fn vm_leaf_val(k: u8, w: u64) -> Val {
+    if k == VM_SLOT_BITS { .Bits(w) } else if k == VM_SLOT_BOOL { .Bool(w != 0) } else { .Unit }
+}
+
+@inline
+priv fn vm_reg_ok(f: EvalFrame, i: u64) -> bool { i < f.words.len() && i < f.kinds.len() && i < f.boxed.len() }
+
+/// Cold fail-exit sync for the leaf fast path: flushes every unboxed slot in `f.slots`
+/// (up to the 16-slot leaf limit) and updates `f.steps` before unwinding on `Trap` or `Gap`,
+/// matching `vm_fast_fail_sync` and the traced/slow-path frame state.
+priv fn vm_leaf_fail_sync(mut f: EvalFrame, steps: u64, lsw: [u64; 16], lsk: [u8; 16]) {
+    let n = if f.slots.len() <= 16 { f.slots.len() } else { 16 }
+    for k in 0..n { f.slots[k] = vm_leaf_val(lsk[k], lsw[k]) }
+    f.steps = steps
+}
+
+/// Evaluates a comparison word (`BC_EQ..=BC_GE`) on `w`-bit masked operands `x` and `y`.
+/// Returns `None` for any other opcode so callers fail closed instead of answering `false`.
+@inline
+@overflow(wrap)
+priv fn vm_int_cmp(op: u64, sub: u64, w: u64, x: u64, y: u64) -> Option<bool> {
+    let flip: u64 = if sub >= 128 { 1 << (w - 1) } else { 0 }
+    let lt = (x ^ flip) < (y ^ flip)
+    match op {
+        BC_EQ => .Some(x == y)
+        BC_NE => .Some(x != y)
+        BC_LT => .Some(lt)
+        BC_LE => .Some(lt || x == y)
+        BC_GT => .Some(!lt && x != y)
+        BC_GE => .Some(!lt)
+        _ => .None
+    }
+}
+
+/// Outcome status of `vm_int_alu`; `.Ok` means the result word is valid. `UnknownOp` marks a
+/// word no lowering emits so callers fail closed (the leaf raises `Gap`, `vm_scalar_fast` returns
+/// false and execution falls back to `vm_scalar_slow` / `eval_scalar`, never a quiet `0`).
+@derive(Copy, Eq)
+priv enum AluFault { Ok, Overflow, DivByZero, ShiftOob, UnknownOp }
+
+/// Evaluates a pure integer arithmetic/bit/shift/unary word (`BC_ADD..=BC_BSWAP`, excluding the
+/// `BC_EQ..=BC_GE` comparisons handled by `vm_int_cmp`).
+/// Returns `(result_bits, fault)`.
+@inline
+priv fn vm_int_alu(op: u64, sub: u64, b_imm: u64, x: u64, y: u64) -> (u64, AluFault) {
+    let w = sub & 127
+    let mask = std.u64.MAX >> (64 - w)
+    if op == BC_MASK { return (x, .Ok) }
+    if op == BC_SEXT { return (scalar_sext(x, w).to_u64() & (std.u64.MAX >> (64 - b_imm)), .Ok) }
+    if op >= BC_BITNOT {
+        return match op {
+            BC_BITNOT => (x ^ mask, .Ok)
+            BC_NEG => {
+                if b_imm == 0 && x == (1 << (w - 1)) { (0, .Overflow) }
+                else { (0u64.wrapping_sub(x) & mask, .Ok) }
+            }
+            BC_CTZ => (if x == 0 { w } else { x.trailing_zeros() }, .Ok)
+            BC_CLZ => (x.leading_zeros() - (64 - w), .Ok)
+            BC_POPCNT => (x.popcount(), .Ok)
+            BC_BSWAP => (x.swap_bytes() >> (64 - w), .Ok)
+            _ => (0, .UnknownOp)
+        }
+    }
+    match op {
+        BC_ADD => (x.wrapping_add(y) & mask, .Ok)
+        BC_SUB => (x.wrapping_sub(y) & mask, .Ok)
+        BC_MUL => (x.wrapping_mul(y) & mask, .Ok)
+        BC_AND => (x & y, .Ok)
+        BC_OR => (x | y, .Ok)
+        BC_XOR => (x ^ y, .Ok)
+        BC_UADD => {
+            let s = x.wrapping_add(y)
+            if s < x || s > mask { (0, .Overflow) } else { (s, .Ok) }
+        }
+        BC_USUB => { if y > x { (0, .Overflow) } else { (x - y, .Ok) } }
+        BC_SADD => {
+            let sa = scalar_sext(x, w)
+            let sb = scalar_sext(y, w)
+            let s = sa.wrapping_add(sb)
+            let ov = if w == 64 { ((sa ^ s) & (sb ^ s)) < 0 } else { scalar_sext(s.to_u64(), w) != s }
+            if ov { (0, .Overflow) } else { (s.to_u64() & mask, .Ok) }
+        }
+        BC_SSUB => {
+            let sa = scalar_sext(x, w)
+            let sb = scalar_sext(y, w)
+            let r = sa.wrapping_sub(sb)
+            let ov = if w == 64 { ((sa ^ sb) & (sa ^ r)) < 0 } else { scalar_sext(r.to_u64(), w) != r }
+            if ov { (0, .Overflow) } else { (r.to_u64() & mask, .Ok) }
+        }
+        BC_MULC => {
+            if sub >= 128 {
+                let sa = scalar_sext(x, w)
+                let sb = scalar_sext(y, w)
+                if w == 64 {
+                    match (try sa.checked_mul(sb)).ok() {
+                        .Some(value) => (value.to_u64(), .Ok)
+                        .None => (0, .Overflow)
+                    }
+                } else {
+                    let p = sa.wrapping_mul(sb)
+                    if scalar_sext(p.to_u64(), w) != p { (0, .Overflow) } else { (p.to_u64() & mask, .Ok) }
+                }
+            } else if w == 64 {
+                if x.mul_hi(y) != 0 { (0, .Overflow) } else { (x.wrapping_mul(y), .Ok) }
+            } else {
+                let p = x.wrapping_mul(y)
+                if p > mask { (0, .Overflow) } else { (p, .Ok) }
+            }
+        }
+        BC_DIV | BC_REM => {
+            if y == 0 { return (0, .DivByZero) }
+            if sub >= 128 {
+                if x == (1 << (w - 1)) && y == mask { return (0, .Overflow) }
+                let sa = scalar_sext(x, w)
+                let sb = scalar_sext(y, w)
+                let q = if op == BC_DIV { sa / sb } else { sa % sb }
+                (q.to_u64() & mask, .Ok)
+            } else {
+                let q = if op == BC_DIV { x / y } else { x % y }
+                (q & mask, .Ok)
+            }
+        }
+        BC_SHL => {
+            if y >= w { (0, .ShiftOob) } else { ((x << y) & mask, .Ok) }
+        }
+        BC_SHR => {
+            if y >= w { (0, .ShiftOob) }
+            else if sub >= 128 {
+                ((scalar_sext(x, w) >> y.to_i64()).to_u64() & mask, .Ok)
+            } else { (x >> y, .Ok) }
+        }
+        _ => (0, .UnknownOp)
+    }
+}
+
+priv fn vm_leaf_fault(cfn: compiler.BirFunction, cid: u32, cbb: u64, cip: u64, steps: u64, op: u64, fault: AluFault, mut lpc: EvalPc) fails { Trap, Gap } {
+    if fault is .Ok { return }
+    lpc.bb = cbb.to_u32()
+    lpc.ip = cip + 1
+    if fault is .UnknownOp {
+        fail Gap { what: "word $op names no scalar op" }
+    }
+    // A proved divisor or shift amount that faults is a hole in the proof: native code emits no guard.
+    if cfn.blocks[cbb].insts[cip].op is .Binary { op: .IntDivNonZero | .IntRemNonZero | .ShlInRange | .ShrInRange, .. } {
+        fail Gap { what: "unsound proved arithmetic" }
+    }
+    let origin = cfn.blocks[cbb].insts[cip].origin
+    match fault {
+        .Ok | .UnknownOp => ()
+        .DivByZero => fail Trap { kind: .DivisionByZero, func: cid, steps, site: origin }
+        .ShiftOob => fail Trap { kind: .ShiftOutOfBounds, func: cid, steps, site: origin }
+        .Overflow => {
+            if cfn.blocks[cbb].insts[cip].op is .Binary { op: .IntAddNoWrap | .IntSubNoWrap | .IntMulNoWrap, .. }
+                || cfn.blocks[cbb].insts[cip].op is .Unary { op: .IntNegNoWrap, .. } {
+                fail Gap { what: "unsound proved arithmetic" }
+            }
+            fail Trap { kind: .IntegerOverflow, func: cid, steps, site: origin }
+        }
+    }
+}
+
+/// Runs a pure scalar leaf function (`BC_LEAF_BIT`) directly on fixed stack arrays with zero heap frame writes.
+@overflow(wrap)
+priv fn vm_leaf<C: EvalDeadline>(cfn: compiler.BirFunction, cid: u32, cbase: u64, bc: ByteCode, mut lsw: [u64; 16], mut lsk: [u8; 16], mut lpc: EvalPc, mut clk: EvalClock, mut cov: EdgeCoverage, mut deadline: C) -> (u8, u64) fails { Trap, Gap } {
+    cov.enter(cid, 0)
+    let lw: [u64; 32] = [0; 32]
+    let lk: [u8; 32] = [VM_SLOT_UNIT; 32]
+    let cbb: u64 = 0
+    let cstart = bc.block_off[cbase]
+    let cw = cstart
+    let nblocks = cfn.blocks.len()
+    loop {
+        try { deadline.poll_deadline(clk.steps)? } catch {
+            Gap { what } => {
+                lpc.bb = cbb.to_u32()
+                lpc.ip = cw - cstart
+                fail Gap { what }
+            }
+        }
+        let word = bc.words[cw]
+        let op = word & 255
+        clk.steps += 1
+        if clk.steps > clk.max || clk.left == 0 {
+            lpc.bb = cbb.to_u32()
+            lpc.ip = if op >= BC_JUMP { cw - cstart } else { cw - cstart + 1 }
+            fail Trap { kind: .StepBudgetExceeded, func: cid, steps: clk.steps, site: if op >= BC_JUMP { .None } else { cfn.blocks[cbb].insts[cw - cstart].origin } }
+        }
+        if clk.left != NO_LIMIT { clk.left -= 1 }
+        if op >= BC_JUMP {
+            if op == BC_RETURN {
+                let r = (word >> 32) & BC_FIELD
+                break (lk[r], lw[r])
+            }
+            let nxt: u64 = if op == BC_JUMP { (word >> 32) & BC_FIELD } else {
+                let c = (word >> 16) & BC_FIELD
+                if lk[c] != VM_SLOT_BOOL {
+                    lpc.bb = cbb.to_u32()
+                    lpc.ip = cw - cstart
+                    fail Gap { what: "expected bool register" }
+                }
+                if lw[c] != 0 { (word >> 32) & BC_FIELD } else { word >> 48 }
+            }
+            if nxt >= nblocks {
+                lpc.bb = nxt.to_u32()
+                lpc.ip = 0
+                fail Gap { what: "block $nxt outside function" }
+            }
+            cov.touch_edge(cid, cbb, nxt)
+            cov.note_site(cid, nxt)
+            cbb = nxt
+            cstart = bc.block_off[cbase + cbb]
+            cw = cstart
+            continue
+        }
+        let cip = cw - cstart
+        cw += 1
+        let sub = (word >> 8) & 255
+        let d = (word >> 16) & BC_FIELD
+        let a = (word >> 32) & BC_FIELD
+        let b = word >> 48
+        match op {
+            BC_CONST => {
+                lk[d] = if sub == 2 { VM_SLOT_BITS } else if sub == 1 { VM_SLOT_BOOL } else { VM_SLOT_UNIT }
+                lw[d] = bc.imms[a | (b << 16)]
+            }
+            BC_COPY => {
+                lk[d] = lk[a]
+                lw[d] = lw[a]
+            }
+            BC_LOAD => {
+                lk[d] = lsk[a]
+                lw[d] = lsw[a]
+            }
+            BC_STORE => {
+                lsk[a] = lk[b]
+                lsw[a] = lw[b]
+            }
+            BC_DROP => {
+                lsk[a] = VM_SLOT_UNIT
+                lsw[a] = 0
+            }
+            BC_NOT => {
+                if lk[a] != VM_SLOT_BOOL {
+                    lpc.bb = cbb.to_u32()
+                    lpc.ip = cip + 1
+                    fail Gap { what: "expected bool register" }
+                }
+                lk[d] = VM_SLOT_BOOL
+                lw[d] = if lw[a] != 0 { 0 } else { 1 }
+            }
+            _ => {
+                if lk[a] != VM_SLOT_BITS {
+                    lpc.bb = cbb.to_u32()
+                    lpc.ip = cip + 1
+                    fail Gap { what: "expected scalar" }
+                }
+                let ww = sub & 127
+                let mask = std.u64.MAX >> (64 - ww)
+                let x = lw[a] & mask
+                if op == BC_MASK || op == BC_SEXT || op >= BC_BITNOT {
+                    let (r, fault) = vm_int_alu(op, sub, b, x, 0)
+                    if !(fault is .Ok) { vm_leaf_fault(cfn, cid, cbb, cip, clk.steps, op, fault, mut lpc)? }
+                    lk[d] = VM_SLOT_BITS
+                    lw[d] = r
+                } else {
+                    if lk[b] != VM_SLOT_BITS {
+                        lpc.bb = cbb.to_u32()
+                        lpc.ip = cip + 1
+                        fail Gap { what: "expected scalar" }
+                    }
+                    if op >= BC_EQ && op <= BC_GE {
+                        let .Some(held) = vm_int_cmp(op, sub, ww, x, lw[b] & mask) else {
+                            lpc.bb = cbb.to_u32()
+                            lpc.ip = cip + 1
+                            fail Gap { what: "word $op names no comparison" }
+                        }
+                        lk[d] = VM_SLOT_BOOL
+                        lw[d] = if held { 1 } else { 0 }
+                    } else {
+                        let (r, fault) = vm_int_alu(op, sub, b, x, lw[b] & mask)
+                        if !(fault is .Ok) { vm_leaf_fault(cfn, cid, cbb, cip, clk.steps, op, fault, mut lpc)? }
+                        lk[d] = VM_SLOT_BITS
+                        lw[d] = r
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pure scalar/slot fast-path word (no `HeapEntry` matches, tiny stack frame). `false` falls back to `eval_scalar`/`eval_inst`.
+@inline
+priv fn vm_scalar_fast(word: u64, mut f: EvalFrame, bc: ByteCode, mut sw: [u64; 32], mut sk: [u8; 32], mut sdirty: u64) -> bool {
+    let op = word & 255
+    let sub = (word >> 8) & 255
+    let d = (word >> 16) & BC_FIELD
+    let a = (word >> 32) & BC_FIELD
+    let b = word >> 48
+    if op <= BC_NOT {
+        match op {
+            BC_CONST => {
+                eval_put_word(mut f, d, if sub == 2 { .Bits } else if sub == 1 { .Bool } else { .Unit }, bc.imms[a | (b << 16)])
+                return true
+            }
+            BC_COPY => {
+                if f.kinds[a] is .Boxed {
+                    let bv = f.boxed[a].clone()
+                    eval_put(mut f, d, bv)
+                } else {
+                    let kv = f.kinds[a]
+                    let wv = f.words[a]
+                    eval_put_word(mut f, d, kv, wv)
+                }
+                return true
+            }
+            BC_LOAD => {
+                if a < 32 && ((sdirty >> a) & 1) != 0 {
+                    eval_put_word(mut f, d, if sk[a] == VM_SLOT_BITS { .Bits } else if sk[a] == VM_SLOT_BOOL { .Bool } else { .Unit }, sw[a])
+                } else {
+                    let sv = f.slots[a].clone()
+                    eval_put(mut f, d, sv)
+                }
+                return true
+            }
+            BC_STORE => {
+                if a < 32 && !(f.kinds[b] is .Boxed) {
+                    sw[a] = f.words[b]
+                    sk[a] = if f.kinds[b] is .Bits { VM_SLOT_BITS } else if f.kinds[b] is .Bool { VM_SLOT_BOOL } else { VM_SLOT_UNIT }
+                    sdirty |= 1 << a
+                } else {
+                    if a < 32 { sdirty &= ~(1 << a) }
+                    let sv = eval_val_at(f, b)
+                    f.slots[a] = sv
+                }
+                return true
+            }
+            BC_NOT => {
+                if !(f.kinds[a] is .Bool) { return false }
+                let bv: u64 = if f.words[a] != 0 { 0 } else { 1 }
+                eval_put_word(mut f, d, .Bool, bv)
+                return true
+            }
+            _ => { return false }
+        }
+    }
+    if !(f.kinds[a] is .Bits) { return false }
+    let w = sub & 127
+    let mask = std.u64.MAX >> (64 - w)
+    let x = f.words[a] & mask
+    if op == BC_MASK || op == BC_SEXT || op >= BC_BITNOT {
+        let (r, fault) = vm_int_alu(op, sub, b, x, 0)
+        if !(fault is .Ok) { return false }
+        eval_put_word(mut f, d, .Bits, r)
+        return true
+    }
+    if !(f.kinds[b] is .Bits) { return false }
+    let y = f.words[b] & mask
+    if op >= BC_EQ && op <= BC_GE {
+        let .Some(held) = vm_int_cmp(op, sub, w, x, y) else { return false }
+        eval_put_word(mut f, d, .Bool, if held { 1 } else { 0 })
+        return true
+    }
+    let (r, fault) = vm_int_alu(op, sub, b, x, y)
+    if !(fault is .Ok) { return false }
+    eval_put_word(mut f, d, .Bits, r)
+    true
+}
+
+/// Fast path for zero-projection `MakeStruct`/`MakeTuple`/`MakeEnum`/`ConstructRec`/`StrConst` via `Heap`.
+priv fn vm_alloc_agg_fast(op: u64, sub: u64, d: u64, bir_op: compiler.BirOp, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) -> bool {
+    if clk.steps >= clk.max || clk.left == 0 { return false }
+    if op == BC_STR_CONST {
+        if bir_op is .StrConst { value, .. } {
+            let v: Val = if value.len() <= compiler.SSO_MAX_LEN {
+                .Str { s: value.clone() }
+            } else {
+                if heap_gc_due(h, clk, f.lent_bytes) || !heap_byte_tables_aligned(h) { return false }
+                let .Some(iv) = (try heap_intern_str_lit(mut h, value)).ok() else { return false }
+                iv
+            }
+            clk.steps += 1
+            if clk.left != NO_LIMIT { clk.left -= 1 }
+            eval_put(mut f, d, move v)
+            return true
+        }
+        return false
+    }
+    if heap_gc_due(h, clk, f.lent_bytes) { return false }
+    let got: Option<Val> = match bir_op {
+        .MakeStruct { fields, .. } | .MakeTuple { elems: fields, .. } => heap_try_alloc_agg(mut h, fields, .None, f, mut clk)
+        .MakeEnum { fields, .. } | .ConstructRec { fields, .. } => heap_try_alloc_agg(mut h, fields, .Some(sub.to_u32()), f, mut clk)
+        _ => .None
+    }
+    if got is .Some(v) {
+        clk.steps += 1
+        if clk.left != NO_LIMIT { clk.left -= 1 }
+        eval_put(mut f, d, move v)
+        true
+    } else { false }
+}
+
+/// Fast path for zero-projection `BufPush` / `BufPop` routed through `Heap`'s billed mutators.
+priv fn vm_buf_mut_fast(op: u64, sub: u64, d: u64, a: u64, b: u64, sdirty: u64, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) -> bool {
+    if f.lent_bytes != 0 || a >= f.slots.len() || (a < 32 && ((sdirty >> a) & 1) != 0) || clk.steps >= clk.max || clk.left == 0 { return false }
+    if heap_gc_due(h, clk, f.lent_bytes) { return false }
+    let .Cell(id) = f.slots[a] else { return false }
+    if op == BC_BUFPUSH {
+        if !vm_reg_ok(f, b) { return false }
+        if heap_buf_push_fast(mut h, id, move eval_val_at(f, b), sub != 0, mut clk) is .Some(next) {
+            clk.steps += 1
+            if clk.left != NO_LIMIT { clk.left -= 1 }
+            f.slots[a] = next
+            return true
+        }
+        return false
+    }
+    if !vm_reg_ok(f, d) { return false }
+    if heap_buf_pop_fast(mut h, id, mut clk) is .Some((next, last)) {
+        clk.steps += 1
+        if clk.left != NO_LIMIT { clk.left -= 1 }
+        f.slots[a] = next
+        eval_put(mut f, d, move last)
+        return true
+    }
+    false
+}
+
+/// Fast switch target lookup from unboxed register `discr`.
+priv fn vm_switch_target(term: compiler.BirTerminator, sub: u64, discr: u64, f: EvalFrame) -> u64 fails { Trap, Gap } {
+    if !(f.kinds[discr] is .Bits) { return eval_branch(term, f)?.to_u64() }
+    let w = sub & 127
+    let bits = f.words[discr]
+    let key: u64 = if sub >= 128 {
+        scalar_sext(bits, w).to_u64()
+    } else { bits & (std.u64.MAX >> (64 - w)) }
+    match term {
+        .Switch { discr_ty, cases, default_bb, .. } => {
+            for c in cases { if compiler.canonical_scalar_bits(discr_ty, c.case) == key { return c.block.to_u64() } }
+            default_bb.to_u64()
+        }
+        _ => eval_branch(term, f)?.to_u64()
+    }
+}
+
+/// Runs one `BC_META_HOST` call: ticks the step budget, then runs the host op; a trap with no
+/// site is this call's instruction, by `eval_site`'s rule.
+priv fn vm_exec_meta_host(host_op: MetaHostOp, call_args: Vec<compiler.BirCallArg>, dst: u32, origin: Option<u32>, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    try {
+        eval_tick(mut clk, mut f)?
+        eval_meta_host(host_op, call_args, dst, mut f, mut h, mut clk)?
+    } catch {
+        Trap { kind, func, steps, site, detail } => fail Trap { kind, func, steps, site: eval_site(site, func, f, origin), detail }
+        Gap { what } => fail Gap { what }
+    }
+}
+
+/// Steps one packed scalar word through the slow path: ticks, runs `eval_scalar`, and syncs the
+/// frame, pc and step count before unwinding on `Trap` or `Gap`, naming the instruction's trap site.
+priv fn vm_scalar_slow(m: compiler.BirModule, fn_: compiler.BirFunction, bb: u64, ip: u64, mut f: EvalFrame, mut pc: EvalPc, mut clk: EvalClock, sw: [u64; 32], sk: [u8; 32], sdirty: u64) fails { Trap, Gap } {
+    try {
+        eval_tick(mut clk, mut f)?
+        if !eval_scalar(m, fn_.blocks[bb].insts[ip].op, mut f)? { fail eval_op_gap(fn_.blocks[bb].insts[ip].op) }
+    } catch {
+        Trap { kind, func, steps, site, detail } => {
+            vm_fast_fail_sync(mut f, mut pc, bb, ip + 1, clk.steps, sw, sk, sdirty)
+            fail Trap { kind, func, steps, site: eval_site(site, func, f, fn_.blocks[bb].insts[ip].origin), detail }
+        }
+        Gap { what } => {
+            vm_fast_fail_sync(mut f, mut pc, bb, ip + 1, clk.steps, sw, sk, sdirty)
+            fail Gap { what }
+        }
+    }
+}
+
+/// Checks `deadline` immediately before lowering a cold function without advancing its polling
+/// cadence.
+priv fn vm_lower_cold<C: EvalDeadline>(mut bc: ByteCode, m: compiler.BirModule, index: Vec<Option<u32>>, hosts: MetaHostTable, func: u32, fn_: compiler.BirFunction, mut deadline: C) -> u64 fails { Gap } {
+    deadline.check_deadline_now()?
+    bc_func(mut bc, m, index, hosts, func, fn_)
+}
+
+/// Steps `f` (function `fn_`) from `pc` until it calls or returns. `pc` is kept where a call
+/// resumes and, while the ring is on, where the trace's frames read it.
+priv fn vm_run_fn<C: EvalDeadline>(m: compiler.BirModule, fn_: compiler.BirFunction, index: Vec<Option<u32>>, hosts: MetaHostTable, stack_depth: u64, mut f: EvalFrame, mut pc: EvalPc, mut h: Heap, mut clk: EvalClock, mut cov: EdgeCoverage, mut bc: ByteCode, mut deadline: C) -> EvalStep fails { Trap, Gap } {
+    let pending = EvalCallee {}
+    if pc.bb.to_u64() >= fn_.blocks.len() { fail Gap { what: "block ${pc.bb} outside function" } }
+    if pc.ip > fn_.blocks[pc.bb.to_u64()].insts.len() { fail Gap { what: "instruction ${pc.ip} outside block ${pc.bb}" } }
+    if f.func.to_u64() >= bc.funcs.len() { fail Gap { what: "function ${f.func} outside bytecode" } }
+    if f.slots.len() < fn_.slots.len() { fail Gap { what: "place root outside frame" } }
+    let nr = fn_.reg_types.len()
+    if nr > 0 && !vm_reg_ok(f, nr - 1) { fail Gap { what: "register outside frame" } }
+    // A frame entered by a retained `Cell.Closure`/`Val.Fn` carries the index its own generation
+    // lowered; a reload shifts indices, so the name the table was lowered for must still be here.
+    if bc_stale(m, bc, f.func) is .Some(what) { fail Gap { what } }
+    let base = if bc.funcs[f.func.to_u64()] != BC_NONE { bc.funcs[f.func.to_u64()] & (BC_LEAF_BIT - 1) } else {
+        try { vm_lower_cold(mut bc, m, index, hosts, f.func, fn_, mut deadline)? } catch {
+            Gap { what } => {
+                f.steps = clk.steps
+                fail Gap { what }
+            }
+        }
+    }
+    if (bc.funcs[f.func.to_u64()] & BC_LEAF_BIT) != 0 && pc.bb == 0 && pc.ip == 0 && !clk.trace.on && f.slots.len() <= 16 {
+        let lsw: [u64; 16] = [0; 16]
+        let lsk: [u8; 16] = [VM_SLOT_UNIT; 16]
+        let ok = for k in 0..f.slots.len() {
+            match f.slots[k] {
+                .Bits(bits) => {
+                    lsw[k] = bits
+                    lsk[k] = VM_SLOT_BITS
+                }
+                .Bool(b) => {
+                    lsw[k] = if b { 1 } else { 0 }
+                    lsk[k] = VM_SLOT_BOOL
+                }
+                .Unit => ()
+                _ => { break false }
+            }
+        } else { true }
+        if ok {
+            let (rk, rw) = try { vm_leaf(fn_, f.func, base, bc, mut lsw, mut lsk, mut pc, mut clk, mut cov, mut deadline)? } catch {
+                Trap { kind, func, steps, site, detail } => {
+                    vm_leaf_fail_sync(mut f, clk.steps, lsw, lsk)
+                    fail Trap { kind, func, steps, site, detail }
+                }
+                Gap { what } => {
+                    vm_leaf_fail_sync(mut f, clk.steps, lsw, lsk)
+                    fail Gap { what }
+                }
+            }
+            f.steps = clk.steps
+            for p in fn_.params {
+                let k = p.slot.to_u64()
+                f.slots[k] = vm_leaf_val(lsk[k], lsw[k])
+            }
+            return .Return { value: vm_leaf_val(rk, rw), lent: 0 }
+        }
+    }
+    let sw: [u64; 32] = [0; 32]
+    let sk: [u8; 32] = [0; 32]
+    let sdirty: u64 = 0
+    if pc.bb == 0 && pc.ip == 0 { cov.enter(f.func, 0) }
+    let bb = pc.bb.to_u64()
+    let start = bc.block_off[base + bb]
+    let w = start + pc.ip
+    loop {
+        try { deadline.poll_deadline(clk.steps)? } catch {
+            Gap { what } => {
+                vm_fast_fail_sync(mut f, mut pc, bb, w - start, clk.steps, sw, sk, sdirty)
+                fail Gap { what }
+            }
+        }
+        let word = bc.words[w]
+        let op = word & 255
+        if op >= BC_JUMP {
+            pc.bb = bb.to_u32()
+            pc.ip = w - start
+            try { eval_tick(mut clk, mut f)? } catch {
+                Trap { kind, func, steps, site, detail } => {
+                    vm_fast_fail_sync(mut f, mut pc, bb, w - start, clk.steps, sw, sk, sdirty)
+                    fail Trap { kind, func, steps, site, detail }
+                }
+            }
+            if op == BC_RETURN {
+                if sdirty != 0 { sdirty = vm_flush(mut f, sw, sk, sdirty) }
+                let ri = (word >> 32) & BC_FIELD
+                break .Return { value: eval_val_at(f, ri), lent: eval_lent_at(f, ri) }
+            }
+            if op == BC_TERM && fn_.blocks[bb].term is .Return { value, .. } {
+                if sdirty != 0 { sdirty = vm_flush(mut f, sw, sk, sdirty) }
+                let ri = eval_at(f, value)?
+                break .Return { value: eval_val_at(f, ri), lent: eval_lent_at(f, ri) }
+            }
+            if op == BC_TERM && fn_.blocks[bb].term is .Interrupt {
+                if sdirty != 0 { sdirty = vm_flush(mut f, sw, sk, sdirty) }
+                break .Interrupt
+            }
+            let next: u64 = try {
+                if op == BC_JUMP { (word >> 32) & BC_FIELD }
+                else if op == BC_BRANCH { if eval_flag(f, ((word >> 16) & BC_FIELD).to_u32())? { (word >> 32) & BC_FIELD } else { word >> 48 } }
+                else if op == BC_SWITCH { vm_switch_target(fn_.blocks[bb].term, (word >> 8) & 255, (word >> 16) & BC_FIELD, f)? }
+                else { eval_branch(fn_.blocks[bb].term, f)?.to_u64() }
+            } catch {
+                Trap { kind, func, steps, site, detail } => {
+                    vm_fast_fail_sync(mut f, mut pc, bb, w - start, clk.steps, sw, sk, sdirty)
+                    fail Trap { kind, func, steps, site, detail }
+                }
+                Gap { what } => {
+                    vm_fast_fail_sync(mut f, mut pc, bb, w - start, clk.steps, sw, sk, sdirty)
+                    fail Gap { what }
+                }
+            }
+            pc.bb = next.to_u32()
+            pc.ip = 0
+            if clk.trace.on { trace_push(mut clk.trace, clk.steps, f.func, .None, .Branch(pc.bb)) }
+            if next >= fn_.blocks.len() {
+                if sdirty != 0 { sdirty = vm_flush(mut f, sw, sk, sdirty) }
+                f.steps = clk.steps
+                fail Gap { what: "block ${pc.bb} outside function" }
+            }
+            cov.touch_edge(f.func, bb, next)
+            cov.note_site(f.func, next)
+            bb = next
+            start = bc.block_off[base + bb]
+            w = start
+            continue
+        }
+        let ip = w - start
+        w += 1
+        if op != BC_SLOW && !clk.trace.on {
+            if op >= BC_CONST && op <= BC_SCALAR_MAX && (f.lent_bytes == 0 || (op != BC_COPY && op != BC_LOAD && op != BC_STORE)) {
+                if clk.steps < clk.max && clk.left != 0 && vm_scalar_fast(word, mut f, bc, mut sw, mut sk, mut sdirty) {
+                    clk.steps += 1
+                    if clk.left != NO_LIMIT { clk.left -= 1 }
+                    continue
+                }
+                vm_scalar_slow(m, fn_, bb, ip, mut f, mut pc, mut clk, sw, sk, sdirty)?
+                continue
+            }
+            if op == BC_DROP {
+                clk.steps += 1
+                if clk.steps > clk.max || clk.left == 0 {
+                    vm_fast_fail_sync(mut f, mut pc, bb, ip + 1, clk.steps, sw, sk, sdirty)
+                    fail Trap { kind: .StepBudgetExceeded, func: f.func, steps: clk.steps, site: fn_.blocks[bb].insts[ip].origin }
+                }
+                if clk.left != NO_LIMIT { clk.left -= 1 }
+                let a = (word >> 32) & BC_FIELD
+                if f.lent_bytes != 0 && eval_slot_lent_at(f, a) != 0 {
+                    f.slots[a] = .Unit
+                    eval_slot_lent_set(mut f, a, 0)
+                }
+                if a < 32 {
+                    sw[a] = 0
+                    sk[a] = VM_SLOT_UNIT
+                    sdirty |= 1 << a
+                } else { f.slots[a] = .Unit }
+                continue
+            }
+            if op == BC_CALL {
+                let dst = (word >> 16) & BC_FIELD
+                let cid = (word >> 32).to_u32()
+                let ci = cid.to_u64()
+                if ci < m.functions.len() && ci < bc.funcs.len() && bc.gaps.len() == 0 && (stack_depth & 0xffff_ffff) < MAX_CALL_FRAMES && (bc_stale(m, bc, cid) is .None) {
+                    let cb = if bc.funcs[ci] != BC_NONE { bc.funcs[ci] } else {
+                        try {
+                            let _ = vm_lower_cold(mut bc, m, index, hosts, cid, m.functions[ci].function, mut deadline)?
+                            bc.funcs[ci]
+                        } catch {
+                            Gap { what } => {
+                                vm_fast_fail_sync(mut f, mut pc, bb, ip, clk.steps, sw, sk, sdirty)
+                                fail Gap { what }
+                            }
+                        }
+                    }
+                    if (cb & BC_LEAF_BIT) != 0 && fn_.blocks[bb].insts[ip].op is .Call { args, .. } && args.len() == m.functions[ci].function.params.len() {
+                        let cfn = m.functions[ci].function
+                        let lsw: [u64; 16] = [0; 16]
+                        let lsk: [u8; 16] = [VM_SLOT_UNIT; 16]
+                        let seen_slots: u64 = 0
+                        let ok = for k in 0..args.len() {
+                            let at = cfn.params[k].slot.to_u64()
+                            if !bc_mark_leaf_slot(mut seen_slots, at, cfn.slots.len()) { break false }
+                            match args[k] {
+                                .ByValue { reg, .. } if vm_reg_ok(f, reg.to_u64()) && !(f.kinds[reg.to_u64()] is .Boxed) => {
+                                    let ri = reg.to_u64()
+                                    lsw[at] = f.words[ri]
+                                    lsk[at] = if f.kinds[ri] is .Bits { VM_SLOT_BITS } else if f.kinds[ri] is .Bool { VM_SLOT_BOOL } else { VM_SLOT_UNIT }
+                                }
+                                .ByPlace { place, .. } if place.projections.len() == 0 && place.root.to_u64() < 32 && place.root.to_u64() < f.slots.len() && ((sdirty >> place.root.to_u64()) & 1) != 0 => {
+                                    let si = place.root.to_u64()
+                                    lsw[at] = sw[si]
+                                    lsk[at] = sk[si]
+                                }
+                                .ByPlace { place, .. } if place.projections.len() == 0 && place.root.to_u64() < f.slots.len() => match f.slots[place.root.to_u64()] {
+                                    .Bits(bits) => {
+                                        lsw[at] = bits
+                                        lsk[at] = VM_SLOT_BITS
+                                    }
+                                    .Bool(b) => {
+                                        lsw[at] = if b { 1 } else { 0 }
+                                        lsk[at] = VM_SLOT_BOOL
+                                    }
+                                    .Unit => ()
+                                    _ => { break false }
+                                }
+                                _ => { break false }
+                            }
+                        } else { true }
+                        if ok {
+                            clk.steps += 1
+                            if clk.steps > clk.max || clk.left == 0 {
+                                vm_fast_fail_sync(mut f, mut pc, bb, ip + 1, clk.steps, sw, sk, sdirty)
+                                fail Trap { kind: .StepBudgetExceeded, func: f.func, steps: clk.steps, site: fn_.blocks[bb].insts[ip].origin }
+                            }
+                            if clk.left != NO_LIMIT { clk.left -= 1 }
+                            clk.frames += 1
+                            // Preserve the callee's trap site (or None when unnamed), matching EvalStep.Call via eval_site.
+                            let lpc = EvalPc {}
+                            let (rk, rw) = try { vm_leaf(cfn, cid, cb & (BC_LEAF_BIT - 1), bc, mut lsw, mut lsk, mut lpc, mut clk, mut cov, mut deadline)? } catch {
+                                Trap { kind, func, steps, site, detail } => {
+                                    vm_fast_fail_sync(mut f, mut pc, bb, ip + 1, clk.steps, sw, sk, sdirty)
+                                    fail Trap { kind, func, steps, site: eval_site(site, func, f, fn_.blocks[bb].insts[ip].origin), detail }
+                                }
+                                Gap { what } => {
+                                    vm_fast_fail_sync(mut f, mut pc, bb, ip + 1, clk.steps, sw, sk, sdirty)
+                                    fail Gap { what }
+                                }
+                            }
+                            for k in 0..args.len() {
+                                if args[k] is .ByPlace { place, convention: .Inout } {
+                                    let at = cfn.params[k].slot.to_u64()
+                                    let si = place.root.to_u64()
+                                    if si < 32 {
+                                        sw[si] = lsw[at]
+                                        sk[si] = lsk[at]
+                                        sdirty |= 1 << si
+                                    } else {
+                                        f.slots[si] = vm_leaf_val(lsk[at], lsw[at])
+                                    }
+                                }
+                            }
+                            eval_put_word(mut f, dst, if rk == VM_SLOT_BITS { .Bits } else if rk == VM_SLOT_BOOL { .Bool } else { .Unit }, rw)
+                            continue
+                        }
+                    }
+                }
+                if sdirty != 0 { sdirty = vm_flush(mut f, sw, sk, sdirty) }
+                if heap_gc_poll(mut h, clk, f.lent_bytes) {
+                    pc.bb = bb.to_u32()
+                    pc.ip = ip
+                    f.steps = clk.steps
+                    return .Gc
+                }
+                pc.bb = bb.to_u32()
+                pc.ip = ip + 1
+                try { eval_tick(mut clk, mut f)? } catch { Trap { kind, func, steps, site, detail } => fail Trap { kind, func, steps, site: eval_site(site, func, f, fn_.blocks[bb].insts[ip].origin), detail } }
+                break .Call { dst: dst.to_u32(), func: cid, has_args: true, captures: [] }
+            }
+            if op == BC_META_HOST && !(h.gc.mode is .On) {
+                if sdirty != 0 { sdirty = vm_flush(mut f, sw, sk, sdirty) }
+                if fn_.blocks[bb].insts[ip].op is .Call { dst, callee, args: call_args } && meta_host_lookup(hosts, callee) is .Some(host_op) {
+                    pc.bb = bb.to_u32()
+                    pc.ip = ip + 1
+                    let origin = fn_.blocks[bb].insts[ip].origin
+                    try { vm_exec_meta_host(host_op, call_args, dst, origin, mut f, mut h, mut clk)? } catch {
+                        Trap { kind, func, steps, site, detail } => {
+                            vm_fast_fail_sync(mut f, mut pc, bb, ip + 1, clk.steps, sw, sk, sdirty)
+                            fail Trap { kind, func, steps, site, detail }
+                        }
+                        Gap { what } => {
+                            vm_fast_fail_sync(mut f, mut pc, bb, ip + 1, clk.steps, sw, sk, sdirty)
+                            fail Gap { what }
+                        }
+                    }
+                    continue
+                }
+            }
+            if op == BC_MAKE_STRUCT || op == BC_MAKE_ENUM || op == BC_STR_CONST {
+                if vm_alloc_agg_fast(op, (word >> 8) & 255, (word >> 16) & BC_FIELD, fn_.blocks[bb].insts[ip].op, mut f, mut h, mut clk) { continue }
+            }
+            if op == BC_BUFPUSH || op == BC_BUFPOP {
+                if vm_buf_mut_fast(op, (word >> 8) & 255, (word >> 16) & BC_FIELD, (word >> 32) & BC_FIELD, word >> 48, sdirty, mut f, mut h, mut clk) { continue }
+            }
+            if op == BC_PERF {
+                clk.steps += 1
+                if clk.steps > clk.max || clk.left == 0 {
+                    vm_fast_fail_sync(mut f, mut pc, bb, ip + 1, clk.steps, sw, sk, sdirty)
+                    fail Trap { kind: .StepBudgetExceeded, func: f.func, steps: clk.steps, site: fn_.blocks[bb].insts[ip].origin }
+                }
+                if clk.left != NO_LIMIT { clk.left -= 1 }
+                let dst = (word >> 16) & BC_FIELD
+                let val = try { eval_perf_tag((word >> 8) & 255, clk, h, deadline)? } catch {
+                    Gap { what } => {
+                        vm_fast_fail_sync(mut f, mut pc, bb, ip + 1, clk.steps, sw, sk, sdirty)
+                        fail Gap { what }
+                    }
+                }
+                eval_put_word(mut f, dst, .Bits, val)
+                continue
+            }
+            if op == BC_SCALAR && f.lent_bytes == 0 {
+                vm_scalar_slow(m, fn_, bb, ip, mut f, mut pc, mut clk, sw, sk, sdirty)?
+                continue
+            }
+            if clk.steps < clk.max && clk.left != 0 && heap_read_fast(word, mut f, mut h, sdirty) {
+                clk.steps += 1
+                if clk.left != NO_LIMIT { clk.left -= 1 }
+                continue
+            }
+        }
+        if sdirty != 0 { sdirty = vm_flush(mut f, sw, sk, sdirty) }
+        let op = fn_.blocks[bb].insts[ip].op
+        if heap_gc_poll(mut h, clk, f.lent_bytes) {
+            pc.bb = bb.to_u32()
+            pc.ip = ip
+            f.steps = clk.steps
+            return .Gc
+        }
+        pc.bb = bb.to_u32()
+        pc.ip = ip + 1
+        f.steps = clk.steps
+        let origin = fn_.blocks[bb].insts[ip].origin
+        if clk.trace.on {
+            if h.gc.skip_step_trace { h.gc.skip_step_trace = false }
+            else { trace_push(mut clk.trace, clk.steps, f.func, origin, .Step) }
+        }
+        if op is .PerfCounter { dst, counter } {
+            try {
+                eval_tick(mut clk, mut f)?
+                let val = eval_perf_tag(bc_perf_tag(counter), clk, h, deadline)?
+                eval_set(mut f, dst, move .Bits(val))?
+            } catch {
+                Trap { kind, func, steps, site, detail } => fail Trap { kind, func, steps, site: eval_site(site, func, f, origin), detail }, Gap { what } => fail Gap { what }
+            }
+        } else if h.gc.mode is .On && clk.const_stack.len() == 0 && op is .SwapPlaces { a, b } && a.projections.len() > 0 && b.projections.len() > 0 {
+            try { eval_tick(mut clk, mut f)? } catch {
+                Trap { kind, func, steps, site, detail } => fail Trap { kind, func, steps, site: eval_site(site, func, f, origin), detail }
+            }
+            break .Swap { a: a.clone(), b: b.clone(), origin }
+        } else {
+            let saved_slot: Option<(u64, Val)> = if heap_gc_can_retry_at(h, clk, clk.steps, clk.bytes)
+                && op is .SwapPlaces { a, b }
+                && a.projections.len() == 0
+                && b.projections.len() > 0
+                && a.root.to_u64() < f.slots.len() {
+                let ai = a.root.to_u64()
+                .Some((ai, f.slots[ai].clone()))
+            } else {
+                .None
+            }
+            let retry_mk = heap_gc_retry_mark_at(h, clk, f, clk.steps, move saved_slot)
+            let next: EvalNext = try {
+                if op is .Call { dst, callee, args: call_args } && meta_host_lookup(hosts, callee) is .Some(host_op) {
+                    vm_exec_meta_host(host_op, call_args, dst, origin, mut f, mut h, mut clk)?
+                    .Continue
+                } else {
+                    eval_inst(m, index, bb, ip, op, origin, fn_.blocks[bb].insts[ip].ownership, stack_depth, mut f, mut h, mut clk, mut pending, mut bc)?
+                }
+            } catch {
+                Trap { kind, func, steps, site, detail } => fail Trap { kind, func, steps, site: eval_site(site, func, f, origin), detail },
+                Gap { what } => {
+                    if heap_gc_take_retry(what, move retry_mk, mut h, mut clk, mut f) {
+                        if clk.trace.on { h.gc.skip_step_trace = true }
+                        pc.bb = bb.to_u32()
+                        pc.ip = ip
+                        return .Gc
+                    }
+                    fail Gap { what }
+                }
+            }
+            if next is .Call { dst, func } { break .Call { dst, func, has_args: eval_op_has_args(op), captures: pending.captures, stack_env: pending.stack_env } }
+            if next is .Fiber(act) { break .Fiber(act) }
+        }
+        continue
+    }
+}
+
+@inline
+priv fn heap_put_val(mut f: EvalFrame, d: u64, v: Val) {
+    match v {
+        .Bits(bits) => eval_put_word(mut f, d, .Bits, bits)
+        .Bool(b) => eval_put_word(mut f, d, .Bool, if b { 1 } else { 0 })
+        .Unit => eval_put_word(mut f, d, .Unit, 0)
+        .Cell(id) => eval_put(mut f, d, .Cell(id))
+        .Fn(func) => eval_put(mut f, d, .Fn(func))
+        .Str { s, meta, cap } => eval_put(mut f, d, .Str { s: s.clone(), meta, cap })
+        .StrRef { id, meta, start, len, cap } => eval_put(mut f, d, .StrRef { id, meta, start, len, cap })
+    }
+}
+
+pub fn heap_read_fast(word: u64, mut f: EvalFrame, mut h: Heap, sdirty: u64) -> bool {
+    let op = word & 255
+    let sub = (word >> 8) & 255
+    let d = (word >> 16) & BC_FIELD
+    let a = (word >> 32) & BC_FIELD
+    let b = word >> 48
+    let ncells = h.cells.len()
+    match op {
+        BC_GET_FIELD => {
+            if f.kinds[a] is .Boxed && f.boxed[a] is .Cell(id) && id.raw.to_u64() < ncells && h.cells[id.raw.to_u64()] is .Plain(.Record(fields)) && b < fields.len() {
+                heap_put_val(mut f, d, fields[b])
+                return true
+            }
+            false
+        }
+        BC_ENUM_TAG => {
+            if f.kinds[a] is .Boxed && f.boxed[a] is .Cell(id) && id.raw.to_u64() < ncells && h.cells[id.raw.to_u64()] is .Plain(.Enum { variant, .. }) {
+                eval_put_word(mut f, d, .Bits, variant.to_u64())
+                return true
+            }
+            false
+        }
+        BC_ENUM_FIELD => {
+            if f.kinds[a] is .Boxed && f.boxed[a] is .Cell(id) && id.raw.to_u64() < ncells && h.cells[id.raw.to_u64()] is .Plain(.Enum { variant, fields }) && variant.to_u64() == sub && b < fields.len() {
+                heap_put_val(mut f, d, fields[b])
+                return true
+            }
+            false
+        }
+        BC_LOAD_FIELD => {
+            if (a >= 32 || ((sdirty >> a) & 1) == 0) && f.slots[a] is .Cell(id) && id.raw.to_u64() < ncells && h.cells[id.raw.to_u64()] is .Plain(.Record(fields)) && b < fields.len() {
+                heap_put_val(mut f, d, fields[b])
+                return true
+            }
+            false
+        }
+        BC_BUFLEN => {
+            if a < 32 && ((sdirty >> a) & 1) != 0 { return false }
+            match f.slots[a] {
+                .Str { s, meta, .. } => {
+                    heap_observe_meta(mut h, meta)
+                    let n = s.len()
+                    eval_put_word(mut f, d, .Bits, n)
+                    true
+                }
+                .StrRef { id, meta, start, len, .. } if heap_str_ref_bank_opt(h, id, start, len) is .Some(_) => {
+                    heap_observe_meta(mut h, meta)
+                    eval_put_word(mut f, d, .Bits, len)
+                    true
+                }
+                .Cell(id) if id.raw.to_u64() < ncells => {
+                    let n: Option<u64> = match h.cells[id.raw.to_u64()] {
+                        .Prefix { bank, kind: .Fixed(len) } if bank.raw.to_u64() < h.banks.len() && len <= h.banks[bank.raw.to_u64()].len() => .Some(len)
+                        .Bytes { bank, len } if bank.to_u64() < h.bytes.len() && len <= h.bytes[bank.to_u64()].len() => .Some(len)
+                        .View { base, start, len } if heap_bytes_span_opt(h, base, start, len) is .Some(_) => .Some(len)
+                        .Diff { len, .. } => .Some(len)
+                        .Plain | .Prefix | .Bytes | .View => .None
+                    }
+                    let .Some(len) = n else { return false }
+                    eval_put_word(mut f, d, .Bits, len)
+                    true
+                }
+                _ => false
+            }
+        }
+        BC_BUFGET => {
+            if (a >= 32 || ((sdirty >> a) & 1) == 0) && f.kinds[b] is .Bits && f.slots[a] is .Cell(id) && id.raw.to_u64() < ncells {
+                let idx = f.words[b]
+                match h.cells[id.raw.to_u64()] {
+                    .Prefix { bank, kind: .Fixed(len) } if idx < len && bank.raw.to_u64() < h.banks.len() && len <= h.banks[bank.raw.to_u64()].len() => {
+                        let bk = bank.raw.to_u64()
+                        if sub != 0 && heap_val_may_clone_str(h, h.banks[bk][idx]) { return false }
+                        heap_put_val(mut f, d, h.banks[bk][idx])
+                        return true
+                    }
+                    .Bytes { bank, len } if idx < len && bank.to_u64() < h.bytes.len() && len <= h.bytes[bank.to_u64()].len() => {
+                        eval_put_word(mut f, d, .Bits, h.bytes[bank.to_u64()][idx].to_u64())
+                        return true
+                    }
+                    .View { base, start, len } if idx < len => {
+                        if heap_bytes_span_opt(h, base, start, len) is .Some((bk, _)) {
+                            eval_put_word(mut f, d, .Bits, h.bytes[bk][start + idx].to_u64())
+                            return true
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            false
+        }
+        BC_STR_LEN => {
+            if f.kinds[a] is .Boxed {
+                match f.boxed[a] {
+                    .Str { s, meta, .. } => {
+                        heap_observe_meta(mut h, meta)
+                        let n = s.len()
+                        eval_put_word(mut f, d, .Bits, n)
+                        return true
+                    }
+                    .StrRef { id, meta, start, len, .. } if heap_str_ref_bank_opt(h, id, start, len) is .Some(_) => {
+                        heap_observe_meta(mut h, meta)
+                        eval_put_word(mut f, d, .Bits, len)
+                        return true
+                    }
+                    _ => ()
+                }
+            }
+            false
+        }
+        BC_STR_EQ => {
+            if f.kinds[a] is .Boxed && f.kinds[b] is .Boxed && heap_str_eq_opt(h, f.boxed[a], f.boxed[b]) is .Some((same, ma, mb)) {
+                heap_observe_meta(mut h, ma)
+                heap_observe_meta(mut h, mb)
+                eval_put_word(mut f, d, .Bool, if same { 1 } else { 0 })
+                return true
+            }
+            false
+        }
+        BC_STR_BYTE => {
+            if f.kinds[a] is .Boxed && f.kinds[b] is .Bits {
+                let idx = f.words[b]
+                match f.boxed[a] {
+                    .Str { s, meta, .. } if idx < s.len() => {
+                        heap_observe_meta(mut h, meta)
+                        let byte = s.byte(idx).to_u64()
+                        eval_put_word(mut f, d, .Bits, byte)
+                        return true
+                    }
+                    .StrRef { id, meta, start, len, .. } if idx < len => {
+                        if heap_str_ref_bank_opt(h, id, start, len) is .Some(bk) {
+                            let byte = h.bytes[bk][start + idx].to_u64()
+                            heap_observe_meta(mut h, meta)
+                            eval_put_word(mut f, d, .Bits, byte)
+                            return true
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}

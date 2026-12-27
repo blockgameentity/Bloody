@@ -1,0 +1,389 @@
+/// Token buffer, greedy block splitter, and decaying symbol price model.
+namespace std.compress.deflate
+
+// --------------------- token buffer & greedy block splitter ---------------------
+
+priv struct TokStream {
+    priv from: u64,
+    priv count: u64,
+    priv cap: u64,
+    priv tok_off: u64,
+    priv rows_off: u64,
+    priv apart: u64,
+    priv mark_count: u64,
+    priv max_marks: u64,
+    priv seen: [u32; 320],
+    priv mark_tok: [u64; 256],
+    priv mark_byte: [u64; 256],
+    priv plan: BlockPlan,
+}
+
+@inline
+@overflow(wrap)
+priv fn ts_literal(mut slab: [u32], mut ts: TokStream, byte: u8) {
+    let b: u64 = byte.to_u64()
+    slab[ts.tok_off + ts.count] = b.to_u32()
+    ts.count += 1
+    ts.seen[b] += 1
+}
+
+@overflow(wrap)
+priv fn ts_literals(mut slab: [u32], mut ts: TokStream, data: [u8], from: u64, to: u64) {
+    let base: u64 = ts.tok_off
+    let c: u64 = ts.count
+    let i: u64 = from
+    if base + c + (to - from) <= slab.len() && to <= data.len() {
+        while i + 8 <= to {
+            let w: u64 = std.bytes.load_u64_le(data, i)
+            let b0: u64 = w & 255; let b1: u64 = (w >> 8) & 255
+            let b2: u64 = (w >> 16) & 255; let b3: u64 = (w >> 24) & 255
+            let b4: u64 = (w >> 32) & 255; let b5: u64 = (w >> 40) & 255
+            let b6: u64 = (w >> 48) & 255; let b7: u64 = (w >> 56) & 255
+            slab[base + c] = b0.to_u32(); slab[base + c + 1] = b1.to_u32()
+            slab[base + c + 2] = b2.to_u32(); slab[base + c + 3] = b3.to_u32()
+            slab[base + c + 4] = b4.to_u32(); slab[base + c + 5] = b5.to_u32()
+            slab[base + c + 6] = b6.to_u32(); slab[base + c + 7] = b7.to_u32()
+            ts.seen[b0] += 1u32; ts.seen[b1] += 1u32; ts.seen[b2] += 1u32; ts.seen[b3] += 1u32
+            ts.seen[b4] += 1u32; ts.seen[b5] += 1u32; ts.seen[b6] += 1u32; ts.seen[b7] += 1u32
+            c += 8; i += 8
+        }
+    }
+    while i < to {
+        let b: u64 = data[i].to_u64()
+        slab[base + c] = b.to_u32()
+        ts.seen[b] += 1u32
+        c += 1
+        i += 1
+    }
+    ts.count = c
+}
+
+@inline
+@overflow(wrap)
+priv fn ts_match(mut slab: [u32], mut ts: TokStream, dist: u64, len: u64) {
+    let li: u64 = LEN_SYM[len].to_u64()
+    let di: u64 = distance_index(dist)
+    slab[ts.tok_off + ts.count] = pack_match(len, di, dist)
+    ts.count += 1
+    ts.seen[257 + li] += 1
+    ts.seen[SYM_DIST + di] += 1
+}
+
+@inline
+@overflow(wrap)
+priv fn ts_add_mark(mut slab: [u32], mut ts: TokStream, at: u64) {
+    let idx: u64 = ts.mark_count
+    ts.mark_tok[idx] = ts.count
+    ts.mark_byte[idx] = at
+    let dst: u64 = ts.rows_off + idx * SYM_STRIDE
+    for s in 0..SYM_STRIDE { slab[dst + s] = ts.seen[s] }
+    ts.mark_count = idx + 1
+}
+
+@overflow(wrap)
+priv fn cut_weigh(slab: [u32], a_off: u64, b_off: u64, from: u64, to: u64) -> u32 {
+    let all: u32 = 0
+    let top: u32 = 0
+    let less: u32 = 0
+    let k: u64 = from
+    while k < to {
+        let count: u32 = slab[b_off + k] - slab[a_off + k]
+        all += count
+        if count > top { top = count }
+        if count > 0 {
+            less += count * approx_log2_u32(count) - CUT_SYMBOL
+        }
+        k += 1
+    }
+    if top > (all >> 1) {
+        let rest: u32 = all - top
+        let both: u32 = rest * approx_log2_u32(rest) + top * approx_log2_u32(top)
+        return both + (all << 8) - less
+    }
+    all * approx_log2_u32(all) - less
+}
+
+@inline
+@overflow(wrap)
+priv fn cut_price(slab: [u32], rows_off: u64, from_m: u64, to_m: u64) -> u32 {
+    let a_off: u64 = rows_off + from_m * SYM_STRIDE
+    let b_off: u64 = rows_off + to_m * SYM_STRIDE
+    cut_weigh(slab, a_off, b_off, 0, SYM_DIST) + cut_weigh(slab, a_off, b_off, SYM_DIST, SYM_DIST + 30) + CUT_HEADER
+}
+
+/// Greedy agglomerative block splitter: merges adjacent candidate segments while doing so saves
+/// estimated Huffman bits (best merge first). Returns `next_mark[m]` for each segment start.
+@overflow(wrap)
+priv fn cuts_plan(slab: [u32], rows_off: u64, mark_count: u64) -> [u8; 256] {
+    let last: u64 = mark_count - 1
+    let next = [0u8; 256]
+    let alone = [0u32; 256]
+    let joint = [0u32; 256]
+    for m in 0..last {
+        next[m] = (m + 1).to_u8()
+        if last > 1 {
+            alone[m] = cut_price(slab, rows_off, m, m + 1)
+            if m + 2 <= last {
+                joint[m] = cut_price(slab, rows_off, m, m + 2)
+            }
+        }
+    }
+    let left: u64 = last
+    while left > 1 {
+        let best: u64 = last
+        let before_best: u64 = last
+        let best_gain: i64 = 0
+        let before: u64 = last
+        let at: u64 = 0
+        let turns: u64 = left
+        while turns > 1 {
+            let after: u64 = next[at].to_u64()
+            let gain: i64 = alone[at].to_i64() + alone[after].to_i64() - joint[at].to_i64()
+            if gain >= best_gain {
+                best = at
+                before_best = before
+                best_gain = gain
+            }
+            before = at
+            at = after
+            turns -= 1
+        }
+        if best == last { break }
+        let mid: u64 = next[best].to_u64()
+        let end: u64 = next[mid].to_u64()
+        next[best] = end.to_u8()
+        alone[best] = joint[best]
+        if end < last {
+            joint[best] = cut_price(slab, rows_off, best, next[end].to_u64())
+        }
+        if before_best < last {
+            joint[before_best] = cut_price(slab, rows_off, before_best, end)
+        }
+        left -= 1
+    }
+    next
+}
+
+@overflow(wrap)
+priv fn ts_write_front(mut slab: [u32], mut ts: TokStream, mut w: BitWriter, mut out: Vec<u8>, input: [u8], at: u64) {
+    if ts.count > ts.mark_tok[ts.mark_count - 1] {
+        if ts.mark_count >= ts.max_marks {
+            ts.mark_count = ts.max_marks - 1
+        }
+        ts_add_mark(mut slab, mut ts, at)
+    }
+    if ts.mark_count <= 2 { return }
+    let next: [u8; 256] = cuts_plan(slab, ts.rows_off, ts.mark_count)
+    let lit_freq = [0u32; 286]
+    let dist_freq = [0u32; 30]
+    let base: u64 = ts.tok_off
+    let mark: u64 = 0
+    let done: u64 = 0
+    while true {
+        let nm: u64 = next[mark].to_u64()
+        if nm <= mark || nm + 1 >= ts.mark_count { break }
+        let t_end: u64 = ts.mark_tok[nm]
+        let b_start: u64 = ts.mark_byte[mark]
+        let b_end: u64 = ts.mark_byte[nm]
+        if t_end > done || b_end > b_start {
+            let a_off: u64 = ts.rows_off + mark * SYM_STRIDE
+            let b_off: u64 = ts.rows_off + nm * SYM_STRIDE
+            for s in 0..286u64 { lit_freq[s] = slab[b_off + s] - slab[a_off + s] }
+            lit_freq[256] = 1
+            for d in 0..30u64 { dist_freq[d] = slab[b_off + SYM_DIST + d] - slab[a_off + SYM_DIST + d] }
+            emit_block_choice(mut w, mut out, input, b_start, b_end, false, slab[base + done..base + t_end], lit_freq, dist_freq, mut ts.plan)
+        }
+        done = t_end
+        mark = nm
+    }
+    if done > 0 {
+        let rem: u64 = ts.count - done
+        for i in 0..rem { slab[base + i] = slab[base + done + i] }
+        ts.count = rem
+    }
+    if mark > 0 {
+        let keep: u64 = ts.mark_count - mark
+        for k in 0..keep {
+            ts.mark_tok[k] = ts.mark_tok[mark + k] - done
+            ts.mark_byte[k] = ts.mark_byte[mark + k]
+            let src_r: u64 = ts.rows_off + (mark + k) * SYM_STRIDE
+            let dst_r: u64 = ts.rows_off + k * SYM_STRIDE
+            for s in 0..SYM_STRIDE { slab[dst_r + s] = slab[src_r + s] }
+        }
+        ts.mark_count = keep
+        ts.from = ts.mark_byte[0]
+    }
+}
+
+@overflow(wrap)
+priv fn ts_write_all(mut slab: [u32], mut ts: TokStream, mut w: BitWriter, mut out: Vec<u8>, input: [u8], at: u64, final: bool) {
+    if ts.count == 0 && !final {
+        ts.from = at
+        ts.mark_count = 1
+        ts.mark_tok[0] = 0
+        ts.mark_byte[0] = at
+        for s in 0..SYM_STRIDE { slab[ts.rows_off + s] = ts.seen[s] }
+        return
+    }
+    let lit_freq = [0u32; 286]
+    let dist_freq = [0u32; 30]
+    let a_off: u64 = ts.rows_off
+    for s in 0..286u64 { lit_freq[s] = ts.seen[s] - slab[a_off + s] }
+    lit_freq[256] = 1
+    for d in 0..30u64 { dist_freq[d] = ts.seen[SYM_DIST + d] - slab[a_off + SYM_DIST + d] }
+    let base: u64 = ts.tok_off
+    emit_block_choice(mut w, mut out, input, ts.from, at, final, slab[base..base + ts.count], lit_freq, dist_freq, mut ts.plan)
+    ts.from = at
+    ts.count = 0
+    ts.mark_count = 1
+    ts.mark_tok[0] = 0
+    ts.mark_byte[0] = at
+    if !final {
+        for s in 0..SYM_STRIDE { slab[ts.rows_off + s] = ts.seen[s] }
+    }
+}
+
+@overflow(wrap)
+priv fn ts_reserve(mut slab: [u32], mut ts: TokStream, mut w: BitWriter, mut out: Vec<u8>, input: [u8], at: u64, room: u64) {
+    if ts.cap - ts.count < room {
+        if ts.apart < ts.cap {
+            ts_write_front(mut slab, mut ts, mut w, mut out, input, at)
+        }
+        if ts.cap - ts.count < room || ts.cap - ts.count < ts.count {
+            ts_write_all(mut slab, mut ts, mut w, mut out, input, at, false)
+        }
+    } else if ts.apart < ts.cap && ts.mark_count + 1 < ts.max_marks && ts.count - ts.mark_tok[ts.mark_count - 1] >= ts.apart {
+        ts_add_mark(mut slab, mut ts, at)
+    }
+}
+
+priv fn ts_finish(mut slab: [u32], mut ts: TokStream, mut w: BitWriter, mut out: Vec<u8>, input: [u8]) {
+    if ts.apart < ts.cap && ts.mark_count > 1 {
+        ts_write_front(mut slab, mut ts, mut w, mut out, input, input.len())
+    }
+    ts_write_all(mut slab, mut ts, mut w, mut out, input, input.len(), true)
+}
+
+// --------------------- decaying symbol price model ---------------------
+
+priv struct Counts {
+    priv lately: [u32; 320],
+    priv seen: [u32; 320],
+}
+
+@overflow(wrap)
+priv fn counts_init_lately(mut lately: [u32; 320], data: [u8]) {
+    let b1 = [0u32; 256]
+    let len: u64 = if data.len() < LINK_PART { data.len() } else { LINK_PART }
+    let i: u64 = 0
+    while i + 8 <= len {
+        let w: u64 = std.bytes.load_u64_le(data, i)
+        lately[w & 255] += 2u32
+        b1[(w >> 8) & 255] += 2u32
+        lately[(w >> 16) & 255] += 2u32
+        b1[(w >> 24) & 255] += 2u32
+        lately[(w >> 32) & 255] += 2u32
+        b1[(w >> 40) & 255] += 2u32
+        lately[(w >> 48) & 255] += 2u32
+        b1[(w >> 56) & 255] += 2u32
+        i += 8
+    }
+    while i < len {
+        lately[data[i].to_u64()] += 2u32
+        i += 1
+    }
+    for j in 0..256u64 { lately[j] += b1[j] }
+    for j in 0..30u64 {
+        lately[257 + j] = ((len + 1_024) / (3 * j + 3)).to_u32()
+        lately[SYM_DIST + j] = (j + 10).to_u32()
+    }
+}
+
+@overflow(wrap)
+priv fn counts_learn(mut c: Counts, cur_seen: [u32; 320]) {
+    for i in 0..320u64 {
+        let delta: u32 = cur_seen[i] - c.seen[i]
+        c.lately[i] = (((c.lately[i] * 3u32) >> 2) + (delta << 3)) | 1u32
+        c.seen[i] = cur_seen[i]
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn counts_sum(c: Counts, from: u64, to: u64) -> u32 {
+    let s: u32 = 0
+    for i in from..to { s += c.lately[i] }
+    s
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn counts_doubt(mut c: Counts) -> bool {
+    let are_few: bool = counts_sum(c, 257, 286) * 32u32 < counts_sum(c, 0, 256)
+    if are_few {
+        for i in 0..256u64 { c.lately[i] = 8u32 }
+        for i in 0..30u64 {
+            c.lately[257 + i] = (1_024 / (3 * i + 3)).to_u32()
+            c.lately[SYM_DIST + i] = (i + 10).to_u32()
+        }
+    }
+    are_few
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn counts_are_dear(c: Counts, were: bool) -> bool {
+    let all: u32 = counts_sum(c, 0, 256)
+    if all <= 8_192u32 { return false }
+    let less: u32 = 0
+    for i in 0..256u64 {
+        let v: u32 = c.lately[i]
+        less += v * approx_log2_u32(v)
+    }
+    let thresh: u32 = if were { 1_600u32 } else { 1_664u32 }
+    all * approx_log2_u32(all) - less > all * thresh
+}
+
+@inline
+@overflow(wrap)
+priv fn sym_price(all_log: u32, count: u32, extra: u64) -> u64 {
+    let diff: u32 = all_log - approx_log2_u32(count)
+    let bits: u32 = if diff < 256u32 { 256u32 } else if diff > 3_328u32 { 3_328u32 } else { diff }
+    (bits.to_u64() + (extra << 8)) << 32
+}
+
+@overflow(wrap)
+priv fn counts_price(c: Counts, mut table: [u64]) {
+    if table.len() < PLAN_TABLE { return }
+    let near_log: u32 = approx_log2_u32(counts_sum(c, 0, 286))
+    let far_log: u32 = approx_log2_u32(counts_sum(c, SYM_DIST, SYM_DIST + 30))
+    let lit_bits = [0u32; 256]
+    for i in 0..256u64 {
+        let diff: u32 = near_log - approx_log2_u32(c.lately[i])
+        lit_bits[i] = if diff < 256u32 { 256u32 } else if diff > 3_328u32 { 3_328u32 } else { diff }
+    }
+    for i in 0..256u64 {
+        table[i] = (lit_bits[i].to_u64() << 32u64) | i
+    }
+    table[PLAN_LENGTHS - 2] = PLAN_NEVER
+    table[PLAN_LENGTHS - 1] = PLAN_NEVER
+    table[PLAN_LENGTHS] = PLAN_NEVER
+    table[PLAN_LENGTHS + 1] = PLAN_NEVER
+    table[PLAN_LENGTHS + 2] = PLAN_NEVER
+    let lengths = [0u64; 29]
+    for i in 0..29u64 {
+        lengths[i] = sym_price(near_log, c.lately[257 + i], LENGTH_EXTRA[i].to_u64())
+    }
+    for i in 3..259u64 {
+        // Store (253 + len) in low 9 bits so step values are ready-to-emit packed match tokens.
+        let v: u64 = lengths[LEN_SYM[i].to_u64()] | (253 + i)
+        table[PLAN_LENGTHS + i] = v
+        table[PLAN_DOWN + 258 - i] = v
+    }
+    // Indexed by (dist_sym + 1) in 1..=30 directly from (tag >> 24).
+    table[PLAN_CLASSES] = PLAN_NEVER
+    for i in 0..30u64 {
+        table[PLAN_CLASSES + i + 1] = sym_price(far_log, c.lately[SYM_DIST + i], DIST_EXTRA[i].to_u64())
+    }
+    table[PLAN_CLASSES + 31] = table[PLAN_CLASSES + 30]
+}

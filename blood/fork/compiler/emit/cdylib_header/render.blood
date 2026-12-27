@@ -1,0 +1,903 @@
+/// BIR type decomposition, C11 struct/union/enum emission, signature-driven `std.ffi` pointer,
+/// slice, and handle resolution, and exported prototype rendering for `cdylib_header.blood`.
+namespace blood.emit;
+
+/// Decompose a BIR type into its C base type name, outer-to-inner array dims, and natural alignment.
+priv fn hdr_bir_type_parts(mut hs: HdrEmitState, ty: u32) -> (str, Vec<u32>, u64) fails { EmitFault } {
+    let cur = ty
+    let dims: Vec<u32> = []
+    let steps: u64 = 0u64
+    loop {
+        if cur.to_u64() >= hs.st.module.types.len() {
+            fail EmitFault.BodyGap { item: "cdylib-header", reason: "type index out of bounds" }
+        }
+        match hs.st.module.types[cur.to_u64()] {
+            compiler.BirTypeNode.Array { elem, len } => {
+                if steps >= HDR_MAX_TYPE_DEPTH || steps >= hs.st.module.types.len() {
+                    fail EmitFault.BodyGap { item: "cdylib-header", reason: "cyclic or overly deep array type in C header" }
+                }
+                dims.push(len)
+                cur = elem
+                steps += 1u64
+            }
+            _ => break
+        }
+    }
+    match hs.st.module.types[cur.to_u64()] {
+        compiler.BirTypeNode.Scalar { scalar } => (hdr_use_scalar(mut hs, scalar), dims, compiler.scalar_layout(scalar).align)
+        compiler.BirTypeNode.Bool => ("bool", dims, 1u64)
+        compiler.BirTypeNode.Simd { lane, width } => {
+            let nm = hdr_register_simd(mut hs, lane, width)
+            (nm, dims, compiler.simd_align(lane, width))
+        }
+        compiler.BirTypeNode.Struct { def } => {
+            let lh = hs.st.row_layouts.get_cloned(def) ?? fail EmitFault.BodyGap { item: "cdylib-header", reason: "missing struct layout hash" }
+            if compiler.struct_at(hs.st.module, def) is .Some(sat) && hs.st.module.structs[sat.to_u64()].repr is compiler.BirRepr.TargetInt { kind, signed } {
+                return (hdr_target_int_field_c(hs.target, kind, signed, hs.name_by_lh.get_cloned(lh) ?? "cdylib-header")?, dims, 8u64)
+            }
+            if hdr_try_handle_c_type(mut hs, cur, def, lh) is .Some(hty) {
+                return (hty, dims, 8u64)
+            }
+            let cname = hdr_emit_struct(mut hs, def, lh)?
+            hdr_ensure_memo(mut hs)
+            let al = match compiler.type_layout(hs.st.module, mut hs.memo, cur) { .Some(value) => value.align, .None => 1u64 }
+            (cname, dims, al)
+        }
+        compiler.BirTypeNode.Enum { def } => {
+            let lh = hs.st.row_layouts.get_cloned(def) ?? fail EmitFault.BodyGap { item: "cdylib-header", reason: "missing enum layout hash" }
+            if hdr_try_handle_c_type(mut hs, cur, def, lh) is .Some(hty) {
+                return (hty, dims, 8u64)
+            }
+            let cname = hdr_emit_enum(mut hs, def, lh)?
+            hdr_ensure_memo(mut hs)
+            let al = match compiler.type_layout(hs.st.module, mut hs.memo, cur) { .Some(value) => value.align, .None => 1u64 }
+            (cname, dims, al)
+        }
+        _ => fail EmitFault.BodyGap { item: "cdylib-header", reason: "unsupported type inside exported signature or struct" }
+    }
+}
+
+priv fn hdr_struct_sig_fields(hs: HdrEmitState, lh: blood.link.LayoutId, expected_len: u64) -> Option<HdrSigFields> {
+    let .Some(srow) = hs.row_by_lh.get_cloned(lh) else { return .None }
+    if srow.to_u64() >= hs.sigs.sig_count() { return .None }
+    let sig = hs.sigs.sig_view(srow.to_u64())
+    if sig.generics.len() != 0u64 { return .None }
+    let blood.SigNode.Struct { fields, .. } = sig.node else { return .None }
+    if fields.len() != expected_len { return .None }
+    .Some(HdrSigFields { row: srow, types: sig.types.clone(), field_tys: [f.ty for f in fields] })
+}
+
+/// Resolve a non-generic enum's signature row, cloned type table, and per-variant field type ids
+/// once before rendering its payload variants.
+priv fn hdr_enum_sig(hs: HdrEmitState, lh: blood.link.LayoutId) -> Option<HdrEnumSig> {
+    let .Some(srow) = hs.row_by_lh.get_cloned(lh) else { return .None }
+    if srow.to_u64() >= hs.sigs.sig_count() { return .None }
+    let sig = hs.sigs.sig_view(srow.to_u64())
+    if sig.generics.len() != 0u64 { return .None }
+    let blood.SigNode.Enum { variants, .. } = sig.node else { return .None }
+    let total: u64 = 0u64
+    for v in variants { total += v.fields.len() }
+    let variant_offs: Vec<u64> = Vec.with_capacity(variants.len() + 1u64)
+    let field_tys: Vec<blood.TyId> = Vec.with_capacity(total)
+    variant_offs.push(0u64)
+    for v in variants {
+        for f in v.fields { field_tys.push(f.ty) }
+        variant_offs.push(field_tys.len())
+    }
+    .Some(HdrEnumSig { row: srow, types: sig.types.clone(), variant_offs, field_tys })
+}
+
+priv fn hdr_render_fields(mut hs: HdrEmitState, fields: Vec<compiler.BirField>, sig_row: u32, sig_types: blood.Types, sig_field_tys: [blood.TyId], units: UnitFields) -> (str, u64) fails { EmitFault } {
+    let body = ""
+    let used = Set.new<str>()
+    let member_align: u64 = 1u64
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if units is UnitFields.Skip && f.ty.to_u64() < hs.st.module.types.len() && hs.st.module.types[f.ty.to_u64()] is compiler.BirTypeNode.Unit { continue }
+        // A C member can be narrower than a standalone Blood handle or slice element.
+        let compact = if hs.is_p32 && units is UnitFields.CRecord {
+            hdr_ensure_memo(mut hs)
+            compiler.compact_c_words(hs.st.module, hs.memo, compiler.BirRepr.C { nopad: false }, f.ty) is .Some
+        } else { false }
+        let sig_override: Option<HdrCType> = if i < sig_field_tys.len() && (!hs.is_p32 || compact) {
+            hdr_sig_pointer_type(mut hs, sig_row, sig_types, sig_field_tys[i], 0)?
+        } else {
+            .None
+        }
+        let (field_ty, nat_align): (HdrCType, u64) = match sig_override {
+            .Some(sty) => (sty, if compact { 4 } else { 8 })
+            .None => {
+                let (b, d, al) = hdr_bir_type_parts(mut hs, f.ty)?
+                if compact {
+                    (hdr_c_type_from_parts("uintptr_t", d), 4)
+                } else {
+                    (hdr_c_type_from_parts(move b, d), al)
+                }
+            }
+        }
+        let fname = hdr_unique_ident(f.name, "f$i", i, mut used)
+        let want_align: u64 = f.align.to_u64()
+        let eff_align: u64 = if want_align > nat_align { want_align } else { nat_align }
+        if eff_align > member_align { member_align = eff_align }
+        let align_pfx = if want_align > nat_align { "_Alignas($want_align) " } else { "" }
+        body.push("    $align_pfx${hdr_c_type_format(field_ty, fname)};\n")
+    }
+    (body, member_align)
+}
+
+priv fn hdr_render_struct_fields(mut hs: HdrEmitState, fields: Vec<compiler.BirField>, sig_fields: Option<HdrSigFields>, units: UnitFields) -> (str, u64) fails { EmitFault } {
+    match sig_fields {
+        .Some(sf) => hdr_render_fields(mut hs, fields, sf.row, sf.types, sf.field_tys.view_of(), units)?
+        .None => {
+            let empty_types = blood.Types { nodes: [] }
+            let empty_tys: Vec<blood.TyId> = []
+            hdr_render_fields(mut hs, fields, 0u32, empty_types, empty_tys.view_of(), units)?
+        }
+    }
+}
+
+priv fn hdr_struct_block(mut hs: HdrEmitState, kind: CRecordKind, cname: str, body: str, total: compiler.TypeLayout, member_align: u64) -> str {
+    let kw = hdr_record_kw(kind)
+    // Spell record-level @align(N) on the struct/union specifier rather than field 0 so AAPCS64
+    // Linux/Android keeps the record's unadjusted member alignment (see aapcs_unadjusted_align).
+    let align_attr = if total.align > member_align {
+        hs.align_used = true
+        " BLOOD_ALIGN(${total.align})"
+    } else {
+        ""
+    }
+    let decl = if hs.opaque_done.contains(cname) {
+        "$kw$align_attr $cname {\n$body};"
+    } else {
+        "typedef $kw$align_attr $cname {\n$body} $cname;"
+    }
+    "$decl\n${hdr_static_asserts(cname, total.size, total.align)}"
+}
+
+/// Whether a `@repr(transparent)` wrapper around a bare scalar (or a fieldless integer-tag enum
+/// emitted as a scalar typedef) must emit a one-field C `struct` rather than a bare `typedef` so
+/// C callers match `ExportParam`/`ExportRet.StructVal` ABI lowering on `p`.
+///
+/// - Win64 passes 1-8 byte aggregates in GPRs, so floats (`f16`/`f32`/`f64`) differ from bare XMM
+///   scalars.
+/// - Targets with `CNarrowIntExt.SignZeroExt` (Darwin, SysV64, Wasm32) expect `signext`/`zeroext`
+///   on bare `i8`/`u8`/`i16`/`u16`, whereas `StructVal` passes them unextended.
+/// - Darwin AAPCS64 packs bare `< 8`-byte integer stack arguments at natural alignment while
+///   `aapcs_agg` lowers non-HFA `<= 8`-byte aggregates as `i64` words with an 8-byte stack stride
+///   (single-float wrappers stay HFA and keep scalar typedefs).
+priv fn hdr_transparent_scalar_abi_wrap(p: compiler.TargetProfile, scalar: compiler.BirScalar) -> bool {
+    let row = compiler.scalar_row(scalar)
+    if row.float { return p.c_abi is compiler.CAbi.Win64 }
+    (row.bits < 32u64 && p.c_narrow_int_ext is compiler.CNarrowIntExt.SignZeroExt)
+        || (row.bits < 64u64 && p.c_abi is compiler.CAbi.Aapcs64 && p.is_darwin())
+}
+
+/// Render a `@repr(transparent)` wrapper around a C pointer handle as a target-width pointer
+/// typedef (or 1-field struct when already forward-declared in a pointer cycle).
+priv fn hdr_render_wrapped_handle(
+    mut hs: HdrEmitState, cname: str, s: compiler.BirStructDef,
+    inner_ty: u32, sig_fields: Option<HdrSigFields>,
+) -> str fails { EmitFault } {
+    let ptr_sz: u64 = if hs.is_p32 { 4 } else { 8 }
+    let sig_override: Option<HdrCType> = match sig_fields {
+        .Some(sf) if sf.field_tys.len() > 0 =>
+            hdr_sig_pointer_type(mut hs, sf.row, sf.types, sf.field_tys[0], 0)?
+        _ => .None
+    }
+    let field_ty: HdrCType = match sig_override {
+        .Some(sty) if !hdr_c_type_is_array(sty) => sty
+        _ => {
+            let compiler.BirTypeNode.Struct { def: idef } = hs.st.module.types[inner_ty.to_u64()]
+                else {
+                    fail EmitFault.BodyGap {
+                        item: cname.clone(), reason: "expected struct inside wrapped handle",
+                    }
+                }
+            let ilh = hs.st.row_layouts.get_cloned(idef) ?? fail EmitFault.BodyGap {
+                item: cname.clone(), reason: "missing struct layout hash",
+            }
+            let base = match compiler.classify_transparent_handle(hs.st.module, idef) {
+                .Wrapped => hdr_emit_struct(mut hs, idef, ilh)?
+                .Direct => {
+                    let ic = hdr_assign_lh_name(mut hs, ilh)
+                    hdr_register_opaque(mut hs, ic)
+                    "$ic *"
+                }
+                .Missing | .NotHandle => fail EmitFault.BodyGap {
+                    item: cname.clone(),
+                    reason: "expected transparent handle inside wrapped handle",
+                }
+            }
+            hdr_c_type_leaf(move base, .Complete)
+        }
+    }
+    if !hs.opaque_done.contains(cname) {
+        let td = hdr_c_type_format(field_ty, cname)
+        "typedef $td;\n${hdr_static_asserts(cname, ptr_sz, ptr_sz)}"
+    } else {
+        let used = Set.new<str>()
+        let fname = hdr_unique_ident(s.fields[0].name, "f0", 0, mut used)
+        let body = "    ${hdr_c_type_format(field_ty, fname)};\n"
+        let total = compiler.TypeLayout { size: ptr_sz, align: ptr_sz }
+        hdr_struct_block(mut hs, .Struct, cname, body, total, ptr_sz)
+    }
+}
+
+priv fn hdr_emit_struct(mut hs: HdrEmitState, def: u32, lh: blood.link.LayoutId) -> str fails { EmitFault } {
+    let cname = hdr_assign_lh_name(mut hs, lh)
+    if hs.row_by_lh.get_cloned(lh) is .Some(srow) && srow.to_u64() < hs.sigs.sig_count() && blood.check.foreign_target_int(hs.sigs, srow) is Option.Some {
+        fail EmitFault.BodyGap { item: cname, reason: "std.ffi target-sized integer cannot cross @export or @repr(C) struct layout" }
+    }
+    if hs.emitted_lh.contains(lh) { return cname }
+    if !hs.visiting_lh.insert(lh) { fail EmitFault.BodyGap { item: cname, reason: "recursive @repr(C) struct cannot be emitted by value in C11" } }
+    let completed = false
+    defer {
+        let _ = hs.visiting_lh.remove(lh)
+        if !completed && hs.visiting_lh.len() == 0u64 && !hs.draining_deferred {
+            hdr_clear_deferred(mut hs)
+        }
+    }
+    let at = compiler.struct_at(hs.st.module, def) ?? fail EmitFault.BodyGap { item: cname, reason: "missing struct def" }
+    let s = hs.st.module.structs[at.to_u64()].clone()
+    let sig_fields = hdr_struct_sig_fields(hs, lh, s.fields.len())
+    let is_transparent = s.repr is compiler.BirRepr.Transparent
+    let block = if is_transparent
+        && compiler.classify_transparent_handle(hs.st.module, def) is .Wrapped
+    {
+        let .Some(inner_ty) = compiler.bir_transparent_single_field(hs.st.module, s) else {
+            fail EmitFault.BodyGap {
+                item: cname,
+                reason: "invalid @repr(transparent) struct (expected single non-unit field)",
+            }
+        }
+        hdr_render_wrapped_handle(mut hs, cname, s, inner_ty, sig_fields)?
+    } else if is_transparent {
+        let Option.Some(inner_ty) = compiler.bir_transparent_single_field(hs.st.module, s) else {
+            fail EmitFault.BodyGap { item: cname, reason: "invalid @repr(transparent) struct (expected single non-unit field)" }
+        }
+        let sig_override: Option<HdrCType> = match sig_fields {
+            .Some(sf) if sf.field_tys.len() > 0 =>
+                hdr_sig_special_type(mut hs, sf.row, sf.types, sf.field_tys[0], 0)?
+            _ => .None
+        }
+        let (field_ty, nat_align): (HdrCType, u64) = match sig_override {
+            .Some(sty) => (sty, 8)
+            .None => {
+                let (b, d, al) = hdr_bir_type_parts(mut hs, inner_ty)?
+                (hdr_c_type_from_parts(move b, d), al)
+            }
+        }
+        hdr_ensure_memo(mut hs)
+        let plan = compiler.struct_plan(hs.st.module, mut hs.memo, def) ?? fail EmitFault.BodyGap { item: cname, reason: "cannot compute layout for struct" }
+        let lay = compiler.type_layout(hs.st.module, mut hs.memo, inner_ty) ?? fail EmitFault.BodyGap { item: cname, reason: "cannot compute layout for @repr(transparent) struct" }
+        let profile = compiler.target_profile(hs.target)
+        let abi_wrap = inner_ty.to_u64() < hs.st.module.types.len() && match hs.st.module.types[inner_ty.to_u64()] {
+            compiler.BirTypeNode.Scalar { scalar } => hdr_transparent_scalar_abi_wrap(profile, scalar)
+            compiler.BirTypeNode.Bool => profile.c_bool_ext is compiler.CBoolExt.ZeroExt
+                || (profile.c_abi is compiler.CAbi.Aapcs64 && profile.is_darwin())
+            compiler.BirTypeNode.Simd { .. } => profile.c_abi is compiler.CAbi.Win64
+                || (profile.c_abi is compiler.CAbi.Aapcs64 && lay.size < 8u64)
+            compiler.BirTypeNode.Enum { def: edef } => if compiler.enum_at(hs.st.module, edef) is .Some(eat) {
+                let e = hs.st.module.enums[eat.to_u64()]
+                e.repr is compiler.BirRepr.Tag { tag } && !hdr_enum_has_payload(e) && hdr_transparent_scalar_abi_wrap(profile, tag)
+            } else { false }
+            _ => false
+        }
+        let inner_is_nominal = inner_ty.to_u64() < hs.st.module.types.len()
+            && (hs.st.module.types[inner_ty.to_u64()] is .Struct || hs.st.module.types[inner_ty.to_u64()] is .Enum)
+        let nominal_unwraps = !inner_is_nominal
+            || (compiler.bir_unwrap_transparent_record(hs.st.module, hs.memo, def) is .Some(u) && u != def)
+        let can_typedef = !abi_wrap && !hdr_c_type_is_array(field_ty)
+            && plan.total.align <= nat_align && plan.total.size == lay.size && nominal_unwraps
+        if hs.opaque_alias_done.contains(cname) {
+            hdr_static_asserts(cname, plan.total.size, plan.total.align)
+        } else if can_typedef && !hs.opaque_done.contains(cname) {
+            let td = hdr_c_type_format(field_ty, cname)
+            "typedef $td;\n${hdr_static_asserts(cname, plan.total.size, plan.total.align)}"
+        } else if can_typedef && hdr_transparent_record_def(hs, def) is .Some {
+            fail EmitFault.BodyGap { item: cname, reason: "@repr(transparent) wrapper over a C record was already forward-declared as a distinct opaque struct" }
+        } else {
+            let (body, member_align) = hdr_render_struct_fields(mut hs, s.fields, sig_fields, .Skip)?
+            hdr_struct_block(mut hs, .Struct, cname, body, plan.total, member_align)
+        }
+    } else {
+        let kind = if s.repr is compiler.BirRepr.Union { CRecordKind.Union } else { CRecordKind.Struct }
+        let (body, member_align) = hdr_render_struct_fields(mut hs, s.fields, sig_fields, .CRecord)?
+        if body == "" {
+            fail EmitFault.BodyGap { item: cname, reason: "empty @repr(C) ${hdr_record_kw(kind)} has no C11 layout" }
+        }
+        hdr_ensure_memo(mut hs)
+        let plan = compiler.struct_plan(hs.st.module, mut hs.memo, def) ?? fail EmitFault.BodyGap { item: cname, reason: "cannot compute layout for struct" }
+        hdr_struct_block(mut hs, kind, cname, body, plan.total, member_align)
+    }
+    if hdr_def_has_f16(hs.st.module, def) { let _ = hs.f16_defs.insert_str_view(cname) }
+    hs.type_blocks.push(block)
+    let _ = hs.emitted_lh.insert(lh)
+    let _ = hs.visiting_lh.remove(lh)
+    completed = true
+    hdr_drain_deferred(mut hs)?
+    cname
+}
+
+priv fn hdr_unique_variant_names(variants: Vec<compiler.BirVariantDef>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(variants.len())
+    let used = Set.new<str>()
+    for i in 0..variants.len() {
+        out.push(hdr_unique_ident(variants[i].name, "V$i", i, mut used))
+    }
+    out
+}
+
+priv fn hdr_emit_enum(mut hs: HdrEmitState, def: u32, lh: blood.link.LayoutId) -> str fails { EmitFault } {
+    let cname = hdr_assign_lh_name(mut hs, lh)
+    if hs.emitted_lh.contains(lh) { return cname }
+    let at = compiler.enum_at(hs.st.module, def) ?? fail EmitFault.BodyGap { item: cname, reason: "missing enum def" }
+    let e = hs.st.module.enums[at.to_u64()].clone()
+    if hdr_is_enum_handle(hs.st.module, e) {
+        hdr_register_opaque(mut hs, cname)
+        let _ = hs.emitted_lh.insert(lh)
+        return cname
+    }
+    if !hs.visiting_lh.insert(lh) { fail EmitFault.BodyGap { item: cname, reason: "recursive @repr(C) enum cannot be emitted by value in C11" } }
+    let completed = false
+    defer {
+        let _ = hs.visiting_lh.remove(lh)
+        if !completed && hs.visiting_lh.len() == 0u64 && !hs.draining_deferred {
+            hdr_clear_deferred(mut hs)
+        }
+    }
+    let compiler.BirRepr.Tag { tag } = e.repr else { fail EmitFault.BodyGap { item: cname, reason: "enum lacks C/integer @repr tag" } }
+    if e.variants.len() == 0u64 {
+        fail EmitFault.BodyGap { item: cname, reason: "empty @repr(C) enum has no C11 layout" }
+    }
+    let tag_c = hdr_scalar_c(tag)
+    let tag_lay = compiler.scalar_layout(tag)
+    let vnames = hdr_unique_variant_names(e.variants)
+    if !hdr_enum_has_payload(e) {
+        if compiler.bir_overaligned_fieldless_enum(e) {
+            fail EmitFault.BodyGap { item: cname, reason: "over-aligned fieldless enum does not cross to C" }
+        }
+        let block = "typedef $tag_c $cname;\nenum {\n"
+        for i in 0..e.variants.len() {
+            let ev_name = hdr_reserve_c_name(mut hs, "${cname}_${vnames[i]}")
+            let comma = if i + 1u64 < e.variants.len() { "," } else { "" }
+            block.push("    $ev_name = $i$comma\n")
+        }
+        block.push("};\n")
+        block.push(hdr_static_asserts(cname, tag_lay.size, tag_lay.align))
+        hs.type_blocks.push(block)
+        let _ = hs.emitted_lh.insert(lh)
+        let _ = hs.visiting_lh.remove(lh)
+        completed = true
+        return cname
+    }
+    hdr_ensure_memo(mut hs)
+    let el = compiler.enum_layout(hs.st.module, mut hs.memo, def) ?? fail EmitFault.BodyGap { item: cname, reason: "cannot compute layout for tagged enum" }
+    let tag_ty = hdr_reserve_c_name(mut hs, "${cname}_Tag")
+    let tag_block = "typedef $tag_c $tag_ty;\nenum {\n"
+    for i in 0..e.variants.len() {
+        let ev_name = hdr_reserve_c_name(mut hs, "${tag_ty}_${vnames[i]}")
+        let comma = if i + 1u64 < e.variants.len() { "," } else { "" }
+        tag_block.push("    $ev_name = $i$comma\n")
+    }
+    tag_block.push("};")
+    // Reserve every payload body typedef upfront so a pointee reached while rendering an earlier
+    // variant cannot steal a later variant's derived body name.
+    let body_tys: Vec<str> = Vec.with_capacity(e.variants.len())
+    for i in 0..e.variants.len() {
+        if e.variants[i].fields.len() == 0u64 {
+            body_tys.push("")
+        } else {
+            body_tys.push(hdr_reserve_c_name(mut hs, "${cname}_${vnames[i]}_Body"))
+        }
+    }
+    let enum_sig = hdr_enum_sig(hs, lh)
+    let empty_types = blood.Types { nodes: [] }
+    let empty_tys: Vec<blood.TyId> = []
+    let variant_blocks: Vec<str> = []
+    let union_members = ""
+    let member_align: u64 = tag_lay.align
+    for i in 0..e.variants.len() {
+        let v = e.variants[i]
+        if v.fields.len() == 0u64 { continue }
+        let vname = vnames[i]
+        let body_ty = body_tys[i]
+        let (fbody, falign) = match enum_sig {
+            .Some(es) => {
+                if i + 1u64 < es.variant_offs.len() && (es.variant_offs[i + 1u64] - es.variant_offs[i]) == v.fields.len() {
+                    let lo = es.variant_offs[i]
+                    let hi = es.variant_offs[i + 1u64]
+                    hdr_render_fields(
+                        mut hs, v.fields, es.row, es.types, es.field_tys.view_of()[lo..hi],
+                        .CRecord,
+                    )?
+                } else {
+                    hdr_render_fields(
+                        mut hs, v.fields, 0, empty_types, empty_tys.view_of(), .CRecord,
+                    )?
+                }
+            }
+            .None => hdr_render_fields(
+                mut hs, v.fields, 0, empty_types, empty_tys.view_of(), .CRecord,
+            )?
+        }
+        if falign > member_align { member_align = falign }
+        variant_blocks.push("typedef struct $body_ty {\n$fbody} $body_ty;")
+        union_members.push("        $body_ty $vname;\n")
+    }
+    hs.type_blocks.push(tag_block)
+    hs.type_blocks.append_move(move variant_blocks)
+    let ebody = "    $tag_ty tag;\n    union {\n$union_members    } payload;\n"
+    if hdr_def_has_f16(hs.st.module, def) { let _ = hs.f16_defs.insert_str_view(cname) }
+    let eblock = hdr_struct_block(mut hs, .Struct, cname, ebody, el.total, member_align)
+    hs.type_blocks.push(eblock)
+    let _ = hs.emitted_lh.insert(lh)
+    let _ = hs.visiting_lh.remove(lh)
+    completed = true
+    hdr_drain_deferred(mut hs)?
+    cname
+}
+
+priv fn hdr_c_type_with_indir(move base: str, indir: CIndir) -> HdrCType {
+    let leaf = hdr_c_type_leaf(move base, .Complete)
+    match indir {
+        .One => leaf
+        .Two => hdr_c_type_ptr(move leaf, .Mutable, .One)
+    }
+}
+
+priv fn hdr_sig_ffi_decl(
+    mut hs: HdrEmitState, row: u32, types: blood.Types, target: u32, args: Vec<blood.TyId>,
+    child_depth: u32, indir: CIndir, wide: bool,
+) -> Option<HdrCType> fails { EmitFault } {
+    if target.to_u64() >= hs.sigs.names.len() { return .None }
+    let tname = hs.sigs.names[target.to_u64()]
+    if args.len() == 0 && tname == "std.ffi.CStr" {
+        if wide { return .Some(hdr_c_type_with_indir("uint64_t", indir)) }
+        return .Some(hdr_c_type_ptr(hdr_c_type_leaf("char", .Complete), .ReadOnly, indir))
+    }
+    if args.len() != 1 { return .None }
+    if tname == "std.ffi.CFn" {
+        if wide { return .Some(hdr_c_type_with_indir("uint64_t", indir)) }
+        let cfn = hdr_cfn_typed(mut hs, row, types, args[0], child_depth)?
+        return .Some(match indir {
+            .One => cfn
+            .Two => hdr_c_type_ptr(move cfn, .Mutable, .One)
+        })
+    }
+    if tname != "std.ffi.Ptr" && tname != "std.ffi.MutPtr" { return .None }
+    if wide { return .Some(hdr_c_type_with_indir("uint64_t", indir)) }
+    let qual = if tname == "std.ffi.Ptr" { CQual.ReadOnly } else { CQual.Mutable }
+    let pointee = hdr_sig_pointee(mut hs, row, types, args[0], child_depth)?
+        ?? hdr_c_type_leaf("void", .Incomplete)
+    .Some(hdr_c_type_ptr(move pointee, qual, indir))
+}
+
+priv fn hdr_sig_refined_base(sigs: blood.Sigs, row: u32) -> Option<(blood.TyId, blood.Types)> {
+    let sig = sigs.sig_view(row.to_u64())
+    if sig.node is blood.SigNode.Refined { base, .. } { .Some((base, sig.types.clone())) } else { .None }
+}
+
+/// Resolve `std.ffi.Ptr<T>`, `std.ffi.MutPtr<T>`, `std.ffi.CFn<F>`, or `std.ffi.CStr` (or arrays
+/// thereof) from a signature `TyId` on 64-bit targets, returning `Option.None` for ordinary types.
+priv fn hdr_sig_special_type(
+    mut hs: HdrEmitState, row: u32, types: blood.Types, ty: blood.TyId, depth: u32,
+) -> Option<HdrCType> fails { EmitFault } {
+    if hs.is_p32 { return .None }
+    hdr_sig_pointer_type(mut hs, row, types, ty, depth)?
+}
+
+priv fn hdr_sig_pointer_type(
+    mut hs: HdrEmitState, row: u32, types: blood.Types, ty: blood.TyId, depth: u32,
+) -> Option<HdrCType> fails { EmitFault } {
+    if depth >= 16u32 || blood.Ordinal.index(ty) >= types.nodes.len() { return .None }
+    match types.nodes[blood.Ordinal.index(ty)] {
+        // Skip resolving elem so zero-length arrays do not emit unused types or typedefs.
+        .Array { elem, len } => if len == 0 {
+            .None
+        } else {
+            hdr_c_type_array(len, self(mut hs, row, types, elem, depth + 1)?)
+        }
+        blood.TyNode.Named { slot, args } => {
+            let .Some(target) = blood.row_from(hs.sigs, row, slot) else { return .None }
+            if target.to_u64() >= hs.sigs.sig_count() { return .None }
+            if args.len() == 0u64 && hdr_sig_refined_base(hs.sigs, target) is .Some((base, rtypes)) {
+                return self(mut hs, target, rtypes, base, depth + 1u32)?
+            }
+            if args.len() == 0 && blood.check.foreign_transparent_handle(hs.sigs, target) {
+                if hs.lh_by_row.get_cloned(target) is .Some(lh) && hs.nominals.contains(lh) {
+                    let (def_id, _) = hdr_intern_pointee_nominal(mut hs, lh)?
+                    if compiler.classify_transparent_handle(hs.st.module, def_id) is .Wrapped {
+                        if hs.emitted_lh.contains(lh) {
+                            let cn = hdr_assign_lh_name(mut hs, lh)
+                            return .Some(hdr_c_type_leaf(move cn, .Complete))
+                        }
+                        if hs.visiting_lh.contains(lh) || hs.deferred_lh.contains(lh) {
+                            return .None
+                        }
+                        if hs.visiting_lh.len() > 0 {
+                            let seen = Set.new<u32>()
+                            if hdr_def_reaches_visiting(hs, def_id, mut seen) { return .None }
+                        }
+                        let cn = hdr_emit_struct(mut hs, def_id, lh)?
+                        return .Some(hdr_c_type_leaf(move cn, .Complete))
+                    }
+                }
+            }
+            hdr_sig_ffi_decl(mut hs, row, types, target, args, depth + 1, .One, false)?
+        }
+        _ => .None
+    }
+}
+
+/// Intern nominal `lh` and its `BirTypeNode` into `hs.st`, marking `hs.memo_dirty` only when
+/// `structs`, `enums`, or `types` actually changed (including on a partial-intern failure) so
+/// `hs.memo` is refreshed lazily by [[hdr_ensure_memo]] instead of on every pointer pointee.
+priv fn hdr_intern_pointee_nominal(mut hs: HdrEmitState, lh: blood.link.LayoutId) -> (u32, u32) fails { EmitFault } {
+    let prev_structs = hs.st.module.structs.len()
+    let prev_enums = hs.st.module.enums.len()
+    let prev_types = hs.st.module.types.len()
+    defer {
+        if hs.st.module.structs.len() != prev_structs || hs.st.module.enums.len() != prev_enums || hs.st.module.types.len() != prev_types {
+            hs.memo_dirty = true
+        }
+    }
+    let def_id = hdr_intern_nominal(lh, hs.nominals, mut hs.st)?
+    let nom_is_struct = hs.nominals.get_view(lh) is .Some(blood.link.NominalLayout.Struct { .. })
+    let node = if nom_is_struct { compiler.BirTypeNode.Struct { def: def_id } } else { compiler.BirTypeNode.Enum { def: def_id } }
+    let ty_idx = blood.link.intern_node_indexed(node, mut hs.st.module.types, mut hs.st.type_index)
+    (def_id, ty_idx)
+}
+
+/// Resolve the pointee of `std.ffi.Ptr<T>` or `std.ffi.MutPtr<T>` (or a `CFn` slot) from a
+/// signature `TyId`. Opaque, non-`@repr(C)`, empty, or pointer-cyclic nominals (including
+/// indirect cycles whose by-value fields reach an active `visiting_lh` ancestor) emit a forward
+/// declaration rather than failing header emission; emittable indirect-cycle pointees are deferred
+/// until `visiting_lh` empties. A cycle-breaking forward declaration alone does not force
+/// `hdr_cfn_slot` to reject an otherwise supported by-value slot.
+priv fn hdr_sig_pointee(
+    mut hs: HdrEmitState, row: u32, types: blood.Types, ty: blood.TyId, depth: u32,
+) -> Option<HdrCType> fails { EmitFault } {
+    if depth >= 16 { return .Some(hdr_c_type_truncated()) }
+    if blood.Ordinal.index(ty) >= types.nodes.len() { return .None }
+    match types.nodes[blood.Ordinal.index(ty)] {
+        .Unit | .Fn | .Closure => .Some(hdr_c_type_leaf("void", .Incomplete))
+        .Bool => .Some(hdr_c_type_leaf("bool", .Complete))
+        .Int | .Float => match blood.codec.scalar_of_ty(types.nodes[blood.Ordinal.index(ty)]) {
+            .Some(k) => .Some(hdr_c_type_leaf(
+                hdr_use_scalar(mut hs, blood.codec.scalar_row(k).bir), .Complete,
+            ))
+            .None => .None
+        }
+        // Skip resolving elem so zero-length arrays do not emit unused types or typedefs.
+        .Array { elem, len } => if len == 0 {
+            .None
+        } else {
+            hdr_c_type_array(len, self(mut hs, row, types, elem, depth + 1)?)
+        }
+        .Simd { lane, width } => {
+            if blood.Ordinal.index(lane) >= types.nodes.len() { return .None }
+            match blood.codec.scalar_of_ty(types.nodes[blood.Ordinal.index(lane)]) {
+                .Some(k) => .Some(hdr_c_type_leaf(
+                    hdr_register_simd(mut hs, blood.codec.scalar_row(k).bir, width), .Complete,
+                ))
+                .None => .None
+            }
+        }
+        blood.TyNode.Named { slot, args } => {
+            let .Some(target) = blood.row_from(hs.sigs, row, slot) else { return .None }
+            if target.to_u64() >= hs.sigs.sig_count() { return .None }
+            if args.len() == 0u64 && hdr_sig_refined_base(hs.sigs, target) is .Some((base, rtypes)) {
+                return self(mut hs, target, rtypes, base, depth + 1u32)?
+            }
+            let wide = hs.is_p32
+            if hdr_sig_ffi_decl(mut hs, row, types, target, args, depth + 1, .One, wide)?
+                is .Some(found)
+            {
+                return .Some(found)
+            }
+            if args.len() == 0u64 {
+                if blood.check.foreign_target_int(hs.sigs, target) is .Some((kind, signed)) {
+                    let tname = if target.to_u64() < hs.sigs.names.len() { hs.sigs.names[target.to_u64()].clone() } else { "" }
+                    let tc = hdr_target_int_field_c(hs.target, kind, signed, tname)?
+                    return .Some(hdr_c_type_leaf(move tc, .Complete))
+                }
+                if hs.is_p32 && blood.check.foreign_transparent_handle(hs.sigs, target) {
+                    return .Some(hdr_c_type_leaf("uint64_t", .Complete))
+                }
+                if hs.lh_by_row.get_cloned(target) is .Some(lh) && hs.nominals.contains(lh) {
+                    // Re-check `visiting_lh` reachability below for `deferred_lh` entries so a
+                    // record deferred for a now-finished inner wrapper can emit eagerly once free.
+                    if hs.visiting_lh.contains(lh) {
+                        // Never forward-declare a `.Wrapped` handle as a `struct`; callers degrade
+                        // inherently cyclic pointer aliases (e.g. `SelfPtr`) to `void *`.
+                        if hs.st.layout_rows.get_cloned(lh) is .Some(vdef)
+                            && compiler.classify_transparent_handle(hs.st.module, vdef) is .Wrapped
+                        {
+                            return .None
+                        }
+                        return .Some(hdr_c_type_leaf(
+                            hdr_register_lh_forward(mut hs, lh), .Pending,
+                        ))
+                    }
+                    let (def_id, ty_idx) = hdr_intern_pointee_nominal(mut hs, lh)?
+                    if hdr_try_handle_c_type(mut hs, ty_idx, def_id, lh) is .Some(hty) {
+                        return .Some(hdr_c_type_leaf(move hty, .Complete))
+                    }
+                    if hs.emitted_lh.contains(lh) {
+                        return .Some(hdr_c_type_leaf(hdr_assign_lh_name(mut hs, lh), .Complete))
+                    }
+                    if !hdr_nominal_c_emittable(hs.st.module, hs.target, def_id, 0u32) {
+                        return .Some(hdr_c_type_leaf(
+                            hdr_register_lh_opaque(mut hs, lh), .Incomplete,
+                        ))
+                    }
+                    if hs.visiting_lh.len() > 0u64 {
+                        let seen = Set.new<u32>()
+                        if hdr_def_reaches_visiting(hs, def_id, mut seen)
+                            || hdr_def_reaches_visiting_wrapped(mut hs, target, def_id)?
+                        {
+                            if compiler.classify_transparent_handle(
+                                hs.st.module, def_id,
+                            ) is .Wrapped {
+                                return .None
+                            }
+                            let cn = hdr_register_lh_forward(mut hs, lh)
+                            if hs.deferred_lh.insert(lh) { hs.deferred_defs.push((lh, def_id)) }
+                            return .Some(hdr_c_type_leaf(move cn, .Pending))
+                        }
+                    }
+                    let cn = hdr_emit_def_type(mut hs, def_id)?
+                    return .Some(hdr_c_type_leaf(move cn, .Complete))
+                }
+                let cn = hdr_assign_row_name(mut hs, target)
+                let rkind = {
+                    let tsig = hs.sigs.sig_view(target.to_u64())
+                    if tsig.node is blood.SigNode.Struct { repr, .. } && repr is blood.StructRepr.Union { CRecordKind.Union } else { CRecordKind.Struct }
+                }
+                hdr_register_opaque_kind(mut hs, cn, rkind)
+                return .Some(hdr_c_type_leaf(move cn, .Incomplete))
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn hdr_sig_slice_elem(
+    mut hs: HdrEmitState, sig_row_opt: Option<u32>, param_idx: u64,
+) -> Option<HdrCType> fails { EmitFault } {
+    if hs.is_p32 { return .None }
+    let .Some(srow) = sig_row_opt else { return .None }
+    if srow.to_u64() >= hs.sigs.sig_count() { return .None }
+    let (types, slice_elem): (blood.Types, blood.TyId) = {
+        let sig = hs.sigs.sig_view(srow.to_u64())
+        let blood.SigNode.Fn { params, .. } = sig.node else { return .None }
+        if param_idx >= params.len() { return .None }
+        let tid = params[param_idx].ty
+        if blood.Ordinal.index(tid) >= sig.types.nodes.len() { return .None }
+        let blood.TyNode.Slice { elem } = sig.types.nodes[blood.Ordinal.index(tid)] else { return .None }
+        (sig.types.clone(), elem)
+    }
+    hdr_sig_special_type(mut hs, srow, types, slice_elem, 0u32)?
+}
+
+priv enum HdrDecl {
+    Plain { base: str }
+    Ptr { base: str, qual: CQual, dims: Vec<u32>, indir: CIndir }
+    Type { ty: HdrCType }
+}
+
+priv fn hdr_decl_format(d: HdrDecl, name: str) -> str {
+    match d {
+        .Plain { base } => cdylib_c_decl(base, name, [])
+        .Ptr { base, qual, dims, indir } => hdr_c_ptr_decl_with(base, qual, name, dims, indir)
+        .Type { ty } => hdr_c_type_format(ty, name)
+    }
+}
+
+priv fn hdr_sig_handle_decl(mut hs: HdrEmitState, sig_row_opt: Option<u32>, param_idx: Option<u64>, indir: CIndir) -> Option<HdrDecl> fails { EmitFault } {
+    let .Some(srow) = sig_row_opt else { return .None }
+    if srow.to_u64() >= hs.sigs.sig_count() { return .None }
+    let (types, trow, tid): (blood.Types, u32, blood.TyId) = {
+        let sig = hs.sigs.sig_view(srow.to_u64())
+        let blood.SigNode.Fn { params, ret, .. } = sig.node else { return .None }
+        let cur_tid: blood.TyId = match param_idx {
+            .Some(pi) => if pi < params.len() { params[pi].ty } else { return .None }
+            .None => ret
+        }
+        // Unwrap std.Option<H> if present.
+        if blood.Ordinal.index(cur_tid) < sig.types.nodes.len() {
+            if sig.types.nodes[blood.Ordinal.index(cur_tid)] is blood.TyNode.Named { slot, args } && args.len() == 1u64 {
+                if blood.row_from(hs.sigs, srow, slot) is .Some(orow) && orow.to_u64() < hs.sigs.sig_count() {
+                    let osig = hs.sigs.sig_view(orow.to_u64())
+                    if osig.node is blood.SigNode.Enum { origin, .. } && origin == blood.STD_OPTION_ORIGIN {
+                        cur_tid = args[0]
+                    }
+                }
+            }
+        }
+        if blood.Ordinal.index(cur_tid) >= sig.types.nodes.len() { return .None }
+        let blood.TyNode.Named { slot, .. } = sig.types.nodes[blood.Ordinal.index(cur_tid)] else { return .None }
+        let .Some(trow) = blood.row_from(hs.sigs, srow, slot) else { return .None }
+        (sig.types.clone(), trow, cur_tid)
+    }
+    let blood.TyNode.Named { args, .. } = types.nodes[blood.Ordinal.index(tid)] else { return .None }
+    let .Some(ty) = hdr_sig_ffi_decl(mut hs, srow, types, trow, args, 0, indir, false)? else {
+        return .None
+    }
+    .Some(.Type { ty })
+}
+
+priv fn hdr_unwrap_handle_ty(hs: HdrEmitState, ty: u32) -> Option<u32> {
+    if ty.to_u64() >= hs.st.module.types.len() { return .None }
+    match hs.st.module.types[ty.to_u64()] {
+        .Struct => .Some(ty)
+        .Enum { def } => {
+            let at = compiler.enum_at(hs.st.module, def) ?? return .None
+            let e = hs.st.module.enums[at.to_u64()]
+            if hdr_is_option(e) { self(hs, e.variants[1].fields[0].ty) } else { .Some(ty) }
+        }
+        _ => .None
+    }
+}
+
+priv fn hdr_handle_decl_spec(mut hs: HdrEmitState, ty: u32, sig_row: Option<u32>, param_idx: Option<u64>, indir: CIndir) -> HdrDecl fails { EmitFault } {
+    // Handles cross by value as C pointers. A writable handle parameter
+    // instead points into an ordinary Blood cell, which remains eight bytes.
+    if hs.is_p32 && indir is CIndir.Two {
+        return HdrDecl.Ptr { base: "uint64_t", qual: CQual.Mutable, dims: [], indir: CIndir.One }
+    }
+    if hdr_sig_handle_decl(mut hs, sig_row, param_idx, indir)? is .Some(value) { return value }
+    if hdr_unwrap_handle_ty(hs, ty) is .Some(hty) {
+        let (def, is_struct) = match hs.st.module.types[hty.to_u64()] {
+            .Struct { def } => (def, true)
+            .Enum { def } => (def, false)
+            _ => return HdrDecl.Ptr { base: "void", qual: CQual.Mutable, dims: [], indir }
+        }
+        if hs.st.row_layouts.get_cloned(def) is .Some(lh) {
+            if is_struct && compiler.classify_transparent_handle(hs.st.module, def) is .Wrapped {
+                let cname = hdr_emit_struct(mut hs, def, lh)?
+                return .Type { ty: hdr_c_type_with_indir(move cname, indir) }
+            }
+            if hs.name_by_lh.get_view(lh) is .Some(raw) && raw == "std.ffi.CStr" {
+                return HdrDecl.Ptr { base: "char", qual: CQual.ReadOnly, dims: [], indir }
+            }
+            let cname = hdr_assign_lh_name(mut hs, lh)
+            hdr_register_opaque(mut hs, cname)
+            return HdrDecl.Ptr { base: cname, qual: CQual.Mutable, dims: [], indir }
+        }
+    }
+    HdrDecl.Ptr { base: "void", qual: CQual.Mutable, dims: [], indir }
+}
+
+priv enum HdrParamDecl {
+    One { decl: HdrDecl, idx: u64 }
+    Slice { ptr: HdrDecl, idx: u64 }
+}
+
+priv fn hdr_emit_def_type(mut hs: HdrEmitState, def: u32) -> str fails { EmitFault } {
+    let lh = hs.st.row_layouts.get_cloned(def) ?? fail EmitFault.BodyGap { item: "cdylib-header", reason: "missing layout hash for def $def" }
+    if compiler.struct_at(hs.st.module, def) is Option.Some {
+        hdr_emit_struct(mut hs, def, lh)?
+    } else {
+        hdr_emit_enum(mut hs, def, lh)?
+    }
+}
+
+priv fn hdr_unique_param_name(raw: str, idx: u64, avoid: Set<str>, mut used: Set<str>) -> str {
+    hdr_unique_ident_avoiding(raw, "p$idx", idx, avoid, mut used)
+}
+
+priv fn hdr_render_proto(mut hs: HdrEmitState, ef: HdrExportFn) -> str fails { EmitFault } {
+    let ret_decl: HdrDecl = match ef.plan.ret {
+        compiler.ExportRet.Void => HdrDecl.Plain { base: "void" }
+        compiler.ExportRet.Bool => HdrDecl.Plain { base: "bool" }
+        compiler.ExportRet.Scalar { scalar } => {
+            if scalar is compiler.BirScalar.F16 { hs.f16_byval_used = true }
+            HdrDecl.Plain { base: hdr_use_scalar(mut hs, scalar) }
+        }
+        compiler.ExportRet.EnumTag { .. } => {
+            let compiler.BirTypeNode.Enum { def } = hs.st.module.types[ef.return_type.to_u64()] else {
+                fail EmitFault.BodyGap { item: ef.c_name.clone(), reason: "expected enum return type" }
+            }
+            HdrDecl.Plain { base: hdr_emit_def_type(mut hs, def)? }
+        }
+        compiler.ExportRet.Handle { .. } => hdr_handle_decl_spec(mut hs, ef.return_type, ef.sig_row, Option.None, CIndir.One)?
+        compiler.ExportRet.TargetInt { kind, signed } => HdrDecl.Plain { base: hdr_target_int_c(hs.target, kind, signed) }
+        compiler.ExportRet.StructVal { def } => { let c = hdr_emit_def_type(mut hs, def)?; if hs.f16_defs.contains(c) { hs.f16_byval_used = true }; HdrDecl.Plain { base: c } }
+    }
+    // Resolve every parameter's C type first so lazily assigned typedefs (`Ptr<Opaque>`, `CFn<F>`)
+    // are registered before picking parameter names, preventing an earlier parameter from shadowing
+    // a typedef referenced later in the same prototype.
+    let specs: Vec<HdrParamDecl> = Vec.with_capacity(ef.plan.params.len())
+    for j in 0..ef.plan.params.len() {
+        let pty = ef.params[j].ty
+        match ef.plan.params[j] {
+            compiler.ExportParam.Scalar { scalar } => {
+                if scalar is compiler.BirScalar.F16 { hs.f16_byval_used = true }
+                specs.push(.One { decl: HdrDecl.Plain { base: hdr_use_scalar(mut hs, scalar) }, idx: j })
+            }
+            compiler.ExportParam.Bool => {
+                specs.push(.One { decl: HdrDecl.Plain { base: "bool" }, idx: j })
+            }
+            compiler.ExportParam.ScalarPtr { scalar } => {
+                specs.push(.One { decl: HdrDecl.Ptr { base: hdr_use_scalar(mut hs, scalar), qual: CQual.Mutable, dims: [], indir: CIndir.One }, idx: j })
+            }
+            compiler.ExportParam.BoolPtr => {
+                specs.push(.One { decl: HdrDecl.Ptr { base: "bool", qual: CQual.Mutable, dims: [], indir: CIndir.One }, idx: j })
+            }
+            compiler.ExportParam.EnumTag { .. } => {
+                let compiler.BirTypeNode.Enum { def } = hs.st.module.types[pty.to_u64()] else {
+                    fail EmitFault.BodyGap { item: ef.c_name.clone(), reason: "expected enum parameter type" }
+                }
+                specs.push(.One { decl: HdrDecl.Plain { base: hdr_emit_def_type(mut hs, def)? }, idx: j })
+            }
+            compiler.ExportParam.EnumTagPtr { .. } => {
+                let compiler.BirTypeNode.Enum { def } = hs.st.module.types[pty.to_u64()] else {
+                    fail EmitFault.BodyGap { item: ef.c_name.clone(), reason: "expected enum parameter type" }
+                }
+                specs.push(.One { decl: HdrDecl.Ptr { base: hdr_emit_def_type(mut hs, def)?, qual: CQual.Mutable, dims: [], indir: CIndir.One }, idx: j })
+            }
+            compiler.ExportParam.Handle { .. } => {
+                specs.push(.One { decl: hdr_handle_decl_spec(mut hs, pty, ef.sig_row, Option.Some(j), CIndir.One)?, idx: j })
+            }
+            compiler.ExportParam.StructPtr { def, writable, .. } => {
+                if compiler.is_transparent_u64_struct(hs.st.module, pty) {
+                    specs.push(.One { decl: hdr_handle_decl_spec(mut hs, pty, ef.sig_row, Option.Some(j), CIndir.Two)?, idx: j })
+                } else {
+                    let cname = hdr_emit_def_type(mut hs, def)?
+                    let qual = if writable { CQual.Mutable } else { CQual.ReadOnly }
+                    specs.push(.One { decl: HdrDecl.Ptr { base: cname, qual, dims: [], indir: CIndir.One }, idx: j })
+                }
+            }
+            compiler.ExportParam.StructVal { def, .. } => {
+                let cname = hdr_emit_def_type(mut hs, def)?
+                if hs.f16_defs.contains(cname) { hs.f16_byval_used = true }
+                specs.push(.One { decl: HdrDecl.Plain { base: cname }, idx: j })
+            }
+            compiler.ExportParam.Slice { writable } => {
+                let compiler.BirTypeNode.Slice { elem } = hs.st.module.types[pty.to_u64()] else {
+                    fail EmitFault.BodyGap { item: ef.c_name.clone(), reason: "expected slice parameter type" }
+                }
+                let elem_ty = match hdr_sig_slice_elem(mut hs, ef.sig_row, j)? {
+                    .Some(ty) => ty
+                    .None => {
+                        let (b, d, _) = hdr_bir_type_parts(mut hs, elem)?
+                        hdr_c_type_from_parts(move b, d)
+                    }
+                }
+                let qual = if writable { CQual.Mutable } else { CQual.ReadOnly }
+                let ptr_ty = hdr_c_type_ptr(move elem_ty, qual, .One)
+                specs.push(.Slice { ptr: .Type { ty: ptr_ty }, idx: j })
+            }
+            compiler.ExportParam.TargetInt { kind, signed } => {
+                specs.push(.One { decl: HdrDecl.Plain { base: hdr_target_int_c(hs.target, kind, signed) }, idx: j })
+            }
+        }
+    }
+    let plist = if specs.len() == 0u64 {
+        "void"
+    } else {
+        let used = Set.new<str>()
+        let c_params: Vec<str> = Vec.with_capacity(specs.len())
+        for sp in specs {
+            match sp {
+                .One { decl, idx } => {
+                    let pn = hdr_unique_param_name(ef.params[idx].name, idx, hs.typedef_names, mut used)
+                    c_params.push(hdr_decl_format(decl, pn))
+                }
+                .Slice { ptr, idx } => {
+                    let stem = cdylib_c_ident(ef.params[idx].name, "p$idx")
+                    let ptr_nm = hdr_unique_param_name("${stem}_ptr", idx, hs.typedef_names, mut used)
+                    let len_nm = hdr_unique_param_name("${stem}_len", idx, hs.typedef_names, mut used)
+                    c_params.push(hdr_decl_format(ptr, ptr_nm))
+                    c_params.push("size_t $len_nm")
+                }
+            }
+        }
+        std.text.join(c_params, ", ")
+    }
+    let fn_decl = "${ef.c_name}($plist)"
+    "extern ${hdr_decl_format(ret_decl, fn_decl)};"
+}

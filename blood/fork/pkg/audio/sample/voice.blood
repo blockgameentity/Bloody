@@ -1,0 +1,707 @@
+/// Deterministic, zero-allocation polyphonic SFZ multisample player (zero capabilities, zero FFI).
+///
+/// Streams pre-decoded interleaved stereo [[Buffer]]s through [[sinc_stereo_bandlimited]]
+/// (with an exact integer-position unity fast path), optional equal-power loop crossfading,
+/// DAHDSR amplitude envelopes, per-voice stereo [[CytomicSvf]] low-pass filtering, choke groups,
+/// quietest-releasing / oldest-voice stealing, and zipper-free per-sample CC1 expression
+/// crossfading processed in [[QUANTUM]]-frame chunks.
+namespace audio
+
+pub const SFZ_DEFAULT_MAX_VOICES: u64 = 64u64
+pub const SFZ_MAX_VOICES_CAP: u64 = 256u64
+priv const SFZ_CC1_SMOOTH_MS: f32 = 8.0f32
+priv const SFZ_CHOKE_RELEASE_S: f32 = 0.005f32
+priv const SFZ_ENV_FLOOR: f32 = 1.0e-5f32
+priv const SFZ_MAX_ENV_S: f32 = 100.0f32
+// Strictly above half a relative f32 ulp (2^-24) so attack/decay/release and fast choke cannot stall in f32 rounding.
+priv const SFZ_MIN_ENV_STEP: f32 = 1.0e-7f32
+priv const SFZ_MAX_GROUPS_PER_NOTE: u64 = 32u64
+priv const SFZ_BUTTERWORTH_Q: f32 = 0.70710678f32
+
+/// Stage of a voice's DAHDSR amplitude envelope.
+@derive(Eq, Show, Copy)
+pub enum SfzEnvStage {
+    Delay
+    Attack
+    Hold
+    Decay
+    Sustain
+    Release
+}
+
+/// Active or idle voice slot inside [[SfzPlayer]].
+pub struct SfzVoice {
+    active: bool = false
+    releasing: bool = false
+    choking: bool = false
+    region_idx: u64 = 0u64
+    sample_id: u64 = 0u64
+    pos: f64 = 0.0
+    key: u8 = 0u8
+    off_by: u32 = 0u32
+    off_mode: SfzOffMode = SfzOffMode.Fast
+    loop_mode: SfzLoopMode = SfzLoopMode.NoLoop
+    has_cc1_xf: bool = false
+    env_stage: SfzEnvStage = SfzEnvStage.Release
+    env_level: f32 = 0.0f32
+    env_timer: u64 = 0u64
+    att_inc: f32 = 1.0f32
+    dec_coeff: f32 = 1.0f32
+    sustain_level: f32 = 1.0f32
+    rel_coeff: f32 = 1.0f32
+    choke_dec: f32 = 1.0f32
+    gain_l: f32 = 1.0f32
+    gain_r: f32 = 1.0f32
+    pitch_ratio: f64 = 1.0
+    use_filter: bool = false
+    filter_l: CytomicSvf = CytomicSvf {}
+    filter_r: CytomicSvf = CytomicSvf {}
+    birth_seq: u64 = 0u64
+}
+
+/// Pre-allocated polyphonic SFZ player.
+///
+/// A `sample_rate` of `0` yields a safe silent no-op player. After [[SfzPlayer.new]], note
+/// triggering, CC1 updates, pitch bend, note-off, choke handling, and [[SfzPlayer.render_stereo_add]]
+/// perform zero heap allocations.
+pub struct SfzPlayer {
+    sample_rate: u32
+    voices: Vec<SfzVoice>
+    rng: u64
+    seq_counters: SfzSeqCounters
+    cc1_target: f32 = 1.0f32
+    cc1_smooth: f32 = 1.0f32
+    cc1_coeff: f32 = 1.0f32
+    cc1_set: bool = false
+    pitch_bend_st: f32 = 0.0f32
+    next_birth: u64 = 0u64
+    priv active_count: u64 = 0u64
+}
+
+/// Creates a player with up to `max_voices` pre-allocated voice slots (clamped to
+/// `SFZ_MAX_VOICES_CAP`; `0` disables playback) and a deterministic `splitmix64` `seed`.
+pub fn SfzPlayer.new(sample_rate: u32, max_voices: u64, seed: u64) -> SfzPlayer {
+    let cap = if max_voices > SFZ_MAX_VOICES_CAP { SFZ_MAX_VOICES_CAP } else { max_voices }
+    let sr_f = if sample_rate == 0u32 { SR_F32 } else { sample_rate.to_f32() }
+    SfzPlayer {
+        sample_rate
+        voices: Vec.filled(cap, SfzVoice {})
+        rng: seed
+        seq_counters: SfzSeqCounters.new()
+        cc1_coeff: tau_ms_coeff(SFZ_CC1_SMOOTH_MS, sr_f)
+    }
+}
+
+/// Number of currently sounding voices (including releasing tails and delayed attacks).
+pub fn SfzPlayer.active_voices(p: SfzPlayer) -> u64 {
+    p.active_count
+}
+
+/// Sets the global CC1 expression target in `[0.0, 1.0]` (smoothed per sample while notes ring;
+/// snapped immediately when idle so the opening note starts at the requested dynamic).
+pub fn SfzPlayer.set_cc1(mut p: SfzPlayer, value: f32) {
+    let v = clamp_f32(value, 0.0f32, 1.0f32)
+    p.cc1_target = v
+    if p.active_voices() == 0u64 {
+        p.cc1_smooth = v
+    }
+    p.cc1_set = true
+}
+
+/// Sets the global CC1 expression target from a MIDI byte `0..127`.
+pub fn SfzPlayer.set_cc1_midi(mut p: SfzPlayer, value: u8) {
+    let clamped = if value > 127u8 { 127u8 } else { value }
+    p.set_cc1(clamped.to_f32() / 127.0f32)
+}
+
+/// Sets global pitch bend in semitones (clamped to `[-48.0, 48.0]`; non-finite resets to `0.0`).
+pub fn SfzPlayer.set_pitch_bend(mut p: SfzPlayer, semitones: f32) {
+    p.pitch_bend_st = if std.f32.is_finite(semitones) {
+        clamp_f32(semitones, -48.0f32, 48.0f32)
+    } else {
+        0.0f32
+    }
+}
+
+/// Releases all held voices for `key` (ignoring `SfzLoopMode.OneShot` voices per SFZ spec).
+pub fn SfzPlayer.note_off(mut p: SfzPlayer, key: u8) {
+    if p.active_count == 0u64 { return }
+    for voice in mut p.voices {
+        if voice.active && !voice.releasing && voice.key == key {
+            if voice.loop_mode is .OneShot { continue }
+            sfz_enter_release(mut voice)
+            if !voice.active { p.active_count -= 1u64 }
+        }
+    }
+}
+
+/// Smoothly releases every active voice (including `OneShot` voices).
+pub fn SfzPlayer.all_notes_off(mut p: SfzPlayer) {
+    if p.active_count == 0u64 { return }
+    for voice in mut p.voices {
+        if voice.active {
+            sfz_enter_release(mut voice)
+            if !voice.active { p.active_count -= 1u64 }
+        }
+    }
+}
+
+@inline
+priv fn sfz_enter_release(mut v: SfzVoice) {
+    v.releasing = true
+    if v.env_level <= SFZ_ENV_FLOOR {
+        v.active = false
+        v.env_level = 0.0f32
+    } else {
+        v.env_stage = SfzEnvStage.Release
+    }
+}
+
+@inline
+priv fn sfz_clamp_env_s(sec: f32) -> f32 {
+    if !std.f32.is_finite(sec) || !(sec > 0.0f32) { 0.0f32 } else if sec > SFZ_MAX_ENV_S { SFZ_MAX_ENV_S } else { sec }
+}
+
+@inline
+priv fn sfz_env_frames(sec: f32, sr: u32) -> u64 {
+    sfz_sec_to_frames(sfz_clamp_env_s(sec), sr)
+}
+
+@inline
+priv fn sfz_sec_to_frames(sec: f32, sr: u32) -> u64 {
+    if !std.f32.is_finite(sec) || !(sec > 0.0f32) || sr == 0u32 { return 0u64 }
+    let raw = sec.to_f64() * sr.to_f64() + 0.5
+    if !std.f64.is_finite(raw) || raw >= 9_007_199_254_740_992.0 {
+        9_007_199_254_740_992u64
+    } else {
+        raw.to_u64()
+    }
+}
+
+@inline
+priv fn sfz_group_list_add(mut list: [u32; 32], mut len: u64, g: u32) -> bool {
+    for i in 0..len {
+        if list[i] == g { return false }
+    }
+    if len < SFZ_MAX_GROUPS_PER_NOTE {
+        list[len] = g
+        len += 1u64
+        return true
+    }
+    false
+}
+
+@inline
+priv fn sfz_pick_voice_slot(voices: [SfzVoice]) -> Option<u64> {
+    let n = voices.len()
+    if n == 0u64 { return .None }
+    for i in 0..n {
+        if !voices[i].active { return .Some(i) }
+    }
+    // Prefer quietest releasing voice; tie-break by oldest trigger sequence.
+    let found_rel = false
+    let rel_idx: u64 = 0u64
+    let rel_lvl: f32 = 2.0f32
+    let rel_birth: u64 = std.u64.MAX
+    for i in 0..n {
+        if voices[i].releasing {
+            let lvl = voices[i].env_level
+            let birth = voices[i].birth_seq
+            if !found_rel || lvl < rel_lvl || (lvl == rel_lvl && birth < rel_birth) {
+                found_rel = true
+                rel_idx = i
+                rel_lvl = lvl
+                rel_birth = birth
+            }
+        }
+    }
+    if found_rel { return .Some(rel_idx) }
+    // Otherwise steal the oldest sounding voice.
+    let old_idx: u64 = 0u64
+    let old_birth = voices[0u64].birth_seq
+    for i in 1..n {
+        if voices[i].birth_seq < old_birth {
+            old_idx = i
+            old_birth = voices[i].birth_seq
+        }
+    }
+    .Some(old_idx)
+}
+
+priv fn sfz_choke_group(mut voices: Vec<SfzVoice>, choke_id: u32, choke_frames: u64) -> u64 {
+    if choke_id == 0u32 { return 0u64 }
+    let killed: u64 = 0u64
+    for voice in mut voices {
+        if voice.active && voice.off_by == choke_id {
+            if voice.env_level <= SFZ_ENV_FLOOR {
+                voice.active = false
+                voice.env_level = 0.0f32
+                voice.releasing = true
+                killed += 1u64
+            } else {
+                voice.releasing = true
+                voice.env_stage = SfzEnvStage.Release
+                if voice.off_mode is .Fast {
+                    let was_choking = voice.choking
+                    voice.choking = true
+                    let frames = if choke_frames == 0u64 { 1u64 } else { choke_frames }
+                    let level = voice.env_level
+                    let dec = clamp_f32(level / frames.to_f32(), level * SFZ_MIN_ENV_STEP, level)
+                    if !was_choking || !(dec <= voice.choke_dec) {
+                        voice.choke_dec = dec
+                    }
+                }
+            }
+        }
+    }
+    killed
+}
+
+priv fn sfz_init_voice(
+    mut v: SfzVoice,
+    r_idx: u64,
+    reg: SfzRegion,
+    note: SfzNote,
+    sr: u32,
+    vel_xf: f32,
+    birth_seq: u64,
+) {
+    let sr_f = sr.to_f32()
+    let trim_db = finite_clamp_f32(note.gain_db, -144.0f32, 48.0f32, 0.0f32)
+    let base_gain = db_to_lin(reg.volume + trim_db) * reg.vel_gain(note.vel) * vel_xf
+    let note_pan = finite_clamp_f32(note.pan, -1.0f32, 1.0f32, 0.0f32)
+    let pan = clamp_f32(reg.pan * 0.01f32 + note_pan, -1.0f32, 1.0f32)
+    let (pl, pr) = equal_power_pan(pan)
+    let detune = finite_clamp_f32(note.detune_cents, -4800.0f32, 4800.0f32, 0.0f32)
+    let semi = (note.key.to_f64() - reg.pitch_keycenter.to_f64()) * (reg.pitch_keytrack.to_f64() * 0.01)
+        + reg.transpose.to_f64()
+        + (reg.tune.to_f64() + detune.to_f64()) * 0.01
+
+    let delay_f = sfz_env_frames(reg.ampeg_delay, sr)
+    let att_f = sfz_env_frames(reg.ampeg_attack, sr)
+    let hold_f = sfz_env_frames(reg.ampeg_hold, sr)
+    let dec_s = sfz_clamp_env_s(reg.ampeg_decay)
+    let dec_f = sfz_sec_to_frames(dec_s, sr)
+    let sustain = clamp_f32(reg.ampeg_sustain, 0.0f32, 100.0f32) * 0.01f32
+    let att_inc = if att_f == 0u64 { 1.0f32 } else { clamp_f32(1.0f32 / att_f.to_f32(), SFZ_MIN_ENV_STEP, 1.0f32) }
+    let dec_coeff = if dec_f == 0u64 { 1.0f32 } else { clamp_f32(tau_ms_coeff(settle_s_to_tau_ms(dec_s), sr_f), SFZ_MIN_ENV_STEP, 1.0f32) }
+    let rel_s = sfz_clamp_env_s(reg.ampeg_release)
+    let rel_f = sfz_sec_to_frames(rel_s, sr)
+    let rel_coeff = if rel_f == 0u64 { 1.0f32 } else { clamp_f32(tau_ms_coeff(settle_s_to_tau_ms(rel_s), sr_f), SFZ_MIN_ENV_STEP, 1.0f32) }
+
+    let use_filter = std.f32.is_finite(reg.cutoff) && reg.cutoff > 0.0f32
+    let fl = CytomicSvf {}
+    let fr = CytomicSvf {}
+    if use_filter {
+        let q = SFZ_BUTTERWORTH_Q * db_to_lin(clamp_f32(reg.resonance, 0.0f32, 40.0f32))
+        fl = CytomicSvf.new_at_sr(reg.cutoff, q, sr_f)
+        fr = CytomicSvf.new_at_sr(reg.cutoff, q, sr_f)
+    }
+
+    v.active = true
+    v.releasing = false
+    v.choking = false
+    v.region_idx = r_idx
+    v.sample_id = reg.sample_id
+    v.pos = reg.offset.to_f64()
+    v.key = note.key
+    v.off_by = reg.off_by
+    v.off_mode = reg.off_mode
+    v.loop_mode = reg.loop_mode
+    v.has_cc1_xf = reg.has_cc1_xfade()
+    v.att_inc = att_inc
+    v.dec_coeff = dec_coeff
+    v.sustain_level = sustain
+    if delay_f > 0u64 {
+        v.env_stage = SfzEnvStage.Delay
+        v.env_level = 0.0f32
+        v.env_timer = delay_f
+    } else if att_f > 0u64 {
+        v.env_stage = SfzEnvStage.Attack
+        v.env_level = 0.0f32
+        v.env_timer = 0u64
+    } else {
+        sfz_enter_post_attack(mut v, hold_f, dec_f)
+    }
+    v.rel_coeff = rel_coeff
+    v.choke_dec = 1.0f32
+    v.gain_l = base_gain * pl
+    v.gain_r = base_gain * pr
+    v.pitch_ratio = std.f64.exp2(clamp_f64(semi / 12.0, -8.0, 8.0))
+    v.use_filter = use_filter
+    v.filter_l = fl
+    v.filter_r = fr
+    v.birth_seq = birth_seq
+}
+
+/// Triggers all matching regions in `bank` for `note`, returns the number of voices started.
+///
+/// Choke groups (`off_by`) silence previously active voices before spawning the new note's layers
+/// so simultaneous dynamic layers sharing a group never choke one another.
+pub fn SfzPlayer.note_on(mut p: SfzPlayer, bank: SfzBank, note: SfzNote) -> u64 {
+    if p.sample_rate == 0u32 || p.voices.len() == 0u64 || bank.def.regions.len() == 0u64 {
+        return 0u64
+    }
+    let cc1 = if p.cc1_set {
+        p.cc1_target
+    } else {
+        let nc = clamp_f32(note.cc1, 0.0f32, 1.0f32)
+        p.cc1_target = nc
+        if p.active_voices() == 0u64 {
+            p.cc1_smooth = nc
+        }
+        nc
+    }
+    let rand_val = rng_u01(mut p.rng)
+
+    // Pass 1: collect distinct choke groups triggered by this note and advance round-robin groups.
+    let choke_groups: [u32; 32] = [0u32; 32]
+    let choke_len: u64 = 0u64
+    let seq_groups: [u32; 32] = [0u32; 32]
+    let seq_len: u64 = 0u64
+    let n_regs = bank.def.regions.len()
+    for r_idx in 0..n_regs {
+        let reg = bank.def.regions[r_idx]
+        if !reg.matches_gate(note.key, note.vel, cc1, rand_val) { continue }
+        if reg.seq_length > 1u32 {
+            let _ = sfz_group_list_add(mut seq_groups, mut seq_len, reg.group)
+        }
+        if reg.group != 0u32 && sfz_seq_matches(reg, note.key, p.seq_counters) {
+            if reg.vel_xfade(note.vel) > 0.0f32 && sfz_region_playable(reg, bank) {
+                let _ = sfz_group_list_add(mut choke_groups, mut choke_len, reg.group)
+            }
+        }
+    }
+    let choke_frames = sfz_sec_to_frames(SFZ_CHOKE_RELEASE_S, p.sample_rate)
+    if p.active_count > 0u64 {
+        for ci in 0..choke_len {
+            p.active_count -= sfz_choke_group(mut p.voices, choke_groups[ci], choke_frames)
+        }
+    }
+
+    // Pass 2: allocate and start each matching voice using the pre-bump round-robin counters.
+    let started: u64 = 0u64
+    for r_idx in 0..n_regs {
+        let reg = bank.def.regions[r_idx]
+        if !reg.matches_gate(note.key, note.vel, cc1, rand_val) { continue }
+        if !sfz_seq_matches(reg, note.key, p.seq_counters) { continue }
+        let vel_xf = reg.vel_xfade(note.vel)
+        if !(vel_xf > 0.0f32) { continue }
+        if !sfz_region_playable(reg, bank) { continue }
+        if sfz_pick_voice_slot(p.voices.view_of()) is .Some(slot) {
+            let was_active = p.voices[slot].active
+            let birth = p.next_birth
+            p.next_birth = p.next_birth.wrapping_add(1u64)
+            sfz_init_voice(mut p.voices[slot], r_idx, reg, note, p.sample_rate, vel_xf, birth)
+            if !was_active { p.active_count += 1u64 }
+            started += 1u64
+        }
+    }
+
+    for si in 0..seq_len {
+        p.seq_counters.bump(note.key, seq_groups[si])
+    }
+    started
+}
+
+@inline
+priv fn sfz_region_playable(reg: SfzRegion, bank: SfzBank) -> bool {
+    if reg.sample_id >= bank.samples.len() { return false }
+    reg.offset < sfz_region_end(reg, bank.samples[reg.sample_id].frames())
+}
+
+@inline
+priv fn sfz_region_end(reg: SfzRegion, buf_frames: u64) -> u64 {
+    match reg.end {
+        .Some(e) => if e >= buf_frames { buf_frames } else { e + 1u64 }
+        .None => buf_frames
+    }
+}
+
+@inline
+priv fn sfz_read_stereo(data: [f32], play_end: u64, sf: f64, step: f64, is_unity: bool) -> (f32, f32) {
+    if is_unity {
+        let center = sf.to_u64()
+        let frac = sf - center.to_f64()
+        if center < play_end && frac < 1.0e-7 {
+            let idx = center * 2u64
+            return (finite_f32_or_zero(data[idx]), finite_f32_or_zero(data[idx + 1u64]))
+        }
+    }
+    sinc_stereo_bandlimited(data, play_end, sf, step)
+}
+
+/// Transitions `v` into the first non-zero post-attack envelope stage (`Hold`, `Decay`, or `Sustain`).
+@inline
+priv fn sfz_enter_post_attack(mut v: SfzVoice, hold_f: u64, dec_f: u64) {
+    if hold_f > 0u64 {
+        v.env_stage = SfzEnvStage.Hold
+        v.env_level = 1.0f32
+        v.env_timer = hold_f
+    } else if dec_f > 0u64 && v.sustain_level < 1.0f32 {
+        v.env_stage = SfzEnvStage.Decay
+        v.env_level = 1.0f32
+        v.env_timer = 0u64
+    } else {
+        v.env_stage = SfzEnvStage.Sustain
+        v.env_level = v.sustain_level
+        v.env_timer = 0u64
+    }
+}
+
+/// Advances the voice envelope by one frame and returns `(audible, level)`.
+@inline
+priv fn sfz_step_env(mut v: SfzVoice, reg: SfzRegion, sr: u32) -> (bool, f32) {
+    match v.env_stage {
+        .Delay => {
+            if v.env_timer > 0u64 { v.env_timer -= 1u64 }
+            if v.env_timer == 0u64 {
+                if sfz_env_frames(reg.ampeg_attack, sr) > 0u64 {
+                    v.env_stage = SfzEnvStage.Attack
+                } else {
+                    sfz_enter_post_attack(mut v, sfz_env_frames(reg.ampeg_hold, sr), sfz_env_frames(reg.ampeg_decay, sr))
+                }
+            }
+            (false, 0.0f32)
+        }
+        .Attack => {
+            let out = v.env_level
+            v.env_level = v.env_level + v.att_inc
+            if v.env_level >= 1.0f32 {
+                sfz_enter_post_attack(mut v, sfz_env_frames(reg.ampeg_hold, sr), sfz_env_frames(reg.ampeg_decay, sr))
+            }
+            (true, out)
+        }
+        .Hold => {
+            if v.env_timer > 0u64 { v.env_timer -= 1u64 }
+            if v.env_timer == 0u64 {
+                sfz_enter_post_attack(mut v, 0u64, sfz_env_frames(reg.ampeg_decay, sr))
+            }
+            (true, 1.0f32)
+        }
+        .Decay => {
+            let out = v.env_level
+            let next = v.env_level + v.dec_coeff * (v.sustain_level - v.env_level)
+            if next == v.env_level || (next - v.sustain_level).abs() <= SFZ_ENV_FLOOR {
+                v.env_level = v.sustain_level
+                v.env_stage = SfzEnvStage.Sustain
+            } else {
+                v.env_level = next
+            }
+            (true, out)
+        }
+        .Sustain => (true, v.sustain_level)
+        .Release => {
+            let out = v.env_level
+            if v.choking {
+                let next = v.env_level - v.choke_dec
+                if !(next > 0.0f32) || next >= v.env_level {
+                    v.env_level = 0.0f32
+                    v.active = false
+                } else {
+                    v.env_level = next
+                }
+            } else {
+                v.env_level = v.env_level * (1.0f32 - v.rel_coeff)
+                if v.env_level <= SFZ_ENV_FLOOR {
+                    v.env_level = 0.0f32
+                    v.active = false
+                }
+            }
+            (out > 0.0f32, out)
+        }
+    }
+}
+
+priv fn sfz_render_voice_chunk(
+    mut v: SfzVoice,
+    reg: SfzRegion,
+    buf: Buffer,
+    sr: u32,
+    bend_ratio: f64,
+    cc1_buf: [f32; 64],
+    mut out: Vec<f32>,
+    base_frame: u64,
+    chunk_n: u64,
+) {
+    let buf_frames = buf.frames()
+    let play_end = sfz_region_end(reg, buf_frames)
+    if play_end == 0u64 || !std.f64.is_finite(v.pos) || v.pos < 0.0 {
+        v.active = false
+        return
+    }
+    let src_sr = if buf.sample_rate == 0u32 { sr } else { buf.sample_rate }
+    let step = v.pitch_ratio * bend_ratio * (src_sr.to_f64() / sr.to_f64())
+    if !std.f64.is_finite(step) || !(step > 0.0) {
+        v.active = false
+        return
+    }
+    let is_unity = (step - 1.0).abs() < 1.0e-12
+    let is_looping = match v.loop_mode {
+        .LoopContinuous => true
+        .LoopSustain => !v.releasing
+        .NoLoop | .OneShot => false
+    }
+    let loop_end_excl = if reg.loop_end >= play_end { play_end } else { reg.loop_end + 1u64 }
+    let has_loop = is_looping && reg.loop_start < reg.loop_end && reg.loop_start < play_end && loop_end_excl > reg.loop_start
+    let loop_start_f = reg.loop_start.to_f64()
+    let loop_end_f = loop_end_excl.to_f64()
+    let loop_len = if has_loop { loop_end_excl - reg.loop_start } else { 0u64 }
+
+    // Crossfade length in integer source frames (preserves exact integer positions at unity step).
+    let half_loop = loop_len / 2u64
+    let xf_frames = if has_loop && half_loop > 0u64 && reg.loop_crossfade > 0.0f32 && std.f32.is_finite(reg.loop_crossfade) {
+        let raw = std.f64.floor(reg.loop_crossfade.to_f64() * src_sr.to_f64() + 0.5)
+        if !std.f64.is_finite(raw) || raw >= half_loop.to_f64() { half_loop } else { raw.to_u64() }
+    } else {
+        0u64
+    }
+    // Prefer pre-roll overlap before `loop_start` so the loop period stays `loop_len`. When
+    // `loop_start` lacks enough pre-roll (e.g. `loop_start == 0`), overlap inside the loop start
+    // and wrap back to `loop_start + xf_frames` so the seam stays continuous either way.
+    let use_interior_xf = xf_frames > 0u64 && reg.loop_start < xf_frames
+    let xf_f = xf_frames.to_f64()
+    let xf_start_f = loop_end_f - xf_f
+    let play_end_f = play_end.to_f64()
+    let data = buf.samples.view_of()
+
+    for k in 0..chunk_n {
+        if !v.active { break }
+        let (audible, env) = sfz_step_env(mut v, reg, sr)
+        if !audible {
+            if !v.active { break }
+            continue
+        }
+        if v.pos >= play_end_f {
+            v.active = false
+            break
+        }
+        let (sl, sr_s) = sfz_read_stereo(data, play_end, v.pos, step, is_unity)
+        if has_loop && xf_frames > 0u64 && v.pos >= xf_start_f && v.pos < loop_end_f {
+            let offset_in_xf = v.pos - xf_start_f
+            let u = clamp_f32((offset_in_xf / xf_f).to_f32(), 0.0f32, 1.0f32)
+            let alt_pos = if use_interior_xf {
+                loop_start_f + offset_in_xf
+            } else {
+                loop_start_f - (loop_end_f - v.pos)
+            }
+            let (al, ar) = sfz_read_stereo(data, play_end, alt_pos, step, is_unity)
+            let w_out = fast_sin01((1.0f32 - u) * 0.25f32)
+            let w_in = fast_sin01(u * 0.25f32)
+            sl = sl * w_out + al * w_in
+            sr_s = sr_s * w_out + ar * w_in
+        }
+        if v.use_filter {
+            sl = v.filter_l.step(SvfMode.LowPass, sl)
+            sr_s = v.filter_r.step(SvfMode.LowPass, sr_s)
+        }
+        let cc1_w = if v.has_cc1_xf { reg.cc1_xfade(cc1_buf[k]) } else { 1.0f32 }
+        let dl = sl * env * cc1_w * v.gain_l
+        let dr = sr_s * env * cc1_w * v.gain_r
+        let oi = (base_frame + k) * 2u64
+        if std.f32.is_finite(dl) {
+            let nl = out[oi] + dl
+            if std.f32.is_finite(nl) { out[oi] = nl }
+        }
+        if std.f32.is_finite(dr) {
+            let nr = out[oi + 1u64] + dr
+            if std.f32.is_finite(nr) { out[oi + 1u64] = nr }
+        }
+        v.pos = v.pos + step
+        if has_loop {
+            if v.pos >= loop_end_f {
+                let wrap_start = if use_interior_xf { loop_start_f + xf_f } else { loop_start_f }
+                let period = loop_end_f - wrap_start
+                if period > 0.0 {
+                    let over = v.pos - loop_end_f
+                    v.pos = wrap_start + (over - std.f64.floor(over / period) * period)
+                } else {
+                    v.pos = loop_start_f
+                }
+            }
+        } else if v.pos >= play_end_f {
+            v.active = false
+            break
+        }
+    }
+    if v.use_filter {
+        v.filter_l.flush_denorm()
+        v.filter_r.flush_denorm()
+    }
+}
+
+/// Additively mixes `frames` interleaved stereo frames into `out` starting at `start_frame`.
+///
+/// Performs zero heap allocations and is invariant to chunking. Clamps cleanly when `start_frame`
+/// or `frames` reaches the end of `out`, and no-ops when `sample_rate == 0`.
+pub fn SfzPlayer.render_stereo_add(
+    mut p: SfzPlayer,
+    bank: SfzBank,
+    mut out: Vec<f32>,
+    start_frame: u64,
+    frames: u64,
+) {
+    if p.sample_rate == 0u32 || frames == 0u64 { return }
+    let out_frames = out.len() / 2u64
+    if start_frame >= out_frames { return }
+    let total = std.num.min(frames, out_frames - start_frame)
+    let bend_ratio = if p.pitch_bend_st == 0.0f32 {
+        1.0
+    } else {
+        std.f64.exp2(p.pitch_bend_st.to_f64() / 12.0)
+    }
+    let n_voices = p.voices.len()
+    let n_regs = bank.def.regions.len()
+    let n_samples = bank.samples.len()
+    let cc1_buf: [f32; 64] = [0.0f32; 64]
+    let done: u64 = 0u64
+    while done < total {
+        let chunk_n = std.num.min(QUANTUM, total - done)
+        for k in 0..chunk_n {
+            let diff = p.cc1_target - p.cc1_smooth
+            if diff.abs() <= 1.0e-6f32 {
+                p.cc1_smooth = p.cc1_target
+            } else {
+                let next = p.cc1_smooth + p.cc1_coeff * diff
+                p.cc1_smooth = if next == p.cc1_smooth { p.cc1_target } else { next }
+            }
+            cc1_buf[k] = p.cc1_smooth
+        }
+        if p.active_count == 0u64 {
+            if p.cc1_smooth == p.cc1_target { break }
+            done += chunk_n
+            continue
+        }
+        for vi in 0..n_voices {
+            if !p.voices[vi].active { continue }
+            let r_idx = p.voices[vi].region_idx
+            let s_id = p.voices[vi].sample_id
+            if r_idx >= n_regs || s_id >= n_samples {
+                p.voices[vi].active = false
+                p.active_count -= 1u64
+                continue
+            }
+            sfz_render_voice_chunk(
+                mut p.voices[vi],
+                bank.def.regions[r_idx],
+                bank.samples[s_id],
+                p.sample_rate,
+                bend_ratio,
+                cc1_buf,
+                mut out,
+                start_frame + done,
+                chunk_n,
+            )
+            if !p.voices[vi].active { p.active_count -= 1u64 }
+        }
+        done += chunk_n
+    }
+}
+
+/// Allocates and renders `frames` stereo frames into a new [[Buffer]].
+pub fn SfzPlayer.render_stereo(mut p: SfzPlayer, bank: SfzBank, frames: u64) -> Buffer {
+    let sr = if p.sample_rate == 0u32 { SR } else { p.sample_rate }
+    let buf = Buffer.silent(sr, frames)
+    p.render_stereo_add(bank, mut buf.samples, 0u64, frames)
+    buf
+}

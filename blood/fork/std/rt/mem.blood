@@ -1,0 +1,1201 @@
+/// std.rt: the native runtime, written in Blood.
+///
+/// Nothing outside this namespace may declare or call anything here. The raw-memory intrinsics
+/// (`rt_load_*`, `rt_store_*`, `rt_mem*`, `rt_alloc`, `rt_free`, the atomics, `rt_state_*`,
+/// `rt_trap` and the `str` packers) are `Gate.StdRtOnly`: the checker refuses a declaration
+/// outside `std` and a call from any function outside this namespace, so a program can neither
+/// read raw memory nor reach the runtime's own state.
+///
+/// Allocation and growth paths carry `@overflow(trap)`, whatever the build's `--overflow` setting,
+/// so `cap * elem_size + BUF_GUARD_BYTES` traps instead of wrapping; bounded hot fast paths use
+/// `@overflow(wrap)` with subtraction-form capacity guards (`n <= cap - len`).
+namespace std.rt;
+
+/// Byte offset from a `buf<T>` allocation base to element 0 (zero-header 24-byte layout).
+pub const std.rt.BUF_ITEMS_OFFSET: u64 = 0;
+
+/// Zeroed guard bytes past `cap * elem_size`, so an unaligned 8-byte read at the end of a buffer
+/// stays inside the allocation.
+pub const std.rt.BUF_GUARD_BYTES: u64 = 8;
+
+/// Trailing guard overhead of a headerless buffer block.
+pub const std.rt.BUF_ALLOC_OVERHEAD: u64 = 8;
+
+/// A `str`'s `data` field (word 0).
+pub const std.rt.STR_DATA: u64 = 0;
+
+/// A `str`'s `len` field (word 1).
+pub const std.rt.STR_LEN: u64 = 1;
+
+/// A `str`'s `cap` field (word 2): `0` for static/empty/non-owning, `> 0` for owned heap bytes.
+pub const std.rt.STR_CAP: u64 = 2;
+
+/// Smallest cached block size in bytes; classes `k = 0, 1` hold `BUF_CACHE_MIN << k` (32, 64) and
+/// `k = 2..=14` are guard-offset `1.5x + 8` whole-block sizes via [[alloc_size_ext]].
+pub const std.rt.BUF_CACHE_MIN: u64 = 32;
+
+/// `%BufCache`'s size classes: 32 and 64 B slabs plus 13 guard-offset `1.5x + 8` whole-block
+/// classes `72, 104, 136, 200, 264, 392, 520, 776, 1032, 1544, 2056, 3080, 4104` bytes for exact
+/// `64..=4096` B usable payloads.
+pub const std.rt.BUF_CACHE_CLASSES: u64 = 15;
+
+/// The largest block a class caches, in bytes.
+pub const std.rt.BUF_CACHE_CLASS_MAX: u64 = 4104;
+
+/// Sentinel returned by [`class_of`] when `bytes > BUF_CACHE_CLASS_MAX` (uncached).
+pub const std.rt.BUF_CLASS_UNCACHED: u64 = 15;
+
+/// How many free blocks a thread keeps in class `k` before handing them back to `free`: a byte
+/// budget per class (depths `[256, 256, 128, 64, 128, 32, 64, 16, 32, 16, 16, 8, 8, 4, 8]`),
+/// 206,944 B (~202 KiB) a thread at most, where one flat depth of 4096 pinned 33.4 MiB.
+@inline(always)
+@overflow(wrap)
+pub fn buf_cache_depth(k: u64) -> u64 {
+    if k < BUF_CACHE_CLASSES { 1u64 << ((0x323344546576788u64 >> (k << 2u64)) & 15u64) } else { 16u64 }
+}
+
+/// Bytes of `%BufCacheExt`: one free-list head word per class (15 = 120 B), then the slab heads of
+/// the three slab classes (`std.rt.slab_cell`, 72 B), the thread's chunk/owned words
+/// (`std.rt.SLAB_CURSOR_AT` on, 48 B), and the 16-byte box chain magazine (`BOX_STASH_PTR_AT`,
+/// 16 B), allocated and zeroed on first use; its address is the thread's slab owner identity.
+pub const std.rt.BUF_CACHE_EXT_BYTES: u64 = 256;
+
+/// Branchless class index for cached whole-block sizes `65..=BUF_CACHE_CLASS_MAX` (classes `2..=14`).
+@inline(always)
+@overflow(wrap)
+pub fn class_of_ext(bytes: u64) -> u64 {
+    let x: u64 = bytes - 9u64;
+    let msb: u64 = 63u64 - std.u64.leading_zeros(x);
+    ((msb << 1u64) + ((x >> (msb - 1u64)) & 1u64)) - 9u64
+}
+
+/// Whole-block size in bytes for cached class `k` in `2..=14`: `((k & 1) + 2) * 2^((k >> 1) + 4) + 8`.
+@inline(always)
+@overflow(wrap)
+pub fn alloc_size_ext(k: u64) -> u64 {
+    (((k & 1u64) + 2u64) << ((k >> 1u64) + 4u64)) + 8u64
+}
+
+/// Usable payload capacity for a cached-class request `n <= BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES`
+/// (`24, 56, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096`), else `0`.
+@inline(always)
+@overflow(wrap)
+pub fn std.rt.buf_class_usable(n: u64) -> u64 {
+    if n <= 24u64 { 24u64 }
+    else if n <= 56u64 { 56u64 }
+    else if n <= BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES { alloc_size_ext(class_of_ext(n + BUF_GUARD_BYTES)) - BUF_GUARD_BYTES }
+    else { 0u64 }
+}
+
+/// The runtime state cells `rt_state_get` and `rt_state_set` name, by slot id: only the cells
+/// code the compiler emits itself also reads or writes (the entry's arguments and environment, the
+/// arena, `@budget`'s counters and deadlines, the open-scope list the trap unwinder walks). Every
+/// cell only `std.rt` touches lives in [[RtRoot]] or [[RtTls]]; these follow once the compiler we
+/// build with emits its own cells there too.
+pub const std.rt.STATE_ARENA_BASE: u8 = 0;
+pub const std.rt.STATE_ARENA_WM: u8 = 1;
+pub const std.rt.STATE_ARENA_CAP: u8 = 2;
+pub const std.rt.STATE_ARENA_DROPS: u8 = 3;
+pub const std.rt.STATE_HEAP_ALLOCS: u8 = 4;
+pub const std.rt.STATE_HEAP_DEADLINE: u8 = 5;
+pub const std.rt.STATE_ARGC: u8 = 9;
+pub const std.rt.STATE_ARGV: u8 = 10;
+/// Cumulative heap bytes allocated on this thread.
+pub const std.rt.STATE_HEAP_BYTES: u8 = 13;
+pub const std.rt.STATE_BUFFER_COPIES: u8 = 14;
+pub const std.rt.STATE_COPY_DEADLINE: u8 = 15;
+pub const std.rt.STATE_ENVIRON: u8 = 16;
+pub const std.rt.STATE_ACTIVE_SCOPE: u8 = 17;
+
+/// The number of state slot ids, so a `std.rt` reader bounds a slot id before passing it on.
+pub const std.rt.STATE_SLOTS: u8 = 18;
+
+/// The process's runtime root: one zeroed linker-placed block (`@__blood_rt_root`, `.bss` on ELF),
+/// shared by every thread, every unit and, under `--export-rt`, every `--dylib`. Its words are
+/// addressed by the `ROOT_*` offsets below ([[root_at]]), one 64-byte line per subsystem so a word
+/// that takes hot compare-and-set traffic never shares a line with a read-mostly latch. It is never a
+/// value, only an address: its one field is private and nothing in `std.rt` builds one.
+@lang("rt_root")
+@repr(C)
+@align(64)
+pub struct RtRoot { priv words: [u64; 128] }
+
+/// Line 0: once-init latches, read on hot paths and written once.
+/// glibc's `mallopt` tuning (`u32`): `0` untried, `1` settled (`std/rt/buf.blood`).
+/// Its unused high `u32` (`+4`) holds [[ROOT_LOCKDEP_STATE]] so `RtRoot` stays 1024 B.
+pub const ROOT_GLIBC_ONCE: u64 = 0u64;
+/// Opt-in lockdep once-init latch (`u32`, high half of [[ROOT_GLIBC_ONCE]]): low 3 bits hold
+/// `0` unset, `1` initializing, `2` ready, `3` off, `4` enabled-lazy-unmapped (`1`), or `5`
+/// enabled-lazy-unmapped (`strict`); when `1` or `2`, bits `3..31` carry the 29-bit POSIX owner PID
+/// (`0` on non-POSIX, on `2` after `lockdep_atfork_child` runs, and on all other states except
+/// `LD_STATE_OFF_GRAPH = 3 | (1 << 3)`, which sets bit 3 exclusively on `2 -> off` transitions
+/// with a published graph) (`std/rt/lockdep.blood`).
+pub const ROOT_LOCKDEP_STATE: u64 = 4u64;
+/// The sanitizer flags (`u32`): `0` unsettled, `SAN_LATCH_BUSY` while one thread reads the
+/// environment, else `CACHE_SAN_INIT | scrub | nocache | guard` (plus `SAN_LATCH_MT` once the
+/// slow free path is latched, which `slab_abandon` can do with one thread, and `SAN_LATCH_ASAN`
+/// when AddressSanitizer is loaded). Its unused high `u32`
+/// (`+4`) holds [[ROOT_LOCKDEP_HOOKS]] (written only when lockdep is enabled).
+pub const ROOT_SAN_ONCE: u64 = 8u64;
+/// Opt-in lockdep process-wide hook flags (`u32`, high half of [[ROOT_SAN_ONCE]]): bits 0..2
+/// coordinate one-time POSIX `pthread_atfork` registration (reg/init/fail); while init is set,
+/// bits `3..31` carry the 29-bit POSIX owner PID (`0` on non-POSIX and once settled).
+pub const ROOT_LOCKDEP_HOOKS: u64 = 12u64;
+/// The host heap-trim symbol (`std/rt/libc.blood`): state `u32` `0` -> `1` resolving -> `2` ready,
+/// then its function pointer (`0` when the host has none). Its unused high `u32` (`+4`) holds
+/// [[ROOT_LOCKDEP_GRAPH_LO]].
+pub const ROOT_TRIM_STATE: u64 = 16u64;
+/// Low 32 bits of the mapped `LockdepGraph` pointer (`u32`, written once before
+/// [[ROOT_LOCKDEP_STATE]] transitions to `2`).
+pub const ROOT_LOCKDEP_GRAPH_LO: u64 = 20u64;
+pub const ROOT_TRIM_FP: u64 = 24u64;
+/// Windows `QueryPerformanceFrequency` cached ticks-per-second (`u64`, `0` until first read, `std/rt/sys.blood`).
+pub const ROOT_QPF_FREQ: u64 = 32u64;
+/// In-process libLLVM state and target registration bitmask (`u32`, `compiler/emit/libllvm.blood`):
+/// bits 0..2 record initialized targets (X86, AArch64, WebAssembly); bit 28 marks a poisoned load
+/// after a module was opened, bit 29 serializes loading, bit 30 marks
+/// `ROOT_LIBLLVM_STATE_{LO,HI}` published, and bit 31 serializes target registration.
+pub const ROOT_LIBLLVM_TARGETS: u64 = 40u64;
+/// High 32 bits of the mapped `LockdepGraph` pointer (`u32`, high half of
+/// [[ROOT_LIBLLVM_TARGETS]], written once before [[ROOT_LOCKDEP_STATE]] transitions to `2`).
+pub const ROOT_LOCKDEP_GRAPH_HI: u64 = 44u64;
+/// Windows cached parsed `GetCommandLineW()` argument table pointer (`u64`, `0` until first read, `std/rt/args.blood`).
+pub const ROOT_WIN_ARGS_CACHE: u64 = 48u64;
+/// The process environment snapshot `std.sys.Env.Snapshot` reads (`u64`, `0` until first read, `std/rt/args.blood`).
+pub const ROOT_ENV_SNAPSHOT: u64 = 56u64;
+/// Line 1: the self-PMU handles open at once (`u32`, `std/perf.blood`), then
+/// `BLOOD_RT_GUARD=1`'s page-guarded heap (`std/rt/guard.blood`): a `u32` state (`0` unsettled,
+/// `1` one thread mapping, `2` ready, `3` the host refused), the vault's base address and page
+/// count, the out-of-band `GuardMeta` table, the `GuardCtl` page its geometry and knobs live
+/// on, and the vault's knobs as `rt_sanitize_init` snapshotted them from the environment.
+pub const ROOT_PERF_SELF_FDS: u64 = 64u64;
+/// High 32 bits of the lazily allocated `ProfRetain` counter block pointer (`u32`, high half of
+/// [[ROOT_PERF_SELF_FDS]], written once before `PROF_CTL_RETAIN` is set in [[ROOT_PROF_CTL]]).
+pub const ROOT_PROF_RETAIN_HI: u64 = 68u64;
+/// Page-guarded heap latch (`u32`; high `u32` at `+4` is unused).
+pub const ROOT_GUARD_STATE: u64 = 72u64;
+pub const ROOT_GUARD_BASE: u64 = 80u64;
+pub const ROOT_GUARD_PAGES: u64 = 88u64;
+pub const ROOT_GUARD_META: u64 = 96u64;
+pub const ROOT_GUARD_CTL: u64 = 104u64;
+/// The guard knobs (`u64`, `0` until snapshotted; see `std.rt.guard_knobs_word`): bit 0 valid,
+/// bit 1 `BLOOD_RT_GUARD_UNDERFLOW=1`, bits 2.. the `BLOOD_RT_GUARD_QUARANTINE` ring size.
+pub const ROOT_GUARD_KNOBS: u64 = 112u64;
+/// Cached host OS page size in bytes (`u64`, power of two at least `4096`; `0` until first query,
+/// `std/rt/guard.blood`). Written once and shared by the guard vault and `std/rt/slab.blood`.
+priv const ROOT_PAGE_BYTES: u64 = 120u64;
+/// Line 2: `ReadView`'s generation-checked slot table (`std/rt/libc.blood`). Its unused high
+/// `u32` (`+4`) holds [[ROOT_LINUX_WAIT_MODE]] so `RtRoot` stays 1024 B.
+pub const ROOT_RV_STATE: u64 = 128u64;
+/// Cached Linux initial poll wait mode (`u32`, high half of [[ROOT_RV_STATE]], `std/rt/libc.blood`):
+/// `0` unset, `1` `Pwait2`, `2` `WaitMs`.
+priv const ROOT_LINUX_WAIT_MODE: u64 = 132
+pub const ROOT_RV_BASE: u64 = 136u64;
+pub const ROOT_RV_BUMP: u64 = 144u64;
+pub const ROOT_RV_FREE: u64 = 152u64;
+/// Runtime profiling control word (`0` off, `PROF_CTL_NONE` probed-off, `(fd + 1) | sites_bit` for `BLOOD_PROFILE_STATS_FD`, bit 35 `PROF_CTL_EXIT_REG` once `atexit` is claimed, and/or `PROF_CTL_COUNTERS` for in-process scalar totals), spinlock, once-emitted flag, and global site table pointer.
+pub const ROOT_PROF_CTL: u64 = 160u64;
+pub const ROOT_PROF_LOCK: u64 = 168u64;
+/// Low 32 bits of the lazily allocated `ProfRetain` counter block pointer (`u32`, high half of
+/// [[ROOT_PROF_LOCK]], written once before `PROF_CTL_RETAIN` is set in [[ROOT_PROF_CTL]]).
+pub const ROOT_PROF_RETAIN_LO: u64 = 172u64;
+pub const ROOT_PROF_EMITTED: u64 = 176u64;
+pub const ROOT_PROF_SITES: u64 = 184u64;
+/// Line 3: `CStr.from_str`'s page-guarded reservation (`std/rt/cstr.blood`; unused high `u32`
+/// holds [[ROOT_COMPILER_WARN_ONCE]]), `blood run`'s pending `SIGTERM` latch
+/// ([[ROOT_RUN_SIG_PENDING]]), and [[ROOT_LIBLLVM_STATE_LO]].
+pub const ROOT_CSTR_STATE: u64 = 192u64;
+/// Shared once-per-warning-kind-per-process compiler warning bitmask (`u32`, high half of
+/// [[ROOT_CSTR_STATE]]): bit 0 cache-directory fallback, bit 1 invalid cache env-var fallback
+/// (`compiler/drive_core/paths.blood`).
+pub const ROOT_COMPILER_WARN_ONCE: u64 = 196
+pub const ROOT_CSTR_BASE: u64 = 200u64;
+pub const ROOT_CSTR_SIZE: u64 = 208u64;
+pub const ROOT_CSTR_CUR: u64 = 216u64;
+pub const ROOT_CSTR_SHIFT: u64 = 224u64;
+/// Pending POSIX `SIGTERM` latch (`u32`, `0` clear, `1` pending) set by `blood_run_on_signal`
+/// and drained by `blood run`'s child-wait loop (`std/rt/sigterm_latch.blood`).
+priv const ROOT_RUN_SIG_PENDING: u64 = 232
+/// Low 32 bits of the loaded-libLLVM record pointer (`u32`, high half of
+/// [[ROOT_RUN_SIG_PENDING]], written once before [[ROOT_LIBLLVM_TARGETS]] bit 30 is set,
+/// `compiler/emit/libllvm.blood`).
+pub const ROOT_LIBLLVM_STATE_LO: u64 = 236u64;
+/// Line 4: `std.hot`'s generational handle table and its `dladdr` probe (`std/hot.blood`). Its
+/// unused high `u32` (`+4`) holds [[ROOT_LINUX_PIDFD_STATE]] so `RtRoot` stays 1024 B.
+pub const ROOT_HOT_TBL_STATE: u64 = 256u64;
+/// Cached Linux `pidfd_open` availability (`u32`, high half of [[ROOT_HOT_TBL_STATE]],
+/// `std/rt/libc.blood`): `0` unset, `1` probeable, `2` unavailable (Bionic or `ENOSYS`/`EPERM`).
+priv const ROOT_LINUX_PIDFD_STATE: u64 = 260
+pub const ROOT_HOT_TBL_BASE: u64 = 264u64;
+pub const ROOT_HOT_TBL_BUMP: u64 = 272u64;
+pub const ROOT_HOT_TBL_FREE: u64 = 280u64;
+pub const ROOT_HOT_DLADDR_FP: u64 = 296u64;
+/// Lazily resolved `ntdll.dll` `NtQueryInformationFile` entry point (`std/os/win_fd_table.blood`,
+/// `std/sys/pal/win/fs/io.blood`), initialized once under `ROOT_WIN_NT_STATE` (`0` if absent).
+priv const ROOT_WIN_NT_QUERY_INFO_FILE: u64 = 304
+/// Lazily resolved `ntdll.dll` `NtSetInformationFile` entry point (`std/os/win_fd_table.blood`,
+/// `std/sys/pal/win/fs.blood`), initialized once under `ROOT_WIN_NT_STATE` (`0` when unavailable).
+pub const ROOT_WIN_NT_SET_INFO_FILE: u64 = 312u64;
+/// Line 5: the slab chunks' address range and how many are mapped (`std/rt/slab.blood`): a free
+/// outside `[ROOT_SLAB_LO, ROOT_SLAB_HI)` is the host's after two loads.
+pub const ROOT_SLAB_LO: u64 = 320u64;
+pub const ROOT_SLAB_HI: u64 = 328u64;
+pub const ROOT_SLAB_LIVE: u64 = 336u64;
+/// Process-wide flushed allocation totals and active unflushed worker-job count when runtime profiling is active.
+pub const ROOT_PROF_ALLOCS: u64 = 344u64;
+pub const ROOT_PROF_BYTES: u64 = 352u64;
+pub const ROOT_PROF_COPIES: u64 = 360u64;
+pub const ROOT_PROF_INFLIGHT: u64 = 368u64;
+/// Once-latched non-zero process-wide seed (`std.sync.latch_process_seed`, `std/sync/atomic.blood`).
+pub const ROOT_PROCESS_SEED: u64 = 376u64;
+/// Line 6: the `PoolTasks` page, mapped on first use, the CPUs this process may run on, asked once
+/// (`std/rt/sync.blood`), and `std.sys.Signals.Live`' lazy process-wide refcount table.
+pub const ROOT_POOL_PAGE: u64 = 384u64;
+pub const ROOT_POOL_CPUS: u64 = 392u64;
+/// Optional BLOOD_THREADS runnable-width override, latched before any workers start.
+pub const ROOT_POOL_LIMIT: u64 = 408
+pub const ROOT_SIGNALS_TABLE: u64 = 400u64;
+/// `std.sync.next_unique_id`'s process-wide counter (`std/sync/atomic.blood`).
+pub const ROOT_UNIQUE_ID: u64 = 416u64;
+/// Fail-closed latch allowing `BLOOD_DEV_TEST_HOST` in test runners (`u32`, `0` off, `1` on,
+/// `compiler/dev_x64/channel.blood`).
+pub const ROOT_DEV_X64_TEST_HOST: u64 = 424u64;
+/// High 32 bits of the loaded-libLLVM record pointer (`u32`, high half of
+/// [[ROOT_DEV_X64_TEST_HOST]], written once before [[ROOT_LIBLLVM_TARGETS]] bit 30 is set,
+/// `compiler/emit/libllvm.blood`).
+pub const ROOT_LIBLLVM_STATE_HI: u64 = 428u64;
+/// Mutex serializing macOS `Security.framework` trust-settings calls (`std/sys/darwin_tls_roots.blood`).
+pub const ROOT_DARWIN_TLS_LOCK: u64 = 432u64;
+pub const ROOT_DARWIN_TLS_OWNER: u64 = 440u64;
+/// Line 7: cached Linux `struct sigaction` ABI (`u32` at `448`, `std/rt/linux_sigaction.blood`;
+/// `0` unset, `1` glibc/musl, `2` Bionic LP64), cached Linux raw-syscall probeability gates
+/// (`u32` at `452`, `std/rt/libc.blood`), the accept-turns table
+/// pointer (`u64` at `456`, `std/sys/net.blood`), then Windows' lock-free descriptor table root,
+/// lazily resolved `ntdll.dll` entry points (`std/os/win_fd_table.blood`,
+/// `std/sys/pal/win/fs.blood`), Winsock2 `WSAStartup` once-init state
+/// (`std/sys/pal/win/net.blood`, packed into the unused high `u32` of [[ROOT_WIN_NT_STATE]] so
+/// `RtRoot` stays 1024 B), the lazily mapped terminal abnormal-exit state pointer
+/// (`std/rt/term_exit/win_exit.blood`), and Windows' per-thread FLS slot latch + index
+/// (`std/rt/win32.blood`: low `u32` state, high `u32` raw FLS index).
+priv const ROOT_LINUX_SIGACTION_ABI: u64 = 448
+/// Cached 2-bit-per-family Linux raw-`syscall(2)` probeability gates (`u32`, `std/rt/libc.blood`):
+/// `0` unset, `1` allowed, `2` unavailable (up to 16 slots; see `std.sys.LinuxSyscallGate`).
+priv const ROOT_LINUX_SYSCALL_GATE: u64 = 452
+/// The address of the table of accept turns (`u64`, `0` until first use, `std/sys/net.blood`).
+pub const ROOT_NET_TURNS: u64 = 456
+pub const ROOT_WIN_FD_TABLE: u64 = 464u64;
+pub const ROOT_WIN_NT_STATE: u64 = 472u64;
+/// Winsock2 `WSAStartup` once-init latch (`u32`, high half of [[ROOT_WIN_NT_STATE]], `std/sys/pal/win/net.blood`).
+pub const ROOT_WSA_INIT: u64 = 476u64;
+pub const ROOT_WIN_NT_CREATE_FILE: u64 = 480u64;
+pub const ROOT_WIN_NT_STATUS_FN: u64 = 488u64;
+/// Lazily mapped zero-initialized terminal runtime state pointer (`u64`, `0` until first use, `std/rt/term_exit/win_exit.blood`).
+pub const ROOT_TERM_STATE: u64 = 496u64;
+pub const ROOT_WIN_FLS_IDX: u64 = 504u64;
+/// Lines 8..15: the slab radix's first level, one word per 4 TiB of a 48-bit address space, each
+/// the address of that range's chunk bitmap or zero ([[SLAB_L1_WORDS]] words).
+pub const ROOT_SLAB_L1: u64 = 512u64;
+
+/// The process's runtime root ([[RtRoot]]) word at byte offset `off`.
+@inline(always)
+@overflow(wrap)
+pub fn root_at(off: u64) -> u64 { rt_root_addr<RtRoot>() + off }
+
+priv fn rt_root_addr<T>() -> u64 = @intrinsic("rt_root_addr");
+
+/// This thread's runtime block: one zero-initialized 512-byte block per thread (`@__blood_rt_tls`,
+/// `.tbss`), its words at the `TLS_*` offsets below, read and written only by the thread that owns
+/// it. `16` is all a Mach-O thread-local block is given (libdyld `malloc`s each thread's copy), so
+/// a larger claim would be a lie the optimizer may act on; the block is thread-private, so 16 costs
+/// no false sharing.
+@lang("rt_tls")
+@repr(C)
+@align(16)
+pub struct RtTls { priv words: [u64; 64] }
+
+/// Byte size of an [[RtTls]] block (64 words).
+pub const TLS_BYTES: u64 = 512u64;
+
+/// The thread's flag word:
+/// - bit 0: `CACHE_GUARD_ON` (`BLOOD_RT_GUARD=1`)
+/// - bit 1: `CACHE_PROF_SITES_ON` (`BLOOD_PROFILE_ALLOC_SITES=1`)
+/// - bit 2: `POOL_WORKER_BIT` (thread is a persistent `PoolTasks` worker)
+/// - bits 3..27: `POOL_ARENA_CAP_MASK` (worker's cached arena capacity in 64-byte units)
+/// - bit 28: `BLK_WORKER_BIT` (thread is a `std.rt.OffPoolTasks` worker)
+/// - bit 29: `CACHE_NOCACHE_ON` (`BLOOD_RT_NOCACHE=1`)
+/// - bit 30: `CACHE_SCRUB_ON` (`BLOOD_RT_SCRUB=1`)
+/// - bit 31: `CACHE_SAN_INIT` (sanitizer flags latched for this thread)
+/// - bit 32: `TLS_FLAG_EXT_512` (kept while the pinned `v0.0.22` seed sets/reads it; #4205)
+/// - bit 33: reserved
+/// - bits 34..37: `TLS_FLAG_UNWIND_LOCKS_MASK` (outer-held runtime lock mask across `rt_try_run`)
+/// - bit 38: `CACHE_PROF_LIVE_ON` (`BLOOD_PROFILE_HEAP_LIVE=1`, defined in `std/rt/buf.blood`)
+/// - bit 39: [[TLS_FLAG_PREEMPT_ACTIVE]] (reentrancy guard for [[pool_preempt_poll]])
+/// - bit 40: [[PROF_TLS_ACTIVE]] (reentrancy guard for profiler hooks, in `std/rt/buf.blood`)
+/// - bit 41: [[DEDICATED_THREAD_BIT]] (thread is a managed `std.sys.Thread` OS thread)
+/// - bits 42..63: unused (zero)
+pub const TLS_FLAGS: u64 = 0u64;
+// compat: expires: 2027-01-20 (#4205) delete once .github/release/seed.json includes compiler-side TLS_FLAG_EXT_512 removal (seed > v0.0.22)
+/// Bit 32 of [[TLS_FLAGS]]: legacy 512-byte [[RtTls]] marker, strictly outside
+/// [[CACHE_ALLOC_FAST_MASK]] and the low-32-bit sanitizer/worker partition. Kept only while the
+/// pinned `v0.0.22` seed still sets and reads bit 32 (#4205).
+priv const TLS_FLAG_EXT_512: u64 = 0x1_0000_0000
+/// Bits 34..37 of [[TLS_FLAGS]]: bitmask of runtime pool, injector, scope-meta, and blocking locks
+/// already held by this thread on entry to an enclosing `rt_try_run` frame so nested
+/// `unwind_recover_self_locks` leaves them for the outer unlock (leaving bit 33 reserved).
+priv const TLS_FLAG_UNWIND_LOCKS_SHIFT: u64 = 34u64;
+priv const TLS_FLAG_UNWIND_LOCKS_MASK: u64 = 0x3C_0000_0000u64;
+/// Bit 39 of [[TLS_FLAGS]]: set while [[pool_preempt_poll]] is yielding so nested safepoints
+/// inside the scheduler runtime never recurse.
+pub const TLS_FLAG_PREEMPT_ACTIVE: u64 = 0x80_0000_0000u64;
+/// Bit 41 of [[TLS_FLAGS]]: set on managed dedicated OS threads spawned by `std.sys.Thread.spawn`
+/// so the allocation profiler treats them as managed workers rather than foreign threads while
+/// keeping `POOL_WORKER_BIT` and `BLK_WORKER_BIT` clear.
+pub const DEDICATED_THREAD_BIT: u64 = 1u64 << 41
+/// The 32-byte class's free-list head.
+pub const TLS_BUF_HEAD_0: u64 = 8u64;
+/// The 64-byte class's free-list head.
+pub const TLS_BUF_HEAD_1: u64 = 16u64;
+/// The thread's `%BufCacheExt`: the other classes' heads and its slab words, allocated on first use;
+/// its address is the thread's slab owner identity.
+pub const TLS_BUF_EXT: u64 = 24u64;
+/// The thread's answer to [[std.os.host_cpu]], which costs a `uname(2)`: the CPU plus one, `0`
+/// until asked.
+pub const TLS_HOST_CPU: u64 = 32u64;
+/// The dynamically enclosing task's cancellation token, saved across help-first execution.
+pub const TLS_CANCEL_CELL: u64 = 72
+pub const TLS_CANCEL_HUB: u64 = 80
+/// Head of this thread's cancellation waits registered inside an `@export` frame (word 18),
+/// innermost first, each tagged with its export depth: trap unwind unlinks the ones a skipped
+/// `defer` left on a hub ([[std.rt.cancel_wait_unwind]]).
+pub const TLS_CANCEL_WAIT: u64 = 144
+/// Monotonic watermarks of TLS counters already flushed into `ROOT_PROF_*`, this thread's
+/// lazily allocated 512-slot per-site allocation table, and per-thread profiling state
+/// (bit 0 = owner thread that latched `ROOT_PROF_CTL`, bits 1..63 = active job depth) (words 13..17).
+pub const TLS_PROF_FLUSHED_ALLOCS: u64 = 104u64;
+pub const TLS_PROF_FLUSHED_BYTES: u64 = 112u64;
+pub const TLS_PROF_FLUSHED_COPIES: u64 = 120u64;
+pub const TLS_PROF_SITES: u64 = 128u64;
+pub const TLS_PROF_STATE: u64 = 136u64;
+/// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
+/// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
+/// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
+/// Reserved slots in the 512-byte `RtTls` (words 31..46; words 47..63 are free):
+/// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
+/// - word 32 (`256u64`): [[TLS_DET_SCHED]]
+/// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE`
+/// - word 34 (`272u64`): `TLS_HOT_LEASE_UNWIND_ABI`
+/// - word 35 (`280u64`): [[TLS_MASK_DEPTH]]
+/// - word 36 (`288u64`): [[TLS_CONT_STATE]]
+/// - word 37 (`296u64`): [[TLS_JOB_ID]]
+/// - word 38 (`304u64`): [[TLS_JOB_ID_CUR]]
+/// - word 39 (`312u64`): [[TLS_JOB_ID_END]]
+/// - word 40 (`320u64`): [[TLS_BOX_HEAD_16]]
+/// - word 41 (`328u64`): [[TLS_BOX_DEPTH_16]]
+/// - word 42 (`336u64`): [[TLS_CONT_END]]
+/// - word 43 (`344u64`): [[TLS_PREEMPT_PTR]]
+/// - word 44 (`352`): [[TLS_STEPS_RESERVE]]
+/// - word 45 (`360`): [[TLS_CONTRACT_STEPS]]
+/// - word 46 (`368`): `TLS_NET_WAKE`
+pub const TLS_LOCKDEP: u64 = 240u64;
+/// Address of this thread's [[DetTlsSlot]] while it runs as a deterministic worker (word 32,
+/// `std/rt/det/runtime.blood`), else `0`. Read it through [[det_sched_slot]].
+pub const TLS_DET_SCHED: u64 = 256u64;
+/// Interrupt-mask nesting depth (low 32 bits, [[TLS_MASK_DEPTH_MASK]]), the depth the innermost
+/// shield began at (bits 32..62, [[TLS_SHIELD_MASK]]) and pending-interrupt latch
+/// (bit 63, [[TLS_MASK_PENDING_BIT]]) in the 512-byte [[RtTls]] block (word 35).
+pub const TLS_MASK_DEPTH: u64 = 280u64;
+/// Low-32-bit nesting-depth mask inside [[TLS_MASK_DEPTH]].
+pub const TLS_MASK_DEPTH_MASK: u64 = 0xFFFF_FFFFu64;
+/// Bits 32..62 of [[TLS_MASK_DEPTH]]: only masks entered above this depth count
+/// ([[interrupt_shield_enter]]).
+pub const TLS_SHIELD_MASK: u64 = 0x7FFF_FFFF_0000_0000u64;
+/// Pending-interrupt latch bit inside [[TLS_MASK_DEPTH]] (bit 63).
+pub const TLS_MASK_PENDING_BIT: u64 = 0x8000_0000_0000_0000u64;
+/// Per-task continuation and interruption exit state in the 512-byte [[RtTls]] block
+/// (word 36): `0` running, `1` resuming, `-1` interrupted, `-2` parking (`-3` reserved).
+pub const TLS_CONT_STATE: u64 = 288u64;
+/// [[TLS_CONT_STATE]] value during normal execution.
+pub const CONT_STATE_RUNNING: u64 = 0u64;
+/// [[TLS_CONT_STATE]] value while resuming a materialized continuation.
+pub const CONT_STATE_RESUMING: u64 = 1u64;
+/// [[TLS_CONT_STATE]] value (`-1i64`) while unwinding a colourless interruption.
+pub const CONT_STATE_INTERRUPTED: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+/// [[TLS_CONT_STATE]] value (`-2i64`) while unwinding frames into scratch to park.
+pub const CONT_STATE_PARKING: u64 = 0xFFFF_FFFF_FFFF_FFFEu64;
+/// [[TLS_CONT_STATE]] value (`-3i64`) requesting cooperative preemption at the next safepoint.
+pub const CONT_STATE_PREEMPT: u64 = 0xFFFF_FFFF_FFFF_FFFDu64;
+/// Current job's lazily minted identity in the 512-byte [[RtTls]] block (word 37): `0`
+/// until [[current_job_id]] first asks, else the id in [[JOB_ID_MASK]]. [[JOB_INLINE_BIT]] is set
+/// from entry when the job's fork ran inline on its forking thread.
+pub const TLS_JOB_ID: u64 = 296u64;
+/// Next id in this thread's claimed stride (word 38); the stride is spent once it reaches
+/// [[TLS_JOB_ID_END]].
+pub const TLS_JOB_ID_CUR: u64 = 304u64;
+/// One past the last id in this thread's claimed stride (word 39), `0` before the first claim.
+pub const TLS_JOB_ID_END: u64 = 312u64;
+/// The 16-byte `std.Box<T>` slab class's per-thread free-list head in [[RtTls]] (word 40).
+pub const TLS_BOX_HEAD_16: u64 = 320u64;
+/// Exact block count currently linked on [[TLS_BOX_HEAD_16]] (word 41, adjacent to word 40 in
+/// `RtTls`), avoiding per-free depth stores into block word 1.
+pub const TLS_BOX_DEPTH_16: u64 = 328u64;
+/// Active continuation frame/scratch cursor end in [[RtTls]] (word 42), `0` when no continuation
+/// is unwinding or resuming.
+pub const TLS_CONT_END: u64 = 336u64;
+/// Pointer to this worker's process-lifetime 128-byte-isolated cooperative preemption flag word
+/// (`ST_PREEMPT`) on the global root pool page (word 43), or `0` when not attached to a global
+/// pool slot.
+pub const TLS_PREEMPT_PTR: u64 = 344u64;
+/// Steps held back by active nested `@budget(max_steps: ...)` frames in export-unwinding modes
+/// (`Library`, `HostExport`, `Shared`; word 44), saved in export-frame slot 7 so trap unwind
+/// restores unspent outer steps without refunding steps consumed inside the trapped frame.
+pub const TLS_STEPS_RESERVE: u64 = 352
+/// Bitwise-inverted pre-contract `@__blood_steps_left` for the outermost active non-monotonic
+/// contract suspension inside the current export frame (word 45; `0` means unarmed, so zero-init
+/// and `u64::MAX` both encode unarmed). Saved in export-frame slot 9 and cleared on export entry.
+pub const TLS_CONTRACT_STEPS: u64 = 360
+/// Cached per-thread internal cancellation wake cell for blocking `std.sys.Net.Live` waits
+/// (word 46; `0` when unused). Never opened inside `@export` frames ([[cancel_poll_trackable]]),
+/// so export-frame slots and `blood.hot_state_abi` stay unchanged. Closed in `worker_teardown` and
+/// (on POSIX, covering `main` return and exiting C-started threads via the thread-exit hook) in
+/// [[buf_flush]]; unmanaged Windows threads skip caching so `closesocket` never runs in `FlsAlloc`.
+priv const TLS_NET_WAKE: u64 = 368
+/// Bit of [[TLS_JOB_ID]] marking a job forked inline (bit 63), never part of an id.
+pub const JOB_INLINE_BIT: u64 = 0x8000_0000_0000_0000u64;
+/// The id bits of [[TLS_JOB_ID]] (bits 0..62), and so the largest job id.
+pub const JOB_ID_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFFu64;
+/// How many ids a thread claims from [[ROOT_UNIQUE_ID]] at a time.
+pub const JOB_ID_STRIDE: u64 = 1024u64;
+
+priv fn rt_tls_addr<T>() -> u64 = @intrinsic("rt_tls_addr");
+
+// compat: expires: 2027-01-20 (#4205) delete once .github/release/seed.json includes compiler-side TLS_FLAG_EXT_512 removal (seed > v0.0.22)
+/// Merges caller-controlled `TLS_FLAGS` bits from `val` while keeping [[TLS_FLAG_EXT_512]] equal
+/// to `old`'s bit. Kept only while the pinned `v0.0.22` seed still emits bit-32 checks (#4205).
+@inline(always)
+@overflow(wrap)
+priv fn tls_flags_merge(old: u64, val: u64) -> u64 {
+    (val & (TLS_FLAG_EXT_512 ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (old & TLS_FLAG_EXT_512)
+}
+
+/// This thread's runtime word at byte offset `off` ([[RtTls]]).
+@inline(always)
+@overflow(wrap)
+pub fn tls_get(off: u64) -> u64 { rt_load_u64(rt_tls_addr<RtTls>(), off) }
+
+/// Writes this thread's runtime word at byte offset `off` ([[RtTls]]). Keeps [[TLS_FLAG_EXT_512]]
+/// immutable when `off == TLS_FLAGS` so no reset or low-32-bit mask can strip (or fabricate) it.
+@inline(always)
+@overflow(wrap)
+pub fn tls_set(off: u64, val: u64) {
+    let base: u64 = rt_tls_addr<RtTls>();
+    let next: u64 = if off == TLS_FLAGS { tls_flags_merge(rt_load_u64(base, TLS_FLAGS), val) } else { val };
+    rt_store_u64(base, off, next)
+}
+
+/// Writes `TLS_BUF_EXT` directly via `rt_tls_addr<RtTls>()` so native `RtMode.Library` attaches
+/// the thread's exit hook (`@__blood_arena_thread_attach`) on non-zero stores; plain store elsewhere.
+@inline
+@overflow(wrap)
+pub fn tls_set_buf_ext(val: u64) {
+    rt_store_u64(rt_tls_addr<RtTls>(), TLS_BUF_EXT, val)
+}
+
+/// Writes `TLS_FLAGS` directly via `rt_tls_addr<RtTls>()` so native `RtMode.Library` attaches
+/// the thread's exit hook on first cacheable sanitizer-flag initialization. Keeps
+/// [[TLS_FLAG_EXT_512]] immutable.
+@inline
+@overflow(wrap)
+pub fn tls_set_flags_attach(val: u64) {
+    let next: u64 = tls_flags_merge(rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS), val);
+    rt_store_u64(rt_tls_addr<RtTls>(), TLS_FLAGS, next)
+}
+
+/// Writes the inline 32- or 64-byte free-list head directly via `rt_tls_addr<RtTls>()` so native
+/// `RtMode.Library` attaches the thread's exit hook when seeding a head with no `%BufCacheExt`.
+@inline
+@overflow(wrap)
+pub fn tls_set_buf_head_attach(k: u64, val: u64) {
+    if k == 0u64 { rt_store_u64(rt_tls_addr<RtTls>(), TLS_BUF_HEAD_0, val) }
+    else { rt_store_u64(rt_tls_addr<RtTls>(), TLS_BUF_HEAD_1, val) }
+}
+
+/// Writes [[TLS_BOX_HEAD_16]] directly via `rt_tls_addr<RtTls>()` so native `RtMode.Library`
+/// attaches the thread's exit hook when seeding the 16-byte box head with no `%BufCacheExt`.
+@inline
+@overflow(wrap)
+pub fn tls_set_box16_head_attach(val: u64) {
+    rt_store_u64(rt_tls_addr<RtTls>(), TLS_BOX_HEAD_16, val)
+}
+
+/// VM fibers have typed TLS blocks, not native byte-addressable memory. Relaxed
+/// atomics read and write the identical word representation on both engines.
+@inline(always)
+pub fn task_tls_read(off: u64) -> u64 {
+    atomic_load_at<u64>(rt_tls_addr<RtTls>() + off, std.sync.Ordering.Relaxed)
+}
+
+@inline(always)
+pub fn task_tls_write(off: u64, value: u64) {
+    let base: u64 = rt_tls_addr<RtTls>();
+    let next: u64 = if off == TLS_FLAGS {
+        tls_flags_merge(atomic_load_at<u64>(base, std.sync.Ordering.Relaxed), value)
+    } else {
+        value
+    };
+    atomic_store_at<u64>(base + off, next, std.sync.Ordering.Relaxed)
+}
+
+/// Whether the calling native thread is inside a masked region entered since its innermost shield
+/// (low 32 bits of [[TLS_MASK_DEPTH]] above [[TLS_SHIELD_MASK]]'s depth). [[TLS_MASK_PENDING_BIT]]
+/// alone does not count as masked. Callers reachable from the BIR VM guard with
+/// `std.perf.steps() == 0` first.
+@inline(always)
+@overflow(wrap)
+pub fn interrupt_masked() -> bool {
+    let base: u64 = rt_tls_addr<RtTls>();
+    let word: u64 = rt_load_u64(base, TLS_MASK_DEPTH);
+    (word & TLS_MASK_DEPTH_MASK) > ((word & TLS_SHIELD_MASK) >> 32u64)
+}
+
+/// The raw [[TLS_MASK_DEPTH]] word.
+@inline(always)
+@overflow(wrap)
+pub fn interrupt_mask_word() -> u64 {
+    let base: u64 = rt_tls_addr<RtTls>();
+    rt_load_u64(base, TLS_MASK_DEPTH)
+}
+
+/// Begins a shield at the depth of `outer`, an [[interrupt_mask_word]] read while masked: until
+/// [[interrupt_shield_leave]], only masks entered above that depth count.
+@inline
+@overflow(wrap)
+pub fn interrupt_shield_enter(outer: u64) {
+    interrupt_shield_leave(outer << 32u64)
+}
+
+/// Puts back the shield depth `outer` holds, leaving the nesting depth and
+/// [[TLS_MASK_PENDING_BIT]] as they are.
+@inline
+@overflow(wrap)
+pub fn interrupt_shield_leave(outer: u64) {
+    let base: u64 = rt_tls_addr<RtTls>();
+    let kept: u64 = rt_load_u64(base, TLS_MASK_DEPTH) & (TLS_SHIELD_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64);
+    rt_store_u64(base, TLS_MASK_DEPTH, kept | (outer & TLS_SHIELD_MASK))
+}
+
+/// Increments the low-32-bit nesting depth in [[TLS_MASK_DEPTH]] (saturating at
+/// [[TLS_MASK_DEPTH_MASK]], preserving upper bits including [[TLS_MASK_PENDING_BIT]]) and returns
+/// the previous raw word for [[interrupt_mask_leave]].
+@inline(always)
+@overflow(wrap)
+pub fn interrupt_mask_enter() -> u64 {
+    let base: u64 = rt_tls_addr<RtTls>();
+    let prev: u64 = rt_load_u64(base, TLS_MASK_DEPTH);
+    let depth: u64 = prev & TLS_MASK_DEPTH_MASK;
+    let next_depth: u64 = if depth < TLS_MASK_DEPTH_MASK { depth + 1u64 } else { TLS_MASK_DEPTH_MASK };
+    let upper: u64 = prev & (TLS_MASK_DEPTH_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64);
+    rt_store_u64(base, TLS_MASK_DEPTH, upper | next_depth);
+    prev
+}
+
+/// Restores the low-32-bit nesting depth from `prev` (returned by [[interrupt_mask_enter]]) while
+/// keeping any [[TLS_MASK_PENDING_BIT]] currently latched on this thread.
+@inline(always)
+@overflow(wrap)
+pub fn interrupt_mask_leave(prev: u64) {
+    let base: u64 = rt_tls_addr<RtTls>();
+    let cur: u64 = rt_load_u64(base, TLS_MASK_DEPTH);
+    let upper: u64 = cur & (TLS_MASK_DEPTH_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64);
+    rt_store_u64(base, TLS_MASK_DEPTH, upper | (prev & TLS_MASK_DEPTH_MASK))
+}
+
+/// Reads [[TLS_CONT_STATE]].
+@inline(always)
+@overflow(wrap)
+pub fn interrupt_state_get() -> u64 {
+    let base: u64 = rt_tls_addr<RtTls>();
+    rt_load_u64(base, TLS_CONT_STATE)
+}
+
+/// Writes [[TLS_CONT_STATE]].
+@inline(always)
+@overflow(wrap)
+pub fn interrupt_state_set(val: u64) {
+    let base: u64 = rt_tls_addr<RtTls>();
+    rt_store_u64(base, TLS_CONT_STATE, val)
+}
+
+/// Saves and clears `(TLS_MASK_DEPTH, TLS_CONT_STATE)` when entering a nested/helped pool job so
+/// the callee neither inherits the waiter's mask nor leaks state back to it.
+@inline(always)
+@overflow(wrap)
+pub fn interrupt_save_clear() -> (u64, u64) {
+    let base: u64 = rt_tls_addr<RtTls>();
+    let mask: u64 = rt_load_u64(base, TLS_MASK_DEPTH);
+    let state: u64 = rt_load_u64(base, TLS_CONT_STATE);
+    if mask != 0u64 { rt_store_u64(base, TLS_MASK_DEPTH, 0u64) }
+    if state != CONT_STATE_RUNNING { rt_store_u64(base, TLS_CONT_STATE, CONT_STATE_RUNNING) }
+    (mask, state)
+}
+
+/// Restores `(TLS_MASK_DEPTH, TLS_CONT_STATE)` saved by [[interrupt_save_clear]].
+@inline(always)
+@overflow(wrap)
+pub fn interrupt_restore(mask: u64, state: u64) {
+    let base: u64 = rt_tls_addr<RtTls>();
+    rt_store_u64(base, TLS_MASK_DEPTH, mask);
+    rt_store_u64(base, TLS_CONT_STATE, state)
+}
+
+/// Resets `(TLS_MASK_DEPTH, TLS_CONT_STATE)` to `(0, CONT_STATE_RUNNING)` during worker recovery.
+@inline(always)
+@overflow(wrap)
+pub fn interrupt_clear() {
+    let base: u64 = rt_tls_addr<RtTls>();
+    rt_store_u64(base, TLS_MASK_DEPTH, 0u64);
+    rt_store_u64(base, TLS_CONT_STATE, CONT_STATE_RUNNING);
+    rt_store_u64(base, TLS_CONT_END, 0u64)
+}
+
+/// Claims the next [[JOB_ID_STRIDE]] ids from [[ROOT_UNIQUE_ID]] for the thread whose [[RtTls]]
+/// block is at `base`, returns the first and leaves the rest in
+/// `[TLS_JOB_ID_CUR, TLS_JOB_ID_END)`. The counter holds the last id handed out, as
+/// `std.sync.next_unique_id` reads it, so neither ever repeats the other's ids. Traps, leaving the
+/// counter alone, when the stride would pass [[JOB_ID_MASK]].
+@cold
+@overflow(wrap)
+priv fn job_id_refill_at(base: u64) -> u64 {
+    let addr: u64 = root_at(ROOT_UNIQUE_ID);
+    let cur: u64 = std.rt.atomic_load_at<u64>(addr, std.sync.Ordering.Relaxed);
+    loop {
+        if cur >= JOB_ID_MASK || JOB_ID_MASK - cur < JOB_ID_STRIDE {
+            rt_trap(TRAP_INTEGER_OVERFLOW | TRAP_FLAG_FATAL, 0u64)
+        }
+        let next: u64 = cur + JOB_ID_STRIDE;
+        let (seen, ok): (u64, bool) = std.rt.atomic_cas_at<u64>(
+            addr, cur, next, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed,
+        );
+        if ok {
+            rt_store_u64(base, TLS_JOB_ID_CUR, cur + 2u64);
+            rt_store_u64(base, TLS_JOB_ID_END, next + 1u64);
+            break cur + 1u64
+        }
+        cur = seen;
+    }
+}
+
+/// Takes the next id from the stride cached in the [[RtTls]] block at `base`, claiming a fresh one
+/// when it is spent. Never returns `0`.
+@inline
+@overflow(wrap)
+priv fn job_id_alloc_at(base: u64) -> u64 {
+    let cur: u64 = rt_load_u64(base, TLS_JOB_ID_CUR);
+    let end: u64 = rt_load_u64(base, TLS_JOB_ID_END);
+    if cur != 0u64 && cur < end {
+        rt_store_u64(base, TLS_JOB_ID_CUR, cur + 1u64);
+        return cur
+    }
+    job_id_refill_at(base)
+}
+
+/// The running job's process-unique id, minted on the first call and stable until the job ends;
+/// a thread outside any job gets one of its own. Works in BIR VM program runs (using per-fiber
+/// 512-byte TLS) and is rejected only during compile-time evaluation.
+pub fn current_job_id() -> u64 {
+    let base: u64 = rt_tls_addr<RtTls>();
+    let raw: u64 = rt_load_u64(base, TLS_JOB_ID);
+    let id: u64 = raw & JOB_ID_MASK;
+    if id != 0u64 { return id }
+    let fresh: u64 = job_id_alloc_at(base);
+    rt_store_u64(base, TLS_JOB_ID, fresh | (raw & JOB_INLINE_BIT));
+    fresh
+}
+
+/// Whether the running job's fork ran inline on its forking thread ([[JOB_INLINE_BIT]]), without
+/// minting an id.
+@inline(always)
+@overflow(wrap)
+pub fn job_forked_inline() -> bool {
+    let base: u64 = rt_tls_addr<RtTls>();
+    (rt_load_u64(base, TLS_JOB_ID) & JOB_INLINE_BIT) != 0
+}
+
+/// Starts a job with no id yet, marked inline when `forked_inline`, and returns the previous raw
+/// [[TLS_JOB_ID]] word for [[job_id_restore]].
+@inline(always)
+@overflow(wrap)
+pub fn job_id_enter(forked_inline: bool) -> u64 {
+    let base: u64 = rt_tls_addr<RtTls>();
+    let prev: u64 = rt_load_u64(base, TLS_JOB_ID);
+    let next: u64 = if forked_inline { JOB_INLINE_BIT } else { 0u64 };
+    if prev != next { rt_store_u64(base, TLS_JOB_ID, next) }
+    prev
+}
+
+/// Restores the raw [[TLS_JOB_ID]] word returned by [[job_id_enter]] when the job ends.
+@inline(always)
+@overflow(wrap)
+pub fn job_id_restore(previous: u64) {
+    let base: u64 = rt_tls_addr<RtTls>();
+    rt_store_u64(base, TLS_JOB_ID, previous)
+}
+
+/// Resets [[TLS_JOB_ID]] to `0` during worker recovery, keeping the thread's claimed stride.
+@inline(always)
+@overflow(wrap)
+pub fn job_id_clear() {
+    let base: u64 = rt_tls_addr<RtTls>();
+    rt_store_u64(base, TLS_JOB_ID, 0u64)
+}
+
+/// Operations [[det_sched_dispatch]] sends to the deterministic runtime's hook.
+/// `PARK(addr, expected)` waits for a wake on `addr` unless its `u32` already differs.
+pub const DET_OP_PARK: u64 = 1u64;
+/// `PARK_TIMEOUT(addr, expected, timeout_ns)`: [[DET_OP_PARK]] bounded in virtual time.
+pub const DET_OP_PARK_TIMEOUT: u64 = 2u64;
+/// `WAKE_ONE(addr)`.
+pub const DET_OP_WAKE_ONE: u64 = 3u64;
+/// `WAKE_ALL(addr)`.
+pub const DET_OP_WAKE_ALL: u64 = 4u64;
+/// `YIELD()`.
+pub const DET_OP_YIELD: u64 = 5u64;
+/// `SLEEP(ns)` in virtual time.
+pub const DET_OP_SLEEP: u64 = 6u64;
+/// `NOW()` answers the virtual clock in nanoseconds.
+pub const DET_OP_NOW: u64 = 7u64;
+/// `TAKE_FAULT()` answers `0` for none, else the fault's 1-based code.
+pub const DET_OP_TAKE_FAULT: u64 = 8u64;
+
+/// One deterministic worker's link to its run, pinned on that worker's stack and published through
+/// [[TLS_DET_SCHED]]. `@repr(C)` fixes the `DET_TLS_*` word offsets; `@interior_mut` matches the
+/// raw-address reads.
+@repr(C) @interior_mut
+pub struct DetTlsSlot {
+    pub hook_fp: u64 = 0u64,
+    pub rt_ptr: u64 = 0u64,
+    pub task_slot: u64 = 0u64,
+    pub task_gen: u64 = 0u64,
+    pub turn_addr: u64 = 0u64,
+}
+/// The hook's code address, called with `(op, rt_ptr, a0, a1, a2)`.
+pub const DET_TLS_HOOK_FP: u64 = 0u64;
+/// The run the worker belongs to, opaque here.
+pub const DET_TLS_RT_PTR: u64 = 8u64;
+/// The worker's logical task slot and generation.
+pub const DET_TLS_TASK_SLOT: u64 = 16u64;
+pub const DET_TLS_TASK_GEN: u64 = 24u64;
+/// Address of the worker's `u32` turn word.
+pub const DET_TLS_TURN_ADDR: u64 = 32u64;
+
+@target(os = "linux", os = "macos", os = "windows")
+priv shareable extern service DetHookCall { @indirect fn call(fp: u64, op: u64, rt: u64, a0: u64, a1: u64, a2: u64) -> u64; }
+
+/// This thread's [[DetTlsSlot]] address, or `0` when it is not a deterministic worker or under
+/// the BIR VM (`std.perf.steps() != 0`).
+@inline
+pub fn det_sched_slot() -> u64 {
+    if std.perf.steps() != 0u64 { return 0u64 }
+    let base: u64 = rt_tls_addr<RtTls>();
+    rt_load_u64(base, TLS_DET_SCHED)
+}
+
+/// Sends `op` to the deterministic runtime behind `slot_a` ([[det_sched_slot]]) and returns its
+/// answer, or `0` with no slot or hook, under the BIR VM, and on WASM. The indirect call keeps the
+/// scheduler out of every binary that never starts a deterministic run.
+@cold
+pub fn det_sched_dispatch(op: u64, slot_a: u64, a0: u64, a1: u64, a2: u64) -> u64 {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return 0u64 }
+    if slot_a == 0u64 { return 0u64 }
+    let fp: u64 = rt_load_u64(slot_a, DET_TLS_HOOK_FP);
+    if fp == 0u64 { return 0u64 }
+    let run: u64 = rt_load_u64(slot_a, DET_TLS_RT_PTR);
+    provide { DetHookCall } { DetHookCall.call(fp, op, run, a0, a1, a2) }
+}
+
+/// Emits a single processor spin-wait hint for short busy-wait and CAS backoff loops:
+/// `pause` on x86-64, `isb` on AArch64, and a no-op on `wasm32` and in the BIR VM.
+///
+/// Internal to `std.rt` (`Realm.Std` / `Realm.Compiler` only; not public stdlib API).
+/// Provides no memory-ordering or timing guarantees on its own; callers rely on atomic
+/// operations for cross-thread synchronization.
+///
+/// The LLVM and direct native backends recognize `std.rt.spin_loop_hint` by `SymbolHash`
+/// and emit the target spin-wait instruction directly. On LLVM, the emitted function is
+/// `alwaysinline` and intentionally omits `memory(none)` / `memory(read)` (matching the
+/// conservative impure effect summary of its `black_box` fallback) so the optimizer treats
+/// the architectural spin hint as side-effecting and never hoists or eliminates it across
+/// backoff loops. The `black_box` body also keeps Stage-1 bootstrap with older seed
+/// compilers building cleanly.
+@inline(always)
+pub fn spin_loop_hint() {
+    let _ = std.u8.black_box(0u8)
+}
+
+/// Returns the caller's frame pointer as an address, or `0` on `wasm32`, `dev_x64`, `dev_arm64`,
+/// the BIR VM, Stage-1 seeds, and out-of-line/indirect calls (no direct-native dev hook).
+///
+/// Internal to `std.rt` (`Realm.Std` / `Realm.Compiler` only; not public stdlib API).
+///
+/// Lowered directly at LLVM call sites to `@llvm.frameaddress.p0(i32 0)` so it always reads the
+/// caller's own live frame (even in cold or counted units); the standalone body returns `0` so it
+/// can never return a retired callee frame. Callers still check against `[stack_lo, stack_hi)`.
+/// `@inline(always)` mirrors [[spin_loop_hint]] so Stage-1 seeds and non-LLVM backends inline
+/// the `0` fallback; `compiler/emit/inline_opt.blood` skips it so LLVM lowers the call site.
+@inline(always)
+pub fn frame_address() -> u64 {
+    std.u64.black_box(0u64)
+}
+
+/// Brief spin budget for a once-init latch before parking with `park_u32`.
+pub const ONCE_SPIN_BEFORE_PARK: u64 = 64u64;
+
+/// Advances a once-init waiter: spins up to [[ONCE_SPIN_BEFORE_PARK]] iterations, then parks on
+/// `state_at == expected` until the initializer calls `wake_all_u32(state_at)`.
+@inline
+@overflow(trap)
+pub fn once_spin_or_park(state_at: u64, expected: u32, spins: u64) -> u64 {
+    if spins >= ONCE_SPIN_BEFORE_PARK {
+        std.rt.park_u32(state_at, expected);
+        spins
+    } else {
+        spin_loop_hint();
+        spins + 1u64
+    }
+}
+
+/// The zeroed table of `bytes` whose address the word at `at` holds, mapped on first use: the thread
+/// whose compare-and-set installs its mapping wins, and a loser hands its own back. Zero when the host
+/// refuses one.
+@overflow(trap)
+pub fn map_table_once(at: u64, bytes: u64) -> u64 {
+    let have = std.rt.atomic_load_at<u64>(at, .Acquire)
+    if have != 0 { return have }
+    let got = if std.os.target() is .Windows {
+        win_opt_ptr_raw(provide { std.rt.WinRtSys } {
+            std.rt.WinRtSys.virtual_alloc(.None, bytes, WIN_MEM_RESERVE | WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
+        })
+    } else if std.os.target() is .Wasm {
+        0
+    } else {
+        provide { std.rt.RtSys } {
+            std.rt.RtSys.mmap(0, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0)
+        }
+    }
+    if got == 0 || got == std.rt.MAP_FAILED { return 0 }
+    let (old, won) = std.rt.atomic_cas_at<u64>(at, 0, got, .AcqRel, .Acquire)
+    if won { return got }
+    if std.os.target() is .Windows {
+        let _ = provide { std.rt.WinRtSys } { std.rt.WinRtSys.virtual_free(win_opt_ptr(got), 0, WIN_MEM_RELEASE) }
+    } else if !(std.os.target() is .Wasm) {
+        let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(got, bytes) }
+    }
+    old
+}
+
+priv const ONCE_COMMIT_STORE: u32 = 0u32;
+priv const ONCE_COMMIT_CAS: u32 = 1u32;
+priv const ONCE_COMMIT_CAS_OR_MT: u32 = 2u32;
+priv const ONCE_CLEAR_NONE: u32 = 0u32;
+priv const ONCE_CLEAR_GUARD_ROOT: u32 = 1u32;
+priv const ONCE_CLEAR_LOCKDEP_GRAPH: u32 = 2u32;
+priv const ONCE_COMMIT_LOST: u64 = 0u64;
+priv const ONCE_COMMIT_OK: u64 = 1u64;
+priv const ONCE_COMMIT_SWEPT: u64 = 3u64;
+priv const ONCE_COMMIT_TRAP_BIT: u64 = 0x100u64;
+
+/// Maps `bytes` of anonymous memory (read-write when `rw`, else an unaccessible reservation) and
+/// records `(addr, bytes)` at `out_a + off` in one `@cold` frame using direct intrinsics and
+/// extern OS calls only (registered in `compiler.unit_name_is_step_uncounted` so no step-budget
+/// trap can fire between `mmap` / `VirtualAlloc` returning and the cleanup slot storing both words
+/// for [[rt_once_commit_u32]]).
+@cold
+@overflow(wrap)
+pub fn rt_once_map_record(out_a: u64, off: u64, bytes: u64, rw: bool) -> u64 {
+    let addr: u64 = if std.os.target_os() < 2u8 {
+        let prot: i32 = if rw { std.rt.PROT_READ | std.rt.PROT_WRITE } else { std.rt.PROT_NONE };
+        provide { std.rt.RtSys } {
+            std.rt.RtSys.mmap(
+                0u64, bytes, prot, std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_NORESERVE, -1, 0u64,
+            )
+        }
+    } else if std.os.target_os() == 2u8 {
+        let alloc_ty: u32 = if rw { WIN_MEM_RESERVE | WIN_MEM_COMMIT } else { WIN_MEM_RESERVE };
+        let prot: u32 = if rw { WIN_PAGE_READWRITE } else { WIN_PAGE_NOACCESS };
+        match provide { std.rt.WinRtSys } {
+            std.rt.WinRtSys.virtual_alloc(Option.None, bytes, alloc_ty, prot)
+        } {
+            Option.Some(p) => p.addr,
+            Option.None => 0u64,
+        }
+    } else {
+        0u64
+    };
+    rt_store_u64(out_a, off, addr);
+    rt_store_u64(out_a, off + 8u64, bytes);
+    addr
+}
+
+/// Atomically claims the `u32` once-init latch at `addr` (`expect -> busy`), runs `hook` inside a
+/// `JobSys.run` trap firewall, and settles `addr` in one `@cold` frame using direct intrinsics and
+/// extern OS calls only (registered in `compiler.unit_name_is_step_uncounted` so no step-budget
+/// trap can interrupt claim, rollback, partial-mapping reclamation, or wake).
+///
+/// `out_a` slot layout (`u64` words):
+/// - `+0`: `done` (`u32` in low bits, written by `hook` before returning normally).
+/// - `+8`: `prev` (`u32` written on `ONCE_COMMIT_CAS` lost publish); callers in other modes may
+///   use it for non-unmap output.
+/// - `+16 + 16 * i`, `+24 + 16 * i` (`0 <= i < unmap_count`): `(addr, bytes)` mapping pairs to
+///   reclaim in reverse order on trap or `GUARD_STATE_OFF` / `LD_STATE_OFF` (via direct `RtSys.munmap` / `WinRtSys.virtual_free`).
+///
+/// On normal return (`trap == 0`), restores any prior non-zero `TLS_JOB_TRAP_CODE` and publishes
+/// `done` according to `mode`:
+/// - `ONCE_COMMIT_STORE`: release-stores `done` and wakes waiters.
+/// - `ONCE_COMMIT_CAS`: CAS `busy -> done` (preserving concurrent `fork()` sweeps), stores `prev`
+///   at `+8`, wakes waiters, and returns `ONCE_COMMIT_SWEPT` if the CAS lost.
+/// - `ONCE_COMMIT_CAS_OR_MT`: CAS `busy -> done`; if a waiter CAS-OR'd `extra_mask` into `busy`,
+///   release-stores `done | extra_mask` and wakes waiters.
+///
+/// On trap (`trap != 0`, under `RtMode.Library` with `@__blood_in_trap == 0`; when already
+/// unwinding a trap, `JobSys.run` calls `hook` directly): while still owning `busy`, zeroes the
+/// `RtRoot` slots selected by `clear_kind` (if `addr` still equals `busy`), clears and unmaps each
+/// recorded `(addr, bytes)` pair directly, CAS-rolls `addr` back to `rollback` (for
+/// `ONCE_COMMIT_CAS_OR_MT`, trying `busy` then `busy | extra_mask` so a concurrent published value
+/// is never overwritten), then calls `wake_all_u32_raw(addr)` and returns
+/// `ONCE_COMMIT_TRAP_BIT | trap`.
+@cold
+@overflow(wrap)
+pub fn rt_once_commit_u32(
+    addr: u64, expect: u32, busy: u32, rollback: u32, mode: u32, extra_mask: u32,
+    clear_kind: u32, unmap_count: u64, hook: (u64, u64, u64), out_a: u64,
+) -> u64 {
+    if !std.rt.atomic_cas_at<u32>(
+        addr, expect, busy, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+    ).1 {
+        return ONCE_COMMIT_LOST
+    }
+    let tls: u64 = rt_tls_addr<RtTls>();
+    let prev_trap: u64 = rt_load_u64(tls, TLS_JOB_TRAP_CODE);
+    let prev_pb: u64 = rt_load_u64(tls, TLS_PENDING_BOX);
+    let prev_pd: u64 = rt_load_u64(tls, TLS_PENDING_DROP);
+    if prev_trap != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64) };
+    rt_store_u64(tls, TLS_PENDING_BOX, 0u64);
+    rt_store_u64(tls, TLS_PENDING_DROP, 0u64);
+    if hook.0 != 0u64 {
+        let at: u64 = if hook.2 == 0u64 { 0u64 } else { hook.1 };
+        provide { JobSys } { JobSys.run(hook.0, at) };
+    };
+    let _ = std.u64.black_box(hook.1);
+    let raw_trap: u64 = rt_load_u64(tls, TLS_JOB_TRAP_CODE);
+    if raw_trap != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64) };
+    rt_store_u64(tls, TLS_PENDING_BOX, prev_pb);
+    rt_store_u64(tls, TLS_PENDING_DROP, prev_pd);
+    let trap: u64 = raw_trap & 0x7Fu64;
+    let done_raw: u32 = if trap == 0u64 { rt_load_u64(out_a, 0u64).to_u32() } else { 0u32 };
+    let guard_off: bool = trap == 0u64 && clear_kind == ONCE_CLEAR_GUARD_ROOT && done_raw == GUARD_STATE_OFF;
+    let ld_off: bool = trap == 0u64 && clear_kind == ONCE_CLEAR_LOCKDEP_GRAPH && done_raw == LD_STATE_OFF;
+    if (trap != 0u64 || guard_off || ld_off) && clear_kind != ONCE_CLEAR_NONE
+        && std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) == busy {
+        let root: u64 = rt_root_addr<RtRoot>();
+        if clear_kind == ONCE_CLEAR_GUARD_ROOT {
+            std.rt.atomic_store_at<u64>(root + ROOT_GUARD_CTL, 0u64, std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u64>(root + ROOT_GUARD_BASE, 0u64, std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u64>(root + ROOT_GUARD_PAGES, 0u64, std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u64>(root + ROOT_GUARD_META, 0u64, std.sync.Ordering.Relaxed);
+        } else if clear_kind == ONCE_CLEAR_LOCKDEP_GRAPH {
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_LO, 0u32, std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_HI, 0u32, std.sync.Ordering.Relaxed);
+        };
+    };
+    if trap != 0u64 || guard_off || ld_off {
+        let rem: u64 = unmap_count;
+        while rem > 0u64 {
+            rem = rem - 1u64;
+            let off: u64 = 16u64 + (rem << 4u64);
+            let u_addr: u64 = rt_load_u64(out_a, off);
+            let u_len: u64 = rt_load_u64(out_a, off + 8u64);
+            if u_addr != 0u64 && u_addr != std.rt.MAP_FAILED && u_len != 0u64 {
+                rt_store_u64(out_a, off, 0u64);
+                rt_store_u64(out_a, off + 8u64, 0u64);
+                if std.os.target_os() < 2u8 {
+                    let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(u_addr, u_len) };
+                } else if std.os.target_os() == 2u8 {
+                    let wp: Option<std.rt.WinPtr> = Option.Some(std.rt.WinPtr { addr: u_addr });
+                    let _ = provide { std.rt.WinRtSys } {
+                        std.rt.WinRtSys.virtual_free(wp, 0u64, WIN_MEM_RELEASE)
+                    };
+                };
+            };
+        };
+    };
+    if trap != 0u64 {
+        if mode == ONCE_COMMIT_CAS_OR_MT {
+            if !std.rt.atomic_cas_at<u32>(
+                addr, busy, rollback, std.sync.Ordering.Release, std.sync.Ordering.Relaxed,
+            ).1 {
+                let _ = std.rt.atomic_cas_at<u32>(
+                    addr, busy | extra_mask, rollback, std.sync.Ordering.Release, std.sync.Ordering.Relaxed,
+                );
+            };
+        } else {
+            let _ = std.rt.atomic_cas_at<u32>(
+                addr, busy, rollback, std.sync.Ordering.Release, std.sync.Ordering.Relaxed,
+            );
+        };
+        std.rt.wake_all_u32_raw(addr);
+        return ONCE_COMMIT_TRAP_BIT | trap
+    }
+    if prev_trap != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, prev_trap) };
+    let done: u32 = done_raw;
+    if mode == ONCE_COMMIT_STORE {
+        std.rt.atomic_store_at<u32>(addr, done, std.sync.Ordering.Release);
+        std.rt.wake_all_u32_raw(addr);
+        ONCE_COMMIT_OK
+    } else if mode == ONCE_COMMIT_CAS {
+        let (prev, ok): (u32, bool) = std.rt.atomic_cas_at<u32>(
+            addr, busy, done, std.sync.Ordering.Release, std.sync.Ordering.Acquire,
+        );
+        rt_store_u64(out_a, 8u64, prev.to_u64());
+        std.rt.wake_all_u32_raw(addr);
+        if ok { ONCE_COMMIT_OK } else { ONCE_COMMIT_SWEPT }
+    } else {
+        let (_, ok): (u32, bool) = std.rt.atomic_cas_at<u32>(
+            addr, busy, done, std.sync.Ordering.Release, std.sync.Ordering.Relaxed,
+        );
+        if !ok {
+            std.rt.atomic_store_at<u32>(addr, done | extra_mask, std.sync.Ordering.Release);
+            std.rt.wake_all_u32_raw(addr);
+        };
+        ONCE_COMMIT_OK
+    }
+}
+
+/// The trap codes `rt_trap` takes: `blood_ir.TrapKind.discriminant_i32`.
+pub const std.rt.TRAP_INTEGER_OVERFLOW: u8 = 1;
+pub const std.rt.TRAP_DIVISION_BY_ZERO: u8 = 2;
+pub const std.rt.TRAP_SHIFT_OUT_OF_BOUNDS: u8 = 3;
+pub const std.rt.TRAP_BOUNDS_CHECK: u8 = 4;
+pub const std.rt.TRAP_REQUIRES_VIOLATION: u8 = 5;
+pub const std.rt.TRAP_ENSURES_VIOLATION: u8 = 6;
+pub const std.rt.TRAP_ARENA_OUT_OF_MEMORY: u8 = 7;
+pub const std.rt.TRAP_STEP_BUDGET_EXCEEDED: u8 = 8;
+pub const std.rt.TRAP_ASSERTION_FAILED: u8 = 9;
+pub const std.rt.TRAP_UTF8_BOUNDARY: u8 = 10;
+pub const std.rt.TRAP_HEAP_BUDGET_EXCEEDED: u8 = 11;
+pub const std.rt.TRAP_CALLBACK_OFF_THREAD: u8 = 12;
+pub const std.rt.TRAP_HOST_MEMORY_LIMIT: u8 = 13;
+pub const std.rt.TRAP_HOST_DEPTH_LIMIT: u8 = 14;
+pub const std.rt.TRAP_BUFFER_COPY_BUDGET_EXCEEDED: u8 = 15;
+pub const std.rt.TRAP_HOST_STEP_LIMIT: u8 = 16;
+pub const std.rt.TRAP_EMPTY_READ: u8 = 17;
+pub const std.rt.TRAP_USE_AFTER_FREE: u8 = 18;
+pub const std.rt.TRAP_DOUBLE_FREE: u8 = 19;
+pub const std.rt.TRAP_CHANGE_UNDER_VIEW: u8 = 20;
+pub const std.rt.TRAP_DEADLOCK: u8 = 21;
+/// Bit 7 on a `TRAP_*` code marks the trap fatal/non-recoverable: `@__blood_rt_trap`
+/// skips `@__blood_export_jmp` recovery and terminates immediately (`_exit(101)` on POSIX,
+/// Windows UCRT, and WASI; `@llvm.trap()` / `unreachable` on freestanding WASM), used for
+/// corrupt runtime invariants (e.g. `scope_chain_abort`) and fatal `@c_fn` traps.
+pub const std.rt.TRAP_FLAG_FATAL: u8 = 0x80u8;
+
+@overflow(trap)
+priv fn rt_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
+
+/// The little-endian `u64` at `base + off`, at byte alignment (`align 1` in LLVM IR, so byte scans
+/// and trailing buffer guards may read any offset).
+@overflow(trap)
+priv fn rt_load_u64(base: u64, off: u64) -> u64 = @intrinsic("rt_load_u64");
+
+@overflow(trap)
+priv fn rt_store_u8(base: u64, off: u64, val: u8) = @intrinsic("rt_store_u8");
+
+/// Writes the little-endian `u64` `val` at `base + off`, at byte alignment (`align 1` in LLVM IR).
+@overflow(trap)
+priv fn rt_store_u64(base: u64, off: u64, val: u64) = @intrinsic("rt_store_u64");
+
+/// Copies `n` bytes from `src + soff` to `dst + doff`; the ranges must not overlap.
+@overflow(trap)
+priv fn rt_memcpy(dst: u64, doff: u64, src: u64, soff: u64, n: u64) = @intrinsic("rt_memcpy");
+
+/// Copies `n` bytes from `src + soff` to `dst + doff`; the ranges may overlap.
+@overflow(trap)
+priv fn rt_memmove(dst: u64, doff: u64, src: u64, soff: u64, n: u64) = @intrinsic("rt_memmove");
+
+/// Compares the first `n` bytes of `lhs` and `rhs`: negative, zero or positive as the first
+/// difference is, like C's `memcmp`.
+@overflow(trap)
+priv fn rt_memcmp(lhs: u64, rhs: u64, n: u64) -> i32 = @intrinsic("rt_memcmp");
+
+/// A fresh host heap block of `bytes` bytes, 16-byte aligned, or zero when the host refuses.
+/// The runtime's own allocations go through `std.rt.rt_alloc`, which routes them to the guarded
+/// vault under `BLOOD_RT_GUARD=1`; this is the raw `malloc` beneath it.
+@overflow(trap)
+priv fn rt_alloc_host(bytes: u64) -> u64 = @intrinsic("rt_alloc");
+
+/// Frees a block `rt_alloc_host` returned.
+@overflow(trap)
+priv fn rt_free_host(addr: u64) = @intrinsic("rt_free");
+
+/// The `u64` at `base + off`, loaded with acquire ordering.
+@overflow(trap)
+priv fn rt_atomic_load_u64(base: u64, off: u64) -> u64 = @intrinsic("rt_atomic_load_u64");
+
+/// Stores `val` at `base + off` with release ordering.
+@overflow(trap)
+priv fn rt_atomic_store_u64(base: u64, off: u64, val: u64) = @intrinsic("rt_atomic_store_u64");
+
+/// Adds `delta` to the `i64` at `base + off` with acquire-release ordering and returns the value
+/// before the addition, like an atomic fetch-and-add.
+@overflow(trap)
+priv fn rt_atomic_add_i64(base: u64, off: u64, delta: i64) -> i64 = @intrinsic("rt_atomic_add_i64");
+
+/// Reads runtime cell `slot` (a `STATE_*` id) as a `u64`.
+@overflow(trap)
+priv fn rt_state_get(slot: u8) -> u64 = @intrinsic("rt_state_get");
+
+/// Writes `val` into runtime cell `slot` (a `STATE_*` id).
+@overflow(trap)
+priv fn rt_state_set(slot: u8, val: u64) = @intrinsic("rt_state_set");
+
+/// Cached host OS page size from [[ROOT_PAGE_BYTES]] (`0` until [[rt_page_bytes]] populates it),
+/// without querying the OS or adding foreign-service reach.
+@inline
+@overflow(wrap)
+priv fn rt_cached_page_bytes() -> u64 { rt_atomic_load_u64(root_at(ROOT_PAGE_BYTES), 0) }
+
+/// The thread's cached host-CPU word: `0` until [[std.os.host_cpu]] has asked the kernel.
+@overflow(trap)
+pub fn std.rt.host_cpu_word() -> u64 { tls_get(TLS_HOST_CPU) }
+
+/// Keeps `word` ([[std.os.CpuArch]] plus one) as this thread's host-CPU answer.
+@overflow(trap)
+pub fn std.rt.set_host_cpu_word(word: u64) { tls_set(TLS_HOST_CPU, word) }
+
+/// Raises trap `kind` (a `TRAP_*` code) at `site`.
+@overflow(trap)
+priv fn rt_trap(kind: u8, site: u64) = @intrinsic("rt_trap");
+
+@overflow(trap)
+priv fn rt_str_parts(s: str) -> (u64, u64, u64) = @intrinsic("rt_str_parts");
+
+/// A `str` from `data`, `len` and `cap`; an empty one points at the static newline with `cap == 0`.
+@overflow(trap)
+priv fn rt_str_from_parts(data: u64, len: u64, cap: u64) -> str = @intrinsic("rt_str_from_parts");
+
+/// Raw data pointer of byte slice `bytes`.
+@overflow(trap)
+priv fn rt_slice_ptr(bytes: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+
+/// Whether `a` and `b` hold the same bytes: length check first, `true` when empty, then host
+/// `memcmp`. The BIR VM and compile-time evaluation hold no raw pointers, so they answer this
+/// call by symbol from their own byte cells (`cstr_host` in `compiler/eval/vm_fibers/cstr.blood`)
+/// and never enter this body. It reads no run counter, so tests reaching it stay `TestTier.Pure`.
+pub fn std.rt.slice_eq_u8(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len();
+    if n != b.len() {
+        return false
+    };
+    if n == 0u64 {
+        return true
+    };
+    rt_memcmp(rt_slice_ptr(a), rt_slice_ptr(b), n) == 0i32
+}

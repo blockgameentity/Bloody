@@ -1,0 +1,481 @@
+/// Shell completions for a `Spec`: one self-contained script per shell, generated from the same
+/// command tree, flags, aliases and value hints the parser and the help page read.
+///
+/// The scripts need no completion framework: bash gets one function registered with `complete`,
+/// zsh a `#compdef` file built on `_arguments`, and fish a list of `complete` entries. Option
+/// values complete from the argument's own `complete:` text or its value type's `choices()`
+/// (`Words`, `Files`, `Dirs`), and anything unhinted
+/// falls back to the shell's own file completion.
+namespace cli
+
+/// A shell whose completion script [[cli.complete]] can emit.
+@derive(std.Eq, std.Show, Copy)
+pub enum Shell {
+    /// A bash function registered with `complete -F`.
+    Bash,
+    /// A zsh `_arguments` file with `#compdef`.
+    Zsh,
+    /// A fish list of `complete` entries.
+    Fish,
+}
+
+/// The shell `--completions` names: `bash`, `zsh` or `fish`, or `.None` for anything else.
+priv fn parse_shell(text: str) -> Option<cli.Shell> {
+    if text == "bash" { .Some(cli.Shell.Bash) }
+    else if text == "zsh" { .Some(cli.Shell.Zsh) }
+    else if text == "fish" { .Some(cli.Shell.Fish) }
+    else { .None }
+}
+
+/// What a shell should offer as an option's value besides its own file completion.
+@derive(std.Eq, std.Show, Copy)
+priv enum CompleteKind {
+    /// No hint: the shell completes files (bash's `-o default`, zsh's `_files`, fish's `-F`).
+    Auto,
+    /// Accepted values, listed in [[cli.ArgHint.words]].
+    Words,
+    /// Existing files.
+    Files,
+    /// Existing directories.
+    Dirs,
+    /// Nothing (a value the shell cannot guess, such as a free-form name).
+    None,
+}
+
+/// One argument's value completion, resolved from the argument itself: its `complete:` text when
+/// it has one, else the `choices()` its value type declares, else the shell's own file completion.
+priv struct ArgHint {
+    /// Which completion to offer.
+    priv kind: CompleteKind = CompleteKind.Auto,
+    /// The accepted values when `kind` is `Words`.
+    priv words: Vec<str> = [],
+}
+
+priv const CMPL_CTRL: std.bytes.ByteSet = std.bytes.ByteSet.ascii_ctrl_or([127u8])
+priv const CMPL_ZDESC: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\\:[]")
+priv const CMPL_ZWORD: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\\ \t'\"`()[]:;&|<>*?#!~{}=").union(std.bytes.ByteSet.of([36u8]))
+priv const CMPL_FISH: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\\'\n")
+priv const CMPL_FISH_EVAL: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\\'\"(); &|\n\r\t<>`*?[]{}~#").union(std.bytes.ByteSet.of([36u8]))
+
+@derive(Copy)
+priv enum CmplEsc { Drop, Backslash, Fish, FishEval }
+
+priv fn cmpl_escape(text: str, set: std.bytes.ByteSet, slack: u64, mode: CmplEsc) -> str {
+    let .Some(first) = set.find_first(text, 0u64) else { return text.clone() }
+    let out: str = std.text.with_capacity(text.len + slack)
+    let run: u64 = 0u64
+    let hit: u64 = first
+    loop {
+        if hit > run { out.push(text[run..hit]) }
+        let c: u8 = text.byte(hit)
+        if c < 128u8 {
+            match mode {
+                .Drop => (),
+                .Backslash => { out.push_byte('\\'); out.push_byte(c) },
+                .Fish => {
+                    if c == '\\' { out.push("\\\\") }
+                    else if c == '\'' { out.push("\\'") }
+                    else { out.push("\\n") }
+                },
+                .FishEval => {
+                    if c == '\\' { out.push("\\\\\\\\") }
+                    else if c == '\'' { out.push("\\\\\\'") }
+                    else if c == '\n' { out.push("\\\\\\n") }
+                    else { out.push("\\\\"); out.push_byte(c) }
+                },
+            }
+        }
+        run = hit + 1u64
+        match set.find_first(text, run) {
+            .Some(next) => { hit = next },
+            .None => break,
+        }
+    }
+    if run < text.len { out.push(text[run..text.len]) }
+    out
+}
+
+/// `name` as a shell function identifier: `_<name>_complete`, every other byte folded to `_`.
+priv fn cmpl_ident(name: str) -> str {
+    let bs: [u8] = name
+    let n: u64 = bs.len
+    let clean: bool = for i in 0..n {
+        let c: u8 = bs[i]
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+            break false
+        }
+    } else { true }
+    let out: str = std.text.with_capacity(n + 10)
+    out.push("_")
+    if clean {
+        out.push(name)
+    } else {
+        for i in 0..n {
+            let c: u8 = bs[i]
+            if c < 128u8 && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+                out.push_byte(c)
+            } else {
+                out.push("_")
+            }
+        }
+    }
+    out.push("_complete")
+    out
+}
+
+/// `text` inside single quotes for bash or zsh: `'` closes, escapes and reopens the quote.
+priv fn cmpl_squote(text: str) -> str {
+    let bs: [u8] = text
+    if std.bytes.find_byte(bs, 0u64, bs.len, 39u8) == bs.len {
+        return "'${text}'"
+    }
+    "'${std.text.replace(text, "'", "'\\''")}'"
+}
+
+/// `text` for a `#` comment header: control bytes (a newline above all) are dropped, so a
+/// program name that carries one can never end the comment and let the rest of it run as a shell
+/// command. Only ASCII bytes are dropped, so slicing at those indices keeps UTF-8 scalars intact.
+priv fn cmpl_comment(text: str) -> str {
+    cmpl_escape(text, CMPL_CTRL, 0u64, .Drop)
+}
+
+/// A zsh `_arguments` description body or name, or a `_describe` entry's name: `]` ends a
+/// description, `:` separates an entry's name from its description, and `\` escapes, so each is
+/// backslash-escaped (a quote is the shell's problem, and [[cli.cmpl_squote]] handles it). Only
+/// ASCII bytes are escaped, so UTF-8 runs are copied whole.
+priv fn cmpl_zdesc(text: str) -> str {
+    cmpl_escape(text, CMPL_ZDESC, 4u64, .Backslash)
+}
+
+/// One word of a zsh `:(a b c)` action list, backslash-escaped: `_arguments` splits the list on
+/// whitespace and reads `:`, `]` and `(` as its own syntax, so a space, a quote, a `$`, a
+/// backtick or a shell metacharacter must never reach it unquoted. Only ASCII bytes are escaped,
+/// so UTF-8 runs are copied whole.
+priv fn cmpl_zword(text: str) -> str {
+    cmpl_escape(text, CMPL_ZWORD, 4u64, .Backslash)
+}
+
+/// `text` inside fish single quotes: `\` and `'` are escaped and a newline becomes `\n`; only
+/// ASCII bytes are escaped, so UTF-8 runs are copied whole.
+priv fn cmpl_fish(text: str) -> str {
+    cmpl_escape(text, CMPL_FISH, 4u64, .Fish)
+}
+
+/// `text` as the body of a fish `-a` word or `-n` condition: fish parses those strings again
+/// when the user asks for completions, so a `(` would start a subshell, a `$` would expand a
+/// variable, a `;`, `&`, `|` or a newline would end the word and start a new command, and a
+/// space or tab would split it in two. Emits the inner backslash-escape combined with
+/// [[cli.cmpl_fish]] single-quote escaping in one pass; UTF-8 runs are copied whole.
+priv fn cmpl_fish_eval(text: str) -> str {
+    cmpl_escape(text, CMPL_FISH_EVAL, 8u64, .FishEval)
+}
+
+/// The fish `-n` condition that requires subcommand `name`: the name is escaped by
+/// [[cli.cmpl_fish_eval]] so a TAB-time evaluation cannot run `(id)`, expand `$HOME` or split
+/// `a;id` into a second command.
+priv fn cmpl_fish_cond(name: str) -> str {
+    "__fish_seen_subcommand_from ${cmpl_fish_eval(name)}"
+}
+
+/// `v` with `x` appended unless already present, preserving insertion order. Spills membership
+/// checks into `seen` once `v` exceeds 16 entries.
+priv fn cmpl_push_seen(mut v: Vec<str>, mut seen: Set<str>, x: str) {
+    if !seen.is_empty() {
+        if !seen.contains(x) {
+            let _ = seen.insert(x.clone())
+            v.push(x.clone())
+        }
+        return
+    }
+    if v.contains(x) { return }
+    if v.len() >= 16 {
+        seen.reserve(v.len() + 1)
+        for held in v {
+            let _ = seen.insert(held.clone())
+        }
+        let _ = seen.insert(x.clone())
+    }
+    v.push(x.clone())
+}
+
+/// `v` with `x` appended unless it already holds one (small per-option alias lists).
+priv fn cmpl_push(mut v: Vec<str>, x: str) {
+    if !v.contains(x) {
+        v.push(x.clone())
+    }
+}
+
+/// One value-taking option active at a command, carrying its unshadowed standalone spellings and
+/// its inline `--name` spellings (resolved separately via [[lookup_long]]).
+priv struct ActiveOption {
+    priv arg: u64,
+    priv spellings: Vec<str>,
+    priv inline: Vec<str>,
+}
+
+/// Command-line token spelled by `alias` (verbatim for exact-token aliases, else `--<alias>`).
+priv fn cmpl_alias_token(alias: str) -> str {
+    if cli.internal.is_exact_alias(alias) { alias.clone() } else { "--$alias" }
+}
+
+/// Generated `no-<name>` names (without leading `--`) that `scan.blood` resolves as negations
+/// of `s.args[ai]` on `path`: its long name and each bare alias, skipping empty names, `no-`
+/// names, exact-token aliases, and spellings owned by another argument on `path`.
+priv fn cmpl_negated_names(s: cli.Spec, path: Vec<u64>, ai: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Flag { long, negatable: true, aliases, .. } = s.args[ai].form else { return out }
+    if long.len() > 0 && !long.starts_with("no-")
+        && arg_owns_negate(s, path, ai, "--no-$long") {
+        cmpl_push(mut out, "no-$long")
+    }
+    for alias in aliases {
+        if alias.len() > 0 && !cli.internal.is_exact_alias(alias) && !alias.starts_with("no-")
+            && arg_owns_negate(s, path, ai, "--no-$alias") {
+            cmpl_push(mut out, "no-$alias")
+        }
+    }
+    out
+}
+
+/// Owned explicit `opts.negate` tokens (with leading dashes) that `scan.blood` resolves to
+/// `s.args[ai]` on `path`, de-duplicated in declaration order.
+priv fn cmpl_explicit_negates(s: cli.Spec, path: Vec<u64>, ai: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for neg in s.args[ai].opts.negate {
+        if neg.len() > 0 && arg_owns_negate(s, path, ai, neg) {
+            cmpl_push(mut out, neg)
+        }
+    }
+    out
+}
+
+/// All owned negation tokens (with leading dashes) for `s.args[ai]` on `path`: generated `--no-`
+/// forms from [[cmpl_negated_names]] followed by [[cmpl_explicit_negates]], de-duplicated in order.
+priv fn cmpl_negated_tokens(s: cli.Spec, path: Vec<u64>, ai: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for neg in cmpl_negated_names(s, path, ai) {
+        cmpl_push(mut out, "--$neg")
+    }
+    for neg in cmpl_explicit_negates(s, path, ai) {
+        cmpl_push(mut out, neg)
+    }
+    out
+}
+
+/// Every word a shell may offer at command `cmd` (including its `default_child` chain): its visible
+/// short and long flags, aliases, owned negation forms, and child command names, plus
+/// `-h`/`--help` and, at the root, `-V`/`--version` when the spec has one and no spelling in
+/// `cmd`, an ancestor, or its `default_child` chain claims it.
+priv fn complete_words(s: cli.Spec, cmd: cli.CmdId) -> Vec<str> {
+    let c: u64 = cmd.id.to_u64()
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let path = cmd_path_ids(s, c)
+    let chain: Vec<u64> = cmd_default_chain(s, c)
+    for scope in chain {
+        if default_hidden(s, scope) { break }
+        for idx in 0..s.args.len() {
+            let a = s.args[idx]
+            if a.cmd == scope && !a.hidden {
+                match a.form {
+                    .Positional => (),
+                    .Flag { short, long, aliases, .. }
+                        | .Option { short, long, aliases, .. } => {
+                        if short is .Some(value) && arg_owns_positive(s, path, idx, "-$value") {
+                            cmpl_push_seen(mut out, mut seen, "-$value")
+                        }
+                        if arg_owns_positive(s, path, idx, "--$long") {
+                            cmpl_push_seen(mut out, mut seen, "--$long")
+                        }
+                        for alias in aliases {
+                            let tok = cmpl_alias_token(alias)
+                            if arg_owns_positive(s, path, idx, tok) {
+                                cmpl_push_seen(mut out, mut seen, tok)
+                            }
+                        }
+                        for neg in cmpl_negated_tokens(s, path, idx) {
+                            cmpl_push_seen(mut out, mut seen, neg)
+                        }
+                    },
+                }
+            }
+        }
+    }
+    for i in 1..s.cmds.len() {
+        if s.cmds[i].parent == c && !s.cmds[i].is_default && !s.cmds[i].hidden {
+            cmpl_push_seen(mut out, mut seen, s.cmds[i].name)
+            for alias in s.cmds[i].aliases {
+                cmpl_push_seen(mut out, mut seen, alias)
+            }
+        }
+    }
+    if !declared_above(s, c, "h", OptKind.Short) { cmpl_push_seen(mut out, mut seen, "-h") }
+    if !declared_above(s, c, "help", OptKind.Long) { cmpl_push_seen(mut out, mut seen, "--help") }
+    if s.version.len > 0 && c == 0 {
+        if !declared_above(s, c, "V", OptKind.Short) { cmpl_push_seen(mut out, mut seen, "-V") }
+        if !declared_above(s, c, "version", OptKind.Long) { cmpl_push_seen(mut out, mut seen, "--version") }
+    }
+    out
+}
+
+/// The value completion `a` asks for: its own `complete:` text (`files`, `dirs`, `none`, or
+/// space-separated words), else the spellings its value type declares, else the shell's own file
+/// completion.
+priv fn cmpl_hint(a: cli.Arg) -> ArgHint {
+    let asked = a.complete
+    if asked == "files" { return ArgHint { kind: CompleteKind.Files } }
+    if asked == "dirs" { return ArgHint { kind: CompleteKind.Dirs } }
+    if asked == "none" { return ArgHint { kind: CompleteKind.None } }
+    if asked.len > 0 {
+        let words: Vec<str> = std.text.split_whitespace(asked)
+        if words.len() > 0 { return ArgHint { kind: CompleteKind.Words, words } }
+    }
+    if a.choices.len() > 0 {
+        return ArgHint { kind: CompleteKind.Words, words: a.choices.clone() }
+    }
+    ArgHint { kind: CompleteKind.Auto }
+}
+/// Every argv spelling an option answers to (`--long`, `-s`, `--alias`), for the value-hint case.
+priv fn cmpl_spellings(a: cli.Arg) -> Vec<str> {
+    let out: Vec<str> = []
+    match a.form {
+        ArgForm.Positional => (),
+        ArgForm.Flag { short, long, aliases, .. } | ArgForm.Option { short, long, aliases, .. } => {
+            out.reserve(aliases.len() + 2)
+            out.push("--$long")
+            if short is .Some(value) { out.push("-$value") }
+            for alias in aliases {
+                out.push(cmpl_alias_token(alias))
+            }
+        },
+    }
+    out
+}
+
+/// Owned positive standalone spellings of `s.args[ai]` on `path`, in `cmpl_spellings` order and
+/// de-duplicated.
+priv fn cmpl_owned_spellings(s: cli.Spec, path: Vec<u64>, ai: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for sp in cmpl_spellings(s.args[ai]) {
+        if arg_owns_positive(s, path, ai, sp) {
+            cmpl_push(mut out, sp)
+        }
+    }
+    out
+}
+
+/// Owned inline `--<name>` spellings (long name and bare aliases, excluding exact-token aliases)
+/// that [[lookup_long]] resolves directly to `s.args[ai]` on `path`, de-duplicated.
+priv fn cmpl_inline_spellings(s: cli.Spec, path: Vec<u64>, ai: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Option { long, aliases, .. } = s.args[ai].form else { return out }
+    if arg_owns_inline(s, path, ai, long) {
+        cmpl_push(mut out, "--$long")
+    }
+    for alias in aliases {
+        if !cli.internal.is_exact_alias(alias) && arg_owns_inline(s, path, ai, alias) {
+            cmpl_push(mut out, "--$alias")
+        }
+    }
+    out
+}
+
+/// The non-default commands' canonical relative paths (`add`, `serve`, `serve deploy`), in
+/// declaration order (including hidden commands so typing one still shifts completion scope).
+priv fn cmpl_paths(s: cli.Spec) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..s.cmds.len() {
+        if !s.cmds[i].is_default {
+            out.push(cmd_path(s, i))
+        }
+    }
+    out
+}
+
+/// Every `(alias_path, canonical_path)` pair for non-default commands that declare aliases: typing
+/// an alias at any depth maps `$path` onto the canonical relative path so all deeper subcommands
+/// and per-command option hints resolve without duplicating paths.
+priv fn cmpl_alias_paths(s: cli.Spec, prog: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 1..s.cmds.len() {
+        if s.cmds[i].is_default || s.cmds[i].aliases.len() == 0 { continue }
+        let canon: str = cmpl_relative(prog, cmd_path(s, i))
+        let parent_rel: str = if s.cmds[i].parent == 0 {
+            ""
+        } else {
+            cmpl_relative(prog, cmd_path(s, s.cmds[i].parent))
+        }
+        for alias in s.cmds[i].aliases {
+            let ap: str = if parent_rel.len > 0 { "$parent_rel $alias" } else { alias.clone() }
+            out.push((ap, canon.clone()))
+        }
+    }
+    out
+}
+
+/// Value-taking options active at command `cmd`, in lookup order (ancestors innermost first, then
+/// `cmd`'s `default_child` chain), each retaining only its owned standalone spellings (via
+/// [[arg_owns_positive]]) and owned inline `--name` spellings (via [[arg_owns_inline]]).
+priv fn cmpl_cmd_options(s: cli.Spec, cmd: u64) -> Vec<ActiveOption> {
+    let out: Vec<ActiveOption> = []
+    let path = cmd_path_ids(s, cmd)
+    for scope in cmd_option_scopes(s, cmd) {
+        for idx in 0..s.args.len() {
+            let a = s.args[idx]
+            if a.cmd == scope && a.form is .Option {
+                let spellings = cmpl_owned_spellings(s, path, idx)
+                let inline = cmpl_inline_spellings(s, path, idx)
+                if !spellings.is_empty() || !inline.is_empty() {
+                    out.push(ActiveOption { arg: idx, spellings, inline })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Indices into `s.args` of positional arguments on `cmd` and its `default_child` chain.
+priv fn cmpl_cmd_positionals(s: cli.Spec, cmd: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let chain: Vec<u64> = cmd_default_chain(s, cmd)
+    for scope in chain {
+        for idx in 0..s.args.len() {
+            if s.args[idx].cmd == scope && (s.args[idx].form is ArgForm.Positional) {
+                out.push(idx)
+            }
+        }
+    }
+    out
+}
+
+/// How many following argv words `a` consumes when written as a separate option token (`0` for
+/// flags or optional-value switches with `default_missing`, otherwise `a`'s declared `arity`).
+priv fn cmpl_option_arity(a: cli.Arg) -> u64 {
+    match a.form {
+        ArgForm.Option { .. } => {
+            if a.opts.default_missing.len > 0 { 0u64 } else { cli.internal.arg_arity(a) }
+        },
+        ArgForm.Flag { .. } | ArgForm.Positional => 0u64,
+    }
+}
+
+/// `path` without the program name it starts with (`app serve deploy` -> `serve deploy`), the form
+/// bash's `case "${path:+$path }$w"` arm matches.
+priv fn cmpl_relative(prog: str, path: str) -> str {
+    if path.len > prog.len && path.starts_with(prog) && path.byte(prog.len) == ' ' {
+        path[prog.len + 1..path.len].clone()
+    } else {
+        path.clone()
+    }
+}
+
+/// The completion script for `s` in `shell`: every option's value completes from the argument's
+/// own `complete:` text or its value type's `choices()`, and anything unhinted falls back to the
+/// shell's file completion.
+pub fn complete(s: cli.Spec, shell: cli.Shell) -> str {
+    match shell {
+        cli.Shell.Bash => bash_script(s),
+        cli.Shell.Zsh => zsh_script(s),
+        cli.Shell.Fish => fish_script(s),
+    }
+}

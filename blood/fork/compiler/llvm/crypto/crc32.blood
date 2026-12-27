@@ -1,0 +1,454 @@
+/// LLVM lowering for `BirOp.Crc32Ieee` (`@intrinsic("crc32_ieee_update")`):
+/// buffer-level IEEE 802.3 CRC-32 (polynomial `0xEDB88320`, reflected).
+///
+/// Uses multi-way 128-bit carry-less folding + Barrett reduction (Gopal et al. 2009):
+/// 16-way (256 B/iter) on AArch64 and 8-way (128 B/iter) on x86-64, parallel
+/// tree-halving, a 4-way path for 64..255 B (64..127 B on x86-64), a 1-way
+/// 16-byte fold loop for 16..63 B, and an overlapping final 16-byte fold for
+/// 1..15 B tails (via `pshufb` on x86-64 SSSE3+, `tbl1` on AArch64 NEON, or
+/// portable `i128` shifts on generic x86-64). Uses `@llvm.x86.pclmulqdq` on
+/// x86-64 (gated once per call behind the cached `@__blood_has_pclmul` CPUID
+/// probe in `probes.blood`) and `@llvm.aarch64.neon.pmull64` on AArch64
+/// (direct on `SimdIsa.NeonCrypto`, or gated once via Linux `getauxval(AT_HWCAP)`
+/// `HWCAP_PMULL` / Windows `IsProcessorFeaturePresent(30)`). Reuses attribute
+/// group `#3` (`+pclmul` on x86-64, `+aes` on AArch64) so no extra attribute
+/// group is introduced, and falls back to a compact table-less software loop on
+/// `< 16 B`, Wasm32, CPUs without carry-less multiply, and every target (including x86-64) whose
+/// target attributes disable carry-less multiply, crypto, or SSE/NEON (`-ssse3`/`-sse3` alone
+/// drops only the `pshufb` tail to `Shift128`).
+namespace compiler;
+
+/// Emits `BirOp.Crc32Ieee`: extracts `{ ptr, i64 }` from `data` and invokes the
+/// target-selected CRC-32 helper, storing the updated `u32` in `dst`.
+pub fn emit_crc32_ieee(mut out: str, mut fe: FnEmitter, c: FnCtx, dst: u32, crc: u32, data: u32) {
+    let n = fresh_tmp(mut fe)
+    let dr = reg_ssa(fe, data)
+    let cr = reg_ssa(fe, crc)
+    let rr = reg_ssa(fe, dst)
+    let callee: str = push_crc32_ieee_helpers(c.target, c.simd_isa, c.target_attrs, mut fe.traps)
+    emit_ir1(mut out, fe, "  %crc_p_~n = extractvalue { ptr, i64 } ~0, 0\n  %crc_l_~n = extractvalue { ptr, i64 } ~0, 1\n", n, dr)
+    if fe.monotonic_contracts && !(fe.steps is StepCount.Off) {
+        emit_ir0(mut out, fe, "  call fastcc void @__blood_step_n(i64 %crc_l_~n)\n", n)
+    }
+    emit_ir3(mut out, fe, "  ~0 = call fastcc i32 ~1(i32 ~2, ptr %crc_p_~n, i64 %crc_l_~n)\n", n, rr, callee, cr)
+}
+
+/// Raw un-inverted bit-by-bit IEEE 802.3 CRC-32 helper shared by `< 16 B` inputs
+/// and fallback targets.
+priv fn crc32_sw_raw_ir(ptr: PtrWidth) -> str {
+    let gep_part: str = match ptr {
+        .B32 => "  %i32 = trunc i64 %i to i32\n  %bp = getelementptr i8, ptr %p, i32 %i32\n"
+        .B64 => "  %bp = getelementptr inbounds i8, ptr %p, i64 %i\n"
+    }
+    let out: str = ""
+    out.push("define internal fastcc i32 @__blood_crc32_ieee_sw_raw(i32 %c_in, ptr %p, i64 %len) nofree nosync memory(argmem: read) #0 {\n")
+    out.push("entry:\n  %z = icmp eq i64 %len, 0\n  br i1 %z, label %done, label %loop\n")
+    out.push("loop:\n  %i = phi i64 [ 0, %entry ], [ %i1, %next ]\n  %c = phi i32 [ %c_in, %entry ], [ %c8, %next ]\n")
+    out.push(gep_part)
+    out.push("  %b = load i8, ptr %bp, align 1\n  %bz = zext i8 %b to i32\n  %c0 = xor i32 %c, %bz\n  br label %bloop\n")
+    out.push("bloop:\n  %bi = phi i32 [ 0, %loop ], [ %bi1, %bloop ]\n  %cb = phi i32 [ %c0, %loop ], [ %cn, %bloop ]\n")
+    out.push("  %lsb = and i32 %cb, 1\n  %mask = sub i32 0, %lsb\n  %poly = and i32 %mask, -306674912\n  %sh = lshr i32 %cb, 1\n  %cn = xor i32 %sh, %poly\n")
+    out.push("  %bi1 = add i32 %bi, 1\n  %bmore = icmp ult i32 %bi1, 8\n  br i1 %bmore, label %bloop, label %next\n")
+    out.push("next:\n  %c8 = phi i32 [ %cn, %bloop ]\n  %i1 = add i64 %i, 1\n  %more = icmp ult i64 %i1, %len\n  br i1 %more, label %loop, label %done\n")
+    out.push("done:\n  %res = phi i32 [ %c_in, %entry ], [ %c8, %next ]\n  ret i32 %res\n}\n")
+    out
+}
+
+priv fn crc32_sw_ir() -> str {
+    "define internal fastcc i32 @__blood_crc32_ieee_sw(i32 %crc, ptr %p, i64 %len) nofree nosync memory(argmem: read) #0 {\nentry:\n  %init = xor i32 %crc, -1\n  %r = call fastcc i32 @__blood_crc32_ieee_sw_raw(i32 %init, ptr %p, i64 %len)\n  %out = xor i32 %r, -1\n  ret i32 %out\n}\n"
+}
+
+/// Wide-tier stream count for the carry-less folding loop (each stream is 128 bits):
+/// - `Wide8`: 8 streams (128 B/iter), fits in 16 XMM registers on x86-64 with zero spills.
+/// - `Wide16`: 16 streams (256 B/iter), fits in 32 NEON registers on AArch64 with zero spills.
+@derive(Copy)
+priv enum CrcFoldWidth { Wide8, Wide16 }
+
+/// Byte-shift lowering for the overlapping final 16-byte fold on 1..15 B tails.
+@derive(Copy)
+priv enum CrcTailMode { Shift128, X86Pshufb, ArmTbl }
+
+/// 48-byte zero-padding shuffle window: 16x `-128`, `0..15`, 16x `-128`.
+/// For `rem` in `1..15`, loading at `+rem` shifts low `rem` bytes up with zero fill,
+/// and loading at `+16 + rem` shifts high `16 - rem` bytes down with zero fill; both
+/// `pshufb` (bit 7 set) and AArch64 `tbl1` (index >= 16) interpret `-128` as zero.
+priv fn crc32_shuf_global() -> str {
+    let out: str = "@__blood_crc32_shuf = internal unnamed_addr constant [48 x i8] ["
+    for i in 0u64..48u64 {
+        if i > 0u64 { out.push(", ") }
+        if i >= 16u64 && i < 32u64 {
+            out.push("i8 ${i - 16u64}")
+        } else {
+            out.push("i8 -128")
+        }
+    }
+    out.push("], align 16\n")
+    out
+}
+
+/// Tail-folding strategy for `Crc32Ieee`; callers return early on [[clmul_hw_disabled]] first.
+priv fn crc32_tail_mode(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> CrcTailMode {
+    if target_is_apple_arm64(target) {
+        return if isa is SimdIsa.NeonCrypto { CrcTailMode.ArmTbl } else { CrcTailMode.Shift128 }
+    }
+    if is_x86_64_target(target) {
+        if !target_crypto_state(target, attrs).ssse3 { return .Shift128 }
+        return match isa {
+            SimdIsa.X86Ssse3 | SimdIsa.X86Avx2 | SimdIsa.X86Avx512Bw => CrcTailMode.X86Pshufb
+            _ => CrcTailMode.Shift128
+        }
+    }
+    match target {
+        LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows => match isa {
+            SimdIsa.Neon | SimdIsa.NeonCrypto => CrcTailMode.ArmTbl
+            _ => CrcTailMode.Shift128
+        }
+        _ => CrcTailMode.Shift128
+    }
+}
+
+/// Emits `tail_chk` and `tail_fold` for `%rem16` in `0..15` (requires `%len >= 16`).
+/// When `%rem16 != 0`, loads the overlapping final 16 bytes at `buf + len - 16`,
+/// prepends `16 - rem16` zero bytes in front of `%acc || tail` (leaving raw CRC-32
+/// invariant), and folds the upper 16 bytes into the lower 16 bytes using `K128`.
+priv fn crc32_push_tail_fold(mut out: str, clmul_sym: str, tail: CrcTailMode) {
+    out.push("tail_chk:\n  %tf_has = icmp ne i64 %rem16, 0\n  br i1 %tf_has, label %tail_fold, label %reduce\n")
+    out.push("tail_fold:\n  %tf_olast = sub i64 %len, 16\n  %tf_plast = getelementptr inbounds i8, ptr %buf, i64 %tf_olast\n")
+    match tail {
+        CrcTailMode.X86Pshufb | CrcTailMode.ArmTbl => {
+            let intr: str = match tail {
+                CrcTailMode.X86Pshufb => "@llvm.x86.ssse3.pshuf.b.128"
+                _ => "@llvm.aarch64.neon.tbl1.v16i8"
+            }
+            out.push("  %tf_last = load <16 x i8>, ptr %tf_plast, align 1\n")
+            out.push("  %tf_sp_lo = getelementptr inbounds i8, ptr @__blood_crc32_shuf, i64 %rem16\n")
+            out.push("  %tf_slo = load <16 x i8>, ptr %tf_sp_lo, align 1\n")
+            out.push("  %tf_sp_hi = getelementptr inbounds i8, ptr %tf_sp_lo, i64 16\n")
+            out.push("  %tf_shi = load <16 x i8>, ptr %tf_sp_hi, align 1\n")
+            out.push("  %tf_ab = bitcast <2 x i64> %acc to <16 x i8>\n")
+            out.push("  %tf_hb = call <16 x i8> ${intr}(<16 x i8> %tf_ab, <16 x i8> %tf_slo)\n")
+            out.push("  %tf_ahib = call <16 x i8> ${intr}(<16 x i8> %tf_ab, <16 x i8> %tf_shi)\n")
+            out.push("  %tf_m = icmp slt <16 x i8> %tf_slo, zeroinitializer\n")
+            out.push("  %tf_lb = select <16 x i1> %tf_m, <16 x i8> %tf_ahib, <16 x i8> %tf_last\n")
+            out.push("  %tf_hv = bitcast <16 x i8> %tf_hb to <2 x i64>\n")
+            out.push("  %tf_lv = bitcast <16 x i8> %tf_lb to <2 x i64>\n")
+        }
+        CrcTailMode.Shift128 => {
+            out.push("  %tf_last = load <2 x i64>, ptr %tf_plast, align 1\n")
+            out.push("  %tf_rb64 = shl i64 %rem16, 3\n  %tf_sb64 = sub i64 128, %tf_rb64\n")
+            out.push("  %tf_rb = zext i64 %tf_rb64 to i128\n  %tf_sb = zext i64 %tf_sb64 to i128\n")
+            out.push("  %tf_acc128 = bitcast <2 x i64> %acc to i128\n")
+            out.push("  %tf_h128 = shl i128 %tf_acc128, %tf_sb\n  %tf_ahi128 = lshr i128 %tf_acc128, %tf_rb\n")
+            out.push("  %tf_last128 = bitcast <2 x i64> %tf_last to i128\n")
+            out.push("  %tf_tmask = shl i128 -1, %tf_sb\n  %tf_t128 = and i128 %tf_last128, %tf_tmask\n")
+            out.push("  %tf_l128 = or i128 %tf_ahi128, %tf_t128\n")
+            out.push("  %tf_hv = bitcast i128 %tf_h128 to <2 x i64>\n  %tf_lv = bitcast i128 %tf_l128 to <2 x i64>\n")
+        }
+    }
+    crc32_push_fold(mut out, CrcFoldSpec { clmul_sym, dst: "%tf_acc", x: "%tf_hv", d: "%tf_lv" }, CRC32_K128_LO, CRC32_K128_HI)
+    out.push("  br label %reduce\n")
+}
+
+/// Reflected IEEE 802.3 (`0x1DB710641`) folding constants `(x^(bits+32) mod P, x^(bits-32) mod P)`.
+priv const CRC32_K128_LO: u64 = 0x1751997d0
+priv const CRC32_K128_HI: u64 = 0x0ccaa009e
+priv const CRC32_K256_LO: u64 = 0x0f1da05aa
+priv const CRC32_K256_HI: u64 = 0x15a546366
+priv const CRC32_K512_LO: u64 = 0x154442bd4
+priv const CRC32_K512_HI: u64 = 0x1c6e41596
+priv const CRC32_K1024_LO: u64 = 0x1e88ef372
+priv const CRC32_K1024_HI: u64 = 0x14a7fe880
+priv const CRC32_K2048_LO: u64 = 0x11542778a
+priv const CRC32_K2048_HI: u64 = 0x1322d1430
+
+/// Carry-less multiply symbol and destination, accumulator, and addend SSA names for one CRC-32 fold.
+@derive(Copy)
+priv struct CrcFoldSpec { priv clmul_sym: view str, priv dst: view str, priv x: view str, priv d: view str }
+
+priv fn crc32_push_fold(mut out: str, spec: CrcFoldSpec, k_lo: u64, k_hi: u64) {
+    out.push("  ${spec.dst} = call fastcc <2 x i64> ${spec.clmul_sym}_fold(<2 x i64> ${spec.x}, <2 x i64> ${spec.d}, i64 ${k_lo}, i64 ${k_hi})\n")
+}
+
+priv fn crc32_init_val(tag: str, i: u64) -> str {
+    if i == 0u64 { "%${tag}_x0_0" } else { "%${tag}_ir_${i}" }
+}
+
+priv fn crc32_push_init_loads(mut out: str, tag: str, ways: u64) {
+    for i in 0u64..ways {
+        let off: u64 = i * 16u64
+        out.push("  %${tag}_ip_${i} = getelementptr inbounds i8, ptr %buf, i64 ${off}\n")
+        out.push("  %${tag}_ir_${i} = load <2 x i64>, ptr %${tag}_ip_${i}, align 1\n")
+    }
+    out.push("  %${tag}_x0_0 = xor <2 x i64> %${tag}_ir_0, %iv\n")
+}
+
+priv struct CrcFoldRegs { priv clmul_sym: str, priv base: str, priv ptr_pfx: str, priv load_pfx: str, priv dst_pfx: str, priv src_pfx: str }
+
+priv fn crc32_push_fold_ways(mut out: str, r: CrcFoldRegs, ways: u64, k_lo: u64, k_hi: u64) {
+    for i in 0u64..ways {
+        let off: u64 = i * 16u64
+        out.push("  ${r.ptr_pfx}_${i} = getelementptr inbounds i8, ptr ${r.base}, i64 ${off}\n")
+        out.push("  ${r.load_pfx}_${i} = load <2 x i64>, ptr ${r.ptr_pfx}_${i}, align 1\n")
+        let dst = "${r.dst_pfx}_${i}"
+        let x = "${r.src_pfx}_${i}"
+        let d = "${r.load_pfx}_${i}"
+        crc32_push_fold(mut out, CrcFoldSpec { clmul_sym: r.clmul_sym, dst, x, d }, k_lo, k_hi)
+    }
+}
+
+/// Emits `init` -> `loop` -> `exit_lbl` for a `ways`-stream (`16 * ways` B/iter) folding loop.
+/// Each load is paired directly with its fold so live ranges stay narrow and avoid spills.
+priv fn crc32_push_stride_loop(mut out: str, clmul_sym: str, tag: str, ways: u64, k_lo: u64, k_hi: u64, exit_lbl: str) {
+    let stride: u64 = ways * 16u64
+    let twice: u64 = stride * 2u64
+    out.push("${tag}_init:\n")
+    crc32_push_init_loads(mut out, tag, ways)
+    out.push("  %${tag}_ge2 = icmp uge i64 %len, ${twice}\n  br i1 %${tag}_ge2, label %${tag}_loop, label %${exit_lbl}\n")
+    out.push("${tag}_loop:\n")
+    out.push("  %${tag}_off = phi i64 [ ${stride}, %${tag}_init ], [ %${tag}_off1, %${tag}_loop ]\n")
+    for i in 0u64..ways {
+        let iv = crc32_init_val(tag, i)
+        out.push("  %${tag}_x_${i} = phi <2 x i64> [ ${iv}, %${tag}_init ], [ %${tag}_nx_${i}, %${tag}_loop ]\n")
+    }
+    out.push("  %${tag}_qb = getelementptr inbounds i8, ptr %buf, i64 %${tag}_off\n")
+    crc32_push_fold_ways(mut out, CrcFoldRegs { clmul_sym: clmul_sym.clone(), base: "%${tag}_qb", ptr_pfx: "%${tag}_q", load_pfx: "%${tag}_d", dst_pfx: "%${tag}_nx", src_pfx: "%${tag}_x" }, ways, k_lo, k_hi)
+    out.push("  %${tag}_off1 = add i64 %${tag}_off, ${stride}\n  %${tag}_rem = sub i64 %len, %${tag}_off1\n")
+    out.push("  %${tag}_more = icmp uge i64 %${tag}_rem, ${stride}\n  br i1 %${tag}_more, label %${tag}_loop, label %${exit_lbl}\n")
+}
+
+/// Folds the lower `half` streams forward into the upper `half` streams in parallel.
+priv fn crc32_push_halve(mut out: str, clmul_sym: str, dst_pfx: str, src_pfx: str, half: u64, k_lo: u64, k_hi: u64) {
+    for i in 0u64..half {
+        let hi: u64 = i + half
+        let dst = "${dst_pfx}_${i}"
+        let x = "${src_pfx}_${i}"
+        let d = "${src_pfx}_${hi}"
+        crc32_push_fold(mut out, CrcFoldSpec { clmul_sym, dst, x, d }, k_lo, k_hi)
+    }
+}
+
+/// Conditionally folds one `ways * 16`-byte trailing chunk into `ways` streams, then jumps to `skip_lbl`.
+priv fn crc32_push_absorb(mut out: str, clmul_sym: str, tag: str, ways: u64, off_in: str, src_pfx: str, k_lo: u64, k_hi: u64, skip_lbl: str) {
+    let bytes: u64 = ways * 16u64
+    out.push("  %${tag}_ar = sub i64 %len, ${off_in}\n  %${tag}_ag = icmp uge i64 %${tag}_ar, ${bytes}\n")
+    out.push("  br i1 %${tag}_ag, label %${tag}_abs, label %${skip_lbl}\n")
+    out.push("${tag}_abs:\n  %${tag}_ap = getelementptr inbounds i8, ptr %buf, i64 ${off_in}\n")
+    crc32_push_fold_ways(mut out, CrcFoldRegs { clmul_sym: clmul_sym.clone(), base: "%${tag}_ap", ptr_pfx: "%${tag}_ap", load_pfx: "%${tag}_ad", dst_pfx: "%${tag}_ax", src_pfx: src_pfx.clone() }, ways, k_lo, k_hi)
+    out.push("  %${tag}_ao = add i64 ${off_in}, ${bytes}\n  br label %${skip_lbl}\n")
+}
+
+/// Shared multi-way 128-bit folding + Barrett reduction body parameterized on the
+/// 64-bit carry-less multiply helper (`clmul_sym` and `clmul_sym + "_fold"`) and
+/// wide-tier stream width. After the wide loop, streams halve in parallel (`16 -> 8 -> 4 -> 2 -> 1`
+/// or `8 -> 4 -> 2 -> 1`), absorbing at most one full chunk at each level so fewer than 64 B remain.
+///
+/// Barrett reduction constants (reflected IEEE 802.3, `P = 0x1db710641`):
+/// - `k5 = 0x163cd6124` (`5969371428`, `x^64 mod P`)
+/// - `ru = 0x1f7011641` (`8439010881`, `floor(x^64 / P)`)
+/// - `P  = 0x1db710641` (`7976584769`)
+priv fn crc32_fold_ir(fn_sym: str, clmul_sym: str, width: CrcFoldWidth, tail: CrcTailMode) -> str {
+    let wide_ways: u64 = match width { CrcFoldWidth.Wide8 => 8u64, CrcFoldWidth.Wide16 => 16u64 }
+    let wide_bytes: u64 = wide_ways * 16u64
+    let wk_lo: u64 = match width { CrcFoldWidth.Wide8 => CRC32_K1024_LO, CrcFoldWidth.Wide16 => CRC32_K2048_LO }
+    let wk_hi: u64 = match width { CrcFoldWidth.Wide8 => CRC32_K1024_HI, CrcFoldWidth.Wide16 => CRC32_K2048_HI }
+    let out: str = ""
+    out.push("define internal fastcc i32 ${fn_sym}(i32 %crc, ptr %buf, i64 %len) ${loop_align(true)}nofree nosync memory(argmem: read) #3 {\n")
+    out.push("entry:\n  %init = xor i32 %crc, -1\n  %len_ge16 = icmp uge i64 %len, 16\n  br i1 %len_ge16, label %dispatch, label %small\n")
+    out.push("small:\n  %sr = call fastcc i32 @__blood_crc32_ieee_sw_raw(i32 %init, ptr %buf, i64 %len)\n  %sf = xor i32 %sr, -1\n  ret i32 %sf\n")
+    out.push("dispatch:\n  %init64 = zext i32 %init to i64\n  %iv = insertelement <2 x i64> zeroinitializer, i64 %init64, i32 0\n")
+    out.push("  %ge64 = icmp uge i64 %len, 64\n  br i1 %ge64, label %dispatch_wide, label %s1_init\n")
+    out.push("dispatch_wide:\n  %ge_w = icmp uge i64 %len, ${wide_bytes}\n  br i1 %ge_w, label %w_init, label %s4_init\n")
+    crc32_push_stride_loop(mut out, clmul_sym, "w", wide_ways, wk_lo, wk_hi, "w_exit")
+    out.push("w_exit:\n  %w_eo = phi i64 [ ${wide_bytes}, %w_init ], [ %w_off1, %w_loop ]\n")
+    for i in 0u64..wide_ways {
+        let iv = crc32_init_val("w", i)
+        out.push("  %w_ex_${i} = phi <2 x i64> [ ${iv}, %w_init ], [ %w_nx_${i}, %w_loop ]\n")
+    }
+    let w4_lbl: str = match width {
+        CrcFoldWidth.Wide16 => {
+            crc32_push_halve(mut out, clmul_sym, "%h8", "%w_ex", 8u64, CRC32_K1024_LO, CRC32_K1024_HI)
+            crc32_push_absorb(mut out, clmul_sym, "a8", 8u64, "%w_eo", "%h8", CRC32_K1024_LO, CRC32_K1024_HI, "halve8")
+            out.push("halve8:\n  %h8_o = phi i64 [ %w_eo, %w_exit ], [ %a8_ao, %a8_abs ]\n")
+            for i in 0u64..8u64 {
+                out.push("  %h8_x_${i} = phi <2 x i64> [ %h8_${i}, %w_exit ], [ %a8_ax_${i}, %a8_abs ]\n")
+            }
+            crc32_push_halve(mut out, clmul_sym, "%wh4", "%h8_x", 4u64, CRC32_K512_LO, CRC32_K512_HI)
+            crc32_push_absorb(mut out, clmul_sym, "a4", 4u64, "%h8_o", "%wh4", CRC32_K512_LO, CRC32_K512_HI, "fold_4to1")
+            crc32_push_stride_loop(mut out, clmul_sym, "s4", 4u64, CRC32_K512_LO, CRC32_K512_HI, "fold_4to1")
+            "%halve8"
+        }
+        CrcFoldWidth.Wide8 => {
+            crc32_push_halve(mut out, clmul_sym, "%wh4", "%w_ex", 4u64, CRC32_K512_LO, CRC32_K512_HI)
+            crc32_push_absorb(mut out, clmul_sym, "a4", 4u64, "%w_eo", "%wh4", CRC32_K512_LO, CRC32_K512_HI, "fold_4to1")
+            out.push("s4_init:\n")
+            crc32_push_init_loads(mut out, "s4", 4u64)
+            out.push("  br label %fold_4to1\n")
+            "%w_exit"
+        }
+    }
+    let w4_off: str = match width { CrcFoldWidth.Wide16 => "%h8_o", CrcFoldWidth.Wide8 => "%w_eo" }
+    out.push("fold_4to1:\n")
+    match width {
+        CrcFoldWidth.Wide16 => {
+            out.push("  %foff = phi i64 [ 64, %s4_init ], [ %s4_off1, %s4_loop ], [ ${w4_off}, ${w4_lbl} ], [ %a4_ao, %a4_abs ]\n")
+            for i in 0u64..4u64 {
+                let iv = crc32_init_val("s4", i)
+                out.push("  %fx_${i} = phi <2 x i64> [ ${iv}, %s4_init ], [ %s4_nx_${i}, %s4_loop ], [ %wh4_${i}, ${w4_lbl} ], [ %a4_ax_${i}, %a4_abs ]\n")
+            }
+        }
+        CrcFoldWidth.Wide8 => {
+            out.push("  %foff = phi i64 [ 64, %s4_init ], [ ${w4_off}, ${w4_lbl} ], [ %a4_ao, %a4_abs ]\n")
+            for i in 0u64..4u64 {
+                let iv = crc32_init_val("s4", i)
+                out.push("  %fx_${i} = phi <2 x i64> [ ${iv}, %s4_init ], [ %wh4_${i}, ${w4_lbl} ], [ %a4_ax_${i}, %a4_abs ]\n")
+            }
+        }
+    }
+    crc32_push_halve(mut out, clmul_sym, "%h2", "%fx", 2u64, CRC32_K256_LO, CRC32_K256_HI)
+    crc32_push_fold(mut out, CrcFoldSpec { clmul_sym, dst: "%r3", x: "%h2_0", d: "%h2_1" }, CRC32_K128_LO, CRC32_K128_HI)
+    out.push("  br label %fold16_chk\n")
+    out.push("s1_init:\n  %s1_r0 = load <2 x i64>, ptr %buf, align 1\n  %s1_x0 = xor <2 x i64> %s1_r0, %iv\n  br label %fold16_chk\n")
+    out.push("fold16_chk:\n  %o16 = phi i64 [ %foff, %fold_4to1 ], [ 16, %s1_init ], [ %o16n, %fold16_body ]\n  %acc = phi <2 x i64> [ %r3, %fold_4to1 ], [ %s1_x0, %s1_init ], [ %accn, %fold16_body ]\n")
+    out.push("  %rem16 = sub i64 %len, %o16\n  %ge16 = icmp uge i64 %rem16, 16\n  br i1 %ge16, label %fold16_body, label %tail_chk\n")
+    out.push("fold16_body:\n  %p16 = getelementptr inbounds i8, ptr %buf, i64 %o16\n  %d16 = load <2 x i64>, ptr %p16, align 1\n")
+    crc32_push_fold(mut out, CrcFoldSpec { clmul_sym, dst: "%accn", x: "%acc", d: "%d16" }, CRC32_K128_LO, CRC32_K128_HI)
+    out.push("  %o16n = add i64 %o16, 16\n  br label %fold16_chk\n")
+    crc32_push_tail_fold(mut out, clmul_sym, tail)
+    out.push("reduce:\n  %acc_r = phi <2 x i64> [ %acc, %tail_chk ], [ %tf_acc, %tail_fold ]\n  %al = extractelement <2 x i64> %acc_r, i32 0\n  %ah = extractelement <2 x i64> %acc_r, i32 1\n")
+    out.push("  %f1 = call fastcc <2 x i64> ${clmul_sym}(i64 %al, i64 ${CRC32_K128_HI})\n  %ahv = insertelement <2 x i64> zeroinitializer, i64 %ah, i32 0\n  %g1 = xor <2 x i64> %f1, %ahv\n")
+    out.push("  %g1_128 = bitcast <2 x i64> %g1 to i128\n  %g1_lo32 = trunc i128 %g1_128 to i64\n  %g1_m = and i64 %g1_lo32, 4294967295\n  %g1_sh = lshr i128 %g1_128, 32\n")
+    out.push("  %f2 = call fastcc <2 x i64> ${clmul_sym}(i64 %g1_m, i64 5969371428)\n  %f2_128 = bitcast <2 x i64> %f2 to i128\n  %g2_128 = xor i128 %f2_128, %g1_sh\n")
+    out.push("  %g2_lo = trunc i128 %g2_128 to i64\n  %g2_m = and i64 %g2_lo, 4294967295\n")
+    out.push("  %br1 = call fastcc <2 x i64> ${clmul_sym}(i64 %g2_m, i64 8439010881)\n  %br1_lo = extractelement <2 x i64> %br1, i32 0\n  %br1_m = and i64 %br1_lo, 4294967295\n")
+    out.push("  %br2 = call fastcc <2 x i64> ${clmul_sym}(i64 %br1_m, i64 7976584769)\n  %br2_lo = extractelement <2 x i64> %br2, i32 0\n")
+    out.push("  %g3_lo = xor i64 %g2_lo, %br2_lo\n  %g3_hi = lshr i64 %g3_lo, 32\n  %c32 = trunc i64 %g3_hi to i32\n")
+    out.push("  %final = xor i32 %c32, -1\n  ret i32 %final\n}\n")
+    out
+}
+
+priv fn crc32_x86_clmul_ir() -> str {
+    "define internal fastcc <2 x i64> @__blood_crc32_x86_clmul(i64 %a, i64 %b) alwaysinline nofree nosync memory(none) #3 {\nentry:\n  %va = insertelement <2 x i64> zeroinitializer, i64 %a, i32 0\n  %vb = insertelement <2 x i64> zeroinitializer, i64 %b, i32 0\n  %p = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %va, <2 x i64> %vb, i8 0)\n  ret <2 x i64> %p\n}\n"
+}
+
+priv fn crc32_x86_fold1_ir() -> str {
+    let out: str = ""
+    out.push("define internal fastcc <2 x i64> @__blood_crc32_x86_clmul_fold(<2 x i64> %x, <2 x i64> %d, i64 %k0, i64 %k1) alwaysinline nofree nosync memory(none) #3 {\n")
+    out.push("entry:\n  %kv0 = insertelement <2 x i64> poison, i64 %k0, i32 0\n  %kv = insertelement <2 x i64> %kv0, i64 %k1, i32 1\n")
+    out.push("  %a = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %x, <2 x i64> %kv, i8 0)\n  %b = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %x, <2 x i64> %kv, i8 17)\n")
+    out.push("  %t = xor <2 x i64> %a, %b\n  %r = xor <2 x i64> %t, %d\n  ret <2 x i64> %r\n}\n")
+    out
+}
+
+priv fn crc32_arm_clmul_ir() -> str {
+    "define internal fastcc <2 x i64> @__blood_crc32_arm_clmul(i64 %a, i64 %b) alwaysinline nofree nosync memory(none) #3 {\nentry:\n  %p = call <16 x i8> @llvm.aarch64.neon.pmull64(i64 %a, i64 %b)\n  %v = bitcast <16 x i8> %p to <2 x i64>\n  ret <2 x i64> %v\n}\n"
+}
+
+priv fn crc32_arm_fold1_ir() -> str {
+    let out: str = ""
+    out.push("define internal fastcc <2 x i64> @__blood_crc32_arm_clmul_fold(<2 x i64> %x, <2 x i64> %d, i64 %k0, i64 %k1) alwaysinline nofree nosync memory(none) #3 {\n")
+    out.push("entry:\n  %xl = extractelement <2 x i64> %x, i32 0\n  %xh = extractelement <2 x i64> %x, i32 1\n")
+    out.push("  %a = call fastcc <2 x i64> @__blood_crc32_arm_clmul(i64 %xl, i64 %k0)\n  %b = call fastcc <2 x i64> @__blood_crc32_arm_clmul(i64 %xh, i64 %k1)\n")
+    out.push("  %t = xor <2 x i64> %a, %b\n  %r = xor <2 x i64> %t, %d\n  ret <2 x i64> %r\n}\n")
+    out
+}
+
+priv fn crc32_x86_dispatch_ir() -> str {
+    let out: str = ""
+    out.push("define internal fastcc i32 @__blood_crc32_ieee_dispatch(i32 %crc, ptr %buf, i64 %len) #0 {\n")
+    out.push("entry:\n  %hw = call fastcc i1 @__blood_has_pclmul()\n  br i1 %hw, label %use_hw, label %use_sw\n")
+    out.push("use_hw:\n  %rh = tail call fastcc i32 @__blood_crc32_ieee_x86(i32 %crc, ptr %buf, i64 %len)\n  ret i32 %rh\n")
+    out.push("use_sw:\n  %rs = tail call fastcc i32 @__blood_crc32_ieee_sw(i32 %crc, ptr %buf, i64 %len)\n  ret i32 %rs\n}\n")
+    out
+}
+
+priv fn crc32_arm_dispatch_ir(probe: str) -> str {
+    let out: str = ""
+    out.push("define internal fastcc i32 @__blood_crc32_ieee_dispatch(i32 %crc, ptr %buf, i64 %len) #0 {\n")
+    out.push(probe)
+    out.push("  %use_hw = icmp eq i8 %cur, 2\n  br i1 %use_hw, label %hw, label %sw\n")
+    out.push("hw:\n  %rh = tail call fastcc i32 @__blood_crc32_ieee_arm(i32 %crc, ptr %buf, i64 %len)\n  ret i32 %rh\n")
+    out.push("sw:\n  %rs = tail call fastcc i32 @__blood_crc32_ieee_sw(i32 %crc, ptr %buf, i64 %len)\n  ret i32 %rs\n}\n")
+    out
+}
+
+priv fn push_crc32_arm_helpers(attrs: TargetCpuAttrs, tail: CrcTailMode, mut traps: TrapSiteTable) {
+    traps.sites.push(c_decl("llvm.aarch64.neon.pmull64", "declare <16 x i8> @llvm.aarch64.neon.pmull64(i64, i64) nounwind readnone"))
+    traps.sites.push(target_feature_attr_row("#3", "+aes", attrs))
+    if tail is CrcTailMode.ArmTbl {
+        traps.sites.push(global_row("@__blood_crc32_shuf", crc32_shuf_global(), true))
+    }
+    traps.allocs.push(text_def_row("@__blood_crc32_arm_clmul", crc32_arm_clmul_ir(), true))
+    traps.allocs.push(text_def_row("@__blood_crc32_arm_clmul_fold", crc32_arm_fold1_ir(), true))
+    traps.allocs.push(text_def_row("@__blood_crc32_ieee_arm", crc32_fold_ir("@__blood_crc32_ieee_arm", "@__blood_crc32_arm_clmul", CrcFoldWidth.Wide16, tail), true))
+}
+
+/// Registers CRC-32 IEEE helper definitions and shared `#3` / `pclmul` / `pmull` rows in `traps`
+/// (the same bucket as `push_clmul_u64_helper`, so standalone `emit_fn_unit` deduplicates shared
+/// rows cleanly). Shuffle intrinsic declarations (`pshuf.b.128` / `tbl1.v16i8`) and external C
+/// runtime probe declarations (`getauxval` / `IsProcessorFeaturePresent`) are registered in
+/// [[push_crc32_ieee_decls]] so they deduplicate with `push_lane_op_decls` and `push_sha256_decls`.
+priv fn push_crc32_ieee_helpers(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, mut traps: TrapSiteTable) -> str {
+    let ptr: PtrWidth = target_ptr_width(target)
+    traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw_raw", crc32_sw_raw_ir(ptr), true))
+    if clmul_hw_disabled(target, attrs) {
+        traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))
+        return "@__blood_crc32_ieee_sw"
+    }
+    let tail = crc32_tail_mode(target, isa, attrs)
+    if target_is_apple_arm64(target) {
+        if isa is SimdIsa.NeonCrypto { push_crc32_arm_helpers(attrs, tail, mut traps); return "@__blood_crc32_ieee_arm" }
+        traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))
+        return "@__blood_crc32_ieee_sw"
+    }
+    match target {
+        LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => {
+            traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))
+            push_x86_pclmul_decl(mut traps)
+            traps.sites.push(target_feature_attr_row("#3", "+pclmul", attrs))
+            push_x86_has_pclmul(mut traps)
+            if tail is CrcTailMode.X86Pshufb {
+                traps.sites.push(global_row("@__blood_crc32_shuf", crc32_shuf_global(), true))
+            }
+            traps.allocs.push(text_def_row("@__blood_crc32_x86_clmul", crc32_x86_clmul_ir(), true))
+            traps.allocs.push(text_def_row("@__blood_crc32_x86_clmul_fold", crc32_x86_fold1_ir(), true))
+            traps.allocs.push(text_def_row("@__blood_crc32_ieee_x86", crc32_fold_ir("@__blood_crc32_ieee_x86", "@__blood_crc32_x86_clmul", CrcFoldWidth.Wide8, tail), true))
+            traps.allocs.push(text_def_row("@__blood_crc32_ieee_dispatch", crc32_x86_dispatch_ir(), true))
+            "@__blood_crc32_ieee_dispatch"
+        }
+        LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows => {
+            if isa is SimdIsa.NeonCrypto { push_crc32_arm_helpers(attrs, tail, mut traps); return "@__blood_crc32_ieee_arm" }
+            let (glob, probe) = if target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android {
+                ("@__blood_hwcap_pmull", arm64_auxval_probe_ir("@__blood_hwcap_pmull", 16, "%bit", "%has"))
+            } else {
+                ("@__blood_win_pmull", arm64_win_crypto_probe_ir("@__blood_win_pmull", "%ok", "%has"))
+            }
+            traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))
+            push_crc32_arm_helpers(attrs, tail, mut traps)
+            traps.sites.push(global_row(glob, "${glob} = internal global i8 0, align 1\n", true))
+            traps.allocs.push(text_def_row("@__blood_crc32_ieee_dispatch", crc32_arm_dispatch_ir(probe), true))
+            "@__blood_crc32_ieee_dispatch"
+        }
+        _ => {
+            traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))
+            "@__blood_crc32_ieee_sw"
+        }
+    }
+}
+
+/// Emits shared shuffle intrinsic declarations (`pshuf.b.128` / `tbl1.v16i8`) and external C probe
+/// declarations (`getauxval` / `IsProcessorFeaturePresent`) needed by `Crc32Ieee`, deduplicating
+/// with `push_lane_op_decls` and `push_sha256_decls`.
+pub fn push_crc32_ieee_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, mut set: Vec<EmitRow>) {
+    if clmul_hw_disabled(target, attrs) { return }
+    match crc32_tail_mode(target, isa, attrs) {
+        CrcTailMode.X86Pshufb => set.push(c_decl("llvm.x86.ssse3.pshuf.b.128", "declare <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8>, <16 x i8>) nounwind readnone"))
+        CrcTailMode.ArmTbl => set.push(c_decl("llvm.aarch64.neon.tbl1.v16i8", "declare <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8>, <16 x i8>) nounwind readnone"))
+        CrcTailMode.Shift128 => ()
+    }
+    if isa is SimdIsa.NeonCrypto { return }
+    match target {
+        .Aarch64Linux | .Aarch64Android => push_c_decls(mut set, ["getauxval"], target)
+        .Aarch64Windows => push_c_decls(mut set, ["IsProcessorFeaturePresent"], target)
+        _ => ()
+    }
+}

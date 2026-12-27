@@ -1,0 +1,723 @@
+/// Overflow-free bounded loop-counter solver (`bounded_loop_counters_full`).
+/// Structural caps (`COUNTER_MAX_*`) and `BoundedCounterScan` live in
+/// `compiler/llvm/metadata.blood`.
+namespace compiler;
+
+priv fn empty_counter_scan() -> BoundedCounterScan {
+    BoundedCounterScan { bits: std.buf.new(), scan_used: 0u64, pred_edges: 0u64, nofull_pushes: std.buf.new() }
+}
+
+/// Validated function-wide tables shared across all loop headers in one scan.
+priv struct CounterIndex {
+    priv nb: u64
+    priv nr: u64
+    priv ns: u64
+    priv start: buf<u64>
+    priv entry_reach: buf<u8>
+    priv h_counts: buf<u64>
+    priv h_latches: buf<u32>
+    priv pred_off: buf<u64>
+    priv pred_from: buf<u32>
+    priv defs: Vec<Option<CounterDef>>
+    priv block_of: buf<u64>
+    priv plain: buf<bool>
+    priv has_checked_add: bool
+    priv has_buf_push: bool
+    priv has_setjmp: bool
+}
+
+/// Lazy generation-stamped mark buffers, scratch vectors, and scan budgets reused across headers.
+priv struct CounterScanState {
+    priv latch_mark: StampBuf
+    priv body_mark: StampBuf
+    priv entry_mark: StampBuf
+    priv i_latch_mark: StampBuf
+    priv reach_mark: StampBuf
+    priv order_mark: StampBuf
+    priv indeg: buf<u64>
+    priv w_mark: StampBuf
+    priv w_first: buf<u64>
+    priv in_max_mark: StampBuf
+    priv sw_mark: StampBuf
+    priv sw_count: buf<u64>
+    priv sw_flat: buf<u64>
+    priv cand_idx_mark: StampBuf
+    priv cand_idx: buf<u64>
+    priv entry_seen_cand: StampBuf
+    priv entry_scan_rem: u64
+    priv body_scan_rem: u64
+    priv nofull_rem: u64
+    priv sw_gen: u32
+    priv nf_init: bool
+    priv nf_mark: StampBuf
+    priv nf_flat: buf<u64>
+    priv nf_state: buf<u8>
+    priv nf_esc_mark: StampBuf
+    priv nf_esc_idx: buf<u64>
+    priv nf_own_defs_checked: u8
+    priv nf_struct_scanned: u64
+    priv nf_struct_rows: Map<u32, u32>
+    priv nf_param_plain_ready: bool
+    priv nf_param_plain: buf<bool>
+    priv pred_edges: u64
+    priv latches: Vec<u32>
+    priv body_list: Vec<u64>
+    priv entry_preds: Vec<u64>
+    priv i_writes: Vec<u64>
+    priv cand_bw: Vec<u64>
+    priv cand_sites: Vec<CounterSite>
+    priv cand_writes: Vec<CounterWrite>
+    priv loop_proved: Vec<u32>
+}
+
+@derive(Copy)
+priv struct CounterHeader {
+    priv header: u64
+    priv then_bb: u64
+    priv else_bb: u64
+    priv i_slot: u32
+    priv bw_i: u64
+    priv cond_flat: u64 = 0u64
+    priv limit_reg: u32 = 0u32
+    priv i_load_flat: u64 = 0u64
+}
+
+@derive(Copy)
+priv enum CounterScanStep { Ok, Skip, Exhausted }
+
+@derive(Copy)
+priv enum CounterBodyStep { Ready { body_gen: u32, latch_gen: u32 }, Skip, Exhausted }
+
+@derive(Copy)
+priv enum CounterCandStep { Ready { cand_gen: u32 }, Skip, Exhausted }
+
+@derive(Copy)
+priv enum CounterAliveStep { Alive { count: u64 }, Skip, Exhausted }
+
+@derive(Copy)
+priv enum CounterProveStep { Ok, Exhausted }
+
+priv struct CounterBuckets {
+    priv cw_off: buf<u64>
+    priv cw_sorted: Vec<CounterWrite>
+    priv cs_off: buf<u64>
+    priv cs_sorted: Vec<CounterSite>
+}
+
+/// Validates structural caps, slot identity, flat-op alignment, and CFG edge parity, then builds
+/// the shared backedge and register-def tables; `pred_off`/`pred_from` and `plain` stay empty until
+/// a header matches in [[bounded_loop_counters_full]].
+priv fn prepare_counter_index(f: BirFunction, ops: Vec<BirOp>, blocks: Vec<DebugBlock>) -> Option<CounterIndex> {
+    let nb = blocks.len()
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    if nb < 2u64 || nb > COUNTER_MAX_BLOCKS || nb != f.blocks.len() || nr == 0u64 || ns < 2u64 || ops.len() > COUNTER_MAX_OPS || !(block_id_map(f.blocks) is BlockIdMap.Identity) { return .None }
+    let has_checked_add = false
+    let has_buf_push = false
+    let has_setjmp = false
+    for op in ops {
+        if op is BirOp.Binary { op: BirBinOp.IntAddChecked, .. } { has_checked_add = true }
+        if op is BirOp.BufPush { .. } { has_buf_push = true }
+        if op is BirOp.CCall { sig, .. } && is_setjmp_sym(sig.symbol) { has_setjmp = true }
+        if has_checked_add && has_setjmp { break }
+    }
+    if !has_checked_add && (!has_buf_push || has_setjmp) { return .None }
+    for i: u64 in 0u64..ns { if f.slots[i].id.to_u64() != i { return .None } }
+    let start = block_starts(f)
+    if start.get(nb - 1u64) + f.blocks[nb - 1u64].insts.len() != ops.len() { return .None }
+    // Verify `blocks[b].edges` matches `f.blocks[b].term` exactly and stays in bounds so stale
+    // CFG summaries can never hide a continue edge or index past `blocks`.
+    let term_succs: Vec<u32> = []
+    for b: u64 in 0u64..nb {
+        term_succs.clear()
+        term_push_succs(f.blocks[b].term, mut term_succs)
+        if blocks[b].edges.len() != term_succs.len() { return .None }
+        for ei: u64 in 0u64..term_succs.len() {
+            let sv = blocks[b].edges[ei]
+            if sv != term_succs[ei] || sv.to_u64() >= nb { return .None }
+        }
+    }
+    let (edges, entry_reach) = backedges_with_reach(blocks)
+    if edges.len() == 0u64 { return .None }
+    let (h_counts, h_latches) = group_backedges_by_header(nb, edges)
+    let (defs, block_of) = all_reg_defs(f, ops, start)
+    .Some(CounterIndex {
+        nb, nr, ns, start, entry_reach, h_counts, h_latches,
+        pred_off: std.buf.new<u64>(), pred_from: std.buf.new<u32>(),
+        defs, block_of, plain: std.buf.new<bool>(),
+        has_checked_add, has_buf_push, has_setjmp,
+    })
+}
+
+/// Initializes an empty scan state; its five per-block and per-slot payload buffers are allocated
+/// once on the first matching header in [[bounded_loop_counters_full]].
+priv fn new_counter_scan_state() -> CounterScanState {
+    CounterScanState {
+        latch_mark: StampBuf.new(),
+        body_mark: StampBuf.new(),
+        entry_mark: StampBuf.new(),
+        i_latch_mark: StampBuf.new(),
+        reach_mark: StampBuf.new(),
+        order_mark: StampBuf.new(),
+        indeg: std.buf.new<u64>(),
+        w_mark: StampBuf.new(),
+        w_first: std.buf.new<u64>(),
+        in_max_mark: StampBuf.new(),
+        sw_mark: StampBuf.new(),
+        sw_count: std.buf.new<u64>(),
+        sw_flat: std.buf.new<u64>(),
+        cand_idx_mark: StampBuf.new(),
+        cand_idx: std.buf.new<u64>(),
+        entry_seen_cand: StampBuf.new(),
+        entry_scan_rem: COUNTER_MAX_ENTRY_SCAN,
+        body_scan_rem: COUNTER_MAX_BODY_SCAN,
+        nofull_rem: COUNTER_MAX_BODY_SCAN,
+        sw_gen: 0u32,
+        nf_init: false,
+        nf_mark: StampBuf.new(),
+        nf_flat: std.buf.new<u64>(),
+        nf_state: std.buf.new<u8>(),
+        nf_esc_mark: StampBuf.new(),
+        nf_esc_idx: std.buf.new<u64>(),
+        nf_own_defs_checked: 0u8,
+        nf_struct_scanned: 0u64,
+        nf_struct_rows: Map.new<u32, u32>(),
+        nf_param_plain_ready: false,
+        nf_param_plain: std.buf.new<bool>(),
+        pred_edges: 0u64,
+        latches: [],
+        body_list: [],
+        entry_preds: [],
+        i_writes: [],
+        cand_bw: [],
+        cand_sites: [],
+        cand_writes: [],
+        loop_proved: [],
+    }
+}
+
+/// Fast O(1) header guard check (`load(i) < bound`, unsigned, matching slot width) before loading
+/// `plain` or walking the loop body.
+priv fn match_counter_header(f: BirFunction, m: BirModule, ops: Vec<BirOp>, ctx: CounterIndex, h: u64) -> Option<CounterHeader> {
+    let BirTerminator.Branch { cond, then_bb, else_bb, .. } = f.blocks[h].term else { return .None }
+    let tb = then_bb.to_u64()
+    let eb = else_bb.to_u64()
+    if tb >= ctx.nb || eb >= ctx.nb || tb == h || tb == eb { return .None }
+    if cond.to_u64() >= ctx.defs.len() { return .None }
+    let .Some(cd) = ctx.defs[cond.to_u64()] else { return .None }
+    if cd.block != h { return .None }
+    let BirOp.Binary { op: BirBinOp.Lt, operand_ty: i_ty, lhs: i_lhs, rhs: limit_reg, .. } = ops[cd.flat] else { return .None }
+    let .Some(sc_i) = unsigned_scalar_of(m, i_ty) else { return .None }
+    if i_lhs.to_u64() >= ctx.defs.len() { return .None }
+    let .Some(ild) = ctx.defs[i_lhs.to_u64()] else { return .None }
+    if ild.block != h || ild.flat >= cd.flat { return .None }
+    let BirOp.LoadPlace { place: ip, .. } = ops[ild.flat] else { return .None }
+    if ip.projections.len() != 0 { return .None }
+    let i_slot = ip.root
+    let isu = i_slot.to_u64()
+    if isu >= ctx.ns { return .None }
+    let .Some(i_slot_sc) = unsigned_scalar_of(m, f.slots[isu].ty) else { return .None }
+    let bw_i = bit_width(sc_i)
+    if bit_width(i_slot_sc) != bw_i { return .None }
+    .Some(CounterHeader { header: h, then_bb: tb, else_bb: eb, i_slot, bw_i, cond_flat: cd.flat, limit_reg, i_load_flat: ild.flat })
+}
+
+/// Charges each DFS backedge entry before reading `h_latches`, seeds the natural-loop body up to
+/// `COUNTER_MAX_BODY_BLOCKS`, and checks that block `0` and `else_bb` stay outside while `then_bb`
+/// lies inside.
+priv fn collect_counter_loop_body(ctx: CounterIndex, mut st: CounterScanState, hdr: CounterHeader, e0: u64, e1: u64) -> CounterBodyStep {
+    let body_gen = st.body_mark.alloc(ctx.nb, 1u64, ctx.nb)
+    let latch_gen = st.latch_mark.alloc(ctx.nb, 1u64, ctx.nb)
+    st.latches.clear()
+    st.body_list.clear()
+    st.body_mark.set(hdr.header, body_gen)
+    st.body_list.push(hdr.header)
+    let body_ok = for ei: u64 in e0..e1 {
+        if !take_scan_unit(mut st.body_scan_rem) { break false }
+        let lu_id = ctx.h_latches.get(ei)
+        let lu = lu_id.to_u64()
+        if lu == hdr.header { break false }
+        if lu < ctx.nb && st.latch_mark.get(lu) != latch_gen {
+            if st.body_list.len() >= COUNTER_MAX_BODY_BLOCKS { break false }
+            st.latch_mark.set(lu, latch_gen)
+            st.latches.push(lu_id)
+            st.body_mark.set(lu, body_gen)
+            st.body_list.push(lu)
+        }
+    } else { true }
+    if st.body_scan_rem == 0u64 { return .Exhausted }
+    if !body_ok || st.latches.len() == 0u64 { return .Skip }
+    let bi: u64 = 1u64
+    while body_ok && bi < st.body_list.len() {
+        let u = st.body_list[bi]
+        bi += 1u64
+        for pk: u64 in ctx.pred_off.get(u)..ctx.pred_off.get(u + 1u64) {
+            if st.body_scan_rem == 0u64 { body_ok = false; break }
+            st.body_scan_rem -= 1u64
+            st.pred_edges += 1u64
+            let p = ctx.pred_from.get(pk).to_u64()
+            if ctx.entry_reach.get(p) == 0u8 { body_ok = false; break }
+            if st.body_mark.get(p) != body_gen {
+                if st.body_list.len() >= COUNTER_MAX_BODY_BLOCKS { body_ok = false; break }
+                st.body_mark.set(p, body_gen)
+                st.body_list.push(p)
+            }
+        }
+    }
+    // Implicit function entry (block 0) and `else_bb` stay outside `body`; `then_bb` inside.
+    if !body_ok || st.body_mark.get(0u64) == body_gen || st.body_mark.get(hdr.then_bb) != body_gen || st.body_mark.get(hdr.else_bb) == body_gen { return .Skip }
+    if st.body_scan_rem == 0u64 { return .Exhausted }
+    .Ready { body_gen, latch_gen }
+}
+
+/// Independently verifies a single-entry natural loop in O(|body| + |in-edges(body)|):
+///  1. Every in-body predecessor of `h` belongs to `latch_mark` (no missed continue edge).
+///  2. No outside block enters any body block other than `h`.
+priv fn verify_counter_single_entry(ctx: CounterIndex, mut st: CounterScanState, h: u64, body_gen: u32, latch_gen: u32) -> CounterScanStep {
+    let entry_gen = st.entry_mark.alloc(ctx.nb, 1u64, ctx.nb)
+    st.entry_preds.clear()
+    let cfg_ok = true
+    for v in st.body_list {
+        for pk: u64 in ctx.pred_off.get(v)..ctx.pred_off.get(v + 1u64) {
+            if st.body_scan_rem == 0u64 { cfg_ok = false; break }
+            st.body_scan_rem -= 1u64
+            st.pred_edges += 1u64
+            let p = ctx.pred_from.get(pk).to_u64()
+            if ctx.entry_reach.get(p) == 0u8 { cfg_ok = false; break }
+            if v == h {
+                if st.body_mark.get(p) == body_gen {
+                    if st.latch_mark.get(p) != latch_gen { cfg_ok = false; break }
+                } else if st.entry_mark.get(p) != entry_gen {
+                    st.entry_mark.set(p, entry_gen)
+                    st.entry_preds.push(p)
+                }
+            } else if st.body_mark.get(p) != body_gen {
+                cfg_ok = false
+                break
+            }
+        }
+        if !cfg_ok { break }
+    }
+    if !cfg_ok || st.entry_preds.len() == 0u64 { return .Skip }
+    if st.body_scan_rem == 0u64 { return .Exhausted }
+    .Ok
+}
+
+/// Verifies each latch lies in `body`, jumps to `h`, and has `h` as its only in-body successor.
+priv fn verify_counter_latches(blocks: Vec<DebugBlock>, mut st: CounterScanState, h: u64, body_gen: u32) -> CounterScanStep {
+    let latches_ok = true
+    for li: u64 in 0u64..st.latches.len() {
+        if !take_scan_unit(mut st.body_scan_rem) { latches_ok = false; break }
+        let l = st.latches[li].to_u64()
+        if st.body_mark.get(l) != body_gen { latches_ok = false; break }
+        let has_h = false
+        for ei: u64 in 0u64..blocks[l].edges.len() {
+            if !take_scan_unit(mut st.body_scan_rem) { latches_ok = false; break }
+            let v = blocks[l].edges[ei].to_u64()
+            if v == h { has_h = true } else if st.body_mark.get(v) == body_gen { latches_ok = false; break }
+        }
+        if !latches_ok || !has_h { latches_ok = false; break }
+    }
+    if st.body_scan_rem == 0u64 { return .Exhausted }
+    if !latches_ok { return .Skip }
+    .Ok
+}
+
+/// Summarizes all writes to `plain` slots inside `body_list` in one O(|body_ops|) pass and verifies
+/// the guarded index `i_slot` is stepped by `+1` on every latch.
+priv fn verify_counter_index_steps(f: BirFunction, m: BirModule, ops: Vec<BirOp>, ctx: CounterIndex, mut st: CounterScanState, hdr: CounterHeader, body_gen: u32, latch_gen: u32) -> CounterScanStep {
+    // Because `plain` slots appear only in whole-place `LoadPlace`/`StorePlace`, no other op
+    // can write or alias them.
+    if !take_body_scan(mut st.body_scan_rem, f.blocks, st.body_list) { return .Exhausted }
+    let sw_gen = st.sw_mark.alloc(ctx.ns, 1u64, ctx.ns)
+    st.sw_gen = sw_gen
+    st.i_writes.clear()
+    for b in st.body_list {
+        let base = ctx.start.get(b)
+        for j: u64 in 0u64..f.blocks[b].insts.len() {
+            let flat = base + j
+            if ops[flat] is BirOp.StorePlace { place, .. } && place.projections.len() == 0 {
+                let su = place.root.to_u64()
+                if su < ctx.ns && ctx.plain.get(su) {
+                    if st.sw_mark.get(su) != sw_gen {
+                        st.sw_mark.set(su, sw_gen)
+                        st.sw_count.set(su, 1u64)
+                        st.sw_flat.set(su, flat)
+                    } else {
+                        st.sw_count.set(su, st.sw_count.get(su) + 1u64)
+                    }
+                    if place.root == hdr.i_slot { st.i_writes.push(flat) }
+                }
+            }
+        }
+    }
+    if st.i_writes.len() != st.latches.len() { return .Skip }
+    let i_latch_gen = st.i_latch_mark.alloc(ctx.nb, 1u64, ctx.nb)
+    let i_ok = for w in st.i_writes {
+        let BirOp.StorePlace { place: wp, src: i_src } = ops[w] else { break false }
+        if wp.projections.len() != 0 { break false }
+        let wb = ctx.block_of.get(w)
+        if st.latch_mark.get(wb) != latch_gen || st.i_latch_mark.get(wb) == i_latch_gen { break false }
+        let latch_state = LatchLoopState {
+            block_of: ctx.block_of, defs: ctx.defs, plain: ctx.plain,
+            body_mark: st.body_mark, body_gen,
+            sw_mark: st.sw_mark, sw_gen, sw_count: st.sw_count, sw_flat: st.sw_flat,
+        }
+        if !latch_steps_unit(ops, f, m, latch_state, hdr, wb, w, i_src) { break false }
+        st.i_latch_mark.set(wb, i_latch_gen)
+    } else { true }
+    if !i_ok { return .Skip }
+    .Ok
+}
+
+/// Collects candidate `IntAddChecked(load(c), 1)` slots and sites inside `order` in one pass.
+priv fn collect_counter_candidates(f: BirFunction, m: BirModule, ops: Vec<BirOp>, ctx: CounterIndex, mut st: CounterScanState, hdr: CounterHeader, order: Vec<u64>) -> CounterCandStep {
+    if !take_body_scan(mut st.body_scan_rem, f.blocks, order) { return .Exhausted }
+    let cand_gen = st.cand_idx_mark.alloc(ctx.ns, 1u64, ctx.ns)
+    st.cand_bw.clear()
+    st.cand_sites.clear()
+    for b in order {
+        let base = ctx.start.get(b)
+        for j: u64 in 0u64..f.blocks[b].insts.len() {
+            let flat = base + j
+            if ops[flat] is BirOp.Binary { dst, operand_ty: c_ty, op: BirBinOp.IntAddChecked, lhs, rhs, .. } {
+                if unsigned_scalar_of(m, c_ty) is .Some(sc_c) && bit_width(sc_c) >= hdr.bw_i {
+                    let c_bw = bit_width(sc_c)
+                    if add_one_of_slot(ops, ctx.defs, b, flat, c_bw, lhs, rhs) is .Some(p) {
+                        let cs = p.0
+                        let csu = cs.to_u64()
+                        if cs != hdr.i_slot && csu < ctx.ns && ctx.plain.get(csu) {
+                            if unsigned_scalar_of(m, f.slots[csu].ty) is .Some(cs_sc) && bit_width(cs_sc) == c_bw {
+                                let ci: u64 = if st.cand_idx_mark.get(csu) == cand_gen {
+                                    st.cand_idx.get(csu)
+                                } else {
+                                    if st.cand_bw.len() >= COUNTER_MAX_CANDS { continue }
+                                    let next_ci = st.cand_bw.len()
+                                    st.cand_idx_mark.set(csu, cand_gen)
+                                    st.cand_idx.set(csu, next_ci)
+                                    st.cand_bw.push(c_bw)
+                                    next_ci
+                                }
+                                st.cand_sites.push(CounterSite { cand: ci, block: b, dst, load_flat: p.1 })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if st.cand_bw.len() == 0u64 { return .Skip }
+    .Ready { cand_gen }
+}
+
+/// Verifies each candidate is stored `0` as its last write before every non-loop edge into `h`,
+/// scanning each entry predecessor backward at most once across all candidates.
+priv fn filter_zero_init_candidates(f: BirFunction, ops: Vec<BirOp>, ctx: CounterIndex, mut st: CounterScanState, cand_gen: u32, mut cand_bad: buf<bool>) -> CounterAliveStep {
+    let nc = st.cand_bw.len()
+    let alive = nc
+    for p in st.entry_preds {
+        if alive == 0u64 || st.body_scan_rem == 0u64 { break }
+        let ep_gen = st.entry_seen_cand.alloc(nc, 1u64, nc)
+        let rem = alive
+        let base = ctx.start.get(p)
+        let len = f.blocks[p].insts.len()
+        loop (k: u64 = len) {
+            if k == 0u64 || rem == 0u64 || st.entry_scan_rem == 0u64 { break () }
+            st.entry_scan_rem -= 1u64
+            let flat = base + (k - 1u64)
+            if ops[flat] is BirOp.StorePlace { place, src } && place.projections.len() == 0 {
+                let su = place.root.to_u64()
+                if su < ctx.ns && st.cand_idx_mark.get(su) == cand_gen {
+                    let ci = st.cand_idx.get(su)
+                    if !cand_bad.get(ci) && st.entry_seen_cand.get(ci) != ep_gen {
+                        st.entry_seen_cand.set(ci, ep_gen)
+                        rem -= 1u64
+                        if !(reg_uconst_bw(ops, ctx.defs, src, st.cand_bw[ci]) is .Some(0)) {
+                            cand_bad.set(ci, true)
+                            alive -= 1u64
+                        }
+                    }
+                }
+            }
+            continue(k - 1u64)
+        }
+        if rem > 0u64 {
+            for ci: u64 in 0u64..nc {
+                if !take_scan_unit(mut st.body_scan_rem) { alive = 0u64; break }
+                if !cand_bad.get(ci) && st.entry_seen_cand.get(ci) != ep_gen {
+                    cand_bad.set(ci, true)
+                    alive -= 1u64
+                }
+            }
+        }
+    }
+    if st.body_scan_rem == 0u64 { return .Exhausted }
+    if alive == 0u64 { return .Skip }
+    .Alive { count: alive }
+}
+
+priv fn is_counter_unit_inc_store(m: BirModule, ops: Vec<BirOp>, defs: Vec<Option<CounterDef>>, b: u64, flat: u64, slot: u32, c_bw: u64, c_src: u32) -> bool {
+    if c_src.to_u64() >= defs.len() { return false }
+    match defs[c_src.to_u64()] {
+        .Some(sd) if sd.block == b && sd.flat < flat => match ops[sd.flat] {
+            BirOp.Binary { operand_ty: w_ty, op: w_bin, lhs: w_l, rhs: w_r, .. } if (w_bin is .IntAddChecked | .IntAddNoWrap | .IntAddWrap) && (match unsigned_scalar_of(m, w_ty) { .Some(s) => bit_width(s) == c_bw, .None => false }) =>
+                match add_one_of_slot(ops, defs, b, sd.flat, c_bw, w_l, w_r) {
+                    .Some(p) => p.0 == slot
+                    .None => false
+                }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Header block, order/candidate stamp generations, and initial surviving count for
+/// [[collect_counter_cand_writes]].
+@derive(Copy)
+priv struct CounterWriteScan {
+    priv h: u64
+    priv order_gen: u32
+    priv cand_gen: u32
+    priv alive_in: u64
+}
+
+/// Collects and validates every write to surviving candidates inside `body_list` in one pass.
+priv fn collect_counter_cand_writes(f: BirFunction, m: BirModule, ops: Vec<BirOp>, ctx: CounterIndex, mut st: CounterScanState, scan: CounterWriteScan, mut cand_bad: buf<bool>, mut cw_off: buf<u64>) -> CounterScanStep {
+    let CounterWriteScan { h, order_gen, cand_gen, alive_in } = scan
+    if !take_body_scan(mut st.body_scan_rem, f.blocks, st.body_list) { return .Exhausted }
+    let alive = alive_in
+    st.cand_writes.clear()
+    for b in st.body_list {
+        let base = ctx.start.get(b)
+        for j: u64 in 0u64..f.blocks[b].insts.len() {
+            let flat = base + j
+            if ops[flat] is BirOp.StorePlace { place, src: c_src } && place.projections.len() == 0 {
+                let su = place.root.to_u64()
+                if su < ctx.ns && st.cand_idx_mark.get(su) == cand_gen {
+                    let ci = st.cand_idx.get(su)
+                    if cand_bad.get(ci) { continue }
+                    let ok = b != h && st.order_mark.get(b) == order_gen && is_counter_unit_inc_store(m, ops, ctx.defs, b, flat, place.root, st.cand_bw[ci], c_src)
+                    if !ok {
+                        cand_bad.set(ci, true)
+                        alive -= 1u64
+                    } else {
+                        st.cand_writes.push(CounterWrite { cand: ci, block: b, flat })
+                        cw_off.set(ci + 1u64, cw_off.get(ci + 1u64) + 1u64)
+                    }
+                }
+            }
+        }
+    }
+    if alive == 0u64 { return .Skip }
+    if st.body_scan_rem == 0u64 { return .Exhausted }
+    .Ok
+}
+
+priv fn counter_prefix_cursors(nc: u64, mut off: buf<u64>) -> buf<u64> {
+    for ci: u64 in 1u64..nc + 1u64 { off.set(ci, off.get(ci) + off.get(ci - 1u64)) }
+    let cur = std.buf.filled<u64>(nc, 0u64)
+    for ci: u64 in 0u64..nc { cur.set(ci, off.get(ci)) }
+    cur
+}
+
+priv fn group_counter_cand_writes(nc: u64, mut cw_off: buf<u64>, cand_writes: Vec<CounterWrite>) -> Vec<CounterWrite> {
+    let cw_cur = counter_prefix_cursors(nc, mut cw_off)
+    let cw_sorted = Vec.filled(cand_writes.len(), CounterWrite { cand: 0u64, block: 0u64, flat: 0u64 })
+    for cw in cand_writes {
+        let at = cw_cur.get(cw.cand)
+        cw_sorted[at] = cw
+        cw_cur.set(cw.cand, at + 1u64)
+    }
+    cw_sorted
+}
+
+priv fn group_counter_cand_sites(nc: u64, cand_sites: Vec<CounterSite>) -> (buf<u64>, Vec<CounterSite>) {
+    let cs_off = std.buf.filled<u64>(nc + 1u64, 0u64)
+    for site in cand_sites { cs_off.set(site.cand + 1u64, cs_off.get(site.cand + 1u64) + 1u64) }
+    let cs_cur = counter_prefix_cursors(nc, mut cs_off)
+    let cs_sorted = Vec.filled(cand_sites.len(), CounterSite { cand: 0u64, block: 0u64, dst: 0u32, load_flat: 0u64 })
+    for site in cand_sites {
+        let at = cs_cur.get(site.cand)
+        cs_sorted[at] = site
+        cs_cur.set(site.cand, at + 1u64)
+    }
+    (cs_off, cs_sorted)
+}
+
+/// Checks every path through `order` writes candidate `ci` at most once and appends each site whose
+/// load precedes any write on every path to `st.loop_proved`. Returns `.Exhausted` only on budget
+/// depletion.
+priv fn prove_counter_candidate(blocks: Vec<DebugBlock>, nb: u64, h: u64, order: Vec<u64>, order_gen: u32, mut st: CounterScanState, buckets: CounterBuckets, ci: u64) -> CounterProveStep {
+    let w_gen = st.w_mark.alloc(nb, 1u64, nb)
+    for wi: u64 in buckets.cw_off.get(ci)..buckets.cw_off.get(ci + 1u64) {
+        if !take_scan_unit(mut st.body_scan_rem) { return .Exhausted }
+        let cw = buckets.cw_sorted[wi]
+        if st.w_mark.get(cw.block) == w_gen { return .Ok }
+        st.w_mark.set(cw.block, w_gen)
+        st.w_first.set(cw.block, cw.flat)
+    }
+    let in_max_gen = st.in_max_mark.alloc(nb, 1u64, nb)
+    for oi: u64 in 0u64..order.len() {
+        if !take_scan_unit(mut st.body_scan_rem) { return .Exhausted }
+        let b = order[oi]
+        let prior = st.in_max_mark.get(b) == in_max_gen
+        let has_w = st.w_mark.get(b) == w_gen
+        if prior && has_w { return .Ok }
+        if prior || has_w {
+            for ei: u64 in 0u64..blocks[b].edges.len() {
+                if !take_scan_unit(mut st.body_scan_rem) { return .Exhausted }
+                let v = blocks[b].edges[ei].to_u64()
+                if v != h && st.order_mark.get(v) == order_gen { st.in_max_mark.set(v, in_max_gen) }
+            }
+        }
+    }
+    for si: u64 in buckets.cs_off.get(ci)..buckets.cs_off.get(ci + 1u64) {
+        if !take_scan_unit(mut st.body_scan_rem) { return .Exhausted }
+        let site = buckets.cs_sorted[si]
+        let b = site.block
+        if st.in_max_mark.get(b) == in_max_gen { continue }
+        if st.w_mark.get(b) != w_gen || site.load_flat < st.w_first.get(b) { st.loop_proved.push(site.dst) }
+    }
+    .Ok
+}
+
+/// Groups candidate writes and sites into CSR buckets and proves every surviving candidate into
+/// `st.loop_proved`, returning `.Exhausted` if the scan budget runs out mid-loop so the caller
+/// abandons partial proofs for this loop.
+priv fn prove_counter_loop_candidates(blocks: Vec<DebugBlock>, nb: u64, h: u64, order: Vec<u64>, order_gen: u32, mut st: CounterScanState, cand_bad: buf<bool>, move cw_off_in: buf<u64>) -> CounterProveStep {
+    let nc = st.cand_bw.len()
+    let cw_off = cw_off_in
+    let cw_sorted = group_counter_cand_writes(nc, mut cw_off, st.cand_writes)
+    let (cs_off, cs_sorted) = group_counter_cand_sites(nc, st.cand_sites)
+    let buckets = CounterBuckets { cw_off, cw_sorted, cs_off, cs_sorted }
+    st.loop_proved.clear()
+    for ci: u64 in 0u64..nc {
+        if cand_bad.get(ci) { continue }
+        if prove_counter_candidate(blocks, nb, h, order, order_gen, mut st, buckets, ci) is .Exhausted {
+            return .Exhausted
+        }
+    }
+    .Ok
+}
+
+/// Collects, buffers, and commits the counted-wrapper nowrap proofs for one loop; a skip leaves
+/// the loop available to other proofs while budget exhaustion stops the whole function scan.
+priv fn prove_counter_nowrap_loop(
+    f: BirFunction, m: BirModule, ops: Vec<BirOp>, ctx: CounterIndex, mut st: CounterScanState,
+    hdr: CounterHeader, order: Vec<u64>, order_gen: u32, blocks: Vec<DebugBlock>, mut out: buf<u64>,
+) -> CounterScanStep {
+    let cand_gen = match collect_counter_candidates(f, m, ops, ctx, mut st, hdr, order) {
+        .Ready { cand_gen } => cand_gen
+        .Skip => return .Skip
+        .Exhausted => return .Exhausted
+    }
+    let nc = st.cand_bw.len()
+    let cand_bad = std.buf.filled<bool>(nc, false)
+    let alive = match filter_zero_init_candidates(f, ops, ctx, mut st, cand_gen, mut cand_bad) {
+        .Alive { count } => count
+        .Skip => return .Skip
+        .Exhausted => return .Exhausted
+    }
+    let cw_off = std.buf.filled<u64>(nc + 1u64, 0u64)
+    let cw_scan = CounterWriteScan { h: hdr.header, order_gen, cand_gen, alive_in: alive }
+    match collect_counter_cand_writes(f, m, ops, ctx, mut st, cw_scan, mut cand_bad, mut cw_off) {
+        .Ok => ()
+        .Skip => return .Skip
+        .Exhausted => return .Exhausted
+    }
+    // Buffer proofs for this loop so budget exhaustion abandons the whole loop without
+    // committing a partial proof, while preserving already-committed earlier loops.
+    match prove_counter_loop_candidates(blocks, ctx.nb, hdr.header, order, order_gen, mut st, cand_bad, move cw_off) {
+        .Ok => for dst in st.loop_proved { set_nowrap_add(mut out, ctx.nr, dst) }
+        .Exhausted => return .Exhausted
+    }
+    .Ok
+}
+
+/// Counted-loop checked-add `nuw`/`nsw` bitmap and scan counters (with an empty `bits` buffer
+/// when no register is proved), plus the packed flat-op bitmap of counted-loop `BufPush`es proved
+/// to have spare capacity without a grow check.
+/// Shares one reverse-edge CSR, one entry-reachability table, and generation-stamped scratch
+/// buffers across headers and candidates (avoiding O(N^2) block-sized allocations/scans), rejects
+/// predecessors unreachable from entry block `0`, and charges backedge reads, predecessor walks,
+/// latch checks, DAG ordering, body op scans, and candidate sweeps/propagation against
+/// [[compiler.COUNTER_MAX_BODY_SCAN]].
+/// `with_cap_defs` lists verified `BirFunction.def` / `BirOp.Call.callee` IDs that the caller
+/// checked are present in `m.functions`, take one `u64` capacity argument, have `fails is None`,
+/// and return a uniquely owned fresh empty `buf<T>` (or a single-field, non-union,
+/// non-`interior_mut` wrapper struct around one, such as `std.Vec<T>`) with `len == 0`,
+/// `cap >= arg0`, and a non-null pointer whenever `arg0 > 0`. `nofull_call_with_capacity_init`
+/// trusts this contract and does not re-check `m.functions`; callers must supply verified BIR
+/// functions (see `[[body_is_with_capacity_empty_in]]`).
+pub fn bounded_loop_counters_full(f: BirFunction, m: BirModule, ops: Vec<BirOp>, blocks: Vec<DebugBlock>, with_cap_defs: Vec<u32> = []) -> BoundedCounterScan {
+    let .Some(ctx) = prepare_counter_index(f, ops, blocks) else { return empty_counter_scan() }
+    let st = new_counter_scan_state()
+    let out: buf<u64> = std.buf.new()
+    let nofull_pushes: buf<u64> = std.buf.new()
+    for h: u64 in 1u64..ctx.nb {
+        if st.body_scan_rem == 0u64 { break }
+        if !ctx.has_checked_add && st.nofull_rem == 0u64 { break }
+        let e0 = ctx.h_counts.get(h)
+        let e1 = ctx.h_counts.get(h + 1u64)
+        if e0 == e1 { continue }
+        let .Some(hdr) = match_counter_header(f, m, ops, ctx, h) else { continue }
+        if ctx.plain.len() == 0u64 { ctx.plain = plain_scalar_slots(f, ops) }
+        if !ctx.plain.get(hdr.i_slot.to_u64()) { continue }
+        if ctx.pred_off.len() == 0u64 {
+            let (po, pf) = build_pred_csr(blocks)
+            ctx.pred_off = po
+            ctx.pred_from = pf
+            st.indeg = std.buf.filled<u64>(ctx.nb, 0u64)
+            st.w_first = std.buf.filled<u64>(ctx.nb, 0u64)
+            st.sw_count = std.buf.filled<u64>(ctx.ns, 0u64)
+            st.sw_flat = std.buf.filled<u64>(ctx.ns, 0u64)
+            st.cand_idx = std.buf.filled<u64>(ctx.ns, 0u64)
+        }
+        let (body_gen, latch_gen) = match collect_counter_loop_body(ctx, mut st, hdr, e0, e1) {
+            .Ready { body_gen, latch_gen } => (body_gen, latch_gen)
+            .Skip => continue
+            .Exhausted => break
+        }
+        match verify_counter_single_entry(ctx, mut st, hdr.header, body_gen, latch_gen) {
+            .Ok => ()
+            .Skip => continue
+            .Exhausted => break
+        }
+        match verify_counter_latches(blocks, mut st, hdr.header, body_gen) {
+            .Ok => ()
+            .Skip => continue
+            .Exhausted => break
+        }
+        let .Some(order) = body_dag_order(blocks, st.body_mark, body_gen, mut st.reach_mark, mut st.indeg, mut st.body_scan_rem, hdr.header, hdr.then_bb) else {
+            if st.body_scan_rem == 0u64 { break }
+            continue
+        }
+        if st.body_scan_rem == 0u64 { break }
+        // Reject loops whose backward-collected body contains blocks unreachable from `then_bb`
+        // (such as a shared dead predecessor targeting multiple latches) before scanning any ops.
+        if order.len() + 1u64 != st.body_list.len() { continue }
+        let order_gen = st.order_mark.alloc(ctx.nb, 1u64, ctx.nb)
+        for b in order { st.order_mark.set(b, order_gen) }
+        match verify_counter_index_steps(f, m, ops, ctx, mut st, hdr, body_gen, latch_gen) {
+            .Ok => ()
+            .Skip => continue
+            .Exhausted => break
+        }
+        let stop_all = false
+        if ctx.has_checked_add {
+            match prove_counter_nowrap_loop(f, m, ops, ctx, mut st, hdr, order, order_gen, blocks, mut out) {
+                .Exhausted => stop_all = true,
+                _ => ()
+            }
+        }
+        if ctx.has_buf_push && !ctx.has_setjmp && st.nofull_rem > 0u64 {
+            collect_nofull_pushes(f, m, ops, ctx, mut st, hdr, order, body_gen, with_cap_defs, mut nofull_pushes)
+        }
+        if !ctx.has_checked_add && st.nofull_rem == 0u64 { break }
+        if stop_all { break }
+    }
+    let used_nowrap = COUNTER_MAX_BODY_SCAN - st.body_scan_rem
+    let used_nofull = COUNTER_MAX_BODY_SCAN - st.nofull_rem
+    let scan_used: u64 = used_nowrap + used_nofull
+    BoundedCounterScan { bits: out, scan_used, pred_edges: st.pred_edges, nofull_pushes }
+}

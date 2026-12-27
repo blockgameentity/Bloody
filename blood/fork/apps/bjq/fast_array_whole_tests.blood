@@ -1,0 +1,522 @@
+namespace bjq;
+
+test "array sums keep full-precision decimals on the direct path" {
+    let filter = ".items | map(.ms) | add"
+    let doc = r#"{"items":[{"ms":74.71787853793244},{},{"ms":null},{"ms":-7.47e1}]}"#
+    let want = run_filter(filter, doc, true)?
+    provide { std.sys.Stdio.Capture } {
+        let ctx = make_test_ctx(filter)?
+        assert direct_at(mut ctx, doc, 0, .Document)?.is_some()
+        assert ctx.out.to_str()? == "$want\n"
+    }
+    let tiny = b"[9007199254740993,-9007199254740992,5e-324]"
+    assert fast_arr_accepts("add", tiny)?
+    assert run_doc_bytes("add", tiny, Format { compact: true, sorted: false }, .Json)? == "5e-324\n"
+    assert !fast_arr_accepts("add", b"[1,1e+]")?
+    assert !fast_arr_accepts("add", b"[1,1e309]")?
+    assert !fast_arr_accepts("add", b"[1e308,1e308]")?
+}
+
+test "whole-file direct read, 2-word SWAR stop_at, rollback, and relaxed-JSON line tracking preserve jq parity" {
+    // 2-word SWAR stop_at boundary check (lengths 7..9, 15..17, plus escape/non-ASCII/control in word 2 with >= 16 bytes after opening quote).
+    assert scan_ok(b"\"1234567\"") && scan_ok(b"\"12345678\"") && scan_ok(b"\"123456789\"")
+    assert scan_ok(b"\"123456789012345\"") && scan_ok(b"\"1234567890123456\"") && scan_ok(b"\"12345678901234567\"")
+    assert scan_esc(b"\"12345678\\n9012345678\"") && scan_ok("\"12345678é012345678\"")
+    assert scan_bad([34u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 1u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 34u8])
+
+    // Verify fast_array_at actually returns Fallback (and rolls back speculative output) on a late object field.
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, TestHost } {
+        let ast: Ast = parse_query(".items[].name", [])?
+        let ctx: Ctx = make_ctx(move ast, RunOptions { fmt: Format { compact: false, sorted: false }, style: EmitStyle.Raw, slurp: false })
+        assert ctx.direct is DirectPlan.Array { .. }
+        let late_doc: [u8] = b"{\"items\":[{\"name\":\"item00001\"},{\"name\":{}}]}"
+        assert direct_at(mut ctx, late_doc, 0u64, Boundary.Document)?.is_none()
+        assert ctx.out.len() == 0u64
+        let bad_sep: [u8] = b"{\"items\":[{\"name\":\"item00001\"},;]}"
+        assert direct_at(mut ctx, bad_sep, 0u64, Boundary.Document)?.is_none()
+        assert ctx.out.len() == 0u64
+    }
+
+    provide { std.sys.MemFs } {
+        // Duplicate keys + > IN_CHUNK (64 KiB) body so cursor buffer capacity distinguishes streaming vs whole-file buffering.
+        let big_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80_000u64)
+        big_b.push_str("{\"items\":[")
+        let want_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_000u64)
+        for idx in 0u64..1500u64 {
+            if idx > 0u64 { big_b.push_byte(',') }
+            big_b.push_str("{\"abcdefgh\":\"item00001\",\"abcdefgh\":\"item00002\"}")
+            want_b.push_str("item00002\n")
+        }
+        big_b.push_str("]}")
+        let body: str = big_b.to_str()?
+        let want: str = want_b.to_str()?
+        assert body.len > IN_CHUNK
+        std.sys.write_text("cap.json", body)?
+        for cap in [body.len - 1u64, body.len, body.len + 1u64] {
+            provide { std.sys.Stdio.Capture, TestHost } {
+                let ast: Ast = parse_query(".items[].abcdefgh", [])?
+                let ctx: Ctx = make_ctx(move ast, RunOptions { fmt: Format { compact: false, sorted: false }, style: EmitStyle.Raw, slurp: false })
+                assert ctx.direct is DirectPlan.Array { .. }
+                let cur: Cursor = Cursor.with_depth(ctx.depth_cap)
+                read_file_with_hint_cap(std.path.OsPath.from_str("cap.json"), mut cur, mut ctx, cap)?
+                if cap < body.len { assert cur.buf.cap() == IN_CHUNK } else { assert cur.buf.cap() >= body.len + std.sys.READ_SPARE }
+                flush(mut ctx)?
+                assert std.sys.Stdio.Capture.stdout_text()? == want
+            }
+        }
+
+        // Late rollback after plain items: object-valued field forces fallback; output is emitted once (no duplicates).
+        std.sys.write_text("late.json", "{\"items\":[{\"name\":\"item00001\"},{\"name\":{\"a\":1}},{\"name\":\"line\\ntwo\"},{}]}")?
+        let (rc1, out1, err1) = cli_text("", ["-r", ".items[].name", "late.json"])?
+        assert rc1 == 0u8 && err1 == "" && out1 == "item00001\n{\n  \"a\": 1\n}\nline\ntwo\nnull\n"
+
+        // Malformed array separator after a valid plain item triggers fast_array_at rollback and zero partial stdout.
+        std.sys.write_text("bad.json", "{\"items\":[{\"name\":\"item00001\"},;]}")?
+        let (rc2, out2, _) = cli_text("", ["-r", ".items[].name", "bad.json"])?
+        assert rc2 != 0u8 && out2 == ""
+
+        // BOM + multi-document NDJSON cleanly falls back from Boundary.Document to multi-doc framing.
+        std.sys.write_text("nd.json", "\u{feff}{\"items\":[{\"name\":\"p\"}]}\n{\"items\":[{\"name\":\"q\"}]}\n")?
+        let (rc3, out3, err3) = cli_text("", ["-r", ".items[].name", "nd.json"])?
+        assert rc3 == 0u8 && err3 == "" && out3 == "p\nq\n"
+
+        // Raw control byte inside key matching an escaped filter key is rejected.
+        std.sys.write_text("ctrl.json", "[{\"a\nb\":\"x\"}]")?
+        let (rc4, _, _) = cli_text("", ["-r", ".[][\"a\\nb\"]", "ctrl.json"])?
+        assert rc4 != 0u8
+
+        // Whole-file direct plan (Identity) on many relaxed-JSON lines stays linear and keeps exact line/column.
+        let nan_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1200u64)
+        for _ in 0u64..200u64 { nan_buf.push_bytes(b"NaN\n") }
+        nan_buf.push_bytes(b"  @\n")
+        std.sys.write_text("nan.json", nan_buf.to_str()?)?
+        // Compact Identity on multi-doc file keeps .Chunk framing (does not force .Document rollback).
+        std.sys.write_text("multi.json", "[1,2,3]\n{\"k\":4}\n")?
+        let (rcm, outm, errm) = cli_text("", ["-c", ".", "multi.json"])?
+        assert rcm == 0u8 && errm == "" && outm == "[1,2,3]\n{\"k\":4}\n"
+
+        let (rc5, _, err5) = cli_text("", ["-c", ".", "nan.json"])?
+        assert rc5 != 0u8 && err5 == "jq: parse error: Invalid numeric literal at line 202, column 0\n"
+    }
+}
+
+test "single-pass pretty identity, keys|length, array-direct map, DupScratch bounds, and --stream fast scan" {
+    provide { std.sys.MemFs } {
+        // keys | length and keys_unsorted | length on containers, duplicates, and non-container errors.
+        std.sys.write_text("kl_arr.json", "[1,2,3,4]\n")?
+        std.sys.write_text("kl_obj.json", "{\"a\":1,\"b\":2,\"a\":3}\n")?
+        std.sys.write_text("kl_esc.json", "{\"a\\u0062\":1,\"ab\":2}\n")?
+        std.sys.write_text("kl_str.json", "\"hello\"\n")?
+        let (r1, o1, e1) = cli_text("", ["keys | length", "kl_arr.json"])?
+        assert r1 == 0u8 && e1 == "" && o1 == "4\n"
+        let (r2, o2, e2) = cli_text("", ["keys | length", "kl_obj.json"])?
+        assert r2 == 0u8 && e2 == "" && o2 == "2\n"
+        let (r3, o3, e3) = cli_text("", ["keys_unsorted | length", "kl_esc.json"])?
+        assert r3 == 0u8 && e3 == "" && o3 == "1\n"
+        let (r4, o4, e4) = cli_text("", ["keys | length", "kl_str.json"])?
+        assert r4 == 5u8 && o4 == "" && e4.len > 0u64
+
+        // Complete root-array map/projection takes direct ArrayFastPlan and falls back cleanly on duplicates / multi-doc.
+        std.sys.write_text("map_ok.json", "[{\"id\":1,\"score\":60},{\"id\":2,\"score\":10},{\"id\":3,\"score\":80}]\n")?
+        std.sys.write_text("map_dup.json", "[{\"id\":1,\"score\":60,\"id\":9}]\n")?
+        std.sys.write_text("map_multi.json", "[{\"score\":60}]\n[{\"score\":70}]\n")?
+        let (m1, mo1, me1) = cli_text("", ["-c", "map(select(.score > 50))", "map_ok.json"])?
+        assert m1 == 0u8 && me1 == "" && mo1 == "[{\"id\":1,\"score\":60},{\"id\":3,\"score\":80}]\n"
+        let (m2, mo2, me2) = cli_text("", ["-c", "[.[] | {id, score}]", "map_dup.json"])?
+        assert m2 == 0u8 && me2 == "" && mo2 == "[{\"id\":9,\"score\":60}]\n"
+        let (m3, mo3, me3) = cli_text("", ["-c", "map(select(.score > 50))", "map_multi.json"])?
+        assert m3 == 0u8 && me3 == "" && mo3 == "[{\"score\":60}]\n[{\"score\":70}]\n"
+
+        // Single-pass pretty identity on multi-doc NDJSON, escaped duplicate keys, and wide (>16 key) objects + depth > 8 growth.
+        std.sys.write_text("pretty_nd.jsonl", "{\"a\":1}\n{\"a\\u0062\":1,\"ab\":2}\n{\"ab\":1,\"a\\u0062\":2}\n")?
+        let (p1, po1, pe1) = cli_text("", [".", "pretty_nd.jsonl"])?
+        assert p1 == 0u8 && pe1 == "" && po1 == "{\n  \"a\": 1\n}\n{\n  \"ab\": 2\n}\n{\n  \"ab\": 2\n}\n"
+
+        let wide: std.bytes.Bytes = std.bytes.Bytes.new()
+        wide.push_byte('{')
+        for i in 0u64..18u64 {
+            if i > 0u64 { wide.push_byte(',') }
+            wide.push_str("\"k")
+            wide.push_u64(i)
+            wide.push_str("\":")
+            wide.push_u64(i)
+        }
+        wide.push_str(",\"k16\":99}\n")
+        std.sys.write_text("wide16.json", wide.to_str()?)?
+        let (w1, wo1, we1) = cli_text("", ["-c", "length", "wide16.json"])?
+        assert w1 == 0u8 && we1 == "" && wo1 == "18\n"
+
+        let deep_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0u64..35u64 { deep_b.push_str("{\"a\":") }
+        deep_b.push_byte('1')
+        for _ in 0u64..35u64 { deep_b.push_byte('}') }
+        let deep_s: str = deep_b.to_str()?
+        std.sys.write_text("deep35.json", deep_s)?
+        let (d1, do1, de1) = cli_text("", ["-c", ".", "deep35.json"])?
+        assert d1 == 0u8 && de1 == "" && do1 == deep_s.concat("\n")
+
+        // --stream cached line tracking and fast token scan parity (via pull_results since TestHost.refill returns EOF).
+        assert pull_results("inputs | [input_line_number, .]", "[1,2,3]\n[4]\n", .Events, false)?
+            == "[[1,[[0],1]],[1,[[1],2]],[1,[[2],3]],[1,[[2]]],[2,[[0],4]],[2,[[0]]]]"
+        assert pull_results("inputs | [input_line_number, .]", "[1,2]", .Events, false)?
+            == "[[0,[[0],1]],[0,[[1],2]],[0,[[1]]]]"
+        assert pull_results("inputs", "{\"a\":\"\",\"b\":true,\"c\":false,\"d\":null,\"e\":0}", .Events, false)?
+            == "[[[\"a\"],\"\"],[[\"b\"],true],[[\"c\"],false],[[\"d\"],null],[[\"e\"],0],[[\"e\"]]]"
+    }
+}
+test "fast template, pair add, recurse strings, set path, group hit, count, and 33-key dup parity" {
+    provide { std.sys.MemFs } {
+        // @csv, @tsv, and string interpolation (including null, missing, escape fallback, and container error).
+        let rows = "[{\"id\":1,\"name\":\"a\",\"ok\":true},{\"id\":2,\"name\":null,\"ok\":false},{\"id\":-3}]\n"
+        assert cli_text(rows, ["-r", ".[] | [.id, .name, .ok] | @csv"])? == (0u8, "1,\"a\",true\n2,,false\n-3,,\n", "")
+        assert cli_text(rows, ["-r", ".[] | [.id, .name] | @tsv"])? == (0u8, "1\ta\n2\t\n-3\t\n", "")
+        assert cli_text(rows, ["-r", ".[] | \"\\(.id): \\(.name)\""])? == (0u8, "1: a\n2: null\n-3: null\n", "")
+        assert cli_text("[{\"id\":1,\"name\":\"q\\\"w\"}]\n", ["-r", ".[] | [.id, .name] | @csv"])? == (0u8, "1,\"q\"\"w\"\n", "")
+        assert cli_text("[{\"id\":1,\"name\":\"x\\ny\\u00e9\\uD83D\\uDE00\"}]\n", ["-r", ".[] | \"\\(.id)=\\(.name)\""])? == (0u8, "1=x\nyé😀\n", "")
+        let (rc_csv_err, _, _) = cli_text("[{\"id\":[1]}]\n", ["-r", ".[] | [.id] | @csv"])?
+        assert rc_csv_err == 5u8
+
+        // map(.a * .b) | add (empty, single, multi, minus-zero, and missing-key fallback error).
+        assert cli_text("[]", ["map(.p * .q) | add"])? == (0u8, "null\n", "")
+        assert cli_text("[{\"p\":2.0,\"q\":3}]", ["map(.p * .q) | add"])? == (0u8, "6\n", "")
+        assert cli_text("[{\"p\":1.5,\"q\":2},{\"p\":-1,\"q\":4}]", ["map(.p * .q) | add"])? == (0u8, "-1\n", "")
+        let (rc_mul_err, _, _) = cli_text("[{\"p\":1}]", ["map(.p * .q) | add"])?
+        assert rc_mul_err == 5u8
+
+        // .. | strings (plain, escaped, duplicate-key fallback, empty -e exit 4, and scalar string).
+        assert cli_text("{\"a\":\"x\",\"b\":[1,\"y\\nz\",{\"c\":\"w\"}]}", ["-r", ".. | strings"])? == (0u8, "x\ny\nz\nw\n", "")
+        assert cli_text("{\"a\":\"old\",\"a\":\"new\"}", ["-r", ".. | strings"])? == (0u8, "new\n", "")
+        assert cli_text("[1,true,null]", ["-re", ".. | strings"])? == (4u8, "", "")
+        assert cli_text("\"\"", ["-re", ".. | strings"])? == (0u8, "\n", "")
+
+        // .a.b.c = <lit> (existing, missing nested, empty object, duplicate key fallback, non-object fallback).
+        assert cli_text("{\"a\":{\"b\":{\"c\":0,\"d\":2}},\"z\":[1,2]}", ["-c", ".a.b.c = 1"])? == (0u8, "{\"a\":{\"b\":{\"c\":1,\"d\":2}},\"z\":[1,2]}\n", "")
+        assert cli_text("{\"z\":1}", ["-c", ".a.b = \"hi\""])? == (0u8, "{\"z\":1,\"a\":{\"b\":\"hi\"}}\n", "")
+        assert cli_text("{}", ["-c", ".a.b = true"])? == (0u8, "{\"a\":{\"b\":true}}\n", "")
+        assert cli_text("{\"a\":{\"c\":1,\"c\":2}}", ["-c", ".a.c = 9"])? == (0u8, "{\"a\":{\"c\":9}}\n", "")
+        assert cli_text("{\"a\":null}", ["-c", ".a.b = 1"])? == (0u8, "{\"a\":{\"b\":1}}\n", "")
+        let (rc_set_err, _, _) = cli_text("{\"a\":1}", ["-c", ".a.b = 2"])?
+        assert rc_set_err == 5u8
+
+        // group_by fast-hit path (existing groups, null/missing, predicate key fallback, and last-element fallback).
+        let gs = "[{\"k\":\"a\",\"v\":1},{\"k\":\"b\",\"v\":2},{\"k\":\"a\",\"v\":3},{\"v\":4},{\"k\":null,\"v\":5}]"
+        assert cli_text(gs, ["-c", "group_by(.k) | map({k:.[0].k,n:length})"])? == (0u8, "[{\"k\":null,\"n\":2},{\"k\":\"a\",\"n\":2},{\"k\":\"b\",\"n\":1}]\n", "")
+        assert cli_text(gs, ["-c", "group_by(.k) | map(.[-1].v)"])? == (0u8, "[5,3,2]\n", "")
+        assert cli_text(gs, ["-c", "group_by(select(.v > 1) | .k) | map(length)"])? == (0u8, "[1,2,1,1]\n", "")
+
+        // Fast streaming count (negatives, floats, -0, trailing comma error, -s length).
+        assert cli_text("[-1,0,-0,2.5,-3.14,1e2]", ["length"])? == (0u8, "6\n", "")
+        assert cli_text("{\"a\":1}{\"b\":[2,3]}\"hi\"", ["-s", "length"])? == (0u8, "3\n", "")
+        let (rc_len_err, _, _) = cli_text("[1,]", ["length"])?
+        assert rc_len_err == 5u8
+
+        // 33-key object crosses DUP_SMALL_CAP=32 into HT, plus 8-byte prefix tie and NUL key ordering.
+        let b33: std.bytes.Bytes = std.bytes.Bytes.new()
+        b33.push_byte('{')
+        for idx in 0u64..33u64 {
+            if idx > 0u64 { b33.push_byte(',') }
+            let k: u64 = 32u64 - idx
+            b33.push_str("\"prefix00_")
+            if k < 10u64 { b33.push_byte('0') }
+            b33.push_u64(k)
+            b33.push_str("\":1")
+        }
+        b33.push_str(",\"prefix00_17\":2}")
+        assert cli_text(b33.to_str()?, ["length"])? == (0u8, "33\n", "")
+        assert cli_text("{\"a\":\"1\",\"ab\":\"2\",\"aa\":\"3\"}", ["-c", "keys"])? == (0u8, "[\"a\",\"aa\",\"ab\"]\n", "")
+
+        // Adaptive low-selectivity select (35+ rows, <25% hit, plus duplicate key inside hit).
+        let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+        for idx in 0u64..50u64 {
+            if idx == 40u64 { sb.push_str("{\"s\":\"err\",\"s\":\"err\",\"i\":40}\n") }
+            else { sb.push_str("{\"s\":\"ok\",\"i\":"); sb.push_u64(idx); sb.push_str("}\n") }
+        }
+        assert cli_text(sb.to_str()?, ["-c", "select(.s == \"err\")"])? == (0u8, "{\"s\":\"err\",\"i\":40}\n", "")
+        // map([.a] | @csv|@tsv) | length must reject container cells on the whole-file path (exit 5).
+        std.sys.write_text("bad_csv.json", "[{\"a\":[1]}]\n")?
+        let (rc_cnt_csv, _, _) = cli_text("", ["-r", "map([.a] | @csv) | length", "bad_csv.json"])?
+        assert rc_cnt_csv == 5u8
+        let (rc_cnt_tsv, _, _) = cli_text("", ["-r", "map([.a] | @tsv) | length", "bad_csv.json"])?
+        assert rc_cnt_tsv == 5u8
+        let (rc_cnt_j, _, _) = cli_text("", ["-j", "map([.a] | @csv) | length", "bad_csv.json"])?
+        assert rc_cnt_j == 5u8
+        std.sys.write_text("ok_csv.json", "[{\"a\":1},{\"a\":\"x\"}]\n")?
+        assert cli_text("", ["-r", "map([.a] | @csv) | length", "ok_csv.json"])? == (0u8, "2\n", "")
+    }
+}
+test "fast decimal sort, by-key, sorted identity, iterate, array/pair/type, recurse, setpath, and SIMD nl parity" {
+    // SIMD newline counter across all AVX2 boundary lengths 0..66.
+    for len in 0u64..67u64 {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        let want: u64 = 0u64
+        for j in 0u64..len {
+            let b: u8 = if j == 0u64 || j == 31u64 || j == 32u64 || j == 63u64 || j % 7u64 == 3u64 { '\n' } else { 'a' }
+            if b == '\n' { want += 1u64 }
+            buf.push_byte(b)
+        }
+        assert count_nl_fast(buf.view_of()) == want
+    }
+    provide { std.sys.MemFs } {
+        // Decimal sort & unique (whole-file path past SlurpPlan.Collect): -0/0, 1/1.0/1e0 stability, >7-digit ties, 1e309, >16382 exp fallback, multi-doc.
+        std.sys.write_text("s1.json", "[3,1,-2,0,-10]")?
+        assert cli_text("", ["-c", "sort", "s1.json"])? == (0u8, "[-10,-2,0,1,3]\n", "")
+        std.sys.write_text("s2.json", "[-0,0,1.0,1,1e0,1.0000002,1.0000001,-1.0000001,-1.0000002,1e309,1e20000,1e-20000]")?
+        assert cli_text("", ["-c", "sort", "s2.json"])? == (0u8, "[-1.0000002,-1.0000001,-0,0,1E-20000,1.0,1,1,1.0000001,1.0000002,1E+309,1E+20000]\n", "")
+        std.sys.write_text("s3.json", "[0,-0,1.5,1.50,15e-1]")?
+        assert cli_text("", ["-c", "sort", "s3.json"])? == (0u8, "[0,-0,1.5,1.50,1.5]\n", "")
+        assert cli_text("", ["-c", "unique", "s3.json"])? == (0u8, "[0,1.5]\n", "")
+        // >32 elements sharing identical top40 prefix trigger the O(N log N) sort_by tie branch.
+        let s4: std.bytes.Bytes = std.bytes.Bytes.new()
+        s4.push_byte('[')
+        for k in 0u64..40u64 {
+            if k > 0u64 { s4.push_byte(',') }
+            s4.push_str("1.0000000")
+            let d: u64 = 39u64 - k
+            if d < 10u64 { s4.push_byte('0') }
+            s4.push_u64(d)
+        }
+        s4.push_byte(']')
+        std.sys.write_text("s4.json", s4.to_str()?)?
+        let (rc_s4, out_s4, _) = cli_text("", ["-c", "sort | .[0]", "s4.json"])?
+        assert rc_s4 == 0u8 && out_s4 == "1.000000000\n"
+        let (rc_s4b, out_s4b, _) = cli_text("", ["-c", "sort", "s4.json"])?
+        assert rc_s4b == 0u8 && out_s4b.len > 400u64
+        std.sys.write_text("s5.json", "[2,1] [4,3]")?
+        assert cli_text("", ["-c", "sort", "s5.json"])? == (0u8, "[1,2]\n[3,4]\n", "")
+
+        // sort_by / group_by (numeric, string, nested path, ties, empty, mixed/missing/dup/whitespace fallback).
+        std.sys.write_text("bk1.json", "[{\"k\":2,\"i\":0},{\"k\":1.0,\"i\":1},{\"k\":1,\"i\":2},{\"k\":-3,\"i\":3}]")?
+        assert cli_text("", ["-c", "sort_by(.k)", "bk1.json"])? == (0u8, "[{\"k\":-3,\"i\":3},{\"k\":1.0,\"i\":1},{\"k\":1,\"i\":2},{\"k\":2,\"i\":0}]\n", "")
+        assert cli_text("", ["-c", "group_by(.k)", "bk1.json"])? == (0u8, "[[{\"k\":-3,\"i\":3}],[{\"k\":1.0,\"i\":1},{\"k\":1,\"i\":2}],[{\"k\":2,\"i\":0}]]\n", "")
+        std.sys.write_text("bk2.json", "[{\"u\":{\"c\":\"abcdefg2\"},\"i\":0},{\"u\":{\"c\":\"abcdefg1\"},\"i\":1},{\"u\":{\"c\":\"abcdefg1\"},\"i\":2}]")?
+        assert cli_text("", ["-c", "sort_by(.u.c)", "bk2.json"])? == (0u8, "[{\"u\":{\"c\":\"abcdefg1\"},\"i\":1},{\"u\":{\"c\":\"abcdefg1\"},\"i\":2},{\"u\":{\"c\":\"abcdefg2\"},\"i\":0}]\n", "")
+        std.sys.write_text("bk_mix.json", "[{\"k\":\"b\"},{\"k\":1},{},{\"k\":1}]")?
+        assert cli_text("", ["-c", "sort_by(.k)", "bk_mix.json"])? == (0u8, "[{},{\"k\":1},{\"k\":1},{\"k\":\"b\"}]\n", "")
+        std.sys.write_text("bk_dup.json", "[{\"k\":2,\"k\":1},{\"k\":0}]")?
+        assert cli_text("", ["-c", "sort_by(.k)", "bk_dup.json"])? == (0u8, "[{\"k\":0},{\"k\":1}]\n", "")
+        std.sys.write_text("bk_emp.json", "[]")?
+        assert cli_text("", ["-c", "sort_by(.k)", "bk_emp.json"])? == (0u8, "[]\n", "")
+        assert cli_text("", ["-c", "group_by(.k)", "bk_emp.json"])? == (0u8, "[]\n", "")
+
+        // Compact sorted-keys identity (-cS .): nested, escaped values, dup/escaped-key fallback, 64 vs 65 keys, scalar.
+        assert cli_text("{\"b\":{\"z\":1,\"a\":2},\"a\":[{\"y\":\"\\u0041\",\"x\":1e2}]}", ["-cS", "."])? == (0u8, "{\"a\":[{\"x\":1E+2,\"y\":\"A\"}],\"b\":{\"a\":2,\"z\":1}}\n", "")
+        assert cli_text("{\"b\":1,\"a\":2,\"b\":3}", ["-cS", "."])? == (0u8, "{\"a\":2,\"b\":3}\n", "")
+        assert cli_text("{\"b\":1,\"\\u0061\":2}", ["-cS", "."])? == (0u8, "{\"a\":2,\"b\":1}\n", "")
+        assert cli_text("\"hi\"", ["-rS", "."])? == (0u8, "hi\n", "")
+        let w65: std.bytes.Bytes = std.bytes.Bytes.new()
+        w65.push_byte('{')
+        for k in 0u64..65u64 {
+            if k > 0u64 { w65.push_byte(',') }
+            w65.push_str("\"k")
+            let d: u64 = 64u64 - k
+            if d < 10u64 { w65.push_byte('0') }
+            w65.push_u64(d)
+            w65.push_str("\":")
+            w65.push_u64(d)
+        }
+        w65.push_byte('}')
+        assert cli_text(w65.to_str()?, ["-cS", "."])?.0 == 0u8
+
+        // Bare .[] streaming, | type, array construct, pair emit, and interpolation coexistence.
+        std.sys.write_text("arr.json", "[{\"a\":2,\"b\":3,\"s\":\"hi\",\"o\":{\"x\":1}},{\"a\":0,\"b\":-1}]")?
+        assert cli_text("", ["-c", ".[]", "arr.json"])? == (0u8, "{\"a\":2,\"b\":3,\"s\":\"hi\",\"o\":{\"x\":1}}\n{\"a\":0,\"b\":-1}\n", "")
+        assert cli_text("", ["-r", ".[] | .s | type", "arr.json"])? == (0u8, "string\nnull\n", "")
+        assert cli_text("", ["-c", "map([.a, .b, .s, .missing, 9, null, true])", "arr.json"])? == (0u8, "[[2,3,\"hi\",null,9,null,true],[0,-1,null,null,9,null,true]]\n", "")
+        assert cli_text("", ["-c", "map(.a * .b)", "arr.json"])? == (0u8, "[6,-0]\n", "")
+        assert cli_text("", ["-c", "map(.a + .b)", "arr.json"])? == (0u8, "[5,-1]\n", "")
+        assert cli_text("", ["-r", ".[] | \"\\(.a):\\(.b)\"", "arr.json"])? == (0u8, "2:3\n0:-1\n", "")
+        assert cli_text("{\"a\":\"x\",\"b\":\"y\"}", ["-c", ".a + .b"])? == (0u8, "\"xy\"\n", "")
+        let (rc_te, _, _) = cli_text("[1]", ["-r", ".[] | .a | type"])?
+        assert rc_te == 5u8
+
+        // .. | numbers / booleans / nulls / scalars with -e truthiness and dup-key fallback.
+        let rec = "{\"a\":1,\"b\":[1e2,true,false,null,\"s\"]}"
+        assert cli_text(rec, ["-c", ".. | numbers"])? == (0u8, "1\n1E+2\n", "")
+        assert cli_text(rec, ["-ce", ".. | booleans"])? == (1u8, "true\nfalse\n", "")
+        assert cli_text(rec, ["-ce", ".. | nulls"])? == (1u8, "null\n", "")
+        assert cli_text("{\"a\":1,\"a\":2}", ["-c", ".. | numbers"])? == (0u8, "2\n", "")
+        assert cli_text("42", ["-ce", ".. | numbers"])? == (0u8, "42\n", "")
+        assert cli_text("42", ["-ce", ".. | booleans"])? == (4u8, "", "")
+
+        // setpath fast path & fallbacks.
+        assert cli_text("{\"a\":{\"b\":0,\"c\":2}}", ["-c", "setpath([\"a\",\"b\"]; 7)"])? == (0u8, "{\"a\":{\"b\":7,\"c\":2}}\n", "")
+        assert cli_text("{}", ["-c", "setpath([\"a\",\"b\"]; \"ok\")"])? == (0u8, "{\"a\":{\"b\":\"ok\"}}\n", "")
+        assert cli_text("null", ["-c", "setpath([\"a\"]; 1)"])? == (0u8, "{\"a\":1}\n", "")
+        assert cli_text("{}", ["-c", "setpath([]; 1)"])? == (0u8, "1\n", "")
+        assert cli_text("{\"a\":null}", ["-c", "setpath([\"a\",\"b\"]; 1)"])? == (0u8, "{\"a\":{\"b\":1}}\n", "")
+
+        // Integer fast arithmetic & range boundaries + escaped string canonicalization.
+        assert cli_text("", ["-nc", "[0 * -1, -1 * 0, -0 + 0, 9007199254740992 + 1, (range(3) | {i: ., s: (. * 2)})]"])?
+            == (0u8, "[-0,-0,0,9007199254740992,{\"i\":0,\"s\":0},{\"i\":1,\"s\":2},{\"i\":2,\"s\":4}]\n", "")
+        assert cli_text("{\"t\":\"\\u0041\\/\\n\\u00e9\\uD83D\\uDE00\\u001f\"}", ["-c", ".t"])?
+            == (0u8, "\"A/\\né😀\\u001f\"\n", "")
+
+        // R2: MapCount rejects fallible Pair emits (with/without -s), compact map(.a * .b) stays direct,
+        // fast_slurp_at count_only rejects Pair plans, terminal .Collect restricts owned dispatch to .Single,
+        // and --unbuffered excludes DocFast.RecurseKind.
+        assert cli_text("[{\"a\":1,\"b\":\"x\"}]", ["map(.a + .b) | length"])?.0 == 5u8
+        assert cli_text("{\"a\":1,\"b\":\"x\"}", ["-s", "map(.a + .b) | length"])?.0 == 5u8
+        assert cli_text("[{\"a\":1,\"b\":\"x\"}]", ["map(.a * .b) | length"])? == (0u8, "1\n", "")
+        assert cli_text("[{\"a\":\"x\",\"b\":\"y\"}]", ["map(.a * .b) | length"])?.0 == 5u8
+        assert cli_text("[{\"a\":true,\"b\":2}]", ["map(.a * .b) | length"])?.0 == 5u8
+        assert cli_text("{\"a\":true,\"b\":2}", ["map(.a * .b) | length"])?.0 == 5u8
+        assert cli_text("{\"a\":true,\"b\":2}", ["-s", "map(.a * .b) | length"])?.0 == 5u8
+        assert cli_text("{\"a\":true,\"b\":2}", ["-s", "map(.a + .b) | length"])?.0 == 5u8
+        assert cli_text("[{\"a\":1,\"b\":\"x\"}]", ["[.[] | .a - .b] | length"])?.0 == 5u8
+        let cfmt = Format { compact: true, sorted: false }
+        let p_arith = make_ctx(parse_query("map(.a * .b)", [])?, RunOptions { fmt: cfmt, style: EmitStyle.Json, slurp: false })
+        assert p_arith.direct is DirectPlan.Array { .. }
+        let p_cnt = make_ctx(parse_query("map(.a + .b) | length", [])?, RunOptions { fmt: cfmt, style: EmitStyle.Json, slurp: true })
+        assert p_cnt.row_fast is .None
+        let pair_ast = parse_query(".a + .b", [])?
+        let .Some(pair_fp) = fast_plan_of(pair_ast, pair_ast.root, cfmt, EmitStyle.Json) else { fail runtime("missing pair plan") }
+        let sl: Vec<Span> = make_slots(pair_fp.slot_count); let dp: DupScratch = make_dup_scratch()
+        let cnt: u64 = 0u64; let held: buf<Value> = std.buf.new<Value>(); let shallow: bool = true
+        assert fast_slurp_at(b"{\"a\":1,\"b\":\"x\"}", 0u64, pair_fp, mut sl, mut dp, true, mut cnt, mut held, mut shallow) is .None && cnt == 0u64
+        assert cli_text("", ["-nc", "[99, (try (range(1) | recurse(error(\"boom\"))) catch .)]"])? == (0u8, "[99,0,\"boom\"]\n", "")
+        assert cli_text(rec, ["-c", "--unbuffered", ".. | numbers"])? == (0u8, "1\n1E+2\n", "")
+        assert direct_plan(parse_query(".. | numbers", [])?, RunOptions { fmt: cfmt, style: EmitStyle.Json, slurp: false, unbuffered: false }) is DirectPlan.Document { .. }
+        assert direct_plan(parse_query(".. | numbers", [])?, RunOptions { fmt: cfmt, style: EmitStyle.Json, slurp: false, unbuffered: true }) is DirectPlan.General
+
+        // EditPath (Set/Del/Arith, single & per-elem), reduce sum, MapNum, FieldOp, pretty -S,
+        // to_entries | from_entries object identity, and fast integer range (including -0 & UTF-8 guards).
+        assert cli_text("{\"a\":1,\"tmp\":2,\"b\":3}", ["-c", "del(.tmp)"])? == (0u8, "{\"a\":1,\"b\":3}\n", "")
+        assert cli_text("{\"tmp\":1,\"a\":\"\\u0041\"}", ["-c", "del(.tmp)"])? == (0u8, "{\"a\":\"A\"}\n", "")
+        assert cli_text("{\"tmp\":1}", ["-c", "del(.tmp)"])? == (0u8, "{}\n", "")
+        assert cli_text("{\"a\":{\"b\":1,\"c\":2}}", ["-c", "del(.a.b)"])? == (0u8, "{\"a\":{\"c\":2}}\n", "")
+        assert cli_text("{\"a\":null}", ["-c", "del(.a.b)"])? == (0u8, "{\"a\":null}\n", "")
+        assert cli_text("{}", ["-c", "del(.a.b)"])? == (0u8, "{}\n", "")
+        assert cli_text("{\"a\":1}", ["-c", "del(.a.b)"])?.0 == 5u8
+        assert cli_text("[{\"tmp\":1},{\"a\":2,\"tmp\":3},{}]", ["-c", "map(del(.tmp))"])? == (0u8, "[{},{\"a\":2},{}]\n", "")
+        assert cli_text("[{\"a\":{\"b\":1}}]", ["-c", "del(.[].a.b)"])? == (0u8, "[{\"a\":{}}]\n", "")
+        assert cli_text("{}", ["-c", ".x += 1"])? == (0u8, "{\"x\":1}\n", "")
+        assert cli_text("{}", ["-c", ".x += 1.0"])? == (0u8, "{\"x\":1.0}\n", "")
+        assert cli_text("{\"x\":null}", ["-c", ".x += 1"])? == (0u8, "{\"x\":1}\n", "")
+        assert cli_text("{\"x\":-0}", ["-c", ".x += 1"])? == (0u8, "{\"x\":1}\n", "")
+        assert cli_text("{\"x\":-3}", ["-c", ".x *= 0"])? == (0u8, "{\"x\":-0}\n", "")
+        assert cli_text("{\"x\":9007199254740992}", ["-c", ".x += 1"])? == (0u8, "{\"x\":9007199254740992}\n", "")
+        assert cli_text("{}", ["-c", ".x -= 1"])?.0 == 5u8
+        assert cli_text("{\"x\":\"s\"}", ["-c", ".x += 1"])?.0 == 5u8
+        assert cli_text("[{\"s\":1},{\"s\":2.5}]", ["-c", ".[].s += 1"])? == (0u8, "[{\"s\":2},{\"s\":3.5}]\n", "")
+        assert cli_text("[{\"s\":4}]", ["-c", "map(.s |= . * 2)"])? == (0u8, "[{\"s\":8}]\n", "")
+        assert cli_text("[]", ["-c", "reduce .[] as \u{24}x (0; . + \u{24}x)"])? == (0u8, "0\n", "")
+        assert cli_text("[]", ["-ce", "reduce .[] as \u{24}x (0; . + \u{24}x)"])?.0 == 0u8
+        assert cli_text("[]", ["-c", "reduce .[] as \u{24}x (0.0; . + \u{24}x)"])? == (0u8, "0.0\n", "")
+        assert cli_text("[1.0]", ["-c", "reduce .[] as \u{24}x (0; . + \u{24}x)"])? == (0u8, "1\n", "")
+        assert cli_text("[-0,-0]", ["-c", "reduce .[] as \u{24}x (0; . + \u{24}x)"])? == (0u8, "0\n", "")
+        assert cli_text("[null,1,2.5]", ["-c", "reduce .[] as \u{24}x (0; . + \u{24}x)"])? == (0u8, "3.5\n", "")
+        assert cli_text("{\"a\":1,\"b\":2}", ["-c", "reduce .[] as \u{24}x (0; . + \u{24}x)"])? == (0u8, "3\n", "")
+        assert cli_text("[{\"v\":2},{},{\"v\":3}]", ["-c", "reduce .[] as \u{24}x (0; . + \u{24}x.v)"])? == (0u8, "5\n", "")
+        assert cli_text("[1,-0,1.5]", ["-c", "map(. + 1)"])? == (0u8, "[2,1,2.5]\n", "")
+        assert cli_text("[0,-0,-3]", ["-c", "map(. * -2)"])? == (0u8, "[-0,0,6]\n", "")
+        assert cli_text("[-3,0,2]", ["-c", "map(. * 0)"])? == (0u8, "[-0,0,0]\n", "")
+        assert cli_text("[1,2,3]", ["-c", ".[] |= . + 1"])? == (0u8, "[2,3,4]\n", "")
+        assert cli_text("[1,2]", ["-c", ".[] += 10"])? == (0u8, "[11,12]\n", "")
+        assert cli_text("{\"a\":1,\"b\":2}", ["-c", ".[] |= . + 1"])? == (0u8, "{\"a\":2,\"b\":3}\n", "")
+        assert cli_text("[]", ["-ce", ".[] | . + 1"])? == (4u8, "", "")
+        assert cli_text("[{\"a\":\"AbC\",\"b\":1},{\"a\":\"caf\\u00e9\"},{\"a\":\"CAFé\"}]", ["-r", ".[].a | ascii_downcase"])? == (0u8, "abc\ncafé\ncafé\n", "")
+        assert cli_text("[{\"a\":\"abC\"}]", ["-c", ".[].a | ascii_upcase"])? == (0u8, "\"ABC\"\n", "")
+        assert cli_text("[{\"a\":1}]", ["map(.a | ascii_downcase) | length"])?.0 == 5u8
+        assert cli_text("{\"a\":1}", ["-s", "map(.a | ascii_downcase) | length"])?.0 == 5u8
+        assert cli_text("[{\"a\":\"café\"}]", ["-c", ".[].a | length"])? == (0u8, "4\n", "")
+        assert cli_text("[{\"a\":\"hi\\n\\\"x\\\\\"},{\"a\":\"\\u0041\"},{\"a\":null},{}]", ["-c", ".[].a | tojson"])? == (0u8, "\"\\\"hi\\\\n\\\\\\\"x\\\\\\\\\\\"\"\n\"\\\"A\\\"\"\n\"null\"\n\"null\"\n", "")
+        assert cli_text("[{}]", ["-re", ".[].a | tojson"])? == (0u8, "null\n", "")
+        assert cli_text("{\"b\":[1,2],\"a\":{\"d\":{},\"c\":[]}}", ["-S", "."])? == (0u8, "{\n  \"a\": {\n    \"c\": [],\n    \"d\": {}\n  },\n  \"b\": [\n    1,\n    2\n  ]\n}\n", "")
+        assert cli_text("{\"b\":1,\"a\":2,\"\":null,\"f\":false}", ["-c", "to_entries | from_entries"])? == (0u8, "{\"b\":1,\"a\":2,\"\":null,\"f\":false}\n", "")
+        assert cli_text("[1,2]", ["-c", "to_entries | from_entries"])?.0 == 5u8
+        assert cli_text("", ["-nc", "range(-5; 5) | select(. % 3 == -2)"])? == (0u8, "-5\n-2\n", "")
+        assert cli_text("", ["-nc", "range(5; 0; -2)"])? == (0u8, "5\n3\n1\n", "")
+        assert cli_text("", ["-nc", "range(-3; 1) | . * 0"])? == (0u8, "-0\n-0\n-0\n0\n", "")
+        assert cli_text("", ["-nc", "range(0.0; 2)"])? == (0u8, "0.0\n1\n", "")
+        assert cli_text("", ["-nc", "range(6) | select(. % 2 == 0) | . * 3"])? == (0u8, "0\n6\n12\n", "")
+        assert cli_text("", ["-nc", "limit(2; range(100) | select(. % 3 != 0))"])? == (0u8, "1\n2\n", "")
+        assert cli_text("", ["-nc", "range(3) | select(. % 0 == 0)"])?.0 == 5u8
+        assert direct_plan(parse_query(".[] | . + 1", [])?, RunOptions { fmt: cfmt, style: EmitStyle.Json, slurp: false, unbuffered: true }) is DirectPlan.General
+        assert cli_text("[{\"a\":1,\"b\":10},{\"a\":0,\"b\":20}]", ["-ce", "reduce .[] as \u{24}x (0; . + (\u{24}x | select(.a > 0) | .b))"])? == (1u8, "null\n", "")
+        assert cli_text("[{\"a\":1,\"b\":10},{\"a\":0,\"b\":20},{\"a\":1,\"b\":5}]", ["-c", "reduce .[] as \u{24}x (0; . + (\u{24}x | select(.a > 0) | .b))"])? == (0u8, "5\n", "")
+        assert cli_text("[{\"a\":0,\"b\":20}]", ["-ce", "reduce .[] as \u{24}x (0; . + (\u{24}x | select(.a > 0) | .b))"])? == (1u8, "null\n", "")
+        assert cli_text("[0,1,2,-1]", ["-c", "--argjson", "r", "-0", "map(. * \u{24}r)"])? == (0u8, "[-0,-0,-0,0]\n", "")
+        assert cli_text("[0,1]", ["-c", "--argjson", "r", "-0", ".[] | . * \u{24}r"])? == (0u8, "-0\n-0\n", "")
+        assert cli_text("", ["-nc", "--argjson", "r", "-0", "range(3) | . * \u{24}r"])? == (0u8, "-0\n-0\n-0\n", "")
+    }
+}
+
+test "direct object and array projections stream arithmetic, comparisons, and fallback chains" {
+    let q = r#"{id: .id, mod3: (.id % 3), big: (.id > 10), kind: (.values // .meta // .data // "none" | type)}"#
+    let cfmt = Format { compact: true, sorted: false }
+    let opts = RunOptions { fmt: cfmt, style: .Json, slurp: false, unbuffered: false }
+    assert direct_plan(parse_query(q.clone(), [])?, opts) is .Fields
+    // Statically un-emittable modulo literals stay on the general plan instead of falling back per row.
+    for bad_mod in ["{r: (.a % 2.0)}", "{r: (2.5 % .a)}", "{r: (.a % 0)}"] {
+        assert direct_plan(parse_query(bad_mod.clone(), [])?, opts) is .General
+    }
+    assert direct_plan(parse_query("{r: (0 % .a)}", [])?, opts) is .Fields
+    assert direct_plan(parse_query("{r: (1 % .a)}", [])?, opts) is .Fields
+    provide { std.sys.MemFs } {
+        let rows = r#"{"id":1,"meta":{"s":1},"data":"v"}
+{"id":2,"values":[1,2]}
+{"id":-7,"data":"abc"}
+{"id":11,"values":false,"meta":null}
+{"id":12,"values":[1],"values":null,"data":0}
+{"id":13,"values":true}
+"#
+        let want = r#"{"id":1,"mod3":1,"big":false,"kind":"object"}
+{"id":2,"mod3":2,"big":false,"kind":"array"}
+{"id":-7,"mod3":-1,"big":false,"kind":"string"}
+{"id":11,"mod3":2,"big":true,"kind":"string"}
+{"id":12,"mod3":0,"big":true,"kind":"number"}
+{"id":13,"mod3":1,"big":true,"kind":"boolean"}
+"#
+        assert cli_text(rows, ["-c", q])? == (0u8, want, "")
+        // Flipped operands, negative divisor, float/null/zero-divisor fallbacks, and sorted keys.
+        assert cli_text(r#"{"a":7}"#, ["-c", "{r: (.a % -3), f: (10 % .a), lt: (5 < .a), s: (10 - .a)}"])?
+            == (0u8, "{\"r\":1,\"f\":3,\"lt\":true,\"s\":3}\n", "")
+        assert cli_text(r#"{"a":5.9}"#, ["-c", "{r: (.a % 2)}"])? == (0u8, "{\"r\":1}\n", "")
+        assert cli_text(r#"{"a":-0}"#, ["-c", "{r: (.a % 3)}"])? == (0u8, "{\"r\":0}\n", "")
+        assert cli_text(r#"{"a":1}"#, ["-c", "{r: (.a % 0)}"])?.0 == 5u8
+        assert cli_text(r#"{}"#, ["-c", "{r: (.a % 3)}"])?.0 == 5u8
+        assert cli_text(r#"{"a":"x"}"#, ["-c", "{r: (.a + 1)}"])?.0 == 5u8
+        assert cli_text(r#"{}"#, ["-c", "{r: (.a + 2), c: (.a < 0), t: (.a | type)}"])?
+            == (0u8, "{\"r\":2,\"c\":true,\"t\":\"null\"}\n", "")
+        assert cli_text(r#"{"a":5}"#, ["-cS", "{z: (.a % 2), a: (.a == 5)}"])?
+            == (0u8, "{\"a\":true,\"z\":1}\n", "")
+        // Fallback value semantics: trailing false/null preserved, short-circuit, container fallback, and arrays.
+        assert cli_text(r#"{"a":null,"b":false}"#, ["-c", "{v: (.a // .b), t: (.a // .b | type)}"])?
+            == (0u8, "{\"v\":false,\"t\":\"boolean\"}\n", "")
+        assert cli_text(r#"{"a":false}"#, ["-c", "{v: (.a // null), t: (.a // null | type), k: (.a // false // 9)}"])?
+            == (0u8, "{\"v\":null,\"t\":\"null\",\"k\":9}\n", "")
+        assert cli_text(r#"{"a":1,"b":5}"#, ["-c", "{v: (.a // .b.c)}"])? == (0u8, "{\"v\":1}\n", "")
+        assert cli_text(r#"{"a":[1,2]}"#, ["-c", "{v: (.a // 0)}"])? == (0u8, "{\"v\":[1,2]}\n", "")
+        assert cli_text(r#"{"a":null}"#, ["-c", "{v: (.a // true // (1 / 0))}"])? == (0u8, "{\"v\":true}\n", "")
+        assert cli_text(r#"{"a":4,"b":"hi"}"#, ["-c", "[.a % 3, .a >= 4, (.b | type)]"])?
+            == (0u8, "[1,true,\"string\"]\n", "")
+        // Count-only array and slurp plans must not skip fallible arithmetic inside constructors.
+        assert cli_text(r#"{"a":3}"#, ["-c", "{r: (0 % .a)}"])? == (0u8, "{\"r\":0}\n", "")
+        assert cli_text(r#"[{"a":1}]"#, ["map({r: (.a % 0)}) | length"])?.0 == 5u8
+        assert cli_text(r#"{"a":1}"#, ["-s", "map({r: (.a % 0)}) | length"])?.0 == 5u8
+        assert cli_text(r#"[{"a":0}]"#, ["map({r: (1 % .a)}) | length"])?.0 == 5u8
+        assert cli_text(r#"{"a":0}"#, ["-s", "map({r: (1 % .a)}) | length"])?.0 == 5u8
+        assert cli_text(r#"[{}]"#, ["map({r: (.a - 1)}) | length"])?.0 == 5u8
+        assert cli_text(r#"[{"a":1},{"a":2}]"#, ["map({c: (.a > 1), t: (.a | type)}) | length"])? == (0u8, "2\n", "")
+    }
+}
+
+test "fast_recurse_kind_at stays on the fast path past MAX_LOOP_STEPS values" {
+    let doc = std.bytes.Bytes.with_capacity(MAX_LOOP_STEPS * 2u64 + 1u64)
+    doc.push_byte('[')
+    for k in 0u64..MAX_LOOP_STEPS {
+        if k > 0u64 { doc.push_byte(',') }
+        doc.push_byte('0')
+    }
+    doc.push_byte(']')
+    let data: [u8] = doc.view_of()
+    let dup: DupScratch = make_dup_scratch()
+    let out = std.bytes.Bytes.with_capacity(MAX_LOOP_STEPS * 2u64)
+    let res = fast_recurse_kind_at(mut out, mut dup, data, 0u64, true, EmitStyle.Json, 4u8)
+    assert res is StepOutcome.Emitted { end, truthy: true } && end == data.len
+    assert out.len() == MAX_LOOP_STEPS * 2u64
+    let skip_out = std.bytes.Bytes.new()
+    let skip_res = fast_recurse_kind_at(mut skip_out, mut dup, data, 0u64, true, EmitStyle.Json, 1u8)
+    assert skip_res is StepOutcome.Skipped { end } && end == data.len
+    assert skip_out.len() == 0u64
+}

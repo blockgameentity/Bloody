@@ -1,0 +1,306 @@
+namespace bsqlite
+
+/// Raw POSIX `S_IFREG` file-type bit.
+priv const REGULAR_FILE_BIT: u16 = 0o100000
+
+priv struct SidecarModeSpy.Create {
+    priv path: str,
+    priv mode: u32,
+    priv disk_mode: u16,
+}
+
+priv struct SidecarModeSpy {
+    priv main_path: str = "",
+    priv main_id: Option<std.sys.FileId> = .None,
+    priv fd_mode: Option<u16> = .None,
+    priv path_mode: Option<u16> = .None,
+    priv fail_shm_create: bool = false,
+    priv plain_creates: u64 = 0,
+    priv creates: Vec<SidecarModeSpy.Create> = [],
+}
+
+priv fn SidecarModeSpy.note_main(mut s: SidecarModeSpy, path: str, id: Option<std.sys.FileId>) {
+    if path == s.main_path && id is .Some { s.main_id = id }
+}
+
+priv fn SidecarModeSpy.mask_path(s: SidecarModeSpy, path: str, st: std.sys.Stat) -> std.sys.Stat {
+    if s.path_mode is .Some(m) && path == s.main_path { std.sys.Stat { mode: m, ..st } } else { st }
+}
+
+priv fn SidecarModeSpy.modes_for(s: SidecarModeSpy, path: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.creates { if c.path == path { out.push(c.mode) } }
+    out
+}
+
+priv fn SidecarModeSpy.assert_all(s: SidecarModeSpy, path: str, want: u32) {
+    let count: u64 = 0
+    for c in s.creates {
+        if c.path == path { assert c.mode == want; count += 1 }
+    }
+    assert count > 0
+}
+
+priv fn SidecarModeSpy.assert_all_with_disk(s: SidecarModeSpy, path: str, want: u32, min_count: u64) -> u64 {
+    let count: u64 = 0
+    for c in s.creates {
+        if c.path == path {
+            assert c.mode == want
+            assert (c.disk_mode.to_u32() & FILE_PERM_MASK) == want
+            count += 1
+        }
+    }
+    assert count >= min_count
+    count
+}
+
+priv layer Fs.SidecarModeSpy(
+    state: std.sync.Shared<std.sync.Mutex<SidecarModeSpy>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .CreateNew { state.with_mutex { s => s.plain_creates += 1 } }
+        let fd = std.sys.Fs.open(path, how)?
+        if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) {
+            state.with_mutex { s => s.note_main(path, st.file_id()) }
+        }
+        fd
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let shown = path.to_str_lossy()
+        if how is .CreateNew && (state.with_mutex { s =>
+            if s.fail_shm_create && shown.ends_with("-shm") { s.fail_shm_create = false; true } else { false }
+        }) {
+            fail std.sys.io_of(std.os.EIO, shown)
+        }
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        let (id, disk_mode): (Option<std.sys.FileId>, u16) = match (try std.sys.Fs.stat_fd(fd)) {
+            .Ok(st) => (st.file_id(), st.mode),
+            .Err(_) => (.None, 0u16),
+        }
+        state.with_mutex { s =>
+            s.note_main(shown, id)
+            if how is .CreateNew {
+                s.creates.push(SidecarModeSpy.Create { path: shown.clone(), mode, disk_mode })
+            }
+        }
+        fd
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        state.with_mutex { s => s.mask_path(path, st) }
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_os(path)?
+        let shown = path.to_str_lossy()
+        state.with_mutex { s => s.mask_path(shown, st) }
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_follow_os(path)?
+        let shown = path.to_str_lossy()
+        state.with_mutex { s => s.mask_path(shown, st) }
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        state.with_mutex { s =>
+            if s.fd_mode is .Some(m) && s.main_id is .Some && st.file_id() == s.main_id {
+                std.sys.Stat { mode: m, ..st }
+            } else { st }
+        }
+    }
+    ..
+}
+
+priv fn chmod_path(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn file_perm_bits(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode.to_u32() & FILE_PERM_MASK
+}
+
+priv fn assert_owner_rw_within(path: str, want_req: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let got = file_perm_bits(path)?
+    assert (got & OWNER_RW_MODE) == OWNER_RW_MODE
+    assert (got & (FILE_PERM_MASK ^ want_req)) == 0
+}
+
+test "sidecar_mode_of maps raw Stat.mode bits and fails closed without main" {
+    let cases: [(u16, u32)] = [
+        (0, 0o644),
+        (REGULAR_FILE_BIT, 0o600),
+        (REGULAR_FILE_BIT | 0o400, 0o600),
+        (REGULAR_FILE_BIT | 0o440, 0o640),
+        (REGULAR_FILE_BIT | 0o444, 0o644),
+        (REGULAR_FILE_BIT | 0o600, 0o600),
+        (REGULAR_FILE_BIT | 0o640, 0o640),
+        (REGULAR_FILE_BIT | 0o644, 0o644),
+        (REGULAR_FILE_BIT | 0o660, 0o660),
+        (REGULAR_FILE_BIT | 0o7755, 0o755),
+        (REGULAR_FILE_BIT | 0o7600, 0o600),
+    ]
+    for (raw, want) in cases { assert sidecar_mode_of(raw) == want }
+    provide { std.sys.MemFs } {
+        assert (try sidecar_mode(.None)) is .Err(.Io)
+    }
+}
+
+test "sidecar creation reads main fd mode at every sidecar site and keeps new main 0o644" {
+    // Virtual filesystem (Stat.mode == 0) keeps 0o644 everywhere.
+    provide { std.sys.MemFs } {
+        let spy = std.sync.Shared.new_mutex(SidecarModeSpy { main_path: "/mem.db" })
+        defer std.sync.Shared.release_mutex(move spy)
+        provide { Fs.SidecarModeSpy(spy) } {
+            let db = Database.open_writer("/mem.db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(x INT); PRAGMA journal_mode=WAL; INSERT INTO t VALUES (1);")?
+        }
+        spy.with_mutex { s =>
+            assert s.plain_creates == 0
+            assert s.modes_for("/mem.db") == [0o644u32]
+            s.assert_all("/mem.db-journal", 0o644)
+            s.assert_all("/mem.db-wal", 0o644)
+            if shared_wal_supported() { s.assert_all("/mem.db-shm", 0o644) }
+        }
+    }
+
+    // stat_fd returns 0o600 while path stat returns 0o644: every sidecar uses the
+    // open main descriptor, while the new main DB itself stays 0o644.
+    provide { std.sys.MemFs } {
+        let spy = std.sync.Shared.new_mutex(SidecarModeSpy {
+            main_path: "/priv.db",
+            fd_mode: .Some(REGULAR_FILE_BIT | 0o600),
+            path_mode: .Some(REGULAR_FILE_BIT | 0o644),
+        })
+        defer std.sync.Shared.release_mutex(move spy)
+        provide { Fs.SidecarModeSpy(spy) } {
+            {
+                let db = Database.open_writer("/priv.db", "/")?
+                defer Database.close(move db)
+                let _ = db.exec("CREATE TABLE t(x INT);")?
+                spy.with_mutex { s =>
+                    assert s.modes_for("/priv.db") == [0o644u32]
+                    s.assert_all("/priv.db-journal", 0o600)
+                    s.creates.clear()
+                }
+                // WAL switch: ww_probe_wal (-wal), page-1 DELETE journal, acquire.blood (-shm).
+                let _ = db.exec("PRAGMA journal_mode=WAL;")?
+                spy.with_mutex { s =>
+                    assert s.modes_for("/priv.db-wal") == [0o600u32]
+                    s.assert_all("/priv.db-journal", 0o600)
+                    if shared_wal_supported() { assert s.modes_for("/priv.db-shm") == [0o600u32] }
+                    s.creates.clear()
+                    s.fd_mode = .Some(REGULAR_FILE_BIT | 0o640)
+                }
+                // First WAL commit: ww_create_or_adopt_wal (-wal) sees updated open-fd mode.
+                let _ = db.exec("INSERT INTO t VALUES (1);")?
+                spy.with_mutex { s => assert s.modes_for("/priv.db-wal") == [0o640u32] }
+            }
+            if shared_wal_supported() {
+                // Reopen without -shm: attach_index failed-shm empty -wal probe, then guard_create_shm.
+                assert !std.sys.Fs.exists("/priv.db-shm")? && !std.sys.Fs.exists("/priv.db-wal")?
+                spy.with_mutex { s =>
+                    s.creates.clear()
+                    s.fd_mode = .Some(REGULAR_FILE_BIT | 0o600)
+                    s.fail_shm_create = true
+                }
+                match move (try Database.open_writer("/priv.db", "/")) {
+                    .Ok(db) => { Database.close(move db); assert false }
+                    .Err(e) => assert e is .Io,
+                }
+                spy.with_mutex { s => assert s.modes_for("/priv.db-wal") == [0o600u32] }
+                if std.sys.Fs.exists("/priv.db-wal")? { std.sys.Fs.remove("/priv.db-wal")? }
+
+                spy.with_mutex { s =>
+                    s.creates.clear()
+                    s.fd_mode = .Some(REGULAR_FILE_BIT | 0o400)
+                }
+                let rd = Database.open("/priv.db")?
+                defer Database.close(move rd)
+                spy.with_mutex { s => assert s.modes_for("/priv.db-shm") == [0o600u32] }
+            }
+        }
+        assert (spy.with_mutex { s => s.plain_creates }) == 0
+    }
+}
+
+test "POSIX sidecars inherit 0o600 and preserve owner rw for 0o400/0o444 main modes" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-sidecar-mode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // Pre-created 0o600 database: check both requested and on-disk modes across
+        // -journal (including the WAL-switch rollback journal), -wal probe, -wal, and -shm.
+        let db600 = "$dir/p600.db"
+        std.sys.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(db600), .CreateNew, 0o600)?)
+        {
+            let spy = std.sync.Shared.new_mutex(SidecarModeSpy { main_path: db600.clone() })
+            defer std.sync.Shared.release_mutex(move spy)
+            provide { Fs.SidecarModeSpy(spy) } {
+                let db = Database.open_writer(db600, dir)?
+                defer Database.close(move db)
+                let _ = db.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES (1);")?
+                let j_before = spy.with_mutex { s => s.assert_all_with_disk("$db600-journal", 0o600, 1) }
+                let _ = db.exec("PRAGMA journal_mode=WAL; INSERT INTO t VALUES (2);")?
+                spy.with_mutex { s =>
+                    let _ = s.assert_all_with_disk("$db600-journal", 0o600, j_before + 1)
+                    let _ = s.assert_all_with_disk("$db600-wal", 0o600, 2)
+                    let _ = s.assert_all_with_disk("$db600-shm", 0o600, 1)
+                    assert s.plain_creates == 0
+                }
+                assert file_perm_bits("$db600-wal")? == 0o600
+                assert file_perm_bits("$db600-shm")? == 0o600
+            }
+        }
+
+        // Read-only 0o400 and 0o444 main modes retain owner rw so finish_claimed_file's
+        // read-write reopen succeeds without EACCES on -journal, -wal, and -shm.
+        for (db_mode, want_req) in [(0o400u32, 0o600u32), (0o444u32, 0o644u32)] {
+            let ro_db = "$dir/ro-$db_mode.db"
+            {
+                let spy = std.sync.Shared.new_mutex(SidecarModeSpy { main_path: ro_db.clone() })
+                defer std.sync.Shared.release_mutex(move spy)
+                provide { Fs.SidecarModeSpy(spy) } {
+                    let db = Database.open_writer(ro_db, dir)?
+                    defer { Database.close(move db); let _ = try chmod_path(ro_db, 0o600) }
+                    let _ = db.exec("CREATE TABLE t(x INT);")?
+                    chmod_path(ro_db, db_mode)?
+                    spy.with_mutex { s => s.creates.clear() }
+                    let _ = db.exec("INSERT INTO t VALUES (1); PRAGMA journal_mode=WAL; INSERT INTO t VALUES (2);")?
+                    spy.with_mutex { s =>
+                        s.assert_all("$ro_db-journal", want_req)
+                        s.assert_all("$ro_db-wal", want_req)
+                        assert s.modes_for("$ro_db-shm") == [want_req]
+                    }
+                    assert_owner_rw_within("$ro_db-wal", want_req)?
+                    assert_owner_rw_within("$ro_db-shm", want_req)?
+                }
+                assert (spy.with_mutex { s => s.plain_creates }) == 0
+            }
+            // Call sidecar_mode and guard_create_shm directly on an O_RDONLY main fd; full
+            // Database.open without -shm still hits pre-existing guard_main_alone EBADF on O_RDONLY.
+            chmod_path(ro_db, db_mode)?
+            defer { let _ = try chmod_path(ro_db, 0o600) }
+            let ro_fd = std.sys.Fs.open(ro_db, .Read)?
+            let ro_st = match (try std.sys.Fs.stat_fd(ro_fd)) {
+                .Ok(st) => st,
+                .Err(e) => { std.sys.close_quiet(move ro_fd); fail e }
+            }
+            let .Some(ro_id) = ro_st.file_id() else { std.sys.close_quiet(move ro_fd); fail Error.Io }
+            let ro_slot: Option<FileRef> = .Some(FileRef { id: ro_id, raw: adopt_fd(move ro_fd), reader: -1 })
+            defer close_slot(mut ro_slot)
+            let req = sidecar_mode(ro_slot)?
+            assert req == want_req
+            let shm_probe = "$dir/ro-$db_mode-probe-shm"
+            match guard_create_shm(shm_probe, .Required, req)? {
+                .Created(file) => { let s: Option<FileRef> = .Some(file); close_slot(mut s) }
+                .Adopted(file) => { let s: Option<FileRef> = .Some(file); close_slot(mut s); assert false }
+                .Unavailable => assert false,
+            }
+            assert_owner_rw_within(shm_probe, want_req)?
+        }
+    }
+}

@@ -1,0 +1,259 @@
+/// Per-user cache root resolution from environment snapshots,
+/// plus private cache directory creation over `std.sys.Fs`.
+namespace blood.host
+
+/// Shared diagnostic reason reported when a configured cache path fails validation.
+pub const INVALID_CACHE_PATH_REASON: str = "must be an absolute path without dot segments, control bytes, or padding"
+
+/// Shared diagnostic reason reported when a workspace slot or lock name fails validation.
+pub const INVALID_SLOT_NAME_REASON: str = "must be 1-64 ASCII characters matching [A-Za-z0-9][A-Za-z0-9._-]* without '..'"
+
+/// POSIX creation mode for store and store-local cache directories (`0o755` before umask), so
+/// `umask 0002` or `0000` never leaves group- or world-writable directories. Unlike
+/// [[make_cache_dir_all]], which creates per-user cache directories with owner-only `0o700`,
+/// store directories remain group- and world-readable when the caller's umask allows it.
+pub const STORE_DIR_MODE: u32 = 0o755
+
+/// Access level requested when checking whether a cache directory is usable.
+@derive(Copy, Eq)
+pub enum CacheAccess {
+    ReadOnly
+    ReadWrite
+}
+
+/// Snapshot of environment variables controlling per-user cache root resolution.
+pub struct CacheEnv {
+    pub flavor: std.path.PathFlavor = .Posix
+    pub cache_dir: str = ""
+    pub xdg_cache_home: str = ""
+    pub local_app_data: str = ""
+    pub user_profile: str = ""
+    pub home: str = ""
+}
+
+/// Outcome of selecting the highest-precedence configured cache root in a [[CacheEnv]].
+pub enum CacheEnv.Selection {
+    Absent
+    Invalid { variable: str }
+    Selected { variable: str, path: str }
+}
+
+/// Reads the cache environment for the host path flavor from `std.sys.Env`.
+pub fn CacheEnv.from_env() -> CacheEnv needs { std.sys.Env } {
+    let flavor = std.path.host_flavor()
+    let is_windows = flavor is .Windows
+    CacheEnv {
+        flavor,
+        cache_dir: std.sys.env_knob("CACHE_DIR") ?? "",
+        xdg_cache_home: if is_windows { "" } else { std.sys.Env.var("XDG_CACHE_HOME") ?? "" },
+        local_app_data: if is_windows { std.sys.Env.var("LOCALAPPDATA") ?? "" } else { "" },
+        user_profile: if is_windows { std.sys.Env.var("USERPROFILE") ?? "" } else { "" },
+        home: std.sys.Env.var("HOME") ?? "",
+    }
+}
+
+/// Strips trailing path separators matching `flavor` without trimming whitespace before or after
+/// stripping. Keeps `/` on POSIX (leaving trailing `\` literal) and preserves Windows drive, UNC,
+/// and verbatim root prefixes. Returns `None` when `raw` is empty or whitespace-padded.
+pub fn strip_cache_base(flavor: std.path.PathFlavor, raw: str) -> Option<str> {
+    if raw == "" || raw.trim() != raw { return .None }
+    let stripped = std.path.trim_dir_in(flavor, raw)
+    if stripped.trim() != stripped { return .None }
+    .Some(stripped)
+}
+
+/// Whether `name` is a single non-empty cache subdirectory component under `flavor`.
+pub fn is_single_cache_component(flavor: std.path.PathFlavor, name: str) -> bool {
+    (try std.os.validate_single_leaf_bytes_in(flavor is .Windows, name)).is_ok()
+}
+
+/// Whether `name` is a valid workspace cache slot or lock name ([[INVALID_SLOT_NAME_REASON]]).
+pub fn is_valid_slot_name(name: str) -> bool {
+    let len = name.len()
+    if len == 0 || len > 64 || name.contains("..") { return false }
+    for i in 0..len {
+        let b = name.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if i == 0 {
+            if !alnum { return false }
+        } else if !alnum && b != '.' && b != '_' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cache_path_has_control_byte(path: str) -> bool {
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 { return true }
+    }
+    false
+}
+
+priv fn cache_path_has_dot_segment(path: str, start_offset: u64, flavor: std.path.PathFlavor) -> bool {
+    let len = path.len()
+    let index = start_offset
+    while index < len {
+        while index < len && std.path.is_sep_in(flavor, path.byte(index)) {
+            index += 1
+        }
+        let seg_start = index
+        while index < len && !std.path.is_sep_in(flavor, path.byte(index)) {
+            index += 1
+        }
+        let seg_len = index - seg_start
+        if seg_len == 1 && path.byte(seg_start) == '.' { return true }
+        if seg_len == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.' { return true }
+    }
+    false
+}
+
+/// Validates and strips a cache directory path from an environment variable. Requires a
+/// non-padded absolute path (excluding leading `//` on POSIX; drive-absolute or UNC on Windows,
+/// rejecting device and verbatim prefixes because downstream cache layouts append `/`) with no
+/// ASCII control bytes and no `.` or `..` segments after the root prefix.
+pub fn cache_override_dir(flavor: std.path.PathFlavor, raw: str) -> Option<str> {
+    if cache_path_has_control_byte(raw) { return .None }
+    let .Some(stripped) = strip_cache_base(flavor, raw) else { return .None }
+    match flavor {
+        .Posix => {
+            if !std.path.is_abs_in(.Posix, stripped) || raw.starts_with("//") { return .None }
+            if cache_path_has_dot_segment(stripped, 1, .Posix) { return .None }
+        }
+        .Windows => {
+            if !std.path.is_fully_qualified_win(stripped) { return .None }
+            let prefix = std.path.parse_win_prefix(stripped)
+            if !(prefix.kind is .DriveAbs | .Unc) { return .None }
+            if cache_path_has_dot_segment(stripped, prefix.root_end, .Windows) { return .None }
+        }
+    }
+    .Some(stripped)
+}
+
+priv fn select_home_root(flavor: std.path.PathFlavor, variable: str, raw: str) -> CacheEnv.Selection {
+    let .Some(base) = cache_override_dir(flavor, raw) else {
+        return .Invalid { variable: variable.clone() }
+    }
+    .Selected {
+        variable: variable.clone(),
+        path: std.path.join_in(flavor, std.path.join_in(flavor, base, ".cache"), "blood"),
+    }
+}
+
+/// Selects the highest-precedence per-user cache root without touching the filesystem or returning
+/// a relative path. `BLOOD_CACHE_DIR` takes highest precedence. On Windows,
+/// `LOCALAPPDATA\blood\cache` precedes `USERPROFILE\.cache\blood` and `HOME\.cache\blood`. On
+/// POSIX, an absolute `XDG_CACHE_HOME` yields `<dir>/blood` and otherwise `HOME/.cache/blood` is
+/// used; non-absolute `XDG_CACHE_HOME` values are ignored per XDG. Any other invalid non-empty
+/// variable returns `.Invalid { variable }` without falling through to a lower-precedence variable.
+pub fn CacheEnv.select(env: CacheEnv) -> CacheEnv.Selection {
+    if env.cache_dir != "" {
+        return match cache_override_dir(env.flavor, env.cache_dir) {
+            .Some(path) => .Selected { variable: "BLOOD_CACHE_DIR", path }
+            .None => .Invalid { variable: "BLOOD_CACHE_DIR" }
+        }
+    }
+    if env.flavor is .Windows {
+        if env.local_app_data != "" {
+            let .Some(base) = cache_override_dir(.Windows, env.local_app_data) else {
+                return .Invalid { variable: "LOCALAPPDATA" }
+            }
+            return .Selected {
+                variable: "LOCALAPPDATA",
+                path: std.path.join_in(.Windows, std.path.join_in(.Windows, base, "blood"), "cache"),
+            }
+        }
+        if env.user_profile != "" { return select_home_root(.Windows, "USERPROFILE", env.user_profile) }
+        if env.home != "" { return select_home_root(.Windows, "HOME", env.home) }
+        return .Absent
+    }
+    if env.xdg_cache_home != "" && std.path.is_abs_in(.Posix, env.xdg_cache_home) {
+        let .Some(base) = cache_override_dir(.Posix, env.xdg_cache_home) else {
+            return .Invalid { variable: "XDG_CACHE_HOME" }
+        }
+        return .Selected {
+            variable: "XDG_CACHE_HOME",
+            path: std.path.join_in(.Posix, base, "blood"),
+        }
+    }
+    if env.home != "" { return select_home_root(.Posix, "HOME", env.home) }
+    .Absent
+}
+
+/// Resolves the per-user cache root via [[CacheEnv.select]], returning `None` when absent or invalid.
+pub fn CacheEnv.root(env: CacheEnv) -> Option<str> {
+    match env.select() {
+        .Selected { path, .. } => .Some(path)
+        .Absent | .Invalid => .None
+    }
+}
+
+/// Virtual store-key prefix for fetched, locked external packages (`.blood/pkgs/<64hex>`).
+/// External package trees are read directly from the per-user package cache, never from a checkout.
+pub const EXTERNAL_PACKAGE_PREFIX: str = ".blood/pkgs"
+
+/// Subdirectory components of the default per-user package cache beneath a resolved cache root.
+pub const PACKAGE_CACHE_SUBDIRS: [str; 2] = ["v1", "pkgs"]
+
+/// Joins one or more single subdirectory components `parts` onto `env.root()` using `env.flavor`.
+/// Returns `None` when `parts` is empty, any component is invalid, or `env.root()` is `None`.
+pub fn CacheEnv.subdirs(env: CacheEnv, parts: [str]) -> Option<str> {
+    if parts.len() == 0 { return .None }
+    for part in parts {
+        if !is_single_cache_component(env.flavor, part) { return .None }
+    }
+    let .Some(root) = env.root() else { return .None }
+    let out = root
+    for part in parts {
+        out = std.path.join_in(env.flavor, out, part)
+    }
+    .Some(out)
+}
+
+/// Joins a single subdirectory component `name` onto `env.root()` using `env.flavor`.
+pub fn CacheEnv.subdir(env: CacheEnv, name: str) -> Option<str> {
+    env.subdirs([name.clone()])
+}
+
+/// Creates `path` and any missing parent directories with mode `0700` through `std.sys.Fs`.
+/// Unlike `blood.drive_core.ensure_cache_dir`, this works over virtual `std.sys.Fs` layers without
+/// `std.os.Libc`, does not perform POSIX `O_NOFOLLOW` ownership or mode checks on pre-existing
+/// directories, and never changes permissions on existing directories.
+pub fn make_cache_dir_all(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path == "" { fail std.sys.io(.NotFound, path) }
+    if path.contains("\0") { fail std.sys.io(.Invalid, path) }
+    let flavor = std.path.host_flavor()
+    let cur = std.path.trim_dir_in(flavor, path)
+    let missing: Vec<str> = []
+    while cur != "" {
+        match (try std.sys.Fs.stat(cur)) {
+            .Ok(st) => {
+                if st.kind is .Dir { break }
+                if missing.len() > 0 && st.kind is .Symlink { break }
+                fail std.sys.io(.Exists, cur)
+            }
+            .Err(err) => {
+                if !(err.kind is .NotFound) { fail err }
+                missing.push(cur.clone())
+                if std.path.is_root_in(flavor, cur) { break }
+                let .Some(next) = (try std.path.parent_in(flavor, cur)).ok() else { break }
+                if next == "" || next == "." || next == cur { break }
+                cur = next
+            }
+        }
+    }
+    let index = missing.len()
+    while index > 0 {
+        index -= 1
+        let dir = missing[index]
+        match (try std.sys.Fs.create_dir_mode(dir, 0o700)) {
+            .Ok(_) => ()
+            .Err(err) => {
+                if !(err.kind is .Exists) { fail err }
+                let st = std.sys.Fs.stat(dir)?
+                if !(st.kind is .Dir) { fail std.sys.io(.Exists, dir) }
+            }
+        }
+    }
+}

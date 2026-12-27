@@ -1,0 +1,652 @@
+/// One shared-context emission wave: every function bucket of an emit runs in ONE wave whose lanes
+/// borrow one pruned `DirectWorkerCtx`, one release-leaf pool decoded once up front, and the
+/// caller's own bucket sources. Lanes claim buckets heaviest-first from one atomic cursor and write
+/// only their own output slot (`std.tasks.par_for_chunks_mut`), so nothing is packed, unpacked or
+/// re-decoded per worker or per wave.
+namespace blood.emit;
+
+/// The most lanes one emit wave runs, however many `workers` the caller asks for.
+pub const DIRECT_WAVE_WIDTH_MAX: u64 = 32
+
+/// One bucket's answer from a wave lane, tagged with its index in the wave's input order.
+priv enum DirectWaveOut {
+    Built { at: u64, shard: DirectBuiltShard }
+    /// The bucket's `EmitFault`, carried verbatim back to `emit_direct_run_wave`.
+    Fault { at: u64, fault: EmitFault }
+}
+
+/// One wave lane's answers, written only by the worker holding the lane.
+priv struct DirectWaveLane { outs: Vec<DirectWaveOut> = [] }
+
+/// Shared read-only context for `FnShard` wave feeds (`Specs` and `Owned`).
+@derive(Copy)
+priv struct DirectWaveSpecs {
+    leaves: view DirectWaveLeaves
+    specs: view Vec<ShardSpec>
+    fn_idxs: view Vec<u64>
+    release_leaves: view Option<ReleaseLeafPlan>
+    locate: compiler.LocateMode
+    sanitizer: compiler.Sanitizer
+    opt_mode: DirectOptimizationMode
+}
+
+/// Where a wave reads input `at` from: a caller's job list, folded `FnShard` specs whose members
+/// each lane clones out of `fn_units`, or those specs whose members, masks, and flat predecoded-body
+/// spans were already moved into `takes` and `decs_pool`.
+priv enum DirectWaveFeed {
+    Jobs { jobs: view Vec<DirectBucketJob> }
+    Specs {
+        common: DirectWaveSpecs
+        fn_units: view Map<blood.query.CloseNode, DirectFnUnit>
+    }
+    Owned {
+        common: DirectWaveSpecs
+        takes: Vec<DirectWaveTake>
+        decs_pool: Vec<Option<blood.link.DecodedClosed>>
+    }
+}
+
+/// Copyable per-lane view of [[DirectWaveFeed]]. `Owned`'s `takes` and `decs_pool` stay in
+/// separate inline `Mutex` parameters rather than variant fields so borrowed `match` never binds
+/// an `@interior_mut` cell and `owned_decs` keeps its `SG_MUT_DEPTH` margin.
+@derive(Copy)
+priv enum DirectWaveLaneFeed {
+    Jobs { jobs: view Vec<DirectBucketJob> }
+    Specs {
+        common: DirectWaveSpecs
+        fn_units: view Map<blood.query.CloseNode, DirectFnUnit>
+    }
+    Owned { common: DirectWaveSpecs }
+}
+
+/// One `FnShard` input's owned rows for a wave lane: its members in spec order, its closed-world
+/// buffer masks, and the contiguous `[decs_start..decs_start + decs_len]` span in the wave's flat
+/// `owned_decs` pool (kept separate from `DirectWaveTake` so `Mutex<Vec<DirectWaveTake>>` stays at
+/// depth ~12 and `Mutex<Vec<Option<DecodedClosed>>>` stays at depth 21 < `SG_MUT_DEPTH` 24 in
+/// `compiler/own/sig.blood`). Under `DirectWaveFeed.Owned` a lane takes its input's slot exactly
+/// once ([[emit_direct_wave_take]]).
+priv struct DirectWaveTake {
+    units: Vec<DirectFnUnit> = []
+    ext_clean: Vec<(blood.link.UnitId, u64)> = []
+    ext_never_static: Vec<(blood.link.UnitId, u64)> = []
+    decs_start: u64 = 0u64
+    decs_len: u64 = 0u64
+}
+
+/// The release-leaf pool decoded once for a whole wave: `at[pool index]` is one past the leaf's
+/// row in `pool`, or 0 for a leaf no bucket of the wave names. Every bucket borrows `pool`.
+priv struct DirectWaveLeaves { at: Vec<u64> = [], pool: DirectLeafPool = DirectLeafPool {} }
+
+priv fn emit_direct_record_unit_needs(u: DirectFnUnit, mut need_u: Set<blood.link.UnitId>, mut wave_noms: Set<blood.link.LayoutId>) {
+    need_u.insert(u.id); ()
+    for r in u.refs {
+        match r {
+            Option.Some(blood.link.DefRef.Unit { id: rid }) => { need_u.insert(rid); () }
+            Option.Some(blood.link.DefRef.Layout { id: lh }) => { wave_noms.insert(lh); () }
+            Option.Some(blood.link.DefRef.Quote { .. }) | Option.None => ()
+        }
+    }
+}
+
+priv fn emit_direct_enqueue_failure_layouts(fs: blood.link.FailureSet, mut need_n: Set<blood.link.LayoutId>, mut todo_n: Vec<blood.link.LayoutId>) {
+    if need_n.insert(fs.result_layout) { todo_n.push(fs.result_layout) }
+    for g in fs.group { if need_n.insert(g) { todo_n.push(g) } }
+    for d in fs.defs { if need_n.insert(d) { todo_n.push(d) } }
+}
+
+/// Header-only shell of `table` with every heavy entry table cleared, retaining `emitter` and
+/// target flags so callers can release the frozen table once a wave's context is built.
+priv fn emit_empty_frozen_table(table: EmitFrozenTable) -> EmitFrozenTable {
+    EmitFrozenTable {
+        target: table.target.clone(), emitter: table.emitter.clone(),
+        unchecked_bounds: table.unchecked_bounds, recoverable_handles: table.recoverable_handles, rt_mode: table.rt_mode,
+        rt_bindings: [], rt_callees: [], rt_failures: [], rt_by_name: [],
+        callees: [], consts: [], nominals: [], labels: [], nominal_labels: [],
+        apple_objc: table.apple_objc, simd_isa: table.simd_isa, target_attrs: table.target_attrs.clone(),
+    }
+}
+
+/// The unit ids every wave context keeps: the runtime's bindings, names and callees.
+priv fn emit_direct_wave_seed(table: EmitFrozenTable) -> Set<blood.link.UnitId> {
+    let need_u = Set.new<blood.link.UnitId>()
+    for rb in table.rt_bindings { need_u.insert(rb.id); () }
+    for rt in table.rt_by_name { need_u.insert(rt.id); () }
+    for rc in table.rt_callees { need_u.insert(rc.id); () }
+    need_u
+}
+
+/// The wave-pruned frozen table: every runtime row, and only the callee, const and label rows of
+/// `need_u` and the nominals `wave_noms` and those rows reach, cloned once per emit.
+priv fn emit_direct_wave_slim(table: EmitFrozenTable, need_u: Set<blood.link.UnitId>, wave_noms: Set<blood.link.LayoutId>) -> EmitFrozenTable {
+    let (callee_idx, const_idx, label_idx) = emit_direct_wave_indices(table, need_u)
+    let need_n = Set.new<blood.link.LayoutId>()
+    let todo_n: Vec<blood.link.LayoutId> = []
+    for rc in table.rt_callees { for d in rc.defs { if need_n.insert(d) { todo_n.push(d) } } }
+    for cf in table.rt_failures { emit_direct_enqueue_failure_layouts(cf.failure, mut need_n, mut todo_n) }
+    for lh in wave_noms.items_view() { if need_n.insert(lh) { todo_n.push(lh) } }
+    let callees: Vec<FrozenCalleeEntry> = []
+    let consts: Vec<FrozenConstEntry> = []
+    let labels: Vec<(blood.link.UnitId, str)> = []
+    for uid in need_u.items_view() {
+        if callee_idx.lookup(uid) is Option.Some(ci) {
+            let ce = table.callees[ci]
+            for d in ce.abi.defs { if need_n.insert(d) { todo_n.push(d) } }
+            if ce.failure is Option.Some(fs) { emit_direct_enqueue_failure_layouts(fs, mut need_n, mut todo_n) }
+            callees.push(ce.clone())
+        }
+        if const_idx.lookup(uid) is Option.Some(ki) {
+            let ke = table.consts[ki]
+            for d in ke.slice.defs { if need_n.insert(d) { todo_n.push(d) } }
+            consts.push(ke.clone())
+        }
+        if label_idx.lookup(uid) is Option.Some(li) { labels.push(table.labels[li].clone()) }
+    }
+    let nominals: Vec<blood.link.NominalLayout> = []
+    if todo_n.len() > 0u64 && table.nominals.len() > 0u64 {
+        let nom_idx = emit_direct_nominal_index(table)
+        loop {
+            let lh = todo_n.pop() ?? break
+            if nom_idx.lookup(lh) is Option.Some(ni) {
+                let nom = table.nominals[ni]
+                match nom {
+                    blood.link.NominalLayout.Struct { defs } => for d in defs { if need_n.insert(d) { todo_n.push(d) } }
+                    blood.link.NominalLayout.Enum { group, defs } => {
+                        for g in group { if need_n.insert(g) { todo_n.push(g) } }
+                        for d in defs { if need_n.insert(d) { todo_n.push(d) } }
+                    }
+                }
+                nominals.push(nom.clone())
+            }
+        }
+    }
+    let blame_hashes: Vec<(blood.link.UnitId, compiler.SymbolHash)> = []
+    if !need_u.is_empty() {
+        for (uid, bh) in table.blame_hashes {
+            if need_u.contains(uid) { blame_hashes.push((uid, bh)) }
+        }
+    }
+    let nominal_labels: Vec<(blood.link.LayoutId, str)> = []
+    for (nlh, nlbl) in table.nominal_labels {
+        if need_n.contains(nlh) { nominal_labels.push((nlh, nlbl.clone())) }
+    }
+    EmitFrozenTable {
+        target: table.target.clone(), emitter: table.emitter.clone(),
+        unchecked_bounds: table.unchecked_bounds, recoverable_handles: table.recoverable_handles, rt_mode: table.rt_mode,
+        rt_bindings: table.rt_bindings.clone(), rt_callees: table.rt_callees.clone(),
+        rt_failures: table.rt_failures.clone(), rt_by_name: table.rt_by_name.clone(),
+        callees, consts, nominals, labels, blame_hashes, nominal_labels,
+        debug_labels: [(id, name.clone()) for (id, name) in table.debug_labels if need_n.contains(id)], apple_objc: table.apple_objc, simd_isa: table.simd_isa,
+        target_attrs: table.target_attrs.clone(),
+    }
+}
+
+/// The one context a wave over the `FnShard`s `fn_idxs` names lends every lane: `table` pruned to
+/// what their members and release leaves name, read in place from `fn_units` and `leaf_pool`.
+priv fn emit_direct_specs_ctx(
+    table: EmitFrozenTable,
+    specs: Vec<ShardSpec>,
+    fn_idxs: Vec<u64>,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    release_leaves: Option<ReleaseLeafPlan>,
+) -> DirectWorkerCtx fails { EmitFault } {
+    let need_u = emit_direct_wave_seed(table)
+    let wave_noms = Set.new<blood.link.LayoutId>()
+    let all = fn_units.values_view()
+    let n_pool: u64 = if release_leaves is Option.Some(rlp) { rlp.leaf_pool.len() } else { 0u64 }
+    let seen_pool: Vec<bool> = Vec.filled(n_pool, false)
+    for si in fn_idxs {
+        let spec = specs[si]
+        for m in spec.members {
+            let at = try { fn_units.index_of(m)? } catch {
+                NotFound { .. } => fail EmitFault.BodyGap { item: "shards", reason: "no fn unit for member" }
+            }
+            emit_direct_record_unit_needs(all[at], mut need_u, mut wave_noms)
+        }
+        if release_leaves is Option.Some(rlp) && spec.kind is ShardKind.FnShard { bucket } {
+            if rlp.leaf_idxs_by_bucket.get_view(bucket) is Option.Some(idxs) {
+                for ii in 0..idxs.len() {
+                    let k = idxs[ii].to_u64()
+                    if k >= n_pool { fail EmitFault.Malformed { item: "emit_direct", at: k } }
+                    if !seen_pool[k] {
+                        seen_pool[k] = true
+                        emit_direct_record_unit_needs(rlp.leaf_pool[k], mut need_u, mut wave_noms)
+                    }
+                }
+            }
+        }
+    }
+    emit_direct_worker_ctx_from_table(emit_direct_wave_slim(table, need_u, wave_noms))?
+}
+
+/// One release leaf decoded against `rt_by_name`, with its direct callees and source.
+priv fn emit_direct_decode_leaf(lfu: DirectFnUnit, rt_by_name: Map<str, blood.link.UnitId>) -> WorkerDecodedLeaf fails { EmitFault } {
+    let ldec = emit_decode_fn_unit(lfu.content, lfu.unit, lfu.unit_refs, lfu.refs.clone(), rt_by_name)?
+    let calls = blood.link.direct_fn_call_targets(ldec.function, ldec.refs)
+    let cand = blood.link.DirectLeafCandidate { id: lfu.id, function: ldec.function, refs: ldec.refs, types: ldec.types }
+    WorkerDecodedLeaf { cand, calls, source: lfu.source.clone() }
+}
+
+priv fn emit_direct_decode_leaf_result(ctx: DirectWorkerCtx, pool: Vec<DirectFnUnit>, pi: u32) -> Result<WorkerDecodedLeaf, EmitFault> {
+    try { Result<WorkerDecodedLeaf, EmitFault>.Ok(emit_direct_decode_leaf(pool[pi.to_u64()], ctx.rt_by_name)?) } catch {
+        fault => Result<WorkerDecodedLeaf, EmitFault>.Err(fault)
+    }
+}
+
+priv fn emit_direct_decode_leaves_par(ctx: DirectWorkerCtx, pool: Vec<DirectFnUnit>, need: Vec<u32>, workers: u64) -> Vec<Result<WorkerDecodedLeaf, EmitFault>> {
+    let cap = if workers > DIRECT_WAVE_WIDTH_MAX { DIRECT_WAVE_WIDTH_MAX } else { workers }
+    let w = if cap > need.len() { need.len() } else { cap }
+    let spans = partition_chunks(need.len(), w)
+    let parts: Vec<Vec<Result<WorkerDecodedLeaf, EmitFault>>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |sp: ChunkSpan| -> Vec<Result<WorkerDecodedLeaf, EmitFault>> {
+            let chunk: Vec<Result<WorkerDecodedLeaf, EmitFault>> = Vec.with_capacity((sp.end - sp.start).to_u64())
+            for i in sp.start.to_u64()..sp.end.to_u64() {
+                chunk.push(emit_direct_decode_leaf_result(ctx, pool, need[i]))
+            }
+            chunk
+        })
+    }
+    let out: Vec<Result<WorkerDecodedLeaf, EmitFault>> = Vec.with_capacity(need.len())
+    for part in move parts { for x in move part { out.push(move x) } }
+    out
+}
+
+/// Decode every release leaf any of `buckets` names exactly once, across `PoolTasks` when the
+/// wave runs wide, so no lane decodes a leaf again. The first leaf (in pool-claim order) that
+/// fails to decode fails the wave.
+priv fn emit_direct_wave_leaves(ctx: DirectWorkerCtx, release_leaves: Option<ReleaseLeafPlan>, buckets: Vec<ShardBucket>, workers: u64) -> DirectWaveLeaves fails { EmitFault } {
+    let Option.Some(rlp) = release_leaves else { return DirectWaveLeaves {} }
+    let n_pool = rlp.leaf_pool.len()
+    let at: Vec<u64> = Vec.filled(n_pool, 0u64)
+    let need: Vec<u32> = []
+    for b in buckets {
+        if rlp.leaf_idxs_by_bucket.get_view(b) is Option.Some(idxs) {
+            for ii in 0..idxs.len() {
+                let pi = idxs[ii]
+                let k = pi.to_u64()
+                if k >= n_pool { fail EmitFault.Malformed { item: "emit_direct", at: k } }
+                if at[k] == 0u64 {
+                    need.push(pi)
+                    at[k] = need.len()
+                }
+            }
+        }
+    }
+    let got: Vec<Result<WorkerDecodedLeaf, EmitFault>> = if workers <= 1u64 || need.len() <= 1u64 {
+        let seq: Vec<Result<WorkerDecodedLeaf, EmitFault>> = Vec.with_capacity(need.len())
+        for pi in need { seq.push(emit_direct_decode_leaf_result(ctx, rlp.leaf_pool, pi)) }
+        seq
+    } else {
+        emit_direct_decode_leaves_par(ctx, rlp.leaf_pool, need, workers)
+    }
+    let n = need.len()
+    let pool = DirectLeafPool { cands: Vec.with_capacity(n), calls: Vec.with_capacity(n), sources: Vec.with_capacity(n), fit: Vec.with_capacity(n) }
+    for r in move got {
+        match r {
+            Result.Ok(value) => emit_direct_leaf_pool_push(mut pool, move value, ctx.env)
+            Result.Err(error) => fail error
+        }
+    }
+    DirectWaveLeaves { at, pool }
+}
+
+/// Input `spec`'s members cloned out of the borrowed `fn_units` on the lane, for a wave that must
+/// leave `fn_units` whole. A non-function spec takes nothing; [[emit_direct_wave_spec_bucket]]
+/// refuses it.
+priv fn emit_direct_wave_spec_take(spec: ShardSpec, fn_units: Map<blood.query.CloseNode, DirectFnUnit>) -> DirectWaveTake fails { EmitFault } {
+    let ShardKind.FnShard { bucket } = spec.kind else { return DirectWaveTake {} }
+    DirectWaveTake { units: emit_direct_fn_spec_units_clone(spec, bucket, fn_units)? }
+}
+
+/// Input `at`'s owned rows, moved out of the wave's slot table under its lock with an empty take
+/// left behind. The wave cursor hands each input to exactly one lane, so no slot is taken twice.
+priv fn emit_direct_wave_take(owned: std.sync.Mutex<Vec<DirectWaveTake>>, at: u64) -> DirectWaveTake {
+    owned.with(|mut slots: Vec<DirectWaveTake>| -> DirectWaveTake {
+        if at < slots.len() { std.mem.replace<DirectWaveTake>(mut slots[at], DirectWaveTake {}) } else { DirectWaveTake {} }
+    })
+}
+
+/// Move one input's contiguous `[start..start + len]` slice of predecoded bodies out of the flat
+/// `owned_decs` pool, leaving `None` behind.
+priv fn emit_direct_wave_take_decs(owned_decs: std.sync.Mutex<Vec<Option<blood.link.DecodedClosed>>>, start: u64, len: u64) -> Vec<Option<blood.link.DecodedClosed>> {
+    if len == 0u64 { return [] }
+    owned_decs.with(|mut slots: Vec<Option<blood.link.DecodedClosed>>| -> Vec<Option<blood.link.DecodedClosed>> {
+        let total = slots.len()
+        if start >= total { return [] }
+        let rem = total - start
+        let n = if len < rem { len } else { rem }
+        let out: Vec<Option<blood.link.DecodedClosed>> = Vec.with_capacity(n)
+        for i in 0..n {
+            out.push(std.mem.replace<Option<blood.link.DecodedClosed>>(mut slots[start + i], Option.None))
+        }
+        out
+    })
+}
+
+/// Each `fn_idxs` input's `DirectWaveTake`, moved out of the caller's owned `fn_units` (members in
+/// spec order) and, under closed-world buffer facts, out of `release_leaves`' per-bucket masks and
+/// predecoded bodies, so a wave that releases both afterwards clones neither. [[emit_direct_fn_spec_weights]]
+/// has already proved every member present and named by one spec only, so each unit moves exactly once.
+priv fn emit_direct_fn_spec_takes(
+    specs: Vec<ShardSpec>,
+    fn_idxs: Vec<u64>,
+    mut fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    mut release_leaves: Option<ReleaseLeafPlan>,
+    workers: u64,
+) -> (Vec<DirectWaveTake>, Vec<Option<blood.link.DecodedClosed>>) fails { EmitFault } {
+    let pre = emit_direct_claim_predecoded(specs, fn_idxs, fn_units, mut release_leaves, workers)
+    let total_decs: u64 = 0u64
+    for row in pre { total_decs += row.len() }
+    let flat_decs: Vec<Option<blood.link.DecodedClosed>> = Vec.with_capacity(total_decs)
+    let takes: Vec<DirectWaveTake> = Vec.with_capacity(fn_idxs.len())
+    for k in 0..fn_idxs.len() {
+        let spec = specs[fn_idxs[k]]
+        let take = DirectWaveTake {}
+        if spec.kind is ShardKind.FnShard { bucket } {
+            take.units = Vec.with_capacity(spec.members.len())
+            for m in spec.members {
+                take.units.push(fn_units.remove(m) ?? fail EmitFault.BodyGap { item: "shard_${bucket.label()}", reason: "no fn unit for member" })
+            }
+        }
+        if k < pre.len() {
+            let row = std.mem.take<Vec<Option<blood.link.DecodedClosed>>>(mut pre[k])
+            take.decs_start = flat_decs.len()
+            take.decs_len = row.len()
+            for d in move row { flat_decs.push(move d) }
+        }
+        takes.push(take)
+    }
+    let Option.Some(rlp) = std.mem.replace<Option<ReleaseLeafPlan>>(mut release_leaves, Option.None) else { return (takes, flat_decs) }
+    if rlp.buf_facts_global { emit_direct_take_buf_masks(specs, fn_idxs, mut rlp, mut takes) }
+    release_leaves = Option.Some(rlp)
+    (takes, flat_decs)
+}
+
+/// Move `release_leaves`' predecoded bodies out, one row per `fn_idxs` input holding its members'
+/// bodies in spec order. Each member's slot is its `fn_units` position, read before any member
+/// moves out; a slot whose id disagrees stays `None`, so that member decodes on its lane. Bodies no
+/// input claims are freed across `workers` here. Empty when the plan holds none.
+priv fn emit_direct_claim_predecoded(
+    specs: Vec<ShardSpec>,
+    fn_idxs: Vec<u64>,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    mut release_leaves: Option<ReleaseLeafPlan>,
+    workers: u64,
+) -> Vec<Vec<Option<blood.link.DecodedClosed>>> {
+    let rows: Vec<Vec<Option<blood.link.DecodedClosed>>> = []
+    let Option.Some(rlp) = std.mem.replace<Option<ReleaseLeafPlan>>(mut release_leaves, Option.None) else { return rows }
+    let pre = std.mem.take<Vec<Option<blood.link.DecodedClosed>>>(mut rlp.predecoded)
+    let pre_ids = std.mem.take<Vec<blood.link.UnitId>>(mut rlp.predecoded_ids)
+    release_leaves = Option.Some(rlp)
+    let n = pre.len()
+    if n == 0u64 { return rows }
+    if n == fn_units.len() && pre_ids.len() == n {
+        let all = fn_units.values_view()
+        for si in fn_idxs {
+            let spec = specs[si]
+            let row: Vec<Option<blood.link.DecodedClosed>> = Vec.with_capacity(spec.members.len())
+            if spec.kind is ShardKind.FnShard { .. } {
+                for m in spec.members {
+                    let at = fn_units.index_of(m) ?? n
+                    let got: Option<blood.link.DecodedClosed> = if at < n && pre_ids[at] == all[at].id { std.mem.replace<Option<blood.link.DecodedClosed>>(mut pre[at], Option.None) } else { Option.None }
+                    row.push(move got)
+                }
+            }
+            rows.push(move row)
+        }
+    }
+    emit_buf_drop_opt_decs(move pre, emit_buf_worker_count(n, workers))
+    rows
+}
+
+/// Move each input's buffer masks out of `rlp` into its take. A bucket two inputs name keeps its
+/// masks in `rlp`, where each lane clones them as before.
+priv fn emit_direct_take_buf_masks(specs: Vec<ShardSpec>, fn_idxs: Vec<u64>, mut rlp: ReleaseLeafPlan, mut takes: Vec<DirectWaveTake>) {
+    let seen = Set.with_capacity<ShardBucket>(fn_idxs.len())
+    let shared = Set.new<ShardBucket>()
+    for si in fn_idxs {
+        if specs[si].kind is ShardKind.FnShard { bucket } { if !seen.insert(bucket) { shared.insert(bucket); () } }
+    }
+    for i in 0..takes.len() {
+        if specs[fn_idxs[i]].kind is ShardKind.FnShard { bucket } && !shared.contains(bucket) {
+            takes[i].ext_clean = rlp.buf_clean_by_bucket.remove(bucket) ?? []
+            takes[i].ext_never_static = rlp.buf_ns_by_bucket.remove(bucket) ?? []
+        }
+    }
+}
+
+/// Lower one folded `FnShard` spec from `take`: its members (cloned on the lane by
+/// [[emit_direct_wave_spec_take]] or moved out before the wave), its release leaves read in place
+/// from the wave's decoded pool. Buffer masks still in the release plan are cloned from it; masks the
+/// caller moved out ride in `take`, as do any predecoded member bodies, which move into the bucket.
+priv fn emit_direct_wave_spec_bucket(
+    ctx: DirectWorkerCtx,
+    leaves: DirectWaveLeaves,
+    spec: ShardSpec,
+    move take: DirectWaveTake,
+    move decs: Vec<Option<blood.link.DecodedClosed>>,
+    release_leaves: Option<ReleaseLeafPlan>,
+    locate: compiler.LocateMode,
+    sanitizer: compiler.Sanitizer,
+    opt_mode: DirectOptimizationMode,
+) -> DirectBuiltShard fails { EmitFault } {
+    let ShardKind.FnShard { bucket } = spec.kind else {
+        fail EmitFault.BodyGap { item: "shards", reason: "a function wave names a non-function shard" }
+    }
+    let units = take.units
+    let ext_clean = take.ext_clean
+    let ext_never_static = take.ext_never_static
+    let n_leaves: u64 = if release_leaves is Option.Some(rlp) && rlp.leaf_idxs_by_bucket.get_view(bucket) is Option.Some(idxs) { idxs.len() } else { 0u64 }
+    let skip_leaf_ids = Set.with_capacity<blood.link.UnitId>(units.len())
+    for u in units { skip_leaf_ids.insert(u.id); () }
+    let raw_idxs: Vec<u64> = Vec.with_capacity(n_leaves)
+    let private_units: Vec<blood.link.UnitId> = []
+    let const_mirrors: Vec<MirroredConst> = []
+    let buf_facts_global = false
+    if release_leaves is Option.Some(rlp) {
+        if rlp.leaf_idxs_by_bucket.get_view(bucket) is Option.Some(idxs) {
+            for ii in 0..idxs.len() {
+                let k = idxs[ii].to_u64()
+                if k >= leaves.at.len() || leaves.at[k] == 0u64 { fail EmitFault.Malformed { item: "emit_direct", at: k } }
+                let pi = leaves.at[k] - 1u64
+                if !skip_leaf_ids.contains(leaves.pool.cands[pi].id) { raw_idxs.push(pi) }
+            }
+        }
+        if rlp.private_by_bucket.get_view(bucket) is Option.Some(pv) { private_units = emit_direct_private_ids(pv) }
+        buf_facts_global = rlp.buf_facts_global
+        if buf_facts_global {
+            if rlp.buf_clean_by_bucket.lookup(bucket) is Option.Some(rows) { ext_clean = rows }
+            if rlp.buf_ns_by_bucket.lookup(bucket) is Option.Some(rows) { ext_never_static = rows }
+        }
+        let c_folded: u64 = if rlp.const_digests_by_bucket.get_view(bucket) is .Some(value) { value.len() } else { 0u64 }
+        match rlp.const_idxs_by_bucket.get_view(bucket) {
+            .Some(cidxs) => {
+                if cidxs.len() != c_folded {
+                    fail EmitFault.BodyGap { item: "shard_${bucket.label()}", reason: "mirrored constant pool disagrees with folded bucket digests" }
+                }
+                for ii in 0..cidxs.len() {
+                    let ck = cidxs[ii].to_u64()
+                    if ck >= rlp.const_pool.len() { fail EmitFault.Malformed { item: "emit_direct", at: ck } }
+                    const_mirrors.push(rlp.const_pool[ck].clone())
+                }
+            }
+            .None => {
+                if c_folded != 0u64 {
+                    fail EmitFault.BodyGap { item: "shard_${bucket.label()}", reason: "mirrored constant pool disagrees with folded bucket digests" }
+                }
+            }
+        }
+    }
+    let job = DirectBucketJob {
+        bucket, spec_digest: spec.spec_digest, units, leaf_units: [], leaf_idxs: [], private_units,
+        locate, sanitizer, optimized: !(opt_mode is .Unoptimized),
+        clmul_mode: if opt_mode is .Speed { .Enabled } else { .Disabled },
+        buf_facts_global, ext_clean, ext_never_static, const_mirrors,
+    }
+    emit_direct_run_bucket_core(ctx, move job, mut skip_leaf_ids, leaves.pool, raw_idxs, move decs)?
+}
+
+/// One lane: claim the next input from `next` (an index into `order`, heaviest first) until the
+/// wave runs dry, and keep each answer or fault in `lane`. A fault does not stop the lane, so the
+/// wave always reports the lowest-index fault, whatever the scheduling.
+priv fn emit_direct_wave_lane(
+    ctx: DirectWorkerCtx,
+    feed: DirectWaveLaneFeed,
+    owned: std.sync.Mutex<Vec<DirectWaveTake>>,
+    owned_decs: std.sync.Mutex<Vec<Option<blood.link.DecodedClosed>>>,
+    order: Vec<u64>,
+    next: std.sync.Atomic<u64>,
+    mut lane: DirectWaveLane,
+) {
+    loop {
+        let k = next.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        if k >= order.len() { break }
+        let at = order[k]
+        let out = try {
+            let shard = match feed {
+                DirectWaveLaneFeed.Jobs { jobs } => emit_direct_run_bucket(ctx, jobs[at].clone())?
+                DirectWaveLaneFeed.Specs { common, fn_units } => {
+                    let spec = common.specs[common.fn_idxs[at]]
+                    let take = emit_direct_wave_spec_take(spec, fn_units)?
+                    let no_decs: Vec<Option<blood.link.DecodedClosed>> = []
+                    emit_direct_wave_spec_bucket(
+                        ctx, common.leaves, spec, move take, move no_decs,
+                        common.release_leaves, common.locate, common.sanitizer, common.opt_mode,
+                    )?
+                }
+                DirectWaveLaneFeed.Owned { common } => {
+                    let take = emit_direct_wave_take(owned, at)
+                    let decs = emit_direct_wave_take_decs(owned_decs, take.decs_start, take.decs_len)
+                    emit_direct_wave_spec_bucket(
+                        ctx, common.leaves, common.specs[common.fn_idxs[at]], move take, move decs,
+                        common.release_leaves, common.locate, common.sanitizer, common.opt_mode,
+                    )?
+                }
+            }
+            DirectWaveOut.Built { at, shard }
+        } catch {
+            fault => DirectWaveOut.Fault { at, fault }
+        }
+        lane.outs.push(out)
+    }
+}
+
+/// Run every input of one wave (`wts[at]` weighs input `at`) on at most `workers` lanes (clamped
+/// to `DIRECT_WAVE_WIDTH_MAX`) that all borrow `ctx` and `feed`'s sources, and answer the built
+/// shards in input order. `DirectWaveFeed.Owned` wraps `takes` and `decs_pool` in separate inline
+/// mutexes and moves each input's rows out once, dropping any unclaimed predecoded bodies in
+/// parallel once the lanes return. The lowest-index fault fails the wave.
+priv fn emit_direct_run_wave(
+    ctx: DirectWorkerCtx,
+    move feed: DirectWaveFeed,
+    wts: Vec<u64>,
+    workers: u64,
+) -> Vec<DirectBuiltShard> fails { EmitFault } {
+    let total = wts.len()
+    if total == 0u64 { return [] }
+    let order = emit_sort_indices_desc(wts)
+    let w_n: u64 = if workers < 1u64 { 1u64 } else if workers > DIRECT_WAVE_WIDTH_MAX { DIRECT_WAVE_WIDTH_MAX } else { workers }
+    let width: u64 = if total < w_n { total } else { w_n }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let (lane_feed, takes, decs_pool) = match move feed {
+        DirectWaveFeed.Jobs { jobs } => (DirectWaveLaneFeed.Jobs { jobs }, Vec.new<DirectWaveTake>(), Vec.new<Option<blood.link.DecodedClosed>>())
+        DirectWaveFeed.Specs { common, fn_units } => (DirectWaveLaneFeed.Specs { common, fn_units }, Vec.new<DirectWaveTake>(), Vec.new<Option<blood.link.DecodedClosed>>())
+        DirectWaveFeed.Owned { common, takes, decs_pool } => (DirectWaveLaneFeed.Owned { common }, move takes, move decs_pool)
+    }
+    let owned: std.sync.Mutex<Vec<DirectWaveTake>> = std.sync.Mutex.new(move takes)
+    let owned_decs: std.sync.Mutex<Vec<Option<blood.link.DecodedClosed>>> = std.sync.Mutex.new(move decs_pool)
+    let lanes: Vec<DirectWaveLane> = Vec.with_capacity(width)
+    for _l in 0..width { lanes.push(DirectWaveLane {}) }
+    if width <= 1u64 {
+        emit_direct_wave_lane(ctx, lane_feed, owned, owned_decs, order, next, mut lanes[0])
+    } else {
+        let batch = std.buf.slice_mut<DirectWaveLane>(mut lanes.items, 0u64, width)
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_for_chunks_mut<DirectWaveLane>(mut batch, 1u64, |_lane: u64, mut chunk: [DirectWaveLane]| {
+                emit_direct_wave_lane(ctx, lane_feed, owned, owned_decs, order, next, mut chunk[0])
+            })
+        }
+    }
+    let _ = std.sync.Atomic.into_inner(move next)
+    let _ = std.sync.Mutex.into_inner<Vec<DirectWaveTake>>(move owned)
+    let rem_decs = std.sync.Mutex.into_inner<Vec<Option<blood.link.DecodedClosed>>>(move owned_decs)
+    let rem_n = rem_decs.len()
+    emit_buf_drop_opt_decs(move rem_decs, emit_buf_worker_count(rem_n, workers))
+    let slots: Vec<Option<DirectBuiltShard>> = Vec.with_capacity(total)
+    for _s in 0..total { slots.push(Option<DirectBuiltShard>.None) }
+    let fault_at: u64 = total
+    let fault: Option<EmitFault> = Option.None
+    for lane in move lanes {
+        let outs = lane.outs
+        for o in move outs {
+            match o {
+                DirectWaveOut.Built { at, shard } => { if at < total { slots[at] = Option.Some(shard) } }
+                DirectWaveOut.Fault { at, fault: f } => {
+                    if at < fault_at {
+                        fault_at = at
+                        fault = Option.Some(f)
+                    }
+                }
+            }
+        }
+    }
+    if fault is Option.Some(f) { fail f }
+    let out: Vec<DirectBuiltShard> = Vec.with_capacity(total)
+    for slot in move slots {
+        let Option.Some(sh) = slot else {
+            fail EmitFault.BodyGap { item: "shards", reason: "a function wave lost a built shard" }
+        }
+        out.push(sh)
+    }
+    out
+}
+
+/// `table`'s callee, const and label rows matching `need_u` by unit id (last row wins), for
+/// `emit_direct_wave_slim`.
+priv fn emit_direct_wave_indices(table: EmitFrozenTable, need_u: Set<blood.link.UnitId>) -> (Map<blood.link.UnitId, u64>, Map<blood.link.UnitId, u64>, Map<blood.link.UnitId, u64>) {
+    let want = need_u.len()
+    if want == 0u64 {
+        return (Map.new<blood.link.UnitId, u64>(), Map.new<blood.link.UnitId, u64>(), Map.new<blood.link.UnitId, u64>())
+    }
+    let callee_cap = if table.callees.len() < want { table.callees.len() } else { want }
+    let callee_idx = Map.with_capacity<blood.link.UnitId, u64>(callee_cap)
+    for i in 0u64..table.callees.len() {
+        let id = table.callees[i].id
+        if need_u.contains(id) { callee_idx.insert(id, i) }
+    }
+    let const_cap = if table.consts.len() < want { table.consts.len() } else { want }
+    let const_idx = Map.with_capacity<blood.link.UnitId, u64>(const_cap)
+    for i in 0u64..table.consts.len() {
+        let id = table.consts[i].id
+        if need_u.contains(id) { const_idx.insert(id, i) }
+    }
+    let label_cap = if table.labels.len() < want { table.labels.len() } else { want }
+    let label_idx = Map.with_capacity<blood.link.UnitId, u64>(label_cap)
+    for i in 0u64..table.labels.len() {
+        let id = table.labels[i].0
+        if need_u.contains(id) { label_idx.insert(id, i) }
+    }
+    (callee_idx, const_idx, label_idx)
+}
+
+/// `table`'s nominal rows by layout id: built on demand by `emit_direct_wave_slim` when the wave
+/// reaches at least one nominal, so `table.nominals` is scanned at most once per context.
+priv fn emit_direct_nominal_index(table: EmitFrozenTable) -> Map<blood.link.LayoutId, u64> {
+    let nom_idx = Map.with_capacity<blood.link.LayoutId, u64>(table.nominals.len())
+    for i in 0..table.nominals.len() { nom_idx.insert(emit_nominal_id(table.nominals[i]), i) }
+    nom_idx
+}
+
+/// `jobs` emitted in one wave of at most `workers` lanes over `ctx`, answered in `jobs` order.
+/// Each lane clones the job it claims; nothing is packed.
+priv fn emit_direct_run_jobs(ctx: DirectWorkerCtx, move jobs: Vec<DirectBucketJob>, workers: u64) -> Vec<DirectBuiltShard> fails { EmitFault } {
+    let total = jobs.len()
+    if total == 0u64 { return [] }
+    let wts: Vec<u64> = Vec.with_capacity(total)
+    for job in jobs {
+        let w: u64 = 0u64
+        for u in job.units { w = w + u.unit.body.len() + 64u64 }
+        for lu in job.leaf_units { w = w + lu.unit.body.len() + 32u64 }
+        wts.push(w)
+    }
+    emit_direct_run_wave(ctx, DirectWaveFeed.Jobs { jobs }, wts, workers)?
+}

@@ -1,0 +1,938 @@
+/// Windows process table (x86-64): `NtQuerySystemInformation(SystemProcessInformation)` for
+/// process, thread-state, CPU, working-set and start-time records (including protected processes),
+/// `GlobalMemoryStatusEx` / `GetActiveProcessorCount` / `SystemTimeOfDayInformation` (with
+/// `GetTickCount64` fallback) for host totals and boot time,
+/// `NtQueryInformationProcess(ProcessCommandLineInformation)` and `QueryFullProcessImageNameW` for
+/// command lines and executable paths, and `OpenProcessToken` / `GetTokenInformation` /
+/// `LookupAccountSidW` for account names.
+///
+/// Only `kernel32.dll` (and UCRT `memcpy`) are imported directly; `ntdll.dll` is already mapped in
+/// every process and `advapi32.dll` is loaded from `System32` (`LOAD_LIBRARY_SEARCH_SYSTEM32`) via
+/// `LoadLibraryExA` + `GetProcAddress` and called through `@indirect`, so `bpm` links with the
+/// default Windows system library set and zero C glue. All record decoders are pure byte arithmetic
+/// over caller-owned copies so tests run them on every host.
+namespace bpm.procs
+
+/// `sizeof(SYSTEM_PROCESS_INFORMATION)` on 64-bit Windows (`<winternl.h>`), and field offsets.
+pub const WIN_SPI_SIZE: u64 = 256
+priv const WIN_SPI_NEXT: u64 = 0
+priv const WIN_SPI_THREADS: u64 = 4
+priv const WIN_SPI_CREATE_TIME: u64 = 32
+priv const WIN_SPI_USER_TIME: u64 = 40
+priv const WIN_SPI_KERNEL_TIME: u64 = 48
+priv const WIN_SPI_IMAGE_NAME: u64 = 56
+priv const WIN_SPI_PID: u64 = 80
+priv const WIN_SPI_PPID: u64 = 88
+priv const WIN_SPI_WORKING_SET: u64 = 144
+
+/// `sizeof(UNICODE_STRING)` on 64-bit Windows (`Length` at 0, `Buffer` at 8).
+pub const WIN_USTR_SIZE: u64 = 16
+priv const WIN_USTR_BUF: u64 = 8
+
+/// `sizeof(SYSTEM_THREAD_INFORMATION)` on 64-bit Windows, and scheduling-state offsets.
+pub const WIN_STI_SIZE: u64 = 80
+priv const WIN_STI_THREAD_STATE: u64 = 68
+priv const WIN_STI_WAIT_REASON: u64 = 72
+
+/// `KTHREAD_STATE` and `KWAIT_REASON` values used to classify a process's state.
+priv const WIN_THREAD_READY: u32 = 1
+priv const WIN_THREAD_RUNNING: u32 = 2
+priv const WIN_THREAD_STANDBY: u32 = 3
+priv const WIN_THREAD_TERMINATED: u32 = 4
+priv const WIN_THREAD_WAITING: u32 = 5
+priv const WIN_THREAD_DEFERRED_READY: u32 = 7
+priv const WIN_WAIT_SUSPENDED: u32 = 5
+
+/// `sizeof(TOKEN_USER)` on 64-bit Windows (`User.Sid` pointer at offset 0).
+pub const WIN_TOKEN_USER_HDR: u64 = 16
+priv const WIN_SID_MIN_BYTES: u64 = 8
+priv const WIN_SID_MAX_SUBS: u64 = 15
+priv const WIN_TOKEN_USER_BUF: u64 = 512
+
+/// NT information classes and status codes.
+priv const WIN_SYSTEM_TIME_OF_DAY_INFO: u32 = 3
+priv const WIN_STODI_SIZE: u64 = 48
+priv const WIN_SYSTEM_PROCESS_INFO: u32 = 5
+priv const WIN_PROCESS_CMDLINE_INFO: u32 = 60
+priv const WIN_STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC000_0004
+priv const WIN_STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023
+
+/// Snapshot, command-line, path and account-name buffer bounds.
+priv const WIN_SPI_INIT_CAP: u64 = 1_048_576
+priv const WIN_SPI_MAX_CAP: u64 = 134_217_728
+priv const WIN_SPI_GROW_SLACK: u64 = 65_536
+priv const WIN_SPI_MAX_TRIES: u64 = 12
+/// Fits a 16-byte `UNICODE_STRING` header plus the maximum `u16` byte length (65,535).
+priv const WIN_CMD_BUF_BYTES: u64 = 65_600
+priv const WIN_PATH_INIT_U16: u64 = 1024
+priv const WIN_PATH_MAX_U16: u64 = 32_768
+priv const WIN_ACCT_INIT_U16: u64 = 256
+priv const WIN_ACCT_MAX_U16: u64 = 4096
+
+/// Win32 constants.
+priv const WIN_PROCESS_QUERY_LIMITED_INFO: u32 = 0x1000
+priv const WIN_TOKEN_QUERY: u32 = 0x0008
+priv const WIN_TOKEN_USER_CLASS: u32 = 1
+priv const WIN_HEAP_ZERO_MEMORY: u32 = 0x0000_0008
+priv const WIN_LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800
+priv const WIN_ALL_PROCESSOR_GROUPS: u16 = 0xFFFF
+priv const WIN_MSX_SIZE: u32 = 64
+priv const WIN_ERROR_ACCESS_DENIED: u32 = 5
+priv const WIN_ERROR_INSUFFICIENT_BUFFER: u32 = 122
+priv const WIN_IDLE_PID: u32 = 0
+priv const WIN_SYSTEM_PID: u32 = 4
+priv const WIN_LOCAL_SERVICE_RID: u32 = 19
+priv const WIN_NETWORK_SERVICE_RID: u32 = 20
+priv const WIN_LOCAL_SYSTEM_RID: u32 = 18
+priv const WIN_NT_AUTHORITY: u64 = 5
+/// Sentinel `uid`/`ruid` for unreadable tokens, invalid/empty SIDs, and non-`S-1-5-18` SIDs ending
+/// in RID 0 so they never collide with `SYSTEM` (`0`).
+priv const WIN_UNKNOWN_UID: u32 = std.u32.MAX
+
+/// Non-null Win32 pointer/module handle crossing `WindowsProcSys` as LLVM `ptr`, matching
+/// `C_RT_SIGS` and `std.rt.WinKernelSys`.
+@derive(Copy)
+@repr(transparent)
+priv struct WinPtr {
+    priv addr: u64,
+}
+
+priv fn win_opt_ptr(addr: u64) -> Option<WinPtr> {
+    if addr == 0 { .None } else { .Some(WinPtr { addr }) }
+}
+
+priv fn win_ptr_raw(opt: Option<WinPtr>) -> u64 {
+    match opt {
+        .Some(p) => p.addr,
+        .None => 0,
+    }
+}
+
+/// Win32 `FILETIME` (8 bytes, 100 ns intervals since 1601-01-01 UTC).
+@derive(Copy)
+@repr(C)
+priv struct WinFileTime {
+    priv low: u32,
+    priv high: u32,
+}
+
+/// Win32 `MEMORYSTATUSEX` (64 bytes, 8-byte aligned).
+@derive(Copy)
+@repr(C)
+priv struct WinMemoryStatusEx {
+    priv dw_length: u32,
+    priv dw_memory_load: u32,
+    priv ull_total_phys: u64,
+    priv ull_avail_phys: u64,
+    priv ull_total_page_file: u64,
+    priv ull_avail_page_file: u64,
+    priv ull_total_virtual: u64,
+    priv ull_avail_virtual: u64,
+    priv ull_avail_extended_virtual: u64,
+}
+
+/// Resolved `ntdll.dll` entry points (permanently mapped; never freed).
+@derive(Copy)
+priv struct WinNtApi {
+    priv query_sys_info: u64,
+    priv query_proc_info: u64,
+}
+
+/// Resolved `advapi32.dll` entry points; `module` is released with `FreeLibrary`.
+@derive(Copy)
+priv struct WinSecApi {
+    priv module: u64,
+    priv open_token: u64,
+    priv token_info: u64,
+    priv lookup_sid: u64,
+}
+
+/// Foreign calls behind the Windows reading. Every op is tagged `@target(os: "windows")` and stays
+/// private to this file so Linux and macOS prune all Windows imports.
+pub shareable extern service WindowsProcSys {
+    @target(os: "windows")
+    priv fn get_last_error() -> u32 = "GetLastError";
+    @target(os: "windows")
+    priv fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    @target(os: "windows")
+    priv fn open_process(desired_access: u32, inherit_handle: i32, process_id: u32) -> u64 = "OpenProcess";
+    @target(os: "windows")
+    priv fn get_process_times(
+        handle: u64,
+        mut creation: WinFileTime,
+        mut exit_time: WinFileTime,
+        mut kernel_time: WinFileTime,
+        mut user_time: WinFileTime,
+    ) -> i32 = "GetProcessTimes";
+    @target(os: "windows")
+    priv fn query_full_image_name(handle: u64, flags: u32, @ptr mut buf: [u16], mut size: u32) -> i32 = "QueryFullProcessImageNameW";
+    @target(os: "windows")
+    priv fn global_memory_status_ex(mut status: WinMemoryStatusEx) -> i32 = "GlobalMemoryStatusEx";
+    @target(os: "windows")
+    priv fn get_active_processor_count(group: u16) -> u32 = "GetActiveProcessorCount";
+    @target(os: "windows")
+    priv fn get_tick_count64() -> u64 = "GetTickCount64";
+    @target(os: "windows")
+    priv fn get_process_heap() -> u64 = "GetProcessHeap";
+    @target(os: "windows")
+    priv fn heap_alloc(heap: u64, flags: u32, bytes: std.ffi.CSize) -> u64 = "HeapAlloc";
+    @target(os: "windows")
+    priv fn heap_free(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree";
+    @target(os: "windows")
+    priv fn memcpy_out(@ptr mut dst: [u8], src: Option<WinPtr>, n: std.ffi.CSize) -> Option<WinPtr> = "memcpy";
+    @target(os: "windows")
+    priv fn get_module_handle_a(name: std.ffi.CStr) -> Option<WinPtr> = "GetModuleHandleA";
+    @target(os: "windows")
+    priv fn load_library_ex_a(name: std.ffi.CStr, reserved: Option<WinPtr>, flags: u32) -> Option<WinPtr> = "LoadLibraryExA";
+    @target(os: "windows")
+    priv fn get_proc_address(module: Option<WinPtr>, name: std.ffi.CStr) -> Option<WinPtr> = "GetProcAddress";
+    @target(os: "windows")
+    priv fn free_library(module: Option<WinPtr>) -> i32 = "FreeLibrary";
+    @target(os: "windows")
+    @indirect priv fn nt_query_system_info(fp: u64, info_class: u32, buf: u64, buf_len: u32, mut ret_len: u32) -> u32;
+    @target(os: "windows")
+    @indirect priv fn nt_query_info_process(fp: u64, handle: u64, info_class: u32, buf: u64, buf_len: u32, mut ret_len: u32) -> u32;
+    @target(os: "windows")
+    @indirect priv fn open_process_token(fp: u64, process: u64, access: u32, mut token: u64) -> i32;
+    @target(os: "windows")
+    @indirect priv fn get_token_info(fp: u64, token: u64, info_class: u32, buf: u64, buf_len: u32, mut ret_len: u32) -> i32;
+    @target(os: "windows")
+    @indirect priv fn lookup_account_sid_w(
+        fp: u64,
+        system_name: u64,
+        sid: u64,
+        @ptr mut name: [u16],
+        mut name_len: u32,
+        @ptr mut domain: [u16],
+        mut domain_len: u32,
+        mut sid_use: u32,
+    ) -> i32;
+}
+
+// Pure decoders (tested on every host)
+
+priv fn le_u16(b: [u8], at: u64) -> u16 {
+    if at > b.len() || b.len() - at < 2 { return 0 }
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn nt_ok(status: u32) -> bool {
+    (status & 0x8000_0000) == 0
+}
+
+/// Validates that `[ptr, ptr + byte_len)` falls inside `[base_addr, base_addr + total_len)` without
+/// overflow, returning the relative offset `ptr - base_addr`.
+priv fn win_rel_span(ptr: u64, byte_len: u64, base_addr: u64, total_len: u64) -> Option<u64> {
+    if ptr == 0 || ptr < base_addr || total_len > std.u64.MAX - base_addr { return .None }
+    let rel: u64 = ptr - base_addr
+    if rel > total_len || byte_len > total_len - rel { return .None }
+    .Some(rel)
+}
+
+/// Decodes UTF-16LE bytes (stopping at the first NUL code unit) into UTF-8, replacing any unpaired
+/// surrogate with `U+FFFD`. A trailing odd byte is ignored.
+pub fn windows_utf16le_lossy(b: [u8]) -> str {
+    let count: u64 = b.len() / 2
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        let u: u16 = le_u16(b, i * 2)
+        if u == 0 { break }
+        units.push(u)
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+/// Decodes a 64-bit `UNICODE_STRING` at `buf[hdr_off..hdr_off + 16]` whose `Buffer` points inside
+/// the caller-owned snapshot starting at `base_addr`. Rejects odd byte lengths and out-of-bounds
+/// pointers; an empty `Length` yields `Some("")`.
+pub fn windows_unicode_string(buf: [u8], hdr_off: u64, base_addr: u64) -> Option<str> {
+    if hdr_off > buf.len() || buf.len() - hdr_off < WIN_USTR_SIZE { return .None }
+    let byte_len: u64 = le_u16(buf, hdr_off).to_u64()
+    if byte_len == 0 { return .Some("") }
+    if (byte_len & 1) != 0 { return .None }
+    let ptr: u64 = le_u64(buf, hdr_off + WIN_USTR_BUF)
+    let rel: u64 = win_rel_span(ptr, byte_len, base_addr, buf.len())?
+    .Some(windows_utf16le_lossy(buf[rel..rel + byte_len]))
+}
+
+/// Converts a Win32 `FILETIME` (100 ns ticks since 1601-01-01 UTC) to a `StartTime`, falling back
+/// to `boot_unix` when `ticks == 0`.
+pub fn windows_start_from_filetime(ticks: u64, boot_unix: i64) -> StartTime {
+    if ticks == 0 { return StartTime { secs: boot_unix, usec: 0 } }
+    let lo: u32 = (ticks & 0xFFFF_FFFF).to_u32()
+    let hi: u32 = (ticks >> 32).to_u32()
+    let (secs, nsec) = std.sys.win_filetime_to_timespec(lo, hi)
+    let usec: u32 = if nsec > 0 { (nsec / 1000).to_u32() } else { 0 }
+    StartTime { secs, usec: if usec < 1_000_000 { usec } else { 0 } }
+}
+
+/// Computes Unix boot time from `now_unix` and `GetTickCount64()` milliseconds without underflow.
+pub fn windows_boot_unix(now_unix: i64, uptime_ms: u64) -> i64 {
+    let up_secs: u64 = uptime_ms / 1000
+    if up_secs > std.i64.MAX.to_u64() { return 0 }
+    let up: i64 = up_secs.to_i64()
+    if now_unix <= up { 0 } else { now_unix - up }
+}
+
+/// Classifies a process's scheduling state from its trailing `SYSTEM_THREAD_INFORMATION` records.
+/// Zero visible threads reports `Unknown` rather than `Zombie` because live Windows minimal and
+/// VTL1 processes (such as `Secure System`) expose no normal-world threads.
+pub fn windows_thread_state(pid: u32, threads: u32, thread_bytes: [u8]) -> State {
+    if pid == WIN_IDLE_PID { return .Idle }
+    if threads == 0 { return .Unknown }
+    let avail: u64 = thread_bytes.len() / WIN_STI_SIZE
+    let want: u64 = threads.to_u64()
+    let scan: u64 = if want < avail { want } else { avail }
+    if scan == 0 { return .Unknown }
+    let all_suspended: bool = scan == want
+    let all_terminated: bool = scan == want
+    for i in 0..scan {
+        let off: u64 = i * WIN_STI_SIZE
+        let st: u32 = le_u32(thread_bytes, off + WIN_STI_THREAD_STATE)
+        let reason: u32 = le_u32(thread_bytes, off + WIN_STI_WAIT_REASON)
+        if st == WIN_THREAD_READY || st == WIN_THREAD_RUNNING || st == WIN_THREAD_STANDBY || st == WIN_THREAD_DEFERRED_READY {
+            return .Running
+        }
+        if !(st == WIN_THREAD_WAITING && reason == WIN_WAIT_SUSPENDED) {
+            all_suspended = false
+        }
+        if st != WIN_THREAD_TERMINATED {
+            all_terminated = false
+        }
+    }
+    if all_suspended { .Stopped } else if all_terminated { .Dead } else { .Sleeping }
+}
+
+/// Decodes a `SystemProcessInformation` buffer originally filled at address `base_addr`.
+/// Stops cleanly on a zero, short, or out-of-bounds `NextEntryOffset`. PID 0 (`System Idle
+/// Process`) keeps `cpu_ns = 0` because its kernel time is idle time, not work, so `totals_of`
+/// reflects real CPU usage.
+pub fn windows_processes(buf: [u8], base_addr: u64, boot_unix: i64) -> Vec<Proc> {
+    let out: Vec<Proc> = []
+    let off: u64 = 0
+    while off < buf.len() && buf.len() - off >= WIN_SPI_SIZE {
+        let next: u64 = le_u32(buf, off + WIN_SPI_NEXT).to_u64()
+        let entry_end: u64 = if next == 0 {
+            buf.len()
+        } else if next >= WIN_SPI_SIZE && next <= buf.len() - off {
+            off + next
+        } else {
+            break
+        }
+        let raw_pid: u64 = le_u64(buf, off + WIN_SPI_PID)
+        if raw_pid <= std.u32.MAX.to_u64() {
+            let pid: u32 = raw_pid.to_u32()
+            let raw_ppid: u64 = le_u64(buf, off + WIN_SPI_PPID)
+            let ppid: u32 = if raw_ppid <= std.u32.MAX.to_u64() { raw_ppid.to_u32() } else { 0 }
+            let threads: u32 = le_u32(buf, off + WIN_SPI_THREADS)
+            let create_ticks: u64 = le_u64(buf, off + WIN_SPI_CREATE_TIME)
+            let user_ticks: u64 = le_u64(buf, off + WIN_SPI_USER_TIME)
+            let kernel_ticks: u64 = le_u64(buf, off + WIN_SPI_KERNEL_TIME)
+            let ws: u64 = le_u64(buf, off + WIN_SPI_WORKING_SET)
+            let start: StartTime = windows_start_from_filetime(create_ticks, boot_unix)
+            let is_kernel: bool = pid == WIN_IDLE_PID || pid == WIN_SYSTEM_PID
+            let raw_name: str = windows_unicode_string(buf, off + WIN_SPI_IMAGE_NAME, base_addr) ?? ""
+            let name: str = if !raw_name.is_empty() {
+                raw_name
+            } else if pid == WIN_IDLE_PID {
+                "System Idle Process"
+            } else if pid == WIN_SYSTEM_PID {
+                "System"
+            } else {
+                ""
+            }
+            let cpu_ns: u64 = if pid == WIN_IDLE_PID {
+                0
+            } else {
+                std.u64.saturating_mul(std.u64.saturating_add(user_ticks, kernel_ticks), 100)
+            }
+            let state: State = windows_thread_state(pid, threads, buf[off + WIN_SPI_SIZE..entry_end])
+            let init_uid: u32 = if is_kernel { 0 } else { WIN_UNKNOWN_UID }
+            out.push(Proc {
+                pid,
+                ppid,
+                uid: init_uid,
+                ruid: init_uid,
+                kind: if is_kernel { .Kernel } else { .User },
+                state,
+                threads,
+                cpu_ns,
+                rss_bytes: if pid == WIN_IDLE_PID { 0 } else { ws },
+                start_unix: start.secs,
+                start_usec: start.usec,
+                name,
+                args: [],
+                user: .Some(if is_kernel { "SYSTEM" } else { "-" }),
+            })
+        }
+        if next == 0 { break }
+        off = entry_end
+    }
+    out
+}
+
+/// Splits a Windows command line into `argv` tokens following UCRT `parse_command_line` rules:
+/// `argv[0]` toggles quotes on `"` without backslash escaping; later arguments treat `2n` / `2n+1`
+/// backslashes before `"` as `n` backslashes plus quote toggle or literal `"`, and `""` inside
+/// quotes as one literal `"`. Leading spaces and tabs are skipped; an empty line returns `[]`.
+pub fn windows_cmdline(line: str) -> Vec<str> {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let pos: u64 = 0
+    while pos < n && (b[pos] == ' ' || b[pos] == '\t') { pos += 1 }
+    let out: Vec<str> = []
+    if pos >= n { return out }
+    let tok: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let in_quotes: bool = false
+    while pos < n {
+        let c: u8 = b[pos]
+        if c == '"' {
+            in_quotes = !in_quotes
+            pos += 1
+            continue
+        }
+        if !in_quotes && (c == ' ' || c == '\t') { break }
+        tok.push_byte(c)
+        pos += 1
+    }
+    out.push(std.text.from_utf8_lossy(tok.view_of()))
+    while pos < n {
+        while pos < n && (b[pos] == ' ' || b[pos] == '\t') { pos += 1 }
+        if pos >= n { break }
+        tok.clear()
+        in_quotes = false
+        while pos < n {
+            let slashes: u64 = 0
+            while pos < n && b[pos] == '\\' {
+                slashes += 1
+                pos += 1
+            }
+            if pos < n && b[pos] == '"' {
+                for _ in 0..(slashes / 2) { tok.push_byte('\\') }
+                if (slashes & 1) == 1 {
+                    tok.push_byte('"')
+                    pos += 1
+                } else if in_quotes && pos + 1 < n && b[pos + 1] == '"' {
+                    tok.push_byte('"')
+                    pos += 2
+                } else {
+                    in_quotes = !in_quotes
+                    pos += 1
+                }
+                continue
+            }
+            for _ in 0..slashes { tok.push_byte('\\') }
+            if pos >= n { break }
+            let c: u8 = b[pos]
+            if !in_quotes && (c == ' ' || c == '\t') { break }
+            tok.push_byte(c)
+            pos += 1
+        }
+        out.push(std.text.from_utf8_lossy(tok.view_of()))
+    }
+    out
+}
+
+/// Validates a `TOKEN_USER` buffer originally filled at `base_addr` and returns `(rel_off, len)`
+/// for its embedded binary `SID`.
+priv fn win_token_user_sid_span(buf: [u8], base_addr: u64) -> Option<(u64, u64)> {
+    if buf.len() < WIN_TOKEN_USER_HDR + WIN_SID_MIN_BYTES { return .None }
+    let sid_ptr: u64 = le_u64(buf, 0)
+    let rel: u64 = win_rel_span(sid_ptr, WIN_SID_MIN_BYTES, base_addr, buf.len())?
+    if rel < WIN_TOKEN_USER_HDR { return .None }
+    let rev: u8 = buf[rel]
+    let subs: u64 = buf[rel + 1].to_u64()
+    if rev != 1 || subs > WIN_SID_MAX_SUBS { return .None }
+    let sid_len: u64 = WIN_SID_MIN_BYTES + subs * 4
+    if sid_len > buf.len() - rel { return .None }
+    .Some((rel, sid_len))
+}
+
+priv fn win_sid_authority(sid: [u8]) -> u64 {
+    let auth: u64 = 0
+    for i in 2..8u64 {
+        auth = (auth << 8) | sid[i].to_u64()
+    }
+    auth
+}
+
+priv fn win_sid_valid(sid: [u8]) -> bool {
+    if sid.len() < WIN_SID_MIN_BYTES || sid[0] != 1 { return false }
+    let subs: u64 = sid[1].to_u64()
+    subs <= WIN_SID_MAX_SUBS && sid.len() >= WIN_SID_MIN_BYTES + subs * 4
+}
+
+/// Well-known NT Authority service account names (`S-1-5-18`, `S-1-5-19`, `S-1-5-20`).
+pub fn windows_well_known_sid_name(sid: [u8]) -> Option<str> {
+    if !win_sid_valid(sid) || sid[1] != 1 || win_sid_authority(sid) != WIN_NT_AUTHORITY {
+        return .None
+    }
+    let rid: u32 = le_u32(sid, WIN_SID_MIN_BYTES)
+    if rid == WIN_LOCAL_SYSTEM_RID { .Some("SYSTEM") }
+    else if rid == WIN_LOCAL_SERVICE_RID { .Some("LOCAL SERVICE") }
+    else if rid == WIN_NETWORK_SERVICE_RID { .Some("NETWORK SERVICE") }
+    else { .None }
+}
+
+/// Maps a binary `SID` to a display `uid`: `0` for `S-1-5-18` (`SYSTEM`, matching `root` styling),
+/// `std.u32.MAX` for invalid/empty SIDs or non-`SYSTEM` SIDs whose trailing RID is `0`, and
+/// otherwise its (non-unique) trailing sub-authority (RID).
+pub fn windows_sid_uid(sid: [u8]) -> u32 {
+    if !win_sid_valid(sid) { return WIN_UNKNOWN_UID }
+    let subs: u64 = sid[1].to_u64()
+    if subs == 0 { return WIN_UNKNOWN_UID }
+    let rid: u32 = le_u32(sid, WIN_SID_MIN_BYTES + (subs - 1) * 4)
+    if subs == 1 && win_sid_authority(sid) == WIN_NT_AUTHORITY && rid == WIN_LOCAL_SYSTEM_RID {
+        return 0
+    }
+    if rid == 0 { WIN_UNKNOWN_UID } else { rid }
+}
+
+/// Formats a binary `SID` as canonical `S-1-<authority>-<sub...>` text (empty if invalid).
+pub fn windows_sid_key(sid: [u8]) -> str {
+    if !win_sid_valid(sid) { return "" }
+    let auth: u64 = win_sid_authority(sid)
+    let out: str = "S-1-"
+    if auth >= 0x1_0000_0000 {
+        out.push("0x")
+        std.text.push_hex_u64(mut out, auth, 1)
+    } else {
+        std.text.push_u64(mut out, auth)
+    }
+    let subs: u64 = sid[1].to_u64()
+    for i in 0..subs {
+        out.push("-")
+        std.text.push_u64(mut out, le_u32(sid, WIN_SID_MIN_BYTES + i * 4).to_u64())
+    }
+    out
+}
+
+/// Whether `sig` maps honestly to a Windows process action (`TERM` and `KILL` terminate via
+/// `TerminateProcess`; `INT`, `HUP`, `STOP` and `CONT` are refused so they never kill a process).
+pub fn windows_signal_supported(sig: Signal) -> bool {
+    sig is .Term | .Kill
+}
+
+/// Sends `sig` to `pid` on Windows, refusing signals Windows cannot deliver without terminating.
+pub fn windows_signal(pid: u32, sig: Signal) needs { std.sys.Process } fails { std.os.Errno } {
+    if !windows_signal_supported(sig) {
+        fail std.os.Errno { code: std.os.ENOTSUP }
+    }
+    std.sys.Process.kill(pid.to_u64(), sig.number())?
+}
+
+// Live Win32 / NT queries (every function calling `WindowsProcSys` guards `std.os.target()` directly)
+
+priv fn win_nt_api() -> Option<WinNtApi> needs { WindowsProcSys } {
+    if !(std.os.target() is .Windows) { return .None }
+    let module: Option<WinPtr> = WindowsProcSys.get_module_handle_a(c"ntdll.dll")
+    if module is .None { return .None }
+    let qsi: u64 = win_ptr_raw(WindowsProcSys.get_proc_address(module, c"NtQuerySystemInformation"))
+    if qsi == 0 { return .None }
+    let qip: u64 = win_ptr_raw(WindowsProcSys.get_proc_address(module, c"NtQueryInformationProcess"))
+    .Some(WinNtApi { query_sys_info: qsi, query_proc_info: qip })
+}
+
+priv fn win_sec_api() -> Option<WinSecApi> needs { WindowsProcSys } {
+    if !(std.os.target() is .Windows) { return .None }
+    let module: Option<WinPtr> = WindowsProcSys.load_library_ex_a(c"advapi32.dll", .None, WIN_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    let raw_mod: u64 = win_ptr_raw(module)
+    if raw_mod == 0 { return .None }
+    let open_token: u64 = win_ptr_raw(WindowsProcSys.get_proc_address(module, c"OpenProcessToken"))
+    let token_info: u64 = win_ptr_raw(WindowsProcSys.get_proc_address(module, c"GetTokenInformation"))
+    let lookup_sid: u64 = win_ptr_raw(WindowsProcSys.get_proc_address(module, c"LookupAccountSidW"))
+    if open_token == 0 || token_info == 0 {
+        let _ = WindowsProcSys.free_library(module)
+        return .None
+    }
+    .Some(WinSecApi { module: raw_mod, open_token, token_info, lookup_sid })
+}
+
+priv fn win_sec_release(api: Option<WinSecApi>) needs { WindowsProcSys } {
+    if !(std.os.target() is .Windows) { return }
+    if api is .Some(a) {
+        let _ = WindowsProcSys.free_library(win_opt_ptr(a.module))
+    }
+}
+
+priv fn win_copy_raw(src: u64, len: u64, mut dst: std.bytes.Bytes) -> bool needs { WindowsProcSys } {
+    if !(std.os.target() is .Windows) { return false }
+    if len == 0 { return true }
+    if src == 0 { return false }
+    if dst.len() < len {
+        dst = std.bytes.Bytes.zeroed(len)
+    }
+    let sl: [u8] = dst.slice_mut(0, len)
+    let _ = WindowsProcSys.memcpy_out(mut sl, win_opt_ptr(src), std.ffi.CSize.from_u64(len))
+    true
+}
+
+priv enum WinSnapAttempt {
+    Done { bytes: std.bytes.Bytes, base: u64 },
+    Grow { hint: u64 },
+}
+
+priv fn win_nt_snapshot_once(heap: u64, qsi: u64, cap: u64) -> WinSnapAttempt needs { WindowsProcSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let raw: u64 = WindowsProcSys.heap_alloc(heap, WIN_HEAP_ZERO_MEMORY, std.ffi.CSize.from_u64(cap))
+    if raw == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
+    defer { let _ = WindowsProcSys.heap_free(heap, 0, raw) }
+    let ret_len: u32 = 0
+    let status: u32 = WindowsProcSys.nt_query_system_info(qsi, WIN_SYSTEM_PROCESS_INFO, raw, cap.to_u32(), mut ret_len)
+    if status == WIN_STATUS_INFO_LENGTH_MISMATCH || status == WIN_STATUS_BUFFER_TOO_SMALL {
+        return .Grow { hint: ret_len.to_u64() }
+    }
+    if !nt_ok(status) {
+        fail std.os.Errno { code: std.sys.win_ntstatus_to_errno(status) }
+    }
+    let used: u64 = if ret_len > 0 && ret_len.to_u64() <= cap { ret_len.to_u64() } else { cap }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.zeroed(used)
+    let sl: [u8] = bytes.slice_mut(0, used)
+    let _ = WindowsProcSys.memcpy_out(mut sl, win_opt_ptr(raw), std.ffi.CSize.from_u64(used))
+    .Done { bytes, base: raw }
+}
+
+/// Decodes `SYSTEM_TIMEOFDAY_INFORMATION.BootTime` (offset 0, signed 100 ns `FILETIME` ticks since
+/// 1601-01-01 UTC) to a positive Unix second, rejecting short, zero, negative, or pre-1970 values.
+priv fn win_boot_unix_from_stodi(buf: [u8]) -> Option<i64> {
+    if buf.len() < 8 { return .None }
+    let ticks: u64 = le_u64(buf, 0)
+    if ticks == 0 || ticks > std.i64.MAX.to_u64() { return .None }
+    let secs: i64 = windows_start_from_filetime(ticks, 0).secs
+    if secs > 0 { .Some(secs) } else { .None }
+}
+
+/// Queries the kernel's fixed `BootTime` via `SystemTimeOfDayInformation` so `boot_unix` does not
+/// jitter by 1 s when `wall()` and `GetTickCount64()` cross whole-second boundaries out of phase.
+priv fn win_query_boot_unix(heap: u64, qsi: u64) -> Option<i64> needs { WindowsProcSys } {
+    if !(std.os.target() is .Windows) { return .None }
+    let raw: u64 = WindowsProcSys.heap_alloc(heap, WIN_HEAP_ZERO_MEMORY, std.ffi.CSize.from_u64(WIN_STODI_SIZE))
+    if raw == 0 { return .None }
+    defer { let _ = WindowsProcSys.heap_free(heap, 0, raw) }
+    let ret_len: u32 = 0
+    let status: u32 = WindowsProcSys.nt_query_system_info(qsi, WIN_SYSTEM_TIME_OF_DAY_INFO, raw, WIN_STODI_SIZE.to_u32(), mut ret_len)
+    if !nt_ok(status) || (ret_len > 0 && ret_len < 8) { return .None }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.zeroed(8)
+    let sl: [u8] = bytes.slice_mut(0, 8)
+    let _ = WindowsProcSys.memcpy_out(mut sl, win_opt_ptr(raw), std.ffi.CSize.from_u64(8))
+    win_boot_unix_from_stodi(bytes.view_of())
+}
+
+/// Reads `SystemProcessInformation` into an owned `Bytes` copy alongside its original base address
+/// so `UNICODE_STRING.Buffer` pointers can be validated and decoded purely.
+priv fn win_nt_snapshot(heap: u64, qsi: u64) -> (std.bytes.Bytes, u64) needs { WindowsProcSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let cap: u64 = WIN_SPI_INIT_CAP
+    for _ in 0..WIN_SPI_MAX_TRIES {
+        match win_nt_snapshot_once(heap, qsi, cap)? {
+            .Done { bytes, base } => return (bytes, base),
+            .Grow { hint } => {
+                if cap >= WIN_SPI_MAX_CAP { fail std.os.Errno { code: std.os.ENOMEM } }
+                let doubled: u64 = std.u64.saturating_mul(cap, 2)
+                let wanted: u64 = std.u64.saturating_add(hint, WIN_SPI_GROW_SLACK)
+                let next: u64 = if wanted > doubled { wanted } else { doubled }
+                cap = if next > WIN_SPI_MAX_CAP { WIN_SPI_MAX_CAP } else { next }
+            },
+        }
+    }
+    fail std.os.Errno { code: std.os.ENOMEM }
+}
+
+priv fn ensure_u16_len(mut buf: Vec<u16>, want: u64) {
+    if buf.len() >= want { return }
+    buf.reserve(want - buf.len())
+    while buf.len() < want { buf.push(0) }
+}
+
+priv fn win_query_image_path(handle: u64, mut buf: Vec<u16>) -> Option<str> needs { WindowsProcSys } {
+    if !(std.os.target() is .Windows) { return .None }
+    ensure_u16_len(mut buf, WIN_PATH_INIT_U16)
+    let size: u32 = buf.len().to_u32()
+    if WindowsProcSys.query_full_image_name(handle, 0, mut buf, mut size) == 0 {
+        if WindowsProcSys.get_last_error() != WIN_ERROR_INSUFFICIENT_BUFFER || buf.len() >= WIN_PATH_MAX_U16 {
+            return .None
+        }
+        ensure_u16_len(mut buf, WIN_PATH_MAX_U16)
+        size = buf.len().to_u32()
+        if WindowsProcSys.query_full_image_name(handle, 0, mut buf, mut size) == 0 {
+            return .None
+        }
+    }
+    let n: u64 = if size.to_u64() < buf.len() { size.to_u64() } else { buf.len() }
+    if n == 0 { return .None }
+    .Some(std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..n]))
+}
+
+priv fn win_query_cmdline(
+    handle: u64,
+    qip: u64,
+    cmd_raw: u64,
+    mut hdr_buf: std.bytes.Bytes,
+    mut text_buf: std.bytes.Bytes,
+) -> Vec<str> needs { WindowsProcSys } {
+    if !(std.os.target() is .Windows) || qip == 0 || cmd_raw == 0 { return [] }
+    let ret_len: u32 = 0
+    let status: u32 = WindowsProcSys.nt_query_info_process(
+        qip, handle, WIN_PROCESS_CMDLINE_INFO, cmd_raw, WIN_CMD_BUF_BYTES.to_u32(), mut ret_len,
+    )
+    if !nt_ok(status) { return [] }
+    let used: u64 = if ret_len.to_u64() >= WIN_USTR_SIZE && ret_len.to_u64() <= WIN_CMD_BUF_BYTES {
+        ret_len.to_u64()
+    } else if ret_len == 0 {
+        WIN_CMD_BUF_BYTES
+    } else {
+        return []
+    }
+    if !win_copy_raw(cmd_raw, WIN_USTR_SIZE, mut hdr_buf) { return [] }
+    let hv: [u8] = hdr_buf.view_of()
+    let byte_len: u64 = le_u16(hv, 0).to_u64()
+    if byte_len == 0 || (byte_len & 1) != 0 { return [] }
+    let ptr: u64 = le_u64(hv, WIN_USTR_BUF)
+    let .Some(rel) = win_rel_span(ptr, byte_len, cmd_raw, used) else { return [] }
+    if !win_copy_raw(cmd_raw + rel, byte_len, mut text_buf) { return [] }
+    let line: str = windows_utf16le_lossy(text_buf.view_of()[0..byte_len])
+    windows_cmdline(line)
+}
+
+priv fn win_lookup_sid_name(
+    lookup_fp: u64,
+    sid_ptr: u64,
+    mut name_buf: Vec<u16>,
+    mut dom_buf: Vec<u16>,
+) -> Option<str> needs { WindowsProcSys } {
+    if !(std.os.target() is .Windows) || lookup_fp == 0 || sid_ptr == 0 { return .None }
+    ensure_u16_len(mut name_buf, WIN_ACCT_INIT_U16)
+    ensure_u16_len(mut dom_buf, WIN_ACCT_INIT_U16)
+    let name_len: u32 = name_buf.len().to_u32()
+    let dom_len: u32 = dom_buf.len().to_u32()
+    let sid_use: u32 = 0
+    if WindowsProcSys.lookup_account_sid_w(lookup_fp, 0, sid_ptr, mut name_buf, mut name_len, mut dom_buf, mut dom_len, mut sid_use) == 0 {
+        if WindowsProcSys.get_last_error() != WIN_ERROR_INSUFFICIENT_BUFFER { return .None }
+        let want_name: u64 = name_len.to_u64()
+        let want_dom: u64 = dom_len.to_u64()
+        if want_name == 0 || want_name > WIN_ACCT_MAX_U16 || want_dom > WIN_ACCT_MAX_U16 { return .None }
+        ensure_u16_len(mut name_buf, want_name)
+        ensure_u16_len(mut dom_buf, if want_dom == 0 { 1 } else { want_dom })
+        name_len = name_buf.len().to_u32()
+        dom_len = dom_buf.len().to_u32()
+        if WindowsProcSys.lookup_account_sid_w(lookup_fp, 0, sid_ptr, mut name_buf, mut name_len, mut dom_buf, mut dom_len, mut sid_use) == 0 {
+            return .None
+        }
+    }
+    let n: u64 = if name_len.to_u64() < name_buf.len() { name_len.to_u64() } else { name_buf.len() }
+    if n == 0 { return .None }
+    let name: str = std.utf16.utf16_to_utf8_lossy(name_buf.view_of()[0..n])
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+priv fn win_process_owner(
+    handle: u64,
+    sec: WinSecApi,
+    tok_raw: u64,
+    mut tok_buf: std.bytes.Bytes,
+    mut name_buf: Vec<u16>,
+    mut dom_buf: Vec<u16>,
+    mut sid_names: Map<str, str>,
+) -> Option<(u32, str)> needs { WindowsProcSys } {
+    if !(std.os.target() is .Windows) || tok_raw == 0 { return .None }
+    let token: u64 = 0
+    if WindowsProcSys.open_process_token(sec.open_token, handle, WIN_TOKEN_QUERY, mut token) == 0 || token == 0 {
+        return .None
+    }
+    let got: u32 = 0
+    let ok: i32 = WindowsProcSys.get_token_info(sec.token_info, token, WIN_TOKEN_USER_CLASS, tok_raw, WIN_TOKEN_USER_BUF.to_u32(), mut got)
+    let _ = WindowsProcSys.close_handle(token)
+    let used: u64 = got.to_u64()
+    if ok == 0 || used < WIN_TOKEN_USER_HDR + WIN_SID_MIN_BYTES || used > WIN_TOKEN_USER_BUF {
+        return .None
+    }
+    if !win_copy_raw(tok_raw, used, mut tok_buf) { return .None }
+    let view: [u8] = tok_buf.view_of()[0..used]
+    let (rel, sid_len) = win_token_user_sid_span(view, tok_raw)?
+    let sid: [u8] = view[rel..rel + sid_len]
+    let uid: u32 = windows_sid_uid(sid)
+    if windows_well_known_sid_name(sid) is .Some(known) {
+        return .Some((uid, known))
+    }
+    let key: str = windows_sid_key(sid)
+    if key.is_empty() { return .None }
+    if sid_names.get_cloned(key) is .Some(cached) {
+        return .Some((uid, cached))
+    }
+    let resolved: str = win_lookup_sid_name(sec.lookup_sid, tok_raw + rel, mut name_buf, mut dom_buf) ?? key.clone()
+    sid_names.insert(key, resolved.clone())
+    .Some((uid, resolved))
+}
+
+priv fn win_enrich_procs(
+    mut procs: Vec<Proc>,
+    heap: u64,
+    qip: u64,
+    sec: Option<WinSecApi>,
+) needs { WindowsProcSys } {
+    if !(std.os.target() is .Windows) { return }
+    let cmd_raw: u64 = if qip != 0 {
+        WindowsProcSys.heap_alloc(heap, WIN_HEAP_ZERO_MEMORY, std.ffi.CSize.from_u64(WIN_CMD_BUF_BYTES))
+    } else {
+        0
+    }
+    defer { if cmd_raw != 0 { let _ = WindowsProcSys.heap_free(heap, 0, cmd_raw) } }
+    let tok_raw: u64 = if sec is .Some {
+        WindowsProcSys.heap_alloc(heap, WIN_HEAP_ZERO_MEMORY, std.ffi.CSize.from_u64(WIN_TOKEN_USER_BUF))
+    } else {
+        0
+    }
+    defer { if tok_raw != 0 { let _ = WindowsProcSys.heap_free(heap, 0, tok_raw) } }
+    let hdr_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(WIN_USTR_SIZE)
+    let text_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(1024)
+    let tok_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(WIN_TOKEN_USER_BUF)
+    let path_buf: Vec<u16> = []
+    let name_buf: Vec<u16> = []
+    let dom_buf: Vec<u16> = []
+    let sid_names: Map<str, str> = Map.new()
+    for i in 0..procs.len() {
+        let pid: u32 = procs[i].pid
+        if pid == WIN_IDLE_PID || pid == WIN_SYSTEM_PID { continue }
+        let h: u64 = WindowsProcSys.open_process(WIN_PROCESS_QUERY_LIMITED_INFO, 0, pid)
+        if h == 0 { continue }
+        let args: Vec<str> = win_query_cmdline(h, qip, cmd_raw, mut hdr_buf, mut text_buf)
+        if args.is_empty() {
+            if win_query_image_path(h, mut path_buf) is .Some(exe) {
+                args.push(exe)
+            }
+        }
+        let owner: Option<(u32, str)> = match sec {
+            .Some(api) => win_process_owner(h, api, tok_raw, mut tok_buf, mut name_buf, mut dom_buf, mut sid_names),
+            .None => .None,
+        }
+        let _ = WindowsProcSys.close_handle(h)
+        procs[i].args = args
+        if owner is .Some(pair) {
+            let (uid, name) = pair
+            procs[i].uid = uid
+            procs[i].ruid = uid
+            procs[i].user = .Some(name)
+        }
+    }
+}
+
+/// One reading of every process on a Windows host. Protected processes still report CPU, working
+/// set, thread count, state and start time from `SystemProcessInformation`; only command lines and
+/// account names fall back gracefully when `OpenProcess` or `OpenProcessToken` is denied.
+pub fn windows_reading(taken_ns: u64, now_unix: i64) -> Reading needs { WindowsProcSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, "process table")
+    }
+    let msx: WinMemoryStatusEx = WinMemoryStatusEx {
+        dw_length: WIN_MSX_SIZE,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    }
+    if WindowsProcSys.global_memory_status_ex(mut msx) == 0 {
+        let code: i32 = std.sys.win32_error_to_errno(WindowsProcSys.get_last_error())
+        fail std.sys.io_of(code, "GlobalMemoryStatusEx")
+    }
+    if msx.ull_total_phys == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "GlobalMemoryStatusEx")
+    }
+    let raw_ncpu: u32 = WindowsProcSys.get_active_processor_count(WIN_ALL_PROCESSOR_GROUPS)
+    let ncpu: u32 = if raw_ncpu > 0 { raw_ncpu } else { 1 }
+    let .Some(nt) = win_nt_api() else {
+        fail std.sys.io_of(std.os.ENOSYS, "NtQuerySystemInformation")
+    }
+    let heap: u64 = WindowsProcSys.get_process_heap()
+    if heap == 0 {
+        fail std.sys.io_of(std.os.ENOMEM, "GetProcessHeap")
+    }
+    let boot_unix: i64 = win_query_boot_unix(heap, nt.query_sys_info)
+        ?? windows_boot_unix(now_unix, WindowsProcSys.get_tick_count64())
+    let (snap, base) = try { win_nt_snapshot(heap, nt.query_sys_info)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "NtQuerySystemInformation"),
+    }
+    let procs: Vec<Proc> = windows_processes(snap.view_of(), base, boot_unix)
+    let sec: Option<WinSecApi> = win_sec_api()
+    defer win_sec_release(sec)
+    win_enrich_procs(mut procs, heap, nt.query_proc_info, sec)
+    Reading {
+        procs,
+        taken_ns,
+        now_unix,
+        ncpu,
+        mem_total: msx.ull_total_phys,
+        mem_available: .Some(msx.ull_avail_phys),
+        load: .None,
+        boot_unix,
+    }
+}
+
+/// Well-known Windows service accounts, keyed by `uid`. `windows_reading` populates `Proc.user`
+/// directly from each process's full SID so distinct SIDs sharing a RID never collide and startup
+/// avoids an unused `advapi32.dll` lookup.
+pub fn windows_users() -> Map<u64, str> {
+    let m: Map<u64, str> = Map.new()
+    m.insert(0, "SYSTEM")
+    m.insert(WIN_LOCAL_SERVICE_RID.to_u64(), "LOCAL SERVICE")
+    m.insert(WIN_NETWORK_SERVICE_RID.to_u64(), "NETWORK SERVICE")
+    m
+}
+
+/// `pid`'s executable path on Windows; `cwd`, open files and listening sockets are left unset.
+pub fn windows_detail(pid: u32) -> Detail needs { WindowsProcSys } {
+    if !(std.os.target() is .Windows) || pid == WIN_IDLE_PID || pid == WIN_SYSTEM_PID {
+        return Detail {}
+    }
+    let h: u64 = WindowsProcSys.open_process(WIN_PROCESS_QUERY_LIMITED_INFO, 0, pid)
+    if h == 0 { return Detail {} }
+    defer { let _ = WindowsProcSys.close_handle(h) }
+    let buf: Vec<u16> = []
+    Detail { exe: win_query_image_path(h, mut buf) }
+}
+
+/// `pid`'s creation time (matching `Proc.start()`), read fresh via `GetProcessTimes`, falling back
+/// to `SystemProcessInformation` on `ERROR_ACCESS_DENIED` so a live protected process is not
+/// misreported as exited before `signal` returns `EPERM`.
+pub fn windows_start_time(pid: u32) -> Option<StartTime> needs { WindowsProcSys } {
+    if !(std.os.target() is .Windows) || pid == WIN_IDLE_PID { return .None }
+    let h: u64 = WindowsProcSys.open_process(WIN_PROCESS_QUERY_LIMITED_INFO, 0, pid)
+    if h != 0 {
+        let creation: WinFileTime = WinFileTime { low: 0, high: 0 }
+        let exit_time: WinFileTime = WinFileTime { low: 0, high: 0 }
+        let kernel_time: WinFileTime = WinFileTime { low: 0, high: 0 }
+        let user_time: WinFileTime = WinFileTime { low: 0, high: 0 }
+        let ok: i32 = WindowsProcSys.get_process_times(h, mut creation, mut exit_time, mut kernel_time, mut user_time)
+        let _ = WindowsProcSys.close_handle(h)
+        if ok == 0 { return .None }
+        let ticks: u64 = creation.low.to_u64() | (creation.high.to_u64() << 32)
+        if ticks == 0 {
+            let nt: WinNtApi = win_nt_api()?
+            let heap: u64 = WindowsProcSys.get_process_heap()
+            if heap == 0 { return .None }
+            let boot: i64 = win_query_boot_unix(heap, nt.query_sys_info)?
+            return .Some(StartTime { secs: boot, usec: 0 })
+        }
+        return .Some(windows_start_from_filetime(ticks, 0))
+    }
+    if WindowsProcSys.get_last_error() != WIN_ERROR_ACCESS_DENIED { return .None }
+    let nt: WinNtApi = win_nt_api()?
+    let heap: u64 = WindowsProcSys.get_process_heap()
+    if heap == 0 { return .None }
+    let (snap, base) = try { win_nt_snapshot(heap, nt.query_sys_info)? } catch {
+        std.os.Errno { .. } => return .None,
+    }
+    for p in windows_processes(snap.view_of(), base, 0) {
+        if p.pid == pid {
+            if p.start_unix == 0 && p.start_usec == 0 {
+                let boot: i64 = win_query_boot_unix(heap, nt.query_sys_info)?
+                return .Some(StartTime { secs: boot, usec: 0 })
+            }
+            return .Some(p.start())
+        }
+    }
+    .None
+}

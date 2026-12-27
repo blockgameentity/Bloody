@@ -1,0 +1,473 @@
+namespace blood.store_v2
+
+/// Secondary indexes are committed, not caller supplied hints. They are
+/// derivable from the image except for the irreversible retirement set.
+@derive(Eq, bind.Pack)
+pub struct Indexes {
+    retired: blood_core.ContentDigest
+    names: blood_core.ContentDigest
+    candidates: blood_core.ContentDigest
+    references: blood_core.ContentDigest
+    asset_paths: blood_core.ContentDigest
+    members: blood_core.ContentDigest
+}
+
+priv fn empty_indexes() -> Indexes {
+    Indexes { retired: blood_core.ContentDigest.zero(), names: blood_core.ContentDigest.zero(), candidates: blood_core.ContentDigest.zero(), references: blood_core.ContentDigest.zero(), asset_paths: blood_core.ContentDigest.zero(), members: blood_core.ContentDigest.zero() }
+}
+
+pub fn genesis() -> blood_core.Snapshot {
+    let image = blood_core.WorkspaceImage { definitions: blood_core.ContentDigest.zero(), bindings: blood_core.ContentDigest.zero(), assets: blood_core.ContentDigest.zero() }
+    blood_core.Snapshot { image, indexes: blood_core.ContentDigest.zero(), parents: .Genesis }
+}
+
+priv fn damaged() -> Demand { Demand { address: blood_core.ContentDigest.zero(), damaged: true } }
+
+priv fn unpack<T: bind.Pack>(raw: [u8]) -> T fails { Demand } {
+    blood_core.unpacked<T>(raw) ?? fail damaged()
+}
+
+pub fn Forest.indexes(f: Forest, s: blood_core.Snapshot) -> Indexes fails { Demand } {
+    if s.indexes.is_zero() { return empty_indexes() }
+    if f.cached_indexes(s.indexes)? is .Some(ix) { return ix }
+    unpack<Indexes>(f.bytes(s.indexes)?)?
+}
+
+pub fn Forest.find<T: bind.Pack>(f: Forest, root: blood_core.ContentDigest, key: Vec<u8>) -> Option<T> fails { Demand } {
+    if root.is_zero() { return .None }
+    let k = key.view_of()
+    f.find_at<T>(root, k, route(k))?
+}
+
+/// [[Forest.find]] with `r == route(key)` already computed. A zero root holds nothing, so it
+/// answers before any page is read.
+pub fn Forest.find_at<T: bind.Pack>(
+    f: Forest, root: blood_core.ContentDigest, key: [u8], r: u64,
+) -> Option<T> fails { Demand } {
+    if root.is_zero() { return .None }
+    let .Some(leaf) = f.route_leaf_any(root, r)? else { return .None }
+    let raw = f.bytes(leaf)?
+    let .Some((start, end)) = forest_any_range(f, root, r, raw, key)? else { return .None }
+    .Some(unpack<T>(raw[start..end])?)
+}
+
+pub fn Forest.definition(f: Forest, s: blood_core.Snapshot, id: blood_core.DefId) -> Option<blood_core.DefEntry> fails { Demand } {
+    if s.image.definitions.is_zero() && s.image.bindings.is_zero() { return .None }
+    let k = blood_core.packed(id)
+    f.definition_at(s, id, k.view_of(), route(k.view_of()))?
+}
+
+/// [[Forest.definition]] for `key == packed(id)` and `r == route(key)`: one id is one key in
+/// both trees, so its route is hashed once.
+pub fn Forest.definition_at(
+    f: Forest, s: blood_core.Snapshot, id: blood_core.DefId, key: [u8], r: u64,
+) -> Option<blood_core.DefEntry> fails { Demand } {
+    let content: Option<blood_core.ContentHash> = f.find_at<blood_core.ContentHash>(s.image.definitions, key, r)?
+    let binding: Option<blood_core.DefName> = f.find_at<blood_core.DefName>(s.image.bindings, key, r)?
+    if binding is .Some(name) {
+        let .Some(h) = content else { fail damaged() }
+        return .Some(blood_core.DefEntry { id, content: h, name })
+    }
+    if content is .Some(_) { fail damaged() }
+    .None
+}
+
+pub fn Forest.body(f: Forest, entry: blood_core.DefEntry) -> blood_core.DefContent fails { Demand } {
+    unpack<blood_core.DefContent>(f.bytes(entry.content.blob)?)?
+}
+
+priv fn name_id(name: blood_core.DefName) -> blood_core.ContentDigest {
+    blood_core.digest("k2.name.v1", blood_core.packed(name))
+}
+
+pub fn Forest.asset(f: Forest, s: blood_core.Snapshot, path: blood_core.WorkspacePath) -> Option<blood_core.AssetEntry> fails { Demand } {
+    f.find<blood_core.AssetEntry>(s.image.assets, blood_core.packed(blood_core.path_id(path)))?
+}
+
+pub fn named(pkg: str, ns: str, label: str) -> blood_core.DefName {
+    blood_core.DefName { pkg: pkg.clone(), ns: ns.clone(), label: label.clone() }
+}
+
+/// The default package is mounted at the workspace root. Additional package
+/// roots are explicit and reversible; a label never enters a physical path.
+priv fn mount(pkg: str, path: blood_core.WorkspacePath) -> blood_core.WorkspacePath fails { blood_core.Conflict } {
+    if pkg == "main" { return path.clone() }
+    if pkg == "" || pkg == "." || pkg == ".." { fail blood_core.Conflict.InvalidBatch }
+    for i in 0..pkg.len {
+        let c = pkg.byte(i)
+        if c == '/' || c == '\\' || c == 0 { fail blood_core.Conflict.InvalidBatch }
+    }
+    blood_core.WorkspacePath.parse("@pkg/$pkg/${path.text()}") ?? fail blood_core.Conflict.InvalidBatch
+}
+
+/// Only the namespace and the package choose a source path. Real labels carry
+/// spaces, dots and quoting (tests, methods, markers), and never name a file.
+priv fn source_path(
+    name: blood_core.DefName,
+) -> blood_core.WorkspacePath fails { blood_core.Conflict } {
+    if name.label.len == 0 { fail blood_core.Conflict.InvalidBatch }
+    let path = blood_core.namespace_path(name.ns) ?? fail blood_core.Conflict.InvalidBatch
+    mount(name.pkg, path)?
+}
+
+priv fn clash(id: blood_core.DefId, part: blood_core.DefClash) -> blood_core.Conflict {
+    blood_core.Conflict.Definition { id, part }
+}
+
+priv fn asset_clash(
+    path: blood_core.WorkspacePath, part: blood_core.AssetClash,
+) -> blood_core.Conflict {
+    blood_core.Conflict.Asset { path: path.clone(), part }
+}
+
+pub struct Plan {
+    definitions: Map<blood_core.DefId, Option<blood_core.DefEntry>>
+    assets: Map<blood_core.WorkspacePath, Option<blood_core.AssetEntry>>
+    retired: Set<blood_core.DefId>
+    issued: u64
+}
+
+priv fn plan(issued: u64) -> Plan { Plan { definitions: [], assets: [], retired: [], issued } }
+
+priv fn allocate(edits: Vec<blood_core.EditOp>, writer: u64, mut p: Plan) -> Map<blood_core.DraftId, blood_core.DefId> fails { blood_core.Conflict } {
+    let handles = Vec.with_capacity<u32>(edits.len())
+    for e in edits {
+        if e is .CreateDef { birth: .Fresh(d), .. } { handles.push(d.index) }
+    }
+    handles.sort_unstable()
+    let ids = Map.with_capacity<blood_core.DraftId, blood_core.DefId>(handles.len())
+    for index in handles {
+        if p.issued == std.u64.MAX { fail blood_core.Conflict.InvalidBatch }
+        p.issued += 1
+        ids.insert(blood_core.DraftId { index }, blood_core.DefId { hi: writer, lo: p.issued })
+    }
+    if ids.len() != handles.len() { fail blood_core.Conflict.InvalidBatch }
+    ids
+}
+
+/// The packed `DefContent` of one draft, local slots relocated through `ids`:
+/// its fields in declaration order (`form`, then `slots`), written straight
+/// from the draft so the form is never cloned into a temporary `DefContent`.
+priv fn content_bytes(id: blood_core.DefId, body: blood_core.DefDraft, ids: Map<blood_core.DraftId, blood_core.DefId>) -> (Vec<u8>, Vec<blood_core.DefId>) fails { blood_core.Conflict } {
+    let slots = Vec.with_capacity<blood_core.DefId>(body.slots.len())
+    for target in body.slots {
+        match target {
+            .Bound(t) => slots.push(t)
+            .Local(d) => slots.push(ids.get(d) ?? fail clash(id, .MissingTarget))
+        }
+    }
+    let raw = Vec.with_capacity<u8>(body.form.len() + slots.len() * 20 + 20)
+    bind.pack_u8_vec(body.form, mut raw.items)
+    bind.Pack.pack(slots, mut raw.items)
+    if raw.len() > MAX_FRAME { fail blood_core.Conflict.InvalidBatch }
+    (move raw, move slots)
+}
+
+priv fn Forest.encode(mut f: Forest, id: blood_core.DefId, name: blood_core.DefName, body: blood_core.DefDraft, ids: Map<blood_core.DraftId, blood_core.DefId>) -> blood_core.DefEntry fails { blood_core.Conflict } {
+    let (raw, _) = content_bytes(id, body, ids)?
+    let content = blood_core.ContentHash { blob: f.stage(move raw) }
+    blood_core.DefEntry { id, content, name: name.clone() }
+}
+
+priv fn edited(f: Forest, p: Plan, s: blood_core.Snapshot, id: blood_core.DefId) -> blood_core.DefEntry fails { blood_core.Conflict, Demand } {
+    if p.definitions.lookup(id) is .Some(proposed) {
+        if proposed is .Some(row) { return row }
+        fail blood_core.Conflict.InvalidBatch
+    }
+    let .Some(row) = f.definition(s, id)? else { fail clash(id, .MissingTarget) }
+    row
+}
+
+/// A Bound must be a prior identity, not a prediction of a fresh id.
+priv fn prevent_guess(body: blood_core.DefDraft, writer: u64, old: u64, high: u64) fails { blood_core.Conflict } {
+    if old == high { return }
+    for target in body.slots {
+        if target is .Bound(t) && t.hi == writer && t.lo > old && t.lo <= high { fail clash(t, .MissingTarget) }
+    }
+}
+
+/// A Bound in a stale public batch was resolved *at the base*. The tip's
+/// incoming counts can prove final liveness, not that this lookup succeeded
+/// there. Parent reconstruction is different: its births were witnessed by
+/// the immutable second parent and may recursively refer to one another.
+priv fn check_capture(
+    f: Forest, base: blood_core.Snapshot, edits: Vec<blood_core.EditOp>,
+) fails { Demand, blood_core.Conflict } {
+    let seen: Set<blood_core.DefId> = []
+    for edit in edits {
+        match edit {
+            .CreateDef { body, .. } | .UpdateDef { body, .. } => {
+                for slot in body.slots {
+                    if slot is .Bound(id) && seen.insert(id) {
+                        if f.lookup(base.image.definitions, blood_core.packed(id))? is .None { fail clash(id, .MissingTarget) }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Claims on the same record are allowed only for disjoint cells. Two
+/// occurrences of an identical operation are still two writes.
+priv fn normalize(
+    mut f: Forest, s: blood_core.Snapshot, edits: Vec<blood_core.EditOp>, writer: u64, issued: u64,
+    parent: Option<blood_core.Snapshot>,
+) -> Plan fails { Demand, blood_core.Conflict } {
+    let p = plan(issued)
+    p.definitions = Map.with_capacity<blood_core.DefId, Option<blood_core.DefEntry>>(edits.len())
+    let ids = allocate(edits, writer, mut p)?
+    let names = Set.with_capacity<blood_core.DefId>(edits.len())
+    let bodies = Set.with_capacity<blood_core.DefId>(edits.len())
+    for e in edits {
+        match e {
+            .CreateDef { birth, name, body } => {
+                let id = match birth {
+                    .Fresh(d) => ids.get(d) ?? fail blood_core.Conflict.InvalidBatch
+                    .FromParent { parent: at, id: target } => {
+                        let .Some(other) = parent else { fail blood_core.Conflict.InvalidBatch }
+                        if other.id() != at { fail blood_core.Conflict.UnknownBase(at) }
+                        target
+                    }
+                }
+                if !names.insert(id) || !bodies.insert(id) { fail blood_core.Conflict.InvalidBatch }
+                prevent_guess(body, writer, issued, p.issued)?
+                let row = f.encode(id, name, body, ids)?
+                if birth is .FromParent { .. } {
+                    let .Some(other) = parent else { fail blood_core.Conflict.InvalidBatch }
+                    if f.definition(other, id)? != Option.Some(row.clone()) || f.definition(s, id)? is .Some(_) {
+                        fail blood_core.Conflict.InvalidBatch
+                    }
+                }
+                p.definitions.insert(id, .Some(row))
+            }
+            .UpdateDef { id, body } => {
+                if !bodies.insert(id) { fail blood_core.Conflict.InvalidBatch }
+                let row = edited(f, p, s, id)?
+                prevent_guess(body, writer, issued, p.issued)?
+                let after = f.encode(id, row.name, body, ids)?
+                p.definitions.insert(id, .Some(after))
+            }
+            .RenameDef { id, name } => {
+                if !names.insert(id) { fail blood_core.Conflict.InvalidBatch }
+                let row = edited(f, p, s, id)?
+                row.name = name.clone()
+                p.definitions.insert(id, .Some(row))
+            }
+            .DeleteDef(id) => {
+                if !names.insert(id) || !bodies.insert(id) { fail blood_core.Conflict.InvalidBatch }
+                if f.definition(s, id)? is .None { fail clash(id, .MissingTarget) }
+                p.definitions.insert(id, .None)
+                let _ = p.retired.insert(id)
+            }
+            .PutAsset { spec, bytes } => {
+                if p.assets.contains(spec.path) { fail asset_clash(spec.path, .Path) }
+                if !(spec.mode is .Symlink) && blood.host.ends_with_blood_source_ext(spec.path.text()) { fail blood_core.Conflict.Unrepresentable(spec.path.clone()) }
+                if spec.kind is .Text && !std.bytes.is_valid_utf8(bytes.view_of()) { fail asset_clash(spec.path, .Contents) }
+                // An object no WAL segment can carry would wedge every later publish.
+                if bytes.len() > MAX_OBJECT { fail blood_core.Conflict.InvalidBatch }
+                let row = blood_core.AssetEntry { spec: spec.clone(), blob: f.stage(bytes.clone()) }
+                p.assets.insert(spec.path.clone(), .Some(row))
+            }
+            .DeleteAsset(path) => {
+                if p.assets.contains(path) || f.asset(s, path)? is .None { fail asset_clash(path, .Path) }
+                p.assets.insert(path.clone(), .None)
+            }
+        }
+    }
+    p
+}
+
+/// The lookup index is semantic. Bucket identifiers are sorted, unique full digests.
+/// The opaque compiler payload precedes a packed digest list, u32 LE length and tag.
+pub const BUCKET_TAG: u32 = 0x314b5542
+
+/// Index one opaque form with the semantic buckets it contributes. Sorting and
+/// deduplicating here is what makes the contribution canonical: two imports of
+/// the same declaration must produce identical bytes.
+pub fn indexed_form(move payload: Vec<u8>, move buckets: Vec<blood_core.ContentDigest>) -> Vec<u8> fails { blood_core.Conflict } {
+    if buckets.len() > 1 {
+        buckets.sort_unstable_by { a, b => digest_order(a, b) }
+        buckets.dedup()
+    }
+    // Each ContentDigest packs 4 u64 varints (4..=40 bytes); reject counts that cannot fit in u32
+    // before computing the single in-place reservation.
+    if buckets.len() > std.u32.MAX.to_u64() / 4 { fail blood_core.Conflict.InvalidBatch }
+    let tail_cap = bind.varint_len(buckets.len()) + buckets.len() * 40 + 8
+    payload.reserve(tail_cap)
+    let start = payload.len()
+    bind.Pack.pack(buckets, mut payload.items)
+    let rows_len = payload.len() - start
+    if rows_len > std.u32.MAX.to_u64() { fail blood_core.Conflict.InvalidBatch }
+    payload.items.push_le(rows_len, 4)
+    payload.items.push_le(BUCKET_TAG.to_u64(), 4)
+    payload
+}
+
+/// An ordinary opaque form has no tag and no contributions; it is returned
+/// whole, never rejected. A tagged form with an inconsistent tail is damaged.
+pub fn form_buckets(form: [u8]) -> (u64, Vec<blood_core.ContentDigest>) fails { blood_core.Conflict } {
+    if form.len < 8 { return (form.len, []) }
+    if std.bytes.load_u32_le(form, form.len - 4) != BUCKET_TAG { return (form.len, []) }
+    let size = std.bytes.load_u32_le(form, form.len - 8).to_u64()
+    if size + 8 > form.len { fail blood_core.Conflict.InvalidBatch }
+    let at = form.len - 8 - size
+    let rows: Vec<blood_core.ContentDigest> = unpack(form[at..form.len - 8]) ?? fail blood_core.Conflict.InvalidBatch
+    for i in 1..rows.len() {
+        if !(digest_order(rows[i - 1], rows[i]) is .Less) { fail blood_core.Conflict.InvalidBatch }
+    }
+    (at, rows)
+}
+
+/// Validated outgoing slots and semantic bucket contributions retained while
+/// sealing a fresh `DefContent`. Keyed by its staged content blob digest so
+/// [[materialize_with]] skips re-decoding freshly packed bytes while still
+/// surfacing any invalid bucket tail in the original per-definition order.
+priv struct SealedEdges {
+    priv slots: Vec<blood_core.DefId>
+    priv buckets: Result<Vec<blood_core.ContentDigest>, blood_core.Conflict>
+}
+
+priv struct SealedRow {
+    raw: Vec<u8>
+    address: blood_core.ContentDigest
+    edges: SealedEdges
+}
+
+/// One fresh definition's packed content, its address, and its validated slot
+/// and bucket contributions, computed on a pool worker. A refusal is returned,
+/// never raised, so [[seal_fresh_layer]] reports it at the same edit, in the same
+/// order, as the serial encode would.
+priv fn sealed_content(edit: blood_core.EditOp, ids: Map<blood_core.DraftId, blood_core.DefId>) -> Result<SealedRow, blood_core.Conflict> {
+    let .CreateDef { birth: .Fresh(d), body, .. } = edit else { return .Err(.InvalidBatch) }
+    let .Some(id) = ids.lookup(d) else { return .Err(.InvalidBatch) }
+    try {
+        let (raw, slots) = content_bytes(id, body, ids)?
+        let address = blood_core.blob_id(raw.view_of())
+        let buckets: Result<Vec<blood_core.ContentDigest>, blood_core.Conflict> = match (try form_buckets(body.form.view_of())) {
+            .Ok((_, bs)) => .Ok(bs)
+            .Err(e) => .Err(e)
+        }
+        SealedRow { raw: move raw, address, edges: SealedEdges { slots: move slots, buckets } }
+    }
+}
+
+/// [[sealed_content]] of `edits[i]` for each pick, in pick order: across
+/// `PoolTasks` once there are [[COLD_PAR_MIN]] of them, else on this thread.
+priv fn sealed_contents(edits: Vec<blood_core.EditOp>, picks: [u64], ids: Map<blood_core.DraftId, blood_core.DefId>) -> Vec<Result<SealedRow, blood_core.Conflict>> {
+    if picks.len < COLD_PAR_MIN {
+        let out: Vec<Result<SealedRow, blood_core.Conflict>> = Vec.with_capacity(picks.len)
+        for i in picks { out.push(sealed_content(edits[i], ids)) }
+        return out
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map_dynamic(picks, COLD_PAR_TILE, |i: u64| -> Result<SealedRow, blood_core.Conflict> { sealed_content(edits[i], ids) })
+    }
+}
+
+/// Allocate sorted fresh `DraftId`s for `picks` into `ids`, pack, hash, and
+/// extract bucket edges via [[sealed_contents]] (across `PoolTasks` once there
+/// are at least [[COLD_PAR_MIN]] picks), and stage each blob into `f` in exact
+/// pick order. When `allow_bound` is true, prior `.Bound` targets are admitted
+/// while predictions in `1..=p.issued` for `writer` are refused before
+/// unwrapping the sealed row; otherwise every `.Bound` is refused. On a mounted
+/// forest, blobs already present in `f` stay out of the returned edge map so
+/// [[materialize_with]] still reads and validates them through `f.body`.
+priv fn seal_fresh_layer(mut f: Forest, edits: Vec<blood_core.EditOp>, picks: [u64], writer: u64, allow_bound: bool, mut ids: Map<blood_core.DraftId, blood_core.DefId>) -> (Plan, Map<blood_core.ContentDigest, SealedEdges>) fails { blood_core.Conflict } {
+    let handles = Vec.with_capacity<u32>(picks.len)
+    for i in picks {
+        let .CreateDef { birth: .Fresh(d), .. } = edits[i] else { fail blood_core.Conflict.InvalidBatch }
+        handles.push(d.index)
+    }
+    handles.sort_unstable()
+    for i in 0..handles.len() {
+        let d = blood_core.DraftId { index: handles[i] }
+        let at = ids.len()
+        if ids.ensure(d, blood_core.DefId { hi: writer, lo: i + 1 }) != at { fail blood_core.Conflict.InvalidBatch }
+    }
+    let mounted_backing = f.mounted()
+    let sealed = sealed_contents(edits, picks, ids)
+    let p = plan(handles.len())
+    p.definitions = Map.with_capacity<blood_core.DefId, Option<blood_core.DefEntry>>(handles.len())
+    let edges = Map.with_capacity<blood_core.ContentDigest, SealedEdges>(handles.len())
+    let k = 0u64
+    for row in move sealed {
+        let .CreateDef { birth: .Fresh(d), name, body } = edits[picks[k]] else { fail blood_core.Conflict.InvalidBatch }
+        k += 1
+        if allow_bound {
+            prevent_guess(body, writer, 0, p.issued)?
+        } else {
+            for target in body.slots {
+                if target is .Bound(t) { fail clash(t, .MissingTarget) }
+            }
+        }
+        let id = ids.get(d) ?? fail blood_core.Conflict.InvalidBatch
+        let SealedRow { raw, address, edges: row_edges } = match move row {
+            .Ok(sealed_row) => sealed_row
+            .Err(e) => fail e
+        }
+        let fresh = !mounted_backing || !forest_known_in_base(f, address)
+        let content = blood_core.ContentHash { blob: f.stage_at(address, move raw) }
+        if fresh { let _ = edges.ensure(address, move row_edges) }
+        p.definitions.insert(id, .Some(blood_core.DefEntry { id, content, name: name.clone() }))
+    }
+    (move p, move edges)
+}
+
+/// Split a closed set of fresh handles before encoding *any* slots. Both
+/// parts use the same relocation table, but only local births advance the
+/// branch allocator. No caller may predict either allocator with Bound.
+/// Each part's contents pack, hash and extract bucket edges in parallel, then
+/// stage here in edit order, so every address and staged position is the serial one.
+priv fn initial_layers(
+    mut f: Forest, edits: Vec<blood_core.EditOp>, shared: Set<blood_core.DraftId>,
+    foreign: u64, writer: u64,
+) -> (blood_core.Snapshot, u64, u64) fails { Demand, blood_core.Conflict } {
+    let ids = Map.with_capacity<blood_core.DraftId, blood_core.DefId>(edits.len())
+    let root = genesis()
+    let mark = 0u64
+    let issued = 0u64
+    let base = root
+    for mounted in [true, false] {
+        let picks: Vec<u64> = []
+        for i in 0..edits.len() {
+            let .CreateDef { birth: .Fresh(d), .. } = edits[i] else { fail blood_core.Conflict.InvalidBatch }
+            if shared.contains(d) == mounted { picks.push(i) }
+        }
+        let hi = if mounted { foreign } else { writer }
+        let (p, edges) = seal_fresh_layer(mut f, edits, picks.view_of(), hi, false, mut ids)?
+        base = materialize_with(mut f, base, p, .One(root.id()), move edges)?
+        if mounted { mark = f.mark() } else { issued = p.issued }
+    }
+    (base, mark, issued)
+}
+
+/// The intermediate tree is not a revision. Only a complete, validated
+/// overlay enters the private cursor, with the usual single genesis parent.
+pub fn Session.prepare_layers(mut s: Session, edits: Vec<blood_core.EditOp>, shared: Set<blood_core.DraftId>, writer: u64) -> Result<blood_core.Snapshot, blood_core.Conflict> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if s.store.serial != 0 || s.store.writer == writer || shared.len() == 0 { return .Err(.InvalidBatch) }
+    s.admit_history()?
+    let result = seed_layers(mut s.store, edits, shared, writer)
+    if result is .Ok((tip, mark)) {
+        // Select the validated revision through the normal cursor transition.
+        s.checkout(tip) ?? fail DiskFault.Corrupt
+        s.prefix = mark
+        return .Ok(tip)
+    }
+    let .Err(e) = result else { return .Err(.InvalidBatch) }
+    .Err(e)
+}
+
+priv fn seed_layers(
+    mut store: Store, edits: Vec<blood_core.EditOp>, shared: Set<blood_core.DraftId>, writer: u64,
+) -> Result<(blood_core.Snapshot, u64), blood_core.Conflict> {
+    let pages = Forest.new()
+    let (tip, mark, issued) = try { initial_layers(mut pages, edits, shared, writer, store.writer)? } catch {
+        Demand { .. } => return .Err(.InvalidBatch)
+        e => return .Err(e)
+    }
+    store.pages = move pages
+    store.versions.insert(tip.id(), tip)
+    store_set_issued(mut store, issued)
+    .Ok((tip, mark))
+}

@@ -1,0 +1,586 @@
+namespace blood.check;
+
+/// Why a refined field default's literal could not be proved.
+priv const FIELD_DEFAULT_REFINE_MSG: str =
+    "the checker cannot prove this literal satisfies the field's refinement"
+
+pub fn stage_default(env: Env, mut s: State, field: blood.DefField, signed: blood.SigField) fails { blood.Rejected, blood.Unsupported } {
+    stage_default_for(env, mut s, field, signed, .View, .None)?
+}
+
+/// Check a field or parameter default under its binding convention so `move` parameter defaults
+/// cannot rely on an implicit `coerce_view` borrow that callers refuse to perform.
+priv fn stage_default_for(
+    env: Env,
+    mut s: State,
+    field: blood.DefField,
+    signed: blood.SigField,
+    access: blood.Binder,
+    param_index: Option<u32>,
+) fails { blood.Rejected, blood.Unsupported } {
+    if field.default is Option.Some(value) {
+        let is_field = env.d.kind is blood.DefKind.Struct | blood.DefKind.Enum
+        let e = if is_field { field_default_expr(env.d, env.sigs, env.own.types, signed.ty, value)? } else { value }
+        if e.id != value.id { visit_expr(mut s, value)? }
+        let t = annotation(env, mut s, field.ty, site(e))?
+        let origin: ExpectOrigin = if access is .Move {
+            .Param { site: site(e), index: param_index ?? 0 }
+        } else {
+            .Field { site: site(e) }
+        }
+        let from = stage_mark(s)
+        let patch_from = s.elab.patches.len()
+        if e.id < env.d.exprs.len() { v_at(mut s, e.id.to_u32()) }
+        try {
+            s.elab.managed = true
+            try {
+                let n = expr(env, mut s, Request { expr: e, scope: [], ctx: checking(t, origin) })?
+                if !node_open(mut s, n)? {
+                    // Prove literals and the constructor arguments we sign in their place. Signed
+                    // and float literals use this field-only proof, not ordinary CFG refinement.
+                    let proved: Option<u32> = if is_field {
+                        field_default_prove(env, mut s, n, t, e)?
+                    } else {
+                        .None
+                    }
+                    if proved is .Some(proved_val) {
+                        n = proved_val
+                    } else if is_field
+                        && (scalar_bare(env, e) || e.id != value.id)
+                        && refine_base(env, mut s, t, site(e))? is .Some(_)
+                    {
+                        n = range_prove(env, mut s, n, t, e)? ?? fail reject(
+                            site(e),
+                            .TypeMismatch,
+                            [
+                                .Word { text: FIELD_DEFAULT_REFINE_MSG },
+                                scalar_arg(s.b.g.types, t),
+                                scalar_arg(s.b.g.types, v_ty(s, n)),
+                            ],
+                        )
+                    } else {
+                        n = refine_read(env, mut s, n, t, access, e)?
+                    }
+                }
+                let _ = elab_expect(env, mut s, n, t, .Write, origin, .TypeMismatch)?
+                elab_finalize(env, mut s)?
+            } catch {
+                blood.Rejected { diags } => fail stage_fail_diags(env, mut s, diags)?
+                _ => ?
+            }
+            s.elab.managed = false
+            // The default's detached-copy checks answer before its closure is judged, so a
+            // mutated match binding is the error it reports, not an unclosed default.
+            match_copy_settle(env, mut s)?
+            check_view_diags(mut s)?
+            stage_check_recovered(mut s)?
+        } catch {
+            blood.Rejected { diags } => { s.elab.managed = false; fail reject_recovered(mut s, diags) }
+            blood.Unsupported { feature, site: blame, rule } => { s.elab.managed = false; fail blood.Unsupported { feature, site: blame, rule } }
+        }
+        if signed.default is Option.None {
+            let at = stage_expr_site(env.d, e)
+            if signed.has_default { fail missing(at, blood.Construct.FieldDefault) }
+            stage_constant(s, from, at)?
+        } else {
+            // A `[]` lowered only by `list_collection_call` (e.g. nested inside `.Some([])` or
+            // `Inner { m: [] }`) was signed as `SigValue.List` without a constructor slot, so
+            // `agg_default_list` cannot materialize it at callers. Refuse it at the declaration.
+            for pi in patch_from..s.elab.patches.len() {
+                if s.elab.patches[pi] is .Collection { expr: eid, .. } {
+                    fail missing(stage_expr_site(env.d, std.meta.Expr { id: eid.to_u64() }), .FieldDefault)
+                }
+            }
+        }
+    }
+}
+
+priv fn params_have_defaults(params: Vec<blood.Param>) -> bool {
+    for p in params { if p.default is Option.Some { return true } }
+    false
+}
+
+priv fn trait_has_param_defaults(ops: Vec<blood.DefOpSig>) -> bool {
+    for op in ops { if params_have_defaults(op.params) { return true } }
+    false
+}
+
+priv fn stage_param_defaults(
+    ctx: Env,
+    mut s: State,
+    raw_params: Vec<blood.Param>,
+    sig_params: Vec<blood.SigParam>,
+    defaults: Vec<Option<u32>>,
+    fallback: blood.Site,
+    want_fill: bool,
+    mut filled: Option<blood.Def>,
+    mut witness_seen: Set<u32>,
+    mut witness_rows: Vec<u32>,
+) fails { blood.Rejected, blood.Unsupported } {
+    if raw_params.len() != sig_params.len() { fail missing(fallback, blood.Construct.Malformed) }
+    if want_fill && filled is Option.None { filled = Option.Some(ctx.d.clone()) }
+    let def_types = ctx.own.types.clone()
+    let unit_id: blood.TyId = blood.Ordinal.of(def_types.nodes.len())
+    def_types.nodes.push(blood.TyNode.Unit)
+    let def_own = blood.Sig {
+        hash: ctx.own.hash,
+        generics: ctx.own.generics.clone(),
+        types: def_types,
+        node: blood.SigNode.Fn { params: [], ret: unit_id, needs: [], fails: [], has_requires: false, intrinsic: Option.None, inline: false, budget: Option.None, from: [] },
+        values: ctx.own.values.clone(),
+    }
+    let scratch_ctx = Env { own: def_own, ..ctx.clone() }
+    let scratch = state_for(scratch_ctx)
+    for pi in 0..raw_params.len() {
+        let p = raw_params[pi]
+        let Option.Some(e) = p.default else { continue }
+        if p.binder is std.meta.Binder.Mut {
+            fail reject(site(e), blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "a `mut` parameter cannot have a default value" }])
+        }
+        let pty = match p.binder {
+            std.meta.Binder.View { ty } | std.meta.Binder.Mut { ty } | std.meta.Binder.Move { ty } => ty
+        }
+        let signed_def: Option<u32> = if pi < defaults.len() { defaults[pi] } else { Option.None }
+        let df = blood.DefField { name: "", ty: pty, born: Option.None, attrs: [], private: false, default: Option.Some(e), align: 0 }
+        let sf = blood.SigField { name: "", ty: sig_params[pi].ty, has_default: true, private: false, default: signed_def }
+        let access: blood.Binder = if p.binder is .Move { .Move } else { .View }
+        stage_default_for(scratch_ctx, mut scratch, df, sf, access, .Some(pi.to_u32()))?
+        if p.binder is std.meta.Binder.Move && signed_def is Option.Some(did) && did.to_u64() < ctx.own.values.len() && ctx.own.values[did.to_u64()] is blood.SigValue.Const {
+            let pt = annotation(scratch_ctx, mut scratch, pty, site(e))?
+            let cut = ty_cut(scratch)
+            let ok = call_type_ok(scratch_ctx, mut scratch, pt, CallTypeRule.PlainBits, site(e))?
+            ty_cut_back(mut scratch, cut)
+            if !ok {
+                fail reject(site(e), blood.Code.ConventionMismatch, [blood.DiagArg.Def { slot: blood.SlotPath { slots: [] } }, blood.DiagArg.Num { n: pi },
+                    blood.DiagArg.Conv { b: blood.Binder.Move }, blood.DiagArg.Conv { b: blood.Binder.View }])
+            }
+        }
+    }
+    if scratch.holes.len() > 0 { fail blood.Rejected { diags: stage_hole_diags(mut scratch)? } }
+    ops_seen_join(mut s.seen, scratch.seen)?
+    apply_seal_opt(ctx, scratch, mut filled)?
+    let sc_bare = std.mem.take(mut scratch.bare_uses)
+    if sc_bare.len() != 0 { s.bare_uses.append_move(move sc_bare) }
+    let sc_lookups = std.mem.take(mut scratch.impl_lookups)
+    if sc_lookups.len() != 0 { s.impl_lookups.append_move(move sc_lookups) }
+    let sc_rec = std.mem.take(mut scratch.recovered_diags)
+    let had_rec = sc_rec.len() != 0
+    if had_rec { s.recovered_diags.append_move(move sc_rec) }
+    // `sc_lookups` already carries every `select_impl` choice; also record any explicit
+    // `Evidence.Impl` slot path directly so no zonking or scratch-graph import is needed.
+    if !had_rec && witness_impl_rows_into(scratch.b.g, ctx.sigs, mut witness_seen, mut witness_rows)? is .Overflow {
+        all_impl_rows_into(ctx.sigs, mut witness_seen, mut witness_rows)
+    }
+}
+
+priv fn stage_trait_op_defaults(
+    ctx: Env,
+    mut s: State,
+    raw_ops: Vec<blood.DefOpSig>,
+    sig_ops: Vec<blood.SigOp>,
+    want_fill: bool,
+    mut filled: Option<blood.Def>,
+    mut witness_seen: Set<u32>,
+    mut witness_rows: Vec<u32>,
+) fails { blood.Rejected, blood.Unsupported } {
+    if raw_ops.len() != sig_ops.len() { fail missing(stage_root_site(ctx.d), blood.Construct.Malformed) }
+    for i in 0..raw_ops.len() {
+        if !params_have_defaults(raw_ops[i].params) { continue }
+        stage_param_defaults(ctx, mut s, raw_ops[i].params, sig_ops[i].params, sig_ops[i].defaults, stage_root_site(ctx.d), want_fill, mut filled, mut witness_seen, mut witness_rows)?
+    }
+}
+
+/// Companion to `service.blood::trait_ops_subject` seeded with parameter-default expression visits
+/// so traits carrying both default method bodies and op parameter defaults check every expression
+/// once without modifying `service.blood`.
+priv fn trait_ops_subject_seen(ctx: Env, mut seen: Vec<bool>, mut bare: Vec<blood.BareUse>, mut filled: Option<blood.Def>) -> OpBodies fails { blood.Rejected, blood.Unsupported } {
+    let bad = missing(blood.Site.Whole, blood.Construct.Malformed)
+    let blood.DefKind.Trait { ops, defaults: .Some(methods), .. } = ctx.d.kind else { fail bad }
+    let blood.SigNode.Trait { origin, ops: expected, defaults, .. } = ctx.own.node else { fail bad }
+    let receiver = target_path_only(ctx, methods.receiver, blood.Site.Whole)?
+    let row = row_of(ctx, receiver, blood.Site.Whole)?
+    let sig = ctx.sigs.sig_view(row)
+    let blood.SigNode.Trait { origin: owner, .. } = sig.node else { fail bad }
+    if owner != origin || defaults.len() != methods.bodies.len() { fail bad }
+    for g in ctx.own.generics { if g.bounds.len() != 0 { fail missing(blood.Site.Whole, blood.Construct.GenericTrait) } }
+    let m = ctx.own.generics.len()
+    let out = OpBodies {}
+    if methods.bodies.len() != 0 {
+        let op_ctx = ctx.clone()
+        for i in 0..methods.bodies.len() {
+            let item = methods.bodies[i]
+            let k = item.op.to_u64()
+            if defaults[i] != item.op || k >= ops.len() || k >= expected.len() { fail bad }
+            let (checked, back) = trait_op_state(move op_ctx, ops[k], item.body, k, receiver, expected[k], m)?
+            op_ctx = back
+            let prev_sp = op_ctx.self_param
+            op_ctx.self_param = Option.Some(m.to_u32())
+            finish_service_op(op_ctx, move checked, mut seen, mut bare, mut filled, mut out)?
+            op_ctx.self_param = prev_sp
+        }
+    }
+    ops_seen_all(seen)?
+    out
+}
+
+@derive(Copy)
+pub enum CheckMode { Full, FillAndCheck }
+priv struct CheckOpts {
+    subject: Option<blood.Hash>
+    own: blood.Sig
+    check_const_closed: bool = true
+    mode: CheckMode = .Full
+    home: str = ""
+    path: str = ""
+    trust: Option<blood.PackageTrust> = .None
+    pkg: Option<blood.PkgMeta> = .None
+    priv derive_target: Option<blood.SlotPath> = .None
+    priv writer_test_caps: u32 = 0
+    priv derive_sealed_trait: Option<blood.DefSubject> = .None
+    own_pkg: Option<blood.PackageId> = .None
+    row_pkgs: Vec<blood.PackageId> = []
+    row_trusts: Vec<blood.PackageTrust> = []
+    own_ns: Option<str> = .None
+    row_ns: Vec<Option<str>> = []
+    priv visibility: blood.Vis = .Public
+    priv row_vis: Vec<blood.Vis> = []
+}
+pub struct CheckOut { filled: Option<blood.Def> = Option.None, lookups: CheckLookups = CheckLookups {} }
+/// The impl lookups a check made, after its closing compaction: the definition's and each op's.
+/// A rebase compacts again and keeps the slots they reach.
+pub struct CheckLookups { main: Vec<blood.ImplLookup> = [], ops: Vec<Vec<blood.ImplLookup>> = [], step: Vec<blood.ImplLookup> = [] }
+
+/// Totality is the caller's: a contract's calls (`check_contract_totality_cfg`) and a refined
+/// rule's calls (`refined_law_needs_cfg`) are proved over the checked graph, never here.
+/// `home` is the checked definition's binding name for `assign_at_home` priv-field writes, and
+/// `path` the file it was bound in for Law S1's `provide` realm check (see `Env.path`).
+/// `row_pkgs` and `row_trusts` are each signature row's package and the trust the load vouched
+/// for it, index for index: Law S1's platform bridge rule (`provide_row_trusted`) reads both.
+/// `row_vis` is each signature row's visibility, index for index (missing entries fail closed as `.Public`).
+/// `writer_test_caps` adds host capability bits from a local binding package's `test_caps` for a
+/// `.Test`-batch generated declaration's `needs` checks only, never its `provide` or entry ceiling.
+/// `derive_sealed_trait` names the trait lineage when `d` is the primary expansion of that trait's
+/// own same-home `@deriver`, allowing `impl_ops_subject` to emit its `priv fn` ops only (never
+/// relaxing calls, `priv` fields, or service layers).
+/// Zero-copy owned check + optional inline SealPatch + rebase, returning env intact.
+pub fn check_subject_with_sig(
+    move d: blood.Draft,
+    move env: blood.Sigs,
+    subject: Option<blood.Hash>,
+    own: blood.Sig,
+    home: str,
+    path: str,
+    trust: Option<blood.PackageTrust>,
+    move pkg: Option<blood.PkgMeta>,
+    own_pkg: Option<blood.PackageId>,
+    move row_pkgs: Vec<blood.PackageId>,
+    move row_trusts: Vec<blood.PackageTrust>,
+    own_ns: Option<str>,
+    move row_ns: Vec<Option<str>>,
+    visibility: blood.Vis,
+    move row_vis: Vec<blood.Vis>,
+    derive_target: Option<blood.SlotPath> = .None,
+    writer_test_caps: u32 = 0,
+    derive_sealed_trait: Option<blood.DefSubject> = .None,
+) -> (blood.Checked, blood.Sigs) fails { blood.Rejected, blood.Unsupported } {
+    let out = CheckOut {}
+    let is_open = d.open.len() != 0
+    let mode = if is_open { CheckMode.FillAndCheck } else { CheckMode.Full }
+    let (checked, sigs) = check_pending_with_sig(
+        move d,
+        move env,
+        move CheckOpts {
+            subject, own: own.clone(), check_const_closed: false, mode,
+            home: home.clone(), path: path.clone(), trust, pkg, own_pkg,
+            row_pkgs, row_trusts, own_ns: own_ns.clone(), row_ns, visibility, row_vis,
+            derive_target: derive_target.clone(), writer_test_caps, derive_sealed_trait,
+        },
+        mut out,
+    )?
+    if !is_open { return (checked, sigs) }
+    let filled = match out.filled { Option.Some(value) => value, Option.None => checked.def.clone() }
+    if filled.group is Option.Some { (blood.Checked { def: filled, ..checked }, sigs) } else {
+        let before = checked.def
+        checked.def = blood.codec.empty_def()
+        seal_checked_owned(before, move filled, move checked, move out.lookups, move sigs)?
+    }
+}
+
+/// Populate `sigs.slot_index` once before checking a wide slot table when absent or mismatched in
+/// length. Skips narrow tables (<= 16 slots, where linear scans beat indexing) and sparse tables
+/// above the 4096-row floor `retable_sigs_in_place` uses (requiring at least 1 slot per 64 rows)
+/// so checking never allocates a huge zero-filled reverse table for a handful of slots.
+priv fn ensure_pending_slot_index(mut sigs: blood.Sigs) {
+    let n = sigs.defs.len()
+    let m = sigs.slot.len()
+    if n == 0 || m <= 16 || m >= std.u32.MAX.to_u64() || sigs.slot_index.len() == n { return }
+    if n > 4096 && (n - 1) / 64 >= m { return }
+    retable_sigs_in_place(mut sigs)
+}
+
+priv fn check_pending_with_sig(move d: blood.Draft, move env: blood.Sigs, move opts: CheckOpts, mut out: CheckOut) -> (blood.Checked, blood.Sigs) fails { blood.Rejected, blood.Unsupported } {
+    let sigs = env
+    ensure_tasks_slot(d.def, mut sigs)
+    ensure_option_slot(d.def, d.open, mut sigs)
+    ensure_pending_slot_index(mut sigs)
+    let subject_kind = subject_kind_of(d.def.kind)
+    let pres_locals = blood.build_pres_locals(d.def)
+    let ctx: Env = Env {
+        d: d.def, sigs, own: opts.own,
+        open: open_set_new(move d.open, move d.dots),
+        subject: opts.subject, subject_kind, home: opts.home, path: opts.path,
+        trust: opts.trust, pkg: opts.pkg, own_pkg: opts.own_pkg,
+        row_pkgs: opts.row_pkgs, row_trusts: opts.row_trusts,
+        own_ns: opts.own_ns, row_ns: opts.row_ns, pres_locals,
+        visibility: opts.visibility, row_vis: opts.row_vis,
+        derive_target: opts.derive_target, writer_test_caps: opts.writer_test_caps,
+        derive_sealed_trait: opts.derive_sealed_trait,
+    }
+    let dot_dups = stage_dot_dups(ctx.open.entries)
+    let seen_closures: Set<u64> = Set.new()
+    let seen_loop_inits: Set<u64> = Set.new()
+    for oi in 0..ctx.open.entries.len() {
+        if ctx.open.entries[oi] is blood.Open.ClosureOpen { expr, .. } && !seen_closures.insert(expr.to_u64()) {
+            fail missing(blood.Site.Expr { id: expr }, blood.Construct.Malformed)
+        }
+        if ctx.open.entries[oi] is blood.Open.LoopInitType { expr, index } && !seen_loop_inits.insert((expr.to_u64() << 32u64) | index.to_u64()) {
+            fail missing(blood.Site.Expr { id: expr }, blood.Construct.Malformed)
+        }
+        stage_open(ctx, ctx.open.entries[oi], dot_dups)?
+    }
+    let s: State = state_for(ctx)
+    s.b.g.header.group = ctx.d.group
+    check_header_bounds(ctx, mut s)?
+    structural_grants(ctx, mut s)?
+    provide_unsafe_needs_ok(ctx, stage_root_site(ctx.d))?
+    let prefix: blood.SlotPath = blood.SlotPath { slots: [] }
+    let ops = OpBodies {}
+    let bodied = false
+    let op_bare: Vec<blood.BareUse> = []
+    let witness_seen = Set.new<u32>()
+    let witness_rows: Vec<u32> = []
+    let want_fill = !(opts.mode is CheckMode.Full) && ctx.open.entries.len() != 0
+    let owns_methods = ctx.d.kind.owns_method_bodies()
+    let filled: Option<blood.Def> = if want_fill && owns_methods { Option.Some(ctx.d.clone()) } else { Option.None }
+    match (ctx.d.kind, ctx.own.node) {
+        (blood.DefKind.Fn { func }, blood.SigNode.Fn { params, ret, needs, fails: row, intrinsic, from, defaults, .. }) => {
+            for pi in 0..params.len() {
+                let p = params[pi]
+                let t = callback_param_type(ctx, mut s, p)?
+                let _ = new_user_local(mut s, t, p.binder, Option<u32>.Some(pi.to_u32()))
+            }
+            s.ret = import_ty(ctx, mut s, ctx.own.types, prefix, ret, stage_expr_site(ctx.d, func.body))?
+            stage_params(mut s, params.len())
+            s.b.g.header.overflow = func.overflow
+            s.b.g.header.always_inline = func.always_inline
+            s.b.g.header.inline_hint = func.inline_hint
+            s.b.g.header.cold = func.cold
+            s.b.g.header.inline_never = func.inline_never
+            s.b.g.header.target_features = func.target_features
+            s.b.g.header.export_name = func.export_name.clone()
+            s.b.g.header.target_mask = func.target_mask
+            s.b.g.header.signal_safe = func.signal_safe
+            s.b.g.header.trusted_abi = func.trusted_abi
+            s.b.g.header.budget = func.budget
+            s.b.g.header.needs = needs.clone()
+            provide_entry_needs_caps(ctx, site(func.body))?
+            s.b.g.header.fails = row.clone()
+            if intrinsic is Option.None { s.b.g.header.from = from.clone() }
+            bodied = intrinsic is Option.None
+            if intrinsic is Option.Some {
+                for p in func.params {
+                    if p.default is Option.Some(e) {
+                        fail reject(site(e), blood.Code.InvalidIntrinsicSignature, [blood.DiagArg.Word { text: "an @intrinsic function cannot have default parameter values" }])
+                    }
+                }
+                if func.pre.len() != 0 || func.post.len() != 0 { fail missing(site(func.body), blood.Construct.Requires) }
+                if func.body.id >= s.seen.len() { fail missing(site(func.body), blood.Construct.Malformed) }
+                s.seen[func.body.id] = true
+            } else {
+                if params_have_defaults(func.params) {
+                    stage_param_defaults(ctx, mut s, func.params, params, defaults, site(func.body), want_fill, mut filled, mut witness_seen, mut witness_rows)?
+                }
+                let ie = if func.pre.len() != 0 { func.pre[0] } else { func.body }
+                if ie.id < ctx.d.exprs.len() { v_at(mut s, ie.id.to_u32()) }
+                if stage_is_unit_fn(ctx, s) && (func.pre.len() != 0 || func.post.len() != 0) {
+                    try { requires_body(ctx, mut s, func)? } catch {
+                        blood.Rejected { diags } => fail blood.Rejected {
+                            diags: stage_enrich_unit_return_diags(ctx, func.body, diags),
+                        },
+                        _ => ?,
+                    }
+                } else {
+                    requires_body(ctx, mut s, func)?
+                }
+            }
+        }
+        (blood.DefKind.Test { .. }, blood.SigNode.Test { .. }) => {
+            stage_prop(mut ctx, mut s)?
+            bodied = true
+        }
+        (blood.DefKind.Const { value, .. }, blood.SigNode.Const { ty: t, .. }) => {
+            let val_at = stage_expr_site(ctx.d, value)
+            s.ret = import_ty(ctx, mut s, ctx.own.types, prefix, t, val_at)?
+            if s.b.g.types.nodes[blood.Ordinal.index(s.ret)] is .Array { elem, len }
+                && len.to_u64() > compiler.MAX_SEQUENCE_ITEMS && is_u8_ty(s.b.g.types, elem) {
+                fail reject(val_at, .InvalidConstExpression, [.Word("byte array constant has $len bytes; the limit is ${compiler.MAX_SEQUENCE_ITEMS}")])
+            }
+            // A constant is read wherever it is named and its bytes may sit in read-only data:
+            // a linear value there is one more at each read, and none of them is ever consumed.
+            if ref_linear(ctx, mut s, s.ret, site(value))? { fail reject(site(value), blood.Code.LinearCopy, [blood.DiagArg.Word { text: "a `const` is read each time it is named, so it cannot hold a linear value" }]) }
+            // An `@interior_mut` cell (directly or behind a wrapper, buffer, slice, or view) would
+            // place mutable storage in read-only data.
+            match call_type_blocker(ctx, mut s, s.ret, CallTypeRule.NoInteriorMut, site(value))? {
+                Option.Some(blocker) if blocker_has_interior_mut(blocker) =>
+                    fail reject(site(value), blood.Code.InvalidConstExpression, [blood.DiagArg.Word { text: "a `const` lives in read-only storage and cannot hold interior mutability (${copy_blocker_text(blocker)})" }])
+                _ => ()
+            }
+            bodied = true
+            if opts.check_const_closed {
+                stage_body(ctx, mut s, value)?
+                stage_constant(s, StageMark { ops: 0, blocks: 0 }, val_at)?
+            } else {
+                // Staged `const` bodies execute on the BIR VM as zero-arg pure functions (`const_bake`):
+                // match that checking environment (like `service.blood`'s layer steps) so `for`, string
+                // interpolation (`Show`), `==`/`<`, and trait calls work while keeping `SubjectKind.Const`
+                // and empty `needs`/`fails`.
+                let const_own = ctx.own.clone()
+                const_own.node = blood.SigNode.Fn { params: [], ret: t, needs: [], fails: [], has_requires: false, intrinsic: Option.None, inline: false, budget: Option.None, from: [] }
+                let saved_own = std.mem.replace<blood.Sig>(mut ctx.own, move const_own)
+                let saved_b_own = std.mem.replace<Option<blood.Sig>>(mut s.b.own, Option.Some(ctx.own.clone()))
+                let saved_kind = ctx.subject_kind
+                ctx.subject_kind = SubjectKind.Const
+                stage_body(ctx, mut s, value)?
+                ctx.own = move saved_own
+                ctx.subject_kind = saved_kind
+                s.b.own = move saved_b_own
+                stage_const_staged(s, val_at)?
+            }
+        }
+        (blood.DefKind.Struct { fields, .. }, blood.SigNode.Struct { fields: signed, repr, .. }) => {
+            if repr is blood.StructRepr.Union {
+                agg_union_own_fields_plain(ctx, ctx.own, signed, stage_root_site(ctx.d))?
+            }
+            for i in 0..fields.len() { stage_default(ctx, mut s, fields[i], signed[i])? }
+        }
+        (blood.DefKind.Enum { variants, .. }, blood.SigNode.Enum { variants: signed, .. }) => {
+            for i in 0..variants.len() { for j in 0..variants[i].fields.len() { stage_default(ctx, mut s, variants[i].fields[j], signed[i].fields[j])? } }
+        }
+        (blood.DefKind.Refined { rule, .. }, blood.SigNode.Refined { base, .. }) => {
+            let rule_at = stage_expr_site(ctx.d, rule)
+            let t = import_ty(ctx, mut s, ctx.own.types, prefix, base, rule_at)?
+            let _ = new_user_view_local(mut s, t, Option<u32>.Some(0u32))
+            stage_params(mut s, 1)
+            s.ret = ty(mut s, blood.TyNode.Bool, rule_at)?
+            bodied = true
+            stage_scoped(ctx, mut s, rule, [Binding { name: blood.codec.expr_local_name(0), local: 0 }])?
+            stage_rule_total(s, rule_at)?
+        }
+        (blood.DefKind.Impl { .. }, _) => { let (iops, back) = impl_ops_subject(move ctx, mut op_bare, mut filled)?; ops = iops; ctx = back }
+        (blood.DefKind.Service { defaults: .Some, .. }, _) => { ops = service_ops_subject(ctx, mut op_bare, mut filled)? }
+        (blood.DefKind.Service, _) => check_foreign_service_c_abi(ctx)?
+        (blood.DefKind.Trait { ops: raw_ops, defaults: .Some, .. }, blood.SigNode.Trait { ops: sig_ops, .. }) => {
+            if trait_has_param_defaults(raw_ops) {
+                stage_trait_op_defaults(ctx, mut s, raw_ops, sig_ops, want_fill, mut filled, mut witness_seen, mut witness_rows)?
+                stage_check_recovered(mut s)?
+                let pre_seen = std.mem.take(mut s.seen)
+                ops = trait_ops_subject_seen(ctx, mut pre_seen, mut op_bare, mut filled)?
+            } else {
+                ops = trait_ops_subject(ctx, mut op_bare, mut filled)?
+            }
+        }
+        (blood.DefKind.Trait { ops: raw_ops, .. }, blood.SigNode.Trait { ops: sig_ops, .. }) => {
+            if trait_has_param_defaults(raw_ops) {
+                stage_trait_op_defaults(ctx, mut s, raw_ops, sig_ops, want_fill, mut filled, mut witness_seen, mut witness_rows)?
+            }
+        }
+        (blood.DefKind.Bundle { items }, blood.SigNode.Bundle) => stage_bundle(ctx.d, items, mut s.seen)?
+        (blood.DefKind.Layer, blood.SigNode.Layer) => { let (lops, back) = layer_ops_subject(move ctx, mut op_bare, mut filled)?; ops = lops; ctx = back }
+        _ => fail missing(stage_root_site(ctx.d), blood.Construct.Malformed)
+    }
+    if !owns_methods {
+        // A refused statement never visited what it held, so its errors speak before the
+        // completeness check counts those expressions as missed.
+        if s.recovered_diags.len() != 0 { fail reject_recovered(mut s, []) }
+        for i in 0..s.seen.len() {
+            if !s.seen[i] { fail reject(blood.Site.Expr { id: i.to_u32() }, blood.Code.InternalError, [blood.DiagArg.Num { n: i }]) }
+        }
+    }
+    for cfg in mut ops.cfgs {
+        cfg.header.group = ctx.d.group
+    }
+    if want_fill && !owns_methods && filled is Option.None {
+        filled = Option.Some(ctx.d.clone())
+    }
+    match filled {
+        Option.Some(copy) => {
+            apply_seal_patches(ctx, s, mut copy)?
+            apply_seal_rest(ctx, mut copy, ctx.open.entries)?
+            out.filled = Option.Some(copy)
+        }
+        Option.None => ()
+    }
+    let bare: Vec<blood.BareUse> = std.mem.take(mut s.bare_uses)
+    if op_bare.len() != 0 { bare.append_move(move op_bare) }
+    let raw_provides: Vec<blood.ProvideCheck> = std.mem.take(mut s.provides)
+    let provides: Vec<blood.ProvideCheck> = []
+    for pc in raw_provides {
+        if pc.layers.len() != 0 { provides.push(pc.clone()) }
+    }
+    for pc in ops.provides {
+        if pc.layers.len() != 0 { provides.push(pc.clone()) }
+    }
+    let lookups = std.mem.take(mut s.impl_lookups)
+    let (g, clauses): (blood.cfg.Cfg, Vec<blood.cfg.OpId>) = if bodied { state_finish(ctx, move s)? } else { (state_bodyless(ctx, move s)?, []) }
+    checked_witness_rows_into(ctx.sigs, lookups.view_of(), g, ops, mut witness_seen, mut witness_rows)?
+    let closing: Vec<u16> = compact_closing_cfg(ctx, mut g, mut lookups, mut ops.cfgs, mut ops.lookups, mut provides, mut ops.step_cfg, mut ops.step_lookups)?
+    out.lookups = CheckLookups { main: lookups, ops: ops.lookups, step: ops.step_lookups }
+    (blood.Checked { def: ctx.d, cfg: g, ops: ops.cfgs, closing, bare, clauses, provides, step_cfg: ops.step_cfg, witness_rows }, ctx.sigs)
+}
+
+pub fn stage_bundle(d: blood.Def, items: Vec<std.meta.ProvideItem>, mut seen: Vec<bool>) fails { blood.Unsupported } {
+    for item in items {
+        let e = match item {
+            std.meta.ProvideItem.Wiring { item: arg } if arg.convention is std.meta.Convention.Read => arg.value
+            std.meta.ProvideItem.Wiring { item: arg } => fail missing(stage_expr_site(d, arg.value), blood.Construct.BundleItems)
+            _ => fail missing(stage_root_site(d), blood.Construct.BundleItems)
+        }
+        if e.id >= d.exprs.len() || e.id >= seen.len() { fail missing(stage_root_site(d), blood.Construct.Malformed) }
+        if !(d.exprs[e.id] is std.meta.ExprNode.Def) { fail missing(site(e), blood.Construct.BundleItems) }
+        seen[e.id] = true
+    }
+}
+
+
+/// A hole local is its `Presentation.locals` slot when it has one, never its level: a closure's
+/// binders free their levels for the locals written after it, and an impl or layer op's
+/// parameters sit past the earlier ops' locals. A local or parameter with no slot keeps its
+/// level spelling rather than falling back to `i` (plain fns, tests, and refined rules already
+/// record `pres_local = Some(i)` when staged).
+priv fn hole_local_arg(slot: Option<u32>, level: str) -> blood.DiagArg {
+    match slot { .Some(k) => blood.DiagArg.Num { n: k.to_u64() }, .None => blood.DiagArg.Word { text: level.clone() } }
+}
+
+/// Hole evidence is detached before the body's arena closes; no placeholder can reach lowering.
+pub fn stage_hole_diags(mut s: State) -> Vec<blood.Diag> fails { blood.Unsupported } {
+    let out: Vec<blood.Diag> = []
+    for h in s.holes {
+        let t = elab_try_zonk(mut s, h.ty)? ?? h.ty
+        let args: Vec<blood.DiagArg> = [blood.DiagArg.Word { text: h.name.clone() }, scalar_arg(s.b.g.types, t)]
+        if s.source_param_count is Option.None {
+            for i in 0..s.param_count.to_u64() {
+                let local = s.b.g.locals.rows[i]
+                let arg_vals: Vec<blood.DiagArg> = [hole_local_arg(local.pres_local, blood.codec.expr_local_name(i)), blood.DiagArg.Conv { b: local.binder }, scalar_arg(s.b.g.types, local.ty)]
+                args.append_move(move arg_vals)
+            }
+        }
+        for b in h.scope {
+            if s.source_param_count is Option.Some && b.name == "$$prop_h" { continue }
+            let t = local_ty(mut s, b.local)?
+            let arg_vals: Vec<blood.DiagArg> = [hole_local_arg(s.b.g.locals.rows[b.local.to_u64()].pres_local, b.name), blood.DiagArg.Conv { b: b.binder }, scalar_arg(s.b.g.types, t)]
+            args.append_move(move arg_vals)
+        }
+        out.push(blood.Diag { code: blood.Code.TypedHole, site: blood.Site.Expr { id: h.expr }, args })
+    }
+    out
+}

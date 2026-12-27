@@ -1,0 +1,332 @@
+/// Warn when a bare `$name` string interpolation hole is immediately followed by a field access,
+/// tuple index, or bracket index, so `"$user.name"`, `"$t.0"`, `"$P.a"`, and `"$items[0]"` do not
+/// print the whole value plus text. Braced `${user}.name` is the explicit opt-out, and exact
+/// expression spans reject braced, raw, byte, quoted-template and complex holes.
+namespace blood.lint
+
+/// One lowered interpolation hole followed by text starting with `.ident`, `.digits`, or `[`.
+/// The format `Let` and the `Show.show` call keep their own draft expression ids for span checks.
+priv struct InterpCandidate {
+    priv show_eid: u32
+    priv fmt_eid: u32
+    priv arg_id: u64
+    priv decoded: str
+    priv access: InterpAccess
+}
+
+/// Surviving candidate paired with the bare identifier display name written after `$`.
+priv struct InterpSurviving {
+    priv cand: InterpCandidate
+    priv disp: str
+}
+
+/// Which access follows a bare interpolation hole.
+priv enum InterpAccess {
+    Index,
+    Field { text: str, name: str },
+    TupleIndex { text: str, index: u64 },
+}
+
+priv fn interp_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_'
+}
+
+priv fn interp_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+/// Classify text after a hole as an index (`[`), field (`.ident` or `.r#ident`), or tuple index (`.digits`).
+priv fn interp_tail_access(decoded: str) -> Option<InterpAccess> {
+    if decoded.len() == 0 { return .None }
+    let first = decoded.byte(0)
+    if first == '[' {
+        if decoded.len() >= 2 && decoded.byte(1) == ']' { return .None }
+        return .Some(.Index)
+    }
+    if first != '.' || decoded.len() < 2 { return .None }
+    let second = decoded.byte(1)
+    if interp_ident_start(second) {
+        let name_start = if second == 'r'
+            && decoded.len() >= 4
+            && decoded.byte(2) == '#'
+            && interp_ident_start(decoded.byte(3)) { 3u64 } else { 1u64 }
+        let end = loop (i: u64 = name_start + 1) {
+            if i >= decoded.len() || !interp_ident_byte(decoded.byte(i)) { break i }
+            continue(i + 1)
+        }
+        let name = decoded[name_start..end]
+        if name.len() > blood.codec.IDENT_MAX { return .None }
+        return .Some(.Field { text: decoded[1..end].clone(), name: name.clone() })
+    }
+    if !std.text.is_ascii_digit(second) { return .None }
+    let end = loop (i: u64 = 2) {
+        if i >= decoded.len() || !std.text.is_ascii_digit(decoded.byte(i)) { break i }
+        continue(i + 1)
+    }
+    if end < decoded.len() && interp_ident_byte(decoded.byte(end)) { return .None }
+    let raw = decoded[1..end]
+    if raw.len() > blood.codec.IDENT_MAX { return .None }
+    let .Some(index) = (try std.num.parse_u64(raw)).ok() else { return .None }
+    .Some(.TupleIndex { text: raw.clone(), index })
+}
+
+priv fn interp_expr_text(subject: LintSubject, e: std.meta.Expr) -> Option<str> {
+    if e.id >= subject.def.exprs.len() { return .None }
+    match subject.def.exprs[e.id] {
+        .Str { value } => .Some(value.clone()),
+        .Lit { lit: .Str { value } } => .Some(value.clone()),
+        _ => .None
+    }
+}
+
+/// The literal text pushed into the format buffer by `std.text.push(buf, text)`, or `None`.
+priv fn interp_push_text(subject: LintSubject, idx: PerfIndex, e: std.meta.Expr, buf_name: str) -> Option<str> {
+    if e.id >= subject.def.exprs.len() { return .None }
+    let .Call { callee, has_member, member, args, .. } = subject.def.exprs[e.id] else { return .None }
+    if args.len() != 2 { return .None }
+    let recv = args[0].value
+    if !(recv.id < subject.def.exprs.len()
+        && subject.def.exprs[recv.id] is .Local { name }
+        && name == buf_name) { return .None }
+    let eid = e.id.to_u32()
+    let base: view str = perf_call_base_view(subject, idx, eid, callee)
+    let word: view str = perf_dot_member_or_empty(idx.open_dot, eid, has_member, member)
+    if !perf_joined_eq(base, word, "std.text.push") { return .None }
+    interp_expr_text(subject, args[1].value)
+}
+
+/// Lowered interpolation holes whose following push text begins a field or index access.
+/// Shape mirrors the resolver's one-buffer format lowering
+/// (`let buf = first; show(...); push(text); ...; buf`).
+priv fn interp_find_candidates(subject: LintSubject, mut idx_opt: Option<PerfIndex>) -> Vec<InterpCandidate> {
+    let exprs = subject.def.exprs
+    let n = exprs.len()
+    let cands: Vec<InterpCandidate> = []
+    for eid in 0..n {
+        let .Some((name, body_id)) = perf_interpolation_body(subject, eid) else { continue }
+        let .Block { stmts, .. } = exprs[body_id] else { continue }
+        let ns = stmts.len()
+        if ns < 2 { continue }
+        if idx_opt is .None { idx_opt = .Some(perf_index(subject)) }
+        if idx_opt is .Some(idx) {
+            for k in 0..(ns - 1) {
+                let s = stmts[k]
+                if !perf_is_show_into(subject, idx, s, name) { continue }
+                let .Call { args, .. } = exprs[s.id] else { continue }
+                let arg_id = args[0].value.id
+                if !(arg_id < n && exprs[arg_id] is .Local | .Param | .Def) { continue }
+                let p = stmts[k + 1]
+                let .Some(decoded) = interp_push_text(subject, idx, p, name) else { continue }
+                let .Some(access) = interp_tail_access(decoded) else { continue }
+                cands.push(InterpCandidate { show_eid: s.id.to_u32(), fmt_eid: eid.to_u32(), arg_id, decoded, access })
+            }
+        }
+    }
+    cands
+}
+
+/// Whether `show_eid`'s exact source span is the bare `$disp` hole immediately followed by
+/// `next_byte` (`.` or `[`): the parser gives `${user}` the inner expression span (e.g.
+/// `user`, without `$`), while bare `$user` includes the leading `$` (`disp.len() + 1`).
+/// Raw or byte strings lower no `Show.show` call at all.
+priv fn interp_span_is_bare(
+    source: str,
+    pfx: u64,
+    expr_spans: view Vec<blood.ingest.ExprSpan>,
+    show_eid: u32,
+    disp: str,
+    next_byte: u8,
+) -> bool {
+    let ei = show_eid.to_u64()
+    if ei >= expr_spans.len() { return false }
+    let es = expr_spans[ei]
+    if es.rel_lo == 0 && es.len == 0 { return false }
+    if es.len.to_u64() != disp.len() + 1 { return false }
+    let lo = pfx + es.rel_lo.to_u64()
+    let hi = lo + es.len.to_u64()
+    if hi >= source.len() { return false }
+    if source.byte(lo) != '$' || source.byte(hi) != next_byte { return false }
+    for i in 0..disp.len() {
+        if source.byte(lo + 1 + i) != disp.byte(i) { return false }
+    }
+    true
+}
+
+/// Whether checked argument type `ty` admits `access`: a struct with that field (never a union),
+/// a tuple whose arity contains `index`, or a `std.Vec`, slice or array for a bracket index.
+priv fn interp_type_matches(
+    subject: LintSubject,
+    types: blood.Types,
+    ty: blood.TyId,
+    access: InterpAccess,
+) -> bool {
+    let .Some(ki) = peel_sig_ty_idx(types, ty) else { return false }
+    match types.nodes[ki] {
+        .Slice | .Array => access is .Index,
+        .Tuple { items } => match access {
+            .TupleIndex { index, .. } => index < items.len(),
+            .Index | .Field => false,
+        },
+        .Named { slot, .. } => if slot.forwarded { false } else { match access {
+            .Index => id_ty_is_std_vec(subject, types, blood.Ordinal.of(ki)),
+            .Field { name, .. } => interp_named_struct_has_field(subject, slot, name),
+            .TupleIndex => false,
+        } },
+        _ => false
+    }
+}
+
+priv fn sig_node_field_private(node: blood.SigNode, field: str) -> Option<bool> {
+    let .Struct { fields, repr, .. } = node else { return .None }
+    if repr is .Union { return .None }
+    for f in fields { if f.name == field { return .Some(f.private) } }
+    .None
+}
+
+priv fn interp_named_struct_has_field(subject: LintSubject, slot: blood.SlotPath, field: str) -> bool {
+    if slot.slots.len() == 0 {
+        let .Some(sig) = subject.sig else { return false }
+        let .Some(is_priv) = sig_node_field_private(sig.node, field) else { return false }
+        return !is_priv || subject.def.kind is .Struct
+    }
+    let .Some(row) = blood.row_at(subject.env, slot) else { return false }
+    let ri = row.to_u64()
+    if ri >= subject.env.sig_count() { return false }
+    let .Some(is_priv) = sig_node_field_private(subject.env.sig_view(ri).node, field) else { return false }
+    !is_priv || (try subject.env_priv_read_rows.binary_search(ri)) is .Ok
+}
+
+/// Bracket text shown in an index diagnostic (`[best_i]` when complete and printable, else `None`).
+priv fn interp_bracket_text(decoded: str) -> Option<str> {
+    let close: Option<u64> = loop (i: u64 = 1) {
+        if i >= decoded.len() { break .None }
+        let b = decoded.byte(i)
+        if b == '[' { break .None }
+        if b == ']' { break .Some(i) }
+        continue(i + 1)
+    }
+    let .Some(end) = close else { return .None }
+    if end <= 1 || end > 32 { return .None }
+    for i in 0..=end {
+        let b = decoded.byte(i)
+        if b < 32 || b > 126 { return .None }
+    }
+    .Some(decoded[0..(end + 1)].clone())
+}
+
+/// Display name for a local, parameter, or external `const` reference interpolated as `$name`.
+priv fn interp_arg_display(
+    subject: LintSubject,
+    pres: blood.Presentation,
+    tbl: blood.PresLocalTable,
+    arg_id: u64,
+) -> Option<str> {
+    match subject.def.exprs[arg_id] {
+        .Local | .Param => {
+            let .Some(slot) = tbl.expr_at(arg_id) else { return .None }
+            if slot.to_u64() >= pres.locals.len() { return .None }
+            let disp = pres.locals[slot.to_u64()]
+            if disp.len() == 0 { .None } else { .Some(disp.clone()) }
+        }
+        .Def { target, .. } => {
+            if target.id >= subject.def.refs.len() { return .None }
+            let .External { slot } = subject.def.refs[target.id] else { return .None }
+            let full: view str = if def_slot_env_row(subject, slot) is .Some(row)
+                && subject.env.names.get_view(row) is .Some(name)
+                && name.len() != 0 {
+                name
+            } else if pres.slots.get_view(slot.to_u64()) is .Some(name) {
+                name
+            } else {
+                ""
+            }
+            let start = leaf_start(full)
+            if start >= full.len() { .None } else { .Some(full[start..full.len()].clone()) }
+        }
+        _ => .None
+    }
+}
+
+priv fn interp_flag_dot(
+    subject: LintSubject,
+    c: InterpCandidate,
+    disp: str,
+    member: str,
+    noun: str,
+    mut out: LintReport,
+) {
+    let msg = "`$$${disp}.${member}` prints all of `${disp}`, then `.${member}`: "
+    msg.push("write `$${${disp}.${member}}`")
+    let help = "wrap the ${noun} in braces, or use `$${${disp}}.${member}` "
+    help.push("to print `${disp}` followed by literal `.${member}`")
+    flag_finding(mut out, .BareInterpAccess, subject.def_name, .Expr { id: c.show_eid }, msg, help)
+}
+
+priv fn interp_flag_index(
+    subject: LintSubject,
+    c: InterpCandidate,
+    disp: str,
+    mut out: LintReport,
+) {
+    let msg = match interp_bracket_text(c.decoded) {
+        .Some(br) => "`$$${disp}${br}` prints all of `${disp}`, then `${br}`: write `$${${disp}${br}}`",
+        .None => "`$$${disp}[` prints all of `${disp}`, then `[`: write `$${${disp}[...]}`",
+    }
+    let help = "wrap the index expression in braces, or use `$${${disp}}[` to print `${disp}` followed by literal `[`"
+    flag_finding(mut out, .BareInterpAccess, subject.def_name, .Expr { id: c.show_eid }, msg, help)
+}
+
+/// Rule: warn on a bare `$name.field`, `$name.0`, or `$name[...]` interpolation hole. Source and
+/// expression spans are required to distinguish bare from braced holes; without them it stays quiet.
+/// `quote` templates lower to `QuoteTree` (not `Show.show` bindings), while `quote` splices are
+/// ordinary runtime interpolations and are checked normally.
+priv fn check_bare_interp_access(subject: LintSubject, checked: blood.Checked, mut shared_index: Option<PerfIndex>, mut out: LintReport) {
+    if subject.source.len() == 0 { return }
+    if subject.expr_spans.len() == 0 { return }
+    if subject.def.exprs.len() == 0 { return }
+    if subject.def.kind is .Impl { derive_site: .Some(_), .. } { return }
+    if !subject.source.contains("$") { return }
+    let pfx = subject.source_prefix.to_u64()
+    if pfx > subject.source.len() || !std.text.is_char_boundary(subject.source, pfx) { return }
+    let .Some(pres) = subject.presentation else { return }
+    let cands = interp_find_candidates(subject, mut shared_index)
+    if cands.len() == 0 { return }
+    let .Some(tbl) = lint_scoped_pres_locals(subject.def) else { return }
+    let surviving: Vec<InterpSurviving> = []
+    for c in move cands {
+        let .Some(fmt_slot) = tbl.expr_at(c.fmt_eid.to_u64()) else { continue }
+        if fmt_slot.to_u64() >= pres.locals.len() { continue }
+        if !pres.locals[fmt_slot.to_u64()].starts_with("__fmt") { continue }
+        let .Some(disp) = interp_arg_display(subject, pres, tbl, c.arg_id) else { continue }
+        let next_byte: u8 = if c.access is .Index { '[' } else { '.' }
+        if !interp_span_is_bare(
+            subject.source, pfx, subject.expr_spans, c.show_eid, disp, next_byte,
+        ) {
+            continue
+        }
+        surviving.push(InterpSurviving { cand: move c, disp })
+    }
+    if surviving.len() == 0 { return }
+    let wanted: Map<u32, u64> = Map.new()
+    for i in 0..surviving.len() {
+        wanted.insert(surviving[i].cand.show_eid, i)
+    }
+    let matched: Vec<bool> = Vec.filled(surviving.len(), false)
+    lint_cfg_first_call_arg0(checked, wanted, 2, { types, ci, arg0_ty =>
+        if arg0_ty is .Some(ty) {
+            matched[ci] = interp_type_matches(subject, types, ty, surviving[ci].cand.access)
+        }
+    })
+    for i in 0..surviving.len() {
+        if !matched[i] { continue }
+        let c = surviving[i].cand
+        let disp = surviving[i].disp
+        match c.access {
+            .Index => interp_flag_index(subject, c, disp, mut out),
+            .Field { text, .. } => interp_flag_dot(subject, c, disp, text, "field access", mut out),
+            .TupleIndex { text, .. } => {
+                interp_flag_dot(subject, c, disp, text, "tuple index", mut out)
+            }
+        }
+    }
+}

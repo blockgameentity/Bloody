@@ -1,0 +1,571 @@
+/// Win32 `SetConsoleCtrlHandler` backend for [[std.sys.Signals.Live]].
+///
+/// Architecture:
+/// - `HandlerRoutine` (`@c_fn("blood_win_console_ctrl_handler")`) is invoked by Windows on a
+///   raw OS thread with NO `RtTls`. It performs ONLY raw atomics against the process-wide signal
+///   table at `RtRoot[ROOT_SIGNALS_TABLE]` (zero Blood heap/arena allocations, zero locks),
+///   bumping per-signal monotonic sequence numbers (`win_seq[i]`) and `win_epoch`, then calling
+///   `WakeByAddressAll`.
+/// - Each [[std.sys.SignalWatcher]] owns a private 48-byte heap-pinned cursor cell (`[u64; 6]`)
+///   snapshotted at `open`. Reading a signal advances only that watcher's cursor via CAS, so
+///   concurrent watchers never steal deliveries from each other and repeated raises of the same
+///   signal coalesce cleanly per watcher.
+/// - Unhandled console control events (or events with zero live watchers) return `0` (`FALSE`)
+///   so the Windows handler chain continues.
+/// - `CTRL_CLOSE_EVENT` with a live watcher on `Term` or `Hup` wakes watchers and waits briefly
+///   via `WaitOnAddress` (up to `3,500 ms`) for watcher-close acknowledgement before returning `1`.
+/// - Windows platform note: `CTRL_LOGOFF_EVENT` (`Hup`) and `CTRL_SHUTDOWN_EVENT` (`Term`) are
+///   delivered by Windows only to services; interactive console processes receive `CTRL_C_EVENT`,
+///   `CTRL_BREAK_EVENT`, and `CTRL_CLOSE_EVENT`.
+/// - Unsupported signals (`Signal.Usr1`, `Signal.Usr2`) are rejected explicitly with `ENOTSUP`.
+/// - `Signals.poll_fd` returns `None` cleanly on Windows (`SignalWatcher.fd` is `None`).
+/// - Every raw-address helper (`win_sig_*`) is `priv fn`: no package, not even a `caps: []` one,
+///   can hand the runtime an address to publish into, write through, or free. Only `std.sys`
+///   items reach them by short name, and the tests in `signals_tests.blood` are the only callers.
+///
+/// Every foreign op here is `@target(os = "windows")` and infallible (`GetLastError` translates
+/// through [[std.sys.win32_error_to_errno]]). Every function reaching a Win32 op branches
+/// directly on `std.os.target_os() != 2u8` so `prune_target_blocks` strips all Win32 symbols on
+/// POSIX and WASM builds.
+namespace std.sys;
+
+/// Win32 console control event codes (`<wincon.h>`).
+pub const std.sys.WIN_CTRL_C_EVENT: u32 = 0u32;
+pub const std.sys.WIN_CTRL_BREAK_EVENT: u32 = 1u32;
+pub const std.sys.WIN_CTRL_CLOSE_EVENT: u32 = 2u32;
+pub const std.sys.WIN_CTRL_LOGOFF_EVENT: u32 = 5u32;
+pub const std.sys.WIN_CTRL_SHUTDOWN_EVENT: u32 = 6u32;
+
+/// `WATCHED_SIGNALS` indices for the four signals Windows console control events map to.
+priv const WIN_SIG_IDX_INT: u64 = 0u64;
+priv const WIN_SIG_IDX_TERM: u64 = 1u64;
+priv const WIN_SIG_IDX_HUP: u64 = 2u64;
+priv const WIN_SIG_IDX_QUIT: u64 = 3u64;
+
+/// Offsets inside the shared 256-byte process-wide signal table (`SIG_TBL_*` in `signals.blood`).
+/// Handler installation is derived directly from `SIG_TBL_WIN_TOTAL > 0` under `sig_table_lock`.
+priv const SIG_TBL_WIN_EPOCH: u64 = 188u64;
+priv const SIG_TBL_WIN_SEQ: u64 = 192u64;
+priv const SIG_TBL_WIN_CLOSE_ACK: u64 = 240u64;
+priv const SIG_TBL_WIN_TOTAL: u64 = 244u64;
+priv const SIG_TBL_WIN_CLOSE_WATCHERS: u64 = 248u64;
+
+priv const WIN_SIG_CURSOR_BYTES: u64 = 48u64;
+priv const WIN_SIG_CURSOR_ALIGN: u64 = 8u64;
+priv const WIN_SIG_CLOSE_GRACE_MS: u64 = 3_500u64;
+priv const WIN_SIG_INFINITE_MS: u32 = 0xFFFF_FFFFu32;
+priv const WIN_SIG_MAX_FINITE_MS: u64 = 0x7FFF_FFFFu64;
+
+/// Link-time address of [[win_console_ctrl_handler]] for `SetConsoleCtrlHandler`.
+@target(os: "windows")
+priv shareable extern service WinCtrlSym {
+    @c_symbol("blood_win_console_ctrl_handler")
+    fn handler() -> std.ffi.CFn<fn(u32) -> i32>;
+}
+
+/// Thread-safe Win32 console-signal calls (`kernel32.lib`, `synchronization.lib`).
+/// `WaitOnAddress` lives in `std.rt.WinRtSys` and `GetLastError` in `std.rt.WinKernelSys`.
+/// All ops are infallible; callers read `std.rt.WinKernelSys.get_last_error()` on failure.
+@target(os: "windows")
+priv shareable extern service WinSigSys {
+    fn set_console_ctrl_handler(handler: std.Option<std.ffi.CFn<fn(u32) -> i32>>, add: i32) -> i32 = "SetConsoleCtrlHandler";
+    fn wake_by_address_all(addr: std.rt.WinPtr) = "WakeByAddressAll";
+    fn get_tick_count64() -> u64 = "GetTickCount64";
+}
+
+/// Maps a Win32 `dwCtrlType` (`CTRL_*_EVENT`) to its [[std.sys.Signal]], or `None` for unknown
+/// control codes.
+pub fn std.sys.win_ctrl_to_signal(ctrl_type: u32) -> std.Option<std.sys.Signal> {
+    match ctrl_type {
+        0u32 => std.Option.Some { value: std.sys.Signal.Int },
+        1u32 => std.Option.Some { value: std.sys.Signal.Quit },
+        2u32 | 6u32 => std.Option.Some { value: std.sys.Signal.Term },
+        5u32 => std.Option.Some { value: std.sys.Signal.Hup },
+        _ => std.Option.None,
+    }
+}
+
+/// Whether `sig` is supported by Windows `SetConsoleCtrlHandler` (`Int`, `Term`, `Hup`, `Quit`).
+/// `Usr1` and `Usr2` have no Windows console equivalent and are rejected explicitly with `ENOTSUP`.
+pub fn std.sys.win_signal_supported(sig: std.sys.Signal) -> bool {
+    match sig {
+        std.sys.Signal.Int | std.sys.Signal.Term | std.sys.Signal.Hup | std.sys.Signal.Quit => true,
+        std.sys.Signal.Usr1 | std.sys.Signal.Usr2 => false,
+    }
+}
+
+/// Validates every signal in `signals` for Windows and returns its deduplicated mask, failing
+/// `ENOTSUP` if any unsupported signal (`Usr1` or `Usr2`) is requested.
+pub fn std.sys.win_validate_signals(signals: std.Vec<std.sys.Signal>) -> u8 fails { std.sys.IoError } {
+    let mask: u8 = 0u8
+    for i: u64 in 0u64..signals.len() {
+        let s: std.sys.Signal = signals[i]
+        if !std.sys.win_signal_supported(s) {
+            fail std.sys.io_of(std.os.ENOTSUP, "signal unsupported on Windows")
+        }
+        mask = mask | std.sys.Signal.mask_bit(s)
+    }
+    mask
+}
+
+/// Converts a nanosecond wait budget to ceiling-rounded finite milliseconds clamped below
+/// `INFINITE` (`0xFFFF_FFFF`), or `0` for `Some(0)`.
+pub fn std.sys.win_sig_timeout_ms(timeout_ns: std.Option<u64>) -> u32 {
+    match timeout_ns {
+        .None => WIN_SIG_INFINITE_MS,
+        .Some(ns) => {
+            if ns == 0u64 {
+                0u32
+            } else {
+                let whole: u64 = ns / 1_000_000u64
+                let ms: u64 = if ns % 1_000_000u64 > 0u64 { whole + 1u64 } else { whole }
+                if ms > WIN_SIG_MAX_FINITE_MS { WIN_SIG_MAX_FINITE_MS.to_u32() } else { ms.to_u32() }
+            }
+        },
+    }
+}
+
+/// Maps `dwCtrlType` to the `WATCHED_SIGNALS` table index (`0..3`), or `6` if unmapped.
+priv fn win_ctrl_to_idx(ctrl_type: u32) -> u64 {
+    match ctrl_type {
+        0u32 => WIN_SIG_IDX_INT,
+        1u32 => WIN_SIG_IDX_QUIT,
+        2u32 | 6u32 => WIN_SIG_IDX_TERM,
+        5u32 => WIN_SIG_IDX_HUP,
+        _ => WATCHED_BITS,
+    }
+}
+
+/// Whether `mask` watches `Int` (requires clearing any inherited `CTRL_C` ignore attribute via
+/// `SetConsoleCtrlHandler(NULL, FALSE)` before installing our handler).
+pub fn std.sys.win_mask_watches_int(mask: u8) -> bool {
+    (mask & std.sys.Signal.mask_bit(std.sys.Signal.Int)) != 0u8
+}
+
+/// Whether `mask` watches `Term` or `Hup` (signals that receive `CTRL_CLOSE_EVENT` grace wait).
+priv fn win_mask_watches_close(mask: u8) -> bool {
+    let close_bits: u8 = std.sys.Signal.mask_bit(std.sys.Signal.Term)
+        | std.sys.Signal.mask_bit(std.sys.Signal.Hup);
+    (mask & close_bits) != 0u8
+}
+
+/// Pure raw-atomic publication of console control event `ctrl_type` into signal table `tbl`.
+/// Performs ONLY raw atomic loads and `fetch_add`s (zero `RtTls`, zero heap, zero locks):
+/// - Returns `false` when `ctrl_type` is unmapped or no live watcher watches the mapped signal.
+/// - Otherwise increments the matching per-signal monotonic sequence number(s) and `win_epoch`
+///   with `Release` ordering and returns `true`.
+/// Annotated `@overflow(wrap)` so no arithmetic trap path touching `RtTls` can be emitted.
+///
+/// `priv`: `tbl` is a raw address, so these atomics on a caller-named `u64` would be an
+/// arbitrary-write gadget for any package; only this file resolves its qualified name.
+@overflow(wrap)
+priv fn std.sys.win_sig_publish(tbl: u64, ctrl_type: u32) -> bool {
+    if tbl == 0u64 {
+        return false
+    }
+    if ctrl_type == std.sys.WIN_CTRL_CLOSE_EVENT {
+        let c_term: u32 = std.rt.atomic_load_at<u32>(
+            tbl + SIG_TBL_COUNTS + (WIN_SIG_IDX_TERM * 4u64),
+            std.sync.Ordering.Acquire,
+        )
+        let c_hup: u32 = std.rt.atomic_load_at<u32>(
+            tbl + SIG_TBL_COUNTS + (WIN_SIG_IDX_HUP * 4u64),
+            std.sync.Ordering.Acquire,
+        )
+        if c_term == 0u32 && c_hup == 0u32 {
+            return false
+        }
+        if c_term > 0u32 {
+            let _ = std.rt.atomic_fetch_add_at<u64>(
+                tbl + SIG_TBL_WIN_SEQ + (WIN_SIG_IDX_TERM * 8u64),
+                1u64,
+                std.sync.Ordering.Release,
+            )
+        }
+        if c_hup > 0u32 {
+            let _ = std.rt.atomic_fetch_add_at<u64>(
+                tbl + SIG_TBL_WIN_SEQ + (WIN_SIG_IDX_HUP * 8u64),
+                1u64,
+                std.sync.Ordering.Release,
+            )
+        }
+        let _ = std.rt.atomic_fetch_add_at<u32>(tbl + SIG_TBL_WIN_EPOCH, 1u32, std.sync.Ordering.Release)
+        return true
+    }
+    let idx: u64 = win_ctrl_to_idx(ctrl_type)
+    if idx >= WATCHED_BITS {
+        return false
+    }
+    let watched: u32 = std.rt.atomic_load_at<u32>(
+        tbl + SIG_TBL_COUNTS + (idx * 4u64),
+        std.sync.Ordering.Acquire,
+    )
+    if watched == 0u32 {
+        return false
+    }
+    let _ = std.rt.atomic_fetch_add_at<u64>(
+        tbl + SIG_TBL_WIN_SEQ + (idx * 8u64),
+        1u64,
+        std.sync.Ordering.Release,
+    )
+    let _ = std.rt.atomic_fetch_add_at<u32>(tbl + SIG_TBL_WIN_EPOCH, 1u32, std.sync.Ordering.Release)
+    true
+}
+
+/// Non-destructively polls one pending watched signal for a watcher whose private `[u64; 6]`
+/// cursor cell lives at `cursor`, comparing against `tbl`'s monotonic per-signal sequence numbers.
+/// Advances ONLY this watcher's cursor via CAS so other watchers still receive their own copy.
+///
+/// `priv`: `tbl` and `cursor` are raw addresses, so a caller could otherwise CAS any eight
+/// bytes in the process; only this file resolves its qualified name.
+priv fn std.sys.win_sig_try_recv_from(tbl: u64, cursor: u64, mask: u8) -> std.Option<std.sys.Signal> {
+    if tbl == 0u64 || cursor == 0u64 || mask == 0u8 {
+        return .None
+    }
+    for i: u64 in 0u64..WATCHED_BITS {
+        let bit: u8 = (1u64 << i).to_u8()
+        if (mask & bit) != 0u8 {
+            let seq_addr: u64 = tbl + SIG_TBL_WIN_SEQ + (i * 8u64)
+            let cur_addr: u64 = cursor + (i * 8u64)
+            let cur_seq: u64 = std.rt.atomic_load_at<u64>(seq_addr, std.sync.Ordering.Acquire)
+            let seen_seq: u64 = std.rt.atomic_load_at<u64>(cur_addr, std.sync.Ordering.Acquire)
+            if cur_seq > seen_seq {
+                let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+                    cur_addr,
+                    seen_seq,
+                    cur_seq,
+                    std.sync.Ordering.AcqRel,
+                    std.sync.Ordering.Acquire,
+                )
+                if won {
+                    return .Some(std.sys.WATCHED_SIGNALS[i])
+                }
+            }
+        }
+    }
+    std.Option.None
+}
+
+/// Raw OS console control callback registered via `SetConsoleCtrlHandler`.
+///
+/// SAFETY CONTRACT: Windows invokes this on a fresh OS thread with NO `RtTls`. It touches ONLY
+/// process-global `RtRoot[ROOT_SIGNALS_TABLE]` raw atomics and Win32 `WakeByAddressAll` /
+/// `WaitOnAddress` / `GetTickCount64` — zero Blood heap allocations, zero arena allocations, and
+/// zero locks.
+@c_fn("blood_win_console_ctrl_handler")
+@overflow(wrap)
+priv fn win_console_ctrl_handler(ctrl_type: u32) -> i32 {
+    if !(std.os.target() is .Windows) {
+        return 0i32
+    }
+    let tbl: u64 = std.rt.atomic_load_at<u64>(
+        std.rt.root_at(std.rt.ROOT_SIGNALS_TABLE),
+        std.sync.Ordering.Acquire,
+    )
+    if tbl == 0u64 {
+        return 0i32
+    }
+    let ack_before: u32 = std.rt.atomic_load_at<u32>(
+        tbl + SIG_TBL_WIN_CLOSE_ACK,
+        std.sync.Ordering.Acquire,
+    )
+    if !std.sys.win_sig_publish(tbl, ctrl_type) {
+        return 0i32
+    }
+    provide { WinSigSys, std.rt.WinRtSys } {
+        WinSigSys.wake_by_address_all(std.rt.win_ptr(tbl + SIG_TBL_WIN_EPOCH))
+        if ctrl_type == std.sys.WIN_CTRL_CLOSE_EVENT {
+            let start_ms: u64 = WinSigSys.get_tick_count64()
+            loop {
+                let rem_watchers: u32 = std.rt.atomic_load_at<u32>(
+                    tbl + SIG_TBL_WIN_CLOSE_WATCHERS,
+                    std.sync.Ordering.Acquire,
+                )
+                if rem_watchers == 0u32 {
+                    break ()
+                }
+                let now_ms: u64 = WinSigSys.get_tick_count64()
+                let elapsed: u64 = now_ms - start_ms
+                if elapsed >= WIN_SIG_CLOSE_GRACE_MS {
+                    break ()
+                }
+                let cur_ack: u32 = std.rt.atomic_load_at<u32>(
+                    tbl + SIG_TBL_WIN_CLOSE_ACK,
+                    std.sync.Ordering.Acquire,
+                )
+                if cur_ack != ack_before {
+                    ack_before = cur_ack
+                    continue
+                }
+                let left_ms: u32 = (WIN_SIG_CLOSE_GRACE_MS - elapsed).to_u32()
+                let _ = std.rt.WinRtSys.wait_on_address(
+                    std.rt.win_ptr(tbl + SIG_TBL_WIN_CLOSE_ACK),
+                    mut ack_before,
+                    4u64,
+                    left_ms,
+                )
+            }
+        }
+    }
+    1i32
+}
+
+/// Allocates a zero-initialized 256-byte Windows signal table cell for the raw-address tests in
+/// `signals_tests.blood`; free with [[std.sys.win_sig_table_free]].
+///
+/// `priv`: it hands out an address a caller may then free or write through, so it stays inside
+/// this file.
+priv fn std.sys.win_sig_table_alloc() -> u64 {
+    let tbl: u64 = std.rt.cell_alloc_aligned(SIG_TBL_BYTES, SIG_TBL_ALIGN)
+    sig_check_live(tbl != 0u64)
+    for w: u64 in 0u64..SIG_TBL_WORDS {
+        std.rt.atomic_store_at<u64>(tbl + (w * 8u64), 0u64, std.sync.Ordering.Relaxed)
+    }
+    tbl
+}
+
+/// Frees a test signal table cell allocated by [[std.sys.win_sig_table_alloc]].
+/// `priv`: a raw-address free is arbitrary free, so only this file may call it.
+priv fn std.sys.win_sig_table_free(tbl: u64) {
+    if tbl != 0u64 {
+        std.rt.cell_free_aligned(tbl, SIG_TBL_ALIGN)
+    }
+}
+
+/// Sets the active watcher refcount for `sig` inside test signal table `tbl`.
+/// `priv`: `tbl` is a raw address, so a four-byte store through it stays inside this file.
+priv fn std.sys.win_sig_table_set_count(tbl: u64, sig: std.sys.Signal, count: u32) {
+    let idx: u64 = for i: u64 in 0u64..WATCHED_BITS {
+        if std.sys.WATCHED_SIGNALS[i] == sig { break i }
+    } else {
+        WATCHED_BITS
+    }
+    if idx < WATCHED_BITS {
+        std.rt.atomic_store_at<u32>(
+            tbl + SIG_TBL_COUNTS + (idx * 4u64),
+            count,
+            std.sync.Ordering.Release,
+        )
+    }
+}
+
+/// Allocates and snapshots a per-watcher `[u64; 6]` sequence cursor cell from `tbl`; free with
+/// [[std.sys.win_sig_cursor_free]].
+/// `priv`: it snapshots from a raw `tbl` address and hands out an address of its own, so it
+/// stays inside this file.
+priv fn std.sys.win_sig_cursor_alloc(tbl: u64) -> u64 {
+    let cell: u64 = std.rt.cell_alloc_aligned(WIN_SIG_CURSOR_BYTES, WIN_SIG_CURSOR_ALIGN)
+    sig_check_live(cell != 0u64)
+    for i: u64 in 0u64..WATCHED_BITS {
+        let seq: u64 = std.rt.atomic_load_at<u64>(
+            tbl + SIG_TBL_WIN_SEQ + (i * 8u64),
+            std.sync.Ordering.Acquire,
+        )
+        std.rt.atomic_store_at<u64>(cell + (i * 8u64), seq, std.sync.Ordering.Release)
+    }
+    cell
+}
+
+/// Frees a per-watcher sequence cursor cell allocated by [[std.sys.win_sig_cursor_alloc]].
+/// `priv`: a raw-address free is arbitrary free, so only this file may call it.
+priv fn std.sys.win_sig_cursor_free(cell: u64) {
+    if cell != 0u64 {
+        std.rt.cell_free_aligned(cell, WIN_SIG_CURSOR_ALIGN)
+    }
+}
+
+/// Opens a Windows `std.sys.Signals.Live` watcher: rejects `Usr1`/`Usr2` with `ENOTSUP`, clears any
+/// inherited `CTRL_C` ignore attribute (`SetConsoleCtrlHandler(NULL, FALSE)`) whenever `Int` is
+/// watched, installs `SetConsoleCtrlHandler` on `0 -> 1` live Windows watchers, snapshots
+/// per-signal cursors, and publishes watched refcounts with `Release` ordering so `HandlerRoutine`
+/// reads them lock-free.
+priv fn win_signals_open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    // Keep the `@c_fn` symbol reachable for `@c_symbol("blood_win_console_ctrl_handler")`.
+    if false {
+        let _ = win_console_ctrl_handler(0u32)
+    }
+    let mask: u8 = std.sys.win_validate_signals(signals)?
+    let tbl: u64 = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    let total: u32 = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_WIN_TOTAL, std.sync.Ordering.Relaxed)
+    if std.sys.win_mask_watches_int(mask) {
+        // Clear any inherited `CTRL_C` ignore attribute (e.g., from a parent that called
+        // `SetConsoleCtrlHandler(NULL, TRUE)` or spawned with `CREATE_NEW_PROCESS_GROUP`).
+        // Without calling `SetConsoleCtrlHandler(NULL, FALSE)` first, installing our handler
+        // succeeds yet `CTRL_C_EVENT` remains silently swallowed by the console host.
+        provide { WinSigSys } {
+            let _ = WinSigSys.set_console_ctrl_handler(std.Option.None, 0i32);
+            ()
+        }
+    }
+    if total == 0u32 {
+        let ok: i32 = provide { WinCtrlSym, WinSigSys } {
+            WinSigSys.set_console_ctrl_handler(std.Option.Some { value: WinCtrlSym.handler() }, 1i32)
+        }
+        if ok == 0i32 {
+            let err: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            fail std.sys.io_of(std.sys.win32_error_to_errno(err), "SetConsoleCtrlHandler")
+        }
+    }
+    let cursor: u64 = std.sys.win_sig_cursor_alloc(tbl)
+    for i: u64 in 0u64..WATCHED_BITS {
+        if (mask & (1u64 << i).to_u8()) != 0u8 {
+            let c: u32 = std.rt.atomic_load_at<u32>(
+                tbl + SIG_TBL_COUNTS + (i * 4u64),
+                std.sync.Ordering.Relaxed,
+            )
+            std.rt.atomic_store_at<u32>(
+                tbl + SIG_TBL_COUNTS + (i * 4u64),
+                c + 1u32,
+                std.sync.Ordering.Release,
+            )
+        }
+    }
+    if win_mask_watches_close(mask) {
+        let _ = std.rt.atomic_fetch_add_at<u32>(
+            tbl + SIG_TBL_WIN_CLOSE_WATCHERS,
+            1u32,
+            std.sync.Ordering.Release,
+        )
+    }
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_WIN_TOTAL, total + 1u32, std.sync.Ordering.Release)
+    std.sys.SignalWatcher {
+        fd: std.Option.None,
+        mask,
+        mock_id: 0u64,
+        owner_tid: 0u64,
+        win_cursor: cursor,
+    }
+}
+
+/// Non-blocking receive on a Windows `SignalWatcher`.
+priv fn win_signals_try_recv(cursor: u64, mask: u8) -> std.Option<std.sys.Signal> {
+    if !(std.os.target() is .Windows) {
+        return .None
+    }
+    let tbl: u64 = sig_table_get()
+    std.sys.win_sig_try_recv_from(tbl, cursor, mask)
+}
+
+/// Waits on `win_epoch` via `WaitOnAddress` until a watched signal arrives or `timeout_ns` expires.
+priv fn win_signals_wait(cursor: u64, mask: u8, timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    let tbl: u64 = sig_table_get()
+    if std.sys.win_sig_try_recv_from(tbl, cursor, mask) is .Some(value) {
+        return .Some(value)
+    }
+    let finite: bool = match timeout_ns {
+        .None => false,
+        .Some(ns) => {
+            if ns == 0u64 {
+                return .None
+            }
+            true
+        },
+    }
+    let tok = std.rt.enter_blocking(.Syscall)
+    defer std.rt.exit_blocking(tok)
+    let wait_ms: u64 = std.sys.win_sig_timeout_ms(timeout_ns).to_u64()
+    let start_ms: u64 = if finite {
+        provide { WinSigSys } { WinSigSys.get_tick_count64() }
+    } else {
+        0u64
+    }
+    let epoch_addr: u64 = tbl + SIG_TBL_WIN_EPOCH
+    loop {
+        let expected: u32 = std.rt.atomic_load_at<u32>(epoch_addr, std.sync.Ordering.Acquire)
+        if std.sys.win_sig_try_recv_from(tbl, cursor, mask) is .Some(value) {
+            break std.Option.Some { value }
+        }
+        let full_ms: u32 = if !finite {
+            WIN_SIG_INFINITE_MS
+        } else {
+            let elapsed: u64 = provide { WinSigSys } { WinSigSys.get_tick_count64() } - start_ms
+            if elapsed >= wait_ms {
+                break std.Option.None
+            }
+            let left: u64 = wait_ms - elapsed
+            if left > WIN_SIG_MAX_FINITE_MS { WIN_SIG_MAX_FINITE_MS.to_u32() } else { left.to_u32() }
+        }
+        // Cut to a bounded slice while the pool has no confirmed-running rescue thread
+        // ([[std.rt.pool_host_wait_slice_ns]], re-read every step); a slice that ends with no new
+        // signal re-runs the scheduler handoff before waiting again.
+        let slice_ns: u64 = std.rt.pool_host_wait_slice_ns()
+        let slice_ms: u32 = if slice_ns == 0 { 0 } else { std.num.max<u64>(1, slice_ns / 1_000_000).to_u32() }
+        let sliced: bool = slice_ms != 0 && (full_ms == WIN_SIG_INFINITE_MS || full_ms > slice_ms)
+        let rem_ms: u32 = if sliced { slice_ms } else { full_ms }
+        provide { std.rt.WinRtSys } {
+            let _ = std.rt.WinRtSys.wait_on_address(std.rt.win_ptr(epoch_addr), mut expected, 4u64, rem_ms);
+            ()
+        }
+        if sliced && std.rt.atomic_load_at<u32>(epoch_addr, std.sync.Ordering.Acquire) == expected {
+            std.rt.pool_block_hint()
+        }
+    }
+}
+
+/// Closes a Windows `SignalWatcher`: decrements watched refcounts, acknowledges any pending
+/// `CTRL_CLOSE_EVENT` grace wait via `WakeByAddressAll`, uninstalls `SetConsoleCtrlHandler` on
+/// `1 -> 0` live watchers, and frees the watcher's cursor cell.
+priv fn win_signals_close(cursor: u64, mask: u8) {
+    if !(std.os.target() is .Windows) {
+        return ()
+    }
+    let tbl: u64 = sig_table_get()
+    sig_table_lock(tbl)
+    for i: u64 in 0u64..WATCHED_BITS {
+        if (mask & (1u64 << i).to_u8()) != 0u8 {
+            let c: u32 = std.rt.atomic_load_at<u32>(
+                tbl + SIG_TBL_COUNTS + (i * 4u64),
+                std.sync.Ordering.Relaxed,
+            )
+            if c > 0u32 {
+                std.rt.atomic_store_at<u32>(
+                    tbl + SIG_TBL_COUNTS + (i * 4u64),
+                    c - 1u32,
+                    std.sync.Ordering.Release,
+                )
+            }
+        }
+    }
+    if win_mask_watches_close(mask) {
+        let cw: u32 = std.rt.atomic_load_at<u32>(
+            tbl + SIG_TBL_WIN_CLOSE_WATCHERS,
+            std.sync.Ordering.Relaxed,
+        )
+        if cw > 0u32 {
+            std.rt.atomic_store_at<u32>(
+                tbl + SIG_TBL_WIN_CLOSE_WATCHERS,
+                cw - 1u32,
+                std.sync.Ordering.Release,
+            )
+        }
+        let _ = std.rt.atomic_fetch_add_at<u32>(
+            tbl + SIG_TBL_WIN_CLOSE_ACK,
+            1u32,
+            std.sync.Ordering.Release,
+        )
+        provide { WinSigSys } { WinSigSys.wake_by_address_all(std.rt.win_ptr(tbl + SIG_TBL_WIN_CLOSE_ACK)) }
+    }
+    let total: u32 = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_WIN_TOTAL, std.sync.Ordering.Relaxed)
+    if total > 0u32 {
+        let next: u32 = total - 1u32
+        std.rt.atomic_store_at<u32>(tbl + SIG_TBL_WIN_TOTAL, next, std.sync.Ordering.Release)
+        if next == 0u32 {
+            provide { WinCtrlSym, WinSigSys } {
+                let _ = WinSigSys.set_console_ctrl_handler(std.Option.Some { value: WinCtrlSym.handler() }, 0i32);
+                ()
+            }
+        }
+    }
+    sig_table_unlock(tbl)
+    if cursor != 0u64 {
+        std.rt.cell_free_aligned(cursor, WIN_SIG_CURSOR_ALIGN)
+    }
+}

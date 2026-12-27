@@ -1,0 +1,2648 @@
+namespace bsqlite;
+
+// The guard leaf tests acquire actual locks. Here MemFs supplies an already
+// isolated file description; the real bootstrap, resolver, reads and teardown
+// still execute, even before there is a lock implementation.
+priv fn test_bytes(data: [u8]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(data)
+    bytes
+}
+
+priv fn test_slot(name: str) -> FileRef needs { std.sys.Fs } fails { Error } {
+    let fd = try { std.sys.Fs.open(name, .ReadWrite)? } catch { e => fail Error.Io }
+    errdefer std.sys.close_quiet(move fd)
+    let st = verify_locked_path(name, fd, .AllowAliases)?
+    let .Some(id) = st.file_id() else { fail Error.Io }
+    FileRef { id, raw: adopt_fd(move fd), reader: -1 }
+}
+
+priv fn test_pager(name: str, frames: u64) -> Pager needs { std.sys.Fs } fails { Error } {
+    let p = opening_pager(name, .Exclusive, "/")?
+    errdefer Pager.close(move p)
+    p.files.main = .Some(test_slot(name)?)
+    p.lease.guard = .Private
+    finish_open(mut p)?
+    limit_frames(mut p, frames)?
+    p
+}
+
+priv fn numbered_pages(n: u64) -> Vec<u8> fails { Error } {
+    let h = virtual_head()
+    h.header.page_size = 512
+    h.header.page_count = n
+    let b = std.bytes.Bytes.zeroed(n * 512)
+    encode_head(h, mut b)?
+    b.set(100, PAGE_LEAF_TABLE)
+    b.set(105, 2)
+    for i in 1..n {
+        b.put_u32_le(i * 512, (i + 1).to_u32().swap_bytes())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pg(n: u32) -> PageId { PageId { raw: n } }
+
+priv fn stale_ticket(p: Pager, t: Ticket) -> bool {
+    try { require_current(p.pool, t)?; false } catch { e => e is .Corrupt }
+}
+
+test "pager coordinates reject invalid geometry, the lock gap, protocol sentinels and wrapping epochs" {
+    let g = geometry(4096, 0)?
+    let tiny = geometry(512, 32)?
+    assert tiny.usable == 480
+    assert try { let _ = geometry(512, 33)?; false } catch { e => e is .InvalidHeader }
+    assert try { let _ = geometry(513, 0)?; false } catch { e => e is .InvalidHeader }
+    assert try { let _ = geometry(131072, 0)?; false } catch { e => e is .InvalidHeader }
+    assert page_id(g, 1, 1)? == pg(1)
+    for bad in [0u64, 262145, 0xffff_ffff, 0x1_0000_0000] {
+        assert try { let _ = page_id(g, bad, std.u64.MAX)?; false } catch { e => e is .Corrupt }
+    }
+    assert try { let _ = page_id(g, 2, 1)?; false } catch { e => e is .Corrupt }
+    assert page_offset(g, pg(262144))? == 1_073_737_728
+    assert page_offset(g, pg(262146))? == 1_073_745_920
+    assert try { let _ = page_offset(g, pg(262145))?; false } catch { e => e is .Corrupt }
+    let huge = geometry(65536, 0)?
+    assert page_offset(huge, page_id(huge, MAX_DB_PAGES, MAX_DB_PAGES)?)? == 281_474_976_514_048
+    assert frame_offset(g, WalFrame { raw: 2 })? == 4152
+    for bad in [0u32, 0xffff_ffff] {
+        assert try { let _ = frame_offset(g, WalFrame { raw: bad })?; false } catch { e => e is .Corrupt }
+    }
+    let invalid = Geometry { size: 0, usable: 0 }
+    assert try { let _ = page_id(invalid, 1, 1)?; false } catch { e => e is .Corrupt }
+    assert try { let _ = frame_offset(invalid, WalFrame { raw: 1 })?; false } catch { e => e is .Corrupt }
+    let ord: ClaimSlotId = std.arena.Ordinal.of(511)
+    assert std.arena.Ordinal.index(ord) == 511
+    let e = Epoch { raw: std.u64.MAX - 1 }
+    assert tick(mut e)?.raw == std.u64.MAX
+    assert try { let _ = tick(mut e)?; false } catch { err => err is .ResourceLimit }
+    assert e.raw == std.u64.MAX
+}
+
+test "pool tag hash discriminates every version coordinate and page id" {
+    let a = Epoch { raw: 2 }
+    let h0 = tag_hash(Tag { page: pg(2), version: .Virtual(a) })
+    let h1 = tag_hash(Tag { page: pg(2), version: .Main(Epoch { raw: 3 }) })
+    let h2 = tag_hash(Tag { page: pg(2), version: .Hot(a, 536) })
+    let h3 = tag_hash(Tag { page: pg(2), version: .Wal(Epoch { raw: 66 }, WalFrame { raw: 3 }) })
+    let h4 = tag_hash(Tag { page: pg(2), version: .Private(VersionId { raw: 4294967337 }) })
+    let h5 = tag_hash(Tag { page: pg(3), version: .Main(Epoch { raw: 3 }) })
+    let h6 = tag_hash(Tag { page: pg(2), version: .Wal(Epoch { raw: 66 }, WalFrame { raw: 4 }) })
+    assert h0 != h1 && h0 != h2 && h0 != h3 && h0 != h4 && h1 != h2 && h1 != h3 && h1 != h4
+    assert h2 != h3 && h2 != h4 && h3 != h4 && h1 != h5 && h3 != h6
+}
+
+test "pager real retained schema and seek callers use full pages including the reserved trailer" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/db", test_bytes(FIXTURE_BASIC))?
+        let p = test_pager("/db", 4)?
+        defer Pager.close(move p)
+        assert p.pool.slabs.len() == 0 && p.pool.buckets.len() == 0
+        assert page_count(p) == 13 && reachable_pages(p) == 13 && usable(p) == 500
+        let buf = std.bytes.Bytes.new()
+        assert page_into(mut p, 1, mut buf)? == 500
+        assert buf.len() == 512 && buf.view_of().eq(FIXTURE_BASIC[0..512])
+        assert p.requests == 1 && p.bytes_read == 512
+        assert page_into(mut p, 1, mut buf)? == 500
+        assert p.requests == 2 && p.bytes_read == 512
+        for n in [0u32, 14] {
+            assert try { let _ = page_into(mut p, n, mut buf)?; false } catch { e => e is .Truncated }
+            assert buf.len() == 0
+        }
+        let schema = load_schema(mut p)?
+        assert schema.tables.len() == 3 && schema.indexes.len() == 1
+        let root = schema.tables[0].root
+        assert seek_cell(mut p, root, 1, mut buf)? is .Some
+        assert buf.len() == 512 && p.pool.frames.len() == 4
+    }
+}
+
+test "pager virtual schema and header-only edits do not materialize or rewrite the committed frame" {
+    provide { std.sys.MemFs } {
+        let p = opening_pager("/empty", .Exclusive, "")?
+        defer Pager.close(move p)
+        finish_open(mut p)?
+        assert p.snap.head.extent is .Virtual && page_count(p) == 1
+        let hit = fetch(mut p, pg(1), .Committed, .Seek)?
+        assert page_view(p, hit)?[100] == PAGE_LEAF_TABLE && p.bytes_read == 0
+        let live = p.snap.head
+        live.header.user_version = 9
+        live.header.page_count = 3
+        live.extent = .Stored(3)
+        p.edits.live = .Some(live)
+        p.phase = .Editing
+        assert header(p).user_version == 9 && page_count(p) == 3 && reachable_pages(p) == 3
+        let b = std.bytes.Bytes.new()
+        assert page_into(mut p, 1, mut b)? == 4096
+        assert parse_header(b.view_of())?.user_version == 9 && parse_header(b.view_of())?.page_count == 3
+        assert parse_header(page_view(p, hit)?)?.user_version == 0
+        assert !std.sys.Fs.exists("/empty")?
+    }
+}
+
+test "pager empty heads and zero frame frontier bypass even poisoned directory coordinates" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/plain", numbered_pages(12)?)?
+        let p = test_pager("/plain", 4)?
+        defer Pager.close(move p)
+        let bad = DirMode.Tiled(BlockId { raw: std.u64.MAX })
+        p.edits.heads.mode = bad
+        let log = empty_log()
+        log.map = .Indexed(Directory { kind: .Frames, mode: bad, count: 0 })
+        p.snap.base = .Wal(log)
+        assert resolve(mut p, pg(5), .Current)? is .Main
+        p.edits.heads.count = 1
+        assert resolve(mut p, pg(5), .Committed)? is .Main
+        p.edits.heads.count = 0
+        assert wal_pages(p) == 0 && reachable_pages(p) == 12
+        assert p.work.meta.bytes.len() == 0 && p.work.meta_file is .None
+        let h = fetch(mut p, pg(5), .Current, .Seek)?
+        assert be32(page_view(p, h)?, 0)? == 5
+    }
+}
+
+test "P03 backward-shift deletion crosses bucket zero and a recycled slot never revives a ticket" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/tags", numbered_pages(200)?)?
+        let p = test_pager("/tags", 4)?
+        defer Pager.close(move p)
+        let probe = fetch(mut p, pg(2), .Current, .Seek)?
+        let ver = probe.tag.version
+        evict(mut p, probe.slot)?
+        let ids: Vec<u32> = []
+        for n in 2u32..201 {
+            if (tag_hash(Tag { page: pg(n), version: ver }) & 15) == 15 { ids.push(n) }
+        }
+        assert ids.len() >= 4
+        let p0 = ids[0]
+        let p1 = ids[1]
+        let p2 = ids[2]
+        let p3 = ids[3]
+        let a = fetch(mut p, pg(p0), .Current, .Seek)?
+        let b = fetch(mut p, pg(p1), .Current, .Seek)?
+        let c = fetch(mut p, pg(p2), .Current, .Seek)?
+        assert p.pool.buckets.len() == 16
+        assert (tag_hash(a.tag) & 15) == 15 && (tag_hash(b.tag) & 15) == 15 && (tag_hash(c.tag) & 15) == 15
+        assert p.pool.buckets[15].frame == a.slot && p.pool.buckets[0].frame == b.slot
+        evict(mut p, b.slot)?
+        assert stale_ticket(p, b) && resident(p.pool, c.tag) is .Some
+        let d = fetch(mut p, pg(p3), .Current, .Seek)?
+        assert d.slot == b.slot && stale_ticket(p, b)
+        evict(mut p, a.slot)?
+        let again = fetch(mut p, pg(p0), .Current, .Seek)?
+        assert again.slot == a.slot && again.tag == a.tag && stale_ticket(p, a)
+        assert be32(page_view(p, c)?, 0)? == p2
+        let bytes = p.bytes_read
+        let hit = fetch(mut p, pg(p2), .Current, .Seek)?
+        assert hit.slot == c.slot && p.bytes_read == bytes && resident(p.pool, b.tag) is .None
+        let bad = hit
+        bad.content = a.content
+        assert stale_ticket(p, bad)
+        bad = hit
+        bad.incarnation = a.incarnation
+        assert stale_ticket(p, bad)
+        bad = hit
+        bad.tag = a.tag
+        assert stale_ticket(p, bad)
+        bad = hit
+        bad.slot = FrameId { raw: 4 }
+        assert stale_ticket(p, bad)
+    }
+}
+
+test "pool CLOCK favors a protected branch and a twice-touched point over a single scan" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/clock", numbered_pages(32)?)?
+        let p = test_pager("/clock", 4)?
+        defer Pager.close(move p)
+        let a = fetch(mut p, pg(2), .Current, .Branch)?
+        let b = fetch(mut p, pg(6), .Current, .Seek)?
+        let _ = fetch(mut p, pg(6), .Current, .Seek)?
+        let stream = fetch(mut p, pg(10), .Current, .Scan)?
+        let _ = fetch(mut p, pg(14), .Current, .Seek)?
+        let _ = fetch(mut p, pg(18), .Current, .Seek)?
+        assert stale_ticket(p, stream) && !stale_ticket(p, a) && !stale_ticket(p, b)
+        assert p.pool.frames.len() == 4 && p.pool.slabs.len() == 4 && p.pool.slabs[0].len() == 512
+        assert p.pool.recent.len() == 8
+    }
+}
+
+test "P03 clean forks keep the old frame below capacity and retag only at full occupancy" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/fork", numbered_pages(20)?)?
+        let p = test_pager("/fork", 4)?
+        defer Pager.close(move p)
+        let old = fetch(mut p, pg(2), .Current, .Seek)?
+        let v = VersionId { raw: 1 }
+        assert try { let _ = fork_frame(mut p, old, v)?; false } catch { e => e is .Corrupt }
+        p.phase = .Editing
+        p.edits.live = .Some(p.snap.head)
+        p.proof = .Closed(p.lease.id, p.snap.id)
+        let copy = fork_frame(mut p, old, v)?
+        assert copy.slot != old.slot && page_view(p, copy)?.eq(page_view(p, old)?)
+        let ops: Vec<Op> = [.Copy(0, 0, 4), .Shift(1, 0, 4), .Fill(5, 2, 42)]
+        patch_page(mut p, WriteTicket { frame: copy, version: v }, .Program(ops.view_of(), b"abcd"))?
+        assert stale_ticket(p, copy) && be32(page_view(p, old)?, 0)? == 2
+        let .Some(updated) = resident(p.pool, copy.tag) else { fail Error.Corrupt }
+        assert page_view(p, updated)?[0..7].eq(b"aabcd**")
+        assert updated.incarnation == copy.incarnation && updated.content != copy.content
+        invalidate(mut p.pool, copy.tag)
+        let bytes = p.bytes_read
+        let base = fetch(mut p, pg(2), .Committed, .Seek)?
+        assert p.bytes_read == bytes && base.slot == old.slot
+        for n in [6u32, 10, 14] { let _ = fetch(mut p, pg(n), .Committed, .Seek)? }
+        let stolen = fork_frame(mut p, base, v)?
+        assert stolen.slot == base.slot && stale_ticket(p, base) && stale_ticket(p, updated)
+        assert be32(page_view(p, stolen)?, 0)? == 2
+        assert p.pool.slabs.len() == 4 && p.io.fork.len() == 512
+    }
+}
+
+test "pool validates every patch before the first store including header and reserved bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/patch", test_bytes(FIXTURE_BASIC))?
+        let p = test_pager("/patch", 4)?
+        defer Pager.close(move p)
+        let src = fetch(mut p, pg(1), .Current, .Seek)?
+        p.phase = .Editing
+        p.edits.live = .Some(p.snap.head)
+        p.proof = .Closed(p.lease.id, p.snap.id)
+        let v = VersionId { raw: 1 }
+        let t = fork_frame(mut p, src, v)?
+        let bad: Vec<Op> = [.Fill(100, 5, 0), .Fill(499, 2, 99)]
+        assert try {
+            patch_page(mut p, WriteTicket { frame: t, version: v }, .Program(bad.view_of(), b""))?
+            false
+        } catch { e => e is .Corrupt }
+        assert p.phase is .Poisoned
+        assert frame_view(p.pool, t)?.eq(FIXTURE_BASIC[0..512])
+        assert try { check_op(.Shift(100, 99, 4), 0, 100, 500)?; false } catch { e => e is .Corrupt }
+    }
+}
+
+test "pager adjacent misses grow 1 4 16 64 and clip at 256 KiB and at EOF" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/seq", numbered_pages(1120)?)?
+        let p = test_pager("/seq", 1024)?
+        defer Pager.close(move p)
+        for i in 1..1121 {
+            let t = fetch(mut p, pg(i.to_u32()), .Current, .Scan)?
+            if i > 1 { assert be32(page_view(p, t)?, 0)? == i.to_u32() }
+            if i == 1 { assert p.bytes_read == 512 }
+            if i == 2 { assert p.bytes_read == 5 * 512 }
+            if i == 6 { assert p.bytes_read == 21 * 512 }
+            if i == 22 { assert p.bytes_read == 85 * 512 }
+            // 64 KiB of frames first, then 256 KiB windows.
+            if i == 86 { assert p.bytes_read == 341 * 512 && p.pool.frames.len() == 640 }
+            if i == 342 {
+                assert p.bytes_read == 853 * 512 && p.io.read.len() == WINDOW_BYTES
+                assert p.pool.frames.len() == 1024 && p.pool.buckets.len() == 4096
+            }
+        }
+        assert p.requests == 1120 && p.bytes_read == 1120 * 512
+        assert p.pool.frames.len() == 1024 && p.pool.slabs.len() == 1024
+    }
+}
+
+test "pager reverse and interleaved forward chains keep the requested end and obey the 32 KiB cap" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/chain", numbered_pages(220)?)?
+        let p = test_pager("/chain", 128)?
+        defer Pager.close(move p)
+        for i in 0..24 {
+            let id = pg((220 - 2 * i).to_u32())
+            let t = fetch(mut p, id, .Current, .Chain(-2, 100000))?
+            assert be32(page_view(p, t)?, 0)? == id.raw
+            assert p.io.read.len() <= 32768
+            if i == 1 { assert p.bytes_read == 5 * 512 }
+            if i == 3 { assert p.bytes_read == 21 * 512 }
+        }
+        assert p.bytes_read == 85 * 512
+        for i in 0..16 {
+            let id = pg((2 + 2 * i).to_u32())
+            let t = fetch(mut p, id, .Current, .Chain(2, 100000))?
+            assert be32(page_view(p, t)?, 0)? == id.raw
+            assert p.io.read.len() <= 32768
+        }
+        assert p.bytes_read == 170 * 512
+        let _ = fetch(mut p, pg(120), .Current, .Seek)?
+        let _ = fetch(mut p, pg(119), .Current, .Chain(-1, 16))?
+        assert p.bytes_read == 172 * 512 && p.io.proof_run is .None
+    }
+}
+
+test "pager proof lends one 256 KiB run with no leaf frames and invalidates on any other read" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/proof", numbered_pages(520)?)?
+        let p = test_pager("/proof", 4)?
+        defer Pager.close(move p)
+        p.proof = .Checking
+        let first = proof_page(mut p, pg(1))?
+        assert first is .Window && proof_view(p, first)?[100] == PAGE_LEAF_TABLE
+        let last = proof_page(mut p, pg(512))?
+        assert last is .Window && be32(proof_view(p, last)?, 0)? == 512
+        assert p.bytes_read == WINDOW_BYTES && p.io.read.len() == WINDOW_BYTES && p.requests == 2
+        assert p.pool.slabs.len() == 0 && p.pool.frames.len() == 0 && p.pool.recent.len() == 0
+        let tail = proof_page(mut p, pg(513))?
+        assert be32(proof_view(p, tail)?, 0)? == 513
+        assert p.bytes_read == 520 * 512 && p.pool.slabs.len() == 0
+        assert try { let _ = proof_view(p, last)?; false } catch { e => e is .Corrupt }
+        let _ = fetch(mut p, pg(2), .Committed, .Branch)?
+        assert p.io.proof_run is .None
+        assert try { let _ = proof_view(p, tail)?; false } catch { e => e is .Corrupt }
+        let pooled = proof_page(mut p, pg(2))?
+        assert pooled is .Pooled && be32(proof_view(p, pooled)?, 0)? == 2
+        assert p.pool.frames.len() == 4 && p.pool.slabs.len() == 4
+        p.proof = .Needed
+        assert try { let _ = proof_view(p, pooled)?; false } catch { e => e is .Corrupt }
+    }
+}
+
+test "a watched proof validates its lease before refilling or certifying a borrowed run" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/stream", numbered_pages(513)?)?
+        let p = test_pager("/stream", 4)?
+        defer Pager.close(move p)
+        p.lease.guard = .Watch
+        p.proof = .Checking
+        let _ = proof_page(mut p, pg(1))?
+        std.sys.Fs.write("/stream-shm", [])?
+        let last = proof_page(mut p, pg(512))?
+        assert be32(proof_view(p, last)?, 0)? == 512
+        assert try { let _ = proof_page(mut p, pg(513))?; false } catch { e => e is .Busy }
+        assert p.io.proof_run is .None && p.bytes_read == WINDOW_BYTES
+
+        std.sys.Fs.write("/final", numbered_pages(1)?)?
+        let q = test_pager("/final", 4)?
+        defer Pager.close(move q)
+        q.lease.guard = .Watch
+        q.proof = .Checking
+        let a = Admission { claims: Claims { count: 0 } }
+        prove_edge(mut q, mut a, pg(1), .Root(TreeId { raw: 0 }))?
+        let _ = proof_page(mut q, pg(1))?
+        std.sys.Fs.write("/final-shm", [])?
+        assert try { close_admission(mut q, mut a)?; false } catch { e => e is .Busy }
+        assert !(q.proof is .Closed)
+    }
+}
+
+test "pager lease checks run at refills and statement edges, never on a resident hit" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/watched", numbered_pages(4)?)?
+        let p = test_pager("/watched", 4)?
+        defer Pager.close(move p)
+        p.lease.guard = .Watch
+        let _ = fetch(mut p, pg(2), .Current, .Seek)?
+        let read = p.bytes_read
+        // A new -shm: a resident hit does no I/O and stays valid, while the
+        // next physical refill and the statement boundary both refuse.
+        std.sys.Fs.write("/watched-shm", [])?
+        let _ = fetch(mut p, pg(2), .Current, .Seek)?
+        assert p.bytes_read == read
+        assert try { watch_lease(p)?; false } catch { e => e is .Busy }
+        assert try { let _ = fetch(mut p, pg(3), .Current, .Seek)?; false } catch { e => e is .Busy }
+        std.sys.Fs.remove("/watched-shm")?
+        watch_lease(p)?
+        // A replaced name: the same split between resident hits and edges.
+        std.sys.Fs.rename("/watched", "/before")?
+        std.sys.Fs.write("/watched", numbered_pages(4)?)?
+        let _ = fetch(mut p, pg(2), .Current, .Seek)?
+        assert try { watch_lease(p)?; false } catch { e => e is .Busy }
+        assert try { check_lease(p)?; false } catch { e => e is .Busy }
+        assert try { let _ = fetch(mut p, pg(4), .Current, .Seek)?; false } catch { e => e is .Busy }
+        // A held guard keeps its descriptor locks, so the statement edge
+        // relies on them; refills still validate the names.
+        p.lease.guard = .Private
+        watch_lease(p)?
+        assert try { let _ = fetch(mut p, pg(4), .Current, .Seek)?; false } catch { e => e is .Busy }
+    }
+}
+
+test "pager failed read never installs partial data and a trusted high count cannot trigger allocation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/short", numbered_pages(8)?)?
+        let p = test_pager("/short", 4)?
+        defer Pager.close(move p)
+        let h = fetch(mut p, pg(2), .Current, .Scan)?
+        let fd = std.sys.Fs.open("/short", .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, 2 * 512 + 19)?
+        assert try { let _ = fetch(mut p, pg(3), .Current, .Scan)?; false } catch { e => e is .Truncated }
+        assert resident(p.pool, Tag { page: pg(3), version: h.tag.version }) is .None
+        assert be32(page_view(p, h)?, 0)? == 2
+        let buf = std.bytes.Bytes.new()
+        assert try { read_exact(fd, std.sys.MAX_FILE_LEN, 2, mut buf)?; false } catch { e => e is .ResourceLimit }
+        assert try { write_exact(fd, std.sys.MAX_FILE_LEN, b"ab")?; false } catch { e => e is .ResourceLimit }
+        write_exact(fd, 28, b"\xff\xff\xff\xfe")?
+        std.sys.Fs.truncate(fd, 1024)?
+        assert try {
+            let q = test_pager("/short", 4)?
+            Pager.close(move q)
+            false
+        } catch { e => e is .Truncated }
+    }
+}
+
+test "pager a real sparse extent past 1 GiB stops a sequential refill at the lock page" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("w1-sparse")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/sparse"
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.close_quiet(move fd)
+        let h = virtual_head()
+        h.header.page_count = 262177
+        let b = std.bytes.Bytes.new()
+        make_virtual_page(h, mut b)?
+        write_exact(fd, 0, b.view_of())?
+        // Only two small extents on disk; no input-sized allocation in the judge.
+        write_exact(fd, 262177 * 4096 - 4, b"tail")?
+        let p = test_pager(path, 4)?
+        defer Pager.close(move p)
+        assert page_count(p) == 262177 && p.pool.frames.len() == 0
+        let _ = fetch(mut p, pg(262143), .Current, .Scan)?
+        let _ = fetch(mut p, pg(262144), .Current, .Scan)?
+        assert p.bytes_read == 8192 && p.io.read.len() == 4096
+        assert try { let _ = fetch(mut p, pg(262145), .Current, .Scan)?; false } catch { e => e is .Corrupt }
+        assert p.bytes_read == 8192
+        let last = fetch(mut p, pg(262177), .Committed, .Seek)?
+        assert page_view(p, last)?[4092..4096].eq(b"tail")
+        assert p.pool.frames.len() == 4 && p.pool.slabs.len() == 4 && p.bytes_read == 12288
+        p.proof = .Checking
+        let proof = proof_page(mut p, pg(262142))?
+        assert proof is .Window && p.io.read.len() == 3 * 4096
+        let (claims, blocks) = proof_totals(p)
+        assert claims == 262176 && blocks == 9
+    }
+}
+
+test "pager proof skips distant free ranges and grows a reverse window only after adjacency" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/jumps", numbered_pages(1200)?)?
+        let p = test_pager("/jumps", 4)?
+        defer Pager.close(move p)
+        p.proof = .Checking
+        let _ = proof_page(mut p, pg(1))?
+        let isolated = proof_page(mut p, pg(900))?
+        assert be32(proof_view(p, isolated)?, 0)? == 900
+        assert p.bytes_read == WINDOW_BYTES + 512
+        let back = proof_page(mut p, pg(899))?
+        assert be32(proof_view(p, back)?, 0)? == 899
+        let end = proof_page(mut p, pg(896))?
+        assert be32(proof_view(p, end)?, 0)? == 896
+        assert p.bytes_read == WINDOW_BYTES + 5 * 512 && p.pool.frames.len() == 0
+        assert try { let _ = proof_view(p, isolated)?; false } catch { e => e is .Corrupt }
+    }
+}
+
+test "cursor copies fill spare pool slots without exceeding ceiling or retaining stale bytes after a seek" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/cursor", numbered_pages(1120)?)?
+        let p = test_pager("/cursor", 1024)?
+        defer Pager.close(move p)
+        let b = std.bytes.Bytes.new()
+        for i in 1..1121 {
+            let _ = page_into(mut p, i.to_u32(), mut b)?
+            if i > 1 { assert be32(b.view_of(), 0)? == i.to_u32() }
+        }
+        assert p.requests == 1120 && p.bytes_read == 1120 * 512
+        assert p.pool.slabs.len() == 1024 && p.pool.free == 0 && p.io.read.len() <= WINDOW_BYTES
+        // First 1024 pages filled spare slots with Stream heat; tail 1025..1120 stayed on the window.
+        let _ = fetch(mut p, pg(5), .Current, .Seek)?
+        assert p.bytes_read == 1120 * 512
+        // A miss-driven seek retires proof_run; page_into must still read 1119 cleanly.
+        let _ = fetch(mut p, pg(1100), .Current, .Seek)?
+        let _ = page_into(mut p, 1119, mut b)?
+        assert be32(b.view_of(), 0)? == 1119
+    }
+}
+
+test "scan_page spares a full warm pool on one-shot scans and admits repeating small ranges" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/scan-resist", numbered_pages(80)?)?
+        let p = test_pager("/scan-resist", 4)?
+        defer Pager.close(move p)
+        let b1 = fetch(mut p, pg(2), .Current, .Branch)?
+        let b2 = fetch(mut p, pg(3), .Current, .Branch)?
+        let r1 = fetch(mut p, pg(4), .Current, .Seek)?
+        let _ = fetch(mut p, pg(4), .Current, .Seek)?
+        let r2 = fetch(mut p, pg(5), .Current, .Seek)?
+        let _ = fetch(mut p, pg(5), .Current, .Seek)?
+        // One-shot sequential scan past the full pool must not evict any warm frame.
+        let buf = std.bytes.Bytes.new()
+        for i in 10..75 {
+            let _ = page_into(mut p, i.to_u32(), mut buf)?
+            assert be32(buf.view_of(), 0)? == i.to_u32()
+        }
+        assert !stale_ticket(p, b1) && !stale_ticket(p, b2) && !stale_ticket(p, r1) && !stale_ticket(p, r2)
+        // A second-touch range inside a pool filled with Stream frames is admitted and reused.
+        let q = test_pager("/scan-resist", 8)?
+        defer Pager.close(move q)
+        for i in 1..9 { let _ = page_into(mut q, i.to_u32(), mut buf)? }
+        assert q.pool.frames.len() == 8 && q.pool.free == 0
+        let _ = page_into(mut q, 40, mut buf)?
+        let _ = page_into(mut q, 41, mut buf)?
+        let _ = page_into(mut q, 40, mut buf)?
+        let _ = page_into(mut q, 41, mut buf)?
+        let reads = q.bytes_read
+        for _ in 0..8 {
+            let _ = page_into(mut q, 40, mut buf)?
+            assert be32(buf.view_of(), 0)? == 40
+            let _ = page_into(mut q, 41, mut buf)?
+            assert be32(buf.view_of(), 0)? == 41
+        }
+        assert q.bytes_read == reads
+    }
+}
+
+test "scan_page caches cold-pool WAL BETWEEN scans, preserves snapshot isolation, and respects cache_size=0" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(
+            "PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, pad TEXT);"
+        )?
+        {
+            let w = Database.open_writer("/db", "")?
+            defer Database.close(move w)
+            let sql = "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; BEGIN;"
+            for i in 1..2001i64 {
+                sql.push(" INSERT INTO t VALUES($i, ${i * 5}, 'pppppppppppppppppppppppppppppppp');")
+            }
+            sql.push(" COMMIT;")
+            let _ = w.exec(sql)?
+            let _ = w.exec("UPDATE t SET v = v + 11 WHERE id = 42;")?
+        }
+        let r = Database.open("/db")?
+        defer Database.close(move r)
+        let _ = r.exec("BEGIN;")?
+        // Cold-pool WAL BETWEEN aggregate and row scans populate the pool on first touch.
+        let want_sum = (100 + 299) * 200 / 2 * 5
+        assert connection_int(mut r, "SELECT SUM(v) FROM t WHERE id BETWEEN 100 AND 299")? == want_sum
+        let want_wal_sum = (1 + 100) * 100 / 2 * 5 + 11
+        assert connection_int(mut r, "SELECT SUM(v) FROM t WHERE id BETWEEN 1 AND 100")? == want_wal_sum
+        let _ = r.query("SELECT id, v FROM t WHERE id BETWEEN 500 AND 700")?
+        let used = r.session.pager.pool.frames.len() - r.session.pager.pool.free
+        assert used > 0
+        let reads_warm = r.session.pager.bytes_read
+        for _ in 0..10 {
+            assert connection_int(mut r, "SELECT SUM(v) FROM t WHERE id BETWEEN 100 AND 299")? == want_sum
+            assert connection_int(mut r, "SELECT SUM(v) FROM t WHERE id BETWEEN 1 AND 100")? == want_wal_sum
+            let rows = r.query("SELECT id, v FROM t WHERE id BETWEEN 500 AND 700")?
+            assert rows.rows.len() == 201
+        }
+        assert r.session.pager.bytes_read == reads_warm
+        // Peer WAL commit must not leak into the reader's frozen snapshot, then becomes visible after COMMIT.
+        {
+            let w2 = Database.open_writer("/db", "")?
+            defer Database.close(move w2)
+            let _ = w2.exec("PRAGMA wal_autocheckpoint=0; UPDATE t SET v = v + 100 WHERE id = 150;")?
+        }
+        assert connection_int(mut r, "SELECT SUM(v) FROM t WHERE id BETWEEN 100 AND 299")? == want_sum
+        assert r.session.pager.bytes_read == reads_warm
+        let _ = r.exec("COMMIT;")?
+        assert connection_int(mut r, "SELECT SUM(v) FROM t WHERE id BETWEEN 100 AND 299")? == want_sum + 100
+        // cache_size=0 clamps to MIN_CACHE_FRAMES (10); scanning stays bounded and never spills private frames.
+        let _ = r.exec("PRAGMA cache_size = 0;")?
+        assert r.session.pager.pool.ceiling == 10
+        assert connection_int(mut r, "SELECT SUM(v) FROM t")? == (1 + 2000) * 2000 / 2 * 5 + 111
+        assert r.session.pager.pool.frames.len() <= 10
+        // During an editing transaction with a tiny pool, scanning unedited pages never forces dirty-page spills.
+        let w3 = Database.open_writer("/db", "")?
+        defer Database.close(move w3)
+        let _ = w3.exec("PRAGMA cache_size = 10; BEGIN; UPDATE t SET v = v + 1 WHERE id IN (1, 200, 400, 600, 800);")?
+        let spills_before = private_io(w3.session.pager).body_writes
+        for _ in 0..3 {
+            let _ = w3.query("SELECT id, v FROM t WHERE id BETWEEN 1000 AND 2000")?
+        }
+        assert private_io(w3.session.pager).body_writes == spills_before
+        assert w3.session.pager.pool.frames.len() <= 10
+        assert connection_int(mut w3, "SELECT SUM(v) FROM t WHERE id = 200")? == 200 * 5 + 1
+        let _ = w3.exec("ROLLBACK;")?
+    }
+}
+
+test "a single-page miss reads into its own frame, a point seek never speculates and a short read leaves the frame vacant" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/one", numbered_pages(64)?)?
+        let p = test_pager("/one", 8)?
+        defer Pager.close(move p)
+        for n in [5u32, 6, 7, 9] {
+            let t = fetch(mut p, pg(n), .Current, .Seek)?
+            assert be32(page_view(p, t)?, 0)? == n
+        }
+        assert p.bytes_read == 4 * 512 && p.io.read.len() == 0
+        assert p.pool.frames.len() == 8 && p.pool.slabs.len() == 8 && p.pool.recent.len() == 8
+        let fd = std.sys.Fs.open("/one", .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, 20 * 512 + 7)?
+        for n in [21u32, 30] {
+            assert try { let _ = fetch(mut p, pg(n), .Current, .Seek)?; false } catch { e => e is .Truncated }
+            assert resident(p.pool, Tag { page: pg(n), version: .Main(p.snap.main_epoch) }) is .None
+        }
+        let held = 0u64
+        for i in 0..p.pool.frames.len() {
+            assert p.pool.slabs[i].len() == 512
+            if p.pool.frames[i] is .Some { held += 1 }
+        }
+        assert held == 4 && p.bytes_read == 4 * 512
+        let again = fetch(mut p, pg(6), .Current, .Seek)?
+        assert be32(page_view(p, again)?, 0)? == 6 && p.bytes_read == 4 * 512
+    }
+}
+
+test "resize_pool evicts frames past a lower ceiling, keeps survivors current and grows again" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/size", numbered_pages(64)?)?
+        let p = test_pager("/size", 16)?
+        defer Pager.close(move p)
+        let held: Vec<Ticket> = []
+        for n in 2..18u32 { held.push(fetch(mut p, pg(n), .Current, .Seek)?) }
+        assert p.pool.frames.len() == 16
+        resize_pool(mut p, 6)?
+        assert p.pool.ceiling == 6 && p.pool.frames.len() == 6 && p.pool.slabs.len() == 6
+        assert p.pool.recent.len() == 8 && p.pool.hand < 6
+        for t in held {
+            if t.slot.raw < 6 { assert be32(page_view(p, t)?, 0)? == t.tag.page.raw }
+            else { assert stale_ticket(p, t) && resident(p.pool, t.tag) is .None }
+        }
+        for n in 30..50u32 {
+            let t = fetch(mut p, pg(n), .Current, .Seek)?
+            assert be32(page_view(p, t)?, 0)? == n && p.pool.frames.len() == 6
+        }
+        resize_pool(mut p, 40)?
+        for n in 2..42u32 { let _ = fetch(mut p, pg(n), .Current, .Seek)? }
+        assert p.pool.frames.len() == 40 && p.pool.recent.len() == 32
+        assert try { resize_pool(mut p, 3)?; false } catch { e => e is .ResourceLimit }
+        p.phase = .Poisoned
+        assert try { resize_pool(mut p, 8)?; false } catch { e => e is .Io }
+    }
+}
+
+test "the proof bitmap tracks many pages without collisions and keeps overflow bounded" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/grow", numbered_pages(400)?)?
+        let p = test_pager("/grow", 16)?
+        defer Pager.close(move p)
+        let layout = SeekLayout { header: PageLayout { kind: PAGE_LEAF_TABLE, first: 8, count: 0, content: 512 }, low: 0, high: 0 }
+        let e = p.snap.main_epoch
+        // Fresh pool allocates neither bitmaps nor cache for page 0 or >= PROVEN_MAX_PAGES.
+        let fresh = pool_new(geometry(4096, 0)?, 16 * 4096)?
+        for bad_pg in [0u32, PROVEN_MAX_PAGES.to_u32(), 100_000_000u32, std.u32.MAX] {
+            let tm = Tag { page: pg(bad_pg), version: .Main(e) }
+            let tw = Tag { page: pg(bad_pg), version: .Wal(e, WalFrame { raw: 4 }) }
+            remember_layout(mut fresh, tm, layout)
+            remember_layout(mut fresh, tw, layout)
+            assert fresh.proven_main.block_gen.len() == 0
+            assert fresh.proven_wal.block_gen.len() == 0
+            assert fresh.proven.len() == 0
+            assert proven_layout(fresh, tm) is .None && !proven_page(fresh, tm)
+            assert proven_layout(fresh, tw) is .None && !proven_page(fresh, tw)
+        }
+        // Page 0 is never proven or cached (for both Main and WAL).
+        let zero = Tag { page: pg(0), version: .Main(e) }
+        let zero_wal = Tag { page: pg(0), version: .Wal(e, WalFrame { raw: 4 }) }
+        remember_layout(mut p.pool, zero, layout)
+        remember_layout(mut p.pool, zero_wal, layout)
+        assert !proven_page(p.pool, zero) && !proven_bits_has(p.pool.proven_main, e.raw, 0)
+        assert proven_layout(p.pool, zero) is .None
+        assert !proven_page(p.pool, zero_wal) && !proven_bits_has(p.pool.proven_wal, e.raw, 4)
+        assert proven_layout(p.pool, zero_wal) is .None
+        assert p.pool.proven.len() == 0
+        // 20,000 pages far exceed 4 * frames (64) and PROVEN_OVERFLOW_SLOTS (256), yet all stay proven.
+        for n in 1..20_001u32 {
+            remember_layout(mut p.pool, Tag { page: pg(n), version: .Main(e) }, layout)
+        }
+        assert p.pool.proven.len() == PROVEN_OVERFLOW_SLOTS
+        assert p.pool.proven_main.block_gen.len() == 64
+        for n in 1..20_001u32 {
+            assert proven_page(p.pool, Tag { page: pg(n), version: .Main(e) })
+        }
+        assert !proven_page(p.pool, Tag { page: pg(20_001), version: .Main(e) })
+        // Private tags never enter either the bitmap or the write-through cache.
+        let priv_tag = Tag { page: pg(9), version: .Private(VersionId { raw: 3 }) }
+        remember_layout(mut p.pool, priv_tag, layout)
+        assert !proven_page(p.pool, priv_tag) && proven_layout(p.pool, priv_tag) is .None
+        // Huge page numbers at or past PROVEN_MAX_PAGES do not grow the bitmap or enter the cache.
+        let valid_255 = Tag { page: pg(255), version: .Main(e) }
+        remember_layout(mut p.pool, valid_255, layout)
+        let huge_a = Tag { page: pg(PROVEN_MAX_PAGES.to_u32()), version: .Main(e) }
+        let huge_b = Tag { page: pg(100_000_000), version: .Main(e) }
+        let huge_c = Tag { page: pg(std.u32.MAX), version: .Main(e) }
+        remember_layout(mut p.pool, huge_a, layout)
+        remember_layout(mut p.pool, huge_b, layout)
+        remember_layout(mut p.pool, huge_c, layout)
+        assert p.pool.proven_main.block_gen.len() == 64
+        assert !proven_page(p.pool, huge_a) && !proven_page(p.pool, huge_b) && !proven_page(p.pool, huge_c)
+        assert proven_layout(p.pool, huge_a) is .None && proven_layout(p.pool, huge_b) is .None && proven_layout(p.pool, huge_c) is .None
+        assert proven_layout(p.pool, valid_255) == .Some(layout)
+        // Highest valid bitmap page PROVEN_MAX_PAGES - 1 still works cleanly.
+        let edge = Tag { page: pg((PROVEN_MAX_PAGES - 1).to_u32()), version: .Main(e) }
+        remember_layout(mut p.pool, edge, layout)
+        assert proven_page(p.pool, edge) && proven_layout(p.pool, edge) == .Some(layout)
+    }
+}
+
+test "the proof bitmap forgets single pages, clears in O(1), and survives u32 gen wrap" {
+    let pool = pool_new(geometry(4096, 0)?, 16 * 4096)?
+    let layout = SeekLayout { header: PageLayout { kind: PAGE_LEAF_TABLE, first: 8, count: 0, content: 4096 }, low: 0, high: 0 }
+    let e1 = Epoch { raw: 7 }
+    let e2 = Epoch { raw: 8 }
+    let e0 = Epoch { raw: 0 }
+    for n in [10u32, 63, 64, 65, 511, 512, 513] {
+        remember_layout(mut pool, Tag { page: pg(n), version: .Main(e1) }, layout)
+    }
+    // Forgetting one page clears only that bit and leaves word and block neighbors intact.
+    forget_proven(mut pool, Tag { page: pg(64), version: .Main(e1) })
+    assert !proven_page(pool, Tag { page: pg(64), version: .Main(e1) })
+    for n in [10u32, 63, 65, 511, 512, 513] {
+        assert proven_page(pool, Tag { page: pg(n), version: .Main(e1) })
+    }
+    // clear_proven drops all pages without resurrecting sibling bits on re-insert (same owner).
+    let prev_blocks = pool.proven_main.block_gen.len()
+    clear_proven(mut pool)
+    assert pool.proven_main.block_gen.len() == prev_blocks
+    for n in [10u32, 63, 65, 511, 512, 513] {
+        assert !proven_page(pool, Tag { page: pg(n), version: .Main(e1) })
+    }
+    remember_layout(mut pool, Tag { page: pg(65), version: .Main(e1) }, layout)
+    assert proven_page(pool, Tag { page: pg(65), version: .Main(e1) })
+    assert !proven_page(pool, Tag { page: pg(63), version: .Main(e1) })
+    assert !proven_page(pool, Tag { page: pg(10), version: .Main(e1) })
+    // Switching owner clears prior owner's block without resurrecting siblings; owner 0 works too.
+    remember_layout(mut pool, Tag { page: pg(65), version: .Main(e2) }, layout)
+    assert proven_page(pool, Tag { page: pg(65), version: .Main(e2) })
+    assert !proven_page(pool, Tag { page: pg(65), version: .Main(e1) })
+    remember_layout(mut pool, Tag { page: pg(3), version: .Main(e0) }, layout)
+    assert proven_page(pool, Tag { page: pg(3), version: .Main(e0) })
+    // Force gen wrap from u32.MAX -> 1: stale block_gen == 1 and u32.MAX bits must not resurrect.
+    pool.proven_main.block_gen[0] = 1
+    pool.proven_main.bits[0] = std.u64.MAX
+    pool.proven_main.block_gen[1] = std.u32.MAX
+    pool.proven_main.bits[8] = std.u64.MAX
+    pool.proven_main.gen = std.u32.MAX
+    pool.proven_main.owner = 99
+    pool.proven_main.active = true
+    remember_layout(mut pool, Tag { page: pg(5), version: .Main(Epoch { raw: 100 }) }, layout)
+    assert pool.proven_main.gen == 1
+    assert proven_page(pool, Tag { page: pg(5), version: .Main(Epoch { raw: 100 }) })
+    assert !proven_page(pool, Tag { page: pg(4), version: .Main(Epoch { raw: 100 }) })
+    assert !proven_page(pool, Tag { page: pg(6), version: .Main(Epoch { raw: 100 }) })
+    assert !proven_page(pool, Tag { page: pg(512), version: .Main(Epoch { raw: 100 }) })
+    // WAL frames are tracked per generation, excluding page 1.
+    let w1 = Tag { page: pg(2), version: .Wal(e1, WalFrame { raw: 4 }) }
+    let w1_p1 = Tag { page: pg(1), version: .Wal(e1, WalFrame { raw: 5 }) }
+    let w2 = Tag { page: pg(2), version: .Wal(e2, WalFrame { raw: 4 }) }
+    remember_layout(mut pool, w1, layout)
+    remember_layout(mut pool, w1_p1, layout)
+    assert proven_page(pool, w1) && !proven_page(pool, w1_p1) && proven_layout(pool, w1_p1) == .Some(layout)
+    // WAL tags with page 0 or >= PROVEN_MAX_PAGES cannot be remembered, hit, or forget a valid frame.
+    let w1_p0 = Tag { page: pg(0), version: .Wal(e1, WalFrame { raw: 4 }) }
+    let w1_huge = Tag { page: pg(PROVEN_MAX_PAGES.to_u32()), version: .Wal(e1, WalFrame { raw: 4 }) }
+    let w1_max = Tag { page: pg(std.u32.MAX), version: .Wal(e1, WalFrame { raw: 4 }) }
+    let w1_new0 = Tag { page: pg(0), version: .Wal(e1, WalFrame { raw: 6 }) }
+    let w1_newh = Tag { page: pg(PROVEN_MAX_PAGES.to_u32()), version: .Wal(e1, WalFrame { raw: 7 }) }
+    remember_layout(mut pool, w1_p0, layout)
+    remember_layout(mut pool, w1_huge, layout)
+    remember_layout(mut pool, w1_max, layout)
+    remember_layout(mut pool, w1_new0, layout)
+    remember_layout(mut pool, w1_newh, layout)
+    assert !proven_page(pool, w1_p0) && proven_layout(pool, w1_p0) is .None
+    assert !proven_page(pool, w1_huge) && proven_layout(pool, w1_huge) is .None
+    assert !proven_page(pool, w1_max) && proven_layout(pool, w1_max) is .None
+    assert !proven_page(pool, w1_new0) && proven_layout(pool, w1_new0) is .None && !proven_bits_has(pool.proven_wal, e1.raw, 6)
+    assert !proven_page(pool, w1_newh) && proven_layout(pool, w1_newh) is .None && !proven_bits_has(pool.proven_wal, e1.raw, 7)
+    forget_proven(mut pool, w1_p0)
+    forget_proven(mut pool, w1_huge)
+    forget_proven(mut pool, w1_max)
+    assert proven_page(pool, w1)
+    remember_layout(mut pool, w2, layout)
+    assert proven_page(pool, w2) && !proven_page(pool, w1)
+}
+
+test "read_proven_seek_layout rejects mismatches and re-verifies after forget or new epoch" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/db", seek_image()?)?
+        let p = test_pager("/db", 4)?
+        defer Pager.close(move p)
+        let .Some(hit) = seek_borrowed_rowid(mut p, 2, 1)? else { fail Error.Corrupt }
+        let g = p.pool.geometry
+        let bytes = page_view(p, hit.ticket)?
+        let parsed = read_proven_seek_layout(bytes, pg(2), g)?
+        assert parsed.header.kind == PAGE_LEAF_TABLE && parsed.header.count == 2 && parsed.low == 1 && parsed.high == 2
+        // Invalid page numbers (0, u32.MAX, and the pending-byte lock page) fail Corrupt.
+        assert (try read_proven_seek_layout(bytes, pg(0), g)) is .Err(.Corrupt)
+        assert (try read_proven_seek_layout(bytes, pg(std.u32.MAX), g)) is .Err(.Corrupt)
+        assert (try read_proven_seek_layout(bytes, pg(2_097_153), g)) is .Err(.Corrupt)
+        let g4k = geometry(4096, 0)?
+        let buf4k: Vec<u8> = []
+        for _ in 0..4096 { buf4k.push(0u8) }
+        buf4k[0] = PAGE_LEAF_TABLE
+        buf4k[5] = 0x10
+        let _ = read_proven_seek_layout(buf4k.view_of(), pg(262_144), g4k)?
+        assert (try read_proven_seek_layout(buf4k.view_of(), pg(262_145), g4k)) is .Err(.Corrupt)
+        let _ = read_proven_seek_layout(buf4k.view_of(), pg(262_146), g4k)?
+        assert (try read_proven_seek_layout(buf4k.view_of(), pg(0), g4k)) is .Err(.Corrupt)
+        assert (try read_proven_seek_layout(buf4k.view_of(), pg(std.u32.MAX), g4k)) is .Err(.Corrupt)
+        // Kind mismatch (index leaf) and smaller usable geometry fail Corrupt.
+        let bad_kind = test_bytes(bytes)
+        bad_kind[0] = PAGE_LEAF_INDEX
+        assert (try read_proven_seek_layout(bad_kind.view_of(), pg(2), g)) is .Err(.Corrupt)
+        let bad_usable = geometry(512, 32)?
+        let past_usable = test_bytes(bytes)
+        past_usable[5] = 0x01
+        past_usable[6] = 0xf0
+        assert (try read_proven_seek_layout(past_usable.view_of(), pg(2), bad_usable)) is .Err(.Corrupt)
+        let short_page = bytes[0..400]
+        assert (try read_proven_seek_layout(short_page, pg(2), g)) is .Err(.Corrupt)
+        let wrong_size = geometry(4096, 0)?
+        assert (try read_proven_seek_layout(bytes, pg(2), wrong_size)) is .Err(.Corrupt)
+        // Reversed endpoints fail Corrupt.
+        let rev = test_bytes(bytes)
+        let p0_hi = rev[8]
+        let p0_lo = rev[9]
+        rev[8] = rev[10]
+        rev[9] = rev[11]
+        rev[10] = p0_hi
+        rev[11] = p0_lo
+        assert (try read_proven_seek_layout(rev.view_of(), pg(2), g)) is .Err(.Corrupt)
+        // Corrupting the file on disk and bumping main_epoch or forgetting forces re-verification.
+        let tag = hit.ticket.tag
+        evict(mut p, hit.ticket.slot)?
+        forget_proven(mut p.pool, tag)
+        assert proven_layout(p.pool, tag) is .None && !proven_page(p.pool, tag)
+        if true {
+            let fd = std.sys.Fs.open("/db", .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            write_exact(fd, 1017, b"\x03")?
+        }
+        assert (try seek_borrowed_rowid(mut p, 2, 1)) is .Err(.Corrupt)
+    }
+}
+
+test "tiny cache_size with heavy eviction, savepoint rollback, and integrity_check" {
+    provide { std.sys.MemFs } {
+        let script = "CREATE TABLE t(k INTEGER PRIMARY KEY, v INT, pad TEXT); INSERT INTO t VALUES(1, 10, '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');"
+        for _ in 0..11 { script = "$script INSERT INTO t(v, pad) SELECT v + 1, pad FROM t;" }
+        if true {
+            let w = Database.open_writer("/tiny_evict", "")?
+            defer Database.close(move w)
+            let _ = w.exec("BEGIN; $script COMMIT;")?
+            let _ = w.exec("PRAGMA cache_size = -64;")?
+            for i in 1..400i64 {
+                let id = ((i * 97) % 2048) + 1
+                assert pl_int(mut w, "SELECT k FROM t WHERE k = $id")? == id
+            }
+            let v777 = pl_int(mut w, "SELECT v FROM t WHERE k = 777")?
+            let _ = w.exec("BEGIN; SAVEPOINT s1; UPDATE t SET v = -999 WHERE k % 13 = 0; ROLLBACK TO s1; RELEASE s1; UPDATE t SET v = v + 100 WHERE k = 777; COMMIT;")?
+            assert pl_text_eq(mut w, "PRAGMA integrity_check", "ok")?
+            assert pl_int(mut w, "SELECT count(*) FROM t WHERE v = -999")? == 0
+            assert pl_int(mut w, "SELECT v FROM t WHERE k = 777")? == v777 + 100
+        }
+        let r = Database.open("/tiny_evict")?
+        defer Database.close(move r)
+        let _ = r.exec("PRAGMA cache_size = -40;")?
+        assert pl_int(mut r, "SELECT count(*) FROM t")? == 2048
+        assert pl_text_eq(mut r, "PRAGMA integrity_check", "ok")?
+        for i in 1..300i64 {
+            let id = ((i * 53) % 2048) + 1
+            assert pl_int(mut r, "SELECT k FROM t WHERE k = $id")? == id
+        }
+        assert r.session.pager.pool.proven_main.block_gen.len() > 0
+    }
+}
+
+priv fn ring_frame(page: u32) -> Option<Frame> {
+    let stamp = Epoch { raw: page.to_u64() }
+    .Some(Frame { tag: Tag { page: pg(page), version: .Main(Epoch { raw: 1 }) }, incarnation: stamp, content: stamp, heat: .Stream, layout: .Unchecked })
+}
+
+priv fn ring_branch(pool: BufferPool, i: u64) -> bool { pool.frames[i] is .Some(f) && f.heat is .Branch }
+
+test "a branch marked again keeps only its newest ring entry, so an older expiry spares it" {
+    // 32 KiB pages: at most two frames hold Branch heat.
+    let pool = pool_new(geometry(32768, 0)?, 4 * 32768)?
+    for k in 0..4 { pool.frames.push(ring_frame((k + 2).to_u32())) }
+    touch_frame(mut pool, FrameId { raw: 0 }, .Branch)
+    touch_frame(mut pool, FrameId { raw: 1 }, .Branch)
+    // The clock demotes slot 1, and a descent marks it again.
+    let .Some(f) = pool.frames[1] else { fail Error.Corrupt }
+    let demoted = f
+    demoted.heat = .Referenced
+    pool.frames[1] = .Some(demoted)
+    touch_frame(mut pool, FrameId { raw: 1 }, .Branch)
+    assert ring_branch(pool, 1) && !ring_branch(pool, 0)
+    // Slot 2's mark expires slot 1's stale entry, which demotes nothing.
+    touch_frame(mut pool, FrameId { raw: 2 }, .Branch)
+    assert ring_branch(pool, 1) && ring_branch(pool, 2)
+    // Slot 3's mark expires slot 1's newest entry, now the oldest.
+    touch_frame(mut pool, FrameId { raw: 3 }, .Branch)
+    assert !ring_branch(pool, 1) && ring_branch(pool, 2) && ring_branch(pool, 3)
+}
+
+priv fn pl_int(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let r = db.query(sql)?
+    let .Some(cell) = r.cell(0, 0) else { fail Error.Corrupt }
+    match cell {
+        .Int(v) => v,
+        _ => fail Error.Corrupt,
+    }
+}
+
+priv fn pl_text_eq(mut db: Database, sql: str, want: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let got = try {
+        if st.step(mut db)? != .Row { fail Error.Corrupt }
+        let w: [u8] = want
+        let ok = match st.column(0)?.to_owned() {
+            .Text(b) => b.view_of().eq(w),
+            _ => false,
+        }
+        ok
+    }
+    let fin = try pl_finish(move st, mut db)
+    if fin is .Err(e) { fail e }
+    match got {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn pl_step_int(mut st: Statement, mut db: Database) -> i64 needs { std.sys.Fs } fails { Error } {
+    if st.step(mut db)? != .Row { fail Error.Corrupt }
+    let v = match st.column(0)?.to_owned() {
+        .Int(n) => n,
+        _ => fail Error.Corrupt,
+    }
+    st.reset(mut db)?
+    v
+}
+
+priv fn pl_finish(move st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
+    match Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(e) => fail e,
+        .WrongOwner(still) => { release_statement(move still); fail Error.Usage },
+    }
+}
+
+test "delete mode releases shared lock between autocommit statements and refreshes cache" {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-pl-ac")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let a = Database.open_writer(path, dir)?
+        defer Database.close(move a)
+        let _ = a.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10);")?
+        assert pl_text_eq(mut a, "PRAGMA journal_mode", "delete")?
+        assert a.session.pager.main_lock is .None && !a.session.pager.read_lock_held
+
+        // Second RW connection and RO connection can open while A is idle.
+        let b = Database.open_writer(path, dir)?
+        defer Database.close(move b)
+        let ro = Database.open(path)?
+        defer Database.close(move ro)
+
+        // Warm caches and prepared statements on both A and RO.
+        let st_a = a.prepare("SELECT sum(v) FROM t")?
+        let st_ro_res = try ro.prepare("SELECT sum(v) FROM t")
+        let st_ro = match move st_ro_res {
+            .Ok(s) => move s,
+            .Err(e) => { pl_finish(move st_a, mut a)?; fail e }
+        }
+        let ran = try {
+            assert pl_step_int(mut st_a, mut a)? == 10
+            assert pl_step_int(mut st_ro, mut ro)? == 10
+            assert a.session.pager.main_lock is .None && !a.session.pager.read_lock_held
+            assert ro.session.pager.main_lock is .None && !ro.session.pager.read_lock_held
+
+            // B writes and commits while A and RO stay open (autocommit idle).
+            let _ = b.exec("INSERT INTO t VALUES(2, 25); UPDATE t SET v = 15 WHERE k = 1;")?
+            assert b.session.pager.main_lock is .None
+
+            // Both A and RO observe B's committed rows without stale cache.
+            assert pl_step_int(mut st_a, mut a)? == 40
+            assert pl_step_int(mut st_ro, mut ro)? == 40
+
+            // Parked reader holds shared lock until reset, then B commits cleanly.
+            assert st_ro.step(mut ro)? == .Row
+            assert ro.session.pager.main_lock is .Shared && ro.session.pager.read_lock_held
+            assert (try b.exec("INSERT INTO t VALUES(3, 5)")) is .Err(.Busy)
+            st_ro.reset(mut ro)?
+            assert ro.session.pager.main_lock is .None && !ro.session.pager.read_lock_held
+            let _ = b.exec("INSERT INTO t VALUES(3, 5)")?
+            assert pl_step_int(mut st_a, mut a)? == 45
+            assert pl_step_int(mut st_ro, mut ro)? == 45
+            true
+        }
+        let fa = try pl_finish(move st_a, mut a)
+        pl_finish(move st_ro, mut ro)?
+        if fa is .Err(e) { fail e }
+        if ran is .Err(e) { fail e }
+    }
+}
+
+test "delete mode active read transaction blocks writers until commit or rollback" {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-pl-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let a = Database.open_writer(path, dir)?
+        defer Database.close(move a)
+        let _ = a.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 100);")?
+        let b = Database.open_writer(path, dir)?
+        defer Database.close(move b)
+        let ro = Database.open(path)?
+        defer Database.close(move ro)
+
+        // RW A starts deferred read tx: RO can still read, B cannot write.
+        let _ = a.exec("BEGIN;")?
+        assert pl_int(mut a, "SELECT v FROM t WHERE k=1")? == 100
+        assert a.session.pager.main_lock is .Shared
+        assert pl_int(mut ro, "SELECT v FROM t WHERE k=1")? == 100
+        assert (try b.exec("INSERT INTO t VALUES(2, 200)")) is .Err(.Busy)
+        assert (try b.exec("BEGIN IMMEDIATE")) is .Err(.Busy)
+        assert b.session.pager.main_lock is .None
+        // busy_timeout waits before returning Busy while A holds the read tx.
+        Database.set_busy_timeout(mut b, std.time.millis(25))
+        let t0 = std.perf.now_ns()
+        assert (try b.exec("INSERT INTO t VALUES(2, 200)")) is .Err(.Busy)
+        assert std.perf.now_ns() - t0 >= 10_000_000
+        Database.set_busy_timeout(mut b, std.time.millis(0))
+        assert b.session.pager.main_lock is .None
+        let _ = a.exec("COMMIT;")?
+        assert a.session.pager.main_lock is .None
+
+        let _ = b.exec("INSERT INTO t VALUES(2, 200)")?
+        assert pl_int(mut a, "SELECT count(*) FROM t")? == 2
+
+        // RO starts deferred read tx: B gets Busy until RO rolls back.
+        let _ = ro.exec("BEGIN;")?
+        assert pl_int(mut ro, "SELECT count(*) FROM t")? == 2
+        assert (try b.exec("INSERT INTO t VALUES(3, 300)")) is .Err(.Busy)
+        let _ = ro.exec("ROLLBACK;")?
+        assert ro.session.pager.main_lock is .None
+        let _ = b.exec("INSERT INTO t VALUES(3, 300)")?
+        assert pl_int(mut ro, "SELECT count(*) FROM t")? == 3
+    }
+}
+
+test "delete mode deferred write upgrade, contention, rollback and wal mode switch" {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-pl-up")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let a = Database.open_writer(path, dir)?
+        defer Database.close(move a)
+        let _ = a.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 1);")?
+        let b = Database.open_writer(path, dir)?
+        defer Database.close(move b)
+        let ro = Database.open(path)?
+        defer Database.close(move ro)
+
+        // Upgrade under contention fails Busy without dropping A's transaction.
+        let _ = ro.exec("BEGIN;")?
+        assert pl_int(mut ro, "SELECT v FROM t WHERE k=1")? == 1
+        let _ = a.exec("BEGIN;")?
+        assert pl_int(mut a, "SELECT v FROM t WHERE k=1")? == 1
+        assert a.session.pager.main_lock is .Shared
+        let ins = a.prepare("INSERT INTO t VALUES(?1, ?2)")?
+        let cont = try {
+            ins.bind(1, .Int(2))?
+            ins.bind(2, .Int(20))?
+            assert (try ins.step(mut a)) is .Err(.Busy)
+            assert (try ins.reset(mut a)) is .Err(.Busy)
+            assert in_transaction(a.session.pager) && a.session.pager.main_lock is .Shared
+            let _ = ro.exec("COMMIT;")?
+            // Once RO finishes, upgrade succeeds with no lock gap and fast_dml stays safe.
+            assert ins.step(mut a)? == .Done
+            assert a.session.pager.main_lock is .Exclusive
+            ins.reset(mut a)?
+            ins.bind(1, .Int(3))?
+            ins.bind(2, .Int(30))?
+            assert ins.step(mut a)? == .Done
+            true
+        }
+        pl_finish(move ins, mut a)?
+        if cont is .Err(e) { fail e }
+        let _ = a.exec("COMMIT;")?
+        assert a.session.pager.main_lock is .None
+        assert pl_int(mut b, "SELECT sum(v) FROM t")? == 51
+
+        // Rollback after partial write releases exclusive lock and discards rows.
+        let _ = a.exec("BEGIN; INSERT INTO t VALUES(4, 400);")?
+        assert a.session.pager.main_lock is .Exclusive
+        assert (try b.query("SELECT count(*) FROM t")) is .Err(.Busy)
+        let _ = a.exec("ROLLBACK;")?
+        assert a.session.pager.main_lock is .None
+        assert pl_int(mut b, "SELECT count(*) FROM t")? == 3
+
+        // WAL mode switch by B while A and RO are idle.
+        assert pl_text_eq(mut b, "PRAGMA journal_mode=WAL", "wal")?
+        let _ = b.exec("INSERT INTO t VALUES(5, 50);")?
+        assert pl_int(mut ro, "SELECT sum(v) FROM t")? == 101
+        assert ro.session.pager.lease.guard is .Live
+        let _ = a.exec("INSERT INTO t VALUES(6, 60);")?
+        assert a.session.pager.lease.access is .SharedWriter && a.session.pager.lease.guard is .Live
+        assert pl_int(mut b, "SELECT sum(v) FROM t")? == 161
+    }
+}
+
+priv fn replacement_untouched() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat("/db")?.len == 0 && !std.sys.Fs.exists("/db-journal")?
+}
+
+test "DELETE prepared inserts reuse the exclusive lock but verify names before commit" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.MemFs, PlFsMem } {
+        provide { PlFs } {
+            let db = Database.open_rw("/db")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); CREATE INDEX ix ON t(v); BEGIN")?
+            let st = db.prepare("INSERT INTO t VALUES(?, ?)")?
+            let run = try {
+                let _ = fi_row(mut st, mut db, .Int(1), 7)?
+                assert pinned_rollback_edit(db.session.pager)
+                let stats = PlFsCtrl.stats()
+                for i in 2..101 {
+                    assert fi_row(mut st, mut db, .Int(i.to_i64()), 7)? == .Done
+                }
+                assert PlFsCtrl.stats() == stats
+
+                let ret = db.prepare("INSERT INTO t VALUES(101, 7) RETURNING k")?
+                let before = PlFsCtrl.stats()
+                assert (try ret.step(mut db)) is .Ok(.Row)
+                assert PlFsCtrl.stats() > before
+                assert (try ret.step(mut db)) is .Ok(.Done)
+                checked_finish(move ret, mut db)?
+
+                assert (try std.sys.Fs.rename("/db", "/original")) is .Ok(_)
+                assert (try std.sys.Fs.write("/db", [])) is .Ok(_)
+                assert fi_row(mut st, mut db, .Int(102), 7)? == .Done
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+
+            assert replacement_untouched()?
+            assert (try db.exec("COMMIT")) is .Err(.Busy)
+            assert replacement_untouched()?
+            std.sys.Fs.remove("/db")?
+            std.sys.Fs.rename("/original", "/db")?
+            let _ = db.exec("ROLLBACK")?
+            assert pl_int(mut db, "SELECT count(*) FROM t")? == 0
+        }
+    }
+}
+
+test "delete mode detects replaced file while idle and honors locking_mode exclusive" {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-pl-ex")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let a = Database.open_writer(path, dir)?
+        defer Database.close(move a)
+        let _ = a.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 7);")?
+        let ro = Database.open(path)?
+        defer Database.close(move ro)
+
+        // Replaced file between statements refuses Busy without touching replacement or poisoning.
+        std.sys.Fs.rename(path, "$dir/old")?
+        std.sys.Fs.write(path, [])?
+        assert (try a.query("SELECT v FROM t")) is .Err(.Busy)
+        assert (try ro.query("SELECT v FROM t")) is .Err(.Busy)
+        assert !(a.session.pager.phase is .Poisoned) && !(ro.session.pager.phase is .Poisoned)
+        assert std.sys.Fs.stat(path)?.len == 0
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.rename("$dir/old", path)?
+        assert pl_int(mut a, "SELECT v FROM t")? == 7
+        assert pl_int(mut ro, "SELECT v FROM t")? == 7
+
+        // PRAGMA locking_mode=EXCLUSIVE retains lock until NORMAL (or close).
+        assert pl_text_eq(mut a, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        assert a.session.pager.main_lock is .Exclusive && a.session.pager.lock_exclusive_mode
+        assert (try ro.query("SELECT v FROM t")) is .Err(.Busy)
+        assert pl_int(mut a, "SELECT v FROM t")? == 7
+        assert a.session.pager.main_lock is .Exclusive
+        assert pl_text_eq(mut a, "PRAGMA locking_mode=NORMAL", "normal")?
+        assert a.session.pager.main_lock is .None && !a.session.pager.lock_exclusive_mode
+        assert pl_int(mut ro, "SELECT v FROM t")? == 7
+
+        // locking_mode=EXCLUSIVE set before CREATE TABLE on an absent DB retains lock after create.
+        let p2 = "$dir/newdb"
+        let c = Database.open_writer(p2, dir)?
+        defer Database.close(move c)
+        assert pl_text_eq(mut c, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let _ = c.exec("CREATE TABLE u(x INT); INSERT INTO u VALUES(9);")?
+        assert c.session.pager.main_lock is .Exclusive
+        assert (try { let ro_new = Database.open(p2)?; Database.close(move ro_new); false } catch { e => e is .Busy })
+        assert pl_text_eq(mut c, "PRAGMA locking_mode=NORMAL", "normal")?
+        assert c.session.pager.main_lock is .None
+        let ro_new = Database.open(p2)?
+        defer Database.close(move ro_new)
+        assert pl_int(mut ro_new, "SELECT x FROM u")? == 9
+    }
+}
+
+test "delete mode wal-to-delete releases lock, hot journal reloads, and pinned refill avoids stat" {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-pl-wd")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        let _ = w.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 42);")?
+        assert pl_text_eq(mut w, "PRAGMA journal_mode=DELETE", "delete")?
+        assert w.session.pager.main_lock is .None && !w.session.pager.read_lock_held
+        let other = Database.open_writer(path, dir)?
+        defer Database.close(move other)
+        let _ = other.exec("INSERT INTO t VALUES(2, 58);")?
+        assert pl_int(mut w, "SELECT sum(v) FROM t")? == 100
+
+        // Unlinked file while idle refuses Busy without poisoning.
+        let p3 = "$dir/unlink_db"
+        let u = Database.open_writer(p3, dir)?
+        defer Database.close(move u)
+        let _ = u.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(1);")?
+        std.sys.Fs.remove(p3)?
+        assert (try u.query("SELECT x FROM t")) is .Err(.Busy)
+        assert !(u.session.pager.phase is .Poisoned)
+
+        // Parked autocommit reader while same connection commits a write downgrades back to shared.
+        let st = w.prepare("SELECT k, v FROM t ORDER BY k")?
+        let parked = try {
+            assert st.step(mut w)? == .Row
+            assert w.session.pager.main_lock is .Shared && w.session.pager.read_lock_held
+            let _ = w.exec("INSERT INTO t VALUES(3, 5);")?
+            assert w.session.pager.main_lock is .Shared && w.session.pager.read_lock_held
+            // While parked, other cannot write.
+            assert (try other.exec("INSERT INTO t VALUES(4, 1);")) is .Err(.Busy)
+            true
+        }
+        pl_finish(move st, mut w)?
+        if parked is .Err(e) { fail e }
+        assert w.session.pager.main_lock is .None && !w.session.pager.read_lock_held
+        let _ = other.exec("INSERT INTO t VALUES(4, 1);")?
+        assert pl_int(mut w, "SELECT count(*) FROM t")? == 4
+
+        // Read-only database file (0444) opens, reads and releases cleanly.
+        let ro_path = "$dir/ro.db"
+        {
+            let seed = Database.open_writer(ro_path, dir)?
+            defer Database.close(move seed)
+            let _ = seed.exec("CREATE TABLE r(k INTEGER PRIMARY KEY, v INT); INSERT INTO r VALUES(1, 99);")?
+        }
+        let holder = std.sys.Fs.open(ro_path, .ReadWrite)?
+        defer {
+            let _ = try std.sys.set_file_mode(holder, 420u32)
+            std.sys.close_quiet(move holder)
+        }
+        std.sys.set_file_mode(holder, 292u32)?
+        let r_only = Database.open(ro_path)?
+        defer Database.close(move r_only)
+        assert pl_int(mut r_only, "SELECT v FROM r WHERE k=1")? == 99
+        assert r_only.session.pager.main_lock is .None && !r_only.session.pager.read_lock_held
+
+        // Multi-page cache invalidation across external update on a small cache.
+        let mp = "$dir/multi.db"
+        let m1 = Database.open_writer(mp, dir)?
+        defer Database.close(move m1)
+        let _ = m1.exec("PRAGMA page_size=512; PRAGMA cache_size=8; CREATE TABLE m(k INTEGER PRIMARY KEY, pad TEXT);")?
+        let sql = "BEGIN;"
+        for i in 1i64..201 { sql.push(" INSERT INTO m VALUES($i, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');") }
+        sql.push(" COMMIT;")
+        let _ = m1.exec(sql)?
+        let m2 = Database.open_writer(mp, dir)?
+        defer Database.close(move m2)
+        assert pl_int(mut m1, "SELECT count(*) FROM m WHERE pad='bbb'")? == 0
+        let _ = m2.exec("UPDATE m SET pad='bbb' WHERE k=150;")?
+        assert pl_int(mut m1, "SELECT count(*) FROM m WHERE pad='bbb'")? == 1
+    }
+
+    // Hot rollback journal appearing while idle reloads into .Recovered, and clears once retired.
+    provide { std.sys.MemFs, PlFsMem } {
+        provide { PlFs } {
+            let original = numbered_pages(12)?
+            lp_seed("/db", original.view_of())?
+            let r = acquire("/db", .Reader, "")?
+            defer Pager.close(move r)
+            enable_rollback_dynamic(mut r)
+            release_tx_locks(mut r)
+            assert r.main_lock is .None && r.snap.base is .Main
+            // Create an armed hot journal against the same inode while r is idle.
+            let jw = lp_open("/db", "/", 4)?
+            let touch: Vec<u32> = [2, 11]
+            let batch = uj_seal_pages(mut jw, touch.view_of())?
+            let armed = try arm_undo(mut jw, batch, .Default)
+            abort_sealed(mut jw, move batch)
+            Pager.close(move jw)
+            assert armed is .Ok
+            uj_damage("/db", 12 * 512 - 1)?
+            assert std.sys.Fs.exists("/db-journal")?
+            assert refresh_rollback_pager(mut r, false)?
+            assert r.snap.base is .Recovered
+            release_tx_locks(mut r)
+            // Recover and remove the hot journal via an exclusive pager while r is idle.
+            let w = acquire("/db", .Exclusive, "/")?
+            restore_hot(mut w)?
+            Pager.close(move w)
+            assert !std.sys.Fs.exists("/db-journal")?
+            assert refresh_rollback_pager(mut r, false)?
+            assert r.snap.base is .Main && r.lease.guard is .Private && pinned_rollback_read(r)
+            // While holding the shared lock, a cold refill avoids stat calls.
+            let stats_before = PlFsCtrl.stats()
+            let bytes_before = r.bytes_read
+            let t = fetch(mut r, pg(3), .Current, .Seek)?
+            assert r.bytes_read > bytes_before
+            assert PlFsCtrl.stats() == stats_before
+            assert be32(page_view(r, t)?, 0)? == 3
+            release_tx_locks(mut r)
+            assert r.main_lock is .None
+        }
+    }
+}
+
+priv struct PlFsState {
+    stat_calls: u64 = 0,
+    fail_stat_at: u64 = 0,
+    fail_shm_create: bool = false,
+    fail_whole_lock: bool = false,
+    fail_range_unlock: bool = false,
+    fail_recover_lock: u64 = 0,
+    recover_attempts: u64 = 0,
+    swap_shm: str = "",
+    swap_target: str = "",
+    priv dms_link: Option<(str, str)> = .None,
+    track_reads: bool = false,
+    unlocked: bool = false,
+    reads_after_unlock: u64 = 0,
+    fail_shm_truncate: bool = false,
+    shm_create_race: str = "",
+}
+
+priv shareable service PlFsCtrl {
+    fn stats() -> u64;
+    fn reset_fault(fail_at: u64);
+    fn on_stat() -> bool;
+    fn set_lock_faults(shm_create: bool, whole_lock: bool, range_unlock: bool, recover_n: u64);
+    fn set_shm_swap(shm: str, target: str);
+    fn set_dms_link(alias: str, target: str);
+    fn take_dms_link() -> Option<(str, str)>;
+    fn set_extra_faults(shm_truncate: bool, shm_race: str);
+    fn on_shm_create() -> (bool, str);
+    fn on_shm_truncate() -> bool;
+    fn on_whole_lock() -> bool;
+    fn on_range_unlock() -> bool;
+    fn on_recover_lock() -> (bool, str, str);
+    fn recover_hits() -> u64;
+    fn start_read_track();
+    fn note_read();
+    fn reads_unlocked() -> u64;
+}
+
+priv layer PlFsMem: PlFsCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<PlFsState>> = std.sync.Shared.new_mutex(PlFsState {});
+    fn stats() -> u64 {
+        state.with_mutex(|mut s: PlFsState| -> u64 { s.stat_calls })
+    }
+    fn reset_fault(fail_at: u64) {
+        state.with_mutex(|mut s: PlFsState| {
+            s.stat_calls = 0;
+            s.fail_stat_at = fail_at;
+            s.fail_shm_create = false;
+            s.fail_whole_lock = false;
+            s.fail_range_unlock = false;
+            s.fail_recover_lock = 0;
+            s.recover_attempts = 0;
+            s.swap_shm = "";
+            s.swap_target = "";
+            s.dms_link = .None
+            s.track_reads = false;
+            s.unlocked = false;
+            s.reads_after_unlock = 0;
+            s.fail_shm_truncate = false;
+            s.shm_create_race = "";
+        });
+    }
+    fn on_stat() -> bool {
+        state.with_mutex(|mut s: PlFsState| -> bool {
+            s.stat_calls += 1;
+            s.fail_stat_at != 0 && s.stat_calls == s.fail_stat_at
+        })
+    }
+    fn set_lock_faults(shm_create: bool, whole_lock: bool, range_unlock: bool, recover_n: u64) {
+        state.with_mutex(|mut s: PlFsState| {
+            s.fail_shm_create = shm_create;
+            s.fail_whole_lock = whole_lock;
+            s.fail_range_unlock = range_unlock;
+            s.fail_recover_lock = recover_n;
+            s.recover_attempts = 0;
+        });
+    }
+    fn set_shm_swap(shm: str, target: str) {
+        state.with_mutex(|mut s: PlFsState| {
+            s.swap_shm = shm.clone();
+            s.swap_target = target.clone();
+        });
+    }
+    fn set_dms_link(alias: str, target: str) {
+        state.with_mutex { mut s => s.dms_link = .Some((alias.clone(), target.clone())) }
+    }
+    fn take_dms_link() -> Option<(str, str)> {
+        state.with_mutex { mut s => std.mem.replace(mut s.dms_link, .None) }
+    }
+    fn set_extra_faults(shm_truncate: bool, shm_race: str) {
+        state.with_mutex(|mut s: PlFsState| {
+            s.fail_shm_truncate = shm_truncate;
+            s.shm_create_race = shm_race.clone();
+        });
+    }
+    fn on_shm_create() -> (bool, str) {
+        state.with_mutex(|mut s: PlFsState| -> (bool, str) {
+            if !s.fail_shm_create { return (false, "") }
+            let race = s.shm_create_race.clone();
+            if race.len != 0 {
+                s.shm_create_race = "";
+                s.fail_shm_create = false;
+            }
+            (true, race)
+        })
+    }
+    fn on_shm_truncate() -> bool {
+        state.with_mutex(|mut s: PlFsState| -> bool { s.fail_shm_truncate })
+    }
+    fn on_whole_lock() -> bool {
+        state.with_mutex(|mut s: PlFsState| -> bool { s.fail_whole_lock })
+    }
+    fn on_range_unlock() -> bool {
+        state.with_mutex(|mut s: PlFsState| -> bool {
+            if s.track_reads { s.unlocked = true }
+            s.fail_range_unlock
+        })
+    }
+    fn on_recover_lock() -> (bool, str, str) {
+        state.with_mutex(|mut s: PlFsState| -> (bool, str, str) {
+            if s.fail_recover_lock == 0 { return (false, "", "") }
+            s.fail_recover_lock -= 1;
+            s.recover_attempts += 1;
+            let from = s.swap_shm.clone();
+            let to = s.swap_target.clone();
+            s.swap_shm = "";
+            s.swap_target = "";
+            (true, from, to)
+        })
+    }
+    fn recover_hits() -> u64 {
+        state.with_mutex(|mut s: PlFsState| -> u64 { s.recover_attempts })
+    }
+    fn start_read_track() {
+        state.with_mutex(|mut s: PlFsState| {
+            s.track_reads = true;
+            s.unlocked = false;
+            s.reads_after_unlock = 0;
+        });
+    }
+    fn note_read() {
+        state.with_mutex(|mut s: PlFsState| {
+            if s.track_reads && s.unlocked { s.reads_after_unlock += 1 }
+        });
+    }
+    fn reads_unlocked() -> u64 {
+        state.with_mutex(|mut s: PlFsState| -> u64 { s.reads_after_unlock })
+    }
+}
+
+priv fn pool_before_open(path: str, how: std.sys.OpenHow) needs { std.sys.Fs, PlFsCtrl } fails { std.sys.IoError } {
+    if how is .CreateNew && std.text.ends_with(path, "-shm") {
+        let (hit, race) = PlFsCtrl.on_shm_create()
+        if hit {
+            if race.len() != 0 {
+                let empty: Vec<u8> = []
+                let _ = try std.sys.Fs.write(race, empty)
+            }
+            fail std.sys.io_of(std.os.EIO, "")
+        }
+    }
+}
+
+priv layer PlFs: std.sys.Fs needs { std.sys.Fs, PlFsCtrl } {
+    fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.Option.None }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if PlFsCtrl.on_stat() { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.stat(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        pool_before_open(path, how)?
+        std.sys.Fs.open(path, how)?
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        match how {
+            .ExclusiveNonBlocking | .SharedNonBlocking => {
+                if PlFsCtrl.on_whole_lock() { fail std.sys.io_of(std.os.EAGAIN, "") }
+            }
+            .RangeUnlock { start, len } => {
+                if start == GUARD_LOCK_START && len == GUARD_LOCK_LEN && PlFsCtrl.on_range_unlock() {
+                    fail std.sys.io_of(std.os.EIO, "")
+                }
+            }
+            .RangeExclusive { start, len } => {
+                if start == GUARD_WAL_RECOVER_LOCK && len == 1 {
+                    let (hit, shm_path, target_path) = PlFsCtrl.on_recover_lock()
+                    if hit {
+                        if shm_path.len != 0 && target_path.len != 0 {
+                            let _ = try std.sys.Fs.remove(shm_path)
+                            std.sys.Fs.link_os(std.path.OsPath.from_str(target_path), std.path.OsPath.from_str(shm_path))?
+                        }
+                        fail std.sys.io_of(std.os.EAGAIN, "")
+                    }
+                }
+            }
+            _ => (),
+        }
+        std.sys.Fs.lock(fd, how)?
+        if how is .RangeShared { start, len } && start == GUARD_SQLITE_SHM_DMS && len == 1 {
+            if PlFsCtrl.take_dms_link() is .Some((alias, target)) {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(alias))?
+            }
+        }
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        PlFsCtrl.note_read()
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        if len == 0 && PlFsCtrl.on_shm_truncate() { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.truncate(fd, len)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        pool_before_open(path.to_str_lossy(), how)?
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        if PlFsCtrl.on_stat() { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.stat_os(path)?
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        if PlFsCtrl.on_stat() { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    ..
+}
+
+test "delete mode parked locking_mode normal refreshes prepare and unlocked check_read_lease proves name" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-pl-pk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let a = Database.open_writer(path, dir)?
+        defer Database.close(move a)
+        let _ = a.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 1);")?
+        let b = Database.open_writer(path, dir)?
+        defer Database.close(move b)
+
+        // Direct check_read_lease does not skip verification while main_lock is .None.
+        assert a.session.pager.main_lock is .None
+        std.sys.Fs.rename(path, "$dir/old")?
+        std.sys.Fs.write(path, [])?
+        assert (try check_read_lease(a.session.pager)) is .Err(.Busy)
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.rename("$dir/old", path)?
+
+        // Park PRAGMA locking_mode=NORMAL on .Row ("normal"), leaving active_writer != 0 and main_lock .None.
+        assert pl_text_eq(mut a, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let st_norm = a.prepare("PRAGMA locking_mode=NORMAL")?
+        let ok_norm = try {
+            assert st_norm.step(mut a)? == .Row
+            assert a.active_writer != 0 && a.active_readers == 0 && a.session.pager.main_lock is .None
+
+            // Peer creates a new table; both prepare() and prepare_owned_next() lock and refresh instead of reading stale catalog.
+            let _ = b.exec("CREATE TABLE t2(x INT); INSERT INTO t2 VALUES(42);")?
+            let st2 = a.prepare("SELECT x FROM t2")?
+            let res_t2 = try {
+                assert a.session.pager.main_lock is .None
+                let _ = b.exec("CREATE TABLE t3(y INT); INSERT INTO t3 VALUES(7);")?
+                let tail = 0u64
+                let st3_opt = prepare_owned_next(mut a, "SELECT y FROM t3;", mut tail)?
+                match move st3_opt {
+                    .None => fail Error.Corrupt,
+                    .Some(st3) => {
+                        let res_t3 = try {
+                            assert a.session.pager.main_lock is .None
+                            // While peer holds an exclusive lock, prepare() refuses Busy instead of reading unlocked.
+                            let _ = b.exec("BEGIN EXCLUSIVE")?
+                            let tried = try a.prepare("SELECT x FROM t2")
+                            let blocked = match move tried {
+                                .Ok(st_bad) => { pl_finish(move st_bad, mut a)?; false }
+                                .Err(.Busy) => true,
+                                .Err(e) => fail e,
+                            }
+                            let _ = b.exec("ROLLBACK")?
+                            assert blocked
+                            assert pl_step_int(mut st2, mut a)? == 42
+                            assert pl_step_int(mut st3, mut a)? == 7
+                        }
+                        pl_finish(move st3, mut a)?
+                        if res_t3 is .Err(e) { fail e }
+                    }
+                }
+            }
+            pl_finish(move st2, mut a)?
+            if res_t2 is .Err(e) { fail e }
+        }
+        pl_finish(move st_norm, mut a)?
+        if ok_norm is .Err(e) { fail e }
+        assert a.active_writer == 0 && a.session.pager.main_lock is .None
+    }
+}
+
+test "delete mode orphan wal does not downgrade exclusive range and exclusive open holds lock" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-pl-ow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let a = Database.open_writer(path, dir)?
+        defer Database.close(move a)
+        let _ = a.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(1);")?
+        let b = Database.open_writer(path, dir)?
+        let bu = try b.exec("UPDATE t SET x = 2;")
+        Database.close(move b)
+        if bu is .Err(e) { fail e }
+
+        // Place a non-empty orphan -wal beside a (1,1) main header with no -shm.
+        let wal_path = "$path-wal"
+        let junk: Vec<u8> = []
+        for _ in 0..64 { junk.push(0u8) }
+        std.sys.Fs.write(wal_path, junk)?
+        assert (try refresh_rollback_pager(mut a.session.pager, true)) is .Err(.Busy)
+        assert a.session.pager.main_lock is .None
+
+        // settle_guard must not call guard_main_alone and downgrade RangeExclusive when main_lock is .Exclusive.
+        let w = acquire_in(path, .Exclusive, dir, false)?
+        defer Pager.close(move w)
+        assert w.main_lock is .Exclusive
+        let probe_fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.close_quiet(move probe_fd)
+        let probe_raw = probe_fd.borrow().raw_fd()
+        assert !guard_try_slot(probe_raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+        w.lease.guard = .Watch
+        settle_guard(mut w, header(w), 64)?
+        assert w.main_lock is .Exclusive
+        assert !guard_try_slot(probe_raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+        std.sys.Fs.remove(wal_path)?
+    }
+}
+
+test "delete mode failed admission clears facts and recovers proof on next call" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.MemFs, PlFsMem } {
+        provide { PlFs } {
+            let a = Database.open_writer("/db", "/")?
+            defer Database.close(move a)
+            let _ = a.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10);")?
+            let b = Database.open_writer("/db", "/")?
+            defer Database.close(move b)
+
+            // 1. Fail inside admit_writer during ensure_fresh_session_in, then recover on a write.
+            let _ = b.exec("INSERT INTO t VALUES(2, 20);")?
+            let hit = false
+            for k in 1u64..24 {
+                PlFsCtrl.reset_fault(k)
+                let res = try a.query("SELECT count(*) FROM t")
+                if res is .Err(_) && a.session.pager.proof is .Needed {
+                    hit = true
+                    break
+                }
+                if res is .Ok(_) { break }
+            }
+            PlFsCtrl.reset_fault(0)
+            assert hit
+            assert !(a.session.pager.phase is .Poisoned)
+            assert a.session.pager.proof is .Needed
+            assert a.session.pager.main_lock is .None
+            assert a.session.facts.coverage.len() == 0 && a.session.facts.committed.len() == 0
+            let _ = a.exec("INSERT INTO t VALUES(3, 30);")?
+            assert !(a.session.pager.proof is .Needed)
+            assert pl_int(mut a, "SELECT count(*) FROM t")? == 3
+
+            // 2. Fail inside admit_writer during ensure_rollback_write_in, then recover on a read.
+            let _ = b.exec("INSERT INTO t VALUES(4, 40);")?
+            let hit2 = false
+            for k in 1u64..24 {
+                PlFsCtrl.reset_fault(k)
+                let res = try a.exec("INSERT INTO t VALUES(5, 50);")
+                if res is .Err(_) && a.session.pager.proof is .Needed {
+                    hit2 = true
+                    break
+                }
+                if res is .Ok(_) { break }
+            }
+            PlFsCtrl.reset_fault(0)
+            assert hit2
+            assert !(a.session.pager.phase is .Poisoned)
+            assert a.session.pager.main_lock is .None
+            assert a.session.facts.coverage.len() == 0 && a.session.facts.committed.len() == 0
+            assert pl_int(mut a, "SELECT count(*) FROM t")? == 4
+            assert !(a.session.pager.proof is .Needed)
+        }
+    }
+}
+
+test "delete mode poisoned locking_mode exclusive releases lock before close and mutating pragmas take exclusive" {
+    if !rollback_dynamic_supported() { return }
+    assert control_needs_exclusive_start(.Vacuum)
+    assert control_needs_exclusive_start(.Reindex(.All))
+    assert control_needs_exclusive_start(.Begin(.Immediate))
+    assert control_needs_exclusive_start(.Begin(.Exclusive))
+    assert !control_needs_exclusive_start(.Begin(.Deferred))
+    assert control_needs_exclusive_start(.Pragma(.SetJournalMode(.Wal)))
+    assert control_needs_exclusive_start(.Pragma(.SetLockingMode(true)))
+    assert !control_needs_exclusive_start(.Pragma(.SetLockingMode(false)))
+    assert control_needs_exclusive_start(.Pragma(.SetUserVersion(1)))
+    assert control_needs_exclusive_start(.Pragma(.SetApplicationId(1)))
+    assert !control_needs_exclusive_start(.Pragma(.UserVersion))
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-pl-pe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let a = Database.open_writer(path, dir)?
+        defer Database.close(move a)
+        let _ = a.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(1);")?
+        let ro = Database.open(path)?
+        defer Database.close(move ro)
+
+        // Poisoning while locking_mode=EXCLUSIVE must drop the OS lock without waiting for close.
+        assert pl_text_eq(mut a, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        assert a.session.pager.main_lock is .Exclusive && a.session.pager.lock_exclusive_mode
+        assert (try ro.query("SELECT x FROM t")) is .Err(.Busy)
+        a.session.pager.phase = .Poisoned
+        release_tx_locks(mut a.session.pager)
+        assert a.session.pager.main_lock is .None && !a.session.pager.lock_exclusive_mode
+        assert pl_int(mut ro, "SELECT x FROM t")? == 1
+        let b = Database.open_writer(path, dir)?
+        defer Database.close(move b)
+
+        // Prepared mutating PRAGMA user_version refuses Busy while a peer holds a read tx, then succeeds once idle.
+        let _ = ro.exec("BEGIN")?
+        assert pl_int(mut ro, "SELECT x FROM t")? == 1
+        let st_uv = b.prepare("PRAGMA user_version = 19")?
+        let r_uv = try {
+            assert (try st_uv.step(mut b)) is .Err(.Busy)
+            assert b.session.pager.main_lock is .None
+            let _ = try st_uv.reset(mut b)
+            let _ = ro.exec("COMMIT")?
+            assert st_uv.step(mut b)? == .Done
+            assert b.session.pager.main_lock is .None
+        }
+        pl_finish(move st_uv, mut b)?
+        if r_uv is .Err(e) { fail e }
+        let st_get = b.prepare("PRAGMA user_version")?
+        let r_get = try pl_step_int(mut st_get, mut b)
+        pl_finish(move st_get, mut b)?
+        let uv = match r_get { .Ok(v) => v, .Err(e) => fail e }
+        assert uv == 19
+    }
+}
+
+test "shm aliasing wal or journal during rollback-to-wal retry fails without truncating log" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlFsMem } {
+        provide { PlFs } {
+            let tmp = std.r#test.TempDir.with_prefix("bsq-pl-alias")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let db_path = "$dir/db"
+            let wal_path = "$db_path-wal"
+            let shm_path = "$db_path-shm"
+            let jrn_path = "$db_path-journal"
+
+            let a = Database.open_writer(db_path, dir)?
+            defer Database.close(move a)
+            let _ = a.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(1);")?
+            assert a.session.pager.main_lock is .None
+
+            // Switch to WAL with a second handle and commit a frame into -wal, then close it
+            // with an explicit idle -shm so refresh_rollback_pager enters guard_pin_shm.
+            let b = Database.open_writer(db_path, dir)?
+            let br = try b.exec("PRAGMA journal_mode=WAL; INSERT INTO t VALUES(2);")
+            close_database_with(move b, .Keep)
+            if br is .Err(e) { fail e }
+            let wal_before = std.sys.Fs.read(wal_path)?
+            assert wal_before.len() > WAL_HEADER_LEN
+
+            // 1. Swap -shm to a hardlink of -wal on the first recover-lock contention.
+            let blank = std.bytes.Bytes.zeroed(GUARD_SHM_REGION)
+            let blank_v: Vec<u8> = []
+            blank_v.push_bytes(blank.view_of())
+            std.sys.Fs.write(shm_path, blank_v)?
+            a.set_busy_timeout(std.time.millis(200))
+            PlFsCtrl.reset_fault(0)
+            PlFsCtrl.set_lock_faults(false, false, false, 1)
+            PlFsCtrl.set_shm_swap(shm_path, wal_path)
+            let res_wal = try refresh_rollback_pager(mut a.session.pager, false)
+            PlFsCtrl.reset_fault(0)
+            assert res_wal is .Err(.Io)
+            assert a.session.pager.files.shm is .None
+            assert a.session.pager.main_lock is .None
+            assert !(a.session.pager.phase is .Poisoned)
+            assert std.sys.Fs.read(wal_path)? == wal_before
+            std.sys.Fs.remove(shm_path)?
+
+            // 2. Reject -shm hardlinked to an empty -journal on retry, leaving both intact.
+            std.sys.Fs.write(jrn_path, [])?
+            std.sys.Fs.write(shm_path, blank_v)?
+            PlFsCtrl.set_lock_faults(false, false, false, 1)
+            PlFsCtrl.set_shm_swap(shm_path, jrn_path)
+            let res_jrn = try refresh_rollback_pager(mut a.session.pager, false)
+            PlFsCtrl.reset_fault(0)
+            assert res_jrn is .Err(.Io)
+            assert a.session.pager.files.shm is .None
+            assert a.session.pager.main_lock is .None
+            assert std.sys.Fs.read(jrn_path)?.len() == 0
+            assert std.sys.Fs.read(wal_path)? == wal_before
+            std.sys.Fs.remove(shm_path)?
+            std.sys.Fs.remove(jrn_path)?
+
+            // 3. Once the alias is gone, the connection recovers cleanly and sees both rows.
+            assert pl_int(mut a, "SELECT count(*) FROM t")? == 2
+        }
+    }
+}
+
+test "live writer join rejects a WAL or journal linked during rollback refresh retry" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlFsMem } {
+        provide { PlFs } {
+            let tmp = std.r#test.TempDir.with_prefix("bsq-pl-live-alias")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let path = "$dir/db"
+            let wal = "$path-wal"
+            let journal = "$path-journal"
+            let shm = "$path-shm"
+            let alias = "$dir/outside"
+            let a = Database.open_writer(path, dir)?
+            defer Database.close(move a)
+            let _ = a.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(1)")?
+            let b = Database.open_writer(path, dir)?
+            defer Database.close(move b)
+            let _ = b.exec("PRAGMA journal_mode=WAL; INSERT INTO t VALUES(2)")?
+            assert b.session.pager.lease.guard is .Live(_)
+            assert !b.session.pager.read_lock_held
+            std.sys.Fs.write(journal, [])?
+            // An admitted join would have to install a new positive read mark.
+            {
+                let fd = std.sys.Fs.open(shm, .ReadWrite)?
+                defer std.sys.close_quiet(move fd)
+                for i in 1..GUARD_SHM_READERS {
+                    guard_write_u32(fd, GUARD_SHM_MARKS + i * 4, GUARD_MARK_UNUSED)?
+                }
+            }
+            let before = std.sys.Fs.read(shm)?
+            a.set_busy_timeout(std.time.millis(200))
+            let targets: [str; 2] = [wal.clone(), journal.clone()]
+            for target in targets {
+                let target_before = std.sys.Fs.read(target)?
+                PlFsCtrl.reset_fault(0)
+                PlFsCtrl.set_lock_faults(false, false, false, 1)
+                // The first recovery-lock attempt forces a retry. Add the
+                // alias only after the real shared DMS lock succeeds.
+                PlFsCtrl.set_dms_link(alias, target)
+                let result = try refresh_rollback_pager(mut a.session.pager, false)
+                assert PlFsCtrl.recover_hits() == 1
+                PlFsCtrl.reset_fault(0)
+                assert std.sys.Fs.stat(alias)?.nlink == 2
+                assert result is .Err(.Io)
+                assert std.sys.Fs.read(shm)? == before
+                assert std.sys.Fs.read(alias)? == target_before
+                assert a.session.pager.files.shm is .None && a.session.pager.main_lock is .None
+                assert !(a.session.pager.phase is .Poisoned)
+                std.sys.Fs.remove(alias)?
+            }
+            assert pl_int(mut a, "SELECT count(*) FROM t")? == 2
+        }
+    }
+}
+
+test "orphan wal or shm rejected on shared rollback refresh without poisoning" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-pl-owr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let db_path = "$dir/db"
+        let wal_path = "$db_path-wal"
+        let shm_path = "$db_path-shm"
+        let a = Database.open_writer(db_path, dir)?
+        defer Database.close(move a)
+        let _ = a.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(11);")?
+        let ro = Database.open(db_path)?
+        defer Database.close(move ro)
+        assert pl_int(mut ro, "SELECT x FROM t")? == 11
+
+        // Place a non-empty -wal beside an unchanged (1,1) header.
+        let junk: Vec<u8> = []
+        for _ in 0..64 { junk.push(1u8) }
+        std.sys.Fs.write(wal_path, junk)?
+        assert (try refresh_rollback_pager(mut a.session.pager, false)) is .Err(.Busy)
+        assert (try ro.query("SELECT x FROM t")) is .Err(.Busy)
+        assert !(a.session.pager.phase is .Poisoned) && !(ro.session.pager.phase is .Poisoned)
+        assert a.session.pager.main_lock is .None && ro.session.pager.main_lock is .None
+        std.sys.Fs.remove(wal_path)?
+
+        // Place an orphan -shm beside an unchanged (1,1) header.
+        std.sys.Fs.write(shm_path, junk)?
+        assert (try refresh_rollback_pager(mut a.session.pager, false)) is .Err(.Busy)
+        assert (try ro.query("SELECT x FROM t")) is .Err(.Busy)
+        assert !(a.session.pager.phase is .Poisoned) && !(ro.session.pager.phase is .Poisoned)
+        std.sys.Fs.remove(shm_path)?
+
+        // Once removed, shared reads succeed again.
+        assert pl_int(mut a, "SELECT x FROM t")? == 11
+        assert pl_int(mut ro, "SELECT x FROM t")? == 11
+    }
+}
+
+test "truncating a 512-byte database to zero while idle resets virtual pool geometry" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-pl-tr0")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let db_path = "$dir/db"
+        let a = Database.open_writer(db_path, dir)?
+        defer Database.close(move a)
+        let _ = a.exec("PRAGMA page_size=512; CREATE TABLE t(x INT); INSERT INTO t VALUES(9);")?
+        assert a.session.pager.pool.geometry.size == 512
+        assert a.session.pager.main_lock is .None
+
+        let ro = Database.open(db_path)?
+        defer Database.close(move ro)
+        assert ro.session.pager.pool.geometry.size == 512
+
+        // Truncate the same inode to zero bytes while both connections are idle.
+        let fd = std.sys.Fs.open(db_path, .ReadWrite)?
+        let tr = try std.sys.Fs.truncate(fd, 0)
+        std.sys.close_quiet(move fd)
+        if tr is .Err(e) { fail e }
+
+        assert pl_int(mut ro, "SELECT count(*) FROM sqlite_master")? == 0
+        assert ro.session.pager.snap.base is .Virtual
+        assert ro.session.pager.pool.geometry.size == 4096
+
+        assert pl_int(mut a, "SELECT count(*) FROM sqlite_master")? == 0
+        assert a.session.pager.snap.base is .Virtual
+        assert a.session.pager.pool.geometry.size == 4096
+        let _ = a.exec("CREATE TABLE u(y INT); INSERT INTO u VALUES(27);")?
+        assert pl_int(mut ro, "SELECT y FROM u")? == 27
+    }
+}
+
+test "idle watch writer follows peer journal retirement and empty-main wal switch" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-pl-iw")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // 1. Writer opened on an existing zero-length main stays .Watch and follows WAL switch.
+        let db_empty = "$dir/empty.db"
+        std.sys.Fs.write(db_empty, [])?
+        let w_one = Database.open_writer(db_empty, dir)?
+        defer Database.close(move w_one)
+        assert w_one.session.pager.lease.guard is .Watch && w_one.session.pager.main_lock is .None
+        let peer = Database.open_writer(db_empty, dir)?
+        defer Database.close(move peer)
+        let _ = peer.exec("PRAGMA journal_mode=WAL; CREATE TABLE k(v INT); INSERT INTO k VALUES(55);")?
+        assert pl_int(mut w_one, "SELECT v FROM k")? == 55
+        assert w_one.session.pager.lease.guard is .Live
+        assert !w_one.shm.is_empty_linear()
+
+        // 2. Direct stream adopts peer WAL and populates the shared index map too.
+        let db_str = "$dir/stream.db"
+        let s_one = Database.open_writer(db_str, dir)?
+        defer Database.close(move s_one)
+        let _ = s_one.exec("CREATE TABLE q(v INT); INSERT INTO q VALUES(3);")?
+        let s_two = Database.open_writer(db_str, dir)?
+        defer Database.close(move s_two)
+        let _ = s_two.exec("PRAGMA journal_mode=WAL; INSERT INTO q VALUES(4);")?
+        let sink = std.sys.Fs.open("$dir/out.tsv", .CreateNew)?
+        defer std.sys.close_quiet(move sink)
+        let out = s_one.write_tsv("SELECT sum(v) FROM q", false, sink.borrow().raw_fd())?
+        assert out.rows == 1
+        assert !s_one.shm.is_empty_linear()
+    }
+
+    // 3. Idle .Watch writer after loading a hot journal follows peer retirement via check_lease.
+    provide { std.sys.MemFs } {
+        let original = numbered_pages(12)?
+        lp_seed("/db", original.view_of())?
+        let w = acquire("/db", .Exclusive, "/")?
+        defer Pager.close(move w)
+        enable_rollback_dynamic(mut w)
+        w.main_lock = .None
+        w.read_lock_held = false
+        let jw = lp_open("/db", "/", 4)?
+        let touch: Vec<u32> = [2, 11]
+        let batch = uj_seal_pages(mut jw, touch.view_of())?
+        let armed = try arm_undo(mut jw, batch, .Default)
+        abort_sealed(mut jw, move batch)
+        Pager.close(move jw)
+        assert armed is .Ok
+        uj_damage("/db", 12 * 512 - 1)?
+        assert refresh_rollback_pager(mut w, false)?
+        assert w.snap.base is .Recovered && w.lease.guard is .Watch
+        release_tx_locks(mut w)
+        assert w.main_lock is .None
+        // Peer recovers and deletes the hot journal while w is idle.
+        let rec = acquire("/db", .Exclusive, "/")?
+        restore_hot(mut rec)?
+        Pager.close(move rec)
+        assert !std.sys.Fs.exists("/db-journal")?
+        // check_lease and check_read_lease must defer obsolete sidecar check for idle .Watch.
+        check_lease(w)?
+        check_read_lease(w)?
+        assert refresh_rollback_pager(mut w, false)?
+        assert w.snap.base is .Main && w.lease.guard is .Private
+        release_tx_locks(mut w)
+    }
+}
+
+test "parked locking_mode normal refreshes prepare across delete to wal transition" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-pl-pw")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let db_path = "$dir/db"
+        let a = Database.open_writer(db_path, dir)?
+        defer Database.close(move a)
+        let _ = a.exec("CREATE TABLE t_a(x INT); INSERT INTO t_a VALUES(1);")?
+        let b = Database.open_writer(db_path, dir)?
+        defer Database.close(move b)
+
+        assert pl_text_eq(mut a, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let st_norm = a.prepare("PRAGMA locking_mode=NORMAL")?
+        let run = try {
+            assert st_norm.step(mut a)? == .Row
+            assert a.active_writer != 0 && a.active_readers == 0 && a.session.pager.main_lock is .None
+
+            // Peer switches to WAL; first prepare adopts WAL and releases its temporary read mark.
+            let _ = b.exec("PRAGMA journal_mode=WAL; INSERT INTO t_a VALUES(2);")?
+            let st_first = a.prepare("SELECT count(*) FROM t_a")?
+            pl_finish(move st_first, mut a)?
+            assert a.session.pager.lease.guard is .Live && !a.session.pager.read_lock_held
+
+            // Peer creates new tables while no read mark is held; both prepare() and
+            // prepare_owned_next() must refresh under a temporary WAL read mark and release it.
+            let _ = b.exec("CREATE TABLE t_b(y INT); INSERT INTO t_b VALUES(88);")?
+            let st_second = a.prepare("SELECT y FROM t_b")?
+            let res_second = try {
+                assert !a.session.pager.read_lock_held
+                let _ = b.exec("CREATE TABLE t_c(z INT); INSERT INTO t_c VALUES(99);")?
+                let tail = 0u64
+                let st_third_opt = prepare_owned_next(mut a, "SELECT z FROM t_c;", mut tail)?
+                match move st_third_opt {
+                    .None => fail Error.Corrupt,
+                    .Some(st_third) => {
+                        let res_third = try {
+                            assert !a.session.pager.read_lock_held
+                            assert pl_step_int(mut st_second, mut a)? == 88
+                            assert a.session.pager.read_lock_held
+                            assert pl_step_int(mut st_third, mut a)? == 99
+                        }
+                        pl_finish(move st_third, mut a)?
+                        if res_third is .Err(e) { fail e }
+                    }
+                }
+            }
+            pl_finish(move st_second, mut a)?
+            if res_second is .Err(e) { fail e }
+        }
+        pl_finish(move st_norm, mut a)?
+        if run is .Err(e) { fail e }
+        assert a.active_writer == 0 && !a.session.pager.read_lock_held
+    }
+}
+
+test "missing shm contention retries without poisoning and closes new descriptor" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlFsMem } {
+        provide { PlFs } {
+            let tmp = std.r#test.TempDir.with_prefix("bsq-pl-ms")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let db_path = "$dir/db"
+            let shm_path = "$db_path-shm"
+
+            let a = Database.open_writer(db_path, dir)?
+            defer Database.close(move a)
+            let _ = a.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(1);")?
+            let b = Database.open_writer(db_path, dir)?
+            let br = try b.exec("PRAGMA journal_mode=WAL; INSERT INTO t VALUES(2);")
+            Database.close(move b)
+            if br is .Err(e) { fail e }
+            let _ = try std.sys.Fs.remove(shm_path)
+            assert !std.sys.Fs.exists(shm_path)?
+
+            // Contention when -shm is absent must return Busy without poisoning and close shm.
+            a.set_busy_timeout(std.time.millis(0))
+            PlFsCtrl.reset_fault(0)
+            PlFsCtrl.set_lock_faults(false, false, false, 1)
+            let busy = try refresh_rollback_pager(mut a.session.pager, false)
+            PlFsCtrl.reset_fault(0)
+            assert busy is .Err(.Busy)
+            assert !(a.session.pager.phase is .Poisoned)
+            assert a.session.pager.files.shm is .None
+            assert a.session.pager.main_lock is .None
+
+            // With a deadline, two transient Busy faults retry through attach_index and succeed.
+            let _ = try std.sys.Fs.remove(shm_path)
+            a.set_busy_timeout(std.time.millis(200))
+            PlFsCtrl.set_lock_faults(false, false, false, 2)
+            assert pl_int(mut a, "SELECT count(*) FROM t")? == 2
+            let hits = PlFsCtrl.recover_hits()
+            PlFsCtrl.reset_fault(0)
+            assert hits == 2
+            assert a.session.pager.lease.guard is .Live
+        }
+    }
+}
+
+test "main lock partial acquisition unlock failure reports lost and poisons pager" {
+    if std.os.target_os() == 1u8 || std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlFsMem } {
+        provide { PlFs } {
+            let tmp = std.r#test.TempDir.with_prefix("bsq-pl-ul")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+
+            // Direct shared acquisition .Lost closes main immediately so a peer writes before close.
+            let db_one = "$dir/one.db"
+            let a = Database.open_writer(db_one, dir)?
+            defer Database.close(move a)
+            let _ = a.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(1);")?
+            let .Some(main) = a.session.pager.files.main else { fail Error.Io }
+
+            PlFsCtrl.reset_fault(0)
+            PlFsCtrl.set_lock_faults(false, true, true, 0)
+            let tried = guard_try_main_lock(main.raw, false)?
+            assert tried == .Lost
+            PlFsCtrl.reset_fault(0)
+            assert guard_unlock_try(main.raw, GUARD_LOCK_START, GUARD_LOCK_LEN)
+
+            PlFsCtrl.set_lock_faults(false, true, true, 0)
+            let acq = try acquire_rollback_from_idle(mut a.session.pager, main, false, 0)
+            assert acq is .Err(.Io)
+            assert a.session.pager.phase is .Poisoned
+            assert !a.session.pager.lock_exclusive_mode
+            assert a.session.pager.files.main is .None
+            assert a.session.pager.main_lock is .None
+            assert !a.session.pager.read_lock_held
+            // Even while range unlock faults remain active, closing main already released the lock.
+            {
+                let probe = std.sys.Fs.open(db_one, .ReadWrite)?
+                defer std.sys.close_quiet(move probe)
+                assert guard_try_slot(probe.borrow().raw_fd(), .RangeExclusive { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+            }
+            PlFsCtrl.reset_fault(0)
+            let b = Database.open_writer(db_one, dir)?
+            defer Database.close(move b)
+            let _ = b.exec("INSERT INTO t VALUES(2);")?
+            assert pl_int(mut b, "SELECT sum(x) FROM t")? == 3
+
+            // Exclusive acquisition .Lost clears lock_exclusive_mode and unblocks peers before close.
+            let db_two = "$dir/two.db"
+            let a2 = Database.open_writer(db_two, dir)?
+            defer Database.close(move a2)
+            let _ = a2.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(10);")?
+            let .Some(main2) = a2.session.pager.files.main else { fail Error.Io }
+            a2.session.pager.lock_exclusive_mode = true
+            PlFsCtrl.set_lock_faults(false, true, true, 0)
+            let acq2 = try acquire_rollback_from_idle(mut a2.session.pager, main2, true, 0)
+            PlFsCtrl.reset_fault(0)
+            assert acq2 is .Err(.Io)
+            assert a2.session.pager.phase is .Poisoned
+            assert !a2.session.pager.lock_exclusive_mode
+            assert a2.session.pager.files.main is .None
+            let b2 = Database.open_writer(db_two, dir)?
+            defer Database.close(move b2)
+            let _ = b2.exec("INSERT INTO t VALUES(20);")?
+            assert pl_int(mut b2, "SELECT sum(x) FROM t")? == 30
+
+            // WAL-probe .Lost and guard_unlock_main failure paths both close main and unblock peers.
+            let db_three = "$dir/three.db"
+            let a3 = Database.open_writer(db_three, dir)?
+            defer Database.close(move a3)
+            let _ = a3.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(4);")?
+            let .Some(main3) = a3.session.pager.files.main else { fail Error.Io }
+            {
+                let peer = std.sys.Fs.open(db_three, .Read)?
+                defer std.sys.close_quiet(move peer)
+                assert guard_try_slot(peer.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+                a3.session.pager.lock_exclusive_mode = true
+                PlFsCtrl.set_lock_faults(false, true, true, 0)
+                let acq3 = try acquire_rollback_from_idle(mut a3.session.pager, main3, true, 0)
+                PlFsCtrl.reset_fault(0)
+                assert acq3 is .Err(.Io)
+                assert a3.session.pager.phase is .Poisoned
+                assert !a3.session.pager.lock_exclusive_mode
+                assert a3.session.pager.files.main is .None
+            }
+            let b3 = Database.open_writer(db_three, dir)?
+            defer Database.close(move b3)
+            let _ = b3.exec("INSERT INTO t VALUES(5);")?
+            assert pl_int(mut b3, "SELECT sum(x) FROM t")? == 9
+
+            let db_four = "$dir/four.db"
+            let a4 = Database.open_writer(db_four, dir)?
+            defer Database.close(move a4)
+            let _ = a4.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(6);")?
+            let .Some(main4) = a4.session.pager.files.main else { fail Error.Io }
+            {
+                let peer = std.sys.Fs.open(db_four, .Read)?
+                defer std.sys.close_quiet(move peer)
+                assert guard_try_slot(peer.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+                a4.session.pager.lock_exclusive_mode = true
+                PlFsCtrl.set_lock_faults(false, false, true, 0)
+                let acq4 = try acquire_rollback_from_idle(mut a4.session.pager, main4, true, 0)
+                PlFsCtrl.reset_fault(0)
+                assert acq4 is .Err(.Io)
+                assert a4.session.pager.phase is .Poisoned
+                assert !a4.session.pager.lock_exclusive_mode
+                assert a4.session.pager.files.main is .None
+            }
+            let b4 = Database.open_writer(db_four, dir)?
+            defer Database.close(move b4)
+            let _ = b4.exec("INSERT INTO t VALUES(7);")?
+            assert pl_int(mut b4, "SELECT sum(x) FROM t")? == 13
+        }
+    }
+}
+
+test "autocommit reindex reloads catalog before releasing lock" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlFsMem } {
+        provide { PlFs } {
+            let tmp = std.r#test.TempDir.with_prefix("bsq-pl-rx")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let db_path = "$dir/db"
+            let a = Database.open_writer(db_path, dir)?
+            defer Database.close(move a)
+            let _ = a.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); CREATE INDEX idx_v ON t(v); INSERT INTO t VALUES(1, 10), (2, 20), (3, 30);")?
+
+            PlFsCtrl.reset_fault(0)
+            PlFsCtrl.start_read_track()
+            let _ = a.exec("REINDEX;")?
+            let after = PlFsCtrl.reads_unlocked()
+            PlFsCtrl.reset_fault(0)
+            assert after == 0
+            assert catalog_current(a.session)
+            assert a.session.pager.main_lock is .None
+            assert pl_int(mut a, "SELECT k FROM t WHERE v = 20")? == 2
+        }
+    }
+}
+
+test "failed wal downgrade releases exclusive main lock and poisoned idle-locked wal drops guard" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlFsMem } {
+        provide { PlFs } {
+            let tmp = std.r#test.TempDir.with_prefix("bsq-pl-wd")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+
+            // 1. DELETE -> WAL publishes (2,2) then fails -shm creation; main lock must not strand.
+            let db_one = "$dir/first.db"
+            let a = Database.open_writer(db_one, dir)?
+            defer Database.close(move a)
+            let _ = a.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(7);")?
+            PlFsCtrl.reset_fault(0)
+            PlFsCtrl.set_lock_faults(true, false, false, 0)
+            let sw = try a.exec("PRAGMA journal_mode=WAL;")
+            PlFsCtrl.reset_fault(0)
+            assert sw is .Err(.Io)
+            assert a.session.pager.phase is .Poisoned
+            assert a.session.pager.main_lock is .None
+            assert a.session.pager.files.shm is .None
+            // Peer can open, read and write immediately while `a` is still open.
+            let b = Database.open_writer(db_one, dir)?
+            defer Database.close(move b)
+            let _ = b.exec("INSERT INTO t VALUES(8);")?
+            assert pl_int(mut b, "SELECT sum(x) FROM t")? == 15
+
+            // 2. Poisoning an already-exclusive WAL connection (IdleLocked) releases both guards.
+            let db_two = "$dir/second.db"
+            let w = Database.open_writer(db_two, dir)?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA journal_mode=WAL; CREATE TABLE u(x INT); INSERT INTO u VALUES(3);")?
+            assert pl_text_eq(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+            assert w.session.pager.lease.guard is .IdleLocked
+            let probe = try Database.open_writer(db_two, dir)
+            let blocked = match move probe {
+                .Ok(bad) => { Database.close(move bad); false }
+                .Err(.Busy) => true,
+                .Err(e) => fail e,
+            }
+            assert blocked
+            w.session.pager.phase = .Poisoned
+            release_tx_locks(mut w.session.pager)
+            assert !w.session.pager.lock_exclusive_mode
+            assert !(w.session.pager.lease.guard is .IdleLocked)
+            assert w.session.pager.main_lock is .None
+            // Peer can immediately open, read and write while `w` stays open.
+            let c = Database.open_writer(db_two, dir)?
+            defer Database.close(move c)
+            let _ = c.exec("INSERT INTO u VALUES(4);")?
+            assert pl_int(mut c, "SELECT sum(x) FROM u")? == 7
+        }
+    }
+}
+
+test "first-owner sole-main check stays enforced across retries after empty shm creation" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-pl-so")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let db_path = "$dir/db"
+        let shm_path = "$db_path-shm"
+
+        let a = Database.open_writer(db_path, dir)?
+        defer Database.close(move a)
+        let _ = a.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(1);")?
+        let b = Database.open_writer(db_path, dir)?
+        let br = try b.exec("PRAGMA journal_mode=WAL; INSERT INTO t VALUES(2);")
+        Database.close(move b)
+        if br is .Err(e) { fail e }
+        let _ = try std.sys.Fs.remove(shm_path)
+        assert !std.sys.Fs.exists(shm_path)?
+
+        // Simulate a peer retaining a renamed index by holding a shared main range lock.
+        {
+            let peer = std.sys.Fs.open(db_path, .Read)?
+            defer std.sys.close_quiet(move peer)
+            assert guard_try_slot(peer.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+
+            a.set_busy_timeout(std.time.millis(20))
+            let first = try refresh_rollback_pager(mut a.session.pager, false)
+            assert first is .Err(.Busy)
+            assert !(a.session.pager.phase is .Poisoned)
+            assert a.session.pager.files.shm is .None
+            assert a.session.pager.main_lock is .None
+            assert std.sys.Fs.exists(shm_path)?
+            assert std.sys.Fs.stat(shm_path)?.len == 0
+
+            // A subsequent refresh after the deadline must still refuse recovery while peer holds main.
+            a.set_busy_timeout(std.time.millis(0))
+            let second = try refresh_rollback_pager(mut a.session.pager, false)
+            assert second is .Err(.Busy)
+            assert !(a.session.pager.phase is .Poisoned)
+            assert a.session.pager.files.shm is .None
+            assert std.sys.Fs.stat(shm_path)?.len == 0
+
+            // A fresh opener must also refuse to recover the uninitialized empty index while peer holds main.
+            let fresh = try Database.open_writer(db_path, dir)
+            let blocked = match move fresh {
+                .Ok(bad) => { Database.close(move bad); false }
+                .Err(.Busy) => true,
+                .Err(e) => fail e,
+            }
+            assert blocked
+            assert std.sys.Fs.stat(shm_path)?.len == 0
+        }
+
+        // Once the peer releases main, recovery succeeds and clears the pending check.
+        assert pl_int(mut a, "SELECT count(*) FROM t")? == 2
+        assert a.session.pager.lease.guard is .Live
+        assert a.session.pager.shm_needs_sole_owner is .None
+    }
+}
+
+test "reader unable to create shm keeps racing attachment and alone check inside retry loop" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlFsMem } {
+        provide { PlFs } {
+            let tmp = std.r#test.TempDir.with_prefix("bsq-pl-ra")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let db_path = "$dir/db"
+            let shm_path = "$db_path-shm"
+
+            let w = Database.open_writer(db_path, dir)?
+            let s1 = try w.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(1);")
+            if s1 is .Err(e) { Database.close(move w); fail e }
+            let r1 = match move (try Database.open(db_path)) {
+                .Ok(v) => v,
+                .Err(e) => { Database.close(move w); fail e }
+            }
+            defer Database.close(move r1)
+            let wr = try w.exec("PRAGMA journal_mode=WAL; INSERT INTO t VALUES(2);")
+            Database.close(move w)
+            if wr is .Err(e) { fail e }
+            let _ = try std.sys.Fs.remove(shm_path)
+
+            // When a racing creator creates -shm right as the reader's creation fails, Busy must not poison.
+            r1.set_busy_timeout(std.time.millis(0))
+            PlFsCtrl.reset_fault(0)
+            PlFsCtrl.set_lock_faults(true, false, false, 0)
+            PlFsCtrl.set_extra_faults(false, shm_path)
+            let busy = try refresh_rollback_pager(mut r1.session.pager, false)
+            PlFsCtrl.reset_fault(0)
+            assert busy is .Err(.Busy)
+            assert !(r1.session.pager.phase is .Poisoned)
+            assert r1.session.pager.files.shm is .None
+            assert r1.session.pager.main_lock is .None
+            assert std.sys.Fs.exists(shm_path)?
+
+            // With a deadline, the same race retries inside the loop and attaches cleanly.
+            let _ = try std.sys.Fs.remove(shm_path)
+            r1.set_busy_timeout(std.time.millis(200))
+            PlFsCtrl.set_lock_faults(true, false, false, 0)
+            PlFsCtrl.set_extra_faults(false, shm_path)
+            assert pl_int(mut r1, "SELECT count(*) FROM t")? == 2
+            PlFsCtrl.reset_fault(0)
+            assert r1.session.pager.lease.guard is .Live
+        }
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlFsMem } {
+        provide { PlFs } {
+            let tmp = std.r#test.TempDir.with_prefix("bsq-pl-rw")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let db_path = "$dir/db"
+            let shm_path = "$db_path-shm"
+
+            let w = Database.open_writer(db_path, dir)?
+            let s1 = try w.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(1);")
+            if s1 is .Err(e) { Database.close(move w); fail e }
+            let r = match move (try Database.open(db_path)) {
+                .Ok(v) => v,
+                .Err(e) => { Database.close(move w); fail e }
+            }
+            defer Database.close(move r)
+            let wr = try w.exec("PRAGMA journal_mode=WAL; INSERT INTO t VALUES(2);")
+            Database.close(move w)
+            if wr is .Err(e) { fail e }
+            let _ = try std.sys.Fs.remove(shm_path)
+
+            // When creation stays denied and a peer holds shared main, return Busy without poisoning.
+            r.set_busy_timeout(std.time.millis(0))
+            {
+                let peer = std.sys.Fs.open(db_path, .Read)?
+                defer std.sys.close_quiet(move peer)
+                assert guard_try_slot(peer.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+                PlFsCtrl.reset_fault(0)
+                PlFsCtrl.set_lock_faults(true, false, false, 0)
+                let contended = try refresh_rollback_pager(mut r.session.pager, false)
+                PlFsCtrl.reset_fault(0)
+                assert contended is .Err(.Busy)
+                assert !(r.session.pager.phase is .Poisoned)
+                assert r.session.pager.main_lock is .None
+            }
+
+            // Once the peer releases main, r reloads in Watch and downgrades main back to shared.
+            PlFsCtrl.reset_fault(0)
+            PlFsCtrl.set_lock_faults(true, false, false, 0)
+            assert pl_int(mut r, "SELECT count(*) FROM t")? == 2
+            PlFsCtrl.reset_fault(0)
+            assert r.session.pager.lease.guard is .Watch
+            assert r.session.pager.main_lock is .None
+            let probe = std.sys.Fs.open(db_path, .Read)?
+            defer std.sys.close_quiet(move probe)
+            assert guard_try_slot(probe.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+        }
+    }
+}
+
+test "directly opened wal refreshes prepare while wal_checkpoint is parked" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-pl-wc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let db_path = "$dir/db"
+
+        let init = Database.open_writer(db_path, dir)?
+        let ir = try init.exec("PRAGMA journal_mode=WAL; CREATE TABLE t1(x INT); INSERT INTO t1 VALUES(1);")
+        Database.close(move init)
+        if ir is .Err(e) { fail e }
+
+        let a = Database.open_writer(db_path, dir)?
+        defer Database.close(move a)
+        let b = Database.open_writer(db_path, dir)?
+        defer Database.close(move b)
+        assert pl_text_eq(mut a, "PRAGMA locking_mode=NORMAL", "normal")?
+        assert a.session.pager.lease.guard is .Live && a.session.pager.main_lock is .Shared && !a.session.pager.read_lock_held
+
+        let st_ckpt = a.prepare("PRAGMA wal_checkpoint(PASSIVE)")?
+        let run = try {
+            assert st_ckpt.step(mut a)? == .Row
+            assert a.active_writer != 0 && a.active_readers == 0
+            assert a.session.pager.main_lock is .Shared && !a.session.pager.read_lock_held && !a.session.pager.tx_write_lock
+
+            let _ = b.exec("CREATE TABLE t2(x INT); INSERT INTO t2 VALUES(42);")?
+            let st_one = prepare_owned_with(mut a, "SELECT * FROM t2", false)?
+            let res_one = try {
+                assert !a.session.pager.read_lock_held
+                let tail = 0u64
+                match move prepare_owned_next_in(mut a, "SELECT * FROM t2;", mut tail, .Normal)? {
+                    .None => fail Error.Corrupt,
+                    .Some(st_two) => {
+                        let res_two = try {
+                            assert !a.session.pager.read_lock_held
+                            let _ = b.exec("CREATE TABLE t3(x INT); INSERT INTO t3 VALUES(43);")?
+                            let tail2 = 0u64
+                            match move prepare_owned_next_in(mut a, "SELECT * FROM t3;", mut tail2, .Normal)? {
+                                .None => fail Error.Corrupt,
+                                .Some(st_three) => {
+                                    let res_three = try {
+                                        assert !a.session.pager.read_lock_held
+                                        assert pl_step_int(mut st_one, mut a)? == 42
+                                        assert a.session.pager.read_lock_held
+                                        assert pl_step_int(mut st_two, mut a)? == 42
+                                        assert pl_step_int(mut st_three, mut a)? == 43
+                                    }
+                                    pl_finish(move st_three, mut a)?
+                                    if res_three is .Err(e) { fail e }
+                                }
+                            }
+                        }
+                        pl_finish(move st_two, mut a)?
+                        if res_two is .Err(e) { fail e }
+                    }
+                }
+            }
+            pl_finish(move st_one, mut a)?
+            if res_one is .Err(e) { fail e }
+        }
+        pl_finish(move st_ckpt, mut a)?
+        if run is .Err(e) { fail e }
+        assert a.active_writer == 0 && !a.session.pager.read_lock_held
+    }
+}
+
+test "failed wal switch with pre-existing orphan empty shm releases idle-locked guard" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlFsMem } {
+        provide { PlFs } {
+            let tmp = std.r#test.TempDir.with_prefix("bsq-pl-os")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let db_path = "$dir/db"
+            let shm_path = "$db_path-shm"
+
+            let init = Database.open_writer(db_path, dir)?
+            let ir = try init.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(7);")
+            Database.close(move init)
+            if ir is .Err(e) { fail e }
+
+            let empty: Vec<u8> = []
+            std.sys.Fs.write(shm_path, empty)?
+
+            let a = Database.open_writer(db_path, dir)?
+            defer Database.close(move a)
+            assert !a.session.settings.exclusive
+            assert a.session.pager.lease.guard is .IdleLocked
+            assert a.session.pager.files.shm is .Some
+
+            PlFsCtrl.reset_fault(0)
+            PlFsCtrl.set_extra_faults(true, "")
+            let sw = try a.exec("PRAGMA journal_mode=WAL;")
+            PlFsCtrl.reset_fault(0)
+            assert sw is .Err(.Io)
+            assert a.session.pager.snap.base is .Wal
+            assert a.session.pager.phase is .Poisoned
+            assert !(a.session.pager.lease.guard is .IdleLocked)
+            assert a.session.pager.main_lock is .None
+
+            // A second connection must read and write immediately before Database.close.
+            let b = Database.open_writer(db_path, dir)?
+            defer Database.close(move b)
+            let _ = b.exec("INSERT INTO t VALUES(9);")?
+            assert pl_int(mut b, "SELECT sum(x) FROM t")? == 16
+        }
+    }
+}
+
+test "write_table reports WITHOUT option offset without subtracting across comments" {
+    assert (try write_table("CREATE TABLE t(a) WITHOUT /* c */ ROWID")) is .Err(.Sql { at: 18 })
+    assert (try write_table("CREATE TABLE t(a) STRICT, WITHOUT   /* c */ ROWID")) is .Err(.Sql { at: 26 })
+    assert (try write_table("CREATE TABLE t(a) WITHOUT ROWID, STRICT")) is .Err(.Sql { at: 18 })
+    assert (try write_table("CREATE TABLE t(a PRIMARY KEY) WITHOUT /* c */ BOGUS")) is .Err(.Sql { at: 46 })
+    assert (try write_table("CREATE TABLE t(a) WITHOUT")) is .Err(.Sql { at: 25 })
+}

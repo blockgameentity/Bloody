@@ -1,0 +1,1245 @@
+/// Package trees and cached dependencies: the cache, staging and provenance-receipt half of package
+/// loading, plus pure GitHub coordinate parsing/normalization shared by manifest parsing and
+/// package fetch, defined in the `drive-workspace` batch under `namespace blood.drive` so
+/// `drive_core` and `drive` share one canonical definition without depending on `compiler/drive/`
+/// or `compiler/emit/`. Nothing here may name a definition from a batch above `drive-workspace`.
+namespace blood.drive;
+
+pub struct PkgFault { why: str }
+
+priv fn pkg_cache_root_for(root: str, access: blood.host.CacheAccess) -> str needs { std.os.Libc } fails { PkgFault } {
+    try {
+        blood.drive_core.resolve_package_cache_for_checkout(root, access)?
+    } catch {
+        err => fail PkgFault { why: err.message() }
+    }
+}
+
+/// Resolves the package cache for a `blood pkg` operation. Keeps an existing owner-owned readable
+/// explicit `BLOOD_PKG_CACHE` even when `access` is `.ReadWrite` so warm read-only caches work and
+/// writes fail with the publication-boundary read-only diagnostic.
+priv fn pkg_cache_root_for_op(root: str, access: blood.host.CacheAccess) -> str needs { std.os.Libc } fails { PkgFault } {
+    if access is .ReadWrite && blood.drive_core.env_text("BLOOD_PKG_CACHE") != "" {
+        let ro = pkg_cache_root_for(root, .ReadOnly)?
+        let st = std.sys.zero_stat()
+        if std.os.lstat_code(ro, mut st) == 0 { return ro }
+    }
+    pkg_cache_root_for(root, access)?
+}
+
+priv fn pkg_locked_symbols_cache_for(flavor: std.path.PathFlavor, root: str, image: blood.Hash, verify: bool) -> Option<(str, blood.Hash)> {
+    let is_abs = match flavor {
+        std.path.PathFlavor.Posix => std.path.is_abs_in(std.path.PathFlavor.Posix, root)
+        std.path.PathFlavor.Windows => std.path.is_fully_qualified_win(root)
+    }
+    if !is_abs { return Option<(str, blood.Hash)>.None }
+    blood.drive_core.pkg_symbols_cache(root, image, verify)
+}
+
+/// The FFI summary cache a locked load's gate reads: `<pkg cache>/ffi-symbols`, beside the trees
+/// and provenance receipts only the local fetcher writes, keyed by the caller's startup-resolved
+/// executable image digest (`BinaryIdentity.image`). Returns `None` for an empty, non-absolute, or
+/// non-writable cache root, a zero `image`, or when `VerifyMode` is not `Remember`, so callers
+/// parse every source instead.
+pub fn pkg_locked_symbols_cache(cache: str, image: blood.Hash) -> Option<(str, blood.Hash)> needs { std.os.Libc } {
+    let verify = !(blood.drive_core.VerifyMode.from_env() is .Remember)
+    let resolved = pkg_locked_symbols_cache_for(std.path.host_flavor(), cache, image, verify) ?? return .None
+    if !blood.drive_core.is_cache_dir_usable(cache, [], .ReadWrite) { return .None }
+    .Some(resolved)
+}
+
+/// A revision or URL argument: no leading `-`, and no byte a shell, a C string or an argv word
+/// would read as an end, a separator or whitespace.
+pub fn pkg_arg_ok(s: str) -> bool {
+    if s == "" || s.starts_with("-") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b == 127u8 { return false }
+    }
+    true
+}
+
+/// Parsed and validated `github:owner/repo[@ref]` package coordinate.
+@derive(Eq, Show)
+pub struct GitHubSpec {
+    owner: str,
+    repo: str,
+    url: str,
+    git_ref: Option<str>,
+}
+
+/// Whether `seg` is a valid GitHub owner or repository segment (`[A-Za-z0-9._-]`, non-empty, no
+/// leading `-` or `.`, no trailing `.`, and no `..`).
+priv fn pkg_github_segment_ok(seg: str) -> bool {
+    if seg == "" { return false }
+    let first = seg.byte(0)
+    let last = seg.byte(seg.len() - 1)
+    if first == '-' || first == '.' || last == '.' { return false }
+    if seg.contains("..") { return false }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Whether `rev` is a safe single Git revision or ref name, delegating to
+/// [[blood.drive_core.pkg_git_ref_name_ok]]: non-empty, never bare `@`, no leading `-`, no
+/// whitespace or ASCII control bytes, no leading/trailing `/`, `//`, `/.`, leading/trailing `.`,
+/// or `.lock` component suffix, and no refspec/range/glob syntax (`:`, `..`, `@{`, `\`, `*`,
+/// `?`, `[`, `~`, `^`). Keeps `HEAD` accepted.
+priv fn pkg_git_ref_ok(rev: str) -> bool {
+    blood.drive_core.pkg_git_ref_name_ok(rev)
+}
+
+/// Parse `github:owner/repo[@ref]` into a canonical `https://github.com/<owner>/<repo>.git` URL
+/// and optional revision selector. Strips an optional trailing `.git` from `repo`.
+priv fn pkg_parse_github_spec(spec: str) -> GitHubSpec fails { PkgFault } {
+    if !spec.starts_with("github:") {
+        fail PkgFault { why: "expected `github:owner/repo[@ref]` coordinate" }
+    }
+    let body = spec[7..spec.len()]
+    let at_pos = std.text.find_byte_in(body, 0, body.len(), '@')
+    let (coord, git_ref): (str, Option<str>) = if at_pos < body.len() {
+        let raw_ref = body[at_pos + 1..body.len()]
+        if !pkg_git_ref_ok(raw_ref) {
+            fail PkgFault { why: "invalid GitHub revision in coordinate: $spec" }
+        }
+        (body[0..at_pos].clone(), .Some(raw_ref.clone()))
+    } else {
+        (body.clone(), .None)
+    }
+    let slash_pos = std.text.find_byte_in(coord, 0, coord.len(), '/')
+    if slash_pos >= coord.len() {
+        fail PkgFault { why: "expected `github:owner/repo[@ref]` coordinate" }
+    }
+    let owner = coord[0..slash_pos]
+    let raw_repo = coord[slash_pos + 1..coord.len()]
+    if !pkg_github_segment_ok(owner) || !pkg_github_segment_ok(raw_repo) {
+        fail PkgFault { why: "invalid GitHub owner or repository in coordinate: $spec" }
+    }
+    let repo = if raw_repo.ends_with(".git") {
+        raw_repo[0..raw_repo.len() - 4]
+    } else {
+        raw_repo
+    }
+    if !pkg_github_segment_ok(repo) {
+        fail PkgFault { why: "invalid GitHub repository name in coordinate: $spec" }
+    }
+    GitHubSpec {
+        owner: owner.clone(),
+        repo: repo.clone(),
+        url: "https://github.com/$owner/$repo.git",
+        git_ref,
+    }
+}
+
+/// Normalize a `github:owner/repo[@ref]` URL into canonical `https://github.com/<owner>/<repo>.git`
+/// and `(rev, tag, branch)`, delegating parsing to `pkg_parse_github_spec` and matching
+/// `pkg_normalize_add_spec` (40-hex `@ref` -> `rev`, otherwise `tag`).
+pub fn pkg_normalize_github_git_source(url: str, rev: str, tag: str, branch: str) -> (str, str, str, str) fails { PkgFault } {
+    let gh = pkg_parse_github_spec(url)?
+    let (out_rev, out_tag, out_branch): (str, str, str) = match gh.git_ref {
+        Option.Some(r) => {
+            if rev != "" || tag != "" || branch != "" {
+                fail PkgFault { why: "at most one of @ref, rev, tag, or branch" }
+            }
+            if blood.drive_core.pkg_commit_sha_ok(r) {
+                (r.clone(), "", "")
+            } else {
+                ("", r.clone(), "")
+            }
+        }
+        Option.None => (rev.clone(), tag.clone(), branch.clone())
+    }
+    (gh.url, out_rev, out_tag, out_branch)
+}
+
+priv fn pkg_local_target(s: str) -> bool {
+    if (s.starts_with("/") && (s.len() < 2 || !blood.drive_core.path_is_sep(s.byte(1)))) || blood.drive_core.path_is_drive_abs(s) { return true }
+    if !s.starts_with("file://") { return false }
+    let rest = s[7..s.len()]
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '%' || b == '?' || b == '#' || b == '\\' { return false }
+    }
+    if rest.starts_with("localhost/") { rest = rest[9..rest.len()] }
+    rest.starts_with("/") && (rest.len() < 2 || !blood.drive_core.path_is_sep(rest.byte(1)))
+}
+
+/// A package source is `https` everywhere; a direct local checkout is the one exception, and only
+/// when the checkout itself asked for it.
+priv fn pkg_url_ok(url: str, allow_local: bool) -> bool {
+    if !pkg_arg_ok(url) { return false }
+    if url.starts_with("https://") { return true }
+    allow_local && pkg_local_target(url)
+}
+
+/// Official first-party Blood package catalog repository.
+pub const PKG_OFFICIAL_REPO_URL: str = "https://github.com/anomalyco/blood.git"
+
+/// Whether `url` is exactly [[PKG_OFFICIAL_REPO_URL]]. Use this instead of `==`: on x86-64-v3 a
+/// compare with the whole constant leaves its first 32 bytes (`.../anomalyco/blo`) in the constant
+/// pool beside unrelated bytes, which the release leak check reads as a private repository. Past the
+/// scheme the constant is 30 bytes, and neither 16-byte end LLVM loads for it holds `anomalyco/`.
+pub fn pkg_is_official_url(url: str) -> bool {
+    url.len() == PKG_OFFICIAL_REPO_URL.len() && url.starts_with("https://")
+        && url[8u64..url.len()] == PKG_OFFICIAL_REPO_URL[8u64..PKG_OFFICIAL_REPO_URL.len()]
+}
+
+/// Resolved official Blood package repository URL for fetching `DepSource.Blood` (never
+/// recorded in `package.lock`, which always stores `PKG_OFFICIAL_REPO_URL`).
+/// Checks `BLOOD_PKG_OFFICIAL_REPO` first, then derives `https://github.com/<repo>.git` from
+/// `BLOOD_TOOLCHAIN_REPO`, falling back to `PKG_OFFICIAL_REPO_URL`.
+pub fn pkg_official_repo_url() -> str needs { std.os.Libc } {
+    if provide { std.sys.SystemEnv } { std.sys.Env.var_non_empty("BLOOD_PKG_OFFICIAL_REPO") } is Option.Some(raw) {
+        return raw
+    }
+    if provide { std.sys.SystemEnv } { std.sys.Env.var_non_empty("BLOOD_TOOLCHAIN_REPO") } is Option.Some(repo) {
+        if repo.contains("://") || repo.starts_with("/") { return repo }
+        if repo.ends_with(".git") { return "https://github.com/$repo" }
+        return "https://github.com/${repo}.git"
+    }
+    PKG_OFFICIAL_REPO_URL
+}
+
+/// Map canonical `PKG_OFFICIAL_REPO_URL` to `pkg_official_repo_url()` for Git fetches; all other
+/// URLs pass through unchanged.
+pub fn pkg_fetch_url(url: str) -> str needs { std.os.Libc } {
+    if pkg_is_official_url(url) { return pkg_official_repo_url() }
+    url.clone()
+}
+
+pub fn pkg_allow_local() -> bool needs { std.os.Libc } { blood.drive_core.env_is_one("BLOOD_PKG_ALLOW_LOCAL") }
+
+/// A package tree's whole byte budget, so one giant file cannot make a fetch read the disk into
+/// memory before it is pinned.
+priv const PKG_TREE_MAX_BYTES: u64 = 268435456
+priv const PKG_TREE_READ_CHUNK: u64 = 65536
+/// Per-tree entry limit shared with discovery's external-tree walk.
+pub const PKG_TREE_MAX_ENTRIES: u64 = 65536u64
+
+/// Walk without following links; regular-file paths and bytes belong to the tree pin (POSIX file
+/// and directory permission bits, including execute bits, are ignored so Windows and POSIX hash
+/// one tree identically). Source trees allow and omit nested package directories; staged tree
+/// verification passes `allow_nested = false`.
+pub fn pkg_tree_at(root: str, allow_nested: bool = true) -> blood.Hash needs { std.os.Libc } fails { PkgFault } {
+    let (hash, _): (blood.Hash, bool) = pkg_tree_scan(root, allow_nested)?
+    hash
+}
+
+/// `pkg_tree_at`, and whether any entry of the tree is out of its sealed mode (`pkg_seal`): a file
+/// holding a write or group/other bit, or a directory not `0700`. The pin ignores both, so an
+/// unsealed tree hashes the same as a sealed one.
+priv fn pkg_tree_scan(root: str, allow_nested: bool) -> (blood.Hash, bool) needs { std.os.Libc } fails { PkgFault } {
+    let scans: u64 = 0u64
+    pkg_tree_scan_into(root, Option<str>.None, mut scans, allow_nested)?
+}
+
+/// Set a freshly staged directory's mode to `0700` through an `O_NOFOLLOW` descriptor so `umask`
+/// never widens a published cached tree. Windows keeps its modes.
+priv fn pkg_seal_dir_mode(path: str) needs { std.os.Libc } fails { PkgFault } {
+    if std.os.target() is .Windows { return }
+    let dir = try { std.os.DirFd.open_dir_nofollow(path)? } catch {
+        std.os.Errno { code } => fail PkgFault { why: "cannot seal package directory: errno $code" }
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    try { std.os.fchmod(dir.raw_fd(), PKG_SEAL_DIR_MODE)? } catch {
+        std.os.Errno { code } => fail PkgFault { why: "cannot seal package directory: errno $code" }
+    }
+}
+
+/// Create a staged package subdirectory and seal its mode in one step, shared by the descriptor
+/// walk and the Windows/Wasm path walk.
+priv fn pkg_tree_stage_dir(dst_dir: str) needs { std.os.Libc } fails { PkgFault } {
+    try {
+        provide { std.sys.SystemFs } { std.sys.Fs.create_dir_mode(dst_dir, PKG_SEAL_DIR_MODE)? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail PkgFault { why: "cannot stage package directory: $kind" }
+    }
+    pkg_seal_dir_mode(dst_dir)?
+}
+
+/// Stream `len` bytes from `sraw` into `hasher` with one bounded buffer, reading one byte past
+/// `len` on the final slice so a file that grew under the open descriptor fails. When `dst_raw` is
+/// `.Some(raw)`, each chunk is written to `raw` from the same buffer so the staged bytes are the
+/// exact hashed bytes without a second read.
+priv fn pkg_stream_chunks(sraw: i32, dst_raw: Option<i32>, rel: str, len: u64, mut chunk: std.bytes.Bytes, mut hasher: blood.drive_core.PkgTreeHasher) needs { std.os.Libc } fails { PkgFault, std.os.Errno } {
+    let off: u64 = 0u64
+    loop {
+        let rem = len - off
+        let last = rem < PKG_TREE_READ_CHUNK
+        let want = if last { rem + 1u64 } else { PKG_TREE_READ_CHUNK }
+        chunk.clear()
+        let got = chunk.read_at(sraw, off, want)?
+        if last {
+            if got != rem { fail PkgFault { why: "package file changed while reading: $rel" } }
+            if got > 0u64 {
+                let view = chunk.view_of()
+                hasher.write(view)
+                if dst_raw is .Some(raw) { std.os.write_raw_all(raw, view)? }
+            }
+            break
+        }
+        if got != want { fail PkgFault { why: "package file changed while reading: $rel" } }
+        let view = chunk.view_of()
+        hasher.write(view)
+        if dst_raw is .Some(raw) { std.os.write_raw_all(raw, view)? }
+        off = off + got
+    }
+}
+
+/// Create `dst_path` exclusively inside a private staging directory, stream `len` bytes from
+/// `sraw` into both `hasher` and the new file, seal it read-only on the open descriptor (POSIX),
+/// and fail closed if writing, sealing, or closing reports an error.
+priv fn pkg_stage_file(sraw: i32, dst_path: str, rel: str, len: u64, exec_bit: bool, mut chunk: std.bytes.Bytes, mut hasher: blood.drive_core.PkgTreeHasher) needs { std.os.Libc } fails { PkgFault, std.os.Errno } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let dfd = std.os.open(dst_path, flags, 384u32)?
+    let draw = dfd.borrow().raw_fd()
+    let fault: Option<PkgFault> = Option<PkgFault>.None
+    let werr: Option<std.os.Errno> = Option<std.os.Errno>.None
+    try {
+        pkg_stream_chunks(sraw, Option<i32>.Some(draw), rel, len, mut chunk, mut hasher)?
+        if !(std.os.target() is .Windows) {
+            let mode = if exec_bit { PKG_SEAL_EXEC_MODE } else { PKG_SEAL_FILE_MODE }
+            std.os.fchmod(draw, mode)?
+        }
+    } catch {
+        PkgFault { why } => fault = Option<PkgFault>.Some(PkgFault { why })
+        std.os.Errno { code } => werr = Option<std.os.Errno>.Some(std.os.Errno { code })
+    }
+    let cerr: Option<std.os.Errno> = try { std.os.close(move dfd)?; Option<std.os.Errno>.None } catch {
+        e => Option<std.os.Errno>.Some(e)
+    }
+    if fault is .Some(f) { fail f }
+    if werr is .Some(e) { fail e }
+    if cerr is .Some(e) { fail e }
+}
+
+/// Consume one opened regular-file descriptor `fd` of a package tree: verify the held descriptor
+/// is still a regular file of the enumerated length, record an unsealed mode, charge the shared
+/// byte budget, hash it, and stage it from the same descriptor when requested. Both the
+/// descriptor-anchored and path walks share this tail; `fd` is closed on every exit path.
+priv fn pkg_tree_consume_file_fd(
+    move fd: std.os.Fd,
+    rel: str,
+    enum_size: u64,
+    stage: Option<str>,
+    mut unsealed: bool,
+    mut total: u64,
+    mut chunk: std.bytes.Bytes,
+    mut hasher: blood.drive_core.PkgTreeHasher,
+) needs { std.os.Libc } fails { PkgFault, std.os.Errno, blood.drive_core.ManifestError } {
+    let raw = fd.raw
+    defer std.os.close_quiet(move fd)
+    let fst = fd.fstat()?
+    let held = std.sys.stat_meta(fst)
+    if !(held.kind is std.sys.FileKind.File) { fail PkgFault { why: "package file is not a regular file: $rel" } }
+    if held.len != enum_size { fail PkgFault { why: "package file changed while reading: $rel" } }
+    if !pkg_sealed_mode(held) { unsealed = true }
+    if held.len > PKG_TREE_MAX_BYTES - total { fail PkgFault { why: "package tree exceeds byte limit" } }
+    total = total + held.len
+    hasher.begin_entry(rel, held.len)?
+    if stage is .Some(dst) {
+        let exec_bit = (std.sys.stat_mode(fst) & 73u16) != 0u16
+        pkg_stage_file(raw, "$dst/$rel", rel, held.len, exec_bit, mut chunk, mut hasher)?
+    } else {
+        pkg_stream_chunks(raw, Option<i32>.None, rel, held.len, mut chunk, mut hasher)?
+    }
+}
+
+/// Walk `root` without following links, feed its sorted regular files through `PkgTreeHasher`, and
+/// report whether any entry in `root` is out of its sealed mode. Nested package directories are
+/// omitted when `allow_nested` is true and refused otherwise. When `stage` is `.Some(dst)`, also
+/// materialize subdirectories (`0700` on POSIX) and stream-copy+seal each regular file into `dst`
+/// in the same pass; the caller seals `dst` itself to `0700` once the digest matches.
+priv fn pkg_tree_scan_into(root: str, stage: Option<str>, mut scans: u64, allow_nested: bool = true) -> (blood.Hash, bool) needs { std.os.Libc } fails { PkgFault } {
+    pkg_tree_scan_into_with_caps(root, stage, mut scans, PKG_TREE_MAX_ENTRIES, PKG_SEAL_MAX_DEPTH, allow_nested)?
+}
+
+/// [[pkg_tree_scan_into]] with caller-supplied entry and nesting-depth caps, so tests can
+/// exercise tiny limits without building 65,536-entry or 64-deep trees.
+priv fn pkg_tree_scan_into_with_caps(root: str, stage: Option<str>, mut scans: u64, max_entries: u64, max_depth: u64, allow_nested: bool = true) -> (blood.Hash, bool) needs { std.os.Libc } fails { PkgFault } {
+    scans = scans + 1u64
+    if std.os.target() is .Windows | .Wasm {
+        pkg_tree_scan_into_path_with_caps(root, stage, max_entries, max_depth, allow_nested)?
+    } else {
+        pkg_tree_scan_into_dirfd_with_caps(root, stage, max_entries, max_depth, allow_nested)?
+    }
+}
+
+/// Opens the scanned root without following a trailing link; a regular file or symlink root is
+/// refused with the same fault the path walk reports for a non-directory.
+priv fn pkg_tree_open_root(root: str) -> std.os.DirFd needs { std.os.Libc } fails { PkgFault, std.os.Errno } {
+    // Trim trailing slashes first: POSIX resolves a trailing slash on a symlink before O_NOFOLLOW, and the trim preserves "/" and "".
+    let clean = std.path.trim_dir_in(std.path.PathFlavor.Posix, root)
+    try { std.os.DirFd.open_dir_nofollow(clean)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOTDIR || code == std.os.ELOOP {
+                fail PkgFault { why: "package cache is not a directory" }
+            }
+            fail std.os.Errno { code }
+        }
+    }
+}
+
+/// Whether open child directory `child` is a nested package, skipping it without touching its
+/// parent's seal state or budget: true only for a regular `package.blood` marker; a symlinked
+/// marker fails closed.
+priv fn pkg_tree_child_is_nested(child: std.os.DirFd, rel: str) -> bool needs { std.os.Libc } fails { PkgFault, std.os.Errno } {
+    let marker: Option<std.sys.CStat> = try {
+        Option<std.sys.CStat>.Some(child.fstatat("package.blood", std.os.AT_SYMLINK_NOFOLLOW)?)
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { Option<std.sys.CStat>.None } else { fail std.os.Errno { code } }
+    }
+    if marker is .Some(pcst) {
+        let pst = std.sys.stat_meta(pcst)
+        if pst.kind is std.sys.FileKind.Symlink {
+            fail PkgFault { why: "symlink or special file in package: $rel/package.blood" }
+        }
+        if pst.kind is std.sys.FileKind.File { return true }
+    }
+    false
+}
+
+/// Opens `name` under `parent` without following links, validates it is still a directory, and
+/// answers whether it is a nested package marker that enumeration must skip.
+priv fn pkg_tree_dir_is_nested(parent: std.os.DirFd, name: str, rel: str) -> bool needs { std.os.Libc } fails { PkgFault, std.os.Errno } {
+    let child = try { parent.open_dir_at_nofollow(name)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                fail PkgFault { why: "symlink or special file in package: $rel" }
+            }
+            fail std.os.Errno { code }
+        }
+    }
+    defer std.os.DirFd.close_quiet(move child)
+    let child_st = std.sys.stat_meta(child.borrow().fstat()?)
+    if !(child_st.kind is std.sys.FileKind.Dir) {
+        fail PkgFault { why: "symlink or special file in package: $rel" }
+    }
+    pkg_tree_child_is_nested(child, rel)?
+}
+
+/// Walks one open directory of a package tree, streaming entries through a `DirCursor`, hashing
+/// files from descriptors relative to `dir` and recursing into child directories in deterministic
+/// path order. Both `dir_count` and `file_count` are reserved during enumeration across active
+/// DFS frames, so a wide or deep tree fails at its first over-budget entry.
+priv fn pkg_tree_walk_dir(
+    dir: std.os.DirFd,
+    dir_path: str,
+    depth: u64,
+    stage: Option<str>,
+    mut unsealed: bool,
+    mut dir_count: u64,
+    mut file_count: u64,
+    mut total: u64,
+    mut chunk: std.bytes.Bytes,
+    mut dent_buf: std.bytes.Bytes,
+    mut hasher: blood.drive_core.PkgTreeHasher,
+    max_entries: u64,
+    max_depth: u64,
+    allow_nested: bool,
+) needs { std.os.Libc } fails { PkgFault, std.os.Errno, blood.drive_core.ManifestError } {
+    let keys: Vec<str> = []
+    let is_dirs: Vec<bool> = []
+    let sizes: Vec<u64> = []
+    let cursor = std.os.DirCursor.new()
+    loop {
+        let next_opt = cursor.next(dir, mut dent_buf, 8192u64)?
+        let .Some(d) = next_opt else { break }
+        let name: str = match (try std.bytes.to_str(dent_buf.view_range(d.name_off, d.name_off + d.name_len))) {
+            Result.Ok(value) => value,
+            Result.Err { .. } => {
+                // External fetched dependencies skip these entries on Linux ext4 too;
+                // non-UTF-8 names cannot match valid UTF-8 manifest native paths.
+                continue
+            }
+        }
+        let st = std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+        match st.kind {
+            std.sys.FileKind.Dir => {
+                let rel = if dir_path == "" { name.clone() } else { "$dir_path/$name" }
+                if pkg_tree_dir_is_nested(dir, name, rel)? {
+                    if !allow_nested { fail PkgFault { why: "nested package directory in staged package: $rel" } }
+                    continue
+                }
+                if dir_count >= max_entries { fail PkgFault { why: "package tree limit" } }
+                dir_count = dir_count + 1u64
+                // Trailing `/` on directory keys sorts every descendant exactly where a full-path
+                // sort would: `foo-a.blood` ('-', 45) < `foo.blood` ('.', 46) < `foo/` ('/', 47) < `foo0.blood` ('0', 48).
+                keys.push("${name}/")
+                is_dirs.push(true)
+                sizes.push(0u64)
+            }
+            std.sys.FileKind.File => {
+                if file_count >= max_entries { fail PkgFault { why: "package tree limit" } }
+                if st.len > PKG_TREE_MAX_BYTES { fail PkgFault { why: "package tree exceeds byte limit" } }
+                file_count = file_count + 1u64
+                keys.push("${name}")
+                is_dirs.push(false)
+                sizes.push(st.len)
+            }
+            _ => fail PkgFault { why: if dir_path == "" { "symlink or special file in package: ${name}" } else { "symlink or special file in package: $dir_path/${name}" } }
+        }
+    }
+    let order = blood.sort_order<str>(keys)
+    for idx in order {
+        let key = keys[idx]
+        let is_dir = is_dirs[idx]
+        let name = if is_dir { key[0u64..key.len() - 1u64].clone() } else { key.clone() }
+        let rel = if dir_path == "" { name.clone() } else { "$dir_path/$name" }
+        if is_dir {
+            pkg_tree_visit_dir(dir.borrow_dir(), name, rel, depth, stage, mut unsealed, mut dir_count, mut file_count, mut total, mut chunk, mut dent_buf, mut hasher, max_entries, max_depth, allow_nested)?
+        } else {
+            pkg_tree_visit_file(dir.borrow_dir(), name, rel, sizes[idx], stage, mut unsealed, mut total, mut chunk, mut hasher)?
+        }
+    }
+}
+
+/// Refuses a child directory at `child_depth >= max_depth`, with the staging-specific message
+/// shared by the descriptor and path walks so both reject the same tree alike.
+priv fn pkg_tree_check_depth(child_depth: u64, max_depth: u64, stage: Option<str>) fails { PkgFault } {
+    if child_depth >= max_depth {
+        if stage is .Some(_) {
+            fail PkgFault { why: "refusing to seal package directory (nesting too deep)" }
+        }
+        fail PkgFault { why: "package directory nesting too deep" }
+    }
+}
+
+/// Visits one directory entry of a package tree relative to `parent`: refuses a swap to a link,
+/// skips a nested package marker (keeping the slot reserved during enumeration), bounds depth,
+/// stages the directory when requested, and recurses through a descriptor that `defer` closes
+/// before the next sibling.
+priv fn pkg_tree_visit_dir(
+    parent: std.os.BorrowedDirFd,
+    name: str,
+    rel: str,
+    depth: u64,
+    stage: Option<str>,
+    mut unsealed: bool,
+    mut dir_count: u64,
+    mut file_count: u64,
+    mut total: u64,
+    mut chunk: std.bytes.Bytes,
+    mut dent_buf: std.bytes.Bytes,
+    mut hasher: blood.drive_core.PkgTreeHasher,
+    max_entries: u64,
+    max_depth: u64,
+    allow_nested: bool,
+) needs { std.os.Libc } fails { PkgFault, std.os.Errno, blood.drive_core.ManifestError } {
+    let child = try { parent.open_dir_at_nofollow(name)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                fail PkgFault { why: "symlink or special file in package: $rel" }
+            }
+            fail std.os.Errno { code }
+        }
+    }
+    defer std.os.DirFd.close_quiet(move child)
+    let child_st = std.sys.stat_meta(child.borrow().fstat()?)
+    if !(child_st.kind is std.sys.FileKind.Dir) {
+        fail PkgFault { why: "symlink or special file in package: $rel" }
+    }
+    if pkg_tree_child_is_nested(child, rel)? {
+        if !allow_nested { fail PkgFault { why: "nested package directory in staged package: $rel" } }
+        // Keep the reserved slot: a refund would let a visit-time marker refill dir_count while parent buffers stay live.
+        return
+    }
+    if !pkg_sealed_mode(child_st) { unsealed = true }
+    let child_depth = depth + 1u64
+    pkg_tree_check_depth(child_depth, max_depth, stage)?
+    if stage is .Some(dst) {
+        pkg_tree_stage_dir("$dst/$rel")?
+    }
+    pkg_tree_walk_dir(child, rel, child_depth, stage, mut unsealed, mut dir_count, mut file_count, mut total, mut chunk, mut dent_buf, mut hasher, max_entries, max_depth, allow_nested)?
+}
+
+/// Visits one regular file entry of a package tree relative to `parent`: opens it `O_NOFOLLOW`
+/// against the directory descriptor, checks the held descriptor's kind, length and mode, and
+/// streams or stages its bytes from that same descriptor.
+priv fn pkg_tree_visit_file(
+    parent: std.os.BorrowedDirFd,
+    name: str,
+    rel: str,
+    enum_size: u64,
+    stage: Option<str>,
+    mut unsealed: bool,
+    mut total: u64,
+    mut chunk: std.bytes.Bytes,
+    mut hasher: blood.drive_core.PkgTreeHasher,
+) needs { std.os.Libc } fails { PkgFault, std.os.Errno, blood.drive_core.ManifestError } {
+    let name_bytes = std.bytes.of_str(name)
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = parent.open_at_bytes(name_bytes.view_of(), flags, 0u32)?
+    pkg_tree_consume_file_fd(move fd, rel, enum_size, stage, mut unsealed, mut total, mut chunk, mut hasher)?
+}
+
+/// Descriptor-anchored package walk for POSIX hosts: every listing, `fstatat`, directory open and
+/// file open is relative to a held `DirFd`, so swapping an intermediate directory for a symlink
+/// cannot redirect the scan. Each helper closes its descriptor with `defer` before the next
+/// sibling, keeping at most one directory descriptor per depth level open.
+priv fn pkg_tree_scan_into_dirfd(root: str, stage: Option<str>) -> (blood.Hash, bool) needs { std.os.Libc } fails { PkgFault } {
+    pkg_tree_scan_into_dirfd_with_caps(root, stage, PKG_TREE_MAX_ENTRIES, PKG_SEAL_MAX_DEPTH)?
+}
+
+/// [[pkg_tree_scan_into_dirfd]] with explicit entry and depth caps.
+priv fn pkg_tree_scan_into_dirfd_with_caps(root: str, stage: Option<str>, max_entries: u64, max_depth: u64, allow_nested: bool = true) -> (blood.Hash, bool) needs { std.os.Libc } fails { PkgFault } {
+    let root_fd = try { pkg_tree_open_root(root)? } catch {
+        PkgFault { why } => fail PkgFault { why }
+        std.os.Errno { code } => fail PkgFault { why: if stage is .Some { "cannot stage package tree: errno $code" } else { "cannot read safe package tree $root" } }
+    }
+    pkg_tree_scan_open_dirfd(root, move root_fd, stage, max_entries, max_depth, allow_nested)?
+}
+
+priv fn pkg_tree_scan_open_dirfd(root: str, move root_fd: std.os.DirFd, stage: Option<str>, max_entries: u64, max_depth: u64, allow_nested: bool) -> (blood.Hash, bool) needs { std.os.Libc } fails { PkgFault } {
+    defer std.os.DirFd.close_quiet(move root_fd)
+    try {
+        let top = std.sys.stat_meta(root_fd.borrow().fstat()?)
+        if !(top.kind is std.sys.FileKind.Dir) { fail PkgFault { why: "package cache is not a directory" } }
+        let unsealed: bool = !pkg_sealed_mode(top)
+        let dir_count: u64 = 1u64
+        let file_count: u64 = 0u64
+        let total: u64 = 0u64
+        let chunk = std.bytes.Bytes.with_capacity(PKG_TREE_READ_CHUNK)
+        let dent_buf = std.bytes.Bytes.zeroed(8192u64)
+        let hasher = blood.drive_core.PkgTreeHasher.new()
+        pkg_tree_walk_dir(root_fd, "", 0, stage, mut unsealed, mut dir_count, mut file_count, mut total, mut chunk, mut dent_buf, mut hasher, max_entries, max_depth, allow_nested)?
+        (hasher.finish(), unsealed)
+    } catch {
+        PkgFault { why } => fail PkgFault { why }
+        std.os.Errno { code } => fail PkgFault { why: if stage is .Some { "cannot stage package tree: errno $code" } else { "cannot read safe package tree $root" } }
+        _ => fail PkgFault { why: if stage is .Some { "cannot stage safe package tree $root" } else { "cannot read safe package tree $root" } }
+    }
+}
+
+/// Path-based package walk for Windows and Wasm (where the POSIX descriptor walk is unavailable).
+priv fn pkg_tree_scan_into_path(root: str, stage: Option<str>) -> (blood.Hash, bool) needs { std.os.Libc } fails { PkgFault } {
+    pkg_tree_scan_into_path_with_caps(root, stage, PKG_TREE_MAX_ENTRIES, PKG_SEAL_MAX_DEPTH)?
+}
+
+/// Classifies one entry of the path-based package walk (from a streaming `DirCursor` on targets
+/// with directory descriptors, or the `.Wasm` `Fs.list` fallback): skips nested packages without
+/// charging the directory budget, enforces entry and depth caps while enumeration is still in
+/// progress, stages directories when requested, and queues files for the sorted hash pass.
+priv fn pkg_tree_path_visit_entry(
+    cur_path: str,
+    dir: str,
+    name: str,
+    depth: u64,
+    st: std.sys.Stat,
+    stage: Option<str>,
+    mut unsealed: bool,
+    mut files: Vec<str>,
+    mut file_sizes: Vec<u64>,
+    mut dirs: Vec<str>,
+    mut depths: Vec<u64>,
+    allow_nested: bool,
+    max_entries: u64,
+    max_depth: u64,
+) needs { std.os.Libc, std.sys.Fs } fails { PkgFault, std.sys.IoError } {
+    let rel = if dir == "" { name.clone() } else { "$dir/$name" }
+    let path = "$cur_path/$name"
+    match st.kind {
+        std.sys.FileKind.Dir => {
+            let pkg_marker: Option<std.sys.Stat> = try {
+                Option<std.sys.Stat>.Some(std.sys.Fs.stat("$path/package.blood")?)
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Option<std.sys.Stat>.None
+                std.sys.IoError { kind, path: ep } => fail std.sys.IoError { kind, path: ep }
+            }
+            if pkg_marker is .Some(pst) {
+                if pst.kind is std.sys.FileKind.Symlink {
+                    fail PkgFault { why: "symlink or special file in package: $rel/package.blood" }
+                }
+                if pst.kind is std.sys.FileKind.File {
+                    if !allow_nested { fail PkgFault { why: "nested package directory in staged package: $rel" } }
+                    return
+                }
+            }
+            if !pkg_sealed_mode(st) { unsealed = true }
+            if dirs.len() >= max_entries { fail PkgFault { why: "package tree limit" } }
+            let child_depth = depth + 1u64
+            pkg_tree_check_depth(child_depth, max_depth, stage)?
+            if stage is .Some(dst) {
+                pkg_tree_stage_dir("$dst/$rel")?
+            }
+            dirs.push(move rel)
+            depths.push(child_depth)
+        }
+        std.sys.FileKind.File => {
+            if !pkg_sealed_mode(st) { unsealed = true }
+            if files.len() >= max_entries { fail PkgFault { why: "package tree limit" } }
+            if st.len > PKG_TREE_MAX_BYTES { fail PkgFault { why: "package tree exceeds byte limit" } }
+            files.push(move rel)
+            file_sizes.push(st.len)
+        }
+        _ => fail PkgFault { why: "symlink or special file in package: $rel" }
+    }
+}
+
+/// [[pkg_tree_scan_into_path]] with explicit entry and depth caps. Non-Wasm hosts stream each
+/// directory through a `DirCursor` into one reusable 8 KiB buffer, checking the entry caps as
+/// entries arrive; only `.Wasm`, whose `DirCursor` is `ENOSYS`, falls back to `Fs.list`.
+priv fn pkg_tree_scan_into_path_with_caps(root: str, stage: Option<str>, max_entries: u64, max_depth: u64, allow_nested: bool = true) -> (blood.Hash, bool) needs { std.os.Libc } fails { PkgFault } {
+    let top = provide { std.sys.SystemFs } {
+        try { std.sys.Fs.stat(root)? } catch {
+            std.sys.IoError { kind, path } => fail PkgFault { why: "package tree $path: $kind" }
+        }
+    }
+    pkg_tree_scan_statted_path(root, top, stage, max_entries, max_depth, allow_nested)?
+}
+
+priv fn pkg_tree_scan_statted_path(root: str, top: std.sys.Stat, stage: Option<str>, max_entries: u64, max_depth: u64, allow_nested: bool) -> (blood.Hash, bool) needs { std.os.Libc } fails { PkgFault } {
+    provide { std.sys.SystemFs } { try {
+        if !(top.kind is std.sys.FileKind.Dir) { fail PkgFault { why: "package cache is not a directory" } }
+        let clean_root = std.path.trim_dir_in(std.path.host_flavor(), root)
+        let unsealed: bool = !pkg_sealed_mode(top)
+        let files: Vec<str> = []
+        let file_sizes: Vec<u64> = []
+        let dirs: Vec<str> = [""]
+        let depths: Vec<u64> = [0u64]
+        let dent_buf = std.bytes.Bytes.zeroed(8192u64)
+        let i: u64 = 0u64
+        while i < dirs.len() {
+            let dir = dirs[i].clone()
+            let depth = depths[i]
+            let cur_path = if dir == "" { "$clean_root" } else { "$clean_root/$dir" }
+            if std.os.target() is .Wasm {
+                for item in std.sys.Fs.list(cur_path)? {
+                    let st = std.sys.Fs.stat("$cur_path/${item.name}")?
+                    pkg_tree_path_visit_entry(cur_path, dir, item.name.clone(), depth, st, stage, mut unsealed, mut files, mut file_sizes, mut dirs, mut depths, allow_nested, max_entries, max_depth)?
+                }
+            } else {
+                let dfd = try { std.os.DirFd.open_dir_nofollow(cur_path)? } catch {
+                    std.os.Errno { code } => {
+                        if dir == "" && (code == std.os.ELOOP || code == std.os.ENOTDIR) {
+                            fail PkgFault { why: "package cache is not a directory" }
+                        }
+                        if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                            fail PkgFault { why: "symlink or special file in package: $dir" }
+                        }
+                        fail std.os.Errno { code }
+                    }
+                }
+                defer std.os.DirFd.close_quiet(move dfd)
+                let cursor = std.os.DirCursor.new()
+                loop {
+                    let next_opt = cursor.next(dfd, mut dent_buf, 8192u64)?
+                    let .Some(d) = next_opt else { break }
+                    let name: str = match (try std.bytes.to_str(dent_buf.view_range(d.name_off, d.name_off + d.name_len))) {
+                        Result.Ok(value) => value,
+                        Result.Err { .. } => {
+                            // External fetched dependencies skip these entries on Linux ext4 too;
+                            // non-UTF-8 names cannot match valid UTF-8 manifest native paths.
+                            continue
+                        },
+                    }
+                    let st = std.sys.Fs.stat("$cur_path/$name")?
+                    pkg_tree_path_visit_entry(cur_path, dir, name, depth, st, stage, mut unsealed, mut files, mut file_sizes, mut dirs, mut depths, allow_nested, max_entries, max_depth)?
+                }
+            }
+            i = i + 1u64
+        }
+        let order = blood.sort_order<str>(files)
+        let hasher = blood.drive_core.PkgTreeHasher.new()
+        let chunk = std.bytes.Bytes.with_capacity(PKG_TREE_READ_CHUNK)
+        let total: u64 = 0u64
+        for idx in order {
+            let rel = files[idx]
+            let enum_size = file_sizes[idx]
+            let path = "$clean_root/$rel"
+            // The bytes come from this descriptor, never a second look at the path: a file
+            // swapped after the `lstat` is judged by its own kind and length (and rejected if
+            // `fstat` length differs from enumeration), and `O_NOFOLLOW` blocks a swapped-in
+            // link; `O_NONBLOCK` keeps a swapped-in FIFO from holding the open hostage.
+            let fd = std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)?
+            pkg_tree_consume_file_fd(move fd, rel, enum_size, stage, mut unsealed, mut total, mut chunk, mut hasher)?
+        }
+        (hasher.finish(), unsealed)
+    } catch {
+        PkgFault { why } => fail PkgFault { why }
+        std.sys.IoError { kind, path } => fail PkgFault { why: "package tree $path: $kind" }
+        std.os.Errno { code } => fail PkgFault { why: if stage is .Some { "cannot stage package tree: errno $code" } else { "cannot read safe package tree $root" } }
+        _ => fail PkgFault { why: if stage is .Some { "cannot stage safe package tree $root" } else { "cannot read safe package tree $root" } }
+    } }
+}
+
+/// Whether a sealed package directory's permission bits equal `PKG_SEAL_DIR_MODE` (`0o700`).
+pub fn pkg_sealed_dir_mode(mode: u16) -> bool {
+    (mode.to_u32() & PKG_SEAL_PERM_MASK) == PKG_SEAL_DIR_MODE
+}
+
+/// Whether a sealed package file's permission bits equal `PKG_SEAL_FILE_MODE` (`0o400`) or
+/// `PKG_SEAL_EXEC_MODE` (`0o500`).
+pub fn pkg_sealed_file_mode(mode: u16) -> bool {
+    let perm = mode.to_u32() & PKG_SEAL_PERM_MASK
+    perm == PKG_SEAL_FILE_MODE || perm == PKG_SEAL_EXEC_MODE
+}
+
+/// A sealed entry's mode: a directory `0o700`, a file `0o400` or `0o500`.
+priv fn pkg_sealed_mode(st: std.sys.Stat) -> bool {
+    if st.kind is std.sys.FileKind.Dir { pkg_sealed_dir_mode(st.mode) } else { pkg_sealed_file_mode(st.mode) }
+}
+
+/// Opens (POSIX) or stats (Windows/Wasm) `path` once and hashes that tree, returning `.Err(why)`
+/// solely when the initial root lookup reports strict absence (`ENOENT` / `NotFound`).
+priv fn pkg_cached_scan_path(path: str) -> Result<blood.Hash, str> needs { std.os.Libc } fails { PkgFault } {
+    if std.os.target() is .Windows | .Wasm {
+        let top = match (provide { std.sys.SystemFs } { try std.sys.Fs.stat(path) }) {
+            .Ok(st) => st
+            .Err(std.sys.IoError { kind, path: err_path }) => {
+                let why = "package tree $err_path: $kind"
+                if kind is std.sys.IoKind.NotFound { return .Err(why) }
+                fail PkgFault { why }
+            }
+        }
+        let (h, _) = pkg_tree_scan_statted_path(path, top, Option<str>.None, PKG_TREE_MAX_ENTRIES, PKG_SEAL_MAX_DEPTH, false)?
+        return .Ok(h)
+    }
+    let opened: Result<std.os.DirFd, str> = try { .Ok(pkg_tree_open_root(path)?) } catch {
+        PkgFault { why } => fail PkgFault { why }
+        std.os.Errno { code } => {
+            let why = "cannot read safe package tree $path"
+            if code == std.os.ENOENT { .Err(why) } else { fail PkgFault { why } }
+        }
+    }
+    match opened {
+        .Err(why) => .Err(why)
+        .Ok(root_fd) => {
+            let (h, _) = pkg_tree_scan_open_dirfd(path, move root_fd, Option<str>.None, PKG_TREE_MAX_ENTRIES, PKG_SEAL_MAX_DEPTH, false)?
+            .Ok(h)
+        }
+    }
+}
+
+priv fn pkg_cached_status_at(path: str, hash: str) -> PkgCacheEntry needs { std.os.Libc } fails { PkgFault } {
+    let scanned = try { pkg_cached_scan_path(path)? } catch {
+        PkgFault { why } => {
+            if why.starts_with("nested package directory in staged package: ") {
+                fail PkgFault { why: "$why; remove legacy cache entry $path and run blood pkg fetch to restage it" }
+            }
+            fail PkgFault { why }
+        }
+    }
+    let got = match scanned {
+        .Ok(h) => h
+        .Err(why) => return .Missing { why }
+    }
+    if "blake3:${got.hex()}" != hash { fail PkgFault { why: "package hash mismatch: $path" } }
+    .Ready { path: path.clone() }
+}
+
+pub fn pkg_cached(cache: str, hash: str) -> str needs { std.os.Libc } fails { PkgFault } {
+    if !blood.drive_core.pkg_pin_hash_ok(hash) { fail PkgFault { why: "invalid package hash" } }
+    match pkg_cached_status_at("$cache/${hash[7..hash.len()]}", hash)? {
+        .Ready { path } => path
+        .Missing { why } => fail PkgFault { why }
+    }
+}
+
+/// Outcome of inspecting a cached package tree or provenance receipt when strict absence
+/// (`ENOENT`) must stay distinct from invalid, unreadable, or mismatched entries.
+@derive(std.Eq, std.Show)
+pub enum PkgCacheEntry {
+    Ready { path: str },
+    Missing { why: str },
+}
+
+/// Like [[pkg_cached]], returning `.Missing` only when the cached tree path is strictly absent
+/// (`ENOENT`). Invalid hashes, symlinks, non-directories, unreadable entries, and hash mismatches
+/// still fail with `PkgFault`.
+pub fn pkg_cached_status(cache: str, hash: str) -> PkgCacheEntry needs { std.os.Libc } fails { PkgFault } {
+    if cache == "" { fail PkgFault { why: "empty package cache path" } }
+    if !blood.drive_core.pkg_pin_hash_ok(hash) { fail PkgFault { why: "invalid package hash" } }
+    pkg_cached_status_at("$cache/${hash[7..hash.len()]}", hash)?
+}
+
+priv const PKG_SEAL_MAX_DEPTH: u64 = 64u64
+priv const PKG_SEAL_DIR_MODE: u32 = 0o700
+priv const PKG_SEAL_FILE_MODE: u32 = 0o400
+priv const PKG_SEAL_EXEC_MODE: u32 = 0o500
+priv const PKG_SEAL_MODE_MASK: u32 = 0o7777
+priv const PKG_SEAL_PERM_MASK: u32 = 0o777
+priv const PKG_SEAL_EXEC_MASK: u32 = 0o111
+priv const PKG_SEAL_OWNER_RX: u32 = 0o500
+
+priv fn pkg_seal_path_is_symlink(path: str) -> bool needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    std.os.lstat_code(path, mut st) == 0 && std.sys.stat_meta(st).kind is std.sys.FileKind.Symlink
+}
+
+priv fn pkg_seal_entry_is_symlink(dir: std.os.DirFd, buf: std.bytes.Bytes, off: u64, len: u64) -> bool needs { std.os.Libc } {
+    let cst = std.sys.zero_stat()
+    try {
+        dir.fstatat_in(buf, off, len, mut cst, std.os.AT_SYMLINK_NOFOLLOW)?
+        std.sys.stat_meta(cst).kind is std.sys.FileKind.Symlink
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+priv fn pkg_seal_file_at(dir: std.os.DirFd, name: [u8]) needs { std.os.Libc } fails { PkgFault } {
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let f = try { dir.open_at_bytes(name, flags, 0u32)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ELOOP {
+                fail PkgFault { why: "refusing to seal symbolic link in package" }
+            }
+            fail PkgFault { why: "cannot seal package file: errno $code" }
+        }
+    }
+    defer std.os.close_quiet(move f)
+    let st = try { f.borrow().fstat()? } catch {
+        std.os.Errno { code } => fail PkgFault { why: "cannot seal package file: errno $code" }
+    }
+    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.File) {
+        fail PkgFault { why: "refusing to seal non-regular entry in package" }
+    }
+    let cur = std.sys.stat_mode(st).to_u32() & PKG_SEAL_MODE_MASK
+    let target = if (cur & PKG_SEAL_EXEC_MASK) != 0u32 { PKG_SEAL_EXEC_MODE } else { PKG_SEAL_FILE_MODE }
+    if cur != target {
+        try { std.os.fchmod(f.borrow().raw_fd(), target)? } catch {
+            std.os.Errno { code } => fail PkgFault { why: "cannot seal package file: errno $code" }
+        }
+    }
+}
+
+priv fn pkg_seal_fd_depth(dir: std.os.DirFd, depth: u64, dirs_only: bool) needs { std.os.Libc } fails { PkgFault } {
+    if depth >= PKG_SEAL_MAX_DEPTH {
+        fail PkgFault { why: "refusing to seal package directory (nesting too deep)" }
+    }
+    let st = try { dir.borrow().fstat()? } catch {
+        std.os.Errno { code } => fail PkgFault { why: "cannot seal package directory: errno $code" }
+    }
+    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.Dir) {
+        fail PkgFault { why: "refusing to seal non-directory entry in package" }
+    }
+    let cur_mode = std.sys.stat_mode(st).to_u32() & PKG_SEAL_MODE_MASK
+    // Ensure owner read+search before descending so restricted subtrees (e.g. `0400`) can be
+    // opened via `*at`; final `0o700` is applied post-order once every child succeeds.
+    if (cur_mode & PKG_SEAL_OWNER_RX) != PKG_SEAL_OWNER_RX {
+        let widened = (cur_mode & PKG_SEAL_PERM_MASK) | PKG_SEAL_OWNER_RX
+        try { std.os.fchmod(dir.raw_fd(), widened)? } catch {
+            std.os.Errno { code } => fail PkgFault { why: "cannot seal package directory: errno $code" }
+        }
+        cur_mode = widened
+    }
+    let buf = std.bytes.Bytes.zeroed(4096u64)
+    let cursor = std.os.DirCursor.new()
+    loop {
+        let next_opt = try { cursor.next(dir, mut buf, 4096u64)? } catch {
+            std.os.Errno { code } => fail PkgFault { why: "cannot seal package directory: errno $code" }
+        }
+        let .Some(d) = next_opt else { break }
+        let kind_tag: u8 = if d.dtype != 0u8 {
+            d.dtype
+        } else {
+            let cst = std.sys.zero_stat()
+            try { dir.fstatat_in(buf, d.name_off, d.name_len, mut cst, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+                std.os.Errno { code } => fail PkgFault { why: "cannot seal package entry: errno $code" }
+            }
+            match std.sys.stat_meta(cst).kind {
+                std.sys.FileKind.Dir => 4u8
+                std.sys.FileKind.File => 8u8
+                std.sys.FileKind.Symlink => 10u8
+                std.sys.FileKind.Other => 1u8
+            }
+        }
+        if kind_tag == 10u8 {
+            fail PkgFault { why: "refusing to seal symbolic link in package" }
+        } else if kind_tag == 4u8 {
+            let child = try { dir.open_dir_at_nofollow_in(buf, d.name_off, d.name_len)? } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.ELOOP || (code == std.os.ENOTDIR && pkg_seal_entry_is_symlink(dir, buf, d.name_off, d.name_len)) {
+                        fail PkgFault { why: "refusing to seal symbolic link in package" }
+                    }
+                    fail PkgFault { why: "cannot seal package directory: errno $code" }
+                }
+            }
+            defer std.os.DirFd.close_quiet(move child)
+            pkg_seal_fd_depth(child, depth + 1u64, dirs_only)?
+        } else if kind_tag == 8u8 {
+            if dirs_only { continue }
+            let name = buf.view_range(d.name_off, d.name_off + d.name_len)
+            pkg_seal_file_at(dir, name)?
+        } else {
+            fail PkgFault { why: "refusing to seal non-regular entry in package" }
+        }
+    }
+    if cur_mode != PKG_SEAL_DIR_MODE {
+        try { std.os.fchmod(dir.raw_fd(), PKG_SEAL_DIR_MODE)? } catch {
+            std.os.Errno { code } => fail PkgFault { why: "cannot seal package directory: errno $code" }
+        }
+    }
+}
+
+/// Seal a package tree strictly through `O_NOFOLLOW` descriptors and `fchmod` (no external
+/// subprocesses): files owner read-only (`0o400`, `0o500` executables), so an editor refuses to
+/// save over a cached source, and directories `0o700`, so the owner can still unlink every entry.
+/// Refuses symbolic links and non-regular entries fail-closed. The tree pin, not the modes, is what
+/// proves a cached tree's bytes: a tree edited or grown in place fails `pkg_cached`. Windows keeps
+/// its modes, as every package `chmod` here does.
+priv fn pkg_seal(dir: str, dirs_only: bool = false) needs { std.os.Libc } fails { PkgFault } {
+    if dir == "" { fail PkgFault { why: "cannot seal empty package path" } }
+    if std.os.target() is .Windows { return }
+    let clean = std.path.trim_dir_in(std.path.PathFlavor.Posix, dir)
+    let root = try { std.os.DirFd.open_dir_nofollow(clean)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ELOOP || (code == std.os.ENOTDIR && pkg_seal_path_is_symlink(clean)) {
+                fail PkgFault { why: "refusing to seal symbolic link: $clean" }
+            }
+            fail PkgFault { why: "cannot seal package directory $clean: errno $code" }
+        }
+    }
+    defer std.os.DirFd.close_quiet(move root)
+    pkg_seal_fd_depth(root, 0u64, dirs_only)?
+}
+
+/// Copies one enumerated entry of `src`'s package tree into `dst`, enforcing the directory and
+/// file caps before creating a directory or copying a file, so an over-budget tree stops as soon
+/// as the offending entry arrives.
+priv fn pkg_copy_tree_visit_entry(src: str, dst: str, dir: str, name: str, mut dirs: Vec<str>, mut file_count: u64, max_entries: u64) needs { std.sys.Fs } fails { PkgFault, std.sys.IoError } {
+    let rel = if dir == "" { name.clone() } else { "$dir/$name" }
+    match std.sys.Fs.stat("$src/$rel")?.kind {
+        std.sys.FileKind.Dir => {
+            if dirs.len() >= max_entries { fail PkgFault { why: "package tree limit" } }
+            std.sys.Fs.create_dir_mode("$dst/$rel", PKG_SEAL_DIR_MODE)?
+            dirs.push(move rel)
+        }
+        std.sys.FileKind.File => {
+            if file_count >= max_entries { fail PkgFault { why: "package tree limit" } }
+            file_count = file_count + 1u64
+            let _ = std.sys.Fs.copy_file_with("$src/$rel", "$dst/$rel", std.sys.CopyOptions { overwrite: std.sys.CopyOverwrite.FailIfExists })?
+        }
+        _ => fail PkgFault { why: "symlink or special file in package: $rel" }
+    }
+}
+
+/// [[pkg_copy_tree]] with an explicit entry cap, so tests can exercise tiny limits and the walk
+/// refuses over-budget trees during enumeration instead of after listing them.
+priv fn pkg_copy_tree_with_caps(src: str, dst: str, max_entries: u64) needs { std.os.Libc } fails { PkgFault, std.sys.IoError } {
+    let clean_src = std.path.trim_dir_in(std.path.host_flavor(), src)
+    let dirs: Vec<str> = [""]
+    let dent_buf = std.bytes.Bytes.zeroed(8192u64)
+    let file_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        let dir = dirs[i].clone()
+        let cur_path = if dir == "" { "$clean_src" } else { "$clean_src/$dir" }
+        if std.os.target() is .Wasm {
+            provide { std.sys.SystemFs } {
+                for item in std.sys.Fs.list(cur_path)? {
+                    pkg_copy_tree_visit_entry(clean_src, dst, dir, item.name.clone(), mut dirs, mut file_count, max_entries)?
+                }
+            }
+        } else {
+            let dfd = try { std.os.DirFd.open_dir_nofollow(cur_path)? } catch {
+                std.os.Errno { code } => fail PkgFault { why: "cannot copy package tree $cur_path: errno $code" }
+            }
+            defer std.os.DirFd.close_quiet(move dfd)
+            let cursor = std.os.DirCursor.new()
+            loop {
+                let next_opt = try { cursor.next(dfd, mut dent_buf, 8192u64)? } catch {
+                    std.os.Errno { code } => fail PkgFault { why: "cannot copy package tree $cur_path: errno $code" }
+                }
+                let .Some(d) = next_opt else { break }
+                let name: str = match (try std.bytes.to_str(dent_buf.view_range(d.name_off, d.name_off + d.name_len))) {
+                    Result.Ok(value) => value,
+                    Result.Err { .. } => continue,
+                }
+                provide { std.sys.SystemFs } { pkg_copy_tree_visit_entry(clean_src, dst, dir, name, mut dirs, mut file_count, max_entries)? }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Copy the regular files and directories of `src` into the empty directory `dst`, keeping each
+/// file's permission bits; a link or special file fails, as `pkg_tree_at` refuses one.
+priv fn pkg_copy_tree(src: str, dst: str) needs { std.os.Libc } fails { PkgFault, std.sys.IoError } {
+    pkg_copy_tree_with_caps(src, dst, PKG_TREE_MAX_ENTRIES)?
+}
+
+/// A tree pin proves bytes, not where Git found them. Keep a local receipt beside the tree
+/// for each verified checkout, including the selected subtree. Packing frames the fields and
+/// hashing keeps URLs out of the receipt. Only the local fetcher writes these sidecars.
+fn pkg_git_receipt(cache: str, d: blood.drive_core.LockedDep) -> (str, str) {
+    let parts: Vec<str> = [d.url.clone(), d.rev.clone(), d.path.clone(), d.hash.clone()]
+    let raw = blood.codec.pack(parts)
+    let id = blood.digest("blood.pkg.git.v2", raw.view_of()).hex()
+    ("$cache/.git-$id", id)
+}
+
+/// Secondary provenance receipt `(path, id)` for `d` keyed under `commit` when `commit` is
+/// non-empty and differs from `d.rev`; `None` when `commit` is absent or matches `d.rev`.
+pub fn pkg_git_commit_receipt(cache: str, d: blood.drive_core.LockedDep, commit: str) -> Option<(str, str)> {
+    if commit == "" || commit == d.rev { return Option<(str, str)>.None }
+    Option<(str, str)>.Some(pkg_git_receipt(cache, blood.drive_core.LockedDep { rev: commit.clone(), ..d.clone() }))
+}
+
+/// Primary provenance receipt keyed by `pkg_fetch_url(d.url)` so mirror/override fetches cannot
+/// mint canonical `PKG_OFFICIAL_REPO_URL` receipts in the shared cache.
+pub fn pkg_fetch_git_receipt(cache: str, d: blood.drive_core.LockedDep) -> (str, str) needs { std.os.Libc } {
+    pkg_git_receipt(cache, blood.drive_core.LockedDep { url: pkg_fetch_url(d.url), ..d.clone() })
+}
+
+/// Secondary commit-keyed provenance receipt keyed by `pkg_fetch_url(d.url)`.
+pub fn pkg_fetch_git_commit_receipt(cache: str, d: blood.drive_core.LockedDep, commit: str) -> Option<(str, str)> needs { std.os.Libc } {
+    pkg_git_commit_receipt(cache, blood.drive_core.LockedDep { url: pkg_fetch_url(d.url), ..d.clone() }, commit)
+}
+
+@derive(Copy, Eq)
+priv enum PkgReceiptCheck { Valid, Missing, Invalid }
+
+priv fn pkg_receipt_check(path: str, receipt: str) -> PkgReceiptCheck needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    let recorded = try { blood.drive_core.pkg_file_text(mut disk, path)? } catch {
+        blood.drive_core.WorkspaceFault.Missing { .. } => return .Missing
+        blood.drive_core.WorkspaceFault.Unreadable { .. }
+        | blood.drive_core.WorkspaceFault.Malformed { .. } => return .Invalid
+    }
+    if recorded == receipt { .Valid } else { .Invalid }
+}
+
+fn pkg_receipt_matches(path: str, receipt: str) -> bool needs { std.os.Libc } {
+    pkg_receipt_check(path, receipt) is .Valid
+}
+
+priv fn pkg_commit_receipt_check(cache: str, d: blood.drive_core.LockedDep, commit: str) -> PkgReceiptCheck needs { std.os.Libc } {
+    if commit == "" { return .Valid }
+    if !blood.drive_core.pkg_commit_sha_ok(commit) { return .Invalid }
+    let Option.Some((cpath, creceipt)) = pkg_fetch_git_commit_receipt(cache, d, commit) else { return .Valid }
+    pkg_receipt_check(cpath, creceipt)
+}
+
+/// Whether `commit` has a matching commit-keyed provenance receipt beside `d`'s cached tree.
+/// Empty commits and commits equal to `d.rev` are already covered by the primary receipt.
+fn pkg_commit_receipt_matches(cache: str, d: blood.drive_core.LockedDep, commit: str) -> bool needs { std.os.Libc } {
+    pkg_commit_receipt_check(cache, d, commit) is .Valid
+}
+
+/// Whether `d` is locked to a `refs/tags/*` ref with a 40-char `rev`.
+pub fn pkg_official_tag_needs_check(d: blood.drive_core.LockedDep) -> bool {
+    d.ref.starts_with("refs/tags/") && blood.drive_core.pkg_commit_sha_ok(d.rev)
+}
+
+/// On-disk `.tag-<hex>` provenance receipt binding a release tag to its verified
+/// commit SHA, normalized via `pkg_fetch_url(url)` so mirror overrides cannot mint canonical receipts.
+pub fn pkg_official_tag_receipt(cache: str, url: str, tag_ref: str, commit: str) -> (str, str) needs { std.os.Libc } {
+    let parts: Vec<str> = [pkg_fetch_url(url), tag_ref.clone(), commit.clone()]
+    let raw = blood.codec.pack(parts)
+    let id = blood.digest("blood.pkg.tag.v1", raw.view_of()).hex()
+    ("$cache/.tag-$id", id)
+}
+
+/// Whether `d` carries a matching `.tag-*` provenance receipt (returns `true` when `d` is not a
+/// `refs/tags/*` pinned-commit entry).
+pub fn pkg_official_tag_receipt_matches(cache: str, d: blood.drive_core.LockedDep) -> bool needs { std.os.Libc } {
+    pkg_official_tag_receipt_check(cache, d) is .Valid
+}
+
+priv fn pkg_official_tag_receipt_check(cache: str, d: blood.drive_core.LockedDep) -> PkgReceiptCheck needs { std.os.Libc } {
+    if !pkg_official_tag_needs_check(d) { return .Valid }
+    if cache == "" || d.ref.len() <= 10u64 || !blood.drive_core.pkg_git_ref_name_ok(d.ref[10u64..d.ref.len()]) { return .Invalid }
+    let (tpath, tid) = pkg_official_tag_receipt(cache, d.url, d.ref, d.rev)
+    pkg_receipt_check(tpath, tid)
+}
+
+/// Atomically persist the `.tag-*` provenance receipt for a verified tag-to-commit binding.
+pub fn pkg_official_tag_receipt_write(cache: str, url: str, tag_ref: str, commit: str) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if cache == "" || !blood.drive_core.pkg_commit_sha_ok(commit) { return }
+    let (tpath, tid) = pkg_official_tag_receipt(cache, url, tag_ref, commit)
+    if pkg_receipt_matches(tpath, tid) { return }
+    blood.host.make_cache_dir_all(cache)?
+    std.sys.Fs.write_atomic(tpath, std.bytes.of_str(tid))?
+}
+
+/// Check an entry's optional 40-char `commit` pin against its shape and any 40-char `rev`.
+pub fn pkg_commit_pin_check(d: blood.drive_core.LockedDep) fails { PkgFault } {
+    if d.commit == "" { return }
+    if !blood.drive_core.pkg_commit_sha_ok(d.commit) {
+        fail PkgFault { why: "invalid Git commit SHA for ${d.name}: ${d.commit}" }
+    }
+    if blood.drive_core.pkg_commit_sha_ok(d.rev) && d.commit != d.rev {
+        fail PkgFault { why: "package commit mismatch before parse: ${d.name}" }
+    }
+}
+
+/// Only a source named by the root can grant local access. A name and revision alone
+/// cannot authorize a checkout path supplied by the lock.
+priv fn pkg_direct(root: blood.drive_core.PackageManifest, dep: blood.drive_core.LockedDep) -> bool needs { std.os.Libc } {
+    for d in root.deps {
+        if d.name != dep.name { continue }
+        match d.source {
+            blood.drive_core.DepSource.Blood => { if pkg_is_official_url(dep.url) { return true } }
+            blood.drive_core.DepSource.Git { url, .. } => { if url != "" && url == dep.url { return true } }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Check the declared source before trusting a cached pin.
+fn pkg_source_check(d: blood.drive_core.LockedDep) fails { PkgFault } {
+    if d.hash != "" && !blood.drive_core.pkg_pin_hash_ok(d.hash) { fail PkgFault { why: "invalid package hash" } }
+    if d.path != "" && !blood.drive_core.pkg_git_path_confined(d.path) { fail PkgFault { why: "unsafe package subdirectory: ${d.path}" } }
+}
+
+/// Check the resolved Git source and return whether this checkout may use the file protocol.
+/// When `parent_name` is non-empty, diagnostics identify `d` as a transitive dependency of it.
+fn pkg_checkout_allow_file(d: blood.drive_core.LockedDep, is_direct: bool, parent_name: str) -> bool needs { std.os.Libc } fails { PkgFault } {
+    if !pkg_arg_ok(d.rev) { fail PkgFault { why: "unsafe or missing Git URL/revision" } }
+    let fetch_url = pkg_fetch_url(d.url)
+    let is_official = pkg_is_official_url(d.url)
+    let allow_local = pkg_allow_local()
+    if !allow_local {
+        allow_local = (is_direct || is_official) && pkg_local_target(fetch_url)
+    }
+    if !pkg_url_ok(fetch_url, allow_local) {
+        if !pkg_arg_ok(fetch_url) { fail PkgFault { why: "unsafe or missing Git URL/revision" } }
+        let subject = if parent_name != "" {
+            "transitive dependency '${d.name}' of '${parent_name}'"
+        } else {
+            "dependency '${d.name}'"
+        }
+        let display_url = if is_official && !pkg_is_official_url(fetch_url) { "configured official repository override" } else { d.url.clone() }
+        if pkg_local_target(fetch_url) {
+            fail PkgFault { why: "$subject uses local Git URL '${display_url}'; only direct root dependencies may use local paths or file:// URLs (use an https:// URL, or set BLOOD_PKG_ALLOW_LOCAL=1 for local testing)" }
+        }
+        if is_direct {
+            fail PkgFault { why: "$subject uses unsafe or disallowed Git URL '${display_url}'; only https:// URLs (or absolute local paths / file:// URLs for direct root dependencies) are allowed" }
+        }
+        fail PkgFault { why: "$subject uses unsafe or disallowed Git URL '${display_url}'; only https:// URLs are allowed" }
+    }
+    allow_local && pkg_local_target(fetch_url)
+}
+
+/// Offline cache reads require the current root's source policy, valid pins, and Git receipts for
+/// this exact lock entry, in that order. Checks primary, commit, and release-tag receipts together
+/// so any invalid, symlinked, or unreadable receipt fails with `PkgFault` even when another receipt
+/// is absent. Returns `.Missing` only when policy and pins pass and every non-matching receipt is
+/// strictly absent (`ENOENT`); callers verify cached tree bytes via `pkg_cached` before reading.
+pub fn pkg_verify_receipt_status(cache: str, root: blood.drive_core.PackageManifest, d: blood.drive_core.LockedDep) -> PkgCacheEntry needs { std.os.Libc } fails { PkgFault } {
+    let is_direct = pkg_direct(root, d)
+    pkg_source_check(d)?
+    let _ = pkg_checkout_allow_file(d, is_direct, "")?
+    if !blood.drive_core.pkg_pin_hash_ok(d.hash) { fail PkgFault { why: "invalid package hash" } }
+    pkg_commit_pin_check(d)?
+    if d.ref != "" && !blood.drive_core.pkg_commit_sha_ok(d.rev) {
+        fail PkgFault { why: "unresolved Git ref for ${d.name}: ${d.ref} requires a 40-char commit rev" }
+    }
+    let (git_receipt_path, git_receipt) = pkg_fetch_git_receipt(cache, d)
+    let primary = pkg_receipt_check(git_receipt_path, git_receipt)
+    let commit = pkg_commit_receipt_check(cache, d, d.commit)
+    let tag = pkg_official_tag_receipt_check(cache, d)
+    let prov_why = "missing or invalid package provenance receipt for ${d.name}"
+    let tag_why = "missing or invalid release tag receipt for ${d.name}; run blood pkg fetch"
+    if primary is .Invalid || commit is .Invalid { fail PkgFault { why: prov_why } }
+    if tag is .Invalid { fail PkgFault { why: tag_why } }
+    if primary is .Missing || commit is .Missing { return .Missing { why: prov_why } }
+    if tag is .Missing { return .Missing { why: tag_why } }
+    .Ready { path: "$cache/${d.hash[7..d.hash.len()]}" }
+}

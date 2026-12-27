@@ -1,0 +1,1043 @@
+/// Dispatch for the `blood` driver: route selection, the no-store verbs, and shared CLI helpers.
+/// Argv is parsed in `cli_parse.blood`; shared path helpers live in `cli/paths.blood` and store/env
+/// helpers in `cli/resolve.blood`.
+namespace blood.drive;
+
+/// How many near names a miss lists before it says how many more there are.
+priv const SHOW_NEAR_CAP: u64 = 5
+
+/// The first `cap` of `xs`.
+priv fn show_head(xs: Vec<str>, cap: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs {
+        if out.len() >= cap { break }
+        out.push(x.clone())
+    }
+    out
+}
+
+/// `s`'s last dotted segment (`blood.drive_core.Input` → `Input`), the name `show` can match alone and
+/// the leaf a query compares.
+pub fn show_tail(s: str) -> str {
+    try { let p = std.text.rfind(s, ".")?; s[(p + 1)..s.len()].clone() } catch { NotFound {} => s.clone() }
+}
+
+/// Whether `full` ends at a dot boundary with `query` (`Input` meets `blood.drive_core.Input`).
+priv fn show_tail_is(full: str, query: str) -> bool {
+    full == query || full.ends_with(".$query")
+}
+
+/// Whether `needle`'s bytes appear in order in `s`: names `count` for a `cont` typed with a letter missing.
+priv fn show_subsequence(s: str, needle: str) -> bool {
+    let at: u64 = 0
+    for i in 0..s.len() {
+        if at < needle.len() && s.byte(i) == needle.byte(at) { at = at + 1 }
+    }
+    at == needle.len()
+}
+
+/// A miss line plus the near names worth trying, capped with how many more there are. A line
+/// that already carries a did-you-mean (from `not_found_line`) is complete; show adds no second.
+pub fn show_near_line(line: str, near: Vec<str>) -> str {
+    if near.len() == 0 || line.contains("; did you mean: ") { return line.clone() }
+    let shown = show_head(near, SHOW_NEAR_CAP)
+    let more: str = if near.len() > SHOW_NEAR_CAP { " (and ${near.len() - SHOW_NEAR_CAP} more)" } else { "" }
+    "$line; did you mean: ${std.text.join(shown, ", ")}$more?"
+}
+
+@derive(std.Json)
+priv struct ShowItemJson { name: str, hash: str, file: str, text: str }
+
+@derive(std.Json)
+priv struct ShowMultiJson {
+    ok: bool
+    count: u64
+    items: Vec<ShowItemJson>
+    @std.Json(omit_empty: true) missing: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct VersionJson { ok: bool, version: str, compiler: str, store_vintage: str }
+
+@derive(std.Json)
+priv struct EmitIrJson { ok: bool, out_dir: str, shards: u64 }
+
+@derive(std.Json)
+priv struct CommandOutputJson {
+    ok: bool
+    verb: str
+    code: u8
+    output: str
+}
+
+/// Render a self-opening command's human text, wrapping it in a JSON envelope when the
+/// invocation asked for `--json` / `--format=json`. Failures also attach `HumanDoc` because they
+/// are written to stderr, which can be a TTY even when stdout is piped and `fmt` defaulted to
+/// `Compact`.
+priv fn render_command_output(verb: str, text: str, code: u8, ok: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    match fmt {
+        .Tty | .Compact => {
+            let outcome: CommandOutcome = if ok { .Ok } else { .Error }
+            let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty || !ok { build_command_output_doc(verb, text, code, outcome) } else { .None }
+            blood.diag.Rendered { text: text.clone(), code, doc }
+        }
+        .Json => blood.diag.Rendered { text: "${std.json.encode(CommandOutputJson { ok, verb: verb.clone(), code, output: text.clone() })}\n", code }
+    }
+}
+
+/// Enclosing namespace scopes for `binding` from innermost to outermost (or `"."` when un-namespaced).
+pub fn cdylib_parent_scopes(binding: str) -> Vec<str> {
+    let scopes: Vec<str> = []
+    let i: u64 = binding.len()
+    while i > 0 {
+        i = i - 1
+        if binding.byte(i) == '.' && i > 0 { scopes.push(binding[0u64..i].clone()) }
+    }
+    if scopes.len() == 0 { scopes.push(".") }
+    scopes
+}
+
+/// Normalize a CLI `--target` spelling (short name like `windows-x64` or an LLVM triple)
+/// to its canonical LLVM triple; unrecognized spellings pass through so close/emit reject them cleanly.
+pub fn resolve_cli_target(raw: str) -> str {
+    try { blood.drive_core.Target.parse(raw)?.triple() } catch { blood.drive_core.TargetInvalid.Unrecognized { .. } => raw.clone() }
+}
+
+pub fn render_emit_ir(rep: blood.emit.EmitIrReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    match fmt {
+        blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => blood.diag.Rendered { text: "emit-ir: ${rep.shards} shards -> ${rep.out_dir}\n", code: 0u8 }
+        blood.diag.RenderFormat.Json => blood.diag.Rendered { text: "${std.json.encode(EmitIrJson { ok: true, out_dir: rep.out_dir.clone(), shards: rep.shards })}\n", code: 0u8 }
+    }
+}
+
+/// The store policy a parsed command takes: `build --std-store` manages its own store like
+/// `pkg` and `cache`, and every other command keeps its verb's policy.
+priv fn command_store_policy(inv: CliInvocation) -> StorePolicy {
+    match inv.cmd {
+        Command.BuildStdStore { .. } => StorePolicy.NoStore,
+        _ => verb_store_policy(inv.verb),
+    }
+}
+
+/// Run a `StorePolicy.NoStore` verb (`new`, `run`, `rewrite`, `pkg`, `cache`, `guide`,
+/// `build --std-store`), before the CLI opens the default `--db` store.
+priv fn exec_self_opening(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    identity: Option<blood.emit.BinaryIdentity>,
+    mut image: blood.Hash,
+    mut tel: blood.diag.CallTelemetry,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    match inv.cmd {
+        Command.New { path, name, kind } => exec_new(path, name, kind, inv.format)
+        .Run { target_entry, dev, symbols, target, args } => exec_run(mut disk, inv, identity, mut image, target_entry, dev, symbols, target, args, mut tel)
+        .Rewrite { target, apply, dirty, in_dirs } => exec_rewrite(
+            mut disk, inv, target.clone(), apply, dirty, in_dirs.clone(),
+        )
+        Command.Pkg { req, offline } => exec_pkg_with_opts(req, inv.frozen, offline, inv.format)
+        .Cache { req } => match cli_resolve_invocation_db(mut disk, inv, .ReadOnly, .OptionalEmpty, .EmitStderr) {
+            .Ok(resolved) => exec_cache(req, inv.read_only_store, inv.format, resolved.db)
+            .Err(refusal) => refusal
+        }
+        Command.Toolchain { args } => {
+            let (text, code) = provide { std.os.Libc } { blood.drive_core.toolchain_exec(args) }
+            render_command_output("toolchain", text, code, cli_exit_is_non_error(inv.cmd, code), inv.format)
+        }
+        Command.Update { check, offline } => {
+            let (text, code) = provide { std.os.Libc } { blood.drive_core.toolchain_update_exec(check, offline) }
+            render_command_output("update", text, code, cli_exit_is_non_error(inv.cmd, code), inv.format)
+        }
+        Command.Daemon { req } => exec_daemon(mut disk, req, inv)
+        Command.Lsp => {
+            if !disk.is_system() {
+                return cli_usage_refusal("`blood lsp` requires a live filesystem", inv.format)
+            }
+            // The workspace root arrives later in `initialize`, so never create `v1/bin-id` here.
+            let id = match resolve_cli_identity(inv, .Image, .None, .ReadOnly) {
+                .Ok(v) => v
+                .Err(refusal) => return refusal
+            }
+            let db = if inv.db_explicit { inv.db.clone() } else { "" }
+            blood.diag.Rendered { text: "", code: lsp_run_stdio(LspBackendConfig { db, db_from_env: inv.db_explicit && !inv.db_from_flag, slot: inv.slot.clone(), branch: inv.branch.clone(), errors: inv.errors, identity: id }) }
+        }
+        Command.Guide { topic } => exec_guide(topic, inv.format)
+        Command.BuildStdStore { dir } => {
+            // The V1 `SegStore` std build is retired: only the K2 std pack is built.
+            if !disk.is_system() {
+                return cli_usage_refusal("`blood build --std-store` requires a real filesystem checkout; the in-memory legacy driver is removed", inv.format)
+            }
+            // `build --std-store` runs no cache-root preflight, so keep `v1/bin-id` read-only.
+            let id = match resolve_cli_identity(inv, identity_route(inv, false), identity, .ReadOnly) {
+                .Ok(v) => v
+                .Err(refusal) => return refusal
+            }
+            image = id.image
+            let fmt = inv.format
+            let env = CliEnv { branch: inv.branch.clone(), fmt, identity: id, errors: inv.errors, frozen: inv.frozen, branch_explicit: inv.branch_explicit }
+            try { provide { std.sys.SystemFs, std.sys.SystemProcess } { build_query_std(mut disk, dir, env)? } } catch {
+                blood.drive_core.Corrupt { what, at } => blood.diag.CallTelemetry.fail_store(mut tel, blood.diag.StoreError.Corrupt { store: dir.clone(), what, at }, fmt)
+                blood.drive_core.IoFailed { path, code } => blood.diag.CallTelemetry.fail_store(mut tel, blood.diag.StoreError.Io { path, code }, fmt)
+                NotFound {} => blood.diag.CallTelemetry.fail_store(mut tel, blood.diag.StoreError.NotFound { what: "std source or main branch for '$dir'" }, fmt)
+                blood.Unsupported { feature, site } => blood.diag.CallTelemetry.fail_store(mut tel, blood.diag.StoreError.Unsupported { gap: blood.Unsupported { feature, site } }, fmt)
+                std.sys.IoError { kind, path } => blood.diag.CallTelemetry.fail_store(mut tel, .IoError { err: std.sys.io(kind, path), fallback: dir.clone() }, fmt)
+                std.os.Errno { code } => blood.diag.CallTelemetry.fail_store(mut tel, blood.diag.StoreError.Io { path: dir.clone(), code }, fmt)
+            }
+        }
+        _ => blood.diag.Rendered { text: "", code: 2u8 }
+    }
+}
+
+/// Whether `code` is a non-error exit status for a non-refused `cmd` (exit 0 for every verb,
+/// plus exit 1 for `blood update --check`, which reports that an update is available).
+priv fn cli_exit_is_non_error(cmd: Command, code: u8) -> bool {
+    code == 0u8 || (code == 1u8 && cmd is Command.Update { check: true, .. })
+}
+
+/// Whether `out` is a rendered `blood lint --dead` report (exit 1 when dead definitions or lint
+/// warnings are reported) that belongs on stdout. Check failures, missing `--entry` errors, store
+/// faults, and plain `blood lint` warnings stay on stderr.
+priv fn cli_report_to_stdout(cmd: Command, out: blood.diag.Rendered) -> bool {
+    out.code == 1u8 && cmd is .Lint { dead: true, fix: .None, .. } && is_lint_dead_doc(out.doc)
+}
+
+priv fn record_rendered_fallback_fault(mut tel: blood.diag.CallTelemetry, verb: str, out: blood.diag.Rendered, non_error: bool) {
+    if non_error || out.code == 0u8 || tel.faults.len() > 0u64 || tel.failed_tests.len() > 0u64 || (tel.counts.blocked_callers ?? 0u64) > 0u64 { return }
+    let code: str = if out.text.contains("not found") || out.text.contains("\"error\":\"not_found\"") { "not_found" }
+    else if out.text.contains("ambiguous") { "ambiguous_priv" }
+    else { "${verb}_failed" }
+    blood.diag.CallTelemetry.record_fault_code(mut tel, code)
+}
+
+/// The one backend a parsed command takes, chosen before identity probing or any project I/O.
+priv enum DriveRoute {
+    /// A verb that opens no `--db` store (`new`, `run`, `pkg`, `cache`, `guide`, `build --std-store`).
+    NoStore
+    /// The K2 query driver: `check`, `load`, `build` and the other store verbs it admits in full.
+    K2Query
+    /// The K2 test plan: every `test` invocation.
+    K2Test
+    /// A usage error answered before any store opens.
+    Refused { out: blood.diag.Rendered }
+}
+
+/// K2 is the sole driver for store verbs. Non-system in-memory disks are refused for store verbs,
+/// and `query_v2_validate` guards which `Command` variants enter the query driver (retired V1 store
+/// verbs are rejected earlier by `parse_args` as `CliError.UnknownCommand` with `retired_verb_hint`).
+priv fn drive_route_of(mut disk: blood.drive_core.Disk, inv: CliInvocation) -> DriveRoute {
+    if command_store_policy(inv) is StorePolicy.NoStore { return DriveRoute.NoStore }
+    if !disk.is_system() {
+        return DriveRoute.Refused { out: cli_usage_refusal("`blood ${inv.verb}` requires a real filesystem checkout; the in-memory legacy driver is removed", inv.format) }
+    }
+    if inv.cmd is .Test { return DriveRoute.K2Test }
+    match query_v2_validate(inv) {
+        QueryAdmission.Admitted => DriveRoute.K2Query
+        QueryAdmission.Unsupported => DriveRoute.Refused {
+            out: cli_usage_refusal("this `blood ${inv.verb}` request is not implemented yet", inv.format)
+        }
+    }
+}
+
+/// The owner stamp appended after [[SUPERSEDED_MSG]]: ` (pid N, label)` for a clean advisory
+/// label, else ` (pid N)`; `None` when no owner PID was recorded.
+priv fn cli_superseded_suffix_from_info(info: blood.store_v2.OwnerInfo) -> Option<str> {
+    if info.pid == 0u32 { return Option<str>.None }
+    let suffix = if blood.store_v2.owner_label_valid(info.label) {
+        " (pid ${info.pid}, ${info.label})"
+    } else {
+        " (pid ${info.pid})"
+    }
+    Option<str>.Some(suffix)
+}
+
+/// Whether `line` is a plain-text refusal line eligible for superseded-owner annotation.
+priv fn cli_is_refusal_prefix(line: str) -> bool {
+    line.starts_with("error: ") || line.starts_with("bench: ") || line.starts_with("profile: ")
+}
+
+/// Whether `s` is a single-line superseded refusal sentence: no `\n` or `\r`, and either
+/// exactly [[SUPERSEDED_MSG]] or ending in `": ${SUPERSEDED_MSG}"`.
+priv fn cli_is_superseded_line(s: str) -> bool {
+    if s.contains("\n") || s.contains("\r") { return false }
+    s == SUPERSEDED_MSG || s.ends_with(": ${SUPERSEDED_MSG}")
+}
+
+/// Whether `core` (without a trailing newline) is exactly the superseded refusal sentence, a
+/// refusal-prefixed line ending in `": ${SUPERSEDED_MSG}"`, or a `cannot open ...` refusal whose
+/// trailing reason is [[SUPERSEDED_MSG]]. Rejects multi-line text and annotated lines.
+priv fn cli_is_superseded_core(core: str) -> bool {
+    if !cli_is_superseded_line(core) { return false }
+    if core == SUPERSEDED_MSG { return true }
+    if core.starts_with("cannot open ") { return true }
+    cli_is_refusal_prefix(core)
+}
+
+/// Appends `suffix` after the trailing [[SUPERSEDED_MSG]] of a strict single-line superseded
+/// refusal, leaving earlier occurrences (such as a `--db` path) untouched; `None` when `line`
+/// is not such a refusal.
+priv fn cli_superseded_line_annotated(line: str, suffix: str) -> Option<str> {
+    if !cli_is_superseded_core(line) { return Option<str>.None }
+    Option<str>.Some("${line}${suffix}")
+}
+
+/// Rewrites only the single target top-level string field (`"message"` when present as a JSON
+/// string, otherwise `"error"`) of a strict JSON refusal object (`"ok": false`, `"error"` string,
+/// and `"route"` if present equal to `"query-v2"`), splicing the re-encoded string literal over
+/// its exact source span so every other field, key order, whitespace, and trailing newline stays
+/// byte-for-byte unchanged. Returns `.None` when the document is not such a refusal or nothing
+/// changes.
+priv fn cli_format_superseded_json_body(text: str, suffix: str) -> Option<str> fails { std.json.Bad } {
+    let raw = std.bytes.of_str(text)
+    let bytes = raw.view_of()
+    let base = std.json.skip_ws(bytes, 0u64)
+    let scan = std.json.Cursor.new(bytes)
+    let candidate: Option<str> = match scan.next_doc()? {
+        Option.None => Option<str>.None
+        Option.Some(doc) => {
+            if !(doc.kind()? is std.json.Kind.Object) { return Option<str>.None }
+            let .Some(okv) = doc.get_field("ok")? else { return Option<str>.None }
+            if !(okv.kind()? is std.json.Kind.Bool) || okv.as_bool()? { return Option<str>.None }
+            let .Some(errv) = doc.get_field("error")? else { return Option<str>.None }
+            if !(errv.kind()? is std.json.Kind.Str) { return Option<str>.None }
+            if doc.get_field("route")? is Option.Some(rv) {
+                if !(rv.kind()? is std.json.Kind.Str) || rv.as_str()? != "query-v2" { return Option<str>.None }
+            }
+            let chosen: Option<std.json.Cursor> = match doc.get_field("message")? {
+                Option.Some(mv) => if mv.kind()? is std.json.Kind.Str { Option<std.json.Cursor>.Some(mv) } else { Option<std.json.Cursor>.None }
+                Option.None => Option<std.json.Cursor>.Some(errv)
+            }
+            let .Some(chosen) = chosen else { return Option<str>.None }
+            let decoded = chosen.as_str()?
+            if !cli_is_superseded_line(decoded) { return Option<str>.None }
+            let replaced = "${decoded}${suffix}"
+            if replaced == decoded { return Option<str>.None }
+            let lit = chosen.raw()?
+            let lo = base + chosen.offset()
+            let hi = lo + lit.len
+            let encoded = std.bytes.Bytes.new()
+            std.json.push_str(mut encoded, replaced)
+            let out = std.bytes.Bytes.new()
+            let tbytes: [u8] = text
+            out.push_bytes(tbytes[0u64..lo])
+            out.push_bytes(encoded.view_of())
+            out.push_bytes(tbytes[hi..text.len])
+            let result: Option<str> = try {
+                Option<str>.Some(std.bytes.to_str(out.view_of())?)
+            } catch {
+                std.Malformed { .. } => Option<str>.None
+            }
+            result
+        }
+    }
+    if !scan.at_end() { return Option<str>.None }
+    candidate
+}
+
+/// Plain-text refusal annotation: rewrites only refusal-prefixed lines that are strict
+/// superseded refusals ending in `": ${SUPERSEDED_MSG}"` and preserves every other line
+/// byte-for-byte. Also used on plain expect-sync warning tails; `K2Test` observations bypass
+/// the rendered-output pass.
+priv fn cli_format_superseded_plain(text: str, suffix: str) -> str {
+    let raw_lines = std.text.split(text, "\n")
+    let line_count = raw_lines.len()
+    let out: Vec<str> = []
+    let any: bool = false
+    for idx in 0u64..line_count {
+        let raw = raw_lines[idx].clone()
+        let with_eol = if idx + 1u64 < line_count { "${raw}\n" } else { raw.clone() }
+        let (line, eol) = cli_split_trailing_eol(with_eol)
+        let next: str = if cli_is_refusal_prefix(line) {
+            match cli_superseded_line_annotated(line, suffix) {
+                Option.Some(annotated) => "${annotated}${eol}"
+                Option.None => "${line}${eol}"
+            }
+        } else {
+            "${line}${eol}"
+        }
+        if next != with_eol { any = true }
+        out.push(next)
+    }
+    if !any { return text.clone() }
+    std.text.join(out, "")
+}
+
+/// Applies an already-resolved `suffix` to a plain-text or strict JSON refusal.
+priv fn cli_format_superseded_with(text: str, fmt: blood.diag.RenderFormat, suffix: str) -> str {
+    if !text.contains(SUPERSEDED_MSG) { return text.clone() }
+    if fmt is blood.diag.RenderFormat.Json {
+        if !cli_is_refusal_prefix(text) {
+            if !text.starts_with("{") { return text.clone() }
+            let updated: Option<str> = try {
+                cli_format_superseded_json_body(text, suffix)?
+            } catch {
+                std.json.Bad { .. } => Option<str>.None
+            }
+            return match updated {
+                Option.Some(value) => value
+                Option.None => text.clone()
+            }
+        }
+    }
+    cli_format_superseded_plain(text, suffix)
+}
+
+/// Annotates a superseded-owner refusal with the committing process's PID and optional verb tag.
+/// Plain output rewrites only refusal-prefixed lines; JSON output strictly parses a refusal object
+/// and rewrites only its target `"message"`/`"error"` string field (never `show` bodies or other
+/// fields). Idempotent.
+priv fn cli_format_superseded(text: str, fmt: blood.diag.RenderFormat, info: blood.store_v2.OwnerInfo) -> str {
+    if !text.contains(SUPERSEDED_MSG) { return text.clone() }
+    let .Some(suffix) = cli_superseded_suffix_from_info(info) else { return text.clone() }
+    cli_format_superseded_with(text, fmt, suffix)
+}
+
+/// Whether `store_dir` is safe to read an owner sidecar from: a real system disk, a real
+/// directory, no lexically symlinked store refusal, and no direct or intermediate symlink from
+/// `store_dir` up to `db` (stopping at `db` so OS aliases above `db`, such as macOS
+/// `/tmp` -> `/private/tmp`, are not falsely rejected).
+priv fn cli_store_path_symlink_free(disk: blood.drive_core.Disk, db: str, store_dir: str, fmt: blood.diag.RenderFormat) -> bool needs { std.os.Libc } {
+    if !disk.is_system() || store_dir == "" { return false }
+    if db != "" && cli_symlinked_store_refusal(disk, db, fmt) is Option.Some(_) { return false }
+    if cli_symlinked_store_refusal(disk, store_dir, fmt) is Option.Some(_) { return false }
+    let flavor = std.path.host_flavor()
+    let store_trim = std.path.trim_dir_in(flavor, store_dir)
+    if store_trim == "" { return false }
+    if !(ws_kind_at(store_trim) is Option.Some(std.sys.FileKind.Dir)) { return false }
+    if db != "" {
+        let db_trim = std.path.trim_dir_in(flavor, db)
+        if db_trim != "" {
+            if ws_kind_at(db_trim) is Option.Some(std.sys.FileKind.Symlink) { return false }
+            if std.path.is_under_in(flavor, store_trim, db_trim) {
+                let cur = store_trim.clone()
+                loop {
+                    if cur == db_trim { break }
+                    let next = std.path.parent_in(flavor, cur.clone()) ?? cur.clone()
+                    if next == cur { break }
+                    cur = next
+                    if cur == db_trim { break }
+                    if ws_kind_at(cur.clone()) is Option.Some(std.sys.FileKind.Symlink) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Reads the store's `owner.info` sidecar when the store path is symlink-free and names a
+/// foreign owner (last committing PID, not checked for liveness), returning the annotation suffix.
+priv fn cli_superseded_suffix(disk: blood.drive_core.Disk, db: str, store_dir: str) -> Option<str> needs { std.os.Libc } {
+    if db == "" || !cli_store_path_symlink_free(disk, db, store_dir, blood.diag.RenderFormat.Compact) {
+        return Option<str>.None
+    }
+    let info = provide { std.sys.SystemFs } { blood.store_v2.read_owner_info(store_dir) }
+    if info is Option.Some(who) && who.pid != std.os.current_pid() {
+        return cli_superseded_suffix_from_info(who)
+    }
+    Option<str>.None
+}
+
+/// Prefix and separator of the expect-update sync-failure note (`expect.blood`):
+/// `wrote <n> file(s), but store sync failed: <tail>`; only the tail can name a superseded
+/// writer.
+priv const EXPECT_SYNC_NOTE_PREFIX: str = "expect update warning: wrote "
+priv const EXPECT_SYNC_NOTE_SEP: str = " file(s), but store sync failed: "
+
+/// Offset where the trailing diagnostic starts in an expect-update sync-failure note, after
+/// the prefix, 1+ decimal count digits, and the exact `" file(s), but store sync failed: "`
+/// separator; `.None` for every other note (including parent-directory fsync warnings).
+priv fn cli_expect_sync_split(note: str) -> Option<u64> {
+    if !note.starts_with(EXPECT_SYNC_NOTE_PREFIX) { return Option<u64>.None }
+    let i = EXPECT_SYNC_NOTE_PREFIX.len()
+    let digits: u64 = 0u64
+    while i < note.len() && note.byte(i) >= 48u8 && note.byte(i) <= 57u8 {
+        digits = digits + 1u64
+        i = i + 1u64
+    }
+    if digits == 0u64 { return Option<u64>.None }
+    if !note[i..note.len()].starts_with(EXPECT_SYNC_NOTE_SEP) { return Option<u64>.None }
+    Option<u64>.Some(i + EXPECT_SYNC_NOTE_SEP.len())
+}
+
+/// Rewrites a superseded expect-update diagnostic tail: a JSON tail goes through the strict
+/// refusal-object path (so `V2Report` diagnostics stay untouched), and a plain tail through
+/// strict refusal lines. `.None` when the tail is not a superseded refusal.
+priv fn cli_rewrite_superseded_tail(tail: str, suffix: str) -> Option<str> {
+    if !tail.contains(SUPERSEDED_MSG) { return Option<str>.None }
+    if tail.starts_with("{") {
+        let updated: Option<str> = try {
+            cli_format_superseded_json_body(tail, suffix)?
+        } catch {
+            std.json.Bad { .. } => Option<str>.None
+        }
+        updated
+    } else {
+        let plain = cli_format_superseded_plain(tail, suffix)
+        if plain == tail { Option<str>.None } else { Option<str>.Some(plain) }
+    }
+}
+
+/// Splits at most one trailing `\r\n` or `\n` from `s`, returning `(core, eol)` where `eol` is
+/// `"\r\n"`, `"\n"`, or `""`. A bare trailing `\r` stays in `core`.
+priv fn cli_split_trailing_eol(s: str) -> (str, str) {
+    if s.ends_with("\r\n") {
+        (s[0u64..s.len() - 2u64].clone(), "\r\n")
+    } else if s.ends_with("\n") {
+        (s[0u64..s.len() - 1u64].clone(), "\n")
+    } else {
+        (s.clone(), "")
+    }
+}
+
+/// Whether `why` is a single-line superseded refusal the driver itself produced (at most one
+/// trailing `\r\n` or `\n` allowed), not a multi-line compiler diagnostic, `ambiguous:` name list,
+/// or query gap detail.
+priv fn cli_is_superseded_receipt_refusal(why: str) -> bool {
+    let (core, _) = cli_split_trailing_eol(why)
+    cli_is_superseded_core(core)
+}
+
+/// Whether `note` is an expect-update sync-failure note whose trailing diagnostic is a strict
+/// superseded refusal; `expect update skipped` and other notes never match.
+priv fn cli_is_superseded_expect_note(note: str) -> bool {
+    let .Some(tail_at) = cli_expect_sync_split(note) else { return false }
+    let tail = note[tail_at..note.len()].clone()
+    cli_rewrite_superseded_tail(tail, " (pid 0)") is Option.Some(_)
+}
+
+/// Rewrites a superseded single-line receipt refusal, preserving one optional trailing newline
+/// (`\r\n` or `\n`); every other text is left unchanged.
+priv fn cli_format_superseded_receipt_refusal(why: str, suffix: str) -> str {
+    let (core, eol) = cli_split_trailing_eol(why)
+    let .Some(annotated) = cli_superseded_line_annotated(core, suffix) else { return why.clone() }
+    "${annotated}${eol}"
+}
+
+/// Rewrites only the trailing sync-failure diagnostic of a superseded expect update note.
+priv fn cli_format_superseded_expect_note(note: str, suffix: str) -> str {
+    let .Some(tail_at) = cli_expect_sync_split(note) else { return note.clone() }
+    let tail = note[tail_at..note.len()].clone()
+    let .Some(next) = cli_rewrite_superseded_tail(tail, suffix) else { return note.clone() }
+    let out = ""
+    out.push(note[0u64..tail_at])
+    out.push(next)
+    out
+}
+
+/// Whether any genuine superseded refusal or sync-failure expect note on `receipt` carries
+/// [[SUPERSEDED_MSG]].
+priv fn cli_k2_receipt_has_superseded(r: K2Receipt) -> bool {
+    for n in r.refusals {
+        if cli_is_superseded_receipt_refusal(n.why) { return true }
+    }
+    for c in r.choices {
+        if c.refusal is .Some(why) && cli_is_superseded_receipt_refusal(why) { return true }
+    }
+    for note in r.expect_notes {
+        if cli_is_superseded_expect_note(note) { return true }
+    }
+    false
+}
+
+/// Applies `suffix` to every genuine superseded refusal and sync-failure expect note on
+/// `receipt`, leaving observations, test output, and names untouched.
+priv fn cli_apply_k2_superseded_suffix(mut receipt: K2Receipt, suffix: str) {
+    for i in 0u64..receipt.refusals.len() {
+        let why = receipt.refusals[i].why.clone()
+        receipt.refusals[i].why = cli_format_superseded_receipt_refusal(why, suffix)
+    }
+    for i in 0u64..receipt.choices.len() {
+        let refusal = receipt.choices[i].refusal.clone()
+        let updated: Option<str> = match refusal {
+            Option.Some(why) => Option<str>.Some(cli_format_superseded_receipt_refusal(why, suffix))
+            Option.None => Option<str>.None
+        }
+        receipt.choices[i].refusal = updated
+    }
+    for i in 0u64..receipt.expect_notes.len() {
+        let note = receipt.expect_notes[i].clone()
+        receipt.expect_notes[i] = cli_format_superseded_expect_note(note, suffix)
+    }
+}
+
+/// Annotates typed superseded refusals and expect notes on `receipt` from a directly supplied
+/// owner, without reading the store.
+priv fn cli_annotate_k2_receipt_with(mut receipt: K2Receipt, info: blood.store_v2.OwnerInfo) {
+    if !cli_k2_receipt_has_superseded(receipt) { return }
+    let .Some(suffix) = cli_superseded_suffix_from_info(info) else { return }
+    cli_apply_k2_superseded_suffix(mut receipt, suffix)
+}
+
+/// Annotates typed superseded refusals and expect notes on a test receipt, reading the store's
+/// `owner.info` sidecar only when the receipt names a superseded writer and the store path is
+/// symlink-free. Never touches observations, stdout/stderr, or test names.
+priv fn cli_annotate_k2_receipt(mut receipt: K2Receipt, disk: blood.drive_core.Disk, db: str, store_dir: str) needs { std.os.Libc } {
+    if db == "" || !cli_k2_receipt_has_superseded(receipt) { return }
+    let .Some(suffix) = cli_superseded_suffix(disk, db, store_dir) else { return }
+    cli_apply_k2_superseded_suffix(mut receipt, suffix)
+}
+
+/// Annotates a non-zero rendered refusal that names a foreign superseding owner, reading the
+/// store's `owner.info` sidecar only when the store path is symlink-free.
+priv fn cli_annotate_superseded(move result: blood.diag.Rendered, fmt: blood.diag.RenderFormat, disk: blood.drive_core.Disk, db: str, store_dir: str) -> blood.diag.Rendered needs { std.os.Libc } {
+    if result.code == 0u8 || !result.text.contains(SUPERSEDED_MSG) { return result }
+    if cli_superseded_suffix(disk, db, store_dir) is Option.Some(suffix) {
+        return blood.diag.Rendered {
+            text: cli_format_superseded_with(result.text, fmt, suffix),
+            code: result.code,
+        }
+    }
+    result
+}
+
+priv fn drive_run_parsed(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    identity: Option<blood.emit.BinaryIdentity>,
+    route: DriveRoute,
+    t_entry: u64,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    let live = disk.is_system()
+    let tel = blood.diag.CallTelemetry.begin(inv.argv, inv.verb, inv.db, inv.branch, live)
+    let fallback_image = match identity {
+        .Some(value) => value.image
+        .None => STORE_ONLY_IMAGE
+    }
+    if route is DriveRoute.Refused { out } {
+        let refused = out.clone()
+        record_rendered_fallback_fault(mut tel, inv.verb, refused, false)
+        return blood.diag.CallTelemetry.finish_and(mut tel, move refused, blood.drive_core.RunProfile.off(), fallback_image)
+    }
+    if route is DriveRoute.NoStore {
+        let image = fallback_image
+        let out = exec_self_opening(mut disk, inv, identity, mut image, mut tel)
+        record_rendered_fallback_fault(mut tel, inv.verb, out, cli_exit_is_non_error(inv.cmd, out.code))
+        return blood.diag.CallTelemetry.finish_and(mut tel, move out, blood.drive_core.RunProfile.off(), image)
+    }
+    let prof_out = inv.profile.clone()
+    let t_start = blood.drive_core.clock_now_ns()
+    let sink: blood.drive_core.ProfileSink = match prof_out {
+        // Keep outer phase rows and query outcome facts for CallTelemetry without sampling top-k items or per-file sub-stages.
+        ProfileOutput.Off => blood.drive_core.ProfileSink.Telemetry
+        ProfileOutput.Text => blood.drive_core.ProfileSink.Summary { top_k: 10u64, json: false }
+        ProfileOutput.Json => blood.drive_core.ProfileSink.Summary { top_k: 10u64, json: true }
+        ProfileOutput.Trace { path } => blood.drive_core.ProfileSink.Timeline { path: path.clone(), top_k: 12u64 }
+    }
+    let prof = blood.drive_core.RunProfile.with_sink(sink)
+    if !(prof_out is ProfileOutput.Off) {
+        blood.drive_core.RunProfile.set_startup_ns(mut prof, blood.drive_core.profile_since_ns(t_entry, t_start))
+    }
+    // Only an asked-for report pays for RSS probes at span boundaries.
+    if !(prof_out is ProfileOutput.Off) { blood.drive_core.RunProfile.sample_rss(mut prof) }
+    let total_start: Option<(u64, u64)> = if prof_out is ProfileOutput.Json && std.rt.rt_prof_enable_counters() {
+        std.rt.rt_prof_snapshot_allocs()
+    } else { Option<(u64, u64)>.None }
+    let alloc_start = if prof_out is ProfileOutput.Json {
+        Option<blood.drive_core.MainThreadAlloc>.Some(blood.drive_core.MainThreadAlloc { allocs: std.perf.heap_allocs(), bytes: std.perf.heap_bytes() })
+    } else { Option<blood.drive_core.MainThreadAlloc>.None }
+    if blood.drive_core.is_timeline(prof) {
+        blood.drive_core.add_instant_event(mut prof, "cli.start", "cli", blood.drive_core.PROFILE_MAIN_TID, blood.drive_core.json_obj([("verb", blood.drive_core.json_str(inv.verb))]))
+        blood.drive_core.record_counter_rss(mut prof)
+    }
+    let store_lease: Option<blood.drive_core.WorkspaceStore.Lease> = .None
+    defer release_cli_store_lease(std.mem.replace<Option<blood.drive_core.WorkspaceStore.Lease>>(mut store_lease, .None))
+    let db = inv.db.clone()
+    let id_access: blood.host.CacheAccess = .ReadOnly
+    let sp_open = blood.drive_core.start_span(mut prof, blood.drive_core.ProfileStage.Discover)
+    // A store-opening verb in a plain directory refuses before it creates an empty `.blood/`.
+    let standalone_profdata = match inv.cmd {
+        Command.Profile { req } => req.bin is Option.Some || (req.mode is ProfileMode.Profdata { .. } && req.entry == "")
+        _ => false
+    }
+    let preflight: Option<blood.diag.Rendered> = if standalone_profdata {
+        .None
+    } else {
+        let access: blood.host.CacheAccess = if inv.read_only_store { .ReadOnly } else { .ReadWrite }
+        let opened_db = cli_resolve_invocation_db_leased(mut disk, inv, access, .Require, .EmitStderr)
+        match move opened_db {
+            .Ok((resolved, lease)) => {
+                db = resolved.db
+                id_access = resolved.identity_access
+                release_cli_store_lease(std.mem.replace<Option<blood.drive_core.WorkspaceStore.Lease>>(mut store_lease, move lease))
+                .None
+            }
+            .Err(refusal) => .Some(refusal)
+        }
+    }
+    if preflight is Option.Some(refusal) {
+        blood.drive_core.finish_span(mut prof, sp_open)
+        finish_drive_profile(mut tel, mut prof, prof_out, t_start, alloc_start, total_start, refusal.code, fallback_image)
+        return refusal
+    }
+    // Resolve identity only after store preflight accepts the cache root so a rejected cache
+    // (such as `BLOOD_CACHE_DIR` inside a checkout) never creates `v1/bin-id`. Standalone
+    // `profile --bin`/`--profdata` skips preflight, so `id_access` stays `.ReadOnly`.
+    let resolved_inv = CliInvocation { db: db.clone(), ..inv.clone() }
+    let measure_id = !(prof_out is .Off) && identity is .None
+    let t_id0 = if measure_id { blood.drive_core.clock_now_ns() } else { 0 }
+    let id_res = resolve_cli_identity(resolved_inv, identity_route(inv, true), identity, id_access)
+    if measure_id {
+        blood.drive_core.RunProfile.set_identity_ns(
+            mut prof,
+            blood.drive_core.profile_since_ns(t_id0, blood.drive_core.clock_now_ns()),
+        )
+    }
+    let resolved_id = match id_res {
+        .Ok(value) => value
+        .Err(refusal) => {
+            blood.diag.CallTelemetry.record_fault_code(mut tel, "corrupt")
+            blood.drive_core.finish_span(mut prof, sp_open)
+            finish_drive_profile(mut tel, mut prof, prof_out, t_start, alloc_start, total_start, refusal.code, fallback_image)
+            return refusal
+        }
+    }
+    blood.drive_core.finish_span(mut prof, sp_open)
+    let result = match route {
+        .K2Test => dispatch_test_plan_k2(resolved_inv, resolved_id, mut prof)
+        .K2Query => dispatch_query_v2(resolved_inv, resolved_id, mut prof, mut tel)
+        DriveRoute.Refused { .. } | DriveRoute.NoStore => blood.diag.Rendered { text: "", code: 2u8 }
+    }
+    if live && route is DriveRoute.K2Query && result.code != 0u8 && result.text.contains(SUPERSEDED_MSG) {
+        if inv.cmd is Command.Lint { .. } || inv.cmd is Command.Bench { .. } || (inv.cmd is Command.Profile { .. } && !standalone_profdata) {
+            result = cli_annotate_superseded(move result, inv.format, disk, db, k2_store_dir(db))
+        }
+    }
+    let timed = attach_elapsed_and_stages(move result, prof, t_start)
+    finish_drive_profile(mut tel, mut prof, prof_out, t_start, alloc_start, total_start, timed.code, resolved_id.image)
+    timed
+}
+
+/// Snapshots the calling thread's heap-allocation delta (and optional all-thread total) before
+/// `CallTelemetry.finish` so telemetry serialization and log appends are excluded, then emits the
+/// requested stderr report.
+priv fn finish_drive_profile(
+    mut tel: blood.diag.CallTelemetry,
+    mut prof: blood.drive_core.RunProfile,
+    prof_out: ProfileOutput,
+    t_start: u64,
+    alloc_start: Option<blood.drive_core.MainThreadAlloc>,
+    total_start: Option<(u64, u64)>,
+    exit: u8,
+    image: blood.Hash,
+) needs { std.os.Libc } {
+    let t_tear0 = if !(prof_out is ProfileOutput.Off) { blood.drive_core.clock_now_ns() } else { 0u64 }
+    if alloc_start is Option.Some(start) {
+        let a1 = std.perf.heap_allocs()
+        let b1 = std.perf.heap_bytes()
+        blood.drive_core.RunProfile.set_main_thread_allocs(
+            mut prof,
+            if a1 >= start.allocs { a1 - start.allocs } else { 0u64 },
+            if b1 >= start.bytes { b1 - start.bytes } else { 0u64 },
+        )
+    }
+    if total_start is Option.Some(ts) {
+        if std.rt.rt_prof_snapshot_allocs() is Option.Some(te) {
+            blood.drive_core.RunProfile.set_total_allocs(
+                mut prof,
+                if te.0 >= ts.0 { te.0 - ts.0 } else { 0u64 },
+                if te.1 >= ts.1 { te.1 - ts.1 } else { 0u64 },
+            )
+        }
+    }
+    blood.diag.CallTelemetry.finish(mut tel, exit, prof, image)
+    if !(prof_out is ProfileOutput.Off) {
+        blood.drive_core.RunProfile.set_teardown_ns(mut prof, blood.drive_core.profile_since_ns(t_tear0, blood.drive_core.clock_now_ns()))
+    }
+    emit_profile_stderr(mut prof, prof_out, t_start)
+}
+
+priv fn emit_profile_stderr(mut prof: blood.drive_core.RunProfile, out: ProfileOutput, t_start: u64) needs { std.os.Libc } {
+    if out is ProfileOutput.Off { return }
+    let now = blood.drive_core.clock_now_ns()
+    prof.wall_ns = blood.drive_core.profile_since_ns(t_start, now)
+    match out {
+        ProfileOutput.Text => {
+            let report = blood.drive_core.render_profile_rss_summary(prof)
+            provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(report) }
+        }
+        ProfileOutput.Json => {
+            let report = blood.drive_core.format_profile_json(prof)
+            provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(report) }
+        }
+        ProfileOutput.Trace { path } => {
+            blood.drive_core.record_counter_rss(mut prof)
+            blood.drive_core.add_instant_event(mut prof, "cli.finish", "cli", blood.drive_core.PROFILE_MAIN_TID, "")
+            let raw_pid: u32 = std.os.current_pid()
+            let pid: u64 = if raw_pid > 0u32 { raw_pid.to_u64() } else { 1u64 }
+            if profile_trace_write(path, prof, pid) is Option.Some(warning) { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(warning) } }
+        }
+        ProfileOutput.Off => ()
+    }
+}
+
+/// Writes `--self-profile-trace`'s Perfetto JSON to `path`: the warning stderr gets when it cannot,
+/// the command's own verdict and exit code untouched.
+priv fn profile_trace_write(path: str, prof: blood.drive_core.RunProfile, pid: u64) -> Option<str> needs { std.os.Libc } {
+    try {
+        blood.drive_core.write_perfetto_trace(path, prof, pid)?
+        Option<str>.None
+    } catch {
+        std.os.Errno { code } => Option.Some("warning: failed to write profile trace $path (errno $code)")
+    }
+}
+
+/// Render `blood --version` / `blood -V` / `blood version` without opening a store, hashing the
+/// executable, writing `v1/bin-id`, or dumping usage: when `identity` is `.None`, reads only the
+/// O(1) embedded stage-id record (omitting the compiler hash when absent or invalid). The store
+/// vintage digests live identity domains and wire formats (`store_vintage()` feeds version output
+/// only; opening a store does not check it).
+priv fn render_version(identity: Option<blood.emit.BinaryIdentity>, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let resolved: Option<blood.emit.BinaryIdentity> = match identity {
+        .Some(value) => .Some(value.clone())
+        .None => blood.emit.BinaryIdentity.embedded()
+    }
+    let vintage = blood.drive_core.store_vintage()
+    let store_short = blood.drive_core.short_hash(vintage)
+    let vintage_short = "store vintage $store_short"
+    let (compiler_hex, compiler_short) = match resolved {
+        .Some(value) => (blood.Hash.hex(value.image), blood.drive_core.short_hash(value.image))
+        .None => ("", "")
+    }
+    if fmt is .Json {
+        return blood.diag.Rendered.json(VersionJson { ok: true, version: blood.BLOOD_VERSION, compiler: compiler_hex, store_vintage: blood.Hash.hex(vintage) }, 0)
+    }
+    let detail = if compiler_short.len() > 0 { "$compiler_short, $vintage_short" } else { vintage_short }
+    let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty {
+        .Some(.Version { version: blood.BLOOD_VERSION, compiler: compiler_short, store: store_short, host: blood.drive_core.host_target_triple() })
+    } else { .None }
+    blood.diag.Rendered { text: "$DRIVE_CLI_NAME ${blood.BLOOD_VERSION} ($detail)\n", code: 0, doc }
+}
+
+/// Placeholder image digest recorded when an invocation resolves no compiler identity.
+priv const STORE_ONLY_IMAGE: blood.Hash = blood.Hash { a: 1, b: 0, c: 0, d: 0 }
+
+/// The identity a verb that never reads `env.identity` carries: `#00000001`, "this run resolved no
+/// compiler identity", never a digest the run did not compute.
+priv fn store_only_identity() -> blood.emit.BinaryIdentity fails { blood.emit.EmitFault } {
+    blood.emit.BinaryIdentity.from_hash(STORE_ONLY_IMAGE, "")?
+}
+
+/// The format a bare invocation takes: `Compact` whenever stdout is not a terminal, the
+/// environment signals an agent harness or CI runner, or non-empty `NO_COLOR` / `TERM=dumb` asks
+/// for plain text; else `Tty`.
+pub fn cli_default_format() -> blood.diag.RenderFormat needs { std.os.Libc } {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } { cli_default_format_in_env() }
+}
+
+/// The compiler identity an invocation keys its state by.
+@derive(Copy)
+enum IdentityRoute { Image, Binary, StoreOnly }
+
+/// K2 keys every sysroot manifest, row pack and cache by the stabilized executable image, never
+/// by a release build's embedded stage record. `blood build --std-store` seals
+/// the sysroot every K2 query reads, so both resolve the image identity; otherwise a release
+/// compiler refuses the sysroot it just built.
+fn identity_route(inv: CliInvocation, use_query: bool) -> IdentityRoute {
+    if use_query || inv.cmd is .BuildStdStore { .. } || inv.cmd is .Run { .. } { return .Image }
+    if verb_identity(inv.verb) { .Binary } else { .StoreOnly }
+}
+
+fn IdentityRoute.resolve(r: IdentityRoute, access: blood.host.CacheAccess) -> blood.emit.BinaryIdentity needs { std.os.Libc } fails { blood.emit.EmitFault } {
+    match r {
+        .Image => blood.emit.resolve_image_identity_cached(access)?
+        .Binary => blood.emit.resolve_binary_identity_cached(access)?
+        .StoreOnly => store_only_identity()?
+    }
+}
+
+/// Returns `identity` when supplied, otherwise resolves `id_route` under `access`. Callers pass
+/// `.ReadOnly` unless the command's cache-root preflight has already accepted the cache directory
+/// and `--read-only-store` is unset.
+priv fn resolve_cli_identity(
+    inv: CliInvocation,
+    id_route: IdentityRoute,
+    identity: Option<blood.emit.BinaryIdentity>,
+    access: blood.host.CacheAccess,
+) -> Result<blood.emit.BinaryIdentity, blood.diag.Rendered> needs { std.os.Libc } {
+    if identity is .Some(value) { return .Ok(value.clone()) }
+    try {
+        .Ok(id_route.resolve(access)?)
+    } catch {
+        error => .Err(blood.diag.render_store_error(
+            .Corrupt { store: inv.db.clone(), what: blood.emit.emit_fault_to_fault(error, "emitter").item, at: 0 },
+            inv.format,
+        ))
+    }
+}
+
+/// Run argv in-process: every verb is parsed once, takes
+/// `identity` (or, for the verbs that read it, the executing binary's, hashed once per build and
+/// then read from the machine-wide cache), and lands one telemetry row through `drive_run_parsed`.
+/// `to_stdout` says where the answer goes: a `--json` answer is for the program that asked,
+/// whatever its exit code; a non-error human answer (exit 0, or `blood update --check`'s exit 1
+/// update notice) and `blood lint --dead`'s exit 1 report go to stdout, and human text that failed
+/// goes to stderr.
+priv fn drive_route(mut disk: blood.drive_core.Disk, args: Vec<str>, default_db: str, identity: Option<blood.emit.BinaryIdentity>) -> DriveOutput needs { std.os.Libc } {
+    drive_route_fmt(mut disk, args, default_db, identity, cli_default_format())
+}
+
+/// `drive_route` with the bare-invocation format named, so a test that asserts rendered text asks
+/// for `Tty` without putting a flag into the argv its telemetry row records.
+priv fn drive_route_fmt(mut disk: blood.drive_core.Disk, args: Vec<str>, default_db: str, identity: Option<blood.emit.BinaryIdentity>, default_format: blood.diag.RenderFormat) -> DriveOutput needs { std.os.Libc } {
+    drive_route_with_db_origin(mut disk, args, default_db, identity, default_format, false)
+}
+
+priv fn drive_route_with_db_origin(mut disk: blood.drive_core.Disk, args: Vec<str>, default_db: str, identity: Option<blood.emit.BinaryIdentity>, default_format: blood.diag.RenderFormat, default_db_explicit: bool) -> DriveOutput needs { std.os.Libc } {
+    let t_entry = blood.drive_core.clock_now_ns()
+    let inv = try { parse_args(args, default_db, default_format)? } catch {
+        err => {
+            let format = scan_format_choice(args, default_format)
+            let json = format is .Json
+            let color = scan_color_choice(args)
+            let verb_hint = scan_verb(args)
+            if err is CliError.VersionRequested {
+                let rendered = render_version(identity, format)
+                let style_eligible = rendered.doc is .Some
+                return DriveOutput {
+                    rendered,
+                    to_stdout: true,
+                    color,
+                    format,
+                    profile: ProfileOutput.Off,
+                    style_eligible,
+                }
+            }
+            if err is CliError.UnknownCommand { verb } && retired_verb_hint(verb) is Option.Some { .. } {
+                let is_json = format is blood.diag.RenderFormat.Json
+                let rendered = if is_json {
+                    blood.diag.Rendered { text: "${cli_error_json(err, verb_hint)}\n", code: 2u8 }
+                } else {
+                    cli_usage_refusal(render_cli_error(err), format)
+                }
+                return DriveOutput {
+                    rendered,
+                    to_stdout: is_json,
+                    color,
+                    format,
+                    profile: ProfileOutput.Off,
+                    style_eligible: true,
+                }
+            }
+            let code: u8 = if err is (CliError.HelpRequested | CliError.HelpAllRequested | CliError.VerbHelpRequested { .. }) { 0u8 } else { 2u8 }
+            let text = if json {
+                if code == 0u8 { "${blood.drive_core.json_obj([("ok", "true"), ("text", blood.drive_core.json_str(render_cli_error(err)))])}\n" }
+                else { "${cli_error_json(err, verb_hint)}\n" }
+            } else {
+                "${render_cli_error_for(err, verb_hint)}\n"
+            }
+            let doc = build_help_error_doc(err, format)
+            let has_doc = doc is .Some
+            return DriveOutput {
+                rendered: blood.diag.Rendered { text, code, doc },
+                to_stdout: code == 0u8 || json,
+                color,
+                format,
+                profile: ProfileOutput.Off,
+                style_eligible: code != 0u8 || has_doc,
+            }
+        }
+    }
+    if default_db_explicit { inv.db_explicit = true }
+    if inv.db_explicit && inv.slot is .Some {
+        let rendered = cli_slot_db_conflict_refusal(inv.format)
+        return DriveOutput {
+            rendered,
+            to_stdout: inv.format is .Json,
+            color: inv.color,
+            format: inv.format,
+            profile: .Off,
+            style_eligible: true,
+        }
+    }
+    let json = inv.format is blood.diag.RenderFormat.Json
+    let color = inv.color
+    let format = inv.format
+    let profile = inv.profile.clone()
+    let scope = cmd_style_scope(inv.cmd)
+    let route = drive_route_of(mut disk, inv)
+    if disk.is_system() && identity is Option.None && route is DriveRoute.K2Query {
+        if daemon_try_route_cli(mut disk, args, inv, default_db, default_format) is Option.Some((out, to_stdout)) {
+            let style_eligible: bool = match scope {
+                StyleScope.Always => true
+                StyleScope.OnFailureOnly => out.code != 0u8
+                StyleScope.Never => false
+            }
+            return DriveOutput { rendered: out, to_stdout, color, format, profile, style_eligible }
+        }
+    }
+    let executed_ok = !(route is .Refused)
+    let out = drive_run_parsed(mut disk, inv, identity, route, t_entry)
+    let non_error = out.code == 0u8 || (executed_ok && cli_exit_is_non_error(inv.cmd, out.code))
+    let style_eligible: bool = match scope {
+        StyleScope.Always => true
+        StyleScope.OnFailureOnly => !non_error
+        StyleScope.Never => false
+    }
+    let to_stdout = non_error || json || (executed_ok && cli_report_to_stdout(inv.cmd, out))
+    DriveOutput {
+        rendered: out.clone(),
+        to_stdout,
+        color,
+        format,
+        profile,
+        style_eligible,
+    }
+}
+
+
+/// The store a bare command reads: `$BLOOD_DB` when set, else `""` so the command resolves its
+/// external workspace store under the user cache.
+priv fn cli_default_db() -> (str, bool) needs { std.os.Libc } {
+    // compat: expires: 2027-01-23 (#3969) remove once CI/seed use --slot and BLOOD_CACHE_DIR
+    let db: str = blood.drive_core.env_text("BLOOD_DB")
+    if db != "" { return (db, true) }
+    ("", false)
+}
+
+/// Process entrypoint for the new driver CLI.
+pub fn main() -> u8 {
+    // Zero-store fast path: internal worker, daemon, and toolchain dispatch skip $BLOOD_DB, telemetry and color streams.
+    let fast_args = provide { std.sys.SystemEnv } { std.os.args() }
+    if std.os.linux() && fast_args.len() > 0 {
+        if fast_args[0] == blood.dev_x64.WORKER_FLAG { return blood.dev_x64.worker_main(fast_args) }
+        if fast_args[0] == blood.dev_x64.RUN_FLAG { return blood.dev_x64.run_main(fast_args) }
+    }
+    if fast_args.len() > 0 && fast_args[0] == blood.dev_arm64.WORKER_FLAG {
+        return blood.dev_arm64.worker_main(fast_args)
+    }
+    if fast_args.len() > 0 && fast_args[0] == DAEMON_INTERNAL_FLAG {
+        return daemon_internal_main(fast_args)
+    }
+    if provide { std.sys.SystemEnv, std.os.Libc } {
+        cli_invalid_rewrite_args_from_env(fast_args)
+    } is .Some((msg, to_stdout)) {
+        provide { std.os.Libc } {
+            let _ = if to_stdout { try std.os.print(msg) } else { try std.os.eprint(msg) }
+        }
+        return 2u8
+    }
+    let install_mode: blood.drive_core.ToolchainInstallMode = if scan_disables_toolchain_install(fast_args) {
+        .Deny
+    } else {
+        provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+            if !is_agent_env() && !is_ci_env() && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2) {
+                .Interactive
+            } else {
+                .NonInteractive
+            }
+        }
+    }
+    if provide { std.os.Libc } { blood.drive_core.toolchain_maybe_dispatch(fast_args, install_mode) } is .Some(code) {
+        return code
+    }
+    let disk = blood.drive_core.system_disk()
+    provide { std.sys.SystemEnv, std.os.Libc } {
+        let (default_db, db_from_env) = cli_default_db()
+        let args = std.os.args()
+        let out = drive_route_with_db_origin(mut disk, args, default_db, Option<blood.emit.BinaryIdentity>.None, cli_default_format(), db_from_env)
+        let streams = provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+            resolve_output_color_streams(out)
+        }
+        let text = format_terminal_output(out, streams)
+        let _ = if out.to_stdout { try std.os.print(text) } else { try std.os.eprint(text) }
+        out.rendered.code
+    }
+}

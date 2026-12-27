@@ -1,0 +1,311 @@
+/// Count-Min Sketch for streaming frequency estimation.
+///
+/// Uses a single 128-bit hash `(h1, h2)` per key with iterative double hashing (`cur += h2`) and
+/// Lemire's division-free fast range reduction (`cur.mul_wide(width).hi`) across all `depth` rows.
+/// Counters use saturating `u64` addition so estimates **never underestimate** the true frequency.
+///
+/// Supports both:
+/// - **Standard update** (`add_u64`, `add_bytes`): linear, exact mergeability, error `<= eps * N`
+///   with probability `>= 1 - delta`.
+/// - **Conservative update** (`add_conservative_u64`, `add_conservative_bytes`, Estan & Varghese):
+///   raises only counters below `current_min + count`, substantially reducing overestimation at
+///   matched memory while preserving the non-underestimation guarantee on non-negative streams.
+namespace sketch
+
+priv const CM_MAGIC_0: u8 = 0x43u8 // 'C'
+priv const CM_MAGIC_1: u8 = 0x4du8 // 'M'
+priv const CM_MAGIC_2: u8 = 0x53u8 // 'S'
+priv const CM_MAGIC_3: u8 = 0x31u8 // '1'
+priv const CM_VERSION: u8 = 2u8
+priv const CM_HEADER_LEN: u64 = 40u64
+priv const CM_MAX_CELLS: u64 = 268_435_456u64 // 2 GiB cap
+
+/// Count-Min Sketch with `depth × width` saturating `u64` counters.
+pub struct CountMin {
+    priv table: buf<u64>,
+    priv width: u64,
+    priv depth: u64,
+    priv total: u64,
+    priv seed: u64,
+}
+
+/// Creates a Count-Min Sketch with explicit `width` (buckets per row) and `depth` (rows).
+pub fn CountMin.with_dimensions(width: u64, depth: u64, seed: u64) -> CountMin fails { Error } {
+    if width == 0u64 || depth == 0u64 || width > CM_MAX_CELLS || depth > CM_MAX_CELLS {
+        fail Error.InvalidParameter
+    }
+    let prod: std.u64.Wide = width.mul_wide(depth)
+    if prod.hi != 0u64 || prod.lo > CM_MAX_CELLS {
+        fail Error.InvalidParameter
+    }
+    let table: buf<u64> = std.buf.filled<u64>(prod.lo, 0u64)
+    CountMin { table, width, depth, total: 0u64, seed }
+}
+
+/// Creates a Count-Min Sketch sized for additive error bound `eps * N` with failure probability
+/// at most `delta` (`width = ceil(e / eps)`, `depth = ceil(ln(1 / delta))`).
+pub fn CountMin.with_error(eps: f64, delta: f64, seed: u64) -> CountMin fails { Error } {
+    if eps.is_nan() || delta.is_nan() || !(eps > 0.0 && eps < 1.0) || !(delta > 0.0 && delta < 1.0) {
+        fail Error.InvalidParameter
+    }
+    let w_f: f64 = (std.f64.E / eps).ceil()
+    let d_f: f64 = (1.0 / delta).ln().ceil()
+    if !w_f.is_finite() || !d_f.is_finite() || w_f > CM_MAX_CELLS.to_f64() || d_f > CM_MAX_CELLS.to_f64() {
+        fail Error.InvalidParameter
+    }
+    let width: u64 = if w_f < 1.0 { 1u64 } else { w_f.to_u64() }
+    let depth: u64 = if d_f < 1.0 { 1u64 } else { d_f.to_u64() }
+    CountMin.with_dimensions(width, depth, seed)?
+}
+
+
+@inline
+pub fn CountMin.width(cm: CountMin) -> u64 { cm.width }
+
+@inline
+pub fn CountMin.depth(cm: CountMin) -> u64 { cm.depth }
+
+@inline
+pub fn CountMin.total_count(cm: CountMin) -> u64 { cm.total }
+
+@inline
+pub fn CountMin.seed(cm: CountMin) -> u64 { cm.seed }
+
+@inline
+pub fn CountMin.is_empty(cm: CountMin) -> bool { cm.total == 0u64 }
+
+/// Heap memory occupied by the counter table in bytes (`width * depth * 8`).
+@inline
+pub fn CountMin.memory_bytes(cm: CountMin) -> u64 { cm.table.len() * 8u64 }
+
+/// Relative additive error parameter `e / width`.
+@inline
+pub fn CountMin.relative_error(cm: CountMin) -> f64 { std.f64.E / cm.width.to_f64() }
+
+/// Resets all counters and total count to zero without reallocating.
+pub fn CountMin.clear(mut cm: CountMin) {
+    let n: u64 = cm.table.len()
+    for i in 0u64..n {
+        cm.table[i] = 0u64
+    }
+    cm.total = 0u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cm_add_step(mut cm: CountMin, h1: u64, step: u64, count: u64) {
+    if count == 0u64 { return }
+    let w: u64 = cm.width
+    let d: u64 = cm.depth
+    let cur: u64 = h1
+    let row_base: u64 = 0u64
+    for _ in 0u64..d {
+        let idx: u64 = row_base + cur.mul_wide(w).hi
+        cm.table[idx] = std.u64.saturating_add(cm.table[idx], count)
+        cur = cur + step
+        row_base = row_base + w
+    }
+    cm.total = std.u64.saturating_add(cm.total, count)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cm_add_conservative_step(mut cm: CountMin, h1: u64, step: u64, count: u64) {
+    if count == 0u64 { return }
+    let w: u64 = cm.width
+    let d: u64 = cm.depth
+    let target: u64 = std.u64.saturating_add(cm_estimate_step(cm, h1, step), count)
+    let cur: u64 = h1
+    let row_base: u64 = 0u64
+    for _ in 0u64..d {
+        let idx: u64 = row_base + cur.mul_wide(w).hi
+        let cur_v: u64 = cm.table[idx]
+        cm.table[idx] = if cur_v < target { target } else { cur_v }
+        cur = cur + step
+        row_base = row_base + w
+    }
+    cm.total = std.u64.saturating_add(cm.total, count)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cm_estimate_step(cm: CountMin, h1: u64, step: u64) -> u64 {
+    let w: u64 = cm.width
+    let d: u64 = cm.depth
+    let cur: u64 = h1
+    let row_base: u64 = 0u64
+    let min_v: u64 = std.u64.MAX
+    for _ in 0u64..d {
+        let v: u64 = cm.table[row_base + cur.mul_wide(w).hi]
+        if v < min_v { min_v = v }
+        cur = cur + step
+        row_base = row_base + w
+    }
+    min_v
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cm_row_step(h1: u64, h2: u64) -> u64 {
+    if h2 == 0u64 { (h1 * HASH_C1) | 1u64 } else { h2 }
+}
+
+/// Standard linear Count-Min increment using a precomputed 128-bit hash `(h1, h2)`.
+@inline(always)
+@overflow(wrap)
+pub fn CountMin.add_hash(mut cm: CountMin, h1: u64, h2: u64, count: u64) {
+    cm_add_step(mut cm, h1, cm_row_step(h1, h2), count)
+}
+
+/// Conservative update (Estan & Varghese) using a precomputed 128-bit hash `(h1, h2)`.
+///
+/// Raises each row's counter only up to `min_r(table[r, col_r]) + count`, significantly lowering
+/// overestimation on skewed streams while keeping `estimate(x) >= true_count(x)`.
+@inline(always)
+@overflow(wrap)
+pub fn CountMin.add_conservative_hash(mut cm: CountMin, h1: u64, h2: u64, count: u64) {
+    cm_add_conservative_step(mut cm, h1, cm_row_step(h1, h2), count)
+}
+
+/// Point-frequency estimate using a precomputed 128-bit hash `(h1, h2)`.
+@inline(always)
+@overflow(wrap)
+pub fn CountMin.estimate_hash(cm: CountMin, h1: u64, h2: u64) -> u64 {
+    cm_estimate_step(cm, h1, cm_row_step(h1, h2))
+}
+
+@inline(always)
+pub fn CountMin.add_u64(mut cm: CountMin, key: u64, count: u64) {
+    let (h1, h2): (u64, u64) = hash128_u64(key, cm.seed)
+    cm.add_hash(h1, h2, count)
+}
+
+@inline
+pub fn CountMin.add_conservative_u64(mut cm: CountMin, key: u64, count: u64) {
+    let (h1, h2): (u64, u64) = hash128_u64(key, cm.seed)
+    cm.add_conservative_hash(h1, h2, count)
+}
+
+@inline(always)
+pub fn CountMin.estimate_u64(cm: CountMin, key: u64) -> u64 {
+    let (h1, h2): (u64, u64) = hash128_u64(key, cm.seed)
+    cm.estimate_hash(h1, h2)
+}
+
+@inline
+pub fn CountMin.add_bytes(mut cm: CountMin, data: [u8], count: u64) {
+    let (h1, h2): (u64, u64) = hash128_bytes(data, cm.seed)
+    cm.add_hash(h1, h2, count)
+}
+
+@inline
+pub fn CountMin.add_conservative_bytes(mut cm: CountMin, data: [u8], count: u64) {
+    let (h1, h2): (u64, u64) = hash128_bytes(data, cm.seed)
+    cm.add_conservative_hash(h1, h2, count)
+}
+
+@inline
+pub fn CountMin.estimate_bytes(cm: CountMin, data: [u8]) -> u64 {
+    let (h1, h2): (u64, u64) = hash128_bytes(data, cm.seed)
+    cm.estimate_hash(h1, h2)
+}
+
+/// Element-wise saturating sum `cm += other`. Both sketches must share `width`, `depth`, and `seed`.
+pub fn CountMin.merge(mut cm: CountMin, other: CountMin) fails { Error } {
+    if cm.width != other.width || cm.depth != other.depth || cm.seed != other.seed {
+        fail Error.IncompatibleSketch
+    }
+    let n: u64 = cm.table.len()
+    for i in 0u64..n {
+        cm.table[i] = std.u64.saturating_add(cm.table[i], other.table[i])
+    }
+    cm.total = std.u64.saturating_add(cm.total, other.total)
+}
+
+/// Estimates the inner product `sum_x f_A(x) * f_B(x)` of two compatible Count-Min Sketches
+/// (`min_r sum_c A[r, c] * B[r, c]`, saturating on overflow).
+pub fn CountMin.inner_product(cm: CountMin, other: CountMin) -> u64 fails { Error } {
+    if cm.width != other.width || cm.depth != other.depth || cm.seed != other.seed {
+        fail Error.IncompatibleSketch
+    }
+    let w: u64 = cm.width
+    let d: u64 = cm.depth
+    let best: u64 = std.u64.MAX
+    for r in 0u64..d {
+        let base: u64 = r * w
+        let row_sum: u64 = 0u64
+        for c in 0u64..w {
+            let prod: std.u64.Wide = cm.table[base + c].mul_wide(other.table[base + c])
+            let term: u64 = if prod.hi != 0u64 { std.u64.MAX } else { prod.lo }
+            row_sum = std.u64.saturating_add(row_sum, term)
+        }
+        if row_sum < best { best = row_sum }
+    }
+    best
+}
+
+/// Serializes the Count-Min Sketch into its canonical little-endian binary format.
+pub fn CountMin.to_bytes(cm: CountMin) -> Vec<u8> {
+    let n: u64 = cm.table.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(CM_HEADER_LEN + n * 8u64)
+    out.push(CM_MAGIC_0)
+    out.push(CM_MAGIC_1)
+    out.push(CM_MAGIC_2)
+    out.push(CM_MAGIC_3)
+    out.push(CM_VERSION)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_u64_le(cm.width)
+    out.push_u64_le(cm.depth)
+    out.push_u64_le(cm.total)
+    out.push_u64_le(cm.seed)
+    for i in 0u64..n {
+        out.push_u64_le(cm.table[i])
+    }
+    out
+}
+
+/// Deserializes a Count-Min Sketch from bytes produced by [[CountMin.to_bytes]].
+pub fn CountMin.from_bytes(bytes: [u8]) -> CountMin fails { Error } {
+    wire_check_magic(bytes, CM_MAGIC_0, CM_MAGIC_1, CM_MAGIC_2, CM_MAGIC_3, CM_VERSION)?
+    if bytes.len < CM_HEADER_LEN {
+        fail Error.MalformedEncoding { at: bytes.len }
+    }
+    if bytes[5u64] != 0u8 || bytes[6u64] != 0u8 || bytes[7u64] != 0u8 {
+        fail Error.MalformedEncoding { at: 5u64 }
+    }
+    let width: u64 = wire_read_u64(bytes, 8u64)?
+    let depth: u64 = wire_read_u64(bytes, 16u64)?
+    let total: u64 = wire_read_u64(bytes, 24u64)?
+    let seed: u64 = wire_read_u64(bytes, 32u64)?
+    if width == 0u64 || depth == 0u64 {
+        fail Error.MalformedEncoding { at: 8u64 }
+    }
+    let prod: std.u64.Wide = width.mul_wide(depth)
+    if prod.hi != 0u64 || prod.lo > CM_MAX_CELLS {
+        fail Error.MalformedEncoding { at: 8u64 }
+    }
+    let want_len: u64 = CM_HEADER_LEN + prod.lo * 8u64
+    if bytes.len != want_len {
+        fail Error.MalformedEncoding { at: bytes.len }
+    }
+    let table: buf<u64> = std.buf.filled<u64>(prod.lo, 0u64)
+    for r in 0u64..depth {
+        let base: u64 = r * width
+        let row_sum: u64 = 0u64
+        for c in 0u64..width {
+            let idx: u64 = base + c
+            let v: u64 = std.bytes.load_u64_le(bytes, CM_HEADER_LEN + idx * 8u64)
+            if v > total {
+                fail Error.MalformedEncoding { at: CM_HEADER_LEN + idx * 8u64 }
+            }
+            row_sum = std.u64.saturating_add(row_sum, v)
+            table[idx] = v
+        }
+        if row_sum > total {
+            fail Error.MalformedEncoding { at: 24u64 }
+        }
+    }
+    CountMin { table, width, depth, total, seed }
+}

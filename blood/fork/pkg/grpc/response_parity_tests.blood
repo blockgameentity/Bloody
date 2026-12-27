@@ -1,0 +1,654 @@
+/// Wire-level and state-transition parity tests verifying `ServerConnection` and `ReactorSlot`
+/// share identical response action handling across every `ServerAction` variant and edge case.
+namespace grpc;
+
+@derive(Copy)
+priv struct ParityService {
+    cancels: u64 = 0
+    proto_cancels: u64 = 0
+    msg_count: u64 = 0
+}
+
+priv fn parity_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(src)
+    out
+}
+
+priv fn parity_md(key: str, value: str) -> Metadata fails { Status } {
+    let md = Metadata.new()
+    md.append(key, value)?
+    md
+}
+
+priv fn parity_repeat_a(n: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _i in 0..n { buf.push_byte(0x61u8) }
+    buf.to_str() ?? ""
+}
+
+impl ServerHandler for ParityService {
+    fn start(mut _h: Self, mut call: ServerCall) fails { Status } {
+        if call.path_eq("/parity/gzip-payload-then-error") {
+            let _ = call.enable_gzip_response()
+            return
+        }
+        if call.path_eq("/parity/early-finish-reset") {
+            call.send_message(parity_bytes(b"early"))?
+            call.finish(Status.new(.Aborted, "stop-early"))
+        }
+    }
+
+    fn message(mut h: Self, mut call: ServerCall, _payload: Vec<u8>) fails { Status } {
+        if call.path_eq("/parity/streaming-two-turns") {
+            h.msg_count += 1
+            if !call.has_sent_headers() {
+                call.send_message(parity_bytes(b"r1"))?
+            } else {
+                call.send_message(parity_bytes(b"r2"))?
+            }
+        }
+    }
+
+    fn half_close(mut _h: Self, mut call: ServerCall) fails { Status } {
+        if call.path_eq("/parity/payload-then-error") {
+            call.send_message(parity_bytes(b"partial-payload"))?
+            call.set_trailing_metadata(parity_md("x-reason", "partial")?)
+            let st: Status = Status.new(.InvalidArgument, "boom").with_details_bin(b"\x08\x03")?
+            server_call_finish_move(mut call, move st)
+        } else if call.path_eq("/parity/payload-then-error-bare") {
+            call.send_message(parity_bytes(b"partial"))?
+            call.finish(Status.new(.PermissionDenied, "denied"))
+        } else if call.path_eq("/parity/trailers-only-error") {
+            call.set_trailing_metadata(parity_md("x-err", "missing")?)
+            call.finish(Status.new(.NotFound, "missing"))
+        } else if call.path_eq("/parity/trailers-only-ok") {
+            call.finish(Status.ok())
+        } else if call.path_eq("/parity/headers-data-trailers") {
+            call.send_initial_metadata(parity_md("x-init", "yes")?)?
+            call.send_message(parity_bytes(b"one"))?
+            call.send_message(parity_bytes(b"two"))?
+            call.set_trailing_metadata(parity_md("x-end", "done")?)
+            call.finish(Status.ok())
+        } else if call.path_eq("/parity/initial-meta-after-message") {
+            call.send_message(parity_bytes(b"body"))?
+            call.send_initial_metadata(parity_md("x-init", "first")?)?
+            call.finish(Status.ok())
+        } else if call.path_eq("/parity/unary-ok-direct") {
+            call.send_message(parity_bytes(b"hello"))?
+            call.finish(Status.ok())
+        } else if call.path_eq("/parity/empty-body-ok") {
+            call.send_message([])?
+            call.finish(Status.ok())
+        } else if call.path_eq("/parity/empty-body-error") {
+            call.send_message([])?
+            call.finish(Status.new(.FailedPrecondition, "empty-fail"))
+        } else if call.path_eq("/parity/ok-with-message-details") {
+            call.send_message(parity_bytes(b"ok-body"))?
+            let st: Status = Status.new(.Ok, "note").with_details_bin(b"\x08\x00")?
+            server_call_finish_move(mut call, move st)
+        } else if call.path_eq("/parity/gzip-payload-then-error") {
+            call.send_message(Vec.filled<u8>(128u64, 0x61u8))?
+            call.finish(Status.new(.Unavailable, "gz-fail"))
+        } else if call.path_eq("/parity/streaming-two-turns") {
+            call.finish(Status.new(.DataLoss, "tail"))
+        } else if call.path_eq("/parity/fallback-after-data") {
+            call.send_message(parity_bytes(b"kept"))?
+            call.set_trailing_metadata(parity_md("x-big", parity_repeat_a(400u64))?)
+            call.finish(Status.new(.ResourceExhausted, "trimmed-message"))
+        } else if call.path_eq("/parity/fallback-trailers-only") {
+            call.set_trailing_metadata(parity_md("x-big", parity_repeat_a(400u64))?)
+            call.finish(Status.new(.ResourceExhausted, "trimmed-message"))
+        } else if !call.path_eq("/parity/early-finish-reset") {
+            call.finish(Status.unimplemented("unknown parity path"))
+        }
+    }
+
+    fn cancel(mut h: Self, mut _call: ServerCall, cause: CancelCause) {
+        h.cancels += 1
+        if cause is .ProtocolError { h.proto_cancels += 1 }
+    }
+}
+
+priv struct ParityTrace {
+    headers_count: u64 = 0
+    trailers_only_count: u64 = 0
+    trailers_count: u64 = 0
+    data_before_headers: bool = false
+    data_after_trailers: bool = false
+    data_end_stream: bool = false
+    initial_headers: Vec<http.H2Field> = []
+    trailers: Vec<http.H2Field> = []
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    reset_code: Option<u32> = .None
+    terminal: bool = false
+}
+
+priv fn parity_record_event(mut trace: ParityTrace, id: u32, move event: http.H2StreamEvent) -> u64 {
+    match move event {
+        .Headers { stream, headers, end_stream } => {
+            if stream == id {
+                if end_stream {
+                    trace.trailers_only_count += 1
+                    trace.trailers = move headers
+                    trace.terminal = true
+                } else {
+                    if trace.headers_count == 0 {
+                        trace.initial_headers = move headers
+                    }
+                    trace.headers_count += 1
+                }
+            }
+            0u64
+        },
+        .Data { stream, bytes, end_stream } => {
+            if stream == id {
+                if trace.headers_count == 0 { trace.data_before_headers = true }
+                if trace.trailers_count > 0 { trace.data_after_trailers = true }
+                let n: u64 = bytes.len()
+                trace.data.push_bytes(bytes.view_of())
+                if end_stream {
+                    trace.data_end_stream = true
+                    trace.terminal = true
+                }
+                return n
+            }
+            0u64
+        },
+        .Trailers { stream, trailers } => {
+            if stream == id {
+                trace.trailers_count += 1
+                trace.trailers = move trailers
+                trace.terminal = true
+            }
+            0u64
+        },
+        .Reset { stream, code } => {
+            if stream == id {
+                trace.reset_code = .Some(code)
+                trace.terminal = true
+            }
+            0u64
+        },
+        .Informational { .. } | .GoAway { .. } => 0u64,
+    }
+}
+
+priv fn parity_field_value(fields: Vec<http.H2Field>, name: str) -> Option<str> {
+    for f in fields {
+        if f.named(name) { return .Some(std.text.from_utf8_lossy(f.value.view_of())) }
+    }
+    .None
+}
+
+priv fn parity_fields_eq(a: Vec<http.H2Field>, b: Vec<http.H2Field>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !std.bytes.eq(a[i].name.view_of(), b[i].name.view_of()) { return false }
+        if !std.bytes.eq(a[i].value.view_of(), b[i].value.view_of()) { return false }
+    }
+    true
+}
+
+priv fn parity_traces_eq(a: ParityTrace, b: ParityTrace) -> bool {
+    a.headers_count == b.headers_count
+        && a.trailers_only_count == b.trailers_only_count
+        && a.trailers_count == b.trailers_count
+        && a.data_before_headers == b.data_before_headers
+        && a.data_after_trailers == b.data_after_trailers
+        && a.data_end_stream == b.data_end_stream
+        && a.terminal == b.terminal
+        && std.bytes.eq(a.data.view_of(), b.data.view_of())
+        && parity_fields_eq(a.initial_headers, b.initial_headers)
+        && parity_fields_eq(a.trailers, b.trailers)
+        && match (a.reset_code, b.reset_code) {
+            (.None, .None) => true,
+            (.Some(x), .Some(y)) => x == y,
+            _ => false,
+        }
+}
+
+priv fn parity_req_headers(authority: str, path: str, accept_gzip: bool) -> Vec<http.H2Field> {
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", authority),
+        http.H2Field.new(":path", path),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("te", "trailers"),
+    ]
+    if accept_gzip {
+        fields.push(http.H2Field.new("grpc-accept-encoding", "identity,gzip"))
+    }
+    fields
+}
+
+priv fn parity_client_cfg(max_header_list: Option<u64>) -> http.H2Config {
+    let cfg = http.H2Config.streaming()
+    if max_header_list is .Some(limit) {
+        cfg.max_header_list = limit
+        cfg.max_send_header_list = 4096u64
+    }
+    cfg
+}
+
+priv fn parity_reactor_pump(
+    mut client: http.H2Conn,
+    mut cw: std.bytes.Bytes,
+    mut slot: ReactorSlot<ParityService>,
+    id: u32,
+    mut trace: ParityTrace,
+) needs { std.sys.Clock } fails { http.H2Error } {
+    for _round in 0..64u64 {
+        if cw.len() == 0 && slot.output.len() == 0 { break }
+        if cw.len() > 0 {
+            let at_s: u64 = 0
+            let src_s: Vec<u8> = parity_bytes(cw.view_of())
+            cw.clear()
+            loop {
+                if at_s >= src_s.len() { break }
+                let ev_opt: Option<http.H2StreamEvent> = slot.conn.receive_stream(src_s.view_of(), mut at_s, mut slot.output)?
+                let .Some(ev) = move ev_opt else { break }
+                rc_t_reactor_handle_event<ParityService>(mut slot, move ev)
+            }
+        }
+        if slot.output.len() > 0 {
+            let at_c: u64 = 0
+            let src_c: Vec<u8> = parity_bytes(slot.output.view_of())
+            slot.output.clear()
+            loop {
+                if at_c >= src_c.len() { break }
+                let ev_opt: Option<http.H2StreamEvent> = client.receive_stream(src_c.view_of(), mut at_c, mut cw)?
+                let .Some(ev) = move ev_opt else { break }
+                if id != 0 {
+                    let _ = parity_record_event(mut trace, id, move ev)
+                }
+            }
+        }
+    }
+}
+
+priv fn parity_sock_pump(
+    mut sock: http.H2Socket,
+    id: u32,
+    mut trace: ParityTrace,
+    deadline: u64,
+    expect_reset: bool,
+    stop_data_bytes: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError, http.H2Error } {
+    for _turn in 0..4096u64 {
+        if trace.terminal && (!expect_reset || trace.reset_code is .Some) { break }
+        if stop_data_bytes > 0 && trace.headers_count > 0 && trace.data.len() >= stop_data_bytes { break }
+        match sock.poll_stream(deadline)? {
+            .Event(ev) => {
+                let got: u64 = parity_record_event(mut trace, id, move ev)
+                if got > 0 { sock.release_stream_capacity(id, got)? }
+            },
+            .Progress => (),
+            .Timeout | .Eof => break,
+        }
+    }
+}
+
+priv struct ParityRun {
+    traces: Vec<ParityTrace>
+}
+
+priv struct ParityCase {
+    path: str
+    accept_gzip: bool
+}
+
+priv fn parity_unary_cases() -> Vec<ParityCase> {
+    [
+        ParityCase { path: "/parity/payload-then-error", accept_gzip: false },
+        ParityCase { path: "/parity/payload-then-error-bare", accept_gzip: false },
+        ParityCase { path: "/parity/trailers-only-error", accept_gzip: false },
+        ParityCase { path: "/parity/trailers-only-ok", accept_gzip: false },
+        ParityCase { path: "/parity/headers-data-trailers", accept_gzip: false },
+        ParityCase { path: "/parity/initial-meta-after-message", accept_gzip: false },
+        ParityCase { path: "/parity/unary-ok-direct", accept_gzip: false },
+        ParityCase { path: "/parity/empty-body-ok", accept_gzip: false },
+        ParityCase { path: "/parity/empty-body-error", accept_gzip: false },
+        ParityCase { path: "/parity/ok-with-message-details", accept_gzip: false },
+        ParityCase { path: "/parity/gzip-payload-then-error", accept_gzip: true },
+    ]
+}
+
+priv fn parity_run_reactor_suite(max_header_list: Option<u64>, fallback_only: bool) -> ParityRun
+    needs { std.sys.Clock } fails { http.H2Error, Status } {
+    let cw = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, parity_client_cfg(max_header_list), mut cw)
+    let slot = reactor_slot_new<ParityService>(1u64, -1, ParityService {})
+    let dummy = ParityTrace {}
+    parity_reactor_pump(mut client, mut cw, mut slot, 0u32, mut dummy)?
+
+    let traces: Vec<ParityTrace> = []
+    if fallback_only {
+        for path in ["/parity/fallback-after-data", "/parity/fallback-trailers-only"] {
+            let sid: u32 = client.open_stream(parity_req_headers("localhost", path, false), true, mut cw)?
+            let tr = ParityTrace {}
+            parity_reactor_pump(mut client, mut cw, mut slot, sid, mut tr)?
+            traces.push(move tr)
+        }
+        return ParityRun { traces }
+    }
+
+    for entry in parity_unary_cases() {
+        let sid: u32 = client.open_stream(parity_req_headers("localhost", entry.path, entry.accept_gzip), false, mut cw)?
+        let req: Vec<u8> = frame_message(b"go", .Identity, EnvelopeLimits.default())?
+        client.send_data(sid, req.view_of(), true, mut cw)?
+        let tr = ParityTrace {}
+        parity_reactor_pump(mut client, mut cw, mut slot, sid, mut tr)?
+        traces.push(move tr)
+    }
+
+    let early_sid: u32 = client.open_stream(parity_req_headers("localhost", "/parity/early-finish-reset", false), false, mut cw)?
+    let early_tr = ParityTrace {}
+    parity_reactor_pump(mut client, mut cw, mut slot, early_sid, mut early_tr)?
+    traces.push(move early_tr)
+
+    let stream_sid: u32 = client.open_stream(parity_req_headers("localhost", "/parity/streaming-two-turns", false), false, mut cw)?
+    let stream_tr = ParityTrace {}
+    let m1: Vec<u8> = frame_message(b"m1", .Identity, EnvelopeLimits.default())?
+    client.send_data(stream_sid, m1.view_of(), false, mut cw)?
+    parity_reactor_pump(mut client, mut cw, mut slot, stream_sid, mut stream_tr)?
+    let m2: Vec<u8> = frame_message(b"m2", .Identity, EnvelopeLimits.default())?
+    client.send_data(stream_sid, m2.view_of(), false, mut cw)?
+    parity_reactor_pump(mut client, mut cw, mut slot, stream_sid, mut stream_tr)?
+    client.send_data(stream_sid, b"", true, mut cw)?
+    parity_reactor_pump(mut client, mut cw, mut slot, stream_sid, mut stream_tr)?
+    traces.push(move stream_tr)
+
+    ParityRun { traces }
+}
+
+priv fn parity_connect_h2(port: u16, max_header_list: Option<u64>, deadline: u64) -> http.H2Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { http.FetchError } {
+    let url: http.Url = try {
+        http.parse_url("http://127.0.0.1:${port}/")?
+    } catch {
+        http.BadUrl { url } => fail http.FetchError.BadUrl { url },
+    }
+    let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+    http.H2Socket.connect(url, policy, tls.TrustStore.new(), parity_client_cfg(max_header_list), deadline)?
+}
+
+priv fn parity_serve_one(listener: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer) = accepted else { return false }
+    let socket: http.H2Socket = try {
+        http.H2Socket.accept(move peer, http.H2Config.streaming())?
+    } catch { err => { let _ = err; return false } }
+    let conn = ServerConnection.new(move socket, ParityService {})
+    let started: u64 = std.sys.Clock.now()
+    while !conn.is_closed() && std.sys.Clock.now() - started < 10_000_000_000 {
+        let until: u64 = std.sys.Clock.now() + 2_000_000
+        conn.poll(until)
+    }
+    let ok: bool = conn.is_closed()
+    conn.close()
+    ok
+}
+
+priv fn parity_run_server_suite(max_header_list: Option<u64>, fallback_only: bool) -> ParityRun
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    fails { std.sys.IoError, http.FetchError, Status } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let authority: str = "127.0.0.1:${port}"
+
+    let run: Option<ParityRun> = scope {
+        let srv: std.tasks.Task<bool, std.tasks.NoError> = fork {
+            parity_serve_one(listener)
+        }
+
+        let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10_000)
+        let sock_opt: Option<http.H2Socket> = try {
+            .Some(parity_connect_h2(port, max_header_list, deadline)?)
+        } catch {
+            err => { let _ = err; .None },
+        }
+        let collected: Option<ParityRun> = match move sock_opt {
+            .None => .None,
+            .Some(sock) => {
+                let res: Option<ParityRun> = try {
+                    sock.flush(deadline)?
+                    let traces: Vec<ParityTrace> = []
+                    if fallback_only {
+                        for path in ["/parity/fallback-after-data", "/parity/fallback-trailers-only"] {
+                            let sid: u32 = sock.open_stream(parity_req_headers(authority, path, false), true)?
+                            let tr = ParityTrace {}
+                            parity_sock_pump(mut sock, sid, mut tr, deadline, false, 0u64)?
+                            traces.push(move tr)
+                        }
+                    } else {
+                        for entry in parity_unary_cases() {
+                            let sid: u32 = sock.open_stream(parity_req_headers(authority, entry.path, entry.accept_gzip), false)?
+                            let req: Vec<u8> = frame_message(b"go", .Identity, EnvelopeLimits.default())?
+                            sock.send_data(sid, req.view_of(), true)?
+                            let tr = ParityTrace {}
+                            parity_sock_pump(mut sock, sid, mut tr, deadline, false, 0u64)?
+                            traces.push(move tr)
+                        }
+
+                        let early_sid: u32 = sock.open_stream(parity_req_headers(authority, "/parity/early-finish-reset", false), false)?
+                        let early_tr = ParityTrace {}
+                        parity_sock_pump(mut sock, early_sid, mut early_tr, deadline, true, 0u64)?
+                        traces.push(move early_tr)
+
+                        let stream_sid: u32 = sock.open_stream(parity_req_headers(authority, "/parity/streaming-two-turns", false), false)?
+                        let stream_tr = ParityTrace {}
+                        let m1: Vec<u8> = frame_message(b"m1", .Identity, EnvelopeLimits.default())?
+                        sock.send_data(stream_sid, m1.view_of(), false)?
+                        parity_sock_pump(mut sock, stream_sid, mut stream_tr, deadline, false, 7u64)?
+                        let m2: Vec<u8> = frame_message(b"m2", .Identity, EnvelopeLimits.default())?
+                        sock.send_data(stream_sid, m2.view_of(), false)?
+                        parity_sock_pump(mut sock, stream_sid, mut stream_tr, deadline, false, 14u64)?
+                        sock.send_data(stream_sid, b"", true)?
+                        parity_sock_pump(mut sock, stream_sid, mut stream_tr, deadline, false, 0u64)?
+                        traces.push(move stream_tr)
+                    }
+                    .Some(ParityRun { traces })
+                } catch {
+                    err => { let _ = err; .None },
+                }
+                http.H2Socket.close(move sock)
+                res
+            },
+        }
+        let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move srv)
+        let srv_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+        if srv_ok { collected } else { .None }
+    }
+    let .Some(value) = run else { fail Status.internal("server parity suite failed") }
+    value
+}
+
+test "matches response actions between ServerConnection and ReactorSlot across frames and trailers" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let srv = parity_run_server_suite(.None, false)?
+        let rc = parity_run_reactor_suite(.None, false)?
+        assert srv.traces.len() == rc.traces.len()
+        for i in 0..srv.traces.len() {
+            assert srv.traces[i].terminal
+            assert !srv.traces[i].data_before_headers
+            assert !srv.traces[i].data_after_trailers
+            assert parity_traces_eq(srv.traces[i], rc.traces[i])
+        }
+
+        let expected_err_env: Vec<u8> = frame_message(b"partial-payload", .Identity, EnvelopeLimits.default())?
+        assert srv.traces[0].headers_count == 1 && srv.traces[0].trailers_count == 1
+        assert std.bytes.eq(srv.traces[0].data.view_of(), expected_err_env.view_of())
+        assert parity_field_value(srv.traces[0].trailers, "grpc-status") is .Some("3")
+        assert parity_field_value(srv.traces[0].trailers, "grpc-message") is .Some("boom")
+        assert parity_field_value(srv.traces[0].trailers, "grpc-status-details-bin") is .Some(_)
+        assert parity_field_value(srv.traces[0].trailers, "x-reason") is .Some("partial")
+
+        let expected_bare_env: Vec<u8> = frame_message(b"partial", .Identity, EnvelopeLimits.default())?
+        assert srv.traces[1].headers_count == 1 && srv.traces[1].trailers_count == 1
+        assert std.bytes.eq(srv.traces[1].data.view_of(), expected_bare_env.view_of())
+        assert parity_field_value(srv.traces[1].trailers, "grpc-status") is .Some("7")
+        assert parity_field_value(srv.traces[1].trailers, "grpc-message") is .Some("denied")
+
+        assert srv.traces[2].headers_count == 0 && srv.traces[2].trailers_only_count == 1 && srv.traces[2].data.len() == 0
+        assert parity_field_value(srv.traces[2].trailers, "grpc-status") is .Some("5")
+        assert srv.traces[3].headers_count == 0 && srv.traces[3].trailers_only_count == 1 && srv.traces[3].data.len() == 0
+        assert parity_field_value(srv.traces[3].trailers, "grpc-status") is .Some("0")
+
+        assert parity_field_value(srv.traces[4].initial_headers, "x-init") is .Some("yes")
+        assert parity_field_value(srv.traces[4].trailers, "x-end") is .Some("done")
+        assert srv.traces[4].data.len() == 16
+        assert parity_field_value(srv.traces[5].initial_headers, "x-init") is .Some("first")
+        assert srv.traces[6].data.len() == 10 && parity_field_value(srv.traces[6].trailers, "grpc-status") is .Some("0")
+        assert srv.traces[7].data.len() == 5 && parity_field_value(srv.traces[7].trailers, "grpc-status") is .Some("0")
+        assert srv.traces[8].data.len() == 5 && parity_field_value(srv.traces[8].trailers, "grpc-status") is .Some("9")
+
+        assert parity_field_value(srv.traces[9].trailers, "grpc-status") is .Some("0")
+        assert parity_field_value(srv.traces[9].trailers, "grpc-message") is .Some("note")
+        assert parity_field_value(srv.traces[9].trailers, "grpc-status-details-bin") is .Some(_)
+        assert srv.traces[10].data.len() > 0 && srv.traces[10].data.view_of()[0] == 1u8
+        assert parity_field_value(srv.traces[10].trailers, "grpc-status") is .Some("14")
+
+        assert srv.traces[11].trailers_count == 1
+        assert parity_field_value(srv.traces[11].trailers, "grpc-status") is .Some("10")
+        assert srv.traces[11].reset_code is .Some(0u32)
+
+        assert srv.traces[12].data.len() == 14
+        assert parity_field_value(srv.traces[12].trailers, "grpc-status") is .Some("15")
+    }
+}
+
+test "matches minimal trailer fallback between ServerConnection and ReactorSlot on tight header list" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let srv = parity_run_server_suite(.Some(256u64), true)?
+        let rc = parity_run_reactor_suite(.Some(256u64), true)?
+        assert srv.traces.len() == 2 && rc.traces.len() == 2
+        for i in 0..2u64 {
+            assert srv.traces[i].terminal
+            assert parity_traces_eq(srv.traces[i], rc.traces[i])
+            assert parity_field_value(srv.traces[i].trailers, "grpc-status") is .Some("8")
+            assert parity_field_value(srv.traces[i].trailers, "grpc-message") is .None
+            assert parity_field_value(srv.traces[i].trailers, "x-big") is .None
+        }
+        assert srv.traces[0].headers_count == 1 && srv.traces[0].trailers_count == 1
+        assert srv.traces[1].headers_count == 0 && srv.traces[1].trailers_only_count == 1
+    }
+}
+
+@derive(Copy)
+priv struct ParityCallOutcome {
+    headers_sent: bool
+    outgoing_closed: bool
+    request_open: bool
+    cancels: u64
+    proto_cancels: u64
+}
+
+priv fn parity_outcome_eq(a: ParityCallOutcome, b: ParityCallOutcome) -> bool {
+    a.headers_sent == b.headers_sent
+        && a.outgoing_closed == b.outgoing_closed
+        && a.request_open == b.request_open
+        && a.cancels == b.cancels
+        && a.proto_cancels == b.proto_cancels
+}
+
+priv fn parity_outcome_of(call: ServerCall, svc: ParityService) -> ParityCallOutcome {
+    ParityCallOutcome {
+        headers_sent: call.has_sent_headers(),
+        outgoing_closed: call.is_closed(),
+        request_open: call.is_request_open(),
+        cancels: svc.cancels,
+        proto_cancels: svc.proto_cancels,
+    }
+}
+
+priv fn parity_hold_client(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5_000)
+    let sock: http.H2Socket = try {
+        parity_connect_h2(port, .None, deadline)?
+    } catch { err => { let _ = err; return false } }
+    let flushed: bool = try { sock.flush(deadline)?; true } catch { err => { let _ = err; false } }
+    if flushed {
+        let until: u64 = std.sys.Clock.now() + 2_000_000_000
+        let _ = try { sock.poll_stream(until)?; true } catch { err => { let _ = err; false } }
+    }
+    http.H2Socket.close(move sock)
+    flushed
+}
+
+test "matches direct call state transitions and protocol error cancels on ServerConnection and ReactorSlot" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let ok: bool = scope {
+            let cli: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                parity_hold_client(port)
+            }
+            let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+            let passed: bool = match move accepted {
+                .None => false,
+                .Some(peer) => {
+                    let sock_opt: Option<http.H2Socket> = try {
+                        .Some(http.H2Socket.accept(move peer, http.H2Config.streaming())?)
+                    } catch { err => { let _ = err; .None } }
+                    match move sock_opt {
+                        .None => false,
+                        .Some(socket) => {
+                            let conn = ServerConnection.new(move socket, ParityService {})
+                            let slot = reactor_slot_new<ParityService>(1u64, -1, ParityService {})
+                            let ran: bool = try {
+                                let c_empty_s = ServerCall.new(103u32, "/parity/empty", Metadata.new(), .Identity, .None, EnvelopeLimits.default(), .Open)
+                                let c_empty_r = ServerCall.new(103u32, "/parity/empty", Metadata.new(), .Identity, .None, EnvelopeLimits.default(), .Open)
+                                conn.apply_call_actions(mut c_empty_s)
+                                rc_t_reactor_apply_actions<ParityService>(mut slot, mut c_empty_r)
+                                let o_empty_s = parity_outcome_of(c_empty_s, conn.handler)
+                                let o_empty_r = parity_outcome_of(c_empty_r, slot.handler)
+                                let ok_empty: bool = parity_outcome_eq(o_empty_s, o_empty_r)
+                                    && !o_empty_s.headers_sent && !o_empty_s.outgoing_closed && o_empty_s.request_open && o_empty_s.cancels == 0
+
+                                let c_msg_s = ServerCall.new(99u32, "/parity/missing", Metadata.new(), .Identity, .None, EnvelopeLimits.default(), .Open)
+                                let c_msg_r = ServerCall.new(99u32, "/parity/missing", Metadata.new(), .Identity, .None, EnvelopeLimits.default(), .Open)
+                                c_msg_s.send_message(parity_bytes(b"x"))?
+                                c_msg_s.finish(Status.ok())
+                                c_msg_r.send_message(parity_bytes(b"x"))?
+                                c_msg_r.finish(Status.ok())
+                                conn.apply_call_actions(mut c_msg_s)
+                                rc_t_reactor_apply_actions<ParityService>(mut slot, mut c_msg_r)
+                                let o_msg_s = parity_outcome_of(c_msg_s, conn.handler)
+                                let o_msg_r = parity_outcome_of(c_msg_r, slot.handler)
+                                let ok_msg: bool = parity_outcome_eq(o_msg_s, o_msg_r)
+                                    && o_msg_s.headers_sent && o_msg_s.outgoing_closed && !o_msg_s.request_open
+                                    && o_msg_s.cancels == 1 && o_msg_s.proto_cancels == 1
+
+                                let c_md_s = ServerCall.new(101u32, "/parity/missing-md", Metadata.new(), .Identity, .None, EnvelopeLimits.default(), .Open)
+                                let c_md_r = ServerCall.new(101u32, "/parity/missing-md", Metadata.new(), .Identity, .None, EnvelopeLimits.default(), .Open)
+                                c_md_s.send_initial_metadata(parity_md("x-k", "v")?)?
+                                c_md_r.send_initial_metadata(parity_md("x-k", "v")?)?
+                                conn.apply_call_actions(mut c_md_s)
+                                rc_t_reactor_apply_actions<ParityService>(mut slot, mut c_md_r)
+                                let o_md_s = parity_outcome_of(c_md_s, conn.handler)
+                                let o_md_r = parity_outcome_of(c_md_r, slot.handler)
+                                let ok_md: bool = parity_outcome_eq(o_md_s, o_md_r)
+                                    && o_md_s.headers_sent && o_md_s.outgoing_closed && !o_md_s.request_open
+                                    && o_md_s.cancels == 2 && o_md_s.proto_cancels == 2
+                                ok_empty && ok_msg && ok_md
+                            } catch { Status { .. } => false }
+                            conn.close()
+                            ran
+                        },
+                    }
+                },
+            }
+            let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move cli)
+            passed
+        }
+        assert ok
+    }
+}

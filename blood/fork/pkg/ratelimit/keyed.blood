@@ -1,0 +1,271 @@
+/// Single-threaded / value-owned per-key token-bucket rate limiter (`KeyedLimiter<K>`).
+namespace ratelimit
+
+/// Per-key rate limiter backed by `std.Map<K, BucketState>` with in-place updates on existing
+/// keys (zero key clone and zero allocation on hits), optional `max_keys` cap, and `retain_recent`
+/// idle-bucket pruning.
+///
+/// Note on HashDoS: `KeyedLimiter<K>` uses `std.Map` (unseeded `std.Hash`), matching
+/// `pkg/pool/KeyedPool`, so it accepts any `K: Eq + Hash` with `caps: []` and zero startup
+/// syscalls. See `pkg/ratelimit/README.md` before keying on untrusted internet strings without a
+/// `max_keys` cap.
+pub struct KeyedLimiter<K> {
+    priv config: KeyedConfig,
+    priv params: RateParams,
+    priv entries: Map<K, BucketState>,
+}
+
+/// Creates a new empty [[KeyedLimiter]] after validating `config`.
+pub fn KeyedLimiter.new<K: Eq + Hash>(config: KeyedConfig) -> KeyedLimiter<K> fails { Error } {
+    config.validate()?
+    KeyedLimiter<K> {
+        config,
+        params: rate_params_new(Config { rate: config.rate, burst: config.burst }),
+        entries: Map.new<K, BucketState>(),
+    }
+}
+
+/// Infallible internal constructor for already-validated `config`.
+priv fn keyed_with_capacity_unchecked<K>(config: KeyedConfig, cap: u64) -> KeyedLimiter<K> {
+    let entries: Map<K, BucketState> = if cap > 0 {
+        Map.with_capacity<K, BucketState>(cap)
+    } else {
+        Map.new<K, BucketState>()
+    }
+    KeyedLimiter<K> {
+        config,
+        params: rate_params_new(Config { rate: config.rate, burst: config.burst }),
+        entries,
+    }
+}
+
+/// Creates a new [[KeyedLimiter]] pre-sized for `cap` keys after validating `config`.
+pub fn KeyedLimiter.with_capacity<K: Eq + Hash>(
+    config: KeyedConfig,
+    cap: u64,
+) -> KeyedLimiter<K> fails { Error } {
+    config.validate()?
+    keyed_with_capacity_unchecked<K>(config, cap)
+}
+
+/// Returns `lim`'s configuration.
+@inline
+pub fn KeyedLimiter.config<K>(lim: KeyedLimiter<K>) -> KeyedConfig {
+    lim.config
+}
+
+/// Returns the number of currently tracked keys in `lim`.
+@inline
+pub fn KeyedLimiter.len<K>(lim: KeyedLimiter<K>) -> u64 {
+    lim.entries.len()
+}
+
+/// Returns `true` when `lim` holds zero tracked keys.
+@inline
+pub fn KeyedLimiter.is_empty<K>(lim: KeyedLimiter<K>) -> bool {
+    lim.entries.is_empty()
+}
+
+/// Evicts every bucket that is full (idle) at `now_ns`, returning the number of keys removed.
+pub fn KeyedLimiter.retain_recent<K: Eq + Hash>(mut lim: KeyedLimiter<K>, now_ns: u64) -> u64 {
+    let before: u64 = lim.entries.len()
+    if before == 0 {
+        return 0
+    }
+    let p: RateParams = lim.params
+    lim.entries.retain(|_, st: BucketState| -> bool { !bucket_is_idle_at(p, st, now_ns) })
+    before - lim.entries.len()
+}
+
+/// Removes `key`'s tracked bucket if present, returning `true` if it existed.
+pub fn KeyedLimiter.remove<K: Eq + Hash>(mut lim: KeyedLimiter<K>, key: K) -> bool {
+    lim.entries.remove(key).is_some()
+}
+
+/// Removes all tracked keys from `lim` while retaining allocated map capacity.
+pub fn KeyedLimiter.clear<K>(mut lim: KeyedLimiter<K>) {
+    lim.entries.clear()
+}
+
+/// Ensures there is room to insert one new key under `config.max_keys`, lazily pruning idle keys
+/// before failing with [[Error.KeyLimitReached]].
+priv fn keyed_ensure_room<K: Eq + Hash>(mut lim: KeyedLimiter<K>, now_ns: u64) fails { Error } {
+    if lim.config.max_keys == 0 || lim.entries.len() < lim.config.max_keys {
+        return
+    }
+    let _ = lim.retain_recent(now_ns)
+    if lim.entries.len() >= lim.config.max_keys {
+        fail Error.KeyLimitReached
+    }
+}
+
+/// Attempts to consume `1` token for `key` at `now_ns`, returning `true` if admitted.
+///
+/// Fails with [[Error.KeyLimitReached]] only when `config.max_keys > 0` and inserting a new key
+/// would exceed `max_keys` even after pruning idle buckets.
+@inline
+pub fn KeyedLimiter.allow<K: Eq + Hash + Clone>(
+    mut lim: KeyedLimiter<K>,
+    key: K,
+    now_ns: u64,
+) -> bool fails { Error } {
+    if lim.params.rate.is_unlimited() {
+        return true
+    }
+    if lim.params.burst == 0 {
+        return false
+    }
+    if lim.entries.index_of_opt(key) is .Some(idx) {
+        let p: RateParams = lim.params
+        let vals: [BucketState] = lim.entries.values_view_mut()
+        return bucket_allow_one(p, mut vals[idx], now_ns)
+    }
+    keyed_ensure_room<K>(mut lim, now_ns)?
+    let st: BucketState = bucket_state_new()
+    let ok: bool = bucket_allow_one(lim.params, mut st, now_ns)
+    if ok {
+        let _ = lim.entries.put(key.clone(), st)
+    }
+    ok
+}
+
+/// Attempts to consume `weight` tokens for `key` at `now_ns`, returning `true` if admitted.
+@inline
+pub fn KeyedLimiter.allow_n<K: Eq + Hash + Clone>(
+    mut lim: KeyedLimiter<K>,
+    key: K,
+    now_ns: u64,
+    weight: u64,
+) -> bool fails { Error } {
+    lim.check_n(key, now_ns, weight)?.is_allowed()
+}
+
+/// Checks and consumes `1` token for `key` at `now_ns`, returning [[Decision]].
+@inline
+pub fn KeyedLimiter.check<K: Eq + Hash + Clone>(
+    mut lim: KeyedLimiter<K>,
+    key: K,
+    now_ns: u64,
+) -> Decision fails { Error } {
+    lim.check_n(key, now_ns, 1)?
+}
+
+/// Checks and consumes `weight` tokens for `key` at `now_ns`, returning [[Decision]].
+pub fn KeyedLimiter.check_n<K: Eq + Hash + Clone>(
+    mut lim: KeyedLimiter<K>,
+    key: K,
+    now_ns: u64,
+    weight: u64,
+) -> Decision fails { Error } {
+    if weight == 0 || lim.params.rate.is_unlimited() {
+        return .Allowed
+    }
+    if weight > lim.params.burst {
+        return .ExceedsBurst
+    }
+    if lim.entries.index_of_opt(key) is .Some(idx) {
+        let p: RateParams = lim.params
+        let vals: [BucketState] = lim.entries.values_view_mut()
+        let st: BucketState = vals[idx]
+        let dec: Decision = bucket_check_n(p, mut st, now_ns, weight)
+        if dec.is_allowed() {
+            vals[idx] = st
+        }
+        return dec
+    }
+    keyed_ensure_room<K>(mut lim, now_ns)?
+    let st: BucketState = bucket_state_new()
+    let dec: Decision = bucket_check_n(lim.params, mut st, now_ns, weight)
+    if dec.is_allowed() {
+        let _ = lim.entries.put(key.clone(), st)
+    }
+    dec
+}
+
+/// Reserves `1` token for `key` at `now_ns` if ready within `max_wait_ns`.
+@inline
+pub fn KeyedLimiter.reserve<K: Eq + Hash + Clone>(
+    mut lim: KeyedLimiter<K>,
+    key: K,
+    now_ns: u64,
+    max_wait_ns: u64,
+) -> ReserveDecision fails { Error } {
+    lim.reserve_n(key, now_ns, 1, max_wait_ns)?
+}
+
+/// Reserves `weight` tokens for `key` at `now_ns` if ready within `max_wait_ns`.
+pub fn KeyedLimiter.reserve_n<K: Eq + Hash + Clone>(
+    mut lim: KeyedLimiter<K>,
+    key: K,
+    now_ns: u64,
+    weight: u64,
+    max_wait_ns: u64,
+) -> ReserveDecision fails { Error } {
+    if weight == 0 || lim.params.rate.is_unlimited() {
+        return .Reserved(Reservation {
+            issued_at_ns: now_ns,
+            wait_ns: 0,
+            ready_at_ns: now_ns,
+            weight,
+            cost_hi: 0,
+            cost_lo: 0,
+            cost_rem: 0,
+            rate_num: lim.params.rate.num,
+            rate_den: lim.params.rate.den,
+            zero_rate: false,
+        })
+    }
+    if weight > lim.params.burst {
+        return .ExceedsBurst
+    }
+    if lim.entries.index_of_opt(key) is .Some(idx) {
+        let p: RateParams = lim.params
+        let vals: [BucketState] = lim.entries.values_view_mut()
+        let st: BucketState = vals[idx]
+        let dec: ReserveDecision = bucket_reserve_n(p, mut st, now_ns, weight, max_wait_ns)
+        if dec.is_reserved() {
+            vals[idx] = st
+        }
+        return dec
+    }
+    keyed_ensure_room<K>(mut lim, now_ns)?
+    let st: BucketState = bucket_state_new()
+    let dec: ReserveDecision = bucket_reserve_n(lim.params, mut st, now_ns, weight, max_wait_ns)
+    if dec.is_reserved() {
+        let _ = lim.entries.put(key.clone(), st)
+    }
+    dec
+}
+
+/// Cancels a previously granted [[Reservation]] for `key` at `now_ns`.
+pub fn KeyedLimiter.cancel<K: Eq + Hash>(
+    mut lim: KeyedLimiter<K>,
+    key: K,
+    now_ns: u64,
+    reservation: Reservation,
+) {
+    if lim.entries.index_of_opt(key) is .Some(idx) {
+        let p: RateParams = lim.params
+        let vals: [BucketState] = lim.entries.values_view_mut()
+        let st: BucketState = vals[idx]
+        bucket_cancel(p, mut st, now_ns, reservation)
+        vals[idx] = st
+    }
+}
+
+/// Returns whole tokens currently available for `key` at `now_ns` (`burst` when absent,
+/// `std.u64.MAX` for [[Rate.unlimited]]).
+pub fn KeyedLimiter.available_tokens<K: Eq + Hash>(
+    lim: KeyedLimiter<K>,
+    key: K,
+    now_ns: u64,
+) -> u64 {
+    if lim.params.rate.is_unlimited() {
+        return std.u64.MAX
+    }
+    if lim.entries.index_of_opt(key) is .Some(idx) {
+        bucket_available_tokens(lim.params, lim.entries.values_view()[idx], now_ns)
+    } else {
+        lim.params.burst
+    }
+}

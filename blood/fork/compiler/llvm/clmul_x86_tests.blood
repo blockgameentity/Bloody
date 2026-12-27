@@ -1,0 +1,991 @@
+/// Tests for x86-64 `std.u64.clmul` lowering: static `+pclmul` inline emission, cold
+/// out-of-line CPUID probing, loop specialization into guarded `.pclmul`/`.sw` twins, shard
+/// helper twins, and isolation/ABI/sanitizer checks via real Clang assembly output.
+namespace compiler
+
+/// Attaches a plain (no-refcount) `FnOwnership` table to `f` matching its blocks and slots.
+priv fn clmul_with_counted(move f: BirFunction) -> BirFunction {
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let bor_rc = RcFlags { borrowed: true, needs_zero: false }
+    let no_io = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }
+    let sflags: Vec<RcFlags> = []
+    for s in f.slots {
+        sflags.push(if s.kind is .ParamBorrow | .ParamInout { bor_rc } else { no_rc })
+    }
+    let bflags: Vec<BlockOwnership> = []
+    for b in f.blocks {
+        bflags.push(BlockOwnership {
+            dead_on_entry: [], entry: [], insts: Vec.filled(b.insts.len(), no_io.clone()),
+        })
+    }
+    f.counted = .Some(FnOwnership {
+        regs: Vec.filled(f.reg_types.len(), no_rc), slots: sflags, blocks: bflags,
+    })
+    f
+}
+
+/// Builds a two-multiply straight-line `(u64, u64) -> u64` function.
+priv fn clmul_pair_wire(target: str, sym_id: u64) -> BirWire {
+    let m = empty_module()
+    m.types = [ty_scalar(.U64)]
+    m.refs = [tcallee(sym_id)]
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_const(2, .Scalar { scalar: .U64, bits: 0x8f352d95 }),
+        ir_probe_const(3, .Scalar { scalar: .U64, bits: 0xcad38e8f }),
+        ir_probe_inst(.Binary { dst: 4, operand_ty: 0, op: .Clmul, lhs: 0, rhs: 2 }),
+        ir_probe_inst(.Binary { dst: 5, operand_ty: 0, op: .Clmul, lhs: 1, rhs: 3 }),
+        ir_probe_inst(.Binary { dst: 6, operand_ty: 0, op: .BitXor, lhs: 4, rhs: 5 }),
+    ]
+    let params: Vec<BirParam> = [
+        BirParam { name: "a", slot: 0, ty: 0, convention: .Read },
+        BirParam { name: "b", slot: 1, ty: 0, convention: .Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "a", ty: 0, kind: .ParamValue },
+        BirSlot { id: 1, name: "b", ty: 0, kind: .ParamValue },
+    ]
+    let f = ir_probe_fn(0, params, slots, 0, [0, 0, 0, 0, 0, 0, 0], insts, 6)
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire {
+        target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+}
+
+/// Builds a looped `(acc: u64, n: u64) -> u64` function executing two `clmul` ops per iteration.
+priv fn clmul_loop_wire(target: str, sym_id: u64) -> BirWire {
+    let m = empty_module()
+    // 0: u64, 1: bool
+    m.types = [ty_scalar(.U64), BirTypeNode.Bool]
+    m.refs = [tcallee(sym_id)]
+    let params: Vec<BirParam> = [
+        BirParam { name: "acc", slot: 0, ty: 0, convention: .Read },
+        BirParam { name: "n", slot: 1, ty: 0, convention: .Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "acc", ty: 0, kind: .ParamValue },
+        BirSlot { id: 1, name: "n", ty: 0, kind: .ParamValue },
+        BirSlot { id: 2, name: "i", ty: 0, kind: .Local },
+    ]
+    let b0 = quiet_block(0, [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 0 }),
+        ir_probe_inst(.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 0 }),
+    ], .Jump { target: 1 })
+    let b1 = quiet_block(1, [
+        ir_probe_copy_load(1, BirPlace { root: 2, projections: [] }),
+        ir_probe_copy_load(2, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(.Binary { dst: 3, operand_ty: 0, op: .Lt, lhs: 1, rhs: 2 }),
+    ], .Branch { cond: 3, then_bb: 2, else_bb: 3, weights: .None })
+    let b2 = quiet_block(2, [
+        ir_probe_copy_load(4, BirPlace { root: 0, projections: [] }),
+        ir_probe_const(5, .Scalar { scalar: .U64, bits: 0x8f352d95 }),
+        ir_probe_const(6, .Scalar { scalar: .U64, bits: 0xcad38e8f }),
+        ir_probe_const(7, .Scalar { scalar: .U64, bits: 32 }),
+        ir_probe_inst(.Binary { dst: 8, operand_ty: 0, op: .ShrWrap, lhs: 4, rhs: 7 }),
+        ir_probe_inst(.Binary { dst: 9, operand_ty: 0, op: .Clmul, lhs: 4, rhs: 5 }),
+        ir_probe_inst(.Binary { dst: 10, operand_ty: 0, op: .Clmul, lhs: 8, rhs: 6 }),
+        ir_probe_inst(.Binary { dst: 11, operand_ty: 0, op: .BitXor, lhs: 9, rhs: 10 }),
+        ir_probe_inst(.StorePlace { place: BirPlace { root: 0, projections: [] }, src: 11 }),
+        ir_probe_const(12, .Scalar { scalar: .U64, bits: 1 }),
+        ir_probe_inst(.Binary { dst: 13, operand_ty: 0, op: .IntAddWrap, lhs: 1, rhs: 12 }),
+        ir_probe_inst(.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 13 }),
+    ], .Jump { target: 1 })
+    let b3 = quiet_block(3, [
+        ir_probe_copy_load(14, BirPlace { root: 0, projections: [] }),
+    ], .Return { value: 14, origin: .None })
+    let regs: Vec<u32> = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let f = BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .Some(.Wrap),
+        params, return_type: 0, slots, reg_types: regs,
+        blocks: [b0, b1, b2, b3],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+    m.functions.push(BirFunctionEntry { def: 0, function: clmul_with_counted(move f) })
+    BirWire {
+        target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+}
+
+/// Builds a two-function module: `onto` (`always_inline` helper) and `fold` calling `onto` in a
+/// loop.
+priv fn clmul_helper_loop_wire(target: str, onto_id: u64, fold_id: u64) -> BirWire {
+    let m = empty_module()
+    m.types = [ty_scalar(.U64), BirTypeNode.Bool]
+    m.refs = [tcallee(onto_id), tcallee(fold_id)]
+    let onto_f = BirFunction {
+        def: 0, always_inline: true, budget: .None, overflow: .Some(.Wrap),
+        params: [
+            BirParam { name: "x", slot: 0, ty: 0, convention: .Read },
+            BirParam { name: "next", slot: 1, ty: 0, convention: .Read },
+        ],
+        return_type: 0,
+        slots: [
+            BirSlot { id: 0, name: "x", ty: 0, kind: .ParamValue },
+            BirSlot { id: 1, name: "next", ty: 0, kind: .ParamValue },
+        ],
+        reg_types: [0, 0, 0, 0, 0],
+        blocks: [quiet_block(0, [
+            ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+            ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+            ir_probe_const(2, .Scalar { scalar: .U64, bits: 0x8f352d95 }),
+            ir_probe_inst(.Binary { dst: 3, operand_ty: 0, op: .Clmul, lhs: 0, rhs: 2 }),
+            ir_probe_inst(.Binary { dst: 4, operand_ty: 0, op: .BitXor, lhs: 3, rhs: 1 }),
+        ], .Return { value: 4, origin: .None })],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+    let fold_f = BirFunction {
+        def: 1, always_inline: false, budget: .None, overflow: .Some(.Wrap),
+        params: [
+            BirParam { name: "acc", slot: 0, ty: 0, convention: .Read },
+            BirParam { name: "n", slot: 1, ty: 0, convention: .Read },
+        ],
+        return_type: 0,
+        slots: [
+            BirSlot { id: 0, name: "acc", ty: 0, kind: .ParamValue },
+            BirSlot { id: 1, name: "n", ty: 0, kind: .ParamValue },
+            BirSlot { id: 2, name: "i", ty: 0, kind: .Local },
+        ],
+        reg_types: [0, 0, 0, 1, 0, 0, 0, 0, 0],
+        blocks: [
+            quiet_block(0, [
+                ir_probe_const(0, .Scalar { scalar: .U64, bits: 0 }),
+                ir_probe_inst(.StorePlace {
+                    place: BirPlace { root: 2, projections: [] }, src: 0,
+                }),
+            ], .Jump { target: 1 }),
+            quiet_block(1, [
+                ir_probe_copy_load(1, BirPlace { root: 2, projections: [] }),
+                ir_probe_copy_load(2, BirPlace { root: 1, projections: [] }),
+                ir_probe_inst(.Binary { dst: 3, operand_ty: 0, op: .Lt, lhs: 1, rhs: 2 }),
+            ], .Branch { cond: 3, then_bb: 2, else_bb: 3, weights: .None }),
+            quiet_block(2, [
+                ir_probe_copy_load(4, BirPlace { root: 0, projections: [] }),
+                ir_probe_inst(.Call {
+                    dst: 5, callee: 0,
+                    args: [
+                        .ByValue { reg: 4, convention: .Read },
+                        .ByValue { reg: 1, convention: .Read },
+                    ],
+                }),
+                ir_probe_inst(.StorePlace {
+                    place: BirPlace { root: 0, projections: [] }, src: 5,
+                }),
+                ir_probe_const(6, .Scalar { scalar: .U64, bits: 1 }),
+                ir_probe_inst(.Binary { dst: 7, operand_ty: 0, op: .IntAddWrap, lhs: 1, rhs: 6 }),
+                ir_probe_inst(.StorePlace {
+                    place: BirPlace { root: 2, projections: [] }, src: 7,
+                }),
+            ], .Jump { target: 1 }),
+            quiet_block(3, [
+                ir_probe_copy_load(8, BirPlace { root: 0, projections: [] }),
+            ], .Return { value: 8, origin: .None }),
+        ],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+    m.functions.push(BirFunctionEntry { def: 0, function: clmul_with_counted(move onto_f) })
+    m.functions.push(BirFunctionEntry { def: 1, function: clmul_with_counted(move fold_f) })
+    BirWire {
+        target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+}
+
+/// Counts exact `cpuid` instructions, `pclmulqdq` instructions, flag loads, and helper calls per
+/// assembly function using Clang's `-- Begin function` markers.
+priv fn assert_x86_clmul_loop_asm(asm: str, sym_base: str, min_pclmul: u64) needs {
+    std.test.Asserts
+} {
+    let cur = ""
+    let hw_pclmul: u64 = 0
+    let hw_flag: u64 = 0
+    let hw_calls: u64 = 0
+    let disp_flag: u64 = 0
+    let probe_cpuid: u64 = 0
+    for line in asm.split("\n") {
+        let t = line.trim()
+        if t.contains("-- Begin function ") {
+            let parts = t.split("-- Begin function ")
+            if parts.len() >= 2 { cur = parts[1].trim() }
+        } else if t.contains("-- End function") {
+            cur = ""
+        } else if t == "cpuid" {
+            assert cur.ends_with("__blood_probe_pclmul")
+            probe_cpuid += 1
+        } else if t.contains("pclmulqdq") && !t.starts_with(".") && !t.starts_with("#") {
+            let in_hw = cur.ends_with(".pclmul") || cur.ends_with("__blood_clmul_u64_pclmul")
+            assert in_hw
+            if cur.ends_with("${sym_base}.pclmul") { hw_pclmul += 1 }
+        } else if t.contains("__blood_cpuid_pclmul") && !t.starts_with(".") && !t.starts_with("#") {
+            if cur.ends_with("${sym_base}.pclmul") { hw_flag += 1 }
+            if cur.ends_with(sym_base) && !cur.ends_with(".pclmul") && !cur.ends_with(".sw") {
+                disp_flag += 1
+            }
+            assert !cur.ends_with(".sw")
+        } else if cur.ends_with("${sym_base}.pclmul") && (t.starts_with("call")
+            || (t.starts_with("jmp") && (t.contains("__blood_clmul_u64_")
+                || t.contains("__blood_has_pclmul") || t.contains("__blood_probe_pclmul"))))
+        {
+            hw_calls += 1
+        }
+    }
+    assert probe_cpuid >= 1
+    assert hw_pclmul >= min_pclmul
+    assert hw_flag == 0
+    assert hw_calls == 0
+    assert disp_flag == 1
+}
+
+/// Asserts that `cpuid` appears only inside `__blood_probe_pclmul` in `asm`.
+priv fn assert_cpuid_only_in_probe(asm: str) needs { std.test.Asserts } {
+    let cur = ""
+    let seen: u64 = 0
+    for line in asm.split("\n") {
+        let t = line.trim()
+        if t.contains("-- Begin function ") {
+            let parts = t.split("-- Begin function ")
+            if parts.len() >= 2 { cur = parts[1].trim() }
+        } else if t.contains("-- End function") {
+            cur = ""
+        } else if t == "cpuid" {
+            assert cur.ends_with("__blood_probe_pclmul")
+            seen += 1
+        }
+    }
+    assert seen >= 1
+}
+
+test "target_has_pclmul matches verified x86-64 CPUs and explicit +pclmul and fails closed" {
+    let lx = LlvmTarget.X86_64Linux
+    for cpu in ["westmere", "sandybridge", "ivybridge", "haswell", "broadwell", "skylake",
+        "alderlake", "raptorlake", "gracemont", "znver1", "znver4", "znver5", "sapphirerapids"]
+    {
+        assert target_has_pclmul(lx, TargetCpuAttrs { cpu: cpu.clone() })
+    }
+    assert target_has_pclmul(.X86_64Windows, TargetCpuAttrs { cpu: "haswell" })
+    assert target_has_pclmul(.X86_64MacOs, TargetCpuAttrs { cpu: "skylake" })
+    assert target_has_pclmul(lx, TargetCpuAttrs { cpu: "x86-64", features: "+pclmul" })
+    assert target_has_pclmul(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "+pclmul" })
+    assert target_has_pclmul(lx, TargetCpuAttrs { cpu: "", features: " +pclmul " })
+    assert target_has_pclmul(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-pclmul,+pclmul" })
+    assert target_has_pclmul(lx, TargetCpuAttrs { cpu: "x86-64", features: "-sse2,+sse2,+pclmul" })
+    assert target_has_pclmul(
+        lx, TargetCpuAttrs { cpu: "x86-64", features: "-sse,+sse,+sse2,+pclmul" },
+    )
+    assert target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "-avx" })
+    assert target_has_pclmul(lx, TargetCpuAttrs { cpu: "znver4", features: "-avx512f,-amx-tile" })
+
+    for cpu in ["", "generic", "native", "x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4",
+        "core2", "nehalem", "corei7", "Haswell", "haswell+pclmul", "haswell+nopclmul",
+        "diamondrapids", "unknown-cpu"]
+    {
+        assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: cpu.clone() })
+    }
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "-pclmul" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "+nopclmul" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "+pclmul,-pclmul" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "-crypto" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "-crypto,+crypto" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "x86-64", features: "+crypto" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "-sse" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "-sse2" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "-sse2,+sse2" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "-sse2,+pclmul" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "x86-64", features: "+pclmul,-sse2,+sse2" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "+general-regs-only" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "-general-regs-only" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "-x87,-mmx,-sse" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "x86-64", features: "+avx +pclmul" })
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "+avx -pclmul" })
+    assert !target_has_pclmul(.Aarch64Linux, TargetCpuAttrs { cpu: "haswell", features: "+pclmul" })
+    let hw_pcl = TargetCpuAttrs { cpu: "haswell", features: "+pclmul" }
+    assert !target_has_pclmul(.Wasm32Unknown, hw_pcl)
+}
+
+test "suffix_llvm_sym keeps quoted LLVM global identifiers valid" {
+    assert suffix_llvm_sym("@blood$$abc", ".pclmul") == "@blood$$abc.pclmul"
+    assert suffix_llvm_sym("@\"blood.quoted\"", ".sw") == "@\"blood.quoted.sw\""
+}
+
+test "clmul_u64 emits inline llvm.x86.pclmulqdq with zero CPUID when target guarantees +pclmul" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let cases: Vec<(str, TargetCpuAttrs, SimdIsa)> = [
+            ("haswell", TargetCpuAttrs { cpu: "haswell" }, .X86Avx2),
+            ("x64_plus", TargetCpuAttrs { cpu: "x86-64", features: "+pclmul" }, .Generic),
+            ("v3_plus", TargetCpuAttrs { cpu: "x86-64-v3", features: "+pclmul" }, .X86Avx2),
+            ("haswell_noavx", TargetCpuAttrs { cpu: "haswell", features: "-avx" }, .X86Ssse3),
+        ]
+        for (tag, attrs, isa) in cases {
+            let u = ir_probe_unit(clmul_loop_wire("x86_64-unknown-linux-gnu", 0x9101), [])?
+            u.simd_isa = isa
+            u.target_attrs = attrs.clone()
+            let ir = emit_fn_unit(u)?
+            assert ir.contains("call <2 x i64> @llvm.x86.pclmulqdq(")
+            assert !ir.contains("@__blood_cpuid_pclmul")
+            assert !ir.contains("@__blood_has_pclmul")
+            assert !ir.contains("@__blood_probe_pclmul")
+            assert !ir.contains("@__blood_clmul_u64_")
+            assert !ir.contains("attributes #3")
+            assert !ir.contains("attributes #6")
+            assert !ir.contains("cpuid")
+            let asm = simd_compile_asm(
+                cc, "clm_dir_$tag", "x86_64-unknown-linux-gnu", ["-O2", "-fPIC"], ir,
+            )?
+            assert asm.contains("pclmulqdq")
+            assert !asm.contains("cpuid")
+            if tag == "haswell_noavx" {
+                assert !asm.contains("vpclmulqdq")
+                assert !asm.contains("%ymm")
+            }
+        }
+        let uw = ir_probe_unit(clmul_loop_wire("x86_64-pc-windows-msvc", 0x9102), [])?
+        uw.simd_isa = .X86Avx2
+        uw.target_attrs = TargetCpuAttrs { cpu: "haswell" }
+        let ir_w = emit_fn_unit(uw)?
+        assert !ir_w.contains("cpuid")
+        let asm_w = simd_compile_asm(
+            cc, "clm_dir_win", "x86_64-pc-windows-msvc", ["-O2"], ir_w,
+        )?
+        assert asm_w.contains("vpclmulqdq")
+        assert !asm_w.contains("cpuid")
+    }
+}
+
+test "clmul_u64 straight-line probe isolates cpuid in cold helper and keeps sw fallback noinline" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        for (tag, cpu, isa) in [
+            ("v3", "x86-64-v3", SimdIsa.X86Avx2),
+            ("base", "x86-64", SimdIsa.Generic),
+        ] {
+            let u = ir_probe_unit(clmul_pair_wire("x86_64-unknown-linux-gnu", 0x9201), [])?
+            u.simd_isa = isa
+            u.target_attrs = TargetCpuAttrs { cpu: cpu.clone() }
+            let ir = emit_fn_unit(u)?
+            assert ir.contains("define internal fastcc i1 @__blood_probe_pclmul() cold noinline #0")
+            assert ir.contains("load atomic i8, ptr @__blood_cpuid_pclmul monotonic, align 1")
+            assert ir.contains("tail call fastcc i1 @__blood_probe_pclmul()")
+            assert ir.contains("@__blood_clmul_u64_sw(i64 %a, i64 %b) noinline")
+            assert !ir.contains("attributes #6")
+            let asm = simd_compile_asm(
+                cc, "clm_pair_$tag", "x86_64-unknown-linux-gnu", ["-O3", "-fPIC"], ir,
+            )?
+            assert_cpuid_only_in_probe(asm)
+            assert_x86_pclmul_isolated(asm)
+        }
+    }
+}
+
+test "clmul_u64 loop specializes into guarded .pclmul and .sw twins on x86-64-v3 and baseline" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let sym_base = sym_ident(fn_symbol(tsym(0x9301)))
+        for (tag, triple, cpu, isa, flag) in [
+            ("v3", "x86_64-unknown-linux-gnu", "x86-64-v3", SimdIsa.X86Avx2, "-fPIC"),
+            ("base", "x86_64-unknown-linux-gnu", "x86-64", SimdIsa.Generic, "-fPIC"),
+            ("v4", "x86_64-unknown-linux-gnu", "x86-64-v4", SimdIsa.X86Avx512Bw, "-fPIC"),
+            ("win", "x86_64-pc-windows-msvc", "x86-64-v3", SimdIsa.X86Avx2, "-O3"),
+            ("mac", "x86_64-apple-macosx15.0", "x86-64-v3", SimdIsa.X86Avx2, "-fPIC"),
+        ] {
+            let u = ir_probe_unit(clmul_loop_wire(triple.clone(), 0x9301), [])?
+            u.simd_isa = isa
+            u.target_attrs = TargetCpuAttrs { cpu: cpu.clone() }
+            let ir = emit_fn_unit(u)?
+            assert ir.contains("@${sym_base}.pclmul(")
+            assert ir.contains("@${sym_base}.sw(")
+            assert ir.contains("attributes #6 = {")
+            assert ir.contains("\"target-features\"=\"+pclmul\"")
+            assert ir.contains("define internal fastcc i1 @__blood_probe_pclmul() cold noinline #0")
+            assert !ir.contains("@__blood_clmul_u64_x86")
+            if tag == "win" {
+                assert ir.contains("attributes #6 = { nounwind uwtable")
+            }
+            let asm = simd_compile_asm(
+                cc, "clm_loop_$tag", triple, ["-O3", flag.clone()], ir,
+            )?
+            assert_x86_clmul_loop_asm(asm, sym_base, 2)
+        }
+
+        // Debug line tables and TSan stay valid on specialized twins.
+        let ud = ir_probe_unit(clmul_loop_wire("x86_64-unknown-linux-gnu", 0x9301), [])?
+        ud.simd_isa = .X86Avx2
+        ud.target_attrs = TargetCpuAttrs { cpu: "x86-64-v3" }
+        ud.locate = .Lines
+        ud.source = .Some(UnitSource { file: "fold.blood", dir: "", name: "fold", line: 10 })
+        ud.sanitizer = .Thread
+        let ir_d = emit_fn_unit(ud)?
+        assert ir_d.contains("attributes #6 = { nounwind uwtable sanitize_thread")
+        let _ = simd_compile_asm(
+            cc, "clm_loop_dbg_tsan", "x86_64-unknown-linux-gnu", ["-O2"], ir_d,
+        )?
+
+        // Unoptimized units skip loop cloning and keep the plain probed helper.
+        let u0 = ir_probe_unit(clmul_loop_wire("x86_64-unknown-linux-gnu", 0x9301), [])?
+        u0.simd_isa = .X86Avx2
+        u0.target_attrs = TargetCpuAttrs { cpu: "x86-64-v3" }
+        u0.optimized = false
+        let ir_0 = emit_fn_unit(u0)?
+        assert !ir_0.contains("@${sym_base}.pclmul(")
+        assert ir_0.contains("@__blood_clmul_u64_x86")
+
+        // Non-x86-64 targets stay unchanged even when attrs mention +pclmul.
+        let ua = ir_probe_unit(clmul_loop_wire("aarch64-apple-darwin", 0x9302), [])?
+        ua.simd_isa = .NeonCrypto
+        ua.target_attrs = TargetCpuAttrs { cpu: "haswell", features: "+pclmul" }
+        let ir_a = emit_fn_unit(ua)?
+        assert ir_a.contains("@__blood_clmul_u64_pmull")
+        assert !ir_a.contains("pclmulqdq")
+        assert !ir_a.contains("attributes #6")
+    }
+}
+
+test "clmul_u64 shard helper twins inline into specialized caller loop with zero flag checks" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let triple = "x86_64-unknown-linux-gnu"
+        let wire = clmul_helper_loop_wire(triple, 0x9401, 0x9402)
+        let u_onto = fixture_unit_input(wire, 0, .Off, false)?
+        let u_fold = fixture_unit_input(wire, 1, .Off, false)?
+        u_onto.simd_isa = .X86Avx2
+        u_onto.target_attrs = TargetCpuAttrs { cpu: "x86-64-v3" }
+        u_fold.simd_isa = .X86Avx2
+        u_fold.target_attrs = TargetCpuAttrs { cpu: "x86-64-v3" }
+        let shard_md = ShardMetadata.new()
+        let glue: Set<str> = Set.new()
+        u_onto.clmul = ClmulUnitPlan { self_mode: .EmitTwins }
+        let em_onto = emit_fn_unit_in_shard(move u_onto, mut shard_md, mut glue)?
+        let onto_def = u_fold.callees[0].def
+        u_fold.clmul = ClmulUnitPlan { self_mode: .Planned, twin_callees: [onto_def] }
+        let em_fold = emit_fn_unit_in_shard(move u_fold, mut shard_md, mut glue)?
+        let assembly = new_assembly()
+        for row in em_onto.rows { shard_add_row(mut assembly, row)? }
+        for row in em_fold.rows { shard_add_row(mut assembly, row)? }
+        let shard_ir = shard_finish(assembly, ShardConfig { target: triple.clone() })?
+        let fold_base = sym_ident(fn_symbol(tsym(0x9402)))
+        assert shard_ir.contains("@${fold_base}.pclmul(")
+        assert shard_ir.contains("@${fold_base}.sw(")
+        let asm = simd_compile_asm(cc, "clm_shard_twin", triple, ["-O3", "-fPIC"], shard_ir)?
+        assert_x86_clmul_loop_asm(asm, fold_base, 1)
+    }
+}
+
+/// Builds a looped function with an unpacked `[u8]` slice, a `Unit` return, and a checked `u64`
+/// addition (exercising trap-site deduplication across `.pclmul`/`.sw` re-emission).
+priv fn clmul_slice_unit_trap_wire(target: str, sym_id: u64) -> BirWire {
+    let m = empty_module()
+    // 0: (), 1: u64, 2: u8, 3: [u8], 4: bool
+    m.types = [
+        .Unit, ty_scalar(.U64), ty_scalar(.U8),
+        .Slice { elem: 2 }, .Bool,
+    ]
+    m.refs = [tcallee(sym_id)]
+    let params: Vec<BirParam> = [
+        BirParam { name: "src", slot: 0, ty: 3, convention: .Read },
+        BirParam { name: "out", slot: 1, ty: 1, convention: .Inout },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "src", ty: 3, kind: .ParamBorrow },
+        BirSlot { id: 1, name: "out", ty: 1, kind: .ParamInout },
+        BirSlot { id: 2, name: "i", ty: 1, kind: .Local },
+    ]
+    let b0 = quiet_block(0, [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 0 }),
+        ir_probe_inst(.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 0 }),
+    ], .Jump { target: 1 })
+    let b1 = quiet_block(1, [
+        ir_probe_copy_load(1, BirPlace { root: 2, projections: [] }),
+        ir_probe_inst(.SliceLen { dst: 2, place: BirPlace { root: 0, projections: [] } }),
+        ir_probe_inst(.Binary { dst: 3, operand_ty: 1, op: .Lt, lhs: 1, rhs: 2 }),
+    ], .Branch { cond: 3, then_bb: 2, else_bb: 3, weights: .None })
+    let b2 = quiet_block(2, [
+        ir_probe_copy_load(4, BirPlace { root: 1, projections: [] }),
+        ir_probe_const(5, .Scalar { scalar: .U64, bits: 0x8f352d95 }),
+        ir_probe_inst(.Binary { dst: 6, operand_ty: 1, op: .Clmul, lhs: 4, rhs: 5 }),
+        ir_probe_inst(.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 6 }),
+        ir_probe_const(7, .Scalar { scalar: .U64, bits: 1 }),
+        ir_probe_inst(.Binary { dst: 8, operand_ty: 1, op: .IntAddChecked, lhs: 1, rhs: 7 }),
+        ir_probe_inst(.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 8 }),
+    ], .Jump { target: 1 })
+    let b3 = quiet_block(3, [
+        ir_probe_const(9, .Unit),
+    ], .Return { value: 9, origin: .None })
+    let f = BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .Some(.Trap),
+        params, return_type: 0, slots, reg_types: [1, 1, 1, 4, 1, 1, 1, 1, 1, 0],
+        blocks: [b0, b1, b2, b3],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+    m.functions.push(BirFunctionEntry { def: 0, function: clmul_with_counted(move f) })
+    BirWire {
+        target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+}
+
+/// Builds a looped function returning a 5-`u64` struct (`sret` ABI) alongside a `Clmul` op.
+priv fn clmul_sret_loop_wire(target: str, sym_id: u64) -> BirWire {
+    let m = empty_module()
+    // 0: u64, 1: bool, 2: struct { u64 x 5 }
+    m.types = [ty_scalar(.U64), .Bool, .Struct { def: 1 }]
+    m.refs = [tcallee(sym_id), tlayout(sym_id + 1)]
+    m.structs = [BirStructDef {
+        def: 1,
+        fields: [
+            BirField { name: "a", ty: 0 },
+            BirField { name: "b", ty: 0 },
+            BirField { name: "c", ty: 0 },
+            BirField { name: "d", ty: 0 },
+            BirField { name: "e", ty: 0 },
+        ],
+        field_ranges: no_ranges(),
+        repr: .Default,
+        copy: true,
+    }]
+    let params: Vec<BirParam> = [
+        BirParam { name: "x", slot: 0, ty: 0, convention: .Read },
+        BirParam { name: "n", slot: 1, ty: 0, convention: .Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "x", ty: 0, kind: .ParamValue },
+        BirSlot { id: 1, name: "n", ty: 0, kind: .ParamValue },
+        BirSlot { id: 2, name: "i", ty: 0, kind: .Local },
+    ]
+    let b0 = quiet_block(0, [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 0 }),
+        ir_probe_inst(.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 0 }),
+    ], .Jump { target: 1 })
+    let b1 = quiet_block(1, [
+        ir_probe_copy_load(1, BirPlace { root: 2, projections: [] }),
+        ir_probe_copy_load(2, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(.Binary { dst: 3, operand_ty: 0, op: .Lt, lhs: 1, rhs: 2 }),
+    ], .Branch { cond: 3, then_bb: 2, else_bb: 3, weights: .None })
+    let b2 = quiet_block(2, [
+        ir_probe_copy_load(4, BirPlace { root: 0, projections: [] }),
+        ir_probe_const(5, .Scalar { scalar: .U64, bits: 0x8f352d95 }),
+        ir_probe_inst(.Binary { dst: 6, operand_ty: 0, op: .Clmul, lhs: 4, rhs: 5 }),
+        ir_probe_inst(.StorePlace { place: BirPlace { root: 0, projections: [] }, src: 6 }),
+        ir_probe_const(7, .Scalar { scalar: .U64, bits: 1 }),
+        ir_probe_inst(.Binary { dst: 8, operand_ty: 0, op: .IntAddWrap, lhs: 1, rhs: 7 }),
+        ir_probe_inst(.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 8 }),
+    ], .Jump { target: 1 })
+    let b3 = quiet_block(3, [
+        ir_probe_copy_load(9, BirPlace { root: 0, projections: [] }),
+        ir_probe_inst(.MakeStruct { dst: 10, struct_hash: 1, fields: [9, 9, 9, 9, 9] }),
+    ], .Return { value: 10, origin: .None })
+    let f = BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .Some(.Wrap),
+        params, return_type: 2, slots, reg_types: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2],
+        blocks: [b0, b1, b2, b3],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+    m.functions.push(BirFunctionEntry { def: 0, function: clmul_with_counted(move f) })
+    BirWire {
+        target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+}
+
+test "clmul_u64_mode picks direct, probe, or software accurately" {
+    let lx = LlvmTarget.X86_64Linux
+    assert clmul_u64_mode(lx, .X86Avx2, TargetCpuAttrs { cpu: "haswell" }) is .X86PclmulDirect
+    let plus = TargetCpuAttrs { cpu: "x86-64-v3", features: "+pclmul" }
+    assert clmul_u64_mode(lx, .X86Avx2, plus) is .X86PclmulDirect
+    assert clmul_u64_mode(lx, .X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3" }) is .X86Pclmul
+    assert clmul_u64_mode(lx, .Generic, TargetCpuAttrs { cpu: "x86-64" }) is .X86Pclmul
+    assert clmul_u64_mode(lx, .X86Avx512Bw, TargetCpuAttrs { cpu: "x86-64-v4" }) is .X86Pclmul
+    assert clmul_u64_mode(lx, .X86Avx2, TargetCpuAttrs { cpu: "native" }) is .X86Pclmul
+    let off = TargetCpuAttrs { cpu: "haswell", features: "-pclmul" }
+    assert clmul_u64_mode(lx, .X86Avx2, off) is .Software
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "+soft-float" })
+    assert !target_has_pclmul(
+        lx, TargetCpuAttrs { cpu: "haswell", features: "+soft-float,+pclmul" },
+    )
+    assert !target_has_pclmul(
+        lx, TargetCpuAttrs { cpu: "haswell", features: "+pclmul,+soft-float" },
+    )
+    assert target_has_pclmul(
+        lx, TargetCpuAttrs { cpu: "haswell", features: "+soft-float,-soft-float" },
+    )
+    assert !target_has_pclmul(
+        lx, TargetCpuAttrs { cpu: "haswell", features: "+avx, +soft-float" },
+    )
+    assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "+avx, +pclmul" })
+    assert !target_has_pclmul(
+        lx, TargetCpuAttrs { cpu: "haswell+nopclmul", features: "+pclmul" },
+    )
+    assert target_has_pclmul(lx, TargetCpuAttrs { cpu: "haswell", features: "+crypto" })
+    assert clmul_u64_mode(
+        lx, .X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3", features: "+soft-float" },
+    ) is .Software
+    assert clmul_u64_mode(
+        lx, .X86Avx2, TargetCpuAttrs { cpu: "haswell", features: "+soft-float" },
+    ) is .Software
+    assert clmul_u64_mode(
+        lx, .X86Avx2, TargetCpuAttrs { cpu: "haswell", features: "+soft-float,+pclmul" },
+    ) is .Software
+    assert clmul_u64_mode(
+        lx, .X86Avx2, TargetCpuAttrs { cpu: "haswell", features: "+pclmul,+soft-float" },
+    ) is .Software
+    assert clmul_u64_mode(
+        lx, .X86Avx2, TargetCpuAttrs { cpu: "haswell", features: "+soft-float,-soft-float" },
+    ) is .X86PclmulDirect
+    assert clmul_u64_mode(
+        lx, .X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3", features: "+soft-float,-soft-float" },
+    ) is .X86Pclmul
+    let gro_pcl = TargetCpuAttrs { cpu: "x86-64", features: "+general-regs-only,+pclmul" }
+    assert !target_has_pclmul(lx, gro_pcl)
+}
+
+test "clmul_u64 dispatcher honors inline_never, slice/sret/trap, UnitLeaf, wasm, and guards" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let lx = "x86_64-unknown-linux-gnu"
+        let v3 = TargetCpuAttrs { cpu: "x86-64-v3" }
+
+        // @inline(never) preserves noinline on the dispatcher and clears decl_attrs.
+        let un = ir_probe_unit(clmul_loop_wire(lx, 0x9501), [])?
+        un.simd_isa = .X86Avx2
+        un.target_attrs = v3.clone()
+        un.function.inline_never = true
+        un.decl_attrs = "memory(none) "
+        let md_n = ShardMetadata.new()
+        let glue_n: Set<str> = Set.new()
+        let em_n = emit_fn_unit_in_shard(move un, mut md_n, mut glue_n)?
+        let sym_n = fn_symbol(tsym(0x9501))
+        let saw_disp = false
+        for row in em_n.rows {
+            if row.key == sym_n && row.def is .Fn { def } {
+                assert def.decl_attrs == ""
+                assert !ir_fn_decl(def).contains("memory(none)")
+                saw_disp = true
+            }
+        }
+        assert saw_disp
+        let ir_n = rows_text(em_n.rows)
+        assert ir_n.contains("${sym_n}(i64 noundef %arg_0, i64 noundef %arg_1) noinline #0")
+        assert !ir_n.contains("${sym_n}.pclmul(i64 noundef %arg_0, i64 noundef %arg_1) always")
+
+        // @inline(always) loops skip specialization so forced inlining is never replaced with a
+        // noinline twin; with .EmitTwins as a helper, the primary stays alwaysinline.
+        let u_ai = ir_probe_unit(clmul_loop_wire(lx, 0x9509), [])?
+        u_ai.simd_isa = .X86Avx2
+        u_ai.target_attrs = v3.clone()
+        u_ai.function.always_inline = true
+        let sym_ai = fn_symbol(tsym(0x9509))
+        let ir_ai = emit_fn_unit(u_ai)?
+        assert ir_ai.contains("${sym_ai}(i64 noundef %arg_0, i64 noundef %arg_1) alwaysinline #0")
+        assert !ir_ai.contains("${sym_ai}.pclmul(")
+        assert !ir_ai.contains("attributes #6")
+        u_ai.clmul = ClmulUnitPlan { self_mode: .EmitTwins }
+        let ir_ai_h = emit_fn_unit(u_ai)?
+        assert ir_ai_h.contains("${sym_ai}(i64 noundef %arg_0, i64 noundef %arg_1) alwaysinline #0")
+        let ai_sig = "(i64 noundef %arg_0, i64 noundef %arg_1) alwaysinline"
+        assert ir_ai_h.contains("${sym_ai}.pclmul${ai_sig}")
+        assert ir_ai_h.contains("${sym_ai}.sw(i64 noundef %arg_0, i64 noundef %arg_1) alwaysinline")
+
+        // +soft-float (alone and with +pclmul) stays on software and compiles cleanly with Clang.
+        for (tag, sf_attrs) in [
+            ("sf_v3", TargetCpuAttrs { cpu: "x86-64-v3", features: "+soft-float" }),
+            ("sf_hw", TargetCpuAttrs { cpu: "haswell", features: "+soft-float,+pclmul" }),
+            ("sf_hw_rev", TargetCpuAttrs { cpu: "haswell", features: "+pclmul,+soft-float" }),
+        ] {
+            let usf = ir_probe_unit(clmul_loop_wire(lx, 0x950A), [])?
+            usf.simd_isa = .X86Avx2
+            usf.target_attrs = sf_attrs.clone()
+            let ir_sf = emit_fn_unit(usf)?
+            assert ir_sf.contains("@__blood_clmul_u64_sw")
+            assert !ir_sf.contains("pclmulqdq")
+            assert !ir_sf.contains("attributes #3")
+            assert !ir_sf.contains("attributes #6")
+            let _ = simd_compile_asm(cc, "clm_${tag}", lx, ["-O2", "-fPIC"], ir_sf)?
+        }
+
+        // ClmulSelfMode.Disabled suppresses loop specialization even when optimized is true.
+        let u_dis = ir_probe_unit(clmul_loop_wire(lx, 0x950B), [])?
+        u_dis.simd_isa = .X86Avx2
+        u_dis.target_attrs = v3.clone()
+        u_dis.clmul = ClmulUnitPlan { self_mode: .Disabled }
+        let ir_dis = emit_fn_unit(u_dis)?
+        assert !ir_dis.contains("attributes #6")
+        assert ir_dis.contains("@__blood_clmul_u64_x86")
+
+        // UnpackedSlice + Inout + Unit return + IntAddChecked trap compiles cleanly via Clang.
+        let us = ir_probe_unit(clmul_slice_unit_trap_wire(lx, 0x9502), [])?
+        us.simd_isa = .X86Avx2
+        us.target_attrs = v3.clone()
+        let ir_s = emit_fn_unit(us)?
+        let _ = simd_compile_asm(cc, "clm_slice_trap", lx, ["-O3", "-fPIC"], ir_s)?
+
+        // sret return forwards %__sret cleanly on both Linux and Windows x86-64.
+        for (tag, triple) in [("lin", lx.clone()), ("win", "x86_64-pc-windows-msvc")] {
+            let ur = ir_probe_unit(clmul_sret_loop_wire(triple, 0x9503), [])?
+            ur.simd_isa = .X86Avx2
+            ur.target_attrs = v3.clone()
+            let ir_r = emit_fn_unit(ur)?
+            assert ir_r.contains("tail call fastcc void ")
+            assert ir_r.contains("sret(")
+            let _ = simd_compile_asm(cc, "clm_sret_$tag", triple, ["-O3"], ir_r)?
+        }
+
+        // Attached UnitLeaf with Clmul emits internal twins beside available_externally.
+        let hwire = clmul_helper_loop_wire(lx, 0x9504, 0x9505)
+        let u_leaf_base = fixture_unit_input(hwire, 1, .Off, false)?
+        let onto_u = fixture_unit_input(hwire, 0, .Off, false)?
+        let onto_sym = unit_sym_text(u_leaf_base.callees[0].syms.fn_sym)
+        let onto_fn = onto_u.function
+        onto_fn.def = u_leaf_base.callees[0].def
+        let ul = unit_input_with_leaves(
+            u_leaf_base, [UnitLeaf { sym: onto_sym.clone(), function: onto_fn }],
+        )
+        ul.simd_isa = .X86Avx2
+        ul.target_attrs = v3.clone()
+        let ir_l = emit_fn_unit(ul)?
+        let fold_l = sym_ident(fn_symbol(tsym(0x9505)))
+        assert ir_l.contains("define available_externally fastcc noundef i64 ${onto_sym}(")
+        assert ir_l.contains("${onto_sym}.pclmul(")
+        assert ir_l.contains("${onto_sym}.sw(")
+        let asm_l = simd_compile_asm(cc, "clm_leaf_twin", lx, ["-O3", "-fPIC"], ir_l)?
+        assert_x86_clmul_loop_asm(asm_l, fold_l, 1)
+
+        // Coexistence with Crc32Ieee in the same shard keeps #3 clean (no duplicate +pclmul).
+        let u_crc = ir_probe_unit(crc32_with_clmul_wire(lx), [])?
+        u_crc.simd_isa = .X86Avx2
+        u_crc.target_attrs = v3.clone()
+        let u_lp = ir_probe_unit(clmul_loop_wire(lx, 0x9506), [])?
+        u_lp.simd_isa = .X86Avx2
+        u_lp.target_attrs = v3.clone()
+        let coex = emit_fn_shard([u_crc, u_lp], ShardConfig { target: lx.clone() })?
+        assert std.text.count(coex, "attributes #3 =") == 1
+        assert std.text.count(coex, "attributes #6 =") == 1
+        assert !coex.contains("+pclmul,+pclmul")
+        assert std.text.count(coex, "define internal fastcc i1 @__blood_has_pclmul()") == 1
+        assert std.text.count(coex, "define internal fastcc i1 @__blood_probe_pclmul()") == 1
+
+        // Guards that must skip loop specialization.
+        let sym_g = sym_ident(fn_symbol(tsym(0x9507)))
+        for kind in [0u64, 1, 2, 3, 4] {
+            let st: StepCount = if kind == 4 { .Shared } else { .Off }
+            let ug = fixture_unit_input(clmul_loop_wire(lx, 0x9507), 0, st, false)?
+            ug.simd_isa = .X86Avx2
+            ug.target_attrs = v3.clone()
+            if kind == 0 { ug.function.cold = true }
+            else if kind == 1 { ug.function.signal_safe = true }
+            else if kind == 2 { ug.monotonic_contracts = true }
+            else if kind == 3 { ug.function.target_features = TARGET_FEATURE_AVX512_V4 }
+            let ir_g = emit_fn_unit(ug)?
+            assert !ir_g.contains("@${sym_g}.pclmul(")
+            assert !ir_g.contains("attributes #6")
+        }
+
+        // wasm32 stays on software even when target_attrs carries haswell/+pclmul.
+        let uw = ir_probe_unit(clmul_loop_wire("wasm32-unknown-unknown", 0x9508), [])?
+        uw.simd_isa = .WasmSimd128
+        uw.target_attrs = TargetCpuAttrs { cpu: "haswell", features: "+pclmul" }
+        let ir_w = emit_fn_unit(uw)?
+        assert ir_w.contains("@__blood_clmul_u64_sw")
+        assert !ir_w.contains("pclmulqdq")
+        assert !ir_w.contains("attributes #6")
+    }
+}
+
+/// Builds a looped `(acc: u64, n: u64) -> u64` function padded to exactly `total_insts` BIR
+/// instructions (must be >= 15) so `CLMUL_SPEC_MAX_OPS` boundaries can be tested precisely.
+priv fn clmul_padded_loop_wire(target: str, sym_id: u64, total_insts: u64) -> BirWire {
+    let w = clmul_loop_wire(target, sym_id)
+    let f = w.module.functions[0].function
+    let cur: u64 = 0
+    for b in f.blocks { cur += b.insts.len() }
+    let pad = total_insts - cur
+    let next_reg = f.reg_types.len().to_u32()
+    for _ in 0..pad {
+        f.reg_types.push(0)
+        f.blocks[0].insts.push(ir_probe_const(next_reg, .Scalar { scalar: .U64, bits: 1 }))
+        next_reg += 1
+    }
+    w.module.functions[0].function = clmul_with_counted(move f)
+    w
+}
+
+/// Builds a looped `(acc: u64, n: u64) -> u64` function with a reachable `RequiresViolation` trap
+/// so its ABI carries `caller_site = true` (`ptr nonnull %__blame_fn, i32 %__blame_site`).
+priv fn clmul_caller_site_loop_wire(target: str, sym_id: u64) -> BirWire {
+    let w = clmul_loop_wire(target, sym_id)
+    let f = w.module.functions[0].function
+    let zero_r = f.reg_types.len().to_u32()
+    f.reg_types.push(0)
+    let n_r = zero_r + 1
+    f.reg_types.push(0)
+    let ok_r = n_r + 1
+    f.reg_types.push(1)
+    f.blocks[0].insts.push(ir_probe_const(zero_r, .Scalar { scalar: .U64, bits: 0 }))
+    f.blocks[0].insts.push(ir_probe_copy_load(n_r, BirPlace { root: 1, projections: [] }))
+    f.blocks[0].insts.push(
+        ir_probe_inst(.Binary { dst: ok_r, operand_ty: 0, op: .Gt, lhs: n_r, rhs: zero_r }),
+    )
+    f.blocks[0].term = .Branch { cond: ok_r, then_bb: 1, else_bb: 4, weights: .None }
+    f.blocks.push(quiet_block(4, [], .Trap { kind: .RequiresViolation, origin: .None }))
+    w.module.functions[0].function = clmul_with_counted(move f)
+    w
+}
+
+test "clmul_u64 honors CLMUL_SPEC_MAX_OPS boundary, caller_site forwarding, and leaf filtering" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let lx = "x86_64-unknown-linux-gnu"
+        let v3 = TargetCpuAttrs { cpu: "x86-64-v3" }
+
+        // Exact CLMUL_SPEC_MAX_OPS boundary: 2048 specializes, 2049 stays on the probed helper.
+        let u_ok = ir_probe_unit(clmul_padded_loop_wire(lx, 0x9601, CLMUL_SPEC_MAX_OPS), [])?
+        u_ok.simd_isa = .X86Avx2
+        u_ok.target_attrs = v3.clone()
+        let sym_ok = fn_symbol(tsym(0x9601))
+        let ir_ok = emit_fn_unit(u_ok)?
+        assert ir_ok.contains("${sym_ok}.pclmul(")
+        assert ir_ok.contains("attributes #6 = {")
+
+        let u_big = ir_probe_unit(
+            clmul_padded_loop_wire(lx, 0x9602, CLMUL_SPEC_MAX_OPS + 1), [],
+        )?
+        u_big.simd_isa = .X86Avx2
+        u_big.target_attrs = v3.clone()
+        let sym_big = fn_symbol(tsym(0x9602))
+        let ir_big = emit_fn_unit(u_big)?
+        assert !ir_big.contains("${sym_big}.pclmul(")
+        assert !ir_big.contains("attributes #6")
+        assert ir_big.contains("@__blood_clmul_u64_x86")
+
+        // caller_site parameters (%__blame_fn, %__blame_site) forward cleanly to both twins.
+        let u_cs = ir_probe_unit(clmul_caller_site_loop_wire(lx, 0x9603), [])?
+        u_cs.simd_isa = .X86Avx2
+        u_cs.target_attrs = v3.clone()
+        let sym_cs = fn_symbol(tsym(0x9603))
+        let ir_cs = emit_fn_unit(u_cs)?
+        assert ir_cs.contains("${sym_cs}.pclmul(")
+        assert ir_cs.contains("ptr nonnull %__blame_fn, i32 %__blame_site")
+        let _ = simd_compile_asm(cc, "clm_caller_site", lx, ["-O3", "-fPIC"], ir_cs)?
+
+        // Ineligible or absent emit_leaf_twins are filtered before adding to all_twins so the
+        // specialized caller never emits a dangling call to an unemitted leaf twin.
+        let hw = clmul_helper_loop_wire(lx, 0x9604, 0x9605)
+        let u_base = fixture_unit_input(hw, 1, .Off, false)?
+        let onto_u = fixture_unit_input(hw, 0, .Off, false)?
+        let onto_def = u_base.callees[0].def
+        let onto_sym = unit_sym_text(u_base.callees[0].syms.fn_sym)
+        let onto_fn = onto_u.function
+        onto_fn.def = onto_def
+        let n_cur = onto_fn.blocks[0].insts.len()
+        let nr = onto_fn.reg_types.len().to_u32()
+        for _ in n_cur..(CLMUL_SPEC_MAX_OPS + 1) {
+            onto_fn.reg_types.push(0)
+            onto_fn.blocks[0].insts.push(ir_probe_const(nr, .Scalar { scalar: .U64, bits: 1 }))
+            nr += 1
+        }
+        onto_fn = clmul_with_counted(move onto_fn)
+        let uf = unit_input_with_leaves(
+            u_base, [UnitLeaf { sym: onto_sym.clone(), function: onto_fn }],
+        )
+        uf.simd_isa = .X86Avx2
+        uf.target_attrs = v3.clone()
+        uf.clmul = ClmulUnitPlan { self_mode: .Planned, emit_leaf_twins: [onto_def, 999] }
+        let ir_f = emit_fn_unit(uf)?
+        assert !ir_f.contains("${onto_sym}.pclmul(")
+        assert !ir_f.contains("attributes #6")
+    }
+}
+
+/// Builds a looped `(acc: u64, n: u64) -> u64` function calling `std.rt.frame_address()` before
+/// returning, so twin emission must forward `FnCtx.frame_addr_def` into every copy.
+priv fn clmul_frame_addr_loop_wire(target: str, sym_id: u64) -> BirWire {
+    let w = clmul_loop_wire(target, sym_id)
+    let f = w.module.functions[0].function
+    let fa_r = f.reg_types.len().to_u32()
+    let out_r = fa_r + 1
+    f.reg_types.push(0)
+    f.reg_types.push(0)
+    f.blocks[3].insts.push(ir_probe_inst(.Call { dst: fa_r, callee: 1, args: [] }))
+    f.blocks[3].insts.push(
+        ir_probe_inst(.Binary { dst: out_r, operand_ty: 0, op: .BitXor, lhs: 14, rhs: fa_r }),
+    )
+    f.blocks[3].term = .Return { value: out_r, origin: .None }
+    let fa_sh = symbol_hash(public_symbol("std.rt.frame_address"))
+    w.module.refs.push(.Callee { sym: fa_sh })
+    w.module.names.push(BirName { def: 1, name: "std.rt.frame_address" })
+    let fa_insts: Vec<BirInst> = [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 0 }),
+        ir_probe_inst(.BlackBox { dst: 1, ty: 0, src: 0 }),
+    ]
+    let fa_fn = ir_probe_fn(1, [], [], 0, [0, 0], fa_insts, 1)
+    fa_fn.always_inline = true
+    w.module.functions[0].function = clmul_with_counted(move f)
+    w.module.functions.push(BirFunctionEntry { def: 1, function: fa_fn })
+    w
+}
+
+/// Asserts that each named LLVM function row in `rows` lowers `std.rt.frame_address()` directly
+/// to `@llvm.frameaddress.p0` and never calls or redirects `fa_sym`.
+priv fn assert_clmul_rows_lower_frame_addr(
+    rows: Vec<EmitRow>, keys: [str], fa_sym: str,
+) needs { std.test.Asserts } {
+    for want in keys {
+        let found = false
+        for row in rows {
+            if row.key == want && row.def is .Fn { def } {
+                assert def.body.contains("call ptr @llvm.frameaddress.p0(i32 0)")
+                assert !def.body.contains(fa_sym)
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "clmul_u64 twin copies forward frame_addr_def ahead of call redirection" {
+    let lx = "x86_64-unknown-linux-gnu"
+    let v3 = TargetCpuAttrs { cpu: "x86-64-v3" }
+    let fa_sym = fn_symbol(symbol_hash(public_symbol("std.rt.frame_address")))
+
+    // Loop specialization: primary emits .pclmul, emit_clmul_twin_copy emits .sw.
+    let ul = fixture_unit_input(clmul_frame_addr_loop_wire(lx, 0x9606), 0, .Off, false)?
+    ul.simd_isa = .X86Avx2
+    ul.target_attrs = v3.clone()
+    let md_l = ShardMetadata.new()
+    let glue_l: Set<str> = Set.new()
+    let em_l = emit_fn_unit_in_shard(move ul, mut md_l, mut glue_l)?
+    let sym_l = fn_symbol(tsym(0x9606))
+    let ir_l = rows_text(em_l.rows)
+    assert ir_l.contains(DECL_FRAMEADDRESS)
+    assert !ir_l.contains("call fastcc i64 ${fa_sym}")
+    assert_clmul_rows_lower_frame_addr(
+        em_l.rows, ["${sym_l}.pclmul", "${sym_l}.sw"], fa_sym,
+    )
+
+    // Helper twins: emit_clmul_twin_copy emits both .pclmul and .sw, and frame_addr_def lowering
+    // wins even if std.rt.frame_address appears in twin_callees.
+    let uh = fixture_unit_input(clmul_frame_addr_loop_wire(lx, 0x9607), 0, .Off, false)?
+    uh.simd_isa = .X86Avx2
+    uh.target_attrs = v3
+    uh.function.always_inline = true
+    let fa_def = uh.callees[0].def
+    uh.clmul = ClmulUnitPlan { self_mode: .EmitTwins, twin_callees: [fa_def] }
+    let md_h = ShardMetadata.new()
+    let glue_h: Set<str> = Set.new()
+    let em_h = emit_fn_unit_in_shard(move uh, mut md_h, mut glue_h)?
+    let sym_h = fn_symbol(tsym(0x9607))
+    let ir_h = rows_text(em_h.rows)
+    assert ir_h.contains(DECL_FRAMEADDRESS)
+    assert !ir_h.contains("call fastcc i64 ${fa_sym}")
+    assert !ir_h.contains("${fa_sym}.pclmul")
+    assert !ir_h.contains("${fa_sym}.sw")
+    assert_clmul_rows_lower_frame_addr(
+        em_h.rows, [sym_h, "${sym_h}.pclmul", "${sym_h}.sw"], fa_sym,
+    )
+}

@@ -1,0 +1,884 @@
+/// Bash completion script generator for `std/cli/complete.blood`.
+namespace cli
+
+/// The bash statements that fill `COMPREPLY` with every word in `words` that starts with the typed
+/// prefix `$cur`, at `indent`. Each word is a single-quoted literal in a `for` list, never a
+/// `compgen -W` list: compgen re-expands its words, so a `$(...)` in an accepted value would run
+/// on TAB, and a space inside a word would split it.
+priv fn bash_fill_at(words: Vec<str>, indent: str) -> str {
+    let out: str = indent.clone()
+    out.push("COMPREPLY=()\n")
+    out.push(indent)
+    out.push("for cand in")
+    for w in words {
+        out.push(" ${cmpl_squote(w)}")
+    }
+    out.push("; do\n")
+    out.push(indent)
+    out.push("    [[ \"$$cand\" == \"$$cur\"* ]] && COMPREPLY+=( \"$$cand\" )\n")
+    out.push(indent)
+    out.push("done\n")
+    out
+}
+
+/// [[cli.bash_fill_at]] at the indent of a `case "$path"` arm body.
+priv fn bash_fill(words: Vec<str>) -> str {
+    bash_fill_at(words, "            ")
+}
+
+/// Whether any emitted bash completion arm calls the shared file/directory helper.
+@derive(Copy)
+priv enum BashFileHelper {
+    Unused,
+    Used,
+}
+
+/// Appends the bash 5.3+ open-double-quote guard for [[cli.bash_compgen_helper]]: bash 5.3 leaves
+/// `$` and `` ` `` unescaped when completing inside an open double quote, so abort the batch.
+priv fn bash_compgen_dq_guard() -> str {
+    r#"    if (( !_drop && _meta && (BASH_VERSINFO[0] > 5 \
+        || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3)) )); then
+        local +ilu _src _q="" _ch
+        _src="$cur"
+        if [[ -n "${COMP_LINE-}" ]]; then
+            _src="${COMP_LINE:0:${COMP_POINT:-${#COMP_LINE}}}"
+        fi
+        for (( _i = 0; _i < ${#_src}; _i++ )); do
+            _ch="${_src:_i:1}"
+            if [[ "$_q" == "'" ]]; then
+                if [[ "$_ch" == "'" ]]; then _q=""; fi
+            elif [[ "$_ch" == '\' ]]; then
+                _i=$((_i + 1))
+            elif [[ "$_q" == '$' ]]; then
+                if [[ "$_ch" == "'" ]]; then _q=""; fi
+            elif [[ -z "$_q" ]]; then
+                if [[ "$_ch" == '$' && "${_src:_i+1:1}" == "'" ]]; then
+                    _q='$'; _i=$((_i + 1))
+                elif [[ "$_ch" == '"' || "$_ch" == "'" ]]; then
+                    _q="$_ch"
+                fi
+            elif [[ "$_ch" == '"' ]]; then
+                _q=""
+            fi
+        done
+        if [[ "$_q" == '"' ]]; then _drop=1; fi
+    fi
+"#
+}
+
+/// Appends the bash 4+ ambiguous common-prefix guard for [[cli.bash_compgen_helper]]: bash 5
+/// leaves `$` and `` ` `` unquoted when the longest common prefix of multiple matches does not
+/// exist on disk (including under `completion-ignore-case` and `menu-complete`), so abort those
+/// batches. Also aborts multi-match `$`/`` ` `` batches whenever `FIGNORE` holds a non-empty
+/// suffix rather than mirroring bash's `FIGNORE` parser (which runs after `compgen`).
+priv fn bash_compgen_lcp_guard() -> str {
+    r#"    if (( !_drop && _meta && BASH_VERSINFO[0] >= 4 && ${#_files[@]} > 0 )); then
+        local -a +ilu _all=()
+        if [[ -n "${COMPREPLY[@]+x}" ]]; then
+            _all=( "${COMPREPLY[@]}" "${_files[@]}" )
+        else
+            _all=( "${_files[@]}" )
+        fi
+        if (( ${#_all[@]} > 1 )) \
+            && [[ -n "${FIGNORE-}" && -n "${FIGNORE//:/}" ]]; then
+            _drop=1
+        elif (( ${#_all[@]} > 1 )); then
+            local +ilu _lcp _lcp_lo _cand_lo _exact=1 _lcp_path
+            _lcp="${_all[0]}"
+            _lcp_lo="${_lcp,,}"
+            for _seen in "${_all[@]:1}"; do
+                _cand_lo="${_seen,,}"
+                if (( ${#_lcp_lo} > ${#_cand_lo} )); then
+                    _lcp_lo="${_lcp_lo:0:${#_cand_lo}}"
+                fi
+                while [[ -n "$_lcp_lo" ]] \
+                    && [ "${_cand_lo:0:${#_lcp_lo}}" != "$_lcp_lo" ]; do
+                    _lcp_lo="${_lcp_lo%?}"
+                done
+                if [[ -z "$_lcp_lo" ]]; then break; fi
+            done
+            if [[ "$_lcp_lo" == *'$'* || "$_lcp_lo" == *'`'* ]]; then
+                _lcp="${_lcp:0:${#_lcp_lo}}"
+                for _seen in "${_all[@]:1}"; do
+                    if [ "${_seen:0:${#_lcp}}" != "$_lcp" ]; then
+                        _exact=0; break
+                    fi
+                done
+                _lcp_path="$_lcp"
+                if [[ "$_lcp_path" == "~/"* && -n "${HOME-}" ]]; then
+                    _lcp_path="${HOME%/}/${_lcp_path#\~/}"
+                fi
+                if (( !_exact )) || [[ ! -e "$_lcp_path" ]]; then
+                    _drop=1
+                fi
+            fi
+        fi
+    fi
+"#
+}
+
+/// Keeps bash 4+ `-o default` intact for `-f` batches dropped solely because `compgen` returned
+/// unexpanded non-`~/` tilde-prefixed paths (`_drop == 2`, such as `~+/p`, `~-/p`, or `~user/p`),
+/// provided `cur` starts with an unquoted `~` and contains no `$` or `` ` ``, every raw line
+/// shares the typed directory prefix (stripping only `"` and empty `''`), its basename contains no
+/// `/`, `$`, or `` ` ``, and `eq_pfx` is empty. `$`-prefixed paths are never deferred because
+/// completion-function locals and `$1`/`$2` shadow caller variables during `compgen`.
+priv fn bash_compgen_default_guard() -> str {
+    // On POSIX, a filename cannot contain `/`, so checking that every raw line starts with `_cdir`
+    // (which ends in `/`) also rejects newline-split fragments. Neither `$fn_name` nor
+    // `${fn_name}_files` shadows `HOME`, `PWD`, or `OLDPWD`.
+    r#"    if (( _drop == 2 && BASH_VERSINFO[0] >= 4 )) \
+        && [ "$1" = "-f" ] && [[ -z "${eq_pfx-}" ]] \
+        && [[ "$cur" == "~"*/* && "$_cdir" == "~"*/* \
+        && "$_cdir" != "~/"* && "$cur" != *'$'* \
+        && "$cur" != *'`'* ]]; then
+        local +ilu _tail
+        _keep_def=1
+        for cand in "${_raw[@]}"; do
+            if [ "${cand:0:${#_cdir}}" != "$_cdir" ]; then
+                _keep_def=0; break
+            fi
+            _tail="${cand:${#_cdir}}"
+            if [[ "$_tail" == */* || "$_tail" == *'$'* \
+                || "$_tail" == *'`'* ]]; then
+                _keep_def=0; break
+            fi
+        done
+    fi
+"#
+}
+
+/// The shared `${fn_name}_files` helper function, emitted once per script when at least one arm
+/// calls [[cli.bash_compgen_call]]. Takes `-f` or `-d` as `$1` and the current word as `$2`,
+/// enabling readline filename quoting on bash 4+ and rejecting broken `compgen` batches.
+priv fn bash_compgen_helper(fn_name: str) -> str {
+    // One line per name through `while read`, never `mapfile`: macOS ships bash 3.2, which lacks
+    // `mapfile` and `compopt` (it gets `-o filenames` at `complete` registration instead).
+    // Because `compgen` splits on newlines, validate the whole batch before appending: dropping a
+    // single line could promote a later newline fragment to a unique match or lengthen the common
+    // prefix of remaining matches. Bash 5 leaves `$` and backticks unquoted under `-o filenames`
+    // when `stat` fails (missing fragments, dangling symlinks, nonexistent common prefixes) and on
+    // `~/` or `$VAR/` entries, so resolve `~/` batches containing `$`/`` ` `` and matching `$VAR/`
+    // prefixes without `eval`, and defer other unexpanded `~` `-f` prefixes (without `$`/`` ` ``)
+    // with plain basenames (`_drop=2`) to `-o default`. Deduplicate against existing static
+    // `COMPREPLY` words so a positional file arm only enables `-o filenames` on a distinct path.
+    // On bash 4+, `builtin compopt` bypasses shadowing; `+o default` runs on unsafe aborted
+    // batches, empty `-d` batches, and empty `-f` batches with `eq_pfx` or `$`/`` ` `` in `cur`,
+    // and a disabled `compopt`
+    // during live completion appends no raw names (though a spec registered with `-o default`
+    // cannot clear bash's own default fallback without `compopt`). Read all raw lines before
+    // validating so transient process-substitution descriptors (such as `/proc/self/fd/N` on
+    // Linux) are closed before `-e` runs, and clear inherited `-i`/`-l`/`-u` attributes so
+    // `localvar_inherit` cannot evaluate or case-fold filename assignments.
+    let out = "${fn_name}_files() {\n"
+    out.push(r#"    local -a +i _raw=() _files=()
+    local +i cur cand _drop=0 _dup _seen _path _meta=0 _tilde=0
+    local +i _pfx _var _val _i _id
+    if (( BASH_VERSINFO[0] >= 4 )); then
+        local +lu _raw _files cur cand _seen _path _pfx _var _val _id
+    fi
+    cur="$2"
+    _id='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_'
+    while IFS= read -r cand; do
+        _raw+=( "$cand" )
+    done < <(compgen "$1" -- "$cur")
+"#)
+    // Resolve a single leading `$VAR/` (or `"$VAR/`) once before declaring `_cdir`/`_keep_def`,
+    // and read `$1` directly, so no new helper locals shadow user variables during `compgen` or
+    // `${!_var-}`.
+    out.push(r#"    _pfx="${cur#\"}"
+    _val=""
+    if [[ "$_pfx" == '$'*/* ]]; then
+        _pfx="${_pfx%%/*}/"
+        _var="${_pfx#\$}"
+        _var="${_var%/}"
+        if [[ "$_var" == '{'*'}' ]]; then
+            _var="${_var:1:$((${#_var} - 2))}"
+        fi
+        if [[ "$_var" == [$_id]* && "$_var" != *[!${_id}0123456789]* ]]; then
+            _val="${!_var-}"
+        fi
+    else
+        _pfx=""
+    fi
+    local +i _cdir _keep_def=0
+    if (( BASH_VERSINFO[0] >= 4 )); then local +lu _cdir; fi
+    _cdir=${cur//\"/}
+    _cdir=${_cdir//\'\'/}
+    if [[ "$_cdir" == */* ]]; then _cdir="${_cdir%/*}/"; else _cdir=""; fi
+    for cand in ${_raw[@]+"${_raw[@]}"}; do
+        _path="$cand"
+        if [[ "$cand" == "~/"* && "$cur" == "~/"* ]]; then
+            if [[ -z "${HOME-}" ]]; then _drop=1; break; fi
+            if [[ "$_cdir" == *'$'[!/]* ]] \
+                && [ "${cand:0:${#_cdir}}" = "$_cdir" ]; then
+                _drop=1; break
+            fi
+            _path="${HOME%/}/${cand#\~/}"
+            if [[ "$cand" == *'$'* || "$cand" == *'`'* ]]; then
+                _tilde=1
+            fi
+        elif [[ "$cand" == "~"*/* ]]; then
+            _drop=2; break
+        elif [[ -n "$_pfx" && -n "$_val" ]] \
+            && [ "${cand:0:${#_pfx}}" = "$_pfx" ] \
+            && { [ "${cand:0:${#_cdir}}" != "$_cdir" ] \
+                || [[ "${_cdir:${#_pfx}}" != *'$'[!/]* ]]; }; then
+            _path="${_val%/}/${cand#"$_pfx"}"
+            cand="$_path"
+        elif [[ "$_cdir" == *'$'[!/]* ]] \
+            && [ "${cand:0:${#_cdir}}" = "$_cdir" ]; then
+            _drop=1; break
+        fi
+        if [ "$1" = "-d" ]; then
+            if [[ ! -d "$_path" ]]; then _drop=1; break; fi
+        elif [[ -e "$_path" ]]; then
+            :
+        elif [[ -L "$_path" ]]; then
+            if [[ "$cand" == *'$'* || "$cand" == *'`'* ]]; then
+                _drop=1; break
+            fi
+        else
+            _drop=1; break
+        fi
+        if [[ "$cand" == *'$'* || "$cand" == *'`'* ]]; then
+            _meta=1
+        fi
+        _dup=0
+        if [[ -n "${COMPREPLY[@]+x}" ]]; then
+            for _seen in "${COMPREPLY[@]}"; do
+                if [ "$_seen" = "$cand" ]; then _dup=1; break; fi
+            done
+        fi
+        if (( !_dup )); then _files+=( "$cand" ); fi
+    done
+    if (( !_drop && _tilde )); then
+        for (( _i = 0; _i < ${#_files[@]}; _i++ )); do
+            if [[ "${_files[_i]}" == "~/"* ]]; then
+                _files[_i]="${HOME%/}/${_files[_i]#\~/}"
+                if [[ ! -e "${_files[_i]}" && ( "${_files[_i]}" == *'$'* || "${_files[_i]}" == *'`'* ) ]]; then
+                    _drop=1; break
+                fi
+            fi
+        done
+    fi
+"#)
+    // When `=` is absent from `COMP_WORDBREAKS`, the caller prepends `eq_pfx` (such as
+    // `--config=`) to each `COMPREPLY` entry. Under `-o filenames`, bash `stat`s the prefixed
+    // string: bash 4+ leaves `$` and `` ` `` unquoted on `stat` failure, and an unrelated directory
+    // named `${eq_pfx}${cand}` would make readline append `/` to a file, so fail closed on both.
+    out.push(r#"    if (( !_drop )) && [[ -n "${eq_pfx-}" ]]; then
+        if (( BASH_VERSINFO[0] >= 4 )) \
+            && { (( _meta )) || [[ "$eq_pfx" == *'$'* \
+                || "$eq_pfx" == *'`'* ]]; }; then
+            _drop=1
+        else
+            for _seen in ${_files[@]+"${_files[@]}"}; do
+                if [[ -d "${eq_pfx}${_seen}" ]]; then _drop=1; break; fi
+            done
+        fi
+    fi
+"#)
+    out.push(bash_compgen_dq_guard())
+    out.push(bash_compgen_lcp_guard())
+    out.push(bash_compgen_default_guard())
+    out.push(r#"    if (( !_drop && ${#_files[@]} > 0 )); then
+        if (( BASH_VERSINFO[0] < 4 )) \
+            || builtin compopt +o default -o filenames 2>/dev/null \
+            || [[ -z "${COMP_TYPE-}" ]]; then
+            COMPREPLY+=( "${_files[@]}" )
+        fi
+    elif (( BASH_VERSINFO[0] >= 4 )) \
+        && { [ "$1" = "-d" ] || (( _drop && !_keep_def )) \
+            || [[ -n "${eq_pfx-}" || "$cur" == *'$'* \
+            || "$cur" == *'`'* ]]; }; then
+        builtin compopt +o default 2>/dev/null || :
+    fi
+}
+"#)
+    out
+}
+
+/// Emits a call to `${fn_name}_files` for `mode` (`-f` or `-d`) at `indent` and records that the
+/// script uses the shared helper.
+priv fn bash_compgen_call(
+    fn_name: str,
+    mode: str,
+    indent: str,
+    mut files: BashFileHelper,
+) -> str {
+    files = .Used
+    "${indent}${fn_name}_files ${mode} \"$$cur\"\n"
+}
+
+/// The bash `case "$opt"` arm for one option using its unshadowed `pats`:
+/// `'--depth'|'-d')` then its `COMPREPLY` lines, `opt_done=1 ;;`. Each spelling is single-quoted
+/// because a `case` pattern is expanded (a `$(...)` in a long name would run).
+priv fn bash_value_arm(
+    h: ArgHint,
+    pats: Vec<str>,
+    fn_name: str,
+    mut files: BashFileHelper,
+) -> str {
+    let out: str = "        "
+    for i in 0..pats.len() {
+        if i > 0 { out.push("|") }
+        out.push(cmpl_squote(pats[i]))
+    }
+    out.push(")\n")
+    if h.kind is CompleteKind.Words {
+        out.push(bash_fill(h.words))
+    } else if h.kind is CompleteKind.Dirs {
+        out.push(bash_compgen_call(fn_name, "-d", "            ", mut files))
+    } else if h.kind is CompleteKind.None {
+        out.push("            COMPREPLY=()\n")
+        out.push("            if (( BASH_VERSINFO[0] >= 4 )); then ")
+        out.push("builtin compopt +o default 2>/dev/null || :; fi\n")
+    } else {
+        out.push(bash_compgen_call(fn_name, "-f", "            ", mut files))
+    }
+    out.push("            opt_done=1\n")
+    out.push("            ;;\n")
+    out
+}
+
+/// Joins single-quoted `pats` with `|`, appending raw pattern `suffix` after each quote.
+priv fn bash_case_pats(pats: Vec<str>, suffix: str) -> str {
+    let out = ""
+    for i in 0..pats.len() {
+        if i > 0 { out.push("|") }
+        out.push(cmpl_squote(pats[i]))
+        out.push(suffix)
+    }
+    out
+}
+
+/// Maps each word-consuming standalone spelling in `active_list` to its owning argument index.
+priv fn bash_standalone_map(s: cli.Spec, active_list: Vec<ActiveOption>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for entry in active_list {
+        if cmpl_option_arity(s.args[entry.arg]) > 0 {
+            for sp in entry.spellings {
+                let _ = out.insert(sp.clone(), entry.arg)
+            }
+        }
+    }
+    out
+}
+
+/// Maps each inline `--name` spelling in `active_list` (with positive arity) to its owner.
+priv fn bash_inline_map(s: cli.Spec, active_list: Vec<ActiveOption>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for entry in active_list {
+        if cli.internal.arg_arity(s.args[entry.arg]) > 0 {
+            for sp in entry.inline {
+                let _ = out.insert(sp.clone(), entry.arg)
+            }
+        }
+    }
+    out
+}
+
+/// Appends the inline `=value` skip arm (`'--opt'=*)`) for `longs` with declared `arity`.
+/// `key_suffix` is `"="` when a different option owns the same standalone spelling.
+priv fn bash_push_eq_skip(mut body: str, longs: Vec<str>, arity: u64, key_suffix: str) {
+    let ep = bash_case_pats(longs, "=*")
+    body.push("                ${ep}) ")
+    if arity > 1 {
+        body.push("skip=${arity - 1}; opt=\"$${w%%=*}${key_suffix}\"; ")
+    }
+    body.push("continue ;;\n")
+}
+
+/// Emit the bash option-skip case arms for command `cmd` inside the word-walk loop, so a value
+/// consumed by a value-taking option (like `--label read` or `--label=read`) is never mistaken for
+/// a subcommand or positional.
+priv fn bash_skip_arm(s: cli.Spec, cmd: u64, prog: str) -> str {
+    let active_list = cmpl_cmd_options(s, cmd)
+    let standalone = bash_standalone_map(s, active_list)
+    let inline_owners = bash_inline_map(s, active_list)
+    let body = ""
+    let pad = "                "
+    for entry in active_list {
+        let a = s.args[entry.arg]
+        let arity = cmpl_option_arity(a)
+        let full_arity = cli.internal.arg_arity(a)
+        if arity > 0 {
+            let same_eq: Vec<str> = []
+            let no_eq: Vec<str> = []
+            for sp in entry.spellings {
+                match inline_owners.get_cloned(sp) {
+                    .Some(owner) => if owner == entry.arg {
+                        same_eq.push(sp.clone())
+                    } else {
+                        let other_n = cli.internal.arg_arity(s.args[owner])
+                        let pat = cmpl_squote(sp)
+                        body.push("${pad}${pat}) skip=${arity}; opt=\"$$w\"; eq_ok=2; ")
+                        body.push("opt_eq=\"$${w}=\"; opt_eq_n=${other_n}; continue ;;\n")
+                    },
+                    .None => no_eq.push(sp.clone()),
+                }
+            }
+            if !same_eq.is_empty() {
+                let lp = bash_case_pats(same_eq, "")
+                body.push("${pad}${lp}) skip=${arity}; opt=\"$$w\"; eq_ok=1; continue ;;\n")
+            }
+            if !no_eq.is_empty() {
+                let op = bash_case_pats(no_eq, "")
+                body.push("${pad}${op}) skip=${arity}; opt=\"$$w\"; eq_ok=2; continue ;;\n")
+            }
+        }
+        if full_arity > 0 && !entry.inline.is_empty() {
+            let eq_same: Vec<str> = []
+            let eq_split: Vec<str> = []
+            let eq_only: Vec<str> = []
+            for sp in entry.inline {
+                match standalone.get_cloned(sp) {
+                    .Some(owner) => if owner == entry.arg {
+                        eq_same.push(sp.clone())
+                    } else {
+                        eq_split.push(sp.clone())
+                    },
+                    .None => {
+                        eq_same.push(sp.clone())
+                        eq_only.push(sp.clone())
+                    },
+                }
+            }
+            if !eq_only.is_empty() {
+                let lp = bash_case_pats(eq_only, "")
+                body.push("${pad}${lp}) opt_eq=\"$$w\"; opt_eq_n=${full_arity}; continue ;;\n")
+            }
+            if !eq_same.is_empty() {
+                bash_push_eq_skip(mut body, eq_same, full_arity, "")
+            }
+            if !eq_split.is_empty() {
+                bash_push_eq_skip(mut body, eq_split, full_arity, "=")
+            }
+        }
+    }
+    if body.len() == 0 { return "" }
+    let pat = if cmd == 0 {
+        "\"\""
+    } else {
+        cmpl_squote(cmpl_relative(prog, cmd_path(s, cmd)))
+    }
+    let out = "            $pat)\n"
+    out.push("                case \"$$w\" in\n")
+    out.push(body)
+    out.push("                esac\n")
+    out.push("                ;;\n")
+    out
+}
+
+/// Appends single-quoted candidate words matching `$cur` to `COMPREPLY` without clearing it.
+priv fn bash_append_words(words: Vec<str>, indent: str) -> str {
+    let out: str = indent.clone()
+    out.push("for cand in")
+    for w in words {
+        out.push(" ${cmpl_squote(w)}")
+    }
+    out.push("; do\n")
+    out.push(indent)
+    out.push("    [[ \"$$cand\" == \"$$cur\"* ]] && COMPREPLY+=( \"$$cand\" )\n")
+    out.push(indent)
+    out.push("done\n")
+    out
+}
+
+/// Whether `hint` produces explicit bash completion candidates (rather than `Auto` or `None`).
+priv fn bash_hint_emits(hint: ArgHint) -> bool {
+    (hint.kind is CompleteKind.Words)
+        || (hint.kind is CompleteKind.Dirs)
+        || (hint.kind is CompleteKind.Files)
+}
+
+/// Whether any visible positional in `s` carries an explicit value hint (`Words`, `Dirs`, or
+/// `Files`).
+priv fn bash_has_pos_hints(s: cli.Spec) -> bool {
+    for a in s.args {
+        if !arg_hidden(s, a) && (a.form is .Positional) && bash_hint_emits(cmpl_hint(a)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Positional hint dispatch for `cmd` (empty when no positional carries `Words`, `Dirs`, or
+/// `Files`). Earlier `Auto`/`None` slots still emit empty arms so a trailing `Kind.Many` `*` arm
+/// does not claim them.
+priv fn bash_pos_case(
+    s: cli.Spec,
+    cmd: u64,
+    fn_name: str,
+    mut files: BashFileHelper,
+) -> str {
+    let pos_args: Vec<u64> = cmpl_cmd_positionals(s, cmd)
+    let any_hint: bool = for idx in pos_args {
+        if !arg_hidden(s, s.args[idx]) && bash_hint_emits(cmpl_hint(s.args[idx])) {
+            break true
+        }
+    } else { false }
+    if !any_hint { return "" }
+    let body: str = ""
+    for pi in 0..pos_args.len() {
+        let a = s.args[pos_args[pi]]
+        let is_many: bool = a.kind is cli.Kind.Many
+        let label: str = if is_many { "*" } else { "${pi}" }
+        let h: ArgHint = if arg_hidden(s, a) { ArgHint {} } else { cmpl_hint(a) }
+        if h.kind is CompleteKind.Words {
+            body.push("                $label)\n")
+            body.push(bash_append_words(h.words, "                    "))
+            body.push("                    ;;\n")
+        } else if h.kind is CompleteKind.Dirs {
+            body.push("                $label)\n")
+            body.push(bash_compgen_call(fn_name, "-d", "                    ", mut files))
+            body.push("                    ;;\n")
+        } else if h.kind is CompleteKind.Files {
+            body.push("                $label)\n")
+            body.push(bash_compgen_call(fn_name, "-f", "                    ", mut files))
+            body.push("                    ;;\n")
+        } else {
+            body.push("                $label) ;;\n")
+        }
+        if is_many { break }
+    }
+    let out: str = "        if (( seen_dd )) || [[ \"$$cur\" != -* ]]; then\n"
+    out.push("            case \"$$pos\" in\n")
+    out.push(body)
+    out.push("            esac\n")
+    out.push("        fi\n")
+    out
+}
+
+/// Emit the bash `case "$path"` arm body for command `cmd`: scoped option-value hints (when the
+/// preceding word opened a value-taking option on `cmd`, an ancestor, or `cmd`'s default action),
+/// `cmd`'s own flags/aliases/subcommands, and any positional value hints.
+priv fn bash_cmd_arm(
+    s: cli.Spec,
+    cmd: u64,
+    has_pos_hints: bool,
+    fn_name: str,
+    mut files: BashFileHelper,
+) -> str {
+    let out: str = ""
+    let active_list = cmpl_cmd_options(s, cmd)
+    let standalone = bash_standalone_map(s, active_list)
+    let arms = ""
+    let eq_longs: Vec<str> = []
+    let eq_split: Vec<str> = []
+    for entry in active_list {
+        let a = s.args[entry.arg]
+        let arity = cmpl_option_arity(a)
+        let full_arity = cli.internal.arg_arity(a)
+        let pats: Vec<str> = []
+        if arity > 0 {
+            for sp in entry.spellings {
+                cmpl_push(mut pats, sp)
+            }
+        }
+        if full_arity > 0 {
+            for sp in entry.inline {
+                match standalone.get_cloned(sp) {
+                    .Some(owner) => if owner == entry.arg {
+                        eq_longs.push(sp.clone())
+                    } else {
+                        eq_split.push(sp.clone())
+                        cmpl_push(mut pats, "${sp}=")
+                    },
+                    .None => {
+                        eq_longs.push(sp.clone())
+                        cmpl_push(mut pats, sp)
+                    },
+                }
+            }
+        }
+        if !pats.is_empty() {
+            let hint = if arg_hidden(s, a) { ArgHint { kind: .None } } else { cmpl_hint(a) }
+            arms.push(bash_value_arm(hint, pats, fn_name, mut files))
+        }
+    }
+    if arms.len() > 0 {
+        if !eq_longs.is_empty() || !eq_split.is_empty() {
+            let guard = if has_pos_hints { "!seen_dd && skip == 0" } else { "skip == 0" }
+            out.push("        if (( ${guard} )) && [[ \"$$cur\" == --*=* ]]; then\n")
+            out.push("            case \"$${cur%%=*}\" in\n")
+            if !eq_longs.is_empty() {
+                let lp = bash_case_pats(eq_longs, "")
+                out.push("                ${lp}) opt=\"$${cur%%=*}\"; ")
+                out.push("cur=\"$${cur#*=}\"; skip=1\n")
+                out.push("                    [[ \"$${COMP_WORDBREAKS-=}\" != *=* ]] ")
+                out.push("&& eq_pfx=\"$$opt=\" ;;\n")
+            }
+            if !eq_split.is_empty() {
+                let lp = bash_case_pats(eq_split, "")
+                out.push("                ${lp}) opt=\"$${cur%%=*}=\"; ")
+                out.push("cur=\"$${cur#*=}\"; skip=1\n")
+                out.push("                    [[ \"$${COMP_WORDBREAKS-=}\" != *=* ]] ")
+                out.push("&& eq_pfx=\"$$opt\" ;;\n")
+            }
+            out.push("            esac\n")
+            out.push("        fi\n")
+        }
+        if has_pos_hints {
+            out.push("        if (( !seen_dd && skip > 0 )); then\n")
+        } else {
+            out.push("        if (( skip > 0 )); then\n")
+        }
+        out.push("        opt_done=0\n")
+        out.push("        case \"$$opt\" in\n")
+        out.push(arms)
+        out.push("        esac\n")
+        out.push("        if (( opt_done )); then\n")
+        out.push("            if [[ -n \"$$eq_pfx\" && -n \"$${COMPREPLY[@]+x}\" ]]; then\n")
+        out.push("                for (( i = 0; i < $${#COMPREPLY[@]}; i++ )); do\n")
+        out.push("                    COMPREPLY[i]=\"$$eq_pfx$${COMPREPLY[i]}\"\n")
+        out.push("                done\n")
+        out.push("            fi\n")
+        out.push("            return 0\n")
+        out.push("        fi\n")
+        out.push("        fi\n")
+    }
+    let words: Vec<str> = complete_words(s, at_cmd(cmd))
+    if has_pos_hints {
+        out.push("        if (( !seen_dd )); then\n")
+        out.push(bash_fill(words))
+        out.push("        fi\n")
+        out.push(bash_pos_case(s, cmd, fn_name, mut files))
+    } else {
+        out.push(bash_fill(words))
+    }
+    out.push("            ;;\n")
+    out
+}
+
+/// Whether the bash script may register `-o default`: only when no declaration anywhere in the
+/// spec, positional or option, asks for `complete: none`. That hint means the shell offers
+/// nothing, and bash's fallback hands back file names anyway, so a spec with one registers the
+/// function without it. Otherwise bash's `-o default` still completes file names whenever the
+/// option's arm returns an empty `COMPREPLY` for `--out <TAB>` or `--out=<TAB>`.
+priv fn bash_default_ok(s: cli.Spec) -> bool {
+    for a in s.args {
+        if a.complete == "none" { return false }
+    }
+    true
+}
+
+/// The self-contained bash script for `s`.
+priv fn bash_script(s: cli.Spec) -> str {
+    let prog = s.cmds[0].name
+    let fn_name: str = cmpl_ident(prog)
+    let has_pos_hints: bool = bash_has_pos_hints(s)
+    let out: str = "# bash completion for ${cmpl_comment(prog)} -- generated by std.cli; edit the spec, not this file.\n"
+    out.push("$fn_name() {\n")
+    out.push(r#"    local cur prev path w cand skip opt eq_ok opt_eq opt_eq_n in_eq
+    local eq_pfx opt_done i use_line pt rem joined
+"#)
+    if has_pos_hints {
+        out.push("    local seen_dd pos prev_path\n")
+    } else {
+        out.push("    local seen_dd\n")
+    }
+    out.push(r#"    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    path=""
+    skip=0
+    opt=""
+    eq_ok=0
+    opt_eq=""
+    opt_eq_n=0
+    in_eq=0
+    eq_pfx=""
+    opt_done=0
+    use_line=0
+    rem=""
+    if [[ -n "${COMP_LINE:-}" ]]; then
+        pt="${COMP_POINT:-${#COMP_LINE}}"
+        rem="${COMP_LINE:0:pt}"
+        rem="${rem#"${rem%%[![:space:]]*}"}"
+        if [[ "$rem" == "${COMP_WORDS[0]}"* ]]; then
+            rem="${rem:${#COMP_WORDS[0]}}"
+            use_line=1
+        fi
+    fi
+    seen_dd=0
+"#)
+    if has_pos_hints {
+        out.push("    pos=0\n")
+    }
+    let skip_arms = ""
+    for i in 0..s.cmds.len() {
+        if !s.cmds[i].is_default {
+            skip_arms.push(bash_skip_arm(s, i, prog))
+        }
+    }
+    out.push(r#"    for w in "${COMP_WORDS[@]:1:$((COMP_CWORD - 1))}"; do
+        joined=0
+        if (( use_line )); then
+            case "$rem" in
+                [[:space:]]*) rem="${rem#"${rem%%[![:space:]]*}"}" ;;
+                *) [[ -n "$rem" ]] && joined=1 ;;
+            esac
+            if [[ "$rem" == "$w"* ]]; then
+                rem="${rem:${#w}}"
+            else
+                use_line=0
+                joined=0
+            fi
+        fi
+        if (( in_eq )); then
+            if (( use_line )); then
+                if (( joined )); then in_eq=2; continue; fi
+                in_eq=0
+                skip=$((skip - 1))
+                (( skip == 0 )) && opt=""
+            else
+                in_eq=0
+                skip=$((skip - 1))
+                (( skip == 0 )) && opt=""
+                continue
+            fi
+        elif (( use_line && joined )); then
+            if [[ "$w" == =* ]] && (( eq_ok == 1 )); then
+                eq_ok=0; in_eq=1
+                if [[ "$w" != "=" ]]; then in_eq=2; fi
+            elif [[ "$w" == =* ]] && [[ -n "$opt_eq" ]]; then
+                skip=$opt_eq_n; opt="$opt_eq"; eq_ok=0; opt_eq=""; opt_eq_n=0; in_eq=1
+                if [[ "$w" != "=" ]]; then in_eq=2; fi
+            else
+                if (( eq_ok )); then skip=0; opt=""; eq_ok=0; fi
+                opt_eq=""; opt_eq_n=0
+            fi
+            continue
+        elif (( !use_line )) && [[ "$w" == "=" ]]; then
+            if (( eq_ok == 1 )); then
+                eq_ok=0; in_eq=1; continue
+            elif [[ -n "$opt_eq" ]]; then
+                skip=$opt_eq_n; opt="$opt_eq"; eq_ok=0
+                opt_eq=""; opt_eq_n=0; in_eq=1; continue
+            fi
+        fi
+        eq_ok=0
+        opt_eq=""
+        opt_eq_n=0
+"#)
+    if has_pos_hints {
+        out.push(r#"        if (( seen_dd )); then
+            pos=$((pos + 1))
+            continue
+        fi
+"#)
+    }
+    out.push(r#"        if (( skip > 0 )); then
+            skip=$((skip - 1))
+            (( skip == 0 )) && opt=""
+            continue
+        fi
+        if [[ "$w" == "--" ]]; then
+            seen_dd=1
+"#)
+    if has_pos_hints {
+        out.push("            continue\n")
+    } else {
+        out.push("            break\n")
+    }
+    out.push("        fi\n")
+    if skip_arms.len > 0 {
+        out.push("        case \"$$path\" in\n")
+        out.push(skip_arms)
+        out.push("        esac\n")
+    }
+    if has_pos_hints {
+        out.push("        prev_path=\"$$path\"\n")
+    }
+    out.push("        case \"$${path:+$$path }$$w\" in\n")
+    let paths: Vec<str> = cmpl_paths(s)
+    if paths.len() > 0 {
+        out.push("            ")
+        for i in 0..paths.len() {
+            if i > 0 { out.push("|") }
+            let rel: str = cmpl_relative(prog, paths[i])
+            out.push(cmpl_squote(rel))
+        }
+        out.push(") path=\"$${path:+$$path }$$w\" ;;\n")
+    }
+    let alias_paths: Vec<(str, str)> = cmpl_alias_paths(s, prog)
+    for pair in alias_paths {
+        let (ap, canon) = pair
+        out.push("            ${cmpl_squote(ap)}) path=${cmpl_squote(canon)} ;;\n")
+    }
+    out.push("        esac\n")
+    if has_pos_hints {
+        out.push(r#"        if [[ "$path" != "$prev_path" ]]; then
+            pos=0
+        elif [[ "$w" != -* ]]; then
+            pos=$((pos + 1))
+        fi
+"#)
+    }
+    out.push(r#"    done
+    joined=0
+    if (( use_line )); then
+        case "$rem" in
+            [[:space:]]*) ;;
+            *) [[ -n "$rem" ]] && joined=1 ;;
+        esac
+    fi
+    if (( seen_dd )); then
+        if (( use_line && joined )); then
+            COMPREPLY=()
+            return 0
+        fi
+    elif (( in_eq && use_line )) && [[ "$rem" == [[:space:]]* ]]; then
+        in_eq=0
+        skip=$((skip - 1))
+        (( skip == 0 )) && opt=""
+    elif (( !in_eq )) && [[ "$cur" == "=" ]] && (( !use_line || joined )) && { (( eq_ok == 1 )) || [[ -n "$opt_eq" ]]; }; then
+        if (( eq_ok == 1 )); then
+            eq_ok=0; in_eq=1; cur=""
+        else
+            skip=$opt_eq_n; opt="$opt_eq"; eq_ok=0
+            opt_eq=""; opt_eq_n=0; in_eq=1; cur=""
+        fi
+    elif (( use_line && joined && in_eq != 1 )); then
+        COMPREPLY=()
+        return 0
+    fi
+"#)
+    if has_pos_hints {
+        out.push(r#"    if (( seen_dd )); then
+        COMPREPLY=()
+    fi
+"#)
+    } else {
+        out.push(r#"    if (( seen_dd )); then
+        COMPREPLY=()
+        return 0
+    fi
+"#)
+    }
+    let files = BashFileHelper.Unused
+    out.push("    case \"$$path\" in\n        \"\")\n")
+    out.push(bash_cmd_arm(s, 0, has_pos_hints, fn_name, mut files))
+    for i in 1..s.cmds.len() {
+        if !s.cmds[i].is_default {
+            let arm: str = cmpl_relative(prog, cmd_path(s, i))
+            out.push("        ${cmpl_squote(arm)})\n")
+            out.push(bash_cmd_arm(s, i, has_pos_hints, fn_name, mut files))
+        }
+    }
+    out.push("    esac\n}\n")
+    let default_opt = if bash_default_ok(s) { "-o default " } else { "" }
+    let target = cmpl_squote(prog)
+    if files is .Used {
+        out.push(bash_compgen_helper(fn_name))
+        out.push("if (( BASH_VERSINFO[0] >= 4 )); then\n")
+        out.push("    complete ${default_opt}-F $fn_name $target\n")
+        out.push("else\n")
+        out.push("    complete ${default_opt}-o filenames -F $fn_name $target\n")
+        out.push("fi\n")
+    } else {
+        out.push("complete ${default_opt}-F $fn_name $target\n")
+    }
+    out
+}

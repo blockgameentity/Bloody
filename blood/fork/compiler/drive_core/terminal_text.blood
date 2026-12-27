@@ -1,0 +1,214 @@
+/// Terminal control sanitization, 4-column tab expansion, and display-column measurement.
+/// Shared by `compiler/diag/` renderers and `compiler/emit/` receipt reporting.
+namespace blood.drive_core
+
+priv const TERMINAL_TAB_STOP: u64 = 4u64
+
+priv fn push_c0_escape(mut out: std.bytes.Bytes, b: u8) {
+    if b == '\n' { out.push_str("\\n") }
+    else if b == '\r' { out.push_str("\\r") }
+    else if b == '\t' { out.push_str("\\t") }
+    else if b == 0u8 { out.push_str("\\0") }
+    else {
+        out.push_str("\\x")
+        out.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower)
+    }
+}
+
+priv fn c0_escape_cells(b: u8) -> u64 {
+    if b == '\n' || b == '\r' || b == '\t' || b == 0u8 { 2u64 } else { 4u64 }
+}
+
+/// True for terminal-hazard scalars matching `pkg/terminal/sanitize.blood:is_term_hazard`:
+/// C0, DEL, C1 (including NEL and CSI), line and paragraph separators, and the BiDi controls.
+@inline
+@overflow(wrap)
+pub fn is_term_hazard(c: u32) -> bool {
+    if (c - 0x20u32) < 0x5Fu32 { return false }
+    if c > 0x2069u32 { return false }
+    c <= 0x9Fu32 || c == 0x061Cu32 || (c - 0x200Eu32) <= 1u32 || (c - 0x2028u32) <= 6u32 || (c - 0x2066u32) <= 3u32
+}
+
+priv fn non_ascii_hazard_at(s: str, i: u64, lim: u64) -> (u32, u64) {
+    let b = s.byte(i)
+    if b != 0xC2u8 && b != 0xD8u8 && b != 0xE2u8 { return (0u32, 0u64) }
+    let bytes: [u8] = s
+    let decoded: Option<std.text.Decoded> = try {
+        Option<std.text.Decoded>.Some(std.bytes.decode_utf8_at(bytes[0u64..lim], i)?)
+    } catch {
+        std.Malformed { .. } => Option<std.text.Decoded>.None
+    }
+    match decoded {
+        Option.Some(d) => {
+            let cp: u32 = d.c
+            if is_term_hazard(cp) { (cp, d.len) } else { (0u32, 0u64) }
+        }
+        Option.None => (0u32, 0u64)
+    }
+}
+
+/// Whether terminal control and hazard scalars are escaped or left raw.
+@derive(Copy)
+priv enum ControlPolicy { Escape, Raw }
+
+@derive(Copy)
+priv enum TerminalAtomKind { Tab, C0, Hazard, Cluster }
+
+@derive(Copy)
+priv struct TerminalAtom {
+    priv kind: TerminalAtomKind
+    priv end: u64
+    priv width: u64
+}
+
+/// Advance one sanitization/display atom at `i` within `s[..lim]`, using UAX #29
+/// `std.text.cluster_bounded` for ASCII-base grapheme clusters (such as `1\u{fe0f}\u{20e3}` and
+/// `e\u{0301}`) as well as non-ASCII text so tab expansion and caret measurement stay identical.
+priv fn next_terminal_atom(s: str, i: u64, lim: u64, expand_tabs: bool, controls: ControlPolicy, col: u64) -> TerminalAtom {
+    let b = s.byte(i)
+    if b == '\t' && expand_tabs {
+        return TerminalAtom {
+            kind: TerminalAtomKind.Tab,
+            end: i + 1u64,
+            width: TERMINAL_TAB_STOP - (col % TERMINAL_TAB_STOP),
+        }
+    }
+    if controls is ControlPolicy.Escape {
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return TerminalAtom { kind: TerminalAtomKind.C0, end: i + 1u64, width: c0_escape_cells(b) }
+        }
+        let (_, hlen) = non_ascii_hazard_at(s, i, lim)
+        if hlen > 0u64 {
+            return TerminalAtom { kind: TerminalAtomKind.Hazard, end: i + hlen, width: 8u64 }
+        }
+    }
+    if b >= 0x20u8 && b < 0x7Fu8 && (i + 1u64 >= lim || s.byte(i + 1u64) < 0x80u8) {
+        return TerminalAtom { kind: TerminalAtomKind.Cluster, end: i + 1u64, width: 1u64 }
+    }
+    let cl = std.text.cluster_bounded(s, i, lim)
+    let end = if cl.end > i { cl.end } else { i + 1u64 }
+    if controls is ControlPolicy.Escape {
+        let j = i + 1u64
+        while j < end {
+            let jb = s.byte(j)
+            if jb < 0x20u8 || jb == 0x7Fu8 || non_ascii_hazard_at(s, j, end).1 > 0u64 {
+                let cut = std.text.cluster_bounded(s, i, j)
+                let cend = if cut.end > i { cut.end } else { i + 1u64 }
+                return TerminalAtom { kind: TerminalAtomKind.Cluster, end: cend, width: cut.width }
+            }
+            j += 1u64
+        }
+    }
+    TerminalAtom { kind: TerminalAtomKind.Cluster, end, width: cl.width }
+}
+
+priv fn sanitize_terminal_text_with(
+    s: str,
+    expand_tabs: bool,
+    start_col: u64,
+    controls: ControlPolicy,
+) -> str {
+    let n = s.len()
+    let clean = if controls is ControlPolicy.Raw {
+        !expand_tabs || std.text.find_byte_in(s, 0u64, n, '\t') >= n
+    } else {
+        for i in 0u64..n {
+            let b = s.byte(i)
+            if b < 0x20u8 || b == 0x7Fu8 || non_ascii_hazard_at(s, i, n).1 > 0u64 { break false }
+        } else { true }
+    }
+    if clean { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let col = start_col
+    let i: u64 = 0u64
+    while i < n {
+        let atom = next_terminal_atom(s, i, n, expand_tabs, controls, col)
+        match atom.kind {
+            TerminalAtomKind.Tab => {
+                for _ in 0u64..atom.width { out.push_byte(' ') }
+            }
+            TerminalAtomKind.C0 => push_c0_escape(mut out, s.byte(i))
+            TerminalAtomKind.Hazard => {
+                let (cp, _) = non_ascii_hazard_at(s, i, n)
+                out.push_str("\\u{")
+                out.push_hex(cp.to_u64(), 4u64, std.enc.Case.Lower)
+                out.push_byte('}')
+            }
+            TerminalAtomKind.Cluster => out.push_str_range(s, i, atom.end - i)
+        }
+        col += atom.width
+        i = atom.end
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+}
+
+/// Replace ASCII C0 controls (`0x00..=0x1F`), DEL (`0x7F`), UTF-8 C1 controls
+/// (`U+0080..=U+009F`, including 8-bit CSI `U+009B`), Unicode line/paragraph separators
+/// (`U+2028..=U+2029`), and BiDi controls (`U+061C`, `U+200E..=U+200F`, `U+202A..=U+202E`,
+/// `U+2066..=U+2069`) via `is_term_hazard` with visible ASCII escapes (`\n`, `\r`, `\t`, `\0`,
+/// `\xHH`, and `\u{nnnn}`).
+/// When `expand_tabs` is true, `\t` expands to spaces against `start_col` and 4-column tab stops.
+pub fn sanitize_terminal_text(s: str, expand_tabs: bool, start_col: u64) -> str {
+    sanitize_terminal_text_with(s, expand_tabs, start_col, .Escape)
+}
+
+/// Expand `\t` to spaces against 4-column tab stops from column 0.
+/// Does NOT escape control, separator, or BiDi hazards; TTY callers must use
+/// `sanitize_terminal_text`.
+pub fn expand_terminal_tabs(s: str) -> str {
+    sanitize_terminal_text_with(s, true, 0u64, .Raw)
+}
+
+/// Which edge of a straddled grapheme cluster `display_col_in_line_edge` returns.
+@derive(Copy)
+priv enum ClusterEdge { Floor, Ceil }
+
+priv fn display_col_in_line_edge(
+    src: str,
+    line_lo: u64,
+    line_hi: u64,
+    target_byte: u64,
+    edge: ClusterEdge,
+    controls: ControlPolicy,
+) -> u64 {
+    if target_byte <= line_lo { return 0u64 }
+    let safe_hi = if line_hi > src.len() { src.len() } else { line_hi }
+    let safe_lim = if target_byte < safe_hi { target_byte } else { safe_hi }
+    let col = 0u64
+    let i = line_lo
+    while i < safe_lim {
+        let atom = next_terminal_atom(src, i, safe_hi, true, controls, col)
+        if atom.end > safe_lim {
+            if edge is ClusterEdge.Ceil { col += atom.width }
+            break
+        }
+        col += atom.width
+        i = atom.end
+    }
+    col
+}
+
+/// Display column (0-based terminal cells) at `target_byte` inside `src[line_lo..line_hi]`,
+/// matching `sanitize_terminal_text(..., true, 0)` cell-for-cell (wide chars, combining marks,
+/// tab stops, and escaped C0/DEL/C1, line/paragraph separator, and BiDi hazards).
+pub fn display_col_in_line(src: str, line_lo: u64, line_hi: u64, target_byte: u64) -> u64 {
+    display_col_in_line_edge(src, line_lo, line_hi, target_byte, .Floor, .Escape)
+}
+
+/// Return 0-based display-column bounds `(lo_col, hi_col)` for `[span_lo, span_hi)` within
+/// `src[line_lo..line_hi]`, matching `expand_terminal_tabs` cell-for-cell without escaping
+/// controls. Floors `span_lo`, returns `(lo_col, lo_col)` in one pass when `span_hi == span_lo`,
+/// and ceils `span_hi` if and only if `span_hi > span_lo` (otherwise floors).
+pub fn raw_span_cols_in_line(
+    src: str,
+    line_lo: u64,
+    line_hi: u64,
+    span_lo: u64,
+    span_hi: u64,
+) -> (u64, u64) {
+    let lo_col = display_col_in_line_edge(src, line_lo, line_hi, span_lo, .Floor, .Raw)
+    if span_hi == span_lo { return (lo_col, lo_col) }
+    let hi_edge: ClusterEdge = if span_hi > span_lo { .Ceil } else { .Floor }
+    let hi_col = display_col_in_line_edge(src, line_lo, line_hi, span_hi, hi_edge, .Raw)
+    (lo_col, hi_col)
+}

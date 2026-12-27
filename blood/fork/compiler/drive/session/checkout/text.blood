@@ -1,0 +1,949 @@
+namespace blood.drive;
+
+/// The checker's proof does not carry text. Keep presentations out of the small
+/// repeat-check record: one page per logical source file, keyed by format version,
+/// checkout policy, catalog digest, logical path, and source digest. Only a consumer
+/// of source sites reads a page, and a body-only edit rewrites only the pages of the
+/// files it bound.
+@derive(Copy)
+enum CheckoutTextUse { Check, Source, LazySource, Image }
+@derive(Copy)
+enum CheckoutTextOrigin { Local, Mounted, Incomplete }
+@derive(Copy)
+enum CheckoutTextPrune { Prune, Keep }
+
+@derive(bind.Pack)
+struct CheckoutTextRow {
+    name: blood_core.DefName
+    path: str
+    lineage: blood.ingest.Lineage
+    anchor: Option<blood.ingest.ItemAnchor>
+    text: u32
+    map: u32
+}
+
+@derive(bind.Pack)
+struct CheckoutText {
+    policy: blood_core.ContentDigest
+    catalog: blood_core.ContentDigest
+    path: str
+    source: blood_core.ContentDigest
+    version: u32
+    mounted: bool
+    payloads: Vec<Vec<u8>> = []
+    rows: Vec<CheckoutTextRow> = []
+}
+
+const CHECKOUT_TEXT_DOMAIN: str = "b2.drive.checkout-text.v6"
+priv const CHECKOUT_TEXT_CV: [u32; 8] = std.hash.derive_key_cv_short(CHECKOUT_TEXT_DOMAIN)
+const CHECKOUT_TEXT_PATH_DOMAIN: str = "b2.drive.checkout-text.path.v6"
+priv const CHECKOUT_TEXT_PATH_CV: [u32; 8] = std.hash.derive_key_cv_short(CHECKOUT_TEXT_PATH_DOMAIN)
+const CHECKOUT_TEXT_VERSION: u32 = 6u32
+const CHECKOUT_TEXT_SUBDIR: str = "presentations-v2"
+/// Private directory (`0o700`) and cache page (`0o600`) permission bits on POSIX hosts.
+const CHECKOUT_TEXT_DIR_MODE: u32 = 448u32
+const CHECKOUT_TEXT_FILE_MODE: u32 = 384u32
+/// Maximum packed length of `(ContentDigest, body_len)` header: 4 varint u64s (40) + 1 varint u64 (10).
+const CHECKOUT_TEXT_HEADER_PAD: u64 = 50u64
+
+fn checkout_text_dir(dir: str) -> str { "$dir/$CHECKOUT_TEXT_SUBDIR" }
+
+/// Content digest of a serialized `CheckoutText` page body under `CHECKOUT_TEXT_DOMAIN`.
+priv fn checkout_text_digest(bytes: [u8]) -> blood_core.ContentDigest {
+    let hasher = std.hash.Blake3.derive_key_from_cv(CHECKOUT_TEXT_CV)
+    hasher.update(bytes)
+    blood.query.as_digest(blood.hash_from_bytes(hasher.finish()))
+}
+
+/// Format version, checkout policy, catalog digest, logical path, and source bytes name one page.
+/// `policy` (`blood.drive.checkout-policy.v5`) binds index kind, backing, coverage, pkg names, and
+/// package metadata (determining `mounted` and each item's `pkg`); `catalog`
+/// (`blood.drive.catalog.v9`)
+/// binds every declaration's `name`, `lexical` namespace (including default `std` batch scoping),
+/// `path`, `store_name`, `key`, and `lineage`. Omitting the ordered `units` list lets declaration-free
+/// file additions under the same policy keep both `policy` and `catalog` unchanged and reuse every
+/// untouched page, while surviving pages from another policy or catalog are never accepted.
+priv fn checkout_text_page_key_into(
+    policy: blood_core.ContentDigest,
+    catalog: blood_core.ContentDigest,
+    path: str,
+    source: blood_core.ContentDigest,
+    mut raw: Vec<u8>,
+    mut hasher: std.hash.Blake3,
+) -> str {
+    raw.clear()
+    bind.Pack.pack(CHECKOUT_TEXT_VERSION, mut raw.items)
+    bind.Pack.pack(policy, mut raw.items)
+    bind.Pack.pack(catalog, mut raw.items)
+    bind.Pack.pack(path, mut raw.items)
+    bind.Pack.pack(source, mut raw.items)
+    hasher.reset()
+    hasher.update(raw.view_of())
+    blood.Hash.hex(blood.hash_from_bytes(hasher.finish()))
+}
+
+/// One-shot convenience wrapper around `checkout_text_page_key_into` (allocates scratch per call).
+priv fn checkout_text_page_key(policy: blood_core.ContentDigest, catalog: blood_core.ContentDigest, path: str, source: blood_core.ContentDigest) -> str {
+    let raw: Vec<u8> = Vec.with_capacity_u8(128u64 + path.len())
+    let hasher = std.hash.Blake3.derive_key_from_cv(CHECKOUT_TEXT_PATH_CV)
+    checkout_text_page_key_into(policy, catalog, path, source, mut raw, mut hasher)
+}
+
+priv fn checkout_text_file(dir: str, policy: blood_core.ContentDigest, catalog: blood_core.ContentDigest, path: str, source: blood_core.ContentDigest) -> CheckoutFile {
+    CheckoutFile { path: "${checkout_text_dir(dir)}/${checkout_text_page_key(policy, catalog, path, source)}", limit: blood.store_v2.MAX_OBJECT }
+}
+
+fn checkout_text_page_name(name: str) -> bool {
+    name.len() == 64u64 && hc_is_lower_hex(name, 0u64, 64u64)
+}
+
+/// Returns `lstat` metadata only when `path` itself is a real directory (never a symlink).
+fn checkout_text_real_dir(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.lstat(path)).ok() ?? return .None
+    if !(st.kind is std.sys.FileKind.Dir) { return .None }
+    .Some(st)
+}
+
+/// Verifies `dir` and `pdir` are still real directories and `pdir` kept the identity observed at prepare.
+fn checkout_text_same_dir(dir: str, pdir: str, expected: std.sys.FileId) -> bool needs { std.sys.Fs } {
+    if checkout_text_real_dir(dir) is .None { return false }
+    let cur = checkout_text_real_dir(pdir) ?? return false
+    cur.file_id() == .Some(expected)
+}
+
+/// Strips trailing POSIX `/` separators (keeping `/`) so a trailing slash cannot cause `lstat` or
+/// `O_DIRECTORY | O_NOFOLLOW` to traverse a symlinked cache directory.
+priv fn checkout_text_trim_posix_dir(dir: str) -> str {
+    if dir.len() <= 1u64 || !dir.ends_with("/") { return dir.clone() }
+    let raw = std.bytes.of_str(dir)
+    let end = raw.len()
+    while end > 1u64 && raw[end - 1u64] == '/' { end -= 1u64 }
+    (try std.bytes.to_str(raw.items.slice_u8(0u64, end))).ok() ?? dir.clone()
+}
+
+priv fn checkout_text_ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(dir)).ok() {
+        .Some(st) => st.kind is std.sys.FileKind.Dir
+        .None => {
+            let made: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+            made && checkout_text_real_dir(dir) is .Some
+        }
+    }
+}
+
+priv fn checkout_text_prepare_ensured(dir: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let pdir = checkout_text_dir(dir)
+    let created: bool = try { std.sys.Fs.create_dir_mode(pdir, CHECKOUT_TEXT_DIR_MODE)?; true } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => true
+        std.sys.IoError { .. } => false
+    }
+    if !created { return .None }
+    let st = checkout_text_real_dir(pdir) ?? return .None
+    let id = st.file_id() ?? return .None
+    .Some(id)
+}
+
+priv fn checkout_text_prepare(dir: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    if !checkout_text_ensure_dir(dir) { return .None }
+    checkout_text_prepare_ensured(dir)
+}
+
+/// Opens `dir/presentations-v2` via `O_DIRECTORY | O_NOFOLLOW` so every host write and prune stays
+/// pinned to the owned directory inode without path-resolution TOCTOU races. Requires `dir` to
+/// match `expected_parent` (captured while an `Fs.native_fd`-witnessed descriptor on `dir` is
+/// open) so a concurrent swap or path-remapping `Fs` wrapper fails closed.
+fn checkout_text_open_host(dir: str, expected_parent: std.sys.FileId) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let parent = std.os.DirFd.open_dir_nofollow(dir)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let parent_fid = std.sys.stat_meta(parent.borrow().fstat()?).file_id()
+    let same_parent = match parent_fid {
+        .Some(fid) => fid == expected_parent
+        .None => false
+    }
+    if !same_parent { fail std.os.Errno { code: std.os.ELOOP } }
+    let first = try {
+        Result<std.os.DirFd, std.os.Errno>.Ok(parent.open_dir_at_nofollow(CHECKOUT_TEXT_SUBDIR)?)
+    } catch {
+        e => Result<std.os.DirFd, std.os.Errno>.Err(e)
+    }
+    let pfd = match move first {
+        .Ok(d) => move d
+        .Err(std.os.Errno { code }) => {
+            if code != std.os.ENOENT { fail std.os.Errno { code } }
+            let sub_bytes = std.bytes.of_str(CHECKOUT_TEXT_SUBDIR)
+            let mk_err: Option<i32> = try { parent.mkdir_at_bytes(sub_bytes.view_of(), CHECKOUT_TEXT_DIR_MODE)?; .None } catch {
+                std.os.Errno { code: mc } => if mc == std.os.EEXIST { .None } else { .Some(mc) }
+            }
+            if mk_err is .Some(mc) { fail std.os.Errno { code: mc } }
+            parent.open_dir_at_nofollow(CHECKOUT_TEXT_SUBDIR)?
+        }
+    }
+    move pfd
+}
+
+/// `seed` is `std.sys.Fs.temp_seed(key_name)`, drawn by the caller so page workers reach only `std.os.Libc`.
+fn checkout_text_write_at(pfd: std.os.DirFd, key_name: str, wire: [u8], seed: (i32, u64)) -> CheckoutWrite needs { std.os.Libc } {
+    if wire.len() > blood.store_v2.MAX_OBJECT {
+        return CheckoutWrite { miss: .Some("$key_name: ${wire.len} bytes exceeds ${blood.store_v2.MAX_OBJECT}") }
+    }
+    let (pid, nonce) = seed
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let attempt = 0u64
+    while attempt < 8u64 {
+        let tmp_name = ".ct-${pid}-${std.u64.wrapping_add(nonce, attempt)}"
+        let tmp_bytes = std.bytes.of_str(tmp_name)
+        let opened = try { Result<std.os.Fd, std.os.Errno>.Ok(pfd.open_at_bytes(tmp_bytes.view_of(), flags, CHECKOUT_TEXT_FILE_MODE)?) } catch {
+            e => Result<std.os.Fd, std.os.Errno>.Err(e)
+        }
+        match move opened {
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EEXIST { attempt += 1u64; continue }
+                return CheckoutWrite { miss: .Some("presentations page open failed") }
+            }
+            .Ok(fd) => {
+                let werr: Option<std.os.Errno> = try { std.os.write_all(fd, wire)?; .None } catch { e => .Some(e) }
+                let cerr: Option<std.os.Errno> = try { std.os.close(move fd)?; .None } catch { e => .Some(e) }
+                if werr is .Some || cerr is .Some {
+                    let _ = try pfd.unlink_at(tmp_name, 0)
+                    return CheckoutWrite { miss: .Some("presentations page write failed") }
+                }
+                let key_bytes = std.bytes.of_str(key_name)
+                let renamed: bool = try { pfd.rename_at_bytes(tmp_bytes.view_of(), pfd, key_bytes.view_of())?; true } catch {
+                    std.os.Errno { .. } => false
+                }
+                if !renamed {
+                    let _ = try pfd.unlink_at(tmp_name, 0)
+                    return CheckoutWrite { miss: .Some("presentations page rename failed") }
+                }
+                return CheckoutWrite { written: wire.len() }
+            }
+        }
+    }
+    CheckoutWrite { miss: .Some("presentations temp name exhausted") }
+}
+
+fn checkout_text_prune_at(pfd: std.os.DirFd, active: Set<str>) needs { std.os.Libc } {
+    let entries = try { pfd.list_dir()? } catch { std.os.Errno { .. } => return }
+    for ent in entries {
+        if !(ent.kind is std.sys.FileKind.File) { continue }
+        if !checkout_text_page_name(ent.name) { continue }
+        if active.contains_str(ent.name) { continue }
+        let cst = try { pfd.fstatat(ent.name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => continue }
+        if std.sys.stat_meta(cst).kind is std.sys.FileKind.File {
+            let _ = try pfd.unlink_at(ent.name, 0)
+        }
+    }
+}
+
+
+fn checkout_text_mounted(sites: ImportSites, lib: QueryStd) -> bool {
+    sites.origin is .Mounted || sites.library.catalog is .Some || lib.paths.len() != 0 ||
+        lib.packages.len() != 0 || (lib.k2 && !lib.sources.is_zero())
+}
+
+fn checkout_text_unpack(bytes: [u8]) -> Option<CheckoutText> {
+    let limit = blood.store_v2.MAX_OBJECT
+    let r = (try bind.reader_with_limit(bytes, limit)).ok() ?? return .None
+    let hdr = try {
+        let k: blood_core.ContentDigest = bind.Pack.unpack(bytes, mut r)?
+        let n: u64 = bind.Pack.unpack(bytes, mut r)?
+        (k, n)
+    }
+    let (key, body_len) = hdr.ok() ?? return .None
+    if r.at > bytes.len() || body_len != bytes.len() - r.at { return .None }
+    let body = bytes[r.at..bytes.len()]
+    if key != checkout_text_digest(body) { return .None }
+    (try blood_core.unpacked_within<CheckoutText>(body, limit)).ok()
+}
+
+priv fn checkout_text_load_page_with(
+    dir: str,
+    pdir: str,
+    policy: blood_core.ContentDigest,
+    catalog: blood_core.ContentDigest,
+    path: str,
+    source: blood_core.ContentDigest,
+    mut key_buf: Vec<u8>,
+    mut key_hasher: std.hash.Blake3,
+) -> Option<CheckoutText> needs { std.sys.Fs } {
+    // Re-check both directories on each page to reject a concurrent symlink swap between reads.
+    if checkout_text_real_dir(dir) is .None || checkout_text_real_dir(pdir) is .None { return .None }
+    let key_name = checkout_text_page_key_into(policy, catalog, path, source, mut key_buf, mut key_hasher)
+    let page = {
+        let bytes = CheckoutFile { path: "${pdir}/${key_name}", limit: blood.store_v2.MAX_OBJECT }.read() ?? return .None
+        checkout_text_unpack(bytes.view_of()) ?? return .None
+    }
+    if page.version != CHECKOUT_TEXT_VERSION || page.policy != policy || page.catalog != catalog || page.path != path || page.source != source { return .None }
+    let plen = page.payloads.len().to_u32()
+    for row in page.rows {
+        if row.path != path || row.text >= plen || row.map >= plen { return .None }
+    }
+    .Some(move page)
+}
+
+fn checkout_text_load_page(dir: str, policy: blood_core.ContentDigest, catalog: blood_core.ContentDigest, path: str, source: blood_core.ContentDigest) -> Option<CheckoutText> needs { std.sys.Fs } {
+    let key_buf: Vec<u8> = Vec.with_capacity_u8(128u64 + path.len())
+    let key_hasher = std.hash.Blake3.derive_key_from_cv(CHECKOUT_TEXT_PATH_CV)
+    checkout_text_load_page_with(dir, checkout_text_dir(dir), policy, catalog, path, source, mut key_buf, mut key_hasher)
+}
+
+/// Reusable per-worker scratch buffers for packing presentation pages without per-file allocations.
+priv struct CheckoutTextScratch {
+    remap: Map<u32, u32> = Map.new()
+    used_payloads: Vec<u32> = []
+    row_pairs: Vec<(u32, u32)> = []
+    buf: Vec<u8> = []
+    hdr: Vec<u8> = []
+}
+
+priv fn checkout_text_finish_frame(mut scratch: CheckoutTextScratch) -> Result<u64, str> {
+    let body_len = scratch.buf.len() - CHECKOUT_TEXT_HEADER_PAD
+    if body_len > blood.store_v2.MAX_OBJECT {
+        return .Err("presentations page exceeds MAX_OBJECT")
+    }
+    let key = checkout_text_digest(scratch.buf.items.slice_u8(CHECKOUT_TEXT_HEADER_PAD, scratch.buf.len()))
+    scratch.hdr.clear()
+    scratch.hdr.reserve(CHECKOUT_TEXT_HEADER_PAD)
+    bind.Pack.pack(key, mut scratch.hdr.items)
+    bind.Pack.pack(body_len, mut scratch.hdr.items)
+    let start = CHECKOUT_TEXT_HEADER_PAD - scratch.hdr.len()
+    for i in 0..scratch.hdr.len() { scratch.buf[start + i] = scratch.hdr[i] }
+    if scratch.buf.len() - start > blood.store_v2.MAX_OBJECT {
+        return .Err("presentations envelope exceeds MAX_OBJECT")
+    }
+    .Ok(start)
+}
+
+fn checkout_text_write_frame(dir: str, pdir: str, expected: std.sys.FileId, key_name: str, wire: [u8]) -> CheckoutWrite needs { std.sys.Fs } {
+    if !checkout_text_same_dir(dir, pdir, expected) {
+        return CheckoutWrite { miss: .Some("presentations directory changed") }
+    }
+    let path = "${pdir}/${key_name}"
+    if wire.len() > blood.store_v2.MAX_OBJECT {
+        return CheckoutWrite { miss: .Some("$path: ${wire.len} bytes exceeds ${blood.store_v2.MAX_OBJECT}") }
+    }
+    let staged_res: Result<std.sys.AtomicFile, std.sys.IoError> = try {
+        Result<std.sys.AtomicFile, std.sys.IoError>.Ok(std.sys.AtomicFile.create(path, CHECKOUT_TEXT_FILE_MODE)?)
+    } catch {
+        e => Result<std.sys.AtomicFile, std.sys.IoError>.Err(e)
+    }
+    let staged = match move staged_res {
+        .Ok(f) => move f
+        .Err(err) => return CheckoutWrite { miss: .Some("$path: ${err.kind.message()}") }
+    }
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, wire)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match write_err {
+        .Some(err) => {
+            std.sys.AtomicFile.abort(move staged)
+            return CheckoutWrite { miss: .Some("$path: ${err.kind.message()}") }
+        }
+        .None => {
+            try { std.sys.AtomicFile.commit(move staged)? } catch {
+                err => return CheckoutWrite { miss: .Some("$path: ${err.kind.message()}") }
+            }
+        }
+    }
+    CheckoutWrite { written: wire.len() }
+}
+
+priv fn checkout_text_pack_into(
+    policy: blood_core.ContentDigest,
+    catalog: blood_core.ContentDigest,
+    path: str,
+    source: blood_core.ContentDigest,
+    has_std_sources: bool,
+    sites: ImportSites,
+    order: Vec<u64>,
+    at: u64,
+    end: u64,
+    mut scratch: CheckoutTextScratch,
+) -> Result<u64, str> {
+    let count = end - at
+    let keys = sites.names.keys_view()
+    let vals = sites.names.values_view()
+    scratch.remap.clear()
+    scratch.used_payloads.clear()
+    scratch.row_pairs.clear()
+    scratch.row_pairs.reserve(count)
+    let size = 0u64
+    let i = at
+    while i < end {
+        let row = vals[order[i]]
+        let text = match scratch.remap.get_cloned(row.text) {
+            .Some(id) => id
+            .None => {
+                let id = scratch.used_payloads.len().to_u32()
+                size += sites.payloads[row.text.to_u64()].len()
+                if size > blood.store_v2.MAX_OBJECT { return .Err("presentations payload exceeds MAX_OBJECT") }
+                scratch.used_payloads.push(row.text)
+                scratch.remap.insert(row.text, id)
+                id
+            }
+        }
+        let map = match scratch.remap.get_cloned(row.map) {
+            .Some(id) => id
+            .None => {
+                let id = scratch.used_payloads.len().to_u32()
+                size += sites.payloads[row.map.to_u64()].len()
+                if size > blood.store_v2.MAX_OBJECT { return .Err("presentations payload exceeds MAX_OBJECT") }
+                scratch.used_payloads.push(row.map)
+                scratch.remap.insert(row.map, id)
+                id
+            }
+        }
+        scratch.row_pairs.push((text, map))
+        i = i + 1u64
+    }
+    // Reserve leading header space so the `(key, body)` wire frame matches `packed((key, packed(page)))`
+    // byte-for-byte without cloning payloads or double-packing the body.
+    scratch.buf.clear()
+    scratch.buf.reserve(CHECKOUT_TEXT_HEADER_PAD + size + count * 64u64 + path.len() + 128u64)
+    for _ in 0..CHECKOUT_TEXT_HEADER_PAD { scratch.buf.push(0u8) }
+    bind.Pack.pack(policy, mut scratch.buf.items)
+    bind.Pack.pack(catalog, mut scratch.buf.items)
+    bind.Pack.pack(path, mut scratch.buf.items)
+    bind.Pack.pack(source, mut scratch.buf.items)
+    bind.Pack.pack(CHECKOUT_TEXT_VERSION, mut scratch.buf.items)
+    bind.Pack.pack(has_std_sources, mut scratch.buf.items)
+    bind.Pack.pack(scratch.used_payloads.len(), mut scratch.buf.items)
+    for orig in scratch.used_payloads {
+        bind.pack_u8_vec(sites.payloads[orig.to_u64()], mut scratch.buf.items)
+    }
+    bind.Pack.pack(count, mut scratch.buf.items)
+    // Same field order as a packed `CheckoutTextRow`, read in place from `sites`.
+    for ri in 0..count {
+        let k = order[at + ri]
+        let row = vals[k]
+        let (text, map) = scratch.row_pairs[ri]
+        let anchor: Option<blood.ingest.ItemAnchor> = sites.anchors.get_cloned(row.lineage)
+        bind.Pack.pack(keys[k], mut scratch.buf.items)
+        bind.Pack.pack(row.path, mut scratch.buf.items)
+        bind.Pack.pack(row.lineage, mut scratch.buf.items)
+        bind.Pack.pack(anchor, mut scratch.buf.items)
+        bind.Pack.pack(text, mut scratch.buf.items)
+        bind.Pack.pack(map, mut scratch.buf.items)
+    }
+    checkout_text_finish_frame(mut scratch)
+}
+
+
+/// One presentation page: indices `order[start..end]` into `sites.names` for `path`, named `key`.
+priv struct CheckoutTextJob { path: str, source: blood_core.ContentDigest, key: str, start: u64, end: u64 }
+
+@derive(Copy)
+priv struct CheckoutTextSpan { start: u64, end: u64 }
+
+/// Pages fanned out across `PoolTasks` once a save writes at least this many (`OBJ_RECEIPT_PUBLISH_PAR_MIN`).
+const CHECKOUT_TEXT_PAR_MIN: u64 = 16u64
+/// Matches `std.tasks`'s `PAR_MAX_RUNS` ceiling; `4` dynamic tiles per worker balance uneven file sizes
+/// while keeping one reusable `CheckoutTextScratch` per tile instead of one per file.
+priv const CHECKOUT_TEXT_MAX_WORKERS: u64 = 64u64
+priv const CHECKOUT_TEXT_CHUNKS_PER_WORKER: u64 = 4u64
+
+priv fn checkout_text_spans(n: u64, width: u64) -> Vec<CheckoutTextSpan> {
+    if n == 0u64 { return [] }
+    if width <= 1u64 { return [CheckoutTextSpan { start: 0u64, end: n }] }
+    let cap_w = if width > CHECKOUT_TEXT_MAX_WORKERS { CHECKOUT_TEXT_MAX_WORKERS } else { width }
+    let target = cap_w * CHECKOUT_TEXT_CHUNKS_PER_WORKER
+    let parts = if n < target { n } else { target }
+    let out: Vec<CheckoutTextSpan> = Vec.with_capacity(parts)
+    let base = n / parts
+    let rem = n % parts
+    let start = 0u64
+    for i: u64 in 0..parts {
+        let end = start + base + if i < rem { 1u64 } else { 0u64 }
+        out.push(CheckoutTextSpan { start, end })
+        start = end
+    }
+    out
+}
+
+/// Every page a save writes, in path order: each file with rows, then each empty file. A file
+/// without a digest ends the list; its miss is answered once the pages before it are written.
+priv fn checkout_text_jobs(
+    policy: blood_core.ContentDigest,
+    catalog: blood_core.ContentDigest,
+    sites: ImportSites,
+    files: Map<str, blood_core.ContentDigest>,
+    changed: Set<str>,
+    order: Vec<u64>,
+) -> (Vec<CheckoutTextJob>, Option<str>) {
+    let write_all = sites.reuse is .None
+    let expected = if write_all { files.len() } else { changed.len() }
+    if expected == 0u64 && order.len() == 0u64 { return ([], .None) }
+    let vals = sites.names.values_view()
+    let empty_paths: [str] = if write_all { files.keys_view() } else { changed.items_view() }
+    let jobs: Vec<CheckoutTextJob> = Vec.with_capacity(expected)
+    let done = Set.with_capacity<str>(expected)
+    let key_buf: Vec<u8> = Vec.with_capacity_u8(256u64)
+    let key_hasher = std.hash.Blake3.derive_key_from_cv(CHECKOUT_TEXT_PATH_CV)
+    let at = 0u64
+    let empty_at = 0u64
+    loop {
+        let (path, start_row, end_row) = if at < order.len() {
+            let path = vals[order[at]].path.clone()
+            let end = at + 1u64
+            while end < order.len() && vals[order[end]].path == path { end = end + 1u64 }
+            let start = at
+            at = end
+            let _ = done.insert_str_view(path)
+            (path, start, end)
+        } else {
+            while empty_at < empty_paths.len() && (done.contains_str(empty_paths[empty_at]) || (!write_all && !files.contains_str(empty_paths[empty_at]))) {
+                empty_at += 1u64
+            }
+            if empty_at >= empty_paths.len() { break }
+            let path = empty_paths[empty_at].clone()
+            empty_at += 1u64
+            (path, 0u64, 0u64)
+        }
+        let source = match files.get_cloned_str(path) {
+            .Some(s) => s
+            .None => {
+                let reason = if end_row > start_row { "missing file digest for $path" } else { "missing file digest" }
+                return (move jobs, .Some(reason))
+            }
+        }
+        let key = checkout_text_page_key_into(policy, catalog, path, source, mut key_buf, mut key_hasher)
+        jobs.push(CheckoutTextJob { path: move path, source, key: move key, start: start_row, end: end_row })
+    }
+    (move jobs, .None)
+}
+
+@inline
+priv fn checkout_text_write_pages(
+    policy: blood_core.ContentDigest,
+    catalog: blood_core.ContentDigest,
+    sites: ImportSites,
+    files: Map<str, blood_core.ContentDigest>,
+    changed: Set<str>,
+    has_std_sources: bool,
+    order: Vec<u64>,
+    write_page: |str, [u8]| -> CheckoutWrite,
+) -> CheckoutWrite {
+    let (jobs, stop) = checkout_text_jobs(policy, catalog, sites, files, changed, order)
+    let scratch = CheckoutTextScratch {}
+    let written = 0u64
+    for job in jobs {
+        let start = match checkout_text_pack_into(policy, catalog, job.path, job.source, has_std_sources, sites, order, job.start, job.end, mut scratch) {
+            .Ok(s) => s
+            .Err(reason) => return CheckoutWrite { written, miss: .Some(move reason) }
+        }
+        let result = write_page(job.key, scratch.buf.items.slice_u8(start, scratch.buf.len()))
+        written += result.written
+        if result.miss is .Some(reason) { return CheckoutWrite { written, miss: .Some(reason.clone()) } }
+    }
+    CheckoutWrite { written, miss: stop }
+}
+
+/// Pack and publish a contiguous range of jobs under the pinned presentations directory, reusing
+/// one `CheckoutTextScratch` across the range and stopping at the first miss within it.
+priv fn checkout_text_publish_range(
+    pfd: std.os.DirFd,
+    policy: blood_core.ContentDigest,
+    catalog: blood_core.ContentDigest,
+    has_std_sources: bool,
+    sites: ImportSites,
+    order: Vec<u64>,
+    jobs: Vec<CheckoutTextJob>,
+    seeds: Vec<(i32, u64)>,
+    span: CheckoutTextSpan,
+) -> CheckoutWrite needs { std.os.Libc } {
+    let scratch = CheckoutTextScratch {}
+    let written = 0u64
+    for i: u64 in span.start..span.end {
+        let job = jobs[i]
+        let start = match checkout_text_pack_into(policy, catalog, job.path, job.source, has_std_sources, sites, order, job.start, job.end, mut scratch) {
+            .Ok(s) => s
+            .Err(reason) => return CheckoutWrite { written, miss: .Some(move reason) }
+        }
+        let r = checkout_text_write_at(pfd, job.key, scratch.buf.items.slice_u8(start, scratch.buf.len()), seeds[i])
+        written += r.written
+        if r.miss is .Some(reason) { return CheckoutWrite { written, miss: .Some(reason.clone()) } }
+    }
+    CheckoutWrite { written }
+}
+
+/// Every job's page, answered as the serial loop would: `written` sums pages in path order up to
+/// and including the first miss. Distinct paths name distinct content-addressed pages, each behind
+/// its own `O_EXCL` temp file and atomic rename, so large saves pack and write them in chunked tiles
+/// on `PoolTasks` with one reusable scratch buffer set per tile.
+priv fn checkout_text_publish_host(
+    pfd: std.os.DirFd,
+    policy: blood_core.ContentDigest,
+    catalog: blood_core.ContentDigest,
+    has_std_sources: bool,
+    sites: ImportSites,
+    order: Vec<u64>,
+    jobs: Vec<CheckoutTextJob>,
+    seeds: Vec<(i32, u64)>,
+) -> CheckoutWrite needs { std.os.Libc } {
+    let n = jobs.len()
+    if n < CHECKOUT_TEXT_PAR_MIN {
+        return checkout_text_publish_range(pfd, policy, catalog, has_std_sources, sites, order, jobs, seeds, CheckoutTextSpan { start: 0u64, end: n })
+    }
+    let landed: Vec<CheckoutWrite> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let spans = checkout_text_spans(n, std.tasks.Tasks.width())
+        std.tasks.par_map_dynamic(spans.view_of(), 1u64, |span: CheckoutTextSpan| -> CheckoutWrite {
+            checkout_text_publish_range(pfd, policy, catalog, has_std_sources, sites, order, jobs, seeds, span)
+        })
+    }
+    let written = 0u64
+    for r in move landed {
+        written += r.written
+        if r.miss is .Some(reason) { return CheckoutWrite { written, miss: .Some(reason.clone()) } }
+    }
+    CheckoutWrite { written }
+}
+
+priv fn checkout_text_save_host(
+    move pfd: std.os.DirFd,
+    policy: blood_core.ContentDigest,
+    catalog: blood_core.ContentDigest,
+    sites: ImportSites,
+    files: Map<str, blood_core.ContentDigest>,
+    changed: Set<str>,
+    has_std_sources: bool,
+    order: Vec<u64>,
+    active: Set<str>,
+    prune: CheckoutTextPrune,
+) -> CheckoutWrite needs { std.os.Libc, std.sys.Fs } {
+    defer std.os.DirFd.close_quiet(move pfd)
+    let (jobs, stop) = checkout_text_jobs(policy, catalog, sites, files, changed, order)
+    let seeds: Vec<(i32, u64)> = Vec.with_capacity(jobs.len())
+    for job in jobs { seeds.push(std.sys.Fs.temp_seed(job.key)) }
+    let saved = checkout_text_publish_host(pfd, policy, catalog, has_std_sources, sites, order, jobs, seeds)
+    if saved.miss is .Some { return saved }
+    if move stop is .Some(reason) { return CheckoutWrite { written: saved.written, miss: .Some(move reason) } }
+    if prune is .Prune { checkout_text_prune_at(pfd, active) }
+    saved
+}
+
+fn checkout_text_merge(mut sites: ImportSites, move page: CheckoutText) {
+    let base = sites.payloads.len().to_u32()
+    let payloads = move page.payloads
+    for payload in move payloads { sites.payloads.push(move payload) }
+    let rows = move page.rows
+    for row in move rows {
+        let CheckoutTextRow { name, path, lineage, anchor, text, map } = move row
+        let next_text = base + text
+        let next_map = base + map
+        if anchor is .Some(a) { sites.anchors.insert(lineage, a) }
+        sites.names.insert(move name, ImportSite { path: move path, lineage, text: next_text, map: next_map })
+    }
+}
+
+priv fn checkout_text_merge_all(mut sites: ImportSites, move pages: Vec<CheckoutText>) {
+    let add_payloads = 0u64
+    let add_rows = 0u64
+    let add_anchors = 0u64
+    for page in pages {
+        add_payloads += page.payloads.len()
+        add_rows += page.rows.len()
+        for row in page.rows {
+            if row.anchor is .Some { add_anchors += 1u64 }
+        }
+    }
+    if add_payloads != 0u64 { sites.payloads.reserve(add_payloads) }
+    if add_rows != 0u64 { sites.names.reserve(add_rows) }
+    if add_anchors != 0u64 { sites.anchors.reserve(add_anchors) }
+    for page in move pages { checkout_text_merge(mut sites, move page) }
+}
+
+fn checkout_text_save(dir: str, policy: blood_core.ContentDigest, catalog: blood_core.ContentDigest, sites: ImportSites, files: Map<str, blood_core.ContentDigest>, changed: Set<str>, lib: QueryStd) -> CheckoutWrite needs { std.sys.Fs } {
+    checkout_text_save_with(dir, policy, catalog, sites, files, changed, lib, .Prune)
+}
+
+/// Write content-addressed presentation pages without unlinking other pages in `presentations-v2`.
+/// Staged publishers call this so a concurrent staged write can never prune pages referenced by
+/// an accepted catalog.
+fn checkout_text_save_unpruned(dir: str, policy: blood_core.ContentDigest, catalog: blood_core.ContentDigest, sites: ImportSites, files: Map<str, blood_core.ContentDigest>, changed: Set<str>, lib: QueryStd) -> CheckoutWrite needs { std.sys.Fs } {
+    checkout_text_save_with(dir, policy, catalog, sites, files, changed, lib, .Keep)
+}
+
+/// `picked` (indices into `sites`) stably sorted by path, as `sort_by` on `sites[p].path` would
+/// order it. Rows are bucketed per distinct path in first-seen order and only the distinct paths
+/// are compared, so `n` rows over `f` files cost `f log f` string comparisons, not `n log n`.
+priv fn checkout_text_path_order(sites: [ImportSite], picked: Vec<u64>, file_hint: u64 = 0u64) -> Vec<u64> {
+    let n = picked.len()
+    if n == 0u64 { return [] }
+    let cap = if file_hint < n { file_hint } else { n }
+    let gids: Vec<u64> = Vec.with_capacity(n)
+    let counts: Vec<u64> = Vec.with_capacity(cap)
+    let firsts: Vec<u64> = Vec.with_capacity(cap)
+    let by_path = Map.with_capacity<str, u64>(cap)
+    let last = 0u64
+    for i: u64 in 0..n {
+        let site = sites[picked[i]]
+        let gid = if i > 0u64 && sites[picked[i - 1u64]].path == site.path { last } else {
+            match by_path.get_cloned_str(site.path) {
+                .Some(g) => g
+                .None => {
+                    let g = counts.len()
+                    by_path.insert_str_view(site.path, g)
+                    counts.push(0u64)
+                    firsts.push(picked[i])
+                    g
+                }
+            }
+        }
+        counts[gid] += 1u64
+        gids.push(gid)
+        last = gid
+    }
+    let groups: Vec<u64> = Vec.with_capacity(counts.len())
+    for g: u64 in 0..counts.len() { groups.push(g) }
+    groups.sort_by(|a: u64, b: u64| -> Ordering { sites[firsts[a]].path.cmp(sites[firsts[b]].path) })
+    let next: Vec<u64> = Vec.filled(counts.len(), 0u64)
+    let at = 0u64
+    for g in groups {
+        next[g] = at
+        at += counts[g]
+    }
+    let order: Vec<u64> = Vec.filled(n, 0u64)
+    for i: u64 in 0..n {
+        let g = gids[i]
+        order[next[g]] = picked[i]
+        next[g] += 1u64
+    }
+    order
+}
+
+priv fn checkout_text_save_with(dir: str, policy: blood_core.ContentDigest, catalog: blood_core.ContentDigest, sites: ImportSites, files: Map<str, blood_core.ContentDigest>, changed: Set<str>, lib: QueryStd, prune: CheckoutTextPrune) -> CheckoutWrite needs { std.sys.Fs } {
+    if sites.origin is .Incomplete { return CheckoutWrite { miss: .Some("presentations incomplete") } }
+    let has_std_sources = checkout_text_mounted(sites, lib)
+    let skip_std = if has_std_sources { Set.with_capacity<str>(lib.packages.len()) } else { Set.new<str>() }
+    if has_std_sources {
+        for pkg in lib.packages { let _ = skip_std.insert_str_view(pkg.root) }
+    }
+    let write_all = sites.reuse is .None
+    let keys = sites.names.keys_view()
+    let vals = sites.names.values_view()
+    let picked: Vec<u64> = if write_all { Vec.with_capacity(keys.len()) } else { [] }
+    if write_all || changed.len() != 0u64 {
+        let has_skip = !skip_std.is_empty()
+        let last_pkg_skip = false
+        let has_last_path = false
+        let last_path_idx = 0u64
+        let last_path_changed = false
+        for i: u64 in 0..keys.len() {
+            if has_skip {
+                let skip = if i > 0u64 && keys[i].pkg == keys[i - 1u64].pkg {
+                    last_pkg_skip
+                } else {
+                    skip_std.contains_str(keys[i].pkg)
+                }
+                last_pkg_skip = skip
+                if skip { continue }
+            }
+            if !write_all {
+                let hit = if has_last_path && vals[i].path == vals[last_path_idx].path {
+                    last_path_changed
+                } else {
+                    changed.contains_str(vals[i].path)
+                }
+                has_last_path = true
+                last_path_idx = i
+                last_path_changed = hit
+                if !hit { continue }
+            }
+            picked.push(i)
+        }
+    }
+    let file_hint = if write_all { files.len() } else { changed.len() }
+    let order = checkout_text_path_order(vals, picked, file_hint)
+    let active = if prune is .Prune { Set.with_capacity<str>(files.len()) } else { Set.new<str>() }
+    if prune is .Prune && files.len() != 0u64 {
+        let key_buf: Vec<u8> = Vec.with_capacity_u8(256u64)
+        let key_hasher = std.hash.Blake3.derive_key_from_cv(CHECKOUT_TEXT_PATH_CV)
+        let fkeys = files.keys_view()
+        let fvals = files.values_view()
+        for i: u64 in 0..fkeys.len() {
+            let _ = active.insert(checkout_text_page_key_into(policy, catalog, fkeys[i], fvals[i], mut key_buf, mut key_hasher))
+        }
+    }
+    let target_dir = if std.os.target() is .Linux | .MacOs { checkout_text_trim_posix_dir(dir) } else { dir.clone() }
+    if !checkout_text_ensure_dir(target_dir) {
+        return CheckoutWrite { miss: .Some("presentations directory unavailable") }
+    }
+    if std.os.target() is .Linux | .MacOs {
+        let probe_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open(target_dir, std.sys.OpenHow.ReadNonBlockNoFollow)?)
+        } catch {
+            e => Result<std.os.Fd, std.sys.IoError>.Err(e)
+        }
+        match move probe_res {
+            .Ok(probe) => {
+                if std.sys.Fs.native_fd(probe) is .Some(_) {
+                    if !std.sys.Fs.allow_native_child_mutations(probe) {
+                        std.sys.Fs.close_quiet(move probe)
+                        return CheckoutWrite { miss: .Some("presentations directory unavailable") }
+                    }
+                    let probe_fid: Option<std.sys.FileId> = match (try std.sys.Fs.stat_fd(probe)).ok() {
+                        .Some(st) => st.file_id()
+                        .None => .None
+                    }
+                    let .Some(fid) = probe_fid else {
+                        std.sys.Fs.close_quiet(move probe)
+                        return CheckoutWrite { miss: .Some("presentations directory unavailable") }
+                    }
+                    let opened = provide { std.os.Libc } {
+                        try {
+                            Result<std.os.DirFd, std.os.Errno>.Ok(checkout_text_open_host(target_dir, fid)?)
+                        } catch {
+                            e => Result<std.os.DirFd, std.os.Errno>.Err(e)
+                        }
+                    }
+                    std.sys.Fs.close_quiet(move probe)
+                    match move opened {
+                        .Ok(pfd) => {
+                            return provide { std.os.Libc } {
+                                checkout_text_save_host(move pfd, policy, catalog, sites, files, changed, has_std_sources, order, active, prune)
+                            }
+                        }
+                        .Err(_) => return CheckoutWrite { miss: .Some("presentations directory unavailable") }
+                    }
+                }
+                std.sys.Fs.close_quiet(move probe)
+            }
+            .Err(_) => return CheckoutWrite { miss: .Some("presentations directory unavailable") }
+        }
+    }
+    let pdir = checkout_text_dir(target_dir)
+    let .Some(dir_id) = checkout_text_prepare_ensured(target_dir) else {
+        return CheckoutWrite { miss: .Some("presentations directory unavailable") }
+    }
+    let saved = checkout_text_write_pages(
+        policy, catalog, sites, files, changed, has_std_sources, order,
+        |key_name: str, wire: [u8]| -> CheckoutWrite { checkout_text_write_frame(target_dir, pdir, dir_id, key_name, wire) },
+    )
+    if saved.miss is .Some { return saved }
+    let written = saved.written
+    if prune is .Keep { return CheckoutWrite { written } }
+    if !checkout_text_same_dir(target_dir, pdir, dir_id) {
+        return CheckoutWrite { written, miss: .Some("presentations directory changed") }
+    }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(pdir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    for ent in entries {
+        if !(ent.kind is std.sys.FileKind.File) { continue }
+        if !checkout_text_page_name(ent.name) { continue }
+        if active.contains_str(ent.name) { continue }
+        if !checkout_text_same_dir(target_dir, pdir, dir_id) {
+            return CheckoutWrite { written, miss: .Some("presentations directory changed") }
+        }
+        let victim = "${pdir}/${ent.name}"
+        if (try std.sys.Fs.lstat(victim)).ok() is .Some(vst) && vst.kind is std.sys.FileKind.File {
+            std.sys.Fs.remove(victim) ?? ()
+        }
+    }
+    CheckoutWrite { written }
+}
+
+/// Reuse the mounted library's authenticated, request-independent source pairs.
+/// Their item line and trap line are different when an item has documentation.
+fn checkout_text_library(mut sites: ImportSites, lib: QueryStd, std_cache: Option<str>) -> bool needs { std.sys.Fs } {
+    if lib.k2 && !lib.sources.is_zero() {
+        let bundle = std_bundle(lib.dir, lib.key)
+        let (_, raw) = blood.store_v2.read_bounded("$bundle/std.sources", STD_PACK_LIMIT) ?? return false
+        if blood_core.digest(STD_SOURCES_DOMAIN, raw.view_of()) != lib.sources { return false }
+        let sources = blood_core.unpacked_within<blood.ingest.FrozenLookup<blood_core.DefName, ItemSource>>(raw, STD_PACK_LIMIT) ?? return false
+        sites.library.sources = move sources
+        return true
+    }
+    let dir = if lib.dir != "" { std_bundle(lib.dir, lib.key) } else { std.path.parent(std_cache ?? return false) ?? return false }
+    let dir = if std.sys.Fs.exists("$dir/std.sources") ?? false { dir } else { std.path.parent(std_cache ?? return false) ?? return false }
+    let opened: Option<blood.store_v2.StdGenesis> = try blood.store_v2.StdGenesis.open(dir, lib.key, blood.query.LIBRARY_WRITER)
+    let g = opened ?? return false
+    let tables = read_std_tables(dir, true) ?? return false
+    if tables.catalog != g.catalog() { return false }
+    let table = blood_core.unpacked_within<StdNames>(tables.names, STD_PACK_LIMIT) ?? return false
+    if blood_core.digest(STD_SOURCES_DOMAIN, tables.sources) != table.summary.sources { return false }
+    let sources = blood_core.unpacked_within<blood.ingest.FrozenLookup<blood_core.DefName, ItemSource>>(tables.sources, STD_PACK_LIMIT) ?? return false
+    sites.library.sources = move sources
+    true
+}
+
+/// Load only the pages of the named files for a diagnostic consumer.
+fn checkout_text_load_paths(dir: str, policy: blood_core.ContentDigest, catalog: blood_core.ContentDigest, files: Map<str, blood_core.ContentDigest>, paths: Set<str>, mut sites: ImportSites) -> bool needs { std.sys.Fs } {
+    if paths.len() == 0u64 { return true }
+    let pages: Vec<CheckoutText> = Vec.with_capacity(paths.len())
+    let any_mounted = false
+    let pdir = checkout_text_dir(dir)
+    let key_buf: Vec<u8> = Vec.with_capacity_u8(256u64)
+    let key_hasher = std.hash.Blake3.derive_key_from_cv(CHECKOUT_TEXT_PATH_CV)
+    for path in paths.items_view() {
+        let source = files.get_cloned_str(path) ?? return false
+        let page = checkout_text_load_page_with(dir, pdir, policy, catalog, path, source, mut key_buf, mut key_hasher) ?? return false
+        if page.mounted { any_mounted = true }
+        pages.push(move page)
+    }
+    if any_mounted { sites.origin = .Mounted }
+    checkout_text_merge_all(mut sites, move pages)
+    true
+}
+
+/// Map diagnostic names to the logical files whose pages carry their spans.
+fn checkout_text_issue_paths(dir: str, slot: CatalogSlot, catalog: blood_core.ContentDigest, names: Set<blood_core.DefName>) -> Option<Set<str>> needs { std.sys.Fs } {
+    let table = checkout_directory_or_accepted(dir, slot, catalog) ?? return .None
+    let paths = Set.new<str>()
+    let found = Set.with_capacity<blood_core.DefName>(names.len())
+    for d in table.declarations {
+        if names.contains(d.name) {
+            if d.path == "" { return .None }
+            let _ = paths.insert_str_view(d.path)
+            if !found.contains(d.name) { let _ = found.insert(d.name.clone()) }
+        }
+    }
+    if found.len() != names.len() { return .None }
+    .Some(move paths)
+}
+
+/// Restore only untouched files. A line edit changes every later anchor in its
+/// file, even when not a single definition changed its semantic form. A clean
+/// check reads no page at all; `LazySource` restores only mounted library
+/// sources up front so callers can load untouched pages on demand via
+/// `checkout_text_load_paths`; diagnostics load just the pages they name.
+fn checkout_text_restore(dir: str, policy: blood_core.ContentDigest, catalog: blood_core.ContentDigest, demand: CheckoutTextUse, lib: QueryStd, std_cache: Option<str>, changed: blood.ingest.IngestDelta, files: Map<str, blood_core.ContentDigest>, mut sites: ImportSites) -> bool needs { std.sys.Fs } {
+    if demand is .Image { return true }
+    let pcap = if changed.ops.len() < files.len() + 1u64 { changed.ops.len() } else { files.len() + 1u64 }
+    let paths = Set.with_capacity<str>(pcap)
+    for op in changed.ops {
+        let .Upsert { unit } = op else { return false }
+        let _ = paths.insert_str_view(unit.path)
+    }
+    if demand is .Check { return true }
+    if demand is .LazySource {
+        if checkout_text_mounted(sites, lib) {
+            if !checkout_text_library(mut sites, lib, std_cache) { return false }
+            sites.origin = .Mounted
+        }
+        return true
+    }
+    let rem = if files.len() > paths.len() { files.len() - paths.len() } else { 0u64 }
+    let pages: Vec<CheckoutText> = Vec.with_capacity(rem)
+    let any_mounted = checkout_text_mounted(sites, lib)
+    if files.len() != 0u64 {
+        let pdir = checkout_text_dir(dir)
+        let key_buf: Vec<u8> = Vec.with_capacity_u8(256u64)
+        let key_hasher = std.hash.Blake3.derive_key_from_cv(CHECKOUT_TEXT_PATH_CV)
+        let fkeys = files.keys_view()
+        let fvals = files.values_view()
+        for i: u64 in 0..fkeys.len() {
+            if paths.contains_str(fkeys[i]) { continue }
+            let page = checkout_text_load_page_with(dir, pdir, policy, catalog, fkeys[i], fvals[i], mut key_buf, mut key_hasher) ?? return false
+            if page.mounted { any_mounted = true }
+            pages.push(move page)
+        }
+    }
+    if any_mounted {
+        if demand is .Source && !checkout_text_library(mut sites, lib, std_cache) { return false }
+        sites.origin = .Mounted
+    }
+    checkout_text_merge_all(mut sites, move pages)
+    true
+}

@@ -1,0 +1,501 @@
+namespace csv
+
+/// Counting and indexing inspect the same masks. Only an index needs to
+/// visit individual row starts, and only in a block containing a checkpoint.
+priv trait Checkpoints {
+    fn enabled(out: Self) -> bool
+    fn append(mut out: Self, offset: u64)
+}
+
+impl Checkpoints for NoopSink {
+    @inline fn enabled(_out: Self) -> bool { false }
+    @inline fn append(mut _out: Self, _offset: u64) {}
+}
+
+impl Checkpoints for Vec<u64> {
+    @inline fn enabled(_out: Self) -> bool { true }
+    @inline fn append(mut out: Self, offset: u64) { out.push(offset) }
+}
+
+@derive(Copy)
+priv struct CheckpointCursor { priv next: u64, priv stride: u64, priv base: u64 }
+
+@inline
+@overflow(wrap)
+priv fn record_checkpoint<I: Checkpoints>(mut cursor: CheckpointCursor, mut out: I, row: u64, start: u64) {
+    if Checkpoints.enabled(out) && row == cursor.next {
+        Checkpoints.append(mut out, cursor.base + start)
+        cursor.next += cursor.stride
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn block_checkpoints<I: Checkpoints>(mut cursor: CheckpointCursor, mut out: I, data: [u8], base: u64, lf: u64, cr: u64, ends: u64, rows: u64, start: u64) {
+    if !Checkpoints.enabled(out) || cursor.next >= rows + ends.popcount() { return }
+    let nl = ends
+    let at = start
+    let row = rows
+    while nl != 0 {
+        record_checkpoint(mut cursor, mut out, row, at)
+        let bit = nl.trailing_zeros() & 63
+        at = next_after_nl_masks(data, lf, cr, bit, base + bit)
+        row += 1
+        nl = nl.clear_lowest()
+    }
+}
+
+priv fn count_tail_exact<I: Checkpoints>(data: [u8], from: u64, from_line: u64, o: Options, rows_in: u64, eof: bool, mut cursor: CheckpointCursor, mut out: I) -> CountResult fails { Error } {
+    let cur = Cursor.new(from, from_line)
+    let skip = NoopSink {}
+    let rows = rows_in
+    while cur.at < data.len {
+        let at = cur.at
+        let line = cur.line
+        let step = try { cur.scan_row(data, exact_line_opts(o), mut skip)? } catch {
+            Error.UnclosedQuote { line: opening, offset } => {
+                if eof { fail Error.UnclosedQuote { line: opening, offset } }
+                break
+            },
+            e => fail e,
+        }
+        if step is .None { break }
+        if !row_is_complete(data, cur.at, o, eof) {
+            return CountResult { consumed: at, rows, line }
+        }
+        record_checkpoint(mut cursor, mut out, rows, at)
+        rows += 1
+    }
+    CountResult { consumed: cur.at, rows, line: cur.line }
+}
+
+/// Branchless 64-byte RFC 4180 quoted/mixed record counter using raw `u64` carries and deferred
+/// `row_start` extraction per cap-safe burst.
+@overflow(wrap)
+priv fn count_quoted_burst<L: LinePolicy, C: CrMode, I: Checkpoints>(
+    data: [u8], start_at: u64, start_line: u64, stop_in: u64, dch: u8, qch: u8, limit: u64, max_rows: u64,
+    lines: L, crm: C, cap_mode: I,
+) -> (u64, u64, u64) {
+    if data.len < 64 { return (start_at, 0, start_line) }
+    let track = LinePolicy.enabled(lines); let allow_cr = CrMode.allow(crm); let capped = Checkpoints.enabled(cap_mode)
+    let lim64 = data.len - 64
+    let stop_lim = if stop_in < lim64 { stop_in } else { lim64 }
+    let base = start_at; let row_start = start_at; let rows: u64 = 0; let row_line = start_line; let lines_total = start_line
+    let prev_in_q: u64 = 0; let prev_sep: u64 = 1; let prev_close: u64 = 0; let prev_cr: u64 = 0; let prev_acr: u64 = 0
+    let span = limit - 128
+    while base <= stop_lim && row_start <= stop_lim {
+        let burst_end = if stop_lim - row_start > span { row_start + span } else { stop_lim }
+        if base > burst_end { break }
+        let last_nl_base: u64 = 0; let last_nl_mask: u64 = 0; let last_rlf: u64 = 0; let last_rcr: u64 = 0
+        let last_anl: u64 = 0; let last_lprev: u64 = 0; let bailed = false
+        while base <= burst_end && base <= lim64 {
+            let v = std.simd.u8x64.load(data, base)
+            let crv = v == '\r'
+            if !allow_cr && crv.any() { bailed = true; break }
+            let q = (v == qch).bitmask(); let lf = (v == '\n').bitmask(); let d = (v == dch).bitmask()
+            let in_q = prefix_xor_carry(q, prev_in_q); let unq = ~in_q
+            let rlf = lf & unq
+            let cr: u64 = if allow_cr { crv.bitmask() } else { 0 }
+            let rcr: u64 = if allow_cr { cr & unq } else { 0 }
+            let rsep = (d & unq) | rlf | rcr
+            let q_open = q & in_q; let q_close = q & unq
+            if quote_faults(q_open, rsep, prev_sep, (q_close << 1) | prev_close) != 0 { bailed = true; break }
+            let rec_end = if allow_cr { rcr | (rlf & ~((rcr << 1) | prev_cr)) } else { rlf }
+            let add = rec_end.popcount()
+            if capped && add > max_rows - rows { bailed = true; break }
+            rows += add
+            let has = rec_end != 0
+            last_nl_base = if has { base } else { last_nl_base }
+            last_nl_mask = if has { rec_end } else { last_nl_mask }
+            if allow_cr { last_rlf = if has { rlf } else { last_rlf }; last_rcr = if has { rcr } else { last_rcr } }
+            if track {
+                let prev_tot = lines_total
+                let anl = if allow_cr { cr | (lf & ~((cr << 1) | prev_acr)) } else { lf }
+                lines_total = prev_tot + anl.popcount()
+                last_anl = if has { anl } else { last_anl }; last_lprev = if has { prev_tot } else { last_lprev }
+            }
+            prev_in_q = 0u64.wrapping_sub(in_q >> 63); prev_sep = rsep >> 63; prev_close = q_close >> 63
+            if allow_cr { prev_cr = rcr >> 63; if track { prev_acr = cr >> 63 } }
+            base += 64
+        }
+        if last_nl_mask == 0 { break }
+        let top = 63 - last_nl_mask.leading_zeros()
+        row_start = if allow_cr { next_after_nl_masks(data, last_rlf, last_rcr, top, last_nl_base + top) } else { last_nl_base + top + 1 }
+        if track { row_line = last_lprev + (last_anl & (top + 1).mask_below()).popcount() }
+        if bailed { break }
+    }
+    (row_start, rows, row_line)
+}
+
+/// Pure linear 64-byte structural bitmask record counter with zero per-field dispatch or unescaping.
+/// Uses 256B and 64B quote-free SIMD newline-popcount fast paths whenever `has_quote == 0`.
+@overflow(wrap)
+priv fn count_rows_core<L: LinePolicy, I: Checkpoints>(data: [u8], start_at: u64, start_line: u64, o: Options, eof: bool, lines: L, mut cursor: CheckpointCursor, mut out: I) -> CountResult fails { Error } {
+    if start_at >= data.len { return CountResult { consumed: start_at, rows: 0, line: start_line } }
+    let track_line = LinePolicy.enabled(lines)
+    let indexing = Checkpoints.enabled(out)
+    let rem_total = data.len - start_at
+    if is_bad_opts(rem_total, o) || (!eof && rem_total < 65) {
+        return count_tail_exact(data, start_at, start_line, o, 0, eof, mut cursor, mut out)?
+    }
+    let dch = o.delimiter; let qch = o.quote; let strict = o.strict_quotes
+    let max_field = o.max_field_bytes; let max_fields = o.max_fields_per_row
+    let field_lim = max_field - 64
+    let stop_lim = if eof { data.len - 64 } else { data.len - 65 }
+    let base = start_at
+    let row_start = start_at
+    let last_sep_pos = start_at
+    let row_fields: u64 = 0
+    let rows: u64 = 0
+    let row_line = start_line
+    let lines_total = start_line
+    let anchor = LineOrigin { at: start_at, line: start_line }
+    let carry: QuoteCarry = .Closed
+    let flags: u64 = F_SEP
+    let qfree = false; let saw_quote = false
+    let burst_lim = if max_field < max_fields { max_field } else { max_fields }
+    if (!indexing || cursor.next > 0) && burst_lim > 128 && base <= stop_lim {
+        let sniff_end = if data.len - base > 512 { base + 512 } else { data.len }
+        if std.bytes.find_byte(data, base, sniff_end, qch) < sniff_end {
+            saw_quote = true
+            let has_cr = std.bytes.find_byte(data, base, sniff_end, '\r') < sniff_end
+            let max_r = if indexing { cursor.next } else { ALL }
+            let (rs, r_add, rl) = if has_cr { count_quoted_burst(data, base, row_line, stop_lim, dch, qch, burst_lim, max_r, lines, AnyCr {}, out) }
+                                  else { count_quoted_burst(data, base, row_line, stop_lim, dch, qch, burst_lim, max_r, lines, NoCr {}, out) }
+            if r_add > 0 {
+                base = rs; row_start = rs; last_sep_pos = rs; rows += r_add
+                if track_line { row_line = rl; lines_total = rl }
+            }
+        }
+    }
+
+    while base <= stop_lim {
+        // 256-byte quote-free / CR-free SIMD newline popcount burst (adaptive: only after a clean 64B block).
+        if qfree && carry is .Closed && (flags & (F_PCR | F_ACR)) == 0 && base + 256 <= stop_lim + 1
+            && max_fields > 256 && row_fields < max_fields - 256
+            && max_field > 320 && base - last_sep_pos <= max_field - 320
+        {
+            let b0 = std.simd.u8x64.load(data, base)
+            let b1 = std.simd.u8x64.load(data, base + 64)
+            let b2 = std.simd.u8x64.load(data, base + 128)
+            let b3 = std.simd.u8x64.load(data, base + 192)
+            let qv = (b0 == qch) | (b1 == qch) | (b2 == qch) | (b3 == qch)
+            let crv = (b0 == '\r') | (b1 == '\r') | (b2 == '\r') | (b3 == '\r')
+            if !(qv | crv).any() {
+                let lf0 = (b0 == '\n').bitmask()
+                let lf1 = (b1 == '\n').bitmask()
+                let lf2 = (b2 == '\n').bitmask()
+                let lf3 = (b3 == '\n').bitmask()
+                let add = lf0.popcount() + lf1.popcount() + lf2.popcount() + lf3.popcount()
+                if !indexing || cursor.next >= rows + add {
+                    if add != 0 {
+                        rows += add
+                        if track_line { lines_total += add; row_line = lines_total }
+                        let last_pos: u64 = if lf3 != 0 {
+                            base + 192 + (63 - lf3.leading_zeros()) + 1
+                        } else if lf2 != 0 {
+                            base + 128 + (63 - lf2.leading_zeros()) + 1
+                        } else if lf1 != 0 {
+                            base + 64 + (63 - lf1.leading_zeros()) + 1
+                        } else {
+                            base + (63 - lf0.leading_zeros()) + 1
+                        }
+                        row_start = last_pos
+                        last_sep_pos = last_pos
+                        row_fields = (base + 256) - last_pos
+                    } else {
+                        row_fields += 256
+                    }
+                    flags = if (lf3 >> 63) != 0 || data[base + 255] == dch { F_SEP } else { 0 }
+                    base += 256
+                    continue
+                }
+            }
+            qfree = false
+        }
+        if carry is .Inside && last_sep_pos + 64 <= base && base - last_sep_pos <= field_lim {
+            let (nb, add_l, nacr) = skip_quoted_64(data, base, last_sep_pos, stop_lim, field_lim, qch, (flags >> 3) & 1, track_line)
+            if nb != base {
+                if track_line { lines_total += add_l }
+                flags = nacr << 3
+                base = nb
+                if base > stop_lim { break }
+            }
+        }
+        if indexing && saw_quote && !qfree && carry is .Closed && row_start == base && (flags & (F_PCR | F_ACR)) == 0
+            && burst_lim > 128 && cursor.next > rows && cursor.next - rows >= 16
+        {
+            let (rs, r_add, rl) = count_quoted_burst(data, base, row_line, stop_lim, dch, qch, burst_lim, cursor.next - rows, lines, NoCr {}, out)
+            if r_add > 0 {
+                base = rs; row_start = rs; last_sep_pos = rs; rows += r_add
+                if track_line { row_line = rl; lines_total = rl }
+                continue
+            }
+        }
+        let v = std.simd.u8x64.load(data, base)
+        let q = (v == qch).bitmask()
+        if indexing && q != 0 { saw_quote = true }
+        let lf = (v == '\n').bitmask()
+        let cr = (v == '\r').bitmask()
+
+        // 64-byte quote-free / CR-free fast path (skips delimiter SIMD compare completely).
+        if carry is .Closed && (flags & (F_PCR | F_ACR)) == 0 && (q | cr) == 0
+            && max_fields > 64 && row_fields < max_fields - 64
+            && base - last_sep_pos <= field_lim
+        {
+            if lf != 0 {
+                block_checkpoints(mut cursor, mut out, data, base, lf, 0, lf, rows, row_start)
+                let add = lf.popcount()
+                rows += add
+                if track_line { lines_total += add; row_line = lines_total }
+                let top = 63 - lf.leading_zeros()
+                row_start = base + top + 1
+                last_sep_pos = row_start
+                row_fields = 63 - top
+            } else {
+                row_fields += 64
+            }
+            flags = if (lf >> 63) != 0 || data[base + 63] == dch { F_SEP } else { 0 }
+            qfree = true
+            base += 64
+            continue
+        }
+        qfree = false
+
+        let delim = (v == dch).bitmask()
+        let prev_sep = (flags >> 1) & 1
+        let prev_cr = (flags >> 2) & 1
+
+        let real_d = delim
+        let real_lf = lf
+        let real_cr = cr
+        let next_carry: QuoteCarry = .Closed
+        let bad: u64 = 0
+
+        if !(carry is .Closed && plain_quotes(q, delim | lf | cr, prev_sep, strict)) {
+            let step = quote_block_step(BlockMasks { delim, quote: q, lf, cr }, carry)
+            real_d = step.real_delim
+            real_lf = step.real_lf
+            real_cr = step.real_cr
+            bad = quote_faults(step.q_open, step.real_sep, prev_sep, step.after_q_close)
+            next_carry = step.next
+        }
+
+        // Fast LF-only quoted path (no CR, conservative bounds well inside limits).
+        if bad == 0 && cr == 0 && (flags & (F_PCR | F_ACR)) == 0
+            && max_fields > 64 && row_fields < max_fields - 64
+            && base - last_sep_pos <= field_lim
+        {
+            let real_sep = real_d | real_lf
+            let prev_total = lines_total
+            if track_line && lf != 0 { lines_total = prev_total + lf.popcount() }
+            if real_lf != 0 {
+                block_checkpoints(mut cursor, mut out, data, base, real_lf, 0, real_lf, rows, row_start)
+                rows += real_lf.popcount()
+                let top = 63 - real_lf.leading_zeros()
+                if track_line {
+                    row_line = if lf == real_lf { lines_total } else { prev_total + (lf & (top + 1).mask_below()).popcount() }
+                }
+                row_start = base + top + 1
+                row_fields = 63 - top
+            } else {
+                row_fields += 64
+            }
+            if real_sep != 0 { last_sep_pos = base }
+            carry = next_carry
+            flags = (real_sep >> 63) << 1
+            base += 64
+            continue
+        }
+
+        let d_cnt = real_d.popcount()
+        let field_over = base > last_sep_pos && base - last_sep_pos > field_lim
+        let cols_over = row_fields + d_cnt >= max_fields
+        if bad != 0 || field_over || cols_over {
+            let exact = if track_line { row_line } else { line_at(data, anchor.at, anchor.line, row_start) }
+            let cur_tmp = Cursor.new(row_start, exact); let skip = NoopSink {}
+            let stepped: Option<Row> = try {
+                cur_tmp.scan_row(data, exact_line_opts(o), mut skip)?
+            } catch {
+                Error.UnclosedQuote { line, offset } => {
+                    if !eof {
+                        return CountResult { consumed: row_start, rows, line: row_line }
+                    }
+                    fail Error.UnclosedQuote { line, offset }
+                },
+                e => fail e,
+            }
+            match stepped {
+                .None => return CountResult { consumed: row_start, rows, line: row_line },
+                .Some(r) => {
+                    if !row_is_complete(data, r.next, o, eof) {
+                        return CountResult { consumed: row_start, rows, line: row_line }
+                    }
+                    record_checkpoint(mut cursor, mut out, rows, row_start)
+                    rows += 1
+                    row_start = r.next
+                    if track_line {
+                        row_line = r.line
+                        lines_total = r.line
+                    } else {
+                        anchor = LineOrigin { at: r.next, line: r.line }
+                    }
+                    last_sep_pos = r.next
+                    row_fields = 0
+                    carry = .Closed
+                    flags = F_SEP
+                    base = r.next
+                    continue
+                },
+            }
+        }
+
+        let real_sep = real_d | real_lf | real_cr
+        let rec_end = real_cr | (real_lf & ~((real_cr << 1) | prev_cr))
+        let prev_total = lines_total
+        let all_nl = if track_line { cr | (lf & ~((cr << 1) | ((flags >> 3) & 1))) } else { 0 }
+        if track_line { lines_total = prev_total + all_nl.popcount() }
+        if rec_end != 0 {
+            block_checkpoints(mut cursor, mut out, data, base, real_lf, real_cr, rec_end, rows, row_start)
+            rows += rec_end.popcount()
+            let top = 63 - rec_end.leading_zeros()
+            if track_line {
+                row_line = prev_total + (all_nl & (top + 1).mask_below()).popcount()
+            }
+            row_start = next_after_nl_masks(data, real_lf, real_cr, top, base + top)
+            row_fields = (real_d & (ALL << (top & 63))).popcount()
+        } else {
+            row_fields += d_cnt
+        }
+        if real_sep != 0 {
+            last_sep_pos = base + (63 - real_sep.leading_zeros()) + 1
+        }
+        carry = next_carry
+        flags = ((real_sep >> 63) << 1) | ((real_cr >> 63) << 2) | ((cr >> 63) << 3)
+        base += 64
+    }
+
+    if indexing || !eof {
+        return count_tail_exact(data, row_start, row_line, o, rows, eof, mut cursor, mut out)?
+    }
+
+    let rem = data.len - base
+    if rem == 0 {
+        if carry is .Inside || (row_start < data.len && data.len - last_sep_pos > max_field) {
+            let from_line = if track_line { row_line } else { line_at(data, anchor.at, anchor.line, row_start) }
+            return count_tail_exact(data, row_start, from_line, o, rows, true, mut cursor, mut out)?
+        }
+        if row_start < data.len {
+            rows += 1
+            if track_line { row_line = lines_total }
+        }
+        return CountResult { consumed: data.len, rows, line: row_line }
+    }
+
+    let tail: [u8; 64] = [0u8; 64]
+    for i in 0..rem { tail[i] = data[base + i] }
+    let vt = std.simd.u8x64.from_array(tail)
+    let live = rem.mask_below()
+    let delim = (vt == dch).bitmask() & live
+    let q = (vt == qch).bitmask() & live
+    let lf = (vt == '\n').bitmask() & live
+    let cr = (vt == '\r').bitmask() & live
+    let prev_sep = (flags >> 1) & 1
+    let prev_cr = (flags >> 2) & 1
+    let step = quote_block_step(BlockMasks { delim, quote: q, lf, cr }, carry)
+    let real_d = step.real_delim
+    let real_lf = step.real_lf
+    let real_cr = step.real_cr
+    let real_sep = step.real_sep
+
+    let after_q_close = step.after_q_close & live
+    let bad = quote_faults(step.q_open, real_sep, prev_sep, after_q_close)
+    let end_in_q = step.next is .Inside
+    let field_over = base > last_sep_pos && base - last_sep_pos > field_lim
+    let cols_over = row_fields + real_d.popcount() >= max_fields
+    if bad != 0 || end_in_q || field_over || cols_over {
+        let from_line = if track_line { row_line } else { line_at(data, anchor.at, anchor.line, row_start) }
+        return count_tail_exact(data, row_start, from_line, o, rows, true, mut cursor, mut out)?
+    }
+    let rec_end = real_cr | (real_lf & ~((real_cr << 1) | prev_cr))
+    if track_line {
+        let all_nl = cr | (lf & ~((cr << 1) | ((flags >> 3) & 1)))
+        lines_total += all_nl.popcount()
+    }
+    if rec_end != 0 {
+        rows += rec_end.popcount()
+        let top = 63 - rec_end.leading_zeros()
+        row_start = next_after_nl_masks(data, real_lf, real_cr, top, base + top)
+    }
+    if row_start < data.len {
+        rows += 1
+    }
+    CountResult { consumed: data.len, rows, line: if track_line { lines_total } else { row_line } }
+}
+
+/// Record checkpoint byte offsets in `offsets` for every row `r` with `(row_base + r) % stride == 0`
+/// using the 64-byte SIMD structural scanner (and quote-free newline popcount fast path).
+/// When `eof` is `false`, stops cleanly before any potentially split trailing record.
+@overflow(wrap)
+pub fn index_rows_prefix(
+    data: [u8],
+    start_at: u64,
+    start_line: u64,
+    o: Options,
+    eof: bool,
+    stride: u64,
+    row_base: u64,
+    abs_base: u64,
+    mut offsets: Vec<u64>,
+) -> CountResult fails { Error } {
+    if stride == 0 || start_at >= data.len {
+        return CountResult { consumed: start_at, rows: 0, line: start_line }
+    }
+    let rem = row_base % stride
+    let cursor = CheckpointCursor { next: if rem == 0 { 0 } else { stride - rem }, stride, base: abs_base }
+    count_rows_core(data, start_at, start_line, o, eof, EagerLinePolicy {}, mut cursor, mut offsets)?
+}
+
+@inline
+priv fn count_only<L: LinePolicy>(data: [u8], at: u64, line: u64, opts: Options, eof: bool, lines: L) -> CountResult fails { Error } {
+    let cursor = CheckpointCursor { next: 0, stride: 0, base: 0 }
+    let skip = NoopSink {}
+    count_rows_core(data, at, line, opts, eof, lines, mut cursor, mut skip)?
+}
+
+/// Count complete records starting at `at` (1-based `line`) for chunked streaming counters.
+/// When `eof` is `false`, stops at a safe row boundary before any potentially split trailing record.
+pub fn count_rows_prefix(data: [u8], at: u64, line: u64, opts: Options, eof: bool) -> CountResult fails { Error } {
+    count_only(data, at, line, opts, eof, EagerLinePolicy {})?
+}
+
+/// How many records `data` holds, with zero heap allocation. Quoted newlines are not records.
+@overflow(wrap)
+pub fn count_rows(data: [u8], opts: Options) -> u64 fails { Error } {
+    let n = data.len
+    if n == 0 { return 0 }
+    if can_probe(opts) {
+        let qch = opts.quote
+        if n < 256 && n <= opts.max_field_bytes && n < opts.max_fields_per_row {
+            let (cut, rows, hit_end) = plain_count_prefix(data, qch)
+            if hit_end {
+                return if data[n - 1] == '\n' { rows } else { rows + 1 }
+            }
+            if cut > 0 {
+                return rows + count_only(data, cut, 1 + rows, opts, true, LazyLinePolicy {})?.rows
+            }
+        } else if n >= 256 {
+            let hit = std.bytes.find_byte2(data, 0, 256, qch, '\r')
+            if hit == 256 || (data[hit] == '\r' && std.bytes.find_byte(data, hit, 256, qch) == 256) {
+                let has_cr = hit < 256
+                let end = bounded_end(data, opts, has_cr)
+                if end > 0 {
+                    let (cut, rows, _) = if has_cr { plain_count_crlf_prefix(data[0..end], qch) } else { plain_count_prefix(data[0..end], qch) }
+                    if cut == n { return rows }
+                    if cut > 0 { return rows + count_only(data, cut, 1 + rows, opts, true, LazyLinePolicy {})?.rows }
+                }
+            }
+        }
+    }
+    count_only(data, 0, 1, opts, true, LazyLinePolicy {})?.rows
+}

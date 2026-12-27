@@ -1,0 +1,2434 @@
+namespace tree_sitter
+
+@derive(Copy)
+priv struct StackSlot {
+    priv state: u16,
+    priv pending: bool,
+    priv subtree: u32,
+}
+
+@derive(Copy)
+priv struct ReuseEntry {
+    priv node_id: u32,
+    priv child_index: u32,
+    priv byte_offset: u32,
+}
+
+@derive(Copy)
+priv struct LexResult {
+    priv found: bool,
+    priv symbol: u16,
+    priv token_start: u32,
+    priv token_end: u32,
+    priv lookahead_end: u32,
+    priv end_pos: u32,
+    priv pe: PointExtent,
+}
+
+@derive(Copy)
+priv struct ErrorStatus {
+    priv cost: u32,
+    priv node_count: u32,
+    priv dyn_prec: i32,
+    priv is_in_error: bool,
+}
+
+priv const CMP_TAKE_LEFT: u8 = 0
+priv const CMP_PREFER_LEFT: u8 = 1
+priv const CMP_NONE: u8 = 2
+priv const CMP_PREFER_RIGHT: u8 = 3
+priv const CMP_TAKE_RIGHT: u8 = 4
+
+priv const U32_MAX: u32 = 4294967295
+priv const MAX_ZERO_WIDTH_STEPS: u32 = 4096
+
+pub struct Parser {
+    priv stack: Vec<StackSlot>,
+    pub det_last_ext: u32,
+    pub gss: Gss,
+    pub scanner: ExtScanner,
+    pub ext_buf: Vec<u8>,
+    pub cache_token: u32,
+    pub cache_pos: u32,
+    pub cache_last_ext: u32,
+    priv reuse: Vec<ReuseEntry>,
+    pub reuse_last_ext: u32,
+    pub trailing_extras: Vec<u32>,
+    pub trailing_extras2: Vec<u32>,
+    pub tmp_children: Vec<u32>,
+    pub bal_stack: Vec<u32>,
+    pub rot_stack: Vec<u32>,
+    priv bal_roots: Vec<u32>,
+    priv cur_first_new: u32,
+    priv glr_deep_rep: bool,
+    pub edit_stack: Vec<CowEditEntry>,
+    pub cmp_stack: Vec<u32>,
+    pub cmp_left: Vec<u32>,
+    pub cmp_right: Vec<u32>,
+    pub cmp_rep: Vec<u32>,
+    pub compact: CompactScratch,
+    pub finished_tree: u32,
+    pub accept_count: u32,
+    /// Count of subtrees reused during the most recent parse.
+    pub last_reused_nodes: u64,
+    /// Count of tokens freshly lexed during the most recent parse.
+    pub last_lexed_tokens: u64,
+}
+
+pub fn parser_new() -> Parser {
+    Parser {
+        stack: Vec.with_capacity<StackSlot>(128),
+        det_last_ext: NODE_NONE,
+        gss: gss_new(),
+        scanner: ExtScanner { kind: .None },
+        ext_buf: Vec.new<u8>(),
+        cache_token: NODE_NONE,
+        cache_pos: 0,
+        cache_last_ext: NODE_NONE,
+        reuse: Vec.with_capacity<ReuseEntry>(64),
+        reuse_last_ext: NODE_NONE,
+        trailing_extras: Vec.with_capacity<u32>(8),
+        trailing_extras2: Vec.with_capacity<u32>(8),
+        tmp_children: Vec.with_capacity<u32>(16),
+        bal_stack: Vec.with_capacity<u32>(128),
+        rot_stack: Vec.with_capacity<u32>(64),
+        bal_roots: Vec.with_capacity<u32>(64),
+        cur_first_new: 0,
+        glr_deep_rep: false,
+        edit_stack: Vec.with_capacity<CowEditEntry>(64),
+        cmp_stack: Vec.new<u32>(),
+        cmp_left: Vec.new<u32>(),
+        cmp_right: Vec.new<u32>(),
+        cmp_rep: Vec.new<u32>(),
+        compact: compact_scratch_new(),
+        finished_tree: NODE_NONE,
+        accept_count: 0,
+        last_reused_nodes: 0,
+        last_lexed_tokens: 0,
+    }
+}
+
+pub fn parser_set_scanner(mut p: Parser, lang: Language) -> bool {
+    if !ext_scanner_is_supported(lang) {
+        p.scanner = ExtScanner { kind: .None }
+        return false
+    }
+    p.scanner = ext_scanner_for_lang(lang)
+    true
+}
+
+@cold
+priv fn scan_span_extent_long(src: [u8], from: u64, to: u64) -> (u32, u32) {
+    let first: u64 = std.bytes.find_byte(src, from, to, 10u8)
+    if first >= to { return (0u32, (to - from).to_u32()) }
+    let rows: u64 = std.bytes.count_byte(src[first..to], 10u8)
+    let last_rel: u64 = std.bytes.rfind_byte(src[first..to], 10u8) ?? 0u64
+    (rows.to_u32(), (to - (first + last_rel + 1u64)).to_u32())
+}
+
+@inline
+priv fn scan_span_extent(src: [u8], from: u64, to: u64) -> (u32, u32) {
+    if from >= to { return (0u32, 0u32) }
+    if to - from >= 24u64 { return scan_span_extent_long(src, from, to) }
+    let r: u32 = 0u32
+    let c: u32 = 0u32
+    let i: u64 = from
+    while i < to {
+        if src[i] == 10u8 { r += 1u32; c = 0u32 } else { c += 1u32 }
+        i += 1u64
+    }
+    (r, c)
+}
+
+priv fn point_extent_for_span(src: [u8], base: u32, tok_start: u32, tok_end: u32) -> PointExtent {
+    let b: u64 = base.to_u64()
+    let ts: u64 = tok_start.to_u64()
+    let te: u64 = tok_end.to_u64()
+    let (pr, pc) = scan_span_extent(src, b, ts)
+    let sfrom: u64 = if b < ts { ts } else { b }
+    let (sr, sc) = scan_span_extent(src, sfrom, te)
+    PointExtent { pad_row: pr, pad_col: pc, size_row: sr, size_col: sc }
+}
+
+@inline(always)
+priv fn finish_point_extent(
+    tok_start: u32,
+    tok_start_row: u32,
+    tok_start_ls: u32,
+    tok_end: u32,
+    tok_end_row: u32,
+    tok_end_ls: u32,
+) -> PointExtent {
+    let pad_col = tok_start - tok_start_ls
+    let end_col = tok_end - tok_end_ls
+    let size_row = if tok_end_row >= tok_start_row { tok_end_row - tok_start_row } else { 0 }
+    let size_col = if size_row > 0 {
+        end_col
+    } else if end_col >= pad_col {
+        end_col - pad_col
+    } else {
+        0
+    }
+    PointExtent {
+        pad_row: tok_start_row,
+        pad_col: pad_col,
+        size_row: size_row,
+        size_col: size_col,
+    }
+}
+
+@cold
+priv fn lex_eof_loop(dfa: LexDfa, st_in: u64, pos: u64, mut res_sym: u16, mut tok_end: u64, mut tok_start: u64) {
+    let st = st_in
+    let steps: u32 = 0
+    while true {
+        let act = dfa.states[st].eof_action
+        if act == LEX_NO_TRANS || steps >= dfa.state_count {
+            return
+        }
+        steps += 1
+        if (act & LEX_SKIP_FLAG) != 0 {
+            tok_start = pos
+        }
+        st = (act & LEX_STATE_MASK).to_u64()
+        let acc = dfa.states[st].accept_symbol
+        if acc != LEX_NO_ACCEPT {
+            res_sym = acc
+            tok_end = pos
+        }
+    }
+}
+
+@cold
+priv fn lex_non_ascii_step(dfa: LexDfa, src: [u8], pos: u64, st: u64) -> (u16, u64, bool) {
+    let ch = decode_utf8(src, pos)
+    let ls = dfa.states[st]
+    let act = ls.non_ascii_default
+    if act == LEX_USE_RANGES {
+        act = dfa_range_action(dfa, ls, ch.cp)
+    }
+    (act, ch.width.to_u64(), !ch.valid)
+}
+
+/// Advances past contiguous non-NUL ASCII bytes (1..=127) excluding `stop_b`, tracking newlines.
+@cold
+@overflow(wrap)
+priv fn lex_skip_ascii_1(src: [u8], pos0: u64, stop_b: u8, mut saw_nl: bool) -> u64
+    requires pos0 <= src.len
+    ensures { r => r >= pos0 && r <= src.len }
+{
+    let len: u64 = src.len
+    let p: u64 = pos0
+    if len - p >= 16u64 {
+        let lim: u64 = len - 16u64
+        while p <= lim {
+            let v: simd<u8, 16> = std.simd.u8x16.load(src, p)
+            let hit: simd<bool, 16> = ((v - 1u8) >= 127u8) | (v == stop_b)
+            let mask: u32 = hit.bitmask()
+            if mask != 0u32 {
+                let tz: u32 = mask.trailing_zeros()
+                if !saw_nl {
+                    let nlm: u32 = (v == 10u8).bitmask()
+                    if nlm != 0u32 && nlm.trailing_zeros() < tz { saw_nl = true }
+                }
+                return p + tz.to_u64()
+            }
+            if !saw_nl && (v == 10u8).any() { saw_nl = true }
+            p += 16u64
+        }
+    }
+    p
+}
+
+priv fn run_lex_dfa(dfa: LexDfa, src: [u8], start_pos: u32, start_lex_state: u16, skip_bom: bool) -> LexResult {
+    let len = src.len()
+    let pos = start_pos.to_u64()
+    let tok_start = pos
+    // Match ts_lexer_start: skip UTF-8 BOM at byte 0 (column still advances by 3 bytes).
+    if skip_bom && pos == 0 && len >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 {
+        pos = 3
+        tok_start = 3
+    }
+    let tok_end = tok_start
+    let res_sym: u16 = LEX_NO_ACCEPT
+    let st = start_lex_state.to_u64()
+    let saw_nl = false
+    let last_invalid = false
+    let accept = dfa.accept.view_of()
+    let ascii = dfa.ascii.view_of()
+
+    loop {
+        while pos < len {
+            let meta = accept[st]
+            let acc = (meta & 65535u32).to_u16()
+            if acc != LEX_NO_ACCEPT { res_sym = acc; tok_end = pos }
+            let b = src[pos]
+            if b >= 128u8 { break }
+            if meta >= 65536u32 {
+                let stop = (meta >> 16u32).to_u8()
+                if b != stop && b != 0u8 {
+                    let np = lex_skip_ascii_1(src, pos, stop, mut saw_nl)
+                    if np != pos {
+                        pos = np
+                        last_invalid = false
+                        continue
+                    }
+                }
+            }
+            let act = ascii[(st << 7u64) | b.to_u64()]
+            if act == LEX_NO_TRANS {
+                last_invalid = false
+                break
+            }
+            pos += 1u64
+            if b == 10u8 { saw_nl = true }
+            if (act & LEX_SKIP_FLAG) != 0u16 { tok_start = pos }
+            st = (act & LEX_STATE_MASK).to_u64()
+            last_invalid = false
+        }
+        if pos >= len {
+            let acc = (accept[st] & 65535u32).to_u16()
+            if acc != LEX_NO_ACCEPT { res_sym = acc; tok_end = pos }
+            lex_eof_loop(dfa, st, pos, mut res_sym, mut tok_end, mut tok_start)
+            break
+        }
+        if src[pos] < 128u8 {
+            break
+        }
+        let (act, width, invalid) = lex_non_ascii_step(dfa, src, pos, st)
+        last_invalid = invalid
+        if act == LEX_NO_TRANS { break }
+        pos += width
+        if (act & LEX_SKIP_FLAG) != 0u16 { tok_start = pos }
+        st = (act & LEX_STATE_MASK).to_u64()
+    }
+
+    let found = res_sym != LEX_NO_ACCEPT
+    if !found { res_sym = 0; tok_end = pos }
+    if tok_end < tok_start { tok_start = tok_end }
+    let ts32 = tok_start.to_u32()
+    let te32 = tok_end.to_u32()
+    let pe = if saw_nl {
+        point_extent_for_span(src, start_pos, ts32, te32)
+    } else {
+        PointExtent { pad_row: 0, pad_col: ts32 - start_pos, size_row: 0, size_col: te32 - ts32 }
+    }
+    let la_end = pos.to_u32() + 1 + if last_invalid { 4 } else { 0 }
+    LexResult {
+        found: found,
+        symbol: res_sym,
+        token_start: ts32,
+        token_end: te32,
+        lookahead_end: la_end,
+        end_pos: pos.to_u32(),
+        pe: pe,
+    }
+}
+
+priv fn run_kw_dfa(dfa: LexDfa, src: [u8], start_pos: u64) -> (u16, u64) {
+    let len = src.len()
+    let pos = start_pos
+    let tok_end = pos
+    let res_sym: u16 = LEX_NO_ACCEPT
+    let st: u64 = 0
+    let accept = dfa.accept.view_of()
+    let ascii = dfa.ascii.view_of()
+    while true {
+        let acc = (accept[st] & 65535u32).to_u16()
+        if acc != LEX_NO_ACCEPT {
+            res_sym = acc
+            tok_end = pos
+        }
+        if pos >= len {
+            let dummy_ts = start_pos
+            lex_eof_loop(dfa, st, pos, mut res_sym, mut tok_end, mut dummy_ts)
+            break
+        }
+        let b = src[pos]
+        if b < 128u8 {
+            let act = ascii[(st << 7u64) | b.to_u64()]
+            if act == LEX_NO_TRANS {
+                break
+            }
+            pos += 1u64
+            st = (act & LEX_STATE_MASK).to_u64()
+        } else {
+            let (act, width, _) = lex_non_ascii_step(dfa, src, pos, st)
+            if act == LEX_NO_TRANS {
+                break
+            }
+            pos += width
+            st = (act & LEX_STATE_MASK).to_u64()
+        }
+    }
+    (res_sym, tok_end)
+}
+
+@inline
+priv fn deserialize_scanner_from(mut p: Parser, tree: Tree, ext_leaf_id: u32) {
+    if ext_leaf_id == NODE_NONE || tree.ext_spans.len() == 0 {
+        ext_scanner_deserialize(mut p.scanner, p.ext_buf[0..0])
+        return
+    }
+    let span_id = tree_ext_span_of(tree, ext_leaf_id)
+    if span_id == NODE_NONE {
+        ext_scanner_deserialize(mut p.scanner, p.ext_buf[0..0])
+        return
+    }
+    let sp = tree.ext_spans[span_id.to_u64()]
+    let off = sp.off.to_u64()
+    let len = sp.len.to_u64()
+    ext_scanner_deserialize(mut p.scanner, tree.ext_blob[off..off + len])
+}
+
+priv fn lex_token(
+    mut p: Parser,
+    mut tree: Tree,
+    lang: Language,
+    src: [u8],
+    position: u32,
+    parse_state: u16,
+    last_ext_token: u32,
+    has_advanced_since_error: bool,
+) -> u32 {
+    p.last_lexed_tokens += 1
+    let mode = lang.lex_modes[parse_state.to_u64()]
+    if mode.lex_state == LEX_NO_ACCEPT {
+        return NODE_NONE
+    }
+    let error_mode = parse_state == STATE_ERROR
+    let cur_pos = position
+    let skipped_error = false
+    let err_start = position
+    let err_end = position
+    let first_err_char: u32 = 0
+    let la_end: u32 = 0
+    let len = src.len().to_u32()
+
+    while true {
+        if mode.ext_lex_state != 0 && lang.external_token_count > 0 {
+            let elex = ext_lexer_start(src, cur_pos)
+            deserialize_scanner_from(mut p, tree, last_ext_token)
+            let ext_ok = ext_scanner_scan(mut p.scanner, lang, mode.ext_lex_state, mut elex, src)
+            if !elex.has_mark_end {
+                ext_mark_end(mut elex)
+            }
+            let ext_la = elex.pos + 1 + if elex.lookahead_valid { 0 } else { 4 }
+            if ext_la > la_end {
+                la_end = ext_la
+            }
+            if ext_ok && elex.result_symbol.to_u32() < lang.external_token_count {
+                ext_scanner_serialize(p.scanner, mut p.ext_buf)
+                let state_changed = !tree_ext_state_eq_bytes(tree, last_ext_token, p.ext_buf.view_of())
+                let mapped_sym = lang.ext_symbol_map[elex.result_symbol.to_u64()]
+                if elex.tok_end <= cur_pos && !state_changed {
+                    let next_st = lang_next_state(lang, parse_state, mapped_sym)
+                    let is_extra = next_st == parse_state
+                    if error_mode || !has_advanced_since_error || is_extra {
+                        ext_ok = false
+                    }
+                }
+                if ext_ok {
+                    if skipped_error {
+                        let pad = err_start - position
+                        let sz = err_end - err_start
+                        let la = if la_end > err_end { la_end - err_end } else { 0 }
+                        let pe = point_extent_for_span(src, position, err_start, err_end)
+                        return tree_new_error_leaf(mut tree, parse_state, pad, sz, la, first_err_char, pe)
+                    }
+                    let ts = elex.tok_start
+                    let tsr = elex.tok_start_row
+                    let tsls = elex.tok_start_ls
+                    let te = elex.tok_end
+                    let ter = elex.tok_end_row
+                    let tels = elex.tok_end_ls
+                    if te < ts {
+                        ts = te
+                        tsr = ter
+                        tsls = tels
+                    }
+                    let pad = ts - position
+                    let sz = te - ts
+                    let la = if la_end > te { la_end - te } else { 0 }
+                    let pe = if cur_pos == position {
+                        finish_point_extent(ts, tsr, tsls, te, ter, tels)
+                    } else {
+                        point_extent_for_span(src, position, ts, te)
+                    }
+                    let span_idx = tree_store_ext_state(mut tree, p.ext_buf.view_of())
+                    let ef: u16 = FLAG_HAS_EXT_TOKEN | FLAG_IS_EXT_LEAF
+                    if state_changed {
+                        ef = ef | FLAG_EXT_STATE_CHANGED
+                    }
+                    return tree_new_leaf(mut tree, lang, mapped_sym, parse_state, pad, sz, la, pe, ef, span_idx)
+                }
+            }
+        }
+
+        let lr = run_lex_dfa(lang.main_lex, src, cur_pos, mode.lex_state, true)
+        if lr.lookahead_end > la_end {
+            la_end = lr.lookahead_end
+        }
+        let ok = lr.found
+        if ok && parse_state == STATE_ERROR && lr.token_end <= cur_pos && lr.symbol != SYM_EOF {
+            ok = false
+        }
+        if ok {
+            if skipped_error {
+                let pad = err_start - position
+                let sz = err_end - err_start
+                let la = if la_end > err_end { la_end - err_end } else { 0 }
+                let pe = point_extent_for_span(src, position, err_start, err_end)
+                return tree_new_error_leaf(mut tree, parse_state, pad, sz, la, first_err_char, pe)
+            }
+            let sym = lr.symbol
+            let is_kw = false
+            if lang.has_keyword_lex && sym == lang.keyword_capture_token {
+                let (kw_sym, kw_end) = run_kw_dfa(lang.kw_lex, src, lr.token_start.to_u64())
+                is_kw = kw_sym != LEX_NO_ACCEPT && kw_end == lr.token_end.to_u64()
+                if is_kw
+                    && (lang_has_actions(lang, parse_state, kw_sym)
+                        || lang_is_reserved_word(lang, parse_state, kw_sym))
+                {
+                    sym = kw_sym
+                }
+            }
+            let pad = lr.token_start - position
+            let sz = lr.token_end - lr.token_start
+            let la = if la_end > lr.token_end { la_end - lr.token_end } else { 0 }
+            let pe = if cur_pos == position {
+                lr.pe
+            } else {
+                point_extent_for_span(src, position, lr.token_start, lr.token_end)
+            }
+            let ef: u16 = 0
+            if is_kw {
+                ef = ef | FLAG_IS_KEYWORD
+            }
+            return tree_new_leaf(mut tree, lang, sym, parse_state, pad, sz, la, pe, ef, NODE_NONE)
+        }
+        if !error_mode {
+            error_mode = true
+            mode = lang.lex_modes[STATE_ERROR.to_u64()]
+            if mode.lex_state == LEX_NO_ACCEPT {
+                return NODE_NONE
+            }
+            cur_pos = position
+            continue
+        }
+        if !skipped_error {
+            skipped_error = true
+            err_start = lr.token_start
+            err_end = lr.token_start
+            if err_start < len {
+                let ch = decode_utf8(src, err_start.to_u64())
+                first_err_char = ch.cp
+            } else {
+                first_err_char = 0
+            }
+        }
+        if lr.end_pos == err_end {
+            if lr.end_pos >= len {
+                let pad = err_start - position
+                let sz = err_end - err_start
+                let la = if la_end > err_end { la_end - err_end } else { 0 }
+                let pe = point_extent_for_span(src, position, err_start, err_end)
+                return tree_new_error_leaf(mut tree, parse_state, pad, sz, la, first_err_char, pe)
+            }
+            let ch = decode_utf8(src, lr.end_pos.to_u64())
+            err_end = lr.end_pos + ch.width
+        } else {
+            err_end = lr.end_pos
+        }
+        cur_pos = err_end
+    }
+    NODE_NONE
+}
+
+priv fn reuse_reset(mut p: Parser, tree: Tree, root: u32) {
+    p.reuse.clear()
+    p.reuse_last_ext = NODE_NONE
+    if root == NODE_NONE {
+        return
+    }
+    let rn = tree.nodes[root.to_u64()]
+    if rn.child_count == 0 {
+        return
+    }
+    p.reuse.push(ReuseEntry { node_id: root, child_index: 0, byte_offset: 0 })
+    let first_ch = tree.children[node_children_start(rn)]
+    p.reuse.push(ReuseEntry { node_id: first_ch, child_index: 0, byte_offset: 0 })
+}
+
+priv fn reuse_descend(mut p: Parser, tree: Tree) -> bool {
+    if p.reuse.len() == 0 {
+        return false
+    }
+    let top = p.reuse[p.reuse.len() - 1]
+    let n = tree.nodes[top.node_id.to_u64()]
+    if n.child_count == 0 {
+        return false
+    }
+    let first_ch = tree.children[node_children_start(n)]
+    p.reuse.push(ReuseEntry { node_id: first_ch, child_index: 0, byte_offset: top.byte_offset })
+    true
+}
+
+priv fn reuse_advance(mut p: Parser, tree: Tree) {
+    let rlen = p.reuse.len()
+    if rlen == 0u64 {
+        return
+    }
+    let top = rlen - 1u64
+    let last = p.reuse[top]
+    let nodes = tree.nodes.view_of()
+    let ch_v = tree.children.view_of()
+    let ln = nodes[last.node_id.to_u64()]
+    let next_off = last.byte_offset + ln.pad_bytes + ln.size_bytes
+    if tree.ext_spans.len() > 0u64 && (ln.flags & FLAG_HAS_EXT_TOKEN) != 0u16 {
+        p.reuse_last_ext = tree_last_external_token(tree, last.node_id)
+    }
+    let popped_idx = last.child_index
+    while top > 0u64 {
+        let next_idx = popped_idx + 1u32
+        let parent = p.reuse[top - 1u64]
+        let pn = nodes[parent.node_id.to_u64()]
+        let is_w = pn.child_count == CHILD_COUNT_WIDE
+        let raw_cs = pn.children_start.to_u64()
+        let cc = if !is_w { pn.child_count.to_u32() } else { ch_v[raw_cs] }
+        if next_idx < cc {
+            let cs = if !is_w { raw_cs } else { raw_cs + 1u64 }
+            let cid = ch_v[cs + next_idx.to_u64()]
+            p.reuse.truncate(top)
+            p.reuse.push(ReuseEntry { node_id: cid, child_index: next_idx, byte_offset: next_off })
+            return
+        }
+        popped_idx = parent.child_index
+        top -= 1u64
+    }
+    p.reuse.truncate(0u64)
+}
+
+priv fn reuse_advance_past_leaf(mut p: Parser, tree: Tree) {
+    while reuse_descend(mut p, tree) {}
+    reuse_advance(mut p, tree)
+}
+
+priv fn can_reuse_first_leaf(lang: Language, state: u16, n: Node, entry: ActionEntry) -> bool {
+    can_reuse_first_leaf_mode(lang, state, lang.lex_modes[state.to_u64()], n, entry)
+}
+
+priv fn breakdown_lookahead(mut p: Parser, tree: Tree, state: u16, lookahead: u32) -> u32 {
+    let cur = lookahead
+    while true {
+        let n = tree.nodes[cur.to_u64()]
+        if n.child_count == 0 || n.parse_state == state {
+            break
+        }
+        if !reuse_descend(mut p, tree) {
+            break
+        }
+        cur = p.reuse[p.reuse.len() - 1].node_id
+    }
+    cur
+}
+
+priv fn first_leaf_of(tree: Tree, node_id: u32) -> u32 {
+    let cur = node_id
+    while true {
+        let n = tree.nodes[cur.to_u64()]
+        if n.child_count == 0 {
+            return cur
+        }
+        cur = tree.children[node_children_start(n)]
+    }
+    cur
+}
+
+priv fn try_keyword_to_word(
+    mut p: Parser,
+    mut tree: Tree,
+    lang: Language,
+    state: u16,
+    mut lookahead: u32,
+    did_reuse: bool,
+    shared: bool,
+) -> bool {
+    let kw_cap = lang.keyword_capture_token
+    if kw_cap == 0 || lookahead == NODE_NONE {
+        return false
+    }
+    let fl_id = first_leaf_of(tree, lookahead)
+    let fl = tree.nodes[fl_id.to_u64()]
+    if !node_is_keyword(fl) || fl.symbol == kw_cap || lang_is_reserved_word(lang, state, fl.symbol) {
+        return false
+    }
+    let entry = lang_action_entry(lang, state, kw_cap)
+    if entry.count == 0 {
+        return false
+    }
+    if tree.nodes[lookahead.to_u64()].child_count > 0 {
+        lookahead = breakdown_lookahead(mut p, tree, state, lookahead)
+    }
+    if did_reuse || shared {
+        lookahead = tree_clone_leaf_symbol(mut tree, lang, lookahead, kw_cap)
+    } else {
+        let ln = tree.nodes[lookahead.to_u64()]
+        let flags = (ln.flags & (65535 ^ (FLAG_VISIBLE | FLAG_NAMED))) | (lang.symbol_meta[kw_cap.to_u64()] & (META_VISIBLE | META_NAMED)).to_u16()
+        ln.symbol = kw_cap
+        ln.first_leaf_sym = kw_cap
+        ln.flags = flags
+        tree.nodes[lookahead.to_u64()] = ln
+    }
+    true
+}
+
+priv fn get_cached_token(p: Parser, tree: Tree, lang: Language, state: u16, pos: u32, last_ext: u32) -> u32 {
+    if p.cache_token == NODE_NONE || p.cache_pos != pos {
+        return NODE_NONE
+    }
+    if p.cache_last_ext != last_ext && !tree_ext_state_eq(tree, p.cache_last_ext, last_ext) {
+        return NODE_NONE
+    }
+    let cn = tree.nodes[p.cache_token.to_u64()]
+    let entry = lang_action_entry(lang, state, cn.symbol)
+    if can_reuse_first_leaf(lang, state, cn, entry) {
+        p.cache_token
+    } else {
+        NODE_NONE
+    }
+}
+
+priv fn set_cached_token(mut p: Parser, pos: u32, last_ext: u32, token: u32) {
+    p.cache_token = token
+    p.cache_pos = pos
+    p.cache_last_ext = last_ext
+}
+
+// ---- Deterministic stack helpers (fast path when version_count == 1) ----
+
+priv fn det_breakdown_top_of_stack(mut p: Parser, tree: Tree, lang: Language) -> bool {
+    let did_break = false
+    let pending = false
+    while true {
+        p.trailing_extras.clear()
+        let found_pending = false
+        let parent_id = NODE_NONE
+        while p.stack.len() > 1 {
+            let top = p.stack[p.stack.len() - 1]
+            let tn = tree.nodes[top.subtree.to_u64()]
+            if node_is_extra(tn) {
+                let _ = p.stack.pop() catch { NotFound => break }
+                p.trailing_extras.push(top.subtree)
+            } else {
+                if top.pending {
+                    let _ = p.stack.pop() catch { NotFound => break }
+                    parent_id = top.subtree
+                    found_pending = true
+                }
+                break
+            }
+        }
+        if !found_pending {
+            let st = p.stack[p.stack.len() - 1].state
+            while p.trailing_extras.len() > 0 {
+                let ex = p.trailing_extras.pop() catch { NotFound => break }
+                p.stack.push(StackSlot { state: st, pending: false, subtree: ex })
+            }
+            break
+        }
+        did_break = true
+        pending = false
+        let st = p.stack[p.stack.len() - 1].state
+        let pn = tree.nodes[parent_id.to_u64()]
+        let cc = node_child_count(tree, pn).to_u64()
+        let cs = node_children_start(pn)
+        let i: u64 = 0
+        while i < cc {
+            let cid = tree.children[cs + i]
+            let ch = tree.nodes[cid.to_u64()]
+            if ch.child_count > 0 && ch.pad_bytes + ch.size_bytes == 0 && ch.first_leaf_sym.to_u32() >= lang.token_count && ch.first_leaf_sym.to_u32() < lang.symbol_count {
+                break
+            }
+            pending = ch.child_count > 0
+            if node_is_error(ch) {
+                st = STATE_ERROR
+            } else if !node_is_extra(ch) {
+                st = lang_next_state(lang, st, ch.symbol)
+            }
+            p.stack.push(StackSlot { state: st, pending: pending, subtree: cid })
+            i += 1
+        }
+        while p.trailing_extras.len() > 0 {
+            let ex = p.trailing_extras.pop() catch { NotFound => break }
+            p.stack.push(StackSlot { state: st, pending: false, subtree: ex })
+        }
+        if !pending {
+            break
+        }
+    }
+    did_break
+}
+
+/// Breaks down the active top-of-stack node (GSS or deterministic) and returns the new state.
+@cold
+priv fn reuse_breakdown_state(mut p: Parser, tree: Tree, lang: Language, in_gss: bool, version: u32) -> u16 {
+    if in_gss {
+        let _ = gss_breakdown_top_of_stack(mut p, tree, lang, version)
+        p.gss.nodes[p.gss.heads[version.to_u64()].node.to_u64()].state
+    } else {
+        let _ = det_breakdown_top_of_stack(mut p, tree, lang)
+        p.stack[p.stack.len() - 1].state
+    }
+}
+
+/// Ensures leaf `node_id` has `FLAG_EXTRA` equal to `extra`, cloning when `must_clone` is true.
+@inline
+priv fn normalize_leaf_extra(mut tree: Tree, node_id: u32, extra: bool, must_clone: bool) -> u32 {
+    let ln = tree.nodes[node_id.to_u64()]
+    if ln.child_count != 0 || node_is_extra(ln) == extra { return node_id }
+    if must_clone { return tree_clone_leaf_extra(mut tree, node_id, extra) }
+    ln.flags = if extra { ln.flags | FLAG_EXTRA } else { ln.flags & (65535 ^ FLAG_EXTRA) }
+    tree.nodes[node_id.to_u64()] = ln
+    node_id
+}
+
+@inline
+priv fn can_reuse_first_leaf_mode(lang: Language, state: u16, cur_m: LexMode, n: Node, entry: ActionEntry) -> bool {
+    if cur_m.lex_state == LEX_NO_ACCEPT {
+        return false
+    }
+    let leaf_sym = n.first_leaf_sym
+    if state == STATE_ERROR && n.pad_bytes + n.size_bytes == 0u32 && leaf_sym != SYM_EOF && (n.flags & FLAG_HAS_EXT_TOKEN) == 0u16 {
+        return false
+    }
+    if n.first_leaf_state.to_u32() >= lang.state_count {
+        return false
+    }
+    let leaf_m = lang.lex_modes[n.first_leaf_state.to_u64()]
+    let kw_cap = lang.keyword_capture_token
+    if entry.count > 0u8
+        && leaf_m.lex_state == cur_m.lex_state
+        && leaf_m.ext_lex_state == cur_m.ext_lex_state
+        && (kw_cap == 0u16
+            || leaf_sym != kw_cap
+            || ((n.flags & FLAG_IS_KEYWORD) == 0u16
+                && n.parse_state == state
+                && leaf_m.reserved_word_set_id == cur_m.reserved_word_set_id))
+    {
+        return true
+    }
+    if n.size_bytes == 0u32 && leaf_sym != SYM_EOF {
+        return false
+    }
+    cur_m.ext_lex_state == 0u16
+        && entry.reusable != 0u8
+        && (kw_cap == 0u16 || leaf_sym != kw_cap || leaf_m.reserved_word_set_id == cur_m.reserved_word_set_id)
+}
+
+@inline(always)
+priv fn reuse_push_first_child(mut p: Parser, ch_v: [u32], n: Node, byte_off: u32) {
+    let cs = n.children_start.to_u64() + if n.child_count == CHILD_COUNT_WIDE { 1u64 } else { 0u64 }
+    p.reuse.push(ReuseEntry { node_id: ch_v[cs], child_index: 0u32, byte_offset: byte_off })
+}
+
+priv fn try_reuse_with_entry(
+    mut p: Parser,
+    tree: Tree,
+    lang: Language,
+    position: u32,
+    mut state: u16,
+    last_ext: u32,
+    in_gss: bool,
+    version: u32,
+    mut out_entry: ActionEntry,
+) -> u32 {
+    let rlen = p.reuse.len()
+    if rlen == 0u64 {
+        return NODE_NONE
+    }
+    let nodes = tree.nodes.view_of()
+    let ch_v = tree.children.view_of()
+    let cur_m = lang.lex_modes[state.to_u64()]
+    while rlen > 0u64 {
+        let top_idx = rlen - 1u64
+        let top = p.reuse[top_idx]
+        let cid = top.node_id
+        let n = nodes[cid.to_u64()]
+        let byte_off = top.byte_offset
+
+        if byte_off > position {
+            break
+        }
+        if byte_off < position {
+            let end_off = if n.symbol == SYM_EOF { U32_MAX } else { byte_off + n.pad_bytes + n.size_bytes }
+            if end_off <= position || n.child_count == 0u16 {
+                reuse_advance(mut p, tree)
+                rlen = p.reuse.len()
+            } else {
+                reuse_push_first_child(mut p, ch_v, n, byte_off)
+                rlen += 1u64
+            }
+            continue
+        }
+
+        if p.reuse_last_ext != last_ext && !tree_ext_state_eq(tree, p.reuse_last_ext, last_ext) {
+            reuse_advance(mut p, tree)
+            rlen = p.reuse.len()
+            continue
+        }
+
+        let cant = (n.flags & (FLAG_HAS_CHANGES | FLAG_IS_ERROR | FLAG_IS_MISSING | FLAG_FRAGILE)) != 0u16
+        if cant {
+            if n.child_count == 0u16 {
+                reuse_advance(mut p, tree)
+                rlen = p.reuse.len()
+                state = reuse_breakdown_state(mut p, tree, lang, in_gss, version)
+                cur_m = lang.lex_modes[state.to_u64()]
+            } else {
+                reuse_push_first_child(mut p, ch_v, n, byte_off)
+                rlen += 1u64
+                if (n.flags & FLAG_EXTRA) != 0u16 {
+                    state = reuse_breakdown_state(mut p, tree, lang, in_gss, version)
+                    cur_m = lang.lex_modes[state.to_u64()]
+                }
+            }
+            continue
+        }
+
+        let leaf_sym = n.first_leaf_sym
+        if leaf_sym.to_u32() >= lang.token_count && leaf_sym.to_u32() < lang.symbol_count {
+            reuse_advance(mut p, tree)
+            rlen = p.reuse.len()
+            continue
+        }
+
+        let entry = lang_action_entry(lang, state, leaf_sym)
+        if !can_reuse_first_leaf_mode(lang, state, cur_m, n, entry) {
+            if (n.flags & FLAG_EXTRA) != 0u16 {
+                state = reuse_breakdown_state(mut p, tree, lang, in_gss, version)
+            }
+            reuse_advance_past_leaf(mut p, tree)
+            break
+        }
+
+        out_entry = entry
+        return cid
+    }
+    NODE_NONE
+}
+
+priv fn det_do_reduce(
+    mut p: Parser,
+    mut tree: Tree,
+    lang: Language,
+    symbol: u16,
+    child_count: u8,
+    production_id: u16,
+    dyn_prec: i16,
+) -> u16 {
+    let s_len = p.stack.len()
+    let top_state = p.stack[s_len - 1].state
+    let idx = s_len
+    let non_extra_end: u64 = 0
+    let saw_non_extra = false
+    let has_deep_child = false
+    let has_same_sym_nonfirst = false
+    let first_new = p.cur_first_new
+    let rem = child_count.to_u32()
+    while rem > 0 && idx > 1 {
+        idx -= 1
+        let sub = p.stack[idx].subtree
+        let sn = tree.nodes[sub.to_u64()]
+        if !node_is_extra(sn) {
+            if !saw_non_extra {
+                non_extra_end = idx + 1
+                saw_non_extra = true
+            }
+            rem -= 1
+        }
+        if saw_non_extra {
+            if sub >= first_new && sn.repeat_depth >= 3 {
+                has_deep_child = true
+            }
+            if rem > 0 && sn.symbol == symbol {
+                has_same_sym_nonfirst = true
+            }
+        }
+    }
+    if !saw_non_extra {
+        non_extra_end = idx
+    }
+
+    let cstart = tree.children.len().to_u32()
+    let k = idx
+    while k < non_extra_end {
+        tree.children.push(p.stack[k].subtree)
+        k += 1
+    }
+    let actual_cc = (non_extra_end - idx).to_u32()
+
+    let state = p.stack[idx - 1].state
+    let sym32 = symbol.to_u32()
+    let st32 = state.to_u32()
+    let next_state = if lang.has_dense_all && symbol < SYM_ERROR_REPEAT && sym32 >= lang.token_count && sym32 < lang.symbol_count && st32 < lang.state_count {
+        lang.dense_table[st32.to_u64() * lang.symbol_count.to_u64() + sym32.to_u64()]
+    } else {
+        lang_next_state(lang, state, symbol)
+    }
+    let is_extra = next_state == state && lang.lex_modes[top_state.to_u64()].lex_state == LEX_NO_ACCEPT
+    let ef: u16 = if is_extra { FLAG_EXTRA } else { 0 }
+    let parent_id = tree_new_node(
+        mut tree, lang, symbol, production_id, state,
+        cstart, actual_cc, ef, dyn_prec.to_i32(),
+    )
+    if !p.glr_deep_rep && (has_deep_child || has_same_sym_nonfirst) {
+        let p_depth = tree.nodes[parent_id.to_u64()].repeat_depth
+        if p_depth > 0 && has_same_sym_nonfirst {
+            p.glr_deep_rep = true
+        } else if has_deep_child {
+            let p_is_rep = p_depth >= 3
+            let rk = idx
+            while rk < non_extra_end {
+                let cid = p.stack[rk].subtree
+                if cid >= first_new {
+                    let cn = tree.nodes[cid.to_u64()]
+                    if cn.repeat_depth >= 3 && !(p_is_rep && cn.symbol == symbol) {
+                        p.bal_roots.push(cid)
+                    }
+                }
+                rk += 1
+            }
+        }
+    }
+    if non_extra_end == s_len {
+        if idx < s_len {
+            p.stack[idx] = StackSlot { state: next_state, pending: false, subtree: parent_id }
+            p.stack.truncate(idx + 1)
+        } else {
+            p.stack.push(StackSlot { state: next_state, pending: false, subtree: parent_id })
+        }
+    } else {
+        p.trailing_extras.clear()
+        let ej = non_extra_end
+        while ej < s_len {
+            p.trailing_extras.push(p.stack[ej].subtree)
+            ej += 1
+        }
+        p.stack.truncate(idx)
+        p.stack.push(StackSlot { state: next_state, pending: false, subtree: parent_id })
+        let ek: u64 = 0
+        while ek < p.trailing_extras.len() {
+            p.stack.push(StackSlot { state: next_state, pending: false, subtree: p.trailing_extras[ek] })
+            ek += 1
+        }
+    }
+    next_state
+}
+
+priv fn splice_accept_root(mut tree: Tree, lang: Language, items: Vec<u32>) -> u32 {
+    let slen = items.len()
+    let root_slot = slen
+    let j = slen
+    while j > 0 {
+        j -= 1
+        let cid = items[j]
+        let cn = tree.nodes[cid.to_u64()]
+        if !node_is_extra(cn) && cn.symbol != SYM_EOF {
+            root_slot = j
+            break
+        }
+    }
+    if root_slot == slen {
+        let cstart = tree.children.len().to_u32()
+        tree.children.append_copy(items)
+        return tree_new_node(mut tree, lang, SYM_ERROR, 0, 1, cstart, slen.to_u32(), FLAG_FRAGILE, 0)
+    }
+
+    let doc_id = items[root_slot]
+    let doc = tree.nodes[doc_id.to_u64()]
+    let cstart = tree.children.len().to_u32()
+    let i: u64 = 0
+    while i < slen {
+        if i == root_slot {
+            let dc = node_child_count(tree, doc).to_u64()
+            let ds = node_children_start(doc)
+            let k: u64 = 0
+            while k < dc {
+                tree.children.push(tree.children[ds + k])
+                k += 1
+            }
+        } else {
+            tree.children.push(items[i])
+        }
+        i += 1
+    }
+    let total_cc = (tree.children.len() - cstart.to_u64()).to_u32()
+    let doc_dp = if tree.has_dyn_prec {
+        // Subtract sum of children's dyn_prec from doc's dyn_prec to preserve any delta on doc itself.
+        let ch_sum: i32 = 0
+        let dc = node_child_count(tree, doc).to_u64()
+        let ds = node_children_start(doc)
+        let k: u64 = 0
+        while k < dc {
+            ch_sum = sat_add_i32(ch_sum, tree.dyn_prec[tree.children[ds + k].to_u64()])
+            k += 1
+        }
+        sat_sub_i32(tree.dyn_prec[doc_id.to_u64()], ch_sum)
+    } else {
+        0
+    }
+    tree_new_node(mut tree, lang, doc.symbol, doc.production_id, 1, cstart, total_cc, 0, doc_dp)
+}
+
+priv fn det_do_accept(mut p: Parser, mut tree: Tree, lang: Language, eof_node: u32) -> u32 {
+    p.tmp_children.clear()
+    let i: u64 = 1
+    while i < p.stack.len() {
+        p.tmp_children.push(p.stack[i].subtree)
+        i += 1
+    }
+    if eof_node != NODE_NONE {
+        p.tmp_children.push(eof_node)
+    }
+    splice_accept_root(mut tree, lang, p.tmp_children)
+}
+
+priv fn finish_with_error_items(mut p: Parser, mut tree: Tree, lang: Language, src: [u8], pos: u32, lookahead: u32) -> u32 {
+    if lookahead != NODE_NONE {
+        p.tmp_children.push(lookahead)
+    }
+    let len = src.len().to_u32()
+    if pos < len {
+        let ch = decode_utf8(src, pos.to_u64())
+        let pe = point_extent_for_span(src, pos, pos, len)
+        let tail = tree_new_error_leaf(mut tree, STATE_ERROR, 0, len - pos, 1, ch.cp, pe)
+        p.tmp_children.push(tail)
+    }
+    let need_eof = true
+    if p.tmp_children.len() > 0 {
+        if tree.nodes[p.tmp_children[p.tmp_children.len() - 1].to_u64()].symbol == SYM_EOF {
+            need_eof = false
+        }
+    }
+    if need_eof {
+        let eof = tree_new_leaf(
+            mut tree, lang, SYM_EOF, STATE_ERROR, 0, 0, 1,
+            PointExtent { pad_row: 0, pad_col: 0, size_row: 0, size_col: 0 },
+            0, NODE_NONE,
+        )
+        p.tmp_children.push(eof)
+    }
+    let cstart = tree.children.len().to_u32()
+    let i: u64 = 0
+    while i < p.tmp_children.len() {
+        tree.children.push(p.tmp_children[i])
+        i += 1
+    }
+    tree_new_node(mut tree, lang, SYM_ERROR, 0, 1, cstart, p.tmp_children.len().to_u32(), FLAG_FRAGILE, 0)
+}
+
+priv fn det_fail_parse(
+    mut p: Parser,
+    mut tree: Tree,
+    lang: Language,
+    src: [u8],
+    pos: u32,
+    lookahead: u32,
+    use_reuse: bool,
+) -> Option<u32> {
+    if use_reuse {
+        return .None
+    }
+    p.tmp_children.clear()
+    let i: u64 = 1
+    while i < p.stack.len() {
+        p.tmp_children.push(p.stack[i].subtree)
+        i += 1
+    }
+    .Some(finish_with_error_items(mut p, mut tree, lang, src, pos, lookahead))
+}
+
+// ---- GLR / GSS mode ----
+
+priv fn select_tree(mut p: Parser, tree: Tree, left: u32, right: u32) -> bool {
+    if left == NODE_NONE {
+        return true
+    }
+    if right == NODE_NONE {
+        return false
+    }
+    let le: u32 = if node_has_error(tree.nodes[left.to_u64()]) { 1 } else { 0 }
+    let re: u32 = if node_has_error(tree.nodes[right.to_u64()]) { 1 } else { 0 }
+    if re < le {
+        return true
+    }
+    if le < re {
+        return false
+    }
+    let ldp = node_dyn_prec(tree, left)
+    let rdp = node_dyn_prec(tree, right)
+    if rdp > ldp {
+        return true
+    }
+    if ldp > rdp {
+        return false
+    }
+    if le > 0 {
+        return true
+    }
+    let cmp = tree_compare(tree, left, right, mut p.cmp_stack, mut p.cmp_left, mut p.cmp_right, mut p.cmp_rep)
+    cmp == 1
+}
+
+priv fn compare_versions(a: ErrorStatus, b: ErrorStatus) -> u8 {
+    if !a.is_in_error && b.is_in_error {
+        return if a.cost < b.cost { CMP_TAKE_LEFT } else { CMP_PREFER_LEFT }
+    }
+    if a.is_in_error && !b.is_in_error {
+        return if b.cost < a.cost { CMP_TAKE_RIGHT } else { CMP_PREFER_RIGHT }
+    }
+    if a.cost < b.cost {
+        let diff = (b.cost - a.cost).to_u64()
+        let scale = 1 + a.node_count.to_u64()
+        return if diff * scale > MAX_COST_DIFFERENCE.to_u64() { CMP_TAKE_LEFT } else { CMP_PREFER_LEFT }
+    }
+    if b.cost < a.cost {
+        let diff = (a.cost - b.cost).to_u64()
+        let scale = 1 + b.node_count.to_u64()
+        return if diff * scale > MAX_COST_DIFFERENCE.to_u64() { CMP_TAKE_RIGHT } else { CMP_PREFER_RIGHT }
+    }
+    if a.dyn_prec > b.dyn_prec {
+        return CMP_PREFER_LEFT
+    }
+    if b.dyn_prec > a.dyn_prec {
+        return CMP_PREFER_RIGHT
+    }
+    CMP_NONE
+}
+
+priv fn version_status(mut p: Parser, version: u32) -> ErrorStatus {
+    let cost = gss_error_cost(p.gss, version)
+    let h = p.gss.heads[version.to_u64()]
+    let is_paused = h.status == STATUS_PAUSED
+    if is_paused {
+        cost += ERROR_COST_PER_SKIPPED_TREE
+    }
+    let nc = gss_node_count_since_error(mut p.gss, version)
+    let n = p.gss.nodes[h.node.to_u64()]
+    ErrorStatus {
+        cost: cost,
+        node_count: nc,
+        dyn_prec: n.dyn_prec,
+        is_in_error: is_paused || n.state == STATE_ERROR,
+    }
+}
+
+priv fn gss_promote(mut p: Parser, tree: Tree) {
+    gss_clear(mut p.gss)
+    let prev = GSS_NONE
+    let i: u64 = 0
+    while i < p.stack.len() {
+        let sl = p.stack[i]
+        prev = gss_alloc_node(mut p.gss, tree, prev, sl.subtree, sl.pending, sl.state)
+        i += 1
+    }
+    p.gss.heads.push(StackHead {
+        node: prev,
+        node_count_at_last_error: 0,
+        last_ext_token: p.det_last_ext,
+        lookahead_paused: NODE_NONE,
+        status: STATUS_ACTIVE,
+    })
+}
+
+priv fn gss_try_demote(mut p: Parser) -> bool {
+    if p.gss.heads.len() != 1 || p.finished_tree != NODE_NONE {
+        return false
+    }
+    let h = p.gss.heads[0]
+    if h.status != STATUS_ACTIVE {
+        return false
+    }
+    // Verify the single chain from head to base has no forked/merged nodes.
+    let cur = h.node
+    let depth: u64 = 0
+    while cur != GSS_NONE {
+        let n = p.gss.nodes[cur.to_u64()]
+        if n.link_count > 1 {
+            return false
+        }
+        depth += 1
+        if n.link_count == 0 {
+            break
+        }
+        cur = p.gss.links[cur.to_u64() * MAX_LINK_COUNT].node
+    }
+    p.stack.clear()
+    let k: u64 = 0
+    while k < depth {
+        p.stack.push(StackSlot { state: 1, pending: false, subtree: NODE_NONE })
+        k += 1
+    }
+    cur = h.node
+    let idx = depth
+    while idx > 0 {
+        idx -= 1
+        let n = p.gss.nodes[cur.to_u64()]
+        if n.link_count == 0 {
+            p.stack[idx] = StackSlot { state: n.state, pending: false, subtree: NODE_NONE }
+        } else {
+            let lk = p.gss.links[cur.to_u64() * MAX_LINK_COUNT]
+            p.stack[idx] = StackSlot { state: n.state, pending: lk.is_pending, subtree: lk.subtree }
+            cur = lk.node
+        }
+    }
+    p.det_last_ext = h.last_ext_token
+    gss_clear(mut p.gss)
+    true
+}
+
+priv fn gss_breakdown_top_of_stack(mut p: Parser, tree: Tree, lang: Language, version: u32) -> bool {
+    let did_break = false
+    let pending = false
+    while true {
+        gss_pop_pending(mut p.gss, tree, version)
+        if p.gss.slices.len() == 0 {
+            break
+        }
+        did_break = true
+        pending = false
+        let si: u64 = 0
+        let sc = p.gss.slices.len()
+        while si < sc {
+            let sl = p.gss.slices[si]
+            let st = p.gss.nodes[p.gss.heads[sl.version.to_u64()].node.to_u64()].state
+            let parent_id = p.gss.slice_trees[sl.start.to_u64()]
+            let pn = tree.nodes[parent_id.to_u64()]
+            let cc = node_child_count(tree, pn).to_u64()
+            let cs = node_children_start(pn)
+            let j: u64 = 0
+            while j < cc {
+                let cid = tree.children[cs + j]
+                let ch = tree.nodes[cid.to_u64()]
+                if ch.child_count > 0 && ch.pad_bytes + ch.size_bytes == 0 && ch.first_leaf_sym.to_u32() >= lang.token_count && ch.first_leaf_sym.to_u32() < lang.symbol_count {
+                    break
+                }
+                pending = ch.child_count > 0
+                if node_is_error(ch) {
+                    st = STATE_ERROR
+                } else if !node_is_extra(ch) {
+                    st = lang_next_state(lang, st, ch.symbol)
+                }
+                gss_push(mut p.gss, tree, sl.version, cid, pending, st)
+                j += 1
+            }
+            let ej: u64 = 1
+            while ej < sl.len.to_u64() {
+                let ex = p.gss.slice_trees[sl.start.to_u64() + ej]
+                gss_push(mut p.gss, tree, sl.version, ex, false, st)
+                ej += 1
+            }
+            si += 1
+        }
+        if !pending {
+            break
+        }
+    }
+    did_break
+}
+
+priv fn build_slice_node(
+    mut tree: Tree,
+    lang: Language,
+    slice_trees: Vec<u32>,
+    start: u32,
+    len: u32,
+    symbol: u16,
+    production_id: u16,
+    mut extras: Vec<u32>,
+) -> u32 {
+    extras.clear()
+    let end_idx = len.to_u64()
+    let base = start.to_u64()
+    while end_idx > 0 {
+        let cid = slice_trees[base + end_idx - 1]
+        if node_is_extra(tree.nodes[cid.to_u64()]) {
+            extras.push(cid)
+            end_idx -= 1
+        } else {
+            break
+        }
+    }
+    let cstart = tree.children.len().to_u32()
+    let k: u64 = 0
+    while k < end_idx {
+        tree.children.push(slice_trees[base + k])
+        k += 1
+    }
+    tree_new_node(mut tree, lang, symbol, production_id, STATE_NONE, cstart, end_idx.to_u32(), 0, 0)
+}
+
+priv fn slice_has_deep_rep(tree: Tree, slice_trees: Vec<u32>, start: u32, len: u32, node_id: u32, first_new: u32) -> bool {
+    let pn = tree.nodes[node_id.to_u64()]
+    if pn.repeat_depth >= 3 { return true }
+    let check_same = pn.repeat_depth > 0
+    let dk: u64 = 0
+    while dk < len.to_u64() {
+        let dcid = slice_trees[start.to_u64() + dk]
+        let dn = tree.nodes[dcid.to_u64()]
+        if (dcid >= first_new && dn.repeat_depth >= 3) || (check_same && dk > 0 && dn.symbol == pn.symbol) {
+            return true
+        }
+        dk += 1
+    }
+    false
+}
+
+priv fn swap_u32_vecs(mut a: Vec<u32>, mut b: Vec<u32>) {
+    std.mem.swap<Vec<u32>>(mut a, mut b)
+    b.clear()
+}
+
+priv fn gss_do_reduce(
+    mut p: Parser,
+    mut tree: Tree,
+    lang: Language,
+    version: u32,
+    symbol: u16,
+    child_count: u8,
+    dyn_prec: i16,
+    production_id: u16,
+    is_fragile: bool,
+) -> u32 {
+    let initial_vc = p.gss.heads.len().to_u32()
+    let has_competitors = initial_vc > 1 || p.finished_tree != NODE_NONE
+    let top_state = p.gss.nodes[p.gss.heads[version.to_u64()].node.to_u64()].state
+
+    gss_pop_count(mut p.gss, tree, version, child_count.to_u32())
+    let sc = p.gss.slices.len()
+    if sc == 0 {
+        return GSS_NONE
+    }
+    let first_red_v = p.gss.slices[0].version
+    let removed_vc: u32 = 0
+    let halted_vc = gss_halted_count(p.gss)
+    let limit_v = MAX_VERSION_COUNT + MAX_VERSION_COUNT_OVERFLOW + halted_vc
+    let top_is_no_lex = lang.lex_modes[top_state.to_u64()].lex_state == LEX_NO_ACCEPT
+
+    let i: u64 = 0
+    while i < sc {
+        let sl = p.gss.slices[i]
+        let slice_v = sl.version - removed_vc
+        if slice_v > limit_v {
+            gss_remove_version(mut p.gss, slice_v)
+            removed_vc += 1
+            while i + 1 < sc && p.gss.slices[i + 1].version == sl.version {
+                i += 1
+            }
+            i += 1
+            continue
+        }
+
+        let parent = build_slice_node(
+            mut tree, lang, p.gss.slice_trees, sl.start, sl.len, symbol, production_id, mut p.trailing_extras,
+        )
+        if !p.glr_deep_rep && slice_has_deep_rep(tree, p.gss.slice_trees, sl.start, sl.len, parent, p.cur_first_new) {
+            p.glr_deep_rep = true
+        }
+
+        while i + 1 < sc && p.gss.slices[i + 1].version == sl.version {
+            i += 1
+            let nsl = p.gss.slices[i]
+            let cand = build_slice_node(
+                mut tree, lang, p.gss.slice_trees, nsl.start, nsl.len, symbol, production_id, mut p.trailing_extras2,
+            )
+            if !p.glr_deep_rep && slice_has_deep_rep(tree, p.gss.slice_trees, nsl.start, nsl.len, cand, p.cur_first_new) {
+                p.glr_deep_rep = true
+            }
+            if select_tree(mut p, tree, parent, cand) {
+                parent = cand
+                swap_u32_vecs(mut p.trailing_extras, mut p.trailing_extras2)
+            } else {
+                p.trailing_extras2.clear()
+            }
+        }
+
+        let state = p.gss.nodes[p.gss.heads[slice_v.to_u64()].node.to_u64()].state
+        let next_state = lang_next_state(lang, state, symbol)
+        let pn = tree.nodes[parent.to_u64()]
+        if next_state == state && top_is_no_lex {
+            pn.flags = pn.flags | FLAG_EXTRA
+        }
+        if is_fragile || sc > 1 || has_competitors {
+            pn.flags = pn.flags | FLAG_FRAGILE
+            pn.parse_state = STATE_NONE
+        } else {
+            pn.parse_state = state
+        }
+        tree.nodes[parent.to_u64()] = pn
+        if tree.has_dyn_prec && dyn_prec != 0 {
+            tree.dyn_prec[parent.to_u64()] = sat_add_i32(tree.dyn_prec[parent.to_u64()], dyn_prec.to_i32())
+        }
+
+        gss_push(mut p.gss, tree, slice_v, parent, false, next_state)
+        // trailing_extras were pushed from right to left, so pop in reverse to restore left-to-right order.
+        let ei = p.trailing_extras.len()
+        while ei > 0 {
+            ei -= 1
+            gss_push(mut p.gss, tree, slice_v, p.trailing_extras[ei], false, next_state)
+        }
+
+        let j: u32 = 0
+        while j < slice_v {
+            if j != version {
+                if gss_merge(mut p.gss, tree, j, slice_v) {
+                    removed_vc += 1
+                    break
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    if p.gss.heads.len().to_u32() > first_red_v {
+        first_red_v
+    } else {
+        GSS_NONE
+    }
+}
+
+priv fn gss_do_shift(
+    mut p: Parser,
+    mut tree: Tree,
+    version: u32,
+    next_state: u16,
+    lookahead: u32,
+    extra: bool,
+    shared: bool,
+) {
+    if lookahead == NODE_NONE {
+        return
+    }
+    let is_leaf = tree.nodes[lookahead.to_u64()].child_count == 0
+    let to_push = normalize_leaf_extra(mut tree, lookahead, extra, shared)
+    gss_push(mut p.gss, tree, version, to_push, !is_leaf, next_state)
+    if tree.ext_spans.len() > 0 && node_has_ext_token(tree.nodes[to_push.to_u64()]) {
+        let h = p.gss.heads[version.to_u64()]
+        h.last_ext_token = tree_last_external_token(tree, to_push)
+        p.gss.heads[version.to_u64()] = h
+    }
+}
+
+priv fn gss_do_accept(mut p: Parser, mut tree: Tree, lang: Language, version: u32, eof_node: u32) {
+    if eof_node != NODE_NONE {
+        gss_push(mut p.gss, tree, version, eof_node, false, 1)
+    }
+    gss_pop_all(mut p.gss, tree, version)
+    let sc = p.gss.slices.len()
+    if sc == 0 {
+        gss_halt(mut p.gss, version)
+        return
+    }
+    let first_v = p.gss.slices[0].version
+    let i: u64 = 0
+    while i < sc {
+        let sl = p.gss.slices[i]
+        p.tmp_children.clear()
+        let k: u64 = 0
+        while k < sl.len.to_u64() {
+            p.tmp_children.push(p.gss.slice_trees[sl.start.to_u64() + k])
+            k += 1
+        }
+        let root = splice_accept_root(mut tree, lang, p.tmp_children)
+        p.accept_count += 1
+        if p.finished_tree == NODE_NONE || select_tree(mut p, tree, p.finished_tree, root) {
+            p.finished_tree = root
+        }
+        i += 1
+    }
+    gss_remove_version(mut p.gss, first_v)
+    gss_halt(mut p.gss, version)
+}
+
+priv fn gss_advance(
+    mut p: Parser,
+    mut tree: Tree,
+    lang: Language,
+    src: [u8],
+    version: u32,
+    allow_node_reuse: bool,
+    seed_la: u32,
+    seed_valid: bool,
+    seed_reused: bool,
+    seed_shared: bool,
+    mut zero_steps: u32,
+) {
+    let head = p.gss.heads[version.to_u64()]
+    let hnode = p.gss.nodes[head.node.to_u64()]
+    let state = hnode.state
+    let pos = hnode.pos
+    let last_ext = head.last_ext_token
+
+    let did_reuse = false
+    let shared = false
+    let lookahead = NODE_NONE
+    let needs_lex = true
+    let have_entry = false
+    let reused_entry = ActionEntry { start: 0u32, count: 0u8, reusable: 0u8 }
+
+    if seed_valid {
+        lookahead = seed_la
+        did_reuse = seed_reused
+        shared = seed_shared
+        needs_lex = false
+    } else {
+        if allow_node_reuse {
+            lookahead = try_reuse_with_entry(mut p, tree, lang, pos, mut state, last_ext, true, version, mut reused_entry)
+            if lookahead != NODE_NONE {
+                did_reuse = true
+                shared = true
+                needs_lex = false
+                have_entry = true
+            }
+        }
+        if lookahead == NODE_NONE {
+            lookahead = get_cached_token(p, tree, lang, state, pos, last_ext)
+            if lookahead != NODE_NONE {
+                shared = true
+                needs_lex = false
+            }
+        }
+    }
+
+    while true {
+        if needs_lex {
+            needs_lex = false
+            did_reuse = false
+            have_entry = false
+            let has_adv = gss_has_advanced_since_error(p.gss, tree, version)
+            lookahead = lex_token(mut p, mut tree, lang, src, pos, state, last_ext, has_adv)
+            if lookahead != NODE_NONE {
+                set_cached_token(mut p, pos, last_ext, lookahead)
+                shared = true
+            } else {
+                shared = false
+            }
+        }
+
+        let la_sym: u16 = if lookahead == NODE_NONE {
+            SYM_EOF
+        } else {
+            tree.nodes[lookahead.to_u64()].first_leaf_sym
+        }
+        let entry = if have_entry {
+            have_entry = false
+            reused_entry
+        } else {
+            lang_action_entry(lang, state, la_sym)
+        }
+        let act_base = entry.start.to_u64()
+        let eff_count: u8 = if entry.count <= 1 {
+            entry.count
+        } else {
+            match lang.actions[act_base + (entry.count - 1).to_u64()] {
+                .Shift { repetition, .. } => if repetition { entry.count - 1 } else { entry.count },
+                _ => entry.count,
+            }
+        }
+
+        let did_reduce = false
+        let last_red_v = GSS_NONE
+        let ai: u8 = 0
+        while ai < entry.count {
+            match lang.actions[act_base + ai.to_u64()] {
+                .Shift { state: target_state, extra, repetition } => {
+                    if !repetition {
+                        let next_state = if extra { state } else { target_state }
+                        if lookahead != NODE_NONE && tree.nodes[lookahead.to_u64()].child_count > 0 {
+                            lookahead = breakdown_lookahead(mut p, tree, state, lookahead)
+                            next_state = lang_next_state(lang, state, tree.nodes[lookahead.to_u64()].symbol)
+                        }
+                        let is_shared = shared || did_reuse || p.gss.heads.len() > 1
+                        gss_do_shift(mut p, mut tree, version, next_state, lookahead, extra, is_shared)
+                        if did_reuse {
+                            p.last_reused_nodes += 1
+                            reuse_advance(mut p, tree)
+                        }
+                        return
+                    }
+                },
+                .Reduce { symbol, child_count, production_id, dyn_prec } => {
+                    let red_v = gss_do_reduce(
+                        mut p, mut tree, lang, version, symbol, child_count, dyn_prec, production_id, eff_count > 1,
+                    )
+                    did_reduce = true
+                    if red_v != GSS_NONE {
+                        last_red_v = red_v
+                    }
+                },
+                .Accept => {
+                    gss_do_accept(mut p, mut tree, lang, version, lookahead)
+                    return
+                },
+                .Recover => {
+                    gss_pause(mut p.gss, version, lookahead)
+                    return
+                },
+            }
+            ai += 1
+        }
+
+        if last_red_v != GSS_NONE {
+            gss_renumber_version(mut p.gss, last_red_v, version)
+            let new_hnode = p.gss.nodes[p.gss.heads[version.to_u64()].node.to_u64()]
+            state = new_hnode.state
+            if new_hnode.pos > pos {
+                pos = new_hnode.pos
+                zero_steps = 0
+            } else {
+                zero_steps += 1
+                if zero_steps >= MAX_ZERO_WIDTH_STEPS {
+                    gss_pause(mut p.gss, version, NODE_NONE)
+                    return
+                }
+            }
+            if lookahead == NODE_NONE {
+                needs_lex = true
+            }
+            continue
+        }
+
+        if did_reduce {
+            gss_halt(mut p.gss, version)
+            return
+        }
+
+        if try_keyword_to_word(mut p, mut tree, lang, state, mut lookahead, did_reuse, shared) {
+            if did_reuse && tree.nodes[lookahead.to_u64()].child_count == 0 {
+                // `lookahead` was broken down to a leaf and cloned; reuse cursor sits on that leaf.
+                shared = true
+            }
+            zero_steps += 1
+            if zero_steps >= MAX_ZERO_WIDTH_STEPS {
+                gss_pause(mut p.gss, version, NODE_NONE)
+                return
+            }
+            continue
+        }
+
+        if state == STATE_ERROR {
+            gss_pause(mut p.gss, version, lookahead)
+            return
+        }
+
+        if gss_breakdown_top_of_stack(mut p, tree, lang, version) {
+            state = p.gss.nodes[p.gss.heads[version.to_u64()].node.to_u64()].state
+            zero_steps += 1
+            if zero_steps >= MAX_ZERO_WIDTH_STEPS {
+                gss_pause(mut p.gss, version, NODE_NONE)
+                return
+            }
+            needs_lex = true
+            did_reuse = false
+            shared = false
+            continue
+        }
+
+        gss_pause(mut p.gss, version, lookahead)
+        return
+    }
+}
+
+/// Condense and sort active GSS versions matching `ts_parser__condense_stack`.
+/// Returns `min_error_cost` of remaining active versions (or `U32_MAX` if none).
+priv fn gss_condense_stack(mut p: Parser, tree: Tree) -> u32 {
+    let min_error_cost = U32_MAX
+    let i: u64 = 0
+    while i < p.gss.heads.len() {
+        let vi = i.to_u32()
+        if p.gss.heads[i].status == STATUS_HALTED {
+            gss_remove_version(mut p.gss, vi)
+            continue
+        }
+        let status_i = version_status(mut p, vi)
+        if !status_i.is_in_error && status_i.cost < min_error_cost {
+            min_error_cost = status_i.cost
+        }
+        let removed_i = false
+        let j: u64 = 0
+        while j < i {
+            let vj = j.to_u32()
+            let cur_vi = i.to_u32()
+            let status_j = version_status(mut p, vj)
+            let cmp = compare_versions(status_j, status_i)
+            if cmp == CMP_TAKE_LEFT {
+                gss_remove_version(mut p.gss, cur_vi)
+                removed_i = true
+                break
+            } else if cmp == CMP_PREFER_LEFT || cmp == CMP_NONE {
+                if gss_merge(mut p.gss, tree, vj, cur_vi) {
+                    removed_i = true
+                    break
+                }
+            } else if cmp == CMP_PREFER_RIGHT {
+                if gss_merge(mut p.gss, tree, vj, cur_vi) {
+                    removed_i = true
+                    break
+                }
+                gss_swap_versions(mut p.gss, cur_vi, vj)
+            } else {
+                gss_remove_version(mut p.gss, vj)
+                i -= 1
+                continue
+            }
+            j += 1
+        }
+        if !removed_i {
+            i += 1
+        }
+    }
+
+    while p.gss.heads.len().to_u32() > MAX_VERSION_COUNT {
+        gss_remove_version(mut p.gss, MAX_VERSION_COUNT)
+    }
+
+    let has_active = false
+    let k: u64 = 0
+    while k < p.gss.heads.len() {
+        if p.gss.heads[k].status == STATUS_ACTIVE {
+            has_active = true
+            break
+        }
+        k += 1
+    }
+    if has_active {
+        let m: u64 = 0
+        while m < p.gss.heads.len() {
+            if p.gss.heads[m].status == STATUS_PAUSED {
+                gss_remove_version(mut p.gss, m.to_u32())
+            } else {
+                m += 1
+            }
+        }
+    } else if p.gss.heads.len() > 0 {
+        min_error_cost = gss_error_cost(p.gss, 0)
+    }
+
+    min_error_cost
+}
+
+priv fn gss_fail_parse(mut p: Parser, mut tree: Tree, lang: Language, src: [u8], use_reuse: bool) -> Option<u32> {
+    if use_reuse {
+        return .None
+    }
+    p.tmp_children.clear()
+    let pos: u32 = 0
+    let la = NODE_NONE
+    if p.gss.heads.len() > 0 {
+        let h = p.gss.heads[0]
+        pos = p.gss.nodes[h.node.to_u64()].pos
+        la = h.lookahead_paused
+        if la != NODE_NONE {
+            pos += node_total_bytes(tree.nodes[la.to_u64()])
+        }
+        // Walk first links back to base to preserve already-parsed prefix.
+        let cur = h.node
+        while cur != GSS_NONE {
+            let n = p.gss.nodes[cur.to_u64()]
+            if n.link_count == 0 {
+                break
+            }
+            let lk = p.gss.links[cur.to_u64() * MAX_LINK_COUNT]
+            if lk.subtree != NODE_NONE {
+                p.tmp_children.push(lk.subtree)
+            }
+            cur = lk.node
+        }
+        // Reverse prefix into left-to-right order.
+        let lo: u64 = 0
+        let hi = p.tmp_children.len()
+        while lo + 1 < hi {
+            hi -= 1
+            let t = p.tmp_children[lo]
+            p.tmp_children[lo] = p.tmp_children[hi]
+            p.tmp_children[hi] = t
+            lo += 1
+        }
+    }
+    .Some(finish_with_error_items(mut p, mut tree, lang, src, pos, la))
+}
+
+@derive(Copy)
+priv enum GssOutcome {
+    Demoted,
+    Done(u32),
+    Failed,
+}
+
+priv fn gss_run(
+    mut p: Parser,
+    mut tree: Tree,
+    lang: Language,
+    src: [u8],
+    use_reuse: bool,
+    start_pos: u32,
+    seed_la: u32,
+    seed_reused: bool,
+    seed_shared: bool,
+) -> GssOutcome {
+    let last_position = start_pos
+    let have_seed = true
+    loop {
+        let version: u32 = 0
+        while version < p.gss.heads.len().to_u32() {
+            let allow_reuse = use_reuse && p.gss.heads.len() == 1
+            let zero_steps: u32 = 0
+            while p.gss.heads[version.to_u64()].status == STATUS_ACTIVE {
+                let pos_before = p.gss.nodes[p.gss.heads[version.to_u64()].node.to_u64()].pos
+                if have_seed && version == 0 {
+                    have_seed = false
+                    gss_advance(mut p, mut tree, lang, src, version, allow_reuse, seed_la, true, seed_reused, seed_shared, mut zero_steps)
+                } else {
+                    gss_advance(mut p, mut tree, lang, src, version, allow_reuse, NODE_NONE, false, false, false, mut zero_steps)
+                }
+                if p.gss.heads[version.to_u64()].status != STATUS_ACTIVE {
+                    break
+                }
+                // Matches upstream ts_parser__parse (dd909459, parser.c:2443-2449): keep version > 0
+                // running after a zero-width advance at last_position so reduced nodes are marked fragile.
+                let pos_after = p.gss.nodes[p.gss.heads[version.to_u64()].node.to_u64()].pos
+                if pos_after > last_position || (version > 0 && pos_after == last_position && pos_after > pos_before) {
+                    last_position = pos_after
+                    break
+                }
+                if pos_after == pos_before {
+                    zero_steps += 1
+                    if zero_steps >= MAX_ZERO_WIDTH_STEPS {
+                        gss_pause(mut p.gss, version, NODE_NONE)
+                        break
+                    }
+                } else {
+                    zero_steps = 0
+                }
+            }
+            version += 1
+        }
+
+        let min_err = gss_condense_stack(mut p, tree)
+        if p.finished_tree != NODE_NONE {
+            let fin_err: u32 = if node_has_error(tree.nodes[p.finished_tree.to_u64()]) { 1 } else { 0 }
+            if fin_err < min_err || p.gss.heads.len() == 0 {
+                let res = p.finished_tree
+                p.finished_tree = NODE_NONE
+                gss_clear(mut p.gss)
+                return .Done(res)
+            }
+        }
+        if p.gss.heads.len() == 0 {
+            match gss_fail_parse(mut p, mut tree, lang, src, use_reuse) {
+                .Some(r) => return .Done(r),
+                .None => return .Failed,
+            }
+        }
+        let any_active = false
+        let k: u64 = 0
+        while k < p.gss.heads.len() {
+            if p.gss.heads[k].status == STATUS_ACTIVE {
+                any_active = true
+                break
+            }
+            k += 1
+        }
+        if !any_active {
+            if p.finished_tree != NODE_NONE {
+                let res = p.finished_tree
+                p.finished_tree = NODE_NONE
+                gss_clear(mut p.gss)
+                return .Done(res)
+            }
+            match gss_fail_parse(mut p, mut tree, lang, src, use_reuse) {
+                .Some(r) => return .Done(r),
+                .None => return .Failed,
+            }
+        }
+        if gss_try_demote(mut p) {
+            return .Demoted
+        }
+    }
+}
+
+// ---- Day-Stout-Warren repeat-tree balancing ----
+
+priv fn compress_repeat(mut p: Parser, mut tree: Tree, lang: Language, root_id: u32, count: u32, first_new: u32) {
+    p.rot_stack.clear()
+    let tid = root_id
+    let sym = tree.nodes[tid.to_u64()].symbol
+    let i: u32 = 0
+    while i < count {
+        let tn = tree.nodes[tid.to_u64()]
+        if tid < first_new || tn.child_count < 2 {
+            break
+        }
+        let tn_cs = node_children_start(tn)
+        let cid = tree.children[tn_cs]
+        let cn = tree.nodes[cid.to_u64()]
+        if cid < first_new || cn.child_count < 2 || cn.symbol != sym {
+            break
+        }
+        let cn_cs = node_children_start(cn)
+        let gcid = tree.children[cn_cs]
+        let gcn = tree.nodes[gcid.to_u64()]
+        if gcid < first_new || gcn.child_count < 2 || gcn.symbol != sym {
+            break
+        }
+        let gcn_cs = node_children_start(gcn)
+        if sym != SYM_ERROR_REPEAT {
+            let ggcid = tree.children[gcn_cs]
+            if tree.nodes[ggcid.to_u64()].symbol != sym {
+                break
+            }
+        }
+        let gc_last_idx = gcn_cs + (node_child_count(tree, gcn) - 1).to_u64()
+        let gc_last = tree.children[gc_last_idx]
+        tree.children[tn_cs] = gcid
+        tree.children[cn_cs] = gc_last
+        tree.children[gc_last_idx] = cid
+        p.rot_stack.push(tid)
+        tid = gcid
+        i += 1
+    }
+
+    while p.rot_stack.len() > 0 {
+        let rtop = p.rot_stack.len() - 1
+        let t = p.rot_stack[rtop]
+        p.rot_stack.truncate(rtop)
+        let tn = tree.nodes[t.to_u64()]
+        let c = tree.children[node_children_start(tn)]
+        let cn = tree.nodes[c.to_u64()]
+        let gc = tree.children[node_children_start(cn) + (node_child_count(tree, cn) - 1).to_u64()]
+
+        tree_summarize_node(mut tree, lang, gc)
+        let gcn = tree.nodes[gc.to_u64()]
+        if gcn.parse_state != STATE_NONE {
+            let fc_id = tree.children[node_children_start(gcn)]
+            let fcn = tree.nodes[fc_id.to_u64()]
+            gcn.parse_state = if fcn.child_count > 0 { fcn.parse_state } else { STATE_NONE }
+            tree.nodes[gc.to_u64()] = gcn
+        }
+        tree_summarize_node(mut tree, lang, c)
+        if p.rot_stack.len() == 0 {
+            tree_summarize_node(mut tree, lang, t)
+        }
+    }
+}
+
+@inline(always)
+priv fn balance_node_step(mut p: Parser, mut tree: Tree, lang: Language, tid: u32, tn: Node, first_new: u32) -> bool {
+    if tn.repeat_depth < 3 || tn.child_count < 2 {
+        return false
+    }
+    let tn_cs = node_children_start(tn)
+    let c1 = tree.children[tn_cs]
+    let c2 = tree.children[tn_cs + (node_child_count(tree, tn) - 1).to_u64()]
+    let d1 = tree.nodes[c1.to_u64()].repeat_depth
+    let d2 = tree.nodes[c2.to_u64()].repeat_depth
+    if d1 > d2 && d1 - d2 >= 2 {
+        let step = (d1 - d2).to_u32() / 2
+        while step > 0 {
+            compress_repeat(mut p, mut tree, lang, tid, step, first_new)
+            step = step / 2
+        }
+        return true
+    }
+    false
+}
+
+priv fn balance_det_roots(mut p: Parser, mut tree: Tree, lang: Language, first_new: u32) {
+    while p.bal_roots.len() > 0 {
+        let rtop = p.bal_roots.len() - 1
+        let rid = p.bal_roots[rtop]
+        p.bal_roots.truncate(rtop)
+        let sym = tree.nodes[rid.to_u64()].symbol
+        p.bal_stack.clear()
+        p.bal_stack.push(rid)
+        while p.bal_stack.len() > 0 {
+            let btop = p.bal_stack.len() - 1
+            let tid = p.bal_stack[btop]
+            p.bal_stack.truncate(btop)
+            let tn = tree.nodes[tid.to_u64()]
+            let tn2 = if balance_node_step(mut p, mut tree, lang, tid, tn, first_new) {
+                tree.nodes[tid.to_u64()]
+            } else {
+                tn
+            }
+            let cc = node_child_count(tree, tn2).to_u64()
+            let cs = node_children_start(tn2)
+            let i: u64 = 0
+            while i < cc {
+                let cid = tree.children[cs + i]
+                if cid >= first_new {
+                    let cn = tree.nodes[cid.to_u64()]
+                    if cn.symbol == sym && cn.repeat_depth >= 3 {
+                        p.bal_stack.push(cid)
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+/// Balance left-leaning repetition subtrees created in this parse (`id >= first_new`),
+/// matching `ts_parser__balance_subtree` in tree-sitter so incremental edits stay O(log N).
+priv fn balance_tree(mut p: Parser, mut tree: Tree, lang: Language, root_id: u32, first_new: u32) {
+    if root_id == NODE_NONE || root_id < first_new {
+        return
+    }
+    p.bal_stack.clear()
+    if tree.nodes[root_id.to_u64()].child_count > 0 {
+        p.bal_stack.push(root_id)
+    }
+    while p.bal_stack.len() > 0 {
+        let btop = p.bal_stack.len() - 1
+        let tid = p.bal_stack[btop]
+        p.bal_stack.truncate(btop)
+        let tn = tree.nodes[tid.to_u64()]
+        let tn2 = if balance_node_step(mut p, mut tree, lang, tid, tn, first_new) {
+            tree.nodes[tid.to_u64()]
+        } else {
+            tn
+        }
+        let cc = node_child_count(tree, tn2).to_u64()
+        let cs = node_children_start(tn2)
+        let i: u64 = 0
+        while i < cc {
+            let cid = tree.children[cs + i]
+            if cid >= first_new && tree.nodes[cid.to_u64()].child_count > 0 {
+                p.bal_stack.push(cid)
+            }
+            i += 1
+        }
+    }
+}
+
+// ---- Main parse driver (deterministic fast path + lazy GLR promotion) ----
+
+priv fn parse_core(mut p: Parser, mut tree: Tree, lang: Language, src: [u8], old_root: u32, use_reuse: bool) -> Option<u32> {
+    p.stack.clear()
+    p.stack.push(StackSlot { state: 1, pending: false, subtree: NODE_NONE })
+    p.det_last_ext = NODE_NONE
+    p.cache_token = NODE_NONE
+    p.finished_tree = NODE_NONE
+    p.accept_count = 0
+    gss_clear(mut p.gss)
+    ext_scanner_reset(mut p.scanner)
+    p.last_reused_nodes = 0
+    p.last_lexed_tokens = 0
+
+    let first_new: u32 = tree.nodes.len().to_u32()
+    p.cur_first_new = first_new
+    p.bal_roots.clear()
+    p.glr_deep_rep = false
+    if use_reuse {
+        reuse_reset(mut p, tree, old_root)
+    } else {
+        p.reuse.clear()
+        p.reuse_last_ext = NODE_NONE
+    }
+
+    let pos: u32 = 0
+    let state: u16 = 1
+    let zero_steps: u32 = 0
+
+    loop {
+        let did_reuse = false
+        let shared = false
+        let lookahead = NODE_NONE
+        let have_entry = false
+        let reused_entry = ActionEntry { start: 0u32, count: 0u8, reusable: 0u8 }
+        if use_reuse {
+            lookahead = try_reuse_with_entry(mut p, tree, lang, pos, mut state, p.det_last_ext, false, 0, mut reused_entry)
+            if lookahead != NODE_NONE {
+                did_reuse = true
+                shared = true
+                have_entry = true
+            }
+        }
+        let needs_lex = lookahead == NODE_NONE
+        let la_sym: u16 = if lookahead == NODE_NONE { SYM_EOF } else { tree.nodes[lookahead.to_u64()].first_leaf_sym }
+
+        while true {
+            if needs_lex {
+                needs_lex = false
+                did_reuse = false
+                shared = false
+                have_entry = false
+                lookahead = lex_token(mut p, mut tree, lang, src, pos, state, p.det_last_ext, true)
+                la_sym = if lookahead == NODE_NONE { SYM_EOF } else { tree.nodes[lookahead.to_u64()].first_leaf_sym }
+            }
+
+            let entry = if have_entry {
+                have_entry = false
+                reused_entry
+            } else {
+                lang_action_entry(lang, state, la_sym)
+            }
+
+            if entry.count == 0 {
+                if try_keyword_to_word(mut p, mut tree, lang, state, mut lookahead, did_reuse, shared) {
+                    if zero_steps >= MAX_ZERO_WIDTH_STEPS {
+                        return det_fail_parse(mut p, mut tree, lang, src, pos, NODE_NONE, use_reuse)
+                    }
+                    zero_steps += 1
+                    la_sym = tree.nodes[lookahead.to_u64()].first_leaf_sym
+                    continue
+                }
+                if det_breakdown_top_of_stack(mut p, tree, lang) {
+                    if zero_steps >= MAX_ZERO_WIDTH_STEPS {
+                        return det_fail_parse(mut p, mut tree, lang, src, pos, NODE_NONE, use_reuse)
+                    }
+                    zero_steps += 1
+                    state = p.stack[p.stack.len() - 1].state
+                    needs_lex = true
+                    did_reuse = false
+                    shared = false
+                    continue
+                }
+                let advance_pos = if lookahead == NODE_NONE { pos } else { pos + node_total_bytes(tree.nodes[lookahead.to_u64()]) }
+                return det_fail_parse(mut p, mut tree, lang, src, advance_pos, lookahead, use_reuse)
+            }
+
+            let act_base = entry.start.to_u64()
+            if entry.count > 1 {
+                let eff_count: u8 = match lang.actions[act_base + (entry.count - 1).to_u64()] {
+                    .Shift { repetition, .. } => if repetition { entry.count - 1 } else { entry.count },
+                    _ => entry.count,
+                }
+                if eff_count > 1 {
+                    // GLR conflict: seamlessly promote deterministic stack to GSS.
+                    if lookahead != NODE_NONE && !did_reuse {
+                        set_cached_token(mut p, pos, p.det_last_ext, lookahead)
+                        shared = true
+                    }
+                    if p.bal_roots.len() > 0 { p.glr_deep_rep = true }
+                    gss_promote(mut p, tree)
+                    match gss_run(mut p, mut tree, lang, src, use_reuse, pos, lookahead, did_reuse, shared) {
+                        .Demoted => {
+                            // Recompute current pos and state from demoted deterministic stack.
+                            let new_pos: u32 = 0
+                            let si: u64 = 1
+                            while si < p.stack.len() {
+                                new_pos += node_total_bytes(tree.nodes[p.stack[si].subtree.to_u64()])
+                                si += 1
+                            }
+                            if new_pos > pos {
+                                zero_steps = 0
+                            } else {
+                                if zero_steps >= MAX_ZERO_WIDTH_STEPS {
+                                    return det_fail_parse(mut p, mut tree, lang, src, new_pos, NODE_NONE, use_reuse)
+                                }
+                                zero_steps += 1
+                            }
+                            pos = new_pos
+                            state = p.stack[p.stack.len() - 1].state
+                            break
+                        },
+                        .Done(root_id) => {
+                            balance_tree(mut p, mut tree, lang, root_id, first_new)
+                            return .Some(root_id)
+                        },
+                        .Failed => return .None,
+                    }
+                }
+            }
+
+            let shifted = false
+            let reduced = false
+            let ai: u8 = 0
+            while ai < entry.count {
+                match lang.actions[act_base + ai.to_u64()] {
+                    .Shift { state: target_state, extra, repetition } => {
+                        if repetition {
+                            ai += 1
+                            continue
+                        }
+                        let next_state = if extra { state } else { target_state }
+                        if lookahead != NODE_NONE {
+                            let shifted_n = tree.nodes[lookahead.to_u64()]
+                            if did_reuse && shifted_n.child_count > 0 {
+                                lookahead = breakdown_lookahead(mut p, tree, state, lookahead)
+                                shifted_n = tree.nodes[lookahead.to_u64()]
+                                next_state = lang_next_state(lang, state, shifted_n.symbol)
+                            }
+                            if shifted_n.child_count == 0 && node_is_extra(shifted_n) != extra {
+                                lookahead = normalize_leaf_extra(mut tree, lookahead, extra, did_reuse || shared)
+                                shifted_n = tree.nodes[lookahead.to_u64()]
+                            }
+                            let is_pending = shifted_n.child_count > 0
+                            p.stack.push(StackSlot { state: next_state, pending: is_pending, subtree: lookahead })
+                            let adv = node_total_bytes(shifted_n)
+                            pos += adv
+                            if adv > 0 {
+                                zero_steps = 0
+                            } else {
+                                if zero_steps >= MAX_ZERO_WIDTH_STEPS {
+                                    return det_fail_parse(mut p, mut tree, lang, src, pos, NODE_NONE, use_reuse)
+                                }
+                                zero_steps += 1
+                            }
+                            if tree.ext_spans.len() > 0 && node_has_ext_token(shifted_n) {
+                                p.det_last_ext = tree_last_external_token(tree, lookahead)
+                            }
+                        } else {
+                            if zero_steps >= MAX_ZERO_WIDTH_STEPS {
+                                return det_fail_parse(mut p, mut tree, lang, src, pos, NODE_NONE, use_reuse)
+                            }
+                            zero_steps += 1
+                        }
+                        if did_reuse {
+                            p.last_reused_nodes += 1
+                            reuse_advance(mut p, tree)
+                        }
+                        state = next_state
+                        shifted = true
+                        break
+                    },
+                    .Reduce { symbol, child_count, production_id, dyn_prec } => {
+                        state = det_do_reduce(mut p, mut tree, lang, symbol, child_count, production_id, dyn_prec)
+                        reduced = true
+                        break
+                    },
+                    .Accept => {
+                        let root_id = det_do_accept(mut p, mut tree, lang, lookahead)
+                        let need_full_bal = p.glr_deep_rep || (root_id != NODE_NONE && root_id >= first_new && tree.nodes[root_id.to_u64()].repeat_depth >= 3)
+                        if !need_full_bal {
+                            let si: u64 = 1
+                            while si < p.stack.len() {
+                                let sid = p.stack[si].subtree
+                                if sid >= first_new && tree.nodes[sid.to_u64()].repeat_depth >= 3 {
+                                    need_full_bal = true
+                                    break
+                                }
+                                si += 1
+                            }
+                        }
+                        if need_full_bal {
+                            balance_tree(mut p, mut tree, lang, root_id, first_new)
+                        } else {
+                            balance_det_roots(mut p, mut tree, lang, first_new)
+                        }
+                        return .Some(root_id)
+                    },
+                    .Recover => {
+                        let advance_pos = if lookahead == NODE_NONE { pos } else { pos + node_total_bytes(tree.nodes[lookahead.to_u64()]) }
+                        return det_fail_parse(mut p, mut tree, lang, src, advance_pos, lookahead, use_reuse)
+                    },
+                }
+            }
+
+            if shifted {
+                break
+            }
+            if reduced {
+                if zero_steps >= MAX_ZERO_WIDTH_STEPS {
+                    return det_fail_parse(mut p, mut tree, lang, src, pos, NODE_NONE, use_reuse)
+                }
+                zero_steps += 1
+                if lookahead == NODE_NONE {
+                    needs_lex = true
+                }
+                continue
+            }
+            return det_fail_parse(mut p, mut tree, lang, src, pos, lookahead, use_reuse)
+        }
+    }
+}
+
+/// Apply a persistent copy-on-write edit to `old_root` reusing `p`'s internal edit stack.
+/// `old_root` and all its descendants remain completely immutable; returns the edited root id.
+pub fn parser_edit_tree(mut p: Parser, mut tree: Tree, old_root: u32, edit: InputEdit) -> u32 {
+    tree_edit_cow_with(mut tree, mut p.edit_stack, old_root, edit)
+}
+
+/// Count direct visible children of `tree.root` reusing `p`'s scratch buffer.
+pub fn parser_root_child_count(mut p: Parser, tree: Tree, lang: Language) -> u32 {
+    tree_visible_child_count_with(tree, lang, tree.root, mut p.tmp_children)
+}
+
+/// Fresh parse of `src` into a newly allocated flat-arena `Tree`.
+pub fn parse_fresh(mut p: Parser, lang: Language, src: [u8]) -> Tree {
+    let est_nodes = if src.len() >= 65_536 { (src.len() * 2) / 3 + 4224 } else { (src.len() * 2) / 3 + 64 }
+    let est_children = if src.len() >= 65_536 { src.len() + 16_512 } else { src.len() + 64 }
+    let tree = tree_new(est_nodes, est_children, lang.has_dyn_prec)
+    match parse_core(mut p, mut tree, lang, src, NODE_NONE, false) {
+        .Some(r) => { tree.root = r },
+        .None => { tree.root = NODE_NONE },
+    }
+    tree_freeze_base(mut tree)
+    tree
+}
+
+/// Incremental reparse reusing untouched subtrees from `edited_root`, keeping any previous
+/// persistent root untouched in `tree` (returns the new root id; does not compact or clear).
+pub fn parse_incremental_from(mut p: Parser, mut tree: Tree, lang: Language, src: [u8], edited_root: u32) -> u32 {
+    let can_reuse = edited_root != NODE_NONE
+        && edited_root.to_u64() < tree.nodes.len()
+        && !node_has_error(tree.nodes[edited_root.to_u64()])
+    if can_reuse {
+        match parse_core(mut p, mut tree, lang, src, edited_root, true) {
+            .Some(r) => {
+                tree_freeze_base(mut tree)
+                return r
+            },
+            .None => { () },
+        }
+    }
+    // Fresh fallback appended into the same arena so prior persistent roots remain valid.
+    let res = match parse_core(mut p, mut tree, lang, src, NODE_NONE, false) {
+        .Some(r) => r,
+        .None => NODE_NONE,
+    }
+    tree_freeze_base(mut tree)
+    res
+}
+
+/// Incremental reparse updating `tree.root` when the caller no longer retains prior snapshots
+/// (equivalent to C's `next = parse(tree); ts_tree_delete(tree); tree = next;`).
+pub fn parse_incremental(mut p: Parser, mut tree: Tree, lang: Language, src: [u8], edited_root: u32, live_hint: u64) {
+    let valid_root = edited_root != NODE_NONE && edited_root.to_u64() < tree.nodes.len()
+    if !valid_root || node_has_error(tree.nodes[edited_root.to_u64()]) {
+        tree_clear(mut tree)
+        match parse_core(mut p, mut tree, lang, src, NODE_NONE, false) {
+            .Some(r) => { tree.root = r },
+            .None => { tree.root = NODE_NONE },
+        }
+        tree_freeze_base(mut tree)
+        return
+    }
+    match parse_core(mut p, mut tree, lang, src, edited_root, true) {
+        .Some(r) => {
+            tree.root = r
+            if tree.ext_spans.len() == tree.base_ext_spans
+                && (tree.nodes.len() - tree.base_nodes >= 4096 || tree.children.len() - tree.base_children >= 16_384)
+            {
+                tree_compact_suffix(mut tree, mut p.compact)
+                if tree.nodes.len() - tree.base_nodes > 2048 || tree.children.len() - tree.base_children > 8192 {
+                    tree_freeze_base(mut tree)
+                }
+            }
+            if tree.nodes.len() > live_hint * 2 + 65_536 || tree.children.len() > live_hint * 6 + 262_144 {
+                tree_compact(mut tree, live_hint)
+            }
+        },
+        .None => {
+            tree_clear(mut tree)
+            match parse_core(mut p, mut tree, lang, src, NODE_NONE, false) {
+                .Some(r) => { tree.root = r },
+                .None => { tree.root = NODE_NONE },
+            }
+            tree_freeze_base(mut tree)
+        },
+    }
+}

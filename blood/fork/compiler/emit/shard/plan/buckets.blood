@@ -1,0 +1,598 @@
+/// Function-shard sizing, instantiation digests, bucket keys, dominant-caller anchoring,
+/// piece cutting, overflow split slots, and `std`/cold classification for
+/// `compiler/emit/shard/plan.blood`.
+namespace blood.emit;
+
+/// Maximum primary `FnShard` count and per-key cut-piece count for `purpose`.
+priv fn emit_fn_shard_cap(purpose: blood.drive_core.EmitPurpose) -> u32 {
+    match purpose {
+        .Release => EMIT_FN_SHARD_COUNT
+        .Test | .Dev => EMIT_FN_TEST_SHARD_COUNT
+    }
+}
+
+/// `FnShard` count for `n` units. Test and Release emit one module up to `purpose`'s
+/// single-shard max, then start at 4; Dev always starts at 32 (even for one unit). From that
+/// floor `k` doubles while `n > k * emit_units_per_shard(purpose)`, capped at
+/// [[emit_fn_shard_cap]] (`128` for Release, `256` for Dev and Test). `k` changes only when `n`
+/// crosses the single-shard max or a `k * per` boundary. Within a sizing tier, `k` stays fixed so
+/// unchanged keys keep the same `shard_index(key, k)`; per-key splits, anchoring or cold-bucket
+/// shifts, overflow splitting, and dependency changes can still move units or invalidate receipts.
+/// Crossing a tier boundary changes the modulus and can move existing keys. It depends on `n` and
+/// `purpose` alone, never the host's cores, so a build is byte-identical on a laptop and a
+/// 128-core box.
+priv fn emit_fn_shard_count(n: u64, purpose: blood.drive_core.EmitPurpose) -> u32 {
+    let single: u64 = match purpose { blood.drive_core.EmitPurpose.Release => EMIT_FN_RELEASE_SINGLE_SHARD_MAX, blood.drive_core.EmitPurpose.Test | blood.drive_core.EmitPurpose.Dev => EMIT_FN_TEST_SINGLE_SHARD_MAX }
+    if !(purpose is blood.drive_core.EmitPurpose.Dev) && n <= single { return 1u32 }
+    let per = emit_units_per_shard(purpose)
+    let cap = emit_fn_shard_cap(purpose)
+    let k: u32 = if purpose is blood.drive_core.EmitPurpose.Dev { 32u32 } else { 4u32 }
+    while k < cap && n > k.to_u64() * per { k = k * 2 }
+    k
+}
+
+/// Ops-quantized Release `FnShard` count: `1` up to `256` units and `6,000` weighted BIR ops,
+/// then quantized to `{8, 16, 32, 64, 128}` at `~4,000` weighted ops per shard to keep 8 cores
+/// busy without host-core dependence.
+///
+/// `k` is a pure function of the program on purpose: Forge shares receipts across hosts, so a
+/// history-dependent hysteresis (keep the last `k` while near a line) would key the same program
+/// differently on a fresh checkout and a warm one. Doubling steps keep each line a factor of two
+/// from the next, so only an edit that lands a program within one function's weight of a
+/// `k * 4,000` line flips it, and every program past `64 * 4,000` weighted ops (the self-build is
+/// several times that) sits on the `128` cap, where no edit can move `k` at all.
+priv fn emit_release_shard_count(n: u64, total_wops: u64) -> u32 {
+    if n <= EMIT_FN_RELEASE_SINGLE_MAX_UNITS && total_wops <= EMIT_FN_RELEASE_SINGLE_MAX_WOPS { return 1u32 }
+    let k: u32 = 8u32
+    while k < EMIT_FN_SHARD_COUNT && total_wops > k.to_u64() * EMIT_FN_RELEASE_WOPS_PER_SHARD { k = k * 2u32 }
+    k
+}
+
+/// Units one `FnShard` of `purpose` aims to hold: the size both its count and an oversized key's
+/// cut are measured in.
+priv fn emit_units_per_shard(purpose: blood.drive_core.EmitPurpose) -> u64 {
+    match purpose { blood.drive_core.EmitPurpose.Test | blood.drive_core.EmitPurpose.Dev => EMIT_FN_TEST_UNITS_PER_SHARD, blood.drive_core.EmitPurpose.Release => EMIT_FN_UNITS_PER_SHARD }
+}
+
+/// A concrete instantiation's digest, reusing caller scratch `buf`: its key's type args hashed
+/// structurally via `blood.link.inst_args_digest_with` (`O(N + E + A)` across `N` nodes, `E` child
+/// edges, and `A` root args on acyclic untruncated graphs; `O((N + E) * (CLOSE_TYPE_MAX_DEPTH + 1))`
+/// expected time per root that truncates or reaches a cycle), so every method of `Map<str, u64>`
+/// shares one whatever order its key's arena was built in, and `Vec<u8>` / `Vec<BirInst>` differ.
+priv fn emit_inst_digest_with(k: blood.link.CanonInstKey, mut buf: Vec<u8>) -> blood.Hash {
+    let empty_syms: [compiler.SymbolHash; 0] = []
+    blood.link.inst_args_digest_with(k, empty_syms, mut buf)
+}
+
+priv fn emit_unit_insts_span(units: Vec<blood.query.FinalUnit>, span: ChunkSpan) -> (Vec<(blood.Hash, blood.Hash)>, Vec<(blood.Hash, blood.Hash)>) {
+    let insts: Vec<(blood.Hash, blood.Hash)> = []
+    let lifted: Vec<(blood.Hash, blood.Hash)> = []
+    let buf: Vec<u8> = Vec.with_capacity_u8(256u64)
+    for i in span.start.to_u64()..span.end.to_u64() {
+        let lu = units[i].unit
+        match lu.origin {
+            blood.link.LinkOrigin.Instance { key } => insts.push((lu.id, lu.inst_digest ?? emit_inst_digest_with(key, mut buf)))
+            blood.link.LinkOrigin.Lifted { parent, .. } => lifted.push((lu.id, parent))
+            blood.link.LinkOrigin.Plain => ()
+        }
+    }
+    (insts, lifted)
+}
+
+/// Each instance unit's `emit_inst_digest_with` by `UnitId`; a lifted closure takes its nearest
+/// instance ancestor's. Plain units have none. Past `emit_buf_worker_count`'s floor, hashes run
+/// across contiguous `PoolTasks` spans and merge in unit order so duplicate ids stay last-wins.
+priv fn emit_unit_insts(units: Vec<blood.query.FinalUnit>, workers: u64) -> Map<blood.link.UnitId, blood.Hash> {
+    let n = units.len()
+    if n == 0u64 { return Map.new<blood.link.UnitId, blood.Hash>() }
+    let w_n = emit_buf_worker_count(n, workers)
+    let (by_link, parent_of): (Map<blood.Hash, blood.Hash>, Map<blood.Hash, blood.Hash>) = if w_n <= 1u64 {
+        let bl = Map.with_capacity<blood.Hash, blood.Hash>(n)
+        let po = Map.new<blood.Hash, blood.Hash>()
+        let buf: Vec<u8> = Vec.with_capacity_u8(256u64)
+        for cu in units {
+            match cu.unit.origin {
+                blood.link.LinkOrigin.Instance { key } => bl.insert(cu.unit.id, cu.unit.inst_digest ?? emit_inst_digest_with(key, mut buf))
+                blood.link.LinkOrigin.Lifted { parent, .. } => po.insert(cu.unit.id, parent)
+                blood.link.LinkOrigin.Plain => ()
+            }
+        }
+        (bl, po)
+    } else {
+        let spans = partition_chunks(n, w_n)
+        let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> (Vec<(blood.Hash, blood.Hash)>, Vec<(blood.Hash, blood.Hash)>) {
+                emit_unit_insts_span(units, span)
+            })
+        }
+        let n_inst: u64 = 0u64
+        let n_lift: u64 = 0u64
+        for p in parts { n_inst += p.0.len(); n_lift += p.1.len() }
+        if n_inst == 0u64 { return Map.new<blood.link.UnitId, blood.Hash>() }
+        let bl = Map.with_capacity<blood.Hash, blood.Hash>(n_inst)
+        let po = Map.with_capacity<blood.Hash, blood.Hash>(n_lift)
+        for (insts, lifted) in move parts {
+            for (id, dig) in insts { bl.insert(id, dig) }
+            for (id, parent) in lifted { po.insert(id, parent) }
+        }
+        (bl, po)
+    }
+    if by_link.len() == 0u64 { return Map.new<blood.link.UnitId, blood.Hash>() }
+    let out = Map.with_capacity<blood.link.UnitId, blood.Hash>(by_link.len() + parent_of.len())
+    for cu in units {
+        let at = cu.unit.id
+        for _: u32 in 0u32..16u32 {
+            if by_link.get_cloned(at) is Option.Some(h) { out.insert(cu.id, h); break }
+            let Option.Some(p) = parent_of.get_cloned(at) else { break }
+            at = p
+        }
+    }
+    out
+}
+
+priv fn emit_fn_bucket_base_label(label: str, purpose: blood.drive_core.EmitPurpose) -> view str {
+    if purpose is blood.drive_core.EmitPurpose.Release {
+        compiler.shard_bucket_key_label(label)
+    } else {
+        compiler.shard_spread_bucket_key_label(label)
+    }
+}
+
+priv fn emit_format_bucket_key(base: view str, inst: Option<blood.Hash>) -> str {
+    match inst {
+        Option.Some(h) => "${base}#${compiler.hash_hex(blood.Hash.def(h), 16)}"
+        Option.None => base.to_owned()
+    }
+}
+
+priv fn emit_intern_bucket_key(mut key_intern: compiler.TableIndex, mut uniq_keys: Vec<str>, base: view str, inst: Option<blood.Hash>) -> u64 {
+    if inst is Option.None {
+        if key_intern.lookup<str>(uniq_keys, base) is Option.Some(id) { return id }
+    }
+    key_intern.intern<str>(mut uniq_keys, emit_format_bucket_key(base, inst))
+}
+
+/// Intern one unit's bucket key without cloning its label or allocating on monomorphic cache hits.
+/// The key is cut from `shard_bucket_key_label` (Release) or `shard_spread_bucket_key_label`
+/// (Test/Dev), falling back to `fname` when unlabeled, then `#` and its instantiation's digest, so
+/// one `Map<str, u64>` co-locates while `Vec<u8>` and `Vec<BirInst>` spread.
+priv fn emit_intern_fn_bucket_key(mut key_intern: compiler.TableIndex, mut uniq_keys: Vec<str>, label_by_id: Map<blood.link.UnitId, str>, id: blood.link.UnitId, inst: Option<blood.Hash>, fname: str, purpose: blood.drive_core.EmitPurpose) -> u64 {
+    match label_by_id.get_view(id) {
+        Option.Some(lbl) => emit_intern_bucket_key(mut key_intern, mut uniq_keys, emit_fn_bucket_base_label(lbl, purpose), inst)
+        Option.None => emit_intern_bucket_key(mut key_intern, mut uniq_keys, fname, inst)
+    }
+}
+
+/// Which units may follow a caller: not a runtime callee in `rt` and `<= 64 KiB` of body. Probed
+/// once per plan so every anchoring round and parent walk probes a `std.BitSet` instead of a `Set`.
+priv fn emit_colocate_eligible(units: [DirectFnUnit], rt: Set<blood.link.UnitId>) -> std.BitSet {
+    let eligible: std.BitSet = std.BitSet.with_capacity(units.len)
+    for i in 0..units.len {
+        if !rt.contains(units[i].id) && units[i].unit.body.len() <= EMIT_FN_COLOCATE_MAX_BYTES {
+            let _ = eligible.set(i)
+        }
+    }
+    eligible
+}
+
+/// Follow `parent` from `start` up to `max_hops` steps, stopping on a unit `eligible` rejects and
+/// collapsing any cycle onto its least-`fname` member. Leaves the collapsed root-path steps in
+/// `path`, which callers reuse as scratch across units so a walk allocates nothing.
+priv fn emit_parent_steps_into(units: [DirectFnUnit], eligible: std.BitSet, parent: Vec<u64>, start: u64, max_hops: u32, mut path: Vec<u64>) {
+    let many: u64 = std.u64.MAX - 1u64
+    path.clear(); path.push(start)
+    if !eligible.get(start) { return }
+    let cur = start
+    for _: u32 in 0u32..max_hops {
+        let c = parent[cur]
+        if c >= many { break }
+        let back = for j in 0..path.len() { if path[j] == c { break Option<u64>.Some(j) } } else { Option<u64>.None }
+        if back is Option.Some(from) {
+            let rep = c
+            for j in from..path.len() { if units[path[j]].fname.cmp(units[rep].fname) is Ordering.Less { rep = path[j] } }
+            path.truncate(from); path.push(rep)
+            return
+        }
+        path.push(c); cur = c
+        if !eligible.get(c) { break }
+    }
+}
+
+/// The last step `emit_parent_steps_into` leaves in `path`: the unit `start` anchors to.
+priv fn emit_walk_parent_into(units: [DirectFnUnit], eligible: std.BitSet, parent: Vec<u64>, start: u64, max_hops: u32, mut path: Vec<u64>) -> u64 {
+    emit_parent_steps_into(units, eligible, parent, start, max_hops, mut path)
+    path[path.len() - 1u64]
+}
+
+/// Test/Dev sole-caller anchoring (`caller == 1`, up to `EMIT_FN_COLOCATE_HOPS` = 4 steps).
+priv fn emit_fn_anchors(units: [DirectFnUnit], eligible: std.BitSet, is_std: std.BitSet) -> Vec<u64> {
+    let n = units.len; let at = Map.with_capacity<blood.link.UnitId, u64>(n)
+    for i in 0..n { at.insert(units[i].id, i); () }
+    let none: u64 = std.u64.MAX; let many: u64 = none - 1u64
+    let caller: Vec<u64> = Vec.filled(n, none); let mark: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        let tag = i + 1u64
+        for r in units[i].refs {
+            if r is Option.Some(blood.link.DefRef.Unit { id }) && at.get_cloned(id) is Option.Some(c) && c != i && mark[c] != tag && (is_std.is_empty() || is_std.get(i) == is_std.get(c)) {
+                mark[c] = tag; caller[c] = if caller[c] == none { i } else { many }
+            }
+        }
+    }
+    let path: Vec<u64> = Vec.with_capacity(EMIT_FN_COLOCATE_HOPS.to_u64() + 1u64)
+    [emit_walk_parent_into(units, eligible, caller, i, EMIT_FN_COLOCATE_HOPS, mut path) for i in 0..n]
+}
+
+/// Each bucket key's rank among `own`'s distinct texts in `str` order: equal texts share a rank
+/// and `rank(a) < rank(b)` exactly when `a < b`, so comparing ranks breaks every tie text did.
+priv fn emit_key_ranks(own: Vec<str>) -> Vec<u32> {
+    let n = own.len()
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_unstable_by(|a: u64, b: u64| -> Ordering { own[a].cmp(own[b]) })
+    let rank: Vec<u32> = Vec.filled(n, 0u32); let r: u32 = 0u32
+    for p in 0..n {
+        if p > 0u64 && own[order[p]] != own[order[p - 1u64]] { r = r + 1u32 }
+        rank[order[p]] = r
+    }
+    rank
+}
+
+/// Row index in `emit_dom_caller`'s `rows` scratch buffer; `Option<DomRowIdx>` packs `None` into
+/// `std.u32.MAX` via `wrapper_niche`, keeping each slot 4 bytes.
+@derive(Copy, std.Eq, std.arena.Ordinal)
+priv struct DomRowIdx { raw: std.NonMaxU32 }
+
+/// Pick unit `c`'s dominant direct caller when `>= 75%` of loop-weighted incoming call sites sit
+/// in one current bucket key, breaking key ties by least key rank (`emit_key_ranks`, so least
+/// text) and caller ties by least `fname`, so output is invariant to input order. `slot` (one
+/// `Option.None` per rank) and `rows` (`(key, key weight, best caller, its weight)`) are scratch
+/// the caller reuses across every unit and round; both come back as they went in.
+priv fn emit_dom_caller(units: [DirectFnUnit], cur_key: Vec<u32>, edges: Vec<(u64, u64)>, mut slot: Vec<Option<DomRowIdx>>, mut rows: Vec<(u32, u64, u64, u64)>) -> u64 {
+    let none: u64 = std.u64.MAX
+    if edges.len() == 0u64 { return none }
+    if edges.len() == 1u64 { return edges[0].0 }
+    let total_w: u64 = 0u64
+    for (ci, w) in edges {
+        total_w = total_w + w
+        let bk = cur_key[ci]
+        match slot[bk.to_u64()] {
+            Option.None => {
+                let next_row = rows.len()
+                assert next_row < std.u32.MAX_U64
+                let Option.Some(raw) = std.NonMaxU32.new(next_row.to_u32()) else { assert false; return none }
+                slot[bk.to_u64()] = Option.Some(DomRowIdx { raw })
+                rows.push((bk, w, ci, w))
+            }
+            Option.Some(idx) => {
+                let ri = std.arena.Ordinal.index(idx)
+                let (k, kw, pi, pw) = rows[ri]
+                let take = w > pw || (w == pw && units[ci].fname.cmp(units[pi].fname) is Ordering.Less)
+                rows[ri] = if take { (k, kw + w, ci, w) } else { (k, kw + w, pi, pw) }
+            }
+        }
+    }
+    let has_dom = false
+    let dom_w: u64 = 0u64
+    let dom_key: u32 = 0u32
+    let dom_i: u64 = none
+    for (k, kw, bi, _) in rows {
+        if !has_dom || kw > dom_w || (kw == dom_w && k < dom_key) {
+            has_dom = true; dom_w = kw; dom_key = k; dom_i = bi
+        }
+    }
+    while rows.len() > 0u64 {
+        let (k, _, _, _) = rows.pop() ?? break
+        slot[k.to_u64()] = Option.None
+    }
+    if has_dom && dom_w * EMIT_FN_DOM_CALLER_DEN >= total_w * EMIT_FN_DOM_CALLER_NUM { dom_i } else { none }
+}
+
+/// `emit_dom_caller` of every unit in `span` that may follow a caller, else `u64.MAX`.
+priv fn emit_dom_parent_span(units: [DirectFnUnit], eligible: std.BitSet, cur_key: Vec<u32>, in_edges: Vec<Vec<(u64, u64)>>, span: ChunkSpan, mut slot: Vec<Option<DomRowIdx>>, mut rows: Vec<(u32, u64, u64, u64)>) -> Vec<u64> {
+    let none: u64 = std.u64.MAX
+    let out: Vec<u64> = Vec.with_capacity(span.end.to_u64() - span.start.to_u64())
+    for c in span.start.to_u64()..span.end.to_u64() {
+        out.push(if eligible.get(c) { emit_dom_caller(units, cur_key, in_edges[c], mut slot, mut rows) } else { none })
+    }
+    out
+}
+
+/// `emit_walk_parent_into` over `parent` for every unit in `span`, reusing one `path` scratch.
+priv fn emit_walk_parent_span(units: [DirectFnUnit], eligible: std.BitSet, parent: Vec<u64>, span: ChunkSpan, mut path: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(span.end.to_u64() - span.start.to_u64())
+    for c in span.start.to_u64()..span.end.to_u64() {
+        out.push(emit_walk_parent_into(units, eligible, parent, c, EMIT_FN_RELEASE_COLOCATE_HOPS, mut path))
+    }
+    out
+}
+
+/// Per-span results laid end to end in span order.
+priv fn emit_join_spans(move parts: Vec<Vec<u64>>, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for part in move parts { for x in move part { out.push(move x) } }
+    out
+}
+
+/// Release loop-weighted dominant-caller anchoring (`<= 64 KiB` helpers, `>= 75%` bucket share,
+/// up to `EMIT_FN_RELEASE_COLOCATE_HOPS` = 8 synchronous rounds/hops). Returns `(anchors, parent)`.
+///
+/// Each round reads only the previous round's `cur_key` and `next_parent`, so splitting its units
+/// across `PoolTasks` spans (balanced by in-edge count, past `emit_buf_worker_count`'s floor) and
+/// joining them in span order gives the serial `(anchors, parent)` at any `workers`.
+priv fn emit_fn_anchors_release_ranked(units: [DirectFnUnit], own_rank: Vec<u32>, num_ranks: u64, eligible: std.BitSet, calls: Map<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>, is_std: std.BitSet, workers: u64) -> (Vec<u64>, Vec<u64>) {
+    let n = units.len; let at = Map.with_capacity<blood.link.UnitId, u64>(n)
+    for i in 0..n { at.insert(units[i].id, i); () }
+    let in_edges: Vec<Vec<(u64, u64)>> = [[] for _ in 0..n]; let mark: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        let tag = i + 1u64
+        if calls.get_view(units[i].id) is Option.Some(cw) {
+            for ci in 0..cw.len() { let (cid, w) = cw[ci]; if w > 0u64 && at.get_cloned(cid) is Option.Some(c) && c != i && mark[c] != tag && (is_std.is_empty() || is_std.get(i) == is_std.get(c)) { mark[c] = tag; in_edges[c].push((i, w)) } }
+        }
+        for r in units[i].refs { if r is Option.Some(blood.link.DefRef.Unit { id }) && at.get_cloned(id) is Option.Some(c) && c != i && mark[c] != tag && (is_std.is_empty() || is_std.get(i) == is_std.get(c)) { mark[c] = tag; in_edges[c].push((i, 1u64)) } }
+    }
+    let none: u64 = std.u64.MAX
+    let w_n = emit_buf_worker_count(n, workers)
+    let spans: Vec<ChunkSpan> = if w_n > 1u64 { balance_spans([in_edges[c].len() + 1u64 for c in 0..n], w_n) } else { [] }
+    let fan = spans.len() >= 2u64
+    let whole = ChunkSpan { worker: 0u32, start: 0u32, end: n.to_u32() }
+    // Keys are ranked once, so each round compares and moves `u32`s and `emit_dom_caller` reuses
+    // one scratch pair per span instead of building two `Map<str, _>` per unit per round.
+    let cur_key: Vec<u32> = own_rank.clone()
+    let slot: Vec<Option<DomRowIdx>> = if fan { [] } else { Vec.filled(num_ranks, Option.None) }
+    let rows: Vec<(u32, u64, u64, u64)> = []
+    let path: Vec<u64> = Vec.with_capacity(EMIT_FN_RELEASE_COLOCATE_HOPS.to_u64() + 1u64)
+    let anchors: Vec<u64> = [i for i in 0..n]
+    let parent: Vec<u64> = Vec.filled(n, none)
+    for _: u32 in 0u32..EMIT_FN_RELEASE_COLOCATE_HOPS {
+        let next_parent: Vec<u64> = if fan {
+            let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<u64> {
+                    let lane_slot: Vec<Option<DomRowIdx>> = Vec.filled(num_ranks, Option.None)
+                    let lane_rows: Vec<(u32, u64, u64, u64)> = []
+                    emit_dom_parent_span(units, eligible, cur_key, in_edges, span, mut lane_slot, mut lane_rows)
+                })
+            }
+            emit_join_spans(move parts, n)
+        } else { emit_dom_parent_span(units, eligible, cur_key, in_edges, whole, mut slot, mut rows) }
+        let next_anchors: Vec<u64> = if fan {
+            let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<u64> {
+                    let lane_path: Vec<u64> = Vec.with_capacity(EMIT_FN_RELEASE_COLOCATE_HOPS.to_u64() + 1u64)
+                    emit_walk_parent_span(units, eligible, next_parent, span, mut lane_path)
+                })
+            }
+            emit_join_spans(move parts, n)
+        } else { emit_walk_parent_span(units, eligible, next_parent, whole, mut path) }
+        let changed = false
+        for c in 0..n {
+            if next_anchors[c] != anchors[c] || next_parent[c] != parent[c] { changed = true }
+            let nk = own_rank[next_anchors[c]]
+            if nk != cur_key[c] { cur_key[c] = nk; changed = true }
+        }
+        parent = next_parent; anchors = next_anchors
+        if !changed { break }
+    }
+    (anchors, parent)
+}
+
+/// Power-of-two sub-piece count (in `1..=cap` when `cap >= 1`, else `1`) for one bucket key so
+/// edits rarely cross a split boundary.
+priv fn emit_fn_cut_pieces(n: u64, per: u64, b: u64, per_b: u64, w: u64, per_w: u64, cap: u32) -> u32 {
+    let w_ok = per_w == 0u64 || w <= per_w * 2u64
+    if cap < 2 || n <= 1 || (n <= per * 2 && b <= per_b * 2 && w_ok) { return 1 }
+    let p: u32 = 2u32
+    while p <= cap / 2 && (n > p.to_u64() * per || b > p.to_u64() * per_b || (per_w > 0 && w > p.to_u64() * per_w)) { p = p * 2 }
+    p
+}
+
+/// Highest ancestor on `j`'s collapsed dominant-caller path inside the same bucket key whose
+/// accumulated cohort still fits one shard target, keeping small caller+helper cohorts together
+/// when a large namespace splits.
+priv fn emit_cohort_rep(units: [DirectFnUnit], eligible: std.BitSet, parent: Vec<u64>, keys: [u32], pn: Vec<u64>, pb: Vec<u64>, pw: Vec<u64>, j: u64, per: u64, mut path: Vec<u64>) -> u64 {
+    emit_parent_steps_into(units, eligible, parent, j, EMIT_FN_RELEASE_COLOCATE_HOPS, mut path)
+    let chosen = j
+    for u in path {
+        if keys[u] != keys[j] { break }
+        if pn[u] <= per && pb[u] <= EMIT_FN_RELEASE_BYTES_PER_KEY && pw[u] <= EMIT_FN_RELEASE_WOPS_PER_SHARD {
+            chosen = u
+        } else {
+            break
+        }
+    }
+    chosen
+}
+
+/// Pieces one dense Release bucket cuts into: the smallest power of two whose byte and weighted-op
+/// shares both fit `EMIT_FN_SHARD_MAX_BYTES` / `EMIT_FN_SHARD_MAX_WOPS`, at most
+/// `EMIT_FN_SPLIT_MAX_PARTS`. Pure weight arithmetic, so every host plans the same pieces.
+priv fn emit_fn_split_parts(bytes: u64, wops: u64) -> u32 {
+    let p: u32 = 1u32
+    while p < EMIT_FN_SPLIT_MAX_PARTS && (bytes > p.to_u64() * EMIT_FN_SHARD_MAX_BYTES || wops > p.to_u64() * EMIT_FN_SHARD_MAX_WOPS) { p = p * 2u32 }
+    p
+}
+
+/// Each primary bucket's ids for its split pieces: the primary first, then overflow ids drawn so
+/// that one bucket's weight never moves another bucket's ids.
+///
+/// Piece `tier` of bucket `pb` is the fixed id `pb + tier * k` for every `1 <= tier < max_b / k`
+/// (`k..4k` when `k <= 64`, `k..2k` at `k = 128`), so a bucket that needs up to `max_b / k` pieces never shares an id
+/// decision with any other bucket. Higher tiers first grant pieces in weight order, but only
+/// while ids run short, then hand each granted bucket, in ascending `pb` order, the first free id
+/// at or after a start hashed from the bucket and the tier (`emit_fn_split_probe`). Free ids span
+/// all of `0..max_b` (`emit_fn_bucket_ids`): empty buckets' primaries and unused fixed ids too.
+/// A cursor walked in weight order handed the `n`th heaviest bucket the `n`th free id, so adding
+/// one dead private function to bucket B reordered the buckets around it and renamed ~15
+/// untouched pieces, each a full shard recompile. Now an edit that keeps every bucket's piece
+/// count moves no id, and one that changes B's count moves only B's own pieces or a piece whose
+/// probe collides with one B gained or lost.
+///
+/// Tiers stay fair, heaviest bucket first inside a tier: every bucket over a cap takes its next
+/// piece before any bucket takes the one after, and a bucket that fits one piece never takes an
+/// id. Weight only picks who is granted a contested tier when the u8 id space runs dry, and
+/// whether a bucket splits depends on its weight alone, so one edited unit still lands in the
+/// same piece and the same receipt on every host. Only Release splits.
+priv fn emit_fn_split_slots_in(k: u32, bucket_w: Vec<u64>, bucket_wo: Vec<u64>, split: bool, max_b: u32) -> Vec<Vec<u8>> {
+    let slots: Vec<Vec<u8>> = Vec.with_capacity(k.to_u64())
+    let used: std.BitSet = if split { std.BitSet.with_capacity(max_b.to_u64()) } else { std.BitSet.new() }
+    if split { for pb: u32 in 0..k { if bucket_w[pb.to_u64()] > 0u64 { let _ = used.set(pb.to_u64()) } } }
+    let extra: Vec<Vec<u8>> = Vec.with_capacity(k.to_u64())
+    let need: Vec<u32> = Vec.with_capacity(k.to_u64())
+    for pb: u32 in 0..k {
+        extra.push(Vec.new<u8>())
+        need.push(if split && bucket_w[pb.to_u64()] > 0u64 { emit_fn_split_parts(bucket_w[pb.to_u64()], bucket_wo[pb.to_u64()]) } else { 1u32 })
+    }
+    // Fixed tiers: piece `tier` of `pb` is `pb + tier * k` while the whole `tier * k..(tier + 1) * k`
+    // band fits the id space. These never collide with a primary or with each other.
+    let fixed: u32 = if k == 0u32 { 1u32 } else { max_b / k }
+    let start_tier: u32 = if fixed < 1u32 { 1u32 } else if fixed > EMIT_FN_SPLIT_MAX_PARTS { EMIT_FN_SPLIT_MAX_PARTS } else { fixed }
+    for tier: u32 in 1u32..start_tier {
+        for pb: u32 in 0..k {
+            if need[pb.to_u64()] <= tier { continue }
+            let partner = pb.to_u64() + tier.to_u64() * k.to_u64()
+            let _ = used.set(partner)
+            extra[pb.to_u64()].push(partner.to_u8())
+        }
+    }
+    let free: u64 = max_b.to_u64() - used.count_ones()
+    let order = emit_fn_split_order(k, bucket_w, bucket_wo)
+    for tier: u32 in start_tier..EMIT_FN_SPLIT_MAX_PARTS {
+        if free == 0u64 { break }
+        // Grant this tier heaviest first, only so far as free ids last: weight decides who wins
+        // when ids run short, never which id a granted bucket gets.
+        let granted: std.BitSet = std.BitSet.with_capacity(k.to_u64())
+        let take: u64 = 0u64
+        for oi in 0..order.len() {
+            let pb = order[oi]
+            if need[pb.to_u64()] <= tier { continue }
+            if take >= free { break }
+            let _ = granted.set(pb.to_u64())
+            take = take + 1u64
+        }
+        if take == 0u64 { break }
+        // Place grants in bucket order, so a weight change that keeps every grant renames nothing.
+        // `take <= free` leaves every probe a free id.
+        for pb: u32 in 0..k {
+            if !granted.get(pb.to_u64()) { continue }
+            let at = emit_fn_split_probe(pb, tier, used, max_b)
+            let _ = used.set(at)
+            free = free - 1u64
+            extra[pb.to_u64()].push(at.to_u8())
+        }
+    }
+    for pb: u32 in 0..k {
+        // An empty bucket keeps no id once splitting: its primary is free for another bucket's
+        // piece, and a row list nobody reads must never double-book it.
+        let ids: Vec<u8> = if split && bucket_w[pb.to_u64()] == 0u64 { [] } else { [pb.to_u8()] }
+        for id in extra[pb.to_u64()] { ids.push(id) }
+        slots.push(ids)
+    }
+    slots
+}
+
+/// Bucket ids a plan of `k` primaries names. A single shard names one, and a plan that never
+/// splits (Test, Dev, hint-less Release) keeps every unit in its primary `0..k`. A splitting
+/// Release plan names `k * EMIT_FN_SPLIT_ID_FACTOR` ids, at most the `u8` id space. The count
+/// follows `k` alone, so no weight change resizes the id space a split probe hashes into.
+priv fn emit_fn_bucket_ids(k: u32, split: bool) -> u32 {
+    if k == 1u32 || !split { return k }
+    let want = k * EMIT_FN_SPLIT_ID_FACTOR
+    if want > EMIT_FN_BUCKET_ID_LIMIT { EMIT_FN_BUCKET_ID_LIMIT } else { want }
+}
+
+/// The first free id at or after bucket `pb`'s hashed start for its `tier`-th extra piece,
+/// wrapping once around the `max_b` ids. The caller holds at least one free id.
+priv fn emit_fn_split_probe(pb: u32, tier: u32, used: std.BitSet, max_b: u32) -> u64 {
+    let n = max_b.to_u64()
+    let start = compiler.shard_index("split-slot:${pb}/${tier}", max_b).to_u64()
+    for step in 0..n {
+        let at = (start + step) % n
+        if !used.get(at) { break at }
+    } else { start }
+}
+
+/// Non-empty buckets heaviest first, ordered by weighted BIR ops then packed BIR bytes then bucket
+/// id, so the overflow-id tiers below are a pure function of the two weight tables.
+priv fn emit_fn_split_order(k: u32, bucket_w: Vec<u64>, bucket_wo: Vec<u64>) -> Vec<u32> {
+    let order: Vec<u32> = [pb for pb: u32 in 0u32..k if bucket_w[pb.to_u64()] != 0u64]
+    order.sort_by(|a: u32, b: u32| -> Ordering { emit_fn_split_cmp(a, b, bucket_w, bucket_wo) })
+    order
+}
+
+/// Orders bucket `a` before `b` for an overflow id: more weighted BIR ops, then more packed BIR
+/// bytes, then the lower bucket id.
+priv fn emit_fn_split_cmp(a: u32, b: u32, bucket_w: Vec<u64>, bucket_wo: Vec<u64>) -> Ordering {
+    bucket_wo[b.to_u64()].cmp(bucket_wo[a.to_u64()]).then(bucket_w[b.to_u64()].cmp(bucket_w[a.to_u64()])).then(a.cmp(b))
+}
+
+/// Which units a Release plan places in its cold primary buckets: a unit whose own label and whose
+/// anchor's label both name a cold CLI/UX/service namespace (`emit_direct_is_cold_label`). A cold
+/// helper anchored to a hot caller stays with that caller, and a hot-named unit anchored under a
+/// cold caller never enters a cold bucket, so one hot definition can never hold a cold shard at
+/// `-O3` (`emit_ir_all_cold`).
+priv fn emit_fn_is_std_tail(s: str) -> bool {
+    if s.starts_with("std.") { return true }
+    if s.starts_with("priv.") {
+        let rest = s[5..s.len]
+        if (try rest.find(".")).ok() is .Some(d) {
+            return rest[d + 1..rest.len].starts_with("std.")
+        }
+    }
+    false
+}
+
+/// Whether `label` (public, `@blood$`-prefixed, or `priv.<stem>.<ns>.<item>`) belongs to `std`.
+priv fn emit_fn_is_std_label(label: str) -> bool {
+    if label.starts_with("@blood$") { emit_fn_is_std_tail(label[7..label.len]) } else { emit_fn_is_std_tail(label) }
+}
+
+/// Which `std`-labeled units `emit_fn_std_units` selects:
+/// - `Monomorphic`: non-generic `std` units absent from `insts` (feeds `ShardClass.StdArchive`).
+/// - `Instantiated`: monomorphized generic `std` units present in `insts` (feeds `ShardClass.StdMono`).
+@derive(Copy)
+priv enum StdUnitKind { Monomorphic, Instantiated }
+
+/// Marks `std`-labeled units matching `kind`. Exits early when `kind is .Instantiated` and
+/// `insts.len() == 0`, and returns an empty `std.BitSet` and `0` without allocating when no unit
+/// qualifies.
+priv fn emit_fn_std_units(units: [DirectFnUnit], insts: Map<blood.link.UnitId, blood.Hash>, label_by_id: Map<blood.link.UnitId, str>, kind: StdUnitKind) -> (std.BitSet, u64) {
+    let flags: std.BitSet = std.BitSet.new()
+    let want_inst = kind is .Instantiated
+    if want_inst && insts.len() == 0 { return (flags, 0) }
+    let count: u64 = 0
+    for i in 0..units.len() {
+        let id = units[i].id
+        if insts.contains(id) == want_inst && label_by_id.get_view(id) is .Some(lbl) && emit_fn_is_std_label(lbl) {
+            if count == 0 { flags = std.BitSet.with_capacity(units.len()) }
+            let _ = flags.set(i)
+            count += 1
+        }
+    }
+    (flags, count)
+}
+
+priv fn emit_fn_cold_units(units: [DirectFnUnit], anchors: Vec<u64>, label_by_id: Map<blood.link.UnitId, str>) -> std.BitSet {
+    let named: std.BitSet = std.BitSet.new()
+    for i in 0..units.len {
+        if label_by_id.get_view(units[i].id) is .Some(lbl) && emit_direct_is_cold_label(lbl) {
+            if named.is_empty() { named = std.BitSet.with_capacity(units.len) }
+            let _ = named.set(i)
+        }
+    }
+    if named.is_empty() { return named }
+    let cold: std.BitSet = std.BitSet.with_capacity(units.len)
+    for j in 0..units.len {
+        if named.get(j) && named.get(anchors[j]) { let _ = cold.set(j) }
+    }
+    cold
+}
+
+/// Primary buckets a Release plan of `k >= 8` keeps for cold units: a fixed quarter of `k`
+/// (`2` of 8 up to `32` of 128, near the ~28% of the compiler's code that is cold) once the
+/// plan holds weighted ops on both sides, else none. The count depends on `k` alone, never on
+/// how the weight divides, so no edit short of a program's first cold or first hot unit moves
+/// the hot/cold boundary and renames every bucket.
+priv fn emit_fn_cold_bucket_count(k: u32, is_cold: std.BitSet, u_wops: Vec<u64>) -> u32 {
+    if is_cold.is_empty() { return 0u32 }
+    let hot_w: u64 = 0u64; let cold_w: u64 = 0u64
+    for j in 0..u_wops.len() { if is_cold.get(j) { cold_w = cold_w + u_wops[j] } else { hot_w = hot_w + u_wops[j] } }
+    if hot_w > 0u64 && cold_w > 0u64 { k / 4u32 } else { 0u32 }
+}

@@ -1,0 +1,2014 @@
+/// Layer 4 dependencies (`std`, `regex`, `defs`, `utf`).
+/// Iterative POSIX ERE translator (collapsing redundant grouping parens), `AwkRegex`,
+/// literal prefilter extraction, and generation-checked 256-entry / 8 MiB `RegexCache`.
+namespace bawk2;
+
+pub const REGEX_CACHE_MAX_ENTRIES: u64 = 256u64;
+pub const REGEX_CACHE_MAX_BYTES: u64 = 8_388_608u64;
+
+priv const ERE_DUP_MAX: u32 = 255u32;
+priv const ERE_PAT_DEPTH_LIMIT: u32 = 32u32;
+priv const ERE_GSUB_PREALLOC_CAP: u64 = 2_097_152u64;
+priv const PREFILTER_MAX_ANYOF: u64 = 16u64;
+priv const TEDDY_MAX_ARMS: u64 = 64u64;
+priv const NO_MATCH_CP: u32 = 0x11ffffu32;
+priv const CACHE_SIP_K0: u64 = 0x0706050403020100u64;
+priv const CACHE_SIP_K1: u64 = 0x0f0e0d0c0b0a0908u64;
+
+priv const POSIX_NAMES: [str; 12] = [
+    "alnum", "alpha", "blank", "cntrl", "digit", "graph",
+    "lower", "print", "punct", "space", "upper", "xdigit",
+];
+priv const POSIX_UNI: [str; 12] = [
+    "\\p{Alphabetic}\\p{Nd}", "[\\p{Alphabetic}\\p{Nd}--0-9]",
+    "\\x09 \\u{1680}\\u{2000}-\\u{200a}\\u{202f}\\u{205f}\\u{3000}",
+    "\\x00-\\x1f\\x7f-\\u{9f}", "0-9",
+    "[\\p{Assigned}--\\x00-\\x20\\x7f-\\u{9f}\\u{1680}\\u{2000}-\\u{200a}\\u{2028}\\u{2029}\\u{202f}\\u{205f}\\u{3000}]",
+    "\\p{Lowercase}", "[\\p{Assigned}--\\x00-\\x1f\\x7f-\\u{9f}]", "\\p{P}\\p{S}",
+    "\\x09-\\x0d \\u{1680}\\u{2000}-\\u{200a}\\u{2028}\\u{2029}\\u{202f}\\u{205f}\\u{3000}",
+    "\\p{Uppercase}", "0-9A-Fa-f",
+];
+
+@derive(Copy, std.Eq, std.Show)
+pub struct MatchSpan {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+priv enum FastEngine {
+    General,
+    Empty,
+    Literal { needle: std.bytes.Bytes, p0: u64, p1: u64, b0: u8, b1: u8 },
+    Prefix { needle: std.bytes.Bytes },
+    PrefixSet { needle: std.bytes.Bytes, set: std.bytes.ByteSet },
+    Suffix { needle: std.bytes.Bytes },
+    Exact { needle: std.bytes.Bytes },
+    ByteSet { set: std.bytes.ByteSet, plus: bool },
+    ByteSetSeq { head: std.bytes.ByteSet, tail: std.bytes.ByteSet },
+    TeddyAlt { teddy: Box<regex.Teddy> },
+    ReqLit { needle: std.bytes.Bytes, p0: u64, p1: u64, b0: u8, b1: u8 },
+}
+
+pub struct AwkRegex {
+    pub raw_pat: std.bytes.Bytes,
+    pub enc: Encoding,
+    pub posix_mode: bool,
+    pub paragraph_wrapped: bool,
+    pub approx_bytes: u64,
+    priv matcher: Option<Box<regex.Matcher>>,
+    priv ascii_matcher: Option<Box<regex.Matcher>> = .None,
+    priv key_hash: u64 = 0u64,
+    priv engine: FastEngine = FastEngine.General,
+}
+
+pub struct RegexCacheEntry {
+    pub active: bool,
+    pub gen: u32,
+    pub pins: u32,
+    pub stamp: u64,
+    pub re: Option<AwkRegex>,
+}
+
+pub struct RegexCache {
+    pub const_count: u64,
+    pub entries: Vec<RegexCacheEntry>,
+    pub total_bytes: u64,
+    pub clock: u64,
+    pub scratch: regex.Scratch,
+    priv raw_spans: buf<regex.Span>,
+    priv last_idx: Option<u32> = .None,
+}
+
+@derive(Copy)
+priv struct GroupFrame {
+    start_pos: u64,
+    atom_count: u64,
+    has_alt: bool,
+    max_depth: u32,
+    last_is_anchor: bool,
+    last_has_quant: bool,
+    last_was_dollar: bool,
+}
+
+@derive(Copy)
+priv enum IntervalScan {
+    NotInterval,
+    Ok { min_v: u32, has_max: bool, max_v: u32, next_pos: u64 },
+    TooLarge,
+    Reversed,
+}
+
+priv struct EreState {
+    pos: u64,
+    enc: Encoding,
+    posix_mode: bool,
+    max_depth: u32,
+    buf: std.bytes.Bytes,
+    open_starts: Vec<u64>,
+}
+
+priv fn clone_slice(s: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    if s.len > 0 { b.push_bytes(s) }
+    b
+}
+
+@inline
+priv fn empty_frame(start_pos: u64) -> GroupFrame {
+    GroupFrame { start_pos, atom_count: 0, has_alt: false, max_depth: 0u32, last_is_anchor: false, last_has_quant: false, last_was_dollar: false }
+}
+
+@inline
+priv fn make_awk_re(
+    move raw_pat: std.bytes.Bytes,
+    enc: Encoding, posix_mode: bool, paragraph_wrapped: bool,
+    approx_bytes: u64, move matcher: Option<Box<regex.Matcher>>, move engine: FastEngine,
+) -> AwkRegex {
+    let kh: u64 = cache_key_hash(raw_pat.view_of(), enc, posix_mode, paragraph_wrapped)
+    AwkRegex { raw_pat: move raw_pat, enc, posix_mode, paragraph_wrapped, approx_bytes, matcher: move matcher, key_hash: kh, engine: move engine }
+}
+
+@inline
+priv fn ere_prefix(enc: Encoding, paragraph_wrap: bool) -> str {
+    if enc is Encoding.Single {
+        if paragraph_wrap { "(?s-u)(?:\\n|" } else { "(?s-u)" }
+    } else if paragraph_wrap { "(?s)(?:\\n|" } else { "(?s)" }
+}
+
+@inline
+priv fn is_safe_ascii(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == ' ' || b == ':' || b == '=' || b == ',' || b == '/' || b == '_'
+        || b == ';' || b == '!' || b == '@' || b == '#' || b == '%' || b == '<' || b == '>'
+}
+
+@inline
+priv fn hex_lo(v: u32) -> u8 {
+    let d: u8 = (v & 0xfu32).to_u8()
+    if d < 10 { '0' + d } else { 'a' + (d - 10) }
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_str("\\x")
+    out.push_byte(hex_lo((b >> 4).to_u32()))
+    out.push_byte(hex_lo(b.to_u32()))
+}
+
+priv fn push_escaped_cp(mut out: std.bytes.Bytes, cp: u32, enc: Encoding) {
+    if cp < 128u32 {
+        let b: u8 = cp.to_u8()
+        if is_safe_ascii(b) { out.push_byte(b) } else { push_hex_byte(mut out, b) }
+        return
+    }
+    if enc is Encoding.Single { push_hex_byte(mut out, cp.to_u8()); return }
+    out.push_str("\\u{")
+    let started: bool = false
+    let shift: u32 = 20u32
+    loop {
+        let nib: u32 = (cp >> shift) & 0xfu32
+        if nib != 0u32 || started || shift == 0u32 { out.push_byte(hex_lo(nib)); started = true }
+        if shift == 0u32 { break }
+        shift -= 4u32
+    }
+    out.push_byte('}')
+}
+
+priv fn posix_class_flag(name: [u8]) -> Option<u16> {
+    for i in 0..12 { if std.bytes.eq(name, POSIX_NAMES[i]) { return .Some(1u16 << i.to_u16()) } }
+    .None
+}
+
+priv fn push_posix_classes(mut out: std.bytes.Bytes, mask: u16, enc: Encoding) {
+    for i in 0..12 {
+        if (mask & (1u16 << i.to_u16())) == 0u16 { continue }
+        if enc is Encoding.Single { out.push_str("[:"); out.push_str(POSIX_NAMES[i]); out.push_str(":]") }
+        else { out.push_str(POSIX_UNI[i]) }
+    }
+}
+
+@inline
+priv fn raw_byte_cp(byte_v: u8, enc: Encoding) -> u32 {
+    if (enc is Encoding.Utf8) && byte_v >= 0x80 { 0xdc00u32 + byte_v.to_u32() } else { byte_v.to_u32() }
+}
+
+priv fn read_escaped_cp_at(sb: [u8], pos_in: u64, enc: Encoding) -> (u32, u64) fails { RegexError } {
+    if pos_in >= sb.len { fail RegexError.Invalid { msg: "trailing backslash in regular expression" } }
+    let pos: u64 = pos_in + 1
+    let c: u8 = sb[pos_in]
+    if c == 'a' { return (7u32, pos) }
+    if c == 'b' { return (8u32, pos) }
+    if c == 'f' { return (12u32, pos) }
+    if c == 'n' { return (10u32, pos) }
+    if c == 'r' { return (13u32, pos) }
+    if c == 't' { return (9u32, pos) }
+    if c == 'v' { return (11u32, pos) }
+    if c >= '0' && c <= '7' {
+        let oct: u32 = (c - '0').to_u32()
+        let d: u64 = 1
+        while d < 3 && pos < sb.len && sb[pos] >= '0' && sb[pos] <= '7' {
+            oct = (oct << 3) | (sb[pos] - '0').to_u32()
+            pos += 1; d += 1
+        }
+        return (raw_byte_cp((oct & 0xffu32).to_u8(), enc), pos)
+    }
+    if c == 'x' {
+        if pos < sb.len && hex_val(sb[pos]) < 16u32 {
+            let hx: u32 = hex_val(sb[pos]); pos += 1
+            if pos < sb.len && hex_val(sb[pos]) < 16u32 { hx = (hx << 4) | hex_val(sb[pos]); pos += 1 }
+            return (raw_byte_cp((hx & 0xffu32).to_u8(), enc), pos)
+        }
+        return (120u32, pos)
+    }
+    if c == 'u' {
+        if pos < sb.len && hex_val(sb[pos]) < 16u32 {
+            let ux: u32 = 0u32
+            let d: u64 = 0
+            while d < 8 && pos < sb.len && hex_val(sb[pos]) < 16u32 {
+                ux = (ux << 4) | hex_val(sb[pos])
+                pos += 1; d += 1
+            }
+            return (if (ux >= 0xd800u32 && ux <= 0xdfffu32) || ux > 0x10ffffu32 { NO_MATCH_CP } else { ux }, pos)
+        }
+        return (117u32, pos)
+    }
+    if c >= 0x80 {
+        let u: CharUnit = decode_unit(sb, pos_in, enc)
+        return (u.cp, pos_in + u.byte_len)
+    }
+    (c.to_u32(), pos)
+}
+
+priv fn read_unit_cp(sb: [u8], mut st: EreState) -> u32 fails { RegexError } {
+    if sb[st.pos] == '\\' {
+        let (cp, next_pos) = read_escaped_cp_at(sb, st.pos + 1, st.enc)?
+        st.pos = next_pos
+        return cp
+    }
+    let u: CharUnit = decode_unit(sb, st.pos, st.enc)
+    st.pos += u.byte_len
+    u.cp
+}
+
+priv fn find_bracket_close(sb: [u8], start: u64, kind: u8) -> Option<u64> {
+    let i: u64 = start
+    while i + 1 < sb.len {
+        if sb[i] == kind && sb[i + 1] == ']' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn decode_single_coll(sb: [u8], lo: u64, hi: u64, enc: Encoding) -> u32 fails { RegexError } {
+    if hi == lo { fail RegexError.Invalid { msg: "empty collating or equivalence element" } }
+    let u: CharUnit = decode_unit(sb, lo, enc)
+    if lo + u.byte_len != hi { fail RegexError.Invalid { msg: "unsupported multi-character collating element" } }
+    u.cp
+}
+
+priv fn translate_bracket(sb: [u8], mut st: EreState) fails { RegexError } {
+    let negated: bool = st.pos < sb.len && sb[st.pos] == '^'
+    if negated { st.pos += 1 }
+    let ranges: Vec<(u32, u32)> = []
+    let pmask: u16 = 0u16
+    let first: bool = true
+    let has_prev: bool = false
+    let prev_cp: u32 = 0u32
+
+    loop {
+        if st.pos >= sb.len { fail RegexError.Invalid { msg: "unterminated bracket expression" } }
+        let b: u8 = sb[st.pos]
+        if b == ']' && !first { st.pos += 1; break }
+        first = false
+        if b == '[' && st.pos + 2 < sb.len {
+            let kind: u8 = sb[st.pos + 1]
+            if kind == ':' || kind == '.' || kind == '=' {
+                if find_bracket_close(sb, st.pos + 2, kind) is .Some(close) {
+                    let lo: u64 = st.pos + 2
+                    st.pos = close + 2
+                    if kind == ':' {
+                        let .Some(fl) = posix_class_flag(sb[lo..close]) else { fail RegexError.Invalid { msg: "unknown POSIX character class" } }
+                        pmask = pmask | fl; has_prev = false; continue
+                    }
+                    let cp: u32 = decode_single_coll(sb, lo, close, st.enc)?
+                    ranges.push((cp, cp))
+                    prev_cp = cp; has_prev = kind == '.'; continue
+                }
+            }
+        }
+        if b == '-' && has_prev && st.pos + 1 < sb.len && sb[st.pos + 1] != ']' {
+            st.pos += 1
+            let end_cp: u32 = if st.pos + 2 < sb.len && sb[st.pos] == '['
+                && (sb[st.pos + 1] == ':' || sb[st.pos + 1] == '.' || sb[st.pos + 1] == '=')
+            {
+                let kind: u8 = sb[st.pos + 1]
+                match find_bracket_close(sb, st.pos + 2, kind) {
+                    .Some(close) => {
+                        let lo: u64 = st.pos + 2
+                        st.pos = close + 2
+                        if kind != '.' { fail RegexError.Invalid { msg: "invalid range endpoint in bracket expression" } }
+                        decode_single_coll(sb, lo, close, st.enc)?
+                    },
+                    .None => read_unit_cp(sb, mut st)?,
+                }
+            } else {
+                read_unit_cp(sb, mut st)?
+            }
+            if prev_cp > end_cp { fail RegexError.Invalid { msg: "inverted range in bracket expression" } }
+            let _ = ranges.pop() ?? (0u32, 0u32)
+            ranges.push((prev_cp, end_cp))
+            has_prev = false; continue
+        }
+        let cp: u32 = read_unit_cp(sb, mut st)?
+        ranges.push((cp, cp))
+        prev_cp = cp; has_prev = true
+    }
+
+    let max_cp: u32 = if st.enc is Encoding.Single { 0xffu32 } else { 0x10ffffu32 }
+    let body_start: u64 = st.buf.len()
+    st.buf.push_byte('[')
+    if negated { st.buf.push_byte('^') }
+    let emitted: u64 = 0
+    for i in 0..ranges.len() {
+        let (lo, hi) = ranges[i]
+        if lo > max_cp { continue }
+        let chi: u32 = if hi > max_cp { max_cp } else { hi }
+        push_escaped_cp(mut st.buf, lo, st.enc)
+        if chi > lo { st.buf.push_byte('-'); push_escaped_cp(mut st.buf, chi, st.enc) }
+        emitted += 1
+    }
+    if pmask != 0u16 { push_posix_classes(mut st.buf, pmask, st.enc); emitted += 1 }
+    if emitted == 0 {
+        st.buf.truncate(body_start)
+        st.buf.push_str(if negated { "." } else { "[a--a]" })
+        return
+    }
+    st.buf.push_byte(']')
+}
+
+priv fn scan_dup_u32(sb: [u8], pos_in: u64) -> (u32, u64) {
+    let i: u64 = pos_in
+    let v: u32 = 0u32
+    while i < sb.len && sb[i] >= '0' && sb[i] <= '9' {
+        if v <= ERE_DUP_MAX {
+            v = v * 10u32 + (sb[i] - '0').to_u32()
+            if v > ERE_DUP_MAX { v = ERE_DUP_MAX + 1u32 }
+        }
+        i += 1
+    }
+    (v, i)
+}
+
+priv fn parse_interval_at(sb: [u8], pos: u64) -> IntervalScan {
+    let n: u64 = sb.len
+    if pos + 2 >= n || sb[pos] != '{' || sb[pos + 1] < '0' || sb[pos + 1] > '9' { return .NotInterval }
+    let (min_v, i) = scan_dup_u32(sb, pos + 1)
+    if i >= n { return .NotInterval }
+    if sb[i] == '}' {
+        return if min_v > ERE_DUP_MAX { .TooLarge } else { .Ok { min_v, has_max: true, max_v: min_v, next_pos: i + 1 } }
+    }
+    if sb[i] != ',' || i + 1 >= n { return .NotInterval }
+    let j: u64 = i + 1
+    if sb[j] == '}' {
+        return if min_v > ERE_DUP_MAX { .TooLarge } else { .Ok { min_v, has_max: false, max_v: 0u32, next_pos: j + 1 } }
+    }
+    if sb[j] < '0' || sb[j] > '9' { return .NotInterval }
+    let (max_v, k) = scan_dup_u32(sb, j)
+    if k >= n || sb[k] != '}' { return .NotInterval }
+    if min_v > ERE_DUP_MAX || max_v > ERE_DUP_MAX { return .TooLarge }
+    if max_v < min_v { return .Reversed }
+    .Ok { min_v, has_max: true, max_v, next_pos: k + 1 }
+}
+
+priv fn fail_interval_err(iv: IntervalScan) fails { RegexError } {
+    match iv {
+        .TooLarge => fail RegexError.Invalid { msg: "repetition bound exceeds 255" },
+        .Reversed => fail RegexError.Invalid { msg: "repetition bound min exceeds max" },
+        _ => (),
+    }
+}
+
+priv fn consume_quantifiers(
+    sb: [u8], mut st: EreState, atom_start: u64, anc_in: bool, q_in: bool, d_in: u32,
+) -> (bool, bool, u32) fails { RegexError } {
+    let anc: bool = anc_in; let has_q: bool = q_in; let depth: u32 = d_in
+    while st.pos < sb.len {
+        let b: u8 = sb[st.pos]
+        if b == '*' || b == '+' || b == '?' {
+            if has_q || anc {
+                depth += 1u32
+                if depth >= st.max_depth { fail RegexError.TooDeep }
+                st.open_starts.push(atom_start); st.buf.push_byte(')'); anc = false
+            }
+            st.buf.push_byte(b); st.pos += 1; has_q = true
+        } else if b == '{' {
+            let iv: IntervalScan = parse_interval_at(sb, st.pos)
+            match iv {
+                .NotInterval => break,
+                .TooLarge | .Reversed => fail_interval_err(iv)?,
+                .Ok { min_v, has_max, max_v, next_pos } => {
+                    if has_q || anc {
+                        depth += 1u32
+                        if depth >= st.max_depth { fail RegexError.TooDeep }
+                        st.open_starts.push(atom_start); st.buf.push_byte(')'); anc = false
+                    }
+                    st.buf.push_byte('{'); st.buf.push_u64(min_v.to_u64()); st.buf.push_byte(',')
+                    if has_max { st.buf.push_u64(max_v.to_u64()) }
+                    st.buf.push_byte('}'); st.pos = next_pos; has_q = true
+                },
+            }
+        } else { break }
+    }
+    (anc, has_q, depth)
+}
+
+priv fn finalize_translated(buf: std.bytes.Bytes, open_starts: Vec<u64>, enc: Encoding, paragraph_wrap: bool) -> std.bytes.Bytes fails { RegexError } {
+    let prefix: str = ere_prefix(enc, paragraph_wrap)
+    let body: [u8] = buf.view_of()
+    let total: u64 = prefix.len + body.len + open_starts.len() * 3 + (if paragraph_wrap { 1 } else { 0 })
+    if total > REGEX_CACHE_MAX_BYTES { fail RegexError.BudgetExceeded }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_str(prefix)
+    if open_starts.len() == 0 {
+        out.push_bytes(body)
+    } else {
+        let counts: Vec<u32> = Vec.filled<u32>(body.len + 1, 0u32)
+        for i in 0..open_starts.len() { counts[open_starts[i]] += 1u32 }
+        let run: u64 = 0
+        for i in 0..body.len {
+            let c: u32 = counts[i]
+            if c > 0u32 {
+                if i > run { out.push_bytes(body[run..i]) }
+                for _k in 0..c.to_u64() { out.push_str("(?:") }
+                run = i
+            }
+        }
+        if run < body.len { out.push_bytes(body[run..body.len]) }
+        for _k in 0..counts[body.len].to_u64() { out.push_str("(?:") }
+    }
+    if paragraph_wrap { out.push_byte(')') }
+    out
+}
+
+/// Iteratively translates an AWK POSIX ERE pattern into `pkg/regex` syntax, collapsing
+/// redundant grouping parentheses (e.g. `(((a)))` -> `a`) so deep nesting stays under
+/// `pkg/regex`'s `PAT_DEPTH = 32` limit. Returns `RegexError.TooDeep` if non-redundant
+/// nesting still exceeds the limit.
+pub fn translate_ere(pat: [u8], enc: Encoding, posix_mode: bool, paragraph_wrap: bool) -> std.bytes.Bytes fails { RegexError } {
+    let all_safe: bool = true
+    for i in 0..pat.len { if !is_safe_ascii(pat[i]) { all_safe = false; break } }
+    if all_safe {
+        let prefix: str = ere_prefix(enc, paragraph_wrap)
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len + pat.len + 1)
+        out.push_str(prefix); out.push_bytes(pat)
+        if paragraph_wrap { out.push_byte(')') }
+        return out
+    }
+    let st: EreState = EreState {
+        pos: 0, enc, posix_mode,
+        max_depth: if paragraph_wrap { ERE_PAT_DEPTH_LIMIT - 1u32 } else { ERE_PAT_DEPTH_LIMIT },
+        buf: std.bytes.Bytes.with_capacity(pat.len), open_starts: [],
+    }
+    let stack: Vec<GroupFrame> = [empty_frame(0)]
+    while st.pos < pat.len {
+        let b: u8 = pat[st.pos]
+        if b == '(' {
+            if stack.len() >= MAX_PARSE_DEPTH { fail RegexError.TooDeep }
+            st.pos += 1
+            if st.pos >= pat.len { fail RegexError.Invalid { msg: "unmatched '(' in regular expression" } }
+            stack.push(empty_frame(st.buf.len())); continue
+        }
+        // POSIX ERE makes ')' special only when it closes a preceding '('; a lone ')' falls
+        // through below as an ordinary literal atom (escaped as '\x29' and still quantifiable).
+        if b == ')' && stack.len() > 1 {
+            st.pos += 1
+            let child: GroupFrame = stack.pop() ?? stack[0]
+            let next_q: bool = if st.pos < pat.len {
+                let nb: u8 = pat[st.pos]
+                if nb == '*' || nb == '+' || nb == '?' { true }
+                else if nb == '{' {
+                    let iv: IntervalScan = parse_interval_at(pat, st.pos)
+                    fail_interval_err(iv)?
+                    iv is .Ok { .. }
+                } else { false }
+            } else { false }
+            let need_wrap: bool = (!child.has_alt && child.atom_count == 0) || child.has_alt
+                || (next_q && (child.atom_count != 1 || child.last_is_anchor || child.last_has_quant))
+            let ad: u32 = child.max_depth
+            let aa: bool = !need_wrap && child.atom_count == 1 && child.last_is_anchor
+            let aq: bool = !need_wrap && child.atom_count == 1 && child.last_has_quant
+            let adol: bool = !need_wrap && child.atom_count >= 1 && child.last_was_dollar
+            let added: u64 = if need_wrap { 1 } else { child.atom_count }
+            if need_wrap {
+                ad += 1u32
+                if ad >= st.max_depth { fail RegexError.TooDeep }
+                st.open_starts.push(child.start_pos); st.buf.push_byte(')')
+            }
+            if next_q {
+                let (qa, qq, qd) = consume_quantifiers(pat, mut st, child.start_pos, aa, aq, ad)?
+                aa = qa; aq = qq; ad = qd; adol = false; added = 1
+            }
+            let top: u64 = stack.len() - 1
+            if ad > stack[top].max_depth { stack[top].max_depth = ad }
+            stack[top].atom_count += added
+            stack[top].last_is_anchor = aa; stack[top].last_has_quant = aq
+            stack[top].last_was_dollar = adol
+            continue
+        }
+        if b == '|' {
+            st.pos += 1; st.buf.push_byte('|')
+            let top: u64 = stack.len() - 1
+            stack[top].has_alt = true; stack[top].atom_count = 0
+            stack[top].last_is_anchor = false; stack[top].last_has_quant = false; stack[top].last_was_dollar = false
+            continue
+        }
+        if b == '*' || b == '+' || b == '?' { fail RegexError.Invalid { msg: "quantifier without preceding atom" } }
+        let atom_start: u64 = st.buf.len()
+        let top: u64 = stack.len() - 1
+        let is_anc: bool = false; let is_dol: bool = false
+        if b == '[' { st.pos += 1; translate_bracket(pat, mut st)? }
+        else if b == '.' { st.pos += 1; st.buf.push_byte('.') }
+        else if b == '^' {
+            if stack[top].last_was_dollar { fail RegexError.Invalid { msg: "invalid anchor sequence '$^'" } }
+            st.pos += 1; st.buf.push_byte('^'); is_anc = true
+        } else if b == '$' { st.pos += 1; st.buf.push_byte('$'); is_anc = true; is_dol = true }
+        else if b == '{' {
+            let iv: IntervalScan = parse_interval_at(pat, st.pos)
+            fail_interval_err(iv)?
+            if st.posix_mode && (iv is .Ok { .. }) { fail RegexError.Invalid { msg: "quantifier without preceding atom" } }
+            st.pos += 1; push_hex_byte(mut st.buf, '{')
+        } else {
+            let cp: u32 = read_unit_cp(pat, mut st)?
+            let max_cp: u32 = if st.enc is Encoding.Single { 0xffu32 } else { 0x10ffffu32 }
+            if cp > max_cp { st.buf.push_str("[a--a]") } else { push_escaped_cp(mut st.buf, cp, st.enc) }
+        }
+        let (qa, qq, qd) = consume_quantifiers(pat, mut st, atom_start, is_anc, false, 0u32)?
+        if qd > stack[top].max_depth { stack[top].max_depth = qd }
+        stack[top].atom_count += 1
+        stack[top].last_is_anchor = qa; stack[top].last_has_quant = qq
+        stack[top].last_was_dollar = is_dol && !qq
+    }
+    if stack.len() != 1 { fail RegexError.Invalid { msg: "unmatched '(' in regular expression" } }
+    finalize_translated(st.buf, st.open_starts, enc, paragraph_wrap)?
+}
+
+/// Strips balanced outer `(...)` wrapping the entire slice in one O(N) pass.
+priv fn strip_outer_parens(pat: [u8]) -> [u8] {
+    let n: u64 = pat.len
+    let lead: u64 = 0; while lead < n && pat[lead] == '(' { lead += 1 }
+    let trail: u64 = 0; while trail < n && pat[n - 1 - trail] == ')' { trail += 1 }
+    let cand: u64 = if lead < trail { lead } else { trail }
+    if cand == 0 { return pat }
+    let depth: i64 = 0; let min_mid: u64 = cand; let i: u64 = 0
+    let mid_end: u64 = if n > cand { n - cand } else { 0 }
+    while i < n {
+        let c: u8 = pat[i]
+        if c == '\\' { if i + 1 >= n { return pat }; i += 2; continue }
+        if c == '[' {
+            i += 1; if i < n && pat[i] == '^' { i += 1 }
+            let first: bool = true; let closed: bool = false
+            while i < n {
+                let bc: u8 = pat[i]
+                if bc == ']' && !first { i += 1; closed = true; break }
+                first = false
+                if bc == '\\' { if i + 1 >= n { return pat }; i += 2 }
+                else if bc == '[' && i + 2 < n && (pat[i + 1] == ':' || pat[i + 1] == '.' || pat[i + 1] == '=') {
+                    i = match find_bracket_close(pat, i + 2, pat[i + 1]) { .Some(cl) => cl + 2, .None => i + 1 }
+                } else { i += 1 }
+            }
+            if !closed { return pat }
+            continue
+        }
+        if c == '(' { depth += 1 }
+        else if c == ')' { depth -= 1; if depth < 0 { return pat } }
+        i += 1
+        if i >= cand && i <= mid_end && depth.to_u64() < min_mid { min_mid = depth.to_u64() }
+    }
+    if depth != 0 || min_mid == 0 { pat } else { pat[min_mid..n - min_mid] }
+}
+
+priv fn parse_lit_alts(pat: [u8], enc: Encoding, max_arms: u64) -> Option<Vec<std.bytes.Bytes>> {
+    let inner: [u8] = strip_outer_parens(pat)
+    if inner.len == 0 { return .None }
+    let arms: Vec<std.bytes.Bytes> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < inner.len {
+        let c: u8 = inner[i]
+        if c == '|' {
+            if cur.len() == 0 || arms.len() + 1 >= max_arms { return .None }
+            arms.push(move cur); cur = std.bytes.Bytes.new(); i += 1; continue
+        }
+        if c == '^' || c == '$' || c == '.' || c == '*' || c == '+' || c == '?'
+            || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' { return .None }
+        if c == '\\' {
+            let (cp, np) = try { read_escaped_cp_at(inner, i + 1, enc)? } catch { RegexError.Invalid { .. } | RegexError.TooDeep | RegexError.BudgetExceeded => return .None }
+            i = np
+            if cp < 128u32 { cur.push_byte(cp.to_u8()) }
+            else if enc is Encoding.Single { if cp > 0xffu32 { return .None }; cur.push_byte(cp.to_u8()) }
+            else if (cp >= 0xd800u32 && cp <= 0xdfffu32) || cp > 0x10ffffu32 { return .None }
+            else { let _ = cur.push_scalar(cp) }
+            continue
+        }
+        if (enc is Encoding.Utf8) && c >= 0x80 {
+            let u: CharUnit = decode_unit(inner, i, enc)
+            if !u.valid { return .None }
+            cur.push_bytes(inner[i..i + u.byte_len]); i += u.byte_len; continue
+        }
+        cur.push_byte(c); i += 1
+    }
+    if cur.len() == 0 { return .None }
+    arms.push(move cur);
+    .Some(arms)
+}
+
+priv fn single_lit(pat: [u8], enc: Encoding) -> Option<std.bytes.Bytes> {
+    if parse_lit_alts(pat, enc, 2) is .Some(arms) && arms.len() == 1 {
+        return .Some(clone_slice(arms[0].view_of()))
+    }
+    .None
+}
+
+priv fn map_refused(why: str) -> RegexError {
+    if find_bytes(why, "too deep") is .Some(_) { return .TooDeep }
+    if find_bytes(why, "budget") is .Some(_) || find_bytes(why, "at most") is .Some(_)
+        || find_bytes(why, "too big") is .Some(_) || find_bytes(why, "too many") is .Some(_)
+        || find_bytes(why, "states") is .Some(_) { return .BudgetExceeded }
+    .Invalid { msg: why.clone() }
+}
+
+/// `PatternInfo.required_literals` is an exhaustive disjunction, so a single required
+/// literal is sound only when `len() == 1`.
+priv fn single_req_literal(parsed: regex.Parsed, min_len: u64) -> Option<std.bytes.Bytes> {
+    let info: regex.PatternInfo = parsed.info()
+    if info.required_literals.len() == 1 {
+        let rl: regex.RequiredLiteral = info.required_literals[0]
+        if !rl.fold && rl.text.len >= min_len { return .Some(clone_slice(rl.text)) }
+    }
+    .None
+}
+
+priv fn parse_translated(translated: std.bytes.Bytes, enc: Encoding) -> regex.Parsed fails { RegexError } {
+    let text: str = try { translated.to_str_ascii()? } catch {
+        std.Malformed { .. } => fail RegexError.Invalid { msg: "non-ASCII translated regex" },
+    }
+    try {
+        if enc is Encoding.Single { regex.parse_runtime_bytes(text)? } else { regex.parse_runtime_lossy(text)? }
+    } catch {
+        regex.Refused { why, .. } => fail map_refused(why),
+    }
+}
+
+@inline
+priv fn mk_lit_pair(ns: [u8]) -> (u64, u64, u8, u8) {
+    if ns.len >= 2 {
+        let (p0, p1) = std.bytes.find_pair_offsets(ns);
+        (p0, p1, ns[p0], ns[p1])
+    } else if ns.len == 1 {
+        (0u64, 0u64, ns[0], ns[0])
+    } else {
+        (0u64, 0u64, 0u8, 0u8)
+    }
+}
+
+@inline
+priv fn mk_lit_engine(move needle: std.bytes.Bytes) -> FastEngine {
+    let (p0, p1, b0, b1) = mk_lit_pair(needle.view_of())
+    FastEngine.Literal { needle: move needle, p0, p1, b0, b1 }
+}
+
+@inline
+priv fn mk_req_lit_engine(move needle: std.bytes.Bytes) -> FastEngine {
+    let (p0, p1, b0, b1) = mk_lit_pair(needle.view_of())
+    FastEngine.ReqLit { needle: move needle, p0, p1, b0, b1 }
+}
+
+@inline
+priv fn bm_set_byte(mut bm: [u64; 4], b: u8) {
+    let w: u64 = (b >> 6u8).to_u64()
+    bm[w] = bm[w] | (1u64 << (b & 63u8).to_u64())
+}
+
+priv fn try_single_byte_alts_set(arms: [std.bytes.Bytes], enc: Encoding) -> Option<std.bytes.ByteSet> {
+    if arms.len < 2 { return .None }
+    let limit: u8 = if enc is Encoding.Utf8 { 128u8 } else { 255u8 }
+    let is_utf8: bool = enc is Encoding.Utf8
+    let bm: [u64; 4] = [0u64; 4]
+    for i in 0..arms.len {
+        let s: [u8] = arms[i].view_of()
+        if s.len != 1 { return .None }
+        let b: u8 = s[0]
+        if is_utf8 && b >= limit { return .None }
+        bm_set_byte(mut bm, b)
+    }
+    .Some(std.bytes.ByteSet.from_bitmap(bm))
+}
+
+priv fn parse_one_bracket_at(inner: [u8], start: u64, enc: Encoding) -> Option<([u64; 4], u64)> {
+    if start + 2 >= inner.len || inner[start] != '[' { return .None }
+    let pos: u64 = start + 1
+    let negated: bool = inner[pos] == '^'
+    if negated {
+        if enc is Encoding.Utf8 { return .None }
+        pos += 1
+    }
+    let limit: u32 = if enc is Encoding.Utf8 { 128u32 } else { 256u32 }
+    let bm: [u64; 4] = [0u64; 4]
+    let first: bool = true
+    let has_prev: bool = false
+    let prev_cp: u32 = 0u32
+    let closed: bool = false
+    while pos < inner.len {
+        let b: u8 = inner[pos]
+        if b == ']' && !first { pos += 1; closed = true; break }
+        first = false
+        if b == '[' && pos + 2 < inner.len {
+            let kind: u8 = inner[pos + 1]
+            if (kind == ':' || kind == '.' || kind == '=') && (find_bracket_close(inner, pos + 2, kind) is .Some(_)) { return .None }
+        }
+        if b == '-' && has_prev && pos + 1 < inner.len && inner[pos + 1] != ']' {
+            pos += 1
+            if pos + 2 < inner.len && inner[pos] == '[' {
+                let kind: u8 = inner[pos + 1]
+                if (kind == ':' || kind == '.' || kind == '=') && (find_bracket_close(inner, pos + 2, kind) is .Some(_)) { return .None }
+            }
+            let end_cp: u32 = if inner[pos] == '\\' {
+                let (cp, np) = try { read_escaped_cp_at(inner, pos + 1, enc)? } catch { RegexError.Invalid { .. } | RegexError.TooDeep | RegexError.BudgetExceeded => return .None }
+                pos = np; cp
+            } else {
+                let u: CharUnit = decode_unit(inner, pos, enc)
+                if (enc is Encoding.Utf8) && !u.valid { return .None }
+                pos += u.byte_len; u.cp
+            }
+            if end_cp >= limit || prev_cp > end_cp { return .None }
+            let c: u32 = prev_cp
+            while c <= end_cp { bm_set_byte(mut bm, c.to_u8()); c += 1u32 }
+            has_prev = false
+            continue
+        }
+        let cp: u32 = if b == '\\' {
+            let (cv, np) = try { read_escaped_cp_at(inner, pos + 1, enc)? } catch { RegexError.Invalid { .. } | RegexError.TooDeep | RegexError.BudgetExceeded => return .None }
+            pos = np; cv
+        } else {
+            let u: CharUnit = decode_unit(inner, pos, enc)
+            if (enc is Encoding.Utf8) && !u.valid { return .None }
+            pos += u.byte_len; u.cp
+        }
+        if cp >= limit { return .None }
+        bm_set_byte(mut bm, cp.to_u8())
+        prev_cp = cp; has_prev = true
+    }
+    if !closed { return .None }
+    if negated { for w in 0..4 { bm[w] = bm[w] ^ 0xffff_ffff_ffff_ffffu64 } }
+    if (bm[0] | bm[1] | bm[2] | bm[3]) == 0u64 { return .None }
+    .Some((bm, pos))
+}
+
+priv fn parse_byteset_ere(pat: [u8], enc: Encoding, paragraph_wrap: bool) -> Option<(std.bytes.ByteSet, bool)> {
+    let inner: [u8] = strip_outer_parens(pat)
+    let (bm, pos) = parse_one_bracket_at(inner, 0, enc)?
+    let plus: bool = if pos == inner.len { false } else if pos + 1 == inner.len && inner[pos] == '+' { true } else { return .None }
+    if paragraph_wrap && plus { return .None }
+    if paragraph_wrap { bm_set_byte(mut bm, '\n') }
+    .Some((std.bytes.ByteSet.from_bitmap(bm), plus))
+}
+
+priv fn parse_byteset_seq_ere(pat: [u8], enc: Encoding) -> Option<(std.bytes.ByteSet, std.bytes.ByteSet)> {
+    let inner: [u8] = strip_outer_parens(pat)
+    let (hbm, p1) = if inner.len >= 5 && inner[0] == '[' {
+        parse_one_bracket_at(inner, 0, enc)?
+    } else if inner.len >= 5 && is_safe_ascii(inner[0]) {
+        let bm: [u64; 4] = [0u64; 4]
+        bm_set_byte(mut bm, inner[0]); (bm, 1u64)
+    } else { return .None }
+    let (tbm, p2) = parse_one_bracket_at(inner, p1, enc)?
+    if p2 + 1 != inner.len || inner[p2] != '*' { return .None }
+    .Some((std.bytes.ByteSet.from_bitmap(hbm), std.bytes.ByteSet.from_bitmap(tbm)))
+}
+
+priv fn try_compile_ascii_matcher(t: [u8]) -> Option<Box<regex.Matcher>> {
+    if t.len < 6 || !std.bytes.eq(t[0..6], "(?s-u)") { return .None }
+    let i: u64 = 6
+    while i < t.len {
+        let b: u8 = t[i]
+        if b >= 0x80u8 || (b == '[' && i + 1 < t.len && t[i + 1] == ':') { return .None }
+        if b == '\\' {
+            if i + 1 >= t.len { return .None }
+            let nb: u8 = t[i + 1]
+            if nb == 'x' && i + 3 < t.len && hex_val(t[i + 2]) < 8u32 && hex_val(t[i + 3]) < 16u32 { i += 4; continue }
+            if nb == 'n' { i += 2; continue }
+            return .None
+        }
+        i += 1
+    }
+    let ab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.len - 2)
+    ab.push_str("(?s)"); ab.push_bytes(t[6..t.len])
+    try {
+        let am: regex.Matcher = regex.Matcher.from_parsed(regex.parse_runtime_lossy(ab.to_str_ascii()?)?, budget: .Runtime, longest: true)?
+        if am.uses_pike() { .None } else { .Some(Box.new(move am)) }
+    } catch { std.Malformed { .. } | regex.Refused { .. } => .None }
+}
+
+/// Compiles a standalone `AwkRegex`, selecting exact SIMD/Teddy fast paths when sound
+/// and otherwise wiring `pkg/regex`'s `Matcher.from_parsed(..., budget: .Runtime, longest: true)`.
+pub fn compile_ere(pat: [u8], enc: Encoding, posix_mode: bool, paragraph_wrap: bool) -> AwkRegex fails { RegexError } {
+    let translated: std.bytes.Bytes = translate_ere(pat, enc, posix_mode, paragraph_wrap)?
+    let raw: std.bytes.Bytes = clone_slice(pat)
+    let base: u64 = raw.len() + translated.len() + 128
+    if !paragraph_wrap {
+        if pat.len == 0 { return make_awk_re(move raw, enc, posix_mode, false, base, .None, .Empty) }
+        if parse_lit_alts(pat, enc, TEDDY_MAX_ARMS) is .Some(arms) {
+            if arms.len() == 1 {
+                let n: std.bytes.Bytes = clone_slice(arms[0].view_of())
+                let ab: u64 = base + n.len()
+                return make_awk_re(move raw, enc, posix_mode, false, ab, .None, mk_lit_engine(move n))
+            }
+            if try_single_byte_alts_set(arms.view_of(), enc) is .Some(set) {
+                return make_awk_re(move raw, enc, posix_mode, false, base + 64, .None, .ByteSet { set, plus: false })
+            }
+            if regex.Teddy.from_bytes(arms.view_of(), false) is .Some(teddy) {
+                let sum: u64 = 0; for i in 0..arms.len() { sum += arms[i].len() }
+                return make_awk_re(move raw, enc, posix_mode, false, base + sum + std.mem.size_of<regex.Teddy>(), .None, .TeddyAlt { teddy: Box.new(move teddy) })
+            }
+        }
+        if parse_byteset_ere(pat, enc, false) is .Some((set, plus)) {
+            return make_awk_re(move raw, enc, posix_mode, false, base + 64, .None, .ByteSet { set, plus })
+        }
+        if parse_byteset_seq_ere(pat, enc) is .Some((head, tail)) {
+            return make_awk_re(move raw, enc, posix_mode, false, base + 128, .None, .ByteSetSeq { head, tail })
+        }
+        if pat[0] == '^' && pat.len > 1 {
+            if pat[pat.len - 1] == '$' && pat.len > 2 {
+                if single_lit(pat[1..pat.len - 1], enc) is .Some(n) {
+                    let ab: u64 = base + n.len()
+                    return make_awk_re(move raw, enc, posix_mode, false, ab, .None, .Exact { needle: move n })
+                }
+            }
+            if single_lit(pat[1..pat.len], enc) is .Some(n) {
+                return make_awk_re(move raw, enc, posix_mode, false, base + n.len(), .None, .Prefix { needle: move n })
+            }
+            let bp: u64 = std.bytes.find_byte(pat, 1, pat.len, '[')
+            if bp > 1 && bp + 2 < pat.len && single_lit(pat[1..bp], enc) is .Some(n) && parse_one_bracket_at(pat, bp, enc) is .Some((bm, ep)) && ep == pat.len {
+                return make_awk_re(move raw, enc, posix_mode, false, base + n.len() + 64, .None, .PrefixSet { needle: move n, set: std.bytes.ByteSet.from_bitmap(bm) })
+            }
+        }
+        if pat[pat.len - 1] == '$' && pat.len > 1 {
+            if single_lit(pat[0..pat.len - 1], enc) is .Some(n) {
+                let ab: u64 = base + n.len()
+                return make_awk_re(move raw, enc, posix_mode, false, ab, .None, .Suffix { needle: move n })
+            }
+        }
+    } else if parse_lit_alts(pat, enc, TEDDY_MAX_ARMS - 1) is .Some(arms) {
+        let with_nl: Vec<std.bytes.Bytes> = [clone_slice("\n")]
+        let sum: u64 = 1
+        for i in 0..arms.len() {
+            let s: [u8] = arms[i].view_of()
+            if !std.bytes.eq(s, "\n") { sum += s.len; with_nl.push(clone_slice(s)) }
+        }
+        if with_nl.len() == 1 {
+            return make_awk_re(move raw, enc, posix_mode, true, base + 1, .None, mk_lit_engine(clone_slice("\n")))
+        }
+        if try_single_byte_alts_set(with_nl.view_of(), enc) is .Some(set) {
+            return make_awk_re(move raw, enc, posix_mode, true, base + 64, .None, .ByteSet { set, plus: false })
+        }
+        if regex.Teddy.from_bytes(with_nl.view_of(), false) is .Some(teddy) {
+            return make_awk_re(move raw, enc, posix_mode, true, base + sum + std.mem.size_of<regex.Teddy>(), .None, .TeddyAlt { teddy: Box.new(move teddy) })
+        }
+    } else if parse_byteset_ere(pat, enc, true) is .Some((set, plus)) {
+        return make_awk_re(move raw, enc, posix_mode, true, base + 64, .None, .ByteSet { set, plus })
+    }
+    let parsed: regex.Parsed = parse_translated(translated, enc)?
+    let engine: FastEngine = match single_req_literal(parsed, 2) {
+        .Some(needle) => mk_req_lit_engine(move needle),
+        .None => .General,
+    }
+    let matcher: regex.Matcher = try { regex.Matcher.from_parsed(parsed, budget: .Runtime, longest: true)? } catch {
+        regex.Refused { why, .. } => fail map_refused(why),
+    }
+    let ascii_m: Option<Box<regex.Matcher>> = if (enc is Encoding.Single) && matcher.uses_pike() {
+        try_compile_ascii_matcher(translated.view_of())
+    } else { .None }
+    let extra_est: u64 = match ascii_m { .Some(am) => if am.view().has_flat_dfa() { 4096 + translated.len() * 16 } else { 1024 }, .None => 0 }
+    let est: u64 = extra_est + (if matcher.has_flat_dfa() { 4096 + translated.len() * 16 } else { 1024 + translated.len() * 8 })
+    let out_re: AwkRegex = make_awk_re(move raw, enc, posix_mode, paragraph_wrap, base + est, .Some(Box.new(move matcher)), move engine)
+    out_re.ascii_matcher = move ascii_m
+    out_re
+}
+
+pub fn RegexCache.new() -> RegexCache {
+    RegexCache { const_count: 0, entries: [], total_bytes: 0, clock: 0, scratch: regex.Scratch.new(), raw_spans: std.buf.new<regex.Span>() }
+}
+
+@inline
+priv fn cache_key_hash(pat: [u8], enc: Encoding, posix_mode: bool, paragraph_wrap: bool) -> u64 {
+    let flags: u64 = (if enc is Encoding.Utf8 { 1u64 } else { 0u64 })
+        | (if posix_mode { 2u64 } else { 0u64 })
+        | (if paragraph_wrap { 4u64 } else { 0u64 })
+    let h: u64 = std.crypto.siphash13(CACHE_SIP_K0 ^ flags, CACHE_SIP_K1, pat)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+@inline
+priv fn cache_key_eq(re: AwkRegex, pat: [u8], enc: Encoding, posix_mode: bool, paragraph_wrap: bool) -> bool {
+    re.enc == enc && re.posix_mode == posix_mode && re.paragraph_wrapped == paragraph_wrap
+        && std.bytes.eq(re.raw_pat.view_of(), pat)
+}
+
+/// Inserts or fetches a cached compiled regex keyed by `(enc, posix_mode, paragraph_wrap, pat)`.
+/// Entries below `const_count` and entries with `pins > 0` are never evicted.
+@inline
+pub fn RegexCache.get_or_compile(
+    mut cache: RegexCache, pat: [u8], enc: Encoding, posix_mode: bool, paragraph_wrap: bool,
+) -> RegexHandle fails { RegexError } {
+    cache.clock += 1
+    let stamp: u64 = cache.clock
+    if cache.last_idx is .Some(li32) {
+        let li: u64 = li32.to_u64()
+        if li < cache.entries.len() && cache.entries[li].active
+            && cache.entries[li].re is .Some(re)
+            && cache_key_eq(re, pat, enc, posix_mode, paragraph_wrap)
+        {
+            cache.entries[li].stamp = stamp
+            return RegexHandle { id: li32, gen: cache.entries[li].gen }
+        }
+    }
+    regex_cache_get_or_compile_slow(mut cache, pat, enc, posix_mode, paragraph_wrap, stamp)?
+}
+
+@cold
+priv fn regex_cache_get_or_compile_slow(
+    mut cache: RegexCache, pat: [u8], enc: Encoding, posix_mode: bool, paragraph_wrap: bool, stamp: u64,
+) -> RegexHandle fails { RegexError } {
+    let h: u64 = cache_key_hash(pat, enc, posix_mode, paragraph_wrap)
+    for i in 0..cache.entries.len() {
+        if !cache.entries[i].active { continue }
+        if cache.entries[i].re is .Some(re)
+            && (re.key_hash == 0u64 || re.key_hash == h)
+            && cache_key_eq(re, pat, enc, posix_mode, paragraph_wrap)
+        {
+            cache.entries[i].stamp = stamp
+            cache.last_idx = .Some(i.to_u32())
+            return RegexHandle { id: i.to_u32(), gen: cache.entries[i].gen }
+        }
+    }
+    let re: AwkRegex = compile_ere(pat, enc, posix_mode, paragraph_wrap)?
+    let approx: u64 = re.approx_bytes
+    if approx > REGEX_CACHE_MAX_BYTES { fail .BudgetExceeded }
+    let base: u64 = if cache.const_count <= cache.entries.len() { cache.const_count } else { cache.entries.len() }
+    let dyn_active: u64 = 0; let evict_count: u64 = 0; let evict_bytes: u64 = 0
+    for i in base..cache.entries.len() {
+        if cache.entries[i].active {
+            dyn_active += 1
+            if cache.entries[i].pins == 0u32 {
+                evict_count += 1
+                if cache.entries[i].re is .Some(er) { evict_bytes += er.approx_bytes }
+            }
+        }
+    }
+    let locked_bytes: u64 = if cache.total_bytes > evict_bytes { cache.total_bytes - evict_bytes } else { 0 }
+    if (dyn_active >= REGEX_CACHE_MAX_ENTRIES && evict_count == 0) || locked_bytes > REGEX_CACHE_MAX_BYTES - approx {
+        fail .BudgetExceeded
+    }
+    while dyn_active >= REGEX_CACHE_MAX_ENTRIES || cache.total_bytes > REGEX_CACHE_MAX_BYTES - approx {
+        let found: bool = false; let victim: u64 = 0; let best: u64 = 0
+        for i in base..cache.entries.len() {
+            if cache.entries[i].active && cache.entries[i].pins == 0u32 {
+                let st: u64 = cache.entries[i].stamp
+                if !found || st < best { found = true; victim = i; best = st }
+            }
+        }
+        if !found { fail .BudgetExceeded }
+        let ob: u64 = match cache.entries[victim].re { .Some(er) => er.approx_bytes, .None => 0 }
+        cache.total_bytes = if cache.total_bytes > ob { cache.total_bytes - ob } else { 0 }
+        let g: u32 = cache.entries[victim].gen
+        cache.entries[victim].active = false
+        cache.entries[victim].re = .None
+        cache.entries[victim].gen = if g == 0xffff_ffffu32 { 1u32 } else { g + 1u32 }
+        dyn_active -= 1
+    }
+    for i in base..cache.entries.len() {
+        if !cache.entries[i].active {
+            let gen: u32 = if cache.entries[i].gen == 0u32 { 1u32 } else { cache.entries[i].gen }
+            cache.entries[i] = RegexCacheEntry { active: true, gen, pins: 0u32, stamp, re: .Some(move re) }
+            cache.total_bytes += approx
+            cache.last_idx = .Some(i.to_u32())
+            return RegexHandle { id: i.to_u32(), gen }
+        }
+    }
+    let id: u32 = cache.entries.len().to_u32()
+    cache.total_bytes += approx
+    cache.entries.push(RegexCacheEntry { active: true, gen: 1u32, pins: 0u32, stamp, re: .Some(move re) })
+    cache.last_idx = .Some(id)
+    RegexHandle { id, gen: 1u32 }
+}
+
+/// Returns `true` iff `handle` still refers to the live generation in `cache`.
+@inline
+pub fn RegexCache.is_live(cache: RegexCache, handle: RegexHandle) -> bool {
+    let idx: u64 = handle.id.to_u64()
+    idx < cache.entries.len() && cache.entries[idx].active && cache.entries[idx].gen == handle.gen
+}
+
+pub fn RegexCache.pin(mut cache: RegexCache, handle: RegexHandle) {
+    let idx: u64 = handle.id.to_u64()
+    if cache.is_live(handle) && cache.entries[idx].pins < 0xffff_ffffu32 { cache.entries[idx].pins += 1u32 }
+}
+
+pub fn RegexCache.unpin(mut cache: RegexCache, handle: RegexHandle) {
+    let idx: u64 = handle.id.to_u64()
+    if cache.is_live(handle) && cache.entries[idx].pins > 0u32 { cache.entries[idx].pins -= 1u32 }
+}
+
+priv fn matcher_find_from(
+    opt_m: Option<Box<regex.Matcher>>, hay: [u8], from: u64, anchor_zero: u64, mut scratch: regex.Scratch,
+) -> Option<MatchSpan> {
+    let .Some(m) = opt_m else { return .None }
+    let slice: [u8] = if anchor_zero == 0 { hay } else { hay[anchor_zero..hay.len] }
+    match m.view().find_bytes_at_scratch(slice, from - anchor_zero, mut scratch) {
+        .Some(sp) => .Some(MatchSpan { lo: sp.lo + anchor_zero, hi: sp.hi + anchor_zero }),
+        .None => .None,
+    }
+}
+
+priv fn awk_re_find(re: AwkRegex, hay: [u8], from: u64, az: u64, mut scratch: regex.Scratch) -> Option<MatchSpan> {
+    if from > hay.len || az > from { return .None }
+    match re.engine {
+        .Empty => .Some(MatchSpan { lo: from, hi: from }),
+        .Literal { needle, p0, p1, b0, b1 } => {
+            let ns: [u8] = needle.view_of()
+            match find_bytes_from_pair(hay, from, ns, p0, p1, b0, b1) {
+                .Some(p) => .Some(MatchSpan { lo: p, hi: p + ns.len }),
+                .None => .None,
+            }
+        },
+        .Prefix { needle } => {
+            let ns: [u8] = needle.view_of()
+            if from == az && hay.len - az >= ns.len && std.bytes.eq(hay[az..az + ns.len], ns) { .Some(MatchSpan { lo: az, hi: az + ns.len }) } else { .None }
+        },
+        .PrefixSet { needle, set } => {
+            let ns: [u8] = needle.view_of()
+            if from == az && hay.len - az > ns.len && set.contains(hay[az + ns.len]) && std.bytes.eq(hay[az..az + ns.len], ns) { .Some(MatchSpan { lo: az, hi: az + ns.len + 1 }) } else { .None }
+        },
+        .Suffix { needle } => {
+            let ns: [u8] = needle.view_of()
+            if hay.len >= ns.len && hay.len - ns.len >= from && std.bytes.eq(hay[hay.len - ns.len..hay.len], ns) {
+                .Some(MatchSpan { lo: hay.len - ns.len, hi: hay.len })
+            } else { .None }
+        },
+        .Exact { needle } => {
+            let ns: [u8] = needle.view_of()
+            if from == az && hay.len - az == ns.len && std.bytes.eq(hay[az..hay.len], ns) {
+                .Some(MatchSpan { lo: az, hi: hay.len })
+            } else { .None }
+        },
+        .ByteSet { set, plus } => match set.find_first(hay, from) {
+            .None => .None,
+            .Some(lo) => {
+                let hi: u64 = if plus {
+                    match set.find_first_not(hay, lo + 1) {
+                        .Some(e) => e,
+                        .None => hay.len,
+                    }
+                } else {
+                    lo + 1
+                };
+                .Some(MatchSpan { lo, hi })
+            },
+        },
+        .ByteSetSeq { head, tail } => match head.find_first(hay, from) {
+            .None => .None,
+            .Some(lo) => {
+                let hi: u64 = match tail.find_first_not(hay, lo + 1) { .Some(e) => e, .None => hay.len }
+                .Some(MatchSpan { lo, hi })
+            },
+        },
+        .TeddyAlt { teddy } => match teddy.view().find_longest_at(hay, from) {
+            .Some(mm) => .Some(MatchSpan { lo: mm.lo, hi: mm.hi }),
+            .None => .None,
+        },
+        .ReqLit { needle, p0, p1, b0, b1 } => {
+            if find_bytes_from_pair(hay, from, needle.view_of(), p0, p1, b0, b1) is .None { return .None }
+            if (re.ascii_matcher is .Some) && std.bytes.is_ascii(hay) {
+                return matcher_find_from(re.ascii_matcher, hay, from, az, mut scratch)
+            }
+            matcher_find_from(re.matcher, hay, from, az, mut scratch)
+        },
+        .General => {
+            if (re.ascii_matcher is .Some) && std.bytes.is_ascii(hay) {
+                return matcher_find_from(re.ascii_matcher, hay, from, az, mut scratch)
+            }
+            matcher_find_from(re.matcher, hay, from, az, mut scratch)
+        },
+    }
+}
+
+/// Validates `handle` once and returns its entry index for hoisted loops.
+@inline
+pub fn RegexCache.resolve_live_idx(cache: RegexCache, handle: RegexHandle) -> Option<u64> {
+    let idx: u64 = handle.id.to_u64()
+    if idx < cache.entries.len() && cache.entries[idx].active && cache.entries[idx].gen == handle.gen {
+        .Some(idx)
+    } else {
+        .None
+    }
+}
+
+/// Returns `(set, plus)` when entry `idx` uses `FastEngine.ByteSet`.
+@inline
+pub fn RegexCache.byteset_at_idx(cache: RegexCache, idx: u64) -> Option<(std.bytes.ByteSet, bool)> {
+    match cache.entries[idx].re {
+        .Some(re) => match re.engine {
+            .ByteSet { set, plus } => .Some((set, plus)),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+@inline
+pub fn RegexCache.byteset_seq_at_idx(cache: RegexCache, idx: u64) -> Option<(std.bytes.ByteSet, std.bytes.ByteSet)> {
+    if cache.entries[idx].re is .Some(re) && re.engine is .ByteSetSeq { head, tail } { .Some((head, tail)) } else { .None }
+}
+
+/// Runs `awk_re_find` on a previously validated live entry index `idx`.
+@inline
+pub fn RegexCache.find_from_idx(
+    mut cache: RegexCache, idx: u64, hay: [u8], from: u64, anchor_zero: u64,
+) -> Option<MatchSpan> {
+    match cache.entries[idx].re {
+        .Some(re) => awk_re_find(re, hay, from, anchor_zero, mut cache.scratch),
+        .None => .None,
+    }
+}
+
+/// Populates `cache.raw_spans` in one `find_all_bytes_into_scratch` call when entry `idx` holds a
+/// non-PikeVM `regex.Matcher`. Returns `false` if the caller must fall back to `find_from_idx`.
+pub fn RegexCache.fill_all_spans_idx(mut cache: RegexCache, idx: u64, hay: [u8]) -> bool {
+    let .Some(re) = cache.entries[idx].re else { return false }
+    let use_ascii: bool = (re.ascii_matcher is .Some) && std.bytes.is_ascii(hay)
+    if !use_ascii {
+        let .Some(bm) = re.matcher else { return false }
+        if bm.view().uses_pike() { return false }
+    }
+    cache.raw_spans.clear()
+    if re.engine is .ReqLit { needle, p0, p1, b0, b1 } {
+        if find_bytes_from_pair(hay, 0, needle.view_of(), p0, p1, b0, b1) is .None { return true }
+    }
+    if use_ascii {
+        if re.ascii_matcher is .Some(am) {
+            am.view().find_all_bytes_into_scratch(hay, mut cache.scratch, mut cache.raw_spans)
+        }
+    } else if re.matcher is .Some(bm) {
+        bm.view().find_all_bytes_into_scratch(hay, mut cache.scratch, mut cache.raw_spans)
+    }
+    true
+}
+
+@inline
+pub fn RegexCache.raw_span_len(cache: RegexCache) -> u64 { cache.raw_spans.len() }
+
+@inline
+pub fn RegexCache.raw_span_at(cache: RegexCache, i: u64) -> MatchSpan {
+    let sp: regex.Span = cache.raw_spans.get(i)
+    MatchSpan { lo: sp.lo, hi: sp.hi }
+}
+
+/// Leftmost-longest search starting at `from` with anchor origin `anchor_zero`.
+/// Returns `.None` if `handle` is stale or evicted, or if `from > hay.len` / `anchor_zero > from`.
+pub fn RegexCache.find_from(
+    mut cache: RegexCache, handle: RegexHandle, hay: [u8], from: u64, anchor_zero: u64,
+) -> Option<MatchSpan> {
+    if !cache.is_live(handle) { return .None }
+    match cache.entries[handle.id.to_u64()].re {
+        .Some(re) => awk_re_find(re, hay, from, anchor_zero, mut cache.scratch),
+        .None => .None,
+    }
+}
+
+@inline
+priv fn sub_check_cap(cur_len: u64, add: u64, max_bytes: u64) fails { RuntimeError } {
+    if cur_len > max_bytes || add > max_bytes - cur_len {
+        fail RuntimeError { msg: "string length limit exceeded" }
+    }
+}
+
+@inline
+priv fn sub_push_bytes(mut out: std.bytes.Bytes, xs: [u8], max_bytes: u64) fails { RuntimeError } {
+    if xs.len == 0 { return }
+    sub_check_cap(out.len(), xs.len, max_bytes)?
+    out.push_bytes(xs)
+}
+
+@inline
+priv fn sub_push_byte(mut out: std.bytes.Bytes, b: u8, max_bytes: u64) fails { RuntimeError } {
+    sub_check_cap(out.len(), 1u64, max_bytes)?
+    out.push_byte(b)
+}
+
+@inline
+priv fn sub_push_str(mut out: std.bytes.Bytes, s: str, max_bytes: u64) fails { RuntimeError } {
+    if s.len == 0 { return }
+    sub_check_cap(out.len(), s.len, max_bytes)?
+    out.push_str(s)
+}
+
+@inline
+priv fn sub_reserve_capped(mut out: std.bytes.Bytes, src_len: u64, repl_len: u64, max_bytes: u64) {
+    let want: u64 = if src_len >= max_bytes {
+        max_bytes
+    } else if repl_len >= max_bytes - src_len {
+        max_bytes
+    } else {
+        src_len + repl_len
+    }
+    if want > 0 { out.reserve(want) }
+}
+
+
+priv fn awk_re_is_match(re: AwkRegex, hay: [u8], mut scratch: regex.Scratch) -> bool {
+    match re.engine {
+        .Empty => true,
+        .Literal { needle, p0, p1, b0, b1 } => find_bytes_from_pair(hay, 0, needle.view_of(), p0, p1, b0, b1) is .Some(_),
+        .Prefix { needle } => { let ns: [u8] = needle.view_of(); hay.len >= ns.len && std.bytes.eq(hay[0..ns.len], ns) },
+        .PrefixSet { needle, set } => { let ns: [u8] = needle.view_of(); hay.len > ns.len && set.contains(hay[ns.len]) && std.bytes.eq(hay[0..ns.len], ns) },
+        .Suffix { needle } => {
+            let ns: [u8] = needle.view_of()
+            hay.len >= ns.len && std.bytes.eq(hay[hay.len - ns.len..hay.len], ns)
+        },
+        .Exact { needle } => std.bytes.eq(hay, needle.view_of()),
+        .ByteSet { set, .. } => set.find_first(hay, 0) is .Some(_),
+        .ByteSetSeq { head, .. } => head.find_first(hay, 0) is .Some(_),
+        .TeddyAlt { teddy } => teddy.view().is_match(hay),
+        .ReqLit { needle, p0, p1, b0, b1 } => {
+            if find_bytes_from_pair(hay, 0, needle.view_of(), p0, p1, b0, b1) is .None { return false }
+            if re.ascii_matcher is .Some(am) && std.bytes.is_ascii(hay) {
+                return am.view().is_match_bytes_at_scratch(hay, 0, mut scratch)
+            }
+            re.matcher is .Some(m) && m.view().is_match_bytes_at_scratch(hay, 0, mut scratch)
+        },
+        .General => {
+            if re.ascii_matcher is .Some(am) && std.bytes.is_ascii(hay) {
+                return am.view().is_match_bytes_at_scratch(hay, 0, mut scratch)
+            }
+            re.matcher is .Some(m) && m.view().is_match_bytes_at_scratch(hay, 0, mut scratch)
+        },
+    }
+}
+
+/// Boolean match check starting at offset 0 (avoids leftmost-longest end-boundary work).
+pub fn RegexCache.is_match(mut cache: RegexCache, handle: RegexHandle, hay: [u8]) -> bool {
+    if !cache.is_live(handle) { return false }
+    cache.entries[handle.id.to_u64()].re is .Some(re) && awk_re_is_match(re, hay, mut cache.scratch)
+}
+
+@derive(Copy)
+priv struct PfLitPair {
+    p0: u64,
+    p1: u64,
+    b0: u8,
+    b1: u8,
+}
+
+priv fn pf_make_pair(s: [u8]) -> PfLitPair {
+    if s.len == 0 {
+        PfLitPair { p0: 0, p1: 0, b0: 0u8, b1: 0u8 }
+    } else if s.len == 1 {
+        PfLitPair { p0: 0, p1: 0, b0: s[0], b1: s[0] }
+    } else {
+        let (p0, p1) = std.bytes.find_pair_offsets(s)
+        PfLitPair { p0, p1, b0: s[p0], b1: s[p1] }
+    }
+}
+
+pub enum PrefilterPlan {
+    Any,
+    Never,
+    ReqLit { needle: std.bytes.Bytes, pair: PfLitPair },
+    All { needles: Vec<std.bytes.Bytes>, first_pair: PfLitPair },
+    Teddy { teddy: Box<regex.Teddy> },
+    AnyOf { needles: Vec<std.bytes.Bytes>, pairs: Vec<PfLitPair> },
+}
+
+pub fn build_prefilter_plan(pf: Prefilter) -> PrefilterPlan {
+    match pf {
+        .Any => .Any,
+        .Never => .Never,
+        .ReqLit { needle, .. } => {
+            let ns: std.bytes.Bytes = clone_slice(needle.view_of())
+            let pair: PfLitPair = pf_make_pair(ns.view_of());
+            .ReqLit { needle: move ns, pair }
+        },
+        .All { needles } => {
+            if needles.len() == 0 { return .Any }
+            let out: Vec<std.bytes.Bytes> = []
+            for i in 0..needles.len() { out.push(clone_slice(needles[i].view_of())) }
+            let fp: PfLitPair = pf_make_pair(out[0].view_of())
+            if out.len() == 1 {
+                let n0: std.bytes.Bytes = clone_slice(out[0].view_of());
+                .ReqLit { needle: move n0, pair: fp }
+            } else {
+                .All { needles: move out, first_pair: fp }
+            }
+        },
+        .AnyOf { needles, .. } => {
+            if needles.len() == 0 || needles.len() > PREFILTER_MAX_ANYOF { return .Any }
+            if needles.len() == 1 {
+                let n0: std.bytes.Bytes = clone_slice(needles[0].view_of())
+                let pair: PfLitPair = pf_make_pair(n0.view_of())
+                return .ReqLit { needle: move n0, pair }
+            }
+            if regex.Teddy.from_bytes(needles.view_of(), false) is .Some(teddy) {
+                return .Teddy { teddy: Box.new(move teddy) }
+            }
+            let out: Vec<std.bytes.Bytes> = []
+            let pairs: Vec<PfLitPair> = []
+            for i in 0..needles.len() {
+                let ns: std.bytes.Bytes = clone_slice(needles[i].view_of())
+                pairs.push(pf_make_pair(ns.view_of()))
+                out.push(move ns)
+            }
+            .AnyOf { needles: move out, pairs: move pairs }
+        },
+    }
+}
+
+@inline
+pub fn PrefilterPlan.hit_proves_match(plan: PrefilterPlan) -> bool {
+    match plan {
+        .ReqLit { .. } | .Teddy { .. } | .AnyOf { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn PrefilterPlan.first_hit(plan: PrefilterPlan, buf: [u8], from: u64) -> Option<u64> {
+    match plan {
+        .Any => .Some(from),
+        .Never => .None,
+        .ReqLit { needle, pair } => find_bytes_from_pair(buf, from, needle.view_of(), pair.p0, pair.p1, pair.b0, pair.b1),
+        .All { needles, first_pair } => find_bytes_from_pair(buf, from, needles[0].view_of(), first_pair.p0, first_pair.p1, first_pair.b0, first_pair.b1),
+        .Teddy { teddy } => match teddy.view().find_at(buf, from) {
+            .Some(mm) => .Some(mm.lo),
+            .None => .None,
+        },
+        .AnyOf { needles, pairs } => {
+            let best: Option<u64> = .None
+            for i in 0..needles.len() {
+                let ns: [u8] = needles[i].view_of()
+                let pr: PfLitPair = pairs[i]
+                let hay: [u8] = match best {
+                    .Some(cur) => {
+                        let lim: u64 = if cur + ns.len < buf.len { cur + ns.len } else { buf.len }
+                        buf[0..lim]
+                    },
+                    .None => buf,
+                }
+                if find_bytes_from_pair(hay, from, ns, pr.p0, pr.p1, pr.b0, pr.b1) is .Some(pos) {
+                    best = match best {
+                        .None => .Some(pos),
+                        .Some(cur) => if pos < cur { .Some(pos) } else { .Some(cur) },
+                    }
+                }
+            }
+            best
+        },
+    }
+}
+
+pub fn PrefilterPlan.matches_rec_rest(plan: PrefilterPlan, rec: [u8]) -> bool {
+    if plan is .All { needles, .. } {
+        for i in 1..needles.len() { if find_bytes(rec, needles[i].view_of()) is .None { return false } }
+        return true
+    }
+    plan.matches_rec(rec)
+}
+
+pub fn PrefilterPlan.matches_rec(plan: PrefilterPlan, rec: [u8]) -> bool {
+    match plan {
+        .Any => true,
+        .Never => false,
+        .ReqLit { needle, pair } => find_bytes_from_pair(rec, 0, needle.view_of(), pair.p0, pair.p1, pair.b0, pair.b1) is .Some(_),
+        .All { needles, first_pair } => {
+            if find_bytes_from_pair(rec, 0, needles[0].view_of(), first_pair.p0, first_pair.p1, first_pair.b0, first_pair.b1) is .None {
+                return false
+            }
+            for i in 1..needles.len() {
+                if find_bytes(rec, needles[i].view_of()) is .None { return false }
+            }
+            true
+        },
+        .Teddy { teddy } => teddy.view().is_match(rec),
+        .AnyOf { needles, pairs } => {
+            for i in 0..needles.len() {
+                let pr: PfLitPair = pairs[i]
+                if find_bytes_from_pair(rec, 0, needles[i].view_of(), pr.p0, pr.p1, pr.b0, pr.b1) is .Some(_) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+/// Appends replacement bytes matching `gawk` 5.2.1 in both default and `--posix` modes.
+priv fn append_sub_repl(
+    mut out: std.bytes.Bytes, repl: [u8], matched: [u8], posix_mode: bool, max_bytes: u64,
+) fails { RuntimeError } {
+    let i: u64 = 0
+    while i < repl.len {
+        let b: u8 = repl[i]
+        if b == '&' { sub_push_bytes(mut out, matched, max_bytes)?; i += 1 }
+        else if b == '\\' {
+            if i + 1 < repl.len && repl[i + 1] == '&' { sub_push_byte(mut out, '&', max_bytes)?; i += 2 }
+            else if i + 1 < repl.len && repl[i + 1] == '\\' {
+                if posix_mode { sub_push_byte(mut out, '\\', max_bytes)?; i += 2 }
+                else if i + 3 < repl.len && repl[i + 2] == '\\' && repl[i + 3] == '&' { sub_push_str(mut out, "\\&", max_bytes)?; i += 4 }
+                else if i + 3 < repl.len && repl[i + 2] == '\\' && repl[i + 3] == '\\' { sub_push_str(mut out, "\\\\", max_bytes)?; i += 4 }
+                else if i + 2 < repl.len && repl[i + 2] == '&' { sub_push_byte(mut out, '\\', max_bytes)?; i += 2 }
+                else { sub_push_str(mut out, "\\\\", max_bytes)?; i += 2 }
+            } else { sub_push_byte(mut out, '\\', max_bytes)?; i += 1 }
+        } else { sub_push_byte(mut out, b, max_bytes)?; i += 1 }
+    }
+}
+
+/// Performs POSIX `sub` or `gsub` replacement into `out`, returning the substitution count.
+/// Leaves `out` untouched on miss (`count == 0`) or stale handle; clears `out` before writing
+/// the full substituted result on `count >= 1`. Enforces `max_bytes` before reserving or
+/// appending so expansions cannot exceed `MAX_STR_BYTES` or overflow `u64`. Suppresses an empty
+/// match right after a non-empty match so `gsub(//, "x")` and `gsub(/a*/, "X")` match `gawk`.
+@cold
+priv fn ere_subst_regex_slow(
+    mut cache: RegexCache, re: AwkRegex, mode: SubMode,
+    repl: [u8], src: [u8], mut out: std.bytes.Bytes, max_bytes: u64,
+    plain_in: bool, plain_checked_in: bool,
+) -> u64 fails { RuntimeError } {
+    let plain_checked: bool = plain_checked_in
+    let plain: bool = plain_in
+    let count: u64 = 0; let emitted: u64 = 0; let search_at: u64 = 0
+    let has_prev_ne: bool = false; let prev_ne_end: u64 = 0
+    loop {
+        if search_at > src.len { break }
+        let .Some(sp) = awk_re_find(re, src, search_at, 0, mut cache.scratch) else { break }
+        if sp.lo == sp.hi && has_prev_ne && sp.lo == prev_ne_end {
+            if sp.lo >= src.len { break }
+            search_at = sp.lo + decode_unit(src, sp.lo, re.enc).byte_len
+            continue
+        }
+        if count == 0 {
+            if !plain_checked {
+                plain = replacement_is_plain(repl)
+                plain_checked = true
+            }
+            out.clear(); sub_reserve_capped(mut out, src.len, 0u64, max_bytes)
+        }
+        if sp.lo > emitted { sub_push_bytes(mut out, src[emitted..sp.lo], max_bytes)? }
+        if plain { if repl.len > 0 { sub_push_bytes(mut out, repl, max_bytes)? } }
+        else { append_sub_repl(mut out, repl, src[sp.lo..sp.hi], re.posix_mode, max_bytes)? }
+        count += 1; emitted = sp.hi
+        if mode is SubMode.Sub { break }
+        if sp.hi > sp.lo {
+            has_prev_ne = true; prev_ne_end = sp.hi; search_at = sp.hi
+        } else {
+            if sp.lo >= src.len { break }
+            let step: u64 = decode_unit(src, sp.lo, re.enc).byte_len
+            sub_push_bytes(mut out, src[sp.lo..sp.lo + step], max_bytes)?
+            emitted = sp.lo + step; search_at = sp.lo + step
+        }
+    }
+    if count > 0 && emitted < src.len { sub_push_bytes(mut out, src[emitted..src.len], max_bytes)? }
+    count
+}
+
+/// Returns `true` iff `handle` is a live non-empty literal regex containing no `'\n'` byte.
+pub fn RegexCache.is_nl_free_literal(cache: RegexCache, handle: RegexHandle) -> bool {
+    if !cache.is_live(handle) { return false }
+    let .Some(re) = cache.entries[handle.id.to_u64()].re else { return false }
+    if re.engine is .Literal { needle, .. } {
+        let ns: [u8] = needle.view_of()
+        return ns.len > 0 && std.bytes.find_byte(ns, 0, ns.len, '\n') >= ns.len
+    }
+    false
+}
+
+/// Returns the compiled literal needle length for a live `FastEngine.Literal` handle.
+@inline
+priv fn ere_literal_len(cache: RegexCache, handle: RegexHandle) -> Option<u64> {
+    if !cache.is_live(handle) { return .None }
+    let .Some(re) = cache.entries[handle.id.to_u64()].re else { return .None }
+    match re.engine {
+        .Literal { needle, .. } => .Some(needle.len()),
+        _ => .None,
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn ere_copy_range(mut dst: [u8], wp: u64, src: [u8], from: u64, len: u64) {
+    let i: u64 = 0
+    while len - i >= 128 {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from + i), mut dst, wp + i)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from + i + 32), mut dst, wp + i + 32)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from + i + 64), mut dst, wp + i + 64)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from + i + 96), mut dst, wp + i + 96)
+        i += 128
+    }
+    while len - i >= 64 {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from + i), mut dst, wp + i)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from + i + 32), mut dst, wp + i + 32)
+        i += 64
+    }
+    while len - i >= 16 {
+        std.simd.u8x16.store(std.simd.u8x16.load(src, from + i), mut dst, wp + i)
+        i += 16
+    }
+    while i < len { dst[wp + i] = src[from + i]; i += 1 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ere_patch_eq_repl(mut dst: [u8], at: u64, repl: [u8], m: u64) {
+    if m == 1 {
+        dst[at] = repl[0]
+    } else if m == 2 {
+        std.bytes.store_u16_le_slice(mut dst, at, std.bytes.load_u16_le(repl, 0))
+    } else if m == 3 {
+        std.bytes.store_u16_le_slice(mut dst, at, std.bytes.load_u16_le(repl, 0))
+        dst[at + 2] = repl[2]
+    } else if m <= 8 {
+        let t: u64 = m - 4
+        std.bytes.store_u32_le_slice(mut dst, at, std.bytes.load_u32_le(repl, 0))
+        std.bytes.store_u32_le_slice(mut dst, at + t, std.bytes.load_u32_le(repl, t))
+    } else if m <= 16 {
+        let t: u64 = m - 8
+        std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(repl, 0))
+        std.bytes.store_u64_le_slice(mut dst, at + t, std.bytes.load_u64_le(repl, t))
+    } else {
+        ere_copy_range(mut dst, at, repl, 0, m)
+    }
+}
+
+/// Upper bound on eager worst-case preallocation for an expanding chunk `gsub`.
+@inline
+priv fn ere_gsub_prealloc_cap(n: u64) -> u64 {
+    if n >= (ERE_GSUB_PREALLOC_CAP - 65_536u64) / 4u64 {
+        ERE_GSUB_PREALLOC_CAP
+    } else {
+        n * 4u64 + 65_536u64
+    }
+}
+
+/// Returns exact worst-case output length `n + ((n - first) / m) * (rlen - m)` for an expanding
+/// non-overlapping substitution when it fits within `cap` (leaving 64 bytes of SIMD wild-copy
+/// slack below `std.u64.MAX`), or `.None` on overflow or when it exceeds `cap`.
+priv fn ere_gsub_checked_max_out(n: u64, first: u64, m: u64, rlen: u64, cap: u64) -> Option<u64> {
+    if m == 0u64 || first >= n || rlen <= m { return .None }
+    let limit: u64 = if cap > std.u64.MAX - 64u64 { std.u64.MAX - 64u64 } else { cap }
+    if n > limit { return .None }
+    let matches: u64 = (n - first) / m
+    let grow: u64 = rlen - m
+    if matches > (limit - n) / grow { return .None }
+    .Some(n + matches * grow)
+}
+
+/// Clears `out` and reserves `n + min(grow * 4, 262_144)` bytes without wrapping `u64`.
+@inline
+priv fn ere_gsub_stream_reserve(mut out: std.bytes.Bytes, n: u64, grow: u64) {
+    out.clear()
+    let extra: u64 = if grow >= 65_536u64 { 262_144u64 } else { grow * 4u64 }
+    let want: u64 = if extra <= std.u64.MAX - n { n + extra } else { n }
+    if want > 0u64 { out.reserve(want) }
+}
+
+@cold
+priv fn ere_gsub_byteset_stream(
+    set: std.bytes.ByteSet, plus: bool, first: u64, repl: [u8], src: [u8], mut out: std.bytes.Bytes,
+) -> u64 {
+    let n: u64 = src.len
+    ere_gsub_stream_reserve(mut out, n, repl.len - 1u64)
+    let cur: u64 = 0u64
+    let hit: u64 = first
+    loop {
+        if hit > cur { out.push_bytes(src[cur..hit]) }
+        out.push_bytes(repl)
+        let e: u64 = hit + 1u64
+        if plus {
+            while e < n && set.contains(src[e]) { e += 1u64 }
+        }
+        cur = e
+        if cur >= n { break }
+        let .Some(nxt) = set.find_first(src, cur) else { break }
+        hit = nxt
+    }
+    if cur < n { out.push_bytes(src[cur..n]) }
+    out.len()
+}
+
+@cold
+priv fn ere_gsub_lit_stream(
+    src: [u8], first: u64, ns: [u8], p0: u64, p1: u64, b0: u8, b1: u8,
+    repl: [u8], mut out: std.bytes.Bytes,
+) -> u64 {
+    let n: u64 = src.len
+    let m: u64 = ns.len
+    ere_gsub_stream_reserve(mut out, n, repl.len - m)
+    if first > 0u64 { out.push_bytes(src[0..first]) }
+    out.push_bytes(repl)
+    let cur: u64 = first + m
+    while n - cur >= m {
+        let .Some(hit) = find_bytes_from_pair(src, cur, ns, p0, p1, b0, b1) else { break }
+        if hit > cur { out.push_bytes(src[cur..hit]) }
+        out.push_bytes(repl)
+        cur = hit + m
+    }
+    if cur < n { out.push_bytes(src[cur..n]) }
+    out.len()
+}
+
+@overflow(wrap)
+priv fn ere_gsub_byteset_chunk(set: std.bytes.ByteSet, plus: bool, repl: [u8], src: [u8], mut out: std.bytes.Bytes) -> Option<u64> {
+    let .Some(first) = set.find_first(src, 0) else { return .None }
+    let n: u64 = src.len; let rlen: u64 = repl.len
+    let max_out: u64 = n
+    if rlen > 1u64 {
+        let .Some(mo) = ere_gsub_checked_max_out(n, first, 1u64, rlen, ere_gsub_prealloc_cap(n)) else {
+            return .Some(ere_gsub_byteset_stream(set, plus, first, repl, src, mut out))
+        }
+        max_out = mo
+    }
+    if out.len() < max_out + 64 { out.resize(max_out + 64, 0u8) }
+    let dst: [u8] = out.slice_mut(0, out.len()); let bm: [u64; 4] = set.bitmap()
+    let lo: u64 = 256; let hi: u64 = 0; let cnt: u64 = 0
+    for w in 0..4 { let v: u64 = bm[w]; if v != 0 { if lo == 256 { lo = (w << 6) + v.trailing_zeros() }; hi = (w << 6) + 63 - v.leading_zeros(); cnt += v.popcount() } }
+    let is_rng: bool = cnt > 0 && hi - lo + 1 == cnt; let rlo: u8 = lo.to_u8(); let span: u8 = (hi - lo).to_u8(); let vlo: simd<u8, 32> = std.simd.u8x32.splat(rlo)
+    let cur: u64 = 0; let wp: u64 = 0; let hit: u64 = first
+    loop {
+        let gap: u64 = hit - cur
+        if gap > 0 {
+            if gap <= 32 && n - cur >= 32 { std.simd.u8x32.store(std.simd.u8x32.load(src, cur), mut dst, wp) }
+            else { ere_copy_range(mut dst, wp, src, cur, gap) }
+            wp += gap
+        }
+        if rlen > 0 { ere_patch_eq_repl(mut dst, wp, repl, rlen); wp += rlen }
+        let e: u64 = hit + 1
+        if is_rng {
+            if plus { while e < n && (src[e] - rlo) <= span { e += 1 } }
+            cur = e; let s: u64 = cur
+            while s + 32 <= n { let mm: u32 = ((std.simd.u8x32.load(src, s) - vlo) <= span).bitmask(); if mm != 0u32 { s += mm.to_u64().trailing_zeros(); break }; s += 32 }
+            while s < n && (src[s] - rlo) > span { s += 1 }
+            if s >= n { break }; hit = s
+        } else {
+            if plus { while e < n && set.contains(src[e]) { e += 1 } }
+            cur = e; let .Some(nxt) = set.find_first(src, cur) else { break }; hit = nxt
+        }
+    }
+    if cur < n { ere_copy_range(mut dst, wp, src, cur, n - cur); wp += n - cur }
+    .Some(wp)
+}
+
+/// Whole-chunk global substitution for a live `'\n'`-free literal or `ByteSet` regex and plain
+/// (`'&'`/`'\\'`-free) replacement. Returns `.None` when no match occurs in `src[0..n]` (leaving
+/// `out` untouched for zero-copy passthrough), or `.Some(written_len)` written to `out[0..written_len]`.
+/// Caller ensures `src.len <= 1_048_576`, `repl.len <= 4_096` (and `repl.len <= 16`, `src.len <= 131_072` for `ByteSet`),
+/// and bounds worst-case expanded output (e.g. via `vm_chunk_max_bytes`) when enforcing `MAX_STR_BYTES`.
+/// Expanding replacements whose worst-case output overflows `u64` or exceeds
+/// `min(ERE_GSUB_PREALLOC_CAP, n * 4 + 65_536)` stream via `push_bytes` instead of eager resize.
+@overflow(wrap)
+pub fn ere_gsub_chunk_into(
+    cache: RegexCache,
+    handle: RegexHandle,
+    repl: [u8],
+    src: [u8],
+    mut out: std.bytes.Bytes,
+) -> Option<u64> {
+    if !cache.is_live(handle) || src.len == 0 { return .None }
+    let .Some(re) = cache.entries[handle.id.to_u64()].re else { return .None }
+    let n: u64 = src.len; let rlen: u64 = repl.len
+    if re.engine is .ByteSet { set, plus } {
+        return ere_gsub_byteset_chunk(set, plus, repl, src, mut out)
+    }
+    let .Literal { needle, p0, p1, b0, b1 } = re.engine else { return .None }
+    let ns: [u8] = needle.view_of(); let m: u64 = ns.len
+    if m == 0 || (m == 1 && rlen == 1 && b0 == repl[0]) { return .None }
+    let .Some(first) = find_bytes_from_pair(src, 0, ns, p0, p1, b0, b1) else { return .None }
+    if m == 1 && rlen == 1 {
+        let r0: u8 = repl[0]; let xr: u8 = b0 ^ r0; let vb: simd<u8, 32> = std.simd.u8x32.splat(b0)
+        if out.len() < n + 64 { out.resize(n + 64, 0u8) }
+        let dst: [u8] = out.slice_mut(0, out.len()); let at: u64 = 0
+        while at + 32 <= n {
+            let v: simd<u8, 32> = std.simd.u8x32.load(src, at)
+            std.simd.u8x32.store(v ^ std.simd.boolx32.select_u8(v == vb, xr, 0u8), mut dst, at)
+            at += 32
+        }
+        while at < n { let c: u8 = src[at]; dst[at] = if c == b0 { r0 } else { c }; at += 1 }
+        return .Some(n)
+    }
+    if rlen == m {
+        let simd_ok: bool = m >= 2 && m <= 16 && p0 < m && p1 < m && p0 != p1
+        let need: u64 = if simd_ok { n + 64 } else { n }
+        if out.len() < need { out.resize(n + 64, 0u8) }
+        let dst: [u8] = out.slice_mut(0, out.len())
+        ere_copy_range(mut dst, 0, src, 0, n)
+        ere_patch_eq_repl(mut dst, first, repl, m)
+        let cur: u64 = first + m
+        let scan_end: u64 = (n - m) + 1
+        if simd_ok && cur < scan_end && scan_end >= 64 && scan_end - cur >= 64 {
+            let vb0: simd<u8, 32> = std.simd.u8x32.splat(b0)
+            let vb1: simd<u8, 32> = std.simd.u8x32.splat(b1)
+            let p2: u64 = if m == 3 { 3 - p0 - p1 } else { 0 }
+            let b2: u8 = if m == 3 { ns[p2] } else { 0u8 }
+            let nw4: u32 = if m == 4 { std.bytes.load_u32_le(ns, 0) } else { 0u32 }
+            let lim64: u64 = scan_end - 64
+            let blk: u64 = cur
+            while blk <= lim64 {
+                let m0: u32 = ((std.simd.u8x32.load(src, blk + p0) == vb0)
+                    & (std.simd.u8x32.load(src, blk + p1) == vb1)).bitmask()
+                let m1: u32 = ((std.simd.u8x32.load(src, blk + 32 + p0) == vb0)
+                    & (std.simd.u8x32.load(src, blk + 32 + p1) == vb1)).bitmask()
+                let mask: u64 = m0.to_u64() | (m1.to_u64() << 32)
+                while mask != 0 {
+                    let cand: u64 = blk + mask.trailing_zeros()
+                    mask = mask & (mask - 1)
+                    if cand < cur { continue }
+                    let ok: bool = if m == 2 { true }
+                        else if m == 3 { src[cand + p2] == b2 }
+                        else if m == 4 { std.bytes.load_u32_le(src, cand) == nw4 }
+                        else { std.bytes.eq(src[cand..(cand + m)], ns) }
+                    if ok {
+                        ere_patch_eq_repl(mut dst, cand, repl, m)
+                        cur = cand + m
+                    }
+                }
+                blk += 64
+                if cur < blk { cur = blk }
+            }
+        }
+        while cur < scan_end {
+            let .Some(hit) = find_bytes_from_pair(src, cur, ns, p0, p1, b0, b1) else { break }
+            ere_patch_eq_repl(mut dst, hit, repl, m)
+            cur = hit + m
+        }
+        return .Some(n)
+    }
+    let max_out: u64 = n
+    if rlen > m {
+        let .Some(mo) = ere_gsub_checked_max_out(n, first, m, rlen, ere_gsub_prealloc_cap(n)) else {
+            return .Some(ere_gsub_lit_stream(src, first, ns, p0, p1, b0, b1, repl, mut out))
+        }
+        max_out = mo
+    }
+    if out.len() < max_out + 64 { out.resize(max_out + 64, 0u8) }
+    let dst: [u8] = out.slice_mut(0, out.len())
+    let wp: u64 = 0
+    if first > 0 { ere_copy_range(mut dst, 0, src, 0, first); wp = first }
+    if rlen > 0 { ere_patch_eq_repl(mut dst, wp, repl, rlen); wp += rlen }
+    let cur: u64 = first + m
+    while cur + m <= n {
+        let .Some(hit) = find_bytes_from_pair(src, cur, ns, p0, p1, b0, b1) else { break }
+        let gap: u64 = hit - cur
+        if gap > 0 {
+            if gap <= 32 && n - cur >= 32 {
+                std.simd.u8x32.store(std.simd.u8x32.load(src, cur), mut dst, wp)
+            } else {
+                ere_copy_range(mut dst, wp, src, cur, gap)
+            }
+            wp += gap
+        }
+        if rlen > 0 { ere_patch_eq_repl(mut dst, wp, repl, rlen); wp += rlen }
+        cur = hit + m
+    }
+    if cur < n {
+        ere_copy_range(mut dst, wp, src, cur, n - cur)
+        wp += n - cur
+    }
+    .Some(wp)
+}
+
+@inline
+@overflow(wrap)
+priv fn replacement_is_plain(repl: [u8]) -> bool {
+    let n: u64 = repl.len()
+    if n <= 8 {
+        let i: u64 = 0
+        while i < n {
+            let c: u8 = repl[i]
+            if c == '&' || c == '\\' { return false }
+            i += 1
+        }
+        return true
+    }
+    std.bytes.find_byte2(repl, 0, n, '&', '\\') >= n
+}
+
+@overflow(wrap)
+priv fn ere_subst_lit_nonexpand(
+    src: [u8], first: u64, ns: [u8], p0: u64, p1: u64, b0: u8, b1: u8,
+    repl: [u8], is_sub: bool, mut out: std.bytes.Bytes,
+) -> u64 {
+    out.clear()
+    if repl.len() == ns.len() {
+        let n: u64 = src.len()
+        let m: u64 = ns.len()
+        out.push_bytes(src)
+        let dst: [u8] = out.slice_mut(0, n)
+        ere_patch_eq_repl(mut dst, first, repl, m)
+        if is_sub { return 1 }
+        let hits: u64 = 1
+        let cur: u64 = first + m
+        while cur <= n - m {
+            let .Some(nxt) = find_bytes_from_pair(src, cur, ns, p0, p1, b0, b1) else { break }
+            ere_patch_eq_repl(mut dst, nxt, repl, m)
+            hits += 1
+            cur = nxt + m
+        }
+        return hits
+    }
+    let count: u64 = 0
+    if is_sub {
+        let _ = out.write_spare(src.len, |mut sw: std.bytes.SpareWriter| -> () {
+            if first > 0 { sw.push_bytes(src[0..first]) }
+            if repl.len > 0 { sw.push_bytes(repl) }
+            let tail: u64 = first + ns.len
+            if tail < src.len { sw.push_bytes(src[tail..src.len]) }
+        })
+        return 1
+    }
+    let _ = out.write_spare(src.len, |mut sw: std.bytes.SpareWriter| -> () {
+        let cur: u64 = 0; let hit: u64 = first
+        loop {
+            if hit > cur { sw.push_bytes(src[cur..hit]) }
+            if repl.len > 0 { sw.push_bytes(repl) }
+            count += 1; cur = hit + ns.len
+            if cur > src.len { break }
+            let .Some(nxt) = find_bytes_from_pair(src, cur, ns, p0, p1, b0, b1) else { break }
+            hit = nxt
+        }
+        if cur < src.len { sw.push_bytes(src[cur..src.len]) }
+    })
+    count
+}
+
+pub fn ere_subst_into(
+    mut cache: RegexCache, handle: RegexHandle, mode: SubMode,
+    repl: [u8], src: [u8], mut out: std.bytes.Bytes, max_bytes: u64,
+) -> u64 fails { RuntimeError } {
+    if !cache.is_live(handle) { return 0 }
+    let .Some(re) = cache.entries[handle.id.to_u64()].re else { return 0 }
+    let plain_checked: bool = false
+    let plain: bool = false
+    if re.engine is .Literal { needle, p0, p1, b0, b1 } {
+        let ns: [u8] = needle.view_of()
+        if ns.len > 0 {
+            let .Some(first) = find_bytes_from_pair(src, 0, ns, p0, p1, b0, b1) else { return 0 }
+            plain = replacement_is_plain(repl)
+            plain_checked = true
+            if plain {
+                if repl.len <= ns.len && src.len <= max_bytes {
+                    return ere_subst_lit_nonexpand(src, first, ns, p0, p1, b0, b1, repl, mode is SubMode.Sub, mut out)
+                }
+                out.clear(); sub_reserve_capped(mut out, src.len, repl.len, max_bytes)
+                if mode is SubMode.Sub {
+                    if first > 0 { sub_push_bytes(mut out, src[0..first], max_bytes)? }
+                    if repl.len > 0 { sub_push_bytes(mut out, repl, max_bytes)? }
+                    let tail: u64 = first + ns.len
+                    if tail < src.len { sub_push_bytes(mut out, src[tail..src.len], max_bytes)? }
+                    return 1
+                }
+                let count: u64 = 0; let cur: u64 = 0; let hit: u64 = first
+                loop {
+                    if hit > cur { sub_push_bytes(mut out, src[cur..hit], max_bytes)? }
+                    if repl.len > 0 { sub_push_bytes(mut out, repl, max_bytes)? }
+                    count += 1; cur = hit + ns.len
+                    if cur > src.len { break }
+                    let .Some(nxt) = find_bytes_from_pair(src, cur, ns, p0, p1, b0, b1) else { break }
+                    hit = nxt
+                }
+                if cur < src.len { sub_push_bytes(mut out, src[cur..src.len], max_bytes)? }
+                return count
+            }
+        }
+    }
+    ere_subst_regex_slow(mut cache, re, mode, repl, src, mut out, max_bytes, plain, plain_checked)?
+}
+
+/// Extracts a sound literal prefilter for a regex pattern (`Prefilter.Any` when none applies).
+/// Returns `exact: true` only for exact unanchored non-empty literals (`ReqLit`) or
+/// alternations of at most 16 non-empty literals (`AnyOf`).
+priv fn push_req_run(mut runs: Vec<std.bytes.Bytes>, mut cur: std.bytes.Bytes) {
+    if cur.len() < 2 || runs.len() >= 8 { cur.clear(); return }
+    let cs: [u8] = cur.view_of()
+    for i in 0..runs.len() { if std.bytes.eq(runs[i].view_of(), cs) { cur.clear(); return } }
+    runs.push(clone_slice(cs))
+    let k: u64 = runs.len() - 1
+    while k > 0 && runs[k].len() > runs[k - 1].len() {
+        let t: std.bytes.Bytes = std.mem.replace(mut runs[k], std.bytes.Bytes.new())
+        let p: std.bytes.Bytes = std.mem.replace(mut runs[k - 1], move t)
+        let _ = std.mem.replace(mut runs[k], move p); k -= 1
+    }
+    cur.clear()
+}
+
+priv fn extract_top_req_lits(pat: [u8], enc: Encoding) -> Vec<std.bytes.Bytes> {
+    let runs: Vec<std.bytes.Bytes> = []; let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let limit: u32 = if enc is Encoding.Utf8 { 128u32 } else { 256u32 }
+    let pos: u64 = 0; let depth: u64 = 0
+    while pos < pat.len {
+        let b: u8 = pat[pos]
+        if b == '[' {
+            if depth == 0 { push_req_run(mut runs, mut cur) }
+            pos += 1; if pos < pat.len && pat[pos] == '^' { pos += 1 }
+            let first: bool = true
+            while pos < pat.len {
+                let c: u8 = pat[pos]
+                if c == ']' && !first { pos += 1; break }
+                first = false
+                if c == '[' && pos + 2 < pat.len && (pat[pos + 1] == ':' || pat[pos + 1] == '.' || pat[pos + 1] == '=') {
+                    if find_bracket_close(pat, pos + 2, pat[pos + 1]) is .Some(cl) { pos = cl + 2; continue }
+                }
+                pos += if c == '\\' && pos + 1 < pat.len { 2 } else { 1 }
+            }
+            continue
+        }
+        if b == '(' { if depth == 0 { push_req_run(mut runs, mut cur) }; depth += 1; pos += 1; continue }
+        if b == ')' { if depth == 0 { return [] }; depth -= 1; pos += 1; continue }
+        if b == '|' { if depth == 0 { return [] }; pos += 1; continue }
+        if depth > 0 { pos += if b == '\\' && pos + 1 < pat.len { 2 } else { 1 }; continue }
+        if b == '.' || b == '^' || b == '$' || b == '*' || b == '+' || b == '?' || b == '}' { push_req_run(mut runs, mut cur); pos += 1; continue }
+        if b == '{' {
+            push_req_run(mut runs, mut cur)
+            match parse_interval_at(pat, pos) {
+                .Ok { next_pos, .. } => { pos = next_pos; continue },
+                .NotInterval | .TooLarge | .Reversed => return [],
+            }
+        }
+        let cp: u32 = if b == '\\' {
+            let (cv, np) = try { read_escaped_cp_at(pat, pos + 1, enc)? } catch { RegexError.Invalid { .. } | RegexError.TooDeep | RegexError.BudgetExceeded => return [] }
+            pos = np; cv
+        } else { pos += 1; b.to_u32() }
+        let opt_z: bool = false; let end_r: bool = false
+        while pos < pat.len {
+            let nb: u8 = pat[pos]
+            if nb == '*' || nb == '?' { opt_z = true; pos += 1 }
+            else if nb == '+' { end_r = true; pos += 1 }
+            else if nb == '{' {
+                match parse_interval_at(pat, pos) {
+                    .Ok { min_v, max_v, has_max, next_pos } => {
+                        if min_v == 0u32 { opt_z = true } else if min_v != 1u32 || !has_max || max_v != 1u32 { end_r = true }
+                        pos = next_pos
+                    },
+                    .NotInterval | .TooLarge | .Reversed => return [],
+                }
+            } else { break }
+        }
+        if opt_z || cp >= limit || cp == 10u32 { push_req_run(mut runs, mut cur) }
+        else { cur.push_byte(cp.to_u8()); if end_r { push_req_run(mut runs, mut cur) } }
+    }
+    if depth != 0 { return [] }
+    push_req_run(mut runs, mut cur); runs
+}
+
+pub fn extract_regex_prefilter(pat: [u8], enc: Encoding, posix_mode: bool) -> Prefilter {
+    if pat.len == 0 { return .Any }
+    if parse_lit_alts(pat, enc, PREFILTER_MAX_ANYOF + 1) is .Some(raw_arms) {
+        let arms: Vec<std.bytes.Bytes> = []
+        for i in 0..raw_arms.len() {
+            let s: [u8] = raw_arms[i].view_of()
+            let dup: bool = for j in 0..arms.len() { if std.bytes.eq(arms[j].view_of(), s) { break true } } else { false }
+            if !dup { arms.push(clone_slice(s)) }
+        }
+        if arms.len() == 1 { return .ReqLit { needle: clone_slice(arms[0].view_of()), exact: true } }
+        if arms.len() >= 2 && arms.len() <= PREFILTER_MAX_ANYOF { return .AnyOf { needles: move arms, exact: true } }
+        return .Any
+    }
+    let inner: [u8] = strip_outer_parens(pat)
+    if inner.len >= 2 {
+        let lo: u64 = if inner[0] == '^' { 1 } else { 0 }
+        let hi: u64 = if inner[inner.len - 1] == '$' { inner.len - 1 } else { inner.len }
+        if (lo > 0 || hi < inner.len) && hi > lo {
+            if single_lit(inner[lo..hi], enc) is .Some(needle) {
+                return .ReqLit { needle: move needle, exact: false }
+            }
+        }
+    }
+    if inner.len >= 4 && inner.len <= 4096 {
+        let all_lits: Vec<std.bytes.Bytes> = extract_top_req_lits(inner, enc)
+        if all_lits.len() >= 2 { return .All { needles: move all_lits } }
+    }
+    if pat.len <= 4096 {
+        return try {
+            let tr: std.bytes.Bytes = translate_ere(pat, enc, posix_mode, false)?
+            let parsed: regex.Parsed = parse_translated(tr, enc)?
+            let info: regex.PatternInfo = parsed.info()
+            let n: u64 = info.required_literals.len()
+            if n == 1 {
+                let rl: regex.RequiredLiteral = info.required_literals[0]
+                if !rl.fold && rl.text.len > 0 { .ReqLit { needle: clone_slice(rl.text), exact: false } } else { .Any }
+            } else if n >= 2 && n <= PREFILTER_MAX_ANYOF {
+                let out: Vec<std.bytes.Bytes> = []
+                let ok: bool = for i in 0..n {
+                    let rl: regex.RequiredLiteral = info.required_literals[i]
+                    if rl.fold || rl.text.len == 0 { break false }
+                    out.push(clone_slice(rl.text))
+                } else { true }
+                if ok { .AnyOf { needles: move out, exact: false } } else { .Any }
+            } else { .Any }
+        } catch { RegexError.Invalid { .. } | RegexError.TooDeep | RegexError.BudgetExceeded => Prefilter.Any }
+    }
+    .Any
+}

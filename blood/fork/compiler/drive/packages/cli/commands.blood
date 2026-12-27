@@ -1,0 +1,894 @@
+/// Preparation and command entry points for `blood pkg`.
+namespace blood.drive;
+
+priv fn pkg_cli_manifest_err(path: str, src: str, err: blood.drive_core.ManifestError) -> PkgFault {
+    PkgFault { why: "$path: ${blood.drive_core.pkg_error_at(src, err)}" }
+}
+
+priv fn pkg_cli_rejected_err(path: str, src: str, diags: Vec<blood.Diag>, fallback: str) -> PkgFault {
+    PkgFault { why: "$path: ${blood.drive_core.pkg_rejected_at(src, diags, fallback)}" }
+}
+
+priv fn pkg_cli_decode_manifest(path: str, src: str, fallback: str) -> blood.drive_core.PackageManifest fails { PkgFault } {
+    try { blood.drive_core.pkg_decode(src)? } catch {
+        blood.Rejected { diags } => fail pkg_cli_rejected_err(path, src, diags, fallback)
+        err => fail pkg_cli_manifest_err(path, src, err)
+    }
+}
+
+/// Load a single-pass workspace snapshot reusing pre-read `orig_text` for `manifest_path` so guards and the edit see the same bytes without a second read.
+priv fn pkg_cli_workspace_snapshot(ws_root: str, manifest_path: str, orig_text: str) -> blood.drive_core.ManifestWorkspaceSnapshot needs { blood.drive_core.ManifestWorkspaceReader } fails { PkgFault } {
+    try { blood.drive_core.manifest_workspace_snapshot_with(ws_root, manifest_path, .Some(orig_text.clone()))? } catch {
+        err => fail pkg_workspace_fault(err)
+    }
+}
+
+priv fn pkg_cli_has_dep(deps: Vec<blood.drive_core.DepSpec>, name: str) -> bool {
+    for d in deps { if d.name == name { return true } }
+    false
+}
+
+/// Update an existing `package.lock` on text change; create one only when external deps exist.
+priv fn pkg_cli_lock_changed(orig_lock: Option<Vec<u8>>, prior_text: str, new_lock_text: str, lock: blood.drive_core.PackageLock) -> bool {
+    if orig_lock is .Some { new_lock_text != prior_text } else { lock.deps.len() > 0 }
+}
+
+priv struct PkgAddPrepared {
+    priv orig_manifest: Vec<u8>
+    priv in_ws: bool
+    priv ws_members: Vec<blood.drive_core.PkgFound>
+    priv root_name: str
+    priv dep: blood.drive_core.DepSpec
+    priv existed: bool
+    priv outcome: blood.drive_core.ManifestEditOutcome
+    priv ws_override: blood.drive_core.ManifestWorkspaceOverride
+    priv all_local: Vec<blood.drive_core.PkgFound>
+    priv had_lock: bool
+    priv prior_text: str
+    priv prior_lock: blood.drive_core.PackageLock
+    priv ws_guards: Vec<PkgFileGuard>
+    priv exp_dirs: Option<Vec<str>>
+}
+
+priv fn pkg_cli_prepare_add_with(
+    origin: PkgPathOrigin,
+    manifest_path: str,
+    ws_root: str,
+    lock_path: str,
+    req: PkgAddRequest,
+    capture_guards: bool,
+) -> PkgAddPrepared
+    needs { blood.drive_core.ManifestWorkspaceReader, std.os.Libc }
+    fails { PkgFault }
+{
+    let orig_text = pkg_cli_read_manifest_text_with(manifest_path)?
+    let orig_manifest = pkg_cli_bytes(orig_text)
+    let snap = pkg_cli_workspace_snapshot(ws_root, manifest_path, orig_text)?
+    let in_ws = snap.vouched
+    let ws_members = snap.found.clone()
+    let root_name = snap.root_name.clone()
+    let dep = pkg_normalize_add_spec(req, in_ws, ws_members, root_name)?
+    if dep.source is .Path {
+        let rebased = pkg_cli_rebase_local_path(origin, ws_root, snap.all_local, req.spec)?
+        let inferred = match rebased.member_name {
+            .Some(n) => n
+            .None => pkg_cli_basename(rebased.path)
+        }
+        let name = pkg_cli_pick_name(req.name, inferred, req.spec, .Local)?
+        dep = blood.drive_core.DepSpec { name, source: .Path { path: rebased.path }, ..dep }
+    }
+    if dep.source is blood.drive_core.DepSource.Git { url, rev, tag, branch, .. } && url != "" && rev == "" && tag == "" && branch == "" {
+        let hint = if req.spec.starts_with("github:") { "(@ref, --tag, --branch, or --rev)" } else { "(--tag, --branch, or --rev)" }
+        fail PkgFault { why: "Git dependency '${dep.name}' requires a revision selector $hint" }
+    }
+    let field = if req.test_only { blood.drive_core.DepListField.TestDeps } else { blood.drive_core.DepListField.Deps }
+    let outcome = try { blood.drive_core.manifest_upsert_dep(orig_text, dep, field)? } catch {
+        blood.Rejected { diags } => fail pkg_cli_rejected_err(manifest_path, orig_text, diags, "not a `Package { .. }` value")
+        err => fail pkg_cli_manifest_err(manifest_path, orig_text, err)
+    }
+    let existed = if outcome.changed {
+        let orig_pkg = pkg_cli_decode_manifest(manifest_path, orig_text, "not a `Package { .. }` value")?
+        let orig_deps = if req.test_only { orig_pkg.test_deps } else { orig_pkg.deps }
+        pkg_cli_has_dep(orig_deps, dep.name)
+    } else {
+        false
+    }
+    let edited_pkg = pkg_cli_decode_manifest(manifest_path, outcome.text, "edited manifest is not a `Package { .. }` value")?
+    let ws_override = try {
+        blood.drive_core.manifest_workspace_override_snapshot(ws_root, snap, manifest_path, edited_pkg)?
+    } catch {
+        err => fail pkg_workspace_fault(err)
+    }
+    let all_local = blood.drive_core.manifest_all_local(ws_override.found, ws_override.root_pkg)
+    let (had_lock, prior_text, prior_lock) = pkg_cli_read_opt_lock_with(lock_path)?
+    let (ws_guards, exp_dirs): (Vec<PkgFileGuard>, Option<Vec<str>>) = if capture_guards {
+        pkg_cli_guards_from_snapshot(snap, [manifest_path.clone(), lock_path.clone()])
+    } else {
+        ([], Option.None)
+    }
+    PkgAddPrepared { orig_manifest, in_ws, ws_members, root_name, dep, existed, outcome, ws_override, all_local, had_lock, prior_text, prior_lock, ws_guards, exp_dirs }
+}
+
+priv fn pkg_cli_prepare_add(
+    origin: PkgPathOrigin,
+    manifest_path: str,
+    ws_root: str,
+    lock_path: str,
+    req: PkgAddRequest,
+    capture_guards: bool,
+) -> PkgAddPrepared needs { std.os.Libc } fails { PkgFault } {
+    provide { blood.drive_core.SystemManifestWorkspaceReader } {
+        pkg_cli_prepare_add_with(origin, manifest_path, ws_root, lock_path, req, capture_guards)?
+    }
+}
+
+priv fn exec_pkg_add(start_dir: str, req: PkgAddRequest, frozen: bool, offline: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    if frozen {
+        return pkg_cli_err("add", fmt, "cannot run `blood pkg add` with --frozen")
+    }
+    try {
+        let (pkg_dir, manifest_path, ws_root, lock_path) = pkg_cli_locate_target(start_dir)?
+        let origin = PkgPathOrigin { start_dir: start_dir.clone(), pkg_dir }
+        let prep = if req.dry_run {
+            pkg_cli_prepare_add(origin, manifest_path, ws_root, lock_path, req, false)?
+        } else {
+            pkg_with_commit_lock<PkgAddPrepared>(ws_root, { =>
+                pkg_cli_prepare_add(origin, manifest_path, ws_root, lock_path, req, true)?
+            })?
+        }
+        let orig_manifest = prep.orig_manifest
+        let in_ws = prep.in_ws
+        let ws_members = prep.ws_members
+        let root_name = prep.root_name
+        let dep = prep.dep
+        let existed = prep.existed
+        let outcome = prep.outcome
+        let ws_override = prep.ws_override
+        let all_local = prep.all_local
+        let had_lock = prep.had_lock
+        let prior_text = prep.prior_text
+        let prior_lock = prep.prior_lock
+        let ws_guards = prep.ws_guards
+        let exp_dirs = prep.exp_dirs
+        let root_entry = pkg_cli_root_entry(ws_override.root_pkg)
+        let fetch_access: blood.host.CacheAccess =
+            if req.dry_run && offline { .ReadOnly } else { .ReadWrite }
+        let cache = pkg_cache_root_for_op(ws_root, fetch_access)?
+        let want_pre_ext = dep.source is blood.drive_core.DepSource.Path { .. }
+            && !dep.allow_ffi
+        let pre_ext = if want_pre_ext && prior_lock.deps.len() > 0 {
+            pkg_cli_build_external_found(cache, prior_lock, [])
+        } else {
+            []
+        }
+        let local_deficits = try {
+            blood.drive_core.manifest_validate_local_graph(ws_override, Option.Some(dep.clone()), req.test_only, pre_ext)?
+        } catch {
+            err => fail pkg_workspace_fault(err)
+        }
+        if local_deficits.len() > 0 {
+            let issues = pkg_cli_replay_local_deficits(
+                ws_root, cache, ws_members, ws_override, in_ws, root_name, root_entry, prior_lock,
+                offline, fetch_access, local_deficits, .Some(dep), req.test_only,
+            )?
+            let target_manifest = pkg_cli_member_manifest_path(ws_override.target_dir)
+            return pkg_cli_render_authority("add", fmt, target_manifest, issues)
+        }
+        let edited_root = ws_override.grant.clone()
+        let after_local = ws_override.found.clone()
+        let target_dir = ws_override.target_dir.clone()
+        let orig_lock: Option<Vec<u8>> = if had_lock { Option.Some(pkg_cli_bytes(prior_text)) } else { Option.None }
+        let rendered_dep = blood.drive_core.manifest_render_dep(dep)
+        let ffi_ctx = PkgFfiReachCtx {
+            enabled: true,
+            before_local: ws_members,
+            after_local,
+            root_entry,
+            target_dir,
+            added_dep: Option.Some(dep.clone()),
+            added_test_only: req.test_only,
+            ws_override: Option.Some(ws_override),
+        }
+        let lock = match pkg_cli_resolve_and_gate(
+            "add", edited_root, in_ws, all_local, root_name, cache, prior_lock, ws_root,
+            prior_lock, offline, req.dry_run, fetch_access, ffi_ctx, fmt,
+        )? {
+            PkgGateResult.Ready { lock, .. } => lock
+            PkgGateResult.Blocked { rendered } => return rendered
+        }
+        let new_lock_text = blood.drive_core.render_package_lock(lock)
+        let lock_changed = pkg_cli_lock_changed(orig_lock, prior_text, new_lock_text, lock)
+        let delta = pkg_cli_diff_lock(prior_lock, lock)
+        if !req.dry_run {
+            pkg_cli_commit_files(ws_root, manifest_path, .Some(orig_manifest), pkg_cli_bytes(outcome.text), outcome.changed, lock_path, orig_lock, pkg_cli_bytes(new_lock_text), lock_changed, ws_guards, exp_dirs)?
+        }
+        pkg_cli_render_mutate("add", req.dry_run, outcome.changed, lock_changed, dep.name, rendered_dep, delta, fmt, existed)
+    } catch {
+        PkgFault { why } => pkg_cli_err("add", fmt, why)
+    }
+}
+
+priv struct PkgRemovePrepared {
+    priv orig_manifest: Vec<u8>
+    priv in_ws: bool
+    priv before_members: Vec<blood.drive_core.PkgFound>
+    priv root_name: str
+    priv outcome: blood.drive_core.ManifestEditOutcome
+    priv ws_override: blood.drive_core.ManifestWorkspaceOverride
+    priv all_local: Vec<blood.drive_core.PkgFound>
+    priv had_lock: bool
+    priv prior_text: str
+    priv prior_lock: blood.drive_core.PackageLock
+    priv ws_guards: Vec<PkgFileGuard>
+    priv exp_dirs: Option<Vec<str>>
+}
+
+priv fn pkg_cli_prepare_remove_with(
+    manifest_path: str,
+    ws_root: str,
+    lock_path: str,
+    req: PkgRemoveRequest,
+    capture_guards: bool,
+) -> PkgRemovePrepared needs { blood.drive_core.ManifestWorkspaceReader } fails { PkgFault } {
+    let orig_text = pkg_cli_read_manifest_text_with(manifest_path)?
+    let orig_manifest = pkg_cli_bytes(orig_text)
+    let field = if req.test_only { blood.drive_core.DepListField.TestDeps } else { blood.drive_core.DepListField.Deps }
+    let outcome = try { blood.drive_core.manifest_remove_dep(orig_text, req.name, field)? } catch {
+        blood.Rejected { diags } => fail pkg_cli_rejected_err(manifest_path, orig_text, diags, "not a `Package { .. }` value")
+        err => fail pkg_cli_manifest_err(manifest_path, orig_text, err)
+    }
+    if !outcome.changed {
+        let orig_pkg = pkg_cli_decode_manifest(manifest_path, orig_text, "not a `Package { .. }` value")?
+        if !req.test_only {
+            if pkg_cli_has_dep(orig_pkg.test_deps, req.name) {
+                fail PkgFault { why: "dependency '${req.name}' is in test_deps, not deps; pass --test to remove it" }
+            }
+            fail PkgFault { why: "dependency '${req.name}' not found in deps of $manifest_path" }
+        }
+        if pkg_cli_has_dep(orig_pkg.deps, req.name) {
+            fail PkgFault { why: "dependency '${req.name}' is in deps, not test_deps; omit --test to remove it" }
+        }
+        fail PkgFault { why: "dependency '${req.name}' not found in test_deps of $manifest_path" }
+    }
+    let edited_pkg = pkg_cli_decode_manifest(manifest_path, outcome.text, "edited manifest is not a `Package { .. }` value")?
+    let snap = pkg_cli_workspace_snapshot(ws_root, manifest_path, orig_text)?
+    let in_ws = snap.vouched
+    let before_members = snap.found.clone()
+    let root_name = snap.root_name.clone()
+    let ws_override = try {
+        blood.drive_core.manifest_workspace_override_snapshot(ws_root, snap, manifest_path, edited_pkg)?
+    } catch {
+        err => fail pkg_workspace_fault(err)
+    }
+    let all_local = blood.drive_core.manifest_all_local(ws_override.found, ws_override.root_pkg)
+    let (had_lock, prior_text, prior_lock) = pkg_cli_read_opt_lock_with(lock_path)?
+    let (ws_guards, exp_dirs): (Vec<PkgFileGuard>, Option<Vec<str>>) = if capture_guards {
+        pkg_cli_guards_from_snapshot(snap, [manifest_path.clone(), lock_path.clone()])
+    } else {
+        ([], Option.None)
+    }
+    PkgRemovePrepared { orig_manifest, in_ws, before_members, root_name, outcome, ws_override, all_local, had_lock, prior_text, prior_lock, ws_guards, exp_dirs }
+}
+
+priv fn pkg_cli_prepare_remove(
+    manifest_path: str,
+    ws_root: str,
+    lock_path: str,
+    req: PkgRemoveRequest,
+    capture_guards: bool,
+) -> PkgRemovePrepared needs { std.os.Libc } fails { PkgFault } {
+    provide { blood.drive_core.SystemManifestWorkspaceReader } {
+        pkg_cli_prepare_remove_with(manifest_path, ws_root, lock_path, req, capture_guards)?
+    }
+}
+
+priv fn exec_pkg_remove(start_dir: str, req: PkgRemoveRequest, frozen: bool, offline: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    if frozen {
+        return pkg_cli_err("remove", fmt, "cannot run `blood pkg remove` with --frozen")
+    }
+    try {
+        let (_, manifest_path, ws_root, lock_path) = pkg_cli_locate_target(start_dir)?
+        let prep = if req.dry_run {
+            pkg_cli_prepare_remove(manifest_path, ws_root, lock_path, req, false)?
+        } else {
+            pkg_with_commit_lock<PkgRemovePrepared>(ws_root, || { pkg_cli_prepare_remove(manifest_path, ws_root, lock_path, req, true)? })?
+        }
+        let orig_manifest = prep.orig_manifest
+        let in_ws = prep.in_ws
+        let before_members = prep.before_members
+        let root_name = prep.root_name
+        let outcome = prep.outcome
+        let ws_override = prep.ws_override
+        let all_local = prep.all_local
+        let had_lock = prep.had_lock
+        let prior_text = prep.prior_text
+        let prior_lock = prep.prior_lock
+        let ws_guards = prep.ws_guards
+        let exp_dirs = prep.exp_dirs
+        let root_entry = pkg_cli_root_entry(ws_override.root_pkg)
+        let local_deficits = try {
+            blood.drive_core.manifest_validate_local_graph(ws_override, Option.None, false, [])?
+        } catch {
+            err => fail pkg_workspace_fault(err)
+        }
+        let cache_access: blood.host.CacheAccess = if req.dry_run { .ReadOnly } else { .ReadWrite }
+        // PkgCheckouts pairs .ReadOnly with offline so online misses still check writability first.
+        let fetch_access: blood.host.CacheAccess = if offline { cache_access } else { .ReadWrite }
+        let cache = pkg_cache_root_for_op(ws_root, cache_access)?
+        if local_deficits.len() > 0 {
+            let issues = pkg_cli_replay_local_deficits(
+                ws_root, cache, before_members, ws_override, in_ws, root_name, root_entry,
+                prior_lock, offline, fetch_access, local_deficits, .None, false,
+            )?
+            let target_manifest = pkg_cli_member_manifest_path(ws_override.target_dir)
+            return pkg_cli_render_authority("remove", fmt, target_manifest, issues)
+        }
+        let edited_root = ws_override.grant.clone()
+        let after_local = ws_override.found.clone()
+        let target_dir = ws_override.target_dir.clone()
+        let orig_lock: Option<Vec<u8>> = if had_lock { Option.Some(pkg_cli_bytes(prior_text)) } else { Option.None }
+        let ffi_ctx = PkgFfiReachCtx {
+            enabled: true,
+            before_local: before_members,
+            after_local,
+            root_entry,
+            target_dir,
+            ws_override: Option.Some(ws_override),
+        }
+        let lock = match pkg_cli_resolve_and_gate(
+            "remove", edited_root, in_ws, all_local, root_name, cache, prior_lock, ws_root,
+            prior_lock, offline, req.dry_run, fetch_access, ffi_ctx, fmt,
+        )? {
+            PkgGateResult.Ready { lock, .. } => lock
+            PkgGateResult.Blocked { rendered } => return rendered
+        }
+        let new_lock_text = blood.drive_core.render_package_lock(lock)
+        let lock_changed = pkg_cli_lock_changed(orig_lock, prior_text, new_lock_text, lock)
+        let delta = if had_lock || lock_changed { pkg_cli_diff_lock(prior_lock, lock) } else { PkgLockDelta { added: [], updated: [], removed: [] } }
+        if !req.dry_run {
+            pkg_cli_commit_files(ws_root, manifest_path, .Some(orig_manifest), pkg_cli_bytes(outcome.text), outcome.changed, lock_path, orig_lock, pkg_cli_bytes(new_lock_text), lock_changed, ws_guards, exp_dirs)?
+        }
+        pkg_cli_render_mutate("remove", req.dry_run, outcome.changed, lock_changed, req.name, "", delta, fmt, false)
+    } catch {
+        PkgFault { why } => pkg_cli_err("remove", fmt, why)
+    }
+}
+
+priv fn exec_pkg_update(start_dir: str, req: PkgUpdateRequest, frozen: bool, offline: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    if frozen {
+        return pkg_cli_err("update", fmt, "cannot run `blood pkg update` with --frozen")
+    }
+    try {
+        let (ws_root, lock_path) = pkg_cli_locate_ws(start_dir)
+        let prep = if req.dry_run {
+            pkg_cli_snapshot_ws_and_lock(ws_root, lock_path, false)?
+        } else {
+            pkg_cli_require_manifest(ws_root)?
+            pkg_with_commit_lock<PkgWsLockSnapshot>(ws_root, || { pkg_cli_snapshot_ws_and_lock(ws_root, lock_path, true)? })?
+        }
+        let snap = prep.ws
+        let root = snap.grant
+        let had_lock = prep.had_lock
+        let prior_text = prep.prior_text
+        let prior_lock = prep.prior_lock
+        let ws_guards = prep.guards
+        let exp_dirs = prep.member_dirs
+        let orig_lock: Option<Vec<u8>> = if had_lock { Option.Some(pkg_cli_bytes(prior_text)) } else { Option.None }
+        let prior_for_resolve = match req.name {
+            Option.Some(target) => {
+                let exists = (pkg_locked_by_name(prior_lock, target) is Option.Some { .. })
+                    || (for d in root.deps { if pkg_dep_is_external(d.source) && d.name == target { break true } } else { false })
+                    || (for d in root.test_deps { if pkg_dep_is_external(d.source) && d.name == target { break true } } else { false })
+                if !exists {
+                    if pkg_cli_has_dep(root.deps, target) || pkg_cli_has_dep(root.test_deps, target) {
+                        fail PkgFault { why: "cannot update local dependency '$target' (not tracked in package.lock)" }
+                    }
+                    fail PkgFault { why: "dependency '$target' not found in package.blood or package.lock" }
+                }
+                let kept: Vec<blood.drive_core.LockedDep> = []
+                for d in prior_lock.deps {
+                    if d.name != target { kept.push(d.clone()) }
+                }
+                blood.drive_core.PackageLock { deps: kept, ..prior_lock.clone() }
+            }
+            Option.None => blood.drive_core.PackageLock {}
+        }
+        let fetch_access: blood.host.CacheAccess =
+            if req.dry_run && offline { .ReadOnly } else { .ReadWrite }
+        let cache = pkg_cache_root_for_op(ws_root, fetch_access)?
+        let ffi_ctx = PkgFfiReachCtx {
+            enabled: true,
+            before_local: snap.found.clone(),
+            after_local: snap.found,
+            root_entry: pkg_cli_root_entry(snap.root_pkg),
+        }
+        let (lock, after_ext, requested) = match pkg_cli_resolve_and_gate(
+            "update", root, snap.vouched, snap.all_local, snap.root_name, cache, prior_for_resolve,
+            ws_root, prior_lock, offline, req.dry_run, fetch_access, ffi_ctx, fmt,
+        )? {
+            PkgGateResult.Ready { lock, after_ext, requested } => (lock, after_ext, requested)
+            PkgGateResult.Blocked { rendered } => return rendered
+        }
+        let new_lock_text = blood.drive_core.render_package_lock(lock)
+        let lock_changed = pkg_cli_lock_changed(orig_lock, prior_text, new_lock_text, lock)
+        let delta = pkg_cli_diff_update(cache, root, prior_lock, lock, after_ext, requested)
+        if !req.dry_run && lock_changed {
+            pkg_cli_commit_files(ws_root, "", .None, [], false, lock_path, orig_lock, pkg_cli_bytes(new_lock_text), true, ws_guards, exp_dirs)?
+        }
+        let label = req.name ?? ""
+        pkg_cli_render_mutate("update", req.dry_run, false, lock_changed, label, "", delta, fmt, false)
+    } catch {
+        PkgFault { why } => pkg_cli_err("update", fmt, why)
+    }
+}
+
+priv fn pkg_cli_offline_manifest(cache: str, hash: str) -> Option<(str, blood.drive_core.PackageManifest)> needs { std.os.Libc } {
+    if cache == "" || !blood.drive_core.pkg_pin_hash_ok(hash) { return .None }
+    let .Some(dir) = (try pkg_cached(cache, hash)).ok() else { return .None }
+    let mpath = std.path.join_in(std.path.host_flavor(), dir, "package.blood")
+    let .Some(m) = (try pkg_read(mpath)).ok() else { return .None }
+    .Some((dir, m))
+}
+
+priv fn pkg_cli_readonly_cache(ws_root: str, lock: blood.drive_core.PackageLock) -> str needs { std.os.Libc } fails { PkgFault } {
+    if lock.deps.len() == 0 && blood.drive_core.env_text("BLOOD_PKG_CACHE") == "" { return "" }
+    pkg_cache_root_for(ws_root, .ReadOnly)?
+}
+
+priv fn pkg_cli_locked_children(cache: str, d: blood.drive_core.LockedDep) -> Vec<str> needs { std.os.Libc } {
+    if d.deps.len() > 0 { return d.deps.clone() }
+    match pkg_cli_offline_manifest(cache, d.hash) {
+        Option.Some((_, m)) => blood.drive_core.lock_names_sorted([c.name.clone() for c in m.deps])
+        Option.None => []
+    }
+}
+
+@derive(std.Json)
+priv struct PkgSourceJson {
+    priv kind: str
+    @std.Json(omit_empty: true) priv url: str = ""
+    @std.Json(omit_empty: true) priv tag: str = ""
+    @std.Json(omit_empty: true) priv branch: str = ""
+    @std.Json(omit_empty: true) priv rev: str = ""
+    @std.Json(omit_empty: true) priv commit: str = ""
+    @std.Json(omit_empty: true) priv path: str = ""
+    @std.Json(omit_empty: true) priv hash: str = ""
+}
+
+priv fn pkg_cli_source_json(d: blood.drive_core.LockedDep) -> PkgSourceJson {
+    let tag = if d.ref.starts_with("refs/tags/") { d.ref[10..d.ref.len()].clone() } else { "" }
+    let branch = if d.ref.starts_with("refs/heads/") { d.ref[11..d.ref.len()].clone() } else { "" }
+    let kind = if d.url != "" { "git" } else { "pinned" }
+    PkgSourceJson {
+        kind,
+        url: d.url.clone(),
+        tag,
+        branch,
+        rev: d.rev.clone(),
+        commit: d.commit.clone(),
+        path: d.path.clone(),
+        hash: d.hash.clone(),
+    }
+}
+
+priv fn pkg_cli_source_line(s: PkgSourceJson) -> str {
+    let parts: Vec<str> = []
+    if s.kind == "workspace" {
+        parts.push("workspace (${s.path})")
+    } else if s.kind == "path" {
+        parts.push("path (${s.path})")
+    } else {
+        if s.url != "" { parts.push(s.url.clone()) }
+        if s.tag != "" { parts.push("tag=${s.tag}") }
+        if s.branch != "" { parts.push("branch=${s.branch}") }
+        if s.rev != "" { parts.push("rev=${pkg_cli_short_rev(s.rev)}") }
+        if s.commit != "" && s.commit != s.rev { parts.push("commit=${pkg_cli_short_rev(s.commit)}") }
+        if s.path != "" { parts.push("path=${s.path}") }
+        if s.hash != "" { parts.push(s.hash.clone()) }
+    }
+    std.text.join(parts, ", ")
+}
+
+priv struct PkgGraphEdge {
+    priv to: str
+    priv test_only: bool
+}
+
+@derive(std.Json)
+priv struct PkgWhyHopJson {
+    priv name: str
+    priv test_only: bool
+}
+
+@derive(std.Json)
+priv struct PkgWhyChainJson {
+    priv test_only: bool
+    priv nodes: Vec<str>
+    priv hops: Vec<PkgWhyHopJson>
+}
+
+@derive(std.Json)
+priv struct PkgWhyJson {
+    priv ok: bool
+    priv command: str
+    priv name: str
+    priv version: str
+    priv source: PkgSourceJson
+    priv test_only: bool
+    priv caps: Vec<str>
+    priv allow_ffi: bool
+    @std.Json(omit_empty: true) priv allow_callbacks: Vec<str> = []
+    priv chains: Vec<PkgWhyChainJson>
+}
+
+priv fn pkg_cli_add_waiter(mut waiters: Map<str, Set<str>>, key: str, waiter: str) {
+    let slot = waiters.ensure_str<Set<str>>(key, Set.new<str>())
+    waiters.with_value_mut(slot, |mut ws| { let _ = ws.insert_str_view(waiter) })
+}
+
+priv fn pkg_cli_unblock(start: str, mut blocked: Set<str>, mut waiters: Map<str, Set<str>>) {
+    if !blocked.contains_str(start) { return }
+    let stack: Vec<str> = [start.clone()]
+    while stack.try_pop() is Option.Some(u) {
+        if !blocked.remove(u) { continue }
+        let Option.Some(slot) = waiters.index_of_str_opt(u) else { continue }
+        for w in waiters.values_view()[slot].items_view() {
+            if blocked.contains_str(w) { stack.push(w.clone()) }
+        }
+        waiters.with_value_mut(slot, |mut ws| { ws.clear() })
+    }
+}
+
+/// Enumerates simple dependency chains from `cur` to `target` in edge order without cloning
+/// adjacency lists or path prefixes. Maintains blocked and waiter sets so subgraphs with no
+/// simple path to `target` avoiding the active prefix (both dead DAGs and cycle-blocked
+/// diamonds) are explored at most once per unblocked ancestor rather than exponentially.
+priv fn pkg_cli_dfs_chains_inner(
+    adj: Map<str, Vec<PkgGraphEdge>>,
+    cur: str,
+    target: str,
+    mut nodes: Vec<str>,
+    mut hops: Vec<PkgWhyHopJson>,
+    via_test: bool,
+    mut blocked: Set<str>,
+    mut waiters: Map<str, Set<str>>,
+    mut out: Vec<PkgWhyChainJson>,
+) -> bool {
+    if out.len() >= PKG_WHY_MAX_CHAINS { return false }
+    let Option.Some(edges) = adj.get_view_str(cur) else { return false }
+    let prev_nodes = nodes.len()
+    let prev_hops = hops.len()
+    let found = false
+    for i in 0..edges.len() {
+        if out.len() >= PKG_WHY_MAX_CHAINS { return found }
+        let next_name = edges[i].to
+        if blocked.contains_str(next_name) { continue }
+        let edge_test = edges[i].test_only
+        let next_test = via_test || edge_test
+        nodes.push(next_name.clone())
+        hops.push(PkgWhyHopJson { name: next_name.clone(), test_only: edge_test })
+        if next_name == target {
+            out.push(PkgWhyChainJson { test_only: next_test, nodes: nodes.clone(), hops: hops.clone() })
+            found = true
+        } else {
+            let _ = blocked.insert_str_view(next_name)
+            if pkg_cli_dfs_chains_inner(adj, next_name.clone(), target, mut nodes, mut hops, next_test, mut blocked, mut waiters, mut out) {
+                found = true
+            }
+        }
+        hops.truncate(prev_hops)
+        nodes.truncate(prev_nodes)
+    }
+    if out.len() >= PKG_WHY_MAX_CHAINS { return found }
+    if found {
+        pkg_cli_unblock(cur, mut blocked, mut waiters)
+    } else {
+        for i in 0..edges.len() {
+            let next_name = edges[i].to
+            if next_name != target && next_name != cur {
+                pkg_cli_add_waiter(mut waiters, next_name, cur)
+            }
+        }
+    }
+    found
+}
+
+priv fn pkg_cli_find_member(members: Vec<blood.drive_core.PkgFound>, name: str) -> Option<blood.drive_core.PkgFound> {
+    for m in members {
+        if m.manifest.name == name { return Option.Some(m.clone()) }
+    }
+    Option.None
+}
+
+priv fn pkg_cli_dep_target(
+    members: Vec<blood.drive_core.PkgFound>,
+    from: str,
+    d: blood.drive_core.DepSpec,
+) -> str {
+    match blood.drive_core.pkg_dep_target_index(members, from, d) {
+        .Some(idx) => members[idx].manifest.name.clone()
+        .None => d.name.clone()
+    }
+}
+
+/// Sorted, deduplicated dependency names; resolves workspace `.Path` edges against `members` (`[]` for external).
+priv fn pkg_cli_dep_names(
+    members: Vec<blood.drive_core.PkgFound>,
+    from: str,
+    deps: Vec<blood.drive_core.DepSpec>,
+) -> Vec<str> {
+    blood.drive_core.lock_names_sorted([pkg_cli_dep_target(members, from, d) for d in deps])
+}
+
+priv fn exec_pkg_why(start_dir: str, name: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    try {
+        let (ws_root, lock_path) = pkg_cli_locate_ws(start_dir)
+        let disk = blood.drive_core.system_disk()
+        let (_, members, _) = try { blood.drive_core.manifest_workspace_members(mut disk, ws_root)? } catch {
+            err => fail pkg_workspace_fault(err)
+        }
+        let (had_lock, _, lock) = pkg_cli_read_opt_lock(lock_path)?
+        let locked = pkg_locked_by_name(lock, name)
+        let member = pkg_cli_find_member(members, name)
+        if locked is Option.None && member is Option.None {
+            if !had_lock {
+                fail PkgFault { why: "dependency '$name' not found (no package.lock present; run `blood pkg lock` first)" }
+            }
+            fail PkgFault { why: "dependency '$name' not found in package.lock or workspace" }
+        }
+        let cache = pkg_cli_readonly_cache(ws_root, lock)?
+        let adj = Map.new<str, Vec<PkgGraphEdge>>()
+        let has_target_in = false
+        for m in members {
+            let edges: Vec<PkgGraphEdge> = []
+            let seen_deps = Set.new<str>()
+            for d in m.manifest.deps {
+                let to = pkg_cli_dep_target(members, m.dir, d)
+                if !seen_deps.insert_str_view(to) { continue }
+                if to == name { has_target_in = true }
+                edges.push(PkgGraphEdge { to, test_only: false })
+            }
+            let seen_test = Set.new<str>()
+            for d in m.manifest.test_deps {
+                let to = pkg_cli_dep_target(members, m.dir, d)
+                if !seen_test.insert_str_view(to) { continue }
+                if to == name { has_target_in = true }
+                edges.push(PkgGraphEdge { to, test_only: true })
+            }
+            adj.insert(m.manifest.name.clone(), edges)
+        }
+        for d in lock.deps {
+            if adj.contains_str(d.name) { continue }
+            let children = pkg_cli_locked_children(cache, d)
+            let edges: Vec<PkgGraphEdge> = []
+            for c in children {
+                if c == name { has_target_in = true }
+                edges.push(PkgGraphEdge { to: c.clone(), test_only: false })
+            }
+            adj.insert(d.name.clone(), edges)
+        }
+        let chains: Vec<PkgWhyChainJson> = []
+        let blocked = Set.new<str>()
+        let waiters = Map.new<str, Set<str>>()
+        for m in members {
+            if m.manifest.name == name {
+                chains.push(PkgWhyChainJson { test_only: false, nodes: [m.manifest.name.clone()], hops: [] })
+                continue
+            }
+            if !has_target_in || chains.len() >= PKG_WHY_MAX_CHAINS || blocked.contains_str(m.manifest.name) {
+                continue
+            }
+            let nodes: Vec<str> = [m.manifest.name.clone()]
+            let hops: Vec<PkgWhyHopJson> = []
+            let _ = blocked.insert_str_view(m.manifest.name)
+            let _ = pkg_cli_dfs_chains_inner(adj, m.manifest.name, name, mut nodes, mut hops, false, mut blocked, mut waiters, mut chains)
+        }
+        let (version, source, test_only, caps, allow_ffi, allow_callbacks): (str, PkgSourceJson, bool, Vec<str>, bool, Vec<str>) = match locked {
+            Option.Some(d) => (
+                d.version.clone(),
+                pkg_cli_source_json(d),
+                d.test_only,
+                pkg_cli_caps_words(d.caps),
+                d.allow_ffi,
+                d.allow_callbacks.clone(),
+            )
+            Option.None => {
+                let Option.Some(m) = member else { fail PkgFault { why: "dependency '$name' not found" } }
+                let mcaps = match m.manifest.caps {
+                    Option.Some(cs) => pkg_cli_caps_words(cs)
+                    Option.None => []
+                }
+                (
+                    m.manifest.version.clone(),
+                    PkgSourceJson { kind: "workspace", path: m.dir.clone() },
+                    false,
+                    mcaps,
+                    m.manifest.ffi is Option.Some { .. },
+                    [],
+                )
+            }
+        }
+        let info = PkgWhyJson {
+            ok: true,
+            command: "why",
+            name: name.clone(),
+            version,
+            source,
+            test_only,
+            caps,
+            allow_ffi,
+            allow_callbacks,
+            chains,
+        }
+        if fmt is .Json {
+            return blood.diag.Rendered.json(info, 0)
+        }
+        let out = if info.version != "" { "${info.name} ${info.version}\n" } else { "${info.name}\n" }
+        out.push("  source: ${pkg_cli_source_line(info.source)}\n")
+        if info.test_only { out.push("  test_only: true\n") }
+        let cap_items: Vec<str> = [".$cap" for cap in info.caps]
+        out.push("  caps: [${std.text.join(cap_items, ", ")}]\n")
+        out.push("  allow_ffi: ${info.allow_ffi}\n")
+        if info.allow_callbacks.len() > 0 {
+            out.push("  allow_callbacks: [${std.text.join(info.allow_callbacks, ", ")}]\n")
+        }
+        if info.chains.len() == 0 {
+            out.push("  chains: (none reachable)\n")
+        } else {
+            out.push("  chains:\n")
+            for chain in info.chains {
+                out.push("    ${pkg_why_chain_line(chain)}\n")
+            }
+        }
+        let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty { .Some(build_pkg_why_doc(info)) } else { .None }
+        blood.diag.Rendered { text: out, code: 0, doc }
+    } catch {
+        PkgFault { why } => pkg_cli_err("why", fmt, why)
+    }
+}
+
+priv fn pkg_why_chain_line(chain: PkgWhyChainJson) -> str {
+    let line = if chain.nodes.len() > 0 { chain.nodes[0].clone() } else { "" }
+    for hop in chain.hops {
+        if hop.test_only { line.push(" -[test]-> ${hop.name}") }
+        else { line.push(" -> ${hop.name}") }
+    }
+    line
+}
+
+@derive(std.Json)
+priv struct PkgInfoJson {
+    priv ok: bool
+    priv command: str
+    priv name: str
+    priv version: str
+    priv source: PkgSourceJson
+    priv test_only: bool
+    priv deps: Vec<str>
+    @std.Json(omit_empty: true) priv test_deps: Vec<str> = []
+    priv caps: Vec<str>
+    priv allow_ffi: bool
+    @std.Json(omit_empty: true) priv allow_callbacks: Vec<str> = []
+    priv cached: bool
+    @std.Json(omit_empty: true) priv cache_path: str = ""
+    @std.Json(omit_empty: true) priv src: str = ""
+    @std.Json(omit_empty: true) priv entry: str = ""
+    @std.Json(omit_empty: true) priv ffi_summary: str = ""
+}
+
+priv fn exec_pkg_info(start_dir: str, name: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    try {
+        let (ws_root, lock_path) = pkg_cli_locate_ws(start_dir)
+        let disk = blood.drive_core.system_disk()
+        let (_, members, _) = try { blood.drive_core.manifest_workspace_members(mut disk, ws_root)? } catch {
+            err => fail pkg_workspace_fault(err)
+        }
+        let (_, _, lock) = pkg_cli_read_opt_lock(lock_path)?
+        let cache = pkg_cli_readonly_cache(ws_root, lock)?
+        let info = match pkg_locked_by_name(lock, name) {
+            Option.Some(d) => {
+                let offline_m = pkg_cli_offline_manifest(cache, d.hash)
+                let (cached, cache_path, src, entry, ffi_summary, deps, test_deps): (bool, str, str, str, str, Vec<str>, Vec<str>) = match offline_m {
+                    .Some((dir, m)) => {
+                        let fs = match m.ffi {
+                            Option.Some(ffi) => blood.drive_core.pkg_ffi_summary(ffi)
+                            Option.None => ""
+                        }
+                        let dep_names = if d.deps.len() > 0 { d.deps.clone() } else { pkg_cli_dep_names([], "", m.deps) }
+                        let test_dep_names = pkg_cli_dep_names([], "", m.test_deps)
+                        (true, dir, m.src.clone(), m.entry.clone(), fs, dep_names, test_dep_names)
+                    }
+                    .None => (false, "", "", "", "", d.deps.clone(), [])
+                }
+                PkgInfoJson {
+                    ok: true,
+                    command: "info",
+                    name: d.name.clone(),
+                    version: d.version.clone(),
+                    source: pkg_cli_source_json(d),
+                    test_only: d.test_only,
+                    deps,
+                    test_deps,
+                    caps: pkg_cli_caps_words(d.caps),
+                    allow_ffi: d.allow_ffi,
+                    allow_callbacks: d.allow_callbacks.clone(),
+                    cached,
+                    cache_path,
+                    src,
+                    entry,
+                    ffi_summary,
+                }
+            }
+            Option.None => {
+                let Option.Some(m) = pkg_cli_find_member(members, name) else {
+                    fail PkgFault { why: "package '$name' not found in package.lock or workspace" }
+                }
+                let mcaps = match m.manifest.caps {
+                    Option.Some(cs) => pkg_cli_caps_words(cs)
+                    Option.None => []
+                }
+                let fs = match m.manifest.ffi {
+                    Option.Some(ffi) => blood.drive_core.pkg_ffi_summary(ffi)
+                    Option.None => ""
+                }
+                PkgInfoJson {
+                    ok: true,
+                    command: "info",
+                    name: m.manifest.name.clone(),
+                    version: m.manifest.version.clone(),
+                    source: PkgSourceJson { kind: "workspace", path: m.dir.clone() },
+                    test_only: false,
+                    deps: pkg_cli_dep_names(members, m.dir, m.manifest.deps),
+                    test_deps: pkg_cli_dep_names(members, m.dir, m.manifest.test_deps),
+                    caps: mcaps,
+                    allow_ffi: m.manifest.ffi is Option.Some { .. },
+                    allow_callbacks: [],
+                    cached: false,
+                    cache_path: "",
+                    src: m.manifest.src.clone(),
+                    entry: m.manifest.entry.clone(),
+                    ffi_summary: fs,
+                }
+            }
+        }
+        if fmt is blood.diag.RenderFormat.Json {
+            return blood.diag.Rendered.json(info, 0u8)
+        }
+        let out = if info.version != "" { "${info.name} ${info.version}\n" } else { "${info.name}\n" }
+        out.push("  source: ${pkg_cli_source_line(info.source)}\n")
+        if info.test_only { out.push("  test_only: true\n") }
+        out.push("  deps: [${std.text.join(info.deps, ", ")}]\n")
+        if info.test_deps.len() > 0 {
+            out.push("  test_deps: [${std.text.join(info.test_deps, ", ")}]\n")
+        }
+        let cap_items: Vec<str> = [".$c" for c in info.caps]
+        out.push("  caps: [${std.text.join(cap_items, ", ")}]\n")
+        out.push("  allow_ffi: ${info.allow_ffi}\n")
+        if info.allow_callbacks.len() > 0 {
+            out.push("  allow_callbacks: [${std.text.join(info.allow_callbacks, ", ")}]\n")
+        }
+        if info.cached {
+            out.push("  cached: ${info.cache_path}\n")
+        }
+        if info.src != "" { out.push("  src: ${info.src}\n") }
+        if info.entry != "" { out.push("  entry: ${info.entry}\n") }
+        if info.ffi_summary != "" { out.push("  ffi: ${info.ffi_summary}\n") }
+        let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty { .Some(build_pkg_info_doc(info)) } else { .None }
+        blood.diag.Rendered { text: out, code: 0, doc }
+    } catch {
+        PkgFault { why } => pkg_cli_err("info", fmt, why)
+    }
+}
+
+/// Dispatch `add`, `remove`, `update`, `why`, `info`, and `search` starting from `start_dir`.
+priv fn exec_pkg_cli_from(start_dir: str, req: PkgRequest, frozen: bool, offline: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    match req {
+        PkgRequest.Add { req: r } => exec_pkg_add(start_dir, r, frozen, offline, fmt)
+        PkgRequest.Remove { req: r } => exec_pkg_remove(start_dir, r, frozen, offline, fmt)
+        PkgRequest.Update { req: r } => exec_pkg_update(start_dir, r, frozen, offline, fmt)
+        PkgRequest.Why { name } => exec_pkg_why(start_dir, name, fmt)
+        PkgRequest.Info { name } => exec_pkg_info(start_dir, name, fmt)
+        PkgRequest.Search { query } => exec_pkg_search(query, fmt)
+        PkgRequest.Lock | PkgRequest.Fetch => exec_pkg_from_with_opts(start_dir, req, frozen, offline, fmt)
+    }
+}

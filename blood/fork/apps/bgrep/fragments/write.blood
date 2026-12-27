@@ -1,0 +1,566 @@
+/// Fragment accumulation, probing, `DirSnap` recording/probing, and atomic cache persistence.
+namespace bgrep
+
+priv fn push_row_v2(
+    mut dst: std.bytes.Bytes, ino: u64, modified: u64, changed: u64, size_flags: u32,
+    valid_slots: u16, bits: [u32; 8],
+) {
+    let tag: u16 = compute_row_tag(
+        ino, modified, changed, size_flags, valid_slots,
+        bits[0], bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7],
+    )
+    dst.push_u64_le(ino)
+    dst.push_u64_le(modified)
+    dst.push_u64_le(changed)
+    dst.push_u32_le(size_flags)
+    dst.push_u16_le(valid_slots)
+    dst.push_u16_le(tag)
+    for s in 0..FRAG_MAX_SLOTS { dst.push_u32_le(bits[s]) }
+}
+
+/// Streaming trigram accumulator for huge (`>= WALKED_WHOLE_MAX`) files processed line-chunk by
+/// line-chunk. Because `safe_lit_span` excludes `\n`, trigrams never cross a line boundary.
+@derive(Copy)
+pub struct FragmentAccum {
+    active: bool = false,
+    valid: u16 = 0u16,
+    need_mask: u16 = 0u16,
+    bits: [u32; 8] = [0u32; 8],
+}
+
+pub fn FragmentAccum.begin(c: FragmentCache, frag_bytes: [u8], existing_pos: u64) -> FragmentAccum {
+    let valid: u16 = 0u16
+    let bits: [u32; 8] = [0u32; 8]
+    if existing_pos > 0 && existing_pos + ROW_V2 <= frag_bytes.len {
+        valid = (std.bytes.load_u32_le(frag_bytes, existing_pos + 28) & 0xFFFFu32).to_u16() & (0xFFFFu16 ^ c.evicted_mask)
+        for s in 0..FRAG_MAX_SLOTS {
+            if (valid & (1u16 << s.to_u16())) != 0u16 {
+                bits[s] = std.bytes.load_u32_le(frag_bytes, existing_pos + 32 + s * 4)
+            }
+        }
+    }
+    let need_mask: u16 = 0u16
+    let n: u64 = c.plan.count.to_u64()
+    for i in 0..n {
+        let s: u16 = c.plan.reqs[i].slot.to_u16()
+        let bit: u16 = 1u16 << s
+        if (valid & bit) == 0u16 { need_mask |= bit }
+    }
+    FragmentAccum { active: true, valid, need_mask, bits }
+}
+
+pub fn FragmentAccum.feed(mut acc: FragmentAccum, c: FragmentCache, chunk: [u8]) {
+    if !acc.active || acc.need_mask == 0u16 || chunk.len < 3 { return }
+    let n: u64 = c.plan.count.to_u64()
+    for i in 0..n {
+        let s: u64 = c.plan.reqs[i].slot.to_u64()
+        let bit: u16 = 1u16 << s.to_u16()
+        if (acc.need_mask & bit) != 0u16 {
+            acc.bits[s] = acc.bits[s] | partition_bits32(chunk, c.plan.reqs[i].desc)
+        }
+    }
+}
+
+pub fn FragmentAccum.commit(acc: FragmentAccum, mut log: FragmentLog, k: FragmentKey) {
+    if !acc.active || log.rows.len() >= ROW_V2 * MAX_ROWS_V2 { return }
+    let valid: u16 = acc.valid | acc.need_mask
+    push_row_v2(mut log.rows, k.ino, k.modified, k.changed, k.size, valid, acc.bits)
+    log.dirty = true
+}
+
+pub fn learn_fragment_row(
+    c: FragmentCache, frag_bytes: [u8], mut log: FragmentLog, k: FragmentKey,
+    existing_pos: u64, data: [u8], binary: bool,
+) {
+    if log.rows.len() >= ROW_V2 * MAX_ROWS_V2 { return }
+    let size_flags: u32 = if binary { k.size | BINARY_ROW } else { k.size }
+    let valid: u16 = 0u16
+    let bits: [u32; 8] = [0u32; 8]
+    if !binary {
+        if existing_pos > 0 && existing_pos + ROW_V2 <= frag_bytes.len {
+            valid = (std.bytes.load_u32_le(frag_bytes, existing_pos + 28) & 0xFFFFu32).to_u16() & (0xFFFFu16 ^ c.evicted_mask)
+            for s in 0..FRAG_MAX_SLOTS {
+                if (valid & (1u16 << s.to_u16())) != 0u16 {
+                    bits[s] = std.bytes.load_u32_le(frag_bytes, existing_pos + 32 + s * 4)
+                }
+            }
+        }
+        let n: u64 = c.plan.count.to_u64()
+        for i in 0..n {
+            let s: u64 = c.plan.reqs[i].slot.to_u64()
+            let bit: u16 = 1u16 << s.to_u16()
+            if (valid & bit) == 0u16 {
+                bits[s] = partition_bits32(data, c.plan.reqs[i].desc)
+                valid |= bit
+            }
+        }
+    }
+    push_row_v2(mut log.rows, k.ino, k.modified, k.changed, size_flags, valid, bits)
+    log.dirty = true
+}
+
+@derive(Copy)
+pub enum FragmentProbe {
+    Skip,
+    Search,
+    Learn { existing_pos: u64 },
+}
+
+pub fn probe_fragments(
+    c: FragmentCache, frag_bytes: [u8], dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64,
+) -> FragmentProbe needs { std.os.Libc } {
+    if !c.has_loaded || c.table_len == 0 || frag_bytes.len == 0 { return .Learn { existing_pos: 0 } }
+    let st = std.sys.zero_stat()
+    if (try dir.fstatat_in(names, off, len, mut st, std.os.AT_SYMLINK_NOFOLLOW)) is .Err(_) { return .Search }
+    let .Some(k) = fragment_key(c, st) else { return .Search }
+    if k.modified >= c.written || k.changed >= c.written || k.modified >= c.header_before || k.changed >= c.header_before {
+        return .Learn { existing_pos: 0 }
+    }
+    let mask: u64 = c.table_mask
+    let i: u64 = slot_idx(k.ino, mask)
+    for _probe in 0..32 {
+        let entry: u32 = std.bytes.load_u32_le(frag_bytes, HEADER_V2 + i * 4)
+        if entry == 0u32 { break }
+        if entry.to_u64() > c.row_count { return .Learn { existing_pos: 0 } }
+        let p: u64 = c.rows_off + (entry.to_u64() - 1) * ROW_V2
+        if p + ROW_V2 > frag_bytes.len { return .Learn { existing_pos: 0 } }
+        if std.bytes.load_u64_le(frag_bytes, p) == k.ino {
+            if std.bytes.load_u64_le(frag_bytes, p + 8) == k.modified
+                && std.bytes.load_u64_le(frag_bytes, p + 16) == k.changed
+                && (std.bytes.load_u32_le(frag_bytes, p + 24) & (BINARY_ROW - 1)) == k.size
+                && row_tag_ok(frag_bytes, p)
+            {
+                if (std.bytes.load_u32_le(frag_bytes, p + 24) & BINARY_ROW) != 0u32 { return .Skip }
+                let valid: u16 = (std.bytes.load_u32_le(frag_bytes, p + 28) & 0xFFFFu32).to_u16() & (0xFFFFu16 ^ c.evicted_mask)
+                let n: u64 = c.plan.count.to_u64()
+                if c.plan.is_and {
+                    let missing: bool = false
+                    for r in 0..n {
+                        let req: TrigramReq = c.plan.reqs[r]
+                        let s: u64 = req.slot.to_u64()
+                        if (valid & (1u16 << s.to_u16())) != 0u16 {
+                            if (std.bytes.load_u32_le(frag_bytes, p + 32 + s * 4) & req.bit) == 0u32 {
+                                return .Skip
+                            }
+                        } else {
+                            missing = true
+                        }
+                    }
+                    return if missing { .Learn { existing_pos: p } } else { .Search }
+                } else {
+                    let missing: bool = false
+                    let any_hit: bool = false
+                    for r in 0..n {
+                        let req: TrigramReq = c.plan.reqs[r]
+                        let s: u64 = req.slot.to_u64()
+                        if (valid & (1u16 << s.to_u16())) != 0u16 {
+                            if (std.bytes.load_u32_le(frag_bytes, p + 32 + s * 4) & req.bit) != 0u32 {
+                                any_hit = true
+                            }
+                        } else {
+                            missing = true
+                        }
+                    }
+                    if missing { return .Learn { existing_pos: p } }
+                    return if any_hit { .Search } else { .Skip }
+                }
+            }
+            return .Learn { existing_pos: 0 }
+        }
+        i = (i + 1) & mask
+    }
+    .Learn { existing_pos: 0 }
+}
+
+// ============================================================================
+// DirSnap probe & record
+// ============================================================================
+
+/// Attempts to satisfy a clean subdirectory listing from the mmap'd DirSnap section by verifying
+/// the open directory's live `(dev, ino, mtime_ns, ctime_ns)`. On hit, populates `names`, `subs`,
+/// and `kept_files` (pre-sorted by `d_ino`) and returns `true`, skipping `getdents64` and globbing.
+/// On any `false` return, `subs` and `kept_files` are cleared so callers never observe stale or
+/// partial snapshot entries.
+pub fn probe_dir_snap(
+    c: FragmentCache, frag_bytes: [u8], dir: std.os.DirFd, dig_sig: u64,
+    mut names: std.bytes.Bytes, mut subs: Vec<walk.RawDirItem>, mut kept_files: Vec<walk.RawDirItem>,
+) -> bool needs { std.os.Libc } {
+    subs.clear()
+    kept_files.clear()
+    if !c.dir_has_loaded || !c.dir_snap_ok || c.dir_table_len == 0 || frag_bytes.len == 0 { return false }
+    let .Some(st) = (try dir.borrow().fstat()).ok() else { return false }
+    if std.sys.stat_dev(st) != c.root.dev || (std.sys.stat_mode(st) & 0xf000u16) != 0x4000u16 { return false }
+    let ino: u64 = std.sys.stat_ino(st)
+    if ino == 0 { return false }
+    let .Some(mtime) = stamp(std.sys.stat_mtime(st)) else { return false }
+    let .Some(ctime) = stamp(std.sys.stat_ctime(st)) else { return false }
+    if mtime >= c.before || ctime >= c.before || mtime >= c.written || ctime >= c.written
+        || mtime >= c.header_before || ctime >= c.header_before { return false }
+    let tab_off: u64 = c.dir_section_off + DIR_HEADER
+    let mask: u64 = c.dir_table_mask
+    let i: u64 = slot_idx(ino, mask)
+    for _probe in 0..32 {
+        let entry: u32 = std.bytes.load_u32_le(frag_bytes, tab_off + i * 4)
+        if entry == 0u32 { return false }
+        let p: u64 = c.dir_blob_off + (entry.to_u64() - 1)
+        if p + DIR_REC_HDR > c.dir_blob_end { return false }
+        if std.bytes.load_u64_le(frag_bytes, p) == ino {
+            if std.bytes.load_u64_le(frag_bytes, p + 8) != mtime
+                || std.bytes.load_u64_le(frag_bytes, p + 16) != ctime
+                || std.bytes.load_u64_le(frag_bytes, p + 24) != dig_sig
+            {
+                return false
+            }
+            let n_subs: u32 = std.bytes.load_u32_le(frag_bytes, p + 32)
+            let n_files: u32 = std.bytes.load_u32_le(frag_bytes, p + 36)
+            let names_len: u32 = std.bytes.load_u32_le(frag_bytes, p + 40)
+            let tag: u32 = std.bytes.load_u32_le(frag_bytes, p + 44)
+            let pay_start: u64 = p + DIR_REC_HDR
+            let pay_end: u64 = pay_start + names_len.to_u64()
+            if pay_end > c.dir_blob_end { return false }
+            let payload: [u8] = frag_bytes[pay_start..pay_end]
+            if compute_dir_tag(ino, mtime, ctime, dig_sig, n_subs, n_files, names_len, payload) != tag { return false }
+            let cur: u64 = 0
+            for _s in 0..n_subs.to_u64() {
+                if cur >= payload.len { subs.clear(); kept_files.clear(); return false }
+                let z: u64 = std.bytes.find_byte(payload, cur, payload.len, 0u8)
+                if z >= payload.len || z == cur { subs.clear(); kept_files.clear(); return false }
+                subs.push(walk.RawDirItem { off: cur.to_u32(), len: (z - cur).to_u32(), kind: std.sys.FileKind.Dir })
+                cur = z + 1
+            }
+            for _f in 0..n_files.to_u64() {
+                if cur >= payload.len { subs.clear(); kept_files.clear(); return false }
+                let z: u64 = std.bytes.find_byte(payload, cur, payload.len, 0u8)
+                if z >= payload.len || z == cur { subs.clear(); kept_files.clear(); return false }
+                kept_files.push(walk.RawDirItem { off: cur.to_u32(), len: (z - cur).to_u32(), kind: std.sys.FileKind.File })
+                cur = z + 1
+            }
+            if cur != payload.len { subs.clear(); kept_files.clear(); return false }
+            names.clear()
+            names.push_bytes(payload)
+            return true
+        }
+        i = (i + 1) & mask
+    }
+    false
+}
+
+/// Records one clean directory's filtered children (`subs` + `DT_REG` `kept_files`) into `log.dir_rows`.
+pub fn record_dir_snap(
+    c: FragmentCache, mut log: FragmentLog, dir: std.os.DirFd, dig_sig: u64,
+    names: std.bytes.Bytes, subs: [walk.RawDirItem], kept_files: [walk.RawDirItem],
+) needs { std.os.Libc } {
+    if !c.dir_snap_ok || log.dir_rows.len() >= MAX_DIR_BLOB_V2 { return }
+    let .Some(st) = (try dir.borrow().fstat()).ok() else { return }
+    if std.sys.stat_dev(st) != c.root.dev || (std.sys.stat_mode(st) & 0xf000u16) != 0x4000u16 { return }
+    let ino: u64 = std.sys.stat_ino(st)
+    if ino == 0 { return }
+    let .Some(mtime) = stamp(std.sys.stat_mtime(st)) else { return }
+    let .Some(ctime) = stamp(std.sys.stat_ctime(st)) else { return }
+    if mtime >= c.before || ctime >= c.before { return }
+    for sp in kept_files {
+        if !(sp.kind is std.sys.FileKind.File) { return }
+    }
+    let nv: [u8] = names.view_of()
+    let pay_len: u64 = 0
+    for sp in subs { pay_len += sp.len.to_u64() + 1 }
+    for sp in kept_files { pay_len += sp.len.to_u64() + 1 }
+    if pay_len > 0x00FF_FFFFu64 { return }
+    let payload = std.bytes.Bytes.with_capacity(pay_len)
+    for sp in subs {
+        let off: u64 = sp.off.to_u64()
+        let len: u64 = sp.len.to_u64()
+        payload.push_bytes(nv[off..off + len])
+        payload.push_byte(0u8)
+    }
+    for sp in kept_files {
+        let off: u64 = sp.off.to_u64()
+        let len: u64 = sp.len.to_u64()
+        payload.push_bytes(nv[off..off + len])
+        payload.push_byte(0u8)
+    }
+    let n_subs: u32 = subs.len.to_u32()
+    let n_files: u32 = kept_files.len.to_u32()
+    let names_len: u32 = payload.len().to_u32()
+    let tag: u32 = compute_dir_tag(ino, mtime, ctime, dig_sig, n_subs, n_files, names_len, payload.view_of())
+    log.dir_rows.push_u64_le(ino)
+    log.dir_rows.push_u64_le(mtime)
+    log.dir_rows.push_u64_le(ctime)
+    log.dir_rows.push_u64_le(dig_sig)
+    log.dir_rows.push_u32_le(n_subs)
+    log.dir_rows.push_u32_le(n_files)
+    log.dir_rows.push_u32_le(names_len)
+    log.dir_rows.push_u32_le(tag)
+    log.dir_rows.push_bytes(payload.view_of())
+    log.dirty = true
+}
+
+// ============================================================================
+// Atomic merge & save
+// ============================================================================
+
+priv fn next_pow2_min(n: u64) -> u64 {
+    let cap: u64 = 16
+    while cap < n { cap = cap * 2 }
+    cap
+}
+
+/// Most generations the cache directory keeps. Each searched root gets its own file (up to tens of
+/// MiB for a huge tree), so without a cap the directory grows with every distinct root ever searched.
+priv const CACHE_MAX_FILES: u64 = 32
+
+/// Bounds the cache directory before a new root's generation is first written: removes dead pre-v2
+/// `fragments-*.bin` files and, at [[CACHE_MAX_FILES]], the least recently written generations so
+/// the new one fits. Only regular files this cache names are touched, and never through a
+/// symlinked cache directory. Failures are ignored: a cache that cannot prune is still harmless.
+priv fn prune_cache_dir(dir: str, keep: str) needs { std.sys.Fs, std.os.Libc } {
+    if !cache_dir_is_safe_dir(dir) { return }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    let paths: Vec<str> = []
+    let written: Vec<u64> = []
+    for ent in entries {
+        if !(ent.kind is std.sys.FileKind.File) || !ent.name.starts_with("fragments-") || !ent.name.ends_with(".bin") { continue }
+        let p: str = "$dir/${ent.name}"
+        if p == keep { continue }
+        if !ent.name.ends_with(".v2.bin") {
+            let _removed: bool = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
+            continue
+        }
+        let .Some(st) = (try stat_at_bytes(p, std.os.AT_SYMLINK_NOFOLLOW)).ok() else { continue }
+        paths.push(p)
+        written.push(stamp(std.sys.stat_mtime(st)) ?? 0u64)
+    }
+    // Keep `CACHE_MAX_FILES - 1` others, so with `keep` the directory holds at most the cap.
+    let n: u64 = paths.len()
+    if n < CACHE_MAX_FILES { return }
+    let gone: Vec<bool> = Vec.filled(n, false)
+    for _k in 0..(n - (CACHE_MAX_FILES - 1)) {
+        let oldest: u64 = n
+        for i in 0..n {
+            if !gone[i] && (oldest == n || written[i] < written[oldest]) { oldest = i }
+        }
+        if oldest == n { break }
+        gone[oldest] = true
+        let _removed: bool = try { std.sys.Fs.remove(paths[oldest])?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn cache_dir_is_safe_dir(dir: str) -> bool needs { std.os.Libc } {
+    if dir.len == 0 { return false }
+    let st = (try stat_at_bytes(dir, std.os.AT_SYMLINK_NOFOLLOW)).ok()
+    match st {
+        .Some(s) => (std.sys.stat_mode(s) & 0xf000u16) == 0x4000u16,
+        .None => false,
+    }
+}
+
+/// Inserts packed DirSnap records from `src` into `dir_blob` + `dir_slots`, deduplicating by `ino`.
+priv fn merge_dir_records(
+    src: [u8], mut dir_blob: std.bytes.Bytes, mut dir_slots: Vec<u32>,
+    dir_mask: u64, mut dir_count: u64,
+) {
+    let pos: u64 = 0
+    while pos + DIR_REC_HDR <= src.len && dir_count < MAX_DIRS_V2 {
+        let ino: u64 = std.bytes.load_u64_le(src, pos)
+        let names_len: u64 = std.bytes.load_u32_le(src, pos + 40).to_u64()
+        let rec_len: u64 = DIR_REC_HDR + names_len
+        if pos + rec_len > src.len { break }
+        if dir_blob.len() + rec_len <= MAX_DIR_BLOB_V2 {
+            let si: u64 = slot_idx(ino, dir_mask)
+            for _probe in 0..32 {
+                let cur: u32 = dir_slots[si]
+                if cur == 0u32 {
+                    let boff: u64 = dir_blob.len()
+                    if boff + 1 <= 0xFFFF_FFFFu64 {
+                        dir_blob.push_bytes(src[pos..pos + rec_len])
+                        dir_slots[si] = (boff + 1).to_u32()
+                        dir_count += 1
+                    }
+                    break
+                }
+                let existing_off: u64 = cur.to_u64() - 1
+                if std.bytes.load_u64_le(dir_blob.view_of(), existing_off) == ino { break }
+                si = (si + 1) & dir_mask
+            }
+        }
+        pos += rec_len
+    }
+}
+
+pub fn save_fragments(c: FragmentCache, frag_bytes: [u8], log: FragmentLog) needs { std.os.Libc } {
+    if !log.dirty { return }
+    let upd_bytes: [u8] = log.rows.view_of()
+    if upd_bytes.len % ROW_V2 != 0 { return }
+    let upd_count: u64 = upd_bytes.len / ROW_V2
+    let old_count: u64 = if c.has_loaded && frag_bytes.len > 0 { c.row_count } else { 0 }
+    let est_rows: u64 = if upd_count > old_count { upd_count } else { old_count } + (if old_count > 0 && upd_count > 0 { old_count / 4 + upd_count / 4 } else { 0 })
+    if est_rows < upd_count { est_rows = upd_count }
+    if est_rows > MAX_ROWS_V2 { est_rows = MAX_ROWS_V2 }
+    if est_rows == 0 { return }
+    let table_len: u64 = next_pow2_min(est_rows * 2)
+    let table_mask: u64 = table_len - 1
+    let slots: Vec<u32> = Vec.filled(table_len, 0u32)
+    let merged = std.bytes.Bytes.with_capacity(est_rows * ROW_V2)
+    let row_count: u64 = 0
+
+    // 1. Insert new/updated file rows first.
+    for idx in 0..upd_count {
+        if row_count >= MAX_ROWS_V2 { break }
+        let p: u64 = idx * ROW_V2
+        let ino: u64 = std.bytes.load_u64_le(upd_bytes, p)
+        let si: u64 = slot_idx(ino, table_mask)
+        for _probe in 0..32 {
+            let cur: u32 = slots[si]
+            if cur == 0u32 {
+                merged.push_bytes(upd_bytes[p..p + ROW_V2])
+                row_count += 1
+                slots[si] = row_count.to_u32()
+                break
+            }
+            let mp: u64 = (cur.to_u64() - 1) * ROW_V2
+            if std.bytes.load_u64_le(merged.view_of(), mp) == ino { break }
+            si = (si + 1) & table_mask
+        }
+    }
+
+    // 2. Carry forward existing valid rows not overridden by `log.rows`.
+    if c.has_loaded && old_count > 0 && frag_bytes.len >= c.rows_off + old_count * ROW_V2 {
+        let keep_mask: u16 = 0xFFFFu16 ^ c.evicted_mask
+        for idx in 0..old_count {
+            if row_count >= MAX_ROWS_V2 { break }
+            let p: u64 = c.rows_off + idx * ROW_V2
+            if !row_tag_ok(frag_bytes, p) { continue }
+            let ino: u64 = std.bytes.load_u64_le(frag_bytes, p)
+            let si: u64 = slot_idx(ino, table_mask)
+            for _probe in 0..32 {
+                let cur: u32 = slots[si]
+                if cur == 0u32 {
+                    if c.evicted_mask == 0u16 {
+                        merged.push_bytes(frag_bytes[p..p + ROW_V2])
+                    } else {
+                        let m: u64 = std.bytes.load_u64_le(frag_bytes, p + 8)
+                        let ch: u64 = std.bytes.load_u64_le(frag_bytes, p + 16)
+                        let sf: u32 = std.bytes.load_u32_le(frag_bytes, p + 24)
+                        let vs: u16 = (std.bytes.load_u32_le(frag_bytes, p + 28) & 0xFFFFu32).to_u16() & keep_mask
+                        let bits: [u32; 8] = [0u32; 8]
+                        for s in 0..FRAG_MAX_SLOTS {
+                            if (vs & (1u16 << s.to_u16())) != 0u16 {
+                                bits[s] = std.bytes.load_u32_le(frag_bytes, p + 32 + s * 4)
+                            }
+                        }
+                        push_row_v2(mut merged, ino, m, ch, sf, vs, bits)
+                    }
+                    row_count += 1
+                    slots[si] = row_count.to_u32()
+                    break
+                }
+                let mp: u64 = (cur.to_u64() - 1) * ROW_V2
+                if std.bytes.load_u64_le(merged.view_of(), mp) == ino { break }
+                si = (si + 1) & table_mask
+            }
+        }
+    }
+
+    if row_count == 0 { return }
+
+    // 3. Compact file hash table if `row_count * 2 <= table_len / 2`.
+    let final_tlen: u64 = next_pow2_min(row_count * 2)
+    if final_tlen < table_len {
+        let fmask: u64 = final_tlen - 1
+        let fslots: Vec<u32> = Vec.filled(final_tlen, 0u32)
+        let mv: [u8] = merged.view_of()
+        for r in 0..row_count {
+            let ino: u64 = std.bytes.load_u64_le(mv, r * ROW_V2)
+            let si: u64 = slot_idx(ino, fmask)
+            for _probe in 0..32 {
+                if fslots[si] == 0u32 { fslots[si] = (r + 1).to_u32(); break }
+                si = (si + 1) & fmask
+            }
+        }
+        table_len = final_tlen
+        slots = move fslots
+    }
+
+    // 4. Build optional DirSnap section (merging new dir_rows + existing valid DirSnap blob).
+    let dir_blob = std.bytes.Bytes.new()
+    let dir_slots: Vec<u32> = []
+    let dir_count: u64 = 0
+    let dir_tlen: u64 = 0
+    if c.dir_snap_ok && (log.dir_rows.len() > 0 || c.dir_has_loaded) {
+        let est_dirs: u64 = (if c.dir_has_loaded { c.dir_count } else { 0 }) + log.dir_rows.len() / 64 + 16
+        if est_dirs > MAX_DIRS_V2 { est_dirs = MAX_DIRS_V2 }
+        dir_tlen = next_pow2_min(est_dirs * 2)
+        let dir_mask: u64 = dir_tlen - 1
+        dir_slots = Vec.filled(dir_tlen, 0u32)
+        if log.dir_rows.len() > 0 {
+            merge_dir_records(log.dir_rows.view_of(), mut dir_blob, mut dir_slots, dir_mask, mut dir_count)
+        }
+        if c.dir_has_loaded && c.dir_blob_end > c.dir_blob_off && c.dir_blob_end <= frag_bytes.len {
+            merge_dir_records(frag_bytes[c.dir_blob_off..c.dir_blob_end], mut dir_blob, mut dir_slots, dir_mask, mut dir_count)
+        }
+        if dir_count > 0 {
+            let compact_dtlen: u64 = next_pow2_min(dir_count * 2)
+            if compact_dtlen < dir_tlen {
+                let cmask: u64 = compact_dtlen - 1
+                let cslots: Vec<u32> = Vec.filled(compact_dtlen, 0u32)
+                let dbv: [u8] = dir_blob.view_of()
+                let pos: u64 = 0
+                while pos + DIR_REC_HDR <= dbv.len {
+                    let ino: u64 = std.bytes.load_u64_le(dbv, pos)
+                    let nlen: u64 = std.bytes.load_u32_le(dbv, pos + 40).to_u64()
+                    let rlen: u64 = DIR_REC_HDR + nlen
+                    if pos + rlen > dbv.len { break }
+                    let si: u64 = slot_idx(ino, cmask)
+                    for _probe in 0..32 {
+                        if cslots[si] == 0u32 { cslots[si] = (pos + 1).to_u32(); break }
+                        si = (si + 1) & cmask
+                    }
+                    pos += rlen
+                }
+                dir_tlen = compact_dtlen
+                dir_slots = move cslots
+            }
+        }
+    }
+
+    let dir_off: u64 = HEADER_V2 + table_len * 4 + row_count * ROW_V2
+    let dir_sec_len: u64 = if dir_count > 0 { DIR_HEADER + dir_tlen * 4 + dir_blob.len() } else { 0 }
+    let total_len: u64 = dir_off + dir_sec_len + FOOTER_V2
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    // Header [0..88]
+    out.push_u64_le(MAGIC_V2)
+    out.push_u64_le(c.root.dev)
+    out.push_u64_le(c.root.ino)
+    out.push_u64_le(c.before)
+    out.push_u32_le(row_count.to_u32())
+    out.push_u32_le(table_len.to_u32())
+    out.push_u32_le(c.active_slot_count)
+    out.push_u32_le(1u32)
+    for s in 0..FRAG_MAX_SLOTS { out.push_u32_le(c.active_descs[s]) }
+    out.push_u64_le(dir_off)
+    let hdr_crc: u64 = std.hash.xxh64(out.view_of()[0..88], MAGIC_V2)
+    out.push_u64_le(hdr_crc)
+    // File hash table + dense rows
+    for i in 0..table_len { out.push_u32_le(slots[i]) }
+    out.push_bytes(merged.view_of())
+    // DirSnap section (if non-empty)
+    if dir_count > 0 {
+        let dh_start: u64 = out.len()
+        out.push_u32_le(DIR_MAGIC)
+        out.push_u32_le(dir_count.to_u32())
+        out.push_u32_le(dir_tlen.to_u32())
+        out.push_u32_le(0u32)
+        out.push_u64_le(c.dir_filter_sig)
+        let dh_crc: u64 = std.hash.xxh64(out.view_of()[dh_start..dh_start + 24], MAGIC_V2)
+        out.push_u64_le(dh_crc)
+        for i in 0..dir_tlen { out.push_u32_le(dir_slots[i]) }
+        out.push_bytes(dir_blob.view_of())
+    }
+    // Footer
+    out.push_u64_le(MAGIC_V2 ^ row_count ^ dir_off)
+
+    let dir = std.path.parent_in(std.path.host_flavor(), c.path) ?? ""
+    let _created: bool = try { std.os.mkdir_all(dir)?; true } catch { std.os.Errno { .. } => false }
+    if !cache_dir_is_safe_dir(dir) { return }
+    let _saved: bool = try { std.os.replace_file(c.path, out.view_of(), .RenameOnly)?; true } catch { std.os.Errno { .. } => false }
+}

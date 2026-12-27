@@ -1,0 +1,571 @@
+/// Profile build execution, linking, and alloc/heap report helpers.
+namespace blood.drive;
+
+/// Cap `len` by `limit` when `limit > 0`.
+fn prof_cap_limit(len: u64, limit: u64) -> u64 {
+    if limit > 0u64 && limit < len { limit } else { len }
+}
+
+/// A profile refusal, as one JSON document under `--json`.
+priv fn prof_k2_error(kind: str, message: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    qv2_b2b_refusal("profile", kind, message, fmt)
+}
+
+priv fn prof_k2_hash(d: blood_core.ContentDigest) -> blood.Hash { blood.Hash { a: d.a, b: d.b, c: d.c, d: d.d } }
+
+/// The entry's definition hash as `blood profile` prints it: the short hex of its stored
+/// content, as V1 prints `view_def_hash`, so two definitions differ and a body edit changes it.
+/// A signature row's `def_hash` is only the lineage handle its writer minted, never content.
+priv fn prof_k2_def_hash(read: Qv2Read, product: blood_core.Product) -> str {
+    let .Some(id) = blood.query.QuerySession.member_id(product) else { return "" }
+    for e in read.entries.view_of() {
+        if e.id == id { return prof_short_hex(prof_k2_hash(e.content.blob)) }
+    }
+    ""
+}
+
+/// The K2 snapshot this profile evaluated, as V1 prints the store head it read.
+priv fn prof_k2_head(read: Qv2Read) -> str {
+    prof_short_hex(prof_k2_hash(read.cs.result.evaluated.fence.head.root))
+}
+
+/// V1's static-mode entry ABI: a `--static` profile of an exported or non-program entry is
+/// compiled as the library it is, so its objects match what that entry really builds.
+priv fn prof_k2_static_abi(mut prog: blood.query.ClosedBundle) {
+    let .Main { entry_unit, .. } = prog.entry else { return }
+    let ecu = prog.units[entry_unit]
+    let .Some(sr) = prog.def_rows.lookup(ecu.content) else { return }
+    if sr.to_u64() >= prog.sigs.sig_count() { return }
+    let s0 = prog.sigs.sig_view(sr.to_u64())
+    let .Fn { params, ret, fails, export_name, .. } = s0.node else { return }
+    if export_name is Option.Some {
+        prog.rt_mode = compiler.RtMode.Library
+        prog.entry_abi = compiler.EntryAbi.Library
+    } else if params.len() != 0u64 || (fails.len() == 0u64 && !prof_sig_is_program_ret(s0.types, ret)) {
+        prog.entry_abi = compiler.EntryAbi.Library
+    }
+}
+
+priv fn prof_k2_fault_error(kind: str, fault: blood.drive_core.Fault, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    prof_k2_error(kind, blood.diag.render_fault(fault, blood.diag.RenderFormat.Compact).trim(), fmt)
+}
+
+fn prof_k2_native_fault(err: blood.emit.NativeFault, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    prof_k2_fault_error("link_failed", blood.emit.native_fault_to_fault(err), fmt)
+}
+
+fn prof_k2_link_fault(err: blood.drive_core.LinkFault, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    prof_k2_fault_error("link_failed", blood.emit.link_fault_to_fault(err), fmt)
+}
+
+fn prof_k2_make_dir_all(dir: str, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.sys.Fs } {
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        Option<std.sys.IoError>.None
+    } catch {
+        std.sys.IoError { kind, path } => Option.Some(std.sys.IoError { kind, path })
+    }
+    match failed {
+        .Some(err) => .Some(prof_k2_error("build_failed", "cannot create object directory: ${blood.drive_core.io_error_text(err, dir)}", fmt))
+        .None => Option<blood.diag.Rendered>.None
+    }
+}
+
+priv fn prof_k2_link(
+    plan: blood.drive_core.LinkPlan,
+    spec: blood.emit.NativeLinkSpec,
+    rel_dir: str,
+    cc_path: str,
+    rel_cc: blood.emit.CcIdentity,
+    mut disk: blood.drive_core.Disk,
+    entry: str,
+    fmt: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
+    try {
+        let _ = blood.emit.link_package(plan, spec, rel_dir, cc_path, rel_cc, mut disk)?
+        Option<blood.diag.Rendered>.None
+    } catch {
+        blood.emit.NativeFault.Spawn { at, path } => Option.Some(prof_k2_native_fault(blood.emit.NativeFault.Spawn { at, path }, fmt))
+        blood.emit.NativeFault.Cc { at, exit, stderr } => Option.Some(prof_k2_native_fault(blood.emit.NativeFault.Cc { at, exit, stderr }, fmt))
+        blood.emit.NativeFault.Io { op, code, path } => Option.Some(prof_k2_native_fault(blood.emit.NativeFault.Io { op, code, path }, fmt))
+        blood.drive_core.LinkFault.Spawn { at, path } => Option.Some(prof_k2_link_fault(blood.drive_core.LinkFault.Spawn { at, path }, fmt))
+        blood.drive_core.LinkFault.Cc { at, exit, stderr } => Option.Some(prof_k2_link_fault(blood.drive_core.LinkFault.Cc { at, exit, stderr }, fmt))
+        NotFound {} => Option.Some(prof_k2_fault_error("link_failed", blood.emit.native_io_fault("native objects", "a package's native source is missing", blood.Code.Emit), fmt))
+        blood.drive_core.IoFailed { path, code } => .Some(prof_k2_fault_error("link_failed", blood.emit.native_io_fault(path, blood.drive_core.io_code_text("", code), .StoreError), fmt))
+        std.os.Errno { code } => .Some(prof_k2_fault_error("link_failed", blood.emit.native_io_fault(entry, blood.drive_core.io_code_text("", code), .Emit), fmt))
+    }
+}
+
+priv fn prof_k2_emit(move prog: blood.query.ClosedBundle, cc_path: str, dir: str, emitter: compiler.UnitEmitterId, sources: Map<blood.link.UnitId, compiler.UnitSource>, remarks: bool, locate: compiler.LocateMode, nominal_labels: Map<blood.link.LayoutId, str>, entry: str, fmt: blood.diag.RenderFormat) -> Result<blood.emit.ProfiledEmit, blood.diag.Rendered> needs { std.os.Libc } {
+    try {
+        let emitted = blood.emit.emit_receipt_profiled_labeled(move prog, cc_path, dir, blood.emit.ObjectReceipts.at(dir), emitter, sources, remarks, locate, nominal_labels)?
+        let pgo_report = blood.emit.emit_format_pgo_report(emitted.result.pgo)
+        if pgo_report != "" {
+            std.os.eprint(pgo_report) ?? ()
+        }
+        Result<blood.emit.ProfiledEmit, blood.diag.Rendered>.Ok(emitted)
+    } catch {
+        error => Result<blood.emit.ProfiledEmit, blood.diag.Rendered>.Err(prof_k2_fault_error("build_failed", blood.emit.emit_fault_to_fault(error, entry), fmt))
+    }
+}
+
+pub fn dispatch_profile_v2(inv: CliInvocation, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
+    if inv.cmd is Command.Profile { req } && req.bin is Option.Some {
+        return provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+            profile_bin_standalone(req, prof_short_hex(identity.image), inv.format)
+        }
+    }
+    if inv.cmd is Command.Profile { req } && req.mode is ProfileMode.Profdata { .. } && req.entry == "" {
+        if profile_validate_cdylib_req(req) is .Some((_, why)) {
+            return prof_k2_error("invalid_request", why, inv.format)
+        }
+        if profile_validate_heap_live_req(req) is .Some((_, why)) {
+            return prof_k2_error("invalid_request", why, inv.format)
+        }
+        return provide { std.sys.SystemFs, std.sys.SystemProcess } {
+            profile_profdata_standalone(req, prof_short_hex(identity.image), inv.format)
+        }
+    }
+    let disk = blood.drive_core.system_disk()
+    try {
+        let (lib, root) = qv2_library(mut disk, inv, identity.image, mut prof)?
+        provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+            exec_profile_v2(inv, root, mut lib, identity, mut prof)?
+        }
+    } catch {
+        blood.drive_core.BackingRefused { dir, .. } => qv2_b2b_host_fault("$dir: backing refused", inv.format)
+        blood.drive_core.IoFailed { path, code } => qv2_b2b_host_fault(blood.drive_core.io_code_text(path, code), inv.format)
+        blood.drive_core.Corrupt { what, at } => qv2_b2b_host_fault("corrupt $what at $at", inv.format)
+        std.os.Errno { code } => qv2_b2b_host_fault(blood.drive_core.io_code_text("", code), inv.format)
+    }
+}
+
+/// Whether `--no-checksum` can be suggested for `req`: an executing mode without `--sums` or
+/// `--no-checksum` already set (`--no-checksum` cannot be combined with `--sums`).
+priv fn prof_can_suggest_no_checksum(req: ProfileRequest) -> bool {
+    req.sums is Option.None && !req.no_checksum && (req.mode is ProfileMode.Run || req.mode is ProfileMode.Sample { .. })
+}
+
+/// Appends a `--no-checksum` hint to a `CHECKSUM_MISMATCH` failure when `allow_hint` is true,
+/// using comparison wording for `--against` duels and repeated-run wording otherwise.
+priv fn prof_with_checksum_hint(
+    failure: Option<ProfileFailure>,
+    duel_checksum_mismatch: bool,
+    allow_hint: bool,
+) -> Option<ProfileFailure> {
+    if allow_hint {
+        if failure is .Some(f) && f.verdict == "CHECKSUM_MISMATCH" {
+            let hint = if duel_checksum_mismatch {
+                "pass --no-checksum to skip output comparison"
+            } else {
+                "pass --no-checksum if stdout varies across runs"
+            }
+            return Option.Some(ProfileFailure { verdict: f.verdict.clone(), reason: "${f.reason} ($hint)" })
+        }
+    }
+    failure.clone()
+}
+
+/// Resolves `(report_failure, exit_code, allow_save)` from timed-run vs. sampling outcomes.
+/// Sampling failures (`profiler_unavailable`, `sample_failed`, `save_failed`) exit `1` when the
+/// timed run succeeded and always suppress `--save` so baseline JSONL history stays valid.
+fn prof_profile_finalize_outcome(
+    run_failure: Option<ProfileFailure>,
+    sample_failure: Option<ProfileFailure>,
+    cur_exit: u8,
+) -> (Option<ProfileFailure>, u8, bool) {
+    if run_failure is .Some(rf) {
+        (Option.Some(rf.clone()), 3u8, sample_failure is .None)
+    } else if sample_failure is .Some(sf) {
+        (Option.Some(sf.clone()), 1u8, false)
+    } else {
+        (Option.None, cur_exit, true)
+    }
+}
+
+priv struct ProfPerfAttempt {
+    event: str,
+    call_graph: Option<str>,
+    note: str,
+}
+
+/// Whether a Linux `prof_collect_samples` failure looks like `perf record` being rejected for
+/// kernel-callchain/PMU permissions (e.g. exit 255 under `kernel.perf_event_paranoid=2`).
+priv fn prof_linux_perf_should_retry(f: ProfileFailure) -> bool {
+    if f.verdict != "profiler_unavailable" { return false }
+    let low = std.text.ascii_lower_str(f.reason)
+    if !low.contains("perf record") { return false }
+    low.contains("status 255")
+        || low.contains("permission")
+        || low.contains("paranoid")
+        || low.contains("access to performance monitoring")
+        || low.contains("not permitted")
+        || low.contains("not supported")
+}
+
+/// Picks the first informative non-empty line from `perf` stderr, skipping bare `"Error:"` /
+/// `"Warning:"` heading lines that `perf` prints on a line by themselves.
+priv fn prof_perf_stderr_summary(stderr: str) -> str {
+    let fallback = ""
+    for raw in stderr.split("\n") {
+        let t = prof_asm_trim_cr(raw).trim()
+        if t == "" { continue }
+        if fallback == "" { fallback = t.clone() }
+        let low = std.text.ascii_lower_str(t)
+        if low == "error:" || low == "warning:" || low == "error" { continue }
+        return t
+    }
+    fallback
+}
+
+priv fn prof_perf_fmt_exit_error(status: std.sys.Exit, stderr: str) -> str {
+    let why = match status {
+        std.sys.Exit.Code { code } => "exited with status $code"
+        std.sys.Exit.Signal { number } => "terminated by signal $number"
+        std.sys.Exit.Unknown => "exited abnormally"
+    }
+    let line = prof_perf_stderr_summary(stderr)
+    if line != "" { "perf record $why: $line" } else { "perf record $why" }
+}
+
+/// Builds a user-only `perf record` argv (`--all-user`, plus `--user-callchains` when sampling
+/// call graphs) so `perf record` does not ask for kernel callchains blocked by
+/// `kernel.perf_event_paranoid=2`.
+priv fn prof_perf_record_user_args(
+    event: str,
+    call_graph: Option<str>,
+    data_path: str,
+    bin: str,
+    target_args: Vec<str>,
+) -> Vec<str> {
+    let out: Vec<str> = ["record", "-F", "999", "-e", event.clone(), "--all-user"]
+    if call_graph is Option.Some(cg) {
+        out.push("-g")
+        out.push("--call-graph")
+        out.push(cg.clone())
+        out.push("--user-callchains")
+    }
+    out.push("-o")
+    out.push(prof_sample_safe_path(data_path))
+    out.push("--")
+    out.push(prof_sample_safe_path(bin))
+    for a in target_args { out.push(a.clone()) }
+    out
+}
+
+/// Inserts a blank line before each consecutive flat `perf script -F ip,sym,dso,srcline` frame
+/// line (recorded without `-g`) so `prof_sample_parse_perf_script` turns each row into its own
+/// 1-frame sample while keeping continuation `srcline` rows attached.
+priv fn prof_perf_split_flat_script(text: str) -> str {
+    let out = ""
+    let in_sample = false
+    for raw in text.split("\n") {
+        let ln = prof_asm_trim_cr(raw)
+        let t = ln.trim()
+        if t == "" {
+            in_sample = false
+            out.push("\n")
+            continue
+        }
+        if t.starts_with("#") || t.contains("PERF_RECORD_MMAP") {
+            in_sample = false
+            out.push(ln)
+            out.push("\n")
+            continue
+        }
+        let indented = ln.len() > 0u64 && (ln.byte(0u64) == ' ' || ln.byte(0u64) == '\t')
+        if !indented {
+            in_sample = false
+            out.push(ln)
+            out.push("\n")
+            continue
+        }
+        let tok_end = 0u64
+        while tok_end < t.len() && !psamp_is_ws(t.byte(tok_end)) { tok_end += 1u64 }
+        let first = t[0u64..tok_end].clone()
+        let rest = t[tok_end..t.len()].trim()
+        let is_ip = rest != "" && prof_sample_parse_hex_u64(first) is Option.Some
+        if is_ip && in_sample { out.push("\n") }
+        if is_ip { in_sample = true }
+        out.push(ln)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn prof_perf_paranoid_hint(err_msg: str, paranoid: str, perf_inst: str) -> str {
+    let par_s = if paranoid != "" { " (kernel.perf_event_paranoid=$paranoid)" } else { "" }
+    let lp_hint = psamp_libprof_build_hint()
+    let msg = "$err_msg$par_s; tried --all-user --user-callchains and cpu-clock:u;"
+    msg.push(" run `sudo sysctl kernel.perf_event_paranoid=1` (or `-1` for kernel stacks),")
+    msg.push(" $perf_inst, or $lp_hint for --sampler=sigprof")
+    msg
+}
+
+priv fn prof_run_linux_perf_user_once(
+    perf: str,
+    bin: str,
+    req: ProfileRequest,
+    data_path: str,
+    event: str,
+    call_graph: Option<str>,
+) -> Result<ProfSampleParsed, (bool, str)> needs { std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .Linux) {
+        return Result.Err((true, "perf is only supported on Linux"))
+    }
+    let rec_args = prof_perf_record_user_args(event, call_graph, data_path, bin, req.args)
+    match psamp_run_cmd(perf, rec_args, psamp_target_env_override(req.threads), 600_000_000_000, true) {
+        Result.Err(err) => {
+            let unavail = !prof_asm_is_efbig(err)
+            return Result.Err((unavail, prof_sample_fmt_io_error("perf record", err)))
+        }
+        Result.Ok(out) => {
+            let has_data = (psamp_lstat_regular_size(data_path) ?? 0u64) > 0u64
+            if psamp_perf_record_failure(out.status, out.stderr, has_data, req.allow_exit) is Option.Some(pair) {
+                let (unavail, msg) = pair
+                let success = out.status is std.sys.Exit.Code { code: 0u8 }
+                let detail = if unavail && (has_data || !success) {
+                    prof_perf_fmt_exit_error(out.status, out.stderr)
+                } else {
+                    msg
+                }
+                return Result.Err((unavail, detail))
+            }
+        }
+    }
+    let sc_args = psamp_perf_script_args(data_path)
+    match psamp_run_cmd(perf, sc_args, Option.None, 120_000_000_000u64, false) {
+        Result.Err(err) => Result.Err((false, prof_sample_fmt_io_error("perf script", err)))
+        Result.Ok(out) => {
+            if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+                Result.Err((false, prof_asm_fmt_exit_error("perf script", out.status, out.stderr)))
+            } else {
+                let script_out = if call_graph is Option.Some { out.stdout } else { prof_perf_split_flat_script(out.stdout) }
+                Result.Ok(prof_sample_parse_perf_script(script_out))
+            }
+        }
+    }
+}
+
+priv fn prof_run_linux_perf_user_ladder(
+    perf: str,
+    tools_root: str,
+    bin: str,
+    req: ProfileRequest,
+    work_dir: str,
+    paranoid: str,
+) -> Result<(ProfSampleParsed, str, str), (bool, str)> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let par_pfx = if paranoid != "" { "perf_event_paranoid=$paranoid: " } else { "" }
+    let attempts: Vec<ProfPerfAttempt> = [
+        ProfPerfAttempt { event: "cycles:u", call_graph: Option.Some("fp"), note: "${par_pfx}retried perf record with --all-user --user-callchains (kernel frames excluded)" },
+        ProfPerfAttempt { event: "cpu-clock:u", call_graph: Option.Some("fp"), note: "${par_pfx}retried perf record with cpu-clock:u --all-user --user-callchains (software clock; kernel frames excluded)" },
+        ProfPerfAttempt { event: "cycles:u", call_graph: Option<str>.None, note: "${par_pfx}perf call-graph unavailable; retried with --all-user flat samples (no call stacks)" },
+        ProfPerfAttempt { event: "cpu-clock:u", call_graph: Option<str>.None, note: "${par_pfx}perf hardware PMU and call-graph unavailable; retried with cpu-clock:u --all-user flat samples (no call stacks)" },
+    ]
+    let active_perf = perf.clone()
+    let first_err = ""
+    let last_err = ""
+    for i in 0..attempts.len() {
+        let data_path = "$work_dir/perf-user-$i.data"
+        let res = prof_run_linux_perf_user_once(active_perf, bin, req, data_path, attempts[i].event, attempts[i].call_graph)
+        if i == 0u64 {
+            let swap_to: Option<str> = match res {
+                Result.Err(pair) => if psamp_is_perf_kernel_mismatch(active_perf, pair.0, pair.1) {
+                    match psamp_find_linux_tools_perf(tools_root) {
+                        Option.Some(alt) if alt != active_perf => Option.Some(alt)
+                        _ => Option<str>.None
+                    }
+                } else { Option<str>.None }
+                Result.Ok(_) => Option<str>.None
+            }
+            if swap_to is Option.Some(alt) {
+                active_perf = alt.clone()
+                res = prof_run_linux_perf_user_once(active_perf, bin, req, "$work_dir/perf-user-0-alt.data", attempts[i].event, attempts[i].call_graph)
+            }
+        }
+        match res {
+            Result.Ok(p) => {
+                if i == 0u64 && p.total_samples > 0u64 && p.multi_frame_samples == 0u64 {
+                    if prof_run_linux_perf_user_once(active_perf, bin, req, "$work_dir/perf-user-dwarf.data", attempts[i].event, Option.Some("dwarf,8192")) is Result.Ok(p_dw) {
+                        if p_dw.multi_frame_samples > 0u64 || p_dw.total_samples > 0u64 {
+                            return Result.Ok((p_dw, attempts[i].event.clone(), attempts[i].note.clone()))
+                        }
+                    }
+                }
+                return Result.Ok((p, attempts[i].event.clone(), attempts[i].note.clone()))
+            }
+            Result.Err(pair) => {
+                let (unavail, msg) = pair
+                if !unavail { return Result.Err((false, msg)) }
+                if first_err == "" { first_err = msg.clone() }
+                last_err = msg
+            }
+        }
+    }
+    Result.Err((true, if first_err != "" { first_err } else { last_err }))
+}
+
+/// Retries a permission-rejected Linux `perf` sampling run with `--all-user --user-callchains`
+/// (then `cpu-clock:u` and flat `--all-user` modes), and replaces truncated `"Error:"` failures
+/// with an actionable `perf_event_paranoid` / `libprof.so` diagnostic.
+priv fn prof_retry_linux_perf_user(
+    req: ProfileRequest,
+    bin: str,
+    cc_path: str,
+    labels: Map<str, (str, str)>,
+    sym_mode: ProfSymPathMode,
+    move prev: ProfSampleOutcome,
+) -> ProfSampleOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let (sample_lines, sample_callers, sample_sampler, sample_folded): (bool, Option<str>, Option<str>, Option<str>) = match req.mode {
+        ProfileMode.Sample { lines, callers, sampler, folded } => (lines || callers is Option.Some, callers.clone(), sampler.clone(), folded.clone())
+        _ => (false, Option<str>.None, Option<str>.None, Option<str>.None)
+    }
+    let should_retry = if !(std.os.target() is .Linux) || prev.samples is Option.Some || (sample_sampler ?? "auto") == "sigprof" {
+        false
+    } else {
+        match prev.failure {
+            Option.Some(pf) => prof_linux_perf_should_retry(pf)
+            Option.None => false
+        }
+    }
+    if !should_retry { return move prev }
+    let Option.Some(perf) = blood.drive_core.find_host_tool("perf", blood.drive_core.ToolKind.LinuxPerf) else {
+        return move prev
+    }
+    let Option.Some(work_dir) = (try blood.drive_core.scratch_work_dir("blood-sample")).ok() else {
+        return move prev
+    }
+    defer { let _ = try { std.os.remove_all(work_dir)?; true } catch { std.os.Errno { .. } => false } }
+    let paranoid = match prof_read_file_bounded("/proc/sys/kernel/perf_event_paranoid", 64u64) {
+        Option.Some(b) => ((try b.to_str()).ok() ?? "").trim()
+        Option.None => ""
+    }
+    let notes = prev.notes.clone()
+    let (parsed, event, retry_note) = match prof_run_linux_perf_user_ladder(perf, "/usr/lib", bin, req, work_dir, paranoid.clone()) {
+        Result.Ok(triple) => triple
+        Result.Err(pair) => {
+            let (unavail, err_msg) = pair
+            if !unavail {
+                return ProfSampleOutcome {
+                    failure: Option.Some(ProfileFailure { verdict: "sample_failed", reason: err_msg }),
+                    notes,
+                }
+            }
+            let perf_inst = blood.drive_core.host_tool_install_hint_for(0u8, "perf")
+            return ProfSampleOutcome {
+                failure: Option.Some(ProfileFailure { verdict: "profiler_unavailable", reason: prof_perf_paranoid_hint(err_msg, paranoid, perf_inst) }),
+                notes,
+            }
+        }
+    }
+    notes.push(retry_note)
+    let bin_base = prof_asm_basename(bin)
+    let mapped_base = parsed.binary_loads.get_cloned_str(bin_base) ?? parsed.load_addr
+    let (mmap_pgoff, mmap_len) = parsed.binary_mmap_ranges.get_cloned_str(bin_base) ?? (0u64, 0u64)
+    let load_addr = psamp_file_elf_pie_load_addr(bin, mapped_base, mmap_pgoff, mmap_len)
+    let sym_name = "none"
+    let sym_map = Map.new<u64, Vec<ProfSymLoc>>()
+    let need_addrs = psamp_collect_target_addrs(parsed, bin_base, "perf", sample_lines)
+    if need_addrs.len() > 0u64 {
+        let (sn, sm, sw) = prof_symbolize_addrs(bin, Option.None, psamp_host_atos_arch(), load_addr, need_addrs, cc_path)
+        sym_name = sn
+        sym_map = sm
+        if sw is Option.Some(w) { notes.push("symbolizer warning: $w") }
+    }
+    prof_normalize_sample_sources(mut parsed, mut sym_map, sym_mode)
+    let eff_filter = match sample_callers { Option.Some(cs) => cs.clone(), Option.None => req.filter.clone() }
+    let (sp, folded_text) = prof_sample_aggregate(parsed, event, "perf", sym_name, sym_map, labels, bin_base, eff_filter, sample_lines, req.limit, sample_folded)
+    sp.callers_filter = move sample_callers
+    if sample_folded is Option.Some(fp) {
+        if psamp_write_folded(fp, folded_text) is Option.Some(werr) {
+            return ProfSampleOutcome {
+                samples: Option.Some(sp),
+                failure: Option.Some(ProfileFailure { verdict: "save_failed", reason: werr }),
+                notes,
+            }
+        }
+        notes.push("folded stacks written to $fp")
+    }
+    ProfSampleOutcome { samples: Option.Some(sp), failure: Option.None, notes }
+}
+
+/// Preflights Linux CPU sampler availability (`perf` or `libprof.so`) before spending a build or
+/// timed run suite. Shared by `exec_profile_v2` and `profile_bin_standalone`.
+priv fn prof_preflight_linux_sampler(req: ProfileRequest, search_root: str, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    if std.os.target_os() != 0u8 { return Option.None }
+    let ProfileMode.Sample { callers, sampler, .. } = req.mode else { return Option.None }
+    let smode = sampler ?? "auto"
+    let want_callers = callers is Option.Some
+    if smode == "sigprof" {
+        if psamp_find_libprof(search_root) is Option.None {
+            let why = "libprof.so not found; ${psamp_libprof_build_hint()}"
+            return Option.Some(prof_k2_error("profiler_unavailable", why, fmt))
+        }
+        return Option.None
+    }
+    if blood.drive_core.find_host_tool("perf", blood.drive_core.ToolKind.LinuxPerf) is Option.None {
+        let can_fb = smode == "auto" && !want_callers && psamp_find_libprof(search_root) is Option.Some
+        if !can_fb {
+            let perf_inst = blood.drive_core.host_tool_install_hint_for(0u8, "perf")
+            let why = if want_callers {
+                "perf not found; $perf_inst (--callers requires call stacks; SIGPROF fallback is disabled)"
+            } else if smode == "perf" {
+                "perf not found; $perf_inst"
+            } else {
+                let lp_hint = psamp_libprof_build_hint()
+                "perf not found; $perf_inst, or $lp_hint for SIGPROF fallback"
+            }
+            return Option.Some(prof_k2_error("profiler_unavailable", why, fmt))
+        }
+    }
+    Option.None
+}
+
+/// Builds the `ProfileAllocReport` section from static reloc sites (empty in `--bin` mode) and
+/// the optional `BLOOD_PROFILE_STATS_FD` snapshot. Shared by `exec_profile_v2` and `profile_bin_standalone`.
+priv fn prof_build_alloc_report(
+    req: ProfileRequest,
+    alloc_sites: Vec<ProfileAllocSite>,
+    parsed_stats_opt: Option<ProfParsedStats>,
+    summary_opt: Option<ProfileSummary>,
+) -> Option<ProfileAllocReport> {
+    if !req.alloc { return Option<ProfileAllocReport>.None }
+    let aord = blood.sort_order<ProfAllocOrder>([ProfAllocOrder { inv_total: std.u64.MAX - (a.alloc_relocs + a.copy_relocs), name: a.fn_name.clone() } for a in alloc_sites])
+    let acap = prof_cap_limit(aord.len(), req.limit)
+    let (ha, hb, bc): (Option<u64>, Option<u64>, Option<u64>) = match parsed_stats_opt {
+        .Some(ps) => (Option.Some(ps.heap_allocs), Option.Some(ps.heap_bytes), Option.Some(ps.buffer_copies))
+        .None => match summary_opt { .Some(sm) => (sm.heap_allocs, sm.heap_bytes, sm.buffer_copies), .None => (Option<u64>.None, Option<u64>.None, Option<u64>.None) }
+    }
+    let bpa: Option<f64> = match (hb, ha) { (.Some(by), .Some(al)) if al > 0 => Option.Some(by.to_f64() / al.to_f64()), _ => Option<f64>.None }
+    let (rt_sites_opt, ov_c_opt, ov_b_opt, inc_opt): (Option<Vec<ProfileRuntimeAllocSite>>, Option<u64>, Option<u64>, Option<bool>) = match parsed_stats_opt {
+        .Some(ps) => {
+            let filt: Vec<ProfileRuntimeAllocSite> = [s.clone() for s in ps.sites if req.filter == "" || s.fn_name.contains(req.filter) || s.loc.contains(req.filter)]
+            let rcap = prof_cap_limit(filt.len(), req.limit)
+            let kept_rt: Vec<ProfileRuntimeAllocSite> = [filt[i].clone() for i in 0..rcap]
+            let oc = if ps.overflow_count > 0 { Option.Some(ps.overflow_count) } else { Option<u64>.None }
+            let ob = if ps.overflow_count > 0 || ps.overflow_bytes > 0 { Option.Some(ps.overflow_bytes) } else { Option<u64>.None }
+            let inc = if ps.incomplete { Option.Some(true) } else { Option<bool>.None }
+            (Option.Some(kept_rt), oc, ob, inc)
+        }
+        .None => (Option<Vec<ProfileRuntimeAllocSite>>.None, Option<u64>.None, Option<u64>.None, Option<bool>.None)
+    }
+    Option.Some { value: ProfileAllocReport { heap_allocs: ha, heap_bytes: hb, buffer_copies: bc, bytes_per_alloc: bpa, sites: [alloc_sites[aord[i]].clone() for i in 0..acap], runtime_sites: rt_sites_opt, overflow_count: ov_c_opt, overflow_bytes: ov_b_opt, incomplete: inc_opt } }
+}
+
+/// Builds the `ProfileHeapLiveReport` section from `BLOOD_PROFILE_STATS_FD` live-heap rows.
+/// Shared by `exec_profile_v2` and `profile_bin_standalone`.
+priv fn prof_build_heap_live_report(
+    req: ProfileRequest,
+    parsed_stats_opt: Option<ProfParsedStats>,
+) -> Option<ProfileHeapLiveReport> {
+    if !req.heap_live { return Option<ProfileHeapLiveReport>.None }
+    let Option.Some(ps) = parsed_stats_opt else { return Option<ProfileHeapLiveReport>.None }
+    let Option.Some((lc, lb, lp, ld)) = ps.live_total else { return Option<ProfileHeapLiveReport>.None }
+    let filt: Vec<ProfileRuntimeAllocSite> = [s.clone() for s in ps.live_sites if req.filter == "" || s.fn_name.contains(req.filter) || s.loc.contains(req.filter)]
+    let rcap = prof_cap_limit(filt.len(), req.limit)
+    let kept: Vec<ProfileRuntimeAllocSite> = [filt[i].clone() for i in 0..rcap]
+    let oc = if ps.live_overflow_count > 0u64 { Option.Some(ps.live_overflow_count) } else { Option<u64>.None }
+    let ob = if ps.live_overflow_count > 0u64 || ps.live_overflow_bytes > 0u64 { Option.Some(ps.live_overflow_bytes) } else { Option<u64>.None }
+    let inc = if ps.incomplete { Option.Some(true) } else { Option<bool>.None }
+    Option.Some(ProfileHeapLiveReport { live_count: lc, live_bytes: lb, peak_bytes: lp, dropped: ld, sites: kept, overflow_count: oc, overflow_bytes: ob, incomplete: inc })
+}

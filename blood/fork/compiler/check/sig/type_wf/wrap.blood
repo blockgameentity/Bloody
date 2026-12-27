@@ -1,0 +1,236 @@
+namespace blood.check;
+
+/// Which resolved type table a well-formedness key or walk step indexes (unlike `SigWfTarget`,
+/// unresolved targets are excluded so memo keys cannot hold `Unknown`).
+@derive(Copy, Eq, std.Hash)
+priv enum WfHome {
+    Member { index: u64 }
+    External { row: u64 }
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct WfNodeKey { priv home: WfHome, priv ti: u64 }
+
+/// Visited sets for `sig_wf_closure_wrappers_in`. Every positive or depth-cut hit returns
+/// immediately and drops the memo, so only cycle-breaking and closed-false entries remain.
+priv struct SigWfClosureMemo {
+    priv nodes: Set<WfNodeKey>
+    priv targets: Set<WfHome>
+}
+
+/// Read-only declaration and dependency scope shared by the closure-wrapper walks.
+@derive(Copy)
+priv struct WfWrapContext {
+    priv scope: WfScope
+    priv tys: view Vec<blood.Types>
+    priv nodes: view Vec<blood.SigNode>
+    priv ids: view Vec<blood.Hash>
+    priv id_ix: view Map<blood.Hash, u64>
+    priv env: view blood.Sigs
+    priv env_ix: view Map<blood.Hash, u64>
+}
+
+priv const SIG_WF_CLOSURE_DEPTH: u32 = 128
+
+priv fn WfWrapContext.resolve(ctx: WfWrapContext, home: WfHome, slot: blood.SlotPath) -> Option<WfHome> {
+    match home {
+        .Member(index) => match sig_wf_target_at(ctx.scope, index, slot, ctx.ids, ctx.id_ix, ctx.env, ctx.env_ix) {
+            .Member(j) if j < ctx.nodes.len() => .Some(.Member(j))
+            .External(row) if row < ctx.env.sig_count() => .Some(.External(row))
+            _ => .None
+        }
+        .External(row) => match sig_wf_ext_target(ctx.env, row, slot) {
+            .Some(next) if next < ctx.env.sig_count() => .Some(.External(next))
+            _ => .None
+        }
+    }
+}
+
+priv fn WfWrapContext.inline_roots(ctx: WfWrapContext, home: WfHome) -> Vec<blood.TyId> {
+    match home {
+        .Member(index) => sig_wf_inline_roots(ctx.nodes[index])
+        .External(row) => sig_wf_inline_roots(ctx.env.sig_view(row).node)
+    }
+}
+
+priv fn WfHome.ty_node(home: WfHome, tys: Vec<blood.Types>, env: blood.Sigs, ti: u64) -> Option<view blood.TyNode> from { tys, env } {
+    match home {
+        .Member(index) => if index < tys.len() && ti < tys[index].nodes.len() { .Some(tys[index].nodes[ti]) } else { .None }
+        .External(row) => if row < env.sig_count() {
+            let sig = env.sig_view(row)
+            if ti < sig.types.nodes.len() { .Some(sig.types.nodes[ti]) } else { .None }
+        } else { .None }
+    }
+}
+
+priv fn sig_wf_has_closure_rec(ctx: WfWrapContext, home: WfHome, ty: blood.TyId, depth: u32, mut memo: SigWfClosureMemo) -> bool {
+    if depth >= SIG_WF_CLOSURE_DEPTH { return true }
+    let ti = blood.Ordinal.index(ty)
+    if !memo.nodes.insert(WfNodeKey { home, ti }) { return false }
+    let .Some(n) = home.ty_node(ctx.tys, ctx.env, ti) else { return false }
+    sig_wf_has_closure_node(ctx, home, n, depth, mut memo)
+}
+
+priv fn sig_wf_has_closure_node(ctx: WfWrapContext, home: WfHome, n: blood.TyNode, depth: u32, mut memo: SigWfClosureMemo) -> bool {
+    match n {
+        .Closure { .. } => true
+        .View(elem) | .Mut(elem) | .Slice(elem) | .Array { elem, .. } | .Buf(elem) =>
+            sig_wf_has_closure_rec(ctx, home, elem, depth + 1, mut memo)
+        .Tuple(items) => {
+            for it in items {
+                if sig_wf_has_closure_rec(ctx, home, it, depth + 1, mut memo) { return true }
+            }
+            false
+        }
+        .Named { slot, args } => {
+            for a in args {
+                if sig_wf_has_closure_rec(ctx, home, a, depth + 1, mut memo) { return true }
+            }
+            sig_wf_target_has_closure(ctx, home, slot, depth, mut memo)
+        }
+        .Variant { slot, .. } => sig_wf_target_has_closure(ctx, home, slot, depth, mut memo)
+        _ => false
+    }
+}
+
+priv fn sig_wf_target_has_closure(ctx: WfWrapContext, home: WfHome, slot: blood.SlotPath, depth: u32, mut memo: SigWfClosureMemo) -> bool {
+    let .Some(target) = ctx.resolve(home, slot) else { return false }
+    if !memo.targets.insert(target) { return false }
+    for rt in ctx.inline_roots(target) {
+        if sig_wf_has_closure_rec(ctx, target, rt, depth + 1, mut memo) { return true }
+    }
+    false
+}
+
+priv fn sig_wf_has_self_slot(types: blood.Types) -> bool {
+    for n in types.nodes {
+        match n {
+            blood.TyNode.Named { slot, .. } => if slot.slots.len() == 0 { return true }
+            blood.TyNode.Variant { slot, .. } => if slot.slots.len() == 0 { return true }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn sig_wf_has_wrap_site(types: blood.Types) -> bool {
+    for n in types.nodes {
+        match n {
+            .View | .Mut | .Slice | .Array | .Buf | .Fn | .Closure => return true
+            .Tuple(items) | .Named { args: items, .. } => if items.len() != 0 { return true }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Declaration-level type positions that forbid closure-bearing types. Shared by both eligibility
+/// gating (`WfClosureScan.add_node`) and `sig_wf_closure_wrappers_in`.
+priv fn sig_wf_node_closure_roots(node: blood.SigNode) -> Vec<blood.TyId> {
+    match node {
+        .Struct | .Enum | .Refined => sig_wf_inline_roots(node)
+        .Const { ty, .. } => [ty]
+        .Fn { ret, .. } => [ret]
+        .Trait { ops, .. } | .Service { ops, .. } => [op.ret for op in ops]
+        _ => []
+    }
+}
+
+priv fn sig_wf_has_closure_in_types(types: blood.Types) -> bool {
+    for n in types.nodes { if n is blood.TyNode.Closure { return true } }
+    false
+}
+
+priv fn sig_wf_env_has_closure(env: blood.Sigs) -> bool {
+    for i in 0..env.sig_count() {
+        let sig = env.sig_view(i)
+        if blood.sig_is_data(sig.node) && sig_wf_has_closure_in_types(sig.types) { return true }
+    }
+    false
+}
+
+/// Shared eligibility scan for single-header and recursive-group closure checks.
+@derive(Copy)
+priv struct WfClosureScan {
+    priv has_site: bool = false
+    priv has_closure: bool = false
+    priv has_nominal: bool = false
+}
+
+priv fn WfClosureScan.add_types(mut scan: WfClosureScan, types: blood.Types) {
+    if !scan.has_site && sig_wf_has_wrap_site(types) { scan.has_site = true }
+    if scan.has_closure { return }
+    for n in types.nodes {
+        match n {
+            .Closure => { scan.has_closure = true; return }
+            .Named | .Variant => scan.has_nominal = true
+            _ => ()
+        }
+    }
+}
+
+/// Call only after every `add_types` call so `has_closure` and `has_nominal` cover the full
+/// header or group before gating `sig_wf_node_closure_roots`.
+priv fn WfClosureScan.add_node(mut scan: WfClosureScan, node: blood.SigNode) {
+    if !scan.has_site && (scan.has_closure || scan.has_nominal) && sig_wf_node_closure_roots(node).len() != 0 {
+        scan.has_site = true
+    }
+}
+
+priv fn WfClosureScan.needed(scan: WfClosureScan, env: blood.Sigs) -> bool {
+    scan.has_site && (scan.has_closure || (scan.has_nominal && sig_wf_env_has_closure(env)))
+}
+
+priv fn sig_wf_needs_closure_check(types: blood.Types, node: blood.SigNode, env: blood.Sigs) -> bool {
+    let scan = WfClosureScan {}
+    scan.add_types(types)
+    scan.add_node(node)
+    scan.needed(env)
+}
+
+/// Returns the first member index whose signature places a closure-bearing type in a forbidden
+/// position: `view`, `mut`, slice, array, `buf`, a tuple, a nominal type argument, a struct or
+/// enum field, a refined base, a `const` type, or a function, trait-op, service-op, or callable
+/// return (directly or via a recursive self, sibling, or external data row).
+pub fn sig_wf_closure_wrappers_group(members: Vec<blood.Def>, tys: Vec<blood.Types>, nodes: Vec<blood.SigNode>, ids: Vec<blood.Hash>, env: blood.Sigs) -> Option<u64> {
+    let scan = WfClosureScan {}
+    for t in tys { scan.add_types(t) }
+    for i in 0..std.num.min(nodes.len(), tys.len()) { scan.add_node(nodes[i]) }
+    if !scan.needed(env) { return .None }
+    sig_wf_closure_wrappers_in(.Group(members), tys, nodes, ids, env)
+}
+
+priv fn sig_wf_closure_wrappers_in(scope: WfScope, tys: Vec<blood.Types>, nodes: Vec<blood.SigNode>, ids: Vec<blood.Hash>, env: blood.Sigs) -> Option<u64> {
+    let id_ix = sig_wf_hash_index(ids)
+    let env_ix = if ids.len() != 0 { sig_wf_hash_index(env.defs) } else { Map.new<blood.Hash, u64>() }
+    let ctx = WfWrapContext { scope, tys, nodes, ids, id_ix, env, env_ix }
+    let cl_memo = SigWfClosureMemo { nodes: Set.new(), targets: Set.new() }
+    for i in 0..tys.len() {
+        let t = tys[i]
+        let home = WfHome.Member(i)
+        if i < nodes.len() {
+            for rt in sig_wf_node_closure_roots(nodes[i]) {
+                if sig_wf_has_closure_rec(ctx, home, rt, 0, mut cl_memo) { return .Some(i) }
+            }
+        }
+        for n in t.nodes {
+            match n {
+                .View(elem) | .Mut(elem) | .Slice(elem) | .Array { elem, .. } | .Buf(elem)
+                | .Fn { ret: elem, .. } | .Closure { ret: elem, .. } => {
+                    if sig_wf_has_closure_rec(ctx, home, elem, 0, mut cl_memo) {
+                        return .Some(i)
+                    }
+                }
+                .Tuple(items) | .Named { args: items, .. } => {
+                    for it in items {
+                        if sig_wf_has_closure_rec(ctx, home, it, 0, mut cl_memo) {
+                            return .Some(i)
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    .None
+}

@@ -1,0 +1,3976 @@
+/// `fuzzy`: a Smith-Waterman scorer for pickers, pure Blood and allocation-free once a
+/// `Matcher` is warm. Supports full Unicode simple case folding (`std.text.fold_char`) and
+/// Unicode smart-case while keeping pure-ASCII inputs on a zero-overhead SWAR/SIMD byte path.
+///
+/// Weights, summed over the chosen embedding: every matched byte is `SCORE_MATCH` (16), minus
+/// `PENALTY_CASE` (1) when case-folding matches a different case. The first matched unit and any
+/// match following a gap earn their position's boundary bonus (`BONUS_FIRST` 16 at byte 0,
+/// `BONUS_PATH` 10 after `/` or `\`, `BONUS_DELIM` 8 after `_`, `-`, `.`, `:`, ASCII space (`' '`),
+/// or tab (`'\t'`) (not `'\n'`, `'\r'`, or other Unicode whitespace), `BONUS_CAMEL`
+/// 9 where a lower-case scalar precedes an upper-case one). Adjacent matches earn
+/// `BONUS_CONSECUTIVE` (12) instead of a boundary bonus, so adjacency is preferred locally over
+/// path, camelCase, and delimiter steps (12 > 10, 9, 8) and contiguous matches beat scattered ones
+/// from an equal or weaker starting position. A short mid-word contiguous match can still lose to
+/// a scattered match anchored at byte 0 (`BONUS_FIRST` 16): for `"abc"` in `"a_b_c xabc"`,
+/// `[0, 2, 4]` scores 74 versus 72 for `[7, 8, 9]`. A gap costs `PENALTY_GAP_START` (3) plus
+/// `PENALTY_GAP_EXT` (1) per byte after the first. Nothing before the first match is charged, so a
+/// path's tail ranks like its head.
+namespace fuzzy
+
+/// How a `Matcher` compares text: `Smart` folds only when the needle holds no upper-case scalar
+/// (the picker default), `Sensitive` never folds, `Insensitive` always folds via Unicode simple
+/// case folding.
+@derive(Copy)
+pub enum CaseMode {
+    Smart,
+    Sensitive,
+    Insensitive,
+}
+
+/// Resolved per-needle case-folding choice produced by [[fold_of]] after resolving
+/// [[CaseMode.Smart]]: `Sensitive` compares bytes and scalars verbatim, while `Fold` applies
+/// ASCII or Unicode simple case folding.
+@derive(Copy, Eq, Show)
+pub enum CaseFold {
+    Sensitive,
+    Fold,
+}
+
+/// One accepted match: its score (exact optimal Gotoh DP within `MAX_DP_NEEDLE` and
+/// `MAX_DP_HAYSTACK`; two-start linear greedy approximation past either cap), and the strictly
+/// increasing byte positions inside the haystack covering every matched byte/scalar.
+pub struct Match {
+    pub score: i64,
+    pub positions: Vec<u64>,
+}
+
+/// One line `rank_lines` kept: the line's index in the input, and its total score.
+@derive(Copy)
+pub struct Ranked {
+    pub index: u64,
+    pub score: i64,
+}
+
+/// A half-open `[start, end)` byte span inside a line.
+@derive(Eq, Copy)
+pub struct ByteSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Forward-scan prefilter bounds: earliest `pos[0]` (`first`) and exclusive end `hi` (`hi - 1 <= pos[n - 1]`).
+@derive(Copy)
+priv struct PreSpan {
+    priv first: u64,
+    priv hi: u64,
+}
+
+@derive(Copy)
+priv struct SingleHit {
+    priv score: i64,
+    priv pos: u64,
+}
+
+/// Tight bounds the prefilter proved every valid subsequence embedding satisfies:
+/// `first <= pos[0] <= lo` and `hi - 1 <= pos[n - 1] <= last`.
+@derive(Copy)
+priv struct Span {
+    priv first: u64,
+    priv lo: u64,
+    priv hi: u64,
+    priv last: u64,
+}
+
+@derive(Copy)
+priv struct Unit {
+    priv code: u32,
+    priv len: u64,
+}
+
+/// Whether an internal match pass computes only the score or also records matched byte positions.
+@derive(Copy)
+priv enum MatchTrace {
+    ScoreOnly,
+    Positions,
+}
+
+priv const SCORE_MATCH: i64 = 16
+priv const BONUS_FIRST: i64 = 16
+priv const BONUS_PATH: i64 = 10
+priv const BONUS_DELIM: i64 = 8
+priv const BONUS_CAMEL: i64 = 9
+priv const BONUS_CONSECUTIVE: i64 = 12
+priv const PENALTY_GAP_START: i64 = 3
+priv const PENALTY_GAP_EXT: i64 = 1
+priv const PENALTY_CASE: i64 = 1
+priv const ANCHOR_BONUS: i64 = 32
+
+/// High-bit tag for raw invalid UTF-8 bytes so they stay distinct from scalars and never fold.
+priv const RAW_BYTE_TAG: u32 = 0x8000_0000u32
+
+/// The longest needle the dynamic program scores; longer ones take the greedy fallback.
+priv const MAX_DP_NEEDLE: u64 = 256
+
+/// The widest tight candidate window `[first, last]` the dynamic program scores; wider ones take
+/// the linear greedy fallback, so no input asks for a quadratic matrix or overflows `u16` parents.
+priv const MAX_DP_HAYSTACK: u64 = 4096
+
+/// A cell no embedding reaches. Adding the largest bonus or subtracting a gap keeps it deeply
+/// negative, which is what the `REACH_CUT` screen reads.
+priv const UNREACHABLE: i64 = -1152921504606846976
+
+/// Half of `UNREACHABLE`: a score above it is a real embedding, not an arithmetic leftover.
+priv const REACH_CUT: i64 = -576460752303423488
+
+/// Narrow DP sentinels: every reachable score within `MAX_DP_NEEDLE` x `MAX_DP_HAYSTACK` sits
+/// well inside `[-100_000, +100_000]`, so `i32` rows keep scratch half the size in L1d.
+priv const UNREACHABLE_DP: i32 = -1073741824i32
+priv const REACH_CUT_DP: i32 = -536870912i32
+priv const SCORE_MATCH_DP: i32 = SCORE_MATCH.to_i32()
+priv const BONUS_CONSECUTIVE_DP: i32 = BONUS_CONSECUTIVE.to_i32()
+priv const PENALTY_GAP_START_DP: i32 = PENALTY_GAP_START.to_i32()
+priv const PENALTY_GAP_EXT_DP: i32 = PENALTY_GAP_EXT.to_i32()
+priv const PENALTY_CASE_DP: i32 = PENALTY_CASE.to_i32()
+priv const BONUS_FIRST_DP: i32 = BONUS_FIRST.to_i32()
+priv const BONUS_PATH_U8: u8 = BONUS_PATH.to_u8()
+priv const BONUS_CAMEL_U8: u8 = BONUS_CAMEL.to_u8()
+priv const BONUS_DELIM_U8: u8 = BONUS_DELIM.to_u8()
+priv const STEP_CONSEC_DP: i32 = SCORE_MATCH_DP + BONUS_CONSECUTIVE_DP
+priv const STEP_CONSEC_I16: i16 = STEP_CONSEC_DP.to_i16()
+priv const PENALTY_GAP_START_I16: i16 = PENALTY_GAP_START.to_i16()
+priv const PENALTY_GAP_EXT_I16: i16 = PENALTY_GAP_EXT.to_i16()
+priv const PENALTY_CASE_I16: i16 = PENALTY_CASE.to_i16()
+priv const LANE_STRIDE_I16: i16 = 16i16 * PENALTY_GAP_EXT_I16
+priv const STEP_GAP_DP: i32 = SCORE_MATCH_DP - PENALTY_GAP_START_DP + 2i32 * PENALTY_GAP_EXT_DP
+priv const BONUS_GAP_BIAS_U8: u8 = (SCORE_MATCH - PENALTY_GAP_START).to_u8()
+priv const SINGLE_INNER_CEIL_DP: i32 = SCORE_MATCH_DP + BONUS_PATH.to_i32()
+priv const PAIR_FIRST_CEIL_DP: i32 = SCORE_MATCH_DP + BONUS_FIRST.to_i32() + STEP_CONSEC_DP
+priv const PAIR_INNER_CEIL_DP: i32 = SINGLE_INNER_CEIL_DP + STEP_CONSEC_DP
+
+priv const ONES: u64 = 0x0101_0101_0101_0101u64
+priv const HIGHS: u64 = 0x8080_8080_8080_8080u64
+priv const CASE_BITS: u64 = 0x2020_2020_2020_2020u64
+priv const SIMD_CUT: u64 = 256u64
+
+@inline(always) @overflow(wrap)
+priv fn is_upper(b: u8) -> bool {
+    (b - 65u8) <= 25u8
+}
+
+@inline(always) @overflow(wrap)
+priv fn is_lower(b: u8) -> bool {
+    (b - 97u8) <= 25u8
+}
+
+@inline(always) @overflow(wrap)
+priv fn to_lower(b: u8) -> u8 {
+    if (b - 65u8) <= 25u8 { b + 32u8 } else { b }
+}
+
+/// A byte that separates words in a path or an identifier (`_`, `-`, `.`, `:`, `' '`, or `'\t'`;
+/// excludes `'\n'`, `'\r'`, and other whitespace), so the byte after it starts a word.
+@inline(always)
+priv fn is_delim(c: u8) -> bool {
+    c == '_' || c == '-' || c == '.' || c == ':' || c == ' ' || c == '\t'
+}
+
+@inline(always) @overflow(wrap)
+priv fn bytes_eq(a: u8, b: u8, fold: bool) -> bool {
+    if fold { to_lower(a) == to_lower(b) } else { a == b }
+}
+
+/// Single-pass needle classification for ASCII fast paths:
+/// bit 0 = has non-ASCII byte (returns `1` immediately),
+/// bit 1 = has ASCII uppercase `'A'..'Z'`,
+/// bit 2 = has ASCII `'s'`/`'S'`/`'k'`/`'K'` (the only ASCII targets of non-ASCII case folds).
+@inline @overflow(wrap)
+priv fn scan_needle_flags(s: [u8]) -> u8 {
+    let flags: u8 = 0u8
+    for i in 0u64..s.len {
+        let b: u8 = s[i]
+        if b >= 128u8 { return 1u8 }
+        if is_upper(b) { flags |= 2u8 }
+        if is_ascii_sk_lower(b | 32u8) { flags |= 4u8 }
+    }
+    flags
+}
+
+/// Whether an ASCII-lowercased byte (`b | 32`) is `'s'` or `'k'`, the only targets of non-ASCII folds.
+@inline(always) @overflow(wrap)
+priv fn is_ascii_sk_lower(lo: u8) -> bool {
+    lo == 's' || lo == 'k'
+}
+
+/// Only two non-ASCII Unicode scalars fold to ASCII under CaseFolding.txt C+S:
+/// `U+017F` (`ſ` -> `'s'`) and `U+212A` (`K` -> `'k'`).
+@inline @overflow(wrap)
+pub fn has_ascii_sk(s: [u8]) -> bool {
+    let n: u64 = s.len
+    let i: u64 = 0u64
+    if n >= 32u64 {
+        let bit5: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+        let vs: simd<u8, 32> = std.simd.u8x32.splat(115u8)
+        let vk: simd<u8, 32> = std.simd.u8x32.splat(107u8)
+        while n - i >= 32u64 {
+            let lo: simd<u8, 32> = std.simd.u8x32.load(s, i) | bit5
+            if (((lo == vs) | (lo == vk)).bitmask()) != 0u32 { return true }
+            i += 32u64
+        }
+    }
+    while i < n {
+        if is_ascii_sk_lower(s[i] | 32u8) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Strictly decodes one valid UTF-8 scalar at `s[at..]`, or returns `(RAW_BYTE_TAG | b0, 1)` for
+/// any ill-formed byte (overlong, surrogate, `> U+10FFFF`, truncated, or invalid lead byte).
+@cold @overflow(wrap)
+priv fn decode_utf8_non_ascii(s: [u8], at: u64, b0: u8) -> Unit {
+    let dec: std.text.Decoded = std.bytes.decode_utf8_at(s, at)
+        ?? return Unit { code: RAW_BYTE_TAG | b0.to_u32(), len: 1u64 }
+    Unit { code: dec.c, len: dec.len }
+}
+
+@inline(always) @overflow(wrap)
+priv fn decode_utf8_unit(s: [u8], at: u64) -> Unit {
+    let b0: u8 = s[at]
+    if b0 < 128u8 {
+        Unit { code: b0.to_u32(), len: 1u64 }
+    } else {
+        decode_utf8_non_ascii(s, at, b0)
+    }
+}
+
+/// True when `s` contains any ill-formed UTF-8 byte (tagged with `RAW_BYTE_TAG` by
+/// `decode_utf8_unit`). Pure-ASCII slices exit immediately on the SIMD/SWAR path.
+@inline @overflow(wrap)
+priv fn has_invalid_utf8(s: [u8]) -> bool {
+    if std.bytes.is_ascii(s) { return false }
+    let i: u64 = 0u64
+    while i < s.len {
+        let u: Unit = decode_utf8_unit(s, i)
+        if (u.code & RAW_BYTE_TAG) != 0u32 { return true }
+        i += u.len
+    }
+    false
+}
+
+/// Simple Unicode case fold for a decoded `Unit.code` (raw invalid bytes never fold).
+@inline(always) @overflow(wrap)
+priv fn fold_unit(u: u32) -> u32 {
+    if u < 128u32 {
+        if (u - 65u32) <= 25u32 { u + 32u32 } else { u }
+    } else if (u & RAW_BYTE_TAG) != 0u32 {
+        u
+    } else {
+        std.text.fold_char(std.text.Char(u))
+    }
+}
+
+/// UCD 18.0.0 `Lowercase` and `Uppercase` tables (5-bit base-64 delta-varint, derived from
+/// official Unicode 18.0.0 `DerivedCoreProperties.txt`, retaining property-only scalars and
+/// excluding `U+0295` removed after 16.0.0). Kept inlined so `pkg/fuzzy` keeps zero `pkg/`
+/// dependencies (`std.text` exposes simple case mappings via `fold_char`/`lower_char`/`upper_char`
+/// rather than the `Lowercase`/`Uppercase`/`L|N` properties); each 16-entry checkpoint array
+/// records `(prev_cp, byte_off)` at range index `floor(k * range_count / 16)`. Verified for
+/// decoded invariants, checkpoints, FNV-1a-64 hashes, `std.text.unicode_version() == "18.0.0"`,
+/// and exhaustive `std.text.{lower,upper}_char` agreement in `pkg/fuzzy/fuzzy_tests.blood`.
+priv const FZ_UCD_LOWERCASE: str = "b3Pp10A040e1N1710101010101010101010101010101010101010101010101010101011101010101010101110101010101010101010101010101010101010101010102010122010203140203220201010201110203010212260202010101010101010111010101010101010112010301010101010101010101010101010101010101010101010101010101016202110401010101e22c171U4a30l10103023I0Rc11132101010101010101010101014102021t1p1101010101010101010101010101010101090101010101010101010101010101010101010101010101010101020101010101011101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010i107i121dW2k113yN5ce2810v3/5b2010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010181010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101885A78785A7878D2787878411603211832187A211z30D0GFk303130R04040218340b1F40lQPgW1p110311010104011173010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101011701040Cf11050tiU010101010101010101010101010101010101010101010J010101010101010101010101012f401010101010121010101010101010101010101010101010101010101010101010101010101910102010101010401020121010101010101010101050501010101010101040102010101010101010L31012vPk11D6p2aWJ6C4jb1Png1h1i4d1X4A1E1611dE0221j11Dai1s1Z3LWz2VamLVX1OgkPPQ61HQPQ310161AQPQPQPQPQPQPQPQPQSRO15QO15QO15QO15QO1510uz191u1161011121L1010101210101010101010G6w1s1q1Z1uf2b1"
+priv const FZ_UCD_LOWER_CHK_CP: [u32; 16] = [0u32, 332u32, 448u32, 546u32, 1021u32, 1212u32, 1302u32, 7722u32, 7810u32, 7904u32, 8501u32, 11446u32, 42590u32, 42830u32, 42942u32, 119996u32]
+priv const FZ_UCD_LOWER_CHK_OFF: [u16; 16] = [0u16, 89u16, 177u16, 263u16, 356u16, 444u16, 532u16, 629u16, 717u16, 803u16, 893u16, 984u16, 1075u16, 1162u16, 1250u16, 1362u16]
+priv const FZ_UCD_UPPERCASE: str = "b2Pf3M16b101010101010101010101010101010101010101010101010101010102010101010101010201010101010101010101010101010101010101010101011101031101112231112311110101110201112101130702020201010101010101020101010101010101020201210101010101010101010101010101010101010101010101010101010107111201310101010b90103080601210111G18d10223010101010101010101010105020112s1q1010101010101010101010101010101010901010101010101010101010101010101010101010101010101010111010101010102010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010102f1jW2f11050sMv2te206k122aA01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010901010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010109785A78785B010101087i23C3C3C4B3g8040322220346010101323A150QFJ0sPPqz1p1q10122010101310208210101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010801040nkU010101010101010101010101010101010101010101010J010101010101010101010101010h4010101010101030101010101010101010101010101010101010101010101010101010101010A01011101010104010201030101010101010101010141410101010101010131011101010101010101140I0wR1tZKPfg1h1i4d1Y4A1E1611kx1s1Z4LWz2VamLVa2OhkPPQPQPQ01120212317QPQ1132716R113141036RPQPQPQPQPQPUOb1Ob1Ob1Ob1Ob10vX1070102030M010101030101010101010bm2b1oa2P6P6P"
+priv const FZ_UCD_UPPER_CHK_CP: [u32; 16] = [0u32, 335u32, 445u32, 545u32, 1013u32, 1205u32, 1293u32, 7713u32, 7799u32, 7891u32, 8470u32, 11437u32, 42583u32, 42821u32, 42927u32, 119981u32]
+priv const FZ_UCD_UPPER_CHK_OFF: [u16; 16] = [0u16, 87u16, 171u16, 257u16, 343u16, 429u16, 515u16, 609u16, 695u16, 779u16, 865u16, 956u16, 1042u16, 1127u16, 1213u16, 1317u16]
+/// UCD 18.0.0 General Category `L | N` (`Lu|Ll|Lt|Lm|Lo|Nd|Nl|No`, excluding `Other_Lowercase` /
+/// `Other_Uppercase` marks/symbols such as `U+0345`, `U+24B6..U+24E9`, and `_`), generated from
+/// official Unicode 18.0.0 `extracted/DerivedGeneralCategory.txt` in the same 5-bit base-64
+/// delta-varint format to match `fzf`'s `unicode.IsLetter || unicode.IsNumber` boundary check.
+priv const FZ_UCD_ALNUM: str = "q197P6Pp10711031121M1U1jE4BE47010b441123106012101J1s21k48f51f1116i121d2Q43n1k1L9411c310F17E20G01TTy2B0Ek191405L409030NO7A5N16Gj1W1v130I079491F47212L16103330G0D1124B252085412L16111111V3107922G8121L16111430I0F14990B7212L16111430U1124916B015321331101131323BM0LCI7121M1F30Q2112149861047121M191430U2114911H8121i120G052194I155H3N181026V9Hp111C699h1110141N1019119024109923a10VJC71d1R4t3k1KA65433031724CC0196f110502k11mA132610132i1132a1132610132E1y1132c2EJ3FGv2253lJ2G1P5k23A7HDIEHEC12Ft1d10403969M96y2742b1105f2AUh1h124Bl14P6Af1M9u1l1969D0Z2o1H739j1TDx1Qd1S93q12A5k122j131511305/5a2v8252f125271010101U2u11610321633254C5216t31255A5Gc3040291034601010131A2354401z1wMX1o2LwJTmd1e76331902f110502x170GM9616161616161616q20vE2P874244v2621z2135k11Z233AVq1Fa19U71Ea19h1EaA/n6a2muLd2n12m83RKo1GU2p2h182g32s240EG12131MD5At1Er1S9O530111f1AMPS7o1SA641O1i1N217496M303r11031242010O22A72C5252596161k11D212s3D96dZACM4q1ei8nB2j3g16C450191C141011111l3b1kBI/12v1i1Bu341g4J97P6PBy235252522d1B1P1I111E2Dc1W3Cm1Cy1H1u7S3q1GQ4d19T5f1AT2d14714k1Z4296d14d14h18t1CA1E16111A1E16113t1Cw99LA7O51j11Da25201l111302M2U2f188q1I115a14P6Pg1x14J2o1F3121SA8NU1Va171R64Gv1AL2Q5PN6q2i2x1s1Ds17j1C96f19MW6U1j161G5HLHh18LB3RHo1RKMCu1QT1120Dm1a1O799d1F940208c130Cp1E3BA104JBH1OJ1/1610131E197o1H9B7212L16111430I0C4U910201f110P010m1u1I35952Up1K11089g5o1j13e1p1K0B9g1k1D0796JSQLB46z5l1u3s2C72027111NF010E9g272g1G010S0Ah170L0Bn1J0Ii2H0v5a1F9681e1H0FS5Tq36111f1L09965111VE0796l14970o7IF01C1b1S9w20FKl1zSg3p35o6Cw9ji2a3Fpb1H5PWY35gIzv6TI9gw1yH7U196o2196TIp1G3C9161K5IqDm139g6w29O2Om1k250c2Ca2110E49Wg7e1b1/2s3DrSEs1Zq7316111i990T220E47lCei2k35C3879wc49go1JCJm3Oh4u21g2112021231B10161a21327161R131410361uA1O1O1U1O1U1O1U1O1U1O172r1ay1b4E6w1s1q1Z1s4m1A62940bATIl149wER49w6T2Af6U1211162491a7613111E1e628q1d27049xOW11213m2m11Ec631Q1110201913101060401010121110201010101011102316131310191G52141GeICdx29ga1/wj1a1+i41nu52qj7FnJcn2ZGcp1kW45jj8gYg1/bB"
+priv const FZ_UCD_ALNUM_CHK_CP: [u32; 16] = [0u32, 2075u32, 2829u32, 3415u32, 4745u32, 7002u32, 8527u32, 42784u32, 55292u32, 66772u32, 68681u32, 70449u32, 72251u32, 92976u32, 120075u32, 125260u32]
+priv const FZ_UCD_ALNUM_CHK_OFF: [u16; 16] = [0u16, 113u16, 214u16, 313u16, 423u16, 540u16, 651u16, 783u16, 894u16, 1019u16, 1137u16, 1252u16, 1368u16, 1500u16, 1630u16, 1748u16]
+
+@inline @overflow(wrap)
+priv fn fz_vdigit(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        (b.to_u64() - 48u64) << 1u64
+    } else if b >= 'A' && b <= 86u8 {
+        (b.to_u64() - 55u64) << 1u64
+    } else if b >= 'a' && b <= 'z' {
+        ((b.to_u64() - 97u64) << 1u64) | 1u64
+    } else if b >= 87u8 && b <= 'Z' {
+        ((b.to_u64() - 61u64) << 1u64) | 1u64
+    } else if b == '+' {
+        61u64
+    } else {
+        63u64
+    }
+}
+
+@cold @overflow(wrap)
+priv fn fz_ucd_contains(s: str, chk_cp: [u32; 16], chk_off: [u16; 16], c: u32) -> bool {
+    let slot: u64 = 0u64
+    for k in 1u64..16u64 {
+        if c < chk_cp[k] { break }
+        slot = k
+    }
+    let at: u64 = chk_off[slot].to_u64()
+    let prev: u64 = chk_cp[slot].to_u64()
+    let target: u64 = c.to_u64()
+    while at < s.len {
+        let gap: u64 = 0u64
+        let shg: u64 = 0u64
+        loop {
+            let raw: u64 = fz_vdigit(s.byte(at))
+            at += 1u64
+            gap = gap | ((raw >> 1u64) << shg)
+            if (raw & 1u64) == 0u64 { break }
+            shg += 5u64
+        }
+        let span: u64 = 0u64
+        let shs: u64 = 0u64
+        loop {
+            let raw: u64 = fz_vdigit(s.byte(at))
+            at += 1u64
+            span = span | ((raw >> 1u64) << shs)
+            if (raw & 1u64) == 0u64 { break }
+            shs += 5u64
+        }
+        let lo: u64 = prev + gap
+        if target < lo { return false }
+        let hi: u64 = lo + span
+        if target <= hi { return true }
+        prev = hi + 1u64
+    }
+    false
+}
+
+/// Non-ASCII scalars that are targets of simple case folding (`CaseFolding.txt` C/S) while all
+/// three outgoing mappings (`fold_char`, `lower_char`, `upper_char`) are identity:
+/// U+00DF ß (<- U+1E9E ẞ), U+0390 ΐ, U+03B0 ΰ, U+FB06 ﬆ.
+@inline
+priv fn fz_is_inverse_only_fold_target(u: u32) -> bool {
+    u == 0x00DFu32 || u == 0x0390u32 || u == 0x03B0u32 || u == 0xFB06u32
+}
+
+/// Exact Latin-1 (`U+0080..U+00FF`) bitsets matching `FZ_UCD_{LOWERCASE,UPPERCASE,ALNUM}`.
+priv const FZ_LATIN1_LOWER_LO: u64 = 0x0420040000000000u64
+priv const FZ_LATIN1_LOWER_HI: u64 = 0xff7fffff80000000u64
+priv const FZ_LATIN1_UPPER_HI: u64 = 0x000000007f7fffffu64
+priv const FZ_LATIN1_ALNUM_LO: u64 = 0x762c040000000000u64
+priv const FZ_LATIN1_ALNUM_HI: u64 = 0xff7fffffff7fffffu64
+
+@inline(always) @overflow(wrap)
+priv fn is_upper_unit(u: u32) -> bool {
+    if u < 128u32 {
+        (u - 65u32) <= 25u32
+    } else if u < 256u32 {
+        u >= 192u32 && ((FZ_LATIN1_UPPER_HI >> (u - 192u32).to_u64()) & 1u64) != 0u64
+    } else if (u & RAW_BYTE_TAG) != 0u32 {
+        false
+    } else {
+        fz_ucd_contains(FZ_UCD_UPPERCASE, FZ_UCD_UPPER_CHK_CP, FZ_UCD_UPPER_CHK_OFF, u)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn is_lower_unit(u: u32) -> bool {
+    if u < 128u32 {
+        (u - 97u32) <= 25u32
+    } else if u < 192u32 {
+        ((FZ_LATIN1_LOWER_LO >> (u - 128u32).to_u64()) & 1u64) != 0u64
+    } else if u < 256u32 {
+        ((FZ_LATIN1_LOWER_HI >> (u - 192u32).to_u64()) & 1u64) != 0u64
+    } else if (u & RAW_BYTE_TAG) != 0u32 {
+        false
+    } else {
+        fz_ucd_contains(FZ_UCD_LOWERCASE, FZ_UCD_LOWER_CHK_CP, FZ_UCD_LOWER_CHK_OFF, u)
+    }
+}
+
+/// True when decoded unit `u` is a Unicode Letter or Number (General Category `L | N`). Raw
+/// invalid UTF-8 bytes and `_` return `false`, matching `fzf` 0.75.0 `charClassOf`.
+@inline(always) @overflow(wrap)
+priv fn is_alnum_unit(u: u32) -> bool {
+    if u < 128u32 {
+        std.text.is_ascii_alnum(u.to_u8())
+    } else if u < 192u32 {
+        ((FZ_LATIN1_ALNUM_LO >> (u - 128u32).to_u64()) & 1u64) != 0u64
+    } else if u < 256u32 {
+        ((FZ_LATIN1_ALNUM_HI >> (u - 192u32).to_u64()) & 1u64) != 0u64
+    } else if (u & RAW_BYTE_TAG) != 0u32 {
+        false
+    } else {
+        fz_ucd_contains(FZ_UCD_ALNUM, FZ_UCD_ALNUM_CHK_CP, FZ_UCD_ALNUM_CHK_OFF, u)
+    }
+}
+
+/// True when `s` contains any valid non-ASCII scalar whose simple case-fold stays non-ASCII, or
+/// any tagged malformed UTF-8 byte (such as `[0xff]`). Such a needle can never match a pure-ASCII
+/// haystack.
+pub fn requires_non_ascii(s: [u8], fold: CaseFold) -> bool {
+    if std.bytes.is_ascii(s) { return false }
+    let folding: bool = fold is .Fold
+    let i: u64 = 0u64
+    while i < s.len {
+        let u: Unit = decode_utf8_unit(s, i)
+        if u.code >= 128u32 {
+            if !folding { return true }
+            if fold_unit(u.code) >= 128u32 { return true }
+        }
+        i += u.len
+    }
+    false
+}
+
+/// Whether the valid scalar starting at `s[at]` has a distinct simple-case-folding partner (so
+/// its raw UTF-8 bytes cannot serve as a literal byte prefilter when folding). Returns `false`
+/// when `at >= s.len`, or for scalars like `U+0130` (`İ`) and `U+0131` (`ı`) whose simple
+/// lower/upper mapping differs while their simple fold is itself with no other scalar folding in.
+pub fn non_ascii_folds(s: [u8], at: u64) -> bool {
+    if at >= s.len { return false }
+    let u: Unit = decode_utf8_unit(s, at)
+    if u.code < 128u32 || (u.code & RAW_BYTE_TAG) != 0u32 { return false }
+    let c: std.text.Char = std.text.Char(u.code)
+    let fc: u32 = std.text.fold_char(c)
+    if fc != u.code || fz_is_inverse_only_fold_target(u.code) { return true }
+    let lc: u32 = std.text.lower_char(c)
+    if lc != u.code && std.text.fold_char(std.text.Char(lc)) == u.code { return true }
+    let uc: u32 = std.text.upper_char(c)
+    uc != u.code && std.text.fold_char(std.text.Char(uc)) == u.code
+}
+
+/// Only `ſ` (0xC5 0xBF) and `K` (0xE2 0x84 0xAA) fold to ASCII; within DP caps, non-ASCII bytes
+/// lacking those lead bytes share exact byte gap distances and `boundary_bonus_utf8`.
+@cold @overflow(wrap)
+priv fn hay_has_sk_slow(hay: [u8], n: u64) -> bool {
+    hay.len > MAX_DP_HAYSTACK || n > MAX_DP_NEEDLE || std.bytes.find_byte2(hay, 0u64, hay.len, 0xC5u8, 0xE2u8) < hay.len
+}
+
+/// True when `(needle, hay, fold)` must use the UTF-8 scalar matcher instead of the ASCII byte path.
+@inline
+priv fn needs_unicode(needle: [u8], hay: [u8], fold: bool) -> bool {
+    !std.bytes.is_ascii(needle) || (fold && has_ascii_sk(needle) && !std.bytes.is_ascii(hay) && hay_has_sk_slow(hay, needle.len))
+}
+
+/// Whether `s` holds an upper-case ASCII or Unicode scalar, which turns `CaseMode.Smart`
+/// case-sensitive. Pure-ASCII inputs stay on the 8-byte SWAR fast path.
+@inline @overflow(wrap)
+priv fn has_upper(s: [u8]) -> bool {
+    let n: u64 = s.len
+    let i: u64 = 0u64
+    let hi: u64 = 0u64
+    while i + 8u64 <= n {
+        let w: u64 = std.bytes.load_u64_le(s, i)
+        hi = hi | (w & HIGHS)
+        let m: u64 = w & 0x7f7f_7f7f_7f7f_7f7fu64
+        let up: u64 = (m + 0x3f3f_3f3f_3f3f_3f3fu64) & ~(m + 0x2525_2525_2525_2525u64) & ~w & HIGHS
+        if up != 0u64 { return true }
+        i = i + 8u64
+    }
+    while i < n {
+        let b: u8 = s[i]
+        if is_upper(b) { return true }
+        if b >= 128u8 { hi = 1u64 }
+        i = i + 1u64
+    }
+    if hi == 0u64 { return false }
+    has_upper_unicode(s)
+}
+
+@cold @overflow(wrap)
+priv fn has_upper_unicode(s: [u8]) -> bool {
+    let p: u64 = 0u64
+    while p < s.len {
+        let u: Unit = decode_utf8_unit(s, p)
+        if u.code >= 128u32 && is_upper_unit(u.code) { return true }
+        p += u.len
+    }
+    false
+}
+
+/// Previous-byte boundary bonus class (indexed by byte, never sliced):
+/// `10` = path (`/`, `\\`), `8` = delimiter (`\t`, ` `, `-`, `.`, `:`, `_`),
+/// `1` = ASCII lowercase (awards `BONUS_CAMEL` = 9 when followed by uppercase), `0` = none.
+priv const PREV_BON: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, BONUS_DELIM_U8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    BONUS_DELIM_U8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, BONUS_DELIM_U8, BONUS_DELIM_U8, BONUS_PATH_U8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, BONUS_DELIM_U8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, BONUS_PATH_U8, 0u8, 0u8, BONUS_DELIM_U8,
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// Boundary bonus for `cur` when preceded by `prev` (for `j > 0`).
+@inline(always) @overflow(wrap)
+pub fn boundary_after_u8(prev: u8, cur: u8) -> u8 {
+    let cls: u8 = PREV_BON[prev.to_u64()]
+    if cls != 1u8 {
+        cls
+    } else if is_upper(cur) {
+        BONUS_CAMEL_U8
+    } else {
+        0u8
+    }
+}
+
+/// Boundary bonus for `cur` when preceded by `prev` (for `j > 0`).
+@inline(always) @overflow(wrap)
+priv fn boundary_after(prev: u8, cur: u8) -> i64 {
+    boundary_after_u8(prev, cur).to_i64()
+}
+
+/// Boundary bonus for decoded scalar `cur` preceded by `prev` (delimiters are ASCII `is_delim` only).
+@inline @overflow(wrap)
+priv fn boundary_after_unit(prev: u32, cur: u32) -> i64 {
+    if prev == '/' || prev == '\\' {
+        BONUS_PATH
+    } else if prev < 128u32 && is_delim(prev.to_u8()) {
+        BONUS_DELIM
+    } else if is_lower_unit(prev) && is_upper_unit(cur) {
+        BONUS_CAMEL
+    } else {
+        0i64
+    }
+}
+
+/// Whether a match at `j` (`j < hay.len`) starts a word, which is what earns its boundary bonus.
+/// Pure-ASCII boundaries stay on the 1-byte fast path; a preceding UTF-8 lead/continuation byte
+/// decodes the previous scalar so camelCase like `éB` earns `BONUS_CAMEL`.
+@inline(always) @overflow(wrap)
+priv fn boundary_bonus(hay: [u8], j: u64) -> i64 {
+    if j == 0u64 {
+        BONUS_FIRST
+    } else {
+        let p: u8 = hay[j - 1u64]
+        let c: u8 = hay[j]
+        if (p | c) < 128u8 {
+            boundary_after(p, c)
+        } else {
+            boundary_bonus_utf8(hay, j)
+        }
+    }
+}
+
+/// Boundary bonus at byte offset `at` when Unicode camelCase may precede it.
+@cold @overflow(wrap)
+priv fn boundary_bonus_utf8(hay: [u8], at: u64) -> i64 {
+    if at == 0u64 { return BONUS_FIRST }
+    let pb: u8 = hay[at - 1u64]
+    let cb: u8 = hay[at]
+    if pb < 128u8 && cb < 128u8 { return boundary_after(pb, cb) }
+    if pb == '/' || pb == '\\' { return BONUS_PATH }
+    if pb < 128u8 && is_delim(pb) { return BONUS_DELIM }
+    let start: u64 = at - 1u64
+    let back: u64 = 0u64
+    while start > 0u64 && back < 3u64 && (hay[start] & 0xC0u8) == 0x80u8 {
+        start -= 1u64
+        back += 1u64
+    }
+    let pu: Unit = decode_utf8_unit(hay, start)
+    let prev_code: u32 = if start + pu.len == at { pu.code } else { RAW_BYTE_TAG | pb.to_u32() }
+    let cu: Unit = decode_utf8_unit(hay, at)
+    boundary_after_unit(prev_code, cu.code)
+}
+
+/// Base match score for a single matched scalar whose needle encoding has `nw` bytes (`1..=4`).
+@inline @overflow(wrap)
+priv fn unit_base_score(nw: u64, fold: bool, raw_eq: bool) -> i64 {
+    let base: i64 = SCORE_MATCH * nw.to_i64() + BONUS_CONSECUTIVE * (nw - 1u64).to_i64()
+    if fold && !raw_eq { base - PENALTY_CASE } else { base }
+}
+
+/// Heuristic byte rarity rank for SIMD skipping and prefilter probing (lower = rarer).
+/// Under [[CaseFold.Fold]], ASCII letters normalize to lowercase and add 5 for matching both cases;
+/// non-letters are unaffected.
+@inline(always) @overflow(wrap)
+pub fn byte_skip_rank(b: u8, fold: CaseFold) -> u8 {
+    let folded_alpha: bool = fold is .Fold && is_lower(b | 32u8)
+    let key: u8 = if folded_alpha { b | 32u8 } else { b }
+    let base: u8 = if key >= 128u8 { 2u8 } else if !folded_alpha && key >= 'A' && key <= 'Z' { 4u8 } else {
+        match key {
+            'q' | 'z' | 'x' | 'j' => 6u8, 'k' | 'v' | 'w' | 'y' => 12u8,
+            'f' | 'b' | 'g' | 'h' => 18u8, 'm' | 'p' | 'd' | 'u' => 24u8,
+            'c' | 'l' => 30u8, 'n' | 'r' | 's' | 't' | 'o' | 'i' | 'a' | 'e' => 40u8,
+            '/' | '_' | '.' | '-' | ' ' => 60u8,
+            _ => if key >= '0' && key <= '9' { 36u8 } else { 8u8 },
+        }
+    }
+    if folded_alpha { base + 5u8 } else { base }
+}
+
+/// Last occurrence of `sep` in `text[floor..hit]`, returning the byte right after it (or `floor`).
+@inline @overflow(wrap)
+pub fn line_start_back(text: [u8], floor: u64, hit: u64, sep: u8) -> u64 {
+    let cur: u64 = hit
+    while cur >= floor + 64u64 {
+        let base: u64 = cur - 64u64
+        let m: u64 = std.bytes.mask64(text, base, sep)
+        if m != 0u64 { return base + (64u64 - m.leading_zeros()) }
+        cur = base
+    }
+    if cur >= 64u64 {
+        let base: u64 = cur - 64u64
+        let m: u64 = std.bytes.mask64(text, base, sep)
+        if m != 0u64 { let p: u64 = base + (64u64 - m.leading_zeros()); if p > floor { return p } }
+        return floor
+    }
+    while cur > floor && text[cur - 1u64] != sep { cur -= 1u64 }
+    cur
+}
+
+/// One matched record from [[Matcher.scan_ascii_records]]; `len_cr = (match_len << 1) | has_cr`.
+@derive(Copy)
+pub struct ScanHit { pub start: u64, pub len_cr: u64, pub score: i64 }
+/// Resolves `mode` for `needle` into a concrete [[CaseFold]] choice.
+@inline(always)
+pub fn fold_of(mode: CaseMode, needle: [u8]) -> CaseFold {
+    match mode {
+        CaseMode.Insensitive => CaseFold.Fold,
+        CaseMode.Sensitive => CaseFold.Sensitive,
+        CaseMode.Smart => if has_upper(needle) { CaseFold.Sensitive } else { CaseFold.Fold },
+    }
+}
+
+@cold @overflow(wrap)
+priv fn find_exact_far(hay: [u8], from: u64, to: u64, c: u8) -> u64 {
+    std.bytes.find_byte(hay, from, to, c)
+}
+
+@cold @overflow(wrap)
+priv fn find_ci_alpha_far(hay: [u8], from: u64, to: u64, lc: u8) -> u64 {
+    std.bytes.find_byte2(hay, from, to, lc, lc ^ 32u8)
+}
+
+/// First occurrence of `want` in `hay[from..to]` (exact, or ASCII-folded when `ci_alpha` and `want`
+/// is `'a'..'z'`), or `to`. Inline SIMD/SWAR for short ranges, `@cold` stdlib SIMD for `>= SIMD_CUT`.
+@inline(always) @overflow(wrap)
+priv fn find_byte_fast(hay: [u8], from: u64, to: u64, want: u8, ci_alpha: bool) -> u64 {
+    let lim: u64 = if to <= hay.len { to } else { hay.len }
+    if from >= lim { return lim }
+    let rem: u64 = lim - from
+    if rem >= SIMD_CUT { return if ci_alpha { find_ci_alpha_far(hay, from, lim, want) } else { find_exact_far(hay, from, lim, want) } }
+    if rem >= 32u64 {
+        let i: u64 = from; let stop: u64 = lim - 32u64
+        while i < stop {
+            let v = std.simd.u8x32.load(hay, i)
+            let m: u32 = (if ci_alpha { (v | 32u8) == want } else { v == want }).bitmask()
+            if m != 0u32 { return i + m.trailing_zeros().to_u64() }
+            i += 32u64
+        }
+        let v = std.simd.u8x32.load(hay, stop)
+        let m: u32 = (if ci_alpha { (v | 32u8) == want } else { v == want }).bitmask()
+        return if m != 0u32 { stop + m.trailing_zeros().to_u64() } else { lim }
+    }
+    if rem >= 16u64 {
+        let v0 = std.simd.u8x16.load(hay, from)
+        let m0: u32 = (if ci_alpha { (v0 | 32u8) == want } else { v0 == want }).bitmask()
+        if m0 != 0u32 { return from + m0.trailing_zeros().to_u64() }
+        let v1 = std.simd.u8x16.load(hay, lim - 16u64)
+        let m1: u32 = (if ci_alpha { (v1 | 32u8) == want } else { v1 == want }).bitmask()
+        return if m1 != 0u32 { lim - 16u64 + m1.trailing_zeros().to_u64() } else { lim }
+    }
+    if rem >= 8u64 {
+        let pat: u64 = want.to_u64() * ONES; let cm: u64 = if ci_alpha { CASE_BITS } else { 0u64 }
+        let x0: u64 = (std.bytes.load_u64_le(hay, from) | cm) ^ pat; let h0: u64 = (x0 - ONES) & ~x0 & HIGHS
+        if h0 != 0u64 { return from + (h0.trailing_zeros() >> 3u64) }
+        let x1: u64 = (std.bytes.load_u64_le(hay, lim - 8u64) | cm) ^ pat; let h1: u64 = (x1 - ONES) & ~x1 & HIGHS
+        return if h1 != 0u64 { lim - 8u64 + (h1.trailing_zeros() >> 3u64) } else { lim }
+    }
+    let i: u64 = from
+    while i < lim { if (if ci_alpha { (hay[i] | 32u8) == want } else { hay[i] == want }) { return i }; i += 1u64 }
+    lim
+}
+
+
+/// Whether either loaded 32-byte SIMD vector contains a non-ASCII byte (`>= 128`).
+@inline(always) @overflow(wrap)
+priv fn vecs_have_non_ascii_32(v0: simd<u8, 32>, v1: simd<u8, 32>) -> bool {
+    ((v0 | v1) >= 128u8).bitmask() != 0u32
+}
+
+/// Whether either loaded 16-byte SIMD vector contains a non-ASCII byte (`>= 128`).
+@inline(always) @overflow(wrap)
+priv fn vecs_have_non_ascii_16(v0: simd<u8, 16>, v1: simd<u8, 16>) -> bool {
+    ((v0 | v1) >= 128u8).bitmask() != 0u32
+}
+
+/// Whether any byte in the `valid` low bits of `(v0, v1)` is non-ASCII (`>= 128`).
+@inline(always) @overflow(wrap)
+priv fn vecs_window_has_non_ascii_64(v0: simd<u8, 32>, v1: simd<u8, 32>, valid: u64) -> bool {
+    if !vecs_have_non_ascii_32(v0, v1) { return false }
+    (((v0 >= 128u8).bitmask().to_u64() | ((v1 >= 128u8).bitmask().to_u64() << 32u64)) & valid) != 0u64
+}
+
+/// Overlapping `u8x32` bitmask forward subsequence scan for `32 <= hay.len <= 64` (pure AVX2/NEON,
+/// zero 512-bit vectors). Returns `0` on miss, `std.u64.MAX` when `check_hay_ascii` or
+/// `check_needle_ascii` sees a non-ASCII byte, or `(first << 8) | hi` on hit (`hi >= 1`).
+@inline(always) @overflow(wrap)
+priv fn scan_32_64(needle: [u8], hay: [u8], fold: bool, check_hay_ascii: bool, check_needle_ascii: bool) -> u64 {
+    let shift: u64 = hay.len - 32u64
+    let v0 = std.simd.u8x32.load(hay, 0u64); let v1 = std.simd.u8x32.load(hay, shift)
+    let v0l = v0 | 32u8; let v1l = v1 | 32u8
+    let chk_hay: bool = fold && check_hay_ascii
+    let n: u64 = needle.len; let rem: u64 = std.u64.MAX; let first: u64 = 0u64; let hi: u64 = 0u64
+    for k in 0u64..n {
+        let raw: u8 = needle[k]
+        if check_needle_ascii && raw >= 128u8 { return std.u64.MAX }
+        let lo: u8 = raw | 32u8
+        if chk_hay && is_ascii_sk_lower(lo) {
+            if vecs_have_non_ascii_32(v0, v1) { return std.u64.MAX }
+            chk_hay = false
+        }
+        let hits: u64 = rem & mask32_pre(v0, v1, v0l, v1l, shift, raw, lo, fold && is_lower(lo))
+        if hits == 0u64 { return 0u64 }
+        hi = hits.trailing_zeros() + 1u64
+        if k == 0u64 { first = hi - 1u64 }
+        if hi >= 64u64 { return if k + 1u64 < n { 0u64 } else { (first << 8u64) | hi } }
+        rem = std.u64.MAX << hi
+    }
+    (first << 8u64) | hi
+}
+
+/// Overlapping `u8x16` bitmask forward subsequence scan for `16 <= hay.len < 32`.
+@inline(always) @overflow(wrap)
+priv fn scan_16_31(needle: [u8], hay: [u8], fold: bool, check_hay_ascii: bool, check_needle_ascii: bool) -> u64 {
+    let shift: u64 = hay.len - 16u64
+    let v0 = std.simd.u8x16.load(hay, 0u64); let v1 = std.simd.u8x16.load(hay, shift)
+    let v0l = v0 | 32u8; let v1l = v1 | 32u8
+    let chk_hay: bool = fold && check_hay_ascii
+    let n: u64 = needle.len; let rem: u64 = std.u64.MAX; let first: u64 = 0u64; let hi: u64 = 0u64
+    for k in 0u64..n {
+        let raw: u8 = needle[k]
+        if check_needle_ascii && raw >= 128u8 { return std.u64.MAX }
+        let lo: u8 = raw | 32u8
+        if chk_hay && is_ascii_sk_lower(lo) {
+            if vecs_have_non_ascii_16(v0, v1) { return std.u64.MAX }
+            chk_hay = false
+        }
+        let hits: u64 = rem & mask16_pre(v0, v1, v0l, v1l, shift, raw, lo, fold && is_lower(lo))
+        if hits == 0u64 { return 0u64 }
+        hi = hits.trailing_zeros() + 1u64
+        if k == 0u64 { first = hi - 1u64 }
+        rem = std.u64.MAX << hi
+    }
+    (first << 8u64) | hi
+}
+
+/// Forward scan of `needle[1..n]` starting at `first + 1` (after `needle[0]` matched at `first`).
+/// Returns `hi` (`>= 2`) on hit, or `0` on miss (avoids 24-byte `Option<PreSpan>` sret).
+@inline @overflow(wrap)
+priv fn forward_rest_fold_hi(needle: [u8], hay: [u8], first: u64) -> u64 {
+    let n: u64 = needle.len
+    let h: u64 = hay.len
+    let base_lim: u64 = h - n + 1u64
+    let at: u64 = first + 1u64
+    let k: u64 = 1u64
+    while k < n {
+        let lim: u64 = base_lim + k
+        let raw: u8 = needle[k]
+        let lo: u8 = raw | 32u8
+        let p: u64 = if is_lower(lo) {
+            if lim - at >= 16u64 {
+                find_byte_fast(hay, at, lim, lo, true)
+            } else {
+                let j: u64 = at
+                while j < lim && j < h && (hay[j] | 32u8) != lo { j = j + 1u64 }
+                j
+            }
+        } else if lim - at >= 16u64 {
+            find_byte_fast(hay, at, lim, raw, false)
+        } else {
+            let j: u64 = at
+            while j < lim && j < h && hay[j] != raw { j = j + 1u64 }
+            j
+        }
+        if p >= lim { return 0u64 }
+        at = p + 1u64
+        k = k + 1u64
+    }
+    at
+}
+
+@inline @overflow(wrap)
+priv fn forward_rest_exact_hi(needle: [u8], hay: [u8], first: u64) -> u64 {
+    let n: u64 = needle.len
+    let h: u64 = hay.len
+    let base_lim: u64 = h - n + 1u64
+    let at: u64 = first + 1u64
+    let k: u64 = 1u64
+    while k < n {
+        let lim: u64 = base_lim + k
+        let w: u8 = needle[k]
+        let p: u64 = if lim - at >= 16u64 {
+            find_byte_fast(hay, at, lim, w, false)
+        } else {
+            let j: u64 = at
+            while j < lim && j < h && hay[j] != w { j = j + 1u64 }
+            j
+        }
+        if p >= lim { return 0u64 }
+        at = p + 1u64
+        k = k + 1u64
+    }
+    at
+}
+
+@overflow(wrap)
+priv fn forward_scan_slow(needle: [u8], hay: [u8], fold: bool) -> Option<PreSpan> {
+    let n: u64 = needle.len
+    let h: u64 = hay.len
+    let lim0: u64 = h - n + 1u64
+    if fold {
+        let raw0: u8 = needle[0]
+        let lo0: u8 = raw0 | 32u8
+        let p0: u64 = find_byte_fast(hay, 0u64, lim0, if is_lower(lo0) { lo0 } else { raw0 }, is_lower(lo0))
+        if p0 >= lim0 { return .None }
+        if n == 1u64 { return .Some(PreSpan { first: p0, hi: p0 + 1u64 }) }
+        let hi: u64 = forward_rest_fold_hi(needle, hay, p0)
+        if hi == 0u64 { .None } else { .Some(PreSpan { first: p0, hi: hi }) }
+    } else {
+        let p0: u64 = find_byte_fast(hay, 0u64, lim0, needle[0], false)
+        if p0 >= lim0 { return .None }
+        if n == 1u64 { return .Some(PreSpan { first: p0, hi: p0 + 1u64 }) }
+        let hi: u64 = forward_rest_exact_hi(needle, hay, p0)
+        if hi == 0u64 { .None } else { .Some(PreSpan { first: p0, hi: hi }) }
+    }
+}
+
+/// Forward ASCII byte subsequence scan with known `fold`.
+@inline(always) @overflow(wrap)
+priv fn forward_scan(needle: [u8], hay: [u8], fold: bool) -> Option<PreSpan> {
+    let n: u64 = needle.len
+    let h: u64 = hay.len
+    if n > h { return .None }
+    if h >= 32u64 && h <= 64u64 {
+        let packed: u64 = if fold { scan_32_64(needle, hay, true, false, false) } else { scan_32_64(needle, hay, false, false, false) }
+        if packed == 0u64 { return .None }
+        return .Some(PreSpan { first: packed >> 8u64, hi: packed & 0xFFu64 })
+    }
+    if h >= 16u64 && h < 32u64 {
+        let packed: u64 = if fold { scan_16_31(needle, hay, true, false, false) } else { scan_16_31(needle, hay, false, false, false) }
+        if packed == 0u64 { return .None }
+        return .Some(PreSpan { first: packed >> 8u64, hi: packed & 0xFFu64 })
+    }
+    forward_scan_slow(needle, hay, fold)
+}
+
+/// Zero-allocation streaming UTF-8 scalar subsequence check (returns earliest match byte offset).
+@cold priv fn forward_scan_unicode(needle: [u8], hay: [u8], fold: bool) -> Option<u64> {
+    forward_scan_unicode_from(needle, hay, fold, 0u64)
+}
+
+@inline
+priv fn advance_unicode_needle(
+    needle: [u8], fold: bool, mut np: u64, mut nu: Unit, mut want: u32,
+) -> bool {
+    np += nu.len
+    if np >= needle.len { return true }
+    nu = decode_utf8_unit(needle, np)
+    want = if fold { fold_unit(nu.code) } else { nu.code }
+    false
+}
+
+priv fn forward_scan_unicode_from(needle: [u8], hay: [u8], fold: bool, start: u64) -> Option<u64> {
+    if needle.len == 0u64 { return .Some(start) }
+    let h: u64 = hay.len
+    if start >= h { return .None }
+    let np: u64 = 0u64
+    let nu: Unit = decode_utf8_unit(needle, 0u64)
+    let want: u32 = if fold { fold_unit(nu.code) } else { nu.code }
+    let first_at: u64 = start
+    let matched_first: bool = false
+    let hp: u64 = start
+    while hp < h {
+        if want < 128u32 {
+            let wb: u8 = want.to_u8()
+            if !fold || (wb != 's' && wb != 'k') {
+                let p: u64 = find_byte_fast(hay, hp, h, wb, fold && is_lower(wb))
+                if p >= h { return .None }
+                if !matched_first { first_at = p; matched_first = true }
+                if advance_unicode_needle(needle, fold, mut np, mut nu, mut want) { return .Some(first_at) }
+                hp = p + 1u64
+                continue
+            }
+            // Under Unicode case folding, U+017F ('ſ') folds to 's' and U+212A ('K') folds to 'k'.
+            while hp < h {
+                let b0: u8 = hay[hp]
+                let step: u64 = 1u64
+                let hit: bool = if b0 < 128u8 {
+                    (b0 | 32u8) == wb
+                } else {
+                    let hu: Unit = decode_utf8_non_ascii(hay, hp, b0)
+                    step = hu.len
+                    fold_unit(hu.code) == want
+                }
+                if hit {
+                    if !matched_first { first_at = hp; matched_first = true }
+                    if advance_unicode_needle(needle, true, mut np, mut nu, mut want) { return .Some(first_at) }
+                    hp += step
+                    break
+                }
+                hp += step
+            }
+        } else {
+            let p: u64 = std.bytes.find_non_ascii(hay, hp, h)
+            if p >= h { return .None }
+            hp = p
+            let hu: Unit = decode_utf8_non_ascii(hay, hp, hay[hp])
+            let hc: u32 = if fold { fold_unit(hu.code) } else { hu.code }
+            if hc == want {
+                if !matched_first { first_at = hp; matched_first = true }
+                if advance_unicode_needle(needle, fold, mut np, mut nu, mut want) { return .Some(first_at) }
+            }
+            hp += hu.len
+        }
+    }
+    .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn is_subseq_ascii_needle(needle: [u8], hay: [u8], fold: bool, check_hay_ascii: bool) -> bool {
+    let n: u64 = needle.len
+    let h: u64 = hay.len
+    if n > h { return false }
+    if fold {
+        if h >= 32u64 && h <= 64u64 {
+            let packed: u64 = scan_32_64(needle, hay, true, check_hay_ascii, false)
+            if packed == std.u64.MAX { return forward_scan_unicode(needle, hay, true) is .Some { .. } }
+            return packed != 0u64
+        }
+        if h >= 16u64 && h < 32u64 {
+            let packed: u64 = scan_16_31(needle, hay, true, check_hay_ascii, false)
+            if packed == std.u64.MAX { return forward_scan_unicode(needle, hay, true) is .Some { .. } }
+            return packed != 0u64
+        }
+        if check_hay_ascii && !std.bytes.is_ascii(hay) && hay_has_sk_slow(hay, n) {
+            return forward_scan_unicode(needle, hay, true) is .Some { .. }
+        }
+        forward_scan_slow(needle, hay, true) is .Some { .. }
+    } else {
+        forward_scan(needle, hay, false) is .Some { .. }
+    }
+}
+
+/// Whether `needle` is a subsequence of `hay` (Unicode-aware when non-ASCII is involved) without
+/// computing a score or running DP.
+@inline
+pub fn is_subseq(needle: [u8], hay: [u8], fold: CaseFold) -> bool {
+    let folding: bool = fold is .Fold
+    let n: u64 = needle.len
+    if n == 0u64 { return true }
+    let h: u64 = hay.len
+    if n <= h && h >= 16u64 && h <= 64u64 {
+        let packed: u64 = if folding {
+            if h >= 32u64 { scan_32_64(needle, hay, true, true, true) } else { scan_16_31(needle, hay, true, true, true) }
+        } else if h >= 32u64 {
+            scan_32_64(needle, hay, false, false, true)
+        } else {
+            scan_16_31(needle, hay, false, false, true)
+        }
+        if packed != std.u64.MAX { return packed != 0u64 }
+    }
+    if needs_unicode(needle, hay, folding) {
+        forward_scan_unicode(needle, hay, folding) is .Some { .. }
+    } else {
+        forward_scan(needle, hay, folding) is .Some { .. }
+    }
+}
+
+/// Backward scan after `forward_scan` returned `(first, hi)`.
+@inline @overflow(wrap)
+priv fn backward_span(needle: [u8], hay: [u8], fold: bool, first: u64, hi: u64) -> Span {
+    let n: u64 = needle.len
+    let h: u64 = hay.len
+    if h >= 32u64 && h <= 64u64 {
+        let shift: u64 = h - 32u64
+        let v0 = std.simd.u8x32.load(hay, 0u64)
+        let v1 = std.simd.u8x32.load(hay, shift)
+        let rem: u64 = std.u64.MAX
+        let last: u64 = 0u64
+        let lo: u64 = first
+        let left: u64 = n
+        let v0l = v0 | 32u8; let v1l = v1 | 32u8
+        while left > 0u64 {
+            left -= 1u64; let raw: u8 = needle[left]; let l: u8 = raw | 32u8
+            let pos: u64 = 63u64 - (rem & mask32_pre(v0, v1, v0l, v1l, shift, raw, l, fold && is_lower(l))).leading_zeros()
+            if left + 1u64 == n { last = pos }
+            lo = pos; if pos == 0u64 { break }
+            rem = (1u64 << pos) - 1u64
+        }
+        return Span { first, lo, hi, last }
+    }
+    if h >= 16u64 && h < 32u64 {
+        let shift: u64 = h - 16u64
+        let v0 = std.simd.u8x16.load(hay, 0u64)
+        let v1 = std.simd.u8x16.load(hay, shift)
+        let rem: u64 = std.u64.MAX
+        let last: u64 = 0u64
+        let lo: u64 = first
+        let left: u64 = n
+        let v0l = v0 | 32u8; let v1l = v1 | 32u8
+        while left > 0u64 {
+            left -= 1u64; let raw: u8 = needle[left]; let l: u8 = raw | 32u8
+            let pos: u64 = 63u64 - (rem & mask16_pre(v0, v1, v0l, v1l, shift, raw, l, fold && is_lower(l))).leading_zeros()
+            if left + 1u64 == n { last = pos }
+            lo = pos; if pos == 0u64 { break }
+            rem = (1u64 << pos) - 1u64
+        }
+        return Span { first, lo, hi, last }
+    }
+    let left: u64 = n; let back: u64 = h; let last: u64 = 0u64
+    while back >= first + 32u64 {
+        let base: u64 = back - 32u64
+        let v = std.simd.u8x32.load(hay, base); let vl = v | 32u8; let rem: u32 = 0xFFFF_FFFFu32
+        while left > 0u64 && rem != 0u32 {
+            let raw: u8 = needle[left - 1u64]; let l: u8 = raw | 32u8
+            let mk: u32 = (if fold && is_lower(l) { (vl == l).bitmask() } else { (v == raw).bitmask() }) & rem
+            if mk == 0u32 { break }
+            let pos: u64 = 31u64 - mk.leading_zeros().to_u64()
+            back = base + pos; if left == n { last = back }
+            left -= 1u64; if left == 0u64 { return Span { first, lo: back, hi, last } }
+            rem = if pos == 0u64 { 0u32 } else { (1u32 << pos.to_u32()) - 1u32 }
+        }
+        back = base
+    }
+    let raw: u8 = needle[left - 1u64]; let l: u8 = raw | 32u8
+    let alpha: bool = fold && is_lower(l); let want: u8 = if alpha { l } else { raw }
+    while back > first {
+        back -= 1u64; let b: u8 = hay[back]
+        if (if alpha { (b | 32u8) == want } else { b == want }) {
+            if left == n { last = back }
+            left -= 1u64; if left == 0u64 { break }
+            raw = needle[left - 1u64]; l = raw | 32u8; alpha = fold && is_lower(l); want = if alpha { l } else { raw }
+        }
+    }
+    Span { first, lo: back, hi, last }
+}
+
+/// A warm scorer: its score rows, boundary table, backtrack matrix, and Unicode decode scratch
+/// buffers are kept between calls, so scoring a hundred thousand lines allocates only the `Match`
+/// a caller asks for.
+pub struct Matcher {
+    pub mode: CaseMode,
+    priv row_a: buf<i32>,
+    priv row_b: buf<i32>,
+    priv d16_a: buf<i16>,
+    priv d16_b: buf<i16>,
+    priv bonus: buf<u8>,
+    priv parents: buf<u16>,
+    priv found: Vec<u64>,
+    priv u_nr: Vec<u32>,
+    priv u_nf: Vec<u32>,
+    priv u_nw: Vec<u8>,
+    priv u_hr: Vec<u32>,
+    priv u_hf: Vec<u32>,
+    priv u_hoff: Vec<u64>,
+    priv u_hend: Vec<u64>,
+    priv q_lps: Vec<u64>,
+    priv q_nf: Vec<u32>,
+    priv q_starts: Vec<u64>,
+    priv nc_tag: u8, priv nc_flags: u8, priv nc_probe: u8, priv nc_probe2: u8, priv nc_probe_b: u8, priv nc_probe_a: bool,
+    priv nc_alpha: u32, priv nc_w0: u64, priv nc_w1: u64, priv nc_w2: u64, priv nc_w3: u64, priv nc_raw: [u8; 32], priv nc_lo: [u8; 32], priv nc_masks: [u64; 32], priv nc_masks_hi: [u64; 32],
+}
+
+pub fn Matcher.new(mode: CaseMode) -> Matcher {
+    Matcher {
+        mode,
+        row_a: std.buf.new<i32>(),
+        row_b: std.buf.new<i32>(),
+        d16_a: std.buf.new<i16>(),
+        d16_b: std.buf.new<i16>(),
+        bonus: std.buf.new<u8>(),
+        parents: std.buf.new<u16>(),
+        found: [],
+        u_nr: [],
+        u_nf: [],
+        u_nw: [],
+        u_hr: [],
+        u_hf: [],
+        u_hoff: [],
+        u_hend: [],
+        q_lps: [],
+        q_nf: [],
+        q_starts: [],
+        nc_tag: 0u8, nc_flags: 0u8, nc_probe: 0u8, nc_probe2: 0u8, nc_probe_b: 0u8, nc_probe_a: false,
+        nc_alpha: 0u32, nc_w0: 0u64, nc_w1: 0u64, nc_w2: 0u64, nc_w3: 0u64, nc_raw: [0u8; 32], nc_lo: [0u8; 32], nc_masks: [0u64; 32], nc_masks_hi: [0u64; 32],
+    }
+}
+
+@cold
+priv fn Matcher.grow_score(mut m: Matcher, w: u64) {
+    let cur: u64 = m.row_a.len()
+    let cap: u64 = if cur == 0u64 {
+        if w < 64u64 { 64u64 } else { w }
+    } else if cur * 2u64 >= w {
+        cur * 2u64
+    } else {
+        w
+    }
+    let capped: u64 = if cap > MAX_DP_HAYSTACK { MAX_DP_HAYSTACK } else { cap }
+    m.row_a = std.buf.filled<i32>(capped, 0i32)
+    m.row_b = std.buf.filled<i32>(capped, 0i32)
+    m.bonus = std.buf.filled<u8>(capped, 0u8)
+}
+
+/// Grows the scratch to hold a `w`-unit window (score-only path skips `parents`).
+@inline(always)
+priv fn Matcher.ensure_score(mut m: Matcher, w: u64) {
+    if m.row_a.len() < w {
+        m.grow_score(w)
+    }
+}
+
+@cold
+priv fn Matcher.grow_d16(mut m: Matcher, w: u64) {
+    let cur: u64 = m.d16_a.len()
+    let cap: u64 = if cur == 0u64 {
+        if w < 128u64 { 128u64 } else { w }
+    } else if cur * 2u64 >= w {
+        cur * 2u64
+    } else {
+        w
+    }
+    let capped: u64 = if cap > MAX_DP_HAYSTACK { MAX_DP_HAYSTACK } else { cap }
+    m.d16_a = std.buf.filled<i16>(capped, 0i16)
+    m.d16_b = std.buf.filled<i16>(capped, 0i16)
+}
+
+@inline(always)
+priv fn Matcher.ensure_d16(mut m: Matcher, w: u64) {
+    if m.d16_a.len() < w {
+        m.grow_d16(w)
+    }
+}
+
+@cold
+priv fn Matcher.grow_parents(mut m: Matcher, need: u64) {
+    let cur: u64 = m.parents.len()
+    let cap: u64 = if cur <= std.u64.MAX / 2u64 && cur * 2u64 >= need { cur * 2u64 } else { need }
+    let limit: u64 = MAX_DP_HAYSTACK * MAX_DP_NEEDLE
+    let capped: u64 = if cap > limit && need <= limit { limit } else { cap }
+    m.parents = std.buf.filled<u16>(capped, 0u16)
+}
+
+@inline(always)
+priv fn Matcher.ensure_parents(mut m: Matcher, w: u64, n: u64) {
+    m.ensure_score(w)
+    let need: u64 = n * w
+    if m.parents.len() < need {
+        m.grow_parents(need)
+    }
+}
+
+/// Single-byte ASCII needle fast path: no scratch arrays and no backward scan.
+/// Stops as soon as `best_s >= SCORE_MATCH + BONUS_PATH` (26), since every later position
+/// `p >= 1` has `boundary_bonus <= BONUS_PATH` (10) and ties keep the earlier offset.
+@overflow(wrap)
+priv fn score_single(hay: [u8], target: u8, fold: bool, first: u64) -> SingleHit {
+    let h: u64 = hay.len
+    let best_s: i64 = SCORE_MATCH + boundary_bonus(hay, first) - (if fold && hay[first] != target { PENALTY_CASE } else { 0i64 })
+    let best_p: u64 = first
+    if best_s >= SCORE_MATCH + BONUS_PATH {
+        return SingleHit { score: best_s, pos: best_p }
+    }
+    let lc: u8 = target | 32u8
+    let alpha: bool = fold && is_lower(lc)
+    let j: u64 = first + 1u64
+    if h >= 32u64 {
+        while j < h {
+            let base: u64 = if j + 32u64 <= h { j } else { h - 32u64 }
+            let v = std.simd.u8x32.load(hay, base)
+            let mk: u32 = (if alpha { ((v | 32u8) == lc).bitmask() } else { (v == target).bitmask() }) & (0xFFFF_FFFFu32 << (j - base).to_u32())
+            while mk != 0u32 {
+                let p: u64 = base + mk.trailing_zeros().to_u64(); mk &= mk - 1u32
+                let s: i64 = SCORE_MATCH + bon_inner_i32(hay, hay, 0u64, p).to_i64() - (if alpha && hay[p] != target { PENALTY_CASE } else { 0i64 })
+                if s > best_s { best_s = s; best_p = p; if best_s >= SCORE_MATCH + BONUS_PATH { return SingleHit { score: best_s, pos: best_p } } }
+            }
+            j = base + 32u64
+        }
+        return SingleHit { score: best_s, pos: best_p }
+    }
+    while j < h {
+        let p: u64 = find_byte_fast(hay, j, h, if alpha { lc } else { target }, alpha)
+        if p >= h { break }
+        let s: i64 = SCORE_MATCH + bon_inner_i32(hay, hay, 0u64, p).to_i64() - (if alpha && hay[p] != target { PENALTY_CASE } else { 0i64 })
+        if s > best_s { best_s = s; best_p = p; if best_s >= SCORE_MATCH + BONUS_PATH { break } }
+        j = p + 1u64
+    }
+    SingleHit { score: best_s, pos: best_p }
+}
+
+@inline(always) @overflow(wrap)
+priv fn pack_pair_spec(r0: u8, r1: u8, a0: bool, a1: bool) -> u32 {
+    r0.to_u32() | (r1.to_u32() << 8u32) | (if a0 { 0x10000u32 } else { 0u32 }) | (if a1 { 0x20000u32 } else { 0u32 })
+}
+
+/// Single-byte ASCII needle scorer reusing a precomputed non-zero 64-bit match bitmask (`hay.len <= 64`).
+/// Keeps all arguments in registers (5-arg SysV ABI) and exits once `best_s >= SINGLE_INNER_CEIL_DP`.
+@overflow(wrap)
+priv fn score_single_mask(hay: [u8], target: u8, alpha: bool, mask: u64) -> i64 {
+    let first: u64 = mask.trailing_zeros()
+    let h: u64 = hay.len
+    if first >= h { return UNREACHABLE }
+    let best_s: i32 = SCORE_MATCH_DP + boundary_bonus(hay, first).to_i32() - (if alpha && hay[first] != target { PENALTY_CASE_DP } else { 0i32 })
+    if best_s >= SINGLE_INNER_CEIL_DP { return best_s.to_i64() }
+    let rem: u64 = mask & (mask - 1u64)
+    while rem != 0u64 {
+        let p: u64 = rem.trailing_zeros()
+        rem &= rem - 1u64
+        if p >= h { break }
+        let cur_b: u8 = hay[p]
+        let s: i32 = SCORE_MATCH_DP + bon_inner_i32(hay, hay, 0u64, p) - (if alpha && cur_b != target { PENALTY_CASE_DP } else { 0i32 })
+        if s > best_s {
+            best_s = s
+            if best_s >= SINGLE_INNER_CEIL_DP { break }
+        }
+    }
+    best_s.to_i64()
+}
+
+/// Scores the first byte of a two-byte ASCII needle placed at `pos` inside `hay`.
+@inline(always) @overflow(wrap)
+priv fn pair_s0(hay: [u8], pos: u64, r0: u8, a0: bool) -> i32 {
+    let b: u8 = hay[pos]
+    let bon: i32 = if pos == 0u64 {
+        BONUS_FIRST_DP
+    } else {
+        let pb: u8 = hay[pos - 1u64]
+        if (pb | b) < 128u8 { boundary_after_u8(pb, b).to_i32() } else { boundary_bonus_utf8(hay, pos).to_i32() }
+    }
+    SCORE_MATCH_DP + bon - (if a0 && b != r0 { PENALTY_CASE_DP } else { 0i32 })
+}
+
+/// Two-byte ASCII needle scorer reusing precomputed 64-bit match bitmasks (`hay.len <= 64`).
+/// Iterates set bits of `m1` directly while advancing `m0`, avoiding `m0 | m1` branch mispredicts,
+/// keeping all 5 arguments in registers, and using `i32` arithmetic throughout (zero `movabs`).
+@overflow(wrap)
+priv fn score_pair_masks_packed(hay: [u8], spec: u32, m0: u64, m1: u64) -> i64 {
+    let h: u64 = hay.len
+    let r0: u8 = (spec & 0xFFu32).to_u8()
+    let r1: u8 = ((spec >> 8u32) & 0xFFu32).to_u8()
+    let a0: bool = (spec & 0x10000u32) != 0u32
+    let a1: bool = (spec & 0x20000u32) != 0u32
+    let first: u64 = m0.trailing_zeros()
+    if first >= h || first >= 63u64 { return UNREACHABLE }
+    if first == 0u64 && (m1 & 2u64) != 0u64 && h >= 2u64 && (!a0 || hay[0u64] == r0) && (!a1 || hay[1u64] == r1) {
+        return PAIR_FIRST_CEIL_DP.to_i64()
+    }
+    let ceiling: i32 = if first > 0u64 { PAIR_INNER_CEIL_DP } else { PAIR_FIRST_CEIL_DP }
+    let r_m1: u64 = m1 & (std.u64.MAX << (first + 1u64))
+    let r_m0: u64 = m0
+    let best_gap: i32 = UNREACHABLE_DP
+    let best: i32 = UNREACHABLE_DP
+    let cached_p0: u64 = 64u64
+    let cached_s0: i32 = UNREACHABLE_DP
+    while r_m1 != 0u64 {
+        let j: u64 = r_m1.trailing_zeros()
+        r_m1 &= r_m1 - 1u64
+        if j >= h { break }
+        if cached_p0 + 1u64 < j {
+            let sh: i32 = cached_s0 + cached_p0.to_i32() * PENALTY_GAP_EXT_DP
+            if sh > best_gap { best_gap = sh }
+            cached_p0 = 64u64
+        }
+        let jm1: u64 = j - 1u64
+        while r_m0 != 0u64 {
+            let i: u64 = r_m0.trailing_zeros()
+            if i >= jm1 { break }
+            r_m0 &= r_m0 - 1u64
+            let sh: i32 = pair_s0(hay, i, r0, a0) + i.to_i32() * PENALTY_GAP_EXT_DP
+            if sh > best_gap { best_gap = sh }
+        }
+        let cand: i32 = UNREACHABLE_DP
+        if r_m0 != 0u64 && r_m0.trailing_zeros() == jm1 {
+            r_m0 &= r_m0 - 1u64
+            cached_s0 = pair_s0(hay, jm1, r0, a0)
+            cached_p0 = jm1
+            cand = cached_s0 + BONUS_CONSECUTIVE_DP
+        }
+        let b: u8 = hay[j]
+        if best_gap > REACH_CUT_DP {
+            let g: i32 = best_gap - j.to_i32() * PENALTY_GAP_EXT_DP + (STEP_GAP_DP - SCORE_MATCH_DP) + bon_inner_i32(hay, hay, 0u64, j)
+            if g > cand { cand = g }
+        }
+        let tot: i32 = cand + SCORE_MATCH_DP - (if a1 && b != r1 { PENALTY_CASE_DP } else { 0i32 })
+        if tot > best {
+            best = tot
+            if best >= ceiling { return best.to_i64() }
+        }
+    }
+    if best == UNREACHABLE_DP { UNREACHABLE } else { best.to_i64() }
+}
+
+
+/// Two-byte ASCII needle score-only fast path: SIMD bitmask enumeration of candidate byte
+/// positions for `16 <= hay.len <= 64` (zero scratch writes, no backward scan).
+@overflow(wrap)
+priv fn score_pair(hay: [u8], r0: u8, r1: u8, fold: bool, first: u64) -> i64 {
+    let h: u64 = hay.len
+    let keep0: u64 = if first < 64u64 { std.u64.MAX << first } else { 0u64 }
+    if h >= 32u64 && h <= 64u64 {
+        let shift: u64 = h - 32u64
+        let v0 = std.simd.u8x32.load(hay, 0u64)
+        let v1 = std.simd.u8x32.load(hay, shift)
+        let (m0, a0) = mask32_byte(v0, v1, shift, r0, fold)
+        let (m1, a1) = mask32_byte(v0, v1, shift, r1, fold)
+        return score_pair_masks_packed(hay, pack_pair_spec(r0, r1, a0, a1), m0 & keep0, m1)
+    }
+    if h >= 16u64 && h < 32u64 {
+        let shift: u64 = h - 16u64
+        let v0 = std.simd.u8x16.load(hay, 0u64)
+        let v1 = std.simd.u8x16.load(hay, shift)
+        let (m0, a0) = mask16_byte(v0, v1, shift, r0, fold)
+        let (m1, a1) = mask16_byte(v0, v1, shift, r1, fold)
+        return score_pair_masks_packed(hay, pack_pair_spec(r0, r1, a0, a1), m0 & keep0, m1)
+    }
+    let l0: u8 = r0 | 32u8; let l1: u8 = r1 | 32u8
+    let a0: bool = fold && is_lower(l0); let a1: bool = fold && is_lower(l1)
+    let w0: u8 = if a0 { l0 } else { r0 }; let w1: u8 = if a1 { l1 } else { r1 }
+    if h > 64u64 && first + 1u64 < h {
+        if first == 0u64 && (!a0 || hay[0u64] == r0) && hay[1u64] == r1 { return PAIR_FIRST_CEIL_DP.to_i64() }
+        let ceiling: i32 = if first > 0u64 { PAIR_INNER_CEIL_DP } else { PAIR_FIRST_CEIL_DP }
+        let best_gap: i32 = UNREACHABLE_DP; let best: i32 = UNREACHABLE_DP
+        let cached_p0: u64 = h + 2u64; let cached_s0: i32 = UNREACHABLE_DP
+        let off: u64 = first & ~63u64; let keep: u64 = std.u64.MAX << (first & 63u64)
+        while off < h {
+            let base: u64 = if off + 64u64 <= h { off } else { h - 64u64 }
+            let skip: u64 = off - base; let step: u64 = base + 64u64 - off
+            let v0 = std.simd.u8x32.load(hay, base); let v1 = std.simd.u8x32.load(hay, base + 32u64)
+            let v0l = v0 | 32u8; let v1l = v1 | 32u8
+            let r_m0: u64 = (mask32_pre(v0, v1, v0l, v1l, 32u64, w0, w0, a0) >> skip) & keep
+            let m1: u64 = (mask32_pre(v0, v1, v0l, v1l, 32u64, w1, w1, a1) >> skip) & keep; keep = std.u64.MAX
+            let r_m1: u64 = if off <= first { let f1: u64 = first - off + 1u64; if f1 >= 64u64 { 0u64 } else { m1 & (std.u64.MAX << f1) } } else { m1 }
+            while r_m1 != 0u64 {
+                let j: u64 = off + r_m1.trailing_zeros(); r_m1 &= r_m1 - 1u64
+                if cached_p0 + 1u64 < j { let sh: i32 = cached_s0 + cached_p0.to_i32() * PENALTY_GAP_EXT_DP; if sh > best_gap { best_gap = sh }; cached_p0 = h + 2u64 }
+                let jm1: u64 = j - 1u64
+                while r_m0 != 0u64 { let ii: u64 = off + r_m0.trailing_zeros(); if ii >= jm1 { break }; r_m0 &= r_m0 - 1u64; let sh: i32 = pair_s0(hay, ii, r0, a0) + ii.to_i32() * PENALTY_GAP_EXT_DP; if sh > best_gap { best_gap = sh } }
+                let cand: i32 = if cached_p0 == jm1 { cached_s0 + BONUS_CONSECUTIVE_DP } else if r_m0 != 0u64 && off + r_m0.trailing_zeros() == jm1 { r_m0 &= r_m0 - 1u64; cached_s0 = pair_s0(hay, jm1, r0, a0); cached_p0 = jm1; cached_s0 + BONUS_CONSECUTIVE_DP } else { UNREACHABLE_DP }
+                if best_gap > REACH_CUT_DP { let g: i32 = best_gap - j.to_i32() * PENALTY_GAP_EXT_DP + (STEP_GAP_DP - SCORE_MATCH_DP) + bon_inner_i32(hay, hay, 0u64, j); if g > cand { cand = g } }
+                let tot: i32 = cand + SCORE_MATCH_DP - (if a1 && hay[j] != r1 { PENALTY_CASE_DP } else { 0i32 })
+                if tot > best { best = tot; if best >= ceiling { return best.to_i64() } }
+            }
+            if r_m0 != 0u64 {
+                if cached_p0 < h { let sh: i32 = cached_s0 + cached_p0.to_i32() * PENALTY_GAP_EXT_DP; if sh > best_gap { best_gap = sh }; cached_p0 = h + 2u64 }
+                while r_m0 != 0u64 { let ii: u64 = off + r_m0.trailing_zeros(); r_m0 &= r_m0 - 1u64; let s0: i32 = pair_s0(hay, ii, r0, a0); if ii + 1u64 == off + step { cached_p0 = ii; cached_s0 = s0 } else { let sh: i32 = s0 + ii.to_i32() * PENALTY_GAP_EXT_DP; if sh > best_gap { best_gap = sh } } }
+            }
+            off += step
+        }
+        return if best == UNREACHABLE_DP { UNREACHABLE } else { best.to_i64() }
+    }
+    let b_first: u8 = hay[first]
+    let cpen_first: i64 = if a0 && b_first != r0 { PENALTY_CASE } else { 0i64 }
+    let prev_s0: i64 = SCORE_MATCH + boundary_bonus(hay, first) - cpen_first
+    let best_gap: i64 = UNREACHABLE
+    let best: i64 = UNREACHABLE
+    let prev_b: u8 = b_first
+    let j: u64 = first + 1u64
+    while j < h {
+        let b: u8 = hay[j]
+        let m1: bool = if a1 { (b | 32u8) == w1 } else { b == w1 }
+        let m0: bool = if a0 { (b | 32u8) == w0 } else { b == w0 }
+        let bon_cached: i64 = -1i64
+        if m1 {
+            let cand: i64 = prev_s0 + BONUS_CONSECUTIVE
+            if best_gap > REACH_CUT {
+                bon_cached = if (prev_b | b) < 128u8 { boundary_after(prev_b, b) } else { boundary_bonus_utf8(hay, j) }
+                let g: i64 = best_gap - j.to_i64() * PENALTY_GAP_EXT + 2i64 * PENALTY_GAP_EXT - PENALTY_GAP_START + bon_cached
+                if g > cand { cand = g }
+            }
+            if cand > REACH_CUT {
+                let cpen1: i64 = if a1 && b != r1 { PENALTY_CASE } else { 0i64 }
+                let tot: i64 = cand + SCORE_MATCH - cpen1
+                if tot > best { best = tot }
+            }
+        }
+        let shifted: i64 = prev_s0 + (j - 1u64).to_i64() * PENALTY_GAP_EXT
+        if shifted > best_gap { best_gap = shifted }
+        if m0 {
+            let bon: i64 = if bon_cached >= 0i64 {
+                bon_cached
+            } else if (prev_b | b) < 128u8 {
+                boundary_after(prev_b, b)
+            } else {
+                boundary_bonus_utf8(hay, j)
+            }
+            let cpen0: i64 = if a0 && b != r0 { PENALTY_CASE } else { 0i64 }
+            prev_s0 = SCORE_MATCH + bon - cpen0
+        } else {
+            prev_s0 = UNREACHABLE
+        }
+        prev_b = b
+        j += 1u64
+    }
+    best
+}
+
+@inline(always) @overflow(wrap)
+priv fn contiguous_score(needle: [u8], hay: [u8], base: u64, fold: bool) -> i64 {
+    let n: u64 = needle.len
+    let total: i64 = SCORE_MATCH * n.to_i64() + BONUS_CONSECUTIVE * (n - 1u64).to_i64() + boundary_bonus(hay, base)
+    if fold {
+        for c in 0..n {
+            if hay[base + c] != needle[c] { total -= PENALTY_CASE }
+        }
+    }
+    total
+}
+
+@inline(always) @overflow(wrap)
+priv fn init_row0_slices(mut r0: [i32], mut bon: [u8], needle0: u8, hay: [u8], base: u64, w: u64, lo_rel: u64, fold: bool, bon_bias: u8) {
+    let hw: [u8] = hay[base..base + w]
+    let b0: i64 = boundary_bonus(hay, base)
+    bon[0u64] = b0.to_u8() + bon_bias
+    let prev_b: u8 = hw[0u64]
+    let l0: u8 = needle0 | 32u8
+    let alpha0: bool = fold && is_lower(l0)
+    let n0: u8 = if alpha0 { l0 } else { needle0 }
+    let h0_hit: bool = if alpha0 { (prev_b | 32u8) == n0 } else { prev_b == n0 }
+    let p0: i32 = if alpha0 && prev_b != needle0 { PENALTY_CASE_DP } else { 0i32 }
+    r0[0u64] = if h0_hit { SCORE_MATCH_DP + b0.to_i32() - p0 } else { UNREACHABLE_DP }
+    let lim: u64 = lo_rel + 1u64
+    if alpha0 {
+        for c in 1u64..w {
+            let cur_b: u8 = hw[c]
+            let bv: u8 = if (prev_b | cur_b) < 128u8 { boundary_after_u8(prev_b, cur_b) } else { boundary_bonus_utf8(hay, base + c).to_u8() }
+            prev_b = cur_b
+            bon[c] = bv + bon_bias
+            let hit: bool = c < lim && (cur_b | 32u8) == n0
+            let pc: i32 = if cur_b != needle0 { PENALTY_CASE_DP } else { 0i32 }
+            r0[c] = if hit { SCORE_MATCH_DP + bv.to_i32() - pc } else { UNREACHABLE_DP }
+        }
+    } else {
+        for c in 1u64..w {
+            let cur_b: u8 = hw[c]
+            let bv: u8 = if (prev_b | cur_b) < 128u8 { boundary_after_u8(prev_b, cur_b) } else { boundary_bonus_utf8(hay, base + c).to_u8() }
+            prev_b = cur_b
+            bon[c] = bv + bon_bias
+            r0[c] = if c < lim && cur_b == n0 { SCORE_MATCH_DP + bv.to_i32() } else { UNREACHABLE_DP }
+        }
+    }
+}
+
+/// Cold scoring path after `forward_scan` already succeeded (keeps `score_only` miss frame tiny).
+/// Uses the tight candidate window width `w` against `MAX_DP_HAYSTACK`, so long (e.g. 100 KB) lines
+/// whose match window fits in 4096 bytes still receive the exact optimal Smith-Waterman score.
+@overflow(wrap)
+priv fn Matcher.score_hit(mut m: Matcher, needle: [u8], hay: [u8], fold: bool, pre: PreSpan) -> Option<i64> {
+    let n: u64 = needle.len
+    if n == 1u64 {
+        return .Some(score_single(hay, needle[0], fold, pre.first).score)
+    }
+    // A case-exact contiguous run at byte 0 or at a path boundary (`BONUS_PATH` = 10) cannot be
+    // strictly beaten unless an embedding starts at byte 0 with exactly 1 skipped byte (`base0 == 1`).
+    // Restricted to DP-cap inputs so lines hitting the greedy fallback stay identical to `match_indices`.
+    if n <= MAX_DP_NEEDLE && hay.len - pre.first <= MAX_DP_HAYSTACK {
+        let base0: u64 = pre.hi - n
+        if pre.first > 0u64 || base0 >= 2u64 || base0 == 0u64 {
+            let bon0: i64 = boundary_bonus(hay, base0)
+            if bon0 >= BONUS_PATH && region_eq(needle, hay, base0, false) {
+                return .Some(SCORE_MATCH * n.to_i64() + BONUS_CONSECUTIVE * (n - 1u64).to_i64() + bon0)
+            }
+        }
+    }
+    if n == 2u64 && hay.len <= MAX_DP_HAYSTACK {
+        return .Some(score_pair(hay, needle[0], needle[1], fold, pre.first))
+    }
+    let span: Span = backward_span(needle, hay, fold, pre.first, pre.hi)
+    let base: u64 = span.first
+    let w: u64 = span.last - base + 1u64
+    if w == n {
+        return .Some(contiguous_score(needle, hay, base, fold))
+    }
+    if n > MAX_DP_NEEDLE || w > MAX_DP_HAYSTACK {
+        return m.greedy(needle, hay, fold, span, MatchTrace.ScoreOnly)
+    }
+    // On wider windows, probe for a case-exact contiguous match at a path/start boundary before
+    // running DP. When `base > 0 || at == 0 || pre.hi >= n + 2`, no embedding can strictly beat it.
+    if n >= 4u64 && n <= 64u64 && w >= 64u64 {
+        let lim: u64 = base + w
+        let p: u64 = base
+        let tries: u64 = 0u64
+        while p + n <= lim && tries < 4u64 {
+            let at: u64 = std.bytes.find(hay, p, lim, needle)
+            if at >= lim { break }
+            if base > 0u64 || at == 0u64 || pre.hi >= n + 2u64 {
+                let bon: i64 = boundary_bonus(hay, at)
+                if bon >= BONUS_PATH {
+                    return .Some(SCORE_MATCH * n.to_i64() + BONUS_CONSECUTIVE * (n - 1u64).to_i64() + bon)
+                }
+            }
+            p = at + 1u64
+            tries += 1u64
+        }
+    }
+    m.dp_score(needle, hay, fold, span, base, w)
+}
+
+/// Branchless single-row Gotoh DP step for `dp_score` (`step_bytes == 1`, zero parent tracking).
+/// `prev`, `cur`, `bon`, and `hw` all share length `w`, and `1 <= i <= last_rel < w`.
+@inline(always) @overflow(wrap)
+priv fn dp_score_row(
+    prev: [i32], mut cur: [i32], bon: [u8], hw: [u8],
+    i: u64, last_rel: u64, raw_nb: u8, nb: u8, nb_alpha: bool,
+) {
+    let prev_m2: i32 = prev[i - 1u64]
+    let hi_b: u8 = hw[i]
+    let run_v: i32 = UNREACHABLE_DP
+    if nb_alpha {
+        let cpen_i: i32 = if hi_b != raw_nb { PENALTY_CASE_DP } else { 0i32 }
+        cur[i] = if (hi_b | 32u8) == nb {
+            prev_m2 + (BONUS_CONSECUTIVE_DP + SCORE_MATCH_DP) - cpen_i
+        } else {
+            UNREACHABLE_DP
+        }
+        let end_raw: u64 = last_rel + 1u64
+        let end: u64 = if end_raw <= hw.len && end_raw <= prev.len && end_raw <= cur.len && end_raw <= bon.len { end_raw } else { 0u64 }
+        for c in (i + 1u64)..end {
+            let ext: i32 = run_v - PENALTY_GAP_EXT_DP
+            run_v = if prev_m2 >= ext { prev_m2 } else { ext }
+            let prev_m1: i32 = prev[c - 1u64]
+            let hc: u8 = hw[c]
+            let diag: i32 = prev_m1 + (BONUS_CONSECUTIVE_DP + SCORE_MATCH_DP)
+            let gap: i32 = run_v + bon[c].to_i32()
+            let best: i32 = if gap > diag { gap } else { diag }
+            let cpen: i32 = if hc != raw_nb { PENALTY_CASE_DP } else { 0i32 }
+            cur[c] = if (hc | 32u8) == nb { best - cpen } else { UNREACHABLE_DP }
+            prev_m2 = prev_m1
+        }
+    } else {
+        cur[i] = if hi_b == nb {
+            prev_m2 + (BONUS_CONSECUTIVE_DP + SCORE_MATCH_DP)
+        } else {
+            UNREACHABLE_DP
+        }
+        let end_raw: u64 = last_rel + 1u64
+        let end: u64 = if end_raw <= hw.len && end_raw <= prev.len && end_raw <= cur.len && end_raw <= bon.len { end_raw } else { 0u64 }
+        for c in (i + 1u64)..end {
+            let ext: i32 = run_v - PENALTY_GAP_EXT_DP
+            run_v = if prev_m2 >= ext { prev_m2 } else { ext }
+            let prev_m1: i32 = prev[c - 1u64]
+            let hc: u8 = hw[c]
+            let diag: i32 = prev_m1 + (BONUS_CONSECUTIVE_DP + SCORE_MATCH_DP)
+            let gap: i32 = run_v + bon[c].to_i32()
+            let best: i32 = if gap > diag { gap } else { diag }
+            cur[c] = if hc == nb { best } else { UNREACHABLE_DP }
+            prev_m2 = prev_m1
+        }
+    }
+}
+
+/// Packs `(pos, score)` into one `i32` (`score` in upper 16 signed bits, `pos` in lower 16 bits).
+/// Requires `pos < 65536` and `score` in `i16`; guaranteed by `MAX_DP_HAYSTACK == 4096` and
+/// `MAX_DP_NEEDLE == 256` (reachable scores stay inside `[-4099, 7172]`, pinned by unit test).
+@inline(always) @overflow(wrap)
+priv fn pack_dp(pos: u64, score: i32) -> i32 {
+    ((score.to_u32() << 16u32) | pos.to_u32()).to_i32()
+}
+
+@inline(always) @overflow(wrap)
+priv fn unpack_pos(pk: i32) -> u64 {
+    (pk.to_u32() & 0xFFFFu32).to_u64()
+}
+
+@inline(always) @overflow(wrap)
+priv fn unpack_score(pk: i32) -> i32 {
+    pk >> 16i32
+}
+
+priv const UNREACH_I16: i16 = -24000i16
+priv const SHIFT_FILL_I16: i16 = UNREACH_I16 - 4000i16
+priv const REACH_CUT_I16: i16 = -8000i16
+
+@inline(always) @overflow(wrap)
+priv fn shl1_lane_i16x16(v: simd<i16, 16>) -> simd<i16, 16> {
+    let a: [i16; 16] = std.simd.i16x16.to_array(v)
+    std.simd.i16x16.from_array([
+        SHIFT_FILL_I16, a[0], a[1], a[2], a[3], a[4], a[5], a[6],
+        SHIFT_FILL_I16, a[8], a[9], a[10], a[11], a[12], a[13], a[14],
+    ])
+}
+
+@inline(always) @overflow(wrap)
+priv fn shl2_lane_i16x16(v: simd<i16, 16>) -> simd<i16, 16> {
+    let a: [i16; 16] = std.simd.i16x16.to_array(v)
+    std.simd.i16x16.from_array([
+        SHIFT_FILL_I16, SHIFT_FILL_I16, a[0], a[1], a[2], a[3], a[4], a[5],
+        SHIFT_FILL_I16, SHIFT_FILL_I16, a[8], a[9], a[10], a[11], a[12], a[13],
+    ])
+}
+
+@inline(always) @overflow(wrap)
+priv fn shl4_lane_i16x16(v: simd<i16, 16>) -> simd<i16, 16> {
+    let a: [i16; 16] = std.simd.i16x16.to_array(v)
+    std.simd.i16x16.from_array([
+        SHIFT_FILL_I16, SHIFT_FILL_I16, SHIFT_FILL_I16, SHIFT_FILL_I16, a[0], a[1], a[2], a[3],
+        SHIFT_FILL_I16, SHIFT_FILL_I16, SHIFT_FILL_I16, SHIFT_FILL_I16, a[8], a[9], a[10], a[11],
+    ])
+}
+
+@inline(always) @overflow(wrap)
+priv fn splat7_hi_i16x16(v: simd<i16, 16>) -> simd<i16, 16> {
+    let a: [i16; 16] = std.simd.i16x16.to_array(v)
+    let x: i16 = a[7]
+    std.simd.i16x16.from_array([
+        SHIFT_FILL_I16, SHIFT_FILL_I16, SHIFT_FILL_I16, SHIFT_FILL_I16,
+        SHIFT_FILL_I16, SHIFT_FILL_I16, SHIFT_FILL_I16, SHIFT_FILL_I16,
+        x, x, x, x, x, x, x, x,
+    ])
+}
+@inline(always) @overflow(wrap)
+priv fn splat15_i16x16(v: simd<i16, 16>) -> simd<i16, 16> {
+    let a: [i16; 16] = std.simd.i16x16.to_array(v)
+    let x: i16 = a[15]
+    std.simd.i16x16.from_array([x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x])
+}
+
+/// Vectorized `u8x32` boundary bonus fill (with `bon_bias`), falling back to scalar per 32-byte
+/// chunk only when a non-ASCII byte is present.
+@overflow(wrap)
+priv fn fill_bonus_simd(mut bon: [u8], hay: [u8], hw: [u8], base: u64, w: u64, bon_bias: u8) {
+    if w == 0u64 || w > hw.len || w > bon.len { return }
+    bon[0u64] = boundary_bonus(hay, base).to_u8() + bon_bias
+    let c: u64 = 1u64
+    let v_slash = std.simd.u8x32.splat('/')
+    let v_bslash = std.simd.u8x32.splat('\\')
+    let v_u = std.simd.u8x32.splat('_')
+    let v_d = std.simd.u8x32.splat('-')
+    let v_dot = std.simd.u8x32.splat('.')
+    let v_col = std.simd.u8x32.splat(':')
+    let v_sp = std.simd.u8x32.splat(' ')
+    let v_tab = std.simd.u8x32.splat('\t')
+    let v_a = std.simd.u8x32.splat(97u8)
+    let v_A = std.simd.u8x32.splat(65u8)
+    let v_25 = std.simd.u8x32.splat(25u8)
+    let v_b0 = std.simd.u8x32.splat(bon_bias)
+    let v_bp = std.simd.u8x32.splat(bon_bias + BONUS_PATH_U8)
+    let v_bc = std.simd.u8x32.splat(bon_bias + BONUS_CAMEL_U8)
+    let v_bd = std.simd.u8x32.splat(bon_bias + BONUS_DELIM_U8)
+    let v_hi = std.simd.u8x32.splat(128u8)
+    if w >= 33u64 {
+        let lim: u64 = w - 32u64
+        let hs: [u8] = hw[0u64..w]
+        while c <= lim {
+            let p = std.simd.u8x32.load(hs, c - 1u64)
+            let cur = std.simd.u8x32.load(hs, c)
+            if ((p | cur) >= v_hi).bitmask() == 0u32 {
+                let is_p = (p == v_slash) | (p == v_bslash)
+                let is_del = (p == v_u) | (p == v_d) | (p == v_dot) | (p == v_col) | (p == v_sp) | (p == v_tab)
+                let is_cam = ((p - v_a) <= v_25) & ((cur - v_A) <= v_25)
+                let out = std.simd.u8x32.select(
+                    is_p, v_bp,
+                    std.simd.u8x32.select(is_cam, v_bc, std.simd.u8x32.select(is_del, v_bd, v_b0)),
+                )
+                std.simd.u8x32.store(out, mut bon, c)
+            } else {
+                let prev_b: u8 = hs[c - 1u64]
+                for k in 0u64..32u64 {
+                    let cur_b: u8 = hs[c + k]
+                    let bv: u8 = if (prev_b | cur_b) < 128u8 {
+                        boundary_after_u8(prev_b, cur_b)
+                    } else {
+                        boundary_bonus_utf8(hay, base + c + k).to_u8()
+                    }
+                    prev_b = cur_b
+                    bon[c + k] = bv + bon_bias
+                }
+            }
+            c += 32u64
+        }
+    }
+    let prev_b: u8 = hw[c - 1u64]
+    while c < w {
+        let cur_b: u8 = hw[c]
+        let bv: u8 = if (prev_b | cur_b) < 128u8 {
+            boundary_after_u8(prev_b, cur_b)
+        } else {
+            boundary_bonus_utf8(hay, base + c).to_u8()
+        }
+        prev_b = cur_b
+        bon[c] = bv + bon_bias
+        c += 1u64
+    }
+}
+
+/// Vectorized `i16x16` row-0 initialization (`bon` already carries bias `13`).
+@overflow(wrap)
+priv fn init_row0_i16(mut da: [i16], bon: [u8], hw: [u8], w: u64, lo_end: u64, r0: u8, fold: bool) {
+    if w == 0u64 || w > da.len || w > bon.len || w > hw.len || lo_end > w { return }
+    let l0: u8 = r0 | 32u8
+    let a0: bool = fold && is_lower(l0)
+    let w0: u8 = if a0 { l0 } else { r0 }
+    let vunr = std.simd.i16x16.splat(UNREACH_I16)
+    let v3 = std.simd.i16x16.splat(PENALTY_GAP_START_I16)
+    let v1 = std.simd.i16x16.splat(PENALTY_CASE_I16)
+    let v0 = std.simd.i16x16.splat(0i16)
+    let v32 = std.simd.u8x16.splat(32u8)
+    let vw0 = std.simd.u8x16.splat(w0)
+    let vr0 = std.simd.u8x16.splat(r0)
+    let c: u64 = 0u64
+    if lo_end >= 16u64 {
+        let lim: u64 = lo_end - 16u64
+        while c <= lim {
+            let hb = std.simd.u8x16.load(hw, c)
+            let bv = std.simd.i16x16.widen_u8(std.simd.u8x16.load(bon, c)) + v3
+            let out = if a0 {
+                let eq = (hb | v32) == vw0
+                let cp = std.simd.i16x16.select(hb != vr0, v1, v0)
+                std.simd.i16x16.select(eq, bv - cp, vunr)
+            } else {
+                std.simd.i16x16.select(hb == vw0, bv, vunr)
+            }
+            std.simd.i16x16.store_slice(out, mut da, c)
+            c += 16u64
+        }
+    }
+    while c < lo_end {
+        let hc: u8 = hw[c]
+        let hit: bool = if a0 { (hc | 32u8) == w0 } else { hc == w0 }
+        let cp: i16 = if a0 && hc != r0 { PENALTY_CASE_I16 } else { 0i16 }
+        da[c] = if hit { bon[c].to_i16() + PENALTY_GAP_START_I16 - cp } else { UNREACH_I16 }
+        c += 1u64
+    }
+    while c + 16u64 <= w {
+        std.simd.i16x16.store_slice(vunr, mut da, c)
+        c += 16u64
+    }
+    while c < w {
+        da[c] = UNREACH_I16
+        c += 1u64
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn dp_score_row_i16_scan(
+    ps: [i16], mut cur: [i16], bs: [u8], hs: [u8],
+    c0: u64, end_raw: u64, raw_nb: u8, nb: u8, nb_alpha: bool,
+    ramp: simd<i16, 16>, ramp1: simd<i16, 16>,
+    v28: simd<i16, 16>, v16: simd<i16, 16>, vunr: simd<i16, 16>, v1: simd<i16, 16>, v0: simd<i16, 16>,
+    v32: simd<u8, 16>, vnb: simd<u8, 16>, vraw: simd<u8, 16>,
+) {
+    let v_run = vunr
+    let c: u64 = c0
+    if end_raw >= 16u64 {
+        let lim: u64 = end_raw - 16u64
+        while c <= lim {
+            let p2 = std.simd.i16x16.load_slice(ps, c - 2u64)
+            let x0 = p2 + ramp
+            let x1 = std.simd.i16x16.max(x0, shl1_lane_i16x16(x0))
+            let x2 = std.simd.i16x16.max(x1, shl2_lane_i16x16(x1))
+            let x3 = std.simd.i16x16.max(x2, shl4_lane_i16x16(x2))
+            let x4 = std.simd.i16x16.max(x3, splat7_hi_i16x16(x3))
+            let local_rv = x4 - ramp
+            let rv = std.simd.i16x16.max(local_rv, v_run - ramp1)
+            let local_end = std.simd.i16x16.max(splat15_i16x16(local_rv), vunr)
+            v_run = std.simd.i16x16.max(v_run - v16, local_end)
+            let diag = std.simd.i16x16.load_slice(ps, c - 1u64) + v28
+            let bv = std.simd.i16x16.widen_u8(std.simd.u8x16.load(bs, c))
+            let hb = std.simd.u8x16.load(hs, c)
+            let eq = if nb_alpha { (hb | v32) == vnb } else { hb == vnb }
+            let base_best = std.simd.i16x16.max(rv + bv, diag)
+            let best = if nb_alpha { base_best - std.simd.i16x16.select(hb != vraw, v1, v0) } else { base_best }
+            std.simd.i16x16.store_slice(std.simd.i16x16.select(eq, best, vunr), mut cur, c)
+            c += 16u64
+        }
+    }
+    let run_v: i16 = std.simd.i16x16.lane(v_run, 0u64)
+    while c < end_raw {
+        let ext: i16 = run_v - PENALTY_GAP_EXT_I16
+        let p2s: i16 = ps[c - 2u64]
+        run_v = if p2s >= ext { p2s } else { ext }
+        let hc: u8 = hs[c]
+        let diag: i16 = ps[c - 1u64] + STEP_CONSEC_I16
+        let gap: i16 = run_v + bs[c].to_i16()
+        let base_best: i16 = if gap > diag { gap } else { diag }
+        let matched: bool = if nb_alpha { (hc | 32u8) == nb } else { hc == nb }
+        let best: i16 = if nb_alpha && hc != raw_nb { base_best - PENALTY_CASE_I16 } else { base_best }
+        cur[c] = if matched { best } else { UNREACH_I16 }
+        c += 1u64
+    }
+}
+
+/// Vectorized `i16x16` Gotoh DP row (`16` columns per iteration, Hillis-Steele prefix max,
+/// pure AVX2/NEON with zero 512-bit vectors and zero vector-to-GPR carry bounce).
+/// `bon` carries bias `13` (`SCORE_MATCH - PENALTY_GAP_START`).
+@overflow(wrap)
+priv fn dp_score_row_i16(
+    prev: [i16], mut cur: [i16], bon: [u8], hw: [u8],
+    i: u64, last_rel: u64, raw_nb: u8, nb: u8, nb_alpha: bool,
+) {
+    let end_raw: u64 = last_rel + 1u64
+    if i == 0u64 || end_raw <= i || end_raw > prev.len || end_raw > cur.len || end_raw > bon.len || end_raw > hw.len {
+        return
+    }
+    let ps: [i16] = prev[0u64..end_raw]
+    let bs: [u8] = bon[0u64..end_raw]
+    let hs: [u8] = hw[0u64..end_raw]
+    let hi_b: u8 = hs[i]
+    let p_init: i16 = ps[i - 1u64]
+    if nb_alpha {
+        let cp: i16 = if hi_b != raw_nb { PENALTY_CASE_I16 } else { 0i16 }
+        cur[i] = if (hi_b | 32u8) == nb { p_init + STEP_CONSEC_I16 - cp } else { UNREACH_I16 }
+    } else {
+        cur[i] = if hi_b == nb { p_init + STEP_CONSEC_I16 } else { UNREACH_I16 }
+    }
+    let ge: i16 = PENALTY_GAP_EXT_I16
+    let ramp = std.simd.i16x16.from_array([
+        0i16, ge, 2i16 * ge, 3i16 * ge, 4i16 * ge, 5i16 * ge, 6i16 * ge, 7i16 * ge,
+        8i16 * ge, 9i16 * ge, 10i16 * ge, 11i16 * ge, 12i16 * ge, 13i16 * ge, 14i16 * ge, 15i16 * ge,
+    ])
+    let ramp1 = std.simd.i16x16.from_array([
+        ge, 2i16 * ge, 3i16 * ge, 4i16 * ge, 5i16 * ge, 6i16 * ge, 7i16 * ge, 8i16 * ge,
+        9i16 * ge, 10i16 * ge, 11i16 * ge, 12i16 * ge, 13i16 * ge, 14i16 * ge, 15i16 * ge, LANE_STRIDE_I16,
+    ])
+    let v28 = std.simd.i16x16.splat(STEP_CONSEC_I16)
+    let v16 = std.simd.i16x16.splat(LANE_STRIDE_I16)
+    let vunr = std.simd.i16x16.splat(UNREACH_I16)
+    let v1 = std.simd.i16x16.splat(PENALTY_CASE_I16)
+    let v0 = std.simd.i16x16.splat(0i16)
+    let v32 = std.simd.u8x16.splat(32u8)
+    let vnb = std.simd.u8x16.splat(nb)
+    let vraw = std.simd.u8x16.splat(raw_nb)
+    if nb_alpha {
+        dp_score_row_i16_scan(ps, mut cur, bs, hs, i + 1u64, end_raw, raw_nb, nb, true, ramp, ramp1, v28, v16, vunr, v1, v0, v32, vnb, vraw)
+    } else {
+        dp_score_row_i16_scan(ps, mut cur, bs, hs, i + 1u64, end_raw, raw_nb, nb, false, ramp, ramp1, v28, v16, vunr, v1, v0, v32, vnb, vraw)
+    }
+}
+@inline(always) @overflow(wrap)
+priv fn bon_inner_i32(hay: [u8], hw: [u8], base: u64, c: u64) -> i32 {
+    let pb: u8 = hw[c - 1u64]
+    let cb: u8 = hw[c]
+    if (pb | cb) < 128u8 {
+        boundary_after_u8(pb, cb).to_i32()
+    } else {
+        boundary_bonus_utf8(hay, base + c).to_i32()
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn sparse_row_mask(
+    prev: [i32], plen: u64, mut cur: [i32],
+    hay: [u8], hw: [u8], base: u64, raw_nb: u8, check_case: bool, mask_in: u64,
+) -> u64 {
+    let mask: u64 = mask_in
+    let pi: u64 = 0u64
+    let best_gap: i32 = UNREACHABLE_DP
+    let clen: u64 = 0u64
+    let hlen: u64 = hw.len
+    let plim: u64 = if plen <= prev.len { plen } else { prev.len }
+    let clim: u64 = cur.len
+    while mask != 0u64 {
+        let c: u64 = mask.trailing_zeros()
+        mask &= mask - 1u64
+        if c == 0u64 { continue }
+        if c >= hlen || clen >= clim { break }
+        while pi < plim {
+            let pk: i32 = prev[pi]
+            let pp: u64 = unpack_pos(pk)
+            if pp + 1u64 >= c { break }
+            let sh: i32 = unpack_score(pk) + pp.to_i32() * PENALTY_GAP_EXT_DP
+            if sh > best_gap { best_gap = sh }
+            pi += 1u64
+        }
+        let best: i32 = if pi < plim {
+            let pk: i32 = prev[pi]
+            if unpack_pos(pk) + 1u64 == c { unpack_score(pk) + STEP_CONSEC_DP } else { UNREACHABLE_DP }
+        } else {
+            UNREACHABLE_DP
+        }
+        let cb: u8 = hw[c]
+        if best_gap > REACH_CUT_DP {
+            let pb: u8 = hw[c - 1u64]
+            let bv: i32 = if (pb | cb) < 128u8 { boundary_after_u8(pb, cb).to_i32() } else { boundary_bonus_utf8(hay, base + c).to_i32() }
+            let gap: i32 = best_gap - c.to_i32() * PENALTY_GAP_EXT_DP + STEP_GAP_DP + bv
+            if gap > best { best = gap }
+        }
+        let s: i32 = if check_case && cb != raw_nb { best - PENALTY_CASE_DP } else { best }
+        cur[clen] = pack_dp(c, s)
+        clen += 1u64
+    }
+    clen
+}
+
+/// Initializes packed sparse DP row 0 from bitmask `m0` using canonical `SCORE_MATCH_DP`/`PENALTY_CASE_DP`.
+@inline(always) @overflow(wrap)
+priv fn dp_init_row0_mask(
+    mut ra: [i32], hay: [u8], hw: [u8], base: u64, r0: u8, a0: bool, m0_in: u64,
+) -> u64 {
+    let m0: u64 = m0_in
+    let plen: u64 = 0u64
+    while m0 != 0u64 {
+        let c: u64 = m0.trailing_zeros()
+        m0 &= m0 - 1u64
+        let bv: i32 = if c == 0u64 { boundary_bonus(hay, base).to_i32() } else { bon_inner_i32(hay, hw, base, c) }
+        let cp: i32 = if a0 && hw[c] != r0 { PENALTY_CASE_DP } else { 0i32 }
+        ra[plen] = pack_dp(c, SCORE_MATCH_DP + bv - cp)
+        plen += 1u64
+    }
+    plen
+}
+
+@inline(always) @overflow(wrap)
+priv fn mask32_pre(
+    v0: simd<u8, 32>, v1: simd<u8, 32>, v0l: simd<u8, 32>, v1l: simd<u8, 32>, shift: u64, raw: u8, l: u8, alpha: bool,
+) -> u64 {
+    if alpha {
+        (v0l == l).bitmask().to_u64() | ((v1l == l).bitmask().to_u64() << shift)
+    } else {
+        (v0 == raw).bitmask().to_u64() | ((v1 == raw).bitmask().to_u64() << shift)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn mask16_pre(
+    v0: simd<u8, 16>, v1: simd<u8, 16>, v0l: simd<u8, 16>, v1l: simd<u8, 16>, shift: u64, raw: u8, l: u8, alpha: bool,
+) -> u64 {
+    if alpha {
+        (v0l == l).bitmask().to_u64() | ((v1l == l).bitmask().to_u64() << shift)
+    } else {
+        (v0 == raw).bitmask().to_u64() | ((v1 == raw).bitmask().to_u64() << shift)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn hi_mask_64(rel: u64) -> u64 {
+    if rel >= 63u64 { std.u64.MAX } else { (1u64 << (rel + 1u64)) - 1u64 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn sparse_range_mask(first_prev: u64, i: u64, n: u64, w: u64, min_end: u64) -> u64 {
+    let start_c: u64 = first_prev + 1u64
+    let last_rel: u64 = w - (n - i)
+    if i + 1u64 == n && min_end > start_c { start_c = min_end }
+    if start_c > last_rel { return 0u64 }
+    (std.u64.MAX << start_c) & hi_mask_64(last_rel)
+}
+
+@inline(always) @overflow(wrap)
+priv fn sparse_row_step(
+    prev: [i32], plen: u64, mut cur: [i32], hay: [u8], hw: [u8], base: u64, raw_nb: u8, nb_alpha: bool, mi: u64,
+) -> u64 {
+    if nb_alpha { sparse_row_mask(prev, plen, mut cur, hay, hw, base, raw_nb, true, mi) }
+    else { sparse_row_mask(prev, plen, mut cur, hay, hw, base, 0u8, false, mi) }
+}
+
+/// In-register SIMD sparse Gotoh DP for `16 <= w <= 64`, reusing `ra`/`rb` without zero-init.
+@overflow(wrap)
+priv fn dp_score_sparse_64(
+    mut ra: [i32], mut rb: [i32], needle: [u8], hay: [u8], fold: bool, span: Span, base: u64, w: u64,
+) -> Option<i64> {
+    let hw: [u8] = hay[base..base + w]
+    let n: u64 = needle.len
+    let hi_mask0: u64 = hi_mask_64(span.lo - base)
+    let min_end: u64 = span.hi - 1u64 - base
+    let r0: u8 = needle[0u64]
+    let l0: u8 = r0 | 32u8
+    let a0: bool = fold && is_lower(l0)
+    let plen: u64 = 0u64
+    if w >= 32u64 {
+        let shift: u64 = w - 32u64
+        let v0 = std.simd.u8x32.load(hw, 0u64)
+        let v1 = std.simd.u8x32.load(hw, shift)
+        let v0l = v0 | 32u8
+        let v1l = v1 | 32u8
+        plen = dp_init_row0_mask(mut ra, hay, hw, base, r0, a0, mask32_pre(v0, v1, v0l, v1l, shift, r0, l0, a0) & hi_mask0)
+        if plen == 0u64 { return .None }
+        for i in 1u64..n {
+            let first_prev: u64 = unpack_pos(if (i & 1u64) == 1u64 { ra[0u64] } else { rb[0u64] })
+            let range_m: u64 = sparse_range_mask(first_prev, i, n, w, min_end)
+            if range_m == 0u64 { return .None }
+            let raw_nb: u8 = needle[i]
+            let lo_nb: u8 = raw_nb | 32u8
+            let nb_alpha: bool = fold && is_lower(lo_nb)
+            let mi: u64 = mask32_pre(v0, v1, v0l, v1l, shift, raw_nb, lo_nb, nb_alpha) & range_m
+            if mi == 0u64 { return .None }
+            plen = if (i & 1u64) == 1u64 {
+                sparse_row_step(ra, plen, mut rb, hay, hw, base, raw_nb, nb_alpha, mi)
+            } else {
+                sparse_row_step(rb, plen, mut ra, hay, hw, base, raw_nb, nb_alpha, mi)
+            }
+        }
+    } else {
+        let shift: u64 = w - 16u64
+        let v0 = std.simd.u8x16.load(hw, 0u64)
+        let v1 = std.simd.u8x16.load(hw, shift)
+        let v0l = v0 | 32u8
+        let v1l = v1 | 32u8
+        plen = dp_init_row0_mask(mut ra, hay, hw, base, r0, a0, mask16_pre(v0, v1, v0l, v1l, shift, r0, l0, a0) & hi_mask0)
+        if plen == 0u64 { return .None }
+        for i in 1u64..n {
+            let first_prev: u64 = unpack_pos(if (i & 1u64) == 1u64 { ra[0u64] } else { rb[0u64] })
+            let range_m: u64 = sparse_range_mask(first_prev, i, n, w, min_end)
+            if range_m == 0u64 { return .None }
+            let raw_nb: u8 = needle[i]
+            let lo_nb: u8 = raw_nb | 32u8
+            let nb_alpha: bool = fold && is_lower(lo_nb)
+            let mi: u64 = mask16_pre(v0, v1, v0l, v1l, shift, raw_nb, lo_nb, nb_alpha) & range_m
+            if mi == 0u64 { return .None }
+            plen = if (i & 1u64) == 1u64 {
+                sparse_row_step(ra, plen, mut rb, hay, hw, base, raw_nb, nb_alpha, mi)
+            } else {
+                sparse_row_step(rb, plen, mut ra, hay, hw, base, raw_nb, nb_alpha, mi)
+            }
+        }
+    }
+    let top: i32 = UNREACHABLE_DP
+    if ((n - 1u64) & 1u64) == 0u64 {
+        for k in 0u64..plen {
+            let s: i32 = unpack_score(ra[k])
+            if s > top { top = s }
+        }
+    } else {
+        for k in 0u64..plen {
+            let s: i32 = unpack_score(rb[k])
+            if s > top { top = s }
+        }
+    }
+    if top <= REACH_CUT_DP { .None } else { .Some(top.to_i64()) }
+}
+
+@overflow(wrap)
+priv fn sparse_to_dense(src: [i32], slen: u64, mut dst: [i32], w: u64) {
+    let dlim: u64 = if w <= dst.len { w } else { dst.len }
+    for c in 0u64..dlim { dst[c] = UNREACHABLE_DP }
+    let slim: u64 = if slen <= src.len { slen } else { src.len }
+    for k in 0u64..slim {
+        let pk: i32 = src[k]
+        let pos: u64 = unpack_pos(pk)
+        if pos < dlim { dst[pos] = unpack_score(pk) }
+    }
+}
+
+/// Dedicated score-only Gotoh DP: uses in-register SIMD sparse two-pointer DP for `16 <= w <= 64`,
+/// branchless `i16x16` Hillis-Steele SIMD DP for `w > 64` (16 cells per iteration, zero 512-bit
+/// vectors), and dense `dp_score_row` for `w < 16`.
+@overflow(wrap)
+priv fn Matcher.dp_score(mut m: Matcher, needle: [u8], hay: [u8], fold: bool, span: Span, base: u64, w: u64) -> Option<i64> {
+    m.ensure_score(w)
+    if w >= 16u64 && w <= 64u64 {
+        let ra: [i32] = std.buf.slice_mut<i32>(mut m.row_a, 0u64, w)
+        let rb: [i32] = std.buf.slice_mut<i32>(mut m.row_b, 0u64, w)
+        return dp_score_sparse_64(mut ra, mut rb, needle, hay, fold, span, base, w)
+    }
+    let hw: [u8] = hay[base..base + w]
+    let n: u64 = needle.len
+    let min_end: u64 = span.hi - 1u64 - base
+    if w > 64u64 {
+        m.ensure_d16(w)
+        let da: [i16] = std.buf.slice_mut<i16>(mut m.d16_a, 0u64, w)
+        let db: [i16] = std.buf.slice_mut<i16>(mut m.d16_b, 0u64, w)
+        let bon: [u8] = std.buf.slice_mut<u8>(mut m.bonus, 0u64, w)
+        fill_bonus_simd(mut bon, hay, hw, base, w, BONUS_GAP_BIAS_U8)
+        init_row0_i16(mut da, bon, hw, w, span.lo - base + 1u64, needle[0u64], fold)
+        for i in 1u64..n {
+            let last_rel: u64 = w - (n - i)
+            let raw_nb: u8 = needle[i]
+            let lo_nb: u8 = raw_nb | 32u8
+            let nb_alpha: bool = fold && is_lower(lo_nb)
+            let nb: u8 = if nb_alpha { lo_nb } else { raw_nb }
+            if (i & 1u64) == 1u64 {
+                dp_score_row_i16(da, mut db, bon, hw, i, last_rel, raw_nb, nb, nb_alpha)
+            } else {
+                dp_score_row_i16(db, mut da, bon, hw, i, last_rel, raw_nb, nb, nb_alpha)
+            }
+        }
+        let top16: i16 = UNREACH_I16
+        if ((n - 1u64) & 1u64) == 0u64 {
+            for c in min_end..w {
+                let s: i16 = da[c]
+                if s > top16 { top16 = s }
+            }
+        } else {
+            for c in min_end..w {
+                let s: i16 = db[c]
+                if s > top16 { top16 = s }
+            }
+        }
+        return if top16 <= REACH_CUT_I16 { .None } else { .Some(top16.to_i64()) }
+    }
+    let ra: [i32] = std.buf.slice_mut<i32>(mut m.row_a, 0u64, w)
+    let rb: [i32] = std.buf.slice_mut<i32>(mut m.row_b, 0u64, w)
+    let bon: [u8] = std.buf.slice_mut<u8>(mut m.bonus, 0u64, w)
+    init_row0_slices(mut ra, mut bon, needle[0], hay, base, w, span.lo - base, fold, BONUS_GAP_BIAS_U8)
+    for i in 1u64..n {
+        let last_rel: u64 = w - (n - i)
+        let raw_nb: u8 = needle[i]
+        let lo_nb: u8 = raw_nb | 32u8
+        let nb_alpha: bool = fold && is_lower(lo_nb)
+        let nb: u8 = if nb_alpha { lo_nb } else { raw_nb }
+        if (i & 1u64) == 1u64 {
+            dp_score_row(ra, mut rb, bon, hw, i, last_rel, raw_nb, nb, nb_alpha)
+        } else {
+            dp_score_row(rb, mut ra, bon, hw, i, last_rel, raw_nb, nb, nb_alpha)
+        }
+    }
+    let top: i32 = UNREACHABLE_DP
+    if ((n - 1u64) & 1u64) == 0u64 {
+        for c in min_end..w {
+            let s: i32 = ra[c]
+            if s > top { top = s }
+        }
+    } else {
+        for c in min_end..w {
+            let s: i32 = rb[c]
+            if s > top { top = s }
+        }
+    }
+    if top <= REACH_CUT_DP { .None } else { .Some(top.to_i64()) }
+}
+/// Advances the fused Gotoh running gap maximum across `step_bytes` haystack bytes (`1` for ASCII),
+/// preserving `>=` tie-breaking in favor of the closer predecessor `k`.
+@inline(always) @overflow(wrap)
+priv fn dp_step_run(run_v: i32, run_a: u64, pb: i32, k: u64, step_bytes: i32, trace: bool) -> (i32, u64) {
+    let ext: i32 = if run_v > REACH_CUT_DP { run_v - step_bytes * PENALTY_GAP_EXT_DP } else { UNREACHABLE_DP }
+    let enter: i32 = if pb > REACH_CUT_DP { pb - (step_bytes - 1i32) * PENALTY_GAP_EXT_DP } else { UNREACHABLE_DP }
+    if enter > REACH_CUT_DP && enter >= ext {
+        (enter, if trace { k } else { run_a })
+    } else if ext > REACH_CUT_DP {
+        (ext, run_a)
+    } else {
+        (UNREACHABLE_DP, if trace { 0u64 } else { run_a })
+    }
+}
+
+/// Picks the better transition into column `c`: consecutive diagonal from `diag_k` or gap from
+/// `(run_v, run_a)` plus boundary `bonus` (strict `>` keeps consecutive on ties).
+@inline(always) @overflow(wrap)
+priv fn dp_pick_pred(p_diag: i32, diag_k: u64, run_v: i32, run_a: u64, bonus: i32, trace: bool) -> (i32, u64) {
+    let best: i32 = UNREACHABLE_DP
+    let from: u64 = 0u64
+    if p_diag > REACH_CUT_DP {
+        best = p_diag + BONUS_CONSECUTIVE_DP
+        if trace { from = diag_k }
+    }
+    if run_v > REACH_CUT_DP {
+        let gap: i32 = run_v - PENALTY_GAP_START_DP + bonus
+        if gap > best {
+            best = gap
+            if trace { from = run_a }
+        }
+    }
+    (best, from)
+}
+
+@inline(always) @overflow(wrap)
+priv fn dp_pos_row(
+    prev: [i32], mut cur: [i32], bon: [u8], mut par: [u16], hw: [u8],
+    i: u64, last_rel: u64, row_off: u64, raw_nb: u8, nb: u8, nb_alpha: bool,
+) {
+    let hi_b: u8 = hw[i]
+    let hit_i: bool = if nb_alpha { (hi_b | 32u8) == nb } else { hi_b == nb }
+    if hit_i {
+        let p: i32 = prev[i - 1u64]
+        if p > REACH_CUT_DP {
+            let cpen: i32 = if nb_alpha && hi_b != raw_nb { PENALTY_CASE_DP } else { 0i32 }
+            cur[i] = p + (BONUS_CONSECUTIVE_DP + SCORE_MATCH_DP) - cpen
+            par[row_off + i] = (i - 1u64).to_u16()
+        } else {
+            cur[i] = UNREACHABLE_DP
+        }
+    } else {
+        cur[i] = UNREACHABLE_DP
+    }
+    let run_v: i32 = UNREACHABLE_DP
+    let run_a: u64 = 0u64
+    for c in (i + 1u64)..(last_rel + 1u64) {
+        let k: u64 = c - 2u64
+        let (rv, ra) = dp_step_run(run_v, run_a, prev[k], k, 1i32, true)
+        run_v = rv; run_a = ra
+        let hc: u8 = hw[c]
+        let hit: bool = if nb_alpha { (hc | 32u8) == nb } else { hc == nb }
+        if hit {
+            let (best, from) = dp_pick_pred(prev[c - 1u64], c - 1u64, run_v, run_a, bon[c].to_i32(), true)
+            if best > REACH_CUT_DP {
+                let cpen: i32 = if nb_alpha && hc != raw_nb { PENALTY_CASE_DP } else { 0i32 }
+                cur[c] = best + SCORE_MATCH_DP - cpen
+                par[row_off + c] = from.to_u16()
+            } else {
+                cur[c] = UNREACHABLE_DP
+            }
+        } else {
+            cur[c] = UNREACHABLE_DP
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn sparse_pos_eval_col(
+    prev: [i32], plen: u64, mut pi: u64, mut best_gap: i32, mut best_gap_pos: u64,
+    hay: [u8], hw: [u8], base: u64, c: u64, raw_nb: u8, nb_alpha: bool,
+) -> (i32, u64) {
+    let plim: u64 = if plen <= prev.len { plen } else { prev.len }
+    while pi < plim {
+        let pk: i32 = prev[pi]
+        let pp: u64 = unpack_pos(pk)
+        if pp + 1u64 >= c { break }
+        let sh: i32 = unpack_score(pk) + pp.to_i32() * PENALTY_GAP_EXT_DP
+        if sh >= best_gap { best_gap = sh; best_gap_pos = pp }
+        pi += 1u64
+    }
+    let best: i32 = if pi < plim {
+        let pk: i32 = prev[pi]
+        if unpack_pos(pk) + 1u64 == c { unpack_score(pk) + STEP_CONSEC_DP } else { UNREACHABLE_DP }
+    } else {
+        UNREACHABLE_DP
+    }
+    let from: u64 = c - 1u64
+    if best_gap > REACH_CUT_DP {
+        let gap: i32 = best_gap - c.to_i32() * PENALTY_GAP_EXT_DP + STEP_GAP_DP + bon_inner_i32(hay, hw, base, c)
+        if gap > best { best = gap; from = best_gap_pos }
+    }
+    let sc: i32 = if nb_alpha && hw[c] != raw_nb { best - PENALTY_CASE_DP } else { best }
+    (sc, from)
+}
+
+@inline(always) @overflow(wrap)
+priv fn sparse_pos_row_mask(
+    prev: [i32], plen: u64, mut cur: [i32], mut par: [u16], row_off: u64,
+    hay: [u8], hw: [u8], base: u64, raw_nb: u8, nb_alpha: bool, mask_in: u64,
+) -> u64 {
+    let mask: u64 = mask_in
+    let pi: u64 = 0u64
+    let best_gap: i32 = UNREACHABLE_DP
+    let best_gap_pos: u64 = 0u64
+    let clen: u64 = 0u64
+    let hlen: u64 = hw.len
+    while mask != 0u64 {
+        let c: u64 = mask.trailing_zeros()
+        mask &= mask - 1u64
+        if c >= hlen { break }
+        let (s, from) = sparse_pos_eval_col(prev, plen, mut pi, mut best_gap, mut best_gap_pos, hay, hw, base, c, raw_nb, nb_alpha)
+        cur[clen] = pack_dp(c, s)
+        par[row_off + c] = from.to_u16()
+        clen += 1u64
+    }
+    clen
+}
+
+@overflow(wrap)
+priv fn sparse_init_row0_scan(mut ra: [i32], hay: [u8], hw: [u8], base: u64, lo_end: u64, r0: u8, fold: bool) -> u64 {
+    let l0: u8 = r0 | 32u8; let a0: bool = fold && is_lower(l0); let w0: u8 = if a0 { l0 } else { r0 }
+    let elim: u64 = if lo_end <= hw.len { lo_end } else { hw.len }
+    let plen: u64 = 0u64; let off: u64 = 0u64
+    while off < elim {
+        let rem: u64 = elim - off
+        if rem >= 32u64 || elim >= 32u64 {
+            let lb: u64 = if rem >= 32u64 { off } else { elim - 32u64 }
+            let v = std.simd.u8x32.load(hw, lb)
+            let mk: u32 = (if a0 { ((v | 32u8) == w0).bitmask() } else { (v == w0).bitmask() }) & (0xFFFF_FFFFu32 << (off - lb).to_u32())
+            while mk != 0u32 {
+                let c: u64 = lb + mk.trailing_zeros().to_u64(); mk &= mk - 1u32
+                let bv: i32 = if c == 0u64 { boundary_bonus(hay, base).to_i32() } else { bon_inner_i32(hay, hw, base, c) }
+                ra[plen] = pack_dp(c, SCORE_MATCH_DP + bv - (if a0 && hw[c] != r0 { PENALTY_CASE_DP } else { 0i32 })); plen += 1u64
+            }
+            off = lb + 32u64
+        } else {
+            if (if a0 { (hw[off] | 32u8) == w0 } else { hw[off] == w0 }) {
+                let bv: i32 = if off == 0u64 { boundary_bonus(hay, base).to_i32() } else { bon_inner_i32(hay, hw, base, off) }
+                ra[plen] = pack_dp(off, SCORE_MATCH_DP + bv - (if a0 && hw[off] != r0 { PENALTY_CASE_DP } else { 0i32 })); plen += 1u64
+            }
+            off += 1u64
+        }
+    }
+    plen
+}
+
+@overflow(wrap)
+priv fn sparse_pos_row_scan(
+    prev: [i32], plen: u64, mut cur: [i32], mut par: [u16], row_off: u64,
+    hay: [u8], hw: [u8], base: u64, start_c: u64, end_c: u64, raw_nb: u8, nb: u8, nb_alpha: bool,
+) -> u64 {
+    let pi: u64 = 0u64; let bg: i32 = UNREACHABLE_DP; let bgp: u64 = 0u64; let clen: u64 = 0u64
+    let elim: u64 = if end_c <= hw.len { end_c } else { hw.len }
+    let plim: u64 = if plen <= prev.len { plen } else { prev.len }; let clim: u64 = cur.len; let off: u64 = start_c
+    while off < elim {
+        let rem: u64 = elim - off
+        if rem >= 32u64 || elim >= 32u64 {
+            let lb: u64 = if rem >= 32u64 { off } else { elim - 32u64 }
+            let v = std.simd.u8x32.load(hw, lb)
+            let mask: u32 = (if nb_alpha { ((v | 32u8) == nb).bitmask() } else { (v == nb).bitmask() }) & (0xFFFF_FFFFu32 << (off - lb).to_u32())
+            while mask != 0u32 && clen < clim {
+                let c: u64 = lb + mask.trailing_zeros().to_u64(); mask &= mask - 1u32
+                if c == 0u64 { continue }
+                if c >= elim { break }
+                let (s, from) = sparse_pos_eval_col(prev, plim, mut pi, mut bg, mut bgp, hay, hw, base, c, raw_nb, nb_alpha)
+                cur[clen] = pack_dp(c, s); par[row_off + c] = from.to_u16(); clen += 1u64
+            }
+            off = lb + 32u64
+        } else {
+            if off > 0u64 && clen < clim && (if nb_alpha { (hw[off] | 32u8) == nb } else { hw[off] == nb }) {
+                let (s, from) = sparse_pos_eval_col(prev, plim, mut pi, mut bg, mut bgp, hay, hw, base, off, raw_nb, nb_alpha)
+                cur[clen] = pack_dp(off, s); par[row_off + off] = from.to_u16(); clen += 1u64
+            }
+            off += 1u64
+        }
+    }
+    clen
+}
+
+@overflow(wrap)
+priv fn Matcher.dp_positions(mut m: Matcher, needle: [u8], hay: [u8], fold: bool, span: Span) -> Option<i64> {
+    let n: u64 = needle.len
+    let base: u64 = span.first
+    let w: u64 = span.last - base + 1u64
+    if w == n {
+        m.found.clear()
+        for c in 0..n { m.found.push(base + c) }
+        return .Some(contiguous_score(needle, hay, base, fold))
+    }
+    m.ensure_parents(w, n)
+    let ra: [i32] = std.buf.slice_mut<i32>(mut m.row_a, 0u64, w)
+    let rb: [i32] = std.buf.slice_mut<i32>(mut m.row_b, 0u64, w)
+    let bon: [u8] = std.buf.slice_mut<u8>(mut m.bonus, 0u64, w)
+    let par: [u16] = std.buf.slice_mut<u16>(mut m.parents, 0u64, n * w)
+    let hw: [u8] = hay[base..base + w]
+    let min_end: u64 = span.hi - 1u64 - base
+    let end: u64 = min_end
+    let top: i32 = UNREACHABLE_DP
+    if w >= 16u64 {
+        let lo_rel: u64 = span.lo - base
+        let plen: u64 = 0u64
+        let prev_in_a: bool = true
+        let switched: bool = false
+        let start_dense: u64 = 1u64
+        if w <= 64u64 {
+            let hi_mask0: u64 = hi_mask_64(lo_rel)
+            let r0: u8 = needle[0u64]
+            let l0: u8 = r0 | 32u8
+            let a0: bool = fold && is_lower(l0)
+            if w >= 32u64 {
+                let shift: u64 = w - 32u64
+                let v0 = std.simd.u8x32.load(hw, 0u64)
+                let v1 = std.simd.u8x32.load(hw, shift)
+                let v0l = v0 | 32u8
+                let v1l = v1 | 32u8
+                plen = dp_init_row0_mask(mut ra, hay, hw, base, r0, a0, mask32_pre(v0, v1, v0l, v1l, shift, r0, l0, a0) & hi_mask0)
+                if plen == 0u64 { return .None }
+                for i in 1u64..n {
+                    let first_prev: u64 = unpack_pos(if prev_in_a { ra[0u64] } else { rb[0u64] })
+                    let range_m: u64 = sparse_range_mask(first_prev, i, n, w, min_end)
+                    if range_m == 0u64 { return .None }
+                    let raw_nb: u8 = needle[i]
+                    let lo_nb: u8 = raw_nb | 32u8
+                    let nb_alpha: bool = fold && is_lower(lo_nb)
+                    let mi: u64 = mask32_pre(v0, v1, v0l, v1l, shift, raw_nb, lo_nb, nb_alpha) & range_m
+                    if mi == 0u64 { return .None }
+                    if prev_in_a {
+                        plen = sparse_pos_row_mask(ra, plen, mut rb, mut par, i * w, hay, hw, base, raw_nb, nb_alpha, mi)
+                        prev_in_a = false
+                    } else {
+                        plen = sparse_pos_row_mask(rb, plen, mut ra, mut par, i * w, hay, hw, base, raw_nb, nb_alpha, mi)
+                        prev_in_a = true
+                    }
+                }
+            } else {
+                let shift: u64 = w - 16u64
+                let v0 = std.simd.u8x16.load(hw, 0u64)
+                let v1 = std.simd.u8x16.load(hw, shift)
+                let v0l = v0 | 32u8
+                let v1l = v1 | 32u8
+                plen = dp_init_row0_mask(mut ra, hay, hw, base, r0, a0, mask16_pre(v0, v1, v0l, v1l, shift, r0, l0, a0) & hi_mask0)
+                if plen == 0u64 { return .None }
+                for i in 1u64..n {
+                    let first_prev: u64 = unpack_pos(if prev_in_a { ra[0u64] } else { rb[0u64] })
+                    let range_m: u64 = sparse_range_mask(first_prev, i, n, w, min_end)
+                    if range_m == 0u64 { return .None }
+                    let raw_nb: u8 = needle[i]
+                    let lo_nb: u8 = raw_nb | 32u8
+                    let nb_alpha: bool = fold && is_lower(lo_nb)
+                    let mi: u64 = mask16_pre(v0, v1, v0l, v1l, shift, raw_nb, lo_nb, nb_alpha) & range_m
+                    if mi == 0u64 { return .None }
+                    if prev_in_a {
+                        plen = sparse_pos_row_mask(ra, plen, mut rb, mut par, i * w, hay, hw, base, raw_nb, nb_alpha, mi)
+                        prev_in_a = false
+                    } else {
+                        plen = sparse_pos_row_mask(rb, plen, mut ra, mut par, i * w, hay, hw, base, raw_nb, nb_alpha, mi)
+                        prev_in_a = true
+                    }
+                }
+            }
+        } else {
+            plen = sparse_init_row0_scan(mut ra, hay, hw, base, lo_rel + 1u64, needle[0u64], fold)
+            if plen == 0u64 { return .None }
+            let i: u64 = 1u64
+            while i < n {
+                if plen * 4u64 > w {
+                    if prev_in_a {
+                        sparse_to_dense(ra, plen, mut rb, w)
+                        prev_in_a = false
+                    } else {
+                        sparse_to_dense(rb, plen, mut ra, w)
+                        prev_in_a = true
+                    }
+                    fill_bonus_simd(mut bon, hay, hw, base, w, 0u8)
+                    start_dense = i
+                    switched = true
+                    break
+                }
+                let first_prev: u64 = unpack_pos(if prev_in_a { ra[0u64] } else { rb[0u64] })
+                let start_c: u64 = first_prev + 1u64
+                let end_c: u64 = w - (n - i) + 1u64
+                if i + 1u64 == n && min_end > start_c { start_c = min_end }
+                if start_c >= end_c { return .None }
+                let raw_nb: u8 = needle[i]
+                let lo_nb: u8 = raw_nb | 32u8
+                let nb_alpha: bool = fold && is_lower(lo_nb)
+                let nb: u8 = if nb_alpha { lo_nb } else { raw_nb }
+                if prev_in_a {
+                    plen = sparse_pos_row_scan(ra, plen, mut rb, mut par, i * w, hay, hw, base, start_c, end_c, raw_nb, nb, nb_alpha)
+                    prev_in_a = false
+                } else {
+                    plen = sparse_pos_row_scan(rb, plen, mut ra, mut par, i * w, hay, hw, base, start_c, end_c, raw_nb, nb, nb_alpha)
+                    prev_in_a = true
+                }
+                if plen == 0u64 { return .None }
+                i += 1u64
+            }
+        }
+        if !switched {
+            if prev_in_a {
+                for k in 0u64..plen {
+                    let pk: i32 = ra[k]
+                    let s: i32 = unpack_score(pk)
+                    if s > top { top = s; end = unpack_pos(pk) }
+                }
+            } else {
+                for k in 0u64..plen {
+                    let pk: i32 = rb[k]
+                    let s: i32 = unpack_score(pk)
+                    if s > top { top = s; end = unpack_pos(pk) }
+                }
+            }
+        } else {
+            for i in start_dense..n {
+                let last_rel: u64 = w - (n - i)
+                let raw_nb: u8 = needle[i]
+                let lo_nb: u8 = raw_nb | 32u8
+                let nb_alpha: bool = fold && is_lower(lo_nb)
+                let nb: u8 = if nb_alpha { lo_nb } else { raw_nb }
+                if prev_in_a {
+                    dp_pos_row(ra, mut rb, bon, mut par, hw, i, last_rel, i * w, raw_nb, nb, nb_alpha)
+                    prev_in_a = false
+                } else {
+                    dp_pos_row(rb, mut ra, bon, mut par, hw, i, last_rel, i * w, raw_nb, nb, nb_alpha)
+                    prev_in_a = true
+                }
+            }
+            if prev_in_a {
+                for c in min_end..w {
+                    let s: i32 = ra[c]
+                    if s > top { top = s; end = c }
+                }
+            } else {
+                for c in min_end..w {
+                    let s: i32 = rb[c]
+                    if s > top { top = s; end = c }
+                }
+            }
+        }
+    } else {
+        init_row0_slices(mut ra, mut bon, needle[0], hay, base, w, span.lo - base, fold, 0u8)
+        for i in 1u64..n {
+            let last_rel: u64 = w - (n - i)
+            let raw_nb: u8 = needle[i]
+            let lo_nb: u8 = raw_nb | 32u8
+            let nb_alpha: bool = fold && is_lower(lo_nb)
+            let nb: u8 = if nb_alpha { lo_nb } else { raw_nb }
+            if (i & 1u64) == 1u64 {
+                dp_pos_row(ra, mut rb, bon, mut par, hw, i, last_rel, i * w, raw_nb, nb, nb_alpha)
+            } else {
+                dp_pos_row(rb, mut ra, bon, mut par, hw, i, last_rel, i * w, raw_nb, nb, nb_alpha)
+            }
+        }
+        if ((n - 1u64) & 1u64) == 0u64 {
+            for c in min_end..w {
+                let s: i32 = ra[c]
+                if s > top { top = s; end = c }
+            }
+        } else {
+            for c in min_end..w {
+                let s: i32 = rb[c]
+                if s > top { top = s; end = c }
+            }
+        }
+    }
+    if top <= REACH_CUT_DP { return .None }
+    m.found.clear()
+    m.found.push(base + end)
+    let here: u64 = end
+    let i: u64 = n - 1u64
+    while i > 0u64 {
+        let p: u64 = par[i * w + here].to_u64()
+        m.found.push(base + p)
+        here = p
+        i = i - 1u64
+    }
+    m.found.reverse()
+    .Some(top.to_i64())
+}
+
+@cold @overflow(wrap)
+priv fn Matcher.greedy_from(mut m: Matcher, needle: [u8], hay: [u8], fold: bool, start: u64, mode: MatchTrace) -> Option<i64> {
+    let want: bool = mode is MatchTrace.Positions
+    let n: u64 = needle.len
+    if want { m.found.clear() }
+    let score: i64 = 0i64
+    let taken: u64 = 0u64
+    let prev: u64 = 0u64
+    for j in start..hay.len {
+        if taken >= n {
+            break
+        } else if bytes_eq(needle[taken], hay[j], fold) {
+            let cpen: i64 = if fold && hay[j] != needle[taken] { PENALTY_CASE } else { 0i64 }
+            score = score + SCORE_MATCH - cpen
+            if taken == 0u64 {
+                score = score + boundary_bonus(hay, j)
+            } else {
+                let gap: u64 = j - prev - 1u64
+                if gap == 0u64 {
+                    score = score + BONUS_CONSECUTIVE
+                } else {
+                    score = score + boundary_bonus(hay, j) - (PENALTY_GAP_START + PENALTY_GAP_EXT * (gap - 1u64).to_i64())
+                }
+            }
+            prev = j
+            taken = taken + 1u64
+            if want { m.found.push(j) }
+        }
+    }
+    if taken < n { .None } else { .Some(score) }
+}
+
+/// Linear fallback past the matrix caps: evaluates both earliest start (`span.first`) and latest
+/// start (`span.lo`) and picks the higher score (earliest on tie), so an early contiguous hit on
+/// a 100 KB line is never buried by a scattered tail match.
+@cold
+priv fn Matcher.greedy(mut m: Matcher, needle: [u8], hay: [u8], fold: bool, span: Span, mode: MatchTrace) -> Option<i64> {
+    let sf: i64 = m.greedy_from(needle, hay, fold, span.first, MatchTrace.ScoreOnly)?
+    if span.lo > span.first {
+        if m.greedy_from(needle, hay, fold, span.lo, MatchTrace.ScoreOnly) is .Some(sl) && sl > sf {
+            return if mode is MatchTrace.Positions { m.greedy_from(needle, hay, fold, span.lo, MatchTrace.Positions) } else { .Some(sl) }
+        }
+    }
+    if mode is MatchTrace.Positions { m.greedy_from(needle, hay, fold, span.first, MatchTrace.Positions) } else { .Some(sf) }
+}
+
+@overflow(wrap)
+priv fn push_byte_range(mut out: Vec<u64>, from: u64, to: u64) {
+    for b in from..to { out.push(b) }
+}
+
+/// Returns the start byte (in `[min_pos, pos)`) of the UTF-8 or raw-byte unit ending at `pos`,
+/// matching forward `decode_utf8_unit` without allocating.
+@inline @overflow(wrap)
+priv fn decode_utf8_prev(s: [u8], min_pos: u64, pos: u64) -> u64 {
+    let avail: u64 = pos - min_pos
+    let max_d: u64 = if avail > 4u64 { 4u64 } else { avail }
+    let d: u64 = max_d
+    while d >= 2u64 {
+        let st: u64 = pos - d
+        if decode_utf8_unit(s, st).len == d { return st }
+        d -= 1u64
+    }
+    pos - 1u64
+}
+
+/// Streams a single greedy Unicode-scalar match directly from `needle` against
+/// `hay[start_byte..hay_end)` without populating the matcher's DP or needle scratch vectors.
+@cold
+priv fn Matcher.unicode_greedy_from(mut m: Matcher, needle: [u8], hay: [u8], hay_end: u64, fold: bool, start_byte: u64, mode: MatchTrace) -> Option<i64> {
+    let want: bool = mode is MatchTrace.Positions
+    if want { m.found.clear() }
+    if needle.len == 0u64 { return .Some(0i64) }
+    let score: i64 = 0i64
+    let first_match: bool = true
+    let prev_end: u64 = 0u64
+    let prev_u: u32 = 0u32
+    let has_prev: bool = false
+    let np: u64 = 0u64
+    let nu: Unit = decode_utf8_unit(needle, 0u64)
+    let nf: u32 = if fold { fold_unit(nu.code) } else { nu.code }
+    let hp: u64 = start_byte
+    while hp < hay_end {
+        let hu: Unit = decode_utf8_unit(hay, hp)
+        let hc: u32 = if fold { fold_unit(hu.code) } else { hu.code }
+        if hc == nf {
+            score += unit_base_score(nu.len, fold, hu.code == nu.code)
+            let end: u64 = hp + hu.len
+            if first_match {
+                score += if has_prev { boundary_after_unit(prev_u, hu.code) } else { boundary_bonus_utf8(hay, hp) }
+                first_match = false
+            } else {
+                let gap: u64 = hp - prev_end
+                if gap == 0u64 {
+                    score += BONUS_CONSECUTIVE
+                } else {
+                    let bon: i64 = if has_prev { boundary_after_unit(prev_u, hu.code) } else { boundary_bonus_utf8(hay, hp) }
+                    score += bon - (PENALTY_GAP_START + PENALTY_GAP_EXT * (gap - 1u64).to_i64())
+                }
+            }
+            prev_end = end
+            if want { push_byte_range(mut m.found, hp, end) }
+            np += nu.len
+            if np >= needle.len { return .Some(score) }
+            nu = decode_utf8_unit(needle, np)
+            nf = if fold { fold_unit(nu.code) } else { nu.code }
+        }
+        prev_u = hu.code
+        has_prev = true
+        hp += hu.len
+    }
+    .None
+}
+
+/// Two-start streaming greedy Unicode fallback used whenever `needle` exceeds `MAX_DP_NEEDLE`
+/// or the tight haystack window exceeds `MAX_DP_HAYSTACK`. Keeps all decode scratch bounded.
+@cold @overflow(wrap)
+priv fn Matcher.score_unicode_greedy(mut m: Matcher, needle: [u8], hay: [u8], fold: bool, first_byte: u64, last_end: u64, mode: MatchTrace) -> Option<i64> {
+    let trace: bool = mode is MatchTrace.Positions
+    let npos: u64 = needle.len
+    let nst: u64 = decode_utf8_prev(needle, 0u64, npos)
+    let nlu: Unit = decode_utf8_unit(needle, nst)
+    let want: u32 = if fold { fold_unit(nlu.code) } else { nlu.code }
+    let bpos: u64 = last_end
+    let lo_byte: u64 = first_byte
+    while bpos > first_byte {
+        let st: u64 = decode_utf8_prev(hay, first_byte, bpos)
+        let hu: Unit = decode_utf8_unit(hay, st)
+        let hc: u32 = if fold { fold_unit(hu.code) } else { hu.code }
+        if hc == want {
+            npos = nst
+            if npos == 0u64 { lo_byte = st; break }
+            nst = decode_utf8_prev(needle, 0u64, npos)
+            nlu = decode_utf8_unit(needle, nst)
+            want = if fold { fold_unit(nlu.code) } else { nlu.code }
+        }
+        bpos = st
+    }
+    let sf: i64 = m.unicode_greedy_from(needle, hay, last_end, fold, first_byte, MatchTrace.ScoreOnly)?
+    if lo_byte > first_byte {
+        if m.unicode_greedy_from(needle, hay, last_end, fold, lo_byte, MatchTrace.ScoreOnly) is .Some(sl) && sl > sf {
+            return if trace { m.unicode_greedy_from(needle, hay, last_end, fold, lo_byte, MatchTrace.Positions) } else { .Some(sl) }
+        }
+    }
+    if trace { m.unicode_greedy_from(needle, hay, last_end, fold, first_byte, MatchTrace.Positions) } else { .Some(sf) }
+}
+
+/// Full UTF-8 scalar Smith-Waterman DP (with exact byte-width gap penalties) and simple Unicode
+/// case folding. Only entered when `needle` holds a non-ASCII byte or when folding `s`/`k` against
+/// a non-ASCII haystack (`ſ`/`K`). Needle and haystack scratch buffers never exceed `MAX_DP_NEEDLE`
+/// and `MAX_DP_HAYSTACK`.
+@cold priv fn Matcher.score_unicode(mut m: Matcher, needle: [u8], hay: [u8], fold: bool, mode: MatchTrace) -> Option<i64> {
+    let first_byte: u64 = forward_scan_unicode(needle, hay, fold)?
+    m.score_unicode_from(needle, hay, fold, mode, first_byte)
+}
+
+priv fn Matcher.score_unicode_from(mut m: Matcher, needle: [u8], hay: [u8], fold: bool, mode: MatchTrace, first_byte: u64) -> Option<i64> {
+    let trace: bool = mode is MatchTrace.Positions
+    m.u_nr.clear()
+    m.u_nf.clear()
+    m.u_nw.clear()
+    let np: u64 = 0u64
+    let nn: u64 = 0u64
+    while np < needle.len && nn < MAX_DP_NEEDLE {
+        let nu: Unit = decode_utf8_unit(needle, np)
+        m.u_nr.push(nu.code)
+        m.u_nf.push(if fold { fold_unit(nu.code) } else { nu.code })
+        m.u_nw.push(nu.len.to_u8())
+        np += nu.len
+        nn += 1u64
+    }
+    if np < needle.len {
+        let lst: u64 = decode_utf8_prev(needle, 0u64, needle.len)
+        let lu: Unit = decode_utf8_unit(needle, lst)
+        let nf_last: u32 = if fold { fold_unit(lu.code) } else { lu.code }
+        let hp: u64 = first_byte
+        let last_end: u64 = first_byte
+        while hp < hay.len {
+            let hu: Unit = decode_utf8_unit(hay, hp)
+            let hc: u32 = if fold { fold_unit(hu.code) } else { hu.code }
+            if hc == nf_last { last_end = hp + hu.len }
+            hp += hu.len
+        }
+        return m.score_unicode_greedy(needle, hay, fold, first_byte, last_end, mode)
+    }
+    if nn == 1u64 {
+        let nr0: u32 = m.u_nr[0u64]
+        let nf0: u32 = m.u_nf[0u64]
+        let nw0: u64 = m.u_nw[0u64].to_u64()
+        let best_s: i64 = UNREACHABLE
+        let best_from: u64 = 0u64
+        let best_to: u64 = 0u64
+        let hp: u64 = first_byte
+        let prev_u: u32 = 0u32
+        let has_prev: bool = false
+        while hp < hay.len {
+            let hu: Unit = decode_utf8_unit(hay, hp)
+            let hc: u32 = if fold { fold_unit(hu.code) } else { hu.code }
+            if hc == nf0 {
+                let bon: i64 = if has_prev { boundary_after_unit(prev_u, hu.code) } else { boundary_bonus_utf8(hay, hp) }
+                let sc: i64 = unit_base_score(nw0, fold, hu.code == nr0) + bon
+                if sc > best_s {
+                    best_s = sc
+                    best_from = hp
+                    best_to = hp + hu.len
+                }
+            }
+            prev_u = hu.code
+            has_prev = true
+            hp += hu.len
+        }
+        if best_s <= REACH_CUT { return .None }
+        if trace {
+            m.found.clear()
+            push_byte_range(mut m.found, best_from, best_to)
+        }
+        return .Some(best_s)
+    }
+    // Pass 1 (streaming, zero scratch growth): verify subsequence membership and locate the
+    // tight window `[first_byte, last_end)` plus its earliest-end unit count `hi_s`.
+    let hp: u64 = first_byte
+    let fk: u64 = 0u64
+    let hi_s: u64 = 0u64
+    let seen_u: u64 = 0u64
+    let last_end: u64 = first_byte
+    let w: u64 = 0u64
+    let nf_last: u32 = m.u_nf[nn - 1u64]
+    while hp < hay.len {
+        let hu: Unit = decode_utf8_unit(hay, hp)
+        let hc: u32 = if fold { fold_unit(hu.code) } else { hu.code }
+        seen_u += 1u64
+        if fk < nn && hc == m.u_nf[fk] {
+            fk += 1u64
+            if fk == nn { hi_s = seen_u }
+        }
+        if hc == nf_last {
+            last_end = hp + hu.len
+            w = seen_u
+        }
+        hp += hu.len
+    }
+    if fk < nn { return .None }
+    if w > MAX_DP_HAYSTACK {
+        return m.score_unicode_greedy(needle, hay, fold, first_byte, last_end, mode)
+    }
+    // Populate scratch strictly over the bounded DP window (`w <= MAX_DP_HAYSTACK`).
+    m.u_hr.clear()
+    m.u_hf.clear()
+    m.u_hoff.clear()
+    m.u_hend.clear()
+    let pp: u64 = first_byte
+    while pp < last_end {
+        let hu: Unit = decode_utf8_unit(hay, pp)
+        let hc: u32 = if fold { fold_unit(hu.code) } else { hu.code }
+        m.u_hr.push(hu.code)
+        m.u_hf.push(hc)
+        m.u_hoff.push(pp)
+        m.u_hend.push(pp + hu.len)
+        pp += hu.len
+    }
+    let left: u64 = nn
+    let back: u64 = w
+    while back > 0u64 {
+        back -= 1u64
+        if m.u_hf[back] == m.u_nf[left - 1u64] {
+            left -= 1u64
+            if left == 0u64 { break }
+        }
+    }
+    let lo_s: u64 = back
+    if trace { m.ensure_parents(w, nn) } else { m.ensure_score(w) }
+    let ra_s: [i32] = std.buf.slice_mut<i32>(mut m.row_a, 0u64, w)
+    let rb_s: [i32] = std.buf.slice_mut<i32>(mut m.row_b, 0u64, w)
+    let bon_s: [u8] = std.buf.slice_mut<u8>(mut m.bonus, 0u64, w)
+    let par_len: u64 = if trace { nn * w } else { 0u64 }
+    let par_s: [u16] = std.buf.slice_mut<u16>(mut m.parents, 0u64, par_len)
+    let u_hr: [u32] = m.u_hr.view_of()
+    let u_hf: [u32] = m.u_hf.view_of()
+    let u_hoff: [u64] = m.u_hoff.view_of()
+    let b0: i32 = boundary_bonus_utf8(hay, u_hoff[0u64]).to_i32()
+    bon_s[0u64] = b0.to_u8()
+    let nr0: u32 = m.u_nr[0u64]
+    let nf0: u32 = m.u_nf[0u64]
+    let nw0: u64 = m.u_nw[0u64].to_u64()
+    ra_s[0u64] = if u_hf[0u64] == nf0 { unit_base_score(nw0, fold, u_hr[0u64] == nr0).to_i32() + b0 } else { UNREACHABLE_DP }
+    let wlim: u64 = if w <= u_hr.len && w <= u_hf.len && w <= bon_s.len && w <= ra_s.len && w <= rb_s.len && w <= u_hoff.len { w } else { 0u64 }
+    for c in 1u64..wlim {
+        let bon: i32 = boundary_after_unit(u_hr[c - 1u64], u_hr[c]).to_i32()
+        bon_s[c] = bon.to_u8()
+        let hit: bool = c <= lo_s && u_hf[c] == nf0
+        ra_s[c] = if hit { unit_base_score(nw0, fold, u_hr[c] == nr0).to_i32() + bon } else { UNREACHABLE_DP }
+    }
+    for i in 1u64..nn {
+        let use_ab: bool = (i & 1u64) == 1u64
+        let last_rel: u64 = w - (nn - i)
+        let nri: u32 = m.u_nr[i]
+        let nfi: u32 = m.u_nf[i]
+        let nwi: u64 = m.u_nw[i].to_u64()
+        let row_off: u64 = if trace { i * w } else { 0u64 }
+        let val_i: i32 = if u_hf[i] == nfi {
+            let p: i32 = if use_ab { ra_s[i - 1u64] } else { rb_s[i - 1u64] }
+            if p > REACH_CUT_DP {
+                if trace { par_s[row_off + i] = (i - 1u64).to_u16() }
+                p + BONUS_CONSECUTIVE_DP + unit_base_score(nwi, fold, u_hr[i] == nri).to_i32()
+            } else {
+                UNREACHABLE_DP
+            }
+        } else {
+            UNREACHABLE_DP
+        }
+        if use_ab { rb_s[i] = val_i } else { ra_s[i] = val_i }
+        let run_v: i32 = UNREACHABLE_DP
+        let run_a: u64 = 0u64
+        let cend: u64 = if last_rel + 1u64 <= wlim { last_rel + 1u64 } else { 0u64 }
+        for c in (i + 1u64)..cend {
+            let k: u64 = c - 2u64
+            let step_bytes: i32 = (u_hoff[c] - u_hoff[c - 1u64]).to_i32()
+            let pk: i32 = if use_ab { ra_s[k] } else { rb_s[k] }
+            let (rv, ra) = dp_step_run(run_v, run_a, pk, k, step_bytes, trace)
+            run_v = rv; run_a = ra
+            let val_c: i32 = if u_hf[c] == nfi {
+                let pd: i32 = if use_ab { ra_s[c - 1u64] } else { rb_s[c - 1u64] }
+                let (best, from) = dp_pick_pred(pd, c - 1u64, run_v, run_a, bon_s[c].to_i32(), trace)
+                if best > REACH_CUT_DP {
+                    if trace { par_s[row_off + c] = from.to_u16() }
+                    best + unit_base_score(nwi, fold, u_hr[c] == nri).to_i32()
+                } else {
+                    UNREACHABLE_DP
+                }
+            } else {
+                UNREACHABLE_DP
+            }
+            if use_ab { rb_s[c] = val_c } else { ra_s[c] = val_c }
+        }
+    }
+    let min_end_u: u64 = hi_s - 1u64
+    let end_s: u64 = min_end_u
+    let top_i32: i32 = UNREACHABLE_DP
+    if ((nn - 1u64) & 1u64) == 0u64 {
+        for c in min_end_u..wlim {
+            let s: i32 = ra_s[c]
+            if s > top_i32 { top_i32 = s; if trace { end_s = c } }
+        }
+    } else {
+        for c in min_end_u..wlim {
+            let s: i32 = rb_s[c]
+            if s > top_i32 { top_i32 = s; if trace { end_s = c } }
+        }
+    }
+    if top_i32 <= REACH_CUT_DP { return .None }
+    let top: i64 = top_i32.to_i64()
+    if trace {
+        m.found.clear()
+        let here: u64 = end_s
+        let i: u64 = nn - 1u64
+        loop {
+            let b: u64 = m.u_hend[here]
+            let off: u64 = m.u_hoff[here]
+            while b > off {
+                b -= 1u64
+                m.found.push(b)
+            }
+            if i == 0u64 { break }
+            here = m.parents.get(i * w + here).to_u64()
+            i -= 1u64
+        }
+        m.found.reverse()
+    }
+    .Some(top)
+}
+
+@inline(always) @overflow(wrap)
+priv fn mask32_byte(v0: simd<u8, 32>, v1: simd<u8, 32>, shift: u64, raw: u8, fold: bool) -> (u64, bool) {
+    let lo: u8 = raw | 32u8
+    let alpha: bool = fold && is_lower(lo)
+    let m: u64 = if alpha {
+        ((v0 | 32u8) == lo).bitmask().to_u64() | (((v1 | 32u8) == lo).bitmask().to_u64() << shift)
+    } else {
+        (v0 == raw).bitmask().to_u64() | ((v1 == raw).bitmask().to_u64() << shift)
+    }
+    (m, alpha)
+}
+
+@inline(always) @overflow(wrap)
+priv fn mask16_byte(v0: simd<u8, 16>, v1: simd<u8, 16>, shift: u64, raw: u8, fold: bool) -> (u64, bool) {
+    let lo: u8 = raw | 32u8
+    let alpha: bool = fold && is_lower(lo)
+    let m: u64 = if alpha {
+        ((v0 | 32u8) == lo).bitmask().to_u64() | (((v1 | 32u8) == lo).bitmask().to_u64() << shift)
+    } else {
+        (v0 == raw).bitmask().to_u64() | ((v1 == raw).bitmask().to_u64() << shift)
+    }
+    (m, alpha)
+}
+
+priv const MASK_CACHE_MAX: u64 = 32u64
+
+@inline(always) @overflow(wrap)
+priv fn needle_bytes_match(m: Matcher, needle: [u8], n: u64) -> bool {
+    if n < 8u64 {
+        if n >= 4u64 {
+            return std.bytes.load_u32_le(needle, 0u64).to_u64() == (m.nc_w0 & 0xFFFF_FFFFu64)
+                && std.bytes.load_u32_le(needle, n - 4u64).to_u64() == (m.nc_w0 >> 32u64)
+        }
+        return needle[0u64] == m.nc_raw[0u64] && needle[1u64] == m.nc_raw[1u64] && (n == 2u64 || needle[2u64] == m.nc_raw[2u64])
+    }
+    if n <= 16u64 {
+        return std.bytes.load_u64_le(needle, 0u64) == m.nc_w0 && std.bytes.load_u64_le(needle, n - 8u64) == m.nc_w1
+    }
+    std.bytes.load_u64_le(needle, 0u64) == m.nc_w0 && std.bytes.load_u64_le(needle, 8u64) == m.nc_w1
+        && std.bytes.load_u64_le(needle, n - 16u64) == m.nc_w2 && std.bytes.load_u64_le(needle, n - 8u64) == m.nc_w3
+}
+
+@inline(always) @overflow(wrap)
+priv fn needle_cache_hit(m: Matcher, needle: [u8], fold: bool) -> bool {
+    let n: u64 = needle.len
+    m.nc_tag == (n.to_u8() | (if fold { 128u8 } else { 0u8 })) && needle_bytes_match(m, needle, n)
+}
+
+@cold
+priv fn fill_needle_cache_free(mut m: Matcher, needle: [u8], fold: bool) { m.fill_needle_cache(needle, fold) }
+
+@cold @overflow(wrap)
+priv fn Matcher.fill_needle_cache(mut m: Matcher, needle: [u8], fold: bool) {
+    let n: u64 = needle.len; let flags: u8 = 0u8; let alpha: u32 = 0u32
+    let p1: u64 = 0u64; let r1: u8 = 255u8; let p2: u64 = 0u64; let r2: u8 = 255u8
+    for k in 0u64..n {
+        let raw: u8 = needle[k]; m.nc_raw[k] = raw
+        if raw >= 128u8 { flags |= 1u8; m.nc_lo[k] = raw } else {
+            if is_upper(raw) { flags |= 2u8 }
+            let lo: u8 = raw | 32u8; let is_a: bool = fold && is_lower(lo)
+            if is_a { alpha |= 1u32 << k.to_u32() }
+            let want: u8 = if is_a { lo } else { raw }; m.nc_lo[k] = want
+            let is_sk: bool = is_a && is_ascii_sk_lower(lo); if is_sk { flags |= 4u8 }
+            let rk: u8 = if is_sk { 200u8 + byte_skip_rank(lo, .Fold) } else { byte_skip_rank(want, if is_a { .Fold } else { .Sensitive }) }
+            if rk < r1 { if p1 == 0u64 && r1 == 255u8 { } else if want != m.nc_lo[p1] { r2 = r1; p2 = p1 }; r1 = rk; p1 = k } else if want != m.nc_lo[p1] && rk < r2 { r2 = rk; p2 = k }
+        }
+    }
+    if (flags & 1u8) != 0u8 {
+        if (flags & 2u8) == 0u8 && has_upper_unicode(needle) { flags |= 2u8 }
+        if requires_non_ascii(needle, if fold { .Fold } else { .Sensitive }) { flags |= 8u8 }
+    }
+    if n > 16u64 {
+        m.nc_w0 = std.bytes.load_u64_le(needle, 0u64); m.nc_w1 = std.bytes.load_u64_le(needle, 8u64)
+        m.nc_w2 = std.bytes.load_u64_le(needle, n - 16u64); m.nc_w3 = std.bytes.load_u64_le(needle, n - 8u64)
+    } else if n >= 8u64 { m.nc_w0 = std.bytes.load_u64_le(needle, 0u64); m.nc_w1 = std.bytes.load_u64_le(needle, n - 8u64) }
+    else if n >= 4u64 { m.nc_w0 = std.bytes.load_u32_le(needle, 0u64).to_u64() | (std.bytes.load_u32_le(needle, n - 4u64).to_u64() << 32u64) }
+    m.nc_tag = n.to_u8() | (if fold { 128u8 } else { 0u8 }); m.nc_flags = flags; m.nc_alpha = alpha
+    m.nc_probe = p1.to_u8(); m.nc_probe2 = if r2 < 255u8 { p2.to_u8() } else { p1.to_u8() }
+    m.nc_probe_b = m.nc_lo[p1]; m.nc_probe_a = (alpha & (1u32 << p1.to_u32())) != 0u32
+}
+
+/// Sparse Gotoh DP over `m.nc_masks[0..n]` (`2 <= n <= MASK_CACHE_MAX`, `hay.len <= 64`).
+/// When `trace` is true, writes matched byte offsets into `m.nc_masks[0..n]`.
+@overflow(wrap)
+priv fn Matcher.dp_masks_64(
+    mut m: Matcher, needle: [u8], hay: [u8], fold: bool, first: u64, hi: u64, trace: bool,
+) -> Option<i64> {
+    let n: u64 = needle.len
+    if n == 0u64 || n > MASK_CACHE_MAX || hi > hay.len { return .None }
+    let base0: u64 = hi - n
+    if first > 0u64 || base0 >= 2u64 || base0 == 0u64 {
+        let bon0: i64 = boundary_bonus(hay, base0)
+        if bon0 >= BONUS_PATH && region_eq(needle, hay, base0, false) {
+            if trace { for c in 0u64..n { m.nc_masks[c] = base0 + c } }
+            return .Some(SCORE_MATCH * n.to_i64() + BONUS_CONSECUTIVE * (n - 1u64).to_i64() + bon0)
+        }
+    }
+    let rem: u64 = std.u64.MAX; let left: u64 = n; let last: u64 = 0u64
+    while left > 0u64 {
+        left -= 1u64
+        let mk: u64 = m.nc_masks[left] & rem; let pos: u64 = 63u64 - mk.leading_zeros()
+        m.nc_masks[left] = mk
+        if left + 1u64 == n { last = pos }
+        if pos == 0u64 { break }
+        rem = (1u64 << pos) - 1u64
+    }
+    let w: u64 = last - first + 1u64
+    if w == n {
+        if trace { for c in 0u64..n { m.nc_masks[c] = first + c } }
+        return .Some(contiguous_score(needle, hay, first, fold))
+    }
+    if trace { m.ensure_parents(w, n) } else { m.ensure_score(w) }
+    let ra: [i32] = std.buf.slice_mut<i32>(mut m.row_a, 0u64, w)
+    let rb: [i32] = std.buf.slice_mut<i32>(mut m.row_b, 0u64, w)
+    let hw: [u8] = hay[first..first + w]
+    let ab: u32 = m.nc_alpha
+    let plen: u64 = dp_init_row0_mask(mut ra, hay, hw, first, needle[0u64], (ab & 1u32) != 0u32, m.nc_masks[0u64] >> first)
+    if plen == 0u64 { return .None }
+    if trace {
+        let par: [u16] = std.buf.slice_mut<u16>(mut m.parents, 0u64, n * w)
+        for i in 1u64..n {
+            let raw_nb: u8 = needle[i]; let nb_a: bool = (ab & (1u32 << i.to_u32())) != 0u32; let mi: u64 = m.nc_masks[i] >> first
+            plen = if (i & 1u64) == 1u64 { sparse_pos_row_mask(ra, plen, mut rb, mut par, i * w, hay, hw, first, raw_nb, nb_a, mi) }
+                else { sparse_pos_row_mask(rb, plen, mut ra, mut par, i * w, hay, hw, first, raw_nb, nb_a, mi) }
+            if plen == 0u64 { return .None }
+        }
+        let fin: [i32] = if ((n - 1u64) & 1u64) == 0u64 { ra } else { rb }
+        let top: i32 = UNREACHABLE_DP; let end_c: u64 = 0u64
+        for k in 0u64..plen { let pk: i32 = fin[k]; let s: i32 = unpack_score(pk); if s > top { top = s; end_c = unpack_pos(pk) } }
+        if top <= REACH_CUT_DP { return .None }
+        let here: u64 = end_c; let i: u64 = n - 1u64
+        loop { m.nc_masks[i] = first + here; if i == 0u64 { break }; here = par[i * w + here].to_u64(); i -= 1u64 }
+        return .Some(top.to_i64())
+    }
+    for i in 1u64..n {
+        let raw_nb: u8 = needle[i]; let nb_a: bool = (ab & (1u32 << i.to_u32())) != 0u32; let mi: u64 = m.nc_masks[i] >> first
+        plen = if (i & 1u64) == 1u64 {
+            if nb_a { sparse_row_mask(ra, plen, mut rb, hay, hw, first, raw_nb, true, mi) } else { sparse_row_mask(ra, plen, mut rb, hay, hw, first, 0u8, false, mi) }
+        } else if nb_a { sparse_row_mask(rb, plen, mut ra, hay, hw, first, raw_nb, true, mi) }
+            else { sparse_row_mask(rb, plen, mut ra, hay, hw, first, 0u8, false, mi) }
+        if plen == 0u64 { return .None }
+    }
+    let fin: [i32] = if ((n - 1u64) & 1u64) == 0u64 { ra } else { rb }
+    let top: i32 = UNREACHABLE_DP
+    for k in 0u64..plen { let s: i32 = unpack_score(fin[k]); if s > top { top = s } }
+    if top <= REACH_CUT_DP { .None } else { .Some(top.to_i64()) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn scan_cached_32_64(
+    mut m: Matcher, v0: simd<u8, 32>, v1: simd<u8, 32>, v0l: simd<u8, 32>, v1l: simd<u8, 32>,
+    shift: u64, valid: u64, n: u64, probe: u64, pm: u64, p_b: u8, p_a: bool, has_sk: bool,
+) -> u64 {
+    if pm == 0u64 {
+        return if has_sk && p_a && is_ascii_sk_lower(p_b) && vecs_window_has_non_ascii_64(v0, v1, valid) { std.u64.MAX } else { 0u64 }
+    }
+    if has_sk && vecs_window_has_non_ascii_64(v0, v1, valid) { return std.u64.MAX }
+    let ab: u32 = m.nc_alpha; let rem: u64 = valid; let first: u64 = 0u64; let hi: u64 = 0u64
+    for k in 0u64..n {
+        let mk: u64 = if k == probe { pm } else {
+            let kb: u8 = m.nc_lo[k]
+            mask32_pre(v0, v1, v0l, v1l, shift, kb, kb, (ab & (1u32 << k.to_u32())) != 0u32)
+        }
+        let hits: u64 = rem & mk
+        if hits == 0u64 { return 0u64 }
+        m.nc_masks[k] = hits; hi = hits.trailing_zeros() + 1u64
+        if k == 0u64 { first = hi - 1u64 }
+        if hi >= 64u64 { return if k + 1u64 < n { 0u64 } else { (first << 8u64) | hi } }
+        rem = valid & (std.u64.MAX << hi)
+    }
+    (first << 8u64) | hi
+}
+
+@inline(always) @overflow(wrap)
+priv fn scan_cached_hay_64(mut m: Matcher, hay: [u8], n: u64, check_sk: bool) -> u64 {
+    let h: u64 = hay.len; let p_b: u8 = m.nc_probe_b; let p_a: bool = m.nc_probe_a
+    if h >= 32u64 {
+        let sh: u64 = h - 32u64
+        let v0 = std.simd.u8x32.load(hay, 0u64); let v1 = std.simd.u8x32.load(hay, sh)
+        let (m0, m1): (u32, u32) = if p_a { (((v0 | 32u8) == p_b).bitmask(), ((v1 | 32u8) == p_b).bitmask()) } else { ((v0 == p_b).bitmask(), (v1 == p_b).bitmask()) }
+        if (m0 | m1) == 0u32 {
+            return if check_sk && p_a && is_ascii_sk_lower(p_b) && vecs_have_non_ascii_32(v0, v1) { std.u64.MAX } else { 0u64 }
+        }
+        let pm: u64 = m0.to_u64() | (m1.to_u64() << sh)
+        return scan_cached_32_64(mut m, v0, v1, v0 | 32u8, v1 | 32u8, sh, std.u64.MAX, n, m.nc_probe.to_u64(), pm, p_b, p_a, check_sk)
+    }
+    let sh: u64 = h - 16u64
+    let v0 = std.simd.u8x16.load(hay, 0u64); let v1 = std.simd.u8x16.load(hay, sh)
+    let (m0, m1): (u32, u32) = if p_a { (((v0 | 32u8) == p_b).bitmask(), ((v1 | 32u8) == p_b).bitmask()) } else { ((v0 == p_b).bitmask(), (v1 == p_b).bitmask()) }
+    if (m0 | m1) == 0u32 {
+        return if check_sk && p_a && is_ascii_sk_lower(p_b) && vecs_have_non_ascii_16(v0, v1) { std.u64.MAX } else { 0u64 }
+    }
+    if check_sk && vecs_have_non_ascii_16(v0, v1) { return std.u64.MAX }
+    let v0l = v0 | 32u8; let v1l = v1 | 32u8
+    let pm: u64 = m0.to_u64() | (m1.to_u64() << sh)
+    let probe: u64 = m.nc_probe.to_u64(); let ab: u32 = m.nc_alpha; let rem: u64 = std.u64.MAX; let first: u64 = 0u64; let hi: u64 = 0u64
+    for k in 0u64..n {
+        let mk: u64 = if k == probe { pm } else {
+            let kb: u8 = m.nc_lo[k]
+            mask16_pre(v0, v1, v0l, v1l, sh, kb, kb, (ab & (1u32 << k.to_u32())) != 0u32)
+        }
+        let hits: u64 = rem & mk
+        if hits == 0u64 { return 0u64 }
+        m.nc_masks[k] = hits; hi = hits.trailing_zeros() + 1u64
+        if k == 0u64 { first = hi - 1u64 }
+        rem = std.u64.MAX << hi
+    }
+    (first << 8u64) | hi
+}
+
+/// 128-bit mask forward scan for `65 <= hay.len <= 128`, `2 <= n <= MASK_CACHE_MAX`, starting at `from0`.
+@inline(always) @overflow(wrap)
+priv fn scan_cached_hay_128_from(mut m: Matcher, hay: [u8], n: u64, from0: u64, has_sk: bool) -> u64 {
+    let h: u64 = hay.len; let rsh: u64 = 128u64 - h
+    let v0 = std.simd.u8x32.load(hay, 0u64); let v1 = std.simd.u8x32.load(hay, 32u64)
+    let v2 = std.simd.u8x32.load(hay, h - 64u64); let v3 = std.simd.u8x32.load(hay, h - 32u64)
+    let probe: u64 = m.nc_probe.to_u64(); let pb: u8 = m.nc_probe_b; let pa: bool = m.nc_probe_a
+    let v0l = v0 | 32u8; let v1l = v1 | 32u8; let v2l = v2 | 32u8; let v3l = v3 | 32u8
+    let pml: u64 = mask32_pre(v0, v1, v0l, v1l, 32u64, pb, pb, pa)
+    let pmh: u64 = mask32_pre(v2, v3, v2l, v3l, 32u64, pb, pb, pa) >> rsh
+    if (pml | pmh) == 0u64 { return if has_sk && pa && is_ascii_sk_lower(pb) && vecs_have_non_ascii_32(v0 | v1, v2 | v3) { std.u64.MAX } else { 0u64 } }
+    if has_sk && vecs_have_non_ascii_32(v0 | v1, v2 | v3) { return std.u64.MAX }
+    let ab: u32 = m.nc_alpha; let first: u64 = 0u64; let hi: u64 = 0u64
+    let reml: u64 = if from0 < 64u64 { std.u64.MAX << from0 } else { 0u64 }
+    let remh: u64 = if from0 < 64u64 { std.u64.MAX } else { std.u64.MAX << (from0 - 64u64) }
+    let nlim: u64 = if n <= MASK_CACHE_MAX { n } else { 0u64 }
+    for k in 0u64..nlim {
+        let mkl: u64 = pml; let mkh: u64 = pmh
+        if k != probe {
+            let kb: u8 = m.nc_lo[k]; let ka: bool = (ab & (1u32 << k.to_u32())) != 0u32
+            mkl = mask32_pre(v0, v1, v0l, v1l, 32u64, kb, kb, ka)
+            mkh = mask32_pre(v2, v3, v2l, v3l, 32u64, kb, kb, ka) >> rsh
+        }
+        let hl: u64 = reml & mkl; let hh: u64 = remh & mkh
+        if (hl | hh) == 0u64 { return 0u64 }
+        m.nc_masks[k] = hl; m.nc_masks_hi[k] = hh
+        hi = if hl != 0u64 { hl.trailing_zeros() + 1u64 } else { 64u64 + hh.trailing_zeros() + 1u64 }
+        if k == 0u64 { first = hi - 1u64 }
+        if hi < 64u64 { reml = std.u64.MAX << hi }
+        else if hi < 128u64 { reml = 0u64; remh = std.u64.MAX << (hi - 64u64) }
+        else { return if k + 1u64 < nlim { 0u64 } else { (first << 8u64) | hi } }
+    }
+    (first << 8u64) | hi
+}
+
+/// Sparse Gotoh DP over 128-bit `(nc_masks, nc_masks_hi)` for `2 <= n <= MASK_CACHE_MAX`, `65 <= hay.len <= 128`.
+/// When `trace` is true, writes matched byte offsets into `m.nc_masks[0..n]`.
+@overflow(wrap)
+priv fn Matcher.dp_masks_128(
+    mut m: Matcher, needle: [u8], hay: [u8], fold: bool, first: u64, hi: u64, trace: bool,
+) -> Option<i64> {
+    let n: u64 = needle.len
+    if n == 0u64 || n > MASK_CACHE_MAX || hi > hay.len { return .None }
+    let base0: u64 = hi - n
+    if first > 0u64 || base0 >= 2u64 || base0 == 0u64 {
+        let bon0: i64 = boundary_bonus(hay, base0)
+        if bon0 >= BONUS_PATH && region_eq(needle, hay, base0, false) {
+            if trace { for c in 0u64..n { m.nc_masks[c] = base0 + c } }
+            return .Some(SCORE_MATCH * n.to_i64() + BONUS_CONSECUTIVE * (n - 1u64).to_i64() + bon0)
+        }
+    }
+    let reml: u64 = std.u64.MAX; let remh: u64 = std.u64.MAX; let left: u64 = n; let last: u64 = 0u64
+    while left > 0u64 {
+        left -= 1u64
+        let ml: u64 = m.nc_masks[left] & reml; let mh: u64 = m.nc_masks_hi[left] & remh
+        m.nc_masks[left] = ml; m.nc_masks_hi[left] = mh
+        let pos: u64 = if mh != 0u64 { 127u64 - mh.leading_zeros() } else { 63u64 - ml.leading_zeros() }
+        if left + 1u64 == n { last = pos }
+        if pos == 0u64 { break }
+        if pos >= 64u64 { remh = if pos == 64u64 { 0u64 } else { (1u64 << (pos - 64u64)) - 1u64 } }
+        else { remh = 0u64; reml = (1u64 << pos) - 1u64 }
+    }
+    let w: u64 = last - first + 1u64
+    if w == n {
+        if trace { for c in 0u64..n { m.nc_masks[c] = first + c } }
+        return .Some(contiguous_score(needle, hay, first, fold))
+    }
+    if trace { m.ensure_parents(w, n) } else { m.ensure_score(w) }
+    let ra: [i32] = std.buf.slice_mut<i32>(mut m.row_a, 0u64, w)
+    let rb: [i32] = std.buf.slice_mut<i32>(mut m.row_b, 0u64, w)
+    let hw: [u8] = hay[first..first + w]; let ab: u32 = m.nc_alpha
+    let r0: u8 = needle[0u64]; let a0: bool = (ab & 1u32) != 0u32
+    let m0l: u64 = if first == 0u64 { m.nc_masks[0u64] } else if first < 64u64 { (m.nc_masks[0u64] >> first) | (m.nc_masks_hi[0u64] << (64u64 - first)) } else { m.nc_masks_hi[0u64] >> (first - 64u64) }
+    let plen: u64 = dp_init_row0_mask(mut ra, hay, hw, first, r0, a0, m0l)
+    if w > 64u64 {
+        let mk: u64 = m.nc_masks_hi[0u64] >> first
+        while mk != 0u64 && plen < w {
+            let c: u64 = 64u64 + mk.trailing_zeros(); mk &= mk - 1u64
+            ra[plen] = pack_dp(c, SCORE_MATCH_DP + bon_inner_i32(hay, hw, first, c) - (if a0 && hw[c] != r0 { PENALTY_CASE_DP } else { 0i32 })); plen += 1u64
+        }
+    }
+    if plen == 0u64 { return .None }
+    let par: [u16] = std.buf.slice_mut<u16>(mut m.parents, 0u64, if trace { n * w } else { 0u64 })
+    if w <= 64u64 {
+        for i in 1u64..n {
+            let raw_nb: u8 = needle[i]; let nb_a: bool = (ab & (1u32 << i.to_u32())) != 0u32
+            let ml: u64 = m.nc_masks[i]; let mh: u64 = m.nc_masks_hi[i]
+            let mi: u64 = if first == 0u64 { ml } else if first < 64u64 { (ml >> first) | (mh << (64u64 - first)) } else { mh >> (first - 64u64) }
+            let odd: bool = (i & 1u64) == 1u64
+            plen = if trace {
+                if odd { sparse_pos_row_mask(ra, plen, mut rb, mut par, i * w, hay, hw, first, raw_nb, nb_a, mi) }
+                else { sparse_pos_row_mask(rb, plen, mut ra, mut par, i * w, hay, hw, first, raw_nb, nb_a, mi) }
+            } else if odd {
+                if nb_a { sparse_row_mask(ra, plen, mut rb, hay, hw, first, raw_nb, true, mi) }
+                else { sparse_row_mask(ra, plen, mut rb, hay, hw, first, 0u8, false, mi) }
+            } else if nb_a { sparse_row_mask(rb, plen, mut ra, hay, hw, first, raw_nb, true, mi) }
+                else { sparse_row_mask(rb, plen, mut ra, hay, hw, first, 0u8, false, mi) }
+            if plen == 0u64 { return .None }
+        }
+    } else {
+        for i in 1u64..n {
+            let raw_nb: u8 = needle[i]; let nb_a: bool = (ab & (1u32 << i.to_u32())) != 0u32
+            let ml: u64 = m.nc_masks[i]; let mh: u64 = m.nc_masks_hi[i]
+            let prev: [i32] = if (i & 1u64) == 1u64 { ra } else { rb }
+            let cur: [i32] = if (i & 1u64) == 1u64 { rb } else { ra }
+            let pi: u64 = 0u64; let bg: i32 = UNREACHABLE_DP; let bgp: u64 = 0u64; let clen: u64 = 0u64; let roff: u64 = i * w
+            let plim: u64 = if plen <= prev.len { plen } else { prev.len }
+            for half in 0u64..2u64 {
+                let mk: u64 = if half == 0u64 { ml } else { mh }; let hb: u64 = half * 64u64
+                while mk != 0u64 && clen < cur.len {
+                    let c: u64 = hb + mk.trailing_zeros() - first; mk &= mk - 1u64; if c == 0u64 { continue }; if c >= hw.len { break }
+                    let (s, fr) = sparse_pos_eval_col(prev, plim, mut pi, mut bg, mut bgp, hay, hw, first, c, raw_nb, nb_a)
+                    cur[clen] = pack_dp(c, s); if trace { par[roff + c] = fr.to_u16() }; clen += 1u64
+                }
+            }
+            plen = clen
+            if plen == 0u64 { return .None }
+        }
+    }
+    let fin: [i32] = if ((n - 1u64) & 1u64) == 0u64 { ra } else { rb }
+    let top: i32 = UNREACHABLE_DP; let end_c: u64 = 0u64
+    for k in 0u64..plen { let pk: i32 = fin[k]; let s: i32 = unpack_score(pk); if s > top { top = s; end_c = unpack_pos(pk) } }
+    if top <= REACH_CUT_DP { return .None }
+    if trace {
+        let here: u64 = end_c; let i: u64 = n - 1u64
+        loop { m.nc_masks[i] = first + here; if i == 0u64 { break }; here = par[i * w + here].to_u64(); i -= 1u64 }
+    }
+    .Some(top.to_i64())
+}
+
+/// Cold handler when folded ASCII `s`/`k` sees a non-ASCII byte lacking `ſ`/`K`.
+@cold @overflow(wrap)
+priv fn score_sk_fallback(mut m: Matcher, needle: [u8], hay: [u8], goal: MatchGoal) -> Option<i64> {
+    if hay_has_sk_slow(hay, needle.len) { return score_unicode_goal(mut m, needle, hay, true, goal) }
+    if goal is .Exists { if is_subseq_ascii_needle(needle, hay, true, false) { .Some(0i64) } else { .None } }
+    else { score_ascii_needle(mut m, needle, hay, true, false) }
+}
+
+@cold
+priv fn Matcher.scan_unicode_records(
+    mut m: Matcher, needle: [u8], text: [u8], pos0: u64, stop: u64, sep: u8,
+    fold: bool, goal: MatchGoal, max_hits: u64, mut out: Vec<ScanHit>,
+) -> u64 {
+    if max_hits > 0u64 && out.len() >= max_hits { return pos0 }
+    let is_nl: bool = sep == '\n'
+    let pos: u64 = pos0
+    while pos < stop {
+        let at: u64 = std.bytes.find_byte(text, pos, stop, sep)
+        let has_cr: bool = is_nl && at > pos && at < stop && text[at - 1u64] == '\r'
+        let end: u64 = at - (if has_cr { 1u64 } else { 0u64 })
+        let next: u64 = if at < stop { at + 1u64 } else { stop }
+        if end > pos && score_unicode_goal(mut m, needle, text[pos..end], fold, goal) is .Some(score) {
+            out.push(ScanHit { start: pos, len_cr: ((end - pos) << 1u64) | (if has_cr { 1u64 } else { 0u64 }), score })
+            if max_hits > 0u64 && out.len() >= max_hits { return next }
+        }
+        pos = next
+    }
+    stop
+}
+
+/// Fused single-term ASCII record scanner over `text[pos0..stop]` (where `stop = min(stop0, text.len)`)
+/// separated by `sep`; falls back to Unicode scanning when `needle` contains non-ASCII bytes.
+/// When `sep == '\n'`, strips a single trailing `'\r'` only if its matching `'\n'` lies before `stop`.
+/// Returns `pos0` unchanged when `pos0 >= stop`, `stop` with no hits when `needle.len == 0`, or the
+/// next unread byte offset once `max_hits > 0 && out.len() >= max_hits` (otherwise `stop`).
+///
+/// `skip_byte` and `skip_flags` encode caller-supplied prefilter hints:
+/// - bit 0 (`1`): `has_skip` — jump to `skip_byte` (must occur in every matching record).
+/// - bit 1 (`2`): `skip_alpha` — match `skip_byte` or `skip_byte ^ 32` (requires an ASCII letter
+///   for exact ASCII case folding; ignored unless bit 0 is set).
+/// - bit 2 (`4`): `skip_first` — the hit byte is the first matching position of `needle[0]` in the
+///   record (used on the long/tail path).
+/// - bit 3 (`8`): `ascii_fast` — caller guarantees `text[pos0..stop]` is pure ASCII (skips Unicode
+///   `s`/`k` folding checks on the scalar `MatchGoal.Exists` path and clears `chk_sk` in the `n <= 2`
+///   64-byte SIMD multi-record drain for both `Exists` and `Score`; other SIMD short-record paths still check conservatively).
+/// Prefilter skipping is disabled whenever `skip_byte == sep` or `skip_alpha && (skip_byte ^ 32) == sep`
+/// so the skip scan can never land on `sep` and merge adjacent records.
+@overflow(wrap)
+pub fn Matcher.scan_ascii_records(
+    mut m: Matcher, needle: [u8], text: [u8], pos0: u64, stop0: u64, sep: u8,
+    fold: CaseFold, goal: MatchGoal, skip_byte: u8, skip_flags: u8, max_hits: u64, mut out: Vec<ScanHit>,
+) -> u64 {
+    let folding: bool = fold is .Fold
+    let tlen: u64 = text.len
+    let stop: u64 = if stop0 > tlen { tlen } else { stop0 }
+    if pos0 >= stop || (max_hits > 0u64 && out.len() >= max_hits) { return pos0 }
+    let n: u64 = needle.len
+    if n == 0u64 { return stop }
+    let skip_alpha: bool = (skip_flags & 2u8) != 0u8
+    let has_skip: bool = (skip_flags & 1u8) != 0u8 && !(skip_byte == sep || (skip_alpha && (skip_byte ^ 32u8) == sep))
+    let skip_first: bool = (skip_flags & 4u8) != 0u8; let ascii_fast: bool = (skip_flags & 8u8) != 0u8
+    let need_score: bool = goal is .Score
+    let use_cached: bool = n >= 3u64 && n <= MASK_CACHE_MAX
+    if use_cached && !needle_cache_hit(m, needle, folding) { m.fill_needle_cache(needle, folding) }
+    let nflags: u8 = if use_cached { m.nc_flags } else { scan_needle_flags(needle) }
+    if (nflags & 1u8) != 0u8 {
+        return m.scan_unicode_records(needle, text, pos0, stop, sep, folding, goal, max_hits, mut out)
+    }
+    let has_sk: bool = folding && (nflags & 4u8) != 0u8
+    let probe: u64 = if use_cached { if has_skip && m.nc_probe_b == skip_byte { m.nc_probe2.to_u64() } else { m.nc_probe.to_u64() } } else { 0u64 }
+    let p_b: u8 = if use_cached { m.nc_lo[probe] } else { 0u8 }
+    let p_a: bool = use_cached && (m.nc_alpha & (1u32 << probe.to_u32())) != 0u32
+    let r0: u8 = needle[0u64]; let a0: bool = folding && is_lower(r0 | 32u8); let w0: u8 = if a0 { r0 | 32u8 } else { r0 }
+    let r1: u8 = if n >= 2u64 { needle[1u64] } else { 0u8 }; let a1: bool = n >= 2u64 && folding && is_lower(r1 | 32u8); let w1: u8 = if a1 { r1 | 32u8 } else { r1 }
+    let pspec: u32 = if n == 2u64 { pack_pair_spec(r0, r1, a0, a1) } else { 0u32 }
+    let pos: u64 = pos0; let is_nl: bool = sep == '\n'
+    while pos < stop {
+        let start: u64 = pos; let from: u64 = start; let first_hint: bool = false
+        if has_skip {
+            let hit: u64 = if skip_alpha { std.bytes.find_byte2(text, start, stop, skip_byte, skip_byte ^ 32u8) } else { std.bytes.find_byte(text, start, stop, skip_byte) }
+            if hit >= stop { return stop }
+            start = line_start_back(text, start, hit, sep); from = hit + 1u64; first_hint = skip_first
+        }
+        let sep_from: u64 = from
+        if start + 64u64 <= tlen {
+            let v0 = std.simd.u8x32.load(text, start); let v1 = std.simd.u8x32.load(text, start + 32u64)
+            let sep_m: u64 = (v0 == sep).bitmask().to_u64() | ((v1 == sep).bitmask().to_u64() << 32u64)
+            if sep_m != 0u64 {
+                if n <= 2u64 && !has_skip {
+                    let sm: u64 = sep_m & (if stop < start + 64u64 { (1u64 << (stop - start)) - 1u64 } else { std.u64.MAX })
+                    if sm != 0u64 {
+                        let v0l = v0 | 32u8; let v1l = v1 | 32u8; let chk_sk: bool = has_sk && !ascii_fast
+                        let m0_all: u64 = mask32_pre(v0, v1, v0l, v1l, 32u64, w0, w0, a0)
+                        if m0_all == 0u64 && !chk_sk { pos = start + (64u64 - sm.leading_zeros()); continue }
+                        let m1_all: u64 = if n == 2u64 && m0_all != 0u64 { mask32_pre(v0, v1, v0l, v1l, 32u64, w1, w1, a1) } else { 0u64 }
+                        let off: u64 = 0u64
+                        while sm != 0u64 {
+                            let sr: u64 = sm.trailing_zeros(); sm &= sm - 1u64
+                            let rs: u64 = start + off; let at: u64 = start + sr; pos = at + 1u64
+                            let cr: bool = is_nl && sr > off && text[at - 1u64] == '\r'
+                            let width: u64 = (sr - off) - (if cr { 1u64 } else { 0u64 })
+                            if n <= width {
+                                let valid: u64 = ((1u64 << width) - 1u64) << off; let line: [u8] = text[rs..rs + width]
+                                let sc: Option<i64> = if chk_sk && vecs_window_has_non_ascii_64(v0, v1, valid) { score_sk_fallback(mut m, needle, line, goal) } else {
+                                    let m0: u64 = (m0_all & valid) >> off
+                                    if m0 == 0u64 { .None } else if n == 1u64 { .Some(if need_score { score_single_mask(line, r0, a0, m0) } else { 0i64 }) } else {
+                                        let m1: u64 = (m1_all & valid) >> off
+                                        if (m1 & (std.u64.MAX << (m0.trailing_zeros() + 1u64))) == 0u64 { .None } else { .Some(if need_score { score_pair_masks_packed(line, pspec, m0, m1) } else { 0i64 }) }
+                                    }
+                                }
+                                if sc is .Some(score) { out.push(ScanHit { start: rs, len_cr: (width << 1u64) | (if cr { 1u64 } else { 0u64 }), score }); if max_hits > 0u64 && out.len() >= max_hits { return pos } }
+                            }
+                            off = sr + 1u64
+                        }
+                        continue
+                    }
+                }
+                let at0: u64 = start + sep_m.trailing_zeros(); let at: u64 = if at0 < stop { at0 } else { stop }
+                pos = if at < stop { at + 1u64 } else { stop }
+                let has_cr: bool = is_nl && at > start && at < stop && text[at - 1u64] == '\r'
+                let width: u64 = (at - start) - (if has_cr { 1u64 } else { 0u64 })
+                if n <= width {
+                    let valid: u64 = (1u64 << width) - 1u64; let v0l = v0 | 32u8; let v1l = v1 | 32u8
+                    let line: [u8] = text[start..start + width]
+                    let sc: Option<i64> = if n <= 2u64 {
+                        if has_sk && vecs_window_has_non_ascii_64(v0, v1, valid) { score_sk_fallback(mut m, needle, line, goal) }
+                        else {
+                            let m0: u64 = mask32_pre(v0, v1, v0l, v1l, 32u64, w0, w0, a0) & valid
+                            if m0 == 0u64 { .None } else if n == 1u64 {
+                                .Some(if need_score { score_single_mask(line, r0, a0, m0) } else { 0i64 })
+                            } else {
+                                let m1: u64 = mask32_pre(v0, v1, v0l, v1l, 32u64, w1, w1, a1) & valid
+                                if (m1 & (std.u64.MAX << (m0.trailing_zeros() + 1u64))) == 0u64 { .None }
+                                else { .Some(if need_score { score_pair_masks_packed(line, pspec, m0, m1) } else { 0i64 }) }
+                            }
+                        }
+                    } else if use_cached {
+                        let pm_all: u64 = mask32_pre(v0, v1, v0l, v1l, 32u64, p_b, p_b, p_a)
+                        let pm: u64 = pm_all & valid
+                        let pk: u64 = scan_cached_32_64(mut m, v0, v1, v0l, v1l, 32u64, valid, n, probe, pm, p_b, p_a, has_sk)
+                        if pk == 0u64 {
+                            if pm == 0u64 && !has_skip && (!has_sk || !(p_a && is_ascii_sk_lower(p_b) && vecs_have_non_ascii_32(v0, v1))) {
+                                let pm_hi: u64 = pm_all & ~valid
+                                let lim_m: u64 = if stop < start + 64u64 { (1u64 << (stop - start)) - 1u64 } else { std.u64.MAX }
+                                let skip_m: u64 = (sep_m & (sep_m - 1u64)) & lim_m & ((pm_hi & (0u64 - pm_hi)) - 1u64)
+                                if skip_m != 0u64 { pos = start + (64u64 - skip_m.leading_zeros()) }
+                            }
+                            .None
+                        } else if pk == std.u64.MAX { score_sk_fallback(mut m, needle, line, goal) }
+                        else if !need_score { .Some(0i64) }
+                        else { m.dp_masks_64(needle, line, folding, pk >> 8u64, pk & 0xFFu64, false) }
+                    } else { m.score_ascii_window(needle, text, start, start + width, fold, goal) }
+                    if sc is .Some(score) {
+                        out.push(ScanHit { start, len_cr: (width << 1u64) | (if has_cr { 1u64 } else { 0u64 }), score })
+                        if max_hits > 0u64 && out.len() >= max_hits { return pos }
+                    }
+                }
+                continue
+            }
+            if start + 64u64 <= stop && start + 64u64 > sep_from { sep_from = start + 64u64 }
+        }
+        let at: u64 = if sep_from >= stop { stop } else { std.bytes.find_byte(text, sep_from, stop, sep) }
+        let has_cr: bool = is_nl && at > start && at < stop && text[at - 1u64] == '\r'
+        let end: u64 = at - (if has_cr { 1u64 } else { 0u64 }); pos = if at < stop { at + 1u64 } else { stop }
+        if end - start < n { continue }
+        let line: [u8] = text[start..end]
+        let sc: Option<i64> = if !need_score {
+            if is_subseq_ascii_needle(needle, line, folding, has_sk && !ascii_fast) { .Some(0i64) } else { .None }
+        } else if first_hint { m.score_ascii_from(needle, line, fold, from - 1u64 - start) }
+        else { score_with_fold(mut m, needle, line, folding) }
+        if sc is .Some(score) {
+            out.push(ScanHit { start, len_cr: ((end - start) << 1u64) | (if has_cr { 1u64 } else { 0u64 }), score })
+            if max_hits > 0u64 && out.len() >= max_hits { return pos }
+        }
+    }
+    stop
+}
+priv const SHORT_FALLBACK: i64 = UNREACHABLE + 1i64
+
+/// Fast 1- or 2-byte folded/exact scorer for `16 <= hay.len <= 64` (5 register args: `flags` bit 0 =
+/// `fold`, bit 1 = `check_hay_ascii`, bit 2 = `check_needle_ascii`).
+@overflow(wrap)
+priv fn score_short12_flags(needle: [u8], hay: [u8], flags: u8) -> i64 {
+    let fold: bool = (flags & 1u8) != 0u8
+    let chk_h: bool = (flags & 2u8) != 0u8
+    let chk_n: bool = (flags & 4u8) != 0u8
+    let h: u64 = hay.len
+    if needle.len == 1u64 {
+        let r0: u8 = needle[0u64]
+        if chk_n && r0 >= 128u8 { return SHORT_FALLBACK }
+        let sk0: bool = chk_h && is_ascii_sk_lower(r0 | 32u8)
+        if h >= 32u64 {
+            let sh: u64 = h - 32u64
+            let v0 = std.simd.u8x32.load(hay, 0u64)
+            let v1 = std.simd.u8x32.load(hay, sh)
+            if sk0 && vecs_have_non_ascii_32(v0, v1) { return SHORT_FALLBACK }
+            let (m0, a0) = mask32_byte(v0, v1, sh, r0, fold)
+            return if m0 == 0u64 { UNREACHABLE } else { score_single_mask(hay, r0, a0, m0) }
+        }
+        let sh: u64 = h - 16u64
+        let v0 = std.simd.u8x16.load(hay, 0u64)
+        let v1 = std.simd.u8x16.load(hay, sh)
+        if sk0 && vecs_have_non_ascii_16(v0, v1) { return SHORT_FALLBACK }
+        let (m0, a0) = mask16_byte(v0, v1, sh, r0, fold)
+        return if m0 == 0u64 { UNREACHABLE } else { score_single_mask(hay, r0, a0, m0) }
+    }
+    let r0: u8 = needle[0u64]
+    let r1: u8 = needle[1u64]
+    if chk_n && (r0 | r1) >= 128u8 { return SHORT_FALLBACK }
+    let sk0: bool = chk_h && is_ascii_sk_lower(r0 | 32u8)
+    let sk1: bool = chk_h && !sk0 && is_ascii_sk_lower(r1 | 32u8)
+    if h >= 32u64 {
+        let sh: u64 = h - 32u64
+        let v0 = std.simd.u8x32.load(hay, 0u64)
+        let v1 = std.simd.u8x32.load(hay, sh)
+        if sk0 && vecs_have_non_ascii_32(v0, v1) { return SHORT_FALLBACK }
+        let (m0, a0) = mask32_byte(v0, v1, sh, r0, fold)
+        if m0 == 0u64 { return UNREACHABLE }
+        let first: u64 = m0.trailing_zeros()
+        if first >= 63u64 { return UNREACHABLE }
+        if sk1 && vecs_have_non_ascii_32(v0, v1) { return SHORT_FALLBACK }
+        let (m1, a1) = mask32_byte(v0, v1, sh, r1, fold)
+        if (m1 & (std.u64.MAX << (first + 1u64))) == 0u64 { return UNREACHABLE }
+        return score_pair_masks_packed(hay, pack_pair_spec(r0, r1, a0, a1), m0, m1)
+    }
+    let sh: u64 = h - 16u64
+    let v0 = std.simd.u8x16.load(hay, 0u64)
+    let v1 = std.simd.u8x16.load(hay, sh)
+    if sk0 && vecs_have_non_ascii_16(v0, v1) { return SHORT_FALLBACK }
+    let (m0, a0) = mask16_byte(v0, v1, sh, r0, fold)
+    if m0 == 0u64 { return UNREACHABLE }
+    let first: u64 = m0.trailing_zeros()
+    if sk1 && vecs_have_non_ascii_16(v0, v1) { return SHORT_FALLBACK }
+    let (m1, a1) = mask16_byte(v0, v1, sh, r1, fold)
+    if (m1 & (std.u64.MAX << (first + 1u64))) == 0u64 { return UNREACHABLE }
+    score_pair_masks_packed(hay, pack_pair_spec(r0, r1, a0, a1), m0, m1)
+}
+
+/// Borrow-free 16-byte match bitmask over two overlapping `u64` words separated by `sh` bytes.
+@inline(always) @overflow(wrap)
+priv fn swar_mask16(w0: u64, w1: u64, w0l: u64, w1l: u64, sh: u64, want: u8, ci: bool) -> u64 {
+    let p: u64 = want.to_u64() * ONES; let a: u64 = (if ci { w0l } else { w0 }) ^ p; let b: u64 = (if ci { w1l } else { w1 }) ^ p
+    (((~(((a | HIGHS) - ONES) | a) & HIGHS) * 0x0002_0408_1020_4081u64) >> 56u64) | ((((~(((b | HIGHS) - ONES) | b) & HIGHS) * 0x0002_0408_1020_4081u64) >> 56u64) << sh)
+}
+
+/// Fast ASCII-needle scorer for `1 <= needle.len <= hay.len < 16` (overlapping `u64` SWAR for `8..=15`,
+/// single-pass scan for `1..=7`, with inline `s`/`k` high-bit check).
+@overflow(wrap)
+priv fn Matcher.score_short_lt16(mut m: Matcher, needle: [u8], hay: [u8], fold: bool, check_sk: bool) -> Option<i64> {
+    let n: u64 = needle.len; let h: u64 = hay.len
+    if h >= 8u64 {
+        let sh: u64 = h - 8u64; let w0: u64 = std.bytes.load_u64_le(hay, 0u64); let w1: u64 = std.bytes.load_u64_le(hay, sh)
+        if check_sk && ((w0 | w1) & HIGHS) != 0u64 { return score_sk_fallback(mut m, needle, hay, .Score) }
+        let w0l: u64 = w0 | CASE_BITS; let w1l: u64 = w1 | CASE_BITS
+        if n <= 2u64 {
+            let r0: u8 = needle[0u64]; let l0: u8 = r0 | 32u8; let a0: bool = fold && is_lower(l0)
+            let m0: u64 = swar_mask16(w0, w1, w0l, w1l, sh, if a0 { l0 } else { r0 }, a0)
+            if m0 == 0u64 { return .None }
+            if n == 1u64 { return .Some(score_single_mask(hay, r0, a0, m0)) }
+            let r1: u8 = needle[1u64]; let l1: u8 = r1 | 32u8; let a1: bool = fold && is_lower(l1)
+            let m1: u64 = swar_mask16(w0, w1, w0l, w1l, sh, if a1 { l1 } else { r1 }, a1)
+            if (m1 & (std.u64.MAX << (m0.trailing_zeros() + 1u64))) == 0u64 { return .None }
+            return .Some(score_pair_masks_packed(hay, pack_pair_spec(r0, r1, a0, a1), m0, m1))
+        }
+        let probe: u64 = m.nc_probe.to_u64(); let pm: u64 = swar_mask16(w0, w1, w0l, w1l, sh, m.nc_probe_b, m.nc_probe_a)
+        if pm == 0u64 { return .None }
+        let ab: u32 = m.nc_alpha; let rem: u64 = std.u64.MAX; let first: u64 = 0u64; let hi: u64 = 0u64
+        for k in 0u64..n {
+            let mk: u64 = if k == probe { pm } else { swar_mask16(w0, w1, w0l, w1l, sh, m.nc_lo[k], (ab & (1u32 << k.to_u32())) != 0u32) }
+            let hits: u64 = rem & mk; if hits == 0u64 { return .None }
+            m.nc_masks[k] = hits; hi = hits.trailing_zeros() + 1u64; if k == 0u64 { first = hi - 1u64 }
+            rem = std.u64.MAX << hi
+        }
+        return m.dp_masks_64(needle, hay, fold, first, hi, false)
+    }
+    let seen_hi: u8 = 0u8; let k: u64 = 0u64; let first: u64 = 0u64; let hi: u64 = 0u64
+    let raw: u8 = needle[0u64]; let lo: u8 = raw | 32u8; let alpha: bool = fold && is_lower(lo); let want: u8 = if alpha { lo } else { raw }
+    for j in 0u64..h {
+        let b: u8 = hay[j]; seen_hi |= b
+        if k < n && (if alpha { (b | 32u8) == want } else { b == want }) {
+            if k == 0u64 { first = j }; k += 1u64; hi = j + 1u64
+            if k < n { raw = needle[k]; lo = raw | 32u8; alpha = fold && is_lower(lo); want = if alpha { lo } else { raw } } else if !check_sk { break }
+        }
+    }
+    if check_sk && seen_hi >= 128u8 { return score_sk_fallback(mut m, needle, hay, .Score) }
+    if k < n { .None } else { m.score_hit(needle, hay, fold, PreSpan { first, hi }) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn score_cached_ascii(mut m: Matcher, needle: [u8], hay: [u8], fold: bool, check_sk: bool) -> Option<i64> {
+    let n: u64 = needle.len; let h: u64 = hay.len
+    if (h - 16u64) <= 48u64 {
+        let pk: u64 = scan_cached_hay_64(mut m, hay, n, check_sk)
+        return if pk == 0u64 { .None } else if pk != std.u64.MAX { m.dp_masks_64(needle, hay, fold, pk >> 8u64, pk & 0xFFu64, false) } else { score_sk_fallback(mut m, needle, hay, .Score) }
+    }
+    if (h - 65u64) <= 63u64 {
+        let pk: u64 = scan_cached_hay_128_from(mut m, hay, n, 0u64, check_sk)
+        return if pk == 0u64 { .None } else if pk != std.u64.MAX { m.dp_masks_128(needle, hay, fold, pk >> 8u64, pk & 0xFFu64, false) } else { score_sk_fallback(mut m, needle, hay, .Score) }
+    }
+    if h < 16u64 { return m.score_short_lt16(needle, hay, fold, check_sk) }
+    let p: u64 = m.nc_probe.to_u64(); let pb: u8 = m.nc_probe_b; let pa: bool = m.nc_probe_a
+    let plim: u64 = h - (n - p) + 1u64; let ok_p: bool = !check_sk || !(pa && is_ascii_sk_lower(pb))
+    let p_pos: u64 = if ok_p { find_byte_fast(hay, p, plim, pb, pa) } else { p }
+    if p_pos >= plim { return .None }
+    if check_sk && !std.bytes.is_ascii(hay) && hay_has_sk_slow(hay, n) { return score_unicode_only(mut m, needle, hay, true) }
+    let pre: PreSpan = if p == 0u64 && ok_p {
+        let hi: u64 = if fold { forward_rest_fold_hi(needle, hay, p_pos) } else { forward_rest_exact_hi(needle, hay, p_pos) }
+        if hi == 0u64 { return .None }; PreSpan { first: p_pos, hi }
+    } else { forward_scan_slow(needle, hay, fold)? }
+    m.score_hit(needle, hay, fold, pre)
+}
+
+/// Fast ASCII-needle scorer when the caller already proved `needle` is pure ASCII and knows
+/// `fold` and `check_hay_ascii` (`fold && has_ascii_sk(needle)`). For `16 <= hay.len <= 64`,
+/// validates ASCII on the already-loaded SIMD vectors during the forward scan instead of
+/// rescanning `hay`.
+@inline(always) @overflow(wrap)
+priv fn score_ascii_needle(mut m: Matcher, needle: [u8], hay: [u8], fold: bool, check_hay_ascii: bool) -> Option<i64> {
+    let n: u64 = needle.len
+    if n == 0u64 { return .Some(0i64) }
+    let h: u64 = hay.len; if n > h { return .None }
+    let chk_h: bool = fold && check_hay_ascii
+    if n >= 3u64 && n <= MASK_CACHE_MAX {
+        if !needle_cache_hit(m, needle, fold) { m.fill_needle_cache(needle, fold) }
+        return score_cached_ascii(mut m, needle, hay, fold, chk_h)
+    }
+    if h < 16u64 { return m.score_short_lt16(needle, hay, fold, chk_h) }
+    if h <= 64u64 {
+        if n <= 2u64 {
+            let s: i64 = score_short12_flags(needle, hay, (if fold { 1u8 } else { 0u8 }) | (if chk_h { 2u8 } else { 0u8 }))
+            return if s == UNREACHABLE { .None } else if s != SHORT_FALLBACK { .Some(s) } else { score_sk_fallback(mut m, needle, hay, .Score) }
+        }
+        let packed: u64 = if h >= 32u64 { scan_32_64(needle, hay, fold, chk_h, false) } else { scan_16_31(needle, hay, fold, chk_h, false) }
+        if packed == 0u64 { return .None }
+        if packed == std.u64.MAX { return score_sk_fallback(mut m, needle, hay, .Score) }
+        return m.score_hit(needle, hay, fold, PreSpan { first: packed >> 8u64, hi: packed & 0xFFu64 })
+    }
+    if chk_h && !std.bytes.is_ascii(hay) && hay_has_sk_slow(hay, n) { return score_unicode_only(mut m, needle, hay, true) }
+    let pre: PreSpan = forward_scan_slow(needle, hay, fold)?
+    m.score_hit(needle, hay, fold, pre)
+}
+
+@cold
+priv fn score_unicode_only(mut m: Matcher, needle: [u8], hay: [u8], fold: bool) -> Option<i64> {
+    m.score_unicode(needle, hay, fold, MatchTrace.ScoreOnly)
+}
+
+@overflow(wrap)
+priv fn score_with_fold_slow(mut m: Matcher, needle: [u8], hay: [u8], fold: bool) -> Option<i64> {
+    let n: u64 = needle.len; let h: u64 = hay.len
+    if n >= 2u64 && n <= MASK_CACHE_MAX {
+        if !needle_cache_hit(m, needle, fold) { m.fill_needle_cache(needle, fold) }
+        if (m.nc_flags & 1u8) == 0u8 {
+            if n > h { return .None }
+            let check_sk: bool = (m.nc_flags & 4u8) != 0u8
+            if n == 2u64 && h < 16u64 { return m.score_short_lt16(needle, hay, fold, check_sk) }
+            if n >= 3u64 { return score_cached_ascii(mut m, needle, hay, fold, check_sk) }
+        } else if (m.nc_flags & 8u8) != 0u8 && std.bytes.is_ascii(hay) {
+            return .None
+        }
+    }
+    if n == 1u64 && h >= 1u64 && h < 16u64 {
+        let r0: u8 = needle[0u64]
+        if r0 < 128u8 { return m.score_short_lt16(needle, hay, fold, fold && is_ascii_sk_lower(r0 | 32u8)) }
+    }
+    if needs_unicode(needle, hay, fold) {
+        return m.score_unicode(needle, hay, fold, MatchTrace.ScoreOnly)
+    }
+    if n > h { return .None }
+    let pre: PreSpan = forward_scan_slow(needle, hay, fold)?
+    m.score_hit(needle, hay, fold, pre)
+}
+
+/// Internal score helper when caller has already computed `fold`.
+@inline @overflow(wrap)
+priv fn score_with_fold(mut m: Matcher, needle: [u8], hay: [u8], fold: bool) -> Option<i64> {
+    let n: u64 = needle.len
+    if n == 0u64 { return .Some(0i64) }
+    let h: u64 = hay.len
+    if (h - 16u64) <= 48u64 {
+        if n <= 2u64 {
+            let fl: u8 = if fold { 7u8 } else { 4u8 }
+            let s: i64 = score_short12_flags(needle, hay, fl)
+            if s == UNREACHABLE { return .None }
+            if s != SHORT_FALLBACK { return .Some(s) }
+        } else if n <= MASK_CACHE_MAX {
+            if !needle_cache_hit(m, needle, fold) { m.fill_needle_cache(needle, fold) }
+            if (m.nc_flags & 1u8) == 0u8 {
+                if n > h { return .None }
+                let pk: u64 = scan_cached_hay_64(mut m, hay, n, (m.nc_flags & 4u8) != 0u8)
+                if pk == 0u64 { return .None }
+                if pk != std.u64.MAX { return m.dp_masks_64(needle, hay, fold, pk >> 8u64, pk & 0xFFu64, false) }
+                return score_sk_fallback(mut m, needle, hay, .Score)
+            } else if (m.nc_flags & 8u8) != 0u8 && is_ascii_16_64(hay) { return .None }
+        } else if n <= h {
+            let packed: u64 = if h >= 32u64 { scan_32_64(needle, hay, fold, true, true) } else { scan_16_31(needle, hay, fold, true, true) }
+            if packed == 0u64 { return .None }
+            if packed != std.u64.MAX { return m.score_hit(needle, hay, fold, PreSpan { first: packed >> 8u64, hi: packed & 0xFFu64 }) }
+        }
+    }
+    score_with_fold_slow(mut m, needle, hay, fold)
+}
+
+/// Scores `needle` in `hay` using a precomputed [[CaseFold]] (skipping repeated `has_upper` scans).
+@inline
+pub fn Matcher.score_only_folded(mut m: Matcher, needle: [u8], hay: [u8], fold: CaseFold) -> Option<i64> {
+    score_with_fold(mut m, needle, hay, fold is .Fold)
+}
+
+/// Unsorted filters need only a witness, ranked filters need the optimum.
+@derive(Copy)
+pub enum MatchGoal { Exists, Score }
+
+@cold
+priv fn score_unicode_goal(mut m: Matcher, needle: [u8], hay: [u8], fold: bool, goal: MatchGoal) -> Option<i64> {
+    if goal is .Exists {
+        return if forward_scan_unicode(needle, hay, fold) is .Some { .. } { .Some(0i64) } else { .None }
+    }
+    score_unicode_only(mut m, needle, hay, fold)
+}
+
+/// A short candidate fits in one `2 × u8x32` register pair. Each mask names all
+/// occurrences of the next byte; clearing through the lowest surviving
+/// bit advances the ordered subsequence without scanning the line again.
+/// Falls back to Unicode whenever the needle is non-ASCII or `fold`
+/// encounters `'s'`/`'k'` with a non-ASCII byte inside `text[start..end]`,
+/// matching `score_only_folded` (or returning `.Some(0)` via streaming scan for `MatchGoal.Exists`).
+@inline @overflow(wrap)
+pub fn Matcher.score_ascii_window(
+    mut m: Matcher, needle: [u8], text: [u8], start: u64, end: u64, fold: CaseFold, goal: MatchGoal,
+) -> Option<i64> requires start <= end && end <= text.len && start + 64 <= text.len && end - start < 64 {
+    let folding: bool = fold is .Fold
+    let n: u64 = needle.len
+    let width: u64 = end - start
+    if n == 0u64 { return .Some(0i64) }
+    if n > width {
+        if width > 0u64 && folding && !std.bytes.is_ascii(needle) {
+            return score_unicode_goal(mut m, needle, text[start..end], true, goal)
+        }
+        return .None
+    }
+    let v0 = std.simd.u8x32.load(text, start)
+    let v1 = std.simd.u8x32.load(text, start + 32u64)
+    let valid: u64 = (1u64 << width) - 1u64
+    if n >= 3u64 && n <= MASK_CACHE_MAX {
+        if !needle_cache_hit(m, needle, folding) { m.fill_needle_cache(needle, folding) }
+        if (m.nc_flags & 1u8) != 0u8 { return score_unicode_goal(mut m, needle, text[start..end], folding, goal) }
+        let v0l = v0 | 32u8; let v1l = v1 | 32u8; let pb: u8 = m.nc_probe_b; let pa: bool = m.nc_probe_a
+        let pm: u64 = mask32_pre(v0, v1, v0l, v1l, 32u64, pb, pb, pa) & valid
+        let pk: u64 = scan_cached_32_64(mut m, v0, v1, v0l, v1l, 32u64, valid, n, m.nc_probe.to_u64(), pm, pb, pa, folding && (m.nc_flags & 4u8) != 0u8)
+        if pk == 0u64 { return .None }
+        if pk == std.u64.MAX { return score_sk_fallback(mut m, needle, text[start..end], goal) }
+        if goal is .Exists { return .Some(0i64) }
+        return m.dp_masks_64(needle, text[start..end], folding, pk >> 8u64, pk & 0xFFu64, false)
+    }
+    let chk_hay: bool = folding
+    let r0: u8 = needle[0u64]
+    if r0 >= 128u8 {
+        return score_unicode_goal(mut m, needle, text[start..end], folding, goal)
+    }
+    if chk_hay && is_ascii_sk_lower(r0 | 32u8) {
+        if vecs_window_has_non_ascii_64(v0, v1, valid) {
+            return score_unicode_goal(mut m, needle, text[start..end], true, goal)
+        }
+        chk_hay = false
+    }
+    let (m0_raw, a0) = mask32_byte(v0, v1, 32u64, r0, folding)
+    let m0: u64 = m0_raw & valid
+    if m0 == 0u64 { return .None }
+    let first: u64 = m0.trailing_zeros()
+    if n == 1u64 {
+        return if goal is .Exists { .Some(0i64) } else { .Some(score_single_mask(text[start..end], r0, a0, m0)) }
+    }
+    if n == 2u64 {
+        let r1: u8 = needle[1u64]
+        if r1 >= 128u8 {
+            return score_unicode_goal(mut m, needle, text[start..end], folding, goal)
+        }
+        if chk_hay && is_ascii_sk_lower(r1 | 32u8) && vecs_window_has_non_ascii_64(v0, v1, valid) {
+            return score_unicode_goal(mut m, needle, text[start..end], true, goal)
+        }
+        let (m1_raw, a1) = mask32_byte(v0, v1, 32u64, r1, folding)
+        let m1: u64 = m1_raw & valid
+        if (m1 & (std.u64.MAX << (first + 1u64))) == 0u64 { return .None }
+        return if goal is .Exists { .Some(0i64) } else { .Some(score_pair_masks_packed(text[start..end], pack_pair_spec(r0, r1, a0, a1), m0, m1)) }
+    }
+    let remaining: u64 = valid & (std.u64.MAX << (first + 1u64))
+    let hi: u64 = first + 1u64
+    if folding {
+        let v0l = v0 | 32u8
+        let v1l = v1 | 32u8
+        for i in 1u64..n {
+            let b: u8 = needle[i]
+            if b >= 128u8 {
+                return score_unicode_goal(mut m, needle, text[start..end], true, goal)
+            }
+            let lower: u8 = b | 32u8
+            if chk_hay && is_ascii_sk_lower(lower) {
+                if vecs_window_has_non_ascii_64(v0, v1, valid) {
+                    return score_unicode_goal(mut m, needle, text[start..end], true, goal)
+                }
+                chk_hay = false
+            }
+            let mask: u64 = mask32_pre(v0, v1, v0l, v1l, 32u64, b, lower, is_lower(lower))
+            let hits: u64 = remaining & mask
+            if hits == 0u64 { return .None }
+            hi = hits.trailing_zeros() + 1u64
+            remaining &= std.u64.MAX << hi
+        }
+    } else {
+        for i in 1u64..n {
+            let b: u8 = needle[i]
+            if b >= 128u8 {
+                return score_unicode_goal(mut m, needle, text[start..end], false, goal)
+            }
+            let mask: u64 = (v0 == b).bitmask().to_u64() | ((v1 == b).bitmask().to_u64() << 32u64)
+            let hits: u64 = remaining & mask
+            if hits == 0u64 { return .None }
+            hi = hits.trailing_zeros() + 1u64
+            remaining &= std.u64.MAX << hi
+        }
+    }
+    if goal is .Exists { return .Some(0i64) }
+    m.score_hit(needle, text[start..end], folding, PreSpan { first, hi })
+}
+
+/// Fast path searching starting at `first` when the caller located `needle[0]` at `hay[first]`
+/// (e.g. from a whole-buffer rare-byte SIMD skip). Returns `.Some(0)` for an empty needle even
+/// when `first > hay.len`. Otherwise verifies `hay[first]` matches `needle[0]` (returning `None`
+/// when `first >= hay.len`) and falls back to `score_unicode` whenever Unicode folding applies.
+@inline @overflow(wrap)
+pub fn Matcher.score_ascii_from(mut m: Matcher, needle: [u8], hay: [u8], fold: CaseFold, first: u64) -> Option<i64> {
+    let folding: bool = fold is .Fold
+    let n: u64 = needle.len
+    if n == 0u64 { return .Some(0i64) }
+    let h: u64 = hay.len
+    if first >= h { return .None }
+    if n >= 3u64 && n <= MASK_CACHE_MAX && h >= 65u64 && h <= 128u64 && h - first >= n {
+        if !needle_cache_hit(m, needle, folding) { m.fill_needle_cache(needle, folding) }
+        if (m.nc_flags & 1u8) == 0u8 {
+            let b0: u8 = hay[first]
+            if (if (m.nc_alpha & 1u32) != 0u32 { (b0 | 32u8) == m.nc_lo[0u64] } else { b0 == m.nc_lo[0u64] }) {
+                let pk: u64 = scan_cached_hay_128_from(mut m, hay, n, first, (m.nc_flags & 4u8) != 0u8)
+                if pk == 0u64 { return .None }
+                if pk != std.u64.MAX {
+                    if (pk >> 8u64) != first { return .None }
+                    return m.dp_masks_128(needle, hay, folding, first, pk & 0xFFu64, false)
+                }
+            } else if (m.nc_flags & 4u8) == 0u8 { return .None }
+        }
+    }
+    if needs_unicode(needle, hay, folding) {
+        if first > 0u64 && (hay[first] & 0xC0u8) == 0x80u8 {
+            let max_back: u64 = if first < 3u64 { first } else { 3u64 }
+            for back in 1u64..(max_back + 1u64) {
+                let start: u64 = first - back
+                if (hay[start] & 0xC0u8) != 0x80u8 {
+                    let pu: Unit = decode_utf8_unit(hay, start)
+                    if (pu.code & RAW_BYTE_TAG) == 0u32 && start + pu.len > first { return .None }
+                    break
+                }
+            }
+        }
+        let nu0: Unit = decode_utf8_unit(needle, 0u64)
+        let hu0: Unit = decode_utf8_unit(hay, first)
+        let nc0: u32 = if folding { fold_unit(nu0.code) } else { nu0.code }
+        let hc0: u32 = if folding { fold_unit(hu0.code) } else { hu0.code }
+        if nc0 != hc0 { return .None }
+        let fb: u64 = forward_scan_unicode_from(needle, hay, folding, first)?
+        if fb != first { return .None }
+        return m.score_unicode_from(needle, hay, folding, MatchTrace.ScoreOnly, first)
+    }
+    if n > hay.len { return .None }
+    let r0: u8 = needle[0u64]
+    let l0: u8 = r0 | 32u8
+    let b0: u8 = hay[first]
+    let ok0: bool = if folding && is_lower(l0) { (b0 | 32u8) == l0 } else { b0 == r0 }
+    if !ok0 { return .None }
+    if n == 1u64 {
+        return .Some(score_single(hay, r0, folding, first).score)
+    }
+    if hay.len - first < n { return .None }
+    let hi: u64 = if folding {
+        forward_rest_fold_hi(needle, hay, first)
+    } else {
+        forward_rest_exact_hi(needle, hay, first)
+    }
+    if hi == 0u64 { return .None }
+    m.score_hit(needle, hay, folding, PreSpan { first: first, hi: hi })
+}
+
+@inline(always) @overflow(wrap)
+priv fn is_ascii_16_64(hay: [u8]) -> bool {
+    let h: u64 = hay.len
+    if h >= 32u64 { !vecs_have_non_ascii_32(std.simd.u8x32.load(hay, 0u64), std.simd.u8x32.load(hay, h - 32u64)) }
+    else { !vecs_have_non_ascii_16(std.simd.u8x16.load(hay, 0u64), std.simd.u8x16.load(hay, h - 16u64)) }
+}
+
+@overflow(wrap)
+priv fn score_smart(mut m: Matcher, needle: [u8], hay: [u8]) -> Option<i64> {
+    let n: u64 = needle.len; let h: u64 = hay.len
+    if n >= 3u64 && n <= MASK_CACHE_MAX {
+        let hit: bool = (m.nc_tag & 0x7Fu8) == n.to_u8() && needle_bytes_match(m, needle, n)
+        let fold: bool = if hit { (m.nc_flags & 2u8) == 0u8 } else { !has_upper(needle) }
+        if !hit || m.nc_tag != (n.to_u8() | (if fold { 128u8 } else { 0u8 })) { m.fill_needle_cache(needle, fold) }
+        if (m.nc_flags & 1u8) == 0u8 { return if n > h { .None } else { score_cached_ascii(mut m, needle, hay, fold, (m.nc_flags & 4u8) != 0u8) } }
+        if (m.nc_flags & 8u8) != 0u8 && (if (h - 16u64) <= 48u64 { is_ascii_16_64(hay) } else { std.bytes.is_ascii(hay) }) { return .None }
+        return m.score_unicode(needle, hay, fold, MatchTrace.ScoreOnly)
+    }
+    let fold: bool = if n == 1u64 {
+        let b0: u8 = needle[0u64]; if b0 < 128u8 { !is_upper(b0) } else { !has_upper_unicode(needle) }
+    } else if n == 2u64 && (needle[0u64] | needle[1u64]) < 128u8 {
+        !(is_upper(needle[0u64]) || is_upper(needle[1u64]))
+    } else { !has_upper(needle) }
+    score_with_fold(mut m, needle, hay, fold)
+}
+
+/// Score of matching `needle` inside `hay`, or `None` when it is not a subsequence. Exact
+/// optimal Gotoh DP within `MAX_DP_NEEDLE` (256) and tight-window `MAX_DP_HAYSTACK` (4096)
+/// bytes or decoded Unicode units; two-start linear greedy approximation past either cap.
+@inline @overflow(wrap)
+pub fn Matcher.score_only(mut m: Matcher, needle: [u8], hay: [u8]) -> Option<i64> {
+    let n: u64 = needle.len
+    if n == 0u64 { return .Some(0i64) }
+    // Each UTF-8 scalar in `needle` is at most 4 bytes and consumes at least 1 byte in `hay`
+    // (1-to-1 simple case folding in `fold_unit`), so `ceil(needle.len / 4) > hay.len` cannot match.
+    if hay.len == 0u64 || ((n - 1u64) >> 2u64) >= hay.len { return .None }
+    match m.mode {
+        CaseMode.Smart => score_smart(mut m, needle, hay),
+        CaseMode.Insensitive => score_with_fold(mut m, needle, hay, true),
+        CaseMode.Sensitive => if n > hay.len { .None } else { score_with_fold(mut m, needle, hay, false) },
+    }
+}
+/// Score and matched haystack byte offsets using a precomputed [[CaseFold]], appending the
+/// strictly increasing byte offsets to `out` without clearing `out` or cloning `Matcher.found`
+/// (leaving `out` untouched on `None`). Exact within DP caps, two-start greedy past them.
+/// Cross-width folds (e.g. `k` vs `K`) emit all bytes of each matched haystack scalar.
+@overflow(wrap)
+pub fn Matcher.match_indices_folded_into(
+    mut m: Matcher, needle: [u8], hay: [u8], fold: CaseFold, mut out: Vec<u64>,
+) -> Option<i64> {
+    let folding: bool = fold is .Fold
+    let n: u64 = needle.len
+    if n == 0u64 {
+        m.found.clear()
+        return .Some(0i64)
+    }
+    let h: u64 = hay.len
+    let cached_ascii: bool = false
+    if n >= 2u64 && n <= MASK_CACHE_MAX {
+        if !needle_cache_hit(m, needle, folding) { m.fill_needle_cache(needle, folding) }
+        if (m.nc_flags & 1u8) == 0u8 {
+            if n > h { return .None }
+            let chk_sk: bool = (m.nc_flags & 4u8) != 0u8
+            if h >= 16u64 && h <= 128u64 {
+                let pk: u64 = if h <= 64u64 { scan_cached_hay_64(mut m, hay, n, chk_sk) } else { scan_cached_hay_128_from(mut m, hay, n, 0u64, chk_sk) }
+                if pk == 0u64 { return .None }
+                if pk != std.u64.MAX {
+                    let sc: i64 = (if h <= 64u64 { m.dp_masks_64(needle, hay, folding, pk >> 8u64, pk & 0xFFu64, true) }
+                        else { m.dp_masks_128(needle, hay, folding, pk >> 8u64, pk & 0xFFu64, true) })?
+                    out.reserve(n); for p in 0u64..n { out.push(m.nc_masks[p]) }
+                    return .Some(sc)
+                }
+            } else if n >= 3u64 && h > 128u64 {
+                let p: u64 = m.nc_probe.to_u64(); let pb: u8 = m.nc_probe_b; let pa: bool = m.nc_probe_a; let plim: u64 = h - (n - p) + 1u64
+                if (!chk_sk || !(pa && is_ascii_sk_lower(pb))) && find_byte_fast(hay, p, plim, pb, pa) >= plim { return .None }
+                if !chk_sk { cached_ascii = true }
+            }
+        } else if (m.nc_flags & 8u8) != 0u8 && std.bytes.is_ascii(hay) {
+            return .None
+        }
+    }
+    if n <= h && h >= 16u64 && h <= 64u64 {
+        let packed: u64 = if folding {
+            if h >= 32u64 { scan_32_64(needle, hay, true, true, true) } else { scan_16_31(needle, hay, true, true, true) }
+        } else if h >= 32u64 {
+            scan_32_64(needle, hay, false, false, true)
+        } else {
+            scan_16_31(needle, hay, false, false, true)
+        }
+        if packed == 0u64 { return .None }
+        if packed != std.u64.MAX {
+            let first: u64 = packed >> 8u64
+            let hi: u64 = packed & 0xFFu64
+            if n == 1u64 {
+                let r0: u8 = needle[0u64]
+                let hit: SingleHit = score_single(hay, r0, folding, first)
+                m.found.clear()
+                m.found.push(hit.pos)
+                out.push(hit.pos)
+                return .Some(hit.score)
+            }
+            let span: Span = backward_span(needle, hay, folding, first, hi)
+            let w: u64 = span.last - span.first + 1u64
+            let sc: i64 = if w == n || (n <= MAX_DP_NEEDLE && w <= MAX_DP_HAYSTACK) {
+                m.dp_positions(needle, hay, folding, span)?
+            } else {
+                m.greedy(needle, hay, folding, span, MatchTrace.Positions)?
+            }
+            let flen: u64 = m.found.len()
+            out.reserve(flen)
+            for p in 0u64..flen { out.push(m.found[p]) }
+            return .Some(sc)
+        }
+    }
+    let score: i64 = if !cached_ascii && needs_unicode(needle, hay, folding) {
+        m.score_unicode(needle, hay, folding, MatchTrace.Positions)?
+    } else {
+        if n > h { return .None }
+        let pre: PreSpan = forward_scan_slow(needle, hay, folding)?
+        if n == 1u64 {
+            let hit: SingleHit = score_single(hay, needle[0u64], folding, pre.first)
+            m.found.clear()
+            m.found.push(hit.pos)
+            hit.score
+        } else {
+            let span: Span = backward_span(needle, hay, folding, pre.first, pre.hi)
+            let w: u64 = span.last - span.first + 1u64
+            if w == n || (n <= MAX_DP_NEEDLE && w <= MAX_DP_HAYSTACK) {
+                m.dp_positions(needle, hay, folding, span)?
+            } else {
+                m.greedy(needle, hay, folding, span, MatchTrace.Positions)?
+            }
+        }
+    }
+    let flen: u64 = m.found.len()
+    out.reserve(flen)
+    for p in 0u64..flen { out.push(m.found[p]) }
+    .Some(score)
+}
+
+/// Score and strictly increasing matched haystack byte offsets (equal to `score_only`'s score;
+/// exact within DP caps, two-start greedy past them). Cross-width Unicode folds (`k`/`K`, `s`/`ſ`)
+/// emit every byte of the matched haystack scalar, so `positions.len()` may differ from `needle.len`.
+pub fn Matcher.match_indices(mut m: Matcher, needle: [u8], hay: [u8]) -> Option<Match> {
+    if needle.len == 0 {
+        m.found.clear()
+        return .Some(Match { score: 0, positions: [] })
+    }
+    let positions: Vec<u64> = []
+    let score: i64 = m.match_indices_folded_into(needle, hay, fold_of(m.mode, needle), mut positions)?
+    .Some(Match { score, positions })
+}

@@ -1,0 +1,686 @@
+/// Diagnostic emitters, loan holder/lender/escape evidence (`check_note_at`..`check_element_origin`),
+/// and move, leaf-out, field-name, and vacancy/refill predicates (`check_move_of`..`check_refill`) for `check.blood`.
+namespace blood.own;
+
+priv fn check_note_at(mut out: CheckResult, site: blood.Site, code: blood.Code, path: Option<OwnPathId>, d: BodyDomains) {
+    let why = match path {
+        Option.Some(value) => match check_path_local(d, value) { Option.Some(local) => Why.Local { local }, Option.None => Why.Plain }
+        Option.None => Why.Plain
+    }
+    out.diags.push(CheckDiag { code, site, why })
+}
+
+priv fn check_note(g: blood.cfg.Cfg, mut out: CheckResult, id: blood.cfg.OpId, code: blood.Code, path: Option<OwnPathId>, d: BodyDomains) {
+    check_note_at(mut out, g.op_site(id), code, path, d)
+}
+
+/// Resolve where an unconsumed linear value dies: an op, a terminator, a non-entry exit/branch
+/// block's entry, or — for an unused parameter dying at `g.entry` — a `Return` terminator (never
+/// falling back to `OpId(0)`).
+priv fn check_linear_drop_site(g: blood.cfg.Cfg, at: blood.cfg.Point) -> blood.Site {
+    match at {
+        blood.cfg.Point.AfterOp { .. } | blood.cfg.Point.BeforeOp { .. } | blood.cfg.Point.BeforeTerm { .. } => own_point_site(g, at)
+        blood.cfg.Point.BlockEntry { block } => {
+            if block == g.entry {
+                for bi in 0..g.blocks.rows.len() {
+                    if g.blocks.rows[bi].term is blood.cfg.Term.Return {
+                        if own_block_span(g, bi, SpanDir.Reverse) is Option.Some(value) {
+                            return blood.Site.Expr { id: value }
+                        }
+                    }
+                }
+                return own_point_site(g, blood.cfg.Point.BeforeTerm { block: g.entry })
+            }
+            let bi = blood.Ordinal.index(block)
+            if bi < g.blocks.rows.len() && g.blocks.rows[bi].ops.len() == 0 {
+                own_point_site(g, blood.cfg.Point.BeforeTerm { block })
+            } else {
+                own_point_site(g, at)
+            }
+        }
+    }
+}
+/// The local a path is rooted at, if any.
+priv fn check_path_local(d: BodyDomains, path: OwnPathId) -> Option<u32> {
+    match d.tree.paths[blood.Ordinal.index(path)].root {
+        blood.cfg.Root.Local { local } => Option.Some(blood.Ordinal.index(local).to_u32())
+        _ => Option.None
+    }
+}
+/// The local whose value holds loan `li` at this point: the view a conflict names beside its owner.
+priv fn check_loan_holder(g: blood.cfg.Cfg, d: BodyDomains, cur: StateCursor, li: u64) -> Option<u32> {
+    for l in 0..g.locals.rows.len() {
+        let Option.Some(p) = flow_root(d, blood.cfg.Root.Local { local: blood.Ordinal.of(l) }) else { continue }
+        if flow_path_has_bit(d, cur.origins, p, true, li) { return Option.Some(l.to_u32()) }
+    }
+    Option.None
+}
+@derive(Copy)
+priv enum HolderFallback { DirectOnly, SyntheticDescendant }
+
+/// Shared transitive loan-holder scan over `cur.origins.touched` (no heap allocation), given the
+/// caller's single `check_loan_holder` result `direct`. Prefers the lowest-index named non-lender
+/// local holding `li` directly, then one holding an active non-reserved descendant loan at
+/// `active_base`, then (under `.SyntheticDescendant`) the lowest-index synthetic non-lender local
+/// holding `li` directly (`direct`, or `best_syn_direct` when `direct == lender`) or holding such a
+/// descendant loan (such as a `LoopSource`), and finally `direct`.
+priv fn check_loan_holder_transitive_in(
+    g: blood.cfg.Cfg,
+    d: BodyDomains,
+    loans: LoanTable,
+    live: LiveResult,
+    active_base: u64,
+    cur: StateCursor,
+    li: u64,
+    lender: Option<u32>,
+    direct: Option<u32>,
+    fallback: HolderFallback,
+) -> Option<u32> {
+    let n = loans.metas.len()
+    let w = cur.origins.word_stride.to_u64()
+    if n == 0 || w == 0 || li >= n { return .None }
+    if direct is .Some(value) && value.to_u64() < g.locals.rows.len()
+        && g.locals.rows[value.to_u64()].pres_local is .Some && direct != lender {
+        return direct
+    }
+    let pw = (n + 63) / 64
+    if w != pw || live.loan_stride.to_u64() != pw || loans.parent_words.len() < n * pw
+        || live.before_op_active.len() < pw || active_base > live.before_op_active.len() - pw
+        || live.before_op_reserved.len() < pw || active_base > live.before_op_reserved.len() - pw {
+        return direct
+    }
+    let scan_syn = fallback is .SyntheticDescendant && (direct is .None || direct == lender)
+    let best_direct: Option<u32> = .None
+    let best_trans: Option<u32> = .None
+    let best_syn_direct: Option<u32> = .None
+    let best_syn_trans: Option<u32> = .None
+    for ti in 0..cur.origins.touched.len() {
+        let si = blood.Ordinal.index(cur.origins.touched[ti])
+        let pi = blood.Ordinal.index(d.view_slots[si])
+        let .Local { local } = d.tree.paths[pi].root else { continue }
+        let idx = blood.Ordinal.index(local)
+        if idx >= g.locals.rows.len() { continue }
+        let named = g.locals.rows[idx].pres_local is .Some
+        if !named && !scan_syn { continue }
+        let u = idx.to_u32()
+        if lender is .Some(value) && value == u { continue }
+        let off = cur.origins.slot_off[si]
+        if off == std.u32.MAX { continue }
+        let base = off.to_u64()
+        if named {
+            if own_bit(cur.origins.words, base, li) {
+                if !(best_direct is .Some(value) && u >= value) { best_direct = .Some(u) }
+                continue
+            }
+            if best_direct is .Some { continue }
+            if best_trans is .Some(value) && u >= value { continue }
+        } else {
+            if best_direct is .Some || best_trans is .Some { continue }
+            if own_bit(cur.origins.words, base, li) {
+                if !(best_syn_direct is .Some(value) && u >= value) { best_syn_direct = .Some(u) }
+                continue
+            }
+            if best_syn_direct is .Some { continue }
+            if best_syn_trans is .Some(value) && u >= value { continue }
+        }
+        let reaches = false
+        for wi in 0..w {
+            let word = cur.origins.words[base + wi]
+                & live.before_op_active[active_base + wi]
+                & ~live.before_op_reserved[active_base + wi]
+            while word != 0 {
+                let lj = wi * 64 + word.trailing_zeros()
+                word = word & (word - 1)
+                if lj >= n { break }
+                if lj != li && own_bit(loans.parent_words, lj * pw, li) { reaches = true; break }
+            }
+            if reaches { break }
+        }
+        if reaches {
+            if named { best_trans = .Some(u) } else { best_syn_trans = .Some(u) }
+        }
+    }
+    if best_direct is .Some { return best_direct }
+    if best_trans is .Some { return best_trans }
+    if best_syn_direct is .Some { return best_syn_direct }
+    if best_syn_trans is .Some { return best_syn_trans }
+    direct
+}
+/// The named local (distinct from `lender`) holding loan `li` directly, or—when none does—holding
+/// a descendant loan that is active and non-reserved at `active_base` (`live.before_op_active` /
+/// `live.before_op_reserved`) whose transitively closed `loans.parent_words` row includes `li`.
+/// The initial `check_loan_holder` call checks direct holders and serves as the fallback when no
+/// named non-lender local matches; the `cur.origins.touched` scan performs no heap allocation.
+priv fn check_loan_holder_transitive(
+    g: blood.cfg.Cfg,
+    d: BodyDomains,
+    loans: LoanTable,
+    live: LiveResult,
+    active_base: u64,
+    cur: StateCursor,
+    li: u64,
+    lender: Option<u32>,
+) -> Option<u32> {
+    let n = loans.metas.len()
+    let w = cur.origins.word_stride.to_u64()
+    if n == 0 || w == 0 || li >= n { return .None }
+    let direct = check_loan_holder(g, d, cur, li)
+    check_loan_holder_transitive_in(
+        g, d, loans, live, active_base, cur, li, lender, direct, .DirectOnly,
+    )
+}
+/// Holder local for a `LiveView` conflict on `owner` and loan `li`, calling `check_loan_holder`
+/// once. Keeps `direct` when it is `owner` (rebound holder) or when `active_base` is absent;
+/// otherwise walks active non-reserved descendants with synthetic-holder fallback so hidden
+/// `LoopSource` locals stay visible to `diag_slice_loan`.
+priv fn check_live_view_holder(
+    ctx: CheckBodyCtx,
+    cur: StateCursor,
+    active_base: Option<u64>,
+    li: u64,
+    owner: Option<u32>,
+    lender: Option<u32>,
+) -> Option<u32> {
+    let direct = check_loan_holder(ctx.g, ctx.domains, cur, li)
+    if direct is .Some && direct == owner { return direct }
+    let .Some(base) = active_base else { return direct }
+    check_loan_holder_transitive_in(
+        ctx.g, ctx.domains, ctx.flow.loans, ctx.live, base, cur, li, lender, direct,
+        .SyntheticDescendant,
+    )
+}
+/// The local that owns or lent the storage behind loan `li`, walking reborrow parents when needed.
+priv fn check_loan_lender(d: BodyDomains, loans: LoanTable, li: u64) -> Option<u32> {
+    let cur = li
+    for _step in 0..16 {
+        if cur >= loans.metas.len() { return Option<u32>.None }
+        let meta = loans.metas[cur]
+        if meta.lender_len > 0 {
+            let ix = blood.Ordinal.index(loans.lender_pool[meta.lender_off.to_u64()])
+            if d.tree.paths[ix].root is blood.cfg.Root.Local { local } { return Option.Some(blood.Ordinal.index(local).to_u32()) }
+        }
+        match meta.source {
+            LoanSource.FrameLocal { root: blood.cfg.Root.Local { local } } => return Option.Some(blood.Ordinal.index(local).to_u32())
+            LoanSource.MoveParamStorage { param } | LoanSource.CopiedStrParam { param } => return Option.Some(param)
+            LoanSource.External { origin: blood.OriginSource.Storage { input } } => return Option.Some(input)
+            LoanSource.Reborrow | LoanSource.LentHeap | LoanSource.SplitHalf => {
+                if meta.direct_parent is Option.Some(parent) && parent.to_u64() != cur {
+                    cur = parent.to_u64()
+                    continue
+                }
+                if meta.parents.len() > 0 {
+                    let parent = blood.Ordinal.index(meta.parents[0])
+                    if parent != cur { cur = parent; continue }
+                }
+                match meta.source {
+                    LoanSource.Reborrow { root: blood.cfg.Root.Local { local } }
+                    | LoanSource.LentHeap { root: blood.cfg.Root.Local { local } } => return Option.Some(blood.Ordinal.index(local).to_u32())
+                    _ => return Option<u32>.None
+                }
+            }
+            _ => return Option<u32>.None
+        }
+    }
+    Option<u32>.None
+}
+/// Causal evidence for an escaping view: the variable holding the view (when distinct from the
+/// lender), the lender local/parameter, and the op where the borrow was taken.
+priv fn check_escape_why(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, cur: StateCursor, holder: Option<u32>, li: u64) -> Why {
+    let raw_local = match holder {
+        Option.Some(value) => Option.Some(value)
+        Option.None => check_loan_holder(g, d, cur, li)
+    }
+    // A `for` element's storage: the loop's hidden locals name no lender a reader wrote, so the
+    // refusal names the binder, and a lender only when `check_element_origin` proves it.
+    let (lender, binder) = match check_escape_element(g, d, flow.loans, flow.slabs.loan_words_stride.to_u64(), cur, raw_local, li) {
+        Option.Some((b, origin)) => (origin, Option<u32>.Some(b))
+        Option.None => (check_loan_lender(d, flow.loans, li), Option<u32>.None)
+    }
+    let local = if raw_local is Option.Some && raw_local == lender { Option<u32>.None } else { raw_local }
+    Why.Escape { local, lender, borrow_op: flow.loans.metas[li].site, binder }
+}
+/// The named binder of the innermost `for` element loan that escaping loan `li` is, descends
+/// from, or lends to what `holder` keeps (in a nested loop, the inner binder, whose storage the
+/// outer one's holds), with the element's proven origin; none when no element is involved or the
+/// elements involved are not one chain.
+priv fn check_escape_element(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, w: u64, cur: StateCursor, holder: Option<u32>, li: u64) -> Option<(u32, Option<u32>)> {
+    let held: Vec<u64> = match holder {
+        Option.Some(h) => match flow_root(d, blood.cfg.Root.Local { local: blood.Ordinal.of(h.to_u64()) }) {
+            Option.Some(p) => flow_path_words(d, cur.origins, p, true)
+            Option.None => []
+        }
+        Option.None => []
+    }
+    let found: Vec<(u32, u64)> = []
+    for e in 0..loans.metas.len() {
+        let kept = held.len() > 0 && own_bit(held, 0, e) && own_bit(loans.parent_words, e * w, li)
+        if e != li && !own_bit(loans.parent_words, li * w, e) && !kept { continue }
+        if check_element_binder(g, d, loans, e) is Option.Some(b) { found.push((b, e)) }
+    }
+    for (b, e) in found {
+        let inner = for (_, o) in found { if o != e && !own_bit(loans.parent_words, e * w, o) { break false } } else { true }
+        if inner { return Option.Some((b, check_element_origin(g, d, loans, w, e))) }
+    }
+    Option.None
+}
+/// The loop's hidden source local behind element loan `e`, when `e` is one.
+priv fn check_element_source(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, e: u64) -> Option<blood.LocalId> {
+    let meta = loans.metas[e]
+    if meta.lender_len == 0 { return Option.None }
+    let ix = blood.Ordinal.index(loans.lender_pool[meta.lender_off.to_u64()])
+    let blood.cfg.Root.Local { local } = d.tree.paths[ix].root else { return Option.None }
+    if d.tree.paths[ix].has_element && g.locals.rows[blood.Ordinal.index(local)].role is blood.LocalRole.LoopSource { Option.Some(local) } else { Option.None }
+}
+/// The named local element loan `e` binds: its holder, or the one named local filled whole from
+/// the hidden slot that holds it.
+priv fn check_element_binder(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, e: u64) -> Option<u32> {
+    if check_element_source(g, d, loans, e) is Option.None { return Option.None }
+    let Option.Some(h) = loans.metas[e].holder else { return Option.None }
+    let blood.cfg.Root.Local { local: slot } = g.places.rows[blood.Ordinal.index(h)].root else { return Option.None }
+    if g.locals.rows[blood.Ordinal.index(slot)].pres_local is Option.Some { return Option.Some { value: blood.Ordinal.index(slot).to_u32() } }
+    let from_slot: Vec<bool> = Vec.filled(g.temps.rows.len(), false)
+    for op in g.ops.rows {
+        if op is blood.cfg.Op.Read { dst, site } && g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)].root is blood.cfg.Root.Local { local: at } && at == slot { from_slot[blood.Ordinal.index(dst)] = true }
+    }
+    let found: Option<u32> = Option.None
+    for op in g.ops.rows {
+        let blood.cfg.Op.Fill { dst, src } = op else { continue }
+        let p = g.places.rows[blood.Ordinal.index(dst)]
+        let blood.cfg.Root.Local { local: l } = p.root else { continue }
+        if p.steps.len() != 0 || !from_slot[blood.Ordinal.index(src)] || g.locals.rows[blood.Ordinal.index(l)].pres_local is Option.None { continue }
+        let li = blood.Ordinal.index(l).to_u32()
+        if found is Option.Some(f) && f != li { return Option.None }
+        found = Option.Some(li)
+    }
+    found
+}
+/// The parameter a `for` element is proved to borrow: the loop walks the parameter itself (no
+/// field, index or other local in between) and every loan the element descends from with no
+/// parent of its own is that parameter's. Anything else (an alias, a join, a projection, a
+/// local's storage, no entry loan to show it) proves nothing.
+priv fn check_element_origin(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, w: u64, e: u64) -> Option<u32> {
+    let Option.Some(ls) = check_element_source(g, d, loans, e) else { return Option.None }
+    let Option.Some((_, sp)) = check_loop_source_place(g, ls) else { return Option.None }
+    let place = g.places.rows[blood.Ordinal.index(sp)]
+    let blood.cfg.Root.Local { local: s } = place.root else { return Option.None }
+    let param = blood.Ordinal.index(s)
+    if place.steps.len() != 0 || param >= g.header.param_count.to_u64() { return Option.None }
+    let seen = false
+    for p in 0..loans.metas.len() {
+        if p == e || !own_bit(loans.parent_words, e * w, p) { continue }
+        let has_parent = for k in 0..w { if loans.parent_words[p * w + k] != 0 { break true } } else { false }
+        if has_parent { continue }
+        let input: u64 = match loans.metas[p].source {
+            LoanSource.External { origin: blood.OriginSource.Storage { input } } => input.to_u64()
+            _ => return Option.None
+        }
+        if input != param { return Option.None }
+        seen = true
+    }
+    if seen { Option.Some(param.to_u32()) } else { Option.None }
+}
+/// Result of scanning one block backward in `check_move_of`.
+@derive(Copy)
+priv enum MoveScan {
+    Hit { op: blood.cfg.OpId, place: blood.cfg.PlaceId }
+    Killed
+    Continue
+}
+/// Which refills cut off the backward search in `check_move_of`.
+@derive(Copy)
+priv enum MoveRefillStop {
+    None
+    WholeLocal { root: blood.LocalId }
+    Covering { root: blood.LocalId, path: OwnPathId }
+}
+/// The nearest overlapping take of `path` that can reach `at` in the CFG without passing through a
+/// covering refill (including whole union-member fills) or rebind of `path`'s root, for a
+/// use-after-move's "moved here": the op that took it and the place it took. Takes in mutually
+/// exclusive or unreachable branches, and copies sharing `at`'s own source expression (such as
+/// duplicated `errdefer`/`defer` unwind edges), are skipped. A take whose leaves are still out at
+/// `cur` wins over one whose leaves are all back (refilled since).
+priv fn check_move_of(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, cur: StateCursor, path: OwnPathId, at: blood.cfg.OpId) -> Option<(blood.cfg.OpId, blood.cfg.PlaceId)> {
+    let nops = g.ops.rows.len()
+    let nblocks = g.blocks.rows.len()
+    let at_oi = blood.Ordinal.index(at)
+    if at_oi >= nops || at_oi >= mode.rpo.op_block.len() { return .None }
+    let home = blood.Ordinal.index(mode.rpo.op_block[at_oi])
+    if home >= nblocks { return .None }
+    let at_span = g.op_span(at)
+    let cand_out: Vec<Option<blood.cfg.PlaceId>> = []
+    let cand_any: Vec<Option<blood.cfg.PlaceId>> = []
+    for ui in 0..g.uses.rows.len() {
+        if mode.releases[ui] != blood.Release.Take { continue }
+        let op = mode.rpo.use_consumer[ui]
+        if op == at { continue }
+        if at_span is .Some(a) && g.op_span(op) is .Some(b) && a == b { continue }
+        let place = g.uses.rows[ui].place
+        let taken = flow_path(g, d, place)
+        if !own_path_overlaps(d.tree, taken, path) { continue }
+        let oi = blood.Ordinal.index(op)
+        if oi >= nops { continue }
+        if check_leaf_out(g, d, cur, taken) {
+            if cand_out.len() == 0 { cand_out = Vec.filled(nops, Option<blood.cfg.PlaceId>.None) }
+            if cand_out[oi] is .None { cand_out[oi] = .Some(place) }
+        } else {
+            if cand_any.len() == 0 { cand_any = Vec.filled(nops, Option<blood.cfg.PlaceId>.None) }
+            if cand_any[oi] is .None { cand_any[oi] = .Some(place) }
+        }
+    }
+    if cand_out.len() == 0 && cand_any.len() == 0 { return .None }
+    let at_pos = for i in 0..g.blocks.rows[home].ops.len() {
+        if g.blocks.rows[home].ops[i] == at { break i }
+    } else { return .None }
+    let stop: MoveRefillStop = match d.tree.paths[blood.Ordinal.index(path)].root {
+        .Local { local } => {
+            let root_out = flow_get2(cur.leaves, 0, blood.Ordinal.index(local)) != 2
+            if root_out && !check_leaf_out(g, d, cur, path) {
+                .WholeLocal { root: local }
+            } else {
+                .Covering { root: local, path }
+            }
+        }
+        _ => .None
+    }
+    let fallback: Option<(blood.cfg.OpId, blood.cfg.PlaceId)> = .None
+    match check_scan_move_block(g, d, home, at_pos, cand_out, cand_any, stop, mut fallback) {
+        .Hit { op, place } => return .Some((op, place))
+        .Killed => return fallback
+        .Continue => if cand_out.len() == 0 && fallback is .Some(_) { return fallback }
+    }
+    // Leave `home` unmarked initially so a loop back-edge can revisit its tail (`pos > at_pos`).
+    let seen = Vec.filled(nblocks, false)
+    let queue: Vec<u64> = []
+    check_push_move_preds(nblocks, mode.rpo, home, mut seen, mut queue)
+    let head: u64 = 0
+    while head < queue.len() {
+        let bi = queue[head]
+        head += 1
+        let scan = check_scan_move_block(
+            g, d, bi, g.blocks.rows[bi].ops.len(), cand_out, cand_any, stop, mut fallback,
+        )
+        let push = match scan {
+            .Hit { op, place } => return .Some((op, place))
+            .Killed => false
+            .Continue => true
+        }
+        if cand_out.len() == 0 && fallback is .Some(_) { return fallback }
+        if push { check_push_move_preds(nblocks, mode.rpo, bi, mut seen, mut queue) }
+    }
+    fallback
+}
+/// Whether `id` unconditionally refills or rebinds the target of `stop`, matching
+/// `flow_step_standing_op` (`Op.Bind` or a whole-local `Op.Fill` on `root`, plus for `.Covering`
+/// any covering `Op.Fill` without index/deref steps, expanded through `flow_union_fill_whole` for
+/// whole union-member writes; `Op.ScopeEnd` does not reset standing state). `.WholeLocal` applies
+/// when `root`'s own standing is out while `path`'s leaves are full, because partial/union fills
+/// only update leaves.
+priv fn check_move_refills(
+    g: blood.cfg.Cfg,
+    d: BodyDomains,
+    id: blood.cfg.OpId,
+    stop: MoveRefillStop,
+) -> bool {
+    let root = match stop {
+        .None => return false
+        .WholeLocal { root } => root
+        .Covering { root, .. } => root
+    }
+    match g.ops.rows[blood.Ordinal.index(id)] {
+        .Bind { local, .. } => local == root
+        .Fill { dst, .. } => {
+            if check_whole_local_fill(g, dst, root) { return true }
+            let .Covering { path, .. } = stop else { return false }
+            let raw = flow_path(g, d, dst)
+            let filled = flow_union_fill_whole(d, raw) ?? raw
+            let fi = blood.Ordinal.index(filled)
+            !d.tree.paths[fi].has_element
+                && !d.tree.paths[fi].has_deref
+                && own_path_covers(d.tree, filled, path)
+        }
+        _ => false
+    }
+}
+/// Scan `g.blocks.rows[bi].ops[0..end]` backward for the nearest candidate take, stopping at a
+/// refill matching `stop`. Returns `.Hit` on the first take still out at `cur`, records the
+/// nearest refilled candidate in `fallback`, and returns `.Killed` when a refill cuts off `bi`'s
+/// predecessors.
+priv fn check_scan_move_block(
+    g: blood.cfg.Cfg,
+    d: BodyDomains,
+    bi: u64,
+    end: u64,
+    cand_out: Vec<Option<blood.cfg.PlaceId>>,
+    cand_any: Vec<Option<blood.cfg.PlaceId>>,
+    stop: MoveRefillStop,
+    mut fallback: Option<(blood.cfg.OpId, blood.cfg.PlaceId)>,
+) -> MoveScan {
+    let hit: Option<(blood.cfg.OpId, blood.cfg.PlaceId)> = .None
+    let stopped = check_scan_ops_rev(g, bi, end) { id =>
+        // `flow_step_standing_op` applies takes before fills/binds, so a backward walk sees a
+        // refill first.
+        if check_move_refills(g, d, id, stop) { return true }
+        let oi = blood.Ordinal.index(id)
+        if oi < cand_out.len() && cand_out[oi] is .Some(place) {
+            hit = .Some((id, place))
+            return true
+        }
+        if fallback is .None && oi < cand_any.len() && cand_any[oi] is .Some(place) {
+            fallback = .Some((id, place))
+        }
+        false
+    }
+    if !stopped { return .Continue }
+    match hit {
+        .Some((op, place)) => .Hit { op, place }
+        .None => .Killed
+    }
+}
+/// Enqueue every reached, unvisited predecessor block of `bi` for the backward move search.
+priv fn check_push_move_preds(nblocks: u64, rpo: RpoCfg, bi: u64, mut seen: Vec<bool>, mut queue: Vec<u64>) {
+    check_each_reach_pred(nblocks, rpo, bi) { _pred, pi =>
+        if !seen[pi] {
+            seen[pi] = true
+            queue.push(pi)
+        }
+    }
+}
+/// Whether a tracked linear leaf covered by `raw` (after `flow_union_fill_whole`) is still full
+/// or maybe-full at `cur`. Matches `flow_store_action`: indexed places have no per-index leaves,
+/// so they report true here and rely on `flow.store_actions` (cleared to `IntoEmpty` by
+/// `flow_refill` on a definite vacancy).
+@derive(Copy)
+priv enum LeafScan { LinearLive, AnyOut, ParentMoved }
+
+@inline
+priv fn check_leaf_scan_hit(d: BodyDomains, cur: StateCursor, off: u64, i: u64, path: OwnPathId, scan: LeafScan) -> bool {
+    match scan {
+        LeafScan.LinearLive =>
+            d.leaves[i].linear && own_path_covers(d.tree, path, d.leaves[i].path) && (flow_get2(cur.leaves, off, i) & 2u64) != 0
+        LeafScan.AnyOut =>
+            own_path_overlaps(d.tree, path, d.leaves[i].path) && (flow_get2(cur.leaves, off, i) & 1u64) != 0
+        LeafScan.ParentMoved =>
+            d.leaves[i].path != path && own_path_covers(d.tree, d.leaves[i].path, path) && (flow_get2(cur.leaves, off, i) & 1u64) != 0
+    }
+}
+
+@inline
+priv fn check_scan_leaves(g: blood.cfg.Cfg, d: BodyDomains, cur: StateCursor, path: OwnPathId, scan: LeafScan) -> bool {
+    let off = flow_words_2bit(g.locals.rows.len())
+    if d.tree.paths[blood.Ordinal.index(path)].root is blood.cfg.Root.Local { local } {
+        let li = blood.Ordinal.index(local)
+        if li + 1 < d.local_leaf_off.len() {
+            let lo = d.local_leaf_off[li].to_u64()
+            let hi = d.local_leaf_off[li + 1].to_u64()
+            for k in lo..hi {
+                let i = d.local_leaf_ids[k].to_u64()
+                if check_leaf_scan_hit(d, cur, off, i, path, scan) { return true }
+            }
+            return false
+        }
+    }
+    for i in 0..d.leaves.len() {
+        if check_leaf_scan_hit(d, cur, off, i, path, scan) { return true }
+    }
+    false
+}
+priv fn check_linear_leaf_live(g: blood.cfg.Cfg, d: BodyDomains, cur: StateCursor, raw: OwnPathId) -> bool {
+    let path = flow_union_fill_whole(d, raw) ?? raw
+    if d.tree.paths[blood.Ordinal.index(path)].has_element { return true }
+    check_scan_leaves(g, d, cur, path, LeafScan.LinearLive)
+}
+/// Whether a tracked leaf under `path` is still moved out at `cur`.
+priv fn check_leaf_out(g: blood.cfg.Cfg, d: BodyDomains, cur: StateCursor, path: OwnPathId) -> bool {
+    check_scan_leaves(g, d, cur, path, LeafScan.AnyOut)
+}
+/// Why a use of `path` at `at` finds it moved: its local, the op that took it, the field taken.
+priv fn check_moved(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mode: ModeResult, cur: StateCursor, path: OwnPathId, at: blood.cfg.OpId) -> Why {
+    let local = check_path_local(d, path)
+    match check_move_of(g, d, mode, cur, path, at) {
+        Option.Some((op, place)) => Why.Moved { local, move_op: Option.Some(op), field: check_field_name(g, env, place) }
+        Option.None => Why.Moved { local, move_op: Option<blood.cfg.OpId>.None }
+    }
+}
+/// Why an overwriting `Op.Fill` into `dst` is refused as `LinearNotConsumed`: the root local,
+/// whether `dst` projects into a sub-place, its dotted field/tuple path when every step is
+/// directly spellable, and how the old value can be extracted before assigning.
+priv fn check_overwrite(
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    d: BodyDomains,
+    cur: StateCursor,
+    dst: blood.cfg.PlaceId,
+    path: OwnPathId,
+) -> Why {
+    let dpi = blood.Ordinal.index(dst)
+    let subplace = g.places.rows[dpi].steps.len() > 0
+    let field: Option<str> = if subplace { check_field_path(g, env, dst) } else { .None }
+    let opath = d.tree.paths[blood.Ordinal.index(path)]
+    let whole = flow_union_fill_whole(d, path) ?? path
+    let mode: blood.OverwriteMode = if !check_full(g, d, cur, whole) {
+        .Partial
+    } else if d.place_crosses_linear[dpi] || opath.has_element || opath.has_deref {
+        .InPlace
+    } else {
+        .Direct
+    }
+    .Overwrite { local: check_path_local(d, path), field, subplace, mode }
+}
+
+/// Full dotted path from a root place to `place` when every step is a named struct/union field
+/// or tuple position (`p.a` -> `"a"`, `o.inner.a` -> `"inner.a"`, `p.0` -> `"0"`). Returns `None`
+/// for bare locals, empty/unresolvable names, malformed or cyclic `up` links, and paths with
+/// indexing, dereference, or enum-variant steps.
+priv fn check_field_path(
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    place: blood.cfg.PlaceId,
+) -> Option<str> {
+    let parts: Vec<str> = []
+    let at = place
+    let n = g.places.rows.len()
+    for _hop in 0..n {
+        let idx = blood.Ordinal.index(at)
+        if idx >= n { return .None }
+        let p = g.places.rows[idx]
+        if p.steps.len() == 0 { break }
+        let .Some(up) = p.up else { return .None }
+        let ui = blood.Ordinal.index(up)
+        if ui >= n || g.places.rows[ui].steps.len() + 1 != p.steps.len() { return .None }
+        let up_ty = g.places.rows[ui].ty
+        let seg: Option<str> = match p.steps[p.steps.len() - 1] {
+            .Field { index } => match check_named_field(g, env, up_ty, .None, index) {
+                .Some(name) => .Some(name)
+                .None => check_tuple_field(g, up_ty, index)
+            }
+            .UnionField { index } => check_named_field(g, env, up_ty, .None, index)
+            _ => return .None
+        }
+        let .Some(name) = seg else { return .None }
+        if name == "" { return .None }
+        parts.push(name)
+        at = up
+    }
+    let ai = blood.Ordinal.index(at)
+    if parts.len() == 0 || ai >= n || g.places.rows[ai].steps.len() != 0 { return .None }
+    parts.reverse()
+    .Some(std.text.join(parts, "."))
+}
+
+/// Positional spelling (`"0"`, `"1"`, ...) for `index` of a tuple type.
+priv fn check_tuple_field(g: blood.cfg.Cfg, ty: blood.TyId, index: u32) -> Option<str> {
+    let ti = blood.Ordinal.index(ty)
+    if ti < g.types.nodes.len()
+        && g.types.nodes[ti] is .Tuple { items }
+        && index.to_u64() < items.len()
+    {
+        .Some("$index")
+    } else {
+        .None
+    }
+}
+/// The written name of the innermost field step on `place`'s path (`x.f[i]` names `f`). The walk
+/// up is bounded by the place table, so a malformed `up` cycle ends instead of spinning.
+priv fn check_field_name(g: blood.cfg.Cfg, env: blood.Sigs, place: blood.cfg.PlaceId) -> Option<str> {
+    let at = place
+    for _hop in 0..g.places.rows.len() {
+        let p = g.places.rows[blood.Ordinal.index(at)]
+        let Option.Some(up) = p.up else { return Option<str>.None }
+        if p.steps.len() == 0 { return Option<str>.None }
+        match p.steps[p.steps.len() - 1] {
+            blood.cfg.Step.Field { index } | blood.cfg.Step.UnionField { index } => return check_named_field(g, env, g.places.rows[blood.Ordinal.index(up)].ty, Option<u32>.None, index)
+            blood.cfg.Step.VariantField { variant, index } => return check_named_field(g, env, g.places.rows[blood.Ordinal.index(up)].ty, Option.Some(variant), index)
+            _ => { at = up }
+        }
+    }
+    Option<str>.None
+}
+/// Field `index` of struct `ty` (of variant `variant` when an enum), by its written name.
+priv fn check_named_field(g: blood.cfg.Cfg, env: blood.Sigs, ty: blood.TyId, variant: Option<u32>, index: u32) -> Option<str> {
+    let ti = blood.Ordinal.index(ty)
+    if ti >= g.types.nodes.len() { return Option<str>.None }
+    let blood.TyNode.Named { slot, .. } = g.types.nodes[ti] else { return Option<str>.None }
+    let row = blood.row_from(env, std.u32.MAX, slot) ?? return Option<str>.None
+    if row.to_u64() >= env.sig_count() { return Option<str>.None }
+    let i = index.to_u64()
+    let sig = env.sig_view(row.to_u64())
+    match (sig.node, variant) {
+        (blood.SigNode.Struct { fields, .. }, Option.None) => if i < fields.len() { Option.Some(fields[i].name.clone()) } else { Option<str>.None }
+        (blood.SigNode.Enum { variants, .. }, Option.Some(v)) =>
+            if v.to_u64() < variants.len() && i < variants[v.to_u64()].fields.len() { Option.Some(variants[v.to_u64()].fields[i].name.clone()) } else { Option<str>.None }
+        _ => Option<str>.None
+    }
+}
+/// The local a temp was read from (`let todo = items; todo` returns a read of `todo`).
+priv fn check_temp_local(g: blood.cfg.Cfg, d: BodyDomains, temp: blood.cfg.TempId) -> Option<u32> {
+    let want = blood.Ordinal.index(temp).to_u32()
+    for oi in 0..g.ops.rows.len() {
+        if d.op_def_temp[oi] != want { continue }
+        let tlo = d.op_touch_off[oi].to_u64()
+        let thi = d.op_touch_off[oi + 1].to_u64()
+        for ti in tlo..thi {
+            if d.op_touches[ti].operand is blood.cfg.Operand.Site { site } {
+                if g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)].root is blood.cfg.Root.Local { local } { return Option.Some(blood.Ordinal.index(local).to_u32()) }
+            }
+        }
+        return Option.None
+    }
+    Option.None
+}
+priv fn check_full(g: blood.cfg.Cfg, d: BodyDomains, cur: StateCursor, path: OwnPathId) -> bool {
+    let root = d.tree.paths[blood.Ordinal.index(path)].root
+    if root is blood.cfg.Root.Local { local } {
+        if flow_get2(cur.leaves, 0, blood.Ordinal.index(local)) != 2 { return false }
+    }
+    !check_leaf_out(g, d, cur, path)
+}
+/// Whether `path`'s root local or any strict-ancestor leaf covering `path` is moved out at `cur`.
+priv fn check_parent_moved(g: blood.cfg.Cfg, d: BodyDomains, cur: StateCursor, path: OwnPathId) -> bool {
+    if d.tree.paths[blood.Ordinal.index(path)].root is blood.cfg.Root.Local { local } {
+        if flow_get2(cur.leaves, 0, blood.Ordinal.index(local)) != 2 { return true }
+    }
+    check_scan_leaves(g, d, cur, path, LeafScan.ParentMoved)
+}
+priv fn check_refill(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, cur: StateCursor, dst: blood.cfg.PlaceId, vacancy: Vacancy) -> bool {
+    flow_path(g, d, dst) == vacancy.path && flow_indices(g, mode, dst) == vacancy.at
+}

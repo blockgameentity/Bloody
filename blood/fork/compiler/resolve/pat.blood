@@ -1,0 +1,421 @@
+/// Patterns. Owned by the control child. Canonical shapes and binder order are the codec's
+/// (`compiler/codec/pattern.blood`, `compiler/codec/pattern/scope.blood`).
+namespace blood.resolve;
+
+pub fn pat(mut c: Ctx, mut scope: Scope, p: blood.SurfacePatId, role: blood.PatRole) -> std.meta.Pat fails { blood.Rejected, blood.Unsupported } {
+    pat_for_value(mut c, mut scope, p, Option.None, role)?
+}
+
+/// Resolve a `for` or comprehension binder pattern, carrying `PatSite.ForBinder` through nesting.
+priv fn pat_for_binder(mut c: Ctx, mut scope: Scope, p: blood.SurfacePatId) -> std.meta.Pat fails { blood.Rejected, blood.Unsupported } {
+    pat_build(mut c, mut scope, PatCtx { low: scope.depth, role: blood.PatRole.Binder, site: PatSite.ForBinder }, p)?
+}
+
+/// Whether a pattern stands in a `for` binder, where check accepts only bindings, `_`, tuples, and struct patterns.
+@derive(Copy)
+pub enum PatSite { General, ForBinder }
+
+/// Ambient pattern-resolution state threaded through recursive pattern walks.
+@derive(Copy)
+pub struct PatCtx { mapped: Option<Scope> = Option<Scope>.None, low: u32, scrutinee: Option<std.meta.Expr> = Option<std.meta.Expr>.None, role: blood.PatRole, site: PatSite = PatSite.General }
+
+/// One nominal pattern head: its written path, payload fields, rest flag, and source span.
+pub struct PatHead { path: str, fields: Vec<blood.SurfacePatField>, rest: bool = false, at: blood.TextSpan }
+
+pub fn pat_on_param(c: Ctx, scrutinee: Option<std.meta.Expr>) -> bool {
+    match scrutinee { .Some(e) => e.id < c.d.exprs.len() && c.d.exprs[e.id] is std.meta.ExprNode.Param, .None => false }
+}
+
+/// Only match and is supply a scrutinee. An alternative matches that same value;
+/// a nested field or tuple item does not inherit its parent's type.
+pub fn pat_for_value(mut c: Ctx, mut scope: Scope, p: blood.SurfacePatId, scrutinee: Option<std.meta.Expr>, role: blood.PatRole) -> std.meta.Pat fails { blood.Rejected, blood.Unsupported } {
+    pat_build(mut c, mut scope, PatCtx { low: scope.depth, scrutinee, role }, p)?
+}
+
+pub fn pat_build(mut c: Ctx, mut scope: Scope, pctx: PatCtx, p: blood.SurfacePatId) -> std.meta.Pat fails { blood.Rejected, blood.Unsupported } {
+    let idx = blood.Ordinal.index(p)
+    let at = if idx < c.s.pats.len() { c.s.pats[idx].span } else { blood.TextSpan { lo: 0, hi: 0 } }
+    let prev_depth = c.depth
+    enter_depth(mut c, at)?
+    defer { c.depth = prev_depth }
+    if recording(c) && idx >= c.orig_pats {
+        let prev_suppress = c.suppress_refs
+        c.suppress_refs = true
+        defer { c.suppress_refs = prev_suppress }
+        return pat_build_inner(mut c, mut scope, pctx, p)?
+    }
+    pat_build_inner(mut c, mut scope, pctx, p)?
+}
+
+/// A pattern binder is new, or it repeats one this pattern already bound. Two names may not
+/// disagree with their or-arm counterparts either.
+/// hand: an or-arm that binds a name its first arm did not has no Code of its own yet, so that (b1692)
+/// case still reports Unsupported(Construct.Destructure). Give the resolver a pattern-binder code.
+pub fn pat_name(mut c: Ctx, mut scope: Scope, pctx: PatCtx, name: str, at: blood.TextSpan) -> str fails { blood.Rejected, blood.Unsupported } {
+    if level_since(c, scope, name, pctx.low) is .Some(prev_lv) {
+        match c.pat_spans.get_view(prev_lv) {
+            .Some(prev) => fail dup_reject_at(at, prev, name),
+            .None => fail word_reject(blood.Code.DuplicateDefinition, at, name),
+        }
+    }
+    let level: u32 = match pctx.mapped {
+        .None => scope.depth
+        .Some(value) => level_since(c, value, name, pctx.low) ?? fail gap(at, blood.Feature.Construct { what: blood.Construct.Destructure })
+    }
+    if pctx.mapped is .None {
+        c.pat_spans.insert(level, at)
+        bind_named(mut c, mut scope, name)
+    } else {
+        bind_level(mut c, mut scope, name, level)
+    }
+    level_name(level)
+}
+
+/// Whether a bare test-role pattern name names an item — a `const` an arm tests, or a unit
+/// struct's type — rather than a variant of the matched type. The lookup is the item scope's with
+/// no near-spelling scan, so a name that binds nothing (every enum variant written bare, like
+/// `None`) stays `Bare` and check settles it from the scrutinee's type. A capitalized
+/// local can never answer here: the item scope holds no binders.
+///
+/// Resolve cannot tell what `target` is — an item's kind lives in the signature check builds — so
+/// this answers for any item and the `Const` node carries that fact on: check routes it by the
+/// signature's own kind, after the scrutinee's variant has had first refusal.
+priv fn pat_names_def(mut c: Ctx, path: str, at: blood.TextSpan) -> bool fails { blood.Rejected, blood.Unsupported } {
+    let m = try { lookup_one_mut(mut c, Scope {}, path, at, LookupSite.Item, LookupHint.LiveOnly)? } catch { blood.Rejected { .. } => return false }
+    m is Meaning.Def
+}
+
+/// How a `SurfacePatKind.Name` resolves in a given `PatRole`.
+@derive(Copy)
+priv enum PatNameKind { Item, Bare, Bind }
+
+/// Classify a `SurfacePatKind.Name` as an item (`const`, unit struct, or qualified path), a bare
+/// variant settled by check, or a binder. Shared by `pat_build_inner` and `ql_pattern`.
+priv fn pat_name_kind(
+    mut c: Ctx, path: str, role: blood.PatRole, at: blood.TextSpan,
+) -> PatNameKind fails { blood.Rejected, blood.Unsupported } {
+    // A qualified name is never a bare variant; keep its spelling so check tests the named item.
+    if path.contains(".") { return .Item }
+    if role is .Test && blood.pat_bare_name(path) {
+        // A capitalized name resolving to a definition (or `Self`, rewritten by `pat_self_head` or
+        // refused by `ql_variant_pat`) is an item, never a binder or bare variant.
+        if path == "Self" || pat_names_def(mut c, path, at)? { return .Item }
+        return .Bare
+    }
+    .Bind
+}
+
+/// The item spelling when a `SurfacePatKind.Variant` is an unbraced qualified path in a test role
+/// (`proto.SUB`), naming the item itself (`PatNode.Const` when not an enum variant) rather than a
+/// braced struct destructure (`proto.SUB {}`). Shared by `pat_build_inner` and `ql_pattern`.
+priv fn pat_variant_const_name(kind: blood.SurfacePatKind, role: blood.PatRole) -> Option<str> {
+    if kind is .Variant { path, fields, rest, braced }
+        && fields.len() == 0 && !rest && !braced && role is .Test && path.contains(".")
+    {
+        .Some(path.clone())
+    } else {
+        .None
+    }
+}
+
+/// A leading-dot or bare arm with `..`, or one that binds (`let`), needs its owner named at
+/// resolve, and on any scrutinee but a top-level fn parameter resolve cannot name it.
+pub fn dot_qualified_word(at: blood.TextSpan) -> blood.Rejected {
+    word_reject(blood.Code.UnsupportedPattern, at, "a leading-dot arm with `..` or in a `let` needs the variant spelled in full here: write the qualified variant (for example `Enum.Variant { n: nv, .. }`)")
+}
+
+/// Refuse an unowned leading-dot or bare-positional variant: in a `for` binder, name the allowed
+/// binder shapes instead of suggesting a qualified variant.
+priv fn dot_reject(pctx: PatCtx, at: blood.TextSpan) -> blood.Rejected {
+    match pctx.site {
+        PatSite.ForBinder => word_reject(blood.Code.UnsupportedPattern, at, "a `for` binder only allows bindings, wildcards (`_`), tuples, and struct patterns: bind the item and match the variant instead")
+        PatSite.General => dot_qualified_word(at)
+    }
+}
+
+/// `Some(v)` with no owner written: positional fields after a one-word path, a variant the
+/// scrutinee's type settles in check, spelled as `.Some(v)` is.
+pub fn pat_bare_positional(path: str, fields: Vec<blood.SurfacePatField>) -> bool {
+    fields.len() != 0 && fields[0].name == "0" && !path.contains(".")
+}
+
+/// Flatten direct nested `SurfacePatKind.Or` alternatives iteratively with cycle and bounds guards,
+/// since the wire codec forbids direct `PatNode.Or` inside `PatNode.Or`.
+priv fn pat_flatten_or_alts(s: blood.Surface, alts: Vec<blood.SurfacePatId>, at: blood.TextSpan) -> Vec<blood.SurfacePatId> fails { blood.Unsupported } {
+    if alts.len() < 2 { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    let limit = s.pats.len()
+    let has_nested = false
+    for k in 0..alts.len() {
+        let ai = blood.Ordinal.index(alts[k])
+        if ai >= limit { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+        if s.pats[ai].kind is blood.SurfacePatKind.Or { has_nested = true; break }
+    }
+    if !has_nested { return alts.clone() }
+    let stack: Vec<blood.SurfacePatId> = Vec.with_capacity<blood.SurfacePatId>(alts.len())
+    let i = alts.len()
+    while i > 0 { i = i - 1; stack.push(alts[i]) }
+    let flat: Vec<blood.SurfacePatId> = []
+    let visits: u64 = 0
+    loop {
+        let cur = stack.pop() ?? break
+        let idx = blood.Ordinal.index(cur)
+        if idx >= limit || visits >= limit { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+        visits = visits + 1
+        match s.pats[idx].kind {
+            blood.SurfacePatKind.Or { alts: inner } => {
+                if inner.len() < 2 { fail gap(s.pats[idx].span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+                let j = inner.len()
+                while j > 0 { j = j - 1; stack.push(inner[j]) }
+            }
+            _ => flat.push(cur)
+        }
+    }
+    if flat.len() < 2 { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    flat
+}
+
+/// Retain this pattern's child ids and names while recursive resolution writes the context.
+pub fn pat_build_inner(mut c: Ctx, mut scope: Scope, pctx: PatCtx, p: blood.SurfacePatId) -> std.meta.Pat fails { blood.Rejected, blood.Unsupported } {
+    let idx = blood.Ordinal.index(p)
+    if idx >= c.s.pats.len() { fail gap(blood.TextSpan { lo: 0, hi: 0 }, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    let span = c.s.pats[idx].span
+    let nested = PatCtx { scrutinee: Option.None, ..pctx }
+    match c.s.pats[idx].kind {
+        blood.SurfacePatKind.Wildcard => push_pat(mut c, std.meta.PatNode.Wildcard)
+        blood.SurfacePatKind.Lit { spelling } => {
+            let lit = pat_literal(spelling, span)?
+            push_pat(mut c, std.meta.PatNode.Lit { lit })
+        }
+        blood.SurfacePatKind.Name { path } => {
+            let owned = path.clone()
+            let id = push_pat(mut c, std.meta.PatNode.Wildcard)
+            let node: std.meta.PatNode = match pat_name_kind(mut c, owned, pctx.role, span)? {
+                .Item => pat_item(mut c, mut scope, pctx, move owned, span)?
+                .Bare => .Bare { name: owned }
+                .Bind => .Bind { name: pat_name(mut c, mut scope, pctx, owned, span)? }
+            }
+            if node is std.meta.PatNode.Variant { ty, .. } && ty.id < c.d.refs.len() && c.d.refs[ty.id] is blood.DefRef.Open { add_open(mut c, blood.Open.PatternOwner { pat: id.id.to_u32() }) }
+            c.d.pats[id.id] = node
+            id
+        }
+        .Variant { path, fields, rest, .. } => {
+            if rest && path.starts_with(".") && !pat_on_param(c, pctx.scrutinee) && !(pctx.role is blood.PatRole.Test) { fail dot_reject(pctx, span) }
+            let written: str = if pat_bare_positional(path, fields) { ".$path" } else { path.clone() }
+            let const_name = pat_variant_const_name(c.s.pats[idx].kind, pctx.role)
+            let fs: Vec<blood.SurfacePatField> = if fields.len() == 0 { [] } else { fields.clone() }
+            let id = push_pat(mut c, std.meta.PatNode.Wildcard)
+            if rest { add_open(mut c, blood.Open.PatternRest { pat: id.id.to_u32() }) }
+            let node = pat_nominal(mut c, mut scope, pctx, PatHead { path: move written, fields: fs, rest, at: span })?
+            // In a test role, a qualified name written without braces (`proto.SUB`) is that item's
+            // name, not a struct taken apart: check reads its kind off the signature. Braces are a
+            // struct's, so `proto.SUB {}` keeps them, and a `let` (`let http.Response {} = r`) is a
+            // destructure in either role.
+            if node is std.meta.PatNode.Struct { ty, .. } && const_name is Option.Some(cname) {
+                node = std.meta.PatNode.Const { ty, name: move cname }
+            }
+            if node is std.meta.PatNode.Variant { ty, .. } && ty.id < c.d.refs.len() && c.d.refs[ty.id] is blood.DefRef.Open { add_open(mut c, blood.Open.PatternOwner { pat: id.id.to_u32() }) }
+            c.d.pats[id.id] = node
+            id
+        }
+        blood.SurfacePatKind.Tuple { items } => {
+            let n = items.len()
+            let dummy = p
+            let arr: [blood.SurfacePatId; 8] = [dummy; 8]
+            let big: Vec<blood.SurfacePatId> = if n <= 8 {
+                for i in 0..n { arr[i] = items[i] }
+                []
+            } else { items.clone() }
+            let id = push_pat(mut c, std.meta.PatNode.Wildcard)
+            let out: Vec<std.meta.Pat> = Vec.with_capacity<std.meta.Pat>(n)
+            for i in 0..n {
+                let it = if n <= 8 { arr[i] } else { big[i] }
+                out.push(pat_build(mut c, mut scope, nested, it)?)
+            }
+            c.d.pats[id.id] = std.meta.PatNode.Tuple { items: out }
+            id
+        }
+        blood.SurfacePatKind.Splice { .. } | blood.SurfacePatKind.QuoteVariant { .. } => fail gap(span, blood.Feature.Construct { what: blood.Construct.Quote })
+        blood.SurfacePatKind.Or { alts } => {
+            let flat = pat_flatten_or_alts(c.s, alts, span)?
+            let n = flat.len()
+            let id = push_pat(mut c, std.meta.PatNode.Wildcard)
+            let out: Vec<std.meta.Pat> = Vec.with_capacity<std.meta.Pat>(n)
+            let before = scope
+            out.push(pat_build(mut c, mut scope, pctx, flat[0])?)
+            let alt_ctx = PatCtx { mapped: Option.Some(scope), ..pctx }
+            for k in 1..n {
+                let branch = before
+                out.push(pat_build(mut c, mut branch, alt_ctx, flat[k])?)
+                if branch.depth != scope.depth { fail gap(span, blood.Feature.Construct { what: blood.Construct.Destructure }) }
+            }
+            c.d.pats[id.id] = std.meta.PatNode.Or { alts: out }
+            id
+        }
+    }
+}
+
+/// A pattern written as a name — bare (`OP_ADD`) or qualified (`proto.SUB`) — that names an item:
+/// the variant a `.V` or a member spelling settles, or else the `Const` node check reads the
+/// item's signature through. No braces were written, so a struct's `Struct` node is never this.
+priv fn pat_item(mut c: Ctx, mut scope: Scope, pctx: PatCtx, move path: str, at: blood.TextSpan) -> std.meta.PatNode fails { blood.Rejected, blood.Unsupported } {
+    let name = path.clone()
+    match pat_nominal(mut c, mut scope, pctx, PatHead { path, fields: [], at: at })? {
+        // check reads the kind off the signature: a `const` tests its value, a unit struct names
+        // that type, any other item is no pattern. The spelling says whether a variant may win.
+        std.meta.PatNode.Struct { ty, .. } => std.meta.PatNode.Const { ty, name },
+        other => other,
+    }
+}
+
+/// A nominal pattern: a variant of the enum the path names, or a leading-dot `.V`. The dotted
+/// form keeps the old route only where resolve can name the enum itself — the scrutinee is a
+/// top-level fn parameter, whose annotation names it. On any other scrutinee (a field, a
+/// local, a call result, a nested place) — or none at all, where the arm nests inside a tuple
+/// or a variant's fields — the payload-less arm without `..` in a test role becomes the same
+/// typed hole a bare capitalized name rides: `Bare { name }`, which check settles from
+/// the type the pattern position already carries. A payload or `..` arm in a test role names its
+/// owner as an open ref the same check settles and seal fills. A binder role still needs the
+/// name at resolve, so it refuses before a rest open is recorded (`dot_qualified_word`, or the
+/// `for`-binder message when `pctx.site` is `PatSite.ForBinder`). `Msg.Add` always works.
+pub fn pat_nominal(mut c: Ctx, mut scope: Scope, pctx: PatCtx, move written: PatHead) -> std.meta.PatNode fails { blood.Rejected, blood.Unsupported } {
+    if written.path.len == 0 { fail gap(written.at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    let (head, is_self) = pat_self_head(c, move written)?
+    let (target, variant): (std.meta.Def, Option<str>) = if head.path.starts_with(".") {
+        let name = head.path[1u64..head.path.len]
+        if name.len == 0 || name.contains(".") { fail gap(head.at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+        let param_owner = if pat_on_param(c, pctx.scrutinee) {
+            let e = pctx.scrutinee ?? fail gap(head.at, blood.Feature.Construct { what: blood.Construct.Malformed })
+            pat_param_owner(mut c, e, head.at)?
+        } else { Option<std.meta.Def>.None }
+        match param_owner {
+            .Some(owner) => (owner, Option<str>.Some(name.clone()))
+            .None => {
+                if pctx.role is blood.PatRole.Test {
+                    if head.fields.len() == 0 && !head.rest { return std.meta.PatNode.Bare { name: name.clone() } }
+                    let owner = open_ref(mut c)
+                    return std.meta.PatNode.Variant { ty: owner, variant: name.clone(), fields: pat_fields_of(mut c, mut scope, pctx, head.fields)? }
+                }
+                fail dot_reject(pctx, head.at)
+            }
+        }
+    } else {
+        let m = lookup_dotted_mode(mut c, head.path, head.at, true)?
+        let ty = if !is_self && recording(c) {
+            meaning_ref_with(mut c, m, head.at, head.at, path_seg_count(head.path, m is Meaning.Member), Option.None, .Some(pctx.role))?
+        } else {
+            meaning_ref_synth(mut c, m, head.at)?
+        }
+        (ty, match m { Meaning.Member { name, .. } => Option<str>.Some(name), _ => Option<str>.None })
+    }
+    let out = pat_fields_of(mut c, mut scope, pctx, head.fields)?
+    match variant {
+        .Some(value) => std.meta.PatNode.Variant { ty: target, variant: value, fields: out }
+        .None => std.meta.PatNode.Struct { ty: target, fields: out }
+    }
+}
+
+/// Outcome of rewriting a leading `Self` or `Self.<suffix>` in a nominal pattern head.
+pub enum PatSelfHead {
+    Other,
+    OutsideImpl,
+    Substituted(str),
+}
+
+/// Rewrite a nominal pattern head written `Self` or `Self.<suffix>` against `self_path`.
+/// Returns `Other` when `path` does not begin with a `Self` segment, `OutsideImpl` when it does
+/// and `self_path` is empty, and `Substituted` with the rewritten path otherwise.
+pub fn pat_rewrite_self_head(path: str, self_path: str) -> PatSelfHead {
+    if !blood.pat_has_self_head(path) { return .Other }
+    if self_path == "" { return .OutsideImpl }
+    .Substituted("$self_path${path[4..path.len()]}")
+}
+
+/// A head written `Self` or `Self.Variant`, read as the type the enclosing impl is for: the
+/// same substitution the impl's written `Self` types get, so the pattern names that type by an
+/// ordinary reference and its seals (`priv` fields, a `linear` home) apply as written out.
+priv fn pat_self_head(c: Ctx, move head: PatHead) -> (PatHead, bool) fails { blood.Rejected } {
+    match pat_rewrite_self_head(head.path, c.self_path) {
+        .Other => (head, false),
+        .OutsideImpl => fail word_reject(.UnsupportedPattern, head.at, "`Self` names a type only inside an impl: write the type's own name here"),
+        .Substituted(path) => {
+            if builtin_type(c, path) is .Some(node) {
+                let kind = if node is .Param { "type parameter" } else { "primitive type" }
+                let msg = "`Self` is $kind `$path`, not a nominal pattern"
+                fail word_reject(.UnsupportedPattern, head.at, msg)
+            }
+            (PatHead { path, fields: head.fields, rest: head.rest, at: head.at }, true)
+        }
+    }
+}
+
+pub fn pat_fields_of(mut c: Ctx, mut scope: Scope, pctx: PatCtx, fields: Vec<blood.SurfacePatField>) -> Vec<std.meta.PatField> fails { blood.Rejected, blood.Unsupported } {
+    let n = fields.len()
+    if n == 0 { return [] }
+    if n <= 16 {
+        for i in 1..n {
+            for j in 0..i {
+                if fields[j].name == fields[i].name {
+                    let pi = blood.Ordinal.index(fields[i].pat)
+                    let pj = blood.Ordinal.index(fields[j].pat)
+                    let at = if pi < c.s.pats.len() { c.s.pats[pi].span } else { blood.TextSpan { lo: 0, hi: 0 } }
+                    let prev = if pj < c.s.pats.len() { c.s.pats[pj].span } else { blood.TextSpan { lo: 0, hi: 0 } }
+                    fail dup_reject_at(at, prev, fields[i].name)
+                }
+            }
+        }
+    } else {
+        let seen: Map<str, blood.TextSpan> = Map.with_capacity<str, blood.TextSpan>(n)
+        for i in 0..n {
+            let pi = blood.Ordinal.index(fields[i].pat)
+            let at = if pi < c.s.pats.len() { c.s.pats[pi].span } else { blood.TextSpan { lo: 0, hi: 0 } }
+            let before = seen.len()
+            let si = seen.ensure_str(fields[i].name, at)
+            if seen.len() == before { fail dup_reject_at(at, seen.values_view()[si], fields[i].name) }
+        }
+    }
+    let nested = PatCtx { scrutinee: Option.None, ..pctx }
+    let out: Vec<std.meta.PatField> = Vec.with_capacity<std.meta.PatField>(n)
+    for i in 0..n {
+        let field_context = if fields[i].shorthand { PatCtx { role: blood.PatRole.Binder, ..nested } } else { nested }
+        out.push(std.meta.PatField { name: fields[i].name.clone(), pat: pat_build(mut c, mut scope, field_context, fields[i].pat)? })
+    }
+    out
+}
+
+/// Decode a pattern literal, refusing interpolated strings as `UnsupportedPattern` rather than
+/// letting `frame_text` report `Construct.Malformed`.
+priv fn pat_literal(spelling: str, at: blood.TextSpan) -> std.meta.Literal fails { blood.Rejected, blood.Unsupported } {
+    if spelling.len() >= 2 && blood.is_string_literal(spelling) && spelling.contains("$$") {
+        if (try blood.string_frame(spelling, 0)).ok() is .Some(frame) && frame.end == spelling.len() {
+            let value = blood.string_frame_text(spelling, frame)
+                ?? fail word_reject(blood.Code.UnsupportedPattern, at, "string patterns cannot contain interpolation holes: write `$$$$` for a literal `$$`, or use a `match` guard (`v if v == ...`)")
+            return std.meta.Literal.Str { value }
+        }
+    }
+    literal(spelling, at)?
+}
+
+/// Read the nominal annotation of the resolved parameter of the enclosing function, method, layer
+/// op, or test, returning `.None` for non-nominal types so check reports `UnsupportedPattern`.
+/// A shadowing binder is a Local, not a Param. Never infer an owner from the case name.
+pub fn pat_param_owner(mut c: Ctx, e: std.meta.Expr, at: blood.TextSpan) -> Option<std.meta.Def> fails { blood.Rejected, blood.Unsupported } {
+    if e.id >= c.d.exprs.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    let index = match c.d.exprs[e.id] { std.meta.ExprNode.Param { index } => index.to_u64(), _ => fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    if index >= c.cur_params.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    let prev_suppress = c.suppress_refs
+    c.suppress_refs = true
+    let cur = try { ty(mut c, c.cur_params[index].ty)? } catch {
+        blood.Rejected { diags } => { c.suppress_refs = prev_suppress; fail blood.Rejected { diags } }
+        blood.Unsupported { feature, site } => { c.suppress_refs = prev_suppress; fail blood.Unsupported { feature, site } }
+    }
+    c.suppress_refs = prev_suppress
+    for _ in 0..c.d.types.len() {
+        if cur.id >= c.d.types.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+        match c.d.types[cur.id] {
+            std.meta.TyNode.View { elem } => { cur = elem }
+            std.meta.TyNode.Named { def, .. } => return .Some(def)
+            _ => return .None
+        }
+    }
+    fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed })
+}

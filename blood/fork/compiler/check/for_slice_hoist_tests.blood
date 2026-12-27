@@ -1,0 +1,486 @@
+/// Read-only `for` loops over plain-bits `Vec<T>` snapshot the buffer header into a local `[T]` slice via
+/// `buf_slice` once before the loop so the header is not reloaded across aliased stores or calls
+/// (such as `for v in edges[u]` with `parent[v] = u` and `queue.push(v)`), and the bounds prover
+/// discharges both the snapshot slice and every inner-loop element access to `Bounds.Proved`.
+namespace blood.check;
+
+priv const FSH_EXTRA: str = "namespace p;\nstruct Pair { xs: std.Vec<u64>, ys: std.Vec<u64> }\nenum Act { Msg { payload: std.Vec<u64> }, None }\nfn push_u64(mut q: std.Vec<u64>, x: u64) { std.buf_push<u64>(mut q.items, x) }\nfn push_ys(mut g: Pair, x: u64) { std.buf_push<u64>(mut g.ys.items, x) }\nfn make_row() -> std.Vec<u64> { let v = std.Vec.new<u64>(); std.buf_push<u64>(mut v.items, 7u64); v }\nfn make_acts() -> std.Vec<Act> { let v = std.Vec.new<Act>(); std.buf_push<Act>(mut v.items, Act.Msg { payload: make_row() }); v }\nfn make_act_pairs() -> std.Vec<(u64, Act)> { let v = std.Vec.new<(u64, Act)>(); std.buf_push<(u64, Act)>(mut v.items, (1u64, Act.None)); v }\nfn read_acts(xs: [Act]) -> u64 { let _ = xs; 1u64 }\nfn touch_str(s: str) -> u64 { s.len }\n"
+
+@derive(Copy)
+priv struct FshCounts {
+    buf_slices: u64 = 0
+    buf_slices_proved: u64 = 0
+    buf_gets: u64 = 0
+    slice_idx_checked: u64 = 0
+    slice_idx_proved: u64 = 0
+    buf_idx_checked: u64 = 0
+    buf_idx_proved: u64 = 0
+}
+
+priv fn fsh_plan(src: str, want: str) -> (Vec<compiler.BirTypeNode>, compiler.BirFunction) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, compiler.InvalidBir } {
+    let p = blood.own.compile_probe_closed(std.text.concat(FSH_EXTRA, src), want)?
+    assert p.verdict == "accepted"
+    let checked = blood.own.check_body_full(p.cfg.clone(), p.env.clone(), p.callees.clone(), Option<u32>.None)?
+    let res = blood.link.plan_unit(checked, [], p.env.clone())?
+    (res.unit.types.clone(), res.function)
+}
+
+priv fn fsh_count_place(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, place: compiler.BirPlace, mut c: FshCounts) {
+    let ty = f.slots[place.root.to_u64()].ty
+    for proj in place.projections {
+        match proj {
+            compiler.BirProj.Field { field_ty, .. } | compiler.BirProj.UnionField { field_ty, .. } | compiler.BirProj.Variant { field_ty, .. } => {
+                ty = field_ty
+            }
+            compiler.BirProj.Deref { elem_ty, .. } => { ty = elem_ty }
+            compiler.BirProj.Index { elem_ty, bounds, .. } => {
+                match types[ty.to_u64()] {
+                    compiler.BirTypeNode.Slice { .. } => if bounds is compiler.Bounds.Proved { c.slice_idx_proved += 1 } else { c.slice_idx_checked += 1 }
+                    compiler.BirTypeNode.Buf { .. } => if bounds is compiler.Bounds.Proved { c.buf_idx_proved += 1 } else { c.buf_idx_checked += 1 }
+                    _ => ()
+                }
+                ty = elem_ty
+            }
+        }
+    }
+}
+
+priv fn fsh_counts(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) -> FshCounts {
+    let c = FshCounts {}
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst.op {
+                compiler.BirOp.BufSlice { place, bounds, .. } => {
+                    c.buf_slices += 1
+                    if bounds is compiler.Bounds.Proved { c.buf_slices_proved += 1 }
+                    fsh_count_place(types, f, place, mut c)
+                }
+                compiler.BirOp.BufGet { source, .. } => {
+                    c.buf_gets += 1
+                    if source is compiler.BirBufRead.Place { place } { fsh_count_place(types, f, place, mut c) }
+                }
+                compiler.BirOp.BufLen { source, .. } => {
+                    if source is compiler.BirBufRead.Place { place } { fsh_count_place(types, f, place, mut c) }
+                }
+                compiler.BirOp.LoadPlace { place, .. } | compiler.BirOp.StorePlace { place, .. } | compiler.BirOp.LendPlace { place, .. } | compiler.BirOp.SliceLen { place, .. } | compiler.BirOp.BufSet { place, .. } | compiler.BirOp.BufPush { place, .. } => {
+                    fsh_count_place(types, f, place, mut c)
+                }
+                _ => ()
+            }
+        }
+    }
+    c
+}
+
+/// Whether `f` contains a `BufSlice` or `BufLen` inside any block lying on a cycle with itself.
+priv fn fsh_buf_header_in_loop(f: compiler.BirFunction) -> bool {
+    let n = f.blocks.len()
+    for bi in 0..n {
+        if !f.blocks[bi].insts.any(|inst| inst.op is compiler.BirOp.BufSlice | compiler.BirOp.BufLen) { continue }
+        let seen = Vec.filled(n, false)
+        let stack: Vec<u32> = [to for to in compiler.successors(f.blocks[bi].term)]
+        while stack.len() > 0 {
+            let cur = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            let ci = cur.to_u64()
+            if ci == bi { return true }
+            if ci >= n || seen[ci] { continue }
+            seen[ci] = true
+            for to in compiler.successors(f.blocks[ci].term) { stack.push(to) }
+        }
+    }
+    false
+}
+
+/// Emit unoptimized LLVM IR for a callee-free function whose only nominal structs are `Vec<u64>`
+/// and `Vec<Vec<u64>>` (taking `edges: Vec<Vec<u64>>` as param 0).
+priv fn fsh_emit_nested_u64_ir(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, sym: str) -> str fails { std.Malformed, compiler.BodyGap, NotFound } {
+    let outer_ty = f.slots[0].ty
+    let compiler.BirTypeNode.Struct { def: outer_def } = types[outer_ty.to_u64()] else { fail NotFound {} }
+    let buf_outer: Option<u32> = Option<u32>.None
+    let inner_def: Option<u32> = Option<u32>.None
+    let inner_ty: Option<u32> = Option<u32>.None
+    let buf_inner: Option<u32> = Option<u32>.None
+    let max_def = f.def
+    if outer_def > max_def { max_def = outer_def }
+    for ti in 0..types.len() {
+        if types[ti] is compiler.BirTypeNode.Struct { def } && def != outer_def {
+            inner_def = Option<u32>.Some(def)
+            inner_ty = Option<u32>.Some(ti.to_u32())
+            if def > max_def { max_def = def }
+        }
+    }
+    let id = inner_def ?? fail NotFound {}
+    let it = inner_ty ?? fail NotFound {}
+    for ti in 0..types.len() {
+        if types[ti] is compiler.BirTypeNode.Buf { elem } {
+            if elem == it { buf_outer = Option<u32>.Some(ti.to_u32()) }
+            else if types[elem.to_u64()] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 } {
+                buf_inner = Option<u32>.Some(ti.to_u32())
+            }
+        }
+    }
+    let bo = buf_outer ?? fail NotFound {}
+    let bi = buf_inner ?? fail NotFound {}
+    let refs: Vec<compiler.BirRef> = []
+    for d in 0..(max_def.to_u64() + 1) {
+        let du = d.to_u32()
+        if du == f.def { refs.push(compiler.BirRef.Callee { sym: compiler.symbol_hash(compiler.public_symbol(sym)) }) }
+        else if du == id { refs.push(compiler.BirRef.Layout { id: compiler.layout_hash_str("fsh.VecU64") }) }
+        else { refs.push(compiler.BirRef.Layout { id: compiler.layout_hash_str("fsh.VecVecU64") }) }
+    }
+    let m = compiler.empty_module()
+    m.refs = refs
+    m.types = types.clone()
+    let u64_ty = m.types.len().to_u32()
+    m.types.push(compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 })
+    let unit_ty = m.types.len().to_u32()
+    m.types.push(compiler.BirTypeNode.Unit)
+    m.structs = [
+        compiler.BirStructDef { def: id, fields: [compiler.BirField { name: "items", ty: bi }], field_ranges: [Option.None] },
+        compiler.BirStructDef { def: outer_def, fields: [compiler.BirField { name: "items", ty: bo }], field_ranges: [Option.None] },
+    ]
+    m.struct_order = [id, outer_def]
+    m.functions = [compiler.BirFunctionEntry { def: f.def, function: f.clone() }]
+    let rts: Vec<(str, u32, u64)> = [
+        ("std.rt.buf_alloc_zeroed_buf", u64_ty, 3u64),
+        ("std.rt.buf_alloc_exact_buf", u64_ty, 3u64),
+        ("std.rt.buf_free_sized", unit_ty, 3u64),
+        ("std.rt.buf_copy_val_aligned", u64_ty, 6u64),
+    ]
+    let rt_names: Vec<str> = []
+    for (name, ret_ty, arity) in rts {
+        let def = m.refs.len().to_u32()
+        let params = [compiler.BirParam { name: "p", slot: i.to_u32(), ty: u64_ty, convention: compiler.ParamConvention.Read } for i in 0..arity]
+        let slots = [compiler.BirSlot { id: i.to_u32(), name: "p", ty: u64_ty, kind: compiler.BirSlotKind.ParamValue, ownership: compiler.BirSlotOwn.Ordinary } for i in 0..arity]
+        let lit = if ret_ty == u64_ty { compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: 0 } } else { compiler.BirLiteral.Unit }
+        let stub = compiler.ir_probe_fn(def, params, slots, ret_ty, [ret_ty], [compiler.BirInst { origin: Option.None, op: compiler.BirOp.Const { dst: 0, value: lit }, body_start: 0, body_len: 0, ownership: Option.None }], 0)
+        m.refs.push(compiler.BirRef.Callee { sym: compiler.symbol_hash(compiler.public_symbol(name.clone())) })
+        m.runtime.push(compiler.BirName { def, name: name.clone() })
+        m.functions.push(compiler.BirFunctionEntry { def, function: stub })
+        rt_names.push(name.clone())
+    }
+    let w = compiler.BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: compiler.EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m.clone(), library: Option.None }
+    let unit = compiler.fixture_with_runtime(compiler.fixture_unit_input(w, f.def, compiler.StepCount.Off, false)?, m, rt_names)?
+    compiler.emit_fn_unit(unit)?
+}
+
+priv fn fsh_next_idx(mut c: u64) -> u64 {
+    let r = c
+    c += 1u64
+    r
+}
+
+priv fn fsh_make_row() -> Vec<u64> {
+    [3u64, 4u64, 5u64]
+}
+
+test "for over nested Vec[u] hoists proved BufSlice and eliminates inner-loop bounds check and BufGet" {
+    let (t1, f1) = fsh_plan("fn bfs_step(edges: std.Vec<std.Vec<u64>>, u: u64, mut parent: std.Vec<u64>, mut q: std.Vec<u64>) -> u64 { let acc: u64 = 0u64; for v in edges[u] { parent[v] = u; push_u64(mut q, v); acc = acc + v }; acc }", ".bfs_step")?
+    let c1 = fsh_counts(t1, f1)
+    assert c1.buf_slices == 1 && c1.buf_slices_proved == 1
+    assert c1.buf_gets == 0
+    assert c1.slice_idx_checked == 0 && c1.slice_idx_proved >= 1
+    // Outer `edges[u]` remains bounds-checked once before the loop.
+    assert c1.buf_idx_checked >= 1
+    assert !fsh_buf_header_in_loop(f1)
+
+    // Store-only body (no call) also hoists the slice header and emits only the outer `edges[u]`
+    // and `parent[v] = u` bounds traps in LLVM IR (no inner `bg_trap_` or `bsl_trap_`).
+    let (t2, f2) = fsh_plan("fn sum_neighbors(edges: std.Vec<std.Vec<u64>>, u: u64, mut parent: std.Vec<u64>) -> u64 { let acc: u64 = 0u64; for v in edges[u] { parent[v] = u; acc = acc + v }; acc }", ".sum_neighbors")?
+    let c2 = fsh_counts(t2, f2)
+    assert c2.buf_slices == 1 && c2.buf_slices_proved == 1
+    assert c2.buf_gets == 0
+    assert c2.slice_idx_checked == 0 && c2.slice_idx_proved >= 1
+    assert c2.buf_idx_checked >= 1
+    assert !fsh_buf_header_in_loop(f2)
+    let ir2 = fsh_emit_nested_u64_ir(t2, f2, "fsh.sum_neighbors")?
+    assert std.text.count(ir2, "call void @__blood_trap_bounds") == 2u64
+    assert std.text.count(ir2, "\nidx_trap_") == 1u64
+    assert std.text.count(ir2, "\nbs_trap_") == 1u64
+    assert !ir2.contains("bg_trap_") && !ir2.contains("bg_ok_") && !ir2.contains("bsl_trap_")
+    assert ir2.contains("bsl_done_")
+
+    // Read-only body over `edges[u]` emits exactly 1 bounds trap (outer `edges[u]`) and 0 in loop.
+    let (t0, f0) = fsh_plan("fn sum_row(edges: std.Vec<std.Vec<u64>>, u: u64) -> u64 { let acc: u64 = 0u64; for v in edges[u] { acc = acc + v }; acc }", ".sum_row")?
+    let ir0 = fsh_emit_nested_u64_ir(t0, f0, "fsh.sum_row")?
+    assert std.text.count(ir0, "call void @__blood_trap_bounds") == 1u64
+    assert std.text.count(ir0, "\nidx_trap_") == 1u64
+    assert !ir0.contains("bs_trap_") && !ir0.contains("bg_trap_") && !ir0.contains("bg_ok_") && !ir0.contains("bsl_trap_")
+    assert ir0.contains("bsl_done_")
+
+    // Full BFS-shaped outer loop with conditional write and queue push keeps inner slice proved.
+    let (t3, f3) = fsh_plan("fn bfs(n: u64, edges: std.Vec<std.Vec<u64>>, mut parent: std.Vec<u64>, mut q: std.Vec<u64>) -> u64 { let acc: u64 = 0u64; for u in 0u64..n { for v in edges[u] { if parent[v] == n { parent[v] = u; push_u64(mut q, v) }; acc = acc + v } }; acc }", ".bfs")?
+    let c3 = fsh_counts(t3, f3)
+    assert c3.buf_slices == 1 && c3.buf_slices_proved == 1
+    assert c3.buf_gets == 1
+    assert c3.slice_idx_checked == 0 && c3.slice_idx_proved >= 1
+}
+
+test "for over mut struct field, local alias, indexed struct field, rvalue and scalar param Vec hoist proved BufSlice" {
+    let cases: Vec<(str, str)> = [
+        ("fn f(mut g: Pair) -> u64 { let a: u64 = 0u64; for v in g.xs { push_ys(mut g, v); a = a + v }; a }", ".f"),
+        ("fn f(edges: std.Vec<std.Vec<u64>>, u: u64, mut q: std.Vec<u64>) -> u64 { let row = edges[u]; let a: u64 = 0u64; for v in row { push_u64(mut q, v); a = a + v }; a }", ".f"),
+        ("fn f(nodes: std.Vec<Pair>, u: u64, mut q: std.Vec<u64>) -> u64 { let a: u64 = 0u64; for v in nodes[u].xs { push_u64(mut q, v); a = a + v }; a }", ".f"),
+        ("fn f(mut q: std.Vec<u64>) -> u64 { let a: u64 = 0u64; for v in make_row() { push_u64(mut q, v); a = a + v }; a }", ".f"),
+        ("fn f(xs: std.Vec<u64>, mut q: std.Vec<u64>) -> u64 { let a: u64 = 0u64; for v in xs { push_u64(mut q, v); a = a + v }; a }", ".f"),
+    ]
+    for (src, want) in cases {
+        let (types, f) = fsh_plan(src, want)?
+        let c = fsh_counts(types, f)
+        assert c.buf_slices == 1 && c.buf_slices_proved == 1
+        assert c.buf_gets == 0
+        assert c.slice_idx_checked == 0 && c.slice_idx_proved >= 1
+    }
+
+    // Borrowing loops over non-plain-bits `Vec` elements stay on `vec_get` so
+    // `check_element_origin` keeps lender attribution; consuming `for ... in move` loops use
+    // `ForDrain` (`buf_take`), not `vec_get`.
+    let non_scalar: Vec<(str, str, u64, bool)> = [
+        ("fn f(xs: std.Vec<str>) -> u64 { let a: u64 = 0u64; for s in xs { a = a + touch_str(s) }; a }", ".f", 0u64, false),
+        ("fn f(rows: std.Vec<std.Vec<str>>, u: u64) -> u64 { let a: u64 = 0u64; for s in rows[u] { a = a + touch_str(s) }; a }", ".f", 0u64, false),
+        ("fn f() -> u64 { let acts = make_acts(); let n: u64 = 0u64; for a in acts { match a { Act.Msg { payload } => { n = n + std.Vec.len<u64>(payload) }, Act.None => () } }; n }", ".f", 0u64, false),
+        ("fn f() -> u64 { let vals = make_act_pairs(); let n: u64 = 0u64; for (id, v) in vals { let _ = id; match v { Act.Msg { payload } => { n = n + std.Vec.len<u64>(payload) }, Act.None => () } }; n }", ".f", 0u64, false),
+        ("fn f() -> u64 { let vals = make_act_pairs(); let n: u64 = 0u64; for (id, v) in move vals { let _ = id; let xs: std.Vec<Act> = [Act.None, move v]; n = n + std.Vec.len<Act>(xs) }; n }", ".f", 0u64, true),
+        // Coercing `[Act.None, move v]` to `[Act]` emits one `BufSlice` in the body; the consuming loop uses `ForDrain` (`buf_take`), not `vec_get`.
+        ("fn f() -> u64 { let vals = make_act_pairs(); let n: u64 = 0u64; for (id, v) in move vals { let _ = id; n = n + read_acts([Act.None, move v]) }; n }", ".f", 1u64, true),
+        ("fn f() -> u64 { let acts = make_acts(); let n: u64 = 0u64; for a in acts { let b = a; match b { Act.Msg { payload } => { n = n + std.Vec.len<u64>(payload) }, Act.None => () } }; n }", ".f", 0u64, false),
+    ]
+    for (src, want, want_slices, want_drain) in non_scalar {
+        let (types, f) = fsh_plan(src, want)?
+        let c = fsh_counts(types, f)
+        // `IntrinsicId.BufTake` lowers to `BirOp.BufGet { take: true }`; borrowing `vec_get` never sets `take`.
+        let has_take = f.blocks.any(|b| b.insts.any(|inst| inst.op is compiler.BirOp.BufGet { take, .. } && take))
+        assert c.buf_slices == want_slices
+        assert has_take == want_drain
+        assert c.slice_idx_proved == 0u64 && c.slice_idx_checked == 0u64
+    }
+}
+
+test "for slice hoist preserves mutation soundness and aliased_loop_source diagnostics" {
+    let mut_param = blood.own.compile_probe_closed(std.text.concat(FSH_EXTRA, "fn bad(mut xs: std.Vec<u64>) -> u64 { for v in xs { std.Vec.push<u64>(mut xs, v) }; 0u64 }"), ".bad")?.verdict
+    let mut_local = blood.own.compile_probe_closed(std.text.concat(FSH_EXTRA, "fn bad() -> u64 { let xs = make_row(); for v in xs { std.Vec.push<u64>(mut xs, v) }; 0u64 }"), ".bad")?.verdict
+    let mut_field = blood.own.compile_probe_closed(std.text.concat(FSH_EXTRA, "fn bad(mut g: Pair) -> u64 { for v in g.xs { std.Vec.push<u64>(mut g.xs, v) }; 0u64 }"), ".bad")?.verdict
+    let mut_outer = blood.own.compile_probe_closed(std.text.concat(FSH_EXTRA, "fn bad(mut edges: std.Vec<std.Vec<u64>>, u: u64) -> u64 { for _ in edges[u] { std.Vec.push<std.Vec<u64>>(mut edges, std.Vec.new<u64>()) }; 0u64 }"), ".bad")?.verdict
+    let ok_break = blood.own.compile_probe_closed(std.text.concat(FSH_EXTRA, "fn ok(mut g: Pair) -> u64 { for v in g.xs { std.Vec.push<u64>(mut g.xs, v); break v } else { 0u64 } }"), ".ok")?.verdict
+    assert mut_param == "aliased_loop_source"
+    assert mut_local == "aliased_loop_source"
+    assert mut_field == "aliased_loop_source"
+    // `edges[u]` is spilled via `for_save` before `buf_slice`, so `check_loop_source_place` (one
+    // hop) stops at the preheader scratch local and `check_exclusive` refuses it as `live_view`.
+    assert mut_outer == "live_view"
+    assert ok_break == "accepted"
+}
+
+test "for slice hoist runtime handles empty, single-element, index-once, ZST, and neighbor-write walks" {
+    let edges: Vec<Vec<u64>> = [[], [2u64], [0u64, 1u64, 2u64]]
+    let parent: Vec<u64> = [99u64, 99u64, 99u64]
+    let sum0: u64 = 0u64
+    for v in edges[0] { parent[v] = 0u64; sum0 += v }
+    assert sum0 == 0u64 && parent[0] == 99u64
+    let sum1: u64 = 0u64
+    for v in edges[1] { parent[v] = 1u64; sum1 += v }
+    assert sum1 == 2u64 && parent[2] == 1u64
+    let sum2: u64 = 0u64
+    for v in edges[2] { parent[v] = 2u64; sum2 += v }
+    assert sum2 == 3u64 && parent[0] == 2u64 && parent[1] == 2u64 && parent[2] == 2u64
+
+    let calls: u64 = 2u64
+    let sum_once: u64 = 0u64
+    for v in edges[fsh_next_idx(mut calls)] { sum_once += v }
+    assert calls == 3u64 && sum_once == 3u64
+
+    let u: u64 = 2u64
+    let sum_mut_u: u64 = 0u64
+    for v in edges[u] { u = 99u64; sum_mut_u += v }
+    assert u == 99u64 && sum_mut_u == 3u64
+
+    let zst: Vec<Vec<()>> = [[], [(), ()]]
+    let zc: u64 = 0u64
+    for _ in zst[0] { zc += 1u64 }
+    for _ in zst[1] { zc += 1u64 }
+    assert zc == 2u64
+
+    let sum_rv: u64 = 0u64
+    for v in fsh_make_row() { sum_rv += v }
+    assert sum_rv == 12u64
+
+    let mv: Vec<str> = ["a", "bb"]
+    let ml: u64 = 0u64
+    for s in move mv { ml += s.len }
+    assert ml == 3u64
+}
+
+priv const FSH_COPY_EXTRA: str = "namespace std;\ntrait Discard {}\ntrait Clone {}\ntrait Copy {}\nnamespace std.tasks;\n@derive(Copy) struct CancelToken { priv cancel_addr: u64, priv parent_addr: u64 }\nnamespace p;\n@derive(Copy) struct Point { x: u64, y: u64 }\n@derive(Copy) struct DefId { raw: u64 }\n@derive(Copy) struct Empty {}\n@derive(Copy) enum Tag { A, B { v: u64 } }\n@derive(Copy) struct BoxedId<T> { raw: T }\ntype Pos = u64 where self > 0u64\nstruct PointPair { xs: std.Vec<Point>, ys: std.Vec<Point> }\nstruct Af { x: u64 }\n@derive(Copy) struct RefWrap { s: [u8] }\nfn make_points() -> std.Vec<Point> { let v = std.Vec.new<Point>(); std.buf_push<Point>(mut v.items, Point { x: 1u64, y: 2u64 }); v }\n"
+
+@derive(Copy)
+priv struct FshPoint { x: u64, y: u64 }
+
+@derive(Copy)
+priv enum FshTag { A, B { v: u64 } }
+
+@derive(Copy)
+priv struct FshEmpty {}
+
+priv fn fsh_copy_probe(src: str, want: str) -> blood.own.ProbeBody fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    blood.own.compile_probe_closed(std.text.concat(FSH_COPY_EXTRA, src), want)?
+}
+
+priv fn fsh_copy_plan(src: str, want: str) -> (Vec<compiler.BirTypeNode>, compiler.BirFunction) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, compiler.InvalidBir } {
+    let p = fsh_copy_probe(src, want)?
+    assert p.verdict == "accepted"
+    let checked = blood.own.check_body_full(p.cfg.clone(), p.env.clone(), p.callees.clone(), Option<u32>.None)?
+    let res = blood.link.plan_unit(checked, [], p.env.clone())?
+    (res.unit.types.clone(), res.function)
+}
+
+priv fn fsh_cfg_count_intrinsic(g: blood.cfg.Cfg, want: blood.intrinsics.IntrinsicId) -> u64 {
+    let n: u64 = 0u64
+    for op in g.ops.rows {
+        if op is blood.cfg.Op.Intrinsic { row, .. } && row == want { n += 1u64 }
+    }
+    n
+}
+
+priv fn fsh_assert_elem_reads_copy(src: str, want: str) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let p = fsh_copy_probe(src, want)?
+    assert p.verdict == "accepted"
+    let checked = blood.own.check_body_full(p.cfg.clone(), p.env.clone(), p.callees.clone(), Option<u32>.None)?
+    let seen: u64 = 0u64
+    for oi in 0..p.cfg.ops.rows.len() {
+        if p.cfg.ops.rows[oi] is blood.cfg.Op.Read { site, .. } {
+            let ui = blood.Ordinal.index(site)
+            let pl = p.cfg.places.rows[blood.Ordinal.index(p.cfg.uses.rows[ui].place)]
+            if pl.indexes() {
+                assert checked.mode.releases[ui] == blood.Release.Copy
+                seen += 1u64
+            }
+        }
+    }
+    assert seen >= 1u64
+}
+
+test "for over plain-bits Copy Vec elements hoists proved BufSlice and lowers indexed reads to Release.Copy" {
+    let hoisted: Vec<(str, str)> = [
+        ("fn f(xs: std.Vec<Point>) -> u64 { let a: u64 = 0u64; for p in xs { a = a + p.x + p.y }; a }", ".f"),
+        ("fn f(xs: std.Vec<DefId>) -> u64 { let a: u64 = 0u64; for id in xs { a = a + id.raw }; a }", ".f"),
+        ("fn f(xs: std.Vec<Tag>) -> u64 { let a: u64 = 0u64; for t in xs { match t { Tag.A => { a = a + 1u64 }, Tag.B { v } => { a = a + v } } }; a }", ".f"),
+        ("fn f(xs: std.Vec<(u64, u64)>) -> u64 { let a: u64 = 0u64; for (x, y) in xs { a = a + x + y }; a }", ".f"),
+        ("fn f(xs: std.Vec<[u64; 2]>) -> u64 { let a: u64 = 0u64; for arr in xs { a = a + arr[0] + arr[1] }; a }", ".f"),
+        ("fn f(xs: std.Vec<BoxedId<u64>>) -> u64 { let a: u64 = 0u64; for b in xs { a = a + b.raw }; a }", ".f"),
+        ("fn f(xs: std.Vec<Pos>) -> u64 { let a: u64 = 0u64; for _ in xs { a = a + 1u64 }; a }", ".f"),
+        ("fn f(xs: std.Vec<Empty>) -> u64 { let a: u64 = 0u64; for _ in xs { a = a + 1u64 }; a }", ".f"),
+        ("fn f(xs: std.Vec<Point>) -> u64 { let a: u64 = 0u64; for p in xs { let q = move p; a = a + q.x + q.y }; a }", ".f"),
+        ("fn f(xs: std.Vec<Tag>) -> u64 { let a: u64 = 0u64; for t in xs { match move t { Tag.A => { a = a + 1u64 }, Tag.B { v } => { a = a + v } } }; a }", ".f"),
+    ]
+    for (src, want) in hoisted {
+        let (types, f) = fsh_copy_plan(src, want)?
+        let c = fsh_counts(types, f)
+        assert c.buf_slices == 1 && c.buf_slices_proved == 1
+        assert c.buf_gets == 0
+        assert c.slice_idx_checked == 0 && c.slice_idx_proved >= 1
+        assert !fsh_buf_header_in_loop(f)
+    }
+
+    // Explicit `move` of the binder still picks `Release.Copy` (never `Release.Take`) on the
+    // slice-element read, so plain-bits structs and enums never trigger `BorrowedWrite`.
+    fsh_assert_elem_reads_copy("fn f(xs: std.Vec<Point>) -> u64 { let a: u64 = 0u64; for p in xs { let q = move p; a = a + q.x + q.y }; a }", ".f")?
+    fsh_assert_elem_reads_copy("fn f(xs: std.Vec<Tag>) -> u64 { let a: u64 = 0u64; for t in xs { match move t { Tag.A => { a = a + 1u64 }, Tag.B { v } => { a = a + v } } }; a }", ".f")?
+
+    // Consuming `for p in move xs` over a `Copy` element stays on `ForDrain` (`buf_take`).
+    let drain = fsh_copy_probe("fn f(move xs: std.Vec<Point>) -> u64 { let a: u64 = 0u64; for p in move xs { a = a + p.x + p.y }; a }", ".f")?
+    assert drain.verdict == "accepted"
+    assert fsh_cfg_count_intrinsic(drain.cfg, blood.intrinsics.IntrinsicId.BufSlice) == 0u64
+    assert fsh_cfg_count_intrinsic(drain.cfg, blood.intrinsics.IntrinsicId.BufTake) >= 1u64
+}
+
+test "for over affine, reference, fn, scope-ref, and generic Copy Vec elements stays on vec_get" {
+    let not_hoisted: Vec<(str, str)> = [
+        ("fn f(xs: std.Vec<Af>) -> u64 { let a: u64 = 0u64; for x in xs { a = a + x.x }; a }", ".f"),
+        ("fn f(xs: std.Vec<[u8]>) -> u64 { let a: u64 = 0u64; for s in xs { a = a + s.len }; a }", ".f"),
+        ("fn f(xs: std.Vec<view str>) -> u64 { let a: u64 = 0u64; for s in xs { a = a + s.len }; a }", ".f"),
+        ("fn f(xs: std.Vec<RefWrap>) -> u64 { let a: u64 = 0u64; for w in xs { a = a + w.s.len }; a }", ".f"),
+        ("fn f(xs: std.Vec<BoxedId<str>>) -> u64 { let a: u64 = 0u64; for b in xs { a = a + b.raw.len }; a }", ".f"),
+        ("fn f(xs: std.Vec<BoxedId<view str>>) -> u64 { let a: u64 = 0u64; for b in xs { a = a + b.raw.len }; a }", ".f"),
+        ("fn f(xs: std.Vec<fn(u64) -> u64>) -> u64 { let a: u64 = 0u64; for _ in xs { a = a + 1u64 }; a }", ".f"),
+        ("fn f(xs: std.Vec<std.tasks.CancelToken>) -> u64 { let a: u64 = 0u64; for _ in xs { a = a + 1u64 }; a }", ".f"),
+    ]
+    for (src, want) in not_hoisted {
+        let (types, f) = fsh_copy_plan(src, want)?
+        let c = fsh_counts(types, f)
+        assert c.buf_slices == 0u64
+        assert c.slice_idx_proved == 0u64 && c.slice_idx_checked == 0u64
+    }
+
+    // Rigid `T: std.Copy` may instantiate to a view or slice, so it stays on `vec_get`.
+    // Inspect the checked CFG directly because `plan_unit` rejects unmonomorphized `TyNode.Param`.
+    let generic_cases: Vec<(str, str)> = [
+        ("fn g<T: std.Copy>(xs: std.Vec<T>) -> u64 { let a: u64 = 0u64; for x in xs { let _ = x; a = a + 1u64 }; a }", ".g"),
+        ("fn g<T: std.Copy>(xs: std.Vec<BoxedId<T>>) -> u64 { let a: u64 = 0u64; for x in xs { let _ = x; a = a + 1u64 }; a }", ".g"),
+    ]
+    for (src, want) in generic_cases {
+        let p = fsh_copy_probe(src, want)?
+        assert p.verdict == "accepted"
+        assert fsh_cfg_count_intrinsic(p.cfg, blood.intrinsics.IntrinsicId.BufSlice) == 0u64
+        assert fsh_cfg_count_intrinsic(p.cfg, blood.intrinsics.IntrinsicId.BufGet) >= 1u64
+    }
+}
+
+test "for slice hoist preserves mutation soundness for plain-bits Vec<Point>" {
+    let mut_param = fsh_copy_probe("fn bad(mut xs: std.Vec<Point>) -> u64 { for p in xs { std.Vec.push<Point>(mut xs, p) }; 0u64 }", ".bad")?.verdict
+    let mut_local = fsh_copy_probe("fn bad() -> u64 { let xs = make_points(); for p in xs { std.Vec.push<Point>(mut xs, p) }; 0u64 }", ".bad")?.verdict
+    let mut_field = fsh_copy_probe("fn bad(mut g: PointPair) -> u64 { for p in g.xs { std.Vec.push<Point>(mut g.xs, p) }; 0u64 }", ".bad")?.verdict
+    let mut_outer = fsh_copy_probe("fn bad(mut rows: std.Vec<std.Vec<Point>>, u: u64) -> u64 { for _ in rows[u] { std.Vec.push<std.Vec<Point>>(mut rows, std.Vec.new<Point>()) }; 0u64 }", ".bad")?.verdict
+    let ok_break = fsh_copy_probe("fn ok(mut g: PointPair) -> u64 { for p in g.xs { std.Vec.push<Point>(mut g.xs, p); break p.x } else { 0u64 } }", ".ok")?.verdict
+    assert mut_param == "aliased_loop_source"
+    assert mut_local == "aliased_loop_source"
+    assert mut_field == "aliased_loop_source"
+    assert mut_outer == "live_view"
+    assert ok_break == "accepted"
+}
+
+test "for slice hoist runtime handles Vec<Point> empty, single, multiple, move binder, and neighbor-write walks" {
+    let empty: Vec<FshPoint> = []
+    let sum0: u64 = 0u64
+    for p in empty { sum0 += p.x + p.y }
+    assert sum0 == 0u64
+
+    let single: Vec<FshPoint> = [FshPoint { x: 10u64, y: 20u64 }]
+    let sum1: u64 = 0u64
+    for p in single { sum1 += p.x + p.y }
+    assert sum1 == 30u64
+
+    let many: Vec<FshPoint> = [FshPoint { x: 0u64, y: 11u64 }, FshPoint { x: 2u64, y: 33u64 }, FshPoint { x: 1u64, y: 22u64 }]
+    let sum_many: u64 = 0u64
+    let out: Vec<u64> = [0u64, 0u64, 0u64]
+    for p in many {
+        let q = move p
+        out[q.x] = q.y
+        sum_many += q.x + q.y
+    }
+    assert sum_many == 69u64 && out[0] == 11u64 && out[1] == 22u64 && out[2] == 33u64
+
+    let rows: Vec<Vec<FshPoint>> = [[], [FshPoint { x: 1u64, y: 7u64 }, FshPoint { x: 0u64, y: 5u64 }]]
+    let nbr: Vec<u64> = [0u64, 0u64]
+    let rsum: u64 = 0u64
+    for p in rows[1] {
+        nbr[p.x] = p.y
+        rsum += p.y
+    }
+    assert rsum == 12u64 && nbr[0] == 5u64 && nbr[1] == 7u64
+
+    let tags: Vec<FshTag> = [FshTag.A, FshTag.B { v: 41u64 }]
+    let tsum: u64 = 0u64
+    for t in tags {
+        match move t {
+            FshTag.A => { tsum += 1u64 }
+            FshTag.B { v } => { tsum += v }
+        }
+    }
+    assert tsum == 42u64
+
+    let zs: Vec<FshEmpty> = [FshEmpty {}, FshEmpty {}]
+    let zc: u64 = 0u64
+    for _ in zs { zc += 1u64 }
+    assert zc == 2u64
+}

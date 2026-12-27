@@ -1,0 +1,2429 @@
+name: Compiler release archives
+run-name: "${{ github.event_name == 'workflow_dispatch' && inputs.publish && format('Compiler release publish {0}', inputs.tag || '(missing tag)') || (github.event_name == 'workflow_dispatch' && 'Compiler release check' || format('Compiler release: {0}', github.event.pull_request.title)) }}"
+
+# Builds, gates, and (on explicit workflow_dispatch from dev/production with publish=true) publishes
+# immutable Linux x86_64, Linux arm64 (cross-compiled from Linux x86_64 unless
+# include_linux_arm64=false), macOS arm64, and Windows x86_64 (experimental in 0.x, built via
+# windows.yml cold-bootstrap unless include_windows=false) compiler archives from this checkout,
+# then opens a 1-file PR updating .github/release/seed.json for /.github/ CODEOWNERS approval.
+#
+#   pull_request                 builds, gates and uploads Actions artifacts only (no publish)
+#   workflow_dispatch            publish=false (default) builds and gates artifacts only;
+#                                publish=true with tag=v<BLOOD_VERSION> on dev/production publishes
+#                                the immutable GitHub release and optionally opens ci/seed-v<version>.
+#                                Pass include_windows=false to omit blood-<ver>-windows-x86_64.zip.
+#
+# Build jobs run repository code with read-only permissions (contents: read; plan also takes
+# actions: read to inspect prior BINSEC/Rel receipts) and no
+# environment, secrets, id-token or shared caches. They report their archive and SHA256SUMS.txt
+# digests as job outputs. The `publish` and `seed-pr` jobs run in the `release` environment
+# (restricted to main), sparse-check out only .github/release/ at github.sha, run only those
+# reviewed scripts, verify every digest against the upstream job outputs, and treat artifacts
+# strictly as data. Existing tags and releases are never deleted, moved or overwritten
+# (docs/releasing.md).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - .github/release/compiler-*.sh
+      - .github/release/lib.sh
+      - .github/release/seed.json
+      - .github/release/seed.sh
+      - .github/workflows/compiler-release.yml
+      - .github/workflows/windows.yml
+      - apps/bdev/package.blood
+      - compiler/drive_core/link_policy.blood
+      - compiler/ir/version.blood
+      - compiler/llvm/crypto/**
+      - "!compiler/llvm/crypto/**/*_tests.blood"
+      - releases/pending/**
+      - tools/bootstrap-members.txt
+      - tools/build-linux-compiler-release.sh
+      - tools/check-packaged-std.sh
+      - tools/check-release-tarball.sh
+      - tools/check-release-tarball-test.sh
+      - tools/install/package-windows.ps1
+      - tools/linux-glibc228-compat.c
+      - tools/prepare-almalinux8-sysroot.sh
+      - tools/smoke-linux-compiler-release.sh
+      - tools/smoke-real-pkg.sh
+      - tools/stage-bootstrap-ws.sh
+      - tools/stage-compiler-share-test.sh
+      - tools/stage-compiler-share.sh
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish immutable GitHub release v<BLOOD_VERSION> from main (default: build & gate artifacts only)"
+        type: boolean
+        required: false
+        default: false
+      tag:
+        description: "Release tag vX.Y.Z to confirm when publish is true (must match v<BLOOD_VERSION>)"
+        type: string
+        required: false
+        default: ""
+      open_seed_pr:
+        description: "Open a 1-file PR updating .github/release/seed.json after publishing"
+        type: boolean
+        required: false
+        default: true
+      include_linux_arm64:
+        description: "Include Linux arm64 (aarch64-unknown-linux-gnu) compiler archive"
+        type: boolean
+        required: false
+        default: true
+      include_windows:
+        description: "Include Windows x86_64 (experimental in 0.x) compiler archive"
+        type: boolean
+        required: false
+        default: true
+      release_sha:
+        description: "Optional 40-hex ancestor commit SHA on this ref to release (default: HEAD)"
+        type: string
+        required: false
+        default: ""
+      force_binsec:
+        description: "Always run the full sharded BINSEC/Rel gate even on unchanged private seed-only cuts"
+        type: boolean
+        required: false
+        default: false
+      mirror_tag:
+        description: "Mirror an already-published GitHub release tag vX.Y.Z on anomalyco/blood to Anomaly Releases (skips build and GitHub publish)"
+        type: string
+        required: false
+        default: ""
+      initial_release:
+        description: "Treat as initial public release (skip --fetch-prev; writes '# initial release' api-diff.txt; only valid with publish=false)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compiler-release-${{ github.event_name == 'pull_request' && github.ref || format('dispatch-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BUILDER_IMAGE: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+  DEBIAN12_IMAGE: debian:12@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
+  UBUNTU2204_IMAGE: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+  ALMALINUX9_IMAGE: almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
+  ALMALINUX8_IMAGE: almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
+  # linux/arm64 child manifest digests from the four pinned multi-arch indexes above (avoids
+  # Docker refusing to overwrite a cached amd64 index digest on the same runner).
+  DEBIAN12_ARM64_IMAGE: debian:12@sha256:4184f9eb21de4caff3f5437c44cabdd00732da98610ea65135159cba2d9d31dc
+  UBUNTU2204_ARM64_IMAGE: ubuntu:22.04@sha256:2926e8e6ef0b816e19849e33ccc728c72b921a428286e6595d52fa92c5716626
+  ALMALINUX9_ARM64_IMAGE: almalinux:9@sha256:bdf7eb2a14ecc124e9266dce40c2dcbb6aab8da0e4ef5eaa0f99b580d63b2f38
+  ALMALINUX8_ARM64_IMAGE: almalinux:8@sha256:34a85f19e05e28243249d45dd3842621741a43b110865ca80575c9b4e083cc29
+  BINSEC_IMAGE: binsec/binsec@sha256:09b9e4387d108777ded752dbb6ba3887dff2126656563c03db8c464e55bcd819
+  BINSEC_IMAGE_GID: "1001"
+  # Must match crypto-binsec-shard's matrix, /6 job name, and -of-6 artifact pattern (asserted below).
+  BINSEC_SHARDS: "6"
+  WYCHEPROOF_REV: cb2308fa39a7451e03405ef4796d62dc9924d82d
+  LIMBO_REV: 5a527272010712a5f27ba70eaacb3cc3e72f30cd
+  LIMBO_SHA256: 5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540
+
+jobs:
+  plan:
+    name: Plan compiler release
+    if: (github.event_name != 'workflow_dispatch' || inputs.mirror_tag == '') && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      prev_tag: ${{ steps.plan.outputs.prev_tag }}
+      release_sha: ${{ steps.plan.outputs.release_sha }}
+      publish: ${{ steps.plan.outputs.publish }}
+      open_seed_pr: ${{ steps.plan.outputs.open_seed_pr }}
+      include_linux_arm64: ${{ steps.plan.outputs.include_linux_arm64 }}
+      include_windows: ${{ steps.plan.outputs.include_windows }}
+      binsec_run: ${{ steps.binsec_plan.outputs.run }}
+      binsec_base_sha: ${{ steps.binsec_plan.outputs.base_sha }}
+      binsec_base_run_id: ${{ steps.binsec_plan.outputs.base_run_id }}
+      binsec_reason: ${{ steps.binsec_plan.outputs.reason }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/release
+            compiler/ir
+            releases
+            skills/blood
+      - id: plan
+        name: Validate release plan and immutability
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_REPO_PRIVATE: ${{ toJSON(github.event.repository.private) }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_OPEN_SEED_PR: ${{ inputs.open_seed_pr }}
+          INPUT_INCLUDE_LINUX_ARM64: ${{ github.event_name == 'workflow_dispatch' && (inputs.include_linux_arm64 && 'true' || 'false') || 'true' }}
+          INPUT_INCLUDE_WINDOWS: ${{ github.event_name == 'workflow_dispatch' && (inputs.include_windows && 'true' || 'false') || 'true' }}
+          INPUT_RELEASE_SHA: ${{ inputs.release_sha }}
+          INITIAL_RELEASE: ${{ inputs.initial_release && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "$INITIAL_RELEASE" = true ] && [ "$INPUT_PUBLISH" = true ]; then
+            echo "::error::initial_release=true is only valid when publish=false." >&2
+            exit 1
+          fi
+          .github/release/compiler-plan.sh
+      - id: binsec_plan
+        name: Decide whether BINSEC/Rel can skip (fail-closed)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_REPO_OWNER: ${{ github.repository_owner }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          EVENT_REPO_PRIVATE: ${{ github.event.repository.private }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CUR_RUN_ID: ${{ github.run_id }}
+          RELEASE_SHA: ${{ steps.plan.outputs.release_sha }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          PUBLISH: ${{ steps.plan.outputs.publish }}
+          OPEN_SEED_PR: ${{ steps.plan.outputs.open_seed_pr }}
+          INPUT_OPEN_SEED_PR: ${{ inputs.open_seed_pr }}
+          INCLUDE_WINDOWS: ${{ steps.plan.outputs.include_windows }}
+          FORCE_BINSEC: ${{ inputs.force_binsec }}
+        run: |
+          set -euo pipefail
+
+          emit_out() {
+            local run_val=$1 base_sha=$2 base_run=$3 reason=$4
+            # Strip newlines so GitHub Actions single-line output syntax can never be injected.
+            reason=$(printf '%s' "$reason" | tr '\r\n' '  ')
+            {
+              printf 'run=%s\n' "$run_val"
+              printf 'base_sha=%s\n' "$base_sha"
+              printf 'base_run_id=%s\n' "$base_run"
+              printf 'reason=%s\n' "$reason"
+            } >> "$GITHUB_OUTPUT"
+            printf 'binsec_plan: run=%s base_run=%s base_sha=%s reason=%s\n' \
+              "$run_val" "${base_run:-none}" "${base_sha:-none}" "$reason"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf "\n- BINSEC/Rel plan: \`run=%s\` (%s)\n" "$run_val" "$reason" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+
+          run_full() {
+            emit_out true "" "" "$1"
+            exit 0
+          }
+
+          is_hex40() { [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]]; }
+          is_pos_int() { [[ "${1:-}" =~ ^[1-9][0-9]*$ ]]; }
+
+          is_ancestor() {
+            local anc=$1 head=$2 cmp
+            if ! is_hex40 "$anc" || ! is_hex40 "$head"; then return 1; fi
+            if [ "$anc" = "$head" ]; then return 0; fi
+            cmp=$(gh api "repos/${GH_REPO}/compare/${anc}...${head}" 2>/dev/null) || return 1
+            jq -e --arg anc "$anc" '
+              (.status == "ahead" or .status == "identical") and
+              .behind_by == 0 and
+              (.merge_base_commit.sha // "") == $anc
+            ' <<< "$cmp" >/dev/null 2>&1
+          }
+
+          # 1. Fail-closed eligibility checks: NEVER skip on public releases, anomalyco/blood,
+          # external repos/forks, non-seed publish cuts, or when force_binsec is requested.
+          if [ -n "${FORCE_BINSEC:-}" ] && [ "$FORCE_BINSEC" != "false" ]; then
+            run_full "force_binsec requested"
+          fi
+          if [ "${GH_REPO_OWNER:-}" != "anomalyco" ]; then
+            run_full "repository owner is not anomalyco"
+          fi
+          if ! [[ "${GH_REPO:-}" =~ ^anomalyco/[A-Za-z0-9._-]+$ ]] || [ "$GH_REPO" = "anomalyco/blood" ]; then
+            run_full "repository is not a private anomalyco repository"
+          fi
+          if [ "${EVENT_REPO_PRIVATE:-}" != "true" ]; then
+            run_full "event repository.private is not true"
+          fi
+          if ! [[ "${BINSEC_IMAGE:-}" =~ ^binsec/binsec@sha256:[0-9a-f]{64}$ ]]; then
+            run_full "invalid BINSEC_IMAGE digest pin"
+          fi
+          if ! is_hex40 "${EVENT_SHA:-}"; then
+            run_full "invalid or missing event sha"
+          fi
+          if ! is_hex40 "${RELEASE_SHA:-}"; then
+            run_full "invalid or missing release_sha"
+          fi
+          if ! is_pos_int "${CUR_RUN_ID:-}"; then
+            run_full "invalid current run_id"
+          fi
+          if [ -z "${GH_TOKEN:-}" ]; then
+            run_full "GH_TOKEN unavailable for baseline lookup"
+          fi
+
+          case "${EVENT_NAME:-}" in
+            workflow_dispatch)
+              if [ "${EVENT_REF:-}" != "refs/heads/dev" ] && [ "${EVENT_REF:-}" != "refs/heads/production" ]; then
+                run_full "workflow_dispatch outside refs/heads/dev or refs/heads/production"
+              fi
+              if [ "${PUBLISH:-}" = "true" ]; then
+                if [ "${OPEN_SEED_PR:-}" != "true" ] || [ "${INPUT_OPEN_SEED_PR:-}" != "true" ]; then
+                  run_full "publish run is not a seed-only cut (open_seed_pr != true)"
+                fi
+                if [ "${INCLUDE_WINDOWS:-}" != "false" ]; then
+                  run_full "publish run includes Windows archive (not Linux+macOS seed-only)"
+                fi
+                if ! [[ "${VERSION:-}" =~ ^0\.0\.[0-9]+$ ]]; then
+                  run_full "publish version ${VERSION:-unknown} is not a 0.0.x private seed"
+                fi
+              elif [ "${PUBLISH:-}" != "false" ]; then
+                run_full "ambiguous publish output"
+              fi
+              ;;
+            pull_request)
+              if [ "${PUBLISH:-}" != "false" ]; then
+                run_full "pull_request with publish != false"
+              fi
+              if [ "${PR_HEAD_REPO:-}" != "$GH_REPO" ] || [ "${PR_BASE_REF:-}" != "dev" ]; then
+                run_full "pull_request not targeting dev from same repository"
+              fi
+              ;;
+            *)
+              run_full "unsupported event ${EVENT_NAME:-unknown}"
+              ;;
+          esac
+
+          # Re-verify repository identity and privacy directly against the live GitHub API.
+          repo_json=$(gh api "repos/${GH_REPO}" 2>/dev/null) || \
+            run_full "failed to query repository visibility"
+          jq -e --arg repo "$GH_REPO" '
+            .private == true and
+            .visibility == "private" and
+            .full_name == $repo and
+            (.owner.login // "") == "anomalyco" and
+            .full_name != "anomalyco/blood"
+          ' <<< "$repo_json" >/dev/null 2>&1 || \
+            run_full "live repository visibility is not private"
+
+          # 2. Locate the most recent completed green `main` compiler-release.yml run whose
+          # BINSEC/Rel shards actually executed (skipping past skipped runs so skips never chain).
+          runs_json=$(gh api "repos/${GH_REPO}/actions/workflows/compiler-release.yml/runs?branch=dev&status=success&per_page=30" 2>/dev/null) || \
+            run_full "failed to query compiler-release.yml runs"
+          cands=$(jq -er --arg repo "$GH_REPO" --arg cur "$CUR_RUN_ID" '
+            [
+              (.workflow_runs // [])[]
+              | select(
+                  .status == "completed" and
+                  .conclusion == "success" and
+                  .head_branch == "dev" and
+                  (.event == "workflow_dispatch" or .event == "push") and
+                  (.head_repository.full_name // "") == $repo and
+                  ((.id | tostring) != $cur)
+                )
+              | {id, head_sha, created_at, run_attempt: (.run_attempt // 1)}
+            ] | sort_by([.created_at, .id]) | reverse
+          ' <<< "$runs_json" 2>/dev/null) || run_full "failed to parse compiler-release.yml runs"
+
+          cand_count=$(jq 'length' <<< "$cands" 2>/dev/null) || run_full "failed to count candidate runs"
+          if [ "$cand_count" -eq 0 ]; then
+            run_full "no completed green main compiler-release.yml baseline found"
+          fi
+
+          tmp_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/binsec-plan.XXXXXX")
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          # When a job-level `if:` skips a matrix job, GitHub emits one unexpanded job whose name
+          # keeps the literal matrix.shard expression; escaped backslashes keep it out of Actions
+          # expression syntax.
+          unexp_re='\ACrypto constant-time gate \(BINSEC/Rel shard \$\{\{ matrix\.shard \}\}/[1-9][0-9]*\)\z'
+
+          base_sha=""
+          base_head_sha=""
+          base_run_id=""
+          idx=0
+          while [ "$idx" -lt "$cand_count" ]; do
+            cid=$(jq -r ".[$idx].id" <<< "$cands")
+            chead=$(jq -r ".[$idx].head_sha" <<< "$cands")
+            ccreated=$(jq -r ".[$idx].created_at" <<< "$cands")
+            cattempt=$(jq -r ".[$idx].run_attempt" <<< "$cands")
+            if ! is_pos_int "$cid" || ! is_hex40 "$chead" || ! is_pos_int "$cattempt"; then
+              run_full "malformed candidate run metadata"
+            fi
+
+            jobs_json=$(gh api "repos/${GH_REPO}/actions/runs/${cid}/jobs?filter=latest&per_page=100" 2>/dev/null) || \
+              run_full "failed to query jobs for candidate run $cid"
+            job_state=$(jq -r --arg unexp_re "$unexp_re" --argjson catt "$cattempt" '
+              (.jobs // []) as $js
+              | if ((.total_count // 0) > 100) or (($js | length) != (.total_count // 0)) then "too_many"
+                else
+                  ($js | map(select(.name == "Crypto constant-time gate (BINSEC/Rel)"))) as $gate
+                  | ($js | map(select(.name | startswith("Crypto constant-time gate (BINSEC/Rel shard ")))) as $all_shard
+                  | ($all_shard | map(select(.name | test("\\ACrypto constant-time gate \\(BINSEC/Rel shard [1-9][0-9]*/[1-9][0-9]*\\)\\z")))) as $shards
+                  | ($all_shard | map(select(.name | test($unexp_re)))) as $unexp
+                  | if (($gate | length) != 1) or ($gate[0].status != "completed") or ($gate[0].conclusion != "success") then "bad_gate"
+                    elif ($all_shard | length) != (($shards | length) + ($unexp | length)) then "bad_shards"
+                    elif ($unexp | length) == 1 and ($shards | length) == 0 then
+                      if $unexp[0].status == "completed" and $unexp[0].conclusion == "skipped" then "skipped"
+                      else "bad_shards"
+                      end
+                    elif ($unexp | length) > 0 then "bad_shards"
+                    elif ($shards | length) == 0 then "legacy"
+                    elif ($shards | all(.status == "completed" and .conclusion == "skipped")) then "skipped"
+                    else
+                      ($gate[0].run_attempt // 0) as $gatt
+                      | ($shards | map(
+                          (.name | capture("\\ACrypto constant-time gate \\(BINSEC/Rel shard (?<i>[1-9][0-9]*)/(?<t>[1-9][0-9]*)\\)\\z"))
+                          + {status, conclusion, run_attempt: (.run_attempt // 0)}
+                        )) as $parsed
+                      | ($parsed[0].t | tonumber) as $tot
+                      | if (($gatt | type) == "number") and ($gatt == ($gatt | floor)) and ($gatt >= 1) and ($gatt <= $catt)
+                           and ($parsed | all(
+                             .status == "completed" and
+                             .conclusion == "success" and
+                             (.t | tonumber) == $tot and
+                             (.run_attempt | type) == "number" and
+                             .run_attempt == (.run_attempt | floor) and
+                             .run_attempt >= 1 and
+                             .run_attempt <= $gatt
+                           ))
+                           and (($parsed | length) == $tot)
+                           and (($parsed | map(.i | tonumber) | sort) == [range(1; $tot + 1)])
+                        then "executed:\($tot):\($gatt)"
+                        else "bad_shards"
+                        end
+                    end
+                end
+            ' <<< "$jobs_json" 2>/dev/null) || run_full "failed to evaluate jobs for candidate run $cid"
+
+            if [ "$job_state" = "skipped" ]; then
+              idx=$((idx + 1))
+              continue
+            fi
+            if ! [[ "$job_state" =~ ^executed:([1-9][0-9]*):([1-9][0-9]*)$ ]]; then
+              run_full "latest candidate main run $cid has non-reusable BINSEC/Rel state ($job_state)"
+            fi
+            shard_total=${BASH_REMATCH[1]}
+            gate_attempt=${BASH_REMATCH[2]}
+
+            # Reject ambiguous timestamp ties with a distinct head_sha.
+            tied=$(jq --arg ts "$ccreated" --arg h "$chead" '
+              [.[] | select(.created_at == $ts and .head_sha != $h)] | length
+            ' <<< "$cands" 2>/dev/null) || run_full "failed to check timestamp ties"
+            if [ "$tied" -ne 0 ]; then
+              run_full "ambiguous baseline: multiple green main runs share created_at $ccreated"
+            fi
+
+            # Verify the unique unexpired blood-binsec-receipt artifact pins release_sha and head_sha.
+            arts_json=$(gh api "repos/${GH_REPO}/actions/runs/${cid}/artifacts?per_page=100" 2>/dev/null) || \
+              run_full "failed to query artifacts for candidate run $cid"
+            art_info=$(jq -r '
+              (.artifacts // []) as $all
+              | if ((.total_count // 0) > 100) or (($all | length) != (.total_count // 0)) then "too_many"
+                else
+                  [$all[] | select(.name == "blood-binsec-receipt" and .expired == false)] as $a
+                  | if ($a | length) != 1 then "bad_count:\($a | length)"
+                    elif (($a[0].size_in_bytes // 0) <= 0 or ($a[0].size_in_bytes // 0) > 16384) then "bad_size"
+                    else "ok:\($a[0].id)"
+                    end
+                end
+            ' <<< "$arts_json" 2>/dev/null) || run_full "failed to inspect artifacts for candidate run $cid"
+            if ! [[ "$art_info" =~ ^ok:([1-9][0-9]*)$ ]]; then
+              run_full "candidate run $cid missing valid blood-binsec-receipt ($art_info)"
+            fi
+            art_id=${BASH_REMATCH[1]}
+
+            zip_path="$tmp_dir/receipt.zip"
+            gh api "repos/${GH_REPO}/actions/artifacts/${art_id}/zip" > "$zip_path" 2>/dev/null || \
+              run_full "failed to download blood-binsec-receipt from run $cid"
+            zip_bytes=$(wc -c < "$zip_path" | tr -d '[:space:]')
+            if ! is_pos_int "$zip_bytes" || [ "$zip_bytes" -gt 16384 ]; then
+              run_full "downloaded blood-binsec-receipt has unexpected size ($zip_bytes)"
+            fi
+            zip_entries=$(unzip -Z1 "$zip_path" 2>/dev/null) || \
+              run_full "failed to list blood-binsec-receipt zip entries"
+            if [ "$zip_entries" != "receipt.json" ]; then
+              run_full "blood-binsec-receipt zip contains unexpected entries"
+            fi
+            receipt_file="$tmp_dir/receipt.json"
+            rm -f "$receipt_file"
+            unzip -p "$zip_path" receipt.json 2>/dev/null | head -c 8193 > "$receipt_file" || \
+              run_full "failed to extract receipt.json from run $cid"
+            receipt_bytes=$(wc -c < "$receipt_file" | tr -d '[:space:]')
+            if ! is_pos_int "$receipt_bytes" || [ "$receipt_bytes" -gt 8192 ]; then
+              run_full "receipt.json exceeds 8192 bytes or is empty"
+            fi
+
+            cand_release_sha=$(jq -er \
+              --arg repo "$GH_REPO" \
+              --argjson cid "$cid" \
+              --argjson gatt "$gate_attempt" \
+              --arg chead "$chead" \
+              --arg img "$BINSEC_IMAGE" \
+              --argjson tot "$shard_total" '
+              select(
+                .schema_version == 1 and
+                .mode == "executed" and
+                .repository == $repo and
+                .run_id == $cid and
+                .run_attempt == $gatt and
+                .head_sha == $chead and
+                .binsec_image == $img and
+                .shards == $tot and
+                ((.unique_targets | type) == "number") and
+                (.unique_targets == (.unique_targets | floor)) and
+                (.unique_targets >= 4) and
+                ((.release_sha // "") | test("\\A[0-9a-f]{40}\\z"))
+              ) | .release_sha
+            ' "$receipt_file" 2>/dev/null) || \
+              run_full "receipt.json validation failed for candidate run $cid"
+
+            is_ancestor "$cand_release_sha" "$chead" || \
+              run_full "receipt release_sha $cand_release_sha is not an ancestor of run $cid head $chead"
+            is_ancestor "$cand_release_sha" "$RELEASE_SHA" || \
+              run_full "receipt release_sha $cand_release_sha is not an ancestor of target $RELEASE_SHA"
+
+            base_sha="$cand_release_sha"
+            base_head_sha="$chead"
+            base_run_id="$cid"
+            break
+          done
+
+          if [ -z "$base_sha" ]; then
+            run_full "no executed green main BINSEC/Rel baseline in last $cand_count runs"
+          fi
+
+          # 3. Compare exact cryptographic Git tree/blob OIDs (avoids /compare's silent 300-file
+          # truncation and detects renames, deletions, mode changes, and symlink substitutions).
+          path_tag() {
+            printf '%s' "$1" | sha256sum | awk '{print $1}'
+          }
+
+          dir_tree_oid() {
+            local sha=$1 dir=$2 dtag cache_f oid
+            dtag=$(path_tag "$dir")
+            cache_f="$tmp_dir/oid-${sha}-${dtag}"
+            if [ -s "$cache_f" ]; then
+              cat "$cache_f"
+              return 0
+            fi
+            oid=$(gh api "repos/${GH_REPO}/git/trees/${sha}:${dir}" --jq 'select((.tree | type) == "array") | .sha' 2>/dev/null) || return 1
+            is_hex40 "$oid" || return 1
+            printf '%s' "$oid" > "$cache_f"
+            printf '%s' "$oid"
+          }
+
+          ensure_parent_tree() {
+            local ep=$1 out_file=$2 trunc
+            if [ -s "$out_file" ]; then return 0; fi
+            gh api "$ep" > "$out_file" 2>/dev/null || return 1
+            trunc=$(jq -r 'if (.tree | type) == "array" and (.truncated // false) == false then "ok" else "bad" end' "$out_file" 2>/dev/null) || return 1
+            [ "$trunc" = "ok" ] || return 1
+          }
+
+          file_entry_id() {
+            local tree_file=$1 name=$2
+            jq -er --arg n "$name" '
+              [(.tree // [])[]
+                | select(.path == $n and .type == "blob" and (.mode == "100644" or .mode == "100755"))
+                | "\(.type):\(.mode):\(.sha)"]
+              | if length == 1 then .[0] else error("missing, non-regular, or duplicate") end
+            ' "$tree_file" 2>/dev/null
+          }
+
+          check_dir_same() {
+            local sha_a=$1 sha_b=$2 dir=$3 ctx=$4 a_oid b_oid
+            if [ "$sha_a" = "$sha_b" ]; then return 0; fi
+            a_oid=$(dir_tree_oid "$sha_a" "$dir") || run_full "failed to read tree $dir at $ctx baseline $sha_a"
+            b_oid=$(dir_tree_oid "$sha_b" "$dir") || run_full "failed to read tree $dir at $ctx target $sha_b"
+            if [ "$a_oid" != "$b_oid" ]; then
+              run_full "watched directory changed ($ctx): $dir"
+            fi
+          }
+
+          check_file_same() {
+            local sha_a=$1 sha_b=$2 parent=$3 fname=$4 ctx=$5 ptag ep_a ep_b f_a f_b e_a e_b label
+            if [ "$sha_a" = "$sha_b" ]; then return 0; fi
+            if [ -z "$parent" ]; then
+              ptag="root"
+              ep_a="repos/${GH_REPO}/git/trees/${sha_a}"
+              ep_b="repos/${GH_REPO}/git/trees/${sha_b}"
+              label="$fname"
+            else
+              ptag=$(path_tag "$parent")
+              ep_a="repos/${GH_REPO}/git/trees/${sha_a}:${parent}"
+              ep_b="repos/${GH_REPO}/git/trees/${sha_b}:${parent}"
+              label="${parent}/${fname}"
+            fi
+            f_a="$tmp_dir/tree-${sha_a}-${ptag}.json"
+            f_b="$tmp_dir/tree-${sha_b}-${ptag}.json"
+            ensure_parent_tree "$ep_a" "$f_a" || run_full "failed to read parent tree ${parent:-/} at $ctx baseline $sha_a"
+            ensure_parent_tree "$ep_b" "$f_b" || run_full "failed to read parent tree ${parent:-/} at $ctx target $sha_b"
+            e_a=$(file_entry_id "$f_a" "$fname") || run_full "missing or ambiguous watched file $label at $ctx baseline $sha_a"
+            e_b=$(file_entry_id "$f_b" "$fname") || run_full "missing or ambiguous watched file $label at $ctx target $sha_b"
+            if [ "$e_a" != "$e_b" ]; then
+              run_full "watched file changed ($ctx): $label"
+            fi
+          }
+
+          # Verify the executing workflow and .github/release at base_head_sha vs EVENT_SHA BEFORE
+          # checking base_sha == RELEASE_SHA, because workflow_dispatch executes this file (and
+          # `plan` checks out .github/release) from github.sha rather than an ancestor release_sha.
+          check_dir_same "$base_head_sha" "$EVENT_SHA" ".github/release" "executing-head"
+          check_file_same "$base_head_sha" "$EVENT_SHA" ".github/workflows" "compiler-release.yml" "executing-head"
+
+          if [ "$base_sha" = "$RELEASE_SHA" ]; then
+            emit_out false "$base_sha" "$base_run_id" "identical commit and executing workflow to executed main run $base_run_id"
+            exit 0
+          fi
+
+          # Watch every file and directory executed or compiled into the shipping Linux compiler,
+          # its pre-digest release checks, or the BINSEC/Rel harness.
+          watched_files=(
+            ":package.blood"
+            ".github/workflows:compiler-release.yml"
+            "tools:bootstrap-members.txt"
+            "tools:stage-bootstrap-ws.sh"
+            "tools:stage-compiler-share.sh"
+            "tools:stage-compiler-share-test.sh"
+            "tools:build-linux-compiler-release.sh"
+            "tools:linux-glibc228-compat.c"
+            "tools:prepare-almalinux8-sysroot.sh"
+            "tools:check-release-tarball.sh"
+            "tools:check-release-tarball-test.sh"
+            "tools:smoke-linux-compiler-release.sh"
+            "tools:smoke-real-pkg.sh"
+            "tools:check-packaged-std.sh"
+          )
+          for spec in "${watched_files[@]}"; do
+            parent=${spec%%:*}
+            fname=${spec#*:}
+            check_file_same "$base_sha" "$RELEASE_SHA" "$parent" "$fname" "release-tree"
+          done
+
+          watched_dirs=(
+            .github/release
+            std
+            compiler
+            pkg/tls
+            tools/binsec
+            apps/bdev
+            pkg/tar
+            pkg/toml
+          )
+          # Also include every member listed in tools/bootstrap-members.txt (already verified
+          # byte-identical between base_sha and RELEASE_SHA above) so new bootstrap deps are
+          # watched automatically.
+          bm_file="$tmp_dir/bootstrap-members.txt"
+          gh api -H "Accept: application/vnd.github.raw+json" \
+            "repos/${GH_REPO}/contents/tools/bootstrap-members.txt?ref=${RELEASE_SHA}" \
+            > "$bm_file" 2>/dev/null || run_full "failed to read tools/bootstrap-members.txt at $RELEASE_SHA"
+          bm_count=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            trimmed=${line#"${line%%[![:space:]]*}"}
+            case "$trimmed" in
+              "" | "#"*) continue ;;
+            esac
+            if ! [[ "$line" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] || [[ "/$line/" == *"/./"* ]] || [[ "/$line/" == *"/../"* ]]; then
+              run_full "invalid entry in tools/bootstrap-members.txt"
+            fi
+            seen=0
+            for existing in "${watched_dirs[@]}"; do
+              if [ "$existing" = "$line" ]; then seen=1; break; fi
+            done
+            if [ "$seen" -eq 0 ]; then watched_dirs+=("$line"); fi
+            bm_count=$((bm_count + 1))
+          done < "$bm_file"
+          if [ "$bm_count" -lt 2 ]; then
+            run_full "unexpectedly few entries in tools/bootstrap-members.txt ($bm_count)"
+          fi
+
+          for d in "${watched_dirs[@]}"; do
+            check_dir_same "$base_sha" "$RELEASE_SHA" "$d" "release-tree"
+          done
+
+          emit_out false "$base_sha" "$base_run_id" "all watched paths unchanged since executed main run $base_run_id ($base_sha)"
+
+  build:
+    name: Linux x86_64 compiler archive
+    needs: [plan]
+    runs-on: blacksmith-32vcpu-ubuntu-2404
+    timeout-minutes: 90
+    outputs:
+      manifest_digest: ${{ steps.digest.outputs.manifest_digest }}
+      archive_sha256: ${{ steps.digest.outputs.archive_sha256 }}
+      meta_manifest_digest: ${{ steps.digest.outputs.meta_manifest_digest }}
+      upgrade_sha256: ${{ steps.digest.outputs.upgrade_sha256 }}
+      api_diff_sha256: ${{ steps.digest.outputs.api_diff_sha256 }}
+      api_sigs_sha256: ${{ steps.digest.outputs.api_sigs_sha256 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.plan.outputs.release_sha }}
+          persist-credentials: false
+
+      - name: Exercise the archive gate controls
+        run: |
+          sh tools/check-release-tarball-test.sh
+          sh tools/stage-compiler-share-test.sh
+
+      - name: Prepare pinned AlmaLinux 8 glibc 2.28 sysroot
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/compiler-release"
+          mkdir -p "$scratch/logs" "$scratch/tmp"
+          tools/prepare-almalinux8-sysroot.sh "$scratch/sysroot-al8" > "$scratch/logs/sysroot.log" 2>&1
+          cat "$scratch/logs/sysroot.log"
+
+      - name: Fetch the pinned Linux Blood seed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/compiler-release"
+          mkdir -p "$scratch/logs"
+          RUNNER_TEMP="$scratch" .github/release/seed.sh linux-x86_64 > "$scratch/logs/seed.log" 2>&1
+          cat "$scratch/logs/seed.log"
+
+      - name: Fetch previous release signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PREV_TAG: ${{ needs.plan.outputs.prev_tag }}
+          INITIAL_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.initial_release && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "$INITIAL_RELEASE" = true ]; then
+            rm -rf "$RUNNER_TEMP/compiler-release/prev-sigs" && mkdir -p "$RUNNER_TEMP/compiler-release/prev-sigs" && : > "$RUNNER_TEMP/compiler-release/prev-sigs/none"
+          else
+            sh tools/stage-compiler-share.sh --fetch-prev \
+              --tag "$PREV_TAG" \
+              --repo "$GITHUB_WORKSPACE" \
+              --gh-repo "$GH_REPO" \
+              --out "$RUNNER_TEMP/compiler-release/prev-sigs" \
+              --allow-missing
+          fi
+
+      - name: Build, package and gate in a pinned Ubuntu 24.04 container
+        env:
+          REQUIRE_UPGRADE: ${{ needs.plan.outputs.publish == 'true' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/compiler-release"
+          docker run --rm --platform linux/amd64 \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            -e BLOOD_REQUIRE_UPGRADE="$REQUIRE_UPGRADE" \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" \
+            -v "$scratch:/scratch" \
+            "$BUILDER_IMAGE" sh -eu -c '
+              export DEBIAN_FRONTEND=noninteractive
+              trap "chown -R $HOST_UID:$HOST_GID /scratch" EXIT
+              apt-get update -qq > /scratch/logs/apt.log 2>&1
+              apt-get install -yqq --no-install-recommends clang lld llvm libclang-rt-dev binutils file gzip tar coreutils ca-certificates >> /scratch/logs/apt.log 2>&1
+              clang --version | head -n 1 > /scratch/logs/toolchain.log
+              ld.bfd --version | head -n 1 >> /scratch/logs/toolchain.log
+              ld.lld --version | head -n 1 >> /scratch/logs/toolchain.log
+              llvm-profdata --version | head -n 1 >> /scratch/logs/toolchain.log
+              readelf --version | head -n 1 >> /scratch/logs/toolchain.log
+              ldd --version | head -n 1 >> /scratch/logs/toolchain.log
+              export TMPDIR=/scratch/tmp
+              export BLOOD_JOBS=4
+              export BLOOD_RELEASE_LTO=thin
+              export BLOOD_RELEASE_PGO=1
+              export BLOOD_RELEASE_PROFDATA_OUT=/scratch/logs/blood.profdata
+              export BLOOD_PREV_SIGS_DIR=/scratch/prev-sigs
+              export BLOOD_META_OUT=/scratch/meta
+              rc=0
+              sh /workspace/tools/build-linux-compiler-release.sh /scratch/seed/blood /scratch/sysroot-al8 /scratch/dist > /scratch/logs/build.log 2>&1 || rc=$?
+              cat /scratch/logs/build.log
+              exit "$rc"
+            '
+
+      - name: Smoke packaged blood and blood-dev on debian:12, ubuntu:22.04, almalinux:9 and almalinux:8
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/compiler-release"
+          archive=$(basename "$(ls "$scratch"/dist/blood-*-linux-x86_64.tar.gz)")
+          for spec in "$DEBIAN12_IMAGE" "$UBUNTU2204_IMAGE" "$ALMALINUX9_IMAGE" "$ALMALINUX8_IMAGE"; do
+            name=${spec%%@*}
+            log_name=$(printf '%s' "$name" | tr ':' '_')
+            echo "== smoke $name ($spec) =="
+            docker run --rm --network none --platform linux/amd64 \
+              -e ARCHIVE="$archive" \
+              -v "$scratch:/scratch:ro" \
+              -v "$GITHUB_WORKSPACE:/workspace:ro" \
+              "$spec" sh -eu -c '
+                TMPDIR=/tmp sh /workspace/tools/smoke-linux-compiler-release.sh "/scratch/dist/$ARCHIVE"
+              ' 2>&1 | tee "$scratch/logs/smoke-$log_name.log"
+          done
+          cat "$scratch/dist/SHA256SUMS.txt"
+
+      # The packaged blood, unpacked outside the checkout, drives a real package (pkg/toml) through
+      # check, show --sig, map --sig, lint and cold/warm test plus a VM smoke against a fresh store;
+      # the warm loop must answer from the verdict cache under loose wall and peak-RSS ceilings.
+      - name: Restore LLVM 23 apt cache (same-repo PRs)
+        id: restore-apt
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/blood-apt
+          key: blood-apt-llvm23-ubuntu2404-v2
+      - name: Install clang-23 (native comptime)
+        env:
+          APT_OUTCOME: ${{ steps.restore-apt.outcome }}
+          APT_KEY: ${{ steps.restore-apt.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          installed() { for p in "$@"; do dpkg-query -W -f='${Status}\n' "$p" 2>/dev/null | grep -qx 'install ok installed' || return 1; done; }
+          if installed clang-23; then
+            clang-23 --version | head -1
+            exit 0
+          fi
+          if [ "$APT_OUTCOME" != success ] || [ -z "$APT_KEY" ]; then
+            rm -rf -- "$HOME/.cache/blood-apt"
+          fi
+          dpkg_ok=1
+          if [ "$APT_OUTCOME" = success ] && [ -n "$APT_KEY" ] && [ -d "$HOME/.cache/blood-apt/archives" ]; then
+            debs=()
+            for d in "$HOME"/.cache/blood-apt/archives/*.deb; do
+              if [ -f "$d" ] && ! installed "$(dpkg-deb -f "$d" Package)"; then debs+=("$d"); fi
+            done
+            if [ "${#debs[@]}" -gt 0 ] && ! sudo dpkg -i "${debs[@]}"; then dpkg_ok=0; fi
+          fi
+          if [ "$dpkg_ok" -ne 1 ] || ! installed clang-23; then
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
+              sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+            echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" |
+              sudo tee /etc/apt/sources.list.d/apt-llvm-23.list >/dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -f -yqq --no-install-recommends clang-23
+          fi
+          clang-23 --version | head -1
+      - name: Real-package gate (pkg/toml) on the packaged blood
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/compiler-release"
+          unpack="$RUNNER_TEMP/real-pkg-unpack"
+          trap 'chmod -R u+rwX "$unpack" 2>/dev/null || :; rm -rf "$unpack"' EXIT
+          chmod -R u+rwX "$unpack" 2>/dev/null || true
+          rm -rf "$unpack"
+          mkdir -p "$unpack"
+          tar -xzf "$scratch"/dist/blood-*-linux-x86_64.tar.gz -C "$unpack"
+          . .github/release/lib.sh
+          check_release_metadata_parity --allow-older-seed --root . --staged-skill "$unpack/share/skill/SKILL.md"
+          [ -x /usr/bin/time ] || { sudo apt-get update -qq && sudo apt-get install -yqq --no-install-recommends time; }
+          sh tools/smoke-real-pkg.sh "$unpack/blood" pkg/toml 2>&1 | tee "$scratch/logs/real-pkg.log"
+
+      - name: Test, compile and run a trivial program with packaged blood on debian:12
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/compiler-release"
+          archive=$(basename "$(ls "$scratch"/dist/blood-*-linux-x86_64.tar.gz)")
+          docker run --rm --platform linux/amd64 \
+            -e ARCHIVE="$archive" \
+            -v "$scratch:/scratch:ro" \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" \
+            "$DEBIAN12_IMAGE" sh -eu -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq >&2
+              apt-get install -y -qq --no-install-recommends clang-16 lld-16 >&2
+              TMPDIR=/tmp sh /workspace/tools/smoke-linux-compiler-release.sh --compile-run "/scratch/dist/$ARCHIVE"
+            ' 2>&1 | tee "$scratch/logs/native-debian_12.log"
+
+      - id: digest
+        name: Record Linux archive manifest digest
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/compiler-release/dist"
+          archive="blood-${VERSION}-linux-x86_64.tar.gz"
+          [ -f "$dist/$archive" ] && [ ! -L "$dist/$archive" ] || { echo "::error::Missing $dist/$archive"; exit 1; }
+          count=$(find "$dist" -maxdepth 1 -type f -name 'blood-*.tar.gz' | wc -l | tr -d ' ')
+          [ "$count" -eq 1 ] || { echo "::error::Expected 1 tarball in $dist, found $count"; exit 1; }
+          (cd "$dist" && sha256sum -c SHA256SUMS.txt)
+          echo "manifest_digest=$(sha256sum "$dist/SHA256SUMS.txt" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "archive_sha256=$(sha256sum "$dist/$archive" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          meta="$RUNNER_TEMP/compiler-release/meta"
+          for f in UPGRADE.md api-diff.txt api-sigs.tar.gz; do
+            [ -f "$meta/$f" ] && [ ! -L "$meta/$f" ] || { echo "::error::Missing or invalid $meta/$f"; exit 1; }
+          done
+          meta_entries=$(cd "$meta" && find . -mindepth 1 -maxdepth 1 | sed 's|^\./||' | LC_ALL=C sort)
+          expected_meta=$(printf '%s\n' UPGRADE.md api-diff.txt api-sigs.tar.gz | LC_ALL=C sort)
+          [ "$meta_entries" = "$expected_meta" ] || {
+            echo "::error::Unexpected files in $meta (expected: UPGRADE.md, api-diff.txt, api-sigs.tar.gz; got: $(tr '\n' ' ' <<< "$meta_entries"))"
+            exit 1
+          }
+          (cd "$meta" && sha256sum UPGRADE.md api-diff.txt api-sigs.tar.gz | LC_ALL=C sort -k2 > SHA256SUMS.txt)
+          (cd "$meta" && sha256sum -c SHA256SUMS.txt)
+          echo "meta_manifest_digest=$(sha256sum "$meta/SHA256SUMS.txt" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "upgrade_sha256=$(sha256sum "$meta/UPGRADE.md" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "api_diff_sha256=$(sha256sum "$meta/api-diff.txt" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "api_sigs_sha256=$(sha256sum "$meta/api-sigs.tar.gz" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Upload compiler release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-linux-x86_64-release
+          path: |
+            ${{ runner.temp }}/compiler-release/dist/blood-*-linux-x86_64.tar.gz
+            ${{ runner.temp }}/compiler-release/dist/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload release notes and API signatures
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-release-notes
+          path: |
+            ${{ runner.temp }}/compiler-release/meta/UPGRADE.md
+            ${{ runner.temp }}/compiler-release/meta/api-diff.txt
+            ${{ runner.temp }}/compiler-release/meta/api-sigs.tar.gz
+            ${{ runner.temp }}/compiler-release/meta/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload compiler release logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-linux-x86_64-logs
+          path: ${{ runner.temp }}/compiler-release/logs
+          if-no-files-found: warn
+          retention-days: 7
+
+  linux-arm64:
+    name: Linux arm64 compiler archive
+    needs: [plan]
+    if: needs.plan.outputs.include_linux_arm64 == 'true'
+    runs-on: blacksmith-32vcpu-ubuntu-2404
+    timeout-minutes: 90
+    outputs:
+      manifest_digest: ${{ steps.digest.outputs.manifest_digest }}
+      archive_sha256: ${{ steps.digest.outputs.archive_sha256 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.plan.outputs.release_sha }}
+          persist-credentials: false
+
+      - name: Fetch the pinned Linux Blood seed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/compiler-release-arm64"
+          mkdir -p "$scratch/logs" "$scratch/tmp"
+          env -u GITHUB_PATH RUNNER_TEMP="$scratch" .github/release/seed.sh linux-x86_64 > "$scratch/logs/seed.log" 2>&1
+          cat "$scratch/logs/seed.log"
+
+      - name: Enable QEMU binfmt_misc for linux/arm64 containers
+        run: |
+          set -euo pipefail
+          if [ ! -e /proc/sys/fs/binfmt_misc/register ]; then
+            sudo modprobe binfmt_misc 2>/dev/null || true
+            sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc || true
+          fi
+          binfmt_ready() {
+            [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] &&
+              grep -qx 'enabled' /proc/sys/fs/binfmt_misc/qemu-aarch64 2>/dev/null &&
+              grep -q '^flags:.*F' /proc/sys/fs/binfmt_misc/qemu-aarch64 2>/dev/null
+          }
+          if ! binfmt_ready; then
+            sudo apt-get update -qq
+            sudo apt-get install -yqq --no-install-recommends qemu-user-static
+            sudo /usr/lib/systemd/systemd-binfmt 2>/dev/null || true
+          fi
+          if ! binfmt_ready; then
+            [ -e /proc/sys/fs/binfmt_misc/register ] || {
+              echo "::error::/proc/sys/fs/binfmt_misc/register is unavailable on this runner." >&2
+              exit 1
+            }
+            [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || echo -1 | sudo tee /proc/sys/fs/binfmt_misc/qemu-aarch64 >/dev/null
+            if [ -x /usr/libexec/qemu-binfmt/aarch64-binfmt-P ]; then
+              interp=/usr/libexec/qemu-binfmt/aarch64-binfmt-P
+              flags=POCF
+            elif [ -x /usr/bin/qemu-aarch64-static ]; then
+              interp=/usr/bin/qemu-aarch64-static
+              flags=OCF
+            else
+              echo "::error::qemu-aarch64-static not found after installing qemu-user-static." >&2
+              exit 1
+            fi
+            printf ':qemu-aarch64:M::\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\xb7\\x00:\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:%s:%s\n' "$interp" "$flags" | sudo tee /proc/sys/fs/binfmt_misc/register >/dev/null
+          fi
+          cat /proc/sys/fs/binfmt_misc/qemu-aarch64
+          if ! got=$(docker run --rm --platform linux/arm64 "$ALMALINUX8_ARM64_IMAGE" uname -m) || [ "$got" != aarch64 ]; then
+            echo "::error::linux/arm64 container check failed (got '${got:-error}')." >&2
+            exit 1
+          fi
+          echo "qemu-aarch64 binfmt ok: $got"
+
+      - name: Prepare pinned AlmaLinux 8 glibc 2.28 aarch64 sysroot
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/compiler-release-arm64"
+          mkdir -p "$scratch/logs" "$scratch/tmp"
+          tools/prepare-almalinux8-sysroot.sh --arch aarch64 "$scratch/sysroot-al8-arm64" > "$scratch/logs/sysroot.log" 2>&1
+          cat "$scratch/logs/sysroot.log"
+
+      - name: Fetch previous release signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PREV_TAG: ${{ needs.plan.outputs.prev_tag }}
+          INITIAL_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.initial_release && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/compiler-release-arm64"
+          if [ "$INITIAL_RELEASE" = true ]; then
+            rm -rf "$scratch/prev-sigs" && mkdir -p "$scratch/prev-sigs" && : > "$scratch/prev-sigs/none"
+          else
+            sh tools/stage-compiler-share.sh --fetch-prev \
+              --tag "$PREV_TAG" \
+              --repo "$GITHUB_WORKSPACE" \
+              --gh-repo "$GH_REPO" \
+              --out "$scratch/prev-sigs" \
+              --allow-missing
+          fi
+
+      - name: Cross-build, package and gate in a pinned Ubuntu 24.04 container
+        env:
+          REQUIRE_UPGRADE: ${{ needs.plan.outputs.publish == 'true' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/compiler-release-arm64"
+          docker run --rm --platform linux/amd64 \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            -e BLOOD_REQUIRE_UPGRADE="$REQUIRE_UPGRADE" \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" \
+            -v "$scratch:/scratch" \
+            "$BUILDER_IMAGE" sh -eu -c '
+              export DEBIAN_FRONTEND=noninteractive
+              trap "chown -R $HOST_UID:$HOST_GID /scratch" EXIT
+              apt-get update -qq > /scratch/logs/apt.log 2>&1
+              apt-get install -yqq --no-install-recommends clang lld llvm binutils libc6-dev file gzip tar coreutils ca-certificates qemu-user libc6-arm64-cross >> /scratch/logs/apt.log 2>&1
+              clang --version | head -n 1 > /scratch/logs/toolchain.log
+              ld.lld --version | head -n 1 >> /scratch/logs/toolchain.log
+              llvm-strip --version | head -n 1 >> /scratch/logs/toolchain.log
+              qemu-aarch64 --version | head -n 1 >> /scratch/logs/toolchain.log
+              readelf --version | head -n 1 >> /scratch/logs/toolchain.log
+              export TMPDIR=/scratch/tmp
+              export BLOOD_JOBS=16
+              # Bootstrap a non-PGO Stage-1 host blood from the pinned seed so linux-arm64
+              # runs in parallel with linux-x86_64 instead of waiting ~18m;
+              # build-linux-compiler-release.sh builds native host blood-dev from its own staged bdev workspace.
+              mkdir -p /scratch/host-blood
+              sh /workspace/tools/stage-bootstrap-ws.sh /scratch/host-ws /workspace
+              if ! (cd /scratch/host-ws && BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0 BLOOD_CC=clang /scratch/seed/blood --db /scratch/host-db build blood.drive.main -o /scratch/host-blood/blood) > /scratch/logs/host-blood.log 2>&1; then
+                cat /scratch/logs/host-blood.log >&2
+                exit 1
+              fi
+              chmod +x /scratch/host-blood/blood
+              chmod -R u+rwX /scratch/host-ws /scratch/host-db 2>/dev/null || true
+              rm -rf /scratch/host-ws /scratch/host-db
+              export BLOOD_RELEASE_LTO=thin
+              export BLOOD_RELEASE_PGO=0
+              export BLOOD_PREV_SIGS_DIR=/scratch/prev-sigs
+              export BLOOD_HOST_BLOOD=/scratch/host-blood/blood
+              rc=0
+              sh /workspace/tools/build-linux-compiler-release.sh --target linux-arm64 /scratch/host-blood/blood /scratch/sysroot-al8-arm64 /scratch/dist > /scratch/logs/build.log 2>&1 || rc=$?
+              cat /scratch/logs/build.log
+              exit "$rc"
+            '
+
+      - name: Smoke packaged blood and blood-dev on debian:12, ubuntu:22.04, almalinux:9 and almalinux:8 (arm64)
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/compiler-release-arm64"
+          archive=$(basename "$(ls "$scratch"/dist/blood-*-linux-arm64.tar.gz)")
+          for spec in "$DEBIAN12_ARM64_IMAGE" "$UBUNTU2204_ARM64_IMAGE" "$ALMALINUX9_ARM64_IMAGE" "$ALMALINUX8_ARM64_IMAGE"; do
+            name=${spec%%@*}
+            log_name=$(printf '%s' "$name" | tr ':' '_')
+            echo "== smoke $name arm64 ($spec) =="
+            docker run --rm --network none --platform linux/arm64 \
+              -e ARCHIVE="$archive" \
+              -e VERSION="$VERSION" \
+              -v "$scratch:/scratch:ro" \
+              -v "$GITHUB_WORKSPACE:/workspace:ro" \
+              "$spec" sh -eu -c '
+                TMPDIR=/tmp sh /workspace/tools/smoke-linux-compiler-release.sh "/scratch/dist/$ARCHIVE" "$VERSION"
+              ' 2>&1 | tee "$scratch/logs/smoke-$log_name.log"
+          done
+          cat "$scratch/dist/SHA256SUMS.txt"
+
+      - name: Test, compile and run a trivial program with packaged blood on debian:12 (arm64)
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/compiler-release-arm64"
+          archive=$(basename "$(ls "$scratch"/dist/blood-*-linux-arm64.tar.gz)")
+          docker run --rm --platform linux/arm64 \
+            -e ARCHIVE="$archive" \
+            -e VERSION="$VERSION" \
+            -v "$scratch:/scratch:ro" \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" \
+            "$DEBIAN12_ARM64_IMAGE" sh -eu -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq >&2
+              apt-get install -y -qq --no-install-recommends clang-16 lld-16 >&2
+              TMPDIR=/tmp sh /workspace/tools/smoke-linux-compiler-release.sh --compile-run "/scratch/dist/$ARCHIVE" "$VERSION"
+            ' 2>&1 | tee "$scratch/logs/native-debian_12.log"
+
+      - id: digest
+        name: Record Linux arm64 archive manifest digest
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/compiler-release-arm64/dist"
+          archive="blood-${VERSION}-linux-arm64.tar.gz"
+          [ -f "$dist/$archive" ] && [ ! -L "$dist/$archive" ] || { echo "::error::Missing $dist/$archive"; exit 1; }
+          [ -f "$dist/SHA256SUMS.txt" ] && [ ! -L "$dist/SHA256SUMS.txt" ] || { echo "::error::Missing $dist/SHA256SUMS.txt"; exit 1; }
+          count=$(find "$dist" -maxdepth 1 -type f -name 'blood-*.tar.gz' | wc -l | tr -d ' ')
+          [ "$count" -eq 1 ] || { echo "::error::Expected 1 tarball in $dist, found $count"; exit 1; }
+          (cd "$dist" && sha256sum -c SHA256SUMS.txt)
+          staged_skill=$(mktemp)
+          trap 'rm -f "$staged_skill"' EXIT
+          tar -xOzf "$dist/$archive" share/skill/SKILL.md > "$staged_skill"
+          . .github/release/lib.sh
+          check_release_metadata_parity --allow-older-seed --root . --staged-skill "$staged_skill"
+          echo "manifest_digest=$(sha256sum "$dist/SHA256SUMS.txt" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "archive_sha256=$(sha256sum "$dist/$archive" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Upload compiler release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-linux-arm64-release
+          path: |
+            ${{ runner.temp }}/compiler-release-arm64/dist/blood-*-linux-arm64.tar.gz
+            ${{ runner.temp }}/compiler-release-arm64/dist/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload compiler release logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-linux-arm64-logs
+          path: ${{ runner.temp }}/compiler-release-arm64/logs
+          if-no-files-found: warn
+          retention-days: 7
+  macos:
+    name: macOS arm64 compiler archive
+    needs: [plan]
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 120
+    outputs:
+      manifest_digest: ${{ steps.digest.outputs.manifest_digest }}
+      archive_sha256: ${{ steps.digest.outputs.archive_sha256 }}
+    env:
+      BLOOD_THREADS: 2
+      BLOOD_JOBS: 2
+      COPYFILE_DISABLE: 1
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.plan.outputs.release_sha }}
+          persist-credentials: false
+          # Skip unrelated apps/* to keep the macOS checkout small; the seed loads only
+          # tools/bootstrap-members.txt via tools/stage-bootstrap-ws.sh.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/apps/*
+            /apps/bdev/
+      - name: Fetch the pinned macOS arm64 Blood seed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/release/seed.sh macos-arm64
+      - name: Fetch previous release signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PREV_TAG: ${{ needs.plan.outputs.prev_tag }}
+          INITIAL_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.initial_release && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "$INITIAL_RELEASE" = true ]; then
+            rm -rf "$RUNNER_TEMP/prev-sigs" && mkdir -p "$RUNNER_TEMP/prev-sigs" && : > "$RUNNER_TEMP/prev-sigs/none"
+          else
+            sh tools/stage-compiler-share.sh --fetch-prev \
+              --tag "$PREV_TAG" \
+              --repo "$GITHUB_WORKSPACE" \
+              --gh-repo "$GH_REPO" \
+              --out "$RUNNER_TEMP/prev-sigs" \
+              --allow-missing
+          fi
+      - name: Build, sign and seal with the shipping compiler
+        env:
+          EXPECTED_VERSION: ${{ needs.plan.outputs.version }}
+          REQUIRE_UPGRADE: ${{ needs.plan.outputs.publish == 'true' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = "Darwin arm64"
+          test -f apps/bdev/package.blood
+          unset BLOOD_LTO BLOOD_NO_LTO BLOOD_PGO_GENERATE BLOOD_PGO_USE LLVM_PROFILE_FILE
+          xcrun --find llvm-profdata >/dev/null
+          xcrun llvm-profdata --version | head -n 1
+          boot_ws="$RUNNER_TEMP/bootstrap-ws"
+          stage="$RUNNER_TEMP/stage"
+          rel_db="$RUNNER_TEMP/rel-db"
+          pgo_gen="$RUNNER_TEMP/blood-pgo-gen"
+          profraw="$RUNNER_TEMP/profraw"
+          profdata="$RUNNER_TEMP/blood.profdata"
+          train_db="$RUNNER_TEMP/train-db"
+          bdev_src="$RUNNER_TEMP/bdev-src"
+          bdev_db="$RUNNER_TEMP/bdev-db"
+          for d in "$stage" "$train_db" "$rel_db" "$profraw"; do
+            if [ -d "$d" ]; then chmod -R u+rwX "$d" 2>/dev/null || true; fi
+          done
+          rm -rf "$stage" "$rel_db" "$pgo_gen" "$profraw" "$profdata" "$train_db" "$bdev_src" "$bdev_db" "$RUNNER_TEMP/dist"
+          mkdir -p "$stage" "$profraw" "$bdev_src/pkg" "$bdev_src/apps" "$RUNNER_TEMP/dist"
+          sh tools/stage-bootstrap-ws.sh "$boot_ws"
+          (cd "$boot_ws" && BLOOD_STD_STORE=0 BLOOD_LTO=thin BLOOD_PGO_GENERATE="$profraw" blood --db "$rel_db" build blood.drive.main -o "$pgo_gen")
+          codesign --force --sign - --timestamp=none "$pgo_gen"
+          (cd "$boot_ws" && BLOOD_STD_STORE=0 BLOOD_CALLS=off BLOOD_CACHE_DIR="$train_db" LLVM_PROFILE_FILE="$profraw/blood-%p-%m.profraw" "$pgo_gen" check .)
+          profraw_count=$(find "$profraw" -maxdepth 1 -type f -name '*.profraw' -size +0c | wc -l | tr -d ' ')
+          test "$profraw_count" -ge 1
+          xcrun llvm-profdata merge -o "$profdata" "$profraw"/*.profraw
+          test -s "$profdata"
+          xcrun llvm-profdata show "$profdata" > "$RUNNER_TEMP/pgo-show.log"
+          cat "$RUNNER_TEMP/pgo-show.log"
+          pgo_funcs=$(awk -F': ' '/^Total functions:/ { gsub(/[^0-9]/, "", $2); print $2; exit }' "$RUNNER_TEMP/pgo-show.log")
+          pgo_max=$(awk -F': ' '/^Maximum function count:/ { gsub(/[^0-9]/, "", $2); print $2; exit }' "$RUNNER_TEMP/pgo-show.log")
+          test "${pgo_funcs:-0}" -gt 0
+          test "${pgo_max:-0}" -gt 0
+          (cd "$boot_ws" && BLOOD_STD_STORE=0 BLOOD_LTO=thin BLOOD_PGO_USE="$profdata" blood --db "$rel_db" build blood.drive.main -o "$stage/blood")
+          for d in "$train_db" "$rel_db" "$profraw"; do
+            if [ -d "$d" ]; then chmod -R u+rwX "$d" 2>/dev/null || true; fi
+          done
+          rm -rf "$pgo_gen" "$train_db" "$rel_db" "$profraw" "$profdata" "$RUNNER_TEMP/pgo-show.log"
+          nm "$stage/blood" > "$RUNNER_TEMP/blood.nm"
+          otool -l "$stage/blood" > "$RUNNER_TEMP/blood.otool"
+          if grep -q '__llvm_profile_' "$RUNNER_TEMP/blood.nm" || grep -q '__llvm_prf_' "$RUNNER_TEMP/blood.otool"; then
+            echo "::error::Staged blood contains LLVM profile instrumentation" >&2
+            exit 1
+          fi
+          rm -f "$RUNNER_TEMP/blood.nm" "$RUNNER_TEMP/blood.otool"
+          strip -x "$stage/blood"
+          printf 'blood size: %s bytes\n' "$(wc -c < "$stage/blood" | tr -d ' ')"
+          size "$stage/blood"
+          codesign --force --sign - --timestamp=none "$stage/blood"
+          codesign --verify --strict "$stage/blood"
+          version=$("$stage/blood" --json --version | jq -er '.version | select(test("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))')
+          test "$version" = "$EXPECTED_VERSION"
+          (cd "$boot_ws" && BLOOD_STD_STORE=0 "$stage/blood" build --std-store "$stage/std-store")
+          test -s "$stage/std-store/sysroot.k2"
+          chmod -R u+rwX,go+rX,go-w "$stage/std-store"
+          cp -R std "$bdev_src/std"
+          cp -R pkg/binfmt pkg/tar "$bdev_src/pkg/"
+          cp -R apps/bdev "$bdev_src/apps/bdev"
+          printf 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }\n' > "$bdev_src/workspace.blood"
+          (cd "$bdev_src" && BLOOD_STD_STORE=0 BLOOD_CACHE_DIR="$bdev_db" "$stage/blood" build bdev.main -o "$stage/blood-dev")
+          chmod 0755 "$stage/blood-dev"
+          strip -x "$stage/blood-dev"
+          codesign --force --sign - --timestamp=none "$stage/blood-dev"
+          codesign --verify --strict "$stage/blood-dev"
+          if [ ! -f THIRD-PARTY-NOTICES.md ] || [ -L THIRD-PARTY-NOTICES.md ]; then
+            echo "::error::missing THIRD-PARTY-NOTICES.md" >&2
+            exit 1
+          fi
+          cp LICENSE UNICODE-LICENSE.txt THIRD-PARTY-NOTICES.md "$stage/"
+          chmod 0644 "$stage/THIRD-PARTY-NOTICES.md"
+          stage_args=(--stage --root "$GITHUB_WORKSPACE" --version "$version" --bdev "$stage/blood-dev" --share-out "$stage/share" --readme-out "$stage/README.md" --prev-dir "$RUNNER_TEMP/prev-sigs")
+          if [ "$REQUIRE_UPGRADE" = 1 ]; then
+            stage_args+=(--require-upgrade)
+          fi
+          sh tools/stage-compiler-share.sh "${stage_args[@]}"
+          . .github/release/lib.sh
+          check_release_metadata_parity --allow-older-seed --root . --staged-skill "$stage/share/skill/SKILL.md"
+          archive="blood-$version-macos-arm64.tar.gz"
+          tar --format=pax --owner=0 --group=0 --numeric-owner --no-xattrs -czf "$RUNNER_TEMP/dist/$archive" \
+            -C "$stage" blood blood-dev std-store share LICENSE README.md THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt
+          sh tools/check-release-tarball.sh --strict --name blood --target macos-arm64 "$RUNNER_TEMP/dist/$archive"
+          cd "$RUNNER_TEMP/dist"
+          shasum -a 256 "$archive" > SHA256SUMS.txt
+      - name: Extract and run outside the source checkout
+        run: |
+          set -euo pipefail
+          unpack="$RUNNER_TEMP/unpack"
+          trap 'chmod -R u+rwX "$unpack" 2>/dev/null || :; rm -rf "$unpack" "$RUNNER_TEMP/unpack-home"' EXIT
+          chmod -R u+rwX "$unpack" 2>/dev/null || true
+          rm -rf "$unpack" "$RUNNER_TEMP/unpack-home"
+          mkdir "$unpack" "$RUNNER_TEMP/unpack-home"
+          cd "$unpack"
+          tar -xzf "$RUNNER_TEMP"/dist/blood-*-macos-arm64.tar.gz
+          codesign --verify --strict ./blood
+          codesign --verify --strict ./blood-dev
+          bdev_version=$(env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP/unpack-home" TMPDIR="$RUNNER_TEMP" ./blood-dev --version | head -n 1)
+          echo "blood-dev --version: $bdev_version"
+          case "$bdev_version" in
+            "bdev "* | "blood-dev "*) ;;
+            *) echo "unexpected blood-dev --version: $bdev_version" >&2; exit 1 ;;
+          esac
+          env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP/unpack-home" TMPDIR="$RUNNER_TEMP" ./blood-dev --help >/dev/null
+          sh "$GITHUB_WORKSPACE/tools/check-packaged-std.sh" "$PWD/blood"
+          sh "$GITHUB_WORKSPACE/tools/smoke-real-pkg.sh" "$PWD/blood" "$GITHUB_WORKSPACE/pkg/toml"
+          ./blood new hello
+          cd hello
+          ../blood --json check | jq -e '.ok and .route == "query-v2"'
+          ../blood test
+          ../blood build hello.main -o hello
+          result=$(./hello)
+          test "$result" = "hello from hello"
+      - id: digest
+        name: Record macOS archive manifest digest
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/dist"
+          archive="blood-${VERSION}-macos-arm64.tar.gz"
+          [ -f "$dist/$archive" ] && [ ! -L "$dist/$archive" ] || { echo "::error::Missing $dist/$archive"; exit 1; }
+          count=$(find "$dist" -maxdepth 1 -type f -name 'blood-*.tar.gz' | wc -l | tr -d ' ')
+          [ "$count" -eq 1 ] || { echo "::error::Expected 1 tarball in $dist, found $count"; exit 1; }
+          (cd "$dist" && shasum -a 256 -c SHA256SUMS.txt)
+          echo "manifest_digest=$(shasum -a 256 "$dist/SHA256SUMS.txt" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "archive_sha256=$(shasum -a 256 "$dist/$archive" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      - name: Upload compiler release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-macos-arm64-release
+          path: ${{ runner.temp }}/dist/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  crypto-binsec-shard:
+    name: Crypto constant-time gate (BINSEC/Rel shard ${{ matrix.shard }}/6)
+    needs: [plan, build]
+    if: >-
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.plan.outputs.binsec_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # Must match top-level env.BINSEC_SHARDS (verified against targets.tsv in `crypto-binsec`).
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.plan.outputs.release_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-linux-x86_64-release
+          path: ${{ runner.temp }}/linux-release
+      - name: Verify shipping compiler digest and unpack
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          MANIFEST_DIGEST: ${{ needs.build.outputs.manifest_digest }}
+          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          . .github/release/lib.sh
+          is_semver "$VERSION" || die "Invalid version: '$VERSION'."
+          is_sha256 "$MANIFEST_DIGEST" || die "Invalid manifest digest."
+          is_sha256 "$ARCHIVE_SHA256" || die "Invalid archive digest."
+          dir="$RUNNER_TEMP/linux-release"
+          archive="blood-${VERSION}-linux-x86_64.tar.gz"
+          expected_list=$(printf '%s\n%s\n' "SHA256SUMS.txt" "$archive" | LC_ALL=C sort)
+          actual_list=$(cd "$dir" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)
+          [ "$actual_list" = "$expected_list" ] || die "Unexpected files in linux release artifact."
+          [ -f "$dir/SHA256SUMS.txt" ] && [ ! -L "$dir/SHA256SUMS.txt" ] || die "SHA256SUMS.txt is not a regular file."
+          [ -f "$dir/$archive" ] && [ ! -L "$dir/$archive" ] || die "$archive is not a regular file."
+          [ "$(sha256_of "$dir/SHA256SUMS.txt")" = "$MANIFEST_DIGEST" ] || die "SHA256SUMS.txt digest mismatch."
+          cmp -s "$dir/SHA256SUMS.txt" <(printf '%s  %s\n' "$ARCHIVE_SHA256" "$archive") || die "SHA256SUMS.txt entry mismatch."
+          [ "$(sha256_of "$dir/$archive")" = "$ARCHIVE_SHA256" ] || die "$archive digest mismatch."
+          (cd "$dir" && sha256_check SHA256SUMS.txt) || die "Checksum verification failed."
+          unpack="$RUNNER_TEMP/shipping-blood"
+          if [ -d "$unpack" ]; then chmod -R u+rwX "$unpack" 2>/dev/null || true; fi
+          rm -rf "$unpack"
+          mkdir -p "$unpack"
+          tar -xzf "$dir/$archive" -C "$unpack"
+          if [ -d "$unpack/std-store" ] && [ ! -L "$unpack/std-store" ]; then
+            chmod -R u+rwX "$unpack/std-store"
+          fi
+          [ -f "$unpack/blood" ] && [ ! -L "$unpack/blood" ] || die "Archive did not unpack a regular blood binary."
+          chmod +x "$unpack/blood"
+      - name: Provision clang and lld
+        run: |
+          set -eu
+          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -yqq --no-install-recommends clang lld
+          fi
+      - name: Build driver, harness, and pull BINSEC image
+        env:
+          BLOOD_CPU: x86-64
+          BLOOD_LTO: off
+          SHARD_INDEX: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          blood="$RUNNER_TEMP/shipping-blood/blood"
+          rm -rf "$RUNNER_TEMP/binsec-bin" "$RUNNER_TEMP/binsec-out" "$RUNNER_TEMP/binsec-cache" "$RUNNER_TEMP/docker-pull.log"
+          mkdir -p "$RUNNER_TEMP/binsec-bin" "$RUNNER_TEMP/binsec-out"
+          # Overlap `docker pull` (~25s) with compiling `blood-binsec` and the harness inside this step.
+          (
+            for i in 1 2 3; do
+              docker pull "$BINSEC_IMAGE" && exit 0
+              [ "$i" -eq 3 ] && exit 1
+              sleep 5
+            done
+          ) >"$RUNNER_TEMP/docker-pull.log" 2>&1 &
+          pull_pid=$!
+          cleanup_pull() {
+            if kill -0 "$pull_pid" 2>/dev/null; then
+              kill "$pull_pid" 2>/dev/null || true
+              wait "$pull_pid" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_pull EXIT
+          # Run `blood-binsec` unit tests once (on shard 1); every shard runs `check-spec` and harness build/smoke.
+          if [ "$SHARD_INDEX" = "1" ]; then
+            (cd tools/binsec && BLOOD_CACHE_DIR="$RUNNER_TEMP/binsec-cache" "$blood" test && BLOOD_CACHE_DIR="$RUNNER_TEMP/binsec-cache" "$blood" build blood_binsec.main -o "$RUNNER_TEMP/binsec-bin/blood-binsec")
+          else
+            (cd tools/binsec && BLOOD_CACHE_DIR="$RUNNER_TEMP/binsec-cache" "$blood" build blood_binsec.main -o "$RUNNER_TEMP/binsec-bin/blood-binsec")
+          fi
+          chmod +x "$RUNNER_TEMP/binsec-bin/blood-binsec"
+          "$RUNNER_TEMP/binsec-bin/blood-binsec" check-spec
+          "$RUNNER_TEMP/binsec-bin/blood-binsec" build --blood "$blood" --bin "$RUNNER_TEMP/binsec-bin/harness"
+          if ! wait "$pull_pid"; then
+            echo "::error::Failed to pull $BINSEC_IMAGE" >&2
+            cat "$RUNNER_TEMP/docker-pull.log" >&2 || true
+            exit 1
+          fi
+          trap - EXIT
+      - name: Run BINSEC/Rel verification (shard)
+        id: verify
+        env:
+          BLOOD_CPU: x86-64
+          BLOOD_LTO: off
+          SHARD_INDEX: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          [ "$BINSEC_SHARDS" = "6" ] || { echo "::error::BINSEC_SHARDS ($BINSEC_SHARDS) must match the 6-shard matrix in compiler-release.yml." >&2; exit 1; }
+          [[ "$SHARD_INDEX" =~ ^[1-9][0-9]*$ ]] || { echo "invalid SHARD_INDEX" >&2; exit 1; }
+          [ "$SHARD_INDEX" -le "$BINSEC_SHARDS" ] || { echo "SHARD_INDEX exceeds BINSEC_SHARDS" >&2; exit 1; }
+          docker run --rm --network none --user "$(id -u):$(id -g)" --group-add "$BINSEC_IMAGE_GID" \
+            -e BLOOD_CPU -e BLOOD_LTO \
+            -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/binsec-bin:/bin-in:ro" -v "$RUNNER_TEMP/binsec-out:/out:rw" \
+            -w /src --entrypoint /bin-in/blood-binsec "$BINSEC_IMAGE" \
+            run --bin /bin-in/harness --out /out --summary-md /out/summary.md --shard "${SHARD_INDEX}/${BINSEC_SHARDS}" -- all
+      - name: Append step summary
+        if: always()
+        env:
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+        run: |
+          set -euo pipefail
+          if [ -s "$RUNNER_TEMP/binsec-out/summary.md" ]; then
+            cat "$RUNNER_TEMP/binsec-out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$VERIFY_OUTCOME" = "success" ]; then
+            echo "error: verify succeeded without summary.md" >&2; exit 1
+          fi
+          if [ "$VERIFY_OUTCOME" = "success" ]; then
+            [ -s "$RUNNER_TEMP/binsec-out/summary.json" ]
+            jq -e '.schema_version == 1 and .overall == "pass" and .failed == 0 and .passed >= 4' \
+              "$RUNNER_TEMP/binsec-out/summary.json" >/dev/null
+          fi
+      - name: Upload BINSEC shard logs and summary
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-linux-x86_64-binsec-logs-${{ matrix.shard }}-of-6
+          path: ${{ runner.temp }}/binsec-out
+          if-no-files-found: ${{ steps.verify.outcome == 'success' && 'error' || 'warn' }}
+          retention-days: 7
+          overwrite: true
+
+  crypto-binsec:
+    name: Crypto constant-time gate (BINSEC/Rel)
+    needs: [plan, build, crypto-binsec-shard]
+    if: >-
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.gate.outputs.mode }}
+    steps:
+      - name: Checkout targets.tsv for shard-coverage verification
+        if: needs.plan.outputs.binsec_run == 'true' && needs.crypto-binsec-shard.result == 'success'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.plan.outputs.release_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: tools/binsec/targets.tsv
+          sparse-checkout-cone-mode: false
+      - name: Download all BINSEC shard summaries
+        if: needs.plan.outputs.binsec_run == 'true' && needs.crypto-binsec-shard.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: blood-linux-x86_64-binsec-logs-*-of-6
+          path: ${{ runner.temp }}/binsec-shards
+          merge-multiple: false
+      - id: gate
+        name: Verify BINSEC/Rel shard coverage or fail-closed skip
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_REPO_OWNER: ${{ github.repository_owner }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          EVENT_REPO_PRIVATE: ${{ github.event.repository.private }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CUR_RUN_ID: ${{ github.run_id }}
+          CUR_RUN_ATTEMPT: ${{ github.run_attempt }}
+          RELEASE_SHA: ${{ needs.plan.outputs.release_sha }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          PUBLISH: ${{ needs.plan.outputs.publish }}
+          OPEN_SEED_PR: ${{ needs.plan.outputs.open_seed_pr }}
+          INPUT_OPEN_SEED_PR: ${{ inputs.open_seed_pr }}
+          INCLUDE_WINDOWS: ${{ needs.plan.outputs.include_windows }}
+          FORCE_BINSEC: ${{ inputs.force_binsec }}
+          BINSEC_RUN: ${{ needs.plan.outputs.binsec_run }}
+          BINSEC_BASE_SHA: ${{ needs.plan.outputs.binsec_base_sha }}
+          BINSEC_BASE_RUN_ID: ${{ needs.plan.outputs.binsec_base_run_id }}
+          BINSEC_REASON: ${{ needs.plan.outputs.binsec_reason }}
+          SHARD_RESULT: ${{ needs.crypto-binsec-shard.result }}
+        run: |
+          set -euo pipefail
+          die() { echo "::error::$*" >&2; exit 1; }
+          is_hex40() { [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]]; }
+          is_pos_int() { [[ "${1:-}" =~ ^[1-9][0-9]*$ ]]; }
+
+          is_hex40 "$EVENT_SHA" || die "Invalid github.sha."
+          is_hex40 "$RELEASE_SHA" || die "Invalid release_sha."
+          [ "$BINSEC_SHARDS" = "6" ] || die "BINSEC_SHARDS ($BINSEC_SHARDS) must match the 6-shard matrix in compiler-release.yml."
+          is_pos_int "$CUR_RUN_ID" || die "Invalid github.run_id."
+          is_pos_int "$CUR_RUN_ATTEMPT" || die "Invalid github.run_attempt."
+
+          if [ "$BINSEC_RUN" = "false" ]; then
+            [ "$SHARD_RESULT" = "skipped" ] || die "Expected skipped shards when binsec_run=false, got '$SHARD_RESULT'."
+            if [ -n "${FORCE_BINSEC:-}" ] && [ "$FORCE_BINSEC" != "false" ]; then
+              die "Refusing skip with force_binsec set."
+            fi
+            [ "$GH_REPO_OWNER" = "anomalyco" ] || die "Refusing BINSEC/Rel skip outside anomalyco."
+            if ! [[ "$GH_REPO" =~ ^anomalyco/[A-Za-z0-9._-]+$ ]] || [ "$GH_REPO" = "anomalyco/blood" ]; then
+              die "Refusing BINSEC/Rel skip outside a private anomalyco repository."
+            fi
+            [ "$EVENT_REPO_PRIVATE" = "true" ] || die "Refusing BINSEC/Rel skip on non-private repository."
+            is_hex40 "$BINSEC_BASE_SHA" || die "Missing/invalid baseline SHA for BINSEC/Rel skip."
+            is_pos_int "$BINSEC_BASE_RUN_ID" || die "Missing/invalid baseline run ID for BINSEC/Rel skip."
+            case "$EVENT_NAME" in
+              workflow_dispatch)
+                [ "$EVENT_REF" = "refs/heads/dev" ] || [ "$EVENT_REF" = "refs/heads/production" ] || die "Refusing workflow_dispatch skip outside refs/heads/dev or refs/heads/production."
+                if [ "$PUBLISH" = "true" ]; then
+                  if [ "$OPEN_SEED_PR" != "true" ] || [ "$INPUT_OPEN_SEED_PR" != "true" ]; then
+                    die "Refusing skip on non-seed publish."
+                  fi
+                  [ "$INCLUDE_WINDOWS" = "false" ] || die "Refusing skip on publish with Windows archive."
+                  [[ "$VERSION" =~ ^0\.0\.[0-9]+$ ]] || die "Refusing skip on non-0.0.x publish ($VERSION)."
+                elif [ "$PUBLISH" != "false" ]; then
+                  die "Unexpected publish value '$PUBLISH'."
+                fi
+                ;;
+              pull_request)
+                [ "$PUBLISH" = "false" ] || die "Refusing pull_request skip with publish != false."
+                if [ "$PR_HEAD_REPO" != "$GH_REPO" ] || [ "$PR_BASE_REF" != "dev" ]; then
+                  die "Refusing pull_request skip outside same-repo -> dev."
+                fi
+                ;;
+              *)
+                die "Refusing BINSEC/Rel skip on event '$EVENT_NAME'."
+                ;;
+            esac
+            repo_json=$(gh api "repos/${GH_REPO}" 2>/dev/null) || \
+              die "Failed to re-verify repository privacy."
+            jq -e --arg repo "$GH_REPO" '
+              .private == true and
+              .visibility == "private" and
+              .full_name == $repo and
+              (.owner.login // "") == "anomalyco" and
+              .full_name != "anomalyco/blood"
+            ' <<< "$repo_json" >/dev/null 2>&1 || \
+              die "Refusing skip: live repository is not private."
+
+            echo "mode=skipped" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Crypto constant-time gate (BINSEC/Rel) — skipped"
+              printf -- '- Reason: %s\n' "$BINSEC_REASON"
+              printf -- "- Baseline executed \`main\` run: \`%s\` (\`%s\`)\n" "$BINSEC_BASE_RUN_ID" "$BINSEC_BASE_SHA"
+              printf -- "- Note: no \`blood-binsec-receipt\` artifact is emitted on skipped runs, so future skips can never chain past a skip.\n"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          [ "$BINSEC_RUN" = "true" ] || die "Unexpected binsec_run value '$BINSEC_RUN'."
+          [ "$SHARD_RESULT" = "success" ] || die "BINSEC/Rel shards did not succeed (result='$SHARD_RESULT')."
+
+          [ -f "tools/binsec/targets.tsv" ] && [ ! -L "tools/binsec/targets.tsv" ] || die "Missing tools/binsec/targets.tsv."
+          root="$RUNNER_TEMP/binsec-shards"
+          [ -d "$root" ] || die "Missing downloaded shard directory."
+
+          expected_dirs=$(for k in $(seq 1 "$BINSEC_SHARDS"); do printf 'blood-linux-x86_64-binsec-logs-%s-of-%s\n' "$k" "$BINSEC_SHARDS"; done | LC_ALL=C sort)
+          actual_dirs=$(cd "$root" && find . -mindepth 1 -maxdepth 1 | sed 's|^\./||' | LC_ALL=C sort)
+          [ "$actual_dirs" = "$expected_dirs" ] || die "Shard artifact directory set mismatch."
+
+          work="$RUNNER_TEMP/binsec-gate-work"
+          rm -rf "$work" "$RUNNER_TEMP/binsec-receipt"
+          mkdir -p "$work" "$RUNNER_TEMP/binsec-receipt"
+          : > "$work/all-targets.txt"
+          : > "$work/non-selftest.txt"
+
+          common_ver=""
+          {
+            echo "### Crypto constant-time gate (BINSEC/Rel)"
+            echo ""
+            echo "| Shard | Passed | Total time (s) |"
+            echo "|---|---:|---:|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for k in $(seq 1 "$BINSEC_SHARDS"); do
+            sdir="$root/blood-linux-x86_64-binsec-logs-${k}-of-${BINSEC_SHARDS}"
+            [ -d "$sdir" ] && [ ! -L "$sdir" ] || die "Shard $k directory is missing or a symlink."
+            sj="$sdir/summary.json"
+            [ -f "$sj" ] && [ ! -L "$sj" ] || die "Shard $k missing regular summary.json."
+            jq -e '
+              .schema_version == 1 and
+              .overall == "pass" and
+              .failed == 0 and
+              (.binsec_version | type == "string" and length > 0) and
+              .solver == "bitwuzla:native" and
+              .features == "control-flow,memory-access,dividend,divisor" and
+              .blood_cpu == "x86-64" and
+              .blood_lto == "off" and
+              (.results | type == "array") and
+              .passed == (.results | length) and
+              .passed >= 4 and
+              (.results | map(.target) | length) == (.results | map(.target) | unique | length) and
+              (.results | all(
+                (.target | type == "string" and test("\\A[a-z0-9_]+\\z")) and
+                (.symbol | type == "string" and test("\\A[A-Za-z0-9_]+\\z")) and
+                (.expected == "secure" or .expected == "insecure") and
+                (.expect_leak | type == "string" and test("\\A[a-z-]+\\z")) and
+                (.verdict == .expected) and
+                (.status == "pass") and
+                (.time_s | type == "number")
+              ))
+            ' "$sj" >/dev/null || die "Shard $k summary.json failed invariant checks."
+            jq -e '
+              ["selftest_branch_leak", "selftest_mem_leak", "selftest_bit_leak", "selftest_erasure_leak"] as $req
+              | .results as $rows
+              | all($req[]; . as $r | any($rows[]; .target == $r and .expected == "insecure" and .verdict == "insecure" and .status == "pass"))
+            ' "$sj" >/dev/null || die "Shard $k missing one or more required passing selftests."
+
+            sver=$(jq -r '.binsec_version' "$sj")
+            if [ -z "$common_ver" ]; then
+              common_ver="$sver"
+            elif [ "$sver" != "$common_ver" ]; then
+              die "Shard $k binsec_version '$sver' disagrees with '$common_ver'."
+            fi
+
+            spassed=$(jq -r '.passed' "$sj")
+            stime=$(jq -r '[.results[].time_s] | add // 0 | (. * 10 | round / 10)' "$sj")
+            printf '| %s/%s | %s | %s |\n' "$k" "$BINSEC_SHARDS" "$spassed" "$stime" >> "$GITHUB_STEP_SUMMARY"
+
+            jq -r '.results[] | "\(.target)\t\(.symbol)\t\(.expected)\t\(.expect_leak)"' "$sj" >> "$work/all-targets.txt"
+            jq -r '
+              ["selftest_branch_leak", "selftest_mem_leak", "selftest_bit_leak", "selftest_erasure_leak"] as $req
+              | .results[]
+              | select(.target as $t | ($req | index($t)) == null)
+              | "\(.target)\t\(.symbol)\t\(.expected)\t\(.expect_leak)"
+            ' "$sj" >> "$work/non-selftest.txt"
+          done
+
+          awk -F '\t' '
+            /^[[:space:]]*($|#)/ { next }
+            NF < 4 { exit 2 }
+            { print $1 "\t" $2 "\t" $3 "\t" $4 }
+          ' tools/binsec/targets.tsv > "$work/expected-raw.txt" || die "Malformed row in tools/binsec/targets.tsv."
+          cut -f1 "$work/expected-raw.txt" | LC_ALL=C sort > "$work/expected-names.txt"
+          LC_ALL=C sort -u "$work/expected-names.txt" > "$work/expected-names-uniq.txt"
+          cmp -s "$work/expected-names.txt" "$work/expected-names-uniq.txt" || die "Duplicate target names in targets.tsv."
+          LC_ALL=C sort "$work/expected-raw.txt" > "$work/expected-uniq.txt"
+
+          LC_ALL=C sort -u "$work/all-targets.txt" > "$work/actual-uniq.txt"
+          if ! cmp -s "$work/expected-uniq.txt" "$work/actual-uniq.txt"; then
+            echo "::error::BINSEC/Rel shard union does not match tools/binsec/targets.tsv:" >&2
+            diff -u "$work/expected-uniq.txt" "$work/actual-uniq.txt" >&2 || true
+            exit 1
+          fi
+
+          # Verify non-selftest targets were partitioned disjointly (no shard duplicated or dropped).
+          awk -F '\t' '$1 !~ /^(selftest_branch_leak|selftest_mem_leak|selftest_bit_leak|selftest_erasure_leak)$/' \
+            "$work/expected-uniq.txt" | LC_ALL=C sort > "$work/expected-non-st.txt"
+          LC_ALL=C sort "$work/non-selftest.txt" > "$work/actual-non-st.txt"
+          cmp -s "$work/expected-non-st.txt" "$work/actual-non-st.txt" || \
+            die "Non-selftest BINSEC/Rel targets were not partitioned disjointly across shards."
+
+          unique_targets=$(wc -l < "$work/expected-uniq.txt" | tr -d '[:space:]')
+          printf "\nVerified **%s** unique targets across **%s** disjoint shards (4 required selftests verified on every shard; \`%s\`).\n" \
+            "$unique_targets" "$BINSEC_SHARDS" "$common_ver" >> "$GITHUB_STEP_SUMMARY"
+
+          jq -n \
+            --arg repo "$GH_REPO" \
+            --argjson run_id "$CUR_RUN_ID" \
+            --argjson run_attempt "$CUR_RUN_ATTEMPT" \
+            --arg head_sha "$EVENT_SHA" \
+            --arg release_sha "$RELEASE_SHA" \
+            --arg img "$BINSEC_IMAGE" \
+            --arg ver "$common_ver" \
+            --argjson shards "$BINSEC_SHARDS" \
+            --argjson unique_targets "$unique_targets" '
+            {
+              schema_version: 1,
+              mode: "executed",
+              repository: $repo,
+              run_id: $run_id,
+              run_attempt: $run_attempt,
+              head_sha: $head_sha,
+              release_sha: $release_sha,
+              binsec_image: $img,
+              binsec_version: $ver,
+              shards: $shards,
+              unique_targets: $unique_targets
+            }
+          ' > "$RUNNER_TEMP/binsec-receipt/receipt.json"
+
+          echo "mode=executed" >> "$GITHUB_OUTPUT"
+      - name: Upload executed BINSEC/Rel receipt (private main only)
+        if: >-
+          steps.gate.outputs.mode == 'executed' &&
+          github.repository_owner == 'anomalyco' &&
+          github.repository != 'anomalyco/blood' &&
+          github.event.repository.private == true &&
+          (github.event_name == 'workflow_dispatch' || github.event_name == 'push') &&
+          (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/production')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-binsec-receipt
+          path: ${{ runner.temp }}/binsec-receipt/receipt.json
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
+  crypto-ctgrind:
+    name: Crypto constant-time gate (ctgrind ${{ matrix.cpu }}, lto=${{ matrix.lto }})
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [x86-64-v3, generic]
+        lto: [off, thin, full]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.plan.outputs.release_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-linux-x86_64-release
+          path: ${{ runner.temp }}/linux-release
+      - name: Verify shipping compiler digest and unpack
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          MANIFEST_DIGEST: ${{ needs.build.outputs.manifest_digest }}
+          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          . .github/release/lib.sh
+          is_semver "$VERSION" || die "Invalid version: '$VERSION'."
+          is_sha256 "$MANIFEST_DIGEST" || die "Invalid manifest digest."
+          is_sha256 "$ARCHIVE_SHA256" || die "Invalid archive digest."
+          dir="$RUNNER_TEMP/linux-release"
+          archive="blood-${VERSION}-linux-x86_64.tar.gz"
+          expected_list=$(printf '%s\n%s\n' "SHA256SUMS.txt" "$archive" | LC_ALL=C sort)
+          actual_list=$(cd "$dir" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)
+          [ "$actual_list" = "$expected_list" ] || die "Unexpected files in linux release artifact."
+          [ -f "$dir/SHA256SUMS.txt" ] && [ ! -L "$dir/SHA256SUMS.txt" ] || die "SHA256SUMS.txt is not a regular file."
+          [ -f "$dir/$archive" ] && [ ! -L "$dir/$archive" ] || die "$archive is not a regular file."
+          [ "$(sha256_of "$dir/SHA256SUMS.txt")" = "$MANIFEST_DIGEST" ] || die "SHA256SUMS.txt digest mismatch."
+          cmp -s "$dir/SHA256SUMS.txt" <(printf '%s  %s\n' "$ARCHIVE_SHA256" "$archive") || die "SHA256SUMS.txt entry mismatch."
+          [ "$(sha256_of "$dir/$archive")" = "$ARCHIVE_SHA256" ] || die "$archive digest mismatch."
+          (cd "$dir" && sha256_check SHA256SUMS.txt) || die "Checksum verification failed."
+          unpack="$RUNNER_TEMP/shipping-blood"
+          if [ -d "$unpack" ] && [ ! -L "$unpack" ]; then chmod -R u+rwX "$unpack" 2>/dev/null || true; fi
+          rm -rf "$unpack"
+          mkdir -p "$unpack"
+          tar --no-same-owner -xzf "$dir/$archive" -C "$unpack"
+          if [ -d "$unpack/std-store" ] && [ ! -L "$unpack/std-store" ]; then
+            chmod -R u+rwX "$unpack/std-store"
+          fi
+          [ -f "$unpack/blood" ] && [ ! -L "$unpack/blood" ] || die "Archive did not unpack a regular blood binary."
+          chmod +x "$unpack/blood"
+      - name: Install toolchain
+        run: |
+          if ! command -v valgrind >/dev/null || [ ! -f /usr/include/valgrind/memcheck.h ] || ! command -v clang >/dev/null || ! command -v ld.lld >/dev/null || ! command -v objdump >/dev/null || ! command -v llvm-objdump >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends valgrind clang lld binutils llvm
+          fi
+      - name: Build ctgrind driver with shipping compiler
+        run: |
+          set -eu
+          rm -rf "$RUNNER_TEMP/ctgrind-driver-cache" "$RUNNER_TEMP/ctgrind-logs" "$RUNNER_TEMP/ctgrind"
+          (cd tools/ctgrind && BLOOD_LTO=off BLOOD_OBJ_CACHE=0 BLOOD_CACHE_DIR="$RUNNER_TEMP/ctgrind-driver-cache" "$RUNNER_TEMP/shipping-blood/blood" build ctgrind.main -o "$RUNNER_TEMP/ctgrind")
+      - name: Run ctgrind
+        id: verify
+        env:
+          BLOOD_CPU: ${{ matrix.cpu }}
+          BLOOD_LTO: ${{ matrix.lto }}
+        run: |
+          "$RUNNER_TEMP/ctgrind" --blood "$RUNNER_TEMP/shipping-blood/blood" --cpu "$BLOOD_CPU" --lto "$BLOOD_LTO" --root "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/ctgrind-logs" --include-known-leaks --arm64-div
+      - name: Append step summary
+        if: always()
+        env:
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+        run: |
+          set -eu
+          summary="$RUNNER_TEMP/ctgrind-logs/summary.md"
+          if [ -s "$summary" ] && [ ! -L "$summary" ]; then
+            cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$VERIFY_OUTCOME" = "success" ]; then
+            echo "error: ctgrind succeeded without summary.md" >&2
+            exit 1
+          fi
+      - name: Upload ctgrind logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-linux-x86_64-ctgrind-${{ matrix.cpu }}-${{ matrix.lto }}-logs
+          path: ${{ runner.temp }}/ctgrind-logs
+          if-no-files-found: ${{ steps.verify.outcome == 'success' && 'error' || 'warn' }}
+          retention-days: 7
+
+  crypto-wycheproof:
+    name: Crypto vector gate (Wycheproof, BLAKE3)
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.plan.outputs.release_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-linux-x86_64-release
+          path: ${{ runner.temp }}/linux-release
+      - name: Verify shipping compiler digest and unpack
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          MANIFEST_DIGEST: ${{ needs.build.outputs.manifest_digest }}
+          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          . .github/release/lib.sh
+          is_semver "$VERSION" || die "Invalid version: '$VERSION'."
+          is_sha256 "$MANIFEST_DIGEST" || die "Invalid manifest digest."
+          is_sha256 "$ARCHIVE_SHA256" || die "Invalid archive digest."
+          dir="$RUNNER_TEMP/linux-release"
+          archive="blood-${VERSION}-linux-x86_64.tar.gz"
+          expected_list=$(printf '%s\n%s\n' "SHA256SUMS.txt" "$archive" | LC_ALL=C sort)
+          actual_list=$(cd "$dir" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)
+          [ "$actual_list" = "$expected_list" ] || die "Unexpected files in linux release artifact."
+          [ -f "$dir/SHA256SUMS.txt" ] && [ ! -L "$dir/SHA256SUMS.txt" ] || die "SHA256SUMS.txt is not a regular file."
+          [ -f "$dir/$archive" ] && [ ! -L "$dir/$archive" ] || die "$archive is not a regular file."
+          [ "$(sha256_of "$dir/SHA256SUMS.txt")" = "$MANIFEST_DIGEST" ] || die "SHA256SUMS.txt digest mismatch."
+          cmp -s "$dir/SHA256SUMS.txt" <(printf '%s  %s\n' "$ARCHIVE_SHA256" "$archive") || die "SHA256SUMS.txt entry mismatch."
+          [ "$(sha256_of "$dir/$archive")" = "$ARCHIVE_SHA256" ] || die "$archive digest mismatch."
+          (cd "$dir" && sha256_check SHA256SUMS.txt) || die "Checksum verification failed."
+          unpack="$RUNNER_TEMP/shipping-blood"
+          if [ -d "$unpack" ] && [ ! -L "$unpack" ]; then chmod -R u+rwX "$unpack" 2>/dev/null || true; fi
+          rm -rf "$unpack"
+          mkdir -p "$unpack"
+          tar --no-same-owner -xzf "$dir/$archive" -C "$unpack"
+          if [ -d "$unpack/std-store" ] && [ ! -L "$unpack/std-store" ]; then
+            chmod -R u+rwX "$unpack/std-store"
+          fi
+          [ -f "$unpack/blood" ] && [ ! -L "$unpack/blood" ] || die "Archive did not unpack a regular blood binary."
+          chmod +x "$unpack/blood"
+      - name: Provision clang and lld
+        run: |
+          set -eu
+          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -yqq --no-install-recommends clang lld
+          fi
+      - name: Check out pinned C2SP/wycheproof vectors
+        run: |
+          set -eu
+          grep -Eq "^pub const WYCHEPROOF_REV: str = \"${WYCHEPROOF_REV}\"$" tools/wycheproof/src/manifest.blood || {
+            echo "::error::WYCHEPROOF_REV (${WYCHEPROOF_REV}) does not match tools/wycheproof/src/manifest.blood"
+            exit 1
+          }
+          rm -rf "$RUNNER_TEMP/wycheproof-vectors"
+          git init -q "$RUNNER_TEMP/wycheproof-vectors"
+          git -C "$RUNNER_TEMP/wycheproof-vectors" remote add origin https://github.com/C2SP/wycheproof.git
+          for i in 1 2 3; do
+            git -C "$RUNNER_TEMP/wycheproof-vectors" fetch --depth 1 --no-tags origin "$WYCHEPROOF_REV" && break
+            [ "$i" -eq 3 ] && exit 1
+            sleep 5
+          done
+          git -C "$RUNNER_TEMP/wycheproof-vectors" checkout -q --detach "$WYCHEPROOF_REV"
+      - name: Check, lint, test, build, and run Wycheproof suite
+        run: |
+          set -eu
+          blood="$RUNNER_TEMP/shipping-blood/blood"
+          WORK="$RUNNER_TEMP/wycheproof-ws"
+          CACHE="$RUNNER_TEMP/wycheproof-cache"
+          rm -rf "$WORK" "$CACHE"
+          mkdir -p "$WORK/pkg" "$WORK/tools"
+          cp -R std "$WORK/std"
+          cp -R pkg/verify "$WORK/pkg/verify"
+          cp -R pkg/tls "$WORK/pkg/tls"
+          cp -R tools/wycheproof "$WORK/tools/wycheproof"
+          printf 'Workspace { members: ["std", "pkg/verify", "pkg/tls", "tools/wycheproof"] }\n' > "$WORK/workspace.blood"
+          (
+            cd "$WORK"
+            export BLOOD_STD_STORE=0
+            export BLOOD_OBJ_CACHE=0
+            export BLOOD_CACHE_DIR="$CACHE"
+            "$blood" load .
+            "$blood" check --all-errors tools/wycheproof/
+            "$blood" lint tools/wycheproof/
+            BLOOD_RT_SCRUB=1 "$blood" test tools/wycheproof/
+            "$blood" build wycheproof.main -o wycheproof
+          )
+          "$WORK/wycheproof" --vectors-dir "$RUNNER_TEMP/wycheproof-vectors/testvectors_v1"
+
+  crypto-limbo:
+    name: Crypto vector gate (X.509 Limbo)
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.plan.outputs.release_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-linux-x86_64-release
+          path: ${{ runner.temp }}/linux-release
+      - name: Verify shipping compiler digest and unpack
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          MANIFEST_DIGEST: ${{ needs.build.outputs.manifest_digest }}
+          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          . .github/release/lib.sh
+          is_semver "$VERSION" || die "Invalid version: '$VERSION'."
+          is_sha256 "$MANIFEST_DIGEST" || die "Invalid manifest digest."
+          is_sha256 "$ARCHIVE_SHA256" || die "Invalid archive digest."
+          dir="$RUNNER_TEMP/linux-release"
+          archive="blood-${VERSION}-linux-x86_64.tar.gz"
+          expected_list=$(printf '%s\n%s\n' "SHA256SUMS.txt" "$archive" | LC_ALL=C sort)
+          actual_list=$(cd "$dir" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)
+          [ "$actual_list" = "$expected_list" ] || die "Unexpected files in linux release artifact."
+          [ -f "$dir/SHA256SUMS.txt" ] && [ ! -L "$dir/SHA256SUMS.txt" ] || die "SHA256SUMS.txt is not a regular file."
+          [ -f "$dir/$archive" ] && [ ! -L "$dir/$archive" ] || die "$archive is not a regular file."
+          [ "$(sha256_of "$dir/SHA256SUMS.txt")" = "$MANIFEST_DIGEST" ] || die "SHA256SUMS.txt digest mismatch."
+          cmp -s "$dir/SHA256SUMS.txt" <(printf '%s  %s\n' "$ARCHIVE_SHA256" "$archive") || die "SHA256SUMS.txt entry mismatch."
+          [ "$(sha256_of "$dir/$archive")" = "$ARCHIVE_SHA256" ] || die "$archive digest mismatch."
+          (cd "$dir" && sha256_check SHA256SUMS.txt) || die "Checksum verification failed."
+          unpack="$RUNNER_TEMP/shipping-blood"
+          if [ -d "$unpack" ] && [ ! -L "$unpack" ]; then chmod -R u+rwX "$unpack" 2>/dev/null || true; fi
+          rm -rf "$unpack"
+          mkdir -p "$unpack"
+          tar --no-same-owner -xzf "$dir/$archive" -C "$unpack"
+          if [ -d "$unpack/std-store" ] && [ ! -L "$unpack/std-store" ]; then
+            chmod -R u+rwX "$unpack/std-store"
+          fi
+          [ -f "$unpack/blood" ] && [ ! -L "$unpack/blood" ] || die "Archive did not unpack a regular blood binary."
+          chmod +x "$unpack/blood"
+      - name: Provision clang and lld
+        run: |
+          set -eu
+          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -yqq --no-install-recommends clang lld
+          fi
+      - name: Fetch and verify pinned C2SP/x509-limbo corpus
+        run: |
+          set -eu
+          grep -Eq "^pub const LIMBO_REV: str = \"${LIMBO_REV}\"$" tools/tls-limbo/main.blood || {
+            echo "::error::LIMBO_REV (${LIMBO_REV}) does not match tools/tls-limbo/main.blood"
+            exit 1
+          }
+          grep -Eq "^pub const LIMBO_SHA256: str = \"${LIMBO_SHA256}\"$" tools/tls-limbo/main.blood || {
+            echo "::error::LIMBO_SHA256 (${LIMBO_SHA256}) does not match tools/tls-limbo/main.blood"
+            exit 1
+          }
+          grep -Eq "^LIMBO_REV=\"${LIMBO_REV}\"$" tools/tls-limbo/run.sh || {
+            echo "::error::LIMBO_REV (${LIMBO_REV}) does not match tools/tls-limbo/run.sh"
+            exit 1
+          }
+          grep -Eq "^LIMBO_SHA256=\"${LIMBO_SHA256}\"$" tools/tls-limbo/run.sh || {
+            echo "::error::LIMBO_SHA256 (${LIMBO_SHA256}) does not match tools/tls-limbo/run.sh"
+            exit 1
+          }
+          LIMBO_FILE="$RUNNER_TEMP/limbo-${LIMBO_REV}.json"
+          for i in 1 2 3; do
+            curl -fsSL --connect-timeout 30 --max-time 120 "https://raw.githubusercontent.com/C2SP/x509-limbo/${LIMBO_REV}/limbo.json" -o "$LIMBO_FILE" && break
+            [ "$i" -eq 3 ] && exit 1
+            sleep 5
+          done
+          printf '%s  %s\n' "$LIMBO_SHA256" "$LIMBO_FILE" | sha256sum -c -
+      - name: Check, lint, test, build, and run x509-limbo suite
+        run: |
+          set -eu
+          blood="$RUNNER_TEMP/shipping-blood/blood"
+          WORK="$RUNNER_TEMP/tls-limbo-ws"
+          CACHE="$RUNNER_TEMP/tls-limbo-cache"
+          rm -rf "$WORK" "$CACHE"
+          mkdir -p "$WORK/pkg" "$WORK/tools"
+          cp -R std "$WORK/std"
+          cp -R pkg/verify "$WORK/pkg/verify"
+          cp -R pkg/tls "$WORK/pkg/tls"
+          cp -R tools/tls-limbo "$WORK/tools/tls-limbo"
+          printf 'Workspace { members: ["std", "pkg/verify", "pkg/tls", "tools/tls-limbo"] }\n' > "$WORK/workspace.blood"
+          (
+            cd "$WORK"
+            export BLOOD_STD_STORE=0
+            export BLOOD_OBJ_CACHE=0
+            export BLOOD_CACHE_DIR="$CACHE"
+            "$blood" load .
+            "$blood" check --all-errors tools/tls-limbo/
+            "$blood" lint tools/tls-limbo/
+            BLOOD_RT_SCRUB=1 "$blood" test tools/tls-limbo/
+            "$blood" build tls_limbo.main -o tls-limbo
+          )
+          tools/tls-limbo/run.sh \
+            --limbo "$RUNNER_TEMP/limbo-${LIMBO_REV}.json" \
+            --bin "$WORK/tls-limbo"
+
+  # Experimental Windows x86_64 archive, built and verified in this same run via windows.yml
+  # cold-bootstrap (zero shared caches; uploads blood-windows-x86_64-release and reports digests).
+  windows:
+    name: Windows x86_64 compiler archive (experimental)
+    needs: [plan]
+    if: needs.plan.outputs.include_windows == 'true'
+    uses: ./.github/workflows/windows.yml
+    permissions:
+      contents: read
+    with:
+      release_sha: ${{ needs.plan.outputs.release_sha }}
+      version: ${{ needs.plan.outputs.version }}
+      prev_tag: ${{ needs.plan.outputs.prev_tag }}
+      publish: ${{ needs.plan.outputs.publish == 'true' }}
+      initial_release: ${{ github.event_name == 'workflow_dispatch' && inputs.initial_release }}
+
+  # All staged archives and one SHA256SUMS.txt covering them, exactly what the GitHub Release carries.
+  # Each job's manifest and archive digests are checked against its job outputs before joining.
+  release:
+    name: Combined release assets
+    needs: [plan, build, linux-arm64, macos, crypto-binsec, crypto-ctgrind, crypto-wycheproof, crypto-limbo, windows]
+    if: >-
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.build.result == 'success' &&
+      (
+        (needs.plan.outputs.include_linux_arm64 == 'true' && needs.linux-arm64.result == 'success') ||
+        (needs.plan.outputs.include_linux_arm64 == 'false' && needs.linux-arm64.result == 'skipped')
+      ) &&
+      needs.macos.result == 'success' &&
+      needs.crypto-binsec.result == 'success' &&
+      (
+        (needs.plan.outputs.binsec_run == 'true' && needs.crypto-binsec.outputs.mode == 'executed') ||
+        (needs.plan.outputs.binsec_run == 'false' && needs.crypto-binsec.outputs.mode == 'skipped')
+      ) &&
+      needs.crypto-ctgrind.result == 'success' &&
+      needs.crypto-wycheproof.result == 'success' &&
+      needs.crypto-limbo.result == 'success' &&
+      (
+        (needs.plan.outputs.include_windows == 'true' && needs.windows.result == 'success') ||
+        (needs.plan.outputs.include_windows != 'true' && needs.windows.result == 'skipped')
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      combined_digest: ${{ steps.verify.outputs.combined_digest }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-linux-x86_64-release
+          path: ${{ runner.temp }}/linux
+      - if: needs.plan.outputs.include_linux_arm64 == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-linux-arm64-release
+          path: ${{ runner.temp }}/linux-arm64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-macos-arm64-release
+          path: ${{ runner.temp }}/macos
+      - if: needs.plan.outputs.include_windows == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-windows-x86_64-release
+          path: ${{ runner.temp }}/windows
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-release-notes
+          path: ${{ runner.temp }}/meta
+      - id: verify
+        name: Verify handoff digests and join checksums
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          INCLUDE_LINUX_ARM64: ${{ needs.plan.outputs.include_linux_arm64 }}
+          LINUX_ARM64_DIR: ${{ needs.plan.outputs.include_linux_arm64 == 'true' && format('{0}/linux-arm64', runner.temp) || '' }}
+          LINUX_ARM64_MANIFEST_DIGEST: ${{ needs.linux-arm64.outputs.manifest_digest }}
+          LINUX_ARM64_SHA256: ${{ needs.linux-arm64.outputs.archive_sha256 }}
+          INCLUDE_WINDOWS: ${{ needs.plan.outputs.include_windows }}
+          META_DIR: ${{ runner.temp }}/meta
+          META_MANIFEST_DIGEST: ${{ needs.build.outputs.meta_manifest_digest }}
+          UPGRADE_SHA256: ${{ needs.build.outputs.upgrade_sha256 }}
+          API_DIFF_SHA256: ${{ needs.build.outputs.api_diff_sha256 }}
+          API_SIGS_SHA256: ${{ needs.build.outputs.api_sigs_sha256 }}
+          LINUX_MANIFEST_DIGEST: ${{ needs.build.outputs.manifest_digest }}
+          LINUX_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+          MACOS_MANIFEST_DIGEST: ${{ needs.macos.outputs.manifest_digest }}
+          MACOS_SHA256: ${{ needs.macos.outputs.archive_sha256 }}
+          WINDOWS_MANIFEST_DIGEST: ${{ needs.windows.outputs.manifest_digest }}
+          WINDOWS_SHA256: ${{ needs.windows.outputs.archive_sha256 }}
+        run: |
+          if [ "$INCLUDE_WINDOWS" = true ]; then
+            .github/release/compiler-verify.sh \
+              "$VERSION" \
+              "$RUNNER_TEMP/linux" \
+              "$RUNNER_TEMP/macos" \
+              "$RUNNER_TEMP/release" \
+              "$LINUX_MANIFEST_DIGEST" \
+              "$LINUX_SHA256" \
+              "$MACOS_MANIFEST_DIGEST" \
+              "$MACOS_SHA256" \
+              "$RUNNER_TEMP/windows" \
+              "$WINDOWS_MANIFEST_DIGEST" \
+              "$WINDOWS_SHA256"
+          else
+            .github/release/compiler-verify.sh \
+              "$VERSION" \
+              "$RUNNER_TEMP/linux" \
+              "$RUNNER_TEMP/macos" \
+              "$RUNNER_TEMP/release" \
+              "$LINUX_MANIFEST_DIGEST" \
+              "$LINUX_SHA256" \
+              "$MACOS_MANIFEST_DIGEST" \
+              "$MACOS_SHA256"
+          fi
+      - name: Upload the release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-compiler-release
+          path: ${{ runner.temp }}/release/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish immutable GitHub release
+    needs: [plan, build, linux-arm64, macos, crypto-binsec, crypto-ctgrind, crypto-wycheproof, crypto-limbo, windows, release]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'workflow_dispatch' &&
+      (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/production') &&
+      inputs.publish &&
+      !inputs.initial_release &&
+      needs.plan.outputs.publish == 'true' &&
+      needs.plan.result == 'success' &&
+      needs.build.result == 'success' &&
+      (
+        (inputs.include_linux_arm64 && needs.plan.outputs.include_linux_arm64 == 'true' && needs.linux-arm64.result == 'success') ||
+        (!inputs.include_linux_arm64 && needs.plan.outputs.include_linux_arm64 == 'false' && needs.linux-arm64.result == 'skipped')
+      ) &&
+      needs.macos.result == 'success' &&
+      needs.crypto-binsec.result == 'success' &&
+      (
+        (needs.plan.outputs.binsec_run == 'true' && needs.crypto-binsec.outputs.mode == 'executed') ||
+        (
+          github.repository_owner == 'anomalyco' &&
+          github.repository != 'anomalyco/blood' &&
+          github.event.repository.private == true &&
+          inputs.open_seed_pr &&
+          needs.plan.outputs.open_seed_pr == 'true' &&
+          !inputs.include_windows &&
+          needs.plan.outputs.include_windows == 'false' &&
+          !inputs.force_binsec &&
+          startsWith(needs.plan.outputs.version, '0.0.') &&
+          needs.plan.outputs.binsec_run == 'false' &&
+          needs.crypto-binsec.outputs.mode == 'skipped'
+        )
+      ) &&
+      needs.crypto-ctgrind.result == 'success' &&
+      needs.crypto-wycheproof.result == 'success' &&
+      needs.crypto-limbo.result == 'success' &&
+      needs.release.result == 'success' &&
+      (
+        (inputs.include_windows && needs.plan.outputs.include_windows == 'true' && needs.windows.result == 'success') ||
+        (!inputs.include_windows && needs.plan.outputs.include_windows == 'false' && needs.windows.result == 'skipped')
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    concurrency:
+      group: compiler-release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    outputs:
+      release_url: ${{ steps.publish.outputs.release_url }}
+      release_body_sha256: ${{ steps.publish.outputs.release_body_sha256 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-compiler-release
+          path: ${{ runner.temp }}/in
+      - id: publish
+        name: Verify artifact handoff and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_RELEASE_SHA: ${{ inputs.release_sha }}
+          TARGET_SHA: ${{ needs.plan.outputs.release_sha }}
+          COMBINED_DIGEST: ${{ needs.release.outputs.combined_digest }}
+          UPGRADE_SHA256: ${{ needs.build.outputs.upgrade_sha256 }}
+          API_DIFF_SHA256: ${{ needs.build.outputs.api_diff_sha256 }}
+          API_SIGS_SHA256: ${{ needs.build.outputs.api_sigs_sha256 }}
+          LINUX_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+          INCLUDE_LINUX_ARM64: ${{ needs.plan.outputs.include_linux_arm64 }}
+          INPUT_INCLUDE_LINUX_ARM64: ${{ inputs.include_linux_arm64 && 'true' || 'false' }}
+          LINUX_ARM64_SHA256: ${{ needs.linux-arm64.outputs.archive_sha256 }}
+          MACOS_SHA256: ${{ needs.macos.outputs.archive_sha256 }}
+          INCLUDE_WINDOWS: ${{ needs.plan.outputs.include_windows }}
+          INPUT_INCLUDE_WINDOWS: ${{ inputs.include_windows && 'true' || 'false' }}
+          WINDOWS_SHA256: ${{ needs.windows.outputs.archive_sha256 }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: .github/release/compiler-publish.sh "$RUNNER_TEMP/in"
+
+  seed-pr:
+    name: Open seed-bump PR
+    needs: [plan, build, linux-arm64, macos, publish]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'workflow_dispatch' &&
+      (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/production') &&
+      inputs.publish &&
+      needs.plan.outputs.open_seed_pr == 'true' &&
+      needs.plan.result == 'success' &&
+      needs.build.result == 'success' &&
+      (
+        (inputs.include_linux_arm64 && needs.plan.outputs.include_linux_arm64 == 'true' && needs.linux-arm64.result == 'success') ||
+        (!inputs.include_linux_arm64 && needs.plan.outputs.include_linux_arm64 == 'false' && needs.linux-arm64.result == 'skipped')
+      ) &&
+      needs.macos.result == 'success' &&
+      needs.publish.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    concurrency:
+      group: compiler-seed-pr-${{ needs.plan.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/release
+      - name: Open seed-bump PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_BODY_SHA256: ${{ needs.publish.outputs.release_body_sha256 }}
+          LINUX_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+          INCLUDE_LINUX_ARM64: ${{ needs.plan.outputs.include_linux_arm64 }}
+          LINUX_ARM64_SHA256: ${{ needs.linux-arm64.outputs.archive_sha256 }}
+          MACOS_SHA256: ${{ needs.macos.outputs.archive_sha256 }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: .github/release/compiler-seed-pr.sh
+
+  release-head-check:
+    name: Verify case-sensitive release-head eligibility
+    needs: [plan, publish]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'anomalyco/blood' &&
+      toJSON(github.event.repository.private) == 'false' &&
+      (
+        (inputs.mirror_tag != '' && !inputs.publish && needs.plan.result == 'skipped') ||
+        (inputs.mirror_tag == '' && inputs.publish && needs.publish.result == 'success')
+      )
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 5
+    outputs:
+      channel: ${{ steps.check.outputs.channel }}
+    permissions:
+      contents: none
+    steps:
+      - name: Enforce exact ref, repository, and visibility
+        id: check
+        env:
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          IS_PRIVATE: ${{ toJSON(github.event.repository.private) }}
+        run: |
+          set -euo pipefail
+          case "$REF" in
+            refs/heads/dev)
+              channel=dev
+              ;;
+            refs/heads/production|refs/tags/v*)
+              channel=stable
+              ;;
+            *)
+              echo "::error::release-head requires exact ref refs/heads/dev, refs/heads/production, or refs/tags/v* (got '$REF')." >&2
+              exit 1
+              ;;
+          esac
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          if [ "$REPO" != "anomalyco/blood" ]; then
+            echo "::error::release-head requires exact repository anomalyco/blood (got '$REPO')." >&2
+            exit 1
+          fi
+          if [ "$IS_PRIVATE" != "false" ]; then
+            echo "::error::release-head requires a public repository (private='$IS_PRIVATE')." >&2
+            exit 1
+          fi
+
+  release-head:
+    name: Publish compiler release head to Anomaly Releases
+    needs: [plan, publish, release-head-check]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.event_name == 'workflow_dispatch' &&
+      (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/production' || startsWith(github.ref, 'refs/tags/v')) &&
+      github.repository == 'anomalyco/blood' &&
+      toJSON(github.event.repository.private) == 'false' &&
+      needs.release-head-check.result == 'success' &&
+      (
+        (inputs.mirror_tag != '' && !inputs.publish && needs.plan.result == 'skipped') ||
+        (inputs.mirror_tag == '' && inputs.publish && needs.publish.result == 'success')
+      )
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    environment: release
+    concurrency:
+      group: compiler-release-head-${{ needs.release-head-check.outputs.channel }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/release
+      - name: Publish verified GitHub release archives to Anomaly Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.mirror_tag != '' && inputs.mirror_tag || needs.plan.outputs.tag }}
+          CHANNEL: ${{ needs.release-head-check.outputs.channel }}
+        run: .github/release/compiler-release-head.sh "$GH_REPO" "$TAG"
+
+  publish-guard:
+    name: Verify requested publish executed
+    needs: [plan, publish, release-head]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.event_name == 'workflow_dispatch' &&
+      (inputs.publish || inputs.mirror_tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: none
+    steps:
+      - name: Fail closed if publish or mirror_tag was skipped or conflicted
+        env:
+          INPUT_PUBLISH: ${{ inputs.publish && 'true' || 'false' }}
+          MIRROR_TAG: ${{ inputs.mirror_tag }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          RELEASE_HEAD_RESULT: ${{ needs.release-head.result }}
+          REPO: ${{ github.repository }}
+          IS_PRIVATE: ${{ toJSON(github.event.repository.private) }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ -n "$MIRROR_TAG" ] && [ "$INPUT_PUBLISH" = true ]; then
+            echo "::error::Cannot set both mirror_tag and publish=true." >&2
+            exit 1
+          fi
+          if [ "$INPUT_PUBLISH" = true ] && [ "$PUBLISH_RESULT" != success ]; then
+            echo "::error::publish=true was requested but publish job ended with '$PUBLISH_RESULT'." >&2
+            exit 1
+          fi
+          valid_ref=false
+          case "$REF" in
+            refs/heads/dev|refs/heads/production|refs/tags/v*)
+              valid_ref=true
+              ;;
+          esac
+          if [ "$INPUT_PUBLISH" = true ] && [ "$REPO" = "anomalyco/blood" ] && [ "$IS_PRIVATE" = false ] && [ "$valid_ref" = true ]; then
+            if [ "$RELEASE_HEAD_RESULT" != success ]; then
+              echo "::error::publish=true on refs/heads/dev, refs/heads/production, or refs/tags/v* of public anomalyco/blood ended with release-head result '$RELEASE_HEAD_RESULT'." >&2
+              exit 1
+            fi
+          fi
+          if [ -n "$MIRROR_TAG" ]; then
+            if [ "$REPO" != "anomalyco/blood" ] || [ "$IS_PRIVATE" != false ] || [ "$valid_ref" != true ]; then
+              echo "::error::mirror_tag is only allowed on refs/heads/dev, refs/heads/production, or refs/tags/v* of public anomalyco/blood." >&2
+              exit 1
+            fi
+            if [ "$RELEASE_HEAD_RESULT" != success ]; then
+              echo "::error::mirror_tag='$MIRROR_TAG' was requested but release-head ended with '$RELEASE_HEAD_RESULT'." >&2
+              exit 1
+            fi
+          fi

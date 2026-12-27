@@ -1,0 +1,429 @@
+/// A cross-process epoch lock that serializes timing benchmarks among agents on one machine,
+/// written over `std.sys.Fs` and `std.sys.Clock` alone so it behaves the same on macOS, Linux
+/// and Windows.
+///
+/// The lock is a directory of epoch files named `<epoch>.lock` (20 zero-padded digits). The
+/// highest one is the lock, and its JSON [[std.perf.EpochRecord]] says who holds it, since when,
+/// and whether it was released. Taking the lock publishes epoch `top + 1` by hard-linking a fully
+/// written claim file to that name, which fails `Exists` for everyone but one contender: exactly
+/// one owner wins each epoch, no reader sees a half-written record, and the epoch only climbs.
+/// The winner then prunes every older epoch file, so the directory holds one lock file at rest.
+///
+/// A holder that goes `stale_after_ns` without `renew`, or whose reading is ahead of the clock
+/// (a reboot reset the monotonic clock), is reclaimed by publishing the next epoch over it; that
+/// holder's next `renew` or `release` fails `LockLost`. `renew` itself publishes the next
+/// epoch, so a renewal and a reclaim race for the same name and only one of them wins.
+namespace std.perf;
+
+/// Digits in an epoch file name, enough for every `u64`.
+priv const ELOCK_DIGITS: u64 = 20
+
+/// Attempts `try_acquire` makes when another contender changes the directory under it.
+priv const ELOCK_RETRIES: u64 = 8
+
+/// Claim names `elock_publish` tries before giving up, when other contenders hold them.
+priv const ELOCK_CLAIM_ATTEMPTS: u64 = 64
+
+/// The last epoch a file name can carry; no epoch follows it.
+priv const ELOCK_MAX_EPOCH: u64 = 18_446_744_073_709_551_615
+
+/// Whether an epoch is still held or was given back.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum std.perf.EpochState {
+    Held
+    Released
+}
+
+/// What one epoch file holds.
+@derive(std.Eq, std.Show, std.Json)
+pub struct std.perf.EpochRecord {
+    pub epoch: u64
+    pub owner: str
+    /// `std.sys.Clock` reading when the epoch was taken, last renewed, or released.
+    pub since_ns: u64
+    pub state: std.perf.EpochState
+}
+
+/// Setup shared by every owner of one lock directory.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.perf.EpochLockConfig {
+    /// How long a held epoch may go without `renew` before another owner may reclaim it.
+    pub stale_after_ns: u64 = 600_000_000_000
+}
+
+/// One epoch of the lock in `dir`, held by `owner`. `release` gives it back.
+pub linear struct std.perf.EpochLock {
+    priv dir: str
+    priv epoch: u64
+    priv owner: str
+}
+
+/// `try_acquire` met a live holder.
+@derive(std.Eq, std.Show)
+pub struct std.perf.LockBusy {
+    pub holder: std.perf.EpochRecord
+}
+
+/// `renew` or `release` found the epoch is no longer this owner's: another owner reclaimed it
+/// after it went stale. `top` is the highest epoch in the directory now.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.perf.LockLost {
+    pub epoch: u64
+    pub top: Option<u64>
+}
+
+/// Whether `r` still holds the lock at clock reading `now_ns`.
+pub fn std.perf.EpochRecord.is_live(r: std.perf.EpochRecord, now_ns: u64, cfg: std.perf.EpochLockConfig) -> bool {
+    r.state is std.perf.EpochState.Held && now_ns >= r.since_ns && now_ns - r.since_ns < cfg.stale_after_ns
+}
+
+/// The file name epoch `epoch` is published under.
+pub fn std.perf.epoch_lock_name(epoch: u64) -> str {
+    let name: str = elock_digits(epoch)
+    name.push(".lock")
+    name
+}
+
+priv fn elock_digits(epoch: u64) -> str {
+    let out: str = ""
+    std.text.push_u64_pad_start(mut out, epoch, ELOCK_DIGITS, std.text.Char(48))
+    out
+}
+
+/// The claim file name `elock_publish` writes for `epoch`, `pid`, and `nonce`.
+priv fn elock_claim_name(epoch: u64, pid: i32, nonce: u64) -> str {
+    "${elock_digits(epoch)}.claim-${pid}-${nonce}"
+}
+
+/// The epoch encoded in a leading 20-digit prefix followed by `.`.
+/// Callers must also match the exact `.lock` or `.claim-<pid>-<nonce>` suffix.
+priv fn elock_prefix(name: str) -> Option<u64> {
+    if name.len <= ELOCK_DIGITS || name.byte(ELOCK_DIGITS) != '.' { return .None }
+    let v: u64 = 0
+    for i in 0..ELOCK_DIGITS {
+        let b: u8 = name.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if v > 1_844_674_407_370_955_161 || (v == 1_844_674_407_370_955_161 && d > 5) { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+/// Scans a canonical base-10 integer (`0`, or `[1-9][0-9]*`) in `0..=limit` starting at `start`,
+/// returning the index immediately after its last digit.
+priv fn elock_scan_uint(name: str, start: u64, limit: u64) -> Option<u64> {
+    if start >= name.len { return .None }
+    let first: u8 = name.byte(start)
+    if first < '0' || first > '9' { return .None }
+    if first == '0' {
+        if start + 1 < name.len {
+            let next: u8 = name.byte(start + 1)
+            if next >= '0' && next <= '9' { return .None }
+        }
+        return .Some(start + 1)
+    }
+    let v: u64 = 0
+    let i: u64 = start
+    while i < name.len {
+        let b: u8 = name.byte(i)
+        if b < '0' || b > '9' { break }
+        let d: u64 = (b - '0').to_u64()
+        if v > limit / 10 || (v == limit / 10 && d > limit % 10) { return .None }
+        v = v * 10 + d
+        i += 1
+    }
+    .Some(i)
+}
+
+/// The epoch an entry publishes when it is a lock file rather than a claim.
+priv fn elock_lock_epoch(name: str) -> Option<u64> {
+    if name.len != ELOCK_DIGITS + 5
+        || name.byte(ELOCK_DIGITS) != '.'
+        || name.byte(ELOCK_DIGITS + 1) != 'l'
+        || name.byte(ELOCK_DIGITS + 2) != 'o'
+        || name.byte(ELOCK_DIGITS + 3) != 'c'
+        || name.byte(ELOCK_DIGITS + 4) != 'k'
+    {
+        return .None
+    }
+    elock_prefix(name)
+}
+
+/// The epoch an entry belongs to when it is a claim file (`<epoch>.claim-<pid>-<nonce>`).
+priv fn elock_claim_epoch(name: str) -> Option<u64> {
+    if name.len < ELOCK_DIGITS + 10
+        || name.byte(ELOCK_DIGITS) != '.'
+        || name.byte(ELOCK_DIGITS + 1) != 'c'
+        || name.byte(ELOCK_DIGITS + 2) != 'l'
+        || name.byte(ELOCK_DIGITS + 3) != 'a'
+        || name.byte(ELOCK_DIGITS + 4) != 'i'
+        || name.byte(ELOCK_DIGITS + 5) != 'm'
+        || name.byte(ELOCK_DIGITS + 6) != '-'
+    {
+        return .None
+    }
+    let at: u64 = ELOCK_DIGITS + 7
+    let pid_limit: u64 = if name.byte(at) == '-' {
+        at += 1
+        if name.byte(at) == '0' { return .None }
+        2_147_483_648
+    } else {
+        2_147_483_647
+    }
+    let .Some(dash) = elock_scan_uint(name, at, pid_limit) else { return .None }
+    if dash >= name.len || name.byte(dash) != '-' { return .None }
+    let .Some(end) = elock_scan_uint(name, dash + 1, ELOCK_MAX_EPOCH) else { return .None }
+    if end != name.len { return .None }
+    elock_prefix(name)
+}
+
+/// The epoch an entry belongs to when it is a lock or claim file written by `EpochLock`.
+priv fn elock_entry_epoch(name: str) -> Option<u64> {
+    if elock_lock_epoch(name) is .Some(n) { return .Some(n) }
+    elock_claim_epoch(name)
+}
+
+/// The highest published epoch in `dir`; `None` when it holds none.
+priv fn elock_top(dir: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let top: Option<u64> = .None
+    for e in std.sys.Fs.list(dir)? {
+        if elock_lock_epoch(e.name) is .Some(n) {
+            let higher: bool = match top {
+                .Some(t) => n > t,
+                .None => true,
+            }
+            if higher { top = .Some(n) }
+        }
+    }
+    top
+}
+
+/// What reading one epoch file found.
+priv enum ElockSeen {
+    /// Pruned by a newer epoch's winner after the directory was listed.
+    Gone
+    /// Not a record this code writes for that epoch, so no live holder stands behind it.
+    Corrupt
+    Found { record: std.perf.EpochRecord }
+}
+
+priv fn elock_read(dir: str, epoch: u64) -> ElockSeen needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text: str = try {
+        std.sys.Fs.read_text(std.path.join(dir, std.perf.epoch_lock_name(epoch)))?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return ElockSeen.Gone,
+        std.Malformed { .. } => return ElockSeen.Corrupt,
+        e => fail e,
+    }
+    let record: std.perf.EpochRecord = try {
+        std.json.decode<std.perf.EpochRecord>(text)?
+    } catch {
+        std.json.Bad { .. } => return ElockSeen.Corrupt,
+    }
+    if record.epoch != epoch { return ElockSeen.Corrupt }
+    ElockSeen.Found { record }
+}
+
+/// The epoch after `epoch`, failing `Invalid` when `epoch` is the last one a name can carry.
+priv fn elock_next(dir: str, epoch: u64) -> u64 fails { std.sys.IoError } {
+    if epoch == ELOCK_MAX_EPOCH { fail std.sys.io(std.sys.IoKind.Invalid, dir) }
+    epoch + 1
+}
+
+/// What one acquisition attempt found.
+priv enum ElockStep {
+    Won { epoch: u64 }
+    Busy { holder: std.perf.EpochRecord }
+    /// Another contender changed the directory between the read and the publish.
+    Raced
+}
+
+priv fn elock_attempt(dir: str, owner: str, cfg: std.perf.EpochLockConfig) -> ElockStep needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // Sample the clock after reading the epoch record so a concurrent acquisition cannot look
+    // like a monotonic clock reset.
+    let (next, now): (u64, u64) = match elock_top(dir)? {
+        .None => (1, std.sys.Clock.now()),
+        .Some(top) => match elock_read(dir, top)? {
+            ElockSeen.Gone => return ElockStep.Raced,
+            ElockSeen.Corrupt => (elock_next(dir, top)?, std.sys.Clock.now()),
+            ElockSeen.Found { record } => {
+                let seen_now: u64 = std.sys.Clock.now()
+                if record.is_live(seen_now, cfg) { return ElockStep.Busy { holder: record } }
+                (elock_next(dir, top)?, seen_now)
+            }
+        },
+    }
+    let record: std.perf.EpochRecord = std.perf.EpochRecord {
+        epoch: next,
+        owner: owner.clone(),
+        since_ns: now,
+        state: std.perf.EpochState.Held,
+    }
+    if elock_publish(dir, record)? { ElockStep.Won { epoch: next } } else { ElockStep.Raced }
+}
+
+/// Writes `bytes` to a new file at `path`, answering `false` when an entry already stands there.
+/// The file is created exclusively, so no other writer's file is ever opened or replaced; a failed
+/// write removes it again.
+priv fn elock_write_new(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => return false,
+        e => fail e,
+    }
+    errdefer elock_remove_quiet(path)
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    std.sys.Fs.close(move fd)?
+    true
+}
+
+/// Publishes `record` under its epoch's name unless another contender already did: the record
+/// is written whole to a claim file of this call's own (created exclusively, so contenders whose
+/// claim names collide never share one), and the claim is hard-linked to the lock name, which
+/// refuses with `Exists` when the name is taken. A newer winner prunes older lock files, so a
+/// slow contender's link can land on an older name after the fact; the directory's top is
+/// checked once more and such a late lock file is removed. Answers whether this call published
+/// the top epoch.
+priv fn elock_publish(dir: str, record: std.perf.EpochRecord) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name: str = std.perf.epoch_lock_name(record.epoch)
+    let (pid, seed): (i32, u64) = std.sys.Fs.temp_seed(name)
+    let bytes: Vec<u8> = std.bytes.of_str(std.json.encode<std.perf.EpochRecord>(record))
+    let claim: str = for attempt in 0..ELOCK_CLAIM_ATTEMPTS {
+        let path: str = std.path.join(dir, elock_claim_name(record.epoch, pid, std.u64.wrapping_add(seed, attempt)))
+        if elock_write_new(path, bytes.view_of())? { break path }
+    } else {
+        fail std.sys.io(std.sys.IoKind.Exists, dir)
+    }
+    let target: str = std.path.join(dir, name)
+    let linked: bool = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(claim), std.path.OsPath.from_str(target))?
+        true
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => false,
+        // A newer winner pruned this claim before it could be linked.
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false,
+        e => {
+            elock_remove_quiet(claim)
+            fail e
+        },
+    }
+    elock_remove_quiet(claim)
+    if !linked { return false }
+    if elock_top(dir)? != .Some(record.epoch) {
+        elock_remove_quiet(target)
+        return false
+    }
+    true
+}
+
+priv fn elock_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Removes every lock and claim file older than `keep`, best effort: a file another pruner
+/// already removed, or one that cannot be removed now, is left to the next winner.
+priv fn elock_prune(dir: str, keep: u64) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for e in entries {
+        if elock_entry_epoch(e.name) is .Some(n) {
+            if n < keep { elock_remove_quiet(std.path.join(dir, e.name)) }
+        }
+    }
+}
+
+/// Takes the lock in `dir` (created when missing) for `owner` without waiting: the next epoch
+/// when the directory holds none, a released one, or a stale one; fails `LockBusy` naming the
+/// live holder otherwise. Fails `TimedOut` if other contenders keep changing the directory
+/// through every retry.
+pub fn std.perf.EpochLock.try_acquire(dir: str, owner: str, cfg: std.perf.EpochLockConfig) -> std.perf.EpochLock needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.perf.LockBusy } {
+    std.sys.Fs.make_dir_all(dir)?
+    let epoch: u64 = for _ in 0..ELOCK_RETRIES {
+        match elock_attempt(dir, owner, cfg)? {
+            ElockStep.Won { epoch } => break epoch,
+            ElockStep.Busy { holder } => fail std.perf.LockBusy { holder },
+            ElockStep.Raced => (),
+        }
+    } else {
+        fail std.sys.io(std.sys.IoKind.TimedOut, dir)
+    }
+    elock_prune(dir, epoch)
+    std.perf.EpochLock { dir: dir.clone(), epoch, owner: owner.clone() }
+}
+
+/// The record of the lock's current epoch in `dir`, or `None` when it holds no readable one.
+pub fn std.perf.EpochLock.peek(dir: str) -> Option<std.perf.EpochRecord> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return .None }
+    let .Some(top) = elock_top(dir)? else { return .None }
+    match elock_read(dir, top)? {
+        ElockSeen.Found { record } => .Some(record),
+        ElockSeen.Gone => .None,
+        ElockSeen.Corrupt => .None,
+    }
+}
+
+/// The epoch this handle holds.
+pub fn std.perf.EpochLock.epoch(l: std.perf.EpochLock) -> u64 {
+    l.epoch
+}
+
+/// Fails `LockLost` unless `epoch` is still the directory's top epoch, held by `owner`.
+priv fn elock_check_owned(dir: str, epoch: u64, owner: str) needs { std.sys.Fs } fails { std.sys.IoError, std.perf.LockLost } {
+    let top: Option<u64> = elock_top(dir)?
+    if top != .Some(epoch) { fail std.perf.LockLost { epoch, top } }
+    let held: bool = match elock_read(dir, epoch)? {
+        ElockSeen.Found { record } => record.owner == owner && record.state is std.perf.EpochState.Held,
+        ElockSeen.Gone => false,
+        ElockSeen.Corrupt => false,
+    }
+    if !held { fail std.perf.LockLost { epoch, top } }
+}
+
+priv fn elock_rewrite(dir: str, record: std.perf.EpochRecord) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = std.path.join(dir, std.perf.epoch_lock_name(record.epoch))
+    std.sys.Fs.write(path, std.bytes.of_str(std.json.encode<std.perf.EpochRecord>(record)))?
+}
+
+/// Restarts the stale timeout for a run longer than `stale_after_ns` by taking the next epoch
+/// over the one `l` holds. Renewing publishes the same name a contender reclaiming the held
+/// epoch as stale would, so exactly one of them wins it: a holder that loses fails `LockLost`
+/// and never believes it still holds the lock beside the new owner. Fails `Invalid` when the
+/// held epoch is the last one a name can carry.
+pub fn std.perf.EpochLock.renew(mut l: std.perf.EpochLock) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.perf.LockLost } {
+    elock_check_owned(l.dir, l.epoch, l.owner)?
+    let next: u64 = elock_next(l.dir, l.epoch)?
+    let record: std.perf.EpochRecord = std.perf.EpochRecord {
+        epoch: next,
+        owner: l.owner.clone(),
+        since_ns: std.sys.Clock.now(),
+        state: std.perf.EpochState.Held,
+    }
+    if !elock_publish(l.dir, record)? { fail std.perf.LockLost { epoch: l.epoch, top: elock_top(l.dir)? } }
+    elock_prune(l.dir, next)
+    l.epoch = next
+}
+
+/// Gives the epoch back: its record stays as the directory's top, marked `Released`, so the
+/// next owner takes the following epoch at once. A newer owner that reclaimed and pruned the
+/// epoch while this call was rewriting it would see that file come back, so it is removed again
+/// whenever the epoch is no longer the top.
+pub fn std.perf.EpochLock.release(move l: std.perf.EpochLock) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.perf.LockLost } {
+    let std.perf.EpochLock { dir, epoch, owner } = l
+    elock_check_owned(dir, epoch, owner)?
+    elock_rewrite(dir, std.perf.EpochRecord { epoch, owner, since_ns: std.sys.Clock.now(), state: std.perf.EpochState.Released })?
+    if elock_top(dir)? != .Some(epoch) { elock_remove_quiet(std.path.join(dir, std.perf.epoch_lock_name(epoch))) }
+}
+
+/// Releases `l` and drops any failure, the cleanup a scope runs on its way out
+/// (`errdefer std.perf.EpochLock.release_quiet(move l)`); a stale holder simply loses the lock.
+pub fn std.perf.EpochLock.release_quiet(move l: std.perf.EpochLock) needs { std.sys.Fs, std.sys.Clock } {
+    let _: Option<()> = try std.perf.EpochLock.release(move l)
+}

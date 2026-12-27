@@ -1,0 +1,275 @@
+/// Ergonomic filesystem helpers over `std.os`, `std.path` and `std.sys.Fs`: creating parent
+/// directories without hand-rolled slash scans, atomic temp-write + rename,
+/// a deterministic tree walk, and a scratch file that owns its own cleanup.
+namespace std.fs_ops;
+
+/// Creates every missing parent directory of `path` via `std.os.mkdir_all`, fast-pathing an
+/// already-existing real directory with a single `lstat`. Rejects paths containing embedded NUL
+/// with `EINVAL`. Paths with no parent to create (`"file.txt"`, `"./file.txt"`, `"/"`, `""`,
+/// `"C:\\top.txt"`, `"C:\\"`) are a no-op.
+pub fn ensure_parent(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.text.find_byte_in(path, 0u64, path.len, 0u8) < path.len {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    match std.path.parent_view_in(flavor, path) {
+        .None => return,
+        .Some(dir) => {
+            if dir.len == 0u64 || dir == "." || std.path.is_root_in(flavor, dir) {
+                return
+            }
+            let st: std.sys.CStat = std.sys.zero_stat()
+            let already_dir: bool = std.os.lstat_bytes_code(dir, mut st) == 0 && (std.sys.stat_mode(st) & 61440u16) == 16384u16
+            if !already_dir {
+                std.os.mkdir_all(dir)?
+            }
+        },
+    }
+}
+
+/// Atomically writes `bytes` to `path` via a sibling `O_EXCL` temp file, flush, and rename
+/// (`std.os.save_atomic`), so readers see either the old contents or the complete new contents.
+pub fn write_atomic(path: str, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.save_atomic(path, bytes)?
+}
+
+/// One entry `std.fs_ops.walk_dir` found below the directory it started from: the full `path`,
+/// whether it is a directory (`is_dir`), and how many components below the start it sits
+/// (`depth`, 1 for a direct child). A symbolic link is an entry, never a directory to enter, so
+/// a tree holding a link back to itself still walks once.
+pub struct std.fs_ops.WalkEntry {
+    path: str,
+    is_dir: bool,
+    depth: u32,
+}
+
+/// One walk's answer: `entries` in [[std.fs_ops.walk_dir]] order, and `skipped` — the child
+/// directories the walk could not list (permission denied, or gone before it could be read) and
+/// therefore did not descend into. `skipped` is empty for a walk that read everything.
+pub struct std.fs_ops.WalkReport {
+    entries: Vec<std.fs_ops.WalkEntry>,
+    skipped: Vec<str>,
+}
+
+/// Whether `v` is already sorted ascending by entry name (true for `SystemFs.list`).
+priv fn entries_sorted(v: Vec<std.sys.DirEntry>) -> bool {
+    let n: u64 = v.len()
+    let i: u64 = 1u64
+    while i < n {
+        if v[i - 1u64].name.cmp(v[i].name) is Ordering.Greater {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Orders one directory's entries by leaf name, so a walk's order never depends on the
+/// filesystem's own answer.
+priv fn walk_sort(mut v: Vec<std.sys.DirEntry>) {
+    if !entries_sorted(v) {
+        v.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> Ordering {
+            a.name.cmp(b.name)
+        })
+    }
+}
+
+/// Byte end of `dir` passed to [[std.path.join_in]] when joining walk entries. On Windows, trims
+/// trailing non-root separators via [[std.path.win_trim_end]] so roots and prefix bytes stay
+/// intact and verbatim (`\\?\`) paths keep `/` literal.
+priv fn walk_dir_end(flavor: std.path.PathFlavor, dir: str) -> u64 {
+    match flavor {
+        .Posix => dir.len(),
+        .Windows => std.path.win_trim_end(dir, std.path.parse_win_prefix(dir)),
+    }
+}
+
+/// Pushes sorted directory entries in reverse onto `steps` so LIFO traversal visits them in order.
+priv fn push_walk_entries(
+    flavor: std.path.PathFlavor,
+    dir: str,
+    entries: Vec<std.sys.DirEntry>,
+    depth: u32,
+    mut steps: Vec<Step>,
+) {
+    let end = walk_dir_end(flavor, dir)
+    let k: u64 = entries.len()
+    while k > 0u64 {
+        k = k - 1u64
+        let name: str = entries[k].name
+        if name != "." && name != ".." {
+            steps.push(Step.Take {
+                path: std.path.join_in(flavor, dir[0..end], name),
+                is_dir: entries[k].kind is std.sys.FileKind.Dir,
+                depth,
+            })
+        }
+    }
+}
+
+/// The next thing a walk does: list a directory, or take one entry it already saw. Keeping the
+/// work on a stack instead of the call stack lets a deep tree walk without growing one.
+priv enum Step {
+    List { dir: str, depth: u32 },
+    Take { path: str, is_dir: bool, depth: u32 },
+}
+
+/// Whether a walk steps past a directory it cannot list: permission denied, or a directory that
+/// vanished between its parent's listing and the read that would have entered it. A walk of a
+/// whole system meets both (`/proc`, another user's home), and one of them must never cost the
+/// entries the walk already found.
+priv fn walk_skippable(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Denied | .NotPermitted | .NotFound => true,
+        _ => false,
+    }
+}
+
+/// Every entry below the directory at `root`, depth first and deterministic: a directory's
+/// children come in name order, and each directory is listed before its contents, so two walks
+/// of one tree answer the same vector. `root` itself is not an entry; its children have depth 1.
+/// Entry paths are joined with [[std.path.join_in]]; on Windows, trailing non-root separators are
+/// trimmed via [[std.path.win_trim_end]] first (preserving root and prefix bytes, and keeping `/`
+/// literal in verbatim `\\?\` paths), so `walk_dir("dir/")` matches `walk_dir("dir")`.
+/// Symbolic links are listed and never followed. A `root` that cannot be listed fails
+/// `IoError`; a child directory the walk cannot list is skipped, and
+/// [[std.fs_ops.walk_dir_report]] names the ones it was.
+pub fn std.fs_ops.walk_dir(root: str) -> Vec<std.fs_ops.WalkEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let report = std.fs_ops.walk_dir_report(root)?
+    report.entries
+}
+
+/// [[std.fs_ops.walk_dir]] and the child directories it could not list, so a caller reporting a
+/// walk of a whole tree names the parts it never saw instead of guessing why entries are
+/// missing. A `root` that cannot be listed still fails `IoError`.
+pub fn std.fs_ops.walk_dir_report(root: str) -> std.fs_ops.WalkReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let skipped: Vec<str> = Vec.new()
+    let entries = walk_entries(std.path.host_flavor(), root, mut skipped)?
+    std.fs_ops.WalkReport { entries, skipped }
+}
+
+/// One walk over `std.sys.Fs` under `flavor`, appending every skipped child directory to
+/// `skipped`.
+priv fn walk_entries(
+    flavor: std.path.PathFlavor,
+    root: str,
+    mut skipped: Vec<str>,
+) -> Vec<std.fs_ops.WalkEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<std.fs_ops.WalkEntry> = Vec.new()
+    let steps: Vec<Step> = Vec.new()
+    steps.push(Step.List { dir: root.clone(), depth: 1 })
+    loop {
+        let step: Step = try { steps.pop()? } catch { NotFound {} => break }
+        match step {
+            Step.List { dir, depth } => {
+                let listed: Option<Vec<std.sys.DirEntry>> = try {
+                    Option<Vec<std.sys.DirEntry>>.Some(std.sys.Fs.list(dir)?)
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        // The directory the walk tried to list, never the path the failed call
+                        // happened to name: `skipped` says which part of the walk was not seen.
+                        if depth == 1u32 || !walk_skippable(kind) {
+                            fail std.sys.IoError { kind, path: dir.clone() }
+                        }
+                        skipped.push(dir.clone())
+                        Option<Vec<std.sys.DirEntry>>.None
+                    }
+                }
+                let entries: Vec<std.sys.DirEntry> = match listed {
+                    .Some(value) => value,
+                    .None => Vec.new(),
+                }
+                let n: u64 = entries.len()
+                if n > 0u64 {
+                    walk_sort(mut entries)
+                    push_walk_entries(flavor, dir, entries, depth, mut steps)
+                }
+            },
+            Step.Take { path, is_dir, depth } => {
+                if is_dir {
+                    out.push(std.fs_ops.WalkEntry { path: path.clone(), is_dir, depth })
+                    steps.push(Step.List { dir: path, depth: depth + 1 })
+                } else {
+                    out.push(std.fs_ops.WalkEntry { path, is_dir, depth })
+                }
+            },
+        }
+        continue()
+    }
+    out
+}
+
+/// A scratch file this process owns: `TempFile.create` opens it exclusively (`0o600`, `O_EXCL`,
+/// `O_CLOEXEC` on POSIX) under `std.sys.temp_dir_for` with an unpredictable OS-entropy nonce from
+/// `std.sys.Fs.temp_seed`. `linear`, so forgetting `close` (keep on disk) or `remove` (close and
+/// unlink) is a check error, and double-close / write-after-close cannot compile.
+pub linear struct std.fs_ops.TempFile {
+    priv path: str,
+    priv fd: std.os.Fd,
+}
+
+priv fn temp_prefix_valid(prefix: str) -> bool {
+    if prefix == "." || prefix == ".." { return false }
+    for i in 0..prefix.len {
+        let b: u8 = prefix.byte(i)
+        if b == '/' || b == '\\' || b == 0u8 { return false }
+    }
+    true
+}
+
+/// Creates an empty scratch file under `std.sys.temp_dir_for` (POSIX `TMPDIR` or `/tmp`; Windows
+/// `TEMP`/`TMP`/`TMPDIR` or `%SystemRoot%\Temp`), opened exclusively through
+/// `std.sys.Fs.open_mode_os` with `std.sys.OpenHow.CreateNew` and mode `0o600` (`O_CLOEXEC` on
+/// POSIX), seeded via `std.sys.Fs.temp_seed`. `prefix` must be a single leaf name (no `/`, `\\`,
+/// NUL, `.`, or `..`), else fails `std.sys.IoError` with kind `Invalid`; exhausting 64 seeded
+/// attempts fails `std.sys.IoError` with kind `Exists`.
+pub fn std.fs_ops.TempFile.create(prefix: str) -> std.fs_ops.TempFile needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if !temp_prefix_valid(prefix) {
+        fail std.sys.io(std.sys.IoKind.Invalid, prefix)
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let base: str = std.sys.temp_dir_for(flavor)
+    let (pid, seed): (i32, u64) = std.sys.Fs.temp_seed(prefix)
+    loop (n: u64 = 0) {
+        if n == 64 {
+            fail std.sys.io(std.sys.IoKind.Exists, base)
+        }
+        let leaf: str = std.os.temp_name("", prefix, pid, std.u64.wrapping_add(seed, n))
+        let full: str = std.path.join_in(flavor, base, leaf)
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(full),
+            std.sys.OpenHow.CreateNew,
+            384u32,
+        )
+        match opened {
+            .Ok(fd) => break std.fs_ops.TempFile { path: full, fd },
+            .Err(err) => if err.kind is .Exists { continue(n + 1) } else { fail err },
+        }
+    }
+}
+
+/// The path of the file this temp file created.
+pub fn std.fs_ops.TempFile.path(t: std.fs_ops.TempFile) -> str {
+    t.path.clone()
+}
+
+/// Appends `bytes` to the temp file's descriptor via `std.sys.Fs.write_all`, failing `std.sys.IoError`.
+pub fn std.fs_ops.TempFile.write_all(t: std.fs_ops.TempFile, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(t.fd, bytes)?
+}
+
+/// Consumes the temp file, closing its descriptor via `std.sys.Fs.close` and keeping it on disk at
+/// `path` for the owner to read or remove; any close error propagates as `std.sys.IoError`. Because
+/// `TempFile` is `linear`, double-close and write-after-close cannot compile.
+pub fn std.fs_ops.TempFile.close(move t: std.fs_ops.TempFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let std.fs_ops.TempFile { path: _, fd } = t;
+    std.sys.Fs.close(move fd)?
+}
+
+/// Consumes the temp file, closing its descriptor and unlinking `path` via `std.sys.Fs`; close and
+/// remove failures are swallowed so cleanup never leaves the `linear` value unconsumed.
+pub fn std.fs_ops.TempFile.remove(move t: std.fs_ops.TempFile) needs { std.sys.Fs } {
+    let std.fs_ops.TempFile { path, fd } = t
+    let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}

@@ -1,0 +1,851 @@
+namespace bsqlite
+
+// Regression tests for system-table DDL restrictions (#3305), ANALYZE
+// sqlite_stat* admission (#3306), and read-only ON CONFLICT autoindexes (#2400).
+
+priv fn schema_compat_err(mut db: Database, sql: str) -> Option<Error> needs { std.sys.Fs } {
+    match (try db.exec(sql)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn schema_compat_prepare_error(
+    mut db: Database,
+    sql: str,
+) -> Option<Error> needs { std.sys.Fs } {
+    match move (try db.prepare(sql)) {
+        .Ok(st) => {
+            test_close_statement(move st, mut db)
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn schema_compat_open_writer_err(path: str) -> Option<Error> needs { std.sys.Fs } {
+    match move (try Database.open_writer(path, "")) {
+        .Ok(db) => {
+            Database.close(move db)
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+@derive(Copy)
+priv enum InjectRoot {
+    Rootless,
+    TableLeaf,
+    IndexLeaf,
+}
+
+priv struct SchemaInject {
+    priv kind: str,
+    priv name: str,
+    priv table: str,
+    priv root: InjectRoot,
+    priv sql: str,
+}
+
+priv fn schema_compat_inject(
+    mut db: Database,
+    rows: [SchemaInject],
+) needs { std.sys.Fs } fails { Error } {
+    let boundary = begin_statement(mut db.session)?
+    try {
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let next_raw = cat.trees.len().to_u32()
+        for row in rows {
+            let root = match row.root {
+                .Rootless => PageId { raw: 0 },
+                .TableLeaf | .IndexLeaf => {
+                    let ty = if row.root is .TableLeaf { PAGE_LEAF_TABLE } else { PAGE_LEAF_INDEX }
+                    let id = TreeId { raw: next_raw }
+                    next_raw += 1
+                    ss_new_root(mut db.session.pager, id, ty)?
+                }
+            }
+            ss_schema_row(
+                mut db.session.pager,
+                cat,
+                row.kind,
+                row.name,
+                row.table,
+                root,
+                row.sql,
+                mut db.session.work,
+                mut db.session.tree,
+            )?
+        }
+        ss_bump_cookie(mut db.session.pager)?
+    } catch {
+        e => {
+            cancel_statement(mut db.session, boundary)?
+            fail e
+        }
+    }
+    accept_statement(mut db.session, boundary)?
+}
+
+test "CREATE TRIGGER and CREATE INDEX reject sqlite system tables" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-systbl-trig")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db.sqlite"
+        let trigger_sql = "CREATE TRIGGER g AFTER INSERT ON sqlite_sequence BEGIN SELECT 1; END"
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            // Before sqlite_sequence exists, targeting it reports NotFound like SQLite.
+            assert schema_compat_err(mut db, trigger_sql) is .Some(.NotFound)
+            assert schema_compat_err(mut db, "CREATE INDEX q ON sqlite_sequence(name)") is
+                .Some(.NotFound)
+            // sqlite_schema and sqlite_master always exist and fail as system tables.
+            assert schema_compat_err(
+                mut db,
+                "CREATE TRIGGER gs AFTER INSERT ON sqlite_schema BEGIN SELECT 1; END",
+            ) is .Some(.Sql)
+            assert schema_compat_err(
+                mut db,
+                "CREATE TRIGGER gm AFTER INSERT ON sqlite_master BEGIN SELECT 1; END",
+            ) is .Some(.Sql)
+            assert schema_compat_err(mut db, "CREATE INDEX qs ON sqlite_schema(name)") is
+                .Some(.Sql)
+            assert schema_compat_err(mut db, "CREATE INDEX qm ON sqlite_master(name)") is
+                .Some(.Sql)
+
+            let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v)")?
+            let _ = db.exec("INSERT INTO t(v) VALUES('kept')")?
+            for bad in [
+                "CREATE TRIGGER g AFTER INSERT ON sqlite_sequence BEGIN SELECT 1; END",
+                "CREATE TRIGGER g AFTER INSERT ON SQLITE_SEQUENCE BEGIN SELECT 1; END",
+                "CREATE TRIGGER g AFTER INSERT ON \"sqlite_sequence\" BEGIN SELECT 1; END",
+                "CREATE TRIGGER g BEFORE DELETE ON sqlite_sequence BEGIN SELECT 1; END",
+                "CREATE TRIGGER g INSTEAD OF INSERT ON sqlite_sequence BEGIN SELECT 1; END",
+                "CREATE TRIGGER IF NOT EXISTS g INSERT ON sqlite_sequence BEGIN SELECT 1; END",
+                "CREATE INDEX q ON sqlite_sequence(name)",
+                "CREATE INDEX q ON SQLITE_SEQUENCE(name)",
+                "CREATE UNIQUE INDEX q ON sqlite_sequence(name)",
+                "CREATE INDEX IF NOT EXISTS q ON sqlite_sequence(name)",
+            ] {
+                assert schema_compat_err(mut db, bad) is .Some(.Sql)
+            }
+            // A view reading sqlite_sequence may still carry an INSTEAD OF trigger.
+            let _ = db.exec("CREATE VIEW seq_v AS SELECT * FROM sqlite_sequence")?
+            let _ = db.exec(
+                "CREATE TRIGGER gv INSTEAD OF INSERT ON seq_v BEGIN SELECT 1; END",
+            )?
+            // Nonexistent sqlite_* table stays NotFound.
+            assert schema_compat_err(
+                mut db,
+                "CREATE TRIGGER gx AFTER INSERT ON sqlite_missing BEGIN SELECT 1; END",
+            ) is .Some(.NotFound)
+        }
+        if b8_has_stock() {
+            assert b8_stock(path, "SELECT id, v FROM t; PRAGMA integrity_check;")? ==
+                "1\tkept\nok\n"
+        }
+        // A legacy file storing a trigger on sqlite_sequence fails admission as Corrupt.
+        let bad_trig = "$dir/legacy-bad-trig.sqlite"
+        {
+            let db = Database.open_writer(bad_trig, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v)")?
+            schema_compat_inject(mut db, [SchemaInject {
+                kind: "trigger",
+                name: "g",
+                table: "sqlite_sequence",
+                root: .Rootless,
+                sql: trigger_sql,
+            }])?
+        }
+        assert schema_compat_open_writer_err(bad_trig) is .Some(.Corrupt)
+        // A legacy file storing an index on sqlite_sequence fails writer admission as Unsupported
+        // (internal sqlite_sequence writers skip secondary indexes), while reads still open it.
+        let bad_idx = "$dir/legacy-bad-idx.sqlite"
+        {
+            let db = Database.open_writer(bad_idx, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v)")?
+            schema_compat_inject(mut db, [SchemaInject {
+                kind: "index",
+                name: "q",
+                table: "sqlite_sequence",
+                root: .IndexLeaf,
+                sql: "CREATE INDEX q ON sqlite_sequence(name)",
+            }])?
+        }
+        assert schema_compat_open_writer_err(bad_idx) is .Some(.Unsupported)
+        {
+            let ro = Database.open(bad_idx)?
+            defer Database.close(move ro)
+            assert connection_int(mut ro, "SELECT count(*) FROM t")? == 0
+        }
+    }
+}
+
+test "ANALYZE sqlite_stat tables allow writes and DROP while rejecting DDL" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-stat-admit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // Pure-Blood path (independent of whether stock sqlite3 is installed).
+        let path = "$dir/stat-pure.sqlite"
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            assert schema_compat_err(mut db, "CREATE TABLE sqlite_stat1(tbl,idx,stat)") is
+                .Some(.Sql)
+            assert schema_compat_err(mut db, "ALTER TABLE sqlite_stat1 ADD COLUMN z INT") is
+                .Some(.NotFound)
+            assert schema_compat_err(mut db, "ALTER TABLE sqlite_schema ADD COLUMN z INT") is
+                .Some(.Unsupported)
+            let _ = db.exec("CREATE TABLE t(a INT, b INT)")?
+            let _ = db.exec("CREATE INDEX i ON t(b)")?
+            let _ = db.exec("CREATE TABLE u(a INT)")?
+            let _ = db.exec("CREATE TRIGGER t AFTER INSERT ON u BEGIN SELECT 1; END")?
+            let _ = db.exec("INSERT INTO t VALUES(1, 2)")?
+            schema_compat_inject(mut db, [
+                SchemaInject {
+                    kind: "table", name: "sqlite_stat1", table: "sqlite_stat1", root: .TableLeaf,
+                    sql: "CREATE TABLE sqlite_stat1(tbl,idx,stat)",
+                },
+                SchemaInject {
+                    kind: "table", name: "sqlite_stat2", table: "sqlite_stat2", root: .TableLeaf,
+                    sql: "CREATE TABLE sqlite_stat2(tbl,idx,sampleno,sample)",
+                },
+                SchemaInject {
+                    kind: "table", name: "sqlite_stat3", table: "sqlite_stat3", root: .TableLeaf,
+                    sql: "CREATE TABLE sqlite_stat3(tbl,idx,nEq,nLt,nDLt,sample)",
+                },
+                SchemaInject {
+                    kind: "table", name: "sqlite_stat4", table: "sqlite_stat4", root: .TableLeaf,
+                    sql: "CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)",
+                },
+            ])?
+        }
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            let _ = db.exec("INSERT INTO t VALUES(3, 4)")?
+            assert connection_int(mut db, "SELECT count(*) FROM t")? == 2
+            let _ = db.exec("INSERT INTO sqlite_stat1 VALUES('t', 'i', '2 1')")?
+            let _ = db.exec("INSERT INTO sqlite_stat1 VALUES('T', 'I', '9 9')")?
+            let _ = db.exec("INSERT INTO sqlite_stat1(tbl) VALUES('t')")?
+            let _ = db.exec("INSERT INTO sqlite_stat1 VALUES('u', 'i', '1 1')")?
+            let _ = db.exec("INSERT INTO sqlite_stat1 VALUES('u', NULL, '1')")?
+            let _ = db.exec("INSERT INTO sqlite_stat2 VALUES('t', 'i', 0, 2)")?
+            let _ = db.exec("INSERT INTO sqlite_stat2 VALUES('t', NULL, 1, 4)")?
+            let _ = db.exec("INSERT INTO sqlite_stat2 VALUES('T', 'I', 0, 9)")?
+            let _ = db.exec("INSERT INTO sqlite_stat2 VALUES('sqlite_stat1', NULL, 0, 1)")?
+            let _ = db.exec("INSERT INTO sqlite_stat3 VALUES('t', 'i', 1, 0, 1, 2)")?
+            let _ = db.exec("INSERT INTO sqlite_stat3 VALUES('t', NULL, 1, 0, 1, 4)")?
+            let _ = db.exec("INSERT INTO sqlite_stat3 VALUES('sqlite_stat1', NULL, 1, 0, 1, 1)")?
+            let _ = db.exec("INSERT INTO sqlite_stat4 VALUES('t', 'i', '1', '0', '1', 2)")?
+            let _ = db.exec(
+                "INSERT INTO sqlite_stat4 VALUES('sqlite_stat1', NULL, '1', '0', '1', 1)",
+            )?
+            let _ = db.exec("UPDATE sqlite_stat1 SET stat = '3 1' WHERE tbl = 't' AND idx = 'i'")?
+            for bad in [
+                "CREATE TABLE sqlite_stat1(tbl,idx,stat)",
+                "CREATE TRIGGER tr AFTER INSERT ON sqlite_stat1 BEGIN SELECT 1; END",
+                "CREATE INDEX ix ON sqlite_stat1(tbl)",
+                "CREATE INDEX ix ON SQLITE_STAT1(tbl)",
+                "CREATE TRIGGER tr4 AFTER INSERT ON sqlite_stat4 BEGIN SELECT 1; END",
+                "CREATE INDEX ix4 ON sqlite_stat4(tbl)",
+            ] {
+                assert schema_compat_err(mut db, bad) is .Some(.Sql)
+            }
+            for bad_alter in [
+                "ALTER TABLE sqlite_stat1 ADD COLUMN z INT",
+                "ALTER TABLE sqlite_stat4 ADD COLUMN z INT",
+            ] {
+                assert schema_compat_err(mut db, bad_alter) is .Some(.Unsupported)
+            }
+            // DROP TRIGGER sharing a table's name must not clear the table's stats.
+            let _ = db.exec("DROP TRIGGER t")?
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat1")? == 5
+            // With no triggers left, RENAME TO reaches plan_alter instead of the trigger guard.
+            assert schema_compat_err(
+                mut db,
+                "ALTER TABLE sqlite_stat1 RENAME TO stats_copy",
+            ) is .Some(.Unsupported)
+            // ALTER TABLE RENAME TO leaves sqlite_stat1 rows untouched (matches SQLite 3.55.0).
+            let _ = db.exec("ALTER TABLE u RENAME TO u2")?
+            assert connection_int(
+                mut db,
+                "SELECT count(*) FROM sqlite_stat1 WHERE tbl = 'u'",
+            )? == 2
+            // DROP INDEX clears exact-case idx matches across sqlite_stat1..4
+            // and safely skips rows whose idx column is NULL.
+            let _ = db.exec("BEGIN")?
+            let _ = db.exec("DROP INDEX i")?
+            assert trig_seq_text(
+                mut db,
+                "SELECT tbl, ifnull(idx, '') FROM sqlite_stat1 ORDER BY rowid",
+            )? == "T|I\nt|\nu|\n"
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat2")? == 3
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat3")? == 2
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat4")? == 1
+            // ROLLBACK restores the deleted statistics rows.
+            let _ = db.exec("ROLLBACK")?
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat1")? == 5
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat2")? == 4
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat3")? == 3
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat4")? == 2
+            // DROP TABLE clears exact-case tbl matches (case-different 'T' survives).
+            let _ = db.exec("DROP INDEX I")?
+            let _ = db.exec("DROP TABLE T")?
+            assert trig_seq_text(
+                mut db,
+                "SELECT tbl, ifnull(idx, '') FROM sqlite_stat1 ORDER BY rowid",
+            )? == "T|I\nu|\n"
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat2")? == 2
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat3")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat4")? == 1
+            // Dropping a sqlite_stat* table clears its rows from sibling stat tables.
+            let _ = db.exec("DROP TABLE sqlite_stat1")?
+            assert trig_seq_text(mut db, "SELECT tbl FROM sqlite_stat2")? == "T\n"
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat3")? == 0
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat4")? == 0
+            let _ = db.exec("DROP TABLE sqlite_stat2")?
+            let _ = db.exec("DROP TABLE sqlite_stat3")?
+            let _ = db.exec("DROP TABLE sqlite_stat4")?
+            let _ = db.exec("DROP TABLE IF EXISTS sqlite_stat1")?
+        }
+        // Reopen to confirm the dropped sqlite_stat* tables are gone from sqlite_schema.
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            assert connection_int(
+                mut db,
+                "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'sqlite_stat%'",
+            )? == 0
+        }
+        // Reordered sqlite_stat1 columns are resolved by name via col_index.
+        let reordered = "$dir/stat-reordered.sqlite"
+        {
+            let db = Database.open_writer(reordered, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(a INT)")?
+            schema_compat_inject(mut db, [SchemaInject {
+                kind: "table", name: "sqlite_stat1", table: "sqlite_stat1", root: .TableLeaf,
+                sql: "CREATE TABLE sqlite_stat1(idx,tbl,stat)",
+            }])?
+        }
+        {
+            let db = Database.open_writer(reordered, "")?
+            defer Database.close(move db)
+            let _ = db.exec("INSERT INTO sqlite_stat1(idx, tbl, stat) VALUES(NULL, 't', '1')")?
+            let _ = db.exec("DROP TABLE t")?
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat1")? == 0
+        }
+        // A virtual table masquerading as sqlite_stat1 fails writer admission as Corrupt.
+        let vstat = "$dir/stat-virtual.sqlite"
+        {
+            let db = Database.open_writer(vstat, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(a INT)")?
+            schema_compat_inject(mut db, [SchemaInject {
+                kind: "table", name: "sqlite_stat1", table: "sqlite_stat1", root: .Rootless,
+                sql: "CREATE VIRTUAL TABLE sqlite_stat1 USING fts5(x)",
+            }])?
+        }
+        assert schema_compat_open_writer_err(vstat) is .Some(.Corrupt)
+        // End-to-end against a database produced by stock sqlite3 ANALYZE.
+        if b8_has_stock() {
+            assert b8_stock(path, "PRAGMA integrity_check;")? == "ok\n"
+            let analyzed = "$dir/analyzed.sqlite"
+            let s1 = "CREATE TABLE t(a, b); CREATE INDEX i ON t(b); "
+            let s2 = "INSERT INTO t VALUES(1, 2); ANALYZE;"
+            let _ = b8_stock(analyzed, "$s1$s2")?
+            {
+                let db = Database.open_writer(analyzed, "")?
+                defer Database.close(move db)
+                let _ = db.exec("INSERT INTO t VALUES(3, 4)")?
+                assert connection_int(mut db, "SELECT count(*) FROM t")? == 2
+                let _ = db.exec("CREATE TABLE c(x REFERENCES sqlite_stat1(tbl))")?
+                let _ = db.exec("PRAGMA foreign_keys = ON")?
+                assert schema_compat_err(mut db, "DROP TABLE t") is .Some(.Sql)
+                assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat1")? == 1
+                let _ = db.exec("PRAGMA foreign_keys = OFF")?
+                let _ = db.exec("DROP TABLE c")?
+                let _ = db.exec("DROP TABLE sqlite_stat1")?
+            }
+            let check_sql = "SELECT count(*) FROM t; PRAGMA integrity_check;"
+            assert b8_stock(analyzed, check_sql)? == "2\nok\n"
+        }
+    }
+}
+
+test "sqlite_stat admission rejects non-plain shapes and DROP respects foreign keys" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-stat-guard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let bad_shapes: [(str, InjectRoot, str); 15] = [
+            ("sqlite_stat1", .IndexLeaf,
+                "CREATE TABLE sqlite_stat1(tbl,idx,stat,PRIMARY KEY(tbl)) WITHOUT ROWID"),
+            ("sqlite_stat1", .TableLeaf,
+                "CREATE TABLE sqlite_stat1(id INTEGER PRIMARY KEY,tbl,idx,stat)"),
+            ("sqlite_stat1", .TableLeaf,
+                "CREATE TABLE sqlite_stat1(tbl REFERENCES p(id),idx,stat)"),
+            ("sqlite_stat2", .TableLeaf,
+                "CREATE TABLE sqlite_stat2(tbl,idx,s,FOREIGN KEY(idx) REFERENCES p(id))"),
+            ("sqlite_stat1", .TableLeaf, "CREATE TABLE sqlite_stat1(idx,stat)"),
+            ("sqlite_stat3", .TableLeaf, "CREATE TABLE sqlite_stat3(tbl,stat)"),
+            ("sqlite_stat1", .TableLeaf, "CREATE TABLE sqlite_stat1(tbl,idx AS (tbl),stat)"),
+            ("sqlite_stat4", .TableLeaf,
+                "CREATE TABLE sqlite_stat4(tbl AS (idx) STORED,idx,stat)"),
+            ("sqlite_stat1", .TableLeaf, "CREATE TABLE sqlite_stat1(tbl COLLATE NOCASE,idx,stat)"),
+            ("sqlite_stat1", .TableLeaf, "CREATE TABLE sqlite_stat1(tbl,idx COLLATE RTRIM,stat)"),
+            ("sqlite_stat1", .TableLeaf, "CREATE TABLE sqlite_stat1(tbl INT,idx,stat)"),
+            ("sqlite_stat1", .TableLeaf, "CREATE TABLE sqlite_stat1(tbl,idx NUMERIC,stat)"),
+            ("sqlite_stat1", .TableLeaf, "CREATE TABLE sqlite_stat1(tbl REAL,idx,stat)"),
+            ("sqlite_stat1", .TableLeaf, "CREATE TABLE sqlite_stat1(tbl DEFAULT 't',idx,stat)"),
+            ("sqlite_stat1", .TableLeaf, "CREATE TABLE sqlite_stat1(tbl,idx DEFAULT NULL,stat)"),
+        ]
+        for i in 0..bad_shapes.len() {
+            let (name, root, sql) = bad_shapes[i]
+            let p = "$dir/bad-$i.sqlite"
+            {
+                let db = Database.open_writer(p, "")?
+                defer Database.close(move db)
+                let _ = db.exec("CREATE TABLE p(id INTEGER PRIMARY KEY)")?
+                schema_compat_inject(mut db, [SchemaInject {
+                    kind: "table", name: name.clone(), table: name.clone(), root, sql: sql.clone(),
+                }])?
+            }
+            assert schema_compat_open_writer_err(p) is .Some(.Unsupported)
+        }
+        // Inject the companion implicit autoindex row for UNIQUE so a missing
+        // autoindex reservation cannot mask the sqlite_stat1 rejection, and
+        // check admit_stat_table directly to isolate def.autos from the
+        // sqlite_ index guard.
+        let uniq_sql = "CREATE TABLE sqlite_stat1(tbl UNIQUE,idx,stat)"
+        let uniq_def = write_table_with_key_mode(uniq_sql, default_hash_key(), .DeferUnsupported)?
+        assert uniq_def.autos.len() == 1
+        assert (try admit_stat_table(uniq_def)) is .Err(.Unsupported)
+        let ok_def = write_table_with_key_mode(
+            "CREATE TABLE sqlite_stat1(tbl TEXT,idx TEXT,stat TEXT)",
+            default_hash_key(),
+            .DeferUnsupported,
+        )?
+        assert (try admit_stat_table(ok_def)) is .Ok(())
+        let uniq_p = "$dir/bad-unique.sqlite"
+        {
+            let db = Database.open_writer(uniq_p, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE p(id INTEGER PRIMARY KEY)")?
+            schema_compat_inject(mut db, [
+                SchemaInject {
+                    kind: "table", name: "sqlite_stat1", table: "sqlite_stat1",
+                    root: .TableLeaf, sql: uniq_sql.clone(),
+                },
+                SchemaInject {
+                    kind: "index", name: "sqlite_autoindex_sqlite_stat1_1", table: "sqlite_stat1",
+                    root: .IndexLeaf, sql: "",
+                },
+            ])?
+        }
+        assert schema_compat_open_writer_err(uniq_p) is .Some(.Unsupported)
+        // Plain TEXT affinity stays admitted.
+        let text_ok = "$dir/ok-text.sqlite"
+        {
+            let db = Database.open_writer(text_ok, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE p(id INT)")?
+            schema_compat_inject(mut db, [SchemaInject {
+                kind: "table", name: "sqlite_stat1", table: "sqlite_stat1", root: .TableLeaf,
+                sql: "CREATE TABLE sqlite_stat1(tbl TEXT,idx TEXT,stat TEXT)",
+            }])?
+        }
+        assert schema_compat_open_writer_err(text_ok) is .None
+
+        // Without any sqlite_stat* table present, a dangling FK does not block DROP.
+        let no_stat = "$dir/stat-absent.sqlite"
+        {
+            let db = Database.open_writer(no_stat, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE p(id INT)")?
+            let _ = db.exec("CREATE TABLE c(x REFERENCES sqlite_stat1(tbl))")?
+            let _ = db.exec("PRAGMA foreign_keys = ON")?
+            let _ = db.exec("DROP TABLE p")?
+        }
+
+        // With foreign_keys = ON, a child referencing sqlite_stat4 blocks DROP cleanly
+        // at prepare time and before drop_effects, without deleting sibling stat rows.
+        let fk_path = "$dir/stat-fk.sqlite"
+        {
+            let db = Database.open_writer(fk_path, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(a INT, b INT); CREATE INDEX i ON t(b)")?
+            let _ = db.exec("CREATE TABLE w(k INT PRIMARY KEY) WITHOUT ROWID")?
+            let _ = db.exec("CREATE VIEW v AS SELECT a FROM t")?
+            let _ = db.exec("CREATE TRIGGER tr_t AFTER INSERT ON t BEGIN SELECT 1; END")?
+            let _ = db.exec("CREATE TABLE p_fail(id INTEGER PRIMARY KEY)")?
+            let _ = db.exec("CREATE TABLE ch_fail(pid REFERENCES p_fail(id) ON DELETE CASCADE)")?
+            let tf_head = "CREATE TRIGGER tr_fail AFTER DELETE ON ch_fail "
+            let _ = db.exec("${tf_head}BEGIN SELECT RAISE(FAIL, 'boom'); END")?
+            let _ = db.exec("CREATE TABLE p_rb(id INTEGER PRIMARY KEY)")?
+            let _ = db.exec("CREATE TABLE ch_rb(pid REFERENCES p_rb(id) ON DELETE CASCADE)")?
+            let tr_head = "CREATE TRIGGER tr_rb AFTER DELETE ON ch_rb "
+            let _ = db.exec("${tr_head}BEGIN SELECT RAISE(ROLLBACK, 'boom'); END")?
+            let _ = db.exec("CREATE TABLE p_res(id INTEGER PRIMARY KEY)")?
+            let _ = db.exec("CREATE TABLE ch_res(pid REFERENCES p_res(id) ON DELETE RESTRICT)")?
+            let _ = db.exec("INSERT INTO p_fail VALUES(1); INSERT INTO ch_fail VALUES(1)")?
+            let _ = db.exec("INSERT INTO p_rb VALUES(1); INSERT INTO ch_rb VALUES(1)")?
+            let _ = db.exec("INSERT INTO p_res VALUES(1); INSERT INTO ch_res VALUES(1)")?
+            let _ = db.exec("CREATE VIRTUAL TABLE ft USING fts5(x)")?
+            let _ = db.exec("INSERT INTO ft VALUES('hi')")?
+            let _ = db.exec("CREATE TABLE c(x REFERENCES sqlite_stat4(tbl))")?
+            schema_compat_inject(mut db, [
+                SchemaInject {
+                    kind: "table", name: "sqlite_stat1", table: "sqlite_stat1", root: .TableLeaf,
+                    sql: "CREATE TABLE sqlite_stat1(tbl,idx,stat)",
+                },
+                SchemaInject {
+                    kind: "table", name: "sqlite_stat4", table: "sqlite_stat4", root: .TableLeaf,
+                    sql: "CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)",
+                },
+            ])?
+        }
+        {
+            let db = Database.open_writer(fk_path, "")?
+            defer Database.close(move db)
+            let _ = db.exec("INSERT INTO sqlite_stat1 VALUES('t', 'i', '1 1')")?
+            let _ = db.exec("INSERT INTO sqlite_stat4 VALUES('t', 'i', '1', '0', '1', 1)")?
+            // Prepared with FK OFF, then stepped after enabling FK ON: must fail with Sql.
+            let drop_t = db.prepare("DROP TABLE t")?
+            let fk_on = try db.exec("PRAGMA foreign_keys = ON")
+            let step_t = try drop_t.step(mut db)
+            let _ = try checked_finish(move drop_t, mut db)
+            assert fk_on is .Ok
+            assert step_t is .Err(.Sql)
+            for blocked in [
+                "DROP TABLE t",
+                "DROP INDEX i",
+                "DROP TABLE sqlite_stat4",
+                "DROP TABLE sqlite_stat1",
+                "DROP TABLE c",
+                "DROP TABLE w",
+                "DROP TABLE ft",
+            ] {
+                assert schema_compat_prepare_error(mut db, blocked) is .Some(.Sql)
+                assert schema_compat_err(mut db, blocked) is .Some(.Sql)
+            }
+            // No-op IF EXISTS drops and VIEW/TRIGGER drops stay allowed.
+            assert schema_compat_prepare_error(mut db, "DROP TABLE IF EXISTS missing") is .None
+            assert schema_compat_prepare_error(mut db, "DROP INDEX IF EXISTS missing") is .None
+            let _ = db.exec("DROP TABLE IF EXISTS missing")?
+            let _ = db.exec("DROP INDEX IF EXISTS missing")?
+            let _ = db.exec("DROP VIEW v")?
+            let _ = db.exec("DROP TRIGGER tr_t")?
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat1")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat4")? == 1
+            assert connection_int(
+                mut db,
+                "SELECT count(*) FROM sqlite_schema WHERE name = 'sqlite_stat4'",
+            )? == 1
+            assert connection_int(
+                mut db,
+                "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'ft%'",
+            )? == 6
+            // Validation runs before drop_effects: cascades, RAISE(FAIL/ROLLBACK), and
+            // ON DELETE RESTRICT must not fire or abort the caller's outer transaction.
+            let _ = db.exec("BEGIN")?
+            assert schema_compat_err(mut db, "DROP TABLE t") is .Some(.Sql)
+            assert schema_compat_err(mut db, "DROP TABLE p_fail") is .Some(.Sql)
+            assert in_transaction(db.session.pager)
+            assert schema_compat_err(mut db, "DROP TABLE p_rb") is .Some(.Sql)
+            assert in_transaction(db.session.pager)
+            assert schema_compat_err(mut db, "DROP TABLE p_res") is .Some(.Sql)
+            assert in_transaction(db.session.pager)
+            assert connection_int(mut db, "SELECT count(*) FROM p_fail")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM ch_fail")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM p_rb")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM ch_rb")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM p_res")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM ch_res")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat1")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat4")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM t")? == 0
+            let _ = db.exec("ROLLBACK")?
+            // Also verify autocommit RAISE(FAIL) cannot commit cascaded deletes, and
+            // a rejected DROP preserves PRAGMA defer_foreign_keys = ON.
+            let _ = db.exec("PRAGMA defer_foreign_keys = ON")?
+            assert schema_compat_err(mut db, "DROP TABLE p_fail") is .Some(.Sql)
+            assert connection_int(mut db, "PRAGMA defer_foreign_keys")? == 1
+            let _ = db.exec("PRAGMA defer_foreign_keys = OFF")?
+            assert connection_int(mut db, "SELECT count(*) FROM p_fail")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM ch_fail")? == 1
+            let _ = db.exec("PRAGMA foreign_keys = OFF")?
+            // Seed FTS5 virtual + shadow stat rows, a NONE-affinity raw int, and a keeper.
+            for tbl in [
+                "ft", "ft_data", "ft_idx", "ft_content", "ft_docsize", "ft_config", "keep",
+            ] {
+                let _ = db.exec("INSERT INTO sqlite_stat1 VALUES('$tbl', NULL, '1')")?
+            }
+            let _ = db.exec("CREATE TABLE \"123\"(a INT)")?
+            let _ = db.exec("INSERT INTO sqlite_stat1 VALUES(123, NULL, '1')")?
+            let _ = db.exec("DROP TABLE t")?
+            let _ = db.exec("DROP TABLE ft")?
+            let _ = db.exec("DROP TABLE \"123\"")?
+            assert trig_seq_text(
+                mut db,
+                "SELECT tbl, typeof(tbl) FROM sqlite_stat1 ORDER BY rowid",
+            )? == "keep|text\n123|integer\n"
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat4")? == 0
+            // With c gone, DROP TABLE clears sqlite_stat* before ON DELETE CASCADE
+            // triggers run, so triggers see 0 rows and rows they insert survive;
+            // RAISE(ABORT) rolls back the cleared stats while >1024 rows drain cleanly.
+            let _ = db.exec("DROP TABLE c")?
+            let _ = db.exec("CREATE TABLE p_ok(id INTEGER PRIMARY KEY)")?
+            let _ = db.exec("CREATE TABLE ch_ok(pid REFERENCES p_ok(id) ON DELETE CASCADE)")?
+            let _ = db.exec("CREATE TABLE audit(n INT)")?
+            let tok1 = "CREATE TRIGGER tr_ok AFTER DELETE ON ch_ok BEGIN "
+            let tok2 = "INSERT INTO audit SELECT count(*) FROM sqlite_stat1 WHERE tbl = 'p_ok'; "
+            let tok3 = "INSERT INTO sqlite_stat1 VALUES('p_ok', NULL, '2'); END"
+            let _ = db.exec("$tok1$tok2$tok3")?
+            let _ = db.exec("INSERT INTO p_ok VALUES(1); INSERT INTO ch_ok VALUES(1)")?
+            let _ = db.exec("INSERT INTO sqlite_stat1 VALUES('p_ok', NULL, '1')")?
+            let _ = db.exec("INSERT INTO sqlite_stat1 VALUES('p_res', NULL, '1')")?
+            let _ = db.exec("PRAGMA foreign_keys = ON")?
+            assert schema_compat_err(mut db, "DROP TABLE p_res") is .Some(.Constraint)
+            assert connection_int(
+                mut db,
+                "SELECT count(*) FROM sqlite_stat1 WHERE tbl = 'p_res'",
+            )? == 1
+            let _ = db.exec("DROP TABLE p_ok")?
+            assert connection_int(mut db, "SELECT n FROM audit")? == 0
+            assert trig_seq_text(
+                mut db,
+                "SELECT stat FROM sqlite_stat1 WHERE tbl = 'p_ok'",
+            )? == "2\n"
+            // Bounded-batch deletion across STAT_DELETE_BATCH (1024) matching rows.
+            let _ = db.exec("CREATE TABLE bulk(a INT)")?
+            let _ = db.exec("BEGIN")?
+            for _ in 0..1030 {
+                let _ = db.exec("INSERT INTO sqlite_stat1 VALUES('bulk', NULL, '1')")?
+            }
+            let _ = db.exec("INSERT INTO sqlite_stat1 VALUES('after_bulk', NULL, '1')")?
+            let _ = db.exec("COMMIT")?
+            let _ = db.exec("DROP TABLE bulk")?
+            assert connection_int(
+                mut db,
+                "SELECT count(*) FROM sqlite_stat1 WHERE tbl = 'bulk'",
+            )? == 0
+            assert connection_int(
+                mut db,
+                "SELECT count(*) FROM sqlite_stat1 WHERE tbl = 'after_bulk'",
+            )? == 1
+        }
+
+        // A raw numeric value stored in a TEXT-affinity tbl column (e.g. after a
+        // writable_schema edit) matches DROP TABLE "123", while a raw BLOB does not.
+        {
+            let db = Database.open_writer(text_ok, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE \"123\"(a INT)")?
+            let boundary = begin_statement(mut db.session)?
+            try {
+                let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+                let .Some(si) = cat.schema.table_index("sqlite_stat1") else { fail Error.Corrupt }
+                let spec = cat.trees[cat.tables[si].primary.raw]
+                let r1: Vec<OwnedVal> = [.Int(123), .Null, ss_text("1")]
+                put_record(r1.view_of(), 1, [], mut db.session.work.val_buf.bytes)?
+                change_cell(
+                    mut db.session.pager, spec,
+                    .Add(.Rowid(1), db.session.work.val_buf.bytes.view_of()),
+                    mut db.session.tree,
+                )?
+                let r2: Vec<OwnedVal> = [OwnedVal.blob(b"123"), .Null, ss_text("1")]
+                put_record(r2.view_of(), 2, [], mut db.session.work.val_buf.bytes)?
+                change_cell(
+                    mut db.session.pager, spec,
+                    .Add(.Rowid(2), db.session.work.val_buf.bytes.view_of()),
+                    mut db.session.tree,
+                )?
+            } catch {
+                e => {
+                    cancel_statement(mut db.session, boundary)?
+                    fail e
+                }
+            }
+            accept_statement(mut db.session, boundary)?
+            let _ = db.exec("DROP TABLE \"123\"")?
+            assert trig_seq_text(mut db, "SELECT typeof(tbl) FROM sqlite_stat1")? == "blob\n"
+        }
+    }
+}
+
+test "read-only metadata parses valid ON CONFLICT clauses while writes reject them" {
+    let key = default_hash_key()
+    for clause in ["ROLLBACK", "ABORT", "FAIL", "IGNORE", "REPLACE"] {
+        let sql = "CREATE TABLE a(k TEXT UNIQUE ON CONFLICT $clause, v BLOB)"
+        let def = read_table_with_key(sql, key)?
+        assert def.autos.len() == 1
+        assert def.autos[0].name == "sqlite_autoindex_a_1"
+        assert def.autos[0].layout.keys.len() == 1
+        if clause == "ABORT" {
+            assert (try write_table(sql)) is .Ok(_)
+        } else {
+            assert (try write_table(sql)) is .Err(.Unsupported)
+            assert (try write_table_with_key_mode(sql, key, .DeferUnsupported)) is
+                .Err(.Unsupported)
+        }
+    }
+    // Table-level UNIQUE, NOT NULL, CHECK, and WITHOUT ROWID with ON CONFLICT.
+    let multi = read_table_with_key(
+        "CREATE TABLE m(a INT NOT NULL ON CONFLICT IGNORE, b TEXT, UNIQUE(a, b) ON CONFLICT FAIL)",
+        key,
+    )?
+    assert multi.autos.len() == 1
+    assert multi.autos[0].layout.keys.len() == 2
+    let wr_a = "CREATE TABLE w(k TEXT PRIMARY KEY ON CONFLICT REPLACE, "
+    let wr_b = "u INT UNIQUE ON CONFLICT IGNORE) WITHOUT ROWID"
+    let wr_sql = "$wr_a$wr_b"
+    let wr = read_table_with_key(wr_sql, key)?
+    assert wr.primary.len() == 1
+    assert wr.autos.len() == 1
+    assert wr.autos[0].name == "sqlite_autoindex_w_2"
+    let chk = read_table_with_key(
+        "CREATE TABLE c(k TEXT UNIQUE, CHECK(k != '') ON CONFLICT REPLACE)",
+        key,
+    )?
+    assert chk.autos.len() == 1
+    // Invalid or truncated ON CONFLICT clauses fail with Sql in both modes.
+    for bad in [
+        "CREATE TABLE b(k TEXT UNIQUE ON CONFLICT BOGUS)",
+        "CREATE TABLE b(k TEXT UNIQUE ON CONFLICT)",
+        "CREATE TABLE b(k TEXT UNIQUE ON DELETE)",
+    ] {
+        assert (try read_table_with_key(bad, key)) is .Err(.Sql)
+        assert (try write_table(bad)) is .Err(.Sql)
+    }
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-conflict-idx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        // ALTER TABLE remains strict (.AbortOnly).
+        let alt_path = "$dir/alt.sqlite"
+        {
+            let db = Database.open_writer(alt_path, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(a INT)")?
+            assert schema_compat_err(
+                mut db,
+                "ALTER TABLE t ADD COLUMN b INT NOT NULL ON CONFLICT IGNORE",
+            ) is .Some(.Unsupported)
+            assert schema_compat_err(
+                mut db,
+                "ALTER TABLE t ALTER COLUMN a SET NOT NULL ON CONFLICT REPLACE",
+            ) is .Some(.Unsupported)
+        }
+        // Pure-Blood autoindex checks (run even when stock sqlite3 is absent).
+        // Inject the implicit autoindex row with empty sql (stored as NULL) so
+        // open_writer cannot fail solely from a missing autoindex reservation.
+        let pure_rep = "$dir/pure-replace.sqlite"
+        {
+            let db = Database.open_writer(pure_rep, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE seed(x INT)")?
+            schema_compat_inject(mut db, [
+                SchemaInject {
+                    kind: "table", name: "a", table: "a", root: .TableLeaf,
+                    sql: "CREATE TABLE a(k TEXT UNIQUE ON CONFLICT REPLACE, v BLOB)",
+                },
+                SchemaInject {
+                    kind: "index", name: "sqlite_autoindex_a_1", table: "a", root: .IndexLeaf,
+                    sql: "",
+                },
+            ])?
+        }
+        assert schema_compat_open_writer_err(pure_rep) is .Some(.Unsupported)
+        {
+            let ro = Database.open(pure_rep)?
+            defer Database.close(move ro)
+            assert trig_seq_text(mut ro, "PRAGMA index_info(sqlite_autoindex_a_1)")? == "0|0|k\n"
+            let (out, plan) = isp_query_tsv(mut ro, "SELECT v FROM a WHERE k = 'x'")?
+            assert out == ""
+            assert plan is .IndexEq
+        }
+        // Including UNIQUE disables the simple_cluster fallback, covering both
+        // load_schema_with clustered-key parsing and introspect.blood without sqlite3.
+        let pure_wr = "$dir/pure-replace-wr.sqlite"
+        let pw1 = "CREATE TABLE w(k TEXT COLLATE NOCASE PRIMARY KEY ON CONFLICT REPLACE, "
+        let pw2 = "u INT UNIQUE ON CONFLICT IGNORE, v INT) WITHOUT ROWID"
+        {
+            let db = Database.open_writer(pure_wr, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE seed(x INT)")?
+            schema_compat_inject(mut db, [
+                SchemaInject {
+                    kind: "table", name: "w", table: "w", root: .IndexLeaf, sql: "$pw1$pw2",
+                },
+                SchemaInject {
+                    kind: "index", name: "sqlite_autoindex_w_2", table: "w", root: .IndexLeaf,
+                    sql: "",
+                },
+            ])?
+        }
+        assert schema_compat_open_writer_err(pure_wr) is .Some(.Unsupported)
+        {
+            let ro = Database.open(pure_wr)?
+            defer Database.close(move ro)
+            assert trig_seq_text(mut ro, "PRAGMA index_info(sqlite_autoindex_w_1)")? == "0|0|k\n"
+            assert trig_seq_text(mut ro, "PRAGMA index_info(sqlite_autoindex_w_2)")? == "0|1|u\n"
+            let (wout, wplan) = isp_query_tsv(mut ro, "SELECT v FROM w WHERE k = 'ALPHA'")?
+            assert wout == ""
+            assert wplan is .IndexEq
+            let (uout, uplan) = isp_query_tsv(mut ro, "SELECT v FROM w WHERE u = 7")?
+            assert uout == ""
+            assert uplan is .IndexEq
+        }
+        // End-to-end index seek on separate stock sqlite3 DBs.
+        if b8_has_stock() {
+            let rowid_path = "$dir/replace-rowid.sqlite"
+            let d1 = "CREATE TABLE a(key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);"
+            let fill = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200) "
+            let ins1 = "${fill}INSERT INTO a SELECT 'k'||i, zeroblob(i) FROM n;"
+            let _ = b8_stock(rowid_path, "$d1$ins1")?
+            {
+                let ro = Database.open(rowid_path)?
+                defer Database.close(move ro)
+                let (out, plan) = isp_query_tsv(
+                    mut ro,
+                    "SELECT length(value) FROM a WHERE key = 'k123'",
+                )?
+                assert out == "123\n"
+                assert plan is .IndexEq
+                assert trig_seq_text(mut ro, "PRAGMA index_info(sqlite_autoindex_a_1)")? ==
+                    "0|0|key\n"
+            }
+            assert schema_compat_open_writer_err(rowid_path) is .Some(.Unsupported)
+
+            // Including UNIQUE disables the simple_cluster fallback, proving read_table_with_key
+            // drove both the NOCASE clustered PK probe and the secondary autoindex probe.
+            let wr_path = "$dir/replace-wr.sqlite"
+            let w1 = "CREATE TABLE w(k TEXT COLLATE NOCASE PRIMARY KEY ON CONFLICT REPLACE, "
+            let w2 = "u INT UNIQUE ON CONFLICT IGNORE, v INT) WITHOUT ROWID;"
+            let ins2 = "INSERT INTO w VALUES('alpha', 7, 42),('beta', 9, 99);"
+            let _ = b8_stock(wr_path, "$w1$w2$ins2")?
+            {
+                let ro = Database.open(wr_path)?
+                defer Database.close(move ro)
+                let (wout, wplan) = isp_query_tsv(mut ro, "SELECT v FROM w WHERE k = 'ALPHA'")?
+                assert wout == "42\n"
+                assert wplan is .IndexEq
+                let (uout, uplan) = isp_query_tsv(mut ro, "SELECT v FROM w WHERE u = 7")?
+                assert uout == "42\n"
+                assert uplan is .IndexEq
+            }
+            assert schema_compat_open_writer_err(wr_path) is .Some(.Unsupported)
+        }
+    }
+}

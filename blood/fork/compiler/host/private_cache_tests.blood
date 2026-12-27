@@ -1,0 +1,194 @@
+/// Tests for `blood.host` private cache root normalization, directory opening, and memo reads.
+namespace blood.host
+
+priv fn set_dir_mode(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let dfd = std.os.DirFd.open_dir_nofollow(path)?
+    defer std.os.DirFd.close_quiet(move dfd)
+    std.os.fchmod(dfd.borrow().raw_fd(), mode)?
+}
+
+priv fn expect_cache_dir_missing(move res: PrivateCacheDir) needs { std.os.Libc } {
+    match move res {
+        .Missing => (),
+        .Invalid => assert false,
+        .Open { dir, .. } => { std.os.DirFd.close_quiet(move dir); assert false }
+    }
+}
+
+priv fn expect_cache_dir_invalid(move res: PrivateCacheDir) needs { std.os.Libc } {
+    match move res {
+        .Invalid => (),
+        .Missing => assert false,
+        .Open { dir, .. } => { std.os.DirFd.close_quiet(move dir); assert false }
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "private_cache: normalize_private_cache_root trims, validates, and remaps per OS" {
+    assert normalize_private_cache_root("/opt/cache") == .Some("/opt/cache")
+    assert normalize_private_cache_root("/opt/cache/") == .Some("/opt/cache")
+    assert normalize_private_cache_root("/opt/cache//") == .Some("/opt/cache")
+    assert normalize_private_cache_root("/opt/a\\b/cache") == .Some("/opt/a\\b/cache")
+    for bad in ["", "/", "///", "rel/a", "/a//b", "/a/./b", "/a/../b", "/a/b\x00c"] {
+        assert normalize_private_cache_root(bad) is .None
+    }
+    if std.os.target() is .MacOs {
+        assert normalize_private_cache_root("/tmp") == .Some("/private/tmp")
+        assert normalize_private_cache_root("/tmp/x/") == .Some("/private/tmp/x")
+        assert normalize_private_cache_root("/var") == .Some("/private/var")
+        assert normalize_private_cache_root("/var/x") == .Some("/private/var/x")
+    } else {
+        assert normalize_private_cache_root("/tmp") == .Some("/tmp")
+        assert normalize_private_cache_root("/tmp/x/") == .Some("/tmp/x")
+        assert normalize_private_cache_root("/var") == .Some("/var")
+        assert normalize_private_cache_root("/var/x") == .Some("/var/x")
+    }
+    assert normalize_private_cache_root("/tmp2/x") == .Some("/tmp2/x")
+    assert normalize_private_cache_root("/var2/x") == .Some("/var2/x")
+}
+
+@target(os: "linux", os: "macos")
+test "private_cache: open_private_cache_dir checks ancestors, modes, and symlinks" {
+    provide { std.os.Libc } {
+        let .Some(euid) = std.os.current_euid() else { assert false; return }
+        let base = std.os.temp_dir("/tmp", "blood-host-cache")?
+        defer { std.os.remove_all(base) ?? () }
+
+        let nested = "$base/a/b"
+        expect_cache_dir_missing(open_private_cache_dir(nested, "sub"))
+        assert !std.os.exists("$base/a")?
+        std.os.mkdir("$base/only", 0o700)?
+        expect_cache_dir_missing(open_private_cache_dir("$base/only", "sub"))
+        assert !std.os.exists("$base/only/sub")?
+
+        let .Some(want_root) = normalize_private_cache_root(nested) else { assert false; return }
+        match open_private_cache_dir("$nested//", "sub", .CreateMissing) {
+            .Open { dir, euid: got_uid, root } => {
+                std.os.DirFd.close_quiet(move dir)
+                assert got_uid == euid && root == want_root
+            }
+            .Missing | .Invalid => { assert false; return }
+        }
+        assert (std.sys.stat_mode(std.os.lstat("$base/a")?) & 0o7777) == 0o700
+        assert (std.sys.stat_mode(std.os.lstat(nested)?) & 0o7777) == 0o700
+        assert (std.sys.stat_mode(std.os.lstat("$nested/sub")?) & 0o7777) == 0o700
+
+        // Setgid parent: freshly created subdir is normalized to exact 0o700.
+        let sgid = "$base/sgid"
+        std.os.mkdir(sgid, 0o700)?
+        defer { set_dir_mode(sgid, 0o700) ?? () }
+        let sgid_set = (try set_dir_mode(sgid, 0o2700)).is_ok()
+            && (std.sys.stat_mode(std.os.lstat(sgid)?) & 0o7777) == 0o2700
+        if std.os.target() is .Linux { assert sgid_set }
+        if sgid_set {
+            match open_private_cache_dir(sgid, "sub", .CreateMissing) {
+                .Open { dir, .. } => std.os.DirFd.close_quiet(move dir),
+                .Missing | .Invalid => { assert false; return }
+            }
+            assert (std.sys.stat_mode(std.os.lstat("$sgid/sub")?) & 0o7777) == 0o700
+        }
+
+        for bad_sub in ["", "..", "a/b", "a\\b"] {
+            expect_cache_dir_invalid(open_private_cache_dir(nested, bad_sub, .CreateMissing))
+        }
+
+        // Symlinked ancestor and symlinked subdir are rejected.
+        let real = "$base/real"
+        std.os.mkdir(real, 0o700)?
+        std.os.symlink(real, "$base/sym-anc")?
+        expect_cache_dir_invalid(open_private_cache_dir("$base/sym-anc", "sub", .CreateMissing))
+        std.os.symlink(real, "$nested/sym-sub")?
+        expect_cache_dir_invalid(open_private_cache_dir(nested, "sym-sub", .CreateMissing))
+
+        // Group-writable ancestor is rejected unless sticky.
+        let shared = "$base/shared"
+        std.os.mkdir(shared, 0o700)?
+        defer { set_dir_mode(shared, 0o700) ?? () }
+        set_dir_mode(shared, 0o770)?
+        expect_cache_dir_invalid(open_private_cache_dir(shared, "sub", .CreateMissing))
+        set_dir_mode(shared, 0o1770)?
+        match open_private_cache_dir(shared, "sub", .CreateMissing) {
+            .Open { dir, .. } => std.os.DirFd.close_quiet(move dir),
+            .Missing | .Invalid => { assert false; return }
+        }
+
+        // Existing non-0o700 subdir is rejected.
+        let lax = "$base/lax"
+        std.os.mkdir(lax, 0o700)?
+        std.os.mkdir("$lax/sub", 0o700)?
+        defer { set_dir_mode("$lax/sub", 0o700) ?? () }
+        for mode in [0o755u32, 0o1700] {
+            set_dir_mode("$lax/sub", mode)?
+            expect_cache_dir_invalid(open_private_cache_dir(lax, "sub"))
+            expect_cache_dir_invalid(open_private_cache_dir(lax, "sub", .CreateMissing))
+        }
+        let lax_sgid = (try set_dir_mode("$lax/sub", 0o2700)).is_ok()
+            && (std.sys.stat_mode(std.os.lstat("$lax/sub")?) & 0o7777) == 0o2700
+        if std.os.target() is .Linux { assert lax_sgid }
+        if lax_sgid {
+            expect_cache_dir_invalid(open_private_cache_dir(lax, "sub"))
+            expect_cache_dir_invalid(open_private_cache_dir(lax, "sub", .CreateMissing))
+        }
+
+        if euid != 0 {
+            let root_st = std.os.lstat("/")?
+            if std.sys.stat_uid(root_st) != euid
+                && (std.sys.stat_mode(root_st) & STICKY_BIT) == 0
+            {
+                let probe = "/blood-host-cache-missing-root-probe"
+                expect_cache_dir_invalid(open_private_cache_dir(probe, "sub"))
+                expect_cache_dir_invalid(open_private_cache_dir(probe, "sub", .CreateMissing))
+            }
+        }
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "private_cache: read_private_memo_at checks leaf, kind, size, owner, links, and mode" {
+    provide { std.os.Libc } {
+        let base = std.os.temp_dir("/tmp", "blood-host-memo")?
+        defer { std.os.remove_all(base) ?? () }
+        let (dir, euid) = match open_private_cache_dir(base, "sub", .CreateMissing) {
+            .Open { dir, euid, .. } => (move dir, euid),
+            .Missing | .Invalid => { assert false; return }
+        }
+        defer std.os.DirFd.close_quiet(move dir)
+        let sub = "$base/sub"
+        let other_uid = if euid == 1 { 2 } else { 1 }
+
+        write_atomic_at(dir, "ro.memo", b"hello", StageDir.WriteOptions { mode: 0o400 })?
+        write_atomic_at(dir, "rw.memo", b"world", StageDir.WriteOptions { mode: 0o600 })?
+        assert read_private_memo_at(dir, "ro.memo", euid, 5) == .Some(std.bytes.of_str("hello"))
+        assert read_private_memo_at(dir, "rw.memo", euid, 64) == .Some(std.bytes.of_str("world"))
+        assert read_private_memo_at(dir, "ro.memo", euid, 4) is .None
+        assert read_private_memo_at(dir, "ro.memo", other_uid, 64) is .None
+        assert read_private_memo_at(dir, "missing.memo", euid, 64) is .None
+        for bad in ["", "../x", "a\\b"] {
+            assert read_private_memo_at(dir, bad, euid, 64) is .None
+        }
+
+        write_atomic_at(dir, "empty.memo", b"")?
+        assert read_private_memo_at(dir, "empty.memo", euid, 64) is .None
+
+        write_atomic_at(dir, "hl.memo", b"ok")?
+        std.os.link("$sub/hl.memo", "$base/hl.copy")?
+        assert read_private_memo_at(dir, "hl.memo", euid, 64) is .None
+
+        std.os.symlink("$sub/rw.memo", "$sub/sym.memo")?
+        assert read_private_memo_at(dir, "sym.memo", euid, 64) is .None
+        std.os.mkdir("$sub/dir.memo", 0o700)?
+        assert read_private_memo_at(dir, "dir.memo", euid, 64) is .None
+        let _ = provide { CfsTestPosix } { CfsTestPosix.mkfifo("$sub/fifo.memo", 0o600)? }
+        assert read_private_memo_at(dir, "fifo.memo", euid, 64) is .None
+
+        for mode in [0o644u32, 0o444, 0o640, 0o700] {
+            write_atomic_at(dir, "mode.memo", b"ok", StageDir.WriteOptions { mode })?
+            assert read_private_memo_at(dir, "mode.memo", euid, 64) is .None
+        }
+        let sticky_write = StageDir.WriteOptions { mode: 0o1600 }
+        let sticky_set = (try write_atomic_at(dir, "mode.memo", b"ok", sticky_write)).is_ok()
+            && (std.sys.stat_mode(std.os.lstat("$sub/mode.memo")?) & 0o7777) == 0o1600
+        if std.os.target() is .Linux { assert sticky_set }
+        if sticky_set { assert read_private_memo_at(dir, "mode.memo", euid, 64) is .None }
+    }
+}

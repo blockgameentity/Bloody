@@ -1,0 +1,143 @@
+/// 16-stripe fixed-size Clock block cache for decoded compressed (`Zstd`) or `Pread` blocks.
+/// Uncompressed `Mapped`/`Mem` tables bypass this cache completely.
+namespace kv
+
+priv const CACHE_STRIPES: u64 = 16u64
+
+priv struct ClockSlot {
+    priv valid: bool,
+    priv ref_bit: bool,
+    priv table_id: u64,
+    priv block_off: u64,
+    priv block_len: u32,
+    priv data: std.bytes.Bytes,
+}
+
+priv struct ClockStripe {
+    priv slots: Vec<ClockSlot>,
+    priv hand: u64,
+}
+
+@derive(std.Eq, std.Show, Copy)
+priv struct CacheStats {
+    priv hits: u64,
+    priv misses: u64,
+    priv inserts: u64,
+    priv evictions: u64,
+}
+
+priv struct BlockCache {
+    priv stripes: Vec<ClockStripe>,
+    priv slots_per_stripe: u64,
+    priv stats: CacheStats,
+    /// Reusable decode tables and output buffer for Zstd cache misses.
+    priv decode_scratch: std.compress.zstd.DecompressScratch,
+    priv decode_out: Vec<u8>,
+}
+
+@inline
+priv fn cache_stripe_idx(table_id: u64, block_off: u64) -> u64 {
+    std.hash.mix64(table_id ^ block_off.wrapping_mul(0x9e37_79b9_7f4a_7c15u64)) & 15u64
+}
+
+/// Allocates a 16-stripe Clock cache with at least `total_slots` entries (`0` disables caching).
+/// Stripe storage is allocated lazily on the first insert.
+priv fn block_cache_new(total_slots: u64) -> BlockCache {
+    let per: u64 = if total_slots == 0u64 { 0u64 } else { (total_slots - 1u64) / CACHE_STRIPES + 1u64 }
+    BlockCache {
+        stripes: Vec.new<ClockStripe>(),
+        slots_per_stripe: per,
+        stats: CacheStats { hits: 0u64, misses: 0u64, inserts: 0u64, evictions: 0u64 },
+        decode_scratch: std.compress.zstd.DecompressScratch.new(),
+        decode_out: Vec.new<u8>(),
+    }
+}
+
+priv fn BlockCache.ensure_stripes(mut c: BlockCache) {
+    if c.stripes.len() != 0u64 { return }
+    let stripes: Vec<ClockStripe> = Vec.with_capacity<ClockStripe>(CACHE_STRIPES)
+    for _s in 0u64..CACHE_STRIPES {
+        let slots: Vec<ClockSlot> = Vec.with_capacity<ClockSlot>(c.slots_per_stripe)
+        for _i in 0u64..c.slots_per_stripe {
+            slots.push(ClockSlot {
+                valid: false,
+                ref_bit: false,
+                table_id: 0u64,
+                block_off: 0u64,
+                block_len: 0u32,
+                data: std.bytes.Bytes.new(),
+            })
+        }
+        stripes.push(ClockStripe { slots, hand: 0u64 })
+    }
+    c.stripes = stripes
+}
+
+/// Locates a cached decoded block's `(stripe, slot)` for in-place reads, updating Clock `ref_bit`
+/// and hit/miss counters.
+priv fn block_cache_find_slot(mut c: BlockCache, table_id: u64, block_off: u64, block_len: u32) -> Option<(u64, u64)> {
+    if c.slots_per_stripe == 0 { return .None }
+    if c.stripes.len() == 0 { c.stats.misses = c.stats.misses + 1; return .None }
+    let si: u64 = cache_stripe_idx(table_id, block_off)
+    let n: u64 = c.slots_per_stripe
+    for i in 0..n {
+        if c.stripes[si].slots[i].valid && c.stripes[si].slots[i].table_id == table_id && c.stripes[si].slots[i].block_off == block_off && c.stripes[si].slots[i].block_len == block_len {
+            c.stripes[si].slots[i].ref_bit = true
+            c.stats.hits = c.stats.hits + 1
+            return .Some((si, i))
+        }
+    }
+    c.stats.misses = c.stats.misses + 1
+    .None
+}
+
+/// Inserts or updates `(table_id, block_off, block_len)` via second-chance Clock sweep, reusing slot storage.
+priv fn block_cache_put(mut c: BlockCache, table_id: u64, block_off: u64, block_len: u32, payload: [u8]) {
+    if c.slots_per_stripe == 0u64 { return }
+    c.ensure_stripes()
+    let si: u64 = cache_stripe_idx(table_id, block_off)
+    let n: u64 = c.slots_per_stripe
+    for i in 0u64..n {
+        if c.stripes[si].slots[i].valid && c.stripes[si].slots[i].table_id == table_id && c.stripes[si].slots[i].block_off == block_off && c.stripes[si].slots[i].block_len == block_len {
+            c.stripes[si].slots[i].ref_bit = true
+            assign_bytes(mut c.stripes[si].slots[i].data, payload)
+            return
+        }
+    }
+    let hand: u64 = c.stripes[si].hand
+    let victim: u64 = hand
+    loop {
+        if !c.stripes[si].slots[hand].valid {
+            victim = hand
+            break
+        }
+        if !c.stripes[si].slots[hand].ref_bit {
+            victim = hand
+            c.stats.evictions = c.stats.evictions + 1u64
+            break
+        }
+        c.stripes[si].slots[hand].ref_bit = false
+        hand = hand + 1u64
+        if hand == n { hand = 0u64 }
+    }
+    let next_hand: u64 = if victim + 1u64 == n { 0u64 } else { victim + 1u64 }
+    c.stripes[si].hand = next_hand
+    c.stripes[si].slots[victim].valid = true
+    c.stripes[si].slots[victim].ref_bit = true
+    c.stripes[si].slots[victim].table_id = table_id
+    c.stripes[si].slots[victim].block_off = block_off
+    c.stripes[si].slots[victim].block_len = block_len
+    assign_bytes(mut c.stripes[si].slots[victim].data, payload)
+    c.stats.inserts = c.stats.inserts + 1u64
+}
+
+priv fn block_cache_clear(mut c: BlockCache) {
+    c.decode_out.clear()
+    for stripe in mut c.stripes {
+        stripe.hand = 0u64
+        for i in 0u64..c.slots_per_stripe {
+            stripe.slots[i].valid = false
+            stripe.slots[i].ref_bit = false
+        }
+    }
+}

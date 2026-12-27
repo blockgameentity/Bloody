@@ -1,0 +1,516 @@
+/// Outside-judge boundary tests for `@align(N)` from 64 through the resolver ceiling `2^29`
+/// (`536870912`): struct, enum, `@repr(C, union)`, and payload-aligned enum typedefs, empty-slice
+/// and constant globals, real `clang-23` lowering across ELF/Mach-O/COFF/wasm32 (plus `wasm-ld`
+/// when present), and native runtime pointer alignment for stack locals, `const` globals, `Vec`,
+/// `Box`, and `Shared`.
+namespace compiler;
+
+priv fn ab_slice_ptr<T: ?Discard>(s: [T]) -> u64 = @intrinsic("rt_slice_ptr")
+priv fn ab_addr_s64(x: AbS64) -> u64 = @intrinsic("atomic_addr")
+priv fn ab_addr_s128(x: AbS128) -> u64 = @intrinsic("atomic_addr")
+priv fn ab_addr_s4096(x: AbS4096) -> u64 = @intrinsic("atomic_addr")
+priv fn ab_addr_s8192(x: AbS8192) -> u64 = @intrinsic("atomic_addr")
+priv fn ab_addr_s64k(x: AbS65536) -> u64 = @intrinsic("atomic_addr")
+priv fn ab_addr_u64(x: AbU64) -> u64 = @intrinsic("atomic_addr")
+priv fn ab_addr_u4096(x: AbU4096) -> u64 = @intrinsic("atomic_addr")
+priv fn ab_addr_pair(x: AbPair4096) -> u64 = @intrinsic("atomic_addr")
+priv fn ab_native() -> bool { std.perf.steps() == 0u64 }
+priv fn ab_aligned(addr: u64, align: u64) -> bool { addr != 0u64 && (addr & (align - 1u64)) == 0u64 }
+
+/// Adds a struct whose def is the next ref index (layout `def + 1`) and returns `(ty, def)`.
+priv fn ab_add_struct(mut m: BirModule, move fs: Vec<BirField>, repr: BirRepr, align: u32) -> (u32, u32) {
+    let def = m.refs.len().to_u32()
+    m.refs.push(tlayout(def.to_u64() + 1u64))
+    m.structs.push(BirStructDef { def, fields: move fs, field_ranges: no_ranges(), repr, align })
+    m.struct_order.push(def)
+    m.types.push(BirTypeNode.Struct { def })
+    ((m.types.len() - 1u64).to_u32(), def)
+}
+
+/// Adds a tagged enum whose def is the next ref index (layout `def + 1`) and returns `(ty, def)`.
+priv fn ab_add_enum(mut m: BirModule, move vs: Vec<BirVariantDef>, align: u32) -> (u32, u32) {
+    let def = m.refs.len().to_u32()
+    m.refs.push(tlayout(def.to_u64() + 1u64))
+    m.enums.push(BirEnumDef { def, variants: move vs, group: [], repr: BirRepr.Default, align })
+    m.enum_order.push(def)
+    m.types.push(BirTypeNode.Enum { def })
+    ((m.types.len() - 1u64).to_u32(), def)
+}
+
+/// Base module with type 0 = `u8` and type 1 = `u64`.
+priv fn ab_base_module() -> BirModule {
+    let m = empty_module()
+    m.types = [ty_scalar(BirScalar.U8), ty_scalar(BirScalar.U64)]
+    m
+}
+
+/// Four typedefs built for one power-of-two alignment `align`:
+/// plain struct, `@align(align)` enum with `u64` payload, `@repr(C, union)`, and payload-aligned enum.
+@derive(Copy)
+priv struct AbShape {
+    priv align: u32
+    priv s_ty: u32
+    priv s_def: u32
+    priv e_ty: u32
+    priv u_ty: u32
+    priv u_def: u32
+    priv ep_ty: u32
+}
+
+priv fn ab_build_shapes(aligns: [u32]) -> (BirModule, Vec<AbShape>) {
+    let m = ab_base_module()
+    let shapes: Vec<AbShape> = Vec.with_capacity(aligns.len)
+    for a in aligns {
+        let (s_ty, s_def) = ab_add_struct(mut m, [BirField { name: "x", ty: 1u32, align: 0u32 }], BirRepr.Default, a)
+        let (e_ty, _e_def) = ab_add_enum(
+            mut m,
+            [variant("One", [BirField { name: "v", ty: 1u32, align: 0u32 }], no_ranges()), variant("Two", [], no_ranges())],
+            a,
+        )
+        let (u_ty, u_def) = ab_add_struct(
+            mut m,
+            [BirField { name: "a", ty: 0u32, align: 0u32 }, BirField { name: "b", ty: 1u32, align: 0u32 }],
+            BirRepr.Union,
+            a,
+        )
+        let (ep_ty, _ep_def) = ab_add_enum(
+            mut m,
+            [variant("Big", [BirField { name: "v", ty: s_ty, align: 0u32 }], no_ranges()), variant("Empty", [], no_ranges())],
+            0u32,
+        )
+        shapes.push(AbShape { align: a, s_ty, s_def, e_ty, u_ty, u_def, ep_ty })
+    }
+    (m, shapes)
+}
+
+priv fn ab_tool_ok(tool: str) -> bool needs { std.os.Libc } {
+    let cmd = std.sys.command(tool)
+    std.sys.arg(mut cmd, "--version")
+    try {
+        let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+        out.status is std.sys.Exit.Code { code: 0 }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn ab_find_wasm_ld() -> str needs { std.os.Libc } {
+    for cand in [
+        "/usr/bin/wasm-ld-23", "/usr/lib/llvm-23/bin/wasm-ld", "/bin/wasm-ld-23", "wasm-ld-23",
+        "/opt/homebrew/opt/lld@23/bin/wasm-ld", "/opt/homebrew/opt/llvm@23/bin/wasm-ld", "wasm-ld",
+    ] {
+        if ab_tool_ok(cand) { return "$cand" }
+    }
+    ""
+}
+
+priv fn ab_target_for_triple(triple: str) -> LlvmTarget needs { std.test.Asserts } {
+    let .Some(t) = target_from_triple(triple) else {
+        assert false
+        return LlvmTarget.X86_64Linux
+    }
+    t
+}
+
+priv fn ab_clang_check(cc: str, triple: str, opt: str, emit_asm: bool, what: str, ir: str) -> str needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let dir = std.os.temp_dir("/tmp", "blood-align-judge")?
+    let ll = "$dir/$what.ll"
+    shard_test_write(ll, ir)?
+    let cmd = std.sys.command(cc)
+    for arg in ["--target=$triple", "-x", "ir", "-Wno-override-module"] { std.sys.arg(mut cmd, arg) }
+    std.sys.arg(mut cmd, opt)
+    std.sys.arg(mut cmd, if emit_asm { "-S" } else { "-c" })
+    std.sys.arg(mut cmd, ll)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, if emit_asm { "-" } else { ir_judge_null_out() })
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    std.os.remove_all(dir)?
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        std.os.print("align judge $cc ($triple $opt) rejected $what.ll\n${out.stderr}\n")?
+        fail std.sys.Nonzero { output: out }
+    }
+    out.stdout
+}
+
+priv fn ab_asm_has_imm(asm: str, triple: str, val: u64) -> bool {
+    if triple.starts_with("wasm32") { asm.contains("i64.const\t$val") || asm.contains("i64.const $val") }
+    else if triple.starts_with("aarch64") { asm.contains("#$val") }
+    else { asm.contains("$$$val") }
+}
+
+priv fn ab_layout_ir(triple: str, aligns: [u32], include_zero_store: bool) -> str needs { std.test.Asserts } {
+    let target = ab_target_for_triple(triple)
+    let (m, shapes) = ab_build_shapes(aligns)
+    let memo = emit_memo(m)
+    let ir = "source_filename = \"align_boundary\"\ntarget datalayout = \"${shard_layout(target)}\"\ntarget triple = \"$triple\"\n"
+    ir.push("declare void @ab_use(ptr)\n")
+    ir.push("declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n")
+    emit_struct_typedefs(mut ir, m, mut memo)
+    emit_enum_typedefs(mut ir, m, mut memo)
+    for sh in shapes {
+        let a = sh.align.to_u64()
+        let st = struct_type_name_in(m, memo, sh.s_def)
+        let ut = struct_type_name_in(m, memo, sh.u_def)
+        let et = llvm_ty(m, mut memo, sh.e_ty)
+        let ept = llvm_ty(m, mut memo, sh.ep_ty)
+        ir.push("define i64 @s_sz_$a() {\n  ret i64 ptrtoint (ptr getelementptr ($st, ptr null, i32 1) to i64)\n}\n")
+        ir.push("define i64 @s_al_$a() {\n  ret i64 ptrtoint (ptr getelementptr ({ i1, $st }, ptr null, i32 0, i32 1) to i64)\n}\n")
+        ir.push("define i64 @e_sz_$a() {\n  ret i64 ptrtoint (ptr getelementptr ($et, ptr null, i32 1) to i64)\n}\n")
+        ir.push("define i64 @u_sz_$a() {\n  ret i64 ptrtoint (ptr getelementptr ($ut, ptr null, i32 1) to i64)\n}\n")
+        ir.push("define i64 @ep_poff_$a() {\n  ret i64 ptrtoint (ptr getelementptr ($ept, ptr null, i32 0, i32 1) to i64)\n}\n")
+        ir.push("define i64 @ep_sz_$a() {\n  ret i64 ptrtoint (ptr getelementptr ($ept, ptr null, i32 1) to i64)\n}\n")
+        ir.push("define void @esc_$a(ptr noalias nonnull sret($st) align $a %out) {\n  %p = alloca $st, align $a\n  call void @ab_use(ptr nonnull %p)\n  %v = load i64, ptr %p, align $a\n  store i64 %v, ptr %out, align $a\n  ret void\n}\n")
+        ir.push("define i64 @bv_$a(ptr byval($st) align $a %p) {\n  %v = load i64, ptr %p, align $a\n  ret i64 %v\n}\n")
+        ir.push("define void @ms_$a(ptr %pu, ptr %pe) {\n  call void @llvm.memset.p0.i64(ptr nonnull align $a %pu, i8 0, i64 $a, i1 false)\n  call void @llvm.memset.p0.i64(ptr nonnull align $a %pe, i8 0, i64 ${a * 2u64}, i1 false)\n  ret void\n}\n")
+        if include_zero_store {
+            ir.push("define void @zs_$a(ptr %pu, ptr %pe) {\n  store $ut zeroinitializer, ptr %pu, align $a\n  store $ept zeroinitializer, ptr %pe, align $a\n  ret void\n}\n")
+        }
+    }
+    ir
+}
+
+test "aligned struct, union, and enum typedefs cap materialized carriers at 16B and keep exact layout through 2^29" {
+    let aligns: Vec<u32> = [16u32, 32u32, 64u32, 128u32, 4096u32, 8192u32, 16384u32, 32768u32, 65536u32, 1048576u32, 536870912u32]
+    let (m, shapes) = ab_build_shapes(aligns[..])
+    let memo = emit_memo(m)
+    let defs = ""
+    emit_struct_typedefs(mut defs, m, mut memo)
+    emit_enum_typedefs(mut defs, m, mut memo)
+    for sh in shapes {
+        let a = sh.align.to_u64()
+        let s_sa = type_size_align(m, mut memo.abi, sh.s_ty)
+        let e_sa = type_size_align(m, mut memo.abi, sh.e_ty)
+        let u_sa = type_size_align(m, mut memo.abi, sh.u_ty)
+        let ep_sa = type_size_align(m, mut memo.abi, sh.ep_ty)
+        assert s_sa.size == a && s_sa.align == a
+        assert e_sa.size == a && e_sa.align == a
+        assert u_sa.size == a && u_sa.align == a
+        assert ep_sa.size == a * 2u64 && ep_sa.align == a
+        let st = struct_type_name_in(m, memo, sh.s_def)
+        let ut = struct_type_name_in(m, memo, sh.u_def)
+        let et = llvm_ty(m, mut memo, sh.e_ty)
+        let ept = llvm_ty(m, mut memo, sh.ep_ty)
+        assert defs.contains("$st = type { i64, [0 x <$a x i8>] }\n")
+        assert defs.contains("$et = type { i8, [1 x i64], [0 x <$a x i8>] }\n")
+        if a <= 16u64 {
+            assert defs.contains("$ut = type { [1 x <$a x i8>] }\n")
+            assert defs.contains("$ept = type { i8, [1 x <$a x i8>] }\n")
+        } else {
+            let words = a / 8u64
+            assert defs.contains("$ut = type { [$words x i64], [0 x <$a x i8>] }\n")
+            assert defs.contains("$ept = type { i8, { [$words x i64], [0 x <$a x i8>] } }\n")
+            assert !defs.contains("[1 x <$a x i8>]")
+        }
+    }
+    let fe_elf = FnEmitter { frame: ValueFrame { slots: [], regs: [], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [], moved: [], at: Option.None, target: LlvmTarget.X86_64Linux }
+    assert buf_empty_symbol(mut fe_elf, 64u64) == "@__blood_buf_empty"
+    for a in [128u64, 4096u64, 8192u64, 65536u64, 1048576u64, 536870912u64] {
+        assert buf_empty_symbol(mut fe_elf, a) == "@__blood_buf_empty_a$a"
+    }
+    let fe_mac = FnEmitter { frame: ValueFrame { slots: [], regs: [], next: 0 }, key: tsym(2), traps: trap_table(), glue: [], states: [], moved: [], at: Option.None, target: LlvmTarget.Aarch64MacOs }
+    assert buf_empty_symbol(mut fe_mac, 65536u64) == "@__blood_buf_empty_a65536"
+    let mac_ok: bool = for r in fe_mac.traps.sites {
+        if r.key == "@__blood_buf_empty_a65536" { break !r.text.contains("comdat") && r.text.contains("align 65536") }
+    } else { false }
+    assert mac_ok
+}
+
+test "clang-23 lowers @align(64..=536870912) structs, enums, unions, alloca, sret, and byval without truncation or SmallVector abort" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let full_triples: Vec<str> = [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "wasm32-unknown-unknown",
+        ]
+        let host_only: Vec<str> = [ir_judge_host_target()]
+        let triples: [str] = if std.os.linux() || ir_judge_major(cc) >= IR_JUDGE_MIN_LLVM { full_triples[..] } else { host_only[..] }
+        let all_aligns: Vec<u32> = [64u32, 128u32, 4096u32, 8192u32, 16384u32, 32768u32, 65536u32, 1048576u32, 536870912u32]
+        // Regression for LLVM 23 `SmallVector unable to grow` on materialized `<65536 x i8>`
+        // `store zeroinitializer` (and wasm32 `-O2` stall on `<32768 x i8>`).
+        let o2_zero_aligns: Vec<u32> = [32768u32, 65536u32, 262144u32]
+        let o0_zero_aligns: Vec<u32> = [32768u32, 65536u32]
+        for i in 0u64..triples.len {
+            let triple = triples[i]
+            let ir = ab_layout_ir(triple, all_aligns[..], false)
+            let _ = ab_clang_check(cc, triple, "-O2", false, "ab_all_$i", ir)?
+            let asm = ab_clang_check(cc, triple, "-O2", true, "ab_asm_$i", ir)?
+            for a in all_aligns {
+                assert ab_asm_has_imm(asm, triple, a.to_u64())
+                assert ab_asm_has_imm(asm, triple, a.to_u64() * 2u64)
+            }
+            let _ = ab_clang_check(cc, triple, "-O0", false, "ab_o0_ms_$i", ir)?
+            let ir_z2 = ab_layout_ir(triple, o2_zero_aligns[..], true)
+            let _ = ab_clang_check(cc, triple, "-O2", false, "ab_z2_$i", ir_z2)?
+            let ir_z0 = ab_layout_ir(triple, o0_zero_aligns[..], true)
+            let _ = ab_clang_check(cc, triple, "-O0", false, "ab_z0_$i", ir_z0)?
+        }
+    }
+}
+
+test "clang-23 compiles aligned const and empty-slice globals up to each object format ceiling and wasm-ld links them" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let is_full = std.os.linux() || ir_judge_major(cc) >= IR_JUDGE_MIN_LLVM
+        let side_rows = const_side_rows([
+            ("@ab_hdr_64", ConstSide.Hdr { len: 1u64, blob: zero_blob_at(64u64, PtrWidth.B64), align: 64u64 }),
+            ("@ab_hdr_4096", ConstSide.Hdr { len: 1u64, blob: zero_blob_at(8u64, PtrWidth.B64), align: 4096u64 }),
+            ("@ab_cell_65536", ConstSide.Cell { blob: zero_blob_at(8u64, PtrWidth.B64), align: 65536u64 }),
+        ])
+        assert side_rows[0].text.contains("align 64")
+        assert side_rows[1].text.contains("align 4096")
+        assert side_rows[2].text.contains("align 65536")
+
+        // PE/COFF encodes section alignment in a 4-bit `IMAGE_SCN_ALIGN_*` field (max 8192);
+        // higher values silently overflow into `IMAGE_SCN_LNK_NRELOC_OVFL` in `clang-23 -c`.
+        let coff_aligns: Vec<u64> = [64u64, 128u64, 4096u64, 8192u64]
+        let wide_aligns: Vec<u64> = [64u64, 128u64, 4096u64, 8192u64, 32768u64, 65536u64, 1048576u64]
+        let triples_all: Vec<str> = [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "wasm32-unknown-unknown",
+        ]
+        let triples_host: Vec<str> = [ir_judge_host_target()]
+        let triples: [str] = if is_full { triples_all[..] } else { triples_host[..] }
+        for i in 0u64..triples.len {
+            let triple = triples[i]
+            let prof = target_profile(ab_target_for_triple(triple))
+            let is_win = prof.is_coff()
+            let is_elf = prof.obj_format is .Elf
+            let use_comdat = is_elf || is_win
+            let aligns: [u64] = if is_win { coff_aligns[..] } else { wide_aligns[..] }
+            let ir = "source_filename = \"align_globals\"\ntarget triple = \"$triple\"\n"
+            for a in aligns {
+                if use_comdat {
+                    ir.push("$$ab_empty_$a = comdat any\n")
+                    ir.push("@ab_empty_$a = linkonce_odr constant [8 x i8] zeroinitializer, comdat, align $a\n")
+                } else {
+                    ir.push("@ab_empty_$a = linkonce_odr constant [8 x i8] zeroinitializer, align $a\n")
+                }
+                ir.push("@ab_const_$a = internal constant [8 x i8] c\"abcdefgh\", align $a\n")
+                ir.push("define ptr @ab_ge_$a() {\n  ret ptr @ab_empty_$a\n}\n")
+                ir.push("define ptr @ab_gc_$a() {\n  ret ptr @ab_const_$a\n}\n")
+            }
+            let _ = ab_clang_check(cc, triple, "-O2", false, "ab_glob_$i", ir)?
+            if is_elf {
+                let hi = "target triple = \"$triple\"\n@ab_hi = internal constant [8 x i8] zeroinitializer, align 536870912\ndefine ptr @ab_p() {\n  ret ptr @ab_hi\n}\n"
+                let asm = ab_clang_check(cc, triple, "-O2", true, "ab_glob_hi", hi)?
+                assert asm.contains(".p2align\t29")
+            }
+        }
+        if is_full {
+            let wld = ab_find_wasm_ld()
+            if wld != "" {
+                let dir = std.os.temp_dir("/tmp", "blood-align-wasm")?
+                let ir = "target triple = \"wasm32-unknown-unknown\"\n@ab_pad = internal constant [1 x i8] c\"x\", align 1\n"
+                for a in [4096u64, 65536u64, 1048576u64] {
+                    ir.push("@ab_w_$a = internal constant [8 x i8] c\"abcdefgh\", align $a\n")
+                    ir.push("define ptr @ab_wp_$a() {\n  ret ptr @ab_w_$a\n}\n")
+                }
+                ir.push("define ptr @ab_wpad() {\n  ret ptr @ab_pad\n}\n")
+                shard_test_write("$dir/w.ll", ir)?
+                let ccmd = std.sys.command(cc)
+                for arg in ["--target=wasm32-unknown-unknown", "-x", "ir", "-Wno-override-module", "-O2", "-c", "$dir/w.ll", "-o", "$dir/w.o"] {
+                    std.sys.arg(mut ccmd, arg)
+                }
+                let cout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(ccmd)? }
+                if !(cout.status is std.sys.Exit.Code { code: 0 }) {
+                    std.os.remove_all(dir)?
+                    fail std.sys.Nonzero { output: cout }
+                }
+                let lcmd = std.sys.command(wld)
+                for arg in ["--no-entry", "--export=ab_wpad", "--export=ab_wp_4096", "--export=ab_wp_65536", "--export=ab_wp_1048576", "$dir/w.o", "-o", "$dir/w.wasm"] {
+                    std.sys.arg(mut lcmd, arg)
+                }
+                let lout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(lcmd)? }
+                std.os.remove_all(dir)?
+                assert lout.status is std.sys.Exit.Code { code: 0 }
+            }
+        }
+    }
+}
+
+@derive(Copy) @align(64) priv struct AbS64 { priv x: u64 }
+@derive(Copy) @align(128) priv struct AbS128 { priv x: u64 }
+@derive(Copy) @align(4096) priv struct AbS4096 { priv x: u64 }
+@derive(Copy) @align(8192) priv struct AbS8192 { priv x: u64 }
+@derive(Copy) @align(65536) priv struct AbS65536 { priv x: u64 }
+@derive(Copy) @align(1048576) priv struct AbS1M { priv x: u64 }
+@derive(Copy) @align(536870912) priv struct AbS512M { priv x: u64 }
+
+@derive(Copy) @align(64) priv enum AbE64 { One { v: u64 }, Two }
+@derive(Copy) @align(4096) priv enum AbE4096 { One { v: u64 }, Two }
+@derive(Copy) @align(536870912) priv enum AbE512M { One { v: u64 }, Two }
+
+@derive(Copy) @repr(C, union) @align(64) priv struct AbU64 { priv a: u8, priv b: u64 }
+@derive(Copy) @repr(C, union) @align(4096) priv struct AbU4096 { priv a: u8, priv b: u64 }
+@derive(Copy) @repr(C, union) @align(536870912) priv struct AbU512M { priv a: u8, priv b: u64 }
+
+@derive(Copy) priv enum AbRec128 { Nil, Cons { head: AbS128, tail: AbRec128 } }
+@derive(Copy) priv enum AbRec4096 { Nil, Cons { head: AbS4096, tail: AbRec4096 } }
+@derive(Copy) priv struct AbPair4096 { priv tag: u8, priv inner: AbS4096 }
+
+priv const AB_G64: AbS64 = AbS64 { x: 64u64 }
+priv const AB_G128: AbS128 = AbS128 { x: 128u64 }
+priv const AB_G4096: AbS4096 = AbS4096 { x: 4096u64 }
+priv const AB_G8192: AbS8192 = AbS8192 { x: 8192u64 }
+priv const AB_V64: Vec<AbS64> = [AbS64 { x: 1u64 }, AbS64 { x: 2u64 }]
+priv const AB_V128: Vec<AbS128> = [AbS128 { x: 3u64 }, AbS128 { x: 4u64 }]
+priv const AB_V4096: Vec<AbS4096> = [AbS4096 { x: 5u64 }, AbS4096 { x: 6u64 }]
+priv const AB_V8192: Vec<AbS8192> = [AbS8192 { x: 7u64 }]
+
+priv fn ab_param_ok_64(x: AbS64) -> bool { ab_aligned(ab_addr_s64(x), 64u64) }
+priv fn ab_param_ok_128(x: AbS128) -> bool { ab_aligned(ab_addr_s128(x), 128u64) }
+priv fn ab_param_ok_4096(x: AbS4096) -> bool { ab_aligned(ab_addr_s4096(x), 4096u64) }
+priv fn ab_param_ok_8192(x: AbS8192) -> bool { ab_aligned(ab_addr_s8192(x), 8192u64) }
+priv fn ab_param_ok_64k(x: AbS65536) -> bool { ab_aligned(ab_addr_s64k(x), 65536u64) }
+
+test "runtime stack, const globals, empty slices, Vec, Box, and Shared preserve @align through 65536" {
+    assert std.mem.align_of<AbS64>() == 64u64 && std.mem.size_of<AbS64>() == 64u64
+    assert std.mem.align_of<AbS128>() == 128u64 && std.mem.size_of<AbS128>() == 128u64
+    assert std.mem.align_of<AbS4096>() == 4096u64 && std.mem.size_of<AbS4096>() == 4096u64
+    assert std.mem.align_of<AbS8192>() == 8192u64 && std.mem.size_of<AbS8192>() == 8192u64
+    assert std.mem.align_of<AbS65536>() == 65536u64 && std.mem.size_of<AbS65536>() == 65536u64
+    assert std.mem.align_of<AbS1M>() == 1048576u64 && std.mem.size_of<AbS1M>() == 1048576u64
+    assert std.mem.align_of<AbS512M>() == 536870912u64 && std.mem.size_of<AbS512M>() == 536870912u64
+    assert std.mem.align_of<AbE64>() == 64u64 && std.mem.size_of<AbE64>() == 64u64
+    assert std.mem.align_of<AbE4096>() == 4096u64 && std.mem.size_of<AbE4096>() == 4096u64
+    assert std.mem.align_of<AbE512M>() == 536870912u64 && std.mem.size_of<AbE512M>() == 536870912u64
+    assert std.mem.align_of<AbU64>() == 64u64 && std.mem.size_of<AbU64>() == 64u64
+    assert std.mem.align_of<AbU4096>() == 4096u64 && std.mem.size_of<AbU4096>() == 4096u64
+    assert std.mem.align_of<AbU512M>() == 536870912u64 && std.mem.size_of<AbU512M>() == 536870912u64
+    assert std.mem.align_of<AbPair4096>() == 4096u64 && std.mem.size_of<AbPair4096>() == 8192u64
+
+    let l64 = AbS64 { x: 1u64 }
+    let l128 = AbS128 { x: 2u64 }
+    let l4096 = AbS4096 { x: 3u64 }
+    let l8192 = AbS8192 { x: 4u64 }
+    let ve4096: Vec<AbE4096> = [AbE4096.One { v: 9u64 }, AbE4096.Two]
+    let pair = AbPair4096 { tag: 7u8, inner: AbS4096 { x: 11u64 } }
+    let u64 = AbU64 { b: 0x12u64 }
+    let u4096 = AbU4096 { b: 0x34u64 }
+    let ev64: Vec<AbS64> = []
+    let ev128: Vec<AbS128> = []
+    let ev4096: Vec<AbS4096> = []
+    let ev8192: Vec<AbS8192> = []
+    let native = ab_native()
+    if native {
+        assert ab_param_ok_64(AB_G64) && ab_param_ok_128(AB_G128)
+        assert ab_param_ok_4096(AB_G4096) && ab_param_ok_8192(AB_G8192)
+        assert ab_aligned(ab_slice_ptr(AB_V64[..]), 64u64)
+        assert ab_aligned(ab_slice_ptr(AB_V128[..]), 128u64)
+        assert ab_aligned(ab_slice_ptr(AB_V4096[..]), 4096u64)
+        assert ab_aligned(ab_slice_ptr(AB_V8192[..]), 8192u64)
+        assert ab_aligned(ab_addr_s64(l64), 64u64) && ab_aligned(ab_addr_s128(l128), 128u64)
+        assert ab_aligned(ab_addr_s4096(l4096), 4096u64) && ab_aligned(ab_addr_s8192(l8192), 8192u64)
+                assert ab_aligned(ab_slice_ptr(ve4096[..]), 4096u64)
+        assert ab_aligned(ab_addr_pair(pair), 4096u64) && ab_aligned(ab_addr_s4096(pair.inner), 4096u64)
+        assert ab_aligned(ab_addr_u64(u64), 64u64) && ab_aligned(ab_addr_u4096(u4096), 4096u64)
+        assert ab_aligned(ab_slice_ptr(ev64[..]), 64u64) && ab_aligned(ab_slice_ptr(ev128[..]), 128u64)
+        assert ab_aligned(ab_slice_ptr(ev4096[..]), 4096u64) && ab_aligned(ab_slice_ptr(ev8192[..]), 8192u64)
+    }
+    assert AB_G64.x == 64u64 && AB_G128.x == 128u64 && AB_G4096.x == 4096u64 && AB_G8192.x == 8192u64
+    assert AB_V64[1].x == 2u64 && AB_V128[1].x == 4u64 && AB_V4096[1].x == 6u64 && AB_V8192[0].x == 7u64
+
+    // Drop narrow buffers into the TLS cache first so aligned Vecs must skip misaligned entries.
+    {
+        let j1 = Vec.with_capacity<u8>(100u64)
+        let j2 = Vec.with_capacity<u8>(200u64)
+        let j3 = Vec.with_capacity<u8>(5000u64)
+        assert j1.len() == 0u64 && j2.len() == 0u64 && j3.len() == 0u64
+    }
+
+    let v64: Vec<AbS64> = []
+    let v128: Vec<AbS128> = []
+    for i in 0u64..12u64 {
+        v64.push(AbS64 { x: i })
+        v128.push(AbS128 { x: i })
+        if native {
+            assert ab_aligned(ab_slice_ptr(v64[..]), 64u64)
+            assert ab_aligned(ab_slice_ptr(v128[..]), 128u64)
+        }
+    }
+    let v64c = v64.clone()
+    let v128c = v128.clone()
+    let v4096: Vec<AbS4096> = []
+    let v8192: Vec<AbS8192> = []
+    for i in 0u64..5u64 {
+        v4096.push(AbS4096 { x: i })
+        v8192.push(AbS8192 { x: i })
+        if native {
+            assert ab_aligned(ab_slice_ptr(v4096[..]), 4096u64)
+            assert ab_aligned(ab_slice_ptr(v8192[..]), 8192u64)
+        }
+    }
+    let v4096c = v4096.clone()
+    let v4096_z = Vec.filled<AbS4096>(2u64, AbS4096 { x: 0u64 })
+    let v4096_nz = Vec.filled<AbS4096>(2u64, AbS4096 { x: 5u64 })
+    if native {
+        assert ab_aligned(ab_slice_ptr(v64c[..]), 64u64) && ab_aligned(ab_slice_ptr(v128c[..]), 128u64)
+        assert ab_aligned(ab_slice_ptr(v4096c[..]), 4096u64)
+        assert ab_aligned(ab_slice_ptr(v4096_z[..]), 4096u64) && ab_aligned(ab_slice_ptr(v4096_nz[..]), 4096u64)
+    }
+    assert v64.len() == 12u64 && v128.len() == 12u64 && v4096.len() == 5u64
+    assert v64c[11].x == 11u64 && v128c[11].x == 11u64 && v4096c[4].x == 4u64 && v8192[4].x == 4u64
+    if native {
+        assert ab_slice_ptr(v64[..]) != ab_slice_ptr(v64c[..])
+        assert ab_slice_ptr(v128[..]) != ab_slice_ptr(v128c[..])
+        assert ab_slice_ptr(v4096[..]) != ab_slice_ptr(v4096c[..])
+    }
+    assert v4096_z[1].x == 0u64 && v4096_nz[1].x == 5u64
+
+    // Check 65536-aligned runtime `buf` allocation without slicing into `@__blood_buf_empty_a65536`
+    // (PE/COFF section alignment tops out at 8192).
+    let v64k = Vec.with_capacity<AbS65536>(1u64)
+    v64k.push(AbS65536 { x: 42u64 })
+    assert v64k[0].x == 42u64
+    if native {
+        let raw_64k = std.rt.buf_alloc_checked_aligned(1u64, 65536u64, 65536u64, 0u64)
+        assert ab_aligned(raw_64k, 65536u64)
+        std.rt.buf_free_sized(raw_64k, 1u64, 65536u64)
+    }
+
+    for i in 0u64..4u64 {
+        let b64 = Box.new(AbS64 { x: i })
+        let b128 = Box.new(AbS128 { x: i })
+        let b4096 = Box.new(AbS4096 { x: i })
+        let b8192 = Box.new(AbS8192 { x: i })
+        if native {
+            assert ab_param_ok_64(b64.view()) && ab_param_ok_128(b128.view())
+            assert ab_param_ok_4096(b4096.view()) && ab_param_ok_8192(b8192.view())
+        }
+        assert b64.view().x == i && b128.view().x == i && b4096.view().x == i && b8192.view().x == i
+
+        let s64 = std.sync.Shared.new(AbS64 { x: i })
+        let s128 = std.sync.Shared.new(AbS128 { x: i })
+        let s4096 = std.sync.Shared.new(AbS4096 { x: i })
+        let s8192 = std.sync.Shared.new(AbS8192 { x: i })
+        assert s64.with(|v: AbS64| -> bool { (!native || ab_aligned(ab_addr_s64(v), 64u64)) && v.x == i })
+        assert s128.with(|v: AbS128| -> bool { (!native || ab_aligned(ab_addr_s128(v), 128u64)) && v.x == i })
+        assert s4096.with(|v: AbS4096| -> bool { (!native || ab_aligned(ab_addr_s4096(v), 4096u64)) && v.x == i })
+        assert s8192.with(|v: AbS8192| -> bool { (!native || ab_aligned(ab_addr_s8192(v), 8192u64)) && v.x == i })
+        std.sync.Shared.release(move s64)
+        std.sync.Shared.release(move s128)
+        std.sync.Shared.release(move s4096)
+        std.sync.Shared.release(move s8192)
+    }
+
+    let b64k = Box.new(AbS65536 { x: 99u64 })
+    let s64k = std.sync.Shared.new(AbS65536 { x: 77u64 })
+    if native {
+        assert ab_aligned(s64k.ptr + std.rt.shared_off_for(65536u64), 65536u64)
+        assert ab_param_ok_64k(b64k.view())
+    }
+    assert b64k.view().x == 99u64
+    assert s64k.with(|v: AbS65536| -> bool { (!native || ab_aligned(ab_addr_s64k(v), 65536u64)) && v.x == 77u64 })
+    std.sync.Shared.release(move s64k)
+
+    let r128 = AbRec128.Cons { head: AbS128 { x: 17u64 }, tail: AbRec128.Nil }
+    let r4096 = AbRec4096.Cons { head: AbS4096 { x: 23u64 }, tail: AbRec4096.Nil }
+    assert match r128 { AbRec128.Cons { head, .. } => head.x == 17u64, AbRec128.Nil => false }
+    assert match r4096 { AbRec4096.Cons { head, .. } => head.x == 23u64, AbRec4096.Nil => false }
+}

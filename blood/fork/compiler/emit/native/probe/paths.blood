@@ -1,0 +1,1416 @@
+/// Zero-spawn C driver lookup, two-argument Clang flags, lexical and canonical path
+/// helpers, and allowed system/Apple SDK header roots for `native/probe.blood`.
+namespace blood.emit;
+
+priv const DARWIN_XCODE_SELECT_LINK: str = "/var/db/xcode_select_link"
+priv const NP_XCODE_DEV_DIR: str = "/Applications/Xcode.app/Contents/Developer"
+priv const NP_CLT_DEV_DIR: str = "/Library/Developer/CommandLineTools"
+priv const NP_XCODE_MACOS_SDKS_REL: str = "Platforms/MacOSX.platform/Developer/SDKs"
+
+/// Direct Darwin toolchain paths for `tool_name` under an already-resolved developer directory
+/// `root` (no `Contents/Developer` expansion, matching `xcode_select_link` semantics).
+priv fn darwin_direct_tool_candidates(root: str, tool_name: str) -> Vec<str> {
+    [
+        "$root/Toolchains/XcodeDefault.xctoolchain/usr/bin/$tool_name",
+        "$root/usr/bin/$tool_name",
+    ]
+}
+
+/// Default Darwin fallback paths for `tool_name` under `xcode_dev` and `clt_dev` when neither
+/// `DEVELOPER_DIR` nor `xcode_select_link` selects a developer directory.
+priv fn darwin_fallback_candidates(xcode_dev: str, clt_dev: str, tool_name: str) -> Vec<str> {
+    let out = darwin_direct_tool_candidates(xcode_dev, tool_name)
+    out.push("$clt_dev/usr/bin/$tool_name")
+    out
+}
+
+/// Candidate Darwin toolchain paths for `tool_name` in probe order: a non-empty verbatim
+/// `DEVELOPER_DIR` replaces the system fallback list (returning only the four paths under
+/// `developer_dir`); when empty, returns the five fallback paths across `xcode_select_link`,
+/// `Xcode.app`, and `CommandLineTools`. The fallback includes
+/// `Xcode.app/Contents/Developer/usr/bin` to match the `DEVELOPER_DIR` and `xcode_select_link`
+/// `usr/bin` slots (note Xcode's `Contents/Developer/usr/bin/{gcc,g++,ld}` are `xcrun`
+/// forwarding wrappers; [[classify_darwin_shim_in]] rejects the `gcc`/`g++` wrappers).
+priv fn np_darwin_tool_candidates(developer_dir: str, tool_name: str) -> Vec<str> {
+    if developer_dir != "" {
+        [
+            "$developer_dir/Toolchains/XcodeDefault.xctoolchain/usr/bin/$tool_name",
+            "$developer_dir/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/$tool_name",
+            "$developer_dir/usr/bin/$tool_name",
+            "$developer_dir/Contents/Developer/usr/bin/$tool_name",
+        ]
+    } else {
+        let out = darwin_direct_tool_candidates(DARWIN_XCODE_SELECT_LINK, tool_name)
+        out.append_move(darwin_fallback_candidates(NP_XCODE_DEV_DIR, NP_CLT_DEV_DIR, tool_name))
+        out
+    }
+}
+
+/// Decode raw `DEVELOPER_DIR` bytes verbatim for Darwin toolchain lookup: unset or empty
+/// yields `.Some("")` (matching `xcrun`); invalid UTF-8, leading/trailing whitespace,
+/// backslashes, or embedded NUL fail closed as `.None` instead of rewriting a path `xcrun`
+/// would reject or treat differently.
+priv fn parse_darwin_developer_dir(raw: Option<std.bytes.Bytes>) -> Option<str> {
+    let .Some(bytes) = raw else { return .Some("") }
+    let .Some(text) = (try std.bytes.to_str(bytes.view_of())).ok() else { return .None }
+    if text != text.trim() || text.contains("\\") || cc_has_byte(text, 0u8) { return .None }
+    .Some(text)
+}
+
+/// Read `DEVELOPER_DIR` from the host environment via [[parse_darwin_developer_dir]].
+priv fn darwin_developer_dir() -> Option<str> needs { std.os.Libc } {
+    let raw = provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("DEVELOPER_DIR") }
+    parse_darwin_developer_dir(raw)
+}
+
+/// Apple `/usr/bin` compiler shim basenames recognized by path (in addition to shared `FileId`
+/// with `shim_dir/clang`). `gcc` and `g++` stay listed so even a separate-inode `shim_dir/gcc`
+/// is recognized as a shim rather than `.NotShim`, then rejected because Apple's Xcode and
+/// CommandLineTools `gcc`/`g++` binaries are themselves `xcrun` dispatch wrappers around
+/// `clang`/`clang++` whose downstream compiler cannot be bound by one resolved path.
+priv const DARWIN_CC_SHIM_TOOLS: [str; 6] = ["clang", "clang++", "cc", "c++", "gcc", "g++"]
+
+@derive(Eq)
+priv enum DarwinShimMatch {
+    NotShim { canon: str }
+    Compiler { tool: str }
+    Rejected
+}
+
+/// Whether `name` is one of the exact lowercase Apple `/usr/bin` compiler shim basenames.
+priv fn is_darwin_shim_tool(name: str) -> bool {
+    for t in DARWIN_CC_SHIM_TOOLS {
+        if name == t { return true }
+    }
+    false
+}
+
+/// Whether `name` is `gcc` or `g++` (ASCII case-insensitive), used to reject both `/usr/bin`
+/// `gcc`/`g++` shims and Apple developer-directory `gcc`/`g++` forwarding wrappers (which
+/// re-exec `/usr/bin/xcrun` for `clang`/`clang++` instead of naming a standalone compiler).
+priv fn is_darwin_gcc_wrapper_name(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "gcc") || std.text.eq_ignore_ascii_case(name, "g++")
+}
+
+/// Whether `parent` ends with Xcode's `*/Contents/Developer/usr/bin` forwarding-wrapper directory
+/// (ASCII case-insensitive, without allocating).
+priv fn is_xcode_dev_usr_bin(parent: str) -> bool {
+    blood.drive_core.ascii_ends_with_ignore_case(parent, "/contents/developer/usr/bin")
+}
+
+/// Whether a canonical `(parent, name)` sits at an Apple developer-directory `gcc`/`g++`
+/// `xcrun` wrapper location (Xcode `*/Contents/Developer/usr/bin` or
+/// `*/CommandLineTools/usr/bin`), matched ASCII case-insensitively alongside
+/// [[std.os.physical_path]] (which recovers stored filesystem case on macOS via `F_GETPATH`,
+/// including APFS Unicode case folding; Linux delegates to `Fs.resolve` without recovering
+/// stored case). Non-Apple installs such as Homebrew `/opt/homebrew/bin/gcc` are unaffected.
+priv fn is_darwin_dev_gcc_wrapper(parent: str, name: str) -> bool {
+    if !is_darwin_gcc_wrapper_name(name) { return false }
+    is_xcode_dev_usr_bin(parent)
+        || blood.drive_core.ascii_ends_with_ignore_case(parent, "/commandlinetools/usr/bin")
+}
+
+/// Classify `path` against the Darwin compiler shim at `shim_dir/clang`: canonicalize via
+/// [[std.os.physical_path]] (expanding symlinks, folding dot segments, and recovering stored
+/// filesystem case on macOS via `F_GETPATH`, including Unicode case-folded APFS aliases such
+/// as `U+017F`; unreadable files fail closed on macOS because `F_GETPATH` opens `O_RDONLY`),
+/// reject Apple developer-directory `gcc`/`g++` forwarding wrappers (ASCII case-insensitively),
+/// then match `shim_dir` shims by ASCII case-insensitive path or shared inode and dispatch on
+/// the exact lowercase invoked POSIX basename (`clang`, `clang++`, `cc`, `c++`). `gcc`/`g++`
+/// shims, mixed-case or unknown invoked basenames, dangling paths, and trailing slashes fail
+/// closed as `.Rejected`.
+priv fn classify_darwin_shim_in(path: str, shim_dir: str) -> DarwinShimMatch needs { std.os.Libc } {
+    if path == "" || path.ends_with("/") { return .Rejected }
+    let .Some(canon) = (try std.os.physical_path(path)).ok() else {
+        return .Rejected
+    }
+    let (shim_ok, shim_clang_fid) = lp_darwin_shim_fid_checked("$shim_dir/clang")
+    if !shim_ok { return .Rejected }
+    let .Some(canon_fid) = np_file_id_follow(canon) else { return .Rejected }
+    let .Some(parent) = (try std.path.parent(canon)).ok() else { return .Rejected }
+    let .Some(name) = (try std.path.file_name(canon)).ok() else { return .Rejected }
+    if is_darwin_dev_gcc_wrapper(parent, name) { return .Rejected }
+    let is_shim_path = std.text.eq_ignore_ascii_case(parent, shim_dir)
+        && is_darwin_shim_tool(std.text.ascii_lower_str(name))
+    let is_shim = is_shim_path || (shim_clang_fid is .Some(sf) && canon_fid == sf)
+    if !is_shim { return .NotShim(canon) }
+    let .Some(base) = (try std.path.file_name(path)).ok() else { return .Rejected }
+    if !is_darwin_shim_tool(base) || is_darwin_gcc_wrapper_name(base) { return .Rejected }
+    .Compiler(base)
+}
+
+priv enum CcLookup {
+    Resolved { path: str }
+    Absent
+    Rejected
+}
+
+/// Whether a resolved compiler driver was invoked directly or through a Darwin `xcrun` shim (which
+/// injects `-syslibroot`, SDK platform version, and `-L/usr/local/lib`).
+@derive(Copy, bind.Pack)
+priv enum DarwinDriverKind {
+    Direct
+    Shim
+}
+
+/// Validate a raw POSIX `PATH` for a bare-name lookup: rejects unset, non-UTF-8, empty, and
+/// values containing empty elements (leading `:`, trailing `:`, or `::`), which `posix_spawnp`
+/// treats as the working directory while [[blood.drive_core.host_tool_find_in_path_with]] drops
+/// them.
+priv fn parse_posix_path_env(raw: Option<std.bytes.Bytes>) -> Option<str> {
+    let .Some(bytes) = raw else { return .None }
+    let .Some(text) = (try std.bytes.to_str(bytes.view_of())).ok() else { return .None }
+    if text == "" || text.starts_with(":") || text.ends_with(":") || text.contains("::") {
+        return .None
+    }
+    .Some(text)
+}
+
+/// Zero-spawn resolution of `cc_path` to a concrete executable path via
+/// [[blood.drive_core.host_tool_find_in_path_with]]. On macOS, canonicalizes first and resolves
+/// any `/usr/bin` `xcrun` compiler shim via its invoked basename, failing closed on
+/// `std.os.physical_path` error, unknown basename, non-empty `TOOLCHAINS`, non-UTF-8/untrimmed/
+/// backslash `DEVELOPER_DIR`, or missing concrete toolchain binary; elsewhere canonicalizes via
+/// `Fs.resolve` and requires a non-empty executable regular file. Distinguishes `.Absent` (an
+/// explicit path confirmed absent via `cc_entry_absent`, or on Windows an explicit non-batch
+/// path whose parent directory is absent so every `PATHEXT` suffix is ruled out) from
+/// `.Rejected` (bare-name misses, empty/trailing-separator/dot/bare-drive/NUL paths, dangling
+/// symlinks, directories, empty or non-executable files, stat or canonicalization errors, and
+/// paths rejected by the Darwin toolchain rules). Bare POSIX names also return `.Rejected`
+/// when `PATH` is unset, non-UTF-8, empty, or contains an empty element (`:` / `::`, via
+/// [[parse_posix_path_env]]).
+priv fn resolve_cc_no_xcrun_status(cc_path: str) -> CcLookup needs { std.os.Libc } {
+    let (shim_dir, dev_raw, toolchains_raw): (
+        Option<str>, Option<std.bytes.Bytes>, Option<std.bytes.Bytes>,
+    ) = if std.os.macos() {
+        (
+            .Some("/usr/bin"),
+            blood.drive_core.env_bytes("DEVELOPER_DIR"),
+            blood.drive_core.env_bytes("TOOLCHAINS"),
+        )
+    } else {
+        (.None, .None, .None)
+    }
+    let (lookup, _) = resolve_cc_no_xcrun_kind(cc_path, shim_dir, dev_raw, toolchains_raw)
+    lookup
+}
+
+/// Like [[resolve_cc_no_xcrun_status]], but takes an explicit Darwin `shim_dir` (`.None` skips
+/// Darwin shim classification) and pre-captured `DEVELOPER_DIR`/`TOOLCHAINS` bytes, and reports
+/// whether a resolved driver was invoked directly or through a Darwin `xcrun` shim. Reads live
+/// `PATH` only for bare names (no `/` on POSIX; no separator or drive prefix on Windows); on
+/// Windows, `PATHEXT` and [[blood.drive_core.windows_llvm_dirs]] are always consulted.
+priv fn resolve_cc_no_xcrun_kind(
+    cc_path: str,
+    shim_dir: Option<str>,
+    dev_raw: Option<std.bytes.Bytes>,
+    toolchains_raw: Option<std.bytes.Bytes>,
+) -> (CcLookup, DarwinDriverKind) needs { std.os.Libc } {
+    let style = blood.drive_core.host_path_style()
+    if c_driver_basename(cc_path, style) is .None || cc_has_byte(cc_path, 0u8) {
+        return (.Rejected, .Direct)
+    }
+    let path_env = if style is .Posix && !cc_path.contains("/") {
+        let raw_path = blood.drive_core.env_bytes("PATH")
+        let .Some(p) = parse_posix_path_env(raw_path) else { return (.Rejected, .Direct) }
+        p
+    } else if style is .Windows && !blood.drive_core.path_has_sep_or_drive(cc_path) {
+        blood.drive_core.env_text("PATH")
+    } else {
+        ""
+    }
+    let pathext = if style is .Windows { blood.drive_core.env_text("PATHEXT") } else { "" }
+    let extra = if style is .Windows { blood.drive_core.windows_llvm_dirs() } else { [] }
+    let .Some(found_path) = blood.drive_core.host_tool_find_in_path_with(
+        cc_path, path_env, pathext, extra, style,
+    ) else {
+        // Confirm `.Absent` only for explicit paths without mirroring `host_tool`'s `PATH` or
+        // `PATHEXT` search; bare-name misses and present/inaccessible entries fail closed.
+        let confirmed_absent = match style {
+            .Posix => cc_path.contains("/") && cc_entry_absent(cc_path)
+            .Windows => {
+                if std.sys.win_is_batch_extension(cc_path) || !blood.drive_core.path_has_sep_or_drive(cc_path) {
+                    false
+                } else {
+                    let parent = blood.drive_core.path_parent_dir(cc_path)
+                    parent != "" && cc_entry_absent(parent)
+                }
+            }
+        }
+        return if confirmed_absent { (.Absent, .Direct) } else { (.Rejected, .Direct) }
+    }
+    if shim_dir is .Some(dir) {
+        return match resolve_darwin_cc_kind_in(found_path, dir, dev_raw, toolchains_raw) {
+            .Some((p, kind)) => (.Resolved(p), kind)
+            .None => (.Rejected, .Direct)
+        }
+    }
+    // Follow symlinks to the canonical path and require a non-empty executable regular file so
+    // 0-byte executables, non-UTF-8 symlink targets, and retargeted links fail closed or re-key.
+    let .Some(canon_cc) = (try {
+        provide { std.sys.SystemFs } { std.sys.Fs.resolve(found_path)? }
+    }).ok() else {
+        return (.Rejected, .Direct)
+    }
+    if !np_regular_file_follow_present(canon_cc, true)
+        || !blood.drive_core.host_tool_candidate_executable(canon_cc, style) {
+        return (.Rejected, .Direct)
+    }
+    (.Resolved(canon_cc), .Direct)
+}
+
+/// Zero-spawn resolution of `cc_path` to a concrete executable path, answering `None` for either
+/// an absent path or a present path rejected by [[resolve_cc_no_xcrun_status]].
+priv fn np_resolve_cc_no_xcrun(cc_path: str) -> Option<str> needs { std.os.Libc } {
+    match resolve_cc_no_xcrun_status(cc_path) {
+        .Resolved(path) => .Some(path)
+        .Absent | .Rejected => .None
+    }
+}
+
+/// Whether `path` (following symlinks) is an executable regular file a Darwin toolchain probe can
+/// run: a non-empty regular file that passes [[blood.drive_core.host_tool_candidate_executable]].
+priv fn darwin_exec_present(path: str) -> bool needs { std.os.Libc } {
+    np_regular_file_follow_present(path, true) && blood.drive_core.host_tool_candidate_executable(path, .Posix)
+}
+
+/// Resolve a concrete Darwin toolchain binary for a shim at `shim_dir/clang` (or pass through a
+/// non-shim executable). Non-shim paths return their canonical path when executable and fail closed
+/// otherwise. A shim requires unset or empty `TOOLCHAINS` and a verbatim `DEVELOPER_DIR` accepted
+/// by [[parse_darwin_developer_dir]]; when `DEVELOPER_DIR` is unset or empty, a present or
+/// unstatable `/var/db/xcode_select_link` (anything other than `ENOENT`/`ENOTDIR`, including a
+/// dangling symlink, non-directory, incomplete tree, or unexpanded `.app` bundle) is probed alone
+/// via [[darwin_direct_tool_candidates]] (no `Contents/Developer` expansion) without falling
+/// through to `Xcode.app` or `CommandLineTools`; only an absent `xcode_select_link` probes those
+/// fixed fallback paths.
+/// Each candidate in probe order is skipped only when absent: a present candidate that is not an
+/// executable regular file, or that is a shim, `gcc`/`g++` wrapper, or unknown compiler
+/// basename, fails closed without falling through to later toolchains, and an accepted candidate
+/// returns its canonical path.
+priv fn resolve_darwin_cc_in(found_path: str, shim_dir: str, dev_raw: Option<std.bytes.Bytes>, toolchains_raw: Option<std.bytes.Bytes>) -> Option<str> needs { std.os.Libc } {
+    match resolve_darwin_cc_kind_in(found_path, shim_dir, dev_raw, toolchains_raw) {
+        .Some((canon, _)) => .Some(canon)
+        .None => .None
+    }
+}
+
+/// Like [[resolve_darwin_cc_in]], also reporting whether `found_path` was a Darwin `xcrun` shim.
+priv fn resolve_darwin_cc_kind_in(
+    found_path: str,
+    shim_dir: str,
+    dev_raw: Option<std.bytes.Bytes>,
+    toolchains_raw: Option<std.bytes.Bytes>,
+) -> Option<(str, DarwinDriverKind)> needs { std.os.Libc } {
+    let tool = match classify_darwin_shim_in(found_path, shim_dir) {
+        .NotShim(canon) => {
+            return if darwin_exec_present(canon) { .Some((canon, .Direct)) } else { .None }
+        }
+        .Rejected => return .None
+        .Compiler(tool) => tool
+    }
+    if toolchains_raw is .Some(tc_bytes) && tc_bytes.len() > 0 { return .None }
+    let .Some(dev) = parse_darwin_developer_dir(dev_raw) else { return .None }
+    let roots = DarwinSelectRoots {
+        select_link: DARWIN_XCODE_SELECT_LINK,
+        xcode_dev: NP_XCODE_DEV_DIR,
+        clt_dev: NP_CLT_DEV_DIR,
+    }
+    match resolve_darwin_shim_tool_in(tool, shim_dir, dev, roots) {
+        .Some(canon) => .Some((canon, .Shim))
+        .None => .None
+    }
+}
+
+/// Selection link and fixed fallback developer roots for [[resolve_darwin_shim_tool_in]].
+priv struct DarwinSelectRoots {
+    select_link: str
+    xcode_dev: str
+    clt_dev: str
+}
+
+/// Probe `tool` behind a Darwin `xcrun` shim for an already-validated `dev` (`""` when
+/// `DEVELOPER_DIR` is unset or empty). When `dev` is empty and `roots.select_link` is present (or
+/// fails `lstat` with an error other than `ENOENT`/`ENOTDIR`), only its two direct slots are
+/// probed (matching `xcode_select_link`, without `Contents/Developer` expansion) and
+/// `roots.xcode_dev`/`roots.clt_dev` are never consulted.
+priv fn resolve_darwin_shim_tool_in(
+    tool: str,
+    shim_dir: str,
+    dev: str,
+    roots: DarwinSelectRoots,
+) -> Option<str> needs { std.os.Libc } {
+    let cands = if dev != "" {
+        np_darwin_tool_candidates(dev, tool)
+    } else if roots.select_link != "" && !cc_entry_absent(roots.select_link) {
+        darwin_direct_tool_candidates(roots.select_link, tool)
+    } else {
+        darwin_fallback_candidates(roots.xcode_dev, roots.clt_dev, tool)
+    }
+    for tc in cands {
+        if cc_entry_absent(tc) { continue }
+        if !darwin_exec_present(tc) { return .None }
+        return match classify_darwin_shim_in(tc, shim_dir) {
+            .NotShim(canon) => .Some(canon)
+            .Compiler | .Rejected => .None
+        }
+    }
+    .None
+}
+
+/// Derive the `c_driver_id` field from an already-computed compiler binary digest `ch`: empty when
+/// `cc` already records the same `clang` digest in `cc.version`, otherwise `ch.hex()`.
+priv fn np_c_driver_id_from_hash(cc: CcIdentity, ch: blood.Hash) -> str {
+    let hex = ch.hex()
+    if (cc.backend is .Clang) && cc.version.ends_with("\nblake3:$hex") {
+        return ""
+    }
+    hex
+}
+
+/// Invoked `argv[0]` basename of `cc_path` for `style` (POSIX splits only on `/` via
+/// [[std.path.file_name]]; Windows uses [[blood.drive_core.path_basename]]). Returns `.None`
+/// when `cc_path` is empty, ends with a path separator, is a bare Windows drive, or names `.`
+/// or `..`.
+priv fn c_driver_basename(cc_path: str, style: blood.drive_core.PathStyle) -> Option<str> {
+    match style {
+        .Posix => {
+            if cc_path == "" || cc_path.ends_with("/") { return .None }
+            (try std.path.file_name(cc_path)).ok()
+        }
+        .Windows => {
+            if cc_path == "" || cc_path.ends_with("/") || cc_path.ends_with("\\") { return .None }
+            let base = blood.drive_core.path_basename(cc_path)
+            if base == "" || base == "." || base == ".." || base.ends_with(":") { return .None }
+            .Some(base)
+        }
+    }
+}
+
+/// Bind the exact invoked `argv[0]` basename to `base_id` (`""` or a 64-char lowercase hex
+/// digest from [[np_c_driver_id_from_hash]]) instead of mirroring Clang's program-name
+/// grammar (which also selects C++ mode for aliases like `clang++-git`, `clang++-tot`, and
+/// `clang++.exe`). The `argv0:` and `<64hex>:argv0:` prefixes stay disjoint from each other
+/// and from `missing:`, `unreadable:`, and `unverified:`.
+priv fn c_driver_id_with_basename(base_id: str, base: str) -> str {
+    if base_id == "" { "argv0:$base" } else { "$base_id:argv0:$base" }
+}
+
+/// `c_driver_id` for `cc_path` when its compiler binary digest `ch` is known, binding both
+/// [[np_c_driver_id_from_hash]] and the exact invoked basename, or `.None` when `cc_path` has
+/// no basename.
+priv fn c_driver_id_for(cc: CcIdentity, cc_path: str, ch: blood.Hash) -> Option<str> {
+    let .Some(base) = c_driver_basename(cc_path, blood.drive_core.host_path_style()) else { return .None }
+    .Some(c_driver_id_with_basename(np_c_driver_id_from_hash(cc, ch), base))
+}
+
+/// The program path a Clang default-config probe invokes for `cc_path` resolved to
+/// `resolved_cc`: preserves the symlink `argv[0]` spelling when `cc_path` resolves directly,
+/// because Clang selects `clang++` mode and config candidates from `argv[0]`, and uses
+/// `resolved_cc` for a Darwin `/usr/bin` shim whose concrete toolchain binary it already names.
+priv fn c_driver_probe_program(cc_path: str, resolved_cc: str) -> str needs { std.os.Libc } {
+    let style = blood.drive_core.host_path_style()
+    let extra = if style is blood.drive_core.PathStyle.Windows { blood.drive_core.windows_llvm_dirs() } else { [] }
+    let .Some(found) = cc_find_path_in(cc_path, blood.drive_core.env_text("PATH"), extra, style) else {
+        return resolved_cc.clone()
+    }
+    if std.os.macos() && classify_darwin_shim_in(found, "/usr/bin") is .Compiler {
+        if c_driver_basename(found, style) is .Some(base) && base != "clang" {
+            let sibling = blood.drive_core.path_join_sep(blood.drive_core.path_parent_dir(resolved_cc), base)
+            let sib_real: Option<str> = provide { std.sys.SystemFs } {
+                (try std.sys.Fs.resolve(sibling)).ok()
+            }
+            if cc_candidate_executable(sibling, style) && sib_real is .Some(sr) && sr == resolved_cc {
+                return sibling
+            }
+        }
+        return resolved_cc.clone()
+    }
+    found
+}
+
+@derive(Copy, Eq)
+priv enum CDriverTrust {
+    Verified
+    Unverified
+}
+
+/// A native C driver identity paired with its trust. `Verified` covers a readable resolved
+/// binary (with a valid invoked basename) or a confirmed-absent path under a `.Clang` identity
+/// that already records a `blake3:` digest; `Unverified` covers unreadable binaries, rejected
+/// paths/Darwin shim resolves, unverified Clang default config probes, and absent paths under
+/// `.LibLlvm` or unhashed `.Clang`.
+@derive(Eq)
+priv struct CDriverId {
+    priv id: str
+    priv trust: CDriverTrust
+}
+
+/// Derive the fixed-shape `cfg:<tag>` label for a confirmed-absent `.Clang` driver lookup so
+/// warm-cache lookups match the prefix emitted when the same binary resolved.
+priv fn c_driver_absent_cfg_tag(cc: CcIdentity, cc_path: str) -> str needs { std.os.Libc } {
+    if !blood.drive_core.link_cc_is_clang(cc_path) { return "non-clang" }
+    let prefix = "\nclang-cfg:"
+    if (try std.text.find(cc.version, prefix)).ok() is .Some(at) {
+        let start = at + prefix.len()
+        let rest = cc.version[start..cc.version.len()]
+        let tag = match (try std.text.find(rest, "\n")).ok() {
+            .Some(nl) => rest[0u64..nl],
+            .None => rest,
+        }
+        if tag == "disabled" { return "disabled" }
+        if tag.len() == 64u64 && std.enc.is_lower_hex(tag) { return tag.clone() }
+    }
+    if blood.drive_core.clang_default_config_disabled() { "disabled" } else { "absent" }
+}
+
+/// Classify `plan`'s C driver identity from a prior zero-spawn `lookup`. A `.Unverified`
+/// `plan.cc.trust` fails closed as `unverified:<path>`. A resolved binary that cannot be hashed
+/// fails closed as `unreadable:<path>` even for `.Clang` (instead of assuming the unreadable binary
+/// matches `plan.cc`). Every verified identity carries an explicit fixed-shape
+/// `cfg:<non-clang|disabled|absent|64hex>:` prefix before `[<64hex>:]argv0:<base>` so arbitrary
+/// POSIX basenames containing colons cannot collide across config states. A resolved Clang driver
+/// fails closed as `unverified:<path>` when config verification fails. An absent path preserves the
+/// prior warm-cache contract for a `.Clang` identity that already records a `blake3:` digest, and
+/// fails closed otherwise. Any present path rejected by the Darwin toolchain rules is always
+/// unverified, even for `.Clang`.
+priv fn c_driver_id_from_lookup(plan: NativePlan, lookup: CcLookup) -> CDriverId needs { std.os.Libc } {
+    if plan.cc.trust is .Unverified {
+        return CDriverId { id: "unverified:${plan.cc_path}", trust: .Unverified }
+    }
+    match lookup {
+        .Resolved(resolved_cc) => {
+            let cache_dir = emit_toolchain_cache_dir()
+            if tool_content(cache_dir, resolved_cc, "clang") is .Some(ch) {
+                if c_driver_id_for(plan.cc, plan.cc_path, ch) is .Some(id) {
+                    let tag = if blood.drive_core.link_cc_is_clang(resolved_cc) {
+                        if blood.drive_core.clang_default_config_disabled() {
+                            "disabled"
+                        } else {
+                            let probe_prog = c_driver_probe_program(plan.cc_path, resolved_cc)
+                            match probe_cc_clang_config_cached(cache_dir, probe_prog, ch, plan.target_flag) {
+                                .Absent => "absent",
+                                .Hashed { digest, .. } => digest.hex(),
+                                .Unverified => return CDriverId { id: "unverified:${plan.cc_path}", trust: .Unverified },
+                            }
+                        }
+                    } else if blood.drive_core.link_cc_is_clang(plan.cc_path) {
+                        // A Clang-named symlink to a non-Clang target (e.g. gcc or a multicall
+                        // wrapper) fails closed without spawning the target as Clang.
+                        return CDriverId { id: "unverified:${plan.cc_path}", trust: .Unverified }
+                    } else {
+                        "non-clang"
+                    }
+                    return CDriverId { id: "cfg:$tag:$id", trust: .Verified }
+                }
+                return CDriverId { id: "missing:${plan.cc_path}", trust: .Unverified }
+            }
+            CDriverId { id: "unreadable:$resolved_cc", trust: .Unverified }
+        }
+        .Absent => {
+            if (plan.cc.backend is .Clang) && plan.cc.version.contains("\nblake3:") {
+                if c_driver_basename(plan.cc_path, blood.drive_core.host_path_style()) is .Some(base) {
+                    let tag = c_driver_absent_cfg_tag(plan.cc, plan.cc_path)
+                    let id = c_driver_id_with_basename("", base)
+                    return CDriverId { id: "cfg:$tag:$id", trust: .Verified }
+                }
+            }
+            CDriverId { id: "missing:${plan.cc_path}", trust: .Unverified }
+        }
+        .Rejected => CDriverId { id: "missing:${plan.cc_path}", trust: .Unverified }
+    }
+}
+
+/// Resolve `plan`'s C driver and its trust. `.Unverified` disables native receipt/object caching in
+/// `native/probe.blood` for each source's probe and compile so an unreadable, missing, rejected,
+/// or config-unverified driver binary can never reuse an object built by a different driver or
+/// toolchain.
+priv fn c_driver_id_status(plan: NativePlan, disk: view blood.drive_core.Disk) -> CDriverId needs { std.os.Libc } {
+    if !disk.is_system() { return CDriverId { id: "", trust: .Verified } }
+    c_driver_id_from_lookup(plan, resolve_cc_no_xcrun_status(plan.cc_path))
+}
+
+/// Return the C driver identity string for `plan` (see [[c_driver_id_status]]): always binds the
+/// invoked `argv[0]` basename on a system disk when verified, and also binds the `tool_content`
+/// digest whenever `plan.cc.backend` is `.LibLlvm` (`BLOOD_RELEASE_CC=libllvm`, where
+/// `cc.version` hashes libLLVM rather than `clang`) or `plan.cc_path` resolves to a different
+/// compiler binary than `plan.cc`.
+priv fn np_c_driver_id(plan: NativePlan, disk: view blood.drive_core.Disk) -> str needs { std.os.Libc } {
+    c_driver_id_status(plan, disk).id
+}
+
+/// Resolve the verified native C driver identity for `(cc_path, cc, target)`, falling back to
+/// `cc.target` when `target` is empty (matching link-proof preflight). Returns `.Some(id)` iff the
+/// driver and its Clang default-config state are verified (including `.Some("")` when
+/// `!disk.is_system()`), and `.None` on an invalid target or unverified driver/config so callers
+/// fail closed.
+pub fn native_c_driver_id(
+    cc_path: str, cc: CcIdentity, target: str, disk: blood.drive_core.Disk,
+) -> Option<str> needs { std.os.Libc } {
+    let raw_target = if target != "" { target.clone() } else { cc.target.clone() }
+    let parsed = (try blood.drive_core.Target.parse_or_host(raw_target)).ok() ?? return .None
+    let eff_cc = blood.drive_core.cc_resolve_for_target(cc_path, parsed)
+    let tcc = cc_identity_for_target(cc, parsed)
+    let target_flag = cc_target_flag_for_identity(cc, parsed)
+    let plan = NativePlan { objs_dir: "", cc_path: eff_cc, cc: tcc, target_flag }
+    let drv = c_driver_id_status(plan, disk)
+    if drv.trust is .Verified { .Some(drv.id) } else { .None }
+}
+
+
+/// Whether Clang's driver reads `f`'s value from the next argument, so a flag walker skips both
+/// and a forwarded `-Xlinker -I` or `-o -include` never reads as `-I` or `-include`. Every
+/// walker checks the flags it collects first and then asks this. Clang's `JoinedAndSeparate`
+/// forms consume the next argument even with an empty joined suffix (`-Xarch_<arch>`,
+/// `-Xopenmp-target=`, `-Xoffload-linker`).
+priv fn np_flag_takes_next_arg(f: str) -> bool {
+    blood.drive_core.cc_driver_flag_takes_next_arg(f)
+}
+
+/// The last `/` segment of `path`.
+priv fn np_last_seg(path: str) -> str {
+    let end = path.len()
+    let at = end
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..end].clone()
+}
+
+/// Lexical `clean_abs` normalization preserving BOTH symlink spelling and exact case (never
+/// collapsing `a/unit.c` and `b/unit.c` via `realpath`, and never altering `__FILE__` casing on
+/// Windows so `"shim.c"` and `"C:/Work/shim.c"` compile identical object bytes).
+priv fn np_lexical_abs_preserve_case_in(flavor: std.path.PathFlavor, path: str) -> str {
+    if path == "" { return "" }
+    let joined = np_abs_path_in(flavor, path)
+    let norm = std.path.normalize_in(flavor, joined)
+    np_clean_resolved_path_in(flavor, norm)
+}
+
+priv fn np_lexical_abs_preserve_case(path: str) -> str {
+    np_lexical_abs_preserve_case_in(std.path.host_flavor(), path)
+}
+
+priv fn np_lexical_abs_cmp_key(path: str) -> str {
+    let slashed = np_lexical_abs_preserve_case(path)
+    if std.path.host_flavor() is .Windows {
+        std.text.lower(slashed)
+    } else {
+        slashed
+    }
+}
+
+priv fn np_path_has_dotdot_seg_in(flavor: std.path.PathFlavor, path: str) -> bool {
+    let n = path.len()
+    if n < 2u64 || !path.contains("..") { return false }
+    let start: u64 = if flavor is .Windows {
+        let pfx: u64 = if n >= 4u64
+            && blood.drive_core.path_is_sep(path.byte(0))
+            && blood.drive_core.path_is_sep(path.byte(1))
+            && (path.byte(2) == '?' || path.byte(2) == '.')
+            && blood.drive_core.path_is_sep(path.byte(3)) { 4u64 } else { 0u64 }
+        if n >= pfx + 2u64 && path.byte(pfx + 1u64) == ':' && blood.drive_core.ascii_is_alpha(path.byte(pfx)) {
+            pfx + 2u64
+        } else {
+            pfx
+        }
+    } else {
+        0u64
+    }
+    let i = start
+    while i < n {
+        let seg_start = i
+        while i < n && !blood.drive_core.path_is_sep(path.byte(i)) { i += 1u64 }
+        if i - seg_start == 2u64 && path.byte(seg_start) == '.' && path.byte(seg_start + 1u64) == '.' { return true }
+        if i < n { i += 1u64 }
+    }
+    false
+}
+
+priv fn np_path_has_dotdot_seg(path: str) -> bool {
+    np_path_has_dotdot_seg_in(std.path.host_flavor(), path)
+}
+
+priv fn np_path_has_newline(path: str) -> bool {
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\n' || b == '\r' { return true }
+    }
+    false
+}
+
+priv const NP_EMBED_DIR_EQ: str = "--embed-dir="
+
+/// One Clang preprocessor/cc1 forwarder decoded at `flags[i]`, shared across embed-dir watching,
+/// module detection, and external pre-spawn confinement.
+priv enum NpFwdFlag {
+    None
+    /// Separate forwarder (`-Xclang <arg>`, `-Xpreprocessor <arg>`, `-Xarch_* <arg>`): 2 tokens.
+    Separate { fwd: str, arg: str }
+    /// Trailing separate forwarder with no following argument: 1 token.
+    MissingArg { fwd: str }
+    /// Joined `-Xclang=<arg>`: 1 token.
+    JoinedEq { arg: str }
+    /// Comma-separated `-Wp,<segs...>`: 1 token.
+    Wp { raw: str }
+}
+
+priv fn np_is_cc_forwarder(f: str) -> bool {
+    f == "-Xclang" || f == "-Xpreprocessor" || f.starts_with("-Xarch_")
+}
+
+priv fn np_decode_fwd_at(flags: Vec<str>, i: u64) -> NpFwdFlag {
+    if i >= flags.len() { return .None }
+    let f = flags[i]
+    if f.starts_with("-Wp,") {
+        return .Wp { raw: f.clone() }
+    }
+    if f.starts_with("-Xclang=") {
+        return .JoinedEq { arg: f[8..f.len()].clone() }
+    }
+    if np_is_cc_forwarder(f) {
+        if i + 1 >= flags.len() {
+            return .MissingArg { fwd: f.clone() }
+        }
+        return .Separate { fwd: f.clone(), arg: flags[i + 1].clone() }
+    }
+    .None
+}
+
+/// Decoded `--embed-dir=<dir>` match at `flags[i]`.
+priv enum NpEmbedDirMatch {
+    None
+    Direct(str)
+    Forwarded { dirs: Vec<str>, step: u64 }
+}
+
+priv fn np_wp_embed_dirs(wp_flag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for seg in wp_flag[4..wp_flag.len()].clone().split(",") {
+        if seg.starts_with(NP_EMBED_DIR_EQ) {
+            out.push(seg[NP_EMBED_DIR_EQ.len()..seg.len()].clone())
+        }
+    }
+    out
+}
+
+/// Decode Clang's `--embed-dir=<dir>` operand(s) at `flags[i]` across all accepted spellings
+/// (direct, `-Xclang`, `-Xclang=`, `-Xpreprocessor`, `-Xarch_*`, and `-Wp,`). Shared SSOT across
+/// flag normalization and watched-root discovery (programmatic `NativePlan` only; `c_flag_allowed`
+/// rejects these for manifests).
+priv fn np_embed_dirs_at(flags: Vec<str>, i: u64) -> NpEmbedDirMatch {
+    if i >= flags.len() { return .None }
+    let f = flags[i]
+    if f.starts_with(NP_EMBED_DIR_EQ) {
+        return .Direct(f[NP_EMBED_DIR_EQ.len()..f.len()].clone())
+    }
+    match np_decode_fwd_at(flags, i) {
+        .Separate { arg, .. } => {
+            if arg.starts_with(NP_EMBED_DIR_EQ) {
+                return .Forwarded { dirs: [arg[NP_EMBED_DIR_EQ.len()..arg.len()].clone()], step: 2 }
+            }
+            if arg.starts_with("-Wp,") {
+                let out = np_wp_embed_dirs(arg)
+                if out.len() > 0 { return .Forwarded { dirs: out, step: 2 } }
+            }
+        }
+        .JoinedEq { arg } => {
+            if arg.starts_with(NP_EMBED_DIR_EQ) {
+                return .Forwarded { dirs: [arg[NP_EMBED_DIR_EQ.len()..arg.len()].clone()], step: 1 }
+            }
+            if arg.starts_with("-Wp,") {
+                let out = np_wp_embed_dirs(arg)
+                if out.len() > 0 { return .Forwarded { dirs: out, step: 1 } }
+            }
+        }
+        .Wp { raw } => {
+            let out = np_wp_embed_dirs(raw)
+            if out.len() > 0 { return .Forwarded { dirs: out, step: 1 } }
+        }
+        .MissingArg { .. } | .None => ()
+    }
+    .None
+}
+
+priv fn np_embed_dir_uncacheable_in(flavor: std.path.PathFlavor, d: str) -> bool {
+    let slashed = blood.drive_core.path_to_slashes(d)
+    if np_path_has_dotdot_seg_in(flavor, slashed) { return true }
+    let abs = np_lexical_abs_preserve_case_in(flavor, if slashed == "" { "." } else { slashed })
+    !np_is_abs_sys_path_in(flavor, abs)
+}
+
+priv fn np_embed_dir_uncacheable(d: str) -> bool {
+    np_embed_dir_uncacheable_in(std.path.host_flavor(), d)
+}
+
+/// Whether `flags` carries any `--embed-dir=<dir>` that cannot be cached soundly: any `..`
+/// segment (Clang resolves symlink-climbing embed roots through the kernel rather than lexically),
+/// any root that cannot be anchored to an absolute path (e.g. `cwd()` failure or Windows
+/// drive-relative rooted path), or any forwarded relative embed root (which `native_normalize_search_flags`
+/// leaves verbatim so switching CWDs with identical flags would collide without binding CWD).
+priv fn np_flags_have_uncacheable_embed_dir(flags: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < flags.len() {
+        match np_embed_dirs_at(flags, i) {
+            .None => ()
+            .Direct(d) => {
+                if np_embed_dir_uncacheable(d) { return true }
+                i += 1
+                continue
+            }
+            .Forwarded { dirs, step } => {
+                for d in dirs {
+                    let slashed = blood.drive_core.path_to_slashes(d)
+                    if !np_is_abs_sys_path_in(std.path.host_flavor(), slashed) || np_embed_dir_uncacheable(d) { return true }
+                }
+                i += step
+                continue
+            }
+        }
+        i += if np_flag_takes_next_arg(flags[i]) && i + 1 < flags.len() { 2 } else { 1 }
+    }
+    false
+}
+
+priv fn np_is_module_flag(f: str) -> bool {
+    f == "-fmodules"
+        || f == "-fcxx-modules"
+        || f == "-fmodules-ts"
+        || f == "-fimplicit-module-maps"
+        || f.starts_with("-fmodules=")
+        || f.starts_with("-fmodule-map-file=")
+        || f.starts_with("-fmodule-file=")
+        || f.starts_with("-fprebuilt-module-path=")
+}
+
+priv fn np_is_pch_flag(f: str) -> bool {
+    f.starts_with("-include-pch") || f.starts_with("--include-pch")
+}
+
+priv fn np_has_sibling_pch(path: str) -> bool needs { std.os.Libc } {
+    path != "" && (np_stat_follow("$path.pch") is .Some(_) || np_stat_follow("$path.gch") is .Some(_))
+}
+
+priv fn np_joined_include_has_pch(f: str) -> bool needs { std.os.Libc } {
+    if f.starts_with("--include=") {
+        return np_has_sibling_pch(f[10..f.len()].clone())
+    }
+    if f.starts_with("--include") && f.len() > 9 && !f.starts_with("--include-pch") {
+        return np_has_sibling_pch(f[9..f.len()].clone())
+    }
+    if f.starts_with("-include") && f.len() > 8 && !f.starts_with("-include-pch") {
+        return np_has_sibling_pch(f[8..f.len()].clone())
+    }
+    false
+}
+
+priv fn np_flag_skips_inc_log(f: str) -> bool needs { std.os.Libc } {
+    np_is_module_flag(f) || np_is_pch_flag(f) || np_joined_include_has_pch(f)
+}
+
+priv fn np_wp_skips_inc_log(wp_flag: str) -> bool needs { std.os.Libc } {
+    let segs = wp_flag[4..wp_flag.len()].clone().split(",")
+    let si: u64 = 0
+    while si < segs.len() {
+        let seg = segs[si]
+        if np_flag_skips_inc_log(seg) {
+            return true
+        }
+        if (seg == "-include" || seg == "--include") && si + 1 < segs.len() {
+            if np_has_sibling_pch(segs[si + 1]) { return true }
+            si += 2
+            continue
+        }
+        si += 1
+    }
+    false
+}
+
+/// Whether `flags` enables Clang modules or precompiled headers (directly or through a
+/// preprocessor/cc1 forwarder): Clang emits module/PCH-imported headers in `-MD -MF` depfiles
+/// while omitting them from `-header-include-file` (especially on `-c` PCH loads), so callers must
+/// fail closed (`pure_embeds = .None`) rather than treating omitted entries as raw `#embed`
+/// payloads or tripping post-compile key verification.
+priv fn np_flags_enable_modules(flags: Vec<str>) -> bool needs { std.os.Libc } {
+    let i: u64 = 0
+    while i < flags.len() {
+        let f = flags[i]
+        if np_flag_skips_inc_log(f) { return true }
+        if (f == "-include" || f == "--include") && i + 1 < flags.len() {
+            if np_has_sibling_pch(flags[i + 1]) { return true }
+            i += 2
+            continue
+        }
+        match np_decode_fwd_at(flags, i) {
+            .Separate { fwd, arg } => {
+                if np_flag_skips_inc_log(arg) || (arg.starts_with("-Wp,") && np_wp_skips_inc_log(arg)) {
+                    return true
+                }
+                if (arg == "-include" || arg == "--include") && i + 3 < flags.len() && flags[i + 2] == fwd {
+                    if np_has_sibling_pch(flags[i + 3]) { return true }
+                    i += 4
+                    continue
+                }
+                i += 2
+                continue
+            }
+            .JoinedEq { arg } => {
+                if np_flag_skips_inc_log(arg) || (arg.starts_with("-Wp,") && np_wp_skips_inc_log(arg)) {
+                    return true
+                }
+                if (arg == "-include" || arg == "--include") && i + 1 < flags.len() && flags[i + 1].starts_with("-Xclang=") {
+                    if np_has_sibling_pch(flags[i + 1][8..flags[i + 1].len()].clone()) { return true }
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+            .Wp { raw } => {
+                if np_wp_skips_inc_log(raw) { return true }
+                i += 1
+                continue
+            }
+            .MissingArg { .. } => {
+                i += 1
+                continue
+            }
+            .None => ()
+        }
+        i += if np_flag_takes_next_arg(f) && i + 1 < flags.len() { 2 } else { 1 }
+    }
+    false
+}
+
+fn np_resolve_dep_dotdot_path(path: str) -> Option<str> needs { std.os.Libc } {
+    if path == "." {
+        let cwd_abs = np_lexical_abs_preserve_case(".")
+        return if np_is_abs_sys_path_in(std.path.host_flavor(), cwd_abs) { .Some(cwd_abs) } else { .None }
+    }
+    if std.os.target() == std.os.Os.Windows {
+        // On Windows, Win32 `CreateFileW` / `clang -E` folds `..` lexically BEFORE walking NTFS
+        // junctions (`mklink /J E\link E\real\sub` + `E\link\..\value.h` opens `E\value.h`, while
+        // `Fs.resolve` walks the junction first to `E\real\value.h`). Verify every prefix popped
+        // by `..` is a real directory (not a symlink/junction) AND `Fs.resolve(path)` agrees with
+        // `Fs.resolve(lex_p)`.
+        let joined_raw = if std.sys.resolve_needs_cwd_in(.Windows, path) {
+            let .Some(cwd) = (try { provide { std.sys.FsSys } { std.sys.cwd()? } }).ok() else { return .None }
+            std.path.join_in(.Windows, cwd, path)
+        } else {
+            path.clone()
+        }
+        let slashed = blood.drive_core.path_to_slashes(joined_raw)
+        let segs = slashed.split("/")
+        let stack: Vec<str> = []
+        let root_prefix = ""
+        let start_idx: u64 = if segs.len() > 0 && segs[0].len() == 2 && segs[0].byte(1) == ':' {
+            root_prefix = segs[0].clone()
+            1u64
+        } else if slashed.starts_with("//") {
+            return .None
+        } else if slashed.starts_with("/") {
+            root_prefix = ""
+            1u64
+        } else {
+            0u64
+        }
+        for sidx in start_idx..segs.len() {
+            let seg = segs[sidx]
+            if seg == "" || seg == "." { continue }
+            if seg == ".." {
+                if stack.len() == 0 { return .None }
+                let cur_dir = root_prefix.clone()
+                for part in stack {
+                    cur_dir = if cur_dir == "" { "/$part" } else { "$cur_dir/$part" }
+                }
+                let dir_ok = try {
+                    provide { std.sys.SystemFs } {
+                        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cur_dir))?.kind is std.sys.FileKind.Dir
+                    }
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !dir_ok { return .None }
+                let is_link = try {
+                    provide { std.sys.SystemFs } { std.sys.Fs.stat(cur_dir)?.kind is std.sys.FileKind.Symlink }
+                } catch {
+                    std.sys.IoError { .. } => return .None
+                }
+                if is_link { return .None }
+                let _ = (try stack.pop()).ok()
+            } else {
+                stack.push(seg.clone())
+            }
+        }
+        let lex_p = np_lexical_abs_preserve_case(path)
+        if lex_p == "" || np_path_has_dotdot_seg(lex_p) { return .None }
+        let present = try { std.os.exists(lex_p)? } catch { std.os.Errno { .. } => false }
+        if !present { return .None }
+        let res_raw = try {
+            provide { std.sys.SystemFs } { std.sys.Fs.resolve(path)? }
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        let res_lex = try {
+            provide { std.sys.SystemFs } { std.sys.Fs.resolve(lex_p)? }
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if np_lexical_abs_cmp_key(res_raw) != np_lexical_abs_cmp_key(res_lex) {
+            return .None
+        }
+        return .Some(lex_p)
+    }
+
+    // On Unix, call kernel `stat(2)` (`np_file_id_follow`) directly on the RAW `..` path BEFORE
+    // resolving it so kernel `namei` enforces real symlink-expanded POSIX directory existence
+    // (rejecting `missing/../existing.h` while permitting `/link_to_a_b/../../header.h`). Only the
+    // directory is resolved: the file keeps its own last segment, so a header that is itself a
+    // link keeps the directory Clang opened it from, which is where its own quoted operands
+    // (`#include "../x.h"`) start. The kept path must land on the exact same `FileId`.
+    let .Some(raw_id) = np_file_id_follow(path) else { return .None }
+    let clean = np_clean_resolved_path_in(.Posix, path)
+    let leaf = np_last_seg(clean)
+    let parent = (try std.path.parent_in(.Posix, clean)).ok()
+        ?? (if clean.starts_with("/") { "/" } else { "" })
+    if leaf == "" || leaf == "." || leaf == ".." || parent == "" { return .None }
+    let real_parent = try {
+        provide { std.sys.SystemFs } { std.sys.Fs.resolve(parent)? }
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let rp = np_clean_resolved_path_in(.Posix, real_parent)
+    let kept = if rp.ends_with("/") { "$rp$leaf" } else { "$rp/$leaf" }
+    let .Some(res_id) = np_file_id_follow(kept) else { return .None }
+    if !(raw_id == res_id) { return .None }
+    .Some(kept)
+}
+
+/// Strip redundant trailing separators under `flavor`, converting `\` to `/` only on Windows so
+/// distinct POSIX paths containing literal `\` never collapse.
+priv fn np_clean_resolved_path_in(flavor: std.path.PathFlavor, r: str) -> str {
+    match flavor {
+        .Windows => np_clean_dir_slashes(r)
+        .Posix => std.path.trim_dir_in(.Posix, r)
+    }
+}
+
+/// Strip redundant trailing separators from a live-host `Fs.resolve` result using host flavor.
+priv fn np_clean_resolved_path(r: str) -> str {
+    np_clean_resolved_path_in(std.path.host_flavor(), r)
+}
+
+/// Canonicalize `path` with `Fs.resolve` (following every symlink component, including the leaf),
+/// host-flavor-cleaned. `None` when resolution fails (`ELOOP`, `ENOTDIR`, empty).
+priv fn np_resolve_canon(path: str) -> Option<str> needs { std.os.Libc } {
+    if path == "" { return .None }
+    match (try { provide { std.sys.SystemFs } { std.sys.Fs.resolve(path)? } }).ok() {
+        .Some(r) => if r == "" { .None } else { .Some(np_clean_resolved_path(r)) }
+        .None => .None
+    }
+}
+
+/// Canonicalize `path` with `Fs.resolve` (following every symlink component, including the leaf),
+/// host-flavor-cleaned, and memoized in `memo`. `None` when resolution fails (`ELOOP`, `ENOTDIR`, empty).
+priv fn np_canon_path(mut memo: NativeProbeMemo, path: str) -> Option<str> needs { std.os.Libc } {
+    if path == "" { return .None }
+    if memo.resolved.get_cloned(path) is .Some(hit) { return hit }
+    let res = np_resolve_canon(path)
+    memo.resolved.insert(path.clone(), res.clone())
+    res
+}
+
+/// Whether `clean` (slash-cleaned) is a filesystem root (`/`, `C:`, `C:/`, `//?/C:`, or bare UNC
+/// `//server/share`) and therefore never eligible as an external package root or system header root.
+priv fn np_is_fs_root(clean: str) -> bool {
+    let ext = clean.starts_with("//?/") || clean.starts_with("//./")
+    let s: view str = if ext { clean[4..clean.len()] } else { clean }
+    if s == "" || s == "/" || s == "//?" || s == "//." { return true }
+    if s.len() >= 2 && s.len() <= 3 && blood.drive_core.ascii_is_alpha(s.byte(0)) && s.byte(1) == ':' && (s.len() == 2 || s.byte(2) == '/') { return true }
+    if ext && std.text.lower(s).starts_with("unc/") {
+        let unc_tail: view str = s[4..s.len()]
+        return np_is_fs_root("//$unc_tail")
+    }
+    if !ext && clean.starts_with("//") {
+        let rest: view str = clean[2..clean.len()]
+        let end = rest.len()
+        while end > 0 && rest.byte(end - 1) == '/' { end -= 1 }
+        let slashes: u64 = 0
+        for i in 0..end { if rest.byte(i) == '/' { slashes += 1 } }
+        return slashes <= 1
+    }
+    false
+}
+
+priv fn np_cmp_key(clean: str) -> str {
+    if std.path.host_flavor() is .Windows { std.text.lower(clean) } else { clean.clone() }
+}
+
+/// Whether slash-normalized `path` equals `root` or sits below it on a `'/'` segment boundary.
+priv fn np_has_path_prefix(path: str, root: str) -> bool {
+    path == root || (path.len() > root.len() && path.starts_with(root) && (root.ends_with("/") || path.byte(root.len()) == '/'))
+}
+
+/// Whether canonical `path_key` equals or sits below canonical non-root `root_key` on a segment boundary.
+priv fn np_path_within(root_key: str, path_key: str) -> bool {
+    if root_key == "" || root_key == "/" { return false }
+    np_has_path_prefix(path_key, root_key)
+}
+
+priv fn np_push_sys_root(mut out: Vec<str>, mut memo: NativeProbeMemo, raw: str) needs { std.os.Libc } {
+    let trimmed = raw.trim()
+    if trimmed == "" { return }
+    let .Some(canon) = np_canon_path(mut memo, trimmed) else { return }
+    if np_is_fs_root(canon) { return }
+    let key = np_cmp_key(canon)
+    if !out.contains(key) { out.push(key) }
+}
+
+/// Register an already-canonicalized directory path verbatim (without `.trim()` or re-resolution)
+/// so trailing spaces in validated POSIX directory names (e.g. `safe `) cannot shift to a sibling.
+priv fn np_push_validated_sys_root(mut out: Vec<str>, canon_dir: str) {
+    if canon_dir == "" { return }
+    let clean = np_clean_resolved_path(canon_dir)
+    if np_is_fs_root(clean) { return }
+    let key = np_cmp_key(clean)
+    if !out.contains(key) { out.push(key) }
+}
+
+priv fn np_push_sysroot_headers(mut out: Vec<str>, mut memo: NativeProbeMemo, sr: str) needs { std.os.Libc } {
+    let c = np_clean_dir_slashes(sr.trim())
+    if c == "" { return }
+    let pfx: view str = if c == "/" { "" } else { c }
+    for sub in ["usr/include", "usr/local/include", "include", "System/Library/Frameworks", "System/Library/SubFrameworks", "Library/Frameworks"] {
+        np_push_sys_root(mut out, mut memo, "$pfx/$sub")
+    }
+}
+
+priv fn np_push_cc_prefix_headers(mut out: Vec<str>, mut memo: NativeProbeMemo, bin_dir: str) needs { std.os.Libc } {
+    let clean_bin = np_clean_dir_slashes(bin_dir)
+    if std.text.lower(np_last_seg(clean_bin)) != "bin" { return }
+    let prefix = blood.drive_core.path_parent_dir(clean_bin)
+    if np_is_fs_root(prefix) { return }
+    for sub in ["lib/clang", "lib64/clang", "include"] {
+        np_push_sys_root(mut out, mut memo, "$prefix/$sub")
+    }
+}
+
+priv fn np_push_apple_sdk_settings(mut files: Vec<str>, mut memo: NativeProbeMemo, sr: str) needs { std.os.Libc } {
+    let c = np_clean_dir_slashes(sr.trim())
+    if c == "" || np_is_fs_root(c) { return }
+    let .Some(canon_sr) = np_canon_path(mut memo, c) else { return }
+    if np_is_fs_root(canon_sr) { return }
+    let sr_key = np_cmp_key(canon_sr)
+    for name in ["SDKSettings.json", "SDKSettings.plist"] {
+        let .Some(canon) = np_canon_path(mut memo, "$canon_sr/$name") else { continue }
+        if np_is_fs_root(canon) { continue }
+        let key = np_cmp_key(canon)
+        if np_path_within(sr_key, key) && !files.contains(key) { files.push(key) }
+    }
+}
+
+priv fn np_push_apple_dev_headers(mut out: Vec<str>, mut files: Vec<str>, mut memo: NativeProbeMemo, dev: str) needs { std.os.Libc } {
+    let cd = np_clean_dir_slashes(dev.trim())
+    if cd == "" || np_is_fs_root(cd) { return }
+    for sub in [
+        "Toolchains/XcodeDefault.xctoolchain/usr/lib/clang",
+        "Toolchains/XcodeDefault.xctoolchain/usr/include",
+        "Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang",
+        "Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/include",
+        "usr/lib/clang",
+        "usr/include",
+    ] {
+        np_push_sys_root(mut out, mut memo, "$cd/$sub")
+    }
+    for sdk in ["$cd/$NP_XCODE_MACOS_SDKS_REL/MacOSX.sdk", "$cd/SDKs/MacOSX.sdk"] {
+        np_push_sysroot_headers(mut out, mut memo, sdk)
+        np_push_apple_sdk_settings(mut files, mut memo, sdk)
+    }
+}
+
+priv fn np_extract_target_flag(flag: str) -> Option<str> {
+    let raw = if flag.starts_with("--target=") {
+        flag[9..flag.len()].trim()
+    } else if flag.starts_with("-target=") {
+        flag[8..flag.len()].trim()
+    } else {
+        return .None
+    }
+    if raw == "" { .None } else { .Some(raw) }
+}
+
+/// Effective target triple for `plan`, honoring `plan.target_flag`, the last non-blank
+/// `--target`/`-target` option in `plan.cc.flags` (skipping operands of unrelated two-argument
+/// driver flags), and `plan.cc.target`.
+priv fn np_plan_target_triple(plan: NativePlan) -> str {
+    if np_extract_target_flag(plan.target_flag.trim()) is .Some(t) {
+        return t
+    }
+    let cc_flag_t = ""
+    let i: u64 = 0
+    while i < plan.cc.flags.len() {
+        let f = plan.cc.flags[i].trim()
+        if np_extract_target_flag(f) is .Some(t) {
+            cc_flag_t = t
+        } else if (f == "--target" || f == "-target") && i + 1 < plan.cc.flags.len() {
+            let v = plan.cc.flags[i + 1].trim()
+            if v != "" { cc_flag_t = v }
+            i += 2
+            continue
+        } else if np_flag_takes_next_arg(f) && i + 1 < plan.cc.flags.len() {
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if cc_flag_t != "" { return cc_flag_t }
+    plan.cc.target.trim()
+}
+
+/// Whether `triple` resolves to a supported Windows MSVC target (blank selects the host target;
+/// unrecognized and non-MSVC triples fail closed to `false`).
+priv fn np_is_windows_target_triple(triple: str) -> bool {
+    cc_target_resolved(triple.trim()) is .Some(t) && t.is_windows() && t.env() is .Msvc
+}
+
+/// Whether `plan` compiles for a Windows MSVC target (native or cross-compiled from Unix).
+priv fn np_is_windows_target(plan: NativePlan) -> bool {
+    np_is_windows_target_triple(np_plan_target_triple(plan))
+}
+
+/// Whether `path` is absolute under `flavor` (POSIX leading `/`; fully qualified on Windows:
+/// drive-rooted `C:\...`/`C:/...`, UNC `\\server\share...`, or verbatim `\\?\...`, rejecting
+/// drive-relative `\foo`, `/foo`, `C:foo`, and relative paths such as `..`).
+priv fn np_is_abs_sys_path_in(flavor: std.path.PathFlavor, path: str) -> bool {
+    match flavor {
+        .Posix => std.path.is_abs_in(.Posix, path)
+        .Windows => std.path.is_fully_qualified_win(path)
+    }
+}
+
+/// Whether canonical `child_key` sits strictly below canonical non-root `parent_key` on a
+/// segment boundary (never admitting `child_key == parent_key`).
+priv fn np_path_strictly_within(parent_key: str, child_key: str) -> bool {
+    child_key != parent_key && np_path_within(parent_key, child_key)
+}
+
+priv fn np_is_existing_dir(path: str) -> bool needs { std.os.Libc } {
+    np_stat_follow(path) is .Some(st) && st.kind is .Dir
+}
+
+/// Canonicalize `raw` when it is an absolute path under the host flavor resolving to an existing
+/// non-root directory (rejecting relative paths, drive-relative paths, regular files, and
+/// filesystem roots).
+priv fn np_canon_existing_abs_dir(mut memo: NativeProbeMemo, raw: str) -> Option<str> needs { std.os.Libc } {
+    let trimmed = raw.trim()
+    if trimmed == "" || !np_is_abs_sys_path_in(std.path.host_flavor(), trimmed) { return .None }
+    let .Some(canon) = np_canon_path(mut memo, trimmed) else { return .None }
+    if np_is_fs_root(canon) || !np_is_existing_dir(canon) { return .None }
+    .Some(canon)
+}
+
+/// Push `raw` when it resolves through [[np_canon_existing_abs_dir]].
+priv fn np_push_abs_sys_dir(mut out: Vec<str>, mut memo: NativeProbeMemo, raw: str) needs { std.os.Libc } {
+    let .Some(canon) = np_canon_existing_abs_dir(mut memo, raw) else { return }
+    let key = np_cmp_key(canon)
+    if !out.contains(key) { out.push(key) }
+}
+
+/// Push canonical existing `Include` / `include` subdirectories strictly contained beneath
+/// absolute non-root directory `raw_base` (blocking symlinks escaping `raw_base` or pointing
+/// back to `raw_base` itself).
+priv fn np_push_env_sdk_include_dirs(mut out: Vec<str>, mut memo: NativeProbeMemo, raw_base: str) needs { std.os.Libc } {
+    let .Some(canon_base) = np_canon_existing_abs_dir(mut memo, raw_base) else { return }
+    let base_key = np_cmp_key(canon_base)
+    for sub in ["Include", "include"] {
+        let .Some(canon) = np_canon_path(mut memo, "$canon_base/$sub") else { continue }
+        if !np_is_existing_dir(canon) { continue }
+        let key = np_cmp_key(canon)
+        if np_path_strictly_within(base_key, key) && !out.contains(key) { out.push(key) }
+    }
+}
+
+/// Windows MSVC SDK and CRT header roots admitted strictly when compiling for a Windows MSVC
+/// target (native Windows or Unix-to-Windows cross-compile): absolute existing directories from
+/// `;`-separated `INCLUDE` (matching Clang's `MSVCToolChain` on all hosts), strict `Include` /
+/// `include` child directories of `WindowsSdkDir` / `UniversalCRTSdkDir` / `VCToolsInstallDir`,
+/// and standard Windows Kits paths on Windows hosts.
+priv fn np_push_windows_target_headers(mut out: Vec<str>, mut memo: NativeProbeMemo) needs { std.os.Libc } {
+    for d in blood.drive_core.split_path_list(blood.drive_core.env_text("INCLUDE"), .Windows) {
+        np_push_abs_sys_dir(mut out, mut memo, d)
+    }
+    for name in ["WindowsSdkDir", "UniversalCRTSdkDir", "VCToolsInstallDir"] {
+        np_push_env_sdk_include_dirs(mut out, mut memo, blood.drive_core.env_text(name))
+    }
+    if std.os.windows() {
+        for d in [
+            "C:/Program Files (x86)/Windows Kits/10/Include",
+            "C:/Program Files/Windows Kits/10/Include",
+        ] {
+            np_push_abs_sys_dir(mut out, mut memo, d)
+        }
+    }
+}
+
+/// Canonical system header roots an external `allow_ffi` package may read from (computed once per
+/// `NativeProbeMemo`, zero `clang` spawns): host OS/toolchain include and framework trees, Clang's
+/// own resolved installation prefix (`<prefix>/lib/clang`, `<prefix>/include`), compiler-emitted
+/// `-isysroot`/`--sysroot` from `plan.cc.flags` on non-musl targets, macOS SDK env vars
+/// (`SDKROOT`/`DEVELOPER_DIR`), strictly when targeting Linux musl—validated musl confinement
+/// dirs from `musl_validate_sysroot_override` (reading effective `--sysroot` from `plan.c_flags`
+/// then `plan.cc.flags`) or `musl_resolve_layout` on all hosts (skipping generic sysroot header
+/// expansion), and strictly when targeting Windows MSVC—Windows SDK/CRT roots (`INCLUDE` and
+/// VS/SDK env vars).
+/// Optional OS-level compile-time sandboxing (`sandbox-exec`, Landlock, `bwrap`) is left as a
+/// future defense-in-depth layer outside this portable post-check.
+priv fn np_system_header_roots(plan: NativePlan, mut memo: NativeProbeMemo) -> (Vec<str>, Vec<str>) needs { std.os.Libc } {
+    if memo.sys_roots is .Some(cached) { return (cached.clone(), memo.sys_files.clone()) }
+    let out: Vec<str> = []
+    let files: Vec<str> = []
+    if std.os.windows() {
+        for d in [
+            "C:/Program Files/LLVM/lib/clang",
+            "C:/Program Files (x86)/LLVM/lib/clang",
+        ] {
+            np_push_sys_root(mut out, mut memo, d)
+        }
+        for d in blood.drive_core.windows_llvm_dirs() {
+            np_push_cc_prefix_headers(mut out, mut memo, d)
+        }
+    } else {
+        for d in [
+            "/usr/include",
+            "/usr/local/include",
+            // Debian 13 links multiarch asm headers into this linux-libc-dev tree.
+            "/usr/lib/linux/uapi",
+            "/usr/lib/clang",
+            "/usr/lib64/clang",
+            "/usr/lib/gcc",
+            "/usr/lib64/gcc",
+            "/opt/homebrew/include",
+        ] {
+            np_push_sys_root(mut out, mut memo, d)
+        }
+        if std.os.macos() {
+            let sdk = blood.drive_core.env_text("SDKROOT").trim()
+            if sdk != "" {
+                np_push_sysroot_headers(mut out, mut memo, sdk)
+                np_push_apple_sdk_settings(mut files, mut memo, sdk)
+            }
+            if np_default_macos_sdk_dir() is .Some(def_sdk) {
+                np_push_sysroot_headers(mut out, mut memo, def_sdk)
+                np_push_apple_sdk_settings(mut files, mut memo, def_sdk)
+            }
+            np_push_apple_dev_headers(mut out, mut files, mut memo, blood.drive_core.env_text("DEVELOPER_DIR"))
+            if np_canon_path(mut memo, "/var/db/xcode_select_link") is .Some(xdev) {
+                np_push_apple_dev_headers(mut out, mut files, mut memo, xdev)
+            }
+            np_push_apple_dev_headers(mut out, mut files, mut memo, NP_XCODE_DEV_DIR)
+            np_push_apple_dev_headers(mut out, mut files, mut memo, NP_CLT_DEV_DIR)
+            for fw in ["/Library/Frameworks", "/System/Library/Frameworks", "/System/Library/SubFrameworks"] {
+                np_push_sys_root(mut out, mut memo, fw)
+            }
+        }
+    }
+    let is_musl_target = false
+    if cc_target_resolved(np_plan_target_triple(plan)) is .Some(pt) && pt.is_musl() {
+        is_musl_target = true
+        // Use the effective validated `--sysroot` override when present (untrimmed, never falling
+        // through to generic `np_push_sysroot_headers`), otherwise the `BLOOD_MUSL_SYSROOT` / host layout.
+        let eff_sr_opt: Option<str> = match native_last_sysroot_value(plan.c_flags) {
+            .Some(sr) => .Some(sr)
+            .None => native_last_sysroot_value(plan.cc.flags)
+        }
+        let layout_opt = match eff_sr_opt {
+            .Some(sr) => blood.drive_core.musl_validate_sysroot_override(pt, sr)
+            .None => blood.drive_core.musl_resolve_layout(pt)
+        }
+        if layout_opt is .Some(layout) {
+            for d in layout.trusted_confinement_dirs() {
+                np_push_validated_sys_root(mut out, d)
+            }
+            if layout.uapi_include_dir() is .Some(uapi) {
+                if np_canon_path(mut memo, uapi) is .Some(cu) {
+                    memo.musl_uapi_key = .Some(np_cmp_key(cu))
+                }
+            }
+        }
+    }
+    if np_is_windows_target(plan) {
+        np_push_windows_target_headers(mut out, mut memo)
+    }
+    if np_resolve_cc_no_xcrun(plan.cc_path) is .Some(cc_bin) {
+        let cc_dir = blood.drive_core.path_parent_dir(np_clean_dir_slashes(cc_bin))
+        np_push_cc_prefix_headers(mut out, mut memo, cc_dir)
+    }
+    if !is_musl_target && np_last_link_sysroot_in(plan.cc.flags) is .Some(sr) {
+        np_push_sysroot_headers(mut out, mut memo, sr)
+        if std.os.macos() || np_clean_dir_slashes(sr.trim()).ends_with(".sdk") {
+            np_push_apple_sdk_settings(mut files, mut memo, sr)
+        }
+    }
+    memo.sys_roots = .Some(out.clone())
+    memo.sys_files = files.clone()
+    (out, files)
+}
+
+priv fn np_has_include_under(canon_key: str, base: str, allow_framework: bool) -> bool {
+    if !canon_key.starts_with("$base/") { return false }
+    let rest: view str = canon_key[(base.len() + 1)..canon_key.len()]
+    rest == "include" || rest == "include-fixed"
+        || rest.starts_with("include/") || rest.starts_with("include-fixed/")
+        || rest.contains("/include/") || rest.contains("/include-fixed/")
+        || rest.ends_with("/include") || rest.ends_with("/include-fixed")
+        || (allow_framework && rest.contains(".framework/"))
+}
+
+/// Whether a canonical, comparison-keyed path `canon_key` lies in an allowed system header tree.
+/// Covers versioned compiler/multiarch header layouts (e.g. `/usr/lib/llvm-*/lib/clang/*/include`,
+/// `/usr/lib/<multiarch>/<pkg>/include`, Homebrew Cellar `include`/frameworks, and auto-detected
+/// Visual Studio MSVC `include` directories) even when `cc_path` is a wrapper script or omitted on
+/// a warm cache hit, while excluding `/etc`, `$HOME`, `/tmp`, `/usr/lib/os-release`, and Homebrew `etc`.
+priv fn np_is_system_header_path_for(sys_roots: Vec<str>, canon_key: str, is_windows: bool) -> bool {
+    for r in sys_roots {
+        if np_path_within(r, canon_key) { return true }
+    }
+    if is_windows {
+        for base in ["c:/program files/microsoft visual studio", "c:/program files (x86)/microsoft visual studio"] {
+            if canon_key.starts_with("$base/") && canon_key.contains("/vc/tools/msvc/")
+                && (canon_key.contains("/include/") || canon_key.ends_with("/include")) {
+                return true
+            }
+        }
+        return false
+    }
+    for base in ["/usr/lib", "/usr/lib64", "/usr/local/lib"] {
+        if np_has_include_under(canon_key, base, false) { return true }
+    }
+    for base in ["/opt/homebrew/Cellar", "/usr/local/Cellar"] {
+        if np_has_include_under(canon_key, base, true) { return true }
+    }
+    false
+}
+
+priv fn np_is_apple_sdk_settings_under(canon_key: str, sdks_dir: str) -> bool {
+    if !canon_key.starts_with("$sdks_dir/") { return false }
+    let rest: view str = canon_key[(sdks_dir.len() + 1)..canon_key.len()]
+    let .Some(slash) = (try rest.find("/")).ok() else { return false }
+    let sdk_name: view str = rest[0..slash]
+    let file: view str = rest[(slash + 1)..rest.len()]
+    sdk_name.starts_with("MacOSX") && sdk_name.ends_with(".sdk")
+        && (file == "SDKSettings.json" || file == "SDKSettings.plist")
+}
+
+/// Whether a canonical, comparison-keyed depfile entry lies in an allowed system header tree or is
+/// an exact Apple SDK metadata file (`SDKSettings.json` / `SDKSettings.plist`, never accepted as a
+/// `-I` search directory or as the whole `.sdk` root).
+priv fn np_is_system_dep_path_for(sys_roots: Vec<str>, sys_files: Vec<str>, canon_key: str, is_windows: bool, is_macos: bool) -> bool {
+    if np_is_system_header_path_for(sys_roots, canon_key, is_windows) { return true }
+    if sys_files.contains(canon_key) { return true }
+    if is_macos {
+        for base in [
+            "$NP_XCODE_DEV_DIR/$NP_XCODE_MACOS_SDKS_REL",
+            "$NP_CLT_DEV_DIR/SDKs",
+        ] {
+            if np_is_apple_sdk_settings_under(canon_key, base) { return true }
+        }
+    }
+    false
+}

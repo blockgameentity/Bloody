@@ -1,0 +1,150 @@
+namespace bsqlite
+
+test "INSTEAD OF freezes old rows once and gives INSERT and UPDATE distinct affinity" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(i INTEGER PRIMARY KEY,v TEXT COLLATE NOCASE,n NUMERIC,r REAL);
+            CREATE TABLE log(i,v,n,r);
+            CREATE VIEW a(k,c,q,f) AS SELECT i,v,n,r FROM t;
+            CREATE TRIGGER vi INSTEAD OF INSERT ON a BEGIN
+                INSERT INTO log VALUES(NEW.k,NEW.c,NEW.q,NEW.f);
+                INSERT INTO t VALUES(NEW.k,NEW.c,NEW.q,NEW.f);
+            END;
+            CREATE TRIGGER vu INSTEAD OF UPDATE OF c ON a BEGIN
+                INSERT INTO log VALUES(OLD.k,NEW.c,NEW.q,NEW.f);
+                DELETE FROM t;
+            END")?
+        assert write_test_script("INSERT INTO a VALUES('1',2,'3',4), (2,'b',5,6)
+            RETURNING typeof(k),typeof(c),typeof(q),typeof(f)")? == "text\tinteger\ttext\treal\ninteger\ttext\tinteger\treal\n"
+        assert write_test_script("UPDATE a SET c=7,q='8',f=-1 WHERE k='1' OR c='B'
+            RETURNING k,typeof(c),typeof(q),typeof(f); SELECT count(*) FROM t")? ==
+            "1\ttext\tinteger\treal\n2\ttext\tinteger\treal\n0\n"
+        assert write_test_script("SELECT i,typeof(v),typeof(n),typeof(r) FROM log ORDER BY rowid")? ==
+            "1\tinteger\ttext\treal\n2\ttext\tinteger\treal\n1\ttext\tinteger\treal\n2\ttext\tinteger\treal\n"
+        assert (try write_test_script("UPDATE a SET k=1")) is .Err
+        assert (try write_test_script("DELETE FROM a")) is .Err
+    }
+}
+
+test "INSTEAD OF reuse: bound values, early reset, schema replacement, rollback and ignore" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(i INTEGER PRIMARY KEY,v BLOB); CREATE VIEW a AS SELECT i,v FROM t;
+            CREATE TRIGGER vi INSTEAD OF INSERT ON a BEGIN
+                SELECT RAISE(IGNORE) WHERE NEW.i=2;
+                INSERT INTO t VALUES(NEW.i,NEW.v);
+            END")?
+        let st = db.prepare("INSERT INTO a VALUES(?1,?2),(?1+1,?2),(?1+2,?2) RETURNING i,length(v)")?
+        let run = try {
+            st.bind(1, .Int(1))?
+            st.bind(2, .Blob([0, 255, 10]))?
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 1 && test_integer(st, 1)? == 3
+            st.reset(mut db)?
+            assert connection_int(mut db, "SELECT sum(i) FROM t")? == 4
+            let _ = db.exec("BEGIN; DROP TRIGGER vi")?
+            assert (try st.step(mut db)) is .Err
+            assert (try st.reset(mut db)) is .Err
+            let _ = db.exec("ROLLBACK; SAVEPOINT a")?
+            st.bind(1, .Int(7))?
+            for i in 7..10 {
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == i.to_i64()
+            }
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+            assert connection_int(mut db, "SELECT sum(i) FROM t")? == 28
+            let _ = db.exec("ROLLBACK TO a; RELEASE a; DROP VIEW a")?
+            assert connection_int(mut db, "SELECT sum(i) FROM t")? == 4
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_schema WHERE type='trigger'")? == 0
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "view changes can nest through both trigger kinds with a single foreign key boundary" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;
+            CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(p INT REFERENCES p ON DELETE CASCADE);
+            CREATE TABLE a(id INT); CREATE VIEW v AS SELECT p FROM c; CREATE VIEW w(j) AS SELECT p FROM v;
+            CREATE TRIGGER cv INSTEAD OF INSERT ON v BEGIN INSERT INTO c VALUES(new.p); END;
+            CREATE TRIGGER cw INSTEAD OF INSERT ON w BEGIN INSERT INTO v VALUES(new.j); END;
+            CREATE TRIGGER ad AFTER INSERT ON a BEGIN INSERT INTO w VALUES(new.id); INSERT INTO p VALUES(new.id); END;
+            CREATE TRIGGER dw INSTEAD OF DELETE ON w BEGIN DELETE FROM p WHERE id=old.j; END;
+            BEGIN; INSERT INTO a VALUES(1),(2)")?
+        assert (try statement_run(mut db, "INSERT INTO w VALUES(1),(3) RETURNING *")) is .Err(.Constraint)
+        assert connection_int(mut db, "SELECT count(*) FROM c")? == 2
+        assert db.exec("DELETE FROM w WHERE j=1 RETURNING j")?.rows == 1
+        assert connection_int(mut db, "SELECT sum(id) FROM p")? == 2
+        let _ = db.exec("COMMIT; VACUUM main")?
+        assert connection_int(mut db, "SELECT sum(j) FROM w")? == 2
+        assert db.exec("DELETE FROM w")?.rows == 0
+        assert connection_int(mut db, "SELECT count(*) FROM c")? == 0
+    }
+}
+
+test "a view has no implicit rowid, table triggers, upsert target or write without an event" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(i INTEGER PRIMARY KEY); CREATE VIEW v AS SELECT i FROM t")?
+        for sql in ["CREATE TRIGGER b BEFORE DELETE ON v BEGIN SELECT 1; END",
+                    "CREATE TRIGGER a AFTER INSERT ON v BEGIN SELECT 1; END",
+                    "INSERT INTO v VALUES(1)", "UPDATE v SET i=2 WHERE 0", "DELETE FROM v RETURNING *"] {
+            assert prepare_error(mut db, sql) is .Some
+        }
+        let _ = db.exec("CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES(new.i); END")?
+        assert prepare_error(mut db, "INSERT INTO v VALUES(1) ON CONFLICT DO NOTHING") is .Some
+        assert prepare_error(mut db, "INSERT INTO v VALUES(1) RETURNING rowid") is .Some
+        let _ = db.exec("INSERT INTO v DEFAULT VALUES; CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN SELECT old.rowid; END")?
+        assert prepare_error(mut db, "DELETE FROM v") is .Some
+        assert connection_int(mut db, "SELECT sum(i) FROM t")? == 1
+    }
+}
+
+test "fts5 sync triggers succeed under outer INSERT OR IGNORE and OR REPLACE while rejecting explicit trigger policies" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/fts_outer_policy.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT);
+            CREATE VIRTUAL TABLE ft USING fts5(body, content='t', content_rowid='id');
+            CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN
+                INSERT INTO ft(rowid, body) VALUES(new.id, new.body);
+            END;
+            CREATE TRIGGER t_ad AFTER DELETE ON t BEGIN
+                INSERT INTO ft(ft, rowid, body) VALUES('delete', old.id, old.body);
+            END;")?
+
+        // 1. Outer INSERT OR IGNORE succeeds on new row and ignores duplicate on t.
+        let _ = db.exec("INSERT OR IGNORE INTO t VALUES(1, 'alpha')")?
+        let _ = db.exec("INSERT OR IGNORE INTO t VALUES(1, 'beta')")?
+        assert connection_int(mut db, "SELECT count(*) FROM ft_docsize")? == 1
+        assert connection_int(mut db, "SELECT count(*) FROM ft WHERE ft MATCH 'alpha'")? == 1
+        assert connection_int(mut db, "SELECT count(*) FROM ft WHERE ft MATCH 'beta'")? == 0
+
+        // 2. Outer INSERT OR REPLACE succeeds on new row, and on existing row with recursive_triggers=ON.
+        let _ = db.exec("INSERT OR REPLACE INTO t VALUES(2, 'gamma')")?
+        assert connection_int(mut db, "SELECT count(*) FROM ft WHERE ft MATCH 'gamma'")? == 1
+        let _ = db.exec("PRAGMA recursive_triggers = ON")?
+        let _ = db.exec("INSERT OR REPLACE INTO t VALUES(1, 'delta')")?
+        assert connection_int(mut db, "SELECT count(*) FROM ft_docsize")? == 2
+        assert connection_int(mut db, "SELECT count(*) FROM ft WHERE ft MATCH 'alpha'")? == 0
+        assert connection_int(mut db, "SELECT count(*) FROM ft WHERE ft MATCH 'delta'")? == 1
+
+        // 3. With recursive_triggers=OFF (AFTER DELETE skipped), duplicate rowid in ft fails Constraint cleanly.
+        let _ = db.exec("PRAGMA recursive_triggers = OFF")?
+        assert (try db.exec("INSERT OR REPLACE INTO t VALUES(1, 'epsilon')")) is .Err(.Constraint)
+        assert connection_int(mut db, "SELECT count(*) FROM ft_docsize")? == 2
+        assert connection_int(mut db, "SELECT count(*) FROM ft WHERE ft MATCH 'delta'")? == 1
+        assert connection_int(mut db, "SELECT count(*) FROM ft WHERE ft MATCH 'epsilon'")? == 0
+
+        // 4. An explicit OR REPLACE/OR IGNORE written on the trigger step itself still fails Unsupported.
+        let _ = db.exec("CREATE TABLE bad_src(id INTEGER PRIMARY KEY, body TEXT);
+            CREATE TRIGGER bs_ai AFTER INSERT ON bad_src BEGIN
+                INSERT OR REPLACE INTO ft(rowid, body) VALUES(new.id, new.body);
+            END;")?
+        assert (try db.exec("INSERT INTO bad_src VALUES(3, 'zeta')")) is .Err(.Unsupported)
+        assert connection_int(mut db, "SELECT count(*) FROM ft_docsize")? == 2
+    }
+}

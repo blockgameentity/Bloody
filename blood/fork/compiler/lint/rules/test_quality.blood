@@ -1,0 +1,2171 @@
+/// Tests that cannot fail, or pass by luck: `AssertlessTest` (no check at all),
+/// `ConditionalAssert` (some run of the test performs no check) and `SleepInTest` (a real
+/// sleep, which makes a test slow and its timing flaky). Only `test` definitions are read.
+namespace blood.lint;
+
+priv fn ft_check_callee_index(subject: LintSubject) -> CalleeSlotIndex {
+    let check_slots = Set.new<u16>()
+    for summary in subject.callees {
+        if summary.checks && summary.path == subject.path { let _ = check_slots.insert(summary.slot) }
+    }
+    if subject.checked is .Some && subject.env.names.len() > 0 {
+        for slot_index in 0..subject.env.slot.len() {
+            if slot_index > std.u16.MAX.to_u64() { break }
+            let row = subject.env.slot[slot_index].to_u64()
+            if row < subject.env.names.len() && name_checks_or_skips(subject.env.names[row]) {
+                let _ = check_slots.insert(slot_index.to_u16())
+            }
+        }
+    }
+    callee_slot_index_from_slots(subject, move check_slots)
+}
+
+/// Whether `Call(callee, has_member, member)` at `expr_id` is a named check or `std.test.skip`
+/// call, or resolves to a same-file helper proved to assert/check or unconditionally skip. Direct
+/// calls resolve through `ft_locate_slot_name` so checked subjects match `env.names` by target
+/// identity rather than draft `presentation.slots` order (which sealing can shift when inserting
+/// earlier type slots).
+priv fn ft_call_is_check(
+    subject: LintSubject,
+    idx: CalleeSlotIndex,
+    expr_id: u32,
+    callee: std.meta.Def,
+    has_member: bool,
+    member: str,
+) -> bool {
+    let named = if has_member {
+        name_checks(member)
+    } else {
+        match ft_locate_slot_name(subject, callee) {
+            .Env { row } => name_checks_or_skips(subject.env.names[row])
+            .Pres { idx: at } => match subject.presentation {
+                .Some(pres) => name_checks_or_skips(pres.slots[at])
+                .None => false
+            }
+            .None => false
+        }
+    }
+    named || callee_slot_index_matches(idx, subject, expr_id)
+}
+
+/// Build a callee summary marking a same-file helper as directly or transitively checking, or
+/// directly and unconditionally skipping.
+pub fn def_check_callee_summary(slot: u16, name: str, path: str) -> LintCalleeSummary {
+    LintCalleeSummary {
+        slot,
+        name: name.clone(),
+        path: path.clone(),
+        overflow_wrap: false,
+        inline_marked: false,
+        checked_arith: false,
+        checks: true,
+    }
+}
+
+/// Whether `subject` (a `DefKind.Test` body) could have its `AssertlessTest` or
+/// `ConditionalAssert` verdict changed by attaching same-file asserting-helper summaries.
+/// Both rules are monotone in the set of check calls, so tests that already check unconditionally
+/// skip callee inspection completely.
+pub fn test_needs_callee_checks(subject: LintSubject, body: std.meta.Expr, cfg: LintConfig) -> bool {
+    let allowed_mask = cfg_allowed_mask(cfg)
+    let check_assertless = rule_on(allowed_mask, RuleId.AssertlessTest)
+    let check_conditional = rule_on(allowed_mask, RuleId.ConditionalAssert)
+    if !check_assertless && !check_conditional { return false }
+    let scratch: Vec<u32> = []
+    let empty = callee_slot_index_empty()
+    if !ft_has_any_check(subject, body, empty, mut scratch) { return true }
+    let loop_entries: Option<Map<u32, FtBranch>> = Option.None
+    check_conditional && !ft_must_check(subject, body, empty, mut loop_entries, mut scratch)
+}
+
+/// Reverse-BFS reachability over a closed uncached subgraph `0..n` of same-file helpers.
+/// `initial[i]` is true when node `i` directly checks or has an edge to a cached `true` helper;
+/// `edges[i]` holds its outgoing edges inside `0..n`. Returns the exact least fixpoint so cycles
+/// without a witness stay `false` and every node in an SCC sharing a witness becomes `true`.
+pub fn ft_propagate_helper_checks(initial: Vec<bool>, edges: Vec<Vec<u64>>) -> Vec<bool> {
+    let n = initial.len()
+    let good = Vec.filled<bool>(n, false)
+    let queue: Vec<u64> = []
+    for i in 0..n {
+        if initial[i] {
+            good[i] = true
+            queue.push(i)
+        }
+    }
+    if queue.len() == 0u64 { return good }
+    let rev: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    for _i in 0..n { rev.push([]) }
+    let en = if edges.len() < n { edges.len() } else { n }
+    for u in 0..en {
+        for v in edges[u] {
+            if v < n { rev[v].push(u) }
+        }
+    }
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur = queue[head]
+        head = head + 1u64
+        for prev in rev[cur] {
+            if !good[prev] {
+                good[prev] = true
+                queue.push(prev)
+            }
+        }
+    }
+    good
+}
+
+/// Whether at least one check sits under `e`, `e` included (closure bodies included).
+/// Iterative and O(body size) on DAGs/cycles, reusing `scratch`.
+priv fn ft_has_any_check(subject: LintSubject, e: std.meta.Expr, idx: CalleeSlotIndex, mut scratch: Vec<u32>) -> bool {
+    let en = subject.def.exprs.len()
+    if e.id >= en || e.id > std.u32.MAX.to_u64() { return false }
+    let base = scratch.len()
+    let seen = Vec.filled<bool>(en, false)
+    scratch.push(e.id.to_u32())
+    let hit = loop {
+        if scratch.len() <= base { break false }
+        let cur_u = scratch.pop() ?? break false
+        let cur = cur_u.to_u64()
+        if cur >= en || seen[cur] { continue }
+        seen[cur] = true
+        match subject.def.exprs[cur] {
+            std.meta.ExprNode.Assert { .. }
+            | std.meta.ExprNode.Fail { .. }
+            | std.meta.ExprNode.Propagate { .. } => break true
+            std.meta.ExprNode.Call { callee, has_member, member, .. } if ft_call_is_check(subject, idx, cur_u, callee, has_member, member) => break true
+            node => blood.push_expr_children(mut scratch, node)
+        }
+    }
+    scratch.truncate(base)
+    hit
+}
+
+@inline
+priv fn ft_val(state: Vec<u8>, e: std.meta.Expr) -> bool {
+    e.id < state.len() && state[e.id] == 3u8
+}
+
+priv fn ft_push_if_unseen(state: Vec<u8>, en: u64, e: std.meta.Expr, mut stack: Vec<(u32, bool)>) {
+    if e.id < en && e.id <= std.u32.MAX.to_u64() && state[e.id] == 0u8 {
+        stack.push((e.id.to_u32(), false))
+    }
+}
+
+/// Direct child expressions of a `ForSource`, in evaluation order (`Range`: start then end;
+/// `Seq`: seq then none), shared by the must-check and flow walkers.
+@inline
+priv fn ft_for_source_pair(src: std.meta.ForSource) -> (std.meta.Expr, Option<std.meta.Expr>) {
+    match src {
+        std.meta.ForSource.Range { start, end } => (start, Option.Some(end)),
+        std.meta.ForSource.Seq { seq, .. } => (seq, Option.None),
+    }
+}
+
+/// Direct child expressions of a `ListItem`, in evaluation order (`Keyed`: key then value), shared
+/// by the must-check and flow walkers.
+@inline
+priv fn ft_list_item_pair(item: std.meta.ListItem) -> (std.meta.Expr, Option<std.meta.Expr>) {
+    match item {
+        std.meta.ListItem.Value { expr } => (expr, Option.None),
+        std.meta.ListItem.Keyed { key, value } => (key, Option.Some(value)),
+    }
+}
+
+priv fn ft_push_for_source(state: Vec<u8>, en: u64, src: std.meta.ForSource, mut stack: Vec<(u32, bool)>) {
+    let (first, second) = ft_for_source_pair(src)
+    if second is Option.Some { value: b } { ft_push_if_unseen(state, en, b, mut stack) }
+    ft_push_if_unseen(state, en, first, mut stack)
+}
+
+priv fn ft_for_source_val(state: Vec<u8>, src: std.meta.ForSource) -> bool {
+    let (first, second) = ft_for_source_pair(src)
+    if ft_val(state, first) { return true }
+    match second {
+        Option.Some(e) => ft_val(state, e),
+        Option.None => false,
+    }
+}
+
+priv fn ft_push_list_item(state: Vec<u8>, en: u64, item: std.meta.ListItem, mut stack: Vec<(u32, bool)>) {
+    let (first, second) = ft_list_item_pair(item)
+    if second is Option.Some { value: b } { ft_push_if_unseen(state, en, b, mut stack) }
+    ft_push_if_unseen(state, en, first, mut stack)
+}
+
+priv fn ft_list_item_val(state: Vec<u8>, item: std.meta.ListItem) -> bool {
+    let (first, second) = ft_list_item_pair(item)
+    if ft_val(state, first) { return true }
+    match second {
+        Option.Some(e) => ft_val(state, e),
+        Option.None => false,
+    }
+}
+
+/// Unwrap the synthetic `std.iter.inclusive_bound(b)` marker the parser emits for `a..=b`,
+/// matching `compiler/check/expr/for.blood:for_inclusive_bound`.
+priv fn ft_unwrap_inclusive(subject: LintSubject, bound: std.meta.Expr) -> (std.meta.Expr, bool) {
+    if bound.id >= subject.def.exprs.len() { return (bound, false) }
+    match subject.def.exprs[bound.id] {
+        std.meta.ExprNode.Call { callee, args, type_args, has_member, .. } => {
+            if !has_member && args.len() == 1 && type_args.len() == 0 {
+                let .Some(at) = slot_name_idx(subject, callee) else { return (bound, false) }
+                let .Some(pres) = subject.presentation else { return (bound, false) }
+                if pres.slots[at] == "std.iter.inclusive_bound" { return (args[0].value, true) }
+            }
+            (bound, false)
+        }
+        _ => (bound, false)
+    }
+}
+
+/// Syntactic length class of a `ForSource`: provably empty (zero iterations), provably non-empty
+/// (at least one iteration), or unknown/dynamic.
+@derive(Copy)
+priv enum FtForLen {
+    Empty,
+    NonEmpty,
+    Unknown,
+}
+
+/// Classify `src` by literal syntax alone. Empty: an empty list literal `[]`, a zero-length repeat
+/// `[v; 0]`, or a literal non-negative range with `start >= end` (`start > end` for
+/// `start..=end`). NonEmpty: a literal non-negative range with `start < end` (`start <= end` for
+/// `start..=end`), a non-empty list literal `[..]` with no `for` clause, or a positive-length
+/// repeat `[v; n]`. Unknown/dynamic sources stay `Unknown` so existing table-driven tests remain
+/// accepted while `ConditionalAssert` is a warning.
+priv fn ft_for_source_len(subject: LintSubject, src: std.meta.ForSource) -> FtForLen {
+    match src {
+        std.meta.ForSource.Range { start, end } => {
+            let (limit, inclusive) = ft_unwrap_inclusive(subject, end)
+            let .Some(lo) = perf_const_uint(subject, start, 0u64) else { return FtForLen.Unknown }
+            let .Some(hi) = perf_const_uint(subject, limit, 0u64) else { return FtForLen.Unknown }
+            if inclusive {
+                if lo > hi { FtForLen.Empty } else { FtForLen.NonEmpty }
+            } else if lo >= hi {
+                FtForLen.Empty
+            } else {
+                FtForLen.NonEmpty
+            }
+        }
+        std.meta.ForSource.Seq { seq, .. } => {
+            if seq.id >= subject.def.exprs.len() { return FtForLen.Unknown }
+            match subject.def.exprs[seq.id] {
+                std.meta.ExprNode.List { items, clause } => {
+                    if clause is .None {
+                        if items.len() == 0u64 { FtForLen.Empty } else { FtForLen.NonEmpty }
+                    } else {
+                        FtForLen.Unknown
+                    }
+                }
+                std.meta.ExprNode.ArrayRepeat { len, .. } => {
+                    if len == 0u32 { FtForLen.Empty } else { FtForLen.NonEmpty }
+                }
+                _ => FtForLen.Unknown,
+            }
+        }
+    }
+}
+
+/// Constant value a lint proof can evaluate without running code: a `bool` or an exact signed
+/// integer kept as sign + magnitude (zero is always `neg: false, mag: 0`).
+@derive(Copy)
+priv enum FtVal {
+    Bool { value: bool },
+    Int { neg: bool, mag: u64 },
+}
+
+/// Which branch a constant-bound `while` / `TailLoop` takes on its first iteration. `Unknown`
+/// keeps the loop's original conditional behavior.
+@derive(Copy)
+priv enum FtBranch {
+    Unknown,
+    Then,
+    Else,
+}
+
+priv enum FtPlaceRoot {
+    Local { name: str },
+    Param,
+    Unknown,
+}
+
+priv enum FtFrame {
+    Eval { id: u32 },
+    Clobber { id: u32 },
+    Restore { name: str, prev: Option<FtVal> },
+    BindUnknown { name: str, body: u32 },
+    UnbindPat { pat: std.meta.Pat },
+}
+
+/// Reusable scratch for `ft_clobber_expr`: one `seen` vector allocated lazily and generation-
+/// stamped across calls so clobbering never allocates `O(en)` per call, plus bounded stack/kids.
+priv struct FtClobberState {
+    seen: Vec<u32> = []
+    gen: u32 = 0u32
+    stack: Vec<u32> = []
+    kids: Vec<u32> = []
+    open_dots: Option<Set<u32>> = Option.None
+}
+
+priv const FT_I64_MIN_MAG: u64 = 9223372036854775808u64
+
+priv fn ft_val_from_int_parts(high: i64, low: u64) -> Option<FtVal> {
+    if high == 0i64 {
+        Option<FtVal>.Some { value: FtVal.Int { neg: false, mag: low } }
+    } else if high == -1i64 && low >= FT_I64_MIN_MAG {
+        Option<FtVal>.Some { value: FtVal.Int { neg: true, mag: std.u64.wrapping_sub(0u64, low) } }
+    } else {
+        Option<FtVal>.None
+    }
+}
+
+/// Negates an exact signed integer; `DefKind.Test` rejects `@overflow(wrap)` (`item_test_attrs`), so runtime negation of narrow signed `MIN` traps via checked negation; preserve integer width if ever reused on `Fn` bodies.
+priv fn ft_neg_int(neg: bool, mag: u64) -> Option<FtVal> {
+    if mag == 0u64 {
+        return Option<FtVal>.Some { value: FtVal.Int { neg: false, mag: 0u64 } }
+    }
+    if !neg {
+        if mag > FT_I64_MIN_MAG { return Option<FtVal>.None }
+        Option<FtVal>.Some { value: FtVal.Int { neg: true, mag } }
+    } else {
+        if mag >= FT_I64_MIN_MAG { return Option<FtVal>.None }
+        Option<FtVal>.Some { value: FtVal.Int { neg: false, mag } }
+    }
+}
+
+priv fn ft_int_cmp(an: bool, am: u64, bn: bool, bm: u64) -> i8 {
+    if an && !bn { return -1i8 }
+    if !an && bn { return 1i8 }
+    if an && bn {
+        if am > bm { -1i8 } else if am < bm { 1i8 } else { 0i8 }
+    } else if am < bm {
+        -1i8
+    } else if am > bm {
+        1i8
+    } else {
+        0i8
+    }
+}
+
+/// Fold a strictly pure expression over the known constant locals: `Local`, `bool` and integer
+/// literals, `!` / unary `-`, integer comparisons and boolean `==`/`!=`/`&&`/`||`. Calls,
+/// blocks, assignments, closures and any other node return `.None` so no side effect is skipped.
+priv fn ft_eval_const(subject: LintSubject, consts: Map<str, FtVal>, e: std.meta.Expr, depth: u64, mut budget: u64) -> Option<FtVal> {
+    if depth >= MAX_LINT_DEPTH || e.id >= subject.def.exprs.len() || budget == 0u64 { return Option<FtVal>.None }
+    budget = budget - 1u64
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Local { name } => consts.get_cloned_str(name),
+        std.meta.ExprNode.Bool { value } => Option<FtVal>.Some { value: FtVal.Bool { value } },
+        std.meta.ExprNode.Lit { lit } => match lit {
+            std.meta.Literal.Bool { value } => Option<FtVal>.Some { value: FtVal.Bool { value } },
+            _ => match id_expr_int(subject.def.exprs[e.id]) {
+                Option.Some((high, low)) => ft_val_from_int_parts(high, low),
+                Option.None => Option<FtVal>.None,
+            },
+        },
+        std.meta.ExprNode.Int { .. }
+        | std.meta.ExprNode.LitI64 { .. }
+        | std.meta.ExprNode.Uint { .. }
+        | std.meta.ExprNode.LitU64 { .. } => match id_expr_int(subject.def.exprs[e.id]) {
+            Option.Some((high, low)) => ft_val_from_int_parts(high, low),
+            Option.None => Option<FtVal>.None,
+        },
+        std.meta.ExprNode.Unary { op, operand } => match op {
+            std.meta.UnOp.Neg => match ft_eval_const(subject, consts, operand, depth + 1u64, mut budget) {
+                Option.Some(FtVal.Int { neg, mag }) => ft_neg_int(neg, mag),
+                _ => Option<FtVal>.None,
+            }
+            std.meta.UnOp.Not => match ft_eval_const(subject, consts, operand, depth + 1u64, mut budget) {
+                Option.Some(FtVal.Bool { value }) => Option<FtVal>.Some { value: FtVal.Bool { value: !value } },
+                _ => Option<FtVal>.None,
+            }
+            _ => Option<FtVal>.None,
+        }
+        std.meta.ExprNode.Binary { op, lhs, rhs } => {
+            let va = match ft_eval_const(subject, consts, lhs, depth + 1u64, mut budget) {
+                Option.Some(v) => v
+                Option.None => return Option<FtVal>.None
+            }
+            let vb = match ft_eval_const(subject, consts, rhs, depth + 1u64, mut budget) {
+                Option.Some(v) => v
+                Option.None => return Option<FtVal>.None
+            }
+            match (va, vb) {
+                (FtVal.Int { neg: an, mag: am }, FtVal.Int { neg: bn, mag: bm }) => {
+                    match op {
+                        std.meta.BinOp.Eq | std.meta.BinOp.Ne | std.meta.BinOp.Lt
+                        | std.meta.BinOp.Le | std.meta.BinOp.Gt | std.meta.BinOp.Ge => {
+                            let cmp = ft_int_cmp(an, am, bn, bm)
+                            let value = match op {
+                                std.meta.BinOp.Eq => cmp == 0i8,
+                                std.meta.BinOp.Ne => cmp != 0i8,
+                                std.meta.BinOp.Lt => cmp < 0i8,
+                                std.meta.BinOp.Le => cmp <= 0i8,
+                                std.meta.BinOp.Gt => cmp > 0i8,
+                                _ => cmp >= 0i8,
+                            }
+                            Option<FtVal>.Some { value: FtVal.Bool { value } }
+                        }
+                        _ => Option<FtVal>.None,
+                    }
+                }
+                (FtVal.Bool { value: ab }, FtVal.Bool { value: bb }) => {
+                    match op {
+                        std.meta.BinOp.Eq => Option<FtVal>.Some { value: FtVal.Bool { value: ab == bb } },
+                        std.meta.BinOp.Ne => Option<FtVal>.Some { value: FtVal.Bool { value: ab != bb } },
+                        std.meta.BinOp.And => Option<FtVal>.Some { value: FtVal.Bool { value: ab && bb } },
+                        std.meta.BinOp.Or => Option<FtVal>.Some { value: FtVal.Bool { value: ab || bb } },
+                        _ => Option<FtVal>.None,
+                    }
+                }
+                _ => Option<FtVal>.None,
+            }
+        }
+        _ => Option<FtVal>.None,
+    }
+}
+
+/// Whether `id` carries a `blood.Open.DotCall` receiver (an open dot call may mutate its receiver
+/// even though its draft `Call` still records `Read` and an empty member). Lazily caches the set.
+priv fn ft_is_open_dot(subject: LintSubject, id: u32, mut open_dots: Option<Set<u32>>) -> bool {
+    if open_dots is Option.None {
+        let set = Set.new<u32>()
+        for o in subject.open {
+            if o is blood.Open.DotCall { expr, .. } {
+                let _ = set.insert(expr)
+            }
+        }
+        open_dots = Option.Some(set)
+    }
+    match open_dots {
+        Option.Some(set) => set.contains(id),
+        Option.None => false,
+    }
+}
+
+/// Drop every local name bound by pattern `pat` from `consts` (pattern binders may shadow an
+/// outer constant of the same name). Bounded by both `MAX_LINT_DEPTH` and the shared `budget`;
+/// clears `consts` on depth, bounds (`pat.id >= pats.len()`), or budget exhaustion.
+priv fn ft_unbind_pat(subject: LintSubject, pat: std.meta.Pat, mut consts: Map<str, FtVal>, depth: u64, mut budget: u64) {
+    if consts.len() == 0u64 { return }
+    let names: Vec<str> = []
+    if !lint_collect_pat_names(subject.def.pats, pat, depth, mut budget, mut names) {
+        consts.clear()
+        return
+    }
+    for name in names { let _ = consts.remove(name) }
+}
+
+/// Peel `Field` / `Index` / `Move` wrappers to the root place binder of an assignment or `mut`
+/// argument. Bounded by `MAX_LINT_DEPTH`; returns `Unknown` for anything else.
+priv fn ft_place_root(subject: LintSubject, e: std.meta.Expr) -> FtPlaceRoot {
+    let en = subject.def.exprs.len()
+    let cur = e
+    let steps: u64 = 0u64
+    loop {
+        if cur.id >= en || steps >= MAX_LINT_DEPTH { return FtPlaceRoot.Unknown }
+        steps = steps + 1u64
+        match subject.def.exprs[cur.id] {
+            std.meta.ExprNode.Local { name } => return FtPlaceRoot.Local { name: name.clone() },
+            std.meta.ExprNode.Param { .. } => return FtPlaceRoot.Param,
+            std.meta.ExprNode.Field { base, .. } => cur = base,
+            std.meta.ExprNode.Index { base, .. } => cur = base,
+            std.meta.ExprNode.Move { value } => cur = value,
+            _ => return FtPlaceRoot.Unknown,
+        }
+    }
+}
+
+/// Conservatively drop from `consts` every local that `root` might write: assignments to a
+/// local/field/index, `mut`/`move`/receiver arguments of calls, closure calls (whose body may
+/// mutate any captured local), any closure literal, and any `quote` splice (whose tree evaluates
+/// host expressions). Iterative over reusable generation-stamped
+/// scratch with a shared total step budget. Fails closed, clearing `consts` entirely, on a
+/// malformed arena: `push_expr_children_budgeted` detects unrepresentable child ids `> u32::MAX`,
+/// while `>= exprs.len()` and root/`Assign`/`Call` child bounds (and `FtPlaceRoot.Unknown`) are
+/// checked directly in `ft_clobber_expr`. Also clears on an exceeded budget, a closure, or a
+/// `quote` splice.
+priv fn ft_clobber_expr(
+    subject: LintSubject,
+    root: std.meta.Expr,
+    mut consts: Map<str, FtVal>,
+    mut cs: FtClobberState,
+    mut clobber_budget: u64,
+) {
+    if consts.len() == 0u64 { return }
+    if clobber_budget == 0u64 { consts.clear(); return }
+    let en = subject.def.exprs.len()
+    if root.id >= en || root.id > std.u32.MAX.to_u64() { consts.clear(); return }
+    if cs.seen.len() != en {
+        cs.seen = Vec.filled<u32>(en, 0u32)
+        cs.gen = 0u32
+    }
+    if cs.gen == std.u32.MAX {
+        cs.seen = Vec.filled<u32>(en, 0u32)
+        cs.gen = 1u32
+    } else {
+        cs.gen = cs.gen + 1u32
+    }
+    let gen = cs.gen
+    cs.stack.clear()
+    cs.stack.push(root.id.to_u32())
+    loop {
+        let cur_u = cs.stack.pop() ?? break ()
+        if clobber_budget == 0u64 { consts.clear(); return }
+        clobber_budget = clobber_budget - 1u64
+        let cur = cur_u.to_u64()
+        if cur >= en { consts.clear(); return }
+        if cs.seen[cur] == gen { continue }
+        cs.seen[cur] = gen
+        match subject.def.exprs[cur] {
+            std.meta.ExprNode.Assign { place, value } => {
+                match ft_place_root(subject, place) {
+                    FtPlaceRoot.Local { name } => { let _ = consts.remove(name) }
+                    FtPlaceRoot.Param => ()
+                    FtPlaceRoot.Unknown => { consts.clear(); return }
+                }
+                if place.id < en && place.id <= std.u32.MAX.to_u64() {
+                    cs.stack.push(place.id.to_u32())
+                } else {
+                    consts.clear(); return
+                }
+                if value.id < en && value.id <= std.u32.MAX.to_u64() {
+                    cs.stack.push(value.id.to_u32())
+                } else {
+                    consts.clear(); return
+                }
+            }
+            std.meta.ExprNode.Call { callee, args, has_member, member, .. } => {
+                let is_open_ref = callee.id >= subject.def.refs.len() || subject.def.refs[callee.id] is blood.DefRef.Open
+                let receiver_mutates = has_member || member.len != 0 || is_open_ref || ft_is_open_dot(subject, cur_u, mut cs.open_dots)
+                if clobber_budget < args.len() { clobber_budget = 0u64; consts.clear(); return }
+                clobber_budget -= args.len()
+                for ai in 0..args.len() {
+                    let arg = args[ai]
+                    if arg.convention is std.meta.Convention.Inout {
+                        match ft_place_root(subject, arg.value) {
+                            FtPlaceRoot.Local { name } => { let _ = consts.remove(name) }
+                            FtPlaceRoot.Param => ()
+                            FtPlaceRoot.Unknown => { consts.clear(); return }
+                        }
+                    } else if arg.convention is std.meta.Convention.Move || (ai == 0u64 && receiver_mutates) {
+                        match ft_place_root(subject, arg.value) {
+                            FtPlaceRoot.Local { name } => { let _ = consts.remove(name) }
+                            _ => ()
+                        }
+                    }
+                    if arg.value.id < en && arg.value.id <= std.u32.MAX.to_u64() {
+                        cs.stack.push(arg.value.id.to_u32())
+                    } else {
+                        consts.clear(); return
+                    }
+                }
+            }
+            std.meta.ExprNode.CallClosure { .. } => {
+                // `CallClosure` names its callee by local level, not an expression, and invoking
+                // any closure may run a body that mutates an enclosing local: drop all constants.
+                consts.clear(); return
+            }
+            std.meta.ExprNode.Closure { .. } => { consts.clear(); return }
+            std.meta.ExprNode.Quote { .. } => { consts.clear(); return }
+            node => {
+                cs.kids.clear()
+                if !blood.push_expr_children_budgeted(mut cs.kids, node, mut clobber_budget) {
+                    consts.clear()
+                    return
+                }
+                let kn = cs.kids.len()
+                for ki in 0..kn {
+                    let kid = cs.kids[ki]
+                    if kid.to_u64() >= en { consts.clear(); return }
+                    cs.stack.push(kid)
+                }
+            }
+        }
+    }
+}
+
+/// Whether every reachable expression from `root` is visited once and every child is in bounds
+/// and representable. Every reachable child, including ids `> u32::MAX`, is checked through
+/// `push_expr_children_checked` and rejected if unrepresentable or out of bounds;
+/// `ExprNode.Quote` splice trees are skipped by `push_expr_children_checked`. Rejects shared DAG
+/// nodes and cycles so `TailLoop` entry sharing stays unambiguous.
+priv fn ft_arena_is_tree(subject: LintSubject, root: std.meta.Expr) -> bool {
+    let en = subject.def.exprs.len()
+    if en > std.u32.MAX.to_u64() || root.id >= en { return false }
+    let seen = Vec.filled<bool>(en, false)
+    let stack: Vec<u32> = [root.id.to_u32()]
+    let kids: Vec<u32> = []
+    seen[root.id] = true
+    loop {
+        let cur_u = stack.pop() ?? break ()
+        let cur = cur_u.to_u64()
+        kids.clear()
+        if !blood.push_expr_children_checked(mut kids, subject.def.exprs[cur]) { return false }
+        for kid in kids {
+            let ki = kid.to_u64()
+            if ki >= en || seen[ki] { return false }
+            seen[ki] = true
+            stack.push(kid)
+        }
+    }
+    true
+}
+
+/// Clamp a raw walk budget to `4_000_000` steps so synthetic or huge arenas stay bounded.
+priv fn ft_clamp_budget(raw: u64) -> u64 {
+    if raw > 4_000_000u64 { 4_000_000u64 } else { raw }
+}
+
+/// Walk `root` straight-line, tracking constant locals and recording for each reachable
+/// `TailLoop` whose body is an `If` with a constant condition which branch runs on iteration 0.
+/// `Let` evaluates its value, binds a constant or unknown binding, and restores any shadowed name
+/// after its body; `Destructure` evaluates its value, drops pattern bindings without restoring
+/// shadowed names, and clobbers `else_body` before stepping into `body`. Steps straight-line
+/// through `Block`, `TailLoop`, `Destructure`, `Provide`, `Scope`, `Region`, `ProvideItems`,
+/// `WithTimeout`, `Defer`, `Errdefer`, and `Try`; every other
+/// node runs `ft_clobber_expr` so any potential mutation invalidates affected constants. Iterative
+/// with a step budget; `ft_arena_is_tree` rejects cycles, shared DAGs, out-of-bounds children, and
+/// child ids `> u32::MAX`, returning an empty map immediately when the arena holds no `TailLoop`
+/// or is not a tree.
+priv fn ft_collect_loop_entries(subject: LintSubject, root: std.meta.Expr) -> Map<u32, FtBranch> {
+    let entries: Map<u32, FtBranch> = Map.new<u32, FtBranch>()
+    let has_loop = for node in subject.def.exprs {
+        if node is std.meta.ExprNode.TailLoop { break true }
+    } else { false }
+    if !has_loop { return entries }
+    if !ft_arena_is_tree(subject, root) { return entries }
+    let en = subject.def.exprs.len()
+    let consts: Map<str, FtVal> = Map.new<str, FtVal>()
+    let cs: FtClobberState = FtClobberState {}
+    let base_b = lint_walk_budget(en, subject.def.pats.len())
+    let max_steps = ft_clamp_budget(base_b)
+    let clobber_budget = ft_clamp_budget(if base_b > std.u64.MAX / 2u64 { std.u64.MAX } else { base_b * 2u64 })
+    let eval_budget: u64 = max_steps
+    let stack: Vec<FtFrame> = []
+    stack.push(FtFrame.Eval { id: root.id.to_u32() })
+    let steps: u64 = 0u64
+    loop {
+        let frame = stack.pop() ?? break ()
+        steps = steps + 1u64
+        if steps > max_steps { consts.clear(); break () }
+        match frame {
+            FtFrame.Restore { name, prev } => match prev {
+                Option.Some(v) => consts.insert_str_view(name, v),
+                Option.None => { let _ = consts.remove(name) }
+            }
+            FtFrame.BindUnknown { name, body } => {
+                let prev = consts.get_cloned_str(name)
+                let _ = consts.remove(name)
+                stack.push(FtFrame.Restore { name, prev })
+                stack.push(FtFrame.Eval { id: body })
+            }
+            FtFrame.Clobber { id } => {
+                ft_clobber_expr(subject, std.meta.Expr { id: id.to_u64() }, mut consts, mut cs, mut clobber_budget)
+            }
+            FtFrame.UnbindPat { pat } => {
+                ft_unbind_pat(subject, pat, mut consts, 0u64, mut eval_budget)
+            }
+            FtFrame.Eval { id } => {
+                let cur = id.to_u64()
+                if cur >= en { consts.clear(); break () }
+                match subject.def.exprs[cur] {
+                    std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+                        if has_tail {
+                            if tail.id >= en || tail.id > std.u32.MAX.to_u64() { consts.clear(); break () }
+                            stack.push(FtFrame.Eval { id: tail.id.to_u32() })
+                        }
+                        let n = stmts.len()
+                        let bad = false
+                        for k in 0..n {
+                            let st = stmts[n - 1u64 - k]
+                            if st.id >= en || st.id > std.u32.MAX.to_u64() { bad = true; break }
+                            stack.push(FtFrame.Eval { id: st.id.to_u32() })
+                        }
+                        if bad { consts.clear(); break () }
+                    }
+                    std.meta.ExprNode.Let { name, value, body, .. } => {
+                        if value.id >= en || value.id > std.u32.MAX.to_u64() || body.id >= en || body.id > std.u32.MAX.to_u64() {
+                            consts.clear(); break ()
+                        }
+                        match ft_eval_const(subject, consts, value, 0u64, mut eval_budget) {
+                            Option.Some(v) => {
+                                let prev = consts.get_cloned_str(name)
+                                consts.insert_str_view(name, v)
+                                stack.push(FtFrame.Restore { name: name.clone(), prev })
+                                stack.push(FtFrame.Eval { id: body.id.to_u32() })
+                            }
+                            Option.None => {
+                                stack.push(FtFrame.BindUnknown { name: name.clone(), body: body.id.to_u32() })
+                                stack.push(FtFrame.Eval { id: value.id.to_u32() })
+                            }
+                        }
+                    }
+                    std.meta.ExprNode.TailLoop { inits, body } => {
+                        if body.id >= en || body.id > std.u32.MAX.to_u64() { consts.clear(); break () }
+                        let pending: Vec<(str, Option<FtVal>)> = []
+                        let bad = false
+                        for init in inits {
+                            if init.value.id >= en || init.value.id > std.u32.MAX.to_u64() { bad = true; break }
+                            let v_opt = ft_eval_const(subject, consts, init.value, 0u64, mut eval_budget)
+                            if v_opt is Option.None {
+                                ft_clobber_expr(subject, init.value, mut consts, mut cs, mut clobber_budget)
+                            }
+                            pending.push((init.name.clone(), v_opt))
+                        }
+                        if bad { consts.clear(); break () }
+                        for (name, v_opt) in pending {
+                            let prev = consts.get_cloned_str(name)
+                            stack.push(FtFrame.Restore { name: name.clone(), prev })
+                            match v_opt {
+                                Option.Some(v) => { consts.insert_str_view(name, v) }
+                                Option.None => { let _ = consts.remove(name) }
+                            }
+                        }
+                        if subject.def.exprs[body.id] is std.meta.ExprNode.If { cond, then_branch, else_branch } {
+                            match ft_eval_const(subject, consts, cond, 0u64, mut eval_budget) {
+                                Option.Some(FtVal.Bool { value }) => {
+                                    let branch = if value { FtBranch.Then } else { FtBranch.Else }
+                                    let _ = entries.insert(id, branch)
+                                    let chosen = if value { then_branch } else { else_branch }
+                                    if chosen.id >= en || chosen.id > std.u32.MAX.to_u64() { consts.clear(); break () }
+                                    stack.push(FtFrame.Clobber { id: body.id.to_u32() })
+                                    stack.push(FtFrame.Eval { id: chosen.id.to_u32() })
+                                }
+                                _ => {
+                                    stack.push(FtFrame.Clobber { id: body.id.to_u32() })
+                                }
+                            }
+                        } else {
+                            stack.push(FtFrame.Clobber { id: body.id.to_u32() })
+                            stack.push(FtFrame.Eval { id: body.id.to_u32() })
+                        }
+                    }
+                    std.meta.ExprNode.Destructure { value, else_body, pattern, body, .. } => {
+                        if value.id >= en || value.id > std.u32.MAX.to_u64() || body.id >= en || body.id > std.u32.MAX.to_u64() {
+                            consts.clear(); break ()
+                        }
+                        stack.push(FtFrame.Eval { id: body.id.to_u32() })
+                        if else_body is Option.Some(eb) {
+                            if eb.id >= en || eb.id > std.u32.MAX.to_u64() { consts.clear(); break () }
+                            stack.push(FtFrame.Clobber { id: eb.id.to_u32() })
+                        }
+                        stack.push(FtFrame.UnbindPat { pat: pattern })
+                        stack.push(FtFrame.Eval { id: value.id.to_u32() })
+                    }
+                    std.meta.ExprNode.Provide { body, .. }
+                    | std.meta.ExprNode.Scope { body, .. }
+                    | std.meta.ExprNode.Region { body } => {
+                        if body.id >= en || body.id > std.u32.MAX.to_u64() { consts.clear(); break () }
+                        stack.push(FtFrame.Eval { id: body.id.to_u32() })
+                    }
+                    std.meta.ExprNode.ProvideItems { items, body } => {
+                        if body.id >= en || body.id > std.u32.MAX.to_u64() { consts.clear(); break () }
+                        let bad = false
+                        for item: std.meta.ProvideItem in items {
+                            let prov_id = match item {
+                                std.meta.ProvideItem.Wiring { item: arg } => arg.value.id
+                                std.meta.ProvideItem.Service { layer, .. } => layer.id
+                            }
+                            if prov_id >= en || prov_id > std.u32.MAX.to_u64() { bad = true; break }
+                            ft_clobber_expr(subject, std.meta.Expr { id: prov_id }, mut consts, mut cs, mut clobber_budget)
+                        }
+                        if bad { consts.clear(); break () }
+                        stack.push(FtFrame.Eval { id: body.id.to_u32() })
+                    }
+                    std.meta.ExprNode.WithTimeout { duration, body, .. } => {
+                        if duration.id >= en || duration.id > std.u32.MAX.to_u64() || body.id >= en || body.id > std.u32.MAX.to_u64() {
+                            consts.clear(); break ()
+                        }
+                        ft_clobber_expr(subject, duration, mut consts, mut cs, mut clobber_budget)
+                        stack.push(FtFrame.Eval { id: body.id.to_u32() })
+                    }
+                    std.meta.ExprNode.Defer { action, body }
+                    | std.meta.ExprNode.Errdefer { action, body } => {
+                        if action.id >= en || action.id > std.u32.MAX.to_u64() || body.id >= en || body.id > std.u32.MAX.to_u64() {
+                            consts.clear(); break ()
+                        }
+                        stack.push(FtFrame.Clobber { id: action.id.to_u32() })
+                        stack.push(FtFrame.Eval { id: body.id.to_u32() })
+                    }
+                    std.meta.ExprNode.Try { body, arms, .. } => {
+                        if body.id >= en || body.id > std.u32.MAX.to_u64() { consts.clear(); break () }
+                        let bad = false
+                        for arm: std.meta.MatchArm in arms {
+                            if arm.has_guard {
+                                if arm.guard.id >= en || arm.guard.id > std.u32.MAX.to_u64() { bad = true; break }
+                                stack.push(FtFrame.Clobber { id: arm.guard.id.to_u32() })
+                            }
+                            if arm.body.id >= en || arm.body.id > std.u32.MAX.to_u64() { bad = true; break }
+                            stack.push(FtFrame.Clobber { id: arm.body.id.to_u32() })
+                        }
+                        if bad { consts.clear(); break () }
+                        stack.push(FtFrame.Eval { id: body.id.to_u32() })
+                    }
+                    _ => {
+                        ft_clobber_expr(subject, std.meta.Expr { id: cur }, mut consts, mut cs, mut clobber_budget)
+                    }
+                }
+            }
+        }
+    }
+    entries
+}
+
+priv const FT_FLOW_CHECK: u8 = 1u8
+priv const FT_FLOW_LOOP: u8 = 2u8
+priv const FT_FLOW_RET: u8 = 4u8
+priv const FT_FLOW_EXITS: u8 = 6u8
+priv const FT_FLOW_VISITING: u8 = 8u8
+priv const FT_FLOW_DONE: u8 = 16u8
+priv const FT_TASK_PUSH: u8 = 0u8
+priv const FT_TASK_CAUGHT: u8 = 1u8
+priv const FT_TASK_IGNORE: u8 = 2u8
+priv const FT_TASK_MODE_MASK: u8 = 3u8
+priv const FT_TASK_READY: u8 = 4u8
+
+@inline
+priv fn ft_flow_seq(a: u8, b: u8) -> u8 {
+    if (a & FT_FLOW_CHECK) != 0u8 {
+        a & 7u8
+    } else {
+        (b & FT_FLOW_CHECK) | ((a | b) & FT_FLOW_EXITS)
+    }
+}
+
+@inline
+priv fn ft_flow_alt(a: u8, b: u8) -> u8 {
+    ((a & b) & FT_FLOW_CHECK) | ((a | b) & FT_FLOW_EXITS)
+}
+
+priv fn ft_flow_slot(e: std.meta.Expr, mode: u8) -> u64 {
+    e.id * 4u64 + (mode & FT_TASK_MODE_MASK).to_u64()
+}
+
+priv fn ft_flow_read(flow: Vec<u8>, e: std.meta.Expr, mode: u8) -> u8 {
+    if e.id >= flow.len() / 4u64 { return FT_FLOW_EXITS }
+    let v = flow[ft_flow_slot(e, mode)]
+    if (v & FT_FLOW_DONE) == 0u8 { return FT_FLOW_EXITS }
+    v & 7u8
+}
+
+priv fn ft_flow_push_if_unseen(flow: Vec<u8>, en: u64, e: std.meta.Expr, mode: u8, mut stack: Vec<(u32, u8)>) {
+    if e.id < en && e.id <= std.u32.MAX.to_u64() {
+        let m = mode & FT_TASK_MODE_MASK
+        if flow[ft_flow_slot(e, m)] == 0u8 {
+            stack.push((e.id.to_u32(), m))
+        }
+    }
+}
+
+priv fn ft_flow_push_for_source(flow: Vec<u8>, en: u64, src: std.meta.ForSource, mode: u8, mut stack: Vec<(u32, u8)>) {
+    let (first, second) = ft_for_source_pair(src)
+    if second is Option.Some { value: b } { ft_flow_push_if_unseen(flow, en, b, mode, mut stack) }
+    ft_flow_push_if_unseen(flow, en, first, mode, mut stack)
+}
+
+priv fn ft_flow_for_source_val(flow: Vec<u8>, src: std.meta.ForSource, mode: u8) -> u8 {
+    let (first, second) = ft_for_source_pair(src)
+    match second {
+        Option.Some(b) => ft_flow_seq(ft_flow_read(flow, first, mode), ft_flow_read(flow, b, mode)),
+        Option.None => ft_flow_read(flow, first, mode),
+    }
+}
+
+priv fn ft_flow_push_list_item(flow: Vec<u8>, en: u64, item: std.meta.ListItem, mode: u8, mut stack: Vec<(u32, u8)>) {
+    let (first, second) = ft_list_item_pair(item)
+    if second is Option.Some { value: b } { ft_flow_push_if_unseen(flow, en, b, mode, mut stack) }
+    ft_flow_push_if_unseen(flow, en, first, mode, mut stack)
+}
+
+priv fn ft_flow_list_item_val(flow: Vec<u8>, item: std.meta.ListItem, mode: u8) -> u8 {
+    let (first, second) = ft_list_item_pair(item)
+    match second {
+        Option.Some(b) => ft_flow_seq(ft_flow_read(flow, first, mode), ft_flow_read(flow, b, mode)),
+        Option.None => ft_flow_read(flow, first, mode),
+    }
+}
+
+@inline
+priv fn ft_flow_unordered_add(chk: bool, ex: u8, v: u8) -> (bool, u8) {
+    (chk || (v & FT_FLOW_CHECK) != 0u8, ex | (v & FT_FLOW_EXITS))
+}
+
+@inline
+priv fn ft_flow_unordered_finish(chk: bool, ex: u8) -> u8 {
+    (if chk && ex == 0u8 { FT_FLOW_CHECK } else { 0u8 }) | ex
+}
+
+priv fn ft_flow_fields_unordered(flow: Vec<u8>, fields: Vec<std.meta.FieldInit>, mode: u8, base_bits: u8) -> u8 {
+    let chk = (base_bits & FT_FLOW_CHECK) != 0u8
+    let ex = base_bits & FT_FLOW_EXITS
+    for f: std.meta.FieldInit in fields {
+        let (next_chk, next_ex) = ft_flow_unordered_add(chk, ex, ft_flow_read(flow, f.value, mode))
+        chk = next_chk
+        ex = next_ex
+    }
+    ft_flow_unordered_finish(chk, ex)
+}
+
+/// The chosen iteration-0 path of a `TailLoop` body when `loop_entries` records a constant branch
+/// for `id`: `(cond, chosen_branch)` for an `If` body with `Then`/`Else`, otherwise `None`. Returns
+/// `None` immediately when `ignore_entries` is true so `loop_entries` is never consulted there.
+priv fn ft_tail_loop_chosen(
+    exprs: Vec<std.meta.ExprNode>,
+    id: u32,
+    body: std.meta.Expr,
+    ignore_entries: bool,
+    loop_entries: Map<u32, FtBranch>,
+) -> Option<(std.meta.Expr, std.meta.Expr)> {
+    if ignore_entries { return Option<(std.meta.Expr, std.meta.Expr)>.None }
+    if body.id >= exprs.len() { return Option<(std.meta.Expr, std.meta.Expr)>.None }
+    if exprs[body.id] is std.meta.ExprNode.If { cond, then_branch, else_branch } {
+        let branch = loop_entries.get_cloned(id) ?? FtBranch.Unknown
+        if branch is FtBranch.Then || branch is FtBranch.Else {
+            let chosen = if branch is FtBranch.Then { then_branch } else { else_branch }
+            return Option<(std.meta.Expr, std.meta.Expr)>.Some((cond, chosen))
+        }
+    }
+    Option<(std.meta.Expr, std.meta.Expr)>.None
+}
+
+/// Whether the expression `root` performs a check before any early exit
+/// (break, continue, or return) targets the enclosing loop or function. Tracks four modes per
+/// node (`caught` × `ignore_entries`): `caught` is inside a `try` body or caught `?`/`fail`
+/// operand, where `fail` and `?` do not count as checks; `ignore_entries` evaluates a `TailLoop`
+/// body without trusting iteration-0 `loop_entries` so later-iteration `return`s inside or after
+/// nested `TailLoop`s cannot be masked.
+priv fn ft_flow_checks_before_exit(subject: LintSubject, root: std.meta.Expr, idx: CalleeSlotIndex, loop_entries: Map<u32, FtBranch>, mut scratch: Vec<u32>) -> bool {
+    let en = subject.def.exprs.len()
+    if en > std.u32.MAX.to_u64() || root.id >= en { return false }
+    let flow = Vec.filled<u8>(en * 4u64, 0u8)
+    let root_id = root.id.to_u32()
+    let base = scratch.len()
+    let rethrow_cs = FtClobberState {}
+    let rethrow_budget = ft_clamp_budget(lint_walk_budget(en, subject.def.pats.len()))
+    let stack: Vec<(u32, u8)> = [(root_id, FT_TASK_PUSH)]
+    loop {
+        let (id, tag) = stack.pop() ?? break ()
+        let cur = id.to_u64()
+        if cur >= en { continue }
+        let mode = tag & FT_TASK_MODE_MASK
+        let caught = (mode & FT_TASK_CAUGHT) != 0u8
+        let ignore_entries = (mode & FT_TASK_IGNORE) != 0u8
+        let ready = (tag & FT_TASK_READY) != 0u8
+        let slot = cur * 4u64 + mode.to_u64()
+        if !ready {
+            if flow[slot] != 0u8 { continue }
+            match subject.def.exprs[cur] {
+                std.meta.ExprNode.Closure { .. } => { flow[slot] = FT_FLOW_DONE; continue }
+                std.meta.ExprNode.Quote { .. } => { flow[slot] = FT_FLOW_DONE | FT_FLOW_EXITS; continue }
+                _ => ()
+            }
+            flow[slot] = FT_FLOW_VISITING
+            stack.push((id, tag | FT_TASK_READY))
+            match subject.def.exprs[cur] {
+                std.meta.ExprNode.Binary { op, lhs, rhs } if op is std.meta.BinOp.And || op is std.meta.BinOp.Or => {
+                    ft_flow_push_if_unseen(flow, en, rhs, mode, mut stack)
+                    ft_flow_push_if_unseen(flow, en, lhs, mode, mut stack)
+                }
+                std.meta.ExprNode.FailValue { value, on_fail } => {
+                    match on_fail {
+                        std.meta.OnFail.Default { fallback } => {
+                            ft_flow_push_if_unseen(flow, en, fallback, mode, mut stack)
+                            ft_flow_push_if_unseen(flow, en, value, mode, mut stack)
+                        }
+                        std.meta.OnFail.Result { .. } => {
+                            ft_flow_push_if_unseen(flow, en, value, mode | FT_TASK_CAUGHT, mut stack)
+                        }
+                    }
+                }
+                std.meta.ExprNode.Try { body, arms, .. } => {
+                    for arm: std.meta.MatchArm in arms {
+                        if arm.has_guard {
+                            ft_flow_push_if_unseen(flow, en, arm.guard, mode, mut stack)
+                        }
+                        ft_flow_push_if_unseen(flow, en, arm.body, mode, mut stack)
+                    }
+                    let body_mode = if arms.len() > 0u64 { mode | FT_TASK_CAUGHT } else { mode }
+                    ft_flow_push_if_unseen(flow, en, body, body_mode, mut stack)
+                    if !caught && arms.len() > 0u64 {
+                        ft_flow_push_if_unseen(flow, en, body, mode, mut stack)
+                    }
+                }
+                std.meta.ExprNode.For { each } => {
+                    let src_len = ft_for_source_len(subject, each.source)
+                    if !(src_len is FtForLen.Empty) {
+                        ft_flow_push_if_unseen(flow, en, each.body, mode, mut stack)
+                    }
+                    if each.else_body is Option.Some(eb) {
+                        ft_flow_push_if_unseen(flow, en, eb, mode, mut stack)
+                    }
+                    ft_flow_push_for_source(flow, en, each.source, mode, mut stack)
+                }
+                std.meta.ExprNode.List { items, clause } => {
+                    if clause is Option.Some(cl) {
+                        let src_len = ft_for_source_len(subject, cl.source)
+                        if !(src_len is FtForLen.Empty) {
+                            if cl.filter is Option.Some(flt) {
+                                ft_flow_push_if_unseen(flow, en, flt, mode, mut stack)
+                            }
+                            ft_flow_push_list_item(flow, en, cl.body, mode, mut stack)
+                        }
+                        ft_flow_push_for_source(flow, en, cl.source, mode, mut stack)
+                    }
+                    for item: std.meta.ListItem in items {
+                        ft_flow_push_list_item(flow, en, item, mode, mut stack)
+                    }
+                }
+                std.meta.ExprNode.TailLoop { inits, body } => {
+                    if !ignore_entries {
+                        // Evaluate `body` without iteration-0 entries: later iterations may `return`.
+                        ft_flow_push_if_unseen(flow, en, body, mode | FT_TASK_IGNORE, mut stack)
+                    }
+                    match ft_tail_loop_chosen(subject.def.exprs, id, body, ignore_entries, loop_entries) {
+                        Option.Some((cond, chosen)) => {
+                            ft_flow_push_if_unseen(flow, en, chosen, mode, mut stack)
+                            ft_flow_push_if_unseen(flow, en, cond, mode, mut stack)
+                        }
+                        Option.None => ft_flow_push_if_unseen(flow, en, body, mode, mut stack),
+                    }
+                    for init: std.meta.LoopInit in inits {
+                        ft_flow_push_if_unseen(flow, en, init.value, mode, mut stack)
+                    }
+                }
+                node => {
+                    scratch.truncate(base)
+                    if blood.push_expr_children_checked(mut scratch, node) {
+                        for i: u64 in base..scratch.len() {
+                            let kid = scratch[i]
+                            ft_flow_push_if_unseen(flow, en, std.meta.Expr { id: kid.to_u64() }, mode, mut stack)
+                        }
+                    } else {
+                        stack.truncate(stack.len() - 1u64)
+                        flow[slot] = FT_FLOW_DONE | FT_FLOW_EXITS
+                    }
+                    scratch.truncate(base)
+                }
+            }
+        } else {
+            let bits = match subject.def.exprs[cur] {
+                std.meta.ExprNode.Assert { cond, .. } => ft_flow_seq(ft_flow_read(flow, cond, mode), FT_FLOW_CHECK),
+                std.meta.ExprNode.Fail { value } | std.meta.ExprNode.Propagate { value } => {
+                    let v = ft_flow_read(flow, value, mode)
+                    if caught { v } else { ft_flow_seq(v, FT_FLOW_CHECK) }
+                }
+                std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
+                    let acc: u8 = 0u8
+                    for arg: std.meta.CallArg in args {
+                        acc = ft_flow_seq(acc, ft_flow_read(flow, arg.value, mode))
+                    }
+                    if ft_call_is_check(subject, idx, id, callee, has_member, member) {
+                        ft_flow_seq(acc, FT_FLOW_CHECK)
+                    } else {
+                        acc
+                    }
+                }
+                std.meta.ExprNode.Return { value } => ft_flow_seq(ft_flow_read(flow, value, mode), FT_FLOW_CHECK | FT_FLOW_RET),
+                std.meta.ExprNode.Break { value } => ft_flow_seq(ft_flow_read(flow, value, mode), FT_FLOW_CHECK | FT_FLOW_LOOP),
+                std.meta.ExprNode.Recur { args } => {
+                    let acc: u8 = 0u8
+                    for a in args { acc = ft_flow_seq(acc, ft_flow_read(flow, a, mode)) }
+                    ft_flow_seq(acc, FT_FLOW_CHECK | FT_FLOW_LOOP)
+                }
+                std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+                    ft_flow_seq(ft_flow_read(flow, cond, mode), ft_flow_alt(ft_flow_read(flow, then_branch, mode), ft_flow_read(flow, else_branch, mode)))
+                }
+                std.meta.ExprNode.Match { scrutinee, arms } => {
+                    let acc: u8 = FT_FLOW_CHECK
+                    for arm: std.meta.MatchArm in arms {
+                        let ar = if arm.has_guard {
+                            ft_flow_seq(ft_flow_read(flow, arm.guard, mode), ft_flow_read(flow, arm.body, mode))
+                        } else {
+                            ft_flow_read(flow, arm.body, mode)
+                        }
+                        acc = ft_flow_alt(acc, ar)
+                    }
+                    ft_flow_seq(ft_flow_read(flow, scrutinee, mode), acc)
+                }
+                std.meta.ExprNode.Try { body, arms, .. } => {
+                    let body_mode = if arms.len() > 0u64 { mode | FT_TASK_CAUGHT } else { mode }
+                    let acc: u8 = ft_flow_read(flow, body, body_mode)
+                    for arm: std.meta.MatchArm in arms {
+                        let ar = if arm.has_guard {
+                            ft_flow_seq(ft_flow_read(flow, arm.guard, mode), ft_flow_read(flow, arm.body, mode))
+                        } else {
+                            ft_flow_read(flow, arm.body, mode)
+                        }
+                        acc = ft_flow_alt(acc, ar)
+                    }
+                    acc
+                }
+                std.meta.ExprNode.Binary { op, lhs, rhs } if op is std.meta.BinOp.And || op is std.meta.BinOp.Or => {
+                    ft_flow_seq(ft_flow_read(flow, lhs, mode), ft_flow_read(flow, rhs, mode) & FT_FLOW_EXITS)
+                }
+                std.meta.ExprNode.FailValue { value, on_fail } => match on_fail {
+                    std.meta.OnFail.Default { fallback } => ft_flow_seq(ft_flow_read(flow, value, mode), ft_flow_read(flow, fallback, mode) & FT_FLOW_EXITS),
+                    std.meta.OnFail.Result { .. } => ft_flow_read(flow, value, mode | FT_TASK_CAUGHT) & FT_FLOW_EXITS,
+                }
+                std.meta.ExprNode.Defer { action, body } => ft_flow_seq(ft_flow_read(flow, body, mode), ft_flow_read(flow, action, mode)),
+                std.meta.ExprNode.Errdefer { action, body } => ft_flow_seq(ft_flow_read(flow, body, mode), ft_flow_read(flow, action, mode) & FT_FLOW_EXITS),
+                std.meta.ExprNode.Destructure { value, else_body, body, .. } => {
+                    let tail = match else_body {
+                        .Some(eb) => if expr_is_assert_false(subject.def.exprs, eb) {
+                            FT_FLOW_CHECK
+                        } else {
+                            ft_flow_alt(ft_flow_read(flow, body, mode), ft_flow_read(flow, eb, mode))
+                        },
+                        .None => ft_flow_read(flow, body, mode),
+                    }
+                    ft_flow_seq(ft_flow_read(flow, value, mode), tail)
+                }
+                std.meta.ExprNode.For { each } => {
+                    let src = ft_flow_for_source_val(flow, each.source, mode)
+                    let src_len = ft_for_source_len(subject, each.source)
+                    if src_len is FtForLen.Empty {
+                        let eb = match each.else_body {
+                            .Some(e) => ft_flow_read(flow, e, mode),
+                            .None => 0u8,
+                        }
+                        ft_flow_seq(src, eb)
+                    } else if src_len is FtForLen.NonEmpty {
+                        let b = ft_flow_read(flow, each.body, mode)
+                        let loop_res = (if (b & FT_FLOW_CHECK) != 0u8 && (b & FT_FLOW_LOOP) == 0u8 { FT_FLOW_CHECK } else { 0u8 }) | (b & FT_FLOW_RET)
+                        let eb = match each.else_body {
+                            .Some(e) => ft_flow_read(flow, e, mode) & FT_FLOW_EXITS,
+                            .None => 0u8,
+                        }
+                        ft_flow_seq(src, ft_flow_seq(loop_res, eb))
+                    } else {
+                        let b = ft_flow_read(flow, each.body, mode)
+                        let eb = match each.else_body {
+                            .Some(e) => ft_flow_read(flow, e, mode),
+                            .None => 0u8,
+                        }
+                        let loop_ex = (b & FT_FLOW_RET) | (eb & FT_FLOW_EXITS)
+                        ft_flow_seq(src, loop_ex)
+                    }
+                }
+                std.meta.ExprNode.List { items, clause } => {
+                    let acc: u8 = 0u8
+                    for item: std.meta.ListItem in items {
+                        acc = ft_flow_seq(acc, ft_flow_list_item_val(flow, item, mode))
+                    }
+                    if clause is Option.Some(cl) {
+                        acc = ft_flow_seq(acc, ft_flow_for_source_val(flow, cl.source, mode))
+                        let src_len = ft_for_source_len(subject, cl.source)
+                        if !(src_len is FtForLen.Empty) {
+                            let flt_bits = match cl.filter {
+                                Option.Some(flt) => ft_flow_read(flow, flt, mode),
+                                Option.None => 0u8,
+                            }
+                            let body_bits = ft_flow_list_item_val(flow, cl.body, mode)
+                            if src_len is FtForLen.NonEmpty {
+                                if cl.filter is Option.Some {
+                                    acc = ft_flow_seq(acc, ft_flow_seq(flt_bits, body_bits & FT_FLOW_EXITS))
+                                } else {
+                                    acc = ft_flow_seq(acc, body_bits)
+                                }
+                            } else {
+                                acc = ft_flow_seq(acc, (flt_bits | body_bits) & FT_FLOW_EXITS)
+                            }
+                        }
+                    }
+                    acc
+                }
+                std.meta.ExprNode.ArrayRepeat { value, .. }
+                | std.meta.ExprNode.Fork { body: value } => ft_flow_read(flow, value, mode) & FT_FLOW_EXITS,
+                std.meta.ExprNode.All { arms }
+                | std.meta.ExprNode.Race { arms, .. } => {
+                    let ex: u8 = 0u8
+                    for a in arms { ex = ex | (ft_flow_read(flow, a, mode) & FT_FLOW_EXITS) }
+                    ex
+                }
+                std.meta.ExprNode.StructInit { fields, .. }
+                | std.meta.ExprNode.EnumInit { fields, .. } => ft_flow_fields_unordered(flow, fields, mode, 0u8),
+                std.meta.ExprNode.StructUpdate { fields, base, .. } => {
+                    ft_flow_fields_unordered(flow, fields, mode, ft_flow_read(flow, base, mode))
+                }
+                std.meta.ExprNode.ProvideItems { items, body } => {
+                    let chk = false
+                    let ex: u8 = 0u8
+                    for item: std.meta.ProvideItem in items {
+                        let item_expr = match item {
+                            std.meta.ProvideItem.Wiring { item: arg } => arg.value,
+                            std.meta.ProvideItem.Service { layer, .. } => layer,
+                        }
+                        let next = ft_flow_unordered_add(chk, ex, ft_flow_read(flow, item_expr, mode))
+                        chk = next.0
+                        ex = next.1
+                    }
+                    let items_res = ft_flow_unordered_finish(chk, ex)
+                    ft_flow_seq(items_res, ft_flow_read(flow, body, mode))
+                }
+                std.meta.ExprNode.TailLoop { inits, body } => {
+                    let init_res: u8 = 0u8
+                    for init: std.meta.LoopInit in inits {
+                        init_res = ft_flow_seq(init_res, ft_flow_read(flow, init.value, mode))
+                    }
+                    let iter0: u8 = match ft_tail_loop_chosen(subject.def.exprs, id, body, ignore_entries, loop_entries) {
+                        Option.Some((cond, chosen)) => ft_flow_seq(ft_flow_read(flow, cond, mode), ft_flow_read(flow, chosen, mode)),
+                        Option.None => ft_flow_read(flow, body, mode),
+                    }
+                    let later_ret = if !ignore_entries && ((iter0 & FT_FLOW_CHECK) == 0u8 || (iter0 & FT_FLOW_LOOP) != 0u8) {
+                        ft_flow_read(flow, body, mode | FT_TASK_IGNORE) & FT_FLOW_RET
+                    } else {
+                        0u8
+                    }
+                    let loop_res = (if (iter0 & FT_FLOW_CHECK) != 0u8 && (iter0 & FT_FLOW_LOOP) == 0u8 { FT_FLOW_CHECK } else { 0u8 }) | (iter0 & FT_FLOW_RET) | later_ret
+                    ft_flow_seq(init_res, loop_res)
+                }
+                std.meta.ExprNode.Let { name, value, body, .. } => {
+                    let normal = ft_flow_seq(ft_flow_read(flow, value, mode), ft_flow_read(flow, body, mode))
+                    if !caught && rethrow_budget > 0u64 && !flow_checks_cleanly(normal)
+                        && try_yields_some(subject, flow, mode, value, mut rethrow_budget)
+                        && pending_rethrows_some(subject, flow, mode, .Expr { expr: body }, name, mut rethrow_cs, mut rethrow_budget)
+                    { FT_FLOW_CHECK } else { normal }
+                }
+                std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+                    let acc: u8 = 0u8
+                    for i in 0..stmts.len() {
+                        if !caught && acc == 0u8 && rethrow_budget > 0u64
+                            && block_try_rethrows_some(subject, flow, mode, cur, i, mut rethrow_cs, mut rethrow_budget)
+                        {
+                            acc = FT_FLOW_CHECK
+                            break
+                        }
+                        acc = ft_flow_seq(acc, ft_flow_read(flow, stmts[i], mode))
+                    }
+                    if has_tail { acc = ft_flow_seq(acc, ft_flow_read(flow, tail, mode)) }
+                    acc
+                }
+                node => {
+                    scratch.truncate(base)
+                    if !blood.push_expr_children_checked(mut scratch, node) {
+                        scratch.truncate(base)
+                        FT_FLOW_EXITS
+                    } else {
+                        let acc: u8 = 0u8
+                        for i: u64 in base..scratch.len() {
+                            acc = ft_flow_seq(acc, ft_flow_read(flow, std.meta.Expr { id: scratch[i].to_u64() }, mode))
+                        }
+                        scratch.truncate(base)
+                        acc
+                    }
+                }
+            }
+            flow[slot] = FT_FLOW_DONE | (bits & 7u8)
+        }
+    }
+    scratch.truncate(base)
+    let res = ft_flow_read(flow, root, FT_TASK_PUSH)
+    flow_checks_cleanly(res)
+}
+
+@inline
+priv fn flow_checks_cleanly(bits: u8) -> bool {
+    (bits & FT_FLOW_CHECK) != 0u8 && (bits & FT_FLOW_EXITS) == 0u8
+}
+
+@inline
+priv fn try_arm_bits(flow: Vec<u8>, mode: u8, arm: std.meta.MatchArm) -> u8 {
+    if arm.has_guard {
+        ft_flow_seq(ft_flow_read(flow, arm.guard, mode), ft_flow_read(flow, arm.body, mode))
+    } else {
+        ft_flow_read(flow, arm.body, mode)
+    }
+}
+
+@derive(Copy)
+priv enum RethrowStep { Expr { expr: std.meta.Expr }, Block { id: u64, next: u64 } }
+
+@derive(Copy)
+priv enum RethrowPop { Next { expr: std.meta.Expr }, Done, Exhausted }
+
+/// Pop the next expression in evaluation order, stepping `Block` suffixes lazily (1 budget per step)
+/// so an early clobber or zero budget never copies unvisited trailing statements.
+priv fn next_rethrow_expr(exprs: Vec<std.meta.ExprNode>, mut pending: Vec<RethrowStep>, mut budget: u64) -> RethrowPop {
+    loop {
+        let step = pending.pop() ?? return .Done
+        if budget == 0u64 { return .Exhausted }
+        budget -= 1u64
+        match step {
+            .Expr { expr } => return .Next { expr }
+            .Block { id, next } => {
+                if id >= exprs.len() { return .Exhausted }
+                let std.meta.ExprNode.Block { stmts, has_tail, tail } = exprs[id] else { return .Exhausted }
+                if next < stmts.len() {
+                    if next + 1u64 < stmts.len() || has_tail { pending.push(.Block { id, next: next + 1u64 }) }
+                    return .Next { expr: stmts[next] }
+                }
+                if has_tail { return .Next { expr: tail } }
+            }
+        }
+    }
+}
+
+/// Whether `e` constructs a `Some` enum variant (`.Some { .. }`, `T.Some { .. }`, `.Some(x)`, or
+/// `T.Some(x)`). Same-package `Some` companions on an enum with a `Some` variant are rejected as
+/// `duplicate_definition`, and `leading_variant_owner` resolves eager non-`view` enum heads to the
+/// variant before companion lookup; a cross-package `priv fn` companion reached via a `view` or
+/// deferred leading dot is not filtered here without a CFG scan.
+priv fn expr_is_some_ctor(subject: LintSubject, e: std.meta.Expr) -> bool {
+    if e.id >= subject.def.exprs.len() { return false }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.EnumInit { variant, .. } => variant == "Some"
+        std.meta.ExprNode.Call { callee, type_args, has_member: true, member, args } if member == "Some" && args.len() > 0u64 => {
+            if callee.id >= subject.def.refs.len() { return false }
+            if subject.def.refs[callee.id] is blood.DefRef.Open {
+                type_args.len() == 0u64
+            } else {
+                sc_callee_is_type(subject, callee, true, "Some")
+            }
+        }
+        _ => false
+    }
+}
+
+/// Whether `e` evaluates to a `Some` variant on normal completion (caller checks for early exits).
+priv fn expr_yields_some(subject: LintSubject, e: std.meta.Expr, mut budget: u64) -> bool {
+    let en = subject.def.exprs.len()
+    let cur = e
+    let steps = 0u64
+    loop {
+        if budget == 0u64 || steps >= MAX_LINT_DEPTH || cur.id >= en { return false }
+        budget -= 1u64
+        steps += 1u64
+        match subject.def.exprs[cur.id] {
+            std.meta.ExprNode.Block { has_tail: true, tail, .. } => { cur = tail }
+            std.meta.ExprNode.Let { body, .. }
+            | std.meta.ExprNode.Defer { body, .. }
+            | std.meta.ExprNode.Errdefer { body, .. }
+            | std.meta.ExprNode.Destructure { else_body: .None, body, .. } => { cur = body }
+            _ => return expr_is_some_ctor(subject, cur)
+        }
+    }
+}
+
+/// Whether `e` is a `try/catch` whose body checks cleanly in uncaught `mode` and whose every catch
+/// arm either checks cleanly or yields `Some` without an early exit.
+priv fn try_yields_some(subject: LintSubject, flow: Vec<u8>, mode: u8, e: std.meta.Expr, mut budget: u64) -> bool {
+    if budget == 0u64 || e.id >= subject.def.exprs.len() { return false }
+    let std.meta.ExprNode.Try { body, arms, .. } = subject.def.exprs[e.id] else { return false }
+    if arms.len() == 0u64 || !flow_checks_cleanly(ft_flow_read(flow, body, mode)) { return false }
+    for arm: std.meta.MatchArm in arms {
+        if budget == 0u64 { return false }
+        budget -= 1u64
+        let ab = try_arm_bits(flow, mode, arm)
+        if flow_checks_cleanly(ab) { continue }
+        if (ab & FT_FLOW_EXITS) != 0u8 || !expr_yields_some(subject, arm.body, mut budget) { return false }
+    }
+    true
+}
+
+/// Outer local unconditionally assigned a `Some` variant and left unclobbered by `arm.body`
+/// (caller checks that `arm` has no early exit). Rejects locals shadowed by `arm.pat` or `let`.
+priv fn arm_assigned_some_local(subject: LintSubject, arm: std.meta.MatchArm, mut cs: FtClobberState, mut budget: u64) -> Option<str> {
+    if budget == 0u64 { return .None }
+    let en = subject.def.exprs.len()
+    let pending: Vec<RethrowStep> = [.Expr { expr: arm.body }]
+    let shadowed: std.BTreeSet<str> = std.BTreeSet.new()
+    let tracked: Map<str, FtVal> = Map.new()
+    let found: Option<str> = .None
+    loop {
+        let cur = match next_rethrow_expr(subject.def.exprs, mut pending, mut budget) {
+            .Next { expr } => expr
+            .Done => break ()
+            .Exhausted => return .None
+        }
+        if cur.id >= en { return .None }
+        match subject.def.exprs[cur.id] {
+            std.meta.ExprNode.Block { stmts, has_tail, .. } => if stmts.len() > 0u64 || has_tail { pending.push(.Block { id: cur.id, next: 0u64 }) }
+            std.meta.ExprNode.Let { name: bound, value, body, .. } => {
+                if tracked.len() != 0u64 { ft_clobber_expr(subject, value, mut tracked, mut cs, mut budget) }
+                if !shadowed.contains(bound) { let _ = shadowed.insert(bound.clone()) }
+                pending.push(.Expr { expr: body })
+            }
+            std.meta.ExprNode.Assign { place, value } => {
+                let assigned: Option<str> = if place.id < en {
+                    match subject.def.exprs[place.id] {
+                        std.meta.ExprNode.Local { name } if !shadowed.contains(name) && expr_is_some_ctor(subject, value) => .Some(name.clone())
+                        _ => .None
+                    }
+                } else { .None }
+                match move assigned {
+                    .Some(name) => {
+                        tracked.clear()
+                        let _ = tracked.insert(name.clone(), FtVal.Bool { value: true })
+                        found = .Some(move name)
+                    }
+                    .None => if tracked.len() != 0u64 { ft_clobber_expr(subject, cur, mut tracked, mut cs, mut budget) }
+                }
+            }
+            _ => if tracked.len() != 0u64 { ft_clobber_expr(subject, cur, mut tracked, mut cs, mut budget) }
+        }
+    }
+    ft_unbind_pat(subject, arm.pat, mut tracked, 0u64, mut budget)
+    if tracked.len() == 0u64 { return .None }
+    found
+}
+
+/// Single outer local assigned `Some` by every non-checking catch arm of a `try/catch` whose body
+/// checks cleanly in uncaught `mode`.
+priv fn try_assigned_some_local(subject: LintSubject, flow: Vec<u8>, mode: u8, e: std.meta.Expr, mut cs: FtClobberState, mut budget: u64) -> Option<str> {
+    if budget == 0u64 || e.id >= subject.def.exprs.len() { return .None }
+    let std.meta.ExprNode.Try { body, arms, .. } = subject.def.exprs[e.id] else { return .None }
+    if arms.len() == 0u64 || !flow_checks_cleanly(ft_flow_read(flow, body, mode)) { return .None }
+    let target: Option<str> = .None
+    for arm: std.meta.MatchArm in arms {
+        if budget == 0u64 { return .None }
+        budget -= 1u64
+        let ab = try_arm_bits(flow, mode, arm)
+        if flow_checks_cleanly(ab) { continue }
+        if (ab & FT_FLOW_EXITS) != 0u8 { return .None }
+        let .Some(name) = arm_assigned_some_local(subject, arm, mut cs, mut budget) else { return .None }
+        if target is .Some(prev) {
+            if prev != name { return .None }
+        } else {
+            target = .Some(move name)
+        }
+    }
+    target
+}
+
+priv fn pat_is_irrefutable_some(pats: Vec<std.meta.PatNode>, pat: std.meta.Pat, mut budget: u64) -> bool {
+    if pat.id >= pats.len() { return false }
+    match pats[pat.id] {
+        std.meta.PatNode.Bare { name } => name == "Some"
+        std.meta.PatNode.Variant { variant, fields, .. } => {
+            if variant != "Some" { return false }
+            for f in fields {
+                if budget == 0u64 || f.pat.id >= pats.len() { return false }
+                budget -= 1u64
+                if !(pats[f.pat.id] is std.meta.PatNode.Wildcard | std.meta.PatNode.Bind { .. }) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn expr_is_some_rethrow(subject: LintSubject, flow: Vec<u8>, mode: u8, e: std.meta.Expr, name: str, mut budget: u64) -> bool {
+    let en = subject.def.exprs.len()
+    if e.id >= en { return false }
+    let std.meta.ExprNode.If { cond, then_branch, .. } = subject.def.exprs[e.id] else { return false }
+    if cond.id >= en { return false }
+    let std.meta.ExprNode.Is { base, pattern } = subject.def.exprs[cond.id] else { return false }
+    if base.id >= en { return false }
+    let std.meta.ExprNode.Local { name: base_name } = subject.def.exprs[base.id] else { return false }
+    base_name == name && flow_checks_cleanly(ft_flow_read(flow, then_branch, mode)) && pat_is_irrefutable_some(subject.def.pats, pattern, mut budget)
+}
+
+/// Whether the continuation starting at `start` unconditionally hits a check or
+/// `if <name> is .Some(..) { <check> }` before any early exit, shadowing, or potential clobber.
+priv fn pending_rethrows_some(subject: LintSubject, flow: Vec<u8>, mode: u8, start: RethrowStep, name: str, mut cs: FtClobberState, mut budget: u64) -> bool {
+    if budget == 0u64 { return false }
+    let en = subject.def.exprs.len()
+    let pending: Vec<RethrowStep> = [start]
+    let tracked: Map<str, FtVal> = Map.new()
+    let _ = tracked.insert(name.clone(), FtVal.Bool { value: true })
+    loop {
+        let .Next { expr: cur } = next_rethrow_expr(subject.def.exprs, mut pending, mut budget) else { break false }
+        if cur.id >= en { break false }
+        if expr_is_some_rethrow(subject, flow, mode, cur, name, mut budget) { break true }
+        let bits = ft_flow_read(flow, cur, mode)
+        if flow_checks_cleanly(bits) { break true }
+        match subject.def.exprs[cur.id] {
+            std.meta.ExprNode.Block { stmts, has_tail, .. } => if stmts.len() > 0u64 || has_tail { pending.push(.Block { id: cur.id, next: 0u64 }) }
+            std.meta.ExprNode.Let { name: bound, value, body, .. } => {
+                let vb = ft_flow_read(flow, value, mode)
+                if flow_checks_cleanly(vb) { break true }
+                if (vb & FT_FLOW_EXITS) != 0u8 { break false }
+                ft_clobber_expr(subject, value, mut tracked, mut cs, mut budget)
+                if tracked.len() == 0u64 || bound == name { break false }
+                pending.push(.Expr { expr: body })
+            }
+            std.meta.ExprNode.Destructure { value, else_body, pattern, body, .. } => {
+                let vb = ft_flow_read(flow, value, mode)
+                if flow_checks_cleanly(vb) { break true }
+                if (vb & FT_FLOW_EXITS) != 0u8 { break false }
+                ft_clobber_expr(subject, value, mut tracked, mut cs, mut budget)
+                if tracked.len() == 0u64 { break false }
+                if else_body is .Some(eb) {
+                    if !expr_is_assert_false(subject.def.exprs, eb) && !flow_checks_cleanly(ft_flow_read(flow, eb, mode)) { break false }
+                }
+                ft_unbind_pat(subject, pattern, mut tracked, 0u64, mut budget)
+                if tracked.len() == 0u64 { break false }
+                pending.push(.Expr { expr: body })
+            }
+            std.meta.ExprNode.Defer { action, body } => {
+                pending.push(.Expr { expr: action })
+                pending.push(.Expr { expr: body })
+            }
+            std.meta.ExprNode.Errdefer { action, body } => {
+                if (ft_flow_read(flow, action, mode) & FT_FLOW_EXITS) != 0u8 { break false }
+                pending.push(.Expr { expr: body })
+            }
+            _ => {
+                if (bits & FT_FLOW_EXITS) != 0u8 { break false }
+                ft_clobber_expr(subject, cur, mut tracked, mut cs, mut budget)
+                if tracked.len() == 0u64 { break false }
+            }
+        }
+    }
+}
+
+priv fn block_try_rethrows_some(subject: LintSubject, flow: Vec<u8>, mode: u8, block_id: u64, i: u64, mut cs: FtClobberState, mut budget: u64) -> bool {
+    let en = subject.def.exprs.len()
+    if budget == 0u64 || block_id >= en { return false }
+    let std.meta.ExprNode.Block { stmts, has_tail, .. } = subject.def.exprs[block_id] else { return false }
+    if i >= stmts.len() || (i + 1u64 >= stmts.len() && !has_tail) { return false }
+    let stmt = stmts[i]
+    if stmt.id >= en { return false }
+    let target: Option<str> = match subject.def.exprs[stmt.id] {
+        std.meta.ExprNode.Try { .. } => try_assigned_some_local(subject, flow, mode, stmt, mut cs, mut budget)
+        std.meta.ExprNode.Assign { place, value } if place.id < en => match subject.def.exprs[place.id] {
+            std.meta.ExprNode.Local { name } => if try_yields_some(subject, flow, mode, value, mut budget) { .Some(name.clone()) } else { .None }
+            _ => .None
+        }
+        _ => .None
+    }
+    let .Some(name) = target else { return false }
+    pending_rethrows_some(subject, flow, mode, .Block { id: block_id, next: i + 1u64 }, name, mut cs, mut budget)
+}
+
+/// Whether every run of `e` performs at least one check. Iterative post-order DFS with memoization
+/// (`0 = unseen`, `1 = visiting (cycle -> false)`, `2 = false`, `3 = true`), O(body size) and O(1) call stack.
+/// Tests that already pass the original check stay accepted unchanged; otherwise a `ConditionalAssert`
+/// suppression via `loop_entries` or deferred-rethrow `try/catch` requires the entire body `e` to check before any early
+/// `break`/`continue`/`return` (so neither an early exit inside the loop nor an early `break`/`return`
+/// before a nested constant-bound loop can bypass the check).
+priv fn ft_must_check(subject: LintSubject, e: std.meta.Expr, idx: CalleeSlotIndex, mut loop_entries: Option<Map<u32, FtBranch>>, mut scratch: Vec<u32>) -> bool {
+    let en = subject.def.exprs.len()
+    if e.id >= en || e.id > std.u32.MAX.to_u64() { return false }
+    let root = e.id.to_u32()
+    let state = Vec.filled<u8>(en, 0u8)
+    let stack: Vec<(u32, bool)> = [(root, false)]
+    let base = scratch.len()
+    let has_try = false
+    loop {
+        let (id, ready) = stack.pop() ?? break ()
+        let cur = id.to_u64()
+        if cur >= en { continue }
+        if !ready {
+            if state[cur] != 0u8 { continue }
+            match subject.def.exprs[cur] {
+                std.meta.ExprNode.Assert { .. }
+                | std.meta.ExprNode.Fail { .. }
+                | std.meta.ExprNode.Propagate { .. } => { state[cur] = 3u8; continue }
+                std.meta.ExprNode.Closure { .. } => { state[cur] = 2u8; continue }
+                std.meta.ExprNode.Call { callee, has_member, member, .. } if ft_call_is_check(subject, idx, id, callee, has_member, member) => { state[cur] = 3u8; continue }
+                _ => ()
+            }
+            state[cur] = 1u8
+            stack.push((id, true))
+            match subject.def.exprs[cur] {
+                std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+                    ft_push_if_unseen(state, en, else_branch, mut stack)
+                    ft_push_if_unseen(state, en, then_branch, mut stack)
+                    ft_push_if_unseen(state, en, cond, mut stack)
+                }
+                std.meta.ExprNode.Match { scrutinee, arms } => {
+                    for arm: std.meta.MatchArm in arms {
+                        ft_push_if_unseen(state, en, arm.body, mut stack)
+                        if arm.has_guard { ft_push_if_unseen(state, en, arm.guard, mut stack) }
+                    }
+                    ft_push_if_unseen(state, en, scrutinee, mut stack)
+                }
+                std.meta.ExprNode.Try { body, arms, .. } => {
+                    if arms.len() > 0u64 { has_try = true }
+                    for arm: std.meta.MatchArm in arms {
+                        ft_push_if_unseen(state, en, arm.body, mut stack)
+                        if arm.has_guard { ft_push_if_unseen(state, en, arm.guard, mut stack) }
+                    }
+                    ft_push_if_unseen(state, en, body, mut stack)
+                }
+                std.meta.ExprNode.Binary { op, lhs, .. } if op is std.meta.BinOp.And || op is std.meta.BinOp.Or => {
+                    ft_push_if_unseen(state, en, lhs, mut stack)
+                }
+                std.meta.ExprNode.FailValue { value, .. } => ft_push_if_unseen(state, en, value, mut stack)
+                std.meta.ExprNode.Errdefer { body, .. } => ft_push_if_unseen(state, en, body, mut stack)
+                std.meta.ExprNode.Destructure { value, else_body, body, .. } => {
+                    ft_push_if_unseen(state, en, body, mut stack)
+                    if else_body is .Some(eb) { ft_push_if_unseen(state, en, eb, mut stack) }
+                    ft_push_if_unseen(state, en, value, mut stack)
+                }
+                std.meta.ExprNode.For { each } => {
+                    ft_push_for_source(state, en, each.source, mut stack)
+                    let src_len = ft_for_source_len(subject, each.source)
+                    if src_len is FtForLen.Empty {
+                        if each.else_body is .Some(eb) { ft_push_if_unseen(state, en, eb, mut stack) }
+                    } else {
+                        ft_push_if_unseen(state, en, each.body, mut stack)
+                    }
+                }
+                std.meta.ExprNode.List { items, clause } => {
+                    for item: std.meta.ListItem in items { ft_push_list_item(state, en, item, mut stack) }
+                    if clause is Option.Some(cl) {
+                        ft_push_for_source(state, en, cl.source, mut stack)
+                        if !(ft_for_source_len(subject, cl.source) is FtForLen.Empty) {
+                            match cl.filter {
+                                Option.Some(flt) => ft_push_if_unseen(state, en, flt, mut stack)
+                                Option.None => ft_push_list_item(state, en, cl.body, mut stack)
+                            }
+                        }
+                    }
+                }
+                node => {
+                    scratch.truncate(base)
+                    blood.push_expr_children(mut scratch, node)
+                    for i: u64 in base..scratch.len() {
+                        let cid = scratch[i]
+                        let ci = cid.to_u64()
+                        if ci < en && state[ci] == 0u8 { stack.push((cid, false)) }
+                    }
+                    scratch.truncate(base)
+                }
+            }
+        } else {
+            let ok = match subject.def.exprs[cur] {
+                std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+                    ft_val(state, cond) || (ft_val(state, then_branch) && ft_val(state, else_branch))
+                }
+                std.meta.ExprNode.Match { scrutinee, arms } => {
+                    ft_val(state, scrutinee) || (for arm: std.meta.MatchArm in arms {
+                        if !(arm.has_guard && ft_val(state, arm.guard)) && !ft_val(state, arm.body) { break false }
+                    } else { true })
+                }
+                std.meta.ExprNode.Try { body, arms, .. } => {
+                    ft_val(state, body) && (for arm: std.meta.MatchArm in arms {
+                        if !(arm.has_guard && ft_val(state, arm.guard)) && !ft_val(state, arm.body) { break false }
+                    } else { true })
+                }
+                std.meta.ExprNode.Binary { op, lhs, .. } if op is std.meta.BinOp.And || op is std.meta.BinOp.Or => {
+                    ft_val(state, lhs)
+                }
+                std.meta.ExprNode.FailValue { value, .. } => ft_val(state, value)
+                std.meta.ExprNode.Errdefer { body, .. } => ft_val(state, body)
+                std.meta.ExprNode.Destructure { value, else_body, body, .. } => {
+                    let tail_ok = match else_body {
+                        // Synthesized `let assert` unconditionally checks the pattern match.
+                        .Some(eb) => expr_is_assert_false(subject.def.exprs, eb) || (ft_val(state, body) && ft_val(state, eb))
+                        .None => ft_val(state, body)
+                    }
+                    ft_val(state, value) || tail_ok
+                }
+                std.meta.ExprNode.For { each } => {
+                    let src_hit = ft_for_source_val(state, each.source)
+                    let src_len = ft_for_source_len(subject, each.source)
+                    let loop_hit = if src_len is FtForLen.Empty {
+                        match each.else_body {
+                            .Some(eb) => ft_val(state, eb)
+                            .None => false
+                        }
+                    } else {
+                        ft_val(state, each.body)
+                    }
+                    src_hit || loop_hit
+                }
+                std.meta.ExprNode.List { items, clause } => {
+                    let items_hit = for item: std.meta.ListItem in items {
+                        if ft_list_item_val(state, item) { break true }
+                    } else { false }
+                    if items_hit {
+                        true
+                    } else {
+                        match clause {
+                            Option.Some(cl) => {
+                                if ft_for_source_val(state, cl.source) {
+                                    true
+                                } else {
+                                    let src_len = ft_for_source_len(subject, cl.source)
+                                    if src_len is FtForLen.Empty {
+                                        false
+                                    } else {
+                                        match cl.filter {
+                                            Option.Some(flt) => ft_val(state, flt)
+                                            Option.None => ft_list_item_val(state, cl.body)
+                                        }
+                                    }
+                                }
+                            }
+                            Option.None => false
+                        }
+                    }
+                }
+                node => {
+                    scratch.truncate(base)
+                    blood.push_expr_children(mut scratch, node)
+                    let any = for i: u64 in base..scratch.len() {
+                        let ci = scratch[i].to_u64()
+                        if ci < en && state[ci] == 3u8 { break true }
+                    } else { false }
+                    scratch.truncate(base)
+                    any
+                }
+            }
+            state[cur] = if ok { 3u8 } else { 2u8 }
+        }
+    }
+    scratch.truncate(base)
+    if state[e.id] == 3u8 { return true }
+    if loop_entries is Option.None {
+        loop_entries = Option.Some(ft_collect_loop_entries(subject, e))
+    }
+    match loop_entries {
+        Option.Some(entries) => {
+            if entries.len() == 0u64 && !has_try { return false }
+            ft_flow_checks_before_exit(subject, e, idx, entries, mut scratch)
+        }
+        Option.None => false,
+    }
+}
+
+/// Bitmask flags for sleep-exempting layers active in a `provide` scope:
+/// - `FT_NOSLEEP_CLOCK`: fake-clock layers (`Clock.Fixed`, `Clock.Test`, `FixedClock`, canonical `std.sim.SimClock`)
+/// - `FT_NOSLEEP_DET_TASKS`: canonical `std.tasks.Tasks.Deterministic` (exempts `std.tasks.sleep` only)
+priv const FT_NOSLEEP_CLOCK: u8 = 1u8
+priv const FT_NOSLEEP_DET_TASKS: u8 = 2u8
+/// Bit stored in `seen[cur]` once `cur` has been emitted as a `SleepInTest` site.
+priv const FT_SLEEP_REPORTED: u8 = 16u8
+
+@derive(Copy)
+priv enum FtSlotName {
+    None,
+    Env { row: u64 },
+    Pres { idx: u64 },
+}
+
+@derive(Copy)
+priv enum FtSleepKind {
+    Clock,
+    Tasks,
+    RawOs,
+}
+
+@derive(Copy)
+priv struct FtSleepSite {
+    priv expr_id: u32
+    priv kind: FtSleepKind
+}
+
+@derive(Copy)
+priv struct FtProvideDelta {
+    priv set_mask: u8
+    priv clear_mask: u8
+}
+
+@derive(Copy)
+priv struct FtSleepFrame {
+    priv expr_id: u32
+    priv active_mask: u8
+}
+
+/// Locate the canonical name for `ref_` without allocating, preferring `subject.env.names` by
+/// target identity (including lineage handles) and falling back to `subject.presentation.slots`.
+@inline
+priv fn ft_locate_slot_name(subject: LintSubject, ref_: std.meta.Def) -> FtSlotName {
+    if ref_.id >= subject.def.refs.len() { return FtSlotName.None }
+    let blood.DefRef.External { slot } = subject.def.refs[ref_.id] else { return FtSlotName.None }
+    let si = slot.to_u64()
+    if si < subject.def.slots.len() && subject.def.slots[si].target == blood.zero_hash() {
+        return FtSlotName.None
+    }
+    if def_slot_env_row_in(subject.def, subject.env, slot) is Option.Some(row) {
+        if row < subject.env.names.len() { return FtSlotName.Env { row } }
+        return FtSlotName.None
+    }
+    match subject.presentation {
+        Option.Some(pres) => if si < pres.slots.len() { FtSlotName.Pres { idx: si } } else { FtSlotName.None }
+        Option.None => FtSlotName.None
+    }
+}
+
+@derive(Copy)
+priv enum FtSleepCallForm {
+    Direct,
+    Member,
+}
+
+/// Whether `Call { callee, has_member, member, .. }` targets a canonical sleep symbol.
+priv fn ft_call_is_sleep(subject: LintSubject, callee: std.meta.Def, has_member: bool, member: str) -> bool {
+    FtSleepKind.from_call(subject, callee, has_member, member) is .Some(_)
+}
+
+/// Whether canonical `name` lives under `std.os.` (raw OS sleep, never virtualized by Clock or Tasks layers).
+@inline
+priv fn ft_name_is_raw_os(name: str) -> bool {
+    str_starts_with_at(name, 0u64, "std.os.")
+}
+
+@inline
+priv fn FtSleepKind.from_member(owner: str) -> Option<FtSleepKind> {
+    if ft_name_is_raw_os(owner) {
+        .Some(.RawOs)
+    } else if owner == "std.tasks.Tasks" {
+        .Some(.Tasks)
+    } else if owner == "std.sys.Clock" {
+        .Some(.Clock)
+    } else {
+        .None
+    }
+}
+
+@inline
+priv fn FtSleepKind.from_direct(name: str) -> Option<FtSleepKind> {
+    if !leaf_eq(name, "sleep") {
+        .None
+    } else if ft_name_is_raw_os(name) {
+        .Some(.RawOs)
+    } else if name == "std.tasks.sleep" || name == "std.tasks.Tasks.sleep" {
+        .Some(.Tasks)
+    } else if name == "std.time.sleep" || name == "std.sys.Clock.sleep" {
+        .Some(.Clock)
+    } else {
+        .None
+    }
+}
+
+@inline
+priv fn FtSleepKind.from_name(name: str, form: FtSleepCallForm) -> Option<FtSleepKind> {
+    match form {
+        .Direct => FtSleepKind.from_direct(name)
+        .Member => FtSleepKind.from_member(name)
+    }
+}
+
+/// Classify a canonical sleep target so each exemption layer only suppresses the sleep family it
+/// virtualizes, returning `.None` for unrelated functions or methods named `sleep`:
+/// - `FtSleepKind.Tasks`: `std.tasks.sleep` / `std.tasks.Tasks.sleep` (virtualized ONLY by `std.tasks.Tasks.Deterministic`)
+/// - `FtSleepKind.Clock`: `std.sys.Clock.sleep` / `std.time.sleep` (virtualized ONLY by fake `Clock` layers)
+/// - `FtSleepKind.RawOs`: `std.os.*` `sleep` (never virtualized by either)
+priv fn FtSleepKind.from_ref(subject: LintSubject, target: std.meta.Def, form: FtSleepCallForm) -> Option<FtSleepKind> {
+    if target.id >= subject.def.refs.len() { return .None }
+    if subject.def.refs[target.id] is .SelfRef {
+        return FtSleepKind.from_name(subject.def_name, form)
+    }
+    match ft_locate_slot_name(subject, target) {
+        .Env { row } => FtSleepKind.from_name(subject.env.names[row], form)
+        .Pres { idx } => match subject.presentation {
+            .Some(pres) => FtSleepKind.from_name(pres.slots[idx], form)
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn FtSleepKind.from_call(subject: LintSubject, callee: std.meta.Def, has_member: bool, member: str) -> Option<FtSleepKind> {
+    if has_member {
+        if !leaf_eq(member, "sleep") { return .None }
+        FtSleepKind.from_ref(subject, callee, .Member)
+    } else {
+        FtSleepKind.from_ref(subject, callee, .Direct)
+    }
+}
+
+@inline
+priv fn ft_apply_provide_delta(active: u8, delta: FtProvideDelta) -> u8 {
+    (active & (~delta.clear_mask)) | delta.set_mask
+}
+
+/// Walk `e` in pre-order (iterative, O(body size)), tracking active `provide` sleep-exemption
+/// scopes and pushing every unexempted sleep site onto `out`.
+priv fn ft_collect_sleeps(subject: LintSubject, e: std.meta.Expr, mut scratch: Vec<u32>, mut out: Vec<FtSleepSite>) {
+    let en = subject.def.exprs.len()
+    if e.id >= en || e.id > std.u32.MAX.to_u64() { return }
+    let open_sleeps = Set.new<u32>()
+    for o: blood.Open in subject.open {
+        if o is blood.Open.DotCall { expr, member } && leaf_eq(member, "sleep") {
+            let _ = open_sleeps.insert(expr)
+        }
+    }
+    let has_open_sleeps = open_sleeps.len() != 0u64
+    let base = scratch.len()
+    let seen = Vec.filled<u8>(en, 0u8)
+    let stack: Vec<FtSleepFrame> = []
+    stack.push(FtSleepFrame { expr_id: e.id.to_u32(), active_mask: 0u8 })
+    loop {
+        let frame = stack.pop() ?? break ()
+        let cur = frame.expr_id.to_u64()
+        if cur >= en { continue }
+        let state_bit: u8 = 1u8 << (frame.active_mask & 3u8)
+        if (seen[cur] & state_bit) != 0u8 { continue }
+        seen[cur] = seen[cur] | state_bit
+        match subject.def.exprs[cur] {
+            std.meta.ExprNode.Provide { services, body } => {
+                if body.id < en && body.id <= std.u32.MAX.to_u64() {
+                    let delta = ft_nosleep_slots_delta(subject, services)
+                    let body_mask = ft_apply_provide_delta(frame.active_mask, delta)
+                    stack.push(FtSleepFrame { expr_id: body.id.to_u32(), active_mask: body_mask })
+                }
+                continue
+            }
+            std.meta.ExprNode.ProvideItems { items, body } => {
+                // Provider item expressions evaluate in the outer scope; only `body` runs under the new providers.
+                if body.id < en && body.id <= std.u32.MAX.to_u64() {
+                    let delta = ft_items_nosleep_delta(subject, items)
+                    let body_mask = ft_apply_provide_delta(frame.active_mask, delta)
+                    stack.push(FtSleepFrame { expr_id: body.id.to_u32(), active_mask: body_mask })
+                }
+                scratch.truncate(base)
+                for item: std.meta.ProvideItem in items {
+                    let arg_e = match item {
+                        std.meta.ProvideItem.Wiring { item: arg } => arg.value
+                        std.meta.ProvideItem.Service { layer, .. } => layer
+                    }
+                    if arg_e.id < en && arg_e.id <= std.u32.MAX.to_u64() {
+                        scratch.push(arg_e.id.to_u32())
+                    }
+                }
+                let cn = scratch.len() - base
+                for k: u64 in 0..cn {
+                    stack.push(FtSleepFrame { expr_id: scratch[base + cn - 1u64 - k], active_mask: frame.active_mask })
+                }
+                continue
+            }
+            std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
+                let open_sleep = has_open_sleeps && open_sleeps.contains(frame.expr_id)
+                let kind_opt: Option<FtSleepKind> = if open_sleep {
+                    if args.len() != 0u64
+                        && args[0].value.id < en
+                        && subject.def.exprs[args[0].value.id] is .Def { target } {
+                        FtSleepKind.from_ref(subject, target, .Member)
+                    } else {
+                        .None
+                    }
+                } else {
+                    FtSleepKind.from_call(subject, callee, has_member, member)
+                }
+                if kind_opt is .Some(kind) {
+                    let exempt = match kind {
+                        .Clock => (frame.active_mask & FT_NOSLEEP_CLOCK) != 0u8
+                        .Tasks => (frame.active_mask & FT_NOSLEEP_DET_TASKS) != 0u8
+                        .RawOs => false
+                    }
+                    if !exempt && (seen[cur] & FT_SLEEP_REPORTED) == 0u8 {
+                        seen[cur] = seen[cur] | FT_SLEEP_REPORTED
+                        out.push(FtSleepSite { expr_id: frame.expr_id, kind })
+                    }
+                }
+            }
+            _ => ()
+        }
+        scratch.truncate(base)
+        blood.push_expr_children(mut scratch, subject.def.exprs[cur])
+        let cn = scratch.len() - base
+        for k: u64 in 0..cn {
+            stack.push(FtSleepFrame { expr_id: scratch[base + cn - 1u64 - k], active_mask: frame.active_mask })
+        }
+    }
+    scratch.truncate(base)
+}
+
+/// Whether dotted path `name` equals `pair` or ends with `.` followed by `pair`, zero allocation.
+@inline
+priv fn ft_path_ends_with_pair(name: str, pair: str) -> bool {
+    if name.len < pair.len { return false }
+    let off = name.len - pair.len
+    (off == 0 || name.byte(off - 1) == '.') && str_eq_at(name, off, pair)
+}
+
+@inline
+priv fn ft_nosleep_name(name: str) -> u8 {
+    if leaf_eq(name, "FixedClock")
+        || ft_path_ends_with_pair(name, "Clock.Fixed")
+        || ft_path_ends_with_pair(name, "Clock.Test")
+        || name == "std.sim.SimClock" {
+        FT_NOSLEEP_CLOCK
+    } else if name == "std.tasks.Tasks.Deterministic" {
+        FT_NOSLEEP_DET_TASKS
+    } else {
+        0u8
+    }
+}
+
+/// Which sleep-exemption bits a provider name overrides when rebound in an inner `provide`.
+@inline
+priv fn ft_name_overrides_mask(name: str) -> u8 {
+    if name == "std.tasks.Tasks"
+        || name == "std.tasks.PoolTasks"
+        || name == "std.rt.OffPoolTasks" {
+        FT_NOSLEEP_DET_TASKS
+    } else if name == "std.sys.Clock"
+        || name == "std.sys.Clock.Live"
+        || name == "std.sys.Host"
+        || ft_path_ends_with_pair(name, "Clock.Live") {
+        FT_NOSLEEP_CLOCK
+    } else {
+        0u8
+    }
+}
+
+/// Sleep-exemption delta of `env` row `row` (inspecting `SigNode.Layer` services and
+/// `SigNode.Bundle` members up to bounded depth so inner custom `Tasks`/`Clock` layers clear outer
+/// `Tasks.Deterministic`/`Clock.Fixed` scopes and bundles preserve their member exemptions).
+priv fn ft_env_row_provide_delta(env: blood.Sigs, row: u64, depth: u32) -> FtProvideDelta {
+    let set_mask: u8 = if row < env.names.len() { ft_nosleep_name(env.names[row]) } else { 0u8 }
+    let clear_mask: u8 = if row < env.names.len() { ft_name_overrides_mask(env.names[row]) } else { 0u8 }
+    if depth >= 8u32 || row >= env.sig_count() || row > std.u32.MAX.to_u64() {
+        return FtProvideDelta { set_mask, clear_mask }
+    }
+    match env.sig_view(row).node {
+        blood.SigNode.Layer { services, .. } => {
+            let row_u = row.to_u32()
+            for svc_path in services {
+                if blood.row_from(env, row_u, svc_path) is Option.Some(svc_row) {
+                    let sru = svc_row.to_u64()
+                    if sru < env.names.len() {
+                        let sname = env.names[sru]
+                        if sname == "std.tasks.Tasks" { clear_mask = clear_mask | FT_NOSLEEP_DET_TASKS }
+                        else if sname == "std.sys.Clock" { clear_mask = clear_mask | FT_NOSLEEP_CLOCK }
+                    }
+                }
+            }
+            FtProvideDelta { set_mask, clear_mask }
+        }
+        blood.SigNode.Bundle => {
+            if row < env.edges.len() {
+                for edge in env.edges[row] {
+                    if edge is Option.Some(child) {
+                        let d = ft_env_row_provide_delta(env, child.to_u64(), depth + 1u32)
+                        set_mask = set_mask | d.set_mask
+                        clear_mask = clear_mask | d.clear_mask
+                    }
+                }
+            }
+            FtProvideDelta { set_mask, clear_mask }
+        }
+        _ => FtProvideDelta { set_mask, clear_mask }
+    }
+}
+
+/// Which sleep-exemption bits `slot` sets (`FT_NOSLEEP_CLOCK` for `Clock.Fixed`/`Clock.Test`/
+/// `FixedClock`, canonical `std.sim.SimClock`; `FT_NOSLEEP_DET_TASKS` for canonical `std.tasks.Tasks.Deterministic`) and clears
+/// (when overriding `std.tasks.Tasks` or `std.sys.Clock` in a nested `provide`).
+priv fn ft_slot_provide_delta(subject: LintSubject, slot: std.meta.Def) -> FtProvideDelta {
+    match ft_locate_slot_name(subject, slot) {
+        FtSlotName.Env { row } => ft_env_row_provide_delta(subject.env, row, 0u32)
+        FtSlotName.Pres { idx } => match subject.presentation {
+            Option.Some(pres) => FtProvideDelta {
+                set_mask: ft_nosleep_name(pres.slots[idx]),
+                clear_mask: ft_name_overrides_mask(pres.slots[idx]),
+            }
+            Option.None => FtProvideDelta { set_mask: 0u8, clear_mask: 0u8 }
+        }
+        FtSlotName.None => FtProvideDelta { set_mask: 0u8, clear_mask: 0u8 }
+    }
+}
+
+/// Sleep-exemption scope delta granted by `services` in a `Provide` node.
+priv fn ft_nosleep_slots_delta(subject: LintSubject, slots: Vec<std.meta.Def>) -> FtProvideDelta {
+    let set_mask: u8 = 0u8
+    let clear_mask: u8 = 0u8
+    for slot: std.meta.Def in slots {
+        let d = ft_slot_provide_delta(subject, slot)
+        set_mask = set_mask | d.set_mask
+        clear_mask = clear_mask | d.clear_mask
+    }
+    FtProvideDelta { set_mask, clear_mask }
+}
+
+/// Sleep-exemption scope delta granted by a `ProvideItems` list.
+priv fn ft_items_nosleep_delta(subject: LintSubject, items: Vec<std.meta.ProvideItem>) -> FtProvideDelta {
+    let set_mask: u8 = 0u8
+    let clear_mask: u8 = 0u8
+    for item: std.meta.ProvideItem in items {
+        let d = match item {
+            std.meta.ProvideItem.Wiring { item: arg } => ft_def_provide_delta(subject, arg.value)
+            std.meta.ProvideItem.Service { service, layer } => {
+                let sd = ft_slot_provide_delta(subject, service)
+                let ld = ft_def_provide_delta(subject, layer)
+                FtProvideDelta {
+                    set_mask: sd.set_mask | ld.set_mask,
+                    clear_mask: sd.clear_mask | ld.clear_mask,
+                }
+            }
+        }
+        set_mask = set_mask | d.set_mask
+        clear_mask = clear_mask | d.clear_mask
+    }
+    FtProvideDelta { set_mask, clear_mask }
+}
+
+/// Sleep-exemption scope delta of a provider expression (bare layer reference or direct call).
+priv fn ft_def_provide_delta(subject: LintSubject, e: std.meta.Expr) -> FtProvideDelta {
+    if e.id >= subject.def.exprs.len() { return FtProvideDelta { set_mask: 0u8, clear_mask: 0u8 } }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Def { target } => ft_slot_provide_delta(subject, target)
+        std.meta.ExprNode.Call { callee, has_member, .. } => {
+            if has_member { FtProvideDelta { set_mask: 0u8, clear_mask: 0u8 } }
+            else { ft_slot_provide_delta(subject, callee) }
+        }
+        _ => FtProvideDelta { set_mask: 0u8, clear_mask: 0u8 }
+    }
+}
+
+/// Run the three test rules `allowed_mask` leaves on over a `test` definition's body.
+/// `has_sleep_call` comes from the single flat `def.exprs` scan in `rules.blood`.
+priv fn check_fake_test(subject: LintSubject, body: std.meta.Expr, allowed_mask: RuleMask, has_sleep_call: bool, mut out: LintReport) {
+    let scratch: Vec<u32> = []
+    let check_assertless = rule_on(allowed_mask, RuleId.AssertlessTest)
+    let check_conditional = rule_on(allowed_mask, RuleId.ConditionalAssert)
+    if check_assertless || check_conditional {
+        let empty = callee_slot_index_empty()
+        let any = ft_has_any_check(subject, body, empty, mut scratch)
+        let loop_entries: Option<Map<u32, FtBranch>> = Option.None
+        let must = if any && check_conditional {
+            ft_must_check(subject, body, empty, mut loop_entries, mut scratch)
+        } else {
+            false
+        }
+        if !any || (check_conditional && !must) {
+            let idx = ft_check_callee_index(subject)
+            if idx.active {
+                if !any { any = ft_has_any_check(subject, body, idx, mut scratch) }
+                if any && check_conditional {
+                    must = ft_must_check(subject, body, idx, mut loop_entries, mut scratch)
+                }
+            }
+        }
+        if !any && check_assertless {
+            flag_finding(
+                mut out,
+                RuleId.AssertlessTest,
+                subject.def_name,
+                blood.Site.Whole,
+                "test `${subject.label()}` has no visible check: no `assert`, `fail`, `?`, same-file asserting helper, or check call (helpers in other files are not inspected)",
+                "assert the result here, or if a helper in another file asserts, move it into this file or start its name with `assert`, `expect`, `check`, or `verify`",
+            )
+        }
+        if any && check_conditional && !must {
+            flag_finding(
+                mut out,
+                RuleId.ConditionalAssert,
+                subject.def_name,
+                blood.Site.Whole,
+                "test `${subject.label()}` can pass without checking anything: every check sits in a branch some run skips",
+                "assert which branch runs (`assert x is P`), or fail in the other branches",
+            )
+        }
+    }
+    if has_sleep_call && rule_on(allowed_mask, RuleId.SleepInTest) {
+        let sites: Vec<FtSleepSite> = []
+        ft_collect_sleeps(subject, body, mut scratch, mut sites)
+        for site: FtSleepSite in sites {
+            let hint = match site.kind {
+                FtSleepKind.Tasks => "provide `std.tasks.Tasks.Deterministic`, or wait on the event itself"
+                FtSleepKind.Clock => "provide `std.sys.Clock.Fixed` or `std.sys.Clock.Test`, or wait on the event itself"
+                FtSleepKind.RawOs => "use `std.sys.Clock` with `std.sys.Clock.Fixed` or `std.sys.Clock.Test`, or wait on the event itself"
+            }
+            flag_finding(
+                mut out,
+                RuleId.SleepInTest,
+                subject.def_name,
+                blood.Site.Expr { id: site.expr_id },
+                "test `${subject.label()}` really sleeps: it is slow, and whatever it waits for can still be late",
+                hint,
+            )
+        }
+    }
+}

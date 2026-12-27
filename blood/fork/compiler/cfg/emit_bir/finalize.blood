@@ -1,0 +1,610 @@
+/// Post-emission block passes, call-mut indexing, view rewrites, and BIR type helpers for `emit_bir.blood`.
+/// Covers `remap_bir_blocks`, `fold_identity_tag_switches`, `cold_trap_tails_last`, `write_call_muts`, `write_view_*`, and `bir_*`.
+namespace blood.cfg;
+
+/// Map a surviving terminator target through `to_new`, trapping instead of indexing out of bounds
+/// or emitting a dropped (`std.u32.MAX`) sentinel as a live block id.
+priv fn remap_block_target(to_new: Vec<u32>, live_count: u64, target: u32) -> u32 {
+    let idx = target.to_u64()
+    assert target != std.u32.MAX && idx < to_new.len()
+    let mapped = to_new[idx]
+    assert mapped != std.u32.MAX && mapped.to_u64() < live_count
+    mapped
+}
+
+/// Reorder and/or compact `f.blocks` (and `f.counted.blocks`) to `order`, remapping every
+/// terminator target through `to_new` so block ids stay dense (`0..order.len()`).
+priv fn remap_bir_blocks(move f: compiler.BirFunction, order: Vec<u32>, to_new: Vec<u32>) -> compiler.BirFunction {
+    let k = order.len()
+    let blocks = Vec.with_capacity<compiler.BirBlock>(k)
+    for ni in 0..k {
+        let empty = compiler.BirBlock { id: 0, label: "", insts: [], term: compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.AssertionFailed, origin: Option.None }, loop_origin: Option.None }
+        let b = std.mem.replace<compiler.BirBlock>(mut f.blocks[order[ni].to_u64()], move empty)
+        let compiler.BirBlock { label, insts, term: old_term, loop_origin, .. } = move b
+        let term = match move old_term {
+            compiler.BirTerminator.Jump { target } => compiler.BirTerminator.Jump { target: remap_block_target(to_new, k, target) }
+            compiler.BirTerminator.Branch { cond, then_bb, else_bb, weights } => compiler.BirTerminator.Branch { cond, then_bb: remap_block_target(to_new, k, then_bb), else_bb: remap_block_target(to_new, k, else_bb), weights }
+            compiler.BirTerminator.Switch { discr, discr_ty, cases, default_bb } => {
+                for c in mut cases { c.block = remap_block_target(to_new, k, c.block) }
+                compiler.BirTerminator.Switch { discr, discr_ty, cases, default_bb: remap_block_target(to_new, k, default_bb) }
+            }
+            compiler.BirTerminator.Return { value, origin } => compiler.BirTerminator.Return { value, origin }
+            compiler.BirTerminator.Trap { kind, origin } => compiler.BirTerminator.Trap { kind, origin }
+            compiler.BirTerminator.Interrupt { origin } => compiler.BirTerminator.Interrupt { origin }
+        }
+        // `loop_origin` is a source `ExprId` (not a `BlockId`), so keep it unchanged across reordering.
+        blocks.push(compiler.BirBlock { id: ni.to_u32(), label, insts, term, loop_origin })
+    }
+    let counted = std.mem.replace<Option<compiler.FnOwnership>>(mut f.counted, Option.None)
+    if move counted is Option.Some(own) {
+        let compiler.FnOwnership { regs, slots, blocks: old_counts } = move own
+        let counts = Vec.with_capacity<compiler.BlockOwnership>(k)
+        for ni in 0..k {
+            counts.push(std.mem.replace<compiler.BlockOwnership>(mut old_counts[order[ni].to_u64()], compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: [] }))
+        }
+        f.counted = Option.Some(compiler.FnOwnership { regs, slots, blocks: counts })
+    }
+    f.blocks = blocks
+    f
+}
+
+priv struct IdentityTagFold {
+    priv discr: u32
+    priv discr_sc: compiler.BirScalar
+    priv dst_slot: u32
+    priv dst_sc: compiler.BirScalar
+    priv join_bb: u32
+    priv changes: Vec<compiler.SlotChange>
+}
+
+priv fn slot_changes_eq(a: Vec<compiler.SlotChange>, b: Vec<compiler.SlotChange>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].slot != b[i].slot { return false }
+        let same = match (a[i].state, b[i].state) {
+            (compiler.SlotState.Uninit, compiler.SlotState.Uninit)
+            | (compiler.SlotState.Init, compiler.SlotState.Init)
+            | (compiler.SlotState.Maybe, compiler.SlotState.Maybe) => true
+            _ => false
+        }
+        if !same { return false }
+    }
+    true
+}
+
+priv fn block_has_dead_on_entry(f: compiler.BirFunction, bi: u64) -> bool {
+    match f.counted {
+        Option.Some(own) => bi < own.blocks.len() && own.blocks[bi].dead_on_entry.len() != 0
+        Option.None => false
+    }
+}
+
+priv fn block_has_stack_fn(b: compiler.BirBlock) -> bool {
+    for inst in b.insts { if inst.op is compiler.BirOp.MakeStackFn { return true } }
+    false
+}
+
+/// Whether every dead-use entry in `row` names only `allowed` (so dropping `row` when folding away
+/// the defining instruction cannot silently drop a kill for any other register).
+priv fn inst_dead_subset_of(row: compiler.InstOwnership, allowed: u32) -> bool {
+    for r in row.dead_uses { if r != allowed { return false } }
+    for r in row.single_use_dead { if r != allowed { return false } }
+    true
+}
+
+/// Match an exhaustive `Switch` on `ExtractEnumTag` whose every variant arm `0..nv-1` (after at
+/// most 4 empty jump trampolines) stores that exact unsigned integer literal into one scalar slot
+/// and jumps to the same join block, with the synthetic empty `AssertionFailed` unmatched default.
+/// Matches the shape `std.meta.derive_eq`/`derive_ord`'s `enum_tag` emits without altering `Def`.
+priv fn identity_tag_switch_plan(m: compiler.BirModule, f: compiler.BirFunction, bi: u64) -> Option<IdentityTagFold> {
+    let blk = f.blocks[bi]
+    let compiler.BirTerminator.Switch { discr, discr_ty, cases, default_bb } = blk.term else { return Option.None }
+    if blk.insts.len() == 0 { return Option.None }
+    let compiler.BirOp.ExtractEnumTag { dst, enum_hash, .. } = blk.insts[blk.insts.len() - 1].op else { return Option.None }
+    if dst != discr || discr.to_u64() >= f.reg_types.len() { return Option.None }
+    if !compiler.is_int(discr_ty) || compiler.is_signed_int(discr_ty) { return Option.None }
+    let dty_i = f.reg_types[discr.to_u64()].to_u64()
+    if dty_i >= m.types.len() || !compiler.node_has_scalar(m.types[dty_i], discr_ty) { return Option.None }
+    let Option.Some(er) = compiler.enum_at(m, enum_hash) else { return Option.None }
+    let nv = m.enums[er.to_u64()].variants.len()
+    if nv < 2 || cases.len() != nv { return Option.None }
+    let nb = f.blocks.len()
+    let dbi = default_bb.to_u64()
+    if dbi >= nb || f.blocks[dbi].insts.len() != 0 { return Option.None }
+    if !(f.blocks[dbi].term is compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.AssertionFailed, origin: Option.None }) { return Option.None }
+    let seen = Vec.filled<bool>(nv, false)
+    let has_arm = false
+    let dst_slot: u32 = 0
+    let dst_sc = discr_ty
+    let join_bb: u32 = 0
+    let changes: Vec<compiler.SlotChange> = []
+    for ci in 0..nv {
+        let cv = cases[ci].case
+        if cv >= nv || seen[cv] { return Option.None }
+        seen[cv] = true
+        let cur = cases[ci].block.to_u64()
+        let hops: u64 = 0
+        while cur < nb && f.blocks[cur].insts.len() == 0 {
+            if hops >= 4 || cur == bi || block_has_dead_on_entry(f, cur) { return Option.None }
+            let compiler.BirTerminator.Jump { target } = f.blocks[cur].term else { return Option.None }
+            cur = target.to_u64()
+            hops += 1
+        }
+        if cur >= nb || cur == bi || block_has_dead_on_entry(f, cur) { return Option.None }
+        let arm = f.blocks[cur]
+        if arm.insts.len() != 2 { return Option.None }
+        let i0 = arm.insts[0]; let i1 = arm.insts[1]
+        if i0.ownership is Option.Some || i1.ownership is Option.Some { return Option.None }
+        let compiler.BirOp.Const { dst: cr, value: compiler.BirLiteral.Scalar { scalar: c_sc, bits } } = i0.op else { return Option.None }
+        if bits != cv { return Option.None }
+        let compiler.BirOp.StorePlace { place, src } = i1.op else { return Option.None }
+        if src != cr || place.projections.len() != 0 { return Option.None }
+        let compiler.BirTerminator.Jump { target: jbb } = arm.term else { return Option.None }
+        if jbb.to_u64() >= nb || jbb.to_u64() == bi || jbb.to_u64() == cur { return Option.None }
+        if f.counted is Option.Some(own) {
+            let ob = own.blocks[cur]
+            if ob.insts.len() != 2 || ob.insts[0].changes.len() != 0 || ob.insts[0].unused_def is Option.Some || ob.insts[1].unused_def is Option.Some { return Option.None }
+            if ob.insts[0].dead_uses.len() != 0 || ob.insts[0].single_use_dead.len() != 0 || !inst_dead_subset_of(ob.insts[1], cr) { return Option.None }
+            if has_arm && !slot_changes_eq(ob.insts[1].changes, changes) { return Option.None }
+            if !has_arm { changes = ob.insts[1].changes.clone() }
+        }
+        if !has_arm {
+            has_arm = true; dst_slot = place.root; dst_sc = c_sc; join_bb = jbb
+        } else if place.root != dst_slot || compiler.scalar_tag(c_sc) != compiler.scalar_tag(dst_sc) || jbb != join_bb {
+            return Option.None
+        }
+    }
+    let dsi = dst_slot.to_u64()
+    if dsi >= f.slots.len() || !compiler.is_int(dst_sc) || compiler.is_signed_int(dst_sc) { return Option.None }
+    let sty = f.slots[dsi].ty.to_u64()
+    if sty >= m.types.len() || !compiler.node_has_scalar(m.types[sty], dst_sc) { return Option.None }
+    if f.counted is Option.Some(own) && (own.slots[dsi].borrowed || own.slots[dsi].needs_zero) { return Option.None }
+    Option.Some(IdentityTagFold { discr, discr_sc: discr_ty, dst_slot, dst_sc, join_bb, changes })
+}
+
+/// Collapse exhaustive identity enum-tag switches into a direct store of the extracted tag, then
+/// merge single-predecessor continuations of folded blocks and drop dead arm/unmatched blocks.
+/// Keeps derived `Eq` on fieldless enums a single trap-free Tier-0 leaf block instead of `~4N`
+/// blocks with an unmatched `Trap`, while preserving relative block order for `s2_cold_last_order`.
+priv fn fold_identity_tag_switches(m: compiler.BirModule, move f: compiler.BirFunction) -> compiler.BirFunction {
+    let nb = f.blocks.len()
+    if f.budget is Option.Some || nb < 3 || m.enums.len() == 0 { return f }
+    if f.counted is Option.Some(own) && own.blocks.len() != nb { return f }
+    let has_switch = for bi in 0..nb { if f.blocks[bi].term is compiler.BirTerminator.Switch { break true } } else { false }
+    if !has_switch { return f }
+    let folded = Vec.filled<bool>(nb, false)
+    let changed = false
+    for bi in 0..nb {
+        let Option.Some(p) = identity_tag_switch_plan(m, f, bi) else { continue }
+        let store_src = p.discr
+        let cast_added = false
+        if compiler.scalar_tag(p.discr_sc) != compiler.scalar_tag(p.dst_sc) {
+            let kind = if compiler.bit_width(p.dst_sc) < compiler.bit_width(p.discr_sc) { compiler.BirCastKind.IntTrunc } else { compiler.BirCastKind.IntExtendUnsigned }
+            let src_ty = f.reg_types[p.discr.to_u64()]
+            let dst_ty = f.slots[p.dst_slot.to_u64()].ty
+            let cast_r = f.reg_types.len().to_u32()
+            f.reg_types.push(dst_ty)
+            f.blocks[bi].insts.push(write_inst(compiler.BirOp.Cast { dst: cast_r, src_ty, dst_ty, kind, src: p.discr }, Option.None, Option.None))
+            store_src = cast_r
+            cast_added = true
+        }
+        f.blocks[bi].insts.push(write_inst(compiler.BirOp.StorePlace { place: compiler.BirPlace { root: p.dst_slot, projections: [] }, src: store_src }, Option.None, Option.None))
+        f.blocks[bi].term = compiler.BirTerminator.Jump { target: p.join_bb }
+        let counted = std.mem.replace<Option<compiler.FnOwnership>>(mut f.counted, Option.None)
+        if move counted is Option.Some(own) {
+            if cast_added {
+                own.regs.push(compiler.RcFlags { borrowed: false, needs_zero: false })
+                own.blocks[bi].insts.push(ls_no_rc())
+            }
+            own.blocks[bi].insts.push(compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: p.changes })
+            f.counted = Option.Some(own)
+        }
+        folded[bi] = true
+        changed = true
+    }
+    if !changed { return f }
+    let reach = ls_reach(f, 0u32, Option.None)
+    let preds = Vec.filled<u32>(nb, 0u32)
+    for u in 0..nb {
+        if !reach[u] { continue }
+        for to in compiler.successors(f.blocks[u].term) {
+            let v = to.to_u64()
+            if v < nb { preds[v] += 1u32 }
+        }
+    }
+    for bi in 0..nb {
+        if !reach[bi] || !folded[bi] { continue }
+        loop {
+            let compiler.BirTerminator.Jump { target } = f.blocks[bi].term else { break () }
+            let ti = target.to_u64()
+            if ti == 0 || ti == bi || ti >= nb || !reach[ti] || preds[ti] != 1u32 { break () }
+            if f.blocks[bi].loop_origin is Option.Some || f.blocks[ti].loop_origin is Option.Some { break () }
+            if f.blocks[ti].term is compiler.BirTerminator.Trap || block_has_stack_fn(f.blocks[ti]) || block_has_dead_on_entry(f, ti) { break () }
+            let empty = compiler.BirBlock { id: 0, label: "", insts: [], term: compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.AssertionFailed, origin: Option.None }, loop_origin: Option.None }
+            let tb = std.mem.replace<compiler.BirBlock>(mut f.blocks[ti], move empty)
+            let compiler.BirBlock { insts: t_insts, term: t_term, .. } = move tb
+            for inst in move t_insts { f.blocks[bi].insts.push(move inst) }
+            f.blocks[bi].term = move t_term
+            let counted = std.mem.replace<Option<compiler.FnOwnership>>(mut f.counted, Option.None)
+            if move counted is Option.Some(own) {
+                let t_own = std.mem.replace<compiler.BlockOwnership>(mut own.blocks[ti], compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: [] })
+                for oi in move t_own.insts { own.blocks[bi].insts.push(move oi) }
+                f.counted = Option.Some(own)
+            }
+            reach[ti] = false
+        }
+    }
+    let to_new = Vec.filled<u32>(nb, std.u32.MAX)
+    let order = Vec.with_capacity<u32>(nb)
+    for bi in 0..nb {
+        if reach[bi] {
+            to_new[bi] = order.len().to_u32()
+            order.push(bi.to_u32())
+        }
+    }
+    remap_bir_blocks(move f, order, to_new)
+}
+
+/// A trap block is the body's cold tail: it never returns, so it earns no place on the hot path.
+/// Bodies are emitted in block order, so moving every trap-only block after the rest keeps hot
+/// loops straight-line and their code off the trap's cache lines. The permutation keeps ids dense
+/// (`blocks[i].id == i` is the verifier's own rule) and reads every terminator target through the
+/// same map, so each edge still names the block it named before and dominance is unchanged.
+priv fn cold_trap_tails_last(move f: compiler.BirFunction) -> compiler.BirFunction {
+    let n = f.blocks.len()
+    if n < 2 { return f }
+    let seen_trap = false
+    let needs_move = for bi in 1..n {
+        if f.blocks[bi].term is compiler.BirTerminator.Trap { seen_trap = true }
+        else if seen_trap { break true }
+    } else { false }
+    if !needs_move { return f }
+    let to_new = Vec.filled(n, 0u32)
+    let order = Vec.with_capacity<u32>(n)
+    for bi in 0..n {
+        if bi == 0 || !(f.blocks[bi].term is compiler.BirTerminator.Trap) {
+            to_new[bi] = order.len().to_u32()
+            order.push(bi.to_u32())
+        }
+    }
+    for bi in 1..n {
+        if f.blocks[bi].term is compiler.BirTerminator.Trap {
+            to_new[bi] = order.len().to_u32()
+            order.push(bi.to_u32())
+        }
+    }
+    remap_bir_blocks(move f, order, to_new)
+}
+
+priv const CALL_MUT_INLINE_LIMIT: u64 = 8u64
+priv const MUT_PATH_HASH_SEED: u64 = std.hash.FNV_BASIS
+priv const MUT_PATH_HASH_MULT: u64 = 0xd134_2543_de82_ef95u64
+
+@derive(Eq, std.Hash, Copy)
+priv struct CallMutSlot { priv callee_at: u64, priv arg: u64 }
+
+priv struct PathIndex {
+    priv buckets: Vec<u64>
+    priv hashes: Vec<u64>
+}
+
+priv struct CallMutIndex {
+    priv callees: Map<u32, u64> = Map.new()
+    priv arg_sets: Map<CallMutSlot, u64> = Map.new()
+    priv path_sets: Vec<PathIndex> = []
+}
+
+@inline @overflow(wrap)
+priv fn mut_path_mix(h: u64, x: u64) -> u64 { (h ^ x) * MUT_PATH_HASH_MULT }
+
+@inline @overflow(wrap)
+priv fn mut_path_hash_finish(h: u64) -> u64 { h ^ (h >> 32) }
+
+/// Convert one path step into its BIR form, or None where the tracked prefix ends.
+@inline
+priv fn path_step_to_bir_mut(step: blood.PathStep) -> Option<compiler.BirMutStep> {
+    match step {
+        blood.PathStep.Field { index } => Option.Some(compiler.BirMutStep.Field { field_idx: index.to_u64() })
+        blood.PathStep.VariantField { variant, index } => Option.Some(compiler.BirMutStep.Variant { variant_idx: variant, field_idx: index.to_u64() })
+        blood.PathStep.Element | blood.PathStep.Deref | blood.PathStep.UnionField => Option.None
+    }
+}
+
+@inline @overflow(wrap)
+priv fn mut_path_hash_mix_step(h: u64, step: compiler.BirMutStep) -> u64 {
+    match step {
+        compiler.BirMutStep.Field { field_idx } => mut_path_mix(mut_path_mix(h, 1u64), field_idx)
+        compiler.BirMutStep.Variant { variant_idx, field_idx } => mut_path_mix(mut_path_mix(mut_path_mix(h, 2u64), variant_idx.to_u64()), field_idx)
+    }
+}
+
+@overflow(wrap)
+priv fn mut_path_hash_steps(steps: Vec<blood.PathStep>, plen: u64) -> u64 {
+    let h = mut_path_mix(MUT_PATH_HASH_SEED, plen)
+    for k in 0..plen {
+        match path_step_to_bir_mut(steps[k]) {
+            Option.Some(step) => { h = mut_path_hash_mix_step(h, step) }
+            Option.None => break
+        }
+    }
+    mut_path_hash_finish(h)
+}
+
+@overflow(wrap)
+priv fn mut_path_hash_bir(steps: Vec<compiler.BirMutStep>) -> u64 {
+    let n = steps.len()
+    let h = mut_path_mix(MUT_PATH_HASH_SEED, n)
+    for k in 0..n { h = mut_path_hash_mix_step(h, steps[k]) }
+    mut_path_hash_finish(h)
+}
+
+@inline
+priv fn mut_path_prefix_len(steps: Vec<blood.PathStep>) -> u64 {
+    let n = steps.len()
+    let len: u64 = 0
+    while len < n {
+        if path_step_to_bir_mut(steps[len]) is Option.None { break }
+        len += 1
+    }
+    len
+}
+
+@inline
+priv fn mut_path_matches(existing: Vec<compiler.BirMutStep>, steps: Vec<blood.PathStep>, plen: u64) -> bool {
+    if existing.len() != plen { return false }
+    for k in 0..plen {
+        match path_step_to_bir_mut(steps[k]) {
+            Option.Some(step) => if step != existing[k] { return false }
+            Option.None => return false
+        }
+    }
+    true
+}
+
+@inline
+priv fn path_index_place(mut buckets: Vec<u64>, k: u64, h: u64) {
+    let mask = buckets.len() - 1
+    let slot = h & mask
+    while buckets[slot] != 0u64 { slot = (slot + 1) & mask }
+    buckets[slot] = k + 1
+}
+
+priv fn path_index_init(at: u64, j: u64, paths: Vec<Vec<compiler.BirMutStep>>, mut index: CallMutIndex) {
+    let buckets = Vec.filled<u64>(32, 0u64)
+    let hashes = Vec.with_capacity<u64>(paths.len())
+    for k in 0..paths.len() {
+        let h = mut_path_hash_bir(paths[k])
+        hashes.push(h)
+        path_index_place(mut buckets, k, h)
+    }
+    let sid = index.path_sets.len()
+    index.path_sets.push(PathIndex { buckets, hashes })
+    index.arg_sets.insert(CallMutSlot { callee_at: at, arg: j }, sid)
+}
+
+priv fn path_index_insert(mut ps: PathIndex, k: u64, h: u64) {
+    ps.hashes.push(h)
+    if ps.hashes.len() * 2 >= ps.buckets.len() {
+        let nb = Vec.filled<u64>(ps.buckets.len() * 2, 0u64)
+        for p in 0..ps.hashes.len() { path_index_place(mut nb, p, ps.hashes[p]) }
+        ps.buckets = move nb
+    } else {
+        path_index_place(mut ps.buckets, k, h)
+    }
+}
+
+priv fn write_call_mut_add_steps(at: u64, j: u64, steps: Vec<blood.PathStep>, plen: u64, mut paths: Vec<Vec<compiler.BirMutStep>>, mut index: CallMutIndex) {
+    if paths.len() <= CALL_MUT_INLINE_LIMIT {
+        for k in 0..paths.len() { if mut_path_matches(paths[k], steps, plen) { return } }
+        paths.push(write_mut_path(steps, plen))
+        if paths.len() == CALL_MUT_INLINE_LIMIT + 1 { path_index_init(at, j, paths, mut index) }
+        return
+    }
+    let Option.Some(sid) = index.arg_sets.lookup(CallMutSlot { callee_at: at, arg: j }) else { return }
+    let h = mut_path_hash_steps(steps, plen)
+    let mask = index.path_sets[sid].buckets.len() - 1
+    let slot = h & mask
+    loop {
+        let entry = index.path_sets[sid].buckets[slot]
+        if entry == 0u64 { break () }
+        let p = entry - 1
+        if index.path_sets[sid].hashes[p] == h && mut_path_matches(paths[p], steps, plen) { return }
+        slot = (slot + 1) & mask
+    }
+    let k = paths.len()
+    paths.push(write_mut_path(steps, plen))
+    path_index_insert(mut index.path_sets[sid], k, h)
+}
+
+priv fn write_call_mut_op(env: WriteEnv, n_env_ops: u64, i: u64, key: u32, conventions: Vec<blood.Binder>, mut out: Vec<compiler.BirCallMut>, mut index: CallMutIndex) {
+    let at = if out.len() <= CALL_MUT_INLINE_LIMIT {
+        for k in 0..out.len() { if out[k].callee == key { break k } } else { out.len() }
+    } else {
+        index.callees.lookup(key) ?? out.len()
+    }
+    if at == out.len() {
+        out.push(compiler.BirCallMut { callee: key, args: [] })
+        if out.len() == CALL_MUT_INLINE_LIMIT + 1 {
+            index.callees.reserve(16)
+            for k in 0..out.len() { index.callees.insert(out[k].callee, k) }
+        } else if out.len() > CALL_MUT_INLINE_LIMIT + 1 {
+            index.callees.insert(key, at)
+        }
+    }
+    let need = conventions.len()
+    while need > 0 && !(conventions[need - 1] is blood.Binder.Mut) { need -= 1 }
+    if need == 0 { return }
+    if out[at].args.len() < need {
+        out[at].args.reserve(need - out[at].args.len())
+        while out[at].args.len() < need { out[at].args.push(Vec.new<Vec<compiler.BirMutStep>>()) }
+    }
+    let has_env = i < n_env_ops
+    let n_changed = if has_env { env.ops[i].changed.len() } else { 0 }
+    for j in 0..need {
+        if !(conventions[j] is blood.Binder.Mut) { continue }
+        if has_env && j < n_changed && env.ops[i].changed[j] is Option.Some(value) {
+            for vi in 0..value.len() {
+                let plen = mut_path_prefix_len(value[vi])
+                write_call_mut_add_steps(at, j, value[vi], plen, mut out[at].args[j], mut index)
+            }
+        } else {
+            write_call_mut_add_steps(at, j, [], 0, mut out[at].args[j], mut index)
+        }
+    }
+}
+
+/// What each direct callee may change below its `mut` arguments, merged over every call to it: a
+/// call that does not know an argument's changes makes it whole (the empty path).
+priv fn write_call_muts(env: WriteEnv, g: Cfg) -> Vec<compiler.BirCallMut> {
+    let out: Vec<compiler.BirCallMut> = []
+    let n_refs = env.call_refs.len()
+    if n_refs == 0 { return out }
+    let n_ops = g.ops.rows.len()
+    let n_env_ops = env.ops.len()
+    let index = CallMutIndex {}
+    let keys = env.call_refs.keys_view()
+    let vals = env.call_refs.values_view()
+    let prev: u64 = 0
+    let sorted = for c in 0..n_refs {
+        let idx = blood.Ordinal.index(keys[c])
+        if c > 0 && idx <= prev { break false }
+        prev = idx
+    } else { true }
+    if sorted {
+        for c in 0..n_refs {
+            let i = blood.Ordinal.index(keys[c])
+            if i >= n_ops { break }
+            let Op.Call { callee, conventions, .. } = g.ops.rows[i] else { continue }
+            if callee is blood.Callee.Local { continue }
+            if i < n_env_ops && env.ops[i].extern_call is Option.Some { continue }
+            write_call_mut_op(env, n_env_ops, i, vals[c], conventions, mut out, mut index)
+        }
+    } else {
+        for i in 0..n_ops {
+            let Op.Call { callee, conventions, .. } = g.ops.rows[i] else { continue }
+            if callee is blood.Callee.Local { continue }
+            if i < n_env_ops && env.ops[i].extern_call is Option.Some { continue }
+            let Option.Some(key) = env.call_refs.lookup(blood.Ordinal.of(i)) else { continue }
+            write_call_mut_op(env, n_env_ops, i, key, conventions, mut out, mut index)
+        }
+    }
+    out
+}
+
+/// A callee-changed path's valid prefix (`0..plen`) as BIR steps; an index, deref or union field
+/// ends the prefix in `mut_path_prefix_len`, so all below it counts.
+priv fn write_mut_path(steps: Vec<blood.PathStep>, plen: u64) -> Vec<compiler.BirMutStep> {
+    if plen == 0 { return [] }
+    let out = Vec.with_capacity<compiler.BirMutStep>(plen)
+    for i in 0..plen { match path_step_to_bir_mut(steps[i]) {
+        Option.Some(step) => out.push(step)
+        Option.None => break
+    } }
+    out
+}
+
+/// A load of a `view T` place into a `T` register reads through the view: the deref goes on
+/// the load and on its ownership access together, so the two always name one place.
+priv fn write_view_read_in_place(env: WriteEnv, regs: Vec<u32>, mut inst: compiler.BirInst) {
+    let (dst, elem) = match inst.op {
+        compiler.BirOp.LoadPlace { dst, place } => {
+            let n = place.projections.len()
+            if n == 0 && place.root.to_u64() >= env.header.slots.len() { return }
+            let pty = if n == 0 { env.header.slots[place.root.to_u64()].ty } else { compiler.projection_ty(place.projections[n - 1]) }
+            if pty.to_u64() >= env.module.types.len() || dst.to_u64() >= regs.len() { return }
+            let compiler.BirTypeNode.View { elem } = env.module.types[pty.to_u64()] else { return }
+            if !compiler.same_bir_ty(env.module, regs[dst.to_u64()], elem) { return }
+            (dst, elem)
+        }
+        _ => return
+    }
+    let (needs_access, read_loan): (bool, Option<u32>) = match inst.ownership {
+        Option.Some(own) => match own {
+            compiler.OwnershipOp.Read { loan, .. } => (true, Option.Some(loan))
+            compiler.OwnershipOp.Copy => (true, Option.None)
+            compiler.OwnershipOp.Take | compiler.OwnershipOp.CopyReg | compiler.OwnershipOp.Lend
+            | compiler.OwnershipOp.LendValue | compiler.OwnershipOp.End | compiler.OwnershipOp.Fill
+            | compiler.OwnershipOp.Replace | compiler.OwnershipOp.Drop | compiler.OwnershipOp.DropValue
+            | compiler.OwnershipOp.ScopeEnd | compiler.OwnershipOp.BeginEdit | compiler.OwnershipOp.CommitEdit => return
+        }
+        Option.None => (false, Option.None)
+    }
+    let compiler.BirOp.LoadPlace { place: at, .. } = std.mem.replace<compiler.BirOp>(mut inst.op, compiler.BirOp.ContractBegin) else { return }
+    at.projections.push(compiler.BirProj.Deref { elem_ty: elem, mutable: false })
+    if needs_access {
+        let access = compiler.BirMem.Root { at: at.clone() }
+        inst.ownership = match read_loan {
+            Option.Some(loan) => Option.Some(compiler.OwnershipOp.Read { dst, access, loan })
+            Option.None => Option.Some(compiler.OwnershipOp.Copy { dst, access })
+        }
+    }
+    inst.op = compiler.BirOp.LoadPlace { dst, place: at }
+}
+
+/// A `view str` function returning a `str` register lends it whole (`0..len`). Only a register
+/// the return does not free may be lent: an owned one would be released under its own view.
+priv fn write_view_return(env: WriteEnv, plan: Plan, mut regs: Vec<u32>, mut flags: Vec<compiler.RcFlags>, mut out: WriteBlock, move term: compiler.BirTerminator) -> compiler.BirTerminator fails { WriteGap } {
+    let compiler.BirTerminator.Return { value, origin } = term else { return term }
+    let v = value.to_u64()
+    if v >= regs.len() || !(env.module.types[regs[v].to_u64()] is compiler.BirTypeNode.Str) { return term }
+    if v >= plan.temps.flags.len() || plan.temps.flags[v].kind.own is TempOwn.Owned { fail WriteGap.Shape }
+    let u64_ty: u32 = for ti in 0..env.module.types.len() { if env.module.types[ti] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 } { break ti.to_u32() } } else { fail WriteGap.Shape }
+    let len_r = regs.len().to_u32(); let zero_r = len_r + 1; let view_r = len_r + 2
+    regs.push(u64_ty); regs.push(u64_ty); regs.push(env.header.return_type)
+    let plain = compiler.RcFlags { borrowed: false, needs_zero: false }
+    flags.push(plain); flags.push(plain); flags.push(plain)
+    write_push(mut out, write_inst(compiler.BirOp.StrLen { dst: len_r, src: value }, Option.None, origin), write_count(OpTempPlan {}, []))
+    write_push(mut out, write_inst(compiler.BirOp.Const { dst: zero_r, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: 0 } }, Option.None, origin), write_count(OpTempPlan {}, []))
+    let last = compiler.InstOwnership { dead_uses: [value], single_use_dead: [], unused_def: Option.None, changes: [] }
+    write_push(mut out, write_inst(compiler.BirOp.StrSlice { dst: view_r, src: value, start: zero_r, end: len_r, bounds: compiler.Bounds.Checked }, Option.None, origin), move last)
+    compiler.BirTerminator.Return { value: view_r, origin }
+}
+
+priv fn bir_types_is_view_str(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    ty.to_u64() < types.len() && match types[ty.to_u64()] {
+        compiler.BirTypeNode.View { elem } => elem.to_u64() < types.len() && types[elem.to_u64()] is compiler.BirTypeNode.Str
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+        | compiler.BirTypeNode.Struct | compiler.BirTypeNode.Enum | compiler.BirTypeNode.Tuple
+        | compiler.BirTypeNode.Array | compiler.BirTypeNode.Slice | compiler.BirTypeNode.Str
+        | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Fn | compiler.BirTypeNode.Closure
+        | compiler.BirTypeNode.Simd | compiler.BirTypeNode.Mut | compiler.BirTypeNode.RuntimeCell => false
+    }
+}
+
+priv fn bir_types_is_text(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    (ty.to_u64() < types.len() && types[ty.to_u64()] is compiler.BirTypeNode.Str) || bir_types_is_view_str(types, ty)
+}
+
+pub fn bir_is_view_str(m: compiler.BirModule, ty: u32) -> bool { bir_types_is_view_str(m.types, ty) }
+
+priv fn bir_is_text(m: compiler.BirModule, ty: u32) -> bool { bir_types_is_text(m.types, ty) }
+
+/// Returns the field type at `index` for `m.types[ty]` when it is a `Tuple` or `Struct` (`def` resolved via `compiler.struct_at` in `m.structs`), or `.None` if another kind, absent, or out of range.
+pub fn bir_struct_field_ty(m: compiler.BirModule, ty: u32, index: u64) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return Option.None }
+    match m.types[ty.to_u64()] {
+        compiler.BirTypeNode.Tuple { items } => if index < items.len() { Option.Some(items[index]) } else { Option.None }
+        compiler.BirTypeNode.Struct { def } => match compiler.struct_at(m, def) {
+            Option.Some(si) => {
+                let s = si.to_u64()
+                if index < m.structs[s].fields.len() { Option.Some(m.structs[s].fields[index].ty) } else { Option.None }
+            }
+            Option.None => Option.None
+        }
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+        | compiler.BirTypeNode.Enum | compiler.BirTypeNode.Array | compiler.BirTypeNode.Slice
+        | compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Fn
+        | compiler.BirTypeNode.Closure | compiler.BirTypeNode.Simd | compiler.BirTypeNode.View
+        | compiler.BirTypeNode.Mut | compiler.BirTypeNode.RuntimeCell => Option.None
+    }
+}
+
+/// Returns the field type at `index` for `variant` of enum `def` (resolved via `compiler.enum_at` in `m.enums`, not a row index), or `.None` if absent or out of range.
+pub fn bir_variant_field_ty(m: compiler.BirModule, def: u32, variant: u32, index: u64) -> Option<u32> {
+    let ei = compiler.enum_at(m, def) ?? return Option.None
+    let e = ei.to_u64()
+    if variant.to_u64() >= m.enums[e].variants.len() { return Option.None }
+    if index < m.enums[e].variants[variant.to_u64()].fields.len() {
+        Option.Some(m.enums[e].variants[variant.to_u64()].fields[index].ty)
+    } else { Option.None }
+}

@@ -1,0 +1,588 @@
+namespace bsqlite;
+
+// Frozen pkg/bsqlite/mem_tests.blood at 5b84331d: its 10 "public" consumer tests from
+// frozen_test_ledger.json, verbatim, with the same-file helpers they (or another
+// public file) use, verbatim. The ledger names an island
+// witness for every internal test.
+
+// ---- memory ceilings: what a query reads and what it holds ----
+// Each pin is fail-first against the batch executor it replaced: a projection used to
+// pull every overflow page of a row it never printed, and `ORDER BY ... LIMIT k` used
+// to hold every scanned row before sorting. The fixtures are real sqlite3 files (the
+// embedded `FIXTURE_BASIC`), patched only where a byte has to point at a bad page.
+
+priv fn mem_fixture(b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_bytes(b)
+    v
+}
+
+/// Runs one query over the bytes at `/m.db`.
+priv fn mem_run(sql: str) -> Outcome needs { std.sys.Fs } fails { Error } {
+    let p: Pager = Pager.open("/m.db")?
+    // every exit, a failed `?` included, closes the descriptor
+    defer Pager.close(move p)
+    let s: Schema = load_schema(mut p)?
+    let q: Query = parse_select(sql)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    execute(mut p, mut q, s, mut out)?
+}
+
+priv fn mem_sql(sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let p: Pager = Pager.open("/m.db")?
+    defer Pager.close(move p)
+    let s: Schema = load_schema(mut p)?
+    let q: Query = parse_select(sql)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    let _ = execute(mut p, mut q, s, mut out)?
+    out.to_str() ?? "<bad>"
+}
+
+/// The failure text of one query, or `"ok"`.
+priv fn mem_error(sql: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = mem_sql(sql)?
+        "ok"
+    } catch { e => error_text(e) }
+}
+
+// Adapted helper: the frozen Pager's page_size and usable fields are the
+// island's page_size(p) and usable(p) accessors.
+/// A copy of `FIXTURE_BASIC` whose overflowing cell points at page 65535, a page no
+/// file of this size has. Reading that row's blob must fail; reading any other column
+/// of it must not even look.
+priv fn mem_broken_overflow() -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let v: Vec<u8> = mem_fixture(FIXTURE_BASIC)
+    let wrote: bool = try { std.sys.Fs.write("/m0.db", v)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { fail Error.Io }
+    let p: Pager = Pager.open("/m0.db")?
+    defer Pager.close(move p)
+    let s: Schema = load_schema(mut p)?
+    let ti: u64 = match s.table_index("t") { .Some(x) => x, .None => 0 }
+    let root: u32 = s.tables[ti].root
+    let pagebuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(page_size(p))
+    page_into(mut p, root, mut pagebuf)?
+    let page: [u8] = pagebuf.view_of()
+    let hdr: u64 = page_header_off(root)
+    let n: u64 = page_ncells(page, hdr)?
+    let at: u64 = 0
+    let found: bool = false
+    let i: u64 = 0
+    while i < n {
+        let cell: TableCell = table_leaf_cell(page, page_cell_off(page, hdr, i)?, usable(p))?
+        if cell.local < cell.total {
+            // the 4-byte next-page link sits right after the local payload
+            at = (root.to_u64() - 1) * page_size(p) + cell.payload_off + cell.local
+            found = true
+        }
+        i += 1
+    }
+    let ps: u64 = page_size(p)
+    if !found { fail Error.Corrupt }
+    let _ = ps
+    // page 65535 is past the end of a 13-page file
+    v[at] = 0
+    v[at + 1] = 0
+    v[at + 2] = 0xff
+    v[at + 3] = 0xff
+    v
+}
+
+test "a projection that needs no payload column never reads an overflow page" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_BASIC))?
+        let base: str = mem_sql("SELECT a FROM t ORDER BY a")?
+        assert base == "-9223372036854775808\n-3\n1\n2\n7\n8\n9\n9223372036854775807\n"
+        // the same file with the overflow chain of row 5 pointing at no page at all:
+        // `a` is the rowid, so the answer must not change by one byte
+        let broken: Vec<u8> = mem_broken_overflow()?
+        std.sys.Fs.write("/m.db", broken)?
+        let got: str = mem_sql("SELECT a FROM t ORDER BY a")?
+        assert got == base
+        // the blob column itself still walks that chain, and it now points nowhere
+        assert mem_error("SELECT b FROM t") == "unexpected end of file"
+        // a small row needs no chain at all
+        assert mem_error("SELECT c FROM t WHERE a = 1") == "ok"
+        // the overflowing row's REAL sits past its 2,000-byte text: that one does
+        assert mem_error("SELECT c FROM t WHERE a = 7") == "unexpected end of file"
+    }
+}
+
+test "and the same query over the intact file still prints every row" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_BASIC))?
+        let got: str = mem_sql("SELECT a, b FROM t ORDER BY a")?
+        assert got.contains("alpha")
+        assert mem_run("SELECT a FROM t")?.rows == 8
+    }
+}
+
+test "a bounded ORDER BY keeps only LIMIT plus OFFSET rows" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_BASIC))?
+        // eight rows, one kept: a batch sort would have held all eight
+        let one: Outcome = mem_run("SELECT a FROM t ORDER BY a+0 LIMIT 1")?
+        assert one.rows == 1
+        assert one.peak_rows == 1
+        let two: Outcome = mem_run("SELECT a FROM t ORDER BY a+0 DESC LIMIT 2 OFFSET 1")?
+        assert two.rows == 2
+        assert two.peak_rows == 3
+        // the cap never changes which rows come out
+        let got: str = mem_sql("SELECT a FROM t ORDER BY a+0 DESC LIMIT 3")?
+        assert got == "9223372036854775807\n9\n8\n"
+    }
+}
+
+test "a plain WHERE streams its rows and holds none of them" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_BASIC))?
+        let res: Outcome = mem_run("SELECT a FROM t WHERE a > 0")?
+        assert res.rows == 6
+        assert res.peak_rows == 0
+        let got: str = mem_sql("SELECT a FROM t WHERE a > 0")?
+        assert got == "1\n2\n7\n8\n9\n9223372036854775807\n"
+    }
+}
+
+test "the payload a query must hold is only what it compares, sorts or groups" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_BASIC))?
+        let p: Pager = Pager.open("/m.db")?
+        defer Pager.close(move p)
+        let s: Schema = load_schema(mut p)?
+        let ti: u64 = match s.table_index("t") { .Some(x) => x, .None => 0 }
+        let t: TableRef = TableRef {
+            cols: s.tables[ti].cols.view_of(),
+            rowid_alias: s.tables[ti].rowid_alias,
+            root: s.tables[ti].root,
+        }
+        // `a` is the rowid alias, so a bare projection needs no payload at all
+        let one: Query = parse_select("SELECT a FROM t")?
+        bind_query(mut one, t)?
+        assert one.need_cmp == 0
+        // comparing `b` (a TEXT column) must hold its bytes
+        let two: Query = parse_select("SELECT a FROM t WHERE b LIKE 'a%'")?
+        bind_query(mut two, t)?
+        assert two.need_cmp == 2
+        // A computed key materializes its row; native rowid order can stream it.
+        let three: Query = parse_select("SELECT b FROM t ORDER BY a+0")?
+        bind_query(mut three, t)?
+        assert three.need_cmp == 2
+    }
+}
+
+test "a LIMIT whose OFFSET is past any run answers without wrapping" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_BASIC))?
+        // The maximum signed OFFSET must never be added to a signed LIMIT.
+        let res: Outcome = mem_run("SELECT a FROM t ORDER BY a LIMIT 5 OFFSET 9223372036854775807")?
+        assert res.rows == 0
+        let got: str = mem_sql("SELECT a FROM t ORDER BY a LIMIT 5 OFFSET 9223372036854775807")?
+        assert got == ""
+    }
+}
+
+test "a REAL column past an overflow prefix still prints as REAL" {
+    provide { std.sys.MemFs } {
+        // `x` sits after a 4,000-byte text, past the assembled prefix: its value is an
+        // integer serial on disk and must still read back as `5.0`, never `5`
+        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_REAL))?
+        let got: str = mem_sql("SELECT x FROM r")?
+        assert got == "5.0\n"
+    }
+}
+
+test "LIMIT stops before the next leaf even when that leaf is corrupt" {
+    provide { std.sys.MemFs } {
+        let bytes: Vec<u8> = mem_fixture(FIXTURE_BASIC)
+        // Replace the root with a two-child branch. The original leaf becomes
+        // its left child; the right child has an invalid page type.
+        let first: u64 = 512
+        let usable: u64 = first - bytes[20].to_u64()
+        let divider: u64 = usable - 13
+        bytes.push_bytes(FIXTURE_BASIC[512..1024])
+        bytes.append_move(h_zero_page(512, 0))
+        h_put_be32(mut bytes, 28, 15)
+        for i in first..(first + 512) { bytes[i] = 0 }
+        bytes[first] = PAGE_INTERIOR_TABLE
+        h_put_be16(mut bytes, first + 3, 1)
+        h_put_be16(mut bytes, first + 5, divider.to_u16())
+        h_put_be32(mut bytes, first + 8, 15)
+        h_put_be16(mut bytes, first + 12, divider.to_u16())
+        h_put_be32(mut bytes, first + divider, 14)
+        bytes[first + divider + 4] = 0xbf
+        for i in (first + divider + 5)..(first + usable) { bytes[i] = 0xff }
+        std.sys.Fs.write("/m.db", bytes)?
+        let p: Pager = Pager.open("/m.db")?
+        defer Pager.close(move p)
+        let s: Schema = load_schema(mut p)?
+        assert s.tables[0].root == 2
+        let start: u64 = p.requests
+        let q: Query = parse_select("SELECT a FROM t LIMIT 1")?
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let result: Outcome = execute(mut p, mut q, s, mut out)?
+        assert result.rows == 1 && p.requests == start + 2
+        assert out.view_of().eq(b"-9223372036854775808\n")
+        assert mem_error("SELECT a FROM t") == "corrupt page, cell, or record"
+    }
+}
+
+test "a repeated rowid pointer and a freeblock cycle are clean errors" {
+    provide { std.sys.MemFs } {
+        let bytes: Vec<u8> = mem_fixture(FIXTURE_BASIC)
+        bytes[522] = bytes[520]
+        bytes[523] = bytes[521]
+        std.sys.Fs.write("/m.db", bytes)?
+        assert mem_error("SELECT a FROM t") == "corrupt page, cell, or record"
+        let bad: Vec<u8> = mem_fixture(FIXTURE_BASIC)
+        h_put_be16(mut bad, 513, 480)
+        h_put_be16(mut bad, 512 + 480, 480)
+        h_put_be16(mut bad, 512 + 482, 4)
+        std.sys.Fs.write("/m.db", bad)?
+        assert mem_error("SELECT a FROM t") == "corrupt page, cell, or record"
+    }
+}
+
+test "a clipped projection can advance, revisit a REAL, and rewind the overflow chain" {
+    provide { std.sys.MemFs } {
+        // r.big has 445 local z's followed by seven 512-byte pages.
+        // Terminate in the first overflow page. r.x is the final byte.
+        let image = mem_fixture(FIXTURE_REAL)
+        image[2 * 512 + 4 + 19] = 0
+        std.sys.Fs.write("/m.db", image)?
+        let p = Pager.open("/m.db")?
+        defer Pager.close(move p)
+        let schema = load_schema(mut p)?
+        let before = p.requests
+        let q = parse_select("SELECT big,x,x,big,x FROM r")?
+        let out = std.bytes.Bytes.new()
+        let _ = execute(mut p, mut q, schema, mut out)?
+        let z = Vec.filled(445 + 19, 'z')
+        let text = std.text.from_utf8_slice(z.view_of())?
+        assert out.to_str()? == "$text\t5.0\t5.0\t$text\t5.0\n"
+        // Root once, overflow twice (one backward projection).
+        assert p.requests == before + 1 + 2 * 7
+    }
+}
+
+priv fn mem_repeat_str(n: u64, ch: u8) -> str {
+    let out = ""
+    let unit = match ch {
+        'a' => "a", 'b' => "b", 'd' => "d", 'k' => "k", 'm' => "m",
+        'p' => "p", 'q' => "q", 'r' => "r", 'x' => "x", 'y' => "y",
+        'Y' => "Y", 'Z' => "Z", _ => "?",
+    }
+    for _ in 0..n { out.push(unit) }
+    out
+}
+
+test "predicate scratch is cleared before projection and aggregation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_REAL))?
+        // Each expression is MAX_BUFFERED_RECORD / 2 + 1 (33,554,433 bytes); together they
+        // exceed 64 MiB if predicate scratch survives into projection or aggregation.
+        assert mem_sql("SELECT length(zeroblob(33554433)) FROM r WHERE length(zeroblob(33554433)) = 33554433")? == "33554433\n"
+        assert mem_sql("SELECT length(zeroblob(33554433)) FROM r WHERE length(zeroblob(33554433)) = 33554433 ORDER BY a+0")? == "33554433\n"
+        assert mem_sql("SELECT count(length(zeroblob(33554433))) FROM r WHERE length(zeroblob(33554433)) = 33554433")? == "1\n"
+        assert mem_sql("SELECT length(zeroblob(33554433)) FROM r WHERE length(zeroblob(33554433)) = 0")? == ""
+        // A single expression above 64 MiB still hits ResourceLimit.
+        assert (try mem_sql("SELECT length(zeroblob(67108865)) FROM r")) is .Err(.ResourceLimit)
+        assert (try mem_sql("SELECT length(zeroblob(33554433)) + length(zeroblob(33554433)) FROM r")) is .Err(.ResourceLimit)
+        assert (try mem_sql("SELECT a FROM r WHERE length(zeroblob(33554433)) + length(zeroblob(33554433)) > 0")) is .Err(.ResourceLimit)
+    }
+}
+
+test "push_span reuses numeric scratch across spilled widths, boundaries, and rows" {
+    provide { std.sys.MemFs } {
+        let db: Database = Database.open_writer("/sp.db", "")?
+        let setup = try {
+            let _ = db.exec("CREATE TABLE sp(id INTEGER PRIMARY KEY, a TEXT, i8 INTEGER, b TEXT, fv REAL, i2 INTEGER, i1 INTEGER, rf REAL, i6 INTEGER, c TEXT)")?
+            // Varying middle padding places i8 across the local/overflow boundary on row 1
+            // and spreads 8-, 6-, 2-, and 1-byte fields across overflow pages on later rows.
+            let _ = db.exec("INSERT INTO sp VALUES(1, printf('%.500c', 'a'), -9223372036854775807, printf('%.4076c', 'b'), -123456.789, -12345, -42, 7, 140737488355327, printf('%.8c', 'c'))")?
+            let _ = db.exec("INSERT INTO sp VALUES(2, printf('%.500c', 'a'), 9223372036854775807, printf('%.4084c', 'b'), 3.25, 32000, 12, -9, -140737488355328, printf('%.4c', 'c'))")?
+            let _ = db.exec("INSERT INTO sp VALUES(3, printf('%.4200c', 'a'), 0, printf('%.128c', 'b'), -0.5, 1, 0, 1, 4611686018427387903, '')")?
+        }
+        Database.close(move db)
+        if setup is .Err(e) { fail e }
+        let p: Pager = Pager.open("/sp.db")?
+        defer Pager.close(move p)
+        let s: Schema = load_schema(mut p)?
+        let q_stream: Query = parse_select("SELECT i8, fv, i2, i1, rf, i6, i1, i8 FROM sp")?
+        let out_stream: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = execute(mut p, mut q_stream, s, mut out_stream)?
+        let q_mat: Query = parse_select("SELECT i8, fv, i2, i1, rf, i6, i1, i8 FROM sp ORDER BY id+0")?
+        let out_mat: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = execute(mut p, mut q_mat, s, mut out_mat)?
+        let got_stream: str = out_stream.to_str() ?? "<bad>"
+        let got_mat: str = out_mat.to_str() ?? "<bad>"
+        assert got_stream == got_mat
+        let want: str = "-9223372036854775807\t-123456.789\t-12345\t-42\t7.0\t140737488355327\t-42\t-9223372036854775807\n9223372036854775807\t3.25\t32000\t12\t-9.0\t-140737488355328\t12\t9223372036854775807\n0\t-0.5\t1\t0\t1.0\t4611686018427387903\t0\t0\n"
+        assert got_stream == want
+    }
+}
+
+test "skip_proj skips placeholder OutRow allocation in emit, emit_join_row, and UNION ALL" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/sp_skip.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE a(x INT); CREATE TABLE b(y INT); INSERT INTO a VALUES(1),(2),(3),(4); INSERT INTO b VALUES(10),(20),(30);")?
+
+        // 1. Direct emit() check: skipped rows allocate 0 OutRows and 0 retained bytes.
+        let q: Query = parse_select("SELECT 1, 2, 3")?
+        let empty_cols: [ColSpec; 0] = []
+        let tref = TableRef { cols: empty_cols, rowid_alias: .None, root: 0 }
+        bind_query(mut q, tref)?
+        q.stream = false
+        q.offset = 5
+        q.skip_proj = 5
+        q.limit = .Some(2)
+        let acc = accumulator(q, false)
+        let out = Output.memory()
+        let row = RowView { table: tref, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [], sql: SqlState {} }
+        acc.results.retained = MAX_RETAINED - 1
+        for i in 0u64..5u64 {
+            let want = i + 1
+            emit(mut db.session.pager, q, row, no_tail(), mut acc, mut out)?
+            assert acc.seen == want && acc.results.rows.len() == 0 && acc.results.skipped == want && !acc.stopped
+        }
+        acc.results.retained = 0
+        emit(mut db.session.pager, q, row, no_tail(), mut acc, mut out)?
+        assert acc.results.rows.len() == 1 && !acc.stopped
+        emit(mut db.session.pager, q, row, no_tail(), mut acc, mut out)?
+        assert acc.results.rows.len() == 2 && acc.results.skipped == 5 && acc.stopped
+
+        // 2. Direct emit_join_row() fast-path check: skipped rows allocate 0 OutRows and stop at offset + limit.
+        let jq: Query = parse_select("SELECT 1, 2")?
+        bind_query(mut jq, tref)?
+        jq.stream = false
+        jq.offset = 4
+        jq.skip_proj = 4
+        jq.limit = .Some(1)
+        let jacc = accumulator(jq, false)
+        let tuple = Tuple {
+            values: [Val.Int(42), Val.Int(99)],
+            bytes: std.bytes.Bytes.new(),
+            key: std.bytes.Bytes.new(),
+            fast: true,
+            skip_filter: true,
+            direct_cols: [0u32, 1u32],
+        }
+        jacc.results.retained = MAX_RETAINED - 1
+        for i in 0u64..4u64 {
+            let want = i + 1
+            emit_join_row(mut db.session.pager, jq, tref, tuple, mut jacc, mut out)?
+            assert jacc.seen == want && jacc.results.rows.len() == 0 && jacc.results.skipped == want && !jacc.stopped
+        }
+        jacc.results.retained = 0
+        emit_join_row(mut db.session.pager, jq, tref, tuple, mut jacc, mut out)?
+        assert jacc.results.rows.len() == 1 && jacc.results.skipped == 4 && jacc.results.retained == 144 && jacc.stopped
+
+        // 3. End-to-end join OFFSET + LIMIT and UNION ALL across arms and VALUES.
+        let jr = db.query("SELECT a.x, b.y FROM a, b LIMIT 2 OFFSET 9")?
+        assert jr.rows.len() == 2 && jr.outcome.peak_rows <= 2
+        let je = db.query("SELECT a.x, b.y FROM a, b LIMIT 2 OFFSET 99")?
+        assert je.rows.len() == 0 && je.outcome.peak_rows == 0
+        let jh = db.query("SELECT a.x, b.y FROM a, b LIMIT 2 OFFSET 9223372036854775807")?
+        assert jh.rows.len() == 0 && jh.outcome.peak_rows == 0
+
+        let jst = db.prepare("SELECT a.x, b.y FROM a, b LIMIT ?1 OFFSET ?2")?
+        let jres: Result<(), Error> = try {
+            jst.bind(1, .Int(2))?; jst.bind(2, .Int(10))?
+            let c1 = 0u64
+            while jst.step(mut db)? == .Row { c1 += 1 }
+            assert c1 == 2
+            jst.reset(mut db)?
+            jst.bind(1, .Int(5))?; jst.bind(2, .Int(11))?
+            let c2 = 0u64
+            while jst.step(mut db)? == .Row { c2 += 1 }
+            assert c2 == 1
+        }
+        checked_finish(move jst, mut db)?
+        if jres is .Err(e) { fail e }
+
+        let ua = db.query("SELECT x FROM a UNION ALL SELECT y FROM b UNION ALL SELECT x + 100 FROM a LIMIT 3 OFFSET 5")?
+        assert ua.rows.len() == 3
+        assert ua.rows[0].vals[0] is .Int(20i64)
+        assert ua.rows[1].vals[0] is .Int(30i64)
+        assert ua.rows[2].vals[0] is .Int(101i64)
+
+        let ua_vals = db.query("VALUES(1),(2) UNION ALL VALUES(3),(4) UNION ALL SELECT 5 LIMIT 2 OFFSET 3")?
+        assert ua_vals.rows.len() == 2
+        assert ua_vals.rows[0].vals[0] is .Int(4i64)
+        assert ua_vals.rows[1].vals[0] is .Int(5i64)
+
+        let ua_past = db.query("SELECT x FROM a UNION ALL SELECT y FROM b LIMIT 2 OFFSET 50")?
+        assert ua_past.rows.len() == 0
+
+        let ua_nolim = db.query("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT -1 OFFSET 1")?
+        assert ua_nolim.rows.len() == 2
+        assert ua_nolim.rows[0].vals[0] is .Int(2i64)
+        assert ua_nolim.rows[1].vals[0] is .Int(3i64)
+    }
+}
+
+test "length of an overflowing blob reads only the record header" {
+    provide { std.sys.MemFs } {
+        {
+            let w = Database.open_writer("/blob_len.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("""
+                CREATE TABLE f(id INTEGER PRIMARY KEY, b BLOB NOT NULL);
+                INSERT INTO f(b) VALUES (zeroblob(200000)), (zeroblob(200000)), (zeroblob(200000)), (zeroblob(200000));
+                CREATE TABLE mix(id INTEGER PRIMARY KEY, v, tail TEXT);
+                INSERT INTO mix VALUES (1, zeroblob(100000), 'after-blob');
+                INSERT INTO mix VALUES (2, x'', 'empty');
+                INSERT INTO mix VALUES (3, replace(hex(zeroblob(5000)), '00', char(233)), 'utf8');
+                INSERT INTO mix VALUES (4, 'abc' || char(0) || hex(zeroblob(5000)), 'nul');
+                INSERT INTO mix VALUES (5, NULL, 'null');
+                INSERT INTO mix VALUES (6, 12345, 'int');
+                INSERT INTO mix VALUES (7, 1.5, 'real');
+                CREATE TABLE wr(k INTEGER PRIMARY KEY, b BLOB NOT NULL) WITHOUT ROWID;
+                INSERT INTO wr VALUES (1, zeroblob(100000));
+            """)?
+        }
+
+        // Aggregate sum(length(b)) over 800 KB of overflowing blobs reads no overflow pages.
+        {
+            let db = Database.open("/blob_len.db")?
+            defer Database.close(move db)
+            let r0 = db.session.pager.requests
+            let b0 = db.session.pager.bytes_read
+            let rel = db.query("SELECT sum(length(b)) FROM f")?
+            let read_reqs = db.session.pager.requests - r0
+            let read_bytes = db.session.pager.bytes_read - b0
+            assert rel.rows.len() == 1 && rel.rows[0].vals[0] is .Int(800000i64)
+            assert read_reqs <= 16 && read_bytes < 65536
+        }
+
+        // Direct projection, filter, ORDER BY, and prepared pull all skip blob overflow pages.
+        {
+            let db = Database.open("/blob_len.db")?
+            defer Database.close(move db)
+            let b0 = db.session.pager.bytes_read
+            let rel = db.query("SELECT length(b) FROM f ORDER BY id DESC")?
+            assert rel.rows.len() == 4 && rel.rows[0].vals[0] is .Int(200000i64)
+            let flt = db.query("SELECT id FROM f WHERE length(b) = 200000 ORDER BY id")?
+            assert flt.rows.len() == 4 && flt.rows[3].vals[0] is .Int(4i64)
+            let st = db.prepare("SELECT length(b) FROM f")?
+            let count: u64 = 0
+            let sres = try {
+                while st.step(mut db)? is .Row {
+                    assert st.column(0)? is .Int(200000i64)
+                    count += 1
+                }
+            }
+            checked_finish(move st, mut db)?
+            if sres is .Err(e) { fail e }
+            assert count == 4
+            assert db.session.pager.bytes_read - b0 < 65536
+        }
+
+        // Mixed storage classes in one column still load TEXT and numeric values accurately.
+        {
+            let db = Database.open("/blob_len.db")?
+            defer Database.close(move db)
+            let rel = db.query("SELECT id, length(v), tail FROM mix ORDER BY id")?
+            assert rel.rows.len() == 7
+            assert rel.rows[0].vals[1] is .Int(100000i64)
+            assert rel.rows[1].vals[1] is .Int(0i64)
+            assert rel.rows[2].vals[1] is .Int(5000i64)
+            assert rel.rows[3].vals[1] is .Int(3i64)
+            assert rel.rows[4].vals[1] is .Null
+            assert rel.rows[5].vals[1] is .Int(5i64)
+            assert rel.rows[6].vals[1] is .Int(3i64)
+            let want_tails: [str] = ["after-blob", "empty", "utf8", "nul", "null", "int", "real"]
+            for i in 0..want_tails.len() {
+                assert match rel.rows[i].vals[2] { .Text(xs) => xs.view_of().eq(want_tails[i]), _ => false }
+            }
+
+            // When the blob is also compared, projected non-streamed, or aliased, its bytes are still loaded.
+            let cmp = db.query("SELECT length(b) FROM f WHERE b = zeroblob(200000)")?
+            assert cmp.rows.len() == 4 && cmp.rows[0].vals[0] is .Int(200000i64)
+            let rv_eq = db.query("SELECT length(b) FROM f WHERE (id, b) = (1, zeroblob(200000))")?
+            assert rv_eq.rows.len() == 1 && rv_eq.rows[0].vals[0] is .Int(200000i64)
+            let rv_in = db.query("SELECT length(b) FROM f WHERE (id, b) IN ((1, zeroblob(200000)), (3, zeroblob(200000))) ORDER BY id")?
+            assert rv_in.rows.len() == 2 && rv_in.rows[0].vals[0] is .Int(200000i64) && rv_in.rows[1].vals[0] is .Int(200000i64)
+            let rv_sub = db.query("SELECT length(b) FROM f WHERE (id, b) IN (SELECT id, b FROM f WHERE id = 2)")?
+            assert rv_sub.rows.len() == 1 && rv_sub.rows[0].vals[0] is .Int(200000i64)
+            let both = db.query("SELECT length(b), b FROM f WHERE id = 1")?
+            assert both.rows.len() == 1 && both.rows[0].vals[0] is .Int(200000i64)
+            assert match both.rows[0].vals[1] { .Blob(xs) => xs.len() == 200000, _ => false }
+            let al = db.query("SELECT b AS x FROM f WHERE id = 1 ORDER BY length(x)")?
+            assert al.rows.len() == 1
+            assert match al.rows[0].vals[0] { .Blob(xs) => xs.len() == 200000, _ => false }
+
+            // Streamed `SELECT length(b), b` streams the bare blob from overflow while reading length from the header.
+            let out = Output.memory()
+            defer out.release()
+            let _ = execute_one(mut db.session, "SELECT length(b), b FROM f WHERE id = 1", false, mut out)?
+            assert out.buf.len() == 6 + 1 + 200000 + 1
+
+            // WITHOUT ROWID overflowing blob.
+            let wr_b0 = db.session.pager.bytes_read
+            let wr = db.query("SELECT sum(length(b)) FROM wr")?
+            assert wr.rows.len() == 1 && wr.rows[0].vals[0] is .Int(100000i64)
+            assert db.session.pager.bytes_read - wr_b0 < 65536
+
+            // A shared ExprId inside a SetTest argument slice disqualifies blob_len_only.
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let .Some(fi) = cat.schema.table_index("f") else { fail Error.Corrupt }
+            let ft = cat.schema.tables[fi]
+            let fref = TableRef { cols: ft.cols.view_of(), rowid_alias: ft.rowid_alias, root: ft.root }
+            let sq = parse_select("SELECT length(b) FROM f WHERE (id, b) = (1, x'00')")?
+            bind_query(mut sq, fref)?
+            let .Call(lc) = sq.exprs[sq.cols[0].expr.raw].kind else { fail Error.Corrupt }
+            let len_b = sq.args[lc.first.to_u64()]
+            let .Some(fe) = sq.filter else { fail Error.Corrupt }
+            let .SetTest(st) = sq.exprs[fe.raw].kind else { fail Error.Corrupt }
+            let .Some((base, cnt, _)) = set_test_children(sq, st) else { fail Error.Corrupt }
+            assert cnt >= 2
+            let orig_b = sq.args[base + 1]
+            sq.args[base + 1] = len_b
+            sq.exprs[orig_b.raw].kind = .Lit(.Null)
+            let demand = slot_demand(sq, fref)
+            assert demand.blob_len_only.len() == 0
+
+            // Out-of-range .Extension (not backed by q.operands) still disables blob_len_only.
+            let eq = parse_select("SELECT length(b) FROM f")?
+            bind_query(mut eq, fref)?
+            assert slot_demand(eq, fref).blob_len_only.len() > 0
+            let _ = push_node(mut eq, .Extension(0u32))
+            assert slot_demand(eq, fref).blob_len_only.len() == 0
+        }
+
+        // Parameterized queries (cold + cached DirectRead and prepared SelectPlan) skip blob overflow pages.
+        {
+            let db = Database.open("/blob_len.db")?
+            defer Database.close(move db)
+            let b0 = db.session.pager.bytes_read
+            let r1 = db.query_params("SELECT length(b) FROM f WHERE id = ?1", [.Int(1)])?
+            assert r1.rows.len() == 1 && r1.rows[0].vals[0] is .Int(200000i64)
+            assert db.reads.len() == 1
+            let r2 = db.query_params("SELECT length(b) FROM f WHERE id = ?1", [.Int(2)])?
+            assert r2.rows.len() == 1 && r2.rows[0].vals[0] is .Int(200000i64)
+            let sp = db.prepare("SELECT length(b) FROM f WHERE id = ?1")?
+            let sp_res = try {
+                sp.bind(1, .Int(3))?
+                assert sp.step(mut db)? is .Row && sp.column(0)? is .Int(200000i64)
+                assert sp.step(mut db)? is .Done
+            }
+            checked_finish(move sp, mut db)?
+            if sp_res is .Err(e) { fail e }
+            let sc = db.prepare("SELECT length(b), ?1 FROM f")?
+            let seen: u64 = 0
+            let sc_res = try {
+                sc.bind(1, .Int(7))?
+                while sc.step(mut db)? is .Row {
+                    assert sc.column(0)? is .Int(200000i64) && sc.column(1)? is .Int(7i64)
+                    seen += 1
+                }
+            }
+            checked_finish(move sc, mut db)?
+            if sc_res is .Err(e) { fail e }
+            assert seen == 4
+            assert db.session.pager.bytes_read - b0 < 65536
+        }
+    }
+}

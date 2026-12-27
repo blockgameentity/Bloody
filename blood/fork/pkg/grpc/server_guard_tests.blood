@@ -1,0 +1,454 @@
+namespace grpc;
+
+struct SvService {
+    cancels: u64 = 0,
+    protocol_errors: u64 = 0,
+    deadline_errors: u64 = 0,
+    reset_errors: u64 = 0,
+    close_errors: u64 = 0,
+}
+
+fn sv_check(ok: bool) -> () fails { Status } {
+    if !ok { fail Status.internal("server guard check failed") }
+}
+
+priv fn sv_reject_fetch(err: http.FetchError) -> bool {
+    let _ = err
+    false
+}
+
+impl ServerHandler for SvService {
+    fn start(mut h: Self, mut call: ServerCall) fails { Status } {
+        let p: str = call.path()
+        if p == "/test/echo" || p == "/test/edge-space" || p == "/test/edge-lead"
+            || p == "/test/edge-meta" || p == "/test/huge-status"
+            || p == "/test/huge-after-head" || p == "/test/state" || p == "/test/hold" {
+            return
+        }
+        fail Status.unimplemented("unknown method: ${p}")
+    }
+
+    fn message(mut h: Self, mut call: ServerCall, payload: Vec<u8>) fails { Status } {
+        let p: str = call.path()
+        if p == "/test/echo" {
+            call.send_message(payload.clone())?
+            call.finish(Status.ok())
+            return
+        }
+        if p == "/test/edge-space" { fail Status.not_found("gone ") }
+        if p == "/test/edge-lead" { fail Status.not_found(" gone") }
+        if p == "/test/edge-meta" {
+            let trailers = Metadata.new()
+            trailers.append("x-id", "7")?
+            for bad in [" hi", "hi ", " ", "\thi", "hi\t", "\t"] {
+                let got: Code = try {
+                    trailers.append("x-note", bad)?;
+                    .Ok
+                } catch {
+                    Status { code, .. } => code
+                }
+                if !(got is .InvalidArgument) { fail Status.internal("expected InvalidArgument") }
+            }
+            trailers.append("x-empty", "")?
+            trailers.append("x-mid", "a b")?
+            call.set_trailing_metadata(move trailers)
+            call.send_message(payload.clone())?
+            call.finish(Status.ok())
+            return
+        }
+        if p == "/test/huge-status" {
+            let huge: str = std.text.repeat("x", 70_000u64)
+            fail Status.not_found(huge)
+        }
+        if p == "/test/huge-after-head" {
+            call.send_initial_metadata(Metadata.new())?
+            call.send_message([65u8])?
+            let huge: str = std.text.repeat("x", 70_000u64)
+            call.finish(Status.not_found(huge))
+            return
+        }
+        if p == "/test/state" {
+            let text: str = "${h.cancels}:${h.protocol_errors}:${h.deadline_errors}:${h.reset_errors}:${h.close_errors}"
+            fail Status.internal(text)
+        }
+        if p == "/test/hold" { return }
+        fail Status.unimplemented("unknown method: ${p}")
+    }
+
+    fn half_close(mut h: Self, mut call: ServerCall) fails { Status } {
+        let _ = h
+        let _ = call
+        ()
+    }
+
+    fn cancel(mut h: Self, mut call: ServerCall, cause: CancelCause) {
+        let _ = call
+        h.cancels += 1
+        match cause {
+            .Reset { .. } => h.reset_errors += 1,
+            .DeadlineExceeded => h.deadline_errors += 1,
+            .ConnectionClosed => h.close_errors += 1,
+            .ProtocolError => h.protocol_errors += 1,
+        }
+    }
+}
+
+fn sv_accept_server(listener: std.os.Fd, timeout_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    match accepted {
+        .Some { value: peer } => {
+            let socket: http.H2Socket = try { http.H2Socket.accept(move peer, http.H2Config.streaming())? } catch { err => return sv_reject_fetch(err) }
+            let conn = ServerConnection.new(move socket, SvService {})
+            let started: u64 = std.sys.Clock.now()
+            while !conn.is_closed() && std.sys.Clock.now() - started < timeout_ns {
+                let until: u64 = std.sys.Clock.now() + 2_000_000
+                conn.poll(until)
+            }
+            let clean: bool = conn.is_closed()
+            conn.close()
+            clean
+        },
+        .None => false,
+    }
+}
+
+fn sv_channel(port: u16) -> Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { Status } {
+    let cfg = ChannelConfig.cleartext("127.0.0.1", port)?
+        .with_private_ips()
+        .with_connect_timeout_ms(1_000)
+        .with_default_timeout_ms(4_000)
+    Channel.open(move cfg)?
+}
+
+fn sv_echo(mut ch: Channel, payload: [u8]) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let reply = Channel.unary(mut ch, "/test/echo", payload, CallOptions.default().with_timeout_ms(2_000))?
+        std.bytes.eq(reply.payload.view_of(), payload)
+    } catch { Status { .. } => false }
+}
+
+fn sv_expect_status(mut ch: Channel, path: str, code: Code, message: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let outcome: Option<Status> = try {
+        let _ = Channel.unary(mut ch, path, b"req", CallOptions.default().with_timeout_ms(2_000))?
+        .None
+    } catch { st => .Some(st) }
+    match outcome {
+        .Some(st) => st.code == code && st.message == message,
+        .None => false,
+    }
+}
+
+fn sv_status_client(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch: Channel = try { sv_channel(port)? } catch { Status { .. } => return false }
+    let ok: bool = try {
+        sv_check(sv_expect_status(mut ch, "/test/edge-space", .NotFound, "gone "))?
+        sv_check(sv_echo(mut ch, b"after-edge-space"))?
+        sv_check(sv_expect_status(mut ch, "/test/edge-lead", .NotFound, " gone"))?
+        sv_check(sv_echo(mut ch, b"after-edge-lead"))?
+        sv_check(sv_expect_status(mut ch, "/test/huge-status", .NotFound, ""))?
+        sv_check(sv_echo(mut ch, b"after-huge-status"))?
+        sv_check(sv_expect_status(mut ch, "/test/huge-after-head", .NotFound, ""))?
+        sv_check(sv_echo(mut ch, b"after-huge-trailers"))?
+        true
+    } catch { Status { .. } => false }
+    Channel.close(move ch)
+    ok
+}
+
+test "guard server edge-space and oversized statuses reach the peer and keep channel reusable" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                sv_status_client(port)
+            }
+            let server_ok: bool = sv_accept_server(listener, 8_000_000_000)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}
+
+priv fn sv_edge_meta_client(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch: Channel = try { sv_channel(port)? } catch { Status { .. } => return false }
+    let ok: bool = try {
+        let reply = Channel.unary(mut ch, "/test/edge-meta", b"ok", CallOptions.default().with_timeout_ms(2_000))?
+        sv_check(std.bytes.eq(reply.payload.view_of(), b"ok"))?
+        let trailers: Metadata = reply.trailers
+        sv_check(trailers.len() == 3)?
+        sv_check((trailers.get("x-id") ?? "") == "7")?
+        sv_check(trailers.get("x-note") is .None)?
+        sv_check((trailers.get("x-empty") ?? "missing") == "")?
+        sv_check((trailers.get("x-mid") ?? "") == "a b")?
+        true
+    } catch { Status { .. } => false }
+    Channel.close(move ch)
+    ok
+}
+
+test "guard server edge-whitespace metadata rejection preserves x-id on Ok reply" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                sv_edge_meta_client(port)
+            }
+            let server_ok: bool = sv_accept_server(listener, 8_000_000_000)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}
+
+struct SvReply {
+    status: str
+    message: str
+    terminal: bool
+    reset: bool
+}
+
+fn sv_header(fields: Vec<http.H2Field>, name: str) -> str {
+    for f in fields {
+        if f.named(name) { return std.bytes.to_str(f.value.view_of()) ?? "" }
+    }
+    ""
+}
+
+fn sv_headers(port: u16, path: str, timeout: Option<str>) -> Vec<http.H2Field> {
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "127.0.0.1:${port}"),
+        http.H2Field.new(":path", path),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+        http.H2Field.new("te", "trailers"),
+    ]
+    match timeout {
+        .Some(value) => fields.push(http.H2Field.new("grpc-timeout", value)),
+        .None => (),
+    }
+    fields
+}
+
+fn sv_h2_connect(port: u16) -> http.H2Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { http.BadUrl, http.FetchError } {
+    let url: http.Url = http.parse_url("http://127.0.0.1:${port}/")?
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10_000)
+    http.H2Socket.connect(url, policy, roots, http.H2Config.streaming(), deadline)?
+}
+
+fn sv_read_reply(mut sock: http.H2Socket, id: u32, deadline: u64) -> SvReply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error } {
+    let reply = SvReply { status: "", message: "", terminal: false, reset: false }
+    for _turn in 0..4096 {
+        if reply.terminal { break }
+        let keep_going: bool = match sock.poll_stream(deadline)? {
+            .Event(event) => {
+                match event {
+                    http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+                        if stream == id && end_stream {
+                            reply.status = sv_header(headers, "grpc-status")
+                            reply.message = sv_header(headers, "grpc-message")
+                            reply.terminal = true
+                        }
+                    },
+                    http.H2StreamEvent.Data { stream, bytes, .. } => {
+                        if stream == id {
+                            sock.release_stream_capacity(id, bytes.len())?
+                        }
+                    },
+                    http.H2StreamEvent.Trailers { stream, trailers } => {
+                        if stream == id {
+                            reply.status = sv_header(trailers, "grpc-status")
+                            reply.message = sv_header(trailers, "grpc-message")
+                            reply.terminal = true
+                        }
+                    },
+                    http.H2StreamEvent.Reset { stream, .. } => {
+                        if stream == id {
+                            reply.reset = true
+                            reply.terminal = true
+                        }
+                    },
+                    http.H2StreamEvent.Informational { .. } | http.H2StreamEvent.GoAway { .. } => (),
+                }
+                true
+            },
+            .Progress => true,
+            .Timeout => false,
+            .Eof => false,
+        }
+        if !keep_going { break }
+    }
+    reply
+}
+
+fn sv_probe_raw(mut sock: http.H2Socket, port: u16, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error, Status } {
+    let id = sock.open_stream(sv_headers(port, "/test/state", .None), false)?
+    let limits = EnvelopeLimits.default()
+    let framed = frame_message(b"probe", .Identity, limits)?
+    sock.send_data(id, framed.view_of(), true)?
+    let reply = sv_read_reply(mut sock, id, deadline)?
+    if !reply.terminal || reply.reset || reply.status != "13" {
+        fail Status.internal("state probe failed")
+    }
+    reply.message
+}
+
+fn sv_abort_client(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let sock: http.H2Socket = try { sv_h2_connect(port)? } catch {
+        http.BadUrl { .. } => return false,
+        err => return sv_reject_fetch(err),
+    }
+    let ok: bool = try {
+        let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10_000)
+        let limits = EnvelopeLimits.default()
+        let frame = frame_message(b"ok", .Identity, limits)?
+        sv_check(sv_probe_raw(mut sock, port, deadline)? == "0:0:0:0:0")?
+
+        let id1 = sock.open_stream(sv_headers(port, "/test/hold", .None), false)?
+        sock.send_data(id1, frame.view_of(), false)?
+        sock.send_data(id1, [0x00u8], true)?
+        let r1 = sv_read_reply(mut sock, id1, deadline)?
+        sv_check(r1.terminal && !r1.reset && r1.status == "13")?
+
+        let id3 = sock.open_stream(sv_headers(port, "/test/hold", .None), false)?
+        sock.send_data(id3, frame.view_of(), false)?
+        let bad: [u8; 6] = [1u8, 0u8, 0u8, 0u8, 1u8, 65u8]
+        sock.send_data(id3, bad, true)?
+        let r3 = sv_read_reply(mut sock, id3, deadline)?
+        sv_check(r3.terminal && !r3.reset && r3.status == "13")?
+        sv_check(sv_probe_raw(mut sock, port, deadline)? == "2:2:0:0:0")?
+
+        let id5 = sock.open_stream(sv_headers(port, "/test/hold", .None), false)?
+        sock.send_data(id5, frame.view_of(), true)?
+        sock.reset(id5, http.H2Code.Cancel)
+        sv_check(sv_probe_raw(mut sock, port, deadline)? == "3:2:0:1:0")?
+
+        let id7 = sock.open_stream(sv_headers(port, "/test/hold", .Some("80m")), false)?
+        sock.send_data(id7, frame.view_of(), true)?
+        let r7 = sv_read_reply(mut sock, id7, deadline)?
+        sv_check(r7.terminal && !r7.reset && r7.status == "4")?
+        sv_check(sv_probe_raw(mut sock, port, deadline)? == "4:2:1:1:0")?
+
+        let id9 = sock.open_stream(sv_headers(port, "/test/echo", .None), false)?
+        sock.send_data(id9, frame.view_of(), true)?
+        let r9 = sv_read_reply(mut sock, id9, deadline)?
+        sv_check(r9.terminal && !r9.reset && r9.status == "0")?
+        true
+    } catch {
+        Status { .. } => false,
+        http.H2Error { .. } => false,
+        err => sv_reject_fetch(err),
+    }
+    http.H2Socket.close(move sock)
+    ok
+}
+
+test "guard server malformed frames reset deadline and reuse cancel handler exactly once" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                sv_abort_client(port)
+            }
+            let server_ok: bool = sv_accept_server(listener, 8_000_000_000)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}
+
+fn sv_index_client_inner(port: u16, move sock: http.H2Socket) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ok_res: Result<bool, str> = try {
+        let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10_000)
+        let limits = EnvelopeLimits.default()
+        let frame = frame_message(b"ok", .Identity, limits)?
+        // Open 24 concurrent /test/hold streams to promote ServerConnection.call_index past 16.
+        let ids: Vec<u32> = Vec.with_capacity(24)
+        for _k in 0..24 {
+            let id = sock.open_stream(sv_headers(port, "/test/hold", .None), false)?
+            sock.send_data(id, frame.view_of(), true)?
+            ids.push(id)
+        }
+        sock.flush(deadline)?
+        sv_check(sv_probe_raw(mut sock, port, deadline)? == "0:0:0:0:0")?
+        // Cancel even slots forward (forcing swap_remove index repair), then odd slots in reverse.
+        let k: u64 = 0
+        while k < ids.len() {
+            sock.reset(ids[k], http.H2Code.Cancel)
+            k += 2
+        }
+        sock.flush(deadline)?
+        let r: u64 = ids.len()
+        while r > 0 {
+            r -= 1
+            if (r & 1) == 1 { sock.reset(ids[r], http.H2Code.Cancel) }
+        }
+        sock.flush(deadline)?
+        sv_check(sv_probe_raw(mut sock, port, deadline)? == "24:0:0:24:0")?
+        // Connection remains reusable after draining call_index back to 0.
+        let echo_id = sock.open_stream(sv_headers(port, "/test/echo", .None), false)?
+        sock.send_data(echo_id, frame.view_of(), true)?
+        let reply = sv_read_reply(mut sock, echo_id, deadline)?
+        sv_check(reply.terminal && !reply.reset && reply.status == "0")?
+        .Ok(true)
+    } catch {
+        Status { .. } => .Err("status"),
+        err => { let _ = err; .Err("h2") },
+    }
+    http.H2Socket.close(move sock)
+    match ok_res { .Ok(v) => v, .Err(_) => false }
+}
+
+test "guard server call index promotes past threshold repairs swap-remove and drains cleanly" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let s_res: Result<http.H2Socket, str> = try { .Ok(sv_h2_connect(port)?) } catch {
+                    http.BadUrl { .. } => .Err("url"),
+                    err => { let _ = err; .Err("fetch") },
+                }
+                match s_res {
+                    .Ok(sock) => sv_index_client_inner(port, move sock),
+                    .Err(_) => false,
+                }
+            }
+            let server_ok: bool = sv_accept_server(listener, 10_000_000_000)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}

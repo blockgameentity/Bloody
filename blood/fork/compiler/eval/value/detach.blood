@@ -1,0 +1,279 @@
+/// Snapshot-preserving bank detachment and writable-slice lending.
+namespace blood.eval
+
+@derive(Copy)
+priv enum DetachScope { PrefixBank { bank: u64 }, SingleCell }
+
+@derive(Copy)
+priv enum AnchorKind { Fixed, Writable, Arena }
+
+@derive(Copy)
+priv struct DetachPlan {
+    priv diff_rewrites: u64 = 0,
+    priv view_rewrites: u64 = 0,
+    priv bridge_views: u64 = 0,
+    priv need_fixed: bool = false,
+    priv need_writable: bool = false,
+    priv need_arena: bool = false,
+}
+
+@derive(Copy)
+priv struct DetachAnchors {
+    priv fixed: Option<CellId> = .None,
+    priv writable: Option<CellId> = .None,
+    priv arena: Option<CellId> = .None,
+}
+
+priv fn heap_anchor_for(anchors: DetachAnchors, kind: AnchorKind) -> CellId fails { Gap } {
+    match kind {
+        .Fixed => (anchors.fixed ?? fail Gap { what: "missing old-bank fixed anchor" }),
+        .Writable => (anchors.writable ?? fail Gap { what: "missing old-bank writable anchor" }),
+        .Arena => (anchors.arena ?? fail Gap { what: "missing old-bank arena anchor" }),
+    }
+}
+
+@inline priv fn heap_is_locked_view_root(h: Heap, k: u64) -> bool { h.cells[k] is .View { len, .. } && len > 0 && heap_locked(h, k) }
+
+priv fn heap_moving_anchor_kind(h: Heap, k: u64, skip: u64, limit: u64, scope: DetachScope) -> Option<AnchorKind> {
+    if k >= limit || k >= h.cells.len() { return .None }
+    match scope {
+        .SingleCell => if k == skip { .Some(.Fixed) } else { .None },
+        .PrefixBank(bank) => match h.cells[k] {
+            .Prefix { bank: b2, kind } if b2.raw.to_u64() == bank && (k == skip || (bank_aliased(kind) && !heap_locked(h, k))) => match kind {
+                .Fixed => .Some(.Fixed),
+                .Writable => .Some(.Writable),
+                .Arena => .Some(.Arena),
+            },
+            _ => .None,
+        },
+    }
+}
+
+@derive(Copy)
+priv enum DetachState { Visiting, Unmoved, Moved { kind: AnchorKind } }
+
+/// Counts live aliasable `Prefix` cells on `bank` other than `skip` before `limit` that
+/// [[heap_redirect_live_bases]] moves to a fresh bank and logs in `h.undo`.
+priv fn heap_count_live_bases(h: Heap, bank: u64, skip: u64, limit: u64) -> u64 {
+    let count: u64 = 0
+    for j in 0..limit {
+        if j != skip && heap_moving_anchor_kind(h, j, skip, limit, .PrefixBank(bank)) is .Some { count += 1 }
+    }
+    count
+}
+
+/// Redirects every live (unsealed, unfrozen) aliasable `Prefix` cell on `bank` other than
+/// `skip` to `target`, logging each old entry in `h.undo` so [[heap_rollback]] restores the
+/// pre-mark bank binding. Copied-out writable bases move with the owner, leaving sealed snapshots
+/// isolated on the old bank.
+priv fn heap_redirect_live_bases(mut h: Heap, bank: u64, target: BufBank, skip: u64, limit: u64) {
+    for j in 0..limit {
+        if j == skip { continue }
+        if heap_moving_anchor_kind(h, j, skip, limit, .PrefixBank(bank)) is .Some {
+            if h.cells[j] is .Prefix { bank: b2, kind } {
+                h.undo.push(.Cell { k: j, old: .Prefix { bank: b2, kind } })
+                h.cells[j] = .Prefix { bank: target, kind }
+            }
+        }
+    }
+}
+
+priv fn heap_detach_plan(h: Heap, skip: u64, limit: u64, scope: DetachScope) -> (DetachPlan, Map<u32, DetachState>) {
+    let plan = DetachPlan {}
+    let state: Map<u32, DetachState> = Map.new()
+    for j in 0..limit {
+        let is_diff = h.cells[j] is .Diff
+        if !is_diff && !heap_is_locked_view_root(h, j) { continue }
+        let .Some(start) = heap_snapshot_step(h, j) else { continue }
+        let path: Vec<u32> = []
+        let result: DetachState = loop (at: CellId = start) {
+            let ck = at.raw.to_u64()
+            if ck >= limit || ck >= h.cells.len() { break .Unmoved }
+            if state.get_cloned(at.raw) is .Some(known) {
+                break match known { .Visiting => .Unmoved, _ => known }
+            }
+            if heap_moving_anchor_kind(h, ck, skip, limit, scope) is .Some(ak) { break .Moved(ak) }
+            if h.cells[ck] is .View { base, .. } && !heap_is_locked_view_root(h, ck) {
+                state.insert(at.raw, .Visiting)
+                path.push(at.raw)
+                continue(base)
+            }
+            break .Unmoved
+        }
+        for p in path { state.insert(p, result) }
+        if result is .Moved(ak) {
+            plan.bridge_views += path.len()
+            if is_diff { plan.diff_rewrites += 1 } else { plan.view_rewrites += 1 }
+            match ak {
+                .Fixed => plan.need_fixed = true,
+                .Writable => plan.need_writable = true,
+                .Arena => plan.need_arena = true,
+            }
+        }
+    }
+    (plan, state)
+}
+
+priv fn heap_detach_bridge(mut h: Heap, start: CellId, skip: u64, limit: u64, scope: DetachScope, anchors: DetachAnchors, mut bridge: Map<u32, CellId>) -> CellId fails { Gap } {
+    let chain: Vec<(u32, u64, u64)> = []
+    let tail: CellId = loop (at: CellId = start) {
+        let ck = at.raw.to_u64()
+        if ck >= limit || ck >= h.cells.len() { fail Gap { what: "missing old-bank view anchor" } }
+        if bridge.get_cloned(at.raw) is .Some(known) { break known }
+        if heap_moving_anchor_kind(h, ck, skip, limit, scope) is .Some(ak) { break heap_anchor_for(anchors, ak)? }
+        match h.cells[ck] {
+            .View { base, start: vs, len: vl } if !heap_is_locked_view_root(h, ck) => {
+                chain.push((at.raw, vs, vl))
+                continue(base)
+            }
+            _ => fail Gap { what: "missing old-bank view anchor" },
+        }
+    }
+    let cur = tail
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let (raw, vs, vl) = chain[i]
+        cur = heap_id(heap_entry(mut h, .View { base: cur, start: vs, len: vl }, DIFF_CELL_BYTES))?
+        bridge.insert(raw, cur)
+    }
+    cur
+}
+
+priv fn heap_detach_apply(mut h: Heap, skip: u64, limit: u64, scope: DetachScope, state: Map<u32, DetachState>, anchors: DetachAnchors) fails { Gap } {
+    let bridge: Map<u32, CellId> = Map.new()
+    for j in 0..limit {
+        let is_diff = h.cells[j] is .Diff
+        if !is_diff && !heap_is_locked_view_root(h, j) { continue }
+        let .Some(start) = heap_snapshot_step(h, j) else { continue }
+        let sk = start.raw.to_u64()
+        let target: CellId = if heap_moving_anchor_kind(h, sk, skip, limit, scope) is .Some(ak) {
+            heap_anchor_for(anchors, ak)?
+        } else if state.get_cloned(start.raw) is .Some(.Moved) {
+            heap_detach_bridge(mut h, start, skip, limit, scope, anchors, mut bridge)?
+        } else { continue }
+        if is_diff {
+            let entry = std.mem.replace(mut h.cells[j], .Plain(.Record([])))
+            match move entry {
+                .Diff { next, index, old, len } => {
+                    h.undo.push(.DiffNext { k: j, old: next })
+                    h.cells[j] = .Diff { next: target, index, old, len }
+                }
+                other => { h.cells[j] = other }
+            }
+        } else if h.cells[j] is .View { base, start: vs, len: vl } {
+            h.undo.push(.Cell { k: j, old: .View { base, start: vs, len: vl } })
+            h.cells[j] = .View { base: target, start: vs, len: vl }
+        }
+    }
+}
+
+/// The value a cell holds for the slice `v` it stores, so that each slice read back out of it
+/// (`rt_slice_mut_at`) writes the very items `v` reads, as natively, where all of them are one
+/// `{ ptr, len }`. `v`'s items move to one aliasable bank (`BankKind.Writable`) that `v` keeps
+/// reading and the returned `View` writes in place; a byte buffer becomes one item per byte. A view
+/// of an aliasable bank already shares it. A newest `Prefix` whose bank still backs an earlier
+/// non-empty snapshot copies out into a fresh bank first, so writes cannot alter a retained prefix
+/// or diff, redirecting earlier live writable bases to the fresh bank so writes through them
+/// stay visible to the owner and new views. An older version of a buffer or a baked const has
+/// no items of its own to share, so lending it `mut` is a `Gap`.
+pub fn heap_share_slice(mut h: Heap, v: Val, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    let .Cell(id) = v else { return v.clone() }
+    let k = heap_check_id(h, id)?.raw.to_u64()
+    if heap_locked(h, k) { fail Gap { what: "rt_slice_mut_at lends a slice a const baked" } }
+    match h.cells[k] {
+        .View { base, .. } => if heap_view_mut_bank(h, id, base) is .Some { .Cell(id) } else { fail Gap { what: "rt_slice_mut_at lends a view of a buffer it does not own" } }
+        .Prefix { bank, kind } => {
+            let bk = bank.raw.to_u64()
+            if !heap_bank_tables_ok(h, bk) { fail Gap { what: "missing buffer bank" } }
+            let n = h.banks[bk].len()
+            let len = match kind { .Fixed(len) => len, .Arena | .Writable => n }
+            if len != n { fail Gap { what: "rt_slice_mut_at lends an older version of a buffer" } }
+            if !heap_bank_shared_other(h, k, bank) {
+                heap_reserve(mut clk, f, Spend { host_bytes: 2 * DIFF_CELL_BYTES, native_allocs: 0 })?
+                let base = heap_id(heap_entry(mut h, .Prefix { bank, kind: .Writable }, DIFF_CELL_BYTES))?
+                heap_entry(mut h, .View { base, start: 0, len }, DIFF_CELL_BYTES)
+            } else {
+                let extra_str = heap_plan_span_str_bytes(h, v, 0, n)
+                let base_cells = h.cells.len()
+                let scope: DetachScope = .PrefixBank(bk)
+                let (detach, detach_state) = heap_detach_plan(h, k, base_cells, scope)
+                let live_bases = heap_count_live_bases(h, bk, k, base_cells)
+                let old_base: u64 = (if detach.need_fixed { 1 } else { 0 }) + (if detach.need_writable { 1 } else { 0 }) + (if detach.need_arena { 1 } else { 0 })
+                let new_cells = seq_cap_mul(DIFF_CELL_BYTES, seq_cap_add(2, seq_cap_add(old_base, detach.bridge_views)))
+                let undo_cells = seq_cap_add(seq_cap_add(live_bases, detach.view_rewrites), detach.diff_rewrites)
+                let undo_bytes = seq_cap_mul(DIFF_CELL_BYTES, undo_cells)
+                let bank_hb = buf_host_bytes(n, seq_cap_add(seq_cap_mul(8, n), extra_str))
+                let host_bytes = seq_cap_add(bank_hb, seq_cap_add(new_cells, undo_bytes))
+                heap_reserve(mut clk, f, Spend { host_bytes, native_allocs: 0 })?
+                let old_cap = h.caps[bk]
+                let items: Vec<Val> = h.banks[bk].clone()
+                if old_base > 0 {
+                    let oid_fixed: Option<CellId> = if detach.need_fixed {
+                        let oldv = heap_entry(mut h, .Prefix { bank, kind: .Fixed(len) }, DIFF_CELL_BYTES)
+                        .Some(heap_id(oldv)?)
+                    } else { .None }
+                    let oid_writable: Option<CellId> = if detach.need_writable {
+                        let oldv = heap_entry(mut h, .Prefix { bank, kind: .Writable }, DIFF_CELL_BYTES)
+                        let oid = heap_id(oldv)?
+                        heap_seal_cell(mut h, oid.raw.to_u64())
+                        .Some(oid)
+                    } else { .None }
+                    let oid_arena: Option<CellId> = if detach.need_arena {
+                        let oldv = heap_entry(mut h, .Prefix { bank, kind: .Arena }, DIFF_CELL_BYTES)
+                        let oid = heap_id(oldv)?
+                        heap_seal_cell(mut h, oid.raw.to_u64())
+                        .Some(oid)
+                    } else { .None }
+                    let anchors = DetachAnchors { fixed: oid_fixed, writable: oid_writable, arena: oid_arena }
+                    heap_detach_apply(mut h, k, base_cells, scope, detach_state, anchors)?
+                    if detach.diff_rewrites > 0 && anchors.fixed is .Some(oid) && heap_replace_older(mut h.olders[bk], id, oid) {
+                        h.undo.push(.Olders { table: .Items, b: bk, from: id, to: oid })
+                    }
+                }
+                heap_widen_bank_lock_hint(mut h, bank)
+                let fresh_cap = old_cap
+                if old_cap is .Some(c) && c > 0 {
+                    h.undo.push(.Cap { b: bk, old: old_cap })
+                    h.caps[bk] = .None
+                }
+                let fresh = heap_push_bank_raw(mut h, move items, fresh_cap, bank_hb)
+                heap_redirect_live_bases(mut h, bk, fresh, k, base_cells)
+                h.undo.push(.Cell { k, old: .Prefix { bank, kind } })
+                h.cells[k] = .Prefix { bank: fresh, kind }
+                let base = heap_id(heap_entry(mut h, .Prefix { bank: fresh, kind: .Writable }, DIFF_CELL_BYTES))?
+                heap_entry(mut h, .View { base, start: 0, len }, DIFF_CELL_BYTES)
+            }
+        }
+        .Bytes { bank, len } => {
+            let bk = bank.to_u64()
+            if !heap_byte_tables_ok(h, bk) || len > h.bytes[bk].len() { fail Gap { what: "buffer view outside its bank" } }
+            if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
+            if h.byte_newest[bk].raw != id.raw { fail Gap { what: "rt_slice_mut_at lends an older version of a buffer" } }
+            let base_cells = h.cells.len()
+            let (detach, detach_state) = heap_detach_plan(h, k, base_cells, .SingleCell)
+            let old_base: u64 = if detach.need_fixed { 1 } else { 0 }
+            let new_cells = seq_cap_mul(DIFF_CELL_BYTES, seq_cap_add(2, seq_cap_add(old_base, detach.bridge_views)))
+            let undo_bytes = seq_cap_mul(DIFF_CELL_BYTES, seq_cap_add(detach.diff_rewrites, detach.view_rewrites))
+            let bank_hb = buf_host_bytes(len, seq_cap_mul(8, len))
+            let host_bytes = seq_cap_add(bank_hb, seq_cap_add(new_cells, undo_bytes))
+            heap_reserve(mut clk, f, Spend { host_bytes, native_allocs: 0 })?
+            let old_cap = h.byte_caps[bk]
+            let items: Vec<Val> = [.Bits(h.bytes[bk][i].to_u64()) for i in 0..len]
+            if old_base > 0 {
+                let oid = heap_id(heap_entry(mut h, .Bytes { bank, len }, DIFF_CELL_BYTES))?
+                heap_detach_apply(mut h, k, base_cells, .SingleCell, detach_state, DetachAnchors { fixed: .Some(oid) })?
+                if detach.diff_rewrites > 0 && heap_replace_older(mut h.byte_olders[bk], id, oid) {
+                    h.undo.push(.Olders { table: .Bytes, b: bk, from: id, to: oid })
+                }
+            }
+            heap_retire_cap(mut h, id)
+            let fresh = heap_push_bank_raw(mut h, move items, .Some(old_cap), bank_hb)
+            h.undo.push(.Cell { k, old: .Bytes { bank, len } })
+            h.cells[k] = .Prefix { bank: fresh, kind: .Fixed(len) }
+            let base = heap_id(heap_entry(mut h, .Prefix { bank: fresh, kind: .Writable }, DIFF_CELL_BYTES))?
+            heap_entry(mut h, .View { base, start: 0, len }, DIFF_CELL_BYTES)
+        }
+        _ => fail Gap { what: "rt_slice_mut_at lends only a slice" }
+    }
+}

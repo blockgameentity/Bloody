@@ -1,0 +1,567 @@
+/// SVG stroke expansion: continuous left/right offset contours in user space
+/// with butt/round/square caps, miter/round/bevel joins, and miter-limit clipping.
+namespace svg
+
+priv const MAX_STROKE_POINTS: u64 = 262_144
+
+@derive(Copy, Eq)
+pub enum LineCap {
+    Butt,
+    Round,
+    Square,
+}
+
+@derive(Copy, Eq)
+pub enum LineJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+@derive(Copy)
+pub struct StrokeStyle {
+    pub width: f64,
+    pub cap: LineCap,
+    pub join: LineJoin,
+    pub miter_limit: f64,
+}
+
+@derive(Copy, Eq)
+priv enum StrokePtKind {
+    Corner,
+    Curve,
+}
+
+pub struct StrokeScratch {
+    pub pts: Vec<Pt>,
+    pub left: Vec<Pt>,
+    pub right: Vec<Pt>,
+    priv kinds: Vec<StrokePtKind>,
+    priv curve_stack: Vec<f64>,
+}
+
+pub fn stroke_scratch_new() -> StrokeScratch {
+    StrokeScratch {
+        pts: Vec.with_capacity<Pt>(256),
+        left: Vec.with_capacity<Pt>(256),
+        right: Vec.with_capacity<Pt>(256),
+        kinds: Vec.with_capacity<StrokePtKind>(256),
+        curve_stack: Vec.with_capacity<f64>(0),
+    }
+}
+
+/// Clears the accumulated subpath points and their corner/curve join markers.
+priv fn clear_stroke_pts(mut sc: StrokeScratch) {
+    sc.pts.clear()
+    sc.kinds.clear()
+}
+
+/// Appends `(x, y)` with `kind` unless within `eps` of the previous point; a coincident
+/// `.Corner` upgrades an existing `.Curve` marker so real path vertices keep `stroke-linejoin`.
+priv fn push_unique_pt(
+    mut pts: Vec<Pt>, mut kinds: Vec<StrokePtKind>,
+    x: f64, y: f64, eps: f64, kind: StrokePtKind,
+) {
+    let n = pts.len()
+    if n >= MAX_STROKE_POINTS { return }
+    if n > 0 {
+        let prev = pts[n - 1]
+        if std.f64.abs(x - prev.x) <= eps && std.f64.abs(y - prev.y) <= eps {
+            if kind is .Corner && n - 1 < kinds.len() { kinds[n - 1] = .Corner }
+            return
+        }
+    }
+    pts.push(Pt { x, y })
+    kinds.push(kind)
+}
+
+priv fn flatten_cubic_pts(
+    mut sc: StrokeScratch,
+    x0: f64, y0: f64,
+    x1: f64, y1: f64,
+    x2: f64, y2: f64,
+    x3: f64, y3: f64,
+    tol2: f64,
+    eps: f64,
+    mut emitted: u64,
+) {
+    if emitted >= MAX_STROKE_POINTS { return }
+    let limit = 16.0 * tol2
+    if cubic_is_flat(x0, y0, x1, y1, x2, y2, x3, y3, limit) {
+        emitted = emitted.saturating_add(1)
+        push_unique_pt(mut sc.pts, mut sc.kinds, x3, y3, eps, .Corner)
+        return
+    }
+    let start_len = sc.pts.len()
+    if sc.curve_stack.len() < 512 { sc.curve_stack = Vec.filled<f64>(512, 0.0) }
+    let stack = sc.curve_stack.slice_mut(0, 512)
+    let sp = cubic_push_pair(mut stack, 0, x0, y0, x1, y1, x2, y2, x3, y3)
+    let rem = MAX_STROKE_POINTS - emitted
+    let cap = if rem < 4096 { rem } else { 4096 }
+    let iters: u64 = 1
+    let cx0 = 0.0
+    let cy0 = 0.0
+    let cx3 = 0.0
+    let cy3 = 0.0
+    while sp >= 8 && iters < cap && sc.pts.len() < MAX_STROKE_POINTS {
+        iters += 1
+        if cubic_pop_or_split(mut stack, mut sp, limit, mut cx0, mut cy0, mut cx3, mut cy3) {
+            push_unique_pt(mut sc.pts, mut sc.kinds, cx3, cy3, eps, .Curve)
+        }
+    }
+    emitted = std.num.min(MAX_STROKE_POINTS, emitted.saturating_add(iters))
+    while sp >= 8 {
+        sp -= 8
+        let kind: StrokePtKind = if sp == 0 { .Corner } else { .Curve }
+        push_unique_pt(mut sc.pts, mut sc.kinds, stack[sp + 6], stack[sp + 7], eps, kind)
+    }
+    let end_len = sc.pts.len()
+    if end_len > start_len && sc.kinds.len() == end_len {
+        sc.kinds[end_len - 1] = .Corner
+    }
+}
+
+priv fn push_arc_fan(mut dst: Vec<Pt>, cx: f64, cy: f64, hw: f64, a0: f64, sweep: f64, tol: f64) {
+    let abs_sw = std.f64.abs(sweep)
+    if !abs_sw.is_finite() || abs_sw < 1e-4 || !a0.is_finite() || !hw.is_finite() { return }
+    let ratio = if hw > tol { 1.0 - tol / hw } else { 0.0 }
+    let max_step = if ratio > 0.0 { 2.0 * std.f64.acos(clamp_f64(ratio, -1.0, 1.0)) } else { 0.5 }
+    let step_lim = clamp_f64(max_step, 0.08, 0.7)
+    let segs_f = std.f64.ceil(abs_sw / step_lim)
+    let segs = if !(segs_f >= 1.0) { 1u64 } else if segs_f > 256.0 { 256u64 } else { segs_f.to_u64() }
+    let da = sweep / segs.to_f64()
+    for k in 1..segs {
+        if dst.len() >= MAX_STROKE_POINTS { break }
+        let ang = a0 + k.to_f64() * da
+        dst.push(Pt { x: cx + hw * std.f64.cos(ang), y: cy + hw * std.f64.sin(ang) })
+    }
+}
+
+priv fn push_round_join(mut dst: Vec<Pt>, cx: f64, cy: f64, hw: f64, n0: Pt, n1: Pt, cw_pos: bool, tol: f64) {
+    let a0 = std.f64.atan2(n0.y, n0.x)
+    let a1 = std.f64.atan2(n1.y, n1.x)
+    let sweep = a1 - a0
+    if cw_pos {
+        if sweep < 0.0 { sweep += std.f64.TAU }
+    } else {
+        if sweep > 0.0 { sweep -= std.f64.TAU }
+    }
+    push_arc_fan(mut dst, cx, cy, hw, a0, sweep, tol)
+}
+
+priv fn push_outer_join(
+    mut dst: Vec<Pt>,
+    p: Pt,
+    hw: f64,
+    n0: Pt,
+    n1: Pt,
+    join: LineJoin,
+    miter_limit: f64,
+    cw_pos: bool,
+    tol: f64,
+) {
+    if dst.len() >= MAX_STROKE_POINTS { return }
+    dst.push(Pt { x: p.x + n0.x * hw, y: p.y + n0.y * hw })
+    match join {
+        .Bevel => {}
+        .Round => push_round_join(mut dst, p.x, p.y, hw, n0, n1, cw_pos, tol)
+        .Miter => {
+            let dot = n0.x * n1.x + n0.y * n1.y
+            let denom = 1.0 + dot
+            if denom.is_finite() && denom > 1e-8 && miter_limit.is_finite() && miter_limit >= 1.0 {
+                let inv_sin_half_sq = 2.0 / denom
+                if inv_sin_half_sq <= miter_limit * miter_limit {
+                    let scale = hw / denom
+                    let mx = p.x + (n0.x + n1.x) * scale
+                    let my = p.y + (n0.y + n1.y) * scale
+                    if scale.is_finite() && mx.is_finite() && my.is_finite() && dst.len() < MAX_STROKE_POINTS {
+                        dst.push(Pt { x: mx, y: my })
+                    }
+                }
+            }
+        }
+    }
+    if dst.len() < MAX_STROKE_POINTS {
+        dst.push(Pt { x: p.x + n1.x * hw, y: p.y + n1.y * hw })
+    }
+}
+
+priv fn push_inner_join(mut dst: Vec<Pt>, p: Pt, hw: f64, n0: Pt, n1: Pt) {
+    if dst.len() + 3u64 > MAX_STROKE_POINTS { return }
+    dst.push(Pt { x: p.x + n0.x * hw, y: p.y + n0.y * hw })
+    dst.push(p)
+    dst.push(Pt { x: p.x + n1.x * hw, y: p.y + n1.y * hw })
+}
+
+priv fn seg_normal(a: Pt, b: Pt) -> Pt {
+    if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+        return Pt { x: 0.0, y: 1.0 }
+    }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    if !dx.is_finite() || !dy.is_finite() {
+        dx = b.x * 0.5 - a.x * 0.5
+        dy = b.y * 0.5 - a.y * 0.5
+    }
+    let m = std.f64.max(dx.abs(), dy.abs())
+    if m == 0.0 { return Pt { x: 0.0, y: 1.0 } }
+    let ux = dx / m
+    let uy = dy / m
+    let r = std.f64.sqrt(ux * ux + uy * uy)
+    if m < 1e-12 && m * r < 1e-12 { Pt { x: 0.0, y: 1.0 } } else { Pt { x: -uy / r, y: ux / r } }
+}
+
+priv fn emit_cap(mut out: PathBuf, p: Pt, n_from: Pt, hw: f64, cap: LineCap, tol: f64, mut tmp: Vec<Pt>) {
+    // Outward tangent at endpoint: for d=(dx, dy), n=(-dy, dx), so d=(n.y, -n.x).
+    let tx = n_from.y
+    let ty = -n_from.x
+    match cap {
+        .Butt => {}
+        .Square => {
+            if out.cmds.len() + 3u64 <= MAX_STROKE_POINTS {
+                out.line_to(p.x + (n_from.x + tx) * hw, p.y + (n_from.y + ty) * hw)
+                out.line_to(p.x + (-n_from.x + tx) * hw, p.y + (-n_from.y + ty) * hw)
+            }
+        }
+        .Round => {
+            tmp.clear()
+            let a0 = std.f64.atan2(n_from.y, n_from.x)
+            push_arc_fan(mut tmp, p.x, p.y, hw, a0, -std.f64.PI, tol)
+            for q in tmp {
+                if out.cmds.len() + 1u64 >= MAX_STROKE_POINTS { break }
+                out.line_to(q.x, q.y)
+            }
+        }
+    }
+}
+
+priv fn emit_join_pair(
+    mut sc: StrokeScratch,
+    p: Pt,
+    n0: Pt,
+    n1: Pt,
+    hw: f64,
+    join: LineJoin,
+    miter_limit: f64,
+    tol: f64,
+) {
+    let cross = n0.x * n1.y - n0.y * n1.x
+    let dot = n0.x * n1.x + n0.y * n1.y
+    if std.f64.abs(cross) < 1e-4 && dot > 0.999 {
+        sc.left.push(Pt { x: p.x + n1.x * hw, y: p.y + n1.y * hw })
+        sc.right.push(Pt { x: p.x - n1.x * hw, y: p.y - n1.y * hw })
+    } else if cross > 0.0 {
+        push_inner_join(mut sc.left, p, hw, n0, n1)
+        let rn0 = Pt { x: -n0.x, y: -n0.y }
+        let rn1 = Pt { x: -n1.x, y: -n1.y }
+        push_outer_join(mut sc.right, p, hw, rn0, rn1, join, miter_limit, true, tol)
+    } else {
+        push_outer_join(mut sc.left, p, hw, n0, n1, join, miter_limit, false, tol)
+        let rn0 = Pt { x: -n0.x, y: -n0.y }
+        let rn1 = Pt { x: -n1.x, y: -n1.y }
+        push_inner_join(mut sc.right, p, hw, rn0, rn1)
+    }
+}
+
+@inline
+priv fn pt_finite_in(tf: Transform, x: f64, y: f64) -> bool {
+    if !x.is_finite() || !y.is_finite() { return false }
+    let p = tf.apply(x, y)
+    p.x.is_finite() && p.y.is_finite()
+}
+
+priv fn discard_if_nonfinite(mut out: PathBuf, mark: u64, tf: Transform, mut emitted: u64) {
+    emitted = std.num.min(MAX_STROKE_POINTS, emitted.saturating_add(out.cmds.len() - mark))
+    for i in mark..out.cmds.len() {
+        let ok = match out.cmds[i] {
+            .Move { x, y } => pt_finite_in(tf, x, y)
+            .Line { x, y } => pt_finite_in(tf, x, y)
+            .Quad { cx, cy, x, y } => pt_finite_in(tf, cx, cy) && pt_finite_in(tf, x, y)
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => pt_finite_in(tf, c1x, c1y) && pt_finite_in(tf, c2x, c2y) && pt_finite_in(tf, x, y)
+            .Close => true
+        }
+        if !ok {
+            out.cmds.truncate(mark)
+            return
+        }
+    }
+}
+
+priv fn emit_subpath_stroke(mut sc: StrokeScratch, closed: bool, st: StrokeStyle, tol: f64, eps: f64, tf: Transform, mut emitted: u64, mut out: PathBuf) {
+    let n = sc.pts.len()
+    if n == 0 || emitted >= MAX_STROKE_POINTS { return }
+    if out.cmds.len() + 2u64 > MAX_STROKE_POINTS {
+        emitted = MAX_STROKE_POINTS
+        return
+    }
+    let mark = out.cmds.len()
+    let hw = st.width * 0.5
+    if closed && n > 1 {
+        let f = sc.pts[0]
+        let l = sc.pts[n - 1]
+        if std.f64.abs(f.x - l.x) <= eps && std.f64.abs(f.y - l.y) <= eps {
+            sc.pts.truncate(n - 1)
+            if sc.kinds.len() >= n { sc.kinds.truncate(n - 1) }
+            n -= 1
+        }
+    }
+    if n == 1 {
+        let need: u64 = match st.cap {
+            .Butt => return
+            .Square => 5u64
+            .Round => 6u64
+        }
+        if out.cmds.len() + need > MAX_STROKE_POINTS {
+            emitted = MAX_STROKE_POINTS
+            return
+        }
+        let p = sc.pts[0]
+        match st.cap {
+            .Butt => {}
+            .Square => {
+                out.move_to(p.x - hw, p.y - hw)
+                out.line_to(p.x - hw, p.y + hw)
+                out.line_to(p.x + hw, p.y + hw)
+                out.line_to(p.x + hw, p.y - hw)
+                out.close()
+            }
+            .Round => {
+                let k = hw * 0.5522847498307936
+                out.move_to(p.x + hw, p.y)
+                out.cubic_to(p.x + hw, p.y - k, p.x + k, p.y - hw, p.x, p.y - hw)
+                out.cubic_to(p.x - k, p.y - hw, p.x - hw, p.y - k, p.x - hw, p.y)
+                out.cubic_to(p.x - hw, p.y + k, p.x - k, p.y + hw, p.x, p.y + hw)
+                out.cubic_to(p.x + k, p.y + hw, p.x + hw, p.y + k, p.x + hw, p.y)
+                out.close()
+            }
+        }
+        discard_if_nonfinite(mut out, mark, tf, mut emitted)
+        return
+    }
+    sc.left.clear()
+    sc.right.clear()
+    if closed {
+        let n_prev = seg_normal(sc.pts[n - 1], sc.pts[0])
+        for i in 0..n {
+            if sc.left.len() >= MAX_STROKE_POINTS || sc.right.len() >= MAX_STROKE_POINTS {
+                emitted = MAX_STROKE_POINTS
+                break
+            }
+            let curr = sc.pts[i]
+            let next = sc.pts[if i + 1 == n { 0 } else { i + 1 }]
+            let n_next = seg_normal(curr, next)
+            let join: LineJoin = if i < sc.kinds.len() && sc.kinds[i] is .Curve {
+                .Round
+            } else {
+                st.join
+            }
+            emit_join_pair(mut sc, curr, n_prev, n_next, hw, join, st.miter_limit, tol)
+            n_prev = n_next
+        }
+        if sc.left.len() >= 3 {
+            if out.cmds.len() + 2u64 <= MAX_STROKE_POINTS {
+                out.move_to(sc.left[0].x, sc.left[0].y)
+                for i in 1..sc.left.len() {
+                    if out.cmds.len() + 1u64 >= MAX_STROKE_POINTS {
+                        emitted = MAX_STROKE_POINTS
+                        break
+                    }
+                    out.line_to(sc.left[i].x, sc.left[i].y)
+                }
+                out.close()
+            } else {
+                emitted = MAX_STROKE_POINTS
+            }
+        }
+        let rn = sc.right.len()
+        if rn >= 3 {
+            if out.cmds.len() + 2u64 <= MAX_STROKE_POINTS {
+                out.move_to(sc.right[rn - 1].x, sc.right[rn - 1].y)
+                let i = rn - 1
+                while i > 0 {
+                    if out.cmds.len() + 1u64 >= MAX_STROKE_POINTS {
+                        emitted = MAX_STROKE_POINTS
+                        break
+                    }
+                    i -= 1
+                    out.line_to(sc.right[i].x, sc.right[i].y)
+                }
+                out.close()
+            } else {
+                emitted = MAX_STROKE_POINTS
+            }
+        }
+    } else {
+        let n_first = seg_normal(sc.pts[0], sc.pts[1])
+        sc.left.push(Pt { x: sc.pts[0].x + n_first.x * hw, y: sc.pts[0].y + n_first.y * hw })
+        sc.right.push(Pt { x: sc.pts[0].x - n_first.x * hw, y: sc.pts[0].y - n_first.y * hw })
+        let n_prev = n_first
+        let i: u64 = 1
+        while i + 1 < n {
+            if sc.left.len() >= MAX_STROKE_POINTS || sc.right.len() >= MAX_STROKE_POINTS {
+                emitted = MAX_STROKE_POINTS
+                break
+            }
+            let n_next = seg_normal(sc.pts[i], sc.pts[i + 1])
+            let join: LineJoin = if i < sc.kinds.len() && sc.kinds[i] is .Curve {
+                .Round
+            } else {
+                st.join
+            }
+            emit_join_pair(mut sc, sc.pts[i], n_prev, n_next, hw, join, st.miter_limit, tol)
+            n_prev = n_next
+            i += 1
+        }
+        let n_last = n_prev
+        if sc.left.len() < MAX_STROKE_POINTS {
+            sc.left.push(Pt { x: sc.pts[n - 1].x + n_last.x * hw, y: sc.pts[n - 1].y + n_last.y * hw })
+        }
+        if sc.right.len() < MAX_STROKE_POINTS {
+            sc.right.push(Pt { x: sc.pts[n - 1].x - n_last.x * hw, y: sc.pts[n - 1].y - n_last.y * hw })
+        }
+        let end_pt = sc.pts[n - 1]
+        let start_pt = sc.pts[0]
+
+        out.move_to(sc.left[0].x, sc.left[0].y)
+        for k in 1..sc.left.len() {
+            if out.cmds.len() + 1u64 >= MAX_STROKE_POINTS {
+                emitted = MAX_STROKE_POINTS
+                break
+            }
+            out.line_to(sc.left[k].x, sc.left[k].y)
+        }
+        if out.cmds.len() + 1u64 < MAX_STROKE_POINTS {
+            emit_cap(mut out, end_pt, n_last, hw, st.cap, tol, mut sc.pts)
+        } else {
+            emitted = MAX_STROKE_POINTS
+        }
+        let rk = sc.right.len()
+        while rk > 0 {
+            if out.cmds.len() + 1u64 >= MAX_STROKE_POINTS {
+                emitted = MAX_STROKE_POINTS
+                break
+            }
+            rk -= 1
+            out.line_to(sc.right[rk].x, sc.right[rk].y)
+        }
+        let n_start_rev = Pt { x: -n_first.x, y: -n_first.y }
+        if out.cmds.len() + 1u64 < MAX_STROKE_POINTS {
+            emit_cap(mut out, start_pt, n_start_rev, hw, st.cap, tol, mut sc.pts)
+        } else {
+            emitted = MAX_STROKE_POINTS
+        }
+        out.close()
+    }
+    discard_if_nonfinite(mut out, mark, tf, mut emitted)
+}
+
+@inline
+priv fn resume_stroke_sub(
+    mut sc: StrokeScratch, mut has_sub: bool, mut has_closed: bool,
+    sx: f64, sy: f64, mut cx: f64, mut cy: f64,
+) -> bool {
+    if !has_sub && has_closed {
+        clear_stroke_pts(mut sc)
+        sc.pts.push(Pt { x: sx, y: sy })
+        sc.kinds.push(.Corner)
+        has_sub = true
+        has_closed = false
+        cx = sx
+        cy = sy
+    }
+    has_sub
+}
+
+/// Expands `src` into a filled stroke contour `out` in user space.
+pub fn expand_stroke(src: PathBuf, st: StrokeStyle, tol: f64, mut sc: StrokeScratch, mut out: PathBuf) {
+    let _ = expand_stroke_in(src, st, tol, tf_identity(), mut sc, mut out)
+}
+
+/// Returns stroke work charged (generated outline commands, including discarded non-finite subpaths,
+/// plus cubic-flattening iterations), saturating to `MAX_STROKE_POINTS` on cap-triggered skips.
+priv fn expand_stroke_in(src: PathBuf, st: StrokeStyle, tol: f64, tf: Transform, mut sc: StrokeScratch, mut out: PathBuf) -> u64 {
+    out.clear()
+    if !st.width.is_finite() || st.width <= 1e-9 || !tol.is_finite() || tol <= 0.0 || src.cmds.len() == 0 { return 0 }
+    let emitted: u64 = 0
+    let tol2 = tol * tol
+    let eps = tol * 0.05
+    clear_stroke_pts(mut sc)
+    let has_sub = false
+    let has_seg = false
+    let has_closed = false
+    let cx = 0.0
+    let cy = 0.0
+    let sx = 0.0
+    let sy = 0.0
+
+    for cmd in src.cmds {
+        if out.cmds.len() + 2 > MAX_STROKE_POINTS || emitted >= MAX_STROKE_POINTS {
+            emitted = MAX_STROKE_POINTS
+            break
+        }
+        match cmd {
+            .Move { x, y } => {
+                if has_sub && has_seg {
+                    emit_subpath_stroke(mut sc, false, st, tol, eps, tf, mut emitted, mut out)
+                }
+                clear_stroke_pts(mut sc)
+                sc.pts.push(Pt { x, y })
+                sc.kinds.push(.Corner)
+                has_sub = true
+                has_seg = false
+                has_closed = false
+                cx = x
+                cy = y
+                sx = x
+                sy = y
+            }
+            .Line { x, y } => {
+                if resume_stroke_sub(mut sc, mut has_sub, mut has_closed, sx, sy, mut cx, mut cy) {
+                    push_unique_pt(mut sc.pts, mut sc.kinds, x, y, eps, .Corner)
+                    has_seg = true
+                    cx = x
+                    cy = y
+                }
+            }
+            .Quad { cx: qx, cy: qy, x, y } => {
+                if resume_stroke_sub(mut sc, mut has_sub, mut has_closed, sx, sy, mut cx, mut cy) {
+                    let c1x = cx + (2.0 / 3.0) * (qx - cx)
+                    let c1y = cy + (2.0 / 3.0) * (qy - cy)
+                    let c2x = x + (2.0 / 3.0) * (qx - x)
+                    let c2y = y + (2.0 / 3.0) * (qy - y)
+                    flatten_cubic_pts(
+                        mut sc, cx, cy, c1x, c1y, c2x, c2y, x, y, tol2, eps, mut emitted,
+                    )
+                    has_seg = true
+                    cx = x
+                    cy = y
+                }
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                if resume_stroke_sub(mut sc, mut has_sub, mut has_closed, sx, sy, mut cx, mut cy) {
+                    flatten_cubic_pts(
+                        mut sc, cx, cy, c1x, c1y, c2x, c2y, x, y, tol2, eps, mut emitted,
+                    )
+                    has_seg = true
+                    cx = x
+                    cy = y
+                }
+            }
+            .Close => {
+                if has_sub {
+                    emit_subpath_stroke(mut sc, true, st, tol, eps, tf, mut emitted, mut out)
+                    clear_stroke_pts(mut sc)
+                    has_sub = false
+                    has_seg = false
+                    has_closed = true
+                    cx = sx
+                    cy = sy
+                }
+            }
+        }
+    }
+    if has_sub && has_seg {
+        emit_subpath_stroke(mut sc, false, st, tol, eps, tf, mut emitted, mut out)
+    }
+    emitted
+}

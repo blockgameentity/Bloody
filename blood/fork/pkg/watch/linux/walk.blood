@@ -1,0 +1,599 @@
+/// Directory tree attach, walking, creation, and subtree growth.
+namespace watch
+
+pub fn LinuxWatch.attach(mut lw: LinuxWatch, mut core: Core, root_arg: str) -> Option<u32> needs { std.sys.Fs } {
+    let root: str = std.path.trim_dir_in(std.path.PathFlavor.Posix, root_arg)
+    if root.len == 0u64 { return .None }
+    if !check_ifd_live(mut lw) {
+        core.watch_errors += 1u64
+        return .None
+    }
+    let res: std.sys.LinuxWatchAdd = add_watch_checked(lw, root)
+    if res.kind is std.sys.LinuxWatchAddKind.Ambiguous {
+        lw.need_overflow = true
+        core.watch_errors += 1u64
+        return .None
+    }
+    let created: bool = res.kind is std.sys.LinuxWatchAddKind.Created
+    let shot: i32 = match res.kind {
+        std.sys.LinuxWatchAddKind.Created | std.sys.LinuxWatchAddKind.Existing => res.wd,
+        std.sys.LinuxWatchAddKind.ExistingUnpinned | std.sys.LinuxWatchAddKind.Ambiguous | std.sys.LinuxWatchAddKind.PinFailed | std.sys.LinuxWatchAddKind.Displaced | std.sys.LinuxWatchAddKind.Failed => -1i32,
+    }
+    if shot < 0i32 {
+        core.watch_errors += 1u64
+        return .None
+    }
+    if created {
+        retire_recycled_wd(mut lw, mut core, shot)
+    } else {
+        let existing: Vec<u32> = std.mem.take(mut lw.wd_hits)
+        defer lw.wd_hits = move existing
+        lw.dirs.dirs_of_wd(shot, mut existing)
+        let ei: u64 = 0u64
+        while ei < existing.len() {
+            if pub_id_of_slab(lw, existing[ei]) is .Some(pid) { return .Some(pid) }
+            ei += 1u64
+        }
+        note_bind_wd(mut lw, shot)
+    }
+    let slab_id: u32 = lw.dirs.add_root(root, shot)
+    if slab_id == NO_DIR {
+        if lw.dirs.dir_of_wd(shot) is .None {
+            remove_watch(mut lw, shot)
+        }
+        return .None
+    }
+    let pub_id: u32 = core.alloc_root_id()
+    let root_pos: u32 = lw.roots.len().to_u32()
+    let root_file_id: Option<std.sys.FileId> = path_file_id(root)
+    lw.roots.push(LinuxRoot { pub_id, slab_id, blind: RootBlind.Clear, blind_overflowed: false, unbound_pin_fd: -1i32, file_id: root_file_id })
+    index_root_slot(mut lw, slab_id, root_pos)
+    core.add_root_ignore(pub_id, root)
+    let protected: Vec<DirRef> = Vec.with_capacity(0u64)
+    let _ = grow_tree(mut lw, mut core, pub_id, slab_id, slab_id, 0u64, WalkMode.Attach, mut protected)
+    .Some(pub_id)
+}
+
+priv fn grow_tree(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    pub_root: u32,
+    slab_root: u32,
+    start: u32,
+    start_depth: u64,
+    mode: WalkMode,
+    mut protected: Vec<DirRef>,
+) -> u64 needs { std.sys.Fs } {
+    let rearm: bool = match mode {
+        WalkMode.Reconcile | WalkMode.Overflow => true,
+        WalkMode.Attach | WalkMode.NewSubtree => false,
+    }
+    let is_reconcile: bool = mode is WalkMode.Reconcile
+    let is_overflow: bool = mode is WalkMode.Overflow
+    let init_flags: u16 = if is_reconcile {
+        DIR_FROM_RECONCILE
+    } else if is_overflow {
+        DIR_OVERFLOW_SYNCED
+    } else {
+        0u16
+    }
+    let start_fresh: bool = match mode {
+        WalkMode.NewSubtree => true,
+        WalkMode.Attach | WalkMode.Reconcile | WalkMode.Overflow => false,
+    }
+    let stack: Vec<WalkFrame> = Vec.with_capacity(32u64)
+    let _ = lw.dirs.write_path(start, mut lw.scratch)
+    let start_path: std.bytes.Bytes = std.bytes.Bytes.with_capacity(lw.scratch.len())
+    start_path.push_bytes(lw.scratch.view_of())
+    stack.push(WalkFrame {
+        id: start,
+        gen: slab_gen(lw.dirs, start),
+        depth: start_depth,
+        path: move start_path,
+        fresh: start_fresh,
+        deferred: false,
+    })
+    let pend_kids: Vec<u64> = Vec.with_capacity(160u64)
+    let pend_paths: Vec<std.bytes.Bytes> = Vec.with_capacity(160u64)
+    let kid_ids: Vec<u32> = Vec.with_capacity(32u64)
+    let kid_gens: Vec<u32> = Vec.with_capacity(32u64)
+    let kid_kinds: Vec<KidKind> = Vec.with_capacity(32u64)
+    let kid_paths: Vec<std.bytes.Bytes> = Vec.with_capacity(32u64)
+    let sub_names: Vec<std.bytes.Bytes> = Vec.with_capacity(32u64)
+    let deferred_rm: Vec<i32> = Vec.with_capacity(0u64)
+    let added: u64 = 0u64
+    let relocated: bool = false
+    let _ = lw.dirs.write_path(slab_root, mut lw.rel)
+    let root_len: u64 = lw.rel.len()
+    while stack.len() > 0u64 {
+        let frame: WalkFrame = stack.pop() ?? WalkFrame {
+            id: NO_DIR, gen: 0u32, depth: 0u64, path: std.bytes.Bytes.new(), fresh: false, deferred: false,
+        }
+        let id: u32 = frame.id
+        let gen: u32 = frame.gen
+        let depth: u64 = frame.depth
+        let dir: std.bytes.Bytes = frame.path
+        let parent_fresh: bool = frame.fresh
+        let is_deferred: bool = frame.deferred
+        if depth >= MAX_PATH_DEPTH - 1u64 || !lw.dirs.is_live(id) || slab_gen(lw.dirs, id) != gen { continue }
+        if relocated && !is_deferred {
+            if !lw.dirs.write_path(id, mut lw.scratch) || !std.bytes.eq(lw.scratch.view_of(), dir.view_of()) {
+                continue
+            }
+        }
+        lw.dirs.mark_seen(id)
+        if !std.sys.pal_watch_linux_list_subdirs(dir.view_of(), depth == 0u64, mut sub_names) { continue }
+        let dir_len: u64 = dir.len()
+        let k: u64 = 0u64
+        while k < sub_names.len() {
+            let name_bytes: [u8] = sub_names[k].view_of()
+            k += 1u64
+            let child: std.bytes.Bytes = join_path_bytes(dir.view_of(), name_bytes)
+            if core.is_ignored(pub_root, strip_prefix_bytes(child.view_of(), root_len), true) { continue }
+            let have: u32 = NO_DIR
+            if rearm || relocated || is_deferred {
+                if lw.dirs.find_child(id, name_bytes) is .Some(cid) { have = cid }
+            }
+            let kind: KidKind = KidKind.Existing
+            let ki: u64 = kid_ids.len()
+            let cid: u32 = if have != NO_DIR {
+                if lw.dirs.record(have).wd < 0i32 {
+                    kind = KidKind.Rearm
+                    pend_kids.push(ki)
+                    pend_paths.push(child.clone())
+                } else {
+                    kind = KidKind.Verify
+                    pend_kids.push(ki)
+                    pend_paths.push(child.clone())
+                }
+                have
+            } else {
+                let made: u32 = lw.dirs.add(id, name_bytes, init_flags, -1i32)
+                if made == NO_DIR { continue }
+                if is_reconcile { lw.has_reconcile_fresh = true }
+                if is_overflow { lw.has_overflow_synced = true }
+                kind = KidKind.Fresh
+                pend_kids.push(ki)
+                pend_paths.push(child.clone())
+                made
+            }
+            kid_ids.push(cid)
+            kid_gens.push(slab_gen(lw.dirs, cid))
+            kid_kinds.push(kind)
+            kid_paths.push(move child)
+            if pend_kids.len() >= 128u64 {
+                watch_many(
+                    mut lw,
+                    mut core, pub_root, slab_root, id, dir_len, parent_fresh, mode,
+                    mut pend_kids, mut pend_paths,
+                    mut kid_ids, mut kid_gens, mut kid_kinds,
+                    mut added, mut relocated, mut protected, mut deferred_rm,
+                )
+                if !lw.dirs.is_live(id) || slab_gen(lw.dirs, id) != gen { break }
+            }
+        }
+        watch_many(
+            mut lw,
+            mut core, pub_root, slab_root, id, dir_len, parent_fresh, mode,
+            mut pend_kids, mut pend_paths,
+            mut kid_ids, mut kid_gens, mut kid_kinds,
+            mut added, mut relocated, mut protected, mut deferred_rm,
+        )
+        let child_depth: u64 = depth + 1u64
+        while kid_ids.len() > 0u64 {
+            let kid_id: u32 = kid_ids.pop() ?? NO_DIR
+            let kid_gen: u32 = kid_gens.pop() ?? 0u32
+            let kid_kind: KidKind = kid_kinds.pop() ?? KidKind.Existing
+            let kid_path: std.bytes.Bytes = kid_paths.pop() ?? std.bytes.Bytes.new()
+            if kid_id == NO_DIR || !lw.dirs.is_live(kid_id) || slab_gen(lw.dirs, kid_id) != kid_gen {
+                continue
+            }
+            let rec: DirRec = lw.dirs.record(kid_id)
+            if !lw.dirs.is_live(id) || slab_gen(lw.dirs, id) != gen {
+                if rec.wd < 0i32 && (!rearm || (kid_kind is KidKind.Fresh)) { detach_dir(mut lw, kid_id) }
+                continue
+            }
+            match kid_kind {
+                KidKind.Deferred => {
+                    if rec.wd >= 0i32 {
+                        let owner_depth: u64 = lw.dirs.depth(kid_id)
+                        let od: u64 = if owner_depth > 0u64 { owner_depth - 1u64 } else { 0u64 }
+                        let next_depth: u64 = if owner_depth >= MAX_PATH_DEPTH {
+                            MAX_PATH_DEPTH - 1u64
+                        } else if od > child_depth {
+                            od
+                        } else {
+                            child_depth
+                        }
+                        if rearm { lw.dirs.mark_seen(kid_id) }
+                        stack.push(WalkFrame {
+                            id: kid_id,
+                            gen: kid_gen,
+                            depth: next_depth,
+                            path: move kid_path,
+                            fresh: false,
+                            deferred: true,
+                        })
+                    }
+                },
+                KidKind.Existing | KidKind.Rearm | KidKind.Fresh | KidKind.Armed => {
+                    let same_name: bool = std.bytes.eq(lw.dirs.name(kid_id), strip_prefix_bytes(kid_path.view_of(), dir_len))
+                    if rec.parent != id || !same_name { continue }
+                    if rec.wd >= 0i32 {
+                        if rearm { lw.dirs.mark_seen(kid_id) }
+                        let next_fresh: bool = kid_kind is KidKind.Armed
+                        stack.push(WalkFrame {
+                            id: kid_id,
+                            gen: kid_gen,
+                            depth: child_depth,
+                            path: move kid_path,
+                            fresh: next_fresh,
+                            deferred: is_deferred,
+                        })
+                    } else if !rearm || (kid_kind is KidKind.Fresh) {
+                        detach_dir(mut lw, kid_id)
+                    }
+                },
+                KidKind.Verify => (),
+            }
+        }
+    }
+    while deferred_rm.len() > 0u64 {
+        let wd: i32 = deferred_rm.pop() ?? -1i32
+        if wd >= 0i32 && lw.dirs.dir_of_wd(wd) is .None {
+            remove_watch(mut lw, wd)
+        }
+    }
+    added
+}
+
+/// Clones intact, non-moving descendant records from foreign sources directly renamed onto
+/// `dst_root` (a `Renamed` entry matching `cookie` without parked-buffer overflow, a live
+/// non-moving `DIR_ROOT`, or a live non-moving same-peer record already placed at `(parent_wd,
+/// dst_name)` earlier in `handle_event`) so queued child writes and subsequent child renames
+/// replay at their pre-rename paths before `grow_tree` reconciles disk.
+priv fn clone_direct_foreign_subtrees(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    pub_root: u32,
+    slab_root: u32,
+    dst_root: u32,
+    dst_depth: u64,
+    dst_name: [u8],
+    wd: i32,
+    cookie: u32,
+) {
+    if cookie == 0u32 || wd < 0i32 || dst_depth >= MAX_PATH_DEPTH - 1u64 { return }
+    let dst_parent: u32 = lw.dirs.record(dst_root).parent
+    let dst_parent_wd: i32 = if dst_parent != NO_DIR && lw.dirs.is_live(dst_parent) {
+        lw.dirs.record(dst_parent).wd
+    } else {
+        -1i32
+    }
+    let srcs: Vec<u32> = Vec.with_capacity(2u64)
+    let saw_stale: bool = false
+    let saw_uncloned: bool = false
+    let cur: u32 = match lw.dirs.dir_of_wd(wd) {
+        .Some(h) => h,
+        .None => return,
+    }
+    while cur != NO_DIR {
+        let next_cur: u32 = slab_next_wd_dir(lw.dirs, cur)
+        if lw.dirs.is_live(cur) && !slab_is_descendant_any(lw.dirs, cur, slab_root) {
+            let cr: DirRec = lw.dirs.record(cur)
+            if lw.has_inner_untracked && (cr.flags & DIR_INNER_UNTRACKED) != 0u16 {
+                saw_uncloned = true
+            }
+            if lw.has_sync_pending && slab_in_sync_pending_subtree(lw.dirs, cur) {
+                saw_stale = true
+            } else if (cr.flags & (DIR_ROOT | DIR_MOVING | DIR_ROTATED)) == DIR_ROOT {
+                srcs.push(cur)
+            } else if (cr.flags & (DIR_MOVING | DIR_ROTATED)) == DIR_MOVING {
+                let cgen: u32 = slab_gen(lw.dirs, cur)
+                let direct_ok: bool = false
+                let ri: u64 = 0u64
+                while ri < lw.renamed.len() {
+                    let held: Renamed = lw.renamed[ri]
+                    ri += 1u64
+                    if held.dir == cur && held.gen == cgen && held.cookie == cookie && held.slab_root != slab_root {
+                        direct_ok = ((held.state is RenameState.Moving)
+                            || (held.state is RenameState.MovingSeen)
+                            || (held.state is RenameState.Claimed))
+                            && !held.overflowed
+                        if direct_ok { srcs.push(cur) }
+                        if held.overflowed { saw_stale = true }
+                        break
+                    }
+                }
+                if !direct_ok { saw_uncloned = true }
+            } else if (cr.flags & (DIR_ROOT | DIR_MOVING | DIR_ROTATED)) == 0u16 && dst_parent_wd >= 0i32 {
+                let same_peer: bool = cr.parent != NO_DIR
+                    && lw.dirs.is_live(cr.parent)
+                    && lw.dirs.record(cr.parent).wd == dst_parent_wd
+                    && std.bytes.eq(lw.dirs.name(cur), dst_name)
+                    && (lw.renamed.len() == 0u64 || !slab_in_moving_subtree(lw.dirs, cur))
+                if same_peer {
+                    srcs.push(cur)
+                } else if !saw_uncloned && lw.renamed.len() > 0u64 && slab_in_moving_subtree(lw.dirs, cur) && slab_has_child(lw.dirs, cur) {
+                    saw_uncloned = true
+                }
+            }
+        }
+        cur = next_cur
+    }
+    if saw_stale { push_root_blind_overflow(mut lw, mut core, slab_root) }
+    if saw_uncloned { mark_root_blind(mut lw, slab_root, true) }
+    if srcs.len() == 0u64 { return }
+    let skip_mask: u16 = DIR_MOVING | DIR_ROTATED | DIR_ROOT | DIR_SYNC_PENDING
+    let any_kid: bool = false
+    let si: u64 = 0u64
+    while si < srcs.len() {
+        if slab_has_child(lw.dirs, srcs[si]) {
+            any_kid = true
+            break
+        }
+        si += 1u64
+    }
+    if !any_kid { return }
+    let has_ignores: bool = core_has_ignore_rules(core, pub_root)
+    let has_moving: bool = lw.renamed.len() > 0u64
+    let name_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let kids: Vec<u32> = Vec.with_capacity(8u64)
+    let stack: Vec<ClonePair> = Vec.with_capacity(16u64)
+    let pi: u64 = 0u64
+    while pi < srcs.len() {
+        if slab_has_child(lw.dirs, srcs[pi]) {
+            stack.push(ClonePair { src: srcs[pi], dst: dst_root, depth: dst_depth })
+        }
+        pi += 1u64
+    }
+    while stack.len() > 0u64 {
+        let pair: ClonePair = stack.pop() ?? ClonePair { src: NO_DIR, dst: NO_DIR, depth: MAX_PATH_DEPTH }
+        if pair.src == NO_DIR || pair.depth >= MAX_PATH_DEPTH - 1u64 { continue }
+        kids.clear()
+        slab_push_children(lw.dirs, pair.src, pair.src, mut kids, lw.dirs.recs.len())
+        if kids.len() > 1u64 {
+            // Descending slot-ID order preserves the original collision precedence.
+            kids.sort_unstable_by({ (a: u32, b: u32) -> std.Ordering =>
+                if a > b { .Less } else if a < b { .Greater } else { .Equal }
+            })
+        }
+        let ki: u64 = 0u64
+        while ki < kids.len() {
+            let cid: u32 = kids[ki]
+            ki += 1u64
+            let r: DirRec = lw.dirs.record(cid)
+            if r.wd < 0i32 || (r.flags & skip_mask) != 0u16 { continue }
+            let cwd: i32 = r.wd
+            name_buf.clear()
+            name_buf.push_bytes(lw.dirs.name(cid))
+            let skip: bool = false
+            if has_ignores {
+                if lw.dirs.write_rel(pair.dst, slab_root, mut lw.rel) {
+                    join_rel(mut lw.scratch, lw.rel.view_of(), name_buf.view_of())
+                    if core.is_ignored(pub_root, lw.scratch.view_of(), true) { skip = true }
+                }
+            }
+            let can_clone: bool = !skip
+                && (slab_find_wd_in_root(lw.dirs, slab_root, cwd, NO_DIR, has_moving) is .None)
+                && !(has_moving && (slab_find_moving_wd_in_root(lw.dirs, slab_root, cwd, NO_DIR) is .Some))
+                && (lw.dirs.find_child(pair.dst, name_buf.view_of()) is .None)
+            if can_clone {
+                let cflags: u16 = r.flags & (DIR_FROM_RECONCILE | DIR_OVERFLOW_SYNCED)
+                let made: u32 = lw.dirs.add(pair.dst, name_buf.view_of(), cflags, cwd)
+                if made != NO_DIR {
+                    if (cflags & DIR_FROM_RECONCILE) != 0u16 { lw.has_reconcile_fresh = true }
+                    if (cflags & DIR_OVERFLOW_SYNCED) != 0u16 { lw.has_overflow_synced = true }
+                    if slab_has_child(lw.dirs, cid) {
+                        stack.push(ClonePair { src: cid, dst: made, depth: pair.depth + 1u64 })
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn LinuxWatch.new_dir(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    pub_root: u32,
+    slab_root: u32,
+    parent: u32,
+    name: [u8],
+) -> Option<u32> needs { std.sys.Fs } {
+    new_dir_inner(mut lw, mut core, pub_root, slab_root, parent, name, false, 0u32, b"", 0u64)
+}
+
+priv fn new_dir_inner(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    pub_root: u32,
+    slab_root: u32,
+    parent: u32,
+    name: [u8],
+    from_create: bool,
+    cookie: u32,
+    buf: [u8],
+    next_off: u64,
+) -> Option<u32> needs { std.sys.Fs } {
+    if lw.pruned_wds.len() > 0u64 { mark_pruned_arrived(mut lw, pub_root) }
+    let old_id: u32 = NO_DIR
+    let old_wd: i32 = -1i32
+    let existing_opt: Option<u32> = if lw.has_reconcile_fresh {
+        slab_find_child_oldest(lw.dirs, parent, name)
+    } else {
+        lw.dirs.find_child(parent, name)
+    }
+    if existing_opt is .Some(existing) {
+        let ewd: i32 = lw.dirs.record(existing).wd
+        if ewd < 0i32 {
+            mark_root_blind(mut lw, slab_root, true)
+            return watch_dir(mut lw, mut core, slab_root, existing, 0u32)
+        }
+        old_id = existing
+        old_wd = ewd
+    }
+    let child_depth: u64 = lw.dirs.depth(parent)
+    if child_depth >= MAX_PATH_DEPTH {
+        mark_root_blind(mut lw, slab_root, true)
+        return .None
+    }
+    let _ = lw.dirs.write_child_path(parent, name, mut lw.full)
+    let old_gen: u32 = if old_id != NO_DIR { slab_gen(lw.dirs, old_id) } else { 0u32 }
+    let parent_gen: u32 = slab_gen(lw.dirs, parent)
+    let root_gen: u32 = slab_gen(lw.dirs, slab_root)
+    if !check_ifd_live(mut lw) {
+        mark_root_blind(mut lw, slab_root, true)
+        core.watch_errors += 1u64
+        return .None
+    }
+    let res: std.sys.LinuxWatchAdd = add_watch_checked(lw, lw.full.view_of())
+    if res.kind is std.sys.LinuxWatchAddKind.Ambiguous {
+        lw.need_overflow = true
+        mark_root_blind(mut lw, slab_root, true)
+        core.watch_errors += 1u64
+        return .None
+    }
+    let created: bool = res.kind is std.sys.LinuxWatchAddKind.Created
+    let wd: i32 = match res.kind {
+        std.sys.LinuxWatchAddKind.Created | std.sys.LinuxWatchAddKind.Existing => res.wd,
+        std.sys.LinuxWatchAddKind.ExistingUnpinned | std.sys.LinuxWatchAddKind.Ambiguous | std.sys.LinuxWatchAddKind.PinFailed | std.sys.LinuxWatchAddKind.Displaced | std.sys.LinuxWatchAddKind.Failed => -1i32,
+    }
+    if wd < 0i32 {
+        mark_root_blind(mut lw, slab_root, true)
+        if old_id == NO_DIR {
+            core.watch_errors += 1u64
+        } else if !from_create && old_id != slab_root {
+            displace_child(mut lw, slab_root, old_id, false)
+        }
+        return .None
+    }
+    if created {
+        retire_recycled_wd(mut lw, mut core, wd)
+        if old_id != NO_DIR && (!lw.dirs.is_live(old_id) || slab_gen(lw.dirs, old_id) != old_gen) {
+            old_id = NO_DIR
+            old_wd = -1i32
+            if from_create && lw.pruned_wds.len() > 0u64 { mark_pruned_arrived(mut lw, pub_root) }
+        }
+        if !lw.dirs.is_live(parent) || slab_gen(lw.dirs, parent) != parent_gen || !lw.dirs.is_live(slab_root) || slab_gen(lw.dirs, slab_root) != root_gen {
+            if lw.dirs.dir_of_wd(wd) is .None { remove_watch(mut lw, wd) }
+            return .None
+        }
+    }
+    if old_id != NO_DIR && wd == old_wd {
+        let was_rec: bool = lw.has_reconcile_fresh && slab_is_from_reconcile(lw.dirs, old_id)
+        let expected: bool = was_rec || (lw.has_overflow_synced && slab_is_overflow_synced(lw.dirs, old_id))
+        if was_rec { slab_clear_from_reconcile(mut lw.dirs, old_id) }
+        if !from_create { record_landed(mut lw, old_id, parent) }
+        if !expected {
+            mark_root_blind(mut lw, slab_root, true)
+        } else if lw.renamed.len() > 0u64 {
+            mark_inner_moving_seen(mut lw, slab_root, NO_DIR, true)
+        }
+        return .Some(old_id)
+    }
+    let has_moving: bool = lw.renamed.len() > 0u64
+    if slab_find_wd_in_root(lw.dirs, slab_root, wd, NO_DIR, has_moving) is .Some(owner) {
+        let same_rec_owner: bool = lw.has_reconcile_fresh
+            && slab_is_from_reconcile(lw.dirs, owner)
+            && lw.dirs.record(owner).parent == parent
+            && std.bytes.eq(lw.dirs.name(owner), name)
+        if same_rec_owner {
+            slab_clear_from_reconcile(mut lw.dirs, owner)
+            if !from_create { record_landed(mut lw, owner, parent) }
+            if has_moving { mark_inner_moving_seen(mut lw, slab_root, NO_DIR, true) }
+        } else {
+            mark_root_blind(mut lw, slab_root, true)
+            if lw.has_sync_pending && slab_in_sync_pending_subtree(lw.dirs, owner) {
+                queue_deferred_new(mut lw, slab_root, pub_root, parent)
+            }
+        }
+        if old_id != NO_DIR && !from_create && old_id != slab_root {
+            displace_child(mut lw, slab_root, old_id, false)
+        }
+        return .None
+    }
+    let reused_moving: bool = has_moving && (slab_find_moving_wd_in_root(lw.dirs, slab_root, wd, NO_DIR) is .Some)
+    let reused_moving_out: bool = has_moving && slab_wd_has_moving_outside_root(lw.dirs, slab_root, wd)
+    let shared_foreign: bool = wd_shared_foreign_elsewhere(lw.dirs, slab_root, parent, name, wd, from_create, lw.has_sync_pending, ForeignRootPolicy.SamePath)
+    let direct_confirmed: bool = false
+    if from_create {
+        // Defer when `wd` is already held by a moving record or by a foreign root at another path
+        // (e.g. mkdir/rmdir before a cross-root detour moves into `(parent, name)`), while still
+        // letting same-event nested-root peers bind the newly created directory immediately.
+        if reused_moving || reused_moving_out || shared_foreign {
+            mark_root_blind(mut lw, slab_root, true)
+            if shared_foreign { queue_deferred_new(mut lw, slab_root, pub_root, parent) }
+            return .None
+        }
+    } else if reused_moving || reused_moving_out || shared_foreign {
+        // Require a following `IN_MOVE_SELF` on `wd` before the next directory op on `parent` to
+        // bind an unpaired `IN_MOVED_TO` onto an already-tracked or suspended `wd`, so an earlier
+        // unrelated `rename(out/tmp, B/new); rmdir(B/new)` cannot bind `A/x` ahead of its actual
+        // arrival while a genuine direct move (including a moved-in `DIR_ROOT`) binds before the
+        // source retires.
+        if cookie != 0u32 {
+            let parent_wd: i32 = lw.dirs.record(parent).wd
+            match peek_move_self(buf, next_off, parent_wd, cookie, wd, -1i32) {
+                MoveSelfCheck.Yes => { direct_confirmed = true },
+                MoveSelfCheck.No | MoveSelfCheck.Overflow => {
+                    mark_root_blind(mut lw, slab_root, true)
+                    if old_id != NO_DIR && old_id != slab_root {
+                        displace_child(mut lw, slab_root, old_id, false)
+                    }
+                    queue_deferred_new(mut lw, slab_root, pub_root, parent)
+                    return .None
+                },
+                MoveSelfCheck.Unknown => {
+                    mark_root_blind(mut lw, slab_root, true)
+                    push_root_blind_overflow(mut lw, mut core, slab_root)
+                    if old_id != NO_DIR && old_id != slab_root {
+                        displace_child(mut lw, slab_root, old_id, false)
+                    }
+                    queue_deferred_new(mut lw, slab_root, pub_root, parent)
+                    return .None
+                },
+            }
+        }
+    } else if cookie != 0u32 && slab_wd_shared_outside_root(lw.dirs, slab_root, wd) {
+        // A non-moving same-peer record (e.g. a parent root processed earlier in `handle_event`
+        // for the same `IN_MOVED_TO`) already holds `wd`. When `IN_MOVE_SELF` confirms `wd` was
+        // watched before this move, clone its intact descendants and walk in `Reconcile` mode so
+        // queued child writes and subsequent child renames replay at their pre-rename paths; leave
+        // newly armed peers (no `IN_MOVE_SELF`) in `NewSubtree` so missed child detours still queue.
+        let parent_wd: i32 = lw.dirs.record(parent).wd
+        if peek_move_self(buf, next_off, parent_wd, cookie, wd, -1i32) is MoveSelfCheck.Yes {
+            direct_confirmed = true
+        }
+    }
+    if old_id != NO_DIR && old_id != slab_root {
+        if from_create && (slab_is_rotated(lw.dirs, old_id) || (lw.renamed.len() > 0u64 && (is_moving(lw, old_id) || has_renamed_descendant(lw, old_id)))) {
+            notify_dropped_descendants(mut lw, mut core, old_id, true)
+        }
+        displace_child(mut lw, slab_root, old_id, from_create)
+        if from_create && lw.pruned_wds.len() > 0u64 { mark_pruned_arrived(mut lw, pub_root) }
+    }
+    note_bind_wd(mut lw, wd)
+    let id: u32 = lw.dirs.add(parent, name, 0u16, wd)
+    if id == NO_DIR {
+        mark_root_blind(mut lw, slab_root, true)
+        if lw.dirs.dir_of_wd(wd) is .None {
+            remove_watch(mut lw, wd)
+        }
+        return .None
+    }
+    let _ = detach_moving_wd_dups(mut lw, slab_root, wd, id)
+    let moving_untracked: bool = lw.has_inner_untracked && slab_is_inner_untracked(lw.dirs, id)
+    // A newly watched or returning directory may have hosted a pending or later-draining entry
+    // whose occupant moved away before `grow_tree` runs; report overflow on suppressed writes.
+    mark_root_blind(mut lw, slab_root, !direct_confirmed || moving_untracked)
+    if !from_create { record_landed(mut lw, id, parent) }
+    if direct_confirmed {
+        clone_direct_foreign_subtrees(mut lw, mut core, pub_root, slab_root, id, child_depth, name, wd, cookie)
+    }
+    let protected: Vec<DirRef> = Vec.with_capacity(0u64)
+    let mode: WalkMode = if reused_moving || reused_moving_out || shared_foreign || direct_confirmed { WalkMode.Reconcile } else { WalkMode.NewSubtree }
+    let added: u64 = grow_tree(mut lw, mut core, pub_root, slab_root, id, child_depth, mode, mut protected)
+    if direct_confirmed && added > 0u64 { mark_root_blind(mut lw, slab_root, true) }
+    .Some(id)
+}

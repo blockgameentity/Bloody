@@ -1,0 +1,318 @@
+/// Smart-case uppercase literal scanning and multi-pattern regex combining/escaping for `bgrep`.
+namespace bgrep
+
+/// Whether scalar `sc` is Unicode uppercase (`Lu`): its simple uppercase form is itself and
+/// its simple lowercase form differs. Titlecase (`Lt`, e.g. `ǅ`) has a distinct uppercase form,
+/// so only `Lu` turns smart case off, as ripgrep's `char::is_uppercase` does.
+@inline
+priv fn scalar_is_upper_val(sc: u32) -> bool {
+    if sc >= 0x110000u32 || (sc >= 0xD800u32 && sc <= 0xDFFFu32) { return false }
+    let c: std.text.Char = std.text.Char(sc)
+    std.text.upper_char(c) == c && std.text.lower_char(c) != c
+}
+
+@inline
+priv fn scalar_is_upper(pat: str, at: u64) -> (bool, u64) {
+    let c: u8 = pat.byte(at)
+    if c < 128u8 {
+        (c >= 'A' && c <= 'Z', 1)
+    } else {
+        (scalar_is_upper_val(pat.scalar_at(at)), std.text.scalar_len(c))
+    }
+}
+
+/// Matches `rg -S -P` (`grep-pcre2::literal_has_uppercase`): skips `\` plus one scalar and
+/// disables case folding if any remaining scalar in `pat` is uppercase.
+priv fn has_upper_pcre_literal(pat: str) -> bool {
+    let i: u64 = 0
+    while i < pat.len {
+        let c: u8 = pat.byte(i)
+        if c == '\\' {
+            if i + 1 >= pat.len { break }
+            let nb: u8 = pat.byte(i + 1)
+            i += 1 + (if nb >= 128u8 { std.text.scalar_len(nb) } else { 1 })
+            continue
+        }
+        let (up, step) = scalar_is_upper(pat, i)
+        if up { return true }
+        i += step
+    }
+    false
+}
+
+/// One open group's `(?x)` whitespace/comment scope for [[regex_has_upper_literal]].
+@derive(Copy)
+priv struct CaseScope { priv x_mode: bool }
+
+/// Up to `max_digits` hex digits at `start`: `(value, end, count)`.
+priv fn case_hex_scalar(pat: str, start: u64, max_digits: u64) -> (u32, u64, u64) {
+    let i: u64 = start
+    let v: u32 = 0u32
+    let count: u64 = 0
+    while i < pat.len && count < max_digits {
+        let .Some(d) = std.enc.hex_nibble(pat.byte(i)) else { break }
+        v = (v << 4u32) | d.to_u32()
+        count += 1
+        i += 1
+    }
+    (v, i, count)
+}
+
+/// Escapes that name a class, an assertion or a control character: never a literal scalar.
+@inline
+priv fn case_names_no_literal(b: u8) -> bool {
+    (b == 'd' || b == 'D' || b == 'w' || b == 'W' || b == 's' || b == 'S')
+        || (b == 'b' || b == 'B' || b == 'A' || b == 'z' || b == 'Z' || b == 'G' || b == 'K')
+        || (b == 'R' || b == 'X' || b == 'h' || b == 'H' || b == 'v' || b == 'V')
+        || (b == 'n' || b == 'r' || b == 't' || b == 'f' || b == 'a' || b == 'e')
+        || (b == 'N' || b == 'C' || (b >= '0' && b <= '9'))
+}
+
+/// One `\` escape at `at`: `(has_upper_literal, next_byte)`. Property names and class
+/// escapes name no literal; `\x`/`\u`/`\U` escapes and `\Q...\E` text are literals.
+priv fn case_escape_upper(pat: str, at: u64) -> (bool, u64) {
+    let n: u64 = pat.len
+    if at + 1 >= n { return (false, n) }
+    let b: u8 = pat.byte(at + 1)
+    if b == 'Q' {
+        let i: u64 = at + 2
+        while i < n {
+            if pat.byte(i) == '\\' && i + 1 < n && pat.byte(i + 1) == 'E' { return (false, i + 2) }
+            let (up, step) = scalar_is_upper(pat, i)
+            if up { return (true, i + step) }
+            i += step
+        }
+        return (false, n)
+    }
+    if b == 'p' || b == 'P' {
+        if at + 2 < n && pat.byte(at + 2) == '{' {
+            let i: u64 = at + 3
+            while i < n && pat.byte(i) != '}' { i += 1 }
+            return (false, if i < n { i + 1 } else { n })
+        }
+        return (false, if at + 3 < n { at + 3 } else { n })
+    }
+    if b == 'x' || b == 'u' || b == 'U' {
+        let fixed: u64 = if b == 'x' { 2 } else if b == 'u' { 4 } else { 8 }
+        if at + 2 < n && pat.byte(at + 2) == '{' {
+            let (v, end, count) = case_hex_scalar(pat, at + 3, 8)
+            if count > 0 && end < n && pat.byte(end) == '}' {
+                return (scalar_is_upper_val(v), end + 1)
+            }
+            return (false, if end < n { end } else { n })
+        }
+        let (v, end, count) = case_hex_scalar(pat, at + 2, fixed)
+        return (count == fixed && scalar_is_upper_val(v), end)
+    }
+    if case_names_no_literal(b) { return (false, at + 2) }
+    let (up, step) = scalar_is_upper(pat, at + 1)
+    (up, at + 1 + step)
+}
+
+/// One `[...]` class at `at`: `(has_upper_literal, next_byte)`, where `next_byte` is past
+/// the closing `]` so a suppressed class still resumes outside it. Literal members count, while
+/// property names, POSIX classes and nested set classes name no literal.
+priv fn case_class_upper(pat: str, at: u64) -> (bool, u64) {
+    let n: u64 = pat.len
+    let i: u64 = at + 1
+    let depth: u64 = 1
+    let found: bool = false
+    if i < n && pat.byte(i) == '^' { i += 1 }
+    if i < n && pat.byte(i) == ']' { i += 1 }
+    while i < n {
+        let c: u8 = pat.byte(i)
+        if c == '\\' {
+            let (up, next) = case_escape_upper(pat, i)
+            if up { found = true }
+            i = next
+        } else if c == '[' {
+            let inner: u8 = if i + 1 < n { pat.byte(i + 1) } else { 0u8 }
+            if inner == ':' || inner == '.' || inner == '=' {
+                let j: u64 = i + 2
+                while j + 1 < n && !(pat.byte(j) == inner && pat.byte(j + 1) == ']') { j += 1 }
+                i = if j + 1 < n { j + 2 } else { n }
+            } else {
+                depth += 1
+                i += 1
+            }
+        } else if c == ']' {
+            depth -= 1
+            i += 1
+            if depth == 0 { return (found, i) }
+        } else {
+            let (up, step) = scalar_is_upper(pat, i)
+            if up { found = true }
+            i += step
+        }
+    }
+    (found, n)
+}
+
+/// Whether `b` is an inline flag letter or the `-` that separates them.
+@inline
+priv fn case_flag_char(b: u8) -> bool {
+    b == 'i' || b == 'm' || b == 's' || b == 'u' || b == 'x' || b == 'U' || b == 'R' || b == '-'
+}
+
+/// Whether `pat` holds an uppercase literal that ripgrep 16.0.0's smart case sees: literals,
+/// `\x`/`\u`/`\U` escapes, `\Q...\E` text and class members count regardless of inline `(?i)` or
+/// `(?i:...)`, while group names, `(?#...)` comments, `(?x)` `#...\n` comments, flag letters,
+/// and property names do not.
+priv fn regex_has_upper_literal(pat: str) -> bool {
+    let n: u64 = pat.len
+    let stack: buf<CaseScope> = std.buf.new<CaseScope>()
+    let x_mode: bool = false
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = pat.byte(i)
+        if x_mode && c == '#' {
+            let j: u64 = i + 1
+            while j < n && pat.byte(j) != NL { j += 1 }
+            i = if j < n { j + 1 } else { n }
+        } else if c == '\\' {
+            let (up, next) = case_escape_upper(pat, i)
+            if up { return true }
+            i = next
+        } else if c == '[' {
+            let (up, next) = case_class_upper(pat, i)
+            if up { return true }
+            i = next
+        } else if c == ')' {
+            if stack.len() > 0 {
+                let f: CaseScope = stack.pop()
+                x_mode = f.x_mode
+            }
+            i += 1
+        } else if c == '(' && i + 1 < n && pat.byte(i + 1) == '?' {
+            let kind: u8 = if i + 2 < n { pat.byte(i + 2) } else { 0u8 }
+            if kind == '#' {
+                let j: u64 = i + 3
+                while j < n && pat.byte(j) != ')' { j += 1 }
+                i = if j < n { j + 1 } else { n }
+            } else if kind == 'P' && i + 3 < n && pat.byte(i + 3) == '<' {
+                stack.push(CaseScope { x_mode })
+                let j: u64 = i + 4
+                while j < n && pat.byte(j) != '>' { j += 1 }
+                i = if j < n { j + 1 } else { n }
+            } else if kind == '<' && i + 3 < n && pat.byte(i + 3) != '=' && pat.byte(i + 3) != '!' {
+                stack.push(CaseScope { x_mode })
+                let j: u64 = i + 3
+                while j < n && pat.byte(j) != '>' { j += 1 }
+                i = if j < n { j + 1 } else { n }
+            } else if kind == '<' {
+                stack.push(CaseScope { x_mode })
+                i = if i + 4 < n { i + 4 } else { n }
+            } else if case_flag_char(kind) {
+                let j: u64 = i + 2
+                let negate: bool = false
+                let next_x: bool = x_mode
+                while j < n {
+                    let f: u8 = pat.byte(j)
+                    if f == '-' { negate = true; j += 1 }
+                    else if f == 'x' { next_x = !negate; j += 1 }
+                    else if case_flag_char(f) { j += 1 }
+                    else { break }
+                }
+                if j < n && pat.byte(j) == ':' {
+                    stack.push(CaseScope { x_mode })
+                    x_mode = next_x
+                    i = j + 1
+                } else {
+                    x_mode = next_x
+                    i = if j < n { j + 1 } else { n }
+                }
+            } else {
+                stack.push(CaseScope { x_mode })
+                i = if i + 3 < n { i + 3 } else { n }
+            }
+        } else if c == '(' {
+            stack.push(CaseScope { x_mode })
+            i += 1
+        } else {
+            let (up, step) = scalar_is_upper(pat, i)
+            if up { return true }
+            i += step
+        }
+    }
+    false
+}
+
+priv fn has_upper_literal(pat: str, fixed: bool, engine: RegexEngine) -> bool {
+    if !fixed {
+        if engine is RegexEngine.Pcre2 {
+            return has_upper_pcre_literal(pat)
+        }
+        if needs_regex(pat) {
+            if engine is RegexEngine.Auto {
+                return try { regex.analyze_runtime(pat)?.has_upper_literal || regex_has_upper_literal(pat) } catch {
+                    regex.Refused { .. } => if regex.needs_pcre(pat) { has_upper_pcre_literal(pat) } else { true },
+                }
+            }
+            return try { regex.analyze_runtime(pat)?.has_upper_literal || regex_has_upper_literal(pat) } catch { regex.Refused { .. } => true }
+        }
+    }
+    let i: u64 = 0
+    while i < pat.len {
+        let (up, step) = scalar_is_upper(pat, i)
+        if up { return true }
+        i += step
+    }
+    false
+}
+
+/// Resolves the effective case-folding flag once every flag and pattern has been collected.
+pub fn resolve_case(mode: CaseMode, patterns: [str], fixed: bool, engine: RegexEngine) -> bool {
+    match mode {
+        .Sensitive => false,
+        .Insensitive => true,
+        .Smart => {
+            for p in patterns { if has_upper_literal(p, fixed, engine) { return false } }
+            true
+        },
+    }
+}
+
+/// Joins multiple regex patterns as `(?:p1)|(?:p2)` so precedence and inline flags stay scoped.
+pub fn combine_regex(patterns: [str]) -> str {
+    let cap: u64 = 0
+    for p in patterns { cap += p.len + 5 }
+    let out: str = std.text.with_capacity(cap)
+    for i in 0..patterns.len {
+        if i > 0 { std.text.push_byte(mut out, '|') }
+        out.push("(?:")
+        out.push(patterns[i])
+        std.text.push_byte(mut out, ')')
+    }
+    out
+}
+
+/// Escapes ASCII regex metacharacters while copying non-ASCII UTF-8 bytes in valid slice runs.
+priv fn escape_regex(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len + 4)
+    let run_start: u64 = 0
+    for i in 0..s.len {
+        let c: u8 = s.byte(i)
+        if c < 128u8 && is_regex_meta(c) {
+            if i > run_start { out.push(s[run_start..i]) }
+            std.text.push_byte(mut out, '\\')
+            std.text.push_byte(mut out, c)
+            run_start = i + 1
+        }
+    }
+    if run_start < s.len { out.push(s[run_start..s.len]) }
+    out
+}
+
+/// Anchors one or more patterns to match the whole line (`-x`/`--line-regexp`).
+priv fn wrap_line_regexp(patterns: [str], fixed: bool) -> str {
+    let out: str = std.text.with_capacity(32)
+    out.push("^(?:")
+    for i in 0..patterns.len {
+        if i > 0 { std.text.push_byte(mut out, '|') }
+        let p: str = if fixed { escape_regex(patterns[i]) } else { patterns[i].clone() }
+        if patterns.len > 1 { out.push("(?:"); out.push(p); std.text.push_byte(mut out, ')') }
+        else { out.push(p) }
+    }
+    out.push(")$")
+    out
+}

@@ -1,0 +1,522 @@
+name: Tool Windows Release Zip
+
+# One Windows x86-64 release archive for any Blood CLI tool: cross-emit MSVC LLVM IR on Linux,
+# link it against the MSVC CRT on windows-2025, run the tool live, then gate the flat zip with
+# tools/check-release-tarball.sh --strict before it becomes a workflow artifact.
+#
+# The tool registry is tools/win-release-targets.tsv. Each tool's Blood entry def is read from
+# apps/<tool>/package.blood, so a def name is never spelled twice: bdu is bdu.main
+# and blood-loc is blood_loc.main by that rule. This file replaces
+# .github/workflows/bgrep-windows-release.yml, which ran the same pipeline for bgrep alone.
+
+on:
+  workflow_call:
+    inputs:
+      tool:
+        description: "Tool to release: one row of tools/win-release-targets.tsv"
+        required: true
+        type: string
+      version:
+        description: "Release version, exact X.Y.Z (e.g. 0.1.5)"
+        required: true
+        type: string
+      seed_tag:
+        description: "Optional Linux blood seed release tag override (defaults to .github/release/seed.json)"
+        required: false
+        type: string
+        default: ""
+      ref:
+        description: "Git ref to build"
+        required: false
+        type: string
+        default: "dev"
+      channel:
+        description: "Anomaly Releases channel (stable or dev)"
+        required: false
+        type: string
+        default: "stable"
+  workflow_dispatch:
+    inputs:
+      tool:
+        description: "Tool to release: one row of tools/win-release-targets.tsv"
+        required: true
+        type: string
+      version:
+        description: "Release version, exact X.Y.Z (e.g. 0.1.5)"
+        required: true
+        type: string
+      seed_tag:
+        description: "Optional Linux blood seed release tag override (defaults to .github/release/seed.json)"
+        required: false
+        type: string
+        default: ""
+      ref:
+        description: "Git ref to build"
+        required: false
+        type: string
+        default: "dev"
+      channel:
+        description: "Anomaly Releases channel"
+        required: false
+        type: choice
+        options: [stable, dev]
+        default: "stable"
+
+permissions:
+  contents: read
+
+env:
+  LLVM_VERSION: "21.1.8"
+  LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+
+jobs:
+  resolve:
+    name: Resolve tool, version and entry def
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tool: ${{ steps.resolve.outputs.tool }}
+      app: ${{ steps.resolve.outputs.app }}
+      version: ${{ steps.resolve.outputs.version }}
+      main: ${{ steps.resolve.outputs.main }}
+      about: ${{ steps.resolve.outputs.about }}
+      seed_tag: ${{ steps.resolve.outputs.seed_tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      channel: ${{ steps.resolve.outputs.channel }}
+    steps:
+      - name: Checkout ${{ inputs.ref }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref }}
+
+      - name: Validate tool and version, read the entry def from package.blood
+        id: resolve
+        env:
+          TOOL: ${{ inputs.tool }}
+          VERSION: ${{ inputs.version }}
+          SEED_TAG: ${{ inputs.seed_tag }}
+          REF: ${{ inputs.ref }}
+          CHANNEL: ${{ inputs.channel || 'stable' }}
+        run: |
+          set -euo pipefail
+          case "$REF" in
+            '' | -* | *[!A-Za-z0-9._/-]*) echo "::error::ref '$REF' is not a plain git ref name"; exit 1 ;;
+          esac
+          case "$CHANNEL" in
+            stable | dev) ;;
+            *) echo "::error::channel '$CHANNEL' must be 'stable' or 'dev'"; exit 1 ;;
+          esac
+          case "$TOOL" in
+            '' | *[!a-z0-9-]* | -* | *-) echo "::error::tool '$TOOL' is not a lowercase tool name"; exit 1 ;;
+          esac
+          if ! grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' <<<"$VERSION"; then
+            echo "::error::version '$VERSION' is not exact X.Y.Z semver (no leading zeros, no pre-release or build suffix)"
+            exit 1
+          fi
+          if [ -z "$SEED_TAG" ]; then
+            SEED_TAG=$(bash -c '. .github/release/lib.sh && validate_seed_manifest && jq -er .tag .github/release/seed.json')
+          fi
+          if ! grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' <<<"$SEED_TAG"; then
+            echo "::error::seed_tag '$SEED_TAG' is not a vX.Y.Z release tag (no leading zeros, no pre-release or build suffix)"
+            exit 1
+          fi
+          if ! row=$(awk -F '\t' -v tool="$TOOL" '$1 == tool { print $0; found = 1 } END { exit found ? 0 : 1 }' tools/win-release-targets.tsv); then
+            echo "::error::unknown tool '$TOOL'; tools/win-release-targets.tsv lists:"
+            cut -f1 tools/win-release-targets.tsv | grep -v '^#'
+            exit 1
+          fi
+          about=$(printf '%s\n' "$row" | cut -f2-)
+          app=$(bash -c '. .github/release/lib.sh && app_of "$1"' _ "$TOOL")
+          pkg="apps/$app/package.blood"
+          [ -f "$pkg" ] || { echo "::error::$pkg is missing"; exit 1; }
+          main=$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$pkg" | awk 'NR == 1')
+          [ -n "$main" ] || { echo "::error::$pkg names no entry:"; exit 1; }
+          # A def is ns.ns...fn of plain identifiers and nothing else, so the value cannot
+          # carry regex metacharacters into any grep -E below (or into the emitter later).
+          if ! grep -Eq '^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)+$' <<<"$main"; then
+            echo "::error::$pkg entry: '$main' is not a lowercase dotted identifier (want ns.ns...fn)"
+            exit 1
+          fi
+          ns=${main%.*}
+          fn=${main##*.}
+          grep -rEq "^namespace $ns([[:space:];]|$)" "apps/$app" \
+            || { echo "::error::$main names namespace $ns, which no file in apps/$app declares"; exit 1; }
+          grep -rEq "^[[:space:]]*(pub )?fn ${fn}[[:space:]]*\(" "apps/$app" \
+            || { echo "::error::$main names fn $fn, which no file in apps/$app defines"; exit 1; }
+          # One commit for the whole run: every later job pins this sha instead of re-resolving
+          # ref, so a push mid-run cannot make jobs build different trees.
+          sha=$(git rev-parse --verify 'HEAD^{commit}')
+          {
+            echo "tool=$TOOL"
+            echo "app=$app"
+            echo "version=$VERSION"
+            echo "main=$main"
+            echo "about=$about"
+            echo "seed_tag=$SEED_TAG"
+            echo "sha=$sha"
+            echo "channel=$CHANNEL"
+          } >> "$GITHUB_OUTPUT"
+          printf 'tool=%s  app=%s  version=%s  entry=%s  seed_tag=%s  about=%s  sha=%s\n' \
+            "$TOOL" "$app" "$VERSION" "$main" "$SEED_TAG" "$about" "$sha"
+
+  emit-win64-ir:
+    name: Emit ${{ needs.resolve.outputs.main }} Win64 IR (ubuntu-latest)
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout ${{ needs.resolve.outputs.sha }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download & verify Linux blood seed (${{ needs.resolve.outputs.seed_tag }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.seed_tag }}
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          # Fixed-string match plus an exact filename field check: the tag is already vX.Y.Z,
+          # and grep -F means no tag byte is ever read as a pattern.
+          sums() {
+            local want="$1"
+            grep -F "  ${want}" SHA256SUMS.txt | awk -v f="${want}" '$2 == f' | sha256sum -c -
+          }
+          PINNED_TAG=""
+          if [ -f .github/release/seed.json ]; then
+            PINNED_TAG=$(jq -er '.tag' .github/release/seed.json)
+          fi
+          if [ -n "$PINNED_TAG" ] && [ "$TAG" = "$PINNED_TAG" ]; then
+            env -u GITHUB_PATH BLOOD_SEED_DIR="${RUNNER_TEMP}/seed" .github/release/seed.sh linux-x86_64
+            SEED_BIN="${RUNNER_TEMP}/seed/blood"
+          else
+            mkdir -p "${RUNNER_TEMP}/seed"
+            if gh release download "$TAG" -R "${GITHUB_REPOSITORY}" -p "blood-${VER}-linux-x86_64.tar.gz" -p "SHA256SUMS.txt" -D "${RUNNER_TEMP}/seed" 2>/dev/null; then
+              (cd "${RUNNER_TEMP}/seed" && sums "blood-${VER}-linux-x86_64.tar.gz")
+              if [ -d "${RUNNER_TEMP}/seed/std-store" ] && [ ! -L "${RUNNER_TEMP}/seed/std-store" ]; then
+                chmod -R u+rwX "${RUNNER_TEMP}/seed/std-store"
+              fi
+              rm -rf "${RUNNER_TEMP}/seed/std-store"
+              tar -xzf "${RUNNER_TEMP}/seed/blood-${VER}-linux-x86_64.tar.gz" -C "${RUNNER_TEMP}/seed"
+              if [ -d "${RUNNER_TEMP}/seed/std-store" ] && [ ! -L "${RUNNER_TEMP}/seed/std-store" ]; then
+                chmod -R u+rwX "${RUNNER_TEMP}/seed/std-store"
+              fi
+              SEED_BIN="$(find "${RUNNER_TEMP}/seed" -type f -name blood | awk 'NR == 1')"
+            else
+              gh release download "$TAG" -R "${GITHUB_REPOSITORY}" -p "blood-${TAG}-linux-x86_64" -p "SHA256SUMS.txt" -D "${RUNNER_TEMP}/seed"
+              (cd "${RUNNER_TEMP}/seed" && sums "blood-${TAG}-linux-x86_64")
+              SEED_BIN="${RUNNER_TEMP}/seed/blood-${TAG}-linux-x86_64"
+            fi
+          fi
+          chmod +x "${SEED_BIN}"
+          echo "LINUX_BLOOD=${SEED_BIN}" >> "${GITHUB_ENV}"
+          "${SEED_BIN}" --version
+
+      - name: Emit x86_64-pc-windows-msvc Release LLVM IR for ${{ needs.resolve.outputs.main }}
+        env:
+          APP: ${{ needs.resolve.outputs.app }}
+          MAIN_DEF: ${{ needs.resolve.outputs.main }}
+        run: |
+          set -euo pipefail
+          rm -rf .blood
+          printf 'Workspace {\n    members: ["std", "pkg/**", "apps/%s"]\n}\n' "${APP}" > workspace.blood
+          "${LINUX_BLOOD}" load --stage-only .
+          mkdir -p "${RUNNER_TEMP}/tool-win-ir"
+          "${LINUX_BLOOD}" build --emit-ir "${MAIN_DEF}" --target x86_64-pc-windows-msvc -o "${RUNNER_TEMP}/tool-win-ir"
+          find "${RUNNER_TEMP}/tool-win-ir" -maxdepth 1 -type f | sort | awk 'NR <= 25'
+
+      - name: Upload Win64 LLVM IR shards
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: win64-ir-${{ needs.resolve.outputs.tool }}
+          path: ${{ runner.temp }}/tool-win-ir
+          retention-days: 1
+
+  link-and-package-windows:
+    name: Link, smoke-test & package ${{ needs.resolve.outputs.tool }}-${{ needs.resolve.outputs.version }} (windows-2025)
+    needs: [resolve, emit-win64-ir]
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - name: Checkout ${{ needs.resolve.outputs.sha }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Locate MSVC & Windows 11 SDK (vswhere + Enter-VsDevShell amd64)
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+
+      - name: Cache immutable LLVM ${{ env.LLVM_VERSION }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\blood-ci-tools\llvm-${{ env.LLVM_VERSION }}
+          key: win-llvm-${{ env.LLVM_VERSION }}-x64-v1
+
+      - name: Provision LLVM ${{ env.LLVM_VERSION }} on cache miss
+        run: |
+          $llvmRoot = "C:\blood-ci-tools\llvm-$($env:LLVM_VERSION)"
+          $llvmBin = Join-Path $llvmRoot "bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
+            New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $($env:LLVM_VERSION)" }
+            tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM archive" }
+            Remove-Item -LiteralPath $archive -Force
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Download Win64 LLVM IR shards
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: win64-ir-${{ needs.resolve.outputs.tool }}
+          path: ${{ runner.temp }}/tool-win-ir
+
+      - name: Compile Release IR shards & link native ${{ needs.resolve.outputs.tool }}.exe (PE32+ x64)
+        env:
+          TOOL: ${{ needs.resolve.outputs.tool }}
+          TOOL_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tool = $env:TOOL
+          $irDir = Join-Path $env:RUNNER_TEMP "tool-win-ir"
+          $objDir = Join-Path $env:RUNNER_TEMP "tool-win-obj"
+          $stageDir = Join-Path $env:RUNNER_TEMP "tool-stage"
+          New-Item -ItemType Directory -Force -Path $objDir, $stageDir | Out-Null
+
+          $manifestPath = Join-Path $irDir "MANIFEST.txt"
+          $manifestLines = if (Test-Path -LiteralPath $manifestPath) { @(Get-Content -LiteralPath $manifestPath) } else { @() }
+          $llPaths = @()
+          foreach ($line in $manifestLines) {
+            if ($line -match '^([0-9]{4}-[^ ]+\.ll) [0-9]') { $llPaths += (Join-Path $irDir $Matches[1]) }
+          }
+          if ($llPaths.Count -eq 0) {
+            $llPaths = @(Get-ChildItem -LiteralPath $irDir -Filter "*.ll" | Sort-Object Name | ForEach-Object { $_.FullName })
+          }
+          if ($llPaths.Count -eq 0) { throw "No .ll shards found in $irDir" }
+
+          $cflagsLine = ($manifestLines | Where-Object { $_ -like 'cflags: *' } | Select-Object -First 1)
+          $irCflags = @()
+          if ($cflagsLine) {
+            $irCflags = @($cflagsLine.Substring(8).Trim() -split '\s+' | Where-Object { $_ -ne '' })
+          }
+          if ($irCflags.Count -eq 0) {
+            $irCflags = @("-O3", "-march=x86-64-v3", "-Wno-override-module", "-fms-runtime-lib=dll", "--target=x86_64-pc-windows-msvc")
+          }
+          if (-not ($irCflags -contains "-Wno-override-module")) { $irCflags += "-Wno-override-module" }
+          if (-not ($irCflags -contains "-fms-runtime-lib=dll")) { $irCflags += "-fms-runtime-lib=dll" }
+          if (-not ($irCflags | Where-Object { $_ -like '--target=*' })) { $irCflags += "--target=x86_64-pc-windows-msvc" }
+          Write-Host ("IR cflags: " + ($irCflags -join " "))
+
+          $llPaths | ForEach-Object -Parallel {
+            $base = [System.IO.Path]::GetFileNameWithoutExtension($_)
+            $obj = Join-Path $using:objDir ($base + ".obj")
+            $flags = @($using:irCflags)
+            & clang.exe -c @flags $_ -o $obj
+            if ($LASTEXITCODE -ne 0) { throw "clang failed on $_ ($LASTEXITCODE)" }
+          } -ThrottleLimit ([Environment]::ProcessorCount)
+
+          $nativeSrcs = @()
+          foreach ($line in $manifestLines) {
+            if ($line -match '^native-src: ([^ ]+) [0-9]') { $nativeSrcs += $Matches[1] }
+          }
+          if ($nativeSrcs.Count -gt 0) {
+            $nativeCflagsLine = ($manifestLines | Where-Object { $_ -like 'native-cflags: *' } | Select-Object -First 1)
+            $rawNativeCflags = @()
+            if ($nativeCflagsLine) {
+              $rawNativeCflags = @($nativeCflagsLine.Substring(15).Trim() -split '\s+' | Where-Object { $_ -ne '' })
+            }
+            if ($rawNativeCflags.Count -eq 0) {
+              $rawNativeCflags = @("-O3", "-fms-runtime-lib=dll", "--target=x86_64-pc-windows-msvc")
+            }
+            if (-not ($rawNativeCflags -contains "-fms-runtime-lib=dll")) { $rawNativeCflags += "-fms-runtime-lib=dll" }
+            if (-not ($rawNativeCflags | Where-Object { $_ -like '--target=*' })) { $rawNativeCflags += "--target=x86_64-pc-windows-msvc" }
+            $nativeCflags = @()
+            for ($i = 0; $i -lt $rawNativeCflags.Count; $i++) {
+              $tok = $rawNativeCflags[$i]
+              if ($tok -eq "-I" -and ($i + 1) -lt $rawNativeCflags.Count) {
+                $i++
+                $inc = $rawNativeCflags[$i]
+                if (-not [System.IO.Path]::IsPathRooted($inc)) { $inc = Join-Path $irDir ($inc.Replace('/', '\')) }
+                $nativeCflags += "-I"
+                $nativeCflags += $inc
+              } elseif ($tok.StartsWith("-I") -and $tok.Length -gt 2) {
+                $inc = $tok.Substring(2)
+                if (-not [System.IO.Path]::IsPathRooted($inc)) { $inc = Join-Path $irDir ($inc.Replace('/', '\')) }
+                $nativeCflags += ("-I" + $inc)
+              } else {
+                $nativeCflags += $tok
+              }
+            }
+            $nativeSrcs | ForEach-Object -Parallel {
+              $rel = $_
+              $srcPath = Join-Path $using:irDir ($rel.Replace('/', '\'))
+              if (-not (Test-Path -LiteralPath $srcPath)) { throw "Staged native source missing: $srcPath" }
+              $cname = ($rel -replace '[/\\:]', '_')
+              $obj = Join-Path $using:objDir ("native_" + $cname + ".obj")
+              $flags = @($using:nativeCflags)
+              & clang.exe -c @flags $srcPath -o $obj
+              if ($LASTEXITCODE -ne 0) { throw "clang failed on native source $rel ($LASTEXITCODE)" }
+            } -ThrottleLimit ([Environment]::ProcessorCount)
+          }
+
+          $objs = @(Get-ChildItem -LiteralPath $objDir -Filter "*.obj" | Sort-Object Name | ForEach-Object { $_.FullName })
+          $resFiles = @(Get-ChildItem -LiteralPath $irDir -Filter "*.res" -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { $_.FullName })
+          $linkInputs = @($objs + $resFiles)
+          $rsp = Join-Path $objDir "link.rsp"
+          $rspLines = @($linkInputs | ForEach-Object { '"' + ($_.Replace('\', '/').Replace('"', '\"')) + '"' })
+          [System.IO.File]::WriteAllText($rsp, (($rspLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+
+          $outExe = Join-Path $stageDir "$tool.exe"
+          $winLibs = @(
+            "kernel32.lib", "synchronization.lib", "bcrypt.lib", "ws2_32.lib",
+            "legacy_stdio_definitions.lib", "msvcrt.lib", "ucrt.lib", "vcruntime.lib"
+          )
+          & lld-link.exe /NOLOGO /Brepro /SUBSYSTEM:CONSOLE /STACK:8388608 /NODEFAULTLIB:libcmt `
+            /OPT:REF /OPT:SAFEICF /DEBUG:NONE `
+            "/OUT:$outExe" "@$rsp" @winLibs
+          if ($LASTEXITCODE -ne 0) { throw "lld-link failed ($LASTEXITCODE)" }
+
+          # PE32+ x64: MZ, PE\0\0, machine 0x8664, optional-header magic 0x020B.
+          $b = [System.IO.File]::ReadAllBytes($outExe)
+          $peOff = [System.BitConverter]::ToInt32($b, 0x3C)
+          $machine = [System.BitConverter]::ToUInt16($b, $peOff + 4)
+          $magic = [System.BitConverter]::ToUInt16($b, $peOff + 24)
+          if ($b[0] -ne 0x4D -or $b[1] -ne 0x5A -or $machine -ne 0x8664 -or $magic -ne 0x020B) {
+            throw "Invalid PE32+ x64 image ($outExe)"
+          }
+
+          # Zero-MinGW-DLL gate: every imported DLL must be a Windows or MSVC CRT DLL.
+          Write-Host "=== COFF DLL IMPORTS ==="
+          $dlls = @(& llvm-readobj.exe --coff-imports $outExe |
+            Select-String -Pattern 'Name: (.*)' |
+            ForEach-Object { $_.Matches[0].Groups[1].Value } |
+            Sort-Object -Unique)
+          $dlls | ForEach-Object { Write-Host "  $_" }
+          $mingw = @($dlls | Where-Object { $_ -match '(?i)^(libgcc|libstdc|libwinpthread|msys|mingwm|zlib1|libssp|libc\+\+)' })
+          if ($mingw.Count -gt 0) { throw "ZERO-MINGW-DLL GATE FAILED: $($mingw -join ', ')" }
+          foreach ($stray in @(Get-ChildItem -LiteralPath $stageDir -Filter "*.dll" -ErrorAction SilentlyContinue)) {
+            throw "ZERO-MINGW-DLL GATE FAILED: $($stray.Name) is bundled beside the exe"
+          }
+          Write-Host "Verified PE32+ x64 ($($b.Length) bytes), $($dlls.Count) imported DLL(s), none from MinGW"
+
+      - name: Run ${{ needs.resolve.outputs.tool }}.exe live (--version + tool smoke) under Git Bash
+        env:
+          TOOL: ${{ needs.resolve.outputs.tool }}
+        run: |
+          $exe = (Join-Path (Join-Path $env:RUNNER_TEMP "tool-stage") "$($env:TOOL).exe").Replace('\', '/')
+          & bash.exe tools/win-release-smoke.sh $env:TOOL $exe
+          if ($LASTEXITCODE -ne 0) { throw "win-release-smoke.sh failed ($LASTEXITCODE)" }
+
+      - name: Package flat ${{ needs.resolve.outputs.tool }}-${{ needs.resolve.outputs.version }}-windows-x64.zip
+        env:
+          TOOL: ${{ needs.resolve.outputs.tool }}
+          TOOL_VERSION: ${{ needs.resolve.outputs.version }}
+          TOOL_ABOUT: ${{ needs.resolve.outputs.about }}
+          CHANNEL: ${{ needs.resolve.outputs.channel }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tool = $env:TOOL
+          $stageDir = Join-Path $env:RUNNER_TEMP "tool-stage"
+
+          # Flat root: <tool>.exe, LICENSE, README.md, THIRD-PARTY-NOTICES.md, UNICODE-LICENSE.txt. The README is the
+          # tracked template filled with this tool's registry row, so no app README's internal
+          # build notes reach users and tools/kaizen-check scans the template itself.
+          $template = Get-Content -LiteralPath "tools/win-release-readme.md" -Raw
+          $readme = $template.Replace("%TOOL%", $tool).Replace("%VERSION%", $env:TOOL_VERSION).Replace("%ABOUT%", $env:TOOL_ABOUT).Replace("%CHANNEL%", $env:CHANNEL)
+          [System.IO.File]::WriteAllText((Join-Path $stageDir "README.md"), $readme, [System.Text.UTF8Encoding]::new($false))
+          Copy-Item -LiteralPath "LICENSE" -Destination (Join-Path $stageDir "LICENSE")
+          Copy-Item -LiteralPath "UNICODE-LICENSE.txt" -Destination (Join-Path $stageDir "UNICODE-LICENSE.txt")
+          Copy-Item -LiteralPath "THIRD-PARTY-NOTICES.md" -Destination (Join-Path $stageDir "THIRD-PARTY-NOTICES.md")
+
+          $distDir = Join-Path $env:RUNNER_TEMP "tool-win-dist"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+          $zipName = "$tool-$($env:TOOL_VERSION)-windows-x64.zip"
+          $zipPath = Join-Path $distDir $zipName
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName`n" | Set-Content -LiteralPath (Join-Path $distDir "SHA256SUMS-windows.txt") -NoNewline -Encoding ascii
+          Write-Host "PACKAGED: $hash  $zipName"
+
+      - name: Upload ungated Windows dist (1 day)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: win-dist-${{ needs.resolve.outputs.tool }}
+          path: ${{ runner.temp }}/tool-win-dist/*
+          retention-days: 1
+
+  verify-and-publish:
+    name: Gate ${{ needs.resolve.outputs.tool }}-${{ needs.resolve.outputs.version }} (ubuntu-latest)
+    needs: [resolve, link-and-package-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout ${{ needs.resolve.outputs.sha }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download ungated Windows dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: win-dist-${{ needs.resolve.outputs.tool }}
+          path: ${{ runner.temp }}/tool-win-dist
+
+      - name: Gate the zip with check-release-tarball.sh --strict
+        env:
+          TOOL: ${{ needs.resolve.outputs.tool }}
+          TOOL_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          dist="${RUNNER_TEMP}/tool-win-dist"
+          asset=$(find "$dist" -maxdepth 1 -name '*.zip' -print | head -n 1)
+          [ -n "$asset" ] || { echo "::error::no .zip in the dist artifact"; exit 1; }
+          sh tools/check-release-tarball.sh --strict --name "$TOOL" --target windows-x86_64 "$asset"
+          (cd "$dist" && sha256sum -c SHA256SUMS-windows.txt)
+          {
+            echo "### $TOOL $TOOL_VERSION windows-x64"
+            echo '```'
+            cat "${dist}/SHA256SUMS-windows.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the gated Windows release zip
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-${{ needs.resolve.outputs.tool }}-windows-x64
+          path: ${{ runner.temp }}/tool-win-dist/*.zip
+          if-no-files-found: error

@@ -1,0 +1,1199 @@
+/// Regression tests for `bench/1brc/blood_1brc.blood` boundary, length-limit, and crossing-row
+/// validation invariants.
+namespace brc;
+
+priv fn write_repeated(fd: std.os.Fd, byte: u8, count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let chunk: Vec<u8> = Vec.filled<u8>(65_536, byte)
+    let rem: u64 = count
+    while rem > 0 {
+        let n: u64 = std.num.min(rem, 65_536u64)
+        std.sys.Fs.write_all(fd, chunk.view_of()[0..n])?
+        rem -= n
+    }
+}
+
+/// Writes `unit` repeated `count` times through one 64 KiB staging block; units of `65_536`
+/// bytes or more are written directly without block staging.
+priv fn write_unit(fd: std.os.Fd, unit: [u8], count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if count == 0u64 || unit.len() == 0u64 { return }
+    if unit.len() >= 65_536u64 {
+        for _i in 0..count {
+            std.sys.Fs.write_all(fd, unit)?
+        }
+        return
+    }
+    let block_units: u64 = 65_536u64 / unit.len()
+    let block_len: u64 = block_units * unit.len()
+    let block: Vec<u8> = Vec.with_capacity(block_len)
+    for _i in 0..block_units {
+        for j in 0..unit.len() { block.push(unit[j]) }
+    }
+    let full: u64 = count / block_units
+    let rem: u64 = count % block_units
+    for _i in 0..full {
+        std.sys.Fs.write_all(fd, block.view_of())?
+    }
+    if rem > 0u64 {
+        let tail_len: u64 = rem * unit.len()
+        std.sys.Fs.write_all(fd, block.view_of()[0..tail_len])?
+    }
+}
+
+/// Writes `[rows copies of "a;1.0\n"][long_name_len copies of 'b'][tail]`.
+priv fn write_short_rows_then_long(path: str, rows: u64, long_name_len: u64, tail: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.close_quiet(move fd)
+    write_unit(fd, b"a;1.0\n", rows)?
+    write_repeated(fd, 'b', long_name_len)?
+    std.sys.Fs.write_all(fd, tail)?
+}
+
+/// Writes a single valid row of exact total byte length `prefix_len` (`prefix_len >= 5`),
+/// `"p...p;1.0\n"`, or nothing when `prefix_len == 0`.
+priv fn write_exact_prefix_row(fd: std.os.Fd, prefix_len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if prefix_len == 0 { return }
+    assert prefix_len >= 5
+    write_repeated(fd, 'p', prefix_len - 5)?
+    std.sys.Fs.write_all(fd, b";1.0\n")?
+}
+
+/// Writes `[prefix row of exact len prefix_len][name_len copies of 'b'][tail]`.
+priv fn write_station_case(path: str, prefix_len: u64, name_len: u64, tail: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.close_quiet(move fd)
+    write_exact_prefix_row(fd, prefix_len)?
+    write_repeated(fd, 'b', name_len)?
+    std.sys.Fs.write_all(fd, tail)?
+}
+
+priv fn scan_merged(path: str) -> WorkerTable needs { std.os.Libc, std.tasks.Tasks } fails { IoFail } {
+    let outs: Vec<WorkerTable> = scan_file(path)?
+    match move merge_tables(move outs) {
+        .Some(wt) => wt,
+        .None => fail IoFail.Failed,
+    }
+}
+
+priv fn scan_succeeds(path: str) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+    let res: Result<Vec<WorkerTable>, IoFail> = try scan_file(path)
+    match move res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn find_station_by_len_and_first(wt: WorkerTable, first: u8, name_len: u64) -> Option<Entry> {
+    let slots_view: [Entry] = wt.slots.slice(0, TABLE_SIZE)
+    let names_view: [u8] = wt.names.view_of()
+    for i in 0..wt.used.len() {
+        let e: Entry = slots_view[wt.used[i].to_u64()]
+        if e.key_len.to_u64() == name_len && names_view[e.key_off.to_u64()] == first {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+priv fn insert_synthetic_stations(mut wt: WorkerTable, from: u64, to: u64) -> bool {
+    let slots: [Entry] = wt.slots.slice_mut(0, TABLE_SIZE)
+    let nm: [u8; 32] = [0u8; 32]
+    let i: u64 = from
+    while i < to {
+        nm[0] = 's'
+        nm[1] = (i & 0xffu64).to_u8()
+        nm[2] = ((i >> 8u64) & 0xffu64).to_u8()
+        nm[3] = ((i >> 16u64) & 0xffu64).to_u8()
+        nm[4] = ((i >> 24u64) & 0xffu64).to_u8()
+        nm[5] = 'n'
+        nm[6] = 'a'
+        nm[7] = 'm'
+        if !record_agg(mut slots, mut wt.names, mut wt.used, nm[0..32], 0u64, 8u64, 10, 1, 10, 10) { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "station name 1 MiB limit is alignment-independent across offset 0 and offset 256" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("brc-align-limit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let path: str = "$root/case.txt"
+
+        // Exact 1 MiB at offset 0 (ends inside SEGMENT_OVERLAP).
+        write_station_case(path, 0, SEGMENT_BYTES, b";12.3\n")?
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            let wt: WorkerTable = scan_merged(path)?
+            assert wt.used.len() == 1
+            assert find_station_by_len_and_first(wt, 'b', SEGMENT_BYTES) is .Some(e) && e.count == 1 && e.sum == 123
+        }
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let wt: WorkerTable = scan_merged(path)?
+            assert wt.used.len() == 1
+            assert find_station_by_len_and_first(wt, 'b', SEGMENT_BYTES) is .Some(e) && e.count == 1 && e.sum == 123
+        }
+
+        // Exact 1 MiB at offset 256 (streams past SEGMENT_OVERLAP via scan_long_line).
+        write_station_case(path, 256, SEGMENT_BYTES, b";-99.9\nabc;2.5\n")?
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            let wt: WorkerTable = scan_merged(path)?
+            assert wt.used.len() == 3
+            assert find_station_by_len_and_first(wt, 'p', 251) is .Some(ep) && ep.sum == 10
+            assert find_station_by_len_and_first(wt, 'b', SEGMENT_BYTES) is .Some(eb) && eb.sum == -999 && eb.count == 1
+            assert find_station_by_len_and_first(wt, 'a', 3) is .Some(ea) && ea.sum == 25 && ea.count == 1
+        }
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let wt: WorkerTable = scan_merged(path)?
+            assert wt.used.len() == 3
+            assert find_station_by_len_and_first(wt, 'b', SEGMENT_BYTES) is .Some(eb) && eb.sum == -999 && eb.count == 1
+        }
+
+        // 1 MiB + 1 must be rejected at offset 0 (inside overlap), offset 250 (exact overlap edge),
+        // and offset 256 (past overlap), both with and without trailing newline.
+        let offsets: [u64; 3] = [0u64, 250u64, 256u64]
+        for off in offsets {
+            write_station_case(path, off, SEGMENT_BYTES + 1, b";1.0\n")?
+            provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+                assert !scan_succeeds(path)
+            }
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                assert !scan_succeeds(path)
+            }
+        }
+        write_station_case(path, 0, SEGMENT_BYTES + 1, b";1.0")?
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            assert !scan_succeeds(path)
+        }
+    }
+}
+
+test "crossing row validates within logical boundary and propagates failure without inserting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("brc-crossing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let path: str = "$root/cross.txt"
+
+        // Prefix puts the crossing row 16 bytes before SEGMENT_BYTES.
+        // With 500 'b's it extends past SEGMENT_OVERLAP (scan_long_line);
+        // with 32 'b's it ends inside SEGMENT_OVERLAP (record_checked_row).
+        let base_prefix: u64 = SEGMENT_BYTES - 16
+
+        // Direct scan_long_line checks: empty temp before next station and missing semicolon must
+        // return false and leave the worker table completely untouched.
+        write_station_case(path, base_prefix, 500, b";\nabc;1.0\n")?
+        {
+            let fd: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0)?
+            let raw: i32 = std.os.into_raw(move fd)
+            let owned: std.os.Fd = std.os.from_raw(raw)
+            defer std.os.close_quiet(move owned)
+            let wt: WorkerTable = new_worker_table()
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SEGMENT_BYTES + SEGMENT_OVERLAP)
+            let flen: u64 = base_prefix + 500 + 10
+            let ok: bool = {
+                let slots: [Entry] = wt.slots.slice_mut(0, TABLE_SIZE)
+                scan_long_line(mut buf, raw, base_prefix, SEGMENT_BYTES, flen, mut slots, mut wt.names, mut wt.used)
+            }
+            assert !ok && wt.used.len() == 0 && wt.names.len() == 0
+        }
+        write_station_case(path, base_prefix, 500, b"\nabc;1.0\n")?
+        {
+            let fd: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0)?
+            let raw: i32 = std.os.into_raw(move fd)
+            let owned: std.os.Fd = std.os.from_raw(raw)
+            defer std.os.close_quiet(move owned)
+            let wt: WorkerTable = new_worker_table()
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SEGMENT_BYTES + SEGMENT_OVERLAP)
+            let flen: u64 = base_prefix + 500 + 9
+            let ok: bool = {
+                let slots: [Entry] = wt.slots.slice_mut(0, TABLE_SIZE)
+                scan_long_line(mut buf, raw, base_prefix, SEGMENT_BYTES, flen, mut slots, mut wt.names, mut wt.used)
+            }
+            assert !ok && wt.used.len() == 0 && wt.names.len() == 0
+        }
+
+        // End-to-end malformed crossing rows: both long (scan_long_line) and short (overlap).
+        let lens: [u64; 2] = [32u64, 500u64]
+        for nlen in lens {
+            // `;\nabc;1.0\n` must not read past `\n` into `abc;1.0\n`.
+            write_station_case(path, base_prefix, nlen, b";\nabc;1.0\n")?
+            provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert !scan_succeeds(path) }
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } { assert !scan_succeeds(path) }
+
+            // Missing semicolon before next station.
+            write_station_case(path, base_prefix, nlen, b"\nabc;1.0\n")?
+            provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert !scan_succeeds(path) }
+
+            // Missing semicolon at EOF.
+            write_station_case(path, base_prefix, nlen, b"")?
+            provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert !scan_succeeds(path) }
+
+            // Trailing semicolon with no temperature at EOF.
+            write_station_case(path, base_prefix, nlen, b";")?
+            provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert !scan_succeeds(path) }
+
+            // Non-numeric temperature, extra semicolon on same line, and out-of-range/extra-digit temp.
+            write_station_case(path, base_prefix, nlen, b";abc\n")?
+            provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert !scan_succeeds(path) }
+            write_station_case(path, base_prefix, nlen, b";1.0;2.0\n")?
+            provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert !scan_succeeds(path) }
+            write_station_case(path, base_prefix, nlen, b";-100.0\n")?
+            provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert !scan_succeeds(path) }
+
+            // Valid crossing row followed by another station succeeds without bleed or duplication.
+            write_station_case(path, base_prefix, nlen, b";-4.5\nabc;1.0\n")?
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                let wt: WorkerTable = scan_merged(path)?
+                assert wt.used.len() == 3
+                assert find_station_by_len_and_first(wt, 'b', nlen) is .Some(eb) && eb.sum == -45 && eb.count == 1
+                assert find_station_by_len_and_first(wt, 'a', 3) is .Some(ea) && ea.sum == 10 && ea.count == 1
+            }
+
+            // Valid crossing row at EOF without trailing newline still succeeds.
+            write_station_case(path, base_prefix, nlen, b";1.0")?
+            provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+                let wt: WorkerTable = scan_merged(path)?
+                assert wt.used.len() == 2
+                assert find_station_by_len_and_first(wt, 'b', nlen) is .Some(eb) && eb.sum == 10 && eb.count == 1
+            }
+        }
+    }
+}
+
+/// Writes valid `\n`-terminated prefix rows totaling exactly `prefix_len` bytes, keeping every
+/// station name within `1..=SEGMENT_BYTES` even when `prefix_len > SEGMENT_BYTES`.
+priv fn write_valid_prefix(fd: std.os.Fd, prefix_len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rem: u64 = prefix_len
+    while rem > SEGMENT_BYTES {
+        let step: u64 = std.num.min(rem - 5, 65_536u64)
+        write_exact_prefix_row(fd, step)?
+        rem -= step
+    }
+    write_exact_prefix_row(fd, rem)?
+}
+
+/// Writes `[valid prefix rows of exact len prefix_len][row][suffix_rows copies of "z;9.9\n"]`.
+priv fn write_positioned_row(path: str, prefix_len: u64, row: [u8], suffix_rows: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.close_quiet(move fd)
+    write_valid_prefix(fd, prefix_len)?
+    std.sys.Fs.write_all(fd, row)?
+    for _i in 0..suffix_rows {
+        std.sys.Fs.write_all(fd, b"z;9.9\n")?
+    }
+}
+
+test "invalid rows fail identically inside a segment, across a boundary, and at EOF" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("brc-invalid-align")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let path: str = "$root/bad.txt"
+
+        // Empty-name and other malformed rows ending in `\n`, tested across:
+        // - segment 0 SIMD fast path (offset 0, 63, 64, 256)
+        // - segment 0 `scan_range` tail path (SEGMENT_BYTES - 20)
+        // - crossing the segment boundary (SEGMENT_BYTES - 1, SEGMENT_BYTES)
+        // - segment 1 SIMD fast path (SEGMENT_BYTES + 128)
+        let bad_nl_rows: [str; 12] = [
+            ";2.0\n",
+            "a;\n",
+            "abc\n",
+            "a;abc\n",
+            "a;99.x\n",
+            "a;1 0\n",
+            "a;1:0\n",
+            "a;1\x10.0\n",
+            "a;1.0;2.0\n",
+            "a;-100.0\n",
+            "a;1.0\r\n",
+            "\n",
+        ]
+        let mid_offsets: [u64; 8] = [
+            0u64,
+            63u64,
+            64u64,
+            256u64,
+            SEGMENT_BYTES - 20,
+            SEGMENT_BYTES - 1,
+            SEGMENT_BYTES,
+            SEGMENT_BYTES + 128,
+        ]
+        for row in bad_nl_rows {
+            for off in mid_offsets {
+                write_positioned_row(path, off, row, 32)?
+                provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert !scan_succeeds(path) }
+                if off >= SEGMENT_BYTES - 20 {
+                    provide { std.tasks.Tasks = std.tasks.PoolTasks } { assert !scan_succeeds(path) }
+                }
+            }
+            // Also verify empty-name and malformed `\n`-terminated rows at EOF across segment sizes.
+            let eof_offsets: [u64; 4] = [0u64, 256u64, SEGMENT_BYTES - 1, SEGMENT_BYTES + 128]
+            for off in eof_offsets {
+                write_positioned_row(path, off, row, 0)?
+                provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert !scan_succeeds(path) }
+            }
+        }
+        // PoolTasks check for `;2.0\n` inside segment 0 (single-segment) and across boundary/EOF.
+        write_positioned_row(path, 256, b";2.0\n", 32)?
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } { assert !scan_succeeds(path) }
+        write_positioned_row(path, SEGMENT_BYTES + 128, b";2.0\n", 0)?
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } { assert !scan_succeeds(path) }
+
+        // Malformed rows without trailing `\n` at EOF (short tail, post-SIMD tail, boundary, seg 1).
+        let bad_eof_rows: [str; 6] = [";2.0", "a;", "abc", "a;abc", "a;-100.0", "a;1.0;2.0"]
+        let bare_offsets: [u64; 4] = [0u64, 256u64, SEGMENT_BYTES - 1, SEGMENT_BYTES + 128]
+        for row in bad_eof_rows {
+            for off in bare_offsets {
+                write_positioned_row(path, off, row, 0)?
+                provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert !scan_succeeds(path) }
+            }
+        }
+
+        // Positive control: the matching valid row succeeds at the same placements (with and without `\n`).
+        let ok_offsets: [u64; 4] = [0u64, 256u64, SEGMENT_BYTES - 1, SEGMENT_BYTES + 128]
+        for off in ok_offsets {
+            write_positioned_row(path, off, b"ok;2.0\n", 32)?
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                let wt: WorkerTable = scan_merged(path)?
+                assert find_station_by_len_and_first(wt, 'o', 2) is .Some(eo) && eo.count == 1 && eo.sum == 20
+                assert find_station_by_len_and_first(wt, 'z', 1) is .Some(ez) && ez.count == 32 && ez.sum == 3168
+            }
+        }
+        write_positioned_row(path, 256, b"ok;-99.9", 0)?
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            let wt: WorkerTable = scan_merged(path)?
+            assert find_station_by_len_and_first(wt, 'o', 2) is .Some(eo) && eo.count == 1 && eo.sum == -999
+        }
+        write_positioned_row(path, 0, b"t;-99.9\nt;-9.5\nt;-0.0\nt;0.0\nt;0.5\nt;9.9\nt;01.5\nt;99.9\n", 16)?
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            let wt: WorkerTable = scan_merged(path)?
+            assert find_station_by_len_and_first(wt, 't', 1) is .Some(et) && et.count == 8 && et.sum == 24 && et.min == -999 && et.max == 999
+        }
+    }
+}
+
+priv fn write_raw_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+/// Writes a single valid row of exact total byte length `total_len` (`>= 6` with `trailing_nl`,
+/// `>= 5` without) using repeated `ch` as the station name.
+priv fn write_exact_row(fd: std.os.Fd, total_len: u64, ch: u8, trailing_nl: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tail: [u8] = if trailing_nl { b";2.5\n" } else { b";2.5" }
+    assert total_len > tail.len()
+    write_repeated(fd, ch, total_len - tail.len())?
+    std.sys.Fs.write_all(fd, tail)?
+}
+
+/// Writes a valid file of exact length `total_len` (`total_len >= last_len`), composed of a valid
+/// prefix of `total_len - last_len` bytes (0 or `>= 5`) followed by a row of exact length `last_len`.
+priv fn write_exact_total_case(path: str, total_len: u64, last_len: u64, trailing_nl: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert total_len >= last_len
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.close_quiet(move fd)
+    let prefix_len: u64 = total_len - last_len
+    if prefix_len > 0 {
+        write_valid_prefix(fd, prefix_len)?
+    }
+    write_exact_row(fd, last_len, 'q', trailing_nl)?
+}
+
+/// Writes repeated short 8-byte rows (`"ab;12.3\n"`) up to `total_len` (`total_len % 8 == 0`,
+/// `total_len >= 8`), switching the final row to `"abc;12.3"` when `trailing_nl` is false.
+priv fn write_short_rows_exact(path: str, total_len: u64, trailing_nl: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert total_len >= 8 && total_len % 8 == 0
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.close_quiet(move fd)
+    let rows: u64 = total_len / 8
+    let last_nl_rows: u64 = if trailing_nl { rows } else { rows - 1 }
+    for _i in 0..last_nl_rows {
+        std.sys.Fs.write_all(fd, b"ab;12.3\n")?
+    }
+    if !trailing_nl {
+        std.sys.Fs.write_all(fd, b"abc;12.3")?
+    }
+}
+
+priv fn format_pread_scan(path: str, file_len: u64) -> std.bytes.Bytes needs { std.os.Libc, std.tasks.Tasks } fails { IoFail } {
+    let opened: std.os.Fd = try { std.os.open(path, std.os.O_RDONLY, 0)? } catch { _err => fail IoFail.Failed }
+    let raw: i32 = std.os.into_raw(move opened)
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(move fd)
+    let outs: Vec<WorkerTable> = scan_fd(raw, file_len)?
+    match move merge_tables(move outs) {
+        .Some(wt) => format_results(wt),
+        .None => fail IoFail.Failed,
+    }
+}
+
+/// Matches the worker count computed by `scan_fd` and `try_scan_mmap_par`.
+priv fn expected_workers(num_units: u64) -> u64 needs { std.tasks.Tasks } {
+    let raw_w: u64 = std.tasks.Tasks.width()
+    let cap_w: u64 = if raw_w < 1 { 1 } else if raw_w > MAX_WORKERS { MAX_WORKERS } else { raw_w }
+    if num_units < cap_w { num_units } else { cap_w }
+}
+
+priv fn assert_mmap_pread_parity(path: str, file_len: u64) needs { std.os.Libc, std.tasks.Tasks } fails { IoFail } {
+    let det_out: std.bytes.Bytes = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        format_results(scan_merged(path)?)
+    }
+    let pread_out: std.bytes.Bytes = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        format_pread_scan(path, file_len)?
+    }
+    let pool_out: std.bytes.Bytes = format_results(scan_merged(path)?)
+    assert det_out.view_of().eq(pread_out.view_of())
+    assert det_out.view_of().eq(pool_out.view_of())
+}
+
+test "single-threaded mmap matches pread on empty, tiny, page-aligned, and multi-segment files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("brc-mmap-1t")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let path: str = "$root/case.txt"
+
+        // Empty file returns empty output without mapping.
+        write_raw_bytes(path, b"")?
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            let out: std.bytes.Bytes = format_results(scan_merged(path)?)
+            assert out.view_of().eq(b"{}\n")
+        }
+        assert_mmap_pread_parity(path, 0)?
+
+        // 1-byte files fail identically on single-threaded and multi-threaded paths.
+        let one_byte: [str; 3] = ["a", "\n", ";"]
+        for s in one_byte {
+            write_raw_bytes(path, s)?
+            provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert !scan_succeeds(path) }
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } { assert !scan_succeeds(path) }
+        }
+
+        // Smallest valid files with and without trailing newline.
+        write_raw_bytes(path, b"a;1.0")?
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            let out: std.bytes.Bytes = format_results(scan_merged(path)?)
+            assert out.view_of().eq(b"{a=1.0/1.0/1.0}\n")
+        }
+        assert_mmap_pread_parity(path, 5)?
+        write_raw_bytes(path, b"a;1.0\n")?
+        assert_mmap_pread_parity(path, 6)?
+
+        // Exact sizes straddling scan_fast's 80-byte interior cutoff.
+        let cutoff_lens: [u64; 3] = [79u64, 80u64, 81u64]
+        for n in cutoff_lens {
+            write_exact_total_case(path, n, 6, true)?
+            assert_mmap_pread_parity(path, n)?
+            write_exact_total_case(path, n, 5, false)?
+            assert_mmap_pread_parity(path, n)?
+        }
+
+        // Exact 4096-byte page-aligned file with short SIMD-fast-path rows (with and without `\n`).
+        write_short_rows_exact(path, 4096, true)?
+        assert_mmap_pread_parity(path, 4096)?
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            let out: std.bytes.Bytes = format_results(scan_merged(path)?)
+            assert out.view_of().eq(b"{ab=12.3/12.3/12.3}\n")
+        }
+        write_short_rows_exact(path, 4096, false)?
+        assert_mmap_pread_parity(path, 4096)?
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            let out: std.bytes.Bytes = format_results(scan_merged(path)?)
+            assert out.view_of().eq(b"{ab=12.3/12.3/12.3, abc=12.3/12.3/12.3}\n")
+        }
+
+        // Sweep final-row lengths inside exact 4096-byte files so `;` lands around scan_fast's
+        // tail boundary (4096 - 80, 4096 - 64, 4096 - 17) right before the unmapped next page.
+        let tail_lens_nl: [u64; 10] = [6u64, 7u64, 10u64, 16u64, 17u64, 24u64, 32u64, 64u64, 80u64, 85u64]
+        for tl in tail_lens_nl {
+            write_exact_total_case(path, 4096, tl, true)?
+            assert_mmap_pread_parity(path, 4096)?
+        }
+        let tail_lens_bare: [u64; 10] = [5u64, 6u64, 10u64, 16u64, 17u64, 24u64, 32u64, 64u64, 80u64, 85u64]
+        for tl in tail_lens_bare {
+            write_exact_total_case(path, 4096, tl, false)?
+            assert_mmap_pread_parity(path, 4096)?
+        }
+
+        // Larger page-aligned files (8 KiB, 16 KiB, 64 KiB) with and without trailing newline.
+        let page_lens: [u64; 3] = [8192u64, 16384u64, 65536u64]
+        for pl in page_lens {
+            write_short_rows_exact(path, pl, true)?
+            assert_mmap_pread_parity(path, pl)?
+            write_short_rows_exact(path, pl, false)?
+            assert_mmap_pread_parity(path, pl)?
+        }
+
+        // Direct try_scan_mmap check on exact 4096-byte valid file:
+        // - Succeeds with .Some on platforms supporting mmap_ro_fd (all native targets).
+        // - Returns .None (triggering pread fallback) when requested length exceeds file size.
+        write_short_rows_exact(path, 4096, true)?
+        {
+            let fd: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0)?
+            defer std.os.close_quiet(move fd)
+            let mapped_res: Result<Option<WorkerTable>, IoFail> = try try_scan_mmap(fd.borrow(), 4096)
+            match move mapped_res {
+                .Ok(opt) => match move opt {
+                    .Some(wt) => assert format_results(wt).view_of().eq(b"{ab=12.3/12.3/12.3}\n"),
+                    .None => assert std.os.target_os() == 3u8,
+                },
+                .Err(_) => assert false,
+            }
+            let over_res: Result<Option<WorkerTable>, IoFail> = try try_scan_mmap(fd.borrow(), 4097)
+            match move over_res {
+                .Ok(opt) => match move opt {
+                    .None => (),
+                    .Some(_) => assert false,
+                },
+                .Err(_) => assert false,
+            }
+        }
+
+        // Malformed exact 4096-byte files fail with Err(IoFail.Failed) (not silent fallback).
+        let bad_tails: [str; 3] = ["\n", "a", "a;99.x"]
+        for bt in bad_tails {
+            let blen: u64 = bt.len()
+            {
+                let fd_w: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+                defer std.sys.close_quiet(move fd_w)
+                write_exact_prefix_row(fd_w, 4096 - blen)?
+                std.sys.Fs.write_all(fd_w, bt)?
+            }
+            provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert !scan_succeeds(path) }
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } { assert !scan_succeeds(path) }
+            let fd_r: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0)?
+            defer std.os.close_quiet(move fd_r)
+            let bad_res: Result<Option<WorkerTable>, IoFail> = try try_scan_mmap(fd_r.borrow(), 4096)
+            match move bad_res {
+                .Err(_) => (),
+                .Ok(opt) => match move opt {
+                    .None => assert std.os.target_os() == 3u8,
+                    .Some(_) => assert false,
+                },
+            }
+        }
+
+        // Multi-segment page-aligned file (SEGMENT_BYTES + 4096) crossing SEGMENT_BYTES in a row.
+        let big_len: u64 = SEGMENT_BYTES + 4096
+        write_exact_total_case(path, big_len, 4112, true)?
+        assert_mmap_pread_parity(path, big_len)?
+        write_exact_total_case(path, big_len, 4112, false)?
+        assert_mmap_pread_parity(path, big_len)?
+    }
+}
+
+test "round_mean_tenths rounds negative half ties toward positive infinity" {
+    assert round_mean_tenths(0, 1) == 0
+    assert round_mean_tenths(1, 2) == 1
+    assert round_mean_tenths(5, 2) == 3
+    assert round_mean_tenths(-1, 2) == 0
+    assert round_mean_tenths(-3, 2) == -1
+    assert round_mean_tenths(-5, 2) == -2
+    assert round_mean_tenths(-7, 2) == -3
+    assert round_mean_tenths(-15, 2) == -7
+    assert round_mean_tenths(-31, 10) == -3
+    assert round_mean_tenths(-30, 10) == -3
+    assert round_mean_tenths(-29, 10) == -3
+    assert round_mean_tenths(-9, 10) == -1
+    assert round_mean_tenths(-1, 10) == 0
+}
+
+test "scan_range_fast splits 32 MiB chunks at the last newline before a long station row" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("brc-chunk-split")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let path: str = "$root/case.txt"
+
+        write_short_rows_then_long(path, 5_592_383u64, SEGMENT_BYTES, b";12.3\n")?
+        let wt: WorkerTable = scan_merged(path)?
+        assert wt.used.len() == 2u64
+        assert find_station_by_len_and_first(wt, 'a', 1u64) is .Some(ea) && ea.count == 5_592_383u64 && ea.sum == 55_923_830
+        assert find_station_by_len_and_first(wt, 'b', SEGMENT_BYTES) is .Some(eb) && eb.count == 1u64 && eb.sum == 123
+
+        write_short_rows_then_long(path, 5_592_383u64, SEGMENT_BYTES + 1u64, b";1.0\n")?
+        assert !scan_succeeds(path)
+
+        {
+            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+            defer std.sys.close_quiet(move fd)
+            write_unit(fd, b"a;1.0\n", 5_592_383u64)?
+            write_repeated(fd, 'x', 1_048_580u64)?
+        }
+        assert !scan_succeeds(path)
+
+        // 500-byte rows wrap the 128-byte window and run past one SUB_BYTES chunk:
+        // 67,200 * 500 = 33,600,000 > SUB_BYTES (33,554,432), 33,554,432 % 500 = 432.
+        {
+            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+            defer std.sys.close_quiet(move fd)
+            let chunk: Vec<u8> = Vec.with_capacity(500u64)
+            for _i in 0..495u64 { chunk.push('p') }
+            chunk.push(';')
+            chunk.push('1')
+            chunk.push('.')
+            chunk.push('0')
+            chunk.push('\n')
+            let chunk_view: [u8] = chunk.view_of()
+            assert chunk_view.len == 500u64
+            let total_bytes: u64 = 67_200u64 * 500u64
+            assert total_bytes > SUB_BYTES
+            write_unit(fd, chunk_view, 67_200u64)?
+        }
+        let wide_wt: WorkerTable = scan_merged(path)?
+        assert wide_wt.used.len() == 1u64
+        assert find_station_by_len_and_first(wide_wt, 'p', 495u64) is .Some(ep) && ep.count == 67_200u64 && ep.sum == 672_000
+
+        // A newline-free slice longer than SUB_BYTES is rejected rather than wrapped.
+        {
+            let data: Vec<u8> = Vec.filled<u8>(SUB_BYTES + 1u64, 'x')
+            let fbuf: buf<FastSlot> = std.buf.filled<FastSlot>(FAST_SIZE, empty_fast_slot())
+            let cold: ColdState = new_cold_state()
+            let ok: bool = {
+                let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+                scan_range_fast(data.view_of(), 0u64, SUB_BYTES + 1u64, mut fslots, mut cold)
+            }
+            assert !ok
+        }
+    }
+}
+
+test "try_scan_mmap_par handles files one byte and 4096 bytes past WIN_BYTES" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("brc-mmap-par")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let path: str = "$root/case.txt"
+
+        {
+            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+            defer std.sys.close_quiet(move fd)
+            write_unit(fd, b"ab;12.3\n", (WIN_BYTES + 4096u64) / 8u64)?
+        }
+        {
+            let fd: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0)?
+            defer std.os.close_quiet(move fd)
+            let outs_opt: Option<Vec<WorkerTable>> = try_scan_mmap_par(fd.borrow(), WIN_BYTES + 4096u64)?
+            match move outs_opt {
+                .Some(outs) => {
+                    let merged: WorkerTable = match move merge_tables(move outs) {
+                        .Some(wt) => wt,
+                        .None => { assert false; new_worker_table() },
+                    }
+                    assert merged.used.len() == 1u64
+                    let expected_rows: u64 = (WIN_BYTES + 4096u64) / 8u64
+                    assert find_station_by_len_and_first(merged, 'a', 2u64) is .Some(e)
+                        && e.count == expected_rows && e.sum == (expected_rows * 123u64).to_i64()
+                        && e.min == 123 && e.max == 123
+                    assert format_results(merged).view_of().eq(b"{ab=12.3/12.3/12.3}\n")
+                },
+                .None => assert std.os.target_os() == 2u8 || std.os.target_os() == 3u8,
+            }
+        }
+
+        {
+            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+            defer std.sys.close_quiet(move fd)
+            write_unit(fd, b"ab;12.3\n", WIN_BYTES / 8u64 - 1u64)?
+            std.sys.Fs.write_all(fd, b"abc;12.3\n")?
+        }
+        {
+            let fd: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0)?
+            defer std.os.close_quiet(move fd)
+            let outs_opt: Option<Vec<WorkerTable>> = try_scan_mmap_par(fd.borrow(), WIN_BYTES + 1u64)?
+            match move outs_opt {
+                .Some(outs) => {
+                    let merged: WorkerTable = match move merge_tables(move outs) {
+                        .Some(wt) => wt,
+                        .None => { assert false; new_worker_table() },
+                    }
+                    assert merged.used.len() == 2u64
+                    let ab_rows: u64 = WIN_BYTES / 8u64 - 1u64
+                    assert find_station_by_len_and_first(merged, 'a', 2u64) is .Some(eab)
+                        && eab.count == ab_rows && eab.sum == (ab_rows * 123u64).to_i64()
+                    assert find_station_by_len_and_first(merged, 'a', 3u64) is .Some(eabc)
+                        && eabc.count == 1u64 && eabc.sum == 123
+                    assert format_results(merged).view_of().eq(b"{ab=12.3/12.3/12.3, abc=12.3/12.3/12.3}\n")
+                },
+                .None => assert std.os.target_os() == 2u8 || std.os.target_os() == 3u8,
+            }
+        }
+    }
+}
+
+test "merge_tables rejects a union past capacity instead of probing forever" {
+    let a: WorkerTable = new_worker_table()
+    let b: WorkerTable = new_worker_table()
+    assert insert_synthetic_stations(mut a, 0u64, 8192u64)
+    assert insert_synthetic_stations(mut b, 8192u64, 16384u64)
+    assert a.used.len() == 8192u64 && b.used.len() == 8192u64
+    let outs: Vec<WorkerTable> = Vec.with_capacity(2u64)
+    outs.push(move a)
+    outs.push(move b)
+    let merged_opt: Option<WorkerTable> = merge_tables(move outs)
+    assert merged_opt is .None
+}
+
+test "name offsets that cannot fit u32 are rejected before narrowing" {
+    assert name_offset_fits(0u64, 0u64)
+    assert name_offset_fits(0xffff_ffffu64, 0u64)
+    assert !name_offset_fits(0xffff_ffffu64, 1u64)
+    assert name_offset_fits(0xffff_fffeu64, 1u64)
+    assert name_offset_fits(0xffff_ffffu64 - SEGMENT_BYTES, SEGMENT_BYTES)
+    assert !name_offset_fits(0xffff_ffffu64 - SEGMENT_BYTES, SEGMENT_BYTES + 1u64)
+    assert !name_offset_fits(0x1_0000_0000u64, 0u64)
+}
+
+priv struct LaneBuf {
+    priv data: std.bytes.Bytes,
+    priv starts: [u64; 8],
+    priv ends: [u64; 8],
+}
+
+priv fn build_lane_buf(rows: [str; 8], reps: u64, min_len: u64) -> LaneBuf {
+    let content: std.bytes.Bytes = std.bytes.Bytes.new()
+    let starts: [u64; 8] = [0u64; 8]
+    let ends: [u64; 8] = [0u64; 8]
+    for i in 0..8 {
+        starts[i] = content.len()
+        let r: str = rows[i]
+        for _k in 0..reps {
+            content.push_str(r)
+        }
+        ends[i] = content.len()
+    }
+    let need: u64 = content.len() + 64u64
+    let total: u64 = if need > min_len { need } else { min_len }
+    let data: std.bytes.Bytes = std.bytes.Bytes.zeroed(total)
+    data.copy_from_slice(0u64, content.view_of(), 0u64, content.len())
+    LaneBuf { data, starts, ends }
+}
+
+priv fn run_kstream_lanes(data: [u8], starts: [u64; 8], ends: [u64; 8], mut fslots: [FastSlot], mut cold: ColdState) -> bool {
+    scan_kstream(data, starts[0], ends[0], starts[1], ends[1], starts[2], ends[2], starts[3], ends[3], starts[4], ends[4], starts[5], ends[5], starts[6], ends[6], starts[7], ends[7], mut fslots, mut cold)
+}
+
+priv fn run_kstream_win_lanes(data: [u8], starts: [u64; 8], ends: [u64; 8], mut fslots: [FastSlot], mut cold: ColdState) -> bool {
+    scan_kstream_win(data, starts[0].to_u32(), ends[0].to_u32(), starts[1].to_u32(), ends[1].to_u32(), starts[2].to_u32(), ends[2].to_u32(), starts[3].to_u32(), ends[3].to_u32(), starts[4].to_u32(), ends[4].to_u32(), starts[5].to_u32(), ends[5].to_u32(), starts[6].to_u32(), ends[6].to_u32(), starts[7].to_u32(), ends[7].to_u32(), mut fslots, mut cold)
+}
+
+priv fn fast_key_for(name: str, with_semi: bool) -> simd<u8, 32> {
+    let arr: [u8; 32] = [0u8; 32]
+    for i in 0..name.len() {
+        arr[i] = std.text.byte(name, i)
+    }
+    if with_semi && name.len() < 32u64 {
+        arr[name.len()] = ';'
+    }
+    std.simd.u8x32.from_array(arr)
+}
+
+priv fn fast_key_idx(k: simd<u8, 32>, len: u32) -> u64 {
+    let arr: [u8; 32] = std.simd.u8x32.to_array(k)
+    let wl: u32 = std.bytes.load_u32_le(arr[0..32], 0u64)
+    let wh: u32 = std.bytes.load_u32_le(arr[0..32], 4u64)
+    fast_slot_idx(wl, wh, len)
+}
+
+priv fn fast_idx_of(name: str) -> u64 {
+    fast_key_idx(fast_key_for(name, true), name.len().to_u32())
+}
+
+priv fn pread_succeeds(path: str, file_len: u64) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+    let res: Result<std.bytes.Bytes, IoFail> = try format_pread_scan(path, file_len)
+    match move res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+test "scan_kstream SIMD fast-hit path covers temperature shapes and rejects malformed cached rows" {
+    let rows: [str; 8] = ["a;0.0\n", "b;-0.0\n", "c;1.2\n", "d;-1.2\n", "e;12.3\n", "f;-12.3\n", "g;99.9\n", "h;-99.9\n"]
+    let reps: u64 = 96u64
+    let lb: LaneBuf = build_lane_buf(rows, reps, 4096u64)
+    assert lb.data.len() >= 4096u64
+    assert lb.ends[7] > 2048u64
+    let fbuf: buf<FastSlot> = std.buf.filled<FastSlot>(FAST_SIZE, empty_fast_slot())
+    let cold: ColdState = new_cold_state()
+    let inc_sc: u64 = 1u64 << 36
+    let ids: [u64; 8] = [fast_idx_of("a"), fast_idx_of("b"), fast_idx_of("c"), fast_idx_of("d"), fast_idx_of("e"), fast_idx_of("f"), fast_idx_of("g"), fast_idx_of("h")]
+    let tus: [u64; 8] = [1000u64, 1000u64, 1012u64, 988u64, 1123u64, 877u64, 1999u64, 1u64]
+    {
+        let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+        assert run_kstream_lanes(lb.data.view_of(), lb.starts, lb.ends, mut fslots, mut cold)
+        for i in 0..8 {
+            let expected: u64 = reps * (inc_sc + tus[i])
+            assert fslots[ids[i]].used_flag == 1u32
+            assert fslots[ids[i]].sum_count == expected
+            assert fslots[ids[i]].min_u.to_u64() == tus[i] && fslots[ids[i]].max_u.to_u64() == tus[i]
+        }
+        assert run_kstream_lanes(lb.data.view_of(), lb.starts, lb.ends, mut fslots, mut cold)
+        for i in 0..8 {
+            let expected: u64 = 2u64 * reps * (inc_sc + tus[i])
+            assert fslots[ids[i]].sum_count == expected
+        }
+    }
+    let bad_rows: [str; 10] = ["a;1.a\n", "a;1a.2\n", "a;123.4\n", "a;1.23\n", "a;+1.0\n", "a;-.5\n", "a;1.0x\n", "a;1.0\r\n", "a;9 9\n", "a;.5\n"]
+    for bad in bad_rows {
+        let bad_lanes: [str; 8] = [bad.clone(), "b;-0.0\n", "c;1.2\n", "d;-1.2\n", "e;12.3\n", "f;-12.3\n", "g;99.9\n", "h;-99.9\n"]
+        let bad_lb: LaneBuf = build_lane_buf(bad_lanes, reps, 4096u64)
+        let ok_bad: bool = {
+            let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+            run_kstream_lanes(bad_lb.data.view_of(), bad_lb.starts, bad_lb.ends, mut fslots, mut cold)
+        }
+        assert !ok_bad
+    }
+    {
+        let bad_last_lanes: [str; 8] = ["a;0.0\n", "b;-0.0\n", "c;1.2\n", "d;-1.2\n", "e;12.3\n", "f;-12.3\n", "g;99.9\n", "h;1.x\n"]
+        let bad_last_lb: LaneBuf = build_lane_buf(bad_last_lanes, reps, 4096u64)
+        let ok_bad_last: bool = {
+            let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+            run_kstream_lanes(bad_last_lb.data.view_of(), bad_last_lb.starts, bad_last_lb.ends, mut fslots, mut cold)
+        }
+        assert !ok_bad_last
+    }
+    assert flush_fast_table(mut fbuf, mut cold)
+    let wt: WorkerTable = cold.wt
+    assert wt.used.len() == 8u64
+    assert find_station_by_len_and_first(wt, 'a', 1u64) is .Some(ea) && ea.count == 2u64 * reps && ea.sum == 0 && ea.min == 0 && ea.max == 0
+    assert find_station_by_len_and_first(wt, 'b', 1u64) is .Some(eb) && eb.count == 2u64 * reps && eb.sum == 0 && eb.min == 0 && eb.max == 0
+    assert find_station_by_len_and_first(wt, 'c', 1u64) is .Some(ec) && ec.count == 2u64 * reps && ec.sum == (2u64 * reps * 12u64).to_i64()
+    assert find_station_by_len_and_first(wt, 'd', 1u64) is .Some(ed) && ed.count == 2u64 * reps && ed.sum == -(2u64 * reps * 12u64).to_i64()
+    assert find_station_by_len_and_first(wt, 'e', 1u64) is .Some(ee) && ee.count == 2u64 * reps && ee.sum == (2u64 * reps * 123u64).to_i64()
+    assert find_station_by_len_and_first(wt, 'f', 1u64) is .Some(ef) && ef.count == 2u64 * reps && ef.sum == -(2u64 * reps * 123u64).to_i64()
+    assert find_station_by_len_and_first(wt, 'g', 1u64) is .Some(eg) && eg.count == 2u64 * reps && eg.sum == (2u64 * reps * 999u64).to_i64() && eg.min == 999 && eg.max == 999
+    assert find_station_by_len_and_first(wt, 'h', 1u64) is .Some(eh) && eh.count == 2u64 * reps && eh.sum == -(2u64 * reps * 999u64).to_i64() && eh.min == -999 && eh.max == -999
+    let formatted: std.bytes.Bytes = format_results(wt)
+    assert formatted.view_of().eq(b"{a=0.0/0.0/0.0, b=0.0/0.0/0.0, c=1.2/1.2/1.2, d=-1.2/-1.2/-1.2, e=12.3/12.3/12.3, f=-12.3/-12.3/-12.3, g=99.9/99.9/99.9, h=-99.9/-99.9/-99.9}\n")
+}
+
+test "scan_kstream 31/32-byte UTF-8 names match slow path without corrupting fast slots" {
+    let ascii31: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let utf31: str = "éééxéééééééééééab"
+    let ascii32: str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    let utf32: str = "éééyéééééééééééabc"
+    assert ascii31.len() == 31u64 && utf31.len() == 31u64 && ascii32.len() == 32u64 && utf32.len() == 32u64
+    let rows: [str; 8] = ["${ascii31};1.0\n", "${utf31};2.0\n", "${ascii32};3.0\n", "${utf32};4.0\n", "m;5.0\n", "n;6.0\n", "o;7.0\n", "p;8.0\n"]
+    let lb: LaneBuf = build_lane_buf(rows, 16u64, 4096u64)
+    let fbuf: buf<FastSlot> = std.buf.filled<FastSlot>(FAST_SIZE, empty_fast_slot())
+    let cold: ColdState = new_cold_state()
+    {
+        let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+        assert run_kstream_lanes(lb.data.view_of(), lb.starts, lb.ends, mut fslots, mut cold)
+        let k_a31: simd<u8, 32> = fast_key_for(ascii31, true)
+        let k_u31: simd<u8, 32> = fast_key_for(utf31, true)
+        let i_a31: u64 = fast_key_idx(k_a31, 31u32)
+        let i_u31: u64 = fast_key_idx(k_u31, 31u32)
+        assert fslots[i_a31].used_flag == 1u32 && (fslots[i_a31].key == k_a31).all()
+        assert fslots[i_u31].used_flag == 1u32 && (fslots[i_u31].key == k_u31).all()
+        let k_a32: simd<u8, 32> = fast_key_for(ascii32, false)
+        let k_u32: simd<u8, 32> = fast_key_for(utf32, false)
+        let i_a32: u64 = fast_key_idx(k_a32, 32u32)
+        let i_u32: u64 = fast_key_idx(k_u32, 32u32)
+        assert !(fslots[i_a32].key == k_a32).all()
+        assert !(fslots[i_u32].key == k_u32).all()
+        let no_32_in_fused: bool = true
+        for fi in 0..cold.fused.len() {
+            let slot_i: u64 = cold.fused[fi].to_u64()
+            if (fslots[slot_i].key == k_a32).all() || (fslots[slot_i].key == k_u32).all() {
+                no_32_in_fused = false
+            }
+        }
+        assert no_32_in_fused
+    }
+    let slow_cold: ColdState = new_cold_state()
+    assert drain_checked(lb.data.view_of(), 0u64, lb.ends[7], mut slow_cold)
+    let slow_out: std.bytes.Bytes = format_results(slow_cold.wt)
+    assert flush_fast_table(mut fbuf, mut cold)
+    let fast_out: std.bytes.Bytes = format_results(cold.wt)
+    let expected: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    expected.push_str("{")
+    expected.push_str(ascii31)
+    expected.push_str("=1.0/1.0/1.0, ")
+    expected.push_str(ascii32)
+    expected.push_str("=3.0/3.0/3.0, m=5.0/5.0/5.0, n=6.0/6.0/6.0, o=7.0/7.0/7.0, p=8.0/8.0/8.0, ")
+    expected.push_str(utf31)
+    expected.push_str("=2.0/2.0/2.0, ")
+    expected.push_str(utf32)
+    expected.push_str("=4.0/4.0/4.0}\n")
+    assert fast_out.view_of().eq(slow_out.view_of())
+    assert fast_out.view_of().eq(expected.view_of())
+}
+
+test "scan_kstream collision does not corrupt a cached fast slot" {
+    let reps: u64 = 48u64
+    let cidx: u64 = fast_idx_of("ag9")
+    assert cidx == fast_idx_of("bd1") && cidx != fast_idx_of("a") && cidx != fast_idx_of("b")
+    let k_x: simd<u8, 32> = fast_key_for("ag9", true)
+    let k_y: simd<u8, 32> = fast_key_for("bd1", true)
+    assert !(k_x == k_y).all()
+    let inc_sc: u64 = 1u64 << 36
+    let fbuf: buf<FastSlot> = std.buf.filled<FastSlot>(FAST_SIZE, empty_fast_slot())
+    let cold: ColdState = new_cold_state()
+    let lb_warm: LaneBuf = build_lane_buf(["ag9;1.0\n", "a;2.0\n", "b;2.0\n", "c;2.0\n", "d;2.0\n", "e;2.0\n", "f;2.0\n", "g;2.0\n"], reps, 4096u64)
+    let lb_coll: LaneBuf = build_lane_buf(["bd1;99.9\n", "a;2.0\n", "b;2.0\n", "c;2.0\n", "d;2.0\n", "e;2.0\n", "f;2.0\n", "g;2.0\n"], reps, 4096u64)
+    let sc_before: u64 = 0u64
+    let mn_before: u16 = 0u16
+    let mx_before: u16 = 0u16
+    {
+        let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+        assert run_kstream_lanes(lb_warm.data.view_of(), lb_warm.starts, lb_warm.ends, mut fslots, mut cold)
+        assert fslots[cidx].used_flag == 1u32 && (fslots[cidx].key == k_x).all()
+        assert fslots[cidx].sum_count == reps * (inc_sc + 1010u64)
+        sc_before = fslots[cidx].sum_count
+        mn_before = fslots[cidx].min_u
+        mx_before = fslots[cidx].max_u
+        assert run_kstream_lanes(lb_coll.data.view_of(), lb_coll.starts, lb_coll.ends, mut fslots, mut cold)
+        assert (fslots[cidx].key == k_x).all()
+        assert !(fslots[cidx].key == k_y).all()
+        assert fslots[cidx].sum_count == sc_before && fslots[cidx].min_u == mn_before && fslots[cidx].max_u == mx_before
+    }
+    assert flush_fast_table(mut fbuf, mut cold)
+    let wt: WorkerTable = cold.wt
+    assert find_station_by_len_and_first(wt, 'a', 3u64) is .Some(ex) && ex.count == reps && ex.sum == (reps * 10u64).to_i64() && ex.min == 10 && ex.max == 10
+    assert find_station_by_len_and_first(wt, 'b', 3u64) is .Some(ey) && ey.count == reps && ey.sum == (reps * 999u64).to_i64() && ey.min == 999 && ey.max == 999
+    assert find_station_by_len_and_first(wt, 'a', 1u64) is .Some(ea) && ea.count == 2u64 * reps && ea.sum == (2u64 * reps * 20u64).to_i64()
+}
+
+test "scan_kstream_win SIMD fast-hit path covers valid rows and rejects malformed cached rows" {
+    let rows: [str; 8] = ["a;0.0\n", "b;-0.0\n", "c;1.2\n", "d;-1.2\n", "e;12.3\n", "f;-12.3\n", "g;99.9\n", "h;-99.9\n"]
+    let reps: u64 = 64u64
+    let lb: LaneBuf = build_lane_buf(rows, reps, SUB_BYTES + 128u64)
+    assert lb.data.len() == SUB_BYTES + 128u64
+    assert lb.ends[7] <= SUB_BYTES - 64u64
+    let fbuf: buf<FastSlot> = std.buf.filled<FastSlot>(FAST_SIZE, empty_fast_slot())
+    let cold: ColdState = new_cold_state()
+    let inc_sc: u64 = 1u64 << 36
+    let ids: [u64; 8] = [fast_idx_of("a"), fast_idx_of("b"), fast_idx_of("c"), fast_idx_of("d"), fast_idx_of("e"), fast_idx_of("f"), fast_idx_of("g"), fast_idx_of("h")]
+    let tus: [u64; 8] = [1000u64, 1000u64, 1012u64, 988u64, 1123u64, 877u64, 1999u64, 1u64]
+    {
+        let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+        assert run_kstream_win_lanes(lb.data.view_of(), lb.starts, lb.ends, mut fslots, mut cold)
+        for i in 0..8 {
+            assert fslots[ids[i]].sum_count == reps * (inc_sc + tus[i])
+        }
+        assert run_kstream_win_lanes(lb.data.view_of(), lb.starts, lb.ends, mut fslots, mut cold)
+        for i in 0..8 {
+            assert fslots[ids[i]].sum_count == 2u64 * reps * (inc_sc + tus[i])
+        }
+    }
+    let base_off: u64 = lb.starts[0]
+    lb.data.set(base_off + 2u64, 97u8)
+    let bad_ok: bool = {
+        let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+        run_kstream_win_lanes(lb.data.view_of(), lb.starts, lb.ends, mut fslots, mut cold)
+    }
+    assert !bad_ok
+    lb.data.set(base_off + 2u64, 48u8)
+    lb.data.set(base_off + 3u64, 120u8)
+    let bad_dot: bool = {
+        let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+        run_kstream_win_lanes(lb.data.view_of(), lb.starts, lb.ends, mut fslots, mut cold)
+    }
+    assert !bad_dot
+    lb.data.set(base_off + 3u64, 46u8)
+    lb.data.set(base_off + 4u64, 120u8)
+    let bad_frac: bool = {
+        let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+        run_kstream_win_lanes(lb.data.view_of(), lb.starts, lb.ends, mut fslots, mut cold)
+    }
+    assert !bad_frac
+    lb.data.set(base_off + 4u64, 48u8)
+    lb.data.set(base_off + 5u64, 120u8)
+    let bad_nl: bool = {
+        let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+        run_kstream_win_lanes(lb.data.view_of(), lb.starts, lb.ends, mut fslots, mut cold)
+    }
+    assert !bad_nl
+    lb.data.set(base_off + 5u64, 10u8)
+    let last_off: u64 = lb.starts[7]
+    lb.data.set(last_off + 6u64, 120u8)
+    let bad_last: bool = {
+        let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+        run_kstream_win_lanes(lb.data.view_of(), lb.starts, lb.ends, mut fslots, mut cold)
+    }
+    assert !bad_last
+    lb.data.set(last_off + 6u64, 57u8)
+    assert flush_fast_table(mut fbuf, mut cold)
+    let wt: WorkerTable = cold.wt
+    assert wt.used.len() == 8u64
+    assert find_station_by_len_and_first(wt, 'a', 1u64) is .Some(ea) && ea.count == 2u64 * reps && ea.sum == 0 && ea.min == 0 && ea.max == 0
+    assert find_station_by_len_and_first(wt, 'b', 1u64) is .Some(eb) && eb.count == 2u64 * reps && eb.sum == 0 && eb.min == 0 && eb.max == 0
+    assert find_station_by_len_and_first(wt, 'c', 1u64) is .Some(ec) && ec.count == 2u64 * reps && ec.sum == (2u64 * reps * 12u64).to_i64()
+    assert find_station_by_len_and_first(wt, 'd', 1u64) is .Some(ed) && ed.count == 2u64 * reps && ed.sum == -(2u64 * reps * 12u64).to_i64()
+    assert find_station_by_len_and_first(wt, 'h', 1u64) is .Some(eh) && eh.count == 2u64 * reps && eh.sum == -(2u64 * reps * 999u64).to_i64() && eh.min == -999 && eh.max == -999
+    let formatted: std.bytes.Bytes = format_results(wt)
+    assert formatted.view_of().eq(b"{a=0.0/0.0/0.0, b=0.0/0.0/0.0, c=1.2/1.2/1.2, d=-1.2/-1.2/-1.2, e=12.3/12.3/12.3, f=-12.3/-12.3/-12.3, g=99.9/99.9/99.9, h=-99.9/-99.9/-99.9}\n")
+}
+
+test "write_unit handles the exact 64 KiB boundary and oversize units" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("brc-write-unit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let path: str = "$root/units.bin"
+        let lens: [u64; 2] = [65_536u64, 65_537u64]
+        for ul in lens {
+            let name_len: u64 = ul - 5u64
+            let unit: Vec<u8> = Vec.filled<u8>(name_len, 'q')
+            unit.push_bytes(b";1.0\n")
+            let unit_len: u64 = unit.len()
+            assert unit_len == ul
+            {
+                let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+                defer std.sys.close_quiet(move fd)
+                write_unit(fd, unit.view_of(), 2u64)?
+            }
+            let raw: Vec<u8> = std.sys.Fs.read(path)?
+            assert raw.len() == 2u64 * ul
+            let rawv: [u8] = raw.view_of()
+            let unitv: [u8] = unit.view_of()
+            assert rawv[0..ul].eq(unitv)
+            assert rawv[ul..2u64 * ul].eq(unitv)
+            provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+                let wt: WorkerTable = scan_merged(path)?
+                assert wt.used.len() == 1u64
+                assert find_station_by_len_and_first(wt, 'q', name_len) is .Some(eq) && eq.count == 2u64 && eq.sum == 20
+            }
+        }
+    }
+}
+
+test "scan_fd multi-worker PoolTasks aggregates multi-segment files and rejects late malformed rows" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("brc-scanfd-pool")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let path: str = "$root/multi.txt"
+        {
+            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+            defer std.sys.close_quiet(move fd)
+            write_unit(fd, b"ab;12.3\n", 300_000u64)?
+            write_unit(fd, b"cd;-1.2\n", 5_000u64)?
+            std.sys.Fs.write_all(fd, b"ef;-9.9")?
+        }
+        let total: u64 = 300_000u64 * 8u64 + 5_000u64 * 8u64 + 7u64
+        assert total > 2u64 * SEGMENT_BYTES
+        let num_segs: u64 = (total - 1u64) / SEGMENT_BYTES + 1u64
+        assert num_segs == 3u64
+        let out: std.bytes.Bytes = format_pread_scan(path, total)?
+        assert out.view_of().eq(b"{ab=12.3/12.3/12.3, cd=-1.2/-1.2/-1.2, ef=-9.9/-9.9/-9.9}\n")
+        {
+            let opened: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0)?
+            let raw: i32 = std.os.into_raw(move opened)
+            let fd: std.os.Fd = std.os.from_raw(raw)
+            defer std.os.close_quiet(move fd)
+            let pread_outs: Vec<WorkerTable> = scan_fd(raw, total)?
+            assert pread_outs.len() == expected_workers(num_segs)
+            let pread_wt: WorkerTable = match move merge_tables(move pread_outs) {
+                .Some(wt) => wt,
+                .None => { assert false; new_worker_table() },
+            }
+            assert pread_wt.used.len() == 3u64
+            assert find_station_by_len_and_first(pread_wt, 'a', 2u64) is .Some(eab) && eab.count == 300_000u64 && eab.sum == 36_900_000
+            assert find_station_by_len_and_first(pread_wt, 'c', 2u64) is .Some(ecd) && ecd.count == 5_000u64 && ecd.sum == -60_000
+            assert find_station_by_len_and_first(pread_wt, 'e', 2u64) is .Some(eef) && eef.count == 1u64 && eef.sum == -99
+            let pread_direct_out: std.bytes.Bytes = format_results(pread_wt)
+            assert pread_direct_out.view_of().eq(b"{ab=12.3/12.3/12.3, cd=-1.2/-1.2/-1.2, ef=-9.9/-9.9/-9.9}\n")
+
+            // One forked worker plus one local worker exercises the recursion even at width one.
+            let fork_outs: Vec<WorkerTable> = Vec.with_capacity(2u64)
+            let ctx: ParScanCtx = ParScanCtx { raw_fd: raw, file_len: total, num_segs }
+            let next_seg: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+            let fork_ok: bool = fork_workers(1u64, WorkerMode.Steal(ctx), next_seg, mut fork_outs)
+            let _ = std.sync.Atomic.into_inner<u64>(move next_seg)
+            assert fork_ok
+            assert fork_outs.len() == 2u64
+            let fork_wt: WorkerTable = match move merge_tables(move fork_outs) {
+                .Some(wt) => wt,
+                .None => { assert false; new_worker_table() },
+            }
+            assert fork_wt.used.len() == 3u64
+            assert find_station_by_len_and_first(fork_wt, 'a', 2u64) is .Some(fab) && fab.count == 300_000u64 && fab.sum == 36_900_000
+            assert find_station_by_len_and_first(fork_wt, 'c', 2u64) is .Some(fcd) && fcd.count == 5_000u64 && fcd.sum == -60_000
+            assert find_station_by_len_and_first(fork_wt, 'e', 2u64) is .Some(fef) && fef.count == 1u64 && fef.sum == -99
+            let fork_out: std.bytes.Bytes = format_results(fork_wt)
+            assert fork_out.view_of().eq(b"{ab=12.3/12.3/12.3, cd=-1.2/-1.2/-1.2, ef=-9.9/-9.9/-9.9}\n")
+        }
+        {
+            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+            defer std.sys.close_quiet(move fd)
+            write_unit(fd, b"ab;12.3\n", 300_000u64)?
+            std.sys.Fs.write_all(fd, b"bad;9.x\n")?
+        }
+        let bad_len: u64 = 300_000u64 * 8u64 + 8u64
+        assert bad_len > 2u64 * SEGMENT_BYTES
+        assert !pread_succeeds(path, bad_len)
+    }
+}
+
+test "long row crossing WIN_BYTES past WIN_OVERLAP matches exact output on mmap and pread paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("brc-long-win")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let path: str = "$root/long-win.txt"
+        let prefix_rows: u64 = (WIN_BYTES - 128u64) / 32u64
+        let long_len: u64 = 5200u64
+        let suffix: [u8] = b"z;9.9\n"
+        {
+            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+            defer std.sys.close_quiet(move fd)
+            write_unit(fd, b"abcdefghijklmnopqrstuvwxyz;12.3\n", prefix_rows)?
+            write_exact_prefix_row(fd, long_len)?
+            std.sys.Fs.write_all(fd, suffix)?
+        }
+        let total: u64 = prefix_rows * 32u64 + long_len + suffix.len()
+        assert total > WIN_BYTES + WIN_OVERLAP
+        let num_wins: u64 = (total - 1u64) / WIN_BYTES + 1u64
+        let num_segs: u64 = (total - 1u64) / SEGMENT_BYTES + 1u64
+        assert num_wins == 2u64 && num_segs == 33u64
+        let expected: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5268u64)
+        expected.push_str("{abcdefghijklmnopqrstuvwxyz=12.3/12.3/12.3, ")
+        for _i in 0..5195u64 {
+            expected.push_byte('p')
+        }
+        expected.push_str("=1.0/1.0/1.0, z=9.9/9.9/9.9}\n")
+        {
+            let fd: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0)?
+            defer std.os.close_quiet(move fd)
+            let outs_opt: Option<Vec<WorkerTable>> = try_scan_mmap_par(fd.borrow(), total)?
+            match move outs_opt {
+                .Some(mmap_outs) => {
+                    assert mmap_outs.len() == expected_workers(num_wins)
+                    let mmap_wt: WorkerTable = match move merge_tables(move mmap_outs) {
+                        .Some(wt) => wt,
+                        .None => { assert false; new_worker_table() },
+                    }
+                    assert mmap_wt.used.len() == 3u64
+                    assert find_station_by_len_and_first(mmap_wt, 'a', 26u64) is .Some(ea) && ea.count == prefix_rows && ea.sum == (prefix_rows * 123u64).to_i64()
+                    assert find_station_by_len_and_first(mmap_wt, 'p', 5195u64) is .Some(ep) && ep.count == 1u64 && ep.sum == 10
+                    assert find_station_by_len_and_first(mmap_wt, 'z', 1u64) is .Some(ez) && ez.count == 1u64 && ez.sum == 99
+                    let mmap_out: std.bytes.Bytes = format_results(mmap_wt)
+                    assert mmap_out.view_of().eq(expected.view_of())
+                },
+                .None => assert std.os.target_os() == 2u8 || std.os.target_os() == 3u8,
+            }
+        }
+        {
+            let opened: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0)?
+            let raw: i32 = std.os.into_raw(move opened)
+            let fd: std.os.Fd = std.os.from_raw(raw)
+            defer std.os.close_quiet(move fd)
+            let pread_outs: Vec<WorkerTable> = scan_fd(raw, total)?
+            assert pread_outs.len() == expected_workers(num_segs)
+            let pread_wt: WorkerTable = match move merge_tables(move pread_outs) {
+                .Some(wt) => wt,
+                .None => { assert false; new_worker_table() },
+            }
+            assert pread_wt.used.len() == 3u64
+            assert find_station_by_len_and_first(pread_wt, 'a', 26u64) is .Some(pa) && pa.count == prefix_rows && pa.sum == (prefix_rows * 123u64).to_i64()
+            assert find_station_by_len_and_first(pread_wt, 'p', 5195u64) is .Some(pp) && pp.count == 1u64 && pp.sum == 10
+            assert find_station_by_len_and_first(pread_wt, 'z', 1u64) is .Some(pz) && pz.count == 1u64 && pz.sum == 99
+            let pread_out: std.bytes.Bytes = format_results(pread_wt)
+            assert pread_out.view_of().eq(expected.view_of())
+        }
+    }
+}

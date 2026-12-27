@@ -1,0 +1,280 @@
+/// Line-stripe indexers for plain, blank, fold, version, numeric, LUT, dict, print, general, and human keys.
+namespace bsort
+
+/// Cold overflow fallback for `rdx_index_flush` when a direct caller supplied a capacity
+/// hint `n` smaller than the actual record count in `data[lo..hi]`.
+@cold
+priv fn rdx_push_batch_slow(mut rows: Vec<LineRec>, buf: [LineRec], cnt: u64) {
+    let lim: u64 = if cnt < buf.len() { cnt } else { buf.len() }
+    for k in 0u64..lim {
+        rows.push(buf[k])
+    }
+}
+
+/// Flushes `cnt` staged `LineRec` entries into `rows` via one bulk copy when pre-allocated
+/// capacity suffices, keeping `buf_grow_val` out of hot SIMD indexing loops.
+@inline(always)
+@overflow(wrap)
+priv fn rdx_index_flush(mut rows: Vec<LineRec>, buf: [LineRec], cnt: u64, out_pos: u64, cap: u64) -> u64 {
+    let used: u64 = rows.len()
+    if cnt == 0u64 || cnt > buf.len() { return used }
+    if out_pos == used && out_pos <= cap && cnt <= cap - out_pos && used <= std.u64.MAX - cnt {
+        rows.reserve(cnt)
+        std.buf.copy_from_slice<LineRec>(mut rows.items, used, buf, 0u64, cnt)
+        return used + cnt
+    }
+    rdx_push_batch_slow(mut rows, buf, cnt)
+    rows.len()
+}
+
+/// Call-free specialized indexer for plain whole-line byte sorting with lane-min NUL tracking
+/// and stack-staged bulk flush (eliminates per-line `Vec.push` / `rdx_bytes_tail` calls and YMM spills).
+@overflow(wrap)
+priv fn rdx_index_plain(data: [u8], lo: u64, hi: u64, delim: u8, rev_mask: u64, n: u64) -> Stripe {
+    rdx_index_scan(data, RdxStripeRange { lo, hi, delim, rev_mask, n }, 72u64, .Plain, [])
+}
+
+@derive(Copy)
+priv struct RdxStripeRange {
+    priv lo: u64
+    priv hi: u64
+    priv delim: u8
+    priv rev_mask: u64
+    priv n: u64
+}
+
+@derive(Copy)
+priv enum RdxKeyKind {
+    Plain
+    BlankLead { fold: bool }
+    Fold
+    Dict { fold: bool }
+    Version
+    Num
+    Lut
+    Print { fold: bool }
+    General
+    Human { fold: bool }
+    Month
+    MonthTie
+    SepNum { field: u64, sep: u8 }
+    BlankByte { field: u64, skip_blanks: bool }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rdx_key_of(data: [u8], start: u64, hit: u64, kind: RdxKeyKind, lut: [u8], is_tail: bool) -> u64 {
+    let len: u64 = hit - start
+    match kind {
+        .BlankLead { fold } => {
+            let s: u64 = start
+            while s < hit && key_is_blank(data[s]) { s += 1u64 }
+            let raw: u64 = rdx_bytes_in(data, s, hit - s)
+            if fold { rdx_fold_u64(raw) } else { raw }
+        }
+        .Plain | .Fold => {
+            let raw: u64 = if is_tail {
+                rdx_bytes_in(data, start, len)
+            } else if len == 0u64 {
+                0u64
+            } else {
+                let w: u64 = std.bytes.load_u64_be(data, start)
+                if len >= 8u64 { w } else { w & (std.u64.MAX << ((8u64 - len) * 8u64)) }
+            }
+            if kind is .Fold { rdx_fold_u64(raw) } else { raw }
+        }
+        .Dict { fold } => if is_tail {
+            rdx_text_lut_0(data[start..hit], lut)
+        } else {
+            let lv: simd<u8, 32> = std.simd.u8x32.load(data, start)
+            let lo_let: simd<u8, 32> = lv | 32u8
+            let dm_raw: u32 = (std.simd.u8x32.in_range(lv, '0', '9')
+                | std.simd.u8x32.in_range(lo_let, 'a', 'z')
+                | (lv == ' ') | (lv == '\t') | (lv == '\n')).bitmask()
+            let lm: u32 = if len < 32u64 { dm_raw & ((1u32 << len.to_u32()) - 1u32) } else { dm_raw }
+            let raw: u64 = if (lm & 0xFFu32) == 0xFFu32 {
+                std.bytes.load_u64_be(data, start)
+            } else {
+                let kw: u64 = 0u64
+                let pos: u64 = 0u64
+                let mi: u32 = lm
+                while mi != 0u32 && pos < 8u64 {
+                    kw = (kw << 8u64) | data[start + mi.trailing_zeros().to_u64()].to_u64()
+                    pos += 1u64
+                    mi &= mi - 1u32
+                }
+                if pos == 8u64 {
+                    kw
+                } else if len <= 32u64 {
+                    if pos > 0u64 { kw << ((8u64 - pos) * 8u64) } else { 0u64 }
+                } else {
+                    rdx_text_lut_0(data[start..hit], KEY_LUT_DICT)
+                }
+            }
+            if fold { rdx_fold_u64(raw) } else { raw }
+        }
+        .Version => rdx_version_0(data[start..hit])
+        .Num => if is_tail { rdx_number_fast(data[start..hit]) } else { rdx_number_fast_at(data, start, hit) }
+        .Lut => rdx_text_lut_0(data[start..hit], lut)
+        .Print { fold } => if !is_tail && len >= 8u64 {
+            let w: u64 = std.bytes.load_u64_be(data, start)
+            if key_is_all_print_u64(w) {
+                if fold { rdx_fold_u64(w) } else { w }
+            } else if fold {
+                rdx_text_lut_0(data[start..hit], KEY_LUT_PRINT_FOLD)
+            } else {
+                rdx_text_lut_0(data[start..hit], KEY_LUT_PRINT)
+            }
+        } else if fold {
+            rdx_text_lut_0(data[start..hit], KEY_LUT_PRINT_FOLD)
+        } else {
+            rdx_text_lut_0(data[start..hit], KEY_LUT_PRINT)
+        }
+        .General => cmp_general_key(data[start..hit]).hi
+        .Human { fold } => rdx_human_key(data[start..hit], fold)
+        .Month => if !is_tail && len >= 4u64 && data[start] > 32u8 {
+            let w32: u64 = std.bytes.load_u32_le(data, start).to_u64().swap_bytes() >> 40u64
+            rdx_month_from_top3(w32)
+        } else {
+            cmp_month_val(data[start..hit]).to_u64()
+        }
+        .MonthTie => if is_tail {
+            let m: u64 = cmp_month_val(data[start..hit]).to_u64()
+            rdx_pack_month_tie(data, start, len, m, rdx_bytes_in(data, start, len))
+        } else {
+            let w: u64 = std.bytes.load_u64_be(data, start)
+            let raw: u64 = if len >= 8u64 { w } else if len == 0u64 { 0u64 } else { w & (std.u64.MAX << ((8u64 - len) * 8u64)) }
+            let m: u64 = if len >= 3u64 && ((w >> 56u64) > 32u64) {
+                rdx_month_from_top3(raw >> 40u64)
+            } else {
+                cmp_month_val(data[start..hit]).to_u64()
+            }
+            rdx_pack_month_tie(data, start, len, m, raw)
+        }
+        .SepNum { field, sep } => {
+            let sp = key_extract_sep_field(data, start, len, field, sep)
+            if is_tail { rdx_number_fast(data[sp.lo..sp.hi]) } else { rdx_number_fast_at(data, sp.lo, sp.hi) }
+        }
+        .BlankByte { field, skip_blanks } => {
+            let sp = key_extract_blank_field(data, start, len, field, skip_blanks)
+            rdx_bytes_in(data, sp.lo, sp.hi - sp.lo)
+        }
+    }
+}
+
+/// Shared 64-byte SIMD delimiter scanner and 128-slot stack-staged stripe indexer across `bsort`.
+@inline(always)
+@overflow(wrap)
+priv fn rdx_index_scan(data: [u8], range: RdxStripeRange, pad: u64, kind: RdxKeyKind, lut: [u8]) -> Stripe {
+    let lo: u64 = range.lo
+    let hi: u64 = range.hi
+    let delim: u8 = range.delim
+    let rev_mask: u64 = range.rev_mask
+    if lo > hi || hi > std.u32.MAX.to_u64() || hi > data.len() { return rdx_empty() }
+    let cap: u64 = if range.n > hi - lo { hi - lo } else { range.n }
+    let rows = Vec.with_capacity<LineRec>(cap)
+    let stage: [LineRec; 128] = [LineRec { key: 0u64, off: 0u32, len: 0u32 }; 128]
+    let sn: u64 = 0u64
+    let out_pos: u64 = 0u64
+    let nul_min: simd<u8, 32> = std.simd.u8x32.splat(255u8)
+    let min: u64 = std.u64.MAX
+    let max: u64 = 0u64
+    let start: u64 = lo
+    let at: u64 = lo
+    if hi >= pad {
+        let simd_end: u64 = hi - pad
+        while at <= simd_end {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(data, at)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(data, at + 32u64)
+            if delim != 0u8 { nul_min = std.simd.u8x32.min(nul_min, std.simd.u8x32.min(v0, v1)) }
+            let mask: u64 = (v0 == delim).bitmask().to_u64() | ((v1 == delim).bitmask().to_u64() << 32u64)
+            while mask != 0u64 {
+                let hit: u64 = at + mask.trailing_zeros()
+                let key: u64 = rdx_key_of(data, start, hit, kind, lut, false) ^ rev_mask
+                stage[sn] = LineRec { key, off: start.to_u32(), len: (hit - start).to_u32() }
+                sn += 1u64
+                if key < min { min = key }
+                if key > max { max = key }
+                start = hit + 1u64
+                mask &= mask - 1u64
+            }
+            if sn >= 64u64 {
+                out_pos = rdx_index_flush(mut rows, stage, sn, out_pos, cap)
+                sn = 0u64
+            }
+            at += 64u64
+        }
+    }
+    if sn > 0u64 { let _ = rdx_index_flush(mut rows, stage, sn, out_pos, cap) }
+    let has_nul: bool = delim != 0u8 && ((nul_min == 0u8).bitmask() != 0u32 || (at < hi && std.bytes.find_byte(data, at, hi, 0u8) < hi))
+    let scan: u64 = if at > start { at } else { start }
+    while start < hi {
+        let hit: u64 = std.bytes.find_byte(data, scan, hi, delim)
+        let key: u64 = rdx_key_of(data, start, hit, kind, lut, true) ^ rev_mask
+        rows.push(LineRec { key, off: start.to_u32(), len: (hit - start).to_u32() })
+        if key < min { min = key }
+        if key > max { max = key }
+        start = hit + 1u64
+        scan = start
+    }
+    Stripe { rows, ends: [], min, max, has_nul }
+}
+
+/// Specialized indexer for whole-line byte sorting ignoring leading blanks (`-b`, optional `-f`).
+@overflow(wrap)
+priv fn rdx_index_blank_lead(data: [u8], lo: u64, hi: u64, delim: u8, rev_mask: u64, fold: bool, n: u64) -> Stripe {
+    rdx_index_scan(data, RdxStripeRange { lo, hi, delim, rev_mask, n }, 64u64, .BlankLead { fold }, [])
+}
+
+/// Specialized indexer for whole-line ASCII case-folded byte sorting (`-f` without `-d`/`-i`/`-b`).
+@overflow(wrap)
+priv fn rdx_index_fold(data: [u8], lo: u64, hi: u64, delim: u8, rev_mask: u64, n: u64) -> Stripe {
+    rdx_index_scan(data, RdxStripeRange { lo, hi, delim, rev_mask, n }, 72u64, .Fold, [])
+}
+
+/// Specialized indexer for whole-line version sorting (`-V` without `-k`/`-d`/`-i`/`-b`).
+@overflow(wrap)
+priv fn rdx_index_version(data: [u8], lo: u64, hi: u64, delim: u8, rev_mask: u64, n: u64) -> Stripe {
+    rdx_index_scan(data, RdxStripeRange { lo, hi, delim, rev_mask, n }, 64u64, .Version, [])
+}
+
+/// Specialized indexer for whole-line numeric sorting (`-n` without `-k`).
+@overflow(wrap)
+priv fn rdx_index_num(data: [u8], lo: u64, hi: u64, delim: u8, rev_mask: u64, n: u64) -> Stripe {
+    rdx_index_scan(data, RdxStripeRange { lo, hi, delim, rev_mask, n }, 64u64, .Num, [])
+}
+
+/// Specialized indexer for whole-line filtered/folded byte sorting (`-d`/`-i` without `-b`/`-k`).
+@overflow(wrap)
+priv fn rdx_index_lut(data: [u8], lo: u64, hi: u64, delim: u8, rev_mask: u64, n: u64, lut: [u8]) -> Stripe {
+    if lut.len() < 256u64 { return rdx_empty() }
+    rdx_index_scan(data, RdxStripeRange { lo, hi, delim, rev_mask, n }, 64u64, .Lut, lut)
+}
+
+/// AVX2 dictionary-order indexer (`-d`, optional `-f`) that computes a 32-byte kept-byte bitmask
+/// at each line start (no `prev_dmask` carry spills) and packs up to 8 kept bytes via `tzcnt`,
+/// avoiding scalar LUT loops and `vpinsrb` auto-vectorization.
+@overflow(wrap)
+priv fn rdx_index_dict(data: [u8], lo: u64, hi: u64, delim: u8, rev_mask: u64, fold: bool, n: u64) -> Stripe {
+    let lut: [u8] = if fold { KEY_LUT_DICT_FOLD } else { KEY_LUT_DICT }
+    if hi < 96u64 || lo > hi - 96u64 { return rdx_index_lut(data, lo, hi, delim, rev_mask, n, lut) }
+    rdx_index_scan(data, RdxStripeRange { lo, hi, delim, rev_mask, n }, 96u64, .Dict { fold }, lut)
+}
+
+/// Specialized indexer for whole-line `-i` (optional `-f`) with SWAR all-printable 8-byte fast path.
+@overflow(wrap)
+priv fn rdx_index_print(data: [u8], lo: u64, hi: u64, delim: u8, rev_mask: u64, fold: bool, n: u64) -> Stripe {
+    rdx_index_scan(data, RdxStripeRange { lo, hi, delim, rev_mask, n }, 72u64, .Print { fold }, [])
+}
+
+/// Specialized indexer for whole-line general-numeric sorting (`-g` without `-k`).
+@overflow(wrap)
+priv fn rdx_index_general(data: [u8], lo: u64, hi: u64, delim: u8, rev_mask: u64, n: u64) -> Stripe {
+    rdx_index_scan(data, RdxStripeRange { lo, hi, delim, rev_mask, n }, 64u64, .General, [])
+}
+
+/// Specialized indexer for whole-line human-numeric sorting (`-h` without `-k`).
+@overflow(wrap)
+priv fn rdx_index_human(data: [u8], lo: u64, hi: u64, delim: u8, rev_mask: u64, fold: bool, n: u64) -> Stripe {
+    rdx_index_scan(data, RdxStripeRange { lo, hi, delim, rev_mask, n }, 64u64, .Human { fold }, [])
+}

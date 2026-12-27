@@ -1,0 +1,277 @@
+/// Buffer take/refill window discovery (`BufWindow`, `buf_window_shapes`), reachability and
+/// safety checks, and window emission (`plan_buf_windows`) for `plan.blood`.
+namespace blood.own;
+
+/// Whether `op` names storage `buf` shares: its root whole, or a place on its root whose path
+/// overlaps `buf`'s. A sibling field (`batch.hashes` beside `batch.rows`) shares none.
+priv fn plan_op_overlaps(g: blood.cfg.Cfg, op: blood.cfg.Op, buf: blood.cfg.Place) -> bool {
+    if op is blood.cfg.Op.Bind { local } && (blood.cfg.Root.Local { local } == buf.root) { return true }
+    for touch in g.touches(op) {
+        let named: Option<blood.cfg.PlaceId> = match touch.operand {
+            blood.cfg.Operand.Site { site } => Option.Some(g.use_site(site).place)
+            blood.cfg.Operand.Place { place } => Option.Some(place)
+            blood.cfg.Operand.Local { local } => if (blood.cfg.Root.Local { local } == buf.root) { return true } else { Option<blood.cfg.PlaceId>.None }
+            blood.cfg.Operand.Temp => Option<blood.cfg.PlaceId>.None
+        }
+        if named is .Some(p) && blood.cfg.places_alias(g.place_view(p), buf) { return true }
+    }
+    false
+}
+
+/// Whether a `BufSet` at or after `from` in `ops` stores through `site`: the read that acquires
+/// a set's own buffer site names the buffer without reading or changing it.
+priv fn plan_sets_site(g: blood.cfg.Cfg, ops: Vec<blood.cfg.OpId>, from: u64, site: blood.cfg.UseId) -> bool {
+    for k in from..ops.len() {
+        if g.op_view(ops[k]) is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufSet, args } && args.len() == 3 && args[0] is blood.cfg.Arg.Site { site: s } && s == site { return true }
+    }
+    false
+}
+
+@inline priv fn plan_op_read_local(g: blood.cfg.Cfg, def: blood.cfg.OpId) -> Option<(blood.LocalId, blood.cfg.Use)> {
+    let blood.cfg.Op.Read { site } = g.op_view(def) else { return .None }
+    let u = g.use_site(site)
+    let p = g.place_view(u.place)
+    if p.steps.len() == 0 && p.root is blood.cfg.Root.Local { local } { .Some((local, u.how)) } else { .None }
+}
+
+@inline priv fn plan_temp_read_local(g: blood.cfg.Cfg, defs: Vec<Option<blood.cfg.OpId>>, t: blood.cfg.TempId) -> Option<(blood.cfg.OpId, blood.LocalId, blood.cfg.Use)> {
+    let ti = blood.Ordinal.index(t)
+    if ti >= defs.len() { return .None }
+    let def = defs[ti] ?? return .None
+    match plan_op_read_local(g, def) { .Some((local, how)) => .Some((def, local, how)), .None => .None }
+}
+
+/// Whether index temps `a` and `b` hold one index: the same temp, the same literal, or two
+/// whole reads of one local that nothing changes in between.
+priv fn plan_same_index(g: blood.cfg.Cfg, ix: PlanOrder, defs: Vec<Option<blood.cfg.OpId>>, a: blood.cfg.TempId, b: blood.cfg.TempId) -> bool {
+    let ai = blood.Ordinal.index(a)
+    let bi = blood.Ordinal.index(b)
+    if ai >= defs.len() || bi >= defs.len() { return false }
+    let da = defs[ai] ?? return false
+    let db = defs[bi] ?? return false
+    if a == b { return true }
+    if g.op_view(da) is blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Lit { bits: x } } && g.op_view(db) is blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Lit { bits: y } } { return x == y }
+    let .Some((la, _)) = plan_op_read_local(g, da) else { return false }
+    let .Some((lb, _)) = plan_op_read_local(g, db) else { return false }
+    la == lb && plan_root_unchanged(g, ix, blood.cfg.Root.Local { local: la }, da, db)
+}
+
+/// Whether a loan live holds just before `get` lends any part of the buffer `site` reads, other
+/// than the get's own read of it, loans the get itself mints, and a parameter's entry loans (the
+/// caller's borrow the body reaches the buffer through, not a view the body holds). A windowed get takes the element
+/// out, which frees what such a loan views (`let v = b[0]; let x = b[i]` with `i == 0`) and
+/// mutates the buffer under it (`verify_bir_own`'s `LenderKilled`). An op live never saw (one
+/// the planner added) counts as lent.
+priv fn plan_buf_lent(g: blood.cfg.Cfg, domains: BodyDomains, flow: FlowResult, live: LiveResult, get: blood.cfg.OpId, site: blood.cfg.UseId) -> bool {
+    let metas = flow.loans.metas
+    if metas.len() == 0 { return false }
+    let oi = blood.Ordinal.index(get)
+    let lw = live.loan_stride.to_u64()
+    let si = blood.Ordinal.index(site)
+    if lw == 0 || (metas.len() - 1) / 64 >= lw || oi >= live.before_op_active.len() / lw || si >= g.uses.rows.len() { return true }
+    let place = g.use_site(site).place
+    if blood.Ordinal.index(place) >= g.places.rows.len() { return true }
+    let pi = blood.Ordinal.index(g.place_view(place).path)
+    if pi >= domains.tree.cfg_to_own.len() { return true }
+    let buf = domains.tree.cfg_to_own[pi]
+    let own: Option<blood.cfg.LoanId> = if si < flow.loans.use_loan.len() { flow.loans.use_loan[si] } else { Option<blood.cfg.LoanId>.None }
+    for li in 0..metas.len() {
+        if !own_bit(live.before_op_active, oi * lw, li) || metas[li].site == get || metas[li].role is LoanRole.Entry { continue }
+        if own is .Some(value) && blood.Ordinal.index(value) == li { continue }
+        let meta = metas[li]
+        let off = meta.lender_off.to_u64()
+        let len = meta.lender_len.to_u64()
+        if !check_lender_paths_valid(flow.loans, domains, off, len, LenderPathCheck.PathsOnly) { return true }
+        for j in 0..len {
+            if own_path_overlaps(domains.tree, flow.loans.lender_pool[off + j], buf) { return true }
+        }
+    }
+    false
+}
+
+/// One take/refill window's shape: a `BufGet` and the `BufSet` that stores back into the same
+/// buffer place at the same index, the first op naming the buffer's storage on every path from
+/// the get (`plan_window_reach`). `holder` is the local the get's value is filled into when the
+/// set stores that local back whole (W2's `window_buffer_swap`: `let e = m.enums[i]; e.group =
+/// ..; m.enums[i] = e`). Only a holder window, which the checker judges as a take, spans blocks.
+@derive(Copy)
+pub struct BufWindow { get: blood.cfg.OpId, set: blood.cfg.OpId, site: blood.cfg.UseId, holder: Option<blood.LocalId> }
+
+/// Every take/refill window's shape in `g`, read by the domains (holders), sig, mode, check and plan.
+pub fn buf_window_shapes(g: blood.cfg.Cfg) -> Vec<BufWindow> {
+    let has_bg = for oi in 0..g.ops.rows.len() {
+        if g.ops.rows[oi] is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufGet, .. } { break true }
+    } else { false }
+    if !has_bg { return [] }
+    let out: Vec<BufWindow> = []
+    let ix = plan_order(g)
+    let defs = own_temp_defs(g, TempDefMode.Unique)
+    let computed = blood.cfg.cfg_defined_temps(g)
+    for blk in g.blocks.rows {
+        for pos in 0..blk.ops.len() {
+            let get = blk.ops[pos]
+            // Repeat lowering splits this prefix, so index reads before it no longer share the get's block.
+            let op = g.op_view(get)
+            if op is blood.cfg.Op.Make { shape: blood.cfg.Shape.Repeat } { break }
+            let blood.cfg.Op.Intrinsic { dst, row: blood.intrinsics.IntrinsicId.BufGet, args } = op else { continue }
+            if args.len() != 2 { continue }
+            let blood.cfg.Arg.Site { site } = args[0] else { continue }
+            let blood.cfg.Arg.Temp { temp: at } = args[1] else { continue }
+            let buf = g.place_view(g.use_site(site).place)
+            if buf.root is blood.cfg.Root.Temp { temp } && computed.contains(temp) { continue }
+            let .Some(reach) = plan_window_reach(g, ix, get, dst, buf) else { continue }
+            let blood.cfg.Op.Intrinsic { args: set_args } = g.op_view(reach.set) else { continue }
+            let same_at = set_args[1] is blood.cfg.Arg.Temp { temp: set_at } && (plan_same_index(g, ix, defs, at, set_at) || plan_window_index_kept(g, ix, defs, at, set_at, get, reach))
+            let elem_apart = !(set_args[2] is blood.cfg.Arg.Site { site: elem } && g.place_view(g.use_site(elem).place).root == buf.root)
+            let holder = plan_window_holder(g, defs, reach.filled, set_args[2])
+            if same_at && elem_apart && !plan_closure_changes(g, buf.root) && (!reach.crossed || holder is Option.Some) {
+                out.push(BufWindow { get, set: reach.set, site, holder })
+            }
+        }
+    }
+    out
+}
+
+/// Where the window `get` opens closes: the one `BufSet` into `buf` that is the first op naming
+/// `buf`'s storage (`plan_op_overlaps`) on every path from the get, with only gotos, branches
+/// and switches on the way, and no way into the window but through the get. A return, raise,
+/// failure edge or trap would leave the hole for the buffer's drop, a path back to the get would
+/// take twice, and a path into the set around the get would refill a full element. `ops` are
+/// the window's ops; `filled` is the local the get's value is filled into; `crossed` says the
+/// window leaves the get's block.
+priv struct WindowReach { priv set: blood.cfg.OpId, priv ops: Vec<blood.cfg.OpId>, priv filled: Option<blood.LocalId>, priv crossed: bool }
+
+priv fn plan_window_reach(g: blood.cfg.Cfg, ix: PlanOrder, get: blood.cfg.OpId, value: blood.cfg.TempId, buf: blood.cfg.Place) -> Option<WindowReach> {
+    let gi = blood.Ordinal.index(get)
+    let .Some(start) = ix.op_block[gi] else { return .None }
+    let nb = g.blocks.rows.len()
+    let set: Option<blood.cfg.OpId> = Option.None
+    let close_block = start
+    let filled: Option<blood.LocalId> = Option.None
+    let inside: Vec<blood.cfg.OpId> = []
+    let work = std.Worklist.new()
+    let b = start
+    let from = ix.op_pos[gi] + 1
+    loop {
+        let ops = g.blocks.rows[b].ops
+        let closed = for k in from..ops.len() {
+            let id = ops[k]
+            let op = g.op_view(id)
+            if op is blood.cfg.Op.Fill { dst: into, src } && src == value {
+                let into_place = g.place_view(into)
+                if into_place.steps.len() == 0 && into_place.root is blood.cfg.Root.Local { local } { filled = Option.Some(local) }
+            }
+            if !plan_op_overlaps(g, op, buf) || (op is blood.cfg.Op.Read { site: read_site } && plan_sets_site(g, ops, k + 1, read_site)) {
+                if plan_window_traps(g, op) { return .None }
+                inside.push(id)
+                continue
+            }
+            let blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufSet, args } = op else { return .None }
+            let into = args.len() == 3 && args[0] is blood.cfg.Arg.Site { site } && {
+                let into_place = g.place_view(g.use_site(site).place)
+                into_place.root == buf.root && into_place.steps == buf.steps
+            }
+            if !into || (set is .Some(other) && other != id) { return .None }
+            set = Option.Some(id)
+            close_block = b
+            break true
+        } else { false }
+        if !closed {
+            let term = g.blocks.rows[b].term
+            if !(term is blood.cfg.Term.Goto || term is blood.cfg.Term.Branch || term is blood.cfg.Term.Switch) { return .None }
+            for s in blood.cfg.term_targets(term) {
+                let si = blood.Ordinal.index(s)
+                if si == start { return .None }
+                let _ = work.push(si)
+            }
+        }
+        let .Some(next) = work.pop() else { break }
+        b = next
+        from = 0u64
+    }
+    let .Some(closing) = set else { return .None }
+    if work.seen_len() == 0 {
+        return Option.Some(WindowReach { set: closing, ops: inside, filled, crossed: false })
+    }
+    let outside = std.Worklist.with_capacity(nb)
+    let entry = blood.Ordinal.index(g.entry)
+    if entry != start {
+        if work.has_seen(entry) { return .None }
+        let _ = outside.push(entry)
+    }
+    for s in blood.cfg.term_targets(g.blocks.rows[close_block].term) {
+        let si = blood.Ordinal.index(s)
+        if si != start {
+            if work.has_seen(si) { return .None }
+            let _ = outside.push(si)
+        }
+    }
+    while outside.pop() is .Some(bi) {
+        for s in blood.cfg.term_targets(g.blocks.rows[bi].term) {
+            let si = blood.Ordinal.index(s)
+            if si != start {
+                if work.has_seen(si) { return .None }
+                let _ = outside.push(si)
+            }
+        }
+    }
+    Option.Some(WindowReach { set: closing, ops: inside, filled, crossed: true })
+}
+
+/// An open hole cannot survive a trap or an unknown call's unwind. Repeat lowering adds
+/// a length-check trap; indexed places and non-total intrinsics carry bounds checks.
+priv fn plan_window_traps(g: blood.cfg.Cfg, op: blood.cfg.Op) -> bool {
+    match op {
+        blood.cfg.Op.Pure { traps } => { if traps { return true } }
+        blood.cfg.Op.Call | blood.cfg.Op.Make { shape: blood.cfg.Shape.Repeat } => return true
+        blood.cfg.Op.Intrinsic { row } => { if !blood.intrinsics.row_at(row).total { return true } }
+        _ => ()
+    }
+    for touch in g.touches(op) {
+        let place: Option<blood.cfg.PlaceId> = match touch.operand {
+            blood.cfg.Operand.Site { site } => Option.Some(g.use_site(site).place)
+            blood.cfg.Operand.Place { place } => Option.Some(place)
+            _ => Option.None
+        }
+        if place is .Some(value) && g.place_view(value).steps.any(|s| s is blood.cfg.Step.Element) { return true }
+    }
+    false
+}
+
+/// Whether index temps `a`, read before `get` in its block, and `b`, read inside its window, are
+/// whole reads of one local nothing changes from `a` to the get or inside the window.
+priv fn plan_window_index_kept(g: blood.cfg.Cfg, ix: PlanOrder, defs: Vec<Option<blood.cfg.OpId>>, a: blood.cfg.TempId, b: blood.cfg.TempId, get: blood.cfg.OpId, reach: WindowReach) -> bool {
+    let .Some((da, la, _)) = plan_temp_read_local(g, defs, a) else { return false }
+    let .Some((db, lb, _)) = plan_temp_read_local(g, defs, b) else { return false }
+    if la != lb { return false }
+    let root = blood.cfg.Root.Local { local: la }
+    let before = ix.op_block[blood.Ordinal.index(da)] == ix.op_block[blood.Ordinal.index(get)] && ix.op_pos[blood.Ordinal.index(da)] < ix.op_pos[blood.Ordinal.index(get)]
+    before && reach.ops.contains(db) && plan_root_unchanged(g, ix, root, da, get) && !reach.ops.any(|id| plan_op_mutates_root(g, g.op_view(id), root))
+}
+
+/// The holder a window's set stores back: the local the get's value was filled into, read whole.
+priv fn plan_window_holder(g: blood.cfg.Cfg, defs: Vec<Option<blood.cfg.OpId>>, filled: Option<blood.LocalId>, stored: blood.cfg.Arg) -> Option<blood.LocalId> {
+    let .Some(local) = filled else { return .None }
+    let blood.cfg.Arg.Temp { temp } = stored else { return .None }
+    if plan_temp_read_local(g, defs, temp) is .Some((_, read, how)) && read == local && how == blood.cfg.Use.Value { filled } else { Option.None }
+}
+
+/// Take/refill windows. A window of a counted element takes it (`buf_take`: no retain, its
+/// register owns the old value) and the set fills the hole (`buf_refill`: no release). A buffer
+/// some loan still views when the get runs is never windowed (`plan_buf_lent`).
+/// A holder window (`BodyDomains.buf_holders`) was checked as a take, so it must be windowed.
+/// Returns the windowed `BufGet` buffer sites, which are only read.
+priv fn plan_buf_windows(g: blood.cfg.Cfg, domains: BodyDomains, flow: FlowResult, live: LiveResult, mut env: blood.cfg.WriteEnv, mut memo: compiler.AbiMemo) -> Vec<bool> fails { blood.Unsupported } {
+    let windowed = Vec.filled(g.uses.rows.len(), false)
+    for w in buf_window_shapes(g) {
+        let blood.cfg.Op.Intrinsic { dst } = g.op_view(w.get) else { continue }
+        let buf = g.place_view(g.use_site(w.site).place)
+        if env.op_slot(w.get) is Option.Some || plan_computed(env, buf) || !(blood.cfg.lower_storage(env, g.temp_ty(dst), mut memo)? is blood.cfg.TempStorage.Counted) { continue }
+        if plan_buf_lent(g, domains, flow, live, w.get, w.site) { continue }
+        env.set_op_buf_take(w.get)
+        env.set_op_buf_refill(w.set)
+        windowed[blood.Ordinal.index(w.site)] = true
+    }
+    for w in domains.buf_holders { if !windowed[blood.Ordinal.index(w.site)] { fail plan_invalid() } }
+    windowed
+}

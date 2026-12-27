@@ -1,0 +1,466 @@
+/// `never_static` seeding, site collection, and parallel fixed-point propagation
+/// helpers split verbatim from `global_buf.blood`.
+namespace blood.emit;
+
+/// Initial `never_static` candidate maps, dense index mirrors, and `ParamInout` masks seeded from
+/// [[BufUnitFacts]].
+priv struct BufNsSeeds {
+    priv seed_ns: Map<blood.link.UnitId, u64>
+    priv ns: Map<blood.link.UnitId, u64>
+    priv seed_ns_arr: Vec<u64>
+    priv ns_arr: Vec<u64>
+    priv inout_map: Map<blood.link.UnitId, u64>
+}
+
+/// Per-unit candidate-caller masks, cached roots, and merged call-site masks shared between the
+/// initial `never_static` scan, worklist propagation, uncalled sensitivity, and closing verdicts.
+priv struct BufNsState {
+    priv has_cand_call: Vec<bool>
+    priv init_own: Vec<u64>
+    priv init_roots: Vec<Vec<u32>>
+    priv sites: Map<blood.link.UnitId, u64>
+}
+
+/// Dense decoded-unit tables shared by the `never_static` call-site, propagation, and final passes.
+priv struct BufNsDense {
+    priv decs: view Vec<blood.link.DecodedClosed>
+    priv ids: view Vec<blood.link.UnitId>
+    priv ref_idxs: view Vec<Vec<u32>>
+    priv no_bufs: view Vec<Vec<bool>>
+    priv fresh_defs: view Vec<compiler.FreshDefs>
+}
+
+/// Dense mask slices indexed with [[BufNsDense]] units.
+priv struct BufNsMasks {
+    priv ns_arr: view [u64]
+    priv seed_ns_arr: view [u64]
+    priv clean_arr: view [u64]
+}
+
+/// Units reachable from outside the emitted closed-world set: plan roots, callees of un-emitted
+/// plan nodes, runtime bindings/tables, and `std.rt.*` labels. Returns `None` (fail closed) when
+/// any root or un-emitted callee edge does not resolve in `plan`.
+///
+/// Intentionally collects only the four direct runtime seed lists (matching `cache.blood`'s graph
+/// key), not the transitive `fu.refs` closure of [[emit_direct_runtime_ids_with]].
+priv fn emit_buf_external_units(
+    plan: ShardPlan,
+    table: EmitFrozenTable,
+    idx_of_id: Map<blood.link.UnitId, u64>,
+) -> Option<Set<blood.link.UnitId>> {
+    let (by_def, by_memo) = emit_direct_node_maps(plan)
+    emit_buf_external_units_with(plan, table, idx_of_id, by_def, by_memo)
+}
+
+/// [[emit_buf_external_units]] reusing precomputed `by_def` and `by_memo` from
+/// [[emit_direct_node_maps]].
+priv fn emit_buf_external_units_with(
+    plan: ShardPlan,
+    table: EmitFrozenTable,
+    idx_of_id: Map<blood.link.UnitId, u64>,
+    by_def: Map<blood.ingest.Lineage, blood.link.UnitId>,
+    by_memo: Map<blood.Hash, blood.link.UnitId>,
+) -> Option<Set<blood.link.UnitId>> {
+    let external = Set.new<blood.link.UnitId>()
+    for r in blood.query.close_root_nodes(plan.roots) {
+        let root: Option<blood.link.UnitId> = match r {
+            blood.query.CloseNode.Member { def } => by_def.get_cloned(def)
+            blood.query.CloseNode.Inst { memo } => by_memo.get_cloned(memo)
+        }
+        match root {
+            Option.Some(rid) => { external.insert(rid); () }
+            Option.None => return Option.None
+        }
+    }
+    for e in plan.nodes {
+        if idx_of_id.contains(e.summary.id) { continue }
+        for ce in e.summary.callees {
+            match ce {
+                blood.query.CalleeEdge.Concrete { def } => match by_def.get_cloned(def) {
+                    Option.Some(tid) => { external.insert(tid); () }
+                    Option.None => return Option.None
+                }
+                blood.query.CalleeEdge.Inst { req } => match by_memo.get_cloned(req.memo) {
+                    Option.Some(tid) => { external.insert(tid); () }
+                    Option.None => return Option.None
+                }
+                blood.query.CalleeEdge.Runtime { .. } => ()
+            }
+        }
+    }
+    for rb in table.rt_bindings { external.insert(rb.id); () }
+    for rt in table.rt_by_name { external.insert(rt.id); () }
+    for rc in table.rt_callees { external.insert(rc.id); () }
+    for (uid, lbl) in table.labels { if lbl.starts_with("std.rt.") { external.insert(uid); () } }
+    Option.Some(external)
+}
+
+/// Seed the `never_static` candidate maps and `inout` map from decoded [[BufUnitFacts]]. Any
+/// bucketed, non-external `ParamInout` unit that is not seedable (step-counted or exported) is
+/// marked sensitive immediately.
+priv fn emit_buf_seed_never_static(
+    ids: Vec<blood.link.UnitId>,
+    ufacts: Vec<BufUnitFacts>,
+    bucket_of_id: Map<blood.link.UnitId, ShardBucket>,
+    external: Set<blood.link.UnitId>,
+    mut sensitive_flag: Vec<bool>,
+) -> BufNsSeeds {
+    let n = ids.len()
+    let n_inout: u64 = 0
+    for i in 0..n { if ufacts[i].inout != 0u64 { n_inout += 1u64 } }
+    let seed_ns = Map.with_capacity<blood.link.UnitId, u64>(n_inout)
+    let ns = Map.with_capacity<blood.link.UnitId, u64>(n_inout)
+    let seed_ns_arr: Vec<u64> = Vec.filled(n, 0u64)
+    let ns_arr: Vec<u64> = Vec.filled(n, 0u64)
+    let inout_map = Map.with_capacity<blood.link.UnitId, u64>(n_inout)
+    for i in 0..n {
+        let id = ids[i]
+        let m = ufacts[i].inout
+        if m != 0u64 { inout_map.insert(id, m) }
+        if bucket_of_id.contains(id) && !external.contains(id) && m != 0u64 {
+            if ufacts[i].seedable {
+                seed_ns.insert(id, m); ns.insert(id, m)
+                seed_ns_arr[i] = m; ns_arr[i] = m
+            } else {
+                sensitive_flag[i] = true
+            }
+        }
+    }
+    BufNsSeeds { seed_ns, ns, seed_ns_arr, ns_arr, inout_map }
+}
+
+/// Clear the `never_static` seed of every unit named as a function value, marking its namer
+/// sensitive, and return the set of disqualified targets. Each body's walk reads only `seed_ns`,
+/// so multi-span walks run across `PoolTasks` and land as sets.
+priv fn emit_buf_drop_fn_value_seeds(
+    decs: Vec<blood.link.DecodedClosed>,
+    ref_idxs: Vec<Vec<u32>>,
+    seed_ns: Map<blood.link.UnitId, u64>,
+    seed_ns_arr: [u64],
+    w_order: Vec<u64>,
+    spans: Vec<ChunkSpan>,
+    mut ns: Map<blood.link.UnitId, u64>,
+    mut sensitive_flag: Vec<bool>,
+) -> Set<blood.link.UnitId> {
+    let has_fn_val = Set.new<blood.link.UnitId>()
+    if spans.len() <= 1u64 {
+        for i in 0..decs.len() {
+            for tid in emit_buf_seeded_fn_values(decs[i], ref_idxs[i].view_of(), seed_ns, seed_ns_arr) {
+                ns.insert(tid, 0u64); has_fn_val.insert(tid); sensitive_flag[i] = true
+            }
+        }
+        return has_fn_val
+    }
+    let vals = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<(u64, Vec<blood.link.UnitId>)> {
+            emit_buf_fn_value_range(decs, ref_idxs, w_order, span, seed_ns, seed_ns_arr)
+        })
+    }
+    for part in vals {
+        for (i, tids) in part {
+            for tid in tids { ns.insert(tid, 0u64); has_fn_val.insert(tid); () }
+            sensitive_flag[i] = true
+        }
+    }
+    has_fn_val
+}
+
+/// Collect per-callee observed `never_static` argument masks and record each candidate caller's
+/// initial mask and roots using precomputed `ref_idxs`, `no_bufs`, `fresh_defs`, and unit-indexed
+/// mask slices instead of per-unit `Map<u32, u64>` ref masks. Keeps the serial path inline (when
+/// `spans.len() <= 1`, `n < 2`, or step counting is active) to avoid `par_map` fan-out and per-span
+/// pair vectors.
+priv fn emit_buf_collect_ns_sites_dense(
+    dense: BufNsDense,
+    masks: BufNsMasks,
+    seed_ns_len: u64,
+    w_order: Vec<u64>,
+    spans: Vec<ChunkSpan>,
+) -> BufNsState {
+    let decs = dense.decs
+    let ids = dense.ids
+    let ref_idxs = dense.ref_idxs
+    let no_bufs = dense.no_bufs
+    let fresh_defs = dense.fresh_defs
+    let seed_ns_arr = masks.seed_ns_arr
+    let ns_arr = masks.ns_arr
+    let clean_arr = masks.clean_arr
+    let n = decs.len()
+    let has_cand_call: Vec<bool> = Vec.filled(n, false)
+    let init_own: Vec<u64> = Vec.filled(n, 0u64)
+    let init_roots: Vec<Vec<u32>> = [Vec.new<u32>() for _i in 0..n]
+    let sites = Map.with_capacity<blood.link.UnitId, u64>(seed_ns_len)
+    if spans.len() <= 1u64 || n < 2u64 || std.perf.steps() != 0u64 {
+        let local = Map.with_capacity<u64, u64>(seed_ns_len)
+        for i in 0..n {
+            let ridx = ref_idxs[i].view_of()
+            if !emit_buf_refs_any_nz(ridx, seed_ns_arr) { continue }
+            let own = ns_arr[i]
+            let roots = compiler.buf_never_static_roots_dense(decs[i].function, decs[i].types.view_of(), no_bufs[i].view_of(), own, fresh_defs[i], ridx, clean_arr)
+            if emit_buf_scan_ns_calls_idx(decs[i], ridx, seed_ns_arr, ns_arr, roots, mut local) {
+                has_cand_call[i] = true; init_own[i] = own; init_roots[i] = move roots
+            }
+        }
+        let ks = local.keys_view(); let ms = local.values_view()
+        for k in 0..ks.len() { sites.insert(ids[ks[k]], ms[k]) }
+        return BufNsState { has_cand_call, init_own, init_roots, sites }
+    }
+    let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> (Vec<(u64, u64, Vec<u32>)>, Vec<(u64, u64)>) {
+            emit_buf_ns_init_range_dense(decs, ref_idxs, no_bufs, fresh_defs, w_order, span, seed_ns_arr, ns_arr, clean_arr)
+        })
+    }
+    for part in move parts {
+        let (rows, pairs) = move part
+        for row in move rows {
+            let (i, own, roots) = move row
+            has_cand_call[i] = true; init_own[i] = own; init_roots[i] = move roots
+        }
+        for (ti, m) in pairs {
+            if ns_arr[ti] != 0u64 {
+                emit_buf_and_site(mut sites, ids[ti], m)
+            }
+        }
+    }
+    BufNsState { has_cand_call, init_own, init_roots, sites }
+}
+
+priv fn emit_buf_propagate_ns_range(
+    decs: Vec<blood.link.DecodedClosed>,
+    ref_idxs: Vec<Vec<u32>>,
+    no_bufs: Vec<Vec<bool>>,
+    fresh_defs: Vec<compiler.FreshDefs>,
+    clean_arr: [u64],
+    ns_arr: [u64],
+    wave: Vec<u64>,
+    w_order: Vec<u64>,
+    span: ChunkSpan,
+) -> (Vec<(u64, u64, Vec<u32>)>, Vec<(u64, u64)>) {
+    let start = span.start.to_u64()
+    let end = span.end.to_u64()
+    let updated: Vec<(u64, u64, Vec<u32>)> = Vec.with_capacity(end - start)
+    let drops = Map.new<u64, u64>()
+    for pos in start..end {
+        let ci = wave[w_order[pos]]
+        let own = ns_arr[ci]
+        let ridx = ref_idxs[ci].view_of()
+        let roots = compiler.buf_never_static_roots_dense(decs[ci].function, decs[ci].types.view_of(), no_bufs[ci].view_of(), own, fresh_defs[ci], ridx, clean_arr)
+        for bl in decs[ci].function.blocks {
+            for inst in bl.insts {
+                if inst.op is compiler.BirOp.Call { callee, args, .. } {
+                    let ui = emit_buf_ref_target(ridx, callee)
+                    if ui != std.u32.MAX {
+                        let ti = ui.to_u64()
+                        let cur = ns_arr[ti]
+                        if cur != 0u64 {
+                            let next = cur & compiler.buf_never_static_args(args, roots)
+                            if next != cur { emit_buf_and_site_idx(mut drops, ti, next) }
+                        }
+                    }
+                }
+            }
+        }
+        updated.push((ci, own, move roots))
+    }
+    let ks = drops.keys_view(); let vs = drops.values_view()
+    let pairs: Vec<(u64, u64)> = [(ks[k], vs[k]) for k in 0..ks.len()]
+    (updated, pairs)
+}
+
+priv fn emit_buf_propagate_ns_wave(
+    decs: Vec<blood.link.DecodedClosed>,
+    ref_idxs: Vec<Vec<u32>>,
+    no_bufs: Vec<Vec<bool>>,
+    fresh_defs: Vec<compiler.FreshDefs>,
+    clean_arr: [u64],
+    ns_arr: [u64],
+    wave: Vec<u64>,
+    w_order: Vec<u64>,
+    d_spans: Vec<ChunkSpan>,
+) -> Vec<(Vec<(u64, u64, Vec<u32>)>, Vec<(u64, u64)>)> {
+    if d_spans.len() <= 1u64 || wave.len() < 2u64 || std.perf.steps() != 0u64 {
+        let full = ChunkSpan { worker: 0u32, start: 0u32, end: wave.len().to_u32() }
+        return [emit_buf_propagate_ns_range(decs, ref_idxs, no_bufs, fresh_defs, clean_arr, ns_arr, wave, w_order, full)]
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(d_spans.view_of(), |span: ChunkSpan| -> (Vec<(u64, u64, Vec<u32>)>, Vec<(u64, u64)>) {
+            emit_buf_propagate_ns_range(decs, ref_idxs, no_bufs, fresh_defs, clean_arr, ns_arr, wave, w_order, span)
+        })
+    }
+}
+
+/// Propagate `never_static` mask reductions to a fixed point against the dense `ns_arr` mirror of
+/// `ns`, running body-weighted `PoolTasks` waves when `dirty.len() >= BUF_NS_PAR_MIN` and
+/// AND-merging reductions serially in deterministic span order. Updates `state.init_own` and
+/// `state.init_roots` whenever a candidate caller re-runs so closing verdicts reuse them.
+priv fn emit_buf_propagate_ns(
+    dense: BufNsDense,
+    idx_of_id: Map<blood.link.UnitId, u64>,
+    seed_ns: Map<blood.link.UnitId, u64>,
+    mut ns: Map<blood.link.UnitId, u64>,
+    mut ns_arr: Vec<u64>,
+    mut state: BufNsState,
+    clean_arr: [u64],
+    workers: u64,
+) {
+    let decs = dense.decs
+    let ids = dense.ids
+    let ref_idxs = dense.ref_idxs
+    let no_bufs = dense.no_bufs
+    let fresh_defs = dense.fresh_defs
+    let dirty: Vec<u64> = []
+    let in_dirty: Vec<bool> = Vec.filled(decs.len(), false)
+    for id in seed_ns.keys_view() {
+        let cur = ns.get_cloned(id) ?? 0u64
+        let next = cur & (state.sites.get_cloned(id) ?? 0u64)
+        if next != cur {
+            ns.insert(id, next)
+            if idx_of_id.get_cloned(id) is Option.Some(ci) {
+                ns_arr[ci] = next
+                if state.has_cand_call[ci] && !in_dirty[ci] {
+                    in_dirty[ci] = true; dirty.push(ci)
+                }
+            }
+        }
+    }
+    let w_n: u64 = if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
+    while dirty.len() > 0u64 {
+        if dirty.len() >= BUF_NS_PAR_MIN && w_n > 1u64 && std.perf.steps() == 0u64 {
+            let wave = move dirty
+            dirty = []
+            wave.sort_u64()
+            for wi in wave { in_dirty[wi] = false }
+            let weights: Vec<u64> = [
+                decs[ci].function.slots.len() + decs[ci].function.reg_types.len() + decs[ci].function.blocks.len() * 4u64 + 16u64
+                for ci in wave
+            ]
+            let (w_order, d_spans) = partition_weighted(weights, w_n)
+            let parts = emit_buf_propagate_ns_wave(decs, ref_idxs, no_bufs, fresh_defs, clean_arr, ns_arr.view_of(), wave, w_order, d_spans)
+            for part in move parts {
+                let (updated, pairs) = move part
+                for row in move updated {
+                    let (ci, own, roots) = move row
+                    state.init_own[ci] = own
+                    state.init_roots[ci] = move roots
+                }
+                for (ti, mask) in pairs {
+                    let cur = ns_arr[ti]
+                    let next = cur & mask
+                    if next != cur {
+                        ns_arr[ti] = next
+                        ns.insert(ids[ti], next)
+                        if state.has_cand_call[ti] && !in_dirty[ti] {
+                            in_dirty[ti] = true; dirty.push(ti)
+                        }
+                    }
+                }
+            }
+        } else {
+            let ci = dirty.pop() ?? break
+            in_dirty[ci] = false
+            let own = ns_arr[ci]
+            let ridx = ref_idxs[ci].view_of()
+            let roots = compiler.buf_never_static_roots_dense(decs[ci].function, decs[ci].types.view_of(), no_bufs[ci].view_of(), own, fresh_defs[ci], ridx, clean_arr)
+            state.init_own[ci] = own; state.init_roots[ci] = move roots
+            for bl in decs[ci].function.blocks {
+                for inst in bl.insts {
+                    if inst.op is compiler.BirOp.Call { callee, args, .. } {
+                        let ui = emit_buf_ref_target(ridx, callee)
+                        if ui != std.u32.MAX {
+                            let ti = ui.to_u64()
+                            let cur = ns_arr[ti]
+                            if cur != 0u64 {
+                                let next = cur & compiler.buf_never_static_args(args, state.init_roots[ci])
+                                if next != cur {
+                                    ns_arr[ti] = next
+                                    ns.insert(ids[ti], next)
+                                    if state.has_cand_call[ti] && !in_dirty[ti] {
+                                        in_dirty[ti] = true; dirty.push(ti)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Mark every unit whose refs mention a seeded unit that was neither called nor named as a
+/// function value as sensitive.
+priv fn emit_buf_mark_uncalled_sensitive(
+    decs: Vec<blood.link.DecodedClosed>,
+    seed_ns: Map<blood.link.UnitId, u64>,
+    sites: Map<blood.link.UnitId, u64>,
+    has_fn_val: Set<blood.link.UnitId>,
+    w_order: Vec<u64>,
+    spans: Vec<ChunkSpan>,
+    mut sensitive_flag: Vec<bool>,
+) {
+    let uncalled = Set.new<blood.link.UnitId>()
+    for id in seed_ns.keys_view() {
+        if !sites.contains(id) && !has_fn_val.contains(id) { uncalled.insert(id); () }
+    }
+    if uncalled.len() == 0u64 { return }
+    if spans.len() <= 1u64 {
+        for i in 0..decs.len() { if emit_direct_refs_any_in(decs[i].refs, uncalled) { sensitive_flag[i] = true } }
+        return
+    }
+    // Each body's ref scan reads only `uncalled`, so it runs across the decode spans.
+    let hits = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<u64> {
+            emit_buf_uncalled_range(decs, w_order, span, uncalled)
+        })
+    }
+    for part in hits {
+        for i in part { sensitive_flag[i] = true }
+    }
+}
+
+/// Compute each candidate caller's closing sensitivity verdict and guard once `ns` has settled,
+/// returning guards in `all` order.
+priv fn emit_buf_collect_ns_finals(
+    all: [DirectFnUnit],
+    dense: BufNsDense,
+    state: BufNsState,
+    masks: BufNsMasks,
+    w_order: Vec<u64>,
+    spans: Vec<ChunkSpan>,
+    mut sensitive_flag: Vec<bool>,
+) -> Vec<(blood.Hash, blood.Hash)> {
+    let decs = dense.decs
+    let ids = dense.ids
+    let ref_idxs = dense.ref_idxs
+    let no_bufs = dense.no_bufs
+    let fresh_defs = dense.fresh_defs
+    let n = decs.len()
+    let guards: Vec<(blood.Hash, blood.Hash)> = []
+    if spans.len() <= 1u64 {
+        for i in 0..n {
+            if !state.has_cand_call[i] { continue }
+            let (sens, guard) = emit_buf_ns_final_unit(decs[i], ref_idxs[i].view_of(), no_bufs[i].view_of(), fresh_defs[i], ids, state.init_own[i], state.init_roots[i], masks.ns_arr[i], masks)
+            if sens { sensitive_flag[i] = true }
+            if guard is Option.Some(g) { guards.push((all[i].content, g)) }
+        }
+        return guards
+    }
+    // With `ns` settled, every caller's verdict reads only the final slices: the callers judge
+    // across `PoolTasks`, and their guards are kept in unit order exactly as a serial walk pushes them.
+    let guard_at: Vec<Option<blood.Hash>> = Vec.filled<Option<blood.Hash>>(n, Option.None)
+    let finals = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<(u64, bool, Option<blood.Hash>)> {
+            emit_buf_ns_final_range(dense, w_order, span, state, masks)
+        })
+    }
+    for part in finals {
+        for (i, sens, guard) in part {
+            if sens { sensitive_flag[i] = true }
+            if guard is Option.Some(g) { guard_at[i] = Option.Some(g) }
+        }
+    }
+    for i in 0..n {
+        if guard_at[i] is Option.Some(g) { guards.push((all[i].content, g)) }
+    }
+    guards
+}

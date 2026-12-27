@@ -1,0 +1,1103 @@
+/// Host cache timestamps, safe O_NOFOLLOW directory walks, and mode restoration.
+namespace blood.drive;
+
+priv fn hc_timespec_ns_clamped(sec: i64, nsec: i64) -> i64 {
+    let max_sec: i64 = 9_223_372_036i64
+    let min_sec: i64 = -9_223_372_036i64
+    if sec > max_sec { return std.i64.MAX }
+    if sec < min_sec { return std.i64.MIN }
+    let ns = if nsec < 0i64 { 0i64 } else if nsec > 999_999_999i64 { 999_999_999i64 } else { nsec }
+    if sec == max_sec && ns > 854_775_807i64 { return std.i64.MAX }
+    sec * 1_000_000_000i64 + ns
+}
+
+priv fn hc_mtime_ns(st: std.sys.CStat) -> i64 {
+    let mt = std.sys.stat_mtime(st)
+    hc_timespec_ns_clamped(mt.sec, mt.nsec)
+}
+
+priv fn hc_last_used_ns(st: std.sys.CStat) -> i64 {
+    let at = std.sys.stat_atime(st)
+    let a = hc_timespec_ns_clamped(at.sec, at.nsec)
+    let m = hc_mtime_ns(st)
+    if a > m { a } else { m }
+}
+
+priv fn hc_sub_ns_sat(now_ns: i64, delta_ns: i64) -> i64 {
+    if delta_ns <= 0i64 { return now_ns }
+    if now_ns > std.i64.MIN + delta_ns { now_ns - delta_ns } else { std.i64.MIN }
+}
+
+priv fn hc_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn hc_sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+priv fn hc_owned_by_euid(st: std.sys.CStat) -> bool {
+    (std.os.target() is .Windows | .Wasm) || std.sys.stat_uid(st) == blood.drive_core.dir_cache_euid()
+}
+
+/// `fstat`s `dir` and returns its `CStat` only when it is a directory owned by `euid` on POSIX,
+/// failing with `ENOTDIR` for non-directories and `EPERM` for foreign-owned directories.
+priv fn hc_dir_fd_stat_owned_by(
+    dir: std.os.DirFd,
+    euid: u32,
+) -> std.sys.CStat needs { std.os.Libc } fails { std.os.Errno } {
+    let st = dir.borrow().fstat()?
+    if !(std.sys.stat_meta(st).kind is .Dir) { fail std.os.Errno { code: std.os.ENOTDIR } }
+    if !((std.os.target() is .Windows | .Wasm) || std.sys.stat_uid(st) == euid) {
+        fail std.os.Errno { code: std.os.EPERM }
+    }
+    st
+}
+
+/// Opens `part` under `parent` with `O_NOFOLLOW | O_DIRECTORY`, mapping `ENOTDIR` on a
+/// symlink component to `ELOOP`.
+priv fn hc_open_child_dir_nofollow(parent: std.os.DirFd, part: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let opened: std.os.DirFd = try {
+        parent.open_dir_at_nofollow(part)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOTDIR {
+                let is_sym = try {
+                    let st = parent.fstatat(part, std.os.AT_SYMLINK_NOFOLLOW)?
+                    std.sys.stat_meta(st).kind is std.sys.FileKind.Symlink
+                } catch {
+                    std.os.Errno { .. } => false
+                }
+                if is_sym { fail std.os.Errno { code: std.os.ELOOP } }
+            }
+            fail std.os.Errno { code }
+        }
+    }
+    opened
+}
+
+/// Opens `path` with `O_NOFOLLOW | O_DIRECTORY` on its final component (allowing symlinks and
+/// junctions in ancestors strictly above `path`, matching `is_cache_dir_usable`), mapping
+/// `ENOTDIR` on a symlink leaf to `ELOOP`.
+priv fn open_dir_leaf_nofollow(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    try {
+        std.os.DirFd.open_dir_nofollow(path)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOTDIR {
+                let leaf_stat = std.sys.zero_stat()
+                if std.os.lstat_code(path, mut leaf_stat) == 0 && (std.sys.stat_meta(leaf_stat).kind is .Symlink) {
+                    fail std.os.Errno { code: std.os.ELOOP }
+                }
+            }
+            fail std.os.Errno { code }
+        }
+    }
+}
+
+/// Walks every path segment of `path[from..]` below an already-opened anchor descriptor using
+/// `O_NOFOLLOW | O_DIRECTORY`, creating nothing and rejecting `.`, `..`, `.blood`, invalid single
+/// leaves (including Windows `:` and `> 32,767`-byte segments so `NtCreateFile` stays
+/// handle-relative), and symlink/junction components. Closes `start` on failure or step.
+priv fn walk_subdirs_nofollow(
+    move start: std.os.DirFd,
+    path: str,
+    from: u64,
+    flavor: std.path.PathFlavor,
+) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let current = move start
+    errdefer std.os.DirFd.close_quiet(move current)
+    let at: u64 = from
+    while at < path.len() {
+        while at < path.len() && std.path.is_sep_in(flavor, path.byte(at)) { at += 1 }
+        if at >= path.len() { break }
+        let end: u64 = at
+        while end < path.len() && !std.path.is_sep_in(flavor, path.byte(end)) { end += 1 }
+        let part = path[at..end].clone()
+        at = end
+        if !blood.host.is_single_cache_component(flavor, part)
+            || ((flavor is .Windows) && part.len() > 32767)
+            || hc_segment_forbidden(flavor, part)
+        {
+            fail std.os.Errno { code: std.os.EACCES }
+        }
+        let next = hc_open_child_dir_nofollow(current, part)?
+        std.os.DirFd.close_quiet(move current)
+        current = next
+    }
+    current
+}
+
+priv fn hc_win_segment_dot_space_only(seg: str) -> bool {
+    if seg.len() == 0u64 { return true }
+    let i: u64 = 0u64
+    while i < seg.len() {
+        let b = seg.byte(i)
+        if b != '.' && b != ' ' { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Validates a Windows project-store path for component-by-component nofollow traversal.
+/// Accepts only drive-absolute (`C:\...`) and drive-less relative paths; returns
+/// `Some((root_len, start_at))`, where `path[0..root_len]` is the root slice to open
+/// (`root_len == 0` means `.`) and `start_at` is the first path byte to split. Skips empty
+/// and `.` segments; rejects UNC/verbatim/device/drive-relative/rooted prefixes and `..`,
+/// dot/space-only, `:`-containing, NUL-containing, and oversized (> 32,767-byte) segments,
+/// keeping every leaf on the handle-relative `NtCreateFile` path.
+priv fn hc_win_path_chain_root(path: str) -> Option<(u64, u64)> {
+    if path.len() == 0u64 || hc_has_nul(path) { return Option<(u64, u64)>.None }
+    let flavor = std.path.PathFlavor.Windows
+    let pb = std.bytes.of_str(path)
+    let wp = std.path.parse_win_prefix(pb.view_of())
+    let (root_len, start_at): (u64, u64) = match wp.kind {
+        std.path.WinPrefixKind.DriveAbs => (wp.root_end, wp.root_end),
+        std.path.WinPrefixKind.Relative => (0u64, 0u64),
+        _ => return Option<(u64, u64)>.None,
+    }
+    let at = start_at
+    while at < path.len() {
+        while at < path.len() && std.path.is_sep_in(flavor, path.byte(at)) { at = at + 1u64 }
+        if at >= path.len() { break }
+        let end: u64 = at
+        while end < path.len() && !std.path.is_sep_in(flavor, path.byte(end)) { end = end + 1u64 }
+        let seg = path[at..end]
+        at = end
+        if seg == "." { continue }
+        if seg == ".." || hc_win_segment_dot_space_only(seg) || seg.len() > 32767u64 { return Option<(u64, u64)>.None }
+        let bad: bool = false
+        let bi: u64 = 0u64
+        while bi < seg.len() {
+            let b = seg.byte(bi)
+            if b == ':' || b == 0u8 {
+                bad = true
+                break
+            }
+            bi = bi + 1u64
+        }
+        if bad { return Option<(u64, u64)>.None }
+    }
+    Option<(u64, u64)>.Some((root_len, start_at))
+}
+
+/// Opens a project store directory `path` (relative or absolute) component-by-component with
+/// `O_NOFOLLOW | O_DIRECTORY` on POSIX (and on Windows via `hc_win_path_chain_root`), creating
+/// nothing and refusing any symlink component. Unlike host cache roots, project paths may
+/// contain `.blood` and leading `./` segments.
+priv fn hc_open_path_nofollow(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    if path.len() == 0u64 || hc_has_nul(path) { fail std.os.Errno { code: std.os.ENOENT } }
+    if !(std.path.host_flavor() is std.path.PathFlavor.Posix) {
+        let .Some((root_len, start_at)) = hc_win_path_chain_root(path) else {
+            fail std.os.Errno { code: std.os.EACCES }
+        }
+        let root_slice = if root_len == 0u64 { "." } else { path[0u64..root_len].clone() }
+        let cur = std.os.DirFd.open_dir_nofollow(root_slice)?
+        errdefer std.os.DirFd.close_quiet(move cur)
+        let at: u64 = start_at
+        while at < path.len() {
+            while at < path.len() && std.path.is_sep_in(std.path.PathFlavor.Windows, path.byte(at)) { at = at + 1u64 }
+            if at >= path.len() { break }
+            let end: u64 = at
+            while end < path.len() && !std.path.is_sep_in(std.path.PathFlavor.Windows, path.byte(end)) { end = end + 1u64 }
+            let part = path[at..end].clone()
+            at = end
+            if part == "." { continue }
+            let next = hc_open_child_dir_nofollow(cur, part)?
+            std.os.DirFd.close_quiet(move cur)
+            cur = next
+        }
+        return cur
+    }
+    let abs = path.byte(0u64) == '/'
+    let root_slice = if abs { "/" } else { "." }
+    let cur = std.os.DirFd.open_dir_nofollow(root_slice)?
+    errdefer std.os.DirFd.close_quiet(move cur)
+    let at: u64 = if abs { 1u64 } else { 0u64 }
+    while at < path.len() {
+        while at < path.len() && path.byte(at) == '/' { at = at + 1u64 }
+        if at >= path.len() { break }
+        let end: u64 = at
+        while end < path.len() && path.byte(end) != '/' { end = end + 1u64 }
+        let part = path[at..end].clone()
+        at = end
+        if part == "." { continue }
+        let next = hc_open_child_dir_nofollow(cur, part)?
+        std.os.DirFd.close_quiet(move cur)
+        cur = next
+    }
+    cur
+}
+
+/// Canonical target for a known top-level POSIX OS directory alias (`/tmp` -> `/private/tmp`,
+/// `/var` -> `/private/var` on macOS; `/home` -> `/var/home` on OSTree Linux). Every other
+/// segment returns `None` so arbitrary symlinks are never followed.
+priv fn hc_system_alias_target(seg: str) -> Option<str> {
+    if seg == "tmp" { return Option<str>.Some("/private/tmp") }
+    if seg == "var" { return Option<str>.Some("/private/var") }
+    if seg == "home" { return Option<str>.Some("/var/home") }
+    Option<str>.None
+}
+
+priv fn hc_path_has_prefix(path: str, prefix: str) -> bool {
+    path == prefix || (path.len() > prefix.len() && path.starts_with(prefix) && path.byte(prefix.len()) == '/')
+}
+
+priv fn hc_rewrite_prefix(path: str, from: str, to: str) -> Option<str> {
+    if path == from { return Option<str>.Some(to.clone()) }
+    if path.len() > from.len() && path.starts_with(from) && path.byte(from.len()) == '/' {
+        let rest = path[from.len()..path.len()].clone()
+        return Option<str>.Some("$to$rest")
+    }
+    Option<str>.None
+}
+
+priv fn hc_apply_system_aliases(flavor: std.path.PathFlavor, norm: str, aliases: HcSystemAliases) -> str {
+    if !(flavor is std.path.PathFlavor.Posix) { return norm.clone() }
+    if aliases.tmp_private {
+        if hc_rewrite_prefix(norm, "/tmp", "/private/tmp") is .Some(out) { return out }
+    }
+    if aliases.var_private {
+        if hc_rewrite_prefix(norm, "/var", "/private/var") is .Some(out) { return out }
+    }
+    if aliases.home_var {
+        if hc_rewrite_prefix(norm, "/home", "/var/home") is .Some(out) { return out }
+    }
+    norm.clone()
+}
+
+priv fn path_under_aliased(env: HostCacheEnv, path: str, parent: str, aliases: HcSystemAliases) -> bool {
+    if hc_path_under_for(env, path, parent) { return true }
+    if !(env.flavor is .Posix) || (!aliases.tmp_private && !aliases.var_private && !aliases.home_var) {
+        return false
+    }
+    let aliased_path = hc_apply_system_aliases(env.flavor, path, aliases)
+    let aliased_parent = hc_apply_system_aliases(env.flavor, parent, aliases)
+    hc_path_under_for(env, aliased_path, aliased_parent)
+}
+
+priv fn hc_ctx_new(move env: HostCacheEnv) -> HcSafeRootCtx {
+    HcSafeRootCtx {
+        env,
+        anchor_policy: .DefaultAndObj,
+        forbidden_loaded: false,
+        forbidden: [],
+        alias_tmp: 0u8,
+        alias_var: 0u8,
+        alias_home: 0u8,
+    }
+}
+
+priv fn hc_ctx_aliases(ctx: HcSafeRootCtx) -> HcSystemAliases {
+    HcSystemAliases {
+        tmp_private: ctx.alias_tmp == 2u8,
+        var_private: ctx.alias_var == 2u8,
+        home_var: ctx.alias_home == 2u8,
+    }
+}
+
+priv fn hc_probe_alias(alias_path: str, expected_target: str) -> bool needs { std.sys.Fs } {
+    let resolved = (try std.sys.Fs.resolve(alias_path)).ok()
+    match resolved {
+        .Some(rv) => std.path.normalize_in(std.path.PathFlavor.Posix, rv) == expected_target
+        .None => false
+    }
+}
+
+priv fn hc_ctx_probe_alias(mut ctx: HcSafeRootCtx, seg: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(target) = hc_system_alias_target(seg) else { return Option<str>.None }
+    let state: u8 = if seg == "tmp" { ctx.alias_tmp } else if seg == "var" { ctx.alias_var } else { ctx.alias_home }
+    if state == 2u8 { return Option<str>.Some(target) }
+    if state == 1u8 { return Option<str>.None }
+    let is_alias = hc_probe_alias("/$seg", target)
+    let next: u8 = if is_alias { 2u8 } else { 1u8 }
+    if seg == "tmp" { ctx.alias_tmp = next }
+    else if seg == "var" { ctx.alias_var = next }
+    else { ctx.alias_home = next }
+    if is_alias { Option<str>.Some(target) } else { Option<str>.None }
+}
+
+priv fn hc_probe_aliases_for_path(mut ctx: HcSafeRootCtx, path: str) needs { std.sys.Fs } {
+    if hc_path_has_prefix(path, "/tmp") || hc_path_has_prefix(path, "/private/tmp") {
+        let _ = hc_ctx_probe_alias(mut ctx, "tmp")
+    }
+    if hc_path_has_prefix(path, "/var") || hc_path_has_prefix(path, "/private/var") {
+        let _ = hc_ctx_probe_alias(mut ctx, "var")
+    }
+    if hc_path_has_prefix(path, "/home") || hc_path_has_prefix(path, "/var/home") {
+        let _ = hc_ctx_probe_alias(mut ctx, "home")
+    }
+}
+
+priv fn probe_aliases_for_raw(mut ctx: HcSafeRootCtx, raw: Option<str>) needs { std.sys.Fs } {
+    let .Some(text) = raw else { return }
+    if normalize_local_abs(.Posix, text) is .Some(norm) {
+        hc_probe_aliases_for_path(mut ctx, norm)
+    }
+}
+
+priv fn hc_root_errno(path: str, code: i32) -> HostCacheError {
+    let why: str = if code == std.os.ENOENT {
+        "not found"
+    } else if code == std.os.ELOOP {
+        "refused symbolic link in cache root path"
+    } else if code == std.os.ENOTDIR {
+        "cache root path component is not a directory"
+    } else if code == std.os.EACCES {
+        "permission denied opening cache root"
+    } else if code == std.os.ENOTSUP {
+        "cannot verify cache root identity (filesystem does not report file IDs)"
+    } else {
+        let msg = std.os.Errno.message(std.os.Errno { code })
+        "cannot open cache root ($msg)"
+    }
+    HostCacheError { path: path.clone(), code, why }
+}
+
+/// Resolves `raw` to a normalized physical path, preserving missing trailing components,
+/// relative/cwd anchoring, `.` segments, and dangling symlinks. Tries `std.os.physical_path` first
+/// (for macOS stored case and Windows `subst`/8.3 expansion); on `ENOENT` or `EACCES` (such as a
+/// macOS search-only `0111` directory), expands via `std.sys.Fs.resolve` and walks up its deepest
+/// existing ancestor with `physical_path`, falling back to the normalized `Fs.resolve` result only
+/// when an ancestor returns `EACCES`. Fails with a non-`ENOENT` `std.os.Errno` (propagating other
+/// `physical_path` errors, and mapping failed `Fs.resolve` or empty normalization to `EACCES`).
+priv fn resolve_path_or_missing(
+    flavor: std.path.PathFlavor,
+    raw: str,
+) -> str needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    match (try std.os.physical_path(raw)) {
+        .Ok(resolved) => {
+            let norm = std.path.normalize_in(flavor, resolved)
+            if norm == "" { fail std.os.Errno { code: std.os.EACCES } }
+            return norm
+        }
+        .Err(std.os.Errno { code }) => {
+            if code != std.os.ENOENT && code != std.os.EACCES { fail std.os.Errno { code } }
+        }
+    }
+    let .Ok(expanded) = (try std.sys.Fs.resolve(raw)) else {
+        fail std.os.Errno { code: std.os.EACCES }
+    }
+    let expanded_norm = std.path.normalize_in(flavor, expanded)
+    if expanded_norm == "" { fail std.os.Errno { code: std.os.EACCES } }
+    let current = expanded_norm.clone()
+    let tail: Vec<str> = []
+    loop {
+        match (try std.os.physical_path(current)) {
+            .Ok(resolved) => {
+                let out = std.path.normalize_in(flavor, resolved)
+                let index = tail.len()
+                while index > 0 {
+                    index -= 1
+                    out = std.path.join_in(flavor, out, tail[index])
+                }
+                let norm = std.path.normalize_in(flavor, out)
+                return if norm == "" { expanded_norm } else { norm }
+            }
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EACCES { return expanded_norm }
+                if code != std.os.ENOENT { fail std.os.Errno { code } }
+                let .Ok(leaf) = (try std.path.file_name_in(flavor, current)) else {
+                    return expanded_norm
+                }
+                let .Ok(parent_raw) = (try std.path.parent_in(flavor, current)) else {
+                    return expanded_norm
+                }
+                let parent = if parent_raw == "" { "." } else { parent_raw }
+                if parent == current { return expanded_norm }
+                tail.push(leaf)
+                current = parent
+            }
+        }
+    }
+}
+
+/// Resolves `hc_env_forbidden_vars` once per context into `ctx.forbidden`, and records the
+/// physical `HOME` (and Windows `USERPROFILE`) on `ctx.env` when the raw value is a clean local
+/// absolute path (including when `HOME` is absent or sits behind a symlink or OS alias).
+priv fn hc_ctx_ensure_resolved_env(mut ctx: HcSafeRootCtx) needs { std.os.Libc, std.sys.Fs } {
+    if ctx.forbidden_loaded { return }
+    let flavor = ctx.env.flavor
+    let home_clean = normalize_local_abs(flavor, ctx.env.home)
+    let prof_clean: Option<str> = if flavor is .Windows {
+        normalize_local_abs(flavor, ctx.env.user_profile)
+    } else {
+        .None
+    }
+    let vars = hc_env_forbidden_vars(ctx.env)
+    for raw in vars.view_of() {
+        let tv = raw.trim()
+        if tv == "" || hc_has_nul(tv) { continue }
+        let is_home = home_clean is .Some && raw == ctx.env.home
+        let is_prof = prof_clean is .Some && raw == ctx.env.user_profile
+        let res = if is_home && home_clean is .Some(c) {
+            try resolve_path_or_missing(flavor, c)
+        } else if is_prof && prof_clean is .Some(c) {
+            try resolve_path_or_missing(flavor, c)
+        } else {
+            try resolve_path_or_missing(flavor, tv)
+        }
+        let .Ok(resolved) = res else { continue }
+        if is_home && ctx.env.resolved_home == "" {
+            ctx.env.resolved_home = resolved.clone()
+        }
+        if is_prof && ctx.env.resolved_user_profile == "" {
+            ctx.env.resolved_user_profile = resolved.clone()
+        }
+        ctx.forbidden.push(move resolved)
+    }
+    ctx.forbidden_loaded = true
+}
+
+priv fn hc_matches_resolved_forbidden(
+    norm: str,
+    mut ctx: HcSafeRootCtx,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    hc_ctx_ensure_resolved_env(mut ctx)
+    let count = ctx.forbidden.len()
+    for i in 0u64..count {
+        if hc_path_eq_for(ctx.env, norm, ctx.forbidden[i]) { return true }
+    }
+    false
+}
+
+priv enum CacheAnchor {
+    Open { anchor: str, effective: str }
+    Refused
+}
+
+priv fn match_anchor_prefix(
+    norm: str,
+    aliased_norm: str,
+    anchor: str,
+    env: HostCacheEnv,
+    aliases: HcSystemAliases,
+) -> Option<(str, str)> {
+    if hc_path_under_for(env, norm, anchor) {
+        return .Some((norm[0..anchor.len()].clone(), norm.clone()))
+    }
+    let aliased_anchor = hc_apply_system_aliases(env.flavor, anchor, aliases)
+    if hc_path_under_for(env, aliased_norm, aliased_anchor) {
+        return .Some((aliased_norm[0..aliased_anchor.len()].clone(), aliased_norm.clone()))
+    }
+    .None
+}
+
+priv fn match_override_anchor(
+    norm: str,
+    aliased_norm: str,
+    root: Option<str>,
+    children: [str],
+    env: HostCacheEnv,
+    aliases: HcSystemAliases,
+) -> Option<(str, str)> {
+    let .Some(valid) = root else { return .None }
+    if is_default_host_root(valid, env, aliases) { return .None }
+    let owned = hc_path_eq_aliased(env, norm, valid, aliases)
+    for child in children {
+        if owned { break }
+        owned = hc_path_eq_aliased(env, norm, child, aliases)
+    }
+    if !owned { return .None }
+    match_anchor_prefix(norm, aliased_norm, valid, env, aliases)
+}
+
+/// Probes POSIX OS aliases once for `norm` and the active anchor candidates, then selects the
+/// owning cache-root anchor for `norm`. Fails closed (`.Refused`) when `explicit_anchor` is not a
+/// clean non-root local absolute ancestor of `norm`, or when `norm` lies inside a configured
+/// `CacheEnv.root()` that itself fails validation (including `/` or `C:\`). Otherwise returns
+/// `explicit_anchor` when set, else an active non-default `BLOOD_OBJ_CACHE` or `BLOOD_PKG_CACHE`
+/// (for itself and its managed sub-roots), then `CacheEnv.root()`, and finally `norm` itself.
+priv fn cache_root_anchor(
+    norm: str,
+    mut ctx: HcSafeRootCtx,
+    explicit_anchor: Option<str>,
+) -> CacheAnchor needs { std.sys.Fs } {
+    let flavor = ctx.env.flavor
+    let is_posix = flavor is .Posix
+    if is_posix { hc_probe_aliases_for_path(mut ctx, norm) }
+    let base_norm: Option<str> = match hc_xdg_base_dir_for(ctx.env) {
+        .Some(base_raw) => normalize_local_abs(flavor, base_raw)
+        .None => .None
+    }
+    let obj_root: Option<str> = if !(ctx.anchor_policy is .DefaultOnly) && ctx.env.obj_cache.trim() != "" {
+        match hc_obj_host_cache_dir_for(ctx.env) {
+            .Some(raw_obj) => host_cache_validate_root_for(raw_obj, ctx.env)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let pkg_root: Option<str> = if (ctx.anchor_policy is .AllConfigured) && ctx.env.pkg_cache != "" {
+        hc_normalize_pkg_override(ctx.env.pkg_cache, ctx.env)
+    } else {
+        .None
+    }
+    if is_posix {
+        if base_norm is .Some(base_path) { hc_probe_aliases_for_path(mut ctx, base_path) }
+        if obj_root is .Some(obj_path) { hc_probe_aliases_for_path(mut ctx, obj_path) }
+        if pkg_root is .Some(pkg_path) { hc_probe_aliases_for_path(mut ctx, pkg_path) }
+    }
+    let aliases = hc_ctx_aliases(ctx)
+    let aliased_norm = hc_apply_system_aliases(flavor, norm, aliases)
+    let base_match: Option<(str, str)> = match base_norm {
+        .Some(base_path) => match_anchor_prefix(norm, aliased_norm, base_path, ctx.env, aliases)
+        .None => .None
+    }
+    if base_match is .Some && validated_cache_base(ctx.env) is .None {
+        return .Refused
+    }
+    if explicit_anchor is .Some(anchor) {
+        let .Some(anchor_norm) = normalize_local_abs(flavor, anchor) else { return .Refused }
+        if std.path.is_root_in(flavor, anchor_norm) { return .Refused }
+        if is_posix { hc_probe_aliases_for_path(mut ctx, anchor_norm) }
+        aliases = hc_ctx_aliases(ctx)
+        aliased_norm = hc_apply_system_aliases(flavor, norm, aliases)
+        if match_anchor_prefix(norm, aliased_norm, anchor_norm, ctx.env, aliases) is .Some((matched, effective)) {
+            return .Open { anchor: matched, effective }
+        }
+        return .Refused
+    }
+    if obj_root is .Some(obj_valid) {
+        let obj_pairs = objs_child_roots(flavor, obj_valid)
+        let obj_children: Vec<str> = Vec.with_capacity<str>(obj_pairs.len())
+        for (p, _) in move obj_pairs { obj_children.push(move p) }
+        if match_override_anchor(norm, aliased_norm, obj_root, obj_children.view_of(), ctx.env, aliases) is .Some((matched, effective)) {
+            return .Open { anchor: matched, effective }
+        }
+    }
+    if pkg_root is .Some(pkg_valid) {
+        let pkg_children: [str; 1] = [std.path.join_in(flavor, pkg_valid, "git")]
+        if match_override_anchor(norm, aliased_norm, pkg_root, pkg_children, ctx.env, aliases) is .Some((matched, effective)) {
+            return .Open { anchor: matched, effective }
+        }
+    }
+    if base_match is .Some((matched, effective)) {
+        return .Open { anchor: matched, effective }
+    }
+    .Open { anchor: norm.clone(), effective: norm.clone() }
+}
+
+priv fn resolve_local_abs(flavor: std.path.PathFlavor, raw: str) -> Option<str> needs { std.os.Libc } {
+    let .Some(clean) = normalize_local_abs(flavor, raw) else { return .None }
+    let .Ok(resolved) = (try std.os.physical_path(clean)) else { return .None }
+    let norm = std.path.normalize_in(flavor, resolved)
+    if norm == "" { .None } else { .Some(norm) }
+}
+
+/// Loads `ctx`'s resolved environment snapshot once, then validates `raw` against `ctx.env`
+/// (accepting `<resolved-home>/.blood/<subdir>` alongside raw `HOME`/`USERPROFILE`).
+priv fn hc_ctx_validate_root(
+    raw: str,
+    mut ctx: HcSafeRootCtx,
+) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    hc_ctx_ensure_resolved_env(mut ctx)
+    host_cache_validate_root_for(raw, ctx.env)
+}
+
+priv fn check_resolved_root(path: str, resolved_norm: str, mut ctx: HcSafeRootCtx) needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    if hc_matches_resolved_forbidden(resolved_norm, mut ctx) {
+        fail refused_resolved_root_error(path)
+    }
+    if resolved_norm.trim() != resolved_norm
+        || host_cache_validate_root_for(resolved_norm, ctx.env) is .None
+    {
+        fail refused_root_error(path)
+    }
+}
+
+priv fn check_resolved_anchor_and_target(
+    path: str,
+    resolved_anchor: str,
+    anchor_len: u64,
+    effective: str,
+    mut ctx: HcSafeRootCtx,
+) needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    check_resolved_root(path, resolved_anchor, mut ctx)?
+    if effective.len() > anchor_len {
+        let rest = effective[anchor_len..effective.len()]
+        let resolved_candidate = "${resolved_anchor}${rest}"
+        check_resolved_root(path, resolved_candidate, mut ctx)?
+    }
+}
+
+/// Confirms `opened_id` matches `resolved_norm` reopened component-by-component from the filesystem
+/// root with `O_NOFOLLOW | O_DIRECTORY`, so a concurrent intermediate symlink or junction swap
+/// cannot match. Maps `ENOENT`, `ELOOP`, and `FileId` mismatch to `ELOOP`, fails `ENOTSUP` when
+/// the volume lacks file IDs, and propagates other errors (such as `EACCES` or `EMFILE`).
+priv fn verify_dir_id_matches_physical(opened_id: std.sys.FileId, resolved_norm: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let check_fd = try {
+        hc_open_path_nofollow(resolved_norm)?
+    } catch {
+        std.os.Errno { code } => {
+            let mapped = if code == std.os.ENOENT { std.os.ELOOP } else { code }
+            fail std.os.Errno { code: mapped }
+        }
+    }
+    defer std.os.DirFd.close_quiet(move check_fd)
+    let check_stat = check_fd.borrow().fstat()?
+    let .Some(check_id) = std.sys.stat_meta(check_stat).file_id() else {
+        fail std.os.Errno { code: std.os.ENOTSUP }
+    }
+    if opened_id != check_id {
+        fail std.os.Errno { code: std.os.ELOOP }
+    }
+}
+
+/// Opens a validated cache root directory matching `blood.drive_core.is_cache_dir_usable`:
+/// symlinks and junctions strictly above the owning cache-root anchor are allowed, the anchor and
+/// every component below it are opened with `O_NOFOLLOW | O_DIRECTORY`, and the anchor's resolved
+/// physical path is checked against forbidden roots and matched to the opened `FileId` via a
+/// root-down `O_NOFOLLOW` reopen. Missing anchors are still checked against resolved forbidden
+/// roots before returning `ENOENT`, failing closed with a non-`ENOENT` error when resolution fails.
+/// Existing anchors on volumes without `FileId` (such as Windows
+/// FAT32/exFAT lacking `FileIdInfo`) fail closed with `ENOTSUP` (and absent anchors whose existing
+/// Windows ancestor retains `\\?\` from `physical_path` fail closed with `EACCES`).
+priv fn hc_open_safe_root(
+    path: str,
+    mut ctx: HcSafeRootCtx,
+    explicit_anchor: Option<str> = .None,
+) -> std.os.DirFd needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    let .Some(raw_norm) = hc_ctx_validate_root(path, mut ctx) else {
+        fail refused_root_error(path)
+    }
+    let flavor = ctx.env.flavor
+    if (flavor is .Windows) && hc_win_path_chain_root(raw_norm) is .None {
+        fail refused_root_error(path)
+    }
+    let (anchor, effective) = match cache_root_anchor(raw_norm, mut ctx, explicit_anchor) {
+        .Open { anchor, effective } => (anchor, effective)
+        .Refused => fail refused_root_error(path)
+    }
+    let aliases = hc_ctx_aliases(ctx)
+    let aliased_norm = hc_apply_system_aliases(flavor, raw_norm, aliases)
+    let aliased_anchor = hc_apply_system_aliases(flavor, anchor, aliases)
+    if hc_matches_resolved_forbidden(raw_norm, mut ctx)
+        || (aliased_norm != raw_norm && hc_matches_resolved_forbidden(aliased_norm, mut ctx))
+        || (anchor != raw_norm && hc_matches_resolved_forbidden(anchor, mut ctx))
+        || (aliased_anchor != anchor && hc_matches_resolved_forbidden(aliased_anchor, mut ctx))
+    {
+        fail refused_resolved_root_error(path)
+    }
+    let anchor_fd = match move (try open_dir_leaf_nofollow(anchor)) {
+        .Ok(fd) => fd
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT {
+                let resolved_anchor = match (try resolve_path_or_missing(flavor, anchor)) {
+                    .Ok(resolved) => resolved
+                    .Err(std.os.Errno { code: rcode }) => fail hc_root_errno(path, rcode)
+                }
+                check_resolved_anchor_and_target(
+                    path, resolved_anchor, anchor.len(), effective, mut ctx,
+                )?
+            }
+            fail hc_root_errno(path, code)
+        }
+    }
+    {
+        errdefer std.os.DirFd.close_quiet(move anchor_fd)
+        let anchor_stat = match (try anchor_fd.borrow().fstat()) {
+            .Ok(stat) => stat
+            .Err(std.os.Errno { code }) => fail hc_root_errno(path, code)
+        }
+        let .Some(anchor_id) = std.sys.stat_meta(anchor_stat).file_id() else {
+            fail hc_root_errno(path, std.os.ENOTSUP)
+        }
+        let resolved_raw = match (try std.os.physical_path(anchor)) {
+            .Ok(resolved) => resolved
+            .Err(std.os.Errno { code }) => {
+                // `anchor` was already opened above; a vanishing path indicates a concurrent swap.
+                let mapped = if code == std.os.ENOENT { std.os.ELOOP } else { code }
+                fail hc_root_errno(path, mapped)
+            }
+        }
+        let resolved_anchor = std.path.normalize_in(flavor, resolved_raw)
+        check_resolved_anchor_and_target(path, resolved_anchor, anchor.len(), effective, mut ctx)?
+        match (try verify_dir_id_matches_physical(anchor_id, resolved_anchor)) {
+            .Ok(_) => ()
+            .Err(std.os.Errno { code }) => fail hc_root_errno(path, code)
+        }
+    }
+    if effective.len() == anchor.len() { return move anchor_fd }
+    match move (try walk_subdirs_nofollow(move anchor_fd, effective, anchor.len(), flavor)) {
+        .Ok(fd) => fd
+        .Err(std.os.Errno { code }) => fail hc_root_errno(path, code)
+    }
+}
+
+/// Opens a validated cache root directory, returning `HC_FD_NONE` only when absent (`ENOENT`)
+/// and failing `HostCacheError` on symlinks, forbidden roots, or any other open error.
+priv fn hc_open_safe_root_raw(
+    path: str,
+    mut ctx: HcSafeRootCtx,
+    explicit_anchor: Option<str> = .None,
+) -> i32 needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    try {
+        let fd = hc_open_safe_root(path, mut ctx, explicit_anchor)?
+        std.os.DirFd.into_raw(move fd)
+    } catch {
+        HostCacheError { path: ep, code, why } => {
+            if code == std.os.ENOENT { HC_FD_NONE } else { fail HostCacheError { path: ep, code, why } }
+        }
+    }
+}
+
+priv fn hc_close_raw_dirs(mut fds: Vec<i32>) needs { std.os.Libc } {
+    for fd in mut fds {
+        let raw = fd
+        if raw >= 0i32 {
+            fd = HC_FD_NONE
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(raw))
+        }
+    }
+}
+
+/// Classifies an entry whose `fstatat` kind is known: regular-file grammars only for files,
+/// directory grammars only for directories, so a physically merged root can own both a
+/// file-kind grammar (such as `presentations-v2`) and a 64-hex directory grammar (such as
+/// `pkgs`) without either shadowing the other.
+priv fn hc_classify_entry_name_kind(root: HostCacheRoot, name: str, is_dir: bool) -> Option<HostCacheEntryKind> {
+    if !is_dir {
+        if root.allow_objs && host_cache_objs_entry_ok(name) {
+            return Option<HostCacheEntryKind>.Some(HostCacheEntryKind.Objs)
+        }
+        if root.allow_k2_objs_meta && host_cache_k2_objs_meta_entry_ok(name) {
+            return Option<HostCacheEntryKind>.Some(HostCacheEntryKind.K2ObjsMeta)
+        }
+        if root.allow_obj_receipts && host_cache_obj_receipt_entry_ok(name) {
+            return Option<HostCacheEntryKind>.Some(HostCacheEntryKind.ObjReceipts)
+        }
+        if root.allow_presentations && host_cache_presentations_entry_ok(name) {
+            return Option<HostCacheEntryKind>.Some(HostCacheEntryKind.Presentations)
+        }
+        if root.allow_finished && host_cache_pkgs_entry_ok(name) { return .Some(.Finished) }
+        // Check `dev-x64/provider` before `dev-provider/objects` so a merged root acquires
+        // `provider.lock` for shared `<64hex>.o` and `<64hex>.o.digest` names.
+        if root.allow_dev_x64_provider && dev_x64_provider_entry_ok(name) { return .Some(.DevX64Provider) }
+        if root.allow_dev_provider_objs && dev_provider_obj_entry_ok(name) { return .Some(.DevProviderObjs) }
+        if root.allow_dev_streams && dev_stream_entry_ok(name) { return .Some(.DevStreams) }
+        if root.allow_bin_id && bin_id_entry_ok(name) { return .Some(.BinId) }
+        if root.allow_toolchain_pgo && toolchain_pgo_entry_ok(name) { return .Some(.ToolchainPgo) }
+        if root.allow_toolchain_k2_cc && host_cache_pkgs_entry_ok(name) { return .Some(.ToolchainK2Cc) }
+        if root.allow_toolchain_derived && toolchain_derived_entry_ok(name) { return .Some(.ToolchainDerived) }
+        return Option<HostCacheEntryKind>.None
+    }
+    // Check `k2-std` before `dev-provider`, `pkgs`, `v1/run`, and `thinlto` so a merged root gets
+    // the stricter `k2-std` lock-file check; `evict_cache_item` and `hc_remove_item_in` also take
+    // sibling `dev-provider` / `thinlto` locks when merged and pass `restore_k2_on_fail = false`.
+    // Check `dev-provider` before `pkgs` and `v1/run` for the same reason.
+    if root.allow_k2_std && host_cache_k2_std_entry_ok(name) {
+        return Option<HostCacheEntryKind>.Some(HostCacheEntryKind.K2Std)
+    }
+    if root.allow_dev_provider && host_cache_pkgs_entry_ok(name) { return .Some(.DevProvider) }
+    if root.allow_pkgs && host_cache_pkgs_entry_ok(name) {
+        return Option<HostCacheEntryKind>.Some(HostCacheEntryKind.Pkgs)
+    }
+    if root.allow_run && host_cache_pkgs_entry_ok(name) { return .Some(.RunCache) }
+    if root.allow_stale_tmp && stale_tmp_entry_ok(name) { return .Some(.StaleTmp) }
+    if root.allow_pkg_git && host_cache_pkg_git_entry_ok(name) {
+        return Option<HostCacheEntryKind>.Some(HostCacheEntryKind.PkgGit)
+    }
+    if root.allow_thinlto && host_cache_thinlto_entry_ok(name) {
+        return Option<HostCacheEntryKind>.Some(HostCacheEntryKind.ThinLto)
+    }
+    Option<HostCacheEntryKind>.None
+}
+
+/// Matches a root's allowed entry-name grammar. Checked before `fstatat` so unrelated files
+/// (e.g. `.prune.lock`, `.DS_Store`, `ffi-symbols`, `<64hex>.lock`) take no syscall.
+priv fn hc_classify_entry_name(root: HostCacheRoot, name: str) -> Option<HostCacheEntryKind> {
+    if hc_classify_entry_name_kind(root, name, false) is .Some(kind) {
+        return Option<HostCacheEntryKind>.Some(kind)
+    }
+    hc_classify_entry_name_kind(root, name, true)
+}
+
+priv fn hc_measure_dir(parent: std.os.DirFd, name: str, base_ns: i64, depth: u64) -> (u64, i64) needs { std.os.Libc } {
+    if depth >= HOST_CACHE_MAX_DEPTH { return (0u64, base_ns) }
+    let dir = try { parent.open_dir_at_nofollow(name)? } catch { std.os.Errno { .. } => return (0u64, base_ns) }
+    defer std.os.DirFd.close_quiet(move dir)
+    let entries = try { dir.list_dir()? } catch { std.os.Errno { .. } => return (0u64, base_ns) }
+    let total: u64 = 0u64
+    let newest: i64 = base_ns
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
+        let st = try { dir.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => continue }
+        let meta = std.sys.stat_meta(st)
+        match meta.kind {
+            std.sys.FileKind.File => {
+                // fstatat does not update file atime, so max(atime, mtime) reflects real reads/writes.
+                let ts = hc_last_used_ns(st)
+                total = hc_sat_add_u64(total, meta.len)
+                if ts > newest { newest = ts }
+            }
+            std.sys.FileKind.Dir => {
+                // Use mtime (not atime) for directories: our own readdir bumps dir atime on relatime mounts.
+                let ts = hc_mtime_ns(st)
+                if ts > newest { newest = ts }
+                let (sub_bytes, sub_ns) = hc_measure_dir(dir, e.name, newest, depth + 1u64)
+                total = hc_sat_add_u64(total, sub_bytes)
+                if sub_ns > newest { newest = sub_ns }
+            }
+            // Never follow or attribute symlinks or special files.
+            _ => ()
+        }
+    }
+    (total, newest)
+}
+
+/// Matches sibling retired directories created by `hc_retire_dir_in`:
+/// `.prune-trash-<digits>-<digits>`.
+priv fn hc_is_prune_trash_name(name: str) -> bool {
+    let plen = HOST_CACHE_TRASH_PREFIX.len()
+    if name.len() < plen + 3u64 || !name.starts_with(HOST_CACHE_TRASH_PREFIX) { return false }
+    ascii_digit_pair_ok(name, plen)
+}
+
+priv fn hc_close_locked_files(mut held: Vec<HcLockedFile>) needs { std.os.Libc } {
+    for item in mut held {
+        let cur = item
+        if cur.raw >= 0i32 {
+            item = HcLockedFile { raw: HC_FD_NONE, dev: cur.dev, ino: cur.ino }
+            std.os.close_quiet(std.os.from_raw(cur.raw))
+        }
+    }
+}
+
+priv fn hc_locked_contains(held: Vec<HcLockedFile>, limit: u64, dev: u64, ino: u64) -> bool {
+    let i: u64 = 0u64
+    while i < limit && i < held.len() {
+        let cur = held[i]
+        if cur.raw >= 0i32 && cur.dev == dev && cur.ino == ino { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Routes an advisory lock on a host-opened `std.os.Fd` through `std.sys.Fs.lock` so `SystemFs`
+/// brackets blocking waits and enclosing `Fs` decorators (such as `K2TestLockGuardFs`) apply.
+/// Fails closed with `ENOTSUP` when `native_fd` returns `.None` so a host descriptor cannot
+/// collide with a virtual `Fs` slot.
+priv fn hc_fs_lock(
+    fd: std.os.Fd,
+    mode: std.os.FlockMode,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.native_fd(fd) is .None {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    std.sys.Fs.lock(fd, mode)?
+}
+
+/// Acquires a non-blocking exclusive advisory lock via `std.sys.Fs.lock` (POSIX `flock` and Windows
+/// `win_flock` / `LockFileEx`) on `leaf` under `parent` when it exists as a regular file, keeping
+/// its descriptor open in `held` without creating `leaf`. When `skip_len > 0` (the POSIX
+/// post-rename re-scan), inodes already held in `held[0..skip_len]` are skipped so BSD `flock`
+/// does not conflict with our own open file description. Fails closed (`false`) on error or busy.
+priv fn hc_try_lock_file(
+    parent: std.os.DirFd,
+    leaf: str,
+    skip_len: u64,
+    mut held: Vec<HcLockedFile>,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let raw = std.bytes.of_str(leaf)
+    let st = try { parent.fstatat_bytes(raw.view_of(), std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+        std.os.Errno { code } => return code == std.os.ENOENT
+    }
+    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.File) { return false }
+    if skip_len > 0u64 && hc_locked_contains(held, skip_len, std.sys.stat_dev(st), std.sys.stat_ino(st)) {
+        return true
+    }
+    let fd = try { parent.open_at_bytes(raw.view_of(), std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)? } catch {
+        std.os.Errno { code } => return code == std.os.ENOENT
+    }
+    let ost = try { Option<std.sys.CStat>.Some(fd.borrow().fstat()?) } catch {
+        std.os.Errno { .. } => Option<std.sys.CStat>.None
+    }
+    let .Some(s) = ost else {
+        std.os.close_quiet(move fd)
+        return false
+    }
+    if !(std.sys.stat_meta(s).kind is std.sys.FileKind.File) {
+        std.os.close_quiet(move fd)
+        return false
+    }
+    let dev = std.sys.stat_dev(s)
+    let ino = std.sys.stat_ino(s)
+    if skip_len > 0u64 && hc_locked_contains(held, skip_len, dev, ino) {
+        std.os.close_quiet(move fd)
+        return true
+    }
+    if (try hc_fs_lock(fd, std.os.FlockMode.ExclusiveNonBlocking)).is_err() {
+        std.os.close_quiet(move fd)
+        return false
+    }
+    held.push(HcLockedFile { raw: std.os.into_raw(move fd), dev, ino })
+    true
+}
+
+/// Acquires and holds locks on `k2-std/<key_hex>/proofs/<id_hex>/{proof.lock,cache.lock}` without
+/// creating anything. Fails closed (`false`) if `proofs` or any child is a symlink or unreadable.
+priv fn hc_try_lock_proofs(
+    bundle: std.os.DirFd,
+    skip_len: u64,
+    mut held: Vec<HcLockedFile>,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let st = try { bundle.fstatat("proofs", std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+        std.os.Errno { code } => return code == std.os.ENOENT
+    }
+    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.Dir) { return false }
+    let proofs = try { bundle.open_dir_at_nofollow("proofs")? } catch {
+        std.os.Errno { code } => return code == std.os.ENOENT
+    }
+    defer std.os.DirFd.close_quiet(move proofs)
+    let entries = try { proofs.list_dir()? } catch { std.os.Errno { .. } => return false }
+    let seen: u64 = 0u64
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
+        seen = seen + 1u64
+        if seen > HOST_CACHE_MAX_PROOFS_SCAN { return false }
+        let cst = try { proofs.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+            std.os.Errno { code } => if code == std.os.ENOENT { continue } else { return false }
+        }
+        let kind = std.sys.stat_meta(cst).kind
+        if kind is std.sys.FileKind.Symlink { return false }
+        if !(kind is std.sys.FileKind.Dir) { continue }
+        let child = try { proofs.open_dir_at_nofollow(e.name)? } catch {
+            std.os.Errno { code } => if code == std.os.ENOENT { continue } else { return false }
+        }
+        let ok = hc_try_lock_file(child, "proof.lock", skip_len, mut held)
+            && hc_try_lock_file(child, "cache.lock", skip_len, mut held)
+        std.os.DirFd.close_quiet(move child)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Acquires all existing bundle and nested proof lock files under `dir`, appending them to `held`.
+/// Callers remain responsible for closing `held` via `hc_close_locked_files` even on `false`, so
+/// callers can roll back a retired rename before releasing locks acquired in an earlier pass.
+priv fn hc_try_lock_dir(
+    dir: std.os.DirFd,
+    skip_len: u64,
+    mut held: Vec<HcLockedFile>,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    hc_try_lock_file(dir, "genesis.lock", skip_len, mut held)
+        && hc_try_lock_file(dir, "cache.lock", skip_len, mut held)
+        && hc_try_lock_file(dir, "proof.lock", skip_len, mut held)
+        && hc_try_lock_proofs(dir, skip_len, mut held)
+}
+
+/// Sealed `k2-std/` entries may be `0555`; grant owner `rwx` through `O_NOFOLLOW`
+/// descriptors owned by `euid` only so removal works without ever touching symlink targets,
+/// recording each actually-widened directory in pre-order for exact rollback on failure.
+priv fn hc_make_dir_writable_depth(
+    parent: std.os.DirFd,
+    name: str,
+    depth: u64,
+    record_saved: bool,
+    mut path: Vec<str>,
+    mut saved: Vec<HcSavedDirMode>,
+) needs { std.os.Libc } {
+    if depth >= HOST_CACHE_MAX_DEPTH { return }
+    let dir = try { parent.open_dir_at_nofollow(name)? } catch { std.os.Errno { .. } => return }
+    defer std.os.DirFd.close_quiet(move dir)
+    let st = try { dir.borrow().fstat()? } catch { std.os.Errno { .. } => return }
+    if !hc_owned_by_euid(st) { return }
+    let saved_len = path.len()
+    if record_saved { path.push(name.clone()) }
+    let mode = std.sys.stat_mode(st).to_u32() & 4095u32
+    if (mode & 448u32) != 448u32 {
+        let widened: bool = try { std.os.fchmod(dir.raw_fd(), mode | 448u32)?; true } catch { std.os.Errno { .. } => false }
+        if widened && record_saved {
+            saved.push(HcSavedDirMode {
+                parts: path.clone(),
+                dev: std.sys.stat_dev(st),
+                ino: std.sys.stat_ino(st),
+                mode,
+            })
+        }
+    }
+    if depth + 1u64 < HOST_CACHE_MAX_DEPTH {
+        let entries: Vec<std.sys.DirEntry> = try { dir.list_dir()? } catch { std.os.Errno { .. } => [] }
+        for e in entries {
+            if e.name == "." || e.name == ".." { continue }
+            if e.kind is std.sys.FileKind.Symlink || e.kind is std.sys.FileKind.File { continue }
+            if e.kind is std.sys.FileKind.Dir {
+                hc_make_dir_writable_depth(dir, e.name, depth + 1u64, record_saved, mut path, mut saved)
+            } else {
+                let cst = try { dir.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => continue }
+                if std.sys.stat_meta(cst).kind is std.sys.FileKind.Dir {
+                    hc_make_dir_writable_depth(dir, e.name, depth + 1u64, record_saved, mut path, mut saved)
+                }
+            }
+        }
+    }
+    if record_saved { path.truncate(saved_len) }
+}
+
+priv fn hc_make_dir_writable_at_mode(parent: std.os.DirFd, name: str, record_saved: bool) -> Vec<HcSavedDirMode> needs { std.os.Libc } {
+    let saved: Vec<HcSavedDirMode> = []
+    if std.os.target() is .Windows | .Wasm { return saved }
+    let path: Vec<str> = []
+    hc_make_dir_writable_depth(parent, name, 0u64, record_saved, mut path, mut saved)
+    saved
+}
+
+priv fn hc_make_dir_writable_at(parent: std.os.DirFd, name: str) -> Vec<HcSavedDirMode> needs { std.os.Libc } {
+    hc_make_dir_writable_at_mode(parent, name, true)
+}
+
+priv fn hc_open_dir_parts_nofollow(root: std.os.DirFd, parts: Vec<str>) -> std.os.DirFd
+    needs { std.os.Libc }
+    fails { std.os.Errno }
+{
+    let count = parts.len()
+    if count == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
+    let first_part = parts[0u64]
+    if first_part == "" || first_part == "." || first_part == ".." {
+        fail std.os.Errno { code: std.os.ENOENT }
+    }
+    let first: std.os.DirFd = root.open_dir_at_nofollow(first_part)?
+    loop (cur: std.os.DirFd = move first, i: u64 = 1u64) {
+        if i >= count { break cur }
+        let part = parts[i]
+        if part == "" || part == "." || part == ".." {
+            std.os.DirFd.close_quiet(move cur)
+            fail std.os.Errno { code: std.os.ENOENT }
+        }
+        let next: std.os.DirFd = try { cur.open_dir_at_nofollow(part)? } catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move cur)
+                fail std.os.Errno { code }
+            }
+        }
+        std.os.DirFd.close_quiet(move cur)
+        continue(move next, i + 1u64)
+    }
+}
+
+priv fn hc_restore_one_dir_mode(root_fd: std.os.DirFd, entry: HcSavedDirMode) needs { std.os.Libc } {
+    let dir = try { hc_open_dir_parts_nofollow(root_fd, entry.parts)? } catch { std.os.Errno { .. } => return }
+    defer std.os.DirFd.close_quiet(move dir)
+    let st = try { dir.borrow().fstat()? } catch { std.os.Errno { .. } => return }
+    if std.sys.stat_dev(st) != entry.dev || std.sys.stat_ino(st) != entry.ino || !hc_owned_by_euid(st) {
+        return
+    }
+    let target_mode = entry.mode & 4095u32
+    let cur_mode = std.sys.stat_mode(st).to_u32() & 4095u32
+    if cur_mode != target_mode {
+        let _ = try std.os.fchmod(dir.raw_fd(), target_mode)
+    }
+}
+
+/// Restores each widened directory in reverse order (children before parents) through
+/// `O_NOFOLLOW | O_DIRECTORY` descriptors, verifying `(dev, ino)` and `euid` before
+/// `fchmod` so removed or swapped directories are skipped and symlinks are never followed.
+priv fn hc_restore_dir_modes(root_fd: std.os.DirFd, saved: Vec<HcSavedDirMode>) needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return }
+    let i: u64 = saved.len()
+    while i > 0u64 {
+        i = i - 1u64
+        hc_restore_one_dir_mode(root_fd, saved[i])
+    }
+}

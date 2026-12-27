@@ -1,0 +1,260 @@
+/// Lowering of multi-component swizzle assignments to standard WGSL.
+/// Core WGSL without the optional `swizzle_assignment` extension forbids multi-lane swizzles
+/// on the left-hand side of assignment, compound-assignment, and increment/decrement statements.
+namespace shader
+
+priv const SWIZZLE_TMP_BASE: str = "shaderSwizzleValue"
+
+/// Half-open byte span `[a, b)` inside the assembled WGSL source (matches `Prog` 32-bit indices).
+@derive(Copy, Eq)
+priv struct ByteSpan {
+    priv a: u32
+    priv b: u32
+}
+
+/// Assignment operator form for a multi-component swizzle write.
+@derive(Copy, Eq)
+priv enum SwizzleOp { Assign, Inc, Dec }
+
+/// Whether lowered text keeps original newlines or collapses comments and breaks to one line.
+@derive(Copy, Eq)
+priv enum LineMode { KeepLines, SingleLine }
+
+/// Whether a lowered `for` loop wraps an outer block for its `init` statement.
+@derive(Copy, Eq)
+priv enum ForScope { Bare, Wrapped }
+
+/// Recorded multi-component swizzle write from the WGSL subset parser.
+/// Byte offsets point into the assembled source passed to `parse_with_tokens`.
+@derive(Copy)
+priv struct SwizzleWrite {
+    priv var_a: u32
+    priv var_b: u32
+    priv swz_a: u32
+    priv swz_b: u32
+    priv op_a: u32
+    priv op_b: u32
+    priv rhs_end: u32
+    priv kind: SwizzleOp
+}
+
+/// Init clause of a `for` loop lowered because its update writes a multi-component swizzle.
+@derive(Copy, Eq)
+priv enum ForInit {
+    Absent
+    Raw(ByteSpan)
+    Swizzle(u32)
+}
+
+/// Pairwise-disjoint, source-ordered rewrite recorded while parsing.
+@derive(Copy)
+priv enum SwizzleEdit {
+    /// Replaces a standalone `v.swz <op> rhs;` statement through its terminating `;`.
+    Stmt { end: u32, write: u32 }
+    /// Hoists a `for` init swizzle write before `for (` and leaves the `init` slot empty.
+    ForInit { for_a: u32, write: u32 }
+    /// Replaces `for (init; cond; upd) {` with an equivalent `loop { {` wrapper.
+    ForHead {
+        for_a: u32
+        init: ForInit
+        init_semi: u32
+        cond: Option<ByteSpan>
+        cond_semi: u32
+        body_open_end: u32
+    }
+    /// Replaces the matching `}` of a lowered `for` body with `continuing { ... }`.
+    ForClose {
+        brace_a: u32
+        scope: ForScope
+        cond: Option<ByteSpan>
+        update: u32
+    }
+}
+
+/// Recorded multi-component swizzle writes and source-ordered edits for one parse.
+priv struct SwizzleLog {
+    priv writes: Vec<SwizzleWrite> = []
+    priv edits: Vec<SwizzleEdit> = []
+}
+
+/// Appends one `SwizzleWrite` to `log` and returns its index.
+priv fn push_swizzle_write(mut log: SwizzleLog, write: SwizzleWrite) -> u32 {
+    let idx = log.writes.len().to_u32()
+    log.writes.push(write)
+    idx
+}
+
+/// Picks an identifier based on `SWIZZLE_TMP_BASE` absent from every identifier token in `toks`.
+priv fn fresh_swizzle_tmp(src: str, toks: [Tok]) -> str {
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    for t in toks {
+        if t.kind == T_IDENT && t.b - t.a >= SWIZZLE_TMP_BASE.len() {
+            let name = src[t.a..t.b]
+            if name.starts_with(SWIZZLE_TMP_BASE) {
+                let _ = taken.insert(name.clone())
+            }
+        }
+    }
+    if !taken.contains(SWIZZLE_TMP_BASE) { return SWIZZLE_TMP_BASE.clone() }
+    for n in 0..(taken.len() + 1) {
+        let cand = "${SWIZZLE_TMP_BASE}${n}"
+        if !taken.contains(cand) { return cand }
+    }
+    "${SWIZZLE_TMP_BASE}${taken.len() + 1}"
+}
+
+/// Appends one newline for each `\n` in `src[a..b]` so subsequent source line numbers stay fixed.
+priv fn push_newlines(mut out: str, src: str, a: u64, b: u64) {
+    if a >= b { return }
+    let count = line_count(src[a..b])
+    for _ in 0..count { out.push("\n") }
+}
+
+/// Appends `src[a..b]` on one line, replacing line/nested-block comments and CR/LF with spaces.
+/// Reads raw source bytes instead of parser tokens so template-split `>>` stays intact.
+priv fn push_flat_wgsl(mut out: str, src: str, a: u64, b: u64) fails { Error } {
+    let i = a
+    let run = a
+    let line: u64 = 1
+    while i < b {
+        if skip_wgsl_comment(src, i, b, mut line)? is .Some(end) {
+            if run < i { out.push(src[run..i]) }
+            i = if src.byte(i + 1) == '/' && end < b { end + 1 } else { end }
+            out.push(" ")
+            run = i
+        } else if src.byte(i) == '\n' || src.byte(i) == '\r' {
+            if run < i { out.push(src[run..i]) }
+            out.push(" ")
+            i += 1
+            run = i
+        } else {
+            i += 1
+        }
+    }
+    if run < b { out.push(src[run..b]) }
+}
+
+/// Appends a scoped temporary block lowering `w` to per-component writes.
+/// Initializes `tmp` from `var.swz` so abstract RHS literals adopt the target element type.
+priv fn emit_swizzle_write(
+    mut out: str,
+    src: str,
+    tmp: str,
+    w: SwizzleWrite,
+    mode: LineMode,
+) fails { Error } {
+    let var_a = w.var_a.to_u64()
+    let op_a = w.op_a.to_u64()
+    let op_b = w.op_b.to_u64()
+    let rhs_end = w.rhs_end.to_u64()
+    let name = src[var_a..w.var_b.to_u64()]
+    let swz = src[w.swz_a.to_u64()..w.swz_b.to_u64()]
+    out.push("{ var ${tmp} = ${name}.${swz}; ")
+    if mode is .KeepLines { push_newlines(mut out, src, var_a, op_b) }
+    match w.kind {
+        .Assign => {
+            out.push("${tmp} ${src[op_a..op_b]}")
+            if op_b < rhs_end && src.byte(op_b) != ' ' { out.push(" ") }
+            match mode {
+                .KeepLines => out.push(src[op_b..rhs_end]),
+                .SingleLine => push_flat_wgsl(mut out, src, op_b, rhs_end)?,
+            }
+            out.push("; ")
+        },
+        .Inc => {
+            out.push("${tmp} += 1; ")
+            if mode is .KeepLines { push_newlines(mut out, src, op_b, rhs_end) }
+        },
+        .Dec => {
+            out.push("${tmp} -= 1; ")
+            if mode is .KeepLines { push_newlines(mut out, src, op_b, rhs_end) }
+        },
+    }
+    for i in 0..swz.len() {
+        out.push("${name}.${swz[i..i + 1]} = ${tmp}.${SWZ_CH[i]}; ")
+    }
+    out.push("}")
+}
+
+/// Rewrites every recorded multi-component swizzle write in `src` to standard WGSL using a
+/// module-fresh temporary variable while preserving total and subsequent line numbers.
+priv fn lower_swizzle_writes(src: str, toks: [Tok], log: SwizzleLog) -> str fails { Error } {
+    let tmp = fresh_swizzle_tmp(src, toks)
+    let out = ""
+    let cursor: u64 = 0
+    for edit in log.edits {
+        match edit {
+            .Stmt { end, write } => {
+                let w = log.writes[write.to_u64()]
+                out.push(src[cursor..w.var_a.to_u64()])
+                emit_swizzle_write(mut out, src, tmp, w, .KeepLines)?
+                cursor = end.to_u64()
+            },
+            .ForInit { for_a, write } => {
+                let w = log.writes[write.to_u64()]
+                let fa = for_a.to_u64()
+                out.push(src[cursor..fa])
+                push_newlines(mut out, src, fa, w.var_a.to_u64())
+                emit_swizzle_write(mut out, src, tmp, w, .KeepLines)?
+                out.push(" for (")
+                cursor = w.rhs_end.to_u64()
+            },
+            .ForHead { for_a, init, init_semi, cond, cond_semi, body_open_end } => {
+                let fa = for_a.to_u64()
+                let isemi = init_semi.to_u64()
+                let csemi = cond_semi.to_u64()
+                let bopen = body_open_end.to_u64()
+                out.push(src[cursor..fa])
+                let init_start = match init {
+                    .Absent => isemi,
+                    .Raw(span) => span.a.to_u64(),
+                    .Swizzle(wi) => log.writes[wi.to_u64()].var_a.to_u64(),
+                }
+                push_newlines(mut out, src, fa, init_start)
+                match init {
+                    .Absent => {},
+                    .Raw(span) => {
+                        out.push("{ ")
+                        out.push(src[span.a.to_u64()..span.b.to_u64()])
+                        out.push("; ")
+                    },
+                    .Swizzle(wi) => {
+                        let w = log.writes[wi.to_u64()]
+                        emit_swizzle_write(mut out, src, tmp, w, .KeepLines)?
+                        out.push(" ")
+                    },
+                }
+                let cond_start = match cond {
+                    .None => csemi,
+                    .Some(span) => span.a.to_u64(),
+                }
+                push_newlines(mut out, src, isemi, cond_start)
+                if cond is .Some(span) {
+                    out.push("if (")
+                    out.push(src[span.a.to_u64()..span.b.to_u64()])
+                    out.push(") { ")
+                }
+                push_newlines(mut out, src, csemi, bopen)
+                out.push("loop { {")
+                cursor = bopen
+            },
+            .ForClose { brace_a, scope, cond, update } => {
+                let ba = brace_a.to_u64()
+                out.push(src[cursor..ba])
+                out.push("} continuing { ")
+                emit_swizzle_write(mut out, src, tmp, log.writes[update.to_u64()], .SingleLine)?
+                if cond is .Some(span) {
+                    out.push(" break if !(")
+                    push_flat_wgsl(mut out, src, span.a.to_u64(), span.b.to_u64())?
+                    out.push(");")
+                }
+                out.push(" } }")
+                if cond is .Some { out.push(" }") }
+                if scope is .Wrapped { out.push(" }") }
+                cursor = ba + 1
+            },
+        }
+    }
+    out.push(src[cursor..src.len()])
+    out
+}

@@ -1,0 +1,279 @@
+/// Shared `Db` capability service and typed top-level query helpers.
+namespace sql;
+
+/// Per-connection prepared-statement cache policy shared across backend adapters.
+/// Use `Off` when connecting through transaction-pooled proxies such as PgBouncer without
+/// protocol-level prepared-statement multiplexing.
+@derive(Copy, Eq, Show)
+pub enum StmtCache {
+    Off,
+    Lru { cap: u64 },
+}
+
+/// Return the maximum number of cached statements permitted by `cache` (`0` when `Off`).
+/// Fails with `Error.Usage` for `Lru { cap: 0 }` — pass `StmtCache.Off` instead.
+@inline
+pub fn StmtCache.cap(cache: StmtCache) -> u64 fails { Error } {
+    match cache {
+        StmtCache.Off => 0u64,
+        StmtCache.Lru { cap } => {
+            if cap == 0u64 { fail Error.Usage }
+            cap
+        },
+    }
+}
+
+/// Prepared-statement strategy for `Query`.
+///
+/// - `Auto` (default): static-shape queries auto-hash to a deterministic non-zero `stmt_id` for
+///   per-connection caching; dynamic-shape queries (such as `sql.ident`, `sql.list`, or
+///   `sql.unsafe_raw`) run uncached (`stmt_id = 0`).
+/// - `Always`: auto-hash even dynamic-shape queries (use only for bounded query shapes so caches do
+///   not churn).
+/// - `Never`: always run uncached (`stmt_id = 0`), including when calling `Query.prepare`.
+///
+/// To disable prepared-statement caching pool-wide (for example behind transaction-pooled proxies
+/// such as PgBouncer), configure `StmtCache.Off` on the backend adapter pool.
+@derive(Copy, Eq, Show)
+pub enum PrepareMode {
+    Auto,
+    Always,
+    Never,
+}
+
+/// Transaction execution scope for `Db.run` and `Db.run_batch`.
+@derive(Copy, Eq, Show)
+pub enum TxScope {
+    /// Execute outside an explicit transaction handle (autocommit on top-level `Db`, or on the
+    /// enclosing transaction when rebound by `InTx`).
+    Auto,
+    /// Execute inside the active transaction or savepoint handle returned by `Db.begin`.
+    In(u64),
+}
+
+/// Execution kind for one statement in `Db.run` or `Db.run_batch`.
+@derive(Copy, Eq, Show)
+pub enum BatchKind {
+    Exec,
+    Query,
+    Returning,
+}
+
+/// One parameterized statement executed as part of `Db.run_batch`.
+/// `stmt_id == 0` requests uncached/unnamed execution; a non-zero `stmt_id` opts into the backend
+/// connection's prepared-statement cache when permitted by its `StmtCache` policy.
+@derive(Eq, Show)
+pub struct BatchOp {
+    pub kind: BatchKind,
+    pub sql: str,
+    pub params: Vec<Val>,
+    pub stmt_id: u64 = 0u64,
+}
+
+/// Result of one `Db.run` call or one `BatchOp` entry returned by `Db.run_batch` in input order.
+@derive(Eq, Show)
+pub enum BatchOut {
+    Exec { changes: i64 },
+    Rows { rows: Rows },
+}
+
+/// Internal coordination message exchanged between nested [[InTx]] layers.
+@derive(Copy)
+priv enum InTxSignal {
+    /// Allocate the next monotonic savepoint sequence number from the outermost `InTx`
+    /// (`Some(0)` if poisoned or exhausted).
+    AllocSeq,
+    /// Propagate poison to an enclosing `InTx` sharing the same `tx_id` when teardown rollback fails.
+    PoisonSameId { tx_id: u64 },
+}
+
+/// SQLite `PRAGMA foreign_keys` mode requested for [[Db.begin_with_foreign_keys]].
+@derive(Copy, Eq, Show)
+pub enum ForeignKeysMode {
+    Off,
+    On,
+}
+
+/// Managed savepoint lifecycle operation executed by [[Db.run_savepoint]] and `InTx`'s private `in_tx_savepoint` hook.
+@derive(Copy)
+pub enum SavepointOp {
+    /// `SAVEPOINT sp_<seq>`.
+    Save,
+    /// `RELEASE SAVEPOINT sp_<seq>`.
+    Release,
+    /// `ROLLBACK TO SAVEPOINT sp_<seq>`.
+    Rollback,
+}
+
+/// Single shared database capability service (11 monomorphic operations).
+///
+/// Six operations (`dialect`, `run`, `exec_script`, `begin`, `commit`, `rollback`) are required.
+/// Three public operations carry default bodies: `run_batch` delegates sequentially to `run` so
+/// adapters and test doubles only override it to share a lock or pipeline, `run_savepoint` lowers
+/// `Save`/`Release`/`Rollback` to `SAVEPOINT`/`RELEASE SAVEPOINT`/`ROLLBACK TO SAVEPOINT sp_<seq>`
+/// (rejecting `seq == 0`) so backends such as `sql.pg` can customize savepoint rollback error
+/// handling without exposing a privileged bypass past `ReadOnly`, `QueryBudget`, `SlowLog`, or
+/// `InTx`, and `begin_with_foreign_keys` fails with `Error.Usage` by default so SQLite adapters
+/// can scope `PRAGMA foreign_keys` to a single writer-connection lease. Two package-private
+/// operations (`in_tx_signal` and `in_tx_savepoint`) carry default bodies and can only be called,
+/// overridden, or forwarded inside `pkg/sql`; external layers inherit their defaults automatically
+/// and cannot harvest a gate token or forward them via `..`.
+///
+/// In `run` and `BatchOp`, `stmt_id == 0` means uncached/unnamed execution; a non-zero `stmt_id`
+/// lets the backend reuse a cached prepared statement (keyed with the exact SQL text, and
+/// parameter OIDs on PostgreSQL) unless its pool is configured with `StmtCache.Off`. Both `Auto`
+/// and `In(tx_id)` scopes honor `stmt_id`.
+///
+/// Typed helpers live on `Query`, `Tx`, `Batch`, and the free functions below.
+pub service Db {
+    fn dialect() -> Dialect
+
+    /// Execute one parameterized statement under `tx` and `kind`.
+    /// `BatchKind.Exec` must return `BatchOut.Exec`; `Query` and `Returning` must return
+    /// `BatchOut.Rows`. `stmt_id == 0` bypasses prepared-statement caching.
+    fn run(tx: TxScope, kind: BatchKind, s: str, params: [Val], stmt_id: u64) -> BatchOut fails { Error }
+
+    /// Execute `ops` under `tx` and return one `BatchOut` per operation in matching order,
+    /// short-circuiting on the first failure. Backends may override this to share a connection
+    /// lock or pipeline.
+    fn run_batch(tx: TxScope, ops: [BatchOp]) -> Vec<BatchOut> fails { Error } {
+        let out: Vec<BatchOut> = Vec.with_capacity<BatchOut>(ops.len())
+        for i in 0u64..ops.len() {
+            out.push(Db.run(tx, ops[i].kind, ops[i].sql, ops[i].params.view_of(), ops[i].stmt_id)?)
+        }
+        out
+    }
+
+    fn exec_script(s: str) fails { Error }
+    fn begin(mode: TxMode) -> u64 fails { Error }
+    fn commit(tx_id: u64) fails { Error }
+    fn rollback(tx_id: u64) fails { Error }
+
+    /// Execute a savepoint lifecycle statement (`SAVEPOINT sp_<seq>`, `RELEASE SAVEPOINT sp_<seq>`,
+    /// `ROLLBACK TO SAVEPOINT sp_<seq>`), rejecting `seq == 0` with `Error.Usage`. Backends may
+    /// override this to customize savepoint handling (for example, `sql.pg` preserving
+    /// `last_server_error` on failed rollbacks while `TxStatus.Failed`). Direct calls are enforced
+    /// normally by `ReadOnly` (rejected with `Error.Usage`), `QueryBudget` (charged 1 query),
+    /// `SlowLog` (timed and logged when slow), and `InTx` (checks poisoned and scope status first,
+    /// rejects `seq == 0` or live managed savepoint sequence numbers with `Error.Usage`, and
+    /// forwards directly to the enclosing `Db.run_savepoint` so backend overrides stay active).
+    fn run_savepoint(tx_id: u64, op: SavepointOp, seq: u64) fails { Error } {
+        if seq == 0u64 { fail Error.Usage }
+        let _ = db_run_exec(TxScope.In(tx_id), savepoint_op_sql(op, seq), [], 0u64)?
+    }
+
+    /// Begin a `TxMode.Immediate` transaction with SQLite `PRAGMA foreign_keys` set to `mode` for
+    /// that transaction's lifetime, returning `(tx_id, prior)` where `prior` is the writer
+    /// connection's previous setting.
+    ///
+    /// Supporting backends (such as `sql.sqlite`) must probe `prior`, apply `mode` when it differs,
+    /// and begin the transaction under one writer-connection lease, and must restore `prior` before
+    /// releasing that writer on begin failure, commit, rollback, or early retirement. If the writer
+    /// is poisoned or restoration fails, the backend must close it and replace it with a fresh
+    /// writer configured to `prior`, or poison the pool so subsequent operations fail with
+    /// `Error.Transaction` (never handing out a writer stuck in the temporary mode). The default
+    /// fails with `Error.Usage` (including on non-SQLite backends). `ReadOnly` rejects it with
+    /// `Error.Usage`; `QueryBudget` and `SlowLog` forward it uncharged and untimed (like `begin`);
+    /// external `..` layers forward it automatically; `InTx` rejects non-SQLite dialects with
+    /// `Error.Usage`, probes `PRAGMA foreign_keys` on the enclosing transaction via `Db.run`,
+    /// rejects `prior != mode` with `Error.Transaction`, and otherwise opens a nested savepoint
+    /// returning `(sp_id, prior)`.
+    fn begin_with_foreign_keys(_mode: ForeignKeysMode) -> (u64, ForeignKeysMode) fails { Error } {
+        fail .Usage
+    }
+
+    /// Package-private hook for nested `InTx` coordination (`AllocSeq` and `PoisonSameId`).
+    /// `priv` restricts calling, overriding, and `..` forwarding to `pkg/sql`; external layers
+    /// inherit the default `Option.None` and cannot intercept or forge calls.
+    priv fn in_tx_signal(_sig: InTxSignal) -> Option<u64> {
+        Option.None
+    }
+
+    /// Package-private hook for `InTx` managed savepoint lifecycle. `priv` restricts calling,
+    /// overriding, and `..` forwarding to `pkg/sql`, preventing external layers from harvesting a
+    /// token or invoking `in_tx_savepoint` to bypass `ReadOnly`, `QueryBudget`, `SlowLog`, or an
+    /// outer `InTx`. `ReadOnly`, `QueryBudget`, and `SlowLog` forward it directly; external backend
+    /// layers inherit this default, which rejects `seq == 0` and delegates to `Db.run_savepoint`.
+    priv fn in_tx_savepoint(tx_id: u64, op: SavepointOp, seq: u64) fails { Error } {
+        if seq == 0u64 { fail Error.Usage }
+        Db.run_savepoint(tx_id, op, seq)?
+    }
+}
+
+priv fn db_run_exec(tx: TxScope, s: str, params: [Val], stmt_id: u64) -> i64 needs { Db } fails { Error } {
+    match Db.run(tx, BatchKind.Exec, s, params, stmt_id)? {
+        BatchOut.Exec { changes } => changes,
+        BatchOut.Rows { .. } => fail Error.Internal,
+    }
+}
+
+priv fn db_run_rows(tx: TxScope, kind: BatchKind, s: str, params: [Val], stmt_id: u64) -> Rows needs { Db } fails { Error } {
+    match Db.run(tx, kind, s, params, stmt_id)? {
+        BatchOut.Rows { rows } => move rows,
+        BatchOut.Exec { .. } => fail Error.Internal,
+    }
+}
+
+/// Execute `s` (uncached, `stmt_id = 0`) and decode every returned row into `T`.
+pub fn query_as<T: Row>(s: str, params: [Val]) -> Vec<T> needs { Db } fails { Error } {
+    let rows = db_run_rows(TxScope.Auto, BatchKind.Query, s, params, 0u64)?
+    decode_rows_all<T>(rows)?
+}
+
+/// Execute `s` (uncached, `stmt_id = 0`) and decode the single returned row into `T`.
+/// Fails with `Error.NotFound` on 0 rows and `Error.Decode` on more than 1 row.
+pub fn query_one<T: Row>(s: str, params: [Val]) -> T needs { Db } fails { Error } {
+    let rows = db_run_rows(TxScope.Auto, BatchKind.Query, s, params, 0u64)?
+    decode_rows_one<T>(rows)?
+}
+
+/// Execute `s` (uncached, `stmt_id = 0`) and decode at most one returned row into `T`.
+/// Returns `None` on 0 rows and fails with `Error.Decode` on more than 1 row.
+pub fn query_opt<T: Row>(s: str, params: [Val]) -> Option<T> needs { Db } fails { Error } {
+    let rows = db_run_rows(TxScope.Auto, BatchKind.Query, s, params, 0u64)?
+    decode_rows_opt<T>(rows)?
+}
+
+/// Execute `s` expecting exactly one row containing one column, decoded via `FromVal`.
+/// Accepts empty `Rows.columns` metadata and rejects `columns.len() > 1`.
+/// Fails with `Error.NotFound` on 0 rows and `Error.Decode` on >1 row, !=1 column, or a `FromVal` decode error.
+pub fn scalar<T: FromVal>(s: str, params: [Val]) -> T needs { Db } fails { Error } {
+    let rows = db_run_rows(TxScope.Auto, BatchKind.Query, s, params, 0u64)?
+    decode_scalar<T>(rows)?
+}
+
+/// Execute `s` expecting zero or one row containing one column, decoded via `FromVal`.
+/// Accepts empty `Rows.columns` metadata and rejects `columns.len() > 1`.
+/// Returns `None` on 0 rows or a `NULL` cell; fails with `Error.Decode` on >1 row, !=1 column, or a `FromVal` decode error.
+pub fn scalar_opt<T: FromVal>(s: str, params: [Val]) -> Option<T> needs { Db } fails { Error } {
+    let rows = db_run_rows(TxScope.Auto, BatchKind.Query, s, params, 0u64)?
+    decode_scalar_opt<T>(rows)?
+}
+
+/// Execute a non-query statement (uncached, `stmt_id = 0`) and return the affected row count.
+pub fn exec(s: str, params: [Val]) -> i64 needs { Db } fails { Error } {
+    db_run_exec(TxScope.Auto, s, params, 0u64)?
+}
+
+/// Execute a multi-statement SQL script (such as DDL setup).
+pub fn exec_script(s: str) needs { Db } fails { Error } {
+    Db.exec_script(s)?
+}
+
+/// Execute a DML statement with `RETURNING` (uncached, `stmt_id = 0`) and decode the single returned row.
+pub fn returning_one<T: Row>(s: str, params: [Val]) -> T needs { Db } fails { Error } {
+    let rows = db_run_rows(TxScope.Auto, BatchKind.Returning, s, params, 0u64)?
+    decode_rows_one<T>(rows)?
+}
+
+/// Execute a DML statement with `RETURNING` (uncached, `stmt_id = 0`) and decode at most one returned row.
+pub fn returning_opt<T: Row>(s: str, params: [Val]) -> Option<T> needs { Db } fails { Error } {
+    let rows = db_run_rows(TxScope.Auto, BatchKind.Returning, s, params, 0u64)?
+    decode_rows_opt<T>(rows)?
+}
+
+/// Execute a DML statement with `RETURNING` (uncached, `stmt_id = 0`) and decode every returned row.
+pub fn returning_all<T: Row>(s: str, params: [Val]) -> Vec<T> needs { Db } fails { Error } {
+    let rows = db_run_rows(TxScope.Auto, BatchKind.Returning, s, params, 0u64)?
+    decode_rows_all<T>(rows)?
+}

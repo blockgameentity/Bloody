@@ -1,0 +1,698 @@
+/// Calls into C, derived (b1945; the old compiler's `c_param_shape`): an `extern service` op's own
+/// types and binders say how each argument and the result cross, so no table names a C symbol.
+/// Lower builds the call from `foreign_signature`, access reads each argument's storage from it,
+/// and solve checks lower's output against the same shapes. Tests: foreign_tests.blood.
+namespace blood.check;
+
+/// Where a declaration stops crossing to C.
+@derive(Eq, Copy)
+pub enum ForeignAt { Op, Param { index: u32 }, Result, Failure }
+
+/// The shape the declaration would need where it stops.
+@derive(Eq, Copy)
+pub enum ForeignNeed {
+    /// A C symbol on a service with no generics.
+    Plain,
+    /// C may only read this type: lend it, without `mut` or `move`.
+    Lent,
+    /// A record crosses only when it is flat (`FlatClass.Flat`): scalars, `bool`, refined
+    /// scalars, fixed arrays and flat records, none of them linear.
+    Flat,
+    /// C may read this record but must not overwrite its handles or refined fields.
+    WritableRecord,
+    /// A `fn` parameter is a C callback: its own parameters and result cross as an op's do (a
+    /// record by `move` or by value), with at most one `std.ffi.Ctx`, lent, and no nesting.
+    Callback,
+    /// An integer or float scalar, `str`, a slice of flat elements, `[[u8]]`, a handle (one
+    /// `priv` variant holding a `u64`), a flat record, or `Option` of a handle or a flat record.
+    Shape,
+    /// `...` follows a fixed parameter, and C promotes what comes after it: a 32- or 64-bit
+    /// integer, `f64`, a handle or a lent pointer.
+    Variadic,
+    /// `()`, an integer or float scalar, a handle or `Option` of one, `Option<str>`, or a flat
+    /// record by value.
+    Result,
+    /// `Option<T>` represents a nullable C pointer. Its payload must be a handle, except
+    /// for `Option<str>` on imports, where the caller copies a nullable C string.
+    OptionalResult,
+    /// `fails { E }`: one error record holding one `i32`, and a signed 32- or 64-bit result
+    /// that C makes negative.
+    Errno,
+    /// The runtime's argument lookup is exactly `u64 -> Option<str>` and cannot fail.
+    RuntimeArg,
+    /// Objective-C `@objc("sel:")` selector arity / receiver or `@objc_class("Cls")` shape.
+    Objc,
+    /// `@objc` passes a block object, which C reads at `block->invoke`; a bare `fn` is a code pointer.
+    Block,
+    /// A typed pointer's element must be a type C's own declaration names.
+    PtrElem,
+    /// `@indirect`: the first parameter is the C function's address, a plain `u64`.
+    Indirect,
+    /// `@c_symbol("name")`: the address of C function `name`, a `CFn<F>` with no parameters and
+    /// no `fails` row.
+    Address,
+    /// `@ptr`: a `[T]`, `mut [T]` or `Option` of one, its elements flat, crossing as one pointer.
+    SlicePtr,
+    /// A fixed-size array `[T; N]` parameter, which cannot cross C ABI directly.
+    Array,
+    /// A bare `simd<T, N>` vector, which cannot cross C ABI directly.
+    Simd,
+    /// A fieldless integer-repr enum with `@align` above its tag's natural alignment.
+    OveralignedEnum,
+}
+
+@derive(Copy)
+pub struct ForeignRefused { at: ForeignAt, need: ForeignNeed }
+
+/// One argument: a C parameter shape, or a flat record by value (`move r: S`), which the caller
+/// writes as `CParam.StructVal` with the record's id in its own unit. Which registers a record
+/// takes is the target's (`compiler.c_record`), which refuses a target it cannot classify.
+@derive(Copy)
+pub enum ForeignParam { C { param: compiler.CParam }, Record }
+@derive(Copy)
+pub enum ForeignRet { C { ret: compiler.CRet }, Record }
+
+/// The C side of one op. It belongs to the op, never to its symbol: one symbol may sit under
+/// several ops, each with its own prototype (`kevent64` today, `objc_msgSend` later).
+pub struct ForeignCallback { params: Vec<ForeignParam>, ret: ForeignRet, ctx_param: Option<u8>, forwards_fails: bool }
+pub struct ForeignSig {
+    symbol: str, kind: compiler.FfiKind, params: Vec<ForeignParam>, ret: ForeignRet,
+    errno: bool, variadic_from: Option<u8>, callbacks: Vec<ForeignCallback> = [], ctx_param: Option<u8> = .None,
+    target_mask: u8 = 255,
+}
+
+@derive(Eq, Copy)
+pub enum CrossingDir { Extern, Export, Callback, CFn }
+pub struct ExportSig { params: Vec<ForeignParam>, ret: ForeignRet }
+@derive(Eq, Copy)
+pub enum ForeignEnumKind {
+    None,
+    Fieldless { scalar: compiler.BirScalar },
+    Tagged,
+    OveralignedFieldless,
+}
+
+/// The runtime's own argument lookup, which a native build replaces with `std.rt.arg_at`; the
+/// one symbol whose binding kind is not `Plain` until it becomes an intrinsic (b1945).
+pub const FOREIGN_RUNTIME_ARG: str = "blood_arg"
+
+/// At most this many records or fixed arrays nest one inside another in a type that crosses to
+/// C; deeper is refused rather than walked. Both halves of the flat walk read it through
+/// `foreign_deeper`, so a record and an array cross equally deep.
+priv const FOREIGN_DEPTH: u32 = compiler.FOREIGN_DEPTH
+
+/// The depth one level below `depth`, or None once nothing may nest below it: the one
+/// comparison both halves of the flat walk go through. Until b3475 the record half spelled the
+/// limit `depth > FOREIGN_DEPTH` and the array half `depth < FOREIGN_DEPTH`, and a record
+/// crossed one level deeper than an array.
+priv fn foreign_deeper(depth: u32) -> Option<u32> {
+    if depth >= FOREIGN_DEPTH { Option<u32>.None } else { .Some(depth + 1) }
+}
+
+/// How op `op` of the foreign service at `env` row `row` crosses to C. Named types in the
+/// service's table resolve through `env.edges[row]`; each record or handle is read in its own row.
+pub fn foreign_signature(env: blood.Sigs, row: u32, op: blood.SigOp) -> ForeignSig fails { ForeignRefused } {
+    let whole = ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Plain }
+    if row.to_u64() >= env.sig_count() { fail whole }
+    let sig = env.sig_view(row.to_u64())
+    let foreign = sig.node is blood.SigNode.Service { foreign } && foreign
+    if sig.generics.len() != 0 || !foreign { fail whole }
+    let .Some(symbol) = op.symbol else { fail whole }
+    if symbol == "" { fail whole }
+    if foreign_ptr_params_overflow(op) { fail whole }
+    let params: Vec<ForeignParam> = Vec.with_capacity(op.params.len())
+    let callbacks: Vec<ForeignCallback> = []
+    let ctx_param: Option<u8> = .None
+    let cb_forwards: bool = false
+    let seen = foreign_walk()
+    for p in op.params {
+        let idx = params.len().to_u32()
+        let at = ForeignAt.Param { index: idx }
+        if foreign_param_is_ptr(op, idx.to_u64()) {
+            params.push(c_abi_slice_ptr(env, row, sig.types, p, idx, mut seen)?)
+        } else if foreign_ty_is_ctx(env, row, sig.types, p.ty) {
+            if !(p.binder is blood.Binder.View) { fail ForeignRefused { at, need: ForeignNeed.Lent } }
+            if ctx_param is Option.Some || idx > 255 { fail ForeignRefused { at, need: ForeignNeed.Callback } }
+            ctx_param = Option.Some(idx.to_u8())
+            params.push(ForeignParam.C { param: compiler.CParam.Handle { nullable: false } })
+        } else if foreign_cb_node(sig.types, p.ty) is .Some(cb_idx) {
+            if !(p.binder is blood.Binder.View) { fail ForeignRefused { at, need: ForeignNeed.Lent } }
+            if callbacks.len() > 255 { fail ForeignRefused { at, need: ForeignNeed.Callback } }
+            let ci = callbacks.len().to_u8()
+            let cb = match sig.types.nodes[cb_idx] {
+                blood.TyNode.Fn { params: cp, ret: cr } => c_abi_callback_seen(env, row, sig.types, cp, cr, false, at, 0, CrossingDir.Callback, mut seen)?
+                blood.TyNode.Closure { params: cp, ret: cr, forwards_fails } => c_abi_callback_seen(env, row, sig.types, cp, cr, forwards_fails, at, 0, CrossingDir.Callback, mut seen)?
+                _ => fail ForeignRefused { at, need: ForeignNeed.Callback }
+            }
+            if cb.forwards_fails { cb_forwards = true }
+            callbacks.push(cb)
+            params.push(ForeignParam.C { param: compiler.CParam.Callback { index: ci } })
+        } else { params.push(c_abi_param_seen(env, row, sig.types, p, idx, CrossingDir.Extern, 0, mut seen)?) }
+    }
+    if ctx_param is .Some(ci) && callbacks.len() == 0 {
+        fail ForeignRefused { at: ForeignAt.Param { index: ci.to_u32() }, need: ForeignNeed.Callback }
+    }
+    if op.variadic_from is .Some(value) {
+        let from = value.to_u64()
+        if from == 0 || from >= params.len() { fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Variadic } }
+        if ctx_param is .Some(ci) && ci.to_u64() >= from { fail ForeignRefused { at: ForeignAt.Param { index: ci.to_u32() }, need: ForeignNeed.Variadic } }
+        for i in from..params.len() {
+            if !foreign_promoted(params[i]) { fail ForeignRefused { at: ForeignAt.Param { index: i.to_u32() }, need: ForeignNeed.Variadic } }
+        }
+    }
+    let binding = blood.ffi_binding(symbol)
+    let address = binding is blood.FfiBinding.Address
+    if address && !foreign_address_holder(env, row, sig.types, op.ret) {
+        fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Address }
+    }
+    let ret = c_abi_ret_seen(env, row, sig.types, op.ret, CrossingDir.Extern, 0, mut seen)?
+    if cb_forwards && op.fails.len() == 0 { fail ForeignRefused { at: ForeignAt.Failure, need: ForeignNeed.Callback } }
+    let errno = op.fails.len() != 0 && !cb_forwards
+    if address { foreign_symbol_address(symbol, params, ret, errno, op.variadic_from, cb_forwards)? }
+    if errno { foreign_errno(env, row, op.fails, ret)? }
+    let kind: compiler.FfiKind = if address {
+        compiler.FfiKind.Address
+    } else if binding is blood.FfiBinding.ObjcBlock {
+        let .Some(bkind) = foreign_objc_block_kind(blood.ffi_binding_name(symbol, blood.FfiBinding.ObjcBlock)) else {
+            fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Block }
+        }
+        if params.len() != 1 || !(params[0] is ForeignParam.C { param: compiler.CParam.Callback { index: 0 } })
+            || op.variadic_from is Option.Some || errno || cb_forwards
+            || !(ret is ForeignRet.C { ret: compiler.CRet.Handle { nullable: false } })
+            || callbacks[0].ctx_param is Option.Some
+            || !foreign_block_holder(env, row, sig.types, op.ret, bkind, op.params[0].ty)
+        {
+            fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Block }
+        }
+        params[0] = ForeignParam.C { param: compiler.CParam.Block { index: 0, kind: bkind } }
+        compiler.FfiKind.Block
+    } else if binding is blood.FfiBinding.Indirect {
+        if params.len() == 0 || !(params[0] is ForeignParam.C { param: compiler.CParam.Int { scalar: compiler.BirScalar.U64 } }) { fail ForeignRefused { at: ForeignAt.Param { index: 0 }, need: ForeignNeed.Indirect } }
+        if op.variadic_from is Option.Some { fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Indirect } }
+        compiler.FfiKind.Indirect
+    } else { match foreign_check_objc(binding, symbol, params, ret, errno, op.variadic_from)? {
+        .Some(value) => value
+        .None => if symbol == FOREIGN_RUNTIME_ARG { compiler.FfiKind.RuntimeArg } else if blood.c_symbol_ok(symbol) { compiler.FfiKind.Plain } else { fail whole }
+    } }
+    if kind is compiler.FfiKind.RuntimeArg && !foreign_runtime_arg(params, ret, errno, op.variadic_from) { fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.RuntimeArg } }
+    // Match `blood.prove.c_shapes` and `c_plan_cb_ctx`: each non-block callback taking
+    // `std.ffi.Ctx` consumes one outer `std.ffi.Ctx` (excess outer `Ctx` lowers to `null`).
+    let ctx_count: u64 = if ctx_param is .Some { 1u64 } else { 0u64 }
+    let ctx_takers: u64 = 0u64
+    for i in 0..params.len() {
+        if params[i] is .C { param: .Callback { index } }
+            && callbacks[index.to_u64()].ctx_param is .Some
+        {
+            ctx_takers += 1u64
+            if ctx_takers > ctx_count {
+                fail ForeignRefused { at: .Param { index: i.to_u32() }, need: .Callback }
+            }
+        }
+    }
+    let bare: str = blood.ffi_csig_symbol(symbol)
+    ForeignSig { symbol: bare, kind, params, ret, errno, variadic_from: op.variadic_from, callbacks, ctx_param, target_mask: op.target_mask }
+}
+
+/// `@c_symbol("name")` is C symbol `name`'s address, which only a typed C pointer holds: a
+/// `CFn<F>` for a C function, or a `Ptr<T>` / `MutPtr<T>` for a C data global (`extern const
+/// struct wl_interface wl_compositor_interface`), its `T` one C can name. A legal C symbol, no
+/// parameters, no `fails` row, not variadic, not a callback's, and a non-null result (the sealed
+/// `u64` word each crosses as). No other handle is minted from a symbol's address.
+priv fn foreign_symbol_address(symbol: str, params: Vec<ForeignParam>, ret: ForeignRet, errno: bool, variadic_from: Option<u8>, forwards_fails: bool) fails { ForeignRefused } {
+    let name = blood.ffi_binding_name(symbol, blood.FfiBinding.Address)
+    let holds = ret is ForeignRet.C { ret: compiler.CRet.Handle { nullable: false } }
+    if !holds || params.len() != 0 || errno || forwards_fails || variadic_from is Option.Some || !blood.c_symbol_ok(name) {
+        fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Address }
+    }
+}
+
+/// Maps `@objc_block("once" | "repeatable")`'s argument to its heap `ObjcBlockKind`.
+/// `View` is stack-allocated and cannot be returned from `FfiKind.Block`.
+priv fn foreign_objc_block_kind(name: str) -> Option<compiler.ObjcBlockKind> {
+    if name == "once" { .Some(compiler.ObjcBlockKind.Once) }
+    else if name == "repeatable" { .Some(compiler.ObjcBlockKind.Repeatable) }
+    else { .None }
+}
+
+/// Direction of a value crossing the C boundary: Blood->C (`ToC`) vs C->Blood (`FromC`).
+/// Refined values may cross `ToC` read-only (as their base bits), never `FromC` or mutably.
+@derive(Eq, Copy)
+pub enum ForeignFlow { ToC, FromC }
+
+priv fn foreign_param_flow(dir: CrossingDir) -> ForeignFlow {
+    match dir {
+        CrossingDir.Extern => ForeignFlow.ToC
+        CrossingDir.Export | CrossingDir.Callback | CrossingDir.CFn => ForeignFlow.FromC
+    }
+}
+
+priv fn foreign_ret_flow(dir: CrossingDir) -> ForeignFlow {
+    match dir {
+        CrossingDir.Extern => ForeignFlow.FromC
+        CrossingDir.Export | CrossingDir.Callback | CrossingDir.CFn => ForeignFlow.ToC
+    }
+}
+
+/// The target row and `types.nodes` index of the nominal payload inside `Option<T>`, resolved
+/// under `dir`'s slot rules (returning the index lets callers borrow `args` without cloning).
+priv fn foreign_option_payload(env: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId, dir: CrossingDir) -> Option<(u32, u64)> {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return Option.None }
+    let blood.TyNode.Named { slot, .. } = types.nodes[idx] else { return Option.None }
+    let payload = c_abi_target(env, row, slot, dir) ?? return Option.None
+    Option.Some((payload, idx))
+}
+
+/// One parameter: the binder says who may write it and whether C takes it over; the type says
+/// what crosses. A slice's element type decides its C shape here and nowhere else.
+priv fn c_abi_param_seen(env: blood.Sigs, row: u32, types: blood.Types, p: blood.SigParam, index: u32, dir: CrossingDir, depth: u32, mut seen: ForeignWalk) -> ForeignParam fails { ForeignRefused } {
+    let at = ForeignAt.Param { index }
+    let shape = ForeignRefused { at, need: ForeignNeed.Shape }
+    let lent = ForeignRefused { at, need: ForeignNeed.Lent }
+    let idx = blood.Ordinal.index(p.ty)
+    if idx >= types.nodes.len() { fail shape }
+    let t = types.nodes[idx]
+    let writable = p.binder is blood.Binder.Mut
+    match t {
+        blood.TyNode.Int { .. } | blood.TyNode.Float { .. } => ForeignParam.C { param: foreign_scalar_param(foreign_scalar(t) ?? fail shape, p.binder, at)? }
+        blood.TyNode.Bool => ForeignParam.C { param: foreign_scalar_param(compiler.BirScalar.U8, p.binder, at)? }
+        blood.TyNode.Str => if dir is CrossingDir.Extern { if p.binder is blood.Binder.View { ForeignParam.C { param: compiler.CParam.CStr } } else { fail lent } } else { fail shape }
+        blood.TyNode.View { elem } => {
+            if dir is .Export && foreign_cb_node(types, elem) is .Some {
+                fail ForeignRefused { at, need: .Callback }
+            }
+            fail shape
+        }
+        blood.TyNode.Slice { elem } => {
+            if p.binder is blood.Binder.Move { fail lent }
+            let eidx = blood.Ordinal.index(elem)
+            if eidx >= types.nodes.len() { fail shape }
+            let inner = types.nodes[eidx]
+            if dir is CrossingDir.Extern && foreign_bytes_in(types, inner) { if writable { fail lent }; ForeignParam.C { param: compiler.CParam.IoVecs } }
+            else if dir is CrossingDir.Extern && inner is blood.TyNode.Str { if writable { fail lent }; ForeignParam.C { param: compiler.CParam.Argv } }
+            else if flat_elem_crosses(flat_class_at_seen(env, row, types, elem, 0, foreign_param_flow(dir), mut seen), writable) { ForeignParam.C { param: compiler.CParam.Slice { writable } } }
+            else { fail shape }
+        }
+        blood.TyNode.Array { .. } => fail ForeignRefused { at, need: ForeignNeed.Array }
+        blood.TyNode.Simd => fail ForeignRefused { at, need: .Simd }
+        blood.TyNode.Fn { .. } | blood.TyNode.Closure { .. } => fail ForeignRefused { at, need: ForeignNeed.Callback }
+        blood.TyNode.Named { slot, args } => c_abi_named_seen(env, row, types, slot, args, p.binder, index, dir, depth, mut seen)?
+        _ => fail shape
+    }
+}
+
+priv fn foreign_cb_node(types: blood.Types, ty: blood.TyId) -> Option<u64> {
+    let idx = blood.Ordinal.index(ty)
+    if idx < types.nodes.len() && (types.nodes[idx] is blood.TyNode.Fn { .. } || types.nodes[idx] is blood.TyNode.Closure { .. }) {
+        .Some(idx)
+    } else { .None }
+}
+
+/// Rejects a non-static argument (parameter, local, branch, or call result) passed to a foreign
+/// service's `fn`/closure callback slot. C calls enter through a statically generated trampoline,
+/// so only a closure literal or named `fn` (`call_arg_access`) lowers to a bindable target.
+priv fn foreign_check_callback_args(env: Env, s: State, types: blood.Types, op: blood.SigOp, args: Vec<std.meta.CallArg>, checked: Vec<CArg>) fails { blood.Rejected } {
+    for i in 0..args.len() {
+        if i >= op.params.len() || i >= checked.len() { break }
+        if flow_dead(s, checked[i].value) { continue }
+        if foreign_param_is_ptr(op, i) { continue }
+        if foreign_cb_node(types, op.params[i].ty) is .None { continue }
+        let e = args[i].value
+        let is_static = e.id < env.d.exprs.len() && (env.d.exprs[e.id] is std.meta.ExprNode.Closure || env.d.exprs[e.id] is std.meta.ExprNode.Def)
+        if !is_static {
+            fail reject(site(e), blood.Code.ExternSignature, [blood.DiagArg.Word { text: "${op.name} parameter ${i + 1}: a C callback argument must be a named `fn` or a closure literal (for a dynamic C function pointer, use `std.ffi.CFn<...>`)" }])
+        }
+    }
+}
+
+/// `Callback` describes a Blood closure trampoline; `CFn` only checks the signature carried by a
+/// typed C function pointer, which additionally admits target-sized C integers in direct slots.
+priv fn c_abi_callback_seen(env: blood.Sigs, row: u32, types: blood.Types, cb_params: Vec<blood.SigParam>, cb_ret: blood.TyId, forwards_fails: bool, at: ForeignAt, depth: u32, dir: CrossingDir, mut seen: ForeignWalk) -> ForeignCallback fails { ForeignRefused } {
+    let bad = ForeignRefused { at, need: ForeignNeed.Callback }
+    let d = foreign_deeper(depth) ?? fail bad
+    let prev_cb = seen.cb_depth
+    seen.cb_depth = d
+    let out: Vec<ForeignParam> = Vec.with_capacity(cb_params.len())
+    let ctx_param: Option<u8> = .None
+    for i in 0..cb_params.len() {
+        let cp = cb_params[i]
+        if foreign_ty_is_ctx(env, row, types, cp.ty) {
+            if !(cp.binder is blood.Binder.View) || ctx_param is Option.Some || i > 255 { seen.cb_depth = prev_cb; fail bad }
+            ctx_param = Option.Some(i.to_u8())
+            out.push(ForeignParam.C { param: compiler.CParam.Handle { nullable: false } })
+        } else {
+            let crossed = try { c_abi_param_seen(env, row, types, cp, i.to_u32(), dir, d, mut seen)? } catch { ForeignRefused {} => { seen.cb_depth = prev_cb; fail bad } }
+            if crossed is ForeignParam.C { param: compiler.CParam.HandlePtr { .. } } { seen.cb_depth = prev_cb; fail bad }
+            out.push(crossed)
+        }
+    }
+    let ret = try { c_abi_ret_seen(env, row, types, cb_ret, dir, d, mut seen)? } catch { ForeignRefused {} => { seen.cb_depth = prev_cb; fail bad } }
+    seen.cb_depth = prev_cb
+    ForeignCallback { params: out, ret, ctx_param, forwards_fails }
+}
+
+priv fn foreign_ty_is_ctx(env: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId) -> bool {
+    if blood.Ordinal.index(ty) >= types.nodes.len() { return false }
+    let blood.TyNode.Named { slot, args } = types.nodes[blood.Ordinal.index(ty)] else { return false }
+    let .Some(t) = if args.len() == 0 { c_abi_row(env, row, slot) } else { Option<u32>.None } else { return false }
+    let sig = env.sig_view(t.to_u64())
+    sig.generics.len() == 0 && foreign_direct_transparent_handle(env, t)
+        && sig.node is .Struct { origin, fields, ownership, align, interior_mut, .. }
+        && origin == blood.STD_FFI_CTX_ORIGIN && !ownership.is_linear()
+        && align == 0 && !interior_mut
+        && fields[0].align == 0 && fields[0].name == "ffi_ctx"
+}
+
+/// The `std.ffi` word types whose C width is the target's, by name: `CLong` .. `COff`.
+/// Whether `origin` names one of `std.ffi.CLong` .. `COff`.
+pub fn foreign_target_int_origin(origin: blood.NominalOrigin) -> Option<(compiler.CTargetIntKind, bool)> {
+    if origin == blood.STD_FFI_CLONG_ORIGIN { .Some((compiler.CTargetIntKind.Long, true)) }
+    else if origin == blood.STD_FFI_CULONG_ORIGIN { .Some((compiler.CTargetIntKind.Long, false)) }
+    else if origin == blood.STD_FFI_CSIZE_ORIGIN { .Some((compiler.CTargetIntKind.Size, false)) }
+    else if origin == blood.STD_FFI_CSSIZE_ORIGIN { .Some((compiler.CTargetIntKind.Size, true)) }
+    else if origin == blood.STD_FFI_CNFDS_ORIGIN { .Some((compiler.CTargetIntKind.Nfds, false)) }
+    else if origin == blood.STD_FFI_COFF_ORIGIN { .Some((compiler.CTargetIntKind.Off, true)) }
+    else { .None }
+}
+
+/// Whether row `target` is one of `C_TARGET_INTS`: a one-word `std.ffi` struct of that origin.
+pub fn foreign_target_int(env: blood.Sigs, target: u32) -> Option<(compiler.CTargetIntKind, bool)> {
+    let sig = env.sig_view(target.to_u64())
+    let blood.SigNode.Struct { origin, fields, ownership, repr: blood.StructRepr.Transparent, .. } = sig.node else { return .None }
+    // A name-derived origin cannot make arbitrary storage plain C data. In particular, a
+    // generic wrapper would hide the concrete private fields copied into a union member.
+    if sig.generics.len() != 0 || ownership.is_linear() || fields.len() != 1 { return .None }
+    let word = blood.Ordinal.index(fields[0].ty)
+    if word >= sig.types.nodes.len() || !(sig.types.nodes[word] is blood.TyNode.Int { bits: 64, .. }) { return .None }
+    foreign_target_int_origin(origin)
+}
+
+/// The linker reserves a one-field transparent struct of a C target-integer origin for its
+/// target-specific ABI. A malformed one must not fall through to the ordinary record ABI.
+priv fn foreign_invalid_target_int(env: blood.Sigs, target: u32) -> bool {
+    let sig = env.sig_view(target.to_u64())
+    sig.node is blood.SigNode.Struct { origin, fields, repr: blood.StructRepr.Transparent, .. }
+        && fields.len() == 1 && blood.is_foreign_target_int_origin(origin)
+        && foreign_target_int(env, target) is .None
+}
+
+priv fn foreign_scalar_param(scalar: compiler.BirScalar, binder: blood.Binder, at: ForeignAt) -> compiler.CParam fails { ForeignRefused } {
+    match binder {
+        blood.Binder.View => if compiler.is_float(scalar) { compiler.CParam.Float { scalar } } else { compiler.CParam.Int { scalar } }
+        blood.Binder.Mut => compiler.CParam.ScalarPtr { scalar, nullable: false }
+        blood.Binder.Move => fail ForeignRefused { at, need: ForeignNeed.Lent }
+    }
+}
+
+priv fn c_abi_named_seen(env: blood.Sigs, row: u32, types: blood.Types, slot: blood.SlotPath, args: Vec<blood.TyId>, binder: blood.Binder, index: u32, dir: CrossingDir, depth: u32, mut seen: ForeignWalk) -> ForeignParam fails { ForeignRefused } {
+    let at = ForeignAt.Param { index }
+    let shape = ForeignRefused { at, need: ForeignNeed.Shape }
+    let target = c_abi_target(env, row, slot, dir) ?? fail shape
+    let flow = foreign_param_flow(dir)
+    let tsig = env.sig_view(target.to_u64())
+    if foreign_invalid_target_int(env, target) { fail shape }
+    if args.len() == 0 && tsig.generics.len() == 0 && tsig.node is blood.SigNode.Refined { base } {
+        if !(dir is CrossingDir.Extern) { fail shape }
+        if !(binder is blood.Binder.View) { fail ForeignRefused { at, need: ForeignNeed.Lent } }
+        return c_abi_param_seen(env, target, tsig.types, blood.SigParam { binder, ty: base }, index, dir, foreign_deeper(depth) ?? fail shape, mut seen)?
+    }
+    if args.len() == 0 && foreign_target_int(env, target) is .Some((kind, signed)) {
+        if dir is CrossingDir.Callback { fail shape }
+        if binder is blood.Binder.Mut {
+            // An `@export` taking a C `size_t *` would hand Blood a word of the caller's width; only
+            // a call out stages the scratch cell that converts both ways.
+            if !(dir is CrossingDir.Extern) { fail ForeignRefused { at, need: ForeignNeed.Lent } }
+            return ForeignParam.C { param: compiler.CParam.TargetIntPtr { kind, signed } }
+        }
+        return ForeignParam.C { param: compiler.CParam.TargetInt { kind, signed } }
+    }
+    if foreign_handle_at(env, target, args.len()) {
+        foreign_ptr_elem(env, target, row, types, args, at, mut seen)?
+        if binder is blood.Binder.Mut
+            && (foreign_handle_linear(env, target)
+                || (dir is CrossingDir.Export && foreign_enum_handle(env, target)))
+        {
+            fail ForeignRefused { at, need: ForeignNeed.Lent }
+        }
+        ForeignParam.C { param: foreign_handle_param(binder, false) }
+    }
+    else if args.len() == 0 && foreign_transparent_wrapper(env, target) {
+        require_record_binder(flat_row_seen(env, target, 0, flow, mut seen), binder, at)?
+        if binder is blood.Binder.Mut { ForeignParam.C { param: compiler.CParam.StructPtr { writable: true, nullable: false } } } else { ForeignParam.Record }
+    } else if dir is CrossingDir.Extern && args.len() == 0 && (foreign_bytes_sink(env, target) || foreign_string_pool(env, target)) {
+        if binder is blood.Binder.Mut { ForeignParam.C { param: compiler.CParam.StructPtr { writable: true, nullable: false } } } else { fail shape }
+    } else if args.len() == 0 {
+        let is_rec = foreign_record_kind(env, target)
+        let ek: ForeignEnumKind = if is_rec { .None } else { foreign_enum_kind(env, target) }
+        if is_rec || ek is .Tagged {
+            require_record_binder(flat_row_seen(env, target, 0, flow, mut seen), binder, at)?
+            if binder is .Move { .Record } else {
+                .C { param: .StructPtr { writable: binder is .Mut, nullable: false } }
+            }
+        } else if ek is .Fieldless { scalar } {
+            .C { param: foreign_scalar_param(scalar, binder, at)? }
+        } else if ek is .OveralignedFieldless {
+            fail ForeignRefused { at, need: .OveralignedEnum }
+        } else { fail shape }
+    } else if args.len() == 1 && foreign_option(env, target) {
+        let .Some((payload, pidx)) = foreign_option_payload(env, row, types, args[0], dir) else { fail shape }
+        let blood.TyNode.Named { args: none, .. } = types.nodes[pidx] else { fail shape }
+        if foreign_handle_at(env, payload, none.len()) {
+            foreign_ptr_elem(env, payload, row, types, none, at, mut seen)?
+            if binder is blood.Binder.Mut
+                && (foreign_handle_linear(env, payload) || dir is CrossingDir.Export)
+            {
+                fail ForeignRefused { at, need: ForeignNeed.Lent }
+            }
+            ForeignParam.C { param: foreign_handle_param(binder, true) }
+        }
+        else if none.len() == 0 && foreign_target_int(env, payload) is .None && (foreign_record_kind(env, payload) || foreign_enum_kind(env, payload) is ForeignEnumKind.Tagged) {
+            require_record_binder(flat_row_seen(env, payload, 0, flow, mut seen), binder, at)?
+            if binder is blood.Binder.Move { fail shape }
+            if dir is CrossingDir.Export && binder is blood.Binder.Mut { fail ForeignRefused { at, need: ForeignNeed.Lent } }
+            ForeignParam.C { param: compiler.CParam.StructPtr { writable: binder is blood.Binder.Mut, nullable: true } }
+        } else { fail shape }
+    } else if dir is CrossingDir.Extern && args.len() == 1 && foreign_list(env, target) {
+        if foreign_is_in(types, args[0], blood.TyNode.Str) {
+            if !(binder is blood.Binder.View) { fail ForeignRefused { at, need: ForeignNeed.Lent } }
+            ForeignParam.C { param: compiler.CParam.Argv }
+        } else if binder is blood.Binder.Mut {
+            if !flat_crosses(flat_class_at_seen(env, row, types, args[0], 0, flow, mut seen)) { fail ForeignRefused { at, need: ForeignNeed.Flat } }
+            ForeignParam.C { param: compiler.CParam.StructPtr { writable: true, nullable: false } }
+        } else { fail shape }
+    } else { fail shape }
+}
+
+/// `@ptr` (pain #137, #174, #218): a `[T]`, `mut [T]` or `Option` of one, its elements flat,
+/// crosses as its first element's address alone; C learns no count from it, and `None` is `NULL`.
+/// The pointer is lent for the call, as a `[T]`'s is, and never outlives it.
+priv fn c_abi_slice_ptr(env: blood.Sigs, row: u32, types: blood.Types, p: blood.SigParam, index: u32, mut seen: ForeignWalk) -> ForeignParam fails { ForeignRefused } {
+    let at = ForeignAt.Param { index }
+    let refuse = ForeignRefused { at, need: ForeignNeed.SlicePtr }
+    let .Some((elem, nullable)) = foreign_slice_ptr_elem(env, row, types, p.ty) else { fail refuse }
+    if p.binder is blood.Binder.Move { fail ForeignRefused { at, need: ForeignNeed.Lent } }
+    let writable = p.binder is blood.Binder.Mut
+    let class = flat_class_at_seen(env, row, types, elem, 0, foreign_param_flow(.Extern), mut seen)
+    if !flat_elem_crosses(class, writable) { fail refuse }
+    // Match `blood.prove.c_shapes` and `c_arg_slice_ptr`: C cannot write a nullable slice pointer
+    // whose elements hold `bool` or enum tags that would need post-call validation.
+    if writable && nullable && !(class is .BitExact) && foreign_has_tags(env, row, types, elem) { fail refuse }
+    ForeignParam.C { param: compiler.CParam.SlicePtr { writable, nullable } }
+}
+
+/// Whether `op.ptr_params` sets any bit past `op.params.len()`.
+priv fn foreign_ptr_params_overflow(op: blood.SigOp) -> bool {
+    op.params.len() < 64 && (op.ptr_params >> op.params.len()) != 0
+}
+
+/// Whether parameter `index` of `op` carries `@ptr`.
+priv fn foreign_param_is_ptr(op: blood.SigOp, index: u64) -> bool {
+    index < 64 && ((op.ptr_params >> index) & 1) != 0
+}
+
+/// The `Types`-only shape of a `@ptr` parameter before resolving whether a 1-arg wrapper nominal
+/// is `std.Option`: a direct `[elem]` slice or a candidate `slot<[elem]>` wrapper.
+priv enum ForeignSlicePtrShape {
+    Direct { elem: blood.TyId }
+    OptionCandidate { slot: blood.SlotPath, elem: blood.TyId }
+}
+
+priv fn foreign_slice_ptr_shape(types: blood.Types, ty: blood.TyId) -> Option<ForeignSlicePtrShape> {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return .None }
+    match types.nodes[idx] {
+        .Slice { elem } => .Some(.Direct { elem })
+        .Named { slot, args } => {
+            if args.len() != 1 { return .None }
+            let inner = blood.Ordinal.index(args[0])
+            if inner >= types.nodes.len() { return .None }
+            match types.nodes[inner] {
+                .Slice { elem } => .Some(.OptionCandidate { slot: slot.clone(), elem })
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// The element of a `[T]`, or of the `[T]` an `Option` holds, and whether it was the `Option`.
+priv fn foreign_slice_ptr_elem(env: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId) -> Option<(blood.TyId, bool)> {
+    match foreign_slice_ptr_shape(types, ty) {
+        .Some(.Direct { elem }) => .Some((elem, false))
+        .Some(.OptionCandidate { slot, elem }) => {
+            let .Some(target) = c_abi_row(env, row, slot) else { return .None }
+            if foreign_option(env, target) { .Some((elem, true)) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+/// A handle is lent by view or handed to C by `move` (a free op ends it); a `mut` one is the
+/// word C writes through a pointer the caller owns, which tags the caller's `Option` after it.
+priv fn foreign_handle_param(binder: blood.Binder, nullable: bool) -> compiler.CParam {
+    match binder {
+        blood.Binder.Mut => compiler.CParam.HandlePtr { nullable }
+        blood.Binder.View | blood.Binder.Move => compiler.CParam.Handle { nullable }
+    }
+}
+
+/// What C promotes through `...`: ints of 32 bits or more, `double`, and pointers.
+priv fn foreign_promoted(p: ForeignParam) -> bool {
+    match p { ForeignParam.C { param } => compiler.c_param_variadic_ok(param), ForeignParam.Record => false }
+}
+
+/// Shallow `TyNode` return-head verdict shared by `c_abi_ret_seen` and `foreign_ret_shape_scan`.
+/// `foreign_ret_head` returns `.None` for `.Named`, leaving nominal resolution to the caller.
+@derive(Copy)
+priv enum ForeignRetHead {
+    C { ret: compiler.CRet }
+    Refused { need: ForeignNeed }
+}
+
+priv fn foreign_ret_head(node: blood.TyNode) -> Option<ForeignRetHead> {
+    match node {
+        .Unit => .Some(.C { ret: .Void })
+        .Bool => .Some(.C { ret: .Int { scalar: .U8 } })
+        .Int => match foreign_scalar(node) {
+            .Some(scalar) => .Some(.C { ret: .Int { scalar } })
+            .None => .Some(.Refused { need: .Result })
+        }
+        .Float => match foreign_scalar(node) {
+            .Some(scalar) => .Some(.C { ret: .Float { scalar } })
+            .None => .Some(.Refused { need: .Result })
+        }
+        .Simd => .Some(.Refused { need: .Simd })
+        .Named => .None
+        .Never | .Str | .Param | .Slice | .Array | .Tuple | .Buf | .Fn | .Closure
+        | .View | .Mut | .Variant | .Infer => .Some(.Refused { need: .Result })
+    }
+}
+
+/// Shallow `std.Option<T>` return-payload shape shared by `c_abi_ret_seen` and
+/// `foreign_ret_shape_scan`. Returns `.None` when `ty` is out of bounds; `view str` yields
+/// `.Result` so `Option<view str>` keeps the string-guidance refusal.
+@derive(Copy)
+priv enum ForeignOptionRetShape {
+    Str
+    Named
+    Refused { need: ForeignNeed }
+}
+
+priv fn foreign_option_ret_shape(types: blood.Types, ty: blood.TyId) -> Option<ForeignOptionRetShape> {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return .None }
+    match types.nodes[idx] {
+        .Str => .Some(.Str)
+        .Named => .Some(.Named)
+        .View { elem } => .Some(.Refused {
+            need: if foreign_is_in(types, elem, .Str) { .Result } else { .OptionalResult },
+        })
+        .Unit | .Never | .Bool | .Int | .Float | .Param | .Slice | .Array | .Tuple
+        | .Simd | .Buf | .Fn | .Closure | .Mut | .Variant | .Infer => {
+            .Some(.Refused { need: .OptionalResult })
+        }
+    }
+}
+
+priv fn c_abi_ret_seen(env: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId, dir: CrossingDir, depth: u32, mut seen: ForeignWalk) -> ForeignRet fails { ForeignRefused } {
+    let refused = ForeignRefused { at: ForeignAt.Result, need: ForeignNeed.Result }
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { fail refused }
+    let t = types.nodes[idx]
+    match foreign_ret_head(t) {
+        .Some(.C { ret }) => .C { ret }
+        .Some(.Refused { need }) => fail ForeignRefused { at: .Result, need }
+        .None => {
+            let .Named { slot, args } = t else { fail refused }
+            let target = c_abi_target(env, row, slot, dir) ?? fail refused
+            let tsig = env.sig_view(target.to_u64())
+            if foreign_invalid_target_int(env, target) { fail refused }
+            if args.len() == 0 && tsig.generics.len() == 0 && tsig.node is blood.SigNode.Refined { base } {
+                if dir is CrossingDir.Extern { fail refused }
+                return c_abi_ret_seen(env, target, tsig.types, base, dir, foreign_deeper(depth) ?? fail refused, mut seen)?
+            }
+            if args.len() == 0 && foreign_target_int(env, target) is .Some((kind, signed)) {
+                if dir is CrossingDir.Callback { fail refused }
+                return ForeignRet.C { ret: compiler.CRet.TargetInt { kind, signed } }
+            }
+            if foreign_handle_at(env, target, args.len()) {
+                foreign_ptr_elem(env, target, row, types, args, ForeignAt.Result, mut seen)?
+                ForeignRet.C { ret: compiler.CRet.Handle { nullable: false } }
+            }
+            else if args.len() == 0 {
+                let is_rec = foreign_record_kind(env, target)
+                let ek: ForeignEnumKind = if is_rec { .None }
+                    else { foreign_enum_kind(env, target) }
+                if is_rec || ek is .Tagged {
+                    let fc = flat_row_seen(env, target, 0, foreign_ret_flow(dir), mut seen)
+                    if !flat_record_crosses(fc) {
+                        fail ForeignRefused { at: .Result, need: .Flat }
+                    }
+                    .Record
+                } else if ek is .Fieldless { scalar } {
+                    .C { ret: .Int { scalar } }
+                } else if ek is .OveralignedFieldless {
+                    fail ForeignRefused { at: .Result, need: .OveralignedEnum }
+                } else { fail refused }
+            } else if args.len() == 1 && foreign_option(env, target) {
+                let optional = ForeignRefused { at: .Result, need: .OptionalResult }
+                match foreign_option_ret_shape(types, args[0]) {
+                    .Some(.Str) => {
+                        if !(dir is .Extern) { fail refused }
+                        .C { ret: .NullableCStr }
+                    }
+                    .Some(.Named) => {
+                        let .Some((payload, pidx)) = foreign_option_payload(
+                            env, row, types, args[0], dir,
+                        ) else { fail optional }
+                        let .Named { args: inner, .. } = types.nodes[pidx] else { fail optional }
+                        if !foreign_handle_at(env, payload, inner.len()) { fail optional }
+                        foreign_ptr_elem(env, payload, row, types, inner, .Result, mut seen)?
+                        .C { ret: .Handle { nullable: true } }
+                    }
+                    .Some(.Refused { need }) => fail ForeignRefused { at: .Result, need }
+                    .None => fail optional
+                }
+            } else { fail refused }
+        }
+    }
+}
+
+/// `fails { E }` on a C call reads `errno` when the result is negative, into `E`'s one `i32`.
+priv fn foreign_errno(env: blood.Sigs, row: u32, fails: Vec<blood.SlotPath>, ret: ForeignRet) fails { ForeignRefused } {
+    let refused = ForeignRefused { at: ForeignAt.Failure, need: ForeignNeed.Errno }
+    if fails.len() != 1 { fail refused }
+    let signed = match ret {
+        ForeignRet.C { ret: r } => compiler.c_ret_supports_errno(r)
+        _ => false
+    }
+    if !signed { fail ForeignRefused { at: ForeignAt.Result, need: ForeignNeed.Errno } }
+    let e = foreign_row(env, row, fails[0]) ?? fail refused
+    let sig = env.sig_view(e.to_u64())
+    let ok = match sig.node {
+        blood.SigNode.Struct { fields, ownership } if !ownership.is_linear() => sig.generics.len() == 0 && fields.len() == 1 && foreign_is(env, e, fields[0].ty, blood.TyNode.Int { signed: true, bits: 32 })
+        _ => false
+    }
+    if !ok { fail refused }
+}
+

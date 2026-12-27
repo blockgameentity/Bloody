@@ -1,0 +1,579 @@
+/// Nominal peeling, bounded canonicalization (`CellCanon`) for recursive enum heap-cell
+/// detection (`enum_ty_has_cells`), and descendant cell/linear marking for `types.blood`.
+namespace blood.own;
+
+@derive(Copy)
+priv enum LinearShell { Struct, Enum }
+
+/// Result of peeling `Refined` wrappers off an `ArgKey` to its underlying nominal
+/// `Struct`/`Enum` in `tm_peel_nominal`; `Unresolved` is fail-closed, `None` is non-nominal.
+@derive(Copy)
+priv enum PeelNom { None, Unresolved, Nom { id: u32, row: u32 } }
+
+priv fn tm_peel_nominal(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, start: ArgKey) -> PeelNom {
+    let cur = start
+    for _ in 0..64 {
+        let a = try { tm_arg(dh, types, env, 0, m, cur.home, cur.ty)? } catch { blood.Unsupported { .. } => return PeelNom.Unresolved }
+        let table = m.keys[a.home.to_u64()].table
+        let ai = blood.Ordinal.index(a.ty)
+        if !(tm_shape_at(types, env, table, ai) is ShapeNode.Nominal) { return PeelNom.None }
+        let nid = try { tm_open(dh, types, env, 0, mut m, a)? } catch { blood.Unsupported { .. } => return PeelNom.Unresolved }
+        let nki = nid.to_u64()
+        let row = match m.keys[nki].table { TypeTable.Sig { row } => row, TypeTable.Body => return PeelNom.Unresolved }
+        let r = row.to_u64()
+        if r >= env.sig_count() { return PeelNom.Unresolved }
+        let sig = env.sig_view(r)
+        if m.keys[nki].args.len() != sig.generics.len() { return PeelNom.Unresolved }
+        match sig.node {
+            blood.SigNode.Struct | blood.SigNode.Enum => return PeelNom.Nom { id: nid, row }
+            blood.SigNode.Refined { base } => { cur = ArgKey { home: nid, ty: base } }
+            _ => return PeelNom.None
+        }
+    }
+    PeelNom.Unresolved
+}
+
+priv const CELL_OWNER_NONE: u64 = std.u64.MAX
+priv const CELL_OWNER_BODY: u64 = 0xffff_ffffu64
+priv const CELL_OWNER_TM_BASE: u64 = 0x8000_0000u64
+
+@derive(Eq, std.Hash)
+priv enum CanonTy {
+    Unit
+    Never
+    Bool
+    Int { signed: bool, bits: u8 }
+    Float { bits: u8 }
+    Str
+    Param { index: u32 }
+    Slice { elem: u32 }
+    Array { len: u32, elem: u32 }
+    Tuple { items: Vec<u32> }
+    Simd { lane: u32, width: u32 }
+    Buf { elem: u32 }
+    Fn { params: Vec<u64>, ret: u32 }
+    Closure { params: Vec<u64>, ret: u32, forwards_fails: bool }
+    View { elem: u32 }
+    Mut { elem: u32 }
+    Named { row: u32, args: Vec<u32> }
+}
+
+priv struct CellCanon {
+    priv nodes: Vec<CanonTy>
+    priv ids: Map<CanonTy, u32>
+    priv cache: Map<u64, u32>
+    priv inline_seen: Set<u64>
+    priv tm_args: Map<ArgKey, u32>
+    priv tm_frame_args: Map<u32, Vec<u32>>
+    priv cap: u64
+    priv steps: u64
+}
+
+priv fn cell_canon_new(cap: u64) -> CellCanon {
+    CellCanon { nodes: [], ids: Map.new(), cache: Map.new(), inline_seen: Set.new(), tm_args: Map.new(), tm_frame_args: Map.new(), cap, steps: 0u64 }
+}
+
+@inline
+priv fn cell_step(mut c: CellCanon) -> bool {
+    if c.steps >= MAX_CELL_CANON_STEPS { return false }
+    c.steps += 1
+    true
+}
+
+priv fn cell_binder_tag(b: blood.Binder) -> u64 {
+    match b {
+        blood.Binder.View => 0u64
+        blood.Binder.Mut => 1u64 << 32u64
+        blood.Binder.Move => 2u64 << 32u64
+    }
+}
+
+priv fn cell_ty_can_be_nominal(nodes: Vec<blood.TyNode>, ty: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(ty)
+    if i >= nodes.len() { return true }
+    match nodes[i] {
+        blood.TyNode.Named | blood.TyNode.Variant | blood.TyNode.Param | blood.TyNode.Infer => true
+        _ => false
+    }
+}
+
+priv fn cell_enum_has_candidate_field(nodes: Vec<blood.TyNode>, variants: Vec<blood.SigVariant>) -> bool {
+    for vi in 0..variants.len() {
+        for fi in 0..variants[vi].fields.len() {
+            if cell_ty_can_be_nominal(nodes, variants[vi].fields[fi].ty) { return true }
+        }
+    }
+    false
+}
+
+/// Whether `ty` is a leaf head type with zero outgoing inline layout edges under
+/// `nominal_edges(..., BeforeBoxing)` (scalars, `str`, slices, `view`/`mut`, `buf<T>`
+/// wrappers such as `Vec`/`Map`/`Box`, `Shared<T>`, `fn`, closures, and SIMD).
+priv fn cell_ty_is_leaf_node(nodes: Vec<blood.TyNode>, ty: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(ty)
+    if i >= nodes.len() { return false }
+    match nodes[i] {
+        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool
+        | blood.TyNode.Int | blood.TyNode.Float | blood.TyNode.Str
+        | blood.TyNode.Slice | blood.TyNode.Simd | blood.TyNode.Buf
+        | blood.TyNode.View | blood.TyNode.Mut
+        | blood.TyNode.Fn | blood.TyNode.Closure => true
+        _ => false
+    }
+}
+
+/// Whether every field of a struct has a leaf head type (`cell_ty_is_leaf_node`).
+priv fn cell_struct_is_leaf(nodes: Vec<blood.TyNode>, fields: Vec<blood.SigField>) -> bool {
+    for fi in 0..fields.len() {
+        if !cell_ty_is_leaf_node(nodes, fields[fi].ty) { return false }
+    }
+    true
+}
+
+@inline
+priv fn cell_row_sig(sigs: blood.Sigs, from_row: u32, slot: blood.SlotPath) -> Option<u32> {
+    let .Some(row) = blood.row_from(sigs, from_row, slot) else { return Option.None }
+    if row.to_u64() >= sigs.sig_count() { return Option.None }
+    Option.Some(row)
+}
+
+priv fn cell_canon_intern(mut c: CellCanon, move ty: CanonTy) -> Option<u32> {
+    if c.ids.get_cloned(ty) is Option.Some(id) { return Option.Some(id) }
+    if c.nodes.len() >= c.cap { return Option.None }
+    let id = c.nodes.len().to_u32()
+    c.nodes.push(ty.clone())
+    c.ids.insert(move ty, id)
+    Option.Some(id)
+}
+
+priv fn cell_canon_params(types: blood.Types, sigs: blood.Sigs, from_row: u32, env_args: Vec<u32>, params: Vec<blood.SigParam>, owner_key: u64, depth: u32, mut c: CellCanon) -> Option<Vec<u64>> {
+    let out: Vec<u64> = Vec.with_capacity(params.len())
+    for p in params {
+        let .Some(pt) = cell_canon_ty(types, sigs, from_row, env_args, p.ty, owner_key, depth, mut c) else { return Option.None }
+        out.push(cell_binder_tag(p.binder) | pt.to_u64())
+    }
+    Option.Some(out)
+}
+
+priv fn cell_canon_ty_in(types: blood.Types, sigs: blood.Sigs, from_row: u32, env_args: Vec<u32>, nodes: Vec<blood.TyNode>, i: u64, owner_key: u64, depth: u32, mut c: CellCanon) -> Option<u32> {
+    if i >= nodes.len() { return Option.None }
+    match nodes[i] {
+        blood.TyNode.Unit => cell_canon_intern(mut c, CanonTy.Unit)
+        blood.TyNode.Never => cell_canon_intern(mut c, CanonTy.Never)
+        blood.TyNode.Bool => cell_canon_intern(mut c, CanonTy.Bool)
+        blood.TyNode.Int { signed, bits } => cell_canon_intern(mut c, CanonTy.Int { signed, bits })
+        blood.TyNode.Float { bits } => cell_canon_intern(mut c, CanonTy.Float { bits })
+        blood.TyNode.Str => cell_canon_intern(mut c, CanonTy.Str)
+        blood.TyNode.Param { index } => {
+            if from_row == std.u32.MAX {
+                if index.to_u64() < env_args.len() { Option.Some(env_args[index.to_u64()]) }
+                else { cell_canon_intern(mut c, CanonTy.Param { index }) }
+            } else if index.to_u64() < env_args.len() {
+                Option.Some(env_args[index.to_u64()])
+            } else {
+                Option.None
+            }
+        }
+        blood.TyNode.Infer => Option.None
+        blood.TyNode.Slice { elem } => {
+            let .Some(ce) = cell_canon_ty(types, sigs, from_row, env_args, elem, owner_key, depth + 1, mut c) else { return Option.None }
+            cell_canon_intern(mut c, CanonTy.Slice { elem: ce })
+        }
+        blood.TyNode.Array { len, elem } => {
+            let .Some(ce) = cell_canon_ty(types, sigs, from_row, env_args, elem, owner_key, depth + 1, mut c) else { return Option.None }
+            cell_canon_intern(mut c, CanonTy.Array { len, elem: ce })
+        }
+        blood.TyNode.Tuple { items } => {
+            let citems: Vec<u32> = Vec.with_capacity(items.len())
+            for item in items {
+                let .Some(ci) = cell_canon_ty(types, sigs, from_row, env_args, item, owner_key, depth + 1, mut c) else { return Option.None }
+                citems.push(ci)
+            }
+            cell_canon_intern(mut c, CanonTy.Tuple { items: move citems })
+        }
+        blood.TyNode.Simd { lane, width } => {
+            let .Some(cl) = cell_canon_ty(types, sigs, from_row, env_args, lane, owner_key, depth + 1, mut c) else { return Option.None }
+            cell_canon_intern(mut c, CanonTy.Simd { lane: cl, width })
+        }
+        blood.TyNode.Buf { elem } => {
+            let .Some(ce) = cell_canon_ty(types, sigs, from_row, env_args, elem, owner_key, depth + 1, mut c) else { return Option.None }
+            cell_canon_intern(mut c, CanonTy.Buf { elem: ce })
+        }
+        blood.TyNode.Fn { params, ret } => {
+            let .Some(cp) = cell_canon_params(types, sigs, from_row, env_args, params, owner_key, depth + 1, mut c) else { return Option.None }
+            let .Some(cr) = cell_canon_ty(types, sigs, from_row, env_args, ret, owner_key, depth + 1, mut c) else { return Option.None }
+            cell_canon_intern(mut c, CanonTy.Fn { params: move cp, ret: cr })
+        }
+        blood.TyNode.Closure { params, ret, forwards_fails } => {
+            let .Some(cp) = cell_canon_params(types, sigs, from_row, env_args, params, owner_key, depth + 1, mut c) else { return Option.None }
+            let .Some(cr) = cell_canon_ty(types, sigs, from_row, env_args, ret, owner_key, depth + 1, mut c) else { return Option.None }
+            cell_canon_intern(mut c, CanonTy.Closure { params: move cp, ret: cr, forwards_fails })
+        }
+        blood.TyNode.View { elem } => {
+            let .Some(ce) = cell_canon_ty(types, sigs, from_row, env_args, elem, owner_key, depth + 1, mut c) else { return Option.None }
+            cell_canon_intern(mut c, CanonTy.View { elem: ce })
+        }
+        blood.TyNode.Mut { elem } => {
+            let .Some(ce) = cell_canon_ty(types, sigs, from_row, env_args, elem, owner_key, depth + 1, mut c) else { return Option.None }
+            cell_canon_intern(mut c, CanonTy.Mut { elem: ce })
+        }
+        blood.TyNode.Named { slot, args } => {
+            let .Some(row) = cell_row_sig(sigs, from_row, slot) else { return Option.None }
+            let sig = sigs.sig_view(row.to_u64())
+            if args.len() != sig.generics.len() { return Option.None }
+            let cargs: Vec<u32> = Vec.with_capacity(args.len())
+            for arg in args {
+                let .Some(ca) = cell_canon_ty(types, sigs, from_row, env_args, arg, owner_key, depth + 1, mut c) else { return Option.None }
+                cargs.push(ca)
+            }
+            if sig.node is blood.SigNode.Refined { base, .. } {
+                cell_canon_ty(types, sigs, row, cargs, base, CELL_OWNER_NONE, depth + 1, mut c)
+            } else {
+                cell_canon_intern(mut c, CanonTy.Named { row, args: move cargs })
+            }
+        }
+        blood.TyNode.Variant { slot, .. } => {
+            let .Some(row) = cell_row_sig(sigs, from_row, slot) else { return Option.None }
+            let sig = sigs.sig_view(row.to_u64())
+            if sig.generics.len() != 0 { return Option.None }
+            if sig.node is blood.SigNode.Refined { base, .. } {
+                cell_canon_ty(types, sigs, row, [], base, CELL_OWNER_NONE, depth + 1, mut c)
+            } else {
+                cell_canon_intern(mut c, CanonTy.Named { row, args: [] })
+            }
+        }
+    }
+}
+
+priv fn cell_canon_ty(types: blood.Types, sigs: blood.Sigs, from_row: u32, env_args: Vec<u32>, ty: blood.TyId, owner_key: u64, depth: u32, mut c: CellCanon) -> Option<u32> {
+    if depth > MAX_TYPE_DEPTH || !cell_step(mut c) { return Option.None }
+    let i = blood.Ordinal.index(ty)
+    if owner_key != CELL_OWNER_NONE {
+        if c.cache.get_cloned((owner_key << 32u64) | i) is Option.Some(hit) { return Option.Some(hit) }
+    }
+    let res = if from_row == std.u32.MAX {
+        cell_canon_ty_in(types, sigs, from_row, env_args, types.nodes, i, owner_key, depth, mut c)
+    } else {
+        let r = from_row.to_u64()
+        if r >= sigs.sig_count() { Option.None }
+        else { let sig = sigs.sig_view(r); cell_canon_ty_in(types, sigs, from_row, env_args, sig.types.nodes, i, owner_key, depth, mut c) }
+    }
+    if owner_key != CELL_OWNER_NONE {
+        if res is Option.Some(id) { c.cache.insert((owner_key << 32u64) | i, id) }
+    }
+    res
+}
+
+priv fn cell_canon_tm_frame(types: blood.Types, sigs: blood.Sigs, m: TypeMemo, home: u32, depth: u32, mut c: CellCanon) -> Option<Vec<u32>> {
+    if depth > MAX_TYPE_DEPTH || !cell_step(mut c) { return Option.None }
+    if c.tm_frame_args.get_cloned(home) is Option.Some(hit) { return Option.Some(hit) }
+    let k = home.to_u64()
+    if k >= m.keys.len() { return Option.None }
+    let env_args: Vec<u32> = Vec.with_capacity(m.keys[k].args.len())
+    for sub in m.keys[k].args {
+        let .Some(cs) = cell_canon_tm_arg(types, sigs, m, sub, depth + 1, mut c) else { return Option.None }
+        env_args.push(cs)
+    }
+    c.tm_frame_args.insert(home, env_args.clone())
+    Option.Some(env_args)
+}
+
+priv fn cell_canon_tm_arg(types: blood.Types, sigs: blood.Sigs, m: TypeMemo, a: ArgKey, depth: u32, mut c: CellCanon) -> Option<u32> {
+    if depth > MAX_TYPE_DEPTH || !cell_step(mut c) { return Option.None }
+    if c.tm_args.get_cloned(a) is Option.Some(hit) { return Option.Some(hit) }
+    let k = a.home.to_u64()
+    if k >= m.keys.len() { return Option.None }
+    let from_row: u32 = match m.keys[k].table { TypeTable.Body => std.u32.MAX, TypeTable.Sig { row } => row }
+    let no_args = m.keys[k].args.len() == 0
+    let okey: u64 = if from_row == std.u32.MAX && no_args { CELL_OWNER_BODY } else if k < 0x7fff_ffffu64 { CELL_OWNER_TM_BASE | k } else { CELL_OWNER_NONE }
+    let res = if no_args {
+        cell_canon_ty(types, sigs, from_row, [], a.ty, okey, depth + 1, mut c)
+    } else {
+        let .Some(env_args) = cell_canon_tm_frame(types, sigs, m, a.home, depth, mut c) else { return Option.None }
+        cell_canon_ty(types, sigs, from_row, env_args, a.ty, okey, depth + 1, mut c)
+    }
+    if res is Option.Some(id) { c.tm_args.insert(a, id) }
+    res
+}
+
+/// Walks an already-canonicalized type ID through `Tuple`/`Array` and pushes each
+/// reachable non-leaf nominal onto `work`. Returns `true` if `target_cid` is hit or malformed.
+priv fn cell_push_inline_cid(sigs: blood.Sigs, start: u32, mut c: CellCanon, mut work: Vec<u32>, mut seen: Set<u32>, target_cid: u32) -> bool {
+    let cwork: Vec<u32> = [start]
+    while cwork.len() > 0 {
+        if !cell_step(mut c) { return true }
+        let cur = cwork.pop() ?? break
+        if cur == target_cid { return true }
+        let cu = cur.to_u64()
+        if cu >= c.nodes.len() { return true }
+        if !seen.insert(cur) { continue }
+        match c.nodes[cu] {
+            CanonTy.Named { row, .. } => {
+                let r = row.to_u64()
+                if r >= sigs.sig_count() { return true }
+                let sig = sigs.sig_view(r)
+                match sig.node {
+                    blood.SigNode.Struct { fields, .. } => {
+                        if !cell_struct_is_leaf(sig.types.nodes, fields) { work.push(cur) }
+                    }
+                    blood.SigNode.Enum => work.push(cur)
+                    _ => ()
+                }
+            }
+            CanonTy.Tuple { items } => { for item in items { cwork.push(item) } }
+            CanonTy.Array { elem, .. } => cwork.push(elem)
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Read-only type tables, substitution environment, and target enum ID shared across
+/// `cell_push_inline_ty` and `cell_push_inline_ty_in` for one canonical owner node.
+@derive(Copy)
+priv struct CellInlineCtx {
+    priv types: view blood.Types
+    priv sigs: view blood.Sigs
+    priv env_args: view Vec<u32>
+    priv owner_key: u64
+    priv from_row: u32
+    priv target_cid: u32
+}
+
+priv fn cell_push_inline_ty_in(ctx: CellInlineCtx, nodes: Vec<blood.TyNode>, ty: blood.TyId, i: u64, depth: u32, mut c: CellCanon, mut work: Vec<u32>, mut seen: Set<u32>) -> bool {
+    if i >= nodes.len() { return true }
+    if cell_ty_is_leaf_node(nodes, ty) { return false }
+    match nodes[i] {
+        blood.TyNode.Infer => true
+        blood.TyNode.Param { index } => {
+            if ctx.from_row == std.u32.MAX { false }
+            else if index.to_u64() >= ctx.env_args.len() { true }
+            else { cell_push_inline_cid(ctx.sigs, ctx.env_args[index.to_u64()], mut c, mut work, mut seen, ctx.target_cid) }
+        }
+        blood.TyNode.Tuple { items } => {
+            for item in items {
+                if cell_push_inline_ty(ctx, item, depth + 1, mut c, mut work, mut seen) { return true }
+            }
+            false
+        }
+        blood.TyNode.Array { elem, .. } => {
+            cell_push_inline_ty(ctx, elem, depth + 1, mut c, mut work, mut seen)
+        }
+        blood.TyNode.Named { slot, args } => {
+            let .Some(row) = cell_row_sig(ctx.sigs, ctx.from_row, slot) else { return true }
+            let sig = ctx.sigs.sig_view(row.to_u64())
+            if args.len() != sig.generics.len() { return true }
+            match sig.node {
+                blood.SigNode.Struct { fields, .. } => {
+                    if cell_struct_is_leaf(sig.types.nodes, fields) { return false }
+                    let .Some(cid) = cell_canon_ty(ctx.types, ctx.sigs, ctx.from_row, ctx.env_args, ty, ctx.owner_key, depth, mut c) else { return true }
+                    if seen.insert(cid) { work.push(cid) }
+                    false
+                }
+                blood.SigNode.Enum => {
+                    let .Some(cid) = cell_canon_ty(ctx.types, ctx.sigs, ctx.from_row, ctx.env_args, ty, ctx.owner_key, depth, mut c) else { return true }
+                    if cid == ctx.target_cid { return true }
+                    if seen.insert(cid) { work.push(cid) }
+                    false
+                }
+                blood.SigNode.Refined => {
+                    let .Some(cid) = cell_canon_ty(ctx.types, ctx.sigs, ctx.from_row, ctx.env_args, ty, ctx.owner_key, depth, mut c) else { return true }
+                    cell_push_inline_cid(ctx.sigs, cid, mut c, mut work, mut seen, ctx.target_cid)
+                }
+                _ => false
+            }
+        }
+        blood.TyNode.Variant { slot, .. } => {
+            let .Some(row) = cell_row_sig(ctx.sigs, ctx.from_row, slot) else { return true }
+            let sig = ctx.sigs.sig_view(row.to_u64())
+            if sig.generics.len() != 0 { return true }
+            let .Some(cid) = cell_canon_ty(ctx.types, ctx.sigs, ctx.from_row, ctx.env_args, ty, ctx.owner_key, depth, mut c) else { return true }
+            cell_push_inline_cid(ctx.sigs, cid, mut c, mut work, mut seen, ctx.target_cid)
+        }
+        _ => true
+    }
+}
+
+priv fn cell_push_inline_ty(ctx: CellInlineCtx, ty: blood.TyId, depth: u32, mut c: CellCanon, mut work: Vec<u32>, mut seen: Set<u32>) -> bool {
+    if depth > MAX_TYPE_DEPTH || !cell_step(mut c) { return true }
+    let i = blood.Ordinal.index(ty)
+    if ctx.owner_key != CELL_OWNER_NONE {
+        if !c.inline_seen.insert((ctx.owner_key << 32u64) | i) { return false }
+    }
+    if ctx.from_row == std.u32.MAX {
+        cell_push_inline_ty_in(ctx, ctx.types.nodes, ty, i, depth, mut c, mut work, mut seen)
+    } else {
+        let r = ctx.from_row.to_u64()
+        if r >= ctx.sigs.sig_count() { true }
+        else { let sig = ctx.sigs.sig_view(r); cell_push_inline_ty_in(ctx, sig.types.nodes, ty, i, depth, mut c, mut work, mut seen) }
+    }
+}
+
+/// Checks whether the canonical enum instance `target_cid` (`target_row` with `target_args`) has
+/// a direct nominal variant field `r` (matching `compiler.recurses_into`) that can reach
+/// `target_cid` along inline layout edges (`nominal_edges(..., BeforeBoxing)`). Because
+/// `target_cid -> r` already exists in the canonical nominal graph, `r` and `target_cid` share a
+/// cyclic SCC (`sz >= 2` or self-loop `r == target_cid`) iff `target_cid` is reachable from `r`.
+priv fn cell_enum_has_cells_with_cid(types: blood.Types, sigs: blood.Sigs, target_row: u32, target_args: Vec<u32>, target_cid: u32, mut c: CellCanon) -> bool {
+    let tr = target_row.to_u64()
+    let work: Vec<u32> = []
+    let seen = Set.new<u32>()
+    let tsig = sigs.sig_view(tr)
+    match tsig.node {
+        blood.SigNode.Enum { variants, .. } => {
+            for vi in 0..variants.len() {
+                for fi in 0..variants[vi].fields.len() {
+                    if !cell_step(mut c) { return true }
+                    let fty = variants[vi].fields[fi].ty
+                    if !cell_ty_can_be_nominal(tsig.types.nodes, fty) { continue }
+                    let .Some(fcid) = cell_canon_ty(types, sigs, target_row, target_args, fty, target_cid.to_u64(), 0u32, mut c) else { return true }
+                    if fcid == target_cid { return true }
+                    if c.nodes[fcid.to_u64()] is CanonTy.Named { row: r, .. } {
+                        let ru = r.to_u64()
+                        if ru >= sigs.sig_count() { return true }
+                        let rsig = sigs.sig_view(ru)
+                        let push = match rsig.node {
+                            blood.SigNode.Struct { fields, .. } => !cell_struct_is_leaf(rsig.types.nodes, fields)
+                            blood.SigNode.Enum => true
+                            _ => false
+                        }
+                        if push && seen.insert(fcid) { work.push(fcid) }
+                    }
+                }
+            }
+        }
+        _ => return false
+    }
+    while work.len() > 0 {
+        if !cell_step(mut c) { return true }
+        let cid = work.pop() ?? break
+        let (frow, fargs): (u32, Vec<u32>) = match c.nodes[cid.to_u64()] {
+            CanonTy.Named { row, args } => (row, args.clone())
+            _ => continue
+        }
+        let fr = frow.to_u64()
+        if fr >= sigs.sig_count() { return true }
+        let okey = cid.to_u64()
+        let fsig = sigs.sig_view(fr)
+        let ictx = CellInlineCtx { types, sigs, env_args: fargs, owner_key: okey, from_row: frow, target_cid }
+        match fsig.node {
+            blood.SigNode.Struct { fields, .. } => {
+                for fi in 0..fields.len() {
+                    if cell_push_inline_ty(ictx, fields[fi].ty, 0u32, mut c, mut work, mut seen) { return true }
+                }
+            }
+            blood.SigNode.Enum { variants: ev, .. } => {
+                for vi in 0..ev.len() {
+                    for fi in 0..ev[vi].fields.len() {
+                        if cell_push_inline_ty(ictx, ev[vi].fields[fi].ty, 0u32, mut c, mut work, mut seen) { return true }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv enum EnumCandidateKind { EnumOnly, EnumOrRefined }
+
+priv fn cell_sig_has_enum_candidate(sigs: blood.Sigs, row: u64, kind: EnumCandidateKind) -> bool {
+    let sig = sigs.sig_view(row)
+    match sig.node {
+        blood.SigNode.Enum { variants, .. } => cell_enum_has_candidate_field(sig.types.nodes, variants)
+        blood.SigNode.Refined => kind is EnumCandidateKind.EnumOrRefined
+        _ => false
+    }
+}
+
+priv fn cell_resolve_row_arity(sigs: blood.Sigs, slot: blood.SlotPath, arity: u64) -> Option<u32> {
+    let row = cell_row_sig(sigs, std.u32.MAX, slot) ?? return Option.None
+    if sigs.sig_view(row.to_u64()).generics.len() != arity { return Option.None }
+    Option.Some(row)
+}
+
+/// Whether body type `ty` is an enum with at least one recursive heap-cell variant
+/// (`compiler.is_cell`, matching `nominal_edges(..., BeforeBoxing)`). Structural canonicalization
+/// unifies identical instantiations across `Body` and `Sig` tables (e.g. `W<N>` or
+/// `Option<ServiceRefusal>`) while keeping distinct instantiations (e.g. `Option<A>` vs
+/// `Option<B>`) separate. Fails closed (`true`) on unresolved types, inference variables, or when
+/// `MAX_CELL_CANON_NODES` is exceeded.
+pub fn enum_ty_has_cells(types: blood.Types, sigs: blood.Sigs, ty: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(ty)
+    if i >= types.nodes.len() { return true }
+    let row: u32 = match types.nodes[i] {
+        blood.TyNode.Infer => return true
+        blood.TyNode.Named { slot, args } => {
+            let .Some(row) = cell_resolve_row_arity(sigs, slot, args.len()) else { return true }
+            row
+        }
+        blood.TyNode.Variant { slot, .. } => {
+            let .Some(row) = cell_resolve_row_arity(sigs, slot, 0u64) else { return true }
+            row
+        }
+        _ => return false
+    }
+    if !cell_sig_has_enum_candidate(sigs, row.to_u64(), EnumCandidateKind.EnumOrRefined) { return false }
+    let c = cell_canon_new(MAX_CELL_CANON_NODES)
+    let .Some(tcid) = cell_canon_ty(types, sigs, std.u32.MAX, [], ty, CELL_OWNER_BODY, 0u32, mut c) else { return true }
+    let (trow, targs): (u32, Vec<u32>) = match c.nodes[tcid.to_u64()] {
+        CanonTy.Named { row: er, args } => (er, args.clone())
+        _ => return false
+    }
+    let tru = trow.to_u64()
+    if tru >= sigs.sig_count() { return true }
+    if !cell_sig_has_enum_candidate(sigs, tru, EnumCandidateKind.EnumOnly) { return false }
+    cell_enum_has_cells_with_cid(types, sigs, trow, targs, tcid, mut c)
+}
+
+priv fn tm_enum_has_cells_compute(types: blood.Types, env: blood.Sigs, m: TypeMemo, enum_id: u32) -> bool {
+    let ki = enum_id.to_u64()
+    if ki >= m.keys.len() { return true }
+    let target_row = match m.keys[ki].table { TypeTable.Sig { row } => row, TypeTable.Body => return false }
+    let tr = target_row.to_u64()
+    if tr >= env.sig_count() { return true }
+    let tsig = env.sig_view(tr)
+    if m.keys[ki].args.len() != tsig.generics.len() { return true }
+    if !cell_sig_has_enum_candidate(env, tr, EnumCandidateKind.EnumOnly) { return false }
+    let c = cell_canon_new(MAX_CELL_CANON_NODES)
+    let .Some(targs) = cell_canon_tm_frame(types, env, m, enum_id, 0u32, mut c) else { return true }
+    let .Some(tcid) = cell_canon_intern(mut c, CanonTy.Named { row: target_row, args: targs.clone() }) else { return true }
+    cell_enum_has_cells_with_cid(types, env, target_row, targs, tcid, mut c)
+}
+
+/// Memoized per-`TypeMemo` wrapper over `tm_enum_has_cells_compute`.
+priv fn tm_enum_has_cells(types: blood.Types, env: blood.Sigs, mut m: TypeMemo, enum_id: u32) -> bool {
+    if m.cell_enums.get_cloned(enum_id) is Option.Some(cached) { return cached }
+    let res = tm_enum_has_cells_compute(types, env, m, enum_id)
+    m.cell_enums.insert(enum_id, res)
+    res
+}
+
+priv fn ty_is_cell_enum(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, ty: blood.TyId) -> bool {
+    match tm_peel_nominal(dh, types, env, mut m, ArgKey { home: 0u32, ty }) {
+        PeelNom.Nom { id, row } => row.to_u64() < env.sig_count() && { let sig = env.sig_view(row.to_u64()); sig.node is blood.SigNode.Enum } && tm_enum_has_cells(types, env, mut m, id)
+        PeelNom.Unresolved => true
+        PeelNom.None => false
+    }
+}
+
+@derive(Copy)
+priv enum DescendantMark { Cell, Linear(LinearShell) }
+
+priv fn mark_descendants(mut tree: OwnPathTree, base: OwnPathId, mark: DescendantMark) {
+    let work: Vec<OwnPathId> = []
+    for c in tree.child_lists[blood.Ordinal.index(base)] { work.push(c) }
+    while work.len() > 0 {
+        let cur = work.pop() ?? break
+        let ci = blood.Ordinal.index(cur)
+        match mark {
+            DescendantMark.Cell => tree.paths[ci].cell_ancestor = true
+            DescendantMark.Linear(shell) => {
+                tree.paths[ci].linear_ancestor = true
+                if shell is LinearShell.Enum { tree.paths[ci].linear_enum_ancestor = true }
+            }
+        }
+        for c in tree.child_lists[ci] { work.push(c) }
+    }
+}

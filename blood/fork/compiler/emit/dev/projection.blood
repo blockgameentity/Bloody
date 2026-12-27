@@ -1,0 +1,1155 @@
+/// A BIR link verifies the complete closure, including units destined for
+/// LLVM. The direct worker supplies each function's compact type and symbol
+/// environment; no second function representation is built for the linker.
+namespace blood.emit;
+
+priv struct DevClosure {
+    priv optimized: Set<blood.link.UnitId> = Set.new()
+    priv companion: Map<blood.link.UnitId, str> = Map.new()
+    priv owner: Map<blood.link.UnitId, str> = Map.new()
+    /// Units that passed `dev_checked_closure`'s full `link_bir_named` check (`UnitFaults.Refuse`),
+    /// keyed by `content` and bound to `dev_verified_unit_digest_into`.
+    priv verified: Map<blood.Hash, blood.Hash> = Map.new()
+    priv decline: str = ""
+    priv simple_main: bool = false
+    priv simple_main_ret_u8: bool = false
+    priv simple_main_no_site: bool = false
+}
+
+priv const DEV_VERIFIED_UNIT_DOMAIN: str = "b2.emit.dev-verified-unit.v1"
+priv const DEV_VERIFIED_UNIT_CV: [u32; 8] = std.hash.derive_key_cv_short(DEV_VERIFIED_UNIT_DOMAIN)
+
+priv fn dev_verified_unit_digest_into(
+    id: blood.link.UnitId,
+    content: blood.Hash,
+    u: blood.Unit,
+    unit_refs: Vec<Option<blood.Hash>>,
+    refs: Vec<Option<blood.link.DefRef>>,
+    mut buf: Vec<u8>,
+) -> blood.Hash {
+    buf.clear()
+    bind.Pack.pack(id, mut buf.items)
+    bind.Pack.pack(content, mut buf.items)
+    bind.Pack.pack(emit_unit_content_digest(u), mut buf.items)
+    bind.Pack.pack(u.refs, mut buf.items)
+    bind.Pack.pack(unit_refs, mut buf.items)
+    bind.Pack.pack(refs, mut buf.items)
+    emit_digest_cv(DEV_VERIFIED_UNIT_CV, buf.view_of())
+}
+
+priv fn dev_unit_closure_verified_into(check: DevClosure, u: DirectFnUnit, mut buf: Vec<u8>) -> bool {
+    match check.verified.lookup(u.content) {
+        .Some(want) => dev_verified_unit_digest_into(u.id, u.content, u.unit, u.unit_refs, u.refs, mut buf) == want
+        .None => false
+    }
+}
+
+priv fn dev_test_roots(prog: blood.query.ClosedBundle) -> Set<blood.link.UnitId> {
+    let roots = Set.new<blood.link.UnitId>()
+    match prog.entry {
+        .Main { entry_unit, .. } => { roots.insert(prog.units[entry_unit].id); () }
+        .Tests { cases, .. } => for test_case in cases { roots.insert(test_case.unit_id); () }
+        .Exports => ()
+    }
+    roots
+}
+
+/// Routing metadata for a *sealed* graph diff, optionally matching units against `layer1`.
+/// Do not link every frame in order to discover that only a handful of readers have changed.
+priv fn dev_closure_labels_with(prog: blood.query.ClosedBundle, layer1: Option<Layer1Index>) -> DevClosure fails { EmitFault } {
+    if prog.entry is .Main { entry_unit, .. } && entry_unit >= prog.units.len() {
+        fail EmitFault.BodyGap { item: "entry", reason: "unknown entry unit" }
+    }
+    let labels = emit_program_label_map(prog)
+    let roots = dev_test_roots(prog)
+    let blames = emit_entry_blames(prog, labels)?
+    let check = DevClosure { owner: Map.with_capacity(prog.units.len()) }
+    let label_vals = labels.values_view()
+    for i in 0..prog.units.len() {
+        let u = prog.units[i]
+        let id = u.id
+        check.owner.insert(id, blames[i].text.clone())
+        if !roots.contains(id) && labels.index_of_opt(id) is .Some(li) && (label_vals[li].starts_with("std.") || label_vals[li].starts_with("priv.std_")) {
+            match layer1 {
+                .None => { let _ = check.optimized.insert(id) }
+                .Some(l1) => {
+                    let sym = emit_unit_syms(id, labels)?.fn_sym
+                    let raw = compiler.sym_ident(compiler.unit_sym_text(sym))
+                    if l1.units.get_cloned(raw) == .Some(u.content) {
+                        let _ = check.optimized.insert(id)
+                    }
+                }
+            }
+        }
+    }
+    check
+}
+
+/// Required for every cold publish, including a miss after a graph diff.
+priv fn dev_checked_closure(prog: blood.query.ClosedBundle, move check: DevClosure) -> DevClosure fails { EmitFault } {
+    let (first, abi) = match prog.entry {
+        .Main { entry_unit, .. } => (entry_unit, compiler.EntryAbi.Program)
+        .Tests { dispatch_unit, .. } => (dispatch_unit, compiler.EntryAbi.Report)
+        .Exports => return DevClosure { decline: "library" }
+    }
+    if first >= prog.units.len() { fail EmitFault.BodyGap { item: "entry", reason: "unknown entry unit" } }
+    let verify_cap = if prog.units.len() > check.optimized.len() { prog.units.len() - check.optimized.len() } else { 0u64 }
+    check.verified = Map.with_capacity(verify_cap)
+    let entry = prog.units[first].unit.id
+    let units: Vec<blood.link.LinkUnit> = [u.unit.clone() for u in prog.units]
+    let consts: Vec<blood.Baked> = [c.baked.clone() for c in prog.consts]
+    let rt: Vec<blood.link.RtBinding> = [blood.link.RtBinding { name: r.name.clone(), id: prog.units[r.unit_index].content } for r in prog.runtime]
+    let linked = try {
+        blood.link.link_bir_named(units, prog.sigs, consts, [], rt, prog.target, abi, .Some(entry), .AllowWithProof, .Refuse, .Require, prog.nominal_keys)?
+    } catch {
+        compiler.InvalidBir { rule } => fail EmitFault.BodyGap { item: "dev", reason: "invalid BIR: rule ${compiler.rule_code(rule)}" }
+        std.Malformed { at } => fail EmitFault.Malformed { item: "dev", at }
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: "dev", reason }
+        blood.link.RtMissing { names, .. } => return DevClosure { decline: "missing runtime: ${std.text.join(names, ", ")}" }
+        blood.Unsupported { rule, .. } => return DevClosure { decline: "link rule $rule" }
+    }
+    let m = linked.wire.module
+    if linked.frames.len() != units.len() || m.functions.len() != units.len() { fail EmitFault.BodyGap { item: "dev", reason: "incomplete function frames" } }
+    let targets = Set.new<u32>()
+    for row in m.functions {
+        for block in row.function.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    .CCall { sig, .. } => for callback in sig.callbacks {
+                        if callback.target is .Some(code) { targets.insert(code); () }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    let const_by_hash = Map.with_capacity<blood.Hash, blood.link.UnitId>(prog.consts.len())
+    for c in prog.consts { const_by_hash.insert(c.baked.def, c.id) }
+    // link_bir_named moves the entry to slot zero and preserves all other
+    // rows in order. Ownership and the relocation frame must agree per row.
+    let vbuf: Vec<u8> = []
+    for i in 0..m.functions.len() {
+        let index = if i == 0 { first } else if i <= first { i - 1 } else { i }
+        let unit = prog.units[index]
+        let f = m.functions[i].function
+        if linked.frames[i].len() == 0 || f.counted is .None {
+            let label = check.owner.get(unit.id) ?? ""
+            fail EmitFault.BodyGap { item: label, reason: "missing solved function frame" }
+        }
+        if i == 0 && abi is .Program && f.params.len() == 0u64 && f.fails is .None && f.return_type.to_u64() < m.types.len() {
+            match m.types[f.return_type.to_u64()] {
+                .Unit => {
+                    check.simple_main = true
+                    check.simple_main_ret_u8 = false
+                }
+                .Scalar { scalar: .U8 } => {
+                    check.simple_main = true
+                    check.simple_main_ret_u8 = true
+                }
+                _ => ()
+            }
+        }
+        if dev_route_gap(f) is .Some(why) {
+            let label = check.owner.get(unit.id) ?? ""
+            return DevClosure { decline: "$why: $label" }
+        }
+        if check.optimized.contains(unit.id) { continue }
+        if targets.contains(f.def) {
+            let _ = check.companion.insert(unit.id, "C callback target")
+        } else if unit.unit.id == unit.content {
+            let refs = emit_unit_refs_with(unit.unit, prog, const_by_hash)
+            let _ = check.verified.insert(unit.content, dev_verified_unit_digest_into(unit.id, unit.content, unit.unit.unit, unit.unit.refs, refs, mut vbuf))
+        }
+    }
+    if check.simple_main {
+        let rc_cache = Map.new<blood.link.UnitId, ResolvedCallee>()
+        let rc = emit_resolve_callee_with(prog, first, const_by_hash, mut rc_cache)?
+        check.simple_main_no_site = !rc.abi.caller_site && rc.abi.params.len() == 0u64 && rc.failure is .None
+    }
+    check
+}
+
+/// The `UnitCallee.syms.unit_name` spelling of a unit id, used to match projected callees against
+/// the step cone without remapping local def indices.
+pub fn dev_step_cone_unit_name(id: blood.link.UnitId) -> str {
+    match id {
+        blood.link.UnitId.Symbol { sym } => "fn_${compiler.symbol_hex(sym, compiler.FN_HEX_DIGITS)}"
+        blood.link.UnitId.Content { .. } => ""
+    }
+}
+
+/// Lowering side of the step-cone rule: any callee in `cone_names` (counted, or an uncounted
+/// body marked `step_impure` because it can reach counted code) may touch the shared step
+/// counter, so its frozen summary and the input's own hoisted declaration claim nothing,
+/// matching `compiler/emit/shard/plan/scan.blood`'s cleared frozen table.
+pub fn dev_clear_step_cone_input(mut input: compiler.UnitInput, cone_names: Set<str>) {
+    for callee in mut input.callees {
+        if cone_names.contains(callee.syms.unit_name) {
+            callee.memory = .Impure
+            callee.willreturn = false
+        }
+    }
+    if !(input.steps is .Off) || cone_names.contains(input.self_sym.unit_name) {
+        input.decl_attrs = ""
+    }
+}
+
+/// Clear step-impure callee summaries and counted or step-impure units' hoisted declarations
+/// across `inputs` in place, skipping the mutable traversal when `cone_names` is empty and
+/// every settled input is `StepCount.Off`.
+pub fn dev_clear_step_cone_selection(
+    move inputs: Map<blood.Hash, (compiler.UnitInput, bool)>,
+    cone_names: Set<str>
+) -> Map<blood.Hash, (compiler.UnitInput, bool)> {
+    let needs_clear = cone_names.len() > 0 || for pair in inputs.values_view() {
+        if !(pair.0.steps is compiler.StepCount.Off) { break true }
+    } else { false }
+    if !needs_clear { return move inputs }
+    inputs.for_each_mut(|_key: blood.Hash, mut pair: (compiler.UnitInput, bool)| -> () {
+        dev_clear_step_cone_input(mut pair.0, cone_names)
+    })
+    move inputs
+}
+
+priv fn dev_native_site(owner: str, src: Option<compiler.UnitSource>) -> compiler.NativeSite {
+    let site = compiler.NativeSite { owner: owner.clone() }
+    let .Some(s) = src else { return site }
+    if s.file == "" { return site }
+    let path = compiler.sanitize_profile_path(s.file)
+    if path == "" { return site }
+    if s.line != 0 { site.fallback = "$path:${s.line}" }
+    for i in 0..s.expr_locs.len() {
+        let (line, _) = compiler.profile_origin_loc(src, .Some(i.to_u32()))
+        if line != 0 { site.locations.insert(i.to_u32(), "$path:$line") }
+    }
+    site
+}
+
+priv fn dev_sites(owner: str, src: Option<compiler.UnitSource>) -> compiler.NativeProgram {
+    let base = dev_native_site(owner, src)
+    compiler.NativeProgram { owner: base.owner, locations: base.locations, fallback: base.fallback }
+}
+
+priv const DEV_LEAF_MAX_PER_CALLER: u64 = 16u64
+
+priv struct DevLeafPool {
+    priv cands: Vec<blood.link.DirectLeafCandidate> = []
+    priv calls: Vec<Vec<blood.link.UnitId>> = []
+    priv owners: Vec<str> = []
+    priv sources: Vec<Option<compiler.UnitSource>> = []
+    priv by_id: Map<blood.link.UnitId, u64> = Map.new()
+}
+
+/// Tighter packed-BIR cap for dev-mode serial leaf scanning: `dev_build_leaf_pool` discards bodies
+/// past `INLINE_ALWAYS_MAX_INSTS` / `INLINE_MAX_SLOTS`, so 16–64 KiB release `@inline(always)` units
+/// should be skipped without decoding.
+priv const DEV_LEAF_MAX_BODY_BYTES: u64 = 16384u64
+
+priv fn dev_build_leaf_pool(ctx: DirectWorkerCtx, work: Vec<DevWork>) -> DevLeafPool {
+    let pool = DevLeafPool {}
+    if work.len() <= 1u64 { return pool }
+    for w in work {
+        if w.settled is .Some || w.unit.unit.body.len() > DEV_LEAF_MAX_BODY_BYTES || !emit_direct_leaf_prefilter(w.unit) { continue }
+        if pool.by_id.contains(w.unit.id) { continue }
+        let const_u8 = blood.link.rt_refs_const_u8_slices(w.unit.refs.view_of(), ctx.env.const_by_id)
+        let .Some(dec) = (try emit_decode_fn_unit_consts(w.unit.content, w.unit.unit, w.unit.unit_refs, move w.unit.refs.clone(), ctx.rt_by_name, const_u8.view_of())).ok() else { continue }
+        if dec.process is .Used { continue }
+        let f = dec.function
+        if f.cold || f.inline_never || f.target_features != 0u16 || !(f.budget is .None) || f.uses_arena || !(f.export_name is .None)
+            || f.signal_safe || !(f.fails is .None) || f.counted is .None
+            || f.slots.len() > INLINE_MAX_SLOTS
+            || compiler.checks_contract(f)
+            || f.wired.len() != 0u64 || f.needs.len() != 0u64 || f.call_caps.len() != 0u64
+        {
+            continue
+        }
+        let max_b = if f.always_inline { INLINE_ALWAYS_MAX_BLOCKS } else { INLINE_MAX_BLOCKS }
+        let max_i = if f.always_inline { INLINE_ALWAYS_MAX_INSTS } else { INLINE_MAX_INSTS }
+        if f.blocks.len() == 0u64 || f.blocks.len() > max_b { continue }
+        let total_i: u64 = 0u64
+        let too_big = false
+        for blk in f.blocks {
+            total_i += blk.insts.len()
+            if total_i > max_i { too_big = true; break }
+        }
+        if too_big || !blood.link.direct_leaf_eligible(f, dec.types) || dev_route_gap(f) is .Some { continue }
+        let calls = blood.link.direct_fn_call_targets(f, dec.refs)
+        let cand = blood.link.DirectLeafCandidate { id: w.unit.id, function: dec.function, refs: dec.refs, types: dec.types }
+        if !blood.link.direct_leaf_matches_env(cand, ctx.env) { continue }
+        let idx = pool.cands.len()
+        pool.cands.push(move cand)
+        pool.calls.push(move calls)
+        pool.owners.push(w.owner.clone())
+        pool.sources.push(w.unit.source.clone())
+        pool.by_id.insert(w.unit.id, idx)
+    }
+    pool
+}
+
+priv fn dev_pick_leaf_idxs(self_id: blood.link.UnitId, f: compiler.BirFunction, refs: Vec<Option<blood.link.DefRef>>, pool: DevLeafPool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if pool.cands.len() == 0u64 { return out }
+    let seen = Set.new<u64>()
+    let frontier: Vec<u64> = []
+    for cid in blood.link.direct_fn_call_targets(f, refs) {
+        if cid == self_id { continue }
+        if pool.by_id.get_cloned(cid) is .Some(li) && seen.insert(li) {
+            out.push(li)
+            frontier.push(li)
+            if out.len() >= DEV_LEAF_MAX_PER_CALLER { return out }
+        }
+    }
+    let depth: u64 = 1u64
+    while depth < INLINE_MAX_DEPTH && frontier.len() > 0u64 {
+        let next: Vec<u64> = []
+        for li in frontier {
+            for sub in pool.calls[li] {
+                if sub == self_id { continue }
+                if pool.by_id.get_cloned(sub) is .Some(si) && seen.insert(si) {
+                    out.push(si)
+                    next.push(si)
+                    if out.len() >= DEV_LEAF_MAX_PER_CALLER { return out }
+                }
+            }
+        }
+        frontier = move next
+        depth += 1u64
+    }
+    out
+}
+
+priv fn dev_finish_unit_input(move defs: blood.link.DirectUnitInputDefs, u: DirectFnUnit, process: bool) -> (compiler.UnitInput, bool) {
+    defs.input.uses_arena_cone = u.uses_arena_cone
+    defs.input.uses_frame_cone = u.uses_frame_cone
+    defs.input.elide_heap_deadline = u.elide_heap_deadline
+    defs.input.source = u.source.clone()
+    (defs.input, process)
+}
+
+/// Resolve V1 bindings here, before crossing the store-independent boundary.
+/// The process marker is consumed by the rewrite to ordinary runtime calls.
+priv fn dev_unit_input(ctx: DirectWorkerCtx, u: DirectFnUnit) -> (compiler.UnitInput, bool) fails { EmitFault } {
+    let const_u8 = blood.link.rt_refs_const_u8_slices(u.refs.view_of(), ctx.env.const_by_id)
+    let dec = emit_decode_fn_unit_consts(u.content, u.unit, u.unit_refs, move u.refs.clone(), ctx.rt_by_name, const_u8.view_of())?
+    try {
+        let defs = blood.link.direct_unit_input_with_env(u.id, dec.function, dec.refs, dec.types, blood.link.step_count_flag(dec, u.counted), ctx.opts, ctx.rt_table, ctx.env)?
+        dev_finish_unit_input(move defs, u, dec.process is .Used)
+    } catch {
+        std.Malformed { at } => fail EmitFault.Malformed { item: u.fname.clone(), at }
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: u.fname.clone(), reason }
+    }
+}
+
+priv fn dev_unit_input_with_leaves(ctx: DirectWorkerCtx, u: DirectFnUnit, leaf_pool: DevLeafPool) -> (compiler.UnitInput, bool, Vec<str>) fails { EmitFault } {
+    if u.counted || leaf_pool.cands.len() == 0u64 {
+        let (uin, proc) = dev_unit_input(ctx, u)?
+        return (uin, proc, [])
+    }
+    let const_u8 = blood.link.rt_refs_const_u8_slices(u.refs.view_of(), ctx.env.const_by_id)
+    let dec = emit_decode_fn_unit_consts(u.content, u.unit, u.unit_refs, move u.refs.clone(), ctx.rt_by_name, const_u8.view_of())?
+    let steps = blood.link.step_count_flag(dec, u.counted)
+    let sub_idxs: Vec<u64> = if steps is compiler.StepCount.Off && dec.function.budget is .None && dec.function.wired.len() == 0u64 && dec.function.call_caps.len() == 0u64 {
+        dev_pick_leaf_idxs(u.id, dec.function, dec.refs, leaf_pool)
+    } else { [] }
+    if sub_idxs.len() > 0u64 {
+        let process = dec.process is .Used
+        let blood.link.DecodedClosed { function: dec_fn, refs: dec_refs, types: dec_types, .. } = move dec
+        let built: Option<blood.link.DirectUnitWithLeaves> = try {
+            Option.Some(blood.link.direct_unit_input_with_leaf_pool(
+                u.id, move dec_fn, dec_refs, dec_types, steps, ctx.opts, ctx.rt_table, ctx.env,
+                leaf_pool.cands, leaf_pool.calls, sub_idxs, Set.new<blood.link.UnitId>(),
+                blood.link.LeafPoolFilter.Unchecked,
+            )?)
+        } catch {
+            std.Malformed { .. } => .None
+            compiler.BodyGap { .. } => .None
+        }
+        match move built {
+            .Some(res) => {
+                let leaf_owners: Vec<str> = Vec.with_capacity(res.leaf_ids.len())
+                for li in 0..res.leaf_ids.len() {
+                    let lid = res.leaf_ids[li]
+                    if leaf_pool.by_id.get_cloned(lid) is .Some(pi) {
+                        res.defs.input.leaves[li].source = leaf_pool.sources[pi].clone()
+                        leaf_owners.push(leaf_pool.owners[pi].clone())
+                    } else {
+                        leaf_owners.push("")
+                    }
+                }
+                let (uin, proc) = dev_finish_unit_input(move res.defs, u, process)
+                return (uin, proc, leaf_owners)
+            }
+            .None => {
+                let (uin, proc) = dev_unit_input(ctx, u)?
+                return (uin, proc, [])
+            }
+        }
+    }
+    try {
+        let defs = blood.link.direct_unit_input_with_env(u.id, dec.function, dec.refs, dec.types, steps, ctx.opts, ctx.rt_table, ctx.env)?
+        let (uin, proc) = dev_finish_unit_input(move defs, u, dec.process is .Used)
+        (uin, proc, [])
+    } catch {
+        std.Malformed { at } => fail EmitFault.Malformed { item: u.fname.clone(), at }
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: u.fname.clone(), reason }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DevVerify {
+    Required
+    /// Exact `DirectFnUnit` body and refs already passed `dev_checked_closure`'s `link_bir_named`
+    /// check (`UnitFaults.Refuse`); used only when lowering `dev_unit_input(ctx, unit)`
+    /// (`settled is .None`), and still verifies its local module-type table before lowering.
+    ClosureChecked
+}
+
+priv fn dev_effective_verify(verify: DevVerify, uin: compiler.UnitInput) -> DevVerify {
+    if verify is .ClosureChecked && uin.leaves.len() == 0 && uin.services.len() == 0 {
+        .ClosureChecked
+    } else {
+        .Required
+    }
+}
+
+priv fn dev_lower_input(move raw_uin: compiler.UnitInput, owner: str, process: bool, mut pool: GluePool, mut seen: Set<str>, leaf_owners: Vec<str> = []) -> Result<(compiler.ObjImage, u8, Vec<str>), DevGap> fails { EmitFault } {
+    dev_lower_input_with(move raw_uin, owner, process, .Required, mut pool, mut seen, leaf_owners)?
+}
+
+priv fn dev_lower_input_with(move raw_uin: compiler.UnitInput, owner: str, process: bool, verify: DevVerify, mut pool: GluePool, mut seen: Set<str>, leaf_owners: Vec<str> = []) -> Result<(compiler.ObjImage, u8, Vec<str>), DevGap> fails { EmitFault } {
+    let target = compiler.target_from_triple(raw_uin.target)
+    if !(target is .Some(.Aarch64MacOs) && raw_uin.rt_mode is .Program || target is .Some(.X86_64Linux) && raw_uin.rt_mode is .Resident) || !(compiler.unit_locate_mode(raw_uin) is .Off) {
+        return .Err(DevGap { reason: "incompatible development target" })
+    }
+    if raw_uin.function.counted is .None { fail EmitFault.BodyGap { item: owner.clone(), reason: "missing solved ownership" } }
+    let uin = if dev_effective_verify(verify, raw_uin) is .ClosureChecked {
+        if !blood.prove.verify_module_types(compiler.unit_input_own_module(raw_uin, raw_uin.function)) {
+            let gap = emit_direct_verify_gap(0, 0, blood.prove.VerifyKind.Structural { rule: compiler.VerifyRule.DefRange }, .None)
+            fail EmitFault.BodyGap { item: owner.clone(), reason: gap.reason }
+        }
+        move raw_uin
+    } else {
+        let verified = try { emit_direct_verify_unit(move raw_uin)? } catch { compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: owner.clone(), reason } }
+        verified.into_input()
+    }
+    if dev_route_gap(uin.function) is .Some(gap) { return .Err(DevGap { reason: gap.clone() }) }
+    let uses: u8 = 0
+    if uin.function.uses_arena { uses += 1 }
+    if emit_arena_pre_adopt(uin.function) { uses += 2 }
+    if process { uses += 4 }
+    let sites = dev_sites(owner, uin.source)
+    let rows: Vec<compiler.EmitRow> = []
+    let (img, inlined_syms) = try {
+        dev_lower_program_deps(mut uin, move sites, mut rows, mut seen, leaf_owners)?
+    } catch {
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: owner.clone(), reason }
+        gap => return .Err(gap)
+    }
+    for r in img.relocs {
+        if !(img.target is .X86_64) && !(r.kind is .Branch26 || r.kind is .Jump26) { return .Err(DevGap { reason: "data relocation" }) }
+    }
+    if rows.len() != 0 {
+        let assembly = compiler.ShardAssembly {}
+        try {
+            for row in rows { compiler.shard_add_row(mut assembly, row)? }
+        } catch { compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: owner.clone(), reason } }
+        let (defs, support) = emit_extract_shard_glue_all(mut assembly)
+        emit_record_glue_pool(mut pool, defs, support)?
+    }
+    .Ok((img, uses, inlined_syms))
+}
+
+/// Only normal object files and the information needed to bind them cross
+/// into the image builder. A companion gap is not an image-wide rejection.
+priv struct DevUnits {
+    priv direct: Map<blood.Hash, (str, u8)> = Map.new()
+    priv inlined_deps: Map<blood.Hash, Vec<str>> = Map.new()
+    priv objects: Vec<compiler.ObjImage> = []
+    priv edges: Vec<blood.dev.UnitEdge> = []
+    priv gaps: Map<str, u64> = Map.new()
+    priv pool: GluePool = GluePool {}
+    priv workers: u64 = 0
+    priv std_units: u64 = 0
+    priv companion_units: u64 = 0
+    priv reverified: u64 = 0
+}
+
+priv fn dev_add_gap(mut plan: DevUnits, reason: str) {
+    let n = plan.gaps.get(reason) ?? 0
+    plan.gaps.insert(reason.clone(), n + 1)
+    plan.companion_units += 1
+}
+
+priv const DEV_ARM64_ALIAS_DOMAIN: str = "blood.dev.arm64.alias.v1"
+priv const DEV_ARM64_ALIAS_CV: [u32; 8] = std.hash.derive_key_cv_short(DEV_ARM64_ALIAS_DOMAIN)
+
+priv fn dev_alias(name: str) -> str {
+    let digest = emit_digest_cv(DEV_ARM64_ALIAS_CV, std.bytes.of_str(name).view_of())
+    "blood_dev_unit_${digest.hex()}"
+}
+
+/// Give LLVM callers a tail veneer. In the other direction import an
+/// exported tail alias rather than making an LLVM hidden definition public.
+priv fn dev_crossings<V>(mut plan: DevUnits, existing: Map<str, V>, extra: Set<str>, move imports: Set<str>) {
+    plan.edges.reserve(plan.objects.len())
+    for i in 0..plan.objects.len() {
+        let name = plan.objects[i].symbols[0].name.clone()
+        plan.edges.push(blood.dev.UnitEdge { symbol: name, target: .Body(i.to_u32()) })
+        for reloc in mut plan.objects[i].relocs {
+            if existing.contains_str(reloc.symbol) || extra.contains_str(reloc.symbol) || !(reloc.symbol.starts_with("_blood$$") || reloc.symbol.starts_with("___blood_") || reloc.symbol.starts_with(compiler.ARM64_CONST_GETTER) || reloc.symbol.starts_with(compiler.ARM64_C_IMPORT)) { continue }
+            let alias = dev_alias(reloc.symbol)
+            let _ = imports.insert_str_view(reloc.symbol)
+            reloc.symbol = "_$alias"
+        }
+    }
+    plan.edges.reserve(imports.len())
+    for name in compiler.sorted_text(imports.items_view()) {
+        let edge = if name.starts_with(compiler.ARM64_CONST_GETTER) {
+            blood.dev.UnitEdge { symbol: name[compiler.ARM64_CONST_GETTER.len..name.len].clone(), target: .Address(dev_alias(name)) }
+        } else if name.starts_with(compiler.ARM64_C_IMPORT) {
+            blood.dev.UnitEdge { symbol: name[compiler.ARM64_C_IMPORT.len..name.len].clone(), target: .Import(dev_alias(name)) }
+        } else { blood.dev.UnitEdge { symbol: name.clone(), target: .Import(dev_alias(name)) } }
+        plan.edges.push(edge)
+    }
+}
+
+/// Only immutable data crosses into the pool. A worker owns its ABI memos,
+/// compiled objects and glue table. Indexing the work rather than moving
+/// bodies into jobs keeps the original units available for a companion.
+priv struct DevWork { priv node: blood.query.CloseNode, priv unit: DirectFnUnit, priv owner: str, priv settled: Option<(compiler.UnitInput, bool)>, priv verify: DevVerify = .Required }
+priv struct DevPart {
+    priv images: Vec<(blood.Hash, compiler.ObjImage, u8, Vec<str>)> = []
+    priv gaps: Vec<str> = []
+    priv pool: GluePool = GluePool {}
+    priv reverified: u64 = 0
+}
+
+priv fn dev_direct_range(ctx: DirectWorkerCtx, work: Vec<DevWork>, order: Vec<u64>, span: ChunkSpan, leaf_pool: DevLeafPool) -> DevPart fails { EmitFault } {
+    let out = DevPart {}
+    let seen = Set.new<str>()
+    for k in span.start.to_u64()..span.end.to_u64() {
+        let i = order[k]
+        let (uin, process, leaf_owners): (compiler.UnitInput, bool, Vec<str>) = match work[i].settled {
+            .Some(input) => { let (su, sp) = input.clone(); (su, sp, []) }
+            .None => if !work[i].unit.counted && leaf_pool.cands.len() > 0u64 {
+                dev_unit_input_with_leaves(ctx, work[i].unit, leaf_pool)?
+            } else {
+                let (du, dp) = dev_unit_input(ctx, work[i].unit)?
+                (du, dp, [])
+            }
+        }
+        let verify: DevVerify = if work[i].settled is .None { dev_effective_verify(work[i].verify, uin) } else { .Required }
+        if verify is .Required { out.reverified += 1 }
+        let held = seen.len()
+        match dev_lower_input_with(move uin, work[i].owner, process, verify, mut out.pool, mut seen, leaf_owners)? {
+            .Ok((obj, uses, inlined_syms)) => out.images.push((work[i].unit.content, obj, uses, inlined_syms))
+            .Err(gap) => {
+                // The tentative glue group of a declined unit was not
+                // committed. Never let it suppress a later definition.
+                while seen.len() > held {
+                    let key = seen.items_view()[seen.len() - 1].clone()
+                    let _ = seen.remove(key)
+                }
+                out.gaps.push(gap.reason)
+            }
+        }
+    }
+    out
+}
+
+priv fn dev_direct_parts(ctx: DirectWorkerCtx, work: Vec<DevWork>, leaf_pool: DevLeafPool, workers: u64) -> Vec<Result<DevPart, EmitFault>> {
+    let weights: Vec<u64> = [u.unit.unit.body.len() + 256 for u in work]
+    let (order, spans) = partition_weighted(weights, workers)
+    // Callers (e.g. `dev_image_for` -> `selection_cold` when `stream` is `.Some`) can hold an
+    // exclusive `dev_lock` flock; `std.rt.OffPoolTasks` only helps jobs from its own scope while
+    // lending back the caller's pool token, avoiding unrelated-sibling lock-reentry deadlocks
+    // under pool saturation.
+    provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Result<DevPart, EmitFault> {
+            try { .Ok(dev_direct_range(ctx, work, order, span, leaf_pool)?) } catch { f => .Err(f) }
+        })
+    }
+}
+
+/// Resolve each lowered direct unit's `inlined_syms` against surviving direct units only (keyed by
+/// lowered object symbol). Drops units with an unresolved dependency to a fixpoint so transitive
+/// callers of declined or dropped units also return to the provider.
+priv fn dev_resolve_partition_deps(entries: Vec<(blood.Hash, str, Vec<str>)>, is_macho: bool) -> Vec<Option<Vec<str>>> {
+    let n = entries.len()
+    let out: Vec<Option<Vec<str>>> = Vec.with_capacity(n)
+    let sym_to_id = Map.with_capacity<str, Option<blood.Hash>>(n)
+    let active_inlined: Vec<u64> = []
+    for i in 0..n {
+        let (id, obj_sym, syms) = entries[i]
+        if obj_sym != "" { dev_sym_hash_insert(mut sym_to_id, obj_sym, id) }
+        if syms.len() > 0 { active_inlined.push(i) }
+        out.push(.Some([]))
+    }
+    if active_inlined.len() == 0 { return out }
+    let changed = true
+    while changed {
+        changed = false
+        for idx in active_inlined {
+            if out[idx] is .None { continue }
+            let (_, obj_sym, syms) = entries[idx]
+            match dev_resolve_inlined_dep_hashes(syms, sym_to_id, is_macho) {
+                .Some(deps) => { out[idx] = .Some(deps) }
+                .None => {
+                    out[idx] = .None
+                    if obj_sym != "" { let _ = sym_to_id.remove(obj_sym) }
+                    changed = true
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn dev_glue_rows(rows: Map<str, str>) -> Vec<ParNamedRow> {
+    let keys = rows.keys_view()
+    let vals = rows.values_view()
+    let out: Vec<ParNamedRow> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        out.push(ParNamedRow { key: keys[i].clone(), row: vals[i].clone() })
+    }
+    out
+}
+
+priv fn dev_merge_glue(mut pool: GluePool, group: GluePool) fails { EmitFault } {
+    let support = ParGlueSupport {
+        types: dev_glue_rows(group.types), decls: dev_glue_rows(group.decls), attrs: dev_glue_rows(group.attrs),
+    }
+    emit_record_glue_pool_view(mut pool, group.defs.values_view(), support)?
+}
+
+/// Returns every unit in `optimized` that must leave Layer 1 because it is in the step cone
+/// (`counted || step_impure`) or transitively references such a unit through `DirectFnUnit.refs`
+/// (including `MakeFn`/`MakeStackFn` targets, which `step_impure` omits). Layer 1 links with
+/// `-Bsymbolic` over hidden internal bodies, so a retained caller or closure builder would
+/// otherwise capture Layer 1's uncounted copy of a demoted target.
+priv fn dev_layer1_demoted(
+    optimized: Set<blood.link.UnitId>,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+) -> Set<blood.link.UnitId> {
+    let out = Set.new<blood.link.UnitId>()
+    if optimized.len() == 0 { return out }
+    let vals = fn_units.values_view()
+    let n = vals.len()
+    let any_seed = for i in 0..n {
+        if vals[i].counted || vals[i].step_impure { break true }
+    } else { false }
+    if !any_seed { return out }
+    let idx_by_id = Map.with_capacity<blood.link.UnitId, u64>(n)
+    let queue = std.Worklist.with_capacity(n)
+    for i in 0..n {
+        idx_by_id.insert(vals[i].id, i)
+        if vals[i].counted || vals[i].step_impure {
+            let _ = queue.push(i)
+        }
+    }
+    let rev: Vec<Vec<u64>> = [Vec.new<u64>() for _: u64 in 0..n]
+    for i in 0..n {
+        for r in vals[i].refs {
+            if r is .Some(.Unit { id }) && idx_by_id.lookup(id) is .Some(ti) && ti != i {
+                rev[ti].push(i)
+            }
+        }
+    }
+    while queue.pop() is .Some(cur) {
+        let id = vals[cur].id
+        if optimized.contains(id) { let _ = out.insert(id) }
+        for parent in rev[cur] {
+            let _ = queue.push(parent)
+        }
+    }
+    out
+}
+
+priv fn dev_partition_with(mut check: DevClosure, ctx: DirectWorkerCtx, mut inp: DirectEmitInput, sources: Map<blood.link.UnitId, compiler.UnitSource>, selection: Option<Map<blood.Hash, (compiler.UnitInput, bool)>>, has_layer1: bool) -> DevUnits fails { EmitFault } {
+    let (plan, demoted) = dev_partition_core(check, ctx, mut inp, sources, selection, has_layer1)?
+    for id in demoted.items_view() { let _ = check.optimized.remove(id) }
+    plan
+}
+
+priv fn dev_partition_core(check: DevClosure, ctx: DirectWorkerCtx, mut inp: DirectEmitInput, sources: Map<blood.link.UnitId, compiler.UnitSource>, selection: Option<Map<blood.Hash, (compiler.UnitInput, bool)>>, has_layer1: bool) -> (DevUnits, Set<blood.link.UnitId>) fails { EmitFault } {
+    let plan = DevUnits {}
+    let demoted = if has_layer1 { dev_layer1_demoted(check.optimized, inp.fn_units) } else { Set.new<blood.link.UnitId>() }
+    let native = Set.new<str>()
+    let by_name = Map.new<str, compiler.ObjImage>()
+    let kept_opt = check.optimized.len() - demoted.len()
+    let work_cap = if inp.fn_units.len() > kept_opt { inp.fn_units.len() - kept_opt } else { 0u64 }
+    let work: Vec<DevWork> = Vec.with_capacity(work_cap)
+    let vbuf: Vec<u8> = []
+    for node in inp.fn_units.keys() {
+        let .Some(u) = inp.fn_units.remove(node) else { continue }
+        u.source = sources.lookup(u.id)
+        if check.optimized.contains(u.id) && !demoted.contains(u.id) {
+            plan.std_units += 1
+            inp.fn_units.insert(node, u)
+            continue
+        }
+        if check.companion.lookup(u.id) is .Some(reason) { dev_add_gap(mut plan, reason) }
+        else {
+            let owner = check.owner.get(u.id) ?? fail EmitFault.BodyGap { item: u.fname.clone(), reason: "unknown function frame" }
+            let input: Option<(compiler.UnitInput, bool)> = .None
+            if selection is .Some(rows) {
+                let row = rows.get_cloned(u.content) ?? fail EmitFault.BodyGap { item: owner.clone(), reason: "missing settled unit" }
+                input = .Some(row)
+            }
+            let verify: DevVerify = if input is .None && dev_unit_closure_verified_into(check, u, mut vbuf) { .ClosureChecked } else { .Required }
+            work.push(DevWork { node, unit: u, owner, settled: input, verify })
+            continue
+        }
+        inp.fn_units.insert(node, u)
+    }
+    let width = (work.len() + 7) / 8
+    plan.workers = if width < inp.workers { width } else { inp.workers }
+    let leaf_pool = if selection is .None && work.len() > 1u64 { dev_build_leaf_pool(ctx, work) } else { DevLeafPool {} }
+    let parts = dev_direct_parts(ctx, work, leaf_pool, plan.workers)
+    let lowered: Vec<(blood.Hash, compiler.ObjImage, u8, Vec<str>)> = Vec.with_capacity(work.len())
+    let any_inlined = false
+    while parts.len() != 0 {
+        let answer = parts.pop() ?? break
+        let part = match answer { .Ok(p) => p, .Err(f) => fail f }
+        plan.reverified += part.reverified
+        for reason in part.gaps { dev_add_gap(mut plan, reason) }
+        // Glue already merged for a gap-dropped unit is harmless: the pool deduplicates by symbol and the unit returns to the provider.
+        dev_merge_glue(mut plan.pool, part.pool)?
+        while part.images.len() > 0 {
+            let item = part.images.pop() ?? break
+            if item.1.symbols.len() == 0u64 {
+                dev_add_gap(mut plan, "missing unit symbol")
+                continue
+            }
+            if item.3.len() > 0u64 { any_inlined = true }
+            lowered.push(move item)
+        }
+    }
+    let resolved_deps: Vec<Option<Vec<str>>> = if any_inlined {
+        let is_macho = compiler.target_from_triple(ctx.target) is .Some(.Aarch64MacOs)
+        let meta: Vec<(blood.Hash, str, Vec<str>)> = [(item.0, item.1.symbols[0].name.clone(), item.3.clone()) for item in lowered]
+        dev_resolve_partition_deps(meta, is_macho)
+    } else { [] }
+    let n_low = lowered.len()
+    native.reserve(n_low)
+    by_name.reserve(n_low)
+    plan.direct.reserve(n_low)
+    let idx: u64 = 0u64
+    for item in move lowered {
+        let (id, obj, uses, _) = move item
+        let deps: Vec<str> = if any_inlined {
+            match std.mem.replace<Option<Vec<str>>>(mut resolved_deps[idx], .None) {
+                .Some(d) => d
+                .None => {
+                    dev_add_gap(mut plan, "unresolved inlined leaf dependency")
+                    idx += 1u64
+                    continue
+                }
+            }
+        } else { [] }
+        idx += 1u64
+        let name = obj.symbols[0].name.clone()
+        if !native.insert_str_view(name) { fail EmitFault.DuplicateUnit { name } }
+        plan.direct.insert(id, (name.clone(), uses))
+        if deps.len() > 0u64 { plan.inlined_deps.insert(id, deps) }
+        by_name.insert(name, obj)
+    }
+    // Restore provider work in input order, never completion order.
+    for w in move work {
+        let memo = w.unit.content
+        if !plan.direct.contains(memo) { inp.fn_units.insert(w.node, w.unit) }
+    }
+    plan.objects.reserve(by_name.len())
+    for name in compiler.sorted_text(by_name.keys_view()) {
+        let obj = by_name.remove(name) ?? fail EmitFault.BodyGap { item: name.clone(), reason: "missing object" }
+        plan.objects.push(obj)
+    }
+    if compiler.target_from_triple(ctx.target) is .Some(.Aarch64MacOs) {
+        // A new direct edge may target any existing provider definition,
+        // even one reached only through other provider code on the cold link.
+        // Reserve both directions of the cut from the actual partition.
+        let imports = Set.with_capacity<str>(inp.fn_units.len())
+        for u in inp.fn_units.values_view() {
+            let sym = emit_unit_syms(u.id, ctx.env.label_by_id)?.fn_sym
+            let _ = imports.insert("_${compiler.sym_ident(compiler.unit_sym_text(sym))}")
+        }
+        dev_crossings(mut plan, Map.new<str, ()>(), native, move imports)
+    }
+    (plan, demoted)
+}
+
+/// The provider and the direct objects must be built from the *same* cut.
+/// Both planners come through here. The full named link verifies cold BIR
+/// (including the optimized standard library); only selected user bodies go
+/// to the parallel assembler. A failed delta must re-enter at this check.
+priv struct DevProjection {
+    priv objects: Vec<compiler.ObjImage>
+    priv consts: Vec<blood.dev_x64.StandaloneConst> = []
+    priv request: DevCold
+    priv glue: Vec<ParGlueRef>
+    priv exports: Set<str>
+    priv timings: str
+    priv standalone: bool = false
+    priv reverified: u64 = 0
+    priv layer1: Option<ResolvedLayer1> = .None
+    priv layer1_consts: Vec<blood.dev_x64.StandaloneConst> = []
+    priv layer1_const_ir: Vec<str> = []
+    priv layer1_const_exports: Vec<str> = []
+    priv layer1_ret_u8: bool = false
+    priv simple_main_no_site: bool = false
+}
+
+/// Monotonic nanosecond timestamps recorded across a dev projection or dynamic publish.
+@derive(Copy)
+priv struct DevProviderTimings {
+    priv start: u64
+    priv planned: u64
+    priv verified: u64
+    priv lower: u64
+    priv native: u64
+}
+
+/// Entry-unit lookup captured from a `ClosedBundle` before moving it into direct emission.
+@derive(Copy)
+priv enum DevBundleSummary.Entry {
+    NotProgram
+    UnknownUnit
+    Main(blood.Hash)
+}
+
+/// Minimal `ClosedBundle` metadata kept after moving the bundle into [[emit_build_direct_input]].
+priv struct DevBundleSummary {
+    priv target: str
+    priv entry: DevBundleSummary.Entry
+    priv const_trapped: bool
+    priv has_arena_release: bool
+    priv has_buf_flush: bool
+}
+
+priv fn dev_bundle_summary(prog: blood.query.ClosedBundle) -> DevBundleSummary {
+    let entry: DevBundleSummary.Entry = match prog.entry {
+        .Main { entry_unit, .. } => if entry_unit < prog.units.len() { .Main(prog.units[entry_unit].content) } else { .UnknownUnit }
+        _ => .NotProgram
+    }
+    DevBundleSummary {
+        target: prog.target.clone(),
+        entry,
+        const_trapped: prog.const_trap is .Trapped,
+        has_arena_release: prog.rt_by_name.contains("std.rt.arena_release"),
+        has_buf_flush: prog.rt_by_name.contains("std.rt.buf_flush"),
+    }
+}
+
+/// Borrowed bundle summary, worker context, and backend identity for [[dev_finish_provider_with]].
+@derive(Copy)
+priv struct DevProviderTarget {
+    priv bundle: view DevBundleSummary
+    priv ctx: view DirectWorkerCtx
+    priv backend: view str
+    priv x64: bool
+}
+
+priv fn dev_finish_provider(target: DevProviderTarget, move checked: DevClosure, move inp: DirectEmitInput, move units: DevUnits, move sources: Map<blood.link.UnitId, compiler.UnitSource>, mut dir: DevDirectory, timings: DevProviderTimings) -> DevProjection needs { std.os.Libc } fails { EmitFault, blood.dev.Fallback } {
+    dev_finish_provider_with(target, move checked, move inp, move units, move sources, mut dir, timings, .None)?
+}
+
+priv fn dev_finish_provider_with(target: DevProviderTarget, move checked: DevClosure, move inp: DirectEmitInput, move units: DevUnits, move sources: Map<blood.link.UnitId, compiler.UnitSource>, mut dir: DevDirectory, timings: DevProviderTimings, layer1: Option<(ResolvedLayer1, Layer1Index)>) -> DevProjection needs { std.os.Libc } fails { EmitFault, blood.dev.Fallback } {
+    let backend = target.backend
+    let x64 = target.x64
+    let DevProviderTimings { start, planned, verified, lower, native } = timings
+    let extra = "workers=${units.workers} std=${units.std_units} companion=${units.companion_units} gaps=${dev_gaps(units)}"
+    dev_stats("backend=$backend phase=render functions=${units.objects.len()} lower_ns=${native - lower} $extra")
+    if x64 && layer1 is .Some((l1, l1_idx)) {
+        match x64_layer1_check(target.bundle, inp, units, checked.simple_main_no_site, l1, l1_idx) {
+            .Ok((layer1_consts, const_rows, layer1_const_exports, l1_glue)) => {
+                let layer1_const_ir: Vec<str> = if const_rows.len() > 0u64 {
+                    [move emit_render_const_shard(0u8, const_rows, target.ctx.target, target.ctx.emitter)?.ir]
+                } else { [] }
+                let raw_root = dev_provider_cache_dir(true, inp.objs_dir, inp.host_cache, inp.host_cache_access)
+                let root = blood.dev_x64.cache_root(raw_root)?
+                let direct = dev_bind_symbols(mut dir, units.direct, units.inlined_deps)
+                if direct.items_view().len != units.objects.len() { fail EmitFault.BodyGap { item: "dev", reason: "missing direct member" } }
+                for g in l1_glue { dir.glue.insert(g.sym.clone(), g.def) }
+                let rendered = std.rt.monotonic_ns()
+                let timings = "plan_ns=${planned - start} verify_ns=${verified - planned} lower_ns=${native - lower} project_ns=${native - verified} render_ns=${rendered - native} layer1=1 $extra"
+                dev_stats("backend=$backend phase=provision functions=${units.objects.len()} $timings")
+                let request = x64_layer1_cold(root, target.bundle.target, target.ctx.emitter, inp.cc_path, inp.cc.version, inp.workers)
+                return DevProjection {
+                    objects: units.objects, request, glue: [], exports: Set.new(), timings, reverified: units.reverified,
+                    layer1: .Some(l1.clone()), layer1_consts, layer1_const_ir, layer1_const_exports,
+                    layer1_ret_u8: checked.simple_main_ret_u8, simple_main_no_site: true,
+                }
+            }
+            .Err(why) => dev_stats("backend=x64 layer1_decline=$why")
+        }
+    }
+    let bridges = dev_solve_bridges(target.ctx)?
+    let raw_root = dev_provider_cache_dir(x64, inp.objs_dir, inp.host_cache, inp.host_cache_access)
+    let root = if x64 { blood.dev_x64.cache_root(raw_root)? } else { raw_root }
+    let exports = Set.new<str>()
+    if x64 {
+        for u in inp.fn_units.values_view() {
+            let sym = emit_unit_syms(u.id, target.ctx.env.label_by_id)?.fn_sym
+            let _ = exports.insert(compiler.sym_ident(compiler.unit_sym_text(sym)))
+        }
+    }
+    let (request, glue) = dev_provider_request(target.ctx, move inp, checked.optimized, move sources, move bridges, root, move units.pool)?
+    request.source.edges = units.edges
+    let direct = dev_bind_symbols(mut dir, units.direct, units.inlined_deps)
+    if direct.items_view().len != units.objects.len() { fail EmitFault.BodyGap { item: "dev", reason: "missing direct member" } }
+    for g in glue { dir.glue.insert(g.sym.clone(), g.def) }
+    let rendered = std.rt.monotonic_ns()
+    let timings = "plan_ns=${planned - start} verify_ns=${verified - planned} lower_ns=${native - lower} project_ns=${native - verified} render_ns=${rendered - native} $extra"
+    dev_stats("backend=$backend phase=provision functions=${units.objects.len()} $timings")
+    DevProjection { objects: units.objects, request, glue, exports, timings, reverified: units.reverified }
+}
+
+/// Separates snapshot-deterministic cold declines (safe to cache in `.k2.receipt`) from
+/// transient I/O, toolchain, or strict-only fallbacks that must be retried on the next run.
+@derive(Copy, Eq)
+priv enum DevDeclineKind {
+    /// Deterministic from the closed bundle alone (independent of `cc` and Layer 1).
+    Closure
+    /// Deterministic from the closed bundle, `cc`, and Layer 1 (`no direct functions`).
+    Partition
+    /// Deterministic from arm64 cold layout (`LayoutOverflow` or non-arm64 target).
+    Layout
+    /// Transient, I/O, corrupt-cache, or strict-only fallback; never persisted.
+    Transient
+}
+
+priv struct DevColdDecline {
+    priv kind: DevDeclineKind
+    priv reason: str
+}
+
+priv fn dev_project_checked_with(
+    bundle: DevBundleSummary,
+    move checked: DevClosure,
+    move inp: DirectEmitInput,
+    move sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    move job: DevProjectJob,
+    mut dir: DevDirectory,
+    layer1: Option<(ResolvedLayer1, Layer1Index)>,
+) -> DevProjection needs { std.os.Libc } fails { EmitFault, DevColdDecline } {
+    let DevProjectJob { publish, start, planned, verified } = move job
+    let x64 = compiler.target_from_triple(bundle.target) is .Some(.X86_64Linux)
+    let backend = if x64 { "x64" } else { "arm64" }
+    let ctx = emit_direct_worker_ctx_take(mut inp.table)?
+    let selection: Option<Map<blood.Hash, (compiler.UnitInput, bool)>> = match move publish {
+        .SelectionClosed => .None
+        .Selection(inputs) => .Some(inputs)
+    }
+    selection_full_export_cones(mut inp.fn_units)
+    selection = match move selection {
+        .Some { value: inputs } => {
+            let cone_names = Set.new<str>()
+            for u in inp.fn_units.values_view() {
+                if u.counted || u.step_impure {
+                    let name = dev_step_cone_unit_name(u.id)
+                    if name.len > 0 { let _ = cone_names.insert(name); () }
+                }
+            }
+            .Some(dev_clear_step_cone_selection(move inputs, cone_names))
+        }
+        .None => .None
+    }
+    let lower = std.rt.monotonic_ns()
+    let has_layer1 = x64 && layer1 is .Some
+    let units = dev_partition_with(mut checked, ctx, mut inp, sources, selection, has_layer1)?
+    let native = std.rt.monotonic_ns()
+    let extra = "workers=${units.workers} std=${units.std_units} companion=${units.companion_units} gaps=${dev_gaps(units)}"
+    if units.objects.len() == 0 {
+        fail DevColdDecline { kind: .Partition, reason: "no direct functions: $extra" }
+    }
+    let target = DevProviderTarget { bundle, ctx, backend, x64 }
+    let timings = DevProviderTimings { start, planned, verified, lower, native }
+    // The only `Fallback` inside `dev_finish_provider_with` is `dev_x64.cache_root` I/O.
+    try {
+        dev_finish_provider_with(
+            target, move checked, move inp, move units, move sources, mut dir, timings, layer1,
+        )?
+    } catch {
+        blood.dev.Fallback { reason } => fail DevColdDecline { kind: .Transient, reason }
+        e => fail e
+    }
+}
+
+priv enum DevPublish {
+    /// Cold K2 selection: applies conservative full export cones and decodes `DirectFnUnit`s via
+    /// `dev_unit_input` so units already verified by `dev_checked_closure` reuse `.ClosureChecked`
+    /// without reading `.DevInput` or re-running `emit_direct_verify_unit`.
+    SelectionClosed
+    /// Caller-supplied settled inputs bypass `dev_unit_input` and always run `DevVerify.Required`.
+    Selection(Map<blood.Hash, (compiler.UnitInput, bool)>)
+}
+
+priv enum DevRoots { Main(blood.Hash), Tests(Vec<blood.Hash>) }
+
+priv struct DevPreparedSelection {
+    priv prog: blood.query.ClosedBundle
+    priv checked: DevClosure
+    priv roots: DevRoots
+    priv planned: u64
+    priv verified: u64
+}
+
+/// Borrowed contract, codegen identities, and host cache policy for cold selection projection.
+priv struct SelectionProjectEnv {
+    priv c: view DevContract
+    priv scc: view CcIdentity
+    priv cc: view CcIdentity
+    priv host_cache: view Option<str>
+    priv host_cache_access: HostCacheAccess
+    priv start: u64
+}
+
+/// Borrowed standalone x64 attempt context, output path, and strictness flag.
+priv struct SelectionStandaloneEnv {
+    priv stream: view Option<DevStream>
+    priv path: view str
+    priv scc: view CcIdentity
+    priv host_cache: view Option<str>
+    priv host_cache_access: HostCacheAccess
+    priv start: u64
+    priv strict: bool
+}
+
+/// Cold projection job: publish mode and phase timestamps.
+priv struct DevProjectJob {
+    priv publish: DevPublish
+    priv start: u64
+    priv planned: u64
+    priv verified: u64
+}
+
+priv enum DevStandaloneAttempt {
+    Ready { projection: DevProjection, dir: DevDirectory }
+    Declined { reason: str, reused: Option<(DirectWorkerCtx, DirectEmitInput, DevUnits, u64, u64)> }
+}
+
+priv fn dev_cc_same_codegen(target: compiler.LlvmTarget, a: CcIdentity, b: CcIdentity) -> bool {
+    emit_target_cpu_attrs(a) == emit_target_cpu_attrs(b)
+        && compiler.simd_isa_for(target, a.flags.view_of()) == compiler.simd_isa_for(target, b.flags.view_of())
+}
+
+priv fn dev_roots(prog: blood.query.ClosedBundle) -> DevRoots fails { EmitFault } {
+    if prog.entry is .Main { entry_unit, .. } { return .Main(prog.units[entry_unit].content) }
+    if prog.entry is .Tests { cases, .. } {
+        let ids: Vec<blood.Hash> = Vec.with_capacity(cases.len())
+        for c in cases {
+            let idx = prog.unit_by_id.lookup(c.unit_id) ?? fail EmitFault.BodyGap { item: "test", reason: "missing root" }
+            ids.push(prog.units[idx].content)
+        }
+        return .Tests(ids)
+    }
+    fail EmitFault.BodyGap { item: "dev", reason: "unknown entry" }
+}
+
+/// Close and verify one K2 selection without probing the C compiler or `libLLVM`.
+priv fn dev_prepare_selection(mut cs: blood.query.QuerySession, mut selection: DevSelection, mut dir: DevDirectory, start: u64) -> DevPreparedSelection needs { std.os.Libc, std.sys.Fs } fails { EmitFault, blood.dev.Fallback } {
+    dev_prepare_selection_with(mut cs, mut selection, mut dir, start, .None)?
+}
+
+priv fn dev_prepare_selection_with(mut cs: blood.query.QuerySession, mut selection: DevSelection, mut dir: DevDirectory, start: u64, layer1: Option<Layer1Index>) -> DevPreparedSelection needs { std.os.Libc, std.sys.Fs } fails { EmitFault, blood.dev.Fallback } {
+    let c = selection.contract.clone()
+    let prog = match c.selection {
+        .Single(product) => (try cs.closed(product)).ok()
+        .Batch(batch) => (try cs.closed_test_batch(batch)).ok()
+    } ?? fail EmitFault.BodyGap { item: "query", reason: "unavailable cold program" }
+    if c.selection is .Batch(batch) {
+        if prog.const_trap is .Trapped { fail blood.dev.Fallback { reason: "constant trap in test batch" } }
+        let .Tests { cases, .. } = prog.entry else { fail EmitFault.BodyGap { item: "query", reason: "batch did not close as tests" } }
+        let .Tests { tests } = batch.link.request.roots else { fail EmitFault.BodyGap { item: "query", reason: "invalid test batch roots" } }
+        if cases.len() != tests.len() { fail EmitFault.BodyGap { item: "query", reason: "test batch dispatch count mismatch" } }
+        for i in 0..tests.len() {
+            if cases[i].lin != tests[i] { fail EmitFault.BodyGap { item: "query", reason: "test batch dispatch order mismatch" } }
+        }
+    }
+    if prog.target != c.target || !(prog.rt_mode is .Program) { fail blood.dev.Fallback { reason: "not a program" } }
+    if c.backend is .X64 { prog.rt_mode = .Resident }
+    let check = dev_closure_labels_with(prog, layer1)?
+    let n_rows = selection.rows.len()
+    if dir.bodies.len() < n_rows { dir.bodies.reserve(n_rows - dir.bodies.len()) }
+    if n_rows > 0u64 {
+        let stamp_buf: Vec<u8> = Vec.with_capacity_u8(512u64)
+        let stamp_hasher = std.hash.Blake3.derive_key_from_cv(DEV_BODY_CV)
+        for row in selection.rows {
+            let stamp = selected_stamp_into(row, selection, mut stamp_buf, mut stamp_hasher)
+            dir.bodies.insert(row.memo, DevBody { symbol: "", owner: row.owner.clone(), stamp, signature: row.signature, uses: 0 })
+        }
+    }
+    if dir.bodies.len() != selection.rows.len() { fail EmitFault.BodyGap { item: "query", reason: "duplicate unit" } }
+    let roots = dev_roots(prog)?
+    let backend = if c.backend is .X64 { "x64" } else { "arm64" }
+    let planned = std.rt.monotonic_ns()
+    dev_stats("backend=$backend phase=verify units=${prog.units.len()} plan_ns=${planned - start}")
+    let checked = dev_checked_closure(prog, move check)?
+    if checked.decline != "" { fail blood.dev.Fallback { reason: checked.decline } }
+    let verified = std.rt.monotonic_ns()
+    DevPreparedSelection { prog, checked, roots, planned, verified }
+}
+
+/// Partition once with the standalone dummy `CcIdentity` and test standalone eligibility.
+/// On decline, returns the lowered `(ctx, inp, units)` so `selection_cold` can reuse them
+/// whenever the real provider `CcIdentity` shares the same CPU/SIMD codegen attributes.
+priv fn dev_try_standalone_prepared(prep: DevPreparedSelection, selection: DevSelection, scc: CcIdentity, host_cache: Option<str>, host_cache_access: HostCacheAccess, base_dir: DevDirectory, start: u64) -> DevStandaloneAttempt needs { std.os.Libc } fails { EmitFault, blood.dev.Fallback } {
+    let c = selection.contract.clone()
+    let (_, inp, _, _) = emit_build_direct_input(prep.prog.clone(), c.purpose, c.clang, scc, c.cache, c.emitter, c.jobs, host_cache)?
+    inp.host_cache_access = host_cache_access
+    selection_full_export_cones(mut inp.fn_units)
+    let ctx = emit_direct_worker_ctx_take(mut inp.table)?
+    let lower = std.rt.monotonic_ns()
+    let (units, _) = dev_partition_core(prep.checked, ctx, mut inp, selection.sources, .None, false)?
+    let native = std.rt.monotonic_ns()
+    let extra = "workers=${units.workers} std=${units.std_units} companion=${units.companion_units} gaps=${dev_gaps(units)}"
+    if units.objects.len() == 0 { fail blood.dev.Fallback { reason: "no direct functions: $extra" } }
+    let consts = match x64_standalone_check(prep.prog, inp, units, prep.checked.simple_main) {
+        .Ok(blobs) => blobs
+        .Err(why) => return .Declined { reason: "standalone x64: $why", reused: .Some((ctx, inp, units, lower, native)) }
+    }
+    // Standalone builds emit no provider `.so` and stage `.unit`/`.const` blobs under `inp.objs_dir`
+    // so they never write into a shared provider cache or tie receipts to `host_cache`.
+    let root = blood.dev_x64.cache_root("${inp.objs_dir}/$DEV_X64_LEAF/$DEV_X64_PROVIDER_LEAF")?
+    let sdir = base_dir.clone()
+    let direct = dev_bind_symbols(mut sdir, units.direct, units.inlined_deps)
+    if direct.items_view().len != units.objects.len() { fail EmitFault.BodyGap { item: "dev", reason: "missing direct member" } }
+    let rendered = std.rt.monotonic_ns()
+    let timings = "plan_ns=${prep.planned - start} verify_ns=${prep.verified - prep.planned} lower_ns=${native - lower} project_ns=${native - prep.verified} render_ns=${rendered - native} $extra"
+    dev_stats("backend=x64 phase=standalone functions=${units.objects.len()} consts=${consts.len()} $timings")
+    let projection = DevProjection { objects: units.objects, consts, request: x64_standalone_cold(root, prep.prog.target, ctx.emitter), glue: [], exports: Set.new(), timings, standalone: true, reverified: units.reverified }
+    .Ready { projection, dir: sdir }
+}
+
+/// Only a cold miss needs the entry, constants and provider modules. This
+/// closure is assembled from the pin's sealed answers, without another
+/// evaluation or workspace read.
+priv fn dev_select_projection_layer1(
+    mut cs: blood.query.QuerySession,
+    mut selection: DevSelection,
+    cc: CcIdentity,
+    mut dir: DevDirectory,
+    start: u64,
+    host_cache: Option<str>,
+    host_cache_access: HostCacheAccess,
+    layer1: Option<(ResolvedLayer1, Layer1Index)>,
+) -> (DevRoots, DevProjection)
+    needs { std.os.Libc, std.sys.Fs } fails { EmitFault, DevColdDecline } {
+    let l1_idx: Option<Layer1Index> = match layer1 {
+        .Some((_, idx)) => .Some(idx.clone())
+        .None => .None
+    }
+    let DevPreparedSelection { prog, checked, roots, planned, verified } = try {
+        dev_prepare_selection_with(mut cs, mut selection, mut dir, start, l1_idx)?
+    } catch {
+        blood.dev.Fallback { reason } => fail DevColdDecline { kind: .Closure, reason }
+        e => fail e
+    }
+    let bundle = dev_bundle_summary(prog)
+    let c = selection.contract.clone()
+    let (_, inp, _, _) = emit_build_direct_input(move prog, c.purpose, c.clang, cc, c.cache, c.emitter, c.jobs, host_cache)?
+    inp.host_cache_access = host_cache_access
+    let job = DevProjectJob { publish: .SelectionClosed, start, planned, verified }
+    let projected = dev_project_checked_with(bundle, move checked, move inp, move selection.sources.clone(), move job, mut dir, layer1)?
+    (roots, projected)
+}

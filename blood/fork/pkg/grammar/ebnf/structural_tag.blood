@@ -1,0 +1,507 @@
+/// Qwen XML parameter and StructuralTag format compilation.
+namespace grammar;
+
+// ============================================================================
+// `StructuralTag` Compiler (Flat `{triggers, tags}` + Typed `StructuralTag` AST)
+// ============================================================================
+
+priv fn compile_qwen_xml_parameter(
+    v: VocabIndex,
+    mut b: Builder,
+    schema_cur: std.json.Cursor,
+    next_pc: u32,
+) -> Option<u32> {
+    // Qwen3 / XML parameter block: `<param_name>value</param_name>` per object property.
+    if !(try { schema_cur.kind()? is std.json.Kind.Object } catch { std.json.Bad { .. } => false }) {
+        return .None
+    };
+    if !validate_schema_tree(schema_cur, mut b) { return .None };
+    if cursor_opt_field(schema_cur, "properties") is .Some(pmap) {
+        let pnames: Vec<str> = [];
+        let ok: bool = try {
+            if !(pmap.kind()? is std.json.Kind.Object) {
+                false
+            } else {
+                let it: std.json.Cursor = pmap;
+                while it.next_field()? is .Some(f) { pnames.push(f.key_str()?); };
+                true
+            }
+        } catch { std.json.Bad { .. } => false };
+        if ok && pnames.len() > 0u64 {
+            // Isolate `ref_paths`/`ref_pcs` per embedded schema root inline (no early returns
+            // inside this span, so no unisolated helper exists and both vectors are always
+            // restored even if a caller passes mismatched lengths); properties inside this single
+            // schema still share its cache, and `b.ref_expansions` stays cumulative.
+            let saved_paths: Vec<str> = b.ref_paths;
+            let saved_pcs: Vec<u32> = b.ref_pcs;
+            b.ref_paths = [];
+            b.ref_pcs = [];
+            let cur_next: u32 = next_pc;
+            let prop_ok: bool = true;
+            let i: u64 = pnames.len();
+            while i > 0u64 {
+                i -= 1u64;
+                let pn: str = pnames[i].clone();
+                let .Some(pcur) = cursor_opt_field(pmap, pn) else { prop_ok = false; break };
+                let pnb: [u8] = pnames[i];
+                let is_str_p: bool = try {
+                    pcur.field("type")?.as_str()? == "string"
+                } catch { std.json.Bad { .. } => false };
+
+                let val_pc: u32 = if is_str_p {
+                    let after_close: u32 = emit_lit_bytes(mut b, b"\n", cur_next);
+                    let ex_arena: Vec<u8> = [];
+                    for ch in b"</" { ex_arena.push(ch); };
+                    for ch in pnb { ex_arena.push(ch); };
+                    ex_arena.push('>');
+                    let tspecs: [BranchSpec; 1] = [BranchSpec {
+                        off: 0u32, len: ex_arena.len().to_u32(), prop_idx: -1i16, target_pc: after_close.to_i32(), push_ret_pc: -1i32,
+                    }];
+                    build_tag_dispatch(mut b, ex_arena.view_of(), tspecs, false, after_close)
+                } else {
+                    let close_tag: Vec<u8> = [];
+                    for ch in b"</" { close_tag.push(ch); };
+                    for ch in pnb { close_tag.push(ch); };
+                    for ch in b">\n" { close_tag.push(ch); };
+                    let after_val: u32 = emit_lit_bytes(mut b, close_tag.view_of(), cur_next);
+                    let .Some(vp) = compile_schema_node(v, mut b, schema_cur, pcur, after_val) else { prop_ok = false; break };
+                    vp
+                };
+
+                let open_tag: Vec<u8> = ['<'];
+                for ch in pnb { open_tag.push(ch); };
+                open_tag.push('>');
+                cur_next = emit_lit_bytes(mut b, open_tag.view_of(), val_pc);
+            };
+            b.ref_paths = move saved_paths;
+            b.ref_pcs = move saved_pcs;
+            return if prop_ok { .Some(cur_next) } else { .None }
+        };
+    };
+    mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+    .None
+}
+
+priv fn json_is_single_value(sb: [u8]) -> bool {
+    let end: u64 = std.json.skip_ws(sb, 0u64);
+    try { std.json.skip_value(sb, mut end)?; std.json.skip_ws(sb, end) == sb.len() } catch { std.json.Bad { .. } => false }
+}
+
+/// Validate and compile one embedded JSON schema root with an isolated `ref_paths`/`ref_pcs`
+/// cache while preserving cumulative `b.ref_expansions` and already-emitted append-only tables.
+priv fn compile_schema_root_isolated(
+    v: VocabIndex,
+    mut b: Builder,
+    root_cur: std.json.Cursor,
+    next_pc: u32,
+) -> Option<u32> {
+    if !validate_schema_tree(root_cur, mut b) { return .None };
+    let saved_paths: Vec<str> = b.ref_paths;
+    let saved_pcs: Vec<u32> = b.ref_pcs;
+    b.ref_paths = [];
+    b.ref_pcs = [];
+    let res: Option<u32> = compile_schema_node(v, mut b, root_cur, root_cur, next_pc);
+    b.ref_paths = move saved_paths;
+    b.ref_pcs = move saved_pcs;
+    res
+}
+
+priv fn compile_schema_from_cursor_or_str(
+    v: VocabIndex,
+    mut b: Builder,
+    val_cur: std.json.Cursor,
+    next_pc: u32,
+) -> Option<u32> {
+    let k: std.json.Kind = try { val_cur.kind()? } catch { std.json.Bad { .. } => return .None };
+    if k is std.json.Kind.Str {
+        let s_opt: Option<str> = try { .Some(val_cur.as_str()?) } catch { std.json.Bad { .. } => .None };
+        let .Some(s_json) = s_opt else { return .None };
+        let sb: [u8] = s_json;
+        if sb.len > MAX_SCHEMA_BYTES { mark_err(mut b, ERR_LIMIT); return .None };
+        if !json_is_single_value(sb) { mark_err(mut b, ERR_SYNTAX); return .None };
+        let inner_cur: std.json.Cursor = std.json.Cursor.new(sb);
+        return compile_schema_root_isolated(v, mut b, inner_cur, next_pc)
+    };
+    compile_schema_root_isolated(v, mut b, val_cur, next_pc)
+}
+
+/// Compile `<begin><any_text until end><end>` as an Aho-Corasick dispatcher combining
+/// terminator `end_s` with any `excludes` entries (including `excludes: []`).
+priv fn compile_tag_any_text_dispatch(
+    mut b: Builder,
+    ccur: std.json.Cursor,
+    end_s: str,
+    done_pc: u32,
+) -> Option<u32> {
+    let eb: [u8] = end_s;
+    let arena: Vec<u8> = Vec.with_capacity<u8>(eb.len);
+    for ch in eb { arena.push(ch); };
+    let tspecs: Vec<BranchSpec> = [BranchSpec {
+        off: 0u32, len: eb.len.to_u32(), prop_idx: -1i16, target_pc: done_pc.to_i32(), push_ret_pc: -1i32,
+    }];
+    if cursor_opt_field(ccur, "excludes") is .Some(ex_cur) {
+        let ok_ex: bool = try {
+            let it: std.json.Cursor = ex_cur;
+            while it.next_elem()? is .Some(el) {
+                let es: str = el.as_str()?;
+                let exb: [u8] = es;
+                if exb.len > 0u64 {
+                    let eoff: u32 = arena.len().to_u32();
+                    for ch in exb { arena.push(ch); };
+                    tspecs.push(BranchSpec {
+                        off: eoff, len: exb.len.to_u32(), prop_idx: -1i16, target_pc: -1i32, push_ret_pc: -1i32,
+                    });
+                };
+            };
+            true
+        } catch { std.json.Bad { .. } => false };
+        if !ok_ex { return .None };
+    };
+    .Some(build_tag_dispatch(mut b, arena.view_of(), tspecs.view_of(), false, done_pc))
+}
+
+priv fn compile_structural_format_node(
+    v: VocabIndex,
+    mut b: Builder,
+    cur: std.json.Cursor,
+    next_pc: u32,
+) -> Option<u32> {
+    if b.err_code != 0i32 { return .None };
+    if b.parse_depth >= MAX_PARSE_DEPTH { mark_err(mut b, ERR_LIMIT); return .None };
+    b.parse_depth += 1u32;
+    let res: Option<u32> = compile_structural_format_inner(v, mut b, cur, next_pc);
+    b.parse_depth -= 1u32;
+    res
+}
+
+priv fn compile_structural_format_inner(
+    v: VocabIndex,
+    mut b: Builder,
+    cur: std.json.Cursor,
+    next_pc: u32,
+) -> Option<u32> {
+    // Support top-level `{"type": "structural_tag", "format": ...}` wrapper and flat `{"triggers": [...], "tags": [...]}`.
+    let has_triggers_flat: bool = cursor_has_field(cur, "triggers") && cursor_has_field(cur, "tags") && !cursor_has_field(cur, "type");
+    let ftype: str = if has_triggers_flat {
+        "triggered_tags"
+    } else {
+        let t_opt: Option<str> = try { .Some(cur.field("type")?.as_str()?) } catch { std.json.Bad { .. } => .None };
+        let .Some(ts) = t_opt else { mark_err(mut b, ERR_SYNTAX); return .None };
+        ts
+    };
+
+    if ftype == "structural_tag" {
+        let .Some(fmt_cur) = cursor_opt_field(cur, "format") else { mark_err(mut b, ERR_SYNTAX); return .None };
+        return compile_structural_format_node(v, mut b, fmt_cur, next_pc)
+    };
+
+    if ftype == "const_string" {
+        let val_opt: Option<str> = try { .Some(cur.field("value")?.as_str()?) } catch { std.json.Bad { .. } => .None };
+        let .Some(vs) = val_opt else { return .None };
+        return .Some(emit_lit_bytes(mut b, vs, next_pc))
+    };
+
+    if ftype == "json_schema" {
+        let .Some(jsc) = cursor_opt_field(cur, "json_schema") else { return .None };
+        return compile_schema_from_cursor_or_str(v, mut b, jsc, next_pc)
+    };
+
+    if ftype == "ebnf_grammar" {
+        let g_opt: Option<str> = try { .Some(cur.field("ebnf_grammar")?.as_str()?) } catch { std.json.Bad { .. } => .None };
+        let .Some(gs) = g_opt else { return .None };
+        return compile_ebnf_into_builder(mut b, gs, "", next_pc)
+    };
+
+    if ftype == "regex" {
+        let r_opt: Option<str> = try { .Some(cur.field("regex")?.as_str()?) } catch { std.json.Bad { .. } => .None };
+        let .Some(rs) = r_opt else { return .None };
+        let .Some(rdfa) = compile_raw_regex_dfa(rs, b.dialect) else { mark_err(mut b, ERR_SYNTAX); return .None };
+        return .Some(emit_dfa_inst(mut b, move rdfa, false, false, next_pc))
+    };
+
+    if ftype == "qwen_xml_parameter" {
+        let .Some(jsc) = cursor_opt_field(cur, "json_schema") else { return .None };
+        let jk: std.json.Kind = try { jsc.kind()? } catch { std.json.Bad { .. } => return .None };
+        if jk is std.json.Kind.Str {
+            let s_opt: Option<str> = try { .Some(jsc.as_str()?) } catch { std.json.Bad { .. } => .None };
+            let .Some(sj) = s_opt else { return .None };
+            if !json_is_single_value(sj) { mark_err(mut b, ERR_SYNTAX); return .None };
+            let ic: std.json.Cursor = std.json.Cursor.new(sj);
+            return compile_qwen_xml_parameter(v, mut b, ic, next_pc)
+        };
+        return compile_qwen_xml_parameter(v, mut b, jsc, next_pc)
+    };
+
+    if ftype == "any_text" {
+        let ex_arena: Vec<u8> = [];
+        let ex_specs: Vec<BranchSpec> = [];
+        if cursor_opt_field(cur, "excludes") is .Some(ex_cur) {
+            let ok_ex: bool = try {
+                let it: std.json.Cursor = ex_cur;
+                while it.next_elem()? is .Some(el) {
+                    let es: str = el.as_str()?;
+                    let eb: [u8] = es;
+                    if eb.len > 0u64 {
+                        let off: u32 = ex_arena.len().to_u32();
+                        for ch in eb { ex_arena.push(ch); };
+                        ex_specs.push(BranchSpec {
+                            off, len: eb.len.to_u32(), prop_idx: -1i16, target_pc: -1i32, push_ret_pc: -1i32,
+                        });
+                    };
+                };
+                true
+            } catch { std.json.Bad { .. } => false };
+            if !ok_ex { return .None };
+        };
+        return .Some(build_tag_dispatch(mut b, ex_arena.view_of(), ex_specs.view_of(), true, next_pc))
+    };
+
+    if ftype == "sequence" {
+        let .Some(els_cur) = cursor_opt_field(cur, "elements") else { return .None };
+        let .Some(n_els) = cursor_array_len(els_cur) else { return .None };
+        let cur_next: u32 = next_pc;
+        let i: u64 = n_els;
+        while i > 0u64 {
+            i -= 1u64;
+            let .Some(el_c) = cursor_opt_index(els_cur, i) else { return .None };
+            let .Some(epc) = compile_structural_format_node(v, mut b, el_c, cur_next) else { return .None };
+            cur_next = epc;
+        };
+        return .Some(cur_next)
+    };
+
+    if ftype == "or" {
+        let .Some(els_cur) = cursor_opt_field(cur, "elements") else { return .None };
+        let .Some(n_els) = cursor_array_len(els_cur) else { return .None };
+        if n_els == 0u64 { return .None };
+        let pcs: Vec<u32> = Vec.with_capacity<u32>(n_els);
+        for i in 0..n_els {
+            let .Some(el_c) = cursor_opt_index(els_cur, i) else { return .None };
+            let .Some(epc) = compile_structural_format_node(v, mut b, el_c, next_pc) else { return .None };
+            pcs.push(epc);
+        };
+        return emit_fork_chain(mut b, pcs.view_of())
+    };
+
+    if ftype == "tag" {
+        let beg_opt: Option<str> = try { .Some(cur.field("begin")?.as_str()?) } catch { std.json.Bad { .. } => .None };
+        let end_opt: Option<str> = try { .Some(cur.field("end")?.as_str()?) } catch { std.json.Bad { .. } => .None };
+        let .Some(beg_s) = beg_opt else { return .None };
+        let .Some(end_s) = end_opt else { return .None };
+        let content_pc: u32 = if cursor_opt_field(cur, "content") is .Some(ccur) {
+            let is_any: bool = try {
+                ccur.field("type")?.as_str()? == "any_text"
+            } catch { std.json.Bad { .. } => false };
+            if is_any && end_s != "" {
+                let .Some(td_pc) = compile_tag_any_text_dispatch(mut b, ccur, end_s, next_pc) else { return .None };
+                td_pc
+            } else {
+                let end_pc: u32 = emit_lit_bytes(mut b, end_s, next_pc);
+                let .Some(cp) = compile_structural_format_node(v, mut b, ccur, end_pc) else { return .None };
+                cp
+            }
+        } else if cursor_opt_field(cur, "schema") is .Some(scur) {
+            let end_pc: u32 = emit_lit_bytes(mut b, end_s, next_pc);
+            let .Some(cp) = compile_schema_from_cursor_or_str(v, mut b, scur, end_pc) else { return .None };
+            cp
+        } else if cursor_opt_field(cur, "grammar") is .Some(gcur) {
+            let gs_opt: Option<str> = try { .Some(gcur.as_str()?) } catch { std.json.Bad { .. } => .None };
+            let .Some(gs) = gs_opt else { return .None };
+            let end_pc: u32 = emit_lit_bytes(mut b, end_s, next_pc);
+            let .Some(cp) = compile_ebnf_into_builder(mut b, gs, "", end_pc) else { return .None };
+            cp
+        } else {
+            emit_lit_bytes(mut b, end_s, next_pc)
+        };
+        return .Some(emit_lit_bytes(mut b, beg_s, content_pc))
+    };
+
+    if ftype == "triggered_tags" {
+        let triggers: Vec<str> = [];
+        if cursor_opt_field(cur, "triggers") is .Some(tr_cur) {
+            let ok_tr: bool = try {
+                let it: std.json.Cursor = tr_cur;
+                while it.next_elem()? is .Some(el) {
+                    let ts: str = el.as_str()?;
+                    if ts == "" { return .None };
+                    triggers.push(ts);
+                };
+                triggers.len() > 0u64
+            } catch { std.json.Bad { .. } => false };
+            if !ok_tr { return .None };
+        } else {
+            return .None
+        };
+
+        let .Some(tags_cur) = cursor_opt_field(cur, "tags") else { return .None };
+        let .Some(n_tags) = cursor_array_len(tags_cur) else { return .None };
+        if n_tags == 0u64 { return .None };
+
+        let excludes: Vec<str> = [];
+        if cursor_opt_field(cur, "excludes") is .Some(ex_cur) {
+            let ok_ex: bool = try {
+                if !(ex_cur.kind()? is std.json.Kind.Array) {
+                    false
+                } else {
+                    let it: std.json.Cursor = ex_cur;
+                    while it.next_elem()? is .Some(el) { excludes.push(el.as_str()?); };
+                    true
+                }
+            } catch { std.json.Bad { .. } => false };
+            if !ok_ex { return .None };
+        };
+
+        let at_least_one: bool = try { cur.field("at_least_one")?.as_bool()? } catch { std.json.Bad { .. } => false };
+        let stop_after_first: bool = try { cur.field("stop_after_first")?.as_bool()? } catch { std.json.Bad { .. } => false };
+
+        let tag_begins: Vec<str> = Vec.with_capacity<str>(n_tags);
+        let tag_body_pcs: Vec<u32> = Vec.with_capacity<u32>(n_tags);
+
+        let after_tag_ret_pc: u32 = emit_inst(mut b, Inst.End); // placeholder: loops to post-first TagDispatch (or `next_pc` if `stop_after_first`)
+
+        for ti in 0..n_tags {
+            let .Some(tcur) = cursor_opt_index(tags_cur, ti) else { return .None };
+            let beg_opt: Option<str> = try { .Some(tcur.field("begin")?.as_str()?) } catch { std.json.Bad { .. } => .None };
+            let end_opt: Option<str> = try { .Some(tcur.field("end")?.as_str()?) } catch { std.json.Bad { .. } => .None };
+            let .Some(beg_s) = beg_opt else { return .None };
+            let .Some(end_s) = end_opt else { return .None };
+            if beg_s == "" { return .None };
+            tag_begins.push(beg_s);
+
+            let body_pc: u32 = if cursor_opt_field(tcur, "content") is .Some(ccur) {
+                let is_any: bool = try {
+                    ccur.field("type")?.as_str()? == "any_text"
+                } catch { std.json.Bad { .. } => false };
+                if is_any && end_s != "" {
+                    let .Some(td_pc) = compile_tag_any_text_dispatch(mut b, ccur, end_s, PC_END) else { return .None };
+                    td_pc
+                } else {
+                    let end_pc: u32 = emit_lit_bytes(mut b, end_s, PC_END);
+                    let .Some(cp) = compile_structural_format_node(v, mut b, ccur, end_pc) else { return .None };
+                    cp
+                }
+            } else if cursor_opt_field(tcur, "schema") is .Some(scur) {
+                let end_pc: u32 = emit_lit_bytes(mut b, end_s, PC_END);
+                let .Some(cp) = compile_schema_from_cursor_or_str(v, mut b, scur, end_pc) else { return .None };
+                cp
+            } else if cursor_opt_field(tcur, "grammar") is .Some(gcur) {
+                let gs_opt: Option<str> = try { .Some(gcur.as_str()?) } catch { std.json.Bad { .. } => .None };
+                let .Some(gs) = gs_opt else { return .None };
+                let end_pc: u32 = emit_lit_bytes(mut b, end_s, PC_END);
+                let .Some(cp) = compile_ebnf_into_builder(mut b, gs, "", end_pc) else { return .None };
+                cp
+            } else {
+                emit_lit_bytes(mut b, end_s, PC_END)
+            };
+            tag_body_pcs.push(body_pc);
+        };
+
+        // Group tags by each trigger `tr` that is a prefix of `tag.begin`!
+        let ac_arena: Vec<u8> = [];
+        let ac_specs: Vec<BranchSpec> = [];
+
+        for tri in 0..triggers.len() {
+            let tr_b: [u8] = triggers[tri];
+            let rem_arena: Vec<u8> = [];
+            let rem_specs: Vec<BranchSpec> = [];
+            let exact_target: i32 = -1i32;
+
+            for ti in 0..n_tags {
+                let tb: [u8] = tag_begins[ti];
+                if tb.len >= tr_b.len {
+                    let pref_ok: bool = for k in 0..tr_b.len {
+                        if tb[k] != tr_b[k] { break false };
+                    } else { true };
+                    if pref_ok {
+                        let rem_len: u64 = tb.len - tr_b.len;
+                        if rem_len == 0u64 {
+                            exact_target = tag_body_pcs[ti].to_i32();
+                        } else {
+                            let roff: u32 = rem_arena.len().to_u32();
+                            for k in tr_b.len..tb.len { rem_arena.push(tb[k]); };
+                            rem_specs.push(BranchSpec {
+                                off: roff,
+                                len: rem_len.to_u32(),
+                                prop_idx: -1i16,
+                                target_pc: tag_body_pcs[ti].to_i32(),
+                                push_ret_pc: -1i32,
+                            });
+                        };
+                    };
+                };
+            };
+
+            let trig_target_pc: i32 = if rem_specs.len() == 0u64 {
+                exact_target
+            } else if exact_target < 0i32 {
+                let croot: u32 = build_choice_trie(mut b, rem_arena.view_of(), rem_specs.view_of());
+                emit_inst(mut b, Inst.ChoiceTrie { root: croot }).to_i32()
+            } else {
+                let croot: u32 = build_choice_trie(mut b, rem_arena.view_of(), rem_specs.view_of());
+                let ct_pc: u32 = emit_inst(mut b, Inst.ChoiceTrie { root: croot });
+                b.has_forks = true;
+                emit_inst(mut b, Inst.Fork { first: exact_target.to_u32(), second: ct_pc }).to_i32()
+            };
+
+            if trig_target_pc < 0i32 { return .None };
+            let aoff: u32 = ac_arena.len().to_u32();
+            for ch in tr_b { ac_arena.push(ch); };
+            ac_specs.push(BranchSpec {
+                off: aoff,
+                len: tr_b.len.to_u32(),
+                prop_idx: -1i16,
+                target_pc: trig_target_pc,
+                push_ret_pc: after_tag_ret_pc.to_i32(),
+            });
+        };
+
+        for exi in 0..excludes.len() {
+            let eb: [u8] = excludes[exi];
+            if eb.len > 0u64 {
+                let aoff: u32 = ac_arena.len().to_u32();
+                for ch in eb { ac_arena.push(ch); };
+                ac_specs.push(BranchSpec {
+                    off: aoff, len: eb.len.to_u32(), prop_idx: -1i16, target_pc: -1i32, push_ret_pc: -1i32,
+                });
+            };
+        };
+
+        if at_least_one {
+            // Direct tag ChoiceTrie (no leading prose before the first tag!)
+            let beg_arena: Vec<u8> = [];
+            let beg_specs: Vec<BranchSpec> = [];
+            for ti in 0..n_tags {
+                let tb: [u8] = tag_begins[ti];
+                let boff: u32 = beg_arena.len().to_u32();
+                for ch in tb { beg_arena.push(ch); };
+                beg_specs.push(BranchSpec {
+                    off: boff,
+                    len: tb.len.to_u32(),
+                    prop_idx: -1i16,
+                    target_pc: tag_body_pcs[ti].to_i32(),
+                    push_ret_pc: after_tag_ret_pc.to_i32(),
+                });
+            };
+            let broot: u32 = build_choice_trie(mut b, beg_arena.view_of(), beg_specs.view_of());
+            let first_tag_pc: u32 = emit_inst(mut b, Inst.ChoiceTrie { root: broot });
+            if stop_after_first {
+                b.insts[after_tag_ret_pc.to_u64()] = Inst.Jump { target: next_pc };
+            } else {
+                let loop_td: u32 = build_tag_dispatch(mut b, ac_arena.view_of(), ac_specs.view_of(), true, next_pc);
+                b.insts[after_tag_ret_pc.to_u64()] = Inst.Jump { target: loop_td };
+            };
+            return .Some(first_tag_pc)
+        };
+
+        let loop_td: u32 = build_tag_dispatch(mut b, ac_arena.view_of(), ac_specs.view_of(), true, next_pc);
+        if stop_after_first {
+            b.insts[after_tag_ret_pc.to_u64()] = Inst.Jump { target: next_pc };
+        } else {
+            b.insts[after_tag_ret_pc.to_u64()] = Inst.Jump { target: loop_td };
+        };
+        return .Some(loop_td)
+    };
+
+    mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+    .None
+}

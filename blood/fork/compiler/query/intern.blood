@@ -1,0 +1,1888 @@
+namespace blood.query
+
+// Store each full subject once, in dense ordinal order. A lookup opens
+// a small hash bucket of (hint, ordinal) pairs. A matching hint always
+// requires the original value. The seal chains authenticated directories.
+pub const MAX_ORDINAL: u32 = 268_435_455
+
+/// K2 supplies an exact delta for inputs, including absent keys. An output can outlive
+/// its provider's last evaluation, so it also names the projection observed at the time.
+@derive(Eq, std.Hash, bind.Pack, Copy)
+pub enum Node {
+    Library(blood_core.ContentDigest)
+    Input(blood_core.InputKey)
+    Output { task: u32, facet: blood_core.Facet, seen: blood_core.Presence }
+}
+
+@derive(Eq, std.Hash, bind.Pack, Copy)
+pub enum InternSubject {
+    Member(blood_core.DefId)
+    Bucket(blood_core.ContentDigest)
+    Group(blood_core.ContentDigest)
+    Inst(blood_core.ContentDigest)
+    Asset(blood_core.ContentDigest)
+    Root(blood_core.ContentDigest)
+    Specialized { subject: blood_core.Subject, spec: blood_core.ContentDigest }
+    Observation { node: Node, foreign: bool }
+    Durable(blood_core.DefId)
+    Guard(blood_core.InputKey)
+}
+
+@derive(bind.Pack, Copy)
+priv struct InternPage {
+    priv size: u64
+    priv plain: u64 = 0
+    priv digest: blood_core.ContentDigest
+}
+@derive(bind.Pack)
+priv struct InternDirectory {
+    priv count: u32
+    priv pages: Vec<InternPage>
+    priv instances: Vec<(blood_core.DefId, u32)>
+    priv missing: Vec<(u32, blood_core.Facet)>
+}
+priv struct InternFrame {
+    priv base: u32
+    priv count: u32
+    priv pages: Vec<(u64, InternPage)>
+}
+
+pub struct OrdinalInterner {
+    // Dense lookup hints for the sole immutable std frame, when one is pinned.
+    priv lookup: Vec<u8> = []
+    priv members: u32 = 0
+    priv base_path: str = ""
+    priv path: str = ""
+    priv base_digest: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    priv base_size: u64 = 0
+    priv size: u64 = 0
+    priv prefix: u32 = 0
+    priv frames: Vec<InternFrame> = []
+    priv hints: Map<u64, Vec<(u32, u32)>> = Map.new()
+    priv values: Map<u64, Vec<InternSubject>> = Map.new()
+    priv to_ord: Map<InternSubject, u32> = Map.new()
+    // Zero is an empty bucket; otherwise the subject hash's high word over a one-based from_ord index.
+    priv slots: Vec<u64> = []
+    priv from_ord: Vec<InternSubject> = []
+    // std.Hash.hash of each from_ord entry, same index. Growth and probes
+    // read it instead of rehashing a subject.
+    priv hashes: Vec<u64> = []
+    // Only specializations and observed optional facets need a family index.
+    priv instances: Map<blood_core.DefId, Vec<u32>> = Map.new()
+    priv missing: Map<u32, Vec<blood_core.Facet>> = Map.new()
+    // Known `.Member` ordinals of one writer, indexed by `lo - 1`; zero is unknown. Ordinals
+    // never move, so the cache only grows. Library members of a pinned std frame skip it.
+    priv member_writer: u64 = 0
+    priv member_ords: Vec<u32> = []
+    priv flushed_len: u32 = 0
+    // Ordinals a cold reconcile wave held before it ran (`run_frontier`): numbered in an order
+    // no timing changes, so `canonicalize` keeps them.
+    priv seed_base: u32 = 0
+    priv digest: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    priv base_map: PackMap = PackMap {}
+    priv tail_map: PackMap = PackMap {}
+    priv page_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv page_out: Vec<u8> = []
+    priv zstd_scratch: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
+    // While true (fresh cold reconcile waves with `ObsTables` and no library), fresh
+    // observations append to `from_ord` with a zero hash placeholder and skip `slots`.
+    // Cleared by `canonicalize` or `intern_flush_unindexed_obs`.
+    priv obs_unindexed: bool = false
+    // Exact count of nonzero entries currently in `slots` (0 while `slots` is empty).
+    priv indexed_count: u64 = 0
+}
+
+priv const INTERN_MAGIC: str = "B2INTPK1"
+priv const INTERN_FORMAT: u32 = 5
+priv const INTERN_HEADER: u64 = 16
+priv const INTERN_DIRECTORY_MAX: u64 = 256 * 1024 * 1024
+priv const INTERN_FRAME_TAG: str = "b2.query.intern.directory.v5"
+priv const INTERN_CHAIN_TAG: str = "b2.query.intern.chain.v5"
+priv const INTERN_PAGE_TAG: str = "b2.query.intern.page.v5"
+
+priv fn pack_raw_node(node: Node, mut out: buf<u8>) {
+    match node {
+        .Library(h) => { out.push(0u8); pack_raw_digest(h, mut out) }
+        .Input(key) => { out.push(1u8); pack_raw_input_key(key, mut out) }
+        .Output { task, facet, seen } => {
+            out.push(2u8)
+            bind.Pack.pack(task, mut out)
+            bind.Pack.pack(facet, mut out)
+            pack_raw_presence(seen, mut out)
+        }
+    }
+}
+
+priv fn unpack_raw_node(bytes: [u8], mut r: bind.Reader) -> Node fails { std.Malformed } {
+    let tag = bind.byte(bytes, mut r)?
+    if tag == 0u8 { .Library(unpack_raw_digest(bytes, mut r)?) }
+    else if tag == 1u8 { .Input(unpack_raw_input_key(bytes, mut r)?) }
+    else if tag == 2u8 {
+        let task: u32 = bind.Pack.unpack(bytes, mut r)?
+        let facet: blood_core.Facet = bind.Pack.unpack(bytes, mut r)?
+        let seen = unpack_raw_presence(bytes, mut r)?
+        .Output { task, facet, seen }
+    } else { fail std.Malformed { at: r.at - 1 } }
+}
+
+priv fn pack_raw_intern_subject(subj: InternSubject, mut out: buf<u8>) {
+    match subj {
+        .Member(id) => { out.push(0u8); pack_raw_defid(id, mut out) }
+        .Bucket(h) => { out.push(1u8); pack_raw_digest(h, mut out) }
+        .Group(h) => { out.push(2u8); pack_raw_digest(h, mut out) }
+        .Inst(h) => { out.push(3u8); pack_raw_digest(h, mut out) }
+        .Asset(h) => { out.push(4u8); pack_raw_digest(h, mut out) }
+        .Root(h) => { out.push(5u8); pack_raw_digest(h, mut out) }
+        .Specialized { subject, spec } => {
+            out.push(6u8)
+            pack_raw_subject(subject, mut out)
+            pack_raw_digest(spec, mut out)
+        }
+        .Observation { node, foreign } => {
+            out.push(7u8)
+            pack_raw_node(node, mut out)
+            bind.Pack.pack(foreign, mut out)
+        }
+        .Durable(id) => { out.push(8u8); pack_raw_defid(id, mut out) }
+        .Guard(key) => { out.push(9u8); pack_raw_input_key(key, mut out) }
+    }
+}
+
+priv fn unpack_raw_intern_subject(bytes: [u8], mut r: bind.Reader) -> InternSubject fails { std.Malformed } {
+    let tag = bind.byte(bytes, mut r)?
+    if tag == 0u8 { .Member(unpack_raw_defid(bytes, mut r)?) }
+    else if tag == 1u8 { .Bucket(unpack_raw_digest(bytes, mut r)?) }
+    else if tag == 2u8 { .Group(unpack_raw_digest(bytes, mut r)?) }
+    else if tag == 3u8 { .Inst(unpack_raw_digest(bytes, mut r)?) }
+    else if tag == 4u8 { .Asset(unpack_raw_digest(bytes, mut r)?) }
+    else if tag == 5u8 { .Root(unpack_raw_digest(bytes, mut r)?) }
+    else if tag == 6u8 {
+        let subject = unpack_raw_subject(bytes, mut r)?
+        let spec = unpack_raw_digest(bytes, mut r)?
+        .Specialized { subject, spec }
+    } else if tag == 7u8 {
+        let node = unpack_raw_node(bytes, mut r)?
+        let foreign: bool = bind.Pack.unpack(bytes, mut r)?
+        .Observation { node, foreign }
+    } else if tag == 8u8 { .Durable(unpack_raw_defid(bytes, mut r)?) }
+    else if tag == 9u8 { .Guard(unpack_raw_input_key(bytes, mut r)?) }
+    else { fail std.Malformed { at: r.at - 1 } }
+}
+
+priv fn unpack_intern_subject_list(bytes: [u8], mut r: bind.Reader) -> Vec<InternSubject> fails { std.Malformed } {
+    let count: u64 = 0
+    let b: buf<InternSubject> = bind.open_vec_buf<InternSubject>(bytes, mut r, mut count)?
+    defer bind.leave(mut r)
+    for _ in 0..count { b.push(unpack_raw_intern_subject(bytes, mut r)?) }
+    Vec { items: b }
+}
+
+priv fn unpack_intern_subjects(bytes: [u8], max_bytes: u64) -> Vec<InternSubject> fails { std.Malformed } {
+    let r = query_reader_within(bytes, max_bytes)?
+    let rows = unpack_intern_subject_list(bytes, mut r)?
+    bind.finished(bytes, r)?
+    rows
+}
+
+priv fn stream_intern_pages(
+    bytes: [u8], mut r: bind.Reader, want: u64, file_size: u64, mut at: u64, populate: bool
+) -> Vec<(u64, InternPage)> fails { std.Malformed } {
+    let page_n: u64 = bind.open_vec_header<InternPage>(bytes, mut r)?
+    defer bind.leave(mut r)
+    if page_n != want { fail std.Malformed { at: r.at } }
+    // Each `InternPage` consumes at least two 1-byte varints plus a 32-byte digest.
+    let rem = if r.at <= bytes.len { bytes.len - r.at } else { 0u64 }
+    if page_n > rem / 34u64 { fail std.Malformed { at: r.at } }
+    let pages: Vec<(u64, InternPage)> = if populate { Vec.with_capacity(page_n) } else { [] }
+    for _ in 0..page_n {
+        let size: u64 = bind.Pack.unpack(bytes, mut r)?
+        let plain: u64 = bind.Pack.unpack(bytes, mut r)?
+        let digest = unpack_raw_digest(bytes, mut r)?
+        if !fits_block(size, plain) || size > file_size - at { fail std.Malformed { at: r.at } }
+        if populate { pages.push((at, InternPage { size, plain, digest })) }
+        at += size
+    }
+    pages
+}
+
+priv fn stream_intern_instances(
+    bytes: [u8], mut r: bind.Reader, populate: bool, mut out: Map<blood_core.DefId, Vec<u32>>
+) fails { std.Malformed } {
+    let count: u64 = bind.open_vec_header<(blood_core.DefId, u32)>(bytes, mut r)?
+    defer bind.leave(mut r)
+    // Each entry consumes a 16-byte `DefId` plus at least a 1-byte ordinal varint.
+    let rem = if r.at <= bytes.len { bytes.len - r.at } else { 0u64 }
+    if count > rem / 17u64 { fail std.Malformed { at: r.at } }
+    let has_last = false
+    let last_id = blood_core.DefId { hi: 0, lo: 0 }
+    let last_slot = 0u64
+    for _ in 0..count {
+        let id = unpack_raw_defid(bytes, mut r)?
+        let ord: u32 = bind.Pack.unpack(bytes, mut r)?
+        if populate {
+            if has_last && id == last_id {
+                out.push_at(last_slot, ord)
+            } else {
+                last_slot = out.ensure_default<blood_core.DefId, Vec<u32>>(id)
+                out.push_at(last_slot, ord)
+                last_id = id
+                has_last = true
+            }
+        }
+    }
+}
+
+priv fn stream_intern_missing(
+    bytes: [u8], mut r: bind.Reader, populate: bool, mut out: Map<u32, Vec<blood_core.Facet>>
+) fails { std.Malformed } {
+    let count: u64 = bind.open_vec_header<(u32, blood_core.Facet)>(bytes, mut r)?
+    defer bind.leave(mut r)
+    // Each entry consumes at least a 1-byte task varint plus a 1-byte `Facet` tag.
+    let rem = if r.at <= bytes.len { bytes.len - r.at } else { 0u64 }
+    if count > rem / 2u64 { fail std.Malformed { at: r.at } }
+    let has_last = false
+    let last_task = 0u32
+    let last_slot = 0u64
+    for _ in 0..count {
+        let (task, facet): (u32, blood_core.Facet) = bind.Pack.unpack(bytes, mut r)?
+        if populate {
+            if has_last && task == last_task {
+                out.push_at(last_slot, facet)
+            } else {
+                last_slot = out.ensure_default<u32, Vec<blood_core.Facet>>(task)
+                out.push_at(last_slot, facet)
+                last_task = task
+                has_last = true
+            }
+        }
+    }
+}
+
+priv fn pack_intern_directory(dir: InternDirectory) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64 + dir.pages.len() * 34u64 + dir.instances.len() * 17u64 + dir.missing.len() * 2u64)
+    bind.Pack.pack(dir.count, mut out.items)
+    bind.Pack.pack(dir.pages.len(), mut out.items)
+    for p in dir.pages {
+        bind.Pack.pack(p.size, mut out.items)
+        bind.Pack.pack(p.plain, mut out.items)
+        pack_raw_digest(p.digest, mut out.items)
+    }
+    bind.Pack.pack(dir.instances.len(), mut out.items)
+    for (id, ord) in dir.instances {
+        pack_raw_defid(id, mut out.items)
+        bind.Pack.pack(ord, mut out.items)
+    }
+    bind.Pack.pack(dir.missing, mut out.items)
+    out
+}
+
+/// Validates a frame directory in one pass, advancing `at` past every listed page.
+/// When `populate` is false, verifies wire framing and page bounds without allocating
+/// page vectors or inserting into `instances` / `missing`.
+priv fn decode_intern_directory(
+    bytes: [u8], max_bytes: u64, remaining: u32, exact_count: Option<u32>,
+    file_size: u64, mut at: u64, populate: bool,
+    mut instances: Map<blood_core.DefId, Vec<u32>>, mut missing: Map<u32, Vec<blood_core.Facet>>
+) -> (u32, Vec<(u64, InternPage)>) fails { std.Malformed } {
+    let r = query_reader_within(bytes, max_bytes)?
+    let count: u32 = bind.Pack.unpack(bytes, mut r)?
+    if count == 0 || count > remaining { fail std.Malformed { at: r.at } }
+    if exact_count is .Some(want) && count != want { fail std.Malformed { at: r.at } }
+    let pages = stream_intern_pages(bytes, mut r, 2 * page_count(count), file_size, mut at, populate)?
+    stream_intern_instances(bytes, mut r, populate, mut instances)?
+    stream_intern_missing(bytes, mut r, populate, mut missing)?
+    bind.finished(bytes, r)?
+    (count, pages)
+}
+
+/// Wire codes for the task word, in `Phase` declaration order. A code is a tag, never a
+/// scheduling order, and all codes fit the four ordinal bits the word reserves.
+priv const TASK_PHASES: [blood_core.Phase; 14] = [
+    .Expand, .Members, .Contract, .Access, .Check, .Emit, .Behavior, .Link, .Test, .Bake, .Instance, .Verify, .Unit, .CountedUnit
+]
+
+pub fn phase_code(phase: blood_core.Phase) -> u64 {
+    match phase {
+        .Expand => 1
+        .Members => 2
+        .Contract => 3
+        .Access => 4
+        .Check => 5
+        .Emit => 6
+        .Behavior => 7
+        .Link => 8
+        .Test => 9
+        .Bake => 10
+        .Instance => 11
+        .Verify => 12
+        .Unit => 13
+        .CountedUnit => 14
+    }
+}
+
+pub fn code_phase(code: u64) -> Option<blood_core.Phase> {
+    if code == 0 || code > TASK_PHASES.len() { return .None }
+    .Some(TASK_PHASES[code - 1])
+}
+
+/// The tagged subject an unspecialized product is addressed by. Every variant carries its whole
+/// identity, so high-word twins of one lineage stay two ordinals.
+priv fn subject_of(subject: blood_core.Subject) -> InternSubject {
+    match subject {
+        .Member(id) => .Member(id)
+        .Bucket(h) => .Bucket(h)
+        .Group(h) => .Group(h)
+        .Root(h) => .Root(h)
+        .Asset(h) => .Asset(h)
+    }
+}
+
+/// One ordinal per complete subject and specialization pair: a specialization never borrows its
+/// base subject's ordinal, so two closed instances of one member stay two tasks.
+priv fn task_subject(subject: blood_core.Subject, spec: Option<blood_core.ContentDigest>) -> InternSubject {
+    match spec {
+        .Some(h) => .Specialized { subject, spec: h }
+        .None => subject_of(subject)
+    }
+}
+
+pub fn OrdinalInterner.ordinal(mut ix: OrdinalInterner, subject: blood_core.Subject, spec: Option<blood_core.ContentDigest>) -> u32 needs { std.sys.Fs } fails { CacheFault } {
+    let ord = OrdinalInterner.intern(mut ix, task_subject(subject, spec))?
+    if ord == 0 { fail CacheFault.Exhausted }
+    ord
+}
+
+priv const INTERN_ROWS: u64 = 128
+
+priv fn page_count(n: u32) -> u64 { (n.to_u64() + INTERN_ROWS - 1) / INTERN_ROWS }
+
+/// Maximum reusable capacity kept across pack reads and zstd decodes (16 MiB).
+/// A single oversized block is still decoded cleanly, then its scratch is released.
+const PACK_SCRATCH_MAX: u64 = 16 * 1024 * 1024
+
+/// File identity observed on `lstat` and re-checked on `stat_fd` before mapping
+/// or reading, so an unlinked, replaced, or resized pack cannot alias or SIGBUS.
+@derive(Copy, Eq)
+struct PackId {
+    dev: u64 = 0
+    inode: u64 = 0
+    inode_hi: u64 = 0
+    len: u64 = 0
+    modified_ns: i64 = 0
+}
+
+fn pack_id_of(st: std.sys.Stat) -> PackId {
+    PackId { dev: st.dev, inode: st.inode, inode_hi: st.inode_hi, len: st.len, modified_ns: st.modified.ns }
+}
+
+fn pack_id_has_file_id(id: PackId) -> bool {
+    id.inode != 0 || id.inode_hi != 0
+}
+
+fn pack_id_same_file(expected: PackId, actual: PackId, exact: bool) -> bool {
+    if pack_id_has_file_id(expected) || pack_id_has_file_id(actual) {
+        if expected.dev != actual.dev || expected.inode != actual.inode || expected.inode_hi != actual.inode_hi {
+            return false
+        }
+    }
+    if exact {
+        return actual.len == expected.len && actual.modified_ns == expected.modified_ns
+    }
+    actual.len >= expected.len
+}
+
+/// Expected identity constraint when opening a pack file.
+@derive(Copy)
+struct PackExpect {
+    min_len: u64 = 0
+    exact: bool = false
+    pinned: Option<PackId> = .None
+}
+
+fn pack_id_matches(id: PackId, expect: PackExpect) -> bool {
+    if expect.pinned is .Some(want) && id != want { return false }
+    if expect.exact { id.len == expect.min_len } else { id.len >= expect.min_len }
+}
+
+/// Read-only backing for a sealed pack file (`memo.*` or `intern.*`).
+/// Host filesystems always use `Mapped` (`std.sys.Fs.mmap_ro_fd` -> `ReadView`).
+/// `ReadAt` is used ONLY when `mmap_ro_fd` fails with `ENOSYS`/`ENOTSUP` (e.g.
+/// WASM or a stub `Fs`) or a virtual in-memory `Fs` (`SimFs`/`MemFs`) returns a
+/// non-mapped `Mem` snapshot rather than an OS mapping.
+enum PackBacking {
+    Closed
+    Empty
+    Mapped { rv: std.rt.ReadView }
+    ReadAt
+}
+
+struct PackMap {
+    path: str = ""
+    id: PackId = PackId {}
+    exact: bool = false
+    backing: PackBacking = .Closed
+}
+
+struct MemoMaps {
+    base: PackMap = PackMap {}
+    tail: PackMap = PackMap {}
+}
+
+fn pack_mmap_unsupported(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == std.os.ENOSYS || code == std.os.ENOTSUP
+        _ => false
+    }
+}
+
+/// Opens `path` read-only without following a final symlink (`Fs.stat` is `lstat`
+/// plus `OpenHow.ReadNonBlock` and `Fs.stat_fd` identity match; `std.sys.OpenHow`
+/// exposes no read-only `O_NOFOLLOW` variant yet), writing its validated identity
+/// to `id` and whether both stats reported a matching `FileId` to `has_file_id`.
+fn pack_open_verified_fd(path: str, expect: PackExpect, mut id: PackId, mut has_file_id: bool) -> std.os.Fd needs { std.sys.Fs } fails { CacheFault } {
+    let st_path = std.sys.Fs.stat(path) ?? fail CacheFault.Missing
+    if !(st_path.kind is .File) { fail CacheFault.Damaged }
+    id = pack_id_of(st_path)
+    if !pack_id_matches(id, expect) { fail CacheFault.Damaged }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? fail CacheFault.Storage
+    errdefer std.sys.close_quiet(move fd)
+    let st_fd = std.sys.Fs.stat_fd(fd) ?? fail CacheFault.Storage
+    if !(st_fd.kind is .File) || st_fd.len != st_path.len || st_fd.modified.ns != st_path.modified.ns {
+        fail CacheFault.Damaged
+    }
+    // Two absent file IDs (0, 0) never prove aliasing (e.g. volumes without FileIdInfo);
+    // require matching `Some(FileId)` to map, and fall back to `.ReadAt` when both are absent.
+    has_file_id = match (st_path.file_id(), st_fd.file_id()) {
+        (.Some(pa), .Some(pb)) => if pa == pb { true } else { fail CacheFault.Damaged }
+        (.None, .None) => false
+        _ => fail CacheFault.Damaged
+    }
+    move fd
+}
+
+/// Maps an already-verified non-empty descriptor read-only without `MmapAdvice.Random`,
+/// preserving kernel fault-around for contiguous scans. Returns `.None` only when
+/// `mmap_ro_fd` fails with `ENOSYS`/`ENOTSUP`.
+fn pack_try_mmap_fd(fd: std.os.Fd, expected_len: u64) -> Option<std.ReadMap> needs { std.sys.Fs } fails { CacheFault } {
+    let m: std.ReadMap = try {
+        std.sys.Fs.mmap_ro_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if pack_mmap_unsupported(kind) { return .None }
+            fail CacheFault.Storage
+        }
+    }
+    if m.len() != expected_len {
+        let _ = try m.close()
+        fail CacheFault.Damaged
+    }
+    .Some(move m)
+}
+
+priv fn pack_backing_from_map(move m: std.ReadMap) -> PackBacking {
+    let _ = try m.advise(.Random)
+    match std.MmapTableBacking.from_map(move m) {
+        .Mapped { rv } => PackBacking.Mapped { rv }
+        .Mem { .. } => PackBacking.ReadAt
+    }
+}
+
+/// Opens `path` read-only without following a final symlink, skips mapping 0-byte
+/// files, and maps host files via `Fs.mmap_ro_fd` with `MmapAdvice.Random`.
+fn pack_map_open(path: str, expect: PackExpect) -> PackMap needs { std.sys.Fs } fails { CacheFault } {
+    let id = PackId {}
+    let has_file_id = false
+    let fd = pack_open_verified_fd(path, expect, mut id, mut has_file_id)?
+    defer std.sys.close_quiet(move fd)
+    if id.len == 0 {
+        return PackMap { path: path.clone(), id, exact: expect.exact, backing: .Empty }
+    }
+    let backing: PackBacking = if !has_file_id {
+        PackBacking.ReadAt
+    } else {
+        match pack_try_mmap_fd(fd, id.len)? {
+            .Some(m) => pack_backing_from_map(move m)
+            .None => PackBacking.ReadAt
+        }
+    }
+    PackMap { path: path.clone(), id, exact: expect.exact, backing }
+}
+
+fn pack_map_is_open(m: PackMap) -> bool {
+    !(m.backing is .Closed)
+}
+
+/// Releases any OS mapping held by `m`. Safe to call more than once and required
+/// before renaming, truncating, or unlinking the file on Windows.
+fn pack_map_close(mut m: PackMap) {
+    match m.backing {
+        .Mapped { rv } => {
+            if rv.len() != 0 { let _ = try std.rt.ReadView.close(rv) }
+        }
+        _ => ()
+    }
+    m.backing = .Closed
+    m.path = ""
+    m.id = PackId {}
+    m.exact = false
+}
+
+fn memo_maps_close(mut maps: MemoMaps) {
+    pack_map_close(mut maps.base)
+    pack_map_close(mut maps.tail)
+}
+
+fn pack_scratch_release(mut buf: std.bytes.Bytes) {
+    buf.clear()
+    if buf.cap() > PACK_SCRATCH_MAX { buf = std.bytes.Bytes.new() }
+}
+
+/// Copies `[at, at + size)` from `m` into `out` (replacing its contents).
+/// Bounds are checked against `m.id.len` using subtraction to avoid overflow.
+fn pack_map_read_into(m: PackMap, at: u64, size: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { CacheFault } {
+    if m.backing is .Closed { out.clear(); fail CacheFault.Invariant }
+    if at > m.id.len || size > m.id.len - at { out.clear(); fail CacheFault.Damaged }
+    if size == 0 { out.clear(); return }
+    match m.backing {
+        .Mapped { rv } => {
+            // Keep already-initialized bytes instead of zero-filling on reuse;
+            // `rv.read_into` overwrites `[0..size)` on success and `out` is cleared on failure.
+            if out.len() < size { out.resize(size, 0u8) } else { out.truncate(size) }
+            let ok = {
+                let dst: [u8] = out.slice_mut(0, size)
+                rv.read_into(at, mut dst)
+            }
+            if !ok { out.clear(); fail CacheFault.Damaged }
+        }
+        .ReadAt => {
+            out.clear()
+            let st_path = std.sys.Fs.stat(m.path) ?? fail CacheFault.Missing
+            let path_id = pack_id_of(st_path)
+            if !(st_path.kind is .File) || !pack_id_same_file(m.id, path_id, m.exact) { fail CacheFault.Damaged }
+            let fd = std.sys.Fs.open(m.path, .ReadNonBlock) ?? fail CacheFault.Storage
+            defer std.sys.close_quiet(move fd)
+            let st_fd = std.sys.Fs.stat_fd(fd) ?? fail CacheFault.Storage
+            let fd_id = pack_id_of(st_fd)
+            if !(st_fd.kind is .File) || !pack_id_same_file(m.id, fd_id, m.exact) || !pack_id_same_file(path_id, fd_id, m.exact) {
+                fail CacheFault.Damaged
+            }
+            if (std.sys.Fs.read_at(fd, at, size, mut out) ?? 0) != size { out.clear(); fail CacheFault.Damaged }
+        }
+        .Empty => { out.clear(); fail CacheFault.Damaged }
+        .Closed => { out.clear(); fail CacheFault.Invariant }
+    }
+}
+
+/// Releases `ix`'s tail mapping, decoded-page caches, and scratch buffers while keeping
+/// an immutable external `base_map` open across non-base prefixed installs.
+priv fn intern_close_tail(mut ix: OrdinalInterner) {
+    pack_map_close(mut ix.tail_map)
+    ix.hints = Map.new()
+    ix.values = Map.new()
+    ix.to_ord = Map.new()
+    ix.member_writer = 0
+    ix.member_ords = []
+    ix.page_buf = std.bytes.Bytes.new()
+    ix.page_out = []
+    ix.zstd_scratch = std.compress.zstd.DecompressScratch.new()
+}
+
+/// Releases all active read-only pack mappings, decoded-page caches, and scratch buffers on `ix`.
+/// Keeps unflushed suffix state (`from_ord`, `hashes`, `slots`), directory tables (`frames`,
+/// `instances`, `missing`), and file metadata so `staged` or a later lazy remap stays valid.
+pub fn OrdinalInterner.close(mut ix: OrdinalInterner) {
+    pack_map_close(mut ix.base_map)
+    intern_close_tail(mut ix)
+}
+
+priv fn intern_scratch_release(mut ix: OrdinalInterner, peak: u64) {
+    pack_scratch_release(mut ix.page_buf)
+    vec_scratch_release(mut ix.page_out, peak)
+}
+
+priv fn intern_load_page(mut ix: OrdinalInterner, is_base: bool, at: u64, page: InternPage) needs { std.sys.Fs } fails { CacheFault } {
+    if !fits_block(page.size, page.plain) {
+        intern_scratch_release(mut ix, page.plain)
+        fail CacheFault.Damaged
+    }
+    let use_base = is_base || ix.base_path == ix.path
+    if use_base {
+        if !pack_map_is_open(ix.base_map) || ix.base_map.path != ix.base_path {
+            pack_map_close(mut ix.base_map)
+            let base_expect = if ix.base_size != 0 && ix.base_path != ix.path {
+                PackExpect { min_len: ix.base_size, exact: true }
+            } else { PackExpect { min_len: INTERN_HEADER } }
+            ix.base_map = pack_map_open(ix.base_path, base_expect)?
+        }
+        try { pack_map_read_into(ix.base_map, at, page.size, mut ix.page_buf)? } catch {
+            fault => { intern_scratch_release(mut ix, page.plain); fail fault }
+        }
+    } else {
+        if !pack_map_is_open(ix.tail_map) || ix.tail_map.path != ix.path {
+            pack_map_close(mut ix.tail_map)
+            ix.tail_map = pack_map_open(ix.path, PackExpect { min_len: INTERN_HEADER })?
+        }
+        try { pack_map_read_into(ix.tail_map, at, page.size, mut ix.page_buf)? } catch {
+            fault => { intern_scratch_release(mut ix, page.plain); fail fault }
+        }
+    }
+    if blood_core.digest(INTERN_PAGE_TAG, ix.page_buf.view_of()) != page.digest {
+        intern_scratch_release(mut ix, page.plain)
+        fail CacheFault.Damaged
+    }
+    if page.plain != 0 {
+        try {
+            zstd_decode_reused(ix.page_buf.view_of(), page.plain, mut ix.zstd_scratch, mut ix.page_out)?
+        } catch {
+            fault => { intern_scratch_release(mut ix, page.plain); fail fault }
+        }
+        pack_scratch_release(mut ix.page_buf)
+    }
+}
+
+/// The in-flight ordinal suffix is append-only. Zero is an unused bucket;
+/// nonzero packs the hash's high word over a one-based index into from_ord,
+/// a filter rather than a proof of equality. There are no tombstones; keeping
+/// at least a quarter of the buckets empty bounds each unsuccessful probe by
+/// one lap of the table.
+priv fn suffix_insert(mut slots: Vec<u64>, hash: u64, index: u32) {
+    let mask = slots.len() - 1
+    let at = mix_hash(hash) & mask
+    while slots[at] != 0 { at = (at + 1) & mask }
+    slots[at] = slot_entry(hash, index)
+}
+
+priv const SLOT_TAG: u64 = 0xffff_ffff_0000_0000u64
+priv const SLOT_INDEX: u64 = 0xffff_ffffu64
+priv const SLOT_MAX_WIDTH: u64 = 0x8000_0000_0000_0000u64
+
+/// Smallest power-of-two slot table width (at least 16, and at least `current` when it is
+/// already a power of two >= 16) keeping `4 * count <= 3 * width` without multiplying `count`.
+priv fn slot_width(current: u64, count: u64) -> u64 {
+    let width = if current >= 16u64 && (current & (current - 1)) == 0 { current } else { 16u64 }
+    while width < SLOT_MAX_WIDTH && count > (width / 4) * 3 {
+        width *= 2
+    }
+    width
+}
+
+/// Count of suffix entries eligible for `slots`: all of `from_ord`, excluding `.Observation`
+/// entries while `obs_unindexed` is set.
+priv fn count_indexed_subjects(ix: OrdinalInterner) -> u64 {
+    if !ix.obs_unindexed { return ix.from_ord.len() }
+    let n = 0u64
+    for i in 0..ix.from_ord.len() {
+        if !(ix.from_ord[i] is .Observation { .. }) { n += 1u64 }
+    }
+    n
+}
+
+/// Materializes deferred observation hashes and clears `obs_unindexed`, dropping `slots` when
+/// any observation is present so the next lookup or intern rebuilds it via `sync_slots`.
+priv fn intern_flush_unindexed_obs(mut ix: OrdinalInterner) {
+    if !ix.obs_unindexed { return }
+    ix.obs_unindexed = false
+    ix.sync_hashes()
+    let has_obs = false
+    for i in 0..ix.from_ord.len() {
+        if ix.from_ord[i] is .Observation { .. } {
+            ix.hashes[i] = std.Hash.hash(ix.from_ord[i])
+            has_obs = true
+        }
+    }
+    if has_obs && ix.slots.len() != 0 {
+        ix.slots = []
+        ix.indexed_count = 0u64
+    }
+}
+
+/// Appends a fresh `.Observation` subject without hashing or inserting into `slots`, storing a
+/// zero placeholder in `hashes` to keep `hashes.len() == from_ord.len()`. Caller guarantees
+/// `subj` is absent from both sealed frames and `from_ord` while `obs_unindexed` is set.
+priv fn intern_push_fresh_observation(mut ix: OrdinalInterner, subj: InternSubject) -> u32 {
+    let total = ix.prefix.to_u64() + ix.from_ord.len()
+    if total >= MAX_ORDINAL.to_u64() { return 0 }
+    if ix.hashes.len() < ix.from_ord.len() { ix.sync_hashes() }
+    ix.from_ord.push(subj)
+    ix.hashes.push(0u64)
+    (total + 1).to_u32()
+}
+
+/// Coalesced, trimmed, or literal suffixes arrive with `slots` empty. Fill any
+/// missing hashes and rebuild `slots` once before probing a non-empty suffix.
+priv fn sync_slots(mut ix: OrdinalInterner) {
+    if ix.slots.len() != 0 || ix.from_ord.len() == 0 { return }
+    ix.rehash_slots(slot_width(0u64, count_indexed_subjects(ix)))
+}
+
+@inline
+priv fn slot_entry(hash: u64, index: u32) -> u64 { (hash & SLOT_TAG) | index.to_u64() }
+
+@inline
+priv fn mix_hash(h: u64) -> u64 { h ^ (h >> 32) }
+
+/// A literal `from_ord` may arrive without hashes. Fill the missing tail
+/// before anything indexes `hashes` by ordinal.
+priv fn OrdinalInterner.sync_hashes(mut ix: OrdinalInterner) {
+    if ix.hashes.len() < ix.from_ord.len() {
+        ix.hashes.reserve(ix.from_ord.len() - ix.hashes.len())
+    }
+    while ix.hashes.len() < ix.from_ord.len() {
+        let h = std.Hash.hash(ix.from_ord[ix.hashes.len()])
+        ix.hashes.push(h)
+    }
+}
+
+/// `hash` is the subject's std.Hash.hash; the slot table buckets by its mix.
+pub fn OrdinalInterner.append_subject(mut ix: OrdinalInterner, subj: InternSubject, hash: u64) {
+    if ix.obs_unindexed && subj is .Observation { .. } { intern_flush_unindexed_obs(mut ix) }
+    ix.sync_hashes()
+    let next = ix.from_ord.len() + 1
+    let base = if ix.slots.len() == 0 { count_indexed_subjects(ix) } else { ix.indexed_count }
+    let width = slot_width(ix.slots.len(), base + 1u64)
+    if width != ix.slots.len() {
+        ix.rehash_slots(width)
+    }
+    suffix_insert(mut ix.slots, hash, next.to_u32())
+    ix.from_ord.push(subj)
+    ix.hashes.push(hash)
+    ix.indexed_count += 1u64
+}
+
+pub fn OrdinalInterner.rehash_slots(mut ix: OrdinalInterner, width: u64) {
+    ix.sync_hashes()
+    if !ix.obs_unindexed {
+        let count = ix.hashes.len()
+        ix.slots = Vec.filled(slot_width(width, count), 0u64)
+        for i in 0..count {
+            suffix_insert(mut ix.slots, ix.hashes[i], (i + 1).to_u32())
+        }
+        ix.indexed_count = count
+        return
+    }
+    let cap_hint = if ix.slots.len() != 0 { ix.indexed_count } else { count_indexed_subjects(ix) }
+    ix.slots = Vec.filled(slot_width(width, cap_hint), 0u64)
+    let inserted = 0u64
+    for i in 0..ix.hashes.len() {
+        if !(ix.from_ord[i] is .Observation { .. }) {
+            suffix_insert(mut ix.slots, ix.hashes[i], (i + 1).to_u32())
+            inserted += 1u64
+        }
+    }
+    ix.indexed_count = inserted
+}
+
+/// Size the in-flight suffix for `more` new subjects at once, so growing to it rehashes nothing.
+/// Slot width moves where a probe lands, never which ordinal a subject gets.
+pub fn OrdinalInterner.reserve(mut ix: OrdinalInterner, more: u64) {
+    intern_reserve_with_slots(mut ix, more, more)
+}
+
+/// Size `from_ord` and `hashes` for `more` new subjects while sizing `slots` only for `slot_more`
+/// new indexed entries, avoiding oversized probe tables when observations skip `slots`.
+priv fn intern_reserve_with_slots(mut ix: OrdinalInterner, more: u64, slot_more: u64) {
+    ix.sync_hashes()
+    ix.from_ord.reserve(more)
+    ix.hashes.reserve(more)
+    if ix.obs_unindexed && slot_more == 0 { return }
+    let base = if ix.slots.len() == 0 { count_indexed_subjects(ix) } else { ix.indexed_count }
+    let width = slot_width(ix.slots.len(), base + slot_more)
+    if width != ix.slots.len() { ix.rehash_slots(width) }
+}
+
+/// Caps the dense member cache at 4 MiB, so a sparse `lo` never allocates a huge table.
+priv const DENSE_MEMBER_CAP: u64 = 1_048_576
+
+/// The ordinal of a member or durable marker known without hashing, or zero. A pinned std
+/// frame seals library members at `1..=members` and their markers right after them.
+priv fn OrdinalInterner.known(ix: OrdinalInterner, subj: InternSubject) -> u32 {
+    match subj {
+        .Member(id) => {
+            if ix.members != 0 && ix.frames.len() != 0 && id.hi == LIBRARY_WRITER && id.lo != 0 && id.lo <= ix.members.to_u64() { return id.lo.to_u32() }
+            if id.hi == ix.member_writer && id.lo != 0 && id.lo <= ix.member_ords.len() { return ix.member_ords[id.lo - 1] }
+            0
+        }
+        .Durable(id) => {
+            if ix.members != 0 && ix.frames.len() != 0 && id.hi == LIBRARY_WRITER && id.lo != 0 && id.lo <= ix.members.to_u64() { return ix.members + id.lo.to_u32() }
+            0
+        }
+        _ => 0
+    }
+}
+
+/// Caches a member's ordinal when its `lo` is dense for the first writer seen. A table
+/// only grows toward an `lo` near the ordinals already assigned, so a lone sparse id stays out.
+priv fn OrdinalInterner.remember(mut ix: OrdinalInterner, subj: InternSubject, ord: u32) {
+    let .Member(id) = subj else { return }
+    if ord == 0 || id.lo == 0 || id.lo > DENSE_MEMBER_CAP { return }
+    if ix.members != 0 && ix.frames.len() != 0 && id.hi == LIBRARY_WRITER { return }
+    if ix.member_ords.len() == 0 { ix.member_writer = id.hi }
+    if id.hi != ix.member_writer { return }
+    let len = ix.member_ords.len()
+    if id.lo > len {
+        let near = (ix.prefix.to_u64() + ix.from_ord.len() + 64) * 4
+        if id.lo > 4096 && id.lo > len * 4 && id.lo > near { return }
+        let want = std.num.min(DENSE_MEMBER_CAP, std.num.max(std.num.max(id.lo, 2 * len), 64u64))
+        ix.member_ords.reserve(want - len)
+        for _ in len..want { ix.member_ords.push(0u32) }
+    }
+    ix.member_ords[id.lo - 1] = ord
+}
+
+pub fn OrdinalInterner.find(mut ix: OrdinalInterner, subj: InternSubject) -> u32 needs { std.sys.Fs } fails { CacheFault } {
+    let known = ix.known(subj)
+    if known != 0 { return known }
+    if ix.obs_unindexed && subj is .Observation { .. } { intern_flush_unindexed_obs(mut ix) }
+    let ord = ix.lookup(subj, std.Hash.hash(subj))?
+    ix.remember(subj, ord)
+    ord
+}
+
+/// Probes the in-flight suffix for `subj`. Returns its ordinal, or zero and the empty
+/// bucket that ended the probe, which is where `suffix_insert` would place it.
+priv fn OrdinalInterner.probe(ix: OrdinalInterner, subj: InternSubject, hash: u64) -> (u32, u64) {
+    let mask = ix.slots.len() - 1
+    let tag = hash & SLOT_TAG
+    let at = mix_hash(hash) & mask
+    while ix.slots[at] != 0 {
+        let entry = ix.slots[at]
+        if (entry & SLOT_TAG) == tag {
+            let i = (entry & SLOT_INDEX) - 1
+            if ix.hashes[i] == hash && ix.from_ord[i] == subj { return (ix.prefix + (i + 1).to_u32(), at) }
+        }
+        at = (at + 1) & mask
+    }
+    (0, at)
+}
+
+/// `hash` is the subject's std.Hash.hash, computed once by the caller. A
+/// stored hash rejects most colliding probes before the full comparison.
+pub fn OrdinalInterner.lookup(mut ix: OrdinalInterner, subj: InternSubject, hash: u64) -> u32 needs { std.sys.Fs } fails { CacheFault } {
+    if ix.obs_unindexed && subj is .Observation { .. } { intern_flush_unindexed_obs(mut ix) }
+    if ix.from_ord.len() != 0 {
+        if ix.slots.len() == 0 { sync_slots(mut ix) }
+        let (found, _) = ix.probe(subj, hash)
+        if found != 0 { return found }
+    }
+    ix.lookup_frames(subj, hash)?
+}
+
+priv fn scan_intern_hints(hints: [(u32, u32)], want: u32, mut first: u32, mut extra: Vec<u32>) {
+    for (hint, id) in hints {
+        if hint == want {
+            if first == 0 { first = id } else { extra.push(id) }
+        }
+    }
+}
+
+/// Probe `to_ord` with the caller's precomputed `hash` (matches `Map.find`'s `@overflow(wrap)` mode).
+@overflow(wrap)
+priv fn intern_to_ord_lookup(to_ord: Map<InternSubject, u32>, subj: InternSubject, hash: u64) -> Option<u32> {
+    let at = to_ord.find(hash, |k: InternSubject| -> bool { k == subj }) ?? return .None
+    .Some(to_ord.values_view()[at])
+}
+
+/// The sealed frames' answer for a subject the in-flight suffix lacks. Never touches `slots`.
+/// Callers ask `known` first, which already answers dense `LIBRARY_WRITER` members and
+/// durables of a pinned std frame, so they never reach here.
+priv fn OrdinalInterner.lookup_frames(mut ix: OrdinalInterner, subj: InternSubject, hash: u64) -> u32 needs { std.sys.Fs } fails { CacheFault } {
+    if ix.frames.len() == 0 { return 0 }
+    let member_like = subj is .Member(_) || subj is .Durable(_)
+    // A sole pinned std frame only contains dense `LIBRARY_WRITER` members and durables (answered
+    // by `known`) and never inserts either into `to_ord`, so other members/durables miss immediately.
+    if member_like && (ix.lookup.len() != 0 || (ix.frames.len() == 1 && ix.members != 0)) {
+        return 0
+    }
+    // `hash` is `std.Hash.hash(subj)`, so the probe reuses it instead of hashing `subj` again.
+    if intern_to_ord_lookup(ix.to_ord, subj, hash) is .Some(found) { return found }
+    if ix.lookup.len() != 0 { return ix.std_find(subj)? }
+    let want_hint = (hash >> 32).to_u32()
+    for i in 0..ix.frames.len() {
+        if i == 0 && ix.members != 0 && member_like { continue }
+        let bucket = hash % page_count(ix.frames[i].count)
+        let (at, page) = ix.frames[i].pages[bucket]
+        // File offsets can coincide across the two files. Frame ordinal
+        // intervals are disjoint, even when both contain just one page.
+        let number = ix.frames[i].base.to_u64() + bucket
+        // Almost every bucket holds at most one matching hint; only a second one allocates.
+        let first = 0u32
+        let extra: Vec<u32> = []
+        if ix.hints.get_view(number) is .Some(hints) {
+            scan_intern_hints(hints.view_of(), want_hint, mut first, mut extra)
+        } else {
+            intern_load_page(mut ix, i == 0, at, page)?
+            let decoded = if page.plain != 0 {
+                (try blood_core.unpacked_within<Vec<(u32, u32)>>(ix.page_out.view_of(), QUERY_UNPACK_LIMIT)).ok()
+            } else {
+                (try blood_core.unpacked_within<Vec<(u32, u32)>>(ix.page_buf.view_of(), QUERY_UNPACK_LIMIT)).ok()
+            }
+            intern_scratch_release(mut ix, page.plain)
+            let .Some(hints) = decoded else { fail CacheFault.Damaged }
+            scan_intern_hints(hints.view_of(), want_hint, mut first, mut extra)
+            ix.hints.insert(number, move hints)
+        }
+        if first != 0 && ix.resolve(first)? == .Some(subj) {
+            ix.to_ord.insert(subj, first)
+            return first
+        }
+        for id in extra {
+            if ix.resolve(id)? == .Some(subj) {
+                ix.to_ord.insert(subj, id)
+                return id
+            }
+        }
+    }
+    0
+}
+
+pub fn OrdinalInterner.intern(mut ix: OrdinalInterner, subj: InternSubject) -> u32 needs { std.sys.Fs } fails { CacheFault } {
+    let known = ix.known(subj)
+    if known != 0 { return known }
+    if ix.obs_unindexed && subj is .Observation { .. } { intern_flush_unindexed_obs(mut ix) }
+    let hash = std.Hash.hash(subj)
+    // One probe both answers a hit and finds the bucket a miss lands in.
+    let empty_at = 0u64
+    if ix.slots.len() == 0 && ix.from_ord.len() != 0 { sync_slots(mut ix) }
+    if ix.slots.len() != 0 {
+        let (found, at) = ix.probe(subj, hash)
+        if found != 0 { ix.remember(subj, found); return found }
+        empty_at = at
+    }
+    let found = ix.lookup_frames(subj, hash)?
+    if found != 0 { ix.remember(subj, found); return found }
+    let total = ix.prefix.to_u64() + ix.from_ord.len()
+    if total >= MAX_ORDINAL.to_u64() { return 0 }
+    let ord = (total + 1).to_u32()
+    let next = ix.from_ord.len() + 1
+    if ix.slots.len() != 0 && ix.indexed_count + 1u64 <= (ix.slots.len() / 4) * 3 && ix.hashes.len() == ix.from_ord.len() {
+        ix.slots[empty_at] = slot_entry(hash, next.to_u32())
+        ix.from_ord.push(subj)
+        ix.hashes.push(hash)
+        ix.indexed_count += 1u64
+    } else {
+        ix.append_subject(subj, hash)
+    }
+    ix.remember(subj, ord)
+    ord
+}
+
+pub fn OrdinalInterner.resolve(mut ix: OrdinalInterner, ord: u32) -> Option<InternSubject> needs { std.sys.Fs } fails { CacheFault } {
+    if ord == 0 { return .None }
+    if ord > ix.prefix { return ix.from_ord.get_cloned((ord - ix.prefix - 1).to_u64()) }
+    for i in 0..ix.frames.len() {
+        let base = ix.frames[i].base
+        let count = ix.frames[i].count
+        if ord <= base || ord - base > count { continue }
+        let offset = (ord - base - 1).to_u64()
+        let (at, page) = ix.frames[i].pages[page_count(count) + offset / INTERN_ROWS]
+        let number = base.to_u64() + offset / INTERN_ROWS
+        let slot_in_page = offset % INTERN_ROWS
+        if ix.values.get_view(number) is .Some(values) {
+            if slot_in_page >= values.len() { fail CacheFault.Damaged }
+            return values.get_cloned(slot_in_page)
+        }
+        intern_load_page(mut ix, i == 0, at, page)?
+        let decoded_opt = if page.plain != 0 {
+            (try unpack_intern_subjects(ix.page_out.view_of(), QUERY_UNPACK_LIMIT)).ok()
+        } else {
+            (try unpack_intern_subjects(ix.page_buf.view_of(), QUERY_UNPACK_LIMIT)).ok()
+        }
+        intern_scratch_release(mut ix, page.plain)
+        let .Some(decoded) = decoded_opt else { fail CacheFault.Damaged }
+        if slot_in_page >= decoded.len() { fail CacheFault.Damaged }
+        let hit = decoded[slot_in_page]
+        ix.values.insert(number, move decoded)
+        return .Some(hit)
+    }
+    fail CacheFault.Damaged
+}
+
+/// A task is `(ordinal << 4) | phase_code`. The ordinal already pins the complete subject and
+/// its specialization, so two closed instances never share one task word.
+pub fn OrdinalInterner.task(mut ix: OrdinalInterner, product: blood_core.Product) -> u64 needs { std.sys.Fs } fails { CacheFault } {
+    let ord = OrdinalInterner.ordinal(mut ix, product.subject, product.specialization)?
+    (ord.to_u64() << 4) | phase_code(product.phase)
+}
+
+pub fn OrdinalInterner.observation(mut ix: OrdinalInterner, id: u32) -> Node needs { std.sys.Fs } fails { CacheFault } {
+    let .Some(.Observation { node, .. }) = ix.resolve(id)? else { fail CacheFault.Damaged }
+    node
+}
+
+priv fn has_magic(raw: [u8]) -> bool {
+    if raw.len < INTERN_MAGIC.len { return false }
+    for i in 0..INTERN_MAGIC.len {
+        if raw[i] != INTERN_MAGIC.byte(i) { return false }
+    }
+    true
+}
+
+priv fn push_header(mut out: std.bytes.Bytes) {
+    out.push_str(INTERN_MAGIC)
+    out.push_u32_le(INTERN_FORMAT)
+    out.push_u32_le(0)
+}
+
+priv fn check_header(raw: [u8]) fails { CacheFault } {
+    if raw.len < INTERN_HEADER { fail CacheFault.Damaged }
+    if !has_magic(raw) { fail CacheFault.Damaged }
+    if std.bytes.load_u32_le(raw, 8) != INTERN_FORMAT { fail CacheFault.Damaged }
+}
+
+/// Hashes and decodes one frame directory from `dir_bytes`.
+/// Callers must pass an immutable heap snapshot (never a live `ReadMap` slice)
+/// so concurrent writes cannot cause a hash-vs-decode double-fetch TOCTOU.
+priv fn OrdinalInterner.read_frame_dir(
+    mut ix: OrdinalInterner, dir_bytes: [u8], len: u32, size: u64,
+    mut at: u64, mut frame_count: u64, populate: bool,
+    want_base: Option<(u32, blood_core.ContentDigest)>
+) fails { CacheFault } {
+    let chunk = blood_core.digest(INTERN_FRAME_TAG, dir_bytes)
+    let next_digest = blood_core.digest(INTERN_CHAIN_TAG, blood_core.packed((ix.digest, chunk)))
+    let exact_count: Option<u32> = if frame_count == 0 {
+        match want_base {
+            .Some((want_len, want_digest)) => {
+                if next_digest != want_digest { fail CacheFault.Damaged }
+                .Some(want_len)
+            }
+            .None => .None
+        }
+    } else { .None }
+    let (count, pages) = decode_intern_directory(
+        dir_bytes, QUERY_UNPACK_LIMIT, len - ix.prefix, exact_count,
+        size, mut at, populate, mut ix.instances, mut ix.missing
+    ) ?? fail CacheFault.Damaged
+    if populate { ix.frames.push(InternFrame { base: ix.prefix, count, pages }) }
+    frame_count += 1
+    ix.prefix += count
+    ix.digest = next_digest
+    if frame_count == 1 {
+        ix.base_digest = ix.digest
+        ix.base_size = at
+    }
+}
+
+priv fn intern_read_chunk(bytes: [u8], map: PackMap, use_map: bool, at: u64, n: u64, mut scratch: std.bytes.Bytes) needs { std.sys.Fs } fails { CacheFault } {
+    if use_map { pack_map_read_into(map, at, n, mut scratch)? }
+    else { scratch.clear(); scratch.push_bytes(bytes[at..at + n]) }
+}
+
+priv fn OrdinalInterner.read_frames_from(
+    mut ix: OrdinalInterner, bytes: [u8], map: PackMap, use_map: bool, len: u32, first: bool,
+    populate: bool, want_base: Option<(u32, blood_core.ContentDigest)>
+) needs { std.sys.Fs } fails { CacheFault } {
+    let size = if use_map { map.id.len } else { bytes.len }
+    if size < INTERN_HEADER { fail CacheFault.Damaged }
+    // Snapshot only the header, frame length, and directory once into a reusable buffer before
+    // hashing and decoding so a live `MAP_PRIVATE` mapping cannot be double-fetched; payload pages
+    // remain uncopied.
+    let scratch = std.bytes.Bytes.new()
+    intern_read_chunk(bytes, map, use_map, 0, INTERN_HEADER, mut scratch)?
+    check_header(scratch.view_of())?
+    let frame_count = ix.frames.len()
+    let at = INTERN_HEADER
+    while ix.prefix < len {
+        if size - at < 8 || frame_count >= RUN_LIMIT { fail CacheFault.Damaged }
+        intern_read_chunk(bytes, map, use_map, at, 8, mut scratch)?
+        let n = std.bytes.load_u64_le(scratch.view_of(), 0)
+        at += 8
+        if n > size - at || n > INTERN_DIRECTORY_MAX { fail CacheFault.Damaged }
+        intern_read_chunk(bytes, map, use_map, at, n, mut scratch)?
+        at += n
+        ix.read_frame_dir(scratch.view_of(), len, size, mut at, mut frame_count, populate, want_base)?
+        pack_scratch_release(mut scratch)
+        if first {
+            if at != size { fail CacheFault.Damaged }
+            break
+        }
+    }
+    if !first { ix.size = at }
+}
+
+priv fn OrdinalInterner.attach_map(mut ix: OrdinalInterner, first: bool, move map: PackMap) {
+    if first || ix.base_path == ix.path {
+        pack_map_close(mut ix.base_map)
+        ix.base_map = move map
+    } else {
+        pack_map_close(mut ix.tail_map)
+        ix.tail_map = move map
+    }
+}
+
+/// A frozen first frame and a bounded sequence of additional frames share
+/// one ordinal space. No frame may point outside the file that contains it.
+pub fn OrdinalInterner.read_frames(
+    mut ix: OrdinalInterner, path: str, len: u32, first: bool, expect: PackExpect,
+    populate: bool, want_base: Option<(u32, blood_core.ContentDigest)>
+) needs { std.sys.Fs } fails { CacheFault } {
+    let id = PackId {}
+    let has_file_id = false
+    let fd = pack_open_verified_fd(path, expect, mut id, mut has_file_id)?
+    let mapped: Option<std.ReadMap> = {
+        defer std.sys.close_quiet(move fd)
+        if id.len < INTERN_HEADER { fail CacheFault.Damaged }
+        if has_file_id { pack_try_mmap_fd(fd, id.len)? } else { .None }
+    }
+    match mapped {
+        .Some(m) => {
+            let failed: Option<CacheFault> = try {
+                ix.read_frames_from(m.view_of(), PackMap {}, false, len, first, populate, want_base)?
+                .None
+            } catch {
+                fault => .Some(fault)
+            }
+            if failed is .Some(fault) {
+                let _ = try m.close()
+                fail fault
+            }
+            if !populate {
+                let _ = try m.close()
+                return
+            }
+            let backing = pack_backing_from_map(move m)
+            let map = PackMap { path: path.clone(), id, exact: expect.exact, backing }
+            ix.attach_map(first, move map)
+            return
+        }
+        .None => ()
+    }
+    // Route `ReadAt` fallback reads through `pack_map_read_into` so each read rechecks
+    // path/fd identity and file length (#2738).
+    let map = PackMap { path: path.clone(), id, exact: expect.exact, backing: .ReadAt }
+    ix.read_frames_from([], map, true, len, first, populate, want_base)?
+    if populate { ix.attach_map(first, move map) }
+}
+
+priv fn inspect_intern_base(
+    path: str, size: u64, len: u32, digest: blood_core.ContentDigest, populate: bool
+) -> OrdinalInterner needs { std.sys.Fs } fails { CacheFault } {
+    if len == 0 || len > MAX_ORDINAL || size < INTERN_HEADER { fail CacheFault.Damaged }
+    let ix = OrdinalInterner { base_path: path.clone(), path: path.clone() }
+    try {
+        ix.read_frames(path, len, true, PackExpect { min_len: size, exact: true }, populate, .Some((len, digest)))?
+        if ix.prefix != len || ix.base_digest != digest || (populate && ix.frames.len() != 1) { fail CacheFault.Damaged }
+    } catch {
+        fault => { ix.close(); fail fault }
+    }
+    ix.size = ix.base_size
+    ix.flushed_len = len
+    ix
+}
+
+/// Verifies an immutable single-frame base `intern.pack` against its exact length,
+/// ordinal count, and frame-chain digest without materializing its directory tables,
+/// releasing its mapping before returning.
+fn verify_intern_base(path: str, size: u64, len: u32, digest: blood_core.ContentDigest) needs { std.sys.Fs } fails { CacheFault } {
+    let ix = inspect_intern_base(path, size, len, digest, false)?
+    ix.close()
+}
+
+/// Verifies and opens an immutable single-frame base `intern.pack` in one pass,
+/// retaining its verified directory and read-only mapping so callers do not hash it twice.
+fn open_intern_base(path: str, size: u64, len: u32, digest: blood_core.ContentDigest) -> OrdinalInterner needs { std.sys.Fs } fails { CacheFault } {
+    inspect_intern_base(path, size, len, digest, true)?
+}
+
+/// A shared std prefix (`std_proof_dir`) or layered foreign borrow (`$dir/base.ref`)
+/// keeps the frozen first frame in that immutable base directory. Only the tail file is
+/// the project's own; no fold ever rewrites the base tier. Passing `prefix: .Some(_)`
+/// without a non-empty `std_proof_dir` fails closed with `CacheFault.Stale`.
+fn open_ordinals(
+    dir: str, tail: Option<PackSlot>, len: u32, digest: blood_core.ContentDigest,
+    prefix: Option<StdPrefix>, std_proof_dir: Option<str>,
+) -> OrdinalInterner needs { std.sys.Fs } fails { CacheFault } {
+    if len == 0 || len > MAX_ORDINAL { fail CacheFault.Damaged }
+    let borrow_ref: Option<ResolvedBaseRef> = if prefix is .None && tail is .Some(_) && base_ref_exists(dir)? {
+        .Some(read_base_ref_unpinned(dir)?)
+    } else { .None }
+    let base = match prefix {
+        .Some(_) => std_prefix_pack_path(std_proof_dir, "intern")?
+        .None => match borrow_ref {
+            .Some(r) => pack_path(r.dir, "intern", .None)
+            .None => pack_path(dir, "intern", .None)
+        }
+    }
+    let path = pack_path(dir, "intern", tail)
+    let base_expect = match prefix {
+        .Some(p) => PackExpect { min_len: p.intern_size, exact: true }
+        .None => match borrow_ref {
+            .Some(r) => PackExpect { min_len: r.info.intern_size, exact: true }
+            .None => PackExpect { min_len: INTERN_HEADER }
+        }
+    }
+    let want_base: Option<(u32, blood_core.ContentDigest)> = match prefix {
+        .Some(p) => .Some((p.intern_len, p.intern_digest))
+        .None => match borrow_ref {
+            .Some(r) => .Some((r.info.intern_len, r.info.intern_digest))
+            .None => .None
+        }
+    }
+    let ix = OrdinalInterner { base_path: base.clone(), path: path.clone() }
+    try {
+        if tail is .Some || prefix is .Some(_) { ix.read_frames(base, len, true, base_expect, true, want_base)? }
+        if prefix is .Some(p) {
+            if ix.frames.len() == 0 || ix.frames[0].count != p.intern_len || ix.base_digest != p.intern_digest { fail CacheFault.Damaged }
+            if p.members.to_u64() * 2 <= ix.frames[0].count.to_u64() { ix.members = p.members }
+        }
+        if borrow_ref is .Some(r) {
+            if ix.frames.len() == 0 || ix.frames[0].count != r.info.intern_len || ix.base_digest != r.info.intern_digest { fail CacheFault.Damaged }
+        }
+        if ix.prefix < len { ix.read_frames(path, len, false, PackExpect { min_len: INTERN_HEADER }, true, .None)? }
+        if ix.prefix != len || ix.digest != digest { fail CacheFault.Stale }
+    } catch {
+        fault => { ix.close(); fail fault }
+    }
+    ix.flushed_len = len
+    ix
+}
+
+/// Keep the base frame on a fold; a new base takes the whole table.
+/// Leaves `slots` empty because folds immediately trim and stage without probing;
+/// `lookup`, `intern`, and `append_subject` rebuild it lazily if queried.
+pub fn OrdinalInterner.coalesced(mut ix: OrdinalInterner, tail: Option<PackSlot>) -> OrdinalInterner needs { std.sys.Fs } fails { CacheFault } {
+    intern_flush_unindexed_obs(mut ix)
+    let next = OrdinalInterner {}
+    if tail is .Some {
+        if ix.frames.len() == 0 { fail CacheFault.Invariant }
+        next.prefix = ix.frames[0].count
+        next.digest = ix.base_digest
+    }
+    let total = (ix.prefix.to_u64() - next.prefix.to_u64()) + ix.from_ord.len()
+    next.from_ord.reserve(total)
+    next.hashes.reserve(total)
+    for i in next.prefix.to_u64()..ix.prefix.to_u64() {
+        let subject = ix.resolve(i.to_u32() + 1)? ?? fail CacheFault.Damaged
+        next.from_ord.push(subject)
+        next.hashes.push(std.Hash.hash(subject))
+    }
+    ix.sync_hashes()
+    for i in 0..ix.from_ord.len() {
+        next.from_ord.push(ix.from_ord[i])
+        next.hashes.push(ix.hashes[i])
+    }
+    next
+}
+
+/// Number of leading entries in `ix.from_ord` that cannot be relocated by `trim_observations`
+/// (everything up to and including the last non-observation or `.Library` observation).
+priv fn intern_fixed_prefix_len(ix: OrdinalInterner) -> u64 {
+    let fixed = ix.from_ord.len()
+    while fixed > 0 {
+        let .Observation { node, .. } = ix.from_ord[fixed - 1u64] else { break }
+        if node is .Library { break }
+        fixed -= 1
+    }
+    fixed
+}
+
+/// A new output digest is a new observation, even for a one-line edit.
+/// Only the trailing observations are movable. A task word determines a
+/// row address; tasks, library markers and guards must keep their numbers.
+pub fn OrdinalInterner.trim_observations(mut ix: OrdinalInterner, live: Set<u32>, mut moved: Map<u32, u32>) {
+    intern_flush_unindexed_obs(mut ix)
+    ix.sync_hashes()
+    let fixed = intern_fixed_prefix_len(ix)
+    let kept = fixed
+    for i in fixed..ix.from_ord.len() {
+        let old = ix.prefix + (i + 1).to_u32()
+        if !live.contains(old) { continue }
+        if i != kept {
+            ix.from_ord[kept] = ix.from_ord[i]
+            ix.hashes[kept] = ix.hashes[i]
+            moved.insert(old, ix.prefix + (kept + 1).to_u32())
+        }
+        kept += 1
+    }
+    if ix.prefix == 0 && kept == 0 && ix.from_ord.len() != 0 { kept = 1 }
+    if kept != ix.from_ord.len() {
+        ix.from_ord.truncate(kept)
+        ix.hashes.truncate(kept)
+        if ix.slots.len() != 0 {
+            ix.slots = []
+            ix.indexed_count = 0u64
+        }
+    }
+}
+
+/// Renumber what a cold wave interned while it ran canonically, so a cold install writes the
+/// same ordinals whatever order its products settled in: subjects that name no task, in packed
+/// order, then library observations, then every other observation (the tail `trim_observations`
+/// keeps), each in the packed order of its bytes once the task it names is renumbered. Ordinals up
+/// to `base` (the pinned prefix, or `seed_base` past it) keep their own; `remap[i]` is the new
+/// ordinal of `base + i + 1`. With `workers >= 2`, each run, observation remap, gather, and hash
+/// pass runs across at most `workers` pool chunks; the order and numbers match serial. The suffix
+/// probe table (`slots`) is cleared and rebuilt lazily on the next lookup or intern (`sync_slots`),
+/// matching `trim_observations`.
+pub fn OrdinalInterner.canonicalize(mut ix: OrdinalInterner, workers: u64) -> (u32, Vec<u32>) {
+    let base = if ix.seed_base > ix.prefix { ix.seed_base } else { ix.prefix }
+    let skip = (base - ix.prefix).to_u64()
+    if skip >= ix.from_ord.len() {
+        intern_flush_unindexed_obs(mut ix)
+        return (base, [])
+    }
+    let n = ix.from_ord.len() - skip
+    let remap: Vec<u32> = Vec.filled(n, 0u32)
+    let tasks: Vec<u64> = []
+    let libraries: Vec<u64> = []
+    let observations: Vec<u64> = []
+    for i in skip..ix.from_ord.len() {
+        let class = intern_class(ix.from_ord[i])
+        if class == 0 { tasks.push(i) } else if class == 1 { libraries.push(i) } else { observations.push(i) }
+    }
+    let next = intern_sort_run(ix.from_ord, tasks.view_of(), skip, workers, mut remap, base)
+    next = intern_sort_run(ix.from_ord, libraries.view_of(), skip, workers, mut remap, next)
+    // Every task an observation names was kept or belongs to the first run, renumbered already.
+    intern_remap_observations(mut ix.from_ord, skip, observations.view_of(), base, remap.view_of(), workers)
+    let _ = intern_sort_run(ix.from_ord, observations.view_of(), skip, workers, mut remap, next)
+    let slot_of: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n { slot_of[(remap[i] - base - 1).to_u64()] = i }
+    ix.from_ord = intern_gather(ix.from_ord.view_of(), skip, slot_of.view_of(), workers)
+    ix.hashes = intern_hashes(ix.from_ord, workers)
+    ix.obs_unindexed = false
+    ix.indexed_count = 0u64
+    // `staged` reads only `from_ord` and `hashes`; defer probing-table rebuild to `sync_slots`.
+    if ix.slots.len() != 0 { ix.slots = [] }
+    for member_ord in mut ix.member_ords { member_ord = remap_ordinal(member_ord, base, remap.view_of()) }
+    (base, remap)
+}
+
+/// Fewest subjects worth forking for in `intern_sort_run` and `intern_hashes`.
+priv const INTERN_PAR_MIN: u64 = 1024
+
+/// Rows each pool chunk lends `intern_bounds` to pick bucket splitters from.
+priv const INTERN_SAMPLES: u64 = 64
+
+/// One subject's sort key (`intern_pack_part`): its first 16 packed bytes as two big-endian words
+/// (zero-padded on the right), and where all `len` of them sit in its chunk's buffer. `k` indexes
+/// `at`, so it names the chunk (`k / chunk`) and the subject, and breaks ties in serial order.
+@derive(Copy)
+priv struct InternKeyRow { p0: u64, p1: u64, off: u64, k: u32, len: u32 }
+
+/// One pool chunk's packed keys, back to back in a single buffer, and a row for each.
+priv struct InternKeyPart { buf: Vec<u8>, rows: Vec<InternKeyRow> }
+
+/// Number `subjects[at[k]]` for every `k` from `next + 1` up in the packed order of their bytes
+/// (`std.bytes.cmp`, ties in `at` order) into `remap[at[k] - skip]`, and return the last number
+/// given. With `workers >= 2`, a sample sort across at most `workers` pool chunks: each packs its
+/// keys into one buffer and cuts its rows at shared splitters, then each bucket sorts on its own.
+priv fn intern_sort_run(subjects: Vec<InternSubject>, at: [u64], skip: u64, workers: u64, mut remap: Vec<u32>, next: u32) -> u32 {
+    let m = at.len()
+    let last = next
+    if m == 0 { return last }
+    let chunk = canonical_chunk(m, INTERN_PAR_MIN, workers)
+    if chunk == 0 {
+        let InternKeyPart { buf, rows } = intern_pack_part(subjects, at, 0u64, m)
+        let packs: Vec<InternKeyPart> = [InternKeyPart { buf: move buf, rows: [] }]
+        let pv = packs.view_of()
+        rows.sort_unstable_by(|a: InternKeyRow, b: InternKeyRow| -> std.Ordering { intern_key_cmp(pv, m, a, b) })
+        for row in rows {
+            last += 1
+            remap[at[row.k.to_u64()] - skip] = last
+        }
+        return last
+    }
+    let parts = (m + chunk - 1u64) / chunk
+    let slices: Vec<WorkSlice> = [WorkSlice { lo: p * chunk, hi: std.num.min(m, (p + 1u64) * chunk) } for p in 0..parts]
+    let packs: Vec<InternKeyPart> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> InternKeyPart { intern_pack_part(subjects, at, s.lo, s.hi) })
+    }
+    let pv = packs.view_of()
+    let bounds = intern_bounds(pv, chunk)
+    let bv = bounds.view_of()
+    let ids: Vec<u64> = [p for p in 0..parts]
+    let cuts: Vec<Vec<Vec<InternKeyRow>>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(ids.view_of(), |p: u64| -> Vec<Vec<InternKeyRow>> { intern_cut_part(pv, chunk, bv, p) })
+    }
+    let cv = cuts.view_of()
+    let buckets: Vec<Vec<InternKeyRow>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(ids.view_of(), |b: u64| -> Vec<InternKeyRow> { intern_bucket(pv, chunk, cv, b) })
+    }
+    for bucket in buckets {
+        for row in bucket {
+            last += 1
+            remap[at[row.k.to_u64()] - skip] = last
+        }
+    }
+    last
+}
+
+/// The keys of `subjects[at[k]]` for `k` in `lo..hi`, packed back to back into one buffer.
+/// Packing reads only its subject.
+priv fn intern_pack_part(subjects: Vec<InternSubject>, at: [u64], lo: u64, hi: u64) -> InternKeyPart {
+    // Most subjects pack to under 48 bytes, so the buffer rarely regrows.
+    let buf: Vec<u8> = Vec.with_capacity((hi - lo) * 48u64)
+    let rows: Vec<InternKeyRow> = Vec.with_capacity(hi - lo)
+    for k in lo..hi {
+        let off = buf.len()
+        bind.Pack.pack(subjects[at[k]], mut buf.items)
+        rows.push(intern_key_row(buf.view_of()[off..buf.len()], off, k.to_u32()))
+    }
+    InternKeyPart { buf: move buf, rows: move rows }
+}
+
+/// The row of `key`, packed at `off` of its chunk's buffer for `at[k]`.
+@inline
+priv fn intern_key_row(key: [u8], off: u64, k: u32) -> InternKeyRow {
+    InternKeyRow { p0: intern_prefix_word(key, 0u64), p1: intern_prefix_word(key, 8u64), off, k, len: key.len().to_u32() }
+}
+
+/// Up to 8 bytes of `key` from `start`, big-endian and zero-padded on the right, so word order
+/// refines `std.bytes.cmp` without reading the buffer on non-tied comparisons.
+@inline
+priv fn intern_prefix_word(key: [u8], start: u64) -> u64 {
+    if start >= key.len() { return 0u64 }
+    let m = std.num.min(key.len() - start, 8u64)
+    let w = 0u64
+    for i in 0..m { w = w | (key[start + i].to_u64() << ((7u64 - i) * 8u64)) }
+    w
+}
+
+/// `a` against `b`.
+@inline
+priv fn intern_order(a: u64, b: u64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+/// `std.bytes.cmp` of two rows' packed keys (in `packs[k / chunk]`), then their `k`: a total order.
+priv fn intern_key_cmp(packs: [InternKeyPart], chunk: u64, a: InternKeyRow, b: InternKeyRow) -> std.Ordering {
+    if a.p0 != b.p0 { return intern_order(a.p0, b.p0) }
+    if a.p1 != b.p1 { return intern_order(a.p1, b.p1) }
+    // The first 16 bytes match, padding included: a key of at most 16 bytes is a prefix of the other.
+    let bytes = if a.len <= 16u32 || b.len <= 16u32 {
+        intern_order(a.len.to_u64(), b.len.to_u64())
+    } else {
+        let ka = packs[a.k.to_u64() / chunk].buf.view_of()
+        let kb = packs[b.k.to_u64() / chunk].buf.view_of()
+        std.bytes.cmp(ka[a.off + 16u64..a.off + a.len.to_u64()], kb[b.off + 16u64..b.off + b.len.to_u64()])
+    }
+    if bytes is std.Ordering.Equal { intern_order(a.k.to_u64(), b.k.to_u64()) } else { bytes }
+}
+
+/// `packs.len() - 1` ascending rows that cut the keys into buckets of near-equal size: evenly
+/// spaced samples of each chunk's rows, sorted, then evenly spaced again.
+priv fn intern_bounds(packs: [InternKeyPart], chunk: u64) -> Vec<InternKeyRow> {
+    let samples: Vec<InternKeyRow> = []
+    for p in 0..packs.len() {
+        let rows = packs[p].rows.view_of()
+        let k = std.num.min(rows.len(), INTERN_SAMPLES)
+        for i in 0..k { samples.push(rows[i * rows.len() / k]) }
+    }
+    samples.sort_unstable_by(|a: InternKeyRow, b: InternKeyRow| -> std.Ordering { intern_key_cmp(packs, chunk, a, b) })
+    [samples[b * samples.len() / packs.len()] for b in 1..packs.len()]
+}
+
+/// Chunk `p`'s rows cut at `bounds`, in order: bucket `b` holds each row above `bounds[b - 1]` and
+/// at most `bounds[b]`.
+priv fn intern_cut_part(packs: [InternKeyPart], chunk: u64, bounds: [InternKeyRow], p: u64) -> Vec<Vec<InternKeyRow>> {
+    let rows = packs[p].rows.view_of()
+    let width = bounds.len() + 1u64
+    let cut: Vec<Vec<InternKeyRow>> = Vec.with_capacity(width)
+    for _ in 0..width {
+        let none: Vec<InternKeyRow> = []
+        cut.push(move none)
+    }
+    for row in rows {
+        let lo = 0u64
+        let hi = bounds.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2u64
+            if intern_key_cmp(packs, chunk, row, bounds[mid]) is std.Ordering.Greater { lo = mid + 1u64 } else { hi = mid }
+        }
+        cut[lo].push(row)
+    }
+    cut
+}
+
+/// Bucket `b` of every chunk's cut (`intern_cut_part`), sorted.
+priv fn intern_bucket(packs: [InternKeyPart], chunk: u64, cuts: [Vec<Vec<InternKeyRow>>], b: u64) -> Vec<InternKeyRow> {
+    let total = 0u64
+    for p in 0..cuts.len() { total += cuts[p][b].len() }
+    let rows: Vec<InternKeyRow> = Vec.with_capacity(total)
+    for p in 0..cuts.len() {
+        for row in cuts[p][b].view_of() { rows.push(row) }
+    }
+    rows.sort_unstable_by(|x: InternKeyRow, y: InternKeyRow| -> std.Ordering { intern_key_cmp(packs, chunk, x, y) })
+    rows
+}
+
+/// Remap output-observation task references at indices `>= skip`, across at most `workers` pool
+/// chunks once `observations` reaches `INTERN_PAR_MIN`. Non-output subjects pass through unchanged.
+priv fn intern_remap_observations(mut subjects: Vec<InternSubject>, skip: u64, observations: [u64], base: u32, map: [u32], workers: u64) {
+    if observations.len() == 0 { return }
+    let all: [InternSubject] = subjects.view_of_mut()
+    let chunk = if canonical_chunk(observations.len(), INTERN_PAR_MIN, workers) == 0 { 0u64 } else { canonical_chunk(all.len(), INTERN_PAR_MIN, workers) }
+    if chunk == 0 {
+        for i in observations { all[i] = remap_subject(all[i], base, map) }
+        return
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut<InternSubject>(mut all, chunk, |c: u64, mut part: [InternSubject]| -> () {
+            let lo = c * chunk
+            if lo + part.len() > skip {
+                let start = if lo < skip { skip - lo } else { 0u64 }
+                for j in start..part.len() { part[j] = remap_subject(part[j], base, map) }
+            }
+        })
+    }
+}
+
+/// Gather `src` into canonical order (`0..skip` unchanged, `skip..len` indexed by `slot_of`),
+/// across at most `workers` pool chunks when `workers >= 2`.
+priv fn intern_gather(src: [InternSubject], skip: u64, slot_of: [u64], workers: u64) -> Vec<InternSubject> {
+    let len = src.len()
+    if len == 0 { return [] }
+    let chunk = canonical_chunk(len, INTERN_PAR_MIN, workers)
+    if chunk == 0 {
+        return [if j < skip { src[j] } else { src[skip + slot_of[j - skip]] } for j in 0..len]
+    }
+    let out: Vec<InternSubject> = Vec.filled(len, src[0])
+    let all: [InternSubject] = out.view_of_mut()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut<InternSubject>(mut all, chunk, |c: u64, mut part: [InternSubject]| -> () {
+            let lo = c * chunk
+            for j in 0..part.len() {
+                let k = lo + j
+                part[j] = if k < skip { src[k] } else { src[skip + slot_of[k - skip]] }
+            }
+        })
+    }
+    out
+}
+
+/// `std.Hash.hash` of every subject, in order: across at most `workers` pool chunks when `workers >= 2`.
+priv fn intern_hashes(subjects: Vec<InternSubject>, workers: u64) -> Vec<u64> {
+    let chunk = canonical_chunk(subjects.len(), INTERN_PAR_MIN, workers)
+    if chunk == 0 { return [std.Hash.hash(s) for s in subjects] }
+    let hashes: Vec<u64> = Vec.filled(subjects.len(), 0u64)
+    let all: [u64] = hashes.view_of_mut()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut<u64>(mut all, chunk, |c: u64, mut part: [u64]| -> () {
+            let lo = c * chunk
+            for j in 0..part.len() { part[j] = std.Hash.hash(subjects[lo + j]) }
+        })
+    }
+    hashes
+}
+
+/// Which run of `OrdinalInterner.canonicalize` a subject falls in.
+priv fn intern_class(s: InternSubject) -> u64 {
+    match s {
+        .Observation { node: .Library(_), .. } => 1
+        .Observation { .. } => 2
+        _ => 0
+    }
+}
+
+/// `ord` renumbered by `OrdinalInterner.canonicalize`; an ordinal of the pinned prefix, and 0,
+/// stay as they are.
+priv fn remap_ordinal(ord: u32, base: u32, remap: [u32]) -> u32 {
+    if ord <= base || (ord - base).to_u64() > remap.len() { return ord }
+    remap[(ord - base - 1).to_u64()]
+}
+
+/// A task word, `(ordinal << 4) | phase_code`, with its ordinal renumbered.
+priv fn remap_task(task: u64, base: u32, remap: [u32]) -> u64 {
+    if task == 0 { return 0 }
+    (remap_ordinal((task >> 4).to_u32(), base, remap).to_u64() << 4) | (task & 15u64)
+}
+
+/// `s` with the task an output observation names renumbered.
+priv fn remap_subject(s: InternSubject, base: u32, remap: [u32]) -> InternSubject {
+    match s {
+        .Observation { node: .Output { task, facet, seen }, foreign } => {
+            let renamed = remap_task(task.to_u64(), base, remap).to_u32()
+            InternSubject.Observation { node: Node.Output { task: renamed, facet, seen }, foreign }
+        }
+        _ => s
+    }
+}
+
+/// What a staged frame's raw pages are cut from, lent read-only to page workers: the hash buckets
+/// (`offs[b]..offs[b + 1]` of `flat` is bucket `b`) and the subjects, `width` pages of each.
+@derive(Copy)
+priv struct InternPageSrc {
+    priv offs: [u64]
+    priv flat: [(u32, u32)]
+    priv subjects: [InternSubject]
+    priv width: u64
+}
+
+/// Page `slot` of a frame, raw, into `bytes` (cleared first, its capacity kept): a hash bucket
+/// below `width`, a run of subjects from there on.
+priv fn raw_intern_page_into(src: InternPageSrc, slot: u64, mut bytes: Vec<u8>) {
+    bytes.clear()
+    if slot < src.width {
+        let n = src.offs[slot + 1] - src.offs[slot]
+        bytes.reserve(8u64 + n * 6u64)
+        // Byte-for-byte a packed `Vec<(u32, u32)>`: its `u64` length, then each pair.
+        bind.Pack.pack(n, mut bytes.items)
+        for k in src.offs[slot]..src.offs[slot + 1] { bind.Pack.pack(src.flat[k], mut bytes.items) }
+    } else {
+        let start = (slot - src.width) * INTERN_ROWS
+        let n = std.num.min(INTERN_ROWS, src.subjects.len() - start)
+        bytes.reserve(8u64 + n * 32u64)
+        bind.Pack.pack(n, mut bytes.items)
+        for i in start..start + n { pack_raw_intern_subject(src.subjects[i], mut bytes.items) }
+    }
+}
+
+/// One page as stored: `len` bytes at `off` in its worker's `slab`, its zstd frame where that
+/// shrinks it (`packed`), its raw bytes otherwise, the raw length `plain`, and the digest of the
+/// stored bytes, all taken on the worker.
+@derive(Copy)
+priv struct InternPageMeta {
+    priv off: u64
+    priv len: u64
+    priv plain: u64
+    priv packed: bool
+    priv digest: blood_core.ContentDigest
+}
+
+/// One pool slice's reusable page state, kept across every batch of a frame: the compression
+/// tables, the buffer each raw page is cut into, and the `slab` holding the slice's stored pages
+/// back to back, with one `meta` per page.
+priv struct InternWorker {
+    priv scratch: std.compress.zstd.CompressScratch
+    priv buf: Vec<u8>
+    priv slab: Vec<u8>
+    priv meta: Vec<InternPageMeta>
+}
+
+priv fn InternWorker.new() -> InternWorker {
+    InternWorker { scratch: std.compress.zstd.CompressScratch.new(), buf: [], slab: [], meta: [] }
+}
+
+/// Page `slot` cut into `buf` and appended to `slab` as stored: its frame where that shrinks it
+/// (the rule `compress_bytes` keeps), its raw bytes otherwise.
+priv fn intern_page_into(src: InternPageSrc, slot: u64, mut scratch: std.compress.zstd.CompressScratch, mut buf: Vec<u8>, mut slab: Vec<u8>) -> InternPageMeta {
+    raw_intern_page_into(src, slot, mut buf)
+    let raw = buf.view_of()
+    let off = slab.len()
+    let len = frame_into(raw, mut scratch, mut slab)
+    if len != 0 {
+        return InternPageMeta { off, len, plain: raw.len, packed: true, digest: blood_core.digest(INTERN_PAGE_TAG, slab.view_of()[off..off + len]) }
+    }
+    slab.push_bytes(raw)
+    InternPageMeta { off, len: raw.len, plain: raw.len, packed: false, digest: blood_core.digest(INTERN_PAGE_TAG, raw) }
+}
+
+/// Pages `lo + slice.lo..lo + slice.hi` built, compressed and hashed in order into `worker` (its
+/// `slab` and `meta` cleared first, its tables and buffers kept).
+priv fn intern_page_slice_into(src: InternPageSrc, lo: u64, slice: WorkSlice, mut worker: InternWorker) {
+    worker.slab.clear()
+    worker.meta.clear()
+    worker.meta.reserve(slice.hi - slice.lo)
+    for i in slice.lo..slice.hi {
+        let m = intern_page_into(src, lo + i, mut worker.scratch, mut worker.buf, mut worker.slab)
+        worker.meta.push(m)
+    }
+}
+
+/// Pages `lo..hi` prepared into `workers`, one contiguous slice per worker in page order: across
+/// the pool once the batch is large enough to fork, on this thread otherwise. Returns how many
+/// leading `workers` hold the batch; `workers` grows to that count and is reused after.
+priv fn intern_page_batch(src: InternPageSrc, lo: u64, hi: u64, mut workers: Vec<InternWorker>) -> u64 {
+    let n = hi - lo
+    let slices: Vec<WorkSlice> = if n < COMPRESS_PARALLEL_MIN { [WorkSlice { lo: 0, hi: n }] }
+        else { provide { std.tasks.Tasks = std.tasks.PoolTasks } { work_slices(n, std.tasks.Tasks.width()) } }
+    let active = slices.len()
+    if workers.len() < active { workers.reserve(active - workers.len()) }
+    while workers.len() < active { workers.push(InternWorker.new()) }
+    if active == 1 {
+        intern_page_slice_into(src, lo, slices[0], mut workers[0])
+        return 1
+    }
+    let cuts: [WorkSlice] = slices.view_of()
+    let all: [InternWorker] = workers.view_of_mut()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut<InternWorker>(mut all[0..active], 1, |ci: u64, mut part: [InternWorker]| -> () {
+            intern_page_slice_into(src, lo, cuts[ci], mut part[0])
+        })
+    }
+    active
+}
+
+/// Append each page the leading `active` `workers` hold, its directory entry and stored bytes,
+/// in page order.
+priv fn intern_append_pages(workers: Vec<InternWorker>, active: u64, mut pages: Vec<InternPage>, mut data: Vec<u8>) fails { CacheFault } {
+    let add: u64 = 0
+    for s in 0..active { add += workers[s].slab.len() }
+    data.reserve(add)
+    for s in 0..active {
+        for m in workers[s].meta {
+            let plain = m.plain
+            if plain == 0 || plain > QUERY_UNPACK_LIMIT { fail CacheFault.Exhausted }
+            if !m.packed {
+                pages.push(InternPage { size: plain, plain: 0, digest: m.digest })
+            } else {
+                if m.len > QUERY_UNPACK_LIMIT { fail CacheFault.Exhausted }
+                pages.push(InternPage { size: m.len, plain, digest: m.digest })
+            }
+            data.push_bytes(workers[s].slab.view_of()[m.off..m.off + m.len])
+        }
+    }
+}
+
+/// All of `bytes` at `at`, over as many writes as the file takes.
+priv fn intern_write_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { CacheFault } {
+    let done: u64 = 0
+    while done < bytes.len {
+        let wrote = std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len]) ?? fail CacheFault.Storage
+        if wrote == 0 || wrote > bytes.len - done { fail CacheFault.Storage }
+        done += wrote
+    }
+}
+
+/// `lead` then `data` at `at`.
+priv fn intern_write_frame(fd: std.os.Fd, at: u64, lead: [u8], data: [u8]) needs { std.sys.Fs } fails { CacheFault } {
+    intern_write_at(fd, at, lead)?
+    intern_write_at(fd, at + lead.len, data)?
+}
+
+/// A fresh pack: `lead` then `data` staged in an exclusive sibling temporary and renamed over
+/// `path` without `fsync`, as `memo.pack` is, so neither is copied into one frame buffer. Staging
+/// never opens a file another writer could own, and a failed stage removes only its own
+/// temporary, leaving any pack already at `path` intact.
+priv fn intern_stage_fresh(path: str, lead: [u8], data: [u8]) needs { std.sys.Fs } fails { CacheFault } {
+    let staged: std.sys.AtomicFile = try { std.sys.AtomicFile.create(path, 420u32)? } catch {
+        _ => fail CacheFault.Storage
+    }
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, lead)?
+        std.sys.AtomicFile.write_all(staged, data)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match write_err {
+        .Some(_) => {
+            std.sys.AtomicFile.abort(move staged)
+            fail CacheFault.Storage
+        }
+        .None => try { std.sys.AtomicFile.commit(move staged)? } catch { _ => fail CacheFault.Storage }
+    }
+}
+
+/// One `work_slices` share of the subjects `OrdinalInterner.staged` writes, scanned once: each
+/// bucket's count, each subject's `(hash % width, hash >> 32)` in id order, and the specialized
+/// members and absent outputs it names, in id order.
+priv struct InternStageScan {
+    priv counts: Vec<u64>
+    priv keys: Vec<(u32, u32)>
+    priv instances: Vec<(blood_core.DefId, u32)>
+    priv missing: Vec<(u32, blood_core.Facet)>
+}
+
+/// Subjects `slice.lo..slice.hi` scanned for `OrdinalInterner.staged`: the subject at `i` has id
+/// `flushed + i + 1`, and its hash is `hashes[i]` where recorded.
+priv fn intern_stage_scan(subjects: [InternSubject], hashes: [u64], obs_unindexed: bool, flushed: u64, width: u64, slice: WorkSlice) -> InternStageScan {
+    let out = InternStageScan { counts: Vec.filled(width, 0u64), keys: Vec.with_capacity<(u32, u32)>(slice.hi - slice.lo), instances: [], missing: [] }
+    for i in slice.lo..slice.hi {
+        let subject = subjects[i]
+        let hash = if i < hashes.len() && !(obs_unindexed && subject is .Observation { .. }) { hashes[i] } else { std.Hash.hash(subject) }
+        let b = hash % width
+        out.counts[b] += 1
+        out.keys.push((b.to_u32(), (hash >> 32).to_u32()))
+        match subject {
+            .Specialized { subject: .Member(owner), .. } => out.instances.push((owner, (flushed + i + 1).to_u32()))
+            .Observation { node: .Output { task, facet, seen: .Absent }, .. } => out.missing.push((task, facet))
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Stages any unflushed ordinals into `dir`'s `tail` pack and reopens the resulting
+/// interner. When `prefix` is `.Some(_)`, `std_proof_dir` must be a non-empty
+/// caller-supplied toolchain proof directory (otherwise fails closed with
+/// `CacheFault.Stale` before writing), and unflushed writes require `tail: .Some(_)`.
+pub fn OrdinalInterner.staged(
+    ix: OrdinalInterner, dir: str, tail: Option<PackSlot>,
+    prefix: Option<StdPrefix>, std_proof_dir: Option<str>,
+) -> OrdinalInterner needs { std.sys.Fs } fails { CacheFault } {
+    if prefix is .Some(_) { let _ = require_std_proof_dir(std_proof_dir)? }
+    let total = ix.prefix.to_u64() + ix.from_ord.len()
+    let flushed = ix.prefix.to_u64()
+    if flushed == total {
+        return open_ordinals(dir, tail, ix.prefix, ix.digest, prefix, std_proof_dir)?
+    }
+    if prefix is .Some(_) && tail is .None { fail CacheFault.Invariant }
+    let path = pack_path(dir, "intern", tail)
+    // A tail this image has never written is a fresh pack, even when a stale
+    // generation left the same path behind.
+    let fresh = ix.size == 0 || ix.path != path || !(std.sys.Fs.exists(path) ?? fail CacheFault.Storage)
+    let count = ix.from_ord.len().to_u32()
+    let width = page_count(count)
+    // Bucket `(hash >> 32, id)` pairs by `hash % width` as one counting sort: `offs[b]..offs[b + 1]`
+    // of `flat` is bucket `b`, in ascending id order, with no per-bucket vector. The scan that
+    // hashes and buckets each subject runs across the pool in contiguous slices once there are
+    // enough; joined in slice order, every list stays in ascending id order.
+    let subjects: [InternSubject] = ix.from_ord.view_of()
+    let hashes: [u64] = ix.hashes.view_of()
+    let obs_unindexed = ix.obs_unindexed
+    let slices: Vec<WorkSlice> = if count.to_u64() < INTERN_PAR_MIN { [WorkSlice { lo: 0, hi: count.to_u64() }] }
+        else { provide { std.tasks.Tasks = std.tasks.PoolTasks } { work_slices(count.to_u64(), std.tasks.Tasks.width()) } }
+    let scans: Vec<InternStageScan> = if slices.len() == 1 { [intern_stage_scan(subjects, hashes, obs_unindexed, flushed, width, slices[0])] }
+        else {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> InternStageScan { intern_stage_scan(subjects, hashes, obs_unindexed, flushed, width, s) })
+            }
+        }
+    let offs: Vec<u64> = Vec.filled(width + 1, 0)
+    for scan in scans { for b in 0..width { offs[b + 1] += scan.counts[b] } }
+    for b in 0..width { offs[b + 1] += offs[b] }
+    let next: Vec<u64> = offs.slice(0, width)
+    let flat: Vec<(u32, u32)> = Vec.filled(count.to_u64(), (0u32, 0u32))
+    let instances: Vec<(blood_core.DefId, u32)> = []
+    let missing: Vec<(u32, blood_core.Facet)> = []
+    let id = flushed
+    for scan in scans {
+        for key in scan.keys {
+            id += 1
+            let (b, hi) = key
+            flat[next[b.to_u64()]] = (hi, id.to_u32())
+            next[b.to_u64()] += 1
+        }
+        instances.append_cloned(scan.instances)
+        missing.append_cloned(scan.missing)
+    }
+    let pages: Vec<InternPage> = Vec.with_capacity(2u64 * width)
+    let data: Vec<u8> = []
+    // At most `FLUSH_BLOCKS` stored pages are held at once, in the workers' slabs; the pool builds them too.
+    let src = InternPageSrc { offs: offs.view_of(), flat: flat.view_of(), subjects: ix.from_ord.view_of(), width }
+    let slot: u64 = 0
+    // One worker per pool slice, its tables and buffers reused by every batch of the frame.
+    let workers: Vec<InternWorker> = []
+    while slot < 2 * width {
+        let end = std.num.min(slot + FLUSH_BLOCKS, 2 * width)
+        let active = intern_page_batch(src, slot, end, mut workers)
+        intern_append_pages(workers, active, mut pages, mut data)?
+        slot = end
+    }
+    // Release the workers' tables and slabs before the frame is written.
+    workers.clear()
+    let raw = pack_intern_directory(InternDirectory { count, pages: move pages, instances: move instances, missing: move missing })
+    if raw.len() > INTERN_DIRECTORY_MAX { fail CacheFault.Exhausted }
+    let chunk = blood_core.digest(INTERN_FRAME_TAG, raw.view_of())
+    // The frame is `lead` (header when fresh, directory length, directory) then `data`, written
+    // as two pieces rather than copied into one buffer.
+    let lead = std.bytes.Bytes.with_capacity(INTERN_HEADER + 8 + raw.len())
+    if fresh { push_header(mut lead) }
+    lead.push_u64_le(raw.len())
+    lead.push_bytes(raw.view_of())
+    if fresh {
+        intern_stage_fresh(path, lead.view_of(), data.view_of())?
+    } else {
+        detach_shared_pack_if_linked(path)?
+        let fd = std.sys.Fs.open(path, .WriteOnlyNoFollow) ?? fail CacheFault.Storage
+        defer std.sys.close_quiet(move fd)
+        verify_single_link_pack_fd(fd, path)?
+        let size = std.sys.Fs.size(fd) ?? fail CacheFault.Storage
+        if size < ix.size { fail CacheFault.Stale }
+        intern_write_frame(fd, ix.size, lead.view_of(), data.view_of())?
+        let wrote = lead.len() + data.len()
+        if size > ix.size + wrote { std.sys.Fs.truncate(fd, ix.size + wrote) ?? fail CacheFault.Storage }
+    }
+    let digest = blood_core.digest(INTERN_CHAIN_TAG, blood_core.packed((ix.digest, chunk)))
+    open_ordinals(dir, tail, total.to_u32(), digest, prefix, std_proof_dir)?
+}

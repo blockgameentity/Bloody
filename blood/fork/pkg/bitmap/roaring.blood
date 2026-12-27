@@ -1,0 +1,2025 @@
+/// 32-bit Roaring bitmap (`Roaring`) with `Array`, `Bitset`, and `Run` containers,
+/// SIMD/branchless/galloping set operations, multi-way unions/intersections, range ops,
+/// rank/select, pull iteration, and `Dense` interoperability.
+namespace bitmap
+
+/// A compressed 32-bit unsigned integer set (`0..=u32.MAX`) storing 16-bit chunks in
+/// adaptive `Array` (`<= 4096`), `Bitset` (`> 4096`), or `Run` (RLE) containers.
+pub struct Roaring {
+    priv keys: Vec<u16>,
+    priv containers: Vec<Container>,
+}
+
+/// Summary statistics for a `Roaring` bitmap.
+@derive(std.Eq, std.Show)
+pub struct Roaring.Stats {
+    pub container_count: u64,
+    pub array_containers: u64,
+    pub bitset_containers: u64,
+    pub run_containers: u64,
+    pub array_values: u64,
+    pub bitset_values: u64,
+    pub run_values: u64,
+    pub total_runs: u64,
+    pub cardinality: u64,
+}
+
+/// Pull iterator over the elements of a `Roaring` bitmap in ascending order.
+pub struct Roaring.Iter {
+    priv keys: Vec<u16>,
+    priv containers: Vec<Container>,
+    priv ci: u64,
+    priv pos: u64,
+    priv cur_word: u64,
+    priv run_cur: u32,
+    priv run_end_val: u32,
+    priv initialized: bool,
+}
+
+@inline
+priv fn roaring_init_container_cursor(mut it: Roaring.Iter) {
+    if it.ci >= it.containers.len() {
+        it.initialized = false
+        return
+    }
+    it.initialized = true
+    match it.containers[it.ci] {
+        Container.Array { .. } => {
+            it.pos = 0u64
+        },
+        Container.Bitset { bytes, .. } => {
+            let bv: [u8] = bytes.view_of()
+            let wi: u64 = 0u64
+            let w: u64 = 0u64
+            while wi < BITSET_WORDS {
+                w = std.bytes.load_u64_le(bv, wi << 3u64)
+                if w != 0u64 { break }
+                wi += 1u64
+            }
+            it.pos = wi
+            it.cur_word = w
+        },
+        Container.Run { runs } => {
+            it.pos = 0u64
+            let r: u32 = runs[0u64]
+            it.run_cur = run_start(r)
+            it.run_end_val = run_end(r)
+        },
+    }
+}
+
+/// Creates an empty `Roaring` bitmap without allocating.
+@inline
+pub fn Roaring.new() -> Roaring {
+    Roaring { keys: Vec.new<u16>(), containers: Vec.new<Container>() }
+}
+
+/// Returns `true` iff `ak` and `bk` have identical lengths and identical keys at every index.
+@inline
+priv fn keys_equal(ak: [u16], bk: [u16]) -> bool {
+    let n: u64 = ak.len
+    if n != bk.len {
+        return false
+    }
+    for i in 0u64..n {
+        if ak[i] != bk[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Counts the exact number of unique sorted keys in `ak ∪ bk`.
+@inline
+@overflow(wrap)
+priv fn union_key_count(ak: [u16], bk: [u16]) -> u64 {
+    let an: u64 = ak.len
+    let bn: u64 = bk.len
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let cnt: u64 = 0u64
+    while i < an && j < bn {
+        let ka: u16 = ak[i]
+        let kb: u16 = bk[j]
+        i += if ka <= kb { 1u64 } else { 0u64 }
+        j += if ka >= kb { 1u64 } else { 0u64 }
+        cnt += 1u64
+    }
+    cnt + (an - i) + (bn - j)
+}
+
+/// Creates an empty `Roaring` bitmap with capacity pre-reserved for `containers` 16-bit chunks.
+@inline
+pub fn Roaring.with_capacity(containers: u64) -> Roaring {
+    if containers == 0u64 {
+        Roaring.new()
+    } else {
+        let cap: u64 = if containers > MAX_CONTAINERS { MAX_CONTAINERS } else { containers }
+        Roaring {
+            keys: Vec.with_capacity<u16>(cap),
+            containers: Vec.with_capacity<Container>(cap),
+        }
+    }
+}
+
+/// Builds a `Roaring` bitmap from a non-decreasing slice of `u32` values (duplicates allowed) in
+/// linear `O(n)` time without per-element binary search.
+/// Traps if `xs` is not sorted in non-decreasing order; use [[Roaring.from_slice]] for unsorted input.
+pub fn Roaring.from_sorted(xs: [u32]) -> Roaring {
+    match move roaring_from_sorted_checked(xs) {
+        .Some(r) => move r,
+        .None => {
+            assert false
+            Roaring.new()
+        },
+    }
+}
+
+/// Sets the low 16 bits of each value in non-empty `xs` inside `bv` (length `BITSET_BYTES`),
+/// returning the updated cardinality or `.None` if any low 16-bit value decreases.
+@inline
+@overflow(wrap)
+priv fn bitset_set_sorted_run(mut bv: [u8], xs: [u32], init_card: u32) -> Option<u32> {
+    let card = init_card.to_u64()
+    let prev_lo = (xs[0] & 0xffff).to_u64()
+    let one: u8 = 1
+    for k in 0..xs.len() {
+        let lo = (xs[k] & 0xffff).to_u64()
+        if lo < prev_lo { return .None }
+        prev_lo = lo
+        let bi = lo >> 3
+        let bit = (lo & 7).to_u8()
+        let cur = bv[bi]
+        card += (((cur >> bit) ^ 1) & 1).to_u64()
+        bv[bi] = cur | (one << bit)
+    }
+    .Some(card.to_u32())
+}
+
+/// Ordering of a verified non-decreasing slice carried into sorted-run builders.
+@derive(Copy)
+priv enum SortedOrder {
+    Strict,
+    NonDecreasing,
+    /// Non-decreasing slice of length `<= ARRAY_MAX_LEN` sharing one high 16-bit key, with its
+    /// exact distinct-value count already folded from [[classify_sorted_u32]].
+    SingleRun { unique: u64 },
+}
+
+/// Appends distinct low 16-bit values from verified non-decreasing `xs` strictly after `init_prev`,
+/// stopping once `last` is pushed. Caller ensures `values` has sufficient capacity.
+@inline
+@overflow(wrap)
+priv fn push_dedup_verified(mut values: Vec<u16>, xs: [u32], init_prev: u16, last: u16) {
+    let prev = init_prev
+    for x in xs {
+        let lo = (x & 0xffff).to_u16()
+        if lo != prev {
+            values.push(lo)
+            if lo == last { break }
+            prev = lo
+        }
+    }
+}
+
+/// Builds a canonical container from a verified non-empty, non-decreasing run `xs[start..end]`
+/// sharing one high 16-bit key. `unique` is the exact distinct count whenever
+/// `end - start <= ARRAY_MAX_LEN` (or `1` for any all-equal run).
+@inline
+@overflow(wrap)
+priv fn build_sorted_run(xs: [u32], start: u64, end: u64, unique: u64) -> Container {
+    let span = end - start
+    if span == 1 || xs[start] == xs[end - 1] {
+        return container_singleton((xs[start] & 0xffff).to_u16())
+    }
+    if span <= ARRAY_MAX_LEN {
+        let vals = Vec.with_capacity<u16>(unique)
+        if unique == span {
+            for x in xs[start..end] {
+                vals.push((x & 0xffff).to_u16())
+            }
+        } else {
+            let first = (xs[start] & 0xffff).to_u16()
+            let last = (xs[end - 1] & 0xffff).to_u16()
+            vals.push(first)
+            push_dedup_verified(mut vals, xs[(start + 1)..end], first, last)
+        }
+        return .Array { values: move vals }
+    }
+    let bytes = Vec.filled<u8>(BITSET_BYTES, 0)
+    let maybe_card = {
+        let bv = bytes.slice_mut(0, BITSET_BYTES)
+        bitset_set_sorted_run(mut bv, xs[start..end], 0)
+    }
+    let card: u32 = match maybe_card {
+        .Some(v) => v,
+        .None => {
+            assert false
+            0
+        },
+    }
+    unwrap_nonempty(container_from_bitset(move bytes, card))
+}
+
+@overflow(wrap)
+priv fn roaring_from_sorted_checked(xs: [u32]) -> Option<Roaring> {
+    let n = xs.len()
+    if n == 0 {
+        return .Some(Roaring.new())
+    }
+    let keys = Vec.new<u16>()
+    let containers = Vec.new<Container>()
+    let i: u64 = 0
+    while i < n {
+        let start_i = i
+        let prev = xs[i]
+        let hi = (prev >> 16).to_u16()
+        let hi_max = prev | 0xffff
+        if n - start_i <= ARRAY_MAX_LEN && xs[n - 1] <= hi_max {
+            let unique = match classify_sorted_u32(xs[start_i..n]) {
+                .Some(.Strict) => n - start_i,
+                .Some(.SingleRun { unique }) => unique,
+                .Some(.NonDecreasing) | .None => return .None,
+            }
+            keys.push(hi)
+            containers.push(build_sorted_run(xs, start_i, n, unique))
+            break
+        }
+        let unique: u64 = 1
+        i += 1
+        while i < n {
+            let cur = xs[i]
+            if cur <= prev {
+                if cur < prev { return .None }
+                i += 1
+                while i < n {
+                    let next = xs[i]
+                    if next < prev { return .None }
+                    if (next >> 16).to_u16() != hi { break }
+                    unique += if next != prev { 1 } else { 0 }
+                    prev = next
+                    i += 1
+                }
+                break
+            }
+            if cur > hi_max { break }
+            unique += 1
+            prev = cur
+            i += 1
+        }
+        keys.push(hi)
+        containers.push(build_sorted_run(xs, start_i, i, unique))
+    }
+    .Some(Roaring { keys: move keys, containers: move containers })
+}
+
+/// Builds a `Roaring` bitmap from an arbitrary (possibly unsorted) slice of `u32` values.
+pub fn Roaring.from_slice(xs: [u32]) -> Roaring {
+    let r: Roaring = Roaring.new()
+    r.insert_many(xs)
+    r
+}
+
+/// Builds a `Roaring` bitmap containing every `u32` in half-open `[start, end)`
+/// (`0 <= start <= end <= 2^32`).
+pub fn Roaring.from_range(start: u64, end: u64) -> Roaring fails { Error } {
+    if start > end || end > 0x1_0000_0000u64 {
+        fail Error.InvalidRange { start, end }
+    }
+    if start == end {
+        return Roaring.new()
+    }
+    let last: u64 = end - 1u64
+    let hi_s: u64 = start >> 16u64
+    let hi_e: u64 = last >> 16u64
+    let lo_s: u32 = (start & 0xffffu64).to_u32()
+    let lo_e: u32 = (last & 0xffffu64).to_u32()
+    let count: u64 = hi_e - hi_s + 1u64
+    let keys: Vec<u16> = Vec.with_capacity<u16>(count)
+    let containers: Vec<Container> = Vec.with_capacity<Container>(count)
+    if hi_s == hi_e {
+        keys.push(hi_s.to_u16())
+        containers.push(container_from_range(lo_s, lo_e))
+        return Roaring { keys: move keys, containers: move containers }
+    }
+    keys.push(hi_s.to_u16())
+    containers.push(container_from_range(lo_s, 65535u32))
+    let k: u64 = hi_s + 1u64
+    while k < hi_e {
+        keys.push(k.to_u16())
+        containers.push(container_full())
+        k += 1u64
+    }
+    keys.push(hi_e.to_u16())
+    containers.push(container_from_range(0u32, lo_e))
+    Roaring { keys: move keys, containers: move containers }
+}
+
+/// Converts a `Dense` bitmap into a `Roaring` bitmap (failing `IndexOutOfRange` if any bit `>= 2^32`).
+@overflow(wrap)
+pub fn Roaring.from_dense(d: Dense) -> Roaring fails { Error } {
+    let wv: [u64] = d.words()
+    let wn: u64 = wv.len
+    if wn == 0u64 {
+        return Roaring.new()
+    }
+    if wn > (MAX_CONTAINERS << 10u64) {
+        fail Error.IndexOutOfRange { index: 0x1_0000_0000u64 }
+    }
+    let chunks: u64 = ((wn - 1u64) >> 10u64) + 1u64
+    let keys: Vec<u16> = Vec.with_capacity<u16>(chunks)
+    let containers: Vec<Container> = Vec.with_capacity<Container>(chunks)
+    for c in 0u64..chunks {
+        let base: u64 = c << 10u64
+        let rem: u64 = wn - base
+        let take: u64 = if rem < BITSET_WORDS { rem } else { BITSET_WORDS }
+        let card: u64 = words_popcount(wv[base..base + take], take)
+        if card == 0u64 {
+            continue
+        }
+        keys.push(c.to_u16())
+        if card <= ARRAY_MAX_LEN {
+            let arr: Vec<u16> = Vec.with_capacity<u16>(card)
+            for wi in 0u64..take {
+                let w: u64 = wv[base + wi]
+                let b: u64 = wi << 6u64
+                while w != 0u64 {
+                    arr.push((b | w.trailing_zeros()).to_u16())
+                    w = w.clear_lowest()
+                }
+            }
+            containers.push(Container.Array { values: move arr })
+        } else {
+            let bytes: Vec<u8> = Vec.filled<u8>(BITSET_BYTES, 0u8)
+            {
+                let bv = bytes.slice_mut(0, BITSET_BYTES)
+                for wi in 0u64..take {
+                    std.bytes.store_u64_le_slice(mut bv, wi << 3u64, wv[base + wi])
+                }
+            }
+            containers.push(Container.Bitset { card: card.to_u32(), bytes: move bytes })
+        }
+    }
+    Roaring { keys: move keys, containers: move containers }
+}
+
+/// Converts a `Roaring` bitmap into a `Dense` bitmap (failing `IndexOutOfRange` if `max >= Dense.MAX_BITS`).
+@overflow(wrap)
+pub fn Roaring.to_dense(r: Roaring) -> Dense fails { Error } {
+    match r.max() {
+        .None => return Dense.new(),
+        .Some(mx) => {
+            if mx.to_u64() >= Dense.MAX_BITS {
+                fail Error.IndexOutOfRange { index: mx.to_u64() }
+            }
+            let total_words: u64 = (mx.to_u64() >> 6u64) + 1u64
+            let words: Vec<u64> = Vec.filled<u64>(total_words, 0u64)
+            let ks: [u16] = r.keys.view_of()
+            {
+                let ov = words.slice_mut(0, total_words)
+                for ci in 0u64..ks.len {
+                    let word_base: u64 = ks[ci].to_u64() << 10u64
+                    match r.containers[ci] {
+                        Container.Array { values } => {
+                            let xs: [u16] = values.view_of()
+                            for i in 0u64..xs.len {
+                                let lo: u64 = xs[i].to_u64()
+                                let wi: u64 = word_base + (lo >> 6u64)
+                                ov[wi] = ov[wi] | (1u64 << (lo & 63u64))
+                            }
+                        },
+                        Container.Bitset { bytes: bb, .. } => {
+                            let rem: u64 = total_words - word_base
+                            let copy_n: u64 = if rem < BITSET_WORDS { rem } else { BITSET_WORDS }
+                            let bv: [u8] = bb.view_of()
+                            for wi in 0u64..copy_n {
+                                ov[word_base + wi] = std.bytes.load_u64_le(bv, wi << 3u64)
+                            }
+                        },
+                        Container.Run { runs } => {
+                            let rs: [u32] = runs.view_of()
+                            for i in 0u64..rs.len {
+                                let run: u32 = rs[i]
+                                let s: u64 = (ks[ci].to_u64() << 16u64) | run_start(run).to_u64()
+                                let e: u64 = (ks[ci].to_u64() << 16u64) | run_end(run).to_u64()
+                                let w_lo: u64 = s >> 6u64
+                                let w_hi: u64 = e >> 6u64
+                                let m_lo: u64 = 0xffff_ffff_ffff_ffffu64 << (s & 63u64)
+                                let m_hi: u64 = 0xffff_ffff_ffff_ffffu64 >> (63u64 - (e & 63u64))
+                                if w_lo == w_hi {
+                                    ov[w_lo] = ov[w_lo] | (m_lo & m_hi)
+                                } else {
+                                    ov[w_lo] = ov[w_lo] | m_lo
+                                    let w: u64 = w_lo + 1u64
+                                    while w < w_hi {
+                                        ov[w] = 0xffff_ffff_ffff_ffffu64
+                                        w += 1u64
+                                    }
+                                    ov[w_hi] = ov[w_hi] | m_hi
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+            dense_trim(mut words)
+            Dense { words: move words }
+        },
+    }
+}
+
+/// Number of active 16-bit containers in `r`.
+@inline
+pub fn Roaring.container_count(r: Roaring) -> u64 {
+    r.keys.len()
+}
+
+/// Whether `r` contains zero elements (`O(1)`).
+@inline
+pub fn Roaring.is_empty(r: Roaring) -> bool {
+    r.keys.len() == 0u64
+}
+
+/// Exact total number of elements in `r` (`O(containers)`).
+@overflow(wrap)
+pub fn Roaring.len(r: Roaring) -> u64 {
+    let total: u64 = 0u64
+    let n: u64 = r.containers.len()
+    for i in 0u64..n {
+        total += container_cardinality(r.containers[i]).to_u64()
+    }
+    total
+}
+
+/// Collects container-type and cardinality breakdown statistics for `r`.
+pub fn Roaring.stats(r: Roaring) -> Roaring.Stats {
+    let ac: u64 = 0u64
+    let bc: u64 = 0u64
+    let rc: u64 = 0u64
+    let av: u64 = 0u64
+    let bv: u64 = 0u64
+    let rv: u64 = 0u64
+    let tr: u64 = 0u64
+    let n: u64 = r.containers.len()
+    for i in 0u64..n {
+        match r.containers[i] {
+            Container.Array { values } => {
+                ac += 1u64
+                av += values.len()
+            },
+            Container.Bitset { card, .. } => {
+                bc += 1u64
+                bv += card.to_u64()
+            },
+            Container.Run { runs } => {
+                rc += 1u64
+                tr += runs.len()
+                rv += runs_cardinality(runs.view_of()).to_u64()
+            },
+        }
+    }
+    Roaring.Stats {
+        container_count: n,
+        array_containers: ac,
+        bitset_containers: bc,
+        run_containers: rc,
+        array_values: av,
+        bitset_values: bv,
+        run_values: rv,
+        total_runs: tr,
+        cardinality: av + bv + rv,
+    }
+}
+
+/// Whether `x` is present in `r`.
+@inline
+@overflow(wrap)
+pub fn Roaring.contains(r: Roaring, x: u32) -> bool {
+    let ks: [u16] = r.keys.view_of()
+    let hi: u16 = (x >> 16u32).to_u16()
+    let idx: u64 = lower_bound_u16(ks, hi)
+    if idx >= ks.len || ks[idx] != hi {
+        return false
+    }
+    container_contains(r.containers[idx], (x & 0xffffu32).to_u16())
+}
+
+/// Inserts `x` into `r`, returning `true` iff `x` was newly inserted.
+@overflow(wrap)
+pub fn Roaring.insert(mut r: Roaring, x: u32) -> bool {
+    let hi: u16 = (x >> 16u32).to_u16()
+    let lo: u16 = (x & 0xffffu32).to_u16()
+    let n: u64 = r.keys.len()
+    if n > 0u64 {
+        let last_k: u16 = r.keys[n - 1u64]
+        if hi == last_k {
+            let cur: Container = std.mem.take(mut r.containers[n - 1u64])
+            let (updated, added): (Container, bool) = container_insert_owned(move cur, lo)
+            r.containers[n - 1u64] = move updated
+            return added
+        }
+        if hi > last_k {
+            r.keys.push(hi)
+            r.containers.push(container_singleton(lo))
+            return true
+        }
+    }
+    let idx: u64 = lower_bound_u16(r.keys.view_of(), hi)
+    if idx < n && r.keys[idx] == hi {
+        let cur: Container = std.mem.take(mut r.containers[idx])
+        let (updated, added): (Container, bool) = container_insert_owned(move cur, lo)
+        r.containers[idx] = move updated
+        return added
+    }
+    vec_insert_copy_at(mut r.keys, idx, hi)
+    vec_insert_at(mut r.containers, idx, container_singleton(lo))
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn classify_sorted_u32(xs: [u32]) -> Option<SortedOrder> {
+    let n = xs.len()
+    if n < 2 { return .Some(.Strict) }
+    let prev = xs[0]
+    for i in 1..n {
+        let cur = xs[i]
+        if cur <= prev {
+            if cur < prev { return .None }
+            if n <= ARRAY_MAX_LEN && (xs[0] >> 16) == (xs[n - 1] >> 16) {
+                let unique = i
+                for j in (i + 1)..n {
+                    let next = xs[j]
+                    if next < prev { return .None }
+                    unique += if next != prev { 1 } else { 0 }
+                    prev = next
+                }
+                return .Some(.SingleRun { unique })
+            }
+            for j in (i + 1)..n {
+                let next = xs[j]
+                if next < prev { return .None }
+                prev = next
+            }
+            return .Some(.NonDecreasing)
+        }
+        prev = cur
+    }
+    .Some(.Strict)
+}
+
+/// Returns the exclusive end of the contiguous `hi` run starting at `start` in non-decreasing `xs`.
+@inline
+@overflow(wrap)
+priv fn sorted_hi_run_end(xs: [u32], start: u64, hi: u16) -> u64 {
+    let n = xs.len()
+    let i = start + 1
+    if i >= n || (xs[i] >> 16).to_u16() != hi { return i }
+    if (xs[n - 1] >> 16).to_u16() == hi { return n }
+    i += 1
+    while i < n && (xs[i] >> 16).to_u16() == hi {
+        i += 1
+    }
+    i
+}
+
+/// Counts distinct values in a verified non-empty, non-decreasing single-key slice `xs[start..end]`
+/// when `end - start <= ARRAY_MAX_LEN` (returning `1` for any all-equal run and `0` for longer
+/// non-constant runs, which take the `Bitset` path without using the count).
+@inline
+@overflow(wrap)
+priv fn count_verified_run_unique(xs: [u32], start: u64, end: u64) -> u64 {
+    let prev = xs[start]
+    let last = xs[end - 1]
+    if prev == last { return 1 }
+    if end - start > ARRAY_MAX_LEN { return 0 }
+    let unique: u64 = 1
+    for cur in xs[(start + 1)..end] {
+        if cur != prev {
+            unique += 1
+            if cur == last { break }
+            prev = cur
+        }
+    }
+    unique
+}
+
+/// Returns `(end, unique)` for the contiguous `hi` run starting at `start` in verified
+/// non-decreasing `xs`. `unique` is exact whenever `end - start <= ARRAY_MAX_LEN` (or `1` for any
+/// all-equal run); for longer non-constant runs it is unused and may be `0`.
+@inline
+@overflow(wrap)
+priv fn sorted_hi_run_end_unique(xs: [u32], start: u64, hi: u16, order: SortedOrder) -> (u64, u64) {
+    let n = xs.len()
+    match order {
+        .Strict => {
+            let end = sorted_hi_run_end(xs, start, hi)
+            return (end, end - start)
+        },
+        .SingleRun { unique } => return (n, unique),
+        .NonDecreasing => (),
+    }
+    let i = start + 1
+    if i >= n || (xs[i] >> 16).to_u16() != hi { return (i, 1) }
+    if (xs[n - 1] >> 16).to_u16() == hi { return (n, count_verified_run_unique(xs, start, n)) }
+    let prev = xs[start]
+    let hi_max = prev | 0xffff
+    let unique: u64 = 1
+    while i < n {
+        let cur = xs[i]
+        if cur > hi_max { break }
+        unique += if cur != prev { 1 } else { 0 }
+        prev = cur
+        i += 1
+    }
+    (i, unique)
+}
+
+/// Returns `(start, unique)` for the contiguous `hi` run ending at `end` in verified
+/// non-decreasing `xs[limit..end]`, with the same `unique` contract as
+/// [[sorted_hi_run_end_unique]].
+@inline
+@overflow(wrap)
+priv fn sorted_hi_run_start_unique(xs: [u32], limit: u64, end: u64, hi: u16, order: SortedOrder) -> (u64, u64) {
+    let i = end - 1
+    if i <= limit || (xs[i - 1] >> 16).to_u16() != hi { return (i, 1) }
+    match order {
+        .Strict => {
+            if (xs[limit] >> 16).to_u16() == hi { return (limit, end - limit) }
+            i -= 1
+            while i > limit && (xs[i - 1] >> 16).to_u16() == hi {
+                i -= 1
+            }
+            return (i, end - i)
+        },
+        .SingleRun { unique } => return (limit, unique),
+        .NonDecreasing => (),
+    }
+    if (xs[limit] >> 16).to_u16() == hi {
+        return (limit, count_verified_run_unique(xs, limit, end))
+    }
+    let prev = xs[i]
+    let hi_min = prev & 0xffff_0000
+    let unique: u64 = 1
+    while i > limit {
+        let cur = xs[i - 1]
+        if cur < hi_min { break }
+        unique += if cur != prev { 1 } else { 0 }
+        prev = cur
+        i -= 1
+    }
+    (i, unique)
+}
+
+/// Appends every high-key run of non-decreasing `xs` onto `r`.
+/// Caller guarantees `r` is empty or `r`'s last key is strictly less than `xs[0] >> 16`.
+@inline
+@overflow(wrap)
+priv fn append_sorted_runs(mut r: Roaring, xs: [u32], order: SortedOrder) {
+    let n = xs.len()
+    let i: u64 = 0
+    while i < n {
+        let hi = (xs[i] >> 16).to_u16()
+        let (end, unique) = sorted_hi_run_end_unique(xs, i, hi, order)
+        r.keys.push(hi)
+        r.containers.push(build_sorted_run(xs, i, end, unique))
+        i = end
+    }
+}
+
+/// Inserts a non-empty, non-decreasing slice sharing one high 16-bit key into owned `c`.
+/// `raw_unique` is the exact distinct count whenever `raw_run.len() <= ARRAY_MAX_LEN`.
+@inline
+@overflow(wrap)
+priv fn container_insert_sorted_run(move c: Container, raw_run: [u32], raw_unique: u64) -> Container {
+    // Collapse all-equal runs to one element before any reservation or per-element loop.
+    let raw_len = raw_run.len()
+    let all_eq = raw_len > 1 && raw_run[0] == raw_run[raw_len - 1]
+    let run = if all_eq { raw_run[0..1] } else { raw_run }
+    let unique = if all_eq { 1 } else { raw_unique }
+    let span = run.len()
+    let (other, other_len): (Container, u64) = match move c {
+        .Bitset { card, bytes } => {
+            if card == FULL_CARD { return .Bitset { card, bytes: move bytes } }
+            let updated = {
+                let bv = bytes.slice_mut(0, BITSET_BYTES)
+                bitset_set_sorted_run(mut bv, run, card)
+            }
+            let new_card = match updated {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    card
+                },
+            }
+            return .Bitset { card: new_card, bytes: move bytes }
+        },
+        .Array { values } => {
+            let len = values.len()
+            let prev = values[len - 1]
+            if (run[0] & 0xffff).to_u16() >= prev {
+                if (run[span - 1] & 0xffff).to_u16() == prev {
+                    return .Array { values: move values }
+                }
+                if span <= ARRAY_MAX_LEN - len {
+                    let start: u64 = if (run[0] & 0xffff).to_u16() == prev { 1 } else { 0 }
+                    values.reserve(unique - start)
+                    if unique == span {
+                        for x in run[start..span] {
+                            values.push((x & 0xffff).to_u16())
+                        }
+                    } else {
+                        let last = (run[span - 1] & 0xffff).to_u16()
+                        push_dedup_verified(mut values, run[start..span], prev, last)
+                    }
+                    return .Array { values: move values }
+                }
+            }
+            (.Array { values: move values }, len)
+        },
+        .Run { runs } => {
+            let len = runs.len()
+            (.Run { runs: move runs }, len)
+        },
+    }
+    if span == 1 {
+        let (next, _) = container_insert_owned(move other, (run[0] & 0xffff).to_u16())
+        return next
+    }
+    // Reuse `is_skewed` (SKEW_FACTOR = 32): measured same-key crossover favors direct insertion
+    // when the incoming run is much smaller than the existing container (e.g. Array/Run >= 500).
+    if span < other_len && is_skewed(span, other_len) {
+        let cur = move other
+        let has_prev = false
+        let prev: u16 = 0
+        for x in run {
+            let lo = (x & 0xffff).to_u16()
+            if has_prev && lo == prev { continue }
+            has_prev = true
+            prev = lo
+            let (next, _) = container_insert_owned(move cur, lo)
+            cur = move next
+        }
+        return cur
+    }
+    // Keep existing run compression when a single run already covers `[lo, hi]`.
+    if other is .Run && container_contains_range(other, run[0] & 0xffff, run[span - 1] & 0xffff) {
+        return other
+    }
+    let rhs = build_sorted_run(run, 0, span, unique)
+    if rhs is .Bitset {
+        // Keep existing multi-run compression when a Bitset-sized batch adds no new values.
+        if other is .Run && container_subset(rhs, other) { return other }
+        container_or_owned(move rhs, other)
+    } else {
+        container_or_owned(move other, rhs)
+    }
+}
+
+/// Merges a non-empty, non-decreasing slice `xs` into `r`, shifting existing containers at most
+/// once across the whole batch.
+@overflow(wrap)
+priv fn insert_sorted_runs(mut r: Roaring, xs: [u32], order: SortedOrder) {
+    let an = r.keys.len()
+    if an == 0 {
+        append_sorted_runs(mut r, xs, order)
+        return
+    }
+    let n = xs.len()
+    let last_k = r.keys[an - 1]
+    let s: u64 = 0
+    let pos: u64 = 0
+    let first_e: u64 = 0
+    let first_u: u64 = 0
+    // Merge matching prefix runs in place until the first missing interior key (or the tail).
+    while s < n {
+        let hi = (xs[s] >> 16).to_u16()
+        if hi > last_k {
+            append_sorted_runs(mut r, xs[s..n], order)
+            return
+        }
+        let (end, unique) = sorted_hi_run_end_unique(xs, s, hi, order)
+        pos = if hi == last_k { an - 1 } else { advance_until_u16(r.keys.view_of(), pos, hi) }
+        if r.keys[pos] != hi {
+            first_e = end
+            first_u = unique
+            break
+        }
+        let cur = std.mem.take(mut r.containers[pos])
+        r.containers[pos] = container_insert_sorted_run(move cur, xs[s..end], unique)
+        pos += 1
+        s = end
+    }
+    if s == n { return }
+
+    // Count missing keys in `xs[s..n]` against `r.keys[pos..an]`; `xs[s..first_e]` is missing and
+    // strictly smaller than `r.keys[pos]`, so `w > i` holds before every step of the backward
+    // merge below and reaches `w == i == pos` when the final missing run is written.
+    let new_cnt = {
+        let ak = r.keys.view_of()
+        let count: u64 = 1
+        let scan = first_e
+        let kpos = pos
+        while scan < n {
+            let hi = (xs[scan] >> 16).to_u16()
+            scan = sorted_hi_run_end(xs, scan, hi)
+            kpos = advance_until_u16(ak, kpos, hi)
+            if kpos < an && ak[kpos] == hi {
+                kpos += 1
+            } else {
+                count += 1
+            }
+        }
+        count
+    }
+
+    r.keys.reserve(new_cnt)
+    r.containers.reserve(new_cnt)
+    for _k in 0..new_cnt {
+        r.keys.push(0)
+        r.containers.push(Container.default())
+    }
+
+    let i = an
+    let j = n
+    let w = an + new_cnt
+    while j > s {
+        let hi = (xs[j - 1] >> 16).to_u16()
+        let (rs, unique) = if j == first_e {
+            (s, first_u)
+        } else {
+            sorted_hi_run_start_unique(xs, first_e, j, hi, order)
+        }
+        while i > pos && r.keys[i - 1] > hi {
+            i -= 1
+            w -= 1
+            r.keys[w] = r.keys[i]
+            let moved = std.mem.take(mut r.containers[i])
+            r.containers[w] = move moved
+        }
+        w -= 1
+        if i > pos && r.keys[i - 1] == hi {
+            i -= 1
+            r.keys[w] = hi
+            let cur = std.mem.take(mut r.containers[i])
+            r.containers[w] = container_insert_sorted_run(move cur, xs[rs..j], unique)
+        } else {
+            r.keys[w] = hi
+            r.containers[w] = build_sorted_run(xs, rs, j, unique)
+        }
+        j = rs
+    }
+}
+
+/// Inserts every value in `xs` into `r` (duplicates allowed).
+/// Non-decreasing inputs are merged without copying; unsorted inputs are sorted in a temporary
+/// buffer first so each 16-bit container run is merged in one pass.
+pub fn Roaring.insert_many(mut r: Roaring, xs: [u32]) {
+    let n = xs.len()
+    if n == 0 { return }
+    if n == 1 {
+        let _ = r.insert(xs[0])
+        return
+    }
+    if classify_sorted_u32(xs) is .Some(order) {
+        insert_sorted_runs(mut r, xs, order)
+        return
+    }
+    if n <= SCRATCH_LEN {
+        let scratch: [u32; 64] = [0; 64]
+        assert SCRATCH_LEN == scratch.len()
+        let _ = std.slice.copy_from(mut scratch[0..n], xs)
+        std.slice.sort_u32(mut scratch[0..n])
+        insert_sorted_runs(mut r, scratch[0..n], .NonDecreasing)
+        return
+    }
+    let sorted = xs.to_vec()
+    {
+        let s = sorted.slice_mut(0, n)
+        s.sort_u32()
+    }
+    insert_sorted_runs(mut r, sorted.view_of(), .NonDecreasing)
+}
+
+/// Removes `x` from `r`, returning `true` iff `x` was present.
+@overflow(wrap)
+pub fn Roaring.remove(mut r: Roaring, x: u32) -> bool {
+    let hi: u16 = (x >> 16u32).to_u16()
+    let lo: u16 = (x & 0xffffu32).to_u16()
+    let n: u64 = r.keys.len()
+    let idx: u64 = lower_bound_u16(r.keys.view_of(), hi)
+    if idx >= n || r.keys[idx] != hi {
+        return false
+    }
+    let cur: Container = std.mem.take(mut r.containers[idx])
+    let (maybe, removed): (Option<Container>, bool) = container_remove_owned(move cur, lo)
+    match move maybe {
+        .Some(updated) => {
+            r.containers[idx] = move updated
+        },
+        .None => {
+            vec_remove_copy_at(mut r.keys, idx)
+            vec_remove_at(mut r.containers, idx)
+        },
+    }
+    removed
+}
+
+/// Inserts every value in half-open `[start, end)` (`0 <= start <= end <= 2^32`).
+pub fn Roaring.insert_range(mut r: Roaring, start: u64, end: u64) {
+    let hi_end: u64 = if end > 0x1_0000_0000u64 { 0x1_0000_0000u64 } else { end }
+    if start >= hi_end {
+        return
+    }
+    let last: u64 = hi_end - 1u64
+    let hi_s: u64 = start >> 16u64
+    let hi_e: u64 = last >> 16u64
+    let lo_s: u32 = (start & 0xffffu64).to_u32()
+    let lo_e: u32 = (last & 0xffffu64).to_u32()
+    let k: u64 = hi_s
+    while k <= hi_e {
+        let lo: u32 = if k == hi_s { lo_s } else { 0u32 }
+        let hi: u32 = if k == hi_e { lo_e } else { 65535u32 }
+        let key: u16 = k.to_u16()
+        let idx: u64 = lower_bound_u16(r.keys.view_of(), key)
+        if idx < r.keys.len() && r.keys[idx] == key {
+            let cur: Container = std.mem.take(mut r.containers[idx])
+            r.containers[idx] = container_insert_range_owned(move cur, lo, hi)
+        } else {
+            vec_insert_copy_at(mut r.keys, idx, key)
+            vec_insert_at(mut r.containers, idx, container_from_range(lo, hi))
+        }
+        k += 1u64
+    }
+}
+
+/// Removes every value in half-open `[start, end)`.
+pub fn Roaring.remove_range(mut r: Roaring, start: u64, end: u64) {
+    let hi_end: u64 = if end > 0x1_0000_0000u64 { 0x1_0000_0000u64 } else { end }
+    if start >= hi_end || r.is_empty() {
+        return
+    }
+    let last: u64 = hi_end - 1u64
+    let hi_s: u64 = start >> 16u64
+    let hi_e: u64 = last >> 16u64
+    let lo_s: u32 = (start & 0xffffu64).to_u32()
+    let lo_e: u32 = (last & 0xffffu64).to_u32()
+    let idx: u64 = lower_bound_u16(r.keys.view_of(), hi_s.to_u16())
+    while idx < r.keys.len() {
+        let k: u64 = r.keys[idx].to_u64()
+        if k > hi_e {
+            break
+        }
+        let lo: u32 = if k == hi_s { lo_s } else { 0u32 }
+        let hi: u32 = if k == hi_e { lo_e } else { 65535u32 }
+        let cur: Container = std.mem.take(mut r.containers[idx])
+        match container_remove_range_owned(move cur, lo, hi) {
+            .Some(updated) => {
+                r.containers[idx] = move updated
+                idx += 1u64
+            },
+            .None => {
+                vec_remove_copy_at(mut r.keys, idx)
+                vec_remove_at(mut r.containers, idx)
+            },
+        }
+    }
+}
+
+/// Flips every bit in half-open `[start, end)` (`0 <= start <= end <= 2^32`).
+pub fn Roaring.flip_range(mut r: Roaring, start: u64, end: u64) {
+    let hi_end: u64 = if end > 0x1_0000_0000u64 { 0x1_0000_0000u64 } else { end }
+    if start >= hi_end {
+        return
+    }
+    let last: u64 = hi_end - 1u64
+    let hi_s: u64 = start >> 16u64
+    let hi_e: u64 = last >> 16u64
+    let lo_s: u32 = (start & 0xffffu64).to_u32()
+    let lo_e: u32 = (last & 0xffffu64).to_u32()
+    let k: u64 = hi_s
+    while k <= hi_e {
+        let lo: u32 = if k == hi_s { lo_s } else { 0u32 }
+        let hi: u32 = if k == hi_e { lo_e } else { 65535u32 }
+        let key: u16 = k.to_u16()
+        let idx: u64 = lower_bound_u16(r.keys.view_of(), key)
+        if idx < r.keys.len() && r.keys[idx] == key {
+            let cur: Container = std.mem.take(mut r.containers[idx])
+            match container_flip_range_owned(move cur, lo, hi) {
+                .Some(updated) => {
+                    r.containers[idx] = move updated
+                },
+                .None => {
+                    vec_remove_copy_at(mut r.keys, idx)
+                    vec_remove_at(mut r.containers, idx)
+                },
+            }
+        } else {
+            vec_insert_copy_at(mut r.keys, idx, key)
+            vec_insert_at(mut r.containers, idx, container_from_range(lo, hi))
+        }
+        k += 1u64
+    }
+}
+
+/// Removes all elements from `r`.
+@inline
+pub fn Roaring.clear(mut r: Roaring) {
+    r.keys.clear()
+    r.containers.clear()
+}
+
+/// Optimizes every container to its smallest serialized representation (`Array`, `Bitset`, or `Run`).
+/// Returns `true` iff at least one container is a `Run` container after optimization.
+pub fn Roaring.run_optimize(mut r: Roaring) -> bool {
+    let has_run: bool = false
+    let n: u64 = r.containers.len()
+    for i in 0u64..n {
+        match container_try_run_optimize(r.containers[i]) {
+            .Some(converted) => {
+                if container_is_run(converted) {
+                    has_run = true
+                }
+                r.containers[i] = move converted
+            },
+            .None => {
+                if container_is_run(r.containers[i]) {
+                    has_run = true
+                }
+            },
+        }
+    }
+    has_run
+}
+
+/// Converts every `Run` container back into `Array` or `Bitset`. Returns `true` iff any container changed.
+pub fn Roaring.remove_run_compression(mut r: Roaring) -> bool {
+    let changed: bool = false
+    let n: u64 = r.containers.len()
+    for i in 0u64..n {
+        if container_is_run(r.containers[i]) {
+            let cur: Container = std.mem.take(mut r.containers[i])
+            let (conv, was_run): (Container, bool) = container_remove_run_compression(move cur)
+            r.containers[i] = move conv
+            if was_run {
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+/// Smallest element in `r`, or `None` when empty.
+@inline
+pub fn Roaring.min(r: Roaring) -> Option<u32> {
+    if r.keys.len() == 0u64 {
+        return .None
+    }
+    .Some((r.keys[0u64].to_u32() << 16u32) | container_min(r.containers[0u64]).to_u32())
+}
+
+/// Largest element in `r`, or `None` when empty.
+@inline
+pub fn Roaring.max(r: Roaring) -> Option<u32> {
+    let n: u64 = r.keys.len()
+    if n == 0u64 {
+        return .None
+    }
+    let last: u64 = n - 1u64
+    .Some((r.keys[last].to_u32() << 16u32) | container_max(r.containers[last]).to_u32())
+}
+
+/// Smallest element `>= from` in `r`, or `None` if none exists.
+@overflow(wrap)
+pub fn Roaring.next_set(r: Roaring, from: u32) -> Option<u32> {
+    let ks: [u16] = r.keys.view_of()
+    let hi: u16 = (from >> 16u32).to_u16()
+    let lo: u16 = (from & 0xffffu32).to_u16()
+    let idx: u64 = lower_bound_u16(ks, hi)
+    if idx >= ks.len {
+        return .None
+    }
+    if ks[idx] == hi {
+        match container_next_set(r.containers[idx], lo) {
+            .Some(v) => return .Some((hi.to_u32() << 16u32) | v.to_u32()),
+            .None => {
+                idx += 1u64
+                if idx >= ks.len {
+                    return .None
+                }
+            },
+        }
+    }
+    .Some((ks[idx].to_u32() << 16u32) | container_min(r.containers[idx]).to_u32())
+}
+
+/// Number of elements `<= x` in `r` (matching CRoaring's `roaring_bitmap_rank`).
+@overflow(wrap)
+pub fn Roaring.rank(r: Roaring, x: u32) -> u64 {
+    let ks: [u16] = r.keys.view_of()
+    let hi: u16 = (x >> 16u32).to_u16()
+    let lo: u16 = (x & 0xffffu32).to_u16()
+    let idx: u64 = lower_bound_u16(ks, hi)
+    let total: u64 = 0u64
+    for i in 0u64..idx {
+        total += container_cardinality(r.containers[i]).to_u64()
+    }
+    if idx < ks.len && ks[idx] == hi {
+        total += container_rank(r.containers[idx], lo).to_u64()
+    }
+    total
+}
+
+/// 0-based `k`-th smallest element in `r`, or `None` when `k >= r.len()`
+/// (matching CRoaring's `roaring_bitmap_select`).
+@overflow(wrap)
+pub fn Roaring.select(r: Roaring, k: u64) -> Option<u32> {
+    let ks: [u16] = r.keys.view_of()
+    let rem: u64 = k
+    for i in 0u64..ks.len {
+        let card: u64 = container_cardinality(r.containers[i]).to_u64()
+        if rem < card {
+            let lo: u16 = container_select(r.containers[i], rem.to_u32())
+            return .Some((ks[i].to_u32() << 16u32) | lo.to_u32())
+        }
+        rem -= card
+    }
+    .None
+}
+
+/// Number of elements in half-open `[start, end)`.
+@overflow(wrap)
+pub fn Roaring.range_cardinality(r: Roaring, start: u64, end: u64) -> u64 {
+    let hi_end: u64 = if end > 0x1_0000_0000u64 { 0x1_0000_0000u64 } else { end }
+    if start >= hi_end || r.is_empty() {
+        return 0u64
+    }
+    let last: u64 = hi_end - 1u64
+    let hi_s: u64 = start >> 16u64
+    let hi_e: u64 = last >> 16u64
+    let lo_s: u32 = (start & 0xffffu64).to_u32()
+    let lo_e: u32 = (last & 0xffffu64).to_u32()
+    let ks: [u16] = r.keys.view_of()
+    let idx: u64 = lower_bound_u16(ks, hi_s.to_u16())
+    let total: u64 = 0u64
+    while idx < ks.len {
+        let k: u64 = ks[idx].to_u64()
+        if k > hi_e {
+            break
+        }
+        let lo: u32 = if k == hi_s { lo_s } else { 0u32 }
+        let hi: u32 = if k == hi_e { lo_e } else { 65535u32 }
+        total += container_range_cardinality(r.containers[idx], lo, hi).to_u64()
+        idx += 1u64
+    }
+    total
+}
+
+/// Whether every value in half-open `[start, end)` is present in `r`.
+@overflow(wrap)
+pub fn Roaring.contains_range(r: Roaring, start: u64, end: u64) -> bool {
+    if start >= end {
+        return true
+    }
+    if end > 0x1_0000_0000u64 {
+        return false
+    }
+    let last: u64 = end - 1u64
+    let hi_s: u64 = start >> 16u64
+    let hi_e: u64 = last >> 16u64
+    let lo_s: u32 = (start & 0xffffu64).to_u32()
+    let lo_e: u32 = (last & 0xffffu64).to_u32()
+    let ks: [u16] = r.keys.view_of()
+    let need_containers: u64 = hi_e - hi_s + 1u64
+    let idx: u64 = lower_bound_u16(ks, hi_s.to_u16())
+    if idx + need_containers > ks.len {
+        return false
+    }
+    for offset in 0u64..need_containers {
+        let k: u64 = hi_s + offset
+        if ks[idx + offset].to_u64() != k {
+            return false
+        }
+        let lo: u32 = if k == hi_s { lo_s } else { 0u32 }
+        let hi: u32 = if k == hi_e { lo_e } else { 65535u32 }
+        if !container_contains_range(r.containers[idx + offset], lo, hi) {
+            return false
+        }
+    }
+    true
+}
+
+/// Calls `f` on every element of `r` in ascending order.
+pub fn Roaring.for_each(r: Roaring, f: |u32| -> () fails E) fails E {
+    let ks: [u16] = r.keys.view_of()
+    for i in 0u64..ks.len {
+        let hi_base: u32 = ks[i].to_u32() << 16u32
+        container_for_each(r.containers[i], hi_base, f)?
+    }
+}
+
+/// Collects all elements of `r` in ascending order into a `Vec<u32>`.
+pub fn Roaring.to_vec(r: Roaring) -> Vec<u32> {
+    let total: u64 = r.len()
+    if total == 0u64 {
+        return Vec.new<u32>()
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(total)
+    let ks: [u16] = r.keys.view_of()
+    for i in 0u64..ks.len {
+        let hi_base: u32 = ks[i].to_u32() << 16u32
+        container_append_to_vec(r.containers[i], hi_base, mut out)
+    }
+    out
+}
+
+/// Creates a pull iterator over `r` in ascending order.
+pub fn Roaring.iter(r: Roaring) -> Roaring.Iter {
+    let copy: Roaring = r.clone()
+    let it: Roaring.Iter = Roaring.Iter {
+        keys: move copy.keys,
+        containers: move copy.containers,
+        ci: 0u64,
+        pos: 0u64,
+        cur_word: 0u64,
+        run_cur: 0u32,
+        run_end_val: 0u32,
+        initialized: false,
+    }
+    roaring_init_container_cursor(mut it)
+    it
+}
+
+/// Yields the next element from `it`, or `None` when exhausted.
+@overflow(wrap)
+pub fn Roaring.Iter.next(mut it: Roaring.Iter) -> Option<u32> {
+    while it.initialized {
+        let hi_base: u32 = it.keys[it.ci].to_u32() << 16u32
+        let done_container: bool = false
+        let val_lo: u32 = 0u32
+        match it.containers[it.ci] {
+            Container.Array { values } => {
+                if it.pos < values.len() {
+                    val_lo = values[it.pos].to_u32()
+                    it.pos += 1u64
+                } else {
+                    done_container = true
+                }
+            },
+            Container.Bitset { bytes, .. } => {
+                let w: u64 = it.cur_word
+                let wi: u64 = it.pos
+                let bv: [u8] = bytes.view_of()
+                while w == 0u64 {
+                    wi += 1u64
+                    if wi >= BITSET_WORDS {
+                        done_container = true
+                        break
+                    }
+                    w = std.bytes.load_u64_le(bv, wi << 3u64)
+                }
+                if !done_container {
+                    val_lo = ((wi << 6u64) | w.trailing_zeros()).to_u32()
+                    it.pos = wi
+                    it.cur_word = w.clear_lowest()
+                }
+            },
+            Container.Run { runs } => {
+                if it.run_cur <= it.run_end_val {
+                    val_lo = it.run_cur
+                    if it.run_cur == it.run_end_val {
+                        it.pos += 1u64
+                        if it.pos < runs.len() {
+                            let r: u32 = runs[it.pos]
+                            it.run_cur = run_start(r)
+                            it.run_end_val = run_end(r)
+                        } else {
+                            it.run_cur = 1u32
+                            it.run_end_val = 0u32
+                        }
+                    } else {
+                        it.run_cur += 1u32
+                    }
+                } else {
+                    done_container = true
+                }
+            },
+        }
+        if !done_container {
+            return .Some(hi_base | val_lo)
+        }
+        it.ci += 1u64
+        roaring_init_container_cursor(mut it)
+    }
+    .None
+}
+
+// --- Set Operations (Allocating) ---
+
+/// Returns `a ∪ b` as a new `Roaring` bitmap.
+@overflow(wrap)
+pub fn Roaring.union(a: Roaring, b: Roaring) -> Roaring {
+    let an: u64 = a.keys.len()
+    let bn: u64 = b.keys.len()
+    if an == 0u64 { return b.clone() }
+    if bn == 0u64 { return a.clone() }
+    let ak: [u16] = a.keys.view_of()
+    let bk: [u16] = b.keys.view_of()
+    if keys_equal(ak, bk) {
+        let keys = ak.to_vec()
+        let containers: Vec<Container> = Vec.with_capacity<Container>(an)
+        for k in 0u64..an {
+            containers.push(container_or(a.containers[k], b.containers[k]))
+        }
+        return Roaring { keys: move keys, containers: move containers }
+    }
+    let cap: u64 = union_key_count(ak, bk)
+    let keys: Vec<u16> = Vec.with_capacity<u16>(cap)
+    let containers: Vec<Container> = Vec.with_capacity<Container>(cap)
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an && j < bn {
+        let ka: u16 = ak[i]
+        let kb: u16 = bk[j]
+        if ka == kb {
+            keys.push(ka)
+            containers.push(container_or(a.containers[i], b.containers[j]))
+            i += 1u64
+            j += 1u64
+        } else if ka < kb {
+            keys.push(ka)
+            containers.push(a.containers[i].clone())
+            i += 1u64
+        } else {
+            keys.push(kb)
+            containers.push(b.containers[j].clone())
+            j += 1u64
+        }
+    }
+    while i < an {
+        keys.push(ak[i])
+        containers.push(a.containers[i].clone())
+        i += 1u64
+    }
+    while j < bn {
+        keys.push(bk[j])
+        containers.push(b.containers[j].clone())
+        j += 1u64
+    }
+    Roaring { keys: move keys, containers: move containers }
+}
+
+/// Returns `a ∩ b` as a new `Roaring` bitmap, using galloping key search when container counts are skewed.
+@overflow(wrap)
+pub fn Roaring.intersection(a: Roaring, b: Roaring) -> Roaring {
+    let an: u64 = a.keys.len()
+    let bn: u64 = b.keys.len()
+    if an == 0u64 || bn == 0u64 {
+        return Roaring.new()
+    }
+    if (bn << 4u64) < an {
+        return Roaring.intersection(b, a)
+    }
+    let ak: [u16] = a.keys.view_of()
+    let bk: [u16] = b.keys.view_of()
+    if ak[an - 1u64] < bk[0u64] || bk[bn - 1u64] < ak[0u64] {
+        return Roaring.new()
+    }
+    let min_n: u64 = if an < bn { an } else { bn }
+    let keys: Vec<u16> = Vec.with_capacity<u16>(min_n)
+    let containers: Vec<Container> = Vec.with_capacity<Container>(min_n)
+    if (an << 4u64) < bn {
+        let j: u64 = 0u64
+        for i in 0u64..an {
+            let ka: u16 = ak[i]
+            j = advance_until_u16(bk, j, ka)
+            if j >= bn { break }
+            if bk[j] == ka {
+                match container_and(a.containers[i], b.containers[j]) {
+                    .Some(c) => {
+                        keys.push(ka)
+                        containers.push(move c)
+                    },
+                    .None => {},
+                }
+                j += 1u64
+            }
+        }
+        return Roaring { keys: move keys, containers: move containers }
+    }
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an && j < bn {
+        let ka: u16 = ak[i]
+        let kb: u16 = bk[j]
+        if ka == kb {
+            match container_and(a.containers[i], b.containers[j]) {
+                .Some(c) => {
+                    keys.push(ka)
+                    containers.push(move c)
+                },
+                .None => {},
+            }
+            i += 1u64
+            j += 1u64
+        } else if ka < kb {
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    Roaring { keys: move keys, containers: move containers }
+}
+
+/// Returns `a \ b` as a new `Roaring` bitmap.
+@overflow(wrap)
+pub fn Roaring.difference(a: Roaring, b: Roaring) -> Roaring {
+    let an: u64 = a.keys.len()
+    let bn: u64 = b.keys.len()
+    if an == 0u64 { return Roaring.new() }
+    if bn == 0u64 { return a.clone() }
+    let ak: [u16] = a.keys.view_of()
+    let bk: [u16] = b.keys.view_of()
+    let keys: Vec<u16> = Vec.with_capacity<u16>(an)
+    let containers: Vec<Container> = Vec.with_capacity<Container>(an)
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an && j < bn {
+        let ka: u16 = ak[i]
+        let kb: u16 = bk[j]
+        if ka == kb {
+            match container_andnot(a.containers[i], b.containers[j]) {
+                .Some(c) => {
+                    keys.push(ka)
+                    containers.push(move c)
+                },
+                .None => {},
+            }
+            i += 1u64
+            j += 1u64
+        } else if ka < kb {
+            keys.push(ka)
+            containers.push(a.containers[i].clone())
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    while i < an {
+        keys.push(ak[i])
+        containers.push(a.containers[i].clone())
+        i += 1u64
+    }
+    Roaring { keys: move keys, containers: move containers }
+}
+
+/// Returns `a △ b` as a new `Roaring` bitmap.
+@overflow(wrap)
+pub fn Roaring.symmetric_difference(a: Roaring, b: Roaring) -> Roaring {
+    let an: u64 = a.keys.len()
+    let bn: u64 = b.keys.len()
+    if an == 0u64 { return b.clone() }
+    if bn == 0u64 { return a.clone() }
+    let ak: [u16] = a.keys.view_of()
+    let bk: [u16] = b.keys.view_of()
+    if keys_equal(ak, bk) {
+        let keys: Vec<u16> = Vec.with_capacity<u16>(an)
+        let containers: Vec<Container> = Vec.with_capacity<Container>(an)
+        for k in 0u64..an {
+            match container_xor(a.containers[k], b.containers[k]) {
+                .Some(c) => {
+                    keys.push(ak[k])
+                    containers.push(move c)
+                },
+                .None => {},
+            }
+        }
+        return Roaring { keys: move keys, containers: move containers }
+    }
+    let cap: u64 = union_key_count(ak, bk)
+    let keys: Vec<u16> = Vec.with_capacity<u16>(cap)
+    let containers: Vec<Container> = Vec.with_capacity<Container>(cap)
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an && j < bn {
+        let ka: u16 = ak[i]
+        let kb: u16 = bk[j]
+        if ka == kb {
+            match container_xor(a.containers[i], b.containers[j]) {
+                .Some(c) => {
+                    keys.push(ka)
+                    containers.push(move c)
+                },
+                .None => {},
+            }
+            i += 1u64
+            j += 1u64
+        } else if ka < kb {
+            keys.push(ka)
+            containers.push(a.containers[i].clone())
+            i += 1u64
+        } else {
+            keys.push(kb)
+            containers.push(b.containers[j].clone())
+            j += 1u64
+        }
+    }
+    while i < an {
+        keys.push(ak[i])
+        containers.push(a.containers[i].clone())
+        i += 1u64
+    }
+    while j < bn {
+        keys.push(bk[j])
+        containers.push(b.containers[j].clone())
+        j += 1u64
+    }
+    Roaring { keys: move keys, containers: move containers }
+}
+
+// --- In-Place Set Operations (reuse `a`'s container buffers without cloning!) ---
+
+/// Replaces `a` with `a ∪ b` in place.
+@overflow(wrap)
+pub fn Roaring.union_with(mut a: Roaring, b: Roaring) {
+    let bn: u64 = b.keys.len()
+    if bn == 0u64 { return }
+    let an: u64 = a.keys.len()
+    if an == 0u64 {
+        a = b.clone()
+        return
+    }
+    // Fast path: when `a` and `b` share the exact same key set, mutate containers in place
+    // without reallocating `keys` or `containers`.
+    if keys_equal(a.keys.view_of(), b.keys.view_of()) {
+        for k in 0u64..an {
+            let ca: Container = std.mem.take(mut a.containers[k])
+            a.containers[k] = container_or_owned(move ca, b.containers[k])
+        }
+        return
+    }
+    let old_keys: Vec<u16> = std.mem.replace(mut a.keys, Vec.new<u16>())
+    let old_conts: Vec<Container> = std.mem.replace(mut a.containers, Vec.new<Container>())
+    let ak: [u16] = old_keys.view_of()
+    let bk: [u16] = b.keys.view_of()
+    let cap: u64 = union_key_count(ak, bk)
+    let out_k: Vec<u16> = Vec.with_capacity<u16>(cap)
+    let out_c: Vec<Container> = Vec.with_capacity<Container>(cap)
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an && j < bn {
+        let ka: u16 = ak[i]
+        let kb: u16 = bk[j]
+        if ka == kb {
+            let ca: Container = std.mem.take(mut old_conts[i])
+            out_k.push(ka)
+            out_c.push(container_or_owned(move ca, b.containers[j]))
+            i += 1u64
+            j += 1u64
+        } else if ka < kb {
+            let ca: Container = std.mem.take(mut old_conts[i])
+            out_k.push(ka)
+            out_c.push(move ca)
+            i += 1u64
+        } else {
+            out_k.push(kb)
+            out_c.push(b.containers[j].clone())
+            j += 1u64
+        }
+    }
+    while i < an {
+        let ca: Container = std.mem.take(mut old_conts[i])
+        out_k.push(ak[i])
+        out_c.push(move ca)
+        i += 1u64
+    }
+    while j < bn {
+        out_k.push(bk[j])
+        out_c.push(b.containers[j].clone())
+        j += 1u64
+    }
+    a.keys = move out_k
+    a.containers = move out_c
+}
+
+/// Replaces `a` with `a ∩ b` in place.
+@overflow(wrap)
+pub fn Roaring.intersection_with(mut a: Roaring, b: Roaring) {
+    let an: u64 = a.keys.len()
+    let bn: u64 = b.keys.len()
+    if an == 0u64 || bn == 0u64 {
+        a.clear()
+        return
+    }
+    let bk: [u16] = b.keys.view_of()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let out_len: u64 = 0u64
+    while i < an && j < bn {
+        let ka: u16 = a.keys[i]
+        let kb: u16 = bk[j]
+        if ka == kb {
+            let ca: Container = std.mem.take(mut a.containers[i])
+            match container_and_owned(move ca, b.containers[j]) {
+                .Some(c) => {
+                    a.keys[out_len] = ka
+                    a.containers[out_len] = move c
+                    out_len += 1u64
+                },
+                .None => {},
+            }
+            i += 1u64
+            j += 1u64
+        } else if ka < kb {
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    a.keys.truncate(out_len)
+    a.containers.truncate(out_len)
+}
+
+/// Replaces `a` with `a \ b` in place.
+@overflow(wrap)
+pub fn Roaring.difference_with(mut a: Roaring, b: Roaring) {
+    let an: u64 = a.keys.len()
+    let bn: u64 = b.keys.len()
+    if an == 0u64 || bn == 0u64 {
+        return
+    }
+    let bk: [u16] = b.keys.view_of()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let out_len: u64 = 0u64
+    while i < an && j < bn {
+        let ka: u16 = a.keys[i]
+        let kb: u16 = bk[j]
+        if ka == kb {
+            let ca: Container = std.mem.take(mut a.containers[i])
+            match container_andnot_owned(move ca, b.containers[j]) {
+                .Some(c) => {
+                    a.keys[out_len] = ka
+                    a.containers[out_len] = move c
+                    out_len += 1u64
+                },
+                .None => {},
+            }
+            i += 1u64
+            j += 1u64
+        } else if ka < kb {
+            if out_len != i {
+                let ca: Container = std.mem.take(mut a.containers[i])
+                a.keys[out_len] = ka
+                a.containers[out_len] = move ca
+            }
+            out_len += 1u64
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    while i < an {
+        if out_len != i {
+            let ca: Container = std.mem.take(mut a.containers[i])
+            a.keys[out_len] = a.keys[i]
+            a.containers[out_len] = move ca
+        }
+        out_len += 1u64
+        i += 1u64
+    }
+    a.keys.truncate(out_len)
+    a.containers.truncate(out_len)
+}
+
+/// Replaces `a` with `a △ b` in place.
+@overflow(wrap)
+pub fn Roaring.symmetric_difference_with(mut a: Roaring, b: Roaring) {
+    let bn: u64 = b.keys.len()
+    if bn == 0u64 { return }
+    let an: u64 = a.keys.len()
+    if an == 0u64 {
+        a = b.clone()
+        return
+    }
+    if keys_equal(a.keys.view_of(), b.keys.view_of()) {
+        let out_len: u64 = 0u64
+        for k in 0u64..an {
+            let ca: Container = std.mem.take(mut a.containers[k])
+            match container_xor_owned(move ca, b.containers[k]) {
+                .Some(c) => {
+                    a.keys[out_len] = a.keys[k]
+                    a.containers[out_len] = move c
+                    out_len += 1u64
+                },
+                .None => {},
+            }
+        }
+        a.keys.truncate(out_len)
+        a.containers.truncate(out_len)
+        return
+    }
+    let old_keys: Vec<u16> = std.mem.replace(mut a.keys, Vec.new<u16>())
+    let old_conts: Vec<Container> = std.mem.replace(mut a.containers, Vec.new<Container>())
+    let cap: u64 = union_key_count(old_keys.view_of(), b.keys.view_of())
+    let out_k: Vec<u16> = Vec.with_capacity<u16>(cap)
+    let out_c: Vec<Container> = Vec.with_capacity<Container>(cap)
+    let ak: [u16] = old_keys.view_of()
+    let bk: [u16] = b.keys.view_of()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an && j < bn {
+        let ka: u16 = ak[i]
+        let kb: u16 = bk[j]
+        if ka == kb {
+            let ca: Container = std.mem.take(mut old_conts[i])
+            match container_xor_owned(move ca, b.containers[j]) {
+                .Some(c) => {
+                    out_k.push(ka)
+                    out_c.push(move c)
+                },
+                .None => {},
+            }
+            i += 1u64
+            j += 1u64
+        } else if ka < kb {
+            let ca: Container = std.mem.take(mut old_conts[i])
+            out_k.push(ka)
+            out_c.push(move ca)
+            i += 1u64
+        } else {
+            out_k.push(kb)
+            out_c.push(b.containers[j].clone())
+            j += 1u64
+        }
+    }
+    while i < an {
+        let ca: Container = std.mem.take(mut old_conts[i])
+        out_k.push(ak[i])
+        out_c.push(move ca)
+        i += 1u64
+    }
+    while j < bn {
+        out_k.push(bk[j])
+        out_c.push(b.containers[j].clone())
+        j += 1u64
+    }
+    a.keys = move out_k
+    a.containers = move out_c
+}
+
+// --- Multi-way Set Operations ---
+
+/// Computes the union of a slice of `Roaring` bitmaps.
+pub fn Roaring.union_many(bitmaps: [Roaring]) -> Roaring {
+    let n: u64 = bitmaps.len
+    if n == 0u64 { return Roaring.new() }
+    if n == 1u64 { return bitmaps[0u64].clone() }
+    if n == 2u64 { return Roaring.union(bitmaps[0u64], bitmaps[1u64]) }
+    // Pick the bitmap with the most containers as accumulator to minimize insertions.
+    let best: u64 = 0u64
+    let best_c: u64 = bitmaps[0u64].keys.len()
+    for i in 1u64..n {
+        let cc: u64 = bitmaps[i].keys.len()
+        if cc > best_c {
+            best_c = cc
+            best = i
+        }
+    }
+    let acc: Roaring = bitmaps[best].clone()
+    for i in 0u64..n {
+        if i != best {
+            acc.union_with(bitmaps[i])
+        }
+    }
+    acc
+}
+
+/// Computes the intersection of a slice of `Roaring` bitmaps, intersecting smallest inputs first
+/// and short-circuiting immediately when the intersection becomes empty.
+pub fn Roaring.intersection_many(bitmaps: [Roaring]) -> Roaring {
+    let n: u64 = bitmaps.len
+    if n == 0u64 { return Roaring.new() }
+    if n == 1u64 { return bitmaps[0u64].clone() }
+    if n == 2u64 { return Roaring.intersection(bitmaps[0u64], bitmaps[1u64]) }
+    let first: u64 = 0u64
+    let first_c: u64 = bitmaps[0u64].keys.len()
+    if first_c == 0u64 { return Roaring.new() }
+    for i in 1u64..n {
+        let cc: u64 = bitmaps[i].keys.len()
+        if cc == 0u64 { return Roaring.new() }
+        if cc < first_c {
+            first_c = cc
+            first = i
+        }
+    }
+    let second: u64 = if first == 0u64 { 1u64 } else { 0u64 }
+    let second_c: u64 = bitmaps[second].keys.len()
+    for i in 0u64..n {
+        if i != first {
+            let cc: u64 = bitmaps[i].keys.len()
+            if cc < second_c {
+                second_c = cc
+                second = i
+            }
+        }
+    }
+    let acc: Roaring = Roaring.intersection(bitmaps[first], bitmaps[second])
+    if acc.is_empty() {
+        return acc
+    }
+    for i in 0u64..n {
+        if i != first && i != second {
+            acc.intersection_with(bitmaps[i])
+            if acc.is_empty() {
+                return acc
+            }
+        }
+    }
+    acc
+}
+
+// --- Zero-Allocation Cardinality & Predicate Set Operations ---
+
+/// Exact cardinality of `a ∩ b` without allocating.
+@overflow(wrap)
+pub fn Roaring.intersection_count(a: Roaring, b: Roaring) -> u64 {
+    let an: u64 = a.keys.len()
+    let bn: u64 = b.keys.len()
+    if an == 0u64 || bn == 0u64 {
+        return 0u64
+    }
+    if (bn << 4u64) < an {
+        return Roaring.intersection_count(b, a)
+    }
+    let ak: [u16] = a.keys.view_of()
+    let bk: [u16] = b.keys.view_of()
+    if ak[an - 1u64] < bk[0u64] || bk[bn - 1u64] < ak[0u64] {
+        return 0u64
+    }
+    let total: u64 = 0u64
+    if (an << 4u64) < bn {
+        let j: u64 = 0u64
+        for i in 0u64..an {
+            let ka: u16 = ak[i]
+            j = advance_until_u16(bk, j, ka)
+            if j >= bn { break }
+            if bk[j] == ka {
+                total += container_and_card(a.containers[i], b.containers[j]).to_u64()
+                j += 1u64
+            }
+        }
+        return total
+    }
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an && j < bn {
+        let ka: u16 = ak[i]
+        let kb: u16 = bk[j]
+        if ka == kb {
+            total += container_and_card(a.containers[i], b.containers[j]).to_u64()
+            i += 1u64
+            j += 1u64
+        } else if ka < kb {
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    total
+}
+
+/// Exact cardinality of `a ∪ b` without allocating.
+@inline
+pub fn Roaring.union_count(a: Roaring, b: Roaring) -> u64 {
+    a.len() + b.len() - Roaring.intersection_count(a, b)
+}
+
+/// Exact cardinality of `a \ b` without allocating.
+@inline
+pub fn Roaring.difference_count(a: Roaring, b: Roaring) -> u64 {
+    a.len() - Roaring.intersection_count(a, b)
+}
+
+/// Exact cardinality of `a △ b` without allocating.
+@inline
+pub fn Roaring.symmetric_difference_count(a: Roaring, b: Roaring) -> u64 {
+    let inter: u64 = Roaring.intersection_count(a, b)
+    a.len() + b.len() - (inter << 1u64)
+}
+
+/// Whether `a ∩ b == ∅` without allocating.
+@overflow(wrap)
+pub fn Roaring.is_disjoint(a: Roaring, b: Roaring) -> bool {
+    let an: u64 = a.keys.len()
+    let bn: u64 = b.keys.len()
+    if an == 0u64 || bn == 0u64 {
+        return true
+    }
+    let ak: [u16] = a.keys.view_of()
+    let bk: [u16] = b.keys.view_of()
+    if ak[an - 1u64] < bk[0u64] || bk[bn - 1u64] < ak[0u64] {
+        return true
+    }
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an && j < bn {
+        let ka: u16 = ak[i]
+        let kb: u16 = bk[j]
+        if ka == kb {
+            if !container_disjoint(a.containers[i], b.containers[j]) {
+                return false
+            }
+            i += 1u64
+            j += 1u64
+        } else if ka < kb {
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    true
+}
+
+/// Whether every element of `a` is contained in `b` (`a ⊆ b`) without allocating.
+@overflow(wrap)
+pub fn Roaring.is_subset(a: Roaring, b: Roaring) -> bool {
+    let an: u64 = a.keys.len()
+    let bn: u64 = b.keys.len()
+    if an > bn {
+        return false
+    }
+    if an == 0u64 {
+        return true
+    }
+    let ak: [u16] = a.keys.view_of()
+    let bk: [u16] = b.keys.view_of()
+    let j: u64 = 0u64
+    for i in 0u64..an {
+        let ka: u16 = ak[i]
+        j = advance_until_u16(bk, j, ka)
+        if j >= bn || bk[j] != ka {
+            return false
+        }
+        if !container_subset(a.containers[i], b.containers[j]) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+/// Whether every element of `b` is contained in `a` (`a ⊇ b`) without allocating.
+@inline
+pub fn Roaring.is_superset(a: Roaring, b: Roaring) -> bool {
+    b.is_subset(a)
+}
+
+impl std.Eq for Roaring {
+    fn eq(a: Roaring, b: Roaring) -> bool {
+        let an: u64 = a.keys.len()
+        if an != b.keys.len() {
+            return false
+        }
+        let ak: [u16] = a.keys.view_of()
+        let bk: [u16] = b.keys.view_of()
+        for i in 0u64..an {
+            if ak[i] != bk[i] {
+                return false
+            }
+        }
+        for i in 0u64..an {
+            if !container_eq(a.containers[i], b.containers[i]) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl std.Hash for Roaring {
+    @overflow(wrap)
+    fn hash(r: Self) -> u64 {
+        let ks: [u16] = r.keys.view_of()
+        let h: u64 = hash_mix(0xcbf2_9ce4_8422_2325u64, ks.len)
+        for i in 0u64..ks.len {
+            h = hash_mix(h, ks[i].to_u64())
+            h = container_hash(r.containers[i], h)
+        }
+        h
+    }
+}
+
+impl std.Default for Roaring {
+    fn default() -> Self { Roaring.new() }
+}
+
+impl std.Show for Roaring {
+    fn show(r: Self, mut s: str) {
+        s.push("Roaring(len=")
+        s.push_u64(r.len())
+        s.push(", containers=")
+        s.push_u64(r.keys.len())
+        s.push(")")
+    }
+}

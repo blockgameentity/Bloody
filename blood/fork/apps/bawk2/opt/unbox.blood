@@ -1,0 +1,629 @@
+/// Pre-Pass-9 optimizer helpers: record-local promotion (between Passes 3 and 4),
+/// CLI/ARGV global checks (used by Pass 5 and internally), and Pass 8d numeric-global unboxing.
+namespace bawk2;
+
+priv fn opt_block_inst_globals(ctx: OptCtx, ins: IrInst, mut blocked: Vec<bool>, mut has_argv_getline: bool) {
+    match ins.kind {
+        .CallFn => {
+            let mid: u64 = ins.b.to_u64()
+            for k in 0..ctx.call_metas[mid].args.len() {
+                let ca: IrCallArg = ctx.call_metas[mid].args[k]
+                if ca.arg_kind == ARG_KIND_GLOBAL { blocked[ca.slot.to_u64()] = true }
+            }
+        },
+        .SubOp => {
+            let sm: IrSubMeta = ctx.sub_metas[ins.a.to_u64()]
+            if sm.tgt_kind == TGT_GLOBAL_V { blocked[sm.tgt_slot.to_u64()] = true }
+        },
+        .Getline => {
+            let gm: IrGetlineMeta = ctx.getline_metas[ins.a.to_u64()]
+            if gm.tgt_kind == TGT_GLOBAL_V { blocked[gm.tgt_slot.to_u64()] = true }
+            if gm.mode is GetlineMode.Plain || gm.mode is GetlineMode.IntoVar {
+                has_argv_getline = true
+            }
+        },
+        .ArrLen => {
+            if (ins.flags & 3u8) == ARR_KIND_GLOBAL { blocked[ins.a.to_u64()] = true }
+        },
+        _ => (),
+    }
+}
+
+/// Promotes scalar globals that are strictly written once in `fi`'s entry straight-line block
+/// before any read, branch, call, or exit — and never referenced in any other function (except
+/// the mutually exclusive `sibling_fi`) — into a fresh record-local `v_reg`.
+priv fn promote_record_locals_func(mut ctx: OptCtx, fi: u64, sibling_fi: u64) {
+    let ng: u64 = ctx.global_names.len()
+    let n: u64 = ctx.funcs[fi].insts.len()
+    if ng == 0 || n == 0 { return }
+    let blocked: Vec<bool> = Vec.filled<bool>(ng, false)
+    for g in 0..ng {
+        if !(ctx.global_kinds[g] is SymKind.Scalar) { blocked[g] = true }
+    }
+    // Exclude globals read/aliased/mutated by any other function (BEGIN, END, or user funcs).
+    let has_argv_getline: bool = false
+    for ofi in 0..ctx.funcs.len() {
+        if ofi == fi || ofi == sibling_fi { continue }
+        if !ctx.funcs[ofi].active && ofi < FN_USER_BASE.to_u64() { continue }
+        for i in 0..ctx.funcs[ofi].insts.len() {
+            let ins: IrInst = ctx.funcs[ofi].insts[i]
+            match ins.kind {
+                .LdG => { blocked[ins.a.to_u64()] = true },
+                .StG => { blocked[ins.dst.to_u64()] = true },
+                _ => opt_block_inst_globals(ctx, ins, mut blocked, mut has_argv_getline),
+            }
+        }
+    }
+    // Compute loop spans inside `fi` so we do not block `NumLoopPlan` on loop-invariant globals.
+    let lbl_pos: Vec<u64> = Vec.filled<u64>(ctx.funcs[fi].n_labels.to_u64(), 0)
+    for i in 0..n {
+        if ctx.funcs[fi].insts[i].kind is IrKind.Label {
+            lbl_pos[ctx.funcs[fi].insts[i].dst.to_u64()] = i
+        }
+    }
+    let in_loop: Vec<bool> = Vec.filled<bool>(n, false)
+    for i in 0..n {
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        if ins.kind is IrKind.Jmp || ins.kind is IrKind.JmpTrue || ins.kind is IrKind.JmpFalse {
+            let hp: u64 = lbl_pos[ins.a.to_u64()]
+            if hp < i {
+                for k in hp..(i + 1) { in_loop[k] = true }
+            }
+        }
+    }
+    let stg_cnt: Vec<u32> = Vec.filled<u32>(ng, 0u32)
+    let ldg_cnt: Vec<u32> = Vec.filled<u32>(ng, 0u32)
+    let wrote_entry: Vec<bool> = Vec.filled<bool>(ng, false)
+    let in_entry: bool = true
+    for i in 0..n {
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        if in_entry && (inst_is_barrier(ins) || (ins.kind is IrKind.CallFn)) {
+            in_entry = false
+        }
+        match ins.kind {
+            .LdG => {
+                let g: u64 = ins.a.to_u64()
+                ldg_cnt[g] = ldg_cnt[g] + 1u32
+                if in_entry && !wrote_entry[g] { blocked[g] = true }
+                if in_loop[i] { blocked[g] = true }
+            },
+            .StG => {
+                let g: u64 = ins.dst.to_u64()
+                if ins.flags != BANK_V { blocked[g] = true }
+                stg_cnt[g] = stg_cnt[g] + 1u32
+                if in_entry && !blocked[g] { wrote_entry[g] = true }
+            },
+            _ => opt_block_inst_globals(ctx, ins, mut blocked, mut has_argv_getline),
+        }
+    }
+    if has_argv_getline {
+        if opt_prog_mutates_argv(ctx) { return }
+        for g in 0..ng {
+            if opt_is_cli_var(ctx, ctx.global_names[g]) { blocked[g] = true }
+        }
+    }
+    let promo_reg: Vec<u32> = Vec.filled<u32>(ng, OPT_U32_SENTINEL)
+    let any: bool = false
+    for g in 0..ng {
+        if !blocked[g] && wrote_entry[g] && stg_cnt[g] == 1u32 && ldg_cnt[g] > 0u32 {
+            promo_reg[g] = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_ANY })
+            any = true
+        }
+    }
+    if !any { return }
+    for i in 0..n {
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        if ins.kind is IrKind.StG && promo_reg[ins.dst.to_u64()] != OPT_U32_SENTINEL {
+            ctx.funcs[fi].insts[i] = mk_ir(IrKind.MovV, 0u8, promo_reg[ins.dst.to_u64()], ins.a, 0u32, ins.line)
+        } else if ins.kind is IrKind.LdG && promo_reg[ins.a.to_u64()] != OPT_U32_SENTINEL {
+            ctx.funcs[fi].insts[i] = mk_ir(IrKind.MovV, 0u8, ins.dst, promo_reg[ins.a.to_u64()], 0u32, ins.line)
+        }
+    }
+}
+
+priv fn opt_is_cli_var(ctx: OptCtx, name: str) -> bool {
+    for c in 0..ctx.cli_vars.len() {
+        if ctx.cli_vars[c] == name { return true }
+    }
+    false
+}
+
+priv fn opt_prog_mutates_argv(ctx: OptCtx) -> bool {
+    for fi in 0..ctx.funcs.len() {
+        if !ctx.funcs[fi].active { continue }
+        for i in 0..ctx.funcs[fi].insts.len() {
+            let ins: IrInst = ctx.funcs[fi].insts[i]
+            match ins.kind {
+                .ArrSt | .ArrAdd | .ArrDel | .ArrDelAll => {
+                    if (ins.flags & 3u8) == ARR_KIND_ARGV { return true }
+                },
+                .CallBuiltin => {
+                    if ins.flags == BuiltinFn.Split.bytecode_tag() && (ins.b & 3u32).to_u8() == ARR_KIND_ARGV {
+                        return true
+                    }
+                },
+                .SubOp => {
+                    let sm: IrSubMeta = ctx.sub_metas[ins.a.to_u64()]
+                    if sm.tgt_kind == TGT_ARR_ELEM && sm.arr_kind == ARR_KIND_ARGV { return true }
+                },
+                .Getline => {
+                    let gm: IrGetlineMeta = ctx.getline_metas[ins.a.to_u64()]
+                    if gm.tgt_kind == TGT_ARR_ELEM && gm.arr_kind == ARR_KIND_ARGV { return true }
+                },
+                .CallFn => {
+                    let mid: u64 = ins.b.to_u64()
+                    for k in 0..ctx.call_metas[mid].args.len() {
+                        if ctx.call_metas[mid].args[k].arg_kind == ARG_KIND_ARGV { return true }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+/// Unboxes proven-numeric scalar globals into `vm.g_f` (`BANK_F`), excluding any global touched
+/// by CLI `-v` / `ARGV` `var=val` (or any global when `ARGV` can be mutated), `SubOp`, `Getline`,
+/// `CallFn` unresolved args, arrays, or `for-in` targets. Preserves exact `Uninit` (`""`) on
+/// non-numeric reads via per-slot `g_f_init` (`flags & 0x20u8`) whenever not definitely written
+/// in `BEGIN`'s straight-line entry block.
+priv fn opt_compute_num_uninit(f: IrFunc, eligible: Vec<bool>) -> Vec<bool> {
+    opt_vreg_lfp(f, .NumUninit, eligible)
+}
+
+priv struct UnboxFuncInfo {
+    pub touched: bool,
+    pub uv: Vec<u32>,
+    pub def_cnt_v: Vec<u32>,
+    pub v_nu: Vec<bool>,
+    pub num_uses_v: Vec<u32>,
+    pub sole_use_idx: Vec<u64>,
+}
+
+@inline
+priv fn opt_vfrom_get(
+    tbl: Vec<u32>,
+    t_gen: Vec<u64>,
+    t_blk: Vec<u64>,
+    r_gen: Vec<u64>,
+    blk_gen: u64,
+    v: u64,
+) -> u32 {
+    if t_blk[v] != blk_gen { return OPT_U32_SENTINEL }
+    let r: u32 = tbl[v]
+    if r == OPT_U32_SENTINEL { return OPT_U32_SENTINEL }
+    let ru: u64 = r.to_u64()
+    if ru < r_gen.len() && r_gen[ru] == t_gen[v] { r } else { OPT_U32_SENTINEL }
+}
+
+@inline
+priv fn opt_vfrom_set(
+    mut tbl: Vec<u32>,
+    mut t_gen: Vec<u64>,
+    mut t_blk: Vec<u64>,
+    mut r_gen: Vec<u64>,
+    blk_gen: u64,
+    v: u64,
+    r: u32,
+) {
+    let ru: u64 = r.to_u64()
+    while r_gen.len() <= ru { r_gen.push(1u64) }
+    tbl[v] = r
+    t_gen[v] = r_gen[ru]
+    t_blk[v] = blk_gen
+}
+
+@inline
+priv fn opt_vfrom_kill(mut r_gen: Vec<u64>, r: u32) {
+    let ru: u64 = r.to_u64()
+    if ru < r_gen.len() { r_gen[ru] = r_gen[ru] + 1u64 }
+}
+
+priv fn pass8d_unbox_globals(mut ctx: OptCtx) fails { CompileError } {    let ng: u64 = ctx.global_names.len()
+    if ng == 0 || opt_prog_mutates_argv(ctx) { return }
+    let eligible: Vec<bool> = Vec.filled<bool>(ng, false)
+    if ctx.cli_vars.len() == 0 {
+        for g in 0..ng {
+            if ctx.global_kinds[g] is SymKind.Scalar { eligible[g] = true }
+        }
+    } else {
+        let cli_map: std.Map<str, u32> = std.Map.with_capacity<str, u32>(ctx.cli_vars.len())
+        for c in 0..ctx.cli_vars.len() {
+            let _ = cli_map.put(ctx.cli_vars[c].clone(), 0u32)
+        }
+        for g in 0..ng {
+            if !(ctx.global_kinds[g] is SymKind.Scalar) { continue }
+            if !cli_map.contains_str(ctx.global_names[g]) { eligible[g] = true }
+        }
+    }
+    let has_stg: Vec<bool> = Vec.filled<bool>(ng, false)
+    for fi in 0..ctx.funcs.len() {
+        if !ctx.funcs[fi].active { continue }
+        let n: u64 = ctx.funcs[fi].insts.len()
+        for i in 0..n {
+            let ins: IrInst = ctx.funcs[fi].insts[i]
+            match ins.kind {
+                .CallFn => {
+                    let mid: u64 = ins.b.to_u64()
+                    for k in 0..ctx.call_metas[mid].args.len() {
+                        let ca: IrCallArg = ctx.call_metas[mid].args[k]
+                        if ca.arg_kind == ARG_KIND_GLOBAL { eligible[ca.slot.to_u64()] = false }
+                    }
+                },
+                .SubOp => {
+                    let sm: IrSubMeta = ctx.sub_metas[ins.a.to_u64()]
+                    if sm.tgt_kind == TGT_GLOBAL_V { eligible[sm.tgt_slot.to_u64()] = false }
+                },
+                .Getline => {
+                    let gm: IrGetlineMeta = ctx.getline_metas[ins.a.to_u64()]
+                    if gm.tgt_kind == TGT_GLOBAL_V { eligible[gm.tgt_slot.to_u64()] = false }
+                },
+                .ArrLen | .ForInBeg => {
+                    if (ins.flags & 3u8) == ARR_KIND_GLOBAL && ins.a.to_u64() < ng {
+                        eligible[ins.a.to_u64()] = false
+                    }
+                },
+                .ArrDelAll => {
+                    if (ins.flags & 3u8) == ARR_KIND_GLOBAL && ins.dst.to_u64() < ng {
+                        eligible[ins.dst.to_u64()] = false
+                    }
+                },
+                _ => (),
+            }
+        }
+        // Least fixed point: `v_is_num[v]` iff `v` has at least one def and every def is `I2V`/`F2V`
+        // or `MovV` from a proven-numeric `v_reg`.
+        let v_is_num: Vec<bool> = opt_vreg_lfp(ctx.funcs[fi], .IsNum, [])
+        for i in 0..n {
+            let ins: IrInst = ctx.funcs[fi].insts[i]
+            if ins.kind is IrKind.StG {
+                let g: u64 = ins.dst.to_u64()
+                has_stg[g] = true
+                if ins.flags != BANK_V || !v_is_num[ins.a.to_u64()] {
+                    eligible[g] = false
+                }
+            } else if ins.kind is IrKind.LdG && ins.flags != BANK_V {
+                eligible[ins.a.to_u64()] = false
+            }
+        }
+    }
+    let any_elig: bool = false
+    for g in 0..ng {
+        if eligible[g] && !has_stg[g] { eligible[g] = false }
+        if eligible[g] { any_elig = true }
+    }
+    if !any_elig { return }
+
+    // Check which eligible globals are definitely written in `BEGIN`'s straight-line entry block
+    // before any read, branch, call, exit, or potentially trapping `DivModF`.
+    let def_init_begin: Vec<bool> = Vec.filled<bool>(ng, false)
+    let read_before_begin: Vec<bool> = Vec.filled<bool>(ng, false)
+    let bfi: u64 = FN_BEGIN.to_u64()
+    if ctx.funcs[bfi].active {
+        for i in 0..ctx.funcs[bfi].insts.len() {
+            let ins: IrInst = ctx.funcs[bfi].insts[i]
+            if inst_is_barrier(ins) || (ins.kind is IrKind.CallFn) || (ins.kind is IrKind.DivModF) { break }
+            if ins.kind is IrKind.LdG {
+                let g: u64 = ins.a.to_u64()
+                if eligible[g] && !def_init_begin[g] { read_before_begin[g] = true }
+            } else if ins.kind is IrKind.StG {
+                let g: u64 = ins.dst.to_u64()
+                if eligible[g] && !read_before_begin[g] { def_init_begin[g] = true }
+            }
+        }
+    }
+
+    // Assign `g_f` slots.
+    for g in 0..ng {
+        if eligible[g] {
+            ctx.global_f_slot[g] = ctx.n_global_f
+            ctx.n_global_f += 1u32
+        }
+    }
+
+    // Determine whether each promoted global is ever read in a non-numeric context while possibly `Uninit`,
+    // caching per-function use analysis once for the rewrite pass below.
+    let needs_init_track: Vec<bool> = Vec.filled<bool>(ng, false)
+    let finfos: Vec<UnboxFuncInfo> = Vec.with_capacity(ctx.funcs.len())
+    for fi in 0..ctx.funcs.len() {
+        let n: u64 = ctx.funcs[fi].insts.len()
+        let touched: bool = false
+        if ctx.funcs[fi].active {
+            for i in 0..n {
+                let ins: IrInst = ctx.funcs[fi].insts[i]
+                if (ins.kind is IrKind.LdG && eligible[ins.a.to_u64()])
+                    || (ins.kind is IrKind.StG && eligible[ins.dst.to_u64()])
+                {
+                    touched = true
+                    break
+                }
+            }
+        }
+        if !touched {
+            finfos.push(UnboxFuncInfo { touched: false, uv: [], def_cnt_v: [], v_nu: [], num_uses_v: [], sole_use_idx: [] })
+            continue
+        }
+        let nv: u64 = ctx.funcs[fi].n_v.to_u64()
+        let ui: Vec<u32> = Vec.filled<u32>(ctx.funcs[fi].n_i.to_u64(), 0u32)
+        let uf: Vec<u32> = Vec.filled<u32>(ctx.funcs[fi].n_f.to_u64(), 0u32)
+        let uv: Vec<u32> = Vec.filled<u32>(nv, 0u32)
+        let def_cnt_v: Vec<u32> = Vec.filled<u32>(nv, 0u32)
+        let v_nu: Vec<bool> = opt_compute_num_uninit(ctx.funcs[fi], eligible)
+        let num_uses_v: Vec<u32> = Vec.filled<u32>(nv, 0u32)
+        let sole_use_idx: Vec<u64> = Vec.filled<u64>(nv, n)
+        for i in 0..n {
+            let ins: IrInst = ctx.funcs[fi].insts[i]
+            sub_uses_in_inst(ctx, ins, mut ui, mut uf, mut uv)
+            let (db, dr) = inst_def_bank_reg(ins)
+            if db == BANK_V { def_cnt_v[dr.to_u64()] = def_cnt_v[dr.to_u64()] + 1u32 }
+            if ins.kind is IrKind.ForInNext { def_cnt_v[ins.a.to_u64()] = def_cnt_v[ins.a.to_u64()] + 1u32 }
+            if ins.kind is IrKind.V2F || ins.kind is IrKind.V2I {
+                num_uses_v[ins.a.to_u64()] = num_uses_v[ins.a.to_u64()] + 1u32
+                sole_use_idx[ins.a.to_u64()] = i
+            } else if ins.kind is IrKind.CmpV && v_nu[ins.a.to_u64()] && v_nu[ins.b.to_u64()] {
+                num_uses_v[ins.a.to_u64()] = num_uses_v[ins.a.to_u64()] + 1u32
+                num_uses_v[ins.b.to_u64()] = num_uses_v[ins.b.to_u64()] + 1u32
+            }
+        }
+        for i in 0..n {
+            let ins: IrInst = ctx.funcs[fi].insts[i]
+            if ins.kind is IrKind.LdG && eligible[ins.a.to_u64()] && !def_init_begin[ins.a.to_u64()] {
+                let d: u64 = ins.dst.to_u64()
+                if def_cnt_v[d] != 1u32 || uv[d] != num_uses_v[d] {
+                    needs_init_track[ins.a.to_u64()] = true
+                }
+            }
+        }
+        finfos.push(UnboxFuncInfo {
+            touched: true,
+            uv: move uv,
+            def_cnt_v: move def_cnt_v,
+            v_nu: move v_nu,
+            num_uses_v: move num_uses_v,
+            sole_use_idx: move sole_use_idx,
+        })
+    }
+
+    // Rewrite every active function's `LdG`/`StG` for promoted globals.
+    for fi in 0..ctx.funcs.len() {
+        if !finfos[fi].touched { continue }
+        let n: u64 = ctx.funcs[fi].insts.len()
+        let nv: u64 = ctx.funcs[fi].n_v.to_u64()
+        let uv: Vec<u32> = std.mem.take(mut finfos[fi].uv)
+        let def_cnt_v: Vec<u32> = std.mem.take(mut finfos[fi].def_cnt_v)
+        let v_nu: Vec<bool> = std.mem.take(mut finfos[fi].v_nu)
+        let num_uses_v: Vec<u32> = std.mem.take(mut finfos[fi].num_uses_v)
+        let sole_use_idx: Vec<u64> = std.mem.take(mut finfos[fi].sole_use_idx)
+        // Pre-fuse `LdG g -> d; ...; V2F dst_f, d` in the same basic block when no write/barrier intervenes.
+        let fused_v2f_idx: Vec<bool> = Vec.filled<bool>(n, false)
+        let fused_v2f_g: Vec<u32> = Vec.filled<u32>(n, 0u32)
+        let skip_ldg: Vec<bool> = Vec.filled<bool>(n, false)
+        let next_barrier: u64 = n
+        let next_stg: Vec<u64> = Vec.filled<u64>(ng, n)
+        let scan_i: u64 = n
+        while scan_i > 0 {
+            scan_i -= 1
+            let ins: IrInst = ctx.funcs[fi].insts[scan_i]
+            if ins.kind is IrKind.LdG && eligible[ins.a.to_u64()] {
+                let d: u64 = ins.dst.to_u64()
+                if def_cnt_v[d] == 1u32 && uv[d] == 1u32 && num_uses_v[d] == 1u32 {
+                    let u_idx: u64 = sole_use_idx[d]
+                    if u_idx > scan_i && u_idx < n && (ctx.funcs[fi].insts[u_idx].kind is IrKind.V2F) {
+                        if next_barrier >= u_idx && next_stg[ins.a.to_u64()] >= u_idx {
+                            skip_ldg[scan_i] = true
+                            fused_v2f_idx[u_idx] = true
+                            fused_v2f_g[u_idx] = ins.a
+                        }
+                    }
+                }
+            }
+            if inst_is_barrier(ins) || (ins.kind is IrKind.CallFn) {
+                next_barrier = scan_i
+            }
+            if ins.kind is IrKind.StG {
+                let sg: u64 = ins.dst.to_u64()
+                if eligible[sg] { next_stg[sg] = scan_i }
+            }
+        }
+
+        let v_to_f_load: Vec<u32> = Vec.filled<u32>(nv, OPT_U32_SENTINEL)
+        let v_from_f: Vec<u32> = Vec.filled<u32>(nv, OPT_U32_SENTINEL)
+        let v_from_f_gen: Vec<u64> = Vec.filled<u64>(nv, 0u64)
+        let v_from_f_blk: Vec<u64> = Vec.filled<u64>(nv, 0u64)
+        let v_from_i: Vec<u32> = Vec.filled<u32>(nv, OPT_U32_SENTINEL)
+        let v_from_i_gen: Vec<u64> = Vec.filled<u64>(nv, 0u64)
+        let v_from_i_blk: Vec<u64> = Vec.filled<u64>(nv, 0u64)
+        let f_gen: Vec<u64> = Vec.filled<u64>(ctx.funcs[fi].n_f.to_u64(), 1u64)
+        let i_gen: Vec<u64> = Vec.filled<u64>(ctx.funcs[fi].n_i.to_u64(), 1u64)
+        let blk_gen: u64 = 1u64
+        let v_def_out: Vec<u64> = Vec.filled<u64>(nv, 0)
+        let uv_rem: Vec<u32> = Vec.filled<u32>(nv, 0u32)
+        for v in 0..nv { uv_rem[v] = uv[v] }
+        let out: Vec<IrInst> = Vec.with_capacity(n)
+        for i in 0..n {
+            if skip_ldg[i] { continue }
+            let ins: IrInst = ctx.funcs[fi].insts[i]
+            if fused_v2f_idx[i] {
+                out.push(mk_ir(IrKind.LdG, BANK_F, ins.dst, fused_v2f_g[i], 0u32, ins.line))
+                opt_vfrom_kill(mut f_gen, ins.dst)
+                continue
+            }
+            if ins.kind is IrKind.Label {
+                blk_gen += 1u64
+                out.push(ins)
+                continue
+            }
+            if ins.kind is IrKind.LdG && eligible[ins.a.to_u64()] {
+                let d: u64 = ins.dst.to_u64()
+                let g: u64 = ins.a.to_u64()
+                if def_cnt_v[d] == 1u32 && uv[d] == num_uses_v[d] {
+                    if uv[d] > 0u32 {
+                        let tf: u32 = fresh_f(mut ctx.funcs[fi], false)
+                        v_to_f_load[d] = tf
+                        out.push(mk_ir(IrKind.LdG, BANK_F, tf, ins.a, 0u32, ins.line))
+                    }
+                } else if needs_init_track[g] {
+                    v_from_f[d] = OPT_U32_SENTINEL
+                    v_from_i[d] = OPT_U32_SENTINEL
+                    out.push(mk_ir(IrKind.LdG, BANK_F | 0x20u8, ins.dst, ins.a, 0u32, ins.line))
+                } else {
+                    let tf: u32 = fresh_f(mut ctx.funcs[fi], false)
+                    out.push(mk_ir(IrKind.LdG, BANK_F, tf, ins.a, 0u32, ins.line))
+                    opt_vfrom_set(mut v_from_f, mut v_from_f_gen, mut v_from_f_blk, mut f_gen, blk_gen, d, tf)
+                    v_from_i[d] = OPT_U32_SENTINEL
+                    v_def_out[d] = out.len()
+                    out.push(mk_ir(IrKind.F2V, 0u8, ins.dst, tf, 0u32, ins.line))
+                }
+                continue
+            }
+            if ins.kind is IrKind.V2F {
+                let au: u64 = ins.a.to_u64()
+                if v_to_f_load[au] != OPT_U32_SENTINEL {
+                    out.push(mk_ir(IrKind.MovF, 0u8, ins.dst, v_to_f_load[au], 0u32, ins.line))
+                    opt_vfrom_kill(mut f_gen, ins.dst)
+                    continue
+                }
+                let ff_au: u32 = opt_vfrom_get(v_from_f, v_from_f_gen, v_from_f_blk, f_gen, blk_gen, au)
+                if ff_au != OPT_U32_SENTINEL {
+                    out.push(mk_ir(IrKind.MovF, 0u8, ins.dst, ff_au, 0u32, ins.line))
+                    opt_vfrom_kill(mut f_gen, ins.dst)
+                    continue
+                }
+                let fi_au: u32 = opt_vfrom_get(v_from_i, v_from_i_gen, v_from_i_blk, i_gen, blk_gen, au)
+                if fi_au != OPT_U32_SENTINEL {
+                    out.push(mk_ir(IrKind.I2F, 0u8, ins.dst, fi_au, 0u32, ins.line))
+                    opt_vfrom_kill(mut f_gen, ins.dst)
+                    continue
+                }
+            }
+            if ins.kind is IrKind.V2I {
+                let au: u64 = ins.a.to_u64()
+                let tf: u32 = if v_to_f_load[au] != OPT_U32_SENTINEL {
+                    v_to_f_load[au]
+                } else {
+                    opt_vfrom_get(v_from_f, v_from_f_gen, v_from_f_blk, f_gen, blk_gen, au)
+                }
+                if tf != OPT_U32_SENTINEL {
+                    if ins.flags == 0u8 {
+                        out.push(mk_ir(IrKind.F2I, 0u8, ins.dst, tf, 0u32, ins.line))
+                    } else {
+                        let zc: u32 = add_f_const(mut ctx, 0.0, ins.line)?
+                        let zf: u32 = fresh_f(mut ctx.funcs[fi], true)
+                        out.push(mk_ir(IrKind.ConstF, 0u8, zf, zc, 0u32, ins.line))
+                        out.push(mk_ir(IrKind.CmpF, RelOp.Ne.bytecode_tag(), ins.dst, tf, zf, ins.line))
+                    }
+                    opt_vfrom_kill(mut i_gen, ins.dst)
+                    continue
+                }
+            }
+            if ins.kind is IrKind.CmpV && v_nu[ins.a.to_u64()] && v_nu[ins.b.to_u64()] {
+                let au: u64 = ins.a.to_u64()
+                let bu: u64 = ins.b.to_u64()
+                let ff_au: u32 = opt_vfrom_get(v_from_f, v_from_f_gen, v_from_f_blk, f_gen, blk_gen, au)
+                let ff_bu: u32 = opt_vfrom_get(v_from_f, v_from_f_gen, v_from_f_blk, f_gen, blk_gen, bu)
+                let fi_au: u32 = opt_vfrom_get(v_from_i, v_from_i_gen, v_from_i_blk, i_gen, blk_gen, au)
+                let fi_bu: u32 = opt_vfrom_get(v_from_i, v_from_i_gen, v_from_i_blk, i_gen, blk_gen, bu)
+                let has_unboxed: bool = v_to_f_load[au] != OPT_U32_SENTINEL || v_to_f_load[bu] != OPT_U32_SENTINEL
+                    || ff_au != OPT_U32_SENTINEL || ff_bu != OPT_U32_SENTINEL
+                    || fi_au != OPT_U32_SENTINEL || fi_bu != OPT_U32_SENTINEL
+                if has_unboxed {
+                    let fa: u32 = if v_to_f_load[au] != OPT_U32_SENTINEL {
+                        v_to_f_load[au]
+                    } else if ff_au != OPT_U32_SENTINEL {
+                        ff_au
+                    } else if fi_au != OPT_U32_SENTINEL {
+                        let nf_r: u32 = fresh_f(mut ctx.funcs[fi], true)
+                        out.push(mk_ir(IrKind.I2F, 0u8, nf_r, fi_au, 0u32, ins.line))
+                        nf_r
+                    } else {
+                        let nf_r: u32 = fresh_f(mut ctx.funcs[fi], true)
+                        out.push(mk_ir(IrKind.V2F, 0u8, nf_r, ins.a, 0u32, ins.line))
+                        nf_r
+                    }
+                    let fb: u32 = if bu == au {
+                        fa
+                    } else if v_to_f_load[bu] != OPT_U32_SENTINEL {
+                        v_to_f_load[bu]
+                    } else if ff_bu != OPT_U32_SENTINEL {
+                        ff_bu
+                    } else if fi_bu != OPT_U32_SENTINEL {
+                        let nf_r: u32 = fresh_f(mut ctx.funcs[fi], true)
+                        out.push(mk_ir(IrKind.I2F, 0u8, nf_r, fi_bu, 0u32, ins.line))
+                        nf_r
+                    } else {
+                        let nf_r: u32 = fresh_f(mut ctx.funcs[fi], true)
+                        out.push(mk_ir(IrKind.V2F, 0u8, nf_r, ins.b, 0u32, ins.line))
+                        nf_r
+                    }
+                    out.push(mk_ir(IrKind.CmpF, ins.flags, ins.dst, fa, fb, ins.line))
+                    opt_vfrom_kill(mut i_gen, ins.dst)
+                    continue
+                }
+            }
+            if ins.kind is IrKind.StG && eligible[ins.dst.to_u64()] {
+                let g: u64 = ins.dst.to_u64()
+                let a: u64 = ins.a.to_u64()
+                let sfl: u8 = BANK_F | (if needs_init_track[g] { 0x20u8 } else { 0u8 })
+                let sf: u32 = opt_vfrom_get(v_from_f, v_from_f_gen, v_from_f_blk, f_gen, blk_gen, a)
+                if sf != OPT_U32_SENTINEL {
+                    out.push(mk_ir(IrKind.StG, sfl, ins.dst, sf, 0u32, ins.line))
+                    if uv_rem[a] > 0u32 { uv_rem[a] = uv_rem[a] - 1u32 }
+                    if uv_rem[a] == 0u32 && def_cnt_v[a] == 1u32 {
+                        out[v_def_out[a]] = mk_ir(IrKind.Nop, 0u8, 0u32, 0u32, 0u32, 0u32)
+                    }
+                } else {
+                    let si: u32 = opt_vfrom_get(v_from_i, v_from_i_gen, v_from_i_blk, i_gen, blk_gen, a)
+                    if si != OPT_U32_SENTINEL {
+                        let tf: u32 = fresh_f(mut ctx.funcs[fi], true)
+                        out.push(mk_ir(IrKind.I2F, 0u8, tf, si, 0u32, ins.line))
+                        out.push(mk_ir(IrKind.StG, sfl, ins.dst, tf, 0u32, ins.line))
+                        if uv_rem[a] > 0u32 { uv_rem[a] = uv_rem[a] - 1u32 }
+                        if uv_rem[a] == 0u32 && def_cnt_v[a] == 1u32 {
+                            out[v_def_out[a]] = mk_ir(IrKind.Nop, 0u8, 0u32, 0u32, 0u32, 0u32)
+                        }
+                    } else {
+                        let tf: u32 = fresh_f(mut ctx.funcs[fi], false)
+                        out.push(mk_ir(IrKind.V2F, 0u8, tf, ins.a, 0u32, ins.line))
+                        out.push(mk_ir(IrKind.StG, sfl, ins.dst, tf, 0u32, ins.line))
+                    }
+                }
+                continue
+            }
+            let (db, dr) = inst_def_bank_reg(ins)
+            if db == BANK_F {
+                opt_vfrom_kill(mut f_gen, dr)
+            } else if db == BANK_I {
+                opt_vfrom_kill(mut i_gen, dr)
+            } else if db == BANK_V {
+                let du: u64 = dr.to_u64()
+                v_from_f[du] = OPT_U32_SENTINEL
+                v_from_i[du] = OPT_U32_SENTINEL
+                if ins.kind is IrKind.F2V {
+                    opt_vfrom_set(mut v_from_f, mut v_from_f_gen, mut v_from_f_blk, mut f_gen, blk_gen, du, ins.a)
+                    v_def_out[du] = out.len()
+                } else if ins.kind is IrKind.I2V {
+                    opt_vfrom_set(mut v_from_i, mut v_from_i_gen, mut v_from_i_blk, mut i_gen, blk_gen, du, ins.a)
+                    v_def_out[du] = out.len()
+                }
+            }
+            if ins.kind is IrKind.ForInNext {
+                v_from_f[ins.a.to_u64()] = OPT_U32_SENTINEL
+                v_from_i[ins.a.to_u64()] = OPT_U32_SENTINEL
+            }
+            if ins.kind is IrKind.EnterNumLoop {
+                let pidx: u64 = ins.dst.to_u64()
+                for k in 0..ctx.num_loops[pidx].map_i.len() {
+                    let (_, fr) = ctx.num_loops[pidx].map_i[k]
+                    opt_vfrom_kill(mut f_gen, fr)
+                }
+                for k in 0..ctx.num_loops[pidx].map_f.len() {
+                    let (_, fr) = ctx.num_loops[pidx].map_f[k]
+                    opt_vfrom_kill(mut f_gen, fr)
+                }
+            }
+            out.push(ins)
+        }
+        ctx.funcs[fi].insts = move out
+    }
+}

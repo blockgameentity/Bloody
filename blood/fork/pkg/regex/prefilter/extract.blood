@@ -1,0 +1,1084 @@
+/// Byte-mask/edge analysis, AST bounds/required-byte collection, and `extract_prefilter_plan`.
+namespace regex
+
+priv fn mask_union(a: ByteMask, b: ByteMask) -> ByteMask {
+    ByteMask { lo: a.lo | b.lo, hi: a.hi | b.hi, wide: a.wide || b.wide }
+}
+
+/// Single-byte `ByteMask` (bytes `>= 128` set `wide` as a sound over-approximation without shifting by `>= 64`).
+@inline
+priv fn mask_from_byte(b: u8) -> ByteMask {
+    let bv: u64 = b.to_u64()
+    if bv >= 128 {
+        ByteMask { lo: 0, hi: 0, wide: true }
+    } else if bv < 64 {
+        ByteMask { lo: 1u64 << bv, hi: 0, wide: false }
+    } else {
+        ByteMask { lo: 0, hi: 1u64 << (bv - 64), wide: false }
+    }
+}
+
+/// Whether `b` is an ASCII word byte `[A-Za-z0-9_]`.
+@inline
+priv fn is_ascii_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+/// Combine an adjacent node's edge mask `near` with the outer fallback `far`: when `near` is
+/// always non-empty, `far` is shadowed; otherwise either can supply the boundary byte.
+priv fn edge_combine(near: EdgeMask, far: EdgeMask) -> EdgeMask {
+    if near.ne { near } else { EdgeMask { mask: mask_union(near.mask, far.mask), ne: far.ne } }
+}
+
+@inline(always)
+priv fn utf8_width(c: u64) -> u64 {
+    if c < 128 || c >= PAT_RAW_BASE { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+}
+
+/// Exact `[min, max]` byte-width bounds of one `Set` (accounting for 1-byte raw bytes `>= PAT_RAW_BASE`).
+priv fn set_byte_bounds(s: Set) -> ByteBounds { set_byte_bounds_mode(s, false) }
+
+priv fn set_byte_bounds_mode(s: Set, raw_ill: bool) -> ByteBounds {
+    let n: u64 = s.ranges.len()
+    if n == 0 { return ByteBounds { min: 0, max: 0, dead: true } }
+    let mn: u64 = 4
+    let mx: u64 = 1
+    let any: bool = false
+    for i in 0..n {
+        let r: Chars = s.ranges.get(i)
+        if r.lo < 128 || r.hi > PAT_RAW_BASE || (raw_ill && r.lo <= 0xdcff && r.hi > 0xdc80) {
+            mn = 1
+            any = true
+        }
+        if r.lo < PAT_SCALARS {
+            let slo: u64 = r.lo
+            let shi: u64 = if r.hi <= PAT_SCALARS { r.hi } else { PAT_SCALARS }
+            if slo < shi {
+                if !raw_ill {
+                    let wlo: u64 = utf8_width(slo)
+                    let whi: u64 = utf8_width(shi - 1)
+                    if wlo < mn { mn = wlo }
+                    if whi > mx { mx = whi }
+                    any = true
+                } else {
+                    if slo < 2048 && shi > 128 { if 2 < mn { mn = 2 }; if 2 > mx { mx = 2 }; any = true }
+                    if (slo < 55296 && shi > 2048) || (slo < 65536 && shi > 57344) { if 3 < mn { mn = 3 }; if 3 > mx { mx = 3 }; any = true }
+                    if shi > 65536 { if 4 > mx { mx = 4 }; any = true }
+                }
+            }
+        }
+    }
+    if raw_ill && !any { return ByteBounds { min: 0, max: 0, dead: true } }
+    ByteBounds { min: mn, max: mx, dead: false }
+}
+
+priv fn set_to_mask(s: Set) -> ByteMask {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let wide: bool = false
+    for i in 0..s.ranges.len() {
+        let r: Chars = s.ranges.get(i)
+        if r.hi > 128 { wide = true }
+        let stop: u64 = if r.hi < 128 { r.hi } else { 128 }
+        let c: u64 = r.lo
+        while c < stop {
+            if c < 64 { lo = lo | (1u64 << c) } else { hi = hi | (1u64 << (c - 64)) }
+            c = c + 1
+        }
+    }
+    ByteMask { lo, hi, wide }
+}
+
+priv fn pf_bounds(parts: buf<Part>, sets: buf<Set>, id: u64, depth: u64) -> ByteBounds {
+    pf_bounds_mode(parts, sets, id, depth, false)
+}
+
+priv fn pf_bounds_mode(parts: buf<Part>, sets: buf<Set>, id: u64, depth: u64, raw_ill: bool) -> ByteBounds {
+    if depth > PAT_DEPTH { return ByteBounds { min: 0, max: std.u64.MAX, dead: false } }
+    match parts.get(id) {
+        .Nothing | .AtStart | .AtEnd | .LineStart | .LineEnd | .StartSearch | .EndTextOptNl { .. }
+        | .ResetStart | .Look { .. } => ByteBounds { min: 0, max: 0, dead: false },
+        .Backref { .. } | .Grapheme => ByteBounds { min: 0, max: std.u64.MAX, dead: false },
+        .Atomic(body) => pf_bounds_mode(parts, sets, body, depth + 1, raw_ill),
+        Part.Capture { body, .. } => pf_bounds_mode(parts, sets, body, depth + 1, raw_ill),
+        Part.Not { set: _, unicode: _ } => ByteBounds { min: 0, max: 0, dead: false },
+        Part.WordBound { set: _, kind: _ } => ByteBounds { min: 0, max: 0, dead: false },
+        Part.Sym { set } => set_byte_bounds_mode(sets.get(set), raw_ill),
+        Part.Series { kids } => {
+            let mn: u64 = 0
+            let mx: u64 = 0
+            let dead: bool = for k in 0..kids.len() {
+                let b: ByteBounds = pf_bounds_mode(parts, sets, kids.get(k), depth + 1, raw_ill)
+                if b.dead { break true }
+                mn = pat_saturating_add(mn, b.min)
+                mx = if mx == std.u64.MAX || b.max == std.u64.MAX { std.u64.MAX } else { pat_saturating_add(mx, b.max) }
+            } else { false }
+            ByteBounds { min: mn, max: mx, dead }
+        },
+        Part.Choice { kids } => {
+            if kids.len() == 0 { return ByteBounds { min: 0, max: 0, dead: false } }
+            let mn: u64 = std.u64.MAX
+            let mx: u64 = 0
+            let any_live: bool = false
+            for k in 0..kids.len() {
+                let b: ByteBounds = pf_bounds_mode(parts, sets, kids.get(k), depth + 1, raw_ill)
+                if b.dead { continue }
+                any_live = true
+                if b.min < mn { mn = b.min }
+                if b.max > mx { mx = b.max }
+            }
+            if !any_live { ByteBounds { min: 0, max: 0, dead: true } } else { ByteBounds { min: mn, max: mx, dead: false } }
+        },
+        Part.Repeat { body, min, max, possessive: _, lazy: _ } => {
+            if max == 0 { return ByteBounds { min: 0, max: 0, dead: false } }
+            let b: ByteBounds = pf_bounds_mode(parts, sets, body, depth + 1, raw_ill)
+            if b.dead {
+                return if min == 0 { ByteBounds { min: 0, max: 0, dead: false } } else { ByteBounds { min: 0, max: 0, dead: true } }
+            }
+            let mn: u64 = pat_saturating_mul(b.min, min)
+            let mx: u64 = if max == std.u64.MAX || b.max == std.u64.MAX {
+                if b.max == 0 { 0 } else { std.u64.MAX }
+            } else {
+                pat_saturating_mul(b.max, max)
+            }
+            ByteBounds { min: mn, max: mx, dead: false }
+        },
+    }
+}
+
+/// First/Last bound consumed bytes for the regular planner. Start also incorporates
+/// leading positive lookaheads. Tail bounds the predecessor of a PCRE required run.
+@derive(Copy)
+priv enum EdgeSide { First, Last, Start, Tail }
+
+priv const EDGE_EMPTY: EdgeMask = EdgeMask { mask: MASK_EMPTY, ne: false }
+priv const EDGE_UNKNOWN: EdgeMask = EdgeMask { mask: MASK_ANY, ne: false }
+
+@inline
+priv fn mask_intersect(a: ByteMask, b: ByteMask) -> ByteMask {
+    ByteMask {
+        lo: a.lo & b.lo,
+        hi: a.hi & b.hi,
+        wide: a.wide && b.wide,
+    }
+}
+
+@inline
+priv fn mask_is_empty(m: ByteMask) -> bool {
+    m.lo == 0 && m.hi == 0 && !m.wide
+}
+
+@inline
+priv fn mask_is_any(m: ByteMask) -> bool {
+    m.lo == std.u64.MAX && m.hi == std.u64.MAX && m.wide
+}
+
+priv fn pf_edge(parts: buf<Part>, sets: buf<Set>, id: u64, side: EdgeSide, depth: u64) -> EdgeMask {
+    if depth >= PCRE_MAX_AST_DEPTH || (depth > PAT_DEPTH && (side is .First | .Last)) { return EDGE_UNKNOWN }
+    match parts.get(id) {
+        .Nothing | .AtStart | .AtEnd | .LineStart | .LineEnd | .StartSearch | .EndTextOptNl { .. } | .Not { .. }
+        | .WordBound { .. } | .ResetStart => EDGE_EMPTY,
+        .Capture { body, .. } | .Atomic(body) => pf_edge(parts, sets, body, side, depth + 1),
+        .Look { kind, body } => if (side is .Start) && (kind is .PosAhead) {
+            pf_edge(parts, sets, body, side, depth + 1)
+        } else { EDGE_EMPTY },
+        .Backref { .. } => EDGE_UNKNOWN,
+        .Grapheme => EdgeMask { mask: MASK_ANY, ne: true },
+        .Sym(set) => {
+            let s = sets.get(set)
+            EdgeMask { mask: set_to_mask(s), ne: s.ranges.len() > 0 }
+        },
+        .Series(kids) => {
+            let acc = EDGE_EMPTY
+            let required = EDGE_EMPTY
+            let n = kids.len()
+            for step in 0..n {
+                let idx = if side is .Last | .Tail { n - 1 - step } else { step }
+                let kid = kids.get(idx)
+                if side is .Start {
+                    if parts.get(kid) is .Look { kind, body } {
+                        if (kind is .PosAhead) && mask_is_empty(acc.mask) {
+                            let ahead = pf_edge(parts, sets, body, side, depth + 1)
+                            if ahead.ne {
+                                required = if required.ne {
+                                    EdgeMask { mask: mask_intersect(required.mask, ahead.mask), ne: true }
+                                } else { ahead }
+                            }
+                        }
+                        continue
+                    }
+                }
+                acc = edge_combine(acc, pf_edge(parts, sets, kid, side, depth + 1))
+                if acc.ne { break }
+            }
+            if !required.ne { acc } else if !acc.ne { required } else {
+                EdgeMask { mask: mask_intersect(required.mask, acc.mask), ne: true }
+            }
+        },
+        Part.Choice { kids } => {
+            if kids.len() == 0 { return EdgeMask { mask: MASK_EMPTY, ne: false } }
+            let acc: ByteMask = MASK_EMPTY
+            let all_ne: bool = true
+            for k in 0..kids.len() {
+                let em: EdgeMask = pf_edge(parts, sets, kids.get(k), side, depth + 1)
+                acc = mask_union(acc, em.mask)
+                if !em.ne { all_ne = false }
+            }
+            EdgeMask { mask: acc, ne: all_ne }
+        },
+        Part.Repeat { body, min, max, possessive: _, lazy: _ } => {
+            if max == 0 { return EdgeMask { mask: MASK_EMPTY, ne: false } }
+            let em: EdgeMask = pf_edge(parts, sets, body, side, depth + 1)
+            EdgeMask { mask: em.mask, ne: min >= 1 && em.ne }
+        },
+    }
+}
+
+priv fn max_add(a: u64, b: u64) -> u64 {
+    if a == std.u64.MAX || b == std.u64.MAX { std.u64.MAX } else { pat_saturating_add(a, b) }
+}
+
+priv fn advance_state(mut st: WalkState, b: ByteBounds) {
+    if b.dead { st.dead = true; return }
+    st.min_before = pat_saturating_add(st.min_before, b.min)
+    st.max_before = max_add(st.max_before, b.max)
+    if b.min == b.max && b.max != std.u64.MAX {
+        st.seg_off = pat_saturating_add(st.seg_off, b.min)
+    } else {
+        st.seg = st.seg + 1
+        st.seg_off = 0
+    }
+}
+
+priv fn part_byte_mask(parts: buf<Part>, sets: buf<Set>, id: u64, depth: u64) -> ByteMask {
+    if depth > PAT_DEPTH { return MASK_ANY }
+    match parts.get(id) {
+        .Nothing | .AtStart | .AtEnd | .LineStart | .LineEnd | .StartSearch | .EndTextOptNl { .. }
+        | .Not { .. } | .WordBound { .. } | .ResetStart | .Look { .. } => MASK_EMPTY,
+        .Backref { .. } | .Grapheme => MASK_ANY,
+        .Atomic(body) | .Capture { body, .. } => part_byte_mask(parts, sets, body, depth + 1),
+        .Sym(set) => set_to_mask(sets.get(set)),
+        .Series(kids) | .Choice(kids) => {
+            let acc: ByteMask = MASK_EMPTY
+            for k in 0..kids.len() {
+                acc = mask_union(acc, part_byte_mask(parts, sets, kids.get(k), depth + 1))
+                if mask_is_any(acc) { return MASK_ANY }
+            }
+            acc
+        },
+        .Repeat { body, max, .. } => if max == 0 { MASK_EMPTY } else { part_byte_mask(parts, sets, body, depth + 1) },
+    }
+}
+
+priv fn pf_collect(
+    parts: buf<Part>,
+    sets: buf<Set>,
+    id: u64,
+    mut st: WalkState,
+    ctx_prev: EdgeMask,
+    ctx_next: EdgeMask,
+    min_after: u64,
+    depth: u64,
+) {
+    if st.dead { return }
+    let raw_ill: bool = st.raw_ill
+    if depth > PAT_DEPTH {
+        st.seen_mask = MASK_ANY
+        advance_state(mut st, pf_bounds_mode(parts, sets, id, depth, raw_ill))
+        return
+    }
+    match parts.get(id) {
+        .Nothing | .AtStart | .AtEnd | .LineStart | .LineEnd | .StartSearch | .EndTextOptNl { .. }
+        | .ResetStart | .Look { .. } => (),
+        .Backref { .. } | .Grapheme => {
+            st.seen_mask = MASK_ANY
+            advance_state(mut st, pf_bounds_mode(parts, sets, id, depth, raw_ill))
+        },
+        .Atomic(body) => pf_collect(parts, sets, body, mut st, ctx_prev, ctx_next, min_after, depth + 1),
+        Part.Capture { body, .. } => pf_collect(parts, sets, body, mut st, ctx_prev, ctx_next, min_after, depth + 1),
+        Part.Not { set: _, unicode: _ } => (),
+        Part.WordBound { set: _, kind: _ } => (),
+        Part.Sym { set } => {
+            let s: Set = sets.get(set)
+            if s.ranges.len() == 0 { st.dead = true; return }
+            let ex: ExactByte = exact_ascii(s)
+            if ex.ok && st.reqs.len() < PREFILTER_MAX_REQS {
+                st.reqs.push(ReqEntry {
+                    b: ex.b,
+                    fold: ex.fold,
+                    seg: st.seg,
+                    seg_off: st.seg_off,
+                    min_before: st.min_before,
+                    max_before: st.max_before,
+                    min_after,
+                    prev: if ctx_prev.ne { ctx_prev.mask } else { MASK_ANY },
+                    next: if ctx_next.ne { ctx_next.mask } else { MASK_ANY },
+                    before: st.seen_mask,
+                })
+            }
+            st.seen_mask = mask_union(st.seen_mask, set_to_mask(s))
+            advance_state(mut st, set_byte_bounds_mode(s, raw_ill))
+        },
+        Part.Series { kids } => {
+            let n: u64 = kids.len()
+            if n == 0 { return }
+            let suf_min: buf<u64> = std.buf.filled<u64>(n, 0)
+            let suf_next: buf<EdgeMask> = std.buf.filled<EdgeMask>(n, ctx_next)
+            let run_min: u64 = min_after
+            let run_next: EdgeMask = ctx_next
+            for step in 0..n {
+                let k: u64 = n - 1 - step
+                suf_min.set(k, run_min)
+                suf_next.set(k, run_next)
+                let kb: ByteBounds = pf_bounds_mode(parts, sets, kids.get(k), depth + 1, raw_ill)
+                if kb.dead { st.dead = true; return }
+                run_min = pat_saturating_add(run_min, kb.min)
+                run_next = edge_combine(pf_edge(parts, sets, kids.get(k), .First, depth + 1), run_next)
+            }
+            let cur_prev: EdgeMask = ctx_prev
+            for k in 0..n {
+                let kid: u64 = kids.get(k)
+                pf_collect(parts, sets, kid, mut st, cur_prev, suf_next.get(k), suf_min.get(k), depth + 1)
+                if st.dead { return }
+                cur_prev = edge_combine(pf_edge(parts, sets, kid, .Last, depth + 1), cur_prev)
+            }
+        },
+        Part.Choice { kids } => {
+            if kids.len() == 1 {
+                pf_collect(parts, sets, kids.get(0), mut st, ctx_prev, ctx_next, min_after, depth + 1)
+            } else {
+                st.seen_mask = mask_union(st.seen_mask, part_byte_mask(parts, sets, id, depth))
+                advance_state(mut st, pf_bounds_mode(parts, sets, id, depth, raw_ill))
+            }
+        },
+        Part.Repeat { body, min, max, possessive: _, lazy: _ } => {
+            let total: ByteBounds = pf_bounds_mode(parts, sets, id, depth, raw_ill)
+            if total.dead { st.dead = true; return }
+            if min == 0 || max == 0 {
+                if max > 0 { st.seen_mask = mask_union(st.seen_mask, part_byte_mask(parts, sets, body, depth + 1)) }
+                advance_state(mut st, total)
+                return
+            }
+            // Skip unrolling a multi-byte character class repeat like `[0-9]{4}` or `\w+`.
+            match parts.get(body) {
+                Part.Sym { set } => {
+                    if !exact_ascii(sets.get(set)).ok {
+                        st.seen_mask = mask_union(st.seen_mask, set_to_mask(sets.get(set)))
+                        advance_state(mut st, total)
+                        return
+                    }
+                },
+                _ => (),
+            }
+            let bb: ByteBounds = pf_bounds_mode(parts, sets, body, depth + 1, raw_ill)
+            if bb.dead { st.dead = true; return }
+            let b_first: EdgeMask = pf_edge(parts, sets, body, .First, depth + 1)
+            let b_last: EdgeMask = pf_edge(parts, sets, body, .Last, depth + 1)
+            let tail_next: EdgeMask = if max > min {
+                EdgeMask { mask: mask_union(b_first.mask, ctx_next.mask), ne: ctx_next.ne }
+            } else {
+                ctx_next
+            }
+            if bb.min == bb.max && bb.max != std.u64.MAX && bb.min > 0 {
+                let take: u64 = if min <= PREFILTER_MAX_UNROLL { min } else { PREFILTER_MAX_UNROLL }
+                let r_prev: EdgeMask = ctx_prev
+                for i in 0..take {
+                    // Keep the last mandatory copy as well as the first few. Otherwise a
+                    // fixed suffix in a{1000}b can pair only with bytes 993+ places away.
+                    let last = i + 1 == take
+                    let r = if last { min - 1 } else { i }
+                    if r > i {
+                        let rest = pat_saturating_mul(r - i, bb.min)
+                        st.min_before = pat_saturating_add(st.min_before, rest)
+                        st.max_before = max_add(st.max_before, rest)
+                        st.seg_off = pat_saturating_add(st.seg_off, rest)
+                    }
+                    let rem_after = pat_saturating_add(min_after, pat_saturating_mul(min - 1 - r, bb.min))
+                    let r_next = if last { tail_next } else { edge_combine(b_first, tail_next) }
+                    pf_collect(parts, sets, body, mut st, r_prev, r_next, rem_after, depth + 1)
+                    if st.dead { return }
+                    r_prev = edge_combine(b_last, r_prev)
+                }
+                if max > min {
+                    let extra: u64 = if max == std.u64.MAX { std.u64.MAX } else { pat_saturating_mul(max - min, bb.max) }
+                    st.max_before = max_add(st.max_before, extra)
+                    st.seg = st.seg + 1
+                    st.seg_off = 0
+                }
+            } else {
+                let rem_after: u64 = pat_saturating_add(min_after, pat_saturating_mul(min - 1, bb.min))
+                let r_next: EdgeMask = if min > 1 { edge_combine(b_first, tail_next) } else { tail_next }
+                pf_collect(parts, sets, body, mut st, ctx_prev, r_next, rem_after, depth + 1)
+                if st.dead { return }
+                if min > 1 {
+                    st.min_before = pat_saturating_add(st.min_before, pat_saturating_mul(min - 1, bb.min))
+                }
+                if max > 1 {
+                    let extra: u64 = if max == std.u64.MAX || bb.max == std.u64.MAX { std.u64.MAX } else { pat_saturating_mul(max - 1, bb.max) }
+                    st.max_before = max_add(st.max_before, extra)
+                    st.seg = st.seg + 1
+                    st.seg_off = 0
+                }
+            }
+        },
+    }
+}
+
+priv fn mask_freq(m: ByteMask) -> u64 {
+    if m.lo == std.u64.MAX && m.hi == std.u64.MAX { return 10000 }
+    let total: u64 = if m.wide { 1000 } else { 0 }
+    let lo: u64 = m.lo
+    while lo != 0u64 {
+        total = total + BYTE_FREQ[lo.trailing_zeros()].to_u64()
+        if total >= 10000 { return 10000 }
+        lo = lo.clear_lowest()
+    }
+    let hi: u64 = m.hi
+    while hi != 0u64 {
+        total = total + BYTE_FREQ[64u64 + hi.trailing_zeros()].to_u64()
+        if total >= 10000 { return 10000 }
+        hi = hi.clear_lowest()
+    }
+    if total == 0 { 1 } else { total }
+}
+
+priv fn entry_eff(r: ReqEntry) -> u64 {
+    let f: u64 = entry_freq(r.b, r.fold)
+    let pf: u64 = if r.min_before > 0 { mask_freq(r.prev) } else { 10000 }
+    let nf: u64 = if r.min_after > 0 { mask_freq(r.next) } else { 10000 }
+    let e: u64 = f * pf / 10000 * nf / 10000
+    if e == 0 { 1 } else { e }
+}
+
+priv fn to_req_byte(r: ReqEntry) -> ReqByte {
+    ReqByte { b: r.b, fold: r.fold, min_before: r.min_before, min_after: r.min_after, prev: r.prev, next: r.next }
+}
+
+priv const INNER_LIT_MAX: u64 = 24
+priv const INNER_MAX_BEFORE: u64 = 4096
+
+/// Sound inner required-byte, fixed-gap pair, or contiguous literal skip.
+@derive(Copy)
+priv enum InnerSkip {
+    None,
+    Byte {
+        b: u8,
+        fold: bool,
+        min_before: u64,
+        max_before: u64,
+        min_after: u64,
+        prev: ByteMask,
+        next: ByteMask,
+        line_bound: bool,
+        before: ByteMask,
+        use_before: bool,
+    },
+    Pair {
+        b1: u8,
+        fold1: bool,
+        b2: u8,
+        fold2: bool,
+        gap: u64,
+        pick2: bool,
+        min_before: u64,
+        max_before: u64,
+        min_after2: u64,
+        prev: ByteMask,
+        next: ByteMask,
+        prev2: ByteMask,
+        next2: ByteMask,
+        line_bound: bool,
+        before: ByteMask,
+        use_before: bool,
+    },
+    Lit {
+        bytes: [u8; 24], len: u8, fmask: u32,
+        o1: u8, c1: u8, m1: u8, o2: u8, c2: u8, m2: u8,
+        min_before: u64, max_before: u64, min_after: u64,
+        line_bound: bool, before: ByteMask, use_before: bool,
+    },
+}
+
+/// Scaled two-probe frequency product (per 10^8 bytes; repeated bytes penalized 2.5x).
+/// `ceil(pf_pair_prod / 10000)` matches `ceil(fa * fb / 4000)` for identical probes.
+@inline
+priv fn pf_pair_prod(b1: u8, fold1: bool, b2: u8, fold2: bool) -> u64 {
+    let p: u64 = entry_freq(b1, fold1) * entry_freq(b2, fold2)
+    if b1 == b2 && fold1 == fold2 { (p * 5u64 + 1u64) / 2u64 } else { p }
+}
+
+@inline
+priv fn before_excludes(before: ByteMask, b: u8, fold: bool) -> bool {
+    !before.allows(b) && (!fold || b < 'a' || b > 'z' || !before.allows(b - 32u8))
+}
+
+/// Shared `(bounded, line_bound, use_before)` policy for `InnerSkip.{Byte, Pair, Lit}`.
+/// Backward scans run only when `min_before <= PREFILTER_MAX_GAP` or the anchor byte itself stops
+/// the walk, keeping total backward scanning `O(n)` across consecutive hits. Bounded
+/// `Pair`/`Lit` filters with `PREFILTER_MAX_GAP < max_before <= max_cap` keep `line_bound` so
+/// the scan clamps to `max_before` and then stops at the hit's line start.
+@inline
+priv fn inner_floor_flags(a: ReqEntry, max_cap: u64, allow_sparse: bool) -> (bool, bool, bool) {
+    let bounded: bool = a.max_before <= max_cap || a.min_before == a.max_before
+    let pre_no_nl: bool = !a.before.allows(10u8)
+    let pop: u64 = a.before.lo.popcount() + a.before.hi.popcount()
+    let excl: bool = before_excludes(a.before, a.b, a.fold)
+    let short_min: bool = a.min_before <= PREFILTER_MAX_GAP
+    let use_b: bool = if bounded || pre_no_nl {
+        pop <= 96u64 && (short_min || excl)
+    } else {
+        allow_sparse && pop <= 64u64 && excl
+    }
+    let line_b: bool = (!bounded || (a.max_before > PREFILTER_MAX_GAP && a.min_before != a.max_before && !use_b))
+        && pre_no_nl && (use_b || short_min || a.b == 10u8)
+    (bounded, line_b, use_b)
+}
+
+@inline
+priv fn make_inner_lit(
+    bytes: [u8; 24], slen: u64, fmask: u32, pr: LiteralProbes,
+    min_before: u64, max_before: u64, min_after: u64,
+    line_bound: bool, before: ByteMask, use_before: bool,
+) -> InnerSkip {
+    .Lit {
+        bytes, len: slen.to_u8(), fmask,
+        o1: pr.o1.to_u8(), c1: pr.c1, m1: pr.m1, o2: pr.o2.to_u8(), c2: pr.c2, m2: pr.m2,
+        min_before, max_before, min_after, line_bound, before, use_before,
+    }
+}
+
+/// Best skipping contiguous ASCII literal run of length `3..=INNER_LIT_MAX` in `reqs`.
+/// Unbounded cross-newline literals without a sparse prefix are deferred to `resolve_inner` so
+/// they are chosen only when a reverse-prefix DFA actually builds.
+priv fn pick_inner_lit(reqs: buf<ReqEntry>) -> InnerSkip {
+    let n: u64 = reqs.len()
+    let best: InnerSkip = .None
+    let best_score: u64 = std.u64.MAX
+    let best_tier: u64 = 3
+    let best_len: u64 = 0
+    let rs: u64 = 0
+    while rs < n {
+        let re: u64 = rs + 1
+        while re < n && reqs.get(re).seg == reqs.get(re - 1).seg
+            && reqs.get(re).seg_off < std.u64.MAX
+            && reqs.get(re).seg_off > reqs.get(re - 1).seg_off
+            && reqs.get(re).seg_off - reqs.get(re - 1).seg_off == 1
+        {
+            re += 1
+        }
+        let rlen: u64 = re - rs
+        if rlen >= 3 {
+            let slen: u64 = if rlen > INNER_LIT_MAX { INNER_LIT_MAX } else { rlen }
+            for s0 in rs..(re - slen + 1) {
+                let a: ReqEntry = reqs.get(s0)
+                let (bounded, line_b, use_b) = inner_floor_flags(a, INNER_MAX_BEFORE, true)
+                if !bounded && !line_b && !use_b { continue }
+                let bytes: [u8; 24] = [0u8; 24]
+                let fmask: u32 = 0u32
+                for k in 0..slen {
+                    let r: ReqEntry = reqs.get(s0 + k)
+                    bytes[k] = r.b
+                    if r.fold { fmask = fmask | (1u32 << k.to_u32()) }
+                }
+                let pr: LiteralProbes = literal_probes(bytes[0..slen], fmask.to_u64(), .Lead)
+                let tier: u64 = if bounded { 0 } else if line_b { 1 } else { 2 }
+                let better: bool = (best is .None) || pr.score < best_score
+                    || (pr.score == best_score && (tier < best_tier || (tier == best_tier && slen > best_len)))
+                if better {
+                    best = make_inner_lit(
+                        bytes, slen, fmask, pr, a.min_before, a.max_before,
+                        reqs.get(s0 + slen - 1).min_after, line_b, a.before, use_b,
+                    )
+                    best_score = pr.score
+                    best_tier = tier
+                    best_len = slen
+                }
+            }
+        }
+        rs = re
+    }
+    best
+}
+
+/// Whether a candidate `InnerSkip.Lit` with probes `(c1, m1)`/`(c2, m2)` beats `fallback` on
+/// selectivity (strictly rarer than a 1-load `Byte` unless `c1` is already as rare, and strictly
+/// rarer than a bounded or line-bounded `Lit`).
+priv fn lit_beats_inner(c1: u8, m1: u8, c2: u8, m2: u8, fallback: InnerSkip) -> bool {
+    let f1: bool = m1 != 0u8
+    let lp: u64 = pf_pair_prod(c1, f1, c2, m2 != 0u8)
+    match fallback {
+        .None => true,
+        .Byte { b, fold, .. } => {
+            let br: u64 = entry_freq(b, fold)
+            let lr: u64 = (lp + 9999u64) / 10000u64
+            lr < br || (lr == br && entry_freq(c1, f1) <= br)
+        },
+        .Pair { b1, fold1, b2, fold2, .. } => lp <= pf_pair_prod(b1, fold1, b2, fold2),
+        .Lit { c1: bc1, m1: bm1, c2: bc2, m2: bm2, min_before, max_before, line_bound, .. } => {
+            let bp: u64 = pf_pair_prod(bc1, bm1 != 0u8, bc2, bm2 != 0u8)
+            let tight: bool = line_bound || max_before <= INNER_MAX_BEFORE || min_before == max_before
+            if tight { lp < bp } else { lp <= bp }
+        },
+    }
+}
+
+priv fn choose_inner(lit: InnerSkip, fallback: InnerSkip) -> InnerSkip {
+    if lit is .Lit { c1, m1, c2, m2, .. } {
+        if lit_beats_inner(c1, m1, c2, m2, fallback) { return lit }
+    }
+    fallback
+}
+
+@derive(Copy)
+priv struct PrefilterPlan {
+    priv pf: Prefilter,
+    priv inner: InnerSkip,
+}
+
+/// Extract a sound required-byte or fixed-gap byte-pair prefilter plus `InnerSkip` bounds.
+priv fn extract_prefilter_plan(parsed: Parsed) -> PrefilterPlan {
+    let st: WalkState = WalkState {
+        seg: 0,
+        seg_off: 0,
+        min_before: 0,
+        max_before: 0,
+        seen_mask: MASK_EMPTY,
+        reqs: std.buf.new<ReqEntry>(),
+        dead: false,
+        raw_ill: parsed.raw_ill,
+    }
+    let open: EdgeMask = EdgeMask { mask: MASK_EMPTY, ne: false }
+    pf_collect(parsed.parts, parsed.sets, parsed.root, mut st, open, open, 0, 0)
+    let n: u64 = st.reqs.len()
+    if st.dead || n == 0 { return PrefilterPlan { pf: Prefilter.None, inner: InnerSkip.None } }
+    let no_nl: bool = !part_can_match_nl(parsed.parts, parsed.sets, parsed.root)
+
+    // Best single byte by raw frequency (breaking ties by adjacent-mask selectivity).
+    let best_i: u64 = 0
+    let best_raw: u64 = entry_freq(st.reqs.get(0).b, st.reqs.get(0).fold)
+    let best_eff: u64 = entry_eff(st.reqs.get(0))
+    // Best floor-eligible single byte, tracked separately from the global rarest anchor.
+    let has_ib: bool = false
+    let (ib_i, ib_raw, ib_eff): (u64, u64, u64) = (0, 0, 0)
+    let (ib_line, ib_use): (bool, bool) = (false, false)
+    for i in 0..n {
+        let r: ReqEntry = st.reqs.get(i)
+        let raw: u64 = entry_freq(r.b, r.fold)
+        let eff: u64 = entry_eff(r)
+        if raw < best_raw || (raw == best_raw && eff < best_eff) {
+            best_i = i
+            best_raw = raw
+            best_eff = eff
+        }
+        let sel: bool = raw <= 400 || (eff <= 25 && raw <= 700)
+        let (bb, bl, bu) = inner_floor_flags(r, PREFILTER_MAX_GAP, sel)
+        if (sel || (!bb && no_nl)) && (bb || bl || bu)
+            && (!has_ib || raw < ib_raw || (raw == ib_raw && eff < ib_eff))
+        {
+            has_ib = true; ib_i = i; ib_raw = raw; ib_eff = eff; ib_line = bl; ib_use = bu
+        }
+    }
+
+    // Best fixed-gap pair sharing one segment (`1 <= gap <= PREFILTER_MAX_GAP`).
+    let has_pair: bool = false
+    let pi: u64 = 0
+    let pj: u64 = 0
+    let best_pscore: u64 = std.u64.MAX
+    let has_ip: bool = false
+    let (ip_i, ip_j, ip_score): (u64, u64, u64) = (0, 0, 0)
+    let (ip_line, ip_use): (bool, bool) = (false, false)
+    for i in 0..n {
+        let a: ReqEntry = st.reqs.get(i)
+        let (ab, al, au) = inner_floor_flags(a, INNER_MAX_BEFORE, true)
+        let a_ok: bool = ab || al || au
+        for j in i + 1..n {
+            let b: ReqEntry = st.reqs.get(j)
+            if b.seg != a.seg { break }
+            if b.seg_off <= a.seg_off { continue }
+            let gap: u64 = b.seg_off - a.seg_off
+            if gap > PREFILTER_MAX_GAP { break }
+            let near: u64 = if gap < 4 { gap } else { 4 }
+            let same: bool = a.b == b.b && a.fold == b.fold
+            let score: u64 = ((pf_pair_prod(a.b, a.fold, b.b, b.fold) + 9999u64) / 10000u64) * 4 / near
+            if same { score = score + 1 }
+            if !has_pair || score < best_pscore {
+                has_pair = true
+                pi = i
+                pj = j
+                best_pscore = score
+            }
+            if a_ok && (!has_ip || score < ip_score) {
+                has_ip = true; ip_i = i; ip_j = j; ip_score = score; ip_line = al; ip_use = au
+            }
+        }
+    }
+
+    let lit_inner: InnerSkip = pick_inner_lit(st.reqs)
+    let use_ip: bool = has_ip && (ip_score < best_raw || ip_score <= 400u64) && (!has_ib || ip_score < ib_raw)
+    let base_inner: InnerSkip = if use_ip {
+        let a: ReqEntry = st.reqs.get(ip_i)
+        let b: ReqEntry = st.reqs.get(ip_j)
+        InnerSkip.Pair {
+            b1: a.b, fold1: a.fold, b2: b.b, fold2: b.fold, gap: b.seg_off - a.seg_off,
+            pick2: entry_freq(b.b, b.fold) < entry_freq(a.b, a.fold),
+            min_before: a.min_before, max_before: a.max_before, min_after2: b.min_after,
+            prev: a.prev, next: a.next, prev2: b.prev, next2: b.next,
+            line_bound: ip_line,
+            before: a.before,
+            use_before: ip_use,
+        }
+    } else if has_ib {
+        let a: ReqEntry = st.reqs.get(ib_i)
+        InnerSkip.Byte {
+            b: a.b, fold: a.fold,
+            min_before: a.min_before, max_before: a.max_before, min_after: a.min_after,
+            prev: a.prev, next: a.next,
+            line_bound: ib_line,
+            before: a.before,
+            use_before: ib_use,
+        }
+    } else { InnerSkip.None }
+    let inner: InnerSkip = choose_inner(lit_inner, base_inner)
+    // Keep an ultra-rare single byte (`@`, `$`, `%`, `Q`, …) on a 1-load scan; otherwise take a
+    // fixed-gap pair whenever it beats the rarest single byte.
+    if has_pair && best_pscore < best_raw {
+        let a: ReqEntry = st.reqs.get(pi)
+        let b: ReqEntry = st.reqs.get(pj)
+        let gap: u64 = b.seg_off - a.seg_off
+        return PrefilterPlan {
+            pf: Prefilter.Pair {
+                first: to_req_byte(a), b2: b.b, fold2: b.fold, gap,
+                min_after2: b.min_after, prev2: b.prev, next2: b.next,
+            },
+            inner,
+        }
+    }
+
+    let selective = best_raw <= 400 || (best_eff <= 25 && best_raw <= 700)
+    if selective {
+        let ba = st.reqs.get(best_i)
+        let has_after: bool = false
+        let after_b: u8 = 0u8
+        let after_fold: bool = false
+        let after_gap: u64 = 0
+        let after_freq: u64 = std.u64.MAX
+        for j in best_i + 1..n {
+            let c: ReqEntry = st.reqs.get(j)
+            if c.min_before <= ba.min_before { continue }
+            let cf: u64 = entry_freq(c.b, c.fold)
+            if cf < after_freq {
+                has_after = true
+                after_b = c.b
+                after_fold = c.fold
+                after_gap = c.min_before - ba.min_before
+                after_freq = cf
+            }
+        }
+        return PrefilterPlan {
+            pf: Prefilter.Byte { anchor: to_req_byte(ba), has_after, after_b, after_fold, after_gap },
+            inner,
+        }
+    }
+
+    PrefilterPlan { pf: Prefilter.None, inner }
+}
+
+priv fn lit_is_border_free(bytes: [u8; 24], llen: u64, fmask: u32) -> bool {
+    for b in 1..llen {
+        let eq: bool = for i in 0..b {
+            let j: u64 = llen - b + i
+            let fx: bool = ((fmask >> i.to_u32()) & 1u32) != 0u32
+            let fy: bool = ((fmask >> j.to_u32()) & 1u32) != 0u32
+            let same: bool = if fx || fy { (bytes[i] | 32u8) == (bytes[j] | 32u8) } else { bytes[i] == bytes[j] }
+            if !same { break false }
+        } else { true }
+        if eq { return false }
+    }
+    true
+}
+
+priv const REV_INNER_MAX_TRIES: u64 = 4;
+priv const REV_INNER_MAX_STATES: u64 = 512;
+
+@derive(Copy)
+priv struct RevCand {
+    priv score: u64,
+    priv run_k: u64,
+    priv s0: u64,
+    priv len: u64,
+    priv min_before: u64,
+    priv max_before: u64,
+}
+
+priv const REV_CAND_EMPTY: RevCand = RevCand {
+    score: 0, run_k: 0, s0: 0, len: 0, min_before: 0, max_before: 0,
+};
+
+/// Pick up to `REV_INNER_MAX_TRIES` border-free direct-`Series` literal candidates
+/// (`4..=INNER_LIT_MAX` B) after an unbounded cross-newline prefix that beat `base_inner`,
+/// keeping the best window per 64 B chunk so a rejected chunk cannot crowd out earlier ones.
+priv fn pick_rev_inner(
+    parts: buf<Part>, sets: buf<Set>, kids: buf<u64>, base_inner: InnerSkip,
+) -> ([RevCand; 4], u64) {
+    let nk: u64 = kids.len()
+    let top: [RevCand; 4] = [REV_CAND_EMPTY; 4]
+    let ntop: u64 = 0
+    if nk < 5 { return (top, 0) }
+    let (pre_min, pre_max, pre_nl): (u64, u64, bool) = (0, 0, false)
+    let k: u64 = 0
+    while k < nk {
+        // Every scalar is <= 4 UTF-8 bytes and needs >= 1 Take node, so > 4096 B exceeds the 1024-node cap.
+        if pre_min > 4096 { break }
+        if k > 0 && pre_nl && pre_max > INNER_MAX_BEFORE && pre_min != pre_max {
+            let rb: [u8; 64] = [0u8; 64]
+            let (rf, rlen, j): (u64, u64, u64) = (0u64, 0, k)
+            while j < nk && rlen < 64u64 {
+                match parts.get(kids.get(j)) {
+                    .Nothing | .AtStart | .AtEnd | .LineStart | .LineEnd | .Not | .WordBound => { j += 1 },
+                    .Sym { set } => {
+                        let ex: ExactByte = exact_ascii(sets.get(set))
+                        if !ex.ok { break }
+                        rb[rlen] = ex.b
+                        if ex.fold { rf = rf | (1u64 << rlen) }
+                        rlen += 1
+                        j += 1
+                    },
+                    _ => break,
+                }
+            }
+            if j > k {
+                if rlen >= 4 {
+                    let slen: u64 = if rlen > INNER_LIT_MAX { INNER_LIT_MAX } else { rlen }
+                    let rpr: LiteralProbes = literal_probes(rb[0..rlen], rf, .Lead)
+                    let run_best: RevCand = REV_CAND_EMPTY
+                    let cur_len: u64 = if rpr.c1 != rpr.c2 && lit_beats_inner(rpr.c1, rpr.m1, rpr.c2, rpr.m2, base_inner) { slen } else { 0 }
+                    while cur_len >= 4 {
+                        let smask: u64 = (1u64 << cur_len) - 1u64
+                        let saw_bordered: bool = false
+                        for s0 in 0..(rlen - cur_len + 1) {
+                            let fmask: u32 = ((rf >> s0) & smask).to_u32()
+                            let pr: LiteralProbes = literal_probes(rb[s0..s0 + cur_len], fmask.to_u64(), .Lead)
+                            if pr.c1 == pr.c2 || !lit_beats_inner(pr.c1, pr.m1, pr.c2, pr.m2, base_inner) { continue }
+                            let bytes: [u8; 24] = [0u8; 24]
+                            for t in 0..cur_len { bytes[t] = rb[s0 + t] }
+                            if !lit_is_border_free(bytes, cur_len, fmask) { saw_bordered = true; continue }
+                            if run_best.len == 0 || pr.score < run_best.score {
+                                run_best = RevCand {
+                                    score: pr.score, run_k: k, s0, len: cur_len,
+                                    min_before: pat_saturating_add(pre_min, s0),
+                                    max_before: max_add(pre_max, s0),
+                                }
+                            }
+                        }
+                        if run_best.len > 0 || !saw_bordered { break }
+                        cur_len -= 1
+                    }
+                    if run_best.len > 0 {
+                        let pos: u64 = ntop
+                        for i in 0..ntop {
+                            let c: RevCand = top[i]
+                            if run_best.score < c.score
+                                || (run_best.score == c.score && run_best.len > c.len)
+                            {
+                                pos = i
+                                break
+                            }
+                        }
+                        if pos < REV_INNER_MAX_TRIES {
+                            let end: u64 = if ntop < REV_INNER_MAX_TRIES { ntop } else { REV_INNER_MAX_TRIES - 1 }
+                            let idx: u64 = end
+                            while idx > pos {
+                                top[idx] = top[idx - 1]
+                                idx -= 1
+                            }
+                            top[pos] = run_best
+                            if ntop < REV_INNER_MAX_TRIES { ntop += 1 }
+                        }
+                    }
+                }
+                pre_min = pat_saturating_add(pre_min, rlen)
+                pre_max = max_add(pre_max, rlen)
+                k = j
+                continue
+            }
+        }
+        let kid: u64 = kids.get(k)
+        let bb: ByteBounds = pf_bounds(parts, sets, kid, 1)
+        if bb.dead { return (top, 0) }
+        if !pre_nl && part_can_match_nl(parts, sets, kid) { pre_nl = true }
+        pre_min = pat_saturating_add(pre_min, bb.min)
+        pre_max = max_add(pre_max, bb.max)
+        k += 1
+    }
+    (top, ntop)
+}
+
+/// Lower `parts[i]` in reverse, dropping zero-width assertions for a sound over-approximation.
+priv fn pat_lower_rev(mut n: Nfa, parts: buf<Part>, i: u64, masks: buf<u64>, to: u64) -> u64 {
+    if n.over || n.nodes.len() > 1024 {
+        n.over = true
+        return to
+    }
+    match parts.get(i) {
+        .Nothing | .AtStart | .AtEnd | .LineStart | .LineEnd | .Not | .WordBound => to,
+        .Sym { set } => take(mut n, masks.get(set), to),
+        .Capture { body, .. } => pat_lower_rev(mut n, parts, body, masks, to),
+        .Series { kids } => {
+            let p: u64 = to
+            for k in 0..kids.len() { p = pat_lower_rev(mut n, parts, kids.get(k), masks, p) }
+            p
+        },
+        .Choice { kids } => {
+            if kids.len() == 0 { return to }
+            let p: u64 = pat_lower_rev(mut n, parts, kids.get(0), masks, to)
+            for k in 1..kids.len() {
+                let arm: u64 = pat_lower_rev(mut n, parts, kids.get(k), masks, to)
+                p = alt(mut n, p, arm)
+            }
+            p
+        },
+        .Repeat { body, min, max, .. } => {
+            if max == 0 { return to }
+            if min > 1024 || (max != std.u64.MAX && max > 1024) {
+                n.over = true
+                return to
+            }
+            let q: u64 = if max == std.u64.MAX {
+                if parts.get(body) is .Sym { set } {
+                    star(mut n, masks.get(set), to)
+                } else {
+                    let r: Repeat = open_repeat(mut n, to)
+                    let inner: u64 = pat_lower_rev(mut n, parts, body, masks, r.head)
+                    close_repeat(mut n, r, inner)
+                }
+            } else {
+                let p: u64 = to
+                for _k in 0..max - min {
+                    let step: u64 = pat_lower_rev(mut n, parts, body, masks, p)
+                    p = alt(mut n, step, to)
+                    if n.over { return to }
+                }
+                p
+            }
+            for _k in 0..min {
+                q = pat_lower_rev(mut n, parts, body, masks, q)
+                if n.over { return to }
+            }
+            q
+        },
+        .StartSearch | .EndTextOptNl | .Atomic | .Look | .Backref | .ResetStart | .Grapheme => {
+            n.over = true
+            to
+        },
+    }
+}
+
+/// Whether the reversed prefix NFA `n` can consume `rev(bytes[0..llen])` from any `Take` node.
+priv fn rev_nfa_can_contain_lit(
+    n: Nfa, bytes: [u8; 24], llen: u64, fmask: u32, ascii: [u8],
+) -> bool requires ascii.len == 128 {
+    let nlen: u64 = n.nodes.len()
+    let seen: buf<u32> = std.buf.filled<u32>(nlen, 0u32)
+    let stack: buf<u64> = std.buf.new<u64>()
+    for pc in 0..nlen { stack.push(pc) }
+    let next: buf<u64> = std.buf.new<u64>()
+    for step in 0..llen {
+        let idx: u64 = llen - 1 - step
+        let b: u8 = bytes[idx]
+        let bm: u64 = 1u64 << ascii[b.to_u64()].to_u64()
+        if ((fmask >> idx.to_u32()) & 1u32) != 0u32 {
+            bm = bm | (1u64 << ascii[(b - 32u8).to_u64()].to_u64())
+        }
+        next.clear()
+        let gen: u32 = (step + 1).to_u32()
+        while stack.len() > 0 {
+            let pc: u64 = stack.pop()
+            if pc >= nlen || seen.get(pc) == gen { continue }
+            seen.set(pc, gen)
+            match n.nodes.get(pc) {
+                .Take { mask, to } => if (mask & bm) != 0u64 { next.push(to) },
+                .Fork { first, second } => {
+                    stack.push(second)
+                    stack.push(first)
+                },
+                .Ahead | .Match => (),
+            }
+        }
+        if next.len() == 0 { return false }
+        for i in 0..next.len() { stack.push(next.get(i)) }
+    }
+    true
+}
+
+/// Build a compact reverse-prefix DFA for `kids[0..split]` when the border-free literal cannot
+/// occur inside the over-approximated prefix `A_over`.
+priv fn build_rev_inner_at(
+    parsed: Parsed, masks: buf<u64>, count: u64, ascii: [u8], kids: buf<u64>, split: u64,
+    bytes: [u8; 24], llen: u64, fmask: u32,
+) -> Option<Dfa> requires ascii.len == 128 {
+    let n: Nfa = nfa()
+    let rev_start: u64 = accept(mut n)
+    for k in 0..split {
+        rev_start = pat_lower_rev(mut n, parsed.parts, kids.get(k), masks, rev_start)
+        if n.over { return .None }
+    }
+    if n.nodes.len() > 1024 || rev_nfa_can_contain_lit(n, bytes, llen, fmask, ascii) { return .None }
+    let (full, settled, blow): (bool, bool, bool) = (false, false, false)
+    let rm: Matcher = match_dfa(n, rev_start, rev_start, count + 1, REV_INNER_MAX_STATES, mut full, mut settled, mut blow)
+    if full || !settled || blow || rm.accepts.len() > REV_INNER_MAX_STATES { return .None }
+    let ok: bool = false
+    let dfa: Dfa = match_flat(rm, count + 1, mut ok)
+    if ok { .Some(move dfa) } else { .None }
+}
+
+/// Finalize `(inner, rev_inner)` against `lead`, promoting an unbounded cross-newline `Lit` over
+/// `raw_inner` only when it beats `base_inner` on selectivity and its reverse-prefix DFA builds.
+priv fn resolve_inner(
+    parsed: Parsed, is_raw: bool, masks: buf<u64>, count: u64, ascii: [u8], lead: LeadSkip, raw_inner: InnerSkip,
+) -> (InnerSkip, Option<Dfa>) requires is_raw || ascii.len == 128 {
+    if parsed.anchored { return (.None, .None) }
+    let base_inner: InnerSkip = if prefer_inner(lead, raw_inner) { raw_inner } else { .None }
+    if is_raw || parsed.raw_bytes || parsed.raw_ill || parsed.byte_mode
+        || count == 0 || count >= 64 || !lead_allows_inner(lead)
+    {
+        return (base_inner, .None)
+    }
+    let rid: u64 = pat_bare_root(parsed.parts, parsed.root)
+    if parsed.parts.get(rid) is .Series { kids } {
+        let (top, ntop) = pick_rev_inner(parsed.parts, parsed.sets, kids, base_inner)
+        for ci in 0..ntop {
+            let c: RevCand = top[ci]
+            let (split, seen_s): (u64, u64) = (c.run_k, 0)
+            while seen_s < c.s0 {
+                if parsed.parts.get(kids.get(split)) is .Sym { seen_s += 1 }
+                split += 1
+            }
+            while !(parsed.parts.get(kids.get(split)) is .Sym) { split += 1 }
+            let bytes: [u8; 24] = [0u8; 24]
+            let fmask: u32 = 0u32
+            let (seen_l, after_k): (u64, u64) = (0, split)
+            while seen_l < c.len {
+                if parsed.parts.get(kids.get(after_k)) is .Sym { set } {
+                    let ex: ExactByte = exact_ascii(parsed.sets.get(set))
+                    bytes[seen_l] = ex.b
+                    if ex.fold { fmask = fmask | (1u32 << seen_l.to_u32()) }
+                    seen_l += 1
+                }
+                after_k += 1
+            }
+            if build_rev_inner_at(parsed, masks, count, ascii, kids, split, bytes, c.len, fmask) is .Some(dfa) {
+                let min_after: u64 = 0
+                let after_dead: bool = for t in after_k..kids.len() {
+                    let bb: ByteBounds = pf_bounds(parsed.parts, parsed.sets, kids.get(t), 1)
+                    if bb.dead { break true }
+                    min_after = pat_saturating_add(min_after, bb.min)
+                } else { false }
+                if after_dead { return (base_inner, .None) }
+                let pr: LiteralProbes = literal_probes(bytes[0..c.len], fmask.to_u64(), .Lead)
+                return (make_inner_lit(bytes, c.len, fmask, pr, c.min_before, c.max_before, min_after, false, MASK_ANY, false), .Some(move dfa))
+            }
+        }
+    }
+    (base_inner, .None)
+}
+

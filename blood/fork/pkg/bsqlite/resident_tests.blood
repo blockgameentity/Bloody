@@ -1,0 +1,1136 @@
+namespace bsqlite
+
+// Resident point steps on private volumes, and the seek memo's invalidation.
+// Every lookup is checked against a row model, whichever path answered it.
+
+/// A model slot with no row.
+priv const RS_NONE: i64 = -9_000_000_000
+
+/// One white-box resident step with both registry leases held, as step_child holds them.
+priv fn rs_resident(db: u64, st: u64) -> ResidentStep {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => return .NeedFs }
+    let parent = match claim_db(db) {
+        .Ok(c) => move c,
+        .Err(_) => { put_child(move child); return .NeedFs }
+    }
+    let got = try_step_resident(mut parent.data[0].db, mut child.data[0].stmt)
+    put_db(move parent)
+    put_child(move child)
+    got
+}
+
+priv fn rs_scope(db: u64) -> bool {
+    let parent = match claim_db(db) { .Ok(c) => move c, .Err(_) => return false }
+    let private = parent.data[0].db.session.pager.lease.scope is .PrivateVolume
+    put_db(move parent)
+    private
+}
+
+priv fn rs_column(st: u64) -> i64 fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    let got: Result<i64, Error> = try { abi_integer(child.data[0].stmt.column(0)?) }
+    put_child(move child)
+    match got { .Ok(v) => v, .Err(e) => fail e }
+}
+
+/// Look `k` up through the resident step when it answers, else the mounted
+/// step. `hits` counts resident answers. Returns the integer column, if a row.
+priv fn rs_lookup(db: u64, st: u64, k: i64, mut hits: u64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    if abi_bind(st, 1, .Int(k)) != ABI_OK { fail Error.Usage }
+    let rc = match rs_resident(db, st) {
+        .Row => { hits += 1; ABI_ROW }
+        .Done => { hits += 1; ABI_DONE }
+        .NeedFs => call_child(st, .Step),
+    }
+    let out: Option<i64> = if rc == ABI_ROW { .Some(rs_column(st)?) } else if rc == ABI_DONE { .None } else { fail Error.Io }
+    if call_child(st, .Reset) != ABI_OK { fail Error.Io }
+    out
+}
+
+priv fn rs_open(image: [u8], flags: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+    let handle = 0u64
+    if abi_open_volume(image, flags, mut handle) != ABI_OK || handle == 0 { fail Error.Io }
+    handle
+}
+
+priv fn rs_exec(db: u64, sql: str) needs { std.sys.Fs } fails { Error } {
+    let ignored = 0u64
+    let none: [u8; 0] = []
+    if call_parent(db, .Exec, sql, mut none, mut ignored) != ABI_OK { fail Error.Sql { at: 0 } }
+}
+
+priv fn rs_prepare(db: u64, sql: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let st = 0u64
+    let none: [u8; 0] = []
+    if call_parent(db, .Prepare, sql, mut none, mut st) != ABI_OK || st == 0 { fail Error.Sql { at: 0 } }
+    st
+}
+
+priv fn rs_rows(first: u64, last: u64, scale: i64) -> str {
+    let sql: str = "INSERT INTO t(id,v) VALUES"
+    for k in first..(last + 1) {
+        if k != first { sql.push(",") }
+        sql.push("(${k},${k.to_i64() * scale})")
+    }
+    sql
+}
+
+/// Every key in 0..=n+1 answers what `model` holds (RS_NONE for no row).
+priv fn rs_check_abi(db: u64, st: u64, model: [i64], mut hits: u64) needs { std.sys.Fs } fails { Error } {
+    for k in 0..model.len {
+        let got = rs_lookup(db, st, k.to_i64(), mut hits)?
+        let want = model[k]
+        if want == RS_NONE { assert got is .None } else { assert got is .Some(v) && v == want }
+    }
+}
+
+test "a private volume steps warm point reads without mounting and falls back exactly" {
+    provide { std.sys.MemFs } {
+        let db = rs_open([], ABI_WRITER)?
+        assert rs_scope(db)
+        rs_exec(db, "PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        rs_exec(db, rs_rows(1, 600, 7))?
+        let model: Vec<i64> = Vec.filled(602, RS_NONE)
+        for k in 1..601 { model[k] = k.to_i64() * 7 }
+        let st = rs_prepare(db, "SELECT v FROM t WHERE id=?1")?
+        let hits = 0u64
+        // Cold, then warm: the second pass answers resident.
+        rs_check_abi(db, st, model.view_of(), mut hits)?
+        let warm = hits
+        rs_check_abi(db, st, model.view_of(), mut hits)?
+        assert hits - warm == model.len()
+        // A resident row parks like a mounted one: the next step ends it.
+        assert abi_bind(st, 1, .Int(6)) == ABI_OK && rs_resident(db, st) is .Row
+        assert call_child(st, .Step) == ABI_DONE && call_child(st, .Reset) == ABI_OK
+        assert abi_bind(st, 1, .Int(9999)) == ABI_OK && rs_resident(db, st) is .Done
+        assert call_child(st, .Reset) == ABI_OK
+        // Autocommit DML retires every memo: no stale value survives.
+        rs_exec(db, "UPDATE t SET v=-1 WHERE id=6; DELETE FROM t WHERE id=7; INSERT INTO t VALUES(601, 4207)")?
+        model[6] = -1
+        model[7] = RS_NONE
+        model[601] = 4207
+        rs_exec(db, "UPDATE t SET v=6000 WHERE id=6")?
+        model[6] = 6000
+        rs_check_abi(db, st, model.view_of(), mut hits)?
+        // A transaction's private pages need the mounted path; its rollback,
+        // savepoint and commit each leave exact answers behind.
+        rs_exec(db, "BEGIN; UPDATE t SET v=1 WHERE id<=300")?
+        assert abi_bind(st, 1, .Int(5)) == ABI_OK && rs_resident(db, st) is .NeedFs
+        assert call_child(st, .Step) == ABI_ROW && call_child(st, .Reset) == ABI_OK
+        rs_exec(db, "ROLLBACK")?
+        rs_check_abi(db, st, model.view_of(), mut hits)?
+        rs_exec(db, "BEGIN; SAVEPOINT a; DELETE FROM t WHERE id>=100 AND id<200")?
+        for k in 100..200 {
+            assert rs_lookup(db, st, k.to_i64(), mut hits)? is .None
+        }
+        rs_exec(db, "ROLLBACK TO a")?
+        rs_check_abi(db, st, model.view_of(), mut hits)?
+        rs_exec(db, "RELEASE a; UPDATE t SET v=v+1 WHERE id%5=0; COMMIT")?
+        for k in 1..602 {
+            if k % 5 == 0 && model[k] != RS_NONE { model[k] += 1 }
+        }
+        rs_check_abi(db, st, model.view_of(), mut hits)?
+        // A schema change moves the statement's stamp: the first step rebinds mounted.
+        rs_exec(db, "ALTER TABLE t ADD COLUMN w DEFAULT 3")?
+        assert abi_bind(st, 1, .Int(1)) == ABI_OK && rs_resident(db, st) is .NeedFs
+        assert call_child(st, .Reset) == ABI_OK
+        rs_check_abi(db, st, model.view_of(), mut hits)?
+        rs_exec(db, "DROP TABLE t; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(6, 600)")?
+        let small: Vec<i64> = Vec.filled(8, RS_NONE)
+        small[6] = 600
+        rs_check_abi(db, st, small.view_of(), mut hits)?
+        rs_check_abi(db, st, small.view_of(), mut hits)?
+        assert call_child(st, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+test "a private volume falls back on overflow rows and cold pages and still answers exactly" {
+    provide { std.sys.MemFs } {
+        let db = rs_open([], ABI_WRITER)?
+        rs_exec(db, "PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); CREATE TABLE big(id INTEGER PRIMARY KEY, b TEXT)")?
+        rs_exec(db, rs_rows(1, 2000, 3))?
+        let wide: str = "INSERT INTO big VALUES(1,'"
+        for _ in 0..3000 { wide.push("x") }
+        wide.push("')")
+        rs_exec(db, wide)?
+        let text = rs_prepare(db, "SELECT b FROM big WHERE id=?1")?
+        let key = rs_prepare(db, "SELECT id FROM big WHERE id=?1")?
+        for round in 0..2 {
+            assert abi_bind(text, 1, .Int(1)) == ABI_OK
+            if round == 1 { assert rs_resident(db, text) is .NeedFs }
+            assert call_child(text, .Step) == ABI_ROW
+            let needed = 0u64
+            let out: [u8; 4] = [0, 0, 0, 0]
+            assert abi_column_bytes(text, 0, false, mut out, mut needed) == ABI_OK && needed == 3000 && out[0] == 'x'
+            assert call_child(text, .Reset) == ABI_OK
+        }
+        // An overflow row's rowid needs only the cell.
+        let hits = 0u64
+        assert rs_lookup(db, key, 1, mut hits)? is .Some(v) && v == 1
+        assert rs_lookup(db, key, 1, mut hits)? is .Some(v) && v == 1 && hits >= 1
+        assert call_child(text, .Finish) == ABI_OK && call_child(key, .Finish) == ABI_OK
+        // A four-page pool cannot hold the tree: misses mount, hits stay resident.
+        rs_exec(db, "PRAGMA cache_size=4")?
+        let st = rs_prepare(db, "SELECT v FROM t WHERE id=?1")?
+        let model: Vec<i64> = Vec.filled(2002, RS_NONE)
+        for k in 1..2001 { model[k] = k.to_i64() * 3 }
+        let before = hits
+        rs_check_abi(db, st, model.view_of(), mut hits)?
+        assert hits - before < model.len()
+        rs_exec(db, "PRAGMA cache_size=2000")?
+        rs_check_abi(db, st, model.view_of(), mut hits)?
+        let warm = hits
+        rs_check_abi(db, st, model.view_of(), mut hits)?
+        assert hits - warm == model.len()
+        assert call_child(st, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+/// The request count and remembered leaf, read under the parent lease.
+priv fn rs_seek_state(db: u64) -> (u64, LeafMemo) fails { Error } {
+    let parent = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    let got = (parent.data[0].db.session.pager.requests, parent.data[0].db.session.pager.memo.leaf)
+    put_db(move parent)
+    got
+}
+
+/// Requests one ABI step of row 1000 charges, resident attempt included.
+priv fn rs_wide_step(db: u64, st: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if abi_bind(st, 1, .Int(1000)) != ABI_OK { fail Error.Usage }
+    let before = rs_seek_state(db)?.0
+    if call_child(st, .Step) != ABI_ROW { fail Error.Io }
+    let spent = rs_seek_state(db)?.0 - before
+    if call_child(st, .Reset) != ABI_OK { fail Error.Io }
+    spent
+}
+
+test "a refused resident overflow seek keeps the leaf memo, so the mounted retry pays the full descent" {
+    provide { std.sys.MemFs } {
+        let db = rs_open([], ABI_WRITER)?
+        rs_exec(db, "PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, v)")?
+        rs_exec(db, rs_rows(1, 2000, 1))?
+        let wide: str = "UPDATE t SET v='"
+        for _ in 0..3000 { wide.push("x") }
+        wide.push("' WHERE id=1000")
+        rs_exec(db, wide)?
+        // A spilled step rebinds its statement to a full cursor, so each
+        // refusal below runs on a fresh one.
+        let warm = rs_prepare(db, "SELECT v FROM t WHERE id=?1")?
+        let key = rs_prepare(db, "SELECT id FROM t WHERE id=?1")?
+        let hits = 0u64
+        // Warm row 1000's path and chain, then measure a full descent to it.
+        let _ = rs_wide_step(db, warm)?
+        let _ = rs_wide_step(db, warm)?
+        assert rs_lookup(db, key, 1, mut hits)? is .Some(v) && v == 1
+        let before = rs_seek_state(db)?.0
+        assert rs_lookup(db, key, 1000, mut hits)? is .Some(v) && v == 1000
+        let depth = rs_seek_state(db)?.0 - before
+        assert depth > 1
+        // The stored column spills: the resident step refuses and leaves no trace.
+        let text = rs_prepare(db, "SELECT v FROM t WHERE id=?1")?
+        assert rs_lookup(db, key, 1, mut hits)? is .Some(v) && v == 1
+        let (requests, leaf) = rs_seek_state(db)?
+        assert abi_bind(text, 1, .Int(1000)) == ABI_OK && rs_resident(db, text) is .NeedFs
+        let (after, kept) = rs_seek_state(db)?
+        assert after == requests && kept.gen == leaf.gen && kept.page == leaf.page && kept.slot == leaf.slot
+        assert kept.low == leaf.low && kept.high == leaf.high && !(kept.low <= 1000 && 1000 <= kept.high)
+        // Mounted, the retry descends in full; once row 1000's leaf is
+        // remembered, the same refusal and retry land on it in one request.
+        let full = rs_wide_step(db, text)?
+        let again = rs_prepare(db, "SELECT v FROM t WHERE id=?1")?
+        let landed = rs_wide_step(db, again)?
+        assert full - landed == depth - 1
+        assert call_child(again, .Finish) == ABI_OK && call_child(warm, .Finish) == ABI_OK
+        assert call_child(text, .Finish) == ABI_OK && call_child(key, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+test "an image volume reader steps resident, and a statement never steps on another connection" {
+    provide { std.sys.MemFs } {
+        let bytes: Vec<u8> = []
+        {
+            let db = rs_open([], ABI_WRITER)?
+            rs_exec(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+            rs_exec(db, rs_rows(1, 300, 11))?
+            let n = 0u64
+            let none: [u8; 0] = []
+            let sized = call_parent(db, .Export, [], mut none, mut n)
+            assert sized == ABI_OK && n != 0
+            bytes = Vec.filled(n, 0u8)
+            let full = call_parent(db, .Export, [], mut bytes, mut n)
+            assert full == ABI_OK
+            assert close_handle(db) == ABI_OK
+        }
+        let reader = rs_open(bytes.view_of(), ABI_READER)?
+        let other = rs_open(bytes.view_of(), ABI_READER)?
+        assert rs_scope(reader) && rs_scope(other)
+        let st = rs_prepare(reader, "SELECT v FROM t WHERE id=?1")?
+        let model: Vec<i64> = Vec.filled(302, RS_NONE)
+        for k in 1..301 { model[k] = k.to_i64() * 11 }
+        let hits = 0u64
+        rs_check_abi(reader, st, model.view_of(), mut hits)?
+        let warm = hits
+        rs_check_abi(reader, st, model.view_of(), mut hits)?
+        assert hits - warm == model.len()
+        // The family tag binds a statement to its own connection.
+        assert abi_bind(st, 1, .Int(1)) == ABI_OK && rs_resident(other, st) is .NeedFs
+        assert close_handle(reader) == ABI_BUSY
+        assert call_child(st, .Finish) == ABI_OK
+        assert close_handle(reader) == ABI_OK && close_handle(other) == ABI_OK
+    }
+}
+
+// ---- seek memo ---------------------------------------------------------------
+
+priv fn rs_int(value: OwnedVal) -> i64 fails { Error } {
+    let .Int(v) = value else { fail Error.Corrupt }
+    v
+}
+
+priv fn rs_point(mut db: Database, mut st: Statement, k: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    st.bind(1, .Int(k))?
+    let out: Option<i64> = .None
+    if st.step(mut db)? is .Row { out = .Some(rs_int(st.column(0)?)?) }
+    st.reset(mut db)?
+    out
+}
+
+priv fn rs_check(mut db: Database, mut st: Statement, model: [i64]) needs { std.sys.Fs } fails { Error } {
+    for k in 0..model.len {
+        let got = rs_point(mut db, mut st, k.to_i64())?
+        let want = model[k]
+        if want == RS_NONE { assert got is .None } else { assert got is .Some(v) && v == want }
+    }
+}
+
+priv fn rs_close(move st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
+    match Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(e) => fail e,
+        .WrongOwner(still) => { release_statement(move still); fail Error.Usage }
+    }
+}
+
+test "the leaf memo answers repeats in one request and follows splits, deletes, savepoints and cache shrinks" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let seed: str = "PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t(id,v) VALUES"
+        for k in 1..401 {
+            if k != 1 { seed.push(",") }
+            seed.push("(${2 * k},${k.to_i64()})")
+        }
+        let _ = db.exec(seed)?
+        let model: Vec<i64> = Vec.filled(1002, RS_NONE)
+        for k in 1..401 { model[2 * k] = k.to_i64() }
+        let st = db.prepare("SELECT v FROM t WHERE id=?1")?
+        let run: Result<(), Error> = try {
+            rs_check(mut db, mut st, model.view_of())?
+            // A repeat lands on the remembered leaf: one request, no descent.
+            let _ = rs_point(mut db, mut st, 400)?
+            let before = db.session.pager.requests
+            assert rs_point(mut db, mut st, 400)? is .Some(v) && v == 200
+            assert db.session.pager.requests - before == 1
+            let leaf = db.session.pager.memo.leaf
+            assert leaf.gen == db.session.pager.memo.gen && leaf.low <= 400 && 400 <= leaf.high
+            // Odd keys split every leaf; the memoized leaf's own boundaries go too.
+            let odd: str = "INSERT INTO t(id,v) VALUES"
+            for k in 0..400 {
+                if k != 0 { odd.push(",") }
+                odd.push("(${2 * k + 1},${-1 - k.to_i64()})")
+                model[2 * k + 1] = -1 - k.to_i64()
+            }
+            let _ = db.exec(odd)?
+            rs_check(mut db, mut st, model.view_of())?
+            let _ = rs_point(mut db, mut st, 500)?
+            let edge = db.session.pager.memo.leaf
+            let low = std.num.max(edge.low, 1)
+            let high = std.num.min(edge.high, 1000)
+            let _ = db.exec("DELETE FROM t WHERE id=${low} OR id=${high}")?
+            model[low.to_u64()] = RS_NONE
+            model[high.to_u64()] = RS_NONE
+            rs_check(mut db, mut st, model.view_of())?
+            // Savepoint and transaction rollbacks restore the committed origin.
+            let _ = db.exec("BEGIN; SAVEPOINT s; UPDATE t SET v=v+1000 WHERE id<300")?
+            for k in 0..300 {
+                let want = model[k]
+                let got = rs_point(mut db, mut st, k.to_i64())?
+                if want == RS_NONE { assert got is .None } else { assert got is .Some(v) && v == want + 1000 }
+            }
+            let _ = db.exec("ROLLBACK TO s")?
+            rs_check(mut db, mut st, model.view_of())?
+            let _ = db.exec("RELEASE s; DELETE FROM t WHERE id%3=0")?
+            for k in 0..model.len() { if k % 3 == 0 { assert rs_point(mut db, mut st, k.to_i64())? is .None } }
+            let _ = db.exec("ROLLBACK")?
+            rs_check(mut db, mut st, model.view_of())?
+            let _ = db.exec("BEGIN; UPDATE t SET v=-v WHERE id%5=0; COMMIT")?
+            for k in 0..model.len() { if k % 5 == 0 && model[k] != RS_NONE { model[k] = -model[k] } }
+            rs_check(mut db, mut st, model.view_of())?
+            // Shrinking the pool evicts remembered slots in place.
+            let _ = db.exec("PRAGMA cache_size=4")?
+            for k in [low.to_u64() + 1, 2, 999, 500, 501, 2] {
+                let got = rs_point(mut db, mut st, k.to_i64())?
+                if model[k] == RS_NONE { assert got is .None } else { assert got is .Some(v) && v == model[k] }
+            }
+            rs_check(mut db, mut st, model.view_of())?
+            let _ = db.exec("PRAGMA cache_size=2000")?
+        }
+        rs_close(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "the page memo is sized to the pool: 16 slots for a tiny pool, at most 1,024" {
+    assert memo_slots(4) == 16 && memo_slots(100) == 128 && memo_slots(512) == 512 && memo_slots(32768) == 1024
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; PRAGMA cache_size=4; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        let _ = db.exec(rs_rows(1, 300, 2))?
+        let st = db.prepare("SELECT v FROM t WHERE id=?1")?
+        let run: Result<(), Error> = try {
+            assert rs_point(mut db, mut st, 150)? is .Some(v) && v == 300
+            assert db.session.pager.memo.pages.len() == 16
+        }
+        rs_close(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "the seek memo follows WAL commits, checkpoints and another writer's snapshot" {
+    provide { std.sys.MemFs } {
+        let a = Database.open_writer("/db", "/")?
+        defer Database.close(move a)
+        let seed: str = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t(id,v) VALUES"
+        for k in 1..501 {
+            if k != 1 { seed.push(",") }
+            seed.push("(${k},${k.to_i64()})")
+        }
+        let _ = a.exec(seed)?
+        let model: Vec<i64> = Vec.filled(502, RS_NONE)
+        for k in 1..501 { model[k] = k.to_i64() }
+        let st = a.prepare("SELECT v FROM t WHERE id=?1")?
+        let run: Result<(), Error> = try {
+            assert wal_pages(a.session.pager) != 0
+            rs_check(mut a, mut st, model.view_of())?
+            for round in 0..3 {
+                let _ = a.exec("UPDATE t SET v=v*2 WHERE id%7=${round}")?
+                for k in 1..501 { if k % 7 == round { model[k] *= 2 } }
+                rs_check(mut a, mut st, model.view_of())?
+            }
+            let _ = a.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+            rs_check(mut a, mut st, model.view_of())?
+            let b = Database.open_writer("/db", "/")?
+            defer Database.close(move b)
+            let _ = b.exec("UPDATE t SET v=0 WHERE id>250; DELETE FROM t WHERE id=3")?
+            for k in 251..501 { model[k] = 0 }
+            model[3] = RS_NONE
+            rs_check(mut a, mut st, model.view_of())?
+            let _ = b.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(3, 33); COMMIT")?
+            model[3] = 33
+            rs_check(mut a, mut st, model.view_of())?
+        }
+        rs_close(move st, mut a)?
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "unseekable bound rowids answer Done resident, with no file" {
+    provide { std.sys.MemFs } {
+        let db = rs_open([], ABI_WRITER)?
+        rs_exec(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 5)")?
+        let st = rs_prepare(db, "SELECT v FROM t WHERE id=?1")?
+        let hits = 0u64
+        assert rs_lookup(db, st, 1, mut hits)? is .Some(v) && v == 5
+        for key in [Binding.Null, .Real(1.5), .Text(b"abc"), .Blob(b"\x01")] {
+            assert abi_bind(st, 1, key) == ABI_OK && rs_resident(db, st) is .Done
+            assert call_child(st, .Step) == ABI_DONE && call_child(st, .Reset) == ABI_OK
+        }
+        assert call_child(st, .Finish) == ABI_OK && close_handle(db) == ABI_OK
+    }
+}
+
+// ---- named files ---------------------------------------------------------------
+
+priv fn rs_query_int(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { fail Error.Corrupt }
+    rs_int(cell)?
+}
+
+priv fn rs_replace_name() needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.rename("/db", "/old")?
+        std.sys.Fs.write("/db", [])?
+    } catch { e => { let _ = e; fail Error.Io } }
+}
+
+priv fn rs_restore_name() needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.remove("/db")?
+        std.sys.Fs.rename("/old", "/db")?
+    } catch { e => { let _ = e; fail Error.Io } }
+}
+
+test "a named exclusive writer refuses a replaced file inside a transaction before any statement runs" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(v); INSERT INTO t VALUES(1)")?
+        assert db.session.pager.lease.access is .Exclusive && db.session.pager.lease.scope is .Named
+        let _ = db.exec("BEGIN; INSERT INTO t VALUES(2)")?
+        rs_replace_name()?
+        assert (try db.exec("INSERT INTO t VALUES(3)")) is .Err(.Busy)
+        assert (try db.exec("ROLLBACK")) is .Err(.Busy)
+        rs_restore_name()?
+        // Neither refusal ran: the transaction holds exactly its first insert.
+        assert in_transaction(db.session.pager) && rs_query_int(mut db, "SELECT count(*) FROM t")? == 2
+        let _ = db.exec("COMMIT")?
+        // A clean prepared COMMIT refuses at its step boundary, then commits.
+        let _ = db.exec("BEGIN")?
+        let commit = db.prepare("COMMIT")?
+        let run: Result<(), Error> = try {
+            rs_replace_name()?
+            assert (try commit.step(mut db)) is .Err(.Busy)
+            rs_restore_name()?
+            assert commit.step(mut db)? is .Done
+            assert !in_transaction(db.session.pager)
+        }
+        rs_close(move commit, mut db)?
+        if run is .Err(e) { fail e }
+        // A dirty COMMIT refuses before sealing and leaves the connection usable.
+        let _ = db.exec("BEGIN; INSERT INTO t VALUES(4)")?
+        rs_replace_name()?
+        assert (try db.exec("COMMIT")) is .Err(.Busy)
+        assert !(db.session.pager.phase is .Poisoned) && in_transaction(db.session.pager)
+        rs_restore_name()?
+        let _ = db.exec("COMMIT")?
+        assert rs_query_int(mut db, "SELECT count(*) FROM t")? == 3
+        assert rs_query_int(mut db, "SELECT sum(v) FROM t")? == 7
+    }
+}
+
+// ---- point projections ---------------------------------------------------------
+
+@derive(Copy)
+priv struct RsProbe { priv point: bool, priv pull: bool, priv cells: u64, priv active: u64, priv children: u64 }
+
+/// The statement's plan, phase and parked cells, and the connection's
+/// activity and live children, read with both leases held.
+priv fn rs_probe(db: u64, st: u64) -> RsProbe {
+    let none = RsProbe { point: false, pull: false, cells: 0, active: 0, children: 0 }
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => return none }
+    let parent = match claim_db(db) {
+        .Ok(c) => move c,
+        .Err(_) => { put_child(move child); return none }
+    }
+    let got = RsProbe {
+        point: child.data[0].stmt.plan.body is .Point, pull: child.data[0].stmt.state is .Pull,
+        cells: child.data[0].stmt.cells.len(), active: parent.data[0].db.active_serial,
+        children: match parent.data[0].db.family { .Some(f) => f.children, .None => 0 },
+    }
+    put_db(move parent)
+    put_child(move child)
+    got
+}
+
+/// The full step alone, as step_child runs it once the resident step refuses.
+priv fn rs_step_mounted(db: u64, st: u64) -> i32 needs { std.sys.Fs } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(rc) => return rc }
+    let parent = match claim_db(db) {
+        .Ok(c) => move c,
+        .Err(rc) => { put_child(move child); return rc }
+    }
+    let rc = run_child(mut parent.data[0], mut child.data[0], .Step)
+    put_db(move parent)
+    put_child(move child)
+    rc
+}
+
+/// Land the seek memo on key 1's leaf with another statement.
+priv fn rs_far(far: u64) needs { std.sys.Fs } fails { Error } {
+    if abi_bind(far, 1, .Int(1)) != ABI_OK || call_child(far, .Step) != ABI_ROW || call_child(far, .Reset) != ABI_OK { fail Error.Io }
+}
+
+/// reset_row_inline with both leases held, as reset_child calls it.
+priv fn rs_reset_inline(db: u64, st: u64) -> bool {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => return false }
+    let parent = match claim_db(db) {
+        .Ok(c) => move c,
+        .Err(_) => { put_child(move child); return false }
+    }
+    let got = reset_row_inline(mut parent.data[0], mut child.data[0])
+    put_db(move parent)
+    put_child(move child)
+    got
+}
+
+/// resident_point against a forced column width; a mismatch must refuse
+/// exactly like a failed decode.
+priv fn rs_point_width(db: u64, st: u64, width: u64) -> ResidentStep {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => return .NeedFs }
+    let parent = match claim_db(db) {
+        .Ok(c) => move c,
+        .Err(_) => { put_child(move child); return .NeedFs }
+    }
+    let got = match child.data[0].stmt.plan.body {
+        .Point(pt) => resident_point(mut parent.data[0].db.session, pt.view(), child.data[0].stmt.values.view_of(), width, mut child.data[0].stmt.cells),
+        _ => ResidentStep.NeedFs,
+    }
+    put_db(move parent)
+    put_child(move child)
+    got
+}
+
+/// finish_idle_inline's answer for a statement that must not finish inline;
+/// a true answer would retire it, so callers only probe refusals.
+priv fn rs_finish_refused(db: u64, st: u64) -> bool {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => return false }
+    let parent = match claim_db(db) {
+        .Ok(c) => move c,
+        .Err(_) => { put_child(move child); return false }
+    }
+    let got = !finish_idle_inline(mut parent.data[0], child.data[0].stmt)
+    put_db(move parent)
+    put_child(move child)
+    got
+}
+
+/// finish_idle_inline's positive path: retires an idle statement directly
+/// (matching finish_child's tail) without falling back to run_child.
+priv fn rs_finish_inline(db: u64, st: u64) -> bool {
+    let ct = match std.hot.try_box_ticket(st, CHILD_KEY) { .Busy => return false, .Invalid => return false, .Claimed(t) => move t }
+    let (token, stmts) = std.hot.box_open(move ct)
+    let parent = match claim_db(db) {
+        .Ok(c) => move c,
+        .Err(_) => { std.hot.box_restore(move token, move stmts); return false }
+    }
+    let ok = finish_idle_inline(mut parent.data[0], stmts[0].stmt)
+    put_db(move parent)
+    if !ok {
+        std.hot.box_restore(move token, move stmts)
+        return false
+    }
+    for child in move stmts {
+        let AbiPrepared { stmt, .. } = move child
+        release_statement(move stmt)
+    }
+    std.hot.box_retire(move token)
+    true
+}
+
+priv fn rs_cell_int(st: u64, column: u32) -> i64 fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    let got: Result<i64, Error> = try { rs_int(child.data[0].stmt.column(column)?)? }
+    put_child(move child)
+    match got { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn rs_cell_null(st: u64, column: u32) -> bool {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => return false }
+    let got = match (try child.data[0].stmt.column(column)) { .Ok(v) => v is .Null, .Err(_) => false }
+    put_child(move child)
+    got
+}
+
+priv fn rs_cell_text(st: u64, column: u32) -> str fails { Error } {
+    let needed = 0u64
+    let out: Vec<u8> = Vec.filled(64, 0u8)
+    if abi_column_bytes(st, column, false, mut out, mut needed) != ABI_OK || needed > 64 { fail Error.Io }
+    std.text.from_utf8_slice(out.view_of()[0..needed]) ?? ""
+}
+
+/// Row k of p: (k, 7k, 'n<k>', NULL when 10 divides k else 3k).
+priv fn rs_check_proj(st: u64, k: i64) fails { Error } {
+    assert rs_cell_int(st, 0)? == k * 7
+    assert rs_cell_text(st, 1)? == "n${k}"
+    if k % 10 == 0 { assert rs_cell_null(st, 2) } else { assert rs_cell_int(st, 2)? == k * 3 }
+}
+
+/// Step `st` on key `k` resident when it answers, else mounted, counting
+/// rows served each way. A refusal leaves no cells, requests or leaf behind.
+priv fn rs_step_either(db: u64, st: u64, k: i64, mut resident: u64, mut mounted: u64) -> i32 needs { std.sys.Fs } fails { Error } {
+    if abi_bind(st, 1, .Int(k)) != ABI_OK { fail Error.Usage }
+    let (requests, leaf) = rs_seek_state(db)?
+    match rs_resident(db, st) {
+        .Row => { resident += 1; ABI_ROW }
+        .Done => ABI_DONE,
+        .NeedFs => {
+            mounted += 1
+            let (after, kept) = rs_seek_state(db)?
+            assert rs_probe(db, st).cells == 0 && after == requests
+            assert kept.gen == leaf.gen && kept.page == leaf.page && kept.low == leaf.low && kept.high == leaf.high
+            call_child(st, .Step)
+        }
+    }
+}
+
+test "a private volume steps two- to eight-column point projections resident and resets and finishes them unmounted" {
+    provide { std.sys.MemFs } {
+        let db = rs_open([], ABI_WRITER)?
+        rs_exec(db, "PRAGMA page_size=512; CREATE TABLE p(id INTEGER PRIMARY KEY, a INT, b TEXT, c INT)")?
+        let fill: str = "INSERT INTO p VALUES"
+        for k in 1..401 {
+            if k != 1 { fill.push(",") }
+            let c = if k % 10 == 0 { "NULL" } else { "${k * 3}" }
+            fill.push("(${k},${k * 7},'n${k}',${c})")
+        }
+        rs_exec(db, fill)?
+        let st = rs_prepare(db, "SELECT a, b, c FROM p WHERE id=?1")?
+        assert rs_probe(db, st).point
+        // Cold, mounted: every hit parks in Pull and resets inline.
+        for k in 1..401 {
+            assert abi_bind(st, 1, .Int(k.to_i64())) == ABI_OK && call_child(st, .Step) == ABI_ROW
+            rs_check_proj(st, k.to_i64())?
+            assert rs_probe(db, st).pull && rs_reset_inline(db, st) && rs_probe(db, st).active == 0
+        }
+        // Warm: every hit answers resident and resets through the ABI.
+        for k in 1..401 {
+            assert abi_bind(st, 1, .Int(k.to_i64())) == ABI_OK && rs_resident(db, st) is .Row
+            let at = rs_probe(db, st)
+            assert at.pull && at.cells == 3 && at.active != 0
+            rs_check_proj(st, k.to_i64())?
+            assert call_child(st, .Reset) == ABI_OK
+            let done = rs_probe(db, st)
+            assert !done.pull && done.cells == 0 && done.active == 0
+        }
+        // From the same memo, a resident hit charges exactly the mounted descent.
+        let far = rs_prepare(db, "SELECT a FROM p WHERE id=?1")?
+        for k in [150i64, 250i64, 399i64] {
+            rs_far(far)?
+            assert abi_bind(st, 1, .Int(k)) == ABI_OK
+            let before = rs_seek_state(db)?.0
+            assert rs_step_mounted(db, st) == ABI_ROW
+            let mounted = rs_seek_state(db)?.0 - before
+            assert call_child(st, .Reset) == ABI_OK
+            rs_far(far)?
+            let again = rs_seek_state(db)?.0
+            assert rs_resident(db, st) is .Row && mounted > 1 && rs_seek_state(db)?.0 - again == mounted
+            rs_check_proj(st, k)?
+            assert call_child(st, .Reset) == ABI_OK
+        }
+        assert call_child(far, .Finish) == ABI_OK
+        // A parked row: the next step ends it, mounted or not.
+        assert abi_bind(st, 1, .Int(6)) == ABI_OK && rs_resident(db, st) is .Row
+        assert call_child(st, .Step) == ABI_DONE && rs_probe(db, st).active == 0 && call_child(st, .Reset) == ABI_OK
+        // Misses and unseekable keys end resident with no cells.
+        for key in [Binding.Int(0), .Int(9999), .Null, .Real(1.5), .Text(b"abc"), .Blob(b"\x01")] {
+            assert abi_bind(st, 1, key) == ABI_OK && rs_resident(db, st) is .Done
+            let at = rs_probe(db, st)
+            assert at.cells == 0 && at.active == 0 && call_child(st, .Reset) == ABI_OK
+        }
+        // A width the plan does not produce refuses with nothing left behind.
+        assert abi_bind(st, 1, .Int(7)) == ABI_OK
+        let before = rs_seek_state(db)?.0
+        assert rs_point_width(db, st, 4) is .NeedFs
+        assert rs_probe(db, st).cells == 0 && rs_seek_state(db)?.0 == before
+        assert call_child(st, .Step) == ABI_ROW
+        rs_check_proj(st, 7)?
+        // A row parked in Pull refuses to finish inline.
+        assert rs_finish_refused(db, st) && call_child(st, .Reset) == ABI_OK
+        // Added columns: a NULL-default tail stays a resident Point and decodes
+        // short records as NULL; a non-NULL default declines to the mounted path.
+        rs_exec(db, "ALTER TABLE p ADD COLUMN d DEFAULT 3; ALTER TABLE p ADD COLUMN e INT")?
+        let added_null = rs_prepare(db, "SELECT a, e FROM p WHERE id=?1")?
+        assert rs_probe(db, added_null).point
+        let res_null = 0u64
+        let mnt_null = 0u64
+        for round in 0..2 {
+            assert rs_step_either(db, added_null, 9, mut res_null, mut mnt_null)? == ABI_ROW
+            assert rs_cell_int(added_null, 0)? == 63 && rs_cell_null(added_null, 1)
+            assert call_child(added_null, .Reset) == ABI_OK
+        }
+        assert res_null > 0 && res_null + mnt_null == 2
+        let added = rs_prepare(db, "SELECT a, d, e FROM p WHERE id=?1")?
+        assert !rs_probe(db, added).point
+        let resident = 0u64
+        let mounted = 0u64
+        for round in 0..2 {
+            assert rs_step_either(db, added, 9, mut resident, mut mounted)? == ABI_ROW
+            assert rs_cell_int(added, 0)? == 63 && rs_cell_int(added, 1)? == 3 && rs_cell_null(added, 2)
+            assert call_child(added, .Reset) == ABI_OK
+        }
+        assert resident == 0 && mounted == 2
+        // The schema change moved the stamp: the first step rebinds mounted.
+        assert abi_bind(st, 1, .Int(8)) == ABI_OK && rs_resident(db, st) is .NeedFs && rs_probe(db, st).cells == 0
+        assert call_child(st, .Step) == ABI_ROW && call_child(st, .Reset) == ABI_OK
+        assert rs_resident(db, st) is .Row && call_child(st, .Reset) == ABI_OK
+        // A transaction's private pages need the mounted step, reset inline.
+        rs_exec(db, "BEGIN; UPDATE p SET a=-a WHERE id=5")?
+        assert abi_bind(st, 1, .Int(5)) == ABI_OK && rs_resident(db, st) is .NeedFs
+        assert call_child(st, .Step) == ABI_ROW && rs_cell_int(st, 0)? == -35 && rs_reset_inline(db, st)
+        rs_exec(db, "ROLLBACK")?
+        // Two and eight columns; Ready and Done statements finish inline.
+        let two = rs_prepare(db, "SELECT id, a FROM p WHERE id=?1")?
+        let eight = rs_prepare(db, "SELECT a, a, c, c, id, a, c, id FROM p WHERE id=?1")?
+        assert rs_probe(db, two).point && rs_probe(db, eight).point
+        assert abi_bind(two, 1, .Int(3)) == ABI_OK && rs_resident(db, two) is .Row
+        assert rs_cell_int(two, 0)? == 3 && rs_cell_int(two, 1)? == 21 && call_child(two, .Step) == ABI_DONE
+        assert abi_bind(eight, 1, .Int(4)) == ABI_OK && rs_resident(db, eight) is .Row
+        assert rs_cell_int(eight, 7)? == 4 && rs_cell_int(eight, 3)? == 12 && call_child(eight, .Reset) == ABI_OK
+        let live = rs_probe(db, st).children
+        assert rs_finish_inline(db, two) && rs_probe(db, st).children == live - 1
+        assert rs_finish_inline(db, eight) && rs_probe(db, st).children == live - 2
+        assert call_child(added_null, .Finish) == ABI_OK && call_child(added, .Finish) == ABI_OK && call_child(st, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+test "a refused point projection leaves its seek untraced, and a cold pool splits answers between resident and mounted" {
+    provide { std.sys.MemFs } {
+        let db = rs_open([], ABI_WRITER)?
+        rs_exec(db, "PRAGMA page_size=512; CREATE TABLE deep(id INTEGER PRIMARY KEY, b TEXT, n INT)")?
+        let fill: str = "INSERT INTO deep VALUES"
+        for k in 1..1501 {
+            if k == 700 { continue }
+            if k != 1 { fill.push(",") }
+            fill.push("(${k},'d${k}',${k * 2})")
+        }
+        rs_exec(db, fill)?
+        let tall: str = "INSERT INTO deep VALUES(700,'"
+        for _ in 0..3000 { tall.push("z") }
+        tall.push("', 7)")
+        rs_exec(db, tall)?
+        rs_exec(db, "SELECT sum(n), sum(length(b)) FROM deep")?
+        // On a multi-level tree, a projection of a spilled row refuses and
+        // leaves the mounted retry the full charge of a fresh descent.
+        let far = rs_prepare(db, "SELECT n FROM deep WHERE id=?1")?
+        let alone = rs_prepare(db, "SELECT n, b FROM deep WHERE id=?1")?
+        let refused = rs_prepare(db, "SELECT n, b FROM deep WHERE id=?1")?
+        assert rs_probe(db, alone).point && rs_probe(db, refused).point
+        rs_far(far)?
+        assert abi_bind(alone, 1, .Int(700)) == ABI_OK
+        let before = rs_seek_state(db)?.0
+        assert rs_step_mounted(db, alone) == ABI_ROW
+        let full = rs_seek_state(db)?.0 - before
+        assert full > 1 && !rs_probe(db, alone).point && call_child(alone, .Reset) == ABI_OK
+        rs_far(far)?
+        let (requests, leaf) = rs_seek_state(db)?
+        assert !(leaf.low <= 700 && 700 <= leaf.high)
+        assert abi_bind(refused, 1, .Int(700)) == ABI_OK && rs_resident(db, refused) is .NeedFs
+        let (after, kept) = rs_seek_state(db)?
+        let at = rs_probe(db, refused)
+        assert at.point && at.cells == 0 && at.active == 0 && after == requests
+        assert kept.page == leaf.page && kept.low == leaf.low && kept.high == leaf.high
+        assert rs_step_mounted(db, refused) == ABI_ROW && rs_seek_state(db)?.0 - requests == full
+        let bytes = 0u64
+        let head: [u8; 4] = [0, 0, 0, 0]
+        assert rs_cell_int(refused, 0)? == 7
+        assert abi_column_bytes(refused, 1, false, mut head, mut bytes) == ABI_OK && bytes == 3000 && head[0] == 'z'
+        assert call_child(refused, .Reset) == ABI_OK
+        for h in [far, alone, refused] { assert call_child(h, .Finish) == ABI_OK }
+        // A four-page pool cannot hold the tree: descents that meet a cold page
+        // refuse untraced and mount, leaf repeats answer resident, all exactly.
+        rs_exec(db, "PRAGMA cache_size=4")?
+        let st = rs_prepare(db, "SELECT n, id FROM deep WHERE id=?1")?
+        let resident = 0u64
+        let mounted = 0u64
+        for k in 1..1502 {
+            if k == 700 { continue }
+            let rc = rs_step_either(db, st, k.to_i64(), mut resident, mut mounted)?
+            if k == 1501 { assert rc == ABI_DONE } else {
+                assert rc == ABI_ROW && rs_cell_int(st, 0)? == k.to_i64() * 2 && rs_cell_int(st, 1)? == k.to_i64()
+            }
+            assert call_child(st, .Reset) == ABI_OK
+        }
+        assert resident != 0 && mounted != 0
+        assert call_child(st, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+priv fn close_poisoned_statement(move st: Statement, mut db: Database) needs { std.sys.Fs } {
+    match Statement.finish(move st, mut db) {
+        .Closed | .Failed(.Io) => (),
+        .Failed(_) => assert false,
+        .WrongOwner(orphan) => { release_statement(move orphan); assert false }
+    }
+}
+
+test "native Statement shares range-buffer prefetch, invalidation, and mid-batch reset" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v INT); CREATE INDEX ix_k ON t(k); BEGIN;")?
+        {
+            let ins = db.prepare("INSERT INTO t VALUES(?1, ?2, ?3)")?
+            defer test_close_statement(move ins, mut db)
+            for i in 1i64..=60i64 {
+                ins.bind(1u32, .Int(i))?
+                ins.bind(2u32, .Int(i % 2i64))?
+                ins.bind(3u32, .Int(i * 10i64))?
+                assert ins.step(mut db)? is .Done
+                ins.reset(mut db)?
+            }
+        }
+        let _ = db.exec("COMMIT;")?
+
+        // 1. .Int2 range scan prefetches into rb_vals with rb_gate kept at 1,
+        //    survives a sibling reader, and flushes cleanly when mutation advances
+        //    or fast_paths drops mid-buffer.
+        {
+            let st = db.prepare("SELECT id, v FROM t WHERE id BETWEEN ?1 AND ?2")?
+            defer test_close_statement(move st, mut db)
+            st.bind(1u32, .Int(1))?
+            st.bind(2u32, .Int(40))?
+            assert st.step(mut db)? is .Row
+            assert st.column(0u32)? is .Int(1)
+            assert st.step(mut db)? is .Row
+            assert st.column(0u32)? is .Int(2)
+            assert st.rb_len > 4u32
+            assert st.rb_kind is .Int2
+            assert st.rb_gate == 1u64
+            assert st.step(mut db)? is .Row
+            assert st.column(0u32)? is .Int(3)
+            assert st.rb_pos == 1u32
+
+            {
+                let sib = db.prepare("SELECT v FROM t WHERE id = 50")?
+                defer test_close_statement(move sib, mut db)
+                assert sib.step(mut db)? is .Row
+                assert sib.column(0u32)? is .Int(500)
+                assert db.session.frame_owner == st.serial
+            }
+
+            // Non-mutating sibling read leaves the buffered batch valid.
+            assert st.step(mut db)? is .Row
+            assert st.column(0u32)? is .Int(4)
+            assert st.rb_pos == 2u32
+
+            // Mutation bump must refuse try_pop_range_buf_db and flush via slow path.
+            let saved_mut = db.session.pager.mutation
+            db.session.pager.mutation = Epoch { raw: saved_mut.raw + 1u64 }
+            assert !try_pop_range_buf_db(db, mut st)
+            assert st.step(mut db)? is .Row
+            assert st.column(0u32)? is .Int(5)
+            assert st.rb_len == 0u32
+            db.session.pager.mutation = saved_mut
+
+            // Re-fill, then drop fast_paths mid-buffer and drain remaining rows in order.
+            let expect: i64 = 6
+            let saw_refill = false
+            while st.step(mut db)? is .Row {
+                let .Int(id) = st.column(0u32)? else { fail Error.Corrupt }
+                let .Int(v) = st.column(1u32)? else { fail Error.Corrupt }
+                assert id == expect
+                assert v == expect * 10
+                if !saw_refill && st.rb_len > 2u32 && st.rb_pos == 1u32 {
+                    saw_refill = true
+                    db.session.pager.fast_paths = false
+                }
+                expect += 1
+            }
+            assert saw_refill
+            assert expect == 41
+            db.session.pager.fast_paths = true
+
+            // Mid-buffer reset clears rb_len and releases frame_owner.
+            st.reset(mut db)?
+            assert st.step(mut db)? is .Row
+            assert st.step(mut db)? is .Row
+            assert st.rb_len > 0u32
+            st.reset(mut db)?
+            assert st.rb_len == 0u32
+            assert db.session.frame_owner == 0u64
+        }
+
+        // 2. .IndexInt2 prefetch and exact row parity.
+        {
+            let ix = db.prepare("SELECT id, v FROM t WHERE k = ?1")?
+            defer test_close_statement(move ix, mut db)
+            ix.bind(1u32, .Int(1))?
+            let ix_sum: i64 = 0
+            let ix_cnt: u64 = 0
+            let saw_ix_buf = false
+            while ix.step(mut db)? is .Row {
+                if ix.rb_len > 0u32 && ix.rb_kind is .IndexInt2 && ix.rb_pos > 0u32 {
+                    saw_ix_buf = true
+                }
+                let .Int(v) = ix.column(1u32)? else { fail Error.Corrupt }
+                ix_sum += v
+                ix_cnt += 1
+            }
+            assert saw_ix_buf
+            assert ix_cnt == 30u64
+            assert ix_sum == 9000i64
+        }
+
+        // 3. .OrderInt2 prefetch and exact descending order.
+        {
+            let ord = db.prepare("SELECT id, v FROM t ORDER BY v DESC")?
+            defer test_close_statement(move ord, mut db)
+            let want: i64 = 60
+            let saw_ord_buf = false
+            while ord.step(mut db)? is .Row {
+                if ord.rb_len > 0u32 && ord.rb_kind is .OrderInt2 && ord.rb_pos > 0u32 {
+                    saw_ord_buf = true
+                }
+                let .Int(id) = ord.column(0u32)? else { fail Error.Corrupt }
+                assert id == want
+                want -= 1
+            }
+            assert saw_ord_buf
+            assert want == 0
+        }
+    }
+}
+
+test "native Statement shares bind, resident read, inline reset, fast DML, and owner checks" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let other = Database.open_memory_rw()?
+        defer Database.close(move other)
+        let _ = db.exec("CREATE TABLE u(id INTEGER PRIMARY KEY, v INT CHECK(v >= 0)); INSERT INTO u VALUES(1, 10), (2, 20), (3, 30);")?
+
+        // Int bind fast path updates retained byte accounting and validates state/index.
+        {
+            let pk = db.prepare("SELECT v FROM u WHERE id = ?1")?
+            defer test_close_statement(move pk, mut db)
+            pk.bind(1u32, OwnedVal.text("hello"))?
+            assert pk.retained == 5u64
+            pk.bind(1u32, .Int(2))?
+            assert pk.retained == 0u64
+            assert (try pk.bind(0u32, .Int(1))) is .Err(.Usage)
+            assert (try pk.bind(2u32, .Int(1))) is .Err(.Usage)
+
+            // Wrong-owner calls fail with Usage via leased_owner.
+            assert (try pk.step(mut other)) is .Err(.Usage)
+            assert (try pk.reset(mut other)) is .Err(.Usage)
+
+            // Resident point read + inline reset while parked on SingleRow.
+            assert pk.step(mut db)? is .Row
+            assert pk.state is .SingleRow
+            assert pk.column(0u32)? is .Int(20)
+            assert (try pk.bind(1u32, .Int(1))) is .Err(.Usage)
+            db.session.pager.err_ext = 19i32
+            pk.reset(mut db)?
+            assert pk.state is .Ready
+            assert pk.single is .Null
+            assert db.active_readers == 0u32
+            assert db.session.pager.err_ext == 0i32
+
+            // Second step finishes resident and clears stale pager error.
+            assert pk.step(mut db)? is .Row
+            db.session.pager.err_ext = 19i32
+            assert pk.step(mut db)? is .Done
+            assert db.session.pager.err_ext == 0i32
+            assert pk.step(mut db)? is .Done
+        }
+
+        // Resident range-sum aggregate parks on SingleRow and returns exact sum.
+        {
+            let rs = db.prepare("SELECT SUM(v) FROM u WHERE id BETWEEN ?1 AND ?2")?
+            defer test_close_statement(move rs, mut db)
+            rs.bind(1u32, .Int(1))?
+            rs.bind(2u32, .Int(3))?
+            assert rs.step(mut db)? is .Row
+            assert rs.state is .SingleRow
+            assert rs.column(0u32)? is .Int(60)
+            assert rs.step(mut db)? is .Done
+        }
+
+        // In-tx fast DML runs directly; constraint conflicts decline to .Fallback
+        // and preserve last_constraint_kind() through step_owned_in.
+        let _ = db.exec("BEGIN;")?
+        {
+            let ins = db.prepare("INSERT INTO u VALUES(?1, ?2)")?
+            defer test_close_statement(move ins, mut db)
+            assert ins.plan.fast is .Some
+            ins.bind(1u32, .Int(4))?
+            ins.bind(2u32, .Int(40))?
+            assert try_step_fast_dml(mut db, mut ins) is .Done
+            ins.reset(mut db)?
+            ins.bind(1u32, .Int(5))?
+            ins.bind(2u32, .Int(50))?
+            assert ins.step(mut db)? is .Done
+            ins.reset(mut db)?
+            ins.bind(1u32, .Int(4))?
+            ins.bind(2u32, .Int(99))?
+            assert (try ins.step(mut db)) is .Err(.Constraint)
+            let kind = db.last_constraint_kind()
+            assert kind is .Some(_)
+            assert (try ins.step(mut db)) is .Err(.Constraint)
+            assert db.last_constraint_kind() == kind
+            assert (try ins.reset(mut db)) is .Err(.Constraint)
+            assert db.last_constraint_kind() == kind
+            ins.bind(1u32, .Int(6))?
+            ins.bind(2u32, .Int(-1))?
+            assert (try ins.step(mut db)) is .Err(.Constraint)
+            assert (try ins.reset(mut db)) is .Err(.Constraint)
+        }
+        let _ = db.exec("COMMIT;")?
+
+        // Poisoned database still fails a Done statement with Error.Io.
+        {
+            let done_st = db.prepare("SELECT v FROM u WHERE id = 5")?
+            defer close_poisoned_statement(move done_st, mut db)
+            assert done_st.step(mut db)? is .Row
+            assert done_st.column(0u32)? is .Int(50)
+            assert done_st.step(mut db)? is .Done
+            db.session.pager.phase = .Poisoned
+            assert (try done_st.step(mut db)) is .Err(.Io)
+        }
+    }
+}
+
+priv layer UnlockFailFs: std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if how is .RangeUnlock {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, "unlock")
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+test "native Statement shares rollback-lock finish and clears stale error on poison" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-res-unlock-poison")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let db = Database.open_writer(path, dir)?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT UNIQUE); INSERT INTO t VALUES(1, 10);")?
+
+        let st = db.prepare("SELECT v FROM t WHERE id = ?1")?
+        defer close_poisoned_statement(move st, mut db)
+        st.bind(1u32, .Int(1))?
+        assert st.step(mut db)? is .Row
+        assert st.state is .SingleRow
+        assert db.active_readers == 1u32
+
+        // Fail a sibling autocommit insert with a UNIQUE violation while `st` holds the shared lock.
+        {
+            let ins = db.prepare("INSERT INTO t VALUES(2, 10)")?
+            defer {
+                match Statement.finish(move ins, mut db) {
+                    .Failed(.Constraint) | .Closed => (),
+                    .Failed(_) => assert false,
+                    .WrongOwner(orphan) => { release_statement(move orphan); assert false }
+                }
+            }
+            assert (try ins.step(mut db)) is .Err(.Constraint)
+        }
+        assert db.last_constraint_kind() == .Some(.Unique)
+        assert !in_transaction(db.session.pager)
+        assert pinned_rollback_read(db.session.pager)
+        assert db.session.pager.read_lock_held
+        assert db.active_readers == 1u32
+        assert db.active_serial == st.serial
+
+        // Unlock failure inside finish_single_rollback_ac poisons the pager and must clear stale err_ext.
+        let res = provide { UnlockFailFs } { try st.step(mut db) }
+        assert res is .Err(.Io)
+        assert db.session.pager.phase is .Poisoned
+        assert st.state is .Spent
+        assert db.last_constraint_kind() is .None
+        assert db.session.pager.err_primary == 0i32
+        assert db.session.pager.err_ext == 0i32
+    }
+}

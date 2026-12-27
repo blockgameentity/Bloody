@@ -1,0 +1,784 @@
+/// Sample-profile aggregation, symbolization, and folded-stack formatting.
+namespace blood.drive;
+
+// ---- aggregation & folded-stack serialization ---------------------------------------------------
+
+priv fn psamp_fmt_loc(file: str, line: u32) -> str {
+    if file != "" && line > 0u32 { "$file:$line" } else if file != "" { file.clone() } else { "" }
+}
+
+priv const PSAMP_CALLER_INDEX_THRESHOLD: u64 = 16u64
+
+priv fn psamp_fn_update_caller_at(mut acc: PsampFnAcc, i: u64, loc: str, count: u64) {
+    if loc != "" && (acc.caller_locs[i] == "" || (!acc.caller_locs[i].contains(":") && loc.contains(":"))) {
+        acc.caller_locs[i] = loc.clone()
+    }
+    acc.caller_counts[i] = profile_sat_add_u64(acc.caller_counts[i], count)
+}
+
+priv fn psamp_fn_add_caller(mut acc: PsampFnAcc, caller: str, loc: str, count: u64) {
+    for i in 0u64..acc.callers.len() {
+        if acc.callers[i] == caller {
+            psamp_fn_update_caller_at(mut acc, i, loc, count)
+            return
+        }
+    }
+    acc.callers.push(caller.clone())
+    acc.caller_locs.push(loc.clone())
+    acc.caller_counts.push(count)
+}
+
+/// Inserts or updates a caller entry using a lazy index once `acc.callers` reaches
+/// `PSAMP_CALLER_INDEX_THRESHOLD`, avoiding linear scans for functions with many callers while
+/// keeping `PsampFnAcc`'s layout unchanged and delegating smaller histograms to
+/// `psamp_fn_add_caller`.
+priv fn psamp_fn_add_caller_indexed(mut acc: PsampFnAcc, mut caller_idx: Map<str, u64>, caller: str, loc: str, count: u64) {
+    let n = acc.callers.len()
+    if caller_idx.len() == 0u64 && n < PSAMP_CALLER_INDEX_THRESHOLD {
+        psamp_fn_add_caller(mut acc, caller, loc, count)
+        return
+    }
+    if caller_idx.len() == 0u64 {
+        caller_idx.reserve(n + 1u64)
+        for i in 0u64..n {
+            if caller_idx.get_cloned_str(acc.callers[i]) is .None {
+                caller_idx.insert_str_view(acc.callers[i], i)
+            }
+        }
+    }
+    if caller_idx.get_cloned_str(caller) is .Some(i) {
+        psamp_fn_update_caller_at(mut acc, i, loc, count)
+        return
+    }
+    acc.callers.push(caller.clone())
+    acc.caller_locs.push(loc.clone())
+    acc.caller_counts.push(count)
+    caller_idx.insert_str_view(caller, n)
+}
+
+priv fn psamp_fn_callers(acc: PsampFnAcc) -> Vec<ProfileSampleCaller> {
+    let n = acc.callers.len()
+    if n == 0u64 { return [] }
+    let total = 0u64
+    for i in 0u64..n { total = profile_sat_add_u64(total, acc.caller_counts[i]) }
+    let ord = blood.sort_order<PsampCallerOrder>([
+        PsampCallerOrder { inv_count: std.u64.MAX - acc.caller_counts[i], fn_name: acc.callers[i].clone(), loc: acc.caller_locs[i].clone() }
+        for i in 0u64..n
+    ])
+    let out: Vec<ProfileSampleCaller> = []
+    for idx in ord {
+        let cnt = acc.caller_counts[idx]
+        out.push(ProfileSampleCaller {
+            fn_name: acc.callers[idx].clone(),
+            loc: acc.caller_locs[idx].clone(),
+            count: cnt,
+            pct: psamp_pct(cnt, total),
+        })
+    }
+    out
+}
+
+/// Serializes `folded_counts` in deterministic lexicographic order as `root;...;leaf <count>\n`.
+pub fn prof_sample_format_folded(counts: Map<str, u64>) -> str {
+    let keys: Vec<str> = []
+    for (k, v) in counts.entries() {
+        if v > 0u64 { keys.push(k.clone()) }
+    }
+    if keys.len() == 0u64 { return "" }
+    let ord = blood.sort_order<str>(keys)
+    let buf = ""
+    for idx in ord {
+        let k = keys[idx].clone()
+        let v = counts.get_cloned_str(k) ?? 0u64
+        buf.push("$k $v\n")
+    }
+    buf
+}
+
+/// Demangled symbol of the `@inline(never)` idle-park frame in `std/rt/sync.blood` shared by
+/// `pool_rescue_loop` and `pool_rescue_minimal_loop` (excluding `pool_rescue_backoff_sleep`).
+priv const POOL_RESCUE_IDLE_PARK_SYM: str = "std.rt.pool_rescue_idle_park"
+
+/// Whether a root-to-leaf demangled stack from macOS `/usr/bin/sample` ends in a Darwin
+/// `os_sync_wait_on_address{,_with_timeout}` -> `__ulock_wait2` wait with at least one caller
+/// frame above it.
+priv fn ends_with_darwin_sync_wait(names: Vec<str>) -> bool {
+    let n = names.len()
+    if n < 3 || names[n - 1] != "__ulock_wait2" { return false }
+    let waiter = names[n - 2]
+    waiter == "os_sync_wait_on_address" || waiter == "os_sync_wait_on_address_with_timeout"
+}
+
+/// Report note emitted when the macOS `sample` backend excludes parked `PoolTasks` rescue-thread
+/// samples during aggregation.
+priv fn idle_pool_rescue_note(excluded: u64) -> Option<str> {
+    if excluded == 0 { return .None }
+    let noun = if excluded == 1 { "sample" } else { "samples" }
+    .Some("excluded $excluded idle PoolTasks rescue-thread $noun")
+}
+
+/// Aggregates parsed stacks, optional external symbolizer frames, and `ProfK2Labels` into a
+/// deterministically sorted `ProfileSamples` plus folded-stack text. For the macOS `sample`
+/// backend, excludes idle-parked `PoolTasks` rescue-thread stacks (`std.rt.pool_rescue_idle_park`
+/// waiting in `os_sync_wait_on_address{,_with_timeout}` -> `__ulock_wait2`) from the totals,
+/// tables, and folded output.
+pub fn prof_sample_aggregate(
+    parsed: ProfSampleParsed,
+    event: str,
+    backend: str,
+    symbolizer: str,
+    sym_map: Map<u64, Vec<ProfSymLoc>>,
+    labels: Map<str, (str, str)>,
+    bin_base: str,
+    filter: str,
+    want_lines: bool,
+    limit: u64,
+    folded_path: Option<str>,
+) -> (ProfileSamples, str) {
+    let (sp, folded_text, _) = aggregate_samples(parsed, event, backend, symbolizer, sym_map, labels, bin_base, filter, want_lines, limit, folded_path)
+    (sp, folded_text)
+}
+
+/// Shared implementation of [[prof_sample_aggregate]] that also returns the saturating count of
+/// excluded idle-parked `PoolTasks` rescue-thread samples (`0` on non-`sample` backends).
+priv fn aggregate_samples(
+    parsed: ProfSampleParsed,
+    event: str,
+    backend: str,
+    symbolizer: str,
+    sym_map: Map<u64, Vec<ProfSymLoc>>,
+    labels: Map<str, (str, str)>,
+    bin_base: str,
+    filter: str,
+    want_lines: bool,
+    limit: u64,
+    folded_path: Option<str>,
+) -> (ProfileSamples, str, u64) {
+    let total = parsed.total_samples
+    let kept: u64 = 0
+    let excluded: u64 = 0
+    let mapped = 0u64
+    let want_folded = folded_path is Option.Some
+    let fn_acc: Vec<PsampFnAcc> = []
+    let caller_idxs: Vec<Map<str, u64>> = []
+    let fn_idx = Map.new<str, u64>()
+    let line_acc: Vec<PsampLineAcc> = []
+    let line_idx = Map.new<str, u64>()
+    let folded = Map.new<str, u64>()
+    let inline_expanded = psamp_backend_expands_inlines(backend)
+    let drop_idle_rescue = backend == "sample"
+
+    for st in parsed.stacks {
+        if st.count == 0u64 || st.frames.len() == 0u64 { continue }
+        let names: Vec<str> = []
+        let saw_idle_park = false
+        let keys: Vec<str> = []
+        let raws: Vec<str> = []
+        let files: Vec<str> = []
+        let lnos: Vec<u32> = []
+        let cols: Vec<u32> = []
+        let inlined_from: Vec<Option<str>> = []
+        let leaf_fi = psamp_stack_leaf_index(st.frames, backend)
+        let skip_inline_addr = 0u64
+        for fi in 0u64..st.frames.len() {
+            let fr = st.frames[fi]
+            if skip_inline_addr != 0u64 {
+                if psamp_is_perf_inline_child(fr, skip_inline_addr) { continue }
+                skip_inline_addr = 0u64
+            }
+            let (dem_name, dem_file) = prof_sample_demangle(fr.raw_sym, labels)
+            let base_file = if fr.file != "" { fr.file.clone() } else { dem_file }
+            let need_sym = (want_lines && (!inline_expanded || fr.file == "" || fr.line == 0u32)) || psamp_is_unresolved(dem_name)
+            let use_sym = fr.addr != 0u64 && psamp_module_matches_bin(fr.module, bin_base) && need_sym
+            let sym_addr = psamp_frame_sym_addr(fr.addr, fi == leaf_fi, backend)
+            let sym_opt: Option<Vec<ProfSymLoc>> = if use_sym { sym_map.get_cloned(sym_addr) } else { Option.None }
+            let has_inline_child = backend == "perf" && fr.module != "" && fi + 1u64 < st.frames.len() && psamp_is_perf_inline_child(st.frames[fi + 1u64], fr.addr)
+            if sym_opt is .Some(locs) && locs.len() > 0u64 && (!has_inline_child || (want_lines && locs.len() > 1u64)) {
+                // `locs` is innermost-first; push outermost-to-innermost onto the root-to-leaf stack.
+                let outer_name: Option<str> = if locs.len() > 1u64 {
+                    let onm = prof_sample_demangle(locs[1u64].fn_name.clone(), labels).0
+                    if !psamp_is_unresolved(onm) { Option.Some(onm) } else { Option.None }
+                } else { Option.None }
+                let expand = want_lines && locs.len() > 1u64
+                if expand {
+                    if backend == "perf" { skip_inline_addr = fr.addr }
+                    let li = locs.len()
+                    while li > 0u64 {
+                        li -= 1u64
+                        let l = locs[li]
+                        let (sn, sf) = prof_sample_demangle(l.fn_name, labels)
+                        let nm = if !psamp_is_unresolved(sn) { sn } else { dem_name.clone() }
+                        let raw_id = if !psamp_is_unresolved(l.fn_name) { l.fn_name.clone() } else { fr.raw_sym.clone() }
+                        let fl = if l.file != "" { l.file.clone() } else if sf != "" { sf } else { base_file.clone() }
+                        names.push(nm)
+                        keys.push(psamp_sym_key(raw_id))
+                        raws.push(raw_id)
+                        files.push(fl)
+                        lnos.push(l.line)
+                        cols.push(l.col)
+                        let inl: Option<str> = if li == 0u64 { outer_name.clone() } else { Option<str>.None }
+                        inlined_from.push(inl)
+                    }
+                } else {
+                    let l0 = locs[0u64]
+                    let (sn, sf) = prof_sample_demangle(l0.fn_name, labels)
+                    let has_l0_loc = l0.file != "" && l0.line > 0u32
+                    let take_l0_sym = has_l0_loc || psamp_is_unresolved(dem_name)
+                    let nm = if take_l0_sym && !psamp_is_unresolved(sn) { sn } else { dem_name.clone() }
+                    let raw_id = if take_l0_sym && !psamp_is_unresolved(l0.fn_name) { l0.fn_name.clone() } else { fr.raw_sym.clone() }
+                    let fl = if has_l0_loc { l0.file.clone() } else if fr.file != "" && fr.line > 0u32 { fr.file.clone() } else if l0.file != "" { l0.file.clone() } else if sf != "" { sf } else { base_file }
+                    let ln = if has_l0_loc { l0.line } else if fr.file != "" && fr.line > 0u32 { fr.line } else { l0.line }
+                    let cl = if has_l0_loc { l0.col } else if fr.file != "" && fr.line > 0u32 { fr.col } else { l0.col }
+                    if drop_idle_rescue && !saw_idle_park && locs.len() > 1 {
+                        // `atos -i` returns inline chains for unresolved frames even without
+                        // `--lines`; scan outer frames so an inlined park wrapper does not hide
+                        // `std.rt.pool_rescue_idle_park` without expanding displayed stacks.
+                        for li in 1..locs.len() {
+                            if prof_sample_demangle(locs[li].fn_name, labels).0 == POOL_RESCUE_IDLE_PARK_SYM {
+                                saw_idle_park = true
+                                break
+                            }
+                        }
+                    }
+                    names.push(nm)
+                    keys.push(psamp_sym_key(raw_id))
+                    raws.push(raw_id)
+                    files.push(fl)
+                    lnos.push(ln)
+                    cols.push(cl)
+                    inlined_from.push(outer_name)
+                }
+            } else {
+                names.push(dem_name)
+                keys.push(psamp_sym_key(fr.raw_sym))
+                raws.push(fr.raw_sym.clone())
+                files.push(base_file)
+                lnos.push(fr.line)
+                cols.push(fr.col)
+                inlined_from.push(Option.None)
+            }
+        }
+        if names.len() == 0u64 { continue }
+        if drop_idle_rescue && ends_with_darwin_sync_wait(names) && (saw_idle_park || names.contains(POOL_RESCUE_IDLE_PARK_SYM)) {
+            excluded = profile_sat_add_u64(excluded, st.count)
+            continue
+        }
+        kept = profile_sat_add_u64(kept, st.count)
+        let leaf_i = names.len() - 1u64
+        let leaf_nm = names[leaf_i].clone()
+        let leaf_key = keys[leaf_i].clone()
+        let leaf_raw = raws[leaf_i].clone()
+        if !psamp_is_unresolved(leaf_nm) { mapped = profile_sat_add_u64(mapped, st.count) }
+
+        let seen = Set.new<str>()
+        for i in 0u64..names.len() {
+            let nm = names[i].clone()
+            let sk = keys[i].clone()
+            let idx = match fn_idx.get_cloned_str(sk) {
+                .Some(ix) => ix
+                .None => {
+                    let ix = fn_acc.len()
+                    fn_idx.insert_str_view(sk, ix)
+                    fn_acc.push(PsampFnAcc { sym_key: sk.clone(), raw_sym: raws[i].clone(), fn_name: nm, file: files[i].clone(), line: lnos[i], self_samples: 0u64, incl_samples: 0u64, callers: [], caller_locs: [], caller_counts: [] })
+                    caller_idxs.push(Map.new<str, u64>())
+                    ix
+                }
+            }
+            if fn_acc[idx].line == 0u32 && lnos[i] > 0u32 && files[i] != "" {
+                fn_acc[idx].file = files[i].clone()
+                fn_acc[idx].line = lnos[i]
+            } else if fn_acc[idx].file == "" && files[i] != "" {
+                fn_acc[idx].file = files[i].clone()
+            }
+            if seen.insert(sk) {
+                fn_acc[idx].incl_samples = profile_sat_add_u64(fn_acc[idx].incl_samples, st.count)
+            }
+            if i == leaf_i {
+                fn_acc[idx].self_samples = profile_sat_add_u64(fn_acc[idx].self_samples, st.count)
+                if leaf_i > 0u64 {
+                    let ci = leaf_i - 1u64
+                    psamp_fn_add_caller_indexed(mut fn_acc[idx], mut caller_idxs[idx], names[ci], psamp_fmt_loc(files[ci], lnos[ci]), st.count)
+                }
+            }
+        }
+
+        if want_lines && files[leaf_i] != "" && lnos[leaf_i] > 0u32 {
+            let lf = files[leaf_i].clone()
+            let ll = lnos[leaf_i]
+            let lc = cols[leaf_i]
+            let inl = inlined_from[leaf_i].clone()
+            let inl_s = inl.clone() ?? ""
+            let lkey = "$leaf_key\n$lf\n$ll\n$lc\n$inl_s"
+            match line_idx.get_cloned_str(lkey) {
+                .Some(ix) => {
+                    line_acc[ix].samples = profile_sat_add_u64(line_acc[ix].samples, st.count)
+                }
+                .None => {
+                    let ix = line_acc.len()
+                    line_idx.insert(lkey, ix)
+                    line_acc.push(PsampLineAcc { raw_sym: leaf_raw, fn_name: leaf_nm, file: lf, line: ll, col: lc, inlined_into: inl, samples: st.count })
+                }
+            }
+        }
+
+        if want_folded {
+            let san: Vec<str> = [psamp_sanitize_folded_frame(n) for n in names]
+            let fkey = std.text.join(san, ";")
+            let prev = folded.get_cloned_str(fkey) ?? 0u64
+            folded.insert(fkey, profile_sat_add_u64(prev, st.count))
+        }
+    }
+
+    if excluded > 0 {
+        total = std.num.max(psamp_sat_sub(parsed.total_samples, excluded), kept)
+    }
+
+    let kept_fns: Vec<u64> = []
+    for i in 0u64..fn_acc.len() {
+        let a = fn_acc[i]
+        if filter == "" || a.fn_name.contains(filter) || a.raw_sym.contains(filter) {
+            kept_fns.push(i)
+        }
+    }
+    let fn_ord = blood.sort_order<PsampFnOrder>([
+        PsampFnOrder { inv_self: std.u64.MAX - fn_acc[k].self_samples, inv_incl: std.u64.MAX - fn_acc[k].incl_samples, name: fn_acc[k].fn_name.clone(), sym_key: fn_acc[k].sym_key.clone() }
+        for k in kept_fns
+    ])
+    let fcap = prof_cap_limit(fn_ord.len(), limit)
+    let hot_fns: Vec<ProfileSampledFn> = []
+    for i in 0u64..fcap {
+        let a = fn_acc[kept_fns[fn_ord[i]]]
+        let callers = psamp_fn_callers(a)
+        let top_caller: Option<str> = if callers.len() > 0u64 { Option.Some(callers[0u64].fn_name.clone()) } else { Option.None }
+        hot_fns.push(ProfileSampledFn {
+            fn_name: a.fn_name.clone(),
+            file: a.file.clone(),
+            line: a.line,
+            samples: a.self_samples,
+            incl_samples: a.incl_samples,
+            self_pct: psamp_pct(a.self_samples, total),
+            incl_pct: psamp_pct(a.incl_samples, total),
+            est_insns: Option.None,
+            top_caller,
+            callers,
+        })
+    }
+
+    let hot_lines: Vec<ProfileHotLine> = []
+    if want_lines {
+        let kept_lines: Vec<u64> = []
+        for i in 0u64..line_acc.len() {
+            let a = line_acc[i]
+            if filter == "" || a.fn_name.contains(filter) || a.raw_sym.contains(filter) {
+                kept_lines.push(i)
+            }
+        }
+        let ln_ord = blood.sort_order<PsampLineOrder>([
+            PsampLineOrder { inv_samples: std.u64.MAX - line_acc[k].samples, file: line_acc[k].file.clone(), line: line_acc[k].line, col: line_acc[k].col, name: line_acc[k].fn_name.clone() }
+            for k in kept_lines
+        ])
+        let lcap = prof_cap_limit(ln_ord.len(), limit)
+        for i in 0u64..lcap {
+            let a = line_acc[kept_lines[ln_ord[i]]]
+            hot_lines.push(ProfileHotLine {
+                fn_name: a.fn_name.clone(),
+                file: a.file.clone(),
+                line: a.line,
+                col: a.col,
+                inlined_into: a.inlined_into.clone(),
+                samples: a.samples,
+                self_pct: psamp_pct(a.samples, total),
+            })
+        }
+    }
+
+    let folded_text = if want_folded { prof_sample_format_folded(folded) } else { "" }
+    let sp = ProfileSamples {
+        event: event.clone(),
+        freq_hz: parsed.freq_hz,
+        total_samples: total,
+        mapped_samples: mapped,
+        lost: parsed.lost,
+        symbolizer: symbolizer.clone(),
+        hot_fns,
+        hot_lines,
+        backend: Option.Some(backend.clone()),
+        folded: folded_path.clone(),
+    }
+    (sp, folded_text, excluded)
+}
+
+// ---- subprocess & filesystem helpers ------------------------------------------------------------
+
+fn psamp_run_cmd(prog: str, args: Vec<str>, env_opt: Option<Vec<str>>, timeout_ns: u64, null_out: bool) -> Result<std.sys.Output, std.sys.IoError> needs { std.sys.Process } {
+    if !prof_asm_arg_safe(prog) {
+        return Result.Err(std.sys.io(std.sys.IoKind.Invalid, prog))
+    }
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if env_opt is .Some(ev) { cmd.env = Option.Some(ev.clone()) }
+    if null_out { cmd.stdout = std.sys.Stream.Null }
+    cmd.timeout_ns = timeout_ns
+    try {
+        Result.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        err => Result.Err(err)
+    }
+}
+
+fn psamp_lstat_regular_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    if path == "" { return .None }
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind is std.sys.FileKind.File { Option.Some(st.len) } else { Option.None }
+}
+
+fn psamp_file_elf_pie_load_addr(path: str, mapped_base: u64, pgoff: u64, map_len: u64) -> u64 needs { std.sys.Fs } {
+    if path == "" { return 0u64 }
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)? } catch { std.sys.IoError { .. } => return 0u64 }
+    defer std.sys.Fs.close_quiet(move fd)
+    let ehdr = std.bytes.Bytes.with_capacity(64u64)
+    let n = try { std.sys.Fs.read_at(fd, 0u64, 64u64, mut ehdr)? } catch { std.sys.IoError { .. } => return 0u64 }
+    if n < 18u64 || !prof_sample_elf_is_pie_bytes(ehdr.view_of()) { return 0u64 }
+    if mapped_base == 0u64 || n < 64u64 || ehdr.view_of()[4u64] != 2u8 { return mapped_base }
+    let phoff = std.bytes.load_u64_le(ehdr.view_of(), 32u64)
+    let phent = psamp_u16_le(ehdr.view_of(), 54u64)
+    let phnum = psamp_u16_le(ehdr.view_of(), 56u64)
+    if phoff == 0u64 || phent < 56u64 || phnum == 0u64 || phnum > PROFILE_SAMPLE_MAX_PHDR_BYTES / phent {
+        return mapped_base
+    }
+    let ph_bytes = phnum * phent
+    if phoff > std.sys.MAX_FILE_LEN || ph_bytes > std.sys.MAX_FILE_LEN - phoff {
+        return mapped_base
+    }
+    let phdrs = std.bytes.Bytes.with_capacity(ph_bytes)
+    let pn = try { std.sys.Fs.read_at(fd, phoff, ph_bytes, mut phdrs)? } catch { std.sys.IoError { .. } => return mapped_base }
+    if pn < phent { return mapped_base }
+    prof_sample_elf_pie_load_bias(ehdr.view_of(), phdrs.view_of(), mapped_base, pgoff, map_len) ?? 0u64
+}
+
+fn psamp_read_output_lossy(tool: str, path: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let mib = if max_bytes >= 1_048_576u64 { max_bytes / 1_048_576u64 } else { 1u64 }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match st_res {
+        Result.Err(err) => {
+            if err.kind is std.sys.IoKind.NotFound {
+                return Result.Err("$tool produced no readable output file")
+            }
+            let msg = err.kind.message()
+            return Result.Err("$tool: cannot stat output file: $msg")
+        }
+        Result.Ok(st) => {
+            if !(st.kind is std.sys.FileKind.File) {
+                return Result.Err("$tool: output path is not a regular file")
+            }
+            if st.len > max_bytes {
+                return Result.Err("$tool: output exceeded capture limit ($mib MiB)")
+            }
+        }
+    }
+    let rd_res: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded(path, max_bytes)
+    match rd_res {
+        Result.Err(err) => {
+            if prof_asm_is_efbig(err) || err.kind is std.sys.IoKind.Invalid {
+                let st2: Option<std.sys.Stat> = (try std.sys.Fs.stat(path)).ok()
+                if st2 is .Some(s) && !(s.kind is std.sys.FileKind.File) {
+                    return Result.Err("$tool: output path is not a regular file")
+                }
+                return Result.Err("$tool: output exceeded capture limit ($mib MiB)")
+            }
+            Result.Err(prof_sample_fmt_io_error(tool, err))
+        }
+        Result.Ok(bytes) => {
+            Result.Ok(std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move bytes)))
+        }
+    }
+}
+
+fn psamp_check_regular_or_missing(path: str, what: str) -> Option<str> needs { std.sys.Fs } {
+    if !prof_sample_path_valid(path) {
+        return .Some("cannot write $what: invalid path")
+    }
+    let st_opt: Option<std.sys.Stat> = (try std.sys.Fs.stat(path)).ok()
+    if st_opt is .Some(st) {
+        if !(st.kind is std.sys.FileKind.File) {
+            return .Some("cannot write $what to '$path': target is not a regular file")
+        }
+    }
+    Option.None
+}
+
+fn psamp_write_folded(path: str, text: str) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    if psamp_check_regular_or_missing(path, "folded stacks") is .Some(why) {
+        return .Some(why)
+    }
+    let res: Option<i32> = try {
+        std.fs_ops.ensure_parent(path)?
+        let raw = std.bytes.of_str(text)
+        std.fs_ops.write_atomic(path, raw.view_of())?
+        Option.None
+    } catch {
+        std.os.Errno { code } => Option.Some(code)
+    }
+    match res {
+        .Some(ec) => Option.Some("cannot write folded stacks to '$path' (errno $ec)")
+        .None => Option.None
+    }
+}
+
+fn psamp_wait_pid_blocking(pid: i32) -> std.sys.Exit needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return std.sys.Exit.Unknown }
+    if pid <= 0i32 { return std.sys.Exit.Unknown }
+    provide { std.sys.ProcSys } {
+        let st = std.sys.SpawnStatus { value: 0i32 }
+        loop {
+            let r: Result<i32, std.os.Errno> = try std.sys.ProcSys.wait(pid, mut st, 0i32)
+            match r {
+                Result.Ok(value) => break if value < 0i32 { std.sys.Exit.Unknown } else { std.sys.wait_exit(st.value) }
+                Result.Err(error) => {
+                    if error.code == std.os.EINTR { continue }
+                    break std.sys.Exit.Unknown
+                }
+            }
+        }
+    }
+}
+
+fn psamp_try_reap_nonblock(pid: i32) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return false }
+    if pid <= 0i32 { return false }
+    provide { std.sys.ProcSys } {
+        let st = std.sys.SpawnStatus { value: 0i32 }
+        loop {
+            let r: Result<i32, std.os.Errno> = try std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)
+            match r {
+                Result.Ok(value) => break value == pid
+                Result.Err(error) => {
+                    if error.code == std.os.EINTR { continue }
+                    break false
+                }
+            }
+        }
+    }
+}
+
+fn psamp_kill_and_reap(pid: i32, grouped: bool) needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return }
+    if pid <= 0i32 { return }
+    provide { std.sys.ProcSys } {
+        let killed_grp = grouped && std.sys.ProcSys.kill(0i32 - pid, std.sys.SIGKILL) == 0i32
+        if !killed_grp {
+            let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+        }
+    }
+    let _ = psamp_wait_pid_blocking(pid)
+}
+
+fn psamp_wait_pid_bounded(pid: i32, max_ms: u64, grouped: bool) -> std.sys.Exit needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return std.sys.Exit.Unknown }
+    if pid <= 0i32 { return std.sys.Exit.Unknown }
+    let deadline = profile_sat_add_u64(std.perf.now_ns(), max_ms * 1_000_000u64)
+    let st = std.sys.SpawnStatus { value: 0i32 }
+    loop {
+        let r: Result<i32, std.os.Errno> = provide { std.sys.ProcSys } { try std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG) }
+        match r {
+            Result.Ok(value) => {
+                if value == pid { return std.sys.wait_exit(st.value) }
+                if value < 0i32 { return std.sys.Exit.Unknown }
+            }
+            Result.Err(error) => {
+                if error.code == std.os.EINTR { continue }
+                return std.sys.Exit.Unknown
+            }
+        }
+        if std.perf.now_ns() >= deadline {
+            psamp_kill_and_reap(pid, grouped)
+            return std.sys.Exit.Unknown
+        }
+        let _ = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(10_000i32) }
+    }
+}
+
+/// Runs `dsymutil <bin> -o <bin>.dSYM` on macOS when available (non-fatal warning on miss/fail).
+pub fn prof_sample_run_dsymutil(bin: str) -> (Option<str>, Option<str>) needs { std.os.Libc, std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return (Option.None, Option.None) }
+    let .Some(tool) = blood.drive_core.find_host_tool("dsymutil", blood.drive_core.ToolKind.Plain) else {
+        let hint = blood.drive_core.host_tool_install_hint_for(1u8, "dsymutil")
+        return (Option.None, Option.Some("dsymutil not found: $hint (macOS line info may be incomplete)"))
+    }
+    let dsym = "$bin.dSYM"
+    let args: Vec<str> = [prof_sample_safe_path(bin), "-o", prof_sample_safe_path(dsym)]
+    match psamp_run_cmd(tool, args, Option.None, 120_000_000_000u64, false) {
+        Result.Ok(out) => {
+            if out.status is std.sys.Exit.Code { code: 0u8 } {
+                (Option.Some(dsym), Option.None)
+            } else {
+                let why = prof_asm_fmt_exit_error("dsymutil", out.status, out.stderr)
+                (Option.None, Option.Some("dsymutil warning: $why"))
+            }
+        }
+        Result.Err(err) => {
+            let why = prof_sample_fmt_io_error("dsymutil", err)
+            (Option.None, Option.Some("dsymutil warning: $why"))
+        }
+    }
+}
+
+/// External symbolizer seam: batches deduplicated sorted addresses into `atos` (macOS) or
+/// `llvm-symbolizer` / `addr2line` (Linux). Returns `(symbolizer_name, resolved_map, warning)`.
+pub fn prof_symbolize_addrs(
+    bin_path: str,
+    dsym_path: Option<str>,
+    arch: str,
+    load_addr: u64,
+    addrs: Vec<u64>,
+    cc_path: str,
+) -> (str, Map<u64, Vec<ProfSymLoc>>, Option<str>) needs { std.os.Libc, std.sys.Process } {
+    let resolved = Map.new<u64, Vec<ProfSymLoc>>()
+    if addrs.len() == 0u64 { return ("none", resolved, Option.None) }
+    let ord = blood.sort_order<u64>(addrs)
+    let uniq: Vec<u64> = []
+    for idx in ord {
+        let a = addrs[idx]
+        if a != 0u64 && (uniq.len() == 0u64 || uniq[uniq.len() - 1u64] != a) { uniq.push(a) }
+    }
+    if uniq.len() == 0u64 { return ("none", resolved, Option.None) }
+    let host_os = std.os.target_os()
+    let warn: Option<str> = Option.None
+
+    if host_os == 1u8 {
+        let .Some(atos) = blood.drive_core.find_host_tool("atos", blood.drive_core.ToolKind.Plain) else {
+            let hint = blood.drive_core.host_tool_install_hint_for(1u8, "atos")
+            return ("none", resolved, Option.Some("atos not found: $hint"))
+        }
+        let img = match dsym_path { .Some(d) => d, .None => bin_path }
+        let safe_img = prof_sample_safe_path(img)
+        let off = 0u64
+        while off < uniq.len() {
+            let end = if off + PROFILE_SAMPLE_SYM_CHUNK < uniq.len() { off + PROFILE_SAMPLE_SYM_CHUNK } else { uniq.len() }
+            let chunk: Vec<u64> = [uniq[i] for i in off..end]
+            let args: Vec<str> = ["-o", safe_img.clone(), "-arch", arch.clone()]
+            if load_addr > 0u64 {
+                args.push("-l")
+                args.push(prof_hex_u64(load_addr))
+            }
+            args.push("-fullPath")
+            args.push("-i")
+            args.push("-d")
+            args.push(PROFILE_SAMPLE_ATOS_DELIM.clone())
+            for a in chunk { args.push(prof_hex_u64(a)) }
+            match psamp_run_cmd(atos, args, Option.None, 60_000_000_000u64, false) {
+                Result.Ok(out) => {
+                    if out.status is std.sys.Exit.Code { code: 0u8 } {
+                        if prof_sample_parse_atos(out.stdout, chunk) is .Some(parsed) {
+                            for (k, v) in parsed.entries() { resolved.insert(k, v.clone()) }
+                        } else if warn is .None {
+                            warn = Option.Some("atos output did not match requested address count")
+                        }
+                    } else if warn is .None {
+                        warn = Option.Some(prof_asm_fmt_exit_error("atos", out.status, out.stderr))
+                    }
+                }
+                Result.Err(err) => {
+                    if warn is .None { warn = Option.Some(prof_sample_fmt_io_error("atos", err)) }
+                }
+            }
+            off = end
+        }
+        return ("atos", resolved, warn)
+    }
+
+    if host_os == 0u8 {
+        let (tool_name, tool_path, is_llvm): (str, str, bool) = match blood.drive_core.find_host_tool_for_cc("llvm-symbolizer", blood.drive_core.ToolKind.Llvm, cc_path) {
+            .Some(p) => ("llvm-symbolizer", p, true)
+            .None => match blood.drive_core.find_host_tool("addr2line", blood.drive_core.ToolKind.Plain) {
+                .Some(p) => ("addr2line", p, false)
+                .None => {
+                    let hint = blood.drive_core.host_tool_install_hint_for(0u8, "llvm-symbolizer")
+                    return ("none", resolved, Option.Some("no symbolizer found (llvm-symbolizer/addr2line): $hint"))
+                }
+            }
+        }
+        let safe_bin = prof_sample_safe_path(bin_path)
+        let off = 0u64
+        while off < uniq.len() {
+            let end = if off + PROFILE_SAMPLE_SYM_CHUNK < uniq.len() { off + PROFILE_SAMPLE_SYM_CHUNK } else { uniq.len() }
+            let rel_chunk: Vec<u64> = []
+            for i in off..end {
+                if prof_sample_adjust_pie_addr(uniq[i], load_addr, load_addr > 0u64) is .Some(ra) {
+                    rel_chunk.push(ra)
+                }
+            }
+            off = end
+            if rel_chunk.len() == 0u64 { continue }
+            let args: Vec<str> = if is_llvm {
+                ["-e", safe_bin.clone(), "-a", "--inlining=true", "--output-style=LLVM"]
+            } else {
+                ["-e", safe_bin.clone(), "-a", "-f", "-i", "-C"]
+            }
+            for a in rel_chunk { args.push(prof_hex_u64(a)) }
+            match psamp_run_cmd(tool_path, args, Option.None, 60_000_000_000u64, false) {
+                Result.Ok(out) => {
+                    if out.status is std.sys.Exit.Code { code: 0u8 } {
+                        let parsed = prof_sample_parse_gnu_sym(out.stdout, rel_chunk)
+                        for (k, v) in parsed.entries() {
+                            resolved.insert(profile_sat_add_u64(k, load_addr), v.clone())
+                        }
+                    } else if warn is .None {
+                        warn = Option.Some(prof_asm_fmt_exit_error(tool_name, out.status, out.stderr))
+                    }
+                }
+                Result.Err(err) => {
+                    if warn is .None { warn = Option.Some(prof_sample_fmt_io_error(tool_name, err)) }
+                }
+            }
+        }
+        return (tool_name, resolved, warn)
+    }
+
+    ("none", resolved, Option.None)
+}
+
+fn psamp_backend_expands_inlines(backend: str) -> bool {
+    backend == "xctrace"
+}
+
+fn psamp_frame_sym_addr(addr: u64, is_leaf: bool, backend: str) -> u64 {
+    if !is_leaf && (backend == "perf" || backend == "sample") && addr > 1u64 {
+        addr - 1u64
+    } else {
+        addr
+    }
+}
+
+fn psamp_is_perf_inline_child(fr: ProfSampleFrame, addr: u64) -> bool {
+    addr != 0u64 && fr.inlined && fr.module == "" && fr.addr == addr
+}
+
+/// Index of the sampled leaf PC frame, stepping past any trailing DSO-less `(inlined)` frames
+/// emitted by pre-expanded `perf script` output at the same PC.
+fn psamp_stack_leaf_index(frames: Vec<ProfSampleFrame>, backend: str) -> u64 {
+    let last_fi = frames.len() - 1u64
+    if backend != "perf" { return last_fi }
+    let leaf_addr = frames[last_fi].addr
+    if !psamp_is_perf_inline_child(frames[last_fi], leaf_addr) { return last_fi }
+    let i = last_fi
+    while i > 0u64 && psamp_is_perf_inline_child(frames[i], leaf_addr) { i -= 1u64 }
+    if frames[i].addr == leaf_addr && frames[i].module != "" { i } else { last_fi }
+}
+
+fn psamp_collect_target_addrs(parsed: ProfSampleParsed, bin_base: str, backend: str, want_lines: bool) -> Vec<u64> {
+    let inline_expanded = psamp_backend_expands_inlines(backend)
+    let addrs: Vec<u64> = []
+    for st in parsed.stacks {
+        if st.frames.len() == 0u64 { continue }
+        let leaf_fi = psamp_stack_leaf_index(st.frames, backend)
+        for fi in 0u64..st.frames.len() {
+            let fr = st.frames[fi]
+            if fr.addr == 0u64 { continue }
+            if !psamp_module_matches_bin(fr.module, bin_base) { continue }
+            let need = (want_lines && (!inline_expanded || fr.file == "" || fr.line == 0u32)) || psamp_is_unresolved(fr.raw_sym)
+            if need { addrs.push(psamp_frame_sym_addr(fr.addr, fi == leaf_fi, backend)) }
+        }
+    }
+    addrs
+}

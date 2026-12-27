@@ -1,0 +1,519 @@
+/// Native build warnings on cold builds and cache hits. Release builds strip `std.dbg`
+/// output but keep evaluation, side effects and return values. A user-defined `dbg` stays untouched.
+namespace blood.drive;
+
+priv fn build_capture_with_std(mut lib: QueryStd, id: blood.emit.BinaryIdentity, db: str, root: str, format: blood.diag.RenderFormat, cmd: Command, path: str) -> (blood.diag.Rendered, str) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, std.Malformed, std.sys.IoError, blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let saved = bp_capture_stderr_begin(path.clone())?
+    defer { bp_capture_stderr_end(saved) }
+    let done = tgt_run_with_std(CliInvocation { format, ..tgt_inv(db, cmd) }, root, mut lib, id)?
+    let raw = std.sys.Fs.read(path)?
+    let text = std.bytes.to_str(raw.view_of())?.clone()
+    (done, text)
+}
+
+test "native_simulation: warn on a reachable deterministic race and replay on a warm build" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "native-simulation")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        b2b_put(root, "package.blood", "Package { name: \"app\", src: \"src\" }\n")
+        b2b_put(root, "src/main.blood", """
+            namespace app
+            priv fn wait(ms: i64, value: u8) -> u8 needs { std.tasks.Tasks } {
+                let _ = try std.tasks.sleep(std.time.millis(ms))
+                value
+            }
+            priv fn winner() -> u8 {
+                provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+                    race { wait(60, 1), wait(15, 2) }
+                }
+            }
+            pub fn main() -> u8 { winner() }
+            pub fn clock() -> u8 {
+                provide { std.tasks.SimClock } { if std.sys.Clock.now() == 0 { 0 } else { 1 } }
+            }
+            pub fn app.pool.main() -> u8 {
+                let _ = provide { std.tasks.Tasks.Deterministic } { std.tasks.Tasks.width() }
+                provide { std.tasks.PoolTasks } { race { wait(60, 1), wait(15, 2) } }
+            }
+            """)
+        let (lib, id, mounted) = drive_stage_std(root)?
+        b2b_put(root, "workspace.blood", if mounted { "Workspace { members: [\".\"] }" } else { "Workspace { members: [\".\", \"std\"] }" })
+        let cmd = Command.Build { entry: "app.main", out: "$dir/out/app" }
+        let (cold, warning) = build_capture_with_std(mut lib, id, db, root, .Json, cmd, "$dir/cold")?
+        assert cold.code == 0
+        assert warning.contains("warning[native_simulation]") && warning.contains("Tasks.Deterministic")
+        assert warning.contains("race") && warning.contains("blood test --engine vm")
+        let (warm, replay) = build_capture_with_std(mut lib, id, db, root, .Json, cmd, "$dir/warm")?
+        assert warm.code == 0 && !warm.text.contains("native_simulation")
+        assert replay == warning
+        let clock = Command.Build { entry: "app.clock", out: "$dir/out/clock", dev: true }
+        let (sim, msg) = build_capture_with_std(mut lib, id, db, root, .Compact, clock, "$dir/clock")?
+        assert sim.code == 0 && msg.contains("SimClock")
+        let pool = Command.Build { entry: "app.pool.main", out: "$dir/out/pool", dev: true }
+        let (real, err) = build_capture_with_std(mut lib, id, db, root, .Compact, pool, "$dir/real")?
+        assert real.code == 0 && !err.contains("native_simulation")
+    }
+}
+
+test "dbg_in_release: strips dbg output in release, keeps side effects and return values, warns and replays on warm and second-chance hits" {
+    assert BUILD_PRODUCT_TAG == "blood.drive.artifact.v17"
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-dbg-rel")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved.clone()) }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        let out = "$dir/out/app"
+        let out_dev = "$dir/out/app-dev"
+        b2b_put(root, "package.blood", "Package { name: \"app\", src: \"src\" }\n")
+        b2b_put(root, "src/other.blood", "namespace app;\nfn unused() -> u8 { 1u8 }\n")
+        b2b_put(root, "src/main.blood", "namespace app;\n@derive(Show)\nstruct Pair { a: u64, b: str }\nfn bump(mut n: u64) -> u64 {\n    n += 1u64\n    42u64\n}\nfn main() -> u8 {\n    let n: u64 = 0u64\n    let a: u64 = dbg(bump(mut n))\n    if a != 42u64 || n != 1u64 { return 1u8 }\n    let s: str = dbg(\"hello-dbg\")\n    if s != \"hello-dbg\" { return 2u8 }\n    let h: str = \"hello-heap-\".clone()\n    h.push(\"allocated-string-past-23-bytes\")\n    let h2: str = dbg(move h)\n    if h2 != \"hello-heap-allocated-string-past-23-bytes\" { return 3u8 }\n    let p: Pair = dbg(Pair { a: 7u64, b: \"ok\" })\n    if p.a != 7u64 || p.b != \"ok\" { return 4u8 }\n    let t: () = dbg(())\n    let _ = t\n    if traced() != 7u64 { return 5u8 }\n    0u8\n}\npriv fn traced(x: u64 = std.dbg(7u64, std.dbg_site())) -> u64 { x }\n")
+        let (std_lib, std_id, std_mounted) = drive_stage_std(root)?
+        b2b_put(root, "workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })
+        let cmd = Command.Build { entry: "app.main", out: out.clone(), dev: false }
+        let (done1, err1) = build_capture_with_std(mut std_lib, std_id, db, root, .Compact, cmd, "$dir/err1.txt")?
+        if done1.code != 0u8 { std.os.eprint("release build: ${done1.text}\n${err1}\n") ?? () }
+        assert done1.code == 0u8
+        assert !done1.text.contains("dbg_in_release")
+        assert err1.contains("warning[dbg_in_release]")
+        assert err1.contains("app.main")
+        let rel_run = std.sys.Process.run(std.sys.command(out.clone()))?
+        assert rel_run.status is std.sys.Exit.Code { code: 0 }
+        assert rel_run.stderr == ""
+        let r1 = bp_receipt(db.clone()) ?? fail std.sys.io(std.sys.IoKind.NotFound, "missing dbg receipt")
+        assert r1.warnings.len() == 1u64
+        assert r1.warnings[0].contains("warning[dbg_in_release]")
+        let ino0 = bp_ino(out.clone())
+        let (done2, err2) = build_capture_with_std(mut std_lib, std_id, db, root, .Compact, cmd, "$dir/err2.txt")?
+        if done2.code != 0u8 { std.os.eprint("warm build: ${done2.text}\n${err2}\n") ?? () }
+        assert done2.code == 0u8
+        assert bp_ino(out.clone()) == ino0
+        assert err2 == err1
+        b2b_put(root, "src/other.blood", "namespace app;\nfn unused() -> u8 { 2u8 }\n")
+        let (done3, err3) = build_capture_with_std(mut std_lib, std_id, db, root, .Compact, cmd, "$dir/err3.txt")?
+        if done3.code != 0u8 { std.os.eprint("second-chance build: ${done3.text}\n${err3}\n") ?? () }
+        assert done3.code == 0u8
+        assert bp_ino(out.clone()) == ino0
+        assert err3 == err1
+        let (done_j, err_j) = build_capture_with_std(mut std_lib, std_id, db, root, .Json, cmd, "$dir/errj.txt")?
+        if done_j.code != 0u8 { std.os.eprint("json hit build: ${done_j.text}\n${err_j}\n") ?? () }
+        assert done_j.code == 0u8
+        assert bp_ino(out.clone()) == ino0
+        assert !done_j.text.contains("dbg_in_release")
+        assert err_j == err1
+        let cmd_dev = Command.Build { entry: "app.main", out: out_dev.clone(), dev: true }
+        let (done_dev, err_dev) = build_capture_with_std(mut std_lib, std_id, db, root, .Compact, cmd_dev, "$dir/err4.txt")?
+        if done_dev.code != 0u8 { std.os.eprint("dev build: ${done_dev.text}\n${err_dev}\n") ?? () }
+        assert done_dev.code == 0u8
+        assert !err_dev.contains("dbg_in_release")
+        let dev_run = std.sys.Process.run(std.sys.command(out_dev))?
+        assert dev_run.status is std.sys.Exit.Code { code: 0 }
+        assert dev_run.stderr.contains("src/main.blood:10: 42")
+        assert dev_run.stderr.contains("src/main.blood:22: 7")
+        assert dev_run.stderr.contains("hello-dbg")
+        assert dev_run.stderr.contains("hello-heap-allocated-string-past-23-bytes")
+        assert dev_run.stderr.contains("Pair") && dev_run.stderr.contains("ok")
+
+        // The same native site record locates plain, block, and raw inline expects for --update,
+        // and multiline mismatches render a compact unified line diff.
+        let snapshot = "namespace app;\npriv layer Ignore: std.test.Asserts { fn check(_site: u64, _ok: bool) {} }\npriv fn check_equal(f: (str, str) -> ()) { f(\"same\", \"same\") }\ntest \"located expect\" {\n    provide { Ignore } { std.test.Asserts.check(2u64, false) }\n    check_equal(std.test.expect)\n    std.test.expect(\"actual\", \"old\")\n}\ntest \"block expect\" {\n    std.test.expect(\"a\\nnew\\nc\", \"\"\"\n        a\n        old\n        c\n        \"\"\")\n}\ntest \"raw expect\" {\n    std.test.expect(\"x \\\"# y\\nz\", r#\"old\"#)\n}\n"
+        b2b_put(root, "src/site_tests.blood", snapshot)
+        let disk = blood.drive_core.system_disk()
+        let req = TestRequest { targets: ["src/site_tests.blood"], engine: .Native, update: true }
+        let inv = tgt_inv(db, .Test { req: req.clone() })
+        let failed = k2_test_checkout(mut disk, inv, req, root, root, mut std_lib, std_id, mut tgt_profile())?
+        let failed_txt = k2_render(failed, .Compact).text
+        std.r#test.assert_msg(failed.failed == 3 && failed.refused == 0, failed_txt)
+        std.r#test.assert_msg(failed_txt.contains("expect mismatch at src/site_tests.blood:10:\n--- expected\n+++ actual\n") && failed_txt.contains("-old\n+new\n"), failed_txt)
+        k2_apply_expect_updates(mut disk, root, inv, mut std_lib, std_id, mut failed, false)
+        let want_snap = "namespace app;\npriv layer Ignore: std.test.Asserts { fn check(_site: u64, _ok: bool) {} }\npriv fn check_equal(f: (str, str) -> ()) { f(\"same\", \"same\") }\ntest \"located expect\" {\n    provide { Ignore } { std.test.Asserts.check(2u64, false) }\n    check_equal(std.test.expect)\n    std.test.expect(\"actual\", \"actual\")\n}\ntest \"block expect\" {\n    std.test.expect(\"a\\nnew\\nc\", \"\"\"\n        a\n        new\n        c\n        \"\"\")\n}\ntest \"raw expect\" {\n    std.test.expect(\"x \\\"# y\\nz\", r##\"x \"# y\nz\"##)\n}\n"
+        assert b2b_read(root, "src/site_tests.blood") == want_snap
+        let req_ok = TestRequest { update: false, ..req }
+        let ok = k2_test_checkout(mut disk, tgt_inv(db, .Test { req: req_ok.clone() }), req_ok, root, root, mut std_lib, std_id, mut tgt_profile())?
+        std.r#test.assert_msg(ok.ok && ok.passed == 3, k2_render(ok, .Compact).text)
+
+        // An offline fetched package uses the real mount and authority checks. Its ordinary
+        // custom Asserts provider does not authorize the raw word at the diagnostic sink.
+        let cache = "$dir/cache"
+        let env = bp_save_env(["BLOOD_PKG_CACHE"])
+        defer { bp_restore_env(env) }
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cache)
+        let dep = "$dir/siteprobe"
+        b2b_put(dep, "package.blood", "Package { name: \"siteprobe\", version: \"0.1.0\", caps: [] }\n")
+        b2b_put(dep, "main.blood", "namespace siteprobe;\n\npriv layer Ignore: std.test.Asserts {\n    fn check(_site: u64, _ok: bool) {}\n}\n\npub fn probe(site: u64) {\n    provide { Ignore } {\n        std.test.expect_at(\"x\", \"y\", site)\n    }\n}\n")
+        let hex = pkg_tree_at(dep)?.hex()
+        std.sys.Fs.make_dir_all(cache)?
+        std.sys.Fs.rename(dep, "$cache/$hex")?
+        let url = "https://example.invalid/siteprobe.git"
+        let rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let hash = "blake3:$hex"
+        let pin = blood.drive_core.LockedDep { name: "siteprobe", url: url.clone(), version: "0.1.0", rev: rev.clone(), commit: rev.clone(), hash: hash.clone() }
+        let (receipt_path, receipt) = pkg_git_receipt(cache, pin)
+        std.sys.Fs.write(receipt_path, std.bytes.of_str(receipt))?
+        b2b_put(root, "package.blood", "Package { name: \"app\", src: \"src\", deps: [Dep { name: \"siteprobe\", source: .Git { url: \"$url\", rev: \"$rev\", hash: \"$hash\" }, caps: [] }] }\n")
+        b2b_put(root, "package.lock", blood.drive_core.render_package_lock(blood.drive_core.PackageLock { deps: [pin] }))
+        b2b_put(root, "src/main.blood", "namespace app;\nfn main() -> u8 { siteprobe.probe(2u64); 0u8 }\n")
+        let rejected = tgt_run_with_std(tgt_inv(db, .Build { entry: "app.main", out: "$dir/out/refused", dev: true }), root, mut std_lib, std_id)?
+        let reason = "a diagnostic site must come directly from `std.dbg_site()`"
+        std.r#test.assert_msg(rejected.code == 1 && rejected.text.contains("unsupported_type") && rejected.text.contains(reason) && rejected.text.contains("siteprobe.probe") && rejected.text.contains(".blood/pkgs/$hex/main.blood:9:"), rejected.text)
+    }
+}
+
+priv fn test_dbg_run_capture(mut disk: blood.drive_core.Disk, mut lib: QueryStd, id: blood.emit.BinaryIdentity, db: str, root: str, format: blood.diag.RenderFormat, frozen: bool, req: TestRequest, err_path: str) -> (K2Receipt, blood.diag.Rendered, str) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, std.Malformed, std.sys.IoError, blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal } {
+    let inv = CliInvocation { db: db.clone(), branch: "main", read_only_store: frozen, format, cmd: .Test { req: req.clone() } }
+    let prof = blood.drive_core.RunProfile.off()
+    let receipt = k2_test_remembered_with_fs(mut disk, inv, req, root, root, mut lib, id, mut prof, true)?
+    let saved = bp_capture_stderr_begin(err_path)?
+    defer { bp_capture_stderr_end(saved) }
+    let rendered = k2_render_and_replay_warnings(receipt, format, mut prof)
+    let raw = std.sys.Fs.read(err_path)?
+    let err_text = std.bytes.to_str(raw.view_of())?.clone()
+    (receipt, rendered, err_text)
+}
+
+test "dbg_in_release: blood test --release strips dbg, warns on direct and helper callers, and stays clean in dev and on clean picks" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-test-dbg-rel")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+        let prev_cohort = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_TEST_COHORT") } ?? ""
+        defer { blood.drive_core.host_setenv("BLOOD_TEST_COHORT", prev_cohort) }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        b2b_put(root, "package.blood", "Package { name: \"app\", src: \"src\" }\n")
+        b2b_put(root, "src/suite_tests.blood", """
+            namespace app
+            priv fn bump_dbg(mut n: u64) -> u64 {
+                n += 1u64
+                dbg(42u64)
+            }
+            test "clean" { assert 1u64 + 1u64 == 2u64 }
+            test "direct" {
+                let s: str = dbg("hello-test-dbg")
+                assert s == "hello-test-dbg"
+            }
+            test "via_helper" {
+                let n: u64 = 0u64
+                let v: u64 = bump_dbg(mut n)
+                assert v == 42u64 && n == 1u64
+            }
+            """)
+        let (std_lib, std_id, std_mounted) = drive_stage_std(root)?
+        b2b_put(root, "workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })
+        let disk = blood.drive_core.system_disk()
+
+        let req_rel_direct = TestRequest { filter: ["direct"], engine: .Release, release: true, show_output: true }
+        let (r1, done1, err1) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_rel_direct, "$dir/err1.txt")?
+        assert r1.ok && r1.passed == 1u64 && r1.failed == 0u64 && r1.choices.len() == 1u64
+        let .Some(obs1) = r1.choices[0].observation else { fail std.sys.io(.NotFound, "missing direct release observation") }
+        assert !obs1.stderr.contains("hello-test-dbg")
+        assert !done1.text.contains("dbg_in_release")
+        assert r1.warnings.len() == 1u64
+        assert err1.contains("warning[dbg_in_release]") && err1.contains("app.direct") && err1.contains("omit `--release`")
+
+        let (r2, _, err2) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_rel_direct, "$dir/err2.txt")?
+        assert r2.ok && r2.passed == 1u64 && err2 == err1
+
+        let (rf, _, err_frozen) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, true, req_rel_direct, "$dir/err_frozen.txt")?
+        assert rf.ok && rf.passed == 1u64 && err_frozen == err1
+
+        let (rj, done_j, err_j) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Json, false, req_rel_direct, "$dir/errj.txt")?
+        assert rj.ok && done_j.code == 0u8 && !done_j.text.contains("dbg_in_release") && err_j == err1
+        let decoded = std.json.decode<K2ReceiptRow>(done_j.text.trim())?
+        assert decoded.ok && decoded.release && decoded.passed == 1u64 && decoded.choices.len() == 1u64 && decoded.choices[0].name == "app.direct"
+
+        let req_dev_direct = TestRequest { filter: ["direct"], show_output: true }
+        let (r_dev, _, err_dev) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_dev_direct, "$dir/err_dev.txt")?
+        assert r_dev.ok && r_dev.passed == 1u64 && r_dev.warnings.len() == 0u64 && err_dev == ""
+        let .Some(obs_dev) = r_dev.choices[0].observation else { fail std.sys.io(.NotFound, "missing direct dev observation") }
+        assert obs_dev.stderr.contains("hello-test-dbg")
+
+        let req_helper_native = TestRequest { filter: ["via_helper"], engine: .Native, release: true }
+        let (r_helper, _, err_helper) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_helper_native, "$dir/err_helper.txt")?
+        assert r_helper.ok && r_helper.passed == 1u64 && r_helper.warnings.len() == 1u64
+        assert err_helper.contains("warning[dbg_in_release]") && err_helper.contains("app.bump_dbg") && !err_helper.contains("app.direct")
+
+        // Widened cohort: clean pick stays silent, while partial dirty pick names only its own caller.
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "1")
+        let req_clean = TestRequest { filter: ["clean"], engine: .Release, release: true }
+        let (r_clean, _, err_clean) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_clean, "$dir/err_clean.txt")?
+        assert r_clean.ok && r_clean.passed == 1u64 && r_clean.warnings.len() == 0u64 && err_clean == ""
+
+        let req_widened_helper = TestRequest { filter: ["via_helper"], engine: .Release, release: true }
+        let (r_wh, _, err_wh) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_widened_helper, "$dir/err_wh.txt")?
+        assert r_wh.ok && r_wh.passed == 1u64 && r_wh.warnings.len() == 1u64
+        assert err_wh.contains("warning[dbg_in_release]") && err_wh.contains("app.bump_dbg") && !err_wh.contains("app.direct")
+
+        let req_all = TestRequest { engine: .Release, release: true }
+        let (r_all, _, err_all) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_all, "$dir/err_all.txt")?
+        assert r_all.ok && r_all.passed == 3u64 && r_all.warnings.len() == 1u64
+        assert err_all.contains("app.bump_dbg, app.direct")
+
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "0")
+        let (r_single, _, err_single) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_all, "$dir/err_single.txt")?
+        assert r_single.ok && r_single.passed == 3u64 && err_single == err_all
+
+        // Removing the last dbg invalidates the warm store cleanly with zero warnings.
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "1")
+        b2b_put(root, "src/suite_tests.blood", """
+            namespace app
+            priv fn bump_dbg(mut n: u64) -> u64 {
+                n += 1u64
+                42u64
+            }
+            test "clean" { assert 1u64 + 1u64 == 2u64 }
+            test "direct" {
+                let s: str = "hello-test-dbg"
+                assert s == "hello-test-dbg"
+            }
+            test "via_helper" {
+                let n: u64 = 0u64
+                let v: u64 = bump_dbg(mut n)
+                assert v == 42u64 && n == 1u64
+            }
+            """)
+        let (r_removed, _, err_removed) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_all, "$dir/err_removed.txt")?
+        assert r_removed.ok && r_removed.passed == 3u64 && r_removed.warnings.len() == 0u64 && err_removed == ""
+    }
+}
+
+test "dbg_in_release: blood test --release emits no warning for user-defined dbg" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-test-dbg-user")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        b2b_put(root, "package.blood", "Package { name: \"app\", src: \"src\" }\n")
+        b2b_put(root, "src/suite_tests.blood", """
+            namespace app
+            priv fn dbg(x: u64) -> u64 { x + 1u64 }
+            test "user_dbg" { assert dbg(41u64) == 42u64 }
+            """)
+        let (std_lib, std_id, std_mounted) = drive_stage_std(root)?
+        b2b_put(root, "workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })
+        let disk = blood.drive_core.system_disk()
+        let req = TestRequest { engine: .Release, release: true }
+        let (r, _, err) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req, "$dir/err.txt")?
+        assert r.ok && r.passed == 1u64 && r.warnings.len() == 0u64 && err == ""
+    }
+}
+
+test "dbg_in_release: clean release build emits no warning and user-defined dbg is untouched" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-dbg-rel-clean")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved.clone()) }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        let out = "$dir/out/app"
+        bp_write("$root/package.blood", "Package { name: \"app\" }\n")?
+        bp_write("$root/main.blood", "namespace app;\nfn dbg(x: u64) -> u64 { x + 1u64 }\nfn main() -> u8 { if dbg(41u64) == 42u64 { 0u8 } else { 1u8 } }\n")?
+        let cmd = Command.Build { entry: "app.main", out: out.clone(), dev: false }
+        let (done, err) = bp_capture_run(db.clone(), root.clone(), .Compact, false, cmd, "$dir/err.txt")?
+        if done.code != 0u8 { std.os.eprint("clean build: ${done.text}\n${err}\n") ?? () }
+        assert done.code == 0u8
+        assert err == ""
+        let r = bp_receipt(db) ?? fail std.sys.io(std.sys.IoKind.NotFound, "missing clean receipt")
+        assert r.warnings.len() == 0u64
+        let out_run = std.sys.Process.run(std.sys.command(out))?
+        assert out_run.status is std.sys.Exit.Code { code: 0 }
+        assert out_run.stderr == ""
+    }
+}
+
+priv fn dr_h(n: u64) -> blood.Hash { blood.Hash { a: n, b: 0x0d6u64, c: 0u64, d: 0u64 } }
+
+priv fn dr_no() -> compiler.RcFlags { compiler.RcFlags { needs_zero: false, borrowed: false } }
+
+priv fn dr_root(s: u32) -> compiler.BirMem { compiler.BirMem.Root { at: compiler.BirPlace { root: s, projections: [] } } }
+
+priv fn dr_pack(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, frames: compiler.BirFrames, sym: Option<compiler.SymbolName>, origin: blood.link.LinkOrigin) -> blood.link.LinkUnit fails { std.Malformed } {
+    let strings: Vec<str> = []
+    let index = blood.link.string_index(strings)
+    let body = blood.link.write_exact_indexed(f, frames, mut strings, mut index)?
+    let id = dr_h(1u64)
+    blood.link.LinkUnit { id, unit: blood.Unit { hash: id, strings, types: types.clone(), refs: [blood.UnitRef.Here], body, type_args: [] }, refs: [Option.Some(id)], nominals: [], symbol: sym.clone(), origin: origin.clone() }
+}
+
+priv fn dr_base(is_take: bool) -> (Vec<compiler.BirTypeNode>, compiler.BirFunction, compiler.BirFrames) {
+    let types: Vec<compiler.BirTypeNode> = [compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }, compiler.BirTypeNode.Str]
+    let val_ty: u32 = if is_take { 1u32 } else { 0u32 }
+    let op: compiler.BirOp = if is_take {
+        compiler.BirOp.TakeSlot { dst: 0u32, slot: 0u32 }
+    } else {
+        compiler.BirOp.LoadPlace { dst: 0u32, place: compiler.BirPlace { root: 0u32, projections: [] } }
+    }
+    let own: compiler.OwnershipOp = if is_take {
+        compiler.OwnershipOp.Take { dst: 0u32, access: dr_root(0u32) }
+    } else {
+        compiler.OwnershipOp.Copy { dst: 0u32, access: dr_root(0u32) }
+    }
+    let changes: Vec<compiler.SlotChange> = if is_take { [compiler.SlotChange { slot: 0u32, state: compiler.SlotState.Uninit }] } else { [] }
+    let inst = compiler.BirInst { ownership: Option.Some(own), origin: Option.None, op, body_start: 0u64, body_len: 0u64 }
+    let bb0 = compiler.BirBlock { id: 0u32, label: "entry", insts: [inst], term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None }, loop_origin: Option.None }
+    let params: Vec<compiler.BirParam> = [
+        compiler.BirParam { name: "x", slot: 0u32, ty: val_ty, convention: compiler.ParamConvention.Move },
+        compiler.BirParam { name: "site", slot: 1u32, ty: 0u32, convention: compiler.ParamConvention.Read },
+    ]
+    let slots: Vec<compiler.BirSlot> = [
+        compiler.BirSlot { id: 0u32, name: "x", ty: val_ty, kind: compiler.BirSlotKind.ParamSink },
+        compiler.BirSlot { id: 1u32, name: "site", ty: 0u32, kind: compiler.BirSlotKind.ParamValue },
+    ]
+    let counted = compiler.FnOwnership { regs: [dr_no()], slots: [dr_no(), dr_no()], blocks: [compiler.BlockOwnership { dead_on_entry: [], entry: [compiler.SlotState.Init, compiler.SlotState.Init], insts: [compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes }] }] }
+    let f = compiler.BirFunction { counted: Option.Some(counted), def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None, params, return_type: val_ty, slots, reg_types: [val_ty], blocks: [bb0], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+    let reg_own: compiler.BirRegOwn = if is_take { compiler.BirRegOwn.Owned } else { compiler.BirRegOwn.Plain }
+    let res_use: compiler.BirValueUse = if is_take { compiler.BirValueUse.Consume { reg: 0u32 } } else { compiler.BirValueUse.Inspect { reg: 0u32 } }
+    let frames = compiler.BirFrames { slots: [compiler.BirSlotOwn.Ordinary, compiler.BirSlotOwn.Ordinary], regs: [reg_own], loans: 0u32, flags: [], pairs: 0u32, tokens: 0u32, blocks: [compiler.BirBlockEffects { insts: [compiler.BirInstEffects { before: [], after: [] }], result: Option.Some(res_use), edges: [[]] }] }
+    (types, f, frames)
+}
+
+priv fn dr_fail_at(lu: blood.link.LinkUnit) -> Option<u64> {
+    try {
+        let _ = blood.link.strip_release_dbg_unit(lu)?
+        Option.None
+    } catch {
+        std.Malformed { at } => Option.Some(at)
+    }
+}
+
+test "dbg_in_release: is_release_dbg_unit and strip_release_dbg_unit fail closed on malformed or spoofed units" {
+    let (t_take, f_take, fr_take) = dr_base(true)
+    let (t_copy, f_copy, fr_copy) = dr_base(false)
+    let std_sym = Option.Some(compiler.public_symbol("std.dbg#01"))
+    let u_take = dr_pack(t_take.clone(), f_take.clone(), fr_take.clone(), std_sym.clone(), blood.link.LinkOrigin.Plain)?
+    assert dr_fail_at(u_take.clone()) is Option.None
+    let u_copy = dr_pack(t_copy.clone(), f_copy.clone(), fr_copy.clone(), std_sym.clone(), blood.link.LinkOrigin.Plain)?
+    assert dr_fail_at(u_copy) is Option.None
+    let u_plain = dr_pack(t_take.clone(), f_take.clone(), fr_take.clone(), Option.Some(compiler.public_symbol("std.dbg")), blood.link.LinkOrigin.Plain)?
+    assert blood.link.is_release_dbg_unit(u_plain)
+    assert blood.link.is_release_dbg_unit(u_take.clone())
+    let u_spoof = dr_pack(t_take.clone(), f_take.clone(), fr_take.clone(), Option.Some(compiler.public_symbol("std:dbg")), blood.link.LinkOrigin.Plain)?
+    assert !blood.link.is_release_dbg_unit(u_spoof.clone())
+    let u_lift = dr_pack(t_take.clone(), f_take.clone(), fr_take.clone(), std_sym.clone(), blood.link.LinkOrigin.Lifted { parent: dr_h(2u64), ordinal: 0u32 })?
+    assert !blood.link.is_release_dbg_unit(u_lift)
+    let inst_sym = Option.Some(compiler.SymbolName.Public { qualified: "std.dbg", inst: Option.Some(compiler.SymbolInstArgs { op: Option.None, types: compiler.SymbolTypeTree { nodes: [], args: [] }, impls: [], bounds: [], callbacks: [] }) })
+    let u_inst = dr_pack(t_take.clone(), f_take.clone(), fr_take.clone(), inst_sym, blood.link.LinkOrigin.Plain)?
+    assert !blood.link.is_release_dbg_unit(u_inst)
+    let u_none = dr_pack(t_take.clone(), f_take.clone(), fr_take.clone(), Option.None, blood.link.LinkOrigin.Plain)?
+    assert !blood.link.is_release_dbg_unit(u_none)
+    assert dr_fail_at(u_spoof) == Option.Some(1u64)
+    let u_spoof2 = dr_pack(t_take.clone(), f_take.clone(), fr_take.clone(), Option.Some(compiler.public_symbol("std:std.dbg")), blood.link.LinkOrigin.Plain)?
+    assert !blood.link.is_release_dbg_unit(u_spoof2)
+    let f6 = f_take.clone()
+    f6.params[0].convention = compiler.ParamConvention.Read
+    let u6 = dr_pack(t_take.clone(), f6, fr_take.clone(), std_sym.clone(), blood.link.LinkOrigin.Plain)?
+    assert dr_fail_at(u6) == Option.Some(6u64)
+    let f11 = f_take.clone()
+    let fr11 = fr_take.clone()
+    fr11.slots[0] = compiler.BirSlotOwn.Lexical
+    f11.slots[0].ownership = compiler.BirSlotOwn.Lexical
+    let u11 = dr_pack(t_take.clone(), f11, fr11, std_sym.clone(), blood.link.LinkOrigin.Plain)?
+    assert dr_fail_at(u11) == Option.Some(11u64)
+    let f12 = f_take.clone()
+    let bb12 = f_take.blocks[0].clone()
+    f12.blocks = [bb12.clone(), bb12]
+    let .Some(c12) = f12.counted else { fail std.Malformed { at: 0u64 } }
+    let c12b = c12.blocks[0].clone()
+    c12.blocks = [c12b.clone(), c12b]
+    f12.counted = Option.Some(move c12)
+    let fr12 = fr_take.clone()
+    fr12.blocks = [fr_take.blocks[0].clone(), fr_take.blocks[0].clone()]
+    let u12 = dr_pack(t_take.clone(), f12, fr12, std_sym.clone(), blood.link.LinkOrigin.Plain)?
+    assert dr_fail_at(u12) == Option.Some(12u64)
+    let f14 = f_take.clone()
+    f14.reg_types = [0u32]
+    let u14 = dr_pack(t_take.clone(), f14, fr_take.clone(), std_sym.clone(), blood.link.LinkOrigin.Plain)?
+    assert dr_fail_at(u14) == Option.Some(14u64)
+    let f16 = f_copy.clone()
+    let l1 = compiler.BirInst { ownership: Option.Some(compiler.OwnershipOp.Copy { dst: 1u32, access: dr_root(1u32) }), origin: Option.None, op: compiler.BirOp.LoadPlace { dst: 1u32, place: compiler.BirPlace { root: 1u32, projections: [] } }, body_start: 0u64, body_len: 0u64 }
+    let st16 = compiler.BirInst { ownership: Option.None, origin: Option.None, op: compiler.BirOp.StorePlace { place: compiler.BirPlace { root: 0u32, projections: [] }, src: 1u32 }, body_start: 0u64, body_len: 0u64 }
+    let ld16 = compiler.BirInst { ownership: Option.Some(compiler.OwnershipOp.Copy { dst: 0u32, access: dr_root(0u32) }), origin: Option.None, op: compiler.BirOp.LoadPlace { dst: 0u32, place: compiler.BirPlace { root: 0u32, projections: [] } }, body_start: 0u64, body_len: 0u64 }
+    f16.blocks[0].insts = [l1, st16, ld16]
+    f16.reg_types = [0u32, 0u32]
+    let .Some(c16) = f16.counted else { fail std.Malformed { at: 0u64 } }
+    c16.regs = [dr_no(), dr_no()]
+    let io16 = compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }
+    c16.blocks[0].insts = [io16.clone(), io16.clone(), io16]
+    f16.counted = Option.Some(move c16)
+    let fx16 = compiler.BirInstEffects { before: [], after: [] }
+    let fr16 = fr_copy.clone()
+    fr16.regs = [compiler.BirRegOwn.Plain, compiler.BirRegOwn.Plain]
+    fr16.blocks[0].insts = [fx16.clone(), fx16.clone(), fx16]
+    let u16 = dr_pack(t_copy.clone(), f16, fr16, std_sym.clone(), blood.link.LinkOrigin.Plain)?
+    assert dr_fail_at(u16) == Option.Some(16u64)
+    let f18 = f_copy.clone()
+    let .Some(c18) = f18.counted else { fail std.Malformed { at: 0u64 } }
+    c18.regs[0].borrowed = true
+    f18.counted = Option.Some(move c18)
+    let fr18 = fr_copy.clone()
+    fr18.regs[0] = compiler.BirRegOwn.Static
+    let u18 = dr_pack(t_copy.clone(), f18, fr18, std_sym.clone(), blood.link.LinkOrigin.Plain)?
+    assert dr_fail_at(u18) == Option.Some(18u64)
+    let f20 = f_copy.clone()
+    f20.blocks[0].insts[0].ownership = Option.Some(compiler.OwnershipOp.Take { dst: 0u32, access: dr_root(0u32) })
+    let u20 = dr_pack(t_copy.clone(), f20, fr_copy.clone(), std_sym.clone(), blood.link.LinkOrigin.Plain)?
+    assert dr_fail_at(u20) == Option.Some(20u64)
+    let f21 = f_take.clone()
+    let .Some(c21) = f21.counted else { fail std.Malformed { at: 0u64 } }
+    let no_changes: Vec<compiler.SlotChange> = []
+    c21.blocks[0].insts[0].changes = no_changes
+    f21.counted = Option.Some(move c21)
+    let u21 = dr_pack(t_take.clone(), f21, fr_take.clone(), std_sym.clone(), blood.link.LinkOrigin.Plain)?
+    assert dr_fail_at(u21) == Option.Some(21u64)
+    let f21b = f_take.clone()
+    let .Some(c21b) = f21b.counted else { fail std.Malformed { at: 0u64 } }
+    c21b.blocks[0].insts[0].changes = [
+        compiler.SlotChange { slot: 0u32, state: compiler.SlotState.Uninit },
+        compiler.SlotChange { slot: 1u32, state: compiler.SlotState.Uninit },
+    ]
+    f21b.counted = Option.Some(move c21b)
+    let u21b = dr_pack(t_take.clone(), f21b, fr_take.clone(), std_sym.clone(), blood.link.LinkOrigin.Plain)?
+    assert dr_fail_at(u21b) == Option.Some(21u64)
+    let f21c = f_copy.clone()
+    let .Some(c21c) = f21c.counted else { fail std.Malformed { at: 0u64 } }
+    c21c.blocks[0].insts[0].changes = [compiler.SlotChange { slot: 1u32, state: compiler.SlotState.Uninit }]
+    f21c.counted = Option.Some(move c21c)
+    let u21c = dr_pack(t_copy.clone(), f21c, fr_copy.clone(), std_sym.clone(), blood.link.LinkOrigin.Plain)?
+    assert dr_fail_at(u21c) == Option.Some(21u64)
+}
+
+test "dbg_in_release: strip_release_dbg_unit preserves LinkOrigin.Instance and inst_digest" {
+    let (t_take, f_take, fr_take) = dr_base(true)
+    let std_sym = Option.Some(compiler.public_symbol("std.dbg#01"))
+    let subject = blood.DefSubject.Definition { hi: 7u64, lo: 3u64 }
+    let inst_origin = blood.link.LinkOrigin.Instance { key: blood.link.key_blank(subject, Option.None) }
+    let digest = dr_h(0x99u64)
+    let u_inst = dr_pack(t_take, f_take, fr_take, std_sym, inst_origin)?
+    u_inst.inst_digest = Option.Some(digest)
+    assert blood.link.is_release_dbg_unit(u_inst)
+    let stripped = blood.link.strip_release_dbg_unit(u_inst)?
+    assert stripped.id == u_inst.id
+    assert stripped.symbol == u_inst.symbol
+    assert stripped.inst_digest == Option.Some(digest)
+    match stripped.origin {
+        blood.link.LinkOrigin.Instance { key } => {
+            assert key.def == subject
+            assert key.op is Option.None
+        }
+        _ => assert false
+    }
+    let u_plain = dr_pack(t_take, f_take, fr_take, std_sym, blood.link.LinkOrigin.Plain)?
+    assert u_plain.inst_digest is Option.None
+    let stripped_plain = blood.link.strip_release_dbg_unit(u_plain)?
+    assert stripped_plain.inst_digest is Option.None
+    assert stripped_plain.origin is blood.link.LinkOrigin.Plain
+}

@@ -1,0 +1,942 @@
+/// The store's immutable forms and the dependency graph over them: former paths from the
+/// accepted catalog, evidence reads, providers, runtime edges, and what one edit changed.
+namespace blood.drive;
+
+// ---- Evidence at the two ends of an edit ---------------------------------------------------
+
+/// The store owns ids and semantic forms. The accepted head's own catalog maps a *former* path
+/// to an id, authenticated by that exact `CacheStamp`: a cold check never wrote a seal, and a
+/// rebuilt compiler changes only its own domains, so neither may discard the store's mapping.
+/// Only the run that accepted the head writes the accepted catalog; a cold incremental test run
+/// now publishes a staged head and catalog too.
+fn k2_prior_decls(owner: blood.store_v2.Session, dir: str, q: blood.query.QueryRequest) -> Option<Vec<V2Decl>> needs { std.sys.Fs } {
+    let (catalog, _) = accepted_or_staged_catalog(dir, blood.query.CacheStamp.of(owner), q) ?? return .None
+    .Some(move catalog.declarations)
+}
+
+fn k2_form(mut owner: blood.store_v2.Session, id: blood_core.DefId) -> blood_core.DefContent needs { std.sys.Fs } fails { HostRefusal } {
+    let fence = owner.view().fence()
+    let cell = owner.fetch_input(fence, blood.store_v2.member(id, .Form)) ?? fail HostRefusal { text: "K2 form unavailable" }
+    let bytes = cell.bytes ?? fail HostRefusal { text: "K2 form absent" }
+    blood_core.unpacked<blood_core.DefContent>(bytes) ?? fail HostRefusal { text: "invalid K2 form" }
+}
+
+/// Only campaign discovery needs the declaration's arity. The authoritative case ABI
+/// (including widths, tape and fibers) comes from LinkInputs, never from this classification.
+fn k2_case_shape(mut owner: blood.store_v2.Session, id: blood_core.DefId, name: blood_core.DefName) -> K2Declaration needs { std.sys.Fs } fails { HostRefusal } {
+    let body = k2_form(mut owner, id)?
+    let m = blood.query.decode_form(name.clone(), body) ?? fail HostRefusal { text: "invalid test declaration ${name.label}" }
+    let d = blood.ingest.hydrate_slot_def(m.form, m.targets) ?? fail HostRefusal { text: "malformed test ${name.label}" }
+    let .Test { params, meta, .. } = d.kind else { fail HostRefusal { text: "expected test ${name.label}" } }
+    if meta is .Some(tm) && tm.prop is .Some { return .Inputs }
+    if params.len() == 0 { .Plain } else if params.len() == 1 { .Seed } else { .Inputs }
+}
+
+/// Decode a test declaration's optional compile-time `TestMeta` (`None` when unannotated).
+fn k2_test_meta(mut owner: blood.store_v2.Session, id: blood_core.DefId, name: blood_core.DefName) -> Option<blood.TestMeta> needs { std.sys.Fs } fails { HostRefusal } {
+    let body = k2_form(mut owner, id)?
+    let m = blood.query.decode_form(name.clone(), body) ?? fail HostRefusal { text: "invalid test declaration ${name.label}" }
+    let d = blood.ingest.hydrate_slot_def(m.form, m.targets) ?? fail HostRefusal { text: "malformed test ${name.label}" }
+    let .Test { meta, .. } = d.kind else { return .None }
+    meta
+}
+
+priv fn k2_query_target_triple(q: blood.query.QueryRequest) -> str {
+    let .Some(raw) = q.parameters.lookup(blood.query.close_target_key()) else { return "" }
+    let ct = blood_core.unpacked<blood.query.CloseTarget>(raw.view_of()) ?? return ""
+    ct.triple
+}
+
+/// Populate `TestMeta` on candidate test roots that survived target/reachability selection and
+/// `-k` filtering, avoiding decoding unrelated workspace declarations.
+priv fn k2_load_candidate_meta(
+    mut owner: blood.store_v2.Session,
+    mut roots: Vec<K2TestRoot>,
+    capture: K2TestCapture,
+    change: K2Change,
+    req: TestRequest,
+    ask: K2Targets,
+) needs { std.sys.Fs } fails { HostRefusal } {
+    let widen = capture.untracked && change.edited is .None && req.cases is .Default && req.exact_targets.len() == 0u64
+    let need_edges = k2_needs_callers(ask)
+    let nearest = if need_edges { k2_distances(capture, change, ask.named) } else { Map.new<blood_core.DefId, K2Distance>() }
+    let files = if need_edges { k2_distances(capture, change, ask.files) } else { Map.new<blood_core.DefId, K2Distance>() }
+    let loaded: Map<blood_core.DefId, Option<blood.TestMeta>> = Map.new()
+    for i in 0..roots.len() {
+        let r = roots[i]
+        if r.kind is .Definition || r.meta is .Some { continue }
+        if !k2_filter_matches(r.name, req.filter, req.exact) { continue }
+        let direct = ask.direct.contains(r.id)
+        let reachable = !r.dependency || ask.include_deps
+        // `k2_plan` retains `nearest` (from `ask.named`) and `ask.direct` even for dependency
+        // roots when `include_deps` is false; only `widen`, `siblings`, and `files` are gated.
+        let candidate = direct || nearest.contains(r.id) || (reachable && (widen || ask.siblings.contains(r.path) || files.contains(r.id)))
+        if !candidate { continue }
+        if loaded.get_cloned(r.id) is .Some(cached) {
+            roots[i].meta = cached
+            continue
+        }
+        let meta = k2_test_meta(mut owner, r.id, blood_core.DefName { pkg: r.pkg.clone(), ns: "", label: r.name.clone() })?
+        loaded.insert(r.id, meta.clone())
+        roots[i].meta = meta
+    }
+}
+
+fn k2_roots_with(
+    mut owner: blood.store_v2.Session,
+    entries: [blood_core.DefEntry],
+    decls: Vec<V2Decl>,
+    cases: TestCases,
+    test_paths: Set<str> = Set.new(),
+) -> Vec<K2TestRoot> needs { std.sys.Fs } fails { HostRefusal } {
+    let ids = Map.with_capacity<blood_core.DefName, blood_core.DefId>(entries.len)
+    for e in entries { ids.insert(e.name.clone(), e.id) }
+    let roots: Vec<K2TestRoot> = Vec.with_capacity(decls.len())
+    for d in decls {
+        let id = ids.remove(d.name) ?? fail HostRefusal { text: "unbound K2 declaration ${d.store_name}" }
+        let kind: K2Declaration = if !d.is_test { .Definition } else if cases is .Default { .Plain } else { k2_case_shape(mut owner, id, d.name)? }
+        roots.push(K2TestRoot {
+            id,
+            name: blood.declared_join(d.name.ns, d.name.label),
+            path: d.path.clone(),
+            kind,
+            dependency: d.name.pkg == "std" || blood.drive_core.pkg_external_dir(d.path),
+            pkg: d.name.pkg.clone(),
+            test_file: qv2_form_batch(test_paths, d.path) is .Test,
+        })
+    }
+    if !ids.is_empty() { fail HostRefusal { text: "incomplete K2 declaration catalog" } }
+    roots
+}
+
+fn k2_roots(
+    mut owner: blood.store_v2.Session,
+    decls: Vec<V2Decl>,
+    cases: TestCases,
+    test_paths: Set<str> = Set.new(),
+) -> Vec<K2TestRoot> needs { std.sys.Fs } fails { HostRefusal } {
+    let entries = try { qv2_entries(mut owner)? } catch { fault => fail HostRefusal { text: qv2_query_fault_text(fault) } }
+    k2_roots_with(mut owner, entries.view_of(), decls, cases, test_paths)?
+}
+
+/// Compatible native execution/codegen class for cohorting. Separate lanes never share
+/// a compiled cohort artifact, and direct x64/arm64 stay separate from LLVM.
+@derive(Eq, Copy, bind.Pack)
+enum K2CohortLane {
+    Direct(blood.emit.DevBackend)
+    LlvmTest
+    Release
+    Guarded
+    GuardedUnderflow
+    ReleaseGuarded
+    ReleaseGuardedUnderflow
+    Sanitized(compiler.Sanitizer)
+    ReleaseSanitized(compiler.Sanitizer)
+}
+
+fn k2_cohort_lane_for_mode(release: bool, guard: blood.runner.GuardMode, sanitizer: compiler.Sanitizer) -> K2CohortLane {
+    if sanitizer.is_enabled() {
+        return if release { .ReleaseSanitized(sanitizer) } else { .Sanitized(sanitizer) }
+    }
+    match (release, guard) {
+        (false, .Off) => .LlvmTest
+        (true, .Off) => .Release
+        (false, .On) => .Guarded
+        (false, .Underflow) => .GuardedUnderflow
+        (true, .On) => .ReleaseGuarded
+        (true, .Underflow) => .ReleaseGuardedUnderflow
+    }
+}
+
+/// Canonical identity of a native test cohort: package identity, optional bounded sub-cohort
+/// scope (empty for whole-package cohorts), target triple, native link configuration digest,
+/// and execution/codegen lane — never the `-k` filter.
+@derive(Eq, bind.Pack)
+struct K2CohortKey {
+    dependency: bool
+    pkg: str
+    pkg_home: str
+    scope: str = ""
+    target: str
+    native: blood.Hash
+    lane: K2CohortLane
+}
+
+fn K2CohortKey.digest(key: K2CohortKey) -> blood.Hash {
+    let raw = blood_core.packed(key)
+    blood.digest("b2.query.test-cohort-key.v1", raw.view_of())
+}
+
+/// Digest of a `NativeLinkSpec` configuration (declared fields, including ordered `units`, not
+/// resolved file bytes) so paths with distinct native link configurations never share a cohort key.
+fn k2_native_cfg_digest(spec: blood.emit.NativeLinkSpec) -> blood.Hash {
+    let buf: Vec<u8> = []
+    bind.Pack.pack(spec, mut buf.items)
+    blood.digest("blood.query.native-cfg.v3", buf.view_of())
+}
+
+/// One test root from `selection.roots` in canonical lineage order (never filtered `picks`).
+struct K2CohortRoot {
+    id: blood_core.DefId
+    name: str
+    path: str
+    pkg: str
+    dependency: bool
+}
+
+/// Whether `root` is a test root of the package `(dependency, pkg)` (or of the single file
+/// `fallback_path` when `pkg == ""`).
+fn k2_cohort_same_pkg(root: K2TestRoot, dependency: bool, pkg: str, fallback_path: str) -> bool {
+    if root.kind is .Definition || root.dependency != dependency { return false }
+    if pkg != "" { root.pkg == pkg } else { root.path == fallback_path }
+}
+
+fn k2_cohort_root_runnable(root: K2TestRoot, target: str) -> bool {
+    k2_meta_skip_reason(root.meta, k2_test_target_os_bit(target)) is .None
+}
+
+/// Canonical identity of one link cohort (independent of `native` config and `lane`):
+/// `(dependency, pkg, pkg_home, scope)`. All tests in a cohort share one `Group(d).Link`
+/// product and one `.TestManifest`.
+@derive(Eq, bind.Pack)
+struct K2LinkCohortKey {
+    dependency: bool
+    pkg: str
+    pkg_home: str
+    scope: str = ""
+}
+
+fn K2LinkCohortKey.digest(key: K2LinkCohortKey) -> blood.Hash {
+    let raw = blood_core.packed(key)
+    blood.digest("b2.query.test-link-cohort.v1", raw.view_of())
+}
+
+/// Extract the package source root from a `k2_pkg_home_key` (`"home:<idx>:<root>"` -> `"<root>"`).
+fn k2_pkg_home_root(pkg_home: str) -> str {
+    if !pkg_home.starts_with("home:") { return "" }
+    for i in 5..pkg_home.len() {
+        if pkg_home.byte(i) == ':' { return pkg_home[i + 1..pkg_home.len()] }
+    }
+    ""
+}
+
+/// First subdirectory of `path` under `pkg_root`, or `"."` for files directly inside `pkg_root`.
+fn k2_cohort_subdir(pkg_root: str, path: str) -> str {
+    let start = if pkg_root != "" && path.len() > pkg_root.len() && path.starts_with(pkg_root) && path.byte(pkg_root.len()) == '/' {
+        pkg_root.len() + 1
+    } else { 0u64 }
+    for i in start..path.len() {
+        if path.byte(i) == '/' {
+            return if i == start { "." } else { path[start..i] }
+        }
+    }
+    "."
+}
+
+/// Maximum tests in one whole-package cohort before partitioning deterministically by first
+/// subdirectory under `pkg_home` (and stable sorted slices if a single subdir exceeds this cap).
+/// Keeps normal packages (including `bgrep`, `bfd`, `pkg/terminal`, `toml`, `ui`, `tls`) as one
+/// canonical cohort while preventing monolith packages (`compiler/`, `bsqlite`, `std`) from
+/// linking thousands of unrelated tests on a narrow `-k` or subdir-scoped run.
+const K2_COHORT_MAX_ROOTS: u64 = 512
+
+/// Maximum unselected sibling tests that writable cohort widening may add to a package,
+/// subdirectory, or file cohort. Keeps small/medium packages (e.g. `bwc`, `toml`, `bsed`, and
+/// small fixtures) as one canonical cohort for `-k` reuse while preventing partial runs on large
+/// packages (`std`, `compiler`, `bsqlite`) from checking and linking hundreds of unrelated tests.
+const K2_COHORT_WIDEN_MAX: u64 = 128
+
+/// Minimum selected tests in a package before automatic cohort widening pulls in unselected
+/// sibling tests. Keeps 1-7 test selections cohorted strictly over their own picks unless
+/// `BLOOD_TEST_COHORT=1` (`force_widen`) opts in.
+const K2_COHORT_WIDEN_MIN: u64 = 8
+
+/// Widening scope chosen once per package from its root counts and the geometry of its selected
+/// picks (cached and uncached alike, so cold and warm runs agree on one cohort key).
+@derive(Eq, Copy)
+enum K2CohortScopeMode {
+    /// Cohort only the uncached selected picks in one `"sel:all"` group (no unselected siblings).
+    SelectedOnly
+    /// The whole package (`""`), sliced by `dir:<subdir>` above the root limit.
+    Package
+    /// The single selected subdirectory (`"dir:<subdir>"`), sliced above the root limit.
+    Subdir
+    /// The single selected file (`"file:<path>"`), sliced above the root limit.
+    File
+}
+
+/// Deferred slice descriptor returned by [[k2_cohort_plan_scope]] so `k2_execute_cohort`
+/// deduplicates picks by group digest before cloning any `K2CohortRoot` values.
+enum K2ScopeSlice {
+    Empty
+    All
+    Subdir(str, u64, u64)
+    File(str, u64, u64)
+}
+
+/// Per-package subdir and file index built once over a borrowed `K2CohortRoot` roster when
+/// cohort scoping partitions by subdir or file.
+struct K2PkgScopeIndex {
+    pkg_root: str
+    by_subdir: Map<str, Vec<u64>>
+    by_file: Map<str, Vec<u64>>
+    subdir_pos: Map<blood_core.DefId, u64>
+    file_pos: Map<blood_core.DefId, u64>
+}
+
+/// Choose the canonical cohort scope mode for one package. `widen_limit` bounds the unselected
+/// sibling tests widening may add, and widening never splits a partial selection that spans
+/// several files or subdirectories into several binaries:
+/// - `SelectedOnly` when widening is disabled, below `widen_min` (unless `force_widen`), or no
+///   wider scope stays within `widen_limit` unselected siblings.
+/// - `Package` when the whole package adds `<= widen_limit` unselected tests.
+/// - `Subdir` when every selected pick lies in one subdir adding `<= widen_limit` unselected tests.
+/// - `File` when every selected pick lies in one file and either `force_widen` is set or that
+///   file adds `<= widen_limit` unselected tests.
+fn k2_cohort_choose_mode(
+    allow_widen: bool,
+    force_widen: bool,
+    pkg_total: u64,
+    selected_in_pkg: u64,
+    single_subdir_total: Option<u64>,
+    single_file_total: Option<u64>,
+    widen_min: u64,
+    widen_limit: u64,
+) -> K2CohortScopeMode {
+    if !allow_widen || selected_in_pkg == 0 || pkg_total == 0 { return .SelectedOnly }
+    if !force_widen && selected_in_pkg < widen_min { return .SelectedOnly }
+    let max_with_widen = k2_cohort_widen_ceiling(selected_in_pkg, widen_limit)
+    if pkg_total <= max_with_widen { return .Package }
+    if single_subdir_total is .Some(sub_total) && sub_total > 0 && sub_total <= max_with_widen {
+        return .Subdir
+    }
+    if single_file_total is .Some(file_total) && file_total > 0 && (force_widen || file_total <= max_with_widen) {
+        return .File
+    }
+    .SelectedOnly
+}
+
+/// Largest scope total (`selected_in_pkg + widen_limit`, saturating) widening may reach.
+fn k2_cohort_widen_ceiling(selected_in_pkg: u64, widen_limit: u64) -> u64 {
+    if std.u64.MAX - selected_in_pkg < widen_limit { std.u64.MAX } else { selected_in_pkg + widen_limit }
+}
+
+/// Whether planning a scope from `total` roots under `mode` requires `K2PkgScopeIndex`.
+fn k2_cohort_scope_needs_index(total: u64, mode: K2CohortScopeMode, limit: u64) -> bool {
+    match mode {
+        .SelectedOnly => false
+        .Package => limit != 0 && total > limit
+        .Subdir | .File => true
+    }
+}
+
+/// Whole-roster scope descriptor when [[k2_cohort_scope_needs_index]] is false.
+fn k2_cohort_plan_whole_scope(total: u64, mode: K2CohortScopeMode) -> (str, K2ScopeSlice) {
+    let scope = if mode is .SelectedOnly { "sel:all" } else { "" }
+    if total == 0 { (scope, .Empty) } else { (scope, .All) }
+}
+
+/// Index `roots` once by first subdirectory under `pkg_root` and by full `path`, recording
+/// each root's first position inside its subdir and file bucket.
+fn k2_cohort_index_roots(roots: [K2CohortRoot], pkg_root: str) -> K2PkgScopeIndex {
+    let by_subdir = Map.new<str, Vec<u64>>()
+    let by_file = Map.new<str, Vec<u64>>()
+    let subdir_pos = Map.with_capacity<blood_core.DefId, u64>(roots.len())
+    let file_pos = Map.with_capacity<blood_core.DefId, u64>(roots.len())
+    for i in 0..roots.len() {
+        let r = roots[i]
+        let sd = k2_cohort_subdir(pkg_root, r.path)
+        let s_slot = by_subdir.ensure_str<Vec<u64>>(sd, [])
+        let s_pos = by_subdir.values[s_slot].len()
+        by_subdir.push_at<str, u64>(s_slot, i)
+        let _ = subdir_pos.ensure(r.id, s_pos)
+        let f_slot = by_file.ensure_str<Vec<u64>>(r.path, [])
+        let f_pos = by_file.values[f_slot].len()
+        by_file.push_at<str, u64>(f_slot, i)
+        let _ = file_pos.ensure(r.id, f_pos)
+    }
+    K2PkgScopeIndex { pkg_root: pkg_root.clone(), by_subdir, by_file, subdir_pos, file_pos }
+}
+
+fn k2_cohort_plan_slice(prefix: str, roots: [K2CohortRoot], idxs: [u64], pos_map: Map<blood_core.DefId, u64>, pick_id: blood_core.DefId, limit: u64, is_file: bool, key: str) -> (str, K2ScopeSlice) {
+    let .Some(pos) = pos_map.get_cloned(pick_id) else { return ("$prefix#missing", .Empty) }
+    if pos >= idxs.len() || roots[idxs[pos]].id != pick_id { return ("$prefix#missing", .Empty) }
+    let bucket = pos / limit
+    let lo = bucket * limit
+    let hi = if lo + limit < idxs.len() { lo + limit } else { idxs.len() }
+    if lo >= hi { return ("$prefix#$bucket", .Empty) }
+    let slice = if is_file { K2ScopeSlice.File(key.clone(), lo, hi) } else { K2ScopeSlice.Subdir(key.clone(), lo, hi) }
+    ("$prefix#$bucket", slice)
+}
+
+fn k2_cohort_plan_subdir_scope(roots: [K2CohortRoot], index: K2PkgScopeIndex, pick_path: str, pick_id: blood_core.DefId, limit: u64) -> (str, K2ScopeSlice) {
+    let subdir = k2_cohort_subdir(index.pkg_root, pick_path)
+    let .Some(sub_idxs) = index.by_subdir.get_view(subdir) else { return ("dir:$subdir", .Empty) }
+    let sub_len = sub_idxs.len()
+    if sub_len <= limit || limit == 0 {
+        return if sub_len == 0 { ("dir:$subdir", .Empty) } else { ("dir:$subdir", .Subdir(subdir.clone(), 0u64, sub_len)) }
+    }
+    k2_cohort_plan_slice("dir:$subdir", roots, sub_idxs.view_of(), index.subdir_pos, pick_id, limit, false, subdir.clone())
+}
+
+fn k2_cohort_plan_file_scope(roots: [K2CohortRoot], index: K2PkgScopeIndex, pick_path: str, pick_id: blood_core.DefId, limit: u64) -> (str, K2ScopeSlice) {
+    let .Some(file_idxs) = index.by_file.get_view(pick_path) else { return ("file:$pick_path", .Empty) }
+    let file_len = file_idxs.len()
+    if file_len <= limit || limit == 0 {
+        return if file_len == 0 { ("file:$pick_path", .Empty) } else { ("file:$pick_path", .File(pick_path.clone(), 0u64, file_len)) }
+    }
+    k2_cohort_plan_slice("file:$pick_path", roots, file_idxs.view_of(), index.file_pos, pick_id, limit, true, pick_path)
+}
+
+/// Plan the cohort scope label and deferred slice for one pick in O(1) using `index`.
+fn k2_cohort_plan_scope(roots: [K2CohortRoot], index: K2PkgScopeIndex, pick_path: str, pick_id: blood_core.DefId, mode: K2CohortScopeMode, limit: u64) -> (str, K2ScopeSlice) {
+    match mode {
+        .SelectedOnly => k2_cohort_plan_whole_scope(roots.len(), .SelectedOnly)
+        .Package => {
+            if limit == 0 || roots.len() <= limit {
+                k2_cohort_plan_whole_scope(roots.len(), .Package)
+            } else {
+                k2_cohort_plan_subdir_scope(roots, index, pick_path, pick_id, limit)
+            }
+        }
+        .Subdir => k2_cohort_plan_subdir_scope(roots, index, pick_path, pick_id, limit)
+        .File => k2_cohort_plan_file_scope(roots, index, pick_path, pick_id, limit)
+    }
+}
+
+/// Materialize one planned cohort slice into an owned root vector.
+fn k2_cohort_materialize_scope(roots: [K2CohortRoot], index: K2PkgScopeIndex, slice: K2ScopeSlice) -> Vec<K2CohortRoot> {
+    match slice {
+        .Empty => []
+        .All => [r.clone() for r in roots]
+        .Subdir(subdir, lo, hi) => {
+            let .Some(idxs) = index.by_subdir.get_view(subdir) else { return [] }
+            [roots[idxs[k]].clone() for k in lo..hi]
+        }
+        .File(path, lo, hi) => {
+            let .Some(idxs) = index.by_file.get_view(path) else { return [] }
+            [roots[idxs[k]].clone() for k in lo..hi]
+        }
+    }
+}
+
+fn k2_cohort_sort_roots(roots: Vec<K2CohortRoot>) -> Vec<K2CohortRoot> {
+    let by_lin = Map.with_capacity<blood.ingest.Lineage, u64>(roots.len())
+    let lins: Vec<blood.ingest.Lineage> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() {
+        let lin = blood.query.as_lineage(roots[i].id)
+        let before = by_lin.len()
+        let _ = by_lin.ensure(lin, i)
+        if by_lin.len() != before { lins.push(lin) }
+    }
+    let out: Vec<K2CohortRoot> = Vec.with_capacity(lins.len())
+    for lin in blood.query.close_sort_lineages(lins) {
+        if by_lin.get_cloned(lin) is .Some(i) { out.push(roots[i].clone()) }
+    }
+    out
+}
+
+@derive(Copy, bind.Pack)
+struct K2Lookup { reader: blood_core.DefId, key: blood_core.InputKey, seen: blood_core.Presence }
+
+struct K2Graph {
+    untracked: bool = false
+    edges: Vec<K2Dependency> = []
+    gaps: Vec<K2Notice> = []
+    tests: Vec<blood_core.DefId> = []
+    impls: Set<blood_core.DefId> = Set.new()
+    derives: Set<blood_core.DefId> = Set.new()
+    offers: Map<blood_core.InputKey, Vec<blood_core.DefId>> = Map.new()
+    lookups: Vec<K2Lookup> = []
+    names: Map<blood_core.DefId, blood_core.DefName> = Map.new()
+    slots: Map<blood_core.DefId, Vec<blood_core.DefId>> = Map.new()
+}
+
+@derive(Eq, Copy, bind.Pack)
+enum K2FormKind { Other, Test, Impl, Derive }
+
+@derive(bind.Pack)
+struct K2BaseMember {
+    id: blood_core.DefId
+    content: blood_core.ContentHash
+    name: blood_core.DefName
+    kind: K2FormKind
+    slots: Vec<blood_core.DefId> = []
+    buckets: Vec<blood_core.ContentDigest> = []
+}
+
+@derive(Copy)
+priv enum FormBuckets { Skip, Include }
+
+priv fn k2_decode_member_body(e: blood_core.DefEntry, move body: blood_core.DefContent, buckets_mode: FormBuckets) -> K2BaseMember fails { HostRefusal } {
+    let m = blood.query.decode_form(e.name.clone(), body) ?? fail HostRefusal { text: "invalid K2 member ${e.name.label}" }
+    let buckets: Vec<blood_core.ContentDigest> = match buckets_mode {
+        .Include => {
+            let (_, b) = blood.store_v2.form_buckets(body.form.view_of()) ?? fail HostRefusal { text: "invalid K2 candidate index" }
+            move b
+        }
+        .Skip => []
+    }
+    if m.form.canon.len() == 0 { fail HostRefusal { text: "empty K2 form" } }
+    let tag = blood.codec.def_tag_of(m.form.canon[0]) ?? fail HostRefusal { text: "invalid K2 tag" }
+    let kind = if tag is .Test { K2FormKind.Test }
+        else if tag is .Impl {
+            if blood.query.attached_target(m) is .Some { K2FormKind.Derive } else { K2FormKind.Impl }
+        } else { K2FormKind.Other }
+    K2BaseMember { id: e.id, content: e.content, name: e.name.clone(), kind, slots: move body.slots, buckets }
+}
+
+fn k2_decode_member(mut owner: blood.store_v2.Session, e: blood_core.DefEntry) -> K2BaseMember needs { std.sys.Fs } fails { HostRefusal } {
+    k2_decode_member_body(e, k2_form(mut owner, e.id)?, .Include)?
+}
+
+priv fn k2_add_member_parts(mut g: K2Graph, id: blood_core.DefId, move name: blood_core.DefName, move slots: Vec<blood_core.DefId>, kind: K2FormKind, buckets: [blood_core.ContentDigest], want_offers: bool) {
+    if want_offers {
+        g.offers.push_entry<blood_core.InputKey, blood_core.DefId>(blood.store_v2.candidate(name), id)
+        for key in buckets { g.offers.push_entry<blood_core.InputKey, blood_core.DefId>(blood.store_v2.bucket_key(key), id) }
+    }
+    g.names.insert(id, move name)
+    g.slots.insert(id, move slots)
+    match kind {
+        .Test => g.tests.push(id)
+        .Derive => { let _ = g.derives.insert(id); () }
+        .Impl => { let _ = g.impls.insert(id); () }
+        .Other => ()
+    }
+}
+
+priv fn k2_add_member_move(mut g: K2Graph, move m: K2BaseMember, want_offers: bool) {
+    let buckets = move m.buckets
+    k2_add_member_parts(mut g, m.id, move m.name, move m.slots, m.kind, buckets.view_of(), want_offers)
+}
+
+fn k2_add_member(mut g: K2Graph, m: K2BaseMember) {
+    k2_add_member_parts(mut g, m.id, m.name.clone(), m.slots.clone(), m.kind, m.buckets.view_of(), true)
+}
+
+/// Batch-admitted `.Form` read scope for decoding entries in caller order. After `admit_inputs`
+/// and one `prepare_routing`, reads unpack straight from the resident `SnapshotSource` slice,
+/// skipping per-entry `Store.fence()` hashing and `copy_input` cloning. On a batch fault,
+/// callers still decode the admitted prefix before refusing without reopening `objects`, and
+/// call [[form_batch_finish]] so a re-raised fault after replay populated every entry refuses.
+@derive(Copy)
+priv enum FormBatch {
+    Scalar,
+    Ready { head: blood_core.SnapshotId },
+    Faulted { head: blood_core.SnapshotId },
+}
+
+priv fn form_batch_admit(mut owner: blood.store_v2.Session, move keys: Vec<blood_core.InputKey>) -> FormBatch needs { std.sys.Fs } {
+    if keys.len() < 2 { return .Scalar }
+    let admitted: Option<()> = try owner.admit_inputs(keys.view_of())
+    owner.prepare_routing()
+    let head = owner.view().head().id()
+    if admitted is .Some(_) { .Ready { head } } else { .Faulted { head } }
+}
+
+priv fn form_batch_admit_entries(mut owner: blood.store_v2.Session, entries: [blood_core.DefEntry]) -> FormBatch needs { std.sys.Fs } {
+    if entries.len() < 2 { return .Scalar }
+    let keys: Vec<blood_core.InputKey> = Vec.with_capacity(entries.len())
+    for e in entries { keys.push(blood.store_v2.member(e.id, .Form)) }
+    form_batch_admit(mut owner, move keys)
+}
+
+/// Read `id`'s `.Form` (which must have been passed to `form_batch_admit` when not `.Scalar`).
+priv fn form_batch_read(b: FormBatch, mut owner: blood.store_v2.Session, id: blood_core.DefId) -> blood_core.DefContent needs { std.sys.Fs } fails { HostRefusal } {
+    match b {
+        .Scalar => k2_form(mut owner, id)?
+        .Ready { head } | .Faulted { head } => {
+            let input = blood_core.SnapshotSource.fetch(owner.view(), head, blood.store_v2.member(id, .Form))
+                ?? fail HostRefusal { text: "K2 form unavailable" }
+            let bytes = input.bytes ?? fail HostRefusal { text: "K2 form absent" }
+            blood_core.unpacked<blood_core.DefContent>(bytes) ?? fail HostRefusal { text: "invalid K2 form" }
+        }
+    }
+}
+
+priv fn form_batch_decode_with(b: FormBatch, mut owner: blood.store_v2.Session, e: blood_core.DefEntry, buckets: FormBuckets) -> K2BaseMember needs { std.sys.Fs } fails { HostRefusal } {
+    k2_decode_member_body(e, form_batch_read(b, mut owner, e.id)?, buckets)?
+}
+
+priv fn form_batch_decode(b: FormBatch, mut owner: blood.store_v2.Session, e: blood_core.DefEntry) -> K2BaseMember needs { std.sys.Fs } fails { HostRefusal } {
+    form_batch_decode_with(b, mut owner, e, .Include)?
+}
+
+/// Refuse if `admit_inputs` re-raised a fault after replay populated every entry.
+priv fn form_batch_finish(b: FormBatch) fails { HostRefusal } {
+    if b is .Faulted { fail HostRefusal { text: "K2 form unavailable" } }
+}
+
+/// Strip neither interface slots nor contract references. The K2 importer has already
+/// separated speculative method candidates from the slots the source actually bound.
+fn k2_forms_with(mut owner: blood.store_v2.Session, entries: [blood_core.DefEntry], want_offers: bool) -> K2Graph needs { std.sys.Fs } fails { HostRefusal } {
+    let batch = form_batch_admit_entries(mut owner, entries)
+    let buckets = if want_offers { FormBuckets.Include } else { FormBuckets.Skip }
+    let g = K2Graph { names: Map.with_capacity(entries.len()), slots: Map.with_capacity(entries.len()) }
+    for e in entries {
+        k2_add_member_move(mut g, form_batch_decode_with(batch, mut owner, e, buckets)?, want_offers)
+    }
+    form_batch_finish(batch)?
+    g
+}
+
+fn k2_edge(mut g: K2Graph, caller: blood_core.DefId, dep: blood_core.DefId, reason: K2Reason) {
+    if caller == dep { return }
+    let why = if g.derives.contains(dep) || g.derives.contains(caller) { K2Reason.DeriveEdge }
+        else if g.impls.contains(dep) { K2Reason.ImplEdge } else { reason }
+    g.edges.push(K2Dependency { caller, dependency: dep, why })
+}
+
+fn k2_slot_edges(mut g: K2Graph) fails { HostRefusal } {
+    let slots_map = move g.slots
+    g.slots = Map.new()
+    for id in slots_map.keys_view() {
+        let .Some(slots) = slots_map.get_view(id) else {
+            g.slots = move slots_map
+            fail HostRefusal { text: "invalid slot table" }
+        }
+        for dep in slots.view_of() { k2_edge(mut g, id, dep, .TransitiveDef) }
+    }
+    g.slots = move slots_map
+}
+
+fn k2_output_edges(out: blood_core.Output, mut edges: Vec<(blood_core.DefId, K2Reason)>) fails { HostRefusal } {
+    let .Ready(raw) = out.answer else { return }
+    if out.facet is .TypedCore {
+        let core = blood_core.unpacked_within<blood.query.CheckCore>(raw, blood.query.QUERY_UNPACK_LIMIT) ?? fail HostRefusal { text: "invalid K2 checked core" }
+        if core.types is .Checked { slot_lineages, .. } {
+            for slot in slot_lineages {
+                if slot is .Some(lin) { edges.push((blood.query.as_id(lin), .TransitiveDef)) }
+            }
+        }
+    } else if out.facet is .Generated {
+        let body = blood_core.unpacked_within<blood_core.DefContent>(raw, blood.query.QUERY_UNPACK_LIMIT) ?? fail HostRefusal { text: "invalid K2 expansion" }
+        for dep in body.slots { edges.push((dep, .DeriveEdge)) }
+    } else if out.facet is .Calls {
+        let calls = blood_core.unpacked_within<Vec<blood.query.UnitCall>>(raw, blood.query.QUERY_UNPACK_LIMIT) ?? fail HostRefusal { text: "invalid K2 calls" }
+        for call in calls { edges.push((call.key.id, .TransitiveDef)) }
+    }
+}
+
+/// The checked core uses `checked_instance_slots`, not the table of all candidates a
+/// probe happened to inspect. In particular `==` closes an impl slot the source lacks.
+fn k2_evidence(mut g: K2Graph, id: blood_core.DefId, out: blood_core.Output) fails { HostRefusal } {
+    let edges: Vec<(blood_core.DefId, K2Reason)> = []
+    k2_output_edges(out, mut edges)?
+    for (dep, why) in edges { k2_edge(mut g, id, dep, why) }
+}
+
+fn k2_provider_reason(phase: blood_core.Phase, key: blood_core.OutputKey) -> Option<(blood_core.DefId, K2Reason)> {
+    let .Member(dep) = key.provider.subject else { return .None }
+    if phase is .Check && key.facet is .Effects | .TypedCore { .Some((dep, .ContractEdge)) }
+    else if phase is .Expand | .Behavior { .Some((dep, .DeriveEdge)) }
+    else if key.facet is .BakedValue | .EmbeddedBody | .ControlFlowLoan { .Some((dep, .TransitiveDef)) }
+    else { .None }
+}
+
+/// A Check reads Effects only for a selected requires and TypedCore for proofs in
+/// requires, ensures and refined rules. Merely probing a Signature isn't a call.
+fn k2_provider(mut g: K2Graph, id: blood_core.DefId, phase: blood_core.Phase, key: blood_core.OutputKey) {
+    if k2_provider_reason(phase, key) is .Some((dep, why)) { k2_edge(mut g, id, dep, why) }
+}
+
+struct K2Dependencies {
+    providers: Vec<blood_core.OutputKey>
+    candidates: Vec<(blood_core.InputKey, blood_core.Presence)> = []
+}
+
+/// The only query-index adapter. Decode this probe on the wave's pinned session.
+/// Keep SCC peers and both positive and negative candidate reads; never expose
+/// page/ordinal ids to the planner. No trace is distinct from a trace with no edges.
+fn k2_dependencies_with(trace: blood.query.PlannerTrace, pin: blood.query.CacheStamp, key: blood_core.Probe, want_candidates: bool) -> K2Dependencies fails { HostRefusal } {
+    let m = trace.dependencies(pin, key) ?? fail HostRefusal { text: "missing K2 dependency evidence" }
+    let deps = K2Dependencies { providers: move m.peers }
+    for r in m.key.reads {
+        match r.selector {
+            .Input(k) => if want_candidates && k.kind is .Candidates { deps.candidates.push((k, r.seen)) }
+            .Output(k) => deps.providers.push(k)
+        }
+    }
+    deps
+}
+
+fn k2_dependencies(trace: blood.query.PlannerTrace, pin: blood.query.CacheStamp, key: blood_core.Probe) -> K2Dependencies fails { HostRefusal } {
+    k2_dependencies_with(trace, pin, key, true)?
+}
+
+/// `stage_link` folds the whole runtime closure into every test cone, even
+/// for helpers reached only through the report ABI. The transitive part uses
+/// the same checked slots as ordinary calls. Never borrow *new* runtime ids
+/// when checking the accepted catalog across a deletion or recreation.
+priv fn k2_wanted_rt_roots() -> Set<str> {
+    let rt = blood.link.rt_roots()
+    let rtp = blood.link.rt_print_roots()
+    let wanted = Set.with_capacity<str>(rt.len() + rtp.len())
+    for name in rt { let _ = wanted.insert(name.clone()) }
+    for name in rtp { let _ = wanted.insert(name.clone()) }
+    wanted
+}
+
+fn k2_runtime_edges(mut g: K2Graph, mut q: blood.query.QueryRequest) fails { HostRefusal } {
+    let key = blood.query.close_target_key()
+    let target = {
+        let raw = q.parameters.get_view(key) ?? fail HostRefusal { text: "missing K2 close target" }
+        blood_core.unpacked<blood.query.CloseTarget>(raw.view_of()) ?? fail HostRefusal { text: "invalid K2 close target" }
+    }
+    let wanted = k2_wanted_rt_roots()
+    target.runtime.clear()
+    if k2_pkg_is_std_meta(q.parameters, "std") {
+        for id in g.names.keys_view() {
+            let name = g.names.get_view(id) ?? fail HostRefusal { text: "missing K2 name" }
+            if name.pkg != "std" { continue }
+            let full = blood.declared_join(name.ns, name.label)
+            let is_wanted = wanted.contains(full)
+            if !is_wanted && !blood.link.rt_is_prop_helper(full) { continue }
+            if is_wanted {
+                target.runtime.push(blood.query.RuntimeRoot { id, name: full })
+            }
+            for test_id in g.tests {
+                g.edges.push(K2Dependency { caller: test_id, dependency: id, why: .TransitiveDef })
+            }
+        }
+    }
+    target.runtime.sort_by_key(|r: blood.query.RuntimeRoot| -> str { r.name.clone() })
+    for i in 1..target.runtime.len() {
+        if target.runtime[i - 1].name == target.runtime[i].name { fail HostRefusal { text: "duplicate K2 runtime root" } }
+    }
+    q.parameters.insert(key, blood_core.packed(target))
+}
+
+const K2_INCOMPLETE_REACH_PREFIX: str = "incomplete reach: "
+
+fn k2_record_issues(mut g: K2Graph, issues: [blood.query.QueryIssue]) fails { HostRefusal } {
+    for issue in blood.query.reported_issues(issues) {
+        let label = match issue.group {
+            .Some(refusal) => {
+                let d = refusal.digest
+                "group:${blood.Hash { a: d.a, b: d.b, c: d.c, d: d.d }.hex()}"
+            }
+            .None => {
+                let name = g.names.get_view(issue.member) ?? fail HostRefusal { text: "unnamed K2 refusal" }
+                blood.declared_join(name.ns, name.label)
+            }
+        }
+        let fault = blood_core.unpacked<blood.drive_core.Fault>(issue.fault) ?? fail HostRefusal { text: "malformed K2 refusal" }
+        let why = "${K2_INCOMPLETE_REACH_PREFIX}${blood.diag.render_fault(fault, .Compact)}"
+        g.gaps.push(K2Notice { name: label, why })
+    }
+}
+
+/// A private wave is important here. Even a clean partial selection cannot publish
+/// HEAD. No prior memo is trusted and no graph is installed. Use the real scheduler so
+/// discarded attempts and speculative candidate reads never become evidence.
+fn k2_graph(mut owner: blood.store_v2.Session, q: blood.query.QueryRequest, dir: str) -> K2Graph needs { std.sys.Fs } fails { HostRefusal } {
+    let entries = try { qv2_entries(mut owner)? } catch { fault => fail HostRefusal { text: qv2_query_fault_text(fault) } }
+    k2_graph_with(mut owner, entries.view_of(), q, dir, true)?
+}
+
+fn k2_graph_with(mut owner: blood.store_v2.Session, entries: [blood_core.DefEntry], q: blood.query.QueryRequest, dir: str, want_lookups: bool) -> K2Graph needs { std.sys.Fs } fails { HostRefusal } {
+    let g = k2_forms_with(mut owner, entries, want_lookups)?
+    k2_slot_edges(mut g)?
+    let products = [blood.query.member_product(e.id, .Check) for e in entries]
+    // Collect only admitted proposals. This wave never needs to stage a
+    // cache row, and a whole-library guard cannot name an implicit test edge.
+    let request = blood.query.QueryRequest {
+        scope: .Roots(products), index: .BranchGreen, mode: .Incremental, durable: [],
+        proofs: .None, collect_dependencies: true, copy_answers: false, cache_dir: dir.clone(), ..q.clone()
+    }
+    k2_runtime_edges(mut g, mut request)?
+    let pin = blood.query.CacheStamp.of(owner)
+    let cache = blood.query.open_cache(pin, request) ?? fail HostRefusal { text: "cannot open K2 reachability index" }
+    defer cache.close()
+    if cache.parent is .Some || cache.mode is .Cold { fail HostRefusal { text: "expected private K2 reachability index" } }
+    let wave = try {
+        let snapshot = blood.query.pin_delta(mut owner, .None)?
+        blood.query.run_wave(mut cache, mut owner, blood.query.QueryStage<blood.query.WaveRecorder> {}, request, .ReadOnly, move snapshot)?
+    } catch { fault => fail HostRefusal { text: qv2_query_fault_text(fault) } }
+    if wave.pending.len() != 0 || blood.query.CacheStamp.of(owner) != pin { fail HostRefusal { text: "incomplete K2 reachability" } }
+    // A failed check has no reusable trace. Raw slots and old evidence still
+    // select known callers, but a missing implicit edge cannot be disproved.
+    k2_record_issues(mut g, wave.issues.view_of())?
+    let trace = if g.gaps.len() != 0 { Option<blood.query.PlannerTrace>.None } else {
+        try { Option.Some(blood.query.take_dependencies(mut wave, mut owner)?) } catch {
+            blood.query.QueryFault.MissingTrace | blood.query.QueryFault.Unsettled | blood.query.QueryFault.MissingMemo => {
+                g.untracked = true
+                g.gaps.push(K2Notice { name: "selection", why: "incomplete K2 dependency evidence" })
+                Option<blood.query.PlannerTrace>.None
+            }
+            fault => fail HostRefusal { text: qv2_query_fault_text(fault) }
+        }
+    }
+    for product in wave.computed.keys_view() {
+        let .Member(id) = product.subject else { continue }
+        let rows = wave.computed.get_view(product) ?? fail HostRefusal { text: "missing K2 product" }
+        for out in rows.view_of() { k2_evidence(mut g, id, out)? }
+        let probe = blood_core.Probe { product, domain: q.domains.at(product.phase) }
+        if trace is .Some(complete) {
+            let deps = k2_dependencies_with(complete, pin, probe, want_lookups)?
+            for key in deps.providers { k2_provider(mut g, id, product.phase, key) }
+            if want_lookups {
+                for (key, seen) in deps.candidates { g.lookups.push(K2Lookup { reader: id, key, seen }) }
+            }
+        }
+    }
+    g
+}
+
+/// A lookup belongs to the graph where the observation was made. Only the changed
+/// membership contributes an edge; editing one impl's *body* never wakes all readers
+/// of its trait family. This is symmetric for appearance and withdrawal.
+fn k2_changes(mut here: K2Graph, other: K2Graph) {
+    let added = Map.new<blood_core.InputKey, Vec<blood_core.DefId>>()
+    for key in other.offers.keys_view() {
+        let .Some(providers) = other.offers.get_view(key) else { continue }
+        if here.offers.get_view(key) is .Some(prev) {
+            let known = Set.with_capacity<blood_core.DefId>(prev.len())
+            for id in prev.view_of() { let _ = known.insert(id) }
+            for id in providers.view_of() {
+                if !known.contains(id) { added.push_entry<blood_core.InputKey, blood_core.DefId>(key, id) }
+            }
+        } else {
+            for id in providers.view_of() { added.push_entry<blood_core.InputKey, blood_core.DefId>(key, id) }
+        }
+    }
+    for r in here.lookups {
+        let .Some(providers) = added.get_view(r.key) else { continue }
+        for id in providers.view_of() {
+            let why: K2Reason = if r.seen is .Absent { .AbsenceEdge } else if other.derives.contains(id) { .DeriveEdge }
+                else if other.impls.contains(id) { .ImplEdge } else { .TransitiveDef }
+            k2_edge(mut here, r.reader, id, why)
+        }
+    }
+    // The binder precedes Check. Rebinding the entire checkout (not just dirty files)
+    // is what observes a shadowing declaration where the old slot named the prelude.
+    let prelude = blood.resolve.std_prelude()
+    for caller in here.slots.keys_view() {
+        let .Some(now) = here.slots.get_view(caller) else { continue }
+        let .Some(old) = other.slots.get_view(caller) else { continue }
+        for id in now.view_of() {
+            let .Some(name) = here.names.get_view(id) else { continue }
+            let .Some(full) = prelude.get_view(name.label) else { continue }
+            if other.offers.contains(blood.store_v2.candidate(name)) { continue }
+            for prior in old.view_of() {
+                let .Some(shadowed) = other.names.get_view(prior) else { continue }
+                if shadowed.pkg == "std" && blood.declared_join(shadowed.ns, shadowed.label) == full {
+                    here.edges.push(K2Dependency { caller, dependency: id, why: .AbsenceEdge })
+                }
+            }
+        }
+    }
+}
+
+/// Keep request and query inputs together. A run cannot substitute a different
+/// replay, budget, scope, target parameter or std after selection.
+struct K2Selection {
+    reach: K2ReachWork = .Direct
+    /// Wall time of each selection step, for `BLOOD_QUERY_PROFILE=1`.
+    times: Vec<(str, u64)> = []
+    plan: K2TestPlan
+    roots: Vec<K2TestRoot>
+    query: blood.query.QueryRequest
+    request: TestRequest
+}
+
+/// Only path selection can need an old path. Names, bodies and identities come
+/// exclusively from the pinned owner. Never guess the file of a deleted member.
+fn k2_retired(
+    mut prior: blood.store_v2.Session,
+    q: blood.query.QueryRequest,
+    roots: Vec<K2TestRoot>,
+    args: Vec<K2TargetArg>,
+    req: TestRequest,
+) -> Vec<K2TestRoot> needs { std.sys.Fs } fails { HostRefusal } {
+    // Only a live *definition* keeps its identity at its path. A live test that took
+    // over the name says nothing about where the retired definition used to live.
+    let live = Map.with_capacity<blood_core.DefId, str>(roots.len())
+    for r in roots { if r.kind is .Definition { live.insert(r.id, r.path.clone()) } }
+    let retired: Vec<K2TestRoot> = []
+    if k2_prior_decls(prior, q.cache_dir, q) is .Some(decls) {
+        // Only path or package targets that `k2_targets` will pass to `k2_paths(..., .Retired, ...)`
+        // read `r.test_file`; skip suite-covered directories/packages and (without `--all-reaching`)
+        // live test files so unrelated or stale-version retired forms are never decoded.
+        let probe_args: Vec<u64> = []
+        for i in 0..args.len() {
+            let key = args[i].path_key
+            if key == "" { continue }
+            let is_file = blood.host.has_blood_source_ext(key)
+            if is_file && test_file_path(key) { continue }
+            let suites = req.cases is .Default && !is_file && k2_has_test_file_root(roots, key)
+            let is_test_file = is_file && !req.all_reaching && k2_has_test_file_root(roots, key)
+            if !k2_skips_path_defs(is_test_file, suites, req) { probe_args.push(i) }
+        }
+        let probe_pkgs: Vec<str> = []
+        if req.cases is .Default {
+            for arg in args {
+                // Match `k2_targets` precedence: skip when a live path root already wins (not
+                // retired-only hits, whose `test_file` is not known yet) or a live verbatim name
+                // shadows an `r#` operand.
+                let .Some(cand) = k2_pkg_candidate(roots, [], arg, req.cases) else { continue }
+                if (for r in roots { if k2_root_hit(arg.path_key, r) { break true } } else { false }) { continue }
+                if !k2_pkg_has_suites(roots, cand, req) { probe_pkgs.push(move cand) }
+            }
+        }
+        let batch_by_path: Map<str, bool> = Map.new()
+        for r in move k2_roots(mut prior, decls, .Default)? {
+            if !(r.kind is .Definition) { continue }
+            if live.get_view(r.id) is .Some(path) && path == r.path { continue }
+            let is_test = if (probe_args.is_empty() && probe_pkgs.is_empty()) || test_file_path(r.path) {
+                false
+            } else if batch_by_path.get_cloned(r.path) is .Some(cached) {
+                cached
+            } else if (for idx in probe_args {
+                if k2_root_hit(args[idx].path_key, r) { break true }
+            } else { false }) || (r.pkg != "" && probe_pkgs.contains(r.pkg)) {
+                let dname = blood_core.DefName {
+                    pkg: r.pkg.clone(), ns: "", label: r.name.clone(),
+                }
+                let m = blood.query.decode_form(dname, k2_form(mut prior, r.id)?)
+                    ?? fail HostRefusal { text: "invalid retired K2 member" }
+                let flag = m.batch is .Test
+                batch_by_path.insert(r.path.clone(), flag)
+                flag
+            } else {
+                false
+            }
+            retired.push(K2TestRoot { test_file: is_test, ..move r })
+        }
+        return retired
+    }
+    let entries = try { qv2_entries(mut prior)? } catch { fault => fail HostRefusal { text: qv2_query_fault_text(fault) } }
+    // Even a still-live id may have moved out of a requested directory. Without
+    // the old paths only a resolved name can be answered from the two sets of ids.
+    let has_defs = false
+    for e in entries {
+        if live.contains(e.id) { has_defs = true; continue }
+        let m = blood.query.decode_form(e.name.clone(), k2_form(mut prior, e.id)?) ?? fail HostRefusal { text: "invalid retired K2 member" }
+        if m.form.canon.len() == 0 { fail HostRefusal { text: "empty retired K2 member" } }
+        if blood.codec.def_tag_of(m.form.canon[0]) is .Some(.Test) { continue }
+        has_defs = true
+        retired.push(K2TestRoot {
+            id: e.id,
+            name: blood.declared_join(e.name.ns, e.name.label),
+            path: "",
+            kind: .Definition,
+            dependency: e.name.pkg == "std",
+            pkg: e.name.pkg.clone(),
+            test_file: m.batch is .Test,
+        })
+    }
+    for arg in args {
+        let explicit = k2_explicit_path(arg.raw)
+        if !has_defs && !explicit { continue }
+        let file = for r in roots { if k2_file_hit(arg.path_key, r.path) { break true } } else { false }
+        let norm = if blood.host.has_blood_source_ext(arg.raw) { arg.raw.clone() } else { normalize_raw_ident_path(arg.raw) }
+        let has_norm = norm != arg.raw
+        let named = (for r in roots { if k2_name_matches(r.name, arg.raw) || (has_norm && k2_name_matches(r.name, norm)) { break true } } else { false })
+            || (for r in retired { if k2_name_matches(r.name, arg.raw) || (has_norm && k2_name_matches(r.name, norm)) { break true } } else { false })
+        if explicit || file || !named {
+            fail HostRefusal { text: "cannot locate retired K2 definitions without the accepted checkout catalog" }
+        }
+    }
+    retired
+}

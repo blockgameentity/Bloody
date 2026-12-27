@@ -1,0 +1,234 @@
+/// Integration tests for subqueries inside `INSERT` / `REPLACE ... VALUES`.
+namespace bsqlite
+
+priv fn run_prep_row(mut db: Database, mut st: Statement, binds: [i64; 4], want: (i64, i64))
+    needs { std.sys.Fs, std.r#test.Asserts } fails { Error }
+{
+    for i in 0..binds.len() { st.bind((i + 1).to_u32(), .Int(binds[i]))? }
+    assert st.step(mut db)? == .Row
+    assert test_integer(st, 0)? == want.0
+    assert test_integer(st, 1)? == want.1
+    assert st.step(mut db)? == .Done
+}
+
+test "INSERT VALUES evaluates single-row subqueries with cache, upsert, and FK parity" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE s(v INT); INSERT INTO s VALUES(10),(20),(30);"
+            .concat("CREATE TABLE t(id INTEGER PRIMARY KEY,k TEXT NOT NULL,a INT);")
+            .concat("CREATE TABLE c(a INT); INSERT INTO c VALUES(1);")
+            .concat("CREATE TABLE kw(with INT); CREATE TABLE u(id INTEGER PRIMARY KEY,v INT)"))?
+        for r in [
+            "('lit',1)", "('sc',((/* c */ SELECT 2)))", "('self',(SELECT max(a) FROM t))",
+            "('emp',(SELECT v FROM s WHERE 0))", "('hi',(SELECT v FROM s ORDER BY v DESC))",
+            "('ex',1+(SELECT count(*) FROM s))", "('e1',EXISTS(SELECT 1 FROM s))",
+            "('e0',EXISTS(SELECT 1 FROM s WHERE 0))", "('i1',20 IN(SELECT v FROM s))",
+            "('i0',99 IN(SELECT v FROM s))", "('ni',99 NOT IN(SELECT NULL))",
+            "('bi',10 IN \"s\")", "('bn',99 NOT IN main.s)", "('nv',(VALUES(42)))",
+            "('cte',(WITH c(x) AS (SELECT 7) SELECT x FROM c))",
+        ] { let _ = db.exec("INSERT INTO t(k,a) VALUES $r")? }
+        let want = "lit,1;sc,2;self,2;emp,-1;hi,30;ex,4;e1,1;e0,0;i1,1;i0,0;"
+        assert tp_rows(mut db, "SELECT k,coalesce(a,-1) FROM t ORDER BY id") ==
+            "${want}ni,-1;bi,1;bn,1;nv,42;cte,7"
+        // Cache isolation, live re-reads, keyword column, REPLACE, and UPSERT.
+        for v in ["((SELECT 2))", "((SELECT 3))", "((SELECT max(a)+10 FROM c))",
+            "((SELECT max(a)+10 FROM c))", "(99)"] { let _ = db.exec("INSERT INTO c VALUES $v")? }
+        for q in [
+            "INSERT INTO kw(with) VALUES(1); INSERT INTO kw(with) VALUES((SELECT 2))",
+            "INSERT INTO u VALUES(1,10)",
+            "REPLACE INTO u VALUES(1,(SELECT 20))",
+            "INSERT INTO u VALUES(1,(SELECT 5)) ON CONFLICT(id) DO UPDATE SET v=v+excluded.v",
+            "INSERT INTO u VALUES(2,(SELECT 30)) ON CONFLICT DO NOTHING",
+            "INSERT INTO u VALUES(2,(SELECT 99)) ON CONFLICT DO NOTHING",
+        ] { let _ = db.exec(q)? }
+        assert tp_rows(mut db, "SELECT a FROM c ORDER BY rowid") == "1;2;3;13;23;99"
+        assert tp_rows(mut db, "SELECT with FROM kw ORDER BY rowid") == "1;2"
+        assert tp_rows(mut db, "SELECT id,v FROM u ORDER BY id") == "1,25;2,30"
+        // Prepared single-row VALUES with parameters across subquery, UPSERT, and RETURNING.
+        let qp = "INSERT INTO u VALUES(?,(SELECT v+? FROM s WHERE v=?)) "
+            .concat("ON CONFLICT(id) DO UPDATE SET v=excluded.v+? RETURNING id,v")
+        let st = db.prepare(qp)?
+        let pr = try {
+            run_prep_row(mut db, mut st, [3, 4, 10, 100], (3, 14))?
+            st.reset(mut db)?
+            let _ = db.exec("INSERT INTO s VALUES(40)")?
+            run_prep_row(mut db, mut st, [3, 5, 40, 100], (3, 145))?
+        }
+        checked_finish(move st, mut db)?
+        if pr is .Err(e) { fail e }
+        // View trigger, exact error classes (exec + prepare), and single-row FK parity.
+        let _ = db.exec("CREATE VIEW uv AS SELECT id,v FROM u; CREATE TRIGGER tr INSTEAD OF "
+            .concat("INSERT ON uv BEGIN INSERT INTO u VALUES(new.id,new.v); END;")
+            .concat("INSERT INTO uv VALUES(6,(SELECT 60))"))?
+        assert connection_int(mut db, "SELECT v FROM u WHERE id=6")? == 60
+        assert (try db.exec("INSERT INTO u VALUES(7,(SELECT 1,2))")) is .Err(.Unsupported)
+        assert (try db.exec("INSERT INTO u VALUES(7,(SELECT u.v))")) is .Err(.NotFound)
+        for bad in ["(7,(SELECT 1),9)", "((SELECT 1))", "(7,(SELECT 1)),(8)",
+            "(7,(SELECT 1),9),(8,1,2)", "(7,(SELECT 1)) ORDER BY 1", "(7,(SELECT 1)) LIMIT 0"] {
+            assert (try db.exec("INSERT INTO u VALUES $bad")) is .Err(.Sql)
+            assert prepare_error(mut db, "INSERT INTO u VALUES $bad") is .Some(.Sql)
+        }
+        let _ = db.exec("PRAGMA foreign_keys=ON; CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE "
+            .concat("TABLE ch(id INTEGER PRIMARY KEY,pid INT REFERENCES p(id));")
+            .concat("INSERT INTO p VALUES(1); INSERT INTO ch VALUES(5,1)"))?
+        assert (try db.exec("INSERT INTO ch VALUES(9,(SELECT 999))")) is .Err(.Constraint)
+        assert db.last_insert_rowid() == 5
+        let _ = db.exec("CREATE TABLE badc(pid INT REFERENCES p(nope))")?
+        let _ = db.exec("INSERT INTO p VALUES((SELECT 2))")?
+        // Named parameter :in stays on the plain streaming VALUES path.
+        let _ = db.exec("CREATE TABLE l1(id INTEGER PRIMARY KEY,v INT)")?
+        let sn = db.prepare("INSERT INTO l1 VALUES(1,:in IS NULL),(2,last_insert_rowid())")?
+        let sr = try { assert sn.step(mut db)? == .Done }
+        checked_finish(move sn, mut db)?
+        if sr is .Err(e) { fail e }
+        assert tp_rows(mut db, "SELECT id,v FROM l1 ORDER BY id") == "1,1;2,1"
+    }
+}
+
+test "INSERT VALUES fails closed on non-compound multi-row subquery lists" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/mr", "")?
+        defer Database.close(move db)
+        let ovf = "abs(-9223372036854775808)"
+        let _ = db.exec("CREATE TABLE l1(id INTEGER PRIMARY KEY,v INT);"
+            .concat("INSERT INTO l1 VALUES(1,1),(2,1);")
+            .concat("CREATE TABLE t(id INTEGER PRIMARY KEY,v INT);")
+            .concat("CREATE TABLE of_t(id INTEGER PRIMARY KEY,v INT);")
+            .concat("INSERT INTO of_t VALUES(1,10);")
+            .concat("CREATE TABLE er(id INTEGER PRIMARY KEY,v INT);")
+            .concat("INSERT INTO er VALUES(10,0);"))?
+        for q in [
+            "INSERT INTO l1 VALUES(3,(SELECT 7)),(4,last_insert_rowid())",
+            "INSERT INTO t VALUES(1,(SELECT 10)),(last_insert_rowid()+1,20)",
+            "INSERT OR FAIL INTO of_t VALUES(2,(SELECT 20)),(1,99),(3,$ovf)",
+            "INSERT INTO er VALUES(20,(SELECT 1)),(21,$ovf)",
+            "INSERT INTO l1 VALUES(3,(SELECT v FROM l1 WHERE id=1)),(4,(SELECT 9))",
+            "INSERT INTO l1 VALUES(3,(SELECT 7)),(4,8) RETURNING id",
+            "INSERT INTO l1 WITH c(x) AS (SELECT 8) VALUES(10,(SELECT x FROM c)),(11,9)",
+        ] {
+            assert (try db.exec(q)) is .Err(.Unsupported)
+            assert prepare_error(mut db, q) is .Some(.Unsupported)
+        }
+        assert db.last_insert_rowid() == 10
+        assert tp_rows(mut db, "SELECT id,v FROM l1 ORDER BY id") == "1,1;2,1"
+        assert tp_rows(mut db, "SELECT id,v FROM of_t ORDER BY id") == "1,10"
+        assert tp_rows(mut db, "SELECT id,v FROM er ORDER BY id") == "10,0"
+    }
+}
+
+test "INSERT VALUES rejects compound set operators consistently" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/cmp", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE s(v INT); INSERT INTO s VALUES(1);"
+            .concat("CREATE TABLE u(id INTEGER PRIMARY KEY,v INT);"))?
+        for q in [
+            "INSERT INTO u(id) VALUES(1) UNION ALL SELECT 2",
+            "INSERT INTO u(id,v) VALUES((SELECT 10),1) UNION ALL SELECT 11,2",
+            "INSERT INTO u(id) VALUES((SELECT 12),1) UNION ALL SELECT 13,2",
+            "INSERT INTO u(id) VALUES(12) UNION ALL SELECT (SELECT 13)",
+            "INSERT INTO u(id) VALUES(12) UNION ALL SELECT ((SELECT 13))",
+            "INSERT INTO u(id) VALUES(14) UNION ALL SELECT 15 WHERE 1 IN s",
+            "INSERT INTO u(id) VALUES(14) UNION ALL SELECT 15 WHERE (1 IN s)",
+            "INSERT INTO u(id) VALUES(16) UNION ALL SELECT 17 WHERE EXISTS (SELECT 1)",
+            "INSERT INTO u(id) VALUES(16) UNION ALL SELECT 17 WHERE (EXISTS (SELECT 1))",
+            "INSERT INTO u(id) VALUES((SELECT 5)) INTERSECT SELECT 5",
+            "INSERT INTO u(id) VALUES((SELECT 7)) EXCEPT SELECT 6",
+            "INSERT INTO u(id) VALUES(1) UNION ALL SELECT v FROM s UNION ALL VALUES((SELECT 3))",
+            "INSERT INTO u(id) VALUES(12) UNION ALL SELECT 13 LIMIT (SELECT 2)",
+            "INSERT INTO u(id) VALUES(12) UNION ALL SELECT 13 LIMIT ((SELECT 2))",
+        ] {
+            assert (try db.exec(q)) is .Err(.Sql)
+            assert prepare_error(mut db, q) is .Some(.Sql)
+        }
+        for qp in [
+            "INSERT INTO u(id,v) VALUES((SELECT ?),1) UNION ALL SELECT 11,2",
+            "INSERT INTO u(id) VALUES((SELECT ?),1) UNION ALL SELECT 13,2",
+            "INSERT INTO u(id) VALUES((SELECT 1)) UNION ALL SELECT :union",
+        ] {
+            assert prepare_error(mut db, qp) is .Some(.Sql)
+        }
+        assert tp_rows(mut db, "SELECT count(*) FROM u") == "0"
+    }
+}
+
+test "INSERT VALUES fails closed on lazy-branch subqueries" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/lazy", "")?
+        defer Database.close(move db)
+        let ovf = "abs(-9223372036854775808)"
+        let _ = db.exec("CREATE TABLE s(v INT); INSERT INTO s VALUES(1);"
+            .concat("CREATE TABLE v(x); CREATE TABLE v2(a, b);"))?
+        for expr in [
+            "CASE WHEN 0 THEN (SELECT $ovf) ELSE 5 END",
+            "CASE WHEN 1 THEN 5 ELSE (SELECT $ovf) END",
+            "CASE WHEN 1 THEN 5 WHEN (SELECT $ovf) THEN 6 END",
+            "CASE 1 WHEN 2 THEN (SELECT $ovf) ELSE 6 END",
+            "CASE 1 WHEN 1 THEN 7 WHEN (SELECT $ovf) THEN 8 END",
+            "CASE 1 WHEN 1 THEN 9 ELSE (SELECT $ovf) END",
+            "CASE WHEN 0 THEN (SELECT 1 LIMIT json('!')) ELSE 5 END",
+            "IIF(0, (SELECT $ovf), 10)", "IIF(1, 1, (SELECT json('{')))",
+            "IF(1, 5, (SELECT $ovf))", "COALESCE(11, (SELECT $ovf))",
+            "IFNULL(12, (SELECT $ovf))", "0 AND (SELECT $ovf)", "(SELECT $ovf) AND 0",
+            "1 OR (SELECT $ovf)", "(SELECT $ovf) OR 1",
+            "CASE WHEN 0 BETWEEN 1 AND (SELECT $ovf) THEN 1 ELSE 2 END",
+            "0 BETWEEN 1 AND (SELECT $ovf)", "1 IN (1, (SELECT $ovf))",
+            "(SELECT $ovf) IN ()", "(SELECT 1 LIMIT json('!')) IN ()",
+            "((SELECT $ovf), 1) IN ()", "(SELECT $ovf) IN (NULL)", "(SELECT $ovf) NOT IN (NULL)",
+            "NULL + (SELECT $ovf)", "(SELECT $ovf) + NULL", "(SELECT NULL) + (SELECT $ovf)",
+            "CASE WHEN NULL = (SELECT $ovf) THEN 1 ELSE 5 END",
+            "(1, 2) BETWEEN (2, 3) AND (4, (SELECT $ovf))",
+            "CASE WHEN 0 THEN 1 IN (SELECT $ovf) ELSE 13 END",
+            "CASE WHEN 0 THEN 1 IN s ELSE 13 END",
+            "CASE WHEN 0 THEN EXISTS (SELECT 1 WHERE $ovf) ELSE 14 END",
+            "(CASE WHEN 0 THEN (SELECT $ovf) ELSE 1 END) IN (SELECT 1)",
+            "(1, (SELECT $ovf)) = (2, 3)",
+            "CASE (1, 2) WHEN (1, 2) THEN 5 ELSE (SELECT 1 LIMIT json('!')) END",
+            "(SELECT 1, 2) = (2, (SELECT $ovf))",
+            "CASE (SELECT 1, 2) WHEN (2, (SELECT $ovf)) THEN 5 ELSE 6 END",
+            "(SELECT * FROM (SELECT NULL AS a)) = (SELECT * FROM (SELECT $ovf AS a))",
+            "(SELECT * FROM (SELECT NULL AS a)) < (SELECT * FROM (SELECT 1 AS a) LIMIT json('!'))",
+        ] {
+            let q = "INSERT INTO v VALUES($expr)"
+            assert (try db.exec(q)) is .Err(.Unsupported)
+            assert prepare_error(mut db, q) is .Some(.Unsupported)
+        }
+        for q in [
+            "REPLACE INTO v VALUES(CASE WHEN 0 THEN (SELECT $ovf) ELSE 5 END)",
+            "INSERT INTO v WITH c(x) AS (SELECT 1) VALUES(CASE WHEN 0 THEN (SELECT x FROM c) END)",
+            "INSERT INTO v2 VALUES(CASE WHEN 0 THEN (SELECT $ovf) ELSE 5 END, (SELECT 1))",
+            "INSERT INTO v2 VALUES((SELECT 1), CASE WHEN 0 THEN (SELECT $ovf) ELSE 5 END)",
+            "INSERT INTO v2 VALUES(iif(1, 1, (SELECT json('{'))), (SELECT 5))",
+        ] {
+            assert (try db.exec(q)) is .Err(.Unsupported)
+            assert prepare_error(mut db, q) is .Some(.Unsupported)
+        }
+        for qp in [
+            "INSERT INTO v VALUES((SELECT $ovf) + :nullable)",
+            "INSERT INTO v VALUES(? + (SELECT $ovf))",
+            "INSERT INTO v VALUES((SELECT $ovf) IN (?))",
+        ] { assert prepare_error(mut db, qp) is .Some(.Unsupported) }
+        // Direct syntax and width errors still fail with Error.Sql before the guard.
+        for bad in [
+            "INSERT INTO v VALUES(CASE WHEN 0 THEN (SELECT 1) ELSE 5)",
+            "INSERT INTO v VALUES(CASE WHEN 0 THEN (SELECT 1) ELSE 5 END, 2)",
+        ] {
+            assert (try db.exec(bad)) is .Err(.Sql)
+            assert prepare_error(mut db, bad) is .Some(.Sql)
+        }
+        assert tp_rows(mut db, "SELECT count(*) FROM v") == "0"
+        assert tp_rows(mut db, "SELECT count(*) FROM v2") == "0"
+        // Subqueries in always-evaluated positions still succeed.
+        let _ = db.exec("INSERT INTO v2 VALUES((SELECT 1), CASE WHEN 0 THEN 1 ELSE 2 END)")?
+        assert tp_rows(mut db, "SELECT a, b FROM v2") == "1,2"
+        for expr in [
+            "CASE WHEN (SELECT 1) THEN 2 ELSE 3 END", "CASE (SELECT 1) WHEN 1 THEN 4 ELSE 5 END",
+            "CASE 1 WHEN (SELECT 1) THEN 6 ELSE 7 END", "COALESCE((SELECT NULL), 8)",
+            "IIF((SELECT 1), 9, 10)", "1 IN ((SELECT 1), 2)", "(1, 2) = (SELECT 1, 2)",
+            "(SELECT 1) IN (1)", "NULL IS (SELECT 1)", "(SELECT 1) + 1",
+            "(SELECT * FROM (SELECT NULL AS a)) IS (SELECT * FROM (SELECT 1 AS a))",
+        ] { let _ = db.exec("INSERT INTO v VALUES($expr)")? }
+        assert tp_rows(mut db, "SELECT x FROM v ORDER BY rowid") == "2;4;6;8;9;1;1;1;0;2;0"
+    }
+}

@@ -1,0 +1,720 @@
+/// Check direct calls from slot signatures only; a call in a constant needs the evaluator.
+namespace blood.check;
+
+@derive(Copy)
+priv enum LeadingDot { None, Concrete { hint: blood.TyId }, Open }
+
+@derive(Copy)
+priv enum CallHint { Coalesce(blood.TyId), Propagate }
+
+@derive(Copy)
+priv enum RetShape { Shaped { full: Option<blood.TyId> }, Param, Other }
+
+pub fn call(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    call_with_hint(env, mut s, r, .None)?
+}
+
+/// Calling a private operation or writing its implementation requires the declaring home.
+pub fn check_op_home(env: Env, op: blood.SigOp, home: blood.SlotPath, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if op.private && home.slots.len() != 0 && !assign_at_home(env, home, at)? {
+        fail agg_name_error(at, blood.Code.SealedFieldWrite, op.name)
+    }
+}
+
+/// An `impl` names its trait's ops, so `Impl.op(x)` is sealed by the trait's marker and home, never
+/// by the impl's own: a priv op stays priv however the caller spelled the receiver.
+priv fn call_check_ops_sealed(env: Env, ops: Vec<blood.SigOp>, home: blood.SlotPath, member: str, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    for op in ops { if op.name == member { check_op_home(env, op, home, at)? } }
+}
+priv fn call_before_last_dot(s: view str) -> view str {
+    let i = s.len
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '.' { return s[0..i] }
+    }
+    ""
+}
+
+priv fn call_tasks_at_home(env: Env, path: blood.SlotPath, at: blood.Site) -> bool fails { blood.Unsupported } {
+    if assign_at_home(env, path, at)? { return true }
+    if env.home == "" || path.slots.len() == 0 || env.d.kind is blood.DefKind.Test { return false }
+    let row = row_of(env, path, at)?
+    if row >= env.sigs.names.len() || env.sigs.names[row] == "" { return false }
+    if !assign_same_pkg(env, row) || !blood.resolve.privacy_name_realm_trusted(env.path, env.home, env.sigs.names[row], env.trust) { return false }
+    let label = blood.ingest.vis_label(env.home)
+    let owner_ty = call_before_last_dot(label)
+    let owner_ns = call_before_last_dot(owner_ty)
+    let target_ns = call_before_last_dot(env.sigs.names[row])
+    if owner_ns == "" || owner_ns != target_ns { return false }
+    for r in 0..env.sigs.names.len() {
+        if env.sigs.names[r] == owner_ty && r < env.sigs.sig_count() {
+            let sig = env.sigs.sig_view(r)
+            match sig.node {
+                blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Refined => return true
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+pub fn call_sealed_op(env: Env, sig: blood.Sig, path: blood.SlotPath, member: str, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if call_tasks_raw_op(sig, member) && path.slots.len() != 0 && !call_tasks_at_home(env, path, at)? { fail reject(at, blood.Code.SealedFieldWrite, [blood.DiagArg.Word { text: member.clone() }]) }
+    match sig.node {
+        blood.SigNode.Trait { ops, .. } | blood.SigNode.Service { ops, .. } => call_check_ops_sealed(env, ops, path, member, at)?
+        blood.SigNode.Impl { target, .. } => {
+            let home = rebase(env, path, target, at)?
+            let home_sig = env.sigs.sig_view(row_of(env, home, at)?)
+            match home_sig.node { blood.SigNode.Trait { ops, .. } | blood.SigNode.Service { ops, .. } => call_check_ops_sealed(env, ops, home, member, at)?, _ => () }
+        }
+        _ => ()
+    }
+}
+
+/// `Tasks`'s raw scope and task ops: a frame entered here must be exited in place, a fork's job
+/// is a packet only `std.tasks` knows how to run, and a raw task must be joined. Outside
+/// `std.tasks` they are reached only through `scope`, `fork`, `all` and `race`, which the
+/// checker lowers onto them itself (`conc.blood`), so no caller can skip an exit or a join.
+priv fn call_tasks_raw_op(sig: blood.Sig, member: str) -> bool {
+    sig.node is blood.SigNode.Service { origin, foreign: false, .. } && origin == blood.own.STD_TASKS_ORIGIN
+        && (member == "scope_context" || member == "scope_enter" || member == "scope_exit" || member == "fork" || member == "join_raw"
+            || member == "token" || member == "join" || member == "yield_now" || member == "cancel" || member == "is_cancelled")
+}
+
+/// A bare struct type name in value position (such as `fail std.NotFound` or `let x = MyStruct`)
+/// is a type, never a value or closure. Point at the missing braces (`{}` for a unit struct,
+/// `{ ... }` when it declares fields) instead of falling through to the closure gap.
+pub fn bare_struct_value_error(env: Env, path: blood.SlotPath, has_fields: bool, prefix: str, at: blood.Site) -> blood.Rejected fails { blood.Unsupported } {
+    let raw = if path.slots.len() == 0 {
+        ""
+    } else {
+        let row = row_of(env, path, at)?
+        if row < env.sigs.names.len() && env.sigs.names[row] != "" { blood.ingest.vis_label(env.sigs.names[row]) } else { "" }
+    }
+    let braces = if has_fields { "{ ... }" } else { "{}" }
+    let msg = if raw != "" {
+        "struct `$raw` needs `$braces`: write `${prefix}$raw $braces`"
+    } else {
+        "a struct type name is not a value and needs `$braces`: write `${prefix}Type $braces`"
+    }
+    reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: msg }])
+}
+
+/// Calling a struct directly (`Point(0, 0)`) suggests braces, or a constructor when the struct
+/// cannot be built from this site, without exposing private field names.
+priv fn call_struct_error(env: Env, path: blood.SlotPath, fields: Vec<blood.SigField>, at: blood.Site) -> blood.Rejected fails { blood.Unsupported } {
+    if path.slots.len() != 0 {
+        let row = row_of(env, path, at)?
+        if agg_build_sealed(env, path, at)? && blood.resolve.privacy_sealed(env.sigs, row.to_u32(), .Build) is .Some {
+            let raw = sn_row_name(env.sigs, row)
+            let msg = if raw != "" {
+                "struct `$raw` cannot be called and cannot be built directly here: call a constructor"
+            } else {
+                "this struct cannot be called and cannot be built directly here: call a constructor"
+            }
+            return reject(at, .UnsupportedType, [.Word { text: msg }])
+        }
+    }
+    bare_struct_value_error(env, path, fields.len() != 0, "", at)?
+}
+
+/// Calling an enum directly (`E(1)`) points at variant syntax, or a constructor when no variant
+/// can be built from this site, without naming private variants.
+priv fn call_enum_error(env: Env, path: blood.SlotPath, at: blood.Site) -> blood.Rejected fails { blood.Unsupported } {
+    let raw = if path.slots.len() == 0 {
+        ""
+    } else {
+        let row = row_of(env, path, at)?
+        let name = sn_row_name(env.sigs, row)
+        if agg_build_sealed(env, path, at)? && env.sigs.sig_view(row).node is .Enum { variants, ownership, .. } {
+            let any_open = !ownership.is_linear() && for v in variants {
+                if !agg_variant_is_private(v) { break true }
+            } else { false }
+            if !any_open {
+                let msg = if name != "" {
+                    "enum `$name` cannot be called and cannot be built directly here: call a constructor"
+                } else {
+                    "this enum cannot be called and cannot be built directly here: call a constructor"
+                }
+                return reject(at, .UnsupportedType, [.Word { text: msg }])
+            }
+        }
+        name
+    }
+    let msg = if raw != "" {
+        "enum `$raw` cannot be called directly: write a variant such as `$raw.<Variant>`"
+    } else {
+        "an enum type cannot be called directly: write one of its variants"
+    }
+    reject(at, .UnsupportedType, [.Word { text: msg }])
+}
+
+/// Copy `r` in `Mode.Synth` while keeping its `FailureMode` and `ValueUse`.
+priv fn call_synth_req(r: Request) -> Request {
+    let out = child_as_mode(r, r.expr, .Synth)
+    out.ctx.mode = r.ctx.mode
+    out
+}
+
+/// Classify a callee's return type for `?` hint placement, capturing a shaped enum's value type
+/// argument in `sig.types` when its full variant's field is a direct type parameter.
+priv fn call_ret_shape(
+    env: Env, sig: blood.Sig, path: blood.SlotPath, ret: blood.TyId, at: blood.Site,
+) -> RetShape fails { blood.Unsupported } {
+    let ri = blood.Ordinal.index(ret)
+    if ri >= sig.types.nodes.len() { return .Other }
+    match sig.types.nodes[ri] {
+        .Param => .Param
+        .Named { slot, args } => {
+            let rebased = rebase(env, path, slot, at)?
+            let esig = nominal_sig_view(env, rebased, at)?
+            let .Enum { variants, .. } = esig.node else { return .Other }
+            let .Some(shape) = variants_shape(variants) else { return .Other }
+            let fidx = blood.Ordinal.index(variants[shape.full.to_u64()].fields[0].ty)
+            let full: Option<blood.TyId> = if fidx < esig.types.nodes.len()
+                && esig.types.nodes[fidx] is .Param { index }
+                && index.to_u64() < args.len()
+            {
+                .Some(args[index.to_u64()])
+            } else { .None }
+            .Shaped { full }
+        }
+        _ => .Other
+    }
+}
+
+priv fn call_with_hint(
+    env: Env, mut s: State, r: Request, call_hint: Option<CallHint>,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    match env.d.exprs[r.expr.id] {
+        std.meta.ExprNode.Def { target: ref_, type_args } => {
+            let t = target(env, ref_, at)?
+            if call_closure_is_fiber_spawn(env, t) {
+                fail reject(at, blood.Code.SecondClassClosure, [blood.DiagArg.Word { text: "cannot use `std.tasks.fiber_spawn` as a function value: call it directly so its body cannot capture enclosing ambient services or callbacks" }])
+            }
+            if t.sig.node is blood.SigNode.Struct { fields, .. } {
+                fail bare_struct_value_error(env, t.path, fields.len() != 0, "", at)?
+            }
+            if t.sig.generics.len() != 0 { fail gap(at, blood.Feature.Closure) }
+            if type_args.len() != 0 { fail reject(at, blood.Code.TypeArgument, [blood.DiagArg.Num { n: t.sig.generics.len() }, blood.DiagArg.Num { n: type_args.len() }]) }
+            match t.sig.node {
+                blood.SigNode.Const { ty: id, .. } => {
+                    let out = import_ty(env, mut s, t.sig.types, t.path, id, at)?
+                    v_const(mut s, t.callee, out, r.expr)?
+                }
+                blood.SigNode.Fn { .. } => {
+                    dot_check_derived_static(env, mut s, t.path, at)?
+                    match expected_fn_ty(mut s, r.ctx.elab)? {
+                        Option.Some(fn_ty) => call_named_fn_stored(env, mut s, r, t, fn_ty)?
+                        Option.None => fail gap(at, blood.Feature.Closure)
+                    }
+                }
+                _ => fail gap(at, blood.Feature.Closure)
+            }
+        }
+        std.meta.ExprNode.Call { callee, type_args, has_member, member, args } => {
+            let dot_open = open_dot(env.open, r.expr.id.to_u32())
+            if !has_member && dot_open is Option.Some(name) && static_member_receiver(env, args, at)? is Option.Some(owner) {
+            static_member_call(env, mut s, r, move owner, name, type_args, args)?
+        } else if copy_marker(env, r, callee, has_member, member)? {
+            copy_call(env, mut s, r, copy_word(env, r, has_member, member), type_args, args)?
+        } else {
+            let receiver: Option<u32> = Option.None
+            let leading: LeadingDot = LeadingDot.None
+            let t: Target = match dot_open {
+                Option.None => target(env, callee, at)?
+                Option.Some(name) => {
+                    stage_dot_slot(env.d, r.expr.id.to_u32())?
+                    match refine_dot_target(env, r.expr.id.to_u32(), at)? {
+                        Option.Some(t) => {
+                            if name != "check" { fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "no member `$name` on a refined type: the derived member is `check` (`T.check(x)` answers Option<T>), or trap with `T(x)`" }]) }
+                            let blood.SigNode.Refined { base, .. } = t.sig.node else { fail missing(at, blood.Construct.Malformed) }
+                            seal_patch(mut s, SealPatch.DotOwner { expr: r.expr.id.to_u32(), member: name.clone() })
+                            visit_expr(mut s, args[0].value)?
+                            return refine_check(env, mut s, r, t, base, type_args, [args[i] for i in 1..args.len()])?
+                        }
+                        Option.None => ()
+                    }
+                    if has_member {
+                        let Option.Some(exp_cty) = Mode.expected(r.ctx.elab) else {
+                            fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: "the leading-dot call .$name has no expected type here to name its owner: write the full name, as Type.$name(..)" }])
+                        }
+                        if leading_variant_owner(env, mut s, exp_cty, name, at)? is Option.Some(owner) {
+                            if call_hint is .Some(.Propagate) {
+                                return variant_call(
+                                    env, mut s, call_synth_req(r), owner, name,
+                                    type_args, args, true,
+                                )?
+                            }
+                            return variant_call(env, mut s, r, owner, name, type_args, args, true)?
+                        }
+                        match dot_head(mut s.elab.inf, s.b.g.types, env.sigs, exp_cty) {
+                            HeadState.Known { head } => {
+                                let t = resolve_dot(env, mut s, DotResolveKind.Leading, name, env.open.dots, exp_cty, Option<blood.TyId>.None, head, r.ctx.elab, at)?
+                                leading = match Mode.closed(mut s, r.ctx.elab)? {
+                                    Option.Some(hint) => LeadingDot.Concrete { hint }
+                                    Option.None => LeadingDot.Open
+                                }
+                                t
+                            }
+                            HeadState.Pending => return elab_defer_dot(env, mut s, r, PendingDotKind.Leading, exp_cty, name, type_args, args)?
+                            HeadState.Headless => fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: name.clone() }])
+                        }
+                    } else {
+                        if type_member_call(
+                            env, mut s, r, name, type_args, args, at, call_hint,
+                        )? is .Some(n) { return n }
+                        // Under `?` a call written as the receiver is covered as an argument is (`g().m()?`).
+                        let rr = cover_operand(env, r, args[0].value, Mode.Synth)?
+                        let n = expr(env, mut s, rr)?
+                        raise_covered(env, mut s, rr, n)?
+                        let (recv_cty, recv_wire) = dot_recv_info(env, mut s, n, at)?
+                        if name == "to_owned" && to_owned_view(s, recv_wire, at)? is Option.Some((view_t, owned_t)) {
+                            return to_owned_call(env, mut s, r, n, view_t, owned_t, type_args, args)?
+                        }
+                        match dot_head(mut s.elab.inf, s.b.g.types, env.sigs, recv_cty) {
+                            HeadState.Known { head } => {
+                                let t = resolve_dot(env, mut s, DotResolveKind.Method { receiver: n }, name, env.open.dots, recv_cty, recv_wire, head, r.ctx.elab, at)?
+                                receiver = Option.Some(fill_dot_place(env, mut s, t, name, n, args[0].value))
+                                t
+                            }
+                            HeadState.Pending => return elab_defer_dot(env, mut s, r, PendingDotKind.Method { recv_node: n, recv_expr: args[0].value }, recv_cty, name, type_args, args)?
+                            HeadState.Headless => fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: name.clone() }])
+                        }
+                    }
+                }
+            }
+            match dot_open {
+                Option.Some(value) => call_sealed_op(env, t.sig, t.path, value, at)?
+                Option.None => call_sealed_op(env, t.sig, t.path, member, at)?
+            }
+            match t.sig.node {
+                blood.SigNode.Service if has_member => service_call(env, mut s, r, move t, member, type_args, args)?
+                blood.SigNode.Service | blood.SigNode.Layer => fail gap(at, blood.Feature.Service)
+                blood.SigNode.Trait => match dot_open {
+                    Option.Some(value) => trait_call_after_receiver(env, mut s, r, t, value, type_args, args, receiver, Option.None)?
+                    Option.None => trait_call_after_receiver(env, mut s, r, t, member, type_args, args, receiver, Option.None)?
+                }
+                blood.SigNode.Impl => impl_call(env, mut s, r, t, member, type_args, args)?
+                blood.SigNode.Struct { .. } if has_member => type_op_call(env, mut s, r, t, member, type_args, args, at)?
+                .Struct { fields, .. } => fail call_struct_error(env, t.path, fields, at)?
+                blood.SigNode.Refined { base, .. } if has_member && member == "check" => refine_check(env, mut s, r, t, base, type_args, args)?
+                blood.SigNode.Refined { base, .. } if !has_member => refine_construct(env, mut s, r, t, base, type_args, args)?
+                blood.SigNode.Refined { .. } => fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "no member `$member` on a refined type: the derived member is `check` (`T.check(x)` answers Option<T>), or trap with `T(x)`" }])
+                blood.SigNode.Enum if has_member && leading is LeadingDot.None => {
+                    if !sig_has_variant(t.sig, member) {
+                        type_op_call(env, mut s, r, t, member, type_args, args, at)?
+                    } else if call_hint is .Some(.Propagate) {
+                        variant_call(
+                            env, mut s, call_synth_req(r), t, member, type_args, args, false,
+                        )?
+                    } else {
+                        variant_call(env, mut s, r, t, member, type_args, args, false)?
+                    }
+                }
+                .Enum if !has_member => fail call_enum_error(env, t.path, at)?
+                .Fn { params, ret, fails: row, forwards_fails, defaults, .. } => {
+                    if dot_open is Option.None || !(leading is LeadingDot.None) { dot_check_derived_static(env, mut s, t.path, at)? }
+                    if has_member && leading is LeadingDot.None {
+                        trait_call(env, mut s, r, t, member, type_args, args)?
+                    } else if args.len() == 0 && type_args.len() == 0 && receiver is Option.None && is_scope_token_target(env, t.path) {
+                        conc_scope_token(env, mut s, r, at)?
+                    } else {
+                        let prop_shape: Option<RetShape> = if call_hint is .Some(.Propagate)
+                            && row.len() == 0
+                        {
+                            .Some(call_ret_shape(env, t.sig, t.path, ret, at)?)
+                        } else { .None }
+                        let can_fwd = prop_shape is .Some
+                            && (forwards_fails || blood.fn_params_forward(t.sig.types, params))
+                        // Under `?`, row-less shaped returns always withhold the outer hint (a
+                        // covered operand never keeps a shaped return whole; see
+                        // `covered_keeps_whole`); `.Param` calls withhold while `s.covered == 0`.
+                        let prop_withheld = match prop_shape {
+                            .Some(.Shaped) => true
+                            .Some(.Param) => s.covered == 0
+                            .Some(.Other) | .None => false
+                        }
+                        let hint: Option<blood.TyId> = if prop_withheld {
+                            .None
+                        } else {
+                            match leading {
+                                LeadingDot.Concrete { hint: h } => Option<blood.TyId>.Some(h)
+                                LeadingDot.Open => Option<blood.TyId>.None
+                                // A `fails E` callee with no own row only takes the `??` result
+                                // type once an argument forwards a failure; else `??` unwraps an
+                                // `Option`.
+                                .None => match call_hint {
+                                    .Some(.Coalesce(want)) if row.len() != 0 => .Some(want)
+                                    .Some(.Coalesce) | .Some(.Propagate) | .None =>
+                                        Mode.closed(mut s, r.ctx.elab)?
+                                }
+                            }
+                        }
+                        cstr_static_call_guard(env, t.path, receiver, args, at)?
+                        let inf = fn_call_start(env, mut s, r, t, type_args, hint)?
+                        if prop_withheld && can_fwd && type_args.is_empty()
+                            && inf.open() && r.ctx.elab is .Check { expected: want, .. }
+                        {
+                            inf.on_fail_want = .Some(want)
+                        }
+                        let checked = check_call_args_defaults(env, mut s, r, t, params, mut inf, args, receiver, t.path, t.sig, defaults)?
+                        let did_fwd = can_fwd && call_forwards(t.sig, s, checked)
+                        let prop_keeps_whole = !prop_withheld
+                            || did_fwd
+                            || (s.covered != 0 && !(prop_shape is .Some(.Shaped)))
+                        let soft: Option<(blood.TyId, blood.TyId)> = if row.len() == 0
+                            && inf.open()
+                        {
+                            match call_hint {
+                                .Some(.Coalesce(want)) if leading is .None && forwards_fails
+                                    && call_forwards(t.sig, s, checked) => .Some((ret, want))
+                                .Some(.Propagate) if prop_withheld =>
+                                    match Mode.closed(mut s, r.ctx.elab)? {
+                                        .Some(want) if prop_keeps_whole => .Some((ret, want))
+                                        .Some(want) =>
+                                            if prop_shape is .Some(.Shaped { full: .Some(p) }) {
+                                                .Some((p, want))
+                                            } else { .None }
+                                        .None => .None
+                                    }
+                                .Some(.Coalesce) | .Some(.Propagate) | .None => .None
+                            }
+                        } else { .None }
+                        if soft is .Some((pat_ty, want)) {
+                            // Solve bounds first, then unify softly so outer coercions, `view`
+                            // bounds, and `open_row_catch` are not preempted by the outer hint.
+                            infer_try_solve(env, mut s, t.sig, t.path, mut inf, ret, .None, at)?
+                            if inf.open() {
+                                let cut = ty_cut(s)
+                                let origin = ExpectOrigin.Branch { site: at }
+                                let result = {
+                                    errdefer ty_cut_back(mut s, cut)
+                                    infer_param_cty(
+                                        env, mut s, mut inf, t.sig, t.path, pat_ty, origin,
+                                    )?
+                                }
+                                let matched = try { elab_unify(env, mut s, want, result, .Read)?; true } catch {
+                                    UnifyErr.Mismatch | UnifyErr.ViewMismatch | UnifyErr.Cycle => false
+                                }
+                                if matched { infer_sync_vars(mut s, mut inf)? } else { ty_cut_back(mut s, cut) }
+                            }
+                        }
+                        if prop_keeps_whole {
+                            fn_call_finish(env, mut s, r, t, inf, checked)?
+                        } else {
+                            fn_call_finish(env, mut s, call_synth_req(r), t, inf, checked)?
+                        }
+                    }
+                }
+                _ => fail missing(at, blood.Construct.DefKind)
+            }
+        }
+        }
+        _ => fail missing(at, blood.Construct.Malformed)
+    }
+}
+
+/// The enum a leading-dot call `.V(..)` builds: the expected type, when it is an enum with a
+/// variant `name`.
+priv fn cstr_static_call_guard(env: Env, path: blood.SlotPath, receiver: Option<u32>, args: Vec<std.meta.CallArg>, at: blood.Site) fails { blood.Rejected } {
+    if !call_is_cstr_static(env, path) { return }
+    let ok = receiver is Option.None && args.len() == 1 && args[0].convention is std.meta.Convention.Read
+        && args[0].value.id < env.d.exprs.len()
+        && match env.d.exprs[args[0].value.id] {
+            std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value } } | std.meta.ExprNode.Str { value } => cstr_text_ok(value)
+            _ => false
+        }
+    if !ok {
+        fail reject(at, blood.Code.TypeArgument, [blood.DiagArg.Word { text: "`std.ffi.cstr_static` requires a NUL-free string literal (`c\"...\"`); convert runtime strings with `CStr.from_str` or `CStr.from_bytes`" }])
+    }
+}
+
+/// Whether `path` names the vouched `std.ffi.cstr_static`; a same-named row another package
+/// declares is an ordinary function.
+priv fn call_is_cstr_static(env: Env, path: blood.SlotPath) -> bool {
+    vouched_std_row(env, path, "std.ffi.cstr_static", true, true)
+}
+
+/// Whether `path` names the vouched `std.tasks.scope_token`, which lowers to the enclosing scope's
+/// token; a same-named row another package declares keeps its own body.
+priv fn is_scope_token_target(env: Env, path: blood.SlotPath) -> bool {
+    call_sig_is(env, path, "std.tasks.scope_token")
+}
+pub fn sig_has_variant(sig: blood.Sig, name: str) -> bool {
+    let blood.SigNode.Enum { variants, .. } = sig.node else { return false }
+    for v in variants { if v.name == name { break true } } else { false }
+}
+
+pub fn leading_variant_owner(env: Env, mut s: State, exp_cty: blood.TyId, name: str, at: blood.Site) -> Option<Target> fails { blood.Unsupported } {
+    let resolved = nominal_hint_head(mut s, exp_cty, at)?
+    let idx = blood.Ordinal.index(resolved)
+    if idx >= s.b.g.types.nodes.len() { return Option.None }
+    let blood.TyNode.Named { slot: path, .. } = s.b.g.types.nodes[idx] else { return Option.None }
+    if path.slots.len() == 0 {
+        if !sig_has_variant(env.own, name) { return Option.None }
+        Option.Some(Target { callee: blood.Callee.SelfRef, path: path.clone(), sig: env.own.clone() })
+    } else {
+        let row = row_of(env, path, at)?
+        if !sig_has_variant(env.sigs.sig_view(row), name) { return Option.None }
+        Option.Some(Target { callee: blood.Callee.Slot { slot: path.slots[0] }, path: path.clone(), sig: env.sigs.sig_view(row).to_owned() })
+    }
+}
+
+/// When `exp_cty` resolves to an enum lacking variant `name`, build `agg_variant_miss` so a
+/// leading-dot call whose companion lookup failed reports the missing variant.
+priv fn leading_enum_miss(env: Env, mut s: State, exp_cty: blood.TyId, name: str, at: blood.Site) -> Option<blood.Rejected> fails { blood.Unsupported } {
+    let head = elab_head(mut s, exp_cty)
+    if blood.Ordinal.index(head) >= s.b.g.types.nodes.len() { return Option.None }
+    let resolved = nominal_hint_head(mut s, head, at)?
+    let idx = blood.Ordinal.index(resolved)
+    if idx >= s.b.g.types.nodes.len() { return Option.None }
+    let blood.TyNode.Named { slot: path, .. } = s.b.g.types.nodes[idx] else { return Option.None }
+    let sig = nominal_sig_view(env, path, at)?
+    if sig_has_variant(sig, name) { return Option.None }
+    let blood.SigNode.Enum { variants, .. } = sig.node else { return Option.None }
+    Option.Some(agg_variant_miss(env, path, name, variants, at)?)
+}
+
+/// `Enum.V(a, b)` and `.V(a, b)` build a variant from its fields by position (Rule P); a sole
+/// named field takes position 0 (Rule P′), so `Option.Some(x)` builds `Some { value: x }`.
+pub fn variant_call(env: Env, mut s: State, r: Request, owner: Target, name: str, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>, leading: bool) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    let blood.SigNode.Enum { variants, .. } = owner.sig.node else { fail missing(at, blood.Construct.Malformed) }
+    let i: u64 = for k in 0..variants.len() { if variants[k].name == name { break k } } else {
+        fail agg_variant_miss(env, owner.path, name, variants, at)?
+    }
+    let decl = variants[i].fields
+    if !variant_is_positional(decl) { fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "`$name` names its fields: build it as `$name { field: .. }`" }]) }
+    if decl.len() == 0 { fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "`$name` has no fields: write it without parentheses" }]) }
+    if args.len() != decl.len() { fail reject(at, blood.Code.TypeMismatch, [blood.DiagArg.Word { text: "`$name` takes ${decl.len()} positional fields, not ${args.len()}" }]) }
+    let fields: Vec<std.meta.FieldInit> = Vec.with_capacity(args.len())
+    for k in 0..args.len() {
+        if args[k].convention is std.meta.Convention.Inout { fail reject(site(args[k].value), blood.Code.TypeMismatch, [blood.DiagArg.Word { text: "a variant's field takes a value, not `mut`" }]) }
+        fields.push(std.meta.FieldInit { name: decl[k].name.clone(), value: args[k].value })
+    }
+    let expected = Mode.closed(mut s, r.ctx.elab)?
+    let inf = fill_nominal_start(env, mut s, owner, type_args, expected, at)?
+    if type_args.len() == 0 && expected is Option.None && r.ctx.elab is Mode.Check { expected: exp_cty, .. } {
+        fill_nominal_from_open(env, mut s, owner, mut inf, exp_cty, at)?
+    }
+    let n = agg_build(env, mut s, r, owner, mut inf, decl, fields, Option.Some(i.to_u32()), Option.None)?
+    if leading && !node_open(mut s, n)? {
+        let t = known_ty(mut s, n, at)?
+        let written: Vec<blood.TyId> = match s.b.g.types.nodes[blood.Ordinal.index(t)] {
+            blood.TyNode.Named { args: w, .. } => w.clone()
+            _ => fail missing(at, blood.Construct.Malformed)
+        }
+        seal_patch(mut s, SealPatch.DotVariant { expr: r.expr.id.to_u32(), owner: owner.path.clone(), member: name.clone(), type_args: written })
+    }
+    n
+}
+
+priv fn call_def_callee(d: blood.Def, r: std.meta.Def, path: blood.SlotPath) -> blood.Callee {
+    match d.refs[r.id] {
+        blood.DefRef.Member { index } => blood.Callee.Member { index }
+        _ => blood.Callee.Slot { slot: path.slots[0] }
+    }
+}
+
+priv fn static_member_kind(env: Env, args: Vec<std.meta.CallArg>, at: blood.Site) -> bool fails { blood.Unsupported } {
+    if args.len() != 0 && args[0].value.id < env.d.exprs.len() && env.d.exprs[args[0].value.id] is std.meta.ExprNode.Def { target: ref_ } {
+        let path = target_path_only(env, ref_, at)?
+        return nominal_sig_view(env, path, at)?.node is blood.SigNode.Trait | blood.SigNode.Service | blood.SigNode.Impl
+    }
+    false
+}
+
+/// The trait, service or impl an open dot call names as its receiver (`Show.show(x)`,
+/// `Clock.tick()`). Capitalization cannot decide this: a const receiver (`Ku64.to_u32()`) is
+/// a value whose method the dot resolves, so it answers None.
+pub fn static_member_receiver(env: Env, args: Vec<std.meta.CallArg>, at: blood.Site) -> Option<Target> fails { blood.Unsupported } {
+    if args.len() != 0 && args[0].value.id < env.d.exprs.len() && env.d.exprs[args[0].value.id] is std.meta.ExprNode.Def { target: ref_ } {
+        let path = target_path_only(env, ref_, at)?
+        if path.slots.len() == 0 {
+            if env.own.node is blood.SigNode.Trait | blood.SigNode.Service | blood.SigNode.Impl {
+                return Option.Some(Target { callee: blood.Callee.SelfRef, path, sig: env.own.clone() })
+            }
+        } else {
+            let row = row_of(env, path, at)?
+            let sig = env.sigs.sig_view(row)
+            if sig.node is blood.SigNode.Trait | blood.SigNode.Service | blood.SigNode.Impl {
+                let callee = call_def_callee(env.d, ref_, path)
+                return Option.Some(Target { callee, path, sig: sig.to_owned() })
+            }
+        }
+    }
+    Option.None
+}
+
+/// Whether an open dot call names a static trait, service or impl receiver, so `.copy()` and
+/// `.clone()` are that owner's op and never the reserved builtin (`Service.copy(x)`).
+pub fn static_dot_receiver(env: Env, expr: u32, at: blood.Site) -> bool fails { blood.Unsupported } {
+    if expr.to_u64() >= env.d.exprs.len() { return false }
+    match env.d.exprs[expr.to_u64()] {
+        std.meta.ExprNode.Call { has_member: false, args, .. } => static_member_kind(env, args, at)?
+        _ => false
+    }
+}
+
+/// `Owner.op(..)` whose receiver is a service, trait or impl definition: the static member call
+/// the seal patch writes with the receiver spelling dropped. It is decided before the builtin
+/// copy, so an op named `copy` or `clone` stays the owner's op.
+pub fn static_member_call(env: Env, mut s: State, r: Request, move owner: Target, name: str, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    call_sealed_op(env, owner.sig, owner.path, name, site(r.expr))?
+    visit_expr(mut s, args[0].value)?
+    let passed = [args[i] for i in 1..args.len()]
+    seal_patch(mut s, SealPatch.DotOwner { expr: r.expr.id.to_u32(), member: name.clone() })
+    match owner.sig.node {
+        blood.SigNode.Service => service_call(env, mut s, r, move owner, name, type_args, passed)?
+        blood.SigNode.Impl => impl_call(env, mut s, r, owner, name, type_args, passed)?
+        _ => trait_call(env, mut s, r, owner, name, type_args, passed)?
+    }
+}
+
+priv fn sig_is_type_receiver(node: blood.SigNode) -> bool {
+    node is blood.SigNode.Struct | blood.SigNode.Enum
+}
+
+/// The type an open-dot receiver names: a struct or enum in value position is a type, never a value.
+pub fn type_receiver(
+    env: Env,
+    e: std.meta.Expr,
+    _member: str,
+    at: blood.Site,
+) -> Option<Target> fails { blood.Unsupported } {
+    let std.meta.ExprNode.Def { target: ref_ } = env.d.exprs[e.id] else { return Option.None }
+    let path = target_path_only(env, ref_, at)?
+    if path.slots.len() == 0 {
+        if sig_is_type_receiver(env.own.node) {
+            Option.Some(Target { callee: blood.Callee.SelfRef, path, sig: env.own.clone() })
+        } else { Option.None }
+    } else {
+        let row = row_of(env, path, at)?
+        let sig = env.sigs.sig_view(row)
+        if sig_is_type_receiver(sig.node) {
+            let callee = call_def_callee(env.d, ref_, path)
+            Option.Some(Target { callee, path, sig: sig.to_owned() })
+        } else { Option.None }
+    }
+}
+
+/// Reject a missing static member on a generic nominal whose type arguments were not filled and
+/// whose head has no candidate trait impl for the member. Uses `[name, msg]` on
+/// `Code.UnboundName` to match `blood.resolve` and `provide.blood`.
+priv fn missing_type_member(
+    env: Env,
+    owner: blood.SlotPath,
+    member: str,
+    at: blood.Site,
+) -> blood.Rejected fails { blood.Unsupported } {
+    let raw = agg_owner_text(env, owner, at)?
+    if raw == "this type" {
+        let escaped = blood.print.escape_path(member)
+        return reject(at, .UnboundName, [
+            .Word(escaped),
+            .Word("this type has no associated function `${member}`"),
+        ])
+    }
+    let owner_text = blood.print.escape_path(raw)
+    let qualified = blood.print.escape_path("${raw}.${member}")
+    let msg = "${qualified} is not bound: `${owner_text}` has no associated function `${member}`"
+    reject(at, .UnboundName, [.Word(qualified), .Word(msg)])
+}
+
+/// `Type.op(..)`: the op is called on the type itself, so the one trait that states it and has an
+/// impl for `Type` names the call, `Type` riding along as its `Self` as a bound's `E.op()` writes.
+pub fn type_op_call(env: Env, mut s: State, r: Request, owner: Target, member: str, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>, at: blood.Site) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let self_args: Vec<blood.TyId> = if type_args.len() == owner.sig.generics.len() {
+        [annotation(env, mut s, a, at)? for a in type_args]
+    } else if owner.sig.generics.len() != 0 {
+        let expected = if type_args.len() == 0 { Mode.closed(mut s, r.ctx.elab)? } else { Option<blood.TyId>.None }
+        let inf = fill_nominal_start(env, mut s, owner, type_args, expected, at)?
+        if type_args.len() == 0 && expected is Option.None && r.ctx.elab is Mode.Check { expected: exp_cty, .. } {
+            fill_nominal_from_open(env, mut s, owner, mut inf, exp_cty, at)?
+        }
+        fill_nominal_defaults(env, mut s, owner, mut inf, at)?
+        let resolved: Vec<blood.TyId> = [arg for b in inf.binds if b is Bind.Fixed { ty: arg }]
+        if resolved.len() != owner.sig.generics.len() {
+            let slots = trait_member_slots(env.sigs, mut s.index, member)
+            if slots.len() == 0 && owner.sig.node is .Enum { variants, .. } {
+                fail agg_variant_miss(env, owner.path, member, variants, at)?
+            }
+            let head: HeadKey = if is_self_slot(owner.path) { .SelfTy } else {
+                .Nominal { row: row_of(env, owner.path, at)?.to_u32() }
+            }
+            for slot in slots {
+                let trait_row = env.sigs.slot[slot.to_u64()].to_u64()
+                if dot_trait_has_impl_for_head(env, s, trait_row, head, [], at)? {
+                    fail gap(at, blood.Feature.Generics)
+                }
+            }
+            fail missing_type_member(env, owner.path, member, at)?
+        }
+        resolved
+    } else {
+        fail reject(at, blood.Code.TypeArgument, [blood.DiagArg.Num { n: owner.sig.generics.len() }, blood.DiagArg.Num { n: type_args.len() }])
+    }
+    let keep_self_args = type_args.len() != owner.sig.generics.len() && self_args.len() != 0
+    let self_node = blood.TyNode.Named { slot: owner.path.clone(), args: if keep_self_args { self_args.clone() } else { std.mem.take(mut self_args) } }
+    check_ty_wf(env, mut s, self_node, at)?
+    let self_ty = ty(mut s, self_node, at)?
+    let trait_slot: Option<u16> = Option.None
+    let slots = trait_member_slots(env.sigs, mut s.index, member)
+    let probe = blood.SlotPath { slots: [0u16] }
+    for slot in slots {
+        probe.slots[0] = slot
+        if impl_match(env, mut s, probe, self_ty, at)? is Option.Some {
+            if trait_slot is Option.Some { fail missing(at, blood.Construct.AmbiguousImpl) }
+            trait_slot = Option.Some(slot)
+        }
+    }
+    let found_slot = trait_slot ?? {
+        if slots.len() == 0 && owner.sig.node is blood.SigNode.Enum { variants, .. } {
+            fail agg_variant_miss(env, owner.path, member, variants, at)?
+        }
+        if slots.len() == 1 {
+            fail trait_miss(env, s.b.g.types, blood.SlotPath { slots: [slots[0]] }, self_ty, at)
+        }
+        fail reject(at, blood.Code.TraitImpl, [
+            blood.DiagArg.Word { text: member.clone() },
+            scalar_arg(s.b.g.types, self_ty),
+        ])
+    }
+    probe.slots[0] = found_slot
+    let path = probe
+    let sig = env.sigs.sig_view(row_of(env, path, at)?).to_owned()
+    call_sealed_op(env, sig, path, member, at)?
+    if keep_self_args && sig.generics.len() == 0 {
+        seal_patch(mut s, SealPatch.TypeArgs { expr: r.expr.id.to_u32(), type_args: self_args })
+    }
+    trait_call_after_receiver(env, mut s, r, Target { callee: blood.Callee.Slot { slot: path.slots[0] }, path, sig }, member, [], args, Option.None, Option.Some(self_ty))?
+}
+
+/// `Type.op(..)` or `Enum.variant(..)` written out: the receiver drops from the sealed call.
+priv fn type_member_call(
+    env: Env, mut s: State, r: Request, name: str, type_args: Vec<std.meta.Ty>,
+    args: Vec<std.meta.CallArg>, at: blood.Site, call_hint: Option<CallHint>,
+) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
+    let Option.Some(owner) = type_receiver(env, args[0].value, name, at)? else { return Option.None }
+    visit_expr(mut s, args[0].value)?
+    let expr_id = r.expr.id.to_u32()
+    seal_patch(mut s, SealPatch.DotOwner { expr: expr_id, member: name.clone() })
+    let passed = [args[i] for i in 1..args.len()]
+    if sig_has_variant(owner.sig, name) {
+        let n = if call_hint is .Some(.Propagate) {
+            variant_call(env, mut s, call_synth_req(r), owner, name, type_args, passed, false)?
+        } else {
+            variant_call(env, mut s, r, owner, name, type_args, passed, false)?
+        }
+        if type_args.len() != owner.sig.generics.len() && !node_open(mut s, n)? {
+            let t = known_ty(mut s, n, at)?
+            if s.b.g.types.nodes[blood.Ordinal.index(t)] is blood.TyNode.Named { args: w } {
+                seal_patch(mut s, SealPatch.TypeArgs { expr: expr_id, type_args: w.clone() })
+            }
+        }
+        return .Some(n)
+    }
+    .Some(type_op_call(env, mut s, r, owner, name, type_args, passed, at)?)
+}

@@ -1,0 +1,186 @@
+/// Two-pass loader: assign every entry (including mutually recursive new
+/// units) before relocating anything. All edits are private until publish.
+namespace blood.dev_x64;
+
+/// The two refillable limits a live cage can exhaust, as opposed to a malformed unit.
+/// Only these may retry from a fresh cage; every `blood.dev.Fallback` belongs to the offered
+/// snapshot itself.
+@derive(Copy, Eq)
+enum CapacityKind { Arena, Got }
+
+fn CapacityKind.reason(kind: CapacityKind) -> str {
+    match kind {
+        .Arena => "JIT arena exhausted"
+        .Got => "full JIT GOT"
+    }
+}
+
+/// Typed refusal from installing units into an arena: a refillable cage limit (`Capacity`) or a
+/// snapshot refusal (`Fallback`).
+@derive(Eq)
+enum InstallFault {
+    Capacity(CapacityKind),
+    Fallback { reason: str },
+}
+
+fn InstallFault.into_fallback(move fault: InstallFault) -> blood.dev.Fallback {
+    match move fault {
+        .Capacity(kind) => decline(kind.reason())
+        .Fallback { reason } => blood.dev.Fallback { reason }
+    }
+}
+
+@derive(Copy, bind.Pack)
+pub struct PatchStats {
+    changed: u64 = 0
+    added: u64 = 0
+    overflow: u64 = 0
+    bytes: u64 = 0
+}
+
+fn reserve(previous: Span, bytes: u64, limit: u64, mut cursor: u64) -> Span fails { CapacityKind, blood.dev.Fallback } {
+    if bytes <= previous.size { return previous }
+    if bytes > limit { fail decline("unit exceeds segment") }
+    let size = (bytes + 15) & ~15u64
+    if cursor > limit - size { fail CapacityKind.Arena }
+    let start = cursor
+    cursor += size
+    Span { start, size }
+}
+
+fn assign(mut layout: Layout, units: Vec<blood.dev.DevUnit>, traced: Set<u32>) -> PatchStats fails { CapacityKind, blood.dev.Fallback } {
+    let stats = PatchStats {}
+    let seen = Set.new<u32>()
+    let ids = Set.new<blood.Hash>()
+    for b in layout.slots { let _ = ids.insert(b.entry.id) }
+    for u in units {
+        let slot = u.entry.slot
+        let index = slot.to_u64()
+        if u.code.len() == 0 || index >= MAX_SLOTS || index > layout.slots.len() || !seen.insert(slot) {
+            fail decline("empty, out-of-order or duplicate JIT slot $slot")
+        }
+        if index == layout.slots.len() {
+            if !ids.insert(u.entry.id) { fail decline("duplicate JIT unit identity") }
+            layout.slots.push(Body { entry: u.entry })
+            stats.added += 1
+        }
+        let b = layout.slots[index]
+        if b.entry != u.entry { fail decline("identity or ABI changed for JIT slot $slot") }
+        b.prefix = if traced.contains(slot) { PROBE_BYTES } else { 0u64 }
+        let bytes = b.prefix + u.code.len()
+        for r in u.relocs {
+            if r.kind is .Call32 && r.target is .Import { bytes += 14 }
+        }
+        if b.code.size > 0 && bytes > b.code.size { stats.overflow += 1 }
+        b.code = reserve(b.code, bytes, RODATA, mut layout.text_end)?
+        b.rodata = reserve(b.rodata, u.rodata.len(), ENTRIES, mut layout.ro_end)?
+        b.data = reserve(b.data, u.data.len(), LIMIT, mut layout.data_end)?
+        layout.slots[index] = b
+        stats.changed += 1
+        stats.bytes += bytes + u.rodata.len() + u.data.len()
+    }
+    stats
+}
+
+fn segment_start(body: Body, segment: blood.dev.Segment) -> u64 {
+    match segment { .Code => body.code.start + body.prefix, .Rodata => body.rodata.start, .Data => body.data.start }
+}
+
+fn segment_size(u: blood.dev.DevUnit, segment: blood.dev.Segment) -> u64 {
+    match segment { .Code => u.code.len(), .Rodata => u.rodata.len(), .Data => u.data.len() }
+}
+
+/// Addresses are userspace addresses. Reject wrap in either direction,
+/// including the most negative addend, before narrowing any displacement.
+fn adjusted(s: u64, a: i64) -> u64 fails { blood.dev.Fallback } {
+    compiler.reloc_adjusted(s, a) ?? fail decline("JIT relocation overflow")
+}
+
+fn rel32(end: u64, p: u64) -> u32 fails { blood.dev.Fallback } {
+    compiler.reloc_rel32(end, p) ?? fail decline("JIT rel32 out of range")
+}
+
+/// An address-taken function always names this immutable six-byte PLT
+/// entry, never its current body. `ENTRIES` stores that stable address for
+/// `Slot32` (GOTPCREL) loads so captured function pointers survive body
+/// relocation; `SLOTS` redirects the PLT stub to the current body.
+fn entry_jump(offset: u64) -> Write fails { blood.dev.Fallback } {
+    let bytes = std.bytes.Bytes.with_capacity(6)
+    bytes.push_u16_le(0x25ff)
+    bytes.push_u32_le(rel32(SLOTS + offset, offset + 6)?)
+    Write { offset, bytes }
+}
+
+fn far_stub(mut code: std.bytes.Bytes, address: u64) {
+    compiler.x64_push_far_stub(mut code, address)
+}
+
+fn relocate(arena: Arena, layout: Layout, u: blood.dev.DevUnit, mut writes: Vec<Write>, mut staged: StagedImports) fails { CapacityKind, blood.dev.Fallback } {
+    let index = u.entry.slot.to_u64()
+    let body = layout.slots[index]
+    let code = std.bytes.Bytes.from_vec(u.code.clone())
+    let rodata = std.bytes.Bytes.from_vec(u.rodata.clone())
+    let data = std.bytes.Bytes.from_vec(u.data.clone())
+    let occupied = Set.new<u64>()
+    for r in u.relocs {
+        let width = if r.kind is .Abs64 { 8u64 } else { 4u64 }
+        let n = segment_size(u, r.segment)
+        if r.at > n || width > n - r.at { fail decline("JIT fixup outside segment") }
+        let place = segment_start(body, r.segment) + r.at
+        for j in 0..width { if !occupied.insert(place + j) { fail decline("overlapping JIT relocations") } }
+        if r.kind is .Slot32 && (r.addend != -4 || r.target is .Local) { fail decline("invalid slot reference") }
+        if r.kind is .Call32 && r.addend != -4 { fail decline("invalid call addend") }
+        let address = match r.target {
+            .Local { segment, offset } => {
+                if offset > segment_size(u, segment) { fail decline("JIT local out of range") }
+                arena.base + segment_start(body, segment) + offset
+            }
+            .Function(entry) => {
+                let i = entry.slot.to_u64()
+                if i >= layout.slots.len() || layout.slots[i].entry != entry { fail decline("unknown entry or ABI mismatch") }
+                arena.base + entry_offset(entry.slot) + (if r.kind is .Slot32 { ENTRIES } else { 0u64 })
+            }
+            .Import { provider, name } => {
+                let b = binding(arena, provider, name, mut staged)?
+                if r.kind is .Call32 {
+                    let stub = arena.base + segment_start(body, .Code) + code.len()
+                    far_stub(mut code, b.address)
+                    stub
+                } else if r.kind is .Slot32 { arena.base + b.cell } else { b.address }
+            }
+        }
+        let value = adjusted(address, r.addend)?
+        if r.kind is .Abs64 {
+            match r.segment {
+                .Code => code.put_u64_le(r.at, value)
+                .Rodata => rodata.put_u64_le(r.at, value)
+                .Data => data.put_u64_le(r.at, value)
+            }
+        } else {
+            let d = rel32(value, arena.base + place)?
+            match r.segment {
+                .Code => code.put_u32_le(r.at, d)
+                .Rodata => rodata.put_u32_le(r.at, d)
+                .Data => data.put_u32_le(r.at, d)
+            }
+        }
+    }
+    if index >= arena.layout.slots.len() {
+        writes.push(entry_jump(entry_offset(u.entry.slot))?)
+    }
+    if body.prefix != 0 { writes.push(entry_probe(body.code.start, u.entry.slot)?) }
+    writes.push(Write { offset: segment_start(body, .Code), bytes: code })
+    if !rodata.is_empty() { writes.push(Write { offset: body.rodata.start, bytes: rodata }) }
+    if !data.is_empty() { writes.push(Write { offset: body.data.start, bytes: data }) }
+}
+
+fn install_observed(mut arena: Arena, units: Vec<blood.dev.DevUnit>, traced: Set<u32>) -> PatchStats fails { CapacityKind, blood.dev.Fallback } {
+    if units.len() == 0 { return PatchStats {} }
+    let next = arena.layout.clone()
+    let stats = assign(mut next, units, traced)?
+    let writes: Vec<Write> = []
+    let staged = StagedImports {}
+    for u in units { relocate(arena, next, u, mut writes, mut staged)? }
+    publish(mut arena, move next, writes, move staged, units)?
+    stats
+}

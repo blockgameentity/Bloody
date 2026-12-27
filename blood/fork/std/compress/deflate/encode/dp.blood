@@ -1,0 +1,764 @@
+/// Levels 6–9 backward-DP planner and small stack-only encoding helpers.
+///
+/// Notice: the optimal parser follows Zstandard (Copyright Meta Platforms, Inc., BSD License);
+/// modified for Blood. See `THIRD-PARTY-NOTICES.md`.
+namespace std.compress.deflate
+
+// --------------------- levels 6-9: 4 KiB backward-DP planner ---------------------
+
+@derive(Copy)
+priv struct PlanEffort {
+    priv key_dear: u32,
+    priv key_cheap: u32,
+    priv short_dear: u32,
+    priv short_cheap: u32,
+    priv long: u64,
+    priv depth: u64,
+    priv cover: u64,
+    priv apart: u64,
+    priv max_marks: u64,
+}
+
+priv fn plan_effort(level: u8) -> PlanEffort {
+    if level <= 6u8 {
+        PlanEffort { key_dear: 3, key_cheap: 5, short_dear: 0, short_cheap: 0, long: 8, depth: 0, cover: 8, apart: 1_024, max_marks: 68 }
+    } else if level == 7u8 {
+        PlanEffort { key_dear: 3, key_cheap: 5, short_dear: 0, short_cheap: 0, long: 8, depth: 4, cover: 16, apart: 1_024, max_marks: 68 }
+    } else if level == 8u8 {
+        PlanEffort { key_dear: 5, key_cheap: 6, short_dear: 3, short_cheap: 4, long: 8, depth: 4, cover: 16, apart: 1_024, max_marks: 68 }
+    } else {
+        PlanEffort { key_dear: 4, key_cheap: 6, short_dear: 3, short_cheap: 4, long: 4, depth: 8, cover: 32, apart: 512, max_marks: 132 }
+    }
+}
+
+/// Vectorizable layout mapping `links[i]` to window address `place` and ready-to-emit match
+/// tag `(back << 9) | ((dist_sym + 1) << 24)`. Storing `place` avoids per-byte tag unpacking
+/// inside `plan_run_long` and `plan_run_both`. Only called on parts that pass `plan_has_matches`.
+@overflow(wrap)
+priv fn plan_lay_out(from: u64, len: u64, links: [u16], mut slab: [u32], out_off: u64) {
+    let slen: u64 = slab.len()
+    if len > LINK_PART || links.len() < len || slen < 2 * LINK_PART || slen > (1u64 << 60) || out_off > slen - 2 * LINK_PART { return }
+    let start: u16 = from.to_u16() + 0xffffu16
+    let tag_off: u64 = out_off + LINK_PART
+    if tag_off < out_off || tag_off > slen - LINK_PART { return }
+    let i: u64 = 0u64
+    while i < len {
+        let prev: u16 = links[i]
+        let raw_back: u16 = start + i.to_u16() - prev
+        let back16: u16 = if raw_back < 32_768u16 { raw_back } else { 0u16 }
+        let back: u32 = back16.to_u32()
+        let b: u32 = (back << 1u32) | 1u32
+        let raw: i32 = (std.f32.to_bits(b.to_i32().to_f32()) >> 22u32).to_i32() - 255i32
+        let di1: u32 = (if raw < 1i32 { 1i32 } else { raw }).to_u32()
+        slab[out_off + i] = (PLAN_HERE - 9u64 + i).to_u32() - back
+        slab[tag_off + i] = (back << 9u32) | (di1 << 24u32)
+        i += 1u64
+    }
+}
+
+/// Samples every 15th position directly from `links` to skip layout and DP on incompressible parts.
+@overflow(wrap)
+priv fn plan_has_matches(win: [u8], from: u64, links: [u16]) -> bool {
+    if win.len() < PLAN_WINDOW || links.len() < LINK_PART { return true }
+    let start: u16 = from.to_u16() + 0xffffu16
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < LINK_PART {
+        let prev: u16 = links[i]
+        let raw_back: u16 = start + i.to_u16() - prev
+        let back: u64 = if raw_back < 32_768u16 { raw_back.to_u64() } else { 0u64 }
+        let place: u64 = (PLAN_HERE - 1u64 + i - back) & 65_535u64
+        let diff: u32 = std.bytes.load_u32_le(win, PLAN_HERE + i) ^ std.bytes.load_u32_le(win, place)
+        if (diff & 0x00ff_ffffu32) == 0u32 {
+            count += 1u64
+            if count > 3u64 { return true }
+        }
+        i += 15u64
+    }
+    false
+}
+
+/// Trim `plan_longest`'s backward span when a short-period repeat (`dist = 1..=8`) covers a long
+/// contiguous stretch inside `[ii - bh, ii)`. Retains `MAX_MATCH - 1` (`257`) bytes ahead of the
+/// trimmed boundary so the far match bridges the discontinuity at length `258` (zero extra length
+/// bits) while the preceding run stays on the short-distance code.
+@inline(never)
+@overflow(wrap)
+priv fn plan_trim_periodic(win: [u8], ii: u64, best: u64, len: u64, bh: u64) -> (u64, u64, u64) {
+    let wlen: u64 = win.len()
+    if best < 32u64 || bh < 260u64 || ii >= LINK_PART || bh > ii || wlen < PLAN_WINDOW || wlen > (1u64 << 60) {
+        return (best, len, bh)
+    }
+    let first: u64 = ii - bh
+    let need: u64 = if best >= 512u64 { 256u64 } else { 384u64 }
+    let k: u64 = ii - 8u64
+    while k >= first + 16u64 {
+        let at_k: u64 = PLAN_HERE + k
+        let w: u64 = std.bytes.load_u64_le(win, at_k & 65_535u64)
+        let d: u64 = 0u64
+        if std.bytes.load_u64_le(win, (at_k - 1u64) & 65_535u64) == w { d = 1u64 }
+        else if std.bytes.load_u64_le(win, (at_k - 2u64) & 65_535u64) == w { d = 2u64 }
+        else if std.bytes.load_u64_le(win, (at_k - 4u64) & 65_535u64) == w { d = 4u64 }
+        else if std.bytes.load_u64_le(win, (at_k - 3u64) & 65_535u64) == w { d = 3u64 }
+        else if std.bytes.load_u64_le(win, (at_k - 6u64) & 65_535u64) == w { d = 6u64 }
+        else if std.bytes.load_u64_le(win, (at_k - 8u64) & 65_535u64) == w { d = 8u64 }
+        else if std.bytes.load_u64_le(win, (at_k - 5u64) & 65_535u64) == w { d = 5u64 }
+        else if std.bytes.load_u64_le(win, (at_k - 7u64) & 65_535u64) == w { d = 7u64 }
+        if d > 0u64 {
+            let ref_k: u64 = at_k - d
+            if std.bytes.load_u64_le(win, (at_k - 8u64) & 65_535u64) == std.bytes.load_u64_le(win, (ref_k - 8u64) & 65_535u64) {
+                let fwd: u64 = 8u64
+                let fmax: u64 = ii - k
+                while fwd + 8u64 <= fmax {
+                    let df: u64 = std.bytes.load_u64_le(win, (at_k + fwd) & 65_535u64) ^ std.bytes.load_u64_le(win, (ref_k + fwd) & 65_535u64)
+                    if df != 0u64 {
+                        fwd += df.trailing_zeros() >> 3u64
+                        break
+                    }
+                    fwd += 8u64
+                }
+                while fwd < fmax && win[(at_k + fwd) & 65_535u64] == win[(ref_k + fwd) & 65_535u64] {
+                    fwd += 1u64
+                }
+                let bmax: u64 = k - first - d
+                let back: u64 = 8u64
+                while back + 8u64 <= bmax && back + fwd < need {
+                    let db: u64 = std.bytes.load_u64_le(win, (at_k - back - 8u64) & 65_535u64) ^ std.bytes.load_u64_le(win, (ref_k - back - 8u64) & 65_535u64)
+                    if db != 0u64 {
+                        back += db.leading_zeros() >> 3u64
+                        break
+                    }
+                    back += 8u64
+                }
+                while back < bmax && back + fwd < need && win[(at_k - 1u64 - back) & 65_535u64] == win[(ref_k - 1u64 - back) & 65_535u64] {
+                    back += 1u64
+                }
+                if back + fwd >= need && k + fwd > first + (MAX_MATCH - 1u64) {
+                    return (best, len, ii - (k + fwd - (MAX_MATCH - 1u64)))
+                }
+            }
+        }
+        if k < first + 80u64 { break }
+        k -= 64u64
+    }
+    (best, len, bh)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn plan_longest_body(
+    win: [u8], from: u64, i: u64, init_back: u64, init_len: u64, depth: u64, earlier: [u16], pmask: u64,
+) -> (u64, u64, u64) {
+    let wlen: u64 = win.len()
+    if wlen < PLAN_WINDOW || wlen > (1u64 << 60) || i >= LINK_PART || pmask >= earlier.len() {
+        return (init_back & 0x7fff, init_len, 0)
+    }
+    let at: u64 = PLAN_HERE + i
+    let best: u64 = init_back & 0x7fff
+    let il: u64 = if init_len > MAX_MATCH { MAX_MATCH } else { init_len }
+    let init_from: u64 = at - 1u64 - best
+    let start_l: u64 = if il == 8u64 {
+        let d8: u64 = std.bytes.load_u64_le(win, at + 8u64) ^ std.bytes.load_u64_le(win, init_from + 8u64)
+        if d8 != 0u64 { 8u64 + (d8.trailing_zeros() >> 3u64) } else { 16u64 }
+    } else if il == 4u64 {
+        let d4: u64 = std.bytes.load_u64_le(win, at + 4u64) ^ std.bytes.load_u64_le(win, init_from + 4u64)
+        if d4 != 0u64 { 4u64 + (d4.trailing_zeros() >> 3u64) } else { 12u64 }
+    } else { il }
+    let len: u64 = if (il == 8u64 && start_l < 16u64) || (il == 4u64 && start_l < 12u64) {
+        start_l
+    } else {
+        extend_match(win, at, init_from, start_l, MAX_MATCH)
+    }
+    if depth > 0 && len < MAX_MATCH && len >= 4 {
+        let here: u64 = (from & 0xffffu64) + i
+        let here_m1: u64 = here + 0xffffu64
+        let place: u64 = here
+        let nearest: u64 = 0u64
+        let left: u64 = depth
+        let tail_val: u32 = std.bytes.load_u32_le(win, (at + len - 3u64) & 65_535u64)
+        let cmp_off: u64 = at + len - 4u64
+        let pmask_eff: u64 = pmask
+        while left > 0u64 {
+            place = earlier[place & pmask_eff].to_u64()
+            let back: u64 = (here_m1 - place) & 0xffffu64
+            if back < nearest || back >= WINDOW { break }
+            if tail_val == std.bytes.load_u32_le(win, (cmp_off - back) & 65_535u64) {
+                let found: u64 = extend_match(win, at, (at - 1u64 - back) & 65_535u64, 0u64, MAX_MATCH)
+                if found > len {
+                    best = back & 0x7fffu64
+                    len = found
+                    if len >= MAX_MATCH { break }
+                    tail_val = std.bytes.load_u32_le(win, (at + len - 3u64) & 65_535u64)
+                    cmp_off = at + len - 4u64
+                }
+            }
+            nearest = back + 1u64
+            left -= 1u64
+        }
+    }
+
+    if len > MAX_MATCH { len = MAX_MATCH }
+    if i == 0u64 { return (best, len, 0u64) }
+    let d0: u64 = std.bytes.load_u64_le(win, (at - 8u64) & 65_535u64) ^ std.bytes.load_u64_le(win, (at - 9u64 - best) & 65_535u64)
+    if d0 != 0u64 {
+        let b0: u64 = d0.leading_zeros() >> 3u64
+        return (best, len, if b0 < i { b0 } else { i })
+    }
+    let behind: u64 = 8u64
+    while behind < i {
+        let diff: u64 = std.bytes.load_u64_le(win, (at - 8u64 - behind) & 65_535u64) ^ std.bytes.load_u64_le(win, (at - 9u64 - behind - best) & 65_535u64)
+        if diff != 0u64 {
+            behind += diff.leading_zeros() >> 3u64
+            break
+        }
+        behind += 8u64
+    }
+    if behind > i { behind = i }
+    if behind >= 260u64 && best >= 32u64 {
+        return plan_trim_periodic(win, i, best, len, behind)
+    }
+    (best, len, behind)
+}
+
+@overflow(wrap)
+priv fn plan_longest(
+    win: [u8], from: u64, i: u64, init_back: u64, init_len: u64, depth: u64, earlier: [u16], pmask: u64,
+) -> (u64, u64, u64) {
+    plan_longest_body(win, from, i, init_back, init_len, depth, earlier, pmask)
+}
+
+@cold
+@overflow(wrap)
+priv fn plan_longest_cold(
+    win: [u8], from: u64, i: u64, init_back: u64, init_len: u64, depth: u64, earlier: [u16], pmask: u64,
+) -> (u64, u64, u64) {
+    plan_longest_body(win, from, i, init_back, init_len, depth, earlier, pmask)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn plan_cover(first: u64, last: u64, end: u64, price: u64, mut table: [u64]) {
+    if last >= LINK_PART || first > last || last > end || end > last + MAX_MATCH || table.len() < PLAN_TABLE {
+        return
+    }
+    let whole: u64 = if end > first + MAX_MATCH { end - MAX_MATCH } else { first }
+    let rest: u64 = table[PLAN_COSTS + end] + price
+    let j: u64 = whole
+    while j <= last {
+        let jj: u64 = j & (LINK_PART - 1)
+        let best: u64 = table[PLAN_DOWN + ((MAX_MATCH + jj - end) & 511)] + rest
+        table[PLAN_COSTS + jj] = best & PLAN_HIGH
+        table[PLAN_STEPS + jj] = best
+        j += 1
+    }
+    let step: u64 = table[PLAN_DOWN] + price
+    let step_hi: u64 = step & PLAN_HIGH
+    j = whole
+    while j > first {
+        j -= 1
+        let jj: u64 = j & (LINK_PART - 1)
+        table[PLAN_COSTS + jj] = table[PLAN_COSTS + jj + MAX_MATCH] + step_hi
+        table[PLAN_STEPS + jj] = step
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn plan_priced(tag: u32, table: [u64]) -> u64 {
+    table[PLAN_CLASSES + (tag >> 24).to_u8().to_u64()] + tag.to_u64()
+}
+
+@inline
+priv fn plan_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// Single-link backward-DP pass specialized for levels 6-7 (`long_th = 8`, no short link).
+/// Packed `u64` `(cost << 32) | ready_match_token` keeps the hot loop branchless and spill-free.
+/// Reads precomputed window `place` entries from `leads[0..LINK_PART]` laid out by `plan_lay_out`.
+@overflow(wrap)
+priv fn plan_run_long(
+    win: [u8], from: u64, len: u64, depth: u64, cover_th: u64,
+    earlier: [u16], pmask: u64, leads: [u32], mut table: [u64],
+) {
+    if win.len() < PLAN_WINDOW || len > LINK_PART || leads.len() < 2 * LINK_PART || table.len() < PLAN_TABLE {
+        return
+    }
+    let z_base: u64 = PLAN_COSTS + len
+    for k in 0..259u64 { table[z_base + k] = 0u64 }
+    let held: u32 = 0u32
+    let i: u64 = len
+    let price: u64 = 0u64
+    let rest: u64 = 0u64
+    while i > 0 {
+        let ii: u64 = (i - 1) & (LINK_PART - 1)
+        let place: u64 = (leads[ii] & 0xffffu32).to_u64()
+        let bytes: u64 = std.bytes.load_u64_le(win, PLAN_HERE + ii)
+        let tag: u32 = leads[LINK_PART + ii]
+        let ahead: u32 = (std.bytes.load_u64_le(win, place + 8) ^ bytes).trailing_zeros().to_u32()
+        let behind: u32 = (std.bytes.load_u64_le(win, place) ^ std.bytes.load_u64_le(win, PLAN_HERE + ii - 8)).leading_zeros().to_u32()
+        let found: u32 = (ahead << 20) | behind
+        let own: u64 = plan_priced(tag, table)
+        held = if (held & 0xffff8u32) != 0u32 { held + ((8u32 << 20) - 8u32) } else { 0u32 }
+        if held < found {
+            price = own
+            held = found
+        }
+        let ml: u64 = (held >> 23).to_u64()
+        if ml == 8 {
+            let (lback, ah, bh_raw) = plan_longest_cold(win, from, ii, (price >> 9) & 0x7fff, 8, depth, earlier, pmask)
+            let bh: u64 = if bh_raw <= ii { bh_raw } else { ii }
+            let di1: u64 = back_dist_index(lback & 0x7fff) + 1
+            let ltag: u32 = (((lback & 0x7fff) << 9) | (di1 << 24)).to_u32()
+            price = plan_priced(ltag, table)
+            if bh > cover_th || ah + bh > MAX_MATCH {
+                plan_cover(ii - bh, ii, ii + ah, price, mut table)
+                i = ii - bh
+                if i == 0 { return }
+                held = 0u32
+                rest = table[PLAN_COSTS + i]
+                continue
+            }
+            held = (ah.to_u32() << 23) | (bh.to_u32() << 3)
+            ml = ah & 511u64
+        }
+        let bc: u64 = PLAN_COSTS + ii + ml
+        let c0: u64 = table[bc] + table[PLAN_LENGTHS + ml]
+        let c1: u64 = table[bc - 1] + table[PLAN_LENGTHS + ml - 1]
+        let best: u64 = plan_min(plan_min(c0, c1) + price, rest + table[bytes & 255u64])
+        let step: u64 = best & 0xffff_ffffu64
+        rest = best - step
+        table[PLAN_COSTS + ii] = rest
+        table[PLAN_STEPS + ii] = step
+        i -= 1
+    }
+}
+
+/// Dual-link backward-DP pass specialized for `long_th == 4` (level 9).
+/// Using 32-bit XOR + `trailing_zeros` yields `32` (`4` bytes) on a full 4-byte match without a
+/// live `1 << 32` limit register or `long_th` register, keeping `leads` and `bytes` in registers.
+@overflow(wrap)
+priv fn plan_run_both_4(
+    win: [u8], from: u64, len: u64, depth: u64, cover_th: u64,
+    earlier: [u16], pmask: u64, leads: [u32], mut table: [u64],
+) {
+    plan_run_both(win, from, len, 4u64, depth, cover_th, earlier, pmask, leads, mut table)
+}
+
+/// Dual-link backward-DP pass specialized for levels 8-9 (checks `mlen - 2` and short link).
+/// Reads precomputed long and short window `place` entries from `leads`.
+@inline(always)
+@overflow(wrap)
+priv fn plan_run_both(
+    win: [u8], from: u64, len: u64, long_th: u64, depth: u64, cover_th: u64,
+    earlier: [u16], pmask: u64, leads: [u32], mut table: [u64],
+) {
+    let wlen: u64 = win.len()
+    if wlen < PLAN_WINDOW || wlen > (1u64 << 60) || len > LINK_PART || leads.len() < 4 * LINK_PART || table.len() < PLAN_TABLE {
+        return
+    }
+    let limit: u64 = if long_th < 8 { 1u64 << ((8 * long_th) & 63) } else { 0u64 }
+    let z_base: u64 = PLAN_COSTS + len
+    for k in 0..259u64 { table[z_base + k] = 0u64 }
+    let held: u32 = 0u32
+    let i: u64 = len
+    let price: u64 = 0u64
+    let rest: u64 = 0u64
+    while i > 0 {
+        let ii: u64 = (i - 1) & (LINK_PART - 1)
+        let place: u64 = (leads[ii] & 0xffffu32).to_u64()
+        let bytes: u64 = std.bytes.load_u64_le(win, PLAN_HERE + ii)
+        let tag: u32 = leads[LINK_PART + ii]
+        let ahead: u32 = if long_th == 4u64 { (std.bytes.load_u32_le(win, place + 8) ^ bytes.to_u32()).trailing_zeros() } else { (((std.bytes.load_u64_le(win, place + 8) ^ bytes) | limit).trailing_zeros()).to_u32() }
+        let behind: u32 = (std.bytes.load_u64_le(win, place) ^ std.bytes.load_u64_le(win, PLAN_HERE + ii - 8)).leading_zeros().to_u32()
+        let found: u32 = (ahead << 20) | behind
+        let own: u64 = plan_priced(tag, table)
+        held = if (held & 0xffff8u32) != 0u32 { held + ((8u32 << 20) - 8u32) } else { 0u32 }
+        if held < found {
+            price = own
+            held = found
+        }
+        let ml: u64 = (held >> 23).to_u64()
+        if ml == long_th {
+            let (lback, ah, bh_raw) = plan_longest(win, from, ii, (price >> 9) & 0x7fff, long_th, depth, earlier, pmask)
+            let bh: u64 = if bh_raw <= ii { bh_raw } else { ii }
+            let di1: u64 = back_dist_index(lback & 0x7fff) + 1
+            let ltag: u32 = (((lback & 0x7fff) << 9) | (di1 << 24)).to_u32()
+            price = plan_priced(ltag, table)
+            if bh > cover_th || ah + bh > MAX_MATCH {
+                plan_cover(ii - bh, ii, ii + ah, price, mut table)
+                i = ii - bh
+                if i == 0 { return }
+                held = 0u32
+                rest = table[PLAN_COSTS + i]
+                continue
+            }
+            held = (ah.to_u32() << 23) | (bh.to_u32() << 3)
+            ml = ah & 511u64
+        }
+        let c0: u64 = table[PLAN_COSTS + ii + ml] + table[PLAN_LENGTHS + ml]
+        let c1: u64 = table[PLAN_COSTS - 1 + ii + ml] + table[PLAN_LENGTHS - 1 + ml]
+        let c2: u64 = table[PLAN_COSTS - 2 + ii + ml] + table[PLAN_LENGTHS - 2 + ml]
+        let best: u64 = plan_min(plan_min(c0, c1), c2) + price
+        let splace: u64 = (leads[2 * LINK_PART + ii] & 0xffffu32).to_u64() + 8
+        let stag: u32 = leads[3 * LINK_PART + ii]
+        let slen: u64 = match8(win, PLAN_HERE + ii, splace) & 15
+        let sc0: u64 = table[PLAN_COSTS + ii + slen] + table[PLAN_LENGTHS + slen]
+        let sc1: u64 = table[PLAN_COSTS - 1 + ii + slen] + table[PLAN_LENGTHS - 1 + slen]
+        let sbest: u64 = plan_min(sc0, sc1) + plan_priced(stag, table)
+        best = plan_min(plan_min(best, sbest), rest + table[bytes & 255u64])
+        let step: u64 = best & 0xffff_ffffu64
+        rest = best - step
+        table[PLAN_COSTS + ii] = rest
+        table[PLAN_STEPS + ii] = step
+        i -= 1
+    }
+}
+
+/// Ultra-lean branchless step emitter for direct-window parts: both literal (`0..=255`) and
+/// match (`>= 256`) DP steps are already packed RFC 1951 tokens, so no input load is needed.
+/// Literals have `(step >> 24) == 0`, routing their distance increment to padding slot 319,
+/// which is saved and restored on exit so `seen[319]` stays untouched.
+@overflow(wrap)
+priv fn plan_hurry_direct(
+    from: u64, at_in: u64, stop: u64, steps: [u64],
+    mut slab: [u32], cnt_in: u64, mut seen: [u32; 320],
+) -> (u64, u64) {
+    let off: u64 = at_in - from
+    let stop_off: u64 = stop - from
+    if from < PLAN_HERE || from > at_in || at_in >= stop || stop_off > LINK_PART || steps.len() < LINK_PART {
+        return (at_in, cnt_in)
+    }
+    let slen: u64 = slab.len()
+    if cnt_in > slen || stop_off - off > slen - cnt_in { return (at_in, cnt_in) }
+    let saved_pad: u32 = seen[319]
+    let cur: u64 = off
+    let cnt: u64 = cnt_in
+    while cur < stop_off && slen >= 1_024u64 && cnt <= slen - 1_024u64 {
+        let base_cnt: u64 = cnt
+        let rem: u64 = stop_off - cur
+        let cstop: u64 = cur + (if rem < 1_024u64 { rem } else { 1_024u64 })
+        if cstop > LINK_PART { break }
+        let lcnt: u64 = 0u64
+        while cur < cstop {
+            let step: u32 = steps[cur & 4095].to_u32()
+            slab[base_cnt + (lcnt & 1_023u64)] = step
+            let lo: u64 = (step & 511u32).to_u64()
+            let mlen: u64 = (lo & 255) + 3
+            let is_m: bool = lo >= 256
+            let fs: u64 = sel_u64(is_m, 257 + (LEN_SYM[mlen].to_u64() & 31), lo & 255)
+            let adv: u64 = sel_u64(is_m, mlen, 1)
+            seen[fs] += 1u32
+            seen[SYM_DIST + (((step >> 24) - 1u32) & 31u32).to_u64()] += 1u32
+            lcnt += 1u64
+            cur += adv
+        }
+        cnt = base_cnt + lcnt
+    }
+    while cur < stop_off && cnt < slen {
+        let step: u32 = steps[cur & 4095].to_u32()
+        slab[cnt] = step
+        let lo: u64 = (step & 511u32).to_u64()
+        let mlen: u64 = (lo & 255) + 3
+        let is_m: bool = lo >= 256
+        let fs: u64 = sel_u64(is_m, 257 + (LEN_SYM[mlen].to_u64() & 31), lo & 255)
+        let adv: u64 = sel_u64(is_m, mlen, 1)
+        seen[fs] += 1u32
+        seen[SYM_DIST + (((step >> 24) - 1u32) & 31u32).to_u64()] += 1u32
+        cnt += 1u64
+        cur += adv
+    }
+    seen[319] = saved_pad
+    (from + cur, cnt)
+}
+
+/// Ultra-lean branchless step emitter for edge-copied parts (4 KiB / 32 KiB chunks and boundaries).
+/// Breaks to `plan_follow` only if a match step reaches before 0 or past `n`.
+@overflow(wrap)
+priv fn plan_hurry_edge(
+    n: u64, from: u64, at_in: u64, stop: u64, steps: [u64],
+    mut slab: [u32], cnt_in: u64, mut seen: [u32; 320],
+) -> (u64, u64) {
+    let off: u64 = at_in - from
+    let stop_off: u64 = stop - from
+    if from > at_in || at_in >= stop || stop > n || stop_off > LINK_PART || steps.len() < LINK_PART {
+        return (at_in, cnt_in)
+    }
+    let slen: u64 = slab.len()
+    if cnt_in > slen || stop_off - off > slen - cnt_in { return (at_in, cnt_in) }
+    let saved_pad: u32 = seen[319]
+    let cur: u64 = off
+    let cnt: u64 = cnt_in
+    while cur < stop_off && cnt < slen {
+        let step: u32 = steps[cur & 4095].to_u32()
+        let lo: u64 = (step & 511u32).to_u64()
+        let mlen: u64 = (lo & 255) + 3
+        let is_m: bool = lo >= 256
+        let dist: u64 = ((step >> 9) & 0x7fffu32).to_u64() + 1
+        let abs: u64 = from + cur
+        if is_m && (dist > abs || mlen > n - abs) { break }
+        slab[cnt] = step
+        let fs: u64 = sel_u64(is_m, 257 + (LEN_SYM[mlen].to_u64() & 31), lo & 255)
+        let adv: u64 = sel_u64(is_m, mlen, 1)
+        seen[fs] += 1u32
+        seen[SYM_DIST + (((step >> 24) - 1u32) & 31u32).to_u64()] += 1u32
+        cnt += 1
+        cur += adv
+    }
+    seen[319] = saved_pad
+    (from + cur, cnt)
+}
+
+@overflow(wrap)
+priv fn plan_follow(
+    data: [u8], from: u64, at_in: u64, stop: u64, steps: [u64],
+    mut slab: [u32], mut ts: TokStream,
+) -> u64 {
+    let n: u64 = data.len()
+    if from > at_in || at_in >= stop || stop > n || steps.len() < stop - from || ts.count + (stop - at_in) > slab.len() {
+        return at_in
+    }
+    let at: u64 = at_in
+    while at < stop {
+        let step: u32 = steps[at - from].to_u32()
+        if (step & 256u32) != 0u32 {
+            let mlen: u64 = (step & 255u32).to_u64() + 3
+            let dist: u64 = ((step >> 9) & 0x7fffu32).to_u64() + 1
+            if dist <= at {
+                let left: u64 = n - at
+                let cap: u64 = if mlen < left { mlen } else { left }
+                let cap2: u64 = if cap > MAX_MATCH { MAX_MATCH } else { cap }
+                let ok: u64 = extend_match(data, at, at - dist, 0, cap2)
+                if ok >= 3 {
+                    ts_match(mut slab, mut ts, dist, ok)
+                    at += ok
+                    continue
+                }
+            }
+        }
+        ts_literal(mut slab, mut ts, data[at])
+        at += 1
+    }
+    at
+}
+@inline(never)
+@overflow(wrap)
+priv fn plan_rle_skip(
+    data: [u8], from: u64, at_in: u64, b0: u8, w0: u64,
+    eff: PlanEffort, has_short: bool, is_dear_in: bool,
+    mut uslab: [u16], mut lm: LinksMeta, mut sm: LinksMeta,
+    mut slab: [u32], mut ts: TokStream, mut counts: Counts,
+    mut w: BitWriter, mut out: Vec<u8>,
+) -> (u64, u64, bool) {
+    let n: u64 = data.len()
+    let run_end: u64 = from + 4 * LINK_PART
+    while run_end + LINK_PART <= n {
+        if std.bytes.load_u64_le(data, run_end) != w0 || !is_all_byte_simd(data, run_end, LINK_PART, b0) { break }
+        run_end += LINK_PART
+    }
+    if run_end < n && is_all_byte_simd(data, run_end, n - run_end, b0) {
+        run_end = n
+    }
+    let is_dear: bool = is_dear_in
+    let was_d: bool = is_dear
+    if (from & (4 * LINK_PART - 1)) == 2 * LINK_PART {
+        let reset: bool = (from & (64 * LINK_PART - 1)) == 2 * LINK_PART && counts_doubt(mut counts)
+        is_dear = reset || counts_are_dear(counts, was_d)
+    }
+    if from == 0 {
+        uslab[lm.earlier_off] = 0u16
+        if has_short { uslab[sm.earlier_off] = 0u16 }
+    }
+    let rmax: u64 = if n > 8 { n - 8 } else { 0 }
+    let rlink_to: u64 = if run_end < rmax { run_end } else { rmax }
+    let rlink_from: u64 = if rlink_to > 16 { rlink_to - 16 } else { 0 }
+    let lk: u32 = if is_dear { eff.key_dear } else { eff.key_cheap }
+    let sk: u32 = if is_dear { eff.short_dear } else { eff.short_cheap }
+    links_add(mut uslab, mut lm, data, rlink_from, rlink_to, lk)
+    if has_short { links_add(mut uslab, mut sm, data, rlink_from, rlink_to, sk) }
+    lm.next = rlink_to
+    sm.next = rlink_to
+    let at: u64 = at_in
+    if at < run_end {
+        if at == 0 || data[at - 1] != b0 {
+            ts_reserve(mut slab, mut ts, mut w, mut out, data, at, 2)
+            ts_literal(mut slab, mut ts, b0)
+            at += 1
+        }
+        while at + 3 <= run_end {
+            let batch_bytes: u64 = if run_end - at < 16 * LINK_PART { run_end - at } else { 16 * LINK_PART }
+            ts_reserve(mut slab, mut ts, mut w, mut out, data, at, batch_bytes / MAX_MATCH + 4)
+            let b_end: u64 = at + batch_bytes
+            while at + 3 <= b_end {
+                let r: u64 = run_end - at
+                let ml: u64 = if r > MAX_MATCH { MAX_MATCH } else { r }
+                ts_match(mut slab, mut ts, 1, ml)
+                at += ml
+            }
+        }
+        if at < run_end {
+            ts_reserve(mut slab, mut ts, mut w, mut out, data, at, run_end - at)
+            while at < run_end {
+                ts_literal(mut slab, mut ts, b0)
+                at += 1
+            }
+        }
+    }
+    if run_end < n { counts_learn(mut counts, ts.seen) }
+    (run_end, at, is_dear)
+}
+
+/// Collision-entropy check over 512 odd-stride-7 samples of one `LINK_PART` (4 KiB) slice.
+/// Odd stride covers both lanes of 16-bit data so low-entropy image planes are not skipped.
+/// Uniform random bytes average `sum(c^2) = 1_534` (`p99.9 ~ 1_682`); by Jensen's inequality
+/// `H_2 <= H_1`, so a low sum guarantees near-8-bit literal entropy.
+@inline
+@overflow(wrap)
+priv fn plan_part_high_entropy(data: [u8], from: u64, limit: u32) -> bool {
+    let dlen: u64 = data.len()
+    if dlen < LINK_PART || from > dlen - LINK_PART { return false }
+    let ch: [u8] = data[from..from + LINK_PART]
+    let hist = [0u16; 256]
+    let i: u64 = 0u64
+    while i <= 3_556u64 {
+        hist[ch[i].to_u64()] += 1u16
+        hist[ch[i + 7u64].to_u64()] += 1u16
+        hist[ch[i + 14u64].to_u64()] += 1u16
+        hist[ch[i + 21u64].to_u64()] += 1u16
+        i += 28u64
+    }
+    let s2: u32 = 0u32
+    for j in 0u64..256u64 {
+        let c: u32 = hist[j].to_u32()
+        s2 += c * c
+    }
+    s2 < limit
+}
+
+/// Pairwise-coprime candidate probe strides (all coprime to seed stride 16, max product 899 < 4096)
+/// cycled by 4 KiB part index so unaligned repeated blocks across distinct parts still collide.
+priv const SKIP_PROBE_STRIDES: [u64; 8] = [13u64, 17u64, 19u64, 23u64, 11u64, 15u64, 29u64, 31u64]
+
+/// Fast stored-block skip for sustained high-entropy runs in `deflate_planned` (`from >= PLAN_HERE`).
+/// Verifies both near-8-bit collision entropy and a tagged 4-byte match probe (seeded at stride 16
+/// from the preceding 32 KiB window, probed with `SKIP_PROBE_STRIDES`) on every 4 KiB part before
+/// flushing via `emit_stored_multi`. Returns `(run_end, finished)` where `finished` is true iff the
+/// final block reached `data.len()`, avoiding a trailing empty stored block.
+@inline(never)
+@overflow(wrap)
+priv fn plan_stored_skip(
+    data: [u8], from: u64, has_short: bool,
+    mut lm: LinksMeta, mut sm: LinksMeta,
+    mut slab: [u32], mut ts: TokStream,
+    mut w: BitWriter, mut out: Vec<u8>,
+) -> (u64, bool) {
+    let n: u64 = data.len()
+    if n > (1u64 << 60) || n < LINK_PART || from > n - LINK_PART { return (from, false) }
+    let probe = [0u32; 2_048]
+    let seed_from: u64 = if from > WINDOW { from - WINDOW } else { 0u64 }
+    let si: u64 = seed_from
+    while si + 4u64 <= from {
+        let sw: u32 = std.bytes.load_u32_le(data, si)
+        let sh: u64 = ((sw * 0x9e37_79b1u32) >> 21u32).to_u64() & 2_047u64
+        probe[sh] = ((sw ^ (sw >> 16u32)) << 16u32) | (si.to_u32() & 0xffffu32)
+        si += 16u64
+    }
+    let run_end: u64 = from
+    while run_end <= n - LINK_PART {
+        if !plan_part_high_entropy(data, run_end, 1_720u32) { break }
+        let ch: [u8] = data[run_end..run_end + LINK_PART]
+        let stride: u64 = SKIP_PROBE_STRIDES[(run_end >> 12u64) & 7u64]
+        let hit: bool = false
+        let i: u64 = 0u64
+        while i <= LINK_PART - 4u64 {
+            let pw: u32 = std.bytes.load_u32_le(ch, i)
+            let tag: u32 = (pw ^ (pw >> 16u32)) << 16u32
+            let ph: u64 = ((pw * 0x9e37_79b1u32) >> 21u32).to_u64() & 2_047u64
+            let prev: u32 = probe[ph]
+            let pos: u64 = run_end + i
+            probe[ph] = tag | (pos.to_u32() & 0xffffu32)
+            if (prev ^ tag) < 65_536u32 {
+                let dist: u64 = ((pos.to_u32() - prev) & 0xffffu32).to_u64()
+                if dist > 0u64 && dist <= WINDOW && dist <= pos && pos - dist <= n - 4u64 && std.bytes.load_u32_le(data, pos - dist) == pw {
+                    hit = true
+                    break
+                }
+            }
+            i += stride
+        }
+        if hit { break }
+        run_end += LINK_PART
+    }
+    if run_end == from { return (from, false) }
+    if n - run_end <= 8u64 { run_end = n }
+    if ts.apart < ts.cap && ts.mark_count > 1u64 {
+        ts_write_front(mut slab, mut ts, mut w, mut out, data, from)
+    }
+    ts_write_all(mut slab, mut ts, mut w, mut out, data, from, false)
+    let span: u64 = run_end - from
+    out.reserve_u8(span + stored_block_count(span) * 5u64 + 1u64)
+    let is_final: bool = run_end == n
+    emit_stored_multi(mut w, mut out, data, from, run_end, is_final)
+    if is_final { return (n, true) }
+    ts.from = run_end
+    ts.mark_byte[0] = run_end
+    let reseed: u64 = if run_end > WINDOW { run_end - WINDOW } else { 0u64 }
+    lm.next = reseed
+    if has_short { sm.next = reseed }
+    (run_end, false)
+}
+
+// --------------------- small stack-only tiers (<= 1024 B) ---------------------
+
+@inline
+@overflow(wrap)
+priv fn small_find_u16(input: [u8], at: u64, head_c: u16, prev: [u16], limit: u64) -> (u64, u64) {
+    let n: u64 = input.len()
+    let maxlen: u64 = if n - at > MAX_MATCH { MAX_MATCH } else { n - at }
+    if maxlen < 3 || head_c == 0xffffu16 { return (0, 0) }
+    let best: u64 = 2
+    let best_dist: u64 = 0
+    let c: u16 = head_c
+    let rem: u64 = limit
+    while c != 0xffffu16 && rem > 0 {
+        let cu: u64 = c.to_u64()
+        let next_c: u16 = prev[cu]
+        if cu < at && input[cu + best] == input[at + best] && input[cu] == input[at] && input[cu + 1] == input[at + 1] && input[cu + 2] == input[at + 2] {
+            let l: u64 = extend_match(input, at, cu, 3, maxlen)
+            if l > best {
+                best = l
+                best_dist = at - cu
+                if best == maxlen { break }
+            }
+        }
+        c = next_c
+        rem -= 1
+    }
+    if best >= 3 { (best, best_dist) } else { (0, 0) }
+}
+
+/// Emits a final fixed-Huffman block containing only literal bytes from `input`. For
+/// `input.len() <= 3`, no 3-byte LZ77 match can exist and fixed-Huffman (2..=5 bytes) is strictly
+/// smaller than a stored block (5..=8 bytes), avoiding the LZ77 tables completely.
+@overflow(wrap)
+priv fn emit_tiny_fixed_literals(mut w: BitWriter, mut out: Vec<u8>, input: [u8]) {
+    put_bits(mut w, mut out, 1, 1)
+    put_bits(mut w, mut out, 1, 2)
+    for b in input {
+        let e = FIXED_ENC_LIT[b.to_u64()]
+        put_bits(mut w, mut out, (e >> 4).to_u64(), (e & 15).to_u64())
+    }
+    put_bits(mut w, mut out, 0, 7)
+}
+
+priv fn deflate_small_256(mut w: BitWriter, mut out: Vec<u8>, input: [u8]) {
+    let head = [0xffffu16; 256]
+    let prev = [0xffffu16; 256]
+    let toks = [0u32; 256]
+    encode_small_u16(mut w, mut out, input, 8, mut head, mut prev, mut toks)
+}
+
+priv fn deflate_small_1024(mut w: BitWriter, mut out: Vec<u8>, input: [u8]) {
+    let head = [0xffffu16; 1_024]
+    let prev = [0xffffu16; 1_024]
+    let toks = [0u32; 1_024]
+    encode_small_u16(mut w, mut out, input, 10, mut head, mut prev, mut toks)
+}

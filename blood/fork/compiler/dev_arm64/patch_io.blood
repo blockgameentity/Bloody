@@ -1,0 +1,205 @@
+/// APFS clone-on-write publication. The base image remains untouched, even
+/// if the clone, a positional write, signing, close, or rename fails.
+namespace blood.dev_arm64;
+
+priv fn write_at(fd: std.os.Fd, off: u64, bytes: [u8]) needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let at = off + sent
+        let n = try {
+            fd.pwrite(bytes[sent..bytes.len()], at)?
+        } catch {
+            std.os.Errno { code } => fail io_fault("pwrite at $at: errno=$code")
+        }
+        if n == 0 { fail io_fault("short pwrite at $at") }
+        sent += n
+    }
+}
+
+/// Group disjoint edit fragments by page. Keep their original order even
+/// when several symbols, a vtable and/or table entries share one page.
+priv fn page_edits(limit: u64, edits: Vec<Edit>) -> Map<u64,Vec<u64>> fails { blood.dev.BackendFault } {
+    let pages: Map<u64,Vec<u64>> = []
+    for i in 0..edits.len() {
+        let at = edits[i].at
+        let len = edits[i].bytes.len()
+        if len == 0 { continue }
+        if at > limit || len > limit - at { fail too_large("edit overlaps signature") }
+        for page in (at / HASH_PAGE)..signed_pages(at + len) {
+            let items = pages.remove(page) ?? []
+            items.push(i)
+            pages.insert(page,move items)
+        }
+    }
+    pages
+}
+
+/// Compare before writing: a one-word change in a multi-page function must
+/// not count all its unchanged pages as dirty. Returns the changed span.
+priv fn overlay(mut scratch: std.bytes.Bytes, base: u64, first_byte: u64, edits: Vec<Edit>, items: Vec<u64>) -> (u64,u64) {
+    let end_page = smaller(scratch.len(),first_byte + HASH_PAGE)
+    let lo = end_page
+    let hi: u64 = 0
+    for i in items {
+        let at = edits[i].at
+        let end = smaller(base + end_page,at + edits[i].bytes.len())
+        let begin = larger(base + first_byte,at)
+        let first = begin - base
+        let last = end - base
+        if scratch.view_range(first,last).eq(edits[i].bytes.view_range(begin - at,end - at)) { continue }
+        lo = smaller(lo,first)
+        hi = larger(hi,last)
+        scratch.copy_from_slice(first,edits[i].bytes.view_of(),begin - at,end - begin)
+    }
+    (lo,hi)
+}
+
+/// Write only runs of changed pages; never fill a gap by writing an
+/// unchanged page. Adjacent CodeDirectory slots share a single pwrite.
+priv fn flush_run(fd: std.os.Fd, mach: Mach, base: u64, scratch: std.bytes.Bytes, lo: u64, hi: u64, hashes: std.bytes.Bytes, mut stats: BackendStats, mut times: PatchTimes) needs { std.sys.Clock, std.os.Libc } fails { blood.dev.BackendFault } {
+    if hi <= lo { return }
+    write_at(fd,base + lo,scratch.view_range(lo,hi))?
+    let stamp = now()
+    write_at(fd,hash_offset(mach.limit,(base + lo) / HASH_PAGE),hashes.view_of())?
+    stats.sign_ns += now() - stamp
+    times.write_runs += 1
+}
+
+/// The unused code reservation between the old tail and the GOT is all
+/// zero: do not fault those pages in just to overwrite them on an overflow.
+priv fn read_run(fd: std.os.Fd, img: Image, mut scratch: std.bytes.Bytes, start: u64, len: u64, mut times: PatchTimes) needs { std.sys.Fs } fails { blood.dev.BackendFault } {
+    scratch.clear()
+    let need = if start + len <= img.mach.got && start + len > img.space.tail {
+        if start >= img.space.tail { 0 } else { img.space.tail - start }
+    } else { len }
+    if need > 0 {
+        let n = std.sys.Fs.read_at(fd,start,need,mut scratch) ?? fail io_fault("read image at $start")
+        if n != need { fail io_fault("short read of image at $start") }
+        times.read_runs += 1
+    }
+    scratch.resize(len,0)
+}
+
+/// Locate runs by checking predecessors in the page map (no full image
+/// scan or sort). Batch up to 16 successive pages with one read. Bytes are
+/// hashed from the final overlay, never by rereading the changed file.
+priv fn apply_pages(fd: std.os.Fd, img: Image, edits: Vec<Edit>, mut stats: BackendStats, mut times: PatchTimes) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { blood.dev.BackendFault } {
+    let pages = page_edits(img.mach.limit,edits)?
+    let scratch = std.bytes.Bytes.with_capacity(HASH_PAGE)
+    let hashes = std.bytes.Bytes.with_capacity(HASH_SIZE * 16)
+    for first in pages.keys_view() {
+        if first != 0 && pages.contains(first - 1) { continue }
+        let page = first
+        while pages.contains(page) {
+            let count: u64 = 1
+            while count < 16 && pages.contains(page + count) { count += 1 }
+            let base = page * HASH_PAGE
+            let len = smaller(count * HASH_PAGE,img.mach.limit - base)
+            read_run(fd,img,mut scratch,base,len,mut times)?
+            let lo = len
+            let hi: u64 = 0
+            hashes.clear()
+            for i in 0..count {
+                let .Some(items) = pages.get_view(page + i) else { fail invalid("missing page fragments") }
+                let offset = i * HASH_PAGE
+                let (a,b) = overlay(mut scratch,base,offset,edits,items)
+                if b <= a {
+                    flush_run(fd,img.mach,base,scratch,lo,hi,hashes,mut stats,mut times)?
+                    lo = len
+                    hi = 0
+                    hashes.clear()
+                    continue
+                }
+                lo = smaller(lo,a)
+                hi = b
+                let stamp = now()
+                let hash = std.crypto.sha256(scratch.view_range(offset,smaller(offset + HASH_PAGE,len)))
+                hashes.push_bytes(hash)
+                stats.sign_ns += now() - stamp
+                stats.pages_rehashed += 1
+            }
+            flush_run(fd,img.mach,base,scratch,lo,hi,hashes,mut stats,mut times)?
+            page += count
+        }
+    }
+}
+
+priv fn patch_clone(temp: str, img: Image, edits: Vec<Edit>, mut stats: BackendStats, mut times: PatchTimes) -> std.sys.Stat needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { blood.dev.BackendFault } {
+    let fd = std.sys.Fs.open(temp,.ReadWriteNoFollow) ?? fail io_fault("open clone")
+    let result: Result<std.sys.Stat,blood.dev.BackendFault> = try {
+        let st0 = std.sys.Fs.stat_fd(fd) ?? fail io_fault("stat clone")
+        if !(st0.kind is std.sys.FileKind.File) || st0.inode == img.inode || st0.len != img.mach.size {
+            fail io_fault("unexpected clone identity or size")
+        }
+        apply_pages(fd,img,edits,mut stats,mut times)?
+        let st = std.sys.Fs.stat_fd(fd) ?? fail io_fault("stat clone")
+        if st.inode != st0.inode || st.dev != st0.dev || st.len != img.mach.size {
+            fail io_fault("unexpected clone identity or size")
+        }
+        .Ok(st)
+    } catch { e => .Err(e) }
+    std.sys.Fs.close(move fd) ?? fail io_fault("close clone")
+    match result { .Ok(id) => id, .Err(e) => fail e }
+}
+
+@derive(Copy)
+priv struct PatchTimes {
+    priv read_runs: u64 = 0
+    priv write_runs: u64 = 0
+}
+
+fn check_stat_identity(st: std.sys.Stat, img: Image) fails { blood.dev.BackendFault } {
+    if !(st.kind is std.sys.FileKind.File) || st.inode != img.inode || st.len != img.mach.size || st.modified.ns != img.modified {
+        fail io_fault("stale incremental image; emit again")
+    }
+}
+
+priv fn open_verified_image(img: Image, open_label: str) -> (std.os.Fd, std.sys.Stat) from {} needs { std.sys.Fs } fails { blood.dev.BackendFault } {
+    let fd = std.sys.Fs.open(img.path, .ReadNonBlockNoFollow) ?? fail io_fault(open_label.clone())
+    let check_res: Result<std.sys.Stat, blood.dev.BackendFault> = try {
+        let st = std.sys.Fs.stat_fd(fd) ?? fail io_fault("stat ${img.path}")
+        check_stat_identity(st, img)?
+        .Ok(st)
+    } catch { e => .Err(e) }
+    match check_res {
+        .Ok(st) => (move fd, st),
+        .Err(e) => {
+            std.sys.close_quiet(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn check_identity(img: Image) needs { std.sys.Fs } fails { blood.dev.BackendFault } {
+    let st = std.sys.Fs.lstat(img.path) ?? fail io_fault("stat ${img.path}")
+    check_stat_identity(st, img)?
+}
+
+fn publish_checked(temp: str, img: Image) needs { std.sys.Fs } fails { blood.dev.BackendFault } {
+    try { check_identity(img)? } catch {
+        e => { std.sys.Fs.remove(temp) ?? (); fail e }
+    }
+    publish(temp, img.path)?
+}
+
+priv fn clone_and_swap(img: Image, edits: Vec<Edit>, mut stats: BackendStats) -> std.sys.Stat needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { blood.dev.BackendFault } {
+    let lock = acquire_image_lock(img.path)?
+    defer blood.host.Lock.release(move lock)
+    let temp = sibling(img.path)
+    let pre_st = std.sys.Fs.lstat(img.path) ?? fail io_fault("stat ${img.path}")
+    check_stat_identity(pre_st, img)?
+    let (source, st) = open_verified_image(img, "open ${img.path}")?
+    let current = st.dev == pre_st.dev
+    let cloned = current && (std.os.clone_file_fd_to_path(source, temp) ?? false)
+    std.sys.Fs.close(move source) ?? {
+        if cloned { std.sys.Fs.remove(temp) ?? () }
+        fail io_fault("close image")
+    }
+    if !cloned { fail io_fault("clone ${img.path} (requires current APFS image)") }
+    let times = PatchTimes {}
+    let id = try { patch_clone(temp,img,edits,mut stats,mut times)? } catch {
+        e => { std.sys.Fs.remove(temp) ?? (); fail e }
+    }
+    publish_checked(temp, img)?
+    id
+}

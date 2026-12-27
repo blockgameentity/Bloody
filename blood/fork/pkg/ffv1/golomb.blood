@@ -1,0 +1,243 @@
+/// FFV1 version 3 Golomb-Rice entropy decoding (`coder_type == 0`, RFC 9043 §3.8.2).
+namespace ffv1
+
+/// Run-length shift schedule shared with JPEG-LS (RFC 9043 §3.8.2.2.1).
+priv const LOG2_RUN: [u8; 41] = [
+    0, 0, 0, 0, 1, 1, 1, 1,
+    2, 2, 2, 2, 3, 3, 3, 3,
+    4, 4, 5, 5, 6, 6, 7, 7,
+    8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23,
+    24,
+]
+
+@derive(Copy)
+priv struct VlcState {
+    drift: i32 = 0
+    error_sum: i32 = 4
+    bias: i32 = 0
+    count: i32 = 1
+}
+
+@derive(Copy)
+priv struct BitReader {
+    pos: u64
+    end: u64
+}
+
+@inline(always)
+priv fn read_gbit(mut br: BitReader, data: [u8]) -> u64 fails { Error } {
+    if br.pos >= br.end { fail .Malformed }
+    let byte = data[br.pos >> 3].to_u64()
+    let bit = (byte >> (7 - (br.pos & 7))) & 1
+    br.pos += 1
+    bit
+}
+
+@inline(always)
+priv fn read_gbits(mut br: BitReader, data: [u8], count: u64) -> u64 fails { Error } {
+    if count == 0 { return 0 }
+    if count > 32 || count > br.end - br.pos { fail .Malformed }
+    let out = 0u64
+    let rem = count
+    while rem > 0 {
+        let byte_idx = br.pos >> 3
+        let bit_off = br.pos & 7
+        let avail = 8 - bit_off
+        let take = if rem < avail { rem } else { avail }
+        let mask = (1u64 << take) - 1
+        let bits = (data[byte_idx].to_u64() >> (avail - take)) & mask
+        out = (out << take) | bits
+        br.pos += take
+        rem -= take
+    }
+    out
+}
+
+/// Unsigned Golomb-Rice code with 12-zero escape prefix and `esc_bits`-bit suffix
+/// (RFC 9043 §3.8.2.1).
+@inline(always)
+priv fn read_ur_golomb_bits(mut br: BitReader, data: [u8], k: u64, esc_bits: u64) -> u64 fails { Error } {
+    let prefix = 0u64
+    while prefix < 12 {
+        if read_gbit(mut br, data)? != 0 {
+            let suffix = read_gbits(mut br, data, k)?
+            return (prefix << k) | suffix
+        }
+        prefix += 1
+    }
+    let u = read_gbits(mut br, data, esc_bits)? + 11
+    // RFC 9043 §3.8.2.1.2: ESC MUST NOT be used when the value fits without ESC.
+    if k >= 64 || (u >> k) < 12 { fail .Malformed }
+    u
+}
+
+@inline(always)
+priv fn read_ur_golomb(mut br: BitReader, data: [u8], k: u64) -> u64 fails { Error } {
+    read_ur_golomb_bits(mut br, data, k, 8)?
+}
+
+/// Sign-extend the low `bits` bits of `diff` into `[-2^(bits-1), 2^(bits-1)-1]` (RFC 9043 §3.8, Figure 10).
+@inline(always)
+@overflow(wrap)
+priv fn fold_signed(diff: i32, bits: u64) -> i32 {
+    let shift = (32 - bits).to_i32()
+    (diff << shift) >> shift
+}
+
+/// Decode one signed `bits`-bit sample difference (8 or 9) and update its adaptive
+/// VLC context (RFC 9043 §3.8.2.4).
+@inline(always)
+@overflow(wrap)
+priv fn read_vlc_symbol_bits(mut br: BitReader, data: [u8], mut st: VlcState, bits: u64) -> i32 fails { Error } {
+    let i = st.count
+    let k = 0u64
+    while i < st.error_sum {
+        k += 1
+        i += i
+    }
+    let u = read_ur_golomb_bits(mut br, data, k, bits)?
+    // Folded bias-adjusted residuals lie in [-2^(bits-1), 2^(bits-1)-1], so u < 2^bits.
+    let max_u = (1u64 << bits) - 1
+    if u > max_u { fail .Malformed }
+    let v = (u >> 1).to_i32() ^ (-((u & 1).to_i32()))
+    if 2 * st.drift < -st.count {
+        v = -1 - v
+    }
+    let ret = fold_signed(v + st.bias, bits)
+
+    st.error_sum += std.i32.unsigned_abs(v).to_i32()
+    st.drift += v
+    if st.count == 128 {
+        st.count = st.count >> 1
+        st.drift = st.drift >> 1
+        st.error_sum = st.error_sum >> 1
+    }
+    st.count += 1
+    if st.drift <= -st.count {
+        st.bias = std.num.max<i32>(st.bias - 1, -128)
+        st.drift = std.num.max<i32>(st.drift + st.count, -st.count + 1)
+    } else if st.drift > 0 {
+        st.bias = std.num.min<i32>(st.bias + 1, 127)
+        st.drift = std.num.min<i32>(st.drift - st.count, 0)
+    }
+    ret
+}
+
+@inline(always)
+priv fn read_vlc_symbol(mut br: BitReader, data: [u8], mut st: VlcState) -> i32 fails { Error } {
+    read_vlc_symbol_bits(mut br, data, mut st, 8)?
+}
+
+priv fn reset_vlc(mut vlc: Vec<VlcState>, table: Quant) fails { Error } {
+    if table.contexts == 0 || table.contexts > MAX_CONTEXTS { fail .Malformed }
+    let init = VlcState {}
+    if vlc.len() < table.contexts {
+        vlc = Vec.filled(table.contexts, init)
+    } else {
+        for i in 0..table.contexts { vlc[i] = init }
+    }
+}
+
+/// Decode one plane in Golomb-Rice mode (scalar + zero-context run mode, RFC 9043 §3.8.2).
+/// `run_index` resets to zero at the start of every plane and persists across rows.
+@inline(never)
+priv fn read_plane_rice(
+    mut br: BitReader,
+    data: [u8],
+    q: Quant,
+    mut vlc: [VlcState],
+    area: Region,
+    mut pixels: [u8],
+) fails { Error } {
+    check_plane_bounds(q, area, pixels.len())?
+    if vlc.len() < q.contexts { fail .Malformed }
+
+    let tables = q.values.view_of()
+    let extended = uses_five_gradients(tables)
+    let run_index = 0u64
+    for y in 0..area.height {
+        let row = area.start + y * area.stride
+        let previous = 0i32
+        let run_count = 0u64
+        let run_mode = 0u8
+        let x = 0u64
+        while x < area.width {
+            let at = row + x
+            let p = predict(pixels, area, tables, x, y, at, previous, extended)
+            if p.context == 0 && run_mode == 0 {
+                run_mode = 1
+            }
+            if run_mode != 0 {
+                if run_count == 0 && run_mode == 1 {
+                    let shift = LOG2_RUN[run_index].to_u64()
+                    if read_gbit(mut br, data)? != 0 {
+                        run_count = 1u64 << shift
+                        if x + run_count <= area.width && run_index + 1 < 41 {
+                            run_index += 1
+                        }
+                    } else {
+                        run_count = read_gbits(mut br, data, shift)?
+                        if run_index > 0 { run_index -= 1 }
+                        run_mode = 2
+                    }
+                }
+                while run_count > 1 && x + 1 < area.width {
+                    let px = predict_value(pixels, area, x, y, row + x, previous).to_u8()
+                    pixels[row + x] = px
+                    previous = px.to_i32()
+                    x += 1
+                    run_count -= 1
+                }
+                if run_count == 0 {
+                    // The while loop above did not execute, so `x` and `p` are still aligned.
+                    run_mode = 0
+                    let idx = std.i32.unsigned_abs(p.context).to_u64()
+                    if idx >= q.contexts { fail .Malformed }
+                    let diff = read_vlc_symbol(mut br, data, mut vlc[idx])?
+                    if diff >= 0 { diff += 1 }
+                    let delta = if p.context < 0 { -diff } else { diff }
+                    let sample = (p.value + delta).to_u8()
+                    pixels[row + x] = sample
+                    previous = sample.to_i32()
+                } else {
+                    run_count -= 1
+                    let sample = predict_value(pixels, area, x, y, row + x, previous).to_u8()
+                    pixels[row + x] = sample
+                    previous = sample.to_i32()
+                }
+            } else {
+                let idx = std.i32.unsigned_abs(p.context).to_u64()
+                if idx >= q.contexts { fail .Malformed }
+                let diff = read_vlc_symbol(mut br, data, mut vlc[idx])?
+                let delta = if p.context < 0 { -diff } else { diff }
+                let sample = (p.value + delta).to_u8()
+                pixels[at] = sample
+                previous = sample.to_i32()
+            }
+            x += 1
+        }
+    }
+}
+
+/// Terminate the range-coded slice header and position a bit reader at the
+/// Golomb-Rice payload. Per RFC 9043 §3.8.1.1.1, sentinel mode discards the
+/// decoded sentinel bit because following payload bytes may shift into `low`.
+priv fn start_rice_slice(mut r: RangeReader, data: [u8]) -> BitReader fails { Error } {
+    if data.len() > std.u64.MAX / 8 { fail .Malformed }
+    let sentinel = 129u8
+    let _ = read_bit(mut r, data, mut sentinel)?
+    if r.pos == 0 || r.pos > data.len() + 1 { fail .Malformed }
+    let start_byte = r.pos - 1
+    BitReader { pos: start_byte * 8, end: data.len() * 8 }
+}
+
+/// Verify trailing zero-bit padding to a byte boundary and exact slice length
+/// after Golomb-Rice plane decoding (RFC 9043 §4.5).
+priv fn finish_rice_slice(mut br: BitReader, data: [u8]) fails { Error } {
+    let rem = br.pos & 7
+    if rem != 0 {
+        if read_gbits(mut br, data, 8 - rem)? != 0 { fail .Malformed }
+    }
+    if br.pos != br.end { fail .Malformed }
+}

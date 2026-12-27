@@ -1,0 +1,648 @@
+namespace bsqlite_dst;
+
+// DST-2: randomized multi-epoch crash/fault state-machine DST for bsqlite.
+// Driven by std.Tape + verify.SwarmMask + verify.ReachTracker + std.tape.ShrinkCursor.
+
+priv const K_MAX: u64 = 48u64
+priv const NUM_OPS: u64 = 15u64
+
+// Feature swarm bits (0 = off, 1 = on).
+priv const FEAT_WAL: u64 = 0u64
+priv const FEAT_SYNC_NORMAL: u64 = 1u64
+priv const FEAT_SAVEPOINT: u64 = 2u64
+priv const FEAT_VACUUM: u64 = 3u64
+priv const FEAT_CHECKPOINT: u64 = 4u64
+priv const FEAT_SMALL_CACHE: u64 = 5u64
+priv const FEAT_REOPEN: u64 = 6u64
+priv const FEAT_OVERFLOW_PAD: u64 = 7u64
+priv const FEAT_COUNT: u64 = 8u64
+
+// Fault swarm bits (0 = off, 1 = on).
+priv const FLT_EIO: u64 = 0u64
+priv const FLT_ENOSPC: u64 = 1u64
+priv const FLT_EINTR: u64 = 2u64
+priv const FLT_ORDERED_VOL: u64 = 3u64
+priv const FLT_SUBSECTOR: u64 = 4u64
+priv const FLT_DROP_DIRTY: u64 = 5u64
+priv const FLT_SHORT_WRITE: u64 = 6u64
+priv const FLT_DOUBLE_CRASH: u64 = 7u64
+priv const FLT_MID_CUT: u64 = 8u64
+priv const FLT_COUNT: u64 = 9u64
+
+priv const PRESENT_BIT: u64 = 1u64 << 60u64
+
+@derive(std.Eq)
+pub struct TableState {
+    cells: Vec<u64>,
+}
+
+priv fn table_empty() -> TableState {
+    let cells: Vec<u64> = Vec.filled<u64>(K_MAX + 1u64, 0u64)
+    TableState { cells }
+}
+
+priv fn table_clone(s: TableState) -> TableState {
+    TableState { cells: s.cells.clone() }
+}
+
+priv fn encode_cell(v: u64, plen: u64, tag: u64) -> u64 {
+    let p = if plen == 0u64 { 0u64 } else { tag % 26u64 }
+    PRESENT_BIT | (p << 52u64) | ((plen & 0x3fffu64) << 32u64) | (v & 0xffff_ffffu64)
+}
+
+priv fn table_digest(s: TableState) -> u64 {
+    let h: u64 = 0x243f6a8885a308d3u64
+    for i in 1u64..(K_MAX + 1u64) {
+        let c = s.cells[i]
+        if c != 0u64 {
+            h = mix_digest(h, (i << 32u64) ^ c)
+        }
+    }
+    h
+}
+
+priv fn table_summary(s: TableState) -> str {
+    let out = "{"
+    let count: u64 = 0u64
+    for i in 1u64..(K_MAX + 1u64) {
+        let c = s.cells[i]
+        if c != 0u64 {
+            if count > 0u64 { out.push(",") }
+            let v = c & 0xffff_ffffu64
+            let plen = (c >> 32u64) & 0x3fffu64
+            let tag = (c >> 52u64) & 0x1fu64
+            if count < 12u64 {
+                out.push("${i}:(${v},${plen}/${tag})")
+            }
+            count = count + 1u64
+        }
+    }
+    if count > 12u64 {
+        out.push(",...+${count - 12u64}")
+    }
+    out.push("}[n=${count}]")
+    out
+}
+
+priv fn states_contains_last(xs: Vec<TableState>, target: TableState) -> Option<u64> {
+    let i = xs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if xs[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pad_len_of(idx: u64, allow_overflow: bool) -> u64 {
+    let k = if allow_overflow { idx % 8u64 } else { idx % 5u64 }
+    match k {
+        0u64 => 0u64
+        1u64 => 8u64
+        2u64 => 32u64
+        3u64 => 120u64
+        4u64 => 400u64
+        5u64 => 1200u64
+        6u64 => 2400u64
+        _ => 4500u64
+    }
+}
+
+priv fn make_pad(plen: u64, tag: u64) -> str {
+    if plen == 0u64 { return "" }
+    let ch = (97u64 + (tag % 26u64)).to_u8()
+    let buf: Vec<u8> = Vec.filled<u8>(plen, ch)
+    bytes_to_str_or(buf.view_of(), "")
+}
+
+priv fn read_table(mut db: bsqlite.Database) -> Result<TableState, str> needs { std.sys.Fs } {
+    let rs = try { db.query("SELECT k, v, pad FROM t ORDER BY k")? } catch {
+        e => return .Err("SELECT failed: ${bsqlite.error_text(e)}")
+    }
+    let st = table_empty()
+    let prev_k: u64 = 0u64
+    for r in 0u64..rs.rows.len() {
+        let vals = rs.rows[r].vals
+        if vals.len() != 3u64 { return .Err("row ${r} has ${vals.len()} columns") }
+        let k_i = match vals[0] { .Int(n) => n, _ => return .Err("row ${r} non-int k") }
+        let v_i = match vals[1] { .Int(n) => n, _ => return .Err("row ${r} non-int v") }
+        let pad_b = match vals[2] { .Text(b) => b, _ => return .Err("row ${r} non-text pad") }
+        if k_i < 1i64 || k_i.to_u64() > K_MAX { return .Err("row ${r} k=${k_i} out of range") }
+        let k = k_i.to_u64()
+        if k <= prev_k { return .Err("row ${r} duplicate or unsorted k=${k}") }
+        prev_k = k
+        if v_i < 0i64 || v_i.to_u64() > 0xffff_ffffu64 { return .Err("row ${r} v=${v_i} out of range") }
+        let plen = pad_b.len()
+        if plen > 4500u64 { return .Err("row ${r} pad len=${plen} out of range") }
+        let tag: u64 = 0u64
+        if plen > 0u64 {
+            let b0 = pad_b[0]
+            if b0 < 97u8 || b0 > 122u8 { return .Err("row ${r} pad byte=${b0} invalid") }
+            for j in 1u64..plen {
+                if pad_b[j] != b0 { return .Err("row ${r} torn pad at byte ${j}") }
+            }
+            tag = (b0 - 97u8).to_u64()
+        }
+        st.cells[k] = encode_cell(v_i.to_u64(), plen, tag)
+    }
+    .Ok(st)
+}
+
+priv struct SpEntry {
+    priv id: u64,
+    priv state: TableState,
+}
+
+@derive(std.Eq, Copy)
+pub struct Dst2Cfg {
+    pub epochs: u64,
+    pub steps: u64,
+    pub seed: u64,
+    pub dump_every: u64,
+    pub want_dumps: bool,
+    pub drop_sync: bool,
+    pub check_reach: bool,
+    pub max_failures: u64 = 1u64,
+    pub only_epoch: Option<u64> = .None,
+}
+
+pub struct Dst2Trial {
+    pub failed: bool,
+    pub kind: str,
+    pub detail: str,
+    pub fail_step: u64,
+    pub steps_run: u64,
+    pub crashes: u64,
+    pub faults: u64,
+    pub digest: u64,
+    pub crash_counter: u64,
+    pub dumps: Vec<DiskDump>,
+    pub log: Vec<str>,
+    pub fail_dump: Option<DiskDump>,
+}
+
+pub struct Dst2Summary {
+    pub failed: bool,
+    pub epochs: u64,
+    pub steps: u64,
+    pub crashes: u64,
+    pub faults: u64,
+    pub digest: u64,
+    pub reach_passed: u64,
+    pub reach_total: u64,
+    pub reach_report: str,
+    pub fail_seed: u64,
+    pub fail_epoch: u64,
+    pub fail_kind: str,
+    pub fail_detail: str,
+    pub fail_token: str,
+    pub fail_min_steps: u64,
+    pub fail_min_log: Vec<str>,
+    pub shrink_replays: u64,
+    pub shrink_before: u64,
+    pub shrink_after: u64,
+    pub fail_count: u64,
+    pub fail_notes: Vec<str>,
+    pub dumps: Vec<DiskDump>,
+}
+
+priv fn empty_trial(crash_counter: u64) -> Dst2Trial {
+    Dst2Trial {
+        failed: false,
+        kind: "",
+        detail: "",
+        fail_step: 0u64,
+        steps_run: 0u64,
+        crashes: 0u64,
+        faults: 0u64,
+        digest: 0x517cc1b727220a95u64,
+        crash_counter,
+        dumps: [],
+        log: [],
+        fail_dump: .None,
+    }
+}
+
+priv struct ModelState {
+    priv is_wal: bool,
+    priv sync_normal: bool,
+    priv fullfsync: bool,
+    priv ordered_volatile: bool,
+    priv subsector_tear: bool,
+    priv drop_dirty: bool,
+    priv small_cache: bool,
+    priv page_size: u64,
+    priv explicit_tx: bool,
+    priv sp_stack: Vec<SpEntry>,
+    priv next_sp: u64,
+    priv live: TableState,
+    priv committed: TableState,
+    priv durable: Vec<TableState>,
+}
+
+priv fn model_in_tx(m: ModelState) -> bool {
+    m.explicit_tx || m.sp_stack.len() > 0u64
+}
+
+priv fn model_strict_durable(m: ModelState) -> bool {
+    !m.is_wal || (!m.sync_normal && (!m.ordered_volatile || m.fullfsync))
+}
+
+priv fn base_faults(m: ModelState) -> std.sim.SimFsFaults {
+    std.sim.SimFsFaults {
+        eio_at: 0u64,
+        space: 0u64,
+        ordered_volatile: m.ordered_volatile,
+        subsector_tear: m.subsector_tear,
+        drop_dirty_on_sync_eio: m.drop_dirty,
+    }
+}
+
+priv fn close_db_opt(move opt: Option<bsqlite.Database>, crashed: bool) needs { std.sys.Fs } {
+    match move opt {
+        .Some(db) => {
+            if crashed { close_crashed(move db) }
+            else { bsqlite.Database.close(move db) }
+        }
+        .None => ()
+    }
+}
+
+priv fn push_log(mut log: Vec<str>, record: bool, step: u64, msg: str) {
+    if record {
+        log.push("#${step}: ${msg}")
+    }
+}
+
+priv fn init_reach(mut rt: verify.ReachTracker) {
+    rt.expect(.Sometimes, "wal_mode")
+    rt.expect(.Sometimes, "delete_mode")
+    rt.expect(.Sometimes, "commit_ok")
+    rt.expect(.Sometimes, "rollback_ok")
+    rt.expect(.Sometimes, "savepoint_rollback")
+    rt.expect(.Sometimes, "savepoint_release")
+    rt.expect(.Sometimes, "checkpoint_restart_or_truncate")
+    rt.expect(.Sometimes, "checkpoint_passive_or_full")
+    rt.expect(.Sometimes, "fault_eio_or_enospc")
+    rt.expect(.Sometimes, "fault_eio")
+    rt.expect(.Sometimes, "fault_enospc")
+    rt.expect(.Sometimes, "fault_eintr")
+    rt.expect(.Sometimes, "crash_recovery")
+    rt.expect(.Sometimes, "double_crash")
+    rt.expect(.Sometimes, "mid_op_cut")
+    rt.expect(.Sometimes, "vacuum_ok")
+    rt.expect(.Sometimes, "spill_cache")
+    rt.expect(.Sometimes, "overflow_row_ok")
+    rt.expect(.Sometimes, "wal_normal_commit")
+    rt.expect(.Sometimes, "ordered_volatile_crash")
+    rt.expect(.Sometimes, "subsector_tear_crash")
+    rt.expect(.Sometimes, "reopen_ok")
+}
+
+priv fn sync_fault_stats(prev: DiskStats, mut tr: Dst2Trial, mut rt: verify.ReachTracker) -> DiskStats needs { std.sim.Disk } {
+    let now = disk_stats()
+    let deio = if now.eio_hits >= prev.eio_hits { now.eio_hits - prev.eio_hits } else { 0u64 }
+    let dspc = if now.enospc_hits >= prev.enospc_hits { now.enospc_hits - prev.enospc_hits } else { 0u64 }
+    let deintr = if now.eintr_hits >= prev.eintr_hits { now.eintr_hits - prev.eintr_hits } else { 0u64 }
+    if deio > 0u64 { let _ = rt.sometimes("fault_eio", true) }
+    if dspc > 0u64 { let _ = rt.sometimes("fault_enospc", true) }
+    if deio > 0u64 || dspc > 0u64 {
+        let _ = rt.sometimes("fault_eio_or_enospc", true)
+    }
+    if deintr > 0u64 {
+        let _ = rt.sometimes("fault_eintr", true)
+    }
+    tr.faults = tr.faults + deio + dspc + deintr
+    now
+}
+
+priv fn finish_faulted_op(
+    m: ModelState,
+    cut_armed: bool,
+    mut prev_stats: DiskStats,
+    mut tr: Dst2Trial,
+    mut rt: verify.ReachTracker,
+) -> (bool, bool, bool) needs { std.sim.Disk } {
+    let faults_before = tr.faults
+    let sync_eio_before = prev_stats.sync_eio_hits
+    let hit = cut_armed && cut_was_hit()
+    clear_cut()
+    std.sim.Disk.faults(base_faults(m))
+    prev_stats = sync_fault_stats(prev_stats, mut tr, mut rt)
+    let fault_fired = tr.faults > faults_before
+    let dirty_dropped = m.drop_dirty && (prev_stats.sync_eio_hits > sync_eio_before)
+    (hit, fault_fired, dirty_dropped)
+}
+
+@derive(std.Eq, Copy)
+priv enum FaultScope { Disabled, AllowAll }
+
+@derive(std.Eq, Copy)
+priv enum ReopenKind { Crash, Clean, AfterFaultKeep, AfterFaultDropDirty }
+
+@derive(Copy)
+priv struct CrashPlan {
+    priv crash_seed: u64,
+    priv try_double: bool,
+    priv dc_cut_at: u64,
+    priv dc_before: bool,
+    priv dc_seed: u64,
+    priv epoch_id: u64,
+    priv step: u64,
+    priv drop_sync: bool,
+    priv want_dumps: bool,
+    priv dump_every: u64,
+}
+
+priv fn arm_optional_fault(
+    m: ModelState,
+    flts: verify.SwarmMask,
+    mut t: std.Tape,
+    scope: FaultScope,
+    mut log: Vec<str>,
+    rec: bool,
+    step: u64,
+) -> (bool, bool) needs { std.sim.Disk } {
+    // Always draw the same fixed widths so ShrinkCursor stays width-invariant.
+    let pick = t.pick(20u64)
+    let off = 1u64 + t.pick(6u64)
+    let cut_before = t.pick(2u64) == 0u64
+    let extra_space = t.pick(5u64) * 2048u64
+    let eintr_bit = t.pick(6u64)
+    if scope == .Disabled { return (false, false) }
+    if pick == 1u64 && flts.enabled(FLT_MID_CUT) {
+        arm_cut(off, cut_before)
+        push_log(mut log, rec, step, "  arm_cut(at=${off}, before=${cut_before})")
+        return (true, true)
+    }
+    if pick == 2u64 && flts.enabled(FLT_EIO) {
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: off,
+            space: 0u64,
+            ordered_volatile: m.ordered_volatile,
+            subsector_tear: m.subsector_tear,
+            drop_dirty_on_sync_eio: m.drop_dirty,
+        })
+        push_log(mut log, rec, step, "  arm_eio(at=${off})")
+        return (true, false)
+    }
+    if pick == 3u64 && flts.enabled(FLT_ENOSPC) {
+        let st = disk_stats()
+        let cap = if st.live_bytes + extra_space == 0u64 { 1024u64 } else { st.live_bytes + extra_space }
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0u64,
+            space: cap,
+            ordered_volatile: m.ordered_volatile,
+            subsector_tear: m.subsector_tear,
+            drop_dirty_on_sync_eio: m.drop_dirty,
+        })
+        push_log(mut log, rec, step, "  arm_enospc(space=${cap})")
+        return (true, false)
+    }
+    if pick == 4u64 && flts.enabled(FLT_EINTR) {
+        let mask = 1u64 << eintr_bit
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0u64,
+            space: 0u64,
+            eintr_mask: mask,
+            ordered_volatile: m.ordered_volatile,
+            subsector_tear: m.subsector_tear,
+            drop_dirty_on_sync_eio: m.drop_dirty,
+        })
+        push_log(mut log, rec, step, "  arm_eintr(mask=${mask})")
+        return (true, false)
+    }
+    if pick == 5u64 && flts.enabled(FLT_SHORT_WRITE) {
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0u64,
+            space: 0u64,
+            short_write_at: off,
+            ordered_volatile: m.ordered_volatile,
+            subsector_tear: m.subsector_tear,
+            drop_dirty_on_sync_eio: m.drop_dirty,
+        })
+        push_log(mut log, rec, step, "  arm_short_write(at=${off})")
+        return (true, false)
+    }
+    (false, false)
+}
+
+priv fn record_reopen_failure(
+    mut tr: Dst2Trial,
+    kind: str,
+    detail: str,
+    step: u64,
+    move db_opt: Option<bsqlite.Database>,
+    raw_dump: Option<Vec<(str, Vec<u8>)>>,
+) -> Option<bsqlite.Database> needs { std.sim.Disk, std.sys.Fs } {
+    tr.failed = true
+    tr.kind = kind.clone()
+    tr.detail = detail.clone()
+    tr.fail_step = step
+    close_db_opt(move db_opt, false)
+    let files = if raw_dump is .Some(fs) { fs.clone() } else { dump_live() }
+    tr.fail_dump = .Some(DiskDump { name: "fail", files })
+    .None
+}
+
+priv fn reopen_and_verify(
+    mut m: ModelState,
+    allowed: Vec<TableState>,
+    kind: ReopenKind,
+    drop_sync: bool,
+    step: u64,
+    label: str,
+    mut tr: Dst2Trial,
+    mut rt: verify.ReachTracker,
+    raw_dump: Option<Vec<(str, Vec<u8>)>>,
+) -> Option<bsqlite.Database> needs { std.sim.Disk, std.sys.Fs } {
+    let was_crash = kind == .Crash
+    clear_cut()
+    std.sim.Disk.faults(base_faults(m))
+    let db = match (try bsqlite.Database.open_writer("/db", "/")) {
+        .Ok(d) => d
+        .Err(e) => return record_reopen_failure(mut tr, "reopen_err", "${label}: open_writer failed: ${bsqlite.error_text(e)}", step, .None, raw_dump)
+    }
+    if check_integrity(mut db) is .Err(msg) {
+        return record_reopen_failure(mut tr, "integrity", "${label}: ${msg}", step, .Some(db), raw_dump)
+    }
+    let actual = match read_table(mut db) {
+        .Ok(s) => s
+        .Err(msg) => return record_reopen_failure(mut tr, "read_corrupt", "${label}: ${msg}", step, .Some(db), raw_dump)
+    }
+    let idx_opt = states_contains_last(allowed, actual)
+    let .Some(idx) = idx_opt else {
+        let err_kind = if was_crash { "durability" } else { "reopen_state" }
+        let want_last = if allowed.len() > 0u64 { table_summary(allowed[allowed.len() - 1u64]) } else { "<none>" }
+        let detail = "${label}: actual=${table_summary(actual)} not in ${allowed.len()} allowed state(s) (latest=${want_last}, wal=${m.is_wal}, norm=${m.sync_normal}, ord_vol=${m.ordered_volatile}, fullfsync=${m.fullfsync})"
+        return record_reopen_failure(mut tr, err_kind, detail, step, .Some(db), raw_dump)
+    }
+    match kind {
+        .Crash => {
+            let _ = rt.sometimes("crash_recovery", true)
+            m.durable = [table_clone(actual)]
+        }
+        .Clean => {
+            let _ = rt.sometimes("reopen_ok", true)
+        }
+        .AfterFaultKeep => {
+            // Without drop_dirty_on_sync_eio, live bytes cannot rewind to an earlier synced state.
+            // Keep m.durable intact and append actual if an indeterminate commit became visible
+            // (its fsync may have failed EIO, so a later crash could still drop it).
+            let _ = rt.sometimes("reopen_ok", true)
+            if actual != m.committed {
+                if m.durable.len() == 0u64 || m.durable[m.durable.len() - 1u64] != actual {
+                    m.durable.push(table_clone(actual))
+                }
+            }
+        }
+        .AfterFaultDropDirty => {
+            let _ = rt.sometimes("reopen_ok", true)
+            let next_dur: Vec<TableState> = []
+            for i in 0u64..(idx + 1u64) {
+                next_dur.push(table_clone(allowed[i]))
+            }
+            m.durable = next_dur
+        }
+    }
+    m.committed = table_clone(actual)
+    m.live = table_clone(actual)
+    m.explicit_tx = false
+    m.sp_stack.clear()
+    m.sync_normal = false
+    m.fullfsync = false
+    m.small_cache = false
+    match query_pragma_text(mut db, "PRAGMA journal_mode") {
+        .Some(jm) => { m.is_wal = jm == "wal" || jm == "WAL" }
+        .None => return record_reopen_failure(mut tr, "reopen_err", "${label}: PRAGMA journal_mode returned no row on reopen", step, .Some(db), raw_dump)
+    }
+    if drop_sync {
+        let _ = try db.exec("PRAGMA fullfsync=ON; PRAGMA synchronous=FULL")
+        m.fullfsync = true
+        m.sync_normal = false
+    }
+    tr.digest = mix_digest(tr.digest, table_digest(actual))
+    .Some(db)
+}
+
+priv fn do_crash_and_recover(
+    move db_opt: Option<bsqlite.Database>,
+    mut m: ModelState,
+    allowed: Vec<TableState>,
+    plan: CrashPlan,
+    label: str,
+    mut tr: Dst2Trial,
+    mut rt: verify.ReachTracker,
+) -> Option<bsqlite.Database> needs { std.sim.Disk, std.sys.Fs } {
+    clear_cut()
+    std.sim.Disk.faults(base_faults(m))
+    std.sim.Disk.crash(plan.crash_seed)
+    close_db_opt(move db_opt, true)
+    tr.crashes = tr.crashes + 1u64
+    tr.crash_counter = tr.crash_counter + 1u64
+    let sample_this = plan.want_dumps && plan.dump_every > 0u64 && (tr.crash_counter % plan.dump_every == 0u64)
+    if m.ordered_volatile { let _ = rt.sometimes("ordered_volatile_crash", true) }
+    if m.subsector_tear { let _ = rt.sometimes("subsector_tear_crash", true) }
+    let final_snap = dump_disk()
+    if plan.try_double && !plan.drop_sync {
+        arm_cut(plan.dc_cut_at, plan.dc_before)
+        let probe = try bsqlite.Database.open_writer("/db", "/")
+        let hit = cut_was_hit()
+        match move probe {
+            .Ok(pdb) => {
+                let qerr: Option<bsqlite.Error> = if !hit {
+                    match (try pdb.query("SELECT count(*) FROM t")) {
+                        .Ok(_) => {
+                            // In DELETE mode bsqlite plays back a hot journal lazily on the
+                            // first write; k=0 never matches any row (k is 1..=K_MAX).
+                            if !m.is_wal && !cut_was_hit() {
+                                match (try pdb.exec("DELETE FROM t WHERE k=0")) {
+                                    .Ok(_) => .None
+                                    .Err(e) => .Some(e)
+                                }
+                            } else {
+                                .None
+                            }
+                        }
+                        .Err(e) => .Some(e)
+                    }
+                } else {
+                    .None
+                }
+                let hit2 = cut_was_hit()
+                clear_cut()
+                if hit || hit2 {
+                    std.sim.Disk.crash(plan.dc_seed)
+                    close_crashed(move pdb)
+                    tr.crashes = tr.crashes + 1u64
+                    let _ = rt.sometimes("double_crash", true)
+                    final_snap = dump_disk()
+                } else if qerr is .Some(e) {
+                    bsqlite.Database.close(move pdb)
+                    tr.failed = true
+                    tr.kind = "reopen_err"
+                    tr.detail = "${label}: recovery probe query failed without cut: ${bsqlite.error_text(e)}"
+                    tr.fail_step = plan.step
+                    tr.fail_dump = .Some(DiskDump { name: "fail", files: final_snap })
+                    return .None
+                } else {
+                    bsqlite.Database.close(move pdb)
+                }
+            }
+            .Err(e) => {
+                clear_cut()
+                if hit {
+                    std.sim.Disk.crash(plan.dc_seed)
+                    tr.crashes = tr.crashes + 1u64
+                    let _ = rt.sometimes("double_crash", true)
+                    final_snap = dump_disk()
+                } else {
+                    tr.failed = true
+                    tr.kind = "reopen_err"
+                    tr.detail = "${label}: recovery probe open_writer failed without cut: ${bsqlite.error_text(e)}"
+                    tr.fail_step = plan.step
+                    tr.fail_dump = .Some(DiskDump { name: "fail", files: final_snap })
+                    return .None
+                }
+            }
+        }
+    }
+    if sample_this {
+        tr.dumps.push(DiskDump {
+            name: "e${plan.epoch_id}_c${tr.crash_counter}",
+            files: final_snap.clone(),
+        })
+    }
+    reopen_and_verify(mut m, allowed, .Crash, plan.drop_sync, plan.step, label, mut tr, mut rt, .Some(final_snap))
+}
+
+priv fn check_spill_reach(mut db: bsqlite.Database, m: ModelState, mut rt: verify.ReachTracker) needs { std.sys.Fs } {
+    if !m.small_cache { return }
+    if query_pragma_i64(mut db, "PRAGMA page_count") is .Some(pc) {
+        if pc >= 12i64 {
+            let _ = rt.sometimes("spill_cache", true)
+        }
+    }
+}
+
+priv fn record_commit_durable(mut m: ModelState, next_state: TableState, mut rt: verify.ReachTracker) {
+    let _ = rt.sometimes("commit_ok", true)
+    if m.is_wal && m.sync_normal {
+        let _ = rt.sometimes("wal_normal_commit", true)
+    }
+    let changed = next_state != m.committed
+    m.committed = table_clone(next_state)
+    m.live = table_clone(next_state)
+    if changed && model_strict_durable(m) {
+        m.durable = [table_clone(next_state)]
+    } else if m.durable.len() == 0u64 || m.durable[m.durable.len() - 1u64] != next_state {
+        m.durable.push(table_clone(next_state))
+    }
+}
+
+priv fn fill_allowed_for_fault(m: ModelState, allow_rewind: bool, mut out: Vec<TableState>) {
+    if allow_rewind {
+        for ds in m.durable { out.push(table_clone(ds)) }
+    } else {
+        out.push(table_clone(m.committed))
+    }
+}

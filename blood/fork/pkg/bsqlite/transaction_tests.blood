@@ -1,0 +1,1822 @@
+namespace bsqlite
+
+// Frozen public consumer tests, with their same-file helpers. Preserve each
+// case by name. Former unsupported features below pair the exact old script
+// with a positive assertion and a still-invalid neighbor as the language
+// expands.
+
+// Adapted helper (frozen test bodies stay verbatim): keep WAL sidecars on
+// close so frozen tests inspecting `/db-wal` between scripts keep their exact
+// expectations.
+priv fn write_test_script(sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let fd: std.os.Fd = try { std.sys.Fs.open("/out", .Truncate)? } catch { e => fail Error.Io }
+    let raw: i32 = std.os.into_raw(move fd)
+    try { let _ = execute_script_with("/db", sql, false, raw, "", .Keep)? } catch {
+        e => { std.sys.close_quiet(std.os.from_raw(raw)); fail e }
+    }
+    std.sys.close_quiet(std.os.from_raw(raw))
+    let bytes: Vec<u8> = try { std.sys.Fs.read("/out")? } catch { e => fail Error.Io }
+    std.text.from_utf8_slice(bytes.view_of()) ?? ""
+}
+
+test "transaction: preserve DELETE, drain WAL on explicit switch and retain counters" {
+    provide { std.sys.MemFs } {
+        assert write_test_script("CREATE TABLE t(x); INSERT INTO t VALUES(7); PRAGMA journal_mode")? == "delete\n"
+        assert !std.sys.Fs.exists("/db-journal")? && !std.sys.Fs.exists("/db-wal")?
+        assert write_test_script("PRAGMA journal_mode=WAL; INSERT INTO t VALUES(9)")? == "wal\n"
+        assert std.sys.Fs.read("/db-wal")?.len() > WAL_HEADER_LEN
+        assert (try write_test_script("BEGIN; PRAGMA journal_mode=DELETE")) is .Err
+        assert write_test_script("PRAGMA journal_mode=DELETE; SELECT sum(x) FROM t")? == "delete\n16\n"
+        assert !std.sys.Fs.exists("/db-journal")? && !std.sys.Fs.exists("/db-wal")?
+        let main: Vec<u8> = std.sys.Fs.read("/db")?
+        assert main[18] == 1 && main[19] == 1
+        assert be32(main.view_of(), 24)? == be32(main.view_of(), 92)?
+        assert be32(main.view_of(), 28)? == 2
+        assert write_test_script("PRAGMA main.journal_mode=DELETE; SELECT sum(x) FROM t")? == "delete\n16\n"
+        let unchanged: Vec<u8> = std.sys.Fs.read("/db")?
+        assert unchanged.view_of().eq(main.view_of())
+    }
+}
+
+test "transaction: ignore restores every live key and returns only accepted candidates" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(a INT PRIMARY KEY, b TEXT COLLATE NOCASE UNIQUE, c INT UNIQUE CHECK(c>0) NOT NULL) WITHOUT ROWID; INSERT INTO t VALUES(1,'A',10),(2,'B',20),(3,'C',30)")?
+        assert write_test_script("UPDATE OR IGNORE t SET a=4,b='b',c=40 WHERE a=1 RETURNING a")? == ""
+        assert write_test_script("UPDATE OR IGNORE t SET c=0; UPDATE OR IGNORE t SET c=NULL")? == ""
+        assert write_test_script("UPDATE OR IGNORE t SET c=c-10 RETURNING c")? == ""
+        assert write_test_script("UPDATE OR IGNORE t SET a=4,c=40 WHERE a=2 RETURNING b")? == "B\n"
+        assert write_test_script("SELECT a,b,c FROM t ORDER BY a")? == "1\tA\t10\n3\tC\t30\n4\tB\t40\n"
+    }
+}
+
+test "snapshot: composite primary locator spans declared terms and collation-sensitive suffix" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE w(a TEXT COLLATE NOCASE, v INT, b INT, data TEXT, PRIMARY KEY(b DESC,a)) WITHOUT ROWID; CREATE INDEX ix ON w(v,a); CREATE INDEX other ON w(v,a COLLATE BINARY); INSERT INTO w VALUES('a',1,4,'x'),('A',1,3,'y'),('z',2,3,'z')")?
+        assert write_test_script("SELECT data FROM w INDEXED BY ix WHERE v=1")? == "x\ny\n"
+        assert write_test_script("SELECT data FROM w INDEXED BY other WHERE v=1")? == "y\nx\n"
+    }
+}
+
+test "transaction: rollback, named marks, defaults and read-your-writes" {
+    provide { std.sys.MemFs } {
+        let sql: str = "BEGIN IMMEDIATE; CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE, v INT NOT NULL DEFAULT 5 CHECK(v>0)); INSERT INTO t(k) VALUES('a;1'),('b') RETURNING id,v; SAVEPOINT s; UPDATE t SET v=v+3 WHERE id=2; SAVEPOINT other; DROP TABLE t; ROLLBACK TO s; RELEASE s; SELECT k,v FROM t ORDER BY id; COMMIT"
+        assert write_test_script(sql)? == "1\t5\n2\t5\na;1\t5\nb\t5\n"
+        assert write_test_script("BEGIN; DELETE FROM t; ROLLBACK; SELECT count(*) FROM t")? == "2\n"
+        assert write_test_script("SAVEPOINT x; CREATE INDEX by_v ON t(v); UPDATE t SET v=6 WHERE id=1; RELEASE x")? == ""
+        assert write_test_script("SELECT id FROM t INDEXED BY by_v WHERE v=6")? == "1\n"
+        assert write_test_script("BEGIN EXCLUSIVE; DROP INDEX by_v; DROP TABLE t")? == ""
+        assert write_test_script("SELECT count(*) FROM t")? == "2\n"
+    }
+}
+
+test "transaction: failed multi-row statements never publish a prefix or returning rows" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE NOT NULL, n INT CHECK(n>=0))")?
+        let _ = write_test_script("INSERT INTO t VALUES(1,'a',3)")?
+        for sql in ["INSERT INTO t VALUES(2,'b',4),(3,'a',5) RETURNING id", "UPDATE t SET n=-1", "INSERT INTO t VALUES(2,NULL,1)"] {
+            let failed: bool = try { let _ = write_test_script(sql)?; false } catch { e => e is .Constraint }
+            assert failed
+            assert std.sys.Fs.read("/out")?.len() == 0
+            assert write_test_script("SELECT id,k,n FROM t")? == "1\ta\t3\n"
+        }
+        assert write_test_script("INSERT OR IGNORE INTO t VALUES(1,'b',2),(2,'b',2) RETURNING id")? == "2\n"
+        assert write_test_script("INSERT OR REPLACE INTO t VALUES(2,'a',9) RETURNING *")? == "2\ta\t9\n"
+        assert write_test_script("SELECT id,k,n FROM t")? == "2\ta\t9\n"
+    }
+}
+
+test "transaction: without rowid, INSERT SELECT and WAL tail recovery" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE w(v TEXT, k INTEGER PRIMARY KEY) WITHOUT ROWID; INSERT INTO w VALUES('two',2),('one',1)")?
+        let old: Vec<u8> = std.sys.Fs.read("/db-wal")?
+        let _ = write_test_script("INSERT INTO w SELECT v||'!', k+2 FROM w")?
+        assert write_test_script("SELECT * FROM w ORDER BY k")? == "one\t1\ntwo\t2\none!\t3\ntwo!\t4\n"
+        let log: Vec<u8> = std.sys.Fs.read("/db-wal")?
+        assert log.len() > old.len()
+        log.truncate(log.len() - 1)
+        std.sys.Fs.write("/db-wal", log)?
+        assert write_test_script("SELECT count(*) FROM w")? == "2\n"
+        assert write_test_script("INSERT INTO w VALUES('three',3); PRAGMA wal_checkpoint(TRUNCATE)")? == "0\t0\t0\n"
+        assert std.sys.Fs.read("/db-wal")?.len() == 0
+        assert write_test_script("SELECT * FROM w ORDER BY k")? == "one\t1\ntwo\t2\nthree\t3\n"
+    }
+}
+
+test "transaction: numeric affinity, strict ANY, and immediate key checks" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("BEGIN; CREATE TABLE r(id INTEGER PRIMARY KEY,k TEXT UNIQUE,n ANY) STRICT; INSERT INTO r VALUES(1,'a','010'),(2,'b',12); CREATE TABLE e(n NUMERIC); INSERT INTO e VALUES(-9223372036854775808.0),('-9223372036854775808'); COMMIT")?
+        for sql in ["UPDATE r SET id=id+1", "UPDATE r SET k='b' WHERE id=1", "INSERT INTO r VALUES(3,x'ff',9)"] {
+            let failed: bool = try { let _ = write_test_script(sql)?; false } catch { e => e is .Constraint }
+            assert failed
+        }
+        assert write_test_script("SELECT id,k,n,typeof(n) FROM r ORDER BY id;SELECT typeof(n) FROM e ORDER BY rowid")? == "1\ta\t010\ttext\n2\tb\t12\tinteger\ninteger\ninteger\n"
+    }
+}
+
+test "numeric affinity preserves negative REAL zero and the source of the lower bound" {
+    provide { std.sys.MemFs } {
+        assert write_test_script("CREATE TABLE z(n NUMERIC);
+            INSERT INTO z VALUES(CAST(x'2d3000' AS TEXT)),(CAST(x'2d302e3000' AS TEXT)),
+                ('-0e0'),(-0.0),('-9223372036854775808.0'),(-9223372036854775808.0);
+            SELECT typeof(n) FROM z ORDER BY rowid")? == "integer\nreal\nreal\nreal\nreal\ninteger\n"
+        assert (try write_test_script("SELECT 1 LIMIT '-0.0'")) is .Err(.Sql)
+        assert write_test_script("SELECT 1 LIMIT -0.0;SELECT 1 LIMIT CAST(x'2d3000' AS TEXT)")? == ""
+        assert write_test_script("SELECT typeof(sum(CAST(x'3300' AS TEXT))),typeof(CAST(x'3300' AS TEXT)+1)")? == "integer\treal\n"
+    }
+}
+
+test "transaction: checkpoint threshold and append fallback remain readable" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;CREATE TABLE t(id INTEGER PRIMARY KEY,k INT);INSERT INTO t VALUES(1,2);INSERT INTO t VALUES(2,1)")?
+        assert std.sys.Fs.read("/db-wal")?.len() > 32
+        assert write_test_script("PRAGMA wal_autocheckpoint=1;INSERT INTO t VALUES(0,3);INSERT INTO t VALUES(3,4)")? == "1\n"
+        assert std.sys.Fs.read("/db-wal")?.len() == 0
+        assert write_test_script("SELECT id,k FROM t ORDER BY id")? == "0\t3\n1\t2\n2\t1\n3\t4\n"
+    }
+}
+
+test "transaction: rejected scripts, rollback and empty commits never create files" {
+    provide { std.sys.MemFs } {
+        for sql in ["BOGUS SQL", "CREATE TABLE bad(a INT DEFAULT)", "CREATE TABLE c(a INT REFERENCES t(id,missing))",
+            "BEGIN; CREATE TABLE t(a); ALTER TABLE t ADD COLUMN b UNIQUE", "CREATE VIEW v AS SELECT FROM"] {
+            assert (try write_test_script(sql)) is .Err
+            assert !std.sys.Fs.exists("/db")?
+            assert !std.sys.Fs.exists("/db-wal")?
+        }
+        assert write_test_script("BEGIN; CREATE TABLE t(a); ALTER TABLE t ADD COLUMN b")? == ""
+        assert !std.sys.Fs.exists("/db")?
+        assert write_test_script("BEGIN; CREATE TABLE t(a); ROLLBACK; BEGIN; END")? == ""
+        assert !std.sys.Fs.exists("/db")?
+        assert !std.sys.Fs.exists("/db-wal")?
+        std.sys.Fs.write("/db", [])?
+        assert (try write_test_script("CREATE TRIGGER t")) is .Err
+        assert std.sys.Fs.read("/db")?.len() == 0
+        assert !std.sys.Fs.exists("/db-wal")?
+        assert write_test_script("CREATE VIEW v AS SELECT 1")? == ""
+        assert write_test_script("SELECT * FROM v")? == "1\n"
+        assert write_test_script("CREATE TABLE c(a INT REFERENCES t(id))")? == ""
+        assert write_test_script("INSERT INTO c VALUES(5); PRAGMA foreign_key_check")? == "c\t1\tt\t0\n"
+    }
+}
+
+test "transaction: only transaction verbs can report a transaction state error" {
+    provide { std.sys.MemFs } {
+        for sql in ["ALTER TABLE t ADD COLUMN z INT", "BEGIN; ALTER TABLE t RENAME TO u",
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END"] {
+            assert (try write_test_script(sql)) is .Err(.NotFound)
+        }
+        for sql in ["ATTACH 'other.db' AS other", "DETACH other",
+            "EXPLAIN SELECT 1", "VACUUM INTO 'x'", "ANALYZE", "CREATE VIEW v AS SELECT 1 FROM other.t"] {
+            let refused: bool = try { let _ = write_test_script(sql)?; false } catch { e => e is .Unsupported }
+            assert refused
+        }
+        for sql in ["BOGUS SQL", "BEGIN; TYPO", "BEGN", "123", "CREATE TRIGGER tr AFTER INSERT ON t BEGIN COMMIT; END"] {
+            let bad: bool = try { let _ = write_test_script(sql)?; false } catch { e => e is .Sql }
+            assert bad
+        }
+        for sql in ["COMMIT", "END", "RELEASE x", "ROLLBACK", "BEGIN; BEGIN"] {
+            let state: bool = try { let _ = write_test_script(sql)?; false } catch { e => e is .Transaction }
+            assert state
+        }
+        assert !std.sys.Fs.exists("/db")?
+        assert !std.sys.Fs.exists("/db-wal")?
+        assert write_test_script("CREATE VIEW v AS SELECT 1")? == ""
+        assert write_test_script("SELECT * FROM v")? == "1\n"
+    }
+}
+
+priv fn write_test_script_header(sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let fd: std.os.Fd = try { std.sys.Fs.open("/out", .Truncate)? } catch { e => fail Error.Io }
+    let raw: i32 = std.os.into_raw(move fd)
+    try { let _ = execute_script("/db", sql, true, raw)? } catch {
+        e => { std.sys.close_quiet(std.os.from_raw(raw)); fail e }
+    }
+    std.sys.close_quiet(std.os.from_raw(raw))
+    let bytes: Vec<u8> = try { std.sys.Fs.read("/out")? } catch { e => fail Error.Io }
+    std.text.from_utf8_slice(bytes.view_of()) ?? ""
+}
+
+test "transaction: malformed or unsupported pragma queries never emit partial output or touch disk" {
+    provide { std.sys.MemFs } {
+        for sql in [
+            "PRAGMA synchronous(1",
+            "PRAGMA synchronous garbage",
+            "PRAGMA main.synchronous junk",
+            "PRAGMA journal_mode=WAL garbage",
+            "PRAGMA journal_mode garbage",
+            "PRAGMA wal_autocheckpoint garbage",
+            "PRAGMA wal_autocheckpoint=-",
+            "PRAGMA",
+            "PRAGMA user_version garbage",
+            "SELECT 1; PRAGMA synchronous garbage",
+            "PRAGMA journal_mode; SELECT 1 FROM",
+            "PRAGMA synchronous=1; PRAGMA synchronous garbage",
+        ] {
+            let failed: bool = try { let _ = write_test_script(sql)?; false } catch { e => e is .Sql }
+            assert failed
+            assert std.sys.Fs.read("/out")?.len() == 0
+            assert !std.sys.Fs.exists("/db")?
+            assert !std.sys.Fs.exists("/db-wal")?
+        }
+        for sql in [
+            "PRAGMA not_supported",
+            "PRAGMA temp.journal_mode",
+            "PRAGMA journal_mode=PERSIST",
+            "PRAGMA synchronous=FAST",
+            "PRAGMA wal_checkpoint(UNKNOWN)",
+            "SELECT 1; PRAGMA not_supported",
+            "PRAGMA journal_mode; PRAGMA wal_checkpoint(UNKNOWN)",
+        ] {
+            let unsupported: bool = try { let _ = write_test_script(sql)?; false } catch { e => e is .Unsupported }
+            assert unsupported
+            assert std.sys.Fs.read("/out")?.len() == 0
+            assert !std.sys.Fs.exists("/db")?
+            assert !std.sys.Fs.exists("/db-wal")?
+        }
+        assert write_test_script("PRAGMA synchronous; PRAGMA main.wal_autocheckpoint")? == "2\n1000\n"
+        assert !std.sys.Fs.exists("/db")?
+        assert write_test_script("PRAGMA synchronous; PRAGMA synchronous=1; PRAGMA synchronous")? == "2\n1\n"
+        assert !std.sys.Fs.exists("/db")?
+        assert write_test_script("PRAGMA journal_mode = 'wal'; PRAGMA synchronous = 'normal'; PRAGMA synchronous")? == "wal\n1\n"
+    }
+}
+
+test "transaction: PRAGMA journal_mode=WAL updates SQLite header counters, preserves legacy page counts and is idempotent" {
+    provide { std.sys.MemFs } {
+        assert write_test_script("PRAGMA journal_mode=WAL")? == "wal\n"
+        assert !std.sys.Fs.exists("/db-wal")?
+        let created: Vec<u8> = std.sys.Fs.read("/db")?
+        assert created.len() == 4096
+        assert created[18] == 2 && created[19] == 2
+        assert be32(created.view_of(), 24)? == 1
+        assert be32(created.view_of(), 28)? == 1
+        assert be32(created.view_of(), 92)? == 1
+        assert be32(created.view_of(), 96)? == 3_055_000
+
+        assert write_test_script("PRAGMA journal_mode=WAL; PRAGMA main.journal_mode=WAL")? == "wal\nwal\n"
+        let repeated: Vec<u8> = std.sys.Fs.read("/db")?
+        assert repeated.view_of().eq(created.view_of())
+
+        std.sys.Fs.remove("/db")?
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(41); PRAGMA wal_checkpoint(TRUNCATE)")?
+        std.sys.Fs.remove("/db-wal")?
+        let legacy: Vec<u8> = std.sys.Fs.read("/db")?
+        assert legacy.len() == 8192
+        legacy[18] = 1
+        legacy[19] = 1
+        put_be32(mut legacy, 24, 5)
+        put_be32(mut legacy, 28, 0)
+        put_be32(mut legacy, 92, 0)
+        put_be32(mut legacy, 96, 0)
+        std.sys.Fs.write("/db", legacy)?
+
+        assert write_test_script("PRAGMA journal_mode; PRAGMA wal_checkpoint(TRUNCATE)")? == "delete\n0\t-1\t-1\n"
+        let untouched: Vec<u8> = std.sys.Fs.read("/db")?
+        assert untouched.view_of().eq(legacy.view_of())
+        assert !std.sys.Fs.exists("/db-wal")?
+
+        let tx_err: bool = try { let _ = write_test_script("BEGIN; PRAGMA journal_mode=WAL")?; false } catch { e => e is .Transaction }
+        assert tx_err
+        let still_untouched: Vec<u8> = std.sys.Fs.read("/db")?
+        assert still_untouched.view_of().eq(legacy.view_of())
+
+        assert write_test_script("PRAGMA journal_mode=WAL")? == "wal\n"
+        let upgraded: Vec<u8> = std.sys.Fs.read("/db")?
+        assert upgraded[18] == 2 && upgraded[19] == 2
+        assert be32(upgraded.view_of(), 24)? == 6
+        assert be32(upgraded.view_of(), 28)? == 2
+        assert be32(upgraded.view_of(), 92)? == 6
+        assert be32(upgraded.view_of(), 96)? == 3_055_000
+        assert write_test_script("SELECT x FROM t")? == "41\n"
+
+        assert write_test_script("PRAGMA journal_mode=WAL; INSERT INTO t VALUES(42); PRAGMA wal_checkpoint(TRUNCATE)")? == "wal\n0\t0\t0\n"
+        // A WAL commit that leaves page 1 alone moves no counter (stock SQLite).
+        let after_write: Vec<u8> = std.sys.Fs.read("/db")?
+        assert be32(after_write.view_of(), 24)? == 6
+        assert be32(after_write.view_of(), 28)? == 2
+        assert be32(after_write.view_of(), 92)? == 6
+        assert write_test_script("SELECT sum(x) FROM t")? == "83\n"
+    }
+}
+
+test "transaction: a result over 64 KiB stays private across late binding and evaluation errors" {
+    provide { std.sys.MemFs } {
+        let pad: str = ""
+        for _ in 0..1024 { pad.push("X") }
+        let _ = write_test_script("CREATE TABLE big(id INTEGER PRIMARY KEY, pad TEXT); CREATE TABLE w(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID; CREATE INDEX wx ON w(v)")?
+        let ins: str = "BEGIN;"
+        for i in 1..90 {
+            ins.push("INSERT INTO big VALUES($i, '$pad');")
+        }
+        ins.push("COMMIT;")
+        let _ = write_test_script(ins)?
+        let ok_out: str = write_test_script_header("PRAGMA journal_mode; SELECT id, pad FROM big")?
+        assert ok_out.len > 90_000
+        for script in [
+            "SELECT id, pad FROM big; SELECT abs(-9223372036854775808)",
+            "SELECT pad, CASE WHEN id=85 THEN abs(-9223372036854775808) END FROM big",
+            "BEGIN; UPDATE big SET pad=pad||'z' RETURNING pad; INSERT INTO big VALUES(1,'duplicate')",
+            "SELECT pad FROM big; BEGIN; PRAGMA synchronous=FULL",
+        ] {
+            assert (try write_test_script_header(script)) is .Err
+            assert std.sys.Fs.read("/out")?.len() == 0
+        }
+        assert write_test_script("SELECT sum(length(pad)) FROM big")? == "91136\n"
+
+
+        for (bad_sql, want_not_found) in [
+            ("SELECT id, pad FROM big; SELECT nosuch_col FROM big", true),
+            ("PRAGMA journal_mode; SELECT id, pad FROM big; SELECT * FROM nosuch_tbl", true),
+            ("SELECT id, pad FROM big; WITH c AS (SELECT id FROM big) SELECT missing FROM c", true),
+            ("SELECT id, pad FROM big; SELECT id FROM big UNION ALL SELECT id, pad FROM big", false),
+            ("SELECT id, pad FROM big; SELECT k FROM w INDEXED BY missing_ix WHERE v = 1", true),
+        ] {
+            let matched: bool = try {
+                let _ = write_test_script(bad_sql)?
+                false
+            } catch {
+                e => if want_not_found { e is .NotFound } else { e is .Unsupported }
+            }
+            assert matched
+            assert std.sys.Fs.read("/out")?.len() == 0
+        }
+    }
+}
+
+priv fn race_w2_exec(sql: str) -> bool needs { std.sys.Fs } {
+    let ok: Result<(), Error> = try {
+        let fd: std.os.Fd = try { std.sys.Fs.open("/out_w2", .Truncate)? } catch { e => fail Error.Io };
+        let raw: i32 = std.os.into_raw(move fd);
+        defer std.sys.close_quiet(std.os.from_raw(raw));
+        let _ = execute_script_with("/db", sql, false, raw, "", .Keep)?;
+        Result.Ok(())
+    } catch { e => Result.Err(e) };
+    ok.is_ok()
+}
+
+@derive(Copy) priv struct CreateRaceState {
+    mode: u8 = 0u8,
+    fired: bool = false,
+    remove_db_calls: u64 = 0u64,
+    held_raw: i32 = -1,
+}
+
+priv shareable service CreateRaceCtrl {
+    fn arm(mode: u8);
+    fn take_if_armed(path: str, how: std.sys.OpenHow) -> u8;
+    fn record_remove(path: str);
+    fn remove_count() -> u64;
+    fn set_held(raw: i32);
+    fn take_held() -> i32;
+}
+
+priv layer CreateRaceMem: CreateRaceCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<CreateRaceState>> = std.sync.Shared.new_mutex(CreateRaceState {});
+    fn arm(mode: u8) {
+        state.with_mutex(|mut s: CreateRaceState| {
+            s.mode = mode;
+            s.fired = false;
+            s.remove_db_calls = 0u64;
+            s.held_raw = -1;
+        });
+    }
+    fn take_if_armed(path: str, how: std.sys.OpenHow) -> u8 {
+        state.with_mutex(|mut s: CreateRaceState| -> u8 {
+            if !s.fired && s.mode != 0u8 && path == "/db" && how == std.sys.OpenHow.CreateNew {
+                s.fired = true;
+                s.mode
+            } else if !s.fired && s.mode == 8u8 && path == "/db" && how == std.sys.OpenHow.ReadWrite {
+                s.fired = true;
+                8u8
+            } else {
+                0u8
+            }
+        })
+    }
+    fn record_remove(path: str) {
+        if path == "/db" {
+            state.with_mutex(|mut s: CreateRaceState| { s.remove_db_calls += 1u64; });
+        }
+    }
+    fn remove_count() -> u64 {
+        state.with_mutex(|mut s: CreateRaceState| -> u64 { s.remove_db_calls })
+    }
+    fn set_held(raw: i32) {
+        state.with_mutex(|mut s: CreateRaceState| { s.held_raw = raw; });
+    }
+    fn take_held() -> i32 {
+        state.with_mutex(|mut s: CreateRaceState| -> i32 {
+            let r: i32 = s.held_raw;
+            s.held_raw = -1;
+            r
+        })
+    }
+}
+
+priv fn create_race_after_open(
+    path: str, how: std.sys.OpenHow, move fd: std.os.Fd,
+) -> std.os.Fd needs { std.sys.Fs, CreateRaceCtrl } fails { std.sys.IoError } {
+    let raw: i32 = std.os.into_raw(move fd);
+    errdefer std.sys.close_quiet(std.os.from_raw(raw));
+    let m: u8 = CreateRaceCtrl.take_if_armed(path, how);
+    if m == 1u8 {
+        // Schedule 1: Active competing writer acquires exclusive lock on the newly published 0-byte /db.
+        let w2: std.os.Fd = std.sys.Fs.open("/db", std.sys.OpenHow.ReadWrite)?;
+        let w2_raw: i32 = std.os.into_raw(move w2);
+        errdefer std.sys.close_quiet(std.os.from_raw(w2_raw));
+        let w2_ref: std.os.Fd = std.os.from_raw(w2_raw);
+        defer { let _ = std.os.into_raw(move w2_ref); };
+        if std.os.target_os() != 1u8 {
+            std.sys.Fs.lock(w2_ref, std.os.FlockMode.ExclusiveNonBlocking)?;
+        };
+        std.sys.Fs.lock(w2_ref, std.os.FlockMode.RangeExclusive { start: SQLITE_LOCK_START, len: SQLITE_LOCK_LEN })?;
+        CreateRaceCtrl.set_held(w2_raw);
+    } else if m == 2u8 {
+        // Schedule 2: Competing WAL writer commits into 0-byte /db + /db-wal and closes BEFORE W1 locks.
+        if !race_w2_exec("PRAGMA journal_mode=WAL; CREATE TABLE w2_tbl(x INT); INSERT INTO w2_tbl VALUES(222)") {
+            fail std.sys.io(std.sys.IoKind.Invalid, path)
+        };
+    } else if m == 3u8 {
+        // Schedule 3: Competing writer commits & checkpoints (/db = 8192B, /db-wal = 0B -> removed) BEFORE W1 locks.
+        if !race_w2_exec("PRAGMA journal_mode=WAL; CREATE TABLE w2_tbl(x INT); INSERT INTO w2_tbl VALUES(222); PRAGMA wal_checkpoint(TRUNCATE)") {
+            fail std.sys.io(std.sys.IoKind.Invalid, path)
+        };
+        std.sys.Fs.remove("/db-wal")?;
+    } else if m == 4u8 {
+        // Schedule 4: Competing atomic rename replacement with a fresh 0-byte inode (fd.len is still 0, inode differs!).
+        std.sys.Fs.write("/stage.db", [])?;
+        std.sys.Fs.rename("/stage.db", "/db")?;
+    } else if m == 5u8 {
+        // Schedule 5: Competing unlink of /db between CreateNew and lock.
+        std.sys.Fs.remove("/db")?;
+    } else if m == 6u8 {
+        // Schedule 6: Racing 0-byte /db-wal created between CreateNew and lock when none pre-existed.
+        std.sys.Fs.write("/db-wal", [])?;
+    } else if m == 7u8 {
+        // Schedule 7: Racing /db-shm created between CreateNew and lock.
+        std.sys.Fs.write("/db-shm", [])?;
+    } else if m == 9u8 {
+        // Schedule 9: Preexisting 0-byte /db-wal atomically replaced by a fresh 0-byte inode between CreateNew and lock.
+        std.sys.Fs.write("/stage-wal", [])?;
+        std.sys.Fs.rename("/stage-wal", "/db-wal")?;
+    } else if m == 8u8 {
+        // Schedule 8: Open-existing-empty /db in guard_database where W2 commits w2_tbl before W1 locks.
+        if !race_w2_exec("PRAGMA journal_mode=WAL; CREATE TABLE w2_tbl(x INT); INSERT INTO w2_tbl VALUES(777); PRAGMA wal_checkpoint(TRUNCATE)") {
+            fail std.sys.io(std.sys.IoKind.Invalid, path)
+        };
+    };
+    std.os.from_raw(raw)
+}
+
+priv layer CreateRaceFs: std.sys.Fs needs { std.sys.Fs, CreateRaceCtrl } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
+        Option.None
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        CreateRaceCtrl.record_remove(path);
+        std.sys.Fs.remove(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        create_race_after_open(path, how, std.sys.Fs.open(path, how)?)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        create_race_after_open(path.to_str_lossy(), how, std.sys.Fs.open_mode_os(path, how, mode)?)?
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        CreateRaceCtrl.record_remove(path.display_safe());
+        std.sys.Fs.remove_os(path)?
+    }
+    ..
+}
+
+priv fn verify_create_race_suite() needs { std.sys.Fs, CreateRaceCtrl } fails { Error, std.sys.IoError } {
+    // 0. Preexisting sidecars beside absent /db refuse BEFORE CreateNew (never creating /db),
+    //    while preexisting 0-byte -wal / 0-byte -journal allow legitimate new DB creation.
+    std.sys.Fs.write("/db-shm", [0u8])?;
+    assert try { let _ = write_test_script("CREATE TABLE t(x INT)")?; false } catch { e => e is .Busy };
+    assert !std.sys.Fs.exists("/db")?;
+    std.sys.Fs.remove("/db-shm")?;
+
+    std.sys.Fs.write("/db-journal", [1u8, 2u8])?;
+    assert try { let _ = write_test_script("CREATE TABLE t(x INT)")?; false } catch { e => e is .Unsupported };
+    assert !std.sys.Fs.exists("/db")?;
+    std.sys.Fs.remove("/db-journal")?;
+
+    std.sys.Fs.write("/db-wal", zero_image(32))?;
+    assert try { let _ = write_test_script("CREATE TABLE t(x INT)")?; false } catch { e => e is .Corrupt };
+    assert !std.sys.Fs.exists("/db")?;
+    std.sys.Fs.remove("/db-wal")?;
+
+    // Legitimate new DB + preexisting 0-byte -wal and 0-byte -journal succeeds cleanly!
+    std.sys.Fs.write("/db-wal", [])?;
+    std.sys.Fs.write("/db-journal", [])?;
+    assert write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(55); SELECT x FROM t")? == "wal\n55\n";
+    std.sys.Fs.remove("/db")?;
+    std.sys.Fs.remove("/db-wal")?;
+    assert !std.sys.Fs.exists("/db-journal")?;
+
+    // 1. Active competing lock holder on newly published /db: W1 fails Busy, NEVER unlinks /db, W2 can commit!
+    provide { CreateRaceFs } {
+        CreateRaceCtrl.arm(1u8);
+        let r1: bool = try { let _ = write_test_script("CREATE TABLE w1_tbl(x INT); INSERT INTO w1_tbl VALUES(111)")?; false } catch { e => e is .Busy };
+        let held: i32 = CreateRaceCtrl.take_held();
+        if held >= 0 { std.sys.close_quiet(std.os.from_raw(held)) };
+        assert r1 && CreateRaceCtrl.remove_count() == 0u64 && std.sys.Fs.exists("/db")? && !std.sys.Fs.exists("/db-wal")?;
+        assert write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE w2_tbl(x INT); INSERT INTO w2_tbl VALUES(222); SELECT x FROM w2_tbl")? == "wal\n222\n";
+    };
+    std.sys.Fs.remove("/db")?;
+    std.sys.Fs.remove("/db-wal")?;
+
+    // 2. Finished WAL writer before W1 locks: W1 fails Busy (NOT Corrupt), NEVER unlinks /db, W2 rows intact!
+    provide { CreateRaceFs } {
+        CreateRaceCtrl.arm(2u8);
+        let r2: bool = try { let _ = write_test_script("CREATE TABLE w1_tbl(x INT); INSERT INTO w1_tbl VALUES(111)")?; false } catch { e => e is .Busy };
+        assert r2 && CreateRaceCtrl.remove_count() == 0u64 && std.sys.Fs.exists("/db")? && std.sys.Fs.exists("/db-wal")?;
+        assert write_test_script("SELECT x FROM w2_tbl")? == "222\n";
+        assert write_test_script("INSERT INTO w2_tbl VALUES(333); SELECT sum(x) FROM w2_tbl")? == "555\n";
+    };
+    std.sys.Fs.remove("/db")?;
+    std.sys.Fs.remove("/db-wal")?;
+
+    // 3. Finished checkpointed writer (/db = 8192B, no -wal/-shm) before W1 locks: W1 fails Busy, NEVER overwrites Page 1!
+    provide { CreateRaceFs } {
+        CreateRaceCtrl.arm(3u8);
+        let r3: bool = try { let _ = write_test_script("CREATE TABLE w1_tbl(x INT); INSERT INTO w1_tbl VALUES(111)")?; false } catch { e => e is .Busy };
+        assert r3 && CreateRaceCtrl.remove_count() == 0u64 && std.sys.Fs.read("/db")?.len() == 8192u64;
+        assert write_test_script("SELECT name FROM sqlite_schema WHERE type='table'; SELECT x FROM w2_tbl")? == "w2_tbl\n222\n";
+    };
+    std.sys.Fs.remove("/db")?;
+
+    // 4. Competing atomic rename replacement to a fresh 0-byte inode: W1 catches inode mismatch and fails Busy without creating /db-wal!
+    provide { CreateRaceFs } {
+        CreateRaceCtrl.arm(4u8);
+        let r4: bool = try { let _ = write_test_script("CREATE TABLE w1_tbl(x INT); INSERT INTO w1_tbl VALUES(111)")?; false } catch { e => e is .Busy };
+        assert r4 && CreateRaceCtrl.remove_count() == 0u64 && std.sys.Fs.read("/db")?.len() == 0u64 && !std.sys.Fs.exists("/db-wal")?;
+    };
+    std.sys.Fs.remove("/db")?;
+
+    // 5. Competing unlink between CreateNew and lock: W1 fails Busy and creates zero orphan /db-wal!
+    provide { CreateRaceFs } {
+        CreateRaceCtrl.arm(5u8);
+        let r5: bool = try { let _ = write_test_script("CREATE TABLE w1_tbl(x INT); INSERT INTO w1_tbl VALUES(111)")?; false } catch { e => e is .Busy };
+        assert r5 && !std.sys.Fs.exists("/db")? && !std.sys.Fs.exists("/db-wal")?;
+    };
+
+    // 6 & 7. Racing 0-byte -wal or -shm appearing after CreateNew fails Busy without writing to /db!
+    provide { CreateRaceFs } {
+        CreateRaceCtrl.arm(6u8);
+        let r6: bool = try { let _ = write_test_script("CREATE TABLE w1_tbl(x INT)")?; false } catch { e => e is .Busy };
+        assert r6 && std.sys.Fs.read("/db")?.len() == 0u64;
+    };
+    std.sys.Fs.remove("/db")?;
+    std.sys.Fs.remove("/db-wal")?;
+
+    provide { CreateRaceFs } {
+        CreateRaceCtrl.arm(7u8);
+        let r7: bool = try { let _ = write_test_script("CREATE TABLE w1_tbl(x INT)")?; false } catch { e => e is .Busy };
+        assert r7 && std.sys.Fs.read("/db")?.len() == 0u64;
+    };
+    std.sys.Fs.remove("/db")?;
+    std.sys.Fs.remove("/db-shm")?;
+
+    // 7b. Preexisting 0-byte -wal replaced by a fresh 0-byte -wal inode after CreateNew fails Busy without writing to /db!
+    std.sys.Fs.write("/db-wal", [])?;
+    provide { CreateRaceFs } {
+        CreateRaceCtrl.arm(9u8);
+        let r9: bool = try { let _ = write_test_script("CREATE TABLE w1_tbl(x INT)")?; false } catch { e => e is .Busy };
+        assert r9 && std.sys.Fs.read("/db")?.len() == 0u64;
+    };
+    std.sys.Fs.remove("/db")?;
+    std.sys.Fs.remove("/db-wal")?;
+
+    // 8. Open-existing-empty (0-byte /db from interrupted init) where W2 populates w2_tbl before W1 acquires lock:
+    //    W1 observes post-lock size > 0 in guard_database, loads W2's snapshot, and serializes w1_tbl cleanly on top!
+    std.sys.Fs.write("/db", [])?;
+    provide { CreateRaceFs } {
+        CreateRaceCtrl.arm(8u8);
+        assert write_test_script("CREATE TABLE w1_tbl(y INT); INSERT INTO w1_tbl VALUES(111)")? == "";
+    };
+    assert write_test_script("SELECT x FROM w2_tbl; SELECT y FROM w1_tbl")? == "777\n111\n";
+    std.sys.Fs.remove("/db")?;
+    std.sys.Fs.remove("/db-wal")?;
+}
+
+test "create_database & guard_database: concurrent creation, replacement, preexisting sidecars and open-existing-empty preserve committed data under MemFs and SimFs" {
+    provide { std.sys.MemFs, CreateRaceMem } {
+        verify_create_race_suite()?;
+    }
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs, CreateRaceMem } {
+        verify_create_race_suite()?;
+    } }
+}
+
+test "create_database: SystemFs (dev, inode) revalidation, preexisting sidecars, interrupted 0-byte init and multi-process concurrent creation" {
+    if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 {
+        provide { std.sys.SystemFs } {
+            let (pid, nonce) = std.sys.Fs.temp_seed("b2_bsqlite_cr")
+            let dir: str = "/tmp/b2_bsqlite_cr_${pid}_${nonce}"
+            std.sys.Fs.make_dir_all(dir)?
+            defer { let _ = try std.sys.Fs.remove_tree(dir) }
+            let out_fd: std.os.Fd = std.sys.Fs.open(std.path.join(dir, "out.tsv"), .Truncate)?
+            let out_raw: i32 = std.os.into_raw(move out_fd)
+            defer std.sys.close_quiet(std.os.from_raw(out_raw))
+
+            // 1. Host SystemFs populates both non-zero st.dev and st.inode across stat and stat_fd.
+            let probe_p: str = std.path.join(dir, "dev_ino.db")
+            std.sys.Fs.write(probe_p, [])?
+            let st_p: std.sys.Stat = std.sys.Fs.stat(probe_p)?
+            let p_fd: std.os.Fd = std.sys.Fs.open(probe_p, .ReadWrite)?
+            let st_f: std.sys.Stat = try { std.sys.Fs.stat_fd(p_fd)? } catch {
+                e => { std.sys.close_quiet(move p_fd); fail e }
+            }
+            std.sys.Fs.close(move p_fd)?
+            assert st_p.dev != 0u64 && st_p.inode != 0u64 && same_regular_file(st_p, st_f)
+
+            // 2. Interrupted 0-byte initialization recovers cleanly on subsequent read and write.
+            let _ = execute_script(probe_p, "SELECT count(*) FROM sqlite_schema", false, out_raw)?
+            assert std.sys.Fs.read(probe_p)?.len() == 0u64
+            let _ = execute_script(probe_p, "CREATE TABLE t(x INT); INSERT INTO t VALUES(91)", false, out_raw)?
+            let d_rec: Database = Database.open(probe_p)?
+            let rs_rec: RowSet = try { d_rec.query("SELECT x FROM t")? } catch { e => { Database.close(move d_rec); fail e } }
+            Database.close(move d_rec)
+            assert rs_rec.rows.len() == 1 && (rs_rec.rows[0].vals[0] is .Int(91))
+
+            // 3. Concurrent-opener race: another open file description holds an exclusive byte-range
+            //    lock (OFD F_WRLCK) on a 0-byte DB while bsqlite attempts write: bsqlite fails Busy
+            //    without unlinking the file or creating a WAL sidecar. (Cross-PID classic F_SETLK
+            //    interop with std.sys.Fs.lock is separately pinned in std/sys/fs_tests.blood.)
+            let mp_db: str = std.path.join(dir, "mp_race.db")
+            {
+                let holder_fd: std.os.Fd = std.sys.Fs.open(mp_db, std.sys.OpenHow.ReadWriteCreateNew)?
+                defer { std.sys.close_quiet(move holder_fd) }
+                std.sys.Fs.lock(
+                    holder_fd,
+                    std.os.FlockMode.RangeExclusive { start: 0x4000_0000u64, len: 512u64 },
+                )?
+                let w_busy: bool = try {
+                    let _ = execute_script(mp_db, "CREATE TABLE t(x INT); INSERT INTO t VALUES(1)", false, out_raw)?
+                    false
+                } catch { e => e is .Busy }
+                assert w_busy && std.sys.Fs.exists(mp_db)? && !std.sys.Fs.exists("${mp_db}-wal")?
+            }
+            let _ = execute_script(mp_db, "CREATE TABLE t(x INT); INSERT INTO t VALUES(1)", false, out_raw)?
+        }
+    } else {
+        assert std.os.target_os() == 2u8 || std.os.target_os() == 3u8
+    }
+}
+
+@derive(Copy, Eq)
+priv enum IdMask {
+    Passthrough,
+    AllZero { dev: u64 },
+    StatZeroOnly,
+    StatFdZeroOnly,
+    SidecarsZero { dev: u64 },
+    NameLinksZero,
+    FdLinksZero,
+    FdLinksOne,
+    HighOnly,
+    DifferentHigh,
+}
+
+priv fn high_number(st: std.sys.Stat) -> std.sys.Stat {
+    let result = st
+    result.inode_hi = st.inode
+    result.inode = 0
+    result
+}
+
+priv fn changed_high(st: std.sys.Stat) -> std.sys.Stat {
+    let result = st
+    result.inode_hi = 0x8000_0000_0000_0000
+    result
+}
+
+@derive(Copy, Eq)
+priv enum IdRace {
+    None,
+    ReplaceDbOnOpen,
+    ReplaceWalOnOpen,
+    LinkSidecarOnOpen,
+    LinkShmOnMainExclusive,
+    LinkShmOnMarkExclusive,
+}
+
+@derive(Copy) priv struct MissingIdState {
+    mask: IdMask = IdMask.Passthrough,
+    race: IdRace = IdRace.None,
+    fired: bool = false,
+    main_fd: i32 = -1,
+}
+
+priv shareable service MissingIdCtrl {
+    fn configure(mask: IdMask, race: IdRace);
+    fn mask_path(path: str, st: std.sys.Stat) -> std.sys.Stat;
+    fn mask_fd(raw: i32, st: std.sys.Stat) -> std.sys.Stat;
+    fn note_open(path: str, how: std.sys.OpenHow, raw: i32) -> IdRace;
+    fn link_shm_on_lock(how: std.os.FlockMode) -> bool;
+    fn note_close(raw: i32);
+}
+
+priv layer MissingIdMem: MissingIdCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MissingIdState>> = std.sync.Shared.new_mutex(MissingIdState {});
+    fn configure(mask: IdMask, race: IdRace) {
+        state.with_mutex(|mut s: MissingIdState| {
+            s.mask = mask;
+            s.race = race;
+            s.fired = false;
+            s.main_fd = -1;
+        });
+    }
+    fn mask_path(path: str, st: std.sys.Stat) -> std.sys.Stat {
+        state.with_mutex(|mut s: MissingIdState| -> std.sys.Stat {
+            let is_main: bool = path == "/db";
+            let is_sidecar: bool = path == "/db-wal" || path == "/db-shm" || path == "/db-journal";
+            if !is_main && !is_sidecar { return st };
+            match s.mask {
+                .Passthrough | .StatFdZeroOnly | .FdLinksZero | .FdLinksOne => st,
+                .NameLinksZero => std.sys.Stat { nlink: 0, ..st },
+                .HighOnly => high_number(st),
+                .DifferentHigh => changed_high(st),
+                .AllZero { dev } => std.sys.Stat { inode: 0, dev, ..st },
+                .StatZeroOnly => std.sys.Stat { inode: 0, ..st },
+                .SidecarsZero { dev } => if is_sidecar {
+                    std.sys.Stat { inode: 0, dev, ..st }
+                } else { st },
+            }
+        })
+    }
+    fn mask_fd(raw: i32, st: std.sys.Stat) -> std.sys.Stat {
+        state.with_mutex(|mut s: MissingIdState| -> std.sys.Stat {
+            let is_main: bool = raw >= 0 && raw == s.main_fd;
+            match s.mask {
+                .Passthrough | .StatZeroOnly | .DifferentHigh | .NameLinksZero => st,
+                .FdLinksZero | .FdLinksOne => std.sys.Stat { nlink: if s.mask is .FdLinksZero { 0 } else { 1 }, ..st },
+                .HighOnly => high_number(st),
+                .AllZero { dev } => std.sys.Stat { inode: 0, dev, ..st },
+                .StatFdZeroOnly => std.sys.Stat { inode: 0, ..st },
+                .SidecarsZero { dev } => if !is_main {
+                    std.sys.Stat { inode: 0, dev, ..st }
+                } else { st },
+            }
+        })
+    }
+    fn note_open(path: str, how: std.sys.OpenHow, raw: i32) -> IdRace {
+        state.with_mutex(|mut s: MissingIdState| -> IdRace {
+            if path == "/db" { s.main_fd = raw; };
+            if !s.fired {
+                if (s.race is .ReplaceDbOnOpen) && path == "/db" {
+                    s.fired = true;
+                    return IdRace.ReplaceDbOnOpen
+                };
+                if (s.race is .ReplaceWalOnOpen) && (path == "/db" && how == std.sys.OpenHow.CreateNew || path == "/db-wal") {
+                    s.fired = true;
+                    return IdRace.ReplaceWalOnOpen
+                };
+                if s.race is .LinkSidecarOnOpen && how is .ReadWrite &&
+                    (path == "/db-wal" || path == "/db-shm" || path == "/db-journal") {
+                    s.fired = true
+                    return .LinkSidecarOnOpen
+                }
+            };
+            IdRace.None
+        })
+    }
+    fn note_close(raw: i32) {
+        state.with_mutex(|mut s: MissingIdState| {
+            if s.main_fd == raw { s.main_fd = -1; };
+        });
+    }
+    fn link_shm_on_lock(how: std.os.FlockMode) -> bool {
+        state.with_mutex { mut s =>
+            if !s.fired && how is .RangeExclusive { start, len } {
+                if (s.race is .LinkShmOnMainExclusive && start == GUARD_LOCK_START && len == GUARD_LOCK_LEN) ||
+                    (s.race is .LinkShmOnMarkExclusive && start == GUARD_WAL_READ_LOCK + 1 && len == 1) {
+                    s.fired = true
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn missing_id_after_open(
+    path: str, how: std.sys.OpenHow, move fd: std.os.Fd,
+) -> std.os.Fd needs { std.sys.Fs, MissingIdCtrl } fails { std.sys.IoError } {
+    let raw: i32 = std.os.into_raw(move fd);
+    errdefer {
+        MissingIdCtrl.note_close(raw);
+        std.sys.close_quiet(std.os.from_raw(raw));
+    };
+    match MissingIdCtrl.note_open(path, how, raw) {
+        .None | .LinkShmOnMainExclusive | .LinkShmOnMarkExclusive => (),
+        .ReplaceDbOnOpen => {
+            std.sys.Fs.rename("/stage.db", "/db")?;
+        }
+        .ReplaceWalOnOpen => {
+            std.sys.Fs.rename("/stage-wal", "/db-wal")?;
+        }
+        .LinkSidecarOnOpen => {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str("/outside"))?
+        }
+    };
+    std.os.from_raw(raw)
+}
+
+priv layer MissingIdFs: std.sys.Fs needs { std.sys.Fs, MissingIdCtrl } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
+        Option.None
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?;
+        MissingIdCtrl.mask_path(path, st)
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?;
+        MissingIdCtrl.mask_fd(fd.borrow().raw_fd(), st)
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        missing_id_after_open(path, how, std.sys.Fs.open(path, how)?)?
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if MissingIdCtrl.link_shm_on_lock(how) {
+            std.sys.Fs.link_os(std.path.OsPath.from_str("/db-shm"), std.path.OsPath.from_str("/outside"))?
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw: i32 = std.os.into_raw(move fd);
+        MissingIdCtrl.note_close(raw);
+        std.sys.Fs.close(std.os.from_raw(raw))?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        missing_id_after_open(path.to_str_lossy(), how, std.sys.Fs.open_mode_os(path, how, mode)?)?
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat_os(path)?;
+        MissingIdCtrl.mask_path(path.display_safe(), st)
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat_follow_os(path)?;
+        MissingIdCtrl.mask_path(path.display_safe(), st)
+    }
+    ..
+}
+
+test "mutable sidecars reject unrelated hard links at open, lazy adoption and rollback refresh" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, PlFsMem } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-sidecar-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let outside = "$dir/outside"
+        let wal = "$path-wal"
+        let shm = "$path-shm"
+        let before = zero_image(66_009)
+        before[4] = 91
+        std.sys.Fs.write(path, test_bytes(FIXTURE_WAL_DB))?
+        std.sys.Fs.write(wal, test_bytes(FIXTURE_WAL))?
+        std.sys.Fs.write(outside, before)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(outside), std.path.OsPath.from_str(shm))?
+        assert try { let db = Database.open(path)?; Database.close(move db); false } catch { e => e is .Io }
+        assert std.sys.Fs.read(outside)? == before
+        assert std.sys.Fs.stat(shm)?.nlink == 2
+        std.sys.Fs.remove(shm)?
+
+        // A second opener cannot join or write marks in a linked live index.
+        {
+            let owner = Database.open(path)?
+            defer Database.close(move owner)
+            let live_alias = "$dir/live-alias"
+            std.sys.Fs.link_os(std.path.OsPath.from_str(shm), std.path.OsPath.from_str(live_alias))?
+            let index = std.sys.Fs.read(live_alias)?
+            assert try { let db = Database.open(path)?; Database.close(move db); false } catch { e => e is .Io }
+            assert std.sys.Fs.read(live_alias)? == index
+            std.sys.Fs.remove(live_alias)?
+        }
+
+        // A main-file alias and a read-only WAL alias remain valid inputs.
+        let alias = "$dir/alias"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(wal), std.path.OsPath.from_str("$alias-wal"))?
+        {
+            let db = Database.open(alias)?
+            defer Database.close(move db)
+            assert connection_int(mut db, "SELECT count(*) FROM w")? == 4
+        }
+        assert try { let db = Database.open_rw(path)?; Database.close(move db); false } catch { e => e is .Io }
+        assert std.sys.Fs.read(wal)? == test_bytes(FIXTURE_WAL)
+        std.sys.Fs.remove("$alias-wal")?
+        {
+            let db = Database.open_rw(path)?
+            defer Database.close(move db)
+            assert connection_int(mut db, "SELECT count(*) FROM w")? == 4
+        }
+
+        let rollback = "$dir/rollback"
+        let journal = "$rollback-journal"
+        let empty = "$dir/empty"
+        let parked = Database.open_rw(rollback)?
+        defer Database.close(move parked)
+        let _ = parked.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(7)")?
+        std.sys.Fs.write(empty, [])?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(empty), std.path.OsPath.from_str(journal))?
+        {
+            let db = Database.open(rollback)?
+            defer Database.close(move db)
+            assert connection_int(mut db, "SELECT x FROM t")? == 7
+        }
+        assert try { let db = Database.open_rw(rollback)?; Database.close(move db); false } catch { e => e is .Io }
+        assert (try parked.exec("UPDATE t SET x=8")) is .Err(.Io)
+        assert std.sys.Fs.read(empty)?.is_empty() && std.sys.Fs.stat(journal)?.nlink == 2
+        std.sys.Fs.remove(journal)?
+        assert connection_int(mut parked, "SELECT x FROM t")? == 7
+
+        // Refreshing a parked rollback connection must check a newly visible index.
+        {
+            let peer = Database.open_rw(rollback)?
+            defer Database.close(move peer)
+            let _ = peer.exec("PRAGMA journal_mode=WAL; INSERT INTO t VALUES(8)")?
+        }
+        if std.sys.Fs.exists("$rollback-shm")? { std.sys.Fs.remove("$rollback-shm")? }
+        std.sys.Fs.link_os(std.path.OsPath.from_str(outside), std.path.OsPath.from_str("$rollback-shm"))?
+        assert (try parked.query("SELECT count(*) FROM t")) is .Err(.Io)
+        assert std.sys.Fs.read(outside)? == before
+        std.sys.Fs.remove("$rollback-shm")?
+        // The same refusal applies if the aliased index appears on a lock retry.
+        std.sys.Fs.write("$rollback-shm", zero_image(GUARD_SHM_REGION))?
+        parked.set_busy_timeout(std.time.millis(200))
+        provide { PlFs } {
+            PlFsCtrl.reset_fault(0)
+            PlFsCtrl.set_lock_faults(false, false, false, 1)
+            PlFsCtrl.set_shm_swap("$rollback-shm", outside)
+            assert (try parked.query("SELECT count(*) FROM t")) is .Err(.Io)
+            assert PlFsCtrl.recover_hits() == 1
+            PlFsCtrl.reset_fault(0)
+        }
+        assert std.sys.Fs.read(outside)? == before
+        std.sys.Fs.remove("$rollback-shm")?
+        assert connection_int(mut parked, "SELECT count(*) FROM t")? == 2
+
+        let lazy = "$dir/lazy"
+        wr_seed_wal_without_sidecars(lazy)?
+        let db = Database.open_rw(lazy)?
+        defer Database.close(move db)
+        std.sys.Fs.link_os(std.path.OsPath.from_str(empty), std.path.OsPath.from_str("$lazy-wal"))?
+        assert (try db.exec("INSERT INTO t VALUES(11)")) is .Err(.Io)
+        assert std.sys.Fs.read(empty)?.is_empty() && std.sys.Fs.stat("$lazy-wal")?.nlink == 2
+        std.sys.Fs.remove("$lazy-wal")?
+        let _ = db.exec("INSERT INTO t VALUES(11)")?
+        assert connection_int(mut db, "SELECT x FROM t")? == 11
+
+        for suffix in ["-journal", "-wal"] {
+            let missing = "$dir/missing"
+            std.sys.Fs.link_os(std.path.OsPath.from_str(empty), std.path.OsPath.from_str("$missing$suffix"))?
+            assert try { let new = Database.open_rw(missing)?; Database.close(move new); false } catch { e => e is .Io }
+            assert !std.sys.Fs.exists(missing)? && std.sys.Fs.read(empty)?.is_empty()
+            std.sys.Fs.remove("$missing$suffix")?
+        }
+    }
+}
+
+test "mutable sidecars require available link counts on named and pinned files, including creation" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs, MissingIdMem } {
+        let _ = write_test_script("CREATE TABLE t(x INT); INSERT INTO t VALUES(7)")?
+        std.sys.Fs.write("/db-journal", [])?
+        provide { MissingIdFs } {
+            for mask in [IdMask.NameLinksZero, IdMask.FdLinksZero] {
+                MissingIdCtrl.configure(mask, .None)
+                {
+                    let db = Database.open("/db")?
+                    defer Database.close(move db)
+                    assert connection_int(mut db, "SELECT x FROM t")? == 7
+                }
+                assert try { let db = Database.open_rw("/db")?; Database.close(move db); false } catch { e => e is .Io }
+            }
+        }
+        assert std.sys.Fs.read("/db-journal")?.is_empty()
+        std.sys.Fs.remove("/db-journal")?
+        provide { MissingIdFs } {
+            MissingIdCtrl.configure(.FdLinksOne, .LinkSidecarOnOpen)
+            let db = Database.open_rw("/db")?
+            defer Database.close(move db)
+            assert (try db.exec("UPDATE t SET x=8")) is .Err(.Io)
+        }
+        assert std.sys.Fs.read("/outside")?.is_empty() && std.sys.Fs.stat("/db-journal")?.nlink == 2
+        std.sys.Fs.remove("/outside")?
+        std.sys.Fs.remove("/db-journal")?
+        assert write_test_script("SELECT x FROM t")? == "7\n"
+
+        std.sys.Fs.remove("/db")?
+        let _ = uj_hot_fixture()?
+        let journal = std.sys.Fs.read("/db-journal")?
+        let damaged = std.sys.Fs.read("/db")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/db-journal"), std.path.OsPath.from_str("/outside"))?
+        {
+            let p = Pager.open("/db")?
+            defer Pager.close(move p)
+            assert p.snap.base is .Recovered(_) && lp_is(mut p, 2, 0, b"\x00\x00\x00\x02")?
+        }
+        assert try { let p = lp_open("/db", "/", 4)?; Pager.close(move p); false } catch { e => e is .Io }
+        assert std.sys.Fs.read("/outside")? == journal && std.sys.Fs.read("/db")? == damaged
+        std.sys.Fs.remove("/outside")?
+        std.sys.Fs.remove("/db-journal")?
+        std.sys.Fs.remove("/db")?
+
+        std.sys.Fs.write("/db", test_bytes(FIXTURE_WAL_DB))?
+        std.sys.Fs.write("/db-wal", test_bytes(FIXTURE_WAL))?
+        {
+            let owner = Database.open("/db")?
+            defer Database.close(move owner)
+            sg_prepare_stale_mark(mut owner.session.pager, false)?
+            let index = std.sys.Fs.read("/db-shm")?
+            provide { MissingIdFs } {
+                MissingIdCtrl.configure(.FdLinksOne, .LinkShmOnMarkExclusive)
+                assert try { let db = Database.open("/db")?; Database.close(move db); false } catch { e => e is .Io }
+            }
+            assert std.sys.Fs.read("/outside")? == index && std.sys.Fs.stat("/db-shm")?.nlink == 2
+            std.sys.Fs.remove("/outside")?
+        }
+        std.sys.Fs.remove("/db-wal")?
+        std.sys.Fs.remove("/db")?
+        wr_seed_wal_without_sidecars("/db")?
+        let index = zero_image(66_009)
+        index[7] = 42
+        std.sys.Fs.write("/db-shm", index)?
+        provide { MissingIdFs } {
+            MissingIdCtrl.configure(.FdLinksOne, .LinkSidecarOnOpen)
+            assert try { let db = Database.open("/db")?; Database.close(move db); false } catch { e => e is .Io }
+        }
+        assert std.sys.Fs.read("/outside")? == index && std.sys.Fs.stat("/db-shm")?.nlink == 2
+        std.sys.Fs.remove("/outside")?
+        provide { MissingIdFs } {
+            MissingIdCtrl.configure(.FdLinksOne, .LinkShmOnMainExclusive)
+            assert try { let db = Database.open("/db")?; Database.close(move db); false } catch { e => e is .Io }
+        }
+        assert std.sys.Fs.read("/outside")? == index && std.sys.Fs.stat("/db-shm")?.nlink == 2
+        std.sys.Fs.remove("/outside")?
+        std.sys.Fs.remove("/db-shm")?
+        provide { MissingIdFs } {
+            MissingIdCtrl.configure(.FdLinksOne, .LinkSidecarOnOpen)
+            assert try { let db = Database.open("/db")?; Database.close(move db); false } catch { e => e is .Io }
+        }
+        assert std.sys.Fs.read("/outside")?.is_empty() && std.sys.Fs.stat("/db-shm")?.nlink == 2
+        std.sys.Fs.remove("/outside")?
+        std.sys.Fs.remove("/db-shm")?
+        provide { MissingIdFs } {
+            MissingIdCtrl.configure(.Passthrough, .None)
+            let db = Database.open_rw("/db")?
+            defer Database.close(move db)
+            MissingIdCtrl.configure(.FdLinksOne, .LinkSidecarOnOpen)
+            assert (try db.exec("INSERT INTO t VALUES(9)")) is .Err(.Io)
+        }
+        assert std.sys.Fs.read("/outside")?.is_empty() && std.sys.Fs.stat("/db-wal")?.nlink == 2
+    }
+}
+
+priv fn verify_missing_identity_suite() needs { std.sys.Fs, MissingIdCtrl } fails { Error, std.sys.IoError } {
+    // 1. Valid MemFs/SimFs control (`dev == 0`, `inode != 0`): normal creation, WAL append,
+    //    preexisting 0-byte sidecars, checkpoint, and real-inode competing replacement (`Busy`) all work.
+    std.sys.Fs.write("/db-wal", [])?;
+    std.sys.Fs.write("/db-journal", [])?;
+    provide { MissingIdFs } {
+        MissingIdCtrl.configure(IdMask.Passthrough, IdRace.None);
+        assert write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE ctrl_t(x INT); INSERT INTO ctrl_t VALUES(42); SELECT x FROM ctrl_t")? == "wal\n42\n";
+        let st_ctrl: std.sys.Stat = std.sys.Fs.stat("/db")?;
+        assert st_ctrl.dev == 0u64 && st_ctrl.inode != 0u64 && has_file_identity(st_ctrl);
+        assert write_test_script("PRAGMA wal_checkpoint(TRUNCATE); SELECT x FROM ctrl_t")? == "0\t0\t0\n42\n";
+    };
+    std.sys.Fs.remove("/db-wal")?;
+    assert !std.sys.Fs.exists("/db-journal")?;
+    std.sys.Fs.rename("/db", "/stage.db")?;
+    provide { MissingIdFs } {
+        MissingIdCtrl.configure(IdMask.Passthrough, IdRace.ReplaceDbOnOpen);
+        assert try { let _ = write_test_script("CREATE TABLE w1_tbl(x INT); INSERT INTO w1_tbl VALUES(1)")?; false } catch { e => e is .Busy };
+    };
+    assert !std.sys.Fs.exists("/db-wal")? && write_test_script("SELECT x FROM ctrl_t")? == "42\n";
+    std.sys.Fs.remove("/db")?;
+
+    // 2. Competing replacement during `create_database` under missing file IDs (`inode == 0`, both `dev == 0` and `dev == 77`,
+    //    plus asymmetric `StatZeroOnly` and `StatFdZeroOnly`): fails closed (`Error.Io`), creates zero `/db-wal`,
+    //    and leaves W2's replacement `/db` (`w2_tbl = 222`) completely untouched.
+    for mask in [IdMask.AllZero { dev: 0 }, IdMask.AllZero { dev: 77 }, IdMask.StatZeroOnly, IdMask.StatFdZeroOnly] {
+        assert write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE w2_tbl(x INT); INSERT INTO w2_tbl VALUES(222); PRAGMA wal_checkpoint(TRUNCATE)")? == "wal\n0\t0\t0\n";
+        std.sys.Fs.remove("/db-wal")?;
+        std.sys.Fs.rename("/db", "/stage.db")?;
+        let failed_io: bool = provide { MissingIdFs } {
+            MissingIdCtrl.configure(mask, IdRace.ReplaceDbOnOpen);
+            try { let _ = write_test_script("CREATE TABLE w1_tbl(x INT); INSERT INTO w1_tbl VALUES(111)")?; false } catch { e => e is .Io }
+        };
+        assert failed_io && !std.sys.Fs.exists("/db-wal")? && std.sys.Fs.read("/db")?.len() == 8192u64;
+        assert write_test_script("SELECT name FROM sqlite_schema WHERE type='table'; SELECT x FROM w2_tbl")? == "w2_tbl\n222\n";
+
+        // 3. Existing `/db` open & write (`Pager.open`, `read_batch` SELECT/PRAGMA, `guard_database`) also fail closed (`Error.Io`)
+        //    under missing file IDs without mutating `/db`.
+        provide { MissingIdFs } {
+            MissingIdCtrl.configure(mask, IdRace.None);
+            assert try { let _ = write_test_script("SELECT x FROM w2_tbl")?; false } catch { e => e is .Io };
+            assert try { let _ = write_test_script("PRAGMA journal_mode")?; false } catch { e => e is .Io };
+            assert try { let _ = write_test_script("INSERT INTO w2_tbl VALUES(999)")?; false } catch { e => e is .Io };
+        };
+        assert !std.sys.Fs.exists("/db-wal")? && write_test_script("SELECT x FROM w2_tbl")? == "222\n";
+        std.sys.Fs.remove("/db")?;
+    }
+
+    // 4. Sidecar coverage (`SidecarsZero`: main `/db` has real `inode != 0`, sidecars `/db-*` return `inode == 0`):
+    // 4a. Absent `/db` + preexisting sidecars fail closed BEFORE `CreateNew` (never creating `/db`):
+    std.sys.Fs.write("/db-shm", [0u8])?;
+    provide { MissingIdFs } {
+        MissingIdCtrl.configure(IdMask.SidecarsZero { dev: 77 }, IdRace.None);
+        assert try { let _ = write_test_script("CREATE TABLE t(x INT)")?; false } catch { e => e is .Busy };
+        assert try { let _ = write_test_script("PRAGMA journal_mode")?; false } catch { e => e is .Busy };
+    };
+    assert !std.sys.Fs.exists("/db")?;
+    std.sys.Fs.remove("/db-shm")?;
+
+    std.sys.Fs.write("/db-journal", [1u8])?;
+    provide { MissingIdFs } {
+        MissingIdCtrl.configure(IdMask.SidecarsZero { dev: 77 }, IdRace.None);
+        assert try { let _ = write_test_script("CREATE TABLE t(x INT)")?; false } catch { e => e is .Unsupported };
+    };
+    assert !std.sys.Fs.exists("/db")?;
+    std.sys.Fs.remove("/db-journal")?;
+
+    std.sys.Fs.write("/db-wal", zero_image(32))?;
+    provide { MissingIdFs } {
+        MissingIdCtrl.configure(IdMask.SidecarsZero { dev: 77 }, IdRace.None);
+        assert try { let _ = write_test_script("CREATE TABLE t(x INT)")?; false } catch { e => e is .Corrupt };
+    };
+    assert !std.sys.Fs.exists("/db")?;
+    std.sys.Fs.remove("/db-wal")?;
+
+    // Preexisting 0-byte `-journal` or 0-byte `-wal` with `inode == 0` cannot be pinned across CreateNew -> fails `Io` before creating `/db`.
+    std.sys.Fs.write("/db-journal", [])?;
+    provide { MissingIdFs } {
+        MissingIdCtrl.configure(IdMask.SidecarsZero { dev: 77 }, IdRace.None);
+        assert try { let _ = write_test_script("CREATE TABLE t(x INT)")?; false } catch { e => e is .Io };
+        assert try { let _ = write_test_script("PRAGMA journal_mode")?; false } catch { e => e is .Io };
+    };
+    assert !std.sys.Fs.exists("/db")?;
+    std.sys.Fs.remove("/db-journal")?;
+
+    std.sys.Fs.write("/db-wal", [])?;
+    std.sys.Fs.write("/stage-wal", [])?;
+    provide { MissingIdFs } {
+        MissingIdCtrl.configure(IdMask.SidecarsZero { dev: 77 }, IdRace.ReplaceWalOnOpen);
+        assert try { let _ = write_test_script("CREATE TABLE t(x INT)")?; false } catch { e => e is .Io };
+    };
+    assert !std.sys.Fs.exists("/db")?;
+    std.sys.Fs.remove("/db-wal")?;
+    std.sys.Fs.remove("/stage-wal")?;
+
+    // 4b. Newly created `/db-wal` in `open_log` when `/db` has real `inode != 0` and `/db-wal` returns `inode == 0`:
+    //     `verify_locked_path("/db-wal", fd)` fails `Error.Io` before writing any WAL frames.
+    assert write_test_script("PRAGMA journal_mode=WAL")? == "wal\n";
+    provide { MissingIdFs } {
+        MissingIdCtrl.configure(IdMask.SidecarsZero { dev: 77 }, IdRace.None);
+        assert try { let _ = write_test_script("CREATE TABLE t(x INT); INSERT INTO t VALUES(1)")?; false } catch { e => e is .Io };
+    };
+    assert std.sys.Fs.read("/db-wal")?.len() == 0u64;
+    // The index name was created before its identity could be verified; missing
+    // identity fails closed and never authorizes unlinking the SHM.
+    assert std.sys.Fs.exists("/db-shm")?;
+    std.sys.Fs.remove("/db-shm")?;
+    std.sys.Fs.remove("/db-wal")?;
+    std.sys.Fs.remove("/db")?;
+
+    // 4c. Existing committed WAL `/db` + sidecars (`-shm`, `-journal`, and `0` / `16` / `>=32`-byte `-wal`) under `SidecarsZero`:
+    assert write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE base_t(x INT); INSERT INTO base_t VALUES(500)")? == "wal\n";
+    let saved_wal: Vec<u8> = std.sys.Fs.read("/db-wal")?;
+    assert saved_wal.len() >= WAL_HEADER_LEN;
+
+    // Live/committed `>= 32B` `-wal` with `inode == 0` (+ competing replacement) fails `Error.Io` on read and write without corrupting `/db` or `/db-wal`.
+    std.sys.Fs.write("/stage-wal", saved_wal)?;
+    provide { MissingIdFs } {
+        MissingIdCtrl.configure(IdMask.SidecarsZero { dev: 77 }, IdRace.ReplaceWalOnOpen);
+        assert try { let _ = write_test_script("SELECT x FROM base_t")?; false } catch { e => e is .Io };
+    };
+    provide { MissingIdFs } {
+        MissingIdCtrl.configure(IdMask.SidecarsZero { dev: 77 }, IdRace.None);
+        assert try { let _ = write_test_script("INSERT INTO base_t VALUES(501)")?; false } catch { e => e is .Io };
+    };
+    assert write_test_script("SELECT x FROM base_t")? == "500\n";
+
+    // Checkpoint `/db` so main file holds `500`, then test `0`-byte `-wal`, `16`-byte `-wal`, `0`-byte `-journal`, and `-shm` under `SidecarsZero`.
+    assert write_test_script("PRAGMA wal_checkpoint(TRUNCATE)")? == "0\t0\t0\n";
+    for wal_stub in [zero_image(0), zero_image(16)] {
+        std.sys.Fs.write("/db-wal", wal_stub)?;
+        provide { MissingIdFs } {
+            MissingIdCtrl.configure(IdMask.SidecarsZero { dev: 77 }, IdRace.None);
+            assert try { let _ = write_test_script("SELECT x FROM base_t")?; false } catch { e => e is .Io };
+            assert try { let _ = write_test_script("INSERT INTO base_t VALUES(502)")?; false } catch { e => e is .Io };
+        };
+    }
+    std.sys.Fs.remove("/db-wal")?;
+
+    std.sys.Fs.write("/db-journal", [])?;
+    provide { MissingIdFs } {
+        MissingIdCtrl.configure(IdMask.SidecarsZero { dev: 77 }, IdRace.None);
+        assert try { let _ = write_test_script("SELECT x FROM base_t")?; false } catch { e => e is .Io };
+        assert try { let _ = write_test_script("INSERT INTO base_t VALUES(502)")?; false } catch { e => e is .Io };
+    };
+    std.sys.Fs.remove("/db-journal")?;
+
+    std.sys.Fs.write("/db-shm", zero_image(128))?;
+    provide { MissingIdFs } {
+        MissingIdCtrl.configure(IdMask.SidecarsZero { dev: 77 }, IdRace.None);
+        assert try { let _ = write_test_script("SELECT x FROM base_t")?; false } catch { e => e is .Io };
+        assert try { let _ = write_test_script("INSERT INTO base_t VALUES(502)")?; false } catch { e => e is .Io };
+    };
+    std.sys.Fs.remove("/db-shm")?;
+    assert write_test_script("SELECT x FROM base_t")? == "500\n";
+    std.sys.Fs.remove("/db")?;
+}
+
+test "nb1: missing inode=0 identity fails closed across create, open, replacement and sidecars while preserving MemFs/SimFs dev=0" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: 0 };
+    // Unknown inode=0 never matches even when kind and dev match.
+    assert !same_regular_file(
+        std.sys.Stat { kind: .File, len: 0, modified: ts, inode: 0, dev: 0 },
+        std.sys.Stat { kind: .File, len: 0, modified: ts, inode: 0, dev: 0 },
+    );
+    assert !same_regular_file(
+        std.sys.Stat { kind: .File, len: 0, modified: ts, inode: 0, dev: 77 },
+        std.sys.Stat { kind: .File, len: 8192, modified: ts, inode: 0, dev: 77 },
+    );
+    assert !same_regular_file(
+        std.sys.Stat { kind: .File, len: 0, modified: ts, inode: 42, dev: 77 },
+        std.sys.Stat { kind: .File, len: 0, modified: ts, inode: 0, dev: 77 },
+    );
+    // Legitimate MemFs/SimFs (`dev == 0`, `inode != 0`) and host `SystemFs` (`dev != 0`, `inode != 0`) match iff regular file + `(dev, inode)` match.
+    assert same_regular_file(
+        std.sys.Stat { kind: .File, len: 0, modified: ts, inode: 42, dev: 0 },
+        std.sys.Stat { kind: .File, len: 4096, modified: ts, inode: 42, dev: 0 },
+    );
+    assert !same_regular_file(
+        std.sys.Stat { kind: .File, len: 0, modified: ts, inode: 42, dev: 0 },
+        std.sys.Stat { kind: .File, len: 0, modified: ts, inode: 43, dev: 0 },
+    );
+    assert same_regular_file(
+        std.sys.Stat { kind: .File, len: 0, modified: ts, inode: 42, dev: 5 },
+        std.sys.Stat { kind: .File, len: 0, modified: ts, inode: 42, dev: 5 },
+    );
+    assert !same_regular_file(
+        std.sys.Stat { kind: .File, len: 0, modified: ts, inode: 42, dev: 5 },
+        std.sys.Stat { kind: .File, len: 0, modified: ts, inode: 42, dev: 6 },
+    );
+    assert !same_regular_file(
+        std.sys.Stat { kind: .Dir, len: 0, modified: ts, inode: 42, dev: 5 },
+        std.sys.Stat { kind: .Dir, len: 0, modified: ts, inode: 42, dev: 5 },
+    );
+
+    provide { std.sys.MemFs, MissingIdMem } {
+        verify_missing_identity_suite()?;
+    }
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs, MissingIdMem } {
+        verify_missing_identity_suite()?;
+    } }
+}
+
+test "file identity requires a known complete number on the same volume, independent of size" {
+    let a = std.sys.Stat {
+        kind: .File, len: 1, modified: std.time.Timestamp { ns: 0 },
+        dev: 0x1234_5678_90ab_cdef, inode: 0, inode_hi: 0xffff_ffff_ffff_ffff,
+    }
+    let b = a
+    b.len = 80
+    assert same_regular_file(a, b)
+    b.dev = 0x90ab_cdef
+    assert !same_regular_file(a, b)
+    b = a
+    b.inode_hi -= 1
+    assert !same_regular_file(a, b)
+    a.inode = 32
+    b.inode = 32
+    assert !same_regular_file(a, b)
+    b = a
+    b.inode = 33
+    assert !same_regular_file(a, b)
+    b = a
+    b.kind = .Symlink
+    assert !same_regular_file(a, b)
+    b = a
+    b.inode = 0
+    b.inode_hi = 0
+    assert !has_file_identity(b)
+    assert !same_regular_file(a, b)
+    assert !same_regular_file(b, b)
+}
+
+test "high-only file numbers survive reopen and an upper-word swap refuses the locked name" {
+    provide { std.sys.MemFs, MissingIdMem } {
+        provide { MissingIdFs } {
+            MissingIdCtrl.configure(.HighOnly, .None)
+            assert write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(42)")? == "wal\n"
+            assert write_test_script("SELECT x FROM t")? == "42\n"
+            MissingIdCtrl.configure(.DifferentHigh, .None)
+            assert (try write_test_script("SELECT * FROM t")) is .Err
+            assert try { let _ = write_test_script("DELETE FROM t")?; false } catch { e => e is .Busy }
+            MissingIdCtrl.configure(.HighOnly, .None)
+            assert write_test_script("PRAGMA wal_checkpoint(TRUNCATE); SELECT x FROM t")? == "0\t0\t0\n42\n"
+        }
+    }
+}
+
+test "local PRAGMAs, empty pages, setting rollback and all checkpoint modes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/db", [])?
+        assert write_test_script("PRAGMA page_count; PRAGMA page_size; PRAGMA schema_version; PRAGMA main.encoding")? == "0\n4096\n0\nUTF-8\n"
+        assert write_test_script("PRAGMA main.synchronous(1); PRAGMA synchronous; PRAGMA wal_autocheckpoint(-1); PRAGMA wal_autocheckpoint")? == "1\n0\n0\n"
+        assert std.sys.Fs.read("/db")?.len() == 0
+        assert write_test_script("PRAGMA journal_mode('wal'); PRAGMA user_version=-7; PRAGMA application_id=44; BEGIN; PRAGMA user_version=9; PRAGMA user_version; ROLLBACK; PRAGMA user_version")? == "wal\n9\n-7\n"
+        let len = std.sys.Fs.read("/db-wal")?.len()
+        for kind in ["PASSIVE", "FULL", "RESTART"] {
+            let output = write_test_script("PRAGMA main.wal_checkpoint($kind); PRAGMA application_id")?
+            assert output == "0\t2\t2\n44\n"
+            assert std.sys.Fs.read("/db-wal")?.len() == len
+        }
+        assert write_test_script("PRAGMA wal_checkpoint(RESTART); PRAGMA user_version=10; PRAGMA wal_checkpoint; PRAGMA user_version")? == "0\t2\t2\n0\t1\t1\n10\n"
+        assert write_test_script("PRAGMA wal_checkpoint=TRUNCATE")? == "0\t0\t0\n"
+        assert std.sys.Fs.read("/db-wal")?.len() == 0
+    }
+}
+
+test "ignored composite collisions preserve every row and issue no commit or header" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE w(a INT, b TEXT, c INT UNIQUE, PRIMARY KEY(a,a DESC,b COLLATE NOCASE,b COLLATE RTRIM)) WITHOUT ROWID; INSERT INTO w VALUES (1,'x',11),(2,'y',22)")?
+        let before = std.sys.Fs.read("/db")?
+        assert write_test_script_header("UPDATE OR IGNORE w SET a=1,b='x' WHERE a=2 RETURNING c; SELECT c FROM w WHERE 0")? == ""
+        let after = std.sys.Fs.read("/db")?
+        assert after.view_of().eq(before.view_of())
+        assert write_test_script("SELECT a,b,c FROM w INDEXED BY sqlite_autoindex_w_1")? == "1\tx\t11\n2\ty\t22\n"
+        assert write_test_script("SELECT c FROM w INDEXED BY sqlite_autoindex_w_2")? == "11\n22\n"
+    }
+}
+
+test "transaction: sparse integer indexes keep duplicate rowids in order across edits" {
+    provide { std.sys.MemFs } {
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER); CREATE INDEX ix ON t(k DESC); BEGIN; INSERT INTO t VALUES "
+        for i in 0..129u64 {
+            if i != 0 { sql.push(",") }
+            let k = (i % 4).to_i64() * 1_000_000_000 - 2_000_000_000
+            sql.push("($i,$k,0)")
+        }
+        sql.push("; COMMIT")
+        let _ = write_test_script(sql)?
+        // These queries re-open the physical index, including its implicit
+        // rowid suffix, rather than reading the in-memory transaction.
+        assert write_test_script("SELECT id FROM t INDEXED BY ix WHERE k=-1000000000 LIMIT 4")? == "1\n5\n9\n13\n"
+        assert write_test_script("BEGIN; UPDATE t SET k=0 WHERE k=-1000000000; DELETE FROM t WHERE k=1000000000; UPDATE t SET v=v+1 WHERE k=0; COMMIT; SELECT count(*),sum(v) FROM t")? == "97\t64\n"
+        assert write_test_script("SELECT id FROM t INDEXED BY ix WHERE k=0 LIMIT 5")? == "1\n2\n5\n6\n9\n"
+    }
+}
+
+test "transaction: equality probes exclude nulls and keep signed extremes distinct" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER); CREATE INDEX ix ON t(k); INSERT INTO t VALUES(1,NULL),(2,9223372036854775807),(3,-9223372036854775808),(4,9223372036854775807),(5,NULL)")?
+        assert write_test_script("DELETE FROM t WHERE k=9223372036854775807 RETURNING id")? == "2\n4\n"
+        assert write_test_script("SELECT id,k FROM t ORDER BY id")? == "1\t\n3\t-9223372036854775808\n5\t\n"
+    }
+}
+
+test "transaction: wide integer indexes fall back before packing rank and row position" {
+    provide { std.sys.MemFs } {
+        // Enough rows to take the sparse-integer path and cross index pages.
+        // No NULL on the first pass: the full signed span must reject packing.
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER); CREATE INDEX ix ON t(k DESC); INSERT INTO t VALUES (1,9223372036854775807),(2,-9223372036854775808)"
+        for i in 3..643u64 {
+            let k = i % 13
+            sql.push(",($i,$k)")
+        }
+        sql.push(",(643,9223372036854775807),(644,-9223372036854775808)")
+        let _ = write_test_script(sql)?
+        assert write_test_script("SELECT id FROM t INDEXED BY ix WHERE k=9223372036854775807")? == "1\n643\n"
+        assert write_test_script("UPDATE t SET k=NULL WHERE k=9223372036854775807 RETURNING id")? == "1\n643\n"
+        assert write_test_script("SELECT id FROM t INDEXED BY ix WHERE k=-9223372036854775808")? == "2\n644\n"
+        assert write_test_script("BEGIN; UPDATE t SET k=99 WHERE k=-9223372036854775808; DELETE FROM t WHERE k=99 RETURNING id; COMMIT")? == "2\n644\n"
+        assert write_test_script("SELECT count(*),count(k) FROM t INDEXED BY ix")? == "642\t640\n"
+    }
+}
+
+test "transaction: one inline update commits just its leaf, which carries the commit size" {
+    provide { std.sys.MemFs } {
+        let sql = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,k INTEGER,v TEXT CHECK(v!='bad')); CREATE INDEX ix ON t(k,id); INSERT INTO t VALUES (1,1,'one')"
+        for i in 2..501u64 { sql.push(",($i,$i,'old')") }
+        sql.push("; PRAGMA wal_checkpoint(TRUNCATE)")
+        let _ = write_test_script(sql)?
+        let before = std.sys.Fs.read("/db")?
+        assert write_test_script("BEGIN; UPDATE t SET v='new' WHERE id=364 RETURNING v; COMMIT")? == "new\n"
+        let wal = std.sys.Fs.read("/db-wal")?
+        assert wal.len() == 32 + 24 + 512
+        assert be32(wal.view_of(), 32)? > 1
+        assert be32(wal.view_of(), 36)? * 512 == before.len()
+        let main = std.sys.Fs.read("/db")?
+        assert main.view_of().eq(before.view_of())
+        assert write_test_script("SELECT v FROM t INDEXED BY ix WHERE k=364")? == "new\n"
+        assert write_test_script("BEGIN; UPDATE t SET v='one' WHERE rowid=364; ROLLBACK")? == ""
+        assert (try write_test_script("UPDATE t SET v='bad' WHERE id=364 RETURNING id")).ok() is .None
+        assert write_test_script("UPDATE t SET v='not' WHERE id=777")? == ""
+        let untouched = std.sys.Fs.read("/db-wal")?
+        assert untouched.view_of().eq(wal.view_of())
+        assert write_test_script("SELECT v FROM t WHERE id=364")? == "new\n"
+        let _ = write_test_script("PRAGMA wal_checkpoint(TRUNCATE)")?
+        let after = std.sys.Fs.read("/db")?
+        assert after.len() == before.len()
+        let changed: u64 = 0
+        for i in 0..(before.len()/512) {
+            let at = i * 512
+            if !before.view_of()[at..(at + 512)].eq(after.view_of()[at..(at + 512)]) { changed += 1 }
+        }
+        assert changed == 1
+    }
+}
+
+test "transaction: growing records, other edits and restored savepoints rebuild consistently" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); CREATE INDEX ix ON t(a, b DESC); INSERT INTO t VALUES (1,2,3,127),(2,2,4,42); PRAGMA wal_checkpoint(TRUNCATE)")?
+        let _ = write_test_script("UPDATE t SET v=v+1 WHERE id=1; UPDATE t SET b=5 WHERE id=2")?
+        assert write_test_script("SELECT id,v FROM t INDEXED BY ix WHERE a=2")? == "2\t42\n1\t128\n"
+        let _ = write_test_script("BEGIN; UPDATE t SET v=129 WHERE id=1; SAVEPOINT x; UPDATE t SET v=130 WHERE id=1; ROLLBACK TO x; COMMIT")?
+        assert write_test_script("SELECT v FROM t WHERE id=1")? == "129\n"
+        let _ = write_test_script("BEGIN; UPDATE t SET v=130 WHERE id=1; UPDATE t SET v=41 WHERE id=2; COMMIT")?
+        assert write_test_script("SELECT id,v FROM t ORDER BY id")? == "1\t130\n2\t41\n"
+        let _ = write_test_script("BEGIN; UPDATE t SET v=131 WHERE id=1; PRAGMA user_version=51; COMMIT")?
+        assert write_test_script("PRAGMA user_version; SELECT v FROM t WHERE id=1")? == "51\n131\n"
+    }
+}
+
+/// The page stock SQLite 3.54 writes for `PRAGMA page_size=512; VACUUM;` on a
+/// new file: schema format 0, text encoding 0, 12 reserved bytes, empty leaf.
+priv fn unformatted_512() -> Vec<u8> {
+    let page: Vec<u8> = []
+    page.push_bytes(b"SQLite format 3\x00\x02\x00\x01\x01\x0c@  \x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00.\x99\xb0\x0d\x00\x00\x00\x00\x01\xf4")
+    while page.len() < 512 { page.push(0) }
+    page
+}
+
+test "transaction: the first CREATE TABLE formats an empty stock 512-byte database and its schema row spills off page 1" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/db", unformatted_512())?
+        // A rolled-back CREATE leaves the file unformatted, as stock does.
+        assert write_test_script("BEGIN; CREATE TABLE a(x); ROLLBACK")? == ""
+        let kept: Vec<u8> = std.sys.Fs.read("/db")?
+        let stock = unformatted_512()
+        assert kept.view_of().eq(stock.view_of())
+        let sql = "CREATE TABLE wide(c0 TEXT"
+        for i in 1..42 { sql = "$sql,c$i TEXT" }
+        sql = "$sql)"
+        assert write_test_script(sql)? == ""
+        // Stock's result: format 4, UTF-8, cookie 2, and a 410-byte schema
+        // cell that no longer fits beside page 1's header, so page 1 becomes
+        // an interior page over one leaf (3 pages).
+        let main: Vec<u8> = std.sys.Fs.read("/db")?
+        assert main.len() == 1536
+        assert be32(main.view_of(), 28)? == 3
+        assert be32(main.view_of(), 40)? == 2
+        assert be32(main.view_of(), 44)? == 4
+        assert be32(main.view_of(), 56)? == SQLITE_TEXT_UTF8
+        assert main[100] == PAGE_INTERIOR_TABLE
+        // A new writer admits the whole graph and reads the row back.
+        assert write_test_script("INSERT INTO wide(c0, c41) VALUES('a', 'z'); SELECT c0, c41 FROM wide; SELECT length(sql), rootpage FROM sqlite_schema")? == "a\tz\n386\t2\n"
+        assert write_test_script("CREATE TABLE more(x); SELECT count(*) FROM sqlite_schema; PRAGMA page_count")? == "2\n4\n"
+    }
+}
+
+test "transaction: PRAGMA journal_mode=WAL keeps synchronous at 2 until the first page access, as stock" {
+    provide { std.sys.MemFs } {
+        // Apple's SQLite adopts synchronous=1 for WAL when it next reads
+        // page 1; other builds stay at 2.
+        let wal = if std.os.macos() { "1" } else { "2" }
+        // A database without pages takes the WAL level at once.
+        assert write_test_script("PRAGMA journal_mode=WAL; PRAGMA synchronous")? == "wal\n$wal\n"
+        assert write_test_script("PRAGMA journal_mode=DELETE; CREATE TABLE t(v); PRAGMA synchronous")? == "delete\n2\n"
+        assert write_test_script("PRAGMA journal_mode=DELETE; PRAGMA synchronous; PRAGMA journal_mode=WAL; PRAGMA synchronous; PRAGMA wal_checkpoint; PRAGMA synchronous; PRAGMA page_count; PRAGMA synchronous; PRAGMA journal_mode=DELETE; PRAGMA synchronous")? ==
+            "delete\n2\nwal\n2\n0\t0\t0\n$wal\n2\n$wal\ndelete\n2\n"
+        // Reads with a table, checkpoints, DML and an immediate BEGIN are page
+        // accesses; constant SELECTs and connection settings are not.
+        assert write_test_script("PRAGMA journal_mode=WAL; SELECT 1; PRAGMA synchronous; SELECT count(*) FROM t; PRAGMA synchronous")? == "wal\n1\n2\n0\n$wal\n"
+        assert write_test_script("PRAGMA journal_mode=DELETE; PRAGMA journal_mode=WAL; INSERT INTO t VALUES(1); PRAGMA synchronous")? == "delete\nwal\n$wal\n"
+        assert write_test_script("PRAGMA journal_mode=DELETE; PRAGMA journal_mode=WAL; BEGIN IMMEDIATE; PRAGMA synchronous; COMMIT")? == "delete\nwal\n$wal\n"
+        // An existing WAL opens at the WAL level; an explicit level survives switches.
+        assert write_test_script("PRAGMA synchronous")? == "$wal\n"
+        assert write_test_script("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL; SELECT count(*) FROM t; PRAGMA synchronous")? == "delete\nwal\n1\n2\n"
+    }
+}
+
+test "transaction: failed CREATE UNIQUE INDEX rolls back its schema row in BEGIN and Auto" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?
+        let s = write_session("/db", "/")?
+        defer close_session(move s)
+        let out = Output.memory()
+        defer out.release()
+        let _ = execute_one(mut s, "BEGIN", false, mut out)?
+        let _ = execute_one(mut s, "INSERT INTO t VALUES(1,'dup'),(2,'dup')", false, mut out)?
+        let bad = try execute_one(mut s, "CREATE UNIQUE INDEX idx ON t(v)", false, mut out)
+        assert bad is .Err(.Constraint)
+        assert in_transaction(s.pager)
+        let _ = execute_one(mut s, "INSERT INTO t VALUES(3,'ok')", false, mut out)?
+        let _ = execute_one(mut s, "COMMIT", false, mut out)?
+        out.buf.clear()
+        let _ = execute_one(mut s, "SELECT id,v FROM t ORDER BY id", false, mut out)?
+        assert std.text.from_utf8_slice(out.buf.view_of())? == "1\tdup\n2\tdup\n3\tok\n"
+        out.buf.clear()
+        let _ = execute_one(mut s, "SELECT count(*) FROM sqlite_schema WHERE name='idx'", false, mut out)?
+        assert std.text.from_utf8_slice(out.buf.view_of())? == "0\n"
+        let auto_bad = try execute_one(mut s, "CREATE UNIQUE INDEX idx2 ON t(v)", false, mut out)
+        assert auto_bad is .Err(.Constraint)
+        assert !in_transaction(s.pager)
+        out.buf.clear()
+        let _ = execute_one(mut s, "SELECT count(*) FROM sqlite_schema WHERE name='idx2'", false, mut out)?
+        assert std.text.from_utf8_slice(out.buf.view_of())? == "0\n"
+        let _ = execute_one(mut s, "CREATE INDEX ok_idx ON t(v)", false, mut out)?
+        assert !in_transaction(s.pager)
+        out.buf.clear()
+        let _ = execute_one(mut s, "SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='t'", false, mut out)?
+        assert std.text.from_utf8_slice(out.buf.view_of())? == "ok_idx\n"
+        out.buf.clear()
+        let _ = execute_one(mut s, "SELECT count(*),sum(length(v)) FROM t", false, mut out)?
+        assert std.text.from_utf8_slice(out.buf.view_of())? == "3\t8\n"
+    }
+}
+
+test "transaction: shallow 1000x savepoint rollback keeps catalog, layout and trigger cache valid" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); CREATE TABLE log(x INT); CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.v); END")?
+        let s = write_session("/db", "/")?
+        defer close_session(move s)
+        let out = Output.memory()
+        defer out.release()
+        let _ = execute_one(mut s, "BEGIN", false, mut out)?
+        let _ = execute_one(mut s, "INSERT INTO t VALUES(1, 10)", false, mut out)?
+        let cats = s.pager.observed.catalogs
+        let layout = s.layout
+        let epoch = s.pager.schema_epoch
+        let units = s.rules.cache.units.len()
+        assert units == 1
+        for i in 0..1000 {
+            let _ = execute_one(mut s, "SAVEPOINT sp", false, mut out)?
+            let _ = execute_one(mut s, "INSERT INTO t VALUES(${i + 2}, $i)", false, mut out)?
+            let _ = execute_one(mut s, "ROLLBACK TO sp", false, mut out)?
+            let _ = execute_one(mut s, "RELEASE sp", false, mut out)?
+        }
+        assert s.pager.observed.catalogs == cats
+        assert s.layout == layout
+        assert s.pager.schema_epoch == epoch
+        assert s.rules.cache.units.len() == units
+        assert s.pager.edits.named_marks == 0 && s.pager.edits.levels.len() == 1
+        let _ = execute_one(mut s, "SAVEPOINT keep", false, mut out)?
+        let _ = execute_one(mut s, "INSERT INTO t VALUES(2000, 90)", false, mut out)?
+        let _ = execute_one(mut s, "RELEASE keep", false, mut out)?
+        let _ = execute_one(mut s, "COMMIT", false, mut out)?
+        out.buf.clear()
+        let _ = execute_one(mut s, "SELECT count(*), sum(v) FROM t", false, mut out)?
+        assert std.text.from_utf8_slice(out.buf.view_of())? == "2\t100\n"
+        out.buf.clear()
+        let _ = execute_one(mut s, "SELECT count(*), sum(x) FROM log", false, mut out)?
+        assert std.text.from_utf8_slice(out.buf.view_of())? == "2\t100\n"
+    }
+}
+
+test "transaction: deep savepoint index, duplicates, case folding, statement marks and cap" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        let s = write_session("/db", "/")?
+        defer close_session(move s)
+        let out = Output.memory()
+        defer out.release()
+        let _ = execute_one(mut s, "BEGIN", false, mut out)?
+        // Push 200 internal statement marks interleaved with 64 named marks.
+        for _ in 0..10 { let _ = push_mark(mut s.pager, .Statement)? }
+        let d0 = push_mark(mut s.pager, .Named("dup"))?
+        let m1 = LevelId { raw: 0 }
+        for i in 1..20 {
+            let mk = push_mark(mut s.pager, .Named("m$i"))?
+            if i == 1 { m1 = mk }
+            for _ in 0..5 { let _ = push_mark(mut s.pager, .Statement)? }
+        }
+        assert s.pager.edits.named_heads.len() == VS_NAME_BUCKETS
+        let d1 = push_mark(mut s.pager, .Named("DUP"))?
+        for i in 21..63 {
+            let _ = push_mark(mut s.pager, .Named("m$i"))?
+            for _ in 0..3 { let _ = push_mark(mut s.pager, .Statement)? }
+        }
+        let d2 = push_mark(mut s.pager, .Named("dUp"))?
+        assert s.pager.edits.named_marks == 64 && s.pager.edits.levels.len() > 250
+        let lvl_at_cap = s.pager.edits.levels.len()
+        assert (try push_mark(mut s.pager, .Named("overflow"))) is .Err(.ResourceLimit)
+        assert s.pager.edits.named_marks == 64 && s.pager.edits.levels.len() == lvl_at_cap
+        assert mark_named(s.pager, "dup")? == d2 && mark_named(s.pager, "M1")? == m1
+        assert (try mark_named(s.pager, "missing")) is .Err(.Transaction)
+        // ROLLBACK TO d1 keeps d1 on the stack while popping d2 and younger marks.
+        rollback_to(mut s.pager, d1)?
+        assert s.pager.edits.named_marks == 21 && s.pager.edits.levels.len() == d1.raw.to_u64() + 1
+        assert mark_named(s.pager, "DUP")? == d1
+        assert (try mark_named(s.pager, "m21")) is .Err(.Transaction)
+        // RELEASE d1 removes d1 itself so lookup falls back to outer d0.
+        assert release_to(mut s.pager, d1)? is .Continue
+        assert s.pager.edits.named_marks == 20 && mark_named(s.pager, "dUp")? == d0
+        // Re-pushing works after freeing slots below the cap.
+        let _ = execute_one(mut s, "SAVEPOINT again", false, mut out)?
+        assert s.pager.edits.named_marks == 21
+        assert release_to(mut s.pager, mark_named(s.pager, "AGAIN")?)? is .Continue
+        assert s.pager.edits.named_marks == 20
+        let _ = execute_one(mut s, "ROLLBACK", false, mut out)?
+        assert s.pager.edits.named_marks == 0 && s.pager.edits.named_heads.len() == 0 && s.pager.edits.levels.len() == 0
+        // COMMIT with open indexed savepoints also clears counters and index cleanly.
+        let _ = execute_one(mut s, "BEGIN", false, mut out)?
+        for i in 0..30 { let _ = execute_one(mut s, "SAVEPOINT c$i", false, mut out)? }
+        assert s.pager.edits.named_marks == 30 && s.pager.edits.named_heads.len() == VS_NAME_BUCKETS
+        let _ = execute_one(mut s, "COMMIT", false, mut out)?
+        assert s.pager.edits.named_marks == 0 && s.pager.edits.named_heads.len() == 0 && s.pager.edits.levels.len() == 0
+    }
+}
+
+test "transaction: savepoint rollback across DDL invalidates catalog, layout and trigger cache" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); CREATE TABLE log(x INT); CREATE TRIGGER trig_a AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.v); END")?
+        let st = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
+        let run = try {
+            let _ = db.exec("BEGIN")?
+            st.bind(1, .Int(1))?; st.bind(2, .Int(10))?
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+            assert db.session.rules.cache.units.len() == 1
+            let _ = db.exec("SAVEPOINT s; DROP TRIGGER trig_a; CREATE TABLE extra(a INT); CREATE TRIGGER trig_b AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.v * 10); END")?
+            let before_layout = db.session.layout
+            let before_epoch = db.session.pager.schema_epoch
+            st.bind(1, .Int(2))?; st.bind(2, .Int(7))?
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+            assert connection_int(mut db, "SELECT sum(x) FROM log")? == 80
+            let _ = db.exec("ROLLBACK TO s")?
+            assert db.session.layout != before_layout
+            assert db.session.pager.schema_epoch != before_epoch
+            assert db.session.rules.cache.units.len() == 0
+            assert (try db.exec("SELECT count(*) FROM extra")) is .Err(.NotFound)
+            // Original trigger trig_a is restored and trig_b is gone.
+            st.bind(1, .Int(3))?; st.bind(2, .Int(5))?
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+            assert connection_int(mut db, "SELECT sum(x) FROM log")? == 15
+            // A subsequent data-only ROLLBACK TO the same savepoint s does not re-invalidate.
+            let layout2 = db.session.layout
+            let epoch2 = db.session.pager.schema_epoch
+            let cats2 = db.session.pager.observed.catalogs
+            let _ = db.exec("ROLLBACK TO s")?
+            assert db.session.layout == layout2 && db.session.pager.schema_epoch == epoch2 && db.session.pager.observed.catalogs == cats2
+            let _ = db.exec("RELEASE s")?
+            // Nested DDL across two savepoints unwinds cleanly one level at a time.
+            let _ = db.exec("SAVEPOINT outer_sp; CREATE TABLE a(x); SAVEPOINT inner_sp; CREATE TABLE b(x); ROLLBACK TO inner_sp")?
+            assert (try db.exec("SELECT count(*) FROM b")) is .Err(.NotFound)
+            assert connection_int(mut db, "SELECT count(*) FROM a")? == 0
+            let _ = db.exec("ROLLBACK TO outer_sp; RELEASE outer_sp; COMMIT")?
+            assert (try db.exec("SELECT count(*) FROM a")) is .Err(.NotFound)
+            assert connection_int(mut db, "SELECT sum(x) FROM log")? == 10
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "transaction: read-only savepoints preserve cap, duplicates and index cleanup" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(x INT); INSERT INTO t VALUES(42)")?
+        let s = read_session(acquire("/db", .Reader, "")?)?
+        defer close_session(move s)
+        let out = Output.memory()
+        defer out.release()
+        let _ = execute_one(mut s, "BEGIN", false, mut out)?
+        let _ = execute_one(mut s, "SAVEPOINT ro0", false, mut out)?
+        for i in 1..30 { let _ = execute_one(mut s, "SAVEPOINT ro$i", false, mut out)? }
+        assert s.pager.edits.named_marks == 30 && s.pager.edits.named_heads.len() == VS_NAME_BUCKETS
+        let _ = execute_one(mut s, "SAVEPOINT RO0", false, mut out)?
+        assert s.pager.edits.named_marks == 31
+        let _ = execute_one(mut s, "ROLLBACK TO ro0", false, mut out)?
+        assert s.pager.edits.named_marks == 31
+        let _ = execute_one(mut s, "RELEASE SAVEPOINT ro0", false, mut out)?
+        assert s.pager.edits.named_marks == 30
+        let _ = execute_one(mut s, "ROLLBACK TO ro10", false, mut out)?
+        assert s.pager.edits.named_marks == 11
+        let _ = execute_one(mut s, "RELEASE ro0", false, mut out)?
+        assert s.pager.edits.named_marks == 0 && in_transaction(s.pager)
+        let _ = execute_one(mut s, "COMMIT", false, mut out)?
+        assert !in_transaction(s.pager) && s.pager.edits.named_heads.len() == 0
+        // Standalone outer savepoint on a read-only connection and 64-mark cap.
+        let _ = execute_one(mut s, "SAVEPOINT o0", false, mut out)?
+        for i in 1..64 { let _ = execute_one(mut s, "SAVEPOINT o$i", false, mut out)? }
+        assert (try execute_one(mut s, "SAVEPOINT o64", false, mut out)) is .Err(.ResourceLimit)
+        assert s.pager.edits.named_marks == 64
+        let _ = execute_one(mut s, "RELEASE o0", false, mut out)?
+        assert !in_transaction(s.pager) && s.pager.edits.named_marks == 0 && s.pager.edits.named_heads.len() == 0
+    }
+}
+
+test "transaction: parse_control fast path matches full lexer on edge cases and errors" {
+    assert parse_control(b"SAVEPOINT sp1")? is .Save("sp1")
+    assert parse_control(b"  savepoint\t_A9\n\x0c")? is .Save("_A9")
+    assert parse_control(b"SAVEPOINT SAVEPOINT")? is .Save("SAVEPOINT")
+    assert parse_control(b"RELEASE sp1")? is .Release("sp1")
+    assert parse_control(b"release savepoint Sp_2 ")? is .Release("Sp_2")
+    assert parse_control(b"RELEASE SAVEPOINT SAVEPOINT")? is .Release("SAVEPOINT")
+    assert parse_control(b"ROLLBACK")? is .Rollback
+    assert parse_control(b"rollback transaction")? is .Rollback
+    assert parse_control(b"ROLLBACK TO sp1")? is .RollbackTo("sp1")
+    assert parse_control(b"ROLLBACK TO SAVEPOINT sp1")? is .RollbackTo("sp1")
+    assert parse_control(b"ROLLBACK TRANSACTION TO sp1")? is .RollbackTo("sp1")
+    assert parse_control(b"rollback transaction to savepoint TO")? is .RollbackTo("TO")
+    assert parse_control(b"BEGIN")? is .Begin(.Deferred)
+    assert parse_control(b"BEGIN TRANSACTION")? is .Begin(.Deferred)
+    assert parse_control(b"BEGIN DEFERRED TRANSACTION")? is .Begin(.Deferred)
+    assert parse_control(b"begin immediate")? is .Begin(.Immediate)
+    assert parse_control(b"BEGIN EXCLUSIVE TRANSACTION")? is .Begin(.Exclusive)
+    assert parse_control(b"COMMIT")? is .Commit
+    assert parse_control(b"COMMIT TRANSACTION")? is .Commit
+    assert parse_control(b"END")? is .Commit
+    assert parse_control(b"END TRANSACTION")? is .Commit
+    // Fallback forms: quotes, escapes, brackets, backticks, comments, $, named tx, long padding.
+    assert parse_control(b"SAVEPOINT \"a\"\"b\"")? is .Save("a\"b")
+    assert parse_control(b"SAVEPOINT [a b]")? is .Save("a b")
+    assert parse_control(b"RELEASE `a``b`")? is .Release("a`b")
+    assert parse_control(b"ROLLBACK /* c */ TO -- note\nsp1")? is .RollbackTo("sp1")
+    assert parse_control(b"SAVEPOINT a\x24b")? is .Save("a$$b")
+    assert parse_control(b"ROLLBACK TRANSACTION txname")? is .Rollback
+    assert parse_control(b"ROLLBACK TRANSACTION txname TO sp")? is .RollbackTo("sp")
+    assert parse_control(b"BEGIN TRANSACTION txname")? is .Begin(.Deferred)
+    let pad = std.bytes.Bytes.new()
+    for _ in 0..270 { pad.push_byte(' ') }
+    pad.push_bytes(b"SAVEPOINT long_ok")
+    assert parse_control(pad.view_of())? is .Save("long_ok")
+    // Invalid syntax and trailing tokens keep exact byte offsets from the full parser.
+    assert (try parse_control(b"")) is .Err(.Sql { at: 0 })
+    assert (try parse_control(b"   ")) is .Err(.Sql { at: 3 })
+    assert (try parse_control(b"SAVEPOINT")) is .Err(.Sql { at: 9 })
+    assert (try parse_control(b"SAVEPOINT sp;")) is .Err(.Sql { at: 12 })
+    assert (try parse_control(b"SAVEPOINT sp extra")) is .Err(.Sql { at: 13 })
+    assert (try parse_control(b"SAVEPOINT 123")) is .Err(.Sql { at: 10 })
+    assert (try parse_control(b"SAVEPOINT x'00'")) is .Err(.Sql { at: 10 })
+    assert (try parse_control(b"RELEASE SAVEPOINT")) is .Err(.Sql { at: 17 })
+    assert (try parse_control(b"RELEASE sp extra")) is .Err(.Sql { at: 11 })
+    assert (try parse_control(b"ROLLBACK TO")) is .Err(.Sql { at: 11 })
+    assert (try parse_control(b"ROLLBACK TO SAVEPOINT")) is .Err(.Sql { at: 21 })
+    assert (try parse_control(b"ROLLBACK TO sp extra")) is .Err(.Sql { at: 15 })
+    assert (try parse_control(b"BEGIN foo")) is .Err(.Sql { at: 6 })
+    assert (try parse_control(b"COMMIT foo")) is .Err(.Sql { at: 7 })
+    assert (try parse_control(b"SAVEPOINT sp\x0b")) is .Err(.Sql { at: 12 })
+    // End-to-end quoted/bracketed/commented savepoints via execute_script.
+    provide { std.sys.MemFs } {
+        let sql = "CREATE TABLE t(x INT); BEGIN; SAVEPOINT \"My\"\"Sp\"; INSERT INTO t VALUES(1); SAVEPOINT [My\"Sp]; INSERT INTO t VALUES(2); ROLLBACK /* ok */ TO `my\"sp`; RELEASE [MY\"SP]; SELECT count(*), sum(x) FROM t; COMMIT"
+        assert write_test_script(sql)? == "1\t1\n"
+    }
+}
+
+priv fn check_savepoint_txn_state(path: [u8], enable_wal: bool) needs { std.sys.Fs } fails { Error } {
+    let db = ext_open(path, BSQLITE_OPEN_READWRITE | BSQLITE_OPEN_CREATE)?
+    defer { let _ = close_handle(db) }
+    let ch = 0i64
+    let tot = 0i64
+    let rid = 0i64
+    let txn = 9u32
+    if enable_wal { assert api_exec(db, b"PRAGMA journal_mode=WAL") == ABI_OK }
+    assert api_exec(db, b"CREATE TABLE t(x INT)") == ABI_OK
+    assert abi_db_state(db, mut ch, mut tot, mut rid, mut txn) == ABI_OK && txn == BSQLITE_TXN_NONE
+    // Empty savepoint rollback stays READ.
+    assert api_exec(db, b"BEGIN; SAVEPOINT s; ROLLBACK TO s") == ABI_OK
+    assert abi_db_state(db, mut ch, mut tot, mut rid, mut txn) == ABI_OK && txn == BSQLITE_TXN_READ
+    // Rolled-back INSERT keeps WRITE across ROLLBACK TO and RELEASE until COMMIT.
+    assert api_exec(db, b"INSERT INTO t VALUES(1); ROLLBACK TO s") == ABI_OK
+    assert abi_db_state(db, mut ch, mut tot, mut rid, mut txn) == ABI_OK && txn == BSQLITE_TXN_WRITE
+    assert api_exec(db, b"RELEASE s") == ABI_OK
+    assert abi_db_state(db, mut ch, mut tot, mut rid, mut txn) == ABI_OK && txn == BSQLITE_TXN_WRITE
+    assert api_exec(db, b"COMMIT") == ABI_OK
+    assert abi_db_state(db, mut ch, mut tot, mut rid, mut txn) == ABI_OK && txn == BSQLITE_TXN_NONE
+    // Fresh BEGIN does not inherit prior write state.
+    assert api_exec(db, b"BEGIN") == ABI_OK
+    assert abi_db_state(db, mut ch, mut tot, mut rid, mut txn) == ABI_OK && txn == BSQLITE_TXN_READ
+    // Rolled-back PRAGMA user_version keeps WRITE across ROLLBACK TO and RELEASE until ROLLBACK.
+    assert api_exec(db, b"SAVEPOINT s; PRAGMA user_version=7; ROLLBACK TO s") == ABI_OK
+    assert abi_db_state(db, mut ch, mut tot, mut rid, mut txn) == ABI_OK && txn == BSQLITE_TXN_WRITE
+    assert api_exec(db, b"RELEASE s") == ABI_OK
+    assert abi_db_state(db, mut ch, mut tot, mut rid, mut txn) == ABI_OK && txn == BSQLITE_TXN_WRITE
+    assert api_exec(db, b"ROLLBACK") == ABI_OK
+    assert abi_db_state(db, mut ch, mut tot, mut rid, mut txn) == ABI_OK && txn == BSQLITE_TXN_NONE
+    // Outer savepoint keeps WRITE after ROLLBACK TO and resets to NONE after RELEASE.
+    assert api_exec(db, b"SAVEPOINT out_sp; INSERT INTO t VALUES(2); ROLLBACK TO out_sp") == ABI_OK
+    assert abi_db_state(db, mut ch, mut tot, mut rid, mut txn) == ABI_OK && txn == BSQLITE_TXN_WRITE
+    assert api_exec(db, b"RELEASE out_sp") == ABI_OK
+    assert abi_db_state(db, mut ch, mut tot, mut rid, mut txn) == ABI_OK && txn == BSQLITE_TXN_NONE
+}
+
+test "transaction: savepoint rollback preserves WRITE txn_state across memory, DELETE, and WAL" {
+    provide { std.sys.MemFs } {
+        check_savepoint_txn_state(b":memory:", false)?
+        check_savepoint_txn_state(b"/del_txn.db", false)?
+        check_savepoint_txn_state(b"/wal_txn.db", true)?
+    }
+}

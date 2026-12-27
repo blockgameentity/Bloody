@@ -1,0 +1,435 @@
+/// `bsort`'s entry point and run wiring: one command line becomes a `-c` check, a `-m` merge,
+/// an external spill, or an in-memory sort. An `-o` that names an input never truncates a byte the
+/// run still has to read: the run either reads every input first or stages into a temp file in the
+/// temp directory and copies it into the output in place once every input is closed, preserving
+/// the output's inode, permissions, hardlinks, and symlink target.
+namespace bsort
+
+/// The smallest single input the zero-copy map path takes (1 MiB: below it one `read` and the
+/// per-line scan cost less than a mapping and its page faults).
+priv const main_MMAP_MIN: u64 = 1_048_576
+
+/// GNU `sort`'s exit status for a usage or I/O error (`0` is success, `1` an unsorted input).
+priv const main_EXIT_FAULT: u8 = 2
+
+/// Chunk size (256 KiB) for copying a staged temp output into an overlapping `-o` file in place.
+priv const main_COPY_CHUNK: u64 = 262_144
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.os.Libc,
+        DarwinMemSys,
+        std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        provide { SystemDarwinHostMem } {
+            let guard: Option<std.sys.SigpipeGuard> = try {
+                .Some(std.sys.ignore_sigpipe_scoped()?)
+            } catch {
+                std.os.Errno { .. } => .None,
+            }
+            let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+            let (code, caught) = exec_raw_with_prog_status(CLI_PROG, raw_args.view_of())
+            let broken_pipe: bool = false
+            if caught is .Some(number) {
+                if number == std.sys.SIGPIPE { broken_pipe = true }
+                else { main_reraise_signal(number) }
+            }
+            match move guard {
+                .Some(g) => if broken_pipe {
+                    g.reraise()
+                } else {
+                    g.restore()
+                },
+                .None => (),
+            }
+            if broken_pipe && (std.os.linux() || std.os.macos()) {
+                std.sys.Stdio.eprintln("bsort: write error: Broken pipe")
+                return main_EXIT_FAULT
+            }
+            code
+        }
+    }
+}
+
+/// Sends `sig` to the current process on Linux and macOS, ignoring delivery errors.
+priv fn main_reraise_signal(sig: i32) needs { std.sys.Process } {
+    if std.os.linux() || std.os.macos() {
+        let _ = try { std.sys.Process.kill(std.sys.Process.pid().to_u64(), sig)?; true } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+}
+
+priv const DARWIN_CTL_HW: i32 = 6
+priv const DARWIN_HW_MEMSIZE: i32 = 24
+
+@derive(Copy)
+@repr(C)
+priv struct DarwinMemBuf { priv b: [u8; 8] }
+
+priv extern service DarwinMemSys {
+    @target(os: "macos")
+    fn sysctl_mem(mut mib: [i32], mut out: DarwinMemBuf, mut len: u64, newp: u64, newlen: u64) -> i32 fails { std.os.Errno } = "sysctl";
+}
+
+priv fn main_has_percent_arg(raw: [std.bytes.Bytes]) -> bool {
+    for item in raw {
+        let b: [u8] = item.view_of()
+        if b.len > 0 && b[b.len - 1] == '%' { return true }
+    }
+    false
+}
+
+priv service DarwinHostMem default FallbackDarwinHostMem {
+    fn memsize() -> Option<u64>;
+}
+
+priv layer FallbackDarwinHostMem: DarwinHostMem {
+    fn memsize() -> Option<u64> { .None }
+}
+
+priv layer SystemDarwinHostMem: DarwinHostMem needs { DarwinMemSys } {
+    fn memsize() -> Option<u64> { main_darwin_physical_bytes() }
+}
+
+/// Read macOS physical memory via `sysctl(CTL_HW, HW_MEMSIZE)`, returning `.None` on error.
+priv fn main_darwin_physical_bytes() -> Option<u64> needs { DarwinMemSys } {
+    if std.os.target() != .MacOs { return .None }
+    let mib: [i32; 2] = [DARWIN_CTL_HW, DARWIN_HW_MEMSIZE]
+    let buf: DarwinMemBuf = DarwinMemBuf { b: [0u8; 8] }
+    let len: u64 = 8
+    let ok: bool = try {
+        let _ = DarwinMemSys.sysctl_mem(mut mib, mut buf, mut len, 0, 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if ok && len == 8 {
+        let bytes = std.bytes.load_u64_le(buf.b, 0)
+        if bytes > 0 { return .Some(bytes) }
+    }
+    .None
+}
+
+/// Parses a `Key: <kib> kB` line from Linux `/proc/meminfo` text, returning bytes on success
+/// (including `.Some(0)` so `MemAvailable: 0 kB` is not mistaken for a missing field).
+priv fn main_meminfo_bytes(text: str, key: str) -> Option<u64> {
+    let pos: u64 = 0
+    while pos < text.len() {
+        let nl = std.bytes.find_byte(text, pos, text.len(), '\n')
+        let line = text[pos..nl]
+        if line.starts_with(key) {
+            let i = key.len()
+            if cli_digits(line, mut i) is .Some(count) {
+                let kib = count.value
+                if !count.overflow && kib <= std.u64.MAX / 1024 { return .Some(kib * 1024) }
+            }
+            return .None
+        }
+        pos = if nl < text.len() { nl + 1 } else { text.len() }
+    }
+    .None
+}
+
+/// Read actual physical memory only when a percentage argument could be present
+/// (Linux `/proc/meminfo`, macOS `hw.memsize`); other hosts use the portable 16 GiB fallback.
+priv fn main_physical_bytes_raw(raw: [std.bytes.Bytes]) -> u64 needs { std.sys.Fs, DarwinHostMem } {
+    if !main_has_percent_arg(raw) { return CLI_PHYS_BYTES }
+    if std.os.macos() { return match DarwinHostMem.memsize() { .Some(b) if b > 0 => b, _ => CLI_PHYS_BYTES } }
+    if !std.os.linux() { return CLI_PHYS_BYTES }
+    let mem = try { std.sys.Fs.read("/proc/meminfo")? } catch {
+        std.sys.IoError { .. } => return CLI_PHYS_BYTES,
+    }
+    let text = std.bytes.to_str(mem.view_of()) ?? ""
+    match main_meminfo_bytes(text, "MemTotal:") { .Some(b) if b > 0 => b, _ => CLI_PHYS_BYTES }
+}
+
+/// Probes host-reported memory to bound a single run below both reported RAM and its ceiling.
+/// Default runs stay capped at `EXT_BASE_CHUNK` (512 MiB) because host `/proc/meminfo` omits
+/// Linux cgroup limits, shrinking to half of `MemAvailable` (a quarter of total RAM) only on
+/// low-memory hosts. Explicit `-S` is honored up to three quarters of host-reported RAM within
+/// `EXT_MAX_CHUNK` to leave headroom for runtime and I/O buffers.
+priv fn main_probe_chunk_cap(opts: Options) -> u64 needs { std.sys.Fs, DarwinHostMem } {
+    let explicit = opts.buffer_size != 0
+    let ceiling = if explicit { EXT_MAX_CHUNK } else { EXT_BASE_CHUNK }
+    let (mem, is_avail): (u64, bool) = if std.os.macos() {
+        match DarwinHostMem.memsize() { .Some(b) if b > 0 => (b, false), _ => return ceiling }
+    } else if std.os.linux() {
+        let raw = try { std.sys.Fs.read("/proc/meminfo")? } catch { std.sys.IoError { .. } => return ceiling }
+        let text = std.bytes.to_str(raw.view_of()) ?? ""
+        match main_meminfo_bytes(text, "MemAvailable:") {
+            .Some(b) => (b, true),
+            .None => match main_meminfo_bytes(text, "MemTotal:") {
+                .Some(b) if b > 0 => (b, false),
+                _ => return ceiling,
+            },
+        }
+    } else {
+        return ceiling
+    }
+    let budget = if explicit { mem - mem / 4 } else if is_avail { mem / 2 } else { mem / 4 }
+    std.num.clamp<u64>(budget, EXT_PAR_SPILL_MIN, ceiling)
+}
+
+/// The embedded status and, separately, a signal to re-raise at the
+/// process boundary. Every output, including help, uses the same writer.
+priv fn exec_raw_with_prog_status(prog: str, raw: [std.bytes.Bytes]) -> (u8, Option<i32>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } {
+    let (_, seed) = std.sys.Fs.temp_seed(CLI_PROG)
+    try {
+        let files = std.os.nofile_soft_limit()
+        let limits = CliContext { physical: main_physical_bytes_raw(raw), max_batch: cli_max_batch(files) }
+        let opts = cli_parse_raw_args(prog, raw, seed, limits)?
+        match opts.action {
+            .Help => {
+                io_emit_stdout(cli_help_text())?
+                return (0, .None)
+            },
+            .Version => {
+                io_emit_stdout(cli_version_text())?
+                return (0, .None)
+            },
+            .Run => (),
+        }
+        (exec_opts(opts)?, .None)
+    } catch {
+        fault => main_report(prog, fault),
+    }
+}
+
+/// Shell-convention exit status for a process terminated by `sig`.
+priv fn main_signal_exit(sig: std.sys.Signal) -> u8 {
+    (128 + std.sys.Signal.number(sig)).to_u8()
+}
+
+/// Opens a watcher for `SIGINT`, `SIGTERM`, and `SIGHUP`, degrading to `None` if the host
+/// cannot watch signals.
+priv fn main_open_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Closes an optional signal watcher without failing, restoring prior signal dispositions.
+priv fn sig_close_quiet(move watch: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move watch {
+        .Some(w) => {
+            let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
+        },
+        .None => (),
+    }
+}
+
+/// Report a fault once, after the sort has released all owned resources.
+priv fn main_report(prog: str, fault: SortFault) -> (u8, Option<i32>) needs { std.sys.Stdio } {
+    match fault {
+        SortFault.Usage { msg } => { std.sys.Stdio.eprintln("$prog: $msg"); () },
+        SortFault.OptionError { msg } => {
+            std.sys.Stdio.eprintln("$prog: $msg\nTry '$prog --help' for more information.")
+        },
+        SortFault.Choice { msg, valid } => {
+            std.sys.Stdio.eprintln("$prog: $msg\nValid arguments are:\n$valid\nTry '$prog --help' for more information.")
+            return (1, .None)
+        },
+        SortFault.Io { msg } => { std.sys.Stdio.eprintln(msg); () },
+        SortFault.Interrupted { sig } => return (main_signal_exit(sig), .Some(std.sys.Signal.number(sig))),
+        SortFault.BrokenPipe => return (0, .Some(std.sys.SIGPIPE)),
+    }
+    (main_EXIT_FAULT, .None)
+}
+
+/// Mapping an overlapping output would invalidate our own input. Otherwise
+/// try a read-only mapping, accepting it only if both the data and the exact
+/// index fit the run budget. Unknown inputs (including pipes) stream.
+priv fn exec_opts(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
+    if !(opts.check is .None) { return eng_check_inputs(opts)? }
+    let overlaps = match opts.output_path {
+        .Some(path) => io_output_overlaps_inputs_os(path, opts.files),
+        .None => false,
+    }
+    let cap_hint: Option<u64> = .None
+    if !opts.merge {
+        let total = io_total_input_size(opts.files)
+        if total > 0 {
+            let limits = ext_limits(opts, EXT_BASE_CHUNK)
+            // Probe once worst-case charged work (all 1-byte records plus per-file trailing
+            // delimiters) can exceed `EXT_PAR_SPILL_MIN`, so tiny inputs skip `/proc/meminfo`.
+            if limits.work > EXT_PAR_SPILL_MIN
+                && total.saturating_add(opts.files.len()) > EXT_PAR_SPILL_MIN / (limits.per_line + 1) {
+                let c = main_probe_chunk_cap(opts)
+                cap_hint = .Some(c)
+                limits = ext_limits(opts, c)
+            }
+            if opts.files.len() == 1 && total >= main_MMAP_MIN && !overlaps {
+                if main_mapped(opts, limits)? { return 0 }
+            }
+            let fits_lines = total <= limits.work / (limits.per_line + 1)
+            if total <= limits.work && fits_lines && opts.files.len() <= limits.work - total {
+                main_memory(opts, total, ext_sort_work_cap(limits, cap_hint is .Some(_)))?
+                return 0
+            }
+        }
+    }
+    let watch = main_open_signals()
+    defer { sig_close_quiet(move watch) }
+    // A spilling sort finishes reading *all* original inputs before its
+    // first output write. Only -m may read an aliased file while writing.
+    if opts.merge && overlaps {
+        if opts.output_path is .Some(out) {
+            let temps = ext_temp_set(opts)
+            defer { ext_remove_files(temps) }
+            let tmp: std.path.OsPath = {
+                let (path, sink) = ext_temp(opts, mut temps)?
+                {
+                    errdefer io_sink_close_quiet(move sink)
+                    ext_merge_files(opts, mut sink, watch)?
+                }
+                io_sink_finish(move sink)?
+                path
+            }
+            main_copy_in_place_os(tmp, out, watch)?
+            return 0
+        }
+    }
+    let sink = io_stream_sink(opts.output_path)
+    {
+        errdefer io_sink_close_quiet(move sink)
+        if opts.merge {
+            ext_merge_files(opts, mut sink, watch)?
+        } else {
+            ext_sort_external(opts, cap_hint, mut sink, watch)?
+        }
+    }
+    io_sink_finish(move sink)?
+    0
+}
+
+/// Sorts one large regular file zero-copy: `std.sys.Fs.mmap_ro_os` maps it read-only, the line scan
+/// and sort read the mapping in place, and the map is unmapped on every exit path.
+priv fn main_mapped(opts: Options, limits: RunLimits) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+    let map_opt: Option<std.ReadMap> = try {
+        .Some(std.sys.Fs.mmap_ro_os(opts.files[0])?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move map_opt {
+        .Some(m) => {
+            let map: std.ReadMap = move m
+            defer { let _closed: bool = try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }; () }
+            let data: [u8] = std.ReadMap.view_of(map)
+            if data.len > limits.work.saturating_sub(limits.per_line) {
+                let workers = ext_run_workers(opts, limits, data.len())
+                let end = rdx_find_byte_par(data, limits.delim, workers)
+                if end < data.len - 1 {
+                    if opts.buffer_size != 0 || data.len > std.u32.MAX.to_u64() { return false }
+                    return main_sparse(opts, data, end, limits)?
+                }
+                let sink = io_stream_sink(opts.output_path)
+                {
+                    errdefer io_sink_close_quiet(move sink)
+                    io_sink_write_line(mut sink, data, 0, end, limits.delim)?
+                }
+                io_sink_finish(move sink)?
+                return true
+            }
+            let rows = (limits.work - data.len) / limits.per_line
+            match rdx_sort_bounded(data, opts, eng_sort_workers(opts, data.len()), rows, limits.work) {
+                .Some(run) => {
+                    main_emit(opts, data, run)?
+                    true
+                },
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// A few long records need only a small index over the read-only map.
+/// Stop at the parallel threshold (at most 1 MiB for rows and scratch)
+/// and decline before opening output if this is really a dense input.
+priv fn main_sparse(opts: Options, data: [u8], first_end: u64, limits: RunLimits) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+    let plan = rdx_primary(opts)
+    let part = rdx_empty()
+    let filter_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    part.rows.push(rdx_record(data, 0, first_end, plan, mut filter_buf))
+    let longest = first_end
+    let start = first_end + 1
+    while start < data.len {
+        if part.rows.len() >= RDX_PAR_MIN { return false }
+        let end = std.bytes.find_byte(data, start, data.len, limits.delim)
+        if end - start > longest { longest = end - start }
+        part.rows.push(rdx_record(data, start, end, plan, mut filter_buf))
+        start = end + 1
+    }
+    // Charge everything except the one record a run must always accept.
+    if data.len - longest + part.rows.len() * limits.per_line > limits.work { return false }
+    let run = rdx_single(data, plan, opts, move part)
+    main_emit(opts, data, run)?
+    true
+}
+
+/// Indexes `data`'s records across the run's workers, sorts them in place, and writes them through
+/// the run's output.
+priv fn main_sort_emit(opts: Options, data: [u8], work_cap: u64) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+    let run = rdx_sort(data, opts, eng_sort_workers(opts, data.len()), work_cap)
+    main_emit(opts, data, run)?
+}
+
+priv fn main_emit(opts: Options, data: [u8], run: SortedRun) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+    let sink = io_stream_sink(opts.output_path)
+    {
+        errdefer io_sink_close_quiet(move sink)
+        let data_len: u64 = data.len()
+        if !opts.unique && data_len >= 1_048_576u64 {
+            let need: u64 = if data[data_len - 1u64] == types_delim(opts) { data_len } else if data_len < std.u64.MAX { data_len + 1u64 } else { data_len }
+            io_sink_preallocate(mut sink, need)?
+        }
+        eng_emit_sorted(data, run, opts, mut sink)?
+    }
+    io_sink_finish(move sink)?
+}
+
+/// Reads every input into one buffer and sorts it there.
+priv fn main_memory(opts: Options, total: u64, work_cap: u64) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+    let buf: std.bytes.Bytes = io_read_files(opts.files, types_delim(opts), total)?
+    let data: [u8] = buf.view_of()
+    main_sort_emit(opts, data, work_cap)?
+}
+
+/// Copies the staged file `tmp` into `out` in place via `O_WRONLY | O_CREAT | O_TRUNC`,
+/// preserving `out`'s inode, permissions, hardlinks, and symlink target.
+priv fn main_copy_in_place_os(tmp: std.path.OsPath, out: std.path.OsPath, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { SortFault } {
+    sig_check(watch)?
+    let tmp_shown: str = tmp.display_safe()
+    let src: std.os.Fd = try {
+        std.sys.Fs.open_os(tmp, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: cannot open $tmp_shown ($kind)" },
+    }
+    defer { std.sys.close_quiet(move src) }
+    let dst: OutSink = io_sink_file_os(out)?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(main_COPY_CHUNK)
+    {
+        errdefer io_sink_close_quiet(move dst)
+        loop {
+            sig_check(watch)?
+            buf.truncate(0)
+            let got: u64 = try {
+                std.sys.Fs.read_some(src, mut buf)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: cannot read $tmp_shown ($kind)" },
+            }
+            if got == 0 { break }
+            sig_check(watch)?
+            io_sink_write(mut dst, buf.view_of())?
+        }
+    }
+    io_sink_finish(move dst)?
+}

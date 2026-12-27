@@ -1,0 +1,221 @@
+/// Native Blood benchmarks for `pkg/bsqlite` over a deterministic 1,000-row
+/// in-memory table `t(id, grp, v, tag)` (100 groups, `idx_t_grp` on `(grp, v)`).
+namespace bsqlite_bench
+
+priv const SEED_ROWS: i64 = 1000
+priv const SEED_ROWS_U64: u64 = 1000u64
+priv const FNV_BASIS: u64 = 0xcbf29ce484222325u64
+priv const FNV_PRIME: u64 = 0x100000001b3u64
+priv const NULL_TAG: u64 = 0x9e3779b97f4a7c15u64
+priv const DONE_TAG: u64 = 0x444f4e45u64
+
+@inline
+priv fn mix_u64(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(FNV_PRIME)
+}
+
+@inline
+priv fn fmix_u64(k: u64) -> u64 {
+    let x = k ^ (k >> 33u64)
+    x = x.wrapping_mul(0xff51afd7ed558ccdu64)
+    x = x ^ (x >> 33u64)
+    x = x.wrapping_mul(0xc4ceb9fe1a85ec53u64)
+    x ^ (x >> 33u64)
+}
+
+priv fn mix_bytes(h: u64, bytes: [u8]) -> u64 {
+    let acc = mix_u64(h, bytes.len())
+    for i in 0u64..bytes.len() {
+        acc = mix_u64(acc, bytes[i].to_u64())
+    }
+    acc
+}
+
+priv fn finish_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) -> Option<bsqlite.Error> needs { std.sys.Fs } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => .None
+        .Failed(e) => .Some(e)
+        .WrongOwner(orphan) => {
+            bsqlite.internal.release_statement(move orphan)
+            .Some(bsqlite.Error.Usage)
+        }
+    }
+}
+
+priv fn open_seeded_db() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    let setup: Result<(), bsqlite.Error> = try {
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER, tag TEXT)")?
+        let _ = db.exec("CREATE INDEX idx_t_grp ON t(grp, v)")?
+        let _ = db.exec("BEGIN")?
+        let st = db.prepare("INSERT INTO t(id, grp, v, tag) VALUES(?1, ?2, ?3, ?4)")?
+        let fill: Result<(), bsqlite.Error> = try {
+            for id in 1i64..=SEED_ROWS {
+                let grp: i64 = (id * 37i64) % 100i64
+                let v: i64 = ((id * 1103515245i64 + 12345i64) / 65536i64) % 10000i64
+                st.bind(1u32, .Int(id))?
+                st.bind(2u32, .Int(grp))?
+                st.bind(3u32, .Int(v))?
+                st.bind(4u32, bsqlite.OwnedVal.text("tag-${grp}"))?
+                if st.step(mut db)? != .Done { fail bsqlite.Error.Corrupt }
+                st.reset(mut db)?
+            }
+        }
+        let fin = finish_stmt(move st, mut db)
+        if fill is .Err(e) { fail e }
+        if fin is .Some(e) { fail e }
+        let _ = db.exec("COMMIT")?
+    }
+    if setup is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+priv fn step_digest(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    nc: u32,
+    ordered: bool,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let h: u64 = FNV_BASIS
+    let unordered_acc: u64 = 0u64
+    let rows: u64 = 0u64
+    loop {
+        match st.step(mut db)? {
+            .Row => {
+                let rh: u64 = mix_u64(if ordered { h } else { FNV_BASIS }, nc.to_u64())
+                for c in 0u32..nc {
+                    match st.column(c)? {
+                        .Null => { rh = mix_u64(rh, NULL_TAG) }
+                        .Int(n) => { rh = mix_u64(rh, n.to_u64()) }
+                        .Real(f) => { rh = mix_u64(rh, f.to_bits()) }
+                        .Text(b) => { rh = mix_bytes(rh, b.view_of()) }
+                        .Blob(b) => { rh = mix_bytes(rh, b.view_of()) }
+                    }
+                }
+                if ordered {
+                    h = rh
+                } else {
+                    unordered_acc = unordered_acc.wrapping_add(fmix_u64(rh))
+                }
+                rows = rows.wrapping_add(1u64)
+            }
+            .Done => break
+        }
+    }
+    assert rows > 0u64
+    let body: u64 = if ordered { h } else { mix_u64(FNV_BASIS, unordered_acc) }
+    fmix_u64(mix_u64(mix_u64(body, rows), DONE_TAG))
+}
+
+priv fn run_scan(mut b: std.perf.Bencher, sql: str, ordered: bool) -> u64 {
+    let res: Result<u64, bsqlite.Error> = provide { std.sys.MemFs } {
+        try {
+            let db = open_seeded_db()?
+            defer bsqlite.Database.close(move db)
+            let st = db.prepare(sql)?
+            let nc = st.column_count()
+            let loop_res: Result<u64, bsqlite.Error> = try {
+                let last: u64 = 0u64
+                while b.step() {
+                    let d: u64 = step_digest(mut db, mut st, nc, ordered)?
+                    let _ = std.u64.black_box(d)
+                    last = d
+                    st.reset(mut db)?
+                }
+                last
+            }
+            let fin = finish_stmt(move st, mut db)
+            let total = match loop_res {
+                .Ok(v) => v
+                .Err(e) => fail e
+            }
+            if fin is .Some(e) { fail e }
+            total
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0u64
+        }
+    }
+}
+
+pub fn bench_point_pk_select(mut b: std.perf.Bencher) -> u64 {
+    let res: Result<u64, bsqlite.Error> = provide { std.sys.MemFs } {
+        try {
+            let db = open_seeded_db()?
+            defer bsqlite.Database.close(move db)
+            let st = db.prepare("SELECT id, grp, v, tag FROM t WHERE id = ?1")?
+            let nc = st.column_count()
+            let loop_res: Result<u64, bsqlite.Error> = try {
+                let first: u64 = 0u64
+                let i: u64 = 0u64
+                while b.step() {
+                    let id: i64 = ((((i % SEED_ROWS_U64) * 37u64) % SEED_ROWS_U64) + 1u64).to_i64()
+                    st.bind(1u32, .Int(id))?
+                    let d: u64 = step_digest(mut db, mut st, nc, true)?
+                    let _ = std.u64.black_box(d)
+                    if i == 0u64 { first = d }
+                    st.reset(mut db)?
+                    i = i.wrapping_add(1u64)
+                }
+                first
+            }
+            let fin = finish_stmt(move st, mut db)
+            let total = match loop_res {
+                .Ok(v) => v
+                .Err(e) => fail e
+            }
+            if fin is .Some(e) { fail e }
+            total
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0u64
+        }
+    }
+}
+
+pub fn bench_range_scan_1k(mut b: std.perf.Bencher) -> u64 {
+    run_scan(mut b, "SELECT id, grp, v, tag FROM t WHERE id BETWEEN 1 AND 1000 ORDER BY id", true)
+}
+
+pub fn bench_group_by_agg(mut b: std.perf.Bencher) -> u64 {
+    run_scan(mut b, "SELECT grp, COUNT(*), SUM(v) FROM t GROUP BY grp ORDER BY grp", true)
+}
+
+pub fn bench_win_count_over_page(mut b: std.perf.Bencher) -> u64 {
+    run_scan(mut b, "SELECT id, v, COUNT(*) OVER () FROM t ORDER BY id DESC LIMIT 25 OFFSET 50", true)
+}
+
+pub fn bench_win_row_number_part(mut b: std.perf.Bencher) -> u64 {
+    run_scan(mut b, "SELECT id, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY v DESC, id ASC) FROM t", false)
+}
+
+pub fn bench_win_prefix_sum(mut b: std.perf.Bencher) -> u64 {
+    run_scan(mut b, "SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t", false)
+}
+
+pub fn bench_win_sliding_sum_100(mut b: std.perf.Bencher) -> u64 {
+    run_scan(mut b, "SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN 50 PRECEDING AND 50 FOLLOWING) FROM t", false)
+}
+
+pub fn bench_win_range_groups(mut b: std.perf.Bencher) -> u64 {
+    run_scan(mut b, "SELECT id, SUM(v) OVER (ORDER BY grp RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) FROM t", false)
+}
+
+pub fn bench_win_repeated_spec(mut b: std.perf.Bencher) -> u64 {
+    run_scan(
+        mut b,
+        "SELECT id, SUM(v) OVER (PARTITION BY grp ORDER BY v, id), COUNT(*) OVER (PARTITION BY grp ORDER BY v, id), ROW_NUMBER() OVER (PARTITION BY grp ORDER BY v, id) FROM t",
+        false,
+    )
+}

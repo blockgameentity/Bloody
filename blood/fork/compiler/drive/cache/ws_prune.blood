@@ -1,0 +1,1480 @@
+/// Tiered garbage collection for external workspace stores under `<cache-root>/v1/ws/<32hex>/f<N>`
+/// and measurement of unmanaged bytes beneath `<cache-root>`.
+///
+/// Lock order (never inverted, O(1) open descriptors across arbitrary workspace counts):
+/// 1. `<cache-root>/.prune.lock` (held by the caller).
+/// 2. `v1/locks/<key>.lock` (non-blocking exclusive file lock; orphaned empty files with no matching
+///    `v1/ws/<key>` slot are removed on apply while locked, since `acquire_lock_file` and
+///    `acquire_dir_lock` both re-verify `FileId` after locking).
+/// 3. `v1/ws/<key>/f<N>/.prune.lock` (non-blocking exclusive file lock; active commands, daemons,
+///    and LSP servers hold a shared lease).
+///
+/// Dry-run passes never create directories or lock files and never acquire locks.
+namespace blood.drive
+
+/// Idle grace before reclaiming a proven-deleted workspace slot in Tier 1 (1 hour).
+priv const WS_DELETED_GRACE_NS: i64 = 3_600_000_000_000
+/// Idle TTL before reclaiming a superseded `f<N>` (`N < CACHE_FORMAT`) under cap (7 days).
+priv const WS_OLD_FORMAT_TTL_NS: i64 = 604_800_000_000_000
+/// Idle TTL before reclaiming a superseded `f<N>` (`N < CACHE_FORMAT`) when over cap (24 hours).
+priv const WS_OLD_FORMAT_OVER_CAP_TTL_NS: i64 = 86_400_000_000_000
+priv const WS_RETIRE_ATTEMPTS: u64 = 16
+priv const WS_DIR_MODE: u32 = 0o700
+
+/// Disposable whole-directory caches directly beneath `f<N>/`, each recreated or treated as a clean
+/// miss when absent. `k2/` and `k2-cache/` are intentionally excluded so `HEAD` and `memo.pack`
+/// (and `k2-cache/spare/`) are never split; they are only retired together as a whole `f<N>/`.
+priv fn ws_whole_buckets() -> [str; 7] {
+    ["k2-reach", "k2-tests", "k2-lint-cache", K2_VERDICT_LEAF, K2_RUN_LEAF, "ffi-symbols", "run"]
+}
+
+@derive(Copy, std.Eq)
+priv enum WsFmtState {
+    Active
+    Busy
+    Removed
+    Protected
+}
+
+@derive(Copy, std.Eq)
+priv enum WsTier2Kind {
+    ChildEntry { child_idx: u64, kind: HostCacheEntryKind }
+    WholeBucket
+}
+
+@derive(Copy, std.Eq)
+priv enum WsOriginCheck {
+    Skip
+    RequireDeleted
+}
+
+@derive(Copy, std.Eq)
+priv enum WsLockOutcome {
+    Locked
+    Busy
+    Gone
+}
+
+@derive(Copy, std.Eq)
+priv enum WsOldFormatPhase {
+    UnderCap
+    OverCap
+}
+
+@derive(Copy, std.Eq)
+priv enum WsUnmanagedMode {
+    Skip
+    Measure
+}
+
+@derive(Copy, std.Eq)
+priv enum WsContainerKind {
+    Base
+    V1
+    Toolchain
+}
+
+priv struct WsPruneConfig {
+    priv base: str
+    priv scope: HostCacheRootScope
+    priv unmanaged: WsUnmanagedMode
+}
+
+priv struct WsPruneInput {
+    priv base_path: str = ""
+    priv base_raw: i32 = HC_FD_NONE
+    priv v1_raw: i32 = HC_FD_NONE
+    priv ws_raw: i32 = HC_FD_NONE
+    priv locks_raw: i32 = HC_FD_NONE
+    priv tmp_raw: i32 = HC_FD_NONE
+    priv base_owned: bool = false
+    priv scope: HostCacheRootScope = .Auto
+    priv unmanaged: WsUnmanagedMode = .Skip
+    priv excluded_roots: Vec<str> = []
+    /// Managed host-root identities dropped before scanning (for example, aliases of a busy
+    /// project store) so `ws_measure_unmanaged` still treats them as managed and
+    /// `ws_collect_scan_opts` keeps them and their subtrees protected.
+    priv extra_tracked_ids: Vec<std.sys.FileId> = []
+    /// Ancestor identities of dropped host roots, merged into `ws_collect_scan_opts`'s
+    /// `protected_ids` only (never `subtree_ids` or `ws_measure_unmanaged`'s tracked set) so a
+    /// dropped root nested inside a `v1/ws/<key>/f<N>` slot keeps `f<N>` protected without
+    /// marking enclosing directories as managed or blocking sibling slots.
+    priv extra_protected_ids: Vec<std.sys.FileId> = []
+    /// Set when a dropped host root could not prove its identity or ancestor chain (for example,
+    /// `.Incomplete` while `project_busy`), so `ws_collect_scan_opts` protects every `v1/ws` slot.
+    priv protect_all: bool = false
+}
+
+priv struct WsChildRoot {
+    priv rel: Vec<str>
+    priv spec: HostCacheRoot
+}
+
+priv struct WsSlotInfo {
+    priv key: str
+    priv id: std.sys.FileId
+    priv origin: blood.drive_core.WorkspaceStore.OriginStatus
+    priv last_ns: i64
+    priv protected: bool
+    priv trash: Vec<str>
+}
+
+priv struct WsFmtInfo {
+    priv slot_idx: u64
+    priv name: str
+    priv version: u64
+    priv id: std.sys.FileId
+    priv remaining_bytes: u64
+    priv last_ns: i64
+    priv state: WsFmtState
+    priv children: Vec<WsChildRoot>
+    priv trash: Vec<str>
+    priv child_trash: Vec<HcTrashItem>
+}
+
+priv struct WsTier2Item {
+    priv fmt_idx: u64
+    priv name: str
+    priv target: WsTier2Kind
+    priv size: u64
+    priv last_ns: i64
+}
+
+priv struct WsTier3Key {
+    priv fmt_idx: u64
+    priv newer: u8
+    priv last_ns: i64
+    priv key: str
+    priv version: u64
+}
+
+priv struct WsScan {
+    priv slots: Vec<WsSlotInfo> = []
+    priv fmts: Vec<WsFmtInfo> = []
+    priv items: Vec<WsTier2Item> = []
+    priv tracked_fmt_ids: Vec<std.sys.FileId> = []
+}
+
+priv struct WsScanOpts {
+    priv grace_ns: i64
+    priv cutoff: i64
+    priv scope: HostCacheRootScope
+    priv protected_ids: Vec<std.sys.FileId>
+    /// Exact start-directory identities of protected roots (excluding `ldir_raw` unless it is
+    /// itself an open managed root), guarding enclosed `v1/ws` descendants as well as ancestors.
+    priv subtree_ids: Vec<std.sys.FileId>
+    priv protect_all: bool
+}
+
+/// Single-store lock cache held across consecutive Tier 2 evictions from the same `f<N>/`.
+priv struct WsHeldFmt {
+    priv key: str = ""
+    priv fmt_idx: u64 = 0
+    priv slot_lock_raw: i32 = HC_FD_NONE
+    priv slot_raw: i32 = HC_FD_NONE
+    priv fmt_raw: i32 = HC_FD_NONE
+    priv lease_raw: i32 = HC_FD_NONE
+}
+
+priv fn ws_config_for(base: Option<str>, scope: HostCacheRootScope) -> Option<WsPruneConfig> {
+    let .Some(b) = base else { return .None }
+    let unmanaged: WsUnmanagedMode = if scope is .Explicit { .Measure } else { .Skip }
+    .Some(WsPruneConfig { base: b.clone(), scope, unmanaged })
+}
+
+priv fn ws_close_dir_raw(mut raw: i32) needs { std.os.Libc } {
+    if raw >= 0 {
+        let fd = raw
+        raw = HC_FD_NONE
+        std.os.DirFd.close_quiet(std.os.DirFd.from_raw(fd))
+    }
+}
+
+priv fn ws_close_file_raw(mut raw: i32) needs { std.os.Libc } {
+    if raw >= 0 {
+        let fd = raw
+        raw = HC_FD_NONE
+        std.os.close_quiet(std.os.from_raw(fd))
+    }
+}
+
+priv fn ws_input_close(mut ws: WsPruneInput) needs { std.os.Libc } {
+    ws_close_dir_raw(mut ws.tmp_raw)
+    ws_close_dir_raw(mut ws.locks_raw)
+    ws_close_dir_raw(mut ws.ws_raw)
+    ws_close_dir_raw(mut ws.v1_raw)
+    if ws.base_owned {
+        ws_close_dir_raw(mut ws.base_raw)
+        ws.base_owned = false
+    } else {
+        ws.base_raw = HC_FD_NONE
+    }
+}
+
+priv fn ws_input_has_ws(ws: WsPruneInput) -> bool {
+    ws.ws_raw >= 0
+}
+
+priv fn ws_input_open(
+    cfg_opt: Option<WsPruneConfig>,
+    borrowed_base_raw: i32,
+    mut ctx: HcSafeRootCtx,
+) -> WsPruneInput needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    let .Some(cfg) = cfg_opt else { return WsPruneInput {} }
+    let ws = WsPruneInput {
+        base_path: cfg.base.clone(),
+        scope: cfg.scope,
+        unmanaged: cfg.unmanaged,
+    }
+    if borrowed_base_raw >= 0 {
+        ws.base_raw = borrowed_base_raw
+    } else {
+        let opened = hc_open_safe_root_raw(cfg.base, mut ctx, .Some(cfg.base.clone()))?
+        if opened < 0 { return ws }
+        ws.base_raw = opened
+        ws.base_owned = true
+    }
+    errdefer ws_input_close(mut ws)
+    let flavor = ctx.env.flavor
+    let v1_leaf = blood.drive_core.WORKSPACE_WS_SUBDIRS[0]
+    let ws_leaf = blood.drive_core.WORKSPACE_WS_SUBDIRS[1]
+    let v1_path = std.path.join_in(flavor, cfg.base, v1_leaf)
+    ws.v1_raw = hc_open_project_child(ws.base_raw, v1_leaf, v1_path)?
+    if ws.v1_raw >= 0 {
+        let ws_path = std.path.join_in(flavor, v1_path, ws_leaf)
+        ws.ws_raw = hc_open_project_child(ws.v1_raw, ws_leaf, ws_path)?
+    }
+    if ws.ws_raw >= 0 && (cfg.scope is .Auto) {
+        let aliases = hc_ctx_aliases(ctx)
+        let excl = excluded_auto_roots(ctx.env, cfg.scope, aliases)
+        for (excl_p, _) in move excl {
+            ws.excluded_roots.push(move excl_p)
+        }
+    }
+    ws
+}
+
+priv fn ws_borrowed_base_raw(
+    cfg_opt: Option<WsPruneConfig>,
+    lock_dir: str,
+    lock_raw: i32,
+    env: HostCacheEnv,
+) -> i32 {
+    if lock_raw < 0 { return HC_FD_NONE }
+    let .Some(cfg) = cfg_opt else { return HC_FD_NONE }
+    if hc_path_eq_for(env, lock_dir, cfg.base) { lock_raw } else { HC_FD_NONE }
+}
+
+priv fn ws_open_v1_child_existing(v1_raw: i32, leaf: str) -> i32 needs { std.os.Libc } {
+    if v1_raw < 0 { return HC_FD_NONE }
+    let v1 = std.os.DirFd.from_raw(v1_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move v1) }
+    let opened = try hc_open_child_dir_nofollow(v1, leaf)
+    let dir = match move opened {
+        .Ok(d) => d
+        .Err(_) => return HC_FD_NONE
+    }
+    let .Ok(st) = (try hc_dir_fd_stat_owned_by(dir, blood.drive_core.dir_cache_euid())) else {
+        std.os.DirFd.close_quiet(move dir)
+        return HC_FD_NONE
+    }
+    let is_posix = !(std.os.target() is .Windows | .Wasm)
+    if is_posix && (std.sys.stat_mode(st) & blood.dev.GROUP_OTHER_WRITE_MASK) != 0 {
+        std.os.DirFd.close_quiet(move dir)
+        return HC_FD_NONE
+    }
+    std.os.DirFd.into_raw(move dir)
+}
+
+priv fn ws_ensure_v1_child(v1_raw: i32, leaf: str) -> i32 needs { std.os.Libc } {
+    if v1_raw < 0 { return HC_FD_NONE }
+    let v1 = std.os.DirFd.from_raw(v1_raw)
+    let raw_leaf = std.bytes.of_str(leaf)
+    let mk_ok = try {
+        v1.mkdir_at_bytes(raw_leaf.view_of(), WS_DIR_MODE)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.EEXIST
+    }
+    let _: i32 = std.os.DirFd.into_raw(move v1)
+    if !mk_ok { return HC_FD_NONE }
+    ws_open_v1_child_existing(v1_raw, leaf)
+}
+
+/// Whether `ws` may sweep orphaned `v1/locks/<32hex>.lock` files on an apply pass. When `v1/ws` is
+/// absent, only `.Explicit` passes sweep because `ws_input_open` populates `excluded_roots` for
+/// `.Auto` only when `v1/ws` exists.
+priv fn ws_can_sweep_locks(ws: WsPruneInput) -> bool {
+    ws.v1_raw >= 0 && (ws.ws_raw >= 0 || ws.scope is .Explicit)
+}
+
+/// Opens an existing `v1/locks` directory without creating it when `ws` is eligible to sweep
+/// orphaned slot locks. Returns `true` when `ws.locks_raw` is open.
+priv fn ws_prepare_orphan_locks(mut ws: WsPruneInput) -> bool needs { std.os.Libc } {
+    if !ws_can_sweep_locks(ws) { return false }
+    if ws.locks_raw < 0 {
+        ws.locks_raw = ws_open_v1_child_existing(ws.v1_raw, blood.drive_core.WORKSPACE_LOCKS_SUBDIRS[1])
+    }
+    ws.locks_raw >= 0
+}
+
+priv fn ws_ensure_locks_raw(mut ws: WsPruneInput) -> i32 needs { std.os.Libc } {
+    if ws.locks_raw < 0 {
+        ws.locks_raw = ws_ensure_v1_child(ws.v1_raw, blood.drive_core.WORKSPACE_LOCKS_SUBDIRS[1])
+    }
+    ws.locks_raw
+}
+
+priv fn ws_ensure_tmp_raw(mut ws: WsPruneInput) -> i32 needs { std.os.Libc } {
+    if ws.tmp_raw < 0 {
+        ws.tmp_raw = ws_ensure_v1_child(ws.v1_raw, blood.drive_core.WORKSPACE_TMP_SUBDIRS[1])
+    }
+    ws.tmp_raw
+}
+
+priv fn is_ws_slot_key(name: str) -> bool {
+    let klen = blood.drive_core.WORKSPACE_KEY_HEX_LEN
+    name.len() == klen && hc_is_lower_hex(name, 0, klen)
+}
+
+/// Parses a canonical workspace slot lock leaf (`<32-lower-hex>.lock`), returning its slot key.
+priv fn parse_ws_lock_key(name: str) -> Option<str> {
+    let klen = blood.drive_core.WORKSPACE_KEY_HEX_LEN
+    if name.len() != klen + 5 || !name.ends_with(".lock") { return .None }
+    if !hc_is_lower_hex(name, 0, klen) { return .None }
+    .Some(name[0..klen].clone())
+}
+
+/// Parses a canonical workspace format directory leaf (`f0`, `f36`, ...), rejecting leading zeros.
+priv fn parse_ws_format_seg(name: str) -> Option<u64> {
+    if name.len() < 2 || name.byte(0) != 'f' { return .None }
+    if name.len() > 2 && name.byte(1) == '0' { return .None }
+    let digits = name[1..name.len()]
+    if digits.trim().len() != digits.len() { return .None }
+    host_cache_parse_u64_strict(digits)
+}
+
+priv fn ws_id_list_contains(ids: view Vec<std.sys.FileId>, target: std.sys.FileId) -> bool {
+    for i in 0u64..ids.len() {
+        if hc_win_file_id_eq(ids[i], target) { break true }
+    } else { false }
+}
+
+priv fn ws_push_unique_id(mut ids: Vec<std.sys.FileId>, id: std.sys.FileId) {
+    if !ws_id_list_contains(ids, id) { ids.push(id) }
+}
+
+priv fn ws_open_owned_dir_opt(parent_raw: i32, leaf: str) -> Option<(i32, std.sys.CStat, std.sys.FileId)> needs { std.os.Libc } {
+    let parent = std.os.DirFd.from_raw(parent_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move parent) }
+    let opened = try parent.open_dir_at_nofollow(leaf)
+    let dir = match move opened {
+        .Ok(d) => d
+        .Err(_) => return .None
+    }
+    let .Ok(st) = (try hc_dir_fd_stat_owned_by(dir, blood.drive_core.dir_cache_euid())) else {
+        std.os.DirFd.close_quiet(move dir)
+        return .None
+    }
+    let .Some(id) = hc_dir_id_from_stat(st) else {
+        std.os.DirFd.close_quiet(move dir)
+        return .None
+    }
+    .Some((std.os.DirFd.into_raw(move dir), st, id))
+}
+
+/// Lists `raw` through a fresh `"."` handle so repeated calls do not exhaust `raw`'s cursor.
+priv fn ws_list_dir_res(raw: i32) -> Result<Vec<std.sys.DirEntry>, i32> needs { std.os.Libc } {
+    let dir = std.os.DirFd.from_raw(raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move dir) }
+    try {
+        let scan = dir.open_dir_at_nofollow(".")?
+        defer std.os.DirFd.close_quiet(move scan)
+        .Ok(scan.list_dir()?)
+    } catch { std.os.Errno { code } => .Err(code) }
+}
+
+/// True when `db_raw` (with `target` file ID) is an owned `<cache>/v1/ws/<32hex>/f<N>` directory.
+priv fn ws_contains_store_id(ws: WsPruneInput, db_raw: i32, target: std.sys.FileId) -> bool needs { std.os.Libc } {
+    if ws.ws_raw < 0 || db_raw < 0 { return false }
+    let .Some(ws_id) = hc_dir_id_from_raw(ws.ws_raw) else { return false }
+    let .Ok(p_raw) = hc_open_parent_dir_nofollow(db_raw) else { return false }
+    let p_id = hc_dir_id_from_raw(p_raw)
+    let gp_res = hc_open_parent_dir_nofollow(p_raw)
+    std.os.DirFd.close_quiet(std.os.DirFd.from_raw(p_raw))
+    let .Some(parent_id) = p_id else {
+        if gp_res is .Ok(r) { std.os.DirFd.close_quiet(std.os.DirFd.from_raw(r)) }
+        return false
+    }
+    let .Ok(gp_raw) = gp_res else { return false }
+    let gp_id = hc_dir_id_from_raw(gp_raw)
+    std.os.DirFd.close_quiet(std.os.DirFd.from_raw(gp_raw))
+    if !(gp_id is .Some(gid) && hc_win_file_id_eq(gid, ws_id)) { return false }
+    let .Ok(slots) = ws_list_dir_res(ws.ws_raw) else { return false }
+    for se in slots {
+        if !is_ws_slot_key(se.name) { continue }
+        let .Some((slot_raw, _, sid)) = ws_open_owned_dir_opt(ws.ws_raw, se.name) else { continue }
+        if !hc_win_file_id_eq(sid, parent_id) {
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(slot_raw))
+            continue
+        }
+        let found = match ws_list_dir_res(slot_raw) {
+            .Err(_) => false
+            .Ok(fmts) => for fe in fmts {
+                if parse_ws_format_seg(fe.name) is .None { continue }
+                let .Some((fmt_raw, _, fid)) = ws_open_owned_dir_opt(slot_raw, fe.name) else { continue }
+                std.os.DirFd.close_quiet(std.os.DirFd.from_raw(fmt_raw))
+                if hc_win_file_id_eq(fid, target) { break true }
+            } else { false }
+        }
+        std.os.DirFd.close_quiet(std.os.DirFd.from_raw(slot_raw))
+        if found { return true }
+    }
+    false
+}
+
+/// True when `target` equals or encloses any open host root in `open_fds[0..count]` (or when an
+/// ancestor walk is incomplete, failing closed so the caller keeps its alias guard).
+priv fn ws_id_in_open_ancestors(
+    target: std.sys.FileId,
+    open_fds: view Vec<i32>,
+    count: u64,
+    ldir_raw: i32,
+) -> bool needs { std.os.Libc } {
+    for i in 0u64..count {
+        let raw = hc_slot_raw_fd(open_fds[i], ldir_raw)
+        if raw < 0 { continue }
+        match hc_collect_db_ancestor_ids(raw) {
+            .Complete { ids } => if ws_id_list_contains(ids, target) { return true }
+            .Incomplete => return true
+            .None => ()
+        }
+    }
+    false
+}
+
+priv fn ws_merge_ancestor_guard(
+    guard: view HcAncestorGuard,
+    mut ids: Vec<std.sys.FileId>,
+    mut protect_all: bool,
+) {
+    match guard {
+        .Complete { ids: gids } => for i in 0u64..gids.len() { ws_push_unique_id(mut ids, gids[i]) }
+        .Incomplete => protect_all = true
+        .None => ()
+    }
+}
+
+priv fn ws_merge_protected_root(
+    guard: view HcAncestorGuard,
+    mut ids: Vec<std.sys.FileId>,
+    mut subtree_ids: Vec<std.sys.FileId>,
+    mut protect_all: bool,
+) {
+    if guard is .Complete { ids: gids } && gids.len() > 0 {
+        ws_push_unique_id(mut subtree_ids, gids[0])
+    }
+    ws_merge_ancestor_guard(guard, mut ids, mut protect_all)
+}
+
+priv fn ws_any_ancestor_in(raw: i32, targets: view Vec<std.sys.FileId>) -> bool needs { std.os.Libc } {
+    if targets.len() == 0 { return false }
+    match hc_collect_db_ancestor_ids(raw) {
+        .Complete { ids } => {
+            for aid in ids {
+                if ws_id_list_contains(targets, aid) { break true }
+            } else { false }
+        }
+        _ => true
+    }
+}
+
+priv fn ws_collect_scan_opts(
+    open_fds: view Vec<i32>,
+    ldir_raw: i32,
+    excluded_hex64_ids: view Vec<std.sys.FileId>,
+    ws: WsPruneInput,
+    ancestor_guard: view HcAncestorGuard,
+    grace_ns: i64,
+    cutoff: i64,
+) -> WsScanOpts needs { std.os.Libc } {
+    let ids: Vec<std.sys.FileId> = []
+    let subtree_ids: Vec<std.sys.FileId> = []
+    let protect_all = ws.protect_all
+    ws_merge_protected_root(ancestor_guard, mut ids, mut subtree_ids, mut protect_all)
+    for i in 0u64..excluded_hex64_ids.len() {
+        let pid = excluded_hex64_ids[i]
+        ws_push_unique_id(mut ids, pid)
+        ws_push_unique_id(mut subtree_ids, pid)
+    }
+    for i in 0u64..ws.extra_tracked_ids.len() {
+        let tid = ws.extra_tracked_ids[i]
+        ws_push_unique_id(mut ids, tid)
+        ws_push_unique_id(mut subtree_ids, tid)
+    }
+    for i in 0u64..ws.extra_protected_ids.len() {
+        ws_push_unique_id(mut ids, ws.extra_protected_ids[i])
+    }
+    // Under `.Auto`, follow symlinks on all excluded `.Auto` roots (even when `k2-std` is absent)
+    // and protect both their ancestor chains and enclosed subtrees.
+    for i in 0u64..ws.excluded_roots.len() {
+        let ep = ws.excluded_roots[i]
+        if ep == "" || hc_has_nul(ep) { continue }
+        let opened = try std.os.DirFd.open_dir(ep)
+        match move opened {
+            .Ok(dir) => {
+                let g = hc_collect_db_ancestor_ids(dir.raw_fd())
+                std.os.DirFd.close_quiet(move dir)
+                ws_merge_protected_root(g, mut ids, mut subtree_ids, mut protect_all)
+            }
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.ENOENT && code != std.os.ENOTDIR {
+                    protect_all = true
+                }
+            }
+        }
+    }
+    // `ldir_raw` is normally `<cache-root>` itself, so guard only its ancestors (not descendants)
+    // unless an open managed root below points at the same directory.
+    if ldir_raw >= 0 {
+        let g = hc_collect_db_ancestor_ids(ldir_raw)
+        ws_merge_ancestor_guard(g, mut ids, mut protect_all)
+    }
+    for i in 0u64..open_fds.len() {
+        let raw = hc_slot_raw_fd(open_fds[i], ldir_raw)
+        if raw < 0 { continue }
+        if raw == ldir_raw {
+            match hc_dir_id_from_raw(raw) {
+                .Some(rid) => ws_push_unique_id(mut subtree_ids, rid)
+                .None => protect_all = true
+            }
+            continue
+        }
+        let g = hc_collect_db_ancestor_ids(raw)
+        ws_merge_protected_root(g, mut ids, mut subtree_ids, mut protect_all)
+    }
+    WsScanOpts { grace_ns, cutoff, scope: ws.scope, protected_ids: ids, subtree_ids, protect_all }
+}
+
+priv fn ws_rel_parts(prefix: str, full: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if full.len() <= prefix.len() || !full.starts_with(prefix) { return out }
+    let i = prefix.len()
+    let n = full.len()
+    while i < n {
+        while i < n && (full.byte(i) == '/' || full.byte(i) == '\\') { i += 1 }
+        let start = i
+        while i < n && full.byte(i) != '/' && full.byte(i) != '\\' { i += 1 }
+        if i > start { out.push(full[start..i].clone()) }
+    }
+    out
+}
+
+priv fn ws_is_eligible(last_ns: i64, grace_ns: i64, cutoff: i64) -> bool {
+    grace_ns <= 0 || (last_ns <= cutoff && last_ns < std.i64.MAX)
+}
+
+priv fn ws_is_whole_bucket(name: str) -> bool {
+    for b in ws_whole_buckets() {
+        if b == name { break true }
+    } else { false }
+}
+
+/// Excludes orphan `.prune-trash-*` bytes already counted by `hc_measure_dir` on `f<N>` (matching
+/// `hc_scan_root` across dry-run and apply), clamped to `info.remaining_bytes` so a concurrent
+/// change never subtracts from sibling stores.
+priv fn ws_subtract_trash_bytes(mut info: WsFmtInfo, mut report: HostCachePruneReport, bytes: u64) {
+    if bytes == 0 { return }
+    let delta = if bytes < info.remaining_bytes { bytes } else { info.remaining_bytes }
+    info.remaining_bytes = info.remaining_bytes - delta
+    report.total_before = hc_sat_sub_u64(report.total_before, delta)
+}
+
+/// Scans one `f<N>` store's disposable Tier 2 children and whole-bucket directories. Errors on an
+/// unreadable, symlinked, or non-directory child skip Tier 2 for this store alone (leaving its
+/// staged state uncommitted and its bytes in `total_before`) so sibling stores and host roots
+/// continue pruning.
+priv fn ws_scan_fmt_tier2(
+    fmt_raw: i32,
+    fmt_path: str,
+    fmt_idx: u64,
+    opts: view WsScanOpts,
+    mut info: WsFmtInfo,
+    mut items: Vec<WsTier2Item>,
+    mut report: HostCachePruneReport,
+) needs { std.os.Libc } {
+    let ps = HcProjectStore {}
+    defer hc_project_store_close(mut ps)
+    if (try open_project_store_children_into(fmt_raw, fmt_path, opts.scope, mut ps)) is .Err(_) {
+        return
+    }
+    let no_guard: HcAncestorGuard = HcAncestorGuard.None
+    let sub_rep = HostCachePruneReport {}
+    let sub_items: Vec<HostCacheItem> = []
+    let staged_children: Vec<WsChildRoot> = []
+    let staged_child_trash: Vec<HcTrashItem> = []
+    let staged_trash_bytes: u64 = 0
+    for ci in 0u64..ps.specs.len() {
+        let spec = hc_copy_spec(ps.specs[ci])
+        let rel = ws_rel_parts(fmt_path, spec.path)
+        let trash_before = staged_child_trash.len()
+        let scanned = try hc_scan_root_raw(spec, ci, ps.fds[ci], false, spec.allow_thinlto, false, opts.grace_ns, opts.cutoff, no_guard, mut sub_rep, mut sub_items, mut staged_child_trash)
+        if scanned is .Err(_) { return }
+        if staged_child_trash.len() > trash_before {
+            let cfd = std.os.DirFd.from_raw(ps.fds[ci])
+            defer { let _: i32 = std.os.DirFd.into_raw(move cfd) }
+            let depth = 1u64 + rel.len()
+            for ti in trash_before..staged_child_trash.len() {
+                let (tb, _) = hc_measure_dir(cfd, staged_child_trash[ti].name, 0, depth)
+                staged_trash_bytes = hc_sat_add_u64(staged_trash_bytes, tb)
+            }
+        }
+        staged_children.push(WsChildRoot { rel, spec })
+    }
+    let fmt_fd = std.os.DirFd.from_raw(fmt_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move fmt_fd) }
+    let .Ok(entries) = (try fmt_fd.list_dir()) else { return }
+    // Commit staged child state together so `child_trash[i].root_idx` always indexes `children`.
+    ws_subtract_trash_bytes(mut info, mut report, staged_trash_bytes)
+    info.children = staged_children
+    info.child_trash = staged_child_trash
+    // `fmt_bytes` is already counted once in `report.total_before`; add only entry counts here.
+    report.scanned_entries = report.scanned_entries + sub_rep.scanned_entries
+    for si in sub_items.view_of() {
+        items.push(WsTier2Item {
+            fmt_idx,
+            name: si.name.clone(),
+            target: .ChildEntry { child_idx: si.root_idx, kind: si.kind },
+            size: si.size,
+            last_ns: si.last_ns,
+        })
+    }
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
+        if hc_is_prune_trash_name(e.name) {
+            let (tb, _) = hc_measure_dir(fmt_fd, e.name, 0, 1)
+            ws_subtract_trash_bytes(mut info, mut report, tb)
+            info.trash.push(e.name.clone())
+            continue
+        }
+        if !ws_is_whole_bucket(e.name) { continue }
+        let .Ok(st) = (try fmt_fd.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)) else { continue }
+        if !(std.sys.stat_meta(st).kind is .Dir) || !hc_owned_by_euid(st) { continue }
+        let (size, last_ns) = hc_measure_dir(fmt_fd, e.name, hc_mtime_ns(st), 0)
+        report.scanned_entries = report.scanned_entries + 1
+        if ws_is_eligible(last_ns, opts.grace_ns, opts.cutoff) {
+            items.push(WsTier2Item {
+                fmt_idx,
+                name: e.name.clone(),
+                target: .WholeBucket,
+                size,
+                last_ns,
+            })
+        }
+    }
+}
+
+priv fn ws_scan_all(
+    ws: WsPruneInput,
+    opts: WsScanOpts,
+    mut report: HostCachePruneReport,
+) -> WsScan needs { std.os.Libc } fails { HostCacheError } {
+    let scan = WsScan {}
+    if ws.ws_raw < 0 { return scan }
+    let flavor = std.path.host_flavor()
+    let ws_path = join_cache_subdirs(flavor, ws.base_path, blood.drive_core.WORKSPACE_WS_SUBDIRS)
+    let slot_entries = match ws_list_dir_res(ws.ws_raw) {
+        .Ok(list) => list
+        .Err(code) => {
+            if code == std.os.ENOENT { return scan }
+            fail hc_root_errno(ws_path, code)
+        }
+    }
+    let cur_fmt = blood_core.CACHE_FORMAT.to_u64()
+    let ws_subtree_protected = opts.protect_all || ws_any_ancestor_in(ws.ws_raw, opts.subtree_ids)
+    for se in slot_entries {
+        if !is_ws_slot_key(se.name) { continue }
+        let .Some((slot_raw, slot_st, slot_id)) = ws_open_owned_dir_opt(ws.ws_raw, se.name) else { continue }
+        let slot_fd = std.os.DirFd.from_raw(slot_raw)
+        defer std.os.DirFd.close_quiet(move slot_fd)
+        // Use `mtime` (never `atime`) on `origin` so probing it does not reset the 1 h grace timer.
+        let slot_last = hc_mtime_ns(slot_st)
+        if (try slot_fd.fstatat(blood.drive_core.WORKSPACE_ORIGIN_LEAF, std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(ost) {
+            let om = hc_mtime_ns(ost)
+            if om > slot_last { slot_last = om }
+        }
+        let origin = blood.drive_core.WorkspaceStore.probe_origin_at(slot_fd)
+        let .Ok(fmt_entries) = (try slot_fd.list_dir()) else { continue }
+        let slot_subtree_protected = ws_subtree_protected || ws_id_list_contains(opts.subtree_ids, slot_id)
+        let slot_protected = slot_subtree_protected || ws_id_list_contains(opts.protected_ids, slot_id)
+        let slot_idx = scan.slots.len()
+        let slot_trash: Vec<str> = []
+        let slot_path = std.path.join_in(flavor, ws_path, se.name)
+        for fe in fmt_entries {
+            if fe.name == "." || fe.name == ".." { continue }
+            if hc_is_prune_trash_name(fe.name) {
+                if !slot_subtree_protected
+                    && (try slot_fd.fstatat(fe.name, std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(tst)
+                    && hc_dir_id_from_stat(tst) is .Some(tid)
+                    && !ws_id_list_contains(opts.protected_ids, tid)
+                {
+                    slot_trash.push(fe.name.clone())
+                }
+                continue
+            }
+            let .Some(version) = parse_ws_format_seg(fe.name) else { continue }
+            let .Some((fmt_raw, fmt_st, fmt_id)) = ws_open_owned_dir_opt(slot_raw, fe.name) else { continue }
+            defer std.os.DirFd.close_quiet(std.os.DirFd.from_raw(fmt_raw))
+            scan.tracked_fmt_ids.push(fmt_id)
+            let aliases_host = slot_subtree_protected || ws_id_list_contains(opts.protected_ids, fmt_id)
+            let (fmt_bytes, fmt_last) = if aliases_host {
+                (0u64, hc_mtime_ns(fmt_st))
+            } else {
+                hc_measure_dir(slot_fd, fe.name, hc_mtime_ns(fmt_st), 0)
+            }
+            if fmt_last > slot_last { slot_last = fmt_last }
+            let state: WsFmtState = if aliases_host { .Protected } else { .Active }
+            let info = WsFmtInfo {
+                slot_idx,
+                name: fe.name.clone(),
+                version,
+                id: fmt_id,
+                remaining_bytes: fmt_bytes,
+                last_ns: fmt_last,
+                state,
+                children: [],
+                trash: [],
+                child_trash: [],
+            }
+            if !aliases_host {
+                report.total_before = hc_sat_add_u64(report.total_before, fmt_bytes)
+                report.scanned_entries = report.scanned_entries + 1
+            }
+            // Leave newer format layouts (`N > CACHE_FORMAT`) intact in Tier 2.
+            if state is .Active && version <= cur_fmt {
+                let fmt_path = std.path.join_in(flavor, slot_path, fe.name)
+                ws_scan_fmt_tier2(fmt_raw, fmt_path, scan.fmts.len(), opts, mut info, mut scan.items, mut report)
+            }
+            scan.fmts.push(info)
+        }
+        scan.slots.push(WsSlotInfo {
+            key: se.name.clone(),
+            id: slot_id,
+            origin,
+            last_ns: slot_last,
+            protected: slot_protected,
+            trash: slot_trash,
+        })
+    }
+    scan
+}
+
+priv fn ws_lock_slot_raw(mut ws: WsPruneInput, key: str) -> i32 needs { std.os.Libc, std.sys.Fs } {
+    let locks_raw = ws_ensure_locks_raw(mut ws)
+    if locks_raw < 0 { return HC_FD_NONE }
+    let locks_fd = std.os.DirFd.from_raw(locks_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move locks_fd) }
+    match hc_acquire_sibling_lock_nb(locks_fd, "$key.lock") {
+        .Some(fd) => std.os.into_raw(move fd)
+        .None => HC_FD_NONE
+    }
+}
+
+priv fn ws_lock_lease_raw(fmt_raw: i32) -> i32 needs { std.os.Libc, std.sys.Fs } {
+    let fmt_fd = std.os.DirFd.from_raw(fmt_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move fmt_fd) }
+    match hc_acquire_sibling_lock_nb(fmt_fd, blood.drive_core.PRUNE_LOCK_LEAF) {
+        .Some(fd) => std.os.into_raw(move fd)
+        .None => HC_FD_NONE
+    }
+}
+
+priv fn ws_open_verified_dir(parent_raw: i32, leaf: str, expected: std.sys.FileId) -> i32 needs { std.os.Libc } {
+    let .Some((raw, _, id)) = ws_open_owned_dir_opt(parent_raw, leaf) else { return HC_FD_NONE }
+    if !hc_win_file_id_eq(id, expected) {
+        std.os.DirFd.close_quiet(std.os.DirFd.from_raw(raw))
+        return HC_FD_NONE
+    }
+    raw
+}
+
+priv fn ws_held_close(mut held: WsHeldFmt) needs { std.os.Libc } {
+    ws_close_file_raw(mut held.lease_raw)
+    ws_close_dir_raw(mut held.fmt_raw)
+    ws_close_dir_raw(mut held.slot_raw)
+    ws_close_file_raw(mut held.slot_lock_raw)
+    held.key = ""
+}
+
+priv fn ws_hold_fmt(
+    mut ws: WsPruneInput,
+    scan: view WsScan,
+    fmt_idx: u64,
+    mut held: WsHeldFmt,
+) -> WsLockOutcome needs { std.os.Libc, std.sys.Fs } {
+    if held.lease_raw >= 0 && held.fmt_idx == fmt_idx { return .Locked }
+    ws_held_close(mut held)
+    let fmt = scan.fmts[fmt_idx]
+    let slot = scan.slots[fmt.slot_idx]
+    let lock_raw = ws_lock_slot_raw(mut ws, slot.key)
+    if lock_raw < 0 { return .Busy }
+    let slot_raw = ws_open_verified_dir(ws.ws_raw, slot.key, slot.id)
+    if slot_raw < 0 {
+        ws_close_file_raw(mut lock_raw)
+        return .Gone
+    }
+    let fmt_raw = ws_open_verified_dir(slot_raw, fmt.name, fmt.id)
+    if fmt_raw < 0 {
+        ws_close_dir_raw(mut slot_raw)
+        ws_close_file_raw(mut lock_raw)
+        return .Gone
+    }
+    let lease_raw = ws_lock_lease_raw(fmt_raw)
+    if lease_raw < 0 {
+        ws_close_dir_raw(mut fmt_raw)
+        ws_close_dir_raw(mut slot_raw)
+        ws_close_file_raw(mut lock_raw)
+        return .Busy
+    }
+    held.key = slot.key.clone()
+    held.fmt_idx = fmt_idx
+    held.slot_lock_raw = lock_raw
+    held.slot_raw = slot_raw
+    held.fmt_raw = fmt_raw
+    held.lease_raw = lease_raw
+    .Locked
+}
+
+priv fn ws_mark_busy(mut scan: WsScan, fmt_idx: u64, mut report: HostCachePruneReport) {
+    if scan.fmts[fmt_idx].state is .Active {
+        scan.fmts[fmt_idx].state = .Busy
+        report.skipped_busy_stores = report.skipped_busy_stores + 1
+    }
+}
+
+priv fn ws_record_freed(mut scan: WsScan, fmt_idx: u64, bytes: u64, mut report: HostCachePruneReport) {
+    let avail = scan.fmts[fmt_idx].remaining_bytes
+    let delta = if bytes < avail { bytes } else { avail }
+    scan.fmts[fmt_idx].remaining_bytes = avail - delta
+    report.freed_bytes = hc_sat_add_u64(report.freed_bytes, delta)
+    report.remaining_bytes = hc_sat_sub_u64(report.remaining_bytes, delta)
+    report.removed_entries = report.removed_entries + 1
+}
+
+/// Removes orphan `.prune-trash-*` directories inside unlocked slots and format stores.
+priv fn ws_sweep_trash(mut ws: WsPruneInput, scan: view WsScan) needs { std.os.Libc, std.sys.Fs } {
+    if ws.ws_raw < 0 { return }
+    for slot in scan.slots.view_of() {
+        if slot.trash.len() == 0 { continue }
+        let lock_raw = ws_lock_slot_raw(mut ws, slot.key)
+        if lock_raw < 0 { continue }
+        defer ws_close_file_raw(mut lock_raw)
+        let slot_raw = ws_open_verified_dir(ws.ws_raw, slot.key, slot.id)
+        if slot_raw < 0 { continue }
+        let slot_fd = std.os.DirFd.from_raw(slot_raw)
+        defer std.os.DirFd.close_quiet(move slot_fd)
+        for name in slot.trash.view_of() {
+            hc_remove_retired_dir(slot_fd, name, false)
+        }
+    }
+    let held = WsHeldFmt {}
+    defer ws_held_close(mut held)
+    for fi in 0u64..scan.fmts.len() {
+        let fmt = scan.fmts[fi]
+        if !(fmt.state is .Active) { continue }
+        if fmt.trash.len() == 0 && fmt.child_trash.len() == 0 { continue }
+        if !(ws_hold_fmt(mut ws, scan, fi, mut held) is .Locked) { continue }
+        let fmt_fd = std.os.DirFd.from_raw(held.fmt_raw)
+        defer { let _: i32 = std.os.DirFd.into_raw(move fmt_fd) }
+        for name in fmt.trash.view_of() {
+            hc_remove_retired_dir(fmt_fd, name, false)
+        }
+        for t in fmt.child_trash.view_of() {
+            let child = fmt.children[t.root_idx]
+            let opened = try hc_open_dir_parts_nofollow(fmt_fd, child.rel)
+            let cfd = match move opened { .Ok(d) => d, .Err(_) => continue }
+            if (try hc_dir_fd_stat_owned_by(cfd, blood.drive_core.dir_cache_euid())).is_ok() {
+                hc_remove_retired_dir(cfd, t.name, t.check_k2_locks)
+            }
+            std.os.DirFd.close_quiet(move cfd)
+        }
+    }
+}
+
+/// Removes `origin` and the empty `<32hex>` slot directory while the caller holds
+/// `v1/locks/<key>.lock`. Closes `slot_raw` before `unlink_at(AT_REMOVEDIR)` for Windows.
+priv fn ws_try_remove_empty_slot_locked(ws_raw: i32, mut slot_raw: i32, key: str) needs { std.os.Libc } {
+    if slot_raw < 0 { return }
+    let slot_fd = std.os.DirFd.from_raw(slot_raw)
+    let entries_opt = (try slot_fd.list_dir()).ok()
+    let has_origin = false
+    let empty_except_origin = match entries_opt {
+        .None => false
+        .Some(entries) => for e in entries {
+            if e.name == "." || e.name == ".." { continue }
+            if e.name == blood.drive_core.WORKSPACE_ORIGIN_LEAF {
+                has_origin = true
+                continue
+            }
+            break false
+        } else { true }
+    }
+    if empty_except_origin && has_origin {
+        let ok_file = match (try slot_fd.fstatat(blood.drive_core.WORKSPACE_ORIGIN_LEAF, std.os.AT_SYMLINK_NOFOLLOW)) {
+            .Ok(st) => (std.sys.stat_meta(st).kind is .File) && hc_owned_by_euid(st)
+            .Err(_) => false
+        }
+        if !ok_file {
+            empty_except_origin = false
+        } else {
+            let unlinked = (try slot_fd.unlink_at(blood.drive_core.WORKSPACE_ORIGIN_LEAF, 0)).is_ok()
+            if !unlinked { empty_except_origin = false }
+        }
+    }
+    slot_raw = HC_FD_NONE
+    std.os.DirFd.close_quiet(move slot_fd)
+    if empty_except_origin {
+        let ws_fd = std.os.DirFd.from_raw(ws_raw)
+        defer { let _: i32 = std.os.DirFd.into_raw(move ws_fd) }
+        ws_fd.unlink_at(key, std.os.AT_REMOVEDIR) ?? ()
+    }
+}
+
+priv fn ws_retire_fmt_to_tmp_posix(
+    slot_fd: std.os.DirFd,
+    fmt_name: str,
+    tmp_fd: std.os.DirFd,
+    key: str,
+    expected_id: std.sys.FileId,
+) -> Option<str> needs { std.os.Libc } {
+    let pid_u = std.os.current_pid()
+    let nonce = std.rt.temp_nonce((pid_u & 0x7fff_ffffu32).to_i32(), "$key-$fmt_name")
+    let src = std.bytes.of_str(fmt_name)
+    let prefix = blood.drive_core.WORKSPACE_STALE_PREFIX
+    for attempt in 0u64..WS_RETIRE_ATTEMPTS {
+        let tag = nonce ^ attempt
+        let dst_name = "${prefix}${key}-${pid_u}-${tag}"
+        let dst = std.bytes.of_str(dst_name)
+        let exists_code = try {
+            let _ = tmp_fd.fstatat_bytes(dst.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        if exists_code == 0 { continue }
+        if exists_code != std.os.ENOENT { return .None }
+        let err = try {
+            std.os.DirFd.rename_at_bytes(slot_fd, src.view_of(), tmp_fd, dst.view_of())?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        if err == 0 {
+            let matched = match (try tmp_fd.fstatat_bytes(dst.view_of(), std.os.AT_SYMLINK_NOFOLLOW)) {
+                .Ok(st) => hc_dir_id_from_stat(st) is .Some(id) && hc_win_file_id_eq(id, expected_id)
+                .Err(_) => false
+            }
+            if matched { return .Some(dst_name) }
+            restore_retired_posix_to(tmp_fd, dst_name, slot_fd, fmt_name)
+            return .None
+        }
+        if err != std.os.EEXIST && err != std.os.ENOTEMPTY && err != std.os.ENOTDIR {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn ws_evict_whole_fmt(
+    mut ws: WsPruneInput,
+    mut scan: WsScan,
+    fmt_idx: u64,
+    origin_check: WsOriginCheck,
+    mode: CacheEvictMode,
+    mut report: HostCachePruneReport,
+) needs { std.os.Libc, std.sys.Fs } {
+    if !(scan.fmts[fmt_idx].state is .Active) { return }
+    let bytes = scan.fmts[fmt_idx].remaining_bytes
+    if mode is .DryRun {
+        ws_record_freed(mut scan, fmt_idx, bytes, mut report)
+        scan.fmts[fmt_idx].state = .Removed
+        return
+    }
+    if std.os.target() is .Wasm { return }
+    let slot_idx = scan.fmts[fmt_idx].slot_idx
+    let key = scan.slots[slot_idx].key.clone()
+    let slot_id = scan.slots[slot_idx].id
+    let fmt_name = scan.fmts[fmt_idx].name.clone()
+    let fmt_id = scan.fmts[fmt_idx].id
+    let lock_raw = ws_lock_slot_raw(mut ws, key)
+    if lock_raw < 0 {
+        ws_mark_busy(mut scan, fmt_idx, mut report)
+        return
+    }
+    defer ws_close_file_raw(mut lock_raw)
+    let slot_raw = ws_open_verified_dir(ws.ws_raw, key, slot_id)
+    if slot_raw < 0 {
+        scan.fmts[fmt_idx].state = .Removed
+        return
+    }
+    defer ws_close_dir_raw(mut slot_raw)
+    if origin_check is .RequireDeleted {
+        let sfd = std.os.DirFd.from_raw(slot_raw)
+        let status = blood.drive_core.WorkspaceStore.probe_origin_at(sfd)
+        let _: i32 = std.os.DirFd.into_raw(move sfd)
+        if !(status is .Deleted) { return }
+    }
+    let fmt_raw = ws_open_verified_dir(slot_raw, fmt_name, fmt_id)
+    if fmt_raw < 0 {
+        scan.fmts[fmt_idx].state = .Removed
+        return
+    }
+    defer ws_close_dir_raw(mut fmt_raw)
+    let lease_raw = ws_lock_lease_raw(fmt_raw)
+    if lease_raw < 0 {
+        ws_mark_busy(mut scan, fmt_idx, mut report)
+        return
+    }
+    defer ws_close_file_raw(mut lease_raw)
+    let (vacated, removed) = if std.os.target() is .Windows {
+        // NTFS refuses renaming a directory with an open descendant handle; drop the store handles
+        // while keeping `v1/locks/<key>.lock` held. Any racing read-only opener either blocks the
+        // rename or observes the moved directory in `workspace_readonly_still_current`.
+        ws_close_file_raw(mut lease_raw)
+        ws_close_dir_raw(mut fmt_raw)
+        let sfd = std.os.DirFd.from_raw(slot_raw)
+        defer { let _: i32 = std.os.DirFd.into_raw(move sfd) }
+        match hc_retire_owned_dir(sfd, fmt_name) {
+            .None => (false, false)
+            .Some(trash_name) => if !hc_stat_matches_dir_win(sfd, trash_name, fmt_id) {
+                let _ = hc_restore_retired_win(sfd, trash_name, fmt_name)
+                (false, false)
+            } else {
+                (true, hc_remove_prepared_dir(sfd, fmt_name, trash_name, false))
+            }
+        }
+    } else {
+        let tmp_raw = ws_ensure_tmp_raw(mut ws)
+        if tmp_raw < 0 {
+            (false, false)
+        } else {
+            let sfd = std.os.DirFd.from_raw(slot_raw)
+            defer { let _: i32 = std.os.DirFd.into_raw(move sfd) }
+            let tfd = std.os.DirFd.from_raw(tmp_raw)
+            defer { let _: i32 = std.os.DirFd.into_raw(move tfd) }
+            match ws_retire_fmt_to_tmp_posix(sfd, fmt_name, tfd, key, fmt_id) {
+                .None => (false, false)
+                .Some(stale_name) => (true, hc_remove_prepared_dir(tfd, fmt_name, stale_name, false))
+            }
+        }
+    }
+    if removed {
+        ws_record_freed(mut scan, fmt_idx, bytes, mut report)
+    }
+    if vacated {
+        scan.fmts[fmt_idx].state = .Removed
+        if !scan.slots[slot_idx].protected {
+            ws_try_remove_empty_slot_locked(ws.ws_raw, mut slot_raw, key)
+        }
+    }
+}
+
+priv fn ws_evict_tier1_deleted(
+    mut ws: WsPruneInput,
+    mut scan: WsScan,
+    now_ns: i64,
+    deleted_grace_ns: i64,
+    mode: CacheEvictMode,
+    mut report: HostCachePruneReport,
+) needs { std.os.Libc, std.sys.Fs } {
+    let eff_grace = if deleted_grace_ns < 0 { 0i64 } else { deleted_grace_ns }
+    let cutoff = hc_sub_ns_sat(now_ns, eff_grace)
+    let skip_under_cap = eff_grace < WS_DELETED_GRACE_NS
+    let under_cutoff = hc_sub_ns_sat(now_ns, WS_DELETED_GRACE_NS)
+    for si in 0u64..scan.slots.len() {
+        if !(scan.slots[si].origin is .Deleted) { continue }
+        let last_ns = scan.slots[si].last_ns
+        if !ws_is_eligible(last_ns, eff_grace, cutoff) { continue }
+        // Tier 1b runs after Tier 1a; skip slots already eligible under the 1 h grace so removed
+        // empty slots are not re-locked and slots whose origin changed are not re-probed.
+        if skip_under_cap && ws_is_eligible(last_ns, WS_DELETED_GRACE_NS, under_cutoff) { continue }
+        let had_fmt = false
+        for fi in 0u64..scan.fmts.len() {
+            if scan.fmts[fi].slot_idx != si { continue }
+            had_fmt = true
+            ws_evict_whole_fmt(mut ws, mut scan, fi, .RequireDeleted, mode, mut report)
+        }
+        if !had_fmt && !scan.slots[si].protected && (mode is .Apply) {
+            let key = scan.slots[si].key.clone()
+            let slot_id = scan.slots[si].id
+            let lock_raw = ws_lock_slot_raw(mut ws, key)
+            if lock_raw < 0 { continue }
+            defer ws_close_file_raw(mut lock_raw)
+            let slot_raw = ws_open_verified_dir(ws.ws_raw, key, slot_id)
+            if slot_raw < 0 { continue }
+            let sfd = std.os.DirFd.from_raw(slot_raw)
+            let still_del = blood.drive_core.WorkspaceStore.probe_origin_at(sfd) is .Deleted
+            let _: i32 = std.os.DirFd.into_raw(move sfd)
+            if still_del {
+                ws_try_remove_empty_slot_locked(ws.ws_raw, mut slot_raw, key)
+            } else {
+                ws_close_dir_raw(mut slot_raw)
+            }
+        }
+    }
+}
+
+priv fn ws_evict_tier1_old_formats(
+    mut ws: WsPruneInput,
+    mut scan: WsScan,
+    now_ns: i64,
+    phase: WsOldFormatPhase,
+    mode: CacheEvictMode,
+    mut report: HostCachePruneReport,
+) needs { std.os.Libc, std.sys.Fs } {
+    let ttl = match phase {
+        .UnderCap => WS_OLD_FORMAT_TTL_NS
+        .OverCap => WS_OLD_FORMAT_OVER_CAP_TTL_NS
+    }
+    let cutoff = hc_sub_ns_sat(now_ns, ttl)
+    let cur_fmt = blood_core.CACHE_FORMAT.to_u64()
+    for fi in 0u64..scan.fmts.len() {
+        if !(scan.fmts[fi].state is .Active) { continue }
+        if scan.fmts[fi].version >= cur_fmt { continue }
+        if !ws_is_eligible(scan.fmts[fi].last_ns, ttl, cutoff) { continue }
+        ws_evict_whole_fmt(mut ws, mut scan, fi, .Skip, mode, mut report)
+    }
+}
+
+priv fn ws_tier2_tie_rank(target: WsTier2Kind) -> u8 {
+    match target {
+        .ChildEntry { kind, .. } => hc_evict_tie_rank(kind)
+        .WholeBucket => 1u8
+    }
+}
+
+priv fn ws_tier2_order(a: WsTier2Item, b: WsTier2Item) -> Ordering {
+    if a.last_ns < b.last_ns { return Ordering.Less }
+    if a.last_ns > b.last_ns { return Ordering.Greater }
+    let ra = ws_tier2_tie_rank(a.target)
+    let rb = ws_tier2_tie_rank(b.target)
+    if ra < rb { return Ordering.Less }
+    if ra > rb { return Ordering.Greater }
+    if a.fmt_idx < b.fmt_idx { return Ordering.Less }
+    if a.fmt_idx > b.fmt_idx { return Ordering.Greater }
+    std.Ord.cmp(a.name, b.name)
+}
+
+priv fn ws_tier2_before_host(w: WsTier2Item, h: HostCacheItem) -> bool {
+    if w.last_ns != h.last_ns { return w.last_ns < h.last_ns }
+    ws_tier2_tie_rank(w.target) < hc_evict_tie_rank(h.kind)
+}
+
+priv fn ws_evict_tier2_item(
+    mut ws: WsPruneInput,
+    mut scan: WsScan,
+    mut held: WsHeldFmt,
+    item: WsTier2Item,
+    mode: CacheEvictMode,
+    mut report: HostCachePruneReport,
+) needs { std.os.Libc, std.sys.Fs } {
+    if !(scan.fmts[item.fmt_idx].state is .Active) { return }
+    let removed = match mode {
+        .DryRun => true
+        .Apply => {
+            match ws_hold_fmt(mut ws, scan, item.fmt_idx, mut held) {
+                .Locked => ()
+                .Busy => { ws_mark_busy(mut scan, item.fmt_idx, mut report); return }
+                .Gone => { scan.fmts[item.fmt_idx].state = .Removed; return }
+            }
+            let fmt_fd = std.os.DirFd.from_raw(held.fmt_raw)
+            defer { let _: i32 = std.os.DirFd.into_raw(move fmt_fd) }
+            match item.target {
+                .WholeBucket => hc_remove_pkg_tree(fmt_fd, item.name)
+                .ChildEntry { child_idx, kind } => {
+                    let child = scan.fmts[item.fmt_idx].children[child_idx]
+                    let opened = try hc_open_dir_parts_nofollow(fmt_fd, child.rel)
+                    let cfd = match move opened { .Ok(d) => d, .Err(_) => return }
+                    defer std.os.DirFd.close_quiet(move cfd)
+                    if (try hc_dir_fd_stat_owned_by(cfd, blood.drive_core.dir_cache_euid())).is_err() {
+                        return
+                    }
+                    let hitem = HostCacheItem {
+                        root_idx: child_idx,
+                        name: item.name.clone(),
+                        kind,
+                        size: item.size,
+                        last_ns: item.last_ns,
+                    }
+                    let overlap = RootOverlap { pkg: false, thinlto: child.spec.allow_thinlto }
+                    remove_item_for_spec(cfd, child.spec, hitem, overlap)
+                }
+            }
+        }
+    }
+    if removed {
+        ws_record_freed(mut scan, item.fmt_idx, item.size, mut report)
+    }
+}
+
+priv fn ws_tier3_order(a: WsTier3Key, b: WsTier3Key) -> Ordering {
+    if a.newer < b.newer { return Ordering.Less }
+    if a.newer > b.newer { return Ordering.Greater }
+    if a.last_ns < b.last_ns { return Ordering.Less }
+    if a.last_ns > b.last_ns { return Ordering.Greater }
+    let kc = std.Ord.cmp(a.key, b.key)
+    if !(kc is Ordering.Equal) { return kc }
+    if a.version < b.version { Ordering.Less }
+    else if a.version > b.version { Ordering.Greater }
+    else { Ordering.Equal }
+}
+
+priv fn ws_evict_tier3(
+    mut ws: WsPruneInput,
+    mut scan: WsScan,
+    target_bytes: u64,
+    grace_ns: i64,
+    cutoff: i64,
+    mode: CacheEvictMode,
+    mut report: HostCachePruneReport,
+) needs { std.os.Libc, std.sys.Fs } {
+    let cur_fmt = blood_core.CACHE_FORMAT.to_u64()
+    let order: Vec<WsTier3Key> = []
+    for fi in 0u64..scan.fmts.len() {
+        let f = scan.fmts[fi]
+        if !(f.state is .Active) || f.remaining_bytes == 0 { continue }
+        if !ws_is_eligible(f.last_ns, grace_ns, cutoff) { continue }
+        order.push(WsTier3Key {
+            fmt_idx: fi,
+            newer: if f.version > cur_fmt { 1u8 } else { 0u8 },
+            last_ns: f.last_ns,
+            key: scan.slots[f.slot_idx].key.clone(),
+            version: f.version,
+        })
+    }
+    order.sort_by(|a: WsTier3Key, b: WsTier3Key| -> Ordering { ws_tier3_order(a, b) })
+    for entry in order.view_of() {
+        if report.remaining_bytes <= target_bytes { break }
+        ws_evict_whole_fmt(mut ws, mut scan, entry.fmt_idx, .Skip, mode, mut report)
+    }
+}
+
+priv fn ws_entry_is_enoent(dir_raw: i32, leaf: str) -> bool needs { std.os.Libc } {
+    let dir = std.os.DirFd.from_raw(dir_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move dir) }
+    match (try dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Err(std.os.Errno { code }) => code == std.os.ENOENT
+        .Ok(_) => false
+    }
+}
+
+priv fn ws_child_matches_id(parent_raw: i32, leaf: str, expected: std.sys.FileId) -> bool needs { std.os.Libc } {
+    let parent = std.os.DirFd.from_raw(parent_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move parent) }
+    match (try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Ok(st) => hc_dir_id_from_stat(st) is .Some(cur) && hc_win_file_id_eq(cur, expected)
+        .Err(_) => false
+    }
+}
+
+priv fn ws_slot_absent(ws: WsPruneInput, ws_id_opt: Option<std.sys.FileId>, key: str) -> bool needs { std.os.Libc } {
+    let ws_leaf = blood.drive_core.WORKSPACE_WS_SUBDIRS[1]
+    match ws_id_opt {
+        .None => ws.ws_raw < 0 && ws_entry_is_enoent(ws.v1_raw, ws_leaf)
+        .Some(ws_id) => ws_child_matches_id(ws.v1_raw, ws_leaf, ws_id) && ws_entry_is_enoent(ws.ws_raw, key)
+    }
+}
+
+/// Removes empty, unlocked `v1/locks/<32hex>.lock` files whose matching `v1/ws/<32hex>` slot does
+/// not exist, plus any leftover empty `.prune-trash-*` lock files. Never creates `v1/locks` or
+/// missing lock files; callers invoke this only on `.Apply` while holding `<cache>/.prune.lock`.
+/// `acquire_lock_file` re-verifies `FileId` after locking and retries on removal or replacement,
+/// and `acquire_dir_lock` re-verifies `FileId` and returns `.Unavailable` on mismatch, so
+/// unlinking under an exclusive lock stays race-free with concurrent openers.
+priv fn ws_sweep_orphan_locks(mut ws: WsPruneInput, opts: view WsScanOpts) needs { std.os.Libc, std.sys.Fs } {
+    if std.os.target() is .Wasm || opts.protect_all { return }
+    if !ws_prepare_orphan_locks(mut ws) { return }
+    let locks_raw = ws.locks_raw
+    let .Some(locks_id) = hc_dir_id_from_raw(locks_raw) else { return }
+    let locks_leaf = blood.drive_core.WORKSPACE_LOCKS_SUBDIRS[1]
+    if !ws_child_matches_id(ws.v1_raw, locks_leaf, locks_id) { return }
+    if ws_id_list_contains(opts.protected_ids, locks_id) || ws_any_ancestor_in(locks_raw, opts.subtree_ids) {
+        return
+    }
+    let ws_leaf = blood.drive_core.WORKSPACE_WS_SUBDIRS[1]
+    let ws_id_opt: Option<std.sys.FileId> = if ws.ws_raw >= 0 {
+        let .Some(id) = hc_dir_id_from_raw(ws.ws_raw) else { return }
+        if !ws_child_matches_id(ws.v1_raw, ws_leaf, id) { return }
+        .Some(id)
+    } else {
+        if !ws_entry_is_enoent(ws.v1_raw, ws_leaf) { return }
+        .None
+    }
+    let .Ok(entries) = ws_list_dir_res(locks_raw) else { return }
+    let locks_fd = std.os.DirFd.from_raw(locks_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move locks_fd) }
+    for e in entries {
+        if hc_is_prune_trash_name(e.name) {
+            if (try locks_fd.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(tst)
+                && dir_lock_stat_ok(tst, .OwnerPrivate)
+                && std.sys.stat_meta(tst).len == 0
+            {
+                locks_fd.unlink_at(e.name, 0) ?? ()
+            }
+            continue
+        }
+        let .Some(key) = parse_ws_lock_key(e.name) else { continue }
+        if ws.ws_raw >= 0 && !ws_entry_is_enoent(ws.ws_raw, key) { continue }
+        let lock_fd = match acquire_dir_lock(locks_fd, e.name, .ReadWriteExisting, .OwnerPrivate, .ExclusiveNonBlocking) {
+            .Acquired(fd) => fd
+            .Busy | .Missing | .Unavailable => continue
+        }
+        let is_empty = match (try lock_fd.borrow().fstat()) {
+            .Ok(st) => std.sys.stat_meta(st).len == 0
+            .Err(_) => false
+        }
+        let trash_opt: Option<str> = if is_empty && ws_slot_absent(ws, ws_id_opt, key) {
+            if std.os.target() is .Windows {
+                // Rename aside before closing and unlinking so a concurrent first-attempt opener in
+                // `acquire_lock_file_in_mode` (which retries `Denied` only after observing a
+                // delete-pending entry) never sees a delete-pending `<key>.lock` if `win_unlink_at`
+                // falls back to legacy `FileDispositionInfo`.
+                hc_retire_dir_in(locks_fd, e.name)
+            } else {
+                locks_fd.unlink_at(e.name, 0) ?? ()
+                .None
+            }
+        } else {
+            .None
+        }
+        unlock_and_close_raw(std.os.into_raw(move lock_fd))
+        if trash_opt is .Some(trash) {
+            locks_fd.unlink_at(trash, 0) ?? ()
+        }
+    }
+}
+
+priv fn ws_measure_unmanaged_slot(
+    ws_fd: std.os.DirFd,
+    key: str,
+    tracked_fmt_ids: view Vec<std.sys.FileId>,
+) -> u64 needs { std.os.Libc } {
+    let opened = try ws_fd.open_dir_at_nofollow(key)
+    let slot_fd = match move opened { .Ok(d) => d, .Err(_) => return 0 }
+    defer std.os.DirFd.close_quiet(move slot_fd)
+    let .Ok(entries) = (try slot_fd.list_dir()) else { return 0 }
+    let total: u64 = 0
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
+        let .Ok(st) = (try slot_fd.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)) else { continue }
+        let meta = std.sys.stat_meta(st)
+        match meta.kind {
+            .File => if e.name != blood.drive_core.WORKSPACE_ORIGIN_LEAF {
+                total = hc_sat_add_u64(total, meta.len)
+            }
+            .Dir => {
+                if hc_dir_id_from_stat(st) is .Some(id) && ws_id_list_contains(tracked_fmt_ids, id) {
+                    continue
+                }
+                let (sub, _) = hc_measure_dir(slot_fd, e.name, 0, 1)
+                total = hc_sat_add_u64(total, sub)
+            }
+            _ => ()
+        }
+    }
+    total
+}
+
+priv fn ws_measure_unmanaged_ws(
+    v1_fd: std.os.DirFd,
+    ws_leaf: str,
+    tracked_fmt_ids: view Vec<std.sys.FileId>,
+) -> u64 needs { std.os.Libc } {
+    let opened = try v1_fd.open_dir_at_nofollow(ws_leaf)
+    let ws_fd = match move opened { .Ok(d) => d, .Err(_) => return 0 }
+    defer std.os.DirFd.close_quiet(move ws_fd)
+    let .Ok(entries) = (try ws_fd.list_dir()) else { return 0 }
+    let total: u64 = 0
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
+        let .Ok(st) = (try ws_fd.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)) else { continue }
+        let meta = std.sys.stat_meta(st)
+        match meta.kind {
+            .File => total = hc_sat_add_u64(total, meta.len)
+            .Dir => {
+                let sub = if is_ws_slot_key(e.name) {
+                    ws_measure_unmanaged_slot(ws_fd, e.name, tracked_fmt_ids)
+                } else {
+                    hc_measure_dir(ws_fd, e.name, 0, 1).0
+                }
+                total = hc_sat_add_u64(total, sub)
+            }
+            _ => ()
+        }
+    }
+    total
+}
+
+priv fn ws_measure_unmanaged_container(
+    dir: std.os.DirFd,
+    kind: WsContainerKind,
+    tracked_root_ids: view Vec<std.sys.FileId>,
+    tracked_fmt_ids: view Vec<std.sys.FileId>,
+) -> u64 needs { std.os.Libc } {
+    let .Ok(entries) = (try dir.list_dir()) else { return 0 }
+    let v1_leaf = blood.drive_core.WORKSPACE_WS_SUBDIRS[0]
+    let ws_leaf = blood.drive_core.WORKSPACE_WS_SUBDIRS[1]
+    let locks_leaf = blood.drive_core.WORKSPACE_LOCKS_SUBDIRS[1]
+    let tc_leaf = blood.drive_core.TOOLCHAIN_CACHE_LEAF
+    let total: u64 = 0
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
+        if (kind is .Base) && e.name == blood.drive_core.PRUNE_LOCK_LEAF { continue }
+        if (kind is .V1) && e.name == locks_leaf { continue }
+        let .Ok(st) = (try dir.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)) else { continue }
+        let meta = std.sys.stat_meta(st)
+        match meta.kind {
+            .File => total = hc_sat_add_u64(total, meta.len)
+            .Dir => {
+                if hc_dir_id_from_stat(st) is .Some(id) && ws_id_list_contains(tracked_root_ids, id) {
+                    continue
+                }
+                if (kind is .Base) && (e.name == v1_leaf || e.name == tc_leaf) {
+                    let sub_kind: WsContainerKind = if e.name == v1_leaf { .V1 } else { .Toolchain }
+                    let opened = try dir.open_dir_at_nofollow(e.name)
+                    match move opened {
+                        .Ok(sub_fd) => {
+                            let sub = ws_measure_unmanaged_container(sub_fd, sub_kind, tracked_root_ids, tracked_fmt_ids)
+                            std.os.DirFd.close_quiet(move sub_fd)
+                            total = hc_sat_add_u64(total, sub)
+                        }
+                        .Err(_) => ()
+                    }
+                } else if (kind is .V1) && e.name == ws_leaf {
+                    let sub = ws_measure_unmanaged_ws(dir, ws_leaf, tracked_fmt_ids)
+                    total = hc_sat_add_u64(total, sub)
+                } else {
+                    let (sub, _) = hc_measure_dir(dir, e.name, 0, 1)
+                    total = hc_sat_add_u64(total, sub)
+                }
+            }
+            _ => ()
+        }
+    }
+    total
+}
+
+/// Measures regular-file bytes under `<cache-root>` outside managed host roots and
+/// `v1/ws/<32hex>/f<N>` stores (excluding `.prune.lock`, `v1/locks`, and slot `origin` files).
+priv fn ws_measure_unmanaged(
+    ws: WsPruneInput,
+    tracked_root_ids: view Vec<std.sys.FileId>,
+    tracked_fmt_ids: view Vec<std.sys.FileId>,
+) -> u64 needs { std.os.Libc } {
+    if !(ws.unmanaged is .Measure) || ws.base_raw < 0 { return 0 }
+    if hc_dir_id_from_raw(ws.base_raw) is .Some(bid) && ws_id_list_contains(tracked_root_ids, bid) {
+        return 0
+    }
+    let base_fd = std.os.DirFd.from_raw(ws.base_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move base_fd) }
+    let opened = try base_fd.open_dir_at_nofollow(".")
+    let scan_fd = match move opened { .Ok(d) => d, .Err(_) => return 0 }
+    defer std.os.DirFd.close_quiet(move scan_fd)
+    ws_measure_unmanaged_container(scan_fd, .Base, tracked_root_ids, tracked_fmt_ids)
+}

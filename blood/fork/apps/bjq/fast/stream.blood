@@ -1,0 +1,816 @@
+namespace bjq;
+
+/// Runs `plan` over one JSON object opening at `at` in `data` (not requiring EOF after `}`).
+/// Returns `Fallback` without touching `out` whenever the general evaluator must handle it.
+priv fn fast_match_at_track(data: [u8], at: u64, plan: FastPlan, track: CleanTrack, mut slots: Vec<Span>, mut st: WalkState, mut dup: DupScratch) -> StepOutcome {
+    if !(track is CleanTrack.Ignore) { dup_reset(mut dup) }
+    let end: u64 = match walk_trie(data, at, plan, TRIE_ROOT, 0, track, mut slots, mut st, mut dup) {
+        .Some(value) => value,
+        .None => return StepOutcome.Fallback,
+    }
+    if plan.pred_root is .Some(p_root) {
+        match eval_pred(data, plan, slots, st, p_root) {
+            .Some(matched) => if !matched { return StepOutcome.Skipped { end } },
+            .None => return StepOutcome.Fallback,
+        }
+    }
+    StepOutcome.Emitted { end, truthy: true }
+}
+
+priv fn fast_match_at(data: [u8], at: u64, plan: FastPlan, mut slots: Vec<Span>, mut st: WalkState, mut dup: DupScratch) -> StepOutcome {
+    fast_match_at_track(data, at, plan, plan.clean_track, mut slots, mut st, mut dup)
+}
+
+/// Evaluates `plan` over one JSON object at `at` for `-s` `MapCount`/`MapInto` without decoding unreferenced fields.
+priv fn fast_slurp_at(
+    data: [u8], at: u64, plan: FastPlan, mut slots: Vec<Span>, mut dup: DupScratch,
+    count_only: bool, mut count: u64, mut held: buf<Value>, mut all_shallow: bool,
+) -> Option<u64> {
+    if count_only && emit_may_fault(plan.emit) { return .None }
+    let st: WalkState = WalkState { present: 0u64, plain: 0u64, clean: true, dup_ok: true }
+    let end: u64 = match fast_match_at(data, at, plan, mut slots, mut st, mut dup) {
+        StepOutcome.Emitted { end, .. } => end,
+        StepOutcome.Skipped { end } => return .Some(end),
+        StepOutcome.Fallback => return .None,
+    }
+    if count_only { count = count + 1u64; return .Some(end) }
+    let slice: [u8] = match plan.emit {
+        EmitKind.SingleField { slot } => if (st.present & slot.bit()) == 0u64 {
+            held.push(Value.Null)
+            return .Some(end)
+        } else { data[slots[slot.index()].start..slots[slot.index()].end] },
+        EmitKind.WholeObject => data[at..end],
+        _ => return .None,
+    }
+    let (v, shallow) = try { decode_value_bytes_strict_depth(slice, std.json.MAX_DEPTH)? } catch { std.json.Bad { .. } => return .None }
+    if !shallow { all_shallow = false }
+    held.push(move v)
+    Option.Some(end)
+}
+
+/// Zero-DOM hit path for `group_by(.k)` / `unique_by(.k)` when the group key already exists and no
+/// `last` element is needed; returns `None` on a new group, escaped key, or non-scalar so the row decodes normally.
+priv fn fast_group_at(data: [u8], at: u64, plan: FastPlan, mut slots: Vec<Span>, mut dup: DupScratch, mut acc: Ordered) -> Option<u64> {
+    if acc.buckets.len() == 0u64 { return .None }
+    let EmitKind.SingleField { slot } = plan.emit else { return .None }
+    let st: WalkState = WalkState { present: 0u64, plain: 0u64, clean: true, dup_ok: true }
+    let end: u64 = walk_trie(data, at, plan, TRIE_ROOT, 1u64, CleanTrack.Ignore, mut slots, mut st, mut dup)?
+    let bit: u64 = slot.bit()
+    let idx: u64 = if (st.present & bit) == 0u64 { acc.scalars.lookup_bytes(b"null")? }
+        else if (st.plain & bit) == 0u64 { return .None }
+        else {
+            let sp: Span = slots[slot.index()]; let c: u8 = data[sp.start]
+            if c == '"' { acc.strings.lookup_bytes(data[sp.start + 1u64..sp.end - 1u64])? }
+            else if c == 'n' || c == 't' || c == 'f' || c == '-' || is_digit(c) { acc.scalars.lookup_bytes(data[sp.start..sp.end])? }
+            else { return .None }
+        }
+    acc.rows += 1u64; acc.buckets[idx].count += 1u64
+    .Some(end)
+}
+
+@inline
+priv fn checked_arith_i64(op: BinOp, a: i64, b: i64) -> Option<i64> {
+    if a < -999_999_999_999_999i64 || a > 999_999_999_999_999i64
+        || b < -999_999_999_999_999i64 || b > 999_999_999_999_999i64
+    {
+        return .None
+    }
+    let res: i64 = match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => if (a == 0i64 && b < 0i64) || (b == 0i64 && a < 0i64)
+            || a < -31_622_776i64 || a > 31_622_776i64
+            || b < -31_622_776i64 || b > 31_622_776i64 {
+            return .None
+        } else { a * b },
+        .Mod => if b == 0i64 { return .None } else { a % b },
+        _ => return .None,
+    }
+    if res < -999_999_999_999_999i64 || res > 999_999_999_999_999i64 { .None } else { .Some(res) }
+}
+
+@inline
+priv fn raw_type_tag(c: u8) -> str {
+    if c == '"' { "string" }
+    else if c == 'n' { "null" }
+    else if c == 't' || c == 'f' { "boolean" }
+    else if c == '[' { "array" }
+    else if c == '{' { "object" }
+    else { "number" }
+}
+
+@inline
+priv fn push_field_arith(
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    slots: Vec<Span>,
+    st: WalkState,
+    spec: ArithSpec,
+) -> bool {
+    let is_null: bool = if (st.present & spec.slot.bit()) == 0u64 {
+        true
+    } else {
+        data[slots[spec.slot.index()].start] == 'n'
+    }
+    if is_null {
+        if !(spec.op is BinOp.Add) { return false }
+        out.push_str(spec.null_rhs)
+        return true
+    }
+    let sp: Span = slots[spec.slot.index()]
+    let c: u8 = data[sp.start]
+    if c != '-' && !is_digit(c) { return false }
+    if spec.is_int {
+        if parse_canon_i64_key(data, sp.start, sp.end) is .Some(pk) {
+            let iv: i64 = (pk ^ 0x8000_0000_0000_0000u64).to_i64()
+            let (la, rb) = if spec.flipped { (spec.rint, iv) } else { (iv, spec.rint) }
+            if checked_arith_i64(spec.op, la, rb) is .Some(res) {
+                out.push_i64(res)
+                return true
+            }
+        }
+    }
+    if spec.op is .Mod { return false }
+    let .Some(fa) = parse_f64_slice(data, sp.start, sp.end) else { return false }
+    let fv: f64 = match spec.op {
+        .Add => fa + spec.rhs,
+        .Sub => if spec.flipped { spec.rhs - fa } else { fa - spec.rhs },
+        .Mul => fa * spec.rhs,
+        _ => return false,
+    }
+    let inf: f64 = 1.0 / 0.0
+    if fv != fv || fv == inf || fv == -inf { return false }
+    push_double(mut out, fv)
+    true
+}
+
+@inline
+priv fn emit_field_arith(
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    slots: Vec<Span>,
+    st: WalkState,
+    spec: ArithSpec,
+    style: EmitStyle,
+    end: u64,
+) -> StepOutcome {
+    if !push_field_arith(mut out, data, slots, st, spec) { return StepOutcome.Fallback }
+    if !(style is EmitStyle.Join) { out.push_byte('\n') }
+    StepOutcome.Emitted { end, truthy: true }
+}
+
+@inline
+priv fn emit_fast_hit(
+    mut out: std.bytes.Bytes,
+    mut dup: DupScratch,
+    data: [u8],
+    obj_at: u64,
+    end: u64,
+    slots: Vec<Span>,
+    st: WalkState,
+    emit: EmitKind,
+    fmt: Format,
+    style: EmitStyle,
+    root_len: u64,
+) -> StepOutcome {
+    match emit {
+        EmitKind.SingleField { slot } => emit_single_slot(mut out, data, slots, st, slot, style, end),
+        EmitKind.WholeObject => {
+            if !fmt.compact || fmt.sorted || !st.clean || !st.dup_ok { return StepOutcome.Fallback }
+            out.push_bytes(data[obj_at..end])
+            if !(style is EmitStyle.Join) { out.push_byte('\n') }
+            StepOutcome.Emitted { end, truthy: true }
+        },
+        EmitKind.Construct { fields, suffix, proj_mask } => {
+            emit_construct(mut out, data, slots, st, fields, suffix, proj_mask, end, root_len)
+        },
+        EmitKind.Template { mode, fields, suffix, proj_mask } => {
+            emit_template(mut out, data, slots, st, mode, fields, suffix, proj_mask, end)
+        },
+        EmitKind.Pair { op, left, right } => {
+            let .Some(fv) = eval_pair_f64(data, slots, st, op, left, right) else { return StepOutcome.Fallback }
+            push_double(mut out, fv)
+            if !(style is EmitStyle.Join) { out.push_byte('\n') }
+            StepOutcome.Emitted { end, truthy: true }
+        },
+        EmitKind.FieldOp { slot, op } => {
+            let raw: bool = !(style is EmitStyle.Json); let join: bool = style is EmitStyle.Join
+            let has: bool = (st.present & slot.bit()) != 0u64; let pl: bool = (st.plain & slot.bit()) != 0u64
+            match op {
+                .TypeOf => {
+                    let c: u8 = if !has { 'n' } else { data[slots[slot.index()].start] }
+                    if !raw { out.push_byte('"') }; out.push_str(raw_type_tag(c)); if !raw { out.push_byte('"') }
+                },
+                .AsciiDown | .AsciiUp => {
+                    if !has || !pl { return .Fallback }
+                    let sp: Span = slots[slot.index()]; if data[sp.start] != '"' { return .Fallback }
+                    let down: bool = op is .AsciiDown
+                    let s0: u64 = if raw { sp.start + 1u64 } else { sp.start }; let s1: u64 = if raw { sp.end - 1u64 } else { sp.end }
+                    let _ = out.write_spare(s1 - s0 + 1u64, |mut w: std.bytes.SpareWriter| -> () {
+                        for k in s0..s1 {
+                            let b: u8 = data[k]
+                            w.push(if down { if b >= 'A' && b <= 'Z' { b + 32u8 } else { b } } else if b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+                        }
+                        if !join { w.push('\n') }
+                    })
+                    return .Emitted { end, truthy: true }
+                },
+                .ToJson => if raw {
+                    let StepOutcome.Emitted { .. } = emit_single_slot(mut out, data, slots, st, slot, EmitStyle.Json, end) else { return .Fallback }
+                    if join && out.len() > 0u64 { out.truncate(out.len() - 1u64) }
+                    return .Emitted { end, truthy: true }
+                } else if !has { out.push_bytes(b"\"null\"") } else {
+                    let sp: Span = slots[slot.index()]; let c: u8 = data[sp.start]
+                    if c == '"' {
+                        if !pl && !json_str_span_canonical(data, sp.start, sp.end) { return .Fallback }
+                        push_json_quoted_canonical(mut out, data, sp.start, sp.end)
+                    } else if pl && (c == 'n' || c == 't' || c == 'f' || ((c == '-' || is_digit(c)) && !needs_dec_reformat(data, sp.start, sp.end))) {
+                        out.push_byte('"'); out.push_bytes(data[sp.start..sp.end]); out.push_byte('"')
+                    } else { return .Fallback }
+                },
+                .Length => if !has {
+                    out.push_byte('0')
+                } else {
+                    let sp: Span = slots[slot.index()]; let c: u8 = data[sp.start]
+                    if c == 'n' {
+                        out.push_byte('0')
+                    } else if c == '[' {
+                        if sp.end == sp.start + 2u64 {
+                            out.push_byte('0')
+                        } else {
+                            let .Some((cnt, _)) = skip_count_array(data, sp.start) else { return .Fallback }
+                            out.push_u64(cnt)
+                        }
+                    } else if fast_length_at(mut out, mut dup, data, sp.start, false, style) is StepOutcome.Emitted { .. } {
+                        return StepOutcome.Emitted { end, truthy: true }
+                    } else {
+                        return StepOutcome.Fallback
+                    }
+                },
+            }
+            if !join { out.push_byte('\n') }
+            StepOutcome.Emitted { end, truthy: true }
+        },
+        EmitKind.FieldArith { spec } => emit_field_arith(mut out, data, slots, st, spec, style, end),
+    }
+}
+
+priv fn fast_plan_at_mode(
+    mut out: std.bytes.Bytes, mut slots: Vec<Span>, mut dup: DupScratch, data: [u8], at: u64, plan: FastPlan, fmt: Format, style: EmitStyle, defer_clean: bool,
+) -> StepOutcome {
+    let use_defer: bool = defer_clean && (plan.emit is EmitKind.WholeObject) && (plan.pred_root is .Some) && fmt.compact && !fmt.sorted
+    let track: CleanTrack = if use_defer { CleanTrack.Ignore } else { plan.clean_track }
+    let st: WalkState = WalkState { present: 0, plain: 0, clean: true, dup_ok: true }
+    let end: u64 = match fast_match_at_track(data, at, plan, track, mut slots, mut st, mut dup) {
+        StepOutcome.Emitted { end, .. } => end,
+        other => return other,
+    }
+    if use_defer {
+        let span_end: u64 = 0u64
+        let res: StepOutcome = fast_identity_compact_at(mut out, mut dup, data, at, false, style, mut span_end)
+        if res is StepOutcome.Emitted { .. } && span_end != 0u64 {
+            out.push_bytes(data[at..span_end])
+            if !(style is EmitStyle.Join) { out.push_byte('\n') }
+        }
+        return res
+    }
+    emit_fast_hit(mut out, mut dup, data, at, end, slots, st, plan.emit, fmt, style, 0u64)
+}
+
+/// Allocates the reusable per-slot capture buffer for a compiled `FastPlan`.
+priv fn make_slots(count: u64) -> Vec<Span> {
+    let v: Vec<Span> = Vec.with_capacity(count)
+    for _ in 0..count { v.push(Span { start: 0u64, end: 0u64 }) }
+    v
+}
+
+/// A chunk can contain several documents. A framed document must contain
+/// exactly one. In either case a failed scan leaves the output untouched.
+@derive(Copy)
+priv enum Boundary { Chunk, Document }
+
+priv fn direct_at(
+    mut ctx: Ctx, data: [u8], at: u64, boundary: Boundary,
+) -> Option<u64> needs { std.sys.Stdio } fails { Fault } {
+    let whole = boundary is .Document
+    let saved = ctx.out.len()
+    let clean_end = 0u64
+    let result = match ctx.direct {
+        .General => return .None,
+        .Identity { obj_only } => {
+            if obj_only && data[at] != '{' { return .None }
+            if ctx.fmt.sorted {
+                fast_sorted_at(mut ctx.out, mut ctx.dup, data, at, whole, ctx.fmt.compact, ctx.style)
+            } else if !ctx.fmt.compact {
+                match fast_identity_pretty_at(mut ctx.out, mut ctx.dup, data, at, whole, ctx.style) {
+                    .Emitted { end, truthy } => {
+                        if !whole || skip_json_space(data, end) == data.len {
+                            output_ready(mut ctx, truthy)?
+                            return .Some(end)
+                        }
+                        ctx.out.truncate(saved)
+                        return .None
+                    },
+                    _ => {
+                        ctx.out.truncate(saved)
+                        if whole && fast_identity_pretty_doc(mut ctx, data)? { return .Some(data.len) }
+                        return .None
+                    },
+                }
+            } else { fast_identity_compact_at(mut ctx.out, mut ctx.dup, data, at, whole, ctx.style, mut clean_end) }
+        },
+        .Array { plan } => {
+            if !whole || (data[at] != '{' && data[at] != '[') { return .None }
+            fast_array_at(mut ctx.out, mut ctx.slots, mut ctx.dup, data, at, plan, ctx.fmt, ctx.style)
+        },
+        .Fields { plan } => {
+            if data[at] != '{' { return .None }
+            let defer_clean: bool = ctx.sel_seen >= 32u64 && ctx.sel_hits * 4u64 < ctx.sel_seen
+            let r: StepOutcome = fast_plan_at_mode(mut ctx.out, mut ctx.slots, mut ctx.dup, data, at, plan, ctx.fmt, ctx.style, defer_clean)
+            if plan.emit is EmitKind.WholeObject && plan.pred_root is .Some {
+                if r is StepOutcome.Emitted { .. } { ctx.sel_seen += 1u64; ctx.sel_hits += 1u64 }
+                else if r is StepOutcome.Skipped { .. } { ctx.sel_seen += 1u64 }
+            }
+            r
+        },
+        .Document { plan } => fast_doc_at(mut ctx.out, mut ctx.dup, data, at, whole, plan, ctx.fmt, ctx.style),
+        .EditPath { plan } => fast_edit_path_at(mut ctx.out, mut ctx.dup, data, at, whole, plan, ctx.style),
+        .ByKey { plan, mode } => if whole { fast_by_key_at(mut ctx.out, mut ctx.slots, mut ctx.dup, data, at, plan, mode, ctx.style) } else { StepOutcome.Fallback },
+    }
+    match result {
+        .Emitted { end, truthy } => {
+            if !whole || skip_json_space(data, end) == data.len {
+                if clean_end != 0 {
+                    flush(mut ctx)?
+                    write_stdout(data[at..clean_end])?
+                    if !(ctx.style is .Join) { write_stdout(b"\n")? }
+                }
+                output_ready(mut ctx, truthy)?
+                return .Some(end)
+            }
+        },
+        .Skipped { end } => if !whole || skip_json_space(data, end) == data.len { return .Some(end) },
+        .Fallback => (),
+    }
+    ctx.out.truncate(saved);
+    .None
+}
+
+// ------------------------------------------------------------------ exact Clinger f64 fast path
+
+/// Parses a plain decimal number slice with <= 15 significant digits and <= 15 fractional digits
+/// using Clinger's exact IEEE-754 fast path (one double division of two exact doubles).
+@inline
+@overflow(wrap)
+priv fn parse_f64_slice(data: [u8], start: u64, end: u64) -> Option<f64> {
+    if start >= end { return .None }
+    let neg: bool = data[start] == 45u8
+    let p: u64 = if neg { start + 1u64 } else { start }
+    if p >= end { return .None }
+    let acc: u64 = 0u64
+    let sig: u64 = 0u64
+    while p < end {
+        let c: u8 = data[p]
+        if !is_digit(c) { break }
+        let d: u64 = (c - 48u8).to_u64()
+        if sig > 0u64 || d != 0u64 {
+            if sig >= 15u64 { return .None }
+            acc = acc * 10u64 + d
+            sig = sig + 1u64
+        }
+        p = p + 1u64
+    }
+    if p == end {
+        let fv: f64 = acc.to_f64()
+        return Option.Some { value: if neg { -fv } else { fv } }
+    }
+    if data[p] == 46u8 {
+        p = p + 1u64
+        let frac: u64 = 0u64
+        while p < end {
+            let c: u8 = data[p]
+            if !is_digit(c) { return .None }
+            let d: u64 = (c - 48u8).to_u64()
+            if sig > 0u64 || d != 0u64 {
+                if sig >= 15u64 { return .None }
+                acc = acc * 10u64 + d
+                sig = sig + 1u64
+            }
+            frac = frac + 1u64
+            if frac > 15u64 { return .None }
+            p = p + 1u64
+        }
+        let fv: f64 = acc.to_f64() / POW10[frac]
+        return Option.Some { value: if neg { -fv } else { fv } }
+    }
+    Option.None
+}
+
+// ------------------------------------------------------------------ 128-level bitstack
+
+@inline
+@overflow(wrap)
+priv fn bstack_set(mut lo: u64, mut hi: u64, depth: u64, is_obj: bool) {
+    if depth < 64u64 {
+        let bit: u64 = 1u64 << (depth & 63u64)
+        if is_obj { lo = lo | bit } else { lo = lo & ~bit }
+    } else {
+        let bit: u64 = 1u64 << ((depth - 64u64) & 63u64)
+        if is_obj { hi = hi | bit } else { hi = hi & ~bit }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn bstack_is_obj(lo: u64, hi: u64, depth: u64) -> bool {
+    if depth < 64u64 {
+        (lo & (1u64 << (depth & 63u64))) != 0u64
+    } else {
+        (hi & (1u64 << ((depth - 64u64) & 63u64))) != 0u64
+    }
+}
+
+priv fn push_raw_num_exp(mut out: std.bytes.Bytes, data: [u8], start: u64, end: u64) -> bool {
+    let slice: [u8] = data[start..end]
+    if !std.bytes.is_valid_utf8(slice) { return false }
+    push_number_bytes(mut out, slice)
+    true
+}
+
+priv fn push_raw_str_slow(mut out: std.bytes.Bytes, data: [u8], at: u64) -> Option<u64> {
+    match scan_json_str_span(data, at) {
+        .Some((end, has_esc)) => {
+            if !has_esc || json_str_span_canonical(data, at, end) {
+                out.push_bytes(data[at..end])
+            } else {
+                push_canonical_json_str_span(mut out, data, at, end)
+            }
+            Option.Some(end)
+        },
+        .None => Option.None,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn push_raw_str(mut out: std.bytes.Bytes, data: [u8], at: u64) -> Option<u64> {
+    let stop: u64 = std.json.stop_at(data, at + 1u64)
+    if stop < data.len && data[stop] == 34u8 {
+        out.push_bytes(data[at..stop + 1u64])
+        return .Some(stop + 1u64)
+    }
+    push_raw_str_slow(mut out, data, at)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn compact_skip_ws(mut out: std.bytes.Bytes, data: [u8], i: u64, mut run: u64) -> u64 {
+    if i < data.len && data[i] > 32u8 { return i }
+    let ws: u64 = skip_json_space(data, i)
+    if ws != i {
+        if i > run { out.push_bytes(data[run..i]) }
+        run = ws
+    }
+    ws
+}
+
+@cold
+@overflow(wrap)
+priv fn compact_step_str_slow(mut out: std.bytes.Bytes, data: [u8], i: u64, mut run: u64) -> Option<u64> {
+    match scan_json_str_span(data, i) {
+        .Some((cur, has_esc)) => {
+            if has_esc && !json_str_span_canonical(data, i, cur) {
+                if i > run { out.push_bytes(data[run..i]) }
+                push_canonical_json_str_span(mut out, data, i, cur)
+                run = cur
+            }
+            Option.Some(cur)
+        },
+        .None => Option.None,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn compact_step_str(mut out: std.bytes.Bytes, data: [u8], i: u64, mut run: u64) -> Option<u64> {
+    let stop: u64 = stop_at_32(data, i + 1u64)
+    if stop < data.len && data[stop] == '"' { return .Some(stop + 1u64) }
+    compact_step_str_slow(mut out, data, i, mut run)
+}
+
+@inline
+@overflow(wrap)
+priv fn key_prefix_be(data: [u8], s0: u64, e0: u64) -> u64 {
+    let tk: u64 = if e0 - s0 < 8u64 { e0 - s0 } else { 8u64 }
+    if tk == 0u64 { return 0u64 }
+    if data.len >= 8u64 && s0 <= data.len - 8u64 {
+        return (std.bytes.load_u64_le(data, s0) & (0xffff_ffff_ffff_ffffu64 >> ((8u64 - tk) << 3u64))).swap_bytes()
+    }
+    let acc: u64 = 0u64
+    for b in 0u64..tk { acc = acc | (data[s0 + b].to_u64() << (b << 3u64)) }
+    acc.swap_bytes()
+}
+
+@overflow(wrap)
+priv fn fast_sorted_val(mut out: std.bytes.Bytes, mut dup: DupScratch, data: [u8], at: u64, depth: u64, eof: bool, compact: bool) -> Option<u64> {
+    let n: u64 = data.len; if at >= n || depth >= 32u64 { return .None }
+    let c0: u8 = data[at]
+    if c0 == '{' {
+        let i: u64 = skip_ws_fast(data, at + 1u64)
+        if i >= n { return .None }; if data[i] == '}' { out.push_bytes(b"{}"); return .Some(i + 1u64) }
+        let row: u64 = depth << 8u64; if row + 256u64 > dup.small.len() { dup_ensure_level(mut dup, depth * 2u64 + 1u64) }
+        let cnt: u64 = 0u64
+        {
+            let sm: [u64] = std.buf.slice_mut<u64>(mut dup.small.items, row, row + 256u64)
+            loop {
+                if cnt >= 64u64 || data[i] != '"' { return .None }
+                let s0: u64 = i + 1u64; let esc: bool = false; let e0: u64 = skip_str_fast(data, i, mut esc)?
+                if esc { return .None }
+                let ke0: u64 = e0 - 1u64; let pk: u64 = key_prefix_be(data, s0, ke0); let j: u64 = cnt
+                while j > 0u64 && sm[191u64 + j] >= pk {
+                    if sm[191u64 + j] == pk {
+                        let kp: u64 = sm[sm[127u64 + j]]
+                        match cmp_raw_slices(data, kp >> 32u64, (kp >> 32u64) + (kp & 0xffff_ffffu64), s0, ke0) {
+                            .Less => break, .Equal => return .None, .Greater => (),
+                        }
+                    }
+                    sm[128u64 + j] = sm[127u64 + j]; sm[192u64 + j] = sm[191u64 + j]; j -= 1u64
+                }
+                sm[cnt] = (s0 << 32u64) | (ke0 - s0); sm[128u64 + j] = cnt; sm[192u64 + j] = pk
+                i = skip_ws_fast(data, e0); if i >= n || data[i] != ':' { return .None }
+                i = skip_ws_fast(data, i + 1u64); if i >= n { return .None }
+                let vc: u8 = data[i]; let v0: u64 = i; let tag: u64 = 0u64
+                if vc == '"' { let vesc: bool = false; i = skip_str_fast(data, i, mut vesc)?; if vesc { tag = 1u64 } }
+                else if vc == '{' || vc == '[' { i = skip_val_iter(data, i, depth + 1u64)?; tag = 3u64 }
+                else { let cl: bool = true; i = skip_scalar_fast(data, i, CleanTrack.Track, false, mut cl)?; if !cl { tag = 2u64 } }
+                sm[64u64 + cnt] = (v0 << 32u64) | ((i - v0) << 2u64) | tag; cnt += 1u64
+                i = skip_ws_fast(data, i); if i >= n { return .None }
+                if data[i] == '}' { i += 1u64; break }
+                if data[i] != ',' { return .None }
+                i = skip_ws_fast(data, i + 1u64); if i >= n { return .None }
+            }
+        }
+        if compact { out.push_byte('{') } else { out.push_bytes(OPEN_OBJ_SPACES[0u64..2u64 + (depth + 1u64) * 2u64]) }
+        for k in 0u64..cnt {
+            if k > 0u64 { if compact { out.push_byte(',') } else { out.push_bytes(COMMA_NL_SPACES[0u64..2u64 + (depth + 1u64) * 2u64]) } }
+            let idx: u64 = dup.small[row + 128u64 + k]
+            let kp: u64 = dup.small[row + idx]; let ks: u64 = kp >> 32u64; let ke: u64 = ks + (kp & 0xffff_ffffu64)
+            let vp: u64 = dup.small[row + 64u64 + idx]; let v0: u64 = vp >> 32u64; let t: u64 = vp & 3u64; let ve: u64 = v0 + ((vp >> 2u64) & 0x3fff_ffffu64)
+            if compact && t == 0u64 && v0 == ke + 2u64 { out.push_bytes(data[ks - 1u64..ve]) } else {
+                out.push_bytes(data[ks - 1u64..ke + 1u64]); if compact { out.push_byte(':') } else { out.push_bytes(b": ") }
+                if t == 0u64 { out.push_bytes(data[v0..ve]) }
+                else if t == 1u64 { push_str_span(mut out, data, v0, ve, true, false) }
+                else if t == 2u64 { if !push_raw_num_exp(mut out, data, v0, ve) { return .None } }
+                else { let _ = fast_sorted_val(mut out, mut dup, data, v0, depth + 1u64, false, compact)? }
+            }
+        }
+        if !compact { out.push_bytes(NL_SPACES[0u64..1u64 + depth * 2u64]) }
+        out.push_byte('}'); return .Some(i)
+    }
+    if c0 == '[' {
+        let i: u64 = skip_ws_fast(data, at + 1u64); if i >= n { return .None }
+        if data[i] == ']' { out.push_bytes(b"[]"); return .Some(i + 1u64) }
+        if compact { out.push_byte('[') } else { out.push_bytes(OPEN_ARR_SPACES[0u64..2u64 + (depth + 1u64) * 2u64]) }
+        let first: bool = true
+        loop {
+            if !first { if compact { out.push_byte(',') } else { out.push_bytes(COMMA_NL_SPACES[0u64..2u64 + (depth + 1u64) * 2u64]) } }
+            first = false
+            i = skip_ws_fast(data, fast_sorted_val(mut out, mut dup, data, i, depth + 1u64, false, compact)?)
+            if i >= n { return .None }
+            if data[i] == ']' { if !compact { out.push_bytes(NL_SPACES[0u64..1u64 + depth * 2u64]) }; out.push_byte(']'); return .Some(i + 1u64) }
+            if data[i] != ',' { return .None }
+            i = skip_ws_fast(data, i + 1u64)
+        }
+    }
+    let d: u64 = 0u64
+    match fast_compact_sub_at(mut out, mut dup, data, at, 1u64, eof, EmitStyle.Json, mut d) {
+        StepOutcome.Emitted { end, .. } => .Some(end), _ => .None,
+    }
+}
+
+priv fn fast_sorted_at(mut out: std.bytes.Bytes, mut dup: DupScratch, data: [u8], at: u64, eof: bool, compact: bool, style: EmitStyle) -> StepOutcome {
+    if at >= data.len || data.len > 0x3fff_ffffu64 || (!compact && data.len - at > 16_777_216u64) { return .Fallback }
+    if data[at] != '{' && data[at] != '[' { let d: u64 = 0u64; return fast_identity_compact_at(mut out, mut dup, data, at, eof, style, mut d) }
+    if eof { let w: u64 = if compact { data.len - at + 16u64 } else { (data.len - at) * 3u64 }; out.reserve(if w > 16_777_216u64 { 16_777_216u64 } else { w }) }
+    let saved: u64 = out.len()
+    match fast_sorted_val(mut out, mut dup, data, at, 0u64, eof, compact) {
+        .Some(end) => { if !(style is EmitStyle.Join) { out.push_byte('\n') }; .Emitted { end, truthy: true } },
+        .None => { out.truncate(saved); .Fallback },
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn span_key_cmp(data: [u8], a: Span, b: Span, is_str: bool) -> std.Ordering {
+    if is_str { cmp_raw_slices(data, a.start, a.end, b.start, b.end) }
+    else { dec_cmp_bytes(data, a.start, a.end, data, b.start, b.end) ?? std.Ordering.Equal }
+}
+
+/// Radix-sorts `(top40 << 24) | idx` pairs and stably resolves ties inside equal-prefix runs.
+@overflow(wrap)
+priv fn sort_key_pairs(data: [u8], kspans: [Span], is_str: bool, mut pairs: Vec<u64>) {
+    pairs.sort_u64()
+    let m: u64 = pairs.len(); let lo: u64 = 0u64
+    while lo < m {
+        let key: u64 = pairs[lo] >> 24u64; let hi: u64 = lo + 1u64
+        while hi < m && (pairs[hi] >> 24u64) == key { hi += 1u64 }
+        if hi - lo > 1u64 {
+            if hi - lo <= 32u64 {
+                for k in lo + 1u64..hi {
+                    let pk: u64 = pairs[k]; let sk: Span = kspans[pk & 0xff_ffffu64]; let j: u64 = k
+                    while j > lo && (span_key_cmp(data, kspans[pairs[j - 1u64] & 0xff_ffffu64], sk, is_str) is .Greater) {
+                        pairs[j] = pairs[j - 1u64]; j -= 1u64
+                    }
+                    pairs[j] = pk
+                }
+            } else {
+                let sub: Vec<u64> = Vec.with_capacity(hi - lo)
+                for k in lo..hi { sub.push(pairs[k] & 0xff_ffffu64) }
+                sub.sort_by(|a: u64, b: u64| -> std.Ordering {
+                    let o = span_key_cmp(data, kspans[a], kspans[b], is_str)
+                    if o is .Equal { a.cmp(b) } else { o }
+                })
+                for k in 0u64..sub.len() { pairs[lo + k] = (key << 24u64) | sub[k] }
+            }
+        }
+        lo = hi
+    }
+}
+
+@overflow(wrap)
+priv fn fast_by_key_at(mut out: std.bytes.Bytes, mut slots: Vec<Span>, mut dup: DupScratch, data: [u8], at: u64, plan: FastPlan, mode: ByMode, style: EmitStyle) -> StepOutcome {
+    let n: u64 = data.len
+    if at >= n || data[at] != '[' { return .Fallback }
+    let EmitKind.SingleField { slot } = plan.emit else { return .Fallback }
+    let i: u64 = skip_ws_fast(data, at + 1u64)
+    if i >= n { return .Fallback }
+    let join: bool = style is EmitStyle.Join
+    if data[i] == ']' { out.push_bytes(b"[]"); if !join { out.push_byte('\n') }; return .Emitted { end: i + 1u64, truthy: true } }
+    let rows: Vec<Span> = []; let kspans: Vec<Span> = []; let pairs: Vec<u64> = []
+    let bit: u64 = slot.bit(); let sidx: u64 = slot.index(); let kind: u8 = 0u8
+    loop {
+        if rows.len() >= 16_777_216u64 { return .Fallback }
+        dup_reset(mut dup)
+        let st: WalkState = WalkState { present: 0u64, plain: 0u64, clean: true, dup_ok: true }
+        let .Some(re) = walk_trie(data, i, plan, TRIE_ROOT, 1u64, CleanTrack.Track, mut slots, mut st, mut dup) else { return .Fallback }
+        if !st.clean || !st.dup_ok || (st.present & bit) == 0u64 { return .Fallback }
+        let sp: Span = slots[sidx]; let c: u8 = data[sp.start]
+        let top: u64 = if c == '"' {
+            if kind == 2u8 || (st.plain & bit) == 0u64 { return .Fallback }
+            kind = 1u8; kspans.push(Span { start: sp.start + 1u64, end: sp.end - 1u64 })
+            key_prefix_be(data, sp.start + 1u64, sp.end - 1u64) >> 24u64
+        } else if c == '-' || is_digit(c) {
+            if kind == 1u8 { return .Fallback }
+            kind = 2u8; kspans.push(sp)
+            dec_top40(data, sp.start, sp.end) ?? return .Fallback
+        } else { return .Fallback }
+        pairs.push((top << 24u64) | rows.len()); rows.push(Span { start: i, end: re })
+        i = skip_ws_fast(data, re)
+        if i >= n { return .Fallback }
+        if data[i] == ']' { break }
+        if data[i] != ',' { return .Fallback }
+        i = skip_ws_fast(data, i + 1u64); if i >= n { return .Fallback }
+    }
+    let end: u64 = i + 1u64; let is_str: bool = kind == 1u8; let is_grp: bool = mode is ByMode.Group
+    sort_key_pairs(data, kspans.view_of(), is_str, mut pairs)
+    out.reserve(end - at + if is_grp { rows.len() * 2u64 + 4u64 } else { 4u64 })
+    out.push_byte('[')
+    let prev_top: u64 = 0u64; let prev_idx: u64 = 0u64
+    for k in 0u64..pairs.len() {
+        let pk: u64 = pairs[k]; let top: u64 = pk >> 24u64; let idx: u64 = pk & 0xff_ffffu64
+        if is_grp {
+            if k == 0u64 { out.push_byte('[') }
+            else if top == prev_top && (span_key_cmp(data, kspans[prev_idx], kspans[idx], is_str) is .Equal) { out.push_byte(',') }
+            else { out.push_bytes(b"],[") }
+        } else if k > 0u64 { out.push_byte(',') }
+        let r: Span = rows[idx]; out.push_bytes(data[r.start..r.end])
+        prev_top = top; prev_idx = idx
+    }
+    if is_grp { out.push_byte(']') }
+    out.push_byte(']'); if !join { out.push_byte('\n') }
+    .Emitted { end, truthy: true }
+}
+
+@overflow(wrap)
+priv fn fast_sort_dec_spans_at(mut out: std.bytes.Bytes, data: [u8], at: u64, unique: bool, fmt: Format, style: EmitStyle) -> StepOutcome {
+    let n: u64 = data.len; let i: u64 = skip_ws_fast(data, at + 1u64)
+    if i >= n { return .Fallback }
+    let cap: u64 = (n - at) >> 4u64; let c: u64 = if cap > 1_048_576u64 { 1_048_576u64 } else { cap }
+    let spans: Vec<Span> = Vec.with_capacity(c); let pairs: Vec<u64> = Vec.with_capacity(c)
+    loop {
+        let c: u8 = data[i]
+        if (c != '-' && !is_digit(c)) || spans.len() >= 16_777_216u64 { return .Fallback }
+        let dummy: bool = true
+        let .Some(se) = skip_scalar_fast(data, i, CleanTrack.Ignore, false, mut dummy) else { return .Fallback }
+        let .Some(top) = dec_top40(data, i, se) else { return .Fallback }
+        pairs.push((top << 24u64) | spans.len()); spans.push(Span { start: i, end: se })
+        i = skip_ws_fast(data, se)
+        if i >= n { return .Fallback }
+        if data[i] == ']' { break }
+        if data[i] != ',' { return .Fallback }
+        i = skip_ws_fast(data, i + 1u64)
+        if i >= n { return .Fallback }
+    }
+    let end: u64 = i + 1u64
+    sort_key_pairs(data, spans.view_of(), false, mut pairs)
+    let saved: u64 = out.len(); let join: bool = style is EmitStyle.Join
+    if fmt.compact { out.reserve(end - at + 16u64); out.push_byte('[') } else { push_open_arr_indent(mut out, 1u64, fmt) }
+    let first: bool = true; let prev_top: u64 = 0u64; let prev_idx: u64 = 0u64
+    for k in 0u64..pairs.len() {
+        let pk: u64 = pairs[k]; let top: u64 = pk >> 24u64; let idx: u64 = pk & 0xff_ffffu64
+        if unique && !first && top == prev_top && (span_key_cmp(data, spans[prev_idx], spans[idx], false) is .Equal) { continue }
+        if !first { if fmt.compact { out.push_byte(',') } else { push_comma_indent(mut out, 1u64, fmt) } }
+        let sp: Span = spans[idx]
+        if !needs_dec_reformat(data, sp.start, sp.end) { out.push_bytes(data[sp.start..sp.end]) }
+        else if !push_raw_num_exp(mut out, data, sp.start, sp.end) { out.truncate(saved); return .Fallback }
+        first = false; prev_top = top; prev_idx = idx
+    }
+    if !fmt.compact { out.push_byte('\n') }
+    out.push_byte(']'); if !join { out.push_byte('\n') }
+    .Emitted { end, truthy: true }
+}
+/// Zero-DOM radix `sort` / `unique` for arrays of canonical `<= 18`-digit integers (`-0` and any
+/// non-canonical or non-integer element fall back cleanly to the general evaluator).
+@overflow(wrap)
+priv fn fast_sort_nums_at(
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    at: u64,
+    unique: bool,
+    fmt: Format,
+    style: EmitStyle,
+) -> StepOutcome {
+    let n: u64 = data.len
+    if at >= n || data[at] != '[' { return StepOutcome.Fallback }
+    let join: bool = style is EmitStyle.Join
+    let i: u64 = skip_json_space(data, at + 1u64)
+    if i >= n { return StepOutcome.Fallback }
+    if data[i] == ']' {
+        out.push_str("[]")
+        if !join { out.push_byte(10u8) }
+        return StepOutcome.Emitted { end: i + 1u64, truthy: true }
+    }
+    let est: u64 = (n - at) >> 3u64; let keys: Vec<u64> = Vec.with_capacity(if est > 1_048_576u64 { 1_048_576u64 } else { est })
+    loop {
+        let dummy: bool = true
+        let se: u64 = match skip_scalar_fast(data, i, CleanTrack.Ignore, false, mut dummy) {
+            .Some(e) => e,
+            .None => return StepOutcome.Fallback,
+        }
+        let key: u64 = match parse_canon_i64_key(data, i, se) {
+            .Some(k) => k,
+            .None => return fast_sort_dec_spans_at(mut out, data, at, unique, fmt, style),
+        }
+        keys.push(key)
+        i = skip_json_space(data, se)
+        if i >= n { return StepOutcome.Fallback }
+        if data[i] == ']' { break }
+        if data[i] != ',' { return StepOutcome.Fallback }
+        i = skip_json_space(data, i + 1u64)
+        if i >= n { return StepOutcome.Fallback }
+    }
+    let end: u64 = i + 1u64
+    keys.sort_u64()
+    if fmt.compact {
+        out.reserve(end - at + 2u64)
+        out.push_byte('[')
+    } else {
+        push_open_arr_indent(mut out, 1u64, plain_format())
+    }
+    let first: bool = true
+    for k in 0..keys.len() {
+        let kv: u64 = keys[k]
+        if unique && k > 0u64 && kv == keys[k - 1u64] { continue }
+        if !first {
+            if fmt.compact { out.push_byte(',') } else { push_comma_indent(mut out, 1u64, fmt) }
+        }
+        first = false
+        out.push_i64((kv ^ 0x8000_0000_0000_0000u64).to_i64())
+    }
+    if !fmt.compact { out.push_byte(10u8) }
+    out.push_byte(']')
+    if !join { out.push_byte(10u8) }
+    StepOutcome.Emitted { end, truthy: true }
+}
+
+priv fn fast_doc_at(
+    mut out: std.bytes.Bytes,
+    mut dup: DupScratch,
+    data: [u8],
+    at: u64,
+    eof: bool,
+    plan: DocFast,
+    fmt: Format,
+    style: EmitStyle,
+) -> StepOutcome {
+    match plan {
+        DocFast.Length => fast_length_at(mut out, mut dup, data, at, eof, style),
+        DocFast.KeysLen => if at < data.len && (data[at] == '[' || data[at] == '{') {
+            fast_length_at(mut out, mut dup, data, at, eof, style)
+        } else { StepOutcome.Fallback },
+        DocFast.Keys { sorted } => fast_keys_at(mut out, mut dup, data, at, sorted, fmt, style),
+        DocFast.SortNums { unique } => fast_sort_nums_at(mut out, data, at, unique, fmt, style),
+        DocFast.RecurseKind { mask } => fast_recurse_kind_at(mut out, mut dup, data, at, eof, style, mask),
+        DocFast.MapNum { op, rhs, rint, is_int, wrap } => if eof { fast_map_num_at(mut out, data, at, op, rhs, rint, is_int, wrap, style) } else { .Fallback },
+    }
+}

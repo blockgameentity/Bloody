@@ -1,0 +1,668 @@
+/// SIMD/SWAR block predicates and exact literal scanning: `std.bytes.find` for plain literals,
+/// `drive_exact_pair_plan` for the rarest-byte/pair AVX2 probes above. ASCII and Unicode `-i`
+/// scanners live in `prefilter/fold.blood` / `prefilter/uni_fold.blood`, and the `regex.Prefilter`
+/// class + anchor-window scanners in `prefilter/classes.blood`.
+namespace bgrep
+
+/// The uppercase ASCII twin of lowercase `c`, or `c` itself.
+@inline
+pub fn unfold_byte(c: u8) -> u8 { std.text.ascii_upper(c) }
+
+/// Bitmask `m` so `(x | m) == c` (already-folded `c`) matches `{c, c - 32}` for `'a'..'z'`.
+@inline
+priv fn fold_mask(c: u8) -> u8 { if c >= 'a' && c <= 'z' { 32u8 } else { 0u8 } }
+
+/// Combined frequency of `c` and its case twin when folding ASCII.
+priv fn freq_fold(c: u8) -> u64 {
+    let lo: u8 = std.text.ascii_lower(c)
+    let f: u64 = regex.BYTE_FREQ[lo.to_u64()].to_u64()
+    if lo >= 97u8 && lo <= 122u8 { f + regex.BYTE_FREQ[(lo - 32u8).to_u64()].to_u64() } else { f }
+}
+
+/// Two probe offsets in a needle, `first` before `second`, holding distinct folded bytes.
+@derive(Copy)
+pub struct LitPair { first: u64, second: u64 }
+
+/// Picks two offsets in `needle` whose ASCII-folded bytes differ, preferring rare bytes at least
+/// 4 apart. `None` when every folded byte in `needle` is identical.
+priv fn lit_probe_fold(needle: [u8]) -> Option<LitPair> {
+    let probe: u64 = 0
+    for i in 1..needle.len {
+        if freq_fold(needle[i]) < freq_fold(needle[probe]) { probe = i }
+    }
+    let pf: u8 = std.text.ascii_lower(needle[probe])
+    let other: u64 = needle.len
+    let best: u64 = 0
+    for i in 0..needle.len {
+        if std.text.ascii_lower(needle[i]) == pf { continue }
+        let gap: u64 = if i > probe { i - probe } else { probe - i }
+        let score: u64 = freq_fold(needle[i]) * 4u64 / (if gap < 4u64 { gap } else { 4u64 })
+        if other == needle.len || score < best { other = i; best = score }
+    }
+    if other == needle.len { return Option.None }
+    let (a, b) = if probe < other { (probe, other) } else { (other, probe) }
+    Option.Some { value: LitPair { first: a, second: b } }
+}
+
+/// First NUL (`0u8`) offset in `data[from..to]`, or `to` when none is present.
+@overflow(wrap)
+pub fn find_nul_range(data: [u8], from: u64, to: u64) -> u64 {
+    if from >= to || to > data.len { return if to <= data.len { to } else { data.len } }
+    let s: [u8] = data[from..to]
+    let n: u64 = s.len
+    let at: u64 = 0
+    if n >= 256 {
+        let limit256: u64 = n - 256
+        while at <= limit256 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(s, at)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(s, at + 32)
+            let v2: simd<u8, 32> = std.simd.u8x32.load(s, at + 64)
+            let v3: simd<u8, 32> = std.simd.u8x32.load(s, at + 96)
+            let v4: simd<u8, 32> = std.simd.u8x32.load(s, at + 128)
+            let v5: simd<u8, 32> = std.simd.u8x32.load(s, at + 160)
+            let v6: simd<u8, 32> = std.simd.u8x32.load(s, at + 192)
+            let v7: simd<u8, 32> = std.simd.u8x32.load(s, at + 224)
+            let m01: simd<u8, 32> = v0.min(v1)
+            let m23: simd<u8, 32> = v2.min(v3)
+            let m45: simd<u8, 32> = v4.min(v5)
+            let m67: simd<u8, 32> = v6.min(v7)
+            if ((m01.min(m23)).min(m45.min(m67)) == 0u8).bitmask() != 0 {
+                let lo0: u64 = (v0 == 0u8).bitmask().to_u64() | ((v1 == 0u8).bitmask().to_u64() << 32)
+                if lo0 != 0 { return from + at + lo0.trailing_zeros() }
+                let lo1: u64 = (v2 == 0u8).bitmask().to_u64() | ((v3 == 0u8).bitmask().to_u64() << 32)
+                if lo1 != 0 { return from + at + 64 + lo1.trailing_zeros() }
+                let hi0: u64 = (v4 == 0u8).bitmask().to_u64() | ((v5 == 0u8).bitmask().to_u64() << 32)
+                if hi0 != 0 { return from + at + 128 + hi0.trailing_zeros() }
+                let hi1: u64 = (v6 == 0u8).bitmask().to_u64() | ((v7 == 0u8).bitmask().to_u64() << 32)
+                return from + at + 192 + hi1.trailing_zeros()
+            }
+            at += 256
+        }
+    }
+    while n - at >= 32 {
+        let pm: u32 = (std.simd.u8x32.load(s, at) == 0u8).bitmask()
+        if pm != 0 { return from + at + pm.to_u64().trailing_zeros() }
+        at += 32
+    }
+    while at < n {
+        if s[at] == 0u8 { return from + at }
+        at += 1
+    }
+    to
+}
+
+@overflow(wrap)
+priv fn lit_holds_long(hay: [u8], at: u64, needle: [u8]) -> bool {
+    let m: u64 = needle.len()
+    if std.bytes.load_u64_le(hay, at + m - 8) != std.bytes.load_u64_le(needle, m - 8) { return false }
+    let j: u64 = 0
+    while j + 8 <= m {
+        if std.bytes.load_u64_le(hay, at + j) != std.bytes.load_u64_le(needle, j) { return false }
+        j = j + 8
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lit_holds(hay: [u8], at: u64, needle: [u8]) -> bool {
+    let m: u64 = needle.len
+    if m == 0u64 { return true }
+    if m == 1u64 { return hay[at] == needle[0] }
+    if m == 2u64 { return hay[at] == needle[0] && hay[at + 1] == needle[1] }
+    if m == 3u64 { return hay[at] == needle[0] && hay[at + 1] == needle[1] && hay[at + 2] == needle[2] }
+    if m <= 8 {
+        std.bytes.load_u32_le(hay, at) == std.bytes.load_u32_le(needle, 0)
+            && std.bytes.load_u32_le(hay, at + m - 4) == std.bytes.load_u32_le(needle, m - 4)
+    } else if m <= 16 {
+        std.bytes.load_u64_le(hay, at) == std.bytes.load_u64_le(needle, 0)
+            && std.bytes.load_u64_le(hay, at + m - 8) == std.bytes.load_u64_le(needle, m - 8)
+    } else {
+        lit_holds_long(hay, at, needle)
+    }
+}
+
+@inline
+priv fn fold_holds(hay: [u8], at: u64, needle: [u8]) -> bool {
+    for i in 0..needle.len {
+        if std.text.ascii_lower(hay[at + i]) != std.text.ascii_lower(needle[i]) { return false }
+    }
+    true
+}
+
+/// First occurrence of `needle` in `data[from..to]`, exact (`std.bytes.find`) or ASCII-folded.
+@inline
+priv fn find_lit(data: [u8], from: u64, to: u64, needle: [u8], fold: bool) -> u64 {
+    if from >= to { to } else if fold { find_fold(data, from, to, needle) } else { std.bytes.find(data, from, to, needle) }
+}
+
+@derive(Copy)
+priv struct BlockMatch {
+    priv c1: u8
+    priv m1: u8
+    priv c2: u8
+    priv m2: u8
+    priv pair: bool
+    priv fold: bool
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn block_has_match(a: [u8], b: [u8], spec: BlockMatch) -> bool {
+    let n: u64 = if spec.pair && b.len() < a.len() { b.len() } else { a.len() }
+    let sa: [u8] = if spec.pair { a[0u64..n] } else { a }
+    let sb: [u8] = if spec.pair { b[0u64..n] } else { a }
+    if sa.len() == n && sb.len() == n {
+        let vc1: simd<u8, 32> = std.simd.u8x32.splat(spec.c1)
+        let vm1: simd<u8, 32> = std.simd.u8x32.splat(spec.m1)
+        let vc2: simd<u8, 32> = std.simd.u8x32.splat(spec.c2)
+        let vm2: simd<u8, 32> = std.simd.u8x32.splat(spec.m2)
+        let at: u64 = 0u64
+        while n - at >= 128u64 {
+            let h0: simd<bool, 32> = (if spec.fold { (std.simd.u8x32.load(sa, at) | vm1) == vc1 } else { std.simd.u8x32.load(sa, at) == vc1 })
+            let m0: simd<bool, 32> = if spec.pair { h0 & (if spec.fold { (std.simd.u8x32.load(sb, at) | vm2) == vc2 } else { std.simd.u8x32.load(sb, at) == vc2 }) } else { h0 }
+            let h1: simd<bool, 32> = (if spec.fold { (std.simd.u8x32.load(sa, at + 32u64) | vm1) == vc1 } else { std.simd.u8x32.load(sa, at + 32u64) == vc1 })
+            let m1: simd<bool, 32> = if spec.pair { h1 & (if spec.fold { (std.simd.u8x32.load(sb, at + 32u64) | vm2) == vc2 } else { std.simd.u8x32.load(sb, at + 32u64) == vc2 }) } else { h1 }
+            let h2: simd<bool, 32> = (if spec.fold { (std.simd.u8x32.load(sa, at + 64u64) | vm1) == vc1 } else { std.simd.u8x32.load(sa, at + 64u64) == vc1 })
+            let m2: simd<bool, 32> = if spec.pair { h2 & (if spec.fold { (std.simd.u8x32.load(sb, at + 64u64) | vm2) == vc2 } else { std.simd.u8x32.load(sb, at + 64u64) == vc2 }) } else { h2 }
+            let h3: simd<bool, 32> = (if spec.fold { (std.simd.u8x32.load(sa, at + 96u64) | vm1) == vc1 } else { std.simd.u8x32.load(sa, at + 96u64) == vc1 })
+            let m3: simd<bool, 32> = if spec.pair { h3 & (if spec.fold { (std.simd.u8x32.load(sb, at + 96u64) | vm2) == vc2 } else { std.simd.u8x32.load(sb, at + 96u64) == vc2 }) } else { h3 }
+            if ((m0 | m1) | (m2 | m3)).bitmask() != 0u32 { return true }
+            at += 128u64
+        }
+        while n - at >= 32u64 {
+            let h0: simd<bool, 32> = if spec.fold { (std.simd.u8x32.load(sa, at) | vm1) == vc1 } else { std.simd.u8x32.load(sa, at) == vc1 }
+            let m0: simd<bool, 32> = if spec.pair { h0 & (if spec.fold { (std.simd.u8x32.load(sb, at) | vm2) == vc2 } else { std.simd.u8x32.load(sb, at) == vc2 }) } else { h0 }
+            if m0.bitmask() != 0u32 { return true }
+            at += 32u64
+        }
+        while at < n {
+            let ok1: bool = if spec.fold { (sa[at] | spec.m1) == spec.c1 } else { sa[at] == spec.c1 }
+            let ok: bool = if spec.pair { ok1 && (if spec.fold { (sb[at] | spec.m2) == spec.c2 } else { sb[at] == spec.c2 }) } else { ok1 }
+            if ok { return true }
+            at += 1u64
+        }
+    }
+    false
+}
+
+@inline
+@overflow(wrap)
+priv fn block_has_byte(a: [u8], c: u8) -> bool {
+    block_has_match(a, a, BlockMatch { c1: c, m1: 0u8, c2: 0u8, m2: 0u8, pair: false, fold: false })
+}
+
+@inline
+@overflow(wrap)
+priv fn block_has_byte_fold(a: [u8], c: u8, m: u8) -> bool {
+    block_has_match(a, a, BlockMatch { c1: c, m1: m, c2: 0u8, m2: 0u8, pair: false, fold: true })
+}
+
+@inline
+@overflow(wrap)
+priv fn lit_block_pair(a: [u8], b: [u8], c1: u8, c2: u8) -> bool {
+    block_has_match(a, b, BlockMatch { c1, m1: 0u8, c2, m2: 0u8, pair: true, fold: false })
+}
+
+@inline
+@overflow(wrap)
+priv fn lit_block_pair_fold(a: [u8], b: [u8], c1: u8, m1: u8, c2: u8, m2: u8) -> bool {
+    block_has_match(a, b, BlockMatch { c1, m1, c2, m2, pair: true, fold: true })
+}
+
+@inline
+@overflow(wrap)
+pub fn mask64_fold(d: [u8], at: u64, c: u8, m: u8) -> u64 requires at <= d.len && d.len - at >= 64 {
+    let m0: u32 = ((std.simd.u8x32.load(d, at) | m) == c).bitmask()
+    let m1: u32 = ((std.simd.u8x32.load(d, at + 32) | m) == c).bitmask()
+    m0.to_u64() | (m1.to_u64() << 32)
+}
+
+/// 64-byte match mask for any byte in `set`, batched three per load via `std.bytes.mask64_3`.
+@inline
+priv fn mask64_set(data: [u8], at: u64, set: [u8]) -> u64 requires at <= data.len && data.len - at >= 64 {
+    let m: u64 = 0
+    let k: u64 = 0
+    while k + 3 <= set.len {
+        m = m | std.bytes.mask64_3(data, at, set[k], set[k + 1], set[k + 2])
+        k = k + 3
+    }
+    if k + 2 <= set.len { m = m | std.bytes.mask64_2(data, at, set[k], set[k + 1]) }
+    else if k < set.len { m = m | std.bytes.mask64(data, at, set[k]) }
+    m
+}
+
+/// Broadcast SWAR constants for testing ASCII membership of `(lane | fm)` in `[lo, lo + span]`.
+@derive(Copy)
+pub struct SwarRange { below: u64, above: u64, fm: u64 }
+
+@inline
+@overflow(wrap)
+priv fn swar_range(lo: u8, span: u8, fold_m: u8) -> SwarRange {
+    let ones: u64 = 0x0101_0101_0101_0101
+    SwarRange {
+        below: (128u64 - lo.to_u64()).wrapping_mul(ones),
+        above: (127u64 - (lo.to_u64() + span.to_u64())).wrapping_mul(ones),
+        fm: fold_m.to_u64().wrapping_mul(ones),
+    }
+}
+
+/// Per-lane high bit set where ASCII `(lane | r.fm)` lies in `[lo, lo + span]`; masks off `>= 128`.
+@inline
+priv fn swar_in_range(w: u64, r: SwarRange) -> u64 {
+    let low: u64 = (w | r.fm) & 0x7f7f_7f7f_7f7f_7f7f
+    low.wrapping_add(r.below) & ~low.wrapping_add(r.above) & ~w & 0x8080_8080_8080_8080
+}
+
+@overflow(wrap)
+priv fn block_range_one(a: [u8], lo: u8, span: u8) -> bool {
+    let any: u8 = 0
+    for i in 0..a.len { any = any | (if a[i].wrapping_sub(lo) <= span { 1u8 } else { 0u8 }) }
+    any != 0
+}
+
+@overflow(wrap)
+priv fn block_range_pair(a: [u8], b: [u8], lo0: u8, span0: u8, lo1: u8, span1: u8) -> bool {
+    let any: u8 = 0
+    for i in 0..a.len {
+        any = any | ((if a[i].wrapping_sub(lo0) <= span0 { 1u8 } else { 0u8 }) & (if b[i].wrapping_sub(lo1) <= span1 { 1u8 } else { 0u8 }))
+    }
+    any != 0
+}
+
+@overflow(wrap)
+priv fn block_range_pair_fold(a: [u8], b: [u8], lo0: u8, span0: u8, fm0: u8, lo1: u8, span1: u8, fm1: u8) -> bool {
+    let any: u8 = 0
+    for i in 0..a.len {
+        any = any | ((if (a[i] | fm0).wrapping_sub(lo0) <= span0 { 1u8 } else { 0u8 }) & (if (b[i] | fm1).wrapping_sub(lo1) <= span1 { 1u8 } else { 0u8 }))
+    }
+    any != 0
+}
+
+@inline
+priv fn lane_set5(v: u8, a0: u8, a1: u8, a2: u8, a3: u8, a4: u8) -> u8 {
+    (if v == a0 { 1u8 } else { 0u8 }) | (if v == a1 { 1u8 } else { 0u8 })
+        | (if v == a2 { 1u8 } else { 0u8 }) | (if v == a3 { 1u8 } else { 0u8 })
+        | (if v == a4 { 1u8 } else { 0u8 })
+}
+
+/// 2-column in-register AVX2 probe: `<= 5` exact bytes at `a[i]` and `[lo, lo + span]` at `b[i]`.
+@overflow(wrap)
+priv fn block_set5_range(a: [u8], b: [u8], sa: [u8; 5], lo: u8, span: u8) -> bool {
+    let a0: u8 = sa[0]; let a1: u8 = sa[1]; let a2: u8 = sa[2]; let a3: u8 = sa[3]; let a4: u8 = sa[4]
+    let any: u8 = 0
+    for i in 0..a.len {
+        any = any | (lane_set5(a[i], a0, a1, a2, a3, a4) & (if b[i].wrapping_sub(lo) <= span { 1u8 } else { 0u8 }))
+    }
+    any != 0
+}
+
+/// 3-column twin of [[block_set5_range]] (9 broadcast constants total, spill-free on AVX2).
+@overflow(wrap)
+priv fn block_set5_range2(a: [u8], b: [u8], c: [u8], sa: [u8; 5], lo1: u8, sp1: u8, lo2: u8, sp2: u8) -> bool {
+    let a0: u8 = sa[0]; let a1: u8 = sa[1]; let a2: u8 = sa[2]; let a3: u8 = sa[3]; let a4: u8 = sa[4]
+    let any: u8 = 0
+    for i in 0..a.len {
+        any = any | (lane_set5(a[i], a0, a1, a2, a3, a4)
+            & (if b[i].wrapping_sub(lo1) <= sp1 { 1u8 } else { 0u8 })
+            & (if c[i].wrapping_sub(lo2) <= sp2 { 1u8 } else { 0u8 }))
+    }
+    any != 0
+}
+
+/// 2-column in-register AVX2 probe for 6 (`six`) or 7..8 exact bytes at `a[i]` and `[lo..=lo+span]` at `b[i]`.
+@inline
+@overflow(wrap)
+priv fn block_set_range_ex(a: [u8], b: [u8], sa: [u8; 8], lo: u8, span: u8, six: bool) -> bool {
+    let a0: u8 = sa[0]; let a1: u8 = sa[1]; let a2: u8 = sa[2]; let a3: u8 = sa[3]
+    let a4: u8 = sa[4]; let a5: u8 = sa[5]; let a6: u8 = sa[6]; let a7: u8 = sa[7]
+    let any: u8 = 0
+    for i in 0..a.len {
+        let v: u8 = a[i]
+        let m6: u8 = lane_set5(v, a0, a1, a2, a3, a4) | (if v == a5 { 1u8 } else { 0u8 })
+        let m: u8 = if six { m6 } else { m6 | (if v == a6 { 1u8 } else { 0u8 }) | (if v == a7 { 1u8 } else { 0u8 }) }
+        any = any | (m & (if b[i].wrapping_sub(lo) <= span { 1u8 } else { 0u8 }))
+    }
+    any != 0
+}
+
+@inline
+priv fn lane_pair4(x: u8, y: u8, a0: u8, b0: u8, a1: u8, b1: u8, a2: u8, b2: u8, a3: u8, b3: u8) -> u8 {
+    ((if x == a0 { 1u8 } else { 0u8 }) & (if y == b0 { 1u8 } else { 0u8 }))
+        | ((if x == a1 { 1u8 } else { 0u8 }) & (if y == b1 { 1u8 } else { 0u8 }))
+        | ((if x == a2 { 1u8 } else { 0u8 }) & (if y == b2 { 1u8 } else { 0u8 }))
+        | ((if x == a3 { 1u8 } else { 0u8 }) & (if y == b3 { 1u8 } else { 0u8 }))
+}
+
+/// 2-column paired AVX2 probe for `<= 8` `(a[i] | fm0, b[i] | fm1)` pairs, specialized on `folded`.
+@inline
+@overflow(wrap)
+priv fn block_pair8(a: [u8], b: [u8], pa: [u8; 8], pb: [u8; 8], fm0: u8, fm1: u8, folded: bool) -> bool {
+    let a0: u8 = pa[0]; let a1: u8 = pa[1]; let a2: u8 = pa[2]; let a3: u8 = pa[3]
+    let a4: u8 = pa[4]; let a5: u8 = pa[5]; let a6: u8 = pa[6]; let a7: u8 = pa[7]
+    let b0: u8 = pb[0]; let b1: u8 = pb[1]; let b2: u8 = pb[2]; let b3: u8 = pb[3]
+    let b4: u8 = pb[4]; let b5: u8 = pb[5]; let b6: u8 = pb[6]; let b7: u8 = pb[7]
+    let any: u8 = 0
+    for i in 0..a.len {
+        let x: u8 = if folded { a[i] | fm0 } else { a[i] }
+        let y: u8 = if folded { b[i] | fm1 } else { b[i] }
+        any = any | lane_pair4(x, y, a0, b0, a1, b1, a2, b2, a3, b3) | lane_pair4(x, y, a4, b4, a5, b5, a6, b6, a7, b7)
+    }
+    any != 0
+}
+
+@inline
+priv fn lane_trip4(x: u8, y: u8, z: u8, a0: u8, b0: u8, c0: u8, a1: u8, b1: u8, c1: u8, a2: u8, b2: u8, c2: u8, a3: u8, b3: u8, c3: u8) -> u8 {
+    ((if x == a0 { 1u8 } else { 0u8 }) & (if y == b0 { 1u8 } else { 0u8 }) & (if z == c0 { 1u8 } else { 0u8 }))
+        | ((if x == a1 { 1u8 } else { 0u8 }) & (if y == b1 { 1u8 } else { 0u8 }) & (if z == c1 { 1u8 } else { 0u8 }))
+        | ((if x == a2 { 1u8 } else { 0u8 }) & (if y == b2 { 1u8 } else { 0u8 }) & (if z == c2 { 1u8 } else { 0u8 }))
+        | ((if x == a3 { 1u8 } else { 0u8 }) & (if y == b3 { 1u8 } else { 0u8 }) & (if z == c3 { 1u8 } else { 0u8 }))
+}
+/// 3-column paired AVX2 probe for `<= 8` `(a[i] | fm, b[i] | fm, c[i] | fm)` triples.
+priv fn block_trip8(a: [u8], b: [u8], c: [u8], pa: [u8; 8], pb: [u8; 8], pc: [u8; 8], fm: u8) -> bool {
+    let any: u8 = 0
+    for i in 0..a.len {
+        let x: u8 = a[i] | fm; let y: u8 = b[i] | fm; let z: u8 = c[i] | fm
+        any = any | lane_trip4(x, y, z, pa[0], pb[0], pc[0], pa[1], pb[1], pc[1], pa[2], pb[2], pc[2], pa[3], pb[3], pc[3])
+            | lane_trip4(x, y, z, pa[4], pb[4], pc[4], pa[5], pb[5], pc[5], pa[6], pb[6], pc[6], pa[7], pb[7], pc[7])
+    }
+    any != 0
+}
+/// Precomputed probe pair for exact or ASCII case-folded single-literal searches.
+@derive(Copy)
+pub struct LitScanProbe {
+    has_pair: bool,
+    k1: u64,
+    k2: u64,
+    c1: u8,
+    m1: u8,
+    c2: u8,
+    m2: u8,
+}
+
+priv fn make_lit_probe(needle: [u8], fold: bool) -> LitScanProbe {
+    if needle.len == 0 {
+        return LitScanProbe { has_pair: false, k1: 0, k2: 0, c1: 0u8, m1: 0u8, c2: 0u8, m2: 0u8 }
+    }
+    if fold {
+        if needle.len >= 2 {
+            if lit_probe_fold(needle) is Option.Some(pr) {
+                let c1: u8 = std.text.ascii_lower(needle[pr.first])
+                let c2: u8 = std.text.ascii_lower(needle[pr.second])
+                return LitScanProbe { has_pair: true, k1: pr.first, k2: pr.second, c1, m1: fold_mask(c1), c2, m2: fold_mask(c2) }
+            }
+        }
+        let first: u8 = std.text.ascii_lower(needle[0])
+        return LitScanProbe { has_pair: false, k1: 0, k2: 0, c1: first, m1: fold_mask(first), c2: unfold_byte(first), m2: 0u8 }
+    }
+    if needle.len >= 2 {
+        let (k1, k2) = std.bytes.find_pair_offsets(needle)
+        return LitScanProbe { has_pair: true, k1, k2, c1: needle[k1], m1: 0u8, c2: needle[k2], m2: 0u8 }
+    }
+    LitScanProbe { has_pair: false, k1: 0, k2: 0, c1: needle[0], m1: 0u8, c2: needle[0], m2: 0u8 }
+}
+
+priv fn verify_exact_pair128(data: [u8], base: u64, needle: [u8], m0: u32, m1: u32, m2: u32, m3: u32) -> u64 {
+    let lo: u64 = m0.to_u64() | (m1.to_u64() << 32)
+    while lo != 0 {
+        let cand: u64 = base + lo.trailing_zeros()
+        if lit_holds(data, cand, needle) { return cand }
+        lo = lo.clear_lowest()
+    }
+    let hi: u64 = m2.to_u64() | (m3.to_u64() << 32)
+    while hi != 0 {
+        let cand: u64 = base + 64 + hi.trailing_zeros()
+        if lit_holds(data, cand, needle) { return cand }
+        hi = hi.clear_lowest()
+    }
+    data.len
+}
+
+/// First exact `needle` (`needle.len >= 2`) in `data[from..to]` using precomputed `(k1, k2)` pair.
+@overflow(wrap)
+priv fn find_exact_pair(data: [u8], from: u64, to: u64, needle: [u8], mut pr: LitScanProbe) -> u64 {
+    let m: u64 = needle.len
+    if m < 2 || from >= to || to > data.len || to - from < m { return to }
+    let starts: u64 = to - from - m + 1
+    let a: [u8] = data[from + pr.k1..from + pr.k1 + starts]
+    let b: [u8] = data[from + pr.k2..from + pr.k2 + starts]
+    let at: u64 = 0
+    if a.len == starts && b.len == starts {
+        let vc1: simd<u8, 32> = std.simd.u8x32.splat(pr.c1)
+        let vc2: simd<u8, 32> = std.simd.u8x32.splat(pr.c2)
+        if starts >= 128 {
+            let limit128: u64 = starts - 128; let fp: u64 = 0u64; let reprobes: u8 = 0u8
+            while at <= limit128 {
+                let h0: simd<bool, 32> = (std.simd.u8x32.load(a, at) == vc1) & (std.simd.u8x32.load(b, at) == vc2)
+                let h1: simd<bool, 32> = (std.simd.u8x32.load(a, at + 32) == vc1) & (std.simd.u8x32.load(b, at + 32) == vc2)
+                let h2: simd<bool, 32> = (std.simd.u8x32.load(a, at + 64) == vc1) & (std.simd.u8x32.load(b, at + 64) == vc2)
+                let h3: simd<bool, 32> = (std.simd.u8x32.load(a, at + 96) == vc1) & (std.simd.u8x32.load(b, at + 96) == vc2)
+                if ((h0 | h1) | (h2 | h3)).bitmask() != 0 {
+                    let m0: u32 = h0.bitmask(); let m1: u32 = h1.bitmask(); let m2: u32 = h2.bitmask(); let m3: u32 = h3.bitmask()
+                    let hit: u64 = verify_exact_pair128(data, from + at, needle, m0, m1, m2, m3)
+                    if hit < data.len { return hit }
+                    fp += 1u64
+                    if m >= 3u64 && ((reprobes == 0u8 && fp >= 16u64) || (reprobes == 1u8 && fp >= 64u64)) {
+                        let lo: u64 = m0.to_u64() | (m1.to_u64() << 32u64)
+                        let cand: u64 = from + at + (if lo != 0u64 { lo.trailing_zeros() } else { 64u64 + (m2.to_u64() | (m3.to_u64() << 32u64)).trailing_zeros() })
+                        let mm: u64 = m
+                        while mm > 0u64 {
+                            mm -= 1u64
+                            if mm != pr.k1 && mm != pr.k2 && data[cand + mm] != needle[mm] {
+                                if reprobes == 0u8 { pr.k2 = mm; pr.c2 = needle[mm]; b = data[from + mm..from + mm + starts]; vc2 = std.simd.u8x32.splat(pr.c2) }
+                                else { pr.k1 = mm; pr.c1 = needle[mm]; a = data[from + mm..from + mm + starts]; vc1 = std.simd.u8x32.splat(pr.c1) }
+                                break
+                            }
+                        }
+                        reprobes += 1u8
+                    }
+                }
+                at += 128
+            }
+        }
+        while starts - at >= 32 {
+            let pm: u64 = ((std.simd.u8x32.load(a, at) == vc1) & (std.simd.u8x32.load(b, at) == vc2)).bitmask().to_u64()
+            while pm != 0 {
+                let cand: u64 = from + at + pm.trailing_zeros()
+                if lit_holds(data, cand, needle) { return cand }
+                pm = pm & (pm - 1)
+            }
+            at = at + 32
+        }
+        while at < starts {
+            if a[at] == pr.c1 && b[at] == pr.c2 && lit_holds(data, from + at, needle) { return from + at }
+            at = at + 1
+        }
+    }
+    to
+}
+
+/// Pure call-free 256-byte/iter AVX2 single-byte finder: keeps `vc` permanently in a `%ymm`
+/// register with zero stack reloads and half the memory loads of 2-byte pair scanning.
+@overflow(wrap)
+priv fn next_byte_hit256(a: [u8], from: u64, c: u8) -> u64 {
+    let n: u64 = a.len
+    let at: u64 = from
+    let vc: simd<u8, 32> = std.simd.u8x32.splat(c)
+    if n >= 256 && at <= n - 256 {
+        let limit256: u64 = n - 256
+        while at <= limit256 {
+            let h0: simd<bool, 32> = std.simd.u8x32.load(a, at) == vc
+            let h1: simd<bool, 32> = std.simd.u8x32.load(a, at + 32) == vc
+            let h2: simd<bool, 32> = std.simd.u8x32.load(a, at + 64) == vc
+            let h3: simd<bool, 32> = std.simd.u8x32.load(a, at + 96) == vc
+            let h4: simd<bool, 32> = std.simd.u8x32.load(a, at + 128) == vc
+            let h5: simd<bool, 32> = std.simd.u8x32.load(a, at + 160) == vc
+            let h6: simd<bool, 32> = std.simd.u8x32.load(a, at + 192) == vc
+            let h7: simd<bool, 32> = std.simd.u8x32.load(a, at + 224) == vc
+            let u0: simd<bool, 32> = (h0 | h1) | (h2 | h3)
+            let u1: simd<bool, 32> = (h4 | h5) | (h6 | h7)
+            if (u0 | u1).bitmask() != 0 {
+                let lo0: u64 = h0.bitmask().to_u64() | (h1.bitmask().to_u64() << 32)
+                if lo0 != 0 { return at + lo0.trailing_zeros() }
+                let lo1: u64 = h2.bitmask().to_u64() | (h3.bitmask().to_u64() << 32)
+                if lo1 != 0 { return at + 64 + lo1.trailing_zeros() }
+                let hi0: u64 = h4.bitmask().to_u64() | (h5.bitmask().to_u64() << 32)
+                if hi0 != 0 { return at + 128 + hi0.trailing_zeros() }
+                let hi1: u64 = h6.bitmask().to_u64() | (h7.bitmask().to_u64() << 32)
+                return at + 192 + hi1.trailing_zeros()
+            }
+            at += 256
+        }
+    }
+    while n - at >= 32 {
+        let pm: u32 = (std.simd.u8x32.load(a, at) == vc).bitmask()
+        if pm != 0 { return at + pm.to_u64().trailing_zeros() }
+        at += 32
+    }
+    while at < n {
+        if a[at] == c { return at }
+        at += 1
+    }
+    n
+}
+
+/// Pure call-free 64-byte/iter AVX2 pair finder: keeps both `%ymm` splats in registers with
+/// zero stack reloads across the hot loop. The narrower block returns earlier on dense line
+/// matches while still scanning long sparse runs two vectors at a time.
+@inline
+@overflow(wrap)
+priv fn next_pair_hit128(a: [u8], b: [u8], from: u64, c1: u8, c2: u8) -> u64 {
+    let n: u64 = a.len
+    if b.len != n || from >= n { return n }
+    let at: u64 = from
+    let vc1: simd<u8, 32> = std.simd.u8x32.splat(c1)
+    let vc2: simd<u8, 32> = std.simd.u8x32.splat(c2)
+    if n >= 64 && at <= n - 64 {
+        let limit64: u64 = n - 64
+        while at <= limit64 {
+            let h0: simd<bool, 32> = (std.simd.u8x32.load(a, at) == vc1) & (std.simd.u8x32.load(b, at) == vc2)
+            let h1: simd<bool, 32> = (std.simd.u8x32.load(a, at + 32) == vc1) & (std.simd.u8x32.load(b, at + 32) == vc2)
+            if (h0 | h1).bitmask() != 0 {
+                let lo: u64 = h0.bitmask().to_u64() | (h1.bitmask().to_u64() << 32)
+                return at + lo.trailing_zeros()
+            }
+            at += 64
+        }
+    }
+    while n - at >= 32 {
+        let pm: u32 = ((std.simd.u8x32.load(a, at) == vc1) & (std.simd.u8x32.load(b, at) == vc2)).bitmask()
+        if pm != 0 { return at + pm.to_u64().trailing_zeros() }
+        at += 32
+    }
+    while at < n {
+        if a[at] == c1 && b[at] == c2 { return at }
+        at += 1
+    }
+    n
+}
+
+/// First exact `needle` in `data[from..to]`: on ranges with `starts >= 256` and a rare primary
+/// probe byte (`BYTE_FREQ[c1] <= 64`), scans single-load 256B/iter AVX2 (`next_byte_hit256`) and
+/// falls back to `find_exact_pair` once false positives exceed 1 per 2 KiB.
+@overflow(wrap)
+priv fn find_exact_adaptive(data: [u8], from: u64, to: u64, needle: [u8], mut pr: LitScanProbe) -> u64 {
+    let m: u64 = needle.len
+    if m < 2 || from >= to || to > data.len || to - from < m { return to }
+    let starts: u64 = to - from - m + 1
+    if starts >= 256 && regex.BYTE_FREQ[pr.c1.to_u64()].to_u64() <= 64u64 {
+        let a: [u8] = data[from + pr.k1..from + pr.k1 + starts]
+        if a.len == starts {
+            let at: u64 = 0
+            let false_pos: u64 = 0
+            while at < starts {
+                let hit: u64 = next_byte_hit256(a, at, pr.c1)
+                if hit >= starts { return to }
+                if lit_holds(data, from + hit, needle) { return from + hit }
+                false_pos += 1
+                at = hit + 1
+                if at < false_pos * 2048 {
+                    return find_exact_pair(data, from + at, to, needle, mut pr)
+                }
+            }
+            return to
+        }
+    }
+    find_exact_pair(data, from, to, needle, mut pr)
+}
+
+/// Whole-chunk adaptive exact literal driver: on slices >= 256 bytes, starts with single-load
+/// 256B/iter rarest-byte AVX2 (`next_byte_hit256`) and falls through to spill-free 2-byte pair
+/// scanning (`next_pair_hit128`) once false positives exceed 1 per 2 KiB. Sparse runs keep the
+/// pure no-hit vector loops; after a hit an active block bitmask cursor masks off lanes below the
+/// current offset instead of reloading overlapping vectors per hit.
+@overflow(wrap)
+pub fn drive_exact_pair_plan<S: MatchSink>(data: [u8], needle: [u8], pr: LitScanProbe, flags: MatchFlags, limit: Option<u64>, mut sink: S) {
+    let m: u64 = needle.len
+    if data.len < m { return }
+    let starts: u64 = data.len - m + 1
+    let a: [u8] = data[pr.k1..pr.k1 + starts]
+    let b: [u8] = data[pr.k2..pr.k2 + starts]
+    let lp: LitScanProbe = pr; let at: u64 = 0
+    if a.len == starts && b.len == starts {
+        if starts >= 256 {
+            let c1_rare: bool = regex.BYTE_FREQ[pr.c1].to_u64() <= 64u64
+            if c1_rare {
+                let false_pos: u64 = 0
+                while at < starts {
+                    let hit: u64 = next_byte_hit256(a, at, pr.c1)
+                    if hit >= starts { return }
+                    if lit_holds(data, hit, needle) {
+                        if flags.word && !word_ok(data, hit, hit + m) {
+                            false_pos += 1
+                            at = hit + 1
+                            if false_pos >= 1 && at < false_pos * 2048 { break }
+                        } else {
+                            at = sink.on_span(data, hit, hit + m, flags.spans, limit)
+                        }
+                    } else {
+                        false_pos += 1
+                        at = hit + 1
+                        if false_pos >= 1 && at < false_pos * 2048 { break }
+                    }
+                }
+            }
+            if at < starts && pr.c2 != pr.c1 && regex.BYTE_FREQ[pr.c2].to_u64() <= 64u64 {
+                let fp2: u64 = 0
+                let base2: u64 = at
+                while at < starts {
+                    let hit: u64 = next_byte_hit256(b, at, pr.c2)
+                    if hit >= starts { return }
+                    if lit_holds(data, hit, needle) {
+                        if flags.word && !word_ok(data, hit, hit + m) {
+                            fp2 += 1
+                            at = hit + 1
+                            if fp2 >= 1 && (at - base2) < fp2 * 2048 { break }
+                        } else {
+                            at = sink.on_span(data, hit, hit + m, flags.spans, limit)
+                        }
+                    } else {
+                        fp2 += 1
+                        at = hit + 1
+                        if fp2 >= 1 && (at - base2) < fp2 * 2048 { break }
+                    }
+                }
+            }
+        }
+        while at < starts {
+            let hit: u64 = next_pair_hit128(a, b, at, pr.c1, pr.c2)
+            if hit >= starts { return }
+            if lit_holds(data, hit, needle) {
+                if flags.word && !word_ok(data, hit, hit + m) {
+                    at = hit + 1
+                } else {
+                    at = sink.on_span(data, hit, hit + m, flags.spans, limit)
+                }
+            } else {
+                at = hit + 1
+            }
+        }
+        return
+    }
+    while at < starts {
+        let hit: u64 = find_exact_pair(data, at, data.len, needle, mut lp)
+        if hit >= data.len { break }
+        if flags.word && !word_ok(data, hit, hit + m) { at = hit + 1; continue }
+        at = sink.on_span(data, hit, hit + m, flags.spans, limit)
+    }
+}

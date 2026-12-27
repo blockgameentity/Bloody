@@ -1,0 +1,3158 @@
+/// Tests for the `std.sys` capability set: `Env`, `Stdio`, `Fs`'s descriptor ops, `Net`,
+/// `Tty`, `Process.self_path`, and the `std.sys.Host` bundle that provides them all.
+namespace std.sys_host_tests;
+
+test "env reads a set variable, refuses a NUL name and reads no argument past the last" {
+    provide { std.sys.SystemEnv } {
+        assert std.sys.Env.var("PATH") is Option.Some
+        assert std.sys.Env.var("BLOOD_SYS_HOST_TESTS_UNSET_VAR") is Option.None
+        assert std.sys.Env.var("PA\0TH") is Option.None
+        assert std.sys.Env.arg(1000000) is Option.None
+    }
+}
+
+@target(os = "linux", os = "macos")
+priv extern service SnapshotEnvTestSys {
+    fn setenv(name: str, value: str, overwrite: i32) -> i32 = "setenv";
+    fn unsetenv(name: str) -> i32 = "unsetenv";
+}
+
+test "Env.Snapshot reads the environ snapshot and never a later setenv" {
+    if std.os.target_os() == 2u8 { return }
+    let key: str = "BLOOD_SYS_HOST_TESTS_SNAPSHOT_LATE_VAR"
+    let path: Option<str> = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") }
+    assert path is Option.Some
+    assert path == provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") }
+    provide { std.sys.Env.Snapshot } {
+        assert std.sys.Env.var("PATH") == path
+        assert std.sys.Env.var("BLOOD_SYS_HOST_TESTS_UNSET_VAR") is Option.None
+        assert std.sys.Env.var("") is Option.None
+        assert std.sys.Env.var("PA\0TH") is Option.None
+        assert std.sys.Env.var("PATH=") is Option.None
+        assert std.sys.Env.var("PAT") is Option.None
+        assert std.sys.Env.arg(1000000) is Option.None
+    }
+    provide { SnapshotEnvTestSys } {
+        let _ = SnapshotEnvTestSys.setenv(key, "late", 1i32)
+        defer { let _ = SnapshotEnvTestSys.unsetenv(key) }
+        assert provide { std.sys.SystemEnv } { std.sys.Env.var(key) } == Option.Some("late")
+        assert provide { std.sys.Env.Snapshot } { std.sys.Env.var(key) } is Option.None
+    }
+}
+
+test "fs opens, writes, syncs, locks, reads back and closes a file by descriptor" {
+    let root: str = provide { std.os.Libc } { std.os.temp_dir("/tmp", "b2_sys_host_fs")? }
+    let file: str = std.path.join(root, "f.bin")
+    provide { std.sys.SystemFs } {
+        let w: std.os.Fd = std.sys.Fs.open(file, std.sys.OpenHow.Truncate)?
+        let failed: Option<std.sys.IoError> = try {
+            std.sys.Fs.lock(w, std.os.FlockMode.Exclusive)?
+            std.sys.Fs.write_all(w, "hello")?
+            std.sys.Fs.sync(w, std.os.SyncMode.Ordered)?
+            std.sys.Fs.lock(w, std.os.FlockMode.Unlock)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+        }
+        std.sys.Fs.close(move w)?
+        if failed is Option.Some(value) { fail value }
+        let a: std.os.Fd = std.sys.Fs.open(file, std.sys.OpenHow.Append)?
+        let appended: Option<std.sys.IoError> = try { std.sys.Fs.write_all(a, " world")?; Option.None } catch {
+            std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+        }
+        std.sys.Fs.close(move a)?
+        if appended is Option.Some(value) { fail value }
+        let r: std.os.Fd = std.sys.Fs.open(file, std.sys.OpenHow.Read)?
+        let got: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+        let n: u64 = try { std.sys.Fs.read_some(r, mut got)? } catch { std.sys.IoError { .. } => 0 }
+        let end: u64 = try { std.sys.Fs.read_some(r, mut got)? } catch { std.sys.IoError { .. } => 99 }
+        std.sys.Fs.close(move r)?
+        assert n == 11 && end == 0
+        assert (got).to_str()? == "hello world"
+        assert std.sys.Fs.read_text(file)? == "hello world"
+        assert try { std.os.into_raw(move std.sys.Fs.open(file, std.sys.OpenHow.CreateNew)?); false } catch {
+            std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Exists),
+        }
+        assert try { std.os.into_raw(move std.sys.Fs.open(std.path.join(root, "missing"), std.sys.OpenHow.Read)?); false } catch {
+            std.sys.IoError { kind, path } => kind.eq(std.sys.IoKind.NotFound) && path.ends_with("missing"),
+        }
+    }
+    provide { std.os.Libc } { std.os.remove_all(root)? }
+}
+
+test "empty fs opens nothing and denies every write open" {
+    provide { std.sys.Fs.Empty } {
+        assert try { std.os.into_raw(move std.sys.Fs.open("a", std.sys.OpenHow.Read)?); false } catch {
+            std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.NotFound),
+        }
+        assert try { std.os.into_raw(move std.sys.Fs.open("a", std.sys.OpenHow.Truncate)?); false } catch {
+            std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Denied),
+        }
+    }
+}
+
+/// Dials `l`, then has the client and the accepted server each send one message the other reads
+/// into `got`; every descriptor it opens is closed on every path.
+priv fn ping_pong(l: std.os.Fd, mut got: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let port: u16 = std.sys.Net.local_port(l)?
+    let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+    let failed: Option<std.sys.IoError> = try { serve_one(l, c, mut got)?; Option.None } catch {
+        std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+    }
+    std.sys.Net.close(move c)?
+    if failed is Option.Some(value) { fail value }
+}
+
+priv fn serve_one(l: std.os.Fd, c: std.os.Fd, mut got: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let s: std.os.Fd = std.sys.Net.accept(l)?
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Net.send(c, "ping")?
+        let n: u64 = std.sys.Net.recv(s, mut got)?
+        std.sys.Net.send(s, "pong!")?
+        let m: u64 = std.sys.Net.recv(c, mut got)?
+        if n != 4 || m != 5 { fail std.sys.io(std.sys.IoKind.Invalid, "short read") }
+        Option.None
+    } catch {
+        std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+    }
+    std.sys.Net.close(move s)?
+    if failed is Option.Some(value) { fail value }
+}
+
+test "net listens on a kernel-picked port, connects, and carries bytes both ways" {
+    provide { std.sys.Net.Live } {
+        let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let got: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+        let port: u16 = try { std.sys.Net.local_port(l)? } catch { std.sys.IoError { .. } => 0 }
+        let failed: Option<std.sys.IoError> = try { ping_pong(l, mut got)?; Option.None } catch {
+            std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+        }
+        std.sys.Net.close(move l)?
+        if failed is Option.Some(value) { fail value }
+        assert port > 0
+        assert (got).to_str()? == "pingpong!"
+    }
+}
+
+test "net opens a datagram socket and maps each kind to its socket type" {
+    assert std.sys.sock_type(std.sys.SockKind.Stream) == 1
+    assert std.sys.sock_type(std.sys.SockKind.Datagram) == 2
+    provide { std.sys.Net.Live } {
+        let d: std.os.Fd = std.sys.Net.socket(.V4, std.sys.SockKind.Datagram)?
+        std.sys.Net.close(move d)?
+    }
+}
+
+test "tty answers ENOTTY for a descriptor that is no terminal" {
+    provide { std.sys.SystemFs, std.sys.Tty.Live } {
+        let f: std.os.Fd = std.sys.Fs.open(std.os.NULL_DEVICE, std.sys.OpenHow.Read)?
+        let size_kind: std.sys.IoKind = try { std.sys.Tty.winsize(f)?; std.sys.IoKind.Invalid } catch {
+            std.sys.IoError { kind, .. } => kind,
+        }
+        let raw_kind: std.sys.IoKind = try { std.sys.Tty.raw_mode(f)?; std.sys.IoKind.Invalid } catch {
+            std.sys.IoError { kind, .. } => kind,
+        }
+        std.sys.Fs.close(move f)?
+        let expected = if std.os.target() is .Windows | .Linux { std.os.ENOTTY } else { 19 }
+        assert size_kind == .Other { code: expected }
+        assert raw_kind == .Other { code: expected }
+    }
+}
+
+test "process names its own program and a fake process has none" {
+    provide { std.sys.SystemProcess } {
+        assert std.sys.Process.self_path()?.len > 0
+    }
+    provide { std.sys.Process.Test } {
+        assert try { std.sys.Process.self_path()?; false } catch {
+            std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.NotFound),
+        }
+        std.sys.Process.exit(3)
+    }
+}
+
+test "the host bundle provides every capability at once" {
+    provide { std.sys.Host } {
+        assert std.sys.Env.var("PATH") is Option.Some
+        std.sys.Stdio.write_out("")?
+        assert std.sys.Clock.now() > 0
+        assert std.sys.Clock.wall().ns > 0
+        assert std.sys.Fs.stat(".")?.kind.eq(std.sys.FileKind.Dir)
+        assert std.sys.Random.bytes(4)?.len() == 4
+        let cmd: std.sys.Command = if std.os.target_os() == 2u8 {
+            std.sys.shell_command("exit 0")
+        } else {
+            std.sys.command("true")
+        };
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        assert out.status.eq(std.sys.Exit.Code { code: 0 })
+        let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        std.sys.Net.close(move l)?
+        let addrs: Vec<str> = std.sys.Dns.resolve("127.0.0.1")?
+        assert addrs.len() == 1 && addrs[0] == "127.0.0.1"
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.close(mut poller)?
+    }
+}
+
+/// C `pipe(2)` for exercising `IoKind.BrokenPipe` on a write to a closed reader.
+priv extern service PipeSys {
+    fn pipe(mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
+}
+
+test "EPIPE maps to IoKind.BrokenPipe in io_of, Show, and closed-pipe writes" {
+    let err: std.sys.IoError = std.sys.io_of(std.os.EPIPE, "out")
+    assert err.kind == std.sys.IoKind.BrokenPipe
+    assert std.text.show(std.sys.IoKind.BrokenPipe) == "Broken pipe"
+    assert std.text.show(err) == "out: Broken pipe"
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.SystemProcess, std.sys.SystemFs, PipeSys } {
+        std.sys.Process.ignore_sigpipe()
+        let fds: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
+        let _ = PipeSys.pipe(mut fds)?
+        let r: std.os.Fd = std.os.from_raw(fds.read)
+        let w: std.os.Fd = std.os.from_raw(fds.write)
+        let close_r_err: Option<std.sys.IoError> = try {
+            std.sys.Fs.close(move r)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+        }
+        let got: Option<std.sys.IoKind> = if close_r_err is Option.None {
+            try {
+                std.sys.Fs.write_all(w, "x")?
+                Option.None
+            } catch {
+                std.sys.IoError { kind, .. } => Option.Some { value: kind },
+            }
+        } else {
+            Option.None
+        }
+        std.sys.Fs.close(move w)?
+        if close_r_err is Option.Some(value) { fail value }
+        assert got is Option.Some(std.sys.IoKind.BrokenPipe)
+    }
+}
+
+test "EAGAIN, EWOULDBLOCK and Winsock WSAEWOULDBLOCK map to IoKind.WouldBlock" {
+    // UCRT `EAGAIN` is 11 like Linux; Winsock's 10035 folds into it through `wsa_err_to_errno`.
+    let eagain: i32 = if std.os.linux() || std.os.target_os() == 2u8 { 11 } else { 35 }
+    assert std.os.EAGAIN == eagain
+    let err: std.sys.IoError = std.sys.io_of(std.os.EAGAIN, "sock")
+    assert err == std.sys.io(std.sys.IoKind.WouldBlock, "sock")
+    assert std.sys.io_of(std.sys.wsa_err_to_errno(10035), "").kind == std.sys.IoKind.WouldBlock
+    assert std.text.show(err) == "sock: Resource temporarily unavailable"
+}
+
+/// Opens `path` and relies on `defer std.sys.close_quiet(move fd)` on both normal and error exits.
+priv fn defer_close_probe(path: str, fail_after: bool, mut seen_raw: i32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    seen_raw = fd.raw
+    defer std.sys.close_quiet(move fd)
+    if fail_after {
+        fail std.sys.io(std.sys.IoKind.Denied, "boom")
+    }
+}
+
+/// Supplies the `Stat` returned for descriptor `0` by `StdinStubFs`.
+priv shareable service StdinFixture {
+    fn meta() -> Option<std.sys.Stat>;
+}
+
+priv layer StdinFile: StdinFixture {
+    fn meta() -> Option<std.sys.Stat> {
+        .Some(std.sys.Stat { kind: .File, len: 4096, modified: std.time.Timestamp { ns: 123 }, inode: 77 })
+    }
+}
+
+priv layer StdinPipe: StdinFixture {
+    fn meta() -> Option<std.sys.Stat> {
+        .Some(std.sys.Stat { kind: .Other, len: 4096, modified: std.time.Timestamp { ns: 123 }, inode: 78 })
+    }
+}
+
+priv layer StdinDir: StdinFixture {
+    fn meta() -> Option<std.sys.Stat> {
+        .Some(std.sys.Stat { kind: .Dir, len: 128, modified: std.time.Timestamp { ns: 123 }, inode: 79 })
+    }
+}
+
+priv layer StdinMissing: StdinFixture {
+    fn meta() -> Option<std.sys.Stat> { .None }
+}
+
+/// Minimal `Fs` stub: `stat_fd` answers `StdinFixture.meta()` for descriptor `0` only, `open`
+/// yields fd `7`, and `close` fails with `EIO` (`code: 5`) to verify `close_quiet` preserves
+/// primary failures.
+priv layer StdinStubFs: std.sys.Fs needs { StdinFixture } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
+        Option.None
+    }
+    fn read(_p: str) -> Vec<u8> fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn read_into(_p: str, mut _into: std.bytes.Bytes) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn read_text(_p: str) -> str fails { std.sys.IoError, std.Malformed } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn write(_p: str, _b: Vec<u8>) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn list(_d: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn stat(_p: str) -> std.sys.Stat fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        if fd.raw != 0 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "not stdin")
+        }
+        match StdinFixture.meta() {
+            .Some(st) => st,
+            .None => fail std.sys.io(std.sys.IoKind.Invalid, ""),
+        }
+    }
+    fn remove(_p: str) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn rename(_f: str, _t: str) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn create_dir_mode(_p: str, _m: u32) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn read_link(_p: str) -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn resolve(_p: str) -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn exists(_p: str) -> bool fails { std.sys.IoError } { false }
+    fn make_dir_all(_p: str) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn remove_tree(_p: str) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn open(_p: str, _h: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(7) }
+    fn read_some(_fd: std.os.Fd, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn write_all(_fd: std.os.Fd, _b: [u8]) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn sync(_fd: std.os.Fd, _h: std.os.SyncMode) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn lock(_fd: std.os.Fd, _h: std.os.FlockMode) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn size(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn read_at(_fd: std.os.Fd, _at: u64, _len: u64, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn temp_seed(_leaf: str) -> (i32, u64) { (0, 0u64) }
+    fn copy_file_with(_from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        fail std.sys.io(std.sys.IoKind.Other { code: 5 }, "close")
+    }
+    fn open_mode_os(_p: std.path.OsPath, _h: std.sys.OpenHow, _m: u32) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(7) }
+    fn read_into_os(_p: std.path.OsPath, mut _into: std.bytes.Bytes) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn write_os(_p: std.path.OsPath, _b: Vec<u8>) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn stat_os(_p: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn stat_follow_os(_p: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn exists_os(_p: std.path.OsPath) -> bool fails { std.sys.IoError } { false }
+    fn remove_os(_p: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn rename_os(_f: std.path.OsPath, _t: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn link_os(_f: std.path.OsPath, _t: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn create_dir_mode_os(_p: std.path.OsPath, _m: u32) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn sync_dir_os(_d: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn mmap_ro_os(_p: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn mmap_ro_fd(_fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn mmap_shm_ro_fd(_fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+}
+
+test "close_quiet closes linear Fd via defer on normal and error return and ignores close failures" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/probe", "abc")?
+        let raw_ok: i32 = -1
+        defer_close_probe("/probe", false, mut raw_ok)?
+        assert raw_ok >= 0
+        let stale_ok: std.os.Fd = std.os.from_raw(raw_ok)
+        assert (try std.sys.Fs.stat_fd(stale_ok)).is_err()
+        std.sys.close_quiet(move stale_ok)
+
+        let raw_err: i32 = -1
+        let got_err: Option<std.sys.IoKind> = try {
+            defer_close_probe("/probe", true, mut raw_err)?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(kind),
+        }
+        assert got_err == .Some(std.sys.IoKind.Denied)
+        assert raw_err >= 0
+        let stale_err: std.os.Fd = std.os.from_raw(raw_err)
+        assert (try std.sys.Fs.stat_fd(stale_err)).is_err()
+        std.sys.close_quiet(move stale_err)
+    }
+    provide { StdinMissing } {
+        provide { StdinStubFs } {
+            let raw_stub: i32 = -1
+            let preserved: Option<std.sys.IoKind> = try {
+                defer_close_probe("/any", true, mut raw_stub)?
+                .None
+            } catch {
+                std.sys.IoError { kind, .. } => .Some(kind),
+            }
+            assert raw_stub == 7
+            assert preserved == .Some(std.sys.IoKind.Denied)
+        }
+    }
+    provide { std.sys.Fs.Empty } {
+        std.sys.close_quiet(std.os.from_raw(99))
+    }
+    provide { std.sys.SystemFs } {
+        let r1: i32 = -1
+        defer_close_probe(std.os.NULL_DEVICE, false, mut r1)?
+        assert r1 >= 0
+        let r2: i32 = -1
+        let k: Option<std.sys.IoKind> = try {
+            defer_close_probe(std.os.NULL_DEVICE, true, mut r2)?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(kind),
+        }
+        assert r2 >= 0 && k == .Some(std.sys.IoKind.Denied)
+        std.sys.close_quiet(std.os.from_raw(-1))
+    }
+}
+
+priv fn host_test_win_env_map() -> std.sys.EnvMap {
+    (try std.sys.EnvMap.from_in(.Exact, [("OS", "Windows_NT")])).ok() ?? std.sys.EnvMap.empty_in(.Exact)
+}
+
+priv layer WinFakeEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> { host_test_win_env_map().get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { host_test_win_env_map().get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { host_test_win_env_map().entries_bytes() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "win-fake" }
+}
+
+priv layer PosixFakeEnv: std.sys.Env {
+    fn var(_name: str) -> Option<str> { .None }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "posix-fake" }
+}
+
+test "host_is_windows honors target_os and OS=Windows_NT under fake Env" {
+    assert provide { WinFakeEnv } { std.sys.host_is_windows() }
+    assert provide { PosixFakeEnv } { std.sys.host_is_windows() } == std.os.windows()
+}
+
+test "stdin_stat and stdin_size inspect descriptor 0 without closing it" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: 123 }
+    provide { StdinFile } {
+        provide { StdinStubFs } {
+            let want: std.sys.Stat = std.sys.Stat { kind: .File, len: 4096, modified: ts, inode: 77 }
+            assert std.sys.stdin_stat() == .Some(want)
+            assert std.sys.stdin_size() == 4096
+        }
+    }
+    provide { StdinPipe } {
+        provide { StdinStubFs } {
+            let want: std.sys.Stat = std.sys.Stat { kind: .Other, len: 4096, modified: ts, inode: 78 }
+            assert std.sys.stdin_stat() == .Some(want)
+            assert std.sys.stdin_size() == 0
+        }
+    }
+    provide { StdinDir } {
+        provide { StdinStubFs } {
+            let want: std.sys.Stat = std.sys.Stat { kind: .Dir, len: 128, modified: ts, inode: 79 }
+            assert std.sys.stdin_stat() == .Some(want)
+            assert std.sys.stdin_size() == 0
+        }
+    }
+    provide { StdinMissing } {
+        provide { StdinStubFs } {
+            assert std.sys.stdin_stat() is .None
+            assert std.sys.stdin_size() == 0
+        }
+    }
+    provide { std.sys.Fs.Empty } {
+        assert std.sys.stdin_stat() is .None
+        assert std.sys.stdin_size() == 0
+    }
+    provide { std.sys.SystemFs } {
+        let first: Option<std.sys.Stat> = std.sys.stdin_stat()
+        let second: Option<std.sys.Stat> = std.sys.stdin_stat()
+        assert first == second
+        let want: u64 = if first is .Some(st) && st.kind is .File { st.len } else { 0 }
+        assert std.sys.stdin_size() == want
+    }
+}
+
+test "std.sys host directory helpers resolve POSIX XDG and Windows environment fallbacks" {
+    let p: std.path.PathFlavor = std.path.PathFlavor.Posix
+    let w: std.path.PathFlavor = std.path.PathFlavor.Windows
+
+    provide { std.sys.Env.Test } {
+        // Empty environment: optionals return None, temp_dir falls back cleanly.
+        assert std.sys.home_dir_for(p) is Option.None
+        assert std.sys.home_dir_for(w) is Option.None
+        assert std.sys.cache_dir_for(p) is Option.None
+        assert std.sys.cache_dir_for(w) is Option.None
+        assert std.sys.config_dir_for(p) is Option.None
+        assert std.sys.config_dir_for(w) is Option.None
+        assert std.sys.state_dir_for(p) is Option.None
+        assert std.sys.state_dir_for(w) is Option.None
+        assert std.sys.temp_dir_for(p) == "/tmp"
+        assert std.sys.temp_dir_for(w) == "C:\\Windows\\Temp"
+
+        // POSIX: HOME + XDG overrides (relative XDG values ignored per XDG spec).
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        assert std.sys.home_dir_for(p) == .Some("/home/alice")
+        assert std.sys.cache_dir_for(p) == .Some("/home/alice/.cache")
+        assert std.sys.config_dir_for(p) == .Some("/home/alice/.config")
+        assert std.sys.state_dir_for(p) == .Some("/home/alice/.local/state")
+
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "relative/cache")
+        assert std.sys.cache_dir_for(p) == .Some("/home/alice/.cache")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/var/cache/alice")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/etc/alice")
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/var/lib/alice")
+        assert std.sys.cache_dir_for(p) == .Some("/var/cache/alice")
+        assert std.sys.config_dir_for(p) == .Some("/etc/alice")
+        assert std.sys.state_dir_for(p) == .Some("/var/lib/alice")
+
+        std.sys.Env.Test.set("TMPDIR", "/var/tmp///")
+        assert std.sys.temp_dir_for(p) == "/var/tmp"
+        std.sys.Env.Test.set("TMPDIR", "/")
+        assert std.sys.temp_dir_for(p) == "/"
+
+        // Windows: USERPROFILE -> HOME, LOCALAPPDATA / APPDATA, TEMP -> TMP -> TMPDIR -> %SystemRoot%\Temp.
+        assert std.sys.home_dir_for(w) == .Some("/home/alice")
+        std.sys.Env.Test.set("USERPROFILE", "C:\\Users\\Alice")
+        assert std.sys.home_dir_for(w) == .Some("C:\\Users\\Alice")
+        assert std.sys.cache_dir_for(w) == .Some("C:\\Users\\Alice\\.cache")
+        assert std.sys.config_dir_for(w) == .Some("C:\\Users\\Alice\\.config")
+        assert std.sys.state_dir_for(w) is Option.None
+
+        std.sys.Env.Test.set("LOCALAPPDATA", "C:\\Users\\Alice\\AppData\\Local")
+        assert std.sys.cache_dir_for(w) == .Some("C:\\Users\\Alice\\AppData\\Local")
+        assert std.sys.config_dir_for(w) == .Some("C:\\Users\\Alice\\AppData\\Local")
+        assert std.sys.state_dir_for(w) == .Some("C:\\Users\\Alice\\AppData\\Local")
+
+        std.sys.Env.Test.set("APPDATA", "C:\\Users\\Alice\\AppData\\Roaming")
+        assert std.sys.config_dir_for(w) == .Some("C:\\Users\\Alice\\AppData\\Roaming")
+
+        std.sys.Env.Test.set("TMPDIR", "")
+        std.sys.Env.Test.set("SystemRoot", "D:\\Win\\")
+        assert std.sys.temp_dir_for(w) == "D:\\Win\\Temp"
+        std.sys.Env.Test.set("TMPDIR", "E:\\t3\\")
+        assert std.sys.temp_dir_for(w) == "E:\\t3"
+        std.sys.Env.Test.set("TMP", "E:\\t2\\")
+        assert std.sys.temp_dir_for(w) == "E:\\t2"
+        std.sys.Env.Test.set("TEMP", "E:\\t1\\")
+        assert std.sys.temp_dir_for(w) == "E:\\t1"
+
+        // Top-level host wrappers delegate to host_flavor().
+        let hf: std.path.PathFlavor = std.path.host_flavor()
+        assert std.sys.home_dir() == std.sys.home_dir_for(hf)
+        assert std.sys.cache_dir() == std.sys.cache_dir_for(hf)
+        assert std.sys.config_dir() == std.sys.config_dir_for(hf)
+        assert std.sys.state_dir() == std.sys.state_dir_for(hf)
+        assert std.sys.temp_dir() == std.sys.temp_dir_for(hf)
+    }
+}
+
+test "std.sys.shell_command_for builds /bin/sh on POSIX and cmd.exe /d /s /c on Windows" {
+    let p: std.path.PathFlavor = std.path.PathFlavor.Posix
+    let w: std.path.PathFlavor = std.path.PathFlavor.Windows
+
+    provide { std.sys.Env.Test } {
+        let pcmd: std.sys.Command = std.sys.shell_command_for(p, "echo \"hi world\"")
+        assert pcmd.program == "/bin/sh"
+        assert pcmd.args == ["-c", "--", "echo \"hi world\""]
+        assert pcmd.raw_win_args is Option.None
+        assert std.sys.shell_command_for(p, "-x").args == ["-c", "--", "-x"]
+
+        // Windows default fallback without ComSpec/SystemRoot.
+        let wdef: std.sys.Command = std.sys.shell_command_for(w, "echo \"hi world\"")
+        assert wdef.program == "C:\\Windows\\System32\\cmd.exe"
+        assert wdef.args == ["/d", "/s", "/c", "echo \"hi world\""]
+        assert wdef.raw_win_args == .Some("/d /s /c \"echo \"hi world\"\"")
+        assert std.sys.win_command_line_for(wdef) == "C:\\Windows\\System32\\cmd.exe /d /s /c \"echo \"hi world\"\""
+
+        // Windows %SystemRoot% fallback when ComSpec unset.
+        std.sys.Env.Test.set("SystemRoot", "D:\\Windows\\")
+        let wroot: std.sys.Command = std.sys.shell_command_for(w, "dir")
+        assert wroot.program == "D:\\Windows\\System32\\cmd.exe"
+
+        // Relative or bare-rooted ComSpec / SystemRoot are ignored so cmd.exe never resolves from CWD.
+        std.sys.Env.Test.set("ComSpec", ".\\evil.exe")
+        std.sys.Env.Test.set("SystemRoot", "relative\\win")
+        assert std.sys.shell_command_for(w, "dir").program == "C:\\Windows\\System32\\cmd.exe"
+        std.sys.Env.Test.set("ComSpec", "\\bare\\cmd.exe")
+        std.sys.Env.Test.set("SystemRoot", "\\bare\\win")
+        assert std.sys.shell_command_for(w, "dir").program == "C:\\Windows\\System32\\cmd.exe"
+
+        // Windows fully-qualified %ComSpec% wins over %SystemRoot%.
+        std.sys.Env.Test.set("ComSpec", "C:\\Custom Shell\\cmd.exe")
+        let wcom: std.sys.Command = std.sys.shell_command_for(w, "echo ok")
+        assert wcom.program == "C:\\Custom Shell\\cmd.exe"
+        assert std.sys.win_command_line_for(wcom) == "\"C:\\Custom Shell\\cmd.exe\" /d /s /c \"echo ok\""
+
+        assert std.sys.shell_command("echo 1") == std.sys.shell_command_for(std.path.host_flavor(), "echo 1")
+    }
+}
+
+test "std.sys.shell_command runs a POSIX script starting with a dash" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dash_cmd = std.sys.shell_command("-x")
+        dash_cmd.env = .Some(["PATH=/nonexistent"])
+        let dash_out = std.sys.run_bytes(dash_cmd, 0)?
+        assert dash_out.status is std.sys.Exit.Code { code: 127 }
+
+        let ok_out = std.sys.run_bytes(std.sys.shell_command("echo hi"), 0)?
+        assert ok_out.status is std.sys.Exit.Code { code: 0 }
+        assert std.sys.decode_utf8_lossy(ok_out.stdout) == "hi\n"
+    }
+}
+
+/// Fake `Fs` backed by a tiny table of `(path, kind, mode, target)` entries for pure, OS-agnostic
+/// `std.sys.which_for` tests covering POSIX execute bits, symlinks, Windows CWD refusal, and `.bat`/`.cmd`.
+priv struct WhichEntry {
+    path: str,
+    kind: std.sys.FileKind,
+    mode: u16,
+    target: str,
+}
+
+priv shareable service WhichFsTape {
+    fn add(path: str, kind: std.sys.FileKind, mode: u16, target: str);
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError };
+    fn resolve(path: str) -> str fails { std.sys.IoError };
+}
+
+priv layer WhichFsTapeMem: WhichFsTape {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<WhichEntry>>> =
+        std.sync.Shared.new_mutex<Vec<WhichEntry>>(Vec.new<WhichEntry>())
+    fn add(path: str, kind: std.sys.FileKind, mode: u16, target: str) {
+        std.sync.Shared.with_mutex<Vec<WhichEntry>, ()>(state, |mut v: Vec<WhichEntry>| {
+            v.push(WhichEntry { path: path.clone(), kind, mode, target: target.clone() })
+        })
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let hit: Option<std.sys.Stat> = Option.None
+        std.sync.Shared.with_mutex<Vec<WhichEntry>, ()>(state, |mut v: Vec<WhichEntry>| {
+            for i in 0u64..v.len() {
+                if v[i].path == path {
+                    hit = Option.Some {
+                        value: std.sys.Stat {
+                            kind: v[i].kind,
+                            len: 16u64,
+                            modified: std.time.Timestamp { ns: 0 },
+                            inode: i + 1u64,
+                            mode: v[i].mode,
+                        },
+                    }
+                    break
+                }
+            }
+        })
+        match hit {
+            Option.Some(value) => value,
+            Option.None => fail std.sys.io(std.sys.IoKind.NotFound, path),
+        }
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        let hit: Option<str> = Option.None
+        std.sync.Shared.with_mutex<Vec<WhichEntry>, ()>(state, |mut v: Vec<WhichEntry>| {
+            for i in 0u64..v.len() {
+                if v[i].path == path {
+                    hit = Option.Some(if v[i].target.len > 0u64 { v[i].target.clone() } else { v[i].path.clone() })
+                    break
+                }
+            }
+        })
+        match hit {
+            Option.Some(value) => value,
+            Option.None => fail std.sys.io(std.sys.IoKind.NotFound, path),
+        }
+    }
+}
+
+priv layer WhichStubFs: std.sys.Fs needs { WhichFsTape } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
+        Option.None
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, path) }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { let _ = into; fail std.sys.io(std.sys.IoKind.NotFound, path) }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { fail std.sys.io(std.sys.IoKind.NotFound, path) }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { let _ = bytes; fail std.sys.io(std.sys.IoKind.Denied, path) }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, dir) }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { WhichFsTape.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { let _ = fd; fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn remove(path: str) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Denied, path) }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { let _ = to; fail std.sys.io(std.sys.IoKind.Denied, from) }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { let _ = mode; fail std.sys.io(std.sys.IoKind.Denied, path) }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, path) }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { WhichFsTape.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { (try WhichFsTape.stat(path)).is_ok() }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Denied, path) }
+    fn remove_tree(path: str) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Denied, path) }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { let _ = how; fail std.sys.io(std.sys.IoKind.Denied, path) }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { let _ = fd; let _ = into; fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { let _ = fd; let _ = bytes; fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { let _ = fd; let _ = how; fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { let _ = fd; let _ = how; fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { let _ = fd; fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { let _ = fd; let _ = at; let _ = len; let _ = into; fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { let _ = fd; let _ = at; let _ = bytes; fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { let _ = fd; let _ = len; fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn temp_seed(leaf: str) -> (i32, u64) { let _ = leaf; (0i32, 0u64) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { let _ = to; let _ = opts; fail std.sys.io(std.sys.IoKind.Denied, from) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd); () }
+    fn open_mode_os(path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Denied, path.display_safe()) }
+    fn read_into_os(path: std.path.OsPath, mut _into: std.bytes.Bytes) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, path.display_safe()) }
+    fn write_os(path: std.path.OsPath, _bytes: Vec<u8>) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Denied, path.display_safe()) }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { WhichFsTape.stat(std.sys.os_path_vkey(path)?)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { WhichFsTape.stat(WhichFsTape.resolve(std.sys.os_path_vkey(path)?)?)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { (try WhichFsTape.stat(std.sys.os_path_vkey(path)?)).is_ok() }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Denied, path.display_safe()) }
+    fn rename_os(from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Denied, from.display_safe()) }
+    fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Denied, to.display_safe()) }
+    fn create_dir_mode_os(path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Denied, path.display_safe()) }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Denied, dir.display_safe()) }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, path.display_safe()) }
+    fn mmap_ro_fd(_fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn mmap_shm_ro_fd(_fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+}
+
+test "std.sys.which_for blocks CWD hijack and .bat/.cmd on Windows and checks execute bits on POSIX" {
+    let p: std.path.PathFlavor = std.path.PathFlavor.Posix
+    let w: std.path.PathFlavor = std.path.PathFlavor.Windows
+
+    provide { std.sys.Env.Test, WhichFsTapeMem, WhichStubFs } {
+        // POSIX fixtures: non-executable file (0o100644), directory, executable file (0o100755), symlink to exec, dangling link.
+        WhichFsTape.add("/bin/noexec", std.sys.FileKind.File, 33188u16, "")
+        WhichFsTape.add("/bin/adir", std.sys.FileKind.Dir, 16877u16, "")
+        WhichFsTape.add("/usr/bin/noexec", std.sys.FileKind.File, 33261u16, "")
+        WhichFsTape.add("/opt/real_clang", std.sys.FileKind.File, 33261u16, "")
+        WhichFsTape.add("/usr/bin/clang", std.sys.FileKind.Symlink, 41471u16, "/opt/real_clang")
+        WhichFsTape.add("/usr/bin/dangling", std.sys.FileKind.Symlink, 41471u16, "/opt/missing")
+
+        std.sys.Env.Test.set("PATH", ":.:rel:/bin:/usr/bin")
+        assert std.sys.which_for(p, "noexec", std.sys.WhichMode.BinaryOnly) == .Some("/usr/bin/noexec")
+        assert std.sys.which_for(p, "adir", std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_for(p, "clang", std.sys.WhichMode.BinaryOnly) == .Some("/usr/bin/clang")
+        assert std.sys.which_for(p, "dangling", std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_for(p, "/bin/noexec", std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_for(p, "/usr/bin/noexec", std.sys.WhichMode.BinaryOnly) == .Some("/usr/bin/noexec")
+
+        // Windows fixtures: malicious CWD/bare-rooted/drive-relative entries MUST be ignored.
+        WhichFsTape.add(".\\git.exe", std.sys.FileKind.File, 0u16, "")
+        WhichFsTape.add("\\bin\\git.exe", std.sys.FileKind.File, 0u16, "")
+        WhichFsTape.add("C:rel\\git.exe", std.sys.FileKind.File, 0u16, "")
+        WhichFsTape.add("C:\\Program Files;v2\\Git\\git.exe", std.sys.FileKind.File, 0u16, "")
+        WhichFsTape.add("C:\\Tools\\deploy.cmd", std.sys.FileKind.File, 0u16, "")
+        WhichFsTape.add("C:\\Tools\\run.bat", std.sys.FileKind.File, 0u16, "")
+        WhichFsTape.add("C:\\Tools\\evil.vbs", std.sys.FileKind.File, 0u16, "")
+        WhichFsTape.add("C:\\Tools\\evil.js", std.sys.FileKind.File, 0u16, "")
+        WhichFsTape.add("C:\\Tools\\evil.wsf", std.sys.FileKind.File, 0u16, "")
+        WhichFsTape.add("C:\\Tools\\evil.msc", std.sys.FileKind.File, 0u16, "")
+        WhichFsTape.add("C:\\Tools\\notes.txt", std.sys.FileKind.File, 0u16, "")
+        WhichFsTape.add("C:\\Tools\\run.bat::$$DATA", std.sys.FileKind.File, 0u16, "")
+        WhichFsTape.add("C:\\Tools\\clang-23.1.exe", std.sys.FileKind.File, 0u16, "")
+
+        std.sys.Env.Test.set("PATH", ".;\\bin;C:rel;\"C:\\Program Files;v2\\Git\";C:\\Tools")
+        std.sys.Env.Test.set("PATHEXT", ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.WSF;.MSC")
+
+        // Skips '.', '\bin', 'C:rel' and finds real git.exe inside quoted semicolon dir.
+        assert std.sys.which_for(w, "git", std.sys.WhichMode.BinaryOnly) == .Some("C:\\Program Files;v2\\Git\\git.exe")
+        assert std.sys.which_for(w, "clang-23.1", std.sys.WhichMode.BinaryOnly) == .Some("C:\\Tools\\clang-23.1.exe")
+
+        // BinaryOnly allowlist refuses .bat, .cmd, .vbs, .js, .wsf, .msc, .txt, trailing dot/space, and ADS.
+        assert std.sys.which_for(w, "deploy", std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_for(w, "run.bat", std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_for(w, "C:\\Tools\\run.bat. ", std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_for(w, "evil", std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_for(w, "C:\\Tools\\evil.vbs", std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_for(w, "C:\\Tools\\evil.js", std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_for(w, "C:\\Tools\\evil.wsf", std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_for(w, "C:\\Tools\\evil.msc", std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_for(w, "C:\\Tools\\notes.txt", std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_for(w, "run.bat::$$DATA", std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_for(w, "C:\\Tools\\run.bat::$$DATA", std.sys.WhichMode.BinaryOnly) is Option.None
+        assert std.sys.which_for(w, "C:\\Tools\\run.bat::$$DATA", std.sys.WhichMode.AllowScripts) is Option.None
+
+        // AllowScripts finds .cmd and .bat.
+        assert std.sys.which_for(w, "deploy", std.sys.WhichMode.AllowScripts) == .Some("C:\\Tools\\deploy.cmd")
+        assert std.sys.which_for(w, "run", std.sys.WhichMode.AllowScripts) == .Some("C:\\Tools\\run.bat")
+    }
+}
+
+/// Mutable trace for `MockTty` driving `std.sys.Tty.prompt_no_echo` without a hardware TTY.
+priv struct MockTtyState {
+    raw_calls: u64,
+    restore_calls: u64,
+    last_raw_fd: i32,
+    last_restore_fd: i32,
+    saved_mode: std.sys.TtyMode,
+    restored_mode: std.sys.TtyMode,
+    fail_raw: Option<i32>,
+    fail_restore: Option<i32>,
+}
+
+priv shareable service MockTtyControl {
+    fn reset();
+    fn set_fail_raw(code: Option<i32>);
+    fn set_fail_restore(code: Option<i32>);
+    fn set_saved(mode: std.sys.TtyMode);
+    fn snapshot() -> MockTtyState;
+}
+
+priv fn mock_tty_default_mode() -> std.sys.TtyMode {
+    std.sys.TtyMode { words: [0x1122_3344_5566_7788u64, 0xAABB_CCDD_EEFF_0011u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 9u64] }
+}
+
+priv fn mock_tty_zero_mode() -> std.sys.TtyMode {
+    std.sys.TtyMode { words: [0u64; 9] }
+}
+
+priv fn mock_tty_mode_eq(a: std.sys.TtyMode, b: std.sys.TtyMode) -> bool {
+    for i: u64 in 0u64..9u64 {
+        if a.words[i] != b.words[i] { return false }
+    }
+    true
+}
+
+priv fn mock_tty_init_state() -> std.sync.Shared<std.sync.Mutex<MockTtyState>> {
+    std.sync.Shared.new(std.sync.Mutex.new(MockTtyState {
+        raw_calls: 0u64,
+        restore_calls: 0u64,
+        last_raw_fd: -1i32,
+        last_restore_fd: -1i32,
+        saved_mode: mock_tty_default_mode(),
+        restored_mode: mock_tty_zero_mode(),
+        fail_raw: Option.None,
+        fail_restore: Option.None,
+    }))
+}
+
+priv layer MockTty: std.sys.Tty, MockTtyControl {
+    let state: std.sync.Shared<std.sync.Mutex<MockTtyState>> = mock_tty_init_state();
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        std.sys.Winsize { rows: 24u16, cols: 80u16, x_pixels: 0u16, y_pixels: 0u16 }
+    }
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        let res: Result<std.sys.TtyMode, i32> = std.sync.Shared.with_mutex<MockTtyState, Result<std.sys.TtyMode, i32>>(
+            state,
+            |mut st: MockTtyState| -> Result<std.sys.TtyMode, i32> {
+                st.raw_calls = st.raw_calls + 1u64
+                st.last_raw_fd = fd.raw
+                match st.fail_raw {
+                    Option.Some(code) => Result.Err(code),
+                    Option.None => Result.Ok(st.saved_mode),
+                }
+            },
+        )
+        match res {
+            Result.Ok(m) => m,
+            Result.Err(code) => fail std.sys.io_of(code, ""),
+        }
+    }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } {
+        let err: Option<i32> = std.sync.Shared.with_mutex<MockTtyState, Option<i32>>(
+            state,
+            |mut st: MockTtyState| -> Option<i32> {
+                st.restore_calls = st.restore_calls + 1u64
+                st.last_restore_fd = fd.raw
+                st.restored_mode = mode
+                st.fail_restore
+            },
+        )
+        if err is Option.Some(code) { fail std.sys.io_of(code, "") }
+    }
+    fn reset() {
+        std.sync.Shared.with_mutex<MockTtyState, ()>(state, |mut st: MockTtyState| {
+            st.raw_calls = 0u64
+            st.restore_calls = 0u64
+            st.last_raw_fd = -1i32
+            st.last_restore_fd = -1i32
+            st.saved_mode = mock_tty_default_mode()
+            st.restored_mode = mock_tty_zero_mode()
+            st.fail_raw = Option.None
+            st.fail_restore = Option.None
+        })
+    }
+    fn set_fail_raw(code: Option<i32>) {
+        std.sync.Shared.with_mutex<MockTtyState, ()>(state, |mut st: MockTtyState| { st.fail_raw = code })
+    }
+    fn set_fail_restore(code: Option<i32>) {
+        std.sync.Shared.with_mutex<MockTtyState, ()>(state, |mut st: MockTtyState| { st.fail_restore = code })
+    }
+    fn set_saved(mode: std.sys.TtyMode) {
+        std.sync.Shared.with_mutex<MockTtyState, ()>(state, |mut st: MockTtyState| { st.saved_mode = mode })
+    }
+    fn snapshot() -> MockTtyState {
+        std.sync.Shared.with_mutex<MockTtyState, MockTtyState>(state, |mut st: MockTtyState| -> MockTtyState {
+            MockTtyState {
+                raw_calls: st.raw_calls,
+                restore_calls: st.restore_calls,
+                last_raw_fd: st.last_raw_fd,
+                last_restore_fd: st.last_restore_fd,
+                saved_mode: st.saved_mode,
+                restored_mode: st.restored_mode,
+                fail_raw: st.fail_raw,
+                fail_restore: st.fail_restore,
+            }
+        })
+    }
+}
+
+/// `Stdio` layer that delivers one byte per `read_in` call from a fed buffer (with optional I/O
+/// failure after `fail_after` bytes) to test chunk-boundary and read-error paths.
+priv struct StepStdioState {
+    data: std.bytes.Bytes,
+    pos: u64,
+    fail_code: Option<i32>,
+    fail_at: u64,
+}
+
+priv shareable service StepStdioControl {
+    fn feed(bytes: [u8]);
+    fn fail_with(at: u64, code: i32);
+    fn reads_pos() -> u64;
+}
+
+priv fn step_stdio_init() -> std.sync.Shared<std.sync.Mutex<StepStdioState>> {
+    std.sync.Shared.new(std.sync.Mutex.new(StepStdioState {
+        data: std.bytes.Bytes.new(),
+        pos: 0u64,
+        fail_code: Option.None,
+        fail_at: 0u64,
+    }))
+}
+
+priv layer StepStdio: std.sys.Stdio, StepStdioControl {
+    let state: std.sync.Shared<std.sync.Mutex<StepStdioState>> = step_stdio_init();
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let got: Result<Option<u8>, i32> = std.sync.Shared.with_mutex<StepStdioState, Result<Option<u8>, i32>>(
+            state,
+            |mut st: StepStdioState| -> Result<Option<u8>, i32> {
+                if st.fail_code is Option.Some(code) && st.pos >= st.fail_at {
+                    return Result.Err(code)
+                }
+                if st.pos >= st.data.len() {
+                    return Result.Ok(Option.None)
+                }
+                let b: u8 = st.data.view_of()[st.pos]
+                st.pos = st.pos + 1u64
+                Result.Ok(Option.Some(b))
+            },
+        )
+        match got {
+            Result.Err(code) => fail std.sys.io_of(code, "<stdin>"),
+            Result.Ok(Option.None) => 0u64,
+            Result.Ok(Option.Some(b)) => {
+                into.push_byte(b)
+                1u64
+            },
+        }
+    }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { true }
+    fn feed(bytes: [u8]) {
+        std.sync.Shared.with_mutex<StepStdioState, ()>(state, |mut st: StepStdioState| {
+            st.data.clear()
+            st.data.push_bytes(bytes)
+            st.pos = 0u64
+            st.fail_code = Option.None
+        })
+    }
+    fn fail_with(at: u64, code: i32) {
+        std.sync.Shared.with_mutex<StepStdioState, ()>(state, |mut st: StepStdioState| {
+            st.fail_at = at
+            st.fail_code = Option.Some(code)
+        })
+    }
+    fn reads_pos() -> u64 {
+        std.sync.Shared.with_mutex<StepStdioState, u64>(state, |mut st: StepStdioState| -> u64 { st.pos })
+    }
+}
+
+/// `Stdio` layer whose `write_err_bytes` always fails with `EPIPE` to test prompt-write failure.
+priv layer ErrWriteFailStdio: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EPIPE, "<stderr>")
+    }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { true }
+}
+/// Runs `std.sys.Tty.prompt_no_echo` against `Stdio.Capture` + `MockTty` and returns whether
+/// `raw_mode` and `restore` were each called once on fd `0` with the saved `TtyMode` restored.
+priv fn check_prompt_ok(input: [u8], prompt: str, max_bytes: u64, want: str) -> bool fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Stdio.Capture, MockTty } {
+        std.sys.Stdio.Capture.feed(input)
+        let got: std.bytes.Bytes = std.sys.Tty.prompt_no_echo(prompt, max_bytes)?
+        let text_ok: bool = got.to_str()? == want
+        let snap: MockTtyState = MockTtyControl.snapshot()
+        let mode_ok: bool = snap.raw_calls == 1u64
+            && snap.restore_calls == 1u64
+            && snap.last_raw_fd == 0i32
+            && snap.last_restore_fd == 0i32
+            && mock_tty_mode_eq(snap.saved_mode, snap.restored_mode)
+        let err_ok: bool = std.sys.Stdio.Capture.stderr_text()? == "${prompt}\n"
+        text_ok && mode_ok && err_ok
+    }
+}
+
+priv fn check_prompt_err(input: [u8], prompt: str, max_bytes: u64, want_kind: std.sys.IoKind) -> bool fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture, MockTty } {
+        std.sys.Stdio.Capture.feed(input)
+        let got: Option<std.sys.IoError> = try {
+            let _ = std.sys.Tty.prompt_no_echo(prompt, max_bytes)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+        }
+        let kind_ok: bool = got is Option.Some(err) && err.kind == want_kind && err.path == "<stdin>"
+        let snap: MockTtyState = MockTtyControl.snapshot()
+        let mode_ok: bool = snap.raw_calls == 1u64
+            && snap.restore_calls == 1u64
+            && mock_tty_mode_eq(snap.saved_mode, snap.restored_mode)
+        let err_ok: bool = std.sys.Stdio.Capture.stderr_text()? == "${prompt}\n"
+        kind_ok && mode_ok && err_ok
+    }
+}
+
+test "Tty.prompt_no_echo handles line endings, edits, signals, bounds, and always restores" {
+    assert check_prompt_ok(b"secret\n", "Password: ", 64u64, "secret")?
+    assert check_prompt_ok(b"secret\r", "Password: ", 64u64, "secret")?
+    assert check_prompt_ok(b"secret\r\n", "Password: ", 64u64, "secret")?
+    assert check_prompt_ok(b"\n", "", 64u64, "")?
+    assert check_prompt_ok(b"\r", "", 64u64, "")?
+    assert check_prompt_ok(b"\r\n", "", 64u64, "")?
+    assert check_prompt_ok(b"\x7f\x08ab\x7fc\x08d\x7f\x7fe\n", "PW: ", 64u64, "e")?
+    assert check_prompt_ok(b"abcd\n", "PW: ", 4u64, "abcd")?
+    assert check_prompt_ok(b"abcd\x7fe\n", "PW: ", 4u64, "abce")?
+    assert check_prompt_ok(b"\n", "PW: ", 0u64, "")?
+
+    // Huge max_bytes must not pre-allocate max_bytes upfront.
+    provide { std.sys.Stdio.Capture, MockTty } {
+        std.sys.Stdio.Capture.feed(b"ok\n")
+        let got: std.bytes.Bytes = std.sys.Tty.prompt_no_echo("PW: ", std.u64.MAX)?
+        assert got.to_str()? == "ok" && got.cap() <= 256u64
+        let snap: MockTtyState = MockTtyControl.snapshot()
+        assert snap.raw_calls == 1u64 && snap.restore_calls == 1u64
+    }
+
+    assert check_prompt_err(b"abcde\n", "PW: ", 4u64, std.sys.IoKind.Invalid)?
+    assert check_prompt_err(b"a\n", "PW: ", 0u64, std.sys.IoKind.Invalid)?
+    assert check_prompt_err(b"ab\x03cd\n", "PW: ", 64u64, std.sys.IoKind.Other { code: std.os.EINTR })?
+    assert check_prompt_err(b"\x04", "PW: ", 64u64, std.sys.IoKind.UnexpectedEof)?
+    assert check_prompt_err(b"ab\x04", "PW: ", 64u64, std.sys.IoKind.UnexpectedEof)?
+    assert check_prompt_err(b"", "PW: ", 64u64, std.sys.IoKind.UnexpectedEof)?
+    assert check_prompt_err(b"partial", "PW: ", 64u64, std.sys.IoKind.UnexpectedEof)?
+
+    // raw_mode failure leaves stderr untouched and never calls restore.
+    provide { std.sys.Stdio.Capture, MockTty } {
+        MockTtyControl.set_fail_raw(Option.Some(std.os.ENOTTY))
+        let err: Option<std.sys.IoError> = try {
+            let _ = std.sys.Tty.prompt_no_echo("PW: ", 16u64)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+        }
+        assert err is Option.Some(e) && e.kind == std.sys.IoKind.Other { code: std.os.ENOTTY } && e.path == "<stdin>"
+        let snap: MockTtyState = MockTtyControl.snapshot()
+        assert snap.raw_calls == 1u64 && snap.restore_calls == 0u64
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+
+    // write_err_bytes failure still restores and does not emit a dangling newline.
+    provide { ErrWriteFailStdio, MockTty } {
+        let err: Option<std.sys.IoKind> = try {
+            let _ = std.sys.Tty.prompt_no_echo("PW: ", 16u64)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, .. } => Option.Some(kind),
+        }
+        assert err is Option.Some(std.sys.IoKind.BrokenPipe)
+        let snap: MockTtyState = MockTtyControl.snapshot()
+        assert snap.raw_calls == 1u64 && snap.restore_calls == 1u64
+    }
+
+    // restore failure on success path surfaces the error and is not retried twice.
+    provide { std.sys.Stdio.Capture, MockTty } {
+        MockTtyControl.set_fail_restore(Option.Some(std.os.EIO))
+        std.sys.Stdio.Capture.feed(b"ok\n")
+        let err: Option<std.sys.IoError> = try {
+            let _ = std.sys.Tty.prompt_no_echo("PW: ", 16u64)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+        }
+        assert err is Option.Some(e) && e.kind == std.sys.IoKind.Other { code: std.os.EIO } && e.path == "<stdin>"
+        let snap: MockTtyState = MockTtyControl.snapshot()
+        assert snap.raw_calls == 1u64 && snap.restore_calls == 1u64
+        assert std.sys.Stdio.Capture.stderr_text()? == "PW: "
+    }
+
+    // Byte-by-byte delivery: stops immediately on '\r' without blocking for '\n', and restores on read error.
+    provide { StepStdio, MockTty } {
+        StepStdioControl.feed(b"ab\x7fc\r\nnext")
+        let got: std.bytes.Bytes = std.sys.Tty.prompt_no_echo("PW: ", 16u64)?
+        assert got.to_str()? == "ac" && StepStdioControl.reads_pos() == 5u64
+        MockTtyControl.reset()
+        StepStdioControl.feed(b"abc")
+        StepStdioControl.fail_with(2u64, std.os.EIO)
+        let err: Option<std.sys.IoKind> = try {
+            let _ = std.sys.Tty.prompt_no_echo("PW: ", 16u64)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, .. } => Option.Some(kind),
+        }
+        assert err == Option.Some(std.sys.IoKind.Other { code: std.os.EIO })
+        let snap: MockTtyState = MockTtyControl.snapshot()
+        assert snap.raw_calls == 1u64 && snap.restore_calls == 1u64
+    }
+}
+
+test "std.sys.Tty.Live raw_mode and restore reject negative fd, pipe, and regular file" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.Tty.Live } {
+        let bad: std.os.Fd = std.os.from_raw(-1i32)
+        defer { let _ = std.os.into_raw(move bad) }
+        let rk: std.sys.IoKind = try { let _ = std.sys.Tty.raw_mode(bad)?; std.sys.IoKind.Invalid } catch {
+            std.sys.IoError { kind, .. } => kind,
+        }
+        let tk: std.sys.IoKind = try { std.sys.Tty.restore(bad, mock_tty_zero_mode())?; std.sys.IoKind.Invalid } catch {
+            std.sys.IoError { kind, .. } => kind,
+        }
+        let wk = try { let _ = std.sys.Tty.winsize(bad)?; std.sys.IoKind.Invalid } catch {
+            std.sys.IoError { kind, .. } => kind,
+        }
+        assert rk == std.sys.IoKind.Other { code: std.os.EBADF }
+        assert tk == std.sys.IoKind.Other { code: std.os.EBADF }
+        assert wk == .Other { code: std.os.EBADF }
+    }
+    if std.os.target() is .Windows { return }
+    let root: str = provide { std.os.Libc } { std.os.temp_dir("/tmp", "b2_tty_reg")? }
+    defer { let _ = provide { std.os.Libc } { try std.os.remove_all(root) } }
+    let file: str = std.path.join(root, "plain")
+    provide { std.sys.SystemFs, std.sys.Tty.Live, PipeSys } {
+        let w: std.os.Fd = std.sys.Fs.open(file, std.sys.OpenHow.Truncate)?
+        defer std.sys.close_quiet(move w)
+        let reg_k: std.sys.IoKind = try { let _ = std.sys.Tty.raw_mode(w)?; std.sys.IoKind.Invalid } catch {
+            std.sys.IoError { kind, .. } => kind,
+        }
+        assert reg_k == std.sys.IoKind.Other { code: std.os.ENOTTY }
+        let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let _ = PipeSys.pipe(mut fds)?
+        let pr: std.os.Fd = std.os.from_raw(fds.read)
+        let pw: std.os.Fd = std.os.from_raw(fds.write)
+        defer std.sys.close_quiet(move pr)
+        defer std.sys.close_quiet(move pw)
+        let pipe_k: std.sys.IoKind = try { let _ = std.sys.Tty.raw_mode(pr)?; std.sys.IoKind.Invalid } catch {
+            std.sys.IoError { kind, .. } => kind,
+        }
+        assert pipe_k == std.sys.IoKind.Other { code: std.os.ENOTTY }
+    }
+}
+
+
+
+/// `Stdio` layer that feeds `data`, allows the first `write_err_bytes` call (the prompt), and fails
+/// the second `write_err_bytes` call (the trailing newline) with `EPIPE`.
+priv struct NewlineFailStdioState {
+    data: std.bytes.Bytes,
+    sent: bool,
+    err_writes: u64,
+}
+
+priv shareable service NewlineFailStdioControl {
+    fn feed(bytes: [u8]);
+    fn err_write_count() -> u64;
+}
+
+priv fn newline_fail_init() -> std.sync.Shared<std.sync.Mutex<NewlineFailStdioState>> {
+    std.sync.Shared.new(std.sync.Mutex.new(NewlineFailStdioState {
+        data: std.bytes.Bytes.new(),
+        sent: false,
+        err_writes: 0u64,
+    }))
+}
+
+priv layer NewlineFailStdio: std.sys.Stdio, NewlineFailStdioControl {
+    let state: std.sync.Shared<std.sync.Mutex<NewlineFailStdioState>> = newline_fail_init();
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let out: Vec<u8> = std.sync.Shared.with_mutex<NewlineFailStdioState, Vec<u8>>(state, |mut st: NewlineFailStdioState| -> Vec<u8> {
+            let v: Vec<u8> = Vec.new<u8>()
+            if !st.sent {
+                st.sent = true
+                for b in st.data.view_of() { v.push(b) }
+            }
+            v
+        })
+        if out.len() == 0u64 { return 0u64 }
+        into.push_bytes(out.view_of())
+        out.len()
+    }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {
+        let n: u64 = std.sync.Shared.with_mutex<NewlineFailStdioState, u64>(state, |mut st: NewlineFailStdioState| -> u64 {
+            st.err_writes = st.err_writes + 1u64
+            st.err_writes
+        })
+        if n >= 2u64 {
+            fail std.sys.io_of(std.os.EPIPE, "<stderr>")
+        }
+    }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { true }
+    fn feed(bytes: [u8]) {
+        std.sync.Shared.with_mutex<NewlineFailStdioState, ()>(state, |mut st: NewlineFailStdioState| {
+            st.data.clear()
+            st.data.push_bytes(bytes)
+            st.sent = false
+            st.err_writes = 0u64
+        })
+    }
+    fn err_write_count() -> u64 {
+        std.sync.Shared.with_mutex<NewlineFailStdioState, u64>(state, |mut st: NewlineFailStdioState| -> u64 { st.err_writes })
+    }
+}
+
+test "Tty.prompt_no_echo drains overflow before restore, grows with zeroize, and handles UTF-8 backspace" {
+    // UTF-8 scalar backspace (2-byte, 3-byte, 4-byte, lone continuation).
+    assert check_prompt_ok(b"\xC3\xA9\x7fe\n", "PW: ", 64u64, "e")?
+    assert check_prompt_ok(b"a\xE2\x82\xAC\x7fb\n", "PW: ", 64u64, "ab")?
+    assert check_prompt_ok(b"a\xF0\x9F\x98\x80\x08b\n", "PW: ", 64u64, "ab")?
+    assert check_prompt_ok(b"\x80\x7fx\n", "PW: ", 64u64, "x")?
+    assert check_prompt_ok(b"a\x80\x7fb\n", "PW: ", 64u64, "ab")?
+    provide { std.sys.Stdio.Capture, MockTty } {
+        std.sys.Stdio.Capture.feed(b"\xC3\xA9\x80\x7f\n")
+        let got_e: std.bytes.Bytes = std.sys.Tty.prompt_no_echo("PW: ", 64u64)?
+        assert std.bytes.eq(got_e.view_of(), b"\xC3\xA9")
+        assert MockTtyControl.snapshot().restore_calls == 1u64
+    }
+    provide { std.sys.Stdio.Capture, MockTty } {
+        std.sys.Stdio.Capture.feed(b"a\xC0\x80\x7f\n")
+        let got_ov: std.bytes.Bytes = std.sys.Tty.prompt_no_echo("PW: ", 64u64)?
+        assert std.bytes.eq(got_ov.view_of(), b"a\xC0")
+        assert MockTtyControl.snapshot().restore_calls == 1u64
+    }
+    provide { std.sys.Stdio.Capture, MockTty } {
+        std.sys.Stdio.Capture.feed(b"\xED\xA0\x80\x7f\n")
+        let got_sur: std.bytes.Bytes = std.sys.Tty.prompt_no_echo("PW: ", 64u64)?
+        assert std.bytes.eq(got_sur.view_of(), b"\xED\xA0")
+        assert MockTtyControl.snapshot().restore_calls == 1u64
+    }
+
+    // Overflow drains byte-by-byte until terminator before restore runs, and ignores backspaces while over.
+    provide { StepStdio, MockTty } {
+        StepStdioControl.feed(b"abcdef\nnext")
+        let err: Option<std.sys.IoKind> = try {
+            let _ = std.sys.Tty.prompt_no_echo("PW: ", 3u64)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, .. } => Option.Some(kind),
+        }
+        assert err is Option.Some(std.sys.IoKind.Invalid)
+        assert StepStdioControl.reads_pos() == 7u64
+        let snap: MockTtyState = MockTtyControl.snapshot()
+        assert snap.raw_calls == 1u64 && snap.restore_calls == 1u64
+
+        MockTtyControl.reset()
+        StepStdioControl.feed(b"abcd\x7f\x7f\r")
+        let err_bs: Option<std.sys.IoKind> = try {
+            let _ = std.sys.Tty.prompt_no_echo("PW: ", 3u64)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, .. } => Option.Some(kind),
+        }
+        assert err_bs is Option.Some(std.sys.IoKind.Invalid)
+        assert StepStdioControl.reads_pos() == 7u64
+        assert MockTtyControl.snapshot().restore_calls == 1u64
+
+        MockTtyControl.reset()
+        StepStdioControl.feed(b"abcde")
+        let err_eof: Option<std.sys.IoKind> = try {
+            let _ = std.sys.Tty.prompt_no_echo("PW: ", 3u64)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, .. } => Option.Some(kind),
+        }
+        assert err_eof is Option.Some(std.sys.IoKind.UnexpectedEof)
+        assert StepStdioControl.reads_pos() == 5u64
+        assert MockTtyControl.snapshot().restore_calls == 1u64
+
+        MockTtyControl.reset()
+        StepStdioControl.feed(b"abcde\x03f\n")
+        let err_cc: Option<std.sys.IoKind> = try {
+            let _ = std.sys.Tty.prompt_no_echo("PW: ", 3u64)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, .. } => Option.Some(kind),
+        }
+        assert err_cc == Option.Some(std.sys.IoKind.Other { code: std.os.EINTR })
+        assert StepStdioControl.reads_pos() == 6u64
+        assert MockTtyControl.snapshot().restore_calls == 1u64
+    }
+
+    // Explicit zeroizing-growth path past initial 256-byte capacity (300-byte password with max_bytes = 600).
+    let long_pw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(300u64)
+    for i: u64 in 0u64..300u64 {
+        long_pw.push_byte((65u64 + (i % 26u64)).to_u8())
+    }
+    let long_in: std.bytes.Bytes = std.bytes.Bytes.with_capacity(301u64)
+    long_in.push_bytes(long_pw.view_of())
+    long_in.push_byte(10u8)
+    assert check_prompt_ok(long_in.view_of(), "PW: ", 600u64, long_pw.to_str()?)?
+
+    let long_cc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(301u64)
+    long_cc.push_bytes(long_pw.view_of())
+    long_cc.push_byte(3u8)
+    assert check_prompt_err(long_cc.view_of(), "PW: ", 600u64, std.sys.IoKind.Other { code: std.os.EINTR })?
+
+    let over_in: std.bytes.Bytes = std.bytes.Bytes.with_capacity(602u64)
+    for i: u64 in 0u64..601u64 {
+        over_in.push_byte((97u64 + (i % 26u64)).to_u8())
+    }
+    over_in.push_byte(10u8)
+    assert check_prompt_err(over_in.view_of(), "PW: ", 600u64, std.sys.IoKind.Invalid)?
+
+    // Error path where restore also fails keeps the primary error and skips the trailing newline.
+    provide { std.sys.Stdio.Capture, MockTty } {
+        MockTtyControl.set_fail_restore(Option.Some(std.os.EIO))
+        std.sys.Stdio.Capture.feed(b"ab\x03")
+        let err: Option<std.sys.IoKind> = try {
+            let _ = std.sys.Tty.prompt_no_echo("PW: ", 16u64)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, .. } => Option.Some(kind),
+        }
+        assert err == Option.Some(std.sys.IoKind.Other { code: std.os.EINTR })
+        assert MockTtyControl.snapshot().restore_calls == 1u64
+        assert std.sys.Stdio.Capture.stderr_text()? == "PW: "
+    }
+
+    // Trailing newline write failure on the success path surfaces BrokenPipe after restore.
+    provide { NewlineFailStdio, MockTty } {
+        NewlineFailStdioControl.feed(b"secret\n")
+        let err: Option<std.sys.IoKind> = try {
+            let _ = std.sys.Tty.prompt_no_echo("PW: ", 16u64)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, .. } => Option.Some(kind),
+        }
+        assert err is Option.Some(std.sys.IoKind.BrokenPipe)
+        assert MockTtyControl.snapshot().restore_calls == 1u64
+        assert NewlineFailStdioControl.err_write_count() == 2u64
+    }
+}
+
+namespace std;
+
+test "Tty raw_mode bitmask helpers match Linux cfmakeraw and Win32 console masks" {
+    let ff: std.os.SockValue = std.os.SockValue { bytes: [0xFFu8; 128] }
+    linux_termios_make_raw(mut ff)
+    assert ~std.os.SockValue.load_u32_le(ff, 0u64) == 0x05EBu32
+    assert ~std.os.SockValue.load_u32_le(ff, 4u64) == 0x0001u32
+    assert ~std.os.SockValue.load_u32_le(ff, 8u64) == 0x0100u32
+    assert ~std.os.SockValue.load_u32_le(ff, 12u64) == 0x804Bu32
+    assert ff.bytes[16u64] == 0xFFu8
+    assert ff.bytes[17u64 + 6u64] == 1u8
+    assert ff.bytes[17u64 + 5u64] == 0u8
+    let zz: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    linux_termios_make_raw(mut zz)
+    assert std.os.SockValue.load_u32_le(zz, 8u64) == 0x0030u32
+    assert zz.bytes[17u64 + 6u64] == 1u8
+    assert zz.bytes[17u64 + 5u64] == 0u8
+
+    let packed: std.sys.TtyMode = sock_value_to_tty_mode(ff)
+    let unpacked: std.os.SockValue = tty_mode_to_sock_value(packed)
+    assert std.bytes.eq(ff.bytes[0u64..72u64], unpacked.bytes[0u64..72u64])
+
+    let win_cooked: u32 = std.sys.WIN_ENABLE_PROCESSED_INPUT
+        | std.sys.WIN_ENABLE_LINE_INPUT
+        | std.sys.WIN_ENABLE_ECHO_INPUT
+        | std.sys.WIN_ENABLE_WINDOW_INPUT
+        | std.sys.WIN_ENABLE_EXTENDED_FLAGS
+    let win_raw = std.sys.win_tty_raw_input_mode(win_cooked)
+    let clear_bits = std.sys.WIN_ENABLE_PROCESSED_INPUT
+        | std.sys.WIN_ENABLE_LINE_INPUT
+        | std.sys.WIN_ENABLE_ECHO_INPUT
+    let vt = std.sys.WIN_ENABLE_VIRTUAL_TERMINAL_INPUT
+    assert (win_raw & clear_bits) == 0
+    assert (win_raw & vt) == vt
+    assert win_raw == (std.sys.WIN_ENABLE_WINDOW_INPUT | std.sys.WIN_ENABLE_EXTENDED_FLAGS | vt)
+    assert std.sys.win_tty_raw_input_mode(0x01F7) == 0x03F0
+    assert std.sys.win_tty_raw_input_mode(0) == vt
+    assert std.sys.win_tty_raw_input_mode(0x03F0) == 0x03F0
+
+    // Legacy console fallback clears only a newly added VT bit on ERROR_INVALID_PARAMETER.
+    let fb = win_tty_raw_fallback_mode(0x01F7, 0x03F0, WIN_ERR_INVALID_PARAMETER)
+    assert fb is .Some(v) && v == 0x01F0
+    assert win_tty_raw_fallback_mode(0x03F7, 0x03F0, WIN_ERR_INVALID_PARAMETER) is .None
+    assert win_tty_raw_fallback_mode(0x01F7, 0x03F0, WIN_ERR_INVALID_HANDLE) is .None
+    assert win_tty_raw_fallback_mode(0x01F7, 0x03F0, WIN_ERR_ACCESS_DENIED) is .None
+    assert win_tty_raw_fallback_mode(0x01F7, 0x03F0, 0) is .None
+}
+
+test "win_tty_winsize_from_info decodes srWindow and rejects negative or inverted rects" {
+    let basic = std.sys.WinConsoleScreenBufferInfo {
+        size_x: 120,
+        size_y: 9001,
+        cur_x: 0,
+        cur_y: 0,
+        attrs: 7,
+        win_left: 0,
+        win_top: 0,
+        win_right: 119,
+        win_bottom: 29,
+        max_x: 120,
+        max_y: 30,
+    }
+    let got_basic = win_tty_winsize_from_info(basic)
+    assert got_basic is .Some(ws) && ws.rows == 30
+    assert got_basic is .Some(ws) && ws.cols == 120
+    assert got_basic is .Some(ws) && ws.x_pixels == 0
+    assert got_basic is .Some(ws) && ws.y_pixels == 0
+
+    let scrolled = win_tty_screen_buffer_info_zero()
+    scrolled.win_left = 10
+    scrolled.win_top = 50
+    scrolled.win_right = 89
+    scrolled.win_bottom = 73
+    let got_scrolled = win_tty_winsize_from_info(scrolled)
+    assert got_scrolled is .Some(ws) && ws.rows == 24
+    assert got_scrolled is .Some(ws) && ws.cols == 80
+
+    let one = win_tty_screen_buffer_info_zero()
+    one.win_left = 5
+    one.win_top = 5
+    one.win_right = 5
+    one.win_bottom = 5
+    let got_one = win_tty_winsize_from_info(one)
+    assert got_one is .Some(ws) && ws.rows == 1
+    assert got_one is .Some(ws) && ws.cols == 1
+
+    let max_span = win_tty_screen_buffer_info_zero()
+    max_span.win_right = 32767
+    max_span.win_bottom = 32767
+    let got_max = win_tty_winsize_from_info(max_span)
+    assert got_max is .Some(ws) && ws.rows == 32768
+    assert got_max is .Some(ws) && ws.cols == 32768
+
+    let inv_x = win_tty_screen_buffer_info_zero()
+    inv_x.win_left = 10
+    inv_x.win_right = 9
+    assert win_tty_winsize_from_info(inv_x) is .None
+
+    let inv_y = win_tty_screen_buffer_info_zero()
+    inv_y.win_top = 10
+    inv_y.win_bottom = 9
+    assert win_tty_winsize_from_info(inv_y) is .None
+
+    let neg_x = win_tty_screen_buffer_info_zero()
+    neg_x.win_left = -1
+    neg_x.win_right = 79
+    assert win_tty_winsize_from_info(neg_x) is .None
+
+    let neg_y = win_tty_screen_buffer_info_zero()
+    neg_y.win_top = -1
+    neg_y.win_bottom = 23
+    assert win_tty_winsize_from_info(neg_y) is .None
+
+    let wide_neg = win_tty_screen_buffer_info_zero()
+    wide_neg.win_left = -32768
+    wide_neg.win_right = 32767
+    assert win_tty_winsize_from_info(wide_neg) is .None
+
+    assert win_tty_winsize_errno(WIN_ERR_INVALID_HANDLE) == std.os.ENOTTY
+    assert win_tty_winsize_errno(WIN_ERR_INVALID_FUNCTION) == std.os.ENOTTY
+    assert win_tty_winsize_errno(WIN_ERR_FILE_NOT_FOUND) == std.os.ENOTTY
+    assert win_tty_winsize_errno(WIN_ERR_ACCESS_DENIED) == std.os.EACCES
+}
+
+/// Calls `std.rt.win_tty_winsize(raw)` and returns `None` on success or `Some(code)` on error.
+priv fn win_tty_test_winsize_errno(raw: i32) -> Option<i32> {
+    try {
+        let _ = std.rt.win_tty_winsize(raw)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+}
+
+test "win_tty_winsize returns ENOSYS off Windows and EBADF/ENOTTY for non-consoles on Windows" {
+    let err_neg = win_tty_test_winsize_errno(-1)
+    if !(std.os.target() is .Windows) {
+        assert err_neg == .Some(std.os.ENOSYS)
+        return
+    }
+    assert err_neg == .Some(std.os.EBADF)
+    assert win_tty_test_winsize_errno(70000) == .Some(std.os.EBADF)
+    let flags = std.os.WIN_FD_FLAG_RDONLY | WIN_FD_FLAG_TEST_NOCLOSE
+    let null_fd = win_fd_alloc_flags(.Null, 0, flags)?
+    defer { let _ = try win_fd_close(null_fd) }
+    let pipe_fd = win_fd_alloc_flags(.Pipe, 0x4020, flags)?
+    defer { let _ = try win_fd_close(pipe_fd) }
+    let dir_fd = win_fd_alloc_flags(.Dir, 0x4010, flags)?
+    defer { let _ = try win_fd_close(dir_fd) }
+    let sock_fd = win_fd_alloc_flags(.Socket, 0x4030, flags)?
+    defer { let _ = try win_fd_close(sock_fd) }
+    let zero_h = win_fd_alloc_flags(.File, 0, flags)?
+    defer { let _ = try win_fd_close(zero_h) }
+    let inv_h = win_fd_alloc_flags(.File, WIN_INVALID_HANDLE, flags)?
+    defer { let _ = try win_fd_close(inv_h) }
+    assert win_tty_test_winsize_errno(null_fd) == .Some(std.os.ENOTTY)
+    assert win_tty_test_winsize_errno(pipe_fd) == .Some(std.os.ENOTTY)
+    assert win_tty_test_winsize_errno(dir_fd) == .Some(std.os.ENOTTY)
+    assert win_tty_test_winsize_errno(sock_fd) == .Some(std.os.ENOTTY)
+    assert win_tty_test_winsize_errno(zero_h) == .Some(std.os.EBADF)
+    assert win_tty_test_winsize_errno(inv_h) == .Some(std.os.EBADF)
+
+    let tmp_base = provide { std.sys.SystemEnv } { std.sys.temp_dir() }
+    let root = provide { std.os.Libc } { std.os.temp_dir(tmp_base, "b2_tty_win")? }
+    defer { let _ = provide { std.os.Libc } { try std.os.remove_all(root) } }
+    let reg_path = std.path.join(root, "plain")
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Tty.Live, std.os.Libc } {
+        let reg = std.sys.Fs.open(reg_path, .Truncate)?
+        defer std.sys.close_quiet(move reg)
+        let reg_ws = try { let _ = std.sys.Tty.winsize(reg)?; std.sys.IoKind.Invalid } catch {
+            std.sys.IoError { kind, .. } => kind,
+        }
+        assert reg_ws == .Other { code: std.os.ENOTTY }
+        let reg_tw: Option<i32> = try {
+            let _ = std.os.term_winsize(reg.raw)?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code),
+        }
+        assert reg_tw == .Some(std.os.ENOTTY)
+
+        let nul_w = std.sys.Fs.open(std.os.NULL_DEVICE, .WriteOnly)?
+        defer std.sys.close_quiet(move nul_w)
+        assert win_tty_test_winsize_errno(nul_w.raw) == .Some(std.os.ENOTTY)
+
+        let closed = std.sys.Fs.open(std.os.NULL_DEVICE, .Read)?
+        let closed_raw = closed.raw
+        std.sys.Fs.close(move closed)?
+        assert win_tty_test_winsize_errno(closed_raw) == .Some(std.os.EBADF)
+
+        let conout = try std.sys.Fs.open("CONOUT$", .ReadWrite)
+        match move conout {
+            .Ok(co) => {
+                defer std.sys.close_quiet(move co)
+                let ws_co = std.sys.Tty.winsize(co)?
+                assert ws_co.rows > 0
+                assert ws_co.cols > 0
+                assert ws_co.x_pixels == 0
+                assert ws_co.y_pixels == 0
+                let tw_co = std.os.term_winsize(co.raw)?
+                assert tw_co == ws_co
+
+                let ci = std.sys.Fs.open("CONIN$", .ReadWrite)?
+                defer std.sys.close_quiet(move ci)
+                let ws_ci = std.sys.Tty.winsize(ci)?
+                assert ws_ci.rows > 0
+                assert ws_ci.cols > 0
+                assert ws_ci.x_pixels == 0
+                assert ws_ci.y_pixels == 0
+                let tw_ci = std.os.term_winsize(ci.raw)?
+                assert tw_ci == ws_ci
+
+                let cw = std.sys.Fs.open("CONOUT$", .WriteOnly)?
+                defer std.sys.close_quiet(move cw)
+                assert win_tty_test_winsize_errno(cw.raw) == .Some(std.os.EACCES)
+                let cw_ws: Option<std.sys.IoKind> = try {
+                    let _ = std.sys.Tty.winsize(cw)?
+                    .None
+                } catch {
+                    std.sys.IoError { kind, .. } => .Some(kind),
+                }
+                assert cw_ws is .Some(.Denied)
+            },
+            .Err(err) => {
+                assert !std.sys.Stdio.is_tty(1)
+                let is_no_console = err.kind is .NotFound | .Denied | .Invalid
+                    || (err.kind is .Other { code } && code == std.os.EBADF)
+                if !is_no_console {
+                    fail err
+                }
+            },
+        }
+    }
+}
+
+/// Reads the Linux kernel `struct termios` of `fd` via `TCGETS` into a zeroed `SockValue`.
+priv fn tty_test_read_linux_termios(fd: i32) -> std.os.SockValue needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let buf: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    let _ = std.os.Libc.ioctl(fd, 0x5401u64, mut buf)?
+    buf
+}
+
+test "std.sys.Tty.Live raw_mode and restore round-trip on a Linux PTY" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.os.Libc, std.sys.Tty.Live } {
+        let master_raw: i32 = std.os.Libc.open("/dev/ptmx", std.os.O_RDWR | std.os.O_CLOEXEC, 0u32)?
+        let master: std.os.Fd = std.os.from_raw(master_raw)
+        defer { let _ = try std.os.close(move master) }
+        let ctl: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+        let _ = std.os.Libc.ioctl(master_raw, 0x4004_5431u64, mut ctl)? // TIOCSPTLCK (unlock)
+        let _ = std.os.Libc.ioctl(master_raw, 0x8004_5430u64, mut ctl)? // TIOCGPTN
+        let pty_path: str = "/dev/pts/${std.os.SockValue.load_u32_le(ctl, 0u64)}"
+        let slave_raw: i32 = std.os.Libc.open(pty_path, std.os.O_RDWR | 0x100i32 | std.os.O_CLOEXEC, 0u32)?
+        let slave: std.os.Fd = std.os.from_raw(slave_raw)
+        defer { let _ = try std.os.close(move slave) }
+
+        let before: std.os.SockValue = tty_test_read_linux_termios(slave_raw)?
+        let saved: std.sys.TtyMode = std.sys.Tty.raw_mode(slave)?
+        let during: std.os.SockValue = tty_test_read_linux_termios(slave_raw)?
+        std.sys.Tty.restore(slave, saved)?
+        let after: std.os.SockValue = tty_test_read_linux_termios(slave_raw)?
+
+        let lflag_during: u32 = std.os.SockValue.load_u32_le(during, 12u64)
+        assert (lflag_during & 0x804Bu32) == 0u32 // ISIG | ICANON | ECHO | ECHONL | IEXTEN cleared
+        assert (std.os.SockValue.load_u32_le(during, 4u64) & 0x0001u32) == 0u32 // OPOST cleared
+        assert (std.os.SockValue.load_u32_le(during, 8u64) & 0x0130u32) == 0x0030u32 // CS8 set, PARENB cleared
+        assert during.bytes[17u64 + 6u64] == 1u8 && during.bytes[17u64 + 5u64] == 0u8 // VMIN=1, VTIME=0
+        assert std.bytes.eq(before.bytes[0u64..72u64], after.bytes[0u64..72u64])
+    }
+}
+
+/// Test `Stdio` layer backed by a live Linux PTY slave fd: injects `payload` into `master` when the
+/// prompt is written (after `raw_mode`'s `TCSETSF` has completed) and reads unechoed bytes from `slave`.
+priv struct TtyTestTtyTestPtyStdioState {
+    master: i32,
+    slave: i32,
+    injected: bool,
+    payload: std.bytes.Bytes,
+    stderr_buf: std.bytes.Bytes,
+}
+
+priv shareable service TtyTestTtyTestPtyStdioControl {
+    fn setup(master: i32, slave: i32, payload: [u8]);
+    fn stderr_text() -> str fails { std.Malformed };
+}
+
+priv fn tty_test_pty_stdio_init() -> std.sync.Shared<std.sync.Mutex<TtyTestTtyTestPtyStdioState>> {
+    std.sync.Shared.new(std.sync.Mutex.new(TtyTestTtyTestPtyStdioState {
+        master: -1i32,
+        slave: -1i32,
+        injected: false,
+        payload: std.bytes.Bytes.new(),
+        stderr_buf: std.bytes.Bytes.new(),
+    }))
+}
+
+priv layer TtyTestPtyStdio: std.sys.Stdio, TtyTestTtyTestPtyStdioControl {
+    let state: std.sync.Shared<std.sync.Mutex<TtyTestTtyTestPtyStdioState>> = tty_test_pty_stdio_init();
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let sfd: i32 = std.sync.Shared.with_mutex<TtyTestTtyTestPtyStdioState, i32>(state, |mut st: TtyTestTtyTestPtyStdioState| -> i32 { st.slave })
+        let buf: [u8; 64] = [0u8; 64]
+        let n: i64 = try {
+            provide { std.os.Libc } { std.os.Libc.read(sfd, mut buf)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "<pty>"),
+        }
+        if n <= 0i64 { return 0u64 }
+        let got: u64 = n.to_u64()
+        into.push_bytes(buf[0u64..got])
+        got
+    }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        let to_send: Option<(i32, Vec<u8>)> = std.sync.Shared.with_mutex<TtyTestTtyTestPtyStdioState, Option<(i32, Vec<u8>)>>(
+            state,
+            |mut st: TtyTestTtyTestPtyStdioState| -> Option<(i32, Vec<u8>)> {
+                st.stderr_buf.push_bytes(bytes)
+                if !st.injected && st.master >= 0i32 && st.payload.len() > 0u64 {
+                    st.injected = true
+                    { let cp: Vec<u8> = Vec.new<u8>(); for b in st.payload.view_of() { cp.push(b) }; Option.Some((st.master, cp)) }
+                } else {
+                    Option.None
+                }
+            },
+        )
+        if to_send is Option.Some((mfd, data)) {
+            try {
+                provide { std.os.Libc } { std.os.write_raw_all(mfd, data.view_of())? }
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, "<pty>"),
+            }
+        }
+    }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { true }
+    fn setup(master: i32, slave: i32, payload: [u8]) {
+        std.sync.Shared.with_mutex<TtyTestTtyTestPtyStdioState, ()>(state, |mut st: TtyTestTtyTestPtyStdioState| {
+            st.master = master
+            st.slave = slave
+            st.injected = false
+            st.payload.clear()
+            st.payload.push_bytes(payload)
+            st.stderr_buf.clear()
+        })
+    }
+    fn stderr_text() -> str fails { std.Malformed } {
+        let raw: Vec<u8> = std.sync.Shared.with_mutex<TtyTestTtyTestPtyStdioState, Vec<u8>>(state, |mut st: TtyTestTtyTestPtyStdioState| -> Vec<u8> {
+            { let cp: Vec<u8> = Vec.new<u8>(); for b in st.stderr_buf.view_of() { cp.push(b) }; cp }
+        })
+        std.bytes.to_str(raw.view_of())?
+    }
+}
+
+test "prompt_no_echo_on reads without echo on a live Linux PTY and restores termios" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.os.Libc, std.sys.Tty.Live, TtyTestPtyStdio } {
+        let master_raw: i32 = std.os.Libc.open("/dev/ptmx", std.os.O_RDWR | std.os.O_CLOEXEC, 0u32)?
+        let master: std.os.Fd = std.os.from_raw(master_raw)
+        defer { let _ = try std.os.close(move master) }
+        let ctl: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+        let _ = std.os.Libc.ioctl(master_raw, 0x4004_5431u64, mut ctl)?
+        let _ = std.os.Libc.ioctl(master_raw, 0x8004_5430u64, mut ctl)?
+        let pty_path: str = "/dev/pts/${std.os.SockValue.load_u32_le(ctl, 0u64)}"
+        let slave_raw: i32 = std.os.Libc.open(pty_path, std.os.O_RDWR | 0x100i32 | std.os.O_CLOEXEC, 0u32)?
+        let slave: std.os.Fd = std.os.from_raw(slave_raw)
+        defer { let _ = try std.os.close(move slave) }
+
+        let before: std.os.SockValue = tty_test_read_linux_termios(slave_raw)?
+        TtyTestTtyTestPtyStdioControl.setup(master_raw, slave_raw, b"s3cr3tx\x7f\r")
+        let secret: std.bytes.Bytes = prompt_no_echo_on(slave, "PW: ", 64u64, "<pty>")?
+        assert secret.to_str()? == "s3cr3t"
+        assert TtyTestTtyTestPtyStdioControl.stderr_text()? == "PW: \n"
+        // Confirm zero bytes were echoed back to the PTY master.
+        let avail: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+        let _ = std.os.Libc.ioctl(master_raw, std.os.FIONREAD, mut avail)?
+        assert std.os.SockValue.load_u32_le(avail, 0u64) == 0u32
+        let after: std.os.SockValue = tty_test_read_linux_termios(slave_raw)?
+        assert std.bytes.eq(before.bytes[0u64..72u64], after.bytes[0u64..72u64])
+    }
+}
+
+
+/// `Stdio` layer that writes stderr directly to a raw descriptor to test POSIX `SIGPIPE` blocking.
+@derive(Copy)
+priv struct RawErrFdState { fd: i32 }
+priv shareable service RawErrFdControl { fn set_fd(fd: i32); }
+priv fn raw_err_fd_init() -> std.sync.Shared<std.sync.Mutex<RawErrFdState>> {
+    std.sync.Shared.new(std.sync.Mutex.new(RawErrFdState { fd: -1i32 }))
+}
+priv layer TtyTestRawErrStdio: std.sys.Stdio, RawErrFdControl {
+    let state: std.sync.Shared<std.sync.Mutex<RawErrFdState>> = raw_err_fd_init();
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOSYS, "<stderr>") }
+        let fd: i32 = std.sync.Shared.with_mutex<RawErrFdState, i32>(state, |mut st: RawErrFdState| -> i32 { st.fd })
+        try {
+            provide { std.os.Libc } { std.os.write_raw_all(fd, bytes)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "<stderr>"),
+        }
+    }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOSYS, "<stderr>") }
+        let fd: i32 = std.sync.Shared.with_mutex<RawErrFdState, i32>(state, |mut st: RawErrFdState| -> i32 { st.fd })
+        linux_write_fd_no_sigpipe(fd, "<stderr>", bytes)?
+    }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { true }
+    fn set_fd(fd: i32) {
+        std.sync.Shared.with_mutex<RawErrFdState, ()>(state, |mut st: RawErrFdState| { st.fd = fd })
+    }
+}
+
+priv extern service TtyTestPipeSys {
+    fn pipe(mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
+}
+
+test "win_volatile_zero_u16_vec wipes u16 buffer and tty_write_err_no_sigpipe survives closed pipe under SIG_DFL" {
+    let v: Vec<u16> = Vec.filled<u16>(16u64, 0xA55Au16)
+    win_volatile_zero_u16_vec(mut v)
+    for i: u64 in 0u64..16u64 {
+        assert v[i] == 0u16
+    }
+
+    if !(std.os.target() is .Linux) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.ProcSys, TtyTestPipeSys, TtyTestRawErrStdio, TtyPipeSys } {
+        let prev_handler: u64 = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.os.SIG_DFL)
+        defer { let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, prev_handler) }
+        let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let _ = TtyTestPipeSys.pipe(mut fds)?
+        let pr: std.os.Fd = std.os.from_raw(fds.read)
+        let pw: std.os.Fd = std.os.from_raw(fds.write)
+        defer std.sys.close_quiet(move pw)
+        std.sys.Fs.close(move pr)?
+        RawErrFdControl.set_fd(fds.write)
+
+        let empty: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+        let before: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+        assert TtyPipeSys.pthread_sigmask(std.sys.SIG_BLOCK, empty, mut before) == 0i32
+        let was_blocked: bool = (before.words[0] & TTY_SIGPIPE_BIT) != 0u64
+
+        let got: Option<std.sys.IoKind> = try {
+            tty_write_err_no_sigpipe("PW: ")?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, .. } => Option.Some(kind),
+        }
+        assert got is Option.Some(std.sys.IoKind.BrokenPipe)
+
+        let after: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+        assert TtyPipeSys.pthread_sigmask(std.sys.SIG_BLOCK, empty, mut after) == 0i32
+        assert ((after.words[0] & TTY_SIGPIPE_BIT) != 0u64) == was_blocked
+        if !was_blocked {
+            assert !tty_sigpipe_pending()?
+        }
+    }
+}
+
+test "stdio_nosigpipe refcount transitions serialize ownership and overflow" {
+    // Unowned initial state -> failed enter leaves depth at 0.
+    let st = StdioNosigpipeState { depth: 0, owned: false }
+    assert !stdio_nosigpipe_try_fast_enter(mut st)?
+    assert st.depth == 0u32 && !st.owned
+
+    // Thread A acquires (0 -> 1, prev == 0 -> owned), Thread B enters (1 -> 2),
+    // Thread A exits first (2 -> 1, must NOT restore), Thread B exits last (1 -> 0, restores).
+    stdio_nosigpipe_commit_enter(mut st, true)
+    assert st.depth == 1u32 && st.owned
+    assert stdio_nosigpipe_try_fast_enter(mut st)?
+    assert st.depth == 2u32 && st.owned
+    assert !stdio_nosigpipe_step_exit(mut st)
+    assert st.depth == 1u32 && st.owned
+    assert stdio_nosigpipe_step_exit(mut st)
+    assert st.depth == 0u32 && !st.owned
+
+    // Unmatched exit at depth 0 is a no-op without underflow.
+    assert !stdio_nosigpipe_step_exit(mut st)
+    assert st.depth == 0u32 && !st.owned
+
+    // When F_GETNOSIGPIPE was already set (owned == false), neither exit clears it.
+    assert !stdio_nosigpipe_try_fast_enter(mut st)?
+    stdio_nosigpipe_commit_enter(mut st, false)
+    assert stdio_nosigpipe_try_fast_enter(mut st)?
+    assert !stdio_nosigpipe_step_exit(mut st)
+    assert !stdio_nosigpipe_step_exit(mut st)
+    assert st.depth == 0u32 && !st.owned
+
+    // Depth overflow at std.u32.MAX fails with ERANGE without wrapping.
+    let full = StdioNosigpipeState { depth: std.u32.MAX, owned: true }
+    let ov_code: Option<i32> = try {
+        let _ = stdio_nosigpipe_try_fast_enter(mut full)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+    assert ov_code == .Some(std.os.ERANGE)
+    assert full.depth == std.u32.MAX
+    assert full.owned
+}
+
+test "stdio_nosigpipe keeps stdout and stderr signal-table slots independent" {
+    assert stdio_output_fd(.Stdout) == 1
+    assert stdio_output_fd(.Stderr) == 2
+    assert stdio_output_label(.Stdout) == "<stdout>"
+    assert stdio_output_label(.Stderr) == "<stderr>"
+
+    with_nosigpipe_test_table { tbl =>
+        let spill = WinConsoleSpill { packed: 0x0041_4202, handle: 0x1234_5678 }
+        win_console_spill_store(tbl, spill)
+
+        let zero = StdioNosigpipeState { depth: 0, owned: false }
+        let out_two = StdioNosigpipeState { depth: 2, owned: true }
+        let err_one = StdioNosigpipeState { depth: 1, owned: false }
+        assert stdio_nosigpipe_load(tbl, .Stdout) == zero
+        assert stdio_nosigpipe_load(tbl, .Stderr) == zero
+
+        let out_st = stdio_nosigpipe_load(tbl, .Stdout)
+        assert !stdio_nosigpipe_try_fast_enter(mut out_st)?
+        stdio_nosigpipe_commit_enter(mut out_st, true)
+        assert stdio_nosigpipe_try_fast_enter(mut out_st)?
+        stdio_nosigpipe_store(tbl, .Stdout, out_st)
+        assert stdio_nosigpipe_load(tbl, .Stdout) == out_two
+        assert stdio_nosigpipe_load(tbl, .Stderr) == zero
+
+        let err_st = stdio_nosigpipe_load(tbl, .Stderr)
+        assert !stdio_nosigpipe_try_fast_enter(mut err_st)?
+        stdio_nosigpipe_commit_enter(mut err_st, false)
+        stdio_nosigpipe_store(tbl, .Stderr, err_st)
+        assert stdio_nosigpipe_load(tbl, .Stdout) == out_two
+        assert stdio_nosigpipe_load(tbl, .Stderr) == err_one
+
+        let out_exit = stdio_nosigpipe_load(tbl, .Stdout)
+        assert !stdio_nosigpipe_step_exit(mut out_exit)
+        stdio_nosigpipe_store(tbl, .Stdout, out_exit)
+        assert stdio_nosigpipe_step_exit(mut out_exit)
+        stdio_nosigpipe_store(tbl, .Stdout, out_exit)
+        assert stdio_nosigpipe_load(tbl, .Stdout) == zero
+        assert stdio_nosigpipe_load(tbl, .Stderr) == err_one
+
+        let err_exit = stdio_nosigpipe_load(tbl, .Stderr)
+        assert !stdio_nosigpipe_step_exit(mut err_exit)
+        stdio_nosigpipe_store(tbl, .Stderr, err_exit)
+        assert stdio_nosigpipe_load(tbl, .Stderr) == zero
+
+        assert win_console_spill_load(tbl) == spill
+    }?
+}
+
+priv fn check_no_sigpipe_non_system_layers() -> bool fails { std.sys.IoError, std.Malformed } {
+    // Capture: direct op, tty helper, and prompt_no_echo all route to Capture.write_err_bytes.
+    let cap_ok: bool = provide { std.sys.Stdio.Capture, std.sys_host_tests.MockTty } {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(b"a")?
+        tty_write_err_no_sigpipe(b"")?
+        tty_write_err_no_sigpipe(b"b")?
+        std.sys.Stdio.Capture.feed(b"pw\n")
+        let got: std.bytes.Bytes = std.sys.Tty.prompt_no_echo("P:", 16u64)?
+        got.to_str()? == "pw" && std.sys.Stdio.Capture.stderr_text()? == "abP:\n"
+    }
+    // Null: succeeds without error.
+    let null_ok: bool = provide { std.sys.Stdio.Null } {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(b"drop")?
+        tty_write_err_no_sigpipe(b"drop")?
+        true
+    }
+    // Capture nested inside SystemStdio: default body must dispatch to inner Capture, not SystemStdio.
+    let nested_ok: bool = provide { std.sys.SystemStdio } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.write_err_bytes_no_sigpipe(b"in")?
+            tty_write_err_no_sigpipe(b"!")?
+            std.sys.Stdio.Capture.stderr_text()? == "in!"
+        }
+    }
+    // `..` forwarding wrapper around Capture forwards write_err_bytes_no_sigpipe to Capture.
+    let fwd_ok: bool = provide { std.sys.Stdio.Capture } {
+        provide { ForwardReadInMaxStdio } {
+            tty_write_err_no_sigpipe(b"fwd")?
+        }
+        std.sys.Stdio.Capture.stderr_text()? == "fwd"
+    }
+    // Custom layer omitting write_err_bytes_no_sigpipe delegates to its own write_err_bytes (EPIPE, not EBADF).
+    let custom_ok: bool = provide { std.sys_host_tests.ErrWriteFailStdio } {
+        let got: Option<(std.sys.IoKind, str)> = try {
+            tty_write_err_no_sigpipe(b"x")?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path } => Option.Some((kind, path)),
+        }
+        got is Option.Some((std.sys.IoKind.BrokenPipe, path)) && path == "<stderr>"
+    }
+    cap_ok && null_ok && nested_ok && fwd_ok && custom_ok
+}
+
+/// Queries whether `SIGPIPE` is blocked in a single-threaded POSIX child via `sigprocmask`.
+priv fn posix_sigpipe_blocked() -> Option<bool> {
+    if !(std.os.target() is .Linux | .MacOs) { return .Some(false) }
+    provide { std.sys.ProcSys } {
+        let empty = std.sys.SigSet { words: [0; 16] }
+        let cur = std.sys.SigSet { words: [0; 16] }
+        if std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut empty, mut cur) == 0 {
+            .Some((cur.words[0] & TTY_SIGPIPE_BIT) != 0)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Updates the `SIGPIPE` mask in a single-threaded POSIX child via `sigprocmask`.
+priv fn posix_set_sigpipe_mask(how: i32) -> bool {
+    if !(std.os.target() is .Linux | .MacOs) { return false }
+    provide { std.sys.ProcSys } {
+        let set = tty_sigpipe_set()
+        let unused = std.sys.SigSet { words: [0; 16] }
+        std.sys.ProcSys.sigmask(how, mut set, mut unused) == 0
+    }
+}
+
+priv fn reset_sigpipe_default_unblocked() -> bool needs { std.sys.ProcSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return false }
+    // A forked child inherits its parent's signal mask with an empty pending set.
+    let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.os.SIG_DFL)
+    posix_set_sigpipe_mask(std.os.SIG_UNBLOCK)
+}
+
+priv fn darwin_get_nosigpipe(fd: i32) -> Option<i32> needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return .None }
+    (try std.os.Libc.fcntl(fd, DARWIN_F_GETNOSIGPIPE, 0)).ok()
+}
+
+priv fn call_write_no_sigpipe(
+    output: StdioOutput,
+    bytes: [u8],
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match output {
+        .Stdout => std.sys.Stdio.write_out_no_sigpipe(bytes)?,
+        .Stderr => std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)?,
+    }
+}
+
+priv fn expect_broken_pipe(output: StdioOutput, bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    let want = stdio_output_label(output)
+    try {
+        call_write_no_sigpipe(output, bytes)?
+        false
+    } catch {
+        std.sys.IoError { kind, path } => kind is .BrokenPipe && path == want,
+    }
+}
+
+priv fn assert_child_ok(status: i32, out: str) needs { std.r#test.Asserts } {
+    assert (status & 127) == 0
+    assert ((status >> 8) & 255) == 0
+    assert out == ""
+}
+
+/// Custom `Stdio` layer omitting `write_out_no_sigpipe` so a forked POSIX child can verify the
+/// default body leaves `SIGPIPE` unmasked during `write_out` and propagates its own `IoError`.
+priv layer std.sys.Stdio.UnmaskedOut: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        if !(posix_sigpipe_blocked() is .Some(false)) {
+            fail std.sys.io_of(std.os.EINVAL, "/masked")
+        }
+        fail std.sys.io_of(std.os.EPIPE, "/custom/stdout")
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv struct WriteOutLayerResults {
+    priv capture_out: str,
+    priv capture_err: str,
+    priv null_ok: bool,
+    priv nested_out: str,
+    priv forwarded_out: str,
+    priv broken_pipe_ok: bool,
+    priv full_ok: bool,
+}
+
+priv fn run_write_out_no_sigpipe_non_system_layers() -> WriteOutLayerResults
+    fails { std.sys.IoError, std.Malformed } {
+    let (capture_out, capture_err) = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.write_out_no_sigpipe(b"a")?
+        std.sys.Stdio.write_out_no_sigpipe(b"")?
+        std.sys.Stdio.write_out_no_sigpipe(b"b")?
+        (std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+    let null_ok = provide { std.sys.Stdio.Null } {
+        (try std.sys.Stdio.write_out_no_sigpipe(b"drop")).is_ok()
+    }
+    let nested_out = provide { std.sys.SystemStdio } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.write_out_no_sigpipe(b"in")?
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+    }
+    let forwarded_out = provide { std.sys.Stdio.Capture } {
+        provide { ForwardReadInMaxStdio } {
+            std.sys.Stdio.write_out_no_sigpipe(b"fwd")?
+        }
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+    let broken_pipe_ok = provide { std.sys.Stdio.BrokenPipe } {
+        expect_broken_pipe(.Stdout, b"x")
+    }
+    let full_ok = provide { std.sys.Stdio.Full } {
+        try {
+            std.sys.Stdio.write_out_no_sigpipe(b"x")?
+            false
+        } catch {
+            std.sys.IoError { kind, path } =>
+                kind is .Other(code) && code == std.os.ENOSPC && path == "<stdout>",
+        }
+    }
+    WriteOutLayerResults {
+        capture_out,
+        capture_err,
+        null_ok,
+        nested_out,
+        forwarded_out,
+        broken_pipe_ok,
+        full_ok,
+    }
+}
+
+priv fn first_failed_write_out_layer(results: WriteOutLayerResults) -> i32 {
+    if results.capture_out != "ab" { return 71 }
+    if results.capture_err != "" { return 72 }
+    if !results.null_ok { return 73 }
+    if results.nested_out != "in" { return 74 }
+    if results.forwarded_out != "fwd" { return 75 }
+    if !results.broken_pipe_ok { return 76 }
+    if !results.full_ok { return 77 }
+    0
+}
+
+/// Checks `output`'s no-`SIGPIPE` op while its real descriptor is closed inside an isolated child,
+/// returning `0` on success or a distinct exit code identifying the failing check.
+priv fn child_check_no_sigpipe_closed_fd(output: StdioOutput) -> i32 {
+    if !(std.os.target() is .Linux | .MacOs) { return 0 }
+    let fd = stdio_output_fd(output)
+    let label = stdio_output_label(output)
+    provide { std.os.Libc } {
+        std.os.close_quiet(move std.os.from_raw(fd))
+    }
+    let layer_rc = match output {
+        .Stdout => try {
+            first_failed_write_out_layer(run_write_out_no_sigpipe_non_system_layers()?)
+        } catch {
+            std.sys.IoError { .. } => 11,
+            std.Malformed { .. } => 70,
+        },
+        .Stderr => if (try check_no_sigpipe_non_system_layers()).ok() ?? false { 0 } else { 11 },
+    }
+    if layer_rc != 0 { return layer_rc }
+    if output is .Stdout {
+        if !(provide { std.sys.ProcSys } { reset_sigpipe_default_unblocked() }) { return 14 }
+        let custom_ok = provide { std.sys.Stdio.UnmaskedOut } {
+            try {
+                std.sys.Stdio.write_out_no_sigpipe(b"x")?
+                false
+            } catch {
+                std.sys.IoError { kind, path } => kind is .BrokenPipe && path == "/custom/stdout",
+            }
+        }
+        if !custom_ok { return 15 }
+        if !(posix_sigpipe_blocked() is .Some(false)) { return 16 }
+        if !posix_set_sigpipe_mask(std.sys.SIG_BLOCK) { return 17 }
+        let blocked_ok = provide { std.sys.Stdio.Null } {
+            (try std.sys.Stdio.write_out_no_sigpipe(b"x")).is_ok()
+        }
+        if !blocked_ok || !(posix_sigpipe_blocked() is .Some(true)) { return 18 }
+        if !posix_set_sigpipe_mask(std.os.SIG_UNBLOCK) { return 19 }
+    }
+    let empty_ok = provide { std.sys.SystemStdio } {
+        let empty: [u8] = []
+        (try call_write_no_sigpipe(output, empty)).is_ok()
+    }
+    if !empty_ok { return 12 }
+    let ebadf_ok = provide { std.sys.SystemStdio } {
+        try {
+            call_write_no_sigpipe(output, b"x")?
+            false
+        } catch {
+            std.sys.IoError { kind, path } =>
+                kind is .Other(code) && code == std.os.EBADF && path == label,
+        }
+    }
+    if !ebadf_ok { return 13 }
+    0
+}
+
+test "Stdio.write_err_bytes_no_sigpipe and tty_write_err_no_sigpipe bypass fd 2 on non-system layers" {
+    assert check_no_sigpipe_non_system_layers()?
+    // On POSIX (including macOS where SystemStdio runs fcntl(2, F_SETNOSIGPIPE)), close real fd 2
+    // inside a forked child so concurrent tests in the parent never race on descriptor 2.
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, out) = std.r#test.child_report() {
+            let code = child_check_no_sigpipe_closed_fd(.Stderr)
+            if code != 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+            }
+        }?
+        assert_child_ok(status, out)
+    }
+}
+
+test "Stdio.write_out_no_sigpipe bypasses fd 1 and signal mask on non-system layers" {
+    let results = run_write_out_no_sigpipe_non_system_layers()?
+    assert results.capture_out == "ab"
+    assert results.capture_err == ""
+    assert results.null_ok
+    assert results.nested_out == "in"
+    assert results.forwarded_out == "fwd"
+    assert results.broken_pipe_ok
+    assert results.full_ok
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, out) = std.r#test.child_report() {
+            let code = child_check_no_sigpipe_closed_fd(.Stdout)
+            if code != 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+            }
+        }?
+        assert_child_ok(status, out)
+    }
+}
+
+priv fn dup_closed_pipe_onto(target_fd: i32) -> i32 needs { std.os.Libc, std.r#test.TrapChild } {
+    if !(std.os.target() is .Linux | .MacOs) { return 0 }
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    if !(try std.r#test.TrapChild.pipe(mut fds)).is_ok() { return 21 }
+    std.os.close_quiet(move std.os.from_raw(fds.read))
+    let dup_ok = (try std.r#test.TrapChild.dup2(fds.write, target_fd)).is_ok()
+    if fds.write != target_fd {
+        std.os.close_quiet(move std.os.from_raw(fds.write))
+    }
+    if !dup_ok { return 22 }
+    0
+}
+
+/// Redirects `output`'s real descriptor onto a closed-read-end pipe under `SIG_DFL` inside an
+/// isolated child, verifying `SystemStdio` returns `BrokenPipe` naming `output` without dying of
+/// `SIGPIPE` and restores the platform guard afterwards.
+priv fn child_check_system_stdio_broken_pipe(output: StdioOutput) -> i32 {
+    if !(std.os.target() is .Linux | .MacOs) { return 0 }
+    let fd = stdio_output_fd(output)
+    provide { std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild } {
+        let dup_rc = dup_closed_pipe_onto(fd)
+        if dup_rc != 0 { return dup_rc }
+        if !reset_sigpipe_default_unblocked() { return 24 }
+
+        if std.os.target() is .MacOs && !(darwin_get_nosigpipe(fd) is .Some(0)) { return 23 }
+
+        let (direct_ok, extra_ok) = provide { std.sys.SystemStdio } {
+            let d_ok = expect_broken_pipe(output, b"x")
+            let e_ok = match output {
+                .Stdout => {
+                    let raw: [u8; 4] = [0xFF, 0x00, 0xFE, 0x0A]
+                    expect_broken_pipe(.Stdout, raw)
+                },
+                .Stderr => try {
+                    tty_write_err_no_sigpipe(b"y")?
+                    false
+                } catch {
+                    std.sys.IoError { kind, path } => kind is .BrokenPipe && path == "<stderr>",
+                },
+            }
+            (d_ok, e_ok)
+        }
+        if !direct_ok { return 25 }
+        if !extra_ok { return 26 }
+
+        if std.os.target() is .MacOs && !(darwin_get_nosigpipe(fd) is .Some(0)) { return 27 }
+
+        if std.os.target() is .Linux {
+            if !(posix_sigpipe_blocked() is .Some(false)) { return 28 }
+            if (try tty_sigpipe_pending()).ok() ?? true { return 29 }
+            if !posix_set_sigpipe_mask(std.sys.SIG_BLOCK) { return 30 }
+            let blocked_ok = provide { std.sys.SystemStdio } {
+                expect_broken_pipe(output, b"z")
+            }
+            if !blocked_ok { return 31 }
+            if !(posix_sigpipe_blocked() is .Some(true)) { return 32 }
+            if (try tty_sigpipe_pending()).ok() ?? true { return 33 }
+
+            let raw_epipe = try {
+                std.os.write_raw_all(fd, b"p")?
+                false
+            } catch {
+                std.os.Errno { code } => code == std.os.EPIPE,
+            }
+            if !raw_epipe { return 34 }
+            if !((try tty_sigpipe_pending()).ok() ?? false) { return 35 }
+            let pending_ok = provide { std.sys.SystemStdio } {
+                expect_broken_pipe(output, b"w")
+            }
+            if !pending_ok { return 36 }
+            if !(posix_sigpipe_blocked() is .Some(true)) { return 37 }
+            if !((try tty_sigpipe_pending()).ok() ?? false) { return 38 }
+        }
+        0
+    }
+}
+
+priv fn child_check_write_out_no_sigpipe_open_pipe() -> i32 {
+    if !(std.os.target() is .Linux | .MacOs) { return 0 }
+    provide { std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild } {
+        let fds = std.sys.PipePair { read: -1, write: -1 }
+        if !(try std.r#test.TrapChild.pipe(mut fds)).is_ok() { return 40 }
+        if fds.read == 1 {
+            std.os.close_quiet(move std.os.from_raw(fds.read))
+            std.os.close_quiet(move std.os.from_raw(fds.write))
+            return 41
+        }
+        let pr = std.os.from_raw(fds.read)
+        defer std.os.close_quiet(move pr)
+        let dup_ok = (try std.r#test.TrapChild.dup2(fds.write, 1)).is_ok()
+        if fds.write != 1 {
+            std.os.close_quiet(move std.os.from_raw(fds.write))
+        }
+        if !dup_ok { return 42 }
+        if !reset_sigpipe_default_unblocked() { return 43 }
+        if std.os.target() is .MacOs && !(darwin_get_nosigpipe(1) is .Some(0)) { return 44 }
+
+        let raw: [u8; 4] = [0xFF, 0x00, 0xFE, 0x0A]
+        let wrote = provide { std.sys.SystemStdio } {
+            (try std.sys.Stdio.write_out_no_sigpipe(raw)).is_ok()
+        }
+        if !wrote { return 45 }
+        if std.os.target() is .MacOs && !(darwin_get_nosigpipe(1) is .Some(0)) { return 46 }
+        if std.os.target() is .Linux && !(posix_sigpipe_blocked() is .Some(false)) { return 47 }
+
+        std.os.close_quiet(move std.os.from_raw(1))
+        let got = std.bytes.Bytes.new()
+        let read_ok = try {
+            while got.read_from_fd_upto(pr, 16)? > 0 {}
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if !read_ok { return 48 }
+        if !got.view_of().eq(raw) { return 49 }
+        0
+    }
+}
+
+priv fn child_check_darwin_nosigpipe_independent_fds() -> i32 {
+    if !(std.os.target() is .MacOs) { return 0 }
+    provide { std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild } {
+        let rc1 = dup_closed_pipe_onto(1)
+        if rc1 != 0 { return rc1 }
+        let rc2 = dup_closed_pipe_onto(2)
+        if rc2 != 0 { return rc2 + 10 }
+        if !reset_sigpipe_default_unblocked() { return 50 }
+        if !(darwin_get_nosigpipe(1) is .Some(0)) { return 51 }
+        if !(darwin_get_nosigpipe(2) is .Some(0)) { return 52 }
+
+        let in_out = try darwin_stdio_nosigpipe_enter(
+            .Stdout,
+            DARWIN_F_GETNOSIGPIPE,
+            DARWIN_F_SETNOSIGPIPE,
+        )
+        if !in_out.is_ok() { return 53 }
+        if !(darwin_get_nosigpipe(1) is .Some(1)) { return 54 }
+        if !(darwin_get_nosigpipe(2) is .Some(0)) { return 55 }
+
+        let in_err = try darwin_stdio_nosigpipe_enter(
+            .Stderr,
+            DARWIN_F_GETNOSIGPIPE,
+            DARWIN_F_SETNOSIGPIPE,
+        )
+        if !in_err.is_ok() { return 56 }
+        if !(darwin_get_nosigpipe(1) is .Some(1)) { return 57 }
+        if !(darwin_get_nosigpipe(2) is .Some(1)) { return 58 }
+
+        darwin_stdio_nosigpipe_exit(.Stdout, DARWIN_F_SETNOSIGPIPE)
+        if !(darwin_get_nosigpipe(1) is .Some(0)) { return 59 }
+        if !(darwin_get_nosigpipe(2) is .Some(1)) { return 60 }
+
+        darwin_stdio_nosigpipe_exit(.Stderr, DARWIN_F_SETNOSIGPIPE)
+        if !(darwin_get_nosigpipe(1) is .Some(0)) { return 61 }
+        if !(darwin_get_nosigpipe(2) is .Some(0)) { return 62 }
+
+        let preset = (try std.os.Libc.fcntl(1, DARWIN_F_SETNOSIGPIPE, 1)).is_ok()
+        if !preset { return 63 }
+        let pipe_ok = provide { std.sys.SystemStdio } { expect_broken_pipe(.Stdout, b"x") }
+        if !pipe_ok { return 64 }
+        if !(darwin_get_nosigpipe(1) is .Some(1)) { return 65 }
+        0
+    }
+}
+
+test "SystemStdio.write_err_bytes_no_sigpipe survives closed stderr pipe under SIG_DFL and restores guard" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, out) = std.r#test.child_report() {
+            let code = child_check_system_stdio_broken_pipe(.Stderr)
+            if code != 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+            }
+        }?
+        assert_child_ok(status, out)
+    }
+}
+
+test "SystemStdio.write_out_no_sigpipe survives closed stdout pipe and restores guard" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, out) = std.r#test.child_report() {
+            let code = child_check_system_stdio_broken_pipe(.Stdout)
+            if code != 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+            }
+        }?
+        assert_child_ok(status, out)
+    }
+}
+
+test "SystemStdio.write_out_no_sigpipe writes raw bytes to an open stdout pipe" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, out) = std.r#test.child_report() {
+            let code = child_check_write_out_no_sigpipe_open_pipe()
+            if code != 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+            }
+        }?
+        assert_child_ok(status, out)
+    }
+}
+
+test "Darwin stdio nosigpipe guards keep fd 1 and fd 2 independent" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, out) = std.r#test.child_report() {
+            let code = child_check_darwin_nosigpipe_independent_fds()
+            if code != 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+            }
+        }?
+        assert_child_ok(status, out)
+    }
+}
+
+priv fn stdio_err_pair(res: Result<u64, std.sys.IoError>) -> Option<(std.sys.IoKind, str)> {
+    match res {
+        Result.Ok { .. } => Option.None,
+        Result.Err { error } => Option.Some((error.kind, error.path.clone())),
+    }
+}
+
+priv fn read_all_err_pair(cap: u64) -> Option<(std.sys.IoKind, str)> needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.read_all_bytes(cap)?
+        Option.None
+    } catch {
+        std.sys.IoError { kind, path } => Option.Some((kind, path)),
+    }
+}
+
+/// Custom `Stdio` layer that intentionally omits `read_in_max` to verify the default `ENOTSUP`
+/// contract; `read_in` fails `EIO` so a fallback to `read_in` would be visibly distinguishable.
+priv layer NoReadInMaxStdio: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "<stdin>")
+    }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv layer ForwardReadInMaxStdio: std.sys.Stdio needs { std.sys.Stdio } {
+    fn is_tty(_fd: i32) -> bool { false }
+    ..
+}
+
+priv layer OverPushStdio(return_zero: bool): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn read_in_max(mut into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let junk: Vec<u8> = Vec.filled<u8>(32u64, 'x')
+        into.push_bytes(junk.view_of())
+        if return_zero { 0u64 } else { 32u64 }
+    }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv layer PipeFdStdio(raw_fd: i32): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "<stdin>")
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        sys_read_stdin_fd_max(raw_fd, mut into, max_bytes)?
+    }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv struct RecordingStdioState {
+    data: Vec<u8>,
+    pos: u64,
+    chunk_cap: u64,
+    pulled: u64,
+    peak_cap: u64,
+    max_ask: u64,
+}
+
+priv shareable service RecordingStdioControl {
+    fn reset(data: [u8], chunk_cap: u64);
+    fn left() -> u64;
+    fn pulled() -> u64;
+    fn peak_cap() -> u64;
+    fn max_ask() -> u64;
+}
+
+priv fn recording_stdio_empty() -> RecordingStdioState {
+    RecordingStdioState {
+        data: Vec.new<u8>(),
+        pos: 0u64,
+        chunk_cap: std.sys.READ_SPARE,
+        pulled: 0u64,
+        peak_cap: 0u64,
+        max_ask: 0u64,
+    }
+}
+
+priv fn recording_stdio_read_max(
+    state: std.sync.Shared<std.sync.Mutex<RecordingStdioState>>,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+) -> u64 {
+    let before_cap: u64 = into.cap()
+    let got: Vec<u8> = Vec.new<u8>()
+    std.sync.Shared.with_mutex<RecordingStdioState, ()>(state, |mut st: RecordingStdioState| {
+        if before_cap > st.peak_cap { st.peak_cap = before_cap }
+        if max_bytes > st.max_ask { st.max_ask = max_bytes }
+        if max_bytes == 0u64 { return }
+        let left: u64 = st.data.len() - st.pos
+        let by_chunk: u64 = if left > st.chunk_cap { st.chunk_cap } else { left }
+        let take: u64 = if by_chunk > max_bytes { max_bytes } else { by_chunk }
+        if take > 0u64 {
+            got = st.data.slice(st.pos, st.pos + take)
+            st.pos = st.pos + take
+            st.pulled = st.pulled + take
+        }
+    })
+    let n: u64 = got.len()
+    if n > 0u64 {
+        into.push_bytes(got.view_of())
+    }
+    let after_cap: u64 = into.cap()
+    std.sync.Shared.with_mutex<RecordingStdioState, ()>(state, |mut st: RecordingStdioState| {
+        if after_cap > st.peak_cap { st.peak_cap = after_cap }
+    })
+    n
+}
+
+priv layer RecordingStdio: std.sys.Stdio, RecordingStdioControl {
+    let state: std.sync.Shared<std.sync.Mutex<RecordingStdioState>> =
+        std.sync.Shared.new_mutex<RecordingStdioState>(recording_stdio_empty())
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "<stdin>")
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        recording_stdio_read_max(state, mut into, max_bytes)
+    }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+    fn reset(data: [u8], chunk_cap: u64) {
+        std.sync.Shared.with_mutex<RecordingStdioState, ()>(state, |mut st: RecordingStdioState| {
+            st.data = std.slice.to_vec(data)
+            st.pos = 0u64
+            st.chunk_cap = chunk_cap
+            st.pulled = 0u64
+            st.peak_cap = 0u64
+            st.max_ask = 0u64
+        })
+    }
+    fn left() -> u64 {
+        std.sync.Shared.with_mutex<RecordingStdioState, u64>(state, |mut st: RecordingStdioState| -> u64 {
+            st.data.len() - st.pos
+        })
+    }
+    fn pulled() -> u64 {
+        std.sync.Shared.with_mutex<RecordingStdioState, u64>(state, |mut st: RecordingStdioState| -> u64 { st.pulled })
+    }
+    fn peak_cap() -> u64 {
+        std.sync.Shared.with_mutex<RecordingStdioState, u64>(state, |mut st: RecordingStdioState| -> u64 { st.peak_cap })
+    }
+    fn max_ask() -> u64 {
+        std.sync.Shared.with_mutex<RecordingStdioState, u64>(state, |mut st: RecordingStdioState| -> u64 { st.max_ask })
+    }
+}
+
+priv fn assert_stdin_invalid(got: Option<(std.sys.IoKind, str)>) {
+    assert got is Option.Some((kind, path)) && (kind is std.sys.IoKind.Invalid) && path == "<stdin>"
+}
+
+priv fn assert_stdin_errno(got: Option<(std.sys.IoKind, str)>, code: i32) {
+    let want: std.sys.IoKind = std.sys.io_of(code, "").kind
+    assert got is Option.Some((kind, path)) && kind == want && path == "<stdin>"
+}
+
+test "Stdio.read_in_max caps Capture, returns zero on empty layers, defaults ENOTSUP, and forwards via .." {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("abcdefghij")
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Stdio.read_in_max(mut buf, 0u64)? == 0u64
+        assert buf.len() == 0u64 && buf.cap() == 0u64 && std.sys.Stdio.Capture.stdin_left() == 10u64
+
+        assert std.sys.Stdio.read_in_max(mut buf, 4u64)? == 4u64
+        assert buf.view_of().eq(b"abcd") && std.sys.Stdio.Capture.stdin_left() == 6u64
+
+        assert std.sys.Stdio.read_in_max(mut buf, 3u64)? == 3u64
+        assert buf.view_of().eq(b"abcdefg") && std.sys.Stdio.Capture.stdin_left() == 3u64
+
+        assert std.sys.Stdio.read_in_max(mut buf, 3u64)? == 3u64
+        assert buf.view_of().eq(b"abcdefghij") && std.sys.Stdio.Capture.stdin_left() == 0u64
+
+        assert std.sys.Stdio.read_in_max(mut buf, 16u64)? == 0u64
+        assert buf.view_of().eq(b"abcdefghij")
+
+        // `u64.MAX` caps to READ_SPARE without huge reservation.
+        let big: Vec<u8> = Vec.filled<u8>(std.sys.READ_SPARE + 5u64, 'z')
+        std.sys.Stdio.Capture.feed(big.view_of())
+        let bbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Stdio.read_in_max(mut bbuf, std.u64.MAX)? == std.sys.READ_SPARE
+        assert bbuf.cap() == std.sys.READ_SPARE && std.sys.Stdio.Capture.stdin_left() == 5u64
+        assert std.sys.Stdio.read_in_max(mut bbuf, std.u64.MAX)? == 5u64
+        assert std.sys.Stdio.read_in_max(mut bbuf, 8u64)? == 0u64
+    }
+
+    provide { std.sys.Stdio.Null } {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Stdio.read_in_max(mut b, 0u64)? == 0u64 && b.cap() == 0u64
+        assert std.sys.Stdio.read_in_max(mut b, 16u64)? == 0u64 && b.cap() == 0u64
+    }
+    provide { std.sys.Stdio.BrokenPipe } {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Stdio.read_in_max(mut b, 0u64)? == 0u64 && b.cap() == 0u64
+        assert std.sys.Stdio.read_in_max(mut b, 16u64)? == 0u64 && b.cap() == 0u64
+    }
+    provide { std.sys.Stdio.Full } {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Stdio.read_in_max(mut b, 0u64)? == 0u64 && b.cap() == 0u64
+        assert std.sys.Stdio.read_in_max(mut b, 16u64)? == 0u64 && b.cap() == 0u64
+    }
+
+    // Unoverridden layer fails ENOTSUP naming "<stdin>" for both > 0 and 0, even inside Capture.
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("outer")
+        provide { NoReadInMaxStdio } {
+            let keep: std.bytes.Bytes = std.bytes.Bytes.new()
+            keep.push_str("keep")
+            assert_stdin_errno(stdio_err_pair(try std.sys.Stdio.read_in_max(mut keep, 4u64)), std.os.ENOTSUP)
+            assert_stdin_errno(stdio_err_pair(try std.sys.Stdio.read_in_max(mut keep, 0u64)), std.os.ENOTSUP)
+            assert keep.view_of().eq(b"keep")
+        }
+        assert std.sys.Stdio.Capture.stdin_left() == 5u64
+    }
+
+    // Wrapping layer with `..` forwards read_in_max to outer Capture instead of hitting ENOTSUP.
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("hello")
+        provide { ForwardReadInMaxStdio } {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            assert std.sys.Stdio.read_in_max(mut buf, 2u64)? == 2u64 && buf.view_of().eq(b"he")
+            assert std.sys.Stdio.read_in_max(mut buf, 0u64)? == 0u64 && buf.view_of().eq(b"he")
+        }
+        assert std.sys.Stdio.Capture.stdin_left() == 3u64
+    }
+
+    // SystemStdio.read_in_max(0) returns 0 immediately without blocking or reserving.
+    provide { std.sys.SystemStdio } {
+        let z: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Stdio.read_in_max(mut z, 0u64)? == 0u64 && z.cap() == 0u64
+    }
+}
+
+test "Stdio.read_in_max and read_all_bytes cap reads on a POSIX pipe without overreading" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, TtyTestPipeSys } {
+        let fds: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
+        let _ = TtyTestPipeSys.pipe(mut fds)?
+        let rfd: std.os.Fd = std.os.from_raw(fds.read)
+        defer std.os.close_quiet(move rfd)
+        let r_raw: i32 = rfd.borrow().raw_fd()
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        {
+            let wfd: std.os.Fd = std.os.from_raw(fds.write)
+            defer std.os.close_quiet(move wfd)
+            assert sys_read_stdin_fd_max(r_raw, mut buf, 0u64)? == 0u64 && buf.cap() == 0u64
+            std.os.write_all(wfd, b"abcdefghij")?
+            assert sys_read_stdin_fd_max(r_raw, mut buf, 0u64)? == 0u64 && buf.cap() == 0u64
+            assert sys_read_stdin_fd_max(r_raw, mut buf, 4u64)? == 4u64
+            assert buf.view_of().eq(b"abcd") && buf.cap() < std.sys.READ_SPARE
+            assert sys_read_stdin_fd_max(r_raw, mut buf, 3u64)? == 3u64 && buf.view_of().eq(b"abcdefg")
+            assert sys_read_stdin_fd_max(r_raw, mut buf, 100u64)? == 3u64 && buf.view_of().eq(b"abcdefghij")
+        }
+        assert sys_read_stdin_fd_max(r_raw, mut buf, 16u64)? == 0u64
+
+        // u64.MAX caps reservation to READ_SPARE on an empty buffer.
+        let hfds: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
+        let _ = TtyTestPipeSys.pipe(mut hfds)?
+        let hrfd: std.os.Fd = std.os.from_raw(hfds.read)
+        defer std.os.close_quiet(move hrfd)
+        {
+            let hwfd: std.os.Fd = std.os.from_raw(hfds.write)
+            defer std.os.close_quiet(move hwfd)
+            std.os.write_all(hwfd, b"xyz")?
+        }
+        let hbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert sys_read_stdin_fd_max(hrfd.borrow().raw_fd(), mut hbuf, std.u64.MAX)? == 3u64
+        assert hbuf.cap() == std.sys.READ_SPARE && hbuf.view_of().eq(b"xyz")
+
+        // Pre-allocated spare reuse (both < READ_SPARE and > READ_SPARE asks) does 0 heap allocs;
+        // keep the synchronous pipe write <= 2048 bytes so it never deadlocks on a 4 KiB pipe.
+        let pfds: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
+        let _ = TtyTestPipeSys.pipe(mut pfds)?
+        let prfd: std.os.Fd = std.os.from_raw(pfds.read)
+        defer std.os.close_quiet(move prfd)
+        {
+            let pwfd: std.os.Fd = std.os.from_raw(pfds.write)
+            defer std.os.close_quiet(move pwfd)
+            let bulk: Vec<u8> = Vec.filled<u8>(1024u64, 'A')
+            std.os.write_all(pwfd, bulk.view_of())?
+        }
+        let pbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        pbuf.push_str("pre:")
+        let a0: u64 = std.perf.heap_allocs()
+        assert sys_read_stdin_fd_max(prfd.borrow().raw_fd(), mut pbuf, 4u64)? == 4u64
+        assert std.perf.heap_allocs() == a0 && pbuf.cap() == 8192u64 && pbuf.view_of().eq(b"pre:AAAA")
+        let a1: u64 = std.perf.heap_allocs()
+        assert sys_read_stdin_fd_max(prfd.borrow().raw_fd(), mut pbuf, 6000u64)? == 1020u64
+        assert std.perf.heap_allocs() == a1 && pbuf.cap() == 8192u64 && pbuf.len() == 1028u64
+
+        // EBADF names "<stdin>" and leaves `into` untouched; max_bytes == 0 short-circuits.
+        let keep: std.bytes.Bytes = std.bytes.Bytes.new()
+        keep.push_str("keep")
+        assert sys_read_stdin_fd_max(-1i32, mut keep, 0u64)? == 0u64 && keep.view_of().eq(b"keep")
+        assert_stdin_errno(stdio_err_pair(try sys_read_stdin_fd_max(-1i32, mut keep, 8u64)), std.os.EBADF)
+        assert keep.view_of().eq(b"keep")
+
+        // End-to-end read_all_bytes(5) on a 20-byte pipe leaves bytes 6..20 strictly unread.
+        let cfds: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
+        let _ = TtyTestPipeSys.pipe(mut cfds)?
+        let crfd: std.os.Fd = std.os.from_raw(cfds.read)
+        defer std.os.close_quiet(move crfd)
+        {
+            let cwfd: std.os.Fd = std.os.from_raw(cfds.write)
+            defer std.os.close_quiet(move cwfd)
+            std.os.write_all(cwfd, b"0123456789abcdefghij")?
+        }
+        let c_raw: i32 = crfd.borrow().raw_fd()
+        provide { PipeFdStdio(c_raw) } {
+            assert_stdin_invalid(read_all_err_pair(5u64))
+        }
+        let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert sys_read_stdin_fd_max(c_raw, mut rest, 64u64)? == 14u64
+        assert rest.view_of().eq(b"6789abcdefghij")
+
+        // Exact-cap 5-byte pipe succeeds with cap == 5.
+        let efds: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
+        let _ = TtyTestPipeSys.pipe(mut efds)?
+        let erfd: std.os.Fd = std.os.from_raw(efds.read)
+        defer std.os.close_quiet(move erfd)
+        {
+            let ewfd: std.os.Fd = std.os.from_raw(efds.write)
+            defer std.os.close_quiet(move ewfd)
+            std.os.write_all(ewfd, b"hello")?
+        }
+        provide { PipeFdStdio(erfd.borrow().raw_fd()) } {
+            let exact: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(5u64)?
+            assert exact.view_of().eq(b"hello") && exact.cap() == 5u64
+        }
+    }
+}
+
+test "Stdio.read_all_bytes bounds peak storage, bytes consumed, overflow, and edge caps" {
+    // cap == 0 on empty succeeds with cap 0; on non-empty consumes at most 1 probe byte.
+    provide { std.sys.Stdio.Capture } {
+        let empty: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(0u64)?
+        assert empty.len() == 0u64 && empty.cap() == 0u64
+        std.sys.Stdio.Capture.feed_text("abcdef")
+        assert_stdin_invalid(read_all_err_pair(0u64))
+        assert std.sys.Stdio.Capture.stdin_left() == 5u64
+    }
+
+    // cap == 5 on 5 bytes succeeds; on 100 bytes and 16 KiB leaves index 6 onward unread.
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("hello")
+        let exact: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(5u64)?
+        assert exact.view_of().eq(b"hello") && exact.cap() == 5u64 && std.sys.Stdio.Capture.stdin_left() == 0u64
+
+        let hundred: Vec<u8> = Vec.filled<u8>(100u64, 'a')
+        std.sys.Stdio.Capture.feed(hundred.view_of())
+        assert_stdin_invalid(read_all_err_pair(5u64))
+        assert std.sys.Stdio.Capture.stdin_left() == 94u64
+    }
+    provide { std.sys.Stdio.Capture } {
+        let big: Vec<u8> = Vec.filled<u8>(16384u64, 'b')
+        std.sys.Stdio.Capture.feed(big.view_of())
+        assert_stdin_invalid(read_all_err_pair(5u64))
+        assert std.sys.Stdio.Capture.stdin_left() == 16378u64
+    }
+
+    // cap == u64.MAX on 3 bytes does not overflow or allocate huge capacity.
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("xyz")
+        let got: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        assert got.view_of().eq(b"xyz") && got.cap() == std.sys.READ_SPARE
+    }
+
+    // Scripted/recording Stdio verifies exact ask cap, bytes pulled, and peak buffer capacity.
+    provide { RecordingStdio } {
+        let s200: Vec<u8> = Vec.filled<u8>(200u64, 'c')
+        RecordingStdioControl.reset(s200.view_of(), 100u64)
+        assert_stdin_invalid(read_all_err_pair(10u64))
+        assert RecordingStdioControl.max_ask() <= 10u64
+        assert RecordingStdioControl.pulled() == 11u64
+        assert RecordingStdioControl.peak_cap() == 10u64
+        assert RecordingStdioControl.left() == 189u64
+
+        // cap == READ_SPARE (4096): exact succeeds with cap 4096; +1 fails without over-growing.
+        let s4096: Vec<u8> = Vec.filled<u8>(std.sys.READ_SPARE, 'd')
+        RecordingStdioControl.reset(s4096.view_of(), std.sys.READ_SPARE)
+        let g4096: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.sys.READ_SPARE)?
+        assert g4096.len() == std.sys.READ_SPARE && g4096.cap() == std.sys.READ_SPARE
+        assert RecordingStdioControl.peak_cap() == std.sys.READ_SPARE && RecordingStdioControl.pulled() == std.sys.READ_SPARE
+
+        let s4097: Vec<u8> = Vec.filled<u8>(std.sys.READ_SPARE + 1u64, 'd')
+        RecordingStdioControl.reset(s4097.view_of(), std.sys.READ_SPARE)
+        assert_stdin_invalid(read_all_err_pair(std.sys.READ_SPARE))
+        assert RecordingStdioControl.peak_cap() == std.sys.READ_SPARE
+        assert RecordingStdioControl.pulled() == std.sys.READ_SPARE + 1u64
+        assert RecordingStdioControl.left() == 0u64
+
+        // cap == 5000 (> READ_SPARE): growth clamps to 5000 instead of doubling to 8192.
+        let s5000: Vec<u8> = Vec.filled<u8>(5000u64, 'e')
+        RecordingStdioControl.reset(s5000.view_of(), std.sys.READ_SPARE)
+        let g5000: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(5000u64)?
+        assert g5000.len() == 5000u64 && g5000.cap() == 5000u64 && RecordingStdioControl.peak_cap() == 5000u64
+
+        let s10000: Vec<u8> = Vec.filled<u8>(10000u64, 'e')
+        RecordingStdioControl.reset(s10000.view_of(), std.sys.READ_SPARE)
+        assert_stdin_invalid(read_all_err_pair(5000u64))
+        assert RecordingStdioControl.peak_cap() == 5000u64
+        assert RecordingStdioControl.pulled() == 5001u64
+        assert RecordingStdioControl.left() == 4999u64
+    }
+
+    // Unoverridden layer fails ENOTSUP (does not fall back to read_in, which returns EIO).
+    provide { NoReadInMaxStdio } {
+        assert_stdin_errno(read_all_err_pair(10u64), std.os.ENOTSUP)
+    }
+
+    // Misbehaving layer pushing past cap is still rejected (whether it reports 32 or 0).
+    provide { OverPushStdio(false) } {
+        assert_stdin_invalid(read_all_err_pair(5u64))
+    }
+    provide { OverPushStdio(true) } {
+        assert_stdin_invalid(read_all_err_pair(5u64))
+    }
+
+    // Windows console UTF-16 budget ensures 3 * k + 1 <= max_bytes and clamps at WIN_CONSOLE_CHUNK_WCHARS.
+    assert win_console_max_wchars(0u64) == 0u64
+    assert win_console_max_wchars(1u64) == 0u64
+    assert win_console_max_wchars(2u64) == 0u64
+    assert win_console_max_wchars(3u64) == 0u64
+    assert win_console_max_wchars(4u64) == 1u64
+    assert win_console_max_wchars(6u64) == 1u64
+    assert win_console_max_wchars(7u64) == 2u64
+    assert win_console_max_wchars(10u64) == 3u64
+    assert win_console_max_wchars(49153u64) == WIN_CONSOLE_CHUNK_WCHARS
+    assert win_console_max_wchars(std.u64.MAX) == WIN_CONSOLE_CHUNK_WCHARS
+    for mb: u64 in [4u64, 5u64, 6u64, 7u64, 9u64, 10u64, 100u64, 4096u64, 49153u64] {
+        let k: u64 = win_console_max_wchars(mb)
+        assert k >= 1u64 && k * 3u64 + 1u64 <= mb
+    }
+
+    // Redirected Windows ReadFile failure helper preserves ERROR_MORE_DATA bytes and EOF codes.
+    assert std.sys.win_read_fail_bytes(234u32, 7u32) == Option.Some(7u64)
+    assert std.sys.win_read_fail_bytes(234u32, 0u32) == Option.None
+    assert std.sys.win_read_fail_bytes(109u32, 0u32) == Option.Some(0u64)
+    assert std.sys.win_read_fail_bytes(38u32, 0u32) == Option.Some(0u64)
+    assert std.sys.win_read_fail_bytes(232u32, 0u32) == Option.Some(0u64)
+    assert std.sys.win_read_fail_bytes(233u32, 0u32) == Option.Some(0u64)
+    assert std.sys.win_read_fail_bytes(5u32, 0u32) == Option.None
+}
+
+priv struct SimWinConsoleState {
+    units: Vec<u16>,
+    pos: u64,
+    handle: u64,
+    spill: WinConsoleSpill,
+    reads: u64,
+}
+
+priv shareable service SimWinConsoleControl {
+    fn reset(units: [u16], handle: u64);
+    fn reads() -> u64;
+}
+
+priv fn sim_win_console_empty() -> SimWinConsoleState {
+    SimWinConsoleState {
+        units: Vec.new<u16>(),
+        pos: 0u64,
+        handle: 1u64,
+        spill: WinConsoleSpill { packed: 0u32, handle: 0u64 },
+        reads: 0u64,
+    }
+}
+
+priv fn sim_win_console_decode(
+    mut st: SimWinConsoleState,
+    max_wchars: u64,
+    mut into: std.bytes.Bytes,
+) -> Result<u64, i32> {
+    st.reads = st.reads + 1u64
+    if st.pos >= st.units.len() || max_wchars == 0u64 {
+        return Result.Ok(0u64)
+    }
+    let left: u64 = st.units.len() - st.pos
+    let take: u64 = if left < max_wchars { left } else { max_wchars }
+    let saved: u64 = into.len()
+    let pending: u16 = 0u16
+    let first: Result<std.sys.WinConsoleRead, i32> = try {
+        Result.Ok(std.sys.win_decode_console_units(st.units.view_of()[st.pos..st.pos + take], take, mut pending, mut into)?)
+    } catch {
+        std.sys.Utf16Invalid { .. } => {
+            into.truncate(saved)
+            Result.Err(std.os.EINVAL)
+        },
+    }
+    st.pos = st.pos + take
+    let Result.Ok(r) = first else { return Result.Err(std.os.EINVAL) }
+    if r is std.sys.WinConsoleRead.Eof {
+        return Result.Ok(0u64)
+    }
+    if pending != 0u16 {
+        if st.pos >= st.units.len() {
+            into.truncate(saved)
+            return Result.Err(std.os.EINVAL)
+        }
+        let tail_ok: bool = try {
+            let _ = std.sys.win_decode_console_units(st.units.view_of()[st.pos..st.pos + 1u64], 1u64, mut pending, mut into)?
+            true
+        } catch {
+            std.sys.Utf16Invalid { .. } => false,
+        }
+        st.pos = st.pos + 1u64
+        if !tail_ok {
+            into.truncate(saved)
+            return Result.Err(std.os.EINVAL)
+        }
+    }
+    Result.Ok(into.len() - saved)
+}
+
+priv fn sim_win_console_read_in(
+    state: std.sync.Shared<std.sync.Mutex<SimWinConsoleState>>,
+    mut into: std.bytes.Bytes,
+) -> u64 fails { std.sys.IoError } {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let res: Result<u64, i32> = std.sync.Shared.with_mutex<SimWinConsoleState, Result<u64, i32>>(
+        state,
+        |mut st: SimWinConsoleState| -> Result<u64, i32> {
+            let spill: WinConsoleSpill = st.spill
+            let drained: u64 = win_console_spill_drain(mut spill, st.handle, 3u64, mut tmp)
+            st.spill = spill
+            if drained > 0u64 { return Result.Ok(drained) }
+            sim_win_console_decode(mut st, WIN_CONSOLE_CHUNK_WCHARS, mut tmp)
+        },
+    )
+    match res {
+        Result.Ok(n) => { into.push_bytes(tmp.view_of()); n },
+        Result.Err(code) => fail std.sys.io_of(code, "<stdin>"),
+    }
+}
+
+priv fn sim_win_console_read_in_max(
+    state: std.sync.Shared<std.sync.Mutex<SimWinConsoleState>>,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+) -> u64 fails { std.sys.IoError } {
+    if max_bytes == 0u64 { return 0u64 }
+    let want: u64 = if max_bytes > std.sys.READ_SPARE { std.sys.READ_SPARE } else { max_bytes }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let res: Result<u64, i32> = std.sync.Shared.with_mutex<SimWinConsoleState, Result<u64, i32>>(
+        state,
+        |mut st: SimWinConsoleState| -> Result<u64, i32> {
+            let spill: WinConsoleSpill = st.spill
+            let drained: u64 = win_console_spill_drain(mut spill, st.handle, want, mut tmp)
+            st.spill = spill
+            if drained > 0u64 { return Result.Ok(drained) }
+            let mw: u64 = win_console_max_wchars(want)
+            if mw > 0u64 {
+                return sim_win_console_decode(mut st, mw, mut tmp)
+            }
+            let one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+            let dec: Result<u64, i32> = sim_win_console_decode(mut st, 1u64, mut one)
+            let Result.Ok(n) = dec else { return dec }
+            if n == 0u64 { return Result.Ok(0u64) }
+            let committed: Result<u64, i32> = try {
+                let s2: WinConsoleSpill = st.spill
+                let k: u64 = win_console_spill_commit(mut s2, st.handle, one.view_of(), want, mut tmp)?
+                st.spill = s2
+                Result.Ok(k)
+            } catch {
+                std.os.Errno { code } => Result.Err(code),
+            }
+            committed
+        },
+    )
+    match res {
+        Result.Ok(n) => {
+            if n > 0u64 { into.push_bytes(tmp.view_of()) }
+            n
+        },
+        Result.Err(code) => fail std.sys.io_of(code, "<stdin>"),
+    }
+}
+
+priv layer SimWinConsoleStdio: std.sys.Stdio, SimWinConsoleControl {
+    let state: std.sync.Shared<std.sync.Mutex<SimWinConsoleState>> =
+        std.sync.Shared.new_mutex<SimWinConsoleState>(sim_win_console_empty())
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        sim_win_console_read_in(state, mut into)?
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        sim_win_console_read_in_max(state, mut into, max_bytes)?
+    }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { true }
+    fn reset(units: [u16], handle: u64) {
+        std.sync.Shared.with_mutex<SimWinConsoleState, ()>(state, |mut st: SimWinConsoleState| {
+            st.units = std.slice.to_vec(units)
+            st.pos = 0u64
+            st.handle = handle
+            st.spill = WinConsoleSpill { packed: 0u32, handle: 0u64 }
+            st.reads = 0u64
+        })
+    }
+    fn reads() -> u64 {
+        std.sync.Shared.with_mutex<SimWinConsoleState, u64>(state, |mut st: SimWinConsoleState| -> u64 { st.reads })
+    }
+}
+
+test "win_console_spill and read_all_bytes handle 1..=3 byte caps and 4093..4100 boundaries" {
+    let empty_spill: WinConsoleSpill = WinConsoleSpill { packed: 0u32, handle: 0u64 }
+    let st: WinConsoleSpill = empty_spill
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // 4-byte emoji split 1 + 2 + 1 with unused lanes zeroed on every step.
+    assert win_console_spill_commit(mut st, 11u64, b"\xF0\x9F\x98\x80", 1u64, mut out)? == 1u64
+    assert out.view_of().eq(b"\xF0") && (st.packed & 0xFFu32) == 3u32 && st.handle == 11u64
+    assert win_console_spill_drain(mut st, 11u64, 0u64, mut out) == 0u64 && (st.packed & 0xFFu32) == 3u32
+    assert win_console_spill_drain(mut st, 11u64, 2u64, mut out) == 2u64
+    assert out.view_of().eq(b"\xF0\x9F\x98") && st.packed == win_console_spill_pack(1u8, 0x80u8, 0u8, 0u8)
+    assert win_console_spill_drain(mut st, 11u64, 5u64, mut out) == 1u64
+    assert out.view_of().eq(b"\xF0\x9F\x98\x80") && st == empty_spill
+
+    // Handle switch drops stale buffered bytes without leaking them into the new handle.
+    let switched: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert win_console_spill_commit(mut st, 11u64, b"\xC3\xA9", 1u64, mut switched)? == 1u64
+    assert win_console_spill_drain(mut st, 22u64, 4u64, mut switched) == 0u64 && st == empty_spill
+    assert switched.view_of().eq(b"\xC3")
+
+    // 3-byte euro split 2 + 1; malformed len > 3 clears; rem > 3 fails EIO.
+    let euro: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert win_console_spill_commit(mut st, 7u64, b"\xE2\x82\xAC", 2u64, mut euro)? == 2u64
+    assert win_console_spill_drain(mut st, 7u64, 2u64, mut euro) == 1u64 && euro.view_of().eq(b"\xE2\x82\xAC") && st == empty_spill
+    st = WinConsoleSpill { packed: 4u32, handle: 7u64 }
+    assert win_console_spill_drain(mut st, 7u64, 1u64, mut euro) == 0u64 && st == empty_spill
+    let over_err: bool = try {
+        let _ = win_console_spill_commit(mut st, 7u64, b"abcde", 1u64, mut euro)?
+        false
+    } catch {
+        std.os.Errno { code } => code == std.os.EIO,
+    }
+    assert over_err
+
+    // End-to-end read_in + read_in_max + read_all_bytes over simulated UTF-16 Windows console.
+    provide { SimWinConsoleStdio } {
+        // read_in drains spill left by read_in_max(1) on "😀" without a second ReadConsoleW.
+        let emoji_a: Vec<u16> = [0xD83Du16, 0xDE00u16, 0x0041u16]
+        SimWinConsoleControl.reset(emoji_a.view_of(), 1u64)
+        let eb: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Stdio.read_in_max(mut eb, 1u64)? == 1u64 && SimWinConsoleControl.reads() == 1u64
+        assert std.sys.Stdio.read_in(mut eb)? == 3u64 && SimWinConsoleControl.reads() == 1u64
+        assert std.sys.Stdio.read_in(mut eb)? == 1u64 && SimWinConsoleControl.reads() == 2u64
+        assert eb.view_of().eq(b"\xF0\x9F\x98\x80A")
+
+        // cap == 0 on empty and on Ctrl+Z (0x1A) EOF succeeds with cap 0.
+        let no_units: Vec<u16> = Vec.new<u16>()
+        SimWinConsoleControl.reset(no_units.view_of(), 1u64)
+        let z0: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(0u64)?
+        assert z0.len() == 0u64 && z0.cap() == 0u64
+        let ctrl_z: Vec<u16> = [0x001Au16]
+        SimWinConsoleControl.reset(ctrl_z.view_of(), 1u64)
+        let z1: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(0u64)?
+        assert z1.len() == 0u64 && z1.cap() == 0u64
+
+        // Mixed 1/2/3/4-byte scalars ("aé€😀" = 10 UTF-8 bytes) at caps 0..=5 and exact 10.
+        let mixed: Vec<u16> = [0x0061u16, 0x00E9u16, 0x20ACu16, 0xD83Du16, 0xDE00u16]
+        let mixed_utf8: [u8] = b"a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80"
+        for cap: u64 in 0u64..6u64 {
+            SimWinConsoleControl.reset(mixed.view_of(), 1u64)
+            assert_stdin_invalid(read_all_err_pair(cap))
+            let tail: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+            assert tail.view_of().eq(mixed_utf8[cap + 1u64..mixed_utf8.len])
+        }
+        SimWinConsoleControl.reset(mixed.view_of(), 1u64)
+        assert std.sys.Stdio.read_all_bytes(10u64)?.view_of().eq(mixed_utf8)
+
+        // Exact-cap on 1-, 2-, 3-, and 4-byte single scalars plus cap = exact - 1 refusal.
+        let s1: Vec<u16> = [0x0041u16]
+        SimWinConsoleControl.reset(s1.view_of(), 1u64)
+        assert std.sys.Stdio.read_all_bytes(1u64)?.view_of().eq(b"A")
+        SimWinConsoleControl.reset(s1.view_of(), 1u64)
+        assert_stdin_invalid(read_all_err_pair(0u64))
+
+        let s2: Vec<u16> = [0x00E9u16]
+        SimWinConsoleControl.reset(s2.view_of(), 1u64)
+        assert std.sys.Stdio.read_all_bytes(2u64)?.view_of().eq(b"\xC3\xA9")
+        SimWinConsoleControl.reset(s2.view_of(), 1u64)
+        assert_stdin_invalid(read_all_err_pair(1u64))
+
+        let s3: Vec<u16> = [0x20ACu16]
+        SimWinConsoleControl.reset(s3.view_of(), 1u64)
+        assert std.sys.Stdio.read_all_bytes(3u64)?.view_of().eq(b"\xE2\x82\xAC")
+        SimWinConsoleControl.reset(s3.view_of(), 1u64)
+        assert_stdin_invalid(read_all_err_pair(2u64))
+
+        let s4: Vec<u16> = [0xD83Du16, 0xDE00u16]
+        SimWinConsoleControl.reset(s4.view_of(), 1u64)
+        assert std.sys.Stdio.read_all_bytes(4u64)?.view_of().eq(b"\xF0\x9F\x98\x80")
+        SimWinConsoleControl.reset(s4.view_of(), 1u64)
+        assert_stdin_invalid(read_all_err_pair(3u64))
+
+        // 4093..4100 boundary: 4093 ASCII 'a' + "é" (2) + "€" (3) + "😀" (4) = 4102 UTF-8 bytes.
+        let long_u16: Vec<u16> = Vec.filled<u16>(4093u64, 0x0061u16)
+        long_u16.push(0x00E9u16)
+        long_u16.push(0x20ACu16)
+        long_u16.push(0xD83Du16)
+        long_u16.push(0xDE00u16)
+        let long_utf8: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4102u64)
+        for _i: u64 in 0u64..4093u64 { long_utf8.push_byte('a') }
+        long_utf8.push_bytes(b"\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80")
+
+        SimWinConsoleControl.reset(long_u16.view_of(), 1u64)
+        assert std.sys.Stdio.read_all_bytes(std.u64.MAX)?.view_of().eq(long_utf8.view_of())
+        SimWinConsoleControl.reset(long_u16.view_of(), 1u64)
+        assert std.sys.Stdio.read_all_bytes(4102u64)?.view_of().eq(long_utf8.view_of())
+
+        for cap: u64 in 4093u64..4101u64 {
+            SimWinConsoleControl.reset(long_u16.view_of(), 1u64)
+            assert_stdin_invalid(read_all_err_pair(cap))
+            let tail: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+            assert tail.view_of().eq(long_utf8.view_of()[cap + 1u64..4102u64])
+        }
+    }
+}
+
+namespace std.sys
+
+priv const NOSIGPIPE_TEST_SIGPIPE_SENTINEL: u64 = 0xA5A5_5A5A_1357_2468
+priv const NOSIGPIPE_TEST_WIN_LOCK_SENTINEL: u32 = 0x5A5A_A5A5
+
+/// Runs `body` against a fresh zeroed signal table, reusing the host-independent cell helpers in
+/// `pal/win/signals.blood`, and checks that the adjacent signal-table words stay untouched.
+priv fn std.with_nosigpipe_test_table(body: u64 -> () fails E)
+    needs { std.r#test.Asserts }
+    fails E {
+    let tbl = win_sig_table_alloc()
+    defer win_sig_table_free(tbl)
+    let sigpipe_tail = tbl + SIG_TBL_STDOUT_NOSIGPIPE - 8
+    let win_lock = tbl + SIG_TBL_WIN_CONSOLE_LOCK
+    std.rt.atomic_store_at<u64>(sigpipe_tail, NOSIGPIPE_TEST_SIGPIPE_SENTINEL, .Relaxed)
+    std.rt.atomic_store_at<u32>(win_lock, NOSIGPIPE_TEST_WIN_LOCK_SENTINEL, .Relaxed)
+    body(tbl)?
+    assert std.rt.atomic_load_at<u64>(sigpipe_tail, .Relaxed) == NOSIGPIPE_TEST_SIGPIPE_SENTINEL
+    assert std.rt.atomic_load_at<u32>(win_lock, .Relaxed) == NOSIGPIPE_TEST_WIN_LOCK_SENTINEL
+}
+
+test "signal table keeps stdout and stderr nosigpipe slots 8-aligned and disjoint" {
+    assert SIG_TBL_STDIO_NOSIGPIPE_SLOT_BYTES == 8
+    assert SIG_TBL_STDOUT_NOSIGPIPE == SIG_TBL_SIGPIPE + SIG_TBL_SIGPIPE_BYTES
+    assert SIG_TBL_STDOUT_NOSIGPIPE == 3488
+    assert SIG_TBL_STDOUT_NOSIGPIPE % 8 == 0
+    assert SIG_TBL_STDERR_NOSIGPIPE == SIG_TBL_STDOUT_NOSIGPIPE + SIG_TBL_STDIO_NOSIGPIPE_SLOT_BYTES
+    assert SIG_TBL_STDERR_NOSIGPIPE == 3496
+    assert SIG_TBL_STDERR_NOSIGPIPE % 8 == 0
+    assert SIG_TBL_WIN_CONSOLE == SIG_TBL_STDERR_NOSIGPIPE + SIG_TBL_STDIO_NOSIGPIPE_SLOT_BYTES
+    assert SIG_TBL_WIN_CONSOLE == 3504
+    assert SIG_TBL_WIN_CONSOLE % 8 == 0
+    assert SIG_TBL_WIN_CONSOLE_OUT == SIG_TBL_WIN_CONSOLE + SIG_TBL_WIN_CONSOLE_BYTES
+    assert SIG_TBL_WIN_CONSOLE_OUT == 3520
+    assert SIG_TBL_WIN_CONSOLE_OUT % 8 == 0
+    assert SIG_TBL_WIN_CONSOLE_OUT_SLOT_BYTES == 16
+    assert SIG_TBL_WIN_CONSOLE_OUT_SLOTS == 3
+    assert SIG_TBL_WIN_CONSOLE_OUT_BYTES == 48
+    assert SIG_TBL_WIN_OVERLAPPED_DISK_LOCK == 3568
+    assert SIG_TBL_BYTES == 3576
+    assert SIG_TBL_BYTES % 8 == 0
+    assert SIG_TBL_WORDS * 8 == SIG_TBL_BYTES
+}

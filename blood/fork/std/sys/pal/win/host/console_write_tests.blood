@@ -1,0 +1,1024 @@
+/// Unit tests for Windows interactive console UTF-8 write reassembly and spill-slot isolation.
+/// Exercises [[win_console_write_drive]], [[win_console_write_next]],
+/// [[win_console_write_clear_slot_in]], [[win_console_write_clear_stale_in]], partial-write
+/// recovery, and surrogate chunk boundaries on every target, plus a Windows-only check for null and
+/// invalid handles in [[win_write_handle_slot]] and [[win_write_std_progress]].
+namespace std
+
+/// One recorded console sink operation in `SimConsoleWriteSink`.
+priv enum SimConsoleOp {
+    Utf8(str),
+    Raw(std.bytes.Bytes),
+}
+
+/// Fault-injecting sink modeling `WriteConsoleW` and `WriteFile` for [[win_console_write_drive]].
+priv struct SimConsoleWriteSink {
+    priv ops: Vec<SimConsoleOp>,
+    priv utf8_calls: u64,
+    priv raw_calls: u64,
+    priv fail_utf8_at_call: u64,
+    priv fail_utf8_units: u64,
+    priv fail_raw_at_call: u64,
+    priv fail_raw_bytes: u64,
+}
+
+/// Returns a fresh sink with no recorded operations and no injected failures.
+priv fn SimConsoleWriteSink.new() -> SimConsoleWriteSink {
+    SimConsoleWriteSink {
+        ops: [],
+        utf8_calls: 0,
+        raw_calls: 0,
+        fail_utf8_at_call: 0,
+        fail_utf8_units: 0,
+        fail_raw_at_call: 0,
+        fail_raw_bytes: 0,
+    }
+}
+
+/// Records or fails one [[WinConsoleEmit]] against `sink`.
+priv fn SimConsoleWriteSink.emit(
+    mut sink: SimConsoleWriteSink,
+    op: WinConsoleEmit,
+    mut wrote: u64,
+) fails { std.os.Errno } {
+    match op {
+        .Utf8(text) => {
+            assert std.bytes.is_valid_utf8(text)
+            sink.utf8_calls += 1
+            if sink.fail_utf8_at_call == sink.utf8_calls {
+                wrote = win_console_bytes_written(text, sink.fail_utf8_units)
+                if wrote > 0 {
+                    let raw: [u8] = text
+                    let part = try {
+                        std.bytes.to_str(raw[..wrote])?
+                    } catch {
+                        std.Malformed => fail std.os.Errno { code: std.os.EINVAL },
+                    }
+                    sink.ops.push(.Utf8(move part))
+                }
+                fail std.os.Errno { code: std.os.EAGAIN }
+            }
+            wrote = text.len()
+            sink.ops.push(.Utf8(text.clone()))
+        },
+        .Raw(bytes) => {
+            sink.raw_calls += 1
+            if sink.fail_raw_at_call == sink.raw_calls {
+                wrote = std.num.min(sink.fail_raw_bytes, bytes.len())
+                if wrote > 0 {
+                    let part = std.bytes.Bytes.new()
+                    part.push_bytes(bytes[..wrote])
+                    sink.ops.push(.Raw(move part))
+                }
+                fail std.os.Errno { code: std.os.EIO }
+            }
+            wrote = bytes.len()
+            let copy = std.bytes.Bytes.new()
+            copy.push_bytes(bytes)
+            sink.ops.push(.Raw(move copy))
+        },
+    }
+}
+
+/// Runs the real production [[win_console_write_drive]] against `tbl` and `sink`.
+priv fn SimConsoleWriteSink.drive(
+    mut sink: SimConsoleWriteSink,
+    tbl: u64,
+    slot: WinConsoleWriteSlot,
+    h: u64,
+    bytes: [u8],
+    mut at: u64,
+) fails { std.os.Errno } requires at == 0 {
+    win_console_write_drive(tbl, slot, h, bytes, mut at) { op, mut wrote =>
+        SimConsoleWriteSink.emit(mut sink, op, mut wrote)?
+    }?
+}
+
+/// Reads `slot` from `tbl` while holding `slot`'s lock (matching the store contract).
+priv fn SimConsoleWriteSink.load_slot(tbl: u64, slot: WinConsoleWriteSlot) -> WinConsoleSpill {
+    win_console_write_lock(tbl, slot)
+    defer win_console_write_unlock(tbl, slot)
+    win_console_write_spill_load(tbl, slot)
+}
+
+/// Writes `st` to `slot` in `tbl` while holding `slot`'s lock (matching the store contract).
+priv fn SimConsoleWriteSink.store_slot(
+    tbl: u64,
+    slot: WinConsoleWriteSlot,
+    st: WinConsoleSpill,
+) {
+    win_console_write_lock(tbl, slot)
+    defer win_console_write_unlock(tbl, slot)
+    win_console_write_spill_store(tbl, slot, st)
+}
+
+priv fn SimConsoleWriteSink.join_utf8(sink: SimConsoleWriteSink) -> str {
+    let out = ""
+    for op in sink.ops {
+        if op is .Utf8(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn SimConsoleWriteSink.all_utf8(sink: SimConsoleWriteSink) -> bool {
+    for op in sink.ops {
+        if !(op is .Utf8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn SimConsoleWriteSink.op_is_utf8(sink: SimConsoleWriteSink, idx: u64, want: str) -> bool {
+    idx < sink.ops.len() && sink.ops[idx] is .Utf8(s) && s == want
+}
+
+priv fn SimConsoleWriteSink.op_is_raw(sink: SimConsoleWriteSink, idx: u64, want: [u8]) -> bool {
+    idx < sink.ops.len() && sink.ops[idx] is .Raw(b) && b.view_of().eq(want)
+}
+
+/// Reads the 3-state futex lock word (`0` free, `1` held, `2` contended) for `slot` in `tbl`.
+priv fn SimConsoleWriteSink.lock_word(tbl: u64, slot: WinConsoleWriteSlot) -> u32 {
+    let idx: u64 = match slot {
+        .Stdout => 0,
+        .Stderr => 1,
+        .Handle => 2,
+    }
+    console_write_test_lock_word(tbl, idx)
+}
+
+/// Waits up to 5 seconds until `cleared` is set or `slot`'s lock word becomes contended (`2`).
+/// Returns `true` when contention was observed before `cleared` or the timeout.
+priv fn SimConsoleWriteSink.wait_for_contention(
+    tbl: u64,
+    slot: WinConsoleWriteSlot,
+    cleared: std.sync.WaitFlag,
+) -> bool {
+    let deadline = std.rt.monotonic_ns() + 5_000_000_000
+    while std.rt.monotonic_ns() < deadline {
+        if cleared.is_set() {
+            return false
+        }
+        if SimConsoleWriteSink.lock_word(tbl, slot) == 2 {
+            return true
+        }
+        let _ = cleared.wait_timeout(1_000_000)
+    }
+    false
+}
+
+test "win_console_spill helpers validate handle ownership, clear unused lanes, and drop prefix" {
+    let empty = win_console_spill_empty()
+    assert empty.packed == 0
+    assert empty.handle == 0
+
+    let buf: [u8; 3] = [0xF0, 0x9F, 0x98]
+    let s1 = win_console_spill_from_bytes(42, buf[..1])
+    assert s1.packed == win_console_spill_pack(1, 0xF0, 0, 0)
+    assert s1.handle == 42
+
+    let s2 = win_console_spill_from_bytes(42, buf[..2])
+    assert s2.packed == win_console_spill_pack(2, 0xF0, 0x9F, 0)
+
+    let s3 = win_console_spill_from_bytes(42, buf[..3])
+    assert s3.packed == win_console_spill_pack(3, 0xF0, 0x9F, 0x98)
+
+    assert win_console_spill_from_bytes(0, buf[..1]) == empty
+    assert win_console_spill_from_bytes(42, b"") == empty
+    assert win_console_spill_from_bytes(42, b"abcd") == empty
+
+    assert win_console_spill_for_handle(s3, 42) == s3
+    assert win_console_spill_for_handle(s3, 99) == empty
+    assert win_console_spill_for_handle(s3, 0) == empty
+    assert win_console_spill_for_handle(WinConsoleSpill { packed: 0x0000_4100, handle: 42 }, 42)
+        == empty
+    assert win_console_spill_for_handle(WinConsoleSpill { packed: 4, handle: 42 }, 42) == empty
+
+    assert win_console_spill_drop(s3, 42, 0) == s3
+    assert win_console_spill_drop(s3, 42, 1)
+        == WinConsoleSpill { packed: win_console_spill_pack(2, 0x9F, 0x98, 0), handle: 42 }
+    assert win_console_spill_drop(s3, 42, 2)
+        == WinConsoleSpill { packed: win_console_spill_pack(1, 0x98, 0, 0), handle: 42 }
+    assert win_console_spill_drop(s3, 42, 3) == empty
+    assert win_console_spill_drop(s3, 42, 9) == empty
+    assert win_console_spill_drop(s3, 7, 1) == empty
+
+    // Shared ownership check also clears a spill when drained with a null handle.
+    let zero_st = WinConsoleSpill { packed: win_console_spill_pack(1, 0xE4, 0, 0), handle: 0 }
+    let drained_out = std.bytes.Bytes.new()
+    assert win_console_spill_drain(mut zero_st, 0, 1, mut drained_out) == 0
+    assert zero_st == empty
+    assert drained_out.len() == 0
+}
+
+test "win_console_write_drive reassembles every 2-, 3-, and 4-byte split and 1-byte stream" {
+    let ran = false
+    with_nosigpipe_test_table { tbl =>
+        ran = true
+        let empty = win_console_spill_empty()
+        let sample = "writer: é中😀 Ünïcödé done\n"
+        let raw: [u8] = sample
+
+        // Direct win_console_write_next checks on empty, valid, split, and repeated-lead slices.
+        let hold_st = win_console_spill_from_bytes(10, b"\xE4")
+        assert win_console_write_next(hold_st, b"", 0) is .Done
+        assert win_console_write_next(empty, b"ok", 0) == .WriteUtf8(2)
+        assert win_console_write_next(empty, b"\xC3\xA9\xE4", 0) == .WriteUtf8(2)
+        assert win_console_write_next(empty, b"\xE4\xE4", 0) == .WriteRaw(1)
+
+        // Whole valid slice emits in one Utf8 step with zero raw writes.
+        let whole_sink = SimConsoleWriteSink.new()
+        let whole_at: u64 = 0
+        whole_sink.drive(tbl, .Stdout, 10, raw, mut whole_at)?
+        assert whole_at == raw.len()
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+        assert whole_sink.utf8_calls == 1
+        assert whole_sink.raw_calls == 0
+        assert whole_sink.join_utf8() == sample
+
+        // Empty write leaves pending untouched.
+        SimConsoleWriteSink.store_slot(tbl, .Stdout, hold_st)
+        let empty_at: u64 = 0
+        whole_sink.drive(tbl, .Stdout, 10, b"", mut empty_at)?
+        assert empty_at == 0
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == hold_st
+        SimConsoleWriteSink.store_slot(tbl, .Stdout, empty)
+
+        // Issue #3470 exact split: "split: A é" + 0xE4, then 0xB8 0xAD + " Z\n".
+        let s = SimConsoleWriteSink.new()
+        let a = std.bytes.Bytes.new()
+        a.push_str("split: A é")
+        a.push_byte(0xE4)
+        let at1: u64 = 0
+        let at2: u64 = 0
+        s.drive(tbl, .Stdout, 10, a.view_of(), mut at1)?
+        assert at1 == a.len()
+        assert (SimConsoleWriteSink.load_slot(tbl, .Stdout).packed & 0xFF) == 1
+        s.drive(tbl, .Stdout, 10, b"\xB8\xAD Z\n", mut at2)?
+        assert at2 == 5
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+        assert s.all_utf8()
+        assert s.join_utf8() == "split: A é中 Z\n"
+
+        // Fixed chunk sizes 1..=12 (covering 1-byte-at-a-time and capacity-8 StdoutWriter).
+        for step in 1u64..13 {
+            let cs = SimConsoleWriteSink.new()
+            let off: u64 = 0
+            while off < raw.len() {
+                let end = std.num.min(off + step, raw.len())
+                let wrote: u64 = 0
+                cs.drive(tbl, .Stdout, 10, raw[off..end], mut wrote)?
+                assert wrote == end - off
+                off = end
+            }
+            assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+            assert cs.raw_calls == 0
+            assert cs.join_utf8() == sample
+        }
+
+        // Every single two-way cut across a 2-, 3-, and 4-byte scalar.
+        for scalar in ["é", "中", "😀"] {
+            let sb: [u8] = scalar
+            for cut in 1..sb.len() {
+                let ks = SimConsoleWriteSink.new()
+                let w1: u64 = 0
+                let w2: u64 = 0
+                ks.drive(tbl, .Stdout, 10, sb[..cut], mut w1)?
+                assert w1 == cut
+                assert (SimConsoleWriteSink.load_slot(tbl, .Stdout).packed & 0xFF).to_u64() == cut
+                assert ks.ops.len() == 0
+                ks.drive(tbl, .Stdout, 10, sb[cut..], mut w2)?
+                assert w2 == sb.len() - cut
+                assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+                assert ks.raw_calls == 0
+                assert ks.join_utf8() == scalar
+            }
+        }
+    }?
+    assert ran
+}
+
+test "win_console_write_drive isolates invalid bytes, overlongs, surrogates, and orphaned tails" {
+    let ran = false
+    with_nosigpipe_test_table { tbl =>
+        ran = true
+        let empty = win_console_spill_empty()
+
+        // Invalid leads, 2-/3-byte invalid prefixes, ASCII-followed, and full-length forms.
+        let bad_cases: [[u8]; 21] = [
+            b"\xC0",
+            b"\xC1",
+            b"\xF5",
+            b"\xFF",
+            b"\x80",
+            b"\xE0\x80",
+            b"\xE0\x9F",
+            b"\xED\xA0",
+            b"\xED\xBF",
+            b"\xF0\x8F",
+            b"\xF4\x90",
+            b"\xF0\x8F\x80",
+            b"\xF4\x90\x80",
+            b"\xE0\x80Z",
+            b"\xED\xA0Z",
+            b"\xF0\x8F\x80Z",
+            b"\xF4\x90\x80Z",
+            b"\xE0\x80\x80",
+            b"\xED\xA0\x80",
+            b"\xF0\x8F\x80\x80",
+            b"\xF4\x90\x80\x80",
+        ]
+        for bad in bad_cases {
+            let s = SimConsoleWriteSink.new()
+            let wrote: u64 = 0
+            s.drive(tbl, .Stdout, 10, bad, mut wrote)?
+            assert wrote == bad.len()
+            assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+            assert s.ops.len() == 1
+            assert s.utf8_calls == 0
+            assert s.op_is_raw(0, bad)
+
+            // Same invalid sequence after a valid ASCII prefix emits "A" as Utf8, bad as Raw.
+            let pref = std.bytes.Bytes.new()
+            pref.push_byte('A')
+            pref.push_bytes(bad)
+            let sp = SimConsoleWriteSink.new()
+            let wp: u64 = 0
+            sp.drive(tbl, .Stdout, 10, pref.view_of(), mut wp)?
+            assert wp == pref.len()
+            assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+            assert sp.ops.len() == 2
+            assert sp.op_is_utf8(0, "A")
+            assert sp.op_is_raw(1, bad)
+        }
+
+        // Long (>64 byte) ASCII prefix exercises validate_utf8's SIMD path before an invalid byte.
+        let long_buf = std.bytes.Bytes.new()
+        long_buf.resize(70, 'A')
+        long_buf.push_bytes(b"\xED\xA0Z\xC3\xA9")
+        let sl = SimConsoleWriteSink.new()
+        let wl: u64 = 0
+        sl.drive(tbl, .Stdout, 10, long_buf.view_of(), mut wl)?
+        assert wl == long_buf.len()
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+        assert sl.ops.len() == 3
+        assert sl.ops[0] is .Utf8(a_str) && a_str.len() == 70
+        assert sl.op_is_raw(1, b"\xED\xA0Z")
+        assert sl.op_is_utf8(2, "é")
+
+        // Non-ASCII SIMD validation boundaries (leading 3-byte scalar enters validate_utf8's
+        // Keiser-Lemire loop; invalid/truncated sequences straddle 35/66/67 and 64-byte blocks).
+        for pad in [30u64, 61, 62, 63] {
+            let simd_buf = std.bytes.Bytes.new()
+            simd_buf.push_str("中")
+            for _ in 0..pad {
+                simd_buf.push_byte('A')
+            }
+            simd_buf.push_bytes(b"\xED\xA0\x80")
+            for _ in 0..62u64 {
+                simd_buf.push_byte('A')
+            }
+            let ss = SimConsoleWriteSink.new()
+            let ws: u64 = 0
+            ss.drive(tbl, .Stdout, 10, simd_buf.view_of(), mut ws)?
+            assert ws == simd_buf.len()
+            assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+            assert ss.ops.len() == 2
+            assert ss.ops[0] is .Utf8(head_s) && head_s.len() == 3 + pad
+            assert ss.ops[1] is .Raw(tail_b) && tail_b.len() == 65
+        }
+        // Incomplete lead ending a 64-byte SIMD block followed by an all-ASCII 64-byte block.
+        let carry_buf = std.bytes.Bytes.new()
+        carry_buf.push_str("中")
+        for _ in 0..63u64 {
+            carry_buf.push_byte('A')
+        }
+        carry_buf.push_byte(0xE4)
+        for _ in 0..64u64 {
+            carry_buf.push_byte('A')
+        }
+        let sc = SimConsoleWriteSink.new()
+        let wc: u64 = 0
+        sc.drive(tbl, .Stdout, 10, carry_buf.view_of(), mut wc)?
+        assert wc == carry_buf.len()
+        assert sc.ops.len() == 2
+        assert sc.ops[0] is .Utf8(ch) && ch.len() == 66
+        assert sc.ops[1] is .Raw(ct) && ct.len() == 65
+
+        // >U+10FFFF across the 64-byte block boundary and truncated 4-byte prefix at length 67.
+        let hi_buf = std.bytes.Bytes.new()
+        hi_buf.push_str("中")
+        for _ in 0..63u64 {
+            hi_buf.push_byte('A')
+        }
+        hi_buf.push_bytes(b"\xF4\x90\x80\x80")
+        for _ in 0..61u64 {
+            hi_buf.push_byte('A')
+        }
+        let sh = SimConsoleWriteSink.new()
+        let wh: u64 = 0
+        sh.drive(tbl, .Stdout, 10, hi_buf.view_of(), mut wh)?
+        assert wh == hi_buf.len()
+        assert sh.ops.len() == 2
+        assert sh.ops[0] is .Utf8(hh) && hh.len() == 66
+        assert sh.ops[1] is .Raw(ht) && ht.len() == 65
+
+        let trunc_buf = std.bytes.Bytes.new()
+        trunc_buf.push_str("中")
+        for _ in 0..61u64 {
+            trunc_buf.push_byte('A')
+        }
+        trunc_buf.push_bytes(b"\xF0\x9F\x98")
+        let st_sink = SimConsoleWriteSink.new()
+        let wt: u64 = 0
+        st_sink.drive(tbl, .Stdout, 10, trunc_buf.view_of(), mut wt)?
+        assert wt == 67
+        assert st_sink.ops.len() == 1
+        assert st_sink.ops[0] is .Utf8(th) && th.len() == 64
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout)
+            == win_console_spill_from_bytes(10, b"\xF0\x9F\x98")
+        SimConsoleWriteSink.store_slot(tbl, .Stdout, empty)
+
+        // Valid 2- and 3-byte RFC 3629 boundary prefixes are stashed.
+        let ok_prefixes: [[u8]; 6] = [
+            b"\xE0\xA0",
+            b"\xED\x9F",
+            b"\xF0\x90",
+            b"\xF4\x8F",
+            b"\xF0\x90\x80",
+            b"\xF4\x8F\xBF",
+        ]
+        for ok_pfx in ok_prefixes {
+            SimConsoleWriteSink.store_slot(tbl, .Stdout, empty)
+            let s = SimConsoleWriteSink.new()
+            let wrote: u64 = 0
+            s.drive(tbl, .Stdout, 10, ok_pfx, mut wrote)?
+            assert wrote == ok_pfx.len()
+            let pfx_len = (SimConsoleWriteSink.load_slot(tbl, .Stdout).packed & 0xFF).to_u64()
+            assert pfx_len == ok_pfx.len()
+            assert s.ops.len() == 0
+        }
+        SimConsoleWriteSink.store_slot(tbl, .Stdout, empty)
+
+        // Split overlong (0xE0 then 0x80 "Z") and split surrogate (0xED then 0xA0 0x80) emit raw.
+        let s1 = SimConsoleWriteSink.new()
+        let w: u64 = 0
+        s1.drive(tbl, .Stdout, 10, b"\xE0", mut w)?
+        w = 0
+        s1.drive(tbl, .Stdout, 10, b"\x80Z", mut w)?
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+        assert s1.ops.len() == 2
+        assert s1.op_is_raw(0, b"\xE0")
+        assert s1.op_is_raw(1, b"\x80Z")
+
+        let s2 = SimConsoleWriteSink.new()
+        w = 0
+        s2.drive(tbl, .Stdout, 10, b"\xED", mut w)?
+        w = 0
+        s2.drive(tbl, .Stdout, 10, b"\xA0\x80", mut w)?
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+        assert s2.utf8_calls == 0
+        assert s2.ops.len() == 2
+        assert s2.op_is_raw(0, b"\xED")
+        assert s2.op_is_raw(1, b"\xA0\x80")
+
+        // Alternating invalid + ASCII coalesces into one Raw call; valid multi-byte resumes Utf8.
+        let s_mix = SimConsoleWriteSink.new()
+        w = 0
+        s_mix.drive(tbl, .Stdout, 10, b"\xFFa\xFFb\xFF\xC3\xA9", mut w)?
+        assert s_mix.ops.len() == 2
+        assert s_mix.op_is_raw(0, b"\xFFa\xFFb\xFF")
+        assert s_mix.op_is_utf8(1, "é")
+
+        // Orphaned 0xE4 followed by ASCII, valid 中, and single-write "\xE4\xE4".
+        let s3 = SimConsoleWriteSink.new()
+        w = 0
+        s3.drive(tbl, .Stdout, 10, b"\xE4", mut w)?
+        w = 0
+        s3.drive(tbl, .Stdout, 10, b"Z", mut w)?
+        w = 0
+        s3.drive(tbl, .Stdout, 10, b"\xE4", mut w)?
+        w = 0
+        s3.drive(tbl, .Stdout, 10, b"\xE4\xB8\xAD", mut w)?
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+        assert s3.op_is_raw(0, b"\xE4")
+        assert s3.op_is_utf8(1, "Z")
+        assert s3.op_is_raw(2, b"\xE4")
+        assert s3.op_is_utf8(3, "中")
+
+        let s_dup = SimConsoleWriteSink.new()
+        w = 0
+        s_dup.drive(tbl, .Stdout, 10, b"\xE4\xE4", mut w)?
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout)
+            == win_console_spill_from_bytes(10, b"\xE4")
+        assert s_dup.ops.len() == 1
+        assert s_dup.op_is_raw(0, b"\xE4")
+        SimConsoleWriteSink.store_slot(tbl, .Stdout, empty)
+
+        // Interior invalid byte keeps valid UTF-8 and stashes trailing lead.
+        let s4 = SimConsoleWriteSink.new()
+        w = 0
+        s4.drive(tbl, .Stdout, 10, b"\xC3\xA9\xFF\xE4", mut w)?
+        assert (SimConsoleWriteSink.load_slot(tbl, .Stdout).packed & 0xFF) == 1
+        w = 0
+        s4.drive(tbl, .Stdout, 10, b"\xB8\xAD", mut w)?
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+        assert s4.op_is_utf8(0, "é")
+        assert s4.op_is_raw(1, b"\xFF")
+        assert s4.op_is_utf8(2, "中")
+
+        // Handle switch drops stale pending bytes without leaking them, even if the write fails.
+        let s6 = SimConsoleWriteSink.new()
+        w = 0
+        s6.drive(tbl, .Stdout, 10, b"\xE4", mut w)?
+        s6.fail_utf8_at_call = 1
+        w = 0
+        let r6 = try s6.drive(tbl, .Stdout, 20, "ok", mut w)
+        assert r6 is .Err
+        assert w == 0
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+        assert s6.raw_calls == 0
+    }?
+    assert ran
+}
+
+test "win_console_write_drive reports exact progress and preserves retry state on failure" {
+    let ran = false
+    with_nosigpipe_test_table { tbl =>
+        ran = true
+        let empty = win_console_spill_empty()
+
+        // Empty-slot partial failure leaves spill empty and reports only "é" (2 bytes).
+        let s0 = SimConsoleWriteSink.new()
+        s0.fail_utf8_at_call = 1
+        s0.fail_utf8_units = 1
+        let at0: u64 = 0
+        let r0 = try s0.drive(tbl, .Stdout, 10, b"\xC3\xA9\xE4\xB8\xAD\xE4", mut at0)
+        assert r0 is .Err
+        assert at0 == 2
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+
+        // Failed WritePendingScalar (mid-surrogate) keeps pending intact and reports written == 0.
+        let s1 = SimConsoleWriteSink.new()
+        let p1 = win_console_spill_from_bytes(10, b"\xF0\x9F")
+        SimConsoleWriteSink.store_slot(tbl, .Stdout, p1)
+        s1.fail_utf8_at_call = 1
+        s1.fail_utf8_units = 1
+        let at1: u64 = 0
+        let r1 = try s1.drive(tbl, .Stdout, 10, b"\x98\x80!", mut at1)
+        assert r1 is .Err
+        assert at1 == 0
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == p1
+        s1.fail_utf8_at_call = 0
+        s1.drive(tbl, .Stdout, 10, b"\x98\x80!", mut at1)?
+        assert at1 == 3
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+        assert s1.join_utf8() == "😀!"
+
+        // If an emitter accepts the entire pending scalar and still fails, clear spill and advance
+        // so a retry does not emit the scalar twice.
+        let s1_full = SimConsoleWriteSink.new()
+        SimConsoleWriteSink.store_slot(tbl, .Stdout, p1)
+        s1_full.fail_utf8_at_call = 1
+        s1_full.fail_utf8_units = 2
+        let at1_full: u64 = 0
+        let r1_full = try s1_full.drive(tbl, .Stdout, 10, b"\x98\x80!", mut at1_full)
+        assert r1_full is .Err
+        assert at1_full == 2
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+        s1_full.fail_utf8_at_call = 0
+        let at1_rest: u64 = 0
+        s1_full.drive(tbl, .Stdout, 10, b"!", mut at1_rest)?
+        assert at1_rest == 1
+        assert s1_full.join_utf8() == "😀!"
+
+        // Partial FlushPendingRaw (1 of 2 bytes) drops only the written byte; retry sends the rest.
+        let s2 = SimConsoleWriteSink.new()
+        SimConsoleWriteSink.store_slot(
+            tbl,
+            .Stdout,
+            win_console_spill_from_bytes(10, b"\xE4\xB8"),
+        )
+        s2.fail_raw_at_call = 1
+        s2.fail_raw_bytes = 1
+        let at2: u64 = 0
+        let r2 = try s2.drive(tbl, .Stdout, 10, "Z", mut at2)
+        assert r2 is .Err
+        assert at2 == 0
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout)
+            == win_console_spill_from_bytes(10, b"\xB8")
+        s2.fail_raw_at_call = 0
+        s2.drive(tbl, .Stdout, 10, "Z", mut at2)?
+        assert at2 == 1
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+        assert s2.op_is_raw(0, b"\xE4")
+        assert s2.op_is_raw(1, b"\xB8")
+        assert s2.op_is_utf8(2, "Z")
+
+        // FlushPendingRaw succeeds, then WriteUtf8 fails: spill is cleared, retry skips 0xE4.
+        let sf = SimConsoleWriteSink.new()
+        SimConsoleWriteSink.store_slot(tbl, .Stdout, win_console_spill_from_bytes(10, b"\xE4"))
+        sf.fail_utf8_at_call = 1
+        sf.fail_utf8_units = 0
+        let atf: u64 = 0
+        let rf = try sf.drive(tbl, .Stdout, 10, "Z", mut atf)
+        assert rf is .Err
+        assert atf == 0
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+        sf.fail_utf8_at_call = 0
+        sf.drive(tbl, .Stdout, 10, "Z", mut atf)?
+        assert sf.raw_calls == 1
+        assert sf.op_is_raw(0, b"\xE4")
+        assert sf.op_is_utf8(1, "Z")
+
+        // WritePendingScalar succeeds, then WriteUtf8 fails after "é": retry sends only "B".
+        let s3 = SimConsoleWriteSink.new()
+        SimConsoleWriteSink.store_slot(tbl, .Stdout, win_console_spill_from_bytes(10, b"\xE4"))
+        s3.fail_utf8_at_call = 2
+        s3.fail_utf8_units = 1
+        let payload = b"\xB8\xAD\xC3\xA9B"
+        let at3: u64 = 0
+        let r3 = try s3.drive(tbl, .Stdout, 10, payload, mut at3)
+        assert r3 is .Err
+        assert at3 == 4
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+        s3.fail_utf8_at_call = 0
+        let at3_retry: u64 = 0
+        s3.drive(tbl, .Stdout, 10, payload[at3..], mut at3_retry)?
+        assert at3_retry == 1
+        assert s3.join_utf8() == "中éB"
+
+        // Partial WriteRaw failure (2 of 4 bytes) reports exact progress; retry sends remaining 2.
+        let sr = SimConsoleWriteSink.new()
+        sr.fail_raw_at_call = 1
+        sr.fail_raw_bytes = 2
+        let raw_payload = b"\xFF\xFE\xFD\xFC"
+        let atr: u64 = 0
+        let rr = try sr.drive(tbl, .Stdout, 10, raw_payload, mut atr)
+        assert rr is .Err
+        assert atr == 2
+        sr.fail_raw_at_call = 0
+        let atr_retry: u64 = 0
+        sr.drive(tbl, .Stdout, 10, raw_payload[atr..], mut atr_retry)?
+        assert atr_retry == 2
+        assert sr.op_is_raw(0, b"\xFF\xFE")
+        assert sr.op_is_raw(1, b"\xFD\xFC")
+
+        // 32 KiB (16384 UTF-16 code units) surrogate-pair chunk boundary never splits a pair.
+        let units = Vec.filled<u16>(WIN_CONSOLE_CHUNK_WCHARS + 2, 'A')
+        units[WIN_CONSOLE_CHUNK_WCHARS - 1] = 0xD83D
+        units[WIN_CONSOLE_CHUNK_WCHARS] = 0xDE00
+        units[WIN_CONSOLE_CHUNK_WCHARS + 1] = 'Z'
+        let first = win_console_chunk_len(
+            units.view_of(),
+            0,
+            units.len(),
+            WIN_CONSOLE_CHUNK_WCHARS,
+        )
+        assert first == WIN_CONSOLE_CHUNK_WCHARS - 1
+        let second = win_console_chunk_len(
+            units.view_of(),
+            first,
+            units.len(),
+            WIN_CONSOLE_CHUNK_WCHARS,
+        )
+        assert second == 3
+    }?
+    assert ran
+}
+
+test "signal table isolates console spill slots and clears stale non-console handles" {
+    let ran = false
+    with_nosigpipe_test_table { tbl =>
+        ran = true
+        let empty = win_console_spill_empty()
+        let read_st = win_console_spill_from_bytes(0x100, b"\xC3")
+        let out_st = win_console_spill_from_bytes(0x200, b"\xE4")
+        let err_st = win_console_spill_from_bytes(0x200, b"\xF0\x9F")
+        let hnd_st = win_console_spill_from_bytes(0x300, b"\xE2\x82")
+
+        win_console_spill_store(tbl, read_st)
+        SimConsoleWriteSink.store_slot(tbl, .Stdout, out_st)
+        assert win_console_write_spill_peek_packed(tbl, .Stdout) == out_st.packed
+        assert SimConsoleWriteSink.load_slot(tbl, .Stderr) == empty
+        assert SimConsoleWriteSink.load_slot(tbl, .Handle) == empty
+
+        // Stdout and Stderr stay isolated even when sharing the exact same Win32 handle value.
+        SimConsoleWriteSink.store_slot(tbl, .Stderr, err_st)
+        SimConsoleWriteSink.store_slot(tbl, .Handle, hnd_st)
+        assert win_console_spill_load(tbl) == read_st
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == out_st
+        assert SimConsoleWriteSink.load_slot(tbl, .Stderr) == err_st
+        assert SimConsoleWriteSink.load_slot(tbl, .Handle) == hnd_st
+
+        // Stdout and Stderr clear unconditionally on a non-console handle (even a different one).
+        win_console_write_clear_stale_in(tbl, .Stdout, 0x999)
+        assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+        assert SimConsoleWriteSink.load_slot(tbl, .Stderr) == err_st
+        win_console_write_clear_stale_in(tbl, .Stderr, 0x200)
+        assert SimConsoleWriteSink.load_slot(tbl, .Stderr) == empty
+
+        // Handle preserves another console's spill on unrelated non-console writes (the concurrent
+        // test below verifies this skips the slot lock), and clears on reuse of the same handle.
+        assert win_console_write_spill_peek_packed(tbl, .Handle) == hnd_st.packed
+        assert win_console_write_spill_peek_handle(tbl, .Handle) == 0x300
+        win_console_write_clear_stale_in(tbl, .Handle, 0x999)
+        assert SimConsoleWriteSink.load_slot(tbl, .Handle) == hnd_st
+        win_console_write_clear_stale_in(tbl, .Handle, 0x300)
+        assert SimConsoleWriteSink.load_slot(tbl, .Handle) == empty
+
+        // Handle leaves a `packed == 0` entry untouched even when `handle` matches `h` (the
+        // concurrent test below verifies this also returns without taking the slot lock).
+        let zero_packed = WinConsoleSpill { packed: 0, handle: 0x200 }
+        SimConsoleWriteSink.store_slot(tbl, .Handle, zero_packed)
+        win_console_write_clear_stale_in(tbl, .Handle, 0x200)
+        assert SimConsoleWriteSink.load_slot(tbl, .Handle) == zero_packed
+        assert win_console_spill_load(tbl) == read_st
+    }
+    assert ran
+}
+
+test "standard-stream locked clear skips the empty peek and prevents splicing across reconnect" {
+    let ran = false
+    with_nosigpipe_test_table { tbl =>
+        ran = true
+        let empty = win_console_spill_empty()
+        let zero_packed = WinConsoleSpill { packed: 0, handle: 0x200 }
+        let hnd_st = win_console_spill_from_bytes(0x300, b"\xE2\x82")
+        SimConsoleWriteSink.store_slot(tbl, .Handle, hnd_st)
+
+        // Direct locked clear (shared by disconnect and redirect) clears both a pending tail and a
+        // `packed == 0` entry, proving the unlocked empty-slot shortcut is skipped.
+        for slot in [WinConsoleWriteSlot.Stdout, .Stderr] {
+            let sink = SimConsoleWriteSink.new()
+            let w1: u64 = 0
+            sink.drive(tbl, slot, 0x200, b"\xE4", mut w1)?
+            assert w1 == 1
+            win_console_write_clear_slot_in(tbl, slot)
+            assert SimConsoleWriteSink.load_slot(tbl, slot) == empty
+            assert SimConsoleWriteSink.load_slot(tbl, .Handle) == hnd_st
+
+            let w2: u64 = 0
+            sink.drive(tbl, slot, 0x200, b"\xB8\xAD", mut w2)?
+            assert w2 == 2
+            assert sink.utf8_calls == 0
+            assert sink.ops.len() == 1
+            assert sink.op_is_raw(0, b"\xB8\xAD")
+
+            SimConsoleWriteSink.store_slot(tbl, slot, zero_packed)
+            win_console_write_clear_slot_in(tbl, slot)
+            assert SimConsoleWriteSink.load_slot(tbl, slot) == empty
+        }
+
+        // Redirected pipe, null, and invalid handles all route `.Stdout`/`.Stderr` through the same
+        // locked clear while leaving an unrelated `.Handle` spill intact.
+        for non_console_h in [0x999u64, 0, WIN_INVALID_HANDLE] {
+            for slot in [WinConsoleWriteSlot.Stdout, .Stderr] {
+                SimConsoleWriteSink.store_slot(tbl, slot, zero_packed)
+                win_console_write_clear_stale_in(tbl, slot, non_console_h)
+                assert SimConsoleWriteSink.load_slot(tbl, slot) == empty
+
+                let sink = SimConsoleWriteSink.new()
+                let w1: u64 = 0
+                sink.drive(tbl, slot, 0x200, b"\xE4", mut w1)?
+                assert w1 == 1
+                win_console_write_clear_stale_in(tbl, slot, non_console_h)
+                assert SimConsoleWriteSink.load_slot(tbl, slot) == empty
+                assert SimConsoleWriteSink.load_slot(tbl, .Handle) == hnd_st
+
+                let w2: u64 = 0
+                sink.drive(tbl, slot, 0x200, b"\xB8\xAD", mut w2)?
+                assert w2 == 2
+                assert sink.utf8_calls == 0
+                assert sink.ops.len() == 1
+                assert sink.op_is_raw(0, b"\xB8\xAD")
+            }
+            win_console_write_clear_stale_in(tbl, .Handle, non_console_h)
+            assert SimConsoleWriteSink.load_slot(tbl, .Handle) == hnd_st
+        }
+    }?
+    assert ran
+}
+
+test "redirected standard-stream clear waits for an in-flight console writer" {
+    if std.os.target() is .Wasm || std.rt.fibers_active() {
+        return
+    }
+    let ran = false
+    provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        with_nosigpipe_test_table { tbl =>
+            ran = true
+            let empty = win_console_spill_empty()
+            for slot in [WinConsoleWriteSlot.Stdout, .Stderr] {
+                let entered = std.sync.WaitFlag.new()
+                defer entered.close()
+                let cleared = std.sync.WaitFlag.new()
+                defer cleared.close()
+                let sink = SimConsoleWriteSink.new()
+                let w1: u64 = 0
+                let packed_while_held: u32 = std.u32.MAX
+                let contended = false
+                let cleared_while_held = false
+                let drive_ok = false
+                let peer_ok = false
+
+                scope {
+                    // `OffPoolTasks` runs the peer on a dedicated OS thread even when
+                    // `BLOOD_THREADS=1`, and the bounded wait prevents hanging on failure.
+                    let peer = fork {
+                        if entered.wait_timeout(5_000_000_000) {
+                            win_console_write_clear_stale_in(tbl, slot, 0x999)
+                            cleared.notify_all()
+                        }
+                    }
+                    let drive_res = try win_console_write_drive(
+                        tbl,
+                        slot,
+                        0x200,
+                        b"A\xE4",
+                        mut w1,
+                    ) { op, mut wrote =>
+                        SimConsoleWriteSink.emit(mut sink, op, mut wrote)?
+                        packed_while_held = win_console_write_spill_peek_packed(tbl, slot)
+                        entered.notify_all()
+                        contended = SimConsoleWriteSink.wait_for_contention(tbl, slot, cleared)
+                        cleared_while_held = cleared.is_set()
+                    }
+                    entered.notify_all()
+                    drive_ok = drive_res is .Ok
+                    peer_ok = std.tasks.Task.join(move peer) is .Ok
+                }
+
+                assert drive_ok
+                assert peer_ok
+                assert w1 == 2
+                assert packed_while_held == 0
+                assert !cleared_while_held
+                assert contended
+                assert cleared.is_set()
+                assert SimConsoleWriteSink.load_slot(tbl, slot) == empty
+
+                let w2: u64 = 0
+                sink.drive(tbl, slot, 0x200, b"\xB8\xAD", mut w2)?
+                assert w2 == 2
+                assert sink.ops.len() == 2
+                assert sink.op_is_utf8(0, "A")
+                assert sink.op_is_raw(1, b"\xB8\xAD")
+            }
+
+            // `.Handle` skips locking on `packed == 0` (even when `handle` matches `h`) and on an
+            // unrelated handle; run each clear on a peer and unlock before joining so a regression
+            // fails instead of deadlocking on the non-reentrant slot lock.
+            let skip_cases: [(WinConsoleSpill, u64); 2] = [
+                (WinConsoleSpill { packed: 0, handle: 0x200 }, 0x200),
+                (win_console_spill_from_bytes(0x300, b"\xE2\x82"), 0x999),
+            ]
+            for (seed, clear_h) in skip_cases {
+                SimConsoleWriteSink.store_slot(tbl, .Handle, seed)
+                let hnd_entered = std.sync.WaitFlag.new()
+                defer hnd_entered.close()
+                let hnd_cleared = std.sync.WaitFlag.new()
+                defer hnd_cleared.close()
+                let hnd_contended = false
+                let hnd_cleared_while_held = false
+                let hnd_peer_ok = false
+                scope {
+                    let peer = fork {
+                        if hnd_entered.wait_timeout(5_000_000_000) {
+                            win_console_write_clear_stale_in(tbl, .Handle, clear_h)
+                            hnd_cleared.notify_all()
+                        }
+                    }
+                    {
+                        win_console_write_lock(tbl, .Handle)
+                        defer win_console_write_unlock(tbl, .Handle)
+                        hnd_entered.notify_all()
+                        hnd_contended = SimConsoleWriteSink.wait_for_contention(
+                            tbl,
+                            .Handle,
+                            hnd_cleared,
+                        )
+                        hnd_cleared_while_held = hnd_cleared.is_set()
+                    }
+                    hnd_peer_ok = std.tasks.Task.join(move peer) is .Ok
+                }
+                assert hnd_peer_ok
+                assert !hnd_contended
+                assert hnd_cleared_while_held
+                assert SimConsoleWriteSink.load_slot(tbl, .Handle) == seed
+            }
+        }?
+    }
+    assert ran
+}
+
+test "win_write_handle_slot clears standard-stream spill on null and invalid handles" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    let tbl = win_console_table_get()
+    let saved_out = SimConsoleWriteSink.load_slot(tbl, .Stdout)
+    let saved_err = SimConsoleWriteSink.load_slot(tbl, .Stderr)
+    let saved_hnd = SimConsoleWriteSink.load_slot(tbl, .Handle)
+    defer {
+        SimConsoleWriteSink.store_slot(tbl, .Stdout, saved_out)
+        SimConsoleWriteSink.store_slot(tbl, .Stderr, saved_err)
+        SimConsoleWriteSink.store_slot(tbl, .Handle, saved_hnd)
+    }
+    let empty = win_console_spill_empty()
+    let hnd_st = win_console_spill_from_bytes(0x300, b"\xE2\x82")
+    SimConsoleWriteSink.store_slot(tbl, .Stdout, empty)
+    SimConsoleWriteSink.store_slot(tbl, .Stderr, empty)
+    SimConsoleWriteSink.store_slot(tbl, .Handle, hnd_st)
+
+    for bad_h in [0u64, WIN_INVALID_HANDLE] {
+        for slot in [WinConsoleWriteSlot.Stdout, .Stderr] {
+            let sink = SimConsoleWriteSink.new()
+            let w1: u64 = 0
+            sink.drive(tbl, slot, 0x200, b"\xE4", mut w1)?
+            let bad_at: u64 = 0
+            let err: i32 = try {
+                win_write_handle_slot(slot, bad_h, b"x", mut bad_at)?
+                0
+            } catch {
+                std.os.Errno { code } => code,
+            }
+            assert err == std.os.EBADF
+            assert bad_at == 0
+            assert SimConsoleWriteSink.load_slot(tbl, slot) == empty
+            let w2: u64 = 0
+            sink.drive(tbl, slot, 0x200, b"\xB8\xAD", mut w2)?
+            assert sink.utf8_calls == 0
+            assert sink.ops.len() == 1
+            assert sink.op_is_raw(0, b"\xB8\xAD")
+        }
+        let hnd_at: u64 = 0
+        let hnd_err: i32 = try {
+            win_write_handle_slot(.Handle, bad_h, b"x", mut hnd_at)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        assert hnd_err == std.os.EBADF
+        assert hnd_at == 0
+        assert SimConsoleWriteSink.load_slot(tbl, .Handle) == hnd_st
+    }
+
+    // Also exercise win_write_std_progress when GetStdHandle returns null via SetStdHandle,
+    // restoring stdout before any assertion can report a failure.
+    let orig_stdout = provide { std.rt.WinKernelSys } {
+        std.rt.WinKernelSys.get_std_handle(WIN_STD_OUTPUT_HANDLE)
+    }
+    let sink = SimConsoleWriteSink.new()
+    let w1: u64 = 0
+    sink.drive(tbl, .Stdout, 0x200, b"\xE4", mut w1)?
+    let unset_ok: i32 = 0
+    let restore_ok: i32 = 0
+    let std_at: u64 = 0
+    let std_err: i32 = 0
+    {
+        defer {
+            restore_ok = provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.set_std_handle(WIN_STD_OUTPUT_HANDLE, orig_stdout)
+            }
+        }
+        unset_ok = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.set_std_handle(WIN_STD_OUTPUT_HANDLE, .None)
+        }
+        if unset_ok != 0 {
+            std_err = try {
+                win_write_std_progress(1, b"x", mut std_at)?
+                0
+            } catch {
+                std.os.Errno { code } => code,
+            }
+        }
+    }
+    let restored_stdout = provide { std.rt.WinKernelSys } {
+        std.rt.WinKernelSys.get_std_handle(WIN_STD_OUTPUT_HANDLE)
+    }
+    assert restore_ok != 0
+    assert std.rt.win_opt_ptr_raw(restored_stdout) == std.rt.win_opt_ptr_raw(orig_stdout)
+    assert unset_ok != 0
+    assert std_err == std.os.EBADF
+    assert std_at == 0
+    assert SimConsoleWriteSink.load_slot(tbl, .Stdout) == empty
+    let w2: u64 = 0
+    sink.drive(tbl, .Stdout, 0x200, b"\xB8\xAD", mut w2)?
+    assert sink.utf8_calls == 0
+    assert sink.ops.len() == 1
+    assert sink.op_is_raw(0, b"\xB8\xAD")
+}
+
+namespace std.sys
+
+/// Reads the 3-state futex lock word (`0` free, `1` held, `2` contended) for write slot `slot_idx`.
+priv fn std.console_write_test_lock_word(
+    tbl: u64,
+    slot_idx: u64,
+) -> u32 requires slot_idx < SIG_TBL_WIN_CONSOLE_OUT_SLOTS {
+    let base = tbl + SIG_TBL_WIN_CONSOLE_OUT + (slot_idx * SIG_TBL_WIN_CONSOLE_OUT_SLOT_BYTES)
+    std.rt.atomic_load_at<u32>(base + SIG_TBL_WIN_CONSOLE_OUT_LOCK, .Acquire)
+}

@@ -1,0 +1,1070 @@
+/// The interactive view, borderless and flush in the house style of `apps/bdu`: the first line is
+/// the dim lowercase column names with the sorted one lit, rows run edge to edge with numbers
+/// coloured by intensity and a tinted selection with a `▍` marker in cell 0, and the last line is
+/// the footer: key hints, the kept filter, the machine's totals where they fit and the position,
+/// or in turn the filter prompt, the signal picker or the last result. `Ui` holds the state,
+/// `Ui.on_event` turns a key into an `Act` and `paint` draws a `terminal.Grid`; both are pure, so
+/// the tests drive them headless. `run_tui` is the loop over `terminal.Host`.
+namespace bpm
+
+/// What is open over the list.
+@derive(Copy, std.Eq, std.Show)
+pub enum Modal {
+    None,
+    /// Typing a filter: keys edit `ViewOpts.filter`.
+    Filter,
+    /// Choosing a signal for `pid`, which started at `start` when the picker opened; `choice`
+    /// indexes `procs.SIGNALS`. A pid whose start differs is another process.
+    Signal { pid: u32, start: procs.StartTime, choice: u64 },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Tone { Info, Error }
+
+/// Whether the detail pane is open under the list.
+@derive(Copy, std.Eq, std.Show)
+pub enum Pane { List, Detail }
+
+/// Rows the detail section takes, its rule included, and the least height that still shows it.
+pub const DETAIL_ROWS: u64 = 9
+priv const DETAIL_MIN_HEIGHT: u64 = 20
+/// The first list row: only the column names sit above it.
+pub const LIST_TOP: u64 = 1
+priv const MIN_COLS: u64 = 40
+priv const MIN_ROWS: u64 = 8
+priv const SIGNAL_NAME_CAP: u64 = 20
+priv const SIGNAL_NAME_MIN_WITH_ALL: u64 = 4
+priv const SIGNAL_NAME_MIN_WITH_POS: u64 = 8
+priv const SIGNAL_CONFIRM_HINT: str = "y/n"
+
+/// What a key asks the loop to do beyond repainting.
+@derive(Copy, std.Eq, std.Show)
+pub enum Act { Stay, Quit, Send { pid: u32, start: procs.StartTime, sig: procs.Signal } }
+
+pub struct Ui {
+    view: ViewOpts,
+    rows: Vec<procs.Row> = [],
+    kernel_count: u64 = 0,
+    pid_index: Map<u32, u64> = Map.new(),
+    lines: Vec<Line> = [],
+    totals: procs.Totals = procs.Totals { cpu_tenths: 0, mem_used: 0, mem_total: 0 },
+    load: Option<(u64, u64, u64)> = .None,
+    cursor: u64 = 0,
+    scroll: u64 = 0,
+    /// The process the user moved to: the cursor follows it across refreshes and re-sorts.
+    /// `None` until a key moves the cursor (and again after Home): the cursor stays on top.
+    sel: Option<u32> = .None,
+    modal: Modal = .None,
+    status: Option<(str, Tone)> = .None,
+    width: u64 = 80,
+    height: u64 = 24,
+    pane: Pane = .List,
+    /// The detail last fetched, and for which pid; the loop fills it.
+    detail: Option<(u32, procs.Detail)> = .None,
+    pal: Palette = palette_dark(),
+    /// This user's home directory, shown as `~` in commands.
+    home: str = "",
+}
+
+/// Whether the detail pane is open and the window is tall enough to show it.
+pub fn Ui.detail_shown(u: Ui) -> bool { u.pane is .Detail && u.height >= DETAIL_MIN_HEIGHT }
+
+/// The pid the detail pane wants and does not have yet.
+pub fn Ui.detail_wanted(u: Ui) -> Option<u32> {
+    if !u.detail_shown() { return .None }
+    let .Some(pid) = u.cursor_pid() else { return .None }
+    match u.detail { .Some(d) => { let (have, _) = d; if have == pid { .None } else { .Some(pid) } }, .None => .Some(pid) }
+}
+
+/// The rows of the list area: the screen minus the header block, the footer and any detail.
+pub fn Ui.page(u: Ui) -> u64 {
+    let used: u64 = LIST_TOP + 1 + (if u.detail_shown() { DETAIL_ROWS } else { 0 })
+    if u.height > used { u.height - used } else { 1 }
+}
+
+priv fn ui_follow(mut u: Ui) {
+    let page: u64 = u.page()
+    if u.cursor < u.scroll { u.scroll = u.cursor }
+    if u.cursor >= u.scroll + page { u.scroll = u.cursor + 1 - page }
+    let n: u64 = u.lines.len()
+    if n <= page { u.scroll = 0 } else if u.scroll > n - page { u.scroll = n - page }
+}
+
+/// The pid under the cursor.
+pub fn Ui.cursor_pid(u: Ui) -> Option<u32> {
+    if u.cursor < u.lines.len() { .Some(u.rows[u.lines[u.cursor].row].pid) } else { .None }
+}
+
+/// Moves the cursor to line `k` and pins the process there.
+priv fn ui_pin(mut u: Ui, k: u64) {
+    u.cursor = k
+    u.sel = u.cursor_pid()
+    ui_follow(mut u)
+}
+
+/// Re-runs `arrange` and puts the cursor back on the selected pid, or as near its old place
+/// as the list now allows.
+pub fn Ui.rearrange(mut u: Ui) {
+    u.lines = arrange(u.rows.view_of(), u.view)
+    let n: u64 = u.lines.len()
+    let found: Option<u64> = match u.sel {
+        .Some(pid) => for k in 0..n { if u.rows[u.lines[k].row].pid == pid { break .Some(k) } } else { .None },
+        .None => .None,
+    }
+    u.cursor = match found {
+        .Some(k) => k,
+        .None => if u.sel is .None || n == 0 { 0 } else if u.cursor >= n { n - 1 } else { u.cursor },
+    }
+    // A pinned process that left the list hands the pin to whatever now sits under the cursor.
+    if u.sel is .Some(_) && found is .None { u.sel = u.cursor_pid() }
+    ui_follow(mut u)
+}
+
+/// Takes a fresh set of rows.
+pub fn Ui.set_rows(mut u: Ui, move rows: Vec<procs.Row>, totals: procs.Totals, load: Option<(u64, u64, u64)>) {
+    u.rows = rows
+    u.kernel_count = count_kernel(u.rows.view_of())
+    u.pid_index.clear()
+    for i in 0..u.rows.len() {
+        let pid: u32 = u.rows[i].pid
+        if u.pid_index.get_view(pid) is .None { u.pid_index.insert(pid, i) }
+    }
+    u.totals = totals
+    u.load = load
+    u.rearrange()
+}
+
+pub fn Ui.resize(mut u: Ui, cols: u64, rows: u64) {
+    u.width = cols
+    u.height = rows
+    ui_follow(mut u)
+}
+
+priv fn ui_move(mut u: Ui, delta: i64) {
+    let n: u64 = u.lines.len()
+    if n == 0 { return }
+    let at: i64 = u.cursor.to_i64() + delta
+    ui_pin(mut u, if at < 0 { 0 } else if at.to_u64() >= n { n - 1 } else { at.to_u64() })
+}
+
+priv fn ui_say(mut u: Ui, move text: str, tone: Tone) { u.status = .Some((text, tone)) }
+
+priv fn key_of(ev: terminal.Event) -> Option<(u32, u8)> {
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { .None } else { .Some((code, mods)) },
+        _ => .None,
+    }
+}
+
+/// One event's effect on the view. Keys: arrows, `j`/`k`, PgUp/PgDn, Home/End (`g`/`G`) and
+/// the wheel move; `s` cycles the sort and `r` reverses it; `t` toggles the tree and `K` the
+/// kernel threads; `/` types a filter (Enter keeps it, Esc clears it); Enter opens the detail;
+/// `x`, Delete or F9 opens the signal picker; `q`, Esc or Ctrl-C quits.
+pub fn Ui.on_event(mut u: Ui, ev: terminal.Event) -> Act {
+    if ev is terminal.Event.Mouse { kind, row, button, .. } {
+        if kind == terminal.MOUSE_SCROLL_UP { ui_move(mut u, -3i64) }
+        else if kind == terminal.MOUSE_SCROLL_DOWN { ui_move(mut u, 3i64) }
+        else if kind == terminal.MOUSE_PRESS && button == 0 && u.modal is .None && row.to_u64() >= LIST_TOP {
+            let k: u64 = u.scroll + row.to_u64() - LIST_TOP
+            if k < u.lines.len() && row.to_u64() < LIST_TOP + u.page() { ui_pin(mut u, k) }
+        }
+        return .Stay
+    }
+    // The terminal said what it draws on: keep the colours legible on a light background.
+    if ev is terminal.Event.Background { light, .. } {
+        if !u.pal.mono { u.pal = if light { palette_light() } else { palette_dark() } }
+        return .Stay
+    }
+    let .Some(key) = key_of(ev) else { return .Stay }
+    let (code, mods) = key
+    if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 3) { return .Quit }
+    match u.modal {
+        .Filter => { filter_key(mut u, code); .Stay },
+        .Signal { pid, start, choice } => signal_key(mut u, code, pid, start, choice),
+        .None => list_key(mut u, code),
+    }
+}
+
+priv fn filter_key(mut u: Ui, code: u32) {
+    if code == terminal.KEY_ESCAPE { u.view.filter = ""; u.modal = .None }
+    else if code == terminal.KEY_ENTER { u.modal = .None }
+    else if code == terminal.KEY_BACKSPACE {
+        let f: str = u.view.filter.clone()
+        let cut: u64 = loop (i: u64 = f.len()) {
+            if i == 0 { break 0 }
+            if f.is_char_boundary(i - 1) { break i - 1 }
+            continue(i - 1)
+        }
+        u.view.filter = f[0..cut].clone()
+    } else if code >= 0x20 && code != 0x7F && code < 0x110000
+        && (code < 0xD800 || code > 0xDFFF)
+        && (code < 0xE000 || code > 0xF8FF)
+        && !is_hazard(code) {
+        let f: str = u.view.filter.clone()
+        f.push_char(std.text.Char(code))
+        u.view.filter = f
+    }
+    u.rearrange()
+}
+
+priv fn signal_key(mut u: Ui, code: u32, pid: u32, start: procs.StartTime, choice: u64) -> Act {
+    let n: u64 = procs.SIGNALS.len
+    if code == terminal.KEY_ESCAPE || code == 'q' || code == 'n' { u.modal = .None; return .Stay }
+    if code == terminal.KEY_LEFT || code == terminal.KEY_UP || code == 'h' || code == 'k' { u.modal = .Signal { pid, start, choice: (choice + n - 1) % n }; return .Stay }
+    if code == terminal.KEY_RIGHT || code == terminal.KEY_DOWN || code == 'l' || code == 'j' || code == terminal.KEY_TAB { u.modal = .Signal { pid, start, choice: (choice + 1) % n }; return .Stay }
+    if code >= '1' && code < '1' + n.to_u32() { u.modal = .Signal { pid, start, choice: (code - '1').to_u64() }; return .Stay }
+    if code == terminal.KEY_ENTER || code == 'y' {
+        u.modal = .None
+        let sig: procs.Signal = procs.SIGNALS[choice]
+        if !signal_visible(u.width, u.height, pid, sig) {
+            ui_say(mut u, move TOO_SMALL, .Error)
+            return .Stay
+        }
+        // The pid alone is not the process: one that exited, or whose number now names a newer
+        // process, is never signalled.
+        let same: bool = match row_of_pid(u, pid) { .Some(i) => u.rows[i].start() == start, .None => false }
+        if !same { ui_say(mut u, move NOTHING_SENT, .Error); return .Stay }
+        return .Send { pid, start, sig }
+    }
+    .Stay
+}
+
+priv fn list_key(mut u: Ui, code: u32) -> Act {
+    let page: i64 = u.page().to_i64()
+    if code == 'q' { return .Quit }
+    if code == terminal.KEY_ESCAPE {
+        if u.view.filter.len() > 0 { u.view.filter = ""; u.rearrange(); return .Stay }
+        if u.status is .Some(_) { u.status = .None; return .Stay }
+        return .Quit
+    }
+    u.status = .None
+    if code == terminal.KEY_UP || code == 'k' { ui_move(mut u, -1i64) }
+    else if code == terminal.KEY_DOWN || code == 'j' { ui_move(mut u, 1i64) }
+    else if code == terminal.KEY_PAGE_UP { ui_move(mut u, -page) }
+    else if code == terminal.KEY_PAGE_DOWN || code == ' ' { ui_move(mut u, page) }
+    else if code == terminal.KEY_HOME || code == 'g' { u.cursor = 0; u.sel = .None; ui_follow(mut u) }
+    else if code == terminal.KEY_END || code == 'G' { ui_move(mut u, u.lines.len().to_i64()) }
+    else if code == 's' { u.view.sort = u.view.sort.next(); u.view.reverse = false; u.rearrange() }
+    else if code == 'r' { u.view.reverse = !u.view.reverse; u.rearrange() }
+    else if code == 't' { u.view.layout = if u.view.layout is .Flat { .Tree } else { .Flat }; u.rearrange() }
+    else if code == 'K' { u.view.kernel = if u.view.kernel is .Hide { .Show } else { .Hide }; u.rearrange() }
+    else if code == '/' || code == 'f' { u.modal = .Filter }
+    else if code == terminal.KEY_ENTER || code == 'd' { u.pane = if u.pane is .List { .Detail } else { .List }; ui_pin(mut u, u.cursor) }
+    else if code == 'x' || code == terminal.KEY_DELETE || code == terminal.KEY_F1 + 8 {
+        // Pin the target first: a refresh that re-sorts must not slide another process under it.
+        ui_pin(mut u, u.cursor)
+        match u.cursor_pid() {
+            .Some(pid) => match row_of_pid(u, pid) { .Some(i) => u.modal = .Signal { pid, start: u.rows[i].start(), choice: 0 }, .None => () },
+            .None => (),
+        }
+    }
+    .Stay
+}
+
+/// The row the signal picker names, by pid.
+priv fn row_of_pid(u: Ui, pid: u32) -> Option<u64> {
+    if u.pid_index.len() == 0 && u.rows.len() > 0 {
+        return for i in 0..u.rows.len() { if u.rows[i].pid == pid { break .Some(i) } } else { .None }
+    }
+    u.pid_index.get_cloned(pid)
+}
+
+/// What the footer says when the picker's target is no longer the process it opened on.
+pub const NOTHING_SENT: str = "process exited, nothing sent"
+/// What the footer says when the window cannot display the chosen signal and target PID.
+pub const TOO_SMALL: str = "window too small, nothing sent"
+
+/// Sends `sig` to `pid` only if it still started at `start`, read fresh from the kernel, and
+/// answers what the footer says.
+pub fn send_checked(pid: u32, start: procs.StartTime, sig: procs.Signal, name: str) -> (str, Tone) needs { procs.Procs } {
+    if procs.Procs.start_time(pid) != .Some(start) { return (NOTHING_SENT, .Error) }
+    let err: Option<i32> = try { procs.Procs.signal(pid, sig)?; .None } catch { std.os.Errno { code } => .Some(code) }
+    send_report(pid, name, sig, err)
+}
+
+/// What the footer says after a signal: what was sent to whom, or why the kernel refused.
+pub fn send_report(pid: u32, name: str, sig: procs.Signal, err: Option<i32>) -> (str, Tone) {
+    match err {
+        .None => ("sent ${sig.name()} to $pid ${visible(name)}", .Info),
+        .Some(code) => {
+            let why: str = if code == std.os.EPERM { "not permitted" } else if code == std.os.ESRCH { "no such process" } else if code == std.os.ENOTSUP || code == std.os.ENOSYS { "not supported" } else { "errno $code" }
+            ("${sig.name()} $pid: $why (${std.os.Errno.name(std.os.Errno { code })})", .Error)
+        },
+    }
+}
+
+// ── painting ────────────────────────────────────────────────────────────────────────────────
+
+/// The few colours the view uses. `mono` (`NO_COLOR`) paints the terminal's own colours and
+/// says everything with bold, dim and reverse instead.
+@derive(Copy)
+pub struct Palette {
+    strong: terminal.Color,
+    text: terminal.Color,
+    muted: terminal.Color,
+    faint: terminal.Color,
+    accent: terminal.Color,
+    sel: terminal.Color,
+    good: u32,
+    warm: u32,
+    hot: u32,
+    mono: bool,
+}
+
+/// On a dark background: `apps/bdu`'s greys, blue and heat colours.
+pub fn palette_dark() -> Palette {
+    Palette {
+        strong: terminal.hex_color(0xF3F4F6), text: terminal.hex_color(0xD1D5DB), muted: terminal.hex_color(0x9CA3AF),
+        faint: terminal.hex_color(0x6B7280), accent: terminal.hex_color(0x60A5FA), sel: terminal.hex_color(0x1F2937),
+        good: 0x34D399, warm: 0xFBBF24, hot: 0xF87171, mono: false,
+    }
+}
+
+/// On a light background: the same roles, darker inks.
+pub fn palette_light() -> Palette {
+    Palette {
+        strong: terminal.hex_color(0x111827), text: terminal.hex_color(0x1F2937), muted: terminal.hex_color(0x4B5563),
+        faint: terminal.hex_color(0x9CA3AF), accent: terminal.hex_color(0x2563EB), sel: terminal.hex_color(0xE5E7EB),
+        good: 0x059669, warm: 0xB45309, hot: 0xDC2626, mono: false,
+    }
+}
+
+/// `NO_COLOR`: the terminal's own colours.
+pub fn palette_mono() -> Palette {
+    Palette {
+        strong: terminal.Color.Default, text: terminal.Color.Default, muted: terminal.Color.Default, faint: terminal.Color.Default,
+        accent: terminal.Color.Default, sel: terminal.Color.Default,
+        good: 0, warm: 0, hot: 0, mono: true,
+    }
+}
+
+priv fn mix(a: u32, b: u32, t: u64) -> u32 {
+    let out: u32 = 0
+    for k in 0..3u64 {
+        let shift: u32 = (k * 8).to_u32()
+        let x: u64 = ((a >> shift) & 0xFF).to_u64()
+        let y: u64 = ((b >> shift) & 0xFF).to_u64()
+        let v: u64 = (x * (1000 - t) + y * t) / 1000
+        out = out | (v.to_u32() << shift)
+    }
+    out
+}
+
+/// The heat colour for `t` (0..=1000): calm, then warm, then hot.
+pub fn heat(p: Palette, t: u64) -> terminal.Color {
+    if p.mono { return terminal.Color.Default }
+    let c: u64 = if t > 1000 { 1000 } else { t }
+    terminal.hex_color(if c <= 500 { mix(p.good, p.warm, c * 2) } else { mix(p.warm, p.hot, (c - 500) * 2) })
+}
+
+/// What one row is painted on: the selection tint or the terminal's own ground.
+@derive(Copy)
+priv struct Ground { priv bg: terminal.Color, priv attr: terminal.Attr }
+
+priv fn ground_of(p: Palette, selected: bool) -> Ground {
+    if !selected { return Ground { bg: terminal.Color.Default, attr: terminal.ATTR_NONE } }
+    if p.mono { Ground { bg: terminal.Color.Default, attr: terminal.ATTR_REVERSE } }
+    else { Ground { bg: p.sel, attr: terminal.ATTR_NONE } }
+}
+
+priv fn ink(c: terminal.Color, gr: Ground) -> terminal.Style { terminal.Style { fg: c, bg: gr.bg, attr: gr.attr } }
+priv fn ink_bold(c: terminal.Color, gr: Ground) -> terminal.Style { terminal.Style { fg: c, bg: gr.bg, attr: terminal.attr_with(gr.attr, terminal.ATTR_BOLD) } }
+priv fn ink_dim(p: Palette, c: terminal.Color, gr: Ground) -> terminal.Style {
+    terminal.Style { fg: c, bg: gr.bg, attr: if p.mono { terminal.attr_with(gr.attr, terminal.ATTR_DIM) } else { gr.attr } }
+}
+priv fn plain() -> Ground { Ground { bg: terminal.Color.Default, attr: terminal.ATTR_NONE } }
+
+/// Which optional columns fit `w` cells: threads, age and the user column's width.
+@derive(Copy, std.Eq, std.Show)
+pub struct Cols { threads: bool, elapsed: bool, user_w: u64 }
+
+priv const W_MARK: u64 = 1
+priv const W_PID: u64 = 7
+priv const W_PCT: u64 = 5
+priv const W_RSS: u64 = 5
+priv const W_THR: u64 = 4
+priv const W_ELAPSED: u64 = 6
+priv const GAP: u64 = 2
+priv const STANDARD_COLS: u64 = 74
+priv const NS_PER_MS: u64 = 1_000_000
+
+/// Horizontal span of one table column; `w == 0` omits the column.
+@derive(Copy, std.Eq, std.Show)
+priv struct Col { priv x: u64, priv w: u64 }
+
+/// Shared column positions and widths for both the header and every process row.
+@derive(std.Eq, std.Show)
+priv struct ColumnLayout {
+    priv pid: Col,
+    priv user: Col,
+    priv cpu: Col,
+    priv mem: Col,
+    priv rss: Col,
+    priv thr: Col,
+    priv state: Col,
+    priv elapsed: Col,
+    priv cmd: Col,
+}
+
+priv fn place_col(mut x: u64, w: u64) -> Col {
+    let at: u64 = x
+    if w > 0 { x = std.u64.saturating_add(x, w + GAP) }
+    Col { x: at, w }
+}
+
+pub fn cols_for(w: u64) -> Cols {
+    Cols {
+        threads: w >= 100,
+        elapsed: w >= 90,
+        user_w: if w >= 100 { 10 } else if w >= 54 { 8 } else { 0 },
+    }
+}
+
+/// Computes the table layout for `w` cells, keeping `w >= 74` identical to the standard table and
+/// dropping lower-priority columns below `74` so the command column stays visible down to 40 cols.
+priv fn column_layout(w: u64) -> ColumnLayout {
+    let c: Cols = cols_for(w)
+    let x: u64 = W_MARK
+    let pid: Col = place_col(mut x, std.num.min<u64>(W_PID, std.u64.saturating_sub(w, W_MARK)))
+    let user: Col = place_col(mut x, c.user_w)
+    let cpu: Col = place_col(mut x, if w >= 20 { W_PCT } else { 0 })
+    let mem: Col = place_col(mut x, if w >= 65 { W_PCT } else { 0 })
+    let rss: Col = place_col(mut x, if w >= 30 { W_RSS } else { 0 })
+    let thr: Col = place_col(mut x, if c.threads { W_THR } else { 0 })
+    let state: Col = place_col(mut x, if w >= STANDARD_COLS { 1 } else { 0 })
+    let elapsed: Col = place_col(mut x, if c.elapsed { W_ELAPSED } else { 0 })
+    let cmd: Col = Col { x, w: std.u64.saturating_sub(w, x) }
+    ColumnLayout { pid, user, cpu, mem, rss, thr, state, elapsed, cmd }
+}
+
+/// `s` in at most `w` cells, cut on the right with `…` when it does not fit.
+pub fn fit(s: str, w: u64) -> str { ui.tokens.fit(s, w, ui.tokens.Cut.Right) }
+
+/// The program (unescaped, so callers pass it to `split_program` or `visible` once without
+/// double-escaping backslashes) and the rest of the command line, escaped. A process that rewrote
+/// its title as one word with spaces (`chrome --type=renderer ...`) splits at its first ` -`.
+pub fn program_and_args(args: Vec<str>) -> (str, str) {
+    if args.len() == 0 { return ("", "") }
+    if args.len() == 1 {
+        let a: str = args[0]
+        let b: [u8] = a
+        // Split at the first " -" only: a macOS bundle path keeps its spaces (`/Applications/Activity
+        // Monitor.app/...`) and a title with no flags (`sshd: alice [priv]`) stays whole.
+        let sp: u64 = for i in 0..b.len { if b[i] == ' ' && i + 1 < b.len && b[i + 1] == '-' { break i } } else { b.len }
+        if sp > 0 && sp < b.len { return (a[0..sp].clone(), visible(a[sp + 1..b.len].clone())) }
+        return (a.clone(), "")
+    }
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(visible(args[i])) }
+    (args[0].clone(), std.text.join(rest, " "))
+}
+
+/// A program path as (directory, name): `/usr/bin/` and `nvim`, or `C:\\Windows\\` and
+/// `explorer.exe`. Only a path (starting `/`, `.` or `~`, or a fully qualified Windows path)
+/// splits, so a title like `sshd: alice [priv]` is all name. Both are escaped once.
+pub fn split_program(argv0: str) -> (str, str) {
+    if argv0.len() > 0 && argv0.byte(0) != '/' && std.path.is_fully_qualified_win(argv0) {
+        let raw: [u8] = argv0
+        let cut: u64 = loop (i: u64 = raw.len()) {
+            if i == 0 { break 0 }
+            if raw[i - 1] == '\\' || raw[i - 1] == '/' { break i }
+            continue(i - 1)
+        }
+        if cut == 0 || cut == raw.len() { return ("", visible(argv0)) }
+        return (visible(argv0[0..cut]), visible(argv0[cut..raw.len()]))
+    }
+    let v: str = visible(argv0)
+    let b: [u8] = v
+    if b.len == 0 || !(b[0] == '/' || b[0] == '.' || b[0] == '~') { return ("", v) }
+    let cut: u64 = loop (i: u64 = b.len) { if i == 0 { break 0 }; if b[i - 1] == '/' { break i }; continue(i - 1) }
+    if cut == 0 || cut == b.len { return ("", v) }
+    (v[0..cut].clone(), v[cut..b.len].clone())
+}
+
+/// `dir` with a home directory written as `~`: `home` (this user's) becomes `~/`, and another
+/// user's `/home/<name>/` or `/Users/<name>/` becomes `~<name>/`, so a cut never lands inside a
+/// user name.
+pub fn tilde_dir(dir: str, home: str) -> str {
+    if home.len() > 1 && dir.starts_with(home) && dir.len() > home.len() && dir.byte(home.len()) == '/' {
+        return "~${dir[home.len()..dir.len()]}"
+    }
+    for root in ["/home/", "/Users/"] {
+        if dir.starts_with(root) && dir.len() > root.len() { return "~${dir[root.len()..dir.len()]}" }
+    }
+    dir.clone()
+}
+
+/// A directory in at most `w` cells, its middle elided (`/home/…/bin/`): both ends say most.
+pub fn short_dir(dir: str, w: u64) -> str {
+    if dir.str_width() <= w { return dir.clone() }
+    let b: [u8] = dir
+    let first: u64 = for i in 1..b.len { if b[i] == '/' { break i + 1 } } else { b.len }
+    let last: u64 = loop (i: u64 = if b.len > 1 { b.len - 1 } else { 0 }) { if i == 0 { break 0 }; if b[i - 1] == '/' { break i }; continue(i - 1) }
+    if first < last && first + (b.len - last) + 2 <= w { return "${dir[0..first]}…/${dir[last..b.len]}" }
+    ui.tokens.fit(dir, w, ui.tokens.Cut.Middle)
+}
+
+priv fn hundredths_str(v: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    b.push_u64(v / 100); b.push_byte('.')
+    if v % 100 < 10 { b.push_byte('0') }
+    b.push_u64(v % 100)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// `s` right-aligned in a `w`-cell column at `x`; answers the column after it.
+priv fn right(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, style: terminal.Style) -> u64 {
+    let sw: u64 = s.str_width()
+    let _ = terminal.put_str_clipped(mut g, if sw < w { x + w - sw } else { x }, y, w, s, style)
+    x + w
+}
+
+priv fn left(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, style: terminal.Style) -> u64 {
+    let _ = terminal.put_str_clipped(mut g, x, y, w, s, style)
+    x + w
+}
+
+/// Paints the whole screen for `u` into `g`.
+pub fn paint(mut g: terminal.Grid, u: Ui) {
+    let w: u64 = g.cols
+    let h: u64 = g.rows
+    let p: Palette = u.pal
+    if w < MIN_COLS || h < MIN_ROWS {
+        if w > 1 && h > 0 {
+            let _ = terminal.put_str_clipped(mut g, 1, 0, w - 1, "bpm needs a bigger window", ink(p.muted, plain()))
+        }
+        return
+    }
+    paint_rows(mut g, u)
+    if u.detail_shown() && h >= DETAIL_MIN_HEIGHT { paint_detail(mut g, u) }
+    paint_footer(mut g, u)
+}
+
+priv fn count_kernel(rows: [procs.Row]) -> u64 {
+    let n: u64 = 0
+    for r in rows { if r.kind is .Kernel { n += 1 } }
+    n
+}
+
+priv fn paint_rows(mut g: terminal.Grid, u: Ui) {
+    let w: u64 = g.cols
+    let p: Palette = u.pal
+    let lay: ColumnLayout = column_layout(w)
+    let pl: Ground = plain()
+    let arrow: str = if u.view.sort.descending() != u.view.reverse { "↓" } else { "↑" }
+    let y: u64 = LIST_TOP - 1
+    let lit: terminal.Style = ink_bold(p.accent, pl)
+    let dim: terminal.Style = ink_dim(p, p.faint, pl)
+    if lay.pid.w > 0 { let _ = right(mut g, lay.pid.x, y, lay.pid.w, if u.view.sort is .Pid { "pid $arrow" } else { "pid" }, if u.view.sort is .Pid { lit } else { dim }) }
+    if lay.user.w > 0 { let _ = left(mut g, lay.user.x, y, lay.user.w, "user", dim) }
+    if lay.cpu.w > 0 {
+        let borrow: u64 = std.num.min<u64>(lay.cpu.x, GAP)
+        let _ = right(mut g, lay.cpu.x - borrow, y, lay.cpu.w + borrow, if u.view.sort is .Cpu { "cpu $arrow" } else { "cpu%" }, if u.view.sort is .Cpu { lit } else { dim })
+    }
+    if lay.mem.w > 0 {
+        let borrow: u64 = std.num.min<u64>(lay.mem.x, GAP)
+        let _ = right(mut g, lay.mem.x - borrow, y, lay.mem.w + borrow, if u.view.sort is .Mem { "mem $arrow" } else { "mem%" }, if u.view.sort is .Mem { lit } else { dim })
+    }
+    if lay.rss.w > 0 {
+        let rss_sorted: bool = u.view.sort is .Mem && lay.mem.w == 0
+        let _ = right(mut g, lay.rss.x, y, lay.rss.w, if rss_sorted { "rss $arrow" } else { "rss" }, if rss_sorted { lit } else { dim })
+    }
+    if lay.thr.w > 0 { let _ = right(mut g, lay.thr.x, y, lay.thr.w, "thr", dim) }
+    if lay.state.w > 0 { let _ = left(mut g, lay.state.x, y, lay.state.w, "s", dim) }
+    if lay.elapsed.w > 0 { let _ = right(mut g, lay.elapsed.x, y, lay.elapsed.w, if u.view.sort is .Start { "age $arrow" } else { "age" }, if u.view.sort is .Start { lit } else { dim }) }
+    if lay.cmd.w > 0 {
+        let _ = left(mut g, lay.cmd.x, y, lay.cmd.w, if u.view.sort is .Name { "command $arrow" } else { "command" }, if u.view.sort is .Name { lit } else { dim })
+    }
+    let page: u64 = u.page()
+    for vr in 0..page {
+        let k: u64 = u.scroll + vr
+        if k >= u.lines.len() { break }
+        paint_row(mut g, u, lay, k, LIST_TOP + vr)
+    }
+    if u.lines.len() == 0 {
+        let msg: str = if u.view.filter.len() > 0 { "nothing matches \"${fit(visible(u.view.filter), 40)}\"" } else { "no processes" }
+        if w > W_MARK { let _ = terminal.put_str_clipped(mut g, W_MARK, LIST_TOP + 1, w - W_MARK, msg, ink(p.muted, pl)) }
+    }
+}
+
+priv fn paint_row(mut g: terminal.Grid, u: Ui, lay: ColumnLayout, k: u64, y: u64) {
+    let w: u64 = g.cols
+    let p: Palette = u.pal
+    let line: Line = u.lines[k]
+    let r: procs.Row = u.rows[line.row]
+    let selected: bool = k == u.cursor
+    let gr: Ground = ground_of(p, selected)
+    if selected {
+        terminal.clear_rect(mut g, terminal.rect(0, y, w, 1), ink(p.text, gr))
+        if !p.mono { terminal.put_char(mut g, 0, y, std.text.Char(0x258D), ink_bold(p.accent, gr)) }
+    }
+    let kernel: bool = r.kind is .Kernel
+    let text: terminal.Style = if selected { ink(p.strong, gr) } else { ink(p.text, gr) }
+    let muted: terminal.Style = ink(p.muted, gr)
+    let faint: terminal.Style = ink_dim(p, p.faint, gr)
+    if lay.pid.w > 0 { let _ = right(mut g, lay.pid.x, y, lay.pid.w, "${r.pid}", muted) }
+    if lay.user.w > 0 { let _ = left(mut g, lay.user.x, y, lay.user.w, fit(visible(r.user), lay.user.w), if r.uid == 0 { faint } else { muted }) }
+    if lay.cpu.w > 0 {
+        let cpu_txt: str = if r.cpu_tenths >= 10000 { "${r.cpu_tenths / 10}" } else { tenths_str(r.cpu_tenths) }
+        let cpu_style: terminal.Style = if r.cpu_tenths == 0 { faint } else { ink(heat(p, r.cpu_tenths), gr) }
+        let _ = right(mut g, lay.cpu.x, y, lay.cpu.w, cpu_txt, cpu_style)
+    }
+    if lay.mem.w > 0 {
+        let mem_style: terminal.Style = if r.mem_tenths == 0 { faint } else { ink(heat(p, r.mem_tenths * 4), gr) }
+        let _ = right(mut g, lay.mem.x, y, lay.mem.w, tenths_str(r.mem_tenths), mem_style)
+    }
+    if lay.rss.w > 0 {
+        let _ = right(mut g, lay.rss.x, y, lay.rss.w, if r.rss_bytes == 0 { "-" } else { bytes_str(r.rss_bytes) }, if r.rss_bytes == 0 { faint } else { text })
+    }
+    if lay.thr.w > 0 { let _ = right(mut g, lay.thr.x, y, lay.thr.w, "${r.threads}", faint) }
+    if lay.state.w > 0 {
+        let st_style: terminal.Style = match r.state {
+            .Running => ink_bold(heat(p, 0), gr), .DiskSleep => ink(heat(p, 500), gr), .Zombie | .Dead => ink(heat(p, 1000), gr),
+            .Stopped | .Traced => ink(p.accent, gr), _ => faint,
+        }
+        let _ = left(mut g, lay.state.x, y, lay.state.w, std.text.from_utf8_lossy([r.state.letter()]), st_style)
+    }
+    if lay.elapsed.w > 0 { let _ = right(mut g, lay.elapsed.x, y, lay.elapsed.w, age_str(r.elapsed_secs), faint) }
+    if lay.cmd.w == 0 { return }
+    let cmd_end: u64 = lay.cmd.x + lay.cmd.w
+    let cx: u64 = terminal.put_str_clipped(mut g, lay.cmd.x, y, lay.cmd.w, line.guide, ink_dim(p, p.faint, gr))
+    if r.args.len() == 0 || kernel {
+        if cx < cmd_end { let _ = terminal.put_str_clipped(mut g, cx, y, cmd_end - cx, visible(command_of(r)), faint) }
+        return
+    }
+    let (prog, rest) = program_and_args(r.args)
+    let (dir, base) = split_program(prog)
+    if dir.len() > 0 && cx < cmd_end {
+        let rem: u64 = cmd_end - cx
+        let dir_cap: u64 = if w >= STANDARD_COLS { 24 } else { std.num.min<u64>(24, std.u64.saturating_sub(rem, base.str_width())) }
+        if dir_cap >= 4 {
+            cx = terminal.put_str_clipped(mut g, cx, y, rem, short_dir(tilde_dir(dir, u.home), dir_cap), faint)
+        }
+    }
+    if cx < cmd_end { cx = terminal.put_str_clipped(mut g, cx, y, cmd_end - cx, base, if selected { ink_bold(p.strong, gr) } else { ink(p.strong, gr) }) }
+    if rest.len() > 0 && cx + 1 < cmd_end { let _ = terminal.put_str_clipped(mut g, cx + 1, y, cmd_end - cx - 1, rest, muted) }
+}
+
+/// The longest prefix of `s` from byte `at` that fits `w` cells, as the byte it ends at.
+priv fn fit_end(s: str, at: u64, w: u64) -> u64 {
+    let end: u64 = at
+    let used: u64 = 0
+    loop {
+        if end >= s.len() { break end }
+        let next: u64 = loop (i: u64 = end + 1) { if i >= s.len() || s.is_char_boundary(i) { break i }; continue(i + 1) }
+        let cw: u64 = std.text.str_width_range(s, end, next)
+        if used + cw > w { break end }
+        used += cw
+        end = next
+    }
+}
+
+priv fn detail_line(mut g: terminal.Grid, y: u64, label: str, text: str, style: terminal.Style, p: Palette) {
+    if g.cols <= W_MARK + 12 { return }
+    let _ = terminal.put_str(mut g, W_MARK, y, label, ink_dim(p, p.faint, plain()))
+    let _ = terminal.put_str_clipped(mut g, W_MARK + 11, y, g.cols - W_MARK - 12, text, style)
+}
+
+priv fn paint_detail(mut g: terminal.Grid, u: Ui) {
+    let w: u64 = g.cols
+    if g.rows <= DETAIL_ROWS + 1 || w <= W_MARK + 12 { return }
+    let p: Palette = u.pal
+    let pl: Ground = plain()
+    let top: u64 = g.rows - 1 - DETAIL_ROWS
+    let rule: terminal.Style = ink_dim(p, p.faint, pl)
+    for x in W_MARK..w - 1 { terminal.put_char(mut g, x, top + 1, std.text.Char(0x2500), rule) }
+    let .Some(pid) = u.cursor_pid() else { return }
+    let .Some(i) = row_of_pid(u, pid) else { return }
+    let r: procs.Row = u.rows[i]
+    let title: str = " ${visible(r.name)} "
+    let tx: u64 = terminal.put_str(mut g, W_MARK + 2, top + 1, title, ink_bold(p.strong, pl))
+    let _ = terminal.put_str(mut g, tx, top + 1, "$pid ", ink(p.muted, pl))
+    let text: terminal.Style = ink(p.text, pl)
+    let who: str = if r.uid == r.ruid { visible(r.user) } else { "${visible(r.user)} (started by uid ${r.ruid})" }
+    detail_line(mut g, top + 2, "process", "parent ${r.ppid}  ·  ${who}  ·  ${r.state.name()}  ·  ${r.threads} threads  ·  up ${elapsed_str(r.elapsed_secs)}", text, p)
+    let cmd: str = visible(command_of(r))
+    let room: u64 = w - W_MARK - 12
+    let at: u64 = 0
+    for k in 0..2u64 {
+        if at >= cmd.len() { break }
+        let end: u64 = fit_end(cmd, at, room)
+        if end == at { break }
+        detail_line(mut g, top + 3 + k, if k == 0 { "command" } else { "" }, cmd[at..end].clone(), ink(p.strong, pl), p)
+        at = end
+    }
+    let .Some(dp) = u.detail else { return }
+    let (for_pid, d) = dp
+    if for_pid != pid { return }
+    detail_line(mut g, top + 5, "cwd", visible(d.cwd ?? "–"), text, p)
+    detail_line(mut g, top + 6, "exe", visible(d.exe ?? "–"), text, p)
+    let socks: str = ""
+    for k in 0..d.listening.len() {
+        if k > 0 { socks.push("   ") }
+        socks.push("${d.listening[k].proto.name()} ${d.listening[k].addr}")
+    }
+    let listening: str = match d.fds { .None => "not visible to this user", .Some(_) => if socks.len() == 0 { "nothing" } else { socks } }
+    detail_line(mut g, top + 7, "listening", listening, if d.listening.len() > 0 { ink(heat(p, 0), pl) } else { ink(p.muted, pl) }, p)
+    let files: str = match d.fds {
+        .None => "not visible to this user",
+        .Some(n) => {
+            let f: str = "$n open"
+            for k in 0..d.files.len() { f.push(if k == 0 { "   " } else { "  " }); f.push(visible(d.files[k])) }
+            f
+        },
+    }
+    detail_line(mut g, top + 8, "files", files, ink(p.muted, pl), p)
+}
+
+/// The machine's totals, dim, right-aligned before the position, only when they fit after the
+/// hints that end at `from`.
+priv fn paint_totals(mut g: terminal.Grid, u: Ui, from: u64, limit: u64, y: u64) {
+    let p: Palette = u.pal
+    let pl: Ground = plain()
+    let parts: Vec<(str, str)> = [("cpu", "${tenths_str(u.totals.cpu_tenths)}%"), ("mem", "${bytes_str(u.totals.mem_used)}/${bytes_str(u.totals.mem_total)}")]
+    match u.load { .Some(l) => { let (a, b, c) = l; parts.push(("load", "${hundredths_str(a)} ${hundredths_str(b)} ${hundredths_str(c)}")) }, .None => () }
+    let w: u64 = 0
+    for kv in parts { let (l, v) = kv; w += l.str_width() + 1 + v.str_width() + 3 }
+    if from + 2 + w > limit + 2 { return }
+    let x: u64 = limit + 2 - w
+    for kv in parts {
+        let (l, v) = kv
+        x = terminal.put_str(mut g, x, y, l, ink_dim(p, p.faint, pl)) + 1
+        x = terminal.put_str(mut g, x, y, v, ink(p.muted, pl)) + 3
+    }
+}
+
+/// The key hints the footer shows, key then word, most needed first: a narrow window keeps the
+/// front of the list.
+priv const HINTS: [(str, str); 9] = [
+    ("↑↓", "move"), ("/", "filter"), ("s", "sort"), ("x", "signal"), ("↵", "detail"),
+    ("t", "tree"), ("K", "kernel"), ("q", "quit"), ("r", "reverse"),
+]
+
+@derive(Copy, std.Eq)
+priv struct SignalLayout {
+    priv all_chips: bool,
+    priv show_pos: bool,
+    priv name_cap: u64,
+}
+
+priv fn signal_chips_width() -> u64 {
+    let total: u64 = 0
+    for i in 0..procs.SIGNALS.len {
+        if i > 0 { total += 1 }
+        total += procs.SIGNALS[i].name().str_width() + 2
+    }
+    total
+}
+
+/// Fits the signal confirmation footer into `w` columns (keeping `pos` when `limit` allows),
+/// shrinking the process name before hiding the chosen signal or PID. Returns `None` when even
+/// the chosen signal chip, PID and `y/n` hint do not fit.
+priv fn signal_layout(w: u64, limit: u64, pid: u32, sig: procs.Signal) -> Option<SignalLayout> {
+    let pid_w: u64 = "$pid".str_width()
+    let full_fixed: u64 = 11 + pid_w + signal_chips_width()
+    if full_fixed + SIGNAL_NAME_MIN_WITH_ALL <= limit {
+        return .Some(SignalLayout {
+            all_chips: true,
+            show_pos: true,
+            name_cap: std.num.min<u64>(SIGNAL_NAME_CAP, limit - full_fixed),
+        })
+    }
+    let chip_w: u64 = sig.name().str_width() + 2
+    let bare: u64 = chip_w + 1 + pid_w + 1 + SIGNAL_CONFIRM_HINT.str_width()
+    let with_name: u64 = bare + 1
+    if with_name + SIGNAL_NAME_MIN_WITH_POS <= limit {
+        return .Some(SignalLayout {
+            all_chips: false,
+            show_pos: true,
+            name_cap: std.num.min<u64>(SIGNAL_NAME_CAP, limit - with_name),
+        })
+    }
+    if with_name + 1 <= w {
+        return .Some(SignalLayout {
+            all_chips: false,
+            show_pos: false,
+            name_cap: std.num.min<u64>(SIGNAL_NAME_CAP, w - with_name),
+        })
+    }
+    if bare <= w {
+        return .Some(SignalLayout { all_chips: false, show_pos: false, name_cap: 0 })
+    }
+    .None
+}
+
+/// Whether `paint` draws the chosen signal chip, target PID and confirm hint at `(w, h)`.
+priv fn signal_visible(w: u64, h: u64, pid: u32, sig: procs.Signal) -> bool {
+    w >= MIN_COLS && h >= MIN_ROWS && signal_layout(w, 0, pid, sig) is .Some(_)
+}
+
+priv fn signal_chip_style(p: Palette, selected: bool) -> terminal.Style {
+    if !selected { return ink(p.muted, plain()) }
+    if p.mono { terminal.Style { fg: terminal.Color.Default, bg: terminal.Color.Default, attr: terminal.attr_with(terminal.ATTR_REVERSE, terminal.ATTR_BOLD) } }
+    else { terminal.Style { fg: terminal.hex_color(p.hot), bg: p.sel, attr: terminal.ATTR_BOLD } }
+}
+
+priv fn paint_footer(mut g: terminal.Grid, u: Ui) {
+    let w: u64 = g.cols
+    let y: u64 = g.rows - 1
+    let p: Palette = u.pal
+    let pl: Ground = plain()
+    let pos: str = if u.lines.len() == 0 { "0" } else { "${u.cursor + 1}/${u.lines.len()}" }
+    let pos_w: u64 = pos.str_width()
+    let pos_x: u64 = if w > pos_w + 1 { w - 1 - pos_w } else { 0 }
+    let limit: u64 = if pos_x > 2 { pos_x - 2 } else { 0 }
+    let sig_lay: Option<SignalLayout> = match u.modal {
+        .Signal { pid, choice, .. } => signal_layout(w, limit, pid, procs.SIGNALS[choice]),
+        _ => .None,
+    }
+    let show_pos: bool = match sig_lay {
+        .Some(lay) => lay.show_pos,
+        .None => !(u.modal is .Signal { .. }),
+    }
+    if show_pos && w > pos_x { let _ = terminal.put_str_clipped(mut g, pos_x, y, w - pos_x, pos, ink(p.muted, pl)) }
+    let key: terminal.Style = ink_bold(p.text, pl)
+    let word: terminal.Style = ink_dim(p, p.faint, pl)
+    match u.modal {
+        .Filter => {
+            let x: u64 = terminal.put_str(mut g, 0, y, "/", ink_bold(p.accent, pl)) + 1
+            let f: str = visible(u.view.filter)
+            if x < limit { x = terminal.put_str_clipped(mut g, x, y, limit - x, f, ink_bold(p.strong, pl)) }
+            if x < limit { terminal.put_char(mut g, x, y, std.text.Char(0x258F), ink(p.accent, pl)); x += 3 }
+            if x + 26 < limit {
+                x = terminal.put_str(mut g, x, y, "↵", key) + 1
+                x = terminal.put_str(mut g, x, y, "keep", word) + 2
+                x = terminal.put_str(mut g, x, y, "esc", key) + 1
+                let _ = terminal.put_str(mut g, x, y, "clear", word)
+            }
+        },
+        .Signal { pid, start, choice } => {
+            let .Some(lay) = sig_lay else { return }
+            let alive: bool = match row_of_pid(u, pid) { .Some(i) => u.rows[i].start() == start, .None => false }
+            let raw_name: str = match row_of_pid(u, pid) { .Some(i) => if alive { visible(u.rows[i].name) } else { "gone" }, .None => "gone" }
+            if lay.all_chips {
+                let x: u64 = terminal.put_str(mut g, 0, y, "signal", word) + 1
+                x = terminal.put_str_fit(mut g, x, y, lay.name_cap, raw_name, ink_bold(p.strong, pl), ui.tokens.Cut.Right) + 1
+                x = terminal.put_str(mut g, x, y, "$pid", ink(p.muted, pl)) + 3
+                for i in 0..procs.SIGNALS.len {
+                    let lbl: str = " ${procs.SIGNALS[i].name()} "
+                    x = terminal.put_str(mut g, x, y, lbl, signal_chip_style(p, i == choice)) + 1
+                }
+                x += 2
+                if x + 30 < limit {
+                    x = terminal.put_str(mut g, x, y, "←→", key) + 1
+                    x = terminal.put_str(mut g, x, y, "pick", word) + 2
+                    x = terminal.put_str(mut g, x, y, "↵", key) + 1
+                    x = terminal.put_str(mut g, x, y, "send", word) + 2
+                    x = terminal.put_str(mut g, x, y, "esc", key) + 1
+                    let _ = terminal.put_str(mut g, x, y, "cancel", word)
+                }
+            } else {
+                let sig: procs.Signal = procs.SIGNALS[choice]
+                let x: u64 = terminal.put_str(mut g, 0, y, " ${sig.name()} ", signal_chip_style(p, true)) + 1
+                x = terminal.put_str(mut g, x, y, "$pid", ink(p.muted, pl)) + 1
+                if lay.name_cap > 0 {
+                    let nx: u64 = terminal.put_str_fit(mut g, x, y, lay.name_cap, raw_name, ink_bold(p.strong, pl), ui.tokens.Cut.Right)
+                    if nx > x { x = nx + 1 }
+                }
+                let _ = terminal.put_str(mut g, x, y, SIGNAL_CONFIRM_HINT, key)
+            }
+        },
+        .None => match u.status {
+            .Some(s) => {
+                let (text, tone) = s
+                let (mark, colour) = if tone is .Error { ("✗", heat(p, 1000)) } else { ("✓", heat(p, 0)) }
+                let x: u64 = terminal.put_str(mut g, 0, y, mark, ink_bold(colour, pl)) + 1
+                if x < limit { let _ = terminal.put_str_clipped(mut g, x, y, limit - x, text, ink(p.text, pl)) }
+            },
+            .None => {
+                let x: u64 = 0
+                if u.view.filter.len() > 0 {
+                    x = terminal.put_str(mut g, x, y, "/", ink_bold(p.accent, pl)) + 1
+                    x = terminal.put_str_clipped(mut g, x, y, 24, fit(visible(u.view.filter), 24), ink_bold(heat(p, 600), pl)) + 3
+                }
+                let hidden: u64 = if u.view.kernel is .Hide { u.kernel_count } else { 0 }
+                for kv in HINTS {
+                    let (k, wd0) = kv
+                    let wd: str = if k == "K" && hidden > 0 { "kernel ($hidden hidden)" } else { wd0 }
+                    if x + k.str_width() + 1 + wd.str_width() > limit { break }
+                    x = terminal.put_str(mut g, x, y, k, key) + 1
+                    x = terminal.put_str(mut g, x, y, wd, word) + 2
+                }
+                paint_totals(mut g, u, x, limit, y)
+            },
+        },
+    }
+}
+
+// ── the loop ────────────────────────────────────────────────────────────────────────────────
+
+/// Refresh deadline `interval_ms` after `now_ns`, saturating at `std.u64.MAX`.
+priv fn next_read_deadline(now_ns: u64, interval_ms: u64) -> u64 {
+    std.u64.saturating_add(now_ns, std.u64.saturating_mul(interval_ms, NS_PER_MS))
+}
+
+/// Rows and totals for `cur` measured against `prev`.
+priv fn measure(prev: procs.Reading, cur: procs.Reading, users: Map<u64, str>) -> (Vec<procs.Row>, procs.Totals) {
+    let rows: Vec<procs.Row> = procs.rows_of(prev, cur, users)
+    let totals: procs.Totals = procs.totals_of(cur, rows.view_of())
+    (rows, totals)
+}
+
+/// The interactive session. The first frame shows at once with no CPU figures; the first rates
+/// follow `SAMPLE_GAP_NS` later, then every `interval_ms`. Quitting, Ctrl-C and a lost terminal
+/// all leave through `Host.close`, which restores the terminal (the host's exit hook covers a
+/// signal that ends the process).
+/// Shared entry options passed to both `tui.open_host` and `tui.Runtime.new` so host probes,
+/// mouse reporting, Kitty keyboard negotiation and runtime mode tracking stay aligned.
+pub fn tui_config() -> tui.RunConfig {
+    tui.RunConfig { alt_screen: true, mouse: true, kitty: true, probes: true }
+}
+
+/// Headless interactive session state driven by `run_tui` and unit tests without a TTY.
+pub struct TuiSession {
+    rt: tui.Runtime<u8>,
+    u: Ui,
+    dirty: bool = true,
+}
+
+/// Initializes a `TuiSession` for `ws` (forwarding cell-pixel geometry into `Runtime`) using
+/// `std.sys.Env` for colour depth (`NO_COLOR` selects monochrome) and `HOME`.
+pub fn init_tui(p: Plan, ws: terminal.Winsize) -> TuiSession needs { std.sys.Env } {
+    let cfg: tui.RunConfig = tui_config()
+    let caps: terminal.Caps = terminal.caps_from_env()
+    let rt: tui.Runtime<u8> = tui.Runtime.new<u8>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, caps, cfg)
+    rt.note_host_size(ws)
+    let mono: bool = caps.color == terminal.ColorDepth.Mono
+    let u: Ui = Ui {
+        view: p.view.clone(),
+        width: rt.cols.to_u64(),
+        height: rt.rows.to_u64(),
+        pal: if mono { palette_mono() } else { palette_dark() },
+        home: std.sys.Env.var("HOME") ?? "",
+    }
+    TuiSession { rt, u, dirty: true }
+}
+
+priv fn fill_tui_detail(mut u: Ui) needs { procs.Procs } {
+    if u.detail_wanted() is .Some(pid) {
+        u.detail = .Some((pid, procs.Procs.detail(pid)))
+    }
+}
+
+priv fn render_tui(mut rt: tui.Runtime<u8>, u: Ui, now_ns: u64) -> u64 {
+    rt.render_with_canvas(now_ns, |mut v| {
+        v.col(.fill()) { v =>
+            v.canvas("bpm")
+        }
+    }, |_d: tui.engine.Decl, _l: tui.engine.Laid, mut g: terminal.Grid| -> () {
+        terminal.clear(mut g)
+        paint(mut g, u)
+    })
+}
+
+priv fn refresh_tui(mut u: Ui, mut prev: procs.Reading, users: Map<u64, str>) needs { procs.Procs } {
+    match (try procs.Procs.read()) {
+        .Ok(cur) => {
+            let (rs, ts) = measure(prev, cur, users)
+            u.set_rows(move rs, ts, cur.load)
+            prev = cur
+            // A refresh re-reads the open detail too: sockets come and go.
+            u.detail = .None
+        },
+        .Err(e) => ui_say(mut u, move "read failed: ${visible(e.path)}", .Error),
+    }
+}
+
+/// Routes one decoded event through `s.rt.route_event` (so `Event.Mode` sync 2026, capabilities,
+/// resize and mode requests stay current) and then into `s.u`. Returns `true` to quit.
+pub fn step_tui_event(mut s: TuiSession, ev: terminal.Event, now_ns: u64, mut next_read: u64) -> bool needs { procs.Procs } {
+    let _ = s.rt.route_event(ev)
+    if s.rt.is_dirty() { s.dirty = true }
+    if ev is terminal.Event.Resize { .. } {
+        s.u.resize(s.rt.cols.to_u64(), s.rt.rows.to_u64())
+        s.dirty = true
+        return false
+    }
+    match s.u.on_event(ev) {
+        .Quit => true,
+        .Stay => {
+            match ev {
+                terminal.Event.Key { .. } | terminal.Event.Mouse { .. } | terminal.Event.Background { .. } => { s.dirty = true },
+                _ => (),
+            }
+            false
+        },
+        .Send { pid, start, sig } => {
+            let name: str = match row_of_pid(s.u, pid) { .Some(i) => s.u.rows[i].name.clone(), .None => "" }
+            let (text, tone) = send_checked(pid, start, sig, name)
+            ui_say(mut s.u, move text, tone)
+            next_read = std.u64.saturating_add(now_ns, SAMPLE_GAP_NS)
+            s.dirty = true
+            false
+        },
+    }
+}
+
+/// Decodes terminal `bytes` through `s.rt.step_host_bytes` (preserving host-synthesized report
+/// provenance when `is_report` is true) and dispatches each event.
+priv fn step_tui_host_bytes(mut s: TuiSession, bytes: [u8], is_report: bool, now_ns: u64, mut next_read: u64, mut events: Vec<terminal.Event>) -> bool needs { procs.Procs } {
+    events.clear()
+    s.rt.step_host_bytes(bytes, is_report, now_ns, mut events)
+    for i in 0..events.len() {
+        if step_tui_event(mut s, events[i], now_ns, mut next_read) { return true }
+    }
+    false
+}
+
+/// Decodes raw terminal `bytes` through `s.rt.step_bytes` and dispatches each event.
+priv fn step_tui_bytes(mut s: TuiSession, bytes: [u8], now_ns: u64, mut next_read: u64, mut events: Vec<terminal.Event>) -> bool needs { procs.Procs } {
+    step_tui_host_bytes(mut s, bytes, false, now_ns, mut next_read, mut events)
+}
+
+pub fn run_tui(p: Plan) -> u8 needs { procs.Procs, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let users: Map<u64, str> = procs.Procs.users()
+    let prev: procs.Reading = try { procs.Procs.read()? } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bpm: ${visible(path)}: $kind"); return 1 },
+    }
+    let cfg: tui.RunConfig = tui_config()
+    let host: terminal.Host = tui.open_host(cfg)
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("bpm: the interactive view needs a terminal; try --once or --json")
+        return 2
+    }
+    let ws: terminal.Winsize = host.size()
+    let s: TuiSession = init_tui(p, ws)
+    let (r0, t0) = measure(prev, prev, users)
+    s.u.set_rows(move r0, t0, prev.load)
+    let next_read: u64 = std.u64.saturating_add(host.now(), SAMPLE_GAP_NS)
+    let buf: [u8; 256] = [0u8; 256]
+    let events: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(32)
+    loop {
+        if !host.is_tty() { break }
+        fill_tui_detail(mut s.u)
+        if s.rt.modes.want != 0u8 {
+            if !host.apply(mut s.rt.modes) { break }
+        }
+        if s.dirty {
+            let _ = render_tui(mut s.rt, s.u, host.now())
+            if !s.rt.flush(mut host) { break }
+            s.dirty = false
+        }
+        let now: u64 = host.now()
+        if now >= next_read {
+            refresh_tui(mut s.u, mut prev, users)
+            next_read = next_read_deadline(host.now(), p.interval_ms)
+            s.dirty = true
+            continue
+        }
+        let kd: u64 = s.rt.keys.deadline
+        let wait: u64 = if kd != 0 && kd < next_read { kd } else { next_read }
+        host.sync_input_deadline(kd)
+        let got: i64 = host.read(wait, mut buf)
+        if got < 0 { break }
+        let is_report: bool = got > 0 && host.last_read_was_report()
+        let slice: [u8] = if got > 0 { buf[0..got.to_u64()] } else { [] }
+        if step_tui_host_bytes(mut s, slice, is_report, host.now(), mut next_read, mut events) { break }
+    }
+    terminal.Host.close(move host).to_u8()
+}

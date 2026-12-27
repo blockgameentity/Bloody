@@ -1,0 +1,750 @@
+/// `tls_bogo` peer alert names, handshake expectation checks, and shim runner.
+namespace tls_bogo
+
+priv fn peer_alert_name(code: u8) -> str {
+    match code {
+        0 => "CLOSE_NOTIFY",
+        10 => "UNEXPECTED_MESSAGE",
+        20 => "BAD_RECORD_MAC",
+        22 => "RECORD_OVERFLOW",
+        40 => "HANDSHAKE_FAILURE",
+        42 => "BAD_CERTIFICATE",
+        43 => "UNSUPPORTED_CERTIFICATE",
+        44 => "CERTIFICATE_REVOKED",
+        45 => "CERTIFICATE_EXPIRED",
+        46 => "CERTIFICATE_UNKNOWN",
+        47 => "ILLEGAL_PARAMETER",
+        48 => "UNKNOWN_CA",
+        49 => "ACCESS_DENIED",
+        50 => "DECODE_ERROR",
+        51 => "DECRYPT_ERROR",
+        70 => "PROTOCOL_VERSION",
+        71 => "INSUFFICIENT_SECURITY",
+        80 => "INTERNAL_ERROR",
+        86 => "INAPPROPRIATE_FALLBACK",
+        90 => "USER_CANCELED",
+        109 => "MISSING_EXTENSION",
+        110 => "UNSUPPORTED_EXTENSION",
+        112 => "UNRECOGNIZED_NAME",
+        113 => "BAD_CERTIFICATE_STATUS_RESPONSE",
+        115 => "UNKNOWN_PSK_IDENTITY",
+        116 => "CERTIFICATE_REQUIRED",
+        120 => "NO_APPLICATION_PROTOCOL",
+        _ => "UNKNOWN",
+    }
+}
+
+priv fn format_tls_error(err: tls.Error) -> str {
+    match err {
+        tls.Error.Protocol { rule, at } => {
+            let alert = rule.alert()
+            "TLS_ERR RULE:$rule ALERT:$alert PHASE:$at"
+        }
+        tls.Error.Cert { fault, depth } => {
+            let alert = fault.alert()
+            "TLS_ERR CERT:$fault ALERT:$alert DEPTH:$depth"
+        }
+        tls.Error.Alert { code, at } => {
+            let name = peer_alert_name(code)
+            "TLS_ERR PEER_ALERT:$name PEER_ALERT_CODE:$code PHASE:$at"
+        }
+        tls.Error.Truncated { at } => "TLS_ERR TRUNCATED PHASE:$at",
+        tls.Error.Io { fault } => "TLS_ERR IO:$fault",
+    }
+}
+
+priv fn read_u24_be(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 16) | (b[at + 1].to_u64() << 8) | b[at + 2].to_u64()
+}
+
+/// Collects unencrypted TLS handshake record fragments (`content_type == 22`) up to `HS_SNIFF_LIMIT`
+/// so the shim can verify `-expect-hrr`, `-expect-no-hrr`, `-expect-server-name`,
+/// `-expect-no-server-name`, and `-expect-advertised-alpn` after `pkg/tls` accepts the handshake.
+priv struct HsSniffer {
+    priv raw: std.bytes.Bytes,
+    priv hs: std.bytes.Bytes,
+    priv done: bool,
+    priv truncated: bool,
+}
+
+priv fn sniffer_new() -> HsSniffer {
+    HsSniffer { raw: std.bytes.Bytes.new(), hs: std.bytes.Bytes.new(), done: false, truncated: false }
+}
+
+priv fn sniffer_first_msg_complete(b: [u8]) -> bool {
+    if b.len() < 4 { return false }
+    let body_len: u64 = read_u24_be(b, 1)
+    4 + body_len <= b.len()
+}
+
+priv fn sniffer_finish(mut s: HsSniffer) {
+    if !sniffer_first_msg_complete(s.hs.view_of()) {
+        s.truncated = true
+    }
+    s.done = true
+    s.raw.clear()
+}
+
+priv fn sniffer_feed(mut s: HsSniffer, bytes: [u8]) {
+    if s.done { return }
+    let off: u64 = 0
+    while off < bytes.len() {
+        let raw_avail: u64 = if s.raw.len() >= HS_RAW_LIMIT { 0 } else { HS_RAW_LIMIT - s.raw.len() }
+        if raw_avail == 0 {
+            sniffer_finish(mut s)
+            return
+        }
+        let rem: u64 = bytes.len() - off
+        let take_raw: u64 = if rem > raw_avail { raw_avail } else { rem }
+        s.raw.push_bytes(bytes[off..off + take_raw])
+        off += take_raw
+        loop {
+            if s.raw.len() < 5 { break }
+            let kind: u8 = s.raw.byte(0)
+            let rlen: u64 = std.bytes.load_u16_be(s.raw.view_of(), 3).to_u64()
+            if s.raw.len() < 5 + rlen { break }
+            if kind == 22 {
+                let hs_avail: u64 = if s.hs.len() >= HS_SNIFF_LIMIT { 0 } else { HS_SNIFF_LIMIT - s.hs.len() }
+                let hit_hs_cap: bool = rlen > hs_avail
+                let take_hs: u64 = if hit_hs_cap { hs_avail } else { rlen }
+                if take_hs > 0 { s.hs.push_bytes(s.raw.view_range(5, 5 + take_hs)) }
+                if sniffer_first_msg_complete(s.hs.view_of()) || hit_hs_cap {
+                    sniffer_finish(mut s)
+                    return
+                }
+            } else if kind == 23 {
+                sniffer_finish(mut s)
+                return
+            }
+            s.raw.consume(5 + rlen)
+        }
+    }
+}
+
+priv fn sniffer_saw_hrr(s: HsSniffer) -> Option<bool> {
+    if s.truncated { return .None }
+    let b: [u8] = s.hs.view_of()
+    if !sniffer_first_msg_complete(b) || b[0] != 2 || b.len() < 38 { return .None }
+    .Some(std.bytes.eq(b[6..38], HRR_RANDOM))
+}
+
+priv struct ClientHelloMeta {
+    priv sni: Option<str>,
+    priv alpn_wire: Option<std.bytes.Bytes>,
+}
+
+priv fn parse_client_hello_meta(s: HsSniffer) -> Option<ClientHelloMeta> {
+    if s.truncated { return .None }
+    let b: [u8] = s.hs.view_of()
+    if !sniffer_first_msg_complete(b) || b[0] != 1 { return .None }
+    let body_len: u64 = read_u24_be(b, 1)
+    let end: u64 = 4 + body_len
+    let at: u64 = 4
+    if end - at < 34 { return .None }
+    at += 34 // version + random
+    if end - at < 1 { return .None }
+    let sid_len: u64 = b[at].to_u64()
+    at += 1
+    if end - at < sid_len { return .None }
+    at += sid_len
+    if end - at < 2 { return .None }
+    let cs_len: u64 = std.bytes.load_u16_be(b, at).to_u64()
+    at += 2
+    if end - at < cs_len { return .None }
+    at += cs_len
+    if end - at < 1 { return .None }
+    let cm_len: u64 = b[at].to_u64()
+    at += 1
+    if end - at < cm_len { return .None }
+    at += cm_len
+    if end - at < 2 { return .None }
+    let ext_len: u64 = std.bytes.load_u16_be(b, at).to_u64()
+    at += 2
+    if end - at != ext_len { return .None }
+    let ext_end: u64 = at + ext_len
+    let sni: Option<str> = .None
+    let alpn_wire: Option<std.bytes.Bytes> = .None
+    while at < ext_end {
+        if ext_end - at < 4 { return .None }
+        let etype: u16 = std.bytes.load_u16_be(b, at)
+        let elen: u64 = std.bytes.load_u16_be(b, at + 2).to_u64()
+        at += 4
+        if ext_end - at < elen { return .None }
+        if etype == 0x0000 {
+            if elen < 2 { return .None }
+            let list_len: u64 = std.bytes.load_u16_be(b, at).to_u64()
+            if list_len != elen - 2 { return .None }
+            let p: u64 = at + 2
+            let pend: u64 = p + list_len
+            if pend - p < 3 || b[p] != 0 { return .None }
+            let nlen: u64 = std.bytes.load_u16_be(b, p + 1).to_u64()
+            if nlen != pend - p - 3 { return .None }
+            let .Some(host) = decode_utf8(b[p + 3..p + 3 + nlen]) else { return .None }
+            sni = .Some(host)
+        } else if etype == 0x0010 {
+            if elen < 2 { return .None }
+            let list_len: u64 = std.bytes.load_u16_be(b, at).to_u64()
+            if list_len != elen - 2 { return .None }
+            let buf = std.bytes.Bytes.new()
+            buf.push_bytes(b[at + 2..at + 2 + list_len])
+            alpn_wire = .Some(buf)
+        }
+        at += elen
+    }
+    .Some(ClientHelloMeta { sni, alpn_wire })
+}
+
+priv fn check_common_expectations(
+    cfg: ShimConfig,
+    suite: tls.CipherSuite,
+    group: tls.Group,
+    alpn: Option<str>,
+    saw_hrr: Option<bool>,
+) -> Option<str> {
+    if cfg.expect_version is .Some(v) && v != TLS13_VERSION {
+        return .Some("EXPECT_MISMATCH:version:got 0x0304 want $v")
+    }
+    let scode: u16 = suite.code()
+    if cfg.expect_cipher is .Some(want) && want != scode {
+        return .Some("EXPECT_MISMATCH:cipher:got $scode want $want")
+    }
+    if cfg.expect_cipher_aes is .Some(want) && want != scode {
+        return .Some("EXPECT_MISMATCH:cipher_aes:got $scode want $want")
+    }
+    let gcode: u16 = group.code()
+    if cfg.expect_curve_id is .Some(want) && want != gcode {
+        return .Some("EXPECT_MISMATCH:curve:got $gcode want $want")
+    }
+    if cfg.expect_hrr {
+        match saw_hrr {
+            .Some(true) => (),
+            .Some(false) => return .Some("EXPECT_MISMATCH:expected HRR"),
+            .None => return .Some("EXPECT_MISMATCH:unobserved"),
+        }
+    }
+    if cfg.expect_no_hrr {
+        match saw_hrr {
+            .Some(false) => (),
+            .Some(true) => return .Some("EXPECT_MISMATCH:unexpected HRR"),
+            .None => return .Some("EXPECT_MISMATCH:unobserved"),
+        }
+    }
+    if cfg.expect_alpn is .Some(want) {
+        let got_alpn: str = match alpn { .Some(s) => s, .None => "" }
+        if want != got_alpn {
+            return .Some("EXPECT_MISMATCH:alpn:got '$got_alpn' want '$want'")
+        }
+    }
+    .None
+}
+
+priv fn seal_and_drain(
+    fd: std.os.Fd,
+    mut session: tls.Session,
+    data: [u8],
+    mut tx: std.bytes.Bytes,
+    mut waiter: FdWaiter,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    tx.reserve(tls.sealed_len(data.len()))
+    if session.seal(data, mut tx) is .Err(err) {
+        return .Err(format_tls_error(err))
+    }
+    drain_tx(fd, mut tx, mut waiter, deadline_ns)
+}
+
+priv fn run_exchange(
+    cfg: ShimConfig,
+    fd: std.os.Fd,
+    move session: tls.Session,
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+    mut waiter: FdWaiter,
+    deadline_ns: u64,
+) -> ShimOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if drain_tx(fd, mut tx, mut waiter, deadline_ns) is .Err(e) {
+        session.abort()
+        return .Fail { msg: e }
+    }
+
+    if cfg.shim_writes_first {
+        let k: u64 = 0
+        while k < cfg.repeat_shim_initial_write {
+            if seal_and_drain(fd, mut session, cfg.shim_initial_write.view_of(), mut tx, mut waiter, deadline_ns) is .Err(e) {
+                session.abort()
+                return .Fail { msg: e }
+            }
+            k += 1
+        }
+    }
+
+    let plain = std.bytes.Bytes.new()
+    let plain_off: u64 = 0
+    let plain_fresh: bool = false
+    let peer_closed: bool = false
+    let echo = std.bytes.Bytes.new()
+
+    if !cfg.shim_shuts_down {
+        loop {
+            while plain_off >= plain.len() && !peer_closed {
+                plain.clear()
+                plain_off = 0
+                let opened: Result<tls.Opened, tls.Error> = try {
+                    .Ok(session.open(mut rx, mut plain, mut tx)?)
+                } catch {
+                    err => .Err(err),
+                }
+                match opened {
+                    .Ok(tls.Opened.Data) => {
+                        if plain.len() > 0 {
+                            plain_fresh = true
+                            if tx.len() > 0 && drain_tx(fd, mut tx, mut waiter, deadline_ns) is .Err(e) {
+                                session.abort()
+                                return .Fail { msg: e }
+                            }
+                        }
+                    }
+                    // Keep queued KeyUpdate(update_not_requested) replies in `tx` across Handled
+                    // and NeedMore: pkg/tls coalesces consecutive KeyUpdate requests via
+                    // TrafficState.key_update_tail only while `tx` remains non-empty
+                    // (`hs_sync_key_update_tail` in `pkg/tls/handshake/client.blood`, coalescing guard in `pkg/tls/handshake/wire.blood`, RFC 8446 §4.6.3). Draining here
+                    // empties `tx` between back-to-back KeyUpdate reads and breaks
+                    // KeyUpdate-Requested with `tls: unexpected KeyUpdate message`.
+                    // `tx` is still drained on non-empty Data, PeerClosed, Err, and shutdown.
+                    .Ok(tls.Opened.Handled) => (),
+                    .Ok(tls.Opened.PeerClosed) => {
+                        peer_closed = true
+                        if tx.len() > 0 && drain_tx(fd, mut tx, mut waiter, deadline_ns) is .Err(e) {
+                            session.abort()
+                            return .Fail { msg: e }
+                        }
+                    }
+                    .Ok(tls.Opened.NeedMore) => {
+                        match recv_more(fd, mut rx, mut waiter, deadline_ns) {
+                            .Got => (),
+                            .Eof => {
+                                if cfg.check_close_notify || rx.len() > 0 {
+                                    session.abort()
+                                    return .Fail { msg: "TLS_ERR TRUNCATED PHASE:Connected" }
+                                }
+                                break
+                            }
+                            .Err { msg } => {
+                                session.abort()
+                                return .Fail { msg }
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        flush_best_effort(fd, mut tx, mut waiter, deadline_ns)
+                        session.abort()
+                        return .Fail { msg: format_tls_error(err) }
+                    }
+                }
+            }
+
+            if plain_off >= plain.len() { break }
+
+            let avail: u64 = plain.len() - plain_off
+            let take: u64 = if cfg.read_size == 0 || avail <= cfg.read_size { avail } else { cfg.read_size }
+
+            if cfg.key_update || (cfg.key_update_before_read && plain_fresh && !peer_closed) {
+                tx.reserve(tls.sealed_len(5))
+                if session.update_keys(.NotRequested, mut tx) is .Err(err) {
+                    session.abort()
+                    return .Fail { msg: format_tls_error(err) }
+                }
+            }
+            plain_fresh = false
+
+            echo.clear()
+            echo.reserve(take)
+            for j in 0..take {
+                echo.push_byte(plain.byte(plain_off + j) ^ 0xff)
+            }
+            plain_off += take
+
+            if seal_and_drain(fd, mut session, echo.view_of(), mut tx, mut waiter, deadline_ns) is .Err(e) {
+                session.abort()
+                return .Fail { msg: e }
+            }
+        }
+    }
+
+    if cfg.check_close_notify && !peer_closed {
+        session.abort()
+        return .Fail { msg: "TLS_ERR TRUNCATED PHASE:Connected" }
+    }
+
+    session.close_notify(mut tx)
+    flush_best_effort(fd, mut tx, mut waiter, deadline_ns)
+    std.sys.Net.shutdown_write(fd) ?? ()
+    .Ok
+}
+
+priv fn load_trust_store(paths: [std.path.OsPath]) -> Result<tls.TrustStore, ShimOutcome>
+    needs { std.sys.Fs }
+{
+    let combined = std.bytes.Bytes.new()
+    for p in paths {
+        if p.is_empty() { continue }
+        let data: Vec<u8> = try { std.sys.Fs.read_os(p)? } catch {
+            err => return .Err(.Fail { msg: "IO:trust_cert:$err" }),
+        }
+        combined.push_bytes(data.view_of())
+        combined.push_byte('\n')
+    }
+    let store: tls.TrustStore = try {
+        tls.TrustStore.from_pem(combined.view_of())?
+    } catch {
+        err => return .Err(.Fail { msg: format_tls_error(err) }),
+    }
+    if store.len() == 0 && store.skipped() > 0 {
+        return .Err(.Unimplemented { msg: "trust anchor uses unsupported key/signature algorithm" })
+    }
+    .Ok(store)
+}
+
+priv fn prepare_client(cfg: ShimConfig) -> Result<tls.ClientConfig, ShimOutcome> needs { std.sys.Fs } {
+    if cfg.curves.len() > 0 && !is_default_client_curves(cfg.curves.view_of()) {
+        return .Err(.Unimplemented { msg: "client -curves customization unsupported by pkg/tls" })
+    }
+    if cfg.tls13_ciphers.len() > 0 && !is_default_client_suites(cfg.tls13_ciphers.view_of()) {
+        return .Err(.Unimplemented { msg: "client -tls13-ciphers customization unsupported by pkg/tls" })
+    }
+    let sig_schemes: Vec<tls.SigScheme> = if cfg.verify_prefs.len() > 0 {
+        let .Some(ss) = map_sig_schemes(cfg.verify_prefs.view_of()) else {
+            return .Err(.Unimplemented { msg: "unsupported signature scheme in -verify-prefs" })
+        }
+        ss
+    } else {
+        []
+    }
+    let roots: tls.TrustStore = match load_trust_store(cfg.trust_certs.view_of()) {
+        .Ok(r) => r,
+        .Err(out) => return .Err(out),
+    }
+    let host_str: str = match cfg.host_name {
+        .Some(h) => h.clone(),
+        .None => DEFAULT_HOST,
+    }
+    let server_name: tls.ServerName = try {
+        tls.ServerName.parse(host_str)?
+    } catch {
+        tls.BadServerName { .. } => return .Err(.Fail { msg: "TLS_ERR BAD_SERVER_NAME" }),
+    }
+    let alpn: Vec<str> = []
+    for p in cfg.advertise_alpn { alpn.push(p.clone()) }
+    .Ok(tls.ClientConfig {
+        server_name,
+        roots,
+        alpn,
+        sig_schemes,
+    })
+}
+
+priv fn run_client(
+    cfg: ShimConfig,
+    move client_cfg: tls.ClientConfig,
+    fd: std.os.Fd,
+    seed: [u8; 32],
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+    mut waiter: FdWaiter,
+    deadline_ns: u64,
+) -> ShimOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sniffer = sniffer_new()
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let hs: tls.TlsHandshake = tls.TlsHandshake.client(move client_cfg, seed, now)
+    loop (cur: tls.TlsHandshake = move hs) {
+        let step: Result<tls.Progress, tls.Error> = try {
+            .Ok(cur.step(mut rx, mut tx)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move step {
+            .Err(err) => {
+                flush_best_effort(fd, mut tx, mut waiter, deadline_ns)
+                return .Fail { msg: format_tls_error(err) }
+            }
+            .Ok(tls.Progress.NeedMore { hs: next }) => {
+                if drain_tx(fd, mut tx, mut waiter, deadline_ns) is .Err(e) {
+                    let _ = next.abort()
+                    return .Fail { msg: e }
+                }
+                let before: u64 = rx.len()
+                match recv_more(fd, mut rx, mut waiter, deadline_ns) {
+                    .Got => {
+                        if rx.len() > before {
+                            sniffer_feed(mut sniffer, rx.view_range(before, rx.len()))
+                        }
+                        continue(next)
+                    }
+                    .Eof => {
+                        let at = next.abort()
+                        return .Fail { msg: "TLS_ERR TRUNCATED PHASE:$at" }
+                    }
+                    .Err { msg } => {
+                        let _ = next.abort()
+                        return .Fail { msg }
+                    }
+                }
+            }
+            .Ok(tls.Progress.Established { session, peer }) => {
+                if cfg.expect_no_peer_cert {
+                    session.abort()
+                    return .Fail { msg: "EXPECT_MISMATCH:expected no peer cert" }
+                }
+                if cfg.expect_peer_sigalg is .Some(want) && want != peer.scheme.code() {
+                    let got = peer.scheme.code()
+                    session.abort()
+                    return .Fail { msg: "EXPECT_MISMATCH:peer_sigalg:got $got want $want" }
+                }
+                if check_common_expectations(cfg, peer.suite, peer.group, peer.alpn, sniffer_saw_hrr(sniffer)) is .Some(msg) {
+                    session.abort()
+                    return .Fail { msg }
+                }
+                return run_exchange(cfg, fd, move session, mut rx, mut tx, mut waiter, deadline_ns)
+            }
+        }
+    }
+}
+
+priv fn server_config_outcome(err: tls.ServerConfigError) -> ShimOutcome {
+    match err {
+        tls.ServerConfigError.UnsupportedKey => .Unimplemented { msg: "unsupported server key algorithm" },
+        tls.ServerConfigError.BadChain { fault, depth } => {
+            match fault {
+                tls.CertError.UnsupportedKey | tls.CertError.UnsupportedSignature => {
+                    .Unimplemented { msg: "unsupported server cert key/signature at depth $depth" }
+                }
+                _ => .Fail { msg: "TLS_ERR SERVER_CERT:$fault DEPTH:$depth" },
+            }
+        }
+        _ => .Fail { msg: "TLS_ERR SERVER_CONFIG:$err" },
+    }
+}
+
+priv fn prepare_server(cfg: ShimConfig) -> Result<tls.TlsServer, ShimOutcome> needs { std.sys.Fs } {
+    let .Some(cert_path) = cfg.cert_file else {
+        return .Err(.Unimplemented { msg: "server requires -cert-file" })
+    }
+    let .Some(key_path) = cfg.key_file else {
+        return .Err(.Unimplemented { msg: "server requires -key-file" })
+    }
+    let cert_pem: Vec<u8> = try { std.sys.Fs.read_os(cert_path)? } catch {
+        err => return .Err(.Fail { msg: "IO:cert_file:$err" }),
+    }
+    let key_pem: Vec<u8> = try { std.sys.Fs.read_os(key_path)? } catch {
+        err => return .Err(.Fail { msg: "IO:key_file:$err" }),
+    }
+    defer { std.crypto.Wipe.wipe_in_place(mut key_pem) }
+
+    let groups: Vec<tls.Group> = if cfg.curves.len() > 0 {
+        let .Some(gs) = map_groups(cfg.curves.view_of()) else {
+            return .Err(.Unimplemented { msg: "unsupported curve in -curves" })
+        }
+        gs
+    } else {
+        []
+    }
+    let suites: Vec<tls.CipherSuite> = if cfg.tls13_ciphers.len() > 0 {
+        let .Some(ss) = map_suites(cfg.tls13_ciphers.view_of()) else {
+            return .Err(.Unimplemented { msg: "unsupported cipher in -tls13-ciphers" })
+        }
+        ss
+    } else {
+        []
+    }
+    let alpn: Vec<str> = if cfg.decline_alpn {
+        []
+    } else if cfg.reject_alpn {
+        // Non-empty sentinel unmatched by any BoGo ALPN offer so pkg/tls emits no_application_protocol.
+        ["__tls_bogo_reject_alpn__"]
+    } else if cfg.select_alpn is .Some(proto) {
+        if proto.len() == 0 { [] } else { [proto.clone()] }
+    } else {
+        []
+    }
+    let identity: tls.ServerIdentity = try {
+        tls.ServerIdentity.from_pem(cert_pem.view_of(), key_pem.view_of(), [])?
+    } catch {
+        err => return .Err(server_config_outcome(err)),
+    }
+    let server: tls.TlsServer = try {
+        tls.TlsServer.from_config(tls.ServerConfig {
+            identities: [identity],
+            fallback: .Some(0),
+            alpn,
+            suites,
+            groups,
+        })?
+    } catch {
+        err => return .Err(server_config_outcome(err)),
+    }
+    .Ok(server)
+}
+
+priv fn run_server(
+    cfg: ShimConfig,
+    server: tls.TlsServer,
+    fd: std.os.Fd,
+    seed: [u8; 32],
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+    mut waiter: FdWaiter,
+    deadline_ns: u64,
+) -> ShimOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+
+    let in_sniffer = sniffer_new()
+    let out_sniffer = sniffer_new()
+    let hs: tls.ServerHandshake = server.handshake(seed)
+    loop (cur: tls.ServerHandshake = move hs) {
+        let tx_before: u64 = tx.len()
+        let step: Result<tls.ServerProgress, tls.Error> = try {
+            .Ok(cur.step(mut rx, mut tx)?)
+        } catch {
+            err => .Err(err),
+        }
+        if tx.len() > tx_before {
+            sniffer_feed(mut out_sniffer, tx.view_range(tx_before, tx.len()))
+        }
+        match move step {
+            .Err(err) => {
+                flush_best_effort(fd, mut tx, mut waiter, deadline_ns)
+                return .Fail { msg: format_tls_error(err) }
+            }
+            .Ok(tls.ServerProgress.NeedMore { hs: next }) => {
+                if drain_tx(fd, mut tx, mut waiter, deadline_ns) is .Err(e) {
+                    let _ = next.abort()
+                    return .Fail { msg: e }
+                }
+                let before: u64 = rx.len()
+                match recv_more(fd, mut rx, mut waiter, deadline_ns) {
+                    .Got => {
+                        if rx.len() > before {
+                            sniffer_feed(mut in_sniffer, rx.view_range(before, rx.len()))
+                        }
+                        continue(next)
+                    }
+                    .Eof => {
+                        let at = next.abort()
+                        return .Fail { msg: "TLS_ERR TRUNCATED PHASE:$at" }
+                    }
+                    .Err { msg } => {
+                        let _ = next.abort()
+                        return .Fail { msg }
+                    }
+                }
+            }
+            .Ok(tls.ServerProgress.Established { session, peer }) => {
+                let meta_opt = parse_client_hello_meta(in_sniffer)
+                if cfg.expect_server_name is .Some(_)
+                    || cfg.expect_no_server_name
+                    || cfg.expect_advertised_alpn is .Some(_)
+                {
+                    let .Some(meta) = meta_opt else {
+                        session.abort()
+                        return .Fail { msg: "EXPECT_MISMATCH:unobserved" }
+                    }
+                    if cfg.expect_server_name is .Some(want) {
+                        let got: str = match meta.sni { .Some(s) => s, .None => "" }
+                        if got != want {
+                            session.abort()
+                            return .Fail { msg: "EXPECT_MISMATCH:sni:got '$got' want '$want'" }
+                        }
+                    }
+                    if cfg.expect_no_server_name && meta.sni is .Some(_) {
+                        session.abort()
+                        return .Fail { msg: "EXPECT_MISMATCH:unexpected sni" }
+                    }
+                    if cfg.expect_advertised_alpn is .Some(want) {
+                        let matched: bool = match meta.alpn_wire {
+                            .Some(got) => std.bytes.eq(got.view_of(), want.view_of()),
+                            .None => want.len() == 0,
+                        }
+                        if !matched {
+                            session.abort()
+                            return .Fail { msg: "EXPECT_MISMATCH:advertised_alpn" }
+                        }
+                    }
+                }
+                // Check server HRR from outbound handshake bytes (ServerPeer exposes no HRR flag).
+                if check_common_expectations(cfg, peer.suite, peer.group, peer.alpn, sniffer_saw_hrr(out_sniffer)) is .Some(msg) {
+                    session.abort()
+                    return .Fail { msg }
+                }
+                return run_exchange(cfg, fd, move session, mut rx, mut tx, mut waiter, deadline_ns)
+            }
+        }
+    }
+}
+
+priv fn connect_and_identify(
+    cfg: ShimConfig,
+    mut waiter: FdWaiter,
+    mut tx: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Result<std.os.Fd, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, BogoNetSys } {
+    let fd: std.os.Fd = match move connect_loopback(cfg.port, cfg.ipv6, mut waiter, deadline_ns) {
+        .Ok(f) => f,
+        .Err(msg) => return .Err(msg),
+    }
+    tx.push_u64_le(cfg.shim_id)
+    if drain_tx(fd, mut tx, mut waiter, deadline_ns) is .Err(msg) {
+        deregister_waiter(mut waiter, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+        return .Err(msg)
+    }
+    .Ok(fd)
+}
+
+priv fn run_shim(cfg: ShimConfig) -> ShimOutcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc, BogoNetSys }
+{
+    let .Some(seed) = random_seed() else {
+        return .Fail { msg: "IO:random_unavailable" }
+    }
+    defer { std.crypto.Wipe.wipe_in_place(mut seed) }
+
+    let waiter: FdWaiter = try { open_waiter()? } catch {
+        err => return .Fail { msg: "IO:poll_open:$err" },
+    }
+    defer { close_waiter(mut waiter) }
+
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+
+    if cfg.is_server {
+        let server: tls.TlsServer = match move prepare_server(cfg) {
+            .Ok(s) => s,
+            .Err(out) => return out,
+        }
+        defer { server.close() }
+        let deadline_ns: u64 = deadline_after_ms(DEFAULT_TIMEOUT_MS)
+        let fd: std.os.Fd = match move connect_and_identify(cfg, mut waiter, mut tx, deadline_ns) {
+            .Ok(f) => f,
+            .Err(msg) => return .Fail { msg },
+        }
+        defer {
+            deregister_waiter(mut waiter, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+        }
+        run_server(cfg, server, fd, seed, mut rx, mut tx, mut waiter, deadline_ns)
+    } else {
+        let client_cfg: tls.ClientConfig = match move prepare_client(cfg) {
+            .Ok(c) => c,
+            .Err(out) => return out,
+        }
+        let deadline_ns: u64 = deadline_after_ms(DEFAULT_TIMEOUT_MS)
+        let fd: std.os.Fd = match move connect_and_identify(cfg, mut waiter, mut tx, deadline_ns) {
+            .Ok(f) => f,
+            .Err(msg) => return .Fail { msg },
+        }
+        defer {
+            deregister_waiter(mut waiter, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+        }
+        run_client(cfg, move client_cfg, fd, seed, mut rx, mut tx, mut waiter, deadline_ns)
+    }
+}

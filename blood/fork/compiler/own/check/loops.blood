@@ -1,0 +1,516 @@
+/// `for`-loop source immutability (`check_loop_sources`), `check_call_authority`,
+/// reaching-bind consumption, and linear temporary checks (`check_linear_temps`) for `check.blood`.
+namespace blood.own;
+
+/// A `for` source is lent for the whole loop, whatever its element kind: the hidden
+/// `LoopSource` local holds it from its fill to the loop's last access through it. A write that
+/// overlaps the source and can reach another access through that local (the body iterating again,
+/// reading or writing the element an exclusive `for x in mut xs` walk binds in place) is
+/// `AliasedLoopSource`; a write on the break or exhaustion edge reaches none and stands. The
+/// refusal replaces any `live_view` the same write drew, so the overlap is named once.
+priv fn check_loop_sources(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, oracle: CalleeOracle, mut out: CheckResult) {
+    let found: Vec<CheckDiag> = []
+    let call_arg_site: Vec<bool> = []
+    for li in 0..g.locals.rows.len() {
+        if !(g.locals.rows[li].role is blood.LocalRole.LoopSource) { continue }
+        if call_arg_site.len() == 0 {
+            call_arg_site = Vec.filled(g.uses.rows.len(), false)
+            for oi in 0..g.ops.rows.len() {
+                if g.ops.rows[oi] is blood.cfg.Op.Call || g.ops.rows[oi] is blood.cfg.Op.Intrinsic {
+                    for a in oracle_op_args(g, oracle, oi) { if a is blood.cfg.Arg.Site { site } { call_arg_site[blood.Ordinal.index(site)] = true } }
+                }
+            }
+        }
+        let local: blood.LocalId = blood.Ordinal.of(li)
+        let Option.Some((fill, source)) = check_loop_source_place(g, local) else { continue }
+        let sp = flow_path(g, d, source)
+        // Every access through the loop's source: the element each turn reads *or writes*, since an
+        // exclusive walk binds the element's own place and a write is the body's whole use of it.
+        let accesses: Vec<blood.cfg.OpId> = []
+        for oi in 0..g.ops.rows.len() {
+            let tlo = d.op_touch_off[oi].to_u64()
+            let thi = d.op_touch_off[oi + 1].to_u64()
+            let hit = for ti in tlo..thi {
+                match d.op_touches[ti].operand {
+                    blood.cfg.Operand.Site { site } => if g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)].root is blood.cfg.Root.Local { local: at } && at == local { break true },
+                    blood.cfg.Operand.Place { place } => if g.places.rows[blood.Ordinal.index(place)].root is blood.cfg.Root.Local { local: at } && at == local { break true },
+                    _ => ()
+                }
+            } else { false }
+            if hit { accesses.push(blood.Ordinal.of(oi)) }
+        }
+        for oi in 0..g.ops.rows.len() {
+            let id: blood.cfg.OpId = blood.Ordinal.of(oi)
+            if !mode.rpo.reached[blood.Ordinal.index(mode.rpo.op_block[oi])] || !check_writes_path(g, d, oracle, call_arg_site, id, sp) { continue }
+            if check_reaches_any(g, mode.rpo, id, fill, accesses) {
+                let lender: Option<u32> = if g.places.rows[blood.Ordinal.index(source)].root is blood.cfg.Root.Local { local: s } { Option.Some(blood.Ordinal.index(s).to_u32()) } else { Option.None }
+                found.push(CheckDiag { code: blood.Code.AliasedLoopSource, site: g.op_site(id), why: Why.Loan { local: Option<u32>.None, lender, view_holder: Option.Some(li.to_u32()), borrow_op: Option<blood.cfg.OpId>.None } })
+            }
+        }
+    }
+    if found.len() == 0 { return }
+    for diag in out.diags {
+        if diag.code is blood.Code.LiveView && found.any(|f| f.site == diag.site) { continue }
+        found.push(diag.clone())
+    }
+    out.diags = found
+}
+/// A `LoopSource` local's one fill, and the place it borrows. A source copied or moved in
+/// (`for x in xs.copy()`) owns its value and lends nothing. The handle an exclusive walk reads its
+/// elements through (`for x in mut xs` binds a `[T]` over `xs`'s own storage) is an intrinsic over
+/// the source — `buf_slice_mut(mut xs, ..)` for a `Vec` or an array — so the place that op lends is
+/// the source, and every other write to it aliases the walk.
+priv fn check_loop_source_place(g: blood.cfg.Cfg, local: blood.LocalId) -> Option<(blood.cfg.OpId, blood.cfg.PlaceId)> {
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Fill { dst, src } = g.ops.rows[oi] else { continue }
+        let p = g.places.rows[blood.Ordinal.index(dst)]
+        if p.steps.len() != 0 || !(p.root is blood.cfg.Root.Local { local: at } && at == local) { continue }
+        for def in g.ops.rows {
+            let blood.cfg.Op.Read { dst: t, site } = def else { continue }
+            if t != src { continue }
+            let u = g.use_site(site)
+            if u.how == blood.cfg.Use.Copy || u.how == blood.cfg.Use.Move { return Option.None }
+            return Option.Some((blood.Ordinal.of(oi), u.place))
+        }
+        for oi2 in 0..g.ops.rows.len() {
+            let blood.cfg.Op.Intrinsic { dst: t, args, .. } = g.ops.rows[oi2] else { continue }
+            if t != src { continue }
+            for a in args {
+                let blood.cfg.Arg.Site { site } = a else { continue }
+                let u = g.use_site(site)
+                if u.how == blood.cfg.Use.Copy || u.how == blood.cfg.Use.Move { continue }
+                return Option.Some((blood.Ordinal.of(oi), u.place))
+            }
+            return Option.None
+        }
+        return Option.None
+    }
+    Option.None
+}
+/// Whether op `id` writes, moves out of or mutably lends a place overlapping `path`. A `mut`
+/// call argument writes only what the callee changes through it (`check_call_paths`):
+/// `flow_lose(mut cur.origins, ...)` changes `cur.origins.lost`, never `cur.origins.touched`.
+priv fn check_writes_path(g: blood.cfg.Cfg, d: BodyDomains, oracle: CalleeOracle, call_arg_site: Vec<bool>, id: blood.cfg.OpId, path: OwnPathId) -> bool {
+    let oi = blood.Ordinal.index(id)
+    let is_call = g.ops.rows[oi] is blood.cfg.Op.Call || g.ops.rows[oi] is blood.cfg.Op.Intrinsic
+    if g.ops.rows[oi] is blood.cfg.Op.Fill { dst } && own_path_overlaps(d.tree, flow_path(g, d, dst), path) { return true }
+    let args: [blood.cfg.Arg] = if is_call { oracle_op_args(g, oracle, oi) } else { [] }
+    let n_args = args.len()
+    let tlo = d.op_touch_off[oi].to_u64()
+    let thi = d.op_touch_off[oi + 1].to_u64()
+    for ti in tlo..thi {
+        let blood.cfg.Operand.Site { site } = d.op_touches[ti].operand else { continue }
+        let u = g.uses.rows[blood.Ordinal.index(site)]
+        if u.how != blood.cfg.Use.Mut && u.how != blood.cfg.Use.Move { continue }
+        let ai = if is_call { for k in 0..n_args { if args[k] is blood.cfg.Arg.Site { site: s } && s == site { break k } } else { n_args } } else { 0 }
+        // A `mut` site a call takes is judged at that call, not at the read that acquires it.
+        if u.how == blood.cfg.Use.Mut && ai == n_args && call_arg_site[blood.Ordinal.index(site)] { continue }
+        if u.how == blood.cfg.Use.Mut && ai < n_args && check_oracle_summary_idx(oracle, oi) is .Some(si) {
+            let sig = oracle.summaries[si]
+            if ai >= sig.changes.len() { continue }
+            let base = flow_path(g, d, u.place)
+            for cp in sig.changes[ai] { if check_change_overlaps(d, base, cp.steps, path) { return true } }
+            continue
+        }
+        if own_path_overlaps(d.tree, flow_path(g, d, u.place), path) { return true }
+    }
+    false
+}
+/// Whether a callee's change at `base` + `steps` overlaps `path`. The tree holds only the paths
+/// this body names; where `steps` leave it at `at`, `at` and `path` still meet when they already
+/// alias (e.g. diverging across `UnionField` steps), when `path` covers `at`, or when `step` cannot
+/// be proved disjoint from `path`'s next step below `at`.
+priv fn check_change_overlaps(d: BodyDomains, base: OwnPathId, steps: Vec<blood.PathStep>, path: OwnPathId) -> bool {
+    let at = base
+    for step in steps {
+        let Option.Some(next) = d.tree.children.lookup(OwnStepKey { up: at, step: step }) else {
+            if !own_path_overlaps(d.tree, at, path) { return false }
+            if own_path_covers(d.tree, path, at) || !own_path_covers(d.tree, at, path) { return true }
+            let depth = d.tree.paths[blood.Ordinal.index(at)].steps.len()
+            let psteps = d.tree.paths[blood.Ordinal.index(path)].steps
+            return !(depth < psteps.len() && blood.place.step_disjoint(step, psteps[depth]))
+        }
+        at = next
+    }
+    own_path_overlaps(d.tree, at, path)
+}
+/// Whether some op in `targets` can run after `from` before `refill` runs again: later in its
+/// block, or in any block a successor edge reaches (its own block again, around a loop). A path
+/// through `refill` reads a new source, so it ends there.
+priv fn check_reaches_any(g: blood.cfg.Cfg, rpo: RpoCfg, from: blood.cfg.OpId, refill: blood.cfg.OpId, targets: Vec<blood.cfg.OpId>) -> bool {
+    if targets.len() == 0 { return false }
+    let home = rpo.op_block[blood.Ordinal.index(from)]
+    let seen = Vec.filled(g.blocks.rows.len(), false)
+    let work: Vec<blood.cfg.BlockId> = []
+    let after = false
+    let open = for id in g.blocks.rows[blood.Ordinal.index(home)].ops {
+        if after && id == refill { break false }
+        if after && targets.contains(id) { return true }
+        if id == from { after = true }
+    } else { true }
+    if open { work.append_copy(rpo.succs[blood.Ordinal.index(home)]) }
+    while work.len() > 0 {
+        let b = work.pop() ?? break
+        let bi = blood.Ordinal.index(b)
+        if seen[bi] { continue }
+        seen[bi] = true
+        let through = for id in g.blocks.rows[bi].ops {
+            if id == refill { break false }
+            if targets.contains(id) { return true }
+        } else { true }
+        if through { for s in rpo.succs[bi] { if !seen[blood.Ordinal.index(s)] { work.push(s) } } }
+    }
+    false
+}
+priv fn check_call_authority(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mode: ModeResult, flow: FlowResult, cur: StateCursor, id: blood.cfg.OpId, arg: blood.cfg.Arg, path: OwnPathId, mut memo: Option<TypeMemo>, mut out: CheckResult) {
+    let ix = blood.Ordinal.index(path)
+    if d.tree.paths[ix].root is .Local(local) && d.local_root_cap[blood.Ordinal.index(local)] is .ReadOnly {
+        check_note(g, mut out, id, .CannotMutateImmutableBorrow, .Some(path), d)
+    } else {
+        check_in_place_authority(g, d, mode, flow, cur, path, .Write, id, mut out)
+    }
+    if !check_handles_writable_in(g, env, d, flow, cur, path, mut memo) { check_note(g, mut out, id, .CannotMutateImmutableBorrow, .Some(path), d) }
+}
+
+/// Whether `dst` names the whole local `target` with no projections.
+@inline
+priv fn check_whole_local_fill(g: blood.cfg.Cfg, dst: blood.cfg.PlaceId, target: blood.LocalId) -> bool {
+    let p = g.place_view(dst)
+    p.steps.len() == 0 && p.root is .Local { local } && local == target
+}
+
+/// Stops a backward walk from a `Release.Take` of `target` at any op that rebinds, replaces, or
+/// ends `target`, marking the bound `Root.Temp` consumed when it hits an `Op.Bind` from a temp.
+priv fn check_bind_stop_op(g: blood.cfg.Cfg, op_id: blood.cfg.OpId, target: blood.LocalId, mut consumed: Vec<bool>) -> bool {
+    match g.ops.rows[blood.Ordinal.index(op_id)] {
+        .Bind { local, site } if local == target => {
+            if g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)].root is .Temp { temp } {
+                let ti = blood.Ordinal.index(temp)
+                if ti < consumed.len() { consumed[ti] = true }
+            }
+            true
+        }
+        .Fill { dst, .. } => check_whole_local_fill(g, dst, target)
+        .ScopeEnd { locals } => locals.contains(target)
+        _ => false
+    }
+}
+
+/// Advance a generation-stamped visited set: roll over on generation overflow, otherwise bump the
+/// generation, and ensure the stamp vector holds `len` entries.
+@inline
+priv fn check_next_epoch(mut stamp: Vec<u32>, mut gen: u32, len: u64) {
+    if gen == std.u32.MAX {
+        for k in 0..stamp.len() { stamp[k] = 0u32 }
+        gen = 1u32
+    } else {
+        gen += 1u32
+    }
+    compiler.ensure_vec(mut stamp, len, 0u32)
+}
+
+/// Visit every reached, in-bounds predecessor `(pred, index)` of `bi` in `rpo.preds` order.
+/// Returns immediately when `bi` is out of range of `rpo.preds`.
+@inline
+priv fn check_each_reach_pred(
+    nblocks: u64,
+    rpo: RpoCfg,
+    bi: u64,
+    visit: (blood.cfg.BlockId, u64) -> (),
+) {
+    if bi >= rpo.preds.len() { return }
+    for pred in rpo.preds[bi] {
+        let pi = blood.Ordinal.index(pred)
+        if pi < nblocks && pi < rpo.reached.len() && rpo.reached[pi] { visit(pred, pi) }
+    }
+}
+
+/// Scan `g.blocks.rows[bi].ops[0..min(end, len)]` backward, returning `true` on the first op for
+/// which `stop(op)` returns `true`.
+@inline
+priv fn check_scan_ops_rev(
+    g: blood.cfg.Cfg,
+    bi: u64,
+    end: u64,
+    stop: blood.cfg.OpId -> bool,
+) -> bool {
+    let bops = g.blocks.rows[bi].ops
+    let j = if end < bops.len() { end } else { bops.len() }
+    while j > 0 {
+        j -= 1
+        if stop(bops[j]) { return true }
+    }
+    false
+}
+
+/// Push the reached predecessors of `bi` for a backward bind walk, stamping each visited block
+/// with a fresh generation so callers never re-scan a block within one walk. Allocation of
+/// `visit_stamp` is deferred until a walk actually crosses a block edge.
+@inline
+priv fn check_push_reach_preds(nblocks: u64, rpo: RpoCfg, bi: u64, mut visit_stamp: Vec<u32>, mut visit_gen: u32, mut has_epoch: bool, mut work: Vec<blood.cfg.BlockId>) {
+    check_each_reach_pred(nblocks, rpo, bi) { pred, pi =>
+        if !has_epoch {
+            has_epoch = true
+            check_next_epoch(mut visit_stamp, mut visit_gen, nblocks)
+        }
+        if visit_stamp[pi] == visit_gen { return }
+        visit_stamp[pi] = visit_gen
+        work.push(pred)
+    }
+}
+
+/// Scan `bi`'s ops backward from `pos` for a stop of `target`, then push `bi`'s reached
+/// predecessors. `bi` itself is not stamped, so a cycle back to it still re-enters the worklist.
+@inline
+priv fn check_walk_block(g: blood.cfg.Cfg, rpo: RpoCfg, target: blood.LocalId, bi: u64, pos: u64, mut consumed: Vec<bool>, mut visit_stamp: Vec<u32>, mut visit_gen: u32, mut has_epoch: bool, mut work: Vec<blood.cfg.BlockId>) {
+    if (check_scan_ops_rev(g, bi, pos) { op_id =>
+        check_bind_stop_op(g, op_id, target, mut consumed)
+    }) { return }
+    check_push_reach_preds(g.blocks.rows.len(), rpo, bi, mut visit_stamp, mut visit_gen, mut has_epoch, mut work)
+}
+
+/// Marks every `Root.Temp` whose `Op.Bind` into `target` reaches a `Release.Take` in `takes`
+/// without passing through an intervening rebind, whole overwrite, or `ScopeEnd` of `target`.
+/// A take placed in one reached block seeds its walk directly; a `Shared` take falls back to
+/// scanning reached blocks. `visit_stamp` and `work` are reused across calls.
+priv fn check_consume_reaching_binds(g: blood.cfg.Cfg, rpo: RpoCfg, op_reach: Vec<OpReach>, target: blood.LocalId, takes: Vec<blood.cfg.OpId>, mut consumed: Vec<bool>, mut visit_stamp: Vec<u32>, mut visit_gen: u32, mut take_stamp: Vec<u32>, mut take_gen: u32, mut work: Vec<blood.cfg.BlockId>) {
+    let has_epoch = false
+    work.clear()
+    if takes.len() == 1 {
+        let toi = blood.Ordinal.index(takes[0])
+        if toi < op_reach.len() {
+            match op_reach[toi] {
+                .Reachable { block, pos } => {
+                    if block < g.blocks.rows.len() && pos < g.blocks.rows[block].ops.len() {
+                        check_walk_block(g, rpo, target, block, pos, mut consumed, mut visit_stamp, mut visit_gen, mut has_epoch, mut work)
+                    }
+                }
+                .Shared => {
+                    for bi in 0..g.blocks.rows.len() {
+                        if bi >= rpo.reached.len() || !rpo.reached[bi] { continue }
+                        let bops = g.blocks.rows[bi].ops
+                        for pos in 0..bops.len() {
+                            if bops[pos] == takes[0] {
+                                check_walk_block(g, rpo, target, bi, pos, mut consumed, mut visit_stamp, mut visit_gen, mut has_epoch, mut work)
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    } else {
+        check_next_epoch(mut take_stamp, mut take_gen, op_reach.len())
+        let has_shared = false
+        for take_op in takes {
+            let toi = blood.Ordinal.index(take_op)
+            if toi >= op_reach.len() || take_stamp[toi] == take_gen { continue }
+            take_stamp[toi] = take_gen
+            match op_reach[toi] {
+                .Reachable { block, pos } => {
+                    if block < g.blocks.rows.len() && pos < g.blocks.rows[block].ops.len() {
+                        check_walk_block(g, rpo, target, block, pos, mut consumed, mut visit_stamp, mut visit_gen, mut has_epoch, mut work)
+                    }
+                }
+                .Shared => has_shared = true
+                _ => ()
+            }
+        }
+        if has_shared {
+            for bi in 0..g.blocks.rows.len() {
+                if bi >= rpo.reached.len() || !rpo.reached[bi] { continue }
+                let bops = g.blocks.rows[bi].ops
+                for pos in 0..bops.len() {
+                    let oi = blood.Ordinal.index(bops[pos])
+                    if oi < op_reach.len() && op_reach[oi] is .Shared && take_stamp[oi] == take_gen {
+                        check_walk_block(g, rpo, target, bi, pos, mut consumed, mut visit_stamp, mut visit_gen, mut has_epoch, mut work)
+                    }
+                }
+            }
+        }
+    }
+    while work.len() > 0 {
+        let b = work.pop() ?? break
+        let bi = blood.Ordinal.index(b)
+        if bi >= g.blocks.rows.len() { continue }
+        check_walk_block(g, rpo, target, bi, g.blocks.rows[bi].ops.len(), mut consumed, mut visit_stamp, mut visit_gen, mut has_epoch, mut work)
+    }
+}
+
+/// Whether an op can run: `.Reachable { block, pos }` records the unique reached occurrence
+/// of an op; `.Shared` records two or more reached occurrences across the same or different
+/// reached blocks, `.Unreachable` if it sits only in unreached blocks, `.Unknown` if it sits
+/// in a block past `mode.rpo.reached.len()`, and `.Unplaced` for an op no block lists
+/// (matching `mode_graph`'s `g.entry` default). The lattice is order-independent:
+/// `Unplaced < Unreachable < Unknown < Reachable < Shared`; unreachable and unknown
+/// occurrences never turn a single reached occurrence into `.Shared`. Strictly unreachable
+/// ops (`.Unreachable`) are skipped everywhere. Producer checks skip only `.Unreachable`, so
+/// `.Unknown` and `.Unplaced` stay checked on the producer side (matching `mode_graph`'s
+/// `g.entry` default for producers); consumer scans require `.Reachable` or `.Shared`
+/// (`is_reachable`).
+@derive(Copy)
+priv enum OpReach {
+    Unplaced
+    Unreachable
+    Unknown
+    Reachable { block: u64, pos: u64 }
+    Shared
+}
+
+@inline
+priv fn OpReach.is_reachable(r: OpReach) -> bool {
+    r is .Reachable || r is .Shared
+}
+
+/// Every linear value is consumed: a temp an op defines, and a join slot (a temp filled as a
+/// place) that some use must take out whole.
+priv fn check_linear_temps(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mode: ModeResult, mut out: CheckResult) {
+    let has_linear = false
+    for ti in 0..g.temps.rows.len() {
+        if d.type_own[blood.Ordinal.index(g.temps.rows[ti])].linear { has_linear = true; break }
+    }
+    if !has_linear { return }
+    let op_reach: Vec<OpReach> = Vec.filled(g.ops.rows.len(), .Unplaced)
+    for bi in 0..g.blocks.rows.len() {
+        let bops = g.blocks.rows[bi].ops
+        for pos in 0..bops.len() {
+            let oi = blood.Ordinal.index(bops[pos])
+            if oi >= op_reach.len() { continue }
+            if bi >= mode.rpo.reached.len() {
+                if op_reach[oi] is .Unplaced || op_reach[oi] is .Unreachable { op_reach[oi] = .Unknown }
+            } else if mode.rpo.reached[bi] {
+                op_reach[oi] = if op_reach[oi].is_reachable() { .Shared } else { .Reachable { block: bi, pos } }
+            } else if op_reach[oi] is .Unplaced {
+                op_reach[oi] = .Unreachable
+            }
+        }
+    }
+    let consumed = Vec.filled(g.temps.rows.len(), false)
+    for oi in 0..g.ops.rows.len() {
+        if !op_reach[oi].is_reachable() { continue }
+        if oi + 1 >= d.op_touch_off.len() { continue }
+        let lo = d.op_touch_off[oi].to_u64()
+        let hi = d.op_touch_off[oi + 1].to_u64()
+        if lo < hi && hi <= d.op_touches.len() {
+            for ti in lo..hi {
+                let touch = d.op_touches[ti]
+                if touch.operand is blood.cfg.Operand.Temp { temp } && touch.access is blood.cfg.Access.Consume { consumed[blood.Ordinal.index(temp)] = true }
+            }
+        }
+    }
+    // A binder bound into a temp's payload aliases it: taking the binder whole moves the payload
+    // out, which uses the temp up (`match made { Option.Some { value: fd } => into_raw(move fd) }`,
+    // W2's `pattern_root_consume`). Every local bound from a temp resolves its reachable
+    // `Release.Take`s back to the reaching `Op.Bind`(s) via `check_consume_reaching_binds`, so
+    // intervening rebinds, whole overwrites, `ScopeEnd`, and sibling branches never falsely
+    // discharge a non-reaching bind.
+    let nl = g.locals.rows.len()
+    let bound_local: Vec<bool> = []
+    let temp_parent: Vec<Option<blood.cfg.TempId>> = Vec.filled(g.temps.rows.len(), Option<blood.cfg.TempId>.None)
+    let grants: Option<TypeGrants> = Option.None
+    let memo: Option<TypeMemo> = Option.None
+    for oi in 0..g.ops.rows.len() {
+        if !op_reach[oi].is_reachable() { continue }
+        let op = g.ops.rows[oi]
+        match op {
+            blood.cfg.Op.Bind { local, site } => {
+                let li = blood.Ordinal.index(local)
+                if li < nl && g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)].root is blood.cfg.Root.Temp { temp } {
+                    compiler.ensure_vec(mut bound_local, nl, false)
+                    bound_local[li] = true
+                    // A bits payload copies out, so it has no later Take to discharge its linear shell.
+                    if d.type_own[blood.Ordinal.index(g.temp_ty(temp))].linear {
+                        let gr = std.mem.take(mut grants) ?? type_grants(g.header.hash, g.types, env, g.evidence, g.header.linear_params)
+                        let m = std.mem.take(mut memo) ?? type_memo_new()
+                        let is_shell = linear_bits_shell(gr, g.types, env, mut m, g.temp_ty(temp))
+                        grants = Option.Some(move gr)
+                        memo = Option.Some(move m)
+                        if is_shell { consumed[blood.Ordinal.index(temp)] = true }
+                    }
+                }
+            }
+            blood.cfg.Op.Read { dst, site } => {
+                if g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)].root is blood.cfg.Root.Temp { temp } {
+                    temp_parent[blood.Ordinal.index(dst)] = Option.Some(temp)
+                }
+            }
+            _ => ()
+        }
+    }
+    let bind_takes: Vec<Vec<blood.cfg.OpId>> = if bound_local.len() != 0 { Vec.filled(nl, Vec.new<blood.cfg.OpId>()) } else { [] }
+    for ui in 0..g.uses.rows.len() {
+        let u = g.uses.rows[ui]
+        let p = g.places.rows[blood.Ordinal.index(u.place)]
+        if p.steps.len() != 0 || mode.releases[ui] != blood.Release.Take { continue }
+        let take_op = if ui < mode.rpo.use_consumer.len() { mode.rpo.use_consumer[ui] } else { u.op }
+        let toi = blood.Ordinal.index(take_op)
+        if toi >= op_reach.len() || !op_reach[toi].is_reachable() { continue }
+        match p.root {
+            blood.cfg.Root.Temp { temp } => { consumed[blood.Ordinal.index(temp)] = true }
+            blood.cfg.Root.Local { local } => {
+                let li = blood.Ordinal.index(local)
+                if li < nl && bound_local.len() != 0 && bound_local[li] {
+                    bind_takes[li].push(take_op)
+                }
+            }
+            _ => ()
+        }
+    }
+    if bound_local.len() != 0 {
+        let visit_stamp: Vec<u32> = []
+        let visit_gen = 0u32
+        let take_stamp: Vec<u32> = []
+        let take_gen = 0u32
+        let visit_work: Vec<blood.cfg.BlockId> = []
+        for li in 0..nl {
+            if bind_takes[li].len() != 0 {
+                check_consume_reaching_binds(g, mode.rpo, op_reach, blood.Ordinal.of(li), bind_takes[li], mut consumed, mut visit_stamp, mut visit_gen, mut take_stamp, mut take_gen, mut visit_work)
+            }
+        }
+    }
+    // Nested `match move` reads an inner switched temp out of an outer switched temp: consuming
+    // the inner payload discharges every enclosing switched temp along that chain.
+    let prop = true
+    while prop {
+        prop = false
+        for ti in 0..consumed.len() {
+            if consumed[ti] && temp_parent[ti] is Option.Some(parent) {
+                let pi = blood.Ordinal.index(parent)
+                if !consumed[pi] { consumed[pi] = true; prop = true }
+            }
+        }
+    }
+    // A reached return or raise uses up its value after propagation: a returned linear temp
+    // discharges itself (and a direct join-slot fill), while returning a projected/moved field
+    // (`return p.n`, `return Two { a: Fd, b: Fd }.a`) never discharges the temp holding siblings.
+    // `return p.n` forms a `temp_parent` edge when `p` is a temp.
+    for bi in 0..g.blocks.rows.len() {
+        if bi >= mode.rpo.reached.len() || !mode.rpo.reached[bi] { continue }
+        match g.blocks.rows[bi].term {
+            blood.cfg.Term.Return { value } | blood.cfg.Term.Raise { value } => {
+                let vi = blood.Ordinal.index(value)
+                if vi < consumed.len() { consumed[vi] = true }
+            }
+            _ => ()
+        }
+    }
+    let slot_noted = Vec.filled(g.temps.rows.len(), false)
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Fill { dst } = g.ops.rows[oi] else { continue }
+        let p = g.places.rows[blood.Ordinal.index(dst)]
+        let blood.cfg.Root.Temp { temp } = p.root else { continue }
+        let ti = blood.Ordinal.index(temp)
+        if p.steps.len() != 0 || slot_noted[ti] || consumed[ti] || !d.type_own[blood.Ordinal.index(g.temp_ty(temp))].linear { continue }
+        if op_reach[oi] is .Unreachable { continue }
+        slot_noted[ti] = true
+        check_note(g, mut out, blood.Ordinal.of(oi), blood.Code.LinearNotConsumed, Option<OwnPathId>.None, d)
+    }
+    for oi in 0..g.ops.rows.len() {
+        let dt = d.op_def_temp[oi]
+        if dt != std.u32.MAX {
+            let ti = dt.to_u64()
+            if op_reach[oi] is .Unreachable { continue }
+            if mode.temp_mode[ti] == ValMode.Own && d.type_own[blood.Ordinal.index(g.temps.rows[ti])].linear && !consumed[ti] { check_note(g, mut out, blood.Ordinal.of(oi), blood.Code.LinearNotConsumed, Option<OwnPathId>.None, d) }
+        }
+    }
+}

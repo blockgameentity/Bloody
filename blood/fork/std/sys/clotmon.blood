@@ -1,0 +1,580 @@
+/// Clotmon: the lazy adaptive monitor for the unified scheduler.
+///
+/// [[std.rt.ClotmonState]] is pure and deterministic: no syscalls, no globals, no heap. One
+/// [[std.rt.ClotmonState.tick]] folds scheduler observations into a [[std.rt.ClotmonTick]]:
+/// - **Lazy sleep cadence**: 20 us base while work is queued, exponential backoff to 10 ms when
+///   no work is queued, and an indefinite disarm (0% idle CPU) when no queued work, runnable Ps
+///   or blocked Ps remain.
+/// - **Starvation hatch**: 1 s with queued work and no completion emits `StarvationWake` (a
+///   wake/elastic-carrier check, never a trap), rate-limited per second and suppressed while
+///   `carrier_release_no_wake` or `eagain_no_rewake` is set.
+/// - **Controller epochs**: [[std.rt.ClotmonState.controller_step]] delegates to
+///   [[std.rt.WidthController]] at its jittered `next_epoch_ns` (230 +- 23 ms, never a fixed
+///   100 ms CFS tick), starting in `CtlMode.ObserveOnly` until live probes earn Active.
+/// - **PSI keep-alive**: [[std.rt.clotmon_keepalive_ns]] scales the 5 s idle carrier trim down
+///   smoothly with memory pressure in basis points and to 0 under `mem_pressure_high`.
+/// - **Stats wire**: [[std.rt.tasks_stats_write_json]] / [[std.rt.tasks_stats_emit]] write one
+///   compact NDJSON `blood.tasks.stats.v1` line into a caller buffer with zero allocations;
+///   [[std.rt.parse_tasks_stats_env]] parses `BLOOD_TASKS_STATS` / `BLOOD_TASKS_STATS_FD`.
+///
+/// Runtime hookup: publish work with a SeqCst fence before waking the monitor (Dekker arm/park);
+/// park on the futex only while a tick answered `next_sleep_ns == 0`; sample
+/// [[std.sys.HostTelemetry]] only when `controller_due` is true; handle `StarvationWake` through
+/// the elastic-carrier/wake check; use `keepalive_ns` as the spare trim deadline; parse the stats
+/// env once at startup.
+namespace std.rt;
+
+/// Base monitor sleep while work is queued: 20 us.
+pub const CLOTMON_SLEEP_BASE_NS: u64 = 20_000
+/// Maximum idle monitor sleep: 10 ms (well below the 230 ms controller epoch).
+pub const CLOTMON_SLEEP_MAX_NS: u64 = 10_000_000
+/// Queued work with no completion this long emits a starvation wake: 1 s.
+pub const CLOTMON_STARVATION_NS: u64 = 1_000_000_000
+/// Baseline idle carrier trim at zero memory pressure: 5 s.
+pub const CLOTMON_KEEPALIVE_BASE_NS: u64 = 5_000_000_000
+
+const CLOTMON_PRESSURE_FULL_BP: u64 = 10_000
+const CLOTMON_FD_MAX: u64 = 2_147_483_647
+
+/// Tuning for [[std.rt.ClotmonState]]; [[std.rt.ClotmonConfig.default]] is the shipped tuning.
+@derive(Eq)
+pub struct ClotmonConfig {
+    sleep_base_ns: u64 = CLOTMON_SLEEP_BASE_NS,
+    sleep_max_ns: u64 = CLOTMON_SLEEP_MAX_NS,
+    starvation_ns: u64 = CLOTMON_STARVATION_NS,
+    keepalive_base_ns: u64 = CLOTMON_KEEPALIVE_BASE_NS,
+    ctl: CtlConfig = CtlConfig {},
+}
+
+/// The shipped Clotmon tuning.
+pub fn ClotmonConfig.default() -> ClotmonConfig { ClotmonConfig {} }
+
+/// What one tick asks the runtime to do.
+@derive(Copy, Eq)
+pub enum ClotmonEvent {
+    None,
+    /// Check for a wake / elastic carrier; never a trap or guaranteed spawn.
+    StarvationWake,
+}
+
+/// One scheduler observation fed to [[std.rt.ClotmonState.tick]].
+@derive(Eq)
+pub struct ClotmonObs {
+    runnable_ps: u32 = 0,
+    blocked_ps: u32 = 0,
+    queued_tasks: u64 = 0,
+    tasks_completed: u64 = 0,
+    /// Memory pressure in basis points (0..10000), e.g. PSI memory or cgroup high ratio.
+    mem_pressure_bp: u32 = 0,
+    /// Hard memory reclaim pressure: keep-alive becomes 0 and controller growth stops.
+    mem_pressure_high: bool = false,
+    /// A carrier just released without waking; suppress a same-window starvation wake.
+    carrier_release_no_wake: bool = false,
+    /// Last carrier spawn hit EAGAIN; do not re-wake/spawn again while set.
+    eagain_no_rewake: bool = false,
+    mutex_contended: bool = false,
+    codel_min_wake_lag_ns: u64 = 0,
+}
+
+/// The monitor state; build with [[std.rt.ClotmonState.new]] and advance with
+/// [[std.rt.ClotmonState.tick]] plus [[std.rt.ClotmonState.controller_step]] (or
+/// [[std.rt.ClotmonState.tick_with_snapshot]]) when the controller epoch is due.
+@derive(Eq)
+pub struct ClotmonState {
+    cfg: ClotmonConfig,
+    ctl: WidthController,
+    armed: bool = false,
+    backoff_ns: u64 = CLOTMON_SLEEP_BASE_NS,
+    next_sleep_ns: u64 = 0,
+    next_ctl_ns: u64 = 0,
+    ctl_started: bool = false,
+    ctl_steps: u64 = 0,
+    ctl_mode: CtlMode = CtlMode.ObserveOnly,
+    ctl_reason: CtlReason = CtlReason.Init,
+    ctl_phase: CtlPhase = CtlPhase.Cruise,
+    ctl_applied: u32 = 0,
+    ctl_recommended: u32 = 0,
+    ctl_p_eff: u32 = 0,
+    ctl_c_eff_pm: u32 = 0,
+    ctl_resized: bool = false,
+    ctl_saturated: bool = false,
+    last_now_ns: u64 = 0,
+    have_progress: bool = false,
+    last_progress_ns: u64 = 0,
+    last_completed: u64 = 0,
+    queued_prev: bool = false,
+    starve_started: bool = false,
+    starve_woke: bool = false,
+    last_starve_wake_ns: u64 = 0,
+    starvation_wakes: u64 = 0,
+    handoffs_clotmon: u64 = 0,
+    keepalive_ns: u64 = CLOTMON_KEEPALIVE_BASE_NS,
+    ticks: u64 = 0,
+}
+
+/// One tick's verdict and current settings.
+@derive(Eq)
+pub struct ClotmonTick {
+    /// Primary event: `StarvationWake` whenever `starvation_wake` is set, else `None`.
+    event: ClotmonEvent,
+    /// Whether the starvation hatch fired.
+    starvation_wake: bool,
+    armed: bool,
+    /// Delay to the next tick, or 0 when disarmed (sleep until new work wakes the monitor).
+    next_sleep_ns: u64,
+    ctl_due: bool,
+    controller_stepped: bool,
+    keepalive_ns: u64,
+    ctl_mode: CtlMode,
+    ctl_applied: u32,
+    ctl_recommended: u32,
+    ctl_phase: CtlPhase,
+    ctl_reason: CtlReason,
+    ctl_resized: bool,
+    next_ctl_ns: u64,
+}
+
+/// Compact Clotmon snapshot for the stats formatter.
+@derive(Eq)
+pub struct ClotmonSnapshot {
+    armed: bool = false,
+    backoff_ns: u64 = 0,
+    next_sleep_ns: u64 = 0,
+    starvation_wakes: u64 = 0,
+    handoffs_clotmon: u64 = 0,
+    keepalive_ns: u64 = 0,
+    ctl_mode: CtlMode = CtlMode.ObserveOnly,
+    ctl_applied: u32 = 0,
+    ctl_recommended: u32 = 0,
+    ctl_p_eff: u32 = 0,
+    ctl_c_eff_pm: u32 = 0,
+    ctl_phase: CtlPhase = CtlPhase.Cruise,
+    ctl_reason: CtlReason = CtlReason.Init,
+    ctl_steps: u64 = 0,
+    next_ctl_ns: u64 = 0,
+    ticks: u64 = 0,
+}
+
+/// The shipped monitor with default config and no seeded jitter.
+pub fn ClotmonState.default() -> ClotmonState { ClotmonState.new(ClotmonConfig.default(), 0) }
+
+/// A monitor with `cfg`; `seed` seeds [[std.rt.WidthController]]'s epoch jitter (0 picks its
+/// fixed fallback seed).
+pub fn ClotmonState.new(move cfg: ClotmonConfig, seed: u64) -> ClotmonState {
+    let ctl_cfg = cfg.ctl
+    let backoff_ns = cfg.sleep_base_ns
+    let keepalive_ns = cfg.keepalive_base_ns
+    let ctl_mode = ctl_cfg.mode
+    ClotmonState {
+        cfg,
+        ctl: WidthController.new(ctl_cfg, seed),
+        backoff_ns,
+        keepalive_ns,
+        ctl_mode,
+    }
+}
+
+/// A read-only snapshot for telemetry and the stats formatter.
+pub fn ClotmonState.snapshot(c: ClotmonState) -> ClotmonSnapshot {
+    ClotmonSnapshot {
+        armed: c.armed,
+        backoff_ns: c.backoff_ns,
+        next_sleep_ns: c.next_sleep_ns,
+        starvation_wakes: c.starvation_wakes,
+        handoffs_clotmon: c.handoffs_clotmon,
+        keepalive_ns: c.keepalive_ns,
+        ctl_mode: c.ctl_mode,
+        ctl_applied: c.ctl_applied,
+        ctl_recommended: c.ctl_recommended,
+        ctl_p_eff: c.ctl_p_eff,
+        ctl_c_eff_pm: c.ctl_c_eff_pm,
+        ctl_phase: c.ctl_phase,
+        ctl_reason: c.ctl_reason,
+        ctl_steps: c.ctl_steps,
+        next_ctl_ns: c.next_ctl_ns,
+        ticks: c.ticks,
+    }
+}
+
+fn clotmon_ctl_due(c: ClotmonState, now_ns: u64) -> bool {
+    if !c.ctl_started || now_ns < c.last_now_ns { return true }
+    if c.ctl_saturated { return false }
+    now_ns >= c.next_ctl_ns
+}
+
+/// True when the next tick should sample host telemetry and step the width controller.
+pub fn ClotmonState.controller_due(c: ClotmonState, now_ns: u64) -> bool {
+    clotmon_ctl_due(c, now_ns)
+}
+
+pub fn ClotmonState.armed(c: ClotmonState) -> bool { c.armed }
+pub fn ClotmonState.next_sleep_ns(c: ClotmonState) -> u64 { c.next_sleep_ns }
+pub fn ClotmonState.keepalive_ns(c: ClotmonState) -> u64 { c.keepalive_ns }
+
+/// Folds one cheap observation at `now_ns` into `c`. No telemetry sampling happens here; when
+/// `t.ctl_due` is true, call [[std.rt.ClotmonState.controller_step]] with a fresh snapshot (or
+/// call [[std.rt.ClotmonState.tick_with_snapshot]]).
+pub fn ClotmonState.tick(mut c: ClotmonState, now_ns: u64, obs: ClotmonObs) -> ClotmonTick {
+    c.ticks = std.u64.saturating_add(c.ticks, 1)
+
+    // A backward clock jump must not suppress controller epochs until an old far-future deadline.
+    if c.ctl_started && now_ns < c.last_now_ns {
+        c.next_ctl_ns = std.num.min<u64>(c.next_ctl_ns, now_ns)
+        c.ctl_saturated = false
+    }
+    c.last_now_ns = now_ns
+
+    // Progress/starvation bookkeeping: completion, empty queue or a clock reset clears the
+    // episode; otherwise the episode starts at the last progress timestamp, and an
+    // empty-to-nonempty arrival starts a fresh interval at the arrival tick.
+    if !c.have_progress {
+        c.have_progress = true
+        c.last_progress_ns = now_ns
+        c.last_completed = obs.tasks_completed
+    }
+    let queue_arrival = obs.queued_tasks > 0 && !c.queued_prev
+    if obs.tasks_completed != c.last_completed || obs.queued_tasks == 0 || now_ns < c.last_progress_ns {
+        c.last_completed = obs.tasks_completed
+        c.last_progress_ns = now_ns
+        c.starve_started = false
+        c.starve_woke = false
+    } else if queue_arrival {
+        c.last_progress_ns = now_ns
+        c.starve_started = true
+        c.starve_woke = false
+    } else if !c.starve_started {
+        c.starve_started = true
+    }
+    c.queued_prev = obs.queued_tasks > 0
+    let starvation_wake = false
+    if obs.queued_tasks > 0 && c.starve_started {
+        if std.u64.saturating_sub(now_ns, c.last_progress_ns) >= c.cfg.starvation_ns {
+            let due = if !c.starve_woke {
+                true
+            } else {
+                std.u64.saturating_sub(now_ns, c.last_starve_wake_ns) >= c.cfg.starvation_ns
+            }
+            if due && !obs.carrier_release_no_wake && !obs.eagain_no_rewake {
+                starvation_wake = true
+                c.starve_woke = true
+                c.last_starve_wake_ns = now_ns
+                c.starvation_wakes = std.u64.saturating_add(c.starvation_wakes, 1)
+                c.handoffs_clotmon = std.u64.saturating_add(c.handoffs_clotmon, 1)
+            }
+        }
+    }
+
+    // Lazy cadence: hot base while work is queued, backoff when idle, full disarm when empty.
+    let base = if c.cfg.sleep_base_ns == 0 { 1 } else { c.cfg.sleep_base_ns }
+    let max_sleep = if c.cfg.sleep_max_ns < base { base } else { c.cfg.sleep_max_ns }
+    if obs.queued_tasks == 0 && obs.runnable_ps == 0 && obs.blocked_ps == 0 {
+        c.armed = false
+        c.next_sleep_ns = 0
+        c.backoff_ns = base
+    } else if obs.queued_tasks > 0 {
+        c.armed = true
+        c.backoff_ns = base
+        c.next_sleep_ns = base
+    } else {
+        c.armed = true
+        let cur = if c.backoff_ns == 0 || c.backoff_ns < base {
+            base
+        } else if c.backoff_ns > max_sleep {
+            max_sleep
+        } else {
+            c.backoff_ns
+        }
+        c.next_sleep_ns = cur
+        c.backoff_ns = if cur >= max_sleep || cur > max_sleep / 2 { max_sleep } else { cur * 2 }
+    }
+
+    c.keepalive_ns = clotmon_keepalive_ns(c.cfg.keepalive_base_ns, obs.mem_pressure_bp, obs.mem_pressure_high)
+    c.ctl_resized = false
+    let ctl_due = clotmon_ctl_due(c, now_ns)
+    let primary_event = if starvation_wake { ClotmonEvent.StarvationWake } else { ClotmonEvent.None }
+    ClotmonTick {
+        event: primary_event,
+        starvation_wake,
+        armed: c.armed,
+        next_sleep_ns: c.next_sleep_ns,
+        ctl_due,
+        controller_stepped: false,
+        keepalive_ns: c.keepalive_ns,
+        ctl_mode: c.ctl_mode,
+        ctl_applied: c.ctl_applied,
+        ctl_recommended: c.ctl_recommended,
+        ctl_phase: c.ctl_phase,
+        ctl_reason: c.ctl_reason,
+        ctl_resized: c.ctl_resized,
+        next_ctl_ns: c.next_ctl_ns,
+    }
+}
+
+/// Steps the delegated [[std.rt.WidthController]] with a fresh telemetry snapshot. `snap.now_ns`
+/// should be sampled at `now_ns`; the next epoch comes from `decision.next_epoch_ns`. The default
+/// config stays `ObserveOnly`, so only the recommendation changes until Active is selected.
+pub fn ClotmonState.controller_step(
+    mut c: ClotmonState,
+    now_ns: u64,
+    snap: std.sys.TelemetrySnapshot,
+    obs: ClotmonObs,
+) -> CtlDecision {
+    let ctl_obs = CtlObs {
+        has_any_backlog: obs.queued_tasks > 0,
+        mutex_contended: obs.mutex_contended,
+        codel_min_wake_lag_ns: obs.codel_min_wake_lag_ns,
+        tasks_completed: obs.tasks_completed,
+    }
+    // TelemetrySnapshot carries only the hard flag today; the observation's flag can only raise it.
+    let decision = if obs.mem_pressure_high && !snap.mem_pressure_high {
+        c.ctl.step(std.sys.TelemetrySnapshot { mem_pressure_high: true, ..snap }, ctl_obs)
+    } else {
+        c.ctl.step(snap, ctl_obs)
+    }
+    c.ctl_started = true
+    c.ctl_steps = std.u64.saturating_add(c.ctl_steps, 1)
+    c.ctl_mode = c.cfg.ctl.mode
+    c.ctl_reason = decision.reason
+    c.ctl_phase = decision.phase
+    c.ctl_applied = decision.applied_target
+    c.ctl_recommended = decision.recommended_target
+    c.ctl_p_eff = decision.p_eff_int
+    c.ctl_c_eff_pm = decision.c_eff_pm
+    c.ctl_resized = decision.resized
+    let next = std.u64.saturating_add(now_ns, decision.next_epoch_ns)
+    c.next_ctl_ns = next
+    c.ctl_saturated = next == std.u64.MAX
+    c.last_now_ns = now_ns
+    decision
+}
+
+/// One tick plus the controller step in the same call when its epoch is due. `snap` must be
+/// sampled at `now_ns` on due ticks; other ticks read only its `mem_pressure_high` flag.
+pub fn ClotmonState.tick_with_snapshot(
+    mut c: ClotmonState,
+    now_ns: u64,
+    obs: ClotmonObs,
+    snap: std.sys.TelemetrySnapshot,
+) -> ClotmonTick {
+    let t = c.tick(now_ns, obs)
+    if snap.mem_pressure_high && c.keepalive_ns != 0 {
+        c.keepalive_ns = 0
+        t.keepalive_ns = 0
+    }
+    if t.ctl_due {
+        let d = c.controller_step(now_ns, snap, obs)
+        t.controller_stepped = true
+        t.ctl_mode = c.ctl_mode
+        t.ctl_applied = d.applied_target
+        t.ctl_recommended = d.recommended_target
+        t.ctl_phase = d.phase
+        t.ctl_reason = d.reason
+        t.ctl_resized = d.resized
+        t.next_ctl_ns = c.next_ctl_ns
+    }
+    t
+}
+
+/// PSI-scaled idle carrier keep-alive: `base_ns * (10000 - pressure_bp) / 10000` in exact
+/// integer math, clamped to `[0, base_ns]`; `mem_pressure_high` returns 0 (immediate reap).
+pub fn clotmon_keepalive_ns(base_ns: u64, mem_pressure_bp: u32, mem_pressure_high: bool) -> u64 {
+    if base_ns == 0 || mem_pressure_high { return 0 }
+    let bp = std.num.min<u64>(mem_pressure_bp.to_u64(), CLOTMON_PRESSURE_FULL_BP)
+    std.sys.telemetry_mul_div(base_ns, CLOTMON_PRESSURE_FULL_BP - bp, CLOTMON_PRESSURE_FULL_BP)
+}
+
+/// Where `blood.tasks.stats.v1` should be written.
+@derive(Copy, Eq)
+pub enum TasksStatsSink {
+    Off,
+    StdErr,
+    Fd { fd: i32 },
+}
+
+/// Parsed `BLOOD_TASKS_STATS` / `BLOOD_TASKS_STATS_FD` configuration.
+@derive(Copy, Eq)
+pub struct TasksStatsConfig {
+    sink: TasksStatsSink = TasksStatsSink.Off,
+}
+
+pub fn TasksStatsConfig.off() -> TasksStatsConfig { TasksStatsConfig {} }
+
+/// Whether stats emission is enabled.
+pub fn TasksStatsConfig.enabled(c: TasksStatsConfig) -> bool {
+    match c.sink {
+        TasksStatsSink.Off => false,
+        _ => true,
+    }
+}
+
+/// The OS file descriptor to write stats to, or -1 when disabled.
+pub fn TasksStatsConfig.sink_fd(c: TasksStatsConfig) -> i32 {
+    match c.sink {
+        TasksStatsSink.Off => -1,
+        TasksStatsSink.StdErr => 2,
+        TasksStatsSink.Fd { fd } => fd,
+    }
+}
+
+/// Parses a trimmed positive decimal fd; `(0, false)` on empty, non-digit, zero or overflow beyond
+/// the i32 fd range.
+priv fn clotmon_parse_fd(tok: str) -> (i32, bool) {
+    let (v, end, ok) = std.sys.telemetry_scan_u64(tok, 0)
+    if !ok || end != tok.len() || v == 0 || v > CLOTMON_FD_MAX { return (0, false) }
+    (v.to_i32(), true)
+}
+
+/// Pure parser for `BLOOD_TASKS_STATS` and `BLOOD_TASKS_STATS_FD`: `BLOOD_TASKS_STATS="1"` or
+/// `"stderr"` enables to stderr; a decimal fd in `BLOOD_TASKS_STATS_FD` (or in
+/// `BLOOD_TASKS_STATS` other than 1) enables to that descriptor; unset, empty, `"0"`, `"off"`
+/// and malformed values are disabled. An explicitly set but invalid FD disables.
+pub fn parse_tasks_stats_env(raw: Option<str>, fd_raw: Option<str>) -> TasksStatsConfig {
+    if fd_raw is .Some(v) {
+        let tok = v.trim_view()
+        if !tok.is_empty() {
+            let (fd, ok) = clotmon_parse_fd(tok)
+            if !ok { return TasksStatsConfig {} }
+            return TasksStatsConfig { sink: TasksStatsSink.Fd { fd } }
+        }
+    }
+    if raw is .Some(v) {
+        let tok = v.trim_view()
+        if tok.is_empty() { return TasksStatsConfig {} }
+        if tok == "1" || tok == "stderr" {
+            return TasksStatsConfig { sink: TasksStatsSink.StdErr }
+        }
+        if tok == "0" || tok == "off" || tok == "false" {
+            return TasksStatsConfig {}
+        }
+        let (fd, ok) = clotmon_parse_fd(tok)
+        if ok { return TasksStatsConfig { sink: TasksStatsSink.Fd { fd } } }
+    }
+    TasksStatsConfig {}
+}
+
+/// Writes `s` as one quoted RFC 8259 JSON string into `out` at `at`, escaping quotes,
+/// backslashes and control bytes; returns the new cursor (may exceed `out.len()` when short).
+pub fn clotmon_json_put_str(mut out: [u8], at: u64, s: str) -> u64 {
+    let cur = at
+    std.json.put_str(mut out, mut cur, s)
+    cur
+}
+
+fn clotmon_json_key_u64(mut out: [u8], at: u64, key: str, value: u64) -> u64 {
+    let cur = at
+    std.json.put(mut out, mut cur, ",")
+    cur = clotmon_json_put_str(mut out, cur, key)
+    std.json.put(mut out, mut cur, ":")
+    std.text.write_decimal(mut out, cur, value)
+}
+
+fn clotmon_json_key_bool(mut out: [u8], at: u64, key: str, value: bool) -> u64 {
+    let cur = at
+    std.json.put(mut out, mut cur, ",")
+    cur = clotmon_json_put_str(mut out, cur, key)
+    std.json.put(mut out, mut cur, if value { ":true" } else { ":false" })
+    cur
+}
+
+fn clotmon_json_key_str(mut out: [u8], at: u64, key: str, value: str) -> u64 {
+    let cur = at
+    std.json.put(mut out, mut cur, ",")
+    cur = clotmon_json_put_str(mut out, cur, key)
+    std.json.put(mut out, mut cur, ":")
+    clotmon_json_put_str(mut out, cur, value)
+}
+
+fn clotmon_ctl_mode_name(m: CtlMode) -> str {
+    match m {
+        CtlMode.ObserveOnly => "observe_only",
+        CtlMode.Active => "active",
+    }
+}
+
+fn clotmon_ctl_phase_name(p: CtlPhase) -> str {
+    match p {
+        CtlPhase.Cruise => "cruise",
+        CtlPhase.ProbeUp => "probe_up",
+        CtlPhase.Drain => "drain",
+    }
+}
+
+fn clotmon_ctl_reason_name(r: CtlReason) -> str {
+    match r {
+        CtlReason.Init => "init",
+        CtlReason.Steady => "steady",
+        CtlReason.EntitlementChanged => "entitlement_changed",
+        CtlReason.CfsThrottle => "cfs_throttle",
+        CtlReason.VmSteal => "vm_steal",
+        CtlReason.PsiPressure => "psi_pressure",
+        CtlReason.MemPressure => "mem_pressure",
+        CtlReason.WakeLag => "wake_lag",
+        CtlReason.ProbeStart => "probe_start",
+        CtlReason.ProbeAccepted => "probe_accepted",
+        CtlReason.ProbeRejected => "probe_rejected",
+        CtlReason.IdleHold => "idle_hold",
+        CtlReason.MutexContended => "mutex_contended",
+    }
+}
+
+/// Formats one compact NDJSON line (`blood.tasks.stats.v1`, ending in `\n`) into `out` from a
+/// caller buffer with no heap allocation. Returns bytes written, or 0 when `out` is too small.
+/// Fields are TasksStats in declaration order (with `handoffs_clotmon` from `cm` between
+/// `handoffs_explicit` and `handoffs_aba_retries`), then host telemetry, then Clotmon fields.
+/// The v1 key `clotmon_retakes` is always 0: Clotmon never takes `P` from a running carrier.
+pub fn tasks_stats_write_json(
+    mut out: [u8],
+    stats: TasksStats,
+    snap: std.sys.TelemetrySnapshot,
+    cm: ClotmonSnapshot,
+) -> u64 {
+    let at: u64 = 0
+    std.json.put(mut out, mut at, "{\"schema\":")
+    at = clotmon_json_put_str(mut out, at, "blood.tasks.stats.v1")
+    let task_keys = ["tasks_forked", "tasks_completed", "tasks_stolen", "steal_misses", "lifo_hits", "global_polls", "handoffs_explicit", "handoffs_clotmon", "handoffs_aba_retries", "active_workers", "target_concurrency", "recommended_concurrency", "blocked_workers", "spawned_threads", "trimmed_threads", "throttle_events", "steal_shrink_events", "backpressure_waits", "backpressure_wait_ns", "queue_depth_peak", "coop_yields", "wake_lag_p99_ns"]
+    let task_vals: [u64; 22] = [stats.tasks_forked, stats.tasks_completed, stats.tasks_stolen, stats.steal_misses, stats.lifo_hits, stats.global_polls, stats.handoffs_explicit, cm.handoffs_clotmon, stats.handoffs_aba_retries, stats.active_workers, stats.target_concurrency, stats.recommended_concurrency, stats.blocked_workers, stats.spawned_threads, stats.trimmed_threads, stats.throttle_events, stats.steal_shrink_events, stats.backpressure_waits, stats.backpressure_wait_ns, stats.queue_depth_peak, stats.coop_yields, stats.wake_lag_p99_ns]
+    for i in 0..task_keys.len() {
+        at = clotmon_json_key_u64(mut out, at, task_keys[i], task_vals[i])
+    }
+    let tel_keys = ["now_ns", "logical_cpus", "perf_cpus", "quota_us", "period_us", "nr_periods", "nr_throttled", "throttled_us", "psi_some_avg10_bp", "pids_max", "pids_current", "proc_cpu_ns", "cpu_total_ticks", "cpu_steal_ticks", "cpu_steal_pm"]
+    let tel_vals: [u64; 15] = [snap.now_ns, snap.logical_cpus.to_u64(), snap.perf_cpus.to_u64(), snap.quota_us, snap.period_us, snap.nr_periods, snap.nr_throttled, snap.throttled_us, snap.psi_some_avg10_bp.to_u64(), snap.pids_max, snap.pids_current, snap.proc_cpu_ns, snap.cpu_total_ticks, snap.cpu_steal_ticks, snap.cpu_steal_pm.to_u64()]
+    for i in 0..tel_keys.len() {
+        at = clotmon_json_key_u64(mut out, at, tel_keys[i], tel_vals[i])
+    }
+    at = clotmon_json_key_bool(mut out, at, "mem_pressure_high", snap.mem_pressure_high)
+    at = clotmon_json_key_u64(mut out, at, "jobserver_ceiling", snap.jobserver_ceiling.to_u64())
+    at = clotmon_json_key_bool(mut out, at, "clotmon_armed", cm.armed)
+    let cm_keys = ["clotmon_backoff_ns", "clotmon_sleep_ns", "clotmon_retakes", "clotmon_starvation_wakes", "clotmon_keepalive_ns"]
+    let cm_vals: [u64; 5] = [cm.backoff_ns, cm.next_sleep_ns, 0, cm.starvation_wakes, cm.keepalive_ns]
+    for i in 0..cm_keys.len() {
+        at = clotmon_json_key_u64(mut out, at, cm_keys[i], cm_vals[i])
+    }
+    at = clotmon_json_key_str(mut out, at, "clotmon_ctl_mode", clotmon_ctl_mode_name(cm.ctl_mode))
+    let ctl_keys = ["clotmon_ctl_applied", "clotmon_ctl_recommended", "clotmon_ctl_p_eff", "clotmon_ctl_c_eff_pm"]
+    let ctl_vals: [u64; 4] = [cm.ctl_applied.to_u64(), cm.ctl_recommended.to_u64(), cm.ctl_p_eff.to_u64(), cm.ctl_c_eff_pm.to_u64()]
+    for i in 0..ctl_keys.len() {
+        at = clotmon_json_key_u64(mut out, at, ctl_keys[i], ctl_vals[i])
+    }
+    at = clotmon_json_key_str(mut out, at, "clotmon_ctl_phase", clotmon_ctl_phase_name(cm.ctl_phase))
+    at = clotmon_json_key_str(mut out, at, "clotmon_ctl_reason", clotmon_ctl_reason_name(cm.ctl_reason))
+    let tail_keys = ["clotmon_ctl_steps", "clotmon_next_ctl_ns", "clotmon_ticks"]
+    let tail_vals: [u64; 3] = [cm.ctl_steps, cm.next_ctl_ns, cm.ticks]
+    for i in 0..tail_keys.len() {
+        at = clotmon_json_key_u64(mut out, at, tail_keys[i], tail_vals[i])
+    }
+    std.json.put(mut out, mut at, "}\n")
+    if at <= out.len() { at } else { 0 }
+}
+
+/// Writes one stats line when `cfg` is enabled; the disabled path returns 0 without touching
+/// `out` or allocating.
+pub fn tasks_stats_emit(
+    mut out: [u8],
+    cfg: TasksStatsConfig,
+    stats: TasksStats,
+    snap: std.sys.TelemetrySnapshot,
+    cm: ClotmonSnapshot,
+) -> u64 {
+    if !TasksStatsConfig.enabled(cfg) { return 0 }
+    tasks_stats_write_json(mut out, stats, snap, cm)
+}

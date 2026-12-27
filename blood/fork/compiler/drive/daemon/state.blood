@@ -1,0 +1,256 @@
+/// In-process resident state coordinator for `blood.drive`.
+///
+/// Groups `blood.query.ResidentState` instances per `(db, branch)` `WorktreeSlot` and per physical
+/// `store_dir` (for example `$db/k2` for `.BranchGreen` queries alongside
+/// `$db/k2-cache/build/cursor` and `$db/k2-cache/image/cursor` for `.Selection` builds, and the same
+/// cursors under `$db/k2-cache/targets/<64hex>` for each cross target) so
+/// switching between `check` and `build` in one worktree never thrashes retained sessions or
+/// caches, while distinct worktrees stay strictly isolated and bounded by LRU caps.
+///
+/// Every reused session revalidates `Session.anchor_current_on_disk()` and its branch scope, and
+/// every reused cache revalidates its authenticated seal envelope and packs on disk before use.
+/// OS `PackMap` mappings are closed whenever a `ResidentState` is idle. `daemon/client.blood` reads
+/// `BLOOD_DAEMON_MAX_MB` when spawning or starting a daemon, and `daemon/server.blood` enforces that
+/// RSS budget after each `.Run` request. Archived LLVM/object emission (`qv2_artifacts` in
+/// `qv2/artifacts.blood`, not the direct `--dev` backend or `--emit-ir`) follows
+/// `daemon_emit_retention(max_rss_bytes, pressure_stage)` in `daemon/server.blood`: `.Release`
+/// whenever `pressure_stage != 0`, `.Keep` when `pressure_stage == 0` and `max_rss_bytes == 0`,
+/// `.KeepUnderRss(max_rss_bytes / 2)` when `pressure_stage == 0`, `max_rss_bytes != 0`, and that
+/// half is non-zero, else `.Release`. Only `.Release` (or `.KeepUnderRss` above its limit) calls
+/// `QuerySession.release_for_emit()` so those builds drop and re-open rather than growing
+/// unbounded; `.Keep` retains the session heap across emission.
+///
+/// Helpers stay free `priv fn`s inside `namespace blood.drive` (visible to `session/execute.blood`,
+/// `session/resident.blood`, `daemon/server.blood`, and tests) so no unwired cross-package export
+/// is added.
+/// Callers must call `daemon_state_close` before dropping `DaemonState`.
+namespace blood.drive;
+
+/// Maximum distinct `(db, branch)` worktree slots kept warm in one `DaemonState` (LRU-evicted).
+priv const MAX_DAEMON_SLOTS: u64 = 16u64
+
+/// Maximum distinct `store_dir` `ResidentState` entries kept inside one `WorktreeSlot` (LRU).
+/// Each cross target adds its own `build` cursor beside the host's store and cursors.
+priv const MAX_SLOT_STORES: u64 = 16
+
+/// Resident sessions and caches owned by one `(db, branch)` worktree, keyed by `store_dir`.
+priv struct WorktreeSlot {
+    priv stores: Map<str, blood.query.ResidentState> = Map.new()
+}
+
+/// Multi-worktree in-process resident cache container wired into `qv2_run_in_resident`.
+///
+/// Stats counters remain monotonic across slot/store LRU evictions and `daemon_state_close` via
+/// `retired_stats`. Callers must invoke `daemon_state_close` before dropping (no automatic drop
+/// hook closes retained `ResidentState` entries).
+priv struct DaemonState {
+    priv slots: Map<(str, str), WorktreeSlot> = Map.new()
+    priv cache_cap_override: Option<u64> = .None
+    priv retired_stats: blood.query.ResidentStats = blood.query.ResidentStats {}
+}
+
+/// Must-consume compile-time guard ensuring every exit path after `QuerySession` creation in
+/// `qv2_run_in_resident` hands `cs` to `qv2_return_query_session` (returning it to `ResidentState`
+/// when active, or closing its pack mappings otherwise) exactly once.
+priv linear struct Qv2SessionGuard {
+    priv tag: u8 = 0u8
+}
+
+priv fn daemon_state_new() -> DaemonState {
+    DaemonState {}
+}
+
+priv fn daemon_stats_add(mut dst: blood.query.ResidentStats, src: blood.query.ResidentStats) {
+    dst.session_hits += src.session_hits
+    dst.session_misses += src.session_misses
+    dst.cache_hits += src.cache_hits
+    dst.cache_misses += src.cache_misses
+    dst.cache_retained += src.cache_retained
+    dst.cache_discarded += src.cache_discarded
+    dst.cache_evicted += src.cache_evicted
+}
+
+priv fn daemon_retire_resident(mut retired: blood.query.ResidentStats, move resident: blood.query.ResidentState) {
+    let r = move resident
+    daemon_stats_add(mut retired, blood.query.ResidentState.stats(r))
+    blood.query.ResidentState.close(mut r)
+}
+
+priv fn daemon_retire_slot(mut retired: blood.query.ResidentStats, move slot: WorktreeSlot) {
+    let WorktreeSlot { stores, .. } = move slot
+    let map = move stores
+    let vals: [blood.query.ResidentState] = map.values_view_mut()
+    for i in 0u64..vals.len() {
+        daemon_stats_add(mut retired, blood.query.ResidentState.stats(vals[i]))
+        blood.query.ResidentState.close(mut vals[i])
+    }
+    map.clear()
+}
+
+/// Closes every retained `ResidentState` across all slots and clears `state.slots`, preserving
+/// cumulative counters in `retired_stats`.
+priv fn daemon_state_close(mut state: DaemonState) {
+    let slots: [WorktreeSlot] = state.slots.values_view_mut()
+    for i in 0u64..slots.len() {
+        let stores: [blood.query.ResidentState] = slots[i].stores.values_view_mut()
+        for j in 0u64..stores.len() {
+            daemon_stats_add(mut state.retired_stats, blood.query.ResidentState.stats(stores[j]))
+            blood.query.ResidentState.close(mut stores[j])
+        }
+        slots[i].stores.clear()
+    }
+    state.slots.clear()
+}
+
+/// Releases all retained query caches across every retained `(db, branch)` worktree slot while
+/// keeping retained `Session`s alive. Preserves LRU order and retires any store/slot that becomes
+/// empty after releasing caches into `retired_stats` so counters remain monotonic.
+priv fn daemon_state_release_caches(mut state: DaemonState) {
+    let slot_keys: Vec<(str, str)> = [k.clone() for k in state.slots.keys_view()]
+    for sk in slot_keys {
+        let .Some(slot) = state.slots.shift_remove(sk.clone()) else { continue }
+        let store_keys: Vec<str> = [k.clone() for k in slot.stores.keys_view()]
+        for dk in store_keys {
+            let .Some(res) = slot.stores.shift_remove(dk.clone()) else { continue }
+            blood.query.ResidentState.release_caches(mut res)
+            if blood.query.ResidentState.is_empty(res) {
+                daemon_retire_resident(mut state.retired_stats, move res)
+            } else {
+                slot.stores.insert(dk.clone(), move res)
+            }
+        }
+        if slot.stores.len() != 0u64 {
+            state.slots.insert(sk.clone(), move slot)
+        }
+    }
+}
+
+/// Sets a cache byte-cap override on all retained stores and applies it to every store acquired or
+/// returned afterward.
+priv fn daemon_state_set_cache_cap_bytes(mut state: DaemonState, cap_bytes: u64) {
+    state.cache_cap_override = .Some(cap_bytes)
+    let slots: [WorktreeSlot] = state.slots.values_view_mut()
+    for i in 0u64..slots.len() {
+        let stores: [blood.query.ResidentState] = slots[i].stores.values_view_mut()
+        for j in 0u64..stores.len() {
+            blood.query.ResidentState.set_cache_cap_bytes(mut stores[j], cap_bytes)
+        }
+    }
+}
+
+/// Cumulative `ResidentStats` across all currently retained slots plus retired/evicted entries.
+priv fn daemon_state_stats(state: DaemonState) -> blood.query.ResidentStats {
+    let total = state.retired_stats
+    let slots = state.slots.values_view()
+    for i in 0u64..slots.len() {
+        let stores = slots[i].stores.values_view()
+        for j in 0u64..stores.len() {
+            daemon_stats_add(mut total, blood.query.ResidentState.stats(stores[j]))
+        }
+    }
+    total
+}
+
+priv fn daemon_state_slot_count(state: DaemonState) -> u64 {
+    state.slots.len()
+}
+
+priv fn daemon_state_has_db(state: DaemonState, db: str) -> bool {
+    for (k_db, _) in state.slots.keys_view() {
+        if k_db == db { return true }
+    }
+    false
+}
+
+/// Removes and returns the `ResidentState` for `(db, branch, store_dir)` if present, or returns a
+/// fresh `ResidentState` with `state.cache_cap_override` applied. Empty slots are removed while
+/// their last store is checked out and reinserted (at the LRU tail) by `daemon_state_put_store`.
+priv fn daemon_state_take_store(mut state: DaemonState, db: str, branch: str, store_dir: str) -> blood.query.ResidentState {
+    let out: Option<blood.query.ResidentState> = .None
+    if db.len() != 0u64 && store_dir.len() != 0u64 {
+        let key = (db.clone(), branch.clone())
+        if state.slots.shift_remove(key) is .Some(slot) {
+            let s = move slot
+            out = s.stores.shift_remove(store_dir)
+            if s.stores.len() != 0u64 {
+                state.slots.insert((db.clone(), branch.clone()), move s)
+            }
+        }
+    }
+    let resident = match move out {
+        .Some(r) => r
+        .None => blood.query.ResidentState.new()
+    }
+    if state.cache_cap_override is .Some(cap) {
+        blood.query.ResidentState.set_cache_cap_bytes(mut resident, cap)
+    }
+    resident
+}
+
+/// Returns `resident` to `(db, branch, store_dir)` at the LRU tail, evicting and retiring the
+/// oldest store/slot when exceeding `MAX_SLOT_STORES` / `MAX_DAEMON_SLOTS`. Empty `ResidentState`s
+/// (no session and no retained cache, e.g. after a failed open or `release_for_emit`) and entries
+/// with an empty `db` or `store_dir` are retired into `retired_stats` without inserting a phantom
+/// slot that could evict a warm worktree.
+priv fn daemon_state_put_store(mut state: DaemonState, db: str, branch: str, store_dir: str, move resident: blood.query.ResidentState) {
+    let r = move resident
+    if db.len() == 0u64 || store_dir.len() == 0u64 || blood.query.ResidentState.is_empty(r) {
+        daemon_retire_resident(mut state.retired_stats, move r)
+        return
+    }
+    if state.cache_cap_override is .Some(cap) {
+        blood.query.ResidentState.set_cache_cap_bytes(mut r, cap)
+    }
+    let slot = match state.slots.shift_remove((db.clone(), branch.clone())) {
+        .Some(existing) => existing
+        .None => {
+            while state.slots.len() >= MAX_DAEMON_SLOTS {
+                let (o_db, o_br) = state.slots.keys_view()[0u64]
+                if state.slots.shift_remove((o_db.clone(), o_br.clone())) is .Some(evicted) {
+                    daemon_retire_slot(mut state.retired_stats, move evicted)
+                } else { break }
+            }
+            WorktreeSlot {}
+        }
+    }
+    if slot.stores.shift_remove(store_dir) is .Some(prev) {
+        daemon_retire_resident(mut state.retired_stats, move prev)
+    }
+    while slot.stores.len() >= MAX_SLOT_STORES {
+        let oldest = slot.stores.keys_view()[0u64].clone()
+        if slot.stores.shift_remove(oldest) is .Some(evicted) {
+            daemon_retire_resident(mut state.retired_stats, move evicted)
+        } else { break }
+    }
+    slot.stores.insert(store_dir.clone(), move r)
+    state.slots.insert((db.clone(), branch.clone()), move slot)
+}
+
+priv fn daemon_opt_take_store(mut daemon: Option<DaemonState>, db: str, branch: str, store_dir: str) -> Option<blood.query.ResidentState> {
+    let taken = std.mem.replace<Option<DaemonState>>(mut daemon, .None)
+    match move taken {
+        .Some(d) => {
+            let st = move d
+            let res = daemon_state_take_store(mut st, db, branch, store_dir)
+            daemon = .Some(move st)
+            .Some(move res)
+        }
+        .None => .None
+    }
+}
+
+priv fn daemon_opt_put_store(mut daemon: Option<DaemonState>, db: str, branch: str, store_dir: str, move resident: Option<blood.query.ResidentState>) {
+    let .Some(r) = move resident else { return }
+    let taken = std.mem.replace<Option<DaemonState>>(mut daemon, .None)
+    match move taken {
+        .Some(d) => {
+            let st = move d
+            daemon_state_put_store(mut st, db, branch, store_dir, move r)
+            daemon = .Some(move st)
+        }
+        .None => {
+            let dead = move r
+            blood.query.ResidentState.close(mut dead)
+        }
+    }
+}

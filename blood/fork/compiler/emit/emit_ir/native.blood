@@ -1,0 +1,644 @@
+/// Native staging plan preparation, in-memory transitive C/header/`#embed` collection,
+/// staged-file writing, and portable `native-cflags` construction for `--emit-ir`.
+namespace blood.emit;
+
+priv struct NativeStageGroup {
+    priv flags: Vec<str>
+    priv root_ids: Vec<u64>
+}
+
+priv struct NativeStagePlan {
+    priv inc_roots: Vec<str>
+    priv groups: Vec<NativeStageGroup>
+    priv src_group: Vec<u64>
+}
+
+priv struct StagedSource {
+    priv line: str
+    priv staged: str
+    priv group: u64
+}
+
+priv struct CollectedNative {
+    priv files: Vec<StagedFile>
+    priv sources: Vec<StagedSource>
+    priv group_used: Vec<Set<u64>>
+}
+
+priv struct NativeCollector {
+    priv is_sys: bool
+    priv files: Vec<StagedFile>
+    priv staged_idx: Map<str, u64>
+    priv staged_origin: Map<str, StagedOrigin>
+    priv origin_counts: Map<str, u64>
+    priv origin_cache: Map<str, str>
+    priv staged_meta: Map<str, str>
+    priv staged_incs: Map<str, Vec<NativeInput>>
+    priv probe_cache: Map<str, bool>
+    priv pkg_ids: Map<str, u64>
+    priv next_pkg: u64
+    priv group_used: Vec<Set<u64>>
+}
+
+priv struct SourceWorkCtx {
+    priv work: Vec<StageWork>
+    // Maps staged path -> whether it has already been scanned (or queued) unguarded.
+    priv visited: Map<str, bool>
+    priv enqueued: Map<str, bool>
+    priv allowed_restaged: Option<(str, str, str)>
+    priv pkg_root: str
+    priv gi: u64
+    priv allow_raw: bool
+}
+
+priv struct CurWorkItem {
+    priv idx: u64
+    priv disk_root: str
+    priv stage_root: str
+    priv disk_path: str
+    priv disk_rel_dir: str
+    priv stage_rel_dir: str
+    priv depth: u64
+    priv guarded: bool
+}
+
+/// Include kind and guard flag for `emit_ir_find_inc_root_hit`.
+priv struct IncRootHitCtx {
+    priv kind: NativeInputKind
+    priv eff_guarded: bool
+}
+
+/// Validate flat and per-unit `c_flags` before touching outputs, then map each entry of
+/// `link.c_sources` to its owning per-unit (or flat fallback) flags and staged include roots in
+/// first-use encounter order.
+priv fn emit_ir_prepare_native(mut disk: blood.drive_core.Disk, link: NativeLinkSpec) -> NativeStagePlan needs { std.os.Libc } fails { EmitFault } {
+    let flat_key = link.units.len()
+    let by_src = native_unit_index_by_source(link.units)
+    let flat_sources: Vec<str> = []
+    for src in link.c_sources {
+        if (by_src.get_cloned(src) ?? flat_key) == flat_key {
+            flat_sources.push(src.clone())
+        }
+    }
+    let is_sys = disk.is_system()
+    let has_flat_fallback = flat_sources.len() > 0u64
+    let flat_needs_roots = emit_ir_needs_local_roots(link.c_flags, is_sys)
+    let unit_roots: Vec<Vec<str>> = []
+    let flat_roots = emit_ir_local_roots_for(mut disk, "", flat_sources, link.c_flags)?
+    for u in link.units {
+        let merge_into_flat = !has_flat_fallback && flat_needs_roots
+        let probe_flags = if merge_into_flat { link.c_flags } else { u.c_flags }
+        let ur = emit_ir_local_roots_for(mut disk, u.root, u.sources, probe_flags)?
+        if merge_into_flat {
+            for r in ur {
+                if !flat_roots.contains(r) { flat_roots.push(r.clone()) }
+            }
+        }
+        unit_roots.push(ur)
+    }
+    let scratch_roots: Vec<str> = []
+    let scratch_map = Map.new<str, u64>()
+    let _ = emit_ir_rewrite_flags(link.c_flags, link.include_dirs, flat_roots, is_sys, mut scratch_roots, mut scratch_map)?
+    for ui in 0u64..link.units.len() {
+        let _ = emit_ir_rewrite_flags(link.units[ui].c_flags, link.units[ui].include_dirs, unit_roots[ui], is_sys, mut scratch_roots, mut scratch_map)?
+    }
+    let inc_roots: Vec<str> = []
+    let by_path = Map.new<str, u64>()
+    let groups: Vec<NativeStageGroup> = []
+    let unit_to_group = Map.new<u64, u64>()
+    let src_group: Vec<u64> = []
+    for src in link.c_sources {
+        let uk = by_src.get_cloned(src) ?? flat_key
+        let gi: u64 = match unit_to_group.lookup(uk) {
+            .Some(existing) => existing
+            .None => {
+                let (flags, root_ids) = if uk < flat_key {
+                    emit_ir_rewrite_flags(link.units[uk].c_flags, link.units[uk].include_dirs, unit_roots[uk], is_sys, mut inc_roots, mut by_path)?
+                } else {
+                    emit_ir_rewrite_flags(link.c_flags, link.include_dirs, flat_roots, is_sys, mut inc_roots, mut by_path)?
+                }
+                let assigned = groups.len()
+                groups.push(NativeStageGroup { flags, root_ids })
+                unit_to_group.insert(uk, assigned)
+                assigned
+            }
+        }
+        src_group.push(gi)
+    }
+    NativeStagePlan { inc_roots, groups, src_group }
+}
+
+priv fn emit_ir_claim_col(mut col: NativeCollector, claim: StagedClaim) -> str needs { std.os.Libc } fails { EmitFault } {
+    emit_ir_claim_staged(mut col.staged_origin, mut col.origin_counts, mut col.origin_cache, col.is_sys, claim)?
+}
+
+priv struct StageChild {
+    priv staged: str
+    priv disk_path: str
+    priv inc: str
+    priv disk_root: str
+    priv disk_rel: str
+    priv stage_root: str
+    priv stage_rel: str
+    priv guarded: bool
+    priv via_fallback: bool
+}
+
+priv fn emit_ir_claim_and_enqueue(mut col: NativeCollector, mut ctx: SourceWorkCtx, cur: CurWorkItem, move child: StageChild) needs { std.os.Libc } fails { EmitFault } {
+    let StageChild { staged, disk_path, inc, disk_root, disk_rel, stage_root, stage_rel, guarded, via_fallback } = child
+    let origin = emit_ir_claim_col(mut col, StagedClaim { staged, disk_path, item: cur.disk_path.clone(), inc })?
+    emit_ir_enqueue_work(
+        mut ctx, col.files, col.staged_idx, cur.idx, cur.disk_path,
+        StageWork { disk_root, disk_rel, stage_root, stage_rel, origin, parent: cur.idx, depth: cur.depth + 1u64, guarded, via_fallback },
+    )?
+}
+
+priv fn emit_ir_record_staged_file(mut col: NativeCollector, move rel: str, move bytes: Vec<u8>) {
+    let digest = blood.digest("b2.seed.native.v1", bytes.view_of())
+    col.staged_meta.insert(rel.clone(), "${bytes.len()} ${digest.hex()}")
+    let fidx = col.files.len()
+    col.files.push(StagedFile { rel: rel.clone(), bytes })
+    col.staged_idx.insert(move rel, fidx)
+}
+
+priv fn emit_ir_load_inputs(
+    mut disk: blood.drive_core.Disk,
+    mut col: NativeCollector,
+    cur_staged: str,
+    cur_disk: str,
+    allow_raw: bool,
+) -> Vec<NativeInput> fails { EmitFault } {
+    let inc_cache_key = if allow_raw { "$cur_staged\n1" } else { "$cur_staged\n0" }
+    try {
+        col.staged_incs.get(inc_cache_key)?
+    } catch {
+        NotFound {} => {
+            let parsed = match col.staged_idx.lookup(cur_staged) {
+                .Some(fidx) => emit_ir_local_inputs(col.files[fidx].bytes.view_of(), allow_raw)
+                .None => {
+                    let cur_bytes = emit_ir_read_bytes(mut disk, cur_disk)?
+                    let dirs = emit_ir_local_inputs(cur_bytes.view_of(), allow_raw)
+                    emit_ir_record_staged_file(mut col, cur_staged.clone(), move cur_bytes)
+                    dirs
+                }
+            }
+            col.staged_incs.insert(inc_cache_key, parsed.clone())
+            parsed
+        }
+    }
+}
+
+priv fn emit_ir_stage_resource(
+    mut disk: blood.drive_core.Disk,
+    mut col: NativeCollector,
+    eff_guarded: bool,
+    move claim: StagedClaim,
+) needs { std.os.Libc } fails { EmitFault } {
+    if eff_guarded && !emit_ir_probe_cached(mut disk, claim.disk_path, mut col.probe_cache)? {
+        emit_ir_reserve_absent(mut col.staged_origin, claim.staged, claim.item, claim.inc)?
+        return ()
+    }
+    if !eff_guarded
+        && col.staged_origin.lookup(claim.staged) is .Some(StagedOrigin.Absent { .. })
+        && !emit_ir_probe_cached(mut disk, claim.disk_path, mut col.probe_cache)?
+    {
+        let _ = emit_ir_read_bytes(mut disk, claim.disk_path)?
+    }
+    let _ = emit_ir_claim_col(mut col, claim)?
+    if !col.staged_meta.contains(claim.staged) {
+        let StagedClaim { staged, disk_path, .. } = claim
+        let data = emit_ir_read_bytes(mut disk, disk_path)?
+        emit_ir_record_staged_file(mut col, move staged, move data)
+    }
+}
+
+priv fn emit_ir_find_inc_root_hit(
+    mut disk: blood.drive_core.Disk,
+    mut col: NativeCollector,
+    mut ctx: SourceWorkCtx,
+    plan: NativeStagePlan,
+    cur: CurWorkItem,
+    inc: str,
+    inc_rel: str,
+    local_stage_rel: str,
+    hit: IncRootHitCtx,
+) -> (bool, bool) needs { std.os.Libc } fails { EmitFault } {
+    for di in plan.groups[ctx.gi].root_ids {
+        let inc_root = plan.inc_roots[di]
+        let inc_disk = emit_ir_join(inc_root, inc_rel)
+        let inc_stage_root = "native/inc-${emit_ir_pad4(di)}"
+        if emit_ir_probe_cached(mut disk, inc_disk, mut col.probe_cache)? {
+            let _ = col.group_used[ctx.gi].insert(di)
+            let inc_staged = emit_ir_join(inc_stage_root, inc_rel)
+            emit_ir_claim_and_enqueue(mut col, mut ctx, cur, StageChild { staged: "$inc_staged", disk_path: "$inc_disk", inc: "$inc", disk_root: "$inc_root", disk_rel: "$inc_rel", stage_root: move inc_stage_root, stage_rel: "$inc_rel", guarded: hit.eff_guarded, via_fallback: false })?
+            let staged_at_local = hit.kind is .Quoted && inc_staged == emit_ir_join(cur.stage_root, local_stage_rel)
+            return (true, staged_at_local)
+        }
+        let miss_staged = emit_ir_join(inc_stage_root, inc_rel)
+        emit_ir_reserve_absent(mut col.staged_origin, miss_staged, cur.disk_path, inc)?
+    }
+    (false, false)
+}
+
+priv struct PhysCheckCtx { priv pp: str, priv cur_disk: str, priv inc: str, priv inc_root: str }
+
+priv fn emit_ir_check_phys_under(probe: str, pc: PhysCheckCtx) -> Option<str> needs { std.os.Libc } fails { EmitFault } {
+    let resolved = match emit_ir_resolve_phys(probe) {
+        PhysResolve.Err { reason } => fail EmitFault.BodyGap { item: pc.cur_disk.clone(), reason: "native include \"${pc.inc}\" cannot be resolved: $reason" }
+        PhysResolve.NotFound => return .None
+        PhysResolve.Ok { path } => path
+    }
+    if !emit_ir_is_under_root(resolved, pc.pp) {
+        fail EmitFault.BodyGap { item: pc.cur_disk.clone(), reason: "native include \"${pc.inc}\" via \"${pc.inc_root}\" resolves outside package root" }
+    }
+    .Some(resolved)
+}
+
+priv fn emit_ir_probe_dotdot_phys(
+    mut disk: blood.drive_core.Disk,
+    mut col: NativeCollector,
+    pkg_root: str,
+    phys_pkg: PhysResolve,
+    inc_root: str,
+    cur_disk: str,
+    inc: str,
+) -> Option<(str, str)> needs { std.os.Libc } fails { EmitFault } {
+    let raw_cand = emit_ir_join(inc_root, inc)
+    if !emit_ir_probe_cached(mut disk, raw_cand, mut col.probe_cache)? { return .None }
+    let pp = match phys_pkg {
+        PhysResolve.Ok { path } => "$path"
+        PhysResolve.Err { reason } => fail EmitFault.BodyGap { item: "$cur_disk", reason: "native include \"$inc\": cannot resolve package root: $reason" }
+        PhysResolve.NotFound => fail EmitFault.BodyGap { item: "$cur_disk", reason: "native include \"$inc\" via \"$inc_root\" resolves outside package root" }
+    }
+    // Verify the physical target file stays inside `pkg_root` (rejecting
+    // immediately on escape instead of falling through to later roots),
+    // while keeping Clang's logical parent directory for nested includes.
+    let pctx = PhysCheckCtx { pp, cur_disk: cur_disk.clone(), inc: inc.clone(), inc_root: inc_root.clone() }
+    let .Some(_) = emit_ir_check_phys_under(raw_cand, pctx)? else { return .None }
+    let raw_parent = emit_ir_parent(raw_cand)
+    let rp_probe = if raw_parent == "" { "." } else { raw_parent }
+    let .Some(parent_phys) = emit_ir_check_phys_under(rp_probe, pctx)? else { return .None }
+    let logical_phys = emit_ir_join(parent_phys, emit_ir_basename(inc))
+    match emit_ir_rel_under(pctx.pp, logical_phys) {
+        .Some(cand_disk_rel) => {
+            let logical_disk = emit_ir_join(pkg_root, cand_disk_rel)
+            .Some((cand_disk_rel, logical_disk))
+        }
+        .None => fail EmitFault.BodyGap { item: "$cur_disk", reason: "native include \"$inc\" via \"$inc_root\" resolves outside package root" }
+    }
+}
+
+priv fn emit_ir_probe_dotdot_lex(
+    mut disk: blood.drive_core.Disk,
+    mut col: NativeCollector,
+    pkg_root: str,
+    cur: CurWorkItem,
+    inc_root: str,
+    inc: str,
+) -> Option<(str, str)> fails { EmitFault } {
+    let is_verb = std.path.win_is_verbatim_path(inc_root)
+    let resolved_rel: Option<str> = match emit_ir_rel_under(pkg_root, inc_root) {
+        .Some(inc_base) => match emit_ir_resolve_rel(inc_base, inc) {
+            RelResolve.Ok { path: cr } => .Some(cr)
+            _ => .None
+        }
+        .None => .None
+    }
+    match resolved_rel {
+        .Some(cr) => {
+            let cand_disk = emit_ir_join(pkg_root, cr)
+            if emit_ir_probe_cached(mut disk, cand_disk, mut col.probe_cache)? {
+                .Some((cr, cand_disk))
+            } else {
+                .None
+            }
+        }
+        .None => {
+            if !is_verb {
+                let esc_disk = emit_ir_clean_path(emit_ir_join(inc_root, inc), false)
+                if emit_ir_probe_cached(mut disk, esc_disk, mut col.probe_cache)? {
+                    fail EmitFault.BodyGap { item: "${cur.disk_path}", reason: "native include \"$inc\" via \"$inc_root\" escapes package root" }
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn emit_ir_find_quoted_dotdot_hit(
+    mut disk: blood.drive_core.Disk,
+    mut col: NativeCollector,
+    mut ctx: SourceWorkCtx,
+    plan: NativeStagePlan,
+    cur: CurWorkItem,
+    inc: str,
+    local_stage_rel: str,
+    eff_guarded: bool,
+) -> (bool, bool) needs { std.os.Libc } fails { EmitFault } {
+    let local_staged = emit_ir_join(cur.stage_root, local_stage_rel)
+    let phys_pkg = if col.is_sys {
+        emit_ir_resolve_phys(if ctx.pkg_root == "" { "." } else { ctx.pkg_root })
+    } else {
+        PhysResolve.NotFound
+    }
+    for di in plan.groups[ctx.gi].root_ids {
+        let inc_root = plan.inc_roots[di]
+        let matched = if col.is_sys && !std.path.win_is_verbatim_path(inc_root) {
+            emit_ir_probe_dotdot_phys(mut disk, mut col, ctx.pkg_root, phys_pkg, inc_root, cur.disk_path, inc)?
+        } else {
+            emit_ir_probe_dotdot_lex(mut disk, mut col, ctx.pkg_root, cur, inc_root, inc)?
+        }
+        if matched is .Some((cand_disk_rel, logical_disk)) {
+            let pkg_root = ctx.pkg_root.clone()
+            emit_ir_claim_and_enqueue(mut col, mut ctx, cur, StageChild { staged: "$local_staged", disk_path: "$logical_disk", inc: "$inc", disk_root: move pkg_root, disk_rel: move cand_disk_rel, stage_root: cur.stage_root.clone(), stage_rel: local_stage_rel.clone(), guarded: eff_guarded, via_fallback: true })?
+            return (true, true)
+        }
+    }
+    (false, false)
+}
+
+priv fn emit_ir_resolve_rel_or_fail(base: str, inc: str, cur_disk: str, stage_root: Option<str>) -> str fails { EmitFault } {
+    match emit_ir_resolve_rel(base, inc) {
+        RelResolve.Ok { path } => path
+        RelResolve.Escapes => {
+            let root_desc = match stage_root { .Some(r) => "staged root \"$r\"", .None => "package root" }
+            fail EmitFault.BodyGap { item: "$cur_disk", reason: "native include \"$inc\" escapes $root_desc" }
+        }
+        RelResolve.Unsafe { why } => fail EmitFault.BodyGap { item: "$cur_disk", reason: "native include \"$inc\" is unsafe: $why" }
+    }
+}
+
+priv fn emit_ir_stage_one_input(
+    mut disk: blood.drive_core.Disk,
+    mut col: NativeCollector,
+    mut ctx: SourceWorkCtx,
+    plan: NativeStagePlan,
+    cur: CurWorkItem,
+    inp: NativeInput,
+) needs { std.os.Libc } fails { EmitFault } {
+    let inc = inp.path
+    let kind = inp.kind
+    let eff_guarded = cur.guarded || inp.guarded
+    let local_disk_rel = emit_ir_resolve_rel_or_fail(if kind is .Angled { "" } else { cur.disk_rel_dir.clone() }, inc, cur.disk_path, .None)?
+    let local_stage_rel: str = if kind is .Angled || cur.stage_rel_dir == cur.disk_rel_dir {
+        local_disk_rel.clone()
+    } else {
+        emit_ir_resolve_rel_or_fail(cur.stage_rel_dir, inc, cur.disk_path, .Some(cur.stage_root.clone()))?
+    }
+    let local_disk = emit_ir_join(cur.disk_root, local_disk_rel)
+    // Clang resolves quoted #embed beside the including file,
+    // not through -I. Retain opaque bytes without parsing them and record
+    // metadata to deduplicate repeat references. Guarded embeds probe first so
+    // an inactive missing resource reserves absence instead of aborting;
+    // unguarded embeds read directly and fail closed with StoreIo when absent
+    // (even after an earlier guarded pass reserved `dest` as `Absent`).
+    if kind is .Resource {
+        let dest = emit_ir_join(cur.stage_root, local_stage_rel)
+        emit_ir_stage_resource(mut disk, mut col, eff_guarded, StagedClaim {
+            staged: move dest,
+            disk_path: move local_disk,
+            item: "${cur.disk_path}",
+            inc: "$inc",
+        })?
+        return ()
+    }
+    if kind is .Quoted && emit_ir_probe_cached(mut disk, local_disk, mut col.probe_cache)? {
+        let local_staged = emit_ir_join(cur.stage_root, local_stage_rel)
+        emit_ir_claim_and_enqueue(mut col, mut ctx, cur, StageChild { staged: "$local_staged", disk_path: "$local_disk", inc: "$inc", disk_root: "${cur.disk_root}", disk_rel: move local_disk_rel, stage_root: "${cur.stage_root}", stage_rel: move local_stage_rel, guarded: eff_guarded, via_fallback: false })?
+        return ()
+    }
+    let (found, staged_at_local) = if emit_ir_resolve_rel("", inc) is RelResolve.Ok { path: inc_rel } {
+        emit_ir_find_inc_root_hit(
+            mut disk, mut col, mut ctx, plan, cur, inc, inc_rel, local_stage_rel,
+            IncRootHitCtx { kind, eff_guarded },
+        )?
+    } else if kind is .Quoted {
+        emit_ir_find_quoted_dotdot_hit(mut disk, mut col, mut ctx, plan, cur, inc, local_stage_rel, eff_guarded)?
+    } else {
+        (false, false)
+    }
+    // Bare quoted includes (e.g. "windows.h", "wayland-util.h") and angled
+    // includes may resolve in system SDKs or external -I dirs; explicitly
+    // dot-relative unguarded quoted includes (./ or ../) are local and must exist.
+    if !found && kind is .Quoted && !eff_guarded && emit_ir_is_dot_relative(inc) {
+        fail EmitFault.StoreIo { path: local_disk, code: std.os.ENOENT }
+    }
+    // A quoted include that missed beside its includer and was not staged at
+    // `local_staged` must not later be shadowed by an unrelated file placed there.
+    if kind is .Quoted && !staged_at_local {
+        let local_staged = emit_ir_join(cur.stage_root, local_stage_rel)
+        emit_ir_reserve_absent(mut col.staged_origin, local_staged, cur.disk_path, inc)?
+    }
+}
+
+/// Fail-closed check when a non-fallback cross-root restaged cycle was allowed for a TU:
+/// returns true if any compile flag carries `_Pragma`, `__pragma`, token-pasting
+/// (`##`/`%:%:`), trigraphs (`??`), or a forced-include flag, or if any visited file in
+/// the TU is identity-sensitive (covering transitive duplicates, symlink/hardlink aliases,
+/// and macro-hidden pragma operators discovered later in BFS order) until b886.
+priv fn emit_ir_tu_is_identity_sensitive(
+    flags: Vec<str>,
+    col: NativeCollector,
+    visited: Map<str, bool>,
+    allow_raw: bool,
+) -> bool {
+    for fl in flags {
+        if fl.contains("_Pragma")
+            || fl.contains("__pragma")
+            || fl.contains("##")
+            || fl.contains("%:%:")
+            || fl.contains("??")
+            || fl.starts_with("-include")
+            || fl.starts_with("--include")
+            || fl.starts_with("-imacros")
+            || fl.starts_with("--imacros")
+            || fl.starts_with("/FI")
+            || fl.starts_with("-FI")
+        {
+            return true
+        }
+    }
+    for w_staged in visited.keys_view() {
+        if emit_ir_staged_sensitive(col.files, col.staged_idx, w_staged, allow_raw) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn emit_ir_collect_source(
+    mut disk: blood.drive_core.Disk,
+    mut col: NativeCollector,
+    plan: NativeStagePlan,
+    src_path: str,
+    gi: u64,
+) -> Option<StagedSource> needs { std.os.Libc } fails { EmitFault } {
+    let allow_raw = emit_ir_is_cpp_source(src_path, plan.groups[gi].flags)
+    let (pkg_root, pkg_rel) = emit_ir_pkg_root_and_rel(mut disk, src_path)?
+    let pid: u64 = match col.pkg_ids.lookup(pkg_root) {
+        .Some(value) => value
+        .None => {
+            let assigned = col.next_pkg
+            col.next_pkg = col.next_pkg + 1u64
+            col.pkg_ids.insert("$pkg_root", assigned)
+            assigned
+        }
+    }
+    let pkg_stage_root = "native/p${emit_ir_pad4(pid)}"
+    let staged_src = emit_ir_join(pkg_stage_root, pkg_rel)
+    let root_origin = emit_ir_claim_col(mut col, StagedClaim {
+        staged: "$staged_src",
+        disk_path: "$src_path",
+        item: "$src_path",
+        inc: "$pkg_rel",
+    })?
+    let enqueued = Map.new<str, bool>()
+    enqueued.insert(staged_src.clone(), true)
+    let ctx = SourceWorkCtx {
+        work: [StageWork { disk_root: pkg_root.clone(), disk_rel: pkg_rel.clone(), stage_root: pkg_stage_root, stage_rel: pkg_rel, origin: root_origin, parent: std.u64.MAX, depth: 0u64, guarded: false, via_fallback: false }],
+        visited: Map.new<str, bool>(),
+        enqueued,
+        allowed_restaged: .None,
+        pkg_root,
+        gi,
+        allow_raw,
+    }
+    let qi: u64 = 0u64
+    while qi < ctx.work.len() {
+        let cur_idx = qi
+        let cur_disk_root = "${ctx.work[qi].disk_root}"
+        let cur_disk_rel = "${ctx.work[qi].disk_rel}"
+        let cur_stage_root = "${ctx.work[qi].stage_root}"
+        let cur_stage_rel = "${ctx.work[qi].stage_rel}"
+        let cur_depth = ctx.work[qi].depth
+        let cur_guarded = ctx.work[qi].guarded
+        qi = qi + 1u64
+        let cur_staged = emit_ir_join(cur_stage_root, cur_stage_rel)
+        let cur_disk = if cur_idx == 0u64 { "$src_path" } else { emit_ir_join(cur_disk_root, cur_disk_rel) }
+        let _ = emit_ir_claim_col(mut col, StagedClaim {
+            staged: "$cur_staged",
+            disk_path: "$cur_disk",
+            item: "$cur_disk",
+            inc: "$cur_disk_rel",
+        })?
+        if ctx.visited.lookup(cur_staged) is .Some(was_unguarded) && (was_unguarded || cur_guarded) { continue }
+        ctx.visited.insert(cur_staged.clone(), !cur_guarded)
+        let incs = emit_ir_load_inputs(mut disk, mut col, cur_staged, cur_disk, ctx.allow_raw)?
+        let cur = CurWorkItem {
+            idx: cur_idx,
+            disk_root: cur_disk_root,
+            stage_root: cur_stage_root,
+            disk_path: cur_disk,
+            disk_rel_dir: emit_ir_parent(cur_disk_rel),
+            stage_rel_dir: emit_ir_parent(cur_stage_rel),
+            depth: cur_depth,
+            guarded: cur_guarded,
+        }
+        for inp in incs {
+            emit_ir_stage_one_input(mut disk, mut col, mut ctx, plan, cur, inp)?
+        }
+    }
+    let SourceWorkCtx { visited, allowed_restaged, allow_raw: tu_allow_raw, .. } = ctx
+    if allowed_restaged is .Some((c_item, c_origin, c_staged)) {
+        if emit_ir_tu_is_identity_sensitive(plan.groups[gi].flags, col, visited, tu_allow_raw) {
+            fail EmitFault.BodyGap { item: c_item, reason: "native include cycle re-stages \"$c_origin\" at \"$c_staged\" (identity-sensitive header)" }
+        }
+    }
+    if col.staged_meta.get_view(staged_src) is .Some(meta) {
+        return .Some(StagedSource { line: "native-src: $staged_src $meta\n", staged: staged_src, group: gi })
+    }
+    .None
+}
+
+/// Resolve, read, validate, and hash every native C source, transitive header, and `#embed`
+/// resource in memory without creating, modifying, or deleting anything under `out_dir`.
+priv fn emit_ir_collect_native(mut disk: blood.drive_core.Disk, c_sources: Vec<str>, plan: NativeStagePlan) -> CollectedNative needs { std.os.Libc } fails { EmitFault } {
+    let group_used: Vec<Set<u64>> = [Set.new<u64>() for _ in 0u64..plan.groups.len()]
+    if c_sources.len() == 0u64 {
+        return CollectedNative { files: [], sources: [], group_used }
+    }
+    let col = NativeCollector {
+        is_sys: disk.is_system(),
+        files: [],
+        staged_idx: Map.new<str, u64>(),
+        staged_origin: Map.new<str, StagedOrigin>(),
+        origin_counts: Map.new<str, u64>(),
+        origin_cache: Map.new<str, str>(),
+        staged_meta: Map.new<str, str>(),
+        staged_incs: Map.new<str, Vec<NativeInput>>(),
+        probe_cache: Map.new<str, bool>(),
+        pkg_ids: Map.new<str, u64>(),
+        next_pkg: 0u64,
+        group_used,
+    }
+    let sources: Vec<StagedSource> = []
+    for si in 0u64..c_sources.len() {
+        if emit_ir_collect_source(mut disk, mut col, plan, c_sources[si], plan.src_group[si])? is .Some(src) {
+            sources.push(src)
+        }
+    }
+    let NativeCollector { files, group_used: out_used, .. } = col
+    CollectedNative { files, sources, group_used: out_used }
+}
+
+priv fn emit_ir_write_native(mut disk: blood.drive_core.Disk, out_dir: str, files: Vec<StagedFile>) needs { std.os.Libc } fails { EmitFault } {
+    if disk.is_system() {
+        try { std.os.remove_all("$out_dir/native")? } catch {
+            std.os.Errno { code } => fail EmitFault.Io { op: .Remove, code, path: "$out_dir/native" }
+        }
+    }
+    for sf in files {
+        emit_ir_write_bytes(mut disk, "$out_dir/${sf.rel}", sf.bytes)?
+    }
+}
+
+/// Stage every native C source in `link.c_sources` under `out_dir/native/pNNNN/<pkg-rel>` and
+/// its transitive quoted and angle-bracket headers (resolving `../` inside the package or include
+/// root and failing closed if any include escapes above its root), returning
+/// `(manifest_lines, extra_include_flags)`. Manifest lengths and digests come from the bytes
+/// written to each staged source path.
+priv fn emit_ir_stage_native(mut disk: blood.drive_core.Disk, out_dir: str, link: NativeLinkSpec) -> (Vec<str>, Vec<str>) needs { std.os.Libc } fails { EmitFault } {
+    let plan = emit_ir_prepare_native(mut disk, link)?
+    let collected = emit_ir_collect_native(mut disk, link.c_sources, plan)?
+    emit_ir_write_native(mut disk, out_dir, collected.files)?
+    // Finding a header in a later directory first must not move that directory
+    // ahead of earlier roots when the bootstrap invokes the compiler.
+    let inc_flags: Vec<str> = []
+    for di in 0u64..plan.inc_roots.len() {
+        for used in collected.group_used {
+            if used.contains(di) {
+                inc_flags.push("-Inative/inc-${emit_ir_pad4(di)}")
+                break
+            }
+        }
+    }
+    ([s.line.clone() for s in collected.sources], inc_flags)
+}
+
+/// Compiler flags recorded in `MANIFEST.txt`'s `native-cflags:` line for compiling staged native
+/// C sources (`native_plan_flags_with` with `NativeSearchPaths.Keep` so already-staged relative
+/// `-Inative/inc-NNNN` paths stay portable instead of capturing the exporting host's cwd, plus
+/// target triple, [[coff_target_flags]] on Windows and COFF, and staged `inc_flags`).
+/// Rejects `@file` response flags and dangling trailing two-argument flags instead of returning
+/// them verbatim.
+priv fn emit_ir_native_cflags(target: str, cc: CcIdentity, c_flags: Vec<str>, inc_flags: Vec<str>) -> Vec<str> fails { EmitFault } {
+    emit_ir_check_native_cflags(c_flags)?
+    let out = native_plan_flags_with(blood.drive_core.EmitPurpose.Release, cc, c_flags, NativeSearchPaths.Keep)
+    emit_ir_check_native_cflags(out)?
+    let pt_opt = cc_target_resolved(target)
+    if pt_opt is .Some(pt) {
+        for f in coff_target_flags(pt.profile()) {
+            if !native_flags_has_option(out, f) { out.push(f.clone()) }
+        }
+    }
+    let tflag = match pt_opt {
+        .Some(pt) => cc_identity_macos_target_flag(cc, pt) ?? cc_compile_target_flag(target)
+        .None => cc_compile_target_flag(target)
+    }
+    if tflag != "" && !out.contains(tflag) { out.push(tflag) }
+    for f in inc_flags {
+        if !out.contains(f) { out.push("$f") }
+    }
+    emit_ir_check_native_cflags(out)?
+    out
+}

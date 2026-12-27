@@ -1,0 +1,1079 @@
+/// Shared helpers and core model, hardlink, format, extension, and unit tests for `bdu`.
+namespace bdu
+
+priv fn scan_summary_str(root_path: str, move opts: ScanOpts, rep_opts: ReportOpts) -> Result<SummaryReport, i32> needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let rb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(root_path.len); rb.push_str(root_path)
+    scan_summary_bytes(rb.view_of(), move opts, rep_opts)
+}
+priv fn run_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, terminal.HostSys, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, std.os.ExitCleanup } fails { Fault, BadSize, std.sys.IoError, NcduError } {
+    let raw: Vec<std.bytes.Bytes> = Vec.with_capacity(words.len())
+    for i in 0..words.len() { let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(words[i].len); b.push_str(words[i]); raw.push(b) }
+    run_with_raw_args(raw)?
+}
+priv fn test_tmp_root() -> str needs { std.sys.Env } {
+    std.r#test.tmp_base_in(std.path.host_flavor())
+}
+priv fn join_host_path(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+priv fn fresh_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let p: str = join_host_path(test_tmp_root(), "bdu-test-$tag")
+    std.sys.Fs.remove_tree(p)?
+    std.sys.Fs.make_dir_all(p)?
+    p
+}
+priv fn make_hardlink(old_path: str, new_path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let res: Result<(), i32> = try { cwd.link_at_bytes(old_path, cwd, new_path, 0)?; .Ok(()) } catch { std.os.Errno { code } => .Err(code) }
+    let _: i32 = std.os.DirFd.into_raw(move cwd)
+    match res { .Ok(()) => (), .Err(code) => fail std.os.Errno { code } }
+}
+
+priv fn write_n(path: str, n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, Vec.filled<u8>(n, 65u8))?
+}
+
+priv fn run_ln(args: Vec<str>) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("ln")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    let outs: Vec<std.sys.Output> = std.sys.run_batch([cmd], 1)?
+    assert outs.len() == 1u64 && (outs[0].status is std.sys.Exit.Code { code: 0u8 })
+}
+
+/// Runs `prog` and ignores its exit status: a best-effort cleanup (`chmod -R` over a directory a
+/// previous failed run left at `000`) must not turn a missing path into a failure.
+priv fn run_cmd_any(prog: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(prog)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    let _ = std.sys.run_batch([cmd], 1)?
+}
+
+/// `fresh_dir`, but it can also clear a tree a previous failed run left with an unreadable
+/// directory: a test that fails on an assertion traps without unwinding, so its own debris must
+/// not make the next run fail before the test begins.
+priv fn fresh_dir_hard(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let p: str = join_host_path(test_tmp_root(), "bdu-test-$tag")
+    run_cmd_any("chmod", ["-R", "755", p.clone()])?
+    std.sys.Fs.remove_tree(p)?
+    std.sys.Fs.make_dir_all(p)?
+    p
+}
+
+priv fn run_cmd_ok(prog: str, args: Vec<str>) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(prog)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    let outs: Vec<std.sys.Output> = std.sys.run_batch([cmd], 1)?
+    assert outs.len() == 1u64 && (outs[0].status is std.sys.Exit.Code { code: 0u8 })
+}
+
+priv fn mk_entry(mut names: std.bytes.Bytes, name: str, kind: EntryKind, dsize: u64, asize: u64, dev: u64, ino: u64, nlink: u32) -> RawEntry {
+    let off: u32 = names.len().to_u32()
+    names.push_str(name)
+    RawEntry {
+        name_off: off, name_len: name.len.to_u16(), kind, exclude: ExcludeKind.None,
+        dsize, asize, dev, ino, nlink, mtime: 1700000000i64, read_err: false, flags_extra: 0u16,
+    }
+}
+
+priv fn apply_span_dirs(mut t: Tree, own: RawDirMeta, entries: Vec<RawEntry>, names: std.bytes.Bytes, parent: NodeId) -> Vec<NodeId> {
+    let ticket_nodes: Vec<NodeId> = []
+    let accum: Vec<DirAccum> = Vec.filled<DirAccum>(t.dirs.len(), DirAccum { dsize: 0u64, asize: 0u64, items: 0u64 })
+    apply_span_deferred(mut t, own, entries.view_of(), names.view_of(), parent, false, mut ticket_nodes, mut accum)
+    t.rollup_bottom_up(mut accum)
+    let dm: DirMeta = t.dirs[t.nodes[parent.raw.to_u64()].aux.to_u64()]
+    let cs: u64 = dm.child_start.to_u64()
+    let out: Vec<NodeId> = []
+    for i in cs..(cs + dm.child_len.to_u64()) {
+        let cid: NodeId = t.children[i]
+        let cn: Node = t.nodes[cid.raw.to_u64()]
+        if (cn.flags.kind() is EntryKind.Dir) && t.dirs[cn.aux.to_u64()].scan_state == SCAN_PENDING {
+            out.push(cid)
+        }
+    }
+    out
+}
+
+priv fn zero_own(dev: u64) -> RawDirMeta {
+    RawDirMeta { own_dsize: 0u64, own_asize: 0u64, dev, mtime: 0i64, read_err: false }
+}
+
+priv fn empty_sum_rep() -> SummaryReport {
+    SummaryReport {
+        root_path: "", root_is_dir: true, root_dsize: 0u64, root_asize: 0u64,
+        dirs: [], names: NameSlab.new(), top_files: [], exts: [], diag_errors: [],
+        file_count: 0u64, symlink_count: 0u64, dir_count: 0u64,
+        error_count: 1u64, excluded_count: 0u64, scan_ms: 0u64,
+    }
+}
+
+priv fn unwrap_sum(move res: Result<SummaryReport, i32>) -> SummaryReport needs { std.test.Asserts } {
+    match res { .Ok(r) => r, .Err(_) => { assert false; empty_sum_rep() } }
+}
+
+priv fn export_ncdu_mem(tree: Tree, timestamp: i64, mut out: std.bytes.Bytes) {
+    let cur: ExportCursor = ExportCursor.start(tree, timestamp, mut out)
+    let _ = fill_export_chunk(mut cur, tree, mut out, 0u64)
+}
+
+priv fn bytes_str(b: std.bytes.Bytes) -> str fails { std.Malformed } { (b).to_str()? }
+
+priv fn find_child(t: Tree, parent: NodeId, want: str) -> Option<NodeId> {
+    let dm: DirMeta = t.dirs[t.nodes[parent.raw.to_u64()].aux.to_u64()]
+    let cs: u64 = dm.child_start.to_u64()
+    for i in cs..(cs + dm.child_len.to_u64()) {
+        let cid: NodeId = t.children[i]
+        if t.name_of(cid) == want { return .Some(cid) }
+    }
+    .None
+}
+
+test "Node is exactly 32 bytes" {
+    assert std.mem.size_of<Node>() == 32u64
+}
+
+test "NameSlab preserves valid UTF-8 and sanitizes invalid bytes to U+FFFD" {
+    let slab: NameSlab = NameSlab.new()
+    let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad.push_byte(97u8); bad.push_byte(0xFFu8); bad.push_byte(0xFEu8); bad.push_byte(98u8)
+    let (o1, l1) = slab.push_str("hello-世界.blood")
+    let (o2, l2) = slab.push_bytes(bad.view_of())
+    assert slab.get(o1, l1) == "hello-世界.blood"
+    assert slab.get(o2, l2) == "a\u{FFFD}\u{FFFD}b"
+}
+
+test "parse_size and format_bytes handle binary and decimal units" {
+    assert parse_size("0", false)? == 0u64
+    assert parse_size("512", false)? == 512u64
+    assert parse_size("10K", false)? == 10240u64
+    assert parse_size("10M", false)? == 10485760u64
+    assert parse_size("1.5MiB", false)? == 1572864u64
+    assert parse_size("2GB", false)? == 2_000_000_000u64
+    assert (try parse_size("nope", false)) is Result.Err { .. }
+    assert format_bytes_str(0u64, false) == "0 B"
+    assert format_bytes_str(4096u64, false) == "4.0 KiB"
+    assert format_bytes_str(1500u64, true) == "1.5 KB"
+}
+
+test "exact stamp-union hardlink LCA across sibling dirs and delete" {
+    let t: Tree = Tree.new("/r", "/r", 1u64, 0u64, 0u64, 0i64)
+    let n0: std.bytes.Bytes = std.bytes.Bytes.new()
+    let e0: Vec<RawEntry> = []
+    e0.push(mk_entry(mut n0, "a", EntryKind.Dir, 0u64, 0u64, 1u64, 10u64, 2u32))
+    e0.push(mk_entry(mut n0, "b", EntryKind.Dir, 0u64, 0u64, 1u64, 11u64, 2u32))
+    let ds: Vec<NodeId> = apply_span_dirs(mut t, zero_own(1u64), e0, n0, ROOT_ID)
+    let dir_a: NodeId = ds[0]; let dir_b: NodeId = ds[1]
+
+    let na: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ea: Vec<RawEntry> = []
+    ea.push(mk_entry(mut na, "h1", EntryKind.File, 4096u64, 1000u64, 1u64, 999u64, 3u32))
+    ea.push(mk_entry(mut na, "h2", EntryKind.File, 4096u64, 1000u64, 1u64, 999u64, 3u32))
+    let _ = apply_span_dirs(mut t, zero_own(1u64), ea, na, dir_a)
+
+    let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let eb: Vec<RawEntry> = []
+    eb.push(mk_entry(mut nb, "h3", EntryKind.File, 4096u64, 1000u64, 1u64, 999u64, 3u32))
+    let _ = apply_span_dirs(mut t, zero_own(1u64), eb, nb, dir_b)
+    t.finalize_hardlinks()
+
+    // The inode's names live in two sibling directories, so the whole inode is charged to their
+    // LCA (the root), never to whichever link was seen first.
+    assert t.nodes[dir_a.raw.to_u64()].dsize == 0u64
+    assert t.nodes[dir_b.raw.to_u64()].dsize == 0u64
+    assert t.nodes[0].dsize == 4096u64 && t.nodes[0].asize == 1000u64
+
+    let h3: NodeId = t.children[t.dirs[t.nodes[dir_b.raw.to_u64()].aux.to_u64()].child_start.to_u64()]
+    t.tombstone_delete(h3)
+    // Only `a`'s names remain, so the LCA descends to `a`; the root's total is unchanged.
+    assert t.nodes[dir_b.raw.to_u64()].dsize == 0u64
+    assert t.nodes[dir_a.raw.to_u64()].dsize == 4096u64
+    assert t.nodes[0].dsize == 4096u64
+}
+
+test "deterministic sort covers Size, Apparent, Name, Count asc and desc" {
+    let t: Tree = Tree.new("/s", "/s", 0u64, 0u64, 0u64, 0i64)
+    let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let es: Vec<RawEntry> = []
+    es.push(mk_entry(mut nb, "zeta", EntryKind.File, 4096u64, 9000u64, 0u64, 1u64, 1u32))
+    es.push(mk_entry(mut nb, "alpha", EntryKind.File, 8192u64, 100u64, 0u64, 2u64, 1u32))
+    let _ = apply_span_dirs(mut t, zero_own(0u64), es, nb, ROOT_ID)
+    let ids: Vec<NodeId> = [t.children[0], t.children[1]]
+    t.sort_ids(mut ids, SortKey.Size, SortOrder.Desc, false); assert t.name_of(ids[0]) == "alpha"
+    t.sort_ids(mut ids, SortKey.Apparent, SortOrder.Desc, false); assert t.name_of(ids[0]) == "zeta"
+    t.sort_ids(mut ids, SortKey.Name, SortOrder.Asc, false); assert t.name_of(ids[0]) == "alpha"
+    t.sort_ids(mut ids, SortKey.Name, SortOrder.Desc, false); assert t.name_of(ids[0]) == "zeta"
+}
+
+test "--by-ext peels trailing numeric version segments without touching alphanumeric exts" {
+    let sc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cases: [(str, str); 12] = [
+        ("libfoo.so.1", ".so"),
+        ("libfoo.so.1.2.3", ".so"),
+        ("ls.1", "(no ext)"),
+        ("foo.03", "(no ext)"),
+        ("bar.0", "(no ext)"),
+        ("clip.mp4", ".mp4"),
+        ("arch.7z", ".7z"),
+        ("db.sqlite3", ".sqlite3"),
+        ("a.tar.gz", ".gz"),
+        (".bashrc", "(no ext)"),
+        (".hidden.1", "(no ext)"),
+        ("Makefile", "(no ext)"),
+    ]
+    for i in 0..12u64 {
+        let (inp, want) = cases[i]
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str(inp)
+        fill_ext_from_slice(b.view_of(), mut sc)
+        assert bytes_to_str_lossy(sc, 0u64, sc.len()) == want
+    }
+}
+
+test "single-child dir chain collapse and 4-hardlink --by-ext/top_files 100% dedup parity" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root: str = fresh_dir("chain-hl4")?
+        defer { let _ = try std.os.remove_all(root) }
+
+        // Single-child chain: iMovie.app -> Contents -> MacOS -> payload.bin (plus 3 hardlinks in MacOS & sibling)
+        std.sys.Fs.make_dir_all("$root/iMovie.app/Contents/MacOS")?
+        std.sys.Fs.make_dir_all("$root/links")?
+        write_n("$root/iMovie.app/Contents/MacOS/h0.bin", 8192u64)?
+        make_hardlink("$root/iMovie.app/Contents/MacOS/h0.bin", "$root/iMovie.app/Contents/MacOS/h1.bin")?
+        make_hardlink("$root/iMovie.app/Contents/MacOS/h0.bin", "$root/links/h2.bin")?
+        make_hardlink("$root/iMovie.app/Contents/MacOS/h0.bin", "$root/links/h3.bin")?
+
+        let (t, sc) = scan_at(root, ScanOpts.default())
+        sc.scan_all(mut t)
+
+        // Full depth: iMovie.app/ and iMovie.app/Contents/ collapse into iMovie.app/Contents/MacOS/
+        let ro: ReportOpts = ReportOpts.default()
+        ro.apparent = true; ro.by_ext = true; ro.top = .Some(10u64); ro.scan_ms = 0u64
+        let rep: SummaryReport = unwrap_sum(scan_summary_str(root, ScanOpts.default(), ro))
+        rep.scan_ms = 0u64
+
+        // P1-5: 4 hardlinks to 8192-byte .bin -> 1 unique inode in --by-ext (8192 B, count=1, 100.0%) and 1 entry in top_files!
+        assert rep.root_asize == 8192u64 && t.nodes[0].asize == 8192u64
+        assert rep.exts.len() == 1u64 && rep.exts[0].ext == ".bin"
+        assert rep.exts[0].bytes == 8192u64 && rep.exts[0].count == 1u64
+        assert rep.top_files.len() == 1u64
+
+        let h1: std.bytes.Bytes = std.bytes.Bytes.new()
+        let h2: std.bytes.Bytes = std.bytes.Bytes.new()
+        render_human(t, ro, mut h1); render_human_summary(rep, ro, mut h2)
+        let htxt: str = bytes_str(h1)?
+        assert htxt == bytes_str(h2)?
+        let collapsed_p: str = join_host_path(join_host_path(join_host_path(root, "iMovie.app"), "Contents"), "MacOS")
+        let outer_p: str = join_host_path(root, "iMovie.app")
+        let mid_p: str = join_host_path(outer_p, "Contents")
+        assert htxt.contains("$collapsed_p/ (")
+        assert !htxt.contains("$outer_p/ (")
+        assert !htxt.contains("$mid_p/ (")
+        assert htxt.contains("100.0%        1  .bin")
+
+        let j1: std.bytes.Bytes = std.bytes.Bytes.new()
+        let j2: std.bytes.Bytes = std.bytes.Bytes.new()
+        render_json(t, ro, mut j1); render_json_summary(rep, ro, mut j2)
+        assert bytes_str(j1)? == bytes_str(j2)?
+
+        // At -d 1, child Contents is beyond max_depth=1, so iMovie.app/ MUST NOT collapse away!
+        let ro_d1: ReportOpts = ro
+        ro_d1.max_depth = .Some(1u64)
+        let rep_d1: SummaryReport = unwrap_sum(scan_summary_str(root, ScanOpts.default(), ro_d1))
+        rep_d1.scan_ms = 0u64
+        let hd1_t: std.bytes.Bytes = std.bytes.Bytes.new()
+        let hd1_s: std.bytes.Bytes = std.bytes.Bytes.new()
+        render_human(t, ro_d1, mut hd1_t); render_human_summary(rep_d1, ro_d1, mut hd1_s)
+        let hd1_txt: str = bytes_str(hd1_t)?
+        assert hd1_txt == bytes_str(hd1_s)?
+        assert hd1_txt.contains("$root/iMovie.app/ (")
+    }
+}
+
+test "real (dev, ino), nlink == 1 fast path bypasses HardlinkTable, nlink >= 2 deduplicates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root: str = fresh_dir("nlink-fast")?
+        defer { let _ = try std.os.remove_all(root) }
+        write_n("$root/solo1.bin", 4096u64)?
+        write_n("$root/solo2.bin", 8192u64)?
+
+        let (t1, sc1) = scan_at(root, ScanOpts.default())
+        sc1.scan_all(mut t1)
+        assert t1.devs[0] != 0u64 && sc1.root_dev == t1.devs[0]
+        assert t1.file_count == 2u64 && t1.error_count == 0u64
+        assert t1.hl.recs.len() == 0u64 && t1.hl.buckets.len() == 0u64
+
+        make_hardlink("$root/solo1.bin", "$root/solo1_link.bin")?
+        let (t2, sc2) = scan_at(root, ScanOpts.default())
+        sc2.scan_all(mut t2)
+        assert t2.file_count == 3u64 && t2.hl.recs.len() == 1u64
+        assert t2.hl.recs[0].nlink == 2u32 && t2.hl.recs[0].seen == 2u32
+        assert t2.nodes[0].asize - t2.dirs[0].own_asize == t1.nodes[0].asize - t1.dirs[0].own_asize
+        assert t2.nodes[0].dsize == t1.nodes[0].dsize
+
+        let td: Tree = Tree.new("/multi", "/multi", 10u64, 0u64, 0u64, 0i64)
+        let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+        let es: Vec<RawEntry> = []
+        es.push(mk_entry(mut nb, "dev_a", EntryKind.File, 4096u64, 1234u64, 10u64, 777u64, 2u32))
+        es.push(mk_entry(mut nb, "dev_b", EntryKind.File, 4096u64, 1234u64, 20u64, 777u64, 2u32))
+        let _ = apply_span_dirs(mut td, zero_own(10u64), es, nb, ROOT_ID)
+        assert td.hl.recs.len() == 2u64 && td.nodes[0].dsize == 8192u64 && td.nodes[0].asize == 2468u64
+    }
+}
+
+/// Whether `delete_node_safe` removed the node: a refusal answers `Err` with its reason.
+priv fn delete_ok(tree: Tree, id: NodeId) -> bool needs { std.os.Libc } {
+    match delete_node_safe(tree, id) {
+        Result.Ok { .. } => true
+        Result.Err { .. } => false,
+    }
+}
+
+test "delete_node_safe unlinks symlinks without following and rejects swapped kinds/ancestors" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root: str = fresh_dir("del-safe")?
+        let ext: str = fresh_dir("del-ext")?
+        defer { let _ = try std.os.remove_all(root); let _ = try std.os.remove_all(ext) }
+
+        write_n("$ext/precious.bin", 2048u64)?; write_n("$ext/victim.txt", 512u64)?
+        write_n("$root/plain.txt", 64u64)?; write_n("$root/swap_me", 64u64)?
+        std.sys.Fs.make_dir_all("$root/empty_dir")?
+        std.sys.Fs.make_dir_all("$root/tree_dir/nested")?; write_n("$root/tree_dir/nested/x.bin", 128u64)?
+        run_ln(["-s", ext.clone(), "$root/tree_dir/inner_sym"])?
+        run_ln(["-s", ext.clone(), "$root/top_sym"])?
+        std.sys.Fs.make_dir_all("$root/anc")?; write_n("$root/anc/victim.txt", 32u64)?
+
+        let (t, sc) = scan_at(root, ScanOpts.default())
+        sc.scan_all(mut t)
+        assert !delete_ok(t, ROOT_ID)
+
+        assert delete_ok(t, find_child(t, ROOT_ID, "plain.txt") ?? ROOT_ID) && !std.os.exists("$root/plain.txt")?
+        assert delete_ok(t, find_child(t, ROOT_ID, "top_sym") ?? ROOT_ID) && !std.os.exists("$root/top_sym")? && std.os.exists("$ext/precious.bin")?
+        assert delete_ok(t, find_child(t, ROOT_ID, "empty_dir") ?? ROOT_ID) && !std.os.exists("$root/empty_dir")?
+        assert delete_ok(t, find_child(t, ROOT_ID, "tree_dir") ?? ROOT_ID) && !std.os.exists("$root/tree_dir")? && std.os.exists("$ext/precious.bin")?
+
+        let swap_id: NodeId = find_child(t, ROOT_ID, "swap_me") ?? ROOT_ID
+        std.os.unlink("$root/swap_me")?; std.sys.Fs.make_dir_all("$root/swap_me")?
+        // The refusal names why, so the status bar can show it instead of a bare "delete failed".
+        let swap_reason: str = match delete_node_safe(t, swap_id) {
+            Result.Ok { .. } => ""
+            Result.Err { error } => error,
+        }
+        assert swap_reason == "the entry changed on disk"
+        assert std.os.exists("$root/swap_me")?
+
+        let anc_id: NodeId = find_child(t, ROOT_ID, "anc") ?? ROOT_ID
+        let vic_id: NodeId = find_child(t, anc_id, "victim.txt") ?? ROOT_ID
+        std.os.remove_all("$root/anc")?; run_ln(["-s", ext.clone(), "$root/anc"])?
+        assert !delete_ok(t, vic_id) && std.os.exists("$ext/victim.txt")?
+    }
+}
+
+test "DirMeta preserves u64 own sizes > u32.MAX and hl_epoch wraparound keeps exact LCA" {
+    let huge: u64 = 5_000_000_000u64
+    let t: Tree = Tree.new("/big", "/big", 1u64, huge, huge + 123u64, 0i64)
+    t.hl_epoch = 0xFFFF_FFFFu32
+    let n0: std.bytes.Bytes = std.bytes.Bytes.new()
+    let e0: Vec<RawEntry> = []
+    e0.push(mk_entry(mut n0, "x", EntryKind.Dir, huge, huge, 1u64, 10u64, 2u32))
+    e0.push(mk_entry(mut n0, "y", EntryKind.Dir, 0u64, 0u64, 1u64, 11u64, 2u32))
+    let ds: Vec<NodeId> = apply_span_dirs(mut t, zero_own(1u64), e0, n0, ROOT_ID)
+    t.dirs[0].hl_stamp = 1u32
+
+    let nx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ex: Vec<RawEntry> = []
+    ex.push(mk_entry(mut nx, "h1", EntryKind.File, 8192u64, 100u64, 1u64, 500u64, 3u32))
+    ex.push(mk_entry(mut nx, "h2", EntryKind.File, 8192u64, 100u64, 1u64, 500u64, 3u32))
+    let _ = apply_span_dirs(mut t, zero_own(1u64), ex, nx, ds[0])
+
+    let ny: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ey: Vec<RawEntry> = []
+    ey.push(mk_entry(mut ny, "h3", EntryKind.File, 8192u64, 100u64, 1u64, 500u64, 3u32))
+    let _ = apply_span_dirs(mut t, zero_own(1u64), ey, ny, ds[1])
+    assert t.hl_epoch == 0xFFFF_FFFFu32 && t.hl.recs[0].seen == 3u32
+    assert t.nodes[0].dsize == huge * 2u64 + 8192u64 && t.dirs[0].items == 5u64
+}
+
+test "collect_top_k matches unbounded sort bit-for-bit across equal-size ties" {
+    let t: Tree = Tree.new("/k", "/k", 1u64, 0u64, 0u64, 0i64)
+    let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let es: Vec<RawEntry> = []
+    let names: [str; 8] = ["z.txt", "b.txt", "a.txt", "m.txt", "big2.bin", "c.txt", "big1.bin", "d.txt"]
+    let sizes: [u64; 8] = [4096u64, 4096u64, 4096u64, 4096u64, 8192u64, 4096u64, 8192u64, 1024u64]
+    for i in 0..8u64 { es.push(mk_entry(mut nb, names[i], EntryKind.File, sizes[i], sizes[i], 1u64, i + 1u64, 1u32)) }
+    let _ = apply_span_dirs(mut t, zero_own(1u64), es, nb, ROOT_ID)
+    let ro: ReportOpts = ReportOpts.default()
+    let full: Vec<ReportRow> = collect_top_rows(t, ro, RowFilter.Files, .None)
+    let top4: Vec<ReportRow> = collect_top_rows(t, ro, RowFilter.Files, .Some(4u64))
+    assert top4.len() == 4u64
+    for i in 0..4u64 { assert top4[i].handle == full[i].handle }
+}
+
+test "parse_size, byte/block sums, formatting, ratios, ncdu nlink/framing, and ENOSPC never overflow or swallow errors" {
+    assert parse_size("18446744073709551615", false)? == std.u64.MAX
+    assert (try parse_size("18446744073709551616", false)) is Result.Err { .. }
+    assert (try parse_size("16777216T", false)) is Result.Err { .. }
+    assert (try parse_size("18446744073709551615K", false)) is Result.Err { .. }
+    assert blocks_to_disk_bytes(-1i64) == 0u64
+    assert blocks_to_disk_bytes(0x7FFF_FFFF_FFFF_FFFFi64) == std.u64.MAX
+    assert add_sat(std.u64.MAX - 5u64, 10u64) == std.u64.MAX
+    assert format_bytes_str(std.u64.MAX, false) == "16777216.0 TiB"
+    assert format_bytes_str(std.u64.MAX, true) == "18446744.1 TB"
+    assert scale_ratio(std.u64.MAX, std.u64.MAX, 10000u64, true) == 10000u64
+    assert scale_ratio(std.u64.MAX - 1u64, std.u64.MAX, 10000u64, true) == 10000u64
+    assert scale_ratio(20_000_000_000_000_000u64, 20_000_000_000_000_000u64, 10000u64, true) == 10000u64
+
+    let hb: std.bytes.Bytes = std.bytes.Bytes.new()
+    hb.push_str("[1,0,{},[{\"name\":\"r\"},{\"name\":\"a.bin\",\"asize\":18446744073709551600,\"dsize\":18446744073709551600},{\"name\":\"b.bin\",\"asize\":100,\"dsize\":100}]]")
+    let ht: Tree = import_ncdu(hb.view_of())?
+    assert ht.nodes[0].asize == std.u64.MAX && ht.nodes[0].dsize == std.u64.MAX
+    let ro: ReportOpts = ReportOpts.default(); ro.by_ext = true
+    let out_h: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out_j: std.bytes.Bytes = std.bytes.Bytes.new()
+    render_human(ht, ro, mut out_h); render_json(ht, ro, mut out_j)
+    assert out_h.len() > 0u64 && out_j.len() > 0u64
+
+    let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+    nb.push_str("[1,0,{},[{\"name\":\"r\"},{\"name\":\"a\",\"asize\":100,\"dsize\":100,\"ino\":7,\"nlink\":4294967296},{\"name\":\"b\",\"asize\":100,\"dsize\":100,\"ino\":7,\"nlink\":4294967296}]]")
+    let nt: Tree = import_ncdu(nb.view_of())?
+    assert nt.nodes[0].dsize == 100u64 && nt.nodes[0].asize == 100u64
+
+    let trunc: std.bytes.Bytes = std.bytes.Bytes.new(); trunc.push_str("[1,0,{},[{\"name\":\"r\"}]")
+    let trail: std.bytes.Bytes = std.bytes.Bytes.new(); trail.push_str("[1,0,{},[{\"name\":\"r\"}]] junk")
+    {
+        assert (try import_ncdu(trunc.view_of())) is Result.Err { .. }
+        assert (try import_ncdu(trail.view_of())) is Result.Err { .. }
+    }
+    let bp_res = provide { std.sys.Stdio.BrokenPipe } { try write_stdout_bytes("ok") }
+    assert bp_res is Result.Err { error: std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, .. } }
+    let full_res = provide { std.sys.Stdio.Full } { try write_stdout_bytes("ok") }
+    assert full_res is Result.Err { .. }
+}
+
+test "15000 shared hardlinks across 50 dirs deduplicate in O(1) amortized LCA" {
+    let t: Tree = Tree.new("/hl15k", "/hl15k", 1u64, 0u64, 0u64, 0i64)
+    let n0: std.bytes.Bytes = std.bytes.Bytes.new()
+    let e0: Vec<RawEntry> = Vec.with_capacity(50u64)
+    for d in 0..50u64 { e0.push(mk_entry(mut n0, "d$d", EntryKind.Dir, 0u64, 0u64, 1u64, 100u64 + d, 2u32)) }
+    let subdirs: Vec<NodeId> = apply_span_dirs(mut t, zero_own(1u64), e0, n0, ROOT_ID)
+    assert subdirs.len() == 50u64
+
+    let t0_ns: u64 = std.perf.now_ns()
+    let ticket_nodes: Vec<NodeId> = []
+    let accum: Vec<DirAccum> = Vec.filled<DirAccum>(t.dirs.len(), DirAccum { dsize: 0u64, asize: 0u64, items: 0u64 })
+    for d in 0..50u64 {
+        let nd: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2400u64)
+        let ed: Vec<RawEntry> = Vec.with_capacity(300u64)
+        for k in 0..300u64 { ed.push(mk_entry(mut nd, "l$k", EntryKind.File, 4096u64, 2048u64, 1u64, 999999u64, 15000u32)) }
+        apply_span_deferred(mut t, zero_own(1u64), ed.view_of(), nd.view_of(), subdirs[d], true, mut ticket_nodes, mut accum)
+    }
+    t.rollup_bottom_up(mut accum)
+    assert ((std.perf.now_ns() - t0_ns) / 1_000_000u64) < 200u64
+    assert t.file_count == 15000u64 && t.nodes[0].dsize == 4096u64 && t.nodes[0].asize == 2048u64
+}
+
+test "SummaryReport human/paths/json match Tree bit-for-bit and Linux --exclude-kernfs succeeds" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root: str = fresh_dir("parity-tightfd")?
+        defer { let _ = try std.os.remove_all(root) }
+        std.sys.Fs.make_dir_all("$root/alpha/nested")?; std.sys.Fs.make_dir_all("$root/beta")?
+        write_n("$root/alpha/nested/big.rs", 9000u64)?; write_n("$root/alpha/mid.txt", 1500u64)?
+        write_n("$root/beta/other.rs", 3000u64)?
+        make_hardlink("$root/alpha/nested/big.rs", "$root/beta/big_link.rs")?
+        run_ln(["-s", "$root/alpha/mid.txt", "$root/beta/mid_sym"])?
+
+        let (t, sc) = scan_at(root, ScanOpts.default()); sc.scan_all(mut t)
+        let ro: ReportOpts = ReportOpts.default()
+        ro.top = .Some(10u64); ro.by_ext = true; ro.apparent = true; ro.scan_ms = 0u64
+        let rep: SummaryReport = unwrap_sum(scan_summary_str(root, ScanOpts.default(), ro))
+        rep.scan_ms = 0u64
+
+        let h1: std.bytes.Bytes = std.bytes.Bytes.new(); let h2: std.bytes.Bytes = std.bytes.Bytes.new()
+        render_human(t, ro, mut h1); render_human_summary(rep, ro, mut h2)
+        assert bytes_str(h1)? == bytes_str(h2)?
+
+        let p1: std.bytes.Bytes = std.bytes.Bytes.new(); let p2: std.bytes.Bytes = std.bytes.Bytes.new()
+        render_paths(t, ro, mut p1); render_paths_summary(rep, ro, mut p2)
+        assert bytes_str(p1)? == bytes_str(p2)?
+
+        let j1: std.bytes.Bytes = std.bytes.Bytes.new(); let j2: std.bytes.Bytes = std.bytes.Bytes.new()
+        render_json(t, ro, mut j1); render_json_summary(rep, ro, mut j2)
+        assert bytes_str(j1)? == bytes_str(j2)?
+
+        if std.os.linux() && std.os.exists("/proc/self")? {
+            let kopts: ScanOpts = ScanOpts.default(); kopts.exclude_kernfs = true
+            let krep: SummaryReport = unwrap_sum(scan_summary_str("/proc", move kopts, ReportOpts.default()))
+            assert krep.excluded_count == 1u64 && krep.file_count == 0u64 && krep.root_dsize == 0u64
+        }
+    }
+}
+
+/// Builds `d/f` plus `d/<names[i]>/link` hardlinks and a `d/ctl` empty control, scans it, and
+/// returns the tree and the control directory's own disk block.
+priv fn lca_scan(tag: str, names: Vec<str>) -> (Tree, u64) needs {
+    std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys,
+} fails { std.sys.IoError, std.os.Errno } {
+    let root: str = fresh_dir(tag)?
+    let d: str = "$root/d"
+    std.sys.Fs.make_dir_all("$d/ctl")?
+    for i in 0..names.len() { std.sys.Fs.make_dir_all("$d/${names[i]}")? }
+    write_n("$d/f", 4096u64)?
+    for i in 0..names.len() { make_hardlink("$d/f", "$d/${names[i]}/link")? }
+    let (t, sc) = scan_at(d.clone(), ScanOpts.default())
+    sc.scan_all(mut t)
+    let ctl: NodeId = match find_child(t, ROOT_ID, "ctl") { .Some(id) => id, .None => ROOT_ID }
+    let block: u64 = t.nodes[ctl.raw.to_u64()].dsize
+    let _ = try std.os.remove_all(root)
+    (t, block)
+}
+
+test "P1/#243: hardlink bytes are charged to the names' LCA, so every sibling keeps its own block" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        // Both naming sets must yield the same four directory totals (the 4096-byte own block
+        // each), never one directory holding the inode and its siblings holding zero.
+        let a_names: Vec<str> = ["a1", "a2", "a3", "a4"]
+        let (ta, block_a) = lca_scan("hl-lca-a", a_names.clone())?
+        for i in 0..a_names.len() {
+            let id: NodeId = match find_child(ta, ROOT_ID, a_names[i].clone()) { .Some(v) => v, .None => ROOT_ID }
+            assert id != ROOT_ID
+            assert ta.nodes[id.raw.to_u64()].dsize == block_a
+            assert ta.nodes[id.raw.to_u64()].asize == 0u64
+        }
+        assert ta.nodes[0].asize == 4096u64
+
+        let s_names: Vec<str> = ["s1", "s2", "s3", "s4"]
+        let (ts, block_s) = lca_scan("hl-lca-s", s_names.clone())?
+        for i in 0..s_names.len() {
+            let id: NodeId = match find_child(ts, ROOT_ID, s_names[i].clone()) { .Some(v) => v, .None => ROOT_ID }
+            assert id != ROOT_ID
+            assert ts.nodes[id.raw.to_u64()].dsize == block_s
+            assert ts.nodes[id.raw.to_u64()].asize == 0u64
+        }
+        assert ts.nodes[0].asize == 4096u64
+    }
+}
+
+test "dir_trail_sep uses backslash on Windows and forward slash on POSIX" {
+    assert dir_trail_sep(0u8) == '/'
+    assert dir_trail_sep(1u8) == '/'
+    assert dir_trail_sep(2u8) == '\\'
+}
+
+priv fn chain_tree(depth: u64) -> (Tree, NodeId) {
+    let t: Tree = Tree.new("/r", "r", 1u64, 0u64, 0u64, 0i64)
+    let cur: NodeId = ROOT_ID
+    for i in 0..depth {
+        let (off, len) = t.names.push_str("d$i")
+        let id: NodeId = NodeId { raw: t.nodes.len().to_u32() }
+        t.nodes.push(Node { dsize: 0u64, asize: 0u64, parent: cur, aux: 0u32, name_off: off, name_len: len, flags: pack_flags(EntryKind.Dir, ExcludeKind.None, 0u16) })
+        cur = id
+    }
+    (t, cur)
+}
+
+test "push_path_into crosses the 64-entry stack boundary" {
+    let depths: [u64] = [0u64, 1u64, 63u64, 64u64, 65u64, 130u64]
+    for i in 0..depths.len {
+        let n: u64 = depths[i]
+        let (t, leaf) = chain_tree(n)
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        t.push_path_into(leaf, mut out)
+        let want: std.bytes.Bytes = std.bytes.Bytes.new()
+        want.push_str("/r")
+        for j in 0..n { push_path_sep_if_needed(mut want); want.push_str("d$j") }
+        assert out.view_of() == want.view_of()
+        assert t.path_of(leaf).len == want.len()
+    }
+}
+
+test "unified UTF-8 sanitizer handles valid UTF-8, NUL, C0/C1 controls, invalid bytes, and truncation" {
+    let valid: [u8] = b"hi-\xe4\xb8\x96\xe7\x95\x8c"
+    let o_raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert push_sanitized_utf8(valid, std.u64.MAX, mut o_raw) == valid.len
+    assert std.bytes.eq(o_raw.view_of(), valid)
+    let o_hum: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_human_sanitized(valid, std.u64.MAX, mut o_hum)
+    assert std.bytes.eq(o_hum.view_of(), valid)
+
+    // NUL, C0 controls, DEL, and C1 controls stay verbatim for raw UTF-8, escape for human output.
+    let ctrl: [u8] = [0x00u8, 0x0au8, 0x0du8, 0x09u8, 0x1bu8, 0x7fu8, 0xc2u8, 0x80u8, 0xc2u8, 0x9fu8, 0xc2u8, 0xa0u8]
+    o_raw.clear()
+    assert push_sanitized_utf8(ctrl, std.u64.MAX, mut o_raw) == ctrl.len
+    assert std.bytes.eq(o_raw.view_of(), ctrl)
+    o_hum.clear()
+    push_human_sanitized(ctrl, std.u64.MAX, mut o_hum)
+    assert std.bytes.eq(o_hum.view_of(), b"\\x00\\n\\r\\t\\x1b\\x7f\\x80\\x9f\xc2\xa0")
+
+    // Invalid UTF-8 bytes become U+FFFD in both paths; C1-prefix followed by ASCII is invalid, not C1.
+    let bad: [u8] = [0xffu8, 0x80u8, 0xc2u8, ' ', 0x00u8]
+    o_raw.clear()
+    assert push_sanitized_utf8(bad, std.u64.MAX, mut o_raw) == 11u64
+    assert std.bytes.eq(o_raw.view_of(), b"\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd \x00")
+    o_hum.clear()
+    push_human_sanitized(bad, std.u64.MAX, mut o_hum)
+    assert std.bytes.eq(o_hum.view_of(), b"\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd \\x00")
+
+    // Truncation never emits a partial UTF-8 scalar, U+FFFD, or control escape.
+    o_raw.clear()
+    assert push_sanitized_utf8(b"a\xe4\xb8\x96", 3u64, mut o_raw) == 1u64 && std.bytes.eq(o_raw.view_of(), b"a")
+    o_raw.clear()
+    assert push_sanitized_utf8(b"a\xff", 3u64, mut o_raw) == 1u64 && std.bytes.eq(o_raw.view_of(), b"a")
+    o_hum.clear()
+    push_human_sanitized(b"a\x1b", 4u64, mut o_hum)
+    assert std.bytes.eq(o_hum.view_of(), b"a")
+    o_hum.clear()
+    push_human_sanitized(b"a\x0a", 3u64, mut o_hum)
+    assert std.bytes.eq(o_hum.view_of(), b"a\\n")
+}
+
+test "unified unit parser covers parse_size and parse_block_size suffixes, case, spaces, and overflow" {
+    // Exabyte bare and prefixed forms in parse_block_size match parse_size (si=false).
+    assert parse_block_size("E") == .Some(1_152_921_504_606_846_976u64)
+    assert parse_block_size("1EiB") == .Some(1_152_921_504_606_846_976u64)
+    assert parse_block_size("1EB") == .Some(1_000_000_000_000_000_000u64)
+    assert parse_block_size("1eib") == .Some(1_152_921_504_606_846_976u64)
+    assert parse_block_size("2kIb") == .Some(2048u64)
+    assert parse_block_size("3gB") == .Some(3_000_000_000u64)
+    assert parse_block_size("1t") == .Some(1_099_511_627_776u64)
+    assert parse_block_size("16E") == .None
+    assert parse_block_size("19EB") == .None
+    assert parse_block_size("1 K") == .None
+
+    // parse_size shares the suffix table, honors si, allows space before unit, and rejects invalid/overflow.
+    assert parse_size("2 kIb", false)? == 2048u64
+    assert parse_size("2 k", true)? == 2000u64
+    assert parse_size("1T", true)? == 1_000_000_000_000u64
+    assert parse_size("1TiB", true)? == 1_099_511_627_776u64
+    assert parse_size("4b", true)? == 4u64
+    assert (try parse_size("1Z", false)) is std.Result.Err { .. }
+    assert (try parse_size("1KiX", false)) is std.Result.Err { .. }
+    assert parse_size("15.999999E", false)? == 18_446_742_920_788_047_009u64
+    assert (try parse_size("16E", false)) is std.Result.Err { .. }
+    assert (try parse_size("19EB", true)) is std.Result.Err { .. }
+    assert (try parse_size("18446744073709551615K", false)) is std.Result.Err { .. }
+}
+
+test "EntryHandle separates RootFile from entry indices without sentinel collisions" {
+    assert EntryHandle.Entry(0xFFFF_FFFFu32) != EntryHandle.RootFile
+    assert EntryHandle.Entry(0u32) != EntryHandle.Entry(1u32)
+    assert EntryHandle.Entry(0xFFFF_FFFFu32).cmp(EntryHandle.RootFile) is std.Ordering.Less
+    assert EntryHandle.RootFile.cmp(EntryHandle.Entry(0u32)) is std.Ordering.Greater
+    assert EntryHandle.RootFile.cmp(EntryHandle.RootFile) is std.Ordering.Equal
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir: str = fresh_dir("entry-handle-root")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let fp: str = "$dir/solo.bin"
+        write_n(fp, 128u64)?
+        let sub: str = "$dir/sub"
+        std.sys.Fs.make_dir_all(sub)?
+        write_n("$sub/inner.bin", 64u64)?
+
+        let ro: ReportOpts = ReportOpts.default(); ro.apparent = true
+        let f_rep: SummaryReport = unwrap_sum(scan_summary_str(fp, ScanOpts.default(), ro))
+        let (f_dirs, f_files) = f_rep.top_dirs_and_files(ro, .Some(10u64), true, false)
+        assert f_dirs.len() == 0u64 && f_files.len() == 1u64
+        assert f_files[0].handle == EntryHandle.RootFile
+        let p_out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n_out: std.bytes.Bytes = std.bytes.Bytes.new()
+        f_rep.push_row_path(f_files[0], mut p_out)
+        f_rep.push_row_name_raw(f_files[0], mut n_out)
+        assert bytes_str(p_out)? == fp && bytes_str(n_out)? == fp
+
+        let d_rep: SummaryReport = unwrap_sum(scan_summary_str(dir, ScanOpts.default(), ro))
+        let (d_dirs, d_files) = d_rep.top_dirs_and_files(ro, .Some(10u64), true, false)
+        assert d_dirs.len() == 1u64 && (d_dirs[0].handle is EntryHandle.Entry(_))
+        assert d_files.len() == 2u64 && (d_files[0].handle is EntryHandle.Entry(_))
+    }
+}
+
+test "Tree.intern_dev widens past 65536 devices without sentinel or collision" {
+    assert std.mem.size_of<DirMeta>() == 64u64
+    let t: Tree = Tree.new("/", "/", 0u64, 0u64, 0u64, 0i64)
+    assert t.intern_dev(0u64) == 0u32
+    // Intern 65536 more distinct devices (indices 1..=65536), exercising the 16-entry linear-to-map
+    // promotion, the 65536th device (index 65535), and the 65537th device (index 65536).
+    for d in 1u64..65537u64 {
+        let dev: u64 = d * 0x10001u64
+        let idx: u32 = t.intern_dev(dev)
+        assert idx == d.to_u32()
+    }
+    assert t.devs.len() == 65537u64
+    assert t.devs[65535] == 65535u64 * 0x10001u64
+    assert t.devs[65536] == 65536u64 * 0x10001u64
+    // Re-interning existing devices across both sides of the map promotion and u16 boundary returns
+    // their original indices without appending.
+    for d in [0u64, 1u64, 15u64, 16u64, 17u64, 65534u64, 65535u64, 65536u64] {
+        assert t.intern_dev(d * 0x10001u64) == d.to_u32()
+    }
+    assert t.devs.len() == 65537u64
+    // Distinct device indices above 65535 stay isolated in HardlinkTable for the same inode.
+    let h0: HardlinkId = t.hl.get_or_insert(0u32, 42u64, 2u32, 4096u64, 100u64)
+    let h1: HardlinkId = t.hl.get_or_insert(65535u32, 42u64, 2u32, 4096u64, 100u64)
+    let h2: HardlinkId = t.hl.get_or_insert(65536u32, 42u64, 2u32, 4096u64, 100u64)
+    assert h0 != h1 && h1 != h2 && h0 != h2
+}
+
+test "grow_ext_slots keeps hash_bytes_fnv lookup parity across multiple resizes" {
+    let tab: ExtTable = ExtTable.new()
+    let name: std.bytes.Bytes = std.bytes.Bytes.new()
+    // 200 distinct extensions cross the 64 -> 128 -> 256 -> 512 slot resize thresholds at 70% load.
+    for pass in 0u64..2u64 {
+        for i in 0u64..200u64 {
+            name.clear()
+            name.push_str("file.ext")
+            name.push_u64(i)
+            name.push_str("x")
+            record_ext_bytes(mut tab, name.view_of(), (i + 1u64) * 10u64 + pass)
+        }
+    }
+    let stats: Vec<ExtStat> = finalize_ext_table(move tab)
+    assert stats.len() == 200u64
+    let total_bytes: u64 = 0u64
+    for i in 0u64..200u64 {
+        assert stats[i].count == 2u64
+        total_bytes += stats[i].bytes
+    }
+    // Sum over i=0..199 of (2 * (i + 1) * 10 + 1) = 20 * 20100 + 200 = 402200.
+    assert total_bytes == 402200u64
+}
+
+priv fn bdu_push_test_dir(mut t: Tree, parent: NodeId, dev_idx: u32, ino: u64, dsize: u64) -> NodeId {
+    let nid: NodeId = NodeId { raw: t.nodes.len().to_u32() }
+    let didx: u32 = t.dirs.len().to_u32()
+    t.nodes.push(Node {
+        dsize, asize: dsize, parent, aux: didx,
+        name_off: NameOff { raw: 0u32 }, name_len: 0u16,
+        flags: pack_flags(EntryKind.Dir, ExcludeKind.None, 0u16),
+    })
+    t.dirs.push(DirMeta {
+        node: nid, child_start: 0u32, child_len: 0u32, hl_stamp: 0u32,
+        items: 0u64, mtime: 0i64, own_dsize: dsize, own_asize: dsize,
+        dev_idx, scan_state: 0u8, ino,
+    })
+    t.dir_count += 1u64
+    let cur: NodeId = parent
+    loop {
+        let ci: u64 = cur.raw.to_u64()
+        t.nodes[ci].dsize += dsize
+        t.nodes[ci].asize += dsize
+        t.dirs[t.nodes[ci].aux.to_u64()].items += 1u64
+        if cur == ROOT_ID { break }
+        cur = t.nodes[ci].parent
+    }
+    nid
+}
+
+priv fn bdu_push_test_hl(mut t: Tree, parent: NodeId, dev_idx: u32, ino: u64, size: u64, seen: u32) -> NodeId {
+    let nid: NodeId = NodeId { raw: t.nodes.len().to_u32() }
+    let ri: u32 = t.hl.recs.len().to_u32()
+    t.nodes.push(Node {
+        dsize: size, asize: size, parent, aux: ri,
+        name_off: NameOff { raw: 0u32 }, name_len: 0u16,
+        flags: pack_flags(EntryKind.File, ExcludeKind.None, FLAG_HARDLINK),
+    })
+    t.hl.recs.push(HardlinkRec {
+        ino, dev_idx, nlink: 2u32, seen, first_node: nid,
+        extra_head: LINK_END, dsize: size, asize: size,
+        charged_dir: parent, charged: true,
+    })
+    t.file_count += 1u64
+    let pi: u64 = parent.raw.to_u64()
+    t.nodes[pi].dsize += size
+    t.nodes[pi].asize += size
+    t.dirs[t.nodes[pi].aux.to_u64()].items += 1u64
+    nid
+}
+
+test "dedupe_against_roots handles empty singleton intra-tree duplicates and disjoint-tail merge" {
+    let seen: Vec<HlKey> = []
+    // Empty tree records: no-op.
+    let t0: Tree = Tree.new("/a", "a", 1u64, 0u64, 0u64, 0i64)
+    t0.dedupe_against_roots(mut seen)
+    assert seen.len() == 0u64
+
+    // Singleton (pn == 1) and seen == 0 skipped record.
+    let t1: Tree = Tree.new("/b", "b", 1u64, 0u64, 0u64, 0i64)
+    let _skip = bdu_push_test_hl(mut t1, ROOT_ID, 0u32, 999u64, 100u64, 0u32)
+    let f1 = bdu_push_test_hl(mut t1, ROOT_ID, 0u32, 10u64, 50u64, 1u32)
+    t1.dedupe_against_roots(mut seen)
+    assert seen.len() == 1u64 && seen[0].ino == 10u64 && !t1.is_deleted(f1)
+
+    // Intra-tree duplicate (dev, ino): smallest rec_idx (f2a) survives, later (f2b) is revoked.
+    // Also uses disjoint-tail append since all new keys > 10.
+    let t2: Tree = Tree.new("/c", "c", 1u64, 0u64, 0u64, 0i64)
+    let f2a = bdu_push_test_hl(mut t2, ROOT_ID, 0u32, 20u64, 40u64, 1u32)
+    let f2b = bdu_push_test_hl(mut t2, ROOT_ID, 0u32, 20u64, 40u64, 1u32)
+    let f2c = bdu_push_test_hl(mut t2, ROOT_ID, 0u32, 30u64, 60u64, 1u32)
+    t2.dedupe_against_roots(mut seen)
+    assert !t2.is_deleted(f2a) && t2.is_deleted(f2b) && !t2.is_deleted(f2c)
+    assert seen.len() == 3u64 && seen[0].ino == 10u64 && seen[1].ino == 20u64 && seen[2].ino == 30u64
+
+    // External duplicate revoked while fresh interleaved key merges sorted without duplicates.
+    let t3: Tree = Tree.new("/d", "d", 1u64, 0u64, 0u64, 0i64)
+    let f3_dup = bdu_push_test_hl(mut t3, ROOT_ID, 0u32, 20u64, 40u64, 1u32)
+    let f3_new_a = bdu_push_test_hl(mut t3, ROOT_ID, 0u32, 25u64, 25u64, 1u32)
+    let f3_new_b = bdu_push_test_hl(mut t3, ROOT_ID, 0u32, 15u64, 25u64, 1u32)
+    t3.dedupe_against_roots(mut seen)
+    assert t3.is_deleted(f3_dup) && !t3.is_deleted(f3_new_a) && !t3.is_deleted(f3_new_b)
+    assert seen.len() == 5u64 && seen[1].ino == 15u64 && seen[2].ino == 20u64 && seen[3].ino == 25u64
+}
+
+test "revoke_seen_dirs handles unsorted slices over 16 duplicates and parent with zero ino sentinel" {
+    let t: Tree = Tree.new("/r", "r", 1u64, 0u64, 0u64, 0i64)
+    // Parent dir with ino == 0 and out-of-range sentinel dev_idx; must not index t.devs.
+    let p_zero: NodeId = bdu_push_test_dir(mut t, ROOT_ID, 999_999u32, 0u64, 16u64)
+    let child_hit: NodeId = bdu_push_test_dir(mut t, p_zero, 0u32, 42u64, 32u64)
+    let child_miss: NodeId = bdu_push_test_dir(mut t, p_zero, 0u32, 43u64, 32u64)
+    // Unsorted seen list with > 16 entries and duplicate (1, 42).
+    let seen: Vec<HlKey> = []
+    for k in 0u64..20u64 {
+        seen.push(HlKey { dev: 1u64, ino: 100u64 - k * 2u64 })
+    }
+    seen.push(HlKey { dev: 1u64, ino: 42u64 })
+    seen.push(HlKey { dev: 1u64, ino: 42u64 })
+    let before_p: u64 = t.nodes[p_zero.raw.to_u64()].dsize
+    let before_r: u64 = t.nodes[ROOT_ID.raw.to_u64()].dsize
+    t.revoke_seen_dirs(seen)
+    assert !t.is_deleted(p_zero) && t.is_deleted(child_hit) && !t.is_deleted(child_miss)
+    assert t.nodes[p_zero.raw.to_u64()].dsize == before_p - 32u64
+    assert t.nodes[ROOT_ID.raw.to_u64()].dsize == before_r - 32u64
+    // merge_dir_identities keeps seen sorted and deduplicated.
+    let merged: Vec<HlKey> = []
+    t.merge_dir_identities(mut merged)
+    assert seen_hl_is_sorted(merged.view_of()) && merged.len() == 2u64
+}
+
+test "revoke_external_duplicate hides extra hardlinks and updates counts without double-subtracting" {
+    // Scan `sub2` before `sub1` so `finalize_hardlinks` promotes `sub1/f0` (leaving it inside
+    // `extra_head`) and charges the shared inode once at `ROOT_ID` (LCA).
+    let t: Tree = Tree.new("/r", "r", 1u64, 0u64, 0u64, 0i64)
+    let rnb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sub_ids: Vec<NodeId> = apply_span_dirs(mut t, zero_own(1u64), [
+        mk_entry(mut rnb, "sub1", EntryKind.Dir, 0u64, 0u64, 1u64, 2u64, 2u32),
+        mk_entry(mut rnb, "sub2", EntryKind.Dir, 0u64, 0u64, 1u64, 3u64, 2u32),
+    ], rnb, ROOT_ID)
+    let sub1: NodeId = sub_ids[0]
+    let sub2: NodeId = sub_ids[1]
+
+    let nb2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = apply_span_dirs(mut t, zero_own(1u64), [
+        mk_entry(mut nb2, "f1.bin", EntryKind.File, 4096u64, 4096u64, 1u64, 77u64, 3u32),
+        mk_entry(mut nb2, "f2.bin", EntryKind.File, 4096u64, 4096u64, 1u64, 77u64, 3u32),
+    ], nb2, sub2)
+    let nb1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = apply_span_dirs(mut t, zero_own(1u64), [
+        mk_entry(mut nb1, "f0.bin", EntryKind.File, 4096u64, 4096u64, 1u64, 77u64, 3u32),
+        mk_entry(mut nb1, "keep.bin", EntryKind.File, 500u64, 500u64, 1u64, 78u64, 1u32),
+    ], nb1, sub1)
+    let f1: NodeId = NodeId { raw: 3u32 }
+    let f2: NodeId = NodeId { raw: 4u32 }
+    let f0: NodeId = NodeId { raw: 5u32 }
+    let keep: NodeId = NodeId { raw: 6u32 }
+    t.finalize_hardlinks()
+    assert t.hl.recs[0].first_node == f0 && t.file_count == 4u64 && t.nodes[0].dsize == 4596u64
+
+    let seen: Vec<HlKey> = [HlKey { dev: 1u64, ino: 77u64 }]
+    t.dedupe_against_roots(mut seen)
+    assert t.is_deleted(f0) && t.is_deleted(f1) && t.is_deleted(f2) && !t.is_deleted(keep)
+    assert t.nodes[f0.raw.to_u64()].dsize == 0u64 && t.nodes[f1.raw.to_u64()].dsize == 0u64 && t.nodes[f2.raw.to_u64()].dsize == 0u64
+    assert t.file_count == 1u64 && t.nodes[0].dsize == 500u64 && t.nodes[0].asize == 500u64
+    assert t.dirs[0].items == 3u64
+    assert t.dirs[t.nodes[sub1.raw.to_u64()].aux.to_u64()].items == 1u64
+    assert t.dirs[t.nodes[sub2.raw.to_u64()].aux.to_u64()].items == 0u64
+
+    // Calling again is a no-op once every link is already deleted.
+    t.revoke_external_duplicate(0u64)
+    assert t.file_count == 1u64 && t.nodes[0].dsize == 500u64 && t.dirs[0].items == 3u64
+
+    // Already-deleted extra link and a cyclic `extra_head` chain must terminate without undercount.
+    let tc: Tree = Tree.new("/c", "c", 1u64, 0u64, 0u64, 0i64)
+    let owner: NodeId = bdu_push_test_hl(mut tc, ROOT_ID, 0u32, 90u64, 1000u64, 3u32)
+    let keep_c: NodeId = bdu_push_test_hl(mut tc, ROOT_ID, 0u32, 91u64, 200u64, 1u32)
+    let dead_extra: NodeId = NodeId { raw: tc.nodes.len().to_u32() }
+    tc.nodes.push(Node { dsize: 0u64, asize: 0u64, parent: ROOT_ID, aux: 0u32, name_off: NameOff { raw: 0u32 }, name_len: 0u16, flags: pack_flags(EntryKind.File, ExcludeKind.None, FLAG_HARDLINK | FLAG_DELETED) })
+    let live_extra: NodeId = NodeId { raw: tc.nodes.len().to_u32() }
+    tc.nodes.push(Node { dsize: 1000u64, asize: 1000u64, parent: ROOT_ID, aux: 0u32, name_off: NameOff { raw: 0u32 }, name_len: 0u16, flags: pack_flags(EntryKind.File, ExcludeKind.None, FLAG_HARDLINK) })
+    tc.file_count += 1u64
+    tc.dirs[0].items += 1u64
+    tc.hl.links.push(HlLink { node: dead_extra, next: 2u32 })
+    tc.hl.links.push(HlLink { node: live_extra, next: 1u32 })
+    tc.hl.recs[0].extra_head = 1u32
+    tc.revoke_external_duplicate(0u64)
+    assert tc.is_deleted(owner) && tc.is_deleted(dead_extra) && tc.is_deleted(live_extra) && !tc.is_deleted(keep_c)
+    assert tc.file_count == 1u64 && tc.dirs[0].items == 1u64 && tc.nodes[0].dsize == 200u64 && tc.nodes[live_extra.raw.to_u64()].dsize == 0u64
+}
+
+test "by_ext handles single-file roots including dotted parent directories in Tree and SummaryReport" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root: str = fresh_dir("single-file-byext")?
+        defer { let _ = try std.os.remove_all(root) }
+        let dotted: str = join_host_path(root, "dir.v1")
+        std.sys.Fs.make_dir_all(dotted)?
+        let solo: str = join_host_path(dotted, "solo.BIN")
+        let readme: str = join_host_path(dotted, "README")
+        let hidden: str = join_host_path(dotted, ".hidden")
+        write_n(solo, 1234u64)?
+        write_n(readme, 456u64)?
+        write_n(hidden, 78u64)?
+
+        let ro: ReportOpts = ReportOpts.default(); ro.by_ext = true; ro.apparent = true; ro.scan_ms = 0u64
+        let cases: Vec<(str, str, u64)> = [
+            (solo.clone(), ".bin", 1234u64),
+            (readme.clone(), "(no ext)", 456u64),
+            (hidden.clone(), "(no ext)", 78u64),
+        ]
+        for i in 0..cases.len() {
+            let (fp, want_ext, want_sz) = cases[i]
+            let (st, ssc) = scan_at(fp, ScanOpts.default()); ssc.scan_all(mut st)
+            let srep: SummaryReport = unwrap_sum(scan_summary_str(fp, ScanOpts.default(), ro))
+            srep.scan_ms = 0u64
+            let te: Vec<ExtStat> = st.by_ext(ro)
+            let se: Vec<ExtStat> = srep.by_ext(ro)
+            assert te.len() == 1u64 && te[0].ext == want_ext && te[0].bytes == want_sz && te[0].count == 1u64
+            assert se.len() == 1u64 && se[0].ext == want_ext && se[0].bytes == want_sz && se[0].count == 1u64
+            let ht: std.bytes.Bytes = std.bytes.Bytes.new(); let hs: std.bytes.Bytes = std.bytes.Bytes.new()
+            render_human(st, ro, mut ht); render_human_summary(srep, ro, mut hs)
+            assert bytes_str(ht)? == bytes_str(hs)? && bytes_str(ht)?.contains(want_ext)
+            let jt: std.bytes.Bytes = std.bytes.Bytes.new(); let js: std.bytes.Bytes = std.bytes.Bytes.new()
+            render_json(st, ro, mut jt); render_json_summary(srep, ro, mut js)
+            assert bytes_str(jt)? == bytes_str(js)? && bytes_str(jt)?.contains("\"ext\":\"$want_ext\",\"bytes\":$want_sz,\"count\":1")
+        }
+
+        // Disabled `by_ext` keeps summary `exts` empty, and a directory root skips `ROOT_ID` itself.
+        let ro_off: ReportOpts = ReportOpts.default(); ro_off.apparent = true
+        let srep_off: SummaryReport = unwrap_sum(scan_summary_str(solo, ScanOpts.default(), ro_off))
+        assert srep_off.exts.len() == 0u64
+
+        let (dt, dsc) = scan_at(dotted, ScanOpts.default()); dsc.scan_all(mut dt)
+        let de: Vec<ExtStat> = dt.by_ext(ro)
+        assert de.len() == 2u64 && de[0].ext == ".bin" && de[0].bytes == 1234u64 && de[1].ext == "(no ext)" && de[1].bytes == 534u64 && de[1].count == 2u64
+    }
+}
+
+test "by_ext with max_bytes and top skips oversized leading extensions in human and JSON" {
+    let t: Tree = Tree.new("/ext", "ext", 1u64, 0u64, 0u64, 0i64)
+    let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = apply_span_dirs(mut t, zero_own(1u64), [
+        mk_entry(mut nb, "a.huge", EntryKind.File, 10000u64, 10000u64, 1u64, 1u64, 1u32),
+        mk_entry(mut nb, "b.mid1", EntryKind.File, 5000u64, 5000u64, 1u64, 2u64, 1u32),
+        mk_entry(mut nb, "c.mid2", EntryKind.File, 4000u64, 4000u64, 1u64, 3u64, 1u32),
+        mk_entry(mut nb, "d.small", EntryKind.File, 3000u64, 3000u64, 1u64, 4u64, 1u32),
+        mk_entry(mut nb, "e.tiny", EntryKind.File, 100u64, 100u64, 1u64, 5u64, 1u32),
+    ], nb, ROOT_ID)
+
+    let ro: ReportOpts = ReportOpts.default()
+    ro.by_ext = true; ro.apparent = true; ro.max_bytes = .Some(6000u64); ro.top = .Some(2u64)
+    let hb: std.bytes.Bytes = std.bytes.Bytes.new(); render_human(t, ro, mut hb)
+    let htxt: str = bytes_str(hb)?
+    assert htxt.contains(".mid1") && htxt.contains(".mid2") && !htxt.contains(".huge") && !htxt.contains(".small") && !htxt.contains(".tiny")
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new(); render_json(t, ro, mut jb)
+    assert bytes_str(jb)?.contains("\"by_ext\":[{\"ext\":\".mid1\",\"bytes\":5000,\"count\":1},{\"ext\":\".mid2\",\"bytes\":4000,\"count\":1}]")
+
+    // `min_bytes` + `max_bytes` with larger `--top` emits only the matching window.
+    ro.min_bytes = 200u64; ro.top = .Some(5u64)
+    let jb2: std.bytes.Bytes = std.bytes.Bytes.new(); render_json(t, ro, mut jb2)
+    assert bytes_str(jb2)?.contains("\"by_ext\":[{\"ext\":\".mid1\",\"bytes\":5000,\"count\":1},{\"ext\":\".mid2\",\"bytes\":4000,\"count\":1},{\"ext\":\".small\",\"bytes\":3000,\"count\":1}]")
+
+    // Unlimited JSON (`--tree` with no `--top`) returns all entries within `max_bytes`.
+    let rot: ReportOpts = ReportOpts.default()
+    rot.by_ext = true; rot.apparent = true; rot.tree_view = true; rot.max_bytes = .Some(6000u64)
+    let jbt: std.bytes.Bytes = std.bytes.Bytes.new(); render_json(t, rot, mut jbt)
+    let jttxt: str = bytes_str(jbt)?
+    assert !jttxt.contains("\".huge\"") && jttxt.contains("\".mid1\"") && jttxt.contains("\".tiny\"")
+
+    // `--top 0` suppresses all extension rows in both renderers.
+    ro.top = .Some(0u64)
+    let hb0: std.bytes.Bytes = std.bytes.Bytes.new(); render_human(t, ro, mut hb0)
+    assert !bytes_str(hb0)?.contains("By extension:")
+    let jb0: std.bytes.Bytes = std.bytes.Bytes.new(); render_json(t, ro, mut jb0)
+    assert bytes_str(jb0)?.contains("\"by_ext\":[]")
+}
+priv fn mk_excl_entry(mut names: std.bytes.Bytes, name: str, kind: EntryKind, exclude: ExcludeKind, dsize: u64, asize: u64) -> RawEntry {
+    let e: RawEntry = mk_entry(mut names, name, kind, dsize, asize, 1u64, 0u64, 1u32)
+    e.exclude = exclude
+    e
+}
+
+test "tombstone_delete and revoke_seen_dirs skip live counters and items for excluded entries" {
+    let t: Tree = Tree.new("/r", "r", 1u64, 0u64, 0u64, 0i64)
+    let rnb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pending: Vec<NodeId> = apply_span_dirs(mut t, zero_own(1u64), [
+        mk_entry(mut rnb, "keep.txt", EntryKind.File, 4096u64, 100u64, 1u64, 10u64, 1u32),
+        mk_entry(mut rnb, "keep.lnk", EntryKind.Symlink, 0u64, 4u64, 1u64, 11u64, 1u32),
+        mk_entry(mut rnb, "keep_dir", EntryKind.Dir, 4096u64, 64u64, 1u64, 12u64, 2u32),
+        mk_excl_entry(mut rnb, "ex.txt", EntryKind.File, ExcludeKind.Pattern, 8192u64, 500u64),
+        mk_excl_entry(mut rnb, "ex.lnk", EntryKind.Symlink, ExcludeKind.Pattern, 0u64, 9u64),
+        mk_excl_entry(mut rnb, "ex_dir", EntryKind.Dir, ExcludeKind.CacheTag, 4096u64, 64u64),
+        mk_entry(mut rnb, "sub", EntryKind.Dir, 4096u64, 64u64, 1u64, 13u64, 2u32),
+    ], rnb, ROOT_ID)
+    let keep_dir: NodeId = pending[0]
+    let sub: NodeId = pending[1]
+    let rcs: u64 = t.dirs[0].child_start.to_u64()
+    let ex_file: NodeId = t.children[rcs + 3u64]
+    let ex_link: NodeId = t.children[rcs + 4u64]
+    let ex_dir: NodeId = t.children[rcs + 5u64]
+
+    let _ = apply_span_dirs(mut t, zero_own(1u64), [], std.bytes.Bytes.new(), keep_dir)
+    let snb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = apply_span_dirs(mut t, zero_own(1u64), [
+        mk_entry(mut snb, "live.bin", EntryKind.File, 4096u64, 200u64, 1u64, 20u64, 1u32),
+        mk_excl_entry(mut snb, "skip.bin", EntryKind.File, ExcludeKind.Pattern, 4096u64, 200u64),
+        mk_excl_entry(mut snb, "skip_dir", EntryKind.Dir, ExcludeKind.Pattern, 4096u64, 64u64),
+    ], snb, sub)
+
+    // Root + keep_dir + sub = 3 dirs; keep.txt + live.bin = 2 files; keep.lnk = 1 symlink;
+    // items = 5 live entries (keep.txt, keep.lnk, keep_dir, sub, live.bin); 5 excluded.
+    assert t.file_count == 2u64 && t.symlink_count == 1u64 && t.dir_count == 3u64
+    assert t.excluded_count == 5u64 && t.dirs[0].items == 5u64
+    let d0: u64 = t.nodes[0].dsize
+    let a0: u64 = t.nodes[0].asize
+
+    // Deleting excluded leaf entries (and re-deleting) leaves live totals and items untouched.
+    t.tombstone_delete(ex_file)
+    t.tombstone_delete(ex_file)
+    assert t.is_deleted(ex_file) && t.excluded_count == 4u64
+    assert t.file_count == 2u64 && t.symlink_count == 1u64 && t.dir_count == 3u64
+    assert t.dirs[0].items == 5u64 && t.nodes[0].dsize == d0 && t.nodes[0].asize == a0
+
+    t.tombstone_delete(ex_link)
+    assert t.is_deleted(ex_link) && t.excluded_count == 3u64
+    assert t.symlink_count == 1u64 && t.dirs[0].items == 5u64
+
+    // Deleting an excluded directory leaves dir_count and ancestor items untouched.
+    t.tombstone_delete(ex_dir)
+    assert t.is_deleted(ex_dir) && t.excluded_count == 2u64
+    assert t.dir_count == 3u64 && t.dirs[0].items == 5u64 && t.nodes[0].dsize == d0
+
+    // Deleting a live directory containing excluded children subtracts only live nodes from live counters.
+    t.tombstone_delete(sub)
+    assert t.is_deleted(sub) && t.excluded_count == 0u64
+    assert t.file_count == 1u64 && t.symlink_count == 1u64 && t.dir_count == 2u64
+    assert t.dirs[0].items == 3u64
+    assert t.nodes[0].dsize == d0 - 8192u64 && t.nodes[0].asize == a0 - 264u64
+
+    // revoke_seen_dirs uses live_subtree_nodes + tombstone_subtree: excluded descendants must not undercount.
+    let t2: Tree = Tree.new("/r2", "r2", 1u64, 0u64, 0u64, 0i64)
+    let nb2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let p2: Vec<NodeId> = apply_span_dirs(mut t2, zero_own(1u64), [
+        mk_entry(mut nb2, "keep.txt", EntryKind.File, 4096u64, 123u64, 1u64, 30u64, 1u32),
+        mk_entry(mut nb2, "dup", EntryKind.Dir, 4096u64, 64u64, 1u64, 77u64, 2u32),
+    ], nb2, ROOT_ID)
+    let dup: NodeId = p2[0]
+    let dnb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = apply_span_dirs(mut t2, zero_own(1u64), [
+        mk_entry(mut dnb, "f.bin", EntryKind.File, 4096u64, 50u64, 1u64, 31u64, 1u32),
+        mk_entry(mut dnb, "l.bin", EntryKind.Symlink, 0u64, 5u64, 1u64, 32u64, 1u32),
+        mk_excl_entry(mut dnb, "ef.bin", EntryKind.File, ExcludeKind.Pattern, 4096u64, 99u64),
+        mk_excl_entry(mut dnb, "el.bin", EntryKind.Symlink, ExcludeKind.Pattern, 0u64, 9u64),
+        mk_excl_entry(mut dnb, "ed", EntryKind.Dir, ExcludeKind.CacheTag, 4096u64, 64u64),
+    ], dnb, dup)
+    assert t2.file_count == 2u64 && t2.symlink_count == 1u64 && t2.dir_count == 2u64
+    assert t2.excluded_count == 3u64 && t2.dirs[0].items == 4u64
+
+    let seen: Vec<HlKey> = [HlKey { dev: 1u64, ino: 77u64 }]
+    t2.revoke_seen_dirs(seen)
+    assert t2.is_deleted(dup) && t2.excluded_count == 0u64
+    assert t2.file_count == 1u64 && t2.symlink_count == 0u64 && t2.dir_count == 1u64
+    assert t2.dirs[0].items == 1u64 && t2.nodes[0].dsize == 4096u64 && t2.nodes[0].asize == 123u64
+    let dcs: u64 = t2.dirs[t2.nodes[dup.raw.to_u64()].aux.to_u64()].child_start.to_u64()
+    for i in 0u64..5u64 { assert t2.is_deleted(t2.children[dcs + i]) }
+}

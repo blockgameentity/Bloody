@@ -1,0 +1,1214 @@
+/// Typed forward/reverse use-graph construction and map queries for K2 reads.
+namespace blood.drive;
+
+// ---- typed forward/reverse evidence ---------------------------------------------------------
+
+const K2_USE_CALL: u8 = 1u8
+const K2_USE_IFACE: u8 = 2u8
+const K2_USE_BODY: u8 = 4u8
+/// Proven unambiguous single-target open dot call edge.
+const K2_USE_DOT: u8 = 8u8
+/// Conservative multi-target open dot candidate edge (kept for `show --callers`, excluded from `map` counts/cycles).
+const K2_USE_DOT_CAND: u8 = 16u8
+
+@derive(Eq, Ord, Hash, Copy)
+struct K2EdgeKey { from: u64, to: u64 }
+
+struct K2UseGraph { uses: Map<K2EdgeKey, u8> = Map.new() }
+
+fn k2_ref_row(read: K2Read, d: K2Def, r: std.meta.Def) -> Option<u64> {
+    if r.id >= d.def.refs.len() { return .None }
+    let .External { slot } = d.def.refs[r.id] else { return .None }
+    if slot.to_u64() >= d.slots.len() { return .None }
+    read.by_id.get_cloned(d.slots[slot.to_u64()])
+}
+
+fn k2_graph_add(mut g: K2UseGraph, from: u64, to: u64, uses: u8) {
+    if from == to || uses == 0u8 { return }
+    let key = K2EdgeKey { from, to }
+    let held = g.uses.get_cloned(key) ?? 0u8
+    g.uses.insert(key, held | uses)
+}
+
+fn k2_add_site_dot_edges(read: K2Read, mut g: K2UseGraph, fi: u64, cands: Vec<blood.DotCandidate>, builtin_intercepted: bool, pinned: Vec<blood.DotCandidate>, member: str) {
+    if builtin_intercepted { return }
+    let unique_to: Option<u64> = .None
+    let count_to: u64 = 0
+    for c in cands {
+        let .Some(to) = k2_dot_target_row(read.by_id, read.by_stem, c.target) else {
+            unique_to = .None
+            count_to = 2
+            continue
+        }
+        k2_graph_add(mut g, fi, to, K2_USE_DOT_CAND)
+        if count_to == 0 {
+            unique_to = .Some(to)
+            count_to = 1
+        } else if unique_to != .Some(to) {
+            unique_to = .None
+            count_to = 2
+        }
+    }
+    let has_routed = count_to > 0
+    for pd in pinned {
+        if member == "" || pd.member != member { continue }
+        let .Some(to) = k2_dot_target_row(read.by_id, read.by_stem, pd.target) else {
+            unique_to = .None
+            count_to = 2
+            continue
+        }
+        k2_graph_add(mut g, fi, to, K2_USE_DOT_CAND)
+        if !has_routed || unique_to != .Some(to) {
+            unique_to = .None
+            count_to = 2
+        }
+    }
+    if has_routed && count_to == 1 && unique_to is .Some(to) {
+        k2_graph_add(mut g, fi, to, K2_USE_DOT)
+    }
+}
+
+/// Add all outgoing use edges from loaded row `fi` into `g`.
+priv fn k2_add_row_edges(read: K2Read, mut g: K2UseGraph, fi: u64) {
+    let d = read.defs[fi]
+    let bits: Vec<u8> = Vec.filled(d.def.refs.len(), K2_USE_BODY)
+    for e in 0..d.def.exprs.len() {
+        match d.def.exprs[e] {
+            .Call { callee, .. } => if callee.id < bits.len() { bits[callee.id] |= K2_USE_CALL }
+            .Def { target, .. } => if target.id < bits.len() { bits[target.id] |= K2_USE_BODY }
+            .StructInit { ty, .. } | .EnumInit { ty, .. } =>
+                if ty.id < bits.len() { bits[ty.id] |= K2_USE_IFACE }
+            _ => ()
+        }
+    }
+    for t in d.def.types {
+        if t is .Named { def } && def.id < bits.len() { bits[def.id] = bits[def.id] | K2_USE_IFACE }
+    }
+    for r in 0..d.def.refs.len() {
+        let .Some(to) = k2_ref_row(read, d, std.meta.Def { id: r }) else { continue }
+        k2_graph_add(mut g, fi, to, bits[r])
+    }
+    if d.dot_sites.len() > 0 {
+        let pinned: Vec<blood.DotCandidate> = [
+            c.clone() for c in d.dots
+            if k2_is_unrouted_pinned_dot(c, read.by_id, read.by_stem)
+        ]
+        for site in d.dot_sites {
+            let m = if site.dots.len() > 0 {
+                site.dots[0].member.clone()
+            } else {
+                for o in d.open {
+                    if o is .DotCall { expr, member } && expr == site.expr { break member.clone() }
+                } else { "" }
+            }
+            k2_add_site_dot_edges(read, mut g, fi, site.dots, site.builtin_intercepted, pinned, m)
+        }
+    } else if d.dots.len() > 0 {
+        let by_mem: Map<str, Vec<blood.DotCandidate>> = Map.new()
+        let pinned: Vec<blood.DotCandidate> = []
+        for c in d.dots {
+            if k2_is_unrouted_pinned_dot(c, read.by_id, read.by_stem) {
+                pinned.push(c.clone())
+            } else {
+                by_mem.push_entry<str, blood.DotCandidate>(c.member.clone(), c.clone())
+            }
+        }
+        for mem in by_mem.keys_view() {
+            k2_add_site_dot_edges(read, mut g, fi, by_mem.get_cloned(mem) ?? [], false, pinned, mem)
+        }
+        for pd in pinned {
+            if !by_mem.contains_str(pd.member) {
+                k2_add_site_dot_edges(read, mut g, fi, [], false, [pd.clone()], pd.member)
+            }
+        }
+    }
+}
+
+/// One graph over the bound slots and actual use kinds. Every `DefContent.slot` is a real use
+/// the source bound; calls, types and open dot candidates add their own bits. Unambiguous routed
+/// dot sites set `K2_USE_DOT`, while multi-target or unrouted-pinned candidate sets set only
+/// `K2_USE_DOT_CAND` and intercepted Tier-1 builtin sites set neither.
+priv fn k2_use_graph(read: K2Read) -> K2UseGraph {
+    let g = K2UseGraph {}
+    for fi in 0..read.defs.len() { k2_add_row_edges(read, mut g, fi) }
+    g
+}
+
+fn k2_edge_kept(read: K2Read, caller: u64, target: u64, uses: u8, kind: CallersKind) -> bool {
+    let called = (uses & (K2_USE_CALL | K2_USE_DOT | K2_USE_DOT_CAND)) != 0u8
+    let c_impl = read.defs[caller].tag == "impl"
+    let t_tag = read.defs[target].tag
+    let is_type = t_tag == "struct" || t_tag == "enum" || t_tag == "refined"
+    let is_trait = t_tag == "trait" || t_tag == "service"
+    match kind {
+        CallersKind.All => true
+        CallersKind.Calls => called
+        CallersKind.Types => !c_impl && ((uses & K2_USE_IFACE) != 0u8 || (is_type && !called))
+        CallersKind.Traits => !c_impl && is_trait
+        CallersKind.Impls => c_impl
+    }
+}
+
+/// Reverse edges built once, so a caller walk never rescans every use at each vertex.
+struct K2Reverse { at: Map<u64, Vec<(u64, u8)>> = Map.new() }
+
+fn k2_reverse(g: K2UseGraph) -> K2Reverse {
+    let rev = K2Reverse {}
+    for key in g.uses.keys_view() {
+        let uses = g.uses.get_cloned(key) ?? 0u8
+        rev.at.push_entry<u64, (u64, u8)>(key.to, (key.from, uses))
+    }
+    rev
+}
+
+fn k2_direct_callers(read: K2Read, rev: K2Reverse, target: u64, kind: CallersKind) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if rev.at.get_view(target) is .Some(pairs) {
+        for pair in pairs.view_of() {
+            let (from, uses) = pair
+            if k2_edge_kept(read, from, target, uses, kind) { out.push(from) }
+        }
+    }
+    out
+}
+
+fn k2_collect_callers(read: K2Read, rev: K2Reverse, target: u64, scope: CallersScope, kind: CallersKind) -> Vec<(u64, u32)> {
+    match scope {
+        CallersScope.Direct => [(c, 1u32) for c in k2_direct_callers(read, rev, target, kind)]
+        CallersScope.All => {
+            let seen: Vec<bool> = Vec.filled(read.defs.len(), false)
+            seen[target] = true
+            let queue: Vec<u64> = [target]
+            let depths: Vec<u32> = [0u32]
+            let out: Vec<(u64, u32)> = []
+            loop (head: u64 = 0) {
+                if head >= queue.len() { break }
+                let cur = queue[head]
+                let d = depths[head]
+                for c in k2_direct_callers(read, rev, cur, kind) {
+                    if !seen[c] {
+                        seen[c] = true
+                        let nd = d + 1u32
+                        queue.push(c)
+                        depths.push(nd)
+                        out.push((c, nd))
+                    }
+                }
+                continue(head + 1)
+            }
+            out
+        }
+    }
+}
+
+priv fn k2_caller_hits_with(read: K2Read, rev: K2Reverse, target: u64, scope: CallersScope, kind: CallersKind) -> Vec<CallerHit> {
+    let hits: Vec<CallerHit> = []
+    for pair in k2_collect_callers(read, rev, target, scope, kind) {
+        let (row, depth) = pair
+        let c = read.defs[row]
+        hits.push(CallerHit { name: c.display.clone(), binding: c.display.clone(), kind: c.tag.clone(), file: c.path.clone(), line: c.line, depth })
+    }
+    q_sort_caller_hits(hits, scope)
+}
+
+fn k2_caller_hits(read: K2Read, g: K2UseGraph, target: u64, scope: CallersScope, kind: CallersKind) -> Vec<CallerHit> {
+    k2_caller_hits_with(read, k2_reverse(g), target, scope, kind)
+}
+
+priv const K2_TARGET_SET_MIN: u64 = 16
+
+priv fn k2_row_slots_contain(
+    slots: [blood_core.DefId], want: [blood_core.DefId], want_set: Option<Set<blood_core.DefId>>,
+) -> bool {
+    match want_set {
+        .Some(s) => {
+            for sid in slots { if s.contains(sid) { return true } }
+            false
+        }
+        .None => {
+            for sid in slots {
+                for w in want { if sid == w { return true } }
+            }
+            false
+        }
+    }
+}
+
+/// Build a caller use graph covering only edges needed for `targets` under `scope`, avoiding
+/// full-catalog AST hydration and dot-call inference when scanning direct non-dot callers.
+priv fn k2_callers_graph(
+    mut read: K2Read, targets: Vec<u64>, scope: CallersScope,
+) -> K2UseGraph needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    k2_load(mut read, targets)?
+    if scope is .All {
+        k2_load_all(mut read)?
+        k2_ensure_all_dots(mut read)
+        return k2_use_graph(read)
+    }
+    let target_set = Set.with_capacity<u64>(targets.len())
+    let want_ids: Vec<blood_core.DefId> = Vec.with_capacity(targets.len())
+    let want_stems: Vec<blood.Hash> = Vec.with_capacity(targets.len())
+    for t in targets {
+        let _ = target_set.insert(t)
+        want_ids.push(read.defs[t].id)
+        want_stems.push(read.defs[t].stem)
+    }
+    let want_id_set: Option<Set<blood_core.DefId>> = if want_ids.len() >= K2_TARGET_SET_MIN {
+        let s = Set.with_capacity<blood_core.DefId>(want_ids.len())
+        for id in want_ids.view_of() { let _ = s.insert(id) }
+        .Some(move s)
+    } else { .None }
+    let dot_members = k2_target_dot_members(mut read, targets.view_of())?
+    if dot_members.len() > 0 {
+        k2_load_all(mut read)?
+        k2_ensure_dots_for_members(mut read, dot_members, target_set)
+        let g = K2UseGraph {}
+        for fi in 0..read.defs.len() {
+            let hit = k2_row_slots_contain(
+                read.defs[fi].slots.view_of(), want_ids.view_of(), want_id_set,
+            ) || k2_row_has_dot_for_targets(read, fi, target_set)
+            if hit { k2_add_row_edges(read, mut g, fi) }
+        }
+        return g
+    }
+    let candidates: Vec<u64> = []
+    let unloaded_rows: Vec<u64> = []
+    for fi in 0..read.defs.len() {
+        if read.defs[fi].loaded {
+            let hit = k2_row_slots_contain(
+                read.defs[fi].slots.view_of(), want_ids.view_of(), want_id_set,
+            ) || k2_row_has_dot_for_targets(read, fi, target_set)
+            if hit { candidates.push(fi) }
+        } else {
+            unloaded_rows.push(fi)
+        }
+    }
+    if unloaded_rows.len() > 0 {
+        k2_bind_rows(mut read, unloaded_rows.view_of())?
+        let scan_ids: Vec<blood_core.DefId> = Vec.with_capacity(unloaded_rows.len())
+        let missing: u64 = 0
+        for fi in unloaded_rows {
+            if !read.defs[fi].bound {
+                missing += 1
+            } else {
+                scan_ids.push(read.defs[fi].id)
+            }
+        }
+        if missing != 0 {
+            if !read.pin.verify() { fail blood.query.QueryFault.Source(.Superseded) }
+            fail blood.query.QueryFault.Source(.Unavailable)
+        }
+        let hits = read.pin.scan_form_refs(
+            scan_ids.view_of(), want_ids.view_of(), want_stems.view_of(),
+        )?
+        let to_load: Vec<u64> = Vec.with_capacity(hits.len())
+        for pos in hits {
+            let fi = unloaded_rows[pos]
+            to_load.push(fi)
+            candidates.push(fi)
+        }
+        if to_load.len() > 0 { k2_load(mut read, to_load)? }
+    }
+    candidates.sort_unstable()
+    let dot_rows: Vec<u64> = []
+    for fi in candidates {
+        if !k2_row_dots_done(read, fi) && k2_row_has_dot_for_targets(read, fi, target_set) {
+            dot_rows.push(fi)
+        }
+    }
+    if dot_rows.len() > 0 {
+        k2_load_all(mut read)?
+        k2_ensure_dots_for_rows(mut read, dot_rows.view_of())
+    }
+    let g = K2UseGraph {}
+    for fi in candidates { k2_add_row_edges(read, mut g, fi) }
+    g
+}
+
+/// `show --callers SYM...`: every target resolves first, then one use graph answers them all. One
+/// target keeps its own report and refusal; several print each report, then the misses (exit 2).
+priv fn k2_exec_show_callers(
+    mut read: K2Read, names: Vec<str>, all: bool, kind: CallersKind, fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered needs { std.sys.Fs } {
+    if names.len() == 0 { return blood.diag.Rendered { text: "show --callers needs a SYM\n", code: 2u8 } }
+    let one = names.len() == 1
+    let seen = Set.new<u64>()
+    let targets: Vec<u64> = []
+    let missing: Vec<str> = []
+    let notes = ""
+    for name in names {
+        match k2_show_target(read, name, if one { fmt } else { .Tty }) {
+            K2ShowTarget.Hit { idx } => if seen.insert(idx) { targets.push(idx) }
+            K2ShowTarget.Miss { refusal } => {
+                if one { return refusal }
+                missing.push(name.clone())
+                notes.push(refusal.text)
+            }
+        }
+    }
+    let scope = if all { CallersScope.All } else { CallersScope.Direct }
+    let reports: Vec<CallersReport> = []
+    if targets.len() > 0 {
+        let g = try { k2_callers_graph(mut read, targets, scope)? } catch {
+            fault => return k2_render_query_fault(fault, fmt)
+        }
+        if targets.len() == 1u64 {
+            let t = targets[0u64]
+            let callers = k2_caller_hits(read, g, t, scope, kind)
+            reports.push(CallersReport { target: read.defs[t].display.clone(), binding: read.defs[t].display.clone(), scope, kind, callers })
+        } else {
+            let rev = k2_reverse(g)
+            for t in targets {
+                let callers = k2_caller_hits_with(read, rev, t, scope, kind)
+                reports.push(CallersReport { target: read.defs[t].display.clone(), binding: read.defs[t].display.clone(), scope, kind, callers })
+            }
+        }
+    }
+    let path_memo: Map<str, str> = Map.new()
+    for rep in mut reports {
+        for hit in mut rep.callers {
+            hit.file = read_display_path(read.package_cache, hit.file, mut path_memo)
+        }
+    }
+    if one { return render_callers(reports[0], fmt) }
+    render_callers_many(reports, missing, notes, fmt)
+}
+
+// ---- map ------------------------------------------------------------------------------------
+
+fn k2_map_cc(d: blood.Def) -> u64 { map_cc(d.exprs) }
+
+/// Whether every pattern is a name, which an index row can answer. A `#hash` needs the decoded row.
+priv fn k2_patterns_are_names(patterns: Vec<str>) -> bool { !(for p in patterns { if p.starts_with("#") { break true } } else { false }) }
+
+/// The rows a map can report. `map --sig` alone also drops what its listing never prints (private
+/// rows, other paths or files, unmatched names) before anything is decoded.
+fn k2_map_rows(read: K2Read, hide_std: bool, req: MapRequest, file_filters: Vec<K2NormFileFilter>) -> Vec<u64> {
+    let sig_only = k2_map_sig_only(req)
+    let by_name = k2_patterns_are_names(req.patterns)
+    let rows: Vec<u64> = []
+    for i in 0..read.defs.len() {
+        let d = read.defs[i]
+        if q_is_test_file(d.path) || (hide_std && d.trust is .Std) { continue }
+        if sig_only {
+            if d.private || !map_paths(d.path, req.paths) || !k2_file_filter_matches(d.path, file_filters) { continue }
+            if by_name && req.patterns.len() > 0 && !k2_matches_patterns(req.patterns, d) { continue }
+        }
+        rows.push(i)
+    }
+    rows
+}
+
+priv fn k2_file_filter_names_std(f: K2NormFileFilter) -> bool {
+    f.c_root == "." || q_is_std_store_path(f.c_root)
+        || f.c_cwd == "." || q_is_std_store_path(f.c_cwd)
+        || f.c_raw == "." || q_is_std_store_path(f.c_raw)
+}
+
+priv fn k2_scan(read: K2Read, rows: Vec<u64>, hide_std: bool, want_sig: bool, want_cc: bool, want_doc: bool) -> MapScan {
+    let scan = MapScan {}
+    for i in rows {
+        let d = read.defs[i]
+        if q_is_test_file(d.path) || (hide_std && d.trust is .Std) || d.tag == "test" { continue }
+        if d.def.kind is .Test { continue }
+        let (sig, doc): (str, str) = if want_sig || want_doc {
+            let source = k2_def_source(read, d)
+            let sig_str: str = if want_sig {
+                let (owner, _short, is_type) = defs_owner_of(d.display, d.tag)
+                defs_compact_sig(extract_def_sig_with(source, d.display, d.tag, k2_impl_target(read, d)), owner, is_type)
+            } else { "" }
+            let doc_str: str = if want_doc { extract_def_doc_summary(source) } else { "" }
+            (sig_str, doc_str)
+        } else { ("", "") }
+        let cc: u64 = if want_cc { k2_map_cc(d.def) } else { 0u64 }
+        let item = MapDef {
+            name: d.display.clone(), file: d.path.clone(), module: map_folder(d.path), kind: d.def.kind.name(),
+            visibility: if d.private { "priv" } else { "pub" }, sig, doc, exprs: d.def.exprs.len(), cc
+        }
+        scan.rows.insert(i.to_u32(), scan.defs.len())
+        scan.defs.push(item)
+    }
+    scan.skipped = read.skipped
+    scan
+}
+
+priv fn k2_pattern_matches_display(pat: str, display: str) -> bool {
+    if q_glob_ci(pat, display) { return true }
+    pat.contains(".") && !pat.contains("*") && !pat.ends_with(".") && q_prefix_dot_ci(pat, display)
+}
+
+@derive(Copy, Eq)
+priv enum K2PatternScope { All, NonTest, PublicNonTest }
+
+priv fn k2_is_test_decl(read: K2Read, d: K2Def) -> bool {
+    if d.tag == "test" { return true }
+    if read.decl_at.get_cloned(d.name) is .Some(at) && at < read.decls.len() {
+        return read.decls[at].is_test
+    }
+    false
+}
+
+priv fn k2_def_in_pattern_scope(read: K2Read, d: K2Def, paths: Vec<str>, file_filters: Vec<K2NormFileFilter>, scope: K2PatternScope) -> bool {
+    if paths.len() > 0 && !q_path_matches(d.path, paths) { return false }
+    if file_filters.len() > 0 && !k2_file_filter_matches(d.path, file_filters) { return false }
+    match scope {
+        .All => true
+        .NonTest => !k2_is_test_decl(read, d)
+        .PublicNonTest => !d.private && !k2_is_test_row(read, d)
+    }
+}
+
+/// Resolve raw-identifier segments in a single pattern once per query within the active file/path/
+/// visibility scope, preferring an exact verbatim match (e.g. quoted `test "r#foo"`) before
+/// falling back to `normalize_raw_ident_path`.
+priv fn k2_resolve_pattern(read: K2Read, pat: str, paths: Vec<str>, file_filters: Vec<K2NormFileFilter>, scope: K2PatternScope) -> str {
+    if pat.starts_with("#") || !pat.contains("r#") { return pat.clone() }
+    let norm = normalize_raw_ident_path(pat)
+    if norm == pat { return pat.clone() }
+    for d in read.defs {
+        if !k2_def_in_pattern_scope(read, d, paths, file_filters, scope) { continue }
+        if k2_pattern_matches_display(pat, d.display) { return pat.clone() }
+    }
+    for d in read.defs {
+        if !k2_def_in_pattern_scope(read, d, paths, file_filters, scope) { continue }
+        if k2_pattern_matches_display(norm, d.display) { return norm }
+    }
+    // Neither spelling matched inside the active filter; normalize if the canonical spelling exists
+    // elsewhere in the index (and the raw spelling does not) so private/out-of-scope misses report
+    // the same verdict as the plain spelling rather than a spurious unknown-namespace error.
+    let any_verbatim = for d in read.defs { if k2_pattern_matches_display(pat, d.display) { break true } } else { false }
+    if !any_verbatim && (for d in read.defs { if k2_pattern_matches_display(norm, d.display) { break true } } else { false }) {
+        return norm
+    }
+    pat.clone()
+}
+
+fn k2_matches_patterns(patterns: Vec<str>, d: K2Def) -> bool {
+    for pat in patterns {
+        if pat.starts_with("#") {
+            if blood.Hash.hex(d.stem).starts_with(std.text.lower(pat[1..pat.len()])) { return true }
+        } else if k2_pattern_matches_display(pat, d.display) { return true }
+    }
+    false
+}
+
+priv fn k2_impl_target_id(d: K2Def) -> Option<blood_core.DefId> {
+    if d.tag != "impl" || !d.loaded { return .None }
+    let .Impl { self_type, .. } = d.def.kind else { return .None }
+    if self_type.id >= d.def.types.len() { return .None }
+    let .Named { def, .. } = d.def.types[self_type.id] else { return .None }
+    if def.id >= d.def.refs.len() { return .None }
+    let .External { slot } = d.def.refs[def.id] else { return .None }
+    if slot.to_u64() >= d.slots.len() { return .None }
+    let sid = d.slots[slot.to_u64()]
+    if sid.hi == 0u64 && sid.lo == 0u64 { return .None }
+    .Some(sid)
+}
+
+priv fn k2_need_impl_target_names(mut read: K2Read, rows: Vec<u64>) needs { std.sys.Fs } {
+    for i in rows {
+        let .Some(sid) = k2_impl_target_id(read.defs[i]) else { continue }
+        if read.by_id_names.contains(sid) { continue }
+        if read.pin.name(sid) is .Some(n) { read.by_id_names.insert(sid, k2_display(n)) }
+    }
+}
+
+priv fn k2_impl_target(read: K2Read, d: K2Def) -> ImplTarget {
+    if d.tag != "impl" || !d.loaded { return .FromDisplay }
+    let .Impl { self_type, .. } = d.def.kind else { return .Unqualified }
+    if self_type.id >= d.def.types.len() { return .Unqualified }
+    if !(d.def.types[self_type.id] is .Named { .. }) { return .Unqualified }
+    let .Some(sid) = k2_impl_target_id(d) else { return .FromDisplay }
+    match k2_name_at(read.by_id_names, sid) {
+        Option.Some(name) => if name != "" && !name.contains("~priv:") { .Resolved { name } } else { .FromDisplay }
+        Option.None => .FromDisplay
+    }
+}
+
+fn k2_sig(read: K2Read, d: K2Def) -> str {
+    let source = if d.tag == "test" { "" } else { k2_def_source(read, d) }
+    extract_def_sig_with(source, d.display, d.tag, k2_impl_target(read, d))
+}
+
+fn k2_sig_doc(read: K2Read, d: K2Def) -> (str, str) {
+    if d.tag == "test" { return (extract_def_sig("", d.display, d.tag), "") }
+    let source = k2_def_source(read, d)
+    let sig_source = if source != "" { source } else { "${d.tag} ${d.display}" }
+    (extract_def_sig_with(sig_source, d.display, d.tag, k2_impl_target(read, d)), extract_def_doc_summary(sig_source))
+}
+
+fn k2_sig_defs(mut read: K2Read, scan: MapScan, paths: Vec<str>, file_filters: Vec<K2NormFileFilter>, patterns: Vec<str>, want_docs: bool) -> Vec<MapDef> needs { std.sys.Fs } {
+    let rows: Vec<(u64, u64)> = []
+    for row in scan.rows.keys_view() {
+        let at = scan.rows.lookup(row) ?? continue
+        let d = read.defs[row.to_u64()]
+        if d.private || !map_paths(d.path, paths) || !k2_file_filter_matches(d.path, file_filters) { continue }
+        if patterns.len() > 0 && !k2_matches_patterns(patterns, d) { continue }
+        rows.push((row.to_u64(), at))
+    }
+    let row_ids: Vec<u64> = [r.0 for r in rows]
+    k2_need_text(mut read, row_ids)
+    k2_need_impl_target_names(mut read, row_ids)
+    let picked: Vec<MapDef> = []
+    for r in rows {
+        let (sig, doc): (str, str) = if want_docs { k2_sig_doc(read, read.defs[r.0]) } else { (k2_sig(read, read.defs[r.0]), "") }
+        picked.push(MapDef { sig, doc, ..scan.defs[r.1].clone() })
+    }
+    let order = blood.sort_order<MapPair>([MapPair { from: d.file.clone(), to: d.name.clone() } for d in picked])
+    [picked[i].clone() for i in order]
+}
+
+/// What `map --sig` and `map --docs` alone print: the public definitions the request picks.
+priv fn k2_map_sigs(mut read: K2Read, hide_std: bool, req: MapRequest, file_filters: Vec<K2NormFileFilter>, want_cc: bool) -> MapReport needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let rows = k2_map_rows(read, hide_std, req, file_filters)
+    k2_load(mut read, rows)?
+    let scan = k2_scan(read, rows, hide_std, false, want_cc, false)
+    let rep = MapReport { skipped: scan.skipped }
+    rep.sigs = k2_sig_defs(mut read, scan, req.paths, file_filters, req.patterns, req.docs)
+    rep
+}
+
+priv fn k2_query_map_with(mut read: K2Read, req: MapRequest, want_cc: bool) -> MapReport needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let backed = for d in read.defs { if d.trust is .Std { break true } } else { false }
+    let file_filters = read_prepare_file_filters(req.files, read.root, read.package_cache)
+    let files_name_std = for f in file_filters { if k2_file_filter_names_std(f) { break true } } else { false }
+    let hide_std = q_hides_std_store(backed, req.paths) && !files_name_std && !q_patterns_name_std(req.patterns)
+    if k2_map_sig_only(req) {
+        let rep = k2_map_sigs(mut read, hide_std, req, file_filters, want_cc)?
+        // A name the project doesn't have can still be in `std`: `map --sig '*gzip*'` in a new project.
+        let try_std = rep.sigs.len() == 0 && hide_std && req.patterns.len() > 0 && k2_patterns_are_names(req.patterns) && req.paths.len() == 0 && req.files.len() == 0
+        return if try_std { k2_map_sigs(mut read, false, req, file_filters, want_cc)? } else { rep }
+    }
+    let rows = k2_map_rows(read, hide_std, req, file_filters)
+    k2_load(mut read, rows)?
+    let need_scan_docs = req.docs && (req.outline || req.hotspots || req.smells)
+    if req.outline || need_scan_docs { k2_need_text(mut read, rows) }
+    if req.outline { k2_need_impl_target_names(mut read, rows) }
+    let scan = k2_scan(read, rows, hide_std, req.outline, want_cc, need_scan_docs)
+    if hide_std { k2_ensure_user_dots(mut read) } else { k2_ensure_all_dots(mut read) }
+    let graph = k2_use_graph(read)
+    let counts: Map<MapPair, u64> = Map.new<MapPair, u64>()
+    for key in graph.uses.keys_view() {
+        let uses = graph.uses.get_cloned(key) ?? 0u8
+        // Only bound slot edges and proven unambiguous open dot edges (`K2_USE_DOT`) count in `map`;
+        // multi-target candidate sprays (`K2_USE_DOT_CAND` alone) are skipped so they never inflate
+        // callee/caller counts, mask dead functions, or fabricate cross-module cycles.
+        let proven = uses & (K2_USE_CALL | K2_USE_IFACE | K2_USE_BODY | K2_USE_DOT)
+        if proven == 0u8 { continue }
+        let .Some(a) = scan.rows.get_cloned(key.from.to_u32()) else { continue }
+        if (proven & (K2_USE_CALL | K2_USE_DOT)) != 0u8 { scan.defs[a].callees = scan.defs[a].callees + 1 }
+        let .Some(b) = scan.rows.get_cloned(key.to.to_u32()) else { continue }
+        scan.defs[b].callers = scan.defs[b].callers + 1
+        if scan.defs[a].module != scan.defs[b].module {
+            let pair = MapPair { from: scan.defs[a].module.clone(), to: scan.defs[b].module.clone() }
+            let held = counts.lookup(pair) ?? 0u64
+            counts.insert(pair, held + 1)
+        }
+    }
+    for def in mut scan.defs { def.wrapper = map_wrapper(def) }
+    let selected: Vec<MapDef> = []
+    if !req.docs || req.patterns.len() == 0 {
+        for d in scan.defs { if map_paths(d.file, req.paths) && k2_file_filter_matches(d.file, file_filters) { selected.push(d.clone()) } }
+    } else {
+        let keep = Vec.filled(scan.defs.len(), false)
+        for row in scan.rows.keys_view() {
+            let at = scan.rows.lookup(row) ?? continue
+            let d = read.defs[row.to_u64()]
+            if map_paths(d.path, req.paths) && k2_file_filter_matches(d.path, file_filters) && k2_matches_patterns(req.patterns, d) { keep[at] = true }
+        }
+        for i in 0..scan.defs.len() { if keep[i] { selected.push(scan.defs[i].clone()) } }
+    }
+    let names_set: Set<str> = Set.new<str>()
+    for d in scan.defs { let _ = names_set.insert(d.module.clone()) }
+    let unsorted = names_set.items()
+    let names = [unsorted[i].clone() for i in blood.sort_order<str>(unsorted)]
+    let ids: Map<str, u64> = Map.new<str, u64>()
+    let modules: Vec<MapModule> = []
+    for i in 0..names.len() { ids.insert(names[i].clone(), i); modules.push(MapModule { name: names[i].clone() }) }
+    map_aggregate(selected, mut modules, ids)
+    let adj: Vec<Vec<u64>> = Vec.filled(names.len(), Vec.new<u64>())
+    let edges: Vec<MapEdge> = []
+    for key in counts.keys_view() {
+        let MapPair { from, to } = key
+        let a = ids.lookup(from) ?? continue
+        let b = ids.lookup(to) ?? continue
+        let count = counts.lookup(key) ?? 0u64
+        modules[a].fan_out = modules[a].fan_out + count
+        modules[b].fan_in = modules[b].fan_in + count
+        adj[a].push(b)
+        if modules[a].defs > 0 { edges.push(MapEdge { from: from.clone(), to: to.clone(), count }) }
+    }
+    let rep = MapReport { skipped: scan.skipped }
+    let limit = req.limit ?? 15u64
+    if !req.deps && !req.hotspots && !req.smells && !req.outline && !req.sig && !req.docs { rep.modules = [m.clone() for m in modules if m.defs > 0] }
+    if req.deps {
+        let dep_limit = req.limit ?? 25u64
+        let order = blood.sort_order<MapOrder>([MapOrder { score: std.u64.MAX - e.count, name: e.from.clone(), file: e.to.clone() } for e in edges])
+        rep.deps = [edges[order[i]].clone() for i in 0..(if dep_limit < order.len() { dep_limit } else { order.len() })]
+        for c in map_cycles(adj, names) {
+            if (for name in c { if modules[ids.lookup(name) ?? 0].defs > 0 { break true } } else { false }) { rep.cycles.push(c.clone()) }
+        }
+    }
+    if req.hotspots { for metric in ["callers", "cc", "exprs"] { rep.hotspots.push(map_rank(selected, metric, limit)) } }
+    if req.smells {
+        for metric in ["shallow", "wrapper_ratio"] {
+            let keep: Vec<MapModule> = [m.clone() for m in modules if m.defs > 0 && (metric != "shallow" || m.defs >= 10)]
+            let keys: Vec<MapScore> = [MapScore { score: if metric == "shallow" { m.depth } else { 0.0 - m.wrappers.to_f64() / m.defs.to_f64() }, name: m.name.clone() } for m in keep]
+            let order = blood.sort_order<MapScore>(keys)
+            rep.smells.push(MapRanking { metric: metric.clone(), modules: [keep[order[i]].clone() for i in 0..(if limit < order.len() { limit } else { order.len() })] })
+        }
+        rep.smells.push(map_rank([d.clone() for d in selected if d.callers == 0], "zero_prod_callers", limit))
+        rep.smells.push(map_rank([d.clone() for d in selected if d.wrapper && d.callers == 1], "one_caller_wrappers", limit))
+    }
+    if req.outline {
+        let order = blood.sort_order<MapPair>([MapPair { from: d.file.clone(), to: d.name.clone() } for d in selected])
+        rep.outline = [selected[i].clone() for i in order]
+    }
+    if req.sig { rep.sigs = k2_sig_defs(mut read, scan, req.paths, file_filters, req.patterns, req.docs) }
+    rep
+}
+
+// ---- scope words (map PKG) ------------------------------------------------------------------
+
+/// A `map` location list after `k2_scope_paths`: the paths a query filters rows by, and the
+/// non-glob locations that matched no indexed row, package or namespace.
+struct K2MapScope {
+    paths: Vec<str> = []
+    missing: Vec<str> = []
+}
+
+/// Whether a `map` location is a bare word (`tsb_check`, `std`): no separator, dot, `~` or
+/// glob, so it may name a package or a namespace instead of a top-level directory.
+fn k2_scope_is_bare(p: str) -> bool {
+    p != "" && !p.contains("/") && !p.contains("\\") && !p.contains(".") && !p.starts_with("~") && !p.contains("*")
+}
+
+/// Resolve `map` locations. A glob (`*`, matched by `q_path_matches` via `manifest_glob`) or a
+/// location that already matches some row's file stays as given. Otherwise a bare word resolves
+/// like `blood check NAME`, preferring a package of that name over a namespace (`w` or `w.*`);
+/// either becomes the narrowest location covering exactly its files (`k2_scope_cover`), so
+/// `map tsb_check` answers like `map pkg/tsb_check`. Any unmatched non-glob location (bare word or
+/// explicit path) stays as given and is listed in `missing` for disk checking.
+fn k2_scope_paths(defs: Vec<K2Def>, paths: Vec<str>) -> K2MapScope {
+    let scope = K2MapScope {}
+    for p in paths {
+        if p.contains("*") {
+            scope.paths.push(p.clone())
+            continue
+        }
+        let only: Vec<str> = [p.clone()]
+        if (for d in defs { if q_path_matches(d.path, only) { break true } } else { false }) {
+            scope.paths.push(p.clone())
+            continue
+        }
+        if !k2_scope_is_bare(p) {
+            scope.paths.push(p.clone())
+            scope.missing.push(p.clone())
+            continue
+        }
+        let files: Set<str> = Set.new<str>()
+        for d in defs { if d.name.pkg == p { let _ = files.insert(d.path.clone()) } }
+        if files.len() == 0 {
+            for d in defs { if d.display == p || d.display.starts_with("$p.") { let _ = files.insert(d.path.clone()) } }
+        }
+        if files.len() == 0 {
+            let norm = normalize_raw_ident_path(p)
+            if norm != p {
+                for d in defs { if d.name.pkg == norm { let _ = files.insert(d.path.clone()) } }
+                if files.len() == 0 {
+                    for d in defs { if d.display == norm || d.display.starts_with("$norm.") { let _ = files.insert(d.path.clone()) } }
+                }
+            }
+        }
+        if files.len() == 0 {
+            scope.paths.push(p.clone())
+            scope.missing.push(p.clone())
+            continue
+        }
+        for f in move k2_scope_cover(defs, files) { scope.paths.push(move f) }
+    }
+    scope
+}
+
+/// The narrowest locations covering exactly `files`: their common directory when every row under it
+/// lives in one of them (`pkg/tsb_check`), else each file, sorted, so a nested package or a shared
+/// directory never widens the scope to rows the word did not name.
+fn k2_scope_cover(defs: Vec<K2Def>, files: Set<str>) -> Vec<str> {
+    let list = files.items()
+    let sorted: Vec<str> = [list[i].clone() for i in blood.sort_order<str>(list)]
+    let dir = map_folder(sorted[0])
+    for f in sorted {
+        while dir != "." && !f.starts_with("$dir/") { dir = map_folder(dir) }
+    }
+    let under: Vec<str> = [dir.clone()]
+    let foreign = for d in defs { if q_path_matches(d.path, under) && !files.contains(d.path) { break true } } else { false }
+    if dir != "." && !foreign { return [dir] }
+    sorted
+}
+
+/// Resolve a `map` operand to the disk path to probe. Virtual external-package spellings
+/// recognized by `pkg_external_dir` (`.blood/pkgs/...`) resolve strictly through `package_cache`
+/// (returning `.None` when absent or non-canonical), never against `root/.blood/pkgs`. Other
+/// operands resolve against `root` with the host path flavor, trimming trailing separators to
+/// match `cli_path_key` without folding `..`; absolute, drive-prefixed (including Windows
+/// drive-relative) and UNC operands are not appended to `root`, and `..` is not contained.
+priv fn k2_scope_disk_path(root: str, raw: str, package_cache: Option<str> = .None) -> Option<str> {
+    let flavor = std.path.host_flavor()
+    if blood.drive_core.pkg_external_dir(raw) {
+        let .Some(cache) = package_cache else { return .None }
+        let .Some(parsed) = blood.drive_core.pkg_external_split(cli_path_key_in(flavor, raw)) else { return .None }
+        return blood.drive_core.pkg_external_cache_path(cache, parsed)
+    }
+    let base = if root == "" { "." } else { root }
+    .Some(std.path.join_in(flavor, base, std.path.trim_dir_in(flavor, raw)))
+}
+
+/// Whether `raw`, resolved by `k2_scope_disk_path`, is an existing file or directory on disk
+/// (following symlinks, so dangling symlinks miss).
+priv fn k2_scope_path_exists(
+    root: str, raw: str, package_cache: Option<str> = .None,
+) -> bool needs { std.sys.Fs } {
+    let .Some(at) = k2_scope_disk_path(root, raw, package_cache) else { return false }
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(at))).ok() is .Some(st)
+        && (st.kind is .File || st.kind is .Dir)
+}
+
+/// Whether one `--file` or `.blood` operand matches the whole-checkout `.` filter, an existing
+/// regular file on disk (resolved via `k2_scope_disk_path` against `read.root` and
+/// `read.package_cache`, or against `cwd` without folding `..` when non-external and lexically
+/// inside `read.root`), or an indexed row. Probes disk before scanning `read.defs` so existing
+/// files skip a full-index scan.
+priv fn k2_scope_file_exists(
+    read: K2Read, raw: str, filter: K2NormFileFilter, cwd: Option<str>,
+) -> bool needs { std.sys.Fs } {
+    if k2_file_filter_is_all(filter) { return true }
+    let trimmed = raw.trim()
+    if trimmed == "" { return false }
+    if k2_scope_disk_path(read.root, trimmed, read.package_cache) is .Some(at)
+        && qv2_fs_is_regular_file(at)
+    {
+        return true
+    }
+    if !blood.drive_core.pkg_external_dir(trimmed) && cwd is .Some(dir) {
+        let flavor = std.path.host_flavor()
+        if qv2_rel_under(flavor, k2_abs_root(flavor, read.root, dir), dir, trimmed) is .Some(rel)
+            && !blood.drive_core.pkg_external_dir(rel)
+            && k2_scope_disk_path(dir, trimmed) is .Some(at)
+            && qv2_fs_is_regular_file(at)
+        {
+            return true
+        }
+    }
+    let only: Vec<K2NormFileFilter> = [filter.clone()]
+    for d in read.defs {
+        if k2_file_filter_matches(d.path, only) { return true }
+    }
+    false
+}
+
+/// The locations in `scope` that name nothing, not even a file or directory on disk, in the order
+/// asked. Virtual `.blood/pkgs/...` keys are never probed against `root/.blood/pkgs`.
+fn k2_scope_unknown(root: str, scope: K2MapScope) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for w in scope.missing {
+        if !k2_scope_path_exists(root, w) { out.push(w.clone()) }
+    }
+    out
+}
+
+@derive(Eq)
+priv enum K2ScopeMiss {
+    Name(str)
+    Path(str)
+    File(str)
+}
+
+priv fn k2_scope_miss_line(miss: K2ScopeMiss) -> str {
+    match miss {
+        .Name(w) => "no directory, package or namespace named '$w'"
+        .Path(w) => "no file or directory named '$w'"
+        .File(w) => "no file named '$w'"
+    }
+}
+
+priv fn k2_scope_miss_json(unknown: Vec<K2ScopeMiss>) -> blood.diag.Rendered {
+    let lines: Vec<str> = [k2_scope_miss_line(m) for m in unknown]
+    blood.diag.Rendered.json(
+        blood.diag.ErrorJson { ok: false, error: "not_found", message: std.text.join(lines, "\n") },
+        1u8,
+    )
+}
+
+priv fn k2_scope_miss_text(unknown: Vec<K2ScopeMiss>) -> blood.diag.Rendered {
+    let text = ""
+    for m in unknown { k2_push_clean_line(mut text, "error: ${k2_scope_miss_line(m)}") }
+    blood.diag.Rendered { text, code: 1u8 }
+}
+
+/// Whether a `map` pattern is a literal dotted name (`repro.a`, `std.tasks`) rather than a glob,
+/// hash prefix, path, or trailing-dot prefix (`app.a.`), matching `k2_matches_patterns`.
+priv fn k2_pattern_is_dotted(p: str) -> bool {
+    p.contains(".") && !p.contains("*") && !p.starts_with("#") && !p.starts_with(".")
+        && !p.ends_with(".") && !p.contains("/") && !p.contains("\\") && !p.starts_with("~")
+}
+
+/// Whether any indexed definition matches the literal dotted name `pat` (exact or `pat.*`,
+/// ASCII case-insensitive), reading only `display` so lazy reads stay lazy.
+priv fn k2_dotted_pattern_matches(defs: Vec<K2Def>, pat: str) -> bool {
+    for d in defs {
+        if q_glob_ci(pat, d.display) || q_prefix_dot_ci(pat, d.display) { return true }
+    }
+    false
+}
+
+/// `map A B C` with some operands naming nothing: the locations that resolved still answer, and
+/// every unknown bare word, missing explicit path or file, or unmatched literal dotted name follows
+/// as its own error line with exit 1. With nothing left in a supplied filter (every explicit path,
+/// file or pattern missed), the misses alone answer; under `--json`, any miss returns an
+/// `ErrorJson` (`not_found`) with exit 1.
+priv enum K2Scoped {
+    Paths { paths: Vec<str>, files: Vec<str>, patterns: Vec<str>, unknown: Vec<K2ScopeMiss> }
+    Refused { miss: blood.diag.Rendered }
+}
+
+priv fn k2_scope_read(read: K2Read, paths: Vec<str>, patterns: Vec<str>, files: Vec<str>, pat_scope: K2PatternScope, fmt: blood.diag.RenderFormat) -> K2Scoped needs { std.sys.Fs } {
+    let had_paths = paths.len() > 0
+    let had_files = files.len() > 0
+    let had_patterns = patterns.len() > 0
+    let kept_paths: Vec<str> = []
+    let unknown: Vec<K2ScopeMiss> = []
+    for raw in paths {
+        let is_bare = k2_scope_is_bare(raw)
+        // Preserve an existing bare `r#...` directory on disk (even when empty of indexed rows)
+        // before `k2_scope_paths` can fall back to a normalized package or namespace of another name.
+        if is_bare && raw.contains("r#") {
+            if k2_scope_disk_path(read.root, raw) is .Some(at)
+                && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(at))).ok() is .Some(st)
+                && st.kind is .Dir
+            {
+                kept_paths.push(raw.clone())
+                continue
+            }
+        }
+        // Keep each raw operand paired with its mapped virtual store key so disk probes and
+        // `K2ScopeMiss.Path` use the caller's path while `kept_paths` keeps the virtual key.
+        let mapped = read_store_path(read.package_cache, raw)
+        let is_mapped = mapped is .Some(_)
+        let key = match move mapped { .Some(virt) => virt, .None => raw.clone() }
+        // Probe disk before scanning `read.defs` for explicit non-glob paths; bare words still
+        // resolve indexed dirs, packages and namespaces first so a file cannot shadow a package.
+        if !is_bare && !key.contains("*") {
+            let probe = if is_mapped { raw.trim() } else { raw.clone() }
+            if k2_scope_path_exists(read.root, probe, read.package_cache) {
+                kept_paths.push(move key)
+                continue
+            }
+        }
+        let resolved = k2_scope_paths(read.defs, [key])
+        if resolved.missing.len() == 0 {
+            kept_paths.append_move(move resolved.paths)
+        } else if is_bare && k2_scope_unknown(read.root, resolved).len() == 0 {
+            kept_paths.append_move(move resolved.paths)
+        } else if is_bare {
+            unknown.push(.Name(raw.clone()))
+        } else {
+            unknown.push(.Path(raw.clone()))
+        }
+    }
+    let cwd: Option<str> = if had_files { blood.drive_core.call_cwd() } else { .None }
+    let file_filters = k2_prepare_file_filters_in(files, read.root, cwd.clone() ?? ".", read.package_cache)
+    let kept_files: Vec<str> = Vec.with_capacity(files.len())
+    let kept_file_filters: Vec<K2NormFileFilter> = Vec.with_capacity(files.len())
+    for i in 0..files.len() {
+        if k2_scope_file_exists(read, files[i], file_filters[i], cwd) {
+            kept_files.push(files[i].clone())
+            kept_file_filters.push(file_filters[i].clone())
+        } else {
+            unknown.push(.File(files[i].clone()))
+        }
+    }
+    let kept_patterns: Vec<str> = Vec.with_capacity<str>(patterns.len())
+    for p in patterns {
+        let resolved = k2_resolve_pattern(read, p, kept_paths, kept_file_filters, pat_scope)
+        if k2_pattern_is_dotted(p) && !k2_dotted_pattern_matches(read.defs, resolved) {
+            unknown.push(.Name(p.clone()))
+        } else {
+            kept_patterns.push(resolved)
+        }
+    }
+    if unknown.len() == 0 {
+        return .Paths { paths: kept_paths, files: kept_files, patterns: kept_patterns, unknown }
+    }
+    let emptied = (had_paths && kept_paths.len() == 0)
+        || (had_files && kept_files.len() == 0)
+        || (had_patterns && kept_patterns.len() == 0)
+    if emptied || fmt is .Json {
+        let miss = if fmt is .Json { k2_scope_miss_json(unknown) } else { k2_scope_miss_text(unknown) }
+        return .Refused { miss }
+    }
+    .Paths { paths: kept_paths, files: kept_files, patterns: kept_patterns, unknown }
+}
+
+priv fn k2_with_misses(move out: blood.diag.Rendered, unknown: Vec<K2ScopeMiss>) -> blood.diag.Rendered {
+    if unknown.len() == 0 { return out }
+    let miss = k2_scope_miss_text(unknown)
+    blood.diag.Rendered { text: "${out.text}${miss.text}", code: if out.code > miss.code { out.code } else { miss.code } }
+}
+
+// ---- defs (map --kind/--names/--all/--file) -------------------------------------------------
+
+fn k2_norm_file(raw: str) -> str {
+    let trimmed = cli_path_key(raw.trim())
+    if trimmed == "" || trimmed.starts_with("/") { return trimmed }
+    try { std.sys.canon_rel_path(trimmed)? } catch { std.sys.PathEscape {} => trimmed }
+}
+
+struct K2NormFileFilter {
+    c_root: str
+    c_cwd: str
+    c_raw: str
+}
+
+/// Precompute `--file` candidates once per query against the workspace root, the caller's
+/// directory, the raw spelling and any resolved `package_cache`, avoiding 62k `getcwd` /
+/// `canon_rel_path` calls in `k2_exec_defs`.
+priv fn read_prepare_file_filters(files: Vec<str>, root: str, package_cache: Option<str>) -> Vec<K2NormFileFilter> {
+    if files.len() == 0 { return [] }
+    k2_prepare_file_filters_in(files, root, blood.drive_core.call_cwd() ?? ".", package_cache)
+}
+
+priv fn k2_prepare_file_filters_in(
+    files: Vec<str>, root: str, cwd: str, package_cache: Option<str> = .None,
+) -> Vec<K2NormFileFilter> {
+    let out: Vec<K2NormFileFilter> = []
+    for raw in files {
+        let clean = raw.trim()
+        if read_store_path(package_cache, clean) is .Some(virt) {
+            out.push(K2NormFileFilter { c_root: virt, c_cwd: "", c_raw: "" })
+            continue
+        }
+        // Keep directly supplied virtual `.blood/pkgs/...` keys exact-only (and malformed ones
+        // empty) so `q_file_suffix_hit` cannot match an unrelated local file.
+        if blood.drive_core.pkg_external_dir(clean) {
+            let ext_key = cli_path_key_in(std.path.host_flavor(), clean)
+            let c_root = if blood.drive_core.pkg_external_split(ext_key) is .Some(_) { ext_key } else { "" }
+            out.push(K2NormFileFilter { c_root, c_cwd: "", c_raw: "" })
+            continue
+        }
+        let key = if clean != "" && cli_path_key(clean) == "" { "." } else { clean }
+        let c_root = k2_norm_file(cli_rel_to_root(root, key))
+        let c_cwd = k2_norm_file(cli_rel_to_root(cwd, key))
+        let c_raw = k2_norm_file(key)
+        out.push(K2NormFileFilter { c_root, c_cwd, c_raw })
+    }
+    out
+}
+
+priv fn k2_file_filter_is_all(f: K2NormFileFilter) -> bool {
+    f.c_cwd == "."
+}
+
+fn k2_file_filter_matches(stored: str, filters: Vec<K2NormFileFilter>) -> bool {
+    if filters.len() == 0 { return true }
+    if stored == "" { return false }
+    for f in filters {
+        if k2_file_filter_is_all(f) { return true }
+        if f.c_root != "" && stored == f.c_root { return true }
+        if f.c_cwd != "" && stored == f.c_cwd { return true }
+        if f.c_raw != "" && stored == f.c_raw { return true }
+        if f.c_cwd != "" {
+            if q_file_suffix_hit(stored, f.c_cwd) { return true }
+        } else if f.c_raw != "" && q_file_suffix_hit(stored, f.c_raw) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn k2_defs_groups(read: K2Read, matches: Vec<DefMatch>, listings: Vec<DefListing>) -> Vec<DefGroup> {
+    let groups: Vec<DefGroup> = []
+    let keys = Map.new<str, u64>()
+    for i in 0..matches.len() {
+        let m = matches[i]
+        let item = listings[i]
+        let key = "${m.file}\n${m.owner}"
+        let idx: u64 = match keys.lookup(key) {
+            Option.Some(gidx) => gidx
+            Option.None => {
+                let gidx = groups.len()
+                keys.insert(key, gidx)
+                groups.push(DefGroup { file: m.file.clone(), owner: m.owner.clone(), is_type_owner: m.is_type_owner, header_sig: "", header_doc: "", items: [] })
+                gidx
+            }
+        }
+        if defs_is_type_tag(m.tag) && m.name == m.owner {
+            groups[idx].header_sig = item.sig.clone()
+            groups[idx].header_doc = item.doc.clone()
+        } else {
+            groups[idx].items.push(item.clone())
+        }
+    }
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        let hdr = g.header_sig.clone()
+        if hdr == "" && g.owner != "" {
+            if g.is_type_owner {
+                if read.by_display.get_view_str(g.owner) is .Some(rows) {
+                    for idx in rows.view_of() {
+                        let d = read.defs[idx]
+                        if defs_is_type_tag(d.tag) { hdr = k2_sig(read, d); break }
+                    }
+                }
+            }
+            if hdr == "" { hdr = g.owner.clone() }
+            groups[gi].header_sig = hdr
+        }
+    }
+    groups
+}
+
+priv fn k2_defs_item_line(group: DefGroup, item: DefListing) -> str {
+    let line = defs_compact_sig(item.sig, group.owner, group.is_type_owner)
+    "$line${map_doc_suffix(item.doc)}"
+}
+
+priv fn k2_defs_render_groups(groups: Vec<DefGroup>) -> str {
+    let out = ""
+    for gi in 0..groups.len() {
+        if gi > 0 { out.push("\n") }
+        let g = groups[gi]
+        let hdr = g.header_sig
+        if hdr != "" {
+            k2_push_clean_line(mut out, "// ${g.file} — $hdr${map_doc_suffix(g.header_doc)}")
+        } else {
+            k2_push_clean_line(mut out, "// ${g.file}")
+        }
+        for item in g.items {
+            k2_push_clean_line(mut out, k2_defs_item_line(g, item))
+        }
+    }
+    out
+}
+
+fn k2_exec_defs(mut read: K2Read, patterns: Vec<str>, paths: Vec<str>, files: Vec<str>, kind: str, format: DefsFormat, all: bool, docs: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs } {
+    let matched_files = Set.new<str>()
+    let matches: Vec<DefMatch> = []
+    let file_filters = read_prepare_file_filters(files, read.root, read.package_cache)
+    // Paths and names are index data; a `#hash` pattern and the kind need the decoded row.
+    let by_name = k2_patterns_are_names(patterns)
+    let cands: Vec<u64> = []
+    for i in 0..read.defs.len() {
+        let d = read.defs[i]
+        if !k2_file_filter_matches(d.path, file_filters) { continue }
+        if !q_path_matches(d.path, paths) { continue }
+        if by_name && !k2_matches_patterns(patterns, d) { continue }
+        cands.push(i)
+    }
+    if k2_need_rendered_fmt(mut read, cands, false, fmt) is Option.Some(refused) { return refused }
+    let path_memo: Map<str, str> = Map.new()
+    for i in cands {
+        let d = read.defs[i]
+        if !k2_matches_patterns(patterns, d) { continue }
+        let tag = d.tag.clone()
+        let category = if tag == "struct" || tag == "enum" || tag == "refined" { "type" } else { tag.clone() }
+        if kind != "" && kind != category { continue }
+        if files.len() > 0 { let _ = matched_files.insert(d.path.clone()) }
+        let (owner, short_name, is_type_owner) = defs_owner_of(d.display, tag)
+        let file = read_display_path(read.package_cache, d.path, mut path_memo)
+        matches.push(DefMatch { row: i.to_u32(), raw_name: d.display.clone(), name: d.display.clone(), tag, file, owner, short_name, is_type_owner })
+    }
+    let want_sig = format is DefsFormat.Signatures
+    let explicit_file_outline = files.len() > 0 && matched_files.len() <= files.len()
+    if want_sig && !all && !docs && !explicit_file_outline && matches.len() > DEFS_DETAIL_CAP {
+        if fmt is blood.diag.RenderFormat.Json { return defs_render_index_json(matches) }
+        return blood.diag.Rendered { text: defs_render_index(matches), code: 0 }
+    }
+    if want_sig {
+        // Group headers print their owner type's signature, which may be a row no pattern matched.
+        let heads: Vec<u64> = []
+        for m in matches { heads.push(m.row.to_u64()) }
+        for m in matches { if m.is_type_owner && m.owner != "" { if read.by_display.get_view_str(m.owner) is .Some(ats) { for at in ats.view_of() { heads.push(at) } } } }
+        if k2_need_rendered_fmt(mut read, heads, true, fmt) is Option.Some(refused) { return refused }
+        k2_need_impl_target_names(mut read, heads)
+    }
+    let rows: Vec<DefListing> = []
+    for m in matches {
+        let d = read.defs[m.row.to_u64()]
+        let (sig, doc): (str, str) = if want_sig { k2_sig_doc(read, d) } else { ("", "") }
+        rows.push(DefListing { name: m.name.clone(), kind: m.tag.clone(), file: m.file.clone(), sig, doc })
+    }
+    if fmt is blood.diag.RenderFormat.Json { return blood.diag.Rendered.json(rows, 0) }
+    if !want_sig {
+        let text = ""
+        for r in rows { k2_push_clean_line(mut text, r.name) }
+        return blood.diag.Rendered { text, code: 0 }
+    }
+    let groups = k2_defs_groups(read, matches, rows)
+    let text = k2_defs_render_groups(groups)
+    let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty { .Some(build_defs_doc(rows.len(), groups)) } else { .None }
+    blood.diag.Rendered { text, code: 0, doc }
+}
+
+priv fn read_resolve_map_defs(package_cache: Option<str>, mut defs: Vec<MapDef>, mut memo: Map<str, str>) needs { std.sys.Fs } {
+    for d in mut defs {
+        d.file = read_display_path(package_cache, d.file, mut memo)
+    }
+}
+
+priv fn read_resolve_map_report(package_cache: Option<str>, mut rep: MapReport) needs { std.sys.Fs } {
+    let memo: Map<str, str> = Map.new()
+    read_resolve_map_defs(package_cache, mut rep.sigs, mut memo)
+    read_resolve_map_defs(package_cache, mut rep.outline, mut memo)
+    for rank in mut rep.hotspots { read_resolve_map_defs(package_cache, mut rank.defs, mut memo) }
+    for rank in mut rep.smells { read_resolve_map_defs(package_cache, mut rank.defs, mut memo) }
+}
+
+fn k2_exec_query(mut read: K2Read, cmd: QueryCmd, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs } {
+    k2_sanitize_human_rendered(fmt, k2_exec_query_raw(mut read, cmd, fmt))
+}
+
+priv fn k2_exec_query_raw(mut read: K2Read, cmd: QueryCmd, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs } {
+    match cmd {
+        QueryCmd.Map { req } => {
+            let pat_scope: K2PatternScope = if k2_map_sig_only(req) { .PublicNonTest } else { .NonTest }
+            let (paths, files, patterns, unknown) = match k2_scope_read(read, req.paths, req.patterns, req.files, pat_scope, fmt) {
+                .Paths { paths, files, patterns, unknown } => (paths, files, patterns, unknown)
+                .Refused { miss } => return miss
+            }
+            let scoped = req.clone()
+            scoped.paths = paths
+            scoped.files = files
+            scoped.patterns = patterns
+            // Human `map --sig` only prints file headers and signatures; JSON emits full `MapDef` rows including `cc`.
+            let want_cc = fmt is blood.diag.RenderFormat.Json || !k2_map_sig_only(scoped)
+            let report: Option<MapReport> = try { Option<MapReport>.Some(k2_query_map_with(mut read, scoped, want_cc)?) } catch {
+                fault => return k2_render_query_fault(fault, fmt)
+            }
+            match report {
+                Option.Some(value) => {
+                    let rendered = if k2_map_sig_only(scoped) && value.sigs.len() == 0 && scoped.patterns.len() > 0 {
+                        let kept_raw: Vec<str> = [
+                            p.clone() for p in req.patterns
+                            if !(k2_pattern_is_dotted(p) && unknown.contains(.Name(p.clone())))
+                        ]
+                        render_map_no_match(kept_raw, fmt)
+                    } else {
+                        let shown = move value
+                        read_resolve_map_report(read.package_cache, mut shown)
+                        render_map(shown, fmt)
+                    }
+                    k2_with_misses(rendered, unknown)
+                }
+                Option.None => k2_render_query_message("query", "the map produced no answer", fmt)
+            }
+        }
+        QueryCmd.Defs { patterns, paths, files, kind, format, all, docs } => {
+            let pat_scope: K2PatternScope = if kind != "" && kind != "test" { .NonTest } else { .All }
+            let (scoped, scoped_files, scoped_patterns, unknown) = match k2_scope_read(read, paths, patterns, files, pat_scope, fmt) {
+                .Paths { paths, files, patterns, unknown } => (paths, files, patterns, unknown)
+                .Refused { miss } => return miss
+            }
+            k2_with_misses(k2_exec_defs(mut read, scoped_patterns, scoped, scoped_files, kind, format, all, docs, fmt), unknown)
+        }
+    }
+}

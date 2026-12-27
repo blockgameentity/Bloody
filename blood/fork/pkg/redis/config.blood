@@ -1,0 +1,276 @@
+/// Connection configuration and `redis://` / `rediss://` URI parser.
+namespace redis
+
+/// TLS policy for connecting to a Redis server.
+///
+/// `Require` and `VerifyFull` both verify the server certificate chain and identity against
+/// `tls.TrustStore` via `pkg/tls/io`. `VerifyFull` additionally requires a DNS hostname (rejecting
+/// IP literals) and a non-empty trust store.
+@derive(Copy, Eq, Show)
+pub enum TlsMode {
+    Disable,
+    Require,
+    VerifyFull,
+}
+
+/// Parameters controlling a Redis client connection.
+/// `std.Show` always redacts `password` as `"<REDACTED>"`.
+pub struct Config {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 6379,
+    pub username: str = "",
+    pub password: str = "",
+    pub db: u32 = 0,
+    pub protocol: Protocol = .Resp3,
+    pub client_name: str = "",
+    pub tls: TlsMode = .Disable,
+    pub connect_timeout_ms: u64 = 10_000,
+    pub read_timeout_ms: u64 = 0,
+    pub write_timeout_ms: u64 = 0,
+    pub limits: Limits = Limits {},
+    /// Maximum receive bytes buffered while flushing a pipeline (default `64 MiB`).
+    pub max_pipeline_rx_bytes: u64 = 67_108_864,
+    /// Maximum out-of-band RESP3 push frames queued before dropping oldest (default `1024`).
+    pub max_queued_pushes: u64 = 1024,
+}
+
+impl std.Show for Config {
+    fn show(x: Self, mut s: str) {
+        s.push("Config { host: \"")
+        s.push(x.host)
+        s.push("\", port: ")
+        s.push_u64(x.port.to_u64())
+        s.push(", username: \"")
+        s.push(x.username)
+        s.push("\", password: \"<REDACTED>\", db: ")
+        s.push_u64(x.db.to_u64())
+        s.push(", protocol: ")
+        std.Show.show(x.protocol, mut s)
+        s.push(", client_name: \"")
+        s.push(x.client_name)
+        s.push("\", tls: ")
+        std.Show.show(x.tls, mut s)
+        s.push(", connect_timeout_ms: ")
+        s.push_u64(x.connect_timeout_ms)
+        s.push(", read_timeout_ms: ")
+        s.push_u64(x.read_timeout_ms)
+        s.push(", write_timeout_ms: ")
+        s.push_u64(x.write_timeout_ms)
+        s.push(", max_pipeline_rx_bytes: ")
+        s.push_u64(x.max_pipeline_rx_bytes)
+        s.push(", max_queued_pushes: ")
+        s.push_u64(x.max_queued_pushes)
+        s.push(" }")
+    }
+}
+
+priv fn decode_pct(raw: str, label: str) -> str from {} fails { Error } {
+    let out: str = ""
+    try {
+        std.enc.push_percent_decode(mut out, raw)?
+    } catch {
+        std.Malformed { .. } => fail Error.Config("invalid percent escape in ${label}")
+    }
+    out
+}
+
+priv fn check_no_control_cfg(s: str, label: str) fails { Error } {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b < 0x20 || b == 0x7f {
+            fail Error.Config("control character not allowed in ${label}")
+        }
+    }
+}
+
+priv fn check_no_nul_cfg(s: str, label: str) fails { Error } {
+    let bs: [u8] = s
+    if std.bytes.find_byte(bs, 0, bs.len(), 0) < bs.len() {
+        fail Error.Config("NUL byte not allowed in ${label}")
+    }
+}
+
+/// Validates a `Config` before dialing or negotiating with Redis.
+pub fn validate_config(config: Config) fails { Error } {
+    if config.host.len() == 0 {
+        fail Error.Config("missing host")
+    }
+    if config.port == 0 {
+        fail Error.Config("invalid port: 0")
+    }
+    check_no_control_cfg(config.host, "host")?
+    check_no_control_cfg(config.username, "username")?
+    check_no_control_cfg(config.client_name, "client_name")?
+    check_no_nul_cfg(config.password, "password")?
+    if config.limits.max_depth == 0 {
+        fail Error.Config("limits.max_depth must be > 0")
+    }
+    if config.limits.max_depth > MAX_RESP_DEPTH {
+        fail Error.Config("limits.max_depth must be <= 512")
+    }
+    if config.limits.max_line_len == 0 {
+        fail Error.Config("limits.max_line_len must be > 0")
+    }
+    if config.limits.max_frame_bytes == 0 {
+        fail Error.Config("limits.max_frame_bytes must be > 0")
+    }
+    if config.max_pipeline_rx_bytes == 0 {
+        fail Error.Config("max_pipeline_rx_bytes must be > 0")
+    }
+}
+
+priv fn parse_u64_cfg(val: str, label: str) -> u64 fails { Error } {
+    if val.len() == 0 { fail Error.Config("empty ${label}") }
+    try { std.num.parse_u64(val)? } catch {
+        std.Malformed { .. } => fail Error.Config("invalid ${label}: ${val}"),
+        std.Overflow { .. } => fail Error.Config("${label} overflow: ${val}"),
+    }
+}
+
+priv fn parse_u32_cfg(val: str, label: str) -> u32 fails { Error } {
+    if val.len() == 0 { fail Error.Config("empty ${label}") }
+    try { std.num.parse_u32(val)? } catch {
+        std.Malformed { .. } => fail Error.Config("invalid ${label}: ${val}"),
+        std.Overflow { .. } => fail Error.Config("${label} overflow: ${val}"),
+    }
+}
+
+priv fn parse_tls_mode(val: str) -> TlsMode fails { Error } {
+    if val == "disable" { return .Disable }
+    if val == "require" { return .Require }
+    if val == "verify-full" { return .VerifyFull }
+    fail Error.Config("unsupported tls mode: ${val}")
+}
+
+/// Parses a `redis://` or `rediss://` URI into a validated [[Config]].
+///
+/// Supported syntax: `redis[s]://[username[:password]@]host[:port][/db][?params]`.
+/// Supported query parameters: `protocol` (`2` or `3`), `db`, `client_name`,
+/// `connect_timeout_ms`, `read_timeout_ms`, `write_timeout_ms`, `tls` (`disable`, `require`, `verify-full`).
+pub fn Config.from_url(url: str) -> Config fails { Error } {
+    if url.len() == 0 {
+        fail Error.Config("empty Redis URL")
+    }
+    let parsed: std.url.View = try { std.url.parse_view(url)? } catch {
+        std.Malformed { .. } => fail Error.Config("invalid Redis URL")
+    }
+    let default_tls: TlsMode = if std.text.eq_ignore_ascii_case(parsed.scheme, "redis") {
+        .Disable
+    } else if std.text.eq_ignore_ascii_case(parsed.scheme, "rediss") {
+        .Require
+    } else {
+        fail Error.Config("unsupported URL scheme: ${std.text.lower(parsed.scheme)}")
+    }
+    if parsed.host.len() == 0 {
+        fail Error.Config("missing host")
+    }
+    let host: str = if std.text.byte(parsed.host, 0) == '[' {
+        let hlen = parsed.host.len()
+        if hlen < 3 || std.text.byte(parsed.host, hlen - 1) != ']' {
+            fail Error.Config("invalid IPv6 host")
+        }
+        let h_inner: view str = parsed.host[1..(hlen - 1)]
+        std.text.lower(h_inner)
+    } else {
+        decode_pct(std.text.lower(parsed.host), "host")?
+    }
+    let port: u16 = match parsed.port {
+        .Some(p) => {
+            if p == 0 { fail Error.Config("invalid port: 0") }
+            p
+        }
+        .None => 6379,
+    }
+    let username: str = ""
+    let password: str = ""
+    if parsed.userinfo.len() > 0 {
+        let ui: [u8] = parsed.userinfo
+        let colon = std.bytes.find_byte(ui, 0, ui.len(), ':')
+        if colon >= ui.len() {
+            username = decode_pct(parsed.userinfo, "username")?
+        } else {
+            let raw_u: view str = parsed.userinfo[0..colon]
+            let raw_p: view str = parsed.userinfo[(colon + 1)..ui.len()]
+            if raw_u.len() > 0 {
+                username = decode_pct(raw_u, "username")?
+            }
+            if raw_p.len() > 0 {
+                password = decode_pct(raw_p, "password")?
+            }
+        }
+    }
+    let db: u32 = 0
+    if parsed.path.len() > 0 && parsed.path != "/" {
+        let raw_db: view str = if std.text.byte(parsed.path, 0) == '/' {
+            parsed.path[1..parsed.path.len()]
+        } else {
+            parsed.path
+        }
+        if raw_db.len() > 0 {
+            if std.text.find_byte_in(raw_db, 0, raw_db.len(), '/') < raw_db.len() {
+                fail Error.Config("invalid database path: ${parsed.path}")
+            }
+            db = parse_u32_cfg(raw_db, "db")?
+        }
+    }
+    let protocol: Protocol = .Resp3
+    let client_name: str = ""
+    let tls_mode: TlsMode = default_tls
+    let connect_timeout_ms: u64 = 10_000
+    let read_timeout_ms: u64 = 0
+    let write_timeout_ms: u64 = 0
+
+    if parsed.query is .Some(qstr) {
+        let q: [u8] = qstr
+        let qlen = q.len()
+        let start: u64 = 0
+        while start < qlen {
+            let amp = std.bytes.find_byte(q, start, qlen, '&')
+            if amp > start {
+                let eq = std.bytes.find_byte(q, start, amp, '=')
+                let raw_k: view str = qstr[start..eq]
+                let raw_v: view str = if eq < amp { qstr[(eq + 1)..amp] } else { "" }
+                let k = decode_pct(raw_k, "query key")?
+                let v = decode_pct(raw_v, "query value")?
+                if k == "protocol" {
+                    if v == "2" { protocol = .Resp2 }
+                    else if v == "3" { protocol = .Resp3 }
+                    else { fail Error.Config("unsupported protocol version: ${v}") }
+                } else if k == "db" {
+                    db = parse_u32_cfg(v, "db")?
+                } else if k == "client_name" {
+                    client_name = v
+                } else if k == "connect_timeout_ms" {
+                    connect_timeout_ms = parse_u64_cfg(v, "connect_timeout_ms")?
+                } else if k == "read_timeout_ms" {
+                    read_timeout_ms = parse_u64_cfg(v, "read_timeout_ms")?
+                } else if k == "write_timeout_ms" {
+                    write_timeout_ms = parse_u64_cfg(v, "write_timeout_ms")?
+                } else if k == "tls" {
+                    tls_mode = parse_tls_mode(v)?
+                } else {
+                    fail Error.Config("unsupported query parameter: ${k}")
+                }
+            }
+            if amp >= qlen { break }
+            start = amp + 1
+        }
+    }
+
+    let cfg = Config {
+        host,
+        port,
+        username,
+        password,
+        db,
+        protocol,
+        client_name,
+        tls: tls_mode,
+        connect_timeout_ms,
+        read_timeout_ms,
+        write_timeout_ms,
+    }
+    validate_config(cfg)?
+    cfg
+}

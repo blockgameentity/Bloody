@@ -1,0 +1,250 @@
+/// Guest arena slices, `rt_alloc`/`rt_free` cell blocks, and atomic word writes.
+namespace blood.eval
+
+@derive(Copy)
+priv enum RtUse { Read, Free }
+
+pub fn heap_arena_alloc(mut h: Heap, n: u64, init: Val, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    if n > SEQ_MAX_ITEMS { fail Gap { what: "arena slice materialization limit" } }
+    if n == 0 { return heap_empty_slice(mut h, mut clk, f)? }
+    let (fill, billed) = heap_charge_promote_str(mut h, init, n, Spend { host_bytes: seq_cap_mul(8, n), native_allocs: 0 }, mut clk, f)?
+    heap_note_val(mut h, fill)
+    let bank = heap_push_bank_raw(mut h, Vec.filled(n, fill), .None, billed)
+    let base = heap_id(heap_entry(mut h, .Prefix { bank, kind: .Arena }, 0))?
+    heap_entry(mut h, .View { base, start: 0, len: n }, 0)
+}
+
+/// Pins the current cell watermark so compaction keeps saved `ArenaSave` marks valid and preserves
+/// the before/after partition for `heap_arena_restore`.
+@inline
+priv fn heap_arena_save(mut h: Heap) {
+    if heap_bill_active(h) && h.cells.len() > h.gc.arena_floor { h.gc.arena_floor = h.cells.len() }
+}
+
+pub fn heap_arena_restore(mut h: Heap, mark: u64) -> bool fails { Gap } {
+    if mark > h.cells.len() { fail Gap { what: "invalid arena watermark" } }
+    for k in mark..h.cells.len() {
+        if !heap_locked(h, k) && h.cells[k] is .Prefix { bank, kind: .Arena } && bank.raw.to_u64() >= h.banks.len() {
+            fail Gap { what: "missing buffer bank" }
+        }
+    }
+    let wiped = false
+    let locked_banks: Option<Vec<bool>> = .None
+    for k in mark..h.cells.len() {
+        if !heap_locked(h, k) && h.cells[k] is .Prefix { bank, kind: .Arena } {
+            let bk = bank.raw.to_u64()
+            let hinted = !(heap_bank_hint_at(h, bank) is .Unlocked)
+            let blocked = if hinted {
+                if locked_banks is .None { locked_banks = .Some(heap_collect_locked_banks(h)) }
+                locked_banks is .Some(marks) && marks[bk]
+            } else { false }
+            if !blocked {
+                h.banks[bk] = []
+                wiped = true
+            }
+        }
+    }
+    wiped
+}
+
+priv fn heap_rt_resolve(h: Heap, handle: u64, use_kind: RtUse) -> (u64, u64) fails { Gap } {
+    if handle >= h.rt_next_handle.to_u64() { fail Gap { what: "invalid rt_alloc header" } }
+    let .Some(hdr) = h.rt_live.get_cloned(handle.to_u32()) else {
+        fail Gap { what: match use_kind { .Read => "use after rt_free", .Free => "double rt_free" } }
+    }
+    let base = hdr.to_u64()
+    if base >= h.cells.len() { fail Gap { what: "rt_alloc cell $base outside heap" } }
+    match h.cells[base] {
+        .Plain(.Record(fields)) if fields.len() == 0 => fail Gap { what: match use_kind { .Read => "use after rt_free", .Free => "double rt_free" } }
+        .Plain(.Record(fields)) if fields.len() == 2 => {
+            let .Bits(bits) = fields[0] else { fail Gap { what: "invalid rt_alloc header" } }
+            (base, bits)
+        }
+        .Plain | .Prefix | .Bytes | .View | .Diff => fail Gap { what: "invalid rt_alloc header" }
+    }
+}
+
+priv fn heap_rt_slot_at(h: Heap, hdr: u64, slots: u64, req: u64, off: u64) -> CellId fails { Gap } {
+    if (off & 3) != 0 { fail Gap { what: "unaligned rt_alloc offset $off" } }
+    let slot = off / 4
+    let idx = hdr + 1 + slot
+    if off >= req || slot >= slots || idx >= h.cells.len() { fail Gap { what: "rt_alloc offset $off outside allocation" } }
+    if h.cells[idx] is .Plain(.Record(fields)) && fields.len() == 0 { fail Gap { what: "use after rt_free" } }
+    CellId { raw: idx.to_u32() }
+}
+
+pub fn heap_rt_slot_cell(h: Heap, base: u64, off: u64) -> CellId fails { Gap } {
+    if (off & 3) != 0 { fail Gap { what: "unaligned rt_alloc offset $off" } }
+    let (hdr, slots) = heap_rt_resolve(h, base, .Read)?
+    let req = heap_rt_req_bytes(h, hdr)?
+    heap_rt_slot_at(h, hdr, slots, req, off)?
+}
+
+/// Validates `rt_alloc` block size, handle space, and cell address space, returning `(base, slots)`
+/// before any budget charge or heap mutation.
+priv fn heap_rt_plan(h: Heap, bytes: u64) -> (u64, u64) fails { Gap } {
+    let slots = if bytes < 4 { 2 } else { bytes / 4 + 1 }
+    if slots > 65536 { fail Gap { what: "rt_alloc size $bytes exceeds VM limit" } }
+    let base = h.cells.len()
+    let max_cell = std.u32.MAX.to_u64()
+    if h.rt_next_handle == std.u32.MAX || base > max_cell || slots > max_cell - base { fail Gap { what: "rt_alloc address exceeds cell address space" } }
+    (base, slots)
+}
+
+pub fn heap_rt_alloc(mut h: Heap, bytes: u64, mut clk: EvalClock, f: EvalFrame) -> u64 fails { Trap, Gap } {
+    let (base, slots) = heap_rt_plan(h, bytes)?
+    let host_bytes = buf_host_bytes(bytes, bytes)
+    heap_reserve(mut clk, f, Spend { host_bytes, native_allocs: 1 })?
+    heap_rt_block_billed(mut h, base, slots, bytes, host_bytes)
+}
+
+priv fn heap_rt_block_billed(mut h: Heap, base: u64, slots: u64, bytes: u64, billed: u64) -> u64 {
+    let handle = h.rt_next_handle
+    h.rt_next_handle = handle + 1
+    h.rt_live.insert(handle, base.to_u32())
+    let _ = heap_entry(mut h, .Plain(.Record([.Bits(slots), .Bits(bytes)])), billed)
+    for _i in 0..slots {
+        let _ = heap_entry(mut h, .Plain(.Record([.Bits(0)])), 0)
+    }
+    (handle.to_u64() + 1) << 32
+}
+
+/// A zeroed `rt_alloc`-shaped block of `bytes`, uncharged: its address, `(handle + 1) << 32`.
+pub fn heap_rt_block(mut h: Heap, bytes: u64) -> u64 fails { Gap } {
+    let (base, slots) = heap_rt_plan(h, bytes)?
+    heap_rt_block_billed(mut h, base, slots, bytes, 0)
+}
+
+/// The exact bytes the live block at `addr` (`heap_rt_block`'s answer) holds.
+pub fn heap_rt_block_bytes(h: Heap, addr: u64) -> u64 fails { Gap } {
+    if addr >> 32 == 0 { fail Gap { what: "rt: null block" } }
+    let handle = (addr >> 32) - 1
+    let (hdr, _) = heap_rt_resolve(h, handle, .Read)?
+    heap_rt_req_bytes(h, hdr)?
+}
+
+/// Exact byte size requested when `heap_rt_block` created the live header at `base`, resolved via `heap_rt_resolve`.
+priv fn heap_rt_req_bytes(h: Heap, base: u64) -> u64 fails { Gap } {
+    if base < h.cells.len() {
+        if h.cells[base] is .Plain(.Record(fields)) && fields.len() == 2 {
+            if fields[1] is .Bits(bits) { return bits }
+        }
+    }
+    fail Gap { what: "invalid rt_alloc header" }
+}
+
+priv fn heap_rt_check_free(h: Heap, handle: u64) -> (u64, u64) fails { Gap } {
+    let (hdr, slots) = heap_rt_resolve(h, handle, .Free)?
+    if hdr >= h.cells.len() || slots >= h.cells.len() - hdr { fail Gap { what: "rt_free address outside heap" } }
+    for k in 0..(slots + 1) { if heap_locked(h, hdr + k) { fail Gap { what: "rt_free of a block a const baked" } } }
+    (hdr, slots)
+}
+
+/// Removes `handle` from `rt_live` and clears the header and slot cells. Because `rt_live` removal
+/// and cell wiping are not undone by `heap_rollback`, callers must run destination-register validation
+/// and all other fallible checks before `heap_rt_wipe` so no fallible work can trigger `heap_rollback`
+/// afterward (including `cstr_host`'s intercepted `rt_free` in `eval_call_mark` after `eval_at(f, dst)?`).
+priv fn heap_rt_wipe(mut h: Heap, handle: u64, hdr: u64, slots: u64, mut clk: EvalClock) {
+    clk.wrote = true
+    let _ = h.rt_live.remove(handle.to_u32())
+    for k in 0..(slots + 1) { h.cells[hdr + k] = .Plain(.Record([])) }
+}
+
+pub fn heap_rt_free(mut h: Heap, base: u64, mut clk: EvalClock) fails { Gap } {
+    let (hdr, slots) = heap_rt_check_free(h, base)?
+    heap_rt_wipe(mut h, base, hdr, slots, mut clk)
+}
+
+priv const RT_BUF_MAX_SPAN: u64 = 0x7fff_ffff_ffff_ffff - std.rt.BUF_GUARD_BYTES
+
+/// The `buf<T>` `rt_buf_from_parts` makes of the items a program stored `elem_size` bytes apart
+/// from the start of an `rt_alloc` block: mirrors native `emit_rt_buf_from_parts` validation
+/// (`len <= cap`, null/empty pairing, `cap < compiler.CAP_LIMIT`, byte-span `<= i64::MAX` with
+/// the 8-byte trailing guard word, address wraparound, and `align >= max(elem_align, 8)` with
+/// `heap_rt_alloc` tokens aligned to `1 << 32`), checks the block is freeable and
+/// `len <= SEQ_MAX_ITEMS`, reserves `EMPTY_BUF_BYTES` when `len == 0` (skipping slot reads), or
+/// validates slots and reserves `seq_cap_mul(8, len)` host bytes plus direct non-inline `Val.Str`
+/// slot bytes via `heap_reserve` when `len > 0`, then takes the items and frees the block.
+pub fn heap_rt_take_buf(mut h: Heap, raw: u64, elem_size: u64, len: u64, cap: u64, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    if len > cap { fail Gap { what: "rt_buf_from_parts length $len exceeds capacity $cap" } }
+    if cap == 0 {
+        if raw != 0 { fail Gap { what: "rt_buf_from_parts non-null data with zero capacity" } }
+        return heap_reserve_empty_buf(mut h, mut clk, f)?
+    }
+    if raw == 0 { fail Gap { what: "rt_buf_from_parts null data with capacity $cap" } }
+    if cap >= compiler.CAP_LIMIT { fail Gap { what: "rt_buf_from_parts capacity $cap exceeds limit" } }
+    let elem_align: u64 = if elem_size == 0 {
+        8
+    } else {
+        let low = elem_size & std.u64.wrapping_sub(0, elem_size)
+        let capped = if low > 4_294_967_296 { 4_294_967_296 } else { low }
+        if capped > 8 { capped } else { 8 }
+    }
+    if (raw & (elem_align - 1)) != 0 {
+        fail Gap { what: "rt_buf_from_parts data $raw is misaligned for alignment $elem_align" }
+    }
+    let item_bytes: u64 = if elem_size == 0 {
+        0
+    } else {
+        if cap > RT_BUF_MAX_SPAN / elem_size {
+            fail Gap { what: "rt_buf_from_parts byte span overflows i64::MAX" }
+        }
+        cap * elem_size
+    }
+    let total_bytes: u64 = item_bytes + std.rt.BUF_GUARD_BYTES
+    if raw > std.u64.MAX - total_bytes { fail Gap { what: "rt_buf_from_parts address wraps u64" } }
+    let hi = raw >> 32
+    if hi == 0 || (raw & 0xffff_ffff) != 0 { fail Gap { what: "rt_buf_from_parts data is not the start of an rt_alloc block" } }
+    let handle = hi - 1
+    let (hdr, slots) = heap_rt_check_free(h, handle)?
+    let req_bytes = heap_rt_req_bytes(h, hdr)?
+    if item_bytes > req_bytes { fail Gap { what: "rt_buf_from_parts capacity $cap exceeds allocation" } }
+    if len > SEQ_MAX_ITEMS { fail Gap { what: "rt_buf_from_parts element materialization limit" } }
+    let billed: u64 = 0
+    let items: Vec<Val> = if len == 0 {
+        billed = EMPTY_BUF_BYTES
+        heap_reserve(mut clk, f, Spend { host_bytes: billed, native_allocs: 0 })?
+        []
+    } else if elem_size == 0 {
+        let id = heap_rt_slot_at(h, hdr, slots, req_bytes, 0)?
+        let extra = seq_cap_mul(heap_field_str_bytes(h, id, 1, 0)?, len)
+        billed = seq_cap_add(seq_cap_mul(8, len), extra)
+        heap_reserve(mut clk, f, Spend { host_bytes: billed, native_allocs: 0 })?
+        let item = heap_field(h, .Cell(id), 1, 0)?
+        Vec.filled(len, move item)
+    } else {
+        let extra: u64 = 0
+        for i in 0..len {
+            let id = heap_rt_slot_at(h, hdr, slots, req_bytes, i * elem_size)?
+            extra = seq_cap_add(extra, heap_field_str_bytes(h, id, 1, 0)?)
+        }
+        billed = seq_cap_add(seq_cap_mul(8, len), extra)
+        heap_reserve(mut clk, f, Spend { host_bytes: billed, native_allocs: 0 })?
+        let out: Vec<Val> = Vec.with_capacity(len)
+        for i in 0..len {
+            let id = heap_rt_slot_at(h, hdr, slots, req_bytes, i * elem_size)?
+            out.push(heap_field(h, .Cell(id), 1, 0)?)
+        }
+        out
+    }
+    heap_rt_wipe(mut h, handle, hdr, slots, mut clk)
+    let (v, bank) = heap_push_bank(mut h, move items, billed)
+    h.caps[bank.raw.to_u64()] = .Some(cap)
+    v
+}
+
+/// Writes atomic (or `CellStore`) word `id` in place. A word a baked or memoized const owns
+/// (`heap_locked`) is refused: every later read of that const must see the value it returned.
+pub fn heap_atom_write(mut h: Heap, id: CellId, move v: Val, mut clk: EvalClock) fails { Gap } {
+    let k = heap_check_id(h, id)?.raw.to_u64()
+    if heap_locked(h, k) { fail Gap { what: "atomic write to cell ${id.raw}, which a const baked" } }
+    let word = h.cells[k] is .Plain(.Record(fields)) && fields.len() == 1
+    if !word { fail Gap { what: "atomic write to cell ${id.raw}, which is not an atomic word" } }
+    let extra = val_host_str_bytes(v)
+    heap_check_str_tables(h, extra)?
+    heap_reserve_host_bytes(mut clk, extra)?
+    let pv = if extra > 0 { heap_promote_str(mut h, v).0 } else { v }
+    heap_note_val(mut h, pv)
+    clk.wrote = true
+    h.cells[k] = .Plain(.Record([pv]))
+}

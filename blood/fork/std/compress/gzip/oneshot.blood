@@ -1,0 +1,348 @@
+/// One-shot single- and multi-member RFC 1952 decompression (`decompress`, `decompress_into`).
+namespace std.compress.gzip
+
+// ------------------------------- the one-shot path -------------------------------
+
+/// The RFC 1952 header of one member, parsed straight from the buffer: its magic, method, flags,
+/// optional FEXTRA/FNAME/FCOMMENT spans and the FHCRC check, in the order the streaming machine
+/// reads them, so the same bytes are accepted and the same bytes refused. Returns where the
+/// deflate body starts. Computes CRC-32 only once, and only when `FHCRC` is set.
+priv fn member_body_at(input: [u8], at0: u64) -> u64 fails { Error } {
+    let n: u64 = input.len
+    if n - at0 >= 10u64 {
+        let pfx: u32 = std.bytes.load_u32_le(input, at0)
+        if pfx == HEADER_MAGIC_PLAIN { return at0 + 10u64 }
+        if (pfx & 0xe0ff_ffffu32) == HEADER_MAGIC_PLAIN {
+            let flags: u64 = (pfx >> 24u32).to_u64()
+                let at: u64 = at0 + 10u64
+                if (flags & 0x04u64) != 0u64 {
+                    if n - at < 2u64 { fail Error.Truncated }
+                    let xlen: u64 = std.bytes.load_u16_le(input, at).to_u64()
+                    at += 2u64
+                    if xlen > n - at { fail Error.Truncated }
+                    at += xlen
+                }
+                if (flags & 0x08u64) != 0u64 {
+                    at = cstr_end(input, at)? + 1u64
+                }
+                if (flags & 0x10u64) != 0u64 {
+                    at = cstr_end(input, at)? + 1u64
+                }
+                if (flags & 0x02u64) != 0u64 {
+                    if n - at < 2u64 { fail Error.Truncated }
+                    let want: u64 = std.bytes.load_u16_le(input, at).to_u64()
+                    if (std.hash.crc32_from(0u32, input[at0..at]) & 0xffffu32).to_u64() != want {
+                        fail Error.ChecksumMismatch
+                    }
+                    at += 2u64
+                }
+                return at
+        }
+    }
+    // Short or malformed fixed prefix: match the streaming machine's byte-by-byte refusal order
+    // so a lone non-0x1f byte yields `BadMagic` while a lone `0x1f` yields `Truncated`.
+    if n - at0 < 1u64 { fail Error.Truncated }
+    if input[at0] != 0x1fu8 { fail Error.BadMagic }
+    if n - at0 < 2u64 { fail Error.Truncated }
+    if input[at0 + 1u64] != 0x8bu8 { fail Error.BadMagic }
+    if n - at0 < 3u64 { fail Error.Truncated }
+    if input[at0 + 2u64] != 0x08u8 { fail Error.Corrupt }
+    if n - at0 < 4u64 { fail Error.Truncated }
+    if (input[at0 + 3u64].to_u64() & 0xe0u64) != 0u64 { fail Error.Corrupt }
+    fail Error.Truncated
+}
+
+/// The first NUL-terminated name or comment's terminator (the byte RFC 1952 makes the string's
+/// end), or `Truncated` when the buffer ends first.
+@inline
+priv fn cstr_end(input: [u8], at: u64) -> u64 fails { Error } {
+    let end: u64 = std.bytes.find_byte(input, at, input.len, 0u8)
+    if end == input.len { fail Error.Truncated }
+    end
+}
+
+/// One refusal set: a DEFLATE body's refusal is the member's. Block limits and dictionaries are
+/// zlib's and never reach a gzip body, which decodes with no block limit.
+priv fn body_error(e: std.compress.deflate.Error) -> Error {
+    match e {
+        .Truncated => Error.Truncated,
+        .OutputTooLarge => Error.OutputTooLarge,
+        .ChecksumMismatch => Error.ChecksumMismatch,
+        .Malformed | .BlockLimit | .UnsupportedDictionary => Error.Corrupt,
+    }
+}
+
+/// The first allocation for a stream: the last member's ISIZE names its own decoded size, so the
+/// trailer sizes the buffer for the common one-member case. That number is attacker-chosen, so it
+/// is clamped to the 64 MiB eager cap, to the caller's cap and to what RFC 1951's 1032:1 bound
+/// could expand this input into; a member that outgrows it still grows (or is refused) as it decodes.
+priv fn trailer_hint(input: [u8], limit: u64) -> u64 {
+    if input.len < 18 { return 0 }
+    let declared: u64 = std.bytes.load_u32_le(input, input.len - 4).to_u64()
+    let reach: u64 = if input.len > 8_000_000_000_000 { std.u64.MAX } else { input.len * 1_064 + 4_096 }
+    std.num.min<u64>(std.num.min<u64>(declared, DEFAULT_MAX_OUT), std.num.min<u64>(reach, limit))
+}
+
+@inline
+priv fn check_member_trailer(input: [u8], at: u64, out: [u8], start: u64, body: std.compress.deflate.InflatedInto) -> u64 fails { Error } {
+    let trailer_at: u64 = at + body.consumed
+    if input.len - trailer_at < 8 { fail Error.Truncated }
+    let want_crc: u32 = std.bytes.load_u32_le(input, trailer_at)
+    let want_size: u64 = std.bytes.load_u32_le(input, trailer_at + 4).to_u64()
+    if (body.written & 0xffff_ffff) != want_size { fail Error.ChecksumMismatch }
+    if std.hash.crc32_from(0u32, out[start..start + body.written]) != want_crc { fail Error.ChecksumMismatch }
+    trailer_at + 8
+}
+
+/// Decodes the member whose body starts at `at` onto the end of `out` under `budget` and checks
+/// its trailer. Returns the offset just past its trailer.
+priv fn member_into(input: [u8], at: u64, budget: u64, hint: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let start: u64 = out.len()
+    let options = std.compress.deflate.Options { max_out: budget, max_blocks: std.u64.MAX, size_hint: hint }
+    let body: std.compress.deflate.InflatedInto = try {
+        std.compress.deflate.inflate_consumed_into(input[at..input.len], options, WINDOW, mut out)?
+    } catch {
+        e => fail body_error(e),
+    }
+    check_member_trailer(input, at, out.view_of(), start, body)?
+}
+
+/// Decodes a subsequent concatenated member reusing `scratch`'s DEFLATE decode tables.
+priv fn member_into_scratch(
+    input: [u8], at: u64, budget: u64, hint: u64,
+    mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>,
+) -> u64 fails { Error } {
+    let start: u64 = out.len()
+    let options = std.compress.deflate.Options { max_out: budget, max_blocks: std.u64.MAX, size_hint: hint }
+    let body: std.compress.deflate.InflatedInto = try {
+        std.compress.deflate.inflate_consumed_with_scratch_into(input[at..input.len], options, WINDOW, mut scratch, mut out)?
+    } catch {
+        e => fail body_error(e),
+    }
+    check_member_trailer(input, at, out.view_of(), start, body)?
+}
+
+/// Returns the body offset of the gzip member starting at `at`, fast-pathing plain `FLG == 0` headers.
+@inline
+priv fn body_at_fast(input: [u8], at: u64) -> u64 fails { Error } {
+    if input.len - at >= 10u64 && std.bytes.load_u32_le(input, at) == HEADER_MAGIC_PLAIN { at + 10u64 } else { member_body_at(input, at)? }
+}
+
+@inline
+priv fn multi_reserve_want(first_out: u64, at: u64, rem_in: u64, rem_budget: u64, slack: u64) -> u64 {
+    let reach: u64 = if rem_in > 8_000_000_000_000u64 { DEFAULT_MAX_OUT } else { rem_in * 1_064u64 + 4_096u64 }
+    let est: u64 = if first_out > 0u64 && at > 0u64 && first_out <= 1_048_576u64 && rem_in <= 67_108_864u64 { (first_out * rem_in) / at + first_out }
+        else if rem_in <= 16_777_216u64 { rem_in * 4u64 } else { DEFAULT_MAX_OUT }
+    let est_s: u64 = if slack > 0u64 && est < DEFAULT_MAX_OUT - slack { est + slack } else { std.num.min<u64>(est, DEFAULT_MAX_OUT) }
+    std.num.min<u64>(est_s, std.num.min<u64>(reach, rem_budget))
+}
+
+@inline
+priv fn try_fixed_member_into(input: [u8], body_at: u64, b0: u8, pos0: u64, mut dst: [u8]) -> Option<(u64, u64)> fails { Error } {
+    let bits: Bits = Bits { at: body_at + 1u64, buffer: (b0 >> 3u8).to_u64(), count: 5u64 }
+    let dlen = dst.len()
+    if pos0 >= dlen { return .None }
+    let rel_pos = 0u64
+    let st = step_compressed_fast(input, mut bits, FIXED_LIT_TABLE, 9u64, FIXED_DIST_TABLE, 5u64, mut rel_pos, mut dst[pos0..dlen])
+    let pos = pos0 + rel_pos
+    if st == 1u8 {
+        align_byte(mut bits)
+        let trailer_at: u64 = bits.at - (bits.count >> 3u64)
+        if input.len - trailer_at < 8u64 { fail Error.Truncated }
+        if ((pos - pos0) & 0xffff_ffffu64) != std.bytes.load_u32_le(input, trailer_at + 4u64).to_u64()
+            || std.hash.crc32_from(0u32, dst[pos0..pos]) != std.bytes.load_u32_le(input, trailer_at) { fail Error.ChecksumMismatch }
+        return .Some((trailer_at + 8u64, pos))
+    }
+    if st == 2u8 { fail Error.Corrupt }
+    .None
+}
+
+@inline
+priv fn try_stored_member_into(
+    input: [u8], body_at: u64, left: u64, pos: u64, grown: bool, cur_cap: u64, mut out: Vec<u8>,
+) -> Option<(u64, u64, bool)> fails { Error } {
+    if input.len - body_at < 13u64 { return .None }
+    let len: u64 = std.bytes.load_u16_le(input, body_at + 1u64).to_u64()
+    if (len ^ 0xffffu64) != std.bytes.load_u16_le(input, body_at + 3u64).to_u64() || len > left || len > input.len - body_at - 13u64 {
+        return .None
+    }
+    let pstart: u64 = body_at + 5u64
+    let pend: u64 = pstart + len
+    let want_crc: u32 = std.bytes.load_u32_le(input, pend)
+    if (len & 0xffff_ffffu64) != std.bytes.load_u32_le(input, pend + 4u64).to_u64() || std.hash.crc32_from(0u32, input[pstart..pend]) != want_crc {
+        fail Error.ChecksumMismatch
+    }
+    let still_grown: bool = grown
+    if len > 0u64 {
+        if still_grown && pos + len <= cur_cap { out.items.copy_from_slice(pos, input, pstart, len) }
+        else { if still_grown { out.truncate(pos); still_grown = false }; out.push_bytes(input[pstart..pend]) }
+    }
+    .Some((pend + 8u64, pos + len, still_grown))
+}
+
+priv fn decompress_loop_scratch(
+    input: [u8], start_at: u64, base: u64, max_out: u64, per_hint: u64,
+    mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>,
+) fails { Error } {
+    let n: u64 = input.len
+    let at: u64 = start_at
+    while at < n {
+        let body_at: u64 = body_at_fast(input, at)?
+        let left: u64 = max_out - (out.len() - base)
+        at = member_into_scratch(input, body_at, left, std.num.min<u64>(per_hint, left), mut scratch, mut out)?
+        while at < n && input[at] == 0u8 { at += 1u64 }
+    }
+}
+
+/// Out-of-line multi-member continuation reusing one lazily created `InflateScratch`. Kept out of
+/// `decompress_into` so single-member and all-fixed/stored streams never zero its ~6 KiB stack frame.
+@cold
+priv fn decompress_tail_scratch(input: [u8], start_at: u64, base: u64, max_out: u64, per_hint: u64, mut out: Vec<u8>) fails { Error } {
+    let scratch = std.compress.deflate.InflateScratch.new()
+    decompress_loop_scratch(input, start_at, base, max_out, per_hint, mut scratch, mut out)?
+}
+
+@cold
+priv fn decompress_multi_dynamic(input: [u8], first: u64, base: u64, max_out: u64, hint0: u64, mut out: Vec<u8>) fails { Error } {
+    let n: u64 = input.len
+    let tail_len: u64 = n - first
+    let first_hint: u64 = std.num.min<u64>(max_out, std.num.min<u64>(DEFAULT_MAX_OUT, if tail_len <= 16_777_216u64 { tail_len * 4u64 } else { DEFAULT_MAX_OUT }))
+    if first_hint > 0u64 { out.reserve_u8(first_hint) }
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let at: u64 = member_into_scratch(input, first, max_out, std.num.min<u64>(hint0 + 328u64, max_out), mut scratch, mut out)?
+    while at < n && input[at] == 0u8 { at += 1u64 }
+    if at >= n { return }
+    let first_out: u64 = out.len() - base
+    let want: u64 = multi_reserve_want(first_out, at, n - at, max_out - first_out, 0u64)
+    if want > 0u64 { out.reserve_u8(want) }
+    let per_hint: u64 = if first_out > 0u64 && first_out <= 65_536u64 { first_out + 328u64 } else { 4_096u64 }
+    decompress_loop_scratch(input, at, base, max_out, per_hint, mut scratch, mut out)?
+}
+
+/// Multi-member continuation after member 0, keeping `out.items` grown once (strictly bounded by
+/// `max_out`, `DEFAULT_MAX_OUT`, and `1064:1` reach) across consecutive fixed/stored members.
+priv fn decompress_multi_rest(input: [u8], start_at: u64, base: u64, max_out: u64, mut out: Vec<u8>) fails { Error } {
+    let n: u64 = input.len
+    let pos: u64 = out.len()
+    let first_out: u64 = pos - base
+    let at: u64 = start_at
+    let want: u64 = std.num.min<u64>(multi_reserve_want(first_out, at, n - at, max_out - first_out, FAST_SLACK), std.u64.MAX - pos)
+    let per_hint: u64 = if first_out > 0u64 && first_out <= 65_536u64 { first_out + 328u64 } else { 4_096u64 }
+    let grown: bool = false
+    let cur_cap: u64 = 0u64
+    if want > FAST_SLACK { gzip_grow_u8(mut out.items, pos, pos + want); cur_cap = std.num.min<u64>(out.items.len(), pos + want); grown = true }
+    else if want > 0u64 { out.reserve_u8(want) }
+    while at < n {
+        let body_at: u64 = body_at_fast(input, at)?
+        let left: u64 = max_out - (pos - base)
+        if body_at < n {
+            let b0: u8 = input[body_at]
+            let tag: u8 = b0 & 7u8
+            if tag == 3u8 && n - body_at >= 10u64 {
+                if !grown || cur_cap <= pos + FAST_SLACK {
+                    let rem_c: u64 = n - body_at
+                    let reach_c: u64 = if rem_c > 8_000_000_000_000u64 { DEFAULT_MAX_OUT } else { rem_c * 1_064u64 + 4_096u64 }
+                    let cap_rem: u64 = std.num.min<u64>(std.num.min<u64>(DEFAULT_MAX_OUT, reach_c), std.num.min<u64>(left, std.u64.MAX - pos))
+                    let cur_used: u64 = if cur_cap > base { cur_cap - base } else { 0u64 }
+                    let step_grow: u64 = std.num.min<u64>(cap_rem, if cur_used > 0u64 && cur_used < DEFAULT_MAX_OUT { cur_used * 2u64 } else if cur_used > 0u64 { DEFAULT_MAX_OUT } else { 4_096u64 })
+                    if step_grow > FAST_SLACK { gzip_grow_u8(mut out.items, pos, pos + step_grow); cur_cap = std.num.min<u64>(out.items.len(), pos + step_grow); grown = true }
+                }
+                if grown && cur_cap > pos + FAST_SLACK {
+                    let dst: [u8] = out.items.slice_u8_mut(0u64, cur_cap)
+                    if try_fixed_member_into(input, body_at, b0, pos, mut dst)? is .Some((next_at, new_pos)) {
+                        pos = new_pos; at = next_at
+                        while at < n && input[at] == 0u8 { at += 1u64 }
+                        continue
+                    }
+                }
+            } else if tag == 1u8 {
+                if try_stored_member_into(input, body_at, left, pos, grown, cur_cap, mut out)? is .Some((next_at, new_pos, sg)) {
+                    pos = new_pos; at = next_at; grown = sg
+                    while at < n && input[at] == 0u8 { at += 1u64 }
+                    continue
+                }
+            }
+        }
+        if grown { out.truncate(pos); grown = false }
+        if body_at < n && (input[body_at] & 7u8) == 3u8 && n - body_at < 4_000u64 {
+            at = member_into(input, body_at, left, std.num.min<u64>(per_hint, left), mut out)?
+            pos = out.len()
+            while at < n && input[at] == 0u8 { at += 1u64 }
+            continue
+        }
+        decompress_tail_scratch(input, at, base, max_out, per_hint, mut out)?
+        return
+    }
+    if grown { out.truncate(pos) }
+}
+
+/// Decodes a small first fixed-Huffman member into a 2 KiB stack buffer so `decompress_into` learns
+/// the true per-member expansion ratio before issuing one single output-buffer allocation.
+@cold
+priv fn try_fixed_first_stack(input: [u8], first: u64, b0: u8, max_out: u64, mut out: Vec<u8>) -> Option<u64> fails { Error } {
+    if max_out < 2_048u64 || input.len - first < 10u64 { return .None }
+    let scratch: [u8; 2_048] = [0u8; 2_048]
+    match try_fixed_member_into(input, first, b0, 0u64, mut scratch)? {
+        .Some((next_at, written)) => {
+            if written > max_out { fail Error.OutputTooLarge }
+            let at: u64 = next_at
+            while at < input.len && input[at] == 0u8 { at += 1u64 }
+            let extra: u64 = if at < input.len {
+                multi_reserve_want(written, at, input.len - at, max_out - written, FAST_SLACK)
+            } else { 0u64 }
+            let total_res: u64 = std.num.min<u64>(written + extra, std.num.min<u64>(DEFAULT_MAX_OUT, std.num.min<u64>(max_out, std.u64.MAX - out.len())))
+            if total_res > 0u64 { out.reserve_u8(total_res) }
+            if written > 0u64 { out.push_bytes(scratch[0u64..written]) }
+            .Some(at)
+        },
+        .None => .None,
+    }
+}
+
+/// Decodes a whole gzip buffer (one member or many concatenated members) onto the end of `out` and
+/// returns the bytes appended. `max_out` bounds only the bytes this call appends (`0` admits only
+/// an empty result, and a caller that trusts its input passes `std.u64.MAX`). A match may reach
+/// only its own member's bytes, never prior bytes in `out` or an earlier member. On failure `out`
+/// keeps its prior contents. Bytes after a complete member may be zero padding, as `gzip` and
+/// `rg -z` allow.
+pub fn decompress_into(input: [u8], max_out: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let base: u64 = out.len()
+    let end_len: u64 = try {
+        let n: u64 = input.len
+        let first: u64 = body_at_fast(input, 0u64)?
+        let hint0: u64 = trailer_hint(input, max_out)
+        let tail_len: u64 = n - first
+        let likely_multi: bool = tail_len > 4_096u64 && hint0 < 65_536u64 && tail_len > hint0 + 64u64
+        let first_tag: u8 = if first < n { input[first] & 7u8 } else { 0u8 }
+        if likely_multi && first_tag != 1u8 && first_tag != 3u8 {
+            decompress_multi_dynamic(input, first, base, max_out, hint0, mut out)?
+        } else {
+            let at_opt: Option<u64> = if first_tag == 1u8 {
+                match try_stored_member_into(input, first, max_out, base, false, 0u64, mut out)? { .Some((na, _, _)) => .Some(na), .None => .None }
+            } else if likely_multi && first_tag == 3u8 && hint0 <= 1_024u64 {
+                try_fixed_first_stack(input, first, input[first], max_out, mut out)?
+            } else { .None }
+            let at: u64 = match at_opt { .Some(v) => v, .None => member_into(input, first, max_out, hint0, mut out)? }
+            while at < n && input[at] == 0u8 { at += 1u64 }
+            if at < n { decompress_multi_rest(input, at, base, max_out, mut out)? }
+        }
+        out.len()
+    } catch {
+        err => { out.truncate(base); fail err }
+    }
+    end_len - base
+}
+
+/// Decodes a whole gzip buffer (one member or many concatenated members). A plain stored first
+/// member, a small fixed-Huffman first member of a multi-member stream, and later plain
+/// stored/fixed members after a non-dynamic first member may take the direct fast paths; other
+/// member bodies go through the shared `std.compress.deflate` codec (`inflate_consumed_into` or
+/// `inflate_consumed_with_scratch_into`), under what is left of `max_out`.
+/// `max_out` is a hard bound on the total output: `0` admits only an empty result, and a caller
+/// that trusts its input passes `std.u64.MAX`. A match may reach only its own member's bytes.
+/// Bytes after a complete member may be zero padding, as `gzip` and `rg -z` allow.
+pub fn decompress(input: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let _ = decompress_into(input, max_out, mut out)?
+    out
+}

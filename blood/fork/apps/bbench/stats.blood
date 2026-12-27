@@ -1,0 +1,378 @@
+/// `bbench`'s one statistical seam. Every paired ABBA judgment, speedup ratio, and confidence
+/// interval is [[std.perf.stats]]'s — the same judge `blood profile --against` shares — so a
+/// paired verdict means the same thing in both tools. `blood bench` is deliberately not in that
+/// set: an unpaired cross-run regression gate with deterministic `insts`/`copies`/`heap`
+/// convictions cannot use a paired judge. This file only adapts bbench's `rusage` samples to
+/// that judge and computes the descriptive wall/RSS medians the report table prints; no
+/// bootstrap, percentile scan, or winner logic is reimplemented here.
+namespace bbench
+
+/// One decimal for a percentage, so `12.34` prints as `12.3`.
+priv fn fmt_pct(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64(mut s, x, 1)
+    s
+}
+
+/// Candidate/baseline duration pairs in run order. The ABBA schedule gives every command exactly
+/// one slot per round, so index `i` on both sides is the same round's measurement and host drift
+/// cancels inside the pair instead of widening the interval.
+priv fn perf_pairs(base_samples: Vec<Sample>, cand_samples: Vec<Sample>) -> Vec<std.perf.stats.Sample> {
+    let n: u64 = if cand_samples.len() < base_samples.len() { cand_samples.len() } else { base_samples.len() }
+    let pairs: Vec<std.perf.stats.Sample> = Vec.with_capacity(n)
+    for i in 0..n {
+        pairs.push(std.perf.stats.Sample {
+            candidate_ns: cand_samples[i].wall_ns,
+            baseline_ns: base_samples[i].wall_ns,
+        })
+    }
+    pairs
+}
+
+/// Judges one candidate against the baseline with [[std.perf.stats.analyze]]: `ratio` is
+/// `median(baseline / candidate)`, so `> 1.0` means the candidate won, and the interval, noise
+/// gates, and inconclusive reason are the shared judge's, not bbench's.
+priv fn compute_speedup(base_samples: Vec<Sample>, cand_samples: Vec<Sample>) -> std.perf.stats.PerfVerdict {
+    let pairs: Vec<std.perf.stats.Sample> = perf_pairs(base_samples, cand_samples)
+    std.perf.stats.analyze(pairs.view_of(), std.perf.stats.VerdictConfig.default())
+}
+
+/// Overflow-safe floor average `floor((a + b) / 2)` for arbitrary `u64` values.
+priv fn midpoint_u64_floor(a: u64, b: u64) -> u64 {
+    (a & b) + ((a ^ b) >> 1u64)
+}
+
+/// Exact `f64` value of a `(floor_median, half_bit)` pair returned by [[median2_sorted]].
+priv fn median_parts_to_f64(parts: (u64, u8)) -> f64 {
+    parts.0.to_f64() + (if parts.1 != 0u8 { 0.5 } else { 0.0 })
+}
+
+/// Overflow-safe floor median of non-empty sorted `xs` paired with its half-unit parity bit
+/// (`0` when exact, `1` when the true median is `floor + 0.5`), valid across all `u64` values.
+priv fn median2_sorted(sorted: [u64]) -> (u64, u8) {
+    let n: u64 = sorted.len()
+    if n == 0u64 {
+        (0u64, 0u8)
+    } else if (n & 1u64) == 1u64 {
+        (sorted[n / 2u64], 0u8)
+    } else {
+        let a: u64 = sorted[n / 2u64 - 1u64]
+        let b: u64 = sorted[n / 2u64]
+        (midpoint_u64_floor(a, b), ((a ^ b) & 1u64).to_u8())
+    }
+}
+
+/// Floor median of an OS counter, `None` when `vals` is empty or any sample lacks the counter,
+/// so an unmeasured counter never reads as a measured zero.
+priv fn median_counter(vals: [Option<u64>]) -> Option<u64> {
+    if vals.len == 0u64 { return .None }
+    let present: Vec<u64> = Vec.with_capacity(vals.len)
+    for v in vals {
+        match v {
+            .Some(x) => present.push(x),
+            .None => return .None,
+        }
+    }
+    .Some(median_u64_floor(mut present))
+}
+
+/// Floor median of unsorted `vals` for `rusage` counters, where a fractional median means nothing.
+priv fn median_u64_floor(mut vals: Vec<u64>) -> u64 {
+    let n: u64 = vals.len()
+    if n == 0u64 { return 0 }
+    vals.sort_u64()
+    if (n & 1u64) == 1u64 {
+        vals[n / 2u64]
+    } else {
+        midpoint_u64_floor(vals[n / 2u64 - 1u64], vals[n / 2u64])
+    }
+}
+
+/// Linear-interpolated quantile (`p` in `[0.0, 1.0]`) over sorted `u64` samples. Only the
+/// display-only Tukey IQR fences in [[summarize_samples]] read it; no verdict does.
+priv fn quantile_sorted(sorted: [u64], p: f64) -> f64 {
+    let n: u64 = sorted.len
+    if n == 0 { return 0.0 }
+    if n == 1 { return sorted[0].to_f64() }
+    let pos: f64 = p * (n - 1).to_f64()
+    let lo_idx: u64 = pos.floor().to_u64()
+    let hi_idx: u64 = if lo_idx + 1 < n { lo_idx + 1 } else { lo_idx }
+    let frac: f64 = pos - lo_idx.to_f64()
+    sorted[lo_idx].to_f64() * (1.0 - frac) + sorted[hi_idx].to_f64() * frac
+}
+
+/// 95% confidence interval of one duration series' median, answered by [[std.perf.stats.analyze]].
+/// The judge compares paired durations by ratio, and a series paired against a `1 ns` reference has
+/// ratios equal to the series itself, so its percentile-bootstrap median interval is this median's
+/// interval — one bootstrap implementation, not two. A zero-duration run has no honest ratio (the
+/// judge refuses it), so it cancels the interval and the observed median answers alone.
+priv fn median_ci95(walls: [u64]) -> (f64, f64) {
+    let n: u64 = walls.len()
+    let med: f64 = median_parts_to_f64(median2_sorted(walls))
+    if n <= 1u64 { return (med, med) }
+    let pairs: Vec<std.perf.stats.Sample> = Vec.with_capacity(n)
+    for w in walls {
+        if w == 0u64 { return (med, med) }
+        pairs.push(std.perf.stats.Sample { candidate_ns: 1u64, baseline_ns: w })
+    }
+    let verdict: std.perf.stats.PerfVerdict = std.perf.stats.analyze(pairs.view_of(), std.perf.stats.VerdictConfig.default())
+    verdict.ci()
+}
+
+priv fn opt_median_u64(mut vals: Vec<u64>) -> Option<u64> {
+    if vals.len() == 0u64 { .None } else { .Some(median_u64_floor(mut vals)) }
+}
+
+/// Summarizes per-sample user-space hardware PMU counter medians and derived IPC.
+/// Returns `None` when no sample carried any counter reading.
+priv fn summarize_hw(samples: [Sample]) -> Option<HwStats> {
+    let insts: Vec<u64> = []
+    let cycs: Vec<u64> = []
+    let bmiss: Vec<u64> = []
+    for s in samples {
+        if s.hw is .Some(h) {
+            if h.instructions is .Some(v) { insts.push(v) }
+            if h.cycles is .Some(v) { cycs.push(v) }
+            if h.branch_misses is .Some(v) { bmiss.push(v) }
+        }
+    }
+    let instructions_median: Option<u64> = opt_median_u64(mut insts)
+    let cycles_median: Option<u64> = opt_median_u64(mut cycs)
+    let branch_misses_median: Option<u64> = opt_median_u64(mut bmiss)
+    if instructions_median is .None && cycles_median is .None && branch_misses_median is .None {
+        return .None
+    }
+    let ipc: Option<f64> = match (instructions_median, cycles_median) {
+        (.Some(ins), .Some(cyc)) if cyc > 0u64 => .Some(ins.to_f64() / cyc.to_f64()),
+        _ => .None,
+    }
+    .Some(HwStats { instructions_median, cycles_median, branch_misses_median, ipc, instructions_ratio: .None })
+}
+
+/// `baseline / candidate` median instruction ratio (`> 1.0` means fewer instructions, matching `speedup.ratio`).
+priv fn compute_instructions_ratio(base_ins: Option<u64>, cand_ins: Option<u64>) -> Option<f64> {
+    match (base_ins, cand_ins) {
+        (.Some(b), .Some(c)) if c > 0u64 => .Some(b.to_f64() / c.to_f64()),
+        _ => .None,
+    }
+}
+
+/// Every sample's wall time in seconds, the report's one unit.
+priv fn samples_seconds(samples: [Sample]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(samples.len)
+    for s in samples { out.push(s.wall_ns.to_f64() / 1_000_000_000.0) }
+    out
+}
+
+/// Summarizes timed `samples` into wall-clock statistics, `rusage` resource medians, and warnings.
+/// The median interval comes from [[median_ci95]]; everything here describes the table, and any
+/// claim about whether a candidate actually won is the shared judge's.
+priv fn summarize_samples(
+    samples: Vec<Sample>, warmup: u64, origin: RunOrigin,
+) -> (TimeStats, ResourceStats, Vec<str>) {
+    let n: u64 = samples.len()
+    if n == 0 {
+        let empty_t: TimeStats = TimeStats {
+            runs: 0,
+            median_s: 0.0,
+            mad_s: 0.0,
+            ci95_low_s: 0.0,
+            ci95_high_s: 0.0,
+            mean_s: 0.0,
+            stddev_s: 0.0,
+            min_s: 0.0,
+            max_s: 0.0,
+            iqr_s: 0.0,
+            p25_s: 0.0,
+            p75_s: 0.0,
+            p95_s: 0.0,
+            cv_pct: 0.0,
+            outliers_low: 0,
+            outliers_high: 0,
+        }
+        let empty_r: ResourceStats = ResourceStats {
+            peak_rss_median_bytes: 0,
+            peak_rss_kib: 0.0,
+            peak_rss_mib: 0.0,
+            peak_rss_min_bytes: 0,
+            peak_rss_max_bytes: 0,
+            max_rss_kb: 0.0,
+            user_median_ms: 0.0,
+            sys_median_ms: 0.0,
+            minor_faults_median: .None,
+            major_faults_median: .None,
+            voluntary_csw_median: .None,
+            involuntary_csw_median: .None,
+        }
+        return (empty_t, empty_r, [])
+    }
+
+    let first_wall_ns: u64 = samples[0].wall_ns
+    let walls: Vec<u64> = Vec.with_capacity(n)
+    let rsss: Vec<u64> = Vec.with_capacity(n)
+    let users: Vec<u64> = Vec.with_capacity(n)
+    let syss: Vec<u64> = Vec.with_capacity(n)
+    let minfs: Vec<Option<u64>> = Vec.with_capacity(n)
+    let majfs: Vec<Option<u64>> = Vec.with_capacity(n)
+    let vcsws: Vec<Option<u64>> = Vec.with_capacity(n)
+    let icsws: Vec<Option<u64>> = Vec.with_capacity(n)
+    let totfs: Vec<Option<u64>> = Vec.with_capacity(n)
+
+    let sum_ns: f64 = 0.0
+    let rss_nonzero: u64 = 0u64
+    for s in samples {
+        walls.push(s.wall_ns)
+        rsss.push(s.peak_rss_bytes)
+        if s.peak_rss_bytes > 0u64 { rss_nonzero += 1u64 }
+        users.push(s.user_ns)
+        syss.push(s.sys_ns)
+        minfs.push(s.minor_faults)
+        majfs.push(s.major_faults)
+        vcsws.push(s.voluntary_csw)
+        icsws.push(s.involuntary_csw)
+        totfs.push(s.page_faults)
+        sum_ns += s.wall_ns.to_f64()
+    }
+    walls.sort_u64()
+
+    let (med_floor, med_half): (u64, u8) = median2_sorted(walls.view_of())
+    let median_ns: f64 = median_parts_to_f64((med_floor, med_half))
+    // When med_half == 1, |w - (med_floor + 0.5)| = d + 0.5 where d = (w - med_floor - 1) for
+    // w > med_floor and d = (med_floor - w) for w <= med_floor, keeping every step in u64.
+    let devs: Vec<u64> = Vec.with_capacity(n)
+    if med_half == 0u8 {
+        for w in walls {
+            devs.push(if w >= med_floor { w - med_floor } else { med_floor - w })
+        }
+    } else {
+        for w in walls {
+            devs.push(if w > med_floor { w - med_floor - 1u64 } else { med_floor - w })
+        }
+    }
+    devs.sort_u64()
+    let mad_ns: f64 = median_parts_to_f64(median2_sorted(devs.view_of())) + (if med_half != 0u8 { 0.5 } else { 0.0 })
+    let (ci95_low_ns, ci95_high_ns) = median_ci95(walls.view_of())
+
+    let mean_ns: f64 = sum_ns / n.to_f64()
+    let stddev_ns: f64 = if n >= 2 {
+        let sq: f64 = 0.0
+        for w in walls {
+            let d: f64 = w.to_f64() - mean_ns
+            sq += d * d
+        }
+        (sq / (n - 1).to_f64()).sqrt()
+    } else {
+        0.0
+    }
+
+    let q1: f64 = quantile_sorted(walls.view_of(), 0.25)
+    let q3: f64 = quantile_sorted(walls.view_of(), 0.75)
+    let p95_ns: f64 = quantile_sorted(walls.view_of(), 0.95)
+    let iqr_ns: f64 = if q3 > q1 { q3 - q1 } else { 0.0 }
+    let cv_pct: f64 = if mean_ns > 0.0 { stddev_ns / mean_ns * 100.0 } else { 0.0 }
+    let (lo_fence, hi_fence): (f64, f64) = if iqr_ns > 0.0 {
+        (q1 - 1.5 * iqr_ns, q3 + 1.5 * iqr_ns)
+    } else if mad_ns > 0.0 {
+        let band: f64 = 3.5 * 1.4826 * mad_ns
+        (median_ns - band, median_ns + band)
+    } else {
+        (median_ns * 0.95, median_ns * 1.05)
+    }
+    // Far-out fence: the "> Q3 + 3*IQR" tail that no host noise explains, reported separately
+    // from the Tukey 1.5*IQR flags so a single cold run is never mistaken for a noisy host.
+    let extreme_fence: f64 = q3 + 3.0 * iqr_ns
+
+    let outliers_low: u64 = 0
+    let outliers_high: u64 = 0
+    let outliers_extreme: u64 = 0
+    if n >= 4 && median_ns > 0.0 {
+        for w in walls {
+            let wf: f64 = w.to_f64()
+            if wf < lo_fence {
+                outliers_low += 1
+            } else if wf > hi_fence {
+                outliers_high += 1
+            }
+            if iqr_ns > 0.0 && wf > extreme_fence {
+                outliers_extreme += 1
+            }
+        }
+    }
+
+    let warnings: Vec<str> = []
+    if outliers_low + outliers_high > 0 {
+        warnings.push("detected ${outliers_low + outliers_high} statistical outlier(s) ($outliers_high slow, $outliers_low fast) across $n runs")
+    }
+    if outliers_extreme > 0 {
+        warnings.push("NOISY: $outliers_extreme run(s) beyond Q3 + 3×IQR (${fmt_pct(cv_pct)}% CV); results may not be reproducible")
+    } else if n >= 3 && cv_pct > 10.0 {
+        warnings.push("NOISY: coefficient of variation is ${fmt_pct(cv_pct)}% (> 10%); rerun on a quieter host or add --runs")
+    }
+    if origin is .Live {
+        if warmup == 0 && n >= 3 && first_wall_ns.to_f64() > median_ns * 1.5 {
+            let msg = "first run was >1.5x slower than median with --warmup 0"
+            msg.push(" (cold cache likely; consider --warmup 3)")
+            warnings.push(move msg)
+        }
+        if median_ns > 0.0 && median_ns < 5_000_000.0 {
+            let msg = "median runtime is under 5 ms; "
+            msg.push("process spawn/wait4 overhead contributes to wall time")
+            warnings.push(move msg)
+        }
+    }
+
+    rsss.sort_u64()
+    let rss_min: u64 = rsss[0]
+    let rss_max: u64 = rsss[n - 1]
+    let rss_med: u64 = if rsss[(n - 1u64) / 2u64] == 0u64 {
+        0u64
+    } else if (n & 1u64) == 1u64 {
+        rsss[n / 2u64]
+    } else {
+        midpoint_u64_floor(rsss[n / 2u64 - 1u64], rsss[n / 2u64])
+    }
+    let user_med_ns: u64 = median_u64_floor(mut users)
+    let sys_med_ns: u64 = median_u64_floor(mut syss)
+    let minf_med: Option<u64> = median_counter(minfs.view_of())
+    let majf_med: Option<u64> = median_counter(majfs.view_of())
+    let vcsw_med: Option<u64> = median_counter(vcsws.view_of())
+    let icsw_med: Option<u64> = median_counter(icsws.view_of())
+    let totf_med: Option<u64> = median_counter(totfs.view_of())
+
+    let tstats: TimeStats = TimeStats {
+        runs: n,
+        median_s: median_ns / 1_000_000_000.0,
+        mad_s: mad_ns / 1_000_000_000.0,
+        ci95_low_s: ci95_low_ns / 1_000_000_000.0,
+        ci95_high_s: ci95_high_ns / 1_000_000_000.0,
+        mean_s: mean_ns / 1_000_000_000.0,
+        stddev_s: stddev_ns / 1_000_000_000.0,
+        min_s: walls[0].to_f64() / 1_000_000_000.0,
+        max_s: walls[n - 1].to_f64() / 1_000_000_000.0,
+        iqr_s: iqr_ns / 1_000_000_000.0,
+        p25_s: q1 / 1_000_000_000.0,
+        p75_s: q3 / 1_000_000_000.0,
+        p95_s: p95_ns / 1_000_000_000.0,
+        cv_pct,
+        outliers_low,
+        outliers_high,
+    }
+    let rstats: ResourceStats = ResourceStats {
+        peak_rss_median_bytes: rss_med,
+        peak_rss_kib: rss_med.to_f64() / 1024.0,
+        peak_rss_mib: rss_med.to_f64() / 1_048_576.0,
+        peak_rss_min_bytes: rss_min,
+        peak_rss_max_bytes: rss_max,
+        max_rss_kb: rss_max.to_f64() / 1024.0,
+        user_median_ms: user_med_ns.to_f64() / 1_000_000.0,
+        sys_median_ms: sys_med_ns.to_f64() / 1_000_000.0,
+        minor_faults_median: minf_med,
+        major_faults_median: majf_med,
+        voluntary_csw_median: vcsw_med,
+        involuntary_csw_median: icsw_med,
+        page_faults_median: totf_med,
+        rss_probe_samples: rss_nonzero,
+        rss_method: if rss_nonzero > 0u64 { "wait4" } else { "none" },
+    }
+    (tstats, rstats, warnings)
+}

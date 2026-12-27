@@ -1,0 +1,263 @@
+/// Non-200 gRPC response body preservation and non-gRPC HTTP fallback guards.
+namespace grpc;
+
+fn rg_channel(port: u16) -> Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { Status } {
+    let cfg = ChannelConfig.cleartext("127.0.0.1", port)?
+        .with_private_ips()
+        .with_connect_timeout_ms(2_000)
+        .with_default_timeout_ms(5_000)
+    Channel.open(move cfg)?
+}
+
+fn rg_recv_error(mut ch: Channel, receiver: CallReceiver) -> Option<Status>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let _ = Channel.recv(mut ch, receiver)?
+        .None
+    } catch { err => .Some(err) }
+}
+
+test "response guard preserves non-200 grpc body and keeps non-grpc HTTP fallback and wire status" {
+    let limits = EnvelopeLimits.default()
+    let ok = CallState.new(1u32, std.u64.MAX, .Identity, limits, 4, 1_000_000)
+    ok.apply_initial_headers(parse_response_headers([
+        http.H2Field.new(":status", "502"),
+        http.H2Field.new("content-type", "application/grpc"),
+    ])?)?
+    ok.feed_data([0u8, 0u8, 0u8, 0u8, 0u8])?
+    let got = ok.take_message()
+    assert got is .Some(_)
+    match got {
+        .Some(msg) => assert msg.len() == 0,
+        .None => (),
+    }
+    ok.apply_trailers(parse_trailers([http.H2Field.new("grpc-status", "0")])?)
+    match ok.terminal_status() {
+        .Some(st_ok) => assert st_ok.code is .Ok,
+        .None => assert false,
+    }
+
+    let wire = CallState.new(3u32, std.u64.MAX, .Identity, limits, 4, 1_000_000)
+    wire.apply_initial_headers(parse_response_headers([
+        http.H2Field.new(":status", "502"),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+    ])?)?
+    let framed = frame_message(b"kept", .Identity, limits)?
+    wire.feed_data(framed.view_of())?
+    wire.apply_trailers(parse_trailers([
+        http.H2Field.new("grpc-status", "7"),
+        http.H2Field.new("grpc-message", "wire-denied"),
+    ])?)
+    let kept = wire.take_message()
+    assert kept is .Some(_)
+    match kept {
+        .Some(msg) => assert std.bytes.eq(msg.view_of(), b"kept"),
+        .None => (),
+    }
+    match wire.terminal_status() {
+        .Some(st_wire) => assert st_wire.code is .PermissionDenied && st_wire.message == "wire-denied",
+        .None => assert false,
+    }
+
+    let html = CallState.new(5u32, std.u64.MAX, .Identity, limits, 4, 1_000_000)
+    html.apply_initial_headers(parse_response_headers([
+        http.H2Field.new(":status", "502"),
+        http.H2Field.new("content-type", "text/html"),
+    ])?)?
+    html.feed_data([0u8, 0u8, 0u8, 0u8, 0u8])?
+    assert html.take_message() is .None
+    html.apply_end_without_trailers()
+    match html.terminal_status() {
+        .Some(st_html) => assert st_html.code is .Unavailable,
+        .None => assert false,
+    }
+
+    let html_wire = CallState.new(7u32, std.u64.MAX, .Identity, limits, 4, 1_000_000)
+    html_wire.apply_initial_headers(parse_response_headers([
+        http.H2Field.new(":status", "502"),
+        http.H2Field.new("content-type", "text/html"),
+    ])?)?
+    html_wire.feed_data(b"Bad Gateway")?
+    html_wire.apply_trailers(parse_trailers([
+        http.H2Field.new("grpc-status", "7"),
+        http.H2Field.new("grpc-message", "html-wire"),
+    ])?)
+    assert html_wire.take_message() is .None
+    match html_wire.terminal_status() {
+        .Some(st_html_wire) => assert st_html_wire.code is .PermissionDenied && st_html_wire.message == "html-wire",
+        .None => assert false,
+    }
+}
+
+fn rg_h2_value(fields: Vec<http.H2Field>, name: str) -> Option<str> {
+    for f in fields {
+        if f.named(name) { return .Some(std.text.from_utf8_lossy(f.value.view_of())) }
+    }
+    .None
+}
+
+fn rg_fallback_server(listener: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+    match accepted {
+        .None => false,
+        .Some { value: peer } => {
+            let sock: http.H2Socket = try {
+                http.H2Socket.accept(move peer, http.H2Config.streaming())?
+            } catch { _ => return false }
+            let ok: bool = try {
+                let started: u64 = std.sys.Clock.now()
+                let handled: u64 = 0
+                let closed: bool = false
+                while !closed && std.sys.Clock.now() - started < 10_000_000_000 {
+                    let until: u64 = std.sys.Clock.now() + 200_000_000
+                    let polled: Option<http.H2Poll> = try { .Some(sock.poll_stream(until)?) } catch { _ => .None }
+                    let .Some(step) = polled else { closed = true; continue }
+                    match step {
+                        http.H2Poll.Event(ev) => match ev {
+                            http.H2StreamEvent.Headers { stream, headers, .. } => {
+                                let path: str = rg_h2_value(headers, ":path") ?? ""
+                                if path == "/rg/grpc502-ok" {
+                                    let fields: Vec<http.H2Field> = [
+                                        http.H2Field.new(":status", "502"),
+                                        http.H2Field.new("content-type", "application/grpc"),
+                                    ]
+                                    sock.send_headers(stream, move fields, false)?
+                                    sock.send_data(stream, [0u8, 0u8, 0u8, 0u8, 0u8], false)?
+                                    let trailers: Vec<http.H2Field> = [http.H2Field.new("grpc-status", "0")]
+                                    sock.send_trailers(stream, move trailers)?
+                                    sock.flush(http.read_deadline(std.sys.Clock.now(), 2_000))?
+                                    handled += 1
+                                } else if path == "/rg/grpc502-status" {
+                                    let fields: Vec<http.H2Field> = [
+                                        http.H2Field.new(":status", "502"),
+                                        http.H2Field.new("content-type", "application/grpc+proto"),
+                                    ]
+                                    sock.send_headers(stream, move fields, false)?
+                                    let limits = EnvelopeLimits.default()
+                                    let framed = frame_message(b"prefix", .Identity, limits)?
+                                    sock.send_data(stream, framed.view_of(), false)?
+                                    let trailers: Vec<http.H2Field> = [
+                                        http.H2Field.new("grpc-status", "7"),
+                                        http.H2Field.new("grpc-message", "wire-denied"),
+                                    ]
+                                    sock.send_trailers(stream, move trailers)?
+                                    sock.flush(http.read_deadline(std.sys.Clock.now(), 2_000))?
+                                    handled += 1
+                                } else if path == "/rg/html502" {
+                                    let fields: Vec<http.H2Field> = [
+                                        http.H2Field.new(":status", "502"),
+                                        http.H2Field.new("content-type", "text/html"),
+                                    ]
+                                    sock.send_headers(stream, move fields, false)?
+                                    sock.send_data(stream, b"Bad Gateway", true)?
+                                    sock.flush(http.read_deadline(std.sys.Clock.now(), 2_000))?
+                                    handled += 1
+                                } else if path == "/rg/ok" {
+                                    let fields: Vec<http.H2Field> = [
+                                        http.H2Field.new(":status", "200"),
+                                        http.H2Field.new("content-type", "application/grpc+proto"),
+                                    ]
+                                    sock.send_headers(stream, move fields, false)?
+                                    let limits = EnvelopeLimits.default()
+                                    let framed = frame_message(b"after", .Identity, limits)?
+                                    sock.send_data(stream, framed.view_of(), false)?
+                                    let trailers: Vec<http.H2Field> = [http.H2Field.new("grpc-status", "0")]
+                                    sock.send_trailers(stream, move trailers)?
+                                    sock.flush(http.read_deadline(std.sys.Clock.now(), 2_000))?
+                                    handled += 1
+                                }
+                            },
+                            http.H2StreamEvent.Data { .. } => (),
+                            http.H2StreamEvent.Trailers { .. } => (),
+                            http.H2StreamEvent.Reset { .. } => (),
+                            http.H2StreamEvent.Informational { .. } => (),
+                            http.H2StreamEvent.GoAway { .. } => (),
+                        },
+                        http.H2Poll.Progress => (),
+                        http.H2Poll.Timeout => (),
+                        http.H2Poll.Eof => closed = true,
+                    }
+                }
+                handled == 4
+            } catch { _ => false }
+            http.H2Socket.close(move sock)
+            ok
+        },
+    }
+}
+
+fn rg_body(mut ch: Channel) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let p1 = Channel.open_call(mut ch, "/rg/grpc502-ok", CallOptions.default().with_timeout_ms(3_000), .Open)?
+    Channel.send_last(mut ch, p1.0, b"req1")?
+    let got1: Option<Vec<u8>> = Channel.recv(mut ch, p1.1)?
+    let .Some(msg1) = got1 else { fail Status.internal("non-200 grpc message was silently dropped") }
+    if msg1.len() != 0 { fail Status.internal("non-200 grpc empty message changed") }
+    if Channel.recv(mut ch, p1.1)? is .Some(_) { fail Status.internal("non-200 grpc stream returned extra message") }
+    Channel.release(mut ch, p1.1)
+
+    let p2 = Channel.open_call(mut ch, "/rg/grpc502-status", CallOptions.default().with_timeout_ms(3_000), .Open)?
+    Channel.send_last(mut ch, p2.0, b"req2")?
+    let got2: Option<Vec<u8>> = Channel.recv(mut ch, p2.1)?
+    let .Some(msg2) = got2 else { fail Status.internal("non-200 grpc prefix message was silently dropped") }
+    if !std.bytes.eq(msg2.view_of(), b"prefix") { fail Status.internal("non-200 grpc prefix message changed") }
+    match rg_recv_error(mut ch, p2.1) {
+        .Some(st) => if !(st.code is .PermissionDenied) || st.message != "wire-denied" {
+            fail Status.internal("non-200 grpc wire status changed")
+        },
+        .None => fail Status.internal("non-200 grpc wire status did not fail"),
+    }
+    Channel.release(mut ch, p2.1)
+
+    let p3 = Channel.open_call(mut ch, "/rg/html502", CallOptions.default().with_timeout_ms(3_000), .Open)?
+    Channel.send_last(mut ch, p3.0, b"req3")?
+    match rg_recv_error(mut ch, p3.1) {
+        .Some(st) => if !(st.code is .Unavailable) {
+            fail Status.internal("non-grpc HTTP fallback changed")
+        },
+        .None => fail Status.internal("non-grpc HTTP fallback did not fail"),
+    }
+    Channel.release(mut ch, p3.1)
+
+    let p4 = Channel.open_call(mut ch, "/rg/ok", CallOptions.default().with_timeout_ms(3_000), .Open)?
+    Channel.send_last(mut ch, p4.0, b"req4")?
+    let got4: Option<Vec<u8>> = Channel.recv(mut ch, p4.1)?
+    let .Some(msg4) = got4 else { fail Status.internal("follow-up message missing") }
+    if !std.bytes.eq(msg4.view_of(), b"after") { fail Status.internal("follow-up message changed") }
+    if Channel.recv(mut ch, p4.1)? is .Some(_) { fail Status.internal("follow-up returned extra message") }
+    Channel.release(mut ch, p4.1)
+}
+
+fn rg_client(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch_opt: Option<Channel> = try { .Some(rg_channel(port)?) } catch { _ => .None }
+    let .Some(ch) = ch_opt else { return false }
+    let ok: bool = try {
+        rg_body(mut ch)?
+        true
+    } catch { _ => false }
+    Channel.close(move ch)
+    ok
+}
+
+test "response guard preserves live non-200 grpc body and reuses channel after fallback" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                rg_client(port)
+            }
+            let server_ok: bool = rg_fallback_server(listener)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}

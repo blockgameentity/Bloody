@@ -1,0 +1,540 @@
+/// Read-only LLVM IR text inspection, per-unit opt levels, and the verify knob for `cc.blood`.
+namespace blood.emit;
+
+/// Target CPU and feature attributes for LLVM IR `attributes #0` derived from `cc`'s target flags.
+/// `"native"` is resolved to the concrete host CPU (and ordered `-target-feature` list) in
+/// `probe_cc` / `cc_cpu_override_for` and never reaches IR, `libLLVM`, or the LTO linker;
+/// an unresolved `"native"` already falls back to the target default in `emit_llvm_options_at`.
+pub fn emit_target_cpu_attrs(cc: CcIdentity) -> compiler.TargetCpuAttrs {
+    let o = emit_llvm_options(cc)
+    if std.text.trim(o.triple) == "" { return compiler.TargetCpuAttrs {} }
+    compiler.TargetCpuAttrs { cpu: o.cpu, features: o.features }
+}
+
+/// The optimization level one planned shard compiles at. A plain Release plan asks `cc` for `-O3`
+/// on both in-process libLLVM and clang (`emit_cc_digest_libllvm_resolved`); an explicit `--opt`
+/// overrides that level in `cc.flags`, and every hot `shard_*` and `rt` keeps it while libLLVM
+/// spends the pipeline only where it can change hot code:
+///
+/// - `ConstShard`s carry typed `EmitRow` globals, typedefs and no function at all
+///   (`emit_render_const_shard`), so `-O0` writes the same data without a pass pipeline.
+/// - The `stage_ids` unit holds one constant record and a one-line `hidden` accessor
+///   (`render_stage_ids_ll`), so `-O0` writes the same bytes without a pass pipeline.
+/// - Under `-Os`/`-Oz` ([[libllvm_level_is_size]]), every remaining unit — including `entry`,
+///   `glue_shard_*`, and all-cold `shard_*` — keeps `o.level` so cold and glue code also shrinks
+///   instead of falling back to [[LIBLLVM_LEVEL_COLD]] (`CodeGenLevelNone`) or `-O1`.
+/// - Otherwise, the `EntryShard` holds `@main`, the fail printers and the `.blood` metadata a program
+///   reads once at startup, so it takes [[LIBLLVM_LEVEL_COLD]]'s minimal pipeline.
+/// - Otherwise, a `FnShard` whose every defined body is a cold path ([[emit_ir_all_cold]]) runs at most
+///   once and is never inlined into a hot caller, so it takes [[LIBLLVM_LEVEL_COLD]] too.
+/// - Otherwise, a `glue_shard_*` holds the out-of-line `weak_odr` drop, retain and copy-on-write glue
+///   every function shard hoisted: small, branchy helpers `-O2`/`-O3`'s loop and vector passes have
+///   nothing to do for, yet they run on every hot path, so they compile at `-O1`, never the cold tier.
+///
+/// Every other unit (a `shard_*` with one hot body, `rt`) keeps the plan's level, and every clang backend (whose flags are the user's own
+/// compiler choice) and every `Test`/`Dev` plan (already `-O0`) keeps the level `cc.flags` names.
+///
+/// The level is a pure function of the unit, and the whole tiering rule is named by
+/// `LIBLLVM_RECIPE`, which every object key and receipt folds in through `cc` (`emit_obj_key`,
+/// `cc_identity_digest`, `Key.ShardObj.cc_digest`): a recipe change moves every key, so an object
+/// or receipt compiled under another tiering rule can never be reused. Two shards that emitted the
+/// same IR text at different tiers would share one object, which cannot happen — a data shard's IR
+/// defines no function and a code shard's tier follows its definitions — and would only ever cost a
+/// tier, never correctness.
+pub fn emit_unit_opt_level(u: EmittedUnit, cc: CcIdentity) -> i32 {
+    let o = emit_llvm_options(cc)
+    if !(cc.backend is CcBackend.LibLlvm) || o.level <= 0 { return o.level }
+    if std.text.starts_with(u.name, "const_shard_") { return 0 }
+    if u.name == "stage_ids" { return 0 }
+    if libllvm_level_is_size(o.level) { return o.level }
+    if u.name == "entry" { return LIBLLVM_LEVEL_COLD }
+    if std.text.starts_with(u.name, "glue_shard_") { return 1 }
+    if std.text.starts_with(u.name, "shard_") && emit_ir_all_cold(u.ir) { return LIBLLVM_LEVEL_COLD }
+    o.level
+}
+
+/// Whether every function `ir` defines is a cold path: a symbol in `compiler.cold_symbol`'s
+/// own prefix table (`lint`, `rewrite`, `print`, `diag`, `lsp`, `find`, `drive.cli*`, ...), or a body
+/// carrying LLVM's `cold` function attribute ([[emit_define_is_cold]]). A module that
+/// defines nothing is never cold here: a function-less shard is data, judged by its own rule. One
+/// hot body, an unreadable symbol or a quoted name answers `false`, so a misread definition only
+/// ever keeps a shard at the plan's level, never lowers a hot one into the cold tier.
+///
+/// Definitions the shard does not own are not its bodies and never decide its tier
+/// ([[emit_define_is_borrowed]]): an `available_externally` leaf copy emits no code, a
+/// `linkonce_odr` or `weak_odr` glue body is the twin of a `glue_shard_*` helper, and a
+/// `private` body, an `internal` `@__blood_*`/`@blood_*`/`@__b2_*` helper or a `hidden`
+/// `@__blood_*`/`@__b2_*` one is runtime support every shard may carry. A module that defines only
+/// such bodies still answers `false`.
+pub fn emit_ir_all_cold(ir: str) -> bool {
+    let any: bool = false
+    let i: u64 = emit_ir_next_define(ir, 0u64)
+    while i < ir.len {
+        let eol = emit_ir_line_end(ir, i)
+        if !emit_define_is_borrowed(ir, i, eol) {
+            if !emit_define_is_cold(ir, i, eol) { return false }
+            any = true
+        }
+        i = emit_ir_next_define(ir, eol + 1u64)
+    }
+    any
+}
+
+/// The start of the first line at or after the line start `from` that opens with `define `, or
+/// `ir.len` when none does: one vector search for `\ndefine ` jumps every type, declaration,
+/// global and body line between two definitions, where a line-by-line walk read each byte of a
+/// shard's whole IR once per tier question ([[emit_unit_opt_level]]).
+priv fn emit_ir_next_define(ir: str, from: u64) -> u64 {
+    if from >= ir.len { return ir.len }
+    if std.text.matches_at(ir, from, "define ") { return from }
+    if std.text.find_sub_in(ir, from, ir.len, "\ndefine ") is .Some(at) { at + 1u64 } else { ir.len }
+}
+
+/// Whether the `define` line spanning `from..to` is a body its shard carries but does not own: an
+/// `available_externally`, `linkonce_odr`, `weak_odr` or `private` definition, an `internal` one
+/// whose symbol is a compiler helper (`@__blood_*`, `@blood_*`, `@__b2_*`), or a `hidden` runtime
+/// entry (`@__blood_*`, `@__b2_*`, such as `@__blood_dev_check`). A Blood function's symbol is
+/// `@blood$...` (`$`, never `_`), and a shard-private one is also `internal`, so only these helper
+/// prefixes let an `internal` or `hidden` body go unjudged.
+priv fn emit_define_is_borrowed(ir: str, from: u64, to: u64) -> bool {
+    if std.text.matches_at(ir, from, "define available_externally ") || std.text.matches_at(ir, from, "define linkonce_odr ") { return true }
+    if std.text.matches_at(ir, from, "define weak_odr ") || std.text.matches_at(ir, from, "define private ") { return true }
+    let at = emit_define_at(ir, from, to)
+    if at >= to { return false }
+    let helper = std.text.matches_at(ir, at, "@__blood_") || std.text.matches_at(ir, at, "@__b2_")
+    if std.text.matches_at(ir, from, "define internal ") { return helper || std.text.matches_at(ir, at, "@blood_") }
+    std.text.matches_at(ir, from, "define hidden ") && helper
+}
+
+/// The byte index of the first `@` (the defined symbol) on the line spanning `from..to`, or `to`.
+priv fn emit_define_at(ir: str, from: u64, to: u64) -> u64 {
+    for i: u64 in from..to { if ir.byte(i) == 64u8 { break i } } else { to }
+}
+
+/// The `@symbol` the `define` line spanning `from..to` names, up to `(` or the first space, or
+/// `""` when the line names none.
+priv fn emit_define_symbol(ir: str, from: u64, to: u64) -> str {
+    let at = emit_define_at(ir, from, to)
+    if at >= to { return "" }
+    let end = for i: u64 in at..to { let b = ir.byte(i); if b == 40u8 || b == 32u8 { break i } } else { to }
+    ir[at..end].clone()
+}
+
+/// The first function `ir` defines and owns that is not a cold path, or `""` when every owned
+/// body is cold or `ir` owns none: the body that holds a shard at the plan's level, read by the same rules
+/// as [[emit_ir_all_cold]]. Only `BLOOD_LIBLLVM_TRACE=1` asks (`libllvm_trace_summary`).
+pub fn emit_ir_first_hot_symbol(ir: str) -> str {
+    let i: u64 = emit_ir_next_define(ir, 0u64)
+    while i < ir.len {
+        let eol = emit_ir_line_end(ir, i)
+        if !emit_define_is_borrowed(ir, i, eol) && !emit_define_is_cold(ir, i, eol) {
+            return emit_define_symbol(ir, i, eol)
+        }
+        i = emit_ir_next_define(ir, eol + 1u64)
+    }
+    ""
+}
+
+/// The byte index of the newline ending the line at `from`, or `ir.len` ([[std.text.find_byte_in]]'s
+/// vector search, not a byte-at-a-time loop).
+priv fn emit_ir_line_end(ir: str, from: u64) -> u64 {
+    if from >= ir.len { return ir.len }
+    std.text.find_byte_in(ir, from, ir.len, '\n')
+}
+
+/// Whether the `define` line spanning `from..to` is a cold path: it carries LLVM's `cold` function
+/// attribute ([[emit_define_has_cold_attr]]), or its unquoted `@blood$<label>$<rest>` symbol names
+/// a cold namespace in `compiler.cold_symbol` (including K2's sanitized `blood_` package prefix,
+/// without altering linker spellings). A shard-private `@blood$priv.<stem>.<label>$<rest>` drops
+/// its `priv.<stem>.` first, matching `emit_direct_is_cold_label`; a `priv.<stem>` with no dot,
+/// a symbol with no closing `$`, or a quoted `@"..."` name is never cold by its name.
+priv fn emit_define_is_cold(ir: str, from: u64, to: u64) -> bool {
+    if emit_define_has_cold_attr(ir, from, to) { return true }
+    compiler.cold_symbol(emit_define_symbol(ir, from, to))
+}
+
+/// Byte offset of the first unquoted `;` in `ir[from..to]`, or `to` when none is present. LLVM IR
+/// escapes quotes inside string literals as `\22`, so toggling on `"` stays exact.
+priv fn emit_ir_code_end(ir: str, from: u64, to: u64) -> u64 {
+    if std.text.find_byte_in(ir, from, to, ';') >= to { return to }
+    let quoted = false
+    for i in from..to {
+        let b = ir.byte(i)
+        if b == '"' {
+            quoted = !quoted
+        } else if !quoted && b == ';' {
+            return i
+        }
+    }
+    to
+}
+
+/// The function-attribute span `(start, end)` on a `define` line `from..to` — strictly after the
+/// parameter list's closing `)` and before the body's `{` or a line-ending `;` comment — skipping
+/// nested `()` and `"..."` strings. Returns `.None` if the parameter list never closes or is
+/// unbalanced before `{`/`;`. Shared by [[emit_define_has_cold_attr]] and
+/// [[emit_ir_strip_size_define_attrs]].
+priv fn emit_define_attr_span(ir: str, from: u64, to: u64) -> Option<(u64, u64)> {
+    let depth = 0u64
+    let closed = false
+    let quoted = false
+    let start = 0u64
+    let at = emit_define_at(ir, from, to)
+    let end = emit_ir_code_end(ir, at, to)
+    for i in at..end {
+        let b = ir.byte(i)
+        if quoted {
+            if b == '"' { quoted = false }
+        } else if b == '"' {
+            quoted = true
+        } else if b == '(' {
+            depth = depth + 1u64
+        } else if b == ')' {
+            if depth == 0u64 { return .None }
+            depth = depth - 1u64
+            if depth == 0u64 && !closed {
+                closed = true
+                start = i + 1u64
+            }
+        } else if depth == 0u64 && b == '{' {
+            return if closed { .Some((start, i)) } else { .None }
+        }
+    }
+    if closed && depth == 0u64 { .Some((start, end)) } else { .None }
+}
+
+/// Whether the `define` line spanning `from..to` carries LLVM's `cold` function attribute: the
+/// word `cold` after the parameter list's closing `)` and before the body's `{`, a line-ending
+/// `;` comment, or the line's end (`define ... (...) cold noinline #0 {`). Parentheses nest
+/// (`dereferenceable(8)`, `memory(none)`) and `"..."` strings are skipped, so no parameter
+/// attribute, quoted name, string attribute, or `;` comment reads as one, and a line whose
+/// parameter list never closes is not cold.
+priv fn emit_define_has_cold_attr(ir: str, from: u64, to: u64) -> bool {
+    let .Some((s, e)) = emit_define_attr_span(ir, from, to) else { return false }
+    emit_attr_group_has_token(ir, s, e, "cold")
+}
+
+priv const EMIT_ATTR0_PREFIX: str = "attributes #0 = { "
+priv const EMIT_ATTR6_PREFIX: str = "attributes #6 = { "
+
+priv fn emit_ir_next_attr_prefix(ir: str, from: u64, prefix: str, nl_prefix: str) -> u64 {
+    if from >= ir.len() { return ir.len() }
+    if (from == 0 || ir.byte(from - 1) == 10) && std.text.matches_at(ir, from, prefix) {
+        return from
+    }
+    if std.text.find_sub_in(ir, from, ir.len(), nl_prefix) is .Some(at) {
+        at + 1
+    } else {
+        ir.len()
+    }
+}
+
+/// `(offset, prefix_len)` of the first module-level line at or after `from` opening with
+/// [[EMIT_ATTR0_PREFIX]] or [[EMIT_ATTR6_PREFIX]] (guarded `+pclmul` twins), or `(ir.len(), 0)`
+/// when none does. Requiring offset 0 or `'\n'` prevents matching inside quoted IR string literals.
+priv fn emit_ir_next_size_attr(ir: str, from: u64) -> (u64, u64) {
+    let a0 = emit_ir_next_attr_prefix(ir, from, EMIT_ATTR0_PREFIX, "\nattributes #0 = { ")
+    let a6 = emit_ir_next_attr_prefix(ir, from, EMIT_ATTR6_PREFIX, "\nattributes #6 = { ")
+    if a0 <= a6 {
+        (a0, if a0 < ir.len() { EMIT_ATTR0_PREFIX.len() } else { 0 })
+    } else {
+        (a6, if a6 < ir.len() { EMIT_ATTR6_PREFIX.len() } else { 0 })
+    }
+}
+
+priv fn emit_is_hspace(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// Byte offset of the first occurrence of `tok` in `ir[from..to]` as a top-level (depth-0),
+/// unquoted, space- or tab-delimited attribute token, or `.None`.
+priv fn emit_attr_find_token(ir: str, from: u64, to: u64, tok: str) -> Option<u64> {
+    let quoted = false
+    let depth = 0u64
+    for i in from..to {
+        let b = ir.byte(i)
+        if quoted {
+            if b == '"' { quoted = false }
+        } else if b == '"' {
+            quoted = true
+        } else if b == '(' {
+            depth = depth + 1u64
+        } else if b == ')' {
+            if depth > 0u64 { depth = depth - 1u64 }
+        } else if depth == 0u64 && (i == from || emit_is_hspace(ir.byte(i - 1u64))) && i + tok.len() <= to && std.text.matches_at(ir, i, tok) {
+            let after = i + tok.len()
+            if after == to || emit_is_hspace(ir.byte(after)) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Whether the attribute span `ir[from..to]` contains `tok` as a top-level, unquoted,
+/// space- or tab-delimited attribute token.
+priv fn emit_attr_group_has_token(ir: str, from: u64, to: u64, tok: str) -> bool {
+    emit_attr_find_token(ir, from, to, tok) is .Some(_)
+}
+
+@derive(Copy)
+priv enum SizeTier { OptSize, MinSize }
+
+/// Strips call-site `) alwaysinline` hints on `call fastcc` lines before any unquoted `;` comment
+/// (large-switch arms on both tiers, plus loop-site `@__blood_sso_pack` calls under `.MinSize`
+/// where its `#0` definition also drops `alwaysinline`), leaving comments, `define` lines, and
+/// every other line untouched.
+priv fn emit_ir_strip_call_alwaysinline(ir: str, tier: SizeTier) -> str {
+    let needle = ") alwaysinline"
+    if !ir.contains(needle) { return ir.clone() }
+    let out: std.text.Builder = std.text.Builder.new()
+    let changed: bool = false
+    let copied: u64 = 0u64
+    let pos: u64 = 0u64
+    let n = ir.len
+    while pos < n {
+        let eol = emit_ir_line_end(ir, pos)
+        if eol > pos + 14u64 && ir.byte(pos) == 32u8 && ir.byte(pos + 1u64) == 32u8 {
+            let code_end = emit_ir_code_end(ir, pos, eol)
+            let code = ir[pos..code_end]
+            let keeps_sso = tier is .OptSize && code.contains("@__blood_sso_pack(")
+            if code.contains("call fastcc ") && !keeps_sso {
+                let p = std.text.find_byte_in(ir, pos, code_end, ')')
+                while p < code_end {
+                    if p + needle.len() <= code_end && std.text.matches_at(ir, p, needle) {
+                        let drop_start = p + 1u64
+                        let drop_end = p + needle.len()
+                        let after_ok = drop_end == code_end
+                            || ir.byte(drop_end) == ','
+                            || ir.byte(drop_end) == ' '
+                            || ir.byte(drop_end) == '\r'
+                        if after_ok {
+                            if !changed {
+                                out.reserve(n)
+                                changed = true
+                            }
+                            out.push_str_range(ir, copied, drop_start - copied)
+                            copied = drop_end
+                            break
+                        }
+                    }
+                    p = std.text.find_byte_in(ir, p + 1u64, code_end, ')')
+                }
+            }
+        }
+        if eol >= n { break }
+        pos = eol + 1u64
+    }
+    if !changed { return ir.clone() }
+    out.push_str_range(ir, copied, n - copied)
+    std.text.Builder.finish(move out)
+}
+
+priv const EMIT_INLINEHINT_TOK: str = "inlinehint"
+priv const EMIT_ALWAYSINLINE_TOK: str = "alwaysinline"
+priv const EMIT_ALIGN_TOK: str = "align"
+priv const EMIT_LOOP_ALIGN_VAL: str = "64"
+
+@derive(Copy)
+priv enum SizeDefineStrip.Inline { Keep, HintOnly, HintAndAlways }
+
+@derive(Copy)
+priv enum SizeDefineStrip.Align { Keep, Align64 }
+
+@derive(Copy)
+priv struct SizeDefineStrip {
+    priv inline: SizeDefineStrip.Inline,
+    priv align: SizeDefineStrip.Align,
+}
+
+priv fn emit_attr_token_span(ir: str, from: u64, to: u64, tok: str) -> Option<(u64, u64)> {
+    let hit = emit_attr_find_token(ir, from, to, tok)?
+    .Some((hit, hit + tok.len()))
+}
+
+priv fn emit_attr_earlier_cut(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => if x.0 <= y.0 { .Some(x) } else { .Some(y) }
+        (.Some(x), .None) => .Some(x)
+        (.None, .Some(y)) => .Some(y)
+        (.None, .None) => .None
+    }
+}
+
+/// End offset of a trailing `64` alignment operand after `align` (separated by one or more spaces
+/// or tabs, and terminated by `to` or horizontal whitespace), or `.None`.
+priv fn emit_attr_align64_end(ir: str, after_align: u64, to: u64) -> Option<u64> {
+    let p = after_align
+    while p < to && emit_is_hspace(ir.byte(p)) { p += 1 }
+    if p == after_align || p + EMIT_LOOP_ALIGN_VAL.len() > to
+        || !std.text.matches_at(ir, p, EMIT_LOOP_ALIGN_VAL)
+    {
+        return .None
+    }
+    let end = p + EMIT_LOOP_ALIGN_VAL.len()
+    if end == to || emit_is_hspace(ir.byte(end)) { .Some(end) } else { .None }
+}
+
+/// Byte range `(start, end)` of the first top-level (depth-0), unquoted `align 64` pair in
+/// `ir[from..to]`, or `.None`.
+priv fn emit_attr_find_align64(ir: str, from: u64, to: u64) -> Option<(u64, u64)> {
+    let cur = from
+    while cur < to {
+        let .Some(hit) = emit_attr_find_token(ir, cur, to, EMIT_ALIGN_TOK) else { return .None }
+        let after = hit + EMIT_ALIGN_TOK.len()
+        if emit_attr_align64_end(ir, after, to) is .Some(end) { return .Some((hit, end)) }
+        cur = after
+    }
+    .None
+}
+
+/// Byte range `(start, end)` of the next strippable size-tier `define` attribute in `ir[from..to]`
+/// at paren depth 0 outside `"..."` strings, or `.None`.
+priv fn emit_attr_next_size_cut(
+    ir: str,
+    from: u64,
+    to: u64,
+    mode: SizeDefineStrip,
+) -> Option<(u64, u64)> {
+    let hint: Option<(u64, u64)> = match mode.inline {
+        .HintOnly | .HintAndAlways => emit_attr_token_span(ir, from, to, EMIT_INLINEHINT_TOK)
+        .Keep => .None
+    }
+    let always: Option<(u64, u64)> = match mode.inline {
+        .HintAndAlways => emit_attr_token_span(ir, from, to, EMIT_ALWAYSINLINE_TOK)
+        .Keep | .HintOnly => .None
+    }
+    let aln: Option<(u64, u64)> = match mode.align {
+        .Align64 => emit_attr_find_align64(ir, from, to)
+        .Keep => .None
+    }
+    emit_attr_earlier_cut(emit_attr_earlier_cut(hint, always), aln)
+}
+
+/// Strip speed-only function-header attributes from module-level `define` lines (excluding
+/// headers carrying inline `optnone`) for `-Os`/`-Oz` compilation:
+/// - `inlinehint` on attribute groups `#0` and `#6` (guarded `+pclmul` twins), so LLVM's size-cost
+///   model governs hinted inlining. (On `-Os`, LLVM treats `inlinehint` as raising the inlining
+///   threshold above `optsize`; on `-Oz`, `minsize` already suppresses `inlinehint`.)
+/// - `alwaysinline` on attribute groups `#0` and `#6` under `.MinSize` (`-Oz`) only, so forced
+///   inlining (from `@inline(always)`, `InlineAttr.Auto`, `@__blood_sso_pack`, and `#0` glue)
+///   yields to `minsize`. `.OptSize` (`-Os`) keeps `define ... alwaysinline`, and both tiers keep
+///   `noinline` and specialized target-feature groups such as `#3`/`#4` SIMD and crypto helpers.
+/// - `align 64` (loop fetch-line padding added by IR emission; Blood has no source-level function
+///   `@align`) across all attribute groups, including `#3` and target-feature groups, leaving
+///   parameter/return attributes, globals, `alloca`/`load`/`store`, and non-64 alignments intact.
+priv fn emit_ir_strip_size_define_attrs(ir: str, tier: SizeTier) -> str {
+    let has_hint = ir.contains(EMIT_INLINEHINT_TOK)
+    let has_always = tier is .MinSize && ir.contains(EMIT_ALWAYSINLINE_TOK)
+    let has_align = ir.contains("align 64") || ir.contains("align\t") || ir.contains("align  ")
+    if !has_hint && !has_always && !has_align { return ir.clone() }
+    let out = std.text.Builder.new()
+    let changed = false
+    let copied = 0u64
+    let at = emit_ir_next_define(ir, 0)
+    while at < ir.len() {
+        let eol = emit_ir_line_end(ir, at)
+        if emit_define_attr_span(ir, at, eol) is .Some((span_s, span_e))
+            && !emit_attr_group_has_token(ir, span_s, span_e, "optnone")
+        {
+            let is_size_group = (has_hint || has_always)
+                && (emit_attr_group_has_token(ir, span_s, span_e, "#0")
+                    || emit_attr_group_has_token(ir, span_s, span_e, "#6"))
+            let inline_mode: SizeDefineStrip.Inline = if !is_size_group {
+                .Keep
+            } else if has_always {
+                .HintAndAlways
+            } else {
+                .HintOnly
+            }
+            let align_mode: SizeDefineStrip.Align = if has_align { .Align64 } else { .Keep }
+            if !(inline_mode is .Keep && align_mode is .Keep) {
+                let sm = SizeDefineStrip { inline: inline_mode, align: align_mode }
+                let cur = span_s
+                while cur < span_e {
+                    let .Some((hit_s, hit_e)) = emit_attr_next_size_cut(ir, cur, span_e, sm) else {
+                        break
+                    }
+                    let cut_s = hit_s
+                    let cut_e = hit_e
+                    if cut_e < span_e && emit_is_hspace(ir.byte(cut_e)) {
+                        cut_e += 1
+                    } else if cut_s > span_s && cut_s > copied
+                        && emit_is_hspace(ir.byte(cut_s - 1))
+                    {
+                        cut_s -= 1
+                    }
+                    if !changed {
+                        out.reserve(ir.len())
+                        changed = true
+                    }
+                    out.push_str_range(ir, copied, cut_s - copied)
+                    copied = cut_e
+                    cur = cut_e
+                }
+            }
+        }
+        if eol >= ir.len() { break }
+        at = emit_ir_next_define(ir, eol + 1)
+    }
+    if !changed { return ir.clone() }
+    out.push_str_range(ir, copied, ir.len() - copied)
+    std.text.Builder.finish(move out)
+}
+
+/// Recipe suffix folded into both libLLVM and Clang `CcIdentity.version` on `-Os`/`-Oz` builds so
+/// changes to [[emit_ir_with_size_attr]] invalidate cached size-tier objects on every backend
+/// without churning `-O0`..`-O3` keys.
+priv const EMIT_SIZE_RECIPE: str = "s6"
+
+/// Return `ir` with `optsize` (for [[LIBLLVM_LEVEL_OS]]) or both `minsize` and `optsize` (for
+/// [[LIBLLVM_LEVEL_OZ]], matching Clang's C frontend) inserted into every module-level
+/// `attributes #0 = { ... }` and `attributes #6 = { ... }` group without `optnone`, skipping any
+/// attribute already present in that group, with call-site `alwaysinline`
+/// stripped from `call fastcc` instructions (preserving `@__blood_sso_pack` on `-Os`, stripping it
+/// on `-Oz`), with `inlinehint` stripped from `#0` and `#6` `define` headers (plus `alwaysinline`
+/// on `-Oz`), and with `align 64` stripped from `define` headers across all attribute groups when
+/// no inline `optnone` is present (leaving `-Os` `define ... alwaysinline`, target-feature groups
+/// such as `#3`/`#4`, `noinline`, `optnone`, `attributes #1`, non-64 alignments,
+/// parameter/return/data `align 64`, and non-size levels unchanged). Compiling `.ll` input with
+/// `-Os`/`-Oz` (via Clang or libLLVM) does not stamp `optsize`/`minsize` automatically the way the
+/// C frontend does; patching right before compilation leaves cached rendered IR and `-O0`..`-O3`
+/// object keys untouched, and is idempotent.
+pub fn emit_ir_with_size_attr(ir: str, level: i32) -> str {
+    if !libllvm_level_is_size(level) { return ir.clone() }
+    let tier: SizeTier = if level == LIBLLVM_LEVEL_OS { .OptSize } else { .MinSize }
+    let no_call = emit_ir_strip_call_alwaysinline(ir, tier)
+    let stripped = emit_ir_strip_size_define_attrs(no_call, tier)
+    let want_minsize: bool = tier is .MinSize
+    let out: std.text.Builder = std.text.Builder.new()
+    let changed: bool = false
+    let copied: u64 = 0u64
+    let (at, prefix_len) = emit_ir_next_size_attr(stripped, 0)
+    while at < stripped.len() {
+        let body_start = at + prefix_len
+        let eol = emit_ir_line_end(stripped, body_start)
+        let close = std.text.find_byte_in(stripped, body_start, eol, '}')
+        if close < eol && !emit_attr_group_has_token(stripped, body_start, close, "optnone") {
+            let add_min = want_minsize && !emit_attr_group_has_token(stripped, body_start, close, "minsize")
+            let add_opt = !emit_attr_group_has_token(stripped, body_start, close, "optsize")
+            if add_min || add_opt {
+                if !changed {
+                    out.reserve(stripped.len + 24u64)
+                    changed = true
+                }
+                out.push_str_range(stripped, copied, body_start - copied)
+                if add_min { out.push_str("minsize ") }
+                if add_opt { out.push_str("optsize ") }
+                copied = body_start
+            }
+        }
+        if eol >= stripped.len { break }
+        let next_hit = emit_ir_next_size_attr(stripped, eol + 1)
+        at = next_hit.0
+        prefix_len = next_hit.1
+    }
+    if !changed { return stripped }
+    out.push_str_range(stripped, copied, stripped.len - copied)
+    std.text.Builder.finish(move out)
+}
+
+/// `BLOOD_VERIFY` in `1`/`full`/`dirty`: keep LLVM's module verifier on a Release libLLVM compile.
+priv fn verify_knob_on() -> bool {
+    !(provide { std.os.Libc } { blood.drive_core.VerifyMode.from_env() } is blood.drive_core.VerifyMode.Remember)
+}

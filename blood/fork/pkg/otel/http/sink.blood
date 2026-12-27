@@ -1,0 +1,929 @@
+/// Async-batched OTLP/HTTP `std.Log` sink (`LogSink`), bounded `Queue`, and scoped worker.
+namespace otel.http
+
+/// Configuration for `LogSink`, `drain_once`, `run_worker`, and `with_worker`.
+/// `logs` and `traces` carry independent transport configs (both default to
+/// `.Base("http://127.0.0.1:4318")`, resolving to `/v1/logs` and `/v1/traces`).
+/// `logs.protocol` must be `.Protobuf` (`.Json` is rejected with `Error.UnsupportedProtocol`);
+/// `traces.protocol` accepts both `.Protobuf` and `.Json`. Each retry backoff sleep is capped
+/// at 30 s and sliced into 50 ms steps to observe shutdown promptly.
+@derive(std.Show)
+pub struct LogSink.Config {
+    pub service_name: str = "blood",
+    pub min_level: std.log.Level = .Info,
+    pub max_queue: u64 = 4096,
+    pub batch_size: u64 = 256,
+    pub flush_interval: std.time.Duration = std.time.millis(1_000),
+    pub shutdown_timeout: std.time.Duration = std.time.millis(2_000),
+    pub logs: Config = Config {},
+    pub traces: Config = Config {},
+}
+
+/// Loads and validates `LogSink.Config` from standard OpenTelemetry environment variables plus
+/// `OTEL_SERVICE_NAME` (OWS-trimmed; non-empty overrides `default_service`). `logs` reads
+/// `OTEL_EXPORTER_OTLP_LOGS_*` falling back to `OTEL_EXPORTER_OTLP_*` (never `TRACES_*`), and
+/// `traces` reads `OTEL_EXPORTER_OTLP_TRACES_*` falling back to `OTEL_EXPORTER_OTLP_*` (never
+/// `LOGS_*`).
+pub fn LogSink.Config.from_env(
+    default_service: str = "blood",
+) -> LogSink.Config needs { std.sys.Env } fails { otel.Error, Error } {
+    let logs_cfg: Config = config_from_env_unvalidated(.Logs)?
+    let traces_cfg: Config = config_from_env_unvalidated(.Traces)?
+    let service_name: str = match read_env_ows("OTEL_SERVICE_NAME") {
+        .Some(name) => name,
+        .None => default_service.clone(),
+    }
+    let cfg: LogSink.Config = LogSink.Config {
+        service_name: move service_name,
+        logs: move logs_cfg,
+        traces: move traces_cfg,
+    }
+    cfg.validate()?
+    cfg
+}
+
+/// Validates queue/batch capacities, sink durations, protobuf-only `logs.protocol`, and both
+/// `config.logs` and `config.traces`.
+pub fn LogSink.Config.validate(config: LogSink.Config) fails { Error } {
+    if config.max_queue == 0u64 { fail Error.InvalidQueueCapacity }
+    if config.batch_size == 0u64 { fail Error.InvalidBatchSize }
+    if config.flush_interval.ns <= 0i64 { fail Error.InvalidDuration { field: "flush_interval" } }
+    if config.shutdown_timeout.ns < 0i64 { fail Error.InvalidDuration { field: "shutdown_timeout" } }
+    if config.logs.protocol is .Json { fail Error.UnsupportedProtocol }
+    config.logs.validate()?
+    config.traces.validate()?
+}
+
+/// Returns an `http.ClientFetchConfig` enabling cleartext HTTP and private IPs only when **both**
+/// `config.logs.endpoint` and `config.traces.endpoint` are the cleartext IPv4 loopback literal
+/// `127.0.0.1` (see `Config.client_fetch_config`). Fails closed to the default policy on mixed
+/// loopback and remote destinations. Widens `allow_http` / `allow_private_ips` **scope-wide**
+/// for that `ClientFetch` layer, so keep it dedicated to OTLP or shadow it with
+/// `http.Client.Live` inside `body` for outbound application calls.
+pub fn LogSink.Config.client_fetch_config(config: LogSink.Config) -> http.ClientFetchConfig {
+    fetch_config_for_loopback(
+        endpoint_is_loopback(config.logs.endpoint) && endpoint_is_loopback(config.traces.endpoint),
+    )
+}
+
+priv fn clone_sink_config(config: LogSink.Config) -> LogSink.Config {
+    LogSink.Config {
+        service_name: config.service_name.clone(),
+        min_level: config.min_level,
+        max_queue: config.max_queue,
+        batch_size: config.batch_size,
+        flush_interval: config.flush_interval,
+        shutdown_timeout: config.shutdown_timeout,
+        logs: clone_http_config(config.logs),
+        traces: clone_http_config(config.traces),
+    }
+}
+
+priv fn duration_ns_or_zero(d: std.time.Duration) -> u64 {
+    if d.ns <= 0i64 { 0u64 } else { d.ns.to_u64() }
+}
+
+priv struct QueuedSpan {
+    priv record: log.OwnedRecord,
+    priv parent_is_remote: bool,
+}
+
+/// One queued signal: an event log record or a completed span.
+priv enum Item {
+    Log(log.OwnedRecord),
+    Span(QueuedSpan),
+}
+
+priv struct QueueStats {
+    priv dropped: u64 = 0u64,
+    priv failed: u64 = 0u64,
+    priv last_error: Option<str> = .None,
+    priv close_deadline_ns: Option<u64> = .None,
+}
+
+/// Shared bounded export queue handle (structurally linear via `Channel` and `Shared`;
+/// consume with `close`).
+pub struct Queue {
+    priv ch: std.sync.Channel<Item>,
+    priv cap: u64,
+    priv stats: std.sync.Shared<std.sync.Mutex<QueueStats>>,
+}
+
+/// Creates a bounded queue. Fails with `Error.InvalidQueueCapacity` when `capacity == 0`.
+pub fn Queue.new(capacity: u64 = 4096) -> Queue fails { Error } {
+    if capacity == 0u64 { fail Error.InvalidQueueCapacity }
+    Queue {
+        ch: std.sync.Channel.new<Item>(capacity),
+        cap: capacity,
+        stats: std.sync.Shared.new_mutex<QueueStats>(QueueStats {}),
+    }
+}
+
+/// Configured queue capacity.
+pub fn Queue.capacity(q: Queue) -> u64 { q.cap }
+
+/// Number of items currently queued.
+pub fn Queue.len(q: Queue) -> u64 { q.ch.len() }
+
+/// Whether the queue is closed to new enqueues.
+pub fn Queue.is_closed(q: Queue) -> bool { q.ch.is_closed() }
+
+/// Records dropped at enqueue because the queue was full or closed.
+pub fn Queue.dropped(q: Queue) -> u64 {
+    std.sync.Shared.with_mutex<QueueStats, u64>(q.stats) { mut st => st.dropped }
+}
+
+/// Records whose HTTP export failed after retries, on partial rejection, or on invalid config.
+pub fn Queue.failed(q: Queue) -> u64 {
+    std.sync.Shared.with_mutex<QueueStats, u64>(q.stats) { mut st => st.failed }
+}
+
+/// Last concise export failure message, or `.None`. Never contains header values or URLs.
+pub fn Queue.last_error(q: Queue) -> Option<str> {
+    std.sync.Shared.with_mutex<QueueStats, Option<str>>(q.stats) { mut st =>
+        match st.last_error {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
+    }
+}
+
+/// Closes the queue without consuming the handle so callers can still inspect counters.
+pub fn Queue.shutdown(q: Queue) {
+    if !q.ch.is_closed() { q.ch.close() }
+}
+
+/// Closes and releases the queue, draining its linear channel payload.
+pub fn Queue.close(move q: Queue) {
+    let Queue { ch, stats, .. } = move q
+    if !ch.is_closed() { ch.close() }
+    let _ = std.sync.Channel.into_vec<Item>(move ch)
+    std.sync.Shared.release_mutex<QueueStats>(move stats)
+}
+
+priv fn queue_push(q: Queue, move item: Item) {
+    match q.ch.try_send(move item) {
+        .Ok(_) => (),
+        .Err(_) => {
+            std.sync.Shared.with_mutex<QueueStats, ()>(q.stats) { mut st => st.dropped += 1u64 }
+        },
+    }
+}
+
+priv fn queue_pop(q: Queue) -> Option<Item> {
+    match q.ch.try_recv() {
+        .Ok(item) => .Some(move item),
+        .Err(_) => .None,
+    }
+}
+
+priv fn queue_recv_timeout(q: Queue, timeout_ns: u64) -> Result<Item, std.sync.RecvTimeoutError> {
+    q.ch.recv_timeout(timeout_ns)
+}
+
+priv fn record_failure(q: Queue, count: u64, msg: str) {
+    let owned: str = msg.clone()
+    std.sync.Shared.with_mutex<QueueStats, ()>(q.stats) { mut st =>
+        st.failed += count
+        st.last_error = .Some(owned.clone())
+    }
+}
+
+priv fn queue_shutdown_with_deadline(q: Queue, shutdown_ns: u64) needs { std.sys.Clock } {
+    let dl: u64 = std.sys.Clock.now().saturating_add(shutdown_ns)
+    std.sync.Shared.with_mutex<QueueStats, ()>(q.stats) { mut st =>
+        if st.close_deadline_ns is .None { st.close_deadline_ns = .Some(dl) }
+    }
+    if !q.ch.is_closed() { q.ch.close() }
+}
+
+priv fn queue_close_deadline_at(q: Queue, shutdown_ns: u64, now_ns: u64) -> Option<u64> {
+    if !q.ch.is_closed() { return .None }
+    let fallback_dl: u64 = now_ns.saturating_add(shutdown_ns)
+    std.sync.Shared.with_mutex<QueueStats, Option<u64>>(q.stats) { mut st =>
+        if st.close_deadline_ns is .None { st.close_deadline_ns = .Some(fallback_dl) }
+        st.close_deadline_ns
+    }
+}
+
+priv fn discard_remaining_as_failed(q: Queue) {
+    let n: u64 = 0u64
+    loop {
+        match queue_pop(q) {
+            .Some(item) => {
+                let _ = move item
+                n += 1u64
+            },
+            .None => break,
+        }
+    }
+    if n > 0u64 { record_failure(q, n, "shutdown deadline exceeded") }
+}
+
+priv fn effective_batch_size(queue: Queue, config: LogSink.Config) -> u64 {
+    let raw: u64 = if config.batch_size == 0u64 { 1u64 } else { config.batch_size }
+    if raw > queue.cap { queue.cap } else { raw }
+}
+
+priv fn tracker_close(move state: std.sync.Mutex<log.SpanTracker>) {
+    let _ = std.sync.Mutex.into_inner<log.SpanTracker>(move state)
+}
+
+priv fn tracker_preflight(
+    state: std.sync.Mutex<log.SpanTracker>,
+    enabled: bool,
+    parent: Option<std.log.SpanContext>,
+) -> log.SpanTracker.Preflight {
+    std.sync.Mutex.with<log.SpanTracker, log.SpanTracker.Preflight>(state) { mut st =>
+        st.preflight(enabled, parent)
+    }
+}
+
+priv fn tracker_begin(
+    state: std.sync.Mutex<log.SpanTracker>,
+    now_ns: u64,
+    wall_ns: i64,
+    level: std.log.Level,
+    target: str,
+    eff_parent: Option<std.log.SpanContext>,
+    inner: Option<log.SpanTracker.Meta>,
+    name: str,
+    fields: [std.log.Field],
+) -> Option<log.SpanTracker.Meta> {
+    std.sync.Mutex.with<log.SpanTracker, Option<log.SpanTracker.Meta>>(state) { mut st =>
+        let ids: log.SpanTracker.IdGen = if inner is .None {
+            log.SpanTracker.IdGen.seeded(if wall_ns < 0i64 { 0u64 } else { wall_ns.to_u64() }, now_ns)
+        } else {
+            log.SpanTracker.IdGen.monotonic()
+        }
+        let (meta, ds_opened) = ids.resolve(eff_parent, inner, now_ns)
+        if st.is_full() {
+            if ds_opened { .Some(meta) } else { .None }
+        } else {
+            let shift: u64 = now_ns.saturating_sub(meta.start_ns)
+            let max_i64_u64: u64 = std.i64.MAX.to_u64()
+            let shift_i64: i64 = if shift > max_i64_u64 { std.i64.MAX } else { shift.to_i64() }
+            let aligned_wall: i64 = std.i64.saturating_sub(wall_ns, shift_i64)
+            let _entered: bool = st.begin_emitted(meta, level, target, name, ds_opened, aligned_wall, log.own_fields(fields))
+            .Some(meta)
+        }
+    }
+}
+
+priv fn tracker_enter_shadow(state: std.sync.Mutex<log.SpanTracker>, meta: log.SpanTracker.Meta, level: std.log.Level) {
+    std.sync.Mutex.with<log.SpanTracker, ()>(state) { mut st =>
+        st.enter_shadow(meta, level)
+    }
+}
+
+priv fn tracker_leave(
+    state: std.sync.Mutex<log.SpanTracker>,
+    ctx: std.log.SpanContext,
+) -> (Option<log.SpanTracker.Active>, bool) {
+    std.sync.Mutex.with<log.SpanTracker, (Option<log.SpanTracker.Active>, bool)>(state) { mut st =>
+        st.leave_emitted(ctx)
+    }
+}
+
+priv fn enqueue_span(
+    queue: Queue,
+    move act: log.SpanTracker.Active,
+    status: std.log.SpanStatus,
+    end_fields: [std.log.Field],
+    now_ns: u64,
+) {
+    let ctx = act.ctx
+    let parent_id = act.parent_id
+    let parent_is_remote = act.parent_is_remote
+    let start_wall_ns = act.start_wall_ns
+    let start_ns = act.start_ns
+    let level = act.level
+    let target = move act.target
+    let name = move act.name
+    let merged: Vec<log.OwnedField> = move act.fields
+    let duration_ns: u64 = now_ns.saturating_sub(start_ns)
+    let end_wall: u64 = if start_wall_ns >= 0i64 {
+        start_wall_ns.to_u64().saturating_add(duration_ns)
+    } else {
+        duration_ns
+    }
+    let max_i64: u64 = std.i64.MAX.to_u64()
+    let clamped: u64 = if end_wall > max_i64 { max_i64 } else { end_wall }
+    for i in 0u64..end_fields.len() {
+        merged.push(log.OwnedField.from_field(end_fields[i]))
+    }
+    queue_push(queue, .Span(QueuedSpan {
+        record: log.OwnedRecord {
+            kind: .SpanEnd,
+            level,
+            target: move target,
+            ts_ns: clamped.to_i64(),
+            ctx: .Some(ctx),
+            parent_id,
+            msg: move name,
+            fields: move merged,
+            duration_ns,
+            status,
+        },
+        parent_is_remote,
+    }))
+}
+
+/// Self-wrapping `std.Log` layer that queues events and completed spans for OTLP/HTTP export and
+/// forwards every operation downstream. Spans across `fork` need an explicit `std.Log.span_at`
+/// parent.
+///
+/// Blood's `provide` is lexically scoped, and inside a single `provide { ... }` distinct-service
+/// layers are topologically sorted: providing `std.Log.Null` and `http.Client` alongside
+/// `LogSink` would wire a logging client to `LogSink` and recurse. Always provide
+/// `std.Log.Null` and `http.Client` in an enclosing outer `provide { ... }` block, and
+/// `LogSink(queue, config.min_level)` in a nested inner `provide` block (or inside
+/// `with_worker`'s body).
+pub layer LogSink(queue: Queue, min_level: std.log.Level): std.Log needs { std.Log, std.sys.Clock } {
+    let state: std.sync.Mutex<log.SpanTracker> = std.sync.Mutex.new<log.SpanTracker>(log.SpanTracker.new())
+    defer tracker_close(move state)
+    @inline
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        log.level_at_least(level, min_level) || std.Log.enabled(level, target)
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let eff_ctx = if ctx is .Some {
+            ctx
+        } else {
+            std.sync.Mutex.with(state) { mut st => st.current() }
+        }
+        if log.level_at_least(level, min_level) {
+            queue_push(queue, .Log(log.OwnedRecord {
+                kind: .Event,
+                level,
+                target: target.clone(),
+                ts_ns: std.sys.Clock.wall().ns,
+                ctx: eff_ctx,
+                parent_id: .None,
+                msg: msg.clone(),
+                fields: log.own_fields(fields),
+                duration_ns: 0u64,
+                status: .Unset,
+            }))
+        }
+        std.Log.emit(level, target, eff_ctx, msg, fields)
+    }
+    fn begin_span(
+        level: std.log.Level,
+        target: str,
+        parent: Option<std.log.SpanContext>,
+        name: str,
+        fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        match tracker_preflight(state, log.level_at_least(level, min_level), parent) {
+            .Full => std.Log.begin_span(level, target, parent, name, fields),
+            .Shadow(eff_parent) => {
+                let opened: Option<std.log.SpanOpen> = std.Log.begin_span(level, target, eff_parent, name, fields)
+                match move opened {
+                    .Some(open) => {
+                        let meta: log.SpanTracker.Meta = log.SpanTracker.Meta.from_open(move open)
+                        tracker_enter_shadow(state, meta, level)
+                        .Some(meta.to_open())
+                    },
+                    .None => .None,
+                }
+            },
+            .Ready(eff_parent) => {
+                let opened: Option<std.log.SpanOpen> = std.Log.begin_span(level, target, eff_parent, name, fields)
+                let inner: Option<log.SpanTracker.Meta> = match move opened {
+                    .Some(open) => .Some(log.SpanTracker.Meta.from_open(move open)),
+                    .None => .None,
+                }
+                match tracker_begin(state, std.sys.Clock.now(), std.sys.Clock.wall().ns, level, target, eff_parent, inner, name, fields) {
+                    .Some(meta) => .Some(meta.to_open()),
+                    .None => .None,
+                }
+            },
+        }
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let meta: log.SpanTracker.Meta = log.SpanTracker.Meta.from_open(move open)
+        let now_ns: u64 = std.sys.Clock.now()
+        let (act_opt, forward) = tracker_leave(state, meta.ctx)
+        match move act_opt {
+            .Some(act) => enqueue_span(queue, move act, status, fields, now_ns),
+            .None => (),
+        }
+        if forward { std.Log.end_span(meta.to_open(), status, fields) }
+    }
+}
+
+priv fn is_field_shadowed(fields: [log.OwnedField], idx: u64) -> bool {
+    for j in (idx + 1u64)..fields.len() {
+        if fields[j].key == fields[idx].key { break true }
+    } else {
+        false
+    }
+}
+
+priv fn fields_to_attrs(fields: [log.OwnedField]) -> Vec<otel.Attribute> {
+    let out: Vec<otel.Attribute> = Vec.with_capacity(fields.len())
+    let max_i64: u64 = std.i64.MAX.to_u64()
+    for i in 0u64..fields.len() {
+        if is_field_shadowed(fields, i) { continue }
+        let key: str = fields[i].key
+        let attr: otel.Attribute = match fields[i].value {
+            .Str(s) => otel.Attribute.str(key, s),
+            .Bool(b) => otel.Attribute.bool(key, b),
+            .Int(v) => otel.Attribute.int(key, v),
+            .Uint(u) => if u <= max_i64 {
+                otel.Attribute.int(key, u.to_i64())
+            } else {
+                otel.Attribute.str(key, "${u}")
+            },
+            .Float(f) => otel.Attribute.float(key, f),
+        }
+        out.push(move attr)
+    }
+    out
+}
+
+priv fn encode_traces_into(
+    service_name: str,
+    items: [QueuedSpan],
+    protocol: Protocol,
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    let spans: Vec<otel.SpanData> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        if !(items[i].record.kind is .SpanEnd) { continue }
+        let .Some(ctx) = items[i].record.ctx else { continue }
+        let end_ns: u64 = if items[i].record.ts_ns < 0i64 { 0u64 } else { items[i].record.ts_ns.to_u64() }
+        let start_ns: u64 = end_ns.saturating_sub(items[i].record.duration_ns)
+        let status: otel.SpanStatus = match items[i].record.status {
+            .Unset => otel.SpanStatus.unset(),
+            .Ok => otel.SpanStatus.ok(),
+            .Error => otel.SpanStatus.error(""),
+        }
+        spans.push(otel.SpanData {
+            context: otel.TraceContext { span: ctx },
+            parent_span_id: items[i].record.parent_id,
+            parent_is_remote: items[i].parent_is_remote,
+            name: items[i].record.msg.clone(),
+            kind: .Internal,
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: end_ns,
+            attributes: fields_to_attrs(items[i].record.fields.view_of()),
+            status,
+            scope: otel.Scope.new(items[i].record.target),
+        })
+    }
+    let count: u64 = spans.len()
+    if count == 0u64 { return 0u64 }
+    let resource: otel.Resource = if service_name.len() == 0u64 {
+        otel.Resource.empty()
+    } else {
+        otel.Resource.with_service_name(service_name)
+    }
+    match protocol {
+        .Protobuf => otel.encode_spans_proto_into(resource, spans.view_of(), mut out),
+        .Json => otel.encode_spans_json_into(resource, spans.view_of(), mut out),
+    }
+    count
+}
+
+priv fn severity_text(level: std.log.Level) -> str {
+    match level {
+        .Trace => "TRACE",
+        .Debug => "DEBUG",
+        .Info => "INFO",
+        .Warn => "WARN",
+        .Error => "ERROR",
+    }
+}
+
+priv fn write_any_value(mut w: proto.Writer, value: log.OwnedValue) {
+    let max_i64: u64 = std.i64.MAX.to_u64()
+    match value {
+        .Str(s) => w.present_string(1, s),
+        .Bool(b) => w.present_bool(2, b),
+        .Int(i) => w.present_int64(3, i),
+        .Uint(u) => if u <= max_i64 { w.present_int64(3, u.to_i64()) } else { w.present_string(1, "${u}") },
+        .Float(f) => w.present_double(4, f),
+    }
+}
+
+priv fn write_attrs(mut w: proto.Writer, field: proto.FieldNumber, fields: [log.OwnedField]) {
+    for i in 0u64..fields.len() {
+        if is_field_shadowed(fields, i) { continue }
+        let kv: u64 = w.begin_message(field)
+        w.string(1, fields[i].key)
+        let value: u64 = w.begin_message(2)
+        write_any_value(mut w, fields[i].value)
+        w.end_message(2, value)
+        w.end_message(field, kv)
+    }
+}
+
+priv fn write_log_resource(mut w: proto.Writer, service_name: str) {
+    if service_name.len() == 0u64 { return }
+    let res: u64 = w.begin_message(1)
+    let attr: u64 = w.begin_message(1)
+    w.string(1, "service.name")
+    let value: u64 = w.begin_message(2)
+    w.present_string(1, service_name)
+    w.end_message(2, value)
+    w.end_message(1, attr)
+    w.end_message(1, res)
+}
+
+priv fn write_log_scope(mut w: proto.Writer, target: str) {
+    if target.len() == 0u64 { return }
+    let scope: u64 = w.begin_message(1)
+    w.string(1, target)
+    w.end_message(1, scope)
+}
+
+priv fn write_log_record(mut w: proto.Writer, record: log.OwnedRecord) {
+    let ts: u64 = if record.ts_ns < 0i64 { 0u64 } else { record.ts_ns.to_u64() }
+    w.fixed64(1, ts)
+    w.enum_i32(2, record.level.severity().to_i32())
+    w.string(3, severity_text(record.level))
+    let body: u64 = w.begin_message(5)
+    w.present_string(1, record.msg)
+    w.end_message(5, body)
+    write_attrs(mut w, 6, record.fields.view_of())
+    if record.ctx is .Some(c) {
+        w.fixed32(8, c.flags.to_u32())
+        let tb: [u8; 16] = c.trace_id.to_bytes()
+        w.bytes(9, tb[0u64..16u64])
+        let sb: [u8; 8] = c.span_id.to_bytes()
+        w.bytes(10, sb[0u64..8u64])
+    }
+    w.fixed64(11, ts)
+}
+
+/// Encodes event records into an OTLP v1 `ExportLogsServiceRequest` (core `otel` does not yet
+/// expose a logs codec; see `#3143`). Empty input yields empty bytes.
+priv fn encode_logs(service_name: str, records: [log.OwnedRecord]) -> Vec<u8> {
+    let any: bool = for r in records {
+        if r.kind is .Event { break true }
+    } else {
+        false
+    }
+    if !any { return [] }
+    let w: proto.Writer = proto.Writer.new()
+    let batch: u64 = w.begin_message(1)
+    write_log_resource(mut w, service_name)
+    let i: u64 = 0u64
+    while i < records.len() {
+        if records[i].kind is .Event {
+            let target: str = records[i].target.clone()
+            let j: u64 = i + 1u64
+            while j < records.len() && records[j].kind is .Event && records[j].target == target {
+                j += 1u64
+            }
+            let scoped: u64 = w.begin_message(2)
+            write_log_scope(mut w, target)
+            for k in i..j {
+                let mark: u64 = w.begin_message(2)
+                write_log_record(mut w, records[k])
+                w.end_message(2, mark)
+            }
+            w.end_message(2, scoped)
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    w.end_message(1, batch)
+    w.finish()
+}
+
+priv fn decode_logs_partial_success_inner(data: [u8]) -> u64 fails { proto.Error } {
+    let r: proto.Reader = proto.Reader.new(data, proto.Options.standard())?
+    let rejected: u64 = 0u64
+    while r.next(data)? is .Some(f) {
+        if f.number() != 1u32 { continue }
+        let sub: proto.Reader = r.child(data, f)?
+        while sub.next(data)? is .Some(f2) {
+            if f2.number() == 1u32 {
+                let raw: i64 = sub.int64(data, f2)?
+                rejected = if raw > 0i64 { raw.to_u64() } else { 0u64 }
+            }
+        }
+    }
+    rejected
+}
+
+/// Decodes `partial_success.rejected_log_records` from an OTLP v1 `ExportLogsServiceResponse`
+/// (core `otel` does not yet expose a logs codec; see `#3143`), discarding `error_message` and
+/// returning `0` on empty, negative, or malformed input.
+priv fn decode_logs_partial_success(data: [u8]) -> u64 {
+    if data.len() == 0u64 { return 0u64 }
+    let parsed: Result<u64, proto.Error> = try decode_logs_partial_success_inner(data)
+    match move parsed {
+        .Ok(val) => val,
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn decode_traces_partial_success(data: [u8], protocol: Protocol) -> u64 {
+    if data.len() == 0u64 { return 0u64 }
+    let parsed: Result<otel.ExportTraceResponse, otel.Error> = match protocol {
+        .Protobuf => try otel.decode_export_trace_response(data),
+        .Json => try otel.decode_export_trace_response_json(data),
+    }
+    match move parsed {
+        .Ok(resp) => rejected_span_count(resp),
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn sanitize_sink_error(err: Error) -> str {
+    match err {
+        .Transport { message, .. } => message.clone(),
+        .InvalidEndpoint | .UserinfoNotAllowed => "invalid OTLP endpoint",
+        .InvalidHeader => "invalid OTLP header",
+        .InvalidDuration => "invalid OTLP duration",
+        .UnsupportedProtocol => "unsupported OTLP protocol",
+        .InvalidQueueCapacity | .InvalidBatchSize => "invalid OTLP config",
+    }
+}
+
+priv struct SinkScratch {
+    priv encode_buf: std.bytes.Bytes,
+    priv gzip_buf: Vec<u8>,
+    priv deflate_scratch: std.compress.deflate.CompressScratch,
+    priv logs_validated: bool,
+    priv traces_validated: bool,
+}
+
+priv fn SinkScratch.new() -> SinkScratch {
+    SinkScratch {
+        encode_buf: std.bytes.Bytes.new(),
+        gzip_buf: [],
+        deflate_scratch: std.compress.deflate.CompressScratch.new(),
+        logs_validated: false,
+        traces_validated: false,
+    }
+}
+
+priv fn post_signal(
+    payload: [u8],
+    signal: Signal,
+    http_cfg: Config,
+    shutdown_timeout: std.time.Duration,
+    count: u64,
+    queue: Queue,
+    deadline_ns: Option<u64>,
+    mut scratch: SinkScratch,
+) needs { http.Client, std.sys.Clock } {
+    if signal is .Logs && http_cfg.protocol is .Json {
+        record_failure(queue, count, "unsupported OTLP protocol")
+        return
+    }
+    let already_valid: bool = match signal {
+        .Logs => scratch.logs_validated,
+        .Traces => scratch.traces_validated,
+    }
+    if !already_valid {
+        match try http_cfg.validate() {
+            .Ok(_) => match signal {
+                .Logs => { scratch.logs_validated = true },
+                .Traces => { scratch.traces_validated = true },
+            },
+            .Err(err) => {
+                record_failure(queue, count, sanitize_sink_error(err))
+                return
+            },
+        }
+    }
+    let url: str = http_cfg.url(signal)
+    let shutdown_ns: u64 = duration_ns_or_zero(shutdown_timeout)
+    let res: Result<Vec<u8>, Error> = try {
+        send_payload(
+            http_cfg,
+            url,
+            payload,
+            mut scratch.gzip_buf,
+            mut scratch.deflate_scratch,
+            deadline_ns,
+            .Sliced,
+            { now_ns => queue_close_deadline_at(queue, shutdown_ns, now_ns) },
+        )?
+    }
+    match move res {
+        .Ok(buf) => {
+            if buf.len() > 0u64 {
+                let rejected: u64 = match signal {
+                    .Logs => decode_logs_partial_success(buf.view_of()),
+                    .Traces => decode_traces_partial_success(buf.view_of(), http_cfg.protocol),
+                }
+                if rejected > 0u64 {
+                    let r_count: u64 = if rejected > count { count } else { rejected }
+                    record_failure(queue, r_count, "OTLP partial rejection (${r_count} rejected)")
+                }
+            }
+        },
+        .Err(err) => record_failure(queue, count, sanitize_sink_error(err)),
+    }
+}
+
+priv fn flush_sink_batch(
+    move batch: Vec<Item>,
+    queue: Queue,
+    config: LogSink.Config,
+    deadline_ns: Option<u64>,
+    mut scratch: SinkScratch,
+) needs { http.Client, std.sys.Clock } {
+    let logs: Vec<log.OwnedRecord> = Vec.with_capacity(batch.len())
+    let spans: Vec<QueuedSpan> = Vec.with_capacity(batch.len())
+    for item in move batch {
+        match move item {
+            .Log(record) => logs.push(move record),
+            .Span(span) => spans.push(move span),
+        }
+    }
+    if logs.len() > 0u64 {
+        let n: u64 = logs.len()
+        let encoded: Vec<u8> = encode_logs(config.service_name, logs.view_of())
+        post_signal(encoded.view_of(), .Logs, config.logs, config.shutdown_timeout, n, queue, deadline_ns, mut scratch)
+    }
+    if spans.len() > 0u64 {
+        let trace_buf: std.bytes.Bytes = std.mem.take<std.bytes.Bytes>(mut scratch.encode_buf)
+        trace_buf.clear()
+        let encoded_count: u64 = encode_traces_into(config.service_name, spans.view_of(), config.traces.protocol, mut trace_buf)
+        if encoded_count > 0u64 {
+            post_signal(trace_buf.view_of(), .Traces, config.traces, config.shutdown_timeout, encoded_count, queue, deadline_ns, mut scratch)
+        }
+        trace_buf.clear()
+        scratch.encode_buf = move trace_buf
+    }
+}
+
+priv fn drain_once_until(
+    queue: Queue,
+    config: LogSink.Config,
+    deadline_ns: Option<u64>,
+    mut scratch: SinkScratch,
+) -> u64 needs { http.Client, std.sys.Clock } {
+    provide { std.Log.Null } {
+        let max_batch: u64 = effective_batch_size(queue, config)
+        let batch: Vec<Item> = Vec.with_capacity(max_batch)
+        let n: u64 = 0u64
+        while n < max_batch {
+            match queue_pop(queue) {
+                .Some(item) => {
+                    batch.push(move item)
+                    n += 1u64
+                },
+                .None => break,
+            }
+        }
+        if n > 0u64 {
+            flush_sink_batch(move batch, queue, config, deadline_ns, mut scratch)
+        }
+        n
+    }
+}
+
+/// Pops one batch (up to `config.batch_size`, at least one) without waiting for new queue items,
+/// then runs the HTTP export and any retry backoff sleeps synchronously.
+/// Execution runs under `std.Log.Null` so a logging `http.Client` cannot recurse.
+pub fn drain_once(queue: Queue, config: LogSink.Config) -> u64 needs { http.Client, std.sys.Clock } {
+    let scratch: SinkScratch = SinkScratch.new()
+    drain_once_until(queue, config, .None, mut scratch)
+}
+
+/// Background worker loop wrapped in `std.Log.Null`. `owner_tid` guards against inline `fork`:
+/// when running on the owner thread while `queue` is still open, returns immediately so the
+/// caller drains queued items after shutdown.
+pub fn run_worker(
+    queue: Queue,
+    config: LogSink.Config,
+    owner_tid: Option<u64> = .None,
+) needs { http.Client, std.sys.Clock } {
+    provide { std.Log.Null } {
+        if owner_tid is .Some(tid) && std.perf.thread_id() == tid && !queue.is_closed() {
+            return
+        }
+        let max_batch: u64 = effective_batch_size(queue, config)
+        let flush_ns: u64 = duration_ns_or_zero(config.flush_interval)
+        let shutdown_ns: u64 = duration_ns_or_zero(config.shutdown_timeout)
+        let close_deadline: Option<u64> = .None
+        let scratch: SinkScratch = SinkScratch.new()
+        loop {
+            let first: Item = if queue.is_closed() {
+                match queue_pop(queue) {
+                    .Some(item) => move item,
+                    .None => {
+                        discard_remaining_as_failed(queue)
+                        break
+                    },
+                }
+            } else {
+                try { queue.ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+            }
+            let batch: Vec<Item> = Vec.with_capacity(max_batch)
+            batch.push(move first)
+            let gather_deadline: u64 = std.sys.Clock.now().saturating_add(flush_ns)
+            while batch.len() < max_batch {
+                if !queue.is_closed() && flush_ns > 0u64 {
+                    if std.sys.Clock.now() >= gather_deadline { break }
+                }
+                match queue_pop(queue) {
+                    .Some(item) => batch.push(move item),
+                    .None => {
+                        if queue.is_closed() || flush_ns == 0u64 { break }
+                        let now_ns: u64 = std.sys.Clock.now()
+                        if now_ns >= gather_deadline { break }
+                        match queue_recv_timeout(queue, gather_deadline - now_ns) {
+                            .Ok(item) => batch.push(move item),
+                            .Err(_) => break,
+                        }
+                    },
+                }
+            }
+            close_deadline = match close_deadline {
+                .Some(dl) => .Some(dl),
+                .None => queue_close_deadline_at(queue, shutdown_ns, std.sys.Clock.now()),
+            }
+            if close_deadline is .Some(dl) && std.sys.Clock.now() >= dl {
+                record_failure(queue, batch.len(), "shutdown deadline exceeded")
+                discard_remaining_as_failed(queue)
+                break
+            }
+            if batch.len() > 0u64 {
+                flush_sink_batch(move batch, queue, config, close_deadline, mut scratch)
+            }
+            close_deadline = match close_deadline {
+                .Some(dl) => .Some(dl),
+                .None => queue_close_deadline_at(queue, shutdown_ns, std.sys.Clock.now()),
+            }
+            if close_deadline is .Some(dl) && std.sys.Clock.now() >= dl {
+                discard_remaining_as_failed(queue)
+                break
+            }
+            if queue.is_closed() && queue.len() == 0u64 { break }
+        }
+    }
+}
+
+priv fn drain_remaining(queue: Queue, config: LogSink.Config) needs { http.Client, std.sys.Clock } {
+    if queue.len() == 0u64 { return }
+    let shutdown_ns: u64 = duration_ns_or_zero(config.shutdown_timeout)
+    let now_ns: u64 = std.sys.Clock.now()
+    let dl: u64 = queue_close_deadline_at(queue, shutdown_ns, now_ns) ?? now_ns.saturating_add(shutdown_ns)
+    let scratch: SinkScratch = SinkScratch.new()
+    loop {
+        if queue.len() == 0u64 { return }
+        if std.sys.Clock.now() >= dl {
+            discard_remaining_as_failed(queue)
+            return
+        }
+        if drain_once_until(queue, config, .Some(dl), mut scratch) == 0u64 { return }
+    }
+}
+
+/// Runs `body` alongside a scoped background exporter worker (`run_worker`), shutting `queue`
+/// down, joining the worker, and draining any remaining items on `defer` (both on return and on
+/// failure), including when `fork` runs inline on the owner thread.
+///
+/// An already-in-flight steady-state HTTP request may finish up to `config.logs.timeout` or
+/// `config.traces.timeout`
+/// (default 10 s) past `config.shutdown_timeout` (and an active backoff sleep slice up to
+/// 50 ms), while response-body reads and subsequent retries/batches obey the shared
+/// `config.shutdown_timeout` deadline.
+///
+/// Because Blood's `provide` is strictly lexical, a helper function cannot inject `LogSink` into
+/// a caller-supplied closure; install `LogSink(queue, config.min_level)` inside `body`
+/// (alongside any other `pkg/log` sinks such as `log.Stderr`), while providing `std.Log.Null`
+/// and `http.Client` in an enclosing outer `provide` block so a logging `http.Client` captures
+/// `std.Log.Null` instead of `LogSink`:
+///
+/// ```blood
+/// provide { std.sys.Host, std.Log.Null, http.DnsLookup, http.ClientFetch(config.client_fetch_config()), std.tasks.PoolTasks } {
+///     otel.http.with_worker<u64>(queue, config, { =>
+///         provide { otel.http.LogSink(queue, config.min_level) } {
+///             std.Log.info("hello")
+///             0u64
+///         }
+///     })
+/// }
+/// ```
+@inline
+pub fn with_worker<R: ?Discard>(
+    queue: Queue,
+    config: LogSink.Config,
+    body: () -> R from { body } fails E,
+) -> R needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails E {
+    let tid: u64 = std.perf.thread_id()
+    let owner_tid: Option<u64> = if tid != 0u64 { .Some(tid) } else { .None }
+    let worker_config: LogSink.Config = clone_sink_config(config)
+    let shutdown_ns: u64 = duration_ns_or_zero(config.shutdown_timeout)
+    scope {
+        let worker = fork { run_worker(queue, worker_config, owner_tid) }
+        defer {
+            queue_shutdown_with_deadline(queue, shutdown_ns)
+            let _ = std.tasks.Task.join(move worker)
+            drain_remaining(queue, config)
+        }
+        body()?
+    }
+}

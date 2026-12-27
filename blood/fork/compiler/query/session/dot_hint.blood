@@ -1,0 +1,578 @@
+/// Post-wave enrichment for missing-method `Code.DotCall` rejections whose receiver has a
+/// matching public method or trait impl in a package omitted from `deps` / `test_deps`.
+/// Reads only pinned `PkgMeta`, `.Binding`s, already-ingested `.Method` buckets, stored `.Form`
+/// blobs, and already-settled `Contract` rows for intermediate caller `SlotPath` hops at the
+/// evaluated fence (never demanding an undeclared `Contract` or `@derive` `Expand`). Unexpanded
+/// `@derive` companion function stubs, unexpanded generic `@derive` impl stubs, and bounded
+/// generic receiver parameters are skipped rather than guessed without expansion or trait solving.
+namespace blood.query
+
+/// Defensive recursion and node-visit bounds for matching nested or shared-DAG receiver types on
+/// the diagnostic path (matching `SPELL_TY_MAX_STEPS` in `compiler/drive_core/spell_ty.blood`).
+priv const DOT_HINT_MAX_DEPTH: u64 = 16
+priv const DOT_HINT_MAX_STEPS: u64 = 4_096
+
+@derive(Copy)
+priv enum DotHintCaller { Production, Test, External }
+
+@derive(Copy)
+priv enum DotHintSlots { Stored, Expanded }
+
+/// Minimal receiver summary extracted from a public candidate `.Fn` or `.Impl`, so repeated
+/// issues reuse it without retaining or cloning full-body forms or expression arenas.
+priv struct DotHintCand {
+    priv types: Vec<std.meta.TyNode>
+    priv ref_ids: Vec<Option<blood_core.DefId>>
+    priv type_params: Vec<blood.TypeParam>
+    priv recv: u64
+    priv trait_id: Option<blood_core.DefId>
+}
+
+/// Per-call scratch cache scoped to one `enrich_undeclared_dot_issues` pass at a fixed fence.
+/// Empty maps allocate nothing until an eligible `DotCall` issue inserts, and are never iterated
+/// in output order.
+priv struct DotHintCache {
+    priv pkg_meta: Map<str, Option<blood.PkgMeta>> = Map.new()
+    priv bindings: Map<blood_core.DefId, Option<blood_core.DefName>> = Map.new()
+    priv buckets: Map<blood_core.InputKey, Option<Vec<blood_core.DefId>>> = Map.new()
+    priv heads: Map<blood_core.DefId, Option<ImplHead>> = Map.new()
+    priv cands: Map<blood_core.DefId, Option<DotHintCand>> = Map.new()
+    priv traits: Map<blood_core.DefId, Option<Vec<str>>> = Map.new()
+    priv hops: Map<blood_core.DefId, Vec<Option<blood_core.DefId>>> = Map.new()
+    priv caller_slots: DotHintSlots = .Stored
+}
+
+priv fn dot_hint_pkg_meta(
+    cs: QuerySession, mut cache: DotHintCache, pkg: str,
+) -> Option<blood.PkgMeta> {
+    if pkg == "" { return .None }
+    if cache.pkg_meta.get_cloned(pkg) is .Some(hit) { return hit }
+    let meta: Option<blood.PkgMeta> =
+        if cs.reader.wave.parameters.get_view(pkg_meta_key(pkg)) is .Some(raw) {
+            (try decode_answer<blood.PkgMeta>(raw.view_of())).ok()
+        } else { .None }
+    cache.pkg_meta.insert(pkg.clone(), meta.clone())
+    meta
+}
+
+priv fn dot_hint_binding(
+    mut cs: QuerySession, mut bindings: Map<blood_core.DefId, Option<blood_core.DefName>>,
+    id: blood_core.DefId,
+) -> Option<blood_core.DefName> needs { std.sys.Fs } {
+    if bindings.get_cloned(id) is .Some(hit) { return hit }
+    let name = cs.binding(id)
+    bindings.insert(id, name.clone())
+    name
+}
+
+/// Read and decode `id`'s `.Form` without re-fetching `.Binding`. Propagates `QueryFault` so
+/// callers avoid caching transient read failures as negative entries.
+priv fn dot_hint_decode_member(
+    mut cs: QuerySession, id: blood_core.DefId, name: blood_core.DefName,
+) -> Option<MemberInput> needs { std.sys.Fs } fails { QueryFault } {
+    let content = cs.form_at(id)? ?? return .None
+    (try decode_form(name.clone(), content)).ok()
+}
+
+priv fn dot_hint_member(
+    mut cs: QuerySession, mut cache: DotHintCache, id: blood_core.DefId,
+) -> Option<MemberInput> needs { std.sys.Fs } fails { QueryFault } {
+    let name = dot_hint_binding(mut cs, mut cache.bindings, id) ?? return .None
+    dot_hint_decode_member(mut cs, id, name)?
+}
+
+priv fn dot_hint_caller_slots(caller: MemberInput) -> DotHintSlots {
+    if caller.sidecar.owner is .Marker
+        && (member_companion_stub(caller) is .Some || attached_target(caller) is .Some)
+    {
+        .Expanded
+    } else {
+        .Stored
+    }
+}
+
+priv fn dot_hint_binder_ty(b: std.meta.Binder) -> std.meta.Ty {
+    match b { .View { ty } | .Mut { ty } | .Move { ty } => ty }
+}
+
+priv fn dot_hint_is_self(d: blood.Def, ty: std.meta.Ty) -> bool {
+    let t = qt_peel_def_ty(d, ty.id) ?? return false
+    match d.types[t] {
+        .SelfType => true
+        .Named { def, args } => args.len() == 0 && def.id < d.refs.len() && match d.refs[def.id] {
+            .SelfRef => true
+            .Member { index } => d.group is .Some(g) && index == g.index
+            .External | .Open => false
+        }
+        _ => false
+    }
+}
+
+priv fn dot_hint_hop(
+    mut cs: QuerySession, mut bindings: Map<blood_core.DefId, Option<blood_core.DefName>>,
+    mut hops: Map<blood_core.DefId, Vec<Option<blood_core.DefId>>>,
+    cur: blood_core.DefId, idx: u64,
+) -> Option<blood_core.DefId> needs { std.sys.Fs } {
+    if hops.get_view(cur) is .Some(edges) {
+        return edges.get_cloned(idx) ?? .None
+    }
+    let maybe_row = (try cs.contract_row(cur)).ok() ?? return .None
+    let edges: Vec<Option<blood_core.DefId>> = if maybe_row is .Some(row) {
+        [match e { .Some(lin) => .Some(as_id(lin)), .None => .None } for e in row.edges]
+    } else if dot_hint_binding(mut cs, mut bindings, cur) is .Some(name) {
+        let maybe_m = (try dot_hint_decode_member(mut cs, cur, name)).ok() ?? return .None
+        if maybe_m is .Some(m) && !(m.sidecar.owner is .Marker) {
+            let out: Vec<Option<blood_core.DefId>> = []
+            for i in 0..m.form.slots.len() {
+                let target: Option<blood_core.DefId> = if m.form.slots[i].iface
+                    && m.targets.get_cloned(i) is .Some(.Follow { lineage })
+                { .Some(as_id(lineage)) } else { .None }
+                out.push(target)
+            }
+            out
+        } else { [] }
+    } else { [] }
+    let hit = edges.get_cloned(idx) ?? .None
+    hops.insert(cur, move edges)
+    hit
+}
+
+/// Resolve a `SlotPath` from `caller`'s `Stage.Check` diagnostic to its target `DefId`, charging
+/// each intermediate hop against `remaining`. Intermediate hops read already-settled `Contract`
+/// rows (including `Contract.Fields` for shelled structs and enums) and fall back to the member's
+/// `iface` form targets.
+priv fn dot_hint_resolve_slot(
+    mut cs: QuerySession, mut bindings: Map<blood_core.DefId, Option<blood_core.DefName>>,
+    mut hops: Map<blood_core.DefId, Vec<Option<blood_core.DefId>>>,
+    caller: MemberInput, slots_kind: DotHintSlots, slot: blood.SlotPath, mut remaining: u64,
+) -> Option<blood_core.DefId> needs { std.sys.Fs } {
+    if slot.forwarded || slot.slots.len() == 0 || slots_kind is .Expanded { return .None }
+    if slot.slots.len() - 1 > remaining { return .None }
+    let s0 = slot.slots[0].to_u64()
+    if s0 >= caller.form.slots.len() || caller.form.slots[s0].pack_bits() == 0 { return .None }
+    let .Some(.Follow { lineage: first }) = caller.targets.get_cloned(s0) else { return .None }
+    let cur = as_id(first)
+    for k in 1..slot.slots.len() {
+        remaining -= 1
+        cur = dot_hint_hop(mut cs, mut bindings, mut hops, cur, slot.slots[k].to_u64())
+            ?? return .None
+    }
+    .Some(cur)
+}
+
+/// Compute the `.Method` bucket head of a nominal definition from its stored form, matching
+/// `MethodIndex.register` without demanding `Contract` or `Expand`.
+priv fn dot_hint_nominal_head(
+    mut cs: QuerySession, mut cache: DotHintCache, id: blood_core.DefId,
+) -> Option<ImplHead> needs { std.sys.Fs } {
+    if cache.heads.get_cloned(id) is .Some(hit) { return hit }
+    let maybe_m = (try dot_hint_member(mut cs, mut cache, id)).ok() ?? return .None
+    let head: Option<ImplHead> = if maybe_m is .Some(m)
+        && expand_hydrate(m) is .Some(d)
+        && def_nominal_origin(m.name, d) is .Some(origin)
+    {
+        .Some(ImplHead.from_origin(origin))
+    } else { .None }
+    cache.heads.insert(id, head)
+    head
+}
+
+priv fn dot_hint_recv_head(
+    mut cs: QuerySession, mut cache: DotHintCache, caller: MemberInput, ty: blood.TyTree,
+) -> Option<ImplHead> needs { std.sys.Fs } {
+    let idx = blood.Ordinal.index(blood.ty_strip_view(ty.types, ty.root))
+    if idx >= ty.types.nodes.len() { return .None }
+    match ty.types.nodes[idx] {
+        .Named { slot, .. } => {
+            let slots_kind = cache.caller_slots
+            let remaining = DOT_HINT_MAX_STEPS
+            let id = dot_hint_resolve_slot(
+                mut cs, mut cache.bindings, mut cache.hops, caller, slots_kind, slot,
+                mut remaining,
+            ) ?? return .None
+            dot_hint_nominal_head(mut cs, mut cache, id)
+        }
+        node => ImplHead.typed(node)
+    }
+}
+
+priv fn dot_hint_recv_eq(
+    mut cs: QuerySession, mut bindings: Map<blood_core.DefId, Option<blood_core.DefName>>,
+    mut hops: Map<blood_core.DefId, Vec<Option<blood_core.DefId>>>,
+    caller: MemberInput, slots_kind: DotHintSlots, types: blood.Types,
+    a: blood.TyId, b: blood.TyId, depth: u64, mut remaining: u64, mut seen: Set<u64>,
+) -> bool needs { std.sys.Fs } {
+    if remaining == 0 { return false }
+    remaining -= 1
+    if a == b { return true }
+    if depth > DOT_HINT_MAX_DEPTH { return false }
+    let ai = blood.Ordinal.index(a)
+    let bi = blood.Ordinal.index(b)
+    // Both `TyId`s wrap `u32` indices into the same `types`; `seen` is scoped to one equality
+    // check that aborts on the first `false`, so recording before recursing skips shared DAG pairs.
+    if !seen.insert((std.num.min(ai, bi) << 32) | std.num.max(ai, bi)) { return true }
+    let next = depth + 1
+    let count = match blood.ty_step(types, a, types, b, .Exact) {
+        .Same => return true
+        .Differ => return false
+        .Kid { left, right, .. } => {
+            return dot_hint_recv_eq(
+                mut cs, mut bindings, mut hops, caller, slots_kind, types, left, right,
+                next, mut remaining, mut seen,
+            )
+        }
+        .Kids { count } => count
+        .Nominal { count } => {
+            match (types.nodes[ai], types.nodes[bi]) {
+                (.Named { slot: sa, .. }, .Named { slot: sb, .. })
+                | (.Variant { slot: sa, .. }, .Variant { slot: sb, .. }) => {
+                    let same_path = if sa.forwarded == sb.forwarded
+                        && sa.slots.len() == sb.slots.len()
+                    {
+                        if sa.slots.len() > remaining { return false }
+                        remaining -= sa.slots.len()
+                        sa == sb
+                    } else { false }
+                    if !same_path {
+                        let .Some(ia) = dot_hint_resolve_slot(
+                            mut cs, mut bindings, mut hops, caller, slots_kind, sa, mut remaining,
+                        ) else { return false }
+                        let .Some(ib) = dot_hint_resolve_slot(
+                            mut cs, mut bindings, mut hops, caller, slots_kind, sb, mut remaining,
+                        ) else { return false }
+                        if ia != ib { return false }
+                    }
+                }
+                _ => return false
+            }
+            count
+        }
+    }
+    if count > remaining { return false }
+    for k in 0..count {
+        let ka = blood.ty_kid(types, a, k)
+        let kb = blood.ty_kid(types, b, k)
+        if !dot_hint_recv_eq(
+            mut cs, mut bindings, mut hops, caller, slots_kind, types, ka, kb,
+            next, mut remaining, mut seen,
+        ) { return false }
+    }
+    true
+}
+
+priv fn dot_hint_bind_param(
+    mut cs: QuerySession, mut bindings: Map<blood_core.DefId, Option<blood_core.DefName>>,
+    mut hops: Map<blood_core.DefId, Vec<Option<blood_core.DefId>>>,
+    caller: MemberInput, slots_kind: DotHintSlots, recv_types: blood.Types, index: u32,
+    recv_id: blood.TyId, type_params: [blood.TypeParam], depth: u64, mut remaining: u64,
+    mut bound: Vec<(u32, blood.TyId)>,
+) -> bool needs { std.sys.Fs } {
+    let pi = index.to_u64()
+    if pi >= type_params.len() || type_params[pi].bounds.len() != 0 { return false }
+    for (seen_ix, prev) in bound {
+        if seen_ix == index {
+            let seen: Set<u64> = Set.new()
+            return dot_hint_recv_eq(
+                mut cs, mut bindings, mut hops, caller, slots_kind, recv_types, prev, recv_id,
+                depth, mut remaining, mut seen,
+            )
+        }
+    }
+    bound.push((index, recv_id))
+    true
+}
+
+/// Check concrete structural compatibility between a candidate's written receiver type (with up
+/// to 15 leading `view` wrappers peeled via `qt_peel_def_ty`, matching `receiver.blood`) and the
+/// rejected call's closed `TyTree`. Only unbounded nested type parameters act as wildcards.
+priv fn dot_hint_ty_matches(
+    mut cs: QuerySession, mut bindings: Map<blood_core.DefId, Option<blood_core.DefName>>,
+    mut hops: Map<blood_core.DefId, Vec<Option<blood_core.DefId>>>,
+    caller: MemberInput, slots_kind: DotHintSlots, recv_types: blood.Types, recv_id: blood.TyId,
+    cand: DotHintCand, cand_idx: u64, depth: u64, mut remaining: u64,
+    mut bound: Vec<(u32, blood.TyId)>,
+) -> bool needs { std.sys.Fs } {
+    if depth > DOT_HINT_MAX_DEPTH || remaining == 0 { return false }
+    remaining -= 1
+    let ri = blood.Ordinal.index(recv_id)
+    if ri >= recv_types.nodes.len() || cand_idx >= cand.types.len() { return false }
+    let next = depth + 1
+    match (cand.types[cand_idx], recv_types.nodes[ri]) {
+        (.Unit, .Unit) | (.Bool, .Bool) | (.Str, .Str) => true
+        (.Scalar { kind }, rn) => blood.check.sig_type_lane(kind) == rn
+        (.Slice { elem: ce }, .Slice { elem: re })
+        | (.Buf { elem: ce }, .Buf { elem: re })
+        | (.View { elem: ce }, .View { elem: re }) => dot_hint_ty_matches(
+            mut cs, mut bindings, mut hops, caller, slots_kind, recv_types, re,
+            cand, ce.id, next, mut remaining, mut bound,
+        )
+        (.Array { len: cl, elem: ce }, .Array { len: rl, elem: re }) => cl == rl
+            && dot_hint_ty_matches(
+                mut cs, mut bindings, mut hops, caller, slots_kind, recv_types, re,
+                cand, ce.id, next, mut remaining, mut bound,
+            )
+        (.Tuple { items: ci }, .Tuple { items: ri_items }) => {
+            if ci.len() != ri_items.len() || ci.len() > remaining { return false }
+            for k in 0..ci.len() {
+                if !dot_hint_ty_matches(
+                    mut cs, mut bindings, mut hops, caller, slots_kind, recv_types, ri_items[k],
+                    cand, ci[k].id, next, mut remaining, mut bound,
+                ) { return false }
+            }
+            true
+        }
+        (.Named { def, args: ca }, .Named { slot, args: ra }) => {
+            if ca.len() != ra.len() || ca.len() > remaining { return false }
+            let .Some(.Some(c_id)) = cand.ref_ids.get_cloned(def.id) else { return false }
+            let .Some(r_id) = dot_hint_resolve_slot(
+                mut cs, mut bindings, mut hops, caller, slots_kind, slot, mut remaining,
+            ) else { return false }
+            if c_id != r_id { return false }
+            for k in 0..ca.len() {
+                if !dot_hint_ty_matches(
+                    mut cs, mut bindings, mut hops, caller, slots_kind, recv_types, ra[k],
+                    cand, ca[k].id, next, mut remaining, mut bound,
+                ) { return false }
+            }
+            true
+        }
+        (.Param { index }, _) if depth > 0 => dot_hint_bind_param(
+            mut cs, mut bindings, mut hops, caller, slots_kind, recv_types, index, recv_id,
+            cand.type_params.view_of(), depth, mut remaining, mut bound,
+        )
+        _ => false
+    }
+}
+
+priv fn dot_hint_pkg_listed(
+    pkg: str, own: str, meta: blood.PkgMeta, kind: DotHintCaller,
+) -> bool {
+    pkg == own || meta.deps.contains(pkg) || (kind is .Test && meta.test_deps.contains(pkg))
+}
+
+priv fn dot_hint_build_trait(
+    mut cs: QuerySession, tr_id: blood_core.DefId, name: blood_core.DefName,
+) -> Option<Vec<str>> needs { std.sys.Fs } fails { QueryFault } {
+    let tr_m = dot_hint_decode_member(mut cs, tr_id, name)? ?? return .None
+    if tr_m.visibility is .Private { return .None }
+    let tr_d = expand_hydrate(tr_m) ?? return .None
+    let .Trait { ops, .. } = tr_d.kind else { return .None }
+    let self_ops: Vec<str> = []
+    for op in ops {
+        if !op.private && op.params.len() != 0
+            && dot_hint_is_self(tr_d, dot_hint_binder_ty(op.params[0].binder))
+        {
+            self_ops.push(op.name.clone())
+        }
+    }
+    .Some(self_ops)
+}
+
+priv fn dot_hint_trait_has_op(
+    mut cs: QuerySession, mut cache: DotHintCache, tr_id: blood_core.DefId, pkg: str, own: str,
+    meta: blood.PkgMeta, kind: DotHintCaller, member: str,
+) -> bool needs { std.sys.Fs } {
+    let name = dot_hint_binding(mut cs, mut cache.bindings, tr_id) ?? return false
+    if blood.ingest.vis_is_private(name.label) { return false }
+    let tp = name.pkg
+    let ok = tp == pkg || dot_hint_pkg_listed(tp, own, meta, kind)
+        || (tp == "std" && dot_hint_pkg_meta(cs, mut cache, "std") is .Some(sm)
+            && sm.trust is .Std)
+    if !ok { return false }
+    if !cache.traits.contains(tr_id) {
+        let built = (try dot_hint_build_trait(mut cs, tr_id, name)).ok() ?? return false
+        cache.traits.insert(tr_id, move built)
+    }
+    let .Some(.Some(self_ops)) = cache.traits.get_view(tr_id) else { return false }
+    self_ops.contains(member)
+}
+
+priv fn dot_hint_build_cand(
+    mut cs: QuerySession, cand_id: blood_core.DefId, name: blood_core.DefName,
+) -> Option<DotHintCand> needs { std.sys.Fs } fails { QueryFault } {
+    let cm = dot_hint_decode_member(mut cs, cand_id, name)? ?? return .None
+    if cm.visibility is .Private { return .None }
+    let cd = expand_hydrate(cm) ?? return .None
+    let (raw_recv, type_params, trait_id) = match cd.kind {
+        .Fn { func } => {
+            if func.params.len() == 0 { return .None }
+            (
+                dot_hint_binder_ty(func.params[0].binder),
+                func.type_params.clone(),
+                Option<blood_core.DefId>.None,
+            )
+        }
+        .Impl { type_params, target, args, self_type, ops, derive_site } => {
+            // Unexpanded generic `@derive` stubs omit the implicit `T: Trait` bound that
+            // `sig_derived_generics` injects during `Contract`.
+            if derive_site is .Some(site)
+                && (blood.ingest.derive_site_is_companion(site)
+                    || (ops.len() == 0 && type_params.len() != 0 && args.len() == 0))
+            {
+                return .None
+            }
+            let tr_id = expand_ref_id(cd, target, cm.targets) ?? return .None
+            (self_type, type_params.clone(), Option.Some(tr_id))
+        }
+        _ => return .None
+    }
+    let recv = qt_peel_def_ty(cd, raw_recv.id) ?? return .None
+    let ref_ids = [expand_ref_id(cd, std.meta.Def { id: i }, cm.targets) for i in 0..cd.refs.len()]
+    .Some(DotHintCand { types: move cd.types, ref_ids, type_params, recv, trait_id })
+}
+
+priv fn dot_hint_candidate_pkg(
+    mut cs: QuerySession, mut cache: DotHintCache, caller: MemberInput, meta: blood.PkgMeta,
+    kind: DotHintCaller, cand_id: blood_core.DefId, member: str, recv_ty: blood.TyTree,
+    seen_pkgs: Vec<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    let name = dot_hint_binding(mut cs, mut cache.bindings, cand_id) ?? return .None
+    let pkg = name.pkg
+    let own = caller.name.pkg
+    if pkg == "" || pkg == "std" || seen_pkgs.contains(pkg)
+        || dot_hint_pkg_listed(pkg, own, meta, kind)
+        || blood.ingest.vis_is_private(name.label)
+    {
+        return .None
+    }
+    if !cache.cands.contains(cand_id) {
+        let built = (try dot_hint_build_cand(mut cs, cand_id, name)).ok() ?? return .None
+        cache.cands.insert(cand_id, move built)
+    }
+    let slots_kind = cache.caller_slots
+    let (matched, trait_id) = {
+        let .Some(.Some(cand)) = cache.cands.get_view(cand_id) else { return .None }
+        let rid = blood.ty_strip_view(recv_ty.types, recv_ty.root)
+        let bound: Vec<(u32, blood.TyId)> = []
+        let remaining = DOT_HINT_MAX_STEPS
+        let ok = dot_hint_ty_matches(
+            mut cs, mut cache.bindings, mut cache.hops, caller, slots_kind, recv_ty.types, rid,
+            cand, cand.recv, 0, mut remaining, mut bound,
+        )
+        (ok, cand.trait_id)
+    }
+    if !matched { return .None }
+    if trait_id is .Some(tr_id)
+        && !dot_hint_trait_has_op(mut cs, mut cache, tr_id, pkg, own, meta, kind, member)
+    {
+        return .None
+    }
+    .Some(pkg.clone())
+}
+
+priv fn dot_hint_bucket(
+    mut cs: QuerySession, mut cache: DotHintCache, key: blood_core.InputKey,
+) -> Option<Vec<blood_core.DefId>> needs { std.sys.Fs } {
+    if cache.buckets.get_cloned(key) is .Some(hit) { return hit }
+    let val = (try fetch_input(mut cs.reader.owner, cs.result.evaluated.fence, key)).ok()
+        ?? return .None
+    let cands: Option<Vec<blood_core.DefId>> = if val.bytes is .Some(raw) {
+        (try decode_answer<Vec<blood_core.DefId>>(raw.view_of())).ok()
+    } else { .None }
+    cache.buckets.insert(key, cands.clone())
+    cands
+}
+
+priv fn dot_hint_format(
+    cs: QuerySession, mut cache: DotHintCache, own: str, meta: blood.PkgMeta, kind: DotHintCaller,
+    member: str, pkgs: [str],
+) -> str {
+    let manifest = "package `$own`'s `package.blood`"
+    let all_test = kind is .Production && (for p in pkgs {
+        if !meta.test_deps.contains(p) { break false }
+    } else { true })
+    let single = pkgs.len() == 1
+    let head = if single {
+        "`.$member` is a method of package `${pkgs[0]}`"
+    } else {
+        "`.$member` is a method of packages ${std.text.join(["`$p`" for p in pkgs], ", ")}"
+    }
+    if kind is .External {
+        return "$head, which package `$own` does not list in `deps`"
+    }
+    let where_msg = if all_test { "lists only in `test_deps`" }
+        else if kind is .Test { "does not list in `deps` or `test_deps`" }
+        else { "does not list in `deps`" }
+    if !single {
+        let tail = if all_test { ": move the package from `test_deps` to `deps`" } else { "" }
+        return "$head, which $manifest $where_msg$tail"
+    }
+    let pkg = pkgs[0]
+    let local = dot_hint_pkg_meta(cs, mut cache, pkg) is .Some(cm) && !cm.is_external
+    let fix = if local && all_test { "move `Dep { name: \"$pkg\" }` from `test_deps` to `deps`" }
+        else if local { "add `Dep { name: \"$pkg\" }`" }
+        else if all_test { "move its `Dep` (with its `source`) to `deps`" }
+        else { "declare a `Dep` for `$pkg` with its `source`" }
+    "$head, which $manifest $where_msg: $fix"
+}
+
+priv fn dot_hint_for(
+    mut cs: QuerySession, mut cache: DotHintCache, caller: MemberInput, meta: blood.PkgMeta,
+    kind: DotHintCaller, member: str, recv_ty: blood.TyTree,
+) -> Option<str> needs { std.sys.Fs } {
+    let head = dot_hint_recv_head(mut cs, mut cache, caller, recv_ty) ?? return .None
+    let key = method_bucket(member, qt_head_digest(head)).key()
+    let cands = dot_hint_bucket(mut cs, mut cache, key) ?? return .None
+    let pkgs: Vec<str> = []
+    for cand_id in cands {
+        if dot_hint_candidate_pkg(
+            mut cs, mut cache, caller, meta, kind, cand_id, member, recv_ty, pkgs,
+        ) is .Some(pkg) {
+            pkgs.push(move pkg)
+        }
+    }
+    if pkgs.len() == 0 { return .None }
+    pkgs.sort()
+    .Some(dot_hint_format(cs, mut cache, caller.name.pkg, meta, kind, member, pkgs.view_of()))
+}
+
+priv fn dot_hint_eligible(d: blood.Diag) -> bool {
+    d.code is .DotCall && d.args.len() == 2 && d.args[0] is .Word { text }
+        && text != "" && !text.contains(" ") && !blood.builtin_copy_member(text)
+        && d.args[1] is .Ty
+}
+
+/// Append a missing-dependency hint `Word` at `args[2]` on missing-method `Code.DotCall`
+/// diagnostics (`[Word(member), Ty(recv)]`), keeping `args[0]` and `args[1]` intact.
+priv fn enrich_undeclared_dot_issues(mut cs: QuerySession) needs { std.sys.Fs } {
+    if cs.released is .Some || cs.result.issues.len() == 0 { return }
+    let cache = DotHintCache {}
+    for i in 0..cs.result.issues.len() {
+        if cs.result.issues[i].blocked || cs.result.issues[i].fault.len() == 0 { continue }
+        let .Some(id) = cs.result.issues[i].member_id() else { continue }
+        let fault = blood_core.unpacked<blood.drive_core.Fault>(
+            cs.result.issues[i].fault.view_of(),
+        ) ?? continue
+        if !(fault.stage is .Check) { continue }
+        let .Rejected { diags } = move fault.why else { continue }
+        if !(for d in diags { if dot_hint_eligible(d) { break true } } else { false }) { continue }
+        let .Some(caller) = (try dot_hint_member(mut cs, mut cache, id)).ok() ?? .None
+            else { continue }
+        let own = caller.name.pkg
+        let .Some(meta) = dot_hint_pkg_meta(cs, mut cache, own) else { continue }
+        if caller.trust is .Std || meta.trust is .Std { continue }
+        cache.caller_slots = dot_hint_caller_slots(caller)
+        let is_test = caller.batch is .Test || (caller.form.canon.len() != 0
+            && blood.codec.def_tag_of(caller.form.canon[0]) is .Some(.Test))
+        let kind: DotHintCaller = if meta.is_external { .External }
+            else if is_test { .Test } else { .Production }
+        let changed = false
+        for j in 0..diags.len() {
+            if !dot_hint_eligible(diags[j]) { continue }
+            let hint: Option<str> = match (diags[j].args[0], diags[j].args[1]) {
+                (.Word { text: member }, .Ty { ty: recv_ty }) => {
+                    dot_hint_for(mut cs, mut cache, caller, meta, kind, member, recv_ty)
+                }
+                _ => .None
+            }
+            if hint is .Some(text) {
+                diags[j].args.push(.Word { text: move text })
+                changed = true
+            }
+        }
+        if changed {
+            fault.why = .Rejected { diags: move diags }
+            cs.result.issues[i].fault = blood_core.packed(fault)
+        }
+    }
+}

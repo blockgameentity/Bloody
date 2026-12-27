@@ -1,0 +1,573 @@
+namespace blood.check;
+
+@derive(Copy)
+priv enum ImplHeadOwner {
+    Pkg { id: blood.PackageId }
+    UncoveredParam
+    /// The head names no row this check can place in a package (an id outside the type table, an
+    /// empty or unresolvable slot path, a row outside `row_pkgs`): the orphan rule rejects it
+    /// rather than guess the current package owns it.
+    Unknown
+}
+
+priv fn impl_head_owner_node(
+    sigs: blood.Sigs,
+    types: blood.Types,
+    root: blood.TyId,
+    row_pkgs: Vec<blood.PackageId>,
+    std_pkg: blood.PackageId,
+) -> ImplHeadOwner {
+    let i = blood.Ordinal.index(root)
+    if i >= types.nodes.len() { return ImplHeadOwner.Unknown }
+    match types.nodes[i] {
+        .Param { .. } | .Infer { .. } => ImplHeadOwner.UncoveredParam
+        .Named { slot, .. } | .Variant { slot, .. } => match blood.row_at(sigs, slot) {
+            .Some(r) if r.to_u64() < row_pkgs.len() =>
+                ImplHeadOwner.Pkg { id: row_pkgs[r.to_u64()] }
+            _ => ImplHeadOwner.Unknown
+        }
+        .View { .. } => ImplHeadOwner.Unknown
+        _ => ImplHeadOwner.Pkg { id: std_pkg }
+    }
+}
+
+priv fn impl_head_owner(
+    sigs: blood.Sigs,
+    types: blood.Types,
+    ty: blood.TyId,
+    own_pkg: blood.PackageId,
+    row_pkgs: Vec<blood.PackageId>,
+    std_pkg: blood.PackageId,
+) -> ImplHeadOwner {
+    impl_head_owner_node(sigs, types, blood.ty_strip_view(types, ty), row_pkgs, std_pkg)
+}
+
+/// Whether `target` resolves to a signature row owned by `own_pkg`, or `None` when `target` names
+/// no row in `sigs`. A row outside `row_pkgs` fails closed as `Some(false)`.
+priv fn trait_row_local(
+    sigs: blood.Sigs,
+    target: blood.SlotPath,
+    own_pkg: blood.PackageId,
+    row_pkgs: Vec<blood.PackageId>,
+) -> Option<bool> {
+    let .Some(trait_row) = blood.row_at(sigs, target) else { return .None }
+    .Some(trait_row.to_u64() < row_pkgs.len() && row_pkgs[trait_row.to_u64()] == own_pkg)
+}
+
+/// Whether `trait_` names a trait declaration that takes at least one type parameter.
+priv fn trait_is_generic(sigs: blood.Sigs, own: blood.Sig, trait_: blood.SlotPath) -> bool {
+    if is_self_slot(trait_) {
+        return own.node is .Trait { .. } && own.generics.len() != 0
+    }
+    let .Some(row) = blood.row_at(sigs, trait_) else { return false }
+    let sig = sigs.sig_view(row.to_u64())
+    sig.node is .Trait { .. } && sig.generics.len() != 0
+}
+
+/// Whether a declaration `SigNode` can carry `@derive(...)` for a trait impl: non-linear,
+/// non-union `struct` and `enum` declarations. Refined `type Name = Base where ...` declarations
+/// are refused at resolve (`derive_attr`), `@repr(C, union)` structs are refused by
+/// `schema_describe`, and other declarations (such as `service` or `fn`) are not supported by
+/// the standard value derivers (`@derive` there generates companion items or a program entry
+/// rather than an impl of the derived trait for that declaration).
+///
+/// `LocalNonDerivable` is intentionally conservative on `linear` types (where standard derives
+/// such as `Copy`/`Clone`/`Eq`/`Default`/`Show`/`Ord`/`Hash`/`Json` are refused via
+/// `std.meta.check_target_non_linear`); per-trait shape restrictions such as `std.Name` or
+/// `cli.Value` are left for a follow-up.
+priv fn sig_node_derivable(node: blood.SigNode) -> bool {
+    match node {
+        .Struct { ownership, repr, .. } => !ownership.is_linear() && !(repr is .Union)
+        .Enum { ownership, .. } => !ownership.is_linear()
+        _ => false
+    }
+}
+
+/// Whether `root` (already view-stripped) names a signature row whose declaration can carry
+/// `@derive(...)`. Non-nominal types (scalars, tuples, slices, arrays, functions, etc.), variant
+/// types, and non-derivable declarations return `false`.
+priv fn impl_head_derivable(sigs: blood.Sigs, types: blood.Types, root: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(root)
+    if i >= types.nodes.len() { return false }
+    let .Named { slot, .. } = types.nodes[i] else { return false }
+    let .Some(r) = blood.row_at(sigs, slot) else { return false }
+    sig_node_derivable(sigs.sig_view(r.to_u64()).node)
+}
+
+/// Classify a missing `(trait_, ty)` obligation against `own_pkg` using the same orphan-rule
+/// helpers as `check_impl_orphan` and declaration derivability (`sig_node_derivable`), so
+/// `Code.TraitImpl` hints never suggest `@derive` on a foreign, refined, union, linear, or
+/// non-nominal type, or an `impl` the orphan rule would refuse. Type parameters and trait `Self`
+/// (an empty self-reference on `SigNode.Trait` or a default method's `self_param`, where
+/// `spell_ty` spells the trait name or synthetic `T<m>`) are classified even when `own_pkg` is
+/// `None`; concrete types return `None` without `own_pkg`, when `trait_` names no row, or when
+/// the head is an inference variable.
+priv fn trait_impl_owner(
+    sigs: blood.Sigs,
+    own: blood.Sig,
+    self_param: Option<u32>,
+    types: blood.Types,
+    trait_: blood.SlotPath,
+    ty: blood.TyId,
+    own_pkg: Option<blood.PackageId>,
+    row_pkgs: Vec<blood.PackageId>,
+    std_pkg: blood.PackageId,
+) -> Option<blood.TraitImplOwner> {
+    let root = blood.ty_strip_view(types, ty)
+    let i = blood.Ordinal.index(root)
+    let is_self_ref = if i < types.nodes.len() {
+        match types.nodes[i] {
+            .Param { index } => {
+                return if self_param == .Some(index) {
+                    .Some(.TraitSelf)
+                } else {
+                    .Some(.TypeParam)
+                }
+            }
+            .Named { slot, .. } | .Variant { slot, .. } if is_self_slot(slot) => {
+                if own.node is .Trait { .. } { return .Some(.TraitSelf) }
+                true
+            }
+            _ => false
+        }
+    } else {
+        false
+    }
+    let .Some(pkg) = own_pkg else { return .None }
+    let trait_local: Option<bool> = if is_self_slot(trait_) {
+        if own.node is .Trait { .. } { .Some(true) } else { .None }
+    } else {
+        trait_row_local(sigs, trait_, pkg, row_pkgs)
+    }
+    let .Some(is_local_trait) = trait_local else { return .None }
+    let is_variant_head = i < types.nodes.len() && types.nodes[i] is .Variant { .. }
+    let (head, derivable): (ImplHeadOwner, bool) = if is_self_ref {
+        if blood.sig_is_data(own.node) {
+            (.Pkg(pkg), !is_variant_head && sig_node_derivable(own.node))
+        } else if own.node is .Impl { self_ty, .. } {
+            let impl_root = blood.ty_strip_view(own.types, self_ty)
+            (
+                impl_head_owner_node(sigs, own.types, impl_root, row_pkgs, std_pkg),
+                !is_variant_head && impl_head_derivable(sigs, own.types, impl_root),
+            )
+        } else {
+            (.Unknown, false)
+        }
+    } else {
+        (
+            impl_head_owner_node(sigs, types, root, row_pkgs, std_pkg),
+            impl_head_derivable(sigs, types, root),
+        )
+    }
+    match head {
+        .UncoveredParam => .None
+        .Pkg { id } if id == pkg =>
+            if derivable { .Some(.LocalType) } else { .Some(.LocalNonDerivable) }
+        .Pkg { .. } | .Unknown =>
+            if is_local_trait { .Some(.LocalTrait) } else { .Some(.Foreign) }
+    }
+}
+
+/// Complete any `Code.TraitImpl` diagnostic in `diags` that carries both a trait `Def` and a `Ty` but
+/// was emitted without names and package metadata (such as header-only checks), so that it says what
+/// `trait_miss` says: the trait's name after its `Def`, and `DiagArg.ImplOwner` at the end. A type
+/// parameter has its owner already and only lacks the name.
+pub fn attach_trait_impl_owners(
+    sigs: blood.Sigs,
+    own: blood.Sig,
+    own_pkg: blood.PackageId,
+    row_pkgs: Vec<blood.PackageId>,
+    mut diags: Vec<blood.Diag>,
+) {
+    let std_pkg = blood.PackageId.of_root("std")
+    for i in 0..diags.len() {
+        if !(diags[i].code is .TraitImpl) { continue }
+        let def_slot: Option<blood.SlotPath> = .None
+        let self_ty: Option<blood.TyTree> = .None
+        let args: Vec<blood.DiagArg> = []
+        for j in 0..diags[i].args.len() {
+            args.push(diags[i].args[j].clone())
+            match diags[i].args[j] {
+                .Def { slot } => if def_slot is .None {
+                    def_slot = .Some(slot.clone())
+                    let named = j + 1 < diags[i].args.len() && diags[i].args[j + 1] is .Word
+                    if !named && blood.row_at(sigs, slot) is .Some(row) && row.to_u64() < sigs.names.len() && sigs.names[row.to_u64()] != "" {
+                        args.push(.Word(sigs.names[row.to_u64()].clone()))
+                    }
+                }
+                .Ty { ty } => if self_ty is .None { self_ty = .Some(ty.clone()) }
+                _ => ()
+            }
+        }
+        let .Some(slot) = def_slot else { continue }
+        let .Some(ty) = self_ty else { continue }
+        if blood.trait_impl_owner_arg(diags[i]) is .None && trait_impl_owner(
+            sigs, own, .None, ty.types, slot, ty.root, .Some(own_pkg), row_pkgs, std_pkg,
+        ) is .Some(owner) {
+            args.push(.ImplOwner { owner, generic: trait_is_generic(sigs, own, slot) })
+        }
+        diags[i].args = move args
+    }
+}
+
+/// Reject an orphan `impl` unless its trait belongs to `own_pkg` or `self_ty`'s head is owned
+/// by `own_pkg`.
+///
+/// Trait arguments are deliberately not consulted: coherence keys on `(trait, Self)` alone
+/// (`check_impl_overlap`) and impl selection buckets on the `Self` head (`impl_match_bucket`), so a
+/// local type in a generic trait argument is not a local head. `impl ForeignTrait<Local> for
+/// ForeignType` still collides with every other `impl ForeignTrait<_> for ForeignType`, and letting
+/// it skip the orphan rule would let two packages claim that one key.
+pub fn check_impl_orphan(sigs: blood.Sigs, own: blood.Sig, own_pkg: blood.PackageId, row_pkgs: Vec<blood.PackageId>, std_pkg: blood.PackageId, at: blood.Site) fails { blood.Rejected } {
+    let blood.SigNode.Impl { target, self_ty, .. } = own.node else { return }
+    let .Some(trait_local) = trait_row_local(sigs, target, own_pkg, row_pkgs) else {
+        fail impl_reject(own, target, self_ty, at, blood.Code.OrphanImpl, "impl's trait names no signature row, so its owning package is unknown")
+    }
+    if trait_local { return }
+    match impl_head_owner(sigs, own.types, self_ty, own_pkg, row_pkgs, std_pkg) {
+        ImplHeadOwner.Pkg { id } => if id == own_pkg { return }
+        ImplHeadOwner.UncoveredParam | ImplHeadOwner.Unknown => ()
+    }
+    fail impl_reject(own, target, self_ty, at, blood.Code.OrphanImpl, "impl defines neither the trait nor an uncovered local type in this package")
+}
+
+@derive(Copy, Eq)
+priv enum ImplSide { Left, Right }
+
+priv fn ImplSide.table(side: ImplSide, ta: blood.Types, tb: blood.Types) -> view blood.Types from { ta, tb } {
+    match side {
+        .Left => ta
+        .Right => tb
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ImplUTerm { priv side: ImplSide, priv id: blood.TyId }
+
+/// Collision-free set key for `ImplUTerm` (`blood.TyId` wraps a `u32` and has no `std.Hash` impl).
+priv fn u_term_key(t: ImplUTerm) -> u64 {
+    let tag: u64 = match t.side { .Left => 0, .Right => 1u64 << 48 }
+    tag | blood.Ordinal.index(t.id)
+}
+
+priv fn u_var(t: ImplUTerm, ta: blood.Types, tb: blood.Types, na: u64, total: u64) -> Option<u64> {
+    let types = t.side.table(ta, tb)
+    let idx = blood.Ordinal.index(t.id)
+    if idx >= types.nodes.len() { return .None }
+    let .Param(raw) = types.nodes[idx] else { return .None }
+    let v = match t.side {
+        .Left => raw.to_u64()
+        .Right => na + raw.to_u64()
+    }
+    if v < total { .Some(v) } else { .None }
+}
+
+priv fn u_resolve(term: ImplUTerm, ta: blood.Types, tb: blood.Types, na: u64, binds: Vec<Option<ImplUTerm>>) -> ImplUTerm {
+    let cur = term
+    let steps: u64 = 0
+    while steps <= binds.len() {
+        let .Some(v) = u_var(cur, ta, tb, na, binds.len()) else { break }
+        let .Some(next) = binds[v] else { break }
+        cur = next
+        steps = steps + 1
+    }
+    cur
+}
+
+priv fn u_push_term_kids(t: ImplUTerm, ta: blood.Types, tb: blood.Types, mut stack: Vec<ImplUTerm>) {
+    let types = t.side.table(ta, tb)
+    let idx = blood.Ordinal.index(t.id)
+    if idx >= types.nodes.len() { return }
+    let i: u64 = 0
+    while blood.ty_child_at(types.nodes[idx], i) is .Some(id) {
+        stack.push(ImplUTerm { side: t.side, id })
+        i += 1
+    }
+}
+
+priv fn u_occurs(target: u64, root: ImplUTerm, ta: blood.Types, tb: blood.Types, na: u64, binds: Vec<Option<ImplUTerm>>) -> bool {
+    let stack: Vec<ImplUTerm> = [root]
+    let seen = Set.new<u64>()
+    let wi: u64 = 0
+    while wi < stack.len() {
+        let cur = u_resolve(stack[wi], ta, tb, na, binds)
+        wi = wi + 1
+        if !seen.insert(u_term_key(cur)) { continue }
+        if u_var(cur, ta, tb, na, binds.len()) is .Some(v) {
+            if v == target { return true }
+            continue
+        }
+        u_push_term_kids(cur, ta, tb, mut stack)
+    }
+    false
+}
+
+priv fn u_step(ra: ImplUTerm, rb: ImplUTerm, ta: blood.Types, tb: blood.Types) -> blood.TyStep {
+    blood.ty_step(ra.side.table(ta, tb), ra.id, rb.side.table(ta, tb), rb.id, .Exact)
+}
+
+/// Child `k` of a Kids or Nominal step's term, read in place from the term's own side's table.
+priv fn u_kid(term: ImplUTerm, k: u64, ta: blood.Types, tb: blood.Types) -> ImplUTerm {
+    ImplUTerm { side: term.side, id: blood.ty_kid(term.side.table(ta, tb), term.id, k) }
+}
+
+/// The Sigs row a Nominal step's head names from `start`, its slot path read in place from the
+/// term's own side's table; None for a head that is no nominal or a path off the tables.
+priv fn u_head_row(sigs: blood.Sigs, start: u32, term: ImplUTerm, ta: blood.Types, tb: blood.Types) -> Option<u32> {
+    u_slot_row(sigs, start, term.side.table(ta, tb), term.id)
+}
+
+/// The row `path`, written in an `impl` signature, names from `start`: `blood.row_from`, except that an
+/// empty path names no row. `row_from` answers `start` itself there, which would read an impl's trait
+/// target or `Self` head as the impl's own row.
+priv fn impl_row_from(sigs: blood.Sigs, start: u32, path: blood.SlotPath) -> Option<u32> {
+    if path.slots.len() == 0 { .None } else { blood.row_from(sigs, start, path) }
+}
+
+priv fn u_slot_row(sigs: blood.Sigs, start: u32, types: blood.Types, id: blood.TyId) -> Option<u32> {
+    let idx = blood.Ordinal.index(id)
+    if idx >= types.nodes.len() { return .None }
+    match types.nodes[idx] {
+        blood.TyNode.Named { slot, .. } | blood.TyNode.Variant { slot, .. } => impl_row_from(sigs, start, slot)
+        _ => .None
+    }
+}
+
+/// First-order syntactic Robinson unification of two `impl` `Self` types (outer `view` stripped)
+/// in disjoint generic-parameter namespaces with an occurs check. `start_a` / `start_b` pass
+/// `std.u32.MAX` for the subject's own `Sig` (resolved via `row_at`) or the sibling row index.
+/// `true` means the two may overlap: a nominal head that names no row is not proof of a difference,
+/// so only its arguments can still tell the pair apart. Once `steps` exceeds
+/// `TY_SAME_INLINE_STEPS`, each expanded non-variable pair is recorded before its children are
+/// queued (pairs completed during warm-up are not inserted), so later repeats (shared nodes or
+/// cycles) are skipped.
+pub fn unify_impl_self(sigs: blood.Sigs, sig_a: blood.Sig, start_a: u32, self_a: blood.TyId, sig_b: blood.Sig, start_b: u32, self_b: blood.TyId) -> bool {
+    let na = sig_a.generics.len()
+    let total = na + sig_b.generics.len()
+    let binds: Vec<Option<ImplUTerm>> = Vec.filled(total, Option<ImplUTerm>.None)
+    let root_a = blood.ty_strip_view(sig_a.types, self_a)
+    let root_b = blood.ty_strip_view(sig_b.types, self_b)
+    if blood.Ordinal.index(root_a) >= sig_a.types.nodes.len() || blood.Ordinal.index(root_b) >= sig_b.types.nodes.len() { return false }
+    if sig_a.types.nodes[blood.Ordinal.index(root_a)] is blood.TyNode.View { return false }
+    if sig_b.types.nodes[blood.Ordinal.index(root_b)] is blood.TyNode.View { return false }
+    let work: Vec<(ImplUTerm, ImplUTerm)> = [(ImplUTerm { side: .Left, id: root_a }, ImplUTerm { side: .Right, id: root_b })]
+    let wi: u64 = 0
+    let steps: u64 = 0
+    let seen = Set.new<(u64, u64)>()
+    while wi < work.len() {
+        let (pa, pb) = work[wi]
+        wi = wi + 1
+        let ra = u_resolve(pa, sig_a.types, sig_b.types, na, binds)
+        let rb = u_resolve(pb, sig_a.types, sig_b.types, na, binds)
+        if ra == rb { continue }
+        let va = u_var(ra, sig_a.types, sig_b.types, na, total)
+        let vb = u_var(rb, sig_a.types, sig_b.types, na, total)
+        match (va, vb) {
+            (.Some(i), .Some(j)) => {
+                if i != j { binds[i] = Option.Some(rb) }
+            }
+            (.Some(i), .None) => {
+                if u_occurs(i, rb, sig_a.types, sig_b.types, na, binds) { return false }
+                binds[i] = Option.Some(rb)
+            }
+            (.None, .Some(j)) => {
+                if u_occurs(j, ra, sig_a.types, sig_b.types, na, binds) { return false }
+                binds[j] = Option.Some(ra)
+            }
+            (.None, .None) => {
+                let step = u_step(ra, rb, sig_a.types, sig_b.types)
+                if step is blood.TyStep.Differ { return false }
+                if step is blood.TyStep.Same { continue }
+                steps = steps + 1
+                if steps > TY_SAME_INLINE_STEPS && !seen.insert((u_term_key(ra), u_term_key(rb))) { continue }
+                match step {
+                    blood.TyStep.Differ | blood.TyStep.Same => ()
+                    blood.TyStep.Kid { left, right, .. } => work.push((ImplUTerm { side: ra.side, id: left }, ImplUTerm { side: rb.side, id: right }))
+                    blood.TyStep.Kids { count } => {
+                        for k in 0..count {
+                            work.push((u_kid(ra, k, sig_a.types, sig_b.types), u_kid(rb, k, sig_a.types, sig_b.types)))
+                        }
+                    }
+                    blood.TyStep.Nominal { count } => {
+                        let sa = if ra.side is .Left { start_a } else { start_b }
+                        let sb = if rb.side is .Left { start_a } else { start_b }
+                        let rp = u_head_row(sigs, sa, ra, sig_a.types, sig_b.types)
+                        let rq = u_head_row(sigs, sb, rb, sig_a.types, sig_b.types)
+                        if rp is .Some(p) && rq is .Some(q) && !same_sig_row(sigs, p, q) { return false }
+                        for k in 0..count {
+                            work.push((u_kid(ra, k, sig_a.types, sig_b.types), u_kid(rb, k, sig_a.types, sig_b.types)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A signature `Self` head after its outer `view` is stripped: the `impl_head_key` an impl bucket
+/// reads, and the row a nominal head's slot resolves to, so two keys that differ by row can still
+/// name one definition the store reached at two rows.
+@derive(Copy)
+priv struct ImplSelfHead { key: u64, row: Option<u32> }
+
+/// The head `self_ty` presents for overlap: `blood.ty_strip_view` first (selection ignores outer `view`),
+/// then `impl_head_key`, with a nominal's row resolved from `start` (`std.u32.MAX` for the subject's
+/// own `Sig`, the sibling's row otherwise). None for a head that takes no key.
+priv fn impl_self_head(sigs: blood.Sigs, sig: blood.Sig, start: u32, self_ty: blood.TyId) -> Option<ImplSelfHead> {
+    let head = blood.ty_strip_view(sig.types, self_ty)
+    let i = blood.Ordinal.index(head)
+    if i >= sig.types.nodes.len() { return .None }
+    let node = sig.types.nodes[i]
+    let head_row: Option<u32> = match node { blood.TyNode.Named { slot, .. } => impl_row_from(sigs, start, slot), _ => .None }
+    match impl_head_key(node, head_row) {
+        .Some(key) => .Some(ImplSelfHead { key, row: head_row })
+        .None => .None
+    }
+}
+
+/// Whether two heads can still name one type, so the pair needs `unify_impl_self`: equal keys always
+/// can, two nominal heads can when the store reached one definition at two rows (`same_sig_row`),
+/// and every other difference is two constructors `ty_step` refuses.
+priv fn impl_self_heads_meet(sigs: blood.Sigs, a: ImplSelfHead, b: ImplSelfHead) -> bool {
+    if a.key == b.key { return true }
+    match (a.row, b.row) {
+        (.Some(ra), .Some(rb)) => same_sig_row(sigs, ra, rb),
+        _ => false,
+    }
+}
+
+/// Reject an `impl` when any distinct sibling `impl` of the same trait in `sigs.slot` has a
+/// unifiable `view`-stripped `Self` type (Blood selects impls by `Self` alone). A sibling whose
+/// stripped head takes a key the subject's own head differs from cannot unify (`ty_step` refuses two
+/// constructors), so it is skipped without a unification walk. A sibling whose trait names no row may
+/// be for this trait, so it is refused too unless its `Self` is disjoint.
+pub fn check_impl_overlap(sigs: blood.Sigs, own: blood.Sig, own_subject: Option<blood.DefSubject>, at: blood.Site) fails { blood.Rejected } {
+    let blood.SigNode.Impl { target, self_ty, .. } = own.node else { return }
+    let .Some(trait_row) = blood.row_at(sigs, target) else { fail impl_not_trait(own, target, self_ty, at) }
+    let own_head = impl_self_head(sigs, own, std.u32.MAX, self_ty)
+    let seen = Set.new<u32>()
+    for row in sigs.slot {
+        let ru = row.to_u64()
+        if ru >= sigs.sig_count() { continue }
+        if own_subject is .Some(me) && ru < sigs.lineages.len() && sigs.lineages[ru] == me { continue }
+        let sig = sigs.sig_view(ru)
+        let blood.SigNode.Impl { target: sib_target, self_ty: sib_self, .. } = sig.node else { continue }
+        let sib_trait = impl_row_from(sigs, row, sib_target)
+        if sib_trait is .Some(theirs) && !same_sig_row(sigs, trait_row, theirs) { continue }
+        if own_head is .Some(mine) {
+            if impl_self_head(sigs, sig, row, sib_self) is .Some(theirs) && !impl_self_heads_meet(sigs, mine, theirs) { continue }
+        }
+        if !seen.insert(row) { continue }
+        if unify_impl_self(sigs, own, std.u32.MAX, self_ty, sig, row, sib_self) {
+            let text = if sib_trait is .Some(_) { "conflicting impl with unifiable Self type for the same trait" } else { "another impl with unifiable Self type names no trait row, so it may be for the same trait" }
+            fail impl_reject(own, target, self_ty, at, blood.Code.OverlappingImpl, move text)
+        }
+    }
+}
+
+/// Reject a blanket `impl<T> Trait for T` (bounded or not, `view`-stripped) where it is declared.
+/// Blood allows no overlapping impls, so an impl for every `T` would bar every other impl of the
+/// trait for good, and impl selection never answers it; refusing it here, used or not, keeps it from
+/// checking clean and failing only at its first use. `impl<T> Trait for Vec<T>` has a head and stays.
+pub fn check_impl_blanket(own: blood.Sig, at: blood.Site) fails { blood.Rejected } {
+    let blood.SigNode.Impl { target, self_ty, .. } = own.node else { return }
+    let root = blood.Ordinal.index(blood.ty_strip_view(own.types, self_ty))
+    if root >= own.types.nodes.len() || !(own.types.nodes[root] is blood.TyNode.Param) { return }
+    fail impl_reject(own, target, self_ty, at, blood.Code.BlanketImpl, "a blanket impl for every type would overlap every other impl of this trait (Blood allows no overlapping impls): write `fn Trait.helper<T: Bound>(x: T)` or a default trait method instead")
+}
+
+/// Reject an `impl` type parameter that appears in neither `Self` nor any trait type argument.
+/// Parameterized bounds on constrained parameters do not count because open trait-argument impls
+/// (`impl<S> Seen<S> for All`) mean `Self` does not uniquely determine a bound's type arguments.
+/// Runs one iterative BFS over `own.types` so every type node is visited at most once. Uses
+/// `Code.UnsupportedType` like `impl_not_trait` and `impl_marker_trait` so `[Def, Ty, Word]`
+/// preserves the trailing explanation.
+priv fn check_impl_unconstrained_params(own: blood.Sig, at: blood.Site) fails { blood.Rejected } {
+    let blood.SigNode.Impl { target, args: trait_args, self_ty, .. } = own.node else { return }
+    let gen_count = own.generics.len()
+    if gen_count == 0 { return }
+    let node_count = own.types.nodes.len()
+    let visited = TypeVisit { limit: node_count }
+    let constrained = Vec.filled(gen_count, false)
+    let work = Vec.with_capacity<blood.TyId>(1 + trait_args.len())
+    work.push(self_ty)
+    for arg in trait_args { work.push(arg) }
+    let wi = 0u64
+    while wi < work.len() {
+        let k = blood.Ordinal.index(work[wi])
+        wi += 1
+        if k >= node_count || !type_visit_mark(mut visited, k) { continue }
+        match own.types.nodes[k] {
+            blood.TyNode.Param { index } => {
+                let idx = index.to_u64()
+                if idx < gen_count { constrained[idx] = true }
+            }
+            _ => {
+                let ci = 0u64
+                while blood.ty_child_at(own.types.nodes[k], ci) is .Some(child) {
+                    work.push(child)
+                    ci += 1
+                }
+            }
+        }
+    }
+    for ok in constrained {
+        if !ok {
+            fail impl_reject(own, target, self_ty, at, blood.Code.UnsupportedType, "unconstrained impl type parameter: every type parameter on an `impl` must appear in the `Self` type or in a trait type argument")
+        }
+    }
+}
+
+priv fn impl_reject(own: blood.Sig, target: blood.SlotPath, self_ty: blood.TyId, at: blood.Site, code: blood.Code, move text: str) -> blood.Rejected {
+    reject(at, code, [
+        blood.DiagArg.Def { slot: target.clone() },
+        blood.DiagArg.Ty { ty: blood.detach_ty(own.types, self_ty) },
+        blood.DiagArg.Word { text: move text },
+    ])
+}
+
+/// An impl whose target names no trait row: refused, never treated as coherent. Uses
+/// `Code.UnsupportedType` because `TypeMismatch` with `[Def, Ty, Word]` drops the trailing word in
+/// `diag_mismatch_clause`, leaving only "found `T`".
+priv fn impl_not_trait(own: blood.Sig, target: blood.SlotPath, self_ty: blood.TyId, at: blood.Site) -> blood.Rejected {
+    impl_reject(own, target, self_ty, at, blood.Code.UnsupportedType, "impl target does not name a trait")
+}
+
+/// Reject an explicit `impl` of one of the six structural marker traits (`Copy`, `Clone`,
+/// `Discard`, `Storable`, `Portable`, `Shareable`): all six are decided structurally from the
+/// type's parts, never from an `impl` block. Uses `Code.UnsupportedType` (not `TraitImpl`, which
+/// renders "no impl of ..." and triggers candidate widening, and not `TypeMismatch` with `[Def, Ty, Word]`,
+/// which drops the trailing word in `diag_mismatch_clause`).
+priv fn impl_marker_trait(own: blood.Sig, target: blood.SlotPath, self_ty: blood.TyId, marker: blood.MarkerTrait, at: blood.Site) -> blood.Rejected {
+    let text = match marker {
+        blood.MarkerTrait.Copy => "cannot write an explicit `impl` of `std.Copy`: use `@derive(Copy)` on the struct or enum instead"
+        blood.MarkerTrait.Clone => "cannot write an explicit `impl` of `std.Clone`: non-linear types are `Clone` structurally by their fields (`.clone()` is built in)"
+        blood.MarkerTrait.Discard => "cannot write an explicit `impl` of `std.Discard`: it is decided structurally by the type's parts (remove the `impl`)"
+        blood.MarkerTrait.Storable => "cannot write an explicit `impl` of `std.Storable`: it is decided structurally by the type's parts (remove the `impl`)"
+        blood.MarkerTrait.Portable => "cannot write an explicit `impl` of `std.Portable`: it is decided structurally by the type's parts (remove the `impl`)"
+        blood.MarkerTrait.Shareable => "cannot write an explicit `impl` of `std.Shareable`: it is decided structurally by the type's parts (remove the `impl`)"
+    }
+    impl_reject(own, target, self_ty, at, blood.Code.UnsupportedType, move text)
+}
+
+/// Declaration-time trait coherence: the blanket-impl ban, the structural marker-trait ban, the
+/// unconstrained-parameter ban, the orphan rule, then the syntactic `Self` overlap check. An impl
+/// whose target names no trait row, names a row that is not a `Trait`, names one of the six
+/// structural marker traits, passes the wrong number of trait arguments, or leaves an impl type
+/// parameter unconstrained is refused here, not waved through to a later check, so coherence holds
+/// without relying on check order.
+pub fn check_impl_coherence(sigs: blood.Sigs, own: blood.Sig, own_subject: Option<blood.DefSubject>, own_pkg: blood.PackageId, row_pkgs: Vec<blood.PackageId>, std_pkg: blood.PackageId, at: blood.Site) fails { blood.Rejected } {
+    let blood.SigNode.Impl { target, args: trait_args, self_ty, .. } = own.node else { return }
+    check_impl_blanket(own, at)?
+    let .Some(trait_row) = blood.row_at(sigs, target) else { fail impl_not_trait(own, target, self_ty, at) }
+    if trait_row.to_u64() >= sigs.sig_count() { fail impl_not_trait(own, target, self_ty, at) }
+    let trait_sig = sigs.sig_view(trait_row.to_u64())
+    if !(trait_sig.node is blood.SigNode.Trait) { fail impl_not_trait(own, target, self_ty, at) }
+    if blood.marker_trait_sig(trait_sig) is .Some(marker) { fail impl_marker_trait(own, target, self_ty, marker, at) }
+    if trait_sig.generics.len() != trait_args.len() { fail reject(at, blood.Code.TypeArgument, [blood.DiagArg.Num { n: trait_sig.generics.len() }, blood.DiagArg.Num { n: trait_args.len() }]) }
+    check_impl_unconstrained_params(own, at)?
+    check_impl_orphan(sigs, own, own_pkg, row_pkgs, std_pkg, at)?
+    check_impl_overlap(sigs, own, own_subject, at)?
+}
+

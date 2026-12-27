@@ -1,0 +1,359 @@
+namespace bench.conc
+
+test "normal bounded fan-out completes with exact concurrency cap" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let (done, failed, peak) = run_normal_arena(40, 10, 2, 0u16)
+        assert failed == 0
+        assert done == 40
+        assert peak >= 2 && peak <= 10
+    }
+}
+
+test "HTTP barrier proves real overlap across poll and ClientReactorCore drivers" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let srv_ctrs = counters_new()
+        defer std.sync.Shared.release<ArenaCounters>(move srv_ctrs)
+        let seen = std.sync.Shared.new_mutex<Map<u64, u8>>(Map.new())
+        defer std.sync.Shared.release_mutex<Map<u64, u8>>(move seen)
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move port_ch)
+
+        scope {
+            let srv = fork {
+                let cs = srv_ctrs.share()
+                defer std.sync.Shared.release<ArenaCounters>(move cs)
+                let ss = seen.share()
+                defer std.sync.Shared.release_mutex<Map<u64, u8>>(move ss)
+                http_server_shard(0, 0u16, HttpMode.Barrier, 64, 0, false, 10_000, port_ch, cs, ss)
+            }
+            let port = port_ch.recv() catch { std.sync.ChannelClosed {} => 0u16 }
+            assert port != 0u16
+            let cli_snap = run_http_client(port, 1, HttpMode.Barrier, 64, 64, 1, "poll", 10_000)
+            assert cli_snap.failed == 0
+            assert cli_snap.completed == 64
+            ctr_stop(srv_ctrs)
+            send_stop_request(port)
+            srv.join_ok()
+            let ss = ctr_snap(srv_ctrs)
+            assert ss.released && ss.peak == 64 && ss.completed == 64
+
+            // Fresh barrier server so ClientReactorCore is also held until all 64 arrive.
+            let core_srv_ctrs = counters_new()
+            defer std.sync.Shared.release<ArenaCounters>(move core_srv_ctrs)
+            let core_seen = std.sync.Shared.new_mutex<Map<u64, u8>>(Map.new())
+            defer std.sync.Shared.release_mutex<Map<u64, u8>>(move core_seen)
+            let core_ch = std.sync.Channel.new<u16>(1)
+            defer std.sync.Channel.release<u16>(move core_ch)
+            let core_srv = fork {
+                let cs = core_srv_ctrs.share()
+                defer std.sync.Shared.release<ArenaCounters>(move cs)
+                let ss2 = core_seen.share()
+                defer std.sync.Shared.release_mutex<Map<u64, u8>>(move ss2)
+                http_server_shard(0, 0u16, HttpMode.Barrier, 64, 0, false, 10_000, core_ch, cs, ss2)
+            }
+            let cport = core_ch.recv() catch { std.sync.ChannelClosed {} => 0u16 }
+            assert cport != 0u16
+            let core_snap = run_http_client(cport, 1, HttpMode.Barrier, 64, 64, 1, "core", 10_000)
+            assert core_snap.failed == 0 && core_snap.completed == 64 && core_snap.checksum == cli_snap.checksum
+            ctr_stop(core_srv_ctrs)
+            send_stop_request(cport)
+            core_srv.join_ok()
+            let css = ctr_snap(core_srv_ctrs)
+            assert css.released && css.peak == 64 && css.completed == 64
+
+            // Synchronous OpenFailed (ECONNREFUSED) against the just-closed port must fail fast without leaking active slots.
+            let dead_t0 = std.sys.Clock.now()
+            let dead_snap = run_http_client(cport, 1, HttpMode.Barrier, 16, 16, 1, "core", 2_000)
+            assert dead_snap.failed == 16 && dead_snap.completed == 0
+            assert std.sys.Clock.now() - dead_t0 < 1_000_000_000
+        }
+    }
+}
+
+test "HTTP active keep-alive and reconnect modes complete cleanly" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let srv_ctrs = counters_new()
+        defer std.sync.Shared.release<ArenaCounters>(move srv_ctrs)
+        let seen = std.sync.Shared.new_mutex<Map<u64, u8>>(Map.new())
+        defer std.sync.Shared.release_mutex<Map<u64, u8>>(move seen)
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move port_ch)
+
+        scope {
+            let srv = fork {
+                let cs = srv_ctrs.share()
+                defer std.sync.Shared.release<ArenaCounters>(move cs)
+                let ss = seen.share()
+                defer std.sync.Shared.release_mutex<Map<u64, u8>>(move ss)
+                http_server_shard(0, 0u16, HttpMode.Active, 16, 0, false, 10_000, port_ch, cs, ss)
+            }
+            let port = port_ch.recv() catch { std.sync.ChannelClosed {} => 0u16 }
+            assert port != 0u16
+            let cli = run_http_client(port, 1, HttpMode.Active, 16, 16, 3, "poll", 10_000)
+            assert cli.failed == 0 && cli.completed == 48 && cli.peak == 16
+            ctr_stop(srv_ctrs)
+            send_stop_request(port)
+            srv.join_ok()
+            let ss = ctr_snap(srv_ctrs)
+            assert ss.released && ss.peak == 16 && ss.completed == 48
+        }
+
+        let rc_ctrs = counters_new()
+        defer std.sync.Shared.release<ArenaCounters>(move rc_ctrs)
+        let rc_seen = std.sync.Shared.new_mutex<Map<u64, u8>>(Map.new())
+        defer std.sync.Shared.release_mutex<Map<u64, u8>>(move rc_seen)
+        let rc_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move rc_ch)
+
+        scope {
+            let srv = fork {
+                let cs = rc_ctrs.share()
+                defer std.sync.Shared.release<ArenaCounters>(move cs)
+                let ss = rc_seen.share()
+                defer std.sync.Shared.release_mutex<Map<u64, u8>>(move ss)
+                http_server_shard(0, 0u16, HttpMode.Reconnect, 8, 0, false, 10_000, rc_ch, cs, ss)
+            }
+            let port = rc_ch.recv() catch { std.sync.ChannelClosed {} => 0u16 }
+            assert port != 0u16
+            let cli = run_http_client(port, 1, HttpMode.Reconnect, 8, 24, 1, "poll", 10_000)
+            assert cli.failed == 0 && cli.completed == 24 && cli.peak <= 8
+            ctr_stop(rc_ctrs)
+            send_stop_request(port)
+            srv.join_ok()
+            assert ctr_snap(rc_ctrs).completed == 24
+        }
+    }
+}
+
+test "WebSocket barrier and echo round-trip parity" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let srv_ctrs = counters_new()
+        defer std.sync.Shared.release<ArenaCounters>(move srv_ctrs)
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move port_ch)
+
+        scope {
+            let srv = fork {
+                let cs = srv_ctrs.share()
+                defer std.sync.Shared.release<ArenaCounters>(move cs)
+                ws_server_shard(0, 0u16, 32, 10_000, port_ch, cs)
+            }
+            let port = port_ch.recv() catch { std.sync.ChannelClosed {} => 0u16 }
+            assert port != 0u16
+            let cli_snap = run_ws_client(port, 1, 32, 3, 10_000)
+            assert cli_snap.failed == 0
+            assert cli_snap.completed == 32
+            assert cli_snap.frames_ok == 96
+            assert cli_snap.peak == 32
+            ctr_stop(srv_ctrs)
+            send_stop_request(port)
+            srv.join_ok()
+            let ss = ctr_snap(srv_ctrs)
+            assert ss.released
+            assert ss.peak == 32
+        }
+    }
+}
+
+test "workflows state machine and bounded tasks match checksum and cancel cleanly" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let (r_sm, r_tk) = run_workflows_arena("both", 40, 8, 1, 2, 2, 2, 0)
+        assert r_sm is .Some
+        assert r_tk is .Some
+        if r_sm is .Some(a) && r_tk is .Some(b) {
+            assert a.completed == 40 && a.failed == 0
+            assert b.completed == 40 && b.failed == 0
+            assert a.retries == 4 && b.retries == 4
+            assert a.branches == 20 && b.branches == 20
+            assert a.checksum == b.checksum
+            assert a.peak_waiting == 40
+            assert b.peak_waiting <= 8
+        }
+        // Cancellation path: every started workflow is either completed or cleaned up.
+        let (c_sm, c_tk) = run_workflows_arena("both", 50, 8, 1, 200, 50, 10, 15)
+        if c_sm is .Some(a) {
+            assert a.started == 50
+            assert a.completed + a.cleaned_up == a.started
+            assert a.cleaned_up > 0
+        }
+        if c_tk is .Some(b) {
+            assert b.started > 0
+            assert b.failed == 0 && b.completed + b.cleaned_up == b.started
+        }
+    }
+}
+
+test "arena connection structs stay tightly packed and request classifier matches zero-alloc rules" {
+    assert std.mem.size_of<SrvConn>() <= 40u64
+    assert std.mem.size_of<CliConn>() <= 56u64
+    assert std.mem.size_of<WsCliConn>() <= 136u64
+
+    assert classify_http_get(b"GET /__stop HTTP/1.1\r\n\r\n") == HttpReqKind.Stop
+    assert classify_http_get(b"GET /__stop2 HTTP/1.1\r\n\r\n") == HttpReqKind.Other
+    assert classify_http_get(b"POST /__stop HTTP/1.1\r\n\r\n") == HttpReqKind.Other
+    assert classify_http_get(b"GET /b HTTP/1.1\r\n\r\n") == HttpReqKind.Other
+    assert classify_http_get(b"GET /wf/42 HTTP/1.1\r\n\r\n") == HttpReqKind.Workflow(42u64)
+    assert classify_http_get(b"GET /wf/ HTTP/1.1\r\n\r\n") == HttpReqKind.Workflow(1u64)
+    assert classify_http_get(b"GET /wf/abc HTTP/1.1\r\n\r\n") == HttpReqKind.Workflow(1u64)
+    assert classify_http_get(b"GET /wf/99999999999999999999999 HTTP/1.1\r\n\r\n") == HttpReqKind.Workflow(1u64)
+    assert classify_http_get(b"GET /wf/10\r\nHost: x ") == HttpReqKind.Other
+}
+
+test "multi-shard HTTP and WS clients synchronize startup barrier including idle shards" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        // Direct 8-way startup barrier check (runs on every OS without needing 127.0.0.2..).
+        let b_ctrs = counters_new()
+        defer std.sync.Shared.release<ArenaCounters>(move b_ctrs)
+        let b_dl = std.sys.Clock.now() + 5_000_000_000u64
+        scope {
+            let b_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..8u64 {
+                b_tasks.push_linear(fork {
+                    let cs = b_ctrs.share()
+                    defer std.sync.Shared.release<ArenaCounters>(move cs)
+                    let _ = ctr_mark_ready(cs)
+                    wait_shards_ready(cs, 8u64, b_dl)
+                    assert ctr_ready_shards(cs) == 8u64
+                })
+            }
+            Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move b_tasks) { move t => t.join_ok() }
+        }
+        assert ctr_ready_shards(b_ctrs) == 8u64
+
+        if !std.os.linux() { return }
+        // HTTP: 8 shards with target 4 (4 idle shards) and 4 shards with target 32.
+        let srv_ctrs = counters_new()
+        defer std.sync.Shared.release<ArenaCounters>(move srv_ctrs)
+        let seen = std.sync.Shared.new_mutex<Map<u64, u8>>(Map.new())
+        defer std.sync.Shared.release_mutex<Map<u64, u8>>(move seen)
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move port_ch)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            tasks.push_linear(fork {
+                let cs = srv_ctrs.share()
+                defer std.sync.Shared.release<ArenaCounters>(move cs)
+                let ss = seen.share()
+                defer std.sync.Shared.release_mutex<Map<u64, u8>>(move ss)
+                http_server_shard(0, 0u16, HttpMode.Reconnect, 36, 0, false, 10_000, port_ch, cs, ss)
+            })
+            let port = port_ch.recv() catch { std.sync.ChannelClosed {} => 0u16 }
+            assert port != 0u16
+            for s in 1..4u64 {
+                tasks.push_linear(fork {
+                    let cs = srv_ctrs.share()
+                    defer std.sync.Shared.release<ArenaCounters>(move cs)
+                    let ss = seen.share()
+                    defer std.sync.Shared.release_mutex<Map<u64, u8>>(move ss)
+                    http_server_shard(s, port, HttpMode.Reconnect, 36, 0, false, 10_000, port_ch, cs, ss)
+                })
+            }
+            wait_shards_ready(srv_ctrs, 4u64, std.sys.Clock.now() + 5_000_000_000u64)
+            let small = run_http_client(port, 8, HttpMode.Reconnect, 4, 4, 1, "poll", 10_000)
+            assert small.failed == 0 && small.completed == 4
+            let multi = run_http_client(port, 4, HttpMode.Reconnect, 32, 32, 1, "poll", 10_000)
+            assert multi.failed == 0 && multi.completed == 32
+            ctr_stop(srv_ctrs)
+            send_stop_request(port)
+            Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => t.join_ok() }
+        }
+
+        // WS: 8 shards with target 4 (4 idle shards) and 4 shards with target 16.
+        let ws_ctrs = counters_new()
+        defer std.sync.Shared.release<ArenaCounters>(move ws_ctrs)
+        let ws_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move ws_ch)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            tasks.push_linear(fork {
+                let cs = ws_ctrs.share()
+                defer std.sync.Shared.release<ArenaCounters>(move cs)
+                ws_server_shard(0, 0u16, 4, 10_000, ws_ch, cs)
+            })
+            let wport = ws_ch.recv() catch { std.sync.ChannelClosed {} => 0u16 }
+            assert wport != 0u16
+            for s in 1..4u64 {
+                tasks.push_linear(fork {
+                    let cs = ws_ctrs.share()
+                    defer std.sync.Shared.release<ArenaCounters>(move cs)
+                    ws_server_shard(s, wport, 4, 10_000, ws_ch, cs)
+                })
+            }
+            wait_shards_ready(ws_ctrs, 4u64, std.sys.Clock.now() + 5_000_000_000u64)
+            let wsmall = run_ws_client(wport, 8, 4, 1, 10_000)
+            assert wsmall.failed == 0 && wsmall.completed == 4 && wsmall.frames_ok == 4
+            let wmulti = run_ws_client(wport, 4, 16, 2, 10_000)
+            assert wmulti.failed == 0 && wmulti.completed == 16 && wmulti.frames_ok == 32
+            ctr_stop(ws_ctrs)
+            send_stop_request(wport)
+            Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => t.join_ok() }
+        }
+    }
+}
+
+test "wait_shards_ready caps zero and far deadlines, stops on cancellation, and poll_modify_slot checks empty slot" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // shards <= 1 and already-ready return immediately without stopping.
+        let c_ok = counters_new()
+        defer std.sync.Shared.release<ArenaCounters>(move c_ok)
+        wait_shards_ready(c_ok, 1u64, 0u64)
+        assert !ctr_is_stopped(c_ok)
+        let _ = ctr_mark_ready(c_ok)
+        let _ = ctr_mark_ready(c_ok)
+        wait_shards_ready(c_ok, 2u64, 1u64)
+        assert !ctr_is_stopped(c_ok)
+
+        // Explicit past deadline stops immediately.
+        let c_past = counters_new()
+        defer std.sync.Shared.release<ArenaCounters>(move c_past)
+        wait_shards_ready(c_past, 4u64, std.sys.Clock.now())
+        assert ctr_is_stopped(c_past)
+
+        // Zero and far (u64.MAX) deadlines are bounded by the cap and set stopped.
+        let c_zero = counters_new()
+        defer std.sync.Shared.release<ArenaCounters>(move c_zero)
+        let t0 = std.sys.Clock.now()
+        wait_shards_ready_capped(c_zero, 4u64, 0u64, 20_000_000u64)
+        assert ctr_is_stopped(c_zero)
+        assert std.sys.Clock.now() - t0 < 1_000_000_000u64
+
+        let c_far = counters_new()
+        defer std.sync.Shared.release<ArenaCounters>(move c_far)
+        let t1 = std.sys.Clock.now()
+        wait_shards_ready_capped(c_far, 4u64, std.u64.MAX, 20_000_000u64)
+        assert ctr_is_stopped(c_far)
+        assert std.sys.Clock.now() - t1 < 1_000_000_000u64
+
+        // Cancelling the enclosing scope after the waiter enters exits well before the 2s cap.
+        let c_can = counters_new()
+        defer std.sync.Shared.release<ArenaCounters>(move c_can)
+        let t_can = std.sys.Clock.now()
+        scope {
+            let tok = std.tasks.scope_token()
+            let t = fork {
+                let cs = c_can.share()
+                defer std.sync.Shared.release<ArenaCounters>(move cs)
+                let _ = ctr_mark_ready(cs)
+                wait_shards_ready_capped(cs, 4u64, 0u64, 2_000_000_000u64)
+            }
+            while ctr_ready_shards(c_can) == 0u64 {
+                let _ = try std.tasks.sleep(std.time.nanos(200_000u64))
+            }
+            tok.cancel()
+            t.join_ok()
+        }
+        assert ctr_is_stopped(c_can)
+        assert std.sys.Clock.now() - t_can < 1_000_000_000u64
+
+        // poll_modify_slot returns false on an empty slot without panicking.
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let fds = Vec.new_linear<Option<std.os.Fd>>()
+        fds.push_linear(.None)
+        assert !poll_modify_slot(mut poller, fds, 0u64, true)
+        assert !poll_modify_slot(mut poller, fds, 0u64, false)
+        Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
+            if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        }
+    }
+}

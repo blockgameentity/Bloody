@@ -1,0 +1,453 @@
+/// Spatial studio effects:
+/// - `HouseholderFdnReverb`: 8-line orthogonal Householder FDN stereo algorithmic reverb vectorized
+///   on two `simd<f32, 4>` banks with pre-delay (up to 150 ms), configurable input HPF (default
+///   240 Hz), optional 12-tap stereo early reflections, input allpass diffusion, two
+///   quadrature LFOs at incommensurate rates chorusing 4-point Hermite fractional read taps, and Jot
+///   per-line absorption: every line gets its own feedback gain `10^(-3 d_i / (T60 SR))` and a 1-pole
+///   shelf whose Nyquist gain hits the darker HF T60, so all 8 lines decay together (no surviving
+///   long-line modes, no metallic comb ringing) and the tail darkens as it fades.
+/// - `PingPongDelay`: tempo-synced stereo cross-feedback tape delay with SVF bandpass & `tanh7` loop warmth.
+namespace audio
+
+priv const FDN_LINE_CAP: u64 = 8192
+priv const FDN_LINE_MASK: u64 = 8191
+priv const FDN_PREDELAY_CAP: u64 = 8192
+priv const FDN_PREDELAY_MASK: u64 = 8191
+priv const DIFF_CAP: u64 = 512
+priv const DIFF_MASK: u64 = 511
+/// Mutually prime base line lengths (23.3 .. 61.9 ms at `size = 1.0`).
+priv const FDN_BASE_A: [f32; 4] = [1117.0, 1361.0, 1607.0, 1879.0]
+priv const FDN_BASE_B: [f32; 4] = [2143.0, 2411.0, 2689.0, 2971.0]
+/// 12 distinct prime-spaced stereo early-reflection base taps per channel (`4.15 .. 37.98 ms` at
+/// `48 kHz`, `size = 1.0`).
+priv const ER_TAPS_L: [f32; 12] = [199.0, 263.0, 349.0, 449.0, 563.0, 691.0, 839.0, 1009.0, 1193.0, 1381.0, 1597.0, 1811.0]
+priv const ER_TAPS_R: [f32; 12] = [211.0, 277.0, 367.0, 463.0, 577.0, 709.0, 857.0, 1021.0, 1213.0, 1409.0, 1613.0, 1823.0]
+/// Decaying, alternating-polarity early-reflection gains (equal L2 norm `0.72` per channel).
+priv const ER_GAINS_L: [f32; 12] = [0.3937, -0.3307, 0.2778, -0.2333, 0.1960, -0.1646, 0.1383, -0.1162, 0.0976, -0.0820, 0.0689, -0.0578]
+priv const ER_GAINS_R: [f32; 12] = [-0.3937, 0.3307, -0.2778, 0.2333, -0.1960, 0.1646, -0.1383, 0.1162, -0.0976, 0.0820, -0.0689, 0.0578]
+/// Gentle 1-pole HF air rolloff on the summed early reflections (~4.6 kHz at 48 kHz).
+priv const ER_AIR_POLE: f32 = 0.55
+
+pub struct HouseholderFdnReverb {
+    ring: Vec<f32>
+    pre_ring: Vec<f32>
+    diff1_l: Vec<f32>
+    diff2_l: Vec<f32>
+    diff1_r: Vec<f32>
+    diff2_r: Vec<f32>
+    head: u64
+    pre_samples: u64
+    in_hp_l: CytomicSvf
+    in_hp_r: CytomicSvf
+    lp_a: simd<f32, 4>
+    lp_b: simd<f32, 4>
+    lf_a: simd<f32, 4>
+    lf_b: simd<f32, 4>
+    gain_a: simd<f32, 4>
+    gain_b: simd<f32, 4>
+    pole_a: simd<f32, 4>
+    pole_b: simd<f32, 4>
+    lf_diff_a: simd<f32, 4>
+    lf_diff_b: simd<f32, 4>
+    lf_pole: simd<f32, 4>
+    len_a: [f32; 4]
+    len_b: [f32; 4]
+    er_dly_l: [u64; 12]
+    er_dly_r: [u64; 12]
+    er_lp_l: f32
+    er_lp_r: f32
+    t60_s: f32
+    damp: f32
+    lf_ratio: f32
+    lf_xover_hz: f32
+    lf_active: bool
+    size: f32
+    early_level: f32
+    lfo_a: f32
+    lfo_b: f32
+    mod_depth: f32
+    mod_custom: bool
+}
+
+/// Pre-allocates the 8x8192 FDN ring, pre-delay / early-reflection ring, and stereo diffusers.
+/// Defaults: 240 Hz input HPF, early reflections disabled (`0.0`), 1-band LF/mid decay (`1.0`).
+pub fn HouseholderFdnReverb.new(decay_t60_s: f32, predelay_ms: f32, damp: f32) -> HouseholderFdnReverb {
+    let rev = HouseholderFdnReverb {
+        ring: Vec.filled(8 * FDN_LINE_CAP, 0.0)
+        pre_ring: Vec.filled(2 * FDN_PREDELAY_CAP, 0.0)
+        diff1_l: Vec.filled(DIFF_CAP, 0.0)
+        diff2_l: Vec.filled(DIFF_CAP, 0.0)
+        diff1_r: Vec.filled(DIFF_CAP, 0.0)
+        diff2_r: Vec.filled(DIFF_CAP, 0.0)
+        head: 0
+        pre_samples: 576
+        in_hp_l: CytomicSvf.new(240.0, 0.707)
+        in_hp_r: CytomicSvf.new(240.0, 0.707)
+        lp_a: std.simd.f32x4.splat(0.0)
+        lp_b: std.simd.f32x4.splat(0.0)
+        lf_a: std.simd.f32x4.splat(0.0)
+        lf_b: std.simd.f32x4.splat(0.0)
+        gain_a: std.simd.f32x4.splat(0.8)
+        gain_b: std.simd.f32x4.splat(0.8)
+        pole_a: std.simd.f32x4.splat(0.3)
+        pole_b: std.simd.f32x4.splat(0.3)
+        lf_diff_a: std.simd.f32x4.splat(0.0)
+        lf_diff_b: std.simd.f32x4.splat(0.0)
+        lf_pole: std.simd.f32x4.splat(0.0)
+        len_a: FDN_BASE_A
+        len_b: FDN_BASE_B
+        er_dly_l: [200u64; 12]
+        er_dly_r: [200u64; 12]
+        er_lp_l: 0.0
+        er_lp_r: 0.0
+        t60_s: 1.4
+        damp: 0.45
+        lf_ratio: 1.0
+        lf_xover_hz: 250.0
+        lf_active: false
+        size: 1.0
+        early_level: 0.0
+        lfo_a: 0.0
+        lfo_b: 0.25
+        mod_depth: 9.0
+        mod_custom: false
+    }
+    rev.set_params(decay_t60_s, predelay_ms, damp)
+    rev
+}
+
+/// Jot absorption for one line of `len` samples: `(dc_gain, shelf_pole)` so DC decays at `t60` and
+/// Nyquist at `t60_hf`.
+priv fn fdn_absorb(len: f32, t60: f32, t60_hf: f32) -> (f32, f32) {
+    let g_dc = fast_exp(-6.907755 * len / (t60 * SR_F32))
+    let g_hf = fast_exp(-6.907755 * len / (t60_hf * SR_F32))
+    let r = clamp_f32(g_hf / g_dc, 0.02, 1.0)
+    (clamp_f32(g_dc, 0.0, 0.9995), (1.0 - r) / (1.0 + r))
+}
+
+priv fn fdn_recompute(mut rev: HouseholderFdnReverb) {
+    // `damp in [0..1]`: the HF T60 is `t60 * (0.95 - 0.83 * damp)` (0.12x at full damp = a dark cave).
+    let hf_ratio = clamp_f32(0.95 - 0.83 * rev.damp, 0.10, 0.95)
+    let t60_hf = rev.t60_s * hf_ratio
+    let ga: [f32; 4] = [0.0; 4]
+    let gb: [f32; 4] = [0.0; 4]
+    let pa: [f32; 4] = [0.0; 4]
+    let pb: [f32; 4] = [0.0; 4]
+    let da: [f32; 4] = [0.0; 4]
+    let db: [f32; 4] = [0.0; 4]
+    let t60_lf = clamp_f32(rev.t60_s * rev.lf_ratio, 0.10, 24.0)
+    for k in 0..4 {
+        rev.len_a[k] = FDN_BASE_A[k] * rev.size
+        rev.len_b[k] = FDN_BASE_B[k] * rev.size
+        let (g0, p0) = fdn_absorb(rev.len_a[k], rev.t60_s, t60_hf)
+        let (g1, p1) = fdn_absorb(rev.len_b[k], rev.t60_s, t60_hf)
+        ga[k] = g0
+        pa[k] = p0
+        gb[k] = g1
+        pb[k] = p1
+        if rev.lf_active {
+            let gl0 = clamp_f32(fast_exp(-6.907755 * rev.len_a[k] / (t60_lf * SR_F32)), 0.0, 0.9995)
+            let gl1 = clamp_f32(fast_exp(-6.907755 * rev.len_b[k] / (t60_lf * SR_F32)), 0.0, 0.9995)
+            da[k] = gl0 - g0
+            db[k] = gl1 - g1
+        }
+    }
+    rev.gain_a = std.simd.f32x4.from_array(ga)
+    rev.gain_b = std.simd.f32x4.from_array(gb)
+    rev.pole_a = std.simd.f32x4.from_array(pa)
+    rev.pole_b = std.simd.f32x4.from_array(pb)
+    rev.lf_diff_a = std.simd.f32x4.from_array(da)
+    rev.lf_diff_b = std.simd.f32x4.from_array(db)
+    let p_xo = if rev.lf_active { clamp_f32(fast_exp(-TAU_F32 * rev.lf_xover_hz / SR_F32), 0.0, 0.999) } else { 0.0 }
+    rev.lf_pole = std.simd.f32x4.splat(p_xo)
+    for k in 0..12 {
+        let dl = (ER_TAPS_L[k] * rev.size).to_u64()
+        let dr = (ER_TAPS_R[k] * rev.size).to_u64()
+        rev.er_dly_l[k] = if dl < 2 { 2 } else if dl > FDN_PREDELAY_CAP - 4 { FDN_PREDELAY_CAP - 4 } else { dl }
+        rev.er_dly_r[k] = if dr < 2 { 2 } else if dr > FDN_PREDELAY_CAP - 4 { FDN_PREDELAY_CAP - 4 } else { dr }
+    }
+    // Chorus depth grows with room size (8..17 samples) unless overridden via `set_mod_depth`.
+    if !rev.mod_custom {
+        rev.mod_depth = 5.0 + 6.0 * rev.size
+    }
+}
+
+/// Updates decay time (`[0.2, 12.0] s`), pre-delay (`[0.0, 150.0] ms`), and HF damping (`[0.0, 1.0]`).
+pub fn HouseholderFdnReverb.set_params(mut rev: HouseholderFdnReverb, decay_t60_s: f32, predelay_ms: f32, damp: f32) {
+    rev.t60_s = clamp_f32(decay_t60_s, 0.20, 12.0)
+    rev.damp = clamp_f32(damp, 0.0, 1.0)
+    let pre = (clamp_f32(predelay_ms, 0.0, 150.0) * 0.001 * SR_F32).to_u64()
+    rev.pre_samples = if pre < 2 { 2 } else if pre > 7200 { 7200 } else { pre }
+    fdn_recompute(mut rev)
+}
+
+/// Scales all 8 FDN line lengths and early-reflection taps by `size in [0.5, 2.0]`
+/// (`2.0` = ~124 ms longest line: a cathedral).
+pub fn HouseholderFdnReverb.set_size(mut rev: HouseholderFdnReverb, size: f32) {
+    rev.size = clamp_f32(size, 0.5, 2.0)
+    fdn_recompute(mut rev)
+}
+
+/// Sets the stereo input high-pass cutoff in `[12.0, 2000.0]` Hz (default `240.0` Hz; non-finite
+/// resets to `240.0`). Lowering to `60..90` Hz preserves low-string and timpani bloom.
+pub fn HouseholderFdnReverb.set_input_hpf_hz(mut rev: HouseholderFdnReverb, hz: f32) {
+    let fc = finite_clamp_f32(hz, 12.0, 2000.0, 240.0)
+    rev.in_hp_l.set_params(fc, 0.707)
+    rev.in_hp_r.set_params(fc, 0.707)
+}
+
+/// Sets the 12-tap stereo early-reflection mix level in `[0.0, 1.0]` (default `0.0`, disabled).
+pub fn HouseholderFdnReverb.set_early_level(mut rev: HouseholderFdnReverb, level: f32) {
+    rev.early_level = finite_clamp_f32(level, 0.0, 1.0, 0.0)
+    if rev.early_level <= 0.0 {
+        rev.er_lp_l = 0.0
+        rev.er_lp_r = 0.0
+    }
+}
+
+/// Enables a strictly passive 2-band low-shelf absorption stage per FDN line: `lf_ratio` scales
+/// the low-band T60 in `[0.1, 2.5]` (`1.0` disables the shelf) below `crossover_hz` in
+/// `[40.0, 2000.0]` Hz. Every line's shelf magnitude is monotonic between DC and Nyquist and
+/// clamped at `<= 0.9995`, guaranteeing passive decay without runaway.
+pub fn HouseholderFdnReverb.set_lf_damp(mut rev: HouseholderFdnReverb, lf_ratio: f32, crossover_hz: f32) {
+    let r = finite_clamp_f32(lf_ratio, 0.1, 2.5, 1.0)
+    let xo = finite_clamp_f32(crossover_hz, 40.0, 2000.0, 250.0)
+    rev.lf_ratio = r
+    rev.lf_xover_hz = xo
+    rev.lf_active = (r - 1.0).abs() > 1.0e-4
+    if !rev.lf_active {
+        rev.lf_a = std.simd.f32x4.splat(0.0)
+        rev.lf_b = std.simd.f32x4.splat(0.0)
+    }
+    fdn_recompute(mut rev)
+}
+
+/// Overrides the quadrature LFO modulation depth in samples (`[0.0, 32.0]`). Preserved across
+/// subsequent [[set_params]] and [[set_size]] calls.
+pub fn HouseholderFdnReverb.set_mod_depth(mut rev: HouseholderFdnReverb, depth: f32) {
+    rev.mod_custom = true
+    rev.mod_depth = clamp_f32(depth, 0.0, 32.0)
+}
+
+/// Clears every delay line, filter and LFO back to the state `new` builds, so a reset FDN renders
+/// bit-identically to a fresh one.
+pub fn HouseholderFdnReverb.reset(mut rev: HouseholderFdnReverb) {
+    rev.in_hp_l.ic1eq = 0.0
+    rev.in_hp_l.ic2eq = 0.0
+    rev.in_hp_r.ic1eq = 0.0
+    rev.in_hp_r.ic2eq = 0.0
+    for item in mut rev.ring { item = 0.0 }
+    for item in mut rev.pre_ring { item = 0.0 }
+    for i in 0..DIFF_CAP {
+        rev.diff1_l[i] = 0.0
+        rev.diff2_l[i] = 0.0
+        rev.diff1_r[i] = 0.0
+        rev.diff2_r[i] = 0.0
+    }
+    rev.head = 0
+    rev.lp_a = std.simd.f32x4.splat(0.0)
+    rev.lp_b = std.simd.f32x4.splat(0.0)
+    rev.lf_a = std.simd.f32x4.splat(0.0)
+    rev.lf_b = std.simd.f32x4.splat(0.0)
+    rev.er_lp_l = 0.0
+    rev.er_lp_r = 0.0
+    rev.lfo_a = 0.0
+    rev.lfo_b = 0.25
+}
+
+priv fn diff_allpass_step(mut ring: Vec<f32>, head: u64, dly: u64, g: f32, x: f32) -> f32 {
+    let w_idx = head & DIFF_MASK
+    let r_idx = (head + DIFF_CAP - dly) & DIFF_MASK
+    let d = ring[r_idx]
+    let v = x - g * d
+    ring[w_idx] = denorm_guard(v)
+    d + g * v
+}
+
+@inline
+priv fn fdn_read_hermite(ring: [f32], line: u64, head: u64, delay_f: f32) -> f32 {
+    hermite_tap(ring, line * FDN_LINE_CAP, FDN_LINE_CAP, head, delay_f)
+}
+
+/// Steps one stereo send sample `(send_l, send_r)` through the 8-line SIMD Householder FDN.
+pub fn HouseholderFdnReverb.step(mut rev: HouseholderFdnReverb, send_l: f32, send_r: f32, inject_denorm: bool) -> (f32, f32) {
+    let h = rev.head
+    if inject_denorm {
+        rev.in_hp_l.flush_denorm()
+        rev.in_hp_r.flush_denorm()
+        rev.er_lp_l = denorm_guard(rev.er_lp_l)
+        rev.er_lp_r = denorm_guard(rev.er_lp_r)
+    }
+    // 1. High-pass reverb send (default 240 Hz; configurable via `set_input_hpf_hz`).
+    let hp_l = rev.in_hp_l.step(SvfMode.HighPass, finite_f32_or_zero(send_l))
+    let hp_r = rev.in_hp_r.step(SvfMode.HighPass, finite_f32_or_zero(send_r))
+
+    // 2. Pre-delay ring buffer.
+    let pre_w = (h & FDN_PREDELAY_MASK) * 2
+    rev.pre_ring[pre_w] = hp_l
+    rev.pre_ring[pre_w + 1] = hp_r
+    let pre_r = ((h + FDN_PREDELAY_CAP - rev.pre_samples) & FDN_PREDELAY_MASK) * 2
+    let pd_l = rev.pre_ring[pre_r]
+    let pd_r = rev.pre_ring[pre_r + 1]
+
+    // 3. Two-stage Schroeder allpass input diffusion (coprime lengths 149, 241, 163, 257).
+    let df_l = diff_allpass_step(mut rev.diff2_l, h, 241, 0.62, diff_allpass_step(mut rev.diff1_l, h, 149, 0.65, pd_l))
+    let df_r = diff_allpass_step(mut rev.diff2_r, h, 257, 0.62, diff_allpass_step(mut rev.diff1_r, h, 163, 0.65, pd_r))
+
+    // 4. Two quadrature LFOs (0.31 Hz on bank A, 0.47 Hz on bank B, never phase-locked) chorus the taps.
+    rev.lfo_a = wrap01(rev.lfo_a + 0.31 / SR_F32)
+    rev.lfo_b = wrap01(rev.lfo_b + 0.47 / SR_F32)
+    let depth = std.simd.f32x4.splat(rev.mod_depth)
+    let quad = std.simd.f32x4.from_array([0.000, 0.250, 0.500, 0.750])
+    let ma = std.simd.f32x4.to_array(fast_sin01_x4(std.simd.f32x4.splat(rev.lfo_a) + quad) * depth)
+    let mb = std.simd.f32x4.to_array(fast_sin01_x4(std.simd.f32x4.splat(rev.lfo_b) + quad) * depth)
+
+    let ring_v = rev.ring.view_of()
+    let tap_a = std.simd.f32x4.from_array([
+        fdn_read_hermite(ring_v, 0, h, rev.len_a[0] + ma[0]),
+        fdn_read_hermite(ring_v, 1, h, rev.len_a[1] + ma[1]),
+        fdn_read_hermite(ring_v, 2, h, rev.len_a[2] + ma[2]),
+        fdn_read_hermite(ring_v, 3, h, rev.len_a[3] + ma[3]),
+    ])
+    let tap_b = std.simd.f32x4.from_array([
+        fdn_read_hermite(ring_v, 4, h, rev.len_b[0] + mb[0]),
+        fdn_read_hermite(ring_v, 5, h, rev.len_b[1] + mb[1]),
+        fdn_read_hermite(ring_v, 6, h, rev.len_b[2] + mb[2]),
+        fdn_read_hermite(ring_v, 7, h, rev.len_b[3] + mb[3]),
+    ])
+
+    // 5. Jot per-line absorption shelf `y = (1 - p) x + p y` then per-line T60 gain, in two banks.
+    let bias = if inject_denorm { denorm_bias4() } else { std.simd.f32x4.splat(0.0) }
+    let one = std.simd.f32x4.splat(1.0)
+    let lp_a = std.simd.f32x4.fma(one - rev.pole_a, tap_a, rev.pole_a * rev.lp_a) + bias
+    let lp_b = std.simd.f32x4.fma(one - rev.pole_b, tap_b, rev.pole_b * rev.lp_b) + bias
+    rev.lp_a = lp_a
+    rev.lp_b = lp_b
+    let ab_a = lp_a * rev.gain_a
+    let ab_b = lp_b * rev.gain_b
+    if rev.lf_active {
+        let lf_a = std.simd.f32x4.fma(one - rev.lf_pole, lp_a, rev.lf_pole * rev.lf_a) + bias
+        let lf_b = std.simd.f32x4.fma(one - rev.lf_pole, lp_b, rev.lf_pole * rev.lf_b) + bias
+        rev.lf_a = lf_a
+        rev.lf_b = lf_b
+        ab_a = std.simd.f32x4.fma(rev.lf_diff_a, lf_a, ab_a)
+        ab_b = std.simd.f32x4.fma(rev.lf_diff_b, lf_b, ab_b)
+    }
+
+    // 6. 8x8 Orthogonal Householder matrix `y = x - 0.25 * sum(x)` across all 8 lines.
+    let sum8 = std.simd.f32x4.reduce_add(ab_a + ab_b)
+    let hh = std.simd.f32x4.splat(sum8 * 0.25)
+    // L feeds lines 0, 2, 6, 7 and R feeds 1, 3, 4, 5 with equal energy. Across all eight
+    // lines the two halves cancel: sum(in_a) + sum(in_b) = 0, so no common mode is driven.
+    let in_a = std.simd.f32x4.from_array([df_l * 0.42, df_r * 0.42, -df_l * 0.38, -df_r * 0.38])
+    let in_b = std.simd.f32x4.from_array([df_r * 0.34, -df_r * 0.38, df_l * 0.34, -df_l * 0.38])
+
+    let wr_a = std.simd.f32x4.to_array(ab_a - hh + in_a)
+    let wr_b = std.simd.f32x4.to_array(ab_b - hh + in_b)
+
+    let w_off = h & FDN_LINE_MASK
+    for k in 0..4 {
+        rev.ring[k * FDN_LINE_CAP + w_off] = wr_a[k]
+        rev.ring[(k + 4) * FDN_LINE_CAP + w_off] = wr_b[k]
+    }
+    rev.head = h + 1
+
+    // 7. Decorrelated stereo output matrix: two zero-sum, equal-L2 (1.1497), mutually orthogonal tap
+    // vectors, so the diffuse tail is uncorrelated L vs R (the old taps had rho = -0.554 and lost
+    // 3.5 dB summed to mono) and the left and right returns carry the same power.
+    let wl_a = std.simd.f32x4.from_array([0.3628, -0.4815, 0.3100, 0.1517])
+    let wl_b = std.simd.f32x4.from_array([-0.5343, 0.2573, -0.4288, 0.3628])
+    let wr_l_a = std.simd.f32x4.from_array([0.5293, 0.1435, -0.5453, -0.4708])
+    let wr_l_b = std.simd.f32x4.from_array([-0.1911, 0.5023, 0.1586, -0.1265])
+
+    let out_l = std.simd.f32x4.reduce_add(lp_a * wl_a + lp_b * wl_b)
+    let out_r = std.simd.f32x4.reduce_add(lp_a * wr_l_a + lp_b * wr_l_b)
+    if rev.early_level > 0.0 {
+        let sum_l: f32 = 0.0
+        let sum_r: f32 = 0.0
+        for k in 0..12 {
+            let il = ((h + FDN_PREDELAY_CAP - rev.er_dly_l[k]) & FDN_PREDELAY_MASK) * 2
+            let ir = ((h + FDN_PREDELAY_CAP - rev.er_dly_r[k]) & FDN_PREDELAY_MASK) * 2
+            let tl = rev.pre_ring[il] * 0.72 + rev.pre_ring[il + 1] * 0.28
+            let tr = rev.pre_ring[ir + 1] * 0.72 + rev.pre_ring[ir] * 0.28
+            sum_l += tl * ER_GAINS_L[k]
+            sum_r += tr * ER_GAINS_R[k]
+        }
+        let el = (1.0 - ER_AIR_POLE) * sum_l + ER_AIR_POLE * rev.er_lp_l
+        let er = (1.0 - ER_AIR_POLE) * sum_r + ER_AIR_POLE * rev.er_lp_r
+        rev.er_lp_l = el
+        rev.er_lp_r = er
+        return (out_l + el * rev.early_level, out_r + er * rev.early_level)
+    }
+    (out_l, out_r)
+}
+
+priv const DELAY_CAP: u64 = 65536
+priv const DELAY_MASK: u64 = 65535
+
+/// Tempo-synced stereo ping-pong tape delay with bandpass feedback filtering & `tanh7` tape warmth.
+pub struct PingPongDelay {
+    buf_l: Vec<f32>
+    buf_r: Vec<f32>
+    head: u64
+    delay_samples: u64
+    feedback: f32
+    bp_l: CytomicSvf
+    bp_r: CytomicSvf
+}
+
+pub fn PingPongDelay.new(delay_ms: f32, feedback: f32) -> PingPongDelay {
+    let d = PingPongDelay {
+        buf_l: Vec.filled(DELAY_CAP, 0.0)
+        buf_r: Vec.filled(DELAY_CAP, 0.0)
+        head: 0
+        delay_samples: 17280
+        feedback: 0.34
+        bp_l: CytomicSvf.new(1150.0, 0.65)
+        bp_r: CytomicSvf.new(1250.0, 0.65)
+    }
+    d.set_params(delay_ms, feedback)
+    d
+}
+
+pub fn PingPongDelay.set_params(mut d: PingPongDelay, delay_ms: f32, feedback: f32) {
+    let samps = (clamp_f32(delay_ms, 20.0, 1300.0) * 0.001 * SR_F32).to_u64()
+    d.delay_samples = if samps < 64 { 64 } else if samps > 64000 { 64000 } else { samps }
+    d.feedback = clamp_f32(feedback, 0.0, 0.82)
+}
+
+pub fn PingPongDelay.reset(mut d: PingPongDelay) {
+    for i in 0..DELAY_CAP {
+        d.buf_l[i] = 0.0
+        d.buf_r[i] = 0.0
+    }
+    d.head = 0
+    d.bp_l.ic1eq = 0.0
+    d.bp_l.ic2eq = 0.0
+    d.bp_r.ic1eq = 0.0
+    d.bp_r.ic2eq = 0.0
+}
+
+pub fn PingPongDelay.step(mut d: PingPongDelay, send_l: f32, send_r: f32) -> (f32, f32) {
+    let h = d.head
+    if (h & 63) == 0 {
+        d.bp_l.flush_denorm()
+        d.bp_r.flush_denorm()
+    }
+    let r_idx = (h + DELAY_CAP - d.delay_samples) & DELAY_MASK
+    let tap_l = d.buf_l[r_idx]
+    let tap_r = d.buf_r[r_idx]
+
+    let flt_l = d.bp_l.step(SvfMode.BandPass, tap_l)
+    let flt_r = d.bp_r.step(SvfMode.BandPass, tap_r)
+
+    // Stereo ping-pong: input sums into L tap while R cross-feeds back into L.
+    let sl = finite_f32_or_zero(send_l)
+    let sr = finite_f32_or_zero(send_r)
+    let mono_in = 0.5 * (sl + sr)
+    let w_idx = h & DELAY_MASK
+    d.buf_l[w_idx] = denorm_guard(tanh7(mono_in + flt_r * d.feedback))
+    d.buf_r[w_idx] = denorm_guard(tanh7(sr * 0.25 + flt_l * (0.72 + 0.20 * d.feedback)))
+    d.head = h + 1
+    (flt_l, flt_r)
+}

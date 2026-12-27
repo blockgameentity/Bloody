@@ -1,0 +1,561 @@
+/// Bounds and partition checks for private Zstandard decode helpers (`fse_read_counts_i16` and
+/// `huff_4stream_small`).
+namespace std.compress.zstd
+
+test "fse_read_counts_i16 rejects max_symbol above 63 without modifying counts or offset" {
+    let counts: [i16; 64] = [0i16; 64]
+    counts[0] = 7i16
+    let short_in: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let at_short: u64 = 1u64
+    let err_short: bool = try {
+        let _ = fse_read_counts_i16(short_in, mut at_short, 64u64, 9u64, mut counts)?
+        false
+    } catch {
+        Error.Corrupt => true,
+        _ => ?,
+    }
+    assert err_short && at_short == 1u64 && counts[0] == 7i16
+
+    let wide_in: [u8; 16] = [0u8; 16]
+    let at_max: u64 = 2u64
+    let err_max: bool = try {
+        let _ = fse_read_counts_i16(wide_in, mut at_max, std.u64.MAX, 9u64, mut counts)?
+        false
+    } catch {
+        Error.Corrupt => true,
+        _ => ?,
+    }
+    assert err_max && at_max == 2u64 && counts[0] == 7i16
+}
+
+test "huff_4stream_small rejects invalid or overflowing output partitions before writing dst" {
+    let src: [u8; 4] = [1u8, 1u8, 1u8, 1u8]
+    let tbl: [u16; 4] = [0u16; 4]
+    let dst: [u8; 5] = [0xA5u8; 5]
+
+    // Trailing dst byte left uncovered: each * 3 + last_n = 4 != 5.
+    let under: bool = try {
+        huff_4stream_small(src, 1u64, 2u64, 3u64, 1u64, 1u64, 1u64, tbl, mut dst)?
+        false
+    } catch {
+        Error.Corrupt => true,
+        _ => ?,
+    }
+    assert under
+    for i in 0..5 { assert dst[i] == 0xA5u8 }
+
+    // last_n > each.
+    let bad_last: bool = try {
+        huff_4stream_small(src, 1u64, 2u64, 3u64, 1u64, 2u64, 1u64, tbl, mut dst)?
+        false
+    } catch {
+        Error.Corrupt => true,
+        _ => ?,
+    }
+    assert bad_last
+
+    // Partition larger than dst.len: each * 3 + last_n = 8 != 5.
+    let over: bool = try {
+        huff_4stream_small(src, 1u64, 2u64, 3u64, 2u64, 2u64, 1u64, tbl, mut dst)?
+        false
+    } catch {
+        Error.Corrupt => true,
+        _ => ?,
+    }
+    assert over
+
+    // each > BLOCK_MAX (including u64.MAX) fails Corrupt instead of trapping on each * 2 / each * 3.
+    let huge: bool = try {
+        huff_4stream_small(src, 1u64, 2u64, 3u64, std.u64.MAX, 0u64, 1u64, tbl, mut dst)?
+        false
+    } catch {
+        Error.Corrupt => true,
+        _ => ?,
+    }
+    assert huge
+    for i in 0..5 { assert dst[i] == 0xA5u8 }
+}
+
+test "zstd linear decoder reuses window as remaining output shrinks and releases at zero budget" {
+    // 1. Sized frame of 1024 1-byte raw blocks with max_window == 0: eff_window == 0 resets base
+    // and hist to 0 after every block while max_more drops from 1024 down to 1.
+    let n: u64 = 1_024u64
+    let wire: Vec<u8> = Vec.with_capacity(10u64 + n * 4u64)
+    for b in [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x80u8, 0x38u8, 0x00u8, 0x04u8, 0x00u8, 0x00u8] { wire.push(b) }
+    for i: u64 in 0u64..n {
+        wire.push(if i + 1u64 == n { 0x09u8 } else { 0x08u8 })
+        wire.push(0x00u8)
+        wire.push(0x00u8)
+        wire.push(((i * 17u64 + 5u64) & 0xffu64).to_u8())
+    }
+    let want_cap: u64 = grow_target(n, n)
+    let dec: Decoder = Decoder.with_options(DecodeOptions { max_out: 4_096u64, max_window: 0u64 })
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let wv: [u8] = wire.view_of()
+    let at: u64 = 0u64
+    let blocks: u64 = 0u64
+    while at < wv.len {
+        let consumed: u64 = dec.step(wv[at..wv.len])?
+        assert consumed > 0u64
+        at = at + consumed
+        assert dec.win.len() == want_cap
+        let (_, m) = dec.push_bounded([], 0u64, mut out)?
+        assert m == 1u64
+        blocks = blocks + 1u64
+    }
+    assert blocks == n
+    assert dec.win.len() == want_cap
+    assert dec.finish_reuse(mut out)? == n
+    assert out.len() == n
+    for i: u64 in 0u64..n {
+        assert out[i] == ((i * 17u64 + 5u64) & 0xffu64).to_u8()
+    }
+
+    // 2. An empty 0-byte frame while output budget remains keeps the allocated window intact.
+    let empty_sized: [u8; 13] = [
+        0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x80u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+    ]
+    dec.push(empty_sized, mut out)?
+    assert dec.win.len() == want_cap
+    assert dec.finish_reuse(mut out)? == n
+
+    // 3. Unsized frame capped by max_out keeps its window while rem_out shrinks 3 -> 2 -> 1,
+    // then releases it to 0 once a subsequent block observes rem_out == 0.
+    let three_raw: [u8; 18] = [
+        0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x00u8, 0x00u8,
+        0x08u8, 0x00u8, 0x00u8, 0x61u8,
+        0x08u8, 0x00u8, 0x00u8, 0x62u8,
+        0x09u8, 0x00u8, 0x00u8, 0x63u8,
+    ]
+    let cap3: u64 = grow_target(3u64, 3u64)
+    let dec2: Decoder = Decoder.with_options(DecodeOptions { max_out: 3u64, max_window: 0u64 })
+    let out2: Vec<u8> = []
+    let at2: u64 = 0u64
+    while at2 < 18u64 {
+        let c2: u64 = dec2.step(three_raw[at2..18u64])?
+        assert c2 > 0u64
+        at2 = at2 + c2
+        assert dec2.win.len() == cap3
+        let (_, m2) = dec2.push_bounded([], 0u64, mut out2)?
+        assert m2 == 1u64
+    }
+    assert out2.len() == 3u64 && out2[0] == 0x61u8 && out2[1] == 0x62u8 && out2[2] == 0x63u8
+    let empty_raw: [u8; 9] = [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8]
+    dec2.push(empty_raw, mut out2)?
+    assert dec2.win.len() == 0u64
+    assert dec2.pending(0u64).len() == 0u64
+    assert dec2.finish_reuse(mut out2)? == 3u64
+
+    // 4. Growing from a smaller linear frame to a slightly larger one allocates the exact target
+    // without doubling past it, and a trailing smaller frame keeps that capacity.
+    let small_2: [u8; 11] = [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x20u8, 0x02u8, 0x11u8, 0x00u8, 0x00u8, 0x68u8, 0x69u8]
+    let rle_1200: [u8; 11] = [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x60u8, 0xb0u8, 0x03u8, 0x83u8, 0x25u8, 0x00u8, 0x2au8]
+    let cap1200: u64 = grow_target(1_200u64, 1_200u64)
+    let dec3: Decoder = Decoder.with_options(DecodeOptions { max_out: 4_096u64, max_window: 0u64 })
+    let out3: Vec<u8> = []
+    dec3.push(small_2, mut out3)?
+    assert dec3.win.len() == grow_target(2u64, 2u64)
+    dec3.push(wire.view_of(), mut out3)?
+    assert dec3.win.len() == want_cap
+    dec3.push(rle_1200, mut out3)?
+    assert dec3.win.len() == cap1200
+    dec3.push(small_2, mut out3)?
+    assert dec3.win.len() == cap1200
+    assert dec3.finish_reuse(mut out3)? == n + 1_204u64
+}
+
+priv fn audit_lin_push_hdr(mut wire: Vec<u8>, wd: u8, content_size: Option<u64>) {
+    for b in [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8] { wire.push(b) }
+    match content_size {
+        Option.Some(sz) => {
+            wire.push(0x80u8)
+            wire.push(wd)
+            put(mut wire, sz, 4u64)
+        },
+        Option.None => {
+            wire.push(0x00u8)
+            wire.push(wd)
+        },
+    }
+}
+
+priv fn audit_lin_push_rle(mut wire: Vec<u8>, mut expected: Vec<u8>, n: u64, byte: u8, last: u64) {
+    put(mut wire, (n << 3u64) | 2u64 | last, 3u64)
+    wire.push(byte)
+    for _i: u64 in 0u64..n { expected.push(byte) }
+}
+
+priv fn audit_lin_push_raw_seq(mut wire: Vec<u8>, mut expected: Vec<u8>, n: u64, seed: u64, last: u64) {
+    put(mut wire, (n << 3u64) | last, 3u64)
+    for i: u64 in 0u64..n {
+        let b: u8 = ((i * seed + 11u64) & 0xffu64).to_u8()
+        wire.push(b)
+        expected.push(b)
+    }
+}
+
+priv fn audit_lin_push_comp(mut wire: Vec<u8>, payload: [u8], last: u64) {
+    put(mut wire, (payload.len << 3u64) | 4u64 | last, 3u64)
+    wire.push_bytes(payload)
+}
+
+priv fn audit_lin_copy_match(mut out: Vec<u8>, dist: u64, ml: u64) {
+    for _i: u64 in 0u64..ml {
+        let b: u8 = out[out.len() - dist]
+        out.push(b)
+    }
+}
+
+priv fn audit_lin_push_huff_def12(mut payload: Vec<u8>) {
+    // 1-stream direct Huffman weights: 'a' (97) and 'b' (98) with weight 1 -> "abababababab".
+    put(mut payload, 2u64 | (12u64 << 4u64) | (52u64 << 14u64), 3u64)
+    payload.push(225u8)
+    for _i: u64 in 0u64..48u64 { payload.push(0u8) }
+    payload.push(1u8)
+    payload.push(0x55u8)
+    payload.push(0x15u8)
+}
+
+priv fn audit_lin_push_huff_rep12(mut payload: Vec<u8>, b0: u8, b1: u8) {
+    put(mut payload, 3u64 | (12u64 << 4u64) | (2u64 << 14u64), 3u64)
+    payload.push(b0)
+    payload.push(b1)
+}
+
+priv fn audit_lin_prefix(wd: u8, total: u64, content_size: Option<u64>) -> Vec<u8> {
+    let wire: Vec<u8> = Vec.with_capacity(total + 32u64)
+    audit_lin_push_hdr(mut wire, wd, content_size)
+    let rem: u64 = total
+    let seq: u64 = 0u64
+    while rem > 0u64 {
+        let chunk: u64 = min_u64(rem, 4_096u64)
+        put(mut wire, chunk << 3u64, 3u64)
+        for i: u64 in 0u64..chunk {
+            wire.push((((seq + i) * 37u64 + 11u64) & 0xffu64).to_u8())
+        }
+        seq = seq + chunk
+        rem = rem - chunk
+    }
+    wire
+}
+
+priv fn audit_lin_run_err(wire: [u8], max_out: u64, want: Option<Error>) -> (bool, u64) {
+    let dec: Decoder = Decoder.with_options(DecodeOptions { max_out: max_out, max_window: 1_024u64 })
+    let out: Vec<u8> = []
+    let got: Option<Error> = try {
+        dec.push(wire, mut out)?
+        let _ = dec.finish_reuse(mut out)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+    let ok: bool = match got {
+        Option.Some(g) => match want {
+            Option.Some(w) => g == w,
+            Option.None => false,
+        },
+        Option.None => match want {
+            Option.Some(_) => false,
+            Option.None => true,
+        },
+    }
+    (ok, dec.window_slides())
+}
+
+test "zstd linear decoder amortizes window slides on thousands of tiny blocks" {
+    // 16 KiB max_window with 128 KiB declared window (wd = 0x38) -> win_cap = 147,456.
+    // Test 4,096 tiny blocks for each kind: 0 = 1B raw, 1 = 1B RLE, 2 = 1B 0-seq compressed,
+    // 3 = 3B 1-seq compressed (minimum non-empty sequence block, dist = 4, ml = 3).
+    let eff_win: u64 = 16_384u64
+    let blk_lim: u64 = 131_072u64
+    let want_win_len: u64 = eff_win + blk_lim + OUT_SLACK
+    for mode: u64 in 0u64..4u64 {
+        let wire: Vec<u8> = Vec.with_capacity(32_768u64)
+        let expected: Vec<u8> = Vec.with_capacity(155_648u64)
+        audit_lin_push_hdr(mut wire, 0x38u8, Option.None)
+        if mode == 3u64 {
+            audit_lin_push_rle(mut wire, mut expected, 16_380u64, 0x41u8, 0u64)
+            put(mut wire, 4u64 << 3u64, 3u64)
+            for b in [0x51u8, 0x52u8, 0x53u8, 0x54u8] { wire.push(b); expected.push(b) }
+        } else {
+            audit_lin_push_rle(mut wire, mut expected, eff_win, 0x41u8, 0u64)
+        }
+        // First 2,048 tiny blocks past eff_window must trigger 0 slides (eager sliding did 2,047).
+        for i: u64 in 0u64..2_048u64 {
+            let b: u8 = ((i * 13u64 + 7u64) & 0xffu64).to_u8()
+            if mode == 0u64 {
+                put(mut wire, 1u64 << 3u64, 3u64)
+                wire.push(b)
+                expected.push(b)
+            } else if mode == 1u64 {
+                audit_lin_push_rle(mut wire, mut expected, 1u64, b, 0u64)
+            } else if mode == 2u64 {
+                let p: [u8; 3] = [0x08u8, b, 0x00u8]
+                audit_lin_push_comp(mut wire, p, 0u64)
+                expected.push(b)
+            } else if i == 0u64 {
+                audit_lin_push_comp(mut wire, [0x00u8, 1u8, 0x54u8, 0u8, 2u8, 0u8, 7u8], 0u64)
+                audit_lin_copy_match(mut expected, 4u64, 3u64)
+            } else {
+                audit_lin_push_comp(mut wire, [0x00u8, 1u8, 0xfcu8, 7u8], 0u64)
+                audit_lin_copy_match(mut expected, 4u64, 3u64)
+            }
+        }
+        let mid1: u64 = wire.len()
+        // Advance close to win_cap = 147,456 without sliding, then cross via 2,048 more tiny blocks.
+        if mode == 3u64 {
+            audit_lin_push_rle(mut wire, mut expected, 123_996u64, 0x43u8, 0u64)
+            put(mut wire, 4u64 << 3u64, 3u64)
+            for b in [0x61u8, 0x62u8, 0x63u8, 0x64u8] { wire.push(b); expected.push(b) }
+        } else {
+            audit_lin_push_rle(mut wire, mut expected, 128_000u64, 0x42u8, 0u64)
+        }
+        let mid2: u64 = wire.len()
+        for i: u64 in 0u64..2_048u64 {
+            let last: u64 = if i == 2_047u64 { 1u64 } else { 0u64 }
+            let b: u8 = ((i * 17u64 + 3u64) & 0xffu64).to_u8()
+            if mode == 0u64 {
+                put(mut wire, (1u64 << 3u64) | last, 3u64)
+                wire.push(b)
+                expected.push(b)
+            } else if mode == 1u64 {
+                audit_lin_push_rle(mut wire, mut expected, 1u64, b, last)
+            } else if mode == 2u64 {
+                let p: [u8; 3] = [0x08u8, b, 0x00u8]
+                audit_lin_push_comp(mut wire, p, last)
+                expected.push(b)
+            } else {
+                audit_lin_push_comp(mut wire, [0x00u8, 1u8, 0xfcu8, 7u8], last)
+                audit_lin_copy_match(mut expected, 4u64, 3u64)
+            }
+        }
+        let dec: Decoder = Decoder.with_options(DecodeOptions { max_out: std.u64.MAX, max_window: eff_win })
+        let out: Vec<u8> = Vec.with_capacity(expected.len())
+        let wv: [u8] = wire.view_of()
+        dec.push(wv[0u64..mid1], mut out)?
+        assert dec.window_slides() == 0u64
+        dec.push(wv[mid1..mid2], mut out)?
+        assert dec.window_slides() == 0u64
+        dec.push(wv[mid2..wv.len], mut out)?
+        let slides: u64 = dec.window_slides()
+        assert dec.eff_window == eff_win && dec.block_limit == blk_lim
+        assert slides == 1u64 && slides <= (expected.len() - eff_win) / blk_lim
+        assert dec.win.len() == want_win_len
+        assert dec.finish(mut out)? == expected.len()
+        assert std.bytes.eq(out.view_of(), expected.view_of())
+    }
+
+    // Pure 1-byte raw stream across multiple block_limit spans (1 KiB window, 4 KiB declared).
+    let wire2: Vec<u8> = Vec.with_capacity(36_100u64)
+    let exp2: Vec<u8> = Vec.with_capacity(10_024u64)
+    audit_lin_push_hdr(mut wire2, 0x10u8, Option.None)
+    audit_lin_push_rle(mut wire2, mut exp2, 1_024u64, 0x30u8, 0u64)
+    for i: u64 in 0u64..9_000u64 {
+        let last: u64 = if i == 8_999u64 { 1u64 } else { 0u64 }
+        let b: u8 = ((i * 29u64 + 1u64) & 0xffu64).to_u8()
+        put(mut wire2, (1u64 << 3u64) | last, 3u64)
+        wire2.push(b)
+        exp2.push(b)
+    }
+    let dec2: Decoder = Decoder.with_options(DecodeOptions { max_out: std.u64.MAX, max_window: 1_024u64 })
+    let out2: Vec<u8> = Vec.with_capacity(exp2.len())
+    dec2.push(wire2.view_of(), mut out2)?
+    assert dec2.window_slides() == 2u64
+    assert dec2.win.len() == 1_024u64 + 4_096u64 + OUT_SLACK
+    assert dec2.finish(mut out2)? == exp2.len()
+    assert std.bytes.eq(out2.view_of(), exp2.view_of())
+}
+
+test "zstd linear compressed overflow slides and retries keeping repeat offsets and tables" {
+    // 1 KiB max_window, 4 KiB declared (wd = 0x10) -> win_cap = 5,120.
+    let wire: Vec<u8> = Vec.with_capacity(24_576u64)
+    let expected: Vec<u8> = Vec.with_capacity(24_576u64)
+    audit_lin_push_hdr(mut wire, 0x10u8, Option.None)
+    audit_lin_push_raw_seq(mut wire, mut expected, 1_024u64, 37u64, 0u64)
+    audit_lin_push_raw_seq(mut wire, mut expected, 4_040u64, 53u64, 0u64)
+
+    // Block 3a: install Huffman ('a'/'b') and set (r0, r1, r2) = (24, 19, 15) (+21 B -> avail 35).
+    let b3a: Vec<u8> = []
+    audit_lin_push_huff_def12(mut b3a)
+    for b in [3u8, 0x54u8, 0u8, 4u8, 0u8, 107u8, 18u8] { b3a.push(b) }
+    audit_lin_push_comp(mut wire, b3a.view_of(), 0u64)
+    audit_lin_copy_match(mut expected, 15u64, 3u64)
+    audit_lin_copy_match(mut expected, 19u64, 3u64)
+    audit_lin_copy_match(mut expected, 24u64, 3u64)
+    for i: u64 in 0u64..12u64 { expected.push(if i % 2u64 == 0u64 { 97u8 } else { 98u8 }) }
+
+    // Block 3b: install custom FSE LL ([16, 16] = [16, 63]), RLE OF = 1, RLE ML = 7 (ml = 10).
+    // 1 seq (ll = 0, d = r2 = 15) -> (r0, r1, r2) = (15, 24, 19) (+10 B -> avail 25).
+    audit_lin_push_comp(mut wire, [0x00u8, 1u8, 0x94u8, 16u8, 63u8, 1u8, 7u8, 66u8], 0u64)
+    audit_lin_copy_match(mut expected, 15u64, 10u64)
+    let cp0: u64 = wire.len()
+
+    // Block 4: treeless Repeat Huffman (12 B <= avail 25) + Repeat FSE/RLE (0xfc), 3 seqs:
+    // seq1 (ll=0, d=r2=19, ml=10), seq2 (ll=1, d=r1=15, ml=10), seq3 (ll=0, d=r0-1=14, ml=10).
+    // seq3 overflows avail 25 after seq1/seq2 mutated r0..r2 -> slide 1, restore, retry (+42 B).
+    let b4: Vec<u8> = []
+    audit_lin_push_huff_rep12(mut b4, 0xaau8, 0x1au8)
+    for b in [3u8, 0xfcu8, 41u8, 4u8] { b4.push(b) }
+    audit_lin_push_comp(mut wire, b4.view_of(), 0u64)
+    audit_lin_copy_match(mut expected, 19u64, 10u64)
+    expected.push(98u8)
+    audit_lin_copy_match(mut expected, 15u64, 10u64)
+    audit_lin_copy_match(mut expected, 14u64, 10u64)
+    for i: u64 in 1u64..12u64 { expected.push(if i % 2u64 == 0u64 { 98u8 } else { 97u8 }) }
+    let cp1: u64 = wire.len()
+
+    // Block 5: subsequent Repeat Huffman + Repeat FSE block reuses updated r2 = 19 (+22 B).
+    let b5: Vec<u8> = []
+    audit_lin_push_huff_rep12(mut b5, 0x55u8, 0x15u8)
+    for b in [1u8, 0xfcu8, 66u8] { b5.push(b) }
+    audit_lin_push_comp(mut wire, b5.view_of(), 0u64)
+    audit_lin_copy_match(mut expected, 19u64, 10u64)
+    for i: u64 in 0u64..12u64 { expected.push(if i % 2u64 == 0u64 { 97u8 } else { 98u8 }) }
+
+    // Block 6: tail_lits overflow retry (avail = 20, seq emits 15 B, treeless tail is 12 B -> slide 2).
+    audit_lin_push_raw_seq(mut wire, mut expected, 4_012u64, 41u64, 0u64)
+    let b6: Vec<u8> = []
+    audit_lin_push_huff_rep12(mut b6, 0xaau8, 0x1au8)
+    for b in [1u8, 0x54u8, 0u8, 2u8, 12u8, 7u8] { b6.push(b) }
+    audit_lin_push_comp(mut wire, b6.view_of(), 0u64)
+    audit_lin_copy_match(mut expected, 4u64, 15u64)
+    for i: u64 in 0u64..12u64 { expected.push(if i % 2u64 == 0u64 { 98u8 } else { 97u8 }) }
+    let cp2: u64 = wire.len()
+
+    // Block 7: exact distance = eff_window (1,024) on retry proves history survived attempt 1.
+    audit_lin_push_raw_seq(mut wire, mut expected, 4_049u64, 59u64, 0u64)
+    audit_lin_push_comp(mut wire, [0x00u8, 2u8, 0x54u8, 0u8, 10u8, 16u8, 3u8, 12u8, 16u8], 0u64)
+    audit_lin_copy_match(mut expected, 1_024u64, 19u64)
+    audit_lin_copy_match(mut expected, 1_024u64, 19u64)
+    let cp3: u64 = wire.len()
+
+    // Block 8a/8b: at avail == 0, empty compressed block skips sliding; 1-seq block slides upfront.
+    audit_lin_push_raw_seq(mut wire, mut expected, 4_058u64, 67u64, 0u64)
+    audit_lin_push_comp(mut wire, [0x00u8, 0x00u8], 0u64)
+    let cp3_empty: u64 = wire.len()
+    audit_lin_push_comp(mut wire, [0x00u8, 1u8, 0x54u8, 0u8, 10u8, 0u8, 3u8, 4u8], 0u64)
+    audit_lin_copy_match(mut expected, 1_024u64, 3u64)
+    let cp4: u64 = wire.len()
+
+    // Block 9: upfront slide when hdr.lit_span.len (12) > avail (5) > 0 with Repeat Huffman.
+    audit_lin_push_raw_seq(mut wire, mut expected, 4_088u64, 73u64, 0u64)
+    let b9: Vec<u8> = []
+    audit_lin_push_huff_rep12(mut b9, 0xaau8, 0x1au8)
+    b9.push(0u8)
+    audit_lin_push_comp(mut wire, b9.view_of(), 1u64)
+    for i: u64 in 0u64..12u64 { expected.push(if i % 2u64 == 0u64 { 98u8 } else { 97u8 }) }
+
+    let dec: Decoder = Decoder.with_options(DecodeOptions { max_out: std.u64.MAX, max_window: 1_024u64 })
+    let out: Vec<u8> = Vec.with_capacity(expected.len())
+    let wv: [u8] = wire.view_of()
+    dec.push(wv[0u64..cp0], mut out)?
+    assert dec.base == 4_071u64 && dec.hist == 1_024u64 && dec.window_slides() == 0u64
+    dec.push(wv[cp0..cp1], mut out)?
+    assert dec.window_slides() == 1u64
+    dec.push(wv[cp1..cp2], mut out)?
+    assert dec.window_slides() == 2u64
+    dec.push(wv[cp2..cp3], mut out)?
+    assert dec.window_slides() == 3u64
+    dec.push(wv[cp3..cp3_empty], mut out)?
+    assert dec.window_slides() == 3u64
+    dec.push(wv[cp3_empty..cp4], mut out)?
+    assert dec.window_slides() == 4u64
+    dec.push(wv[cp4..wv.len], mut out)?
+    assert dec.window_slides() == 5u64
+    assert dec.win.len() == 1_024u64 + 4_096u64 + OUT_SLACK
+    assert dec.finish(mut out)? == expected.len()
+    assert std.bytes.eq(out.view_of(), expected.view_of())
+}
+
+test "zstd linear deferred compressed errors match on header, first attempt, and retry" {
+    // 1 KiB max_window, 4 KiB declared (wd = 0x10) -> win_cap = 5,120.
+    // A 5,100-byte prefix leaves base = 4,076, hist = 1,024, avail = 20, slides = 0.
+    let w1: Vec<u8> = audit_lin_prefix(0x10u8, 5_100u64, Option.None)
+    audit_lin_push_comp(mut w1, [197u8, 3u8, 0x41u8, 0x00u8], 1u64)
+    let (ok1, s1) = audit_lin_run_err(w1.view_of(), 5_150u64, Option.Some(Error.OutputTooLarge))
+    assert ok1 && s1 == 0u64
+
+    let w2: Vec<u8> = audit_lin_prefix(0x10u8, 5_100u64, Option.Some(5_150u64))
+    audit_lin_push_comp(mut w2, [197u8, 3u8, 0x41u8, 0x00u8], 1u64)
+    let (ok2, s2) = audit_lin_run_err(w2.view_of(), 10_000u64, Option.Some(Error.Corrupt))
+    assert ok2 && s2 == 0u64
+
+    let w3: Vec<u8> = audit_lin_prefix(0x10u8, 5_100u64, Option.None)
+    audit_lin_push_comp(mut w3, [29u8, 0u8, 1u8, 0x41u8, 0x00u8], 1u64)
+    let (ok3, s3) = audit_lin_run_err(w3.view_of(), 20_000u64, Option.Some(Error.Corrupt))
+    assert ok3 && s3 == 0u64
+
+    // Zero-size compressed block, trailing byte on count = 0, distance = 0, distance > eff_window.
+    let empty: [u8] = []
+    let w4: Vec<u8> = audit_lin_prefix(0x10u8, 5_100u64, Option.None)
+    audit_lin_push_comp(mut w4, empty, 1u64)
+    let (ok4, s4) = audit_lin_run_err(w4.view_of(), 20_000u64, Option.Some(Error.Corrupt))
+    assert ok4 && s4 == 0u64
+
+    let w5: Vec<u8> = audit_lin_prefix(0x10u8, 5_100u64, Option.None)
+    audit_lin_push_comp(mut w5, [0x00u8, 0x00u8, 0xffu8], 1u64)
+    let (ok5, s5) = audit_lin_run_err(w5.view_of(), 20_000u64, Option.Some(Error.Corrupt))
+    assert ok5 && s5 == 0u64
+
+    let w6: Vec<u8> = audit_lin_prefix(0x10u8, 5_100u64, Option.None)
+    audit_lin_push_comp(mut w6, [0x00u8, 1u8, 0x54u8, 0u8, 1u8, 0u8, 3u8], 1u64)
+    let (ok6, s6) = audit_lin_run_err(w6.view_of(), 20_000u64, Option.Some(Error.Corrupt))
+    assert ok6 && s6 == 0u64
+
+    let w7: Vec<u8> = audit_lin_prefix(0x10u8, 5_100u64, Option.None)
+    audit_lin_push_comp(mut w7, [0x00u8, 1u8, 0x54u8, 0u8, 10u8, 22u8, 4u8, 4u8], 1u64)
+    let (ok7, s7) = audit_lin_run_err(w7.view_of(), 5_130u64, Option.Some(Error.Corrupt))
+    assert ok7 && s7 == 0u64
+
+    // Overflow attempt 1 (ml = 40 > avail 20), slide, then fail at room = 30 on retry.
+    let w8: Vec<u8> = audit_lin_prefix(0x10u8, 5_100u64, Option.None)
+    audit_lin_push_comp(mut w8, [0x00u8, 1u8, 0x54u8, 0u8, 2u8, 34u8, 9u8], 1u64)
+    let (ok8, s8) = audit_lin_run_err(w8.view_of(), 5_130u64, Option.Some(Error.OutputTooLarge))
+    assert ok8 && s8 == 1u64
+
+    let w9: Vec<u8> = audit_lin_prefix(0x10u8, 5_100u64, Option.Some(5_130u64))
+    audit_lin_push_comp(mut w9, [0x00u8, 1u8, 0x54u8, 0u8, 2u8, 34u8, 9u8], 1u64)
+    let (ok9, s9) = audit_lin_run_err(w9.view_of(), 20_000u64, Option.Some(Error.Corrupt))
+    assert ok9 && s9 == 1u64
+
+    // Overflow attempt 1, slide, then exceed block_limit (2 * 2,051 = 4,102 > 4,096) at exact rem_out.
+    let w10: Vec<u8> = audit_lin_prefix(0x10u8, 5_100u64, Option.None)
+    audit_lin_push_comp(mut w10, [0x00u8, 2u8, 0x54u8, 0u8, 2u8, 47u8, 0u8, 0u8, 0u8, 4u8], 1u64)
+    let (ok10, s10) = audit_lin_run_err(w10.view_of(), 9_196u64, Option.Some(Error.Corrupt))
+    assert ok10 && s10 == 1u64
+
+    // Overflow attempt 1 (ml = 25 > avail 20), slide, then fail Corrupt on unconsumed trailing bit.
+    let w11: Vec<u8> = audit_lin_prefix(0x10u8, 5_100u64, Option.None)
+    audit_lin_push_comp(mut w11, [0x00u8, 1u8, 0x54u8, 0u8, 2u8, 22u8, 0x08u8], 1u64)
+    let (ok11, s11) = audit_lin_run_err(w11.view_of(), 20_000u64, Option.Some(Error.Corrupt))
+    assert ok11 && s11 == 1u64
+
+    // Attempt 1 hits ll > avail (OutputTooLarge), slides, retry hits distance = 1,025 (Corrupt).
+    let w12: Vec<u8> = audit_lin_prefix(0x10u8, 5_100u64, Option.None)
+    audit_lin_push_comp(mut w12, [0x10u8, 0x77u8, 0x78u8, 2u8, 0x54u8, 1u8, 10u8, 16u8, 4u8, 12u8, 16u8], 1u64)
+    let (ok12, s12) = audit_lin_run_err(w12.view_of(), 5_130u64, Option.Some(Error.Corrupt))
+    assert ok12 && s12 == 1u64
+
+    // Upfront slide (lit_size = 25 > avail 20, total 35 > room 30): unsized vs sized mapping.
+    let w13: Vec<u8> = audit_lin_prefix(0x10u8, 5_100u64, Option.None)
+    audit_lin_push_comp(mut w13, [201u8, 0x42u8, 1u8, 0x54u8, 0u8, 2u8, 7u8, 4u8], 1u64)
+    let (ok13, s13) = audit_lin_run_err(w13.view_of(), 5_130u64, Option.Some(Error.OutputTooLarge))
+    assert ok13 && s13 == 1u64
+
+    let w14: Vec<u8> = audit_lin_prefix(0x10u8, 5_100u64, Option.Some(5_130u64))
+    audit_lin_push_comp(mut w14, [201u8, 0x42u8, 1u8, 0x54u8, 0u8, 2u8, 7u8, 4u8], 1u64)
+    let (ok14, s14) = audit_lin_run_err(w14.view_of(), 20_000u64, Option.Some(Error.Corrupt))
+    assert ok14 && s14 == 1u64
+
+    // Exact avail == 0 and room == 0: empty compressed succeeds without sliding; 1B fails OutputTooLarge.
+    let w15: Vec<u8> = audit_lin_prefix(0x10u8, 5_120u64, Option.None)
+    audit_lin_push_comp(mut w15, [0x00u8, 0x00u8], 1u64)
+    let (ok15, s15) = audit_lin_run_err(w15.view_of(), 5_120u64, Option.None)
+    assert ok15 && s15 == 0u64
+
+    let w16: Vec<u8> = audit_lin_prefix(0x10u8, 5_120u64, Option.None)
+    audit_lin_push_comp(mut w16, [0x08u8, 0x41u8, 0x00u8], 1u64)
+    let (ok16, s16) = audit_lin_run_err(w16.view_of(), 5_120u64, Option.Some(Error.OutputTooLarge))
+    assert ok16 && s16 == 0u64
+}

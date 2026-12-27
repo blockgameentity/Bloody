@@ -1,0 +1,426 @@
+/// Path continuation runner and diagnostic pass-through for `paths.blood`.
+namespace bjq;
+
+priv fn path_stage_borrow_next(
+    mut ast: Ast,
+    pconts: Vec<PathCont>,
+    at: u64,
+    mut prefix: Vec<PathStep>,
+    at_path: Value,
+    t_idx: u64,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let next = pconts[at]
+    let prev = ast.cur
+    ast.cur = next.env
+    defer { ast.cur = prev }
+    ast.path_borrows += 1
+    defer { ast.path_borrows -= 1 }
+    let empty_det: [Value; 0] = []
+    path_stage_at(mut ast, next.id, pconts, at + 1, mut prefix, at_path, empty_det[0..0], t_idx)?
+}
+
+/// A diagnostic filter observes the value flowing through the pipe.
+/// It neither replaces that value nor changes the selected path.
+priv fn path_diagnostic(mut ast: Ast, op: Builtin, arg: Option<NodeId>, v: Value) needs { QueryHost } fails { Fault } {
+    if op is .Stderr { emit_stderr(mut ast, v) }
+    else { emit_debug(mut ast, arg, v)? }
+}
+
+/// Runs the remaining path continuations `pconts[at..]` without cloning `at_path`:
+/// `cur_box` stays empty until a slice or deep (`>= MAX_BORROW_PIPE_DEPTH`) step owns a child.
+priv fn path_continue(
+    mut ast: Ast,
+    pconts: Vec<PathCont>,
+    at: u64,
+    mut prefix: Vec<PathStep>,
+    at_path: Value,
+    detached: [Value],
+    t_idx: u64,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    path_continue_at(mut ast, pconts, at, mut prefix, at_path, detached, t_idx)?
+}
+
+priv fn path_continue_at(
+    mut ast: Ast,
+    pconts: Vec<PathCont>,
+    at: u64,
+    mut prefix: Vec<PathStep>,
+    at_path: Value,
+    detached: [Value],
+    t_idx: u64,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if path_target_done(ast, t_idx) { return }
+    if at >= pconts.len() {
+        if detached.len != 0 { fail_invalid_path_result(detached[0])? }
+        path_target_emit(mut ast, prefix, t_idx)?
+        return
+    }
+    let saved_prefix = prefix.len()
+    defer { prefix.truncate(saved_prefix) }
+    let cur_box = std.buf.new<Value>()
+    let det_box = std.buf.new<Value>()
+    if detached.len != 0 { det_box.push(clone_value(detached[0])) }
+    defer { drain_buf_iter(mut cur_box); drain_buf_iter(mut det_box) }
+
+    let cur_at = at
+    loop {
+        if path_target_done(ast, t_idx) { return }
+        if cur_at >= pconts.len() {
+            if det_box.len() != 0 { fail_invalid_path_result(det_box.get(0))? }
+            path_target_emit(mut ast, prefix, t_idx)?
+            return
+        }
+        let cont = pconts[cur_at]
+        let prev = ast.cur
+        ast.cur = cont.env
+        match cont.kind {
+            .Step => {
+                match ast.nodes[cont.id.raw] {
+                    Node.Identity => {
+                        ast.cur = prev
+                        cur_at += 1
+                    },
+                    Node.Call { op: .Empty, arg: .None } => {
+                        ast.cur = prev
+                        return
+                    },
+                    Node.Literal | Node.Var | Node.EnvVar => {
+                        defer { ast.cur = prev }
+                        match read_origin(ast, cont.id) {
+                            .Input => (),
+                            .Selected => drain_buf_iter(mut det_box),
+                            _ => {
+                                let v = read_direct(ast, cont.id)?
+                                if cur_box.len() == 0 {
+                                    set_detached_box(at_path, move v, mut det_box)
+                                } else {
+                                    set_detached_box(cur_box.get(0), move v, mut det_box)
+                                }
+                            },
+                        }
+                        cur_at += 1
+                    },
+                    Node.Call { op, arg } if op is .Stderr | .Debug => {
+                        defer { ast.cur = prev }
+                        if det_box.len() != 0 {
+                            path_diagnostic(mut ast, op, arg, det_box.get(0))?
+                        } else if cur_box.len() == 0 {
+                            path_diagnostic(mut ast, op, arg, at_path)?
+                        } else {
+                            path_diagnostic(mut ast, op, arg, cur_box.get(0))?
+                        }
+                        cur_at += 1
+                    },
+                    Node.Field { name, optional } => {
+                        ast.cur = prev
+                        if det_box.len() != 0 {
+                            fail_invalid_path_access(.Key { name: name.clone() }, det_box.get(0))?
+                        }
+                        if cur_at + 1 >= pconts.len() {
+                            let shaped = if cur_box.len() == 0 { at_path is .Object | .Null } else { cur_box.get(0) is .Object | .Null }
+                            if shaped {
+                                prefix.push(.Key { name: name.clone() })
+                                path_target_emit(mut ast, prefix, t_idx)?
+                            } else if !optional {
+                                if cur_box.len() == 0 { fail_field(at_path, name)? } else { fail_field(cur_box.get(0), name)? }
+                            }
+                            return
+                        }
+                        if cur_box.len() == 0 && ast.path_borrows < MAX_BORROW_PIPE_DEPTH {
+                            ast.path_borrows += 1
+                            defer { ast.path_borrows -= 1 }
+                            let empty_det: [Value; 0] = []
+                            match at_path {
+                                .Object(obj) => {
+                                    prefix.push(.Key { name: name.clone() })
+                                    match json_obj_find_idx(obj, name) {
+                                        .Some(pos) => path_continue_at(mut ast, pconts, cur_at + 1, mut prefix, obj.values.get(pos), empty_det[0..0], t_idx)?,
+                                        .None => path_continue_at(mut ast, pconts, cur_at + 1, mut prefix, Value.Null, empty_det[0..0], t_idx)?,
+                                    }
+                                },
+                                .Null => {
+                                    prefix.push(.Key { name: name.clone() })
+                                    path_continue_at(mut ast, pconts, cur_at + 1, mut prefix, Value.Null, empty_det[0..0], t_idx)?
+                                },
+                                _ => if !optional { fail_field(at_path, name)? },
+                            }
+                            return
+                        }
+                        let step = PathStep.Key { name: name.clone() }
+                        if !step_owned_box(at_path, mut cur_box, step, optional)? { return }
+                        prefix.push(move step)
+                        cur_at += 1
+                    },
+                    Node.Index { index, optional } => {
+                        ast.cur = prev
+                        let step = array_step(index)
+                        if det_box.len() != 0 {
+                            fail_invalid_path_access(step, det_box.get(0))?
+                        }
+                        if cur_at + 1 >= pconts.len() {
+                            let shaped = if cur_box.len() == 0 { at_path is .List | .Null } else { cur_box.get(0) is .List | .Null }
+                            if shaped {
+                                prefix.push(move step)
+                                path_target_emit(mut ast, prefix, t_idx)?
+                            } else if !optional {
+                                if cur_box.len() == 0 { fail_index_i64(at_path, index)? } else { fail_index_i64(cur_box.get(0), index)? }
+                            }
+                            return
+                        }
+                        if cur_box.len() == 0 && ast.path_borrows < MAX_BORROW_PIPE_DEPTH {
+                            ast.path_borrows += 1
+                            defer { ast.path_borrows -= 1 }
+                            let empty_det: [Value; 0] = []
+                            match at_path {
+                                .List { items } => {
+                                    prefix.push(move step)
+                                    match resolve_index(items.len(), index) {
+                                        .Some(pos) => path_continue_at(mut ast, pconts, cur_at + 1, mut prefix, items.get(pos), empty_det[0..0], t_idx)?,
+                                        .None => path_continue_at(mut ast, pconts, cur_at + 1, mut prefix, Value.Null, empty_det[0..0], t_idx)?,
+                                    }
+                                },
+                                .Null => {
+                                    prefix.push(move step)
+                                    path_continue_at(mut ast, pconts, cur_at + 1, mut prefix, Value.Null, empty_det[0..0], t_idx)?
+                                },
+                                _ => if !optional { fail_index_i64(at_path, index)? },
+                            }
+                            return
+                        }
+                        if !step_owned_box(at_path, mut cur_box, step, optional)? { return }
+                        prefix.push(move step)
+                        cur_at += 1
+                    },
+                    Node.Slice { from, to, optional } => {
+                        ast.cur = prev
+                        let step = range_step(from, to)
+                        if det_box.len() != 0 {
+                            fail_invalid_path_access(step, det_box.get(0))?
+                        }
+                        if !step_owned_box(at_path, mut cur_box, step, optional)? { return }
+                        prefix.push(move step)
+                        cur_at += 1
+                    },
+                    _ => {
+                        defer { ast.cur = prev }
+                        // Generator frames stay live while the rest of the
+                        // pipe runs. Count them like a recursive filter call.
+                        if ast.depth + 3 > ast.max_depth { fail runtime("recursion limit exceeded") }
+                        ast.depth += 3
+                        defer { ast.depth -= 3 }
+                        if cur_box.len() == 0 {
+                            path_stage_at(
+                                mut ast, cont.id, pconts, cur_at + 1,
+                                mut prefix, at_path, det_box.view_of(), t_idx,
+                            )?
+                        } else {
+                            path_stage_at(
+                                mut ast, cont.id, pconts, cur_at + 1,
+                                mut prefix, cur_box.get(0), det_box.view_of(), t_idx,
+                            )?
+                        }
+                        return
+                    },
+                }
+            },
+            .TryExit { token } => {
+                defer { ast.cur = prev }
+                if ast.depth + 2 > ast.max_depth { fail runtime("recursion limit exceeded") }
+                ast.depth += 2
+                defer { ast.depth -= 2 }
+                try {
+                    if cur_box.len() == 0 {
+                        path_continue_at(
+                            mut ast, pconts, cur_at + 1,
+                            mut prefix, at_path, det_box.view_of(), t_idx,
+                        )?
+                    } else {
+                        path_continue_at(
+                            mut ast, pconts, cur_at + 1,
+                            mut prefix, cur_box.get(0), det_box.view_of(), t_idx,
+                        )?
+                    }
+                } catch {
+                    Fault { kind: .Runtime, msg, path } => {
+                        if !ast.path_targets[t_idx].escaped {
+                            match ast.try_escape {
+                                .Some(e) => if token < e { ast.try_escape = .Some(token) },
+                                .None => ast.try_escape = .Some(token),
+                            }
+                        }
+                        fail Fault { kind: .Runtime, msg, path }
+                    },
+                    other => fail other,
+                }
+                return
+            },
+            .Alt { flag } => {
+                ast.cur = prev
+                let ok = if det_box.len() != 0 {
+                    truthy(det_box.get(0))
+                } else if cur_box.len() == 0 {
+                    truthy(at_path)
+                } else {
+                    truthy(cur_box.get(0))
+                }
+                if !ok { return }
+                ast.alt_seen[flag] = true
+                cur_at += 1
+            },
+            .Take { slot } => {
+                defer { ast.cur = prev }
+                if ast.counters[slot] == 1 && ast.depth + 2 > ast.max_depth {
+                    fail runtime("recursion limit exceeded")
+                }
+                ast.counters[slot] -= 1
+                if ast.counters[slot] == 0 {
+                    ast.depth += 2
+                    defer { ast.depth -= 2 }
+                    try {
+                        if cur_box.len() == 0 {
+                            path_continue_at(
+                                mut ast, pconts, cur_at + 1,
+                                mut prefix, at_path, det_box.view_of(), t_idx,
+                            )?
+                        } else {
+                            path_continue_at(
+                                mut ast, pconts, cur_at + 1,
+                                mut prefix, cur_box.get(0), det_box.view_of(), t_idx,
+                            )?
+                        }
+                    } catch {
+                        err => {
+                            if !(err.kind is .Cut) { ast.counters[slot] = 1 }
+                            fail err
+                        },
+                    }
+                    fail cut(slot)
+                }
+                cur_at += 1
+            },
+            .Skip { slot, want } => {
+                ast.cur = prev
+                let seen = ast.counters[slot]
+                ast.counters[slot] = seen + 1
+                if !limit_reached(seen, want) { return }
+                cur_at += 1
+            },
+            .BadCount { slot } => {
+                ast.cur = prev
+                fail arithmetic_fault(ast.binds[slot], number_of(1.0), "subtracted")
+            },
+            .Project { proj_id, rev_at } => {
+                ast.cur = prev
+                let rem = rev_at
+                let handed_off = false
+                while rem > 0 {
+                    let proj = ast.path_targets[t_idx].projections[proj_id][rem - 1].clone()
+                    match proj {
+                        .At { step, optional } => {
+                            if det_box.len() != 0 {
+                                fail_invalid_path_access(step, det_box.get(0))?
+                            }
+                            if rem == 1 && cur_at + 1 >= pconts.len() {
+                                if step is .Key { name } {
+                                    let shaped = if cur_box.len() == 0 { at_path is .Object | .Null } else { cur_box.get(0) is .Object | .Null }
+                                    if shaped {
+                                        prefix.push(step)
+                                        path_target_emit(mut ast, prefix, t_idx)?
+                                    } else if !optional {
+                                        if cur_box.len() == 0 { fail_field(at_path, name)? } else { fail_field(cur_box.get(0), name)? }
+                                    }
+                                    return
+                                }
+                                if step is .Idx | .NaN {
+                                    let shaped = if cur_box.len() == 0 { at_path is .List | .Null } else { cur_box.get(0) is .List | .Null }
+                                    if shaped {
+                                        prefix.push(step)
+                                        path_target_emit(mut ast, prefix, t_idx)?
+                                    } else if !optional {
+                                        if cur_box.len() == 0 { fail_index_step(at_path, step)? } else { fail_index_step(cur_box.get(0), step)? }
+                                    }
+                                    return
+                                }
+                            }
+                            if !step_owned_box(at_path, mut cur_box, step, optional)? { return }
+                            prefix.push(step)
+                            rem -= 1
+                        },
+                        .Each { optional } => {
+                            defer { ast.cur = prev }
+                            let next_conts = if rem > 1 {
+                                pconts_prefix(
+                                    PathCont { id: cont.id, env: cont.env, kind: .Project { proj_id, rev_at: rem - 1 } },
+                                    pconts, cur_at + 1,
+                                )
+                            } else {
+                                pconts
+                            }
+                            let next_at = if rem > 1 { 0u64 } else { cur_at + 1 }
+                            if cur_box.len() == 0 {
+                                path_iterate_step(
+                                    mut ast, optional, next_conts, next_at,
+                                    mut prefix, at_path, det_box.view_of(), t_idx,
+                                )?
+                            } else {
+                                path_iterate_step(
+                                    mut ast, optional, next_conts, next_at,
+                                    mut prefix, cur_box.get(0), det_box.view_of(), t_idx,
+                                )?
+                            }
+                            handed_off = true
+                            break
+                        },
+                    }
+                }
+                if handed_off { return }
+                cur_at += 1
+            },
+            .WhileNext { cond, update } => {
+                defer { ast.cur = prev }
+                if cur_box.len() == 0 {
+                    path_while(
+                        mut ast, cont.id, cond, update, pconts, cur_at + 1,
+                        mut prefix, at_path, det_box.view_of(), t_idx,
+                    )?
+                } else {
+                    path_while(
+                        mut ast, cont.id, cond, update, pconts, cur_at + 1,
+                        mut prefix, cur_box.get(0), det_box.view_of(), t_idx,
+                    )?
+                }
+                return
+            },
+            .UntilNext { cond, next } => {
+                defer { ast.cur = prev }
+                if cur_box.len() == 0 {
+                    path_until(
+                        mut ast, cont.id, cond, next, pconts, cur_at + 1,
+                        mut prefix, at_path, det_box.view_of(), t_idx,
+                    )?
+                } else {
+                    path_until(
+                        mut ast, cont.id, cond, next, pconts, cur_at + 1,
+                        mut prefix, cur_box.get(0), det_box.view_of(), t_idx,
+                    )?
+                }
+                return
+            },
+            .RecurseNext { step, cond } => {
+                defer { ast.cur = prev }
+                if cur_box.len() == 0 {
+                    path_recurse_after(
+                        mut ast, cont.id, step, cond, pconts, cur_at + 1,
+                        mut prefix, at_path, det_box.view_of(), t_idx,
+                    )?
+                } else {
+                    path_recurse_after(
+                        mut ast, cont.id, step, cond, pconts, cur_at + 1,
+                        mut prefix, cur_box.get(0), det_box.view_of(), t_idx,
+                    )?
+                }
+                return
+            },
+        }
+    }
+}

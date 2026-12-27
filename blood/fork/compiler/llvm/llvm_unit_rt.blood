@@ -1,0 +1,838 @@
+/// Per-definition LLVM unit emission: explicit symbol choke point, layout-keyed type glue,
+/// COMDAT promotion, shared runtime (`rt.ll`), and shared constants (`consts.ll`).
+namespace compiler;
+
+/// Whether LLVM emits a whole-module fixture (`Module`) or an isolated per-definition unit (`Unit`).
+/// Both modes populate the same role-indexed `EmitSyms` tables once up front, while mode-specific
+/// linkage, glue tags and foreign-thread callback teardown follow `mode`.
+@derive(Eq, Copy)
+pub enum LlvmEmitMode {
+    Module
+    Unit
+}
+
+/// LLVM-only state wraps the shared layout and call cache. Direct backends
+/// neither construct a symbol table nor allocate a type-spelling cache.
+pub struct EmitMemo {
+    abi: AbiMemo
+    mode: LlvmEmitMode = LlvmEmitMode.Module
+    /// The unit's TLS and shared-definition ledger, inline so every write lands on this memo's own
+    /// list; `begin_tracking` turns it on, and `target` is read only while `on` holds.
+    tracking: EmitTrackState = EmitTrackState { on: false, target: LlvmTarget.Aarch64MacOs, meta: EmitMeta { tls: Vec.new(), shared: Vec.new() } }
+    /// Role-indexed symbol and baked-const tables, built once from either `BirModule`
+    /// ([[compiler.build_module_emit_syms]]) or a verified `UnitInput` ([[compiler.build_emit_syms]]).
+    syms: EmitSyms
+    ty_names: buf<str>
+    arena_drops: Option<bool> = Option<bool>.None
+    /// Defs whose bodies this writer proved charge no heap counter (`heap_clean_bodies`), so a
+    /// call to one takes no heap charge. Empty for a writer that proves nothing, which keeps them.
+    heap_clean: Vec<u32> = []
+    /// Indexed constant definitions and cached trap result; populated upfront in whole-module mode,
+    /// and populated lazily in unit mode by `finish_fn_unit_in` when `m.consts.len() > 8`.
+    module_consts: ConstIndex = empty_const_index()
+    /// Memoized unit-mode `type_glue_tag_in` results keyed by `m.types` index (`EmitMemo` is
+    /// scoped to one `BirModule`, shared only across functions in the same unit).
+    glue_tags: Map<u32, str> = Map.new()
+    /// Whether nominal type spellings record referenced defs below; enabled per function unit in
+    /// `emit_unit_body_in` and paused during typedef emission and `glue_types_of`.
+    track_types: bool = false
+    /// Struct defs spelled by value in the active unit (`%S_*`).
+    used_structs: Set<u32> = Set.new()
+    /// Tagged enum defs whose `%E_*` head was spelled in the active unit.
+    used_enum_heads: Set<u32> = Set.new()
+    /// Tagged enum defs handed out as a `TaggedEnum` witness in the active unit (`%E_*` + `%EV_*`).
+    used_enum_variants: Set<u32> = Set.new()
+}
+
+@derive(Copy)
+priv enum TypeTracking { Off, On }
+
+/// Reset and toggle demand-driven nominal typedef tracking for one unit (or turn it off and clear
+/// per-unit sets when leaving `emit_unit_body_in` / restoring a shard batch).
+priv fn reset_type_tracking(mut memo: EmitMemo, mode: TypeTracking) {
+    memo.track_types = mode is TypeTracking.On
+    memo.used_structs.clear()
+    memo.used_enum_heads.clear()
+    memo.used_enum_variants.clear()
+}
+
+priv fn record_used_struct(mut memo: EmitMemo, def: u32) {
+    if memo.track_types { let _ = memo.used_structs.insert(def) }
+}
+
+priv fn record_used_enum_head(mut memo: EmitMemo, def: u32) {
+    if memo.track_types { let _ = memo.used_enum_heads.insert(def) }
+}
+
+priv fn record_used_enum_variants(mut memo: EmitMemo, def: u32) {
+    if memo.track_types {
+        let _ = memo.used_enum_heads.insert(def)
+        let _ = memo.used_enum_variants.insert(def)
+    }
+}
+
+pub fn emit_memo_at(m: BirModule, ptr: PtrWidth) -> EmitMemo {
+    let module_consts = if m.consts.len() > 0 { const_index(m) } else { empty_const_index() }
+    EmitMemo { abi: abi_memo_at(m, ptr), syms: build_module_emit_syms(m), ty_names: std.buf.filled(m.types.len(), ""), module_consts }
+}
+
+pub fn unit_emit_memo(m: BirModule, move syms: EmitSyms) -> EmitMemo {
+    unit_emit_memo_at(m, PtrWidth.B64, move syms)
+}
+
+pub fn unit_emit_memo_at(m: BirModule, ptr: PtrWidth, move syms: EmitSyms) -> EmitMemo {
+    EmitMemo { abi: abi_memo_at(m, ptr), mode: LlvmEmitMode.Unit, syms: move syms, ty_names: std.buf.filled(m.types.len(), "") }
+}
+
+pub fn unit_emit_memo_for(m: BirModule, target: LlvmTarget, move syms: EmitSyms) -> EmitMemo {
+    unit_emit_memo_at(m, target_ptr_width(target), move syms)
+}
+
+pub struct EmitSyms {
+    fn_syms: Map<u32, str>,
+    thunk_syms: Map<u32, str>,
+    dispose_syms: Map<u32, str>,
+    cbenc_syms: Map<u32, str>,
+    blame_syms: Map<u32, str>,
+    unit_name: str,
+    const_syms: Map<u32, str>,
+    baked_arrays: Set<u32> = Set.new(),
+    baked_structs: Set<u32> = Set.new(),
+    const_texts: Map<u32, str>,
+    const_bufs: Map<str, u64>,
+    /// The scalar constants this unit's `LoadConstDef`s spell as immediates, keyed by def.
+    const_literals: Map<u32, BirLiteral> = Map.new(),
+    fail_exit_syms: Map<u32, str>,
+    result_enum_tags: Map<u32, str>,
+    nominal_layouts: Map<u32, LayoutHash> = Map.new(),
+    /// Set once `populate_nominal_layouts` (or `const_unit_rows`) has run so an empty map stays empty.
+    nominal_layouts_ready: bool = false,
+    /// Canonical sanitized nominal labels keyed by structural `LayoutHash` (lex-first on collision).
+    nominal_labels: Map<LayoutHash, str> = Map.new(),
+    /// Raw sanitized nominal labels keyed by unit-local `def` (merged into `nominal_labels` by
+    /// `populate_nominal_layouts` or on fallback lookup when `nominal_layouts` was not pre-populated).
+    nominal_def_labels: Map<u32, str> = Map.new(),
+    debug_labels: Map<u32, str> = Map.new(),
+    /// Whether a late `record_unit_nominal_label` wrote a `nominal_def_labels` entry after
+    /// `nominal_layouts_ready` became `true` without matching `nominal_layouts[def]`.
+    priv nominal_def_labels_dirty: bool = false,
+}
+
+pub fn sym_ident(sym: str) -> str {
+    if sym.len() > 0 && sym.byte(0) == 64 { sym[1..sym.len()].clone() } else { sym.clone() }
+}
+
+pub fn buf_proj_key(def: u32, fields: Vec<u64>) -> str {
+    let out: str = "${def.to_u64()}"
+    for f in fields { out.push(".${f}") }
+    out
+}
+
+pub fn require_sym(map: Map<u32, str>, def: u32, kind: str) -> str fails { BodyGap } {
+    map.get_cloned(def) ?? fail BodyGap { reason: "missing $kind symbol in EmitSyms for def ${def.to_u64()}" }
+}
+
+pub fn memo_fn_symbol(m: BirModule, memo: EmitMemo, def: u32) -> str fails { BodyGap } {
+    require_sym(memo.syms.fn_syms, def, "function")?
+}
+pub fn memo_const_symbol(m: BirModule, memo: EmitMemo, def: u32) -> str fails { BodyGap } {
+    require_sym(memo.syms.const_syms, def, "const")?
+}
+
+/// Row index of constant `def` in `m.consts` without cloning `BirConstDef` (using
+/// `memo.module_consts` in `O(1)` under whole-module emission).
+priv fn memo_const_row_or_gap(m: BirModule, memo: EmitMemo, def: u32) -> u64 fails { BodyGap } {
+    let found = match memo.mode {
+        LlvmEmitMode.Module => const_row(memo.module_consts, def)
+        LlvmEmitMode.Unit => const_row_scan(m, def)
+    }
+    found ?? fail BodyGap { reason: "missing buffer constant" }
+}
+pub fn memo_closure_thunk_symbol(m: BirModule, memo: EmitMemo, def: u32) -> str fails { BodyGap } {
+    require_sym(memo.syms.thunk_syms, def, "closure thunk")?
+}
+pub fn memo_closure_dispose_symbol(m: BirModule, memo: EmitMemo, def: u32) -> str fails { BodyGap } {
+    require_sym(memo.syms.dispose_syms, def, "closure dispose")?
+}
+pub fn memo_cbenc_symbol(m: BirModule, memo: EmitMemo, def: u32) -> str fails { BodyGap } {
+    require_sym(memo.syms.cbenc_syms, def, "cbenc")?
+}
+pub fn memo_blame_symbol(m: BirModule, memo: EmitMemo, def: u32) -> str fails { BodyGap } {
+    require_sym(memo.syms.blame_syms, def, "blame")?
+}
+pub fn memo_fail_exit_symbol(m: BirModule, memo: EmitMemo, enum_def: u32) -> str fails { BodyGap } {
+    require_sym(memo.syms.fail_exit_syms, enum_def, "fail_exit")?
+}
+pub fn memo_cb_tag(m: BirModule, memo: EmitMemo, def: u32) -> str fails { BodyGap } {
+    let fn_sym = require_sym(memo.syms.fn_syms, def, "callback")?
+    match memo.mode {
+        LlvmEmitMode.Unit => {
+            let id = sym_ident(fn_sym)
+            if memo.syms.unit_name.len() > 0 { "${id}_${memo.syms.unit_name}" } else { id }
+        }
+        LlvmEmitMode.Module => symbol_hex(ref_symbol_or_gap(m, def, "callback")?, FN_HEX_DIGITS)
+    }
+}
+/// Foreign-thread callback arena teardown symbol.
+pub fn cb_arena_exit_sym() -> str {
+    "@__blood_cb_arena_exit"
+}
+pub fn memo_chk_prefix(m: BirModule, memo: EmitMemo, def: u32) -> str fails { BodyGap } {
+    let _ = require_sym(memo.syms.fn_syms, def, "check")?
+    match memo.mode {
+        LlvmEmitMode.Unit => memo.syms.unit_name.clone()
+        LlvmEmitMode.Module => symbol_hex(ref_symbol_or_gap(m, def, "check")?, 12)
+    }
+}
+pub fn memo_static_const_text(m: BirModule, memo: EmitMemo, def: u32) -> Option<str> {
+    match memo.mode {
+        LlvmEmitMode.Unit => memo.syms.const_texts.get_cloned(def)
+        LlvmEmitMode.Module => static_const_text_in(m, memo.module_consts, def)
+    }
+}
+
+pub fn memo_static_const_literal(m: BirModule, memo: EmitMemo, ty: u32, def: u32) -> Option<BirLiteral> {
+    match memo.mode {
+        LlvmEmitMode.Unit => memo.syms.const_literals.get_cloned(def)
+        LlvmEmitMode.Module => baked_const_literal_in(m, memo.module_consts, def, ty)
+    }
+}
+
+pub fn memo_const_buf_len(m: BirModule, memo: EmitMemo, def: u32, fields: Vec<u64>) -> u64 fails { BodyGap } {
+    match memo.mode {
+        LlvmEmitMode.Unit => memo.syms.const_bufs.lookup_str(buf_proj_key(def, fields)) ?? fail BodyGap { reason: "missing baked buffer length in EmitSyms" }
+        LlvmEmitMode.Module => {
+            let _ = require_sym(memo.syms.const_syms, def, "const")?
+            if memo.module_consts.trap is Option.Some { return 0 }
+            let row = const_row(memo.module_consts, def) ?? fail BodyGap { reason: "missing buffer constant" }
+            const_handle_length_at(m, row, fields)?
+        }
+    }
+}
+/// A buffer runtime helper for items of `elem_size` bytes aligned to `elem_align`: `name` itself
+/// when the alignment the runtime derives from the size alone (`std.rt.item_align`: 16 for a
+/// zero-sized item, at most 64) matches the effective requirement (at least `malloc`'s 16-byte
+/// floor), else its `_aligned` twin with the `i64 <align>, ` argument it takes before the call's
+/// site. Routing `elem_align < derived` when `derived > 16` to `_aligned` keeps 32/64-byte-multiple
+/// items with narrower ABI alignment (such as 32-byte `align(8)` structs) on the fast `<= 16` cache
+/// and `realloc` paths instead of over-aligning into `cache_take_slow` / `posix_memalign`.
+pub fn buf_rt_symbol(m: BirModule, memo: EmitMemo, name: str, elem_size: u64, elem_align: u64) -> (str, str) fails { BodyGap } {
+    let derived = std.rt.item_align(elem_size)
+    let align: u64 = if elem_align == 0 { 1 } else { elem_align }
+    if (align > 16 || derived > 16) && align != derived { (rt_symbol_in(m, memo, "${name}_aligned")?, "i64 $align, ") } else { (rt_symbol_in(m, memo, name)?, "") }
+}
+
+pub fn rt_symbol_in(m: BirModule, memo: EmitMemo, name: str) -> str fails { BodyGap } {
+    for r in m.runtime { if r.name == name { break memo_fn_symbol(m, memo, r.def)? } }
+    else { fail BodyGap { reason: "missing runtime helper: $name" } }
+}
+
+pub fn unit_flags() -> HeadFlags {
+    HeadFlags { has_buf: true, has_heap_allocations: true, uses_arena_drops: true, has_fallible: true, uses_unwind: true, step_budget: true }
+}
+
+pub fn is_result_enum_in(memo: EmitMemo, def: u32) -> bool {
+    memo.mode is LlvmEmitMode.Unit && memo.syms.result_enum_tags.contains(def)
+}
+
+pub fn index_in_u32s(xs: Vec<u32>, v: u32) -> Option<u64> {
+    for i in 0..xs.len() { if xs[i] == v { break Option<u64>.Some(i) } } else { Option<u64>.None }
+}
+
+/// Maximum byte length of the sanitized `<Label>` segment in `t_<Label>_<32hex>`.
+/// The longest glue prefix is `__blood_dispose_cell_` (21 bytes), so the base symbol is at most
+/// `21 + 2 + 40 + 1 + 32 = 96` bytes, leaving 8 bytes for `_<variant>` suffixes (up to
+/// `_9999999`) within 104 bytes (105 with a Mach-O leading `_`).
+pub const GLUE_LABEL_MAX_BYTES: u64 = 40u64
+
+/// Domain tag for labeled 128-bit type-glue symbols (`t_<Label>_<32hex>` / `t_<32hex>`).
+pub const TYPE_GLUE_DOMAIN: str = "b2.type-glue.v2"
+
+@derive(bind.Pack)
+pub struct UnitSharedSym { sym: str, body: str }
+
+priv const SHARED_BODY_DOMAIN: str = "b2.unit-shared.v1"
+priv const SHARED_BODY_DERIVE_CV: [u32; 8] = std.hash.derive_key_cv_short(SHARED_BODY_DOMAIN)
+
+pub fn hash_shared_body(body: str) -> str { derive_hex64(SHARED_BODY_DOMAIN, body) }
+
+/// The shared-body hash of a glue definition, streamed from its fields into BLAKE3 without
+/// allocating `ir_glue_text`.
+pub fn hash_shared_glue_def(d: IrGlueDef) -> str {
+    let h: std.hash.Blake3 = std.hash.Blake3.derive_key_from_cv(SHARED_BODY_DERIVE_CV)
+    ir_glue_update_blake3(mut h, d)
+    digest_hex(h.finish(), 64)
+}
+
+pub fn check_unit_shared_syms(mut seen: Map<str, str>, unit: str, rows: Vec<UnitSharedSym>) fails { BodyGap } {
+    for row in rows {
+        match (try seen.get(row.sym)).ok() {
+            Option.Some(prev) => if prev != row.body {
+                if row.sym.starts_with("export:") {
+                    fail BodyGap { reason: "duplicate @export symbol: ${row.sym[7..row.sym.len()]} (also exported by unit $unit)" }
+                }
+                fail BodyGap { reason: "unit $unit defines shared symbol ${row.sym} with different body bytes than an earlier unit" }
+            }
+            Option.None => seen.insert(row.sym.clone(), row.body.clone())
+        }
+    }
+}
+
+/// A loaded generation imports the host's runtime and must never define a second copy.
+pub fn unit_rt_ir(rt: RtInput) -> str fails { BodyGap } { write_unit_runtime(rt, .Local)? }
+
+/// A development dylib owns Program state and traps, but its own Mach header
+/// does not describe the faulting instructions. Do not switch to HostExport
+/// (which turns a process trap into an export-boundary transfer).
+pub fn dev_program_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+    let target = rt_input_target(rt)?
+    if !(rt.mode is .Program && target is .Aarch64MacOs || rt.mode is .Resident && target is .X86_64Linux) {
+        fail BodyGap { reason: "unsupported development Program target" }
+    }
+    let image: CrashImage = if target is .X86_64Linux { .Resident } else { .Executable }
+    let out = write_unit_runtime(rt, image)?
+    push_dev_check(mut out, target)
+    out
+}
+
+/// One Preview 1 iovec is a wasm32 pointer followed by a 32-bit byte count.
+/// Return the actual transfer count: std.os.write_raw_all handles short writes,
+/// and the std.os read/write loops retry EINTR. A linked libc can override both.
+priv fn push_wasi_stdio(mut out: str) {
+    for op in ["read", "write"] {
+        out.push("declare i32 @__wasi_fd_${op}(i32, ptr, i32, ptr) nounwind \"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"fd_${op}\"\n")
+        push_ir_fn(mut out, "define weak i32 @${op}(i32 %fd, ptr %buf, i32 %n) #0", [
+            ("entry", [
+                "%iov = alloca { ptr, i32 }, align 4",
+                "%count = alloca i32, align 4",
+                "%len = getelementptr inbounds { ptr, i32 }, ptr %iov, i32 0, i32 1",
+                "store ptr %buf, ptr %iov, align 4",
+                "store i32 %n, ptr %len, align 4",
+                "%err = call i32 @__wasi_fd_${op}(i32 %fd, ptr %iov, i32 1, ptr %count)",
+                "%ok = icmp eq i32 %err, 0",
+                "br i1 %ok, label %success, label %failure",
+            ]),
+            ("success", ["%done = load i32, ptr %count, align 4", "ret i32 %done"]),
+            ("failure", [
+                "%code = call i32 @__blood_wasi_io_errno(i32 %err)",
+                "%slot = call ptr @__errno_location()",
+                "store i32 %code, ptr %slot, align 4",
+                "ret i32 -1",
+            ]),
+        ])
+    }
+    // std/os/errno_gen.blood uses the Darwin column for .Wasm. Never pass
+    // through an unrelated Preview 1 number (e.g. 4 would spuriously retry).
+    push_ir_fn(mut out, "define private i32 @__blood_wasi_io_errno(i32 %err) #0", [
+        ("entry", [
+            "switch i32 %err, label %io [",
+            "  i32 2, label %access   i32 6, label %again   i32 8, label %badf",
+            "  i32 22, label %fbig    i32 27, label %intr   i32 28, label %inval",
+            "  i32 31, label %isdir   i32 48, label %nomem  i32 51, label %nospc",
+            "  i32 58, label %notsup  i32 63, label %perm   i32 64, label %pipe",
+            "  i32 73, label %timeout i32 76, label %badf",
+            "]",
+        ]),
+        ("access", ["ret i32 13"]), ("again", ["ret i32 35"]), ("badf", ["ret i32 9"]),
+        ("fbig", ["ret i32 27"]), ("intr", ["ret i32 4"]), ("inval", ["ret i32 22"]),
+        ("isdir", ["ret i32 21"]), ("nomem", ["ret i32 12"]), ("nospc", ["ret i32 28"]),
+        ("notsup", ["ret i32 45"]), ("perm", ["ret i32 1"]), ("pipe", ["ret i32 32"]),
+        ("timeout", ["ret i32 60"]), ("io", ["ret i32 5"]),
+    ])
+}
+
+/// Exported TLS address accessors emitted into a Darwin `RtMode.HostExport` runtime so Mach-O
+/// `--emit dylib` (`RtMode.Shared`) images read host-owned thread-locals through ordinary
+/// function calls instead of external `TLVP_LOAD` / `TLV` relocations (rejected by `ld64` and
+/// `ld64.lld` against `-undefined dynamic_lookup`).
+priv fn push_darwin_shared_tls_accessors(mut out: str) {
+    ensure_rt_decl(mut out, "@llvm.threadlocal.address.p0", DECL_TLS_ADDR)
+    for sym in rt_shared_tls_syms() {
+        let acc = rt_tls_accessor_sym(sym)
+        out.push("define ptr $acc() nounwind #0 {\nentry:\n  %p = call ptr @llvm.threadlocal.address.p0(ptr $sym)\n  ret ptr %p\n}\n\n")
+    }
+}
+
+priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGap } {
+    let mode = rt.mode
+    if mode is RtMode.Shared { fail BodyGap { reason: "shared runtime is supplied by the host" } }
+    let target = rt_input_target(rt)?
+    if target_is_freestanding(target) {
+        return match target {
+            LlvmTarget.Wasm32Unknown => rt.emit_wasm_rt_ir()?
+            _ => fail BodyGap { reason: "no freestanding page source for target ${rt.target}" }
+        }
+    }
+    let exports = mode is RtMode.Library || mode is RtMode.HostExport
+    let pal = ptr_bytes(target_ptr_width(target))
+    let out: str = str_cap_seed(75000u64, "source_filename = \"blood\"\n; Shared per-unit runtime\n")
+    out.push("target datalayout = \"${shard_layout(target)}\"\ntarget triple = \"${rt.target}\"\n")
+    let decls: Vec<EmitRow> = Vec.new()
+    if target_is_windows(target) {
+        push_c_decls(mut decls, [
+            "printf", "fflush", "_exit", "malloc", "free", "_dup2", "snprintf", "longjmp", "getenv",
+            "__p__environ", "WriteFile", "GetStdHandle", "SetStdHandle", "SetErrorMode",
+            "SetThreadStackGuarantee", "_setmode", "_aligned_malloc", "_aligned_free",
+            "SetUnhandledExceptionFilter", "RtlCaptureStackBackTrace", "TerminateProcess",
+            "GetCurrentProcess",
+        ], target)
+    } else if target is LlvmTarget.Wasm32Wasi {
+        // Define write before the stderr helper would declare it as an external.
+        push_wasi_stdio(mut out)
+    } else {
+        push_c_decls(
+            mut decls,
+            [
+                "printf", "dprintf", "fflush", "_exit", "malloc", "posix_memalign", "free",
+                "dup2", "snprintf", "_longjmp", "getenv", "write", "sigaltstack", "sigaction",
+                "sigprocmask", "raise", target_errno_fn(target),
+            ],
+            target,
+        )
+        if target_is_darwin(target) {
+            push_c_decls(mut decls, ["_NSGetEnviron", "mmap"], target)
+            decls.push(external_global_row("@__dso_handle", "@__dso_handle = external hidden constant i8"))
+        } else {
+            push_c_decls(
+                mut decls, ["open", "fstat", "mmap", "munmap", "close", "getauxval"], target,
+            )
+            decls.push(external_global_row("@environ", "@environ = external global ptr"))
+        }
+    }
+    decls.push(c_decl("llvm.uadd.with.overflow.i64", DECL_UADD_OVF_I64))
+    decls.push(c_decl("llvm.memset.p0.i64", DECL_MEMSET))
+    decls.push(c_decl("llvm.frameaddress.p0", DECL_FRAMEADDRESS))
+    sort_and_dedup(mut decls)?
+    push_rows_text(mut out, decls)
+    out.push("\n")
+    if image is CrashImage.Executable {
+        // A crash during initializers can still walk the provider itself.
+        // The entry bridge installs the executable before any user call.
+        out.push("@__blood_program_header = hidden global ptr @__dso_handle, align 8\n")
+    }
+    // Every runtime definition and global takes the mode's linkage word as its writer writes it;
+    // only strings no unit names stay `private`.
+    let link = rt_visibility(mode)
+    push_runtime_globals(mut out, mode, target, link)
+    out.push(rt_singletons_defined_for(mode, link, target))
+    push_trap_and_format_strings(mut out, link)
+    push_arena_globals(mut out, mode, target, link, true, rt.arena_capacity_bytes)
+    push_fail_runtime(mut out, mode, target, link)
+    push_rt_global_def(mut out, mode, target, link, "@__blood_argc", "0")
+    push_rt_global_def(mut out, mode, target, link, "@__blood_argv", "null")
+    push_rt_global_def(mut out, mode, target, link, "@__blood_buffer_copies", "0")
+    push_rt_global_def(mut out, mode, target, link, "@__blood_copy_deadline", "-1")
+    push_rt_global_def(mut out, mode, target, link, "@__blood_environ", "null")
+    push_rt_global_def(mut out, mode, target, link, "@__blood_active_scope", "null")
+    push_rt_global_def(mut out, mode, target, link, TEST_SKIP_HOOK_SYM, "null")
+    if exports {
+        push_rt_global_def(mut out, mode, target, link, "@__blood_export_err", "zeroinitializer")
+        push_rt_global_def(mut out, mode, target, link, "@__blood_export_jmp", "null")
+        push_rt_global_def(mut out, mode, target, link, "@__blood_export_empty", "zeroinitializer")
+        // The 1-based trap kind the last refused call on this thread hit (`blood_last_trap_code`).
+        push_rt_global_def(mut out, mode, target, link, "@__blood_trap_code", "0")
+        push_cstr_global(mut out, "@.exp_trap_fmt", "trap: %s in %.*s (expr %d)")
+        push_cstr_global(mut out, "@.exp_trap_loc_fmt", "trap: %s in %.*s at %s")
+        push_cstr_global(mut out, "@.exp_trap_bounds_fmt", "trap: %s in %.*s (expr %d): index %llu out of bounds for len %llu")
+        push_cstr_global(mut out, "@.exp_trap_bounds_loc_fmt", "trap: %s in %.*s at %s: index %llu out of bounds for len %llu")
+    }
+    push_blame_runtime_for(mut out, link, target)
+    push_check_text_writer(mut out, link)
+    push_step_global(mut out, mode, target, link)
+    push_rt_trap(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports, ignore_site: rt.ignore_site })
+    let firewall = cdylib_firewall(mode, target)
+    let exit_hook = thread_exit_hook(mode, target)
+    let state_opts = StateHelperOptions { with_set: true, process: true, attach_arena: exit_hook }
+    push_state_helpers(mut out, link, state_cells(), state_opts, target)
+    push_fail_report(mut out, link, pal)
+    let names = trap_names()
+    for i in 0..names.len() { push_trap_handler_for(mut out, link, names[i], i + 1, exports, target) }
+    push_among_handler_for(mut out, link, exports, pal, target)
+    push_bounds_trap_handler_for(mut out, link, exports, target)
+    write_cell_runtime(mut out, link, mode, target, pal)
+    write_arena_drop_runtime(mut out, link, mode, target, pal)
+    let arena_release = emit_rt_arena_release_decl(mut out, rt)
+    write_arena_scratch_reset(mut out, link, arena_release)
+    let buf_flush: Option<UnitSym> = if exit_hook && rt.buf_flush_sym is .Some(bf) {
+        ensure_rt_decl(mut out, bf.raw, "declare hidden fastcc i8 ${bf.raw}() #0")
+        .Some(bf.clone())
+    } else {
+        .None
+    }
+    write_arena_foreign_exit(mut out, link, pal, target)
+    write_export_frame_runtime(mut out, link, export_frame_mode(mode), target)
+    // Every native runtime-owning image registers the thread-exit hook so C-started threads drain
+    // their arena and buffer cache on exit; only `--cdylib` adds the trap-guard and host C API.
+    if firewall {
+        write_cdylib_embed_runtime(mut out, link, target, buf_flush)
+    } else if exit_hook {
+        write_thread_exit_runtime(mut out, link, target, buf_flush)
+    }
+    // A job runs on whichever thread took it, over that thread's arena: what the job allocated
+    // there is its own scratch, so the watermark goes back to where the job found it. Under native
+    // `RtMode.Library`, guard each job invocation with its own firewall ([[write_cdylib_run_job]]).
+    if firewall {
+        write_cdylib_run_job(mut out, link, target, pal, rt.apple_objc)
+    } else {
+        out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
+    }
+    push_crash_unwind_runtime(mut out, link, target, firewall, mode, image)
+    if target is LlvmTarget.Wasm32Wasi {
+        push_wasi_weak_libc_fallbacks(mut out)
+        // Match `wasm_rt_ir`: tag #0/#1 with `"no-builtins"` so weak libc/math fallbacks cannot lower into self-calls.
+        let suffix = target_cpu_attr_suffix(rt.target_attrs)
+        out.push("\nattributes #0 = { nounwind \"no-builtins\" ${UNIT_ATTR_BODY}${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
+    } else {
+        if target_is_windows(target) {
+            push_windows_f16_libcalls(mut out)
+        }
+        if mode is .HostExport && target_is_darwin(target) {
+            push_darwin_shared_tls_accessors(mut out)
+        }
+        push_objc_try_thunk(mut out, target, rt.apple_objc, mode)
+        out.push("\n${unit_attrs_for(unit_unwind_for(target, rt.apple_objc, mode), target, rt.target_attrs)}")
+    }
+    out
+}
+
+/// Maximum byte length of a flat, relocation-free baked constant mirrored into `Release`
+/// function shards as `available_externally hidden constant` so LLVM can fold loads without
+/// LTO while emitting no duplicate `.rodata` bytes.
+pub const CONST_MIRROR_MAX_BYTES: u64 = 2048u64
+
+pub fn has_native_checks(f: BirFunction) -> bool {
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii].op is BirOp.TestCheck { return true }
+        }
+    }
+    false
+}
+
+/// Quote and lowercase digits used by both the unit and development check emitters.
+priv const CHECK_TEXT_ALPHABET: str = "\"0123456789abcdef"
+
+priv fn emit_check_text(mut out: str, mut fe: FnEmitter, ptr: str, len: str) {
+    let n = fresh_tmp(mut fe)
+    emit_ir2(mut out, fe, "  %csnul_~n = icmp eq ptr ~0, null\n  %cslen_~n = select i1 %csnul_~n, i64 0, i64 ~1\n  call void @__blood_rt_write_err_escaped(ptr ~0, i64 %cslen_~n, ptr nonnull @.check_string)\n", n, ptr, len)
+}
+
+/// Matches `std.rt.rt_report_chunk` on control bytes, plus escaping `\` as `\\`, without
+/// relying on the program-entry print roots. Native checks write to stderr directly, even on
+/// Windows, so `bound_native_assert_message` can decode the operand bytes unambiguously. The
+/// buffer always has four free bytes before encoding a byte; a full chunk is drained before
+/// the next input or closing quote.
+priv fn push_check_text_writer(mut out: str, link: str) {
+    push_ir_lines(mut out, [
+        "define ${link}void @__blood_rt_write_err_escaped(ptr %p, i64 %len, ptr %alphabet) cold noinline #0 {",
+        "entry:\n  %buf = alloca [256 x i8], align 16",
+        "  %quote = load i8, ptr %alphabet, align 1\n  store i8 %quote, ptr %buf, align 1",
+        "  %digits = getelementptr inbounds i8, ptr %alphabet, i64 1",
+        "  br label %loop",
+        "loop:\n  %i = phi i64 [ 0, %entry ], [ %next, %step ], [ %next, %flush ]",
+        "  %used = phi i64 [ 1, %entry ], [ %size, %step ], [ 0, %flush ]",
+        "  %dst = getelementptr inbounds i8, ptr %buf, i64 %used",
+        "  %more = icmp ult i64 %i, %len\n  br i1 %more, label %read, label %finish",
+        "read:\n  %src = getelementptr inbounds i8, ptr %p, i64 %i\n  %b = load i8, ptr %src, align 1",
+        "  %inc = add nuw i64 %i, 1\n  %prefix = icmp eq i8 %b, 194\n  %pair = icmp ult i64 %inc, %len",
+        "  %peek = and i1 %prefix, %pair\n  br i1 %peek, label %look, label %ascii",
+        "look:\n  %sp = getelementptr inbounds i8, ptr %src, i64 1\n  %second = load i8, ptr %sp, align 1",
+        "  %offset = sub i8 %second, 128\n  %c1 = icmp ult i8 %offset, 32",
+        "  %after = add nuw i64 %inc, 1\n  br i1 %c1, label %escape, label %plain",
+        "ascii:\n  %low = icmp ult i8 %b, 32\n  %nt = icmp ne i8 %b, 9\n  %nl = icmp ne i8 %b, 10",
+        "  %other = and i1 %nt, %nl\n  %c0 = and i1 %low, %other\n  %del = icmp eq i8 %b, 127",
+        "  %control = or i1 %c0, %del\n  br i1 %control, label %escape, label %slashcheck",
+        "slashcheck:\n  %is_slash = icmp eq i8 %b, 92\n  br i1 %is_slash, label %slash, label %plain",
+        "slash:\n  store i8 92, ptr %dst, align 1\n  %dst2 = getelementptr inbounds i8, ptr %dst, i64 1\n  store i8 92, ptr %dst2, align 1\n  %two = add nuw i64 %used, 2\n  br label %step",
+        "plain:\n  store i8 %b, ptr %dst, align 1\n  %one = add nuw i64 %used, 1\n  br label %step",
+        "escape:\n  %code = phi i8 [ %b, %ascii ], [ %second, %look ]",
+        "  %advance = phi i64 [ %inc, %ascii ], [ %after, %look ]",
+        "  %hi = lshr i8 %code, 4\n  %lo = and i8 %code, 15",
+        "  %hp = getelementptr inbounds i8, ptr %digits, i8 %hi\n  %lp = getelementptr inbounds i8, ptr %digits, i8 %lo",
+        "  %h = load i8, ptr %hp, align 1\n  %l = load i8, ptr %lp, align 1",
+        "  %x = getelementptr inbounds i8, ptr %dst, i64 1\n  %d1 = getelementptr inbounds i8, ptr %dst, i64 2\n  %d2 = getelementptr inbounds i8, ptr %dst, i64 3",
+        "  store i8 92, ptr %dst, align 1\n  store i8 120, ptr %x, align 1\n  store i8 %h, ptr %d1, align 1\n  store i8 %l, ptr %d2, align 1",
+        "  %four = add nuw i64 %used, 4\n  br label %step",
+        "step:\n  %next = phi i64 [ %inc, %plain ], [ %advance, %escape ], [ %inc, %slash ]",
+        "  %size = phi i64 [ %one, %plain ], [ %four, %escape ], [ %two, %slash ]",
+        "  %full = icmp ugt i64 %size, 252\n  br i1 %full, label %flush, label %loop",
+        "flush:\n  call void @__blood_rt_write_err(ptr nonnull %buf, i64 %size)\n  br label %loop",
+        "finish:\n  store i8 %quote, ptr %dst, align 1\n  %total = add nuw i64 %used, 1",
+        "  call void @__blood_rt_write_err(ptr nonnull %buf, i64 %total)\n  ret void\n}\n",
+    ])
+}
+
+pub fn push_check_globals(mut rows: Vec<EmitRow>) {
+    rows.push(cstr_row("@.check_string", CHECK_TEXT_ALPHABET))
+    for op in [BirBinOp.Eq, BirBinOp.Ne, BirBinOp.Lt, BirBinOp.Le, BirBinOp.Gt, BirBinOp.Ge] {
+        rows.push(cstr_row("@.check_op_${check_comparison_index(op)}", " ${check_comparison(op)} "))
+    }
+}
+
+pub fn empty_emit_syms(unit_name: str) -> EmitSyms {
+    EmitSyms { fn_syms: Map.new(), thunk_syms: Map.new(), dispose_syms: Map.new(), cbenc_syms: Map.new(), blame_syms: Map.new(), unit_name: unit_name.clone(), const_syms: Map.new(), const_texts: Map.new(), const_bufs: Map.new(), fail_exit_syms: Map.new(), result_enum_tags: Map.new() }
+}
+
+pub fn emit_syms_with_capacity(unit_name: str, n_fns: u64, n_consts: u64) -> EmitSyms {
+    EmitSyms {
+        fn_syms: Map.with_capacity(n_fns),
+        thunk_syms: Map.with_capacity(n_fns),
+        dispose_syms: Map.with_capacity(n_fns),
+        cbenc_syms: Map.with_capacity(n_fns),
+        blame_syms: Map.with_capacity(n_fns),
+        unit_name: unit_name.clone(),
+        const_syms: Map.with_capacity(n_consts),
+        const_texts: Map.new(),
+        const_bufs: Map.new(),
+        fail_exit_syms: Map.new(),
+        result_enum_tags: Map.new(),
+    }
+}
+
+pub fn insert_fn_emit_syms(mut es: EmitSyms, def: u32, fs: UnitFnSyms) {
+    es.fn_syms.insert(def, fs.fn_sym.raw.clone())
+    es.thunk_syms.insert(def, fs.closure_thunk_sym.raw.clone())
+    es.dispose_syms.insert(def, fs.closure_dispose_sym.raw.clone())
+    es.cbenc_syms.insert(def, fs.cbenc_sym.raw.clone())
+    es.blame_syms.insert(def, fs.blame_sym.raw.clone())
+}
+
+/// The text a blame symbol points at for a definition with wire name `name` and hash `h`.
+/// Named definitions omit the trailing `#<12hex>` symbol hash and any trailing specialization hash
+/// from [[symbol_spec_name]] so ELF linkers can merge identical generic names in `.blood_blame`
+/// (`SHF_MERGE|SHF_STRINGS`); unnamed or empty definitions keep `#<12hex>`.
+pub fn wire_blame_text(name: Option<str>, h: SymbolHash) -> str {
+    let fallback = match name {
+        Option.Some(raw) => {
+            if raw.len() == 0u64 {
+                h
+            } else if raw.starts_with(SYM_PREFIX) {
+                match symbol_from_wire_name(raw) {
+                    Option.Some(sh) => {
+                        if symbol_wire_label(raw) is Option.Some(label) && label.len() > 0u64 {
+                            return strip_symbol_spec_hash(label)
+                        }
+                        sh
+                    }
+                    Option.None => return strip_symbol_spec_hash(raw)
+                }
+            } else {
+                return strip_symbol_spec_hash(raw)
+            }
+        }
+        Option.None => h
+    }
+    "#${symbol_hex(fallback, 12)}"
+}
+
+/// 4-byte little-endian magic (`0x01, 'B', '2', 0x00`) tagging compact wasm32 blame records.
+pub const WASM_COMPACT_BLAME_MAGIC: i32 = 3293697
+
+/// Deterministic non-zero 31-bit function ID derived from a blame symbol (`1..=0x7fff_ffff`).
+pub fn wasm_compact_fn_id(bsym: str) -> u32 {
+    let data = std.bytes.Bytes.new()
+    data.push_str(bsym)
+    let d: [u8; 32] = std.hash.blake3_derive_key("b2.wasm.trap-fn-id.v1", data.view_of())
+    let raw: u32 = d[0].to_u32() | (d[1].to_u32() << 8u32) | (d[2].to_u32() << 16u32) | (d[3].to_u32() << 24u32)
+    let id: u32 = raw & 0x7fff_ffffu32
+    if id == 0u32 { 1u32 } else { id }
+}
+
+/// Odd 32-bit compact site tag (`>= 3`, bit 0 == 1) carrying [[wasm_compact_fn_id]].
+pub fn wasm_compact_site_tag(bsym: str) -> u32 {
+    (wasm_compact_fn_id(bsym) << 1u32) | 1u32
+}
+
+pub fn push_blame_cstr_hidden(mut out: str, bsym: str, text: str, target: LlvmTarget) {
+    push_blame_cstr_linkage(mut out, bsym, text, target, "hidden")
+}
+
+pub fn push_const_trap_cstr_hidden(mut out: str, t: EntryConstTrap) {
+    let text = symbol_hex(t.def, 64)
+    out.push("${CONST_TRAP_FN} = hidden unnamed_addr constant [${text.len() + 1} x i8] c\"${llvm_bytes(text)}\\00\", align 1\n")
+}
+
+pub struct EmitMeta { tls: Vec<str>, shared: Vec<UnitSharedSym> }
+/// `metadata_count` is how many `!N` ids `ir` numbers, so the next unit of a shard starts past them.
+/// A shard takes `rows` and never forms `ir`: the emitter splits its own records as it writes them,
+/// so the flat text exists only for the standalone writer (`emit_fn_unit`) that emits one file.
+pub struct UnitEmission { ir: str, rows: Vec<EmitRow> = Vec.new(), meta: EmitMeta, metadata_count: u64 = 0 }
+
+/// Spill into `shared_seen` once `EmitMeta.shared` already holds more than 16 rows on entry to
+/// `record_shared_row` (so up to 17 rows may be inserted on the linear path before spilling on
+/// the next call).
+priv const SHARED_SEEN_SPILL: u64 = 16u64
+
+/// A unit writer's TLS and shared-definition ledger, carried inline on `EmitMemo` so each record
+/// appends to the memo's own list; `on` says the writer records, and `target` names the platform
+/// it compiles for, read only while `on` holds.
+/// Invariant: mutate `meta.shared` only via `begin_tracking`, `glue_close`, or `record_shared_row`.
+pub struct EmitTrackState {
+    on: bool = false,
+    target: LlvmTarget = LlvmTarget.Aarch64MacOs,
+    meta: EmitMeta = EmitMeta { tls: Vec.new(), shared: Vec.new() },
+    /// Lazy `sym -> first row index` into `meta.shared`, built once
+    /// `meta.shared.len() > SHARED_SEEN_SPILL` so repeated rows avoid scanning `meta.shared`.
+    priv shared_seen: Map<str, u64> = Map.new<str, u64>(),
+    /// Whether `shared_seen` is populated for the active `meta.shared` ledger.
+    priv shared_seen_ready: bool = false,
+}
+
+pub fn emit_meta() -> EmitMeta { EmitMeta { tls: Vec.new(), shared: Vec.new() } }
+
+/// Record `target`'s TLS accesses and shared definitions into `memo` from here on.
+pub fn begin_tracking(mut memo: EmitMemo, target: LlvmTarget) {
+    memo.tracking.on = true
+    memo.tracking.target = target
+    memo.tracking.meta = emit_meta()
+    memo.tracking.shared_seen.clear()
+    memo.tracking.shared_seen_ready = false
+}
+
+/// Whether `memo` targets Windows while tracking is on; `tracking.target` is meaningful only while `tracking.on` holds.
+priv fn memo_is_windows(memo: EmitMemo) -> bool { memo.tracking.on && target_is_windows(memo.tracking.target) }
+
+/// Whether `rows` already holds this symbol's digest, so a repeated definition is recorded once.
+pub fn has_shared_row(rows: Vec<UnitSharedSym>, sym: str, body: str) -> bool {
+    for old in rows { if old.sym == sym && old.body == body { break true } } else { false }
+}
+
+/// Mirror `rows`'s first row index per symbol into `seen` without aliasing [[EmitTrackState]]
+/// across sibling fields.
+priv fn sync_shared_seen(rows: Vec<UnitSharedSym>, mut seen: Map<str, u64>) {
+    for i in 0u64..rows.len() {
+        if !seen.contains_str(rows[i].sym) {
+            seen.insert(rows[i].sym.clone(), i)
+        }
+    }
+}
+
+/// Append `row` to `tracking.meta.shared` unless the exact `(sym, body)` pair is already present.
+/// Distinct digests for the same `sym` are both retained so [[check_unit_shared_syms]] rejects
+/// the conflicting definition downstream.
+priv fn record_shared_row(mut tracking: EmitTrackState, move row: UnitSharedSym) {
+    let n = tracking.meta.shared.len()
+    if !tracking.shared_seen_ready {
+        if n <= SHARED_SEEN_SPILL {
+            if !has_shared_row(tracking.meta.shared, row.sym, row.body) {
+                tracking.meta.shared.push(move row)
+            }
+            return
+        }
+        tracking.shared_seen.clear()
+        tracking.shared_seen.reserve(n + 1u64)
+        sync_shared_seen(tracking.meta.shared, mut tracking.shared_seen)
+        tracking.shared_seen_ready = true
+    }
+    let hit = tracking.shared_seen.lookup_str(row.sym)
+    match hit {
+        Option.Some(idx) => {
+            if tracking.meta.shared[idx].body == row.body { return }
+            if has_shared_row(tracking.meta.shared, row.sym, row.body) { return }
+        }
+        Option.None => tracking.shared_seen.insert(row.sym.clone(), n)
+    }
+    tracking.meta.shared.push(move row)
+}
+
+pub fn track_tls(mut memo: EmitMemo, symbols: Vec<str>) {
+    if memo.tracking.on { add_rt_syms(mut memo.tracking.meta.tls, symbols) }
+}
+
+/// Where glue writers put shared definitions. A writer opens one with its typed head, streams
+/// its body into `body`, names each global the body reaches with [[glue_use]] as it writes it, and
+/// the next open (or `glue_close`) closes it into an `IrGlueDef`: no header is ever written as text
+/// and no body is read back. `types` are the named types the writer's Blood types spell
+/// ([[glue_types_of]]), shared by every definition written for them. `comdat` is the target's
+/// (ELF) grouping.
+pub struct GlueOut { defs: Vec<IrGlueDef> = Vec.new(), head: Option<IrGlueHead> = Option.None, body: str = "", uses: Vec<str> = Vec.new(), types: Vec<str> = Vec.new(), comdat: bool }
+
+pub fn glue_out(target: LlvmTarget) -> GlueOut { GlueOut { comdat: target_profile(target).uses_comdat() } }
+
+pub fn glue_open(mut out: GlueOut, mut memo: EmitMemo, move head: IrGlueHead) {
+    glue_close(mut out, mut memo)
+    out.head = Option.Some(head)
+}
+
+/// The open definition's body names global `sym` (`@name`).
+pub fn glue_use(mut out: GlueOut, sym: str) { out.uses.push(sym.clone()) }
+
+/// The named types the writer spells for Blood types `tys`: each by-value struct, tagged enum and
+/// enum variant they reach, so a glue shard declares every name a body and its typedefs spell.
+pub fn glue_types_of(m: BirModule, mut memo: EmitMemo, tys: Vec<u32>) -> Vec<str> {
+    let was_tracking = memo.track_types
+    memo.track_types = false
+    defer { memo.track_types = was_tracking }
+    let ts = collect_value_types(m, memo.abi, tys)
+    let names: Set<str> = Set.new()
+    for pair in ts.structs { let (def, _): (u32, u32) = pair; names.insert(struct_type_name_in(m, memo, def)); () }
+    for def in ts.enums {
+        if tagged_enum(m, mut memo, def) is Option.Some(e) {
+            names.insert(enum_type_name(e)); ()
+            if memo_enum_row(memo.abi, def) is Option.Some(at) {
+                let vs = m.enums[at.to_u64()].variants
+                for v in 0..vs.len() { if vs[v].fields.len() > 0 { names.insert(enum_variant_type_name(e, v.to_u32())); () } }
+            }
+        }
+    }
+    sorted_text(names.items_view())
+}
+
+/// Closes the open definition: its body through the closing `}\n`, with the globals its writer
+/// named (each once, sorted, its own symbol left out) and the writer's named types.
+pub fn glue_close(mut out: GlueOut, mut memo: EmitMemo) {
+    let Option.Some(h) = out.head else { return }
+    let end = loop (n: u64 = out.body.len()) { if n <= 1 || out.body.byte(n - 1) != 10 || out.body.byte(n - 2) != 10 { break n }; continue(n - 1) }
+    let own = "@${h.sym}"
+    let uses: Set<str> = Set.new()
+    for s in out.uses { if s != own { uses.insert(s.clone()); () } }
+    let def = ir_glue_def(h, out.body[0..end].clone(), out.comdat, sorted_text(uses.items_view()), out.types.clone())
+    if memo.tracking.on {
+        let row = UnitSharedSym { sym: def.sym.clone(), body: hash_shared_glue_def(def) }
+        record_shared_row(mut memo.tracking, move row)
+    }
+    out.defs.push(def)
+    out.head = Option.None
+    out.body = ""
+    out.uses = Vec.new()
+}
+
+/// The standalone text of glue definitions: each ELF comdat record, then its definition.
+pub fn push_glue_text(mut out: str, defs: Vec<IrGlueDef>) {
+    for d in defs { push_emit_row(mut out, glue_def_row(d.clone())) }
+}
+
+/// One whole definition: `head`, then `body` from its first label, naming globals `uses`.
+pub fn glue_fn(mut out: GlueOut, mut memo: EmitMemo, move head: IrGlueHead, uses: Vec<str>, body: str) {
+    glue_open(mut out, mut memo, head)
+    for s in uses { glue_use(mut out, s) }
+    out.body.push(body)
+    glue_close(mut out, mut memo)
+}
+
+/// Record an external `@export` symbol in `EmitMeta.shared` keyed by its unique owner unit,
+/// so `check_unit_shared_syms` rejects duplicate `@export("...")` names across units and shards.
+pub fn record_export_sym(mut memo: EmitMemo, c_name: str, owner_key: str) {
+    if memo.tracking.on {
+        let row = UnitSharedSym { sym: "export:$c_name", body: hash_shared_body(owner_key) }
+        record_shared_row(mut memo.tracking, move row)
+    }
+}
+
+pub fn tracked_meta(memo: EmitMemo) -> EmitMeta {
+    if memo.tracking.on { memo.tracking.meta.clone() } else { emit_meta() }
+}
+
+priv fn push_blame_cstr_linkage(mut out: str, bsym: str, text: str, target: LlvmTarget, linkage: str) {
+    if target is LlvmTarget.Wasm32Unknown {
+        let fid = wasm_compact_fn_id(bsym)
+        out.push("$bsym = $linkage unnamed_addr constant { i32, i32 } { i32 $WASM_COMPACT_BLAME_MAGIC, i32 $fid }, align 4\n")
+        return
+    }
+    let sec = target_blame_section(target)
+    if sec.len() > 0 {
+        out.push("$bsym = $linkage unnamed_addr constant [${text.len() + 1} x i8] c\"${llvm_bytes(text)}\\00\", section \"$sec\", align 1\n")
+    } else {
+        out.push("$bsym = $linkage unnamed_addr constant [${text.len() + 1} x i8] c\"${llvm_bytes(text)}\\00\", align 1\n")
+    }
+}

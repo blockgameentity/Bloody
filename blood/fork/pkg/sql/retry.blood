@@ -1,0 +1,158 @@
+/// Transaction retry helpers for transient `pkg/sql` contention errors.
+namespace sql;
+
+/// Whether `err` represents a transient contention failure worth retrying in a fresh transaction.
+///
+/// Matches `Error.Busy` and `Error.Timeout`. Structural, constraint, decode, usage, and
+/// transaction-lifecycle errors return `false`.
+@inline
+pub fn is_retryable(err: Error) -> bool {
+    err is Error.Busy | Error.Timeout
+}
+
+priv fn retry_consume(mut remaining: u64, err: Error) fails { Error } {
+    if remaining <= 1u64 || !is_retryable(err) { fail err }
+    remaining -= 1u64
+}
+
+/// Run `body` inside a transaction started with `mode`, retrying up to `attempts` total attempts
+/// when `begin`, `body`, or `commit` yields a retryable `Error` (`Error.Busy` or
+/// `Error.Timeout`). Retries are immediate (no backoff), and a `commit` `Error.Timeout`
+/// retries `body`, so retry bodies should be idempotent.
+///
+/// Fails immediately with `Error.Usage` when `attempts == 0` without calling `Db`. Each attempt
+/// opens a fresh transaction and attaches a `defer` rollback guard for uncommitted exits (including
+/// failed commits and non-retryable errors). Pass `provide { sql.InTx(tx.id()) } { ... }` inside
+/// `body` when calling existing `needs { sql.Db }` helpers (matching `tx`, `tx_write`, and
+/// `tx_with`, because `provide` is lexically scoped).
+///
+/// `body` returns `Result<T, Error>` (for example via `try { ... }`) so retryable SQL failures
+/// stay explicit values, because Blood cannot `catch` a forwarded `fails E` inside a
+/// `try` block. Non-retryable `Result.Err` values and any direct failure forwarded through `E`
+/// (including domain errors or un-`try`'d `?` calls) roll back and propagate immediately on the
+/// first failure without retrying.
+///
+/// When called inside an existing `InTx`, each attempt opens a savepoint and rolls back to it on a
+/// retryable failure; if `ROLLBACK TO SAVEPOINT` fails and poisons `InTx`, the next `begin` fails
+/// immediately with non-retryable `Error.Transaction`, and exiting the poisoned `InTx` scope
+/// automatically triggers a best-effort `Db.rollback` on its enclosing transaction. Matching
+/// `tx`/`tx_write`/`tx_with`, when directly inside a stacked stateful `Db` layer (such as `InTx`,
+/// `QueryBudget`, or `SlowLog`), invoke `tx_retry*` from a `needs { sql.Db }` helper function.
+///
+/// This helper is `@inline` (matching `tx`, `tx_write`, and `tx_with`) because closure types
+/// cannot declare `needs { ... }` or concrete `fails { ... }` clauses, and inlining lets `body`
+/// inherit the caller's full ambient services (including `std.mem.Arena`). The compiler enforces loop capture rules (rejecting
+/// moves of non-`Copy` outer locals across retries), while `body` inherits ambient services in
+/// scope at the call site. To restrict a retry body strictly to
+/// `needs { sql.Db } fails { sql.Error }` at compile time, extract it into a named helper
+/// function with that signature and invoke it via `try` inside `body`.
+@inline
+pub fn tx_retry_with<T>(
+    mode: TxMode,
+    attempts: u64,
+    body: |mut Tx| -> Result<T, Error> from { body } fails E,
+) -> T needs { Db } fails { Error, E } {
+    if attempts == 0u64 { fail Error.Usage }
+    let remaining: u64 = attempts
+    loop {
+        let tx_id: u64 = match (try Db.begin(mode)) {
+            Result.Ok(id) => id,
+            Result.Err(err) => { retry_consume(mut remaining, err)?; continue },
+        }
+        let handle = Tx { id: tx_id, committed: false }
+        defer {
+            let Tx { id, committed } = move handle
+            if !committed { let _ = (try Db.rollback(id)).ok() }
+        }
+        let body_res: Result<T, Error> = body(mut handle)?
+        match move body_res {
+            Result.Ok(value) => {
+                match (try Db.commit(handle.id)) {
+                    Result.Ok(_) => {
+                        handle.committed = true
+                        break value
+                    },
+                    Result.Err(err) => { retry_consume(mut remaining, err)?; continue },
+                }
+            },
+            Result.Err(err) => { retry_consume(mut remaining, err)?; continue },
+        }
+    }
+}
+
+/// Run `body` inside a `TxMode.Deferred` transaction with up to `attempts` total attempts on
+/// retryable `Error` failures. Retries are immediate (no backoff) and a `commit` `Timeout`
+/// retries `body` (keep bodies idempotent); see `tx_retry_with` for full semantics.
+///
+/// Inlines the loop directly rather than forwarding `body` to `tx_retry_with`, because
+/// block-taking `@inline` callees cannot forward their closure parameter during CFG expansion.
+@inline
+pub fn tx_retry<T>(
+    attempts: u64,
+    body: |mut Tx| -> Result<T, Error> from { body } fails E,
+) -> T needs { Db } fails { Error, E } {
+    if attempts == 0u64 { fail Error.Usage }
+    let remaining: u64 = attempts
+    loop {
+        let tx_id: u64 = match (try Db.begin(TxMode.Deferred)) {
+            Result.Ok(id) => id,
+            Result.Err(err) => { retry_consume(mut remaining, err)?; continue },
+        }
+        let handle = Tx { id: tx_id, committed: false }
+        defer {
+            let Tx { id, committed } = move handle
+            if !committed { let _ = (try Db.rollback(id)).ok() }
+        }
+        let body_res: Result<T, Error> = body(mut handle)?
+        match move body_res {
+            Result.Ok(value) => {
+                match (try Db.commit(handle.id)) {
+                    Result.Ok(_) => {
+                        handle.committed = true
+                        break value
+                    },
+                    Result.Err(err) => { retry_consume(mut remaining, err)?; continue },
+                }
+            },
+            Result.Err(err) => { retry_consume(mut remaining, err)?; continue },
+        }
+    }
+}
+
+/// Run `body` inside a `TxMode.Immediate` transaction with up to `attempts` total attempts on
+/// retryable `Error` failures. Retries are immediate (no backoff) and a `commit` `Timeout`
+/// retries `body` (keep bodies idempotent); see `tx_retry_with` for full semantics.
+///
+/// Inlines the loop directly rather than forwarding `body` to `tx_retry_with`.
+@inline
+pub fn tx_retry_write<T>(
+    attempts: u64,
+    body: |mut Tx| -> Result<T, Error> from { body } fails E,
+) -> T needs { Db } fails { Error, E } {
+    if attempts == 0u64 { fail Error.Usage }
+    let remaining: u64 = attempts
+    loop {
+        let tx_id: u64 = match (try Db.begin(TxMode.Immediate)) {
+            Result.Ok(id) => id,
+            Result.Err(err) => { retry_consume(mut remaining, err)?; continue },
+        }
+        let handle = Tx { id: tx_id, committed: false }
+        defer {
+            let Tx { id, committed } = move handle
+            if !committed { let _ = (try Db.rollback(id)).ok() }
+        }
+        let body_res: Result<T, Error> = body(mut handle)?
+        match move body_res {
+            Result.Ok(value) => {
+                match (try Db.commit(handle.id)) {
+                    Result.Ok(_) => {
+                        handle.committed = true
+                        break value
+                    },
+                    Result.Err(err) => { retry_consume(mut remaining, err)?; continue },
+                }
+            },
+            Result.Err(err) => { retry_consume(mut remaining, err)?; continue },
+        }
+    }
+}

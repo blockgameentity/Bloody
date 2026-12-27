@@ -1,0 +1,1040 @@
+/// Regex verification: DFA and PikeVM span extraction, anchored windows for huge lines, the
+/// leading-literal / hint-line / AST-prefilter scan drives, and the leftmost-first span check.
+namespace bgrep
+
+/// The DFA's valid-UTF-8 spans on one raw byte line (`-w` boundaries are compiled into `m`).
+priv fn regex_spans_line(m: regex.Matcher, line: [u8]) -> Vec<Submatch> {
+    let spans: buf<regex.Span> = regex.find_all_bytes_raw(m, line)
+    let out: Vec<Submatch> = Vec.with_capacity(spans.len())
+    for k in 0..spans.len() {
+        let sp: regex.Span = spans.get(k)
+        out.push(Submatch { start: sp.lo, end: sp.hi })
+    }
+    out
+}
+
+/// Leftmost-first PikeVM spans on one raw byte line so `-r` span boundaries and captures come from one engine.
+priv fn regex_pike_spans_line(m: regex.Matcher, line: [u8]) -> Vec<Submatch> {
+    let spans: buf<regex.Span> = regex.pike_find_all_bytes_raw(m, line)
+    let out: Vec<Submatch> = Vec.with_capacity(spans.len())
+    for k in 0..spans.len() {
+        let sp: regex.Span = spans.get(k)
+        out.push(Submatch { start: sp.lo, end: sp.hi })
+    }
+    out
+}
+
+/// Whether `slice` matches `m` (dispatching to `ascii_m` only when `m` lacks a flat byte DFA).
+@inline
+priv fn regex_line_is_match(slice: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>) -> bool {
+    if m.has_flat_dfa() { return regex.is_match_bytes(m, slice) }
+    match ascii_m {
+        Option.Some(am) => if std.bytes.is_ascii(slice) { regex.is_match_bytes(am, slice) } else { regex.is_match_bytes(m, slice) },
+        Option.None => regex.is_match_bytes(m, slice),
+    }
+}
+
+/// Extracts match spans from `slice`, borrowing `m` directly when both flat DFAs exist.
+@inline
+priv fn regex_line_spans(slice: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>) -> Vec<Submatch> {
+    if m.has_flat_dfa() { return regex_spans_line(m, slice) }
+    match ascii_m {
+        Option.Some(am) => if std.bytes.is_ascii(slice) { regex_spans_line(am, slice) } else { regex_spans_line(m, slice) },
+        Option.None => regex_spans_line(m, slice),
+    }
+}
+
+/// Minimum line byte length before anchored window extraction kicks in.
+priv const ANCHOR_MIN_LINE: u64 = 1024
+
+priv fn anchor_usable(slice: [u8], aw: AnchorWindow) -> bool {
+    slice.len >= ANCHOR_MIN_LINE && (!aw.lit_has_sk || !aw.fold || !data_has_ascii_fold_twin(slice))
+}
+
+@inline(always)
+priv fn next_anchor_window(slice: [u8], aw: AnchorWindow, lit: [u8], mut search: u64, mut preset: u64) -> Option<(u64, u64)> {
+    let p: u64 = if preset != NO_POS {
+        let v: u64 = preset; preset = NO_POS; v
+    } else {
+        find_lit_probe(slice, search, slice.len, lit, aw.fold, aw.probe)
+    }
+    if p >= slice.len || lit.len > slice.len - p { return .None }
+    let win_lo: u64 = p
+    while win_lo > search && aw.before.allows(slice[win_lo - 1]) { win_lo -= 1 }
+    let win_hi: u64 = p + lit.len
+    if win_hi > slice.len { win_hi = slice.len }
+    while win_hi < slice.len && aw.all.allows(slice[win_hi]) { win_hi += 1 }
+    search = if win_hi < slice.len { win_hi + 1 } else { slice.len }
+    .Some((win_lo, win_hi))
+}
+
+priv fn anchor_line_is_match_from(slice: [u8], aw: AnchorWindow, first_hit: u64, m: regex.Matcher, ascii_m: Option<regex.Matcher>) -> bool {
+    let lit: [u8] = aw.lit.view_of()
+    let search: u64 = 0
+    let preset: u64 = first_hit
+    while search < slice.len {
+        match next_anchor_window(slice, aw, lit, mut search, mut preset) {
+            .Some(w) => {
+                let (win_lo, win_hi) = w
+                if regex_line_is_match(slice[win_lo..win_hi], m, ascii_m) { return true }
+            },
+            .None => return false,
+        }
+    }
+    false
+}
+
+
+priv fn anchor_line_spans_from(slice: [u8], aw: AnchorWindow, first_hit: u64, m: regex.Matcher, ascii_m: Option<regex.Matcher>, pike_spans: bool) -> Vec<Submatch> {
+    let lit: [u8] = aw.lit.view_of()
+    let out: Vec<Submatch> = Vec.new()
+    let search: u64 = 0
+    let preset: u64 = first_hit
+    while search < slice.len {
+        match next_anchor_window(slice, aw, lit, mut search, mut preset) {
+            .Some(w) => {
+                let (win_lo, win_hi) = w
+                let sub_sl: [u8] = slice[win_lo..win_hi]
+                let part: Vec<Submatch> = if pike_spans {
+                    regex_pike_spans_line(m, sub_sl)
+                } else {
+                    regex_line_spans(sub_sl, m, ascii_m)
+                }
+                for k in 0..part.len() {
+                    out.push(Submatch { start: part[k].start + win_lo, end: part[k].end + win_lo })
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+
+@inline
+priv fn regex_line_is_match_anchored(slice: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>, anchor: Option<AnchorWindow>, first_hit: u64) -> bool {
+    if slice.len >= ANCHOR_MIN_LINE {
+        if anchor is Option.Some(aw) {
+            if anchor_usable(slice, aw) {
+                return anchor_line_is_match_from(slice, aw, first_hit, m, ascii_m)
+            }
+        }
+    }
+    regex_line_is_match(slice, m, ascii_m)
+}
+
+/// Verifies `data[start..line_end]` against `m` (or flat `ascii_m` on pure-ASCII lines, or
+/// `anchor` on huge lines >= 1 KiB), lazily updates `number`/`counted_at`, appends `LineMatch`,
+/// and returns whether `limit` was hit.
+@inline
+priv fn record_regex_line(
+    data: [u8], start: u64, line_end: u64, m: regex.Matcher, ascii_m: Option<regex.Matcher>,
+    anchor: Option<AnchorWindow>, flags: MatchFlags, limit: Option<u64>, line_cap: u64,
+    mut counted_at: u64, mut number: u64, mut out: Vec<LineMatch>,
+) -> bool {
+    let te: u64 = crlf_text_end(data, start, line_end, flags.crlf)
+    let slice: [u8] = data[start..te]
+    let has_nl: bool = line_end < data.len
+    if slice.len >= ANCHOR_MIN_LINE {
+        if anchor is Option.Some(aw) {
+            if anchor_usable(slice, aw) {
+                if flags.spans {
+                    let subs: Vec<Submatch> = anchor_line_spans_from(slice, aw, flags.anchor_hit, m, ascii_m, flags.pike_spans)
+                    if subs.len() == 0 { return false }
+                    trim_eof_empty_span(mut subs, slice.len, has_nl)
+                    number = number + advance_line_no(data, counted_at, start, line_cap)
+                    counted_at = start
+                    let full_end: u64 = if has_nl { line_end + 1 } else { line_end }
+                    out.push(LineMatch { number, start, text_end: te, full_end, matches: subs })
+                    return reached_limit(out.len(), limit)
+                }
+                if !anchor_line_is_match_from(slice, aw, flags.anchor_hit, m, ascii_m) { return false }
+                number = number + advance_line_no(data, counted_at, start, line_cap)
+                counted_at = start
+                let full_end: u64 = if has_nl { line_end + 1 } else { line_end }
+                out.push(LineMatch { number, start, text_end: te, full_end, matches: Vec.new() })
+                return reached_limit(out.len(), limit)
+            }
+        }
+    }
+    let use_ascii: bool = if m.has_flat_dfa() {
+        false
+    } else if ascii_m is Option.Some { std.bytes.is_ascii(slice) } else { false }
+    let subs: Vec<Submatch> = Vec.new()
+    if flags.spans && !flags.pike_spans {
+        subs = if use_ascii {
+            match ascii_m {
+                Option.Some(am) => regex_spans_line(am, slice),
+                Option.None => Vec.new(),
+            }
+        } else {
+            regex_spans_line(m, slice)
+        }
+        if subs.len() == 0 { return false }
+    } else {
+        let matched: bool = if use_ascii {
+            match ascii_m {
+                Option.Some(am) => regex.is_match_bytes(am, slice),
+                Option.None => false,
+            }
+        } else {
+            regex.is_match_bytes(m, slice)
+        }
+        if !matched { return false }
+        if flags.spans {
+            subs = regex_pike_spans_line(m, slice)
+        }
+    }
+    if flags.spans { trim_eof_empty_span(mut subs, slice.len, has_nl) }
+    number = number + advance_line_no(data, counted_at, start, line_cap)
+    counted_at = start
+    let full_end: u64 = if has_nl { line_end + 1 } else { line_end }
+    out.push(LineMatch { number, start, text_end: te, full_end, matches: subs })
+    reached_limit(out.len(), limit)
+}
+
+@inline
+priv fn record_regex_tail(
+    data: [u8], from: u64, p: u64, line_end: u64, m: regex.Matcher, ascii_m: Option<regex.Matcher>,
+    flags: MatchFlags, limit: Option<u64>, line_cap: u64, mut counted_at: u64, mut number: u64, mut out: Vec<LineMatch>,
+) -> bool {
+    let te: u64 = crlf_text_end(data, p, line_end, flags.crlf)
+    let tail: [u8] = data[p..te]
+    let has_nl: bool = line_end < data.len
+    if flags.pike_spans {
+        if !regex_line_is_match(tail, m, ascii_m) { return false }
+        let start: u64 = if p == from || data[p - 1] == NL { p } else { line_begin(data, p) }
+        let line_te: u64 = crlf_text_end(data, start, line_end, flags.crlf)
+        let subs: Vec<Submatch> = regex_pike_spans_line(m, data[start..line_te])
+        if subs.len() == 0 { return false }
+        trim_eof_empty_span(mut subs, line_te - start, has_nl)
+        number = number + advance_line_no(data, counted_at, start, line_cap)
+        counted_at = start
+        let full_end: u64 = if has_nl { line_end + 1 } else { line_end }
+        out.push(LineMatch { number, start, text_end: line_te, full_end, matches: subs })
+        return reached_limit(out.len(), limit)
+    }
+    let subs: Vec<Submatch> = if flags.spans { regex_line_spans(tail, m, ascii_m) } else { Vec.new() }
+    let ok: bool = if flags.spans { subs.len() > 0 } else { regex_line_is_match(tail, m, ascii_m) }
+    if !ok { return false }
+    let start: u64 = if p == from || data[p - 1] == NL { p } else { line_begin(data, p) }
+    let line_te: u64 = crlf_text_end(data, start, line_end, flags.crlf)
+    let off: u64 = p - start
+    if flags.spans && off > 0 {
+        for sub in mut subs { sub = Submatch { start: sub.start + off, end: sub.end + off } }
+    }
+    if flags.spans { trim_eof_empty_span(mut subs, line_te - start, has_nl) }
+    number = number + advance_line_no(data, counted_at, start, line_cap)
+    counted_at = start
+    let full_end: u64 = if has_nl { line_end + 1 } else { line_end }
+    out.push(LineMatch { number, start, text_end: line_te, full_end, matches: subs })
+    reached_limit(out.len(), limit)
+}
+
+@inline(always)
+priv fn suffix_check_ok(data: [u8], pos: u64, sc: SuffixCheck) -> bool {
+    if pos > data.len() || data.len() - pos < sc.min_len.to_u64() { return false }
+    let i: u64 = 0u64
+    let n: u64 = sc.n.to_u64()
+    while i < n {
+        let b: u8 = data[pos + sc.offs[i].to_u64()]
+        if b < sc.los[i] || b > sc.his[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Single leading-literal regex scan paired with a precompiled anchored flat DFA for `^(?:q)`,
+/// adaptive column reprobe on prefix misses, inline `suffix_check`, and `alt_req_plan` fallback.
+@overflow(wrap)
+priv fn drive_regex_prefix_anchored<S: MatchSink>(data: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>, anchor: Option<AnchorWindow>, am: regex.Matcher, hint: [u8], skip: u64, suffix_check: Option<SuffixCheck>, alt_req_plan: Option<AltPlan>, flags: MatchFlags, limit: Option<u64>, mut sink: S) {
+    let mlen: u64 = hint.len()
+    if budget_spent(limit) || mlen < 2u64 || skip > mlen || data.len() < mlen || std.bytes.find_byte(hint, 0u64, mlen, NL) < mlen { return }
+    let pr: LitScanProbe = make_lit_probe(hint, false)
+    if !pr.has_pair { return }
+    let starts: u64 = data.len() - mlen + 1u64
+    let k1: u64 = pr.k1; let k2: u64 = pr.k2; let c1: u8 = pr.c1; let c2: u8 = pr.c2
+    let a: [u8] = data[k1..k1 + starts]; let b: [u8] = data[k2..k2 + starts]
+    if a.len() != starts || b.len() != starts { return }
+    let use_rare: bool = starts >= 256u64 && regex.BYTE_FREQ[c1.to_u64()].to_u64() <= 64u64
+    let at: u64 = 0u64; let events: u64 = 0u64; let lit_fp: u64 = 0u64; let re_miss: u64 = 0u64; let reprobes: u8 = 0u8
+    while at < starts {
+        let hit: u64 = if use_rare { next_byte_hit256(a, at, c1) } else { next_pair_hit128(a, b, at, c1, c2) }
+        if hit >= starts { return }
+        if !lit_holds(data, hit, hint) {
+            lit_fp += 1u64
+            if mlen >= 3u64 && ((reprobes == 0u8 && lit_fp >= 16u64) || (reprobes == 1u8 && lit_fp >= 64u64)) {
+                for mm in 0u64..mlen {
+                    if mm != k1 && mm != k2 && data[hit + mm] != hint[mm] {
+                        if reprobes == 0u8 { k2 = mm; c2 = hint[mm]; b = data[k2..k2 + starts] }
+                        else { k1 = mm; c1 = hint[mm]; a = data[k1..k1 + starts] }
+                        use_rare = false; break
+                    }
+                }
+                reprobes += 1u8
+            }
+            at = hit + 1u64
+        } else {
+            let matched: bool = match suffix_check {
+                Option.Some(sc) => suffix_check_ok(data, hit + skip, sc) && (sc.exact || regex.is_match_bytes(am, data[hit + skip..data.len()])),
+                Option.None => regex.is_match_bytes(am, data[hit + skip..data.len()]),
+            }
+            if matched {
+                at = sink.on_span(data, hit, hit + mlen, false, limit)
+                if at >= starts { return }
+            } else {
+                re_miss += 1u64
+                at = hit + 1u64
+                if re_miss >= 64u64 && at < re_miss * 512u64 && (alt_req_plan is Option.Some) {
+                    drive_regex_lines_from(data, line_begin(data, hit), m, ascii_m, anchor, [], alt_req_plan, false, flags, limit, mut sink)
+                    return
+                }
+            }
+        }
+        if use_rare {
+            events += 1u64
+            if events >= 4u64 && (at >> 11u64) < events { use_rare = false }
+        }
+    }
+}
+
+/// Single leading-literal regex scan; keeps learned pair-probe columns and switches to `alt_req_plan` on dense hits.
+pub fn drive_regex_prefix<S: MatchSink>(data: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>, anchor: Option<AnchorWindow>, hint: [u8], slice: LineSlice, flags: MatchFlags, limit: Option<u64>, mut sink: S, alt_req_plan: Option<AltPlan>) {
+    if budget_spent(limit) || std.bytes.find_byte(hint, 0, hint.len, NL) < hint.len { return }
+    let pr: LitScanProbe = make_lit_probe(hint, flags.fold)
+    let from: u64 = 0; let hits: u64 = 0u64
+    while from < data.len {
+        let p: u64 = if !flags.fold && pr.has_pair { find_exact_adaptive(data, from, data.len, hint, mut pr) } else { find_lit_probe(data, from, data.len, hint, flags.fold, pr) }
+        if p >= data.len { break }
+        let line_end: u64 = std.bytes.find_byte(data, p + hint.len, data.len, NL)
+        if (slice is .Tail) && !m.is_anchored() && !flags.word {
+            if sink.on_regex_tail(data, from, p, line_end, m, ascii_m, flags, limit) { break }
+        } else {
+            let start: u64 = line_begin(data, p)
+            if !((slice is LineSlice.Anchored) && p > start) && sink.on_regex_line(data, start, line_end, m, ascii_m, anchor, flags, limit) {
+                break
+            }
+        }
+        if line_end >= data.len { break }
+        from = line_end + 1; hits += 1u64
+        if hits >= 64u64 && from < hits * 512u64 && (alt_req_plan is Option.Some) {
+            drive_regex_lines_from(data, from, m, ascii_m, anchor, [], alt_req_plan, false, flags, limit, mut sink)
+            return
+        }
+    }
+}
+
+/// Whole-buffer regex scan accelerated by a sound AST `regex.Prefilter`.
+pub fn drive_regex_prefilter<S: MatchSink>(data: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>, aw: Option<AnchorWindow>, pf: regex.Prefilter, flags: MatchFlags, limit: Option<u64>, mut sink: S) {
+    if budget_spent(limit) { return }
+    match pf {
+        regex.Prefilter.None => drive_regex_all(data, m, ascii_m, aw, flags, limit, mut sink),
+        regex.Prefilter.Pair { first, b2, fold2, gap, min_after2, prev2, next2 } => {
+            if first.min_before > data.len || gap > data.len - first.min_before || min_after2 >= data.len - first.min_before - gap {
+                return
+            }
+            let last_p: u64 = data.len - 1 - gap - min_after2
+            let from: u64 = first.min_before
+            while from <= last_p {
+                let p: u64 = next_pair_hit(data, from, last_p, first, b2, fold2, gap, min_after2, prev2, next2)
+                if p >= data.len { break }
+                let start: u64 = line_begin(data, p)
+                if p - start < first.min_before { from = p + 1; continue }
+                let line_end: u64 = std.bytes.find_byte(data, p, data.len, NL)
+                if line_end - p > gap + min_after2 && sink.on_regex_line(data, start, line_end, m, ascii_m, aw, flags, limit) {
+                    break
+                }
+                if line_end >= data.len { break }
+                from = line_end + 1
+            }
+        },
+        regex.Prefilter.Byte { anchor, has_after, after_b, after_fold, after_gap } => {
+            if anchor.min_before > data.len || anchor.min_after >= data.len - anchor.min_before {
+                return
+            }
+            let last_p: u64 = data.len - 1 - anchor.min_after
+            let from: u64 = anchor.min_before
+            while from <= last_p {
+                let p: u64 = next_byte_hit(data, from, last_p, anchor)
+                if p >= data.len { break }
+                let start: u64 = line_begin(data, p)
+                if p - start < anchor.min_before { from = p + 1; continue }
+                let line_end: u64 = std.bytes.find_byte(data, p, data.len, NL)
+                let ok: bool = line_end - p > anchor.min_after
+                if ok && has_after {
+                    ok = after_gap < line_end - p && (if after_fold {
+                        std.bytes.find_byte2(data, p + after_gap, line_end, after_b, after_b - 32u8)
+                    } else {
+                        std.bytes.find_byte(data, p + after_gap, line_end, after_b)
+                    }) < line_end
+                }
+                if ok && sink.on_regex_line(data, start, line_end, m, ascii_m, aw, flags, limit) {
+                    break
+                }
+                if line_end >= data.len { break }
+                from = line_end + 1
+            }
+        },
+    }
+}
+
+priv trait PairScanner {
+    fn is_whole(p: Self) -> bool
+    fn next_hit(p: Self, data: [u8], from: u64) -> u64
+}
+
+impl PairScanner for DotPair {
+    @inline fn is_whole(p: Self) -> bool { p.whole }
+    @inline fn next_hit(p: Self, data: [u8], from: u64) -> u64 { scan_dot_pair_hit(data, from, p) }
+}
+
+impl PairScanner for ClassPair {
+    @inline fn is_whole(p: Self) -> bool { p.whole }
+    @inline fn next_hit(p: Self, data: [u8], from: u64) -> u64 { scan_class_pair_hit(data, from, p) }
+}
+
+/// Whole-buffer regex scan accelerated by an exact pair scanner ([[DotPair]] or [[ClassPair]]);
+/// skips DFA re-verification when the pair covers the entire unanchored pattern without span extraction.
+@inline(always)
+priv fn drive_regex_pair<S: MatchSink, P: PairScanner>(data: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>, aw: Option<AnchorWindow>, pair: P, flags: MatchFlags, limit: Option<u64>, mut sink: S) {
+    if budget_spent(limit) { return }
+    let n: u64 = data.len()
+    let exact: bool = PairScanner.is_whole(pair) && !flags.spans && !flags.word && !flags.crlf
+    let from: u64 = 0u64
+    while from < n {
+        let p: u64 = PairScanner.next_hit(pair, data, from)
+        if p >= n { break }
+        if exact {
+            let nxt: u64 = sink.on_span(data, p, p + 1u64, false, limit)
+            if nxt >= n { break }
+            from = nxt
+        } else {
+            let start: u64 = line_begin(data, p)
+            let line_end: u64 = std.bytes.find_byte(data, p, n, NL)
+            if sink.on_regex_line(data, start, line_end, m, ascii_m, aw, flags, limit) {
+                break
+            }
+            if line_end >= n { break }
+            from = line_end + 1u64
+        }
+    }
+}
+
+/// Whole-buffer regex scan accelerated by an exact UTF-8 `b1 .^dots b2` scanner; skips DFA
+/// re-verification when `dp.whole` covers the entire unanchored pattern without span extraction.
+priv fn drive_regex_dot_pair<S: MatchSink>(data: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>, aw: Option<AnchorWindow>, dp: DotPair, flags: MatchFlags, limit: Option<u64>, mut sink: S) {
+    drive_regex_pair<S, DotPair>(data, m, ascii_m, aw, dp, flags, limit, mut sink)
+}
+
+/// Whole-buffer regex scan accelerated by an exact `b1 [class]+/* b2` ASCII-class scanner; skips
+/// DFA re-verification when `cp.whole` covers the entire unanchored pattern without span extraction.
+priv fn drive_regex_class_pair<S: MatchSink>(data: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>, aw: Option<AnchorWindow>, cp: ClassPair, flags: MatchFlags, limit: Option<u64>, mut sink: S) {
+    drive_regex_pair<S, ClassPair>(data, m, ascii_m, aw, cp, flags, limit, mut sink)
+}
+
+/// Every line against the DFA, for a pattern with no required literal.
+pub fn drive_regex_all<S: MatchSink>(data: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>, anchor: Option<AnchorWindow>, flags: MatchFlags, limit: Option<u64>, mut sink: S) {
+    if budget_spent(limit) { return }
+    let at: u64 = 0
+    while at < data.len {
+        let end: u64 = std.bytes.find_byte(data, at, data.len, NL)
+        if sink.on_regex_line(data, at, end, m, ascii_m, anchor, flags, limit) { break }
+        if end >= data.len { break }
+        at = end + 1
+    }
+}
+
+/// Next hit byte offset across `hints` (via `AltPlan` SIMD when `hint_plan` is non-`each`, else
+/// cached per-branch `find_lit`).
+@inline
+priv fn next_hint_pos(data: [u8], cursor: u64, hints: Vec<Vec<u8>>, hint_plan: Option<AltPlan>, mut cached: Vec<u64>, fold: bool, mut mode: u8, mut fp_streak: u64) -> u64 {
+    if hint_plan is Option.Some(hp) && !hp.each {
+        return match alt_next_dispatch(data, cursor, hp, false, mut mode, mut fp_streak) {
+            Option.Some(sm) => sm.start,
+            Option.None => data.len,
+        }
+    }
+    let best: u64 = data.len
+    for i in 0..hints.len() {
+        let at: u64 = cached[i]
+        if at == NO_POS || at < cursor {
+            at = find_lit(data, cursor, data.len, hints[i].view_of(), fold)
+            cached[i] = at
+        }
+        if at < best { best = at }
+    }
+    best
+}
+
+/// The DFA over only the lines some hint lands in, via `AltPlan` SIMD or cached per-branch `find_lit`.
+pub fn drive_regex_lines<S: MatchSink>(data: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>, anchor: Option<AnchorWindow>, hints: Vec<Vec<u8>>, hint_plan: Option<AltPlan>, tail_ok: bool, flags: MatchFlags, limit: Option<u64>, mut sink: S) {
+    drive_regex_lines_from(data, 0u64, m, ascii_m, anchor, hints, hint_plan, tail_ok, flags, limit, mut sink)
+}
+
+priv fn drive_regex_lines_from<S: MatchSink>(data: [u8], start_cursor: u64, m: regex.Matcher, ascii_m: Option<regex.Matcher>, anchor: Option<AnchorWindow>, hints: Vec<Vec<u8>>, hint_plan: Option<AltPlan>, tail_ok: bool, flags: MatchFlags, limit: Option<u64>, mut sink: S) {
+    if budget_spent(limit) { return }
+    let use_plan: bool = hint_plan is Option.Some(hp) && !hp.each
+    let cached: Vec<u64> = Vec.new()
+    if !use_plan {
+        for _i in 0..hints.len() { cached.push(NO_POS) }
+    }
+    let cursor: u64 = start_cursor; let mode: u8 = 0u8; let fp_streak: u64 = 0
+    while cursor < data.len {
+        let best: u64 = next_hint_pos(data, cursor, hints, hint_plan, mut cached, flags.fold, mut mode, mut fp_streak)
+        if best >= data.len { break }
+        let line_end: u64 = std.bytes.find_byte(data, best, data.len, NL)
+        if tail_ok {
+            if sink.on_regex_tail(data, cursor, best, line_end, m, ascii_m, flags, limit) { break }
+        } else {
+            let start: u64 = line_begin(data, best)
+            if sink.on_regex_line(data, start, line_end, m, ascii_m, anchor, flags, limit) { break }
+        }
+        if line_end >= data.len { break }
+        cursor = line_end + 1
+    }
+}
+
+/// Multi-hint regex line scan that times the first 64 primary hint hits, trials the AST
+/// required-literal `alt_req_plan` for up to 64 hits, and keeps the sparser of the two.
+priv fn drive_regex_lines_adaptive<S: MatchSink>(data: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>, anchor: Option<AnchorWindow>, hints: Vec<Vec<u8>>, hint_plan: Option<AltPlan>, alt_req_plan: Option<AltPlan>, tail_ok: bool, flags: MatchFlags, limit: Option<u64>, mut sink: S) {
+    if budget_spent(limit) { return }
+    let alt_ok: bool = alt_req_plan is Option.Some(ap) && !ap.each
+    if !alt_ok {
+        drive_regex_lines(data, m, ascii_m, anchor, hints, hint_plan, tail_ok, flags, limit, mut sink)
+        return
+    }
+    let use_plan: bool = hint_plan is Option.Some(hp) && !hp.each
+    let cached: Vec<u64> = Vec.new()
+    if !use_plan {
+        for _i in 0..hints.len() { cached.push(NO_POS) }
+    }
+    let cursor: u64 = 0u64
+    let mode: u8 = 0u8
+    let fp_streak: u64 = 0u64
+    let hits: u64 = 0u64
+    let pri_bph: u64 = 0u64
+    while cursor < data.len {
+        let best: u64 = next_hint_pos(data, cursor, hints, hint_plan, mut cached, flags.fold, mut mode, mut fp_streak)
+        if best >= data.len { return }
+        let line_end: u64 = std.bytes.find_byte(data, best, data.len, NL)
+        if tail_ok {
+            if sink.on_regex_tail(data, cursor, best, line_end, m, ascii_m, flags, limit) { return }
+        } else {
+            let start: u64 = line_begin(data, best)
+            if sink.on_regex_line(data, start, line_end, m, ascii_m, anchor, flags, limit) { return }
+        }
+        if line_end >= data.len { return }
+        cursor = line_end + 1
+        hits += 1u64
+        if hits >= 64u64 && cursor < hits * 512u64 {
+            pri_bph = cursor / hits
+            break
+        }
+    }
+    if cursor >= data.len { return }
+    let trial_start: u64 = cursor
+    let alt_hits: u64 = 0u64
+    let alt_mode: u8 = 0u8
+    let alt_fp: u64 = 0u64
+    let empty_hints: Vec<Vec<u8>> = []
+    let alt_flags: MatchFlags = MatchFlags { fold: false, ..flags }
+    let keep_alt: bool = true
+    while cursor < data.len {
+        let best: u64 = next_hint_pos(data, cursor, empty_hints, alt_req_plan, mut cached, false, mut alt_mode, mut alt_fp)
+        if best >= data.len { return }
+        let line_end: u64 = std.bytes.find_byte(data, best, data.len, NL)
+        let start: u64 = line_begin(data, best)
+        if sink.on_regex_line(data, start, line_end, m, ascii_m, anchor, alt_flags, limit) { return }
+        if line_end >= data.len { return }
+        cursor = line_end + 1
+        alt_hits += 1u64
+        let span: u64 = cursor - trial_start
+        if alt_hits >= 64u64 {
+            keep_alt = span * 4u64 >= pri_bph * alt_hits * 5u64
+            break
+        }
+        if span >= 64u64 * 512u64 { break }
+    }
+    if cursor >= data.len { return }
+    if keep_alt {
+        drive_regex_lines_from(data, cursor, m, ascii_m, anchor, [], alt_req_plan, false, alt_flags, limit, mut sink)
+    } else {
+        drive_regex_lines_from(data, cursor, m, ascii_m, anchor, hints, hint_plan, tail_ok, flags, limit, mut sink)
+    }
+}
+
+/// Whether checking `std.bytes.is_ascii(data)` up front unlocks a strictly stronger scan strategy
+/// than running `uni_m`'s own prefilter (avoiding a redundant memory pass when both already share
+/// a `Byte`/`Pair` SIMD anchor, such as `@` in `\w+@\w+\.\w+`).
+priv fn want_whole_ascii_check(uni_m: regex.Matcher, asc_m: regex.Matcher, hints: Vec<Vec<u8>>, fold: bool) -> bool {
+    if hints.len() > 0 {
+        if fold && any_needs_uni_fold(hints) { return true }
+        return hints.len() == 1 && hints[0].len() == 1
+            && !(uni_m.prefilter() is .Pair { .. }) && (asc_m.prefilter() is .Pair { .. })
+    }
+    match uni_m.prefilter() {
+        .None => true,
+        .Byte { .. } => asc_m.prefilter() is .Pair { .. },
+        .Pair { .. } => false,
+    }
+}
+
+priv fn drive_regex_whole_buf<S: MatchSink>(data: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>, anchor: Option<AnchorWindow>, flags: MatchFlags, limit: Option<u64>, mut sink: S) {
+    if budget_spent(limit) { return }
+    // Without spans or a huge-line anchor the whole-buffer match already proves the line, so
+    // emit its span directly instead of re-running `regex.is_match_bytes` by hand per matched line.
+    let direct: bool = !flags.spans && (anchor is Option.None)
+    let cursor: u64 = 0
+    while cursor < data.len {
+        match regex.find_bytes(m, data[cursor..data.len]) {
+            Option.None => break,
+            Option.Some(sp) => {
+                let hit_at: u64 = cursor + sp.lo
+                if direct {
+                    let next: u64 = sink.on_span(data, hit_at, cursor + sp.hi, false, limit)
+                    if next >= data.len { break }
+                    cursor = next
+                } else {
+                    let start: u64 = line_begin(data, hit_at)
+                    let line_end: u64 = std.bytes.find_byte(data, cursor + sp.hi, data.len, NL)
+                    if sink.on_regex_line(data, start, line_end, m, ascii_m, anchor, flags, limit) { break }
+                    if line_end >= data.len { break }
+                    cursor = line_end + 1
+                }
+            },
+        }
+    }
+}
+
+priv fn drive_regex_dispatch<S: MatchSink>(data: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>, anchor: Option<AnchorWindow>, hints: Vec<Vec<u8>>, hint_plan: Option<AltPlan>, alt_req_plan: Option<AltPlan>, use_hints: bool, slice: LineSlice, flags: MatchFlags, limit: Option<u64>, whole_buf_ok: bool, mut sink: S) {
+    if use_hints {
+        if hints.len() == 1 {
+            let h: [u8] = hints[0].view_of()
+            if h.len() == 1u64 {
+                if m.prefilter() is .Pair { .. } {
+                    drive_regex_prefilter(data, m, ascii_m, anchor, m.prefilter(), flags, limit, mut sink)
+                    return
+                }
+                if m.prefilter() is .Byte { anchor: pa, has_after, .. } {
+                    let hint_f: u64 = if flags.fold { freq_fold(h[0]) } else { regex.BYTE_FREQ[h[0].to_u64()].to_u64() }
+                    let pf_f: u64 = if pa.fold { freq_fold(pa.b) } else { regex.BYTE_FREQ[pa.b.to_u64()].to_u64() }
+                    if pf_f < hint_f || (pf_f == hint_f && has_after) {
+                        drive_regex_prefilter(data, m, ascii_m, anchor, m.prefilter(), flags, limit, mut sink)
+                        return
+                    }
+                }
+            }
+            drive_regex_prefix(data, m, ascii_m, anchor, h, slice, flags, limit, mut sink, alt_req_plan)
+            return
+        }
+        if alt_req_plan is Option.Some {
+            drive_regex_lines_adaptive(data, m, ascii_m, anchor, hints, hint_plan, alt_req_plan, slice is LineSlice.Tail, flags, limit, mut sink)
+        } else {
+            drive_regex_lines(data, m, ascii_m, anchor, hints, hint_plan, slice is LineSlice.Tail, flags, limit, mut sink)
+        }
+        return
+    }
+    if anchor is Option.Some(aw) {
+        if aw.lit.len() >= 2 && (!aw.lit_has_sk || !aw.fold || !data_has_ascii_fold_twin(data)) {
+            let lit: [u8] = aw.lit.view_of()
+            let from: u64 = 0
+            while from < data.len {
+                let p: u64 = find_lit_probe(data, from, data.len, lit, aw.fold, aw.probe)
+                if p >= data.len { break }
+                let start: u64 = line_begin(data, p)
+                let line_end: u64 = std.bytes.find_byte(data, p + lit.len, data.len, NL)
+                let te: u64 = crlf_text_end(data, start, line_end, flags.crlf)
+                let ahit: u64 = if p + lit.len <= te { p - start } else { NO_POS }
+                let hflags: MatchFlags = MatchFlags { anchor_hit: ahit, ..flags }
+                if sink.on_regex_line(data, start, line_end, m, ascii_m, anchor, hflags, limit) {
+                    break
+                }
+                if line_end >= data.len { break }
+                from = line_end + 1
+            }
+            return
+        }
+    }
+    if whole_buf_ok && !flags.crlf && m.has_teddy() && m.teddy_is_full() {
+        drive_regex_whole_buf(data, m, ascii_m, anchor, flags, limit, mut sink)
+        return
+    }
+    if !(m.prefilter() is .None) {
+        drive_regex_prefilter(data, m, ascii_m, anchor, m.prefilter(), flags, limit, mut sink)
+        return
+    }
+    if whole_buf_ok && !flags.crlf {
+        drive_regex_whole_buf(data, m, ascii_m, anchor, flags, limit, mut sink)
+        return
+    }
+    drive_regex_all(data, m, ascii_m, anchor, flags, limit, mut sink)
+}
+
+/// Scans one block with the DFA, choosing ASCII bypass, full Teddy, leading-literal, hint-lines, AST prefilter, or full scan.
+priv fn drive_regex_block<S: MatchSink>(data: [u8], m: regex.Matcher, ascii_m: Option<regex.Matcher>, anchor: Option<AnchorWindow>, hints: Vec<Vec<u8>>, hint_plan: Option<AltPlan>, alt_req_plan: Option<AltPlan>, slice: LineSlice, flags: MatchFlags, limit: Option<u64>, whole_buf_ok: bool, mut sink: S) {
+    let has_hints: bool = hints.len() > 0
+    if whole_buf_ok && !flags.crlf && m.has_teddy() && m.teddy_is_full() {
+        if !has_hints || (flags.fold && any_needs_uni_fold(hints)) {
+            drive_regex_whole_buf(data, m, ascii_m, anchor, flags, limit, mut sink)
+            return
+        }
+    }
+    if !flags.pike_spans && (ascii_m is Option.Some(am)) {
+        if want_whole_ascii_check(m, am, hints, flags.fold) && std.bytes.is_ascii(data) {
+            drive_regex_dispatch(data, am, Option.None, anchor, hints, hint_plan, alt_req_plan, has_hints, slice, flags, limit, whole_buf_ok && am.has_flat_dfa(), mut sink)
+            return
+        }
+    }
+    let uni_hints_ok: bool = has_hints && (!flags.fold || !any_needs_uni_fold(hints) || (all_needles_ascii(hints) && !data_has_ascii_fold_twin(data)))
+    drive_regex_dispatch(data, m, ascii_m, anchor, hints, hint_plan, alt_req_plan, uni_hints_ok, slice, flags, limit, whole_buf_ok, mut sink)
+}
+
+@derive(Copy)
+priv struct AtomSet { ok: bool, non_ascii: bool, lo: u64, hi: u64 }
+
+@inline
+priv fn aset_add(mut s: AtomSet, b: u8, fold: bool) {
+    if b < 64u8 { s.lo = s.lo | (1u64 << b.to_u64()) }
+    else if b < 128u8 {
+        let lb: u8 = if fold && b >= 'A' && b <= 'Z' { b | 32u8 } else { b }
+        let ub: u8 = if fold && b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        if fold && (lb == 's' || lb == 'k') { s.non_ascii = true }
+        s.hi = s.hi | (1u64 << (lb - 64u8).to_u64()) | (1u64 << (ub - 64u8).to_u64())
+    }
+}
+
+priv fn aset_from_class(q: str, start: u64, end: u64, fold: bool) -> AtomSet {
+    let bad: AtomSet = AtomSet { ok: false, non_ascii: true, lo: 0u64, hi: 0u64 }
+    let s: AtomSet = AtomSet { ok: true, non_ascii: false, lo: 0u64, hi: 0u64 }
+    let neg: bool = q.byte(start) == '^'
+    let k: u64 = if neg { start + 1u64 } else { start }
+    while k < end {
+        let bc: u8 = q.byte(k)
+        if bc == '[' { return bad }
+        let b: u8 = bc
+        if bc == '\\' {
+            if k + 1u64 >= end { return bad }
+            let ec: u8 = q.byte(k + 1u64)
+            if ec == 'd' { s.lo = s.lo | 0x03FF_0000_0000_0000u64; s.non_ascii = true; k += 2u64; continue }
+            if ec == 'w' { s.lo = s.lo | 0x03FF_0000_0000_0000u64; s.hi = s.hi | 0x07FF_FFFE_87FF_FFFEu64; s.non_ascii = true; k += 2u64; continue }
+            if ec >= 32u8 && ec < 127u8 && is_regex_meta(ec) { b = ec; k += 1u64 } else { return bad }
+        } else if bc >= 128u8 { return bad }
+        if k + 2u64 < end && q.byte(k + 1u64) == '-' && q.byte(k + 2u64) != ']' {
+            let hi_b: u8 = q.byte(k + 2u64)
+            if hi_b == '\\' || hi_b >= 128u8 || hi_b < b { return bad }
+            let x: u8 = b
+            loop { aset_add(mut s, x, fold); if x == hi_b { break }; x += 1u8 }
+            k += 3u64
+        } else { aset_add(mut s, b, fold); k += 1u64 }
+    }
+    if neg { s.lo = s.lo ^ 0xFFFF_FFFF_FFFF_FFFFu64; s.hi = s.hi ^ 0xFFFF_FFFF_FFFF_FFFFu64; s.non_ascii = true }
+    s
+}
+
+/// Returns `true` if regex `q` may produce different match spans under leftmost-first (PikeVM)
+/// vs leftmost-longest (DFA). Returns `false` when `q` has no `|`, no lazy/swap-greed/multiline/
+/// free-spacing/lookaround flags, no quantified groups, and every greedy variable quantifier on a
+/// single-symbol atom is either final, disjoint from the immediately following atom, or a final
+/// pure-ASCII `A{m,} B C{p,}` suffix with `B ⊆ A` and `C ⊆ A` (e.g. emails, IPv4, `\w+@\w+\.\w+`).
+pub fn pattern_needs_pike_spans(q: str) -> bool {
+    pattern_needs_pike_spans_fold(q, false)
+}
+
+priv fn pattern_needs_pike_spans_fold(q: str, init_fold: bool) -> bool {
+    let no_set: AtomSet = AtomSet { ok: false, non_ascii: true, lo: 0u64, hi: 0u64 }
+    let i: u64 = 0; let depth: u64 = 0; let in_fold: bool = init_fold; let fold_dirty: bool = false
+    let saw_var_quant: bool = false; let prev_unbounded: bool = false; let prev_set: AtomSet = no_set
+    let tail_phase: u8 = 0u8; let tail_lo: u64 = 0u64; let tail_hi: u64 = 0u64
+    while i < q.len {
+        let c: u8 = q.byte(i)
+        if c == '|' { return true }
+        if c == '^' || c == '$' { if tail_phase > 0u8 { return true }; i += 1; continue }
+        if c == '(' {
+            if i + 1 < q.len && q.byte(i + 1) == '?' {
+                if i + 2 >= q.len { return true }
+                let nxt: u8 = q.byte(i + 2)
+                if nxt == ':' { depth += 1; i += 3; continue }
+                let k: u64 = i + 2
+                let saw_flag: bool = false
+                while k < q.len {
+                    let fc: u8 = q.byte(k)
+                    if fc == 'i' || fc == 's' || fc == 'u' || fc == '-' {
+                        if fc == 'i' { in_fold = true }
+                        if fc == '-' { fold_dirty = true }
+                        saw_flag = true; k += 1
+                    } else { break }
+                }
+                if saw_flag && k < q.len && q.byte(k) == ')' { i = k + 1; continue }
+                if saw_flag && k < q.len && q.byte(k) == ':' { fold_dirty = true; depth += 1; i = k + 1; continue }
+                return true
+            }
+            depth += 1; i += 1; continue
+        }
+        if c == ')' {
+            if depth == 0 { return true }
+            depth -= 1; i += 1
+            if i < q.len {
+                let qch: u8 = q.byte(i)
+                if qch == '*' || qch == '+' || qch == '?' || qch == '{' { return true }
+            }
+            continue
+        }
+        if c == '\\' && i + 1 < q.len {
+            let ec: u8 = q.byte(i + 1)
+            if ec == 'A' || ec == 'z' || ec == 'b' || ec == 'B' || ec == '<' || ec == '>' { if tail_phase > 0u8 { return true }; i += 2; continue }
+        }
+        let cur_set: AtomSet = no_set
+        if c == '[' {
+            let .Some(k) = skip_char_class(q, i) else { return true }
+            if !fold_dirty { cur_set = aset_from_class(q, i + 1u64, k - 1u64, in_fold) }
+            i = k
+        } else if c == '\\' {
+            if i + 1 >= q.len { return true }
+            let ec: u8 = q.byte(i + 1)
+            if (ec == 'p' || ec == 'P') || ((ec == 'x' || ec == 'u' || ec == 'U') && i + 2 < q.len && q.byte(i + 2) == '{') {
+                if i + 2 >= q.len { return true }
+                if q.byte(i + 2) == '{' { let k: u64 = i + 3; while k < q.len && q.byte(k) != '}' { k += 1 }; if k >= q.len { return true }; i = k + 1 } else { i += 3 }
+            } else if ec == 'x' || ec == 'u' || ec == 'U' {
+                let need: u64 = if ec == 'x' { 4 } else if ec == 'u' { 6 } else { 10 }
+                if i + need > q.len { return true }; i += need
+            } else if ec >= 49u8 && ec <= 57u8 {
+                return true
+            } else {
+                if !fold_dirty {
+                    if ec == 'd' { cur_set = AtomSet { ok: true, non_ascii: true, lo: 0x03FF_0000_0000_0000u64, hi: 0u64 } }
+                    else if ec == 'w' { cur_set = AtomSet { ok: true, non_ascii: true, lo: 0x03FF_0000_0000_0000u64, hi: 0x07FF_FFFE_87FF_FFFEu64 } }
+                    else if ec == 'n' || ec == 'r' || ec == 't' || is_regex_meta(ec) {
+                        let b: u8 = match ec {
+                            'n' => '\n',
+                            'r' => '\r',
+                            't' => '\t',
+                            _ => ec,
+                        }
+                        let tmp: AtomSet = AtomSet { ok: true, non_ascii: false, lo: 0u64, hi: 0u64 }
+                        aset_add(mut tmp, b, false); cur_set = tmp
+                    }
+                }
+                i += 2
+            }
+        } else if c == '*' || c == '+' || c == '?' || c == '{' {
+            return true
+        } else if c >= 128u8 {
+            i += std.text.scalar_len(c)
+        } else {
+            if !fold_dirty && c != '.' {
+                let tmp: AtomSet = AtomSet { ok: true, non_ascii: false, lo: 0u64, hi: 0u64 }
+                aset_add(mut tmp, c, in_fold); cur_set = tmp
+            }
+            i += 1
+        }
+        let cur_var: bool = false; let cur_unbounded: bool = false; let cur_min: u64 = 1u64
+        if i < q.len {
+            let qc: u8 = q.byte(i)
+            if qc == '*' || qc == '+' || qc == '?' {
+                cur_var = true; cur_unbounded = qc != '?'; if qc != '+' { cur_min = 0u64 }
+                i += 1
+                if i < q.len {
+                    let mc: u8 = q.byte(i)
+                    if mc == '?' || mc == '+' || mc == '*' || mc == '{' { return true }
+                }
+            } else if qc == '{' {
+                let k: u64 = i + 1
+                let min_v: u64 = 0; let saw_min: bool = false
+                while k < q.len && q.byte(k) >= '0' && q.byte(k) <= '9' {
+                    saw_min = true
+                    if min_v < 1000000 { min_v = min_v * 10 + (q.byte(k) - 48u8).to_u64() }
+                    k += 1
+                }
+                if k < q.len && q.byte(k) == ',' {
+                    k += 1
+                    let max_v: u64 = 0; let saw_max: bool = false
+                    while k < q.len && q.byte(k) >= '0' && q.byte(k) <= '9' {
+                        saw_max = true
+                        if max_v < 1000000 { max_v = max_v * 10 + (q.byte(k) - 48u8).to_u64() }
+                        k += 1
+                    }
+                    cur_var = !saw_max || !saw_min || max_v != min_v
+                    cur_unbounded = !saw_max
+                }
+                if k >= q.len || q.byte(k) != '}' || !saw_min { return true }
+                cur_min = min_v
+                i = k + 1
+                if i < q.len {
+                    let mc: u8 = q.byte(i)
+                    if mc == '?' || mc == '+' || mc == '*' || mc == '{' { return true }
+                }
+            }
+        }
+        if tail_phase == 2u8 { return true }
+        if tail_phase == 1u8 {
+            if cur_unbounded && cur_set.ok && !cur_set.non_ascii && (cur_set.lo | tail_lo) == tail_lo && (cur_set.hi | tail_hi) == tail_hi { tail_phase = 2u8 } else { return true }
+        } else if saw_var_quant && !(prev_set.ok && cur_set.ok && (!prev_set.non_ascii || !cur_set.non_ascii) && (prev_set.lo & cur_set.lo) == 0u64 && (prev_set.hi & cur_set.hi) == 0u64) {
+            if prev_unbounded && prev_set.ok && !prev_set.non_ascii && !cur_var && cur_min >= 1u64 && cur_set.ok && !cur_set.non_ascii && (cur_set.lo | prev_set.lo) == prev_set.lo && (cur_set.hi | prev_set.hi) == prev_set.hi {
+                tail_phase = 1u8; tail_lo = prev_set.lo; tail_hi = prev_set.hi
+            } else { return true }
+        }
+        saw_var_quant = cur_var; prev_unbounded = cur_unbounded; prev_set = cur_set
+    }
+    depth != 0 || tail_phase == 1u8
+}
+
+/// Collects every non-overlapping leftmost-first match span of `m` on `line` starting at `start_at`,
+/// reusing `sc` and failing with `ERR_PCRE_MATCH_LIMIT` if `m` exceeds the PCRE2 step budget.
+/// `matched` reports that `m` hit the line at all: the trailing `\Z`/empty end-of-line match on an
+/// unterminated last line is a hit with no span (ripgrep prints the line, `--json` lists no
+/// submatch), while empty-match probes step a whole byte so they terminate on any UTF-8 input.
+priv fn pcre_spans_line_scratch(
+    m: regex.PcreMatcher,
+    line: [u8],
+    start_at: u64,
+    has_nl: bool,
+    mut sc: regex.PcreScratch,
+    mut matched: bool,
+) -> Vec<Submatch> fails { std.os.Errno } {
+    let out: Vec<Submatch> = Vec.new()
+    let pos: u64 = start_at
+    let has_last_ne: bool = false
+    let last_ne_end: u64 = 0
+    loop {
+        let sp_opt: Option<regex.Span> = try {
+            m.try_find_at_scratch(line, pos, mut sc)?
+        } catch {
+            regex.MatchLimitExceeded {} => fail std.os.Errno { code: ERR_PCRE_MATCH_LIMIT },
+        }
+        match sp_opt {
+            Option.None => break,
+            Option.Some(sp) => {
+                let hi: u64 = if sp.hi < sp.lo { sp.lo } else { sp.hi }
+                if sp.lo == hi {
+                    if has_last_ne && sp.lo == last_ne_end {
+                        if pos >= line.len { break }
+                        pos += 1
+                        continue
+                    }
+                    if sp.lo == line.len && !has_nl && line.len > 0 {
+                        matched = true
+                        break
+                    }
+                    out.push(Submatch { start: sp.lo, end: hi })
+                    matched = true
+                    let base: u64 = if hi > pos { hi } else { pos }
+                    if base >= line.len { break }
+                    pos = base + 1
+                } else {
+                    out.push(Submatch { start: sp.lo, end: hi })
+                    matched = true
+                    has_last_ne = true
+                    last_ne_end = hi
+                    if hi > pos {
+                        pos = hi
+                    } else {
+                        if pos >= line.len { break }
+                        pos += 1
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+@inline
+priv fn pcre_try_find_line(m: regex.PcreMatcher, line: [u8], start_at: u64, mut sc: regex.PcreScratch) -> Option<regex.Span> fails { std.os.Errno } {
+    try {
+        m.try_find_at_scratch(line, start_at, mut sc)?
+    } catch {
+        regex.MatchLimitExceeded {} => fail std.os.Errno { code: ERR_PCRE_MATCH_LIMIT },
+    }
+}
+
+/// Whole-buffer SIMD-prefiltered and scratch-reusing scanner driving `regex.PcreMatcher` into any [[MatchSink]].
+priv fn drive_pcre_block<S: MatchSink>(data: [u8], m: regex.PcreMatcher, flags: MatchFlags, limit: Option<u64>, mut sink: S) fails { std.os.Errno } {
+    if budget_spent(limit) || data.len == 0 { return }
+    let matched_lines: u64 = 0
+    if m.has_buf_prefilter(flags.crlf) {
+        let needs_sc: bool = m.buf_prefilter_needs_scratch()
+        let next_p: u64 = if !needs_sc { m.find_buf_candidate_fast(data, 0, flags.crlf) } else { 0 }
+        if !needs_sc && next_p >= data.len { return }
+        let sc: regex.PcreScratch = m.scratch()
+        let is_start: bool = m.buf_candidate_is_start()
+        let from: u64 = 0
+        let have_first: bool = !needs_sc
+        while from < data.len {
+            let p: u64 = if have_first {
+                have_first = false
+                next_p
+            } else if !needs_sc {
+                m.find_buf_candidate_fast(data, from, flags.crlf)
+            } else {
+                m.find_buf_candidate(data, from, flags.crlf, mut sc)
+            }
+            if p >= data.len { return }
+            let start: u64 = line_begin(data, p)
+            let line_end: u64 = std.bytes.find_byte(data, p, data.len, NL)
+            let full_end: u64 = if line_end < data.len { line_end + 1 } else { line_end }
+            let has_nl: bool = full_end > line_end
+            let te: u64 = crlf_text_end(data, start, line_end, flags.crlf)
+            let line: [u8] = data[start..te]
+            if m.line_passes_prefilter(line) {
+                let start_at: u64 = if is_start && p >= start && p <= te { p - start } else { 0 }
+                if flags.spans {
+                    let line_hit: bool = false
+                    let subs: Vec<Submatch> = pcre_spans_line_scratch(m, line, start_at, has_nl, mut sc, mut line_hit)?
+                    if subs.len() > 0 {
+                        for k in 0..subs.len() {
+                            let sm: Submatch = subs[k]
+                            let _ = sink.on_span(data, start + sm.start, start + sm.end, true, limit)
+                        }
+                        matched_lines += 1
+                        if reached_limit(matched_lines, limit) { return }
+                    } else if line_hit {
+                        let _ = sink.on_span(data, start, start, false, limit)
+                        matched_lines += 1
+                        if reached_limit(matched_lines, limit) { return }
+                    }
+                } else if pcre_try_find_line(m, line, start_at, mut sc)? is Option.Some(sp) {
+                    let nxt: u64 = sink.on_span(data, start + sp.lo, start + sp.hi, false, limit)
+                    matched_lines += 1
+                    if reached_limit(matched_lines, limit) || nxt >= data.len { return }
+                }
+            }
+            if full_end == line_end && line_end == data.len { return }
+            from = full_end
+        }
+        return
+    }
+    let sc: regex.PcreScratch = m.scratch()
+    let min_line: u64 = m.min_line_bytes()
+    let at: u64 = 0
+    while at < data.len {
+        let line_end: u64 = std.bytes.find_byte(data, at, data.len, NL)
+        let full_end: u64 = if line_end < data.len { line_end + 1 } else { line_end }
+        let has_nl: bool = full_end > line_end
+        let te: u64 = crlf_text_end(data, at, line_end, flags.crlf)
+        let line: [u8] = data[at..te]
+        if line.len >= min_line {
+            if flags.spans {
+                let line_hit: bool = false
+                let subs: Vec<Submatch> = pcre_spans_line_scratch(m, line, 0, has_nl, mut sc, mut line_hit)?
+                if subs.len() > 0 {
+                    for k in 0..subs.len() {
+                        let sm: Submatch = subs[k]
+                        let _ = sink.on_span(data, at + sm.start, at + sm.end, true, limit)
+                    }
+                    matched_lines += 1
+                    if reached_limit(matched_lines, limit) { return }
+                } else if line_hit {
+                    let _ = sink.on_span(data, at, at, false, limit)
+                    matched_lines += 1
+                    if reached_limit(matched_lines, limit) { return }
+                }
+            } else if pcre_try_find_line(m, line, 0, mut sc)? is Option.Some(sp) {
+                let nxt: u64 = sink.on_span(data, at + sp.lo, at + sp.hi, false, limit)
+                matched_lines += 1
+                if reached_limit(matched_lines, limit) || nxt >= data.len { return }
+            }
+        }
+        if full_end == line_end && line_end == data.len { break }
+        at = full_end
+    }
+}

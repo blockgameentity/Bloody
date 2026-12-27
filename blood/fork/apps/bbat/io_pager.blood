@@ -1,0 +1,952 @@
+/// Terminal detection and the output sink (`stdout`, a bounded in-memory probe, or a pager child):
+/// `isatty`/`TIOCGWINSZ` discovery of width and color depth, a `spawn_stdin_raw` pager sharing the
+/// caller's process group and streams, `SIGCHLD`/exit watching, and `READ_HEADROOM` shared with
+/// `main.blood`.
+namespace bbat
+
+/// Width assumed when neither the terminal nor `COLUMNS` answers.
+pub const FALLBACK_TERM_WIDTH: u64 = 80
+
+/// Room reserved past a file's `st_size` so one short `read` does not grow the buffer again.
+pub const READ_HEADROOM: u64 = 65_536
+
+/// What `bbat` runs when `--pager` names nothing, matching `bat`'s default pager line.
+pub const DEFAULT_PAGER: str = "less --RAW-CONTROL-CHARS --quit-if-one-screen --no-init"
+
+/// Why a write to the sink stopped: the reader went away (`EPIPE`), a lazy probe filled past
+/// `IO_BUF_CAP` (so the caller should open the pager and stream), or an I/O error.
+@derive(Copy)
+pub enum SinkErr {
+    BrokenPipe,
+    Io,
+    ProbeOverflow,
+}
+
+/// Where a sink sends its bytes. The tag is `copy` and carries no handle: `PipeChild` is
+/// structurally linear (its `priv guard`), and a pattern bound off a `mut` place is a detached
+/// copy, so the live child is stored in `OutSink.pager` and taken out
+/// around each write instead (the `v_take_parked` shape in `compiler/check/vals.blood`).
+@derive(Copy)
+pub enum OutTarget {
+    Stdout,
+    Pager,
+    /// Buffers up to `IO_BUF_CAP` bytes without writing, so `LazySink` starts a pager only once
+    /// `render_bytes` actually emits output.
+    Probe,
+}
+
+/// One output destination: standard output, a running pager, or a bounded first-write probe.
+pub struct OutSink {
+    target: OutTarget,
+    /// The pager child, alive while `target` is `Pager` (until a failed write or `sink_close`). It
+    /// is taken with `sink_take_pager` and put back after each write, so every path still owns it.
+    pager: Option<std.sys.PipeChild>,
+    /// `SIGINT` watcher held while a pager owns the shared foreground process group so Ctrl-C
+    /// cancels inside the pager instead of killing `bbat`. Opened before spawn (where
+    /// `WatchedSpawn` restores/unblocks `SIGINT` for the child) and closed only after
+    /// the pager is reaped in `sink_close`.
+    sigint: Option<std.sys.SignalWatcher> = Option.None,
+    /// Accumulated output while `target` is `Probe` (capped at `IO_BUF_CAP`).
+    probe: Option<std.bytes.Bytes> = Option.None,
+    /// Set on a non-`BrokenPipe` pager write error so `sink_close` calls `child.abort()` after
+    /// `pager_watch_stop_opt` joins `bbat_pager_watch` (avoiding a `waitid`/`waitpid` race).
+    needs_abort: bool = false,
+}
+
+/// The sink that writes straight to the process's standard output.
+pub fn sink_stdout() -> OutSink {
+    OutSink { target: OutTarget.Stdout, pager: Option.None, sigint: Option.None, probe: Option.None, needs_abort: false }
+}
+
+/// A probe sink that buffers up to `IO_BUF_CAP` bytes without issuing any I/O.
+priv fn sink_probe() -> OutSink {
+    OutSink { target: OutTarget.Probe, pager: Option.None, sigint: Option.None, probe: Option.Some(std.bytes.Bytes.new()), needs_abort: false }
+}
+
+/// Consumes a probe sink and returns the bytes buffered so far (releasing any owned handles if
+/// called on another sink kind).
+priv fn sink_into_probe(move sink: OutSink) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Signals } {
+    let OutSink { target: _, pager, sigint, probe, needs_abort: _ } = move sink
+    match move pager {
+        .Some(c) => c.abort(),
+        .None => (),
+    }
+    sink_close_sigint(move sigint)
+    match move probe {
+        .Some(b) => b,
+        .None => std.bytes.Bytes.new(),
+    }
+}
+
+/// Releases the pager `SIGINT` watcher. `std.sys.Signals.Live.close` already discards any queued
+/// signal on the `1 -> 0` unblock (`linux_unblock_quiet` / `darwin_release_locked`), so closing
+/// directly avoids consuming a pending `SIGINT` belonging to an overlapping watcher or caller.
+priv fn sink_close_sigint(move held: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move held {
+        .Some(w) => std.sys.Signals.close(move w) ?? (),
+        .None => (),
+    }
+}
+
+/// Poll slice (ms) between non-reaping `waitid` probes while a pager is active and input is idle.
+priv const PAGER_WAIT_SLICE_MS: i32 = 50i32
+/// Repeat interval (ms) for `pthread_kill(main, SIGCHLD)` after the pager exits until the caller
+/// exits its blocking `open`/`read`, closing any pre-syscall lost-wakeup window.
+priv const PAGER_POKE_MS: i32 = 10i32
+/// `SA_NOCLDWAIT`: `0x0020` on Darwin (`<sys/signal.h>`), `2` on Linux (`<asm-generic/signal-defs.h>`).
+priv const DARWIN_SA_NOCLDWAIT: i32 = 0x20i32
+priv const LINUX_SA_NOCLDWAIT: i32 = 2i32
+/// `F_DUPFD_CLOEXEC`: `1030` on Linux, `67` on Darwin (matches `std/sys/process/spawn.blood`).
+priv fn posix_f_dupfd_cloexec() -> i32 {
+    if std.os.linux() { 1030i32 } else { 67i32 }
+}
+
+/// Result of checking the active pager watcher before or after an interrupted syscall.
+@derive(Copy, std.Eq)
+priv enum WatchCheck {
+    Alive,
+    PagerExited,
+    WatcherFailed,
+}
+
+priv fn watch_sleep_ms(ms: i32) needs { std.sys.SleepSys } {
+    if std.os.target() is .Windows | .Wasm || ms <= 0i32 { return }
+    let _ = std.sys.SleepSys.usleep(ms * 1000i32)
+}
+
+/// Non-blocking write of one failure marker byte into the watcher's error pipe (`err_wr`).
+priv fn watch_signal_failed(err_wr: i32) needs { std.os.Libc } {
+    if err_wr < 0i32 || (std.os.target() is .Windows | .Wasm) { return }
+    let b: [u8; 1] = [1u8]
+    loop {
+        match (try std.os.Libc.write(err_wr, b[0..1])) {
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+            _ => return,
+        }
+    }
+}
+
+/// Non-blocking probe of `wake_rd`: `1` if the caller wrote the stop byte or closed `wake_wr`,
+/// `0` if still idle (`EAGAIN`), or `-1` on a fatal descriptor error.
+priv fn wake_pipe_stopped(wake_rd: i32) -> i32 needs { std.os.Libc } {
+    let b: [u8; 1] = [0u8; 1]
+    loop {
+        match (try std.os.Libc.read(wake_rd, mut b[0..1])) {
+            .Ok(_) => return 1i32,
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+            .Err(std.os.Errno { code }) if code == std.os.EAGAIN => return 0i32,
+            .Err(_) => return -1i32,
+        }
+    }
+}
+
+/// Async-signal-safe no-op `SIGCHLD` handler (installed without `SA_RESTART`) so blocking `open`
+/// and `read` calls under `PollPager` wake with `EINTR` when the pager exits.
+@target(os: "linux", os: "macos")
+@c_fn("bbat_on_sigchld", signal_safe: true)
+pub fn bbat_on_sigchld(_sig: i32) {
+}
+
+/// Helper thread watching `pager_pid` while the caller runs blocking `open(2)` or `read(2)` calls
+/// under `PollPager`. `arg` packs `(wake_rd << 32) | pager_pid`; a 12-byte little-endian header
+/// `(main_tid: u64, err_wr: i32)` is pre-written to `wake_wr` before `pthread_create` so no stack
+/// pointer or `std.Unsafe` crosses into the thread. Retries transient `poll` errors (`EAGAIN` /
+/// `ENOMEM`). On pager exit or fatal `poll`/`waitid` error (after marking `err_wr`), repeatedly
+/// sends `pthread_kill(main_tid, SIGCHLD)` until the caller stops and joins the thread.
+@target(os: "linux", os: "macos")
+@c_fn("bbat_pager_watch")
+pub fn bbat_pager_watch(arg: u64) -> u64 {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SleepSys, PagerSigSym } {
+        let wake_rd: i32 = (arg >> 32u64).to_i32()
+        let pager_pid: i32 = (arg & 0xFFFF_FFFFu64).to_i32()
+        if wake_rd < 0i32 || pager_pid <= 0i32 { return 0u64 }
+        let hdr: [u8; 12] = [0u8; 12]
+        let off: u64 = 0u64
+        while off < 12u64 {
+            let chunk: [u8; 12] = [0u8; 12]
+            match (try std.os.Libc.read(wake_rd, mut chunk[0..(12u64 - off)])) {
+                .Ok(0i64) => return 0u64,
+                .Ok(n) => {
+                    let k: u64 = 0u64
+                    let nu: u64 = n.to_u64()
+                    while k < nu && off < 12u64 {
+                        hdr[off] = chunk[k]
+                        off += 1u64
+                        k += 1u64
+                    }
+                },
+                .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+                .Err(std.os.Errno { code }) if code == std.os.EAGAIN => watch_sleep_ms(1i32),
+                .Err(_) => return 0u64,
+            }
+        }
+        let main_tid: u64 = hdr[0].to_u64()
+            | (hdr[1].to_u64() << 8u64)
+            | (hdr[2].to_u64() << 16u64)
+            | (hdr[3].to_u64() << 24u64)
+            | (hdr[4].to_u64() << 32u64)
+            | (hdr[5].to_u64() << 40u64)
+            | (hdr[6].to_u64() << 48u64)
+            | (hdr[7].to_u64() << 56u64)
+        let err_wr: i32 = (hdr[8].to_u32()
+            | (hdr[9].to_u32() << 8u32)
+            | (hdr[10].to_u32() << 16u32)
+            | (hdr[11].to_u32() << 24u32)).to_i32()
+        if main_tid == 0u64 || err_wr < 0i32 { return 0u64 }
+        let nfds: std.ffi.CNfds = std.ffi.CNfds.from_u64(1u64)
+        let signaled_err: bool = false
+        let exited: bool = false
+        loop {
+            let wake_st: i32 = wake_pipe_stopped(wake_rd)
+            if wake_st == 1i32 { return 0u64 }
+            if wake_st < 0i32 {
+                watch_signal_failed(err_wr)
+                let _ = PagerSigSym.kill_thread(main_tid, std.os.SIGCHLD)
+                return 0u64
+            }
+            if !signaled_err && !exited {
+                match sink_pid_status(pager_pid) {
+                    .Alive => (),
+                    .PagerExited => exited = true,
+                    .WatcherFailed => {
+                        signaled_err = true
+                        watch_signal_failed(err_wr)
+                    },
+                }
+            }
+            if signaled_err || exited {
+                let _ = PagerSigSym.kill_thread(main_tid, std.os.SIGCHLD)
+            }
+            if signaled_err {
+                watch_sleep_ms(PAGER_POKE_MS)
+                continue
+            }
+            let wait_ms: i32 = if exited { PAGER_POKE_MS } else { PAGER_WAIT_SLICE_MS }
+            let batch: std.os.PollBatch = std.os.poll_batch(wake_rd, std.os.POLLIN)
+            match (try std.os.Libc.poll(mut batch, nfds, wait_ms)) {
+                .Ok(n) if n > 0i32 && (batch.items[0].revents & (std.os.POLLIN | std.os.POLLHUP)) != 0i16 => return 0u64,
+                .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+                .Err(std.os.Errno { code }) if code == std.os.EAGAIN || code == std.os.ENOMEM => watch_sleep_ms(PAGER_POKE_MS),
+                .Err(_) => {
+                    signaled_err = true
+                    watch_signal_failed(err_wr)
+                    let _ = PagerSigSym.kill_thread(main_tid, std.os.SIGCHLD)
+                    watch_sleep_ms(PAGER_POKE_MS)
+                },
+                _ => (),
+            }
+        }
+    }
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service PagerSigSym {
+    @c_symbol("bbat_on_sigchld")
+    fn on_sigchld() -> std.ffi.CFn<fn(i32)>;
+    @c_symbol("bbat_pager_watch")
+    fn pager_watch() -> std.ffi.CFn<fn(u64) -> u64>;
+    fn create(mut tid: u64, attr: Option<std.ffi.Ptr<u8>>, start: std.ffi.CFn<fn(u64) -> u64>, arg: u64) -> i32 = "pthread_create";
+    fn join(tid: u64, ret: Option<std.ffi.Ptr<u8>>) -> i32 = "pthread_join";
+    fn self_id() -> u64 = "pthread_self";
+    fn kill_thread(tid: u64, sig: i32) -> i32 = "pthread_kill";
+    fn sigmask(how: i32, set: std.sys.SigSet, mut old: std.sys.SigSet) -> i32 = "pthread_sigmask";
+}
+
+
+@derive(Copy)
+priv enum SigchldGuard {
+    None,
+    Darwin { saved: std.os.DarwinSigaction, was_blocked: bool },
+    Linux { saved: std.os.LinuxSigaction, was_blocked: bool },
+}
+
+priv fn darwin_sigaction_retry(sig: i32, act: Option<std.os.DarwinSigaction>, mut old: std.os.DarwinSigaction) -> bool needs { std.sys.ProcSys } {
+    if !(std.os.target() is .MacOs) { return false }
+    loop {
+        match (try std.sys.ProcSys.darwin_sigaction(sig, act, mut old)) {
+            .Ok(_) => return true,
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+            .Err(_) => return false,
+        }
+    }
+}
+
+priv fn linux_sigaction_retry(sig: i32, act: Option<std.os.LinuxSigaction>, mut old: std.os.LinuxSigaction) -> bool needs { std.sys.ProcSys } {
+    if !std.os.linux() { return false }
+    loop {
+        match (try std.sys.ProcSys.linux_sigaction(sig, act, mut old)) {
+            .Ok(_) => return true,
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+            .Err(_) => return false,
+        }
+    }
+}
+
+priv fn sigchld_unblock() -> Option<bool> needs { PagerSigSym } {
+    if std.os.target() is .Windows | .Wasm { return .None }
+    let bit: u64 = 1u64 << (std.os.SIGCHLD - 1i32).to_u64()
+    let set: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    set.words[0] = bit
+    let old: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    if PagerSigSym.sigmask(std.os.SIG_UNBLOCK, set, mut old) != 0i32 { return .None }
+    .Some((old.words[0] & bit) != 0u64)
+}
+
+priv fn sigchld_reblock(was_blocked: bool) needs { PagerSigSym } {
+    if !was_blocked || (std.os.target() is .Windows | .Wasm) { return }
+    let set: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    set.words[0] = 1u64 << (std.os.SIGCHLD - 1i32).to_u64()
+    let ignored: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    let _ = PagerSigSym.sigmask(std.sys.SIG_BLOCK, set, mut ignored)
+}
+
+/// On Linux and macOS, when `SIGCHLD` is inherited as `SIG_IGN` or `SA_NOCLDWAIT`, temporarily
+/// installs `SIG_DFL` (flags `0`) so the kernel retains the pager's exit status for `waitpid`
+/// instead of auto-reaping it into `ECHILD`. Returns `None` if querying or updating `sigaction`
+/// fails (distinct from `Some(SigchldGuard.None)` when the current disposition is already usable).
+priv fn sigchld_reset_if_ignored() -> Option<SigchldGuard> needs { std.sys.ProcSys } {
+    if std.os.target() is .MacOs {
+        let cur: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+        if !darwin_sigaction_retry(std.os.SIGCHLD, .None, mut cur) { return .None }
+        if cur.handler != std.os.SIG_IGN && (cur.flags & DARWIN_SA_NOCLDWAIT) == 0i32 { return .Some(SigchldGuard.None) }
+        let dfl: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: std.os.SIG_DFL, mask: 0u32, flags: 0i32 }
+        let saved: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+        if darwin_sigaction_retry(std.os.SIGCHLD, .Some(dfl), mut saved) {
+            return .Some(SigchldGuard.Darwin { saved, was_blocked: false })
+        }
+        return .None
+    } else if std.os.linux() {
+        let cur: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        if !linux_sigaction_retry(std.os.SIGCHLD, .None, mut cur) { return .None }
+        if cur.handler != std.os.SIG_IGN && (cur.flags & LINUX_SA_NOCLDWAIT) == 0i32 { return .Some(SigchldGuard.None) }
+        let dfl: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: std.os.SIG_DFL, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        let saved: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        if linux_sigaction_retry(std.os.SIGCHLD, .Some(dfl), mut saved) {
+            return .Some(SigchldGuard.Linux { saved, was_blocked: false })
+        }
+        return .None
+    }
+    .Some(SigchldGuard.None)
+}
+
+priv fn sigchld_install() -> SigchldGuard needs { std.sys.ProcSys, PagerSigSym } {
+    if std.os.target() is .MacOs {
+        let addr: u64 = std.ffi.CFn.raw(PagerSigSym.on_sigchld())
+        let act: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: addr, mask: 0u32, flags: 0i32 }
+        let saved: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+        if !darwin_sigaction_retry(std.os.SIGCHLD, .Some(act), mut saved) { return SigchldGuard.None }
+        let .Some(was_blocked) = sigchld_unblock() else {
+            let ignored: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+            let _ = darwin_sigaction_retry(std.os.SIGCHLD, .Some(saved), mut ignored)
+            return SigchldGuard.None
+        }
+        return SigchldGuard.Darwin { saved, was_blocked }
+    } else if std.os.linux() {
+        let addr: u64 = std.ffi.CFn.raw(PagerSigSym.on_sigchld())
+        let act: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: addr, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        let saved: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        if !linux_sigaction_retry(std.os.SIGCHLD, .Some(act), mut saved) { return SigchldGuard.None }
+        let .Some(was_blocked) = sigchld_unblock() else {
+            let ignored: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+            let _ = linux_sigaction_retry(std.os.SIGCHLD, .Some(saved), mut ignored)
+            return SigchldGuard.None
+        }
+        return SigchldGuard.Linux { saved, was_blocked }
+    }
+    SigchldGuard.None
+}
+
+priv fn sigchld_restore(guard: SigchldGuard) needs { std.sys.ProcSys, PagerSigSym } {
+    match guard {
+        .Darwin { saved, was_blocked } => if std.os.target() is .MacOs {
+            sigchld_reblock(was_blocked)
+            let ignored: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+            let _ = darwin_sigaction_retry(std.os.SIGCHLD, .Some(saved), mut ignored)
+        },
+        .Linux { saved, was_blocked } => if std.os.linux() {
+            sigchld_reblock(was_blocked)
+            let ignored: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+            let _ = linux_sigaction_retry(std.os.SIGCHLD, .Some(saved), mut ignored)
+        },
+        .None => (),
+    }
+}
+
+priv struct PagerWatchGuard {
+    sigchld: SigchldGuard,
+    pid: i32,
+    tid: u64,
+    wake_rd: i32,
+    wake_wr: i32,
+    err_rd: i32,
+    err_wr: i32,
+}
+
+/// Closes descriptor `raw`, ignoring errors; kept for sibling callers in `apps/bbat/`.
+priv fn close_raw_fd(raw: i32) needs { std.os.Libc } {
+    std.sys.close_raw(raw)
+}
+
+priv fn lift_fd_above_stdio(raw: i32) -> Option<i32> needs { std.os.Libc } {
+    if raw >= 3i32 { return .Some(raw) }
+    if raw < 0i32 || (std.os.target() is .Windows | .Wasm) { return .None }
+    let cmd: i32 = posix_f_dupfd_cloexec()
+    let lifted: Option<i32> = loop {
+        match (try std.os.Libc.fcntl(raw, cmd, 3i32)) {
+            .Ok(nfd) => break .Some(nfd),
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+            .Err(_) => break .None,
+        }
+    }
+    close_raw_fd(raw)
+    lifted
+}
+
+priv fn open_cloexec_pipe() -> Option<std.sys.PipePair> needs { std.sys.ProcSys, std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return .None }
+    let pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    if std.os.linux() {
+        if !(try std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)).is_ok() { return .None }
+    } else {
+        let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
+        let ok: bool = (try std.sys.ProcSys.pipe(mut pair)).is_ok()
+            && (try std.sys.close_on_exec(pair.read)).is_ok()
+            && (try std.sys.close_on_exec(pair.write)).is_ok()
+        std.sys.WatchedSpawn.release(move held)
+        if !ok {
+            close_raw_fd(pair.read)
+            close_raw_fd(pair.write)
+            return .None
+        }
+    }
+    let .Some(rd) = lift_fd_above_stdio(pair.read) else {
+        close_raw_fd(pair.write)
+        return .None
+    }
+    let .Some(wr) = lift_fd_above_stdio(pair.write) else {
+        close_raw_fd(rd)
+        return .None
+    }
+    .Some(std.sys.PipePair { read: rd, write: wr })
+}
+
+priv fn write_all_pipe(fd: i32, data: [u8]) -> bool needs { std.os.Libc } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        match (try std.os.Libc.write(fd, data[off..data.len()])) {
+            .Ok(n) if n > 0i64 => off += n.to_u64(),
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Non-blocking check of the watcher's error pipe: `true` if the watcher reported a fatal error or
+/// the descriptor became unusable, `false` if still healthy (`EAGAIN`).
+priv fn watch_err_signaled(err_rd: i32) -> bool needs { std.os.Libc } {
+    if err_rd < 0i32 || (std.os.target() is .Windows | .Wasm) { return false }
+    let b: [u8; 1] = [0u8; 1]
+    loop {
+        match (try std.os.Libc.read(err_rd, mut b[0..1])) {
+            .Ok(_) => return true,
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+            .Err(std.os.Errno { code }) if code == std.os.EAGAIN => return false,
+            .Err(_) => return true,
+        }
+    }
+}
+
+priv fn fd_same_inode(a: i32, b: i32) -> bool needs { std.sys.Fs } {
+    if a < 0i32 || b < 0i32 { return false }
+    if a == b { return true }
+    let fa: std.os.Fd = std.os.from_raw(a)
+    let sa: Option<std.sys.Stat> = (try std.sys.Fs.stat_fd(fa)).ok()
+    let _ = std.os.into_raw(move fa)
+    let .Some(sta) = sa else { return false }
+    let .Some(id_a) = sta.file_id() else { return false }
+    let fb: std.os.Fd = std.os.from_raw(b)
+    let sb: Option<std.sys.Stat> = (try std.sys.Fs.stat_fd(fb)).ok()
+    let _ = std.os.into_raw(move fb)
+    let .Some(stb) = sb else { return false }
+    stb.file_id() is .Some(id_b) && id_a == id_b
+}
+
+priv fn fd_matches_watch_pipes(raw_fd: i32, watch: Option<PagerWatchGuard>) -> bool needs { std.sys.Fs } {
+    match watch {
+        .Some(w) => fd_same_inode(raw_fd, w.wake_rd)
+            || fd_same_inode(raw_fd, w.wake_wr)
+            || fd_same_inode(raw_fd, w.err_rd)
+            || fd_same_inode(raw_fd, w.err_wr),
+        .None => false,
+    }
+}
+
+/// Installs the non-`SA_RESTART` `SIGCHLD` handler, unblocks `SIGCHLD`, and spawns
+/// `bbat_pager_watch` to poke this thread whenever `pid` exits. Returns `None` (with all acquired
+/// resources rolled back) if any step fails so the caller never enters an unbounded blocking call.
+priv fn pager_watch_start(pid: i32) -> Option<PagerWatchGuard> needs { std.sys.ProcSys, std.os.Libc, PagerSigSym } {
+    if std.os.target() is .Windows | .Wasm || pid <= 0i32 { return .None }
+    let main_tid: u64 = PagerSigSym.self_id()
+    if main_tid == 0u64 { return .None }
+    let sigchld: SigchldGuard = sigchld_install()
+    if sigchld is .None { return .None }
+    let .Some(wake) = open_cloexec_pipe() else {
+        sigchld_restore(sigchld)
+        return .None
+    }
+    let .Some(errp) = open_cloexec_pipe() else {
+        close_raw_fd(wake.write)
+        close_raw_fd(wake.read)
+        sigchld_restore(sigchld)
+        return .None
+    }
+    let nb_ok: bool = (try std.os.fcntl_nonblocking(wake.read, true)).is_ok()
+        && (try std.os.fcntl_nonblocking(errp.read, true)).is_ok()
+        && (try std.os.fcntl_nonblocking(errp.write, true)).is_ok()
+    if !nb_ok {
+        close_raw_fd(errp.write)
+        close_raw_fd(errp.read)
+        close_raw_fd(wake.write)
+        close_raw_fd(wake.read)
+        sigchld_restore(sigchld)
+        return .None
+    }
+    let ew: u32 = errp.write.to_u32()
+    let hdr: [u8; 12] = [
+        (main_tid & 0xFFu64).to_u8(),
+        ((main_tid >> 8u64) & 0xFFu64).to_u8(),
+        ((main_tid >> 16u64) & 0xFFu64).to_u8(),
+        ((main_tid >> 24u64) & 0xFFu64).to_u8(),
+        ((main_tid >> 32u64) & 0xFFu64).to_u8(),
+        ((main_tid >> 40u64) & 0xFFu64).to_u8(),
+        ((main_tid >> 48u64) & 0xFFu64).to_u8(),
+        ((main_tid >> 56u64) & 0xFFu64).to_u8(),
+        (ew & 0xFFu32).to_u8(),
+        ((ew >> 8u32) & 0xFFu32).to_u8(),
+        ((ew >> 16u32) & 0xFFu32).to_u8(),
+        ((ew >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    if !write_all_pipe(wake.write, hdr) {
+        close_raw_fd(errp.write)
+        close_raw_fd(errp.read)
+        close_raw_fd(wake.write)
+        close_raw_fd(wake.read)
+        sigchld_restore(sigchld)
+        return .None
+    }
+    let packed: u64 = (wake.read.to_u64() << 32u64) | pid.to_u64()
+    let tid: u64 = 0u64
+    if PagerSigSym.create(mut tid, Option.None, PagerSigSym.pager_watch(), packed) != 0i32 {
+        close_raw_fd(errp.write)
+        close_raw_fd(errp.read)
+        close_raw_fd(wake.write)
+        close_raw_fd(wake.read)
+        sigchld_restore(sigchld)
+        return .None
+    }
+    .Some(PagerWatchGuard { sigchld, pid, tid, wake_rd: wake.read, wake_wr: wake.write, err_rd: errp.read, err_wr: errp.write })
+}
+
+/// Signals `bbat_pager_watch` to stop, joins it, closes its pipes, and restores `SIGCHLD`.
+priv fn pager_watch_stop(move g: PagerWatchGuard) needs { std.sys.ProcSys, std.os.Libc, PagerSigSym } {
+    let PagerWatchGuard { sigchld, pid: _, tid, wake_rd, wake_wr, err_rd, err_wr } = move g
+    if !(std.os.target() is .Windows | .Wasm) {
+        let stop_byte: [u8; 1] = [1u8]
+        let _ = write_all_pipe(wake_wr, stop_byte)
+        close_raw_fd(wake_wr)
+        let _ = PagerSigSym.join(tid, Option.None)
+        close_raw_fd(wake_rd)
+        close_raw_fd(err_wr)
+        close_raw_fd(err_rd)
+        sigchld_restore(sigchld)
+    }
+}
+
+priv fn pager_watch_stop_opt(move opt: Option<PagerWatchGuard>) needs { std.sys.ProcSys, std.os.Libc, PagerSigSym } {
+    match move opt {
+        .Some(g) => pager_watch_stop(move g),
+        .None => (),
+    }
+}
+
+priv fn sink_pager_pid(sink: OutSink) -> Option<i32> {
+    if !(sink.target is OutTarget.Pager) { return .None }
+    match sink.pager {
+        .Some(c) => .Some(c.pid().to_i32()),
+        .None => .None,
+    }
+}
+
+priv fn sink_pid_status(pid: i32) -> WatchCheck needs { std.sys.ProcSys } {
+    let peeked: Result<Option<std.sys.Exit>, std.sys.IoError> = try { std.sys.peek_child_exit(pid)? }
+    match peeked {
+        .Ok(.Some(_)) => WatchCheck.PagerExited,
+        .Ok(.None) => WatchCheck.Alive,
+        // POSIX auto-reaps children when SIGCHLD is SIG_IGN/SA_NOCLDWAIT, leaving waitid with ECHILD.
+        .Err(std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. }) if code == std.os.ECHILD => WatchCheck.PagerExited,
+        .Err(_) => WatchCheck.WatcherFailed,
+    }
+}
+
+priv fn sink_pid_exited(pid: i32) -> bool needs { std.sys.ProcSys } {
+    sink_pid_status(pid) is WatchCheck.PagerExited
+}
+
+
+/// Whether `sink`'s pager child has already exited (non-reaping probe).
+priv fn sink_pager_exited(sink: OutSink) -> bool needs { std.sys.ProcSys } {
+    if !(sink.target is OutTarget.Pager) || (std.os.target() is .Windows | .Wasm) { return false }
+    match sink_pager_pid(sink) {
+        .Some(pid) => pid > 0i32 && sink_pid_exited(pid),
+        .None => true,
+    }
+}
+
+/// `held`, moved: a take out of a place its caller then refills, concrete so the answer comes
+/// back owned rather than borrowed from the `mut` argument.
+priv fn sink_moved_pager(move held: Option<std.sys.PipeChild>) -> Option<std.sys.PipeChild> {
+    held
+}
+
+/// Takes the pager out of `held`, leaving `None` there, so the caller owns the running child
+/// while it writes and can put it back afterwards.
+priv fn sink_take_pager(mut held: Option<std.sys.PipeChild>) -> Option<std.sys.PipeChild> {
+    let out: Option<std.sys.PipeChild> = sink_moved_pager(move held)
+    held = Option.None
+    out
+}
+
+/// Replaces `held` with `Some(child)`, consuming any previous linear value first.
+priv fn sink_put_pager(mut held: Option<std.sys.PipeChild>, move child: std.sys.PipeChild) needs { std.sys.Process } {
+    let old: Option<std.sys.PipeChild> = sink_moved_pager(move held)
+    match old {
+        .Some(c) => c.abort(),
+        .None => (),
+    }
+    held = Option.Some(child)
+}
+
+/// `SinkErr` for a failed write: a gone reader is `BrokenPipe`, everything else is `Io`.
+priv fn sink_err(kind: std.sys.IoKind) -> SinkErr {
+    match kind {
+        std.sys.IoKind.BrokenPipe => SinkErr.BrokenPipe,
+        _ => SinkErr.Io,
+    }
+}
+
+/// Writes `bytes` to standard output, mapping a failed write to `SinkErr`.
+priv fn sink_write_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { SinkErr } {
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Stdio.write_out(bytes)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    if failed is .Some(e) { fail sink_err(e.kind) }
+}
+
+/// Writes `bytes` into the running pager's `stdin`, returning the child to the sink so the next
+/// chunk reuses it. On any write error the child stays parked in `sink.pager` so `sink_close`
+/// handles it after `bbat_pager_watch` is joined: `BrokenPipe` reaps gracefully, while other errors
+/// mark `needs_abort` so `sink_close` aborts it without racing `waitid` against `waitpid`.
+priv fn sink_write_pager(mut sink: OutSink, bytes: [u8]) needs { std.sys.Process } fails { SinkErr } {
+    if sink.needs_abort { fail SinkErr.Io }
+    let held: Option<std.sys.PipeChild> = sink_take_pager(mut sink.pager)
+    let child: std.sys.PipeChild = match held {
+        .Some(c) => c,
+        .None => fail SinkErr.Io,
+    }
+    let failed: Option<std.sys.IoError> = try {
+        child.write_all(bytes)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    match failed {
+        .Some(e) => {
+            if !(e.kind is std.sys.IoKind.BrokenPipe) {
+                sink.needs_abort = true
+            }
+            sink_put_pager(mut sink.pager, move child)
+            fail sink_err(e.kind)
+        },
+        .None => {
+            sink_put_pager(mut sink.pager, move child)
+        },
+    }
+}
+
+/// Appends `bytes` into a probe sink's bounded buffer, failing `ProbeOverflow` past `IO_BUF_CAP`.
+priv fn sink_write_probe(mut sink: OutSink, bytes: [u8]) fails { SinkErr } {
+    let buf: std.bytes.Bytes = match std.mem.replace(mut sink.probe, Option.None) {
+        .Some(b) => b,
+        .None => std.bytes.Bytes.new(),
+    }
+    if bytes.len() > IO_BUF_CAP || buf.len() > IO_BUF_CAP - bytes.len() {
+        let _ = std.mem.replace(mut sink.probe, Option.Some(move buf))
+        fail SinkErr.ProbeOverflow
+    }
+    buf.push_bytes(bytes)
+    let _ = std.mem.replace(mut sink.probe, Option.Some(move buf))
+}
+
+/// Writes all of `bytes` to the sink. An empty write is not a write at all, so a flush of an
+/// empty buffer costs nothing.
+pub fn sink_write(mut sink: OutSink, bytes: [u8]) needs { std.sys.Stdio, std.sys.Process } fails { SinkErr } {
+    if bytes.len() == 0u64 {
+        return
+    }
+    match sink.target {
+        .Pager => sink_write_pager(mut sink, bytes)?,
+        .Probe => sink_write_probe(mut sink, bytes)?,
+        .Stdout => sink_write_stdout(bytes)?,
+    }
+}
+
+/// Writes whatever `buf` holds and empties it, so a caller's render buffer is flushed and reused
+/// with no copy and no allocation.
+pub fn sink_flush_buf(mut sink: OutSink, mut buf: std.bytes.Bytes) needs { std.sys.Stdio, std.sys.Process } fails { SinkErr } {
+    if buf.len() > 0u64 {
+        sink_write(mut sink, buf.view_of())?
+        buf.clear()
+    }
+}
+
+/// Gives the sink back: a live pager gets its `stdin` closed and is reaped here before the `SIGINT`
+/// watcher is released. Returns `true` for exit code `0` (including an early `less` quit) or
+/// `SIGPIPE` termination (downstream pipe closed), and `false` for non-zero exit codes, other
+/// signals, `Exit.Unknown`, or wait errors. A sink writing straight out owns nothing to close.
+pub fn sink_close(move sink: OutSink) -> bool needs { std.sys.Process, std.sys.Signals } {
+    let OutSink { target: _, pager, sigint, probe: _, needs_abort } = move sink
+    let ok: bool = match move pager {
+        .Some(child) => if needs_abort {
+            child.abort()
+            false
+        } else {
+            try {
+                match child.close_exit()? {
+                    std.sys.Exit.Code { code: 0 } => true,
+                    std.sys.Exit.Signal { number } => number.to_i32() == std.sys.SIGPIPE,
+                    _ => false,
+                }
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+        .None => !needs_abort,
+    }
+    sink_close_sigint(move sigint)
+    ok
+}
+
+/// `true` when the pager setting is present but blank: `--pager ""` or `BAT_PAGER=""`. That is
+/// `bat`'s way of saying "page with nothing", so the run neither pages nor starts a process.
+pub fn pager_is_blank(spec: Option<str>) -> bool {
+    match spec {
+        .Some(s) => s.trim().len() == 0u64,
+        .None => false,
+    }
+}
+
+/// The pager `--pager` asks for, resolved on `PATH` (so a missing pager is a clean `None`, not a
+/// failed spawn), inheriting the caller's `stdout` and `stderr` so interactive pagers write to the
+/// terminal (or any explicit redirection) instead of reopening `/dev/tty`.
+priv fn pager_command(spec: Option<str>) -> Option<std.sys.Command> needs { std.sys.Env, std.sys.Fs } {
+    if pager_is_blank(spec) {
+        return .None
+    }
+    if std.os.windows() {
+        // The default pager is POSIX `less`; leave Windows writing straight to stdout.
+        return .None
+    }
+    let raw: str = match spec {
+        .Some(s) => s,
+        .None => DEFAULT_PAGER,
+    }
+    let words: Vec<str> = std.text.split_whitespace(raw)
+    let head: str = words[0]
+    let found: Option<str> = std.sys.which(head, std.sys.WhichMode.BinaryOnly)
+    let program: str = match found {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let cmd: std.sys.Command = std.sys.command(program)
+    for k in 1..words.len() {
+        cmd.args.push(words[k].clone())
+    }
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    Option.Some(cmd)
+}
+
+/// Converts a resolved pager `Command` into a `RawCommand` for `std.sys.spawn_stdin_raw`,
+/// forwarding `program` and `args` (`pager_spawn_options` forwards `stdout` and `stderr`
+/// separately; `cwd` and `env` stay inherited).
+priv fn pager_raw_command(cmd: std.sys.Command) -> std.sys.RawCommand {
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(cmd.args.len() + 1u64)
+    let prog: std.bytes.Bytes = std.bytes.Bytes.new()
+    prog.push_str(cmd.program)
+    argv.push(move prog)
+    for k in 0..cmd.args.len() {
+        let arg: std.bytes.Bytes = std.bytes.Bytes.new()
+        arg.push_str(cmd.args[k])
+        argv.push(move arg)
+    }
+    std.sys.RawCommand.new(move argv)
+}
+
+/// Spawn options for the pager child: keep `own_group: false` so an interactive pager such as
+/// `less` stays in the caller's foreground process group instead of stopping with `SIGTTIN` when
+/// reading keyboard input from `/dev/tty`. `main` installs `std.sys.ignore_sigpipe_scoped()`, so
+/// `WatchedSpawn` restores `SIGPIPE` to `SIG_DFL` in the child whenever `bbat` installed `SIG_IGN`
+/// (while preserving a caller-inherited `SIG_IGN`).
+priv fn pager_spawn_options(cmd: std.sys.Command) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: cmd.stdout.clone(),
+        stderr: cmd.stderr.clone(),
+        own_group: false,
+        reset_sigpipe: false,
+    }
+}
+
+/// Opens the pager `pager_cmd` names (or `less` by default) and returns a sink feeding it. A
+/// pager that cannot be found, or whose spawn fails, falls back to plain standard output, so
+/// `bbat` still prints everything it was asked to.
+pub fn sink_open_pager(pager_cmd: Option<str>) -> OutSink needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Fs } {
+    let built: Option<std.sys.Command> = pager_command(pager_cmd)
+    let cmd: std.sys.Command = match built {
+        .Some(c) => c,
+        .None => return sink_stdout(),
+    }
+    let sigint: Option<std.sys.SignalWatcher> = if std.os.target() is .Windows | .Wasm {
+        Option.None
+    } else {
+        match (try std.sys.Signals.open([std.sys.Signal.Int])) {
+            .Ok(w) => Option.Some(w),
+            .Err(_) => return sink_stdout(),
+        }
+    }
+    let started: Option<std.sys.PipeChild> = try {
+        let raw: std.sys.RawCommand = pager_raw_command(cmd)
+        let opts: std.sys.SpawnOptions = pager_spawn_options(cmd)
+        let child: std.sys.PipeChild = std.sys.spawn_stdin_raw(raw, opts)?
+        Option.Some(child)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match move started {
+        .Some(child) => OutSink { target: OutTarget.Pager, pager: Option.Some(child), sigint, probe: Option.None, needs_abort: false },
+        .None => {
+            sink_close_sigint(move sigint)
+            sink_stdout()
+        },
+    }
+}
+
+/// The terminal width descriptor `raw` reports (`TIOCGWINSZ`), or `0` when it is no terminal.
+/// The descriptor is adopted as a linear `Fd` only to ask and handed straight back, so `0`, `1`
+/// and `2` are never closed here.
+priv fn fd_width(raw: i32) -> u64 needs { std.sys.Tty } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+    match size {
+        .Some(ws) => if ws.cols > 0u16 { ws.cols.to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+}
+
+/// The width of whichever standard descriptor is a terminal, in that order: a `bbat` piped into
+/// a pager still lays its output out for the terminal behind it.
+priv fn tty_width() -> u64 needs { std.sys.Tty } {
+    let first: u64 = fd_width(1)
+    if first > 0u64 {
+        return first
+    }
+    let second: u64 = fd_width(2)
+    if second > 0u64 {
+        return second
+    }
+    fd_width(0)
+}
+
+/// `COLUMNS` as a width, or the fallback when it is unset, not a number, or zero.
+priv fn env_width() -> u64 needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var("COLUMNS") ?? ""
+    let parsed: Option<u64> = try std.text.parse_u64(raw)
+    match parsed {
+        .Some(w) => if w > 0u64 { w } else { FALLBACK_TERM_WIDTH },
+        .None => FALLBACK_TERM_WIDTH,
+    }
+}
+
+/// An explicit true-color hint overrides a generic TERM such as xterm-256color.
+pub fn detect_color_depth(stdout_tty: bool) -> ColorDepth needs { std.sys.Env } {
+    let colorterm = std.sys.Env.var("COLORTERM") ?? ""
+    if colorterm.contains("truecolor") || colorterm.contains("24bit") { return .TrueColor }
+    let term = std.sys.Env.var("TERM") ?? ""
+    if term == "dumb" { return .Ansi16 }
+    if term.contains("truecolor") || term.contains("24bit") { return .TrueColor }
+    if term.contains("256color") { return .Ansi256 }
+    if term.len() == 0u64 && !stdout_tty {
+        return ColorDepth.Ansi256
+    }
+    ColorDepth.TrueColor
+}
+
+/// The terminals and color depth `bbat` started with, resolved once at startup.
+pub fn detect_term_env() -> TermEnv needs { std.sys.Stdio, std.sys.Tty, std.sys.Env } {
+    let out_tty: bool = std.sys.Stdio.is_tty(1)
+    let tty_cols: u64 = tty_width()
+    let width: u64 = if tty_cols > 0u64 { tty_cols } else { env_width() }
+    let depth: ColorDepth = detect_color_depth(out_tty)
+    TermEnv { stdout_tty: out_tty, width: width, color_depth: depth }
+}
+
+/// `w`, clamped to `1..=MAX_TERMINAL_WIDTH` so nothing renders into a zero-width or runaway terminal.
+pub fn clamp_width(w: u64) -> u64 {
+    if w < 1u64 { 1u64 } else if w > MAX_TERMINAL_WIDTH { MAX_TERMINAL_WIDTH } else { w }
+}
+
+/// `base` shifted by `delta` columns, saturating at `0` below and `MAX_TERMINAL_WIDTH` above.
+pub fn adjust_width(base: u64, delta: i64) -> u64 {
+    if delta > 0i64 {
+        let up: u64 = delta.to_u64()
+        if up > MAX_TERMINAL_WIDTH || base > MAX_TERMINAL_WIDTH - up {
+            MAX_TERMINAL_WIDTH
+        } else {
+            base + up
+        }
+    } else if delta < 0i64 {
+        if delta == std.i64.MIN {
+            return 0u64
+        }
+        let down: u64 = (0i64 - delta).to_u64()
+        if down >= base { 0u64 } else { base - down }
+    } else {
+        base
+    }
+}
+
+/// The render width `cfg` asks for: an explicit `--terminal-width`, the width of the terminal
+/// shifted by a `+N`/`-N` delta, or the terminal's own width.
+pub fn resolve_width(env: TermEnv, cfg: Config) -> u64 {
+    match cfg.terminal_width {
+        .Some(w) => clamp_width(w),
+        .None => clamp_width(adjust_width(env.width, cfg.terminal_width_delta)),
+    }
+}
+
+/// Whether this run pages: always, never, or (on `auto`) only when standard output is a terminal
+/// and the user did not ask for plain output twice (`-p -p` is `bat`'s way of saying no pager).
+/// A blank pager setting outranks all three: paging with an empty command is not paging.
+pub fn should_page(cfg: Config, env: TermEnv) -> bool {
+    if pager_is_blank(cfg.pager) { return false }
+    match cfg.paging {
+        .Always => true,
+        .Never => false,
+        .Auto => env.stdout_tty && cfg.plain_count < 2u8,
+    }
+}

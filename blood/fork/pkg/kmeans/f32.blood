@@ -1,0 +1,914 @@
+/// The `f32` half of a fit: centroid layout, distance kernels, inits, Lloyd and mini-batch.
+namespace kmeans
+
+/// Centroids as the `f32` kernels read them, narrowed from the `f64` copy the fit keeps: `rows` row-major for wide rows, plus `cols`
+/// (feature-major, `k` padded to `kp` with `+inf`) when narrow rows compare four centroids per
+/// vector instead.
+priv struct Cent32 {
+    priv k: u64
+    priv d: u64
+    priv rows: Vec<f32>
+    priv cols: Vec<f32>
+    priv kp: u64
+    priv metric: Metric
+    priv pad: u64
+    priv screen: Vec<f32> = []
+    priv guard: f32 = 0.0
+    priv radii: Vec<f32>
+}
+
+priv fn cent32_from(
+    rows: [f64], k: u64, d: u64, metric: Metric, iteration: u64,
+) -> Cent32 fails { Error } {
+    let CentLayout { expected, kp, col_len, hist } = check_cent_layout(rows.len(), k, d, metric, NARROW_DIMS_F32)?
+    let narrowed: Vec<f32> = Vec.with_capacity(expected)
+    for v in rows {
+        let fv = v.to_f32()
+        if !fv.is_finite() { fail Error.Overflow { iteration } }
+        narrowed.push(fv)
+    }
+    let cols: Vec<f32> = Vec.filled(col_len, std.f32.INFINITY)
+    if kp > 0 && d > 0 {
+        for c in 0..k {
+            // The histogram kernel reads each centroid's running sums, built in the sample precision.
+            let run: f32 = 0.0
+            for j in 0..d {
+                let v = narrowed[c * d + j]
+                if hist {
+                    run += v
+                    if !run.is_finite() { fail Error.Overflow { iteration } }
+                }
+                cols[((c / 4) * d + j) * 4 + c % 4] = if hist { run } else { v }
+            }
+        }
+    }
+    Cent32 { k, d, rows: narrowed, cols, kp, metric, radii: [], pad: hist_pad(metric, d) }
+}
+
+@overflow(wrap)
+priv fn pack_cols8_f32(rows: [f32], k: u64, d: u64) -> Vec<f32> {
+    if d == 0 || k > std.u64.MAX - 7 { return [] }
+    let kp8 = (k + 7) & ~7u64; let out: Vec<f32> = Vec.filled(kp8 * d, std.f32.INFINITY); let dst = out.view_of_mut()
+    assert rows.len() >= k * d && dst.len() >= kp8 * d
+    for c in 0..k {
+        let base = (c >> 3) * d * 8 + (c & 7); let ro = c * d
+        for j in 0..d { dst[base + (j << 3)] = rows[ro + j] }
+    }
+    out
+}
+
+/// `t * t + s` rounded once, as the vector kernels' `fma` lanes round it.
+@inline(always)
+priv fn fma_sq_f32(t: f32, s: f32) -> f32 {
+    std.f32.fma(t, t, s)
+}
+
+/// `f32` rows at most this wide use the feature-major (`cols`) kernel (measured on M4 Pro with
+/// two-chain column groups: columns win to 32 features).
+priv const NARROW_DIMS_F32: u64 = 32
+
+/// Squared Euclidean distance, eight features per step in eight lanes, the lanes summed in order,
+/// then one half-width step and the scalar tail: [[four_distances]]'s order for one centroid.
+@inline(always)
+priv fn sq_f32(xr: [f32], cr: [f32]) -> f32 requires cr.len() == xr.len() {
+    let d = xr.len()
+    let w = d / 8 * 8
+    let acc = std.simd.f32x8.splat(0.0)
+    let j: u64 = 0
+    while j < w {
+        let t = std.simd.f32x8.load_slice(xr, j) - std.simd.f32x8.load_slice(cr, j)
+        acc = t.fma(t, acc)
+        j += 8
+    }
+    let s = acc.reduce_add()
+    if j + 4 <= d {
+        let t = std.simd.f32x4.load_slice(xr, j) - std.simd.f32x4.load_slice(cr, j)
+        s += (t * t).reduce_add()
+        j += 4
+    }
+    while j < d {
+        let t = xr[j] - cr[j]
+        s += t * t
+        j += 1
+    }
+    s
+}
+
+/// Four independent distances. For a search the sample slices alias and LLVM
+/// shares their loads. For a verified panel each sample has its own winner.
+@inline(always)
+priv fn four_distances(xr: [f32], x1: [f32], x2: [f32], x3: [f32], r0: [f32], r1: [f32], r2: [f32], r3: [f32]) -> [f32; 4]
+requires x1.len() == xr.len() && x2.len() == xr.len() && x3.len() == xr.len() &&
+    r0.len() == xr.len() && r1.len() == xr.len() && r2.len() == xr.len() && r3.len() == xr.len() {
+    let d = xr.len()
+    let w = d / 8 * 8
+    let a0 = std.simd.f32x8.splat(0.0)
+    let a1 = a0
+    let a2 = a0
+    let a3 = a0
+    let j: u64 = 0
+    while j < w {
+        let xv = std.simd.f32x8.load_slice(xr, j)
+        let t0 = xv - std.simd.f32x8.load_slice(r0, j)
+        let t1 = std.simd.f32x8.load_slice(x1, j) - std.simd.f32x8.load_slice(r1, j)
+        let t2 = std.simd.f32x8.load_slice(x2, j) - std.simd.f32x8.load_slice(r2, j)
+        let t3 = std.simd.f32x8.load_slice(x3, j) - std.simd.f32x8.load_slice(r3, j)
+        a0 = t0.fma(t0, a0)
+        a1 = t1.fma(t1, a1)
+        a2 = t2.fma(t2, a2)
+        a3 = t3.fma(t3, a3)
+        j += 8
+    }
+    let s0 = a0.reduce_add()
+    let s1 = a1.reduce_add()
+    let s2 = a2.reduce_add()
+    let s3 = a3.reduce_add()
+    if j + 4 <= d {
+        let xv = std.simd.f32x4.load_slice(xr, j)
+        let t0 = xv - std.simd.f32x4.load_slice(r0, j)
+        let t1 = std.simd.f32x4.load_slice(x1, j) - std.simd.f32x4.load_slice(r1, j)
+        let t2 = std.simd.f32x4.load_slice(x2, j) - std.simd.f32x4.load_slice(r2, j)
+        let t3 = std.simd.f32x4.load_slice(x3, j) - std.simd.f32x4.load_slice(r3, j)
+        s0 += (t0 * t0).reduce_add()
+        s1 += (t1 * t1).reduce_add()
+        s2 += (t2 * t2).reduce_add()
+        s3 += (t3 * t3).reduce_add()
+        j += 4
+    }
+    while j < d {
+        let x = xr[j]
+        let t0 = x - r0[j]
+        let t1 = x1[j] - r1[j]
+        let t2 = x2[j] - r2[j]
+        let t3 = x3[j] - r3[j]
+        s0 += t0 * t0
+        s1 += t1 * t1
+        s2 += t2 * t2
+        s3 += t3 * t3
+        j += 1
+    }
+    [s0, s1, s2, s3]
+}
+
+/// Squared Euclidean distance with even and odd features summed apart, then added:
+/// [[near_cols_f32]]'s order.
+@inline(always)
+priv fn sq_seq_f32(xr: [f32], cr: [f32]) -> f32 requires cr.len() == xr.len() {
+    let d = xr.len()
+    let even: f32 = 0.0
+    let odd: f32 = 0.0
+    let j: u64 = 0
+    while j + 2 <= d {
+        even = fma_sq_f32(xr[j] - cr[j], even)
+        odd = fma_sq_f32(xr[j + 1] - cr[j + 1], odd)
+        j += 2
+    }
+    if j < d { even = fma_sq_f32(xr[j] - cr[j], even) }
+    even + odd
+}
+
+@inline(always)
+priv fn sq_seq_4x1_f32(x0: [f32], x1: [f32], x2: [f32], x3: [f32], cr: [f32]) -> [f32; 4]
+requires x1.len() == x0.len() && x2.len() == x0.len() && x3.len() == x0.len() && cr.len() == x0.len() {
+    let d = x0.len(); let even = std.simd.f32x4.splat(0.0f32); let odd = even; let j: u64 = 0
+    while j + 2 <= d {
+        let te = std.simd.f32x4.from_array([x0[j], x1[j], x2[j], x3[j]]) - std.simd.f32x4.splat(cr[j])
+        let to = std.simd.f32x4.from_array([x0[j + 1], x1[j + 1], x2[j + 1], x3[j + 1]]) - std.simd.f32x4.splat(cr[j + 1])
+        even = te.fma(te, even); odd = to.fma(to, odd); j += 2
+    }
+    if j < d { let te = std.simd.f32x4.from_array([x0[j], x1[j], x2[j], x3[j]]) - std.simd.f32x4.splat(cr[j]); even = te.fma(te, even) }
+    (even + odd).to_array()
+}
+
+/// Cumulative L1 distance, with the last difference counted `pad` more times.
+@inline
+priv fn hist_f32(xr: [f32], cr: [f32], pad: u64) -> f32 {
+    let ca: f32 = 0.0
+    let cb: f32 = 0.0
+    let total: f32 = 0.0
+    for j in 0..xr.len() {
+        ca += xr[j]
+        cb += cr[j]
+        total += (ca - cb).abs()
+    }
+    for _ in 0..pad { total += (ca - cb).abs() }
+    total
+}
+
+/// The distance from row `xr` to centroid `ci`, computed exactly as the nearest search computes it.
+@inline
+priv fn dist_f32(xr: [f32], c: Cent32, ci: u64) -> f32 {
+    let cr = c.rows.view_of()[ci * c.d..(ci + 1) * c.d]
+    match c.metric {
+        .Euclidean => if c.kp > 0 { sq_seq_f32(xr, cr) } else { sq_f32(xr, cr) },
+        .Histogram { .. } => hist_f32(xr, cr, c.pad),
+    }
+}
+
+/// The nearest centroid to `xr` and its distance; the lowest index wins a tie.
+@inline
+priv fn nearest_f32(xr: [f32], c: Cent32) -> (u32, f32) {
+    if c.metric is .Histogram { .. } { return near_hist_f32(xr, c) }
+    if c.kp > 0 { return near_cols_f32(xr, c) }
+    near_rows_f32(xr, c)
+}
+
+/// Wide rows: four centroids per pass over the row.
+@overflow(wrap)
+priv fn near_rows_f32(xr: [f32], c: Cent32) -> (u32, f32) {
+    let d = c.d; let cs = c.rows.view_of(); assert xr.len() == d && cs.len() >= c.k * d
+    if d == 0 { return (0u32, if c.k > 0 { 0.0f32 } else { std.f32.INFINITY }) }
+    let best: u64 = 0; let bd = std.f32.INFINITY; let g: u64 = 0; let off: u64 = 0
+    while c.k - g >= 4 {
+        let ds = four_distances(xr, xr, xr, xr, cs[off..off + d], cs[off + d..off + d * 2], cs[off + d * 2..off + d * 3], cs[off + d * 3..off + d * 4])
+        for q in 0u64..4u64 { if ds[q] < bd { bd = ds[q]; best = g + q } }
+        g += 4; off += d << 2
+    }
+    while g < c.k { let dd = sq_f32(xr, cs[off..off + d]); if dd < bd { bd = dd; best = g }; g += 1; off += d }
+    (best.to_u32(), bd)
+}
+
+/// Squared distances from `xr` to the four centroids of one feature-major group (`g[j * 4 + q]`
+/// is centroid `q`'s feature `j`): even and odd features in separate chains, then added.
+@inline(always)
+priv fn sq_cols4_f32(xr: [f32], g: [f32]) -> simd<f32, 4> requires g.len() == 4 * xr.len() {
+    let d = xr.len()
+    let even = std.simd.f32x4.splat(0.0)
+    let odd = even
+    let j: u64 = 0
+    while j + 2 <= d {
+        let t0 = std.simd.f32x4.splat(xr[j]) - std.simd.f32x4.load_slice(g, j * 4)
+        let t1 = std.simd.f32x4.splat(xr[j + 1]) - std.simd.f32x4.load_slice(g, j * 4 + 4)
+        even = t0.fma(t0, even)
+        odd = t1.fma(t1, odd)
+        j += 2
+    }
+    if j < d {
+        let t0 = std.simd.f32x4.splat(xr[j]) - std.simd.f32x4.load_slice(g, j * 4)
+        even = t0.fma(t0, even)
+    }
+    even + odd
+}
+
+/// [[sq_cols4_f32]] for two groups at once, sharing each broadcast of the row.
+@inline(always)
+priv fn sq_cols8_f32(xr: [f32], g: [f32], h: [f32]) -> (simd<f32, 4>, simd<f32, 4>) requires g.len() == 4 * xr.len() && h.len() == 4 * xr.len() {
+    let d = xr.len()
+    let ge = std.simd.f32x4.splat(0.0)
+    let go = ge
+    let he = ge
+    let ho = ge
+    let j: u64 = 0
+    while j + 2 <= d {
+        let x0 = std.simd.f32x4.splat(xr[j])
+        let x1 = std.simd.f32x4.splat(xr[j + 1])
+        let a0 = x0 - std.simd.f32x4.load_slice(g, j * 4)
+        let a1 = x1 - std.simd.f32x4.load_slice(g, j * 4 + 4)
+        let b0 = x0 - std.simd.f32x4.load_slice(h, j * 4)
+        let b1 = x1 - std.simd.f32x4.load_slice(h, j * 4 + 4)
+        ge = a0.fma(a0, ge)
+        go = a1.fma(a1, go)
+        he = b0.fma(b0, he)
+        ho = b1.fma(b1, ho)
+        j += 2
+    }
+    if j < d {
+        let x0 = std.simd.f32x4.splat(xr[j])
+        let a0 = x0 - std.simd.f32x4.load_slice(g, j * 4)
+        let b0 = x0 - std.simd.f32x4.load_slice(h, j * 4)
+        ge = a0.fma(a0, ge)
+        he = b0.fma(b0, he)
+    }
+    (ge + go, he + ho)
+}
+
+@inline(always) @overflow(wrap)
+priv fn argmin_f32x8(bv: simd<f32, 8>, bg: simd<i32, 8>) -> (u32, f32) {
+    let va = bv.to_array(); let ga = bg.to_array()
+    let k0 = (va[0].to_bits().to_u64() << 32) | (ga[0].to_u32().to_u64() << 3); let k1 = (va[1].to_bits().to_u64() << 32) | ((ga[1].to_u32().to_u64() << 3) | 1)
+    let k2 = (va[2].to_bits().to_u64() << 32) | ((ga[2].to_u32().to_u64() << 3) | 2); let k3 = (va[3].to_bits().to_u64() << 32) | ((ga[3].to_u32().to_u64() << 3) | 3)
+    let k4 = (va[4].to_bits().to_u64() << 32) | ((ga[4].to_u32().to_u64() << 3) | 4); let k5 = (va[5].to_bits().to_u64() << 32) | ((ga[5].to_u32().to_u64() << 3) | 5)
+    let k6 = (va[6].to_bits().to_u64() << 32) | ((ga[6].to_u32().to_u64() << 3) | 6); let k7 = (va[7].to_bits().to_u64() << 32) | ((ga[7].to_u32().to_u64() << 3) | 7)
+    let m0 = if k0 < k1 { k0 } else { k1 }; let m1 = if k2 < k3 { k2 } else { k3 }; let m2 = if k4 < k5 { k4 } else { k5 }; let m3 = if k6 < k7 { k6 } else { k7 }
+    let l0 = if m0 < m1 { m0 } else { m1 }; let l1 = if m2 < m3 { m2 } else { m3 }; let bk = if l0 < l1 { l0 } else { l1 }
+    ((bk & 0xffff_ffffu64).to_u32(), std.f32.from_bits((bk >> 32).to_u32()))
+}
+
+@inline(always) @overflow(wrap)
+priv fn argmin_f32x4(bv: simd<f32, 4>, bg: simd<u32, 4>) -> (u32, f32) {
+    let va = bv.to_array(); let ga = bg.to_array()
+    let k0 = (va[0].to_bits().to_u64() << 32) | ga[0].to_u64(); let k1 = (va[1].to_bits().to_u64() << 32) | (ga[1].to_u64() + 1)
+    let k2 = (va[2].to_bits().to_u64() << 32) | (ga[2].to_u64() + 2); let k3 = (va[3].to_bits().to_u64() << 32) | (ga[3].to_u64() + 3)
+    let m0 = if k0 < k1 { k0 } else { k1 }; let m1 = if k2 < k3 { k2 } else { k3 }; let bk = if m0 < m1 { m0 } else { m1 }
+    ((bk & 0xffff_ffffu64).to_u32(), std.f32.from_bits((bk >> 32).to_u32()))
+}
+
+/// Narrow rows: each feature broadcast against four centroids' values for that feature.
+@overflow(wrap)
+priv fn near_cols_f32(xr: [f32], c: Cent32) -> (u32, f32) {
+    let d = xr.len(); let ct = c.cols.view_of(); let kp = c.kp; assert ct.len() >= kp * d
+    if d == 0 { return (0u32, if kp > 0 { 0.0f32 } else { std.f32.INFINITY }) }
+    let bv = std.simd.f32x4.splat(std.f32.INFINITY); let bg = std.simd.u32x4.splat(0u32); let g: u64 = 0; let off: u64 = 0; let step = d << 2
+    while kp - g >= 8 {
+        let (va, vb) = sq_cols8_f32(xr, ct[off..off + step], ct[off + step..off + step * 2])
+        let ma = va < bv; bv = std.simd.f32x4.select(ma, va, bv); bg = std.simd.u32x4.select(ma, std.simd.u32x4.splat(g.to_u32()), bg)
+        let mb = vb < bv; bv = std.simd.f32x4.select(mb, vb, bv); bg = std.simd.u32x4.select(mb, std.simd.u32x4.splat((g + 4).to_u32()), bg)
+        g += 8; off += step * 2
+    }
+    if g < kp { let va = sq_cols4_f32(xr, ct[off..off + step]); let ma = va < bv; bv = std.simd.f32x4.select(ma, va, bv); bg = std.simd.u32x4.select(ma, std.simd.u32x4.splat(g.to_u32()), bg) }
+    argmin_f32x4(bv, bg)
+}
+
+@inline(always)
+priv fn sq_cols8_grp_f32(xr: [f32], g: [f32]) -> simd<f32, 8> requires g.len() == 8 * xr.len() {
+    let d = xr.len(); let ev = std.simd.f32x8.splat(0.0f32); let od = ev; let j: u64 = 0
+    while j + 2 <= d {
+        let t0 = std.simd.f32x8.splat(xr[j]) - std.simd.f32x8.load_slice(g, j * 8); let t1 = std.simd.f32x8.splat(xr[j + 1]) - std.simd.f32x8.load_slice(g, j * 8 + 8)
+        ev = t0.fma(t0, ev); od = t1.fma(t1, od); j += 2
+    }
+    if j < d { let t0 = std.simd.f32x8.splat(xr[j]) - std.simd.f32x8.load_slice(g, j * 8); ev = t0.fma(t0, ev) }
+    ev + od
+}
+
+@inline(always)
+priv fn sq_cols8_2x2_f32(x0: [f32], x1: [f32], ga: [f32], gb: [f32]) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>)
+requires x1.len() == x0.len() && ga.len() == 8 * x0.len() && gb.len() == 8 * x0.len() {
+    let d = x0.len()
+    let z = std.simd.f32x8.splat(0.0f32)
+    let e0a = z; let o0a = z; let e0b = z; let o0b = z
+    let e1a = z; let o1a = z; let e1b = z; let o1b = z
+    let j: u64 = 0
+    while j + 2 <= d {
+        let p = j * 8
+        let u0 = std.simd.f32x8.splat(x0[j]); let u1 = std.simd.f32x8.splat(x1[j])
+        let ca = std.simd.f32x8.load_slice(ga, p); let cb = std.simd.f32x8.load_slice(gb, p)
+        let t = u0 - ca; e0a = t.fma(t, e0a); t = u1 - ca; e1a = t.fma(t, e1a)
+        t = u0 - cb; e0b = t.fma(t, e0b); t = u1 - cb; e1b = t.fma(t, e1b)
+        let v0 = std.simd.f32x8.splat(x0[j + 1]); let v1 = std.simd.f32x8.splat(x1[j + 1])
+        let da = std.simd.f32x8.load_slice(ga, p + 8); let db = std.simd.f32x8.load_slice(gb, p + 8)
+        t = v0 - da; o0a = t.fma(t, o0a); t = v1 - da; o1a = t.fma(t, o1a)
+        t = v0 - db; o0b = t.fma(t, o0b); t = v1 - db; o1b = t.fma(t, o1b)
+        j += 2
+    }
+    if j < d {
+        let p = j * 8
+        let u0 = std.simd.f32x8.splat(x0[j]); let u1 = std.simd.f32x8.splat(x1[j])
+        let ca = std.simd.f32x8.load_slice(ga, p); let cb = std.simd.f32x8.load_slice(gb, p)
+        let t = u0 - ca; e0a = t.fma(t, e0a); t = u1 - ca; e1a = t.fma(t, e1a)
+        t = u0 - cb; e0b = t.fma(t, e0b); t = u1 - cb; e1b = t.fma(t, e1b)
+    }
+    (e0a + o0a, e0b + o0b, e1a + o1a, e1b + o1b)
+}
+
+@inline(always) @overflow(wrap)
+priv fn near_cols8_one_f32(xr: [f32], ct: [f32], ng: u64) -> (u32, f32) {
+    let step = xr.len() << 3; let bv = std.simd.f32x8.splat(std.f32.INFINITY); let bg = std.simd.i32x8.splat(0i32); let cg = bg; let one = std.simd.i32x8.splat(1i32); let co: u64 = 0
+    for _ in 0..ng { let s = sq_cols8_grp_f32(xr, ct[co..co + step]); let m = s < bv; bv = std.simd.f32x8.select(m, s, bv); bg = std.simd.i32x8.select(m, cg, bg); cg = cg + one; co += step }
+    argmin_f32x8(bv, bg)
+}
+
+@overflow(wrap)
+priv fn assign_cols8_f32(x: [f32], lo: u64, hi: u64, d: u64, ct: [f32], kp8: u64, mut labels: [u32], mut dists: [f64]) -> f64 {
+    assert hi >= lo && x.len() >= hi * d && ct.len() >= kp8 * d && labels.len() >= hi - lo && dists.len() >= hi - lo
+    let ng = kp8 >> 3; let step = d << 3; let cend = ct.len(); let inertia: f64 = 0.0
+    let inf = std.simd.f32x8.splat(std.f32.INFINITY); let zidx = std.simd.i32x8.splat(0i32); let one = std.simd.i32x8.splat(1i32); let z = std.simd.f32x8.splat(0.0f32)
+    if d == 3 || d == 4 {
+        let off = lo * d
+        for r in 0..hi - lo {
+            let x0 = std.simd.f32x8.splat(x[off]); let x1 = std.simd.f32x8.splat(x[off + 1]); let x2 = std.simd.f32x8.splat(x[off + 2])
+            let bv = inf; let bg = zidx; let cg = zidx; let co: u64 = 0
+            if d == 3 {
+                while co + 24 <= cend {
+                    let g = ct[co..co + 24]
+                    let t0 = x0 - std.simd.f32x8.load_slice(g, 0); let t1 = x1 - std.simd.f32x8.load_slice(g, 8); let t2 = x2 - std.simd.f32x8.load_slice(g, 16)
+                    let s = t2.fma(t2, t0.fma(t0, z)) + t1.fma(t1, z)
+                    let m = s < bv; bv = std.simd.f32x8.select(m, s, bv); bg = std.simd.i32x8.select(m, cg, bg)
+                    cg = cg + one; co += 24
+                }
+            } else {
+                let x3 = std.simd.f32x8.splat(x[off + 3])
+                while co + 32 <= cend {
+                    let g = ct[co..co + 32]
+                    let t0 = x0 - std.simd.f32x8.load_slice(g, 0); let t1 = x1 - std.simd.f32x8.load_slice(g, 8); let t2 = x2 - std.simd.f32x8.load_slice(g, 16); let t3 = x3 - std.simd.f32x8.load_slice(g, 24)
+                    let s = t2.fma(t2, t0.fma(t0, z)) + t3.fma(t3, t1.fma(t1, z))
+                    let m = s < bv; bv = std.simd.f32x8.select(m, s, bv); bg = std.simd.i32x8.select(m, cg, bg)
+                    cg = cg + one; co += 32
+                }
+            }
+            let (lab, dd) = argmin_f32x8(bv, bg)
+            labels[r] = lab; dists[r] = dd.to_f64(); inertia += dd.to_f64(); off += d
+        }
+        return inertia
+    }
+    let i = lo
+    let off = lo * d
+    while ng >= 2 && i + 2 <= hi {
+        let r0 = x[off..off + d]; let r1 = x[off + d..off + d * 2]
+        let bv0 = inf; let bg0 = zidx; let bv1 = inf; let bg1 = zidx
+        let cg = zidx; let g: u64 = 0; let co: u64 = 0
+        while g + 2 <= ng {
+            let (s0a, s0b, s1a, s1b) = sq_cols8_2x2_f32(r0, r1, ct[co..co + step], ct[co + step..co + step * 2])
+            let m = s0a < bv0; bv0 = std.simd.f32x8.select(m, s0a, bv0); bg0 = std.simd.i32x8.select(m, cg, bg0)
+            m = s1a < bv1; bv1 = std.simd.f32x8.select(m, s1a, bv1); bg1 = std.simd.i32x8.select(m, cg, bg1)
+            let cg1 = cg + one
+            m = s0b < bv0; bv0 = std.simd.f32x8.select(m, s0b, bv0); bg0 = std.simd.i32x8.select(m, cg1, bg0)
+            m = s1b < bv1; bv1 = std.simd.f32x8.select(m, s1b, bv1); bg1 = std.simd.i32x8.select(m, cg1, bg1)
+            cg = cg1 + one; g += 2; co += step * 2
+        }
+        if g < ng {
+            let gc = ct[co..co + step]
+            let s0 = sq_cols8_grp_f32(r0, gc); let m = s0 < bv0; bv0 = std.simd.f32x8.select(m, s0, bv0); bg0 = std.simd.i32x8.select(m, cg, bg0)
+            let s1 = sq_cols8_grp_f32(r1, gc); m = s1 < bv1; bv1 = std.simd.f32x8.select(m, s1, bv1); bg1 = std.simd.i32x8.select(m, cg, bg1)
+        }
+        let r = i - lo
+        let (l0, dd0) = argmin_f32x8(bv0, bg0); let (l1, dd1) = argmin_f32x8(bv1, bg1)
+        labels[r] = l0; dists[r] = dd0.to_f64(); inertia += dd0.to_f64()
+        labels[r + 1] = l1; dists[r + 1] = dd1.to_f64(); inertia += dd1.to_f64()
+        i += 2; off += d * 2
+    }
+    while i < hi {
+        let (lab, dd) = near_cols8_one_f32(x[off..off + d], ct, ng)
+        labels[i - lo] = lab; dists[i - lo] = dd.to_f64(); inertia += dd.to_f64()
+        i += 1; off += d
+    }
+    inertia
+}
+
+/// Histogram distance to the four centroids of one group of running sums (`g[j * 4 + q]` is
+/// centroid `q`'s sum of features `0..=j`): the row's running sum is formed on the way, each
+/// lane adds its absolute difference feature by feature, and the last one counts `pad` more times.
+@inline(always)
+priv fn hist_cols4_f32(xr: [f32], g: [f32], pad: u64) -> simd<f32, 4> requires g.len() == 4 * xr.len() {
+    let acc = std.simd.f32x4.splat(0.0)
+    let last = acc
+    let cx: f32 = 0.0
+    for j in 0..xr.len() {
+        cx += xr[j]
+        let t = std.simd.f32x4.splat(cx) - std.simd.f32x4.load_slice(g, j * 4)
+        last = t.max(-t)
+        acc = acc + last
+    }
+    for _ in 0..pad { acc = acc + last }
+    acc
+}
+
+@overflow(wrap)
+priv fn near_hist_f32(xr: [f32], c: Cent32) -> (u32, f32) {
+    let d = xr.len(); let ct = c.cols.view_of(); let kp = c.kp; let pad = c.pad; assert ct.len() >= kp * d
+    if d == 0 { return (0u32, if kp > 0 { 0.0f32 } else { std.f32.INFINITY }) }
+    let bv = std.simd.f32x4.splat(std.f32.INFINITY); let bg = std.simd.u32x4.splat(0u32); let g: u64 = 0; let off: u64 = 0; let step = d << 2
+    while kp - g >= 4 { let ds = hist_cols4_f32(xr, ct[off..off + step], pad); let m = ds < bv; bv = std.simd.f32x4.select(m, ds, bv); bg = std.simd.u32x4.select(m, std.simd.u32x4.splat(g.to_u32()), bg); g += 4; off += step }
+    argmin_f32x4(bv, bg)
+}
+
+/// Add one f32 row to f64 sums. Equal extents let LLVM widen adjacent lanes together.
+@inline(always)
+priv fn widen_add(mut sums: [f64], row: [f32]) requires sums.len() == row.len() {
+    for j in 0..row.len() { sums[j] = sums[j] + row[j].to_f64() }
+}
+
+/// A strict interior of each Voronoi cell. In exact arithmetic a squared radius of
+/// separation² / 4 suffices by the triangle inequality. Use / 8, normal scales and
+/// bounded widths to leave ample margin for f32 rounding; disable on overflow.
+/// At d <= 4096 even a serial sum has relative error < 0.001 (gamma_4100),
+/// plus at most 4100 subnormal roundoffs, negligible above the 1e-28 floor.
+/// Thus the accepted distance is < 0.36 of the separation in norm, and any
+/// rival is > 0.64 away. No boundary or tie can pass the strict test.
+priv fn interiors(c: Cent32, prev: f64, n: u64) -> Vec<f32> {
+    if !(c.metric is .Euclidean) || c.kp != 0 { return [] }
+    let radii: Vec<f32> = Vec.filled(c.k, std.f32.INFINITY)
+    let d = c.d
+    let rows = c.rows.view_of()
+    for i in 0..c.k {
+        for j in 0..i {
+            let gap = sq_f32(rows[i * d..(i + 1) * d], rows[j * d..(j + 1) * d])
+            if !gap.is_finite() { return [] }
+            let bound = if gap >= 1e-28f32 { gap * 0.125f32 } else { 0.0f32 }
+            if bound < radii[i] { radii[i] = bound }
+            if bound < radii[j] { radii[j] = bound }
+        }
+    }
+    // Overlapping data seldom pays for a speculative distance to the old label.
+    let sum: f64 = 0.0
+    for v in radii { sum += v.to_f64() }
+    if sum * n.to_f64() > prev * c.k.to_f64() { radii } else { [] }
+}
+
+@inline(always)
+priv fn reassign(xr: [f32], c: Cent32, old: u32) -> (u32, f32) {
+    let i = old.to_u64()
+    if i < c.radii.len() && c.metric is .Euclidean && c.kp == 0 && i < c.k && xr.len() == c.d {
+        let rows = c.rows.view_of()
+        if c.d == 0 || i + 1 <= rows.len() / c.d {
+            let dd = sq_f32(xr, rows[i * c.d..(i + 1) * c.d])
+            if dd < c.radii[i] { return (old, dd) }
+        }
+    }
+    nearest_f32(xr, c)
+}
+
+/// Upper bound on every absolute input coordinate, after finite validation.
+priv fn magnitude(x: [f32]) -> f32 {
+    let w = x.len() / 8 * 8
+    let peak = std.simd.f32x8.splat(0.0f32)
+    let at: u64 = 0
+    while at < w {
+        let v = std.simd.f32x8.load_slice(x, at)
+        peak = peak.max(v.max(-v))
+        at += 8
+    }
+    let m = peak.reduce_max().abs()
+    for j in at..x.len() { m = m.max(x[j].abs()) }
+    m
+}
+
+/// Upper bound on `max_i ||x_i||_2^2` for `d <= 1024` finite `f32` rows (`+inf` on overflow).
+priv fn max_row_sq_f32(x: [f32], d: u64) -> f64 {
+    let w = d / 8 * 8; let best: f32 = 0.0f32; let off: u64 = 0
+    for _ in 0..x.len() / d {
+        let xr = x[off..off + d]; let acc = std.simd.f32x8.splat(0.0f32); let j: u64 = 0
+        while j < w { let v = std.simd.f32x8.load_slice(xr, j); acc = v.fma(v, acc); j += 8 }
+        let s = acc.reduce_add()
+        while j < d { let v = xr[j]; s += v * v; j += 1 }
+        if !s.is_finite() { return std.f64.INFINITY }
+        if s > best { best = s }; off += d
+    }
+    best.to_f64() * 1.005
+}
+
+/// Packs 16-wide dot-product panels with Cauchy-Schwarz roundoff bound `5e-7 * (d + 8) * W`.
+priv fn build_screen_f32(rows: [f32], k: u64, d: u64, x_sq_bound: f64, prev: f64, n: u64) -> (Vec<f32>, f32) {
+    if d > 1024 || k == 0 || !x_sq_bound.is_finite() { return ([], 0.0f32) }
+    let max_c_sq: f64 = 0.0
+    for q in 0..k { let sum: f64 = 0.0; for j in 0..d { let v = rows[q * d + j].to_f64(); sum += v * v }; if sum > max_c_sq { max_c_sq = sum } }
+    let w = (if x_sq_bound > max_c_sq { x_sq_bound } else { max_c_sq }) * 1.001
+    let guard = 0.0000005 * (d.to_f64() + 8.0) * w
+    if w < 1e-24 || w > 1e34 || !w.is_finite() || guard * n.to_f64() > prev * 0.02 { return ([], 0.0f32) }
+    let stride = (d + 1) * 16; let panels = (k + 15) / 16
+    let scr: Vec<f32> = Vec.filled(panels * stride, 0.0f32); let dst = scr.view_of_mut()
+    for q in 0..panels * 16 {
+        let at = (q / 16) * stride + (q % 16)
+        if q >= k { dst[at] = std.f32.NEG_INFINITY; continue }
+        let sum: f64 = 0.0
+        for j in 0..d { let v = rows[q * d + j]; sum += v.to_f64() * v.to_f64(); dst[at + (j + 1) * 16] = v }
+        dst[at] = (-0.5 * sum).to_f32()
+    }
+    (scr, guard.to_f32())
+}
+
+/// Screen with x·c − ||c||²/2 using 16-wide packed panels (two `f32x8` vectors per feature).
+priv fn prepare_screen(mut c: Cent32, peak: f32, prev: f64, n: u64) {
+    c.screen = []
+    c.guard = 0.0f32
+    if c.d > 1024 || c.kp != 0 { return }
+    let m = peak.max(magnitude(c.rows.view_of())).to_f64()
+    let x_sq = c.d.to_f64() * m * m
+    if x_sq < 1e-24 || x_sq > 1e34 { return }
+    let (scr, guard) = build_screen_f32(c.rows.view_of(), c.k, c.d, x_sq, prev, n)
+    if scr.len() > 0 { c.screen = scr; c.guard = guard }
+}
+
+/// 5x16 AVX2 dot-product micro-kernel with 10 explicit `f32x8` accumulators (fits in 16 YMM regs).
+@inline(always)
+priv fn panel_5x16_f32(x0: [f32], x1: [f32], x2: [f32], x3: [f32], x4: [f32], pc: [f32], mut out: [f32])
+requires x1.len() == x0.len() && x2.len() == x0.len() && x3.len() == x0.len() && x4.len() == x0.len() &&
+    pc.len() == 16 * (x0.len() + 1) && out.len() == 80 {
+    let a0 = std.simd.f32x8.load_slice(pc, 0); let b0 = std.simd.f32x8.load_slice(pc, 8)
+    let a1 = a0; let b1 = b0; let a2 = a0; let b2 = b0; let a3 = a0; let b3 = b0; let a4 = a0; let b4 = b0
+    for j in 0..x0.len() {
+        let co = (j + 1) * 16
+        let ca = std.simd.f32x8.load_slice(pc, co); let cb = std.simd.f32x8.load_slice(pc, co + 8)
+        let v0 = std.simd.f32x8.splat(x0[j]); a0 = v0.fma(ca, a0); b0 = v0.fma(cb, b0)
+        let v1 = std.simd.f32x8.splat(x1[j]); a1 = v1.fma(ca, a1); b1 = v1.fma(cb, b1)
+        let v2 = std.simd.f32x8.splat(x2[j]); a2 = v2.fma(ca, a2); b2 = v2.fma(cb, b2)
+        let v3 = std.simd.f32x8.splat(x3[j]); a3 = v3.fma(ca, a3); b3 = v3.fma(cb, b3)
+        let v4 = std.simd.f32x8.splat(x4[j]); a4 = v4.fma(ca, a4); b4 = v4.fma(cb, b4)
+    }
+    a0.store_slice(mut out, 0); b0.store_slice(mut out, 8); a1.store_slice(mut out, 16); b1.store_slice(mut out, 24)
+    a2.store_slice(mut out, 32); b2.store_slice(mut out, 40); a3.store_slice(mut out, 48); b3.store_slice(mut out, 56)
+    a4.store_slice(mut out, 64); b4.store_slice(mut out, 72)
+}
+
+@inline(always) @overflow(wrap)
+priv fn ord_f32(v: f32) -> u32 { let b = (v + 0.0f32).to_bits(); b ^ (if (b >> 31) != 0u32 { 0xffff_ffffu32 } else { 0x8000_0000u32 }) }
+
+@inline(always) @overflow(wrap)
+priv fn finish_top2_f32(bv1: simd<f32, 8>, bg1: simd<i32, 8>, bv2: simd<f32, 8>, ok_bits: u32, guard: f32) -> (bool, u64) {
+    let a1 = bv1.to_array(); let g1 = bg1.to_array(); let a2 = bv2.to_array(); let t1: u64 = 0; let t2: u64 = 0
+    for q in 0u64..8u64 {
+        let k = (ord_f32(a1[q]).to_u64() << 32) | ((g1[q].to_u32().to_u64() << 3) | q)
+        let cand = if k > t1 { t1 } else { k }; t1 = if k > t1 { k } else { t1 }; t2 = if cand > t2 { cand } else { t2 }
+    }
+    let r2 = (t2 >> 32).to_u32(); for q in 0u64..8u64 { let o = ord_f32(a2[q]); r2 = if o > r2 { o } else { r2 } }
+    let ob = (t1 >> 32).to_u32()
+    let best = std.f32.from_bits(ob ^ (if (ob >> 31) != 0u32 { 0x8000_0000u32 } else { 0xffff_ffffu32 }))
+    let run = std.f32.from_bits(r2 ^ (if (r2 >> 31) != 0u32 { 0x8000_0000u32 } else { 0xffff_ffffu32 }))
+    (ok_bits == 0xffu32 && best.is_finite() && run < best - guard, t1 & 0xffff_ffffu64)
+}
+
+@overflow(wrap)
+priv fn screen_block_f32(x: [f32], c: Cent32, coeff: [f32], guard: f32, lo: u64, hi: u64, mut labels: [u32], mut dists: [f64]) -> f64 {
+    let d = c.d; let stride = (d + 1) << 4; let panels = coeff.len() / stride
+    let cs = c.rows.view_of()
+    assert hi >= lo && x.len() >= hi * d && cs.len() >= c.k * d && coeff.len() >= panels * stride && labels.len() >= hi - lo && dists.len() >= hi - lo
+    let ninf = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let zidx = std.simd.i32x8.splat(0i32)
+    let out: [f32; 80] = [0.0f32; 80]
+    let inertia: f64 = 0.0; let i = lo; let checked: u64 = 0; let fallbacks: u64 = 0
+    while i + 5 <= hi {
+        let r0 = i * d
+        let x0 = x[r0..r0 + d]; let x1 = x[r0 + d..r0 + d * 2]; let x2 = x[r0 + d * 2..r0 + d * 3]
+        let x3 = x[r0 + d * 3..r0 + d * 4]; let x4 = x[r0 + d * 4..r0 + d * 5]
+        let bv1: [simd<f32, 8>; 5] = [ninf; 5]; let bv2: [simd<f32, 8>; 5] = [ninf; 5]; let bg1: [simd<i32, 8>; 5] = [zidx; 5]
+        let okm: [u32; 5] = [0xffu32; 5]; let po: u64 = 0
+        for p in 0..panels {
+            panel_5x16_f32(x0, x1, x2, x3, x4, coeff[po..po + stride], mut out)
+            let cga = std.simd.i32x8.splat((p << 1).to_i32())
+            let cgb = std.simd.i32x8.splat(((p << 1) + 1).to_i32())
+            for z in 0u64..5u64 {
+                let va = std.simd.f32x8.load_slice(out, z << 4); let vb = std.simd.f32x8.load_slice(out, (z << 4) + 8)
+                okm[z] &= (va == va).bitmask() & (vb == vb).bitmask()
+                let ma = va > bv1[z]
+                let t2 = std.simd.f32x8.select(ma, bv1[z], std.simd.f32x8.select(va > bv2[z], va, bv2[z]))
+                let t1 = std.simd.f32x8.select(ma, va, bv1[z]); let tg = std.simd.i32x8.select(ma, cga, bg1[z])
+                let mb = vb > t1
+                bv2[z] = std.simd.f32x8.select(mb, t1, std.simd.f32x8.select(vb > t2, vb, t2))
+                bv1[z] = std.simd.f32x8.select(mb, vb, t1); bg1[z] = std.simd.i32x8.select(mb, cgb, tg)
+            }
+            po += stride
+        }
+        let idx = i - lo
+        let oks: [bool; 5] = [false; 5]; let ids: [u64; 5] = [0u64; 5]
+        for z in 0u64..5u64 { let (ok, id) = finish_top2_f32(bv1[z], bg1[z], bv2[z], okm[z], guard); oks[z] = ok; ids[z] = id }
+        let start_z: u64 = 0
+        if oks[0] && oks[1] && oks[2] && oks[3] {
+            let ds = four_distances(x0, x1, x2, x3, cs[ids[0] * d..(ids[0] + 1) * d], cs[ids[1] * d..(ids[1] + 1) * d], cs[ids[2] * d..(ids[2] + 1) * d], cs[ids[3] * d..(ids[3] + 1) * d])
+            for q in 0u64..4u64 { let dd = ds[q].to_f64(); labels[idx + q] = ids[q].to_u32(); dists[idx + q] = dd; inertia += dd }
+            start_z = 4
+        }
+        for z in start_z..5u64 {
+            let row = x[r0 + z * d..r0 + (z + 1) * d]
+            if oks[z] {
+                let id = ids[z]; let dd = sq_f32(row, cs[id * d..(id + 1) * d]).to_f64()
+                labels[idx + z] = id.to_u32(); dists[idx + z] = dd; inertia += dd
+            } else {
+                let (lab, dd) = near_rows_f32(row, c)
+                labels[idx + z] = lab; dists[idx + z] = dd.to_f64(); inertia += dd.to_f64(); fallbacks += 1
+            }
+        }
+        i += 5; checked += 5
+        if checked == 60 && fallbacks > 15 { break }
+    }
+    while i < hi {
+        let (lab, dd) = near_rows_f32(x[i * d..(i + 1) * d], c)
+        let r = i - lo; labels[r] = lab; dists[r] = dd.to_f64(); inertia += dd.to_f64()
+        i += 1
+    }
+    inertia
+}
+
+/// At fewer than eight features, widening the row immediately is cheaper
+/// than reading labels back and rescanning the samples in a second pass.
+/// Updates one cluster's per-feature constant tracker for `xr` (`prev` is the cluster's row
+/// count before `xr`; `left` is the number of finite entries remaining in `cv`).
+@inline(always) @overflow(wrap)
+priv fn note_const_f32(mut cv: [f64], xr: [f32], prev: u64, left: u64) -> u64 requires cv.len() == xr.len() {
+    if prev == 0 {
+        let kept: u64 = 0
+        for j in 0..xr.len() {
+            let v = xr[j].to_f64()
+            if v.is_finite() && v != 0.0 {
+                cv[j] = v
+                kept += 1
+            } else {
+                cv[j] = std.f64.NAN
+            }
+        }
+        return kept
+    }
+    if left == 0 { return 0 }
+    let kept = left
+    for j in 0..xr.len() {
+        let cur = cv[j]
+        if cur.is_finite() && cur != xr[j].to_f64() {
+            cv[j] = std.f64.NAN
+            kept -= 1
+        }
+    }
+    kept
+}
+
+@overflow(wrap)
+priv fn accumulate_slices_f32(
+    x: [f32], lo: u64, hi: u64, k: u64, d: u64, labels: [u32],
+    mut sums: [f64], mut counts: [u64], mut const_val: [f64], mut const_left: [u64],
+) {
+    assert hi >= lo && x.len() >= hi * d && labels.len() >= hi - lo
+    assert sums.len() >= k * d && counts.len() >= k
+    assert const_val.len() >= k * d && const_left.len() >= k
+    let off = lo * d
+    for r in 0..hi - lo {
+        let l = labels[r].to_u64()
+        let prev = counts[l]
+        counts[l] = prev + 1
+        let row = x[off..off + d]
+        let at = l * d
+        if prev == 0 || const_left[l] > 0 {
+            const_left[l] = note_const_f32(mut const_val[at..at + d], row, prev, const_left[l])
+        }
+        widen_add(mut sums[at..at + d], row)
+        off += d
+    }
+}
+
+priv fn assign_block_f32_impl(x: [f32], s: Shape, c: Cent32, cols8: [f32], kp8: u64, scr: [f32], guard: f32, mut b: Block, acc: bool) {
+    let lo = b.lo; let hi = b.hi; let d = s.d
+    let labels = b.labels.view_of_mut(); let dists = b.dists.view_of_mut()
+    if scr.len() > 0 { b.inertia = screen_block_f32(x, c, scr, guard, lo, hi, mut labels, mut dists) }
+    else if kp8 > 0 && c.radii.len() == 0 { b.inertia = assign_cols8_f32(x, lo, hi, d, cols8, kp8, mut labels, mut dists) }
+    else {
+        let inertia: f64 = 0.0
+        for i in lo..hi { let r = i - lo; let (id, dd) = reassign(x[i * d..(i + 1) * d], c, labels[r]); labels[r] = id; dists[r] = dd.to_f64(); inertia += dd.to_f64() }
+        b.inertia = inertia
+    }
+    if acc {
+        reset_vec(mut b.sums, s.k * d, 0.0)
+        reset_vec(mut b.counts, s.k, 0u64)
+        reset_vec(mut b.const_val, s.k * d, std.f64.NAN)
+        reset_vec(mut b.const_left, s.k, 0u64)
+        accumulate_slices_f32(
+            x, lo, hi, s.k, d, b.labels.view_of(),
+            mut b.sums.view_of_mut(), mut b.counts.view_of_mut(),
+            mut b.const_val.view_of_mut(), mut b.const_left.view_of_mut(),
+        )
+    } else {
+        b.sums.clear(); b.counts.clear(); b.const_val.clear(); b.const_left.clear()
+    }
+}
+
+priv fn pack_cols8_opt_f32(c: Cent32, allow: bool) -> (Vec<f32>, u64) {
+    if allow && c.kp > 0 && c.metric is .Euclidean && c.k >= 5 && c.d > 0 && c.k <= std.u64.MAX - 7 && c.radii.len() == 0 {
+        (pack_cols8_f32(c.rows.view_of(), c.k, c.d), (c.k + 7) & ~7u64)
+    } else {
+        ([], 0)
+    }
+}
+
+priv fn init_screen_f32(c: Cent32, x: [f32], s: Shape) -> (Vec<f32>, f32) {
+    if c.radii.len() == 0 && c.kp == 0 && c.metric is .Euclidean && s.k >= 12 && s.k <= 512 && s.d > NARROW_DIMS_F32 && s.d <= 1024 && s.n >= 512 {
+        return build_screen_f32(c.rows.view_of(), c.k, c.d, max_row_sq_f32(x, c.d), std.f64.INFINITY, s.n)
+    }
+    ([], c.guard)
+}
+
+/// Assigns every block, in parallel unless the plan is serial.
+priv fn assign_all_f32(
+    x: [f32], s: Shape, c: Cent32, mut bs: Blocks, acc: bool,
+) needs { std.tasks.Tasks } {
+    let (cols8, kp8) = pack_cols8_opt_f32(c, s.n > 0)
+    let (local_scr, guard): (Vec<f32>, f32) = if !acc && c.screen.len() == 0 { init_screen_f32(c, x, s) } else { ([], c.guard) }
+    let scr = if c.screen.len() > 0 { c.screen.view_of() } else { local_scr.view_of() }; let c8 = cols8.view_of()
+    if bs.serial { for item in mut bs.items { assign_block_f32_impl(x, s, c, c8, kp8, scr, guard, mut item, acc) }; return }
+    std.tasks.par_for_chunks_mut<Block>(mut bs.items.view_of_mut(), bs.group, { _g: u64, mut part: [Block] => {
+        for item in mut part { assign_block_f32_impl(x, s, c, c8, kp8, scr, guard, mut item, acc) }
+    } })
+}
+
+/// Each row's distance to the centroid it is labelled with.
+priv fn settle_block_f32(x: [f32], s: Shape, c: Cent32, mut b: Block) {
+    let inertia: f64 = 0.0
+    let d = s.d
+    let i = b.lo
+    if c.kp == 0 {
+        let rows = c.rows.view_of()
+        while i + 4 <= b.hi {
+            let r = i - b.lo
+            let a0 = b.labels[r].to_u64() * d
+            let a1 = b.labels[r + 1].to_u64() * d
+            let a2 = b.labels[r + 2].to_u64() * d
+            let a3 = b.labels[r + 3].to_u64() * d
+            let ds = four_distances(x[i * d..(i + 1) * d], x[(i + 1) * d..(i + 2) * d], x[(i + 2) * d..(i + 3) * d], x[(i + 3) * d..(i + 4) * d],
+                rows[a0..a0 + d], rows[a1..a1 + d], rows[a2..a2 + d], rows[a3..a3 + d])
+            for j in 0..4 {
+                b.dists[r + j] = ds[j].to_f64()
+                inertia += ds[j].to_f64()
+            }
+            i += 4
+        }
+    }
+    for p in i..b.hi {
+        let r = p - b.lo
+        let dd = dist_f32(x[p * d..(p + 1) * d], c, b.labels[r].to_u64()).to_f64()
+        b.dists[r] = dd
+        inertia += dd
+    }
+    b.inertia = inertia
+}
+
+@overflow(wrap)
+priv fn seed_block_euc_f32(x: [f32], d: u64, cr: [f32], narrow: bool, first: bool, mut b: Block) {
+    let lo = b.lo; let hi = b.hi; let dists = b.dists.view_of_mut()
+    assert hi >= lo && x.len() >= hi * d && cr.len() == d && dists.len() >= hi - lo
+    let inertia: f64 = 0.0; let i = lo
+    while i + 4 <= hi {
+        let o = i * d
+        let x0 = x[o..o + d]; let x1 = x[o + d..o + d * 2]; let x2 = x[o + d * 2..o + d * 3]; let x3 = x[o + d * 3..o + d * 4]
+        let ds = if narrow { sq_seq_4x1_f32(x0, x1, x2, x3, cr) } else { four_distances(cr, cr, cr, cr, x0, x1, x2, x3) }
+        let r = i - lo
+        for q in 0u64..4u64 { let dd = ds[q].to_f64(); let nd = if first { dd } else { let pv = dists[r + q]; if dd < pv { dd } else { pv } }; dists[r + q] = nd; inertia += nd }
+        i += 4
+    }
+    while i < hi {
+        let xr = x[i * d..(i + 1) * d]
+        let dd = (if narrow { sq_seq_f32(xr, cr) } else { sq_f32(xr, cr) }).to_f64()
+        let r = i - lo
+        let nd = if first { dd } else { let pv = dists[r]; if dd < pv { dd } else { pv } }
+        dists[r] = nd; inertia += nd; i += 1
+    }
+    b.inertia = inertia
+}
+
+/// The centroids `opts.init` starts from.
+priv fn start_rows_f32(
+    x: [f32], given: [f32], s: Shape, opts: Options,
+) -> Start needs { std.tasks.Tasks } fails { Error } {
+    start_rows<f32, Plan32>(0.0f32, x, given, s, opts)?
+}
+
+/// Fits Lloyd's algorithm from `start`.
+priv fn lloyd_f32(
+    x: [f32], s: Shape, move start: Start, opts: Options,
+) -> Model needs { std.tasks.Tasks } fails { Error } {
+    lloyd<f32, Plan32>(0.0f32, x, s, move start, opts)?
+}
+
+@overflow(wrap)
+priv fn window_part_f32(xs: [f32], d: u64, lo: u64, hi: u64, c: Cent32, c8: [f32], ng: u64) -> Vec<Hit> {
+    let out: Vec<Hit> = Vec.with_capacity(hi - lo)
+    if ng > 0 {
+        let off = lo * d
+        for _ in lo..hi { let (label, dd) = near_cols8_one_f32(xs[off..off + d], c8, ng); out.push(Hit { label, dist: dd.to_f64() }); off += d }
+        return out
+    }
+    for p in lo..hi { let (label, dd) = nearest_f32(xs[p * d..(p + 1) * d], c); out.push(Hit { label, dist: dd.to_f64() }) }
+    out
+}
+
+/// Fits mini-batch k-means from `start` over `sched`.
+priv fn minibatch_f32(
+    x: [f32], s: Shape, move start: Start, move sched: Schedule, opts: Options,
+) -> Model needs { std.tasks.Tasks } fails { Error } {
+    let z = 0.0f32; minibatch<f32, Plan32>(move z, x, s, move start, move sched, opts)?
+}
+
+priv struct Plan32 { priv c: Cent32, priv cols8: Vec<f32> = [], priv kp8: u64 = 0, priv scr: Vec<f32> = [], priv guard: f32 = 0.0 }
+
+priv fn pack_plan_f32(move c: Cent32, allow_cols8: bool, move scr: Vec<f32>, guard: f32) -> Plan32 {
+    let (cols8, kp8) = pack_cols8_opt_f32(c, allow_cols8)
+    Plan32 { c, cols8, kp8, scr, guard }
+}
+
+priv fn plan_lloyd_f32(rows: [f64], s: Shape, metric: Metric, iteration: u64, try_interiors: bool, screen: bool, bound: f64, prev: f64) -> Plan32 fails { Error } {
+    let c = cent32_from(rows, s.k, s.d, metric, iteration)?
+    if try_interiors && c.kp == 0 { c.radii = interiors(c, prev, s.n) }
+    let scr: Vec<f32> = []; let guard: f32 = 0.0
+    if screen && c.radii.len() == 0 {
+        let (sc, g) = build_screen_f32(c.rows.view_of(), c.k, c.d, bound, prev, s.n)
+        if sc.len() > 0 { scr = sc; guard = g }
+    }
+    pack_plan_f32(move c, s.n > 0, move scr, guard)
+}
+
+priv impl Kernel<Plan32> for f32 {
+    @inline(always) fn to_f64(v: f32) -> f64 { v.to_f64() }
+    @inline(always) fn is_finite(v: f32) -> bool { v.is_finite() }
+    @inline(always) fn precision(_z: f32) -> Precision { .F32 }
+    @inline(always) fn narrow_dims(_z: f32) -> u64 { NARROW_DIMS_F32 }
+    @inline fn screen_bound(x: [f32], d: u64) -> f64 { max_row_sq_f32(x, d) }
+    @inline(always) fn step_coord(_z: f32, cur: f64, val: f64, keep: f64, rate: f64) -> f64 { (keep * cur + rate * val).to_f32().to_f64() }
+    @inline fn note_const(mut cv: [f64], xr: [f32], prev: u64, left: u64) -> u64 { assert cv.len() == xr.len(); note_const_f32(mut cv, xr, prev, left) }
+    @inline fn accumulate_partition(x: [f32], s: Shape, labels: [u32], mut sums: [f64], mut counts: [u64], mut const_val: [f64], mut const_left: [u64]) {
+        accumulate_slices_f32(
+            x, 0, s.n, s.k, s.d, labels, mut sums, mut counts, mut const_val, mut const_left,
+        )
+    }
+    @inline fn seed_block_euc(x: [f32], d: u64, cr: [f32], narrow: bool, first: bool, mut b: Block) { seed_block_euc_f32(x, d, cr, narrow, first, mut b) }
+    @inline fn make_plan(_z: f32, rows: [f64], k: u64, d: u64, metric: Metric, iteration: u64, pack_cols: bool) -> Plan32 fails { Error } {
+        let c = cent32_from(rows, k, d, metric, iteration)?
+        if pack_cols { pack_plan_f32(move c, true, [], 0.0) } else { Plan32 { c } }
+    }
+    @inline fn plan_assign(rows: [f64], x: [f32], s: Shape, metric: Metric, iteration: u64) -> Plan32 fails { Error } {
+        let c = cent32_from(rows, s.k, s.d, metric, iteration)?
+        let (scr, guard) = init_screen_f32(c, x, s)
+        pack_plan_f32(move c, s.n > 0, move scr, guard)
+    }
+    @inline fn plan_lloyd(_z: f32, rows: [f64], s: Shape, metric: Metric, iteration: u64, try_interiors: bool, screen: bool, bound: f64, prev: f64) -> Plan32 fails { Error } {
+        plan_lloyd_f32(rows, s, metric, iteration, try_interiors, screen, bound, prev)?
+    }
+    @inline fn assign_block(x: [f32], s: Shape, plan: Plan32, acc: bool, mut b: Block) {
+        assign_block_f32_impl(x, s, plan.c, plan.cols8.view_of(), plan.kp8, plan.scr.view_of(), plan.guard, mut b, acc)
+    }
+    @inline fn settle_block(x: [f32], s: Shape, plan: Plan32, mut b: Block) { settle_block_f32(x, s, plan.c, mut b) }
+    @inline(always) fn dist_at(xr: [f32], plan: Plan32, ci: u64) -> f64 { dist_f32(xr, plan.c, ci).to_f64() }
+    @inline fn window_part(xs: [f32], d: u64, lo: u64, hi: u64, plan: Plan32) -> Vec<Hit> { window_part_f32(xs, d, lo, hi, plan.c, plan.cols8.view_of(), plan.kp8 >> 3) }
+}

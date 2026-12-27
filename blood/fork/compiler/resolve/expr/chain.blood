@@ -1,0 +1,342 @@
+/// Iterative spine walker for flat `else if`, left-nested binary, and mixed non-lookup postfix
+/// chains, keeping native recursion bounded while charging wire depth up to
+/// `MAX_WIRE_RESOLVE_DEPTH`.
+namespace blood.resolve
+
+/// Minimum steppable chain length before switching from recursion to a heap-allocated spine
+/// walker when far from `MAX_RESOLVE_DEPTH`, so short expressions like `a + b + c` do not allocate.
+priv const CHAIN_ITER_MIN: u64 = 8
+
+@derive(Copy)
+priv enum ExprChainKind { If, Binary, Postfix }
+
+@derive(Copy)
+priv enum FieldRun { Unknown, NonLookup }
+
+@derive(Copy)
+priv enum SpineStep { Stop, Last, Next(blood.SurfaceExprId) }
+
+/// Resolved `if` condition and `then` branch, plus the scope for an optional `else` branch.
+@derive(Copy)
+priv struct IfHead {
+    priv cond: std.meta.Expr
+    priv then_branch: std.meta.Expr
+    priv else_scope: Scope
+}
+
+/// Resolve an `if` condition and `then` branch in wire preorder, reserving condition pattern
+/// levels in `else_scope` only when an `else` branch is present and the condition added patterns.
+priv fn expr_if_head(
+    mut c: Ctx,
+    scope: Scope,
+    cond: blood.SurfaceExprId,
+    then_branch: blood.SurfaceExprId,
+    else_branch: Option<blood.SurfaceExprId>,
+) -> IfHead fails { blood.Rejected, blood.Unsupported } {
+    let pats_before = c.d.pats.len()
+    let condition = expr(mut c, scope, cond)?
+    let cond_has_pat = c.d.pats.len() != pats_before
+    let true_scope = if cond_has_pat { condition_scope(mut c, scope, cond) } else { scope }
+    let yes = expr(mut c, true_scope, then_branch)?
+    let else_scope = if cond_has_pat && else_branch is .Some {
+        condition_reserve(mut c, scope, cond)
+    } else { scope }
+    IfHead { cond: condition, then_branch: yes, else_scope }
+}
+
+/// Scope for the right-hand side of a binary operator whose left-hand side added patterns.
+priv fn expr_binary_rhs_scope(
+    mut c: Ctx,
+    scope: Scope,
+    op: std.meta.BinOp,
+    lhs: blood.SurfaceExprId,
+) -> Scope {
+    if op is .And { condition_scope(mut c, scope, lhs) }
+    else if op is .Or { condition_or_scope(mut c, scope, lhs) }
+    else { condition_reserve(mut c, scope, lhs) }
+}
+
+/// Classify one node along a spine of `kind`. `field_run` remembers that the enclosing contiguous
+/// `Field` run was already proven not to end in `NeedLookup`, keeping long field runs linear.
+priv fn spine_next(
+    c: Ctx,
+    scope: Scope,
+    idx: u64,
+    kind: ExprChainKind,
+    mut field_run: FieldRun,
+) -> SpineStep {
+    let limit = c.s.exprs.len()
+    if idx >= limit { field_run = .Unknown; return .Stop }
+    match (kind, c.s.exprs[idx].kind) {
+        (.If, .If { else_branch: .Some(next), .. }) => .Next(next)
+        (.If, .If { else_branch: .None, .. }) => .Last
+        (.Binary, .Binary { lhs, .. }) => .Next(lhs)
+        (.Postfix, .DotCall { recv: base, .. }) | (.Postfix, .Field { base, .. }) => {
+            let bidx = base.index()
+            if bidx >= limit { field_run = .Unknown; return .Stop }
+            match c.s.exprs[bidx].kind {
+                // Delegate local/owner/lookup heads to `expr` for their exact resolution.
+                .Path | .Pinned | .Applied => { field_run = .Unknown; .Stop }
+                .Field { base: inner, .. } => {
+                    if field_run is .NonLookup
+                        || !(classify_field_root(c, scope, inner) is .NeedLookup)
+                    {
+                        field_run = .NonLookup
+                        .Next(base)
+                    } else {
+                        field_run = .Unknown
+                        .Stop
+                    }
+                }
+                _ => { field_run = .Unknown; .Next(base) }
+            }
+        }
+        (.Postfix, .Propagate { operand }) => {
+            field_run = .Unknown
+            let oidx = operand.index()
+            if oidx >= limit { return .Stop }
+            // Stop before operands handled by `expr_try_fail_wrap` so `expr` pushes `?` inward.
+            match c.s.exprs[oidx].kind {
+                .TaggedFormat => .Stop
+                .Call { callee, type_args, .. } if type_args.is_empty()
+                    && field_callee(c, scope, callee) => .Stop
+                _ => .Next(operand)
+            }
+        }
+        (.Postfix, .Index { base, .. }) => {
+            field_run = .Unknown
+            if base.index() < limit { .Next(base) } else { .Stop }
+        }
+        _ => { field_run = .Unknown; .Stop }
+    }
+}
+
+/// Return true when a spine rooted at `idx` should run iteratively: at least 2 steppable links
+/// when `c.depth` is within `CHAIN_ITER_MIN` of `MAX_RESOLVE_DEPTH`, else `CHAIN_ITER_MIN`.
+priv fn expr_chain_should_iter(c: Ctx, scope: Scope, idx: u64, kind: ExprChainKind) -> bool {
+    let need = if c.depth + CHAIN_ITER_MIN >= MAX_RESOLVE_DEPTH { 2 } else { CHAIN_ITER_MIN }
+    let cur = idx
+    let seen: u64 = 0
+    let field_run = FieldRun.Unknown
+    while seen < need {
+        match spine_next(c, scope, cur, kind, mut field_run) {
+            .Stop => return false
+            .Last => return seen + 1 >= need
+            .Next(next) => {
+                seen += 1
+                cur = next.index()
+            }
+        }
+    }
+    true
+}
+
+/// One spine node reserved in wire preorder awaiting its resolved spine child.
+priv enum SpineFrame {
+    If { id: std.meta.Expr, cond: std.meta.Expr, then_branch: std.meta.Expr },
+    Binary {
+        id: std.meta.Expr,
+        op: std.meta.BinOp,
+        lhs: blood.SurfaceExprId,
+        rhs: blood.SurfaceExprId,
+        span: blood.TextSpan,
+    },
+    DotCall {
+        id: std.meta.Expr,
+        callee: std.meta.Def,
+        type_args: Vec<std.meta.Ty>,
+        expr_idx: u64,
+        span: blood.TextSpan,
+    },
+    Field { id: std.meta.Expr, field: str },
+    Propagate { id: std.meta.Expr },
+    Index { id: std.meta.Expr, index: blood.SurfaceExprId, span: blood.TextSpan },
+}
+
+@derive(Copy)
+priv enum BinaryRunOp { And, Or }
+
+/// Incremental RHS scope across consecutive left-nested `&&` or `||` steps.
+@derive(Copy)
+priv enum BinaryScopeRun {
+    Empty,
+    Active {
+        op: BinaryRunOp,
+        scope: Scope,
+        /// Previous step's RHS when resolving it added at least one pattern.
+        pending_rhs: Option<blood.SurfaceExprId>,
+    },
+}
+
+/// Compute the RHS scope for one popped `Binary` frame, extending `run` from the previous RHS
+/// alone across consecutive same-operator `&&` or `||` steps instead of re-walking `lhs`.
+priv fn advance_binary_scope(
+    mut c: Ctx,
+    outer: Scope,
+    base_pats: u64,
+    op: std.meta.BinOp,
+    lhs: blood.SurfaceExprId,
+    run: BinaryScopeRun,
+) -> Scope {
+    if c.d.pats.len() == base_pats { return outer }
+    match (op, run) {
+        (.And, .Active { op: .And, scope: prev, pending_rhs }) => {
+            let next = prev
+            if pending_rhs is .Some(rhs) { condition_walk(mut c, mut next, rhs, .Bind) }
+            next
+        }
+        (.Or, .Active { op: .Or, scope: prev, pending_rhs }) => {
+            let next = prev
+            if pending_rhs is .Some(rhs) { condition_or_walk(mut c, mut next, rhs) }
+            next
+        }
+        _ => expr_binary_rhs_scope(mut c, outer, op, lhs)
+    }
+}
+
+/// Walk a flat `If`, `Binary`, or mixed non-lookup `Postfix` spine iteratively in wire preorder,
+/// charging one wire level per frame up to `MAX_WIRE_RESOLVE_DEPTH`. `c.wire_extra` is raised only
+/// around child `expr` calls so explicit type arguments keep their independent depth budget.
+/// Callers must hold one `enter_depth` step for `idx` (as `expr` does).
+priv fn expr_spine(
+    mut c: Ctx,
+    scope: Scope,
+    idx: u64,
+    span: blood.TextSpan,
+    kind: ExprChainKind,
+) -> std.meta.Expr fails { blood.Rejected, blood.Unsupported } {
+    let frames: Vec<SpineFrame> = []
+    let (outer_lo, outer_hi) = (c.expr_offset, c.expr_end)
+    let base_wire_extra = c.wire_extra
+    defer {
+        c.expr_offset = outer_lo
+        c.expr_end = outer_hi
+        c.wire_extra = base_wire_extra
+    }
+    let cur_idx = idx
+    let cur_scope = scope
+    let field_run = FieldRun.Unknown
+    let step = spine_next(c, cur_scope, cur_idx, kind, mut field_run)
+    let tail_id: Option<blood.SurfaceExprId> = loop {
+        if cur_idx >= c.s.exprs.len() {
+            fail gap(span, blood.Feature.Construct { what: .Malformed })
+        }
+        let nspan = c.s.exprs[cur_idx].span
+        if step is .Stop {
+            fail gap(nspan, blood.Feature.Construct { what: .Malformed })
+        }
+        if c.depth + base_wire_extra + frames.len() >= MAX_WIRE_RESOLVE_DEPTH {
+            fail depth_reject(nspan)
+        }
+        c.expr_offset = nspan.lo
+        c.expr_end = nspan.hi
+        let id = reserve_expr(mut c)
+        match c.s.exprs[cur_idx].kind {
+            .If { cond, then_branch, else_branch } => {
+                c.wire_extra = base_wire_extra + frames.len()
+                let head = expr_if_head(mut c, cur_scope, cond, then_branch, else_branch)?
+                c.wire_extra = base_wire_extra
+                cur_scope = head.else_scope
+                frames.push(.If { id, cond: head.cond, then_branch: head.then_branch })
+            }
+            .Binary { op, lhs, rhs } => {
+                frames.push(.Binary { id, op, lhs, rhs, span: nspan })
+            }
+            .DotCall { member, type_args: raw_tw, .. } => {
+                let mem = member.clone()
+                let tw: Vec<blood.SurfaceTyId> = if raw_tw.is_empty() { [] } else { raw_tw.clone() }
+                let (callee, type_args) = open_dot_head(mut c, id, move mem, tw)?
+                frames.push(.DotCall { id, callee, type_args, expr_idx: cur_idx, span: nspan })
+            }
+            .Field { name, .. } => {
+                let field = name.clone()
+                frames.push(.Field { id, field })
+            }
+            .Propagate => frames.push(.Propagate { id })
+            .Index { index, .. } => frames.push(.Index { id, index, span: nspan })
+            _ => fail gap(nspan, blood.Feature.Construct { what: .Malformed })
+        }
+        let .Next(next) = step else { break .None }
+        let nidx = next.index()
+        let next_step = spine_next(c, cur_scope, nidx, kind, mut field_run)
+        if next_step is .Stop { break .Some(next) }
+        cur_idx = nidx
+        step = next_step
+    }
+    let base_pats = c.d.pats.len()
+    let cur_val = match tail_id {
+        .Some(next) => {
+            // The outermost frame already spent one level on entry to `expr`.
+            c.wire_extra = base_wire_extra + frames.len() - 1
+            let v = if !frames.is_empty() && frames[frames.len() - 1] is .DotCall {
+                call_operand(mut c, cur_scope, next)?
+            } else {
+                expr(mut c, cur_scope, next)?
+            }
+            c.wire_extra = base_wire_extra
+            v
+        }
+        .None => unit_expr(mut c)
+    }
+    let bin_run = BinaryScopeRun.Empty
+    while !frames.is_empty() {
+        let frame = frames.pop() ?? break
+        match move frame {
+            .If { id, cond, then_branch } => {
+                fill_expr(mut c, id, .If { cond, then_branch, else_branch: cur_val })
+                cur_val = id
+            }
+            .Binary { id, op, lhs, rhs, span: nspan } => {
+                let rhs_scope = advance_binary_scope(mut c, scope, base_pats, op, lhs, bin_run)
+                let rhs_pats_before = c.d.pats.len()
+                c.wire_extra = base_wire_extra + frames.len()
+                c.expr_offset = nspan.lo
+                c.expr_end = nspan.hi
+                let right = expr(mut c, rhs_scope, rhs)?
+                c.wire_extra = base_wire_extra
+                let pending_rhs: Option<blood.SurfaceExprId> =
+                    if c.d.pats.len() != rhs_pats_before { .Some(rhs) } else { .None }
+                bin_run = match op {
+                    .And => .Active { op: .And, scope: rhs_scope, pending_rhs }
+                    .Or => .Active { op: .Or, scope: rhs_scope, pending_rhs }
+                    _ => .Empty
+                }
+                fill_expr(mut c, id, .Binary { op, lhs: cur_val, rhs: right })
+                cur_val = id
+            }
+            .DotCall { id, callee, type_args, expr_idx, span: nspan } => {
+                let .DotCall { args, .. } = c.s.exprs[expr_idx].kind else {
+                    fail gap(nspan, blood.Feature.Construct { what: .Malformed })
+                }
+                let call_args = CallArgs.from_vec(args)
+                c.wire_extra = base_wire_extra + frames.len()
+                c.expr_offset = nspan.lo
+                c.expr_end = nspan.hi
+                let node = open_dot_finish(
+                    mut c, scope, callee, move type_args, cur_val, call_args,
+                )?
+                c.wire_extra = base_wire_extra
+                fill_expr(mut c, id, move node)
+                cur_val = id
+            }
+            .Field { id, field } => {
+                fill_expr(mut c, id, .Field { field, base: cur_val })
+                cur_val = id
+            }
+            .Propagate { id } => {
+                fill_expr(mut c, id, .Propagate { value: cur_val })
+                cur_val = id
+            }
+            .Index { id, index, span: nspan } => {
+                c.wire_extra = base_wire_extra + frames.len()
+                c.expr_offset = nspan.lo
+                c.expr_end = nspan.hi
+                let ix = expr(mut c, scope, index)?
+                c.wire_extra = base_wire_extra
+                fill_expr(mut c, id, .Index { base: cur_val, index: ix })
+                cur_val = id
+            }
+        }
+    }
+    cur_val
+}

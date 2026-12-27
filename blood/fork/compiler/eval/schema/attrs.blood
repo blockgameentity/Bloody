@@ -1,0 +1,652 @@
+namespace blood.eval
+
+@derive(Copy)
+priv enum SchemaAttrSelfRef { Keep, Replace { owner: blood.Hash, ty: std.meta.Ty } }
+
+@derive(Copy)
+priv enum SchemaAttrSite { Header, Field, Variant, Param, Op }
+
+priv fn schema_attr_site_label(site: SchemaAttrSite) -> str { match site { .Header => "header", .Field => "field", .Variant => "variant", .Param => "param", .Op => "op" } }
+
+priv struct SchemaAttrStruct {
+    priv fields: Map<str, std.meta.Ty> = Map.new(),
+    priv required: Vec<str> = [],
+}
+
+/// Per-describe indexes reused across attribute sites within one describe or target-function
+/// call (not across definitions in a whole `SchemaBuild`): trait operation names, attrs-struct
+/// fields and ordered required keys, and validated enum variant names.
+priv struct SchemaAttrCache {
+    priv ops: Map<blood.Hash, Map<str, u64>> = Map.new(),
+    priv structs: Map<blood.Hash, SchemaAttrStruct> = Map.new(),
+    priv enums: Map<blood.Hash, Set<str>> = Map.new(),
+}
+
+priv fn schema_attr_op_lookup(mut cache: Map<blood.Hash, Map<str, u64>>, trait_h: blood.Hash, ops: Vec<blood.DefOpSig>, key: str, mut work: u64) -> Option<u64> fails { Gap } {
+    if cache.get_view(trait_h) is .Some(table) { return table.get_cloned_str(key) }
+    if ops.len() == 0 { return .None }
+    schema_impl_charge(mut work, ops.len())?
+    let table: Map<str, u64> = Map.new()
+    for k in 0..ops.len() { let _ = table.ensure_str(ops[k].name, k) }
+    let found = table.get_cloned_str(key)
+    cache.insert(trait_h, table)
+    found
+}
+
+/// Build the attrs-struct field lookup map and its ordered required-key list on first use.
+priv fn schema_attr_struct_ensure(sd: blood.Def, sd_h: blood.Hash, mut structs: Map<blood.Hash, SchemaAttrStruct>, mut work: u64) fails { Gap } {
+    if structs.contains(sd_h) { return }
+    let .Struct { fields, .. } = sd.kind else { fail Gap { what: "trait attrs is not a struct" } }
+    if fields.len() == 0 { return }
+    schema_impl_charge(mut work, fields.len())?
+    let lookup: Map<str, std.meta.Ty> = Map.new()
+    let required: Vec<str> = []
+    for f in fields {
+        let _ = lookup.ensure_str(f.name, f.ty)
+        if f.default is .None { required.push(f.name.clone()) }
+    }
+    structs.insert(sd_h, SchemaAttrStruct { fields: lookup, required })
+}
+
+priv fn schema_fail_missing_required(w: World, owner: blood.Hash, site: SchemaAttrSite, name: str, key: str) fails { Gap } {
+    let at = plan_hash_short(w, owner)
+    let kind = schema_attr_site_label(site)
+    fail Gap { what: "${at} ${kind} ${name} omits required key ${key}" }
+}
+
+/// Resolve a validated attribute-owner trait and its optional, non-generic `attrs:` struct,
+/// returning the struct's hash and definition index.
+/// Resolves through `world_def_idx`, so no presentation names blob is required.
+priv fn schema_attr_owner_data(w: World, attr_owner: blood.Hash) -> Option<(blood.Hash, u64)> fails { Gap } {
+    let declared = w.defs.values[world_def_idx(w, attr_owner)?]
+    let .Trait { type_params, attrs, .. } = declared.kind else { fail Gap { what: "attribute owner is not a trait" } }
+    if type_params.len() != 0 { fail Gap { what: "generic attribute trait" } }
+    match attrs {
+        .None => .None
+        .Some(value) => {
+            let sd_h = world_ref(declared, attr_owner, value)?
+            let sd_di = world_def_idx(w, sd_h)?
+            let sd = w.defs.values[sd_di]
+            let .Struct { type_params: tp, .. } = sd.kind else { fail Gap { what: "trait attrs is not a struct" } }
+            if tp.len() != 0 { fail Gap { what: "generic attribute data" } }
+            .Some((sd_h, sd_di))
+        }
+    }
+}
+
+/// Validate positional attribute argument placement and reject a function value in first position.
+priv fn schema_attr_args_check_layout_work(args: Vec<std.meta.AttrArg>, mut work: u64) fails { Gap } {
+    schema_impl_charge(mut work, args.len())?
+    for i in 1..args.len() {
+        if args[i].key == "" { fail Gap { what: "positional attribute argument must be first" } }
+    }
+    if args.len() != 0 && args[0].key == "" && args[0].value is .Fn {
+        fail Gap { what: "positional attribute argument cannot be a function" }
+    }
+}
+
+priv fn schema_resolve_attr_pos_key_with_work(w: World, data: Option<(blood.Hash, u64)>, args: Vec<std.meta.AttrArg>, require_declared: bool, mut work: u64) -> Option<str> fails { Gap } {
+    schema_impl_charge(mut work, args.len())?
+    if args.len() == 0 || args[0].key != "" { return .None }
+    match data {
+        .Some((_, sd_di)) => {
+            let .Struct { fields, .. } = w.defs.values[sd_di].kind else { fail Gap { what: "trait attrs is not a struct" } }
+            if fields.len() == 0 { fail Gap { what: "positional attribute argument requires a trait attrs struct with at least one field" } }
+            .Some(fields[0].name.clone())
+        }
+        .None => {
+            if require_declared { fail Gap { what: "positional attribute argument is not supported without a trait attrs struct" } }
+            .None
+        }
+    }
+}
+
+priv fn schema_resolve_attr_args_with_work(w: World, data: Option<(blood.Hash, u64)>, args: Vec<std.meta.AttrArg>, require_declared: bool, mut work: u64) -> Vec<std.meta.AttrArg> fails { Gap } {
+    let pos_key = schema_resolve_attr_pos_key_with_work(w, data, args, require_declared, mut work)?
+    let out = args.clone()
+    match move pos_key {
+        .Some(first) => { out[0].key = first }
+        .None => ()
+    }
+    out
+}
+
+/// Validate positional (`key == ""`) attribute argument placement and resolve the key that a
+/// leading empty key maps to: `fields[0].name` when `attr_owner` declares a non-empty,
+/// non-generic `attrs:` struct. Returns `.None` when `args` is empty or starts with a keyed
+/// argument, or when `attr_owner` declares no `attrs:` struct and `!require_declared` (marker
+/// traits such as `http.get`); fails `Gap` for a leading empty key without a declared attrs
+/// struct when `require_declared`. Rejects generic attribute traits. Resolves the trait and its
+/// `attrs:` struct through `schema_attr_owner_data`, except that when `!require_declared`,
+/// `attr_owner` has no definition, and `args` is empty or starts with a keyed argument,
+/// returns `.None` early before resolving the owner.
+priv fn schema_resolve_attr_pos_key_work(w: World, attr_owner: blood.Hash, args: Vec<std.meta.AttrArg>, require_declared: bool, mut work: u64) -> Option<str> fails { Gap } {
+    schema_attr_args_check_layout_work(args, mut work)?
+    if !require_declared && (args.len() == 0 || args[0].key != "") && (w.defs.index_of_opt(attr_owner) is .None) {
+        return .None
+    }
+    let data = schema_attr_owner_data(w, attr_owner)?
+    schema_resolve_attr_pos_key_with_work(w, data, args, require_declared, mut work)?
+}
+
+priv fn schema_attr_check_pos_dup_work(raw: Vec<std.meta.AttrArg>, pos_key: Option<str>, mut work: u64) fails { Gap } {
+    if raw.len() != 0 && raw[0].key == "" && pos_key is .Some(first) && first != "" {
+        schema_impl_charge(mut work, raw.len())?
+        for i in 1..raw.len() {
+            if raw[i].key == first { fail Gap { what: "duplicate attribute key ${first}" } }
+        }
+    }
+}
+
+/// Validate the attribute block owned by `attr_owner` and return its normalized args, failing
+/// with `Gap` if more than one block matches, or returning empty args when none matches.
+priv fn schema_check_attrs_normalized_work(w: World, trait_h: blood.Hash, attr_owner: blood.Hash, owner: blood.Hash, d: blood.Def, attrs: Vec<blood.DefAttr>, self_ty: std.meta.Ty, name: str, site: SchemaAttrSite, mut cache: SchemaAttrCache, mut work: u64) -> Vec<std.meta.AttrArg> fails { Gap } {
+    schema_impl_charge(mut work, attrs.len())?
+    let seen = false
+    let out: Vec<std.meta.AttrArg> = []
+    for a in attrs {
+        if world_ref(d, owner, a.owner)? != attr_owner { continue }
+        if seen { fail Gap { what: "duplicate attribute block for trait" } }
+        seen = true
+        schema_attr_args_check_layout_work(a.args, mut work)?
+        let data = schema_attr_owner_data(w, attr_owner)?
+        let norm = schema_resolve_attr_args_with_work(w, data, a.args, true, mut work)?
+        let keys = schema_attr_collect_keys_work(norm, mut work)?
+        schema_attr_check_work(w, trait_h, data, owner, d, norm, keys, self_ty, name, site, mut cache, mut work)?
+        out = norm
+    }
+    out
+}
+
+/// Collect normalized attribute keys, failing with `Gap` on any duplicate key.
+priv fn schema_attr_collect_keys_work(args: Vec<std.meta.AttrArg>, mut work: u64) -> Set<str> fails { Gap } {
+    schema_impl_charge(mut work, args.len())?
+    let keys: Set<str> = Set.new()
+    for arg in args {
+        if !keys.insert_str_view(arg.key) { fail Gap { what: "duplicate attribute key ${arg.key}" } }
+    }
+    keys
+}
+
+/// Check `args` against `attr_owner`'s declared `attrs:` struct first, then fall back to `trait_h`'s
+/// operation overrides so an explicit attribute field (e.g. `@std.Default(default)`) is not shadowed
+/// by a same-named trait operation (and stays consistent with the required-field check below).
+/// Callers must pass `arg_keys` containing exactly the keys in `args` when `data` is `.Some`.
+priv fn schema_attr_check_work(w: World, trait_h: blood.Hash, data: Option<(blood.Hash, u64)>, owner: blood.Hash, d: blood.Def, args: Vec<std.meta.AttrArg>, arg_keys: Set<str>, self_ty: std.meta.Ty, name: str, site: SchemaAttrSite, mut cache: SchemaAttrCache, mut work: u64) fails { Gap } {
+    schema_attr_check_in(w, .Some((trait_h, self_ty)), data, owner, d, args, arg_keys, name, site, mut cache, mut work)?
+}
+
+/// Shared validator for [[schema_attr_check_work]] and service/op `attrs:`-struct checks (which pass
+/// `ops_ctx = .None` because service and operation attributes do not override trait operations).
+priv fn schema_attr_check_in(w: World, ops_ctx: Option<(blood.Hash, std.meta.Ty)>, data: Option<(blood.Hash, u64)>, owner: blood.Hash, d: blood.Def, args: Vec<std.meta.AttrArg>, arg_keys: Set<str>, name: str, site: SchemaAttrSite, mut cache: SchemaAttrCache, mut work: u64) fails { Gap } {
+    let trait_di: Option<u64> = match ops_ctx {
+        .Some((trait_h, _)) => {
+            let di = world_def_idx(w, trait_h)?
+            let .Trait { type_params, .. } = w.defs.values[di].kind else { fail Gap { what: "attribute instance is not a trait" } }
+            if type_params.len() != 0 { fail Gap { what: "generic attribute trait" } }
+            .Some(di)
+        }
+        .None => .None
+    }
+    schema_impl_charge(mut work, 1)?
+    schema_impl_charge(mut work, args.len())?
+    if data is .Some((sd_h, sd_di)) {
+        let sd = w.defs.values[sd_di]
+        schema_attr_struct_ensure(sd, sd_h, mut cache.structs, mut work)?
+    }
+    if args.len() == 0 {
+        if data is .Some((sd_h, _)) {
+            if cache.structs.get_view(sd_h) is .Some(info) && info.required.len() != 0 {
+                schema_fail_missing_required(w, owner, site, name, info.required[0])?
+            }
+        }
+        return
+    }
+    for arg in args {
+        let field_ty: Option<std.meta.Ty> = match data {
+            .Some((sd_h, _)) => if cache.structs.get_view(sd_h) is .Some(info) { info.fields.get_cloned_str(arg.key) } else { .None },
+            .None => .None,
+        }
+        if field_ty is .Some(ty) && data is .Some((sd_h, sd_di)) {
+            let sd = w.defs.values[sd_di]
+            if ty.id >= sd.types.len() { fail Gap { what: "attribute data type outside arena" } }
+            let (ok, want): (bool, str) = match sd.types[ty.id] {
+                .Str => (arg.value is .Str, "str")
+                .Bool => (arg.value is .Bool, "bool")
+                .Scalar(kind) => match kind {
+                    .Bool => (arg.value is .Bool, "bool")
+                    .F16 | .F32 | .F64 => fail Gap { what: "unsupported attribute data type" }
+                    _ => (arg.value is .Int(n) && schema_attr_scalar_holds(kind, n), blood.codec.scalar_row(kind).spell)
+                }
+                .Named { def, args: targs } => schema_attr_enum_check_work(w, sd_h, sd, def, targs, arg.key, arg.value, mut cache, mut work)?
+                _ => fail Gap { what: "unsupported attribute data type" }
+            }
+            if !ok {
+                let got: str = match arg.value {
+                    .Bool => "bool"
+                    .Int => "int"
+                    .Str => "str"
+                    .Variant => "variant"
+                    .Fn(def) => fail Gap { what: schema_attr_def_mismatch(w, owner, d, arg.key, want, sd.types[ty.id], def) }
+                }
+                fail Gap { what: "attribute key `${arg.key}` expects `${want}`, got `${got}`" }
+            }
+        } else if ops_ctx is .Some((trait_h, self_ty)) && trait_di is .Some(di) {
+            let td = w.defs.values[di]
+            let .Trait { ops, .. } = td.kind else { fail Gap { what: "attribute instance is not a trait" } }
+            let oi = schema_attr_op_lookup(mut cache.ops, trait_h, ops, arg.key, mut work)?
+            if oi is .Some(k) { schema_attr_fn(w, td, trait_h, ops[k], d, owner, self_ty, arg.value, mut work)? } else {
+                fail Gap { what: "unknown attribute key ${arg.key}" }
+            }
+        } else {
+            fail Gap { what: "unknown attribute key ${arg.key}" }
+        }
+    }
+    if data is .Some((sd_h, _)) {
+        if cache.structs.get_view(sd_h) is .Some(info) && info.required.len() != 0 {
+            schema_impl_charge(mut work, info.required.len())?
+            for i in 0..info.required.len() {
+                if !arg_keys.contains_str(info.required[i]) {
+                    schema_fail_missing_required(w, owner, site, name, info.required[i])?
+                }
+            }
+        }
+    }
+}
+
+/// Describe a mismatched `AttrValue.Fn` (which `item_attr` emits for any resolved definition path,
+/// including `const`, `struct`, and `enum` names). `expand` records `test` names and `const` names
+/// outside explicit `@deriver(..., uses: [...])` in `w.names.by_hash` while omitting their
+/// declarations from `w.defs`, so an absent `w.defs` entry is never mislabeled as `fn`.
+priv fn schema_attr_def_mismatch(w: World, owner: blood.Hash, d: blood.Def, key: str, want: str, field_ty: std.meta.TyNode, def: std.meta.Def) -> str {
+    let h_opt: Option<blood.Hash> = try { .Some(world_ref(d, owner, def)?) } catch { Gap { .. } => .None }
+    let (kind, path): (str, str) = match h_opt {
+        .Some(h) => {
+            let k: str = match w.defs.index_of_opt(h) {
+                .Some(di) => match w.defs.values[di].kind {
+                    .Fn => return "attribute key `${key}` expects `${want}`, got `fn`"
+                    .Const => "const"
+                    .Struct => "struct"
+                    .Enum => "enum"
+                    .Trait => "trait"
+                    .Service => "service"
+                    .Layer => "layer"
+                    .Refined => "type"
+                    .Test => "test"
+                    .Bundle => "bundle"
+                    .Impl | .Unsupported => ""
+                }
+                .None => ""
+            }
+            (k, schema_path(w, h))
+        }
+        .None => ("", "")
+    }
+    let expected = if field_ty is .Named { "a `${want}` variant (`.Name`)" } else { "a `${want}` literal" }
+    let got = if kind != "" && path != "" { "`${kind}` `${path}`" }
+        else if kind != "" { "`${kind}`" }
+        else if path != "" { "`${path}`" }
+        else { "a named definition" }
+    "attribute key `${key}` expects ${expected}, got ${got} (constants and other named definitions are not supported here)"
+}
+
+priv fn schema_attr_enum_check_work(w: World, sd_h: blood.Hash, sd: blood.Def, def: std.meta.Def, targs: Vec<std.meta.Ty>, key: str, value: std.meta.AttrValue, mut cache: SchemaAttrCache, mut work: u64) -> (bool, str) fails { Gap } {
+    let th = world_ref(sd, sd_h, def)?
+    let tdi = w.defs.index_of_opt(th) ?? fail Gap { what: "schema missing definition ${hash_hex(th)}" }
+    let td = w.defs.values[tdi]
+    let .Enum { type_params, variants, .. } = td.kind else { fail Gap { what: "unsupported attribute data type" } }
+    if targs.len() != 0 || type_params.len() != 0 { fail Gap { what: "unsupported attribute data type" } }
+    if cache.enums.get_view(th) is .None && variants.len() != 0 {
+        schema_impl_charge(mut work, variants.len())?
+        let names: Set<str> = Set.new()
+        for v in variants {
+            if v.fields.len() != 0 { fail Gap { what: "unsupported attribute data type" } }
+            let _ = names.insert_str_view(v.name)
+        }
+        cache.enums.insert(th, names)
+    }
+    let ename = schema_short(schema_path(w, th))
+    let want = if ename != "" { ename } else { "enum" }
+    match value {
+        .Variant(name) => {
+            let known = match cache.enums.get_view(th) {
+                .Some(names) => names.contains_str(name),
+                .None => false,
+            }
+            if !known {
+                fail Gap { what: "attribute key `${key}` has unknown variant `.${name}` for `${want}`" }
+            }
+            (true, want)
+        }
+        .Bool | .Int | .Str | .Fn => (false, want)
+    }
+}
+
+priv fn schema_attr_scalar_holds(kind: std.meta.Scalar, value: i64) -> bool {
+    if kind is .Bool { return false }
+    let row = blood.codec.scalar_row(kind)
+    if row.float || row.bits == 0 { return false }
+    let mask = if row.bits >= 64 { std.u64.MAX } else { (1 << row.bits.to_u64()) - 1 }
+    if row.signed {
+        let lim = (mask >> 1).to_i64()
+        value >= ~lim && value <= lim
+    } else {
+        value >= 0 && value.to_u64() <= mask
+    }
+}
+
+priv fn schema_attr_fn(w: World, td: blood.Def, trait_h: blood.Hash, op: blood.DefOpSig, d: blood.Def, owner: blood.Hash, self_ty: std.meta.Ty, value: std.meta.AttrValue, mut work: u64) fails { Gap } {
+    let .Fn(def) = value else { fail Gap { what: "attribute operation ${op.name} requires a function" } }
+    let fh = world_ref(d, owner, def)?
+    let fdi = match w.defs.index_of_opt(fh) {
+        .Some(i) => i
+        .None => {
+            let path = schema_path(w, fh)
+            if path != "" {
+                fail Gap { what: "attribute operation ${op.name} requires a function, not `${path}`" }
+            }
+            fail Gap { what: "attribute function missing" }
+        }
+    }
+    let fd = w.defs.values[fdi]
+    let .Fn(func) = fd.kind else { fail Gap { what: "attribute operation override is not a function" } }
+    if func.type_params.len() != 0 { fail Gap { what: "generic attribute function" } }
+    if op.generics.len() != 0 { fail Gap { what: "generic attribute operation" } }
+    if func.params.len() != op.params.len() { fail Gap { what: "attribute function arity mismatch" } }
+    let subst = SchemaAttrSelfRef.Replace { owner, ty: self_ty }
+    schema_impl_charge(mut work, func.params.len())?
+    let func_memo: Map<u64, (str, u64)> = Map.new()
+    let func_self_memo: Map<u64, (str, u64)> = Map.new()
+    let op_memo: Map<u64, (str, u64)> = Map.new()
+    let op_self_memo: Map<u64, (str, u64)> = Map.new()
+    let matched: Map<(u64, u64), Set<str>> = Map.new()
+    for i in 0..func.params.len() {
+        let fb = func.params[i].binder
+        let ob = op.params[i].binder
+        let ftag = schema_attr_binder_tag(fb)
+        let otag = schema_attr_binder_tag(ob)
+        let ft = schema_binder_ty(fb)
+        let ot = schema_binder_ty(ob)
+        let pair = (ft.id, ot.id)
+        if ftag == otag {
+            if matched.get_view(pair) is .Some(tags) && tags.contains_str(ftag) { continue }
+        }
+        let fk = schema_attr_binder_key_step(fd, fh, fb, fd, .Keep, 0, mut work, mut func_memo, mut func_self_memo)?
+        let ok = schema_attr_binder_key_step(td, trait_h, ob, d, subst, 0, mut work, mut op_memo, mut op_self_memo)?
+        if fk != ok { fail Gap { what: "attribute function parameter or convention mismatch" } }
+        if func.params.len() > 1 {
+            let slot = matched.index_of_opt(pair)
+            if slot is .Some(si) {
+                let tags = matched.values_view_mut()
+                let _ = tags[si].insert_str_view(ftag)
+            } else {
+                let tags: Set<str> = Set.new()
+                let _ = tags.insert_str_view(ftag)
+                matched.insert(pair, tags)
+            }
+        }
+    }
+    let fr = schema_attr_type_key_step(fd, fh, func.ret, fd, .Keep, 0, mut work, mut func_memo, mut func_self_memo)?
+    let or = schema_attr_type_key_step(td, trait_h, op.ret, d, subst, 0, mut work, mut op_memo, mut op_self_memo)?
+    if fr != or { fail Gap { what: "attribute function return type mismatch" } }
+    if func.errors.len() != 0 {
+        schema_impl_charge(mut work, func.errors.len())?
+        let op_seen: Set<blood.Hash> = Set.new()
+        let op_cursor: u64 = 0
+        for e in func.errors {
+            let h = world_ref(fd, fh, e)?
+            if op_seen.contains(h) { continue }
+            let found = false
+            while op_cursor < op.errors.len() {
+                let a = op.errors[op_cursor]
+                op_cursor += 1
+                schema_impl_charge(mut work, 1)?
+                let ah = world_ref(td, trait_h, a)?
+                let _ = op_seen.insert(ah)
+                if ah == h {
+                    found = true
+                    break
+                }
+            }
+            if !found { fail Gap { what: "attribute function has an undeclared failure" } }
+        }
+    }
+    if func.services.len() != 0 { fail Gap { what: "attribute function needs services" } }
+    if func.pre.len() != 0 || func.post.len() != 0 { fail Gap { what: "attribute operation override cannot declare pre/post contracts" } }
+    if !schema_from_eq(func.from_clause, op.from_clause, mut work)? { fail Gap { what: "attribute function from clause mismatch" } }
+}
+
+priv const SCHEMA_ATTR_MAX_DEPTH: u64 = 128
+priv const SCHEMA_ATTR_MAX_KEY_BYTES: u64 = 65_536
+
+priv fn schema_attr_key_push(mut out: str, part: str, mut work: u64) fails { Gap } {
+    if part.len() > SCHEMA_ATTR_MAX_KEY_BYTES || out.len() > SCHEMA_ATTR_MAX_KEY_BYTES - part.len() {
+        fail Gap { what: "attribute type key size limit" }
+    }
+    schema_impl_charge(mut work, part.len())?
+    out.push(part)
+}
+
+priv fn schema_attr_key_wrap(prefix: str, inner: str, suffix: str, mut work: u64) -> str fails { Gap } {
+    let k: str = ""
+    schema_attr_key_push(mut k, prefix, mut work)?
+    schema_attr_key_push(mut k, inner, mut work)?
+    schema_attr_key_push(mut k, suffix, mut work)?
+    k
+}
+
+priv fn schema_attr_key_leaf(move key: str, mut work: u64) -> (str, u64) fails { Gap } {
+    schema_impl_charge(mut work, key.len())?
+    (key, 0)
+}
+
+priv fn schema_attr_type_key_step(
+    d: blood.Def,
+    owner: blood.Hash,
+    ty: std.meta.Ty,
+    self_def: blood.Def,
+    subst: SchemaAttrSelfRef,
+    depth: u64,
+    mut work: u64,
+    mut memo: Map<u64, (str, u64)>,
+    mut self_memo: Map<u64, (str, u64)>,
+) -> str fails { Gap } {
+    let active: Set<u64> = Set.new()
+    let (key, _) = schema_attr_type_key_in(d, owner, ty, self_def, subst, depth, mut work, mut active, mut memo, mut self_memo)?
+    key
+}
+
+priv fn schema_attr_binder_key_step(
+    d: blood.Def,
+    owner: blood.Hash,
+    binder: std.meta.Binder,
+    self_def: blood.Def,
+    subst: SchemaAttrSelfRef,
+    depth: u64,
+    mut work: u64,
+    mut memo: Map<u64, (str, u64)>,
+    mut self_memo: Map<u64, (str, u64)>,
+) -> str fails { Gap } {
+    schema_impl_charge(mut work, 1)?
+    let inner = schema_attr_type_key_step(d, owner, schema_binder_ty(binder), self_def, subst, depth, mut work, mut memo, mut self_memo)?
+    schema_attr_key_wrap("${schema_attr_binder_tag(binder)}(", inner, ")", mut work)?
+}
+
+/// Format `ty` as a canonical comparison key with cycle tracking, exact-height DAG memoization,
+/// and a `SCHEMA_ATTR_MAX_KEY_BYTES` output cap. Returns `(key, height)` where `height` is the
+/// longest recursive edge chain below `ty`, so a shallow visit never masks a deeper revisit at or
+/// past `SCHEMA_ATTR_MAX_DEPTH`. `self_def` is the replacement def when `subst` replaces
+/// `SelfRef`, and `self_memo` caches nodes inside it under `SchemaAttrSelfRef.Keep` so their
+/// arena indices stay disjoint from `d.types`.
+priv fn schema_attr_type_key_in(
+    d: blood.Def,
+    owner: blood.Hash,
+    ty: std.meta.Ty,
+    self_def: blood.Def,
+    subst: SchemaAttrSelfRef,
+    depth: u64,
+    mut work: u64,
+    mut active: Set<u64>,
+    mut memo: Map<u64, (str, u64)>,
+    mut self_memo: Map<u64, (str, u64)>,
+) -> (str, u64) fails { Gap } {
+    schema_impl_charge(mut work, 1)?
+    if depth >= SCHEMA_ATTR_MAX_DEPTH { fail Gap { what: "attribute type cycle or depth limit" } }
+    if ty.id >= d.types.len() { fail Gap { what: "attribute signature type outside arena" } }
+    match d.types[ty.id] {
+        .Unit => return schema_attr_key_leaf("unit", mut work)?
+        .Bool => return schema_attr_key_leaf("bool", mut work)?
+        .Str => return schema_attr_key_leaf("str", mut work)?
+        .Scalar(kind) => return schema_attr_key_leaf("scalar:${blood.codec.WireOrdinal_for_scalar_tag(kind)}", mut work)?
+        .Any(target) => return schema_attr_key_leaf("any:${hash_hex(world_ref(d, owner, target)?)}", mut work)?
+        .Variant { target, variant } => {
+            let h = hash_hex(world_ref(d, owner, target)?)
+            return (schema_attr_key_wrap("variant:$h:${variant.len()}:", variant, "", mut work)?, 0)
+        }
+        .Simd { lane, width } => return schema_attr_key_leaf("simd:${blood.codec.WireOrdinal_for_scalar_tag(lane)}:$width", mut work)?
+        .Text(form) => match form {
+            .String => return schema_attr_key_leaf("string", mut work)?
+            .Substring => return schema_attr_key_leaf("substring", mut work)?
+        }
+        .Named { def, args } => {
+            if args.len() != 0 { fail Gap { what: "generic attribute named type" } }
+            if def.id >= d.refs.len() { fail Gap { what: "attribute named reference outside arena" } }
+            let is_self_replace = d.refs[def.id] is .SelfRef && subst is .Replace
+            if !is_self_replace {
+                return schema_attr_key_leaf("named:${hash_hex(world_ref(d, owner, def)?)}", mut work)?
+            }
+        }
+        .Tuple(items) => {
+            if items.len() == 0 {
+                return schema_attr_key_leaf("tuple()", mut work)?
+            }
+        }
+        .Fn(ft) => { if ft.from.rows.len() != 0 { fail Gap { what: "attribute function type origin bounds" } } }
+        .Param => fail Gap { what: "generic attribute signature type" }
+        .SelfType => fail Gap { what: "reflection-only attribute SelfType" }
+        .Emitted => fail Gap { what: "attribute signature names a plan-written type" }
+        .ClosureFrom => fail Gap { what: "attribute signature closure ceiling" }
+        .Other => fail Gap { what: "unsupported attribute signature type" }
+        .Slice | .Buf | .View
+        | .Mut | .Array | .Closure => ()
+    }
+    if active.len() != 0 && active.contains(ty.id) { fail Gap { what: "attribute type cycle or depth limit" } }
+    if memo.len() != 0 {
+        if memo.get_view(ty.id) is .Some(entry) {
+            let cached_h = entry.1
+            if cached_h >= SCHEMA_ATTR_MAX_DEPTH - depth { fail Gap { what: "attribute type cycle or depth limit" } }
+            if depth == 0 { schema_impl_charge(mut work, entry.0.len())? }
+            return (entry.0.clone(), cached_h)
+        }
+    }
+    let _ = active.insert(ty.id)
+    let (key, height): (str, u64) = match d.types[ty.id] {
+        .Named => match subst {
+            .Replace { owner: rep_owner, ty: rep_ty } => {
+                if depth == 0 && self_memo.get_view(rep_ty.id) is .Some(entry) {
+                    if entry.1 >= SCHEMA_ATTR_MAX_DEPTH - 1 { fail Gap { what: "attribute type cycle or depth limit" } }
+                    schema_impl_charge(mut work, 1)?
+                    schema_impl_charge(mut work, entry.0.len())?
+                    (entry.0.clone(), entry.1 + 1)
+                } else {
+                    let sub_active: Set<u64> = Set.new()
+                    let empty_memo: Map<u64, (str, u64)> = Map.new()
+                    let (sk, sh) = schema_attr_type_key_in(self_def, rep_owner, rep_ty, self_def, .Keep, depth + 1, mut work, mut sub_active, mut self_memo, mut empty_memo)?
+                    (sk, sh + 1)
+                }
+            }
+            .Keep => fail Gap { what: "unsupported attribute signature type" }
+        }
+        .Slice(elem) => {
+            let (ck, ch) = schema_attr_type_key_in(d, owner, elem, self_def, subst, depth + 1, mut work, mut active, mut memo, mut self_memo)?
+            (schema_attr_key_wrap("slice(", ck, ")", mut work)?, ch + 1)
+        }
+        .Buf(elem) => {
+            let (ck, ch) = schema_attr_type_key_in(d, owner, elem, self_def, subst, depth + 1, mut work, mut active, mut memo, mut self_memo)?
+            (schema_attr_key_wrap("buf(", ck, ")", mut work)?, ch + 1)
+        }
+        .View(elem) => {
+            let (ck, ch) = schema_attr_type_key_in(d, owner, elem, self_def, subst, depth + 1, mut work, mut active, mut memo, mut self_memo)?
+            (schema_attr_key_wrap("view(", ck, ")", mut work)?, ch + 1)
+        }
+        .Mut(elem) => {
+            let (ck, ch) = schema_attr_type_key_in(d, owner, elem, self_def, subst, depth + 1, mut work, mut active, mut memo, mut self_memo)?
+            (schema_attr_key_wrap("mut(", ck, ")", mut work)?, ch + 1)
+        }
+        .Array { elem, len } => {
+            let (ck, ch) = schema_attr_type_key_in(d, owner, elem, self_def, subst, depth + 1, mut work, mut active, mut memo, mut self_memo)?
+            (schema_attr_key_wrap("array:$len(", ck, ")", mut work)?, ch + 1)
+        }
+        .Tuple(items) => {
+            let k: str = ""
+            schema_attr_key_push(mut k, "tuple(", mut work)?
+            let h: u64 = 0
+            for t in items {
+                let (tk, th) = schema_attr_type_key_in(d, owner, t, self_def, subst, depth + 1, mut work, mut active, mut memo, mut self_memo)?
+                schema_attr_key_push(mut k, tk, mut work)?
+                schema_attr_key_push(mut k, ";", mut work)?
+                let next = th + 1
+                if next > h { h = next }
+            }
+            schema_attr_key_push(mut k, ")", mut work)?
+            (k, h)
+        }
+        .Closure(ct) => {
+            let k: str = ""
+            schema_attr_key_push(mut k, "closure:${ct.forwards_fails}(", mut work)?
+            let h = schema_attr_binders_key_into(d, owner, ct.params, self_def, subst, depth + 1, mut work, mut active, mut memo, mut self_memo, mut k)?
+            schema_attr_key_push(mut k, ")->(", mut work)?
+            let (rk, rh) = schema_attr_type_key_in(d, owner, ct.ret, self_def, subst, depth + 1, mut work, mut active, mut memo, mut self_memo)?
+            schema_attr_key_push(mut k, rk, mut work)?
+            schema_attr_key_push(mut k, ")", mut work)?
+            let next = rh + 1
+            (k, if next > h { next } else { h })
+        }
+        .Fn(ft) => {
+            let k: str = ""
+            schema_attr_key_push(mut k, "fn(", mut work)?
+            let h = schema_attr_binders_key_into(d, owner, ft.params, self_def, subst, depth + 1, mut work, mut active, mut memo, mut self_memo, mut k)?
+            schema_attr_key_push(mut k, ")->(", mut work)?
+            let (rk, rh) = schema_attr_type_key_in(d, owner, ft.ret, self_def, subst, depth + 1, mut work, mut active, mut memo, mut self_memo)?
+            schema_attr_key_push(mut k, rk, mut work)?
+            schema_attr_key_push(mut k, ")", mut work)?
+            let next = rh + 1
+            (k, if next > h { next } else { h })
+        }
+        _ => fail Gap { what: "unsupported attribute signature type" }
+    }
+    let _ = active.remove(ty.id)
+    memo.insert(ty.id, (key.clone(), height))
+    (key, height)
+}
+
+priv fn schema_attr_binder_tag(binder: std.meta.Binder) -> str {
+    match binder { .View => "read", .Mut => "mut", .Move => "move" }
+}
+
+priv fn schema_attr_binders_key_into(
+    d: blood.Def,
+    owner: blood.Hash,
+    params: Vec<std.meta.Binder>,
+    self_def: blood.Def,
+    subst: SchemaAttrSelfRef,
+    depth: u64,
+    mut work: u64,
+    mut active: Set<u64>,
+    mut memo: Map<u64, (str, u64)>,
+    mut self_memo: Map<u64, (str, u64)>,
+    mut out: str,
+) -> u64 fails { Gap } {
+    let height: u64 = 0
+    for p in params {
+        schema_impl_charge(mut work, 1)?
+        let (pk, ph) = schema_attr_type_key_in(d, owner, schema_binder_ty(p), self_def, subst, depth, mut work, mut active, mut memo, mut self_memo)?
+        schema_attr_key_push(mut out, schema_attr_binder_tag(p), mut work)?
+        schema_attr_key_push(mut out, "(", mut work)?
+        schema_attr_key_push(mut out, pk, mut work)?
+        schema_attr_key_push(mut out, ");", mut work)?
+        let next = ph + 1
+        if next > height { height = next }
+    }
+    height
+}

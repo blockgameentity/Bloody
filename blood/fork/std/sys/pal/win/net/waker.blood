@@ -1,0 +1,319 @@
+/// Windows Winsock2 `WSAPoll`, socket resolution/close, and loopback waker helpers for `std/sys/pal/win/net.blood`.
+namespace std;
+
+/// Pins `win_fd_table` descriptor `raw`, verifies it holds a live `WinFdKind.Socket`, and returns
+/// its Win64 Winsock `SOCKET` handle paired with its current slot generation `gen32` (captured
+/// atomically while pinned so `Poll.Live` can detect close+reuse ABA). Fails `EBADF` for
+/// invalid/closed descriptors and `ENOTSOCK` for non-socket handles (`File`, `Pipe`, `Dir`, `Null`).
+pub fn std.rt.win_fd_resolve_socket(raw: i32) -> (u64, u32) fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let pin: WinFdPin = win_socket_pin(raw)?
+    let sock: u64 = pin.handle
+    let gen: u32 = win_fd_slot_gen(raw)
+    win_fd_unpin(move pin);
+    (sock, gen)
+}
+
+/// Calls `WSAPoll` over a contiguous `WsaPollFd` array at `fds_ptr` (`nfds >= 1`).
+pub fn std.rt.win_wsa_poll_many(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
+    if !(std.os.target() is .Windows) {
+        return std.sys.WIN_SOCKET_ERROR
+    }
+    provide { WinNetSys } {
+        WinNetSys.wsa_poll_many(std.rt.win_ptr(fds_ptr), nfds, timeout_ms)
+    }
+}
+
+/// Returns the raw `WSAGetLastError()` code on Windows (`0` on non-Windows).
+pub fn std.rt.win_wsa_last_error_code() -> i32 {
+    if !(std.os.target() is .Windows) {
+        return 0i32
+    }
+    provide { WinNetSys } { WinNetSys.wsa_get_last_error() }
+}
+
+/// Closes a raw Winsock `SOCKET`, returning the raw `closesocket` status (`0` on success,
+/// `SOCKET_ERROR` on failure). Shared with `std/os/win_fd_table.blood` so `closesocket` is
+/// declared once across `std/`.
+pub fn std.rt.win_closesocket(sock: u64) -> i32 {
+    if !(std.os.target() is .Windows) {
+        return 0i32
+    }
+    provide { WinNetSys } { WinNetSys.closesocket(sock) }
+}
+
+/// Closes a raw Winsock `SOCKET` quietly when valid (`!= WIN_INVALID_SOCKET`).
+pub fn std.rt.win_wsa_close_socket(sock: u64) {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    if sock != std.sys.WIN_INVALID_SOCKET && sock != 0u64 {
+        provide { WinNetSys } {
+            let _ = WinNetSys.closesocket(sock);
+            ()
+        }
+    }
+}
+
+/// Marks raw Winsock `SOCKET` `sock` non-blocking via `ioctlsocket(FIONBIO, 1)`. Returns `0` or
+/// translated `std.os.Errno.code`.
+priv fn win_wsa_raw_nonblock(sock: u64) -> i32 {
+    if !(std.os.target() is .Windows) {
+        return std.os.ENOSYS
+    }
+    let one: u32 = 1u32
+    let rc: i32 = provide { WinNetSys } {
+        WinNetSys.ioctlsocket(sock, std.os.FIONBIO.to_u32(), mut one)
+    }
+    if rc == std.sys.WIN_SOCKET_ERROR { win_last_wsa_errno() } else { 0i32 }
+}
+
+/// Clears `HANDLE_FLAG_INHERIT` on raw Winsock `SOCKET` `sock` via `SetHandleInformation`.
+/// Returns `0` or translated `std.os.Errno.code`.
+priv fn win_wsa_clear_inherit(sock: u64) -> i32 {
+    if !(std.os.target() is .Windows) {
+        return std.os.ENOSYS
+    }
+    let ok: i32 = provide { std.rt.WinKernelSys } {
+        std.rt.WinKernelSys.set_handle_information(sock, WIN_HANDLE_FLAG_INHERIT, 0u32)
+    }
+    if ok == 0i32 {
+        let err: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        std.sys.win32_error_to_errno(err)
+    } else {
+        0i32
+    }
+}
+
+/// Sets integer socket option `name` at `level` on raw Winsock `SOCKET` `sock` via `setsockopt`.
+/// Returns `0` or translated `std.os.Errno.code`.
+priv fn win_wsa_raw_set_opt(sock: u64, level: i32, name: i32, value: i32) -> i32 {
+    if !(std.os.target() is .Windows) {
+        return std.os.ENOSYS
+    }
+    let opt: std.os.SockOpt = std.os.SockOpt { value }
+    let rc: i32 = provide { WinNetSys } {
+        WinNetSys.setsockopt(sock, level, name, opt, 4i32)
+    }
+    if rc == std.sys.WIN_SOCKET_ERROR { win_last_wsa_errno() } else { 0i32 }
+}
+
+/// Creates a private connected loopback TCP socket pair `(read_sock, write_sock)` on `127.0.0.1:0`
+/// using an exclusive temporary listener (`SO_EXCLUSIVEADDRUSE`), verifying that the accepted peer
+/// matches the connecting client's exact local endpoint, closing the listener, and marking both
+/// endpoints non-blocking, `TCP_NODELAY`, and non-inheritable (`WSA_FLAG_NO_HANDLE_INHERIT` +
+/// `SetHandleInformation(..., HANDLE_FLAG_INHERIT, 0)`).
+pub fn std.rt.win_wsa_waker_open_pair() -> (u64, u64) fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    std.sys.wsa_ensure()?
+    let lst: u64 = provide { WinNetSys } {
+        WinNetSys.wsa_socket_w(
+            std.os.AF_INET,
+            std.os.SOCK_STREAM,
+            std.os.IPPROTO_TCP,
+            Option.None,
+            0u32,
+            std.sys.WIN_WSA_SOCKET_FLAGS,
+        )
+    }
+    if lst == std.sys.WIN_INVALID_SOCKET {
+        fail std.os.Errno { code: win_last_wsa_errno() }
+    }
+    let lst_inh_err: i32 = win_wsa_clear_inherit(lst)
+    if lst_inh_err != 0i32 {
+        std.rt.win_wsa_close_socket(lst)
+        fail std.os.Errno { code: lst_inh_err }
+    }
+    let excl_err: i32 = win_wsa_raw_set_opt(
+        lst,
+        std.os.SOL_SOCKET,
+        std.os.SO_EXCLUSIVEADDRUSE,
+        1i32,
+    )
+    if excl_err != 0i32 {
+        std.rt.win_wsa_close_socket(lst)
+        fail std.os.Errno { code: excl_err }
+    }
+    let bind_addr: std.os.SockAddrIn = std.os.sockaddr_in(0u16, std.os.htonl(0x7F00_0001u32))
+    let bind_rc: i32 = provide { WinNetSys } { WinNetSys.bind(lst, bind_addr, 16i32) }
+    if bind_rc == std.sys.WIN_SOCKET_ERROR {
+        let err: i32 = win_last_wsa_errno()
+        std.rt.win_wsa_close_socket(lst)
+        fail std.os.Errno { code: err }
+    }
+    let listen_rc: i32 = provide { WinNetSys } { WinNetSys.listen(lst, 1i32) }
+    if listen_rc == std.sys.WIN_SOCKET_ERROR {
+        let err: i32 = win_last_wsa_errno()
+        std.rt.win_wsa_close_socket(lst)
+        fail std.os.Errno { code: err }
+    }
+    let bound: std.os.SockAddrIn = std.os.sockaddr_in(0u16, 0u32)
+    let bound_len: std.os.SockLen = std.os.SockLen { len: 16u32 }
+    let name_rc: i32 = provide { WinNetSys } {
+        WinNetSys.getsockname(lst, mut bound, mut bound_len)
+    }
+    if name_rc == std.sys.WIN_SOCKET_ERROR || bound.port == 0u16 {
+        let err: i32 = win_last_wsa_errno()
+        std.rt.win_wsa_close_socket(lst)
+        fail std.os.Errno { code: err }
+    }
+    let wr: u64 = provide { WinNetSys } {
+        WinNetSys.wsa_socket_w(
+            std.os.AF_INET,
+            std.os.SOCK_STREAM,
+            std.os.IPPROTO_TCP,
+            Option.None,
+            0u32,
+            std.sys.WIN_WSA_SOCKET_FLAGS,
+        )
+    }
+    if wr == std.sys.WIN_INVALID_SOCKET {
+        let err: i32 = win_last_wsa_errno()
+        std.rt.win_wsa_close_socket(lst)
+        fail std.os.Errno { code: err }
+    }
+    let wr_inh_err: i32 = win_wsa_clear_inherit(wr)
+    if wr_inh_err != 0i32 {
+        std.rt.win_wsa_close_socket(wr)
+        std.rt.win_wsa_close_socket(lst)
+        fail std.os.Errno { code: wr_inh_err }
+    }
+    let conn_rc: i32 = provide { WinNetSys } { WinNetSys.connect(wr, bound, 16i32) }
+    if conn_rc == std.sys.WIN_SOCKET_ERROR {
+        let err: i32 = win_last_wsa_errno()
+        std.rt.win_wsa_close_socket(wr)
+        std.rt.win_wsa_close_socket(lst)
+        fail std.os.Errno { code: err }
+    }
+    let wr_local: std.os.SockAddrIn = std.os.sockaddr_in(0u16, 0u32)
+    let wr_len: std.os.SockLen = std.os.SockLen { len: 16u32 }
+    let wr_name_rc: i32 = provide { WinNetSys } {
+        WinNetSys.getsockname(wr, mut wr_local, mut wr_len)
+    }
+    if wr_name_rc == std.sys.WIN_SOCKET_ERROR {
+        let err: i32 = win_last_wsa_errno()
+        std.rt.win_wsa_close_socket(wr)
+        std.rt.win_wsa_close_socket(lst)
+        fail std.os.Errno { code: err }
+    }
+    let rd: u64 = loop (tries: u64 = 0u64) {
+        if tries >= 4u64 {
+            break std.sys.WIN_INVALID_SOCKET
+        }
+        let peer: std.os.SockAddrIn = std.os.sockaddr_in(0u16, 0u32)
+        let peer_len: std.os.SockLen = std.os.SockLen { len: 16u32 }
+        let accepted: u64 = provide { WinNetSys } {
+            WinNetSys.accept(lst, mut peer, mut peer_len)
+        }
+        if accepted == std.sys.WIN_INVALID_SOCKET {
+            break std.sys.WIN_INVALID_SOCKET
+        }
+        let acc_inh_err: i32 = win_wsa_clear_inherit(accepted)
+        if acc_inh_err != 0i32 {
+            std.rt.win_wsa_close_socket(accepted)
+            std.rt.win_wsa_close_socket(wr)
+            std.rt.win_wsa_close_socket(lst)
+            fail std.os.Errno { code: acc_inh_err }
+        }
+        if peer.len == wr_local.len
+            && peer.family == wr_local.family
+            && peer.addr == wr_local.addr
+            && peer.port == wr_local.port
+        {
+            break accepted
+        }
+        std.rt.win_wsa_close_socket(accepted)
+        continue(tries + 1u64)
+    }
+    std.rt.win_wsa_close_socket(lst)
+    if rd == std.sys.WIN_INVALID_SOCKET {
+        std.rt.win_wsa_close_socket(wr)
+        fail std.os.Errno { code: std.os.EACCES }
+    }
+    let nd_rd: i32 = win_wsa_raw_set_opt(rd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)
+    if nd_rd != 0i32 {
+        std.rt.win_wsa_close_socket(rd)
+        std.rt.win_wsa_close_socket(wr)
+        fail std.os.Errno { code: nd_rd }
+    }
+    let nd_wr: i32 = win_wsa_raw_set_opt(wr, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)
+    if nd_wr != 0i32 {
+        std.rt.win_wsa_close_socket(rd)
+        std.rt.win_wsa_close_socket(wr)
+        fail std.os.Errno { code: nd_wr }
+    }
+    let nb_rd: i32 = win_wsa_raw_nonblock(rd)
+    if nb_rd != 0i32 {
+        std.rt.win_wsa_close_socket(rd)
+        std.rt.win_wsa_close_socket(wr)
+        fail std.os.Errno { code: nb_rd }
+    }
+    let nb_wr: i32 = win_wsa_raw_nonblock(wr)
+    if nb_wr != 0i32 {
+        std.rt.win_wsa_close_socket(rd)
+        std.rt.win_wsa_close_socket(wr)
+        fail std.os.Errno { code: nb_wr }
+    };
+    (rd, wr)
+}
+
+/// Sends one byte to the Windows loopback waker's write socket using a stack-allocated 1-byte
+/// `@repr(C)` struct — zero `Arena`, zero `RtTls`, zero heap allocations.
+pub fn std.rt.win_wsa_waker_send_byte(write_sock: u64) {
+    let _ = std.rt.win_waker_trigger(write_sock, .None)
+}
+
+/// Sends one wake byte on the Windows loopback waker's `write_sock`, retrying `EINTR` and staying
+/// inside `std.rt` so callers holding a wake pin remain step-uncounted. When `send` returns
+/// `EAGAIN` and `read_sock` is `.Some(rd)` (a valid peer socket), coalesces the full send buffer
+/// only if a zero-timeout `WSAPoll` reports `rd` already readable. Returns `true` when the wake
+/// is queued or already readable, and `false` otherwise (including on non-Windows targets or
+/// invalid sockets) so the caller can mark the wake for retry.
+pub fn std.rt.win_waker_trigger(write_sock: u64, read_sock: Option<u64>) -> bool {
+    if !(std.os.target() is .Windows) || write_sock == std.sys.WIN_INVALID_SOCKET || write_sock == 0 {
+        return false
+    }
+    let one = WinWakerByte { b: 1 }
+    provide { WinNetSys } {
+        loop {
+            let n = WinNetSys.send_byte(write_sock, mut one, 1, 0)
+            if n == 1 { break true }
+            if n != std.sys.WIN_SOCKET_ERROR { break false }
+            let code = std.rt.wsa_err_to_errno(WinNetSys.wsa_get_last_error())
+            if code == std.os.EINTR { continue }
+            // TCP can still be waiting for an ACK after the reader drained the bytes.
+            // Coalesce a full send buffer only if the peer is already readable.
+            if code == std.os.EAGAIN && read_sock is .Some(rd) && rd != std.sys.WIN_INVALID_SOCKET && rd != 0 {
+                let pfd = std.sys.WsaPollFd {
+                    sock: rd, events: std.sys.WSA_POLLRDNORM, revents: 0, pad: 0,
+                }
+                break WinNetSys.wsa_poll(mut pfd, 1, 0) == 1 && (pfd.revents & std.sys.WSA_POLLRDNORM) != 0
+            }
+            break false
+        }
+    }
+}
+
+/// Drains all buffered bytes from the Windows loopback waker's read socket using a stack-allocated
+/// 64-byte `@repr(C)` buffer — zero `Arena`, zero `RtTls`, zero heap allocations.
+pub fn std.rt.win_wsa_waker_drain(read_sock: u64) {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    if read_sock == std.sys.WIN_INVALID_SOCKET || read_sock == 0u64 {
+        return
+    }
+    let buf: WinWakerDrainBuf = WinWakerDrainBuf { bytes: [0u8; 64] }
+    provide { WinNetSys } {
+        loop {
+            let n: i32 = WinNetSys.recv_drain(read_sock, mut buf, 64i32, 0i32)
+            if n <= 0i32 {
+                break ()
+            }
+        }
+    }
+}

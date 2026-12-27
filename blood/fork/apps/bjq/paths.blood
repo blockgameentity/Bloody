@@ -1,0 +1,778 @@
+namespace bjq;
+
+/// One step of an assignment path: an object member, an array index (negative counting from the
+/// end, kept as written), a slice of an array, or the `nan` index a path array may spell. jq
+/// reads a NaN index as "no such element" and refuses to write one; keeping it distinct is what
+/// lets `getpath([nan])` answer null without turning a real index into 0.
+priv enum PathStep {
+    Key { name: str },
+    Idx { at: i64, spelling: Option<str> },
+    Range { start: Option<SliceBound>, end: Option<SliceBound>, raw: Option<Value> },
+    NaN,
+    Raw { key: Value },
+}
+
+priv fn array_step(at: i64) -> PathStep {
+    .Idx { at, spelling: .None }
+}
+
+priv fn range_step(start: Option<SliceBound>, end: Option<SliceBound>) -> PathStep {
+    .Range { start, end, raw: .None }
+}
+
+/// jq uses the integer part to index but path(.[1.5]) emits the original number.
+priv fn number_step(text: str) -> PathStep {
+    if is_nan_text(text) { return .NaN }
+    .Idx { at: index_int_of(text), spelling: .Some(text.clone()) }
+}
+
+priv struct Path { steps: Vec<PathStep> }
+
+/// The largest array index any writer will materialize, jq's own headroom: an index past it is
+/// `Array index too large`, refused before a single null is padded. jq 1.7.1 itself tries to
+/// allocate here and dies; both array writers share this one check so neither can drift.
+priv const MAX_ARRAY_INDEX: i64 = 536_870_911i64;
+
+/// Refuses a negative index past the start of an array, and any index a writer would have to pad
+/// to. Read-only paths keep answering `null`, as jq does.
+priv fn check_array_index(index: i64) fails { Fault } {
+    if index < 0i64 { fail runtime("Out of bounds negative array index") }
+    if index > MAX_ARRAY_INDEX { fail runtime("Array index too large") }
+}
+
+
+priv fn simple_step(ast: Ast, stage: NodeId) -> Option<(PathStep, bool)> {
+    match ast.nodes[stage.raw] {
+        .Field { name, optional } => .Some((PathStep.Key { name: name.clone() }, optional)),
+        .Index { index, optional } => .Some((array_step(index), optional)),
+        .Slice { from, to, optional } => .Some((range_step(from, to), optional)),
+        _ => .None,
+    }
+}
+
+priv enum PathTargetMode {
+    Collect,
+    Stream { conts: Vec<Cont>, at: u64 },
+}
+
+priv struct PathTarget {
+    mode: PathTargetMode,
+    stop: Option<u64>,
+    escaped: bool = false,
+    paths: Vec<Path>,
+    projections: Vec<Vec<Projection>>,
+    sink: buf<EvalSink>,
+}
+
+@inline
+priv fn path_target_len(t: PathTarget) -> u64 {
+    if t.mode is .Collect {
+        t.paths.len()
+    } else if t.sink.len() != 0 {
+        sink_len(t.sink.get(0))
+    } else {
+        0
+    }
+}
+
+@inline
+priv fn path_target_done(ast: Ast, t_idx: u64) -> bool {
+    let t = ast.path_targets[t_idx];
+    if !(t.mode is .Collect) && t.sink.len() == 0 { return true }
+    limit_reached(path_target_len(t), t.stop)
+}
+
+priv fn path_target_emit(
+    mut ast: Ast,
+    prefix: Vec<PathStep>,
+    t_idx: u64,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if path_target_done(ast, t_idx) { return }
+    let stop = ast.path_targets[t_idx].stop;
+    let (cs, stream_at) = match ast.path_targets[t_idx].mode {
+        .Collect => {
+            ast.path_targets[t_idx].paths.push(Path { steps: prefix.clone() });
+            return
+        },
+        .Stream { conts, at } => (conts.clone(), at),
+    };
+    let val = path_value_of(prefix.view_of())
+    let s = std.buf.pop(mut ast.path_targets[t_idx].sink);
+    let err_opt: Option<Fault> = try {
+        // Delta 2 covers a dynamic slice's synthesized `{start, end}` object plus the path array.
+        let guarded = guard_container_depth(mut ast, move val, 2)?
+        eval_pipe_owned_limited(mut ast, cs, stream_at, move guarded, stop, mut s)?
+        .None
+    } catch {
+        err => .Some(err),
+    };
+    std.buf.push(mut ast.path_targets[t_idx].sink, move s);
+    if err_opt is .Some(err) {
+        ast.path_targets[t_idx].escaped = true;
+        fail err
+    }
+}
+
+/// jq 1.8.2 raises `Invalid path expression ...` only at `INDEX`/`INDEX_OPT`,
+/// `EACH`/`EACH_OPT`, or `PATH_END` (`src/execute.c:646,685,732`), formatting both
+/// key and target previews through `char[30]` (`limit = 29`).
+priv fn fail_invalid_path_result(v: Value) fails { Fault } {
+    let text = preview_json(v, 29);
+    fail runtime("Invalid path expression with result ${text}")
+}
+
+priv fn fail_invalid_path_iterate(v: Value) fails { Fault } {
+    let text = preview_json(v, 29);
+    fail runtime("Invalid path expression near attempt to iterate through ${text}")
+}
+
+priv fn fail_invalid_path_access(step: PathStep, v: Value) fails { Fault } {
+    let key = preview_json(path_step_value(step), 29);
+    let text = preview_json(v, 29);
+    fail runtime("Invalid path expression near attempt to access element ${key} of ${text}")
+}
+
+/// Updates `det_box` (`len == 0` when `path_intact`, `len == 1` when detached)
+/// with a newly produced spine value `v`. In jq 1.8.2 (`jv_identical`), unallocated
+/// immediates (`null`, `true`, `false`) equal to `at_path` preserve `path_intact`.
+priv fn set_detached_box(at_path: Value, move v: Value, mut det_box: buf<Value>) {
+    drain_buf_iter(mut det_box);
+    if (v is .Null | .Bool) && value_eq(v, at_path) {
+        drop_value_iter(move v)
+    } else {
+        det_box.push(move v)
+    }
+}
+
+priv fn path_subexpr_into(
+    mut ast: Ast,
+    id: NodeId,
+    at_path: Value,
+    detached: [Value],
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if detached.len != 0 {
+        eval_into(mut ast, id, detached[0], mut out)?
+    } else {
+        eval_into(mut ast, id, at_path, mut out)?
+    }
+}
+
+@derive(Copy)
+priv enum PathContKind {
+    Step,
+    TryExit { token: u64 },
+    Alt { flag: u64 },
+    Take { slot: u64 },
+    Skip { slot: u64, want: Option<u64> },
+    BadCount { slot: u64 },
+    Project { proj_id: u64, rev_at: u64 },
+    WhileNext { cond: NodeId, update: NodeId },
+    UntilNext { cond: NodeId, next: NodeId },
+    RecurseNext { step: NodeId, cond: Option<NodeId> },
+}
+
+@derive(Copy)
+priv struct PathCont {
+    id: NodeId,
+    env: u64,
+    kind: PathContKind,
+}
+
+priv fn pconts_of(ast: Ast, ids: Vec<NodeId>) -> Vec<PathCont> {
+    let out = Vec.with_capacity<PathCont>(ids.len());
+    for id in ids { out.push(PathCont { id, env: ast.cur, kind: .Step }) }
+    out
+}
+
+priv fn pconts_prefix(head: PathCont, tail: Vec<PathCont>, at: u64) -> Vec<PathCont> {
+    let out = Vec.with_capacity<PathCont>(1 + tail.len() - at);
+    out.push(head);
+    for i in at..tail.len() { out.push(tail[i]) }
+    out
+}
+
+/// Suspended continuation frame for a multi-output sub-operand inside `path(...)`,
+/// `del(...)`, `pick(...)`, or `|=` / `=` / `op=`. Single-output (`Flow.Single`)
+/// sub-operands bypass this path with zero allocations.
+@derive(Copy)
+priv enum PathOpKind {
+    BracketKey { next: NodeId, optional: bool },
+    SliceStart { next: NodeId, to: Option<NodeId>, optional: bool },
+    SliceEnd { next: NodeId, start_slot: u64, optional: bool },
+    NthKey,
+    GetpathArg,
+    SelectCond,
+    IfCond { then: NodeId, els: NodeId },
+    BindVal,
+    CallArg { func: u64, call_frame: u64, next: u64 },
+    CountArg { op: Builtin, expr: NodeId },
+    WhileCond { cond: NodeId, update: NodeId },
+    UntilCond { cond: NodeId, next: NodeId },
+    RecurseCond { step: NodeId, cond: NodeId },
+    DetachedVal,
+}
+
+priv struct PathOpFrame {
+    id: NodeId,
+    priv kind: Option<PathOpKind>,
+    t_idx: u64,
+    pconts: Vec<PathCont>,
+    at: u64,
+    base_prefix: u64,
+    base_rev: u64,
+    escaped_try: Option<u64> = .None,
+    prefix: buf<Vec<PathStep>>,
+    rev: buf<Vec<Projection>>,
+    at_holder: buf<Value>,
+    det_holder: buf<Value>,
+}
+
+priv struct PathOpState {
+    priv id: NodeId,
+    priv kind: Option<PathOpKind>,
+    priv t_idx: u64,
+    priv at: u64,
+    priv base_prefix: u64,
+    priv base_rev: u64,
+    priv pconts: Vec<PathCont>,
+    priv prefix: Vec<PathStep>,
+    priv rev: buf<Vec<Projection>>,
+    priv at_holder: buf<Value>,
+    priv det_holder: buf<Value>,
+    priv saved_try_escape: Option<u64>,
+}
+
+@inline
+priv fn path_operand_done(ast: Ast, slot: u64) -> bool {
+    path_target_done(ast, ast.path_ops[slot].t_idx)
+}
+
+priv fn merge_try_escape(mut dst: Option<u64>, src: Option<u64>) {
+    if src is .Some(e) {
+        match dst {
+            .Some(prev) => if e < prev { dst = .Some(e) },
+            .None => dst = .Some(e),
+        }
+    }
+}
+
+@derive(Copy)
+priv enum PathEscape { Open, Escaped }
+
+priv fn path_op_escape(ast: Ast, slot: u64) -> PathEscape {
+    if ast.path_targets[ast.path_ops[slot].t_idx].escaped { .Escaped } else { .Open }
+}
+
+priv fn path_op_restore_escape(mut ast: Ast, slot: u64, state: PathEscape) {
+    ast.path_targets[ast.path_ops[slot].t_idx].escaped = state is .Escaped
+    ast.path_ops[slot].escaped_try = .None
+}
+
+priv fn push_path_op_frame(
+    mut ast: Ast,
+    id: NodeId,
+    kind: Option<PathOpKind>,
+    t_idx: u64,
+    pconts: Vec<PathCont>,
+    at: u64,
+    mut prefix: Vec<PathStep>,
+    move rev_opt: Option<Vec<Projection>>,
+    move owned_at: Value,
+    detached: [Value],
+) -> u64 {
+    let base_prefix = prefix.len()
+    let taken_prefix = move prefix
+    prefix = []
+    let base_rev: u64 = 0
+    let rev_buf = std.buf.new<Vec<Projection>>()
+    if move rev_opt is .Some(r) {
+        base_rev = r.len()
+        rev_buf.push(move r)
+    }
+    let det_holder = std.buf.new<Value>()
+    if detached.len != 0 { det_holder.push(clone_value(detached[0])) }
+    let slot = ast.path_ops.len()
+    ast.path_ops.push(PathOpFrame {
+        id,
+        kind,
+        t_idx,
+        pconts: pconts.clone(),
+        at,
+        base_prefix,
+        base_rev,
+        prefix: std.buf.one(move taken_prefix),
+        rev: move rev_buf,
+        at_holder: std.buf.one(move owned_at),
+        det_holder: move det_holder,
+    })
+    slot
+}
+
+priv fn pop_path_op_frame(
+    mut ast: Ast,
+    mut prefix: Vec<PathStep>,
+) -> (Option<Vec<Projection>>, Option<u64>) {
+    let finished = ast.path_ops.items.pop()
+    drain_buf_iter(mut finished.at_holder)
+    drain_buf_iter(mut finished.det_holder)
+    let restored_prefix = std.buf.pop(mut finished.prefix)
+    restored_prefix.truncate(finished.base_prefix)
+    prefix = move restored_prefix
+    let restored_rev: Option<Vec<Projection>> = if finished.rev.len() != 0 {
+        let r = std.buf.pop(mut finished.rev)
+        r.truncate(finished.base_rev)
+        .Some(move r)
+    } else {
+        .None
+    }
+    (move restored_rev, finished.escaped_try)
+}
+
+priv fn checkout_path_op(mut ast: Ast, slot: u64) -> PathOpState {
+    ast.path_ops[slot].escaped_try = .None
+    let rev = std.buf.new<Vec<Projection>>()
+    if ast.path_ops[slot].rev.len() != 0 {
+        rev.push(std.buf.pop(mut ast.path_ops[slot].rev))
+    }
+    let det_holder = std.buf.new<Value>()
+    if ast.path_ops[slot].det_holder.len() != 0 {
+        det_holder.push(std.buf.pop(mut ast.path_ops[slot].det_holder))
+    }
+    let saved_try_escape = ast.try_escape
+    ast.try_escape = .None
+    PathOpState {
+        id: ast.path_ops[slot].id,
+        kind: ast.path_ops[slot].kind,
+        t_idx: ast.path_ops[slot].t_idx,
+        at: ast.path_ops[slot].at,
+        base_prefix: ast.path_ops[slot].base_prefix,
+        base_rev: ast.path_ops[slot].base_rev,
+        pconts: ast.path_ops[slot].pconts.clone(),
+        prefix: std.buf.pop(mut ast.path_ops[slot].prefix),
+        rev: move rev,
+        at_holder: std.buf.one(std.buf.pop(mut ast.path_ops[slot].at_holder)),
+        det_holder: move det_holder,
+        saved_try_escape,
+    }
+}
+
+priv fn restore_path_op(
+    mut ast: Ast,
+    slot: u64,
+    move st: PathOpState,
+    move err_opt: Option<Fault>,
+) fails { Fault } {
+    let PathOpState {
+        base_prefix, base_rev, prefix, rev, at_holder, det_holder, saved_try_escape, ..
+    } = move st
+    prefix.truncate(base_prefix)
+    std.buf.push(mut ast.path_ops[slot].prefix, move prefix)
+    if rev.len() != 0 {
+        let loc_rev = rev.pop()
+        loc_rev.truncate(base_rev)
+        std.buf.push(mut ast.path_ops[slot].rev, move loc_rev)
+    }
+    std.buf.push(mut ast.path_ops[slot].at_holder, at_holder.pop())
+    if det_holder.len() != 0 {
+        std.buf.push(mut ast.path_ops[slot].det_holder, det_holder.pop())
+    }
+    let inner_esc = ast.try_escape
+    ast.try_escape = saved_try_escape
+    if move err_opt is .Some(err) {
+        merge_try_escape(mut ast.path_ops[slot].escaped_try, inner_esc)
+        fail err
+    }
+}
+
+priv fn empty_object_standin() -> Value {
+    Value.Object(JsonObj {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<Value>(),
+        index: std.buf.new<u32>(),
+    })
+}
+
+priv fn sink_one_stop() -> EvalSink {
+    EvalSink {
+        mode: .Count,
+        items: std.buf.new<Value>(),
+        fmt: Format { compact: true, sorted: false, zero: false },
+        style: EmitStyle.Json,
+        unbuffered: false,
+        produced: false,
+        last_truthy: false,
+        count: 0u64,
+        out: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn path_stream_subexpr_with_rev(
+    mut ast: Ast,
+    node_id: NodeId,
+    subexpr: NodeId,
+    kind: PathOpKind,
+    mut rev: Vec<Projection>,
+    pconts: Vec<PathCont>,
+    at: u64,
+    mut prefix: Vec<PathStep>,
+    at_path: Value,
+    detached: [Value],
+    t_idx: u64,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if path_target_done(ast, t_idx) { return }
+    if ast.products >= ast.max_depth { fail runtime("recursion limit exceeded") }
+    ast.products += 1;
+    defer { ast.products -= 1 }
+
+    let base_rev = rev.len();
+    let taken_rev = move rev;
+    rev = [];
+    let leaf_obj_only = detached.len == 0 && at >= pconts.len() && (at_path is .Object)
+        && ((kind is .NthKey) || ((kind is .BracketKey { next, .. }) && (ast.nodes[next.raw] is .Identity) && base_rev == 0));
+    let owned_at = if leaf_obj_only { empty_object_standin() } else { clone_value(at_path) };
+    let slot = push_path_op_frame(
+        mut ast, node_id, .Some(kind), t_idx, pconts, at,
+        mut prefix, .Some(move taken_rev), move owned_at, detached,
+    )
+
+    let conts: Vec<Cont> = [Cont { id: node_id, env: ast.cur, kind: .PathOperand { slot } }];
+    let sub_sink = sink_one_stop();
+    let err_opt: Option<Fault> = try {
+        if detached.len != 0 {
+            eval_stage_limited(mut ast, subexpr, conts, 0, detached[0], .Some(1), mut sub_sink)?
+        } else {
+            eval_stage_limited(mut ast, subexpr, conts, 0, at_path, .Some(1), mut sub_sink)?
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    };
+
+    let (restored_rev, escaped_try) = pop_path_op_frame(mut ast, mut prefix)
+    if move restored_rev is .Some(r) { rev = move r }
+    if err_opt is .Some(err) {
+        merge_try_escape(mut ast.try_escape, escaped_try)
+        fail err
+    }
+}
+
+priv fn path_stream_subexpr(
+    mut ast: Ast,
+    node_id: NodeId,
+    subexpr: NodeId,
+    kind: PathOpKind,
+    pconts: Vec<PathCont>,
+    at: u64,
+    mut prefix: Vec<PathStep>,
+    at_path: Value,
+    detached: [Value],
+    t_idx: u64,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let empty_rev: Vec<Projection> = [];
+    path_stream_subexpr_with_rev(
+        mut ast, node_id, subexpr, kind, mut empty_rev,
+        pconts, at, mut prefix, at_path, detached, t_idx,
+    )?
+}
+
+priv fn run_path_bind_body(
+    mut ast: Ast,
+    op_slot: u64,
+    body_id: NodeId,
+    env: u64,
+    move vars: Vec<Value>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if path_operand_done(ast, op_slot) {
+        truncate_vec_values_iter(mut vars, 0)
+        sink_push(mut sink, .Null)?
+        return
+    }
+    let PathOpState {
+        id, kind, t_idx, at, base_prefix, base_rev, pconts,
+        prefix, rev, at_holder, det_holder, saved_try_escape,
+    } = checkout_path_op(mut ast, op_slot)
+    let prev = ast.cur
+    let frame = push_frame(mut ast, env, move vars, [])
+    let err_opt: Option<Fault> = try {
+        path_stage_at(
+            mut ast, body_id, pconts, at,
+            mut prefix, at_holder.get(0), det_holder.view_of(), t_idx,
+        )?
+        .None
+    } catch { err => .Some(err) }
+    pop_frame(mut ast, frame, prev)
+    restore_path_op(
+        mut ast, op_slot,
+        PathOpState {
+            id, kind, t_idx, at, base_prefix, base_rev, pconts,
+            prefix: move prefix, rev: move rev, at_holder: move at_holder,
+            det_holder: move det_holder, saved_try_escape,
+        },
+        move err_opt,
+    )?
+    if path_operand_done(ast, op_slot) {
+        sink_push(mut sink, .Null)?
+    }
+}
+
+priv fn run_path_operand(
+    mut ast: Ast,
+    slot: u64,
+    move cur: Value,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if path_operand_done(ast, slot) {
+        drop_value_iter(move cur);
+        return
+    }
+    let PathOpState {
+        id, kind, t_idx, at, base_prefix, base_rev, pconts,
+        prefix: loc_prefix, rev: rev_box, at_holder: loc_at,
+        det_holder: loc_det, saved_try_escape,
+    } = checkout_path_op(mut ast, slot)
+    let .Some(op_kind) = kind else {
+        drop_value_iter(move cur)
+        restore_path_op(
+            mut ast, slot,
+            PathOpState {
+                id, kind, t_idx, at, base_prefix, base_rev, pconts,
+                prefix: move loc_prefix, rev: move rev_box, at_holder: move loc_at,
+                det_holder: move loc_det, saved_try_escape,
+            },
+            .Some(runtime("internal: missing path operand kind")),
+        )?
+        return
+    }
+    let loc_rev = std.buf.pop(mut rev_box)
+
+    let item_box = std.buf.one(move cur);
+    let err_opt: Option<Fault> = try {
+        let v_at = loc_at.get(0);
+        let v_det = loc_det.view_of();
+        match op_kind {
+            .BracketKey { next, optional } => {
+                loc_rev.push(.At { step: dynamic_step(item_box.get(0)), optional });
+                path_peel_brackets(mut ast, next, mut loc_rev, pconts, at, mut loc_prefix, v_at, v_det, t_idx)?
+            },
+            .SliceStart { next, to, optional } => {
+                path_slice_after_start(
+                    mut ast, id, next, item_box.pop(), to, optional,
+                    mut loc_rev, pconts, at, mut loc_prefix, v_at, v_det, t_idx,
+                )?
+            },
+            .SliceEnd { next, start_slot, optional } => {
+                let start_v = clone_value(ast.binds[start_slot]);
+                loc_rev.push(slice_projection(move start_v, item_box.pop(), optional));
+                path_peel_brackets(mut ast, next, mut loc_rev, pconts, at, mut loc_prefix, v_at, v_det, t_idx)?
+            },
+            .NthKey => {
+                let step = dynamic_step(item_box.get(0));
+                path_step_single(mut ast, step, false, pconts, at, mut loc_prefix, v_at, v_det, t_idx)?
+            },
+            .GetpathArg => {
+                path_getpath_one(mut ast, item_box.get(0), pconts, at, mut loc_prefix, v_at, v_det, t_idx)?
+            },
+            .SelectCond => {
+                if truthy(item_box.get(0)) {
+                    path_continue(mut ast, pconts, at, mut loc_prefix, v_at, v_det, t_idx)?
+                }
+            },
+            .IfCond { then, els } => {
+                let chosen = if truthy(item_box.get(0)) { then } else { els };
+                path_stage_at(mut ast, chosen, pconts, at, mut loc_prefix, v_at, v_det, t_idx)?
+            },
+            .BindVal => {
+                paths_bind_one(mut ast, id, item_box.pop(), pconts, at, mut loc_prefix, v_at, v_det, t_idx)?
+            },
+            .CallArg { func, call_frame, next } => {
+                let bound = ast.frames[call_frame].vars.len();
+                ast.frames[call_frame].vars.push(item_box.pop());
+                defer { truncate_vec_values_iter(mut ast.frames[call_frame].vars, bound) }
+                paths_call_arguments(mut ast, func, call_frame, next, pconts, at, mut loc_prefix, v_at, v_det, t_idx)?
+            },
+            .CountArg { op, expr } => {
+                path_counted_one(mut ast, id, op, item_box.get(0), expr, pconts, at, mut loc_prefix, v_at, v_det, t_idx)?
+            },
+            .WhileCond { cond, update } => {
+                path_while_branch(mut ast, id, cond, update, item_box.get(0), pconts, at, mut loc_prefix, v_at, v_det, t_idx)?
+            },
+            .UntilCond { cond, next } => {
+                path_until_branch(mut ast, id, cond, next, item_box.get(0), pconts, at, mut loc_prefix, v_at, v_det, t_idx)?
+            },
+            .RecurseCond { step, cond } => {
+                if truthy(item_box.get(0)) {
+                    path_recurse_custom(mut ast, id, step, .Some(cond), pconts, at, mut loc_prefix, v_at, v_det, t_idx)?
+                }
+            },
+            .DetachedVal => {
+                let det_box = std.buf.new<Value>();
+                defer { drain_buf_iter(mut det_box) }
+                set_detached_box(v_at, item_box.pop(), mut det_box);
+                path_continue(mut ast, pconts, at, mut loc_prefix, v_at, det_box.view_of(), t_idx)?
+            },
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    };
+
+    drain_buf_iter(mut item_box);
+    rev_box.push(move loc_rev)
+    restore_path_op(
+        mut ast, slot,
+        PathOpState {
+            id, kind, t_idx, at, base_prefix, base_rev, pconts,
+            prefix: move loc_prefix, rev: move rev_box, at_holder: move loc_at,
+            det_holder: move loc_det, saved_try_escape,
+        },
+        move err_opt,
+    )?
+}
+
+/// Extracts a single child from a borrowed `cur` without ever cloning the parent container.
+priv fn read_child_borrowed(cur: Value, step: PathStep, optional: bool) -> Option<Value> fails { Fault } {
+    match step {
+        .Key { name } => match cur {
+            .Object(obj) => match json_obj_find_idx(obj, name) {
+                .Some(pos) => .Some(clone_value(obj.values.get(pos))),
+                .None => .Some(Value.Null),
+            },
+            .Null => .Some(Value.Null),
+            _ => if optional { .None } else { fail_field(cur, name)?; .None },
+        },
+        .Idx { at: idx, .. } => match cur {
+            .List { items } => match resolve_index(items.len(), idx) {
+                .Some(pos) => .Some(clone_value(items.get(pos))),
+                .None => .Some(Value.Null),
+            },
+            .Null => .Some(Value.Null),
+            _ => if optional { .None } else { fail_index_step(cur, step)?; .None },
+        },
+        .NaN => if cur is .List | .Null {
+            .Some(Value.Null)
+        } else if optional {
+            .None
+        } else {
+            fail_index_nan(cur)?;
+            .None
+        },
+        .Range { start, end, raw } => {
+            let sliced = std.buf.new<Value>();
+            defer { drain_buf_iter(mut sliced) }
+            slice_into_raw(cur, start, end, raw, optional, mut sliced)?;
+            if sliced.len() == 0 { .None } else { .Some(sliced.pop()) }
+        },
+        .Raw { key } => try {
+            .Some(raw_subscript(cur, key)?)
+        } catch {
+            err => if optional { .None } else { fail err },
+        },
+    }
+}
+
+priv fn step_owned_box(
+    at_path: Value,
+    mut cur_box: buf<Value>,
+    step: PathStep,
+    optional: bool,
+) -> bool fails { Fault } {
+    if cur_box.len() == 0 {
+        let .Some(next_v) = read_child_borrowed(at_path, step, optional)? else { return false };
+        cur_box.push(move next_v);
+        return true
+    }
+    let cur_v = cur_box.pop();
+    let next_opt: Option<Value> = try {
+        .Some(read_child(move cur_v, step)?)
+    } catch {
+        err => if optional { .None } else { fail err },
+    };
+    let .Some(next_v) = move next_opt else { return false };
+    cur_box.push(move next_v);
+    true
+}
+
+/// The paths `id` names in `input`, in the order a traversal makes them.
+priv fn paths_into(
+    mut ast: Ast,
+    id: NodeId,
+    input: Value,
+    mut prefix: Vec<PathStep>,
+    mut out: Vec<Path>,
+) needs { QueryHost } fails { Fault } {
+    let taken = move out;
+    out = [];
+    let t_idx = ast.path_targets.len();
+    ast.path_targets.push(PathTarget {
+        mode: .Collect,
+        stop: .None,
+        paths: move taken,
+        projections: [],
+        sink: std.buf.new<EvalSink>(),
+    });
+    let empty_conts: Vec<PathCont> = [];
+    let empty_det: [Value; 0] = [];
+    let failed: Option<Fault> = provide { DiscardStdio } {
+        try {
+            path_stage_at(mut ast, id, empty_conts, 0, mut prefix, input, empty_det[0..0], t_idx)?;
+            .None
+        } catch {
+            err => .Some(err),
+        }
+    };
+    let finished = ast.path_targets.items.pop();
+    out = move finished.paths;
+    if failed is .Some(err) { fail err }
+}
+
+priv fn named_paths_limited(
+    mut ast: Ast,
+    filter: NodeId,
+    input: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if sink_reached(sink, stop) { return }
+    let taken_sink = move sink;
+    sink = sink_buf(std.buf.new<Value>());
+    let t_idx = ast.path_targets.len();
+    ast.path_targets.push(PathTarget {
+        mode: .Stream { conts: conts.clone(), at },
+        stop,
+        paths: [],
+        projections: [],
+        sink: std.buf.one(move taken_sink),
+    });
+    let prefix: Vec<PathStep> = [];
+    let empty_conts: Vec<PathCont> = [];
+    let empty_det: [Value; 0] = [];
+    let failed: Option<Fault> = try {
+        path_stage_at(mut ast, filter, empty_conts, 0, mut prefix, input, empty_det[0..0], t_idx)?;
+        .None
+    } catch {
+        err => .Some(err),
+    };
+    let finished = ast.path_targets.items.pop();
+    sink = std.buf.pop(mut finished.sink);
+    if failed is .Some(err) { fail err }
+}
+
+priv fn named_paths_into(mut ast: Ast, filter: NodeId, input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let taken = move out;
+    out = std.buf.new<Value>();
+    let sink = sink_buf(move taken);
+    let empty_conts: Vec<Cont> = [];
+    let failed: Option<Fault> = provide { DiscardStdio } {
+        try {
+            named_paths_limited(mut ast, filter, input, empty_conts, 0, .None, mut sink)?;
+            .None
+        } catch {
+            err => .Some(err),
+        }
+    };
+    out = move sink.items;
+    if failed is .Some(err) { fail err }
+}

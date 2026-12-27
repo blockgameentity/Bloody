@@ -1,0 +1,871 @@
+/// Linux `io_uring` unary worker reusing [[UnarySlot]] and the shared [[unary_slot_parse]]
+/// parse/dispatch loop. Entered from [[unary_worker_shared]] on Linux only when
+/// [[std.sys.Net.native_fd]] returns `Some` and [[std.sys.Poll.open]] returns a kernel-backed
+/// queue ([[std.sys.Poller.is_system]]). Falls back cleanly to [[run_unary_worker]] (`Poll`)
+/// whenever either layer is not host-backed or [[std.sys.Uring.open]] returns `None` (non-Linux,
+/// default Docker seccomp, or kernel < 6.0).
+namespace grpc;
+
+priv const UR_SHUTDOWN_CANCEL_RETRIES: u32 = 16u32
+priv const UR_SHUTDOWN_NO_PROGRESS_MAX: u32 = 64u32
+priv const UR_TX_SLAB_CAP: u64 = 8_192u64
+priv const UR_TX_SLAB_MAX: u64 = 16_384u64
+priv const UR_FREE_TX_LIMIT: u64 = 64u64
+priv const UR_SYNC_SEND_THRESHOLD: u64 = 16_384u64
+priv const UR_ACCEPT_BACKOFF_NS: u64 = 10_000_000u64
+priv const UR_MIN_TIMEOUT_NS: u64 = 100_000u64
+priv const UR_SLOT_OUT_HIGH_WATER: u64 = 1_048_576u64
+
+@derive(Copy, Eq)
+priv enum UringRunOutcome { Unavailable, Stopped }
+
+priv struct UringSlotMeta {
+    priv tx_len: u64 = 0u64
+    priv tx_off: u64 = 0u64
+    priv tx_inflight: bool = false
+    priv tx_cancel_pending: bool = false
+    priv tx_aborted: bool = false
+    priv recv_armed: bool = false
+    /// Exact `user_data` (including its distinct per-arm generation) of the currently armed
+    /// multishot `RECV` or `POLL_ADD`, so a deferred/stale cancel can never match a re-armed op.
+    priv rx_ud: u64 = 0u64
+    priv poll_mode: bool = false
+    priv want_poll_mode: bool = false
+    priv rearm_queued: bool = false
+    priv drain_queued: bool = false
+    priv rx_paused: bool = false
+    priv rx_cancel_pending: bool = false
+    priv peer_hup: bool = false
+    priv tx_dirty: bool = false
+    priv closing: bool = false
+}
+
+/// Pure transition: records a newly armed `RECV` or `POLL_ADD` with `rx_ud`.
+@inline
+priv fn ur_meta_arm_rx(mut meta: UringSlotMeta, rx_ud: u64) {
+    meta.recv_armed = true
+    meta.rx_ud = rx_ud
+    meta.rx_cancel_pending = false
+}
+
+/// Pure transition: requests cancellation of the currently armed RX op without clearing
+/// `recv_armed` (`cancel != complete`). Returns `Some(target_ud)` when a cancel should be queued.
+@inline
+priv fn ur_meta_request_rx_cancel(mut meta: UringSlotMeta) -> Option<u64> {
+    if meta.recv_armed && !meta.rx_cancel_pending && meta.rx_ud != 0u64 {
+        meta.rx_cancel_pending = true
+        return Option.Some { value: meta.rx_ud }
+    }
+    Option.None
+}
+
+/// Pure transition: checks whether an RX CQE matches the currently armed op, updating
+/// `recv_armed` / `rx_cancel_pending` on terminal (`!more`) completions.
+/// Returns `(matched, was_cancel)`.
+@inline
+priv fn ur_meta_on_rx_cqe(mut meta: UringSlotMeta, cqe_ud: u64, more: bool) -> (bool, bool) {
+    if !meta.recv_armed || cqe_ud != meta.rx_ud {
+        return (false, false)
+    }
+    let was_cancel: bool = meta.rx_cancel_pending
+    if !more {
+        meta.recv_armed = false
+        meta.rx_cancel_pending = false
+        meta.rx_ud = 0u64
+    }
+    (true, was_cancel)
+}
+
+/// Pure predicate: true iff `fd` may be closed safely because `closing` is set and zero queued
+/// or in-flight RX/TX SQEs (or unsent non-aborted bytes) remain.
+@inline
+priv fn ur_meta_can_close(meta: UringSlotMeta, has_unsent: bool) -> bool {
+    meta.closing && !meta.recv_armed && !meta.tx_inflight && (meta.tx_aborted || !has_unsent)
+}
+
+/// Pure predicate: true iff a deferred RX cancel target still refers to the currently armed RX op.
+@inline
+priv fn ur_rx_cancel_live(meta: UringSlotMeta, fd_open: bool, target_ud: u64) -> bool {
+    fd_open && meta.recv_armed && meta.rx_ud == target_ud
+}
+
+/// Pure predicate: true iff a deferred SEND cancel target still refers to the slot's active SEND.
+@inline
+priv fn ur_tx_cancel_live(meta: UringSlotMeta, fd_open: bool, slot_gen: u64, target_ud: u64) -> bool {
+    fd_open && meta.tx_inflight && http.uring.gen(target_ud) == (slot_gen & http.uring.GEN_MASK)
+}
+
+/// Pure transition: records a pending SEND cancellation without clearing `tx_inflight`.
+@inline
+priv fn ur_meta_request_tx_cancel(mut meta: UringSlotMeta, slot_gen: u64, idx: u64) -> Option<u64> {
+    if meta.tx_inflight && !meta.tx_cancel_pending {
+        meta.tx_cancel_pending = true
+        return .Some(http.uring.user_data(http.uring.TAG_SEND, slot_gen, idx))
+    }
+    Option.None
+}
+
+@inline
+priv fn ur_swap_bytes(mut a: std.bytes.Bytes, mut b: std.bytes.Bytes) {
+    let tmp = move a
+    a = move b
+    b = move tmp
+}
+
+priv fn ur_take_tx(mut pool: Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
+    if pool.len() > 0 {
+        let last: u64 = pool.len() - 1u64
+        let popped: Option<std.bytes.Bytes> = try { Option.Some { value: pool.swap_remove(last)? } } catch { NotFound { .. } => Option.None }
+        if popped is .Some(b) { return b }
+    }
+    std.bytes.Bytes.with_capacity(UR_TX_SLAB_CAP)
+}
+
+priv fn ur_put_tx(mut pool: Vec<std.bytes.Bytes>, move b: std.bytes.Bytes) {
+    let buf: std.bytes.Bytes = b
+    if pool.len() < UR_FREE_TX_LIMIT && buf.cap() > 0 && buf.cap() <= UR_TX_SLAB_MAX {
+        buf.clear()
+        pool.push(move buf)
+    }
+}
+
+/// Pops a recycled slot index from `free_slots` in O(1), or returns `(slots_len, false)` to append.
+@inline
+priv fn ur_pop_free_slot(mut free_slots: Vec<u64>, slots_len: u64) -> (u64, bool) {
+    let n: u64 = free_slots.len()
+    if n > 0u64 {
+        let last: u64 = n - 1u64
+        let idx: u64 = free_slots[last]
+        free_slots.truncate(last)
+        return (idx, true)
+    }
+    (slots_len, false)
+}
+
+/// Inserts a newly accepted `(slot, meta)` at a recycled `free_slots` index or appends at the end.
+@inline
+priv fn ur_insert_slot<H: FastUnaryHandler>(
+    mut slots: Vec<UnarySlot<H>>,
+    mut metas: Vec<UringSlotMeta>,
+    mut free_slots: Vec<u64>,
+    move ns: UnarySlot<H>,
+    move nm: UringSlotMeta,
+) -> u64 {
+    let (slot_idx, reused) = ur_pop_free_slot(mut free_slots, slots.len())
+    if reused {
+        slots[slot_idx] = move ns
+        metas[slot_idx] = move nm
+    } else {
+        slots.push(move ns)
+        metas.push(move nm)
+    }
+    slot_idx
+}
+
+/// Runs the Linux `io_uring` unary loop on caller-owned `listener` without closing it.
+///
+/// Callers with a [[std.sys.Poll]] dependency (such as [[unary_worker_shared]]) must gate entry
+/// on [[std.sys.Poller.is_system]] so mock `Poll` layers are never bypassed; this function only
+/// checks `stop`, [[std.os.linux]], [[std.sys.Net.native_fd]], and [[std.sys.Uring.open]].
+priv fn try_run_unary_uring<H: FastUnaryHandler>(
+    worker_id: u64,
+    listener: i32,
+    stop: std.sync.WaitFlag,
+    stop_wake: Vec<std.sys.UringWake>,
+    make_handler: |u64| -> H from {},
+) -> UringRunOutcome needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if rc_stopping(stop) { return UringRunOutcome.Stopped }
+    if !std.os.linux() || listener < 0 { return UringRunOutcome.Unavailable }
+    let lf: std.os.Fd = std.os.from_raw(listener)
+    let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd(lf) {
+        .Some { value: lnat } => std.sys.Uring.open(lnat),
+        .None => Option.None,
+    }
+    let _ = std.os.into_raw(move lf)
+    let ring: std.sys.Uring = match move opened {
+        .Some(r) => r,
+        .None => return UringRunOutcome.Unavailable,
+    }
+    let slots: Vec<UnarySlot<H>> = Vec.with_capacity(64)
+    let metas: Vec<UringSlotMeta> = Vec.with_capacity(64)
+    let free_slots: Vec<u64> = Vec.with_capacity(64)
+    let free_tx: Vec<std.bytes.Bytes> = Vec.with_capacity(64)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RC_OUTPUT_CAP)
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RC_READ_BATCH_MAX)
+    let write_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RC_WRITE_BUF_CAP)
+    let gen_next: u64 = 1u64
+    let total_deadlines: u64 = 0u64
+    let earliest_deadline: u64 = 0u64
+    let timeout_armed: bool = false
+    let timeout_until: u64 = 0u64
+    let timeout_gen: u64 = 1u64
+    let accept_armed: bool = false
+    let accept_backoff: bool = false
+    let accept_backoff_until: u64 = 0u64
+    let running: bool = true
+    let ever_entered: bool = false
+    let fatal_err: Option<std.sys.IoError> = Option.None
+    let has_stop_wake: bool = stop_wake.len_linear() > 0u64
+    let stop_armed: bool = false
+    let pending_rearm: Vec<u64> = Vec.with_capacity(64)
+    let next_rearm: Vec<u64> = Vec.with_capacity(64)
+    let pending_dirty: Vec<u64> = Vec.with_capacity(64)
+    let next_dirty: Vec<u64> = Vec.with_capacity(64)
+    let pending_drain: Vec<u64> = Vec.with_capacity(64)
+    let next_drain: Vec<u64> = Vec.with_capacity(64)
+    let pending_cancel: Vec<u64> = Vec.with_capacity(32)
+    let next_cancel: Vec<u64> = Vec.with_capacity(32)
+    let cqe_more: bool = false
+
+    while running {
+        if rc_stopping(stop) { break }
+        if has_stop_wake && !stop_armed {
+            let sud = http.uring.user_data(http.uring.TAG_STOP, 0, 0)
+            if ring.push_poll_wake(stop_wake[0], sud) {
+                stop_armed = true
+            } else {
+                http.uring.flush_sq(mut ring)
+                if ring.push_poll_wake(stop_wake[0], sud) { stop_armed = true }
+            }
+        }
+        if pending_cancel.len() > 0 {
+            next_cancel.clear()
+            for ci in 0..pending_cancel.len() {
+                let target: u64 = pending_cancel[ci]
+                let ctag = http.uring.tag(target)
+                let cidx = http.uring.slot(target)
+                let live = if ctag == http.uring.TAG_RECV || ctag == http.uring.TAG_POLL {
+                    cidx < slots.len() && ur_rx_cancel_live(metas[cidx], slots[cidx].fd >= 0, target)
+                } else if ctag == http.uring.TAG_SEND {
+                    cidx < slots.len() && ur_tx_cancel_live(metas[cidx], slots[cidx].fd >= 0, slots[cidx].gen, target)
+                } else if ctag == http.uring.TAG_TIMEOUT {
+                    timeout_armed && target == http.uring.user_data(http.uring.TAG_TIMEOUT, timeout_gen, 0)
+                } else {
+                    true
+                }
+                if !live { continue }
+                if !http.uring.cancel_once(mut ring, target, http.uring.user_data(http.uring.TAG_CANCEL, 0, 0)) {
+                    next_cancel.push(target)
+                }
+            }
+            let tmp_c = move pending_cancel
+            pending_cancel = move next_cancel
+            next_cancel = move tmp_c
+        }
+
+        // Ensure accept is armed whenever not in FD-pressure backoff.
+        if !accept_armed && !accept_backoff {
+            let (armed, native) = ur_push_accept(mut ring, listener)
+            if !native {
+                fatal_err = Option.Some { value: std.sys.io(std.sys.IoKind.Invalid, "non-native net listener") }
+                running = false
+                break
+            }
+            if armed {
+                accept_armed = true
+            }
+        }
+        // Retry any deferred SENDs or RECV/POLL re-arms from earlier SQ-full batches.
+        if pending_dirty.len() > 0 {
+            next_dirty.clear()
+            for di in 0..pending_dirty.len() {
+                let si: u64 = pending_dirty[di]
+                if si < slots.len() && slots[si].fd >= 0 {
+                    metas[si].tx_dirty = false
+                    match ur_try_kick_send<H>(mut ring, mut slots[si], mut metas[si], mut free_tx, si, metas[si].closing) {
+                        .Done => {
+                            if metas[si].closing && !metas[si].tx_inflight {
+                                ur_maybe_finish_close<H>(ring, mut slots[si], mut metas[si], mut free_tx, mut free_slots, mut total_deadlines, mut accept_backoff, mut gen_next, si)
+                            }
+                        },
+                        .Full => ur_queue_dirty(mut metas[si], mut next_dirty, si),
+                        .InvalidFd => ur_mark_close<H>(mut ring, mut pending_cancel, mut next_dirty, mut slots[si], mut metas[si], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, si),
+                    }
+                }
+            }
+            let tmp_d = move pending_dirty
+            pending_dirty = move next_dirty
+            next_dirty = move tmp_d
+        }
+        if pending_rearm.len() > 0 {
+            next_rearm.clear()
+            for ri in 0..pending_rearm.len() {
+                let si: u64 = pending_rearm[ri]
+                if si < slots.len() && slots[si].fd >= 0 {
+                    metas[si].rearm_queued = false
+                    if !metas[si].closing && !metas[si].recv_armed && !metas[si].rx_paused {
+                        if metas[si].want_poll_mode { metas[si].poll_mode = true }
+                        if !ur_arm_rx(mut ring, slots[si].fd, mut metas[si], mut gen_next, si) {
+                            ur_queue_rearm(mut metas[si], mut next_rearm, si)
+                        }
+                    }
+                }
+            }
+            let tmp_r = move pending_rearm
+            pending_rearm = move next_rearm
+            next_rearm = move tmp_r
+        }
+
+        // Drain any poll-mode sockets that filled a full 256 KiB read batch in the previous pass.
+        if pending_drain.len() > 0 {
+            let dn_now: u64 = 0u64
+            let dn_valid: bool = false
+            if total_deadlines > 0 {
+                dn_now = std.sys.Clock.now()
+                dn_valid = true
+                if dn_now >= earliest_deadline {
+                    ur_expire_all<H>(mut ring, mut slots, mut metas, mut free_tx, mut free_slots, mut pending_cancel, mut pending_dirty, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, dn_now)
+                }
+            }
+            next_drain.clear()
+            for di in 0..pending_drain.len() {
+                let si: u64 = pending_drain[di]
+                if si < slots.len() && slots[si].fd >= 0 {
+                    metas[si].drain_queued = false
+                    if !metas[si].closing && metas[si].poll_mode && !metas[si].rx_paused {
+                        if total_deadlines > 0 {
+                            dn_now = std.sys.Clock.now()
+                            dn_valid = true
+                            if dn_now >= earliest_deadline {
+                                ur_expire_all<H>(mut ring, mut slots, mut metas, mut free_tx, mut free_slots, mut pending_cancel, mut pending_dirty, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, dn_now)
+                            }
+                        }
+                        if slots[si].fd < 0 || metas[si].closing { continue }
+                        let (should_close, hit_cap) = ur_poll_read_slot<H>(
+                            mut slots[si], metas[si].tx_inflight, mut free_tx,
+                            mut scratch, mut read_buf, mut write_buf,
+                            mut total_deadlines, mut earliest_deadline,
+                            mut dn_now, mut dn_valid,
+                        )
+                        if should_close || (metas[si].peer_hup && !hit_cap) {
+                            let _ = ur_try_kick_send<H>(mut ring, mut slots[si], mut metas[si], mut free_tx, si, true)
+                            ur_mark_close<H>(mut ring, mut pending_cancel, mut pending_dirty, mut slots[si], mut metas[si], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, si)
+                        } else {
+                            if slots[si].out_at < slots[si].output.len() {
+                                ur_queue_dirty(mut metas[si], mut pending_dirty, si)
+                            }
+                            if ur_slot_backpressured<H>(slots[si], metas[si]) {
+                                ur_pause_rx<H>(mut ring, mut pending_cancel, mut slots[si], mut metas[si], mut total_deadlines, mut earliest_deadline)
+                            } else if hit_cap {
+                                ur_queue_drain(mut metas[si], mut next_drain, si)
+                            }
+                        }
+                    }
+                }
+            }
+            let tmp_dr = move pending_drain
+            pending_drain = move next_drain
+            next_drain = move tmp_dr
+        }
+
+        // Expire due deadlines and arm timeout when deadlines or accept backoff are active.
+        let need_timeout: bool = false
+        let want_delay: u64 = std.u64.MAX
+        if total_deadlines > 0 {
+            let now: u64 = std.sys.Clock.now()
+            if now >= earliest_deadline {
+                ur_expire_all<H>(mut ring, mut slots, mut metas, mut free_tx, mut free_slots, mut pending_cancel, mut pending_dirty, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, now)
+            }
+            if total_deadlines > 0 {
+                let delay: u64 = if earliest_deadline > now && earliest_deadline - now > UR_MIN_TIMEOUT_NS {
+                    earliest_deadline - now
+                } else {
+                    UR_MIN_TIMEOUT_NS
+                }
+                want_delay = delay
+                need_timeout = true
+            }
+        }
+        if accept_backoff {
+            let now_ab: u64 = std.sys.Clock.now()
+            if now_ab >= accept_backoff_until {
+                accept_backoff = false
+                if !accept_armed {
+                    let (armed, native) = ur_push_accept(mut ring, listener)
+                    if !native { fatal_err = Option.Some { value: std.sys.io(std.sys.IoKind.Invalid, "non-native net listener") }; running = false; break }
+                    if armed { accept_armed = true }
+                }
+            } else {
+                let rem_ab: u64 = accept_backoff_until - now_ab
+                if rem_ab < want_delay { want_delay = rem_ab }
+                need_timeout = true
+            }
+        }
+        if need_timeout {
+            let now_to: u64 = std.sys.Clock.now()
+            let want_until: u64 = rc_saturating_add(now_to, want_delay)
+            if timeout_armed && timeout_until > UR_MIN_TIMEOUT_NS && want_until < timeout_until - UR_MIN_TIMEOUT_NS {
+                http.uring.push_cancel(mut ring, mut pending_cancel, http.uring.user_data(http.uring.TAG_TIMEOUT, timeout_gen, 0))
+                timeout_armed = false
+            }
+            if !timeout_armed {
+                let _ = http.uring.next_gen(mut timeout_gen)
+                let tud = http.uring.user_data(http.uring.TAG_TIMEOUT, timeout_gen, 0)
+                if ring.push_timeout(want_delay, tud) {
+                    timeout_armed = true
+                    timeout_until = want_until
+                } else {
+                    http.uring.flush_sq(mut ring)
+                    if ring.push_timeout(want_delay, tud) {
+                        timeout_armed = true
+                        timeout_until = want_until
+                    }
+                }
+            }
+        }
+
+        let min_c: u32 = if cqe_more || pending_dirty.len() > 0 || pending_rearm.len() > 0 || pending_drain.len() > 0 || pending_cancel.len() > 0
+            || (!accept_armed && !accept_backoff) || (need_timeout && !timeout_armed) || (has_stop_wake && !stop_armed) {
+            0u32
+        } else {
+            1u32
+        }
+        let rc: i32 = ring.submit_and_wait(min_c)
+        if rc_stopping(stop) { break }
+        if rc < 0 && rc != -std.os.EBUSY && rc != -std.os.EAGAIN && rc != -std.os.ENOMEM && rc != -std.os.EINTR {
+            fatal_err = Option.Some { value: std.sys.io_of(-rc, "io_uring enter") }
+            break
+        }
+
+        // Recheck deadlines immediately on wake before dispatching any queued CQEs.
+        let wake_now: u64 = 0u64
+        let wake_valid: bool = false
+        if total_deadlines > 0 {
+            wake_now = std.sys.Clock.now()
+            wake_valid = true
+            if wake_now >= earliest_deadline {
+                ur_expire_all<H>(mut ring, mut slots, mut metas, mut free_tx, mut free_slots, mut pending_cancel, mut pending_dirty, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, wake_now)
+            }
+        }
+        cqe_more = false
+        let cqe_count: u32 = 0u32
+        loop {
+            if cqe_count >= http.uring.MAX_CQES_PER_TURN {
+                cqe_more = true
+                break
+            }
+            let cqe: std.sys.UringCqe = ring.pop_cqe()
+            if !cqe.ok { break }
+            cqe_count += 1u32
+            let tag = http.uring.tag(cqe.user_data)
+            let gen = http.uring.gen(cqe.user_data)
+            let idx = http.uring.slot(cqe.user_data)
+            let has_buf: bool = (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32
+            let bid: u16 = (cqe.flags >> 16u32).to_u16()
+            if tag == http.uring.TAG_TIMEOUT {
+                if gen == timeout_gen { timeout_armed = false }
+                continue
+            }
+            if tag == http.uring.TAG_STOP {
+                stop_armed = false
+                if has_buf { ring.recycle_buf(bid) }
+                if stop.is_set() { running = false; break }
+                if cqe.res < 0 && !http.uring.is_transient_cqe(cqe.res) && cqe.res != http.uring.LINUX_ECANCELED {
+                    fatal_err = Option.Some { value: std.sys.io_of(-cqe.res, "io_uring wake poll") }
+                    running = false
+                    break
+                }
+                continue
+            }
+            if tag == http.uring.TAG_CANCEL {
+                if has_buf { ring.recycle_buf(bid) }
+                continue
+            }
+            if tag == http.uring.TAG_ACCEPT {
+                accept_armed = false
+                let cfd: i32 = cqe.res
+                if http.uring.accept_is_fatal(cfd, ever_entered) {
+                    if !stop.is_set() {
+                        fatal_err = Option.Some { value: std.sys.io_of(-cfd, "io_uring accept") }
+                    }
+                    running = false
+                    break
+                }
+                if cfd == -std.os.EMFILE || cfd == -std.os.ENFILE || cfd == -std.os.ENOMEM {
+                    ever_entered = true
+                    if !wake_valid { wake_now = std.sys.Clock.now(); wake_valid = true }
+                    accept_backoff = true
+                    accept_backoff_until = rc_saturating_add(wake_now, UR_ACCEPT_BACKOFF_NS)
+                    continue
+                }
+                if cfd < 0 {
+                    let (armed, native) = ur_push_accept(mut ring, listener)
+                    if !native { fatal_err = Option.Some { value: std.sys.io(std.sys.IoKind.Invalid, "non-native net listener") }; running = false; break }
+                    if armed { accept_armed = true }
+                    continue
+                }
+                if !http.uring.is_native_fd(cfd) {
+                    rc_close(cfd)
+                    fatal_err = Option.Some { value: std.sys.io(std.sys.IoKind.Invalid, "non-native accepted socket") }
+                    running = false
+                    break
+                }
+                ever_entered = true
+                let (armed, native) = ur_push_accept(mut ring, listener)
+                if !native {
+                    rc_close(cfd)
+                    fatal_err = Option.Some { value: std.sys.io(std.sys.IoKind.Invalid, "non-native net listener") }
+                    running = false
+                    break
+                }
+                if armed { accept_armed = true }
+                http.uring.tune_tcp(ring, cfd)
+                let ng = http.uring.next_gen(mut gen_next)
+                let ns = unary_slot_new<H>(ng, cfd, make_handler(worker_id))
+                let nm = UringSlotMeta {}
+                let slot_idx: u64 = ur_insert_slot<H>(mut slots, mut metas, mut free_slots, move ns, move nm)
+                if !ur_arm_rx(mut ring, cfd, mut metas[slot_idx], mut gen_next, slot_idx) {
+                    ur_queue_rearm(mut metas[slot_idx], mut pending_rearm, slot_idx)
+                }
+                match ur_try_kick_send<H>(mut ring, mut slots[slot_idx], mut metas[slot_idx], mut free_tx, slot_idx, false) {
+                    .Done => (),
+                    .Full => ur_queue_dirty(mut metas[slot_idx], mut pending_dirty, slot_idx),
+                    .InvalidFd => ur_mark_close<H>(mut ring, mut pending_cancel, mut pending_dirty, mut slots[slot_idx], mut metas[slot_idx], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, slot_idx),
+                }
+                continue
+            }
+            if tag == http.uring.TAG_RECV {
+                let more: bool = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32
+                if idx >= slots.len() || slots[idx].fd < 0 {
+                    if has_buf { ring.recycle_buf(bid) }
+                    continue
+                }
+                let (matched, was_cancel) = ur_meta_on_rx_cqe(mut metas[idx], cqe.user_data, more)
+                if !matched {
+                    if has_buf { ring.recycle_buf(bid) }
+                    continue
+                }
+                if !more && metas[idx].want_poll_mode { metas[idx].poll_mode = true }
+                if metas[idx].closing {
+                    if has_buf { ring.recycle_buf(bid) }
+                    if !more {
+                        ur_maybe_finish_close<H>(ring, mut slots[idx], mut metas[idx], mut free_tx, mut free_slots, mut total_deadlines, mut accept_backoff, mut gen_next, idx)
+                    }
+                    continue
+                }
+                if cqe.res == http.uring.LINUX_ENOBUFS {
+                    if has_buf { ring.recycle_buf(bid) }
+                    ur_queue_rearm(mut metas[idx], mut pending_rearm, idx)
+                    continue
+                }
+                if cqe.res == http.uring.LINUX_ECANCELED && (was_cancel || metas[idx].want_poll_mode || metas[idx].rx_paused) {
+                    if has_buf { ring.recycle_buf(bid) }
+                    if !metas[idx].recv_armed {
+                        ur_queue_rearm(mut metas[idx], mut pending_rearm, idx)
+                    }
+                    continue
+                }
+                if http.uring.is_transient_cqe(cqe.res) {
+                    if has_buf { ring.recycle_buf(bid) }
+                    if !metas[idx].recv_armed {
+                        ur_queue_rearm(mut metas[idx], mut pending_rearm, idx)
+                    }
+                    continue
+                }
+                if cqe.res <= 0 {
+                    if has_buf { ring.recycle_buf(bid) }
+                    if cqe.res == 0 {
+                        let _: bool = try { slots[idx].conn.finish()?; true } catch { http.H2Error { .. } => false }
+                        let _ = ur_try_kick_send<H>(mut ring, mut slots[idx], mut metas[idx], mut free_tx, idx, true)
+                    }
+                    ur_mark_close<H>(mut ring, mut pending_cancel, mut pending_dirty, mut slots[idx], mut metas[idx], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, idx)
+                    continue
+                }
+                if total_deadlines > 0 {
+                    wake_now = std.sys.Clock.now()
+                    wake_valid = true
+                    if wake_now >= earliest_deadline {
+                        ur_expire_all<H>(mut ring, mut slots, mut metas, mut free_tx, mut free_slots, mut pending_cancel, mut pending_dirty, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, wake_now)
+                    }
+                    if slots[idx].fd < 0 || metas[idx].closing {
+                        if has_buf { ring.recycle_buf(bid) }
+                        continue
+                    }
+                }
+                let swapped_in: bool = ur_swap_in_rx<H>(mut slots[idx], mut read_buf)
+                if has_buf {
+                    ring.copy_buf_into(bid, cqe.res.to_u32(), mut slots[idx].input)
+                    ring.recycle_buf(bid)
+                }
+                let swapped_out: bool = ur_swap_in_tx<H>(mut slots[idx], metas[idx].tx_inflight, mut write_buf, mut free_tx)
+                let conn_failed: bool = ur_parse_track_deadlines<H>(mut slots[idx], mut scratch, mut wake_now, mut wake_valid, mut total_deadlines, mut earliest_deadline)
+                ur_swap_out_rx<H>(mut slots[idx], swapped_in, mut read_buf)
+                if swapped_out && ur_swap_out_tx<H>(mut slots[idx], UR_SYNC_SEND_THRESHOLD, mut write_buf, mut free_tx) {
+                    conn_failed = true
+                }
+                if conn_failed {
+                    let _ = ur_try_kick_send<H>(mut ring, mut slots[idx], mut metas[idx], mut free_tx, idx, true)
+                    ur_mark_close<H>(mut ring, mut pending_cancel, mut pending_dirty, mut slots[idx], mut metas[idx], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, idx)
+                } else {
+                    if slots[idx].out_at < slots[idx].output.len() {
+                        ur_queue_dirty(mut metas[idx], mut pending_dirty, idx)
+                    }
+                    if ur_slot_backpressured<H>(slots[idx], metas[idx]) && !metas[idx].rx_paused {
+                        ur_pause_rx<H>(mut ring, mut pending_cancel, mut slots[idx], mut metas[idx], mut total_deadlines, mut earliest_deadline)
+                    }
+                    if cqe.res.to_u64() >= std.sys.URING_PBUF_BYTES && !metas[idx].want_poll_mode {
+                        // Bulk burst filled the 16 KiB provided buffer: transition this socket to
+                        // multishot POLL_ADD once multishot RECV drains (strictly in-order, 0 copy).
+                        metas[idx].want_poll_mode = true
+                        ur_request_rx_cancel(mut ring, mut pending_cancel, mut metas[idx])
+                    }
+                    if !metas[idx].recv_armed {
+                        if metas[idx].want_poll_mode { metas[idx].poll_mode = true }
+                        ur_queue_rearm(mut metas[idx], mut pending_rearm, idx)
+                    }
+                }
+                continue
+            }
+            if tag == http.uring.TAG_POLL {
+                let more: bool = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32
+                if idx >= slots.len() || slots[idx].fd < 0 { continue }
+                let (matched, was_cancel) = ur_meta_on_rx_cqe(mut metas[idx], cqe.user_data, more)
+                if !matched { continue }
+                if metas[idx].closing {
+                    if !more {
+                        ur_maybe_finish_close<H>(ring, mut slots[idx], mut metas[idx], mut free_tx, mut free_slots, mut total_deadlines, mut accept_backoff, mut gen_next, idx)
+                    }
+                    continue
+                }
+                if cqe.res == http.uring.LINUX_ECANCELED && (was_cancel || metas[idx].rx_paused) {
+                    if !metas[idx].recv_armed {
+                        ur_queue_rearm(mut metas[idx], mut pending_rearm, idx)
+                    }
+                    continue
+                }
+                if http.uring.is_transient_cqe(cqe.res) {
+                    if !metas[idx].recv_armed {
+                        ur_queue_rearm(mut metas[idx], mut pending_rearm, idx)
+                    }
+                    continue
+                }
+                if cqe.res < 0 {
+                    ur_mark_close<H>(mut ring, mut pending_cancel, mut pending_dirty, mut slots[idx], mut metas[idx], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, idx)
+                    continue
+                }
+                if (cqe.res.to_u32() & 0x2018u32) != 0u32 {
+                    metas[idx].peer_hup = true
+                }
+                if metas[idx].rx_paused { continue }
+                if total_deadlines > 0 {
+                    wake_now = std.sys.Clock.now()
+                    wake_valid = true
+                    if wake_now >= earliest_deadline {
+                        ur_expire_all<H>(mut ring, mut slots, mut metas, mut free_tx, mut free_slots, mut pending_cancel, mut pending_dirty, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, wake_now)
+                    }
+                    if slots[idx].fd < 0 || metas[idx].closing { continue }
+                }
+                let (should_close, hit_cap) = ur_poll_read_slot<H>(
+                    mut slots[idx], metas[idx].tx_inflight, mut free_tx,
+                    mut scratch, mut read_buf, mut write_buf,
+                    mut total_deadlines, mut earliest_deadline,
+                    mut wake_now, mut wake_valid,
+                )
+                if should_close || (metas[idx].peer_hup && !hit_cap) {
+                    let _ = ur_try_kick_send<H>(mut ring, mut slots[idx], mut metas[idx], mut free_tx, idx, true)
+                    ur_mark_close<H>(mut ring, mut pending_cancel, mut pending_dirty, mut slots[idx], mut metas[idx], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, idx)
+                } else {
+                    if slots[idx].out_at < slots[idx].output.len() {
+                        ur_queue_dirty(mut metas[idx], mut pending_dirty, idx)
+                    }
+                    if ur_slot_backpressured<H>(slots[idx], metas[idx]) {
+                        ur_pause_rx<H>(mut ring, mut pending_cancel, mut slots[idx], mut metas[idx], mut total_deadlines, mut earliest_deadline)
+                    } else {
+                        if hit_cap { ur_queue_drain(mut metas[idx], mut pending_drain, idx) }
+                        if !metas[idx].recv_armed {
+                            ur_queue_rearm(mut metas[idx], mut pending_rearm, idx)
+                        }
+                    }
+                }
+                continue
+            }
+            if tag == http.uring.TAG_SEND {
+                let tx_buf: std.bytes.Bytes = if cqe.has_send_buf { ring.take_send_buf() } else { std.bytes.Bytes.new() }
+                if idx >= slots.len() || slots[idx].fd < 0 || (slots[idx].gen & http.uring.GEN_MASK) != gen {
+                    ur_put_tx(mut free_tx, move tx_buf)
+                    continue
+                }
+                metas[idx].tx_cancel_pending = false
+                if metas[idx].tx_aborted || (cqe.res <= 0 && !http.uring.is_transient_cqe(cqe.res)) {
+                    ur_put_tx(mut free_tx, move tx_buf)
+                    metas[idx].tx_inflight = false
+                    metas[idx].tx_len = 0u64
+                    metas[idx].tx_off = 0u64
+                    metas[idx].tx_aborted = true
+                    ur_mark_close<H>(mut ring, mut pending_cancel, mut pending_dirty, mut slots[idx], mut metas[idx], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, idx)
+                } else {
+                    let advanced: u64 = if cqe.res > 0 { cqe.res.to_u64() } else { 0u64 }
+                    let new_off: u64 = metas[idx].tx_off + advanced
+                    let buf_len: u64 = tx_buf.len()
+                    if advanced > 0u64 && !metas[idx].closing && metas[idx].rx_paused && slots[idx].stall_deadline > 0u64 {
+                        slots[idx].stall_deadline = rc_saturating_add(std.sys.Clock.now(), RC_WRITE_STALL_NS)
+                    }
+                    if new_off < buf_len {
+                        let ud = http.uring.user_data(http.uring.TAG_SEND, slots[idx].gen, idx)
+                        match http.uring.push_send_retry(mut ring, slots[idx].fd, move tx_buf, new_off, ud) {
+                            .Queued => {
+                                metas[idx].tx_off = new_off
+                                metas[idx].tx_len = buf_len
+                                metas[idx].tx_inflight = true
+                            },
+                            .Empty { buf } => {
+                                ur_put_tx(mut free_tx, move buf)
+                                metas[idx].tx_inflight = false
+                                metas[idx].tx_off = 0u64
+                                metas[idx].tx_len = 0u64
+                            },
+                            .Full { buf } => {
+                                // SQ still full: prepend unsent tail ahead of queued output and retry via pending_dirty.
+                                metas[idx].tx_inflight = false
+                                metas[idx].tx_off = 0u64
+                                metas[idx].tx_len = 0u64
+                                let rem_buf: std.bytes.Bytes = move buf
+                                if slots[idx].out_at < slots[idx].output.len() {
+                                    rem_buf.push_bytes(slots[idx].output.view_range(slots[idx].out_at, slots[idx].output.len()))
+                                }
+                                let old_so = http.uring.take_bytes(mut slots[idx].output)
+                                ur_put_tx(mut free_tx, move old_so)
+                                slots[idx].output = move rem_buf
+                                slots[idx].out_at = new_off
+                                ur_queue_dirty(mut metas[idx], mut pending_dirty, idx)
+                            },
+                            .InvalidFd { buf } => {
+                                ur_put_tx(mut free_tx, move buf)
+                                metas[idx].tx_inflight = false
+                                metas[idx].tx_off = 0u64
+                                metas[idx].tx_len = 0u64
+                                metas[idx].tx_aborted = true
+                                ur_mark_close<H>(mut ring, mut pending_cancel, mut pending_dirty, mut slots[idx], mut metas[idx], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, idx)
+                            },
+                        }
+                        ur_resume_paused_rx<H>(mut slots[idx], mut metas[idx], mut total_deadlines, mut earliest_deadline, mut pending_rearm, mut pending_drain, idx)
+                    } else {
+                        metas[idx].tx_inflight = false
+                        metas[idx].tx_off = 0u64
+                        metas[idx].tx_len = 0u64
+                        ur_put_tx(mut free_tx, move tx_buf)
+                        if metas[idx].closing {
+                            if slots[idx].out_at < slots[idx].output.len() {
+                                match ur_try_kick_send<H>(mut ring, mut slots[idx], mut metas[idx], mut free_tx, idx, true) {
+                                    .Done => {
+                                        if !metas[idx].tx_inflight {
+                                            ur_maybe_finish_close<H>(ring, mut slots[idx], mut metas[idx], mut free_tx, mut free_slots, mut total_deadlines, mut accept_backoff, mut gen_next, idx)
+                                        }
+                                    },
+                                    .Full => ur_queue_dirty(mut metas[idx], mut pending_dirty, idx),
+                                    .InvalidFd => ur_mark_close<H>(mut ring, mut pending_cancel, mut pending_dirty, mut slots[idx], mut metas[idx], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, idx),
+                                }
+                            } else {
+                                ur_maybe_finish_close<H>(ring, mut slots[idx], mut metas[idx], mut free_tx, mut free_slots, mut total_deadlines, mut accept_backoff, mut gen_next, idx)
+                            }
+                        } else {
+                            if slots[idx].out_at < slots[idx].output.len() {
+                                match ur_try_kick_send<H>(mut ring, mut slots[idx], mut metas[idx], mut free_tx, idx, false) {
+                                    .Done => (),
+                                    .Full => ur_queue_dirty(mut metas[idx], mut pending_dirty, idx),
+                                    .InvalidFd => ur_mark_close<H>(mut ring, mut pending_cancel, mut pending_dirty, mut slots[idx], mut metas[idx], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, idx),
+                                }
+                            }
+                            ur_resume_paused_rx<H>(mut slots[idx], mut metas[idx], mut total_deadlines, mut earliest_deadline, mut pending_rearm, mut pending_drain, idx)
+                        }
+                    }
+                }
+                continue
+            }
+            if has_buf { ring.recycle_buf(bid) }
+        }
+        ring.commit_cq()
+    }
+
+    // Graceful shutdown: shut down all open sockets, cancel and drain every in-flight SEND,
+    // RECV/POLL, and ACCEPT before closing the ring and then closing socket descriptors.
+    for i in 0..slots.len() {
+        if slots[i].fd >= 0 { http.uring.shutdown_rdwr(ring, slots[i].fd) }
+    }
+    let cancel_inflight: bool = false
+    let cancel_retries: u32 = 0u32
+    let no_progress: u32 = 0u32
+    let cancel_ud = http.uring.user_data(http.uring.TAG_CANCEL, 0, 1)
+    loop {
+        let reaped: bool = false
+        let submitted: bool = false
+        loop {
+            let cqe: std.sys.UringCqe = ring.pop_cqe()
+            if !cqe.ok { break }
+            reaped = true
+            let tag = http.uring.tag(cqe.user_data)
+            let idx = http.uring.slot(cqe.user_data)
+            let has_buf: bool = (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32
+            if has_buf { ring.recycle_buf((cqe.flags >> 16u32).to_u16()) }
+            if tag == http.uring.TAG_CANCEL && cqe.user_data == cancel_ud {
+                cancel_inflight = false
+            } else if tag == http.uring.TAG_SEND {
+                let _ = if cqe.has_send_buf { ring.take_send_buf() } else { std.bytes.Bytes.new() }
+                if idx < metas.len() { metas[idx].tx_inflight = false }
+            } else if tag == http.uring.TAG_RECV || tag == http.uring.TAG_POLL {
+                let more: bool = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32
+                if !more && idx < metas.len() && cqe.user_data == metas[idx].rx_ud {
+                    metas[idx].recv_armed = false
+                    metas[idx].rx_cancel_pending = false
+                    metas[idx].rx_ud = 0u64
+                }
+            } else if tag == http.uring.TAG_ACCEPT {
+                accept_armed = false
+                if cqe.res >= 0 { rc_close(cqe.res) }
+            }
+        }
+        ring.commit_cq()
+        let any_slot_tx: bool = false
+        let any_slot_rx: bool = false
+        for i in 0..slots.len() {
+            if slots[i].fd >= 0 {
+                if metas[i].tx_inflight { any_slot_tx = true }
+                if metas[i].recv_armed { any_slot_rx = true }
+            }
+        }
+        if ring.send_inflight() == 0u32 && !any_slot_tx && !any_slot_rx && !accept_armed { break }
+        if !cancel_inflight {
+            if cancel_retries >= UR_SHUTDOWN_CANCEL_RETRIES { break }
+            if ring.sq_pending_count() > 0u32 {
+                let frc: i32 = ring.submit_and_wait(0u32)
+                if frc > 0 { submitted = true }
+                if frc < 0 && frc != -std.os.EBUSY && frc != -std.os.EAGAIN && frc != -std.os.ENOMEM {
+                    break
+                }
+            }
+            if ring.push_cancel_any(cancel_ud) {
+                cancel_inflight = true
+                cancel_retries += 1u32
+            }
+        }
+        let sq_before_submit: u32 = ring.sq_pending_count()
+        let drc: i32 = ring.submit_and_wait(if cancel_inflight { 1u32 } else { 0u32 })
+        if drc > 0 || ring.sq_pending_count() < sq_before_submit { submitted = true }
+        if drc < 0 && drc != -std.os.EBUSY && drc != -std.os.EAGAIN && drc != -std.os.ENOMEM && drc != -std.os.EINTR {
+            break
+        }
+        if reaped || submitted {
+            no_progress = 0u32
+        } else {
+            no_progress += 1u32
+            if no_progress >= UR_SHUTDOWN_NO_PROGRESS_MAX { break }
+        }
+    }
+    std.sys.Uring.close(move ring)
+    for i in 0..slots.len() {
+        if slots[i].fd >= 0 { rc_close(slots[i].fd) }
+    }
+    let exit_state = http.uring.ExitState {
+        ever_entered,
+        stopped: rc_stopping(stop),
+        has_fatal: fatal_err is .Some(_),
+    }
+    match http.uring.classify_exit(exit_state) {
+        .Stopped => .Stopped,
+        .Failed => match move fatal_err {
+            .Some(err) => fail err,
+            .None => fail std.sys.io(.Invalid, "io_uring worker exited unexpectedly"),
+        },
+        .Unavailable => .Unavailable,
+    }
+}

@@ -1,0 +1,646 @@
+/// The jq 1.7.1 builtins on top of `stdlib.blood`: collection predicates and
+/// selectors, path and recursion filters, the two-argument SQL-ish joins, the float/math family,
+/// diagnostics, and UTC time formatting.
+namespace bjq;
+
+// ---------------------------------------------------------------- paths as JSON arrays
+
+/// One `PathStep` as the JSON value jq's `paths` prints: a member name or an array index.
+priv fn path_step_value(s: PathStep) -> Value {
+    match s {
+        .Key { name } => .Str(name.clone()),
+        .Idx { at, spelling } => {
+            let text = match spelling { .Some(n) => n.clone(), .None => i64_text(at) };
+            .Number(std.json.Number { text })
+        },
+        .Range { start, end, raw } => match raw {
+            .Some(obj) => clone_value(obj),
+            .None => slice_step_object(start, end),
+        },
+        .NaN => number_of(0.0 / 0.0),
+        .Raw { key } => clone_value(key),
+    }
+}
+
+priv fn path_bound(bound: Option<SliceBound>) -> Value {
+    match bound {
+        .None => .Null,
+        .Some(.Int(v)) => num_value(v),
+        .Some(.Float(f)) => number_of(f),
+    }
+}
+
+/// The JSON array a path built from `steps` spells, e.g. `["a",0,"b"]`.
+priv fn path_value_of(steps: [PathStep]) -> Value {
+    let items: buf<Value> = std.buf.new<Value>()
+    items.reserve(steps.len)
+    for i in 0..steps.len { items.push(path_step_value(steps[i])) }
+    list_of(move items)
+}
+
+/// The steps a `getpath`/`setpath`/`delpaths` path array names. A member is a string, an index
+/// a number (truncated toward zero as jq's `(int)` cast is), and `{"start": s, "end": e}` a
+/// slice whose bounds must both be present and be null or a number — jq's own `parse_slice`
+/// refuses anything else with "Array/string slice indices must be integers".
+priv fn path_steps_of_value(v: Value) -> Vec<PathStep> fails { Fault } {
+    match v {
+        Value.List { items } => {
+            let steps: Vec<PathStep> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                steps.push(dynamic_step(items.get(i)))
+            }
+            steps
+        },
+        _ => fail runtime("Path must be specified as an array"),
+    }
+}
+
+/// The `Range` step a `{"start":..,"end":..}` path element names. Both members must be there
+/// (missing is jq's error, not an open end) and each must be null or a number; a NaN bound is
+/// the open end jq's `parse_slice` makes of it.
+priv fn slice_step_of(obj: Value, keys: buf<str>, values: buf<Value>) -> PathStep fails { Fault } {
+    let start: Option<SliceBound> = Option.None
+    let end: Option<SliceBound> = Option.None
+    let seen_start: bool = false
+    let seen_end: bool = false
+    for i in 0..keys.len() {
+        let name: str = keys.get(i)
+        if name == "start" {
+            seen_start = true
+            start = slice_bound_step(values.get(i))?
+        } else if name == "end" {
+            seen_end = true
+            end = slice_bound_step(values.get(i))?
+        }
+    }
+    if !seen_start || !seen_end { fail runtime("Array/string slice indices must be integers") }
+    PathStep.Range { start, end, raw: .Some(clone_value(obj)) }
+}
+
+/// One slice bound from a path element: null is the open end and a number keeps its exact value
+/// (jq rounds the start down and the end up when it resolves the slice), so a `nan` bound stays
+/// a NaN float and resolves to the open end.
+priv fn slice_bound_step(v: Value) -> Option<SliceBound> fails { Fault } {
+    match v {
+        Value.Null => Option.None,
+        Value.Number { value } => Option.Some(slice_bound_of_text(value.text)),
+        _ => fail runtime("Array/string slice indices must be integers"),
+    }
+}
+
+// ---------------------------------------------------------------- number guards
+
+/// jq's own ordering of a number against zero: NaN sorts below every number, so `nan < 0` is
+/// true (jq's `flatten` leans on this to refuse a NaN depth).
+priv fn jq_number_lt0(x: f64) -> bool {
+    x != x || x < 0.0
+}
+
+/// The integer `x` truncates toward, or `None` when the cast would be out of range. Blood's
+/// `f64.to_i64` is `fptosi`, which is undefined for NaN, the infinities and anything past
+/// `i64`; every conversion in this file goes through here.
+priv fn f64_to_i64_checked(x: f64) -> Option<i64> {
+    if x != x { return .None }
+    if x >= 9223372036854775808.0 { return .None }
+    if x < -9223372036854775808.0 { return .None }
+    Option.Some(x.to_i64())
+}
+
+// ---------------------------------------------------------------- any / all
+
+/// Whether `input`'s elements or the values `gen` makes reach the conclusion first, for `any`
+/// (one truthy condition decides) and `all` (one falsey condition decides). With no condition
+/// the value itself is the predicate. Both stop the generator the moment the answer is known, so
+/// `any(repeat(true); .)` and `any(recurse(.+1); . > 3)` answer instead of running forever:
+/// jq's own definitions are `isempty(gen|cond or empty)|not` and `isempty(gen|cond and empty)`,
+/// and a condition that makes no value is neutral for both.
+priv fn any_all_into(
+    mut ast: Ast,
+    gen: Option<NodeId>,
+    cond: Option<NodeId>,
+    input: Value,
+    want_all: bool,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let mode: ProbeMode = if want_all { ProbeMode.Falsey } else { ProbeMode.Truthy }
+    let found: bool = quantifier_answer(mut ast, gen, cond, mode, 0u64, input)?
+    out.push(Value.Bool { value: if want_all { !found } else { found } })
+}
+
+// ---------------------------------------------------------------- flatten
+
+/// jq's `_flatten($x)` on an array's items: only an array child seen while `depth` is not zero
+/// is flattened again with one less; every other value — an object at any depth included — is
+/// appended as it stands. The depth is a double, so a fractional depth never reaches zero and
+/// flattens completely, exactly jq's `$x - 1` on its number values.
+priv struct FlattenFrame {
+    priv items: buf<Value>,
+    priv at: u64,
+    priv depth: f64,
+}
+
+priv fn flatten_frame_of(move items: buf<Value>, at: u64, depth: f64) -> FlattenFrame {
+    FlattenFrame { items, at, depth }
+}
+
+priv fn flatten_deep(
+    items: buf<Value>,
+    depth: f64,
+    mut out: buf<Value>,
+) {
+    let start = std.buf.new<Value>()
+    start.reserve(items.len())
+    for i in 0..items.len() { start.push(clone_value(items.get(i))) }
+    let stack: Vec<FlattenFrame> = []
+    stack.push(flatten_frame_of(move start, 0, depth))
+    while stack.len() > 0 {
+        let top = stack.items.pop()
+        let b = move top.items
+        let d = top.depth
+        let idx = top.at
+        while idx < b.len() {
+            let elem = take_slot_null(mut b, idx)
+            idx += 1
+            match move elem {
+                .List { items: inner } => if d != 0.0 {
+                    if idx < b.len() {
+                        stack.push(flatten_frame_of(move b, idx, d))
+                        stack.push(flatten_frame_of(move inner, 0, d - 1.0))
+                        break
+                    }
+                    stack.push(flatten_frame_of(move inner, 0, d - 1.0))
+                    break
+                } else {
+                    out.push(list_of(move inner))
+                },
+                .Object(obj) => out.push(.Object(move obj)),
+                .Null => out.push(.Null),
+                .Bool { value } => out.push(.Bool(value)),
+                .Number { value } => out.push(.Number { value }),
+                .Str { value } => out.push(.Str(value)),
+            }
+        }
+    }
+}
+
+priv fn flatten_items_at(
+    items: buf<Value>,
+    depth: f64,
+    level: u64,
+    mut out: buf<Value>,
+) fails { Fault } {
+    if level >= FAST_WALK_DEPTH {
+        flatten_deep(items, depth, mut out)
+        return
+    }
+    for i in 0..items.len() {
+        match items.get(i) {
+            Value.List { items: inner } => {
+                if depth != 0.0 {
+                    flatten_items_at(inner, depth - 1.0, level + 1, mut out)?
+                } else {
+                    { let cp = std.buf.new<Value>(); cp.reserve(inner.len()); for i in 0..inner.len() { cp.push(clone_value(inner.get(i))) }; out.push(Value.List { items: move cp }) }
+                }
+            },
+            other => out.push(clone_value(other)),
+        }
+    }
+}
+
+priv fn flatten_items(
+    items: buf<Value>,
+    depth: f64,
+    mut out: buf<Value>,
+) fails { Fault } {
+    flatten_items_at(items, depth, 0, mut out)?
+}
+
+/// One input flattened at `depth`: `.[]` of an array or object, the answer always an array.
+priv fn flattened(input: Value, depth: f64) -> Value fails { Fault } {
+    let flat = std.buf.new<Value>()
+    match input {
+        .List { items } | .Object(JsonObj { values: items, .. }) => flatten_items(items, depth, mut flat)?,
+        other => fail_iterate(other)?,
+    }
+    list_of(move flat)
+}
+
+priv fn flatten_depth(input: Value, arg: Value) -> f64 fails { Fault } {
+    let depth = match arg {
+        .Number { value } => text_f64(value.text),
+        .Null | .Bool => -1.0,
+        other => {
+            // Subtraction is only evaluated on descending into a list.
+            match input {
+                .List { items } | .Object(JsonObj { values: items, .. }) => {
+                    for i in 0..items.len() {
+                        if items.get(i) is .List { fail arithmetic_fault(other, num_value(1), "subtracted") }
+                    }
+                },
+                _ => (),
+            }
+            0.0
+        },
+    }
+    if jq_number_lt0(depth) { fail runtime("flatten depth must not be negative") }
+    depth
+}
+
+// ---------------------------------------------------------------- with_entries
+
+priv fn with_entries_value_assign(ast: Ast, arg: NodeId) -> Option<(AssignOp, NodeId)> {
+    let .Assign { path, op, rhs } = ast.nodes[arg.raw] else { return .None }
+    let .Field { name, optional: false } = ast.nodes[path.raw] else { return .None }
+    if name != "value" || multiple(ast.flow, rhs) { return .None }
+    // Match eval_assign_owned_into: only hoist pure atom RHS nodes (has_effects omits FreshLabel).
+    if !(op is .Update) && !(ast.nodes[rhs.raw] is .Literal | .Var | .EnvVar) { return .None }
+    .Some((op, rhs))
+}
+
+priv fn with_entries_push_mapped(
+    mut ast: Ast, mut acc: ObjAccum, mut depth_err: Option<Fault>,
+    mut defer_err: Option<Fault>, mut scratch: buf<Value>,
+) fails { Fault } {
+    let m = scratch.len()
+    if m == 0 { return }
+    for j in 0..m {
+        let raw = std.mem.replace(mut scratch[j], Value.Null)
+        let entry = check_virtual_elem_depth(move raw, 0, mut ast.max_depth_ub, mut depth_err)?
+        if depth_err is .Some || defer_err is .Some { drop_value_iter(move entry); continue }
+        let res: Option<Fault> = try {
+            push_from_entry(mut acc, entry)?
+            .None
+        } catch { err => .Some(err) }
+        drop_value_iter(move entry)
+        if res is .Some(err) { defer_err = .Some(err) }
+    }
+    scratch.truncate(0)
+}
+
+/// `with_entries(f)` is `to_entries | map(f) | from_entries`: every entry `f` makes is joined
+/// into one object by the same rules `from_entries` follows.
+priv fn with_entries_into(
+    mut ast: Ast,
+    arg: NodeId,
+    input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if !ast.effects && ast.max_depth_ub + 2 <= MAX_TREE_DEPTH && input is .Object(obj) {
+        if with_entries_value_assign(ast, arg) is .Some((op, rhs)) {
+            let n = obj.keys.len()
+            if n == 0 {
+                out.push(object_of(std.buf.new<str>(), std.buf.new<Value>()))
+                return
+            }
+            let scratch = std.buf.new<Value>()
+            defer { drain_buf_iter(mut scratch) }
+            let rv: Value = if op is .Update {
+                .Null
+            } else {
+                eval_into(mut ast, rhs, .Null, mut scratch)?
+                scratch.pop()
+            }
+            defer { drop_value_iter(move rv) }
+            let ks = std.buf.new<str>()
+            let vs = std.buf.new<Value>()
+            ks.reserve(n); vs.reserve(n)
+            defer { drain_buf_iter(mut vs) }
+            let depth_err: Option<Fault> = .None
+            for i in 0..n {
+                let nv: Value = if op is .Update {
+                    eval_into(mut ast, rhs, obj.values.get(i), mut scratch)?
+                    if scratch.len() == 0 { .Null } else { scratch.pop() }
+                } else if op is .Set {
+                    clone_value(rv)
+                } else if op is .Alt {
+                    let cur = obj.values.get(i)
+                    if truthy(cur) { clone_value(cur) } else { clone_value(rv) }
+                } else {
+                    binary(assign_binop(op), obj.values.get(i), rv)?
+                }
+                let checked = check_virtual_elem_depth(move nv, 1, mut ast.max_depth_ub, mut depth_err)?
+                ks.push(obj.keys.get(i).clone())
+                vs.push(move checked)
+            }
+            if depth_err is .Some(err) { fail err }
+            let done_vs = std.mem.replace(mut vs, std.buf.new<Value>())
+            out.push(object_of_parts(move ks, move done_vs, obj.index.clone()))
+            return
+        }
+        let n = obj.keys.len()
+        let acc = ObjAccum.new()
+        acc.keys.reserve(n); acc.values.reserve(n)
+        let scratch = std.buf.new<Value>()
+        defer { drain_buf_iter(mut scratch) }
+        let depth_err: Option<Fault> = .None
+        let defer_err: Option<Fault> = .None
+        for i in 0..n {
+            let e = entry_obj(.Str { value: obj.keys.get(i).clone() }, clone_value(obj.values.get(i)))
+            try {
+                eval_owned_into(mut ast, arg, move e, mut scratch)?
+                with_entries_push_mapped(mut ast, mut acc, mut depth_err, mut defer_err, mut scratch)?
+            } catch {
+                err => {
+                    drop_value_iter(std.mem.replace(mut acc, ObjAccum.new()).into_value())
+                    fail err
+                },
+            }
+        }
+        if depth_err is .Some(err) {
+            drop_value_iter(acc.into_value())
+            fail err
+        }
+        if defer_err is .Some(err) {
+            drop_value_iter(acc.into_value())
+            fail err
+        }
+        out.push(acc.into_value())
+        return
+    }
+    let encoded = std.buf.new<Value>()
+    entries_into(mut ast, input, mut encoded)?
+    let mapped = std.buf.new<Value>()
+    defer { drain_buf_iter(mut mapped) }
+    map_by_owned_into(mut ast, arg, encoded.pop(), mut mapped)?
+    from_entries_into(mapped.get(0), mut out)?
+}
+
+// ---------------------------------------------------------------- type selectors
+
+@derive(Copy)
+priv enum TypePick { Arrays, Objects, Iterables, Booleans, Numbers, Normals, Finites, Strings, Nulls, Scalars }
+
+/// Whether the double `x` is an IEEE-754 normal: exponent neither zero (zero and subnormals) nor
+/// all ones (infinity and NaN). C `isnormal`.
+priv fn f64_is_normal(x: f64) -> bool {
+    let e: u64 = (x.to_bits() >> 52u64) & 0x7ffu64
+    e != 0u64 && e != 0x7ffu64
+}
+
+priv fn type_pick_holds(which: TypePick, v: Value) -> bool {
+    match which {
+        TypePick.Arrays => v is Value.List,
+        TypePick.Objects => v is Value.Object,
+        TypePick.Iterables => v is Value.List || v is Value.Object,
+        TypePick.Booleans => v is Value.Bool,
+        TypePick.Numbers => v is Value.Number,
+        TypePick.Normals => match v {
+            Value.Number { value } => f64_is_normal(text_f64(value.text)),
+            _ => false,
+        },
+        // jq's `isfinite` is `type == "number" and (isinfinite | not)`, so NaN counts.
+        TypePick.Finites => match v {
+            Value.Number { value } => !std.f64.is_infinite(text_f64(value.text)),
+            _ => false,
+        },
+        TypePick.Strings => v is Value.Str,
+        TypePick.Nulls => v is Value.Null,
+        TypePick.Scalars => !(v is Value.List) && !(v is Value.Object),
+    }
+}
+
+/// `arrays`, `objects`, `iterables`, `booleans`, `numbers`, `normals`, `finites`, `strings`,
+/// `nulls` and `scalars`: `select(type == ...)` with no value cloning when it does not match.
+priv fn type_pick_of_builtin(op: Builtin) -> Option<TypePick> {
+    match op {
+        .Arrays => .Some(.Arrays),
+        .Objects => .Some(.Objects),
+        .Iterables => .Some(.Iterables),
+        .Booleans => .Some(.Booleans),
+        .Numbers => .Some(.Numbers),
+        .Normals => .Some(.Normals),
+        .Finites => .Some(.Finites),
+        .Strings => .Some(.Strings),
+        .Nulls => .Some(.Nulls),
+        .Scalars => .Some(.Scalars),
+        _ => .None,
+    }
+}
+
+priv fn type_select_into(which: TypePick, input: Value, mut out: buf<Value>) {
+    if type_pick_holds(which, input) { out.push(clone_value(input)) }
+}
+
+// ---------------------------------------------------------------- IN / INDEX / JOIN / pick
+
+/// `IN(s)` and `IN(src; s)`: jq's `any(s == .; .)` and `any(src == s; .)`, one boolean.
+/// Both stop at the first equal pair, so `2 | IN(2, 1/0)` answers true without evaluating the
+/// divisor. The second filter runs first in the two-argument form, which is what makes
+/// `null | IN(1/0; empty)` false instead of an error.
+priv fn in_stream_into(
+    mut ast: Ast,
+    a: NodeId,
+    b: Option<NodeId>,
+    input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let found: bool = match b {
+        .None => in_one_answer(mut ast, a, input)?,
+        .Some(snode) => in_two_answer(mut ast, a, snode, input)?,
+    }
+    out.push(Value.Bool { value: found })
+}
+
+/// `tostring` exactly as `INDEX` uses it for a key: a string is itself, anything else its JSON.
+priv fn key_text(v: Value) -> str {
+    match v {
+        Value.Str { value } => value.clone(),
+        other => to_json_text(other),
+    }
+}
+
+/// `INDEX(stream; idx_expr)` and `INDEX(idx_expr)`: one object keyed by `idx|tostring`, each
+/// member holding the row it came from. The stream is `.[]` for the one-argument form.
+priv fn index_stream_into(
+    mut ast: Ast,
+    stream: Option<NodeId>,
+    idx: NodeId,
+    input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let rows: buf<Value> = std.buf.new<Value>()
+    match stream {
+        .Some(s) => eval_into(mut ast, s, input, mut rows)?,
+        .None => iterate_into(input, false, 0u64, mut rows)?,
+    }
+    let acc: ObjAccum = ObjAccum.new()
+    for i in 0..rows.len() {
+        let row: Value = rows.get(i)
+        let keys: buf<Value> = std.buf.new<Value>()
+        eval_into(mut ast, idx, row, mut keys)?
+        for k in 0..keys.len() {
+            let name: str = key_text(keys.get(k))
+            acc.set(name, clone_value(row))
+        }
+    }
+    out.push(guard_container_depth(mut ast, acc.into_value(), 1)?)
+}
+
+/// One joined pair: the row followed by every value the index holds under `idx_expr` (jq's array
+/// constructor collects a multi-valued lookup as extra elements).
+priv fn join_pair_into(
+    mut ast: Ast,
+    index: Value,
+    idx_expr: NodeId,
+    row: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let pair: buf<Value> = std.buf.new<Value>()
+    pair.push(clone_value(row))
+    let keys: buf<Value> = std.buf.new<Value>()
+    eval_into(mut ast, idx_expr, row, mut keys)?
+    for k in 0..keys.len() {
+        dyn_index_into(index, keys.get(k), false, mut pair)?
+    }
+    out.push(guard_container_depth(mut ast, list_of(move pair), 1)?)
+}
+
+/// `JOIN($idx; idx_expr)`: `[.[] | [., $idx[idx_expr]]]`, one array per index object.
+priv fn join_index_into(
+    mut ast: Ast,
+    a: NodeId,
+    idx_expr: NodeId,
+    input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let indexes: buf<Value> = std.buf.new<Value>()
+    defer { drain_buf_iter(mut indexes) }
+    let held = eval_held(mut ast, a, input, mut indexes)
+    defer { drop_held_fault(mut held) }
+    // jq evaluates the index filter first: an index stream with no value makes the whole call
+    // empty, so `5 | JOIN(empty; .id)` never iterates `5`.
+    if indexes.len() != 0 {
+        let rows = std.buf.new<Value>()
+        defer { drain_buf_iter(mut rows) }
+        iterate_into(input, false, 0, mut rows)?
+        for i in 0..indexes.len() {
+            let pairs: buf<Value> = std.buf.new<Value>()
+            for r in 0..rows.len() {
+                join_pair_into(mut ast, indexes.get(i), idx_expr, rows.get(r), mut pairs)?
+            }
+            out.push(guard_container_depth(mut ast, list_of(move pairs), 1)?)
+        }
+    }
+    raise_held(mut ast, mut held)?
+}
+
+/// The three- and four-argument `JOIN` outside a pipe: [[join_stream_limited]] into `out`.
+priv fn join_stream_into(
+    mut ast: Ast,
+    a: NodeId,
+    b: NodeId,
+    c: NodeId,
+    d: Option<NodeId>,
+    input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let taken = move out
+    out = std.buf.new<Value>()
+    let sink = sink_buf(move taken)
+    let failed: Option<Fault> = provide { DiscardStdio } {
+        try {
+            join_stream_limited(mut ast, a, b, c, d, input, no_conts(), 0, .None, mut sink)?
+            .None
+        } catch { err => .Some(err) }
+    }
+    out = move sink.items
+    if move failed is .Some(err) { fail err }
+}
+
+/// `pick(pathexps)`: jq's `reduce path(pathexps) as $a (null; setpath($a; $in|getpath($a)))`.
+priv fn pick_into(
+    mut ast: Ast,
+    arg: NodeId,
+    input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let paths: Vec<Path> = Vec.new()
+    let prefix: Vec<PathStep> = Vec.new()
+    paths_into(mut ast, arg, input, mut prefix, mut paths)?
+    let acc: Value = Value.Null
+    for i in 0..paths.len() {
+        let got: Value = path_value(input, paths[i].steps.view_of(), 0u64)?
+        acc = path_set(acc, paths[i].steps.view_of(), 0u64, got)?
+    }
+    observe_value_depth(mut ast, acc)
+    out.push(acc)
+}
+
+// ---------------------------------------------------------------- builtins
+
+priv fn builtins_into(mut out: buf<Value>) {
+    let items = std.buf.new<Value>()
+    items.reserve(BUILTINS.len)
+    for spec in BUILTINS {
+        items.push(.Str("${builtin_name(spec.kind)}/${spec.arity}"))
+    }
+    out.push(list_of(move items))
+}
+
+// ---------------------------------------------------------------- skip
+
+/// One count of `skip($n; expr)`: matches jq 1.8's `if $n > 0 then foreach ... elif $n == 0 then expr else error(...)`.
+priv fn skip_count(
+    mut ast: Ast,
+    count: Value,
+    expr: NodeId,
+    v: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let .Bound(want) = generator_count(mut ast, .Skip, count, expr, v)? else { return }
+    if want is .Some(0) {
+        eval_stage_limited(mut ast, expr, conts, at, v, stop, mut sink)?
+        return
+    }
+    let slot = ast.counters.len()
+    ast.counters.push(0)
+    defer { ast.counters.truncate(slot) }
+    let inner = conts_prefix(Cont { id: expr, env: ast.cur, kind: .Skip { slot, want } }, conts, at)
+    eval_stage_limited(mut ast, expr, inner, 0, v, stop, mut sink)?
+}
+
+/// `skip(n; f)` streamed: drops the first `n` outputs of `f` without materializing them and forwards
+/// every remaining output through `conts`.
+priv fn skip_by_limited(
+    mut ast: Ast,
+    count: NodeId,
+    expr: NodeId,
+    input: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let counts = std.buf.new<Value>()
+    eval_into(mut ast, count, input, mut counts)?
+    for i in 0..counts.len() {
+        if sink_reached(sink, stop) { return }
+        skip_count(mut ast, counts.get(i), expr, input, conts, at, stop, mut sink)?
+    }
+}
+
+priv fn skip_by_into(
+    mut ast: Ast,
+    count: NodeId,
+    expr: NodeId,
+    input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let empty: Vec<Cont> = []
+    let taken = move out
+    out = std.buf.new<Value>()
+    let sink = sink_buf(move taken)
+    let failed: Option<Fault> = provide { DiscardStdio } {
+        try {
+            skip_by_limited(mut ast, count, expr, input, empty, 0, .None, mut sink)?;
+            .None
+        } catch {
+            Fault { kind, msg, path } => .Some(Fault { kind, msg, path }),
+        }
+    }
+    out = move sink.items
+    if failed is .Some(err) { fail err }
+}

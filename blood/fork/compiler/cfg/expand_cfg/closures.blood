@@ -1,0 +1,327 @@
+/// Closure local ownership, capture propagation, and `fn`-pointer checks for `expand_cfg.blood`.
+/// Covers `x_admit_owned_locals`, `x_merge_closure_cap`, `x_check_fn_ptr_uses`, and `x_propagate_closure_caps`.
+namespace blood.cfg;
+
+/// Appends locals declared inside `body` (`Op.Bind`, `Op.ScopeEnd`, and unprojected `Op.Fill` to a
+/// root local) that are absent from `excluded` and not already in `owned`. Narrower than
+/// `lift_cfg.lift_admit_body` on `Op.Fill` (which admits projected fills too) and also admits
+/// `Op.ScopeEnd` locals, so projected fills to outer locals remain captures rather than owned.
+priv fn x_admit_owned_locals(body: Cfg, excluded: Vec<blood.LocalId>, mut owned: Vec<blood.LocalId>) {
+    for op in body.ops.rows {
+        match op {
+            Op.Bind { local } => if !excluded.contains(local) && !owned.contains(local) { owned.push(local) }
+            Op.ScopeEnd { locals } => for l in locals { if !excluded.contains(l) && !owned.contains(l) { owned.push(l) } }
+            Op.Fill { dst, .. } => {
+                let p = body.place(dst)
+                if p.steps.len() == 0 && p.root is Root.Local { local } && !excluded.contains(local) && !owned.contains(local) {
+                    owned.push(local)
+                }
+            }
+            Op.Read | Op.Make | Op.Call | Op.Intrinsic | Op.Pure | Op.Closure
+            | Op.Assert | Op.Enter | Op.Leave | Op.SpliceMut => ()
+        }
+    }
+}
+
+/// Locals declared inside `cl` itself (its parameters plus locals admitted by
+/// `x_admit_owned_locals` in `cl.body` that are not already captured).
+priv fn x_closure_owned_locals(cl: CfgClosure) -> Vec<blood.LocalId> {
+    let owned = cl.params.clone()
+    x_admit_owned_locals(cl.body, cl.captures, mut owned)
+    owned
+}
+
+/// Appends `local` to `cl.captures` (after existing captures, preserving pinned slot 0) or
+/// upgrades `Binder.View` to `Binder.Mut` when already present. Returns true iff `cl` changed.
+priv fn x_merge_closure_cap(mut cl: CfgClosure, local: blood.LocalId, mode: blood.Binder) -> bool fails { ExpandCfgStop } {
+    if mode is blood.Binder.Move { fail x_bad() }
+    for i in 0..cl.captures.len() {
+        if cl.captures[i] == local {
+            if mode is blood.Binder.Mut {
+                if cl.capture_modes.len() == 0 {
+                    cl.capture_modes = Vec.filled(cl.captures.len(), blood.Binder.View)
+                }
+                if i < cl.capture_modes.len() && cl.capture_modes[i] is blood.Binder.View {
+                    cl.capture_modes[i] = blood.Binder.Mut
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    if cl.capture_modes.len() == 0 && cl.captures.len() != 0 {
+        cl.capture_modes = Vec.filled(cl.captures.len(), blood.Binder.View)
+    }
+    cl.captures.push(local)
+    cl.capture_modes.push(mode)
+    true
+}
+
+priv fn x_node_is_fn(nodes: Vec<blood.TyNode>, id: blood.TyId) -> bool {
+    let ti = blood.Ordinal.index(id)
+    ti >= nodes.len() || nodes[ti] is blood.TyNode.Fn
+}
+
+priv fn x_param_is_fn(nodes: Vec<blood.TyNode>, params: Vec<blood.SigParam>, arg: u64) -> bool {
+    arg >= params.len() || x_node_is_fn(nodes, params[arg].ty)
+}
+
+priv fn x_formal_is_fn(x: XOut, top_header: FnHeader, callee: blood.Callee, arg: u64) -> bool {
+    match callee {
+        blood.Callee.Slot { slot } => {
+            let Option.Some { value: row } = blood.row_at(x.env, blood.SlotPath { slots: [slot] }) else { return true }
+            let ru = row.to_u64()
+            if ru >= x.env.sig_count() { return true }
+            let sig = x.env.sig_view(ru)
+            let blood.SigNode.Fn { params } = sig.node else { return true }
+            x_param_is_fn(sig.types.nodes, params, arg)
+        }
+        blood.Callee.Op { slot, op } => {
+            let Option.Some { value: row } = blood.row_at(x.env, blood.SlotPath { slots: [slot] }) else { return true }
+            let ru = row.to_u64()
+            if ru >= x.env.sig_count() { return true }
+            let fi = op.to_u64()
+            let sig = x.env.sig_view(ru)
+            match sig.node {
+                blood.SigNode.Service { ops } | blood.SigNode.Trait { ops } => fi >= ops.len() || x_param_is_fn(sig.types.nodes, ops[fi].params, arg)
+                blood.SigNode.Impl { target, .. } => {
+                    let Option.Some { value: tr } = blood.sig_walk(x.env, row, target, 0) else { return true }
+                    let tru = tr.to_u64()
+                    if tru >= x.env.sig_count() { return true }
+                    let tsig = x.env.sig_view(tru)
+                    let blood.SigNode.Trait { ops } = tsig.node else { return true }
+                    fi >= ops.len() || x_param_is_fn(tsig.types.nodes, ops[fi].params, arg)
+                }
+                blood.SigNode.Layer { services, .. } => {
+                    let off: u64 = 0
+                    for s in services {
+                        let Option.Some { value: sr } = blood.sig_walk(x.env, row, s, 0) else { return true }
+                        let sru = sr.to_u64()
+                        if sru >= x.env.sig_count() { return true }
+                        let ssig = x.env.sig_view(sru)
+                        let blood.SigNode.Service { ops, .. } = ssig.node else { return true }
+                        if fi - off < ops.len() { return x_param_is_fn(ssig.types.nodes, ops[fi - off].params, arg) }
+                        off += ops.len()
+                    }
+                    true
+                }
+                blood.SigNode.Fn | blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Const
+                | blood.SigNode.Test | blood.SigNode.Refined | blood.SigNode.Bundle => true
+            }
+        }
+        blood.Callee.SelfRef => arg >= top_header.param_count.to_u64() || arg >= x.locals.rows.len() || x_node_is_fn(x.types.nodes, x.locals.rows[arg].ty)
+        blood.Callee.Local { local } => {
+            let li = local.to_u64()
+            if li >= x.locals.rows.len() { return true }
+            let ti = blood.Ordinal.index(x.locals.rows[li].ty)
+            if ti >= x.types.nodes.len() { return true }
+            match x.types.nodes[ti] {
+                blood.TyNode.Closure { params } | blood.TyNode.Fn { params } => x_param_is_fn(x.types.nodes, params, arg)
+                blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int
+                | blood.TyNode.Float | blood.TyNode.Str | blood.TyNode.Named | blood.TyNode.Param
+                | blood.TyNode.Slice | blood.TyNode.Array | blood.TyNode.Tuple | blood.TyNode.Simd
+                | blood.TyNode.Buf | blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Variant
+                | blood.TyNode.Infer => true
+            }
+        }
+        blood.Callee.Member { index } => {
+            let Option.Some { value: gm } = top_header.group else { return true }
+            if index >= gm.count { return true }
+            let want = blood.member_hash(gm.group_hash, index.to_u64())
+            for r: u64 in 0..x.env.defs.len() {
+                if x.env.defs[r] == want {
+                    if r >= x.env.sig_count() { return true }
+                    let sig = x.env.sig_view(r)
+                    let blood.SigNode.Fn { params } = sig.node else { return true }
+                    return x_param_is_fn(sig.types.nodes, params, arg)
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn x_arg_is_temp(g: Cfg, uses: Vec<UseSite>, arg: Arg, dst: TempId) -> bool {
+    match arg {
+        Arg.Temp { temp } => temp == dst
+        Arg.Site { site } => {
+            let si = blood.Ordinal.index(site)
+            si < uses.len() && g.place(uses[si].place).root is Root.Temp { temp } && temp == dst
+        }
+    }
+}
+
+/// Refuses any live capturing closure whose value flows into a non-capturing `fn(...)` type or
+/// call formal: `call_closure_arg` types every closure temp as `TyNode.Closure` and only checks
+/// `plain && captures.len() != 0` before expansion, so a closure that gains a capture during
+/// expansion would otherwise be passed or returned without an environment pointer.
+priv fn x_check_fn_ptr_uses(x: XOut, top_header: FnHeader, g: Cfg, blocks: Vec<Block>, uses: Vec<UseSite>, dead: Set<OpId>, skip_dead: bool) fails { ExpandCfgStop } {
+    let msg = "a non-capturing function cannot capture a caller local through an expanded block"
+    for oi: u64 in 0..g.ops.rows.len() {
+        let oid: OpId = blood.Ordinal.of(oi)
+        if skip_dead && dead.contains(oid) { continue }
+        let Op.Closure { dst, closure, .. } = g.ops.rows[oi] else { continue }
+        let ci = blood.Ordinal.index(closure)
+        if ci >= x.closures.rows.len() || x.closures.rows[ci].captures.len() == 0 { continue }
+        let span = g.op_span(oid)
+        if x_node_is_fn(x.types.nodes, g.temp_ty(dst)) { fail x_needs(msg, x_site(span)) }
+        for oj: u64 in 0..g.ops.rows.len() {
+            if skip_dead && dead.contains(blood.Ordinal.of(oj)) { continue }
+            match g.ops.rows[oj] {
+                Op.Call { callee, args, .. } => {
+                    for k: u64 in 0..args.len() {
+                        if x_arg_is_temp(g, uses, args[k], dst) && x_formal_is_fn(x, top_header, callee, k) {
+                            fail x_needs(msg, x_site(span))
+                        }
+                    }
+                }
+                Op.Fill { dst: place, src } => if src == dst && x_node_is_fn(x.types.nodes, g.place(place).ty) { fail x_needs(msg, x_site(span)) }
+                Op.Read | Op.Bind | Op.Make | Op.Intrinsic | Op.Pure | Op.Closure
+                | Op.Assert | Op.Enter | Op.Leave | Op.ScopeEnd | Op.SpliceMut => ()
+            }
+        }
+        if x_node_is_fn(x.types.nodes, g.header.ret) {
+            for blk in blocks {
+                if blk.term is Term.Return { value } && value == dst { fail x_needs(msg, x_site(span)) }
+            }
+        }
+    }
+}
+
+priv fn x_capture_needs_mut_upgrade(child: CfgClosure, k: u64, how: Use) -> bool {
+    let mode = if k < child.capture_modes.len() { child.capture_modes[k] } else { blood.Binder.View }
+    mode is blood.Binder.Mut && how is Use.View
+}
+
+priv fn x_op_closure_needs_sync(x: XOut, uses: Vec<UseSite>, closure: blood.ClosureId, captures: Vec<UseId>) -> bool {
+    let ci = blood.Ordinal.index(closure)
+    if ci >= x.closures.rows.len() { return true }
+    let child = x.closures.rows[ci]
+    if captures.len() != child.captures.len() { return true }
+    for k in 0..captures.len() {
+        if x_capture_needs_mut_upgrade(child, k, uses[blood.Ordinal.index(captures[k])].how) { return true }
+    }
+    false
+}
+
+priv fn x_needs_closure_op_sync(x: XOut, body: Cfg) -> bool {
+    for op in body.ops.rows {
+        let Op.Closure { closure, captures, .. } = op else { continue }
+        if x_op_closure_needs_sync(x, body.uses.rows, closure, captures) { return true }
+    }
+    false
+}
+
+/// Brings every live `Op.Closure` in `d` up to date with its `x.closures` entry after capture
+/// propagation (appending new `UseSite`s after existing ones and upgrading `Use.View` to `Use.Mut`).
+priv fn x_sync_closure_ops(x: XOut, mut d: XG, skip_dead: bool) fails { ExpandCfgStop } {
+    for oi: u64 in 0..d.g.ops.rows.len() {
+        let oid: OpId = blood.Ordinal.of(oi)
+        if skip_dead && d.dead.contains(oid) { continue }
+        let Op.Closure { closure: check_closure, captures: check_captures, .. } = d.g.ops.rows[oi] else { continue }
+        if !x_op_closure_needs_sync(x, d.uses, check_closure, check_captures) { continue }
+        let Op.Closure { dst, closure, captures } = d.g.ops.rows[oi].clone() else { continue }
+        let ci = blood.Ordinal.index(closure)
+        if ci >= x.closures.rows.len() { fail x_bad() }
+        let child = x.closures.rows[ci]
+        if captures.len() > child.captures.len() { fail x_bad() }
+        for k in 0..captures.len() {
+            let si = blood.Ordinal.index(captures[k])
+            if x_capture_needs_mut_upgrade(child, k, d.uses[si].how) {
+                d.uses[si].how = Use.Mut
+            }
+        }
+        if captures.len() < child.captures.len() {
+            let next_sites = captures.clone()
+            for k in captures.len()..child.captures.len() {
+                let cap_loc = child.captures[k]
+                let mode = if k < child.capture_modes.len() { child.capture_modes[k] } else { blood.Binder.View }
+                let cli = blood.Ordinal.index(cap_loc)
+                if cli >= x.locals.rows.len() { fail x_bad() }
+                let cap_place = d.ix.root(mut d.g, Root.Local { local: cap_loc }, x.locals.rows[cli].ty)
+                let how = if mode is blood.Binder.Mut { Use.Mut } else { Use.View }
+                next_sites.push(d.site(cap_place, how, oid))
+            }
+            blood.put(mut d.g.ops, oid, Op.Closure { dst, closure, captures: next_sites }) ?? fail x_bad()
+        }
+    }
+}
+
+/// Closes captures upward across existing (and newly made) enclosing closures to a fixpoint after
+/// `x_expand_made`, then syncs `Op.Closure` makers in every live closure body and `top`. Needed
+/// because expanding `run(|| g())` inside an existing lifted caller closure adds `g` (or upgrades
+/// `View` to `Mut`) after `v_captures` ran on the enclosing closure.
+priv fn x_propagate_closure_caps(mut x: XOut, mut top: XG, made: Vec<bool>) fails { ExpandCfgStop } {
+    let n = x.closures.rows.len()
+    let owned: Vec<Vec<blood.LocalId>> = []
+    for i in 0..n {
+        owned.push(if i < made.len() && made[i] { x_closure_owned_locals(x.closures.rows[i]) } else { [] })
+    }
+    let rows = blood.Column.take_rows(mut x.closures)
+    let changed = true
+    let passes: u64 = 0
+    while changed {
+        if passes > n + 2 { fail x_bad() }
+        passes += 1
+        changed = false
+        for i in 0..n {
+            if i >= made.len() || !made[i] { continue }
+            let cl_changed = false
+            for op in rows[i].body.ops.rows {
+                match op {
+                    Op.Closure { closure, .. } => {
+                        let ci = blood.Ordinal.index(closure)
+                        if ci >= n { fail x_bad() }
+                        let caps = rows[ci].captures.len()
+                        for k in 0..caps {
+                            let cap_loc = rows[ci].captures[k]
+                            if owned[i].contains(cap_loc) { continue }
+                            let mode = if k < rows[ci].capture_modes.len() { rows[ci].capture_modes[k] } else { blood.Binder.View }
+                            if x_merge_closure_cap(mut rows[i], cap_loc, mode)? { cl_changed = true }
+                        }
+                    }
+                    Op.Call { callee: blood.Callee.Local { local }, .. } => {
+                        let lid: blood.LocalId = blood.Ordinal.of(local.to_u64())
+                        if !owned[i].contains(lid) && x_merge_closure_cap(mut rows[i], lid, blood.Binder.View)? { cl_changed = true }
+                    }
+                    Op.Call | Op.Read | Op.Fill | Op.Bind | Op.Make | Op.Intrinsic | Op.Pure
+                    | Op.Assert | Op.Enter | Op.Leave | Op.ScopeEnd | Op.SpliceMut => ()
+                }
+            }
+            if cl_changed { changed = true }
+        }
+    }
+    x.closures = blood.Column.from_rows(move rows)
+    let empty_dead = Set.new<OpId>()
+    for i in 0..n {
+        if i >= made.len() || !made[i] { continue }
+        if top.g.header.from.len() != 0 {
+            // Only inherit empty callback ceilings (`origins.len() == 0`), matching `v_open_body`'s
+            // empty-ceiling invariant (plain `fn` closures gaining a capture are refused below):
+            // `check_remap_cfg` and `lift_project` remap `root.index` but clone `origins` unmapped.
+            let rows = blood.Column.take_rows(mut x.closures)
+            for row in top.g.header.from {
+                let blood.SigEscaping.Callback { index } = row.root else { continue }
+                if row.origins.len() != 0 { continue }
+                let lid: blood.LocalId = blood.Ordinal.of(index.to_u64())
+                if rows[i].captures.contains(lid) && !rows[i].body.header.from.any(|r| r.root is blood.SigEscaping.Callback { index: ri } && ri == index) {
+                    rows[i].body.header.from.push(row.clone())
+                }
+            }
+            x.closures = blood.Column.from_rows(move rows)
+        }
+        if x_needs_closure_op_sync(x, x.closures.rows[i].body) {
+            let d = XG.of(x.closures.rows[i].body)
+            x_sync_closure_ops(x, mut d, false)?
+            seal_owned(mut d.g, move d.blocks, d.uses)
+            let rows = blood.Column.take_rows(mut x.closures)
+            rows[i].body = d.g
+            x.closures = blood.Column.from_rows(move rows)
+        }
+        if x_has_closure(x.closures.rows[i].body) {
+            x_check_fn_ptr_uses(x, top.g.header, x.closures.rows[i].body, x.closures.rows[i].body.blocks.rows, x.closures.rows[i].body.uses.rows, empty_dead, false)?
+        }
+    }
+    x_sync_closure_ops(x, mut top, true)?
+    x_check_fn_ptr_uses(x, top.g.header, top.g, top.blocks, top.uses, top.dead, true)?
+}

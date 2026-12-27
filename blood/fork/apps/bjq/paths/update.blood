@@ -1,0 +1,339 @@
+/// `OwnedPlan` matching, slot helpers, and element/collection updates for `paths.blood`.
+namespace bjq;
+
+/// A path this evaluator can rewrite where it sits: `.[]` (also `.a[]`) or a chain of existing
+/// member and index steps. Anything else — `(.a,.b)`, `select(f)`, slices, `..`, dynamic keys —
+/// asks `paths_into` for its paths and keeps the general writer below.
+priv struct OwnedPlan {
+    priv steps: Vec<PathStep>,
+    priv iterate: bool,
+}
+
+/// The owned plan `path` names, segments left to right, or `None` when only the general writer
+/// understands it. A `.[]` may only be its last segment (`.a[]`, never `.a[].b`), an optional
+/// step (`?`) and a second `.[]` (`.[][]`) stay general, and a bare
+/// `.` is the whole document, which is never worth a copy.
+priv fn owned_plan_of(ast: Ast, path: NodeId) -> Option<OwnedPlan> {
+    let rev: Vec<PathStep> = Vec.new()
+    let iterate: bool = false
+    let cur: NodeId = path
+    loop {
+        match ast.nodes[cur.raw] {
+            Node.Pipe { left, right } => {
+                match ast.nodes[right.raw] {
+                    Node.Field { name, optional } => {
+                        if optional { return Option.None }
+                        rev.push(PathStep.Key { name: name.clone() })
+                    },
+                    Node.Index { index, optional } => {
+                        if optional { return Option.None }
+                        rev.push(array_step(index))
+                    },
+                    Node.Iterate { optional } => {
+                        if optional || iterate || rev.len() > 0u64 { return Option.None }
+                        iterate = true
+                    },
+                    _ => return Option.None,
+                }
+                cur = left
+            },
+            Node.Field { name, optional } => {
+                if optional { return Option.None }
+                rev.push(PathStep.Key { name: name.clone() })
+                return finish_owned_plan(move rev, iterate)
+            },
+            Node.Index { index, optional } => {
+                if optional { return Option.None }
+                rev.push(array_step(index))
+                return finish_owned_plan(move rev, iterate)
+            },
+            Node.Iterate { optional } => {
+                if optional || iterate || rev.len() > 0u64 { return Option.None }
+                iterate = true
+                return finish_owned_plan(move rev, iterate)
+            },
+            Node.Identity => return finish_owned_plan(move rev, iterate),
+            _ => return Option.None,
+        }
+    }
+}
+
+/// `rev` (segments right to left) as the plan's left-to-right steps: one buffer, reversed in
+/// place and handed over, so building a plan is one allocation whatever the path's length.
+priv fn finish_owned_plan(move rev: Vec<PathStep>, iterate: bool) -> Option<OwnedPlan> {
+    let steps: Vec<PathStep> = rev
+    let n: u64 = steps.len()
+    if n == 0u64 && !iterate { return Option.None }
+    for i in 0..n / 2u64 { steps.swap(i, n - 1u64 - i) }
+    Option.Some { value: OwnedPlan { steps, iterate } }
+}
+
+/// The binary operator an assignment form applies: `+=` is `+`, and `=`, `|=` and `//=` have no
+/// operator of their own.
+priv fn assign_binop(op: AssignOp) -> BinOp {
+    match op {
+        AssignOp.Add => BinOp.Add,
+        AssignOp.Sub => BinOp.Sub,
+        AssignOp.Mul => BinOp.Mul,
+        AssignOp.Div => BinOp.Div,
+        AssignOp.Mod => BinOp.Mod,
+        _ => BinOp.Add,
+    }
+}
+
+/// One value updated by `op` and guarded at `eff_steps` enclosing containers (with `v` already
+/// sitting at `eff_steps`): `|=` replaces it with the first value its filter makes (and drops it
+/// when the filter is `empty`), `=` replaces it with `rv`, `//=` keeps a truthy one, and the rest
+/// combine it with `rv`.
+priv fn updated_one_owned_rv(
+    mut ast: Ast,
+    op: AssignOp,
+    rhs: NodeId,
+    move rv: Value,
+    move v: Value,
+    eff_steps: u64,
+) -> Option<Value> needs { QueryHost } fails { Fault } {
+    if eff_steps > MAX_TREE_DEPTH {
+        drop_value_iter(move v)
+        drop_value_iter(move rv)
+        fail runtime("Path too deep")
+    }
+    if op is .Update {
+        drop_value_iter(move rv)
+        let made: buf<Value> = std.buf.new<Value>()
+        defer { drain_buf_iter(mut made) }
+        if multiple(ast.flow, rhs) {
+            let holder = std.buf.one<Value>(move v)
+            defer { drain_buf_iter(mut holder) }
+            eval_limited_buf(mut ast, rhs, holder.get(0), .Some(1), mut made)?
+        } else {
+            eval_owned_into(mut ast, rhs, move v, mut made)?
+        }
+        if made.len() == 0 { return .None }
+        reverse_buf(mut made)
+        return .Some(graft_depth_guard(mut ast, made.pop(), eff_steps)?)
+    }
+    if op is .Set {
+        drop_value_iter(move v)
+        return .Some(graft_depth_guard(mut ast, move rv, eff_steps)?)
+    }
+    if op is .Alt {
+        if truthy(v) {
+            drop_value_iter(move rv)
+            return .Some(move v)
+        }
+        drop_value_iter(move v)
+        return .Some(graft_depth_guard(mut ast, move rv, eff_steps)?)
+    }
+    if op is .Add && rv is .Null {
+        if eff_steps > ast.max_depth_ub { ast.max_depth_ub = eff_steps }
+        return .Some(move v)
+    }
+    if op is .Add && ((v is .List && rv is .List) || (v is .Object && rv is .Object)) {
+        let checked_rv = try { graft_depth_guard(mut ast, move rv, eff_steps)? } catch {
+            err => {
+                drop_value_iter(move v)
+                fail err
+            },
+        }
+        return .Some(value_add_owned(move v, move checked_rv)?)
+    }
+    if op is .Add && v is .Str && rv is .Str {
+        let merged = value_add_owned(move v, move rv)?
+        return .Some(graft_depth_guard(mut ast, move merged, eff_steps)?)
+    }
+    if op is .Mul && v is .Object && rv is .Object {
+        let checked_rv = try { graft_depth_guard(mut ast, move rv, eff_steps)? } catch {
+            err => {
+                drop_value_iter(move v)
+                fail err
+            },
+        }
+        return .Some(value_mul_owned(move v, move checked_rv)?)
+    }
+    let res = try { binary(assign_binop(op), v, rv)? } catch {
+        err => {
+            drop_value_iter(move v)
+            drop_value_iter(move rv)
+            fail err
+        },
+    }
+    drop_value_iter(move v)
+    drop_value_iter(move rv)
+    .Some(graft_depth_guard(mut ast, move res, eff_steps)?)
+}
+
+priv fn updated_one(
+    mut ast: Ast,
+    op: AssignOp,
+    rhs: NodeId,
+    rv: Value,
+    move v: Value,
+) -> Option<Value> needs { QueryHost } fails { Fault } {
+    if op is AssignOp.Update {
+        let made: buf<Value> = std.buf.new<Value>()
+        if !multiple(ast.flow, rhs) {
+            eval_owned_into(mut ast, rhs, move v, mut made)?
+        } else {
+            try { eval_limited_buf(mut ast, rhs, v, .Some(1), mut made)? } catch {
+                err => { drop_value_iter(move v); fail err },
+            }
+            drop_value_iter(move v)
+        }
+        if made.len() == 0u64 { return Option.None }
+        if made.len() == 1u64 { return Option.Some(made.pop()) }
+        let res = clone_value(made.get(0u64))
+        drain_buf_iter(mut made)
+        return Option.Some(move res)
+    }
+    if op is AssignOp.Set { return Option.Some(clone_value(rv)) }
+    if op is AssignOp.Alt {
+        if truthy(v) { return Option.Some(v) }
+        return Option.Some(clone_value(rv))
+    }
+    Option.Some { value: binary(assign_binop(op), v, rv)? }
+}
+
+/// Moves slot `at` out of `b` and leaves the last element in its place; `put_slot` afterwards
+/// hands the updated value back and restores the order, so one member is rewritten with two
+/// swaps and no clone.
+priv fn take_slot(mut b: buf<Value>, at: u64) -> Value {
+    let last: u64 = b.len() - 1u64
+    b.swap(at, last)
+    b.pop()
+}
+
+priv fn put_slot(mut b: buf<Value>, at: u64, move x: Value) {
+    b.push(move x)
+    let last: u64 = b.len() - 1u64
+    b.swap(at, last)
+}
+
+/// Closes the gap a `take_slot` left: the last element it parked at `at` rotates back to the
+/// end, so every other element keeps its order with swaps only.
+priv fn close_gap(mut b: buf<Value>, at: u64) {
+    let i: u64 = at
+    while i + 1u64 < b.len() {
+        b.swap(i, i + 1u64)
+        i = i + 1u64
+    }
+}
+
+/// `keys` without the name at `pos`, the rest moved across in order (never cloned).
+priv fn without_name(move keys: buf<str>, pos: u64) -> buf<str> {
+    let kept: buf<str> = std.buf.new<str>()
+    kept.reserve(keys.len())
+    reverse_names(mut keys)
+    let at: u64 = 0u64
+    while keys.len() > 0u64 {
+        let name: str = keys.pop()
+        if at != pos { kept.push(name) }
+        at = at + 1u64
+    }
+    kept
+}
+
+/// `.[] op` — and `.[] |= f` — over every element in order: an element whose update is `empty`
+/// goes away, exactly as jq drops it, and the elements that stay keep jq's order.
+priv fn update_all_owned(
+    mut ast: Ast,
+    op: AssignOp,
+    rhs: NodeId,
+    rv: Value,
+    move v: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if v is Value.List {
+        update_array_owned(mut ast, op, rhs, rv, move v, mut out)?
+        return
+    }
+    if !(v is Value.Object) {
+        // `owned_path_ready` sends `.[]` over anything else to the general writer, so a clone
+        // here costs nothing on a road nothing takes.
+        out.push(clone_value(v))
+        return
+    }
+    update_object_owned(mut ast, op, rhs, rv, move v, mut out)?
+}
+
+/// `.[] op` over an owned array: every element is read from the buffer this evaluator owns.
+priv fn update_array_owned(
+    mut ast: Ast,
+    op: AssignOp,
+    rhs: NodeId,
+    rv: Value,
+    move v: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    match v {
+        Value.List { items } => {
+            let src: buf<Value> = move items
+            drain_list_owned(mut ast, op, rhs, rv, move src, mut out)?
+        },
+        _ => (),
+    }
+}
+
+/// `.[] op` over an owned object: names and values walk together, in member order.
+priv fn update_object_owned(
+    mut ast: Ast,
+    op: AssignOp,
+    rhs: NodeId,
+    rv: Value,
+    move v: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    match v {
+        Value.Object(obj) => drain_object_owned(mut ast, op, rhs, rv, ObjAccum.from_json_obj(move obj), mut out)?,
+        _ => (),
+    }
+}
+
+/// `.[] op` over an owned array, element by element in order. `items` arrives through a `move`
+/// parameter on purpose: a match payload is a view, and popping a viewed buffer copies the
+/// prefix instead of handing the element over.
+priv fn drain_list_owned(
+    mut ast: Ast,
+    op: AssignOp,
+    rhs: NodeId,
+    rv: Value,
+    move items: buf<Value>,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let src: buf<Value> = items
+    let kept: buf<Value> = std.buf.new<Value>()
+    kept.reserve(src.len())
+    reverse_buf(mut src)
+    while src.len() > 0u64 {
+        let cur: Value = src.pop()
+        if updated_one(mut ast, op, rhs, rv, move cur)? is .Some(next) { kept.push(move next) }
+    }
+    out.push(guard_container_depth(mut ast, Value.List { items: kept }, 1)?)
+}
+
+/// The object arm of `drain_list_owned`: names and values walk together, and a member whose
+/// update is `empty` goes away with its name.
+priv fn drain_object_owned(
+    mut ast: Ast,
+    op: AssignOp,
+    rhs: NodeId,
+    rv: Value,
+    move acc: ObjAccum,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let src: ObjAccum = acc
+    let kept: ObjAccum = ObjAccum.new()
+    kept.keys.reserve(src.keys.len())
+    kept.values.reserve(src.values.len())
+    reverse_names(mut src.keys)
+    reverse_buf(mut src.values)
+    while src.values.len() > 0u64 {
+        let name: str = src.keys.pop()
+        let cur: Value = src.values.pop()
+        if updated_one(mut ast, op, rhs, rv, move cur)? is .Some(next) {
+            kept.keys.push(name)
+            kept.values.push(move next)
+        }
+    }
+    out.push(guard_container_depth(mut ast, kept.into_value(), 1)?)
+}

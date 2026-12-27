@@ -1,0 +1,616 @@
+/// Error payloads, lexical frames, user calls, and `reduce` folds for `eval.blood`.
+namespace bjq;
+
+/// `error(v)`: remember the typed payload and fail with its message text. The innermost `try`
+/// that catches the fault pops exactly this value; a fault the evaluator raises itself (dividing
+/// by zero, indexing a number) pushes nothing and `catch` sees jq's message string.
+priv fn raise_error_value(mut ast: Ast, move v: Value) -> Fault {
+    let msg = error_message(v)
+    ast.error_values.push(move v)
+    runtime(msg)
+}
+
+/// Drops a raised `error(v)` payload that no `try` caught (a document's runtime fault
+/// recovered by the stream loop). Without this, document 2's `try (1/0) catch .` would find
+/// document 1's uncaught payload on the stack and hand it to `catch` as if it were its own.
+pub fn clear_error_values(mut ast: Ast) {
+    truncate_vec_values_iter(mut ast.error_values, 0u64)
+    ast.try_escape = Option.None
+}
+
+/// The payload of the runtime fault just caught, when the fault came from `error(v)`.
+priv fn take_error_value(mut ast: Ast) -> Option<Value> {
+    if ast.error_values.len() == 0 { return .None }
+    .Some(ast.error_values.items.pop())
+}
+
+/// Pops the typed payload of a caught `error(v)`, or wraps an internal fault's message string.
+@inline
+priv fn take_caught_arg(mut ast: Ast, move err_msg: str) -> Value {
+    match take_error_value(mut ast) {
+        .Some(v) => move v,
+        .None => .Str { value: move err_msg },
+    }
+}
+
+/// A fault raised partway through a generator, held until the values made before it have run.
+/// Its payload leaves `ast.error_values` meanwhile, so a `catch` that one of those values
+/// reaches cannot take it.
+priv struct HeldFault {
+    priv err: Fault,
+    priv payload: Option<Value>,
+}
+
+priv fn hold_fault(mut ast: Ast, move err: Fault) -> HeldFault {
+    HeldFault { err, payload: take_error_value(mut ast) }
+}
+
+priv fn drop_held_fault(mut held: Option<HeldFault>) {
+    if std.mem.replace(mut held, .None) is .Some(HeldFault { payload, .. }) {
+        drop_opt_value_iter(move payload)
+    }
+}
+
+priv fn raise_held(mut ast: Ast, mut held: Option<HeldFault>) fails { Fault } {
+    let .Some(HeldFault { err, payload }) = std.mem.replace(mut held, .None) else { return }
+    if move payload is .Some(v) {
+        observe_value_depth(mut ast, v)
+        ast.error_values.push(move v)
+    }
+    fail err
+}
+
+/// [[eval_into]] for a caller that collects a generator before using it: `out` keeps the values
+/// made before a fault, and the caller raises the fault once they have run. A generator is
+/// streamed, because [[eval_into]] collects operands of its own that a fault would lose.
+priv fn eval_held(
+    mut ast: Ast, id: NodeId, input: Value, mut out: buf<Value>,
+) -> Option<HeldFault> needs { QueryHost } {
+    try {
+        if multiple(ast.flow, id) {
+            eval_limited_buf(mut ast, id, input, .None, mut out)?
+        } else {
+            eval_into(mut ast, id, input, mut out)?
+        }
+        .None
+    } catch { err => .Some(hold_fault(mut ast, err)) }
+}
+
+/// [[eval_held]] on an owned input.
+priv fn eval_owned_held(
+    mut ast: Ast, id: NodeId, move input: Value, mut out: buf<Value>,
+) -> Option<HeldFault> needs { QueryHost } {
+    try {
+        if multiple(ast.flow, id) {
+            eval_limited_drop_owned(mut ast, id, move input, mut out)?
+        } else {
+            eval_owned_into(mut ast, id, move input, mut out)?
+        }
+        .None
+    } catch { err => .Some(hold_fault(mut ast, err)) }
+}
+
+/// The frame `levels` lexically enclosing frames out from the one being evaluated.
+priv fn frame_at(ast: Ast, levels: u64) -> u64 {
+    frame_at_from(ast, ast.cur, levels)
+}
+
+priv fn frame_at_from(ast: Ast, start: u64, levels: u64) -> u64 {
+    let id: u64 = start
+    for _ in 0..levels { id = ast.frames[id].parent }
+    id
+}
+
+priv fn resolve_env_var_ref(ast: Ast, id: NodeId) -> Option<(u64, u64)> {
+    match ast.nodes[id.raw] {
+        Node.EnvVar { levels, slot } => {
+            let fr = frame_at(ast, levels)
+            if slot < ast.frames[fr].vars.len() { .Some((fr, slot)) } else { .None }
+        },
+        Node.CallParam { holder, slot, .. } => {
+            if ast.depth >= ast.max_depth { return .None }
+            let hf = frame_at(ast, holder)
+            if slot >= ast.frames[hf].funcs.len() { return .None }
+            let closure = ast.frames[hf].funcs[slot]
+            if ast.nodes[closure.body.raw] is Node.EnvVar { levels, slot: vslot } {
+                let fr = frame_at_from(ast, closure.env, levels)
+                if vslot < ast.frames[fr].vars.len() { return .Some((fr, vslot)) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Opens a frame and makes it current; `pop_frame` closes it.
+priv fn push_frame(
+    mut ast: Ast,
+    parent: u64,
+    move vars: Vec<Value>,
+    move funcs: Vec<FuncVal>,
+) -> u64 {
+    let id: u64 = ast.frames.len()
+    ast.frames.push(Frame { parent, vars, funcs })
+    ast.cur = id
+    id
+}
+
+priv fn pop_frame(mut ast: Ast, id: u64, prev: u64) {
+    ast.cur = prev
+    while ast.frames.len() > id {
+        let f = ast.frames.items.pop()
+        let vs = move f.vars
+        while vs.len() > 0 {
+            drop_value_iter(vs.items.pop())
+        }
+    }
+}
+
+/// A definition is resolved at parse time. Only an invocation needs a
+/// frame. Its parent is the lexical environment of the definition; each
+/// argument is a closure over the caller, even when it also binds `$x`.
+priv fn open_call(mut ast: Ast, holder: u64, args: Vec<NodeId>) -> u64 fails { Fault } {
+    open_call_for(mut ast, holder, args, true)?
+}
+
+/// Pushes a call frame on `ast.frames` without consuming a native-stack depth slot; shared by
+/// [[open_call_for]] (native recursion) and [[open_call_heap]] (iterative trampolines / TCO).
+priv fn push_call_frame(mut ast: Ast, holder: u64, move funcs: Vec<FuncVal>) -> u64 {
+    let frame = ast.frames.len()
+    let parent = frame_at(ast, holder)
+    ast.frames.push(Frame { parent, vars: [], funcs })
+    frame
+}
+
+priv fn open_call_heap(mut ast: Ast, holder: u64, call_id: NodeId, need_funcs: bool) -> u64 {
+    let funcs: Vec<FuncVal> = if need_funcs {
+        let n = call_arg_len(ast, call_id)
+        let fs = Vec.with_capacity<FuncVal>(n)
+        for i in 0..n { fs.push(FuncVal { body: call_arg_at(ast, call_id, i), env: ast.cur }) }
+        move fs
+    } else {
+        []
+    }
+    push_call_frame(mut ast, holder, move funcs)
+}
+
+@inline
+priv fn call_arg_len(ast: Ast, call_id: NodeId) -> u64 {
+    match ast.nodes[call_id.raw] {
+        .CallUser { args, .. } => args.len(),
+        _ => 0,
+    }
+}
+
+@inline
+priv fn call_arg_at(ast: Ast, call_id: NodeId, i: u64) -> NodeId {
+    match ast.nodes[call_id.raw] {
+        .CallUser { args, .. } => args[i],
+        _ => call_id,
+    }
+}
+
+@inline
+priv fn all_val_args_single(ast: Ast, func: u64, call_id: NodeId) -> bool {
+    let n = ast.funcs[func].params.len()
+    for i in 0..n {
+        if ast.funcs[func].params[i].kind is .Filter { continue }
+        if multiple(ast.flow, call_arg_at(ast, call_id, i)) { return false }
+    }
+    true
+}
+
+@inline
+priv fn has_bind_memo_from(ast: Ast, frame: u64) -> bool {
+    let n = ast.bind_memo.len()
+    n > 0 && ast.bind_memo[n - 1].frame >= frame
+}
+
+/// Evaluates a `Flow.Single` node without touching `scratch` on [[eval_one_fast]] hits, reusing
+/// the caller-owned `scratch` buffer only for `.General` nodes.
+@inline
+priv fn eval_single_scratch(
+    mut ast: Ast, id: NodeId, input: Value, mut scratch: buf<Value>,
+) -> Option<Value> needs { QueryHost } fails { Fault } {
+    match eval_one_fast(mut ast, id, input)? {
+        .Emit(v) => .Some(move v),
+        .Empty => .None,
+        .General(rem) => {
+            eval_into_general(mut ast, rem, input, mut scratch)?
+            if scratch.len() == 0 { .None } else { .Some(scratch.pop()) }
+        },
+    }
+}
+
+/// Fills all value parameters of `call_id` directly from `ast.nodes` without cloning `args`.
+/// Caller guarantees every value parameter is `Flow.Single`.
+priv fn fill_scalar_call_args(
+    mut ast: Ast, func: u64, frame: u64, call_id: NodeId, input: Value, mut scratch: buf<Value>,
+) -> Option<NodeId> needs { QueryHost } fails { Fault } {
+    let n = ast.funcs[func].params.len()
+    for i in 0..n {
+        if ast.funcs[func].params[i].kind is .Filter { continue }
+        let expr = call_arg_at(ast, call_id, i)
+        let .Some(val) = eval_single_scratch(mut ast, expr, input, mut scratch)? else { return .None }
+        ast.frames[frame].vars.push(move val)
+    }
+    .Some(ast.funcs[func].body)
+}
+
+/// Replaces `dst` with the freshly filled top frame `dst + 1` for a tail call whose callee
+/// captures no closures and whose lexical parent strictly precedes `dst`.
+priv fn replace_tail_frame(mut ast: Ast, dst: u64) {
+    let next = ast.frames.items.pop()
+    let old = std.mem.replace(mut ast.frames[dst], move next)
+    let vs = move old.vars
+    while vs.len() > 0 {
+        drop_value_iter(vs.items.pop())
+    }
+}
+
+priv fn open_call_for(mut ast: Ast, holder: u64, args: Vec<NodeId>, need_funcs: bool) -> u64 fails { Fault } {
+    if ast.depth >= ast.max_depth { fail runtime("recursion limit exceeded") }
+    let funcs = if need_funcs && args.len() > 0 {
+        let fs = Vec.with_capacity<FuncVal>(args.len())
+        for arg in args { fs.push(FuncVal { body: arg, env: ast.cur }) }
+        move fs
+    } else {
+        []
+    }
+    let frame = push_call_frame(mut ast, holder, move funcs)
+    ast.depth += 1
+    frame
+}
+
+priv fn close_call(mut ast: Ast, frame: u64, caller: u64) {
+    pop_frame(mut ast, frame, caller)
+    ast.depth -= 1
+}
+
+@derive(Copy)
+priv enum CallStep {
+    Empty,
+    Ready { body: NodeId },
+    Branch { expr: NodeId, next: u64 },
+}
+
+/// Fill ordinary value parameters in a loop. At the first generator
+/// suspend with the next parameter number. A call with a thousand
+/// scalar arguments uses no more native stack than a call with one.
+priv fn call_step(
+    mut ast: Ast, func: u64, frame: u64, start: u64, input: Value,
+) -> CallStep needs { QueryHost } fails { Fault } {
+    let empty_args: Vec<NodeId> = []
+    call_step_args(mut ast, func, frame, start, empty_args, input)?
+}
+
+priv fn call_step_args(
+    mut ast: Ast, func: u64, frame: u64, start: u64, args: Vec<NodeId>, input: Value,
+) -> CallStep needs { QueryHost } fails { Fault } {
+    for i in start..ast.funcs[func].params.len() {
+        if ast.funcs[func].params[i].kind is .Filter { continue }
+        let expr = if i < ast.frames[frame].funcs.len() { ast.frames[frame].funcs[i].body } else { args[i] }
+        if multiple(ast.flow, expr) { return .Branch { expr, next: i + 1 } }
+        match ast.nodes[expr.raw] {
+            Node.Literal { value } => ast.frames[frame].vars.push(clone_value(value)),
+            Node.Var { index } => ast.frames[frame].vars.push(clone_value(ast.vars[index].value)),
+            Node.EnvVar { levels, slot } => {
+                let fr = frame_at(ast, levels)
+                if slot >= ast.frames[fr].vars.len() { fail runtime("internal: unbound variable") }
+                let val = clone_value(ast.frames[fr].vars[slot])
+                ast.frames[frame].vars.push(move val)
+            },
+            _ => {
+                let .Some(val) = eval_one(mut ast, expr, input)? else { return .Empty }
+                ast.frames[frame].vars.push(move val)
+            },
+        }
+    }
+    .Ready { body: ast.funcs[func].body }
+}
+
+/// Evaluates a `Flow.Single` user call without cloning `args` or allocating an output buffer,
+/// reusing the frame in place for tail calls through `if`/`elif`/`else` when the callee captures
+/// no filter parameters.
+priv fn eval_user_call_one(
+    mut ast: Ast, call_id: NodeId, func: u64, holder: u64, input: Value,
+) -> Option<Value> needs { QueryHost } fails { Fault } {
+    if ast.depth >= ast.max_depth { fail runtime("recursion limit exceeded") }
+    let top_call = ast.depth == 0
+    let caller = ast.cur
+    let frame = open_call_heap(mut ast, holder, call_id, ast.funcs[func].has_call_param)
+    ast.depth += 1
+    defer { close_call(mut ast, frame, caller) }
+    let scratch = std.buf.new<Value>()
+    defer { if scratch.len() > 0 { drain_buf_iter(mut scratch) } }
+    let .Some(first_body) = fill_scalar_call_args(mut ast, func, frame, call_id, input, mut scratch)? else {
+        return .None
+    }
+    let cur_body = first_body
+    let tail_steps: u64 = 0
+    let res: Option<Value> = loop {
+        ast.cur = frame
+        while ast.nodes[cur_body.raw] is .If { cond, then, els } {
+            let .Some(cv) = eval_single_scratch(mut ast, cond, input, mut scratch)? else { return .None }
+            let ok = truthy(cv)
+            drop_value_iter(move cv)
+            cur_body = if ok { then } else { els }
+        }
+        if ast.nodes[cur_body.raw] is .CallUser { func: nf, holder: nh, .. }
+            && !ast.funcs[nf].has_call_param
+            && frame + 1 == ast.frames.len()
+            && frame_at(ast, nh) < frame
+            && !has_bind_memo_from(ast, frame)
+        {
+            if tail_steps >= MAX_LOOP_STEPS { fail runtime("recursion limit exceeded") }
+            tail_steps += 1
+            let next_f = open_call_heap(mut ast, nh, cur_body, false)
+            let .Some(nb) = fill_scalar_call_args(mut ast, nf, next_f, cur_body, input, mut scratch)? else {
+                return .None
+            }
+            replace_tail_frame(mut ast, frame)
+            cur_body = nb
+            continue
+        }
+        break eval_single_scratch(mut ast, cur_body, input, mut scratch)?
+    }
+    if ast.max_depth_ub >= MAX_TREE_DEPTH {
+        let .Some(v) = move res else { return .None }
+        if top_call || has_depth_at_least(v, FAST_WALK_DEPTH) {
+            return .Some(check_owned_depth_tracked(mut ast, move v, MAX_TREE_DEPTH)?)
+        }
+        return .Some(move v)
+    }
+    move res
+}
+
+priv fn eval_user_call(
+    mut ast: Ast, id: NodeId, func: u64, holder: u64,
+    input: Value, mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if multiple(ast.flow, id) {
+        let before = out.len()
+        eval_limited_buf(mut ast, id, input, .None, mut out)?
+        guard_buf_depths(mut ast, mut out, before)?
+        return
+    }
+    if eval_user_call_one(mut ast, id, func, holder, input)? is .Some(v) {
+        out.push(move v)
+    }
+}
+
+priv fn eval_user_call_owned_into(
+    mut ast: Ast, id: NodeId, func: u64, holder: u64, args: Vec<NodeId>,
+    move input: Value, mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let before = out.len()
+    if multiple(ast.flow, id) {
+        eval_limited_drop_owned(mut ast, id, move input, mut out)?
+        guard_buf_depths(mut ast, mut out, before)?
+        return
+    }
+    if is_cheap_value(input) || !reads_dot_at(ast, id) {
+        defer { drop_value_iter(move input) }
+        eval_user_call(mut ast, id, func, holder, input, mut out)?
+        return
+    }
+    let top_call = ast.depth == 0
+    let caller = ast.cur
+    let frame = try { open_call_for(mut ast, holder, args, ast.funcs[func].has_call_param)? } catch {
+        err => { drop_value_iter(move input); fail err },
+    }
+    defer { close_call(mut ast, frame, caller) }
+    let step = try { call_step_args(mut ast, func, frame, 0, args, input)? } catch {
+        err => { drop_value_iter(move input); fail err },
+    }
+    match step {
+        .Empty => drop_value_iter(move input),
+        .Ready { body } => {
+            ast.cur = frame
+            eval_owned_into(mut ast, body, move input, mut out)?
+        },
+        .Branch => {
+            drop_value_iter(move input)
+            fail runtime("internal: generator argument in a scalar call")
+        },
+    }
+    if ast.max_depth_ub >= MAX_TREE_DEPTH {
+        if top_call {
+            check_buf_depths_tracked(mut ast, mut out, before, MAX_TREE_DEPTH)?
+        } else {
+            guard_buf_depths(mut ast, mut out, before)?
+        }
+    }
+}
+
+priv fn call_arguments(
+    mut ast: Ast, func: u64, frame: u64, start: u64, input: Value,
+    conts: Vec<Cont>, at: u64, stop: Option<u64>, mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let caller = ast.cur
+    let saved = ast.frames[frame].vars.len()
+    defer { ast.cur = caller; truncate_vec_values_iter(mut ast.frames[frame].vars, saved) }
+    match call_step(mut ast, func, frame, start, input)? {
+        .Empty => (),
+        .Ready { body } => {
+            ast.cur = frame
+            eval_stage_limited(mut ast, body, conts, at, input, stop, mut sink)?
+        },
+        .Branch { expr, next } => {
+            if ast.products >= ast.max_depth { fail runtime("recursion limit exceeded") }
+            ast.products += 1
+            let slot = ast.binds.len()
+            ast.binds.push(clone_value(input))
+            defer { truncate_vec_values_iter(mut ast.binds, slot); ast.products -= 1 }
+            let kind = ContKind.Parameter { slot, func, frame, next }
+            let rest = conts_prefix(Cont { id: expr, env: caller, kind }, conts, at)
+            eval_stage_limited(mut ast, expr, rest, 0, input, stop, mut sink)?
+        },
+    }
+}
+
+/// A bare reference to a filter parameter: the argument it closed over runs in the frame it was
+/// written in (its own frame chain), which is the caller's frame at the reference site.
+priv fn eval_call_param(mut ast: Ast, holder: u64, slot: u64, input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let hf = frame_at(ast, holder)
+    if slot >= ast.frames[hf].funcs.len() { fail runtime("internal: unknown filter parameter") }
+    let closure: FuncVal = ast.frames[hf].funcs[slot]
+    if ast.depth >= ast.max_depth { fail runtime("recursion limit exceeded") }
+    let prev_depth: u64 = ast.depth
+    let prev_cur: u64 = ast.cur
+    ast.depth = prev_depth + 1u64
+    ast.cur = closure.env
+    let failed: Option<Fault> = try {
+        eval_into(mut ast, closure.body, input, mut out)?
+        Option.None
+    } catch {
+        Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
+    }
+    ast.cur = prev_cur
+    ast.depth = prev_depth
+    if failed is Option.Some(err) { fail err }
+}
+
+priv fn eval_call_param_owned_into(
+    mut ast: Ast, id: NodeId, holder: u64, slot: u64,
+    move input: Value, mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if multiple(ast.flow, id) {
+        eval_limited_drop_owned(mut ast, id, move input, mut out)?
+        return
+    }
+    let hf = frame_at(ast, holder)
+    if slot >= ast.frames[hf].funcs.len() {
+        drop_value_iter(move input)
+        fail runtime("internal: unknown filter parameter")
+    }
+    let closure: FuncVal = ast.frames[hf].funcs[slot]
+    if multiple(ast.flow, closure.body) {
+        eval_borrowed_drop_owned(mut ast, id, move input, mut out)?
+        return
+    }
+    if ast.depth >= ast.max_depth {
+        drop_value_iter(move input)
+        fail runtime("recursion limit exceeded")
+    }
+    let prev_depth: u64 = ast.depth
+    let prev_cur: u64 = ast.cur
+    ast.depth = prev_depth + 1u64
+    ast.cur = closure.env
+    let failed: Option<Fault> = try {
+        eval_owned_into(mut ast, closure.body, move input, mut out)?
+        Option.None
+    } catch {
+        Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
+    }
+    ast.cur = prev_cur
+    ast.depth = prev_depth
+    if failed is Option.Some(err) { fail err }
+}
+
+priv fn eval_reduce_one(
+    mut ast: Ast,
+    id: NodeId,
+    env: u64,
+    expr: NodeId,
+    move initial: Value,
+    input: Value,
+) -> Value needs { QueryHost } fails { Fault } {
+    let slot = begin_fold(mut ast, move initial)?
+    defer { ast.folds.truncate(slot) }
+    let conts: Vec<Cont> = [Cont { id, env, kind: .Reduce { fold: slot } }]
+    let sink = sink_buf(std.buf.new<Value>())
+    let failed: Option<Fault> = provide { DiscardStdio } {
+        try {
+            eval_stage_limited(mut ast, expr, conts, 0, input, .None, mut sink)?
+            .None
+        } catch { err => .Some(err) }
+    }
+    if failed is .Some(err) {
+        Fold.drain_iter(mut ast.folds[slot])
+        fail err
+    }
+    end_fold(mut ast, slot)?
+}
+
+/// `reduce` consumes its generator once per initial value. Only the carried state
+/// survives a step: even a generated range never becomes an intermediate array.
+priv fn eval_reduce_into(
+    mut ast: Ast,
+    id: NodeId,
+    input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let .Reduce { expr, init, .. } = ast.nodes[id.raw] else { fail runtime("Invalid reduce") }
+    if multiple(ast.flow, init) {
+        eval_limited_buf(mut ast, id, input, .None, mut out)?
+        return
+    }
+    let inits = std.buf.new<Value>()
+    defer { drain_buf_iter(mut inits) }
+    let held = eval_held(mut ast, init, input, mut inits)
+    defer { drop_held_fault(mut held) }
+    for i in 0..inits.len() {
+        out.push(eval_reduce_one(mut ast, id, ast.cur, expr, clone_value(inits.get(i)), input)?)
+    }
+    raise_held(mut ast, mut held)?
+}
+
+priv fn begin_fold(mut ast: Ast, move initial: Value) -> u64 fails { Fault } {
+    let slot = ast.folds.len()
+    ast.folds.push(Fold.new(move initial)?)
+    slot
+}
+
+priv fn end_fold(mut ast: Ast, slot: u64) -> Value fails { Fault } {
+    let acc_ub = ast.folds[slot].acc_ub
+    let val = Fold.take_value(mut ast.folds[slot])
+    if acc_ub > ast.max_depth_ub { ast.max_depth_ub = acc_ub }
+    if acc_ub >= MAX_TREE_DEPTH {
+        return check_owned_depth_tracked(mut ast, move val, MAX_TREE_DEPTH)?
+    }
+    move val
+}
+
+priv fn reduce_fold_step(
+    mut ast: Ast,
+    slot: u64,
+    update: NodeId,
+) needs { QueryHost } fails { Fault } {
+    let (made, ext_ub, updates_ub, held) = fold_updates(mut ast, slot, update)?
+    defer { drop_held_fault(mut held) }
+    let next = if made.len() == 0 { Value.Null } else { made.pop() }
+    drain_buf_iter(mut made)
+    ast.folds[slot].acc_ub = updates_ub
+    Fold.put_scratch(mut ast.folds[slot], move made)
+    Fold.put_value(mut ast.folds[slot], move next)
+    if held is .Some(_) { raise_held(mut ast, mut held)? }
+    ast.max_depth_ub = ext_ub
+}
+
+/// The same transition handles a generated row and a decoded input document.
+priv fn reduce_row(
+    mut ast: Ast,
+    id: NodeId,
+    slot: u64,
+    move row: Value,
+) needs { QueryHost } fails { Fault } {
+    let .Reduce { pattern, update, .. } = ast.nodes[id.raw] else { fail runtime("Invalid reduce") }
+    if pattern is .Var { slot: var_slot } {
+        let prev = ast.cur
+        let frame = push_frame(mut ast, prev, single_var_frame_owned(var_slot, move row), [])
+        defer { pop_frame(mut ast, frame, prev) }
+        reduce_fold_step(mut ast, slot, update)?
+        return
+    }
+    let holder = std.buf.one(move row)
+    defer { drain_buf_iter(mut holder) }
+    provide { DiscardStdio } {
+        let sink = sink_buf(std.buf.new<Value>())
+        defer { drain_buf_iter(mut sink.items) }
+        run_pattern_arms(
+            mut ast, id, ast.cur, .Reduce { fold: slot, update },
+            no_conts(), 0, .Null, holder.get(0), .None, mut sink,
+        )?
+    }
+}

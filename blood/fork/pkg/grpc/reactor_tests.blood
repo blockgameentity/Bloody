@@ -1,0 +1,3443 @@
+/// Focused regression tests covering reactor, direct-OK, lifecycle, and io_uring state
+/// machine invariants.
+namespace grpc;
+
+// ---------------------------------------------------------------------------
+// Minimal wire helpers (self-contained, using public `http` APIs)
+// ---------------------------------------------------------------------------
+
+priv fn rt_frame_hdr(mut out: std.bytes.Bytes, ftype: u8, flags: u8, sid: u32, len: u64) {
+    out.push_u32_be((len.to_u32() << 8u32) | ftype.to_u32())
+    out.push_byte(flags)
+    out.push_u32_be(sid & 0x7fff_ffffu32)
+}
+
+priv fn rt_str_of(v: Vec<u8>) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    b.push_bytes(v.view_of())
+    b.to_str() ?? ""
+}
+
+priv fn rt_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0 { return true }
+    if needle.len > hay.len { return false }
+    let i: u64 = 0
+    while i + needle.len <= hay.len {
+        let ok: bool = true
+        let j: u64 = 0
+        while j < needle.len {
+            if hay[i + j] != needle[j] { ok = false; break }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn rt_grpc_env(mut out: std.bytes.Bytes, payload: [u8]) {
+    out.push_byte(0u8)
+    out.push_u32_be(payload.len.to_u32())
+    out.push_bytes(payload)
+}
+
+priv fn rt_client_preface(mut out: std.bytes.Bytes) {
+    out.push_bytes(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    // Empty client SETTINGS frame.
+    rt_frame_hdr(mut out, 4u8, 0u8, 0u32, 0u64)
+}
+
+priv fn rt_open_pair() -> (http.H2Conn, std.bytes.Bytes, UnarySlot<RtEchoHandler>, std.bytes.Bytes) fails { http.H2Error } {
+    let cw = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw)
+    let slot = unary_slot_new<RtEchoHandler>(1u64, -1, RtEchoHandler {})
+    let scratch = std.bytes.Bytes.new()
+    let now: u64 = 0
+    let nv: bool = false
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    provide { std.sys.Clock.Fixed } {
+        let failed: bool = unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+        assert !failed
+    }
+    slot.input.clear()
+    slot.in_at = 0
+    // Feed server's initial SETTINGS + ACK to client.
+    let at_c: u64 = 0
+    loop {
+        if at_c >= slot.output.len() { break }
+        let _ = client.receive_stream(slot.output.view_of(), mut at_c, mut cw)?
+    }
+    slot.output.clear()
+    slot.out_at = 0
+    // Feed client's SETTINGS ACK back to server.
+    if cw.len() > 0 {
+        slot.input.push_bytes(cw.view_of())
+        cw.clear()
+        provide { std.sys.Clock.Fixed } {
+            let failed2: bool = unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+            assert !failed2
+        }
+        slot.input.clear()
+        slot.in_at = 0
+    }
+    (client, cw, slot, scratch)
+}
+
+priv fn rt_send_req(
+    mut client: http.H2Conn,
+    mut cw: std.bytes.Bytes,
+    path: str,
+    timeout: Option<str>,
+    body: [u8],
+    end_stream: bool,
+) -> u32 fails { http.H2Error } {
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "localhost"),
+        http.H2Field.new(":path", path),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("te", "trailers"),
+    ]
+    if timeout is .Some(t) {
+        fields.push(http.H2Field.new("grpc-timeout", t))
+    }
+    let sid: u32 = client.open_stream(move fields, false, mut cw)?
+    let env = std.bytes.Bytes.new()
+    rt_grpc_env(mut env, body)
+    client.send_data(sid, env.view_of(), end_stream, mut cw)?
+    sid
+}
+
+priv struct RtDecoded {
+    status: str = ""
+    message: str = ""
+    has_details: bool = false
+    data_len: u64 = 0
+    saw_reset: bool = false
+    saw_goaway: bool = false
+    goaway_code: u32 = 0
+}
+
+priv fn rt_decode_frames(wire: [u8]) -> RtDecoded {
+    let out = RtDecoded {}
+    let at: u64 = 0
+    while at + 9u64 <= wire.len {
+        let flen: u64 = (std.bytes.load_u32_be(wire, at) >> 8u32).to_u64()
+        let ftype: u8 = wire[at + 3u64]
+        if at + 9u64 + flen > wire.len { break }
+        if ftype == 3u8 { out.saw_reset = true }
+        if ftype == 7u8 && flen >= 8u64 {
+            out.saw_goaway = true
+            out.goaway_code = std.bytes.load_u32_be(wire, at + 13u64)
+        }
+        at += 9u64 + flen
+    }
+    out
+}
+
+priv fn rt_client_drain(mut client: http.H2Conn, wire: [u8], mut cw: std.bytes.Bytes) -> RtDecoded {
+    let d = RtDecoded {}
+    let at: u64 = 0
+    loop {
+        if at >= wire.len { break }
+        let ev_opt: Option<http.H2StreamEvent> = try {
+            client.receive_stream(wire, mut at, mut cw)?
+        } catch { http.H2Error { .. } => break }
+        let .Some(ev) = move ev_opt else { break }
+        match move ev {
+            .Headers { stream: _, headers, end_stream: _ } => {
+                for f in headers {
+                    let v = rt_str_of(f.value)
+                    if f.named("grpc-status") { d.status = v }
+                    else if f.named("grpc-message") { d.message = v }
+                    else if f.named("grpc-status-details-bin") { d.has_details = true }
+                }
+            },
+            .Trailers { stream: _, trailers } => {
+                for f in trailers {
+                    let v = rt_str_of(f.value)
+                    if f.named("grpc-status") { d.status = v }
+                    else if f.named("grpc-message") { d.message = v }
+                    else if f.named("grpc-status-details-bin") { d.has_details = true }
+                }
+            },
+            .Data { stream: _, bytes, end_stream: _ } => { d.data_len += bytes.len() },
+            .Reset { stream: _, code: _ } => { d.saw_reset = true },
+            .GoAway { last: _, code } => { d.saw_goaway = true; d.goaway_code = code },
+            .Informational { .. } => (),
+        }
+    }
+    d
+}
+
+// ---------------------------------------------------------------------------
+// Test handlers
+// ---------------------------------------------------------------------------
+
+priv struct RtEchoHandler {
+    calls: u64 = 0
+    reply_len: u64 = 0
+    use_reply_len: bool = false
+    truncate_out_to: Option<u64> = .None
+}
+
+impl FastUnaryHandler for RtEchoHandler {
+    fn handle_unary_into(mut h: Self, _path: str, payload: [u8], mut out: std.bytes.Bytes) -> Option<Status> {
+        h.calls += 1
+        if h.truncate_out_to is .Some(n) {
+            if n == 0u64 { out.clear() } else { out.truncate(n) }
+            return Option.None
+        }
+        if h.use_reply_len {
+            for _i in 0..h.reply_len { out.push_byte(65u8) }
+        } else {
+            out.push_bytes(payload)
+        }
+        Option.None
+    }
+}
+
+priv struct RtSvc {
+    cancels_deadline: u64 = 0
+    cancels_closed: u64 = 0
+    cancels_other: u64 = 0
+    messages: u64 = 0
+    early_bytes: u64 = 0
+}
+
+impl ServerHandler for RtSvc {
+    fn start(mut _h: Self, mut _call: ServerCall) fails { Status } { () }
+    fn message(mut h: Self, mut call: ServerCall, _payload: Vec<u8>) fails { Status } {
+        h.messages += 1
+        if h.early_bytes > 0 {
+            let big: Vec<u8> = Vec.with_capacity(h.early_bytes)
+            for _i in 0..h.early_bytes { big.push(66u8) }
+            call.send_message(move big)?
+            call.finish(Status.ok())
+        }
+    }
+    fn half_close(mut _h: Self, mut _call: ServerCall) fails { Status } { () }
+    fn cancel(mut h: Self, mut _call: ServerCall, cause: CancelCause) {
+        match cause {
+            .DeadlineExceeded => h.cancels_deadline += 1,
+            .ConnectionClosed => h.cancels_closed += 1,
+            _ => h.cancels_other += 1,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unary dispatch must wait for END_STREAM
+// ---------------------------------------------------------------------------
+
+test "P1 #1: unary fast path waits for END_STREAM and rejects second message as Internal" {
+    let (client, cw, slot, scratch) = rt_open_pair()?
+    let now: u64 = 0
+    let nv: bool = false
+
+    // Send first complete message with END_STREAM = false.
+    let sid1: u32 = rt_send_req(mut client, mut cw, "/svc/Echo", .None, b"one", false)?
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+    }
+    slot.input.clear()
+    slot.in_at = 0
+    assert slot.handler.calls == 0
+
+    // Send second message on the same stream -> must return Internal (13), handler never called.
+    let env2 = std.bytes.Bytes.new()
+    rt_grpc_env(mut env2, b"two")
+    client.send_data(sid1, env2.view_of(), true, mut cw)?
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+    }
+    slot.input.clear()
+    slot.in_at = 0
+    assert slot.handler.calls == 0
+    let d1 = rt_client_drain(mut client, slot.output.view_of(), mut cw)
+    slot.output.clear()
+    slot.out_at = 0
+    assert d1.status == "13"
+
+    // Send message with END_STREAM = false followed by empty DATA(END_STREAM) -> succeeds once.
+    let sid2: u32 = rt_send_req(mut client, mut cw, "/svc/Echo", .None, b"ok", false)?
+    client.send_data(sid2, b"", true, mut cw)?
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+    }
+    slot.input.clear()
+    slot.in_at = 0
+    assert slot.handler.calls == 1
+    let d2 = rt_client_drain(mut client, slot.output.view_of(), mut cw)
+    assert d2.status == "0"
+}
+
+test "unary DATA rejects a second gzip message before inflating it" {
+    let (client, cw, slot, scratch) = rt_open_pair()?
+    let limits = EnvelopeLimits.default()
+    let first: Vec<u8> = frame_message(b"one", .Gzip, limits)?
+    let zeros: Vec<u8> = Vec.filled<u8>(1_048_576u64, 0u8)
+    let big: Vec<u8> = frame_message(zeros.view_of(), .Gzip, limits)?
+    let body: Vec<u8> = []
+    body.push_bytes(first.view_of())
+    for _ in 0u64..8u64 { body.push_bytes(big.view_of()) }
+
+    let sid: u32 = client.open_stream([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "localhost"),
+        http.H2Field.new(":path", "/svc/Echo"),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("grpc-encoding", "gzip"),
+        http.H2Field.new("te", "trailers"),
+    ], false, mut cw)?
+    client.send_data(sid, body.view_of(), true, mut cw)?
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    let now: u64 = 0
+    let nv: bool = false
+    let heap0: u64 = std.perf.heap_bytes()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+    }
+    assert std.perf.heap_bytes() - heap0 < 1_048_576u64
+    assert slot.handler.calls == 0
+    let reply = rt_client_drain(mut client, slot.output.view_of(), mut cw)
+    assert reply.status == "13"
+    assert reply.message == "expected exactly one request message"
+}
+
+test "unary DATA rejects a partial second message before buffering it" {
+    let limits = EnvelopeLimits.default()
+    let first_id: Vec<u8> = frame_message(b"one", .Identity, limits)?
+    let first_gz: Vec<u8> = frame_message(b"one", .Gzip, limits)?
+
+    // 1. Separate follow-up DATA chunk carrying a partial 1 MiB second identity message header + 64 bytes.
+    let (client1, cw1, slot1, scratch1) = rt_open_pair()?
+    let sid1: u32 = client1.open_stream([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "localhost"),
+        http.H2Field.new(":path", "/svc/Echo"),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("te", "trailers"),
+    ], false, mut cw1)?
+    client1.send_data(sid1, first_id.view_of(), false, mut cw1)?
+    slot1.input.push_bytes(cw1.view_of())
+    cw1.clear()
+    let now1: u64 = 0
+    let nv1: bool = false
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot1, mut scratch1, mut now1, mut nv1)
+    }
+    assert slot1.handler.calls == 0
+    assert slot1.calls.len() == 1u64
+
+    let partial_id: Vec<u8> = []
+    partial_id.push_bytes([0u8, 0u8, 0x10u8, 0u8, 0u8])
+    for _ in 0u64..64u64 { partial_id.push_byte(0x41u8) }
+    client1.send_data(sid1, partial_id.view_of(), false, mut cw1)?
+    slot1.input.push_bytes(cw1.view_of())
+    cw1.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot1, mut scratch1, mut now1, mut nv1)
+    }
+    assert slot1.handler.calls == 0
+    assert slot1.calls.len() == 0u64
+    let reply1 = rt_client_drain(mut client1, slot1.output.view_of(), mut cw1)
+    assert reply1.status == "13"
+    assert reply1.message == "expected exactly one request message"
+    assert reply1.saw_reset
+
+    // 2. Coalesced complete first gzip message + partial 1 MiB second gzip message in one DATA chunk.
+    let (client2, cw2, slot2, scratch2) = rt_open_pair()?
+    let sid2: u32 = client2.open_stream([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "localhost"),
+        http.H2Field.new(":path", "/svc/Echo"),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("grpc-encoding", "gzip"),
+        http.H2Field.new("te", "trailers"),
+    ], false, mut cw2)?
+    let both: Vec<u8> = []
+    both.push_bytes(first_gz.view_of())
+    both.push_bytes([1u8, 0u8, 0x10u8, 0u8, 0u8])
+    for _ in 0u64..64u64 { both.push_byte(0xffu8) }
+    client2.send_data(sid2, both.view_of(), false, mut cw2)?
+    slot2.input.push_bytes(cw2.view_of())
+    cw2.clear()
+    let now2: u64 = 0
+    let nv2: bool = false
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot2, mut scratch2, mut now2, mut nv2)
+    }
+    assert slot2.handler.calls == 0
+    assert slot2.calls.len() == 0u64
+    let reply2 = rt_client_drain(mut client2, slot2.output.view_of(), mut cw2)
+    assert reply2.status == "13"
+    assert reply2.message == "expected exactly one request message"
+    assert reply2.saw_reset
+}
+
+// ---------------------------------------------------------------------------
+// Direct unary replies enforce max_send_message_bytes
+// ---------------------------------------------------------------------------
+
+test "P1 #2: direct unary reply paths enforce max_send_message_bytes" {
+    let (client, cw, slot, scratch) = rt_open_pair()?
+    slot.limits = EnvelopeLimits { max_recv_message_bytes: 4096, max_send_message_bytes: 4 }
+    let now: u64 = 0
+    let nv: bool = false
+
+    // 1. First request (on_data_slice -> begin_grpc_ok_into) returns 8 bytes (> 4) -> ResourceExhausted (8).
+    slot.handler.use_reply_len = true
+    slot.handler.reply_len = 8
+    let _ = rt_send_req(mut client, mut cw, "/svc/Big", .None, b"a", true)?
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+    }
+    slot.input.clear()
+    slot.in_at = 0
+    let d1 = rt_client_drain(mut client, slot.output.view_of(), mut cw)
+    slot.output.clear()
+    slot.out_at = 0
+    assert d1.status == "8" && d1.data_len == 0
+
+    // 2. Prime HPACK with a small 2-byte OK reply on /svc/Echo, then oversized 8-byte reply on fused fast path.
+    slot.handler.reply_len = 2
+    let _ = rt_send_req(mut client, mut cw, "/svc/Echo", .None, b"a", true)?
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+    }
+    slot.input.clear()
+    slot.in_at = 0
+    let d_prime = rt_client_drain(mut client, slot.output.view_of(), mut cw)
+    slot.output.clear()
+    slot.out_at = 0
+    assert d_prime.status == "0"
+
+    slot.handler.reply_len = 8
+    let _ = rt_send_req(mut client, mut cw, "/svc/Echo", .None, b"b", true)?
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+    }
+    slot.input.clear()
+    slot.in_at = 0
+    let d2 = rt_client_drain(mut client, slot.output.view_of(), mut cw)
+    slot.output.clear()
+    slot.out_at = 0
+    assert d2.status == "8" && d2.data_len == 0
+
+    // 3. on_data_bytes (padded DATA or direct call) returns 8 bytes (> 4) -> ResourceExhausted (8).
+    let sid3: u32 = client.open_stream([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "localhost"),
+        http.H2Field.new(":path", "/svc/BigBytes"),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("te", "trailers"),
+    ], false, mut cw)?
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+    }
+    slot.input.clear()
+    slot.in_at = 0
+    let body3: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 1u8, 99u8]
+    rc_t_unary_on_data_bytes<RtEchoHandler>(mut slot, sid3, move body3, true, mut scratch)
+    let d3 = rt_client_drain(mut client, slot.output.view_of(), mut cw)
+    assert d3.status == "8" && d3.data_len == 0
+}
+
+// ---------------------------------------------------------------------------
+// Early responses draining after WINDOW_UPDATE clean up without deadline
+// ---------------------------------------------------------------------------
+
+test "P1 #3: early response draining after WINDOW_UPDATE frees stream slot without deadline" {
+    let cw = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw)
+    // Shrink client's initial stream window size to 4 bytes so a 10-byte reply queues in H2Conn.
+    rt_frame_hdr(mut cw, 4u8, 0u8, 0u32, 6u64)
+    cw.push_u16_be(4u16)
+    cw.push_u32_be(4u32)
+
+    let s = reactor_slot_new<RtSvc>(1u64, -1, RtSvc { early_bytes: 10 })
+    s.input.push_bytes(cw.view_of())
+    cw.clear()
+    let at: u64 = 0
+    provide { std.sys.Clock.Fixed } {
+        loop {
+            if at >= s.input.len() { break }
+            let ev_o = s.conn.receive_stream(s.input.view_of(), mut at, mut s.output)?
+            let .Some(ev) = move ev_o else { break }
+            rc_t_reactor_handle_event<RtSvc>(mut s, move ev)
+        }
+    }
+    s.input.clear()
+    s.output.clear()
+
+    // Open stream with 1 message and END_STREAM = false, NO deadline.
+    let sid: u32 = rt_send_req(mut client, mut cw, "/svc/Early", .None, b"x", false)?
+    s.input.push_bytes(cw.view_of())
+    cw.clear()
+    at = 0
+    provide { std.sys.Clock.Fixed } {
+        loop {
+            if at >= s.input.len() { break }
+            let ev_o = s.conn.receive_stream(s.input.view_of(), mut at, mut s.output)?
+            let .Some(ev) = move ev_o else { break }
+            rc_t_reactor_handle_event<RtSvc>(mut s, move ev)
+        }
+    }
+    s.input.clear()
+    assert s.active_deadlines == 0
+    assert s.early_pending == 1
+    assert s.calls.len() == 1
+    assert s.conn.queued_out(sid) > 0
+    s.output.clear()
+
+    // Send WINDOW_UPDATE for stream via ReactorWorker.handle_readable to verify automatic cleanup without deadlines.
+    rt_frame_hdr(mut cw, 8u8, 0u8, sid, 4u64)
+    cw.push_u32_be(1024u32)
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let poll = std.sys.Poll.open()?
+            let w = ReactorWorker<RtSvc> {
+                poll, events: [], slots: [], listener: -1, worker_id: 0, gen_next: 2,
+            }
+            s.fd = 21
+            s.gen = 1
+            std.sys.Poll.register(mut w.poll, 21, std.sys.Token { raw: (1u64 << 32) }, std.sys.Interest.of(.Readable))?
+            w.slots.push(Option.Some { value: move s })
+            RtCtrl.push_rx(cw.view_of())
+            cw.clear()
+            rc_t_reactor_readable<RtSvc>(mut w, 0, 1)
+            match w.slots[0] {
+                .Some { value: s2 } => {
+                    assert s2.early_pending == 0
+                    assert s2.calls.len() == 0
+                    assert s2.conn.queued_out(sid) == 0
+                },
+                .None => assert false,
+            }
+            let tx = RtCtrl.tx_copy()
+            assert rt_decode_frames(tx.view_of()).saw_reset
+            reactor_worker_shutdown<RtSvc>(move w)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct OK responses preserve grpc-message and grpc-status-details-bin
+// ---------------------------------------------------------------------------
+
+test "P1 #5: OK responses with grpc-message or details_bin bypass bare direct OK writer" {
+    let cw = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw)
+    let s = reactor_slot_new<RtSvc>(1u64, -1, RtSvc {})
+    let at: u64 = 0
+    provide { std.sys.Clock.Fixed } {
+        let _ = s.conn.receive_stream(cw.view_of(), mut at, mut s.output)?
+    }
+    cw.clear()
+    let at_c: u64 = 0
+    loop {
+        if at_c >= s.output.len() { break }
+        let _ = client.receive_stream(s.output.view_of(), mut at_c, mut cw)?
+    }
+    s.output.clear()
+    if cw.len() > 0 {
+        at = 0
+        provide { std.sys.Clock.Fixed } {
+            let _ = s.conn.receive_stream(cw.view_of(), mut at, mut s.output)?
+        }
+        cw.clear()
+        s.output.clear()
+    }
+
+    let sid: u32 = rt_send_req(mut client, mut cw, "/svc/OkMsg", .None, b"", true)?
+    at = 0
+    provide { std.sys.Clock.Fixed } {
+        loop {
+            if at >= cw.len() { break }
+            let ev_o = s.conn.receive_stream(cw.view_of(), mut at, mut s.output)?
+            let .Some(ev) = move ev_o else { break }
+            rc_t_reactor_handle_event<RtSvc>(mut s, move ev)
+        }
+    }
+    cw.clear()
+    s.output.clear()
+
+    let call = ServerCall.new(sid, "/svc/OkMsg", Metadata.new(), .Identity, .None, EnvelopeLimits.default(), .HalfClosed)
+    call.send_message([1u8, 2u8])?
+    let st: Status = Status.new(.Ok, "all good").with_details_bin(b"")?
+    server_call_finish_move(mut call, move st)
+    rc_t_reactor_apply_actions<RtSvc>(mut s, mut call)
+
+    let d = rt_client_drain(mut client, s.output.view_of(), mut cw)
+    assert d.status == "0"
+    assert d.message == "all good"
+    assert d.has_details
+}
+
+// ---------------------------------------------------------------------------
+// Mock Net/Clock/Poll layers for worker, teardown, half-close, backpressure, and deadline tests
+// ---------------------------------------------------------------------------
+
+priv struct RtNetState {
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx_at: u64 = 0
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    send_mode: u8 = 0 // 0=ok, 1=eagain, 2=fail
+    eof_after_rx: bool = false
+    closed_count: u64 = 0
+    now_ns: u64 = 100
+    fail_poll_open_at: u64 = 0
+    poll_opens: u64 = 0
+    poll_waits: u64 = 0
+    advance_on_wait: u64 = 0
+    deliver_fd_on_wait: i32 = -1
+    deliver_token_on_wait: u64 = 0
+    fail_modify: bool = false
+    fail_wait_at: u64 = 0
+    send_cap: u64 = 0
+    registered_fds: Vec<i32> = []
+    fail_wait_after_regs: u64 = 0
+}
+
+priv shareable service RtCtrl {
+    fn recv(mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError };
+    fn send(bytes: [u8]) -> u64 fails { std.sys.IoError };
+    fn close_fd();
+    fn now() -> u64;
+    fn on_poll_open() -> bool;
+    fn on_poll_modify() -> bool;
+    fn on_poll_wait(mut out: Vec<std.sys.PollEvent>) -> u64;
+    fn set_send_mode(m: u8);
+    fn set_fail_modify(v: bool);
+    fn push_rx(b: [u8]);
+    fn set_eof(v: bool);
+    fn tx_copy() -> Vec<u8>;
+    fn closed_count() -> u64;
+    fn set_now(n: u64);
+    fn set_fail_open_at(n: u64);
+    fn set_fail_wait_at(n: u64);
+    fn should_fail_wait() -> bool;
+    fn set_send_cap(n: u64);
+    fn on_register(fd: i32);
+    fn set_fail_wait_after_regs(n: u64);
+    fn registered_count() -> u64;
+}
+
+priv layer RtCtrlMem(): RtCtrl {
+    let box: std.sync.Shared<std.sync.Mutex<RtNetState>> = std.sync.Shared.new_mutex<RtNetState>(RtNetState {})
+    fn recv(mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
+        let got: std.Result<u64, std.sys.IoError> = .Err(std.sys.io_of(std.os.EAGAIN, "eagain"))
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| {
+            if st.rx_at < st.rx.len() {
+                let rem: u64 = st.rx.len() - st.rx_at
+                let take: u64 = if rem < spare { rem } else { spare }
+                into.push_bytes(st.rx.view_of()[st.rx_at..st.rx_at + take])
+                st.rx_at += take
+                got = .Ok(take)
+            } else if st.eof_after_rx {
+                got = .Ok(0u64)
+            }
+        })
+        match got { .Ok(v) => v, .Err(e) => fail e }
+    }
+    fn send(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let got: std.Result<u64, std.sys.IoError> = .Ok(0u64)
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| {
+            if st.send_mode == 1 { got = .Err(std.sys.io_of(std.os.EAGAIN, "eagain")) }
+            else if st.send_mode == 2 { got = .Err(std.sys.io_of(std.os.EPIPE, "epipe")) }
+            else {
+                if st.send_cap > 0 && st.send_cap < bytes.len {
+                    let take: u64 = st.send_cap
+                    st.tx.push_bytes(bytes[0..take])
+                    st.send_mode = 1
+                    got = .Ok(take)
+                } else {
+                    st.tx.push_bytes(bytes)
+                    got = .Ok(bytes.len)
+                }
+            }
+        })
+        match got { .Ok(v) => v, .Err(e) => fail e }
+    }
+    fn close_fd() {
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| { st.closed_count += 1 })
+    }
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex<RtNetState, u64>(box, |mut st: RtNetState| -> u64 { st.now_ns })
+    }
+    fn on_poll_open() -> bool {
+        std.sync.Shared.with_mutex<RtNetState, bool>(box, |mut st: RtNetState| -> bool {
+            st.poll_opens += 1
+            st.fail_poll_open_at == 0 || st.poll_opens != st.fail_poll_open_at
+        })
+    }
+    fn on_poll_modify() -> bool {
+        std.sync.Shared.with_mutex<RtNetState, bool>(box, |mut st: RtNetState| -> bool { !st.fail_modify })
+    }
+    fn on_poll_wait(mut out: Vec<std.sys.PollEvent>) -> u64 {
+        out.clear()
+        let ev_tok: Option<u64> = Option.None
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| {
+            st.poll_waits += 1
+            if st.advance_on_wait > 0 { st.now_ns += st.advance_on_wait }
+            if st.deliver_fd_on_wait >= 0 {
+                ev_tok = Option.Some { value: st.deliver_token_on_wait }
+                st.deliver_fd_on_wait = -1
+            }
+        })
+        match ev_tok {
+            .Some { value: tok } => {
+                out.push(std.sys.PollEvent { token: std.sys.Token { raw: tok }, readable: true, writable: false, error: false, hangup: false })
+                1u64
+            },
+            .None => 0u64,
+        }
+    }
+    fn set_send_mode(m: u8) {
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| { st.send_mode = m })
+    }
+    fn set_fail_modify(v: bool) {
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| { st.fail_modify = v })
+    }
+    fn push_rx(b: [u8]) {
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| { st.rx.push_bytes(b) })
+    }
+    fn set_eof(v: bool) {
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| { st.eof_after_rx = v })
+    }
+    fn tx_copy() -> Vec<u8> {
+        let out: Vec<u8> = []
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| {
+            out.push_bytes(st.tx.view_of())
+        })
+        out
+    }
+    fn closed_count() -> u64 {
+        std.sync.Shared.with_mutex<RtNetState, u64>(box, |mut st: RtNetState| -> u64 { st.closed_count })
+    }
+    fn set_now(n: u64) {
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| { st.now_ns = n })
+    }
+    fn set_fail_open_at(n: u64) {
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| { st.fail_poll_open_at = n })
+    }
+    fn set_fail_wait_at(n: u64) {
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| { st.fail_wait_at = n })
+    }
+    fn should_fail_wait() -> bool {
+        std.sync.Shared.with_mutex<RtNetState, bool>(box, |mut st: RtNetState| -> bool {
+            (st.fail_wait_at > 0 && st.poll_waits >= st.fail_wait_at)
+                || (st.fail_wait_after_regs > 0 && st.registered_fds.len() >= st.fail_wait_after_regs)
+        })
+    }
+    fn set_send_cap(n: u64) {
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| { st.send_cap = n })
+    }
+    fn on_register(fd: i32) {
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| { st.registered_fds.push(fd) })
+    }
+    fn set_fail_wait_after_regs(n: u64) {
+        std.sync.Shared.with_mutex<RtNetState, ()>(box, |mut st: RtNetState| { st.fail_wait_after_regs = n })
+    }
+    fn registered_count() -> u64 {
+        std.sync.Shared.with_mutex<RtNetState, u64>(box, |mut st: RtNetState| -> u64 { st.registered_fds.len() })
+    }
+}
+
+priv layer RtNet: std.sys.Net needs { RtCtrl } {
+    fn socket(_family: std.sys.IpFamily, _k: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(10) }
+    fn listen(_a: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(10) }
+    fn accept(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EAGAIN, "eagain") }
+    fn accept_nonblocking(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EAGAIN, "eagain") }
+    fn connect(_a: std.sys.SocketAddr, _t: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EAGAIN, "eagain") }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io_of(std.os.EAGAIN, "eagain") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EAGAIN, "eagain") }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 1234u16 }
+    fn send(_fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { let _ = RtCtrl.send(bytes)? }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { RtCtrl.send(tx.view_of()[from..tx.len()])? }
+    fn send_vectored2(_fd: std.os.Fd, a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { RtCtrl.send(a)? }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _off: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { Option.None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { Option.None }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } { RtCtrl.recv(mut into, spare)? }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { () }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { bytes.len }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0u64 }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        RtCtrl.close_fd()
+    }
+}
+
+priv layer RtClock: std.sys.Clock needs { RtCtrl } {
+    fn now() -> u64 { RtCtrl.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv layer RtPoll: std.sys.Poll needs { RtCtrl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        if !RtCtrl.on_poll_open() { fail std.sys.io(std.sys.IoKind.Invalid, "poll open fail") }
+        provide { std.sys.Poll.Test } { std.sys.Poll.open()? }
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+        RtCtrl.on_register(fd)
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if !RtCtrl.on_poll_modify() { fail std.sys.io(std.sys.IoKind.Invalid, "poll modify fail") }
+        provide { std.sys.Poll.Test } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let n: u64 = RtCtrl.on_poll_wait(mut out)
+        if RtCtrl.should_fail_wait() { fail std.sys.io(std.sys.IoKind.Invalid, "poll wait fail") }
+        if n == 0u64 {
+            let non_blocking: bool = match timeout_ns {
+                .Some { value: 0u64 } => true,
+                _ => false,
+            }
+            if !non_blocking {
+                let wf = std.sync.WaitFlag.new()
+                let _ = wf.wait_timeout(100_000u64)
+                std.sync.WaitFlag.close(move wf)
+            }
+        }
+        n
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flush failure during ReactorWorker.expire_all notifies sibling cancel
+// ---------------------------------------------------------------------------
+
+test "P1 #4: flush failure during ReactorWorker.expire_all disconnects and cancels live handlers" {
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let poll = std.sys.Poll.open()?
+            let w = ReactorWorker<RtSvc> {
+                poll, events: [], slots: [], listener: -1, worker_id: 0, gen_next: 1,
+            }
+            // 1. Flush failure (EPIPE) notifies sibling cancel with ConnectionClosed.
+            assert rc_t_reactor_add_conn<RtSvc>(mut w, 42, RtSvc {})
+            let c1 = ServerCall.new(1, "/svc/A", Metadata.new(), .Identity, .Some(50), EnvelopeLimits.default(), .Open)
+            let c2 = ServerCall.new(3, "/svc/B", Metadata.new(), .Identity, .None, EnvelopeLimits.default(), .Open)
+            match rc_take<ReactorSlot<RtSvc>>(mut w.slots[0]) {
+                .Some(s0) => {
+                    rc_t_reactor_retire_call<RtSvc>(mut s0, move c1)
+                    rc_t_reactor_retire_call<RtSvc>(mut s0, move c2)
+                    s0.output.push_bytes(b"pending")
+                    w.slots[0] = Option.Some { value: move s0 }
+                },
+                .None => assert false,
+            }
+            RtCtrl.set_send_mode(2)
+            match rc_t_reactor_expire_slot<RtSvc>(mut w, 0, 100, true) {
+                .Some { value: h } => assert h.cancels_deadline == 1 && h.cancels_closed == 1,
+                .None => assert false,
+            }
+            assert w.slots[0] is Option.None && RtCtrl.closed_count() == 1
+
+            // 2. Poll modify failure (EAGAIN flush + failing modify) also notifies sibling cancel.
+            RtCtrl.set_send_mode(0)
+            assert rc_t_reactor_add_conn<RtSvc>(mut w, 43, RtSvc {})
+            let c3 = ServerCall.new(1, "/svc/C", Metadata.new(), .Identity, .Some(50), EnvelopeLimits.default(), .Open)
+            let c4 = ServerCall.new(3, "/svc/D", Metadata.new(), .Identity, .None, EnvelopeLimits.default(), .Open)
+            match rc_take<ReactorSlot<RtSvc>>(mut w.slots[0]) {
+                .Some(s1) => {
+                    rc_t_reactor_retire_call<RtSvc>(mut s1, move c3)
+                    rc_t_reactor_retire_call<RtSvc>(mut s1, move c4)
+                    s1.output.push_bytes(b"blocked")
+                    w.slots[0] = Option.Some { value: move s1 }
+                },
+                .None => assert false,
+            }
+            RtCtrl.set_send_mode(1)
+            RtCtrl.set_fail_modify(true)
+            match rc_t_reactor_expire_slot<RtSvc>(mut w, 0, 100, true) {
+                .Some { value: h } => assert h.cancels_deadline == 1 && h.cancels_closed == 1,
+                .None => assert false,
+            }
+            assert w.slots[0] is Option.None && RtCtrl.closed_count() == 2
+
+            // 3. Full expire_all dispatches through expire_slot and removes the failed slot.
+            RtCtrl.set_fail_modify(false)
+            RtCtrl.set_send_mode(0)
+            assert rc_t_reactor_add_conn<RtSvc>(mut w, 44, RtSvc {})
+            let c5 = ServerCall.new(1, "/svc/E", Metadata.new(), .Identity, .Some(50), EnvelopeLimits.default(), .Open)
+            match rc_take<ReactorSlot<RtSvc>>(mut w.slots[0]) {
+                .Some(s2) => {
+                    rc_t_reactor_retire_call<RtSvc>(mut s2, move c5)
+                    s2.output.push_bytes(b"pending")
+                    w.slots[0] = Option.Some { value: move s2 }
+                },
+                .None => assert false,
+            }
+            RtCtrl.set_send_mode(2)
+            RtCtrl.set_now(100)
+            rc_t_reactor_expire_all<RtSvc>(mut w)
+            assert w.slots[0] is Option.None && RtCtrl.closed_count() == 3
+            reactor_worker_shutdown<RtSvc>(move w)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker startup failure closes wakers; rc_stop_workers wakes blocked workers
+// ---------------------------------------------------------------------------
+
+test "P1 #6 & #7: rc_open_worker_poll closes wakers on failure and rc_stop_workers stops worker" {
+    provide { RtCtrlMem } {
+        provide { RtPoll } {
+            RtCtrl.set_fail_open_at(1)
+            let ch = std.sync.Channel.new<RcWorkerWake>(0u64)
+            let stop0 = std.sync.WaitFlag.new()
+            defer { std.sync.WaitFlag.close(move stop0) }
+            let re0 = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+            let failed: bool = try {
+                if rc_open_worker_poll(0u64, -1, ch, stop0, re0, true)? is .Some(p) {
+                    std.sys.Poll.close(mut p) ?? ()
+                }
+                false
+            } catch { std.sys.IoError { .. } => true }
+            let _ = rc_take_root_err(move re0)
+            assert stop0.is_set()
+            assert failed
+            // Acceptor recv must return ChannelClosed immediately instead of blocking forever.
+            let closed: bool = try {
+                let item = ch.recv()?
+                let RcWorkerWake { wake: w, .. } = move item
+                w.release()
+                false
+            } catch { std.sync.ChannelClosed {} => true }
+            assert closed
+            rc_close_wakers(move ch)
+
+            // Verify rc_stop_workers sets stop and wakes both received and queued wakers.
+            RtCtrl.set_fail_open_at(0)
+            let ch2 = std.sync.Channel.new<RcWorkerWake>(0u64)
+            defer { rc_close_wakers(move ch2) }
+            let stop = std.sync.WaitFlag.new()
+            defer { std.sync.WaitFlag.close(move stop) }
+            let re2 = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+            let p1_o: Option<std.sys.Poller> = try { rc_open_worker_poll(0u64, -1, ch2, stop, re2, true)? } catch { std.sys.IoError { .. } => Option.None }
+            let p2_o: Option<std.sys.Poller> = try { rc_open_worker_poll(1u64, -1, ch2, stop, re2, true)? } catch { std.sys.IoError { .. } => Option.None }
+            let _ = rc_take_root_err(move re2)
+            let .Some(p1) = move p1_o else { assert false; return }
+            defer { std.sys.Poll.close(mut p1) ?? () }
+            let .Some(p2) = move p2_o else { assert false; return }
+            defer { std.sys.Poll.close(mut p2) ?? () }
+            let item1 = ch2.recv()?
+            let RcWorkerWake { wake: w1, .. } = move item1
+            let handles: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+            handles.push_linear(move w1)
+            assert !stop.is_set()
+            rc_stop_workers(stop, move handles, ch2)
+            assert stop.is_set()
+            assert std.sys.test_poll_wake_signals(p1) >= 1
+            assert std.sys.test_poll_wake_signals(p2) >= 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protocol-error teardown flushes queued GOAWAY before closing
+// ---------------------------------------------------------------------------
+
+test "P1 #8: unary and generic reactors flush queued GOAWAY on protocol error" {
+    // 1. Unary reactor
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let poll = std.sys.Poll.open()?
+            let w = UnaryWorker<RtEchoHandler> {
+                poll, events: [], slots: [], scratch: std.bytes.Bytes.new(),
+                read_buf: std.bytes.Bytes.with_capacity(4096), write_buf: std.bytes.Bytes.with_capacity(4096),
+                listener: -1, worker_id: 0, gen_next: 1,
+            }
+            assert rc_t_unary_add_conn<RtEchoHandler>(mut w, 7, RtEchoHandler {})
+            let bad = std.bytes.Bytes.new()
+            rt_client_preface(mut bad)
+            // PING frame on non-zero stream 1 is a connection-level PROTOCOL_ERROR -> GOAWAY.
+            rt_frame_hdr(mut bad, 6u8, 0u8, 1u32, 8u64)
+            bad.push_u64_le(0u64)
+            RtCtrl.push_rx(bad.view_of())
+            let now: u64 = 0
+            let nv: bool = false
+            rc_t_unary_readable<RtEchoHandler>(mut w, 0, 1, mut now, mut nv)
+            assert w.slots[0].fd < 0
+            assert RtCtrl.closed_count() == 1
+            let tx = RtCtrl.tx_copy()
+            let dec = rt_decode_frames(tx.view_of())
+            assert dec.saw_goaway && dec.goaway_code == 1u32
+            unary_worker_shutdown<RtEchoHandler>(move w)
+        }
+    }
+    // 2. Generic reactor
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let poll = std.sys.Poll.open()?
+            let w = ReactorWorker<RtSvc> {
+                poll, events: [], slots: [], listener: -1, worker_id: 0, gen_next: 1,
+            }
+            assert rc_t_reactor_add_conn<RtSvc>(mut w, 8, RtSvc {})
+            let bad = std.bytes.Bytes.new()
+            rt_client_preface(mut bad)
+            rt_frame_hdr(mut bad, 6u8, 0u8, 1u32, 8u64)
+            bad.push_u64_le(0u64)
+            RtCtrl.push_rx(bad.view_of())
+            rc_t_reactor_readable<RtSvc>(mut w, 0, 1)
+            assert w.slots[0] is Option.None
+            assert RtCtrl.closed_count() == 1
+            let tx = RtCtrl.tx_copy()
+            let dec = rt_decode_frames(tx.view_of())
+            assert dec.saw_goaway && dec.goaway_code == 1u32
+            reactor_worker_shutdown<RtSvc>(move w)
+        }
+    }
+    // 3. Blocked GOAWAY (EAGAIN) enters bounded write-draining state until writable, and expires if stalled.
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let poll = std.sys.Poll.open()?
+            let w = UnaryWorker<RtEchoHandler> {
+                poll, events: [], slots: [], scratch: std.bytes.Bytes.new(),
+                read_buf: std.bytes.Bytes.with_capacity(4096), write_buf: std.bytes.Bytes.with_capacity(4096),
+                listener: -1, worker_id: 0, gen_next: 1,
+            }
+            assert rc_t_unary_add_conn<RtEchoHandler>(mut w, 17, RtEchoHandler {})
+            RtCtrl.set_send_mode(1)
+            let bad = std.bytes.Bytes.new()
+            rt_client_preface(mut bad)
+            rt_frame_hdr(mut bad, 6u8, 0u8, 1u32, 8u64)
+            bad.push_u64_le(0u64)
+            RtCtrl.push_rx(bad.view_of())
+            let now: u64 = 100
+            let nv: bool = true
+            rc_t_unary_readable<RtEchoHandler>(mut w, 0, 1, mut now, mut nv)
+            assert w.slots[0].fd == 17 && w.slots[0].closing && w.slots[0].want_write && w.slots[0].read_paused
+            assert w.total_deadlines == 1 && RtCtrl.closed_count() == 0
+            // Unblock send -> GOAWAY flushes and slot closes cleanly, clearing total_deadlines.
+            RtCtrl.set_send_mode(0)
+            rc_t_unary_writable<RtEchoHandler>(mut w, 0, 1)
+            assert w.slots[0].fd < 0 && w.total_deadlines == 0 && RtCtrl.closed_count() == 1
+            let tx_blk = RtCtrl.tx_copy()
+            assert rt_decode_frames(tx_blk.view_of()).saw_goaway
+
+            // Stalled peer past RC_CLOSE_DRAIN_NS gets evicted by expire_all.
+            assert rc_t_unary_add_conn<RtEchoHandler>(mut w, 18, RtEchoHandler {})
+            RtCtrl.set_send_mode(1)
+            RtCtrl.push_rx(bad.view_of())
+            rc_t_unary_readable<RtEchoHandler>(mut w, 0, w.slots[0].gen, mut now, mut nv)
+            assert w.slots[0].fd == 18 && w.slots[0].closing
+            rc_t_unary_expire_all<RtEchoHandler>(mut w, now + RC_CLOSE_DRAIN_NS)
+            assert w.slots[0].fd < 0 && w.total_deadlines == 0 && RtCtrl.closed_count() == 2
+            unary_worker_shutdown<RtEchoHandler>(move w)
+        }
+    }
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let poll = std.sys.Poll.open()?
+            let w = ReactorWorker<RtSvc> {
+                poll, events: [], slots: [], listener: -1, worker_id: 0, gen_next: 1,
+            }
+            assert rc_t_reactor_add_conn<RtSvc>(mut w, 19, RtSvc {})
+            RtCtrl.set_send_mode(1)
+            RtCtrl.set_now(100)
+            let bad = std.bytes.Bytes.new()
+            rt_client_preface(mut bad)
+            rt_frame_hdr(mut bad, 6u8, 0u8, 1u32, 8u64)
+            bad.push_u64_le(0u64)
+            RtCtrl.push_rx(bad.view_of())
+            rc_t_reactor_readable<RtSvc>(mut w, 0, 1)
+            assert w.slots[0] is Option.Some && RtCtrl.closed_count() == 0
+            RtCtrl.set_send_mode(0)
+            rc_t_reactor_writable<RtSvc>(mut w, 0, 1)
+            assert w.slots[0] is Option.None && RtCtrl.closed_count() == 1
+            let tx_blk = RtCtrl.tx_copy()
+            assert rt_decode_frames(tx_blk.view_of()).saw_goaway
+
+            // Stalled generic reactor slot evicted past RC_CLOSE_DRAIN_NS.
+            assert rc_t_reactor_add_conn<RtSvc>(mut w, 20, RtSvc {})
+            RtCtrl.set_send_mode(1)
+            RtCtrl.push_rx(bad.view_of())
+            let g2: u64 = match w.slots[0] { .Some { value: s } => s.gen, .None => 0 }
+            rc_t_reactor_readable<RtSvc>(mut w, 0, g2)
+            assert w.slots[0] is Option.Some && RtCtrl.closed_count() == 1
+            RtCtrl.set_now(100 + RC_CLOSE_DRAIN_NS)
+            rc_t_reactor_expire_all<RtSvc>(mut w)
+            assert w.slots[0] is Option.None && RtCtrl.closed_count() == 2
+            reactor_worker_shutdown<RtSvc>(move w)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Half-close keeps unsent bytes until writable; backpressure pauses Readable
+// ---------------------------------------------------------------------------
+
+test "P1 #9: TCP half-close retains unsent response bytes until writable drain completes" {
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let poll = std.sys.Poll.open()?
+            let w = UnaryWorker<RtEchoHandler> {
+                poll, events: [], slots: [], scratch: std.bytes.Bytes.new(),
+                read_buf: std.bytes.Bytes.with_capacity(4096), write_buf: std.bytes.Bytes.with_capacity(4096),
+                listener: -1, worker_id: 0, gen_next: 1,
+            }
+            assert rc_t_unary_add_conn<RtEchoHandler>(mut w, 9, RtEchoHandler {})
+            // Pre-queue pending response bytes, block send with EAGAIN, and deliver EOF.
+            w.slots[0].output.push_bytes(b"final-reply-bytes")
+            RtCtrl.set_send_mode(1)
+            RtCtrl.set_eof(true)
+            let now: u64 = 0
+            let nv: bool = false
+            rc_t_unary_readable<RtEchoHandler>(mut w, 0, 1, mut now, mut nv)
+            // Must stay open, closing, Writable-only (Readable cleared).
+            assert w.slots[0].fd == 9 && w.slots[0].closing && w.slots[0].want_write && w.slots[0].read_paused
+            assert RtCtrl.closed_count() == 0
+            if std.sys.test_poll_interest(w.poll, 9) is .Some(it) {
+                assert !it.contains(.Readable) && it.contains(.Writable)
+            } else {
+                assert false
+            }
+            // Repeated readable event while closing is ignored.
+            rc_t_unary_readable<RtEchoHandler>(mut w, 0, 1, mut now, mut nv)
+            assert w.slots[0].fd == 9
+            // Unblock send and fire handle_writable -> drains and closes cleanly.
+            RtCtrl.set_send_mode(0)
+            rc_t_unary_writable<RtEchoHandler>(mut w, 0, 1)
+            assert w.slots[0].fd < 0 && RtCtrl.closed_count() == 1
+            let tx = RtCtrl.tx_copy()
+            assert rt_contains(tx.view_of(), b"final-reply-bytes")
+            unary_worker_shutdown<RtEchoHandler>(move w)
+        }
+    }
+}
+
+test "P1 #10: rc_interest and rc_sync_interest pause Readable at high water and resume below" {
+    assert rc_interest(true, false) == std.sys.Interest.of(.Readable)
+    assert rc_interest(true, true) == std.sys.Interest.of(.Readable).with(.Writable)
+    assert rc_interest(false, true) == std.sys.Interest.of(.Writable)
+    provide { std.sys.Poll.Test } {
+        let p = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, 11, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let ww: bool = false
+        let rp: bool = false
+        assert rc_sync_interest(mut p, 11, 1, 0, mut ww, mut rp, RC_OUT_HIGH_WATER, false)
+        assert ww && rp
+        if std.sys.test_poll_interest(p, 11) is .Some(it) {
+            assert !it.contains(.Readable) && it.contains(.Writable)
+        } else { assert false }
+        assert rc_sync_interest(mut p, 11, 1, 0, mut ww, mut rp, 128, false)
+        assert ww && !rp
+        if std.sys.test_poll_interest(p, 11) is .Some(it) {
+            assert it.contains(.Readable) && it.contains(.Writable)
+        } else { assert false }
+        std.sys.Poll.close(mut p) ?? ()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expire deadlines on wake before dispatching buffered DATA
+// ---------------------------------------------------------------------------
+
+test "P1 #11: UnaryWorker expires due call at wake before handling DATA(END_STREAM)" {
+    let (client, cw, slot, scratch) = rt_open_pair()?
+    let _ = scratch
+    let now: u64 = 100
+    let nv: bool = true
+    let sid: u32 = rt_send_req(mut client, mut cw, "/svc/Slow", .Some("10n"), b"hi", false)?
+    provide { std.sys.Poll.Test } {
+        provide { RtCtrlMem } {
+            provide { RtNet, RtClock } {
+                let p = std.sys.Poll.open()?
+                let w = UnaryWorker<RtEchoHandler> {
+                    poll: p, events: [], slots: [], scratch: std.bytes.Bytes.new(),
+                    read_buf: std.bytes.Bytes.with_capacity(4096), write_buf: std.bytes.Bytes.with_capacity(4096),
+                    listener: -1, worker_id: 0, gen_next: 2,
+                }
+                slot.fd = 12
+                slot.gen = 1
+                std.sys.Poll.register(mut w.poll, 12, std.sys.Token { raw: (1u64 << 32) }, std.sys.Interest.of(.Readable))?
+                w.slots.push(move slot)
+                RtCtrl.push_rx(cw.view_of())
+                cw.clear()
+                rc_t_unary_readable<RtEchoHandler>(mut w, 0, 1, mut now, mut nv)
+                assert w.total_deadlines == 1 && w.earliest_deadline == 110 && w.slots[0].handler.calls == 0
+
+                // Advance clock past deadline (200 >= 110) and deliver END_STREAM on wake.
+                client.send_data(sid, b"", true, mut cw)?
+                RtCtrl.push_rx(cw.view_of())
+                cw.clear()
+                RtCtrl.set_now(200)
+                let wake_now: u64 = std.sys.Clock.now()
+                if wake_now >= w.earliest_deadline { rc_t_unary_expire_all<RtEchoHandler>(mut w, wake_now) }
+                let wv: bool = true
+                rc_t_unary_readable<RtEchoHandler>(mut w, 0, 1, mut wake_now, mut wv)
+                assert w.slots[0].handler.calls == 0
+                assert w.total_deadlines == 0
+                let tx = RtCtrl.tx_copy()
+                let d = rt_client_drain(mut client, tx.view_of(), mut cw)
+                assert d.status == "4"
+                unary_worker_shutdown<RtEchoHandler>(move w)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// unary_head_reject maps duplicate valid grpc-encoding to Internal
+// ---------------------------------------------------------------------------
+
+test "P1 #13: unary_head_reject returns Internal for duplicate grpc-encoding" {
+    let r1 = unary_head_reject(http.H2_GRPC_ERR_INTERNAL_DUP_ENC, true, true, true, true, 1, 3)
+    match r1 {
+        .Some { value: st } => assert st.code is .Internal,
+        .None => assert false,
+    }
+    let r2 = unary_head_reject(http.H2_GRPC_ERR_UNIMPL_ENC, true, true, true, true, 1, 2)
+    match r2 {
+        .Some { value: st } => assert st.code is .Unimplemented,
+        .None => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// io_uring cancel != complete, FD close gate, and deferred cancel ABA guard
+// ---------------------------------------------------------------------------
+
+test "P1 #14: io_uring cancel != complete and FD stays closed-gated until all ops finish" {
+    let meta = UringSlotMeta {}
+    let g: u64 = 1u64
+    let ud1 = http.uring.user_data(http.uring.TAG_RECV, http.uring.next_gen(mut g), 3)
+    assert ud1 <= std.sys.URING_USER_DATA_MAX
+    assert http.uring.user_data(http.uring.TAG_POLL, http.uring.GEN_MASK, http.uring.SLOT_MASK) <= std.sys.URING_USER_DATA_MAX
+
+    ur_meta_arm_rx(mut meta, ud1)
+    assert meta.recv_armed && meta.rx_ud == ud1 && !meta.rx_cancel_pending
+
+    // Requesting cancel does NOT clear recv_armed (cancel != complete).
+    match ur_meta_request_rx_cancel(mut meta) {
+        .Some { value: target } => assert target == ud1,
+        .None => assert false,
+    }
+    assert meta.recv_armed && meta.rx_cancel_pending
+    // Duplicate cancel request is suppressed.
+    assert ur_meta_request_rx_cancel(mut meta) is Option.None
+
+    // Cannot close FD while recv_armed, tx_inflight, or unsent non-aborted bytes remain.
+    meta.closing = true
+    assert !ur_meta_can_close(meta, false)
+
+    // Non-terminal multishot CQE (more=true) keeps recv_armed and blocks close.
+    let (m_mid, wc_mid) = ur_meta_on_rx_cqe(mut meta, ud1, true)
+    assert m_mid && wc_mid && meta.recv_armed
+    assert !ur_meta_can_close(meta, false)
+
+    // Terminal CQE (more=false) clears recv_armed, but tx_inflight still blocks close.
+    meta.tx_inflight = true
+    let (m_end, wc_end) = ur_meta_on_rx_cqe(mut meta, ud1, false)
+    assert m_end && wc_end && !meta.recv_armed && !meta.rx_cancel_pending
+    assert !ur_meta_can_close(meta, false)
+
+    // Unsent bytes block close unless tx_aborted is true.
+    meta.tx_inflight = false
+    assert !ur_meta_can_close(meta, true)
+    meta.tx_aborted = true
+    assert ur_meta_can_close(meta, true)
+    meta.tx_aborted = false
+    assert ur_meta_can_close(meta, false)
+}
+
+test "P1 #15: deferred cancel for prior POLL cannot match newly re-armed POLL" {
+    let meta = UringSlotMeta {}
+    meta.poll_mode = true
+    let g: u64 = 10u64
+    let ud1 = http.uring.user_data(http.uring.TAG_POLL, http.uring.next_gen(mut g), 5)
+    ur_meta_arm_rx(mut meta, ud1)
+    let target1: u64 = match ur_meta_request_rx_cancel(mut meta) {
+        .Some { value: t } => t,
+        .None => { assert false; 0u64 },
+    }
+    assert target1 == ud1
+    assert ur_rx_cancel_live(meta, true, target1)
+
+    // Original POLL terminates naturally before deferred cancel submits.
+    let (m1, wc1) = ur_meta_on_rx_cqe(mut meta, ud1, false)
+    assert m1 && wc1 && !meta.recv_armed
+    assert !ur_rx_cancel_live(meta, true, target1)
+
+    // Backpressure clears and a new POLL arms on the same slot with a fresh generation.
+    let ud2 = http.uring.user_data(http.uring.TAG_POLL, http.uring.next_gen(mut g), 5)
+    assert ud2 != ud1
+    ur_meta_arm_rx(mut meta, ud2)
+    assert !ur_rx_cancel_live(meta, true, target1)
+    assert ur_rx_cancel_live(meta, true, ud2)
+
+    // Even if a stale ECANCELED CQE for ud1 arrives, it is ignored without disturbing ud2.
+    let (m_stale, _) = ur_meta_on_rx_cqe(mut meta, ud1, false)
+    assert !m_stale && meta.recv_armed && meta.rx_ud == ud2 && !meta.rx_cancel_pending
+
+    // Closed FD makes even the current cancel target non-live.
+    assert !ur_rx_cancel_live(meta, false, ud2)
+}
+
+test "P1 #2 (slow path): unary_send_ok rejects oversized reply as ResourceExhausted" {
+    let (client, cw, slot, scratch) = rt_open_pair()?
+    slot.limits = EnvelopeLimits { max_recv_message_bytes: 4096, max_send_message_bytes: 4 }
+    slot.handler.use_reply_len = true
+    slot.handler.reply_len = 9
+    let now: u64 = 0
+    let nv: bool = false
+    // Send complete message with END_STREAM=false, then empty DATA(END_STREAM) -> goes through finish_request -> unary_send_ok.
+    let sid: u32 = rt_send_req(mut client, mut cw, "/svc/SlowBig", .None, b"x", false)?
+    client.send_data(sid, b"", true, mut cw)?
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+    }
+    let d = rt_client_drain(mut client, slot.output.view_of(), mut cw)
+    assert d.status == "8" && d.data_len == 0
+}
+
+test "P1 #8/#9: unary close drain deadline uses fresh clock, not stale poll-batch timestamp" {
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let poll = std.sys.Poll.open()?
+            let w = UnaryWorker<RtEchoHandler> {
+                poll, events: [], slots: [], scratch: std.bytes.Bytes.new(),
+                read_buf: std.bytes.Bytes.with_capacity(4096), write_buf: std.bytes.Bytes.with_capacity(4096),
+                listener: -1, worker_id: 0, gen_next: 1,
+            }
+            assert rc_t_unary_add_conn<RtEchoHandler>(mut w, 31, RtEchoHandler {})
+            w.slots[0].output.push_bytes(b"reply")
+            RtCtrl.set_send_mode(1)
+            RtCtrl.set_eof(true)
+            let real_now: u64 = 20_000_000_000u64
+            RtCtrl.set_now(real_now)
+            let stale_now: u64 = 1_000u64
+            let nv: bool = true
+            rc_t_unary_readable<RtEchoHandler>(mut w, 0, 1, mut stale_now, mut nv)
+            assert w.slots[0].fd == 31 && w.slots[0].closing
+            assert w.slots[0].close_deadline == real_now + RC_CLOSE_DRAIN_NS
+            rc_t_unary_expire_all<RtEchoHandler>(mut w, real_now + 1_000_000_000u64)
+            assert w.slots[0].fd == 31
+            rc_t_unary_expire_all<RtEchoHandler>(mut w, real_now + RC_CLOSE_DRAIN_NS)
+            assert w.slots[0].fd < 0 && w.total_deadlines == 0 && RtCtrl.closed_count() == 1
+            unary_worker_shutdown<RtEchoHandler>(move w)
+        }
+    }
+}
+
+test "P1 #10: read-paused connections expire after RC_WRITE_STALL_NS without write progress" {
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let poll = std.sys.Poll.open()?
+            let w = UnaryWorker<RtEchoHandler> {
+                poll, events: [], slots: [], scratch: std.bytes.Bytes.new(),
+                read_buf: std.bytes.Bytes.with_capacity(4096), write_buf: std.bytes.Bytes.with_capacity(4096),
+                listener: -1, worker_id: 0, gen_next: 1,
+            }
+            assert rc_t_unary_add_conn<RtEchoHandler>(mut w, 32, RtEchoHandler {})
+            for _i in 0..(RC_OUT_HIGH_WATER / 8u64) { w.slots[0].output.push_u64_le(0x4141_4141_4141_4141u64) }
+            RtCtrl.set_send_mode(1)
+            RtCtrl.set_now(1_000u64)
+            let now: u64 = 1_000u64
+            let nv: bool = true
+            rc_t_unary_readable<RtEchoHandler>(mut w, 0, 1, mut now, mut nv)
+            assert w.slots[0].read_paused && w.slots[0].stall_deadline == 1_000u64 + RC_WRITE_STALL_NS
+            assert w.total_deadlines == 1 && RtCtrl.closed_count() == 0
+            rc_t_unary_expire_all<RtEchoHandler>(mut w, 1_000u64 + RC_WRITE_STALL_NS)
+            assert w.slots[0].fd < 0 && w.total_deadlines == 0 && RtCtrl.closed_count() == 1
+            unary_worker_shutdown<RtEchoHandler>(move w)
+        }
+    }
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let poll = std.sys.Poll.open()?
+            let w = ReactorWorker<RtSvc> {
+                poll, events: [], slots: [], listener: -1, worker_id: 0, gen_next: 1,
+            }
+            assert rc_t_reactor_add_conn<RtSvc>(mut w, 33, RtSvc {})
+            match rc_take<ReactorSlot<RtSvc>>(mut w.slots[0]) {
+                .Some(s0) => {
+                    for _i in 0..(RC_OUT_HIGH_WATER / 8u64) { s0.output.push_u64_le(0x4242_4242_4242_4242u64) }
+                    w.slots[0] = Option.Some { value: move s0 }
+                },
+                .None => assert false,
+            }
+            RtCtrl.set_send_mode(1)
+            RtCtrl.set_now(1_000u64)
+            rc_t_reactor_readable<RtSvc>(mut w, 0, 1)
+            match w.slots[0] {
+                .Some { value: s1 } => assert s1.read_paused && s1.stall_deadline == 1_000u64 + RC_WRITE_STALL_NS,
+                .None => assert false,
+            }
+            RtCtrl.set_now(1_000u64 + RC_WRITE_STALL_NS)
+            rc_t_reactor_expire_all<RtSvc>(mut w)
+            assert w.slots[0] is Option.None && RtCtrl.closed_count() == 1
+            reactor_worker_shutdown<RtSvc>(move w)
+        }
+    }
+}
+
+test "P1 #10/#11: partial write during expiry refreshes stall_deadline and prepare_wait stays fresh" {
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let poll = std.sys.Poll.open()?
+            let w = UnaryWorker<RtEchoHandler> {
+                poll, events: [], slots: [], scratch: std.bytes.Bytes.new(),
+                read_buf: std.bytes.Bytes.with_capacity(4096), write_buf: std.bytes.Bytes.with_capacity(4096),
+                listener: -1, worker_id: 0, gen_next: 1,
+            }
+            assert rc_t_unary_add_conn<RtEchoHandler>(mut w, 34, RtEchoHandler {})
+            for _i in 0..(RC_OUT_HIGH_WATER / 8u64 + 16u64) { w.slots[0].output.push_u64_le(0x4343_4343_4343_4343u64) }
+            RtCtrl.set_send_mode(1)
+            RtCtrl.set_now(1_000u64)
+            let now: u64 = 1_000u64
+            let nv: bool = true
+            rc_t_unary_readable<RtEchoHandler>(mut w, 0, 1, mut now, mut nv)
+            let orig_dl: u64 = w.slots[0].stall_deadline
+            assert w.slots[0].read_paused && orig_dl == 1_000u64 + RC_WRITE_STALL_NS
+            // Allow a 16-byte partial write during expire_all (still above high water) -> stall_deadline refreshes!
+            RtCtrl.set_send_mode(0)
+            RtCtrl.set_send_cap(16u64)
+            let mid: u64 = 20_000_000_000u64
+            RtCtrl.set_now(mid)
+            w.earliest_deadline = mid
+            rc_t_unary_expire_all<RtEchoHandler>(mut w, mid)
+            assert w.slots[0].fd == 34 && w.slots[0].read_paused
+            assert w.slots[0].stall_deadline == mid + RC_WRITE_STALL_NS && w.slots[0].stall_deadline > orig_dl
+            unary_worker_shutdown<RtEchoHandler>(move w)
+        }
+    }
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let poll = std.sys.Poll.open()?
+            let w = ReactorWorker<RtSvc> {
+                poll, events: [], slots: [], listener: -1, worker_id: 0, gen_next: 1,
+            }
+            assert rc_t_reactor_add_conn<RtSvc>(mut w, 35, RtSvc {})
+            let c_due = ServerCall.new(1, "/svc/Due", Metadata.new(), .Identity, .Some(500u64), EnvelopeLimits.default(), .Open)
+            let c_next = ServerCall.new(3, "/svc/Next", Metadata.new(), .Identity, .Some(1_000u64), EnvelopeLimits.default(), .Open)
+            match rc_take<ReactorSlot<RtSvc>>(mut w.slots[0]) {
+                .Some(s0) => {
+                    for _i in 0..(RC_OUT_HIGH_WATER / 8u64 + 16u64) { s0.output.push_u64_le(0x4444_4444_4444_4444u64) }
+                    rc_t_reactor_retire_call<RtSvc>(mut s0, move c_due)
+                    rc_t_reactor_retire_call<RtSvc>(mut s0, move c_next)
+                    w.slots[0] = Option.Some { value: move s0 }
+                },
+                .None => assert false,
+            }
+            RtCtrl.set_send_mode(1)
+            RtCtrl.set_now(100u64)
+            rc_t_reactor_readable<RtSvc>(mut w, 0, 1)
+            // At t=600, c_due (500) expires while 16 bytes flush (staying paused) -> stall_deadline refreshes to 600 + RC_WRITE_STALL_NS,
+            // and prepare_wait returns Some(400) for c_next (1000).
+            RtCtrl.set_send_mode(0)
+            RtCtrl.set_send_cap(16u64)
+            RtCtrl.set_now(600u64)
+            let (to, ne) = rc_t_reactor_prepare_wait<RtSvc>(mut w)
+            assert to == Option.Some(400u64) && ne == Option.Some(1_000u64)
+            match w.slots[0] {
+                .Some { value: s1 } => assert s1.read_paused && s1.stall_deadline == 600u64 + RC_WRITE_STALL_NS,
+                .None => assert false,
+            }
+            reactor_worker_shutdown<RtSvc>(move w)
+        }
+    }
+}
+
+test "P1 #17: http.uring.accept_is_fatal treats per-connection EPERM/EOPNOTSUPP as fatal only before entry" {
+    assert http.uring.accept_is_fatal(-std.os.EBADF, true)
+    assert http.uring.accept_is_fatal(-std.os.EINVAL, true)
+    assert http.uring.accept_is_fatal(-std.os.ENOSYS, true)
+    assert http.uring.accept_is_fatal(-std.os.EPERM, false)
+    assert !http.uring.accept_is_fatal(-std.os.EPERM, true)
+    assert http.uring.accept_is_fatal(http.uring.LINUX_EOPNOTSUPP, false)
+    assert !http.uring.accept_is_fatal(http.uring.LINUX_EOPNOTSUPP, true)
+}
+
+test "P1 #17/#4: try_run_unary_uring refuses virtual Net listener as Unavailable and exit classifier distinguishes states" {
+    assert http.uring.classify_exit(http.uring.ExitState { ever_entered: false, stopped: false, has_fatal: false }) == .Unavailable
+    assert http.uring.classify_exit(http.uring.ExitState { ever_entered: false, stopped: true, has_fatal: false }) == .Stopped
+    assert http.uring.classify_exit(http.uring.ExitState { ever_entered: true, stopped: true, has_fatal: false }) == .Stopped
+    assert http.uring.classify_exit(http.uring.ExitState { ever_entered: true, stopped: true, has_fatal: true }) == .Failed
+    assert http.uring.classify_exit(http.uring.ExitState { ever_entered: true, stopped: false, has_fatal: true }) == .Failed
+    assert http.uring.classify_exit(http.uring.ExitState { ever_entered: true, stopped: false, has_fatal: false }) == .Failed
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock } {
+            let stop = std.sync.WaitFlag.new()
+            defer { std.sync.WaitFlag.close(move stop) }
+            let wake: Vec<std.sys.UringWake> = Vec.new_linear<std.sys.UringWake>()
+            defer { std.Vec.drain_with<std.sys.UringWake>(move wake, |move w: std.sys.UringWake| { std.sys.UringWake.close(move w) }) }
+            let out: UringRunOutcome = try_run_unary_uring<RtEchoHandler>(0u64, 10, stop, wake, |_id: u64| -> RtEchoHandler { RtEchoHandler {} })?
+            assert out is .Unavailable
+            stop.notify_all()
+            let out2: UringRunOutcome = try_run_unary_uring<RtEchoHandler>(0u64, 10, stop, wake, |_id: u64| -> RtEchoHandler { RtEchoHandler {} })?
+            assert out2 is .Stopped
+        }
+    }
+}
+
+test "R2 P1 #1 & #5: uring TX cancel transition, liveness check, and transient CQE classification" {
+    assert http.uring.is_transient_cqe(-std.os.EAGAIN)
+    assert http.uring.is_transient_cqe(-std.os.EINTR)
+    assert !http.uring.is_transient_cqe(0)
+    assert !http.uring.is_transient_cqe(-std.os.EPIPE)
+    assert !http.uring.is_transient_cqe(16)
+    let meta = UringSlotMeta {}
+    assert ur_meta_request_tx_cancel(mut meta, 7u64, 2u64) is Option.None
+    meta.tx_inflight = true
+    let tud: u64 = match ur_meta_request_tx_cancel(mut meta, 7u64, 2u64) {
+        .Some { value: v } => v,
+        .None => { assert false; 0u64 },
+    }
+    assert tud <= std.sys.URING_USER_DATA_MAX
+    assert meta.tx_inflight && meta.tx_cancel_pending
+    assert ur_meta_request_tx_cancel(mut meta, 7u64, 2u64) is Option.None
+    assert ur_tx_cancel_live(meta, true, 7u64, tud)
+    assert !ur_tx_cancel_live(meta, true, 8u64, tud)
+    assert !ur_tx_cancel_live(meta, false, 7u64, tud)
+    meta.tx_inflight = false
+    assert !ur_tx_cancel_live(meta, true, 7u64, tud)
+    assert http.uring.user_data(http.uring.TAG_STOP, 0, 0) <= std.sys.URING_USER_DATA_MAX
+}
+
+test "R2 P1 #3: serve_reactor_shards and serve_unary_shards stop siblings and propagate root error" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 0. First-writer-wins root error helper keeps the originating error, not a later one.
+        let re = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+        rc_record_root_err(re, std.sys.io(std.sys.IoKind.BrokenPipe, "origin-shard-3"))
+        rc_record_root_err(re, std.sys.io(std.sys.IoKind.Invalid, "late-shard-0"))
+        match rc_take_root_err(move re) {
+            .Some { value: err } => assert err.kind is .BrokenPipe && err.path == "origin-shard-3",
+            .None => assert false,
+        }
+        // 1. Generic shards: shard fails Poll.open (open #2) while siblings are running ->
+        // all siblings stop cleanly and root error ("poll open fail") is returned.
+        provide { RtCtrlMem } {
+            provide { RtNet, RtClock, RtPoll } {
+                RtCtrl.set_fail_open_at(2)
+                let got_path: str = try {
+                    serve_reactor_shards<RtSvc>([10, 11, 12], |_id: u64| -> RtSvc { RtSvc {} })?
+                    ""
+                } catch { err => err.path }
+                assert got_path == "poll open fail"
+            }
+        }
+        // 2. Unary shards: shard 2 fails Poll.open (open #2) while shard 1 & 3 are running ->
+        // all siblings stop cleanly and root error is returned.
+        provide { RtCtrlMem } {
+            provide { RtNet, RtClock, RtPoll } {
+                RtCtrl.set_fail_open_at(2)
+                let got_path: str = try {
+                    serve_unary_shards<RtEchoHandler>([10, 11, 12], |_id: u64| -> RtEchoHandler { RtEchoHandler {} })?
+                    ""
+                } catch { err => err.path }
+                assert got_path == "poll open fail"
+            }
+        }
+        // 3. Runtime wait failure on one shard stops siblings and returns error.
+        provide { RtCtrlMem } {
+            provide { RtNet, RtClock, RtPoll } {
+                RtCtrl.set_fail_wait_at(2)
+                let got_path: str = try {
+                    serve_unary_shards<RtEchoHandler>([10, 11], |_id: u64| -> RtEchoHandler { RtEchoHandler {} })?
+                    ""
+                } catch { err => err.path }
+                assert got_path == "poll wait fail"
+            }
+        }
+    }
+}
+
+test "P1 #6 & #7 (e2e): serve_reactor and serve_unary_reactor unwind cleanly on worker-open and acceptor-wait failure" {
+    if std.os.SO_REUSEPORT == 15 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Worker 0 Poll.open fails (open #2 after acceptor open #1).
+        provide { RtCtrlMem } {
+            provide { RtNet, RtClock, RtPoll } {
+                RtCtrl.set_fail_open_at(2)
+                let failed: bool = try {
+                    serve_reactor<RtSvc>(0x7f00_0001u32, 0u16, 2u64, |_id: u64| -> RtSvc { RtSvc {} })?
+                    false
+                } catch { std.sys.IoError { .. } => true }
+                assert failed
+            }
+        }
+        // Acceptor Poll.wait fails after workers publish wakers.
+        provide { RtCtrlMem } {
+            provide { RtNet, RtClock, RtPoll } {
+                RtCtrl.set_fail_wait_at(1)
+                let failed: bool = try {
+                    serve_unary_reactor<RtEchoHandler>(0x7f00_0001u32, 0u16, 2u64, |_id: u64| -> RtEchoHandler { RtEchoHandler {} })?
+                    false
+                } catch { std.sys.IoError { .. } => true }
+                assert failed
+            }
+        }
+    }
+}
+test "R3 P1 #1: shard coordinators service all width listeners under PoolTasks without stranding last shard" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = std.tasks.Tasks.width()
+        if width < 2u64 { return }
+        let fds: Vec<i32> = []
+        for i in 0..width { fds.push((100 + i).to_i32()) }
+        // Generic reactor shards at count == width: fail_wait_after_regs == width only fires once
+        // ALL `width` shards (including the last shard helped on slot 0 via Task.join) register.
+        provide { RtCtrlMem } {
+            provide { RtNet, RtClock, RtPoll } {
+                RtCtrl.set_fail_wait_after_regs(width)
+                let got_path: str = try {
+                    serve_reactor_shards<RtSvc>(fds.clone(), |_id: u64| -> RtSvc { RtSvc {} })?
+                    ""
+                } catch { err => err.path }
+                assert RtCtrl.registered_count() == width
+                assert got_path == "poll wait fail"
+            }
+        }
+        // Unary reactor shards at count == width: same guarantee without parking slot 0.
+        provide { RtCtrlMem } {
+            provide { RtNet, RtClock, RtPoll } {
+                RtCtrl.set_fail_wait_after_regs(width)
+                let got_path: str = try {
+                    serve_unary_shards<RtEchoHandler>(fds.clone(), |_id: u64| -> RtEchoHandler { RtEchoHandler {} })?
+                    ""
+                } catch { err => err.path }
+                assert RtCtrl.registered_count() == width
+                assert got_path == "poll wait fail"
+            }
+        }
+    }
+}
+
+test "R3 P1 #2: ur_recompute_deadlines preserves saturated std.u64.MAX after finite deadline expires" {
+    let (client, cw, slot, scratch) = rt_open_pair()?
+    slot.fd = 55
+    let _ = rt_send_req(mut client, mut cw, "/svc/Short", .Some("10n"), b"a", false)?
+    let _ = rt_send_req(mut client, mut cw, "/svc/Sat", .Some("99999999H"), b"b", false)?
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    let now: u64 = 100u64
+    let nv: bool = true
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+    }
+    assert slot.active_deadlines == 2u64
+    // Expire the finite 110ns deadline at t=200; the saturated std.u64.MAX deadline must remain.
+    unary_slot_expire<RtEchoHandler>(mut slot, 200u64)
+    assert slot.active_deadlines == 1u64
+    let slots: Vec<UnarySlot<RtEchoHandler>> = []
+    slots.push(move slot)
+    let (total, earliest) = ur_recompute_deadlines<RtEchoHandler>(slots)
+    assert total == 1u64 && earliest == std.u64.MAX
+}
+
+// ---------------------------------------------------------------------------
+// In-place single-envelope dispatch must account for
+// early_pending and active_deadlines using pre-dispatch call state.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct RtInPlaceFinishSvc {
+    early_bytes: u64 = 10u64
+}
+
+impl ServerHandler for RtInPlaceFinishSvc {
+    fn start(mut _h: Self, mut _call: ServerCall) fails { Status } { () }
+    fn message(mut h: Self, mut call: ServerCall, _payload: Vec<u8>) fails { Status } {
+        if call.path_eq("/svc/Early") {
+            let big: Vec<u8> = Vec.with_capacity(h.early_bytes)
+            for _i in 0..h.early_bytes { big.push(66u8) }
+            call.send_message(move big)?
+            call.finish(Status.ok())
+        } else if call.path_eq("/svc/QuickFinish") {
+            call.finish(Status.ok())
+        } else if call.path_eq("/svc/FailFinish") {
+            fail Status.aborted("stop")
+        }
+    }
+    fn half_close(mut _h: Self, mut _call: ServerCall) fails { Status } { () }
+    fn cancel(mut _h: Self, mut _call: ServerCall, _cause: CancelCause) { () }
+}
+
+priv fn rt_saw_reset_for(wire: [u8], sid: u32) -> bool {
+    let at: u64 = 0u64
+    while at + 9u64 <= wire.len() {
+        let flen: u64 = (std.bytes.load_u32_be(wire, at) >> 8u32).to_u64()
+        let ftype: u8 = wire[at + 3u64]
+        let fsid: u32 = std.bytes.load_u32_be(wire, at + 5u64) & 0x7fff_ffffu32
+        if at + 9u64 + flen > wire.len() { break }
+        if ftype == 3u8 && flen == 4u64 && fsid == sid && std.bytes.load_u32_be(wire, at + 9u64) == 0u32 {
+            return true
+        }
+        at += 9u64 + flen
+    }
+    false
+}
+
+priv fn rt_open_headers_only(
+    mut client: http.H2Conn,
+    mut cw: std.bytes.Bytes,
+    path: str,
+    timeout: Option<str>,
+) -> u32 fails { http.H2Error } {
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "localhost"),
+        http.H2Field.new(":path", path),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("te", "trailers"),
+    ]
+    if timeout is .Some(t) {
+        fields.push(http.H2Field.new("grpc-timeout", t))
+    }
+    client.open_stream(move fields, false, mut cw)?
+}
+
+priv fn rt_send_env_data(
+    mut client: http.H2Conn,
+    mut cw: std.bytes.Bytes,
+    sid: u32,
+    body: [u8],
+    end_stream: bool,
+) fails { http.H2Error } {
+    let env = std.bytes.Bytes.new()
+    rt_grpc_env(mut env, body)
+    client.send_data(sid, env.view_of(), end_stream, mut cw)?
+}
+
+test "in-place DATA finish preserves sibling early_pending and clears active_deadlines" {
+    let cw = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw)
+    // Shrink client's initial stream window size to 4 bytes so a 10-byte reply queues in H2Conn.
+    rt_frame_hdr(mut cw, 4u8, 0u8, 0u32, 6u64)
+    cw.push_u16_be(4u16)
+    cw.push_u32_be(4u32)
+
+    let s = reactor_slot_new<RtInPlaceFinishSvc>(1u64, 21, RtInPlaceFinishSvc {})
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let poll = std.sys.Poll.open()?
+            let w = ReactorWorker<RtInPlaceFinishSvc> {
+                poll, events: [], slots: [], listener: -1, worker_id: 0, gen_next: 2,
+            }
+            std.sys.Poll.register(mut w.poll, 21, std.sys.Token { raw: (1u64 << 32) }, std.sys.Interest.of(.Readable))?
+            w.slots.push(Option.Some { value: move s })
+
+            // Exchange preface + SETTINGS, then finish stream A with flow-controlled output pending.
+            let sid_a: u32 = rt_send_req(mut client, mut cw, "/svc/Early", .None, b"a", false)?
+            RtCtrl.push_rx(cw.view_of())
+            cw.clear()
+            rc_t_reactor_readable<RtInPlaceFinishSvc>(mut w, 0, 1)
+            match w.slots[0] {
+                .Some { value: s1 } => {
+                    assert s1.active_deadlines == 0u64
+                    assert s1.early_pending == 1u64
+                    assert s1.calls.len() == 1u64
+                    assert s1.conn.queued_out(sid_a) > 0u64
+                },
+                .None => assert false,
+            }
+
+            // Open stream B with a deadline (headers only, END_STREAM = false).
+            let sid_b: u32 = rt_open_headers_only(mut client, mut cw, "/svc/QuickFinish", .Some("60S"))?
+            RtCtrl.push_rx(cw.view_of())
+            cw.clear()
+            rc_t_reactor_readable<RtInPlaceFinishSvc>(mut w, 0, 1)
+            match w.slots[0] {
+                .Some { value: s2 } => {
+                    assert s2.active_deadlines == 1u64
+                    assert s2.early_pending == 1u64
+                    assert s2.calls.len() == 2u64
+                },
+                .None => assert false,
+            }
+
+            // Send a single uncompressed envelope on stream B with END_STREAM = false so it takes
+            // on_data_slice's in-place dispatch path and finishes immediately.
+            let tx_before_b: u64 = RtCtrl.tx_copy().len()
+            rt_send_env_data(mut client, mut cw, sid_b, b"b", false)?
+            RtCtrl.push_rx(cw.view_of())
+            cw.clear()
+            rc_t_reactor_readable<RtInPlaceFinishSvc>(mut w, 0, 1)
+            match w.slots[0] {
+                .Some { value: s3 } => {
+                    assert s3.early_pending == 1u64
+                    assert s3.active_deadlines == 0u64
+                    assert s3.calls.len() == 1u64
+                    assert s3.calls[0].id() == sid_a
+                    assert s3.conn.queued_out(sid_a) > 0u64
+                },
+                .None => assert false,
+            }
+            let tx_after_b = RtCtrl.tx_copy()
+            let wire_b = tx_after_b.view_of()[tx_before_b..]
+            assert rt_saw_reset_for(wire_b, sid_b)
+            assert !rt_saw_reset_for(wire_b, sid_a)
+
+            // Drain stream A via WINDOW_UPDATE; early_pending must drop to 0 and reset A.
+            let tx_before_a: u64 = tx_after_b.len()
+            rt_frame_hdr(mut cw, 8u8, 0u8, sid_a, 4u64)
+            cw.push_u32_be(1024u32)
+            RtCtrl.push_rx(cw.view_of())
+            cw.clear()
+            rc_t_reactor_readable<RtInPlaceFinishSvc>(mut w, 0, 1)
+            match w.slots[0] {
+                .Some { value: s4 } => {
+                    assert s4.early_pending == 0u64
+                    assert s4.active_deadlines == 0u64
+                    assert s4.calls.len() == 0u64
+                    assert s4.conn.queued_out(sid_a) == 0u64
+                },
+                .None => assert false,
+            }
+            let tx_after_a = RtCtrl.tx_copy()
+            assert rt_saw_reset_for(tx_after_a.view_of()[tx_before_a..], sid_a)
+            reactor_worker_shutdown<RtInPlaceFinishSvc>(move w)
+        }
+    }
+}
+
+test "in-place DATA finish with queued output and error keeps early_pending and active_deadlines exact" {
+    let cw = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw)
+    rt_frame_hdr(mut cw, 4u8, 0u8, 0u32, 6u64)
+    cw.push_u16_be(4u16)
+    cw.push_u32_be(4u32)
+
+    let s = reactor_slot_new<RtInPlaceFinishSvc>(1u64, 22, RtInPlaceFinishSvc {})
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let poll = std.sys.Poll.open()?
+            let w = ReactorWorker<RtInPlaceFinishSvc> {
+                poll, events: [], slots: [], listener: -1, worker_id: 0, gen_next: 2,
+            }
+            std.sys.Poll.register(mut w.poll, 22, std.sys.Token { raw: (1u64 << 32) }, std.sys.Interest.of(.Readable))?
+            w.slots.push(Option.Some { value: move s })
+
+            let sid_a: u32 = rt_send_req(mut client, mut cw, "/svc/Early", .None, b"a", false)?
+            let sid_b: u32 = rt_open_headers_only(mut client, mut cw, "/svc/Early", .Some("60S"))?
+            let sid_c: u32 = rt_open_headers_only(mut client, mut cw, "/svc/FailFinish", .Some("60S"))?
+            RtCtrl.push_rx(cw.view_of())
+            cw.clear()
+            rc_t_reactor_readable<RtInPlaceFinishSvc>(mut w, 0, 1)
+            match w.slots[0] {
+                .Some { value: s1 } => {
+                    assert s1.early_pending == 1u64
+                    assert s1.active_deadlines == 2u64
+                    assert s1.calls.len() == 3u64
+                },
+                .None => assert false,
+            }
+
+            // Stream B finishes with its own flow-controlled output pending; stream C fails via Status.
+            rt_send_env_data(mut client, mut cw, sid_b, b"b", false)?
+            rt_send_env_data(mut client, mut cw, sid_c, b"c", false)?
+            RtCtrl.push_rx(cw.view_of())
+            cw.clear()
+            rc_t_reactor_readable<RtInPlaceFinishSvc>(mut w, 0, 1)
+            match w.slots[0] {
+                .Some { value: s2 } => {
+                    assert s2.early_pending == 2u64
+                    assert s2.active_deadlines == 0u64
+                    assert s2.calls.len() == 2u64
+                },
+                .None => assert false,
+            }
+
+            // Drain A first, then B; both must be reset and counters reach 0.
+            let tx_before_a: u64 = RtCtrl.tx_copy().len()
+            rt_frame_hdr(mut cw, 8u8, 0u8, sid_a, 4u64)
+            cw.push_u32_be(1024u32)
+            RtCtrl.push_rx(cw.view_of())
+            cw.clear()
+            rc_t_reactor_readable<RtInPlaceFinishSvc>(mut w, 0, 1)
+            match w.slots[0] {
+                .Some { value: s3 } => {
+                    assert s3.early_pending == 1u64
+                    assert s3.active_deadlines == 0u64
+                    assert s3.calls.len() == 1u64
+                    assert s3.calls[0].id() == sid_b
+                },
+                .None => assert false,
+            }
+            let tx_after_a = RtCtrl.tx_copy()
+            assert rt_saw_reset_for(tx_after_a.view_of()[tx_before_a..], sid_a)
+
+            let tx_before_b: u64 = tx_after_a.len()
+            rt_frame_hdr(mut cw, 8u8, 0u8, sid_b, 4u64)
+            cw.push_u32_be(1024u32)
+            RtCtrl.push_rx(cw.view_of())
+            cw.clear()
+            rc_t_reactor_readable<RtInPlaceFinishSvc>(mut w, 0, 1)
+            match w.slots[0] {
+                .Some { value: s4 } => {
+                    assert s4.early_pending == 0u64
+                    assert s4.active_deadlines == 0u64
+                    assert s4.calls.len() == 0u64
+                },
+                .None => assert false,
+            }
+            let tx_after_b = RtCtrl.tx_copy()
+            assert rt_saw_reset_for(tx_after_b.view_of()[tx_before_b..], sid_b)
+            reactor_worker_shutdown<RtInPlaceFinishSvc>(move w)
+        }
+    }
+}
+// ---------------------------------------------------------------------------
+// Target-only acceptor wake & EMFILE backoff / bounded re-arm tests
+// ---------------------------------------------------------------------------
+
+priv const RC_ACC_TEST_LISTENER: i32 = 42
+
+priv struct RcAccScript {
+    now_ns: u64 = 1_000u64
+    accept_queue: Vec<i32> = [] // >= 0: accepted fd; < 0: -errno
+    accept_calls: u64 = 0
+    reg_fail_left: u64 = 0
+    reg_fail_code: i32 = 0
+    reg_attempts: u64 = 0
+    dereg_fail_left: u64 = 0
+    dereg_fail_code: i32 = 0
+    dereg_attempts: u64 = 0
+    sleep_advances: bool = true
+    sleeps: Vec<u64> = []
+    waits: u64 = 0
+    wait_fail_at: u64 = 0
+    wait_emit_listener: Vec<bool> = []
+    wait_advance_ns: Vec<u64> = []
+    wait_timeouts: Vec<Option<u64>> = []
+    wait_listener_armed: Vec<bool> = []
+    watch_pollers: Vec<std.sys.Poller> = []
+    wake_snaps: Vec<Vec<u64>> = []
+    closed_fds: Vec<i32> = []
+}
+
+priv shareable service RcAccCtl {
+    fn now() -> u64;
+    fn set_now(ns: u64);
+    fn on_sleep(ns: i64);
+    fn set_sleep_advances(v: bool);
+    fn take_sleeps() -> Vec<u64>;
+    fn accept_next() -> std.Result<i32, std.sys.IoError>;
+    fn on_register() -> i32;
+    fn on_deregister() -> i32;
+    fn on_wait(timeout_ns: Option<u64>, armed: bool) -> (bool, bool); // (fail_now, emit_listener)
+    fn on_close(fd: i32);
+    fn push_accept(v: i32);
+    fn set_reg_fail(code: i32, count: u64);
+    fn reset_reg_attempts();
+    fn reg_attempts() -> u64;
+    fn set_dereg_fail(code: i32, count: u64);
+    fn reset_dereg_attempts();
+    fn dereg_attempts() -> u64;
+    fn push_wait(emit_listener: bool, advance_ns: u64);
+    fn set_wait_fail_at(n: u64);
+    fn watch_poller(move p: std.sys.Poller);
+    fn take_snaps() -> Vec<Vec<u64>>;
+    fn take_timeouts() -> Vec<Option<u64>>;
+    fn take_armed() -> Vec<bool>;
+    fn accept_calls() -> u64;
+    fn take_watched() -> Vec<std.sys.Poller>;
+    fn take_closed_fds() -> Vec<i32>;
+}
+
+priv layer RcAccCtlMem(): RcAccCtl {
+    let box: std.sync.Shared<std.sync.Mutex<RcAccScript>> = std.sync.Shared.new_mutex<RcAccScript>(RcAccScript {})
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex<RcAccScript, u64>(box, |mut st: RcAccScript| -> u64 { st.now_ns })
+    }
+    fn set_now(ns: u64) {
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| { st.now_ns = ns })
+    }
+    fn on_sleep(ns: i64) {
+        if ns <= 0 { return }
+        let span: u64 = ns.to_u64()
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| {
+            st.sleeps.push(span)
+            if st.sleep_advances {
+                st.now_ns = rc_saturating_add(st.now_ns, span)
+            }
+        })
+    }
+    fn set_sleep_advances(v: bool) {
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| { st.sleep_advances = v })
+    }
+    fn take_sleeps() -> Vec<u64> {
+        let out: Vec<u64> = []
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| {
+            for i in 0..st.sleeps.len() { out.push(st.sleeps[i]) }
+            st.sleeps.clear()
+        })
+        out
+    }
+    fn accept_next() -> std.Result<i32, std.sys.IoError> {
+        let code: i32 = -std.os.EAGAIN
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| {
+            st.accept_calls += 1
+            if st.accept_queue.len() > 0 {
+                let first: i32 = st.accept_queue.remove(0u64) catch { NotFound { .. } => -std.os.EAGAIN }
+                code = first
+            }
+        })
+        if code >= 0 { .Ok(code) } else { .Err(std.sys.io_of(-code, "accept")) }
+    }
+    fn on_register() -> i32 {
+        std.sync.Shared.with_mutex<RcAccScript, i32>(box, |mut st: RcAccScript| -> i32 {
+            st.reg_attempts += 1
+            if st.reg_fail_left > 0 {
+                st.reg_fail_left -= 1
+                st.reg_fail_code
+            } else {
+                0i32
+            }
+        })
+    }
+    fn on_deregister() -> i32 {
+        std.sync.Shared.with_mutex<RcAccScript, i32>(box, |mut st: RcAccScript| -> i32 {
+            st.dereg_attempts += 1
+            if st.dereg_fail_left > 0 {
+                st.dereg_fail_left -= 1
+                st.dereg_fail_code
+            } else {
+                0i32
+            }
+        })
+    }
+    fn on_wait(timeout_ns: Option<u64>, armed: bool) -> (bool, bool) {
+        std.sync.Shared.with_mutex<RcAccScript, (bool, bool)>(box, |mut st: RcAccScript| -> (bool, bool) {
+            st.waits += 1
+            st.wait_timeouts.push(timeout_ns)
+            st.wait_listener_armed.push(armed)
+            let snap: Vec<u64> = []
+            for i in 0..st.watch_pollers.len() {
+                snap.push(std.sys.test_poll_wake_signals(st.watch_pollers[i]))
+            }
+            st.wake_snaps.push(move snap)
+            let emit: bool = if st.wait_emit_listener.len() > 0 {
+                st.wait_emit_listener.remove(0u64) catch { NotFound { .. } => false }
+            } else {
+                false
+            }
+            let adv: u64 = if st.wait_advance_ns.len() > 0 {
+                st.wait_advance_ns.remove(0u64) catch { NotFound { .. } => 0u64 }
+            } else {
+                0u64
+            }
+            st.now_ns += adv
+            let fail_now: bool = st.wait_fail_at > 0 && st.waits >= st.wait_fail_at
+            (fail_now, emit)
+        })
+    }
+    fn on_close(fd: i32) {
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| { st.closed_fds.push(fd) })
+    }
+    fn push_accept(v: i32) {
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| { st.accept_queue.push(v) })
+    }
+    fn set_reg_fail(code: i32, count: u64) {
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| {
+            st.reg_fail_code = code
+            st.reg_fail_left = count
+        })
+    }
+    fn reset_reg_attempts() {
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| { st.reg_attempts = 0 })
+    }
+    fn reg_attempts() -> u64 {
+        std.sync.Shared.with_mutex<RcAccScript, u64>(box, |mut st: RcAccScript| -> u64 { st.reg_attempts })
+    }
+    fn set_dereg_fail(code: i32, count: u64) {
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| {
+            st.dereg_fail_code = code
+            st.dereg_fail_left = count
+        })
+    }
+    fn reset_dereg_attempts() {
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| { st.dereg_attempts = 0 })
+    }
+    fn dereg_attempts() -> u64 {
+        std.sync.Shared.with_mutex<RcAccScript, u64>(box, |mut st: RcAccScript| -> u64 { st.dereg_attempts })
+    }
+    fn push_wait(emit_listener: bool, advance_ns: u64) {
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| {
+            st.wait_emit_listener.push(emit_listener)
+            st.wait_advance_ns.push(advance_ns)
+        })
+    }
+    fn set_wait_fail_at(n: u64) {
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| { st.wait_fail_at = n })
+    }
+    fn watch_poller(move p: std.sys.Poller) {
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| { st.watch_pollers.push(move p) })
+    }
+    fn take_closed_fds() -> Vec<i32> {
+        let out: Vec<i32> = []
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| {
+            for i in 0..st.closed_fds.len() { out.push(st.closed_fds[i]) }
+            st.closed_fds.clear()
+        })
+        out
+    }
+    fn take_snaps() -> Vec<Vec<u64>> {
+        let out: Vec<Vec<u64>> = []
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| {
+            for i in 0..st.wake_snaps.len() {
+                let row: Vec<u64> = []
+                for j in 0..st.wake_snaps[i].len() { row.push(st.wake_snaps[i][j]) }
+                out.push(move row)
+            }
+        })
+        out
+    }
+    fn take_timeouts() -> Vec<Option<u64>> {
+        let out: Vec<Option<u64>> = []
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| {
+            for i in 0..st.wait_timeouts.len() { out.push(st.wait_timeouts[i]) }
+        })
+        out
+    }
+    fn take_armed() -> Vec<bool> {
+        let out: Vec<bool> = []
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| {
+            for i in 0..st.wait_listener_armed.len() { out.push(st.wait_listener_armed[i]) }
+        })
+        out
+    }
+    fn accept_calls() -> u64 {
+        std.sync.Shared.with_mutex<RcAccScript, u64>(box, |mut st: RcAccScript| -> u64 { st.accept_calls })
+    }
+    fn take_watched() -> Vec<std.sys.Poller> {
+        let ps: Vec<std.sys.Poller> = []
+        std.sync.Shared.with_mutex<RcAccScript, ()>(box, |mut st: RcAccScript| {
+            while st.watch_pollers.len() > 0 {
+                let got: Option<std.sys.Poller> = try {
+                    Option.Some { value: st.watch_pollers.remove(0u64)? }
+                } catch { NotFound { .. } => Option.None }
+                match got {
+                    .Some { value: p } => ps.push(move p),
+                    .None => break,
+                }
+            }
+        })
+        ps
+    }
+}
+
+priv layer RcAccNet: std.sys.Net needs { RcAccCtl } {
+    fn socket(_family: std.sys.IpFamily, _k: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(RC_ACC_TEST_LISTENER) }
+    fn listen(_a: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(RC_ACC_TEST_LISTENER) }
+    fn accept(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EAGAIN, "eagain") }
+    fn accept_nonblocking(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        match RcAccCtl.accept_next() {
+            .Ok { value: fd } => std.os.from_raw(fd),
+            .Err { error } => fail error,
+        }
+    }
+    fn connect(_a: std.sys.SocketAddr, _t: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EAGAIN, "eagain") }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io_of(std.os.EAGAIN, "eagain") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EAGAIN, "eagain") }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 1234u16 }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { () }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if from < tx.len() { tx.len() - from } else { 0u64 }
+    }
+    fn send_vectored2(_fd: std.os.Fd, a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { a.len() }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _off: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { Option.None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { Option.None }
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _spare: u64) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.EAGAIN, "eagain") }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { () }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { bytes.len() }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0u64 }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        RcAccCtl.on_close(std.os.into_raw(move fd))
+    }
+}
+
+priv layer RcAccClock: std.sys.Clock needs { RcAccCtl } {
+    fn now() -> u64 { RcAccCtl.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { RcAccCtl.on_sleep(d.ns) }
+}
+
+priv layer RcAccPoll: std.sys.Poll needs { RcAccCtl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.open()? }
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        let code: i32 = RcAccCtl.on_register()
+        if code != 0i32 { fail std.sys.io_of(code, "register") }
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        let code: i32 = RcAccCtl.on_deregister()
+        if code != 0i32 { fail std.sys.io_of(code, "deregister") }
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        let armed: bool = std.sys.test_poll_registered(p, RC_ACC_TEST_LISTENER)
+        let (fail_now, emit) = RcAccCtl.on_wait(timeout_ns, armed)
+        if fail_now { fail std.sys.io(std.sys.IoKind.Invalid, "script done") }
+        if emit {
+            out.push(std.sys.PollEvent { token: std.sys.Token { raw: RC_LISTENER_TOKEN }, readable: true, writable: false, error: false, hangup: false })
+            1u64
+        } else {
+            0u64
+        }
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? }
+    }
+}
+
+priv fn rc_acc_send_wake(ch: std.sync.Channel<RcWorkerWake>, worker_id: u64, move wake: std.sys.Waker) {
+    match ch.send(RcWorkerWake { worker_id, wake: move wake }) {
+        .Ok(_) => (),
+        .Err(err) => {
+            match move err {
+                .Full(item) => { let RcWorkerWake { wake: w, .. } = move item; w.release() },
+                .Closed(item) => { let RcWorkerWake { wake: w, .. } = move item; w.release() },
+            }
+            assert false
+        },
+    }
+}
+
+priv fn rc_acc_close_watched() needs { RcAccCtl, std.sys.Poll } {
+    let ps = RcAccCtl.take_watched()
+    for i in 0..ps.len() {
+        std.sys.Poll.close(mut ps[i]) ?? ()
+    }
+}
+
+test "rc_accept_classify and rc_is_transient_rearm_error match http reactor semantics" {
+    assert rc_accept_classify(std.sys.io_of(std.os.EAGAIN, "")) == RcAcceptErr.Empty
+    assert rc_accept_classify(std.sys.io(std.sys.IoKind.WouldBlock, "")) == RcAcceptErr.Empty
+    assert rc_accept_classify(std.sys.io_of(std.os.EINTR, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io_of(std.os.ECONNABORTED, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io_of(std.os.EPROTO, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io_of(std.os.ECONNRESET, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io_of(std.os.EINVAL, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io_of(std.os.ENETUNREACH, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io_of(std.os.EHOSTUNREACH, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io_of(std.os.ENOPROTOOPT, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io_of(std.os.ETIMEDOUT, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io_of(std.os.ENOTSUP, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io_of(std.os.EIO, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io(std.sys.IoKind.Denied, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io(std.sys.IoKind.Other { code: 112i32 }, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io(std.sys.IoKind.Other { code: 64i32 }, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io(std.sys.IoKind.Other { code: 9999i32 }, "")) == RcAcceptErr.Retry
+    assert rc_accept_classify(std.sys.io_of(std.os.EMFILE, "")) == RcAcceptErr.Starved
+    assert rc_accept_classify(std.sys.io_of(std.os.ENFILE, "")) == RcAcceptErr.Starved
+    assert rc_accept_classify(std.sys.io_of(std.os.ENOBUFS, "")) == RcAcceptErr.Starved
+    assert rc_accept_classify(std.sys.io_of(std.os.ENOMEM, "")) == RcAcceptErr.Starved
+    assert rc_accept_classify(std.sys.io_of(std.os.EBADF, "")) == RcAcceptErr.Failed
+    assert rc_accept_classify(std.sys.io_of(std.os.ENOTSOCK, "")) == RcAcceptErr.Failed
+    assert rc_accept_classify(std.sys.io_of(std.os.ENOSYS, "")) == RcAcceptErr.Failed
+
+    assert rc_is_transient_rearm_error(std.sys.io_of(std.os.ENOMEM, ""))
+    assert rc_is_transient_rearm_error(std.sys.io_of(std.os.ENOSPC, ""))
+    assert rc_is_transient_rearm_error(std.sys.io_of(std.os.ENOBUFS, ""))
+    assert rc_is_transient_rearm_error(std.sys.io_of(std.os.EMFILE, ""))
+    assert rc_is_transient_rearm_error(std.sys.io_of(std.os.ENFILE, ""))
+    assert rc_is_transient_rearm_error(std.sys.io_of(std.os.EAGAIN, ""))
+    assert rc_is_transient_rearm_error(std.sys.io_of(std.os.EINTR, ""))
+    assert !rc_is_transient_rearm_error(std.sys.io_of(std.os.EBADF, ""))
+    assert !rc_is_transient_rearm_error(std.sys.io_of(std.os.EINVAL, ""))
+    assert !rc_is_transient_rearm_error(std.sys.io_of(std.os.EPERM, ""))
+    assert !rc_is_transient_rearm_error(std.sys.io_of(std.os.EIO, ""))
+}
+
+test "rc_accept_pause and rc_accept_prepare bound retries, ignore early wakeups, saturate, and fail permanent errors" {
+    provide { RcAccCtlMem } {
+        provide { RcAccClock, RcAccPoll } {
+            // 1. Transient re-arm failures are bounded by RC_MAX_REARM_RETRIES and ignore early wakeups.
+            let poll = std.sys.Poll.open()?
+            std.sys.Poll.register(mut poll, RC_ACC_TEST_LISTENER, std.sys.Token { raw: RC_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+            RcAccCtl.reset_reg_attempts()
+            let st: RcAcceptState = RcAcceptState {}
+            rc_accept_pause(mut st, mut poll, RC_ACC_TEST_LISTENER, 100u64)?
+            assert !st.armed && st.rearm_failures == 0u64
+            assert st.paused_until == Option.Some(100u64 + RC_ACCEPT_BACKOFF_NS)
+            assert !std.sys.test_poll_registered(poll, RC_ACC_TEST_LISTENER)
+
+            // Early wakeup does not attempt re-arm or burn retry budget.
+            let rem0 = rc_accept_prepare(mut st, mut poll, RC_ACC_TEST_LISTENER, 100u64 + 40_000_000u64)?
+            assert rem0 == Option.Some(RC_ACCEPT_BACKOFF_NS - 40_000_000u64)
+            assert RcAccCtl.reg_attempts() == 0u64 && st.rearm_failures == 0u64
+
+            RcAccCtl.set_reg_fail(std.os.ENOMEM, RC_MAX_REARM_RETRIES + 2u64)
+            let t: u64 = 100u64 + RC_ACCEPT_BACKOFF_NS
+            for i in 0..(RC_MAX_REARM_RETRIES - 1u64) {
+                let rem = rc_accept_prepare(mut st, mut poll, RC_ACC_TEST_LISTENER, t)?
+                assert rem == Option.Some(RC_ACCEPT_BACKOFF_NS)
+                assert !st.armed && st.rearm_failures == i + 1u64
+                // Early wakeup mid-backoff leaves failure count unchanged.
+                let rem_early = rc_accept_prepare(mut st, mut poll, RC_ACC_TEST_LISTENER, t + 1u64)?
+                assert rem_early == Option.Some(RC_ACCEPT_BACKOFF_NS - 1u64)
+                assert st.rearm_failures == i + 1u64
+                t += RC_ACCEPT_BACKOFF_NS
+            }
+            let code: i32 = try {
+                let _ = rc_accept_prepare(mut st, mut poll, RC_ACC_TEST_LISTENER, t)?
+                0i32
+            } catch { err => http.errno_of(err) }
+            assert code == std.os.ENOMEM && !st.armed && st.rearm_failures == RC_MAX_REARM_RETRIES
+            assert st.paused_until == Option.Some(t + RC_ACCEPT_BACKOFF_NS)
+            assert RcAccCtl.reg_attempts() == RC_MAX_REARM_RETRIES
+            std.sys.Poll.close(mut poll) ?? ()
+
+            // 2. Permanent errors (EBADF, EINVAL) fail immediately on attempt 1.
+            let perm: Vec<i32> = [std.os.EBADF, std.os.EINVAL]
+            for expected in perm {
+                let p2 = std.sys.Poll.open()?
+                let st2: RcAcceptState = RcAcceptState { armed: false }
+                RcAccCtl.reset_reg_attempts()
+                RcAccCtl.set_reg_fail(expected, 10u64)
+                let got: i32 = try {
+                    let _ = rc_accept_prepare(mut st2, mut p2, RC_ACC_TEST_LISTENER, 500u64)?
+                    0i32
+                } catch { err => http.errno_of(err) }
+                assert got == expected && !st2.armed
+                assert RcAccCtl.reg_attempts() == 1u64 && st2.rearm_failures == RC_MAX_REARM_RETRIES
+                assert st2.paused_until == Option.Some(500u64 + RC_ACCEPT_BACKOFF_NS)
+                std.sys.Poll.close(mut p2) ?? ()
+            }
+
+            // 3. Recovery before exhaustion re-arms and clears failure counter.
+            let p3 = std.sys.Poll.open()?
+            let st3: RcAcceptState = RcAcceptState { armed: false }
+            RcAccCtl.reset_reg_attempts()
+            RcAccCtl.set_reg_fail(std.os.EMFILE, RC_MAX_REARM_RETRIES - 1u64)
+            let t3: u64 = 0u64
+            for _i in 0..(RC_MAX_REARM_RETRIES - 1u64) {
+                let _ = rc_accept_prepare(mut st3, mut p3, RC_ACC_TEST_LISTENER, t3)?
+                t3 += RC_ACCEPT_BACKOFF_NS
+            }
+            let ok_rem = rc_accept_prepare(mut st3, mut p3, RC_ACC_TEST_LISTENER, t3)?
+            assert ok_rem is Option.None && st3.armed && st3.rearm_failures == 0u64 && st3.paused_until is Option.None
+            assert std.sys.test_poll_registered(p3, RC_ACC_TEST_LISTENER)
+            std.sys.Poll.close(mut p3) ?? ()
+
+            // 4. Transient failed deregister keeps armed true, increments counter, avoids duplicate
+            //    register on expiry, and sleeps remaining backoff instead of tight-polling.
+            let p4 = std.sys.Poll.open()?
+            RcAccCtl.set_reg_fail(0i32, 0u64)
+            std.sys.Poll.register(mut p4, RC_ACC_TEST_LISTENER, std.sys.Token { raw: RC_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+            RcAccCtl.set_now(50u64)
+            RcAccCtl.set_sleep_advances(true)
+            let _ = RcAccCtl.take_sleeps()
+            RcAccCtl.set_dereg_fail(std.os.ENOMEM, 1u64)
+            RcAccCtl.set_reg_fail(std.os.EBADF, 5u64)
+            RcAccCtl.reset_reg_attempts()
+            let st4: RcAcceptState = RcAcceptState {}
+            rc_accept_pause(mut st4, mut p4, RC_ACC_TEST_LISTENER, 50u64)?
+            assert st4.armed && st4.rearm_failures == 1u64
+            assert st4.paused_until == Option.Some(50u64 + RC_ACCEPT_BACKOFF_NS)
+            let done4 = rc_accept_prepare(mut st4, mut p4, RC_ACC_TEST_LISTENER, 50u64)?
+            assert done4 is Option.None && st4.armed && st4.paused_until is Option.None
+            assert st4.rearm_failures == 1u64 && RcAccCtl.now() == 50u64 + RC_ACCEPT_BACKOFF_NS
+            let sleeps4 = RcAccCtl.take_sleeps()
+            assert sleeps4.len() == 1u64 && sleeps4[0] == RC_ACCEPT_BACKOFF_NS
+            assert RcAccCtl.reg_attempts() == 0u64
+            // A subsequent pause whose deregister succeeds clears armed and rearm_failures.
+            rc_accept_pause(mut st4, mut p4, RC_ACC_TEST_LISTENER, RcAccCtl.now())?
+            assert !st4.armed && st4.rearm_failures == 0u64
+            RcAccCtl.set_reg_fail(0i32, 0u64)
+            std.sys.Poll.close(mut p4) ?? ()
+
+            // 5. Saturation near std.u64.MAX does not overflow.
+            let p5 = std.sys.Poll.open()?
+            let st5: RcAcceptState = RcAcceptState { armed: false }
+            rc_accept_pause(mut st5, mut p5, RC_ACC_TEST_LISTENER, std.u64.MAX - 10u64)?
+            assert st5.paused_until == Option.Some(std.u64.MAX)
+            let sat_rem = rc_accept_prepare(mut st5, mut p5, RC_ACC_TEST_LISTENER, std.u64.MAX - 10u64)?
+            assert sat_rem == Option.Some(10u64)
+            std.sys.Poll.close(mut p5) ?? ()
+
+            // 6. Permanent deregister errors (EBADF, EINVAL) fail immediately on attempt 1.
+            let perm_d: Vec<i32> = [std.os.EBADF, std.os.EINVAL]
+            for expected in perm_d {
+                let p6 = std.sys.Poll.open()?
+                std.sys.Poll.register(mut p6, RC_ACC_TEST_LISTENER, std.sys.Token { raw: RC_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+                RcAccCtl.reset_dereg_attempts()
+                RcAccCtl.set_dereg_fail(expected, 10u64)
+                let st6: RcAcceptState = RcAcceptState {}
+                let got6: i32 = try {
+                    rc_accept_pause(mut st6, mut p6, RC_ACC_TEST_LISTENER, 500u64)?
+                    0i32
+                } catch { err => http.errno_of(err) }
+                assert got6 == expected && st6.armed && st6.rearm_failures == RC_MAX_REARM_RETRIES
+                assert RcAccCtl.dereg_attempts() == 1u64
+                RcAccCtl.set_dereg_fail(0i32, 0u64)
+                std.sys.Poll.close(mut p6) ?? ()
+            }
+
+            // 7. Non-advancing sleep retries deregister in rc_accept_prepare, disarms on recovery,
+            //    and fails once consecutive failures hit RC_MAX_REARM_RETRIES.
+            let p7 = std.sys.Poll.open()?
+            std.sys.Poll.register(mut p7, RC_ACC_TEST_LISTENER, std.sys.Token { raw: RC_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+            RcAccCtl.set_now(1_000u64)
+            RcAccCtl.set_sleep_advances(false)
+            let _ = RcAccCtl.take_sleeps()
+            RcAccCtl.reset_dereg_attempts()
+            RcAccCtl.set_dereg_fail(std.os.ENOMEM, 1u64)
+            let st7: RcAcceptState = RcAcceptState {}
+            rc_accept_pause(mut st7, mut p7, RC_ACC_TEST_LISTENER, 1_000u64)?
+            assert st7.armed && st7.rearm_failures == 1u64
+            let rem7 = rc_accept_prepare(mut st7, mut p7, RC_ACC_TEST_LISTENER, 1_000u64)?
+            assert !st7.armed && st7.rearm_failures == 0u64 && rem7 == Option.Some(RC_ACCEPT_BACKOFF_NS)
+            assert RcAccCtl.dereg_attempts() == 2u64
+            std.sys.Poll.close(mut p7) ?? ()
+
+            let p8 = std.sys.Poll.open()?
+            std.sys.Poll.register(mut p8, RC_ACC_TEST_LISTENER, std.sys.Token { raw: RC_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+            RcAccCtl.set_now(1_000u64)
+            RcAccCtl.set_sleep_advances(false)
+            let _ = RcAccCtl.take_sleeps()
+            RcAccCtl.reset_dereg_attempts()
+            RcAccCtl.set_dereg_fail(std.os.ENOMEM, RC_MAX_REARM_RETRIES + 2u64)
+            let st8: RcAcceptState = RcAcceptState {}
+            rc_accept_pause(mut st8, mut p8, RC_ACC_TEST_LISTENER, 1_000u64)?
+            for i in 1..(RC_MAX_REARM_RETRIES - 1u64) {
+                let rem8 = rc_accept_prepare(mut st8, mut p8, RC_ACC_TEST_LISTENER, 1_000u64)?
+                assert st8.armed && st8.rearm_failures == i + 1u64 && rem8 == Option.Some(RC_ACCEPT_BACKOFF_NS)
+            }
+            let code8: i32 = try {
+                let _ = rc_accept_prepare(mut st8, mut p8, RC_ACC_TEST_LISTENER, 1_000u64)?
+                0i32
+            } catch { err => http.errno_of(err) }
+            assert code8 == std.os.ENOMEM && st8.armed && st8.rearm_failures == RC_MAX_REARM_RETRIES
+            assert RcAccCtl.dereg_attempts() == RC_MAX_REARM_RETRIES
+            assert RcAccCtl.take_sleeps().len() == RC_MAX_REARM_RETRIES - 1u64
+            RcAccCtl.set_dereg_fail(0i32, 0u64)
+            RcAccCtl.set_sleep_advances(true)
+            std.sys.Poll.close(mut p8) ?? ()
+        }
+    }
+}
+
+test "rc_acceptor_loop wakes only target worker even when wakers register out of order" {
+    provide { RcAccCtlMem } {
+        provide { RcAccNet, RcAccClock, RcAccPoll } {
+            let acceptor = std.sys.Poll.open()?
+            std.sys.Poll.register(mut acceptor, RC_ACC_TEST_LISTENER, std.sys.Token { raw: RC_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+            let p0 = std.sys.Poll.open()?
+            let p1 = std.sys.Poll.open()?
+            let p2 = std.sys.Poll.open()?
+            let ready_ch = std.sync.Channel.new<RcWorkerWake>(0u64)
+            defer { rc_close_wakers(move ready_ch) }
+            // Publish out of order: 2, 0, 1.
+            let w2 = p2.waker(std.sys.WAKE_TOKEN)?
+            rc_acc_send_wake(ready_ch, 2u64, move w2)
+            let w0 = p0.waker(std.sys.WAKE_TOKEN)?
+            rc_acc_send_wake(ready_ch, 0u64, move w0)
+            let w1 = p1.waker(std.sys.WAKE_TOKEN)?
+            rc_acc_send_wake(ready_ch, 1u64, move w1)
+            RcAccCtl.watch_poller(move p0)
+            RcAccCtl.watch_poller(move p1)
+            RcAccCtl.watch_poller(move p2)
+            let inboxes = rc_inboxes_new(3u64)
+            let stop = std.sync.WaitFlag.new()
+            let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+
+            RcAccCtl.push_accept(100)
+            RcAccCtl.push_accept(101)
+            RcAccCtl.push_accept(-std.os.EAGAIN)
+            RcAccCtl.push_wait(true, 0u64)
+            RcAccCtl.push_wait(false, 0u64)
+            RcAccCtl.set_wait_fail_at(2u64)
+
+            let err = rc_acceptor_loop(mut acceptor, RC_ACC_TEST_LISTENER, 3u64, inboxes, ready_ch, stop, root_err)
+            assert err is .Some(_)
+
+            let snaps = RcAccCtl.take_snaps()
+            assert snaps.len() == 2u64
+            // Before accept turn: nobody woken.
+            assert snaps[0][0] == 0u64 && snaps[0][1] == 0u64 && snaps[0][2] == 0u64
+            // After accepting 2 fds (targets 0 and 1): only workers 0 and 1 woken, never worker 2.
+            assert snaps[1][0] == 1u64 && snaps[1][1] == 1u64 && snaps[1][2] == 0u64
+
+            let inbox_ok: bool = std.sync.Shared.with_mutex<Vec<Vec<i32>>, bool>(inboxes, |mut boxes: Vec<Vec<i32>>| -> bool {
+                boxes.len() == 3u64 && boxes[0].len() == 1u64 && boxes[0][0] == 100 &&
+                    boxes[1].len() == 1u64 && boxes[1][0] == 101 && boxes[2].len() == 0u64
+            })
+            assert inbox_ok
+
+            rc_close_inboxes(inboxes)
+            std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move inboxes)
+            std.sync.WaitFlag.close(move stop)
+            let _ = rc_take_root_err(move root_err)
+            rc_acc_close_watched()
+        }
+    }
+}
+
+test "rc_acceptor_loop pauses on EMFILE without spinning, re-arms after backoff, and exits on EBADF" {
+    // 1. EMFILE backoff, early wakeup, re-arm, retryable ECONNABORTED, accept, then EBADF on accept.
+    provide { RcAccCtlMem } {
+        provide { RcAccNet, RcAccClock, RcAccPoll } {
+            let acceptor = std.sys.Poll.open()?
+            std.sys.Poll.register(mut acceptor, RC_ACC_TEST_LISTENER, std.sys.Token { raw: RC_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+            let p0 = std.sys.Poll.open()?
+            let ready_ch = std.sync.Channel.new<RcWorkerWake>(0u64)
+            defer { rc_close_wakers(move ready_ch) }
+            let w0 = p0.waker(std.sys.WAKE_TOKEN)?
+            rc_acc_send_wake(ready_ch, 0u64, move w0)
+            RcAccCtl.watch_poller(move p0)
+            let inboxes = rc_inboxes_new(1u64)
+            let stop = std.sync.WaitFlag.new()
+            let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+
+            RcAccCtl.push_accept(-std.os.EMFILE)
+            RcAccCtl.push_accept(-std.os.ECONNABORTED)
+            RcAccCtl.push_accept(200)
+            RcAccCtl.push_accept(-std.os.EAGAIN)
+            RcAccCtl.push_accept(-std.os.EBADF)
+            RcAccCtl.push_wait(true, 0u64)                                  // wait 1: EMFILE -> pause
+            RcAccCtl.push_wait(true, 40_000_000u64)                         // wait 2: paused, early wakeup at +40ms
+            RcAccCtl.push_wait(false, RC_ACCEPT_BACKOFF_NS - 40_000_000u64) // wait 3: paused, advances to +100ms
+            RcAccCtl.push_wait(true, 0u64)                                  // wait 4: re-armed -> ECONNABORTED, 200, EAGAIN
+            RcAccCtl.push_wait(true, 0u64)                                  // wait 5: EBADF -> fatal exit
+
+            let err = rc_acceptor_loop(mut acceptor, RC_ACC_TEST_LISTENER, 1u64, inboxes, ready_ch, stop, root_err)
+            assert err is .Some(e) && http.errno_of(e) == std.os.EBADF
+            assert RcAccCtl.accept_calls() == 5u64
+            let timeouts = RcAccCtl.take_timeouts()
+            let armed = RcAccCtl.take_armed()
+            assert timeouts.len() == 5u64 && armed.len() == 5u64
+            assert timeouts[0] is Option.None && armed[0]
+            assert timeouts[1] == Option.Some(RC_ACCEPT_BACKOFF_NS) && !armed[1]
+            assert timeouts[2] == Option.Some(RC_ACCEPT_BACKOFF_NS - 40_000_000u64) && !armed[2]
+            assert timeouts[3] is Option.None && armed[3]
+
+            rc_close_inboxes(inboxes)
+            std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move inboxes)
+            std.sync.WaitFlag.close(move stop)
+            let _ = rc_take_root_err(move root_err)
+            rc_acc_close_watched()
+        }
+    }
+    // 2. EBADF during listener re-arm exits immediately after 1 register attempt.
+    provide { RcAccCtlMem } {
+        provide { RcAccNet, RcAccClock, RcAccPoll } {
+            let acceptor = std.sys.Poll.open()?
+            std.sys.Poll.register(mut acceptor, RC_ACC_TEST_LISTENER, std.sys.Token { raw: RC_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+            let p0 = std.sys.Poll.open()?
+            let ready_ch = std.sync.Channel.new<RcWorkerWake>(0u64)
+            defer { rc_close_wakers(move ready_ch) }
+            let w0 = p0.waker(std.sys.WAKE_TOKEN)?
+            rc_acc_send_wake(ready_ch, 0u64, move w0)
+            RcAccCtl.watch_poller(move p0)
+            RcAccCtl.reset_reg_attempts()
+            RcAccCtl.set_reg_fail(std.os.EBADF, 10u64)
+            let inboxes = rc_inboxes_new(1u64)
+            let stop = std.sync.WaitFlag.new()
+            let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+
+            RcAccCtl.push_accept(-std.os.EMFILE)
+            RcAccCtl.push_wait(true, 0u64)
+            RcAccCtl.push_wait(false, RC_ACCEPT_BACKOFF_NS)
+
+            let err = rc_acceptor_loop(mut acceptor, RC_ACC_TEST_LISTENER, 1u64, inboxes, ready_ch, stop, root_err)
+            assert err is .Some(e) && http.errno_of(e) == std.os.EBADF
+            assert RcAccCtl.reg_attempts() == 1u64
+
+            rc_close_inboxes(inboxes)
+            std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move inboxes)
+            std.sync.WaitFlag.close(move stop)
+            let _ = rc_take_root_err(move root_err)
+            rc_acc_close_watched()
+        }
+    }
+}
+
+test "run_unary_worker and run_reactor_worker pause on EMFILE and exit on EBADF" {
+    // 1. Unary worker with direct listener: EMFILE -> pause/deregister -> re-arm -> EBADF exit.
+    provide { RcAccCtlMem } {
+        provide { RcAccNet, RcAccClock, RcAccPoll } {
+            let inboxes = rc_inboxes_new(1u64)
+            let wakers = std.sync.Channel.new<RcWorkerWake>(0u64)
+            let stop = std.sync.WaitFlag.new()
+            let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+            let acc_wake: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+            RcAccCtl.push_accept(-std.os.EMFILE)
+            RcAccCtl.push_accept(-std.os.EBADF)
+            RcAccCtl.push_wait(true, 0u64)
+            RcAccCtl.push_wait(true, RC_ACCEPT_BACKOFF_NS)
+            RcAccCtl.push_wait(true, 0u64)
+            let code: i32 = try {
+                run_unary_worker<RtEchoHandler>(0u64, RC_ACC_TEST_LISTENER, inboxes, wakers, stop, root_err, acc_wake, false, |_id: u64| -> RtEchoHandler { RtEchoHandler {} })?
+                0i32
+            } catch { err => http.errno_of(err) }
+            assert code == std.os.EBADF && RcAccCtl.accept_calls() == 2u64
+            let timeouts = RcAccCtl.take_timeouts()
+            let armed = RcAccCtl.take_armed()
+            assert timeouts.len() == 3u64 && timeouts[1] == Option.Some(RC_ACCEPT_BACKOFF_NS) && !armed[1] && armed[2]
+            std.Vec.drain_with<std.sys.Waker>(move acc_wake, |move w: std.sys.Waker| { w.release() })
+            rc_close_inboxes(inboxes)
+            std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move inboxes)
+            rc_close_wakers(move wakers)
+            std.sync.WaitFlag.close(move stop)
+            let _ = rc_take_root_err(move root_err)
+        }
+    }
+    // 2. Generic worker with direct listener: EMFILE -> pause/deregister -> re-arm -> EBADF exit.
+    provide { RcAccCtlMem } {
+        provide { RcAccNet, RcAccClock, RcAccPoll } {
+            let inboxes = rc_inboxes_new(1u64)
+            let wakers = std.sync.Channel.new<RcWorkerWake>(0u64)
+            let stop = std.sync.WaitFlag.new()
+            let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+            let acc_wake: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+            RcAccCtl.push_accept(-std.os.EMFILE)
+            RcAccCtl.push_accept(-std.os.EBADF)
+            RcAccCtl.push_wait(true, 0u64)
+            RcAccCtl.push_wait(true, RC_ACCEPT_BACKOFF_NS)
+            RcAccCtl.push_wait(true, 0u64)
+            let code: i32 = try {
+                run_reactor_worker<RtSvc>(0u64, RC_ACC_TEST_LISTENER, inboxes, wakers, stop, root_err, acc_wake, false, |_id: u64| -> RtSvc { RtSvc {} })?
+                0i32
+            } catch { err => http.errno_of(err) }
+            assert code == std.os.EBADF && RcAccCtl.accept_calls() == 2u64
+            let timeouts = RcAccCtl.take_timeouts()
+            let armed = RcAccCtl.take_armed()
+            assert timeouts.len() == 3u64 && timeouts[1] == Option.Some(RC_ACCEPT_BACKOFF_NS) && !armed[1] && armed[2]
+            std.Vec.drain_with<std.sys.Waker>(move acc_wake, |move w: std.sys.Waker| { w.release() })
+            rc_close_inboxes(inboxes)
+            std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move inboxes)
+            rc_close_wakers(move wakers)
+            std.sync.WaitFlag.close(move stop)
+            let _ = rc_take_root_err(move root_err)
+        }
+    }
+}
+
+test "rc_acceptor_loop continues past transient Linux accept errors and exits on ENOTSOCK" {
+    provide { RcAccCtlMem } {
+        provide { RcAccNet, RcAccClock, RcAccPoll } {
+            let acceptor = std.sys.Poll.open()?
+            std.sys.Poll.register(mut acceptor, RC_ACC_TEST_LISTENER, std.sys.Token { raw: RC_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+            let p0 = std.sys.Poll.open()?
+            let ready_ch = std.sync.Channel.new<RcWorkerWake>(0u64)
+            defer { rc_close_wakers(move ready_ch) }
+            let w0 = p0.waker(std.sys.WAKE_TOKEN)?
+            rc_acc_send_wake(ready_ch, 0u64, move w0)
+            RcAccCtl.watch_poller(move p0)
+            let inboxes = rc_inboxes_new(1u64)
+            let stop = std.sync.WaitFlag.new()
+            let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+
+            RcAccCtl.push_accept(-std.os.ENETUNREACH)
+            RcAccCtl.push_accept(-std.os.EHOSTUNREACH)
+            RcAccCtl.push_accept(-std.os.ENOPROTOOPT)
+            RcAccCtl.push_accept(-std.os.ETIMEDOUT)
+            RcAccCtl.push_accept(-std.os.EPERM)
+            RcAccCtl.push_accept(-9999i32)
+            RcAccCtl.push_accept(301)
+            RcAccCtl.push_accept(-std.os.EAGAIN)
+            RcAccCtl.push_accept(-std.os.ENOTSOCK)
+            RcAccCtl.push_wait(true, 0u64)
+            RcAccCtl.push_wait(true, 0u64)
+
+            let err = rc_acceptor_loop(mut acceptor, RC_ACC_TEST_LISTENER, 1u64, inboxes, ready_ch, stop, root_err)
+            assert err is .Some(e) && http.errno_of(e) == std.os.ENOTSOCK
+            assert RcAccCtl.accept_calls() == 9u64
+            let got_301: bool = std.sync.Shared.with_mutex<Vec<Vec<i32>>, bool>(inboxes, |mut boxes: Vec<Vec<i32>>| -> bool {
+                boxes.len() == 1u64 && boxes[0].len() == 1u64 && boxes[0][0] == 301
+            })
+            assert got_301
+
+            rc_close_inboxes(inboxes)
+            std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move inboxes)
+            std.sync.WaitFlag.close(move stop)
+            let _ = rc_take_root_err(move root_err)
+            rc_acc_close_watched()
+        }
+    }
+}
+
+test "failed listener disarm sleeps backoff and bounds consecutive retries across acceptor and workers" {
+    // 1. rc_acceptor_loop: 7 failed disarms, then recovery resets streak, then 8th consecutive fails.
+    provide { RcAccCtlMem } {
+        provide { RcAccNet, RcAccClock, RcAccPoll } {
+            let acceptor = std.sys.Poll.open()?
+            std.sys.Poll.register(mut acceptor, RC_ACC_TEST_LISTENER, std.sys.Token { raw: RC_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+            let p0 = std.sys.Poll.open()?
+            let ready_ch = std.sync.Channel.new<RcWorkerWake>(0u64)
+            defer { rc_close_wakers(move ready_ch) }
+            let w0 = p0.waker(std.sys.WAKE_TOKEN)?
+            rc_acc_send_wake(ready_ch, 0u64, move w0)
+            RcAccCtl.watch_poller(move p0)
+            RcAccCtl.reset_reg_attempts()
+            RcAccCtl.reset_dereg_attempts()
+            RcAccCtl.set_dereg_fail(std.os.ENOMEM, 32u64)
+            let inboxes = rc_inboxes_new(1u64)
+            let stop = std.sync.WaitFlag.new()
+            let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+
+            for _i in 0..(RC_MAX_REARM_RETRIES - 1u64) {
+                RcAccCtl.push_accept(-std.os.EMFILE)
+                RcAccCtl.push_wait(true, 0u64)
+            }
+            // Healthy accept resets the consecutive failed-disarm counter.
+            RcAccCtl.push_accept(400)
+            RcAccCtl.push_accept(-std.os.EAGAIN)
+            RcAccCtl.push_wait(true, 0u64)
+            for _i in 0..RC_MAX_REARM_RETRIES {
+                RcAccCtl.push_accept(-std.os.EMFILE)
+                RcAccCtl.push_wait(true, 0u64)
+            }
+
+            let err = rc_acceptor_loop(mut acceptor, RC_ACC_TEST_LISTENER, 1u64, inboxes, ready_ch, stop, root_err)
+            assert err is .Some(e) && http.errno_of(e) == std.os.ENOMEM
+            assert RcAccCtl.dereg_attempts() == (RC_MAX_REARM_RETRIES - 1u64) + RC_MAX_REARM_RETRIES
+            assert RcAccCtl.reg_attempts() == 0u64
+            let sleeps = RcAccCtl.take_sleeps()
+            assert sleeps.len() == (RC_MAX_REARM_RETRIES - 1u64) * 2u64
+            for i in 0..sleeps.len() { assert sleeps[i] == RC_ACCEPT_BACKOFF_NS }
+
+            rc_close_inboxes(inboxes)
+            std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move inboxes)
+            std.sync.WaitFlag.close(move stop)
+            let _ = rc_take_root_err(move root_err)
+            rc_acc_close_watched()
+        }
+    }
+    // 2. run_unary_worker: transient disarm failures sleep backoff and exit at RC_MAX_REARM_RETRIES.
+    provide { RcAccCtlMem } {
+        provide { RcAccNet, RcAccClock, RcAccPoll } {
+            let inboxes = rc_inboxes_new(1u64)
+            let wakers = std.sync.Channel.new<RcWorkerWake>(0u64)
+            let stop = std.sync.WaitFlag.new()
+            let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+            let acc_wake: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+            RcAccCtl.set_dereg_fail(std.os.ENOMEM, 16u64)
+            for _i in 0..RC_MAX_REARM_RETRIES {
+                RcAccCtl.push_accept(-std.os.EMFILE)
+                RcAccCtl.push_wait(true, 0u64)
+            }
+            let code: i32 = try {
+                run_unary_worker<RtEchoHandler>(0u64, RC_ACC_TEST_LISTENER, inboxes, wakers, stop, root_err, acc_wake, false, |_id: u64| -> RtEchoHandler { RtEchoHandler {} })?
+                0i32
+            } catch { err => http.errno_of(err) }
+            assert code == std.os.ENOMEM && RcAccCtl.dereg_attempts() == RC_MAX_REARM_RETRIES
+            assert RcAccCtl.reg_attempts() == 1u64
+            let sleeps = RcAccCtl.take_sleeps()
+            assert sleeps.len() == RC_MAX_REARM_RETRIES - 1u64
+            for i in 0..sleeps.len() { assert sleeps[i] == RC_ACCEPT_BACKOFF_NS }
+            std.Vec.drain_with<std.sys.Waker>(move acc_wake, |move w: std.sys.Waker| { w.release() })
+            rc_close_inboxes(inboxes)
+            std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move inboxes)
+            rc_close_wakers(move wakers)
+            std.sync.WaitFlag.close(move stop)
+            let _ = rc_take_root_err(move root_err)
+        }
+    }
+    // 3. run_reactor_worker: permanent EBADF during disarm exits immediately without sleeping.
+    provide { RcAccCtlMem } {
+        provide { RcAccNet, RcAccClock, RcAccPoll } {
+            let inboxes = rc_inboxes_new(1u64)
+            let wakers = std.sync.Channel.new<RcWorkerWake>(0u64)
+            let stop = std.sync.WaitFlag.new()
+            let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+            let acc_wake: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+            RcAccCtl.set_dereg_fail(std.os.EBADF, 4u64)
+            RcAccCtl.push_accept(-std.os.EMFILE)
+            RcAccCtl.push_wait(true, 0u64)
+            let code: i32 = try {
+                run_reactor_worker<RtSvc>(0u64, RC_ACC_TEST_LISTENER, inboxes, wakers, stop, root_err, acc_wake, false, |_id: u64| -> RtSvc { RtSvc {} })?
+                0i32
+            } catch { err => http.errno_of(err) }
+            assert code == std.os.EBADF && RcAccCtl.dereg_attempts() == 1u64
+            assert RcAccCtl.take_sleeps().len() == 0u64
+            std.Vec.drain_with<std.sys.Waker>(move acc_wake, |move w: std.sys.Waker| { w.release() })
+            rc_close_inboxes(inboxes)
+            std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move inboxes)
+            rc_close_wakers(move wakers)
+            std.sync.WaitFlag.close(move stop)
+            let _ = rc_take_root_err(move root_err)
+        }
+    }
+}
+
+test "b451 #40: unary_send_ok_framed rejects truncated response envelope as Internal and keeps serving" {
+    let (client, cw, slot, scratch) = rt_open_pair()?
+    let now: u64 = 0
+    let nv: bool = false
+    // 1. Handler clears out completely (len 0 < 5) on slow path -> Internal, no trap.
+    slot.handler.truncate_out_to = .Some(0u64)
+    let sid1: u32 = rt_send_req(mut client, mut cw, "/svc/TruncClear", .None, b"a", false)?
+    client.send_data(sid1, b"", true, mut cw)?
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+    }
+    slot.input.clear()
+    slot.in_at = 0
+    let d1 = rt_client_drain(mut client, slot.output.view_of(), mut cw)
+    assert d1.status == "13" && d1.data_len == 0 && !d1.saw_reset && !d1.saw_goaway
+    slot.output.clear()
+    slot.out_at = 0
+    cw.clear()
+    // 2. Handler shrinks out below 5 bytes (len 3 < 5) -> Internal, no trap.
+    slot.handler.truncate_out_to = .Some(3u64)
+    let sid2: u32 = rt_send_req(mut client, mut cw, "/svc/TruncShort", .None, b"b", false)?
+    client.send_data(sid2, b"", true, mut cw)?
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+    }
+    slot.input.clear()
+    slot.in_at = 0
+    let d2 = rt_client_drain(mut client, slot.output.view_of(), mut cw)
+    assert d2.status == "13" && d2.data_len == 0 && !d2.saw_reset && !d2.saw_goaway
+    slot.output.clear()
+    slot.out_at = 0
+    cw.clear()
+    // 3. Subsequent normal slow-path request still succeeds (and preserves boundary len 5 for empty reply).
+    slot.handler.truncate_out_to = .None
+    let sid3: u32 = rt_send_req(mut client, mut cw, "/svc/OkAfter", .None, b"hi", false)?
+    client.send_data(sid3, b"", true, mut cw)?
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+    }
+    slot.input.clear()
+    slot.in_at = 0
+    let d3 = rt_client_drain(mut client, slot.output.view_of(), mut cw)
+    assert d3.status == "0" && d3.data_len == 7 && !d3.saw_reset && !d3.saw_goaway
+    slot.output.clear()
+    slot.out_at = 0
+    cw.clear()
+    let sid4: u32 = rt_send_req(mut client, mut cw, "/svc/OkEmpty", .None, b"", false)?
+    client.send_data(sid4, b"", true, mut cw)?
+    slot.input.push_bytes(cw.view_of())
+    cw.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut slot, mut scratch, mut now, mut nv)
+    }
+    let d4 = rt_client_drain(mut client, slot.output.view_of(), mut cw)
+    assert d4.status == "0" && d4.data_len == 5 && slot.handler.calls == 4
+}
+
+test "b451 #68: uring send reports InvalidFd for negative or non-native fd without requeuing" {
+    provide { std.sys.Net.Live } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+            .Some { value: nat } => std.sys.Uring.open(nat),
+            .None => Option.None,
+        }
+        let ring: std.sys.Uring = match move opened {
+            .Some { value: u } => u,
+            .None => return,
+        }
+        defer { std.sys.Uring.close(move ring) }
+        // Negative fd returns InvalidFd (not Full) and preserves buf ownership.
+        let b1 = std.bytes.Bytes.new()
+        b1.push_bytes(b"ping")
+        match http.uring.push_send_once(mut ring, -1, move b1, 0u64, 1u64) {
+            .InvalidFd { buf } => assert buf.len() == 4u64,
+            .Queued => assert false,
+            .Empty { buf: _ } => assert false,
+            .Full { buf: _ } => assert false,
+        }
+        let b2 = std.bytes.Bytes.new()
+        b2.push_bytes(b"pong")
+        match http.uring.push_send_retry(mut ring, -1, move b2, 0u64, 2u64) {
+            .InvalidFd { buf } => assert buf.len() == 4u64,
+            .Queued => assert false,
+            .Empty { buf: _ } => assert false,
+            .Full { buf: _ } => assert false,
+        }
+        // Non-native fd (Net.native_fd == None) returns InvalidFd, reclaims buf, aborts TX, and closes without requeuing.
+        provide { RtCtrlMem } {
+            provide { std.sys.Net = RtNet, std.sys.Clock = RtClock } {
+                let b3 = std.bytes.Bytes.new()
+                b3.push_bytes(b"virt")
+                match http.uring.push_send_once(mut ring, 42, move b3, 0u64, 3u64) {
+                    .InvalidFd { buf } => assert buf.len() == 4u64,
+                    .Queued => assert false,
+                    .Empty { buf: _ } => assert false,
+                    .Full { buf: _ } => assert false,
+                }
+                let slot = unary_slot_new<RtEchoHandler>(1u64, 42, RtEchoHandler {})
+                slot.output.push_bytes(b"hello")
+                let meta = UringSlotMeta {}
+                let free_tx: Vec<std.bytes.Bytes> = []
+                let free_slots: Vec<u64> = []
+                let pending_cancel: Vec<u64> = []
+                let pending_dirty: Vec<u64> = []
+                let total_dl: u64 = 0u64
+                let earliest_dl: u64 = 0u64
+                let accept_backoff: bool = false
+                let gen_next: u64 = 2u64
+                let kick: UrKickSend = ur_try_kick_send<RtEchoHandler>(mut ring, mut slot, mut meta, mut free_tx, 0u64, false)
+                assert kick is .InvalidFd
+                assert meta.tx_aborted && !meta.tx_inflight
+                assert slot.output.len() == 0u64 && slot.out_at == 0u64
+                assert free_tx.len() == 1u64 && free_tx[0].len() == 0u64
+                ur_queue_dirty(mut meta, mut pending_dirty, 0u64)
+                assert pending_dirty.len() == 0u64
+                ur_mark_close<RtEchoHandler>(mut ring, mut pending_cancel, mut pending_dirty, mut slot, mut meta, mut free_tx, mut free_slots, mut total_dl, mut earliest_dl, mut accept_backoff, mut gen_next, 0u64)
+                assert slot.fd == -1 && pending_dirty.len() == 0u64 && RtCtrl.closed_count() == 1u64 && free_slots.len() == 1u64 && free_slots[0] == 0u64
+                // Caller path: ur_expire_all closes an InvalidFd slot instead of requeuing into pending_dirty.
+                let slot2 = unary_slot_new<RtEchoHandler>(3u64, 43, RtEchoHandler {})
+                slot2.active_deadlines = 1u64
+                slot2.output.push_bytes(b"world")
+                let slots: Vec<UnarySlot<RtEchoHandler>> = []
+                slots.push(move slot2)
+                let metas: Vec<UringSlotMeta> = []
+                metas.push(UringSlotMeta {})
+                total_dl = 1u64
+                earliest_dl = 50u64
+                ur_expire_all<RtEchoHandler>(mut ring, mut slots, mut metas, mut free_tx, mut free_slots, mut pending_cancel, mut pending_dirty, mut total_dl, mut earliest_dl, mut accept_backoff, mut gen_next, 100u64)
+                assert slots[0].fd == -1 && pending_dirty.len() == 0u64 && free_tx.len() == 2u64 && RtCtrl.closed_count() == 2u64 && free_slots.len() == 2u64 && free_slots[1] == 0u64
+            }
+        }
+    }
+}
+
+priv struct RtResetSvc {
+    messages: u64 = 0
+    reset_codes: Vec<u32> = []
+    other_cancels: u64 = 0
+}
+
+impl ServerHandler for RtResetSvc {
+    fn start(mut _h: Self, mut _call: ServerCall) fails { Status } { () }
+    fn message(mut h: Self, mut _call: ServerCall, _payload: Vec<u8>) fails { Status } {
+        h.messages += 1
+    }
+    fn half_close(mut _h: Self, mut _call: ServerCall) fails { Status } { () }
+    fn cancel(mut h: Self, mut _call: ServerCall, cause: CancelCause) {
+        match cause {
+            .Reset { code } => h.reset_codes.push(code),
+            _ => h.other_cancels += 1,
+        }
+    }
+}
+
+priv fn rt_scan_stream_frames(wire: [u8], sid: u32) -> (u64, u32, u64) {
+    let at: u64 = 0u64
+    let resets: u64 = 0u64
+    let last_code: u32 = 0u32
+    let non_resets: u64 = 0u64
+    while at + 9u64 <= wire.len {
+        let flen: u64 = (std.bytes.load_u32_be(wire, at) >> 8u32).to_u64()
+        let ftype: u8 = wire[at + 3u64]
+        let fsid: u32 = std.bytes.load_u32_be(wire, at + 5u64) & 0x7fff_ffffu32
+        if at + 9u64 + flen > wire.len { break }
+        if fsid == sid {
+            if ftype == 3u8 && flen == 4u64 {
+                resets += 1u64
+                last_code = std.bytes.load_u32_be(wire, at + 9u64)
+            } else {
+                non_resets += 1u64
+            }
+        }
+        at += 9u64 + flen
+    }
+    (resets, last_code, non_resets)
+}
+
+priv fn rt_open_reset_reactor_pair() -> (http.H2Conn, std.bytes.Bytes, ReactorSlot<RtResetSvc>) fails { http.H2Error } {
+    let cw = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw)
+    let slot = reactor_slot_new<RtResetSvc>(1u64, -1, RtResetSvc {})
+    let at: u64 = 0u64
+    while at < cw.len() {
+        let _ = slot.conn.receive_stream(cw.view_of(), mut at, mut slot.output)?
+    }
+    cw.clear()
+    at = 0u64
+    while at < slot.output.len() {
+        let _ = client.receive_stream(slot.output.view_of(), mut at, mut cw)?
+    }
+    slot.output.clear()
+    at = 0u64
+    while at < cw.len() {
+        let _ = slot.conn.receive_stream(cw.view_of(), mut at, mut slot.output)?
+    }
+    cw.clear()
+    slot.output.clear()
+    (client, cw, slot)
+}
+
+priv fn rt_open_reactor_stream(
+    mut client: http.H2Conn,
+    mut cw: std.bytes.Bytes,
+    mut slot: ReactorSlot<RtResetSvc>,
+    path: str,
+    timeout: Option<str>,
+) -> u32 needs { std.sys.Clock } fails { http.H2Error } {
+    let sid: u32 = rt_open_headers_only(mut client, mut cw, path, timeout)?
+    let at: u64 = 0u64
+    match slot.conn.receive_stream(cw.view_of(), mut at, mut slot.output)? {
+        .Some(ev) => rc_t_reactor_handle_event<RtResetSvc>(mut slot, move ev),
+        .None => assert false,
+    }
+    cw.clear()
+    slot.output.clear()
+    sid
+}
+
+test "reactor DATA paths reset stream and invoke on_reset when release_stream_capacity_lazy fails" {
+    let flow_code: u32 = http.H2Code.FlowControl.to_u32()
+
+    // 1. UnarySlot.on_data_slice
+    let (uc1, ucw1, us1, uscr1) = rt_open_pair()?
+    let now1: u64 = 0u64
+    let nv1: bool = false
+    let u1_bad: u32 = rt_open_headers_only(mut uc1, mut ucw1, "/svc/u", .Some("5S"))?
+    let u1_sib: u32 = rt_open_headers_only(mut uc1, mut ucw1, "/svc/u", .None)?
+    us1.input.push_bytes(ucw1.view_of())
+    ucw1.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut us1, mut uscr1, mut now1, mut nv1)
+    }
+    us1.input.clear()
+    us1.in_at = 0u64
+    us1.output.clear()
+    rt_grpc_env(mut us1.input, b"hi")
+    let u1_len: u64 = us1.input.len()
+    rc_t_unary_on_data_slice<RtEchoHandler>(mut us1, u1_bad, 0u64, u1_len, false, mut uscr1)
+    let uf1 = rt_scan_stream_frames(us1.output.view_of(), u1_bad)
+    assert uf1.0 == 1u64 && uf1.1 == flow_code && uf1.2 == 0u64
+    assert rt_scan_stream_frames(us1.output.view_of(), u1_sib).0 == 0u64
+    assert us1.conn.active() == 1u64 && us1.calls.len() == 1u64 && us1.calls[0].stream == u1_sib
+    assert us1.active_deadlines == 0u64 && us1.handler.calls == 0u64
+
+    // Sibling still finishes cleanly after u1_bad was reset.
+    us1.input.clear()
+    us1.in_at = 0u64
+    us1.output.clear()
+    rt_send_env_data(mut uc1, mut ucw1, u1_sib, b"ok", true)?
+    us1.input.push_bytes(ucw1.view_of())
+    ucw1.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut us1, mut uscr1, mut now1, mut nv1)
+    }
+    let ud1 = rt_client_drain(mut uc1, us1.output.view_of(), mut ucw1)
+    assert ud1.status == "0" && us1.handler.calls == 1u64
+
+    // 2. UnarySlot.on_data_bytes
+    let (uc2, ucw2, us2, uscr2) = rt_open_pair()?
+    let now2: u64 = 0u64
+    let nv2: bool = false
+    let u2_bad: u32 = rt_open_headers_only(mut uc2, mut ucw2, "/svc/u", .Some("5S"))?
+    let u2_sib: u32 = rt_open_headers_only(mut uc2, mut ucw2, "/svc/u", .None)?
+    us2.input.push_bytes(ucw2.view_of())
+    ucw2.clear()
+    provide { std.sys.Clock.Fixed } {
+        assert !unary_slot_parse<RtEchoHandler>(mut us2, mut uscr2, mut now2, mut nv2)
+    }
+    us2.output.clear()
+    let u2_body: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 2u8, 104u8, 105u8]
+    rc_t_unary_on_data_bytes<RtEchoHandler>(mut us2, u2_bad, move u2_body, false, mut uscr2)
+    let uf2 = rt_scan_stream_frames(us2.output.view_of(), u2_bad)
+    assert uf2.0 == 1u64 && uf2.1 == flow_code && uf2.2 == 0u64
+    assert rt_scan_stream_frames(us2.output.view_of(), u2_sib).0 == 0u64
+    assert us2.conn.active() == 1u64 && us2.calls.len() == 1u64 && us2.calls[0].stream == u2_sib
+    assert us2.active_deadlines == 0u64 && us2.handler.calls == 0u64
+
+    // 3. ReactorSlot.on_data_slice
+    let (rc1, rcw1, rs1) = rt_open_reset_reactor_pair()?
+    provide { std.sys.Clock.Fixed } {
+        let r1_bad: u32 = rt_open_reactor_stream(mut rc1, mut rcw1, mut rs1, "/svc/r", .Some("5S"))?
+        let r1_sib: u32 = rt_open_reactor_stream(mut rc1, mut rcw1, mut rs1, "/svc/r", .None)?
+        rs1.input.clear()
+        rt_grpc_env(mut rs1.input, b"hi")
+        let r1_len: u64 = rs1.input.len()
+        reactor_slot_on_data_slice<RtResetSvc>(mut rs1, r1_bad, 0u64, r1_len, false)
+        let rf1 = rt_scan_stream_frames(rs1.output.view_of(), r1_bad)
+        assert rf1.0 == 1u64 && rf1.1 == flow_code && rf1.2 == 0u64
+        assert rt_scan_stream_frames(rs1.output.view_of(), r1_sib).0 == 0u64
+        assert rs1.conn.active() == 1u64 && rs1.calls.len() == 1u64 && rs1.call_ids[0] == r1_sib
+        assert rs1.active_deadlines == 0u64 && rs1.handler.messages == 0u64
+        assert rs1.handler.reset_codes.len() == 1u64 && rs1.handler.reset_codes[0] == flow_code
+        assert rs1.handler.other_cancels == 0u64
+    }
+
+    // 4. ReactorSlot.on_data_view (via handle_event .Data)
+    let (rc2, rcw2, rs2) = rt_open_reset_reactor_pair()?
+    provide { std.sys.Clock.Fixed } {
+        let r2_bad: u32 = rt_open_reactor_stream(mut rc2, mut rcw2, mut rs2, "/svc/r", .Some("5S"))?
+        let r2_sib: u32 = rt_open_reactor_stream(mut rc2, mut rcw2, mut rs2, "/svc/r", .None)?
+        let r2_body: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 2u8, 104u8, 105u8]
+        rc_t_reactor_handle_event<RtResetSvc>(mut rs2, http.H2StreamEvent.Data { stream: r2_bad, bytes: move r2_body, end_stream: false })
+        let rf2 = rt_scan_stream_frames(rs2.output.view_of(), r2_bad)
+        assert rf2.0 == 1u64 && rf2.1 == flow_code && rf2.2 == 0u64
+        assert rt_scan_stream_frames(rs2.output.view_of(), r2_sib).0 == 0u64
+        assert rs2.conn.active() == 1u64 && rs2.calls.len() == 1u64 && rs2.call_ids[0] == r2_sib
+        assert rs2.active_deadlines == 0u64 && rs2.handler.messages == 0u64
+        assert rs2.handler.reset_codes.len() == 1u64 && rs2.handler.reset_codes[0] == flow_code
+        assert rs2.handler.other_cancels == 0u64
+    }
+}
+
+test "rc_inbox_push and rc_inbox_drain update slots in place and rc_acceptor_loop closes out-of-range targets" {
+    let inboxes = rc_inboxes_new(3u64)
+    assert rc_inbox_push(inboxes, 0u64, 11)
+    assert rc_inbox_push(inboxes, 0u64, 12)
+    assert rc_inbox_push(inboxes, 2u64, 21)
+    assert !rc_inbox_push(inboxes, 3u64, 99)
+
+    let got0 = rc_inbox_drain(inboxes, 0u64)
+    assert got0.len() == 2u64 && got0[0] == 12 && got0[1] == 11
+    assert rc_inbox_drain(inboxes, 0u64).len() == 0u64
+    assert rc_inbox_drain(inboxes, 3u64).len() == 0u64
+
+    // Negative fd stops the drain (matching previous pop-until-negative behavior).
+    assert rc_inbox_push(inboxes, 1u64, 30)
+    assert rc_inbox_push(inboxes, 1u64, -1)
+    assert rc_inbox_push(inboxes, 1u64, 31)
+    let got1 = rc_inbox_drain(inboxes, 1u64)
+    assert got1.len() == 1u64 && got1[0] == 31
+
+    // Slot count and sibling slots remain untouched (no remove/insert index shifting).
+    let layout_ok: bool = std.sync.Shared.with_mutex<Vec<Vec<i32>>, bool>(inboxes, |mut boxes: Vec<Vec<i32>>| -> bool {
+        boxes.len() == 3u64 && boxes[0].len() == 0u64 &&
+            boxes[1].len() == 1u64 && boxes[1][0] == 30 &&
+            boxes[2].len() == 1u64 && boxes[2][0] == 21
+    })
+    assert layout_ok
+    provide { RcAccCtlMem } {
+        provide { RcAccNet } { rc_close_inboxes(inboxes) }
+    }
+    std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move inboxes)
+
+    // Acceptor loop with count > inboxes.len() delivers worker 0, closes worker 1's fd, and does not wake worker 1.
+    provide { RcAccCtlMem } {
+        provide { RcAccNet, RcAccClock, RcAccPoll } {
+            let acceptor = std.sys.Poll.open()?
+            std.sys.Poll.register(mut acceptor, RC_ACC_TEST_LISTENER, std.sys.Token { raw: RC_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+            let p0 = std.sys.Poll.open()?
+            let p1 = std.sys.Poll.open()?
+            let ready_ch = std.sync.Channel.new<RcWorkerWake>(0u64)
+            defer { rc_close_wakers(move ready_ch) }
+            let w0 = p0.waker(std.sys.WAKE_TOKEN)?
+            rc_acc_send_wake(ready_ch, 0u64, move w0)
+            let w1 = p1.waker(std.sys.WAKE_TOKEN)?
+            rc_acc_send_wake(ready_ch, 1u64, move w1)
+            RcAccCtl.watch_poller(move p0)
+            RcAccCtl.watch_poller(move p1)
+            let short_inboxes = rc_inboxes_new(1u64)
+            let stop = std.sync.WaitFlag.new()
+            let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+
+            RcAccCtl.push_accept(100)
+            RcAccCtl.push_accept(101)
+            RcAccCtl.push_accept(-std.os.EAGAIN)
+            RcAccCtl.push_wait(true, 0u64)
+            RcAccCtl.push_wait(false, 0u64)
+            RcAccCtl.set_wait_fail_at(2u64)
+
+            let err = rc_acceptor_loop(mut acceptor, RC_ACC_TEST_LISTENER, 2u64, short_inboxes, ready_ch, stop, root_err)
+            assert err is .Some(_)
+
+            let snaps = RcAccCtl.take_snaps()
+            assert snaps.len() == 2u64 && snaps[1][0] == 1u64 && snaps[1][1] == 0u64
+            let closed = RcAccCtl.take_closed_fds()
+            assert closed.len() == 1u64 && closed[0] == 101
+            let short_ok: bool = std.sync.Shared.with_mutex<Vec<Vec<i32>>, bool>(short_inboxes, |mut boxes: Vec<Vec<i32>>| -> bool {
+                boxes.len() == 1u64 && boxes[0].len() == 1u64 && boxes[0][0] == 100
+            })
+            assert short_ok
+
+            rc_close_inboxes(short_inboxes)
+            std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move short_inboxes)
+            std.sync.WaitFlag.close(move stop)
+            let _ = rc_take_root_err(move root_err)
+            rc_acc_close_watched()
+        }
+    }
+}
+
+priv fn rt_push_fill(mut buf: std.bytes.Bytes, count: u64, byte: u8) {
+    let chunk: [u8; 4096] = [byte; 4096]
+    let left: u64 = count
+    while left >= 4096u64 {
+        buf.push_bytes(chunk[0..4096])
+        left -= 4096u64
+    }
+    if left > 0u64 {
+        buf.push_bytes(chunk[0..left])
+    }
+}
+
+@overflow(wrap)
+priv fn rt_seq_byte(seq: u64) -> u8 {
+    ((seq * 131u64 + (seq >> 8u64) * 17u64 + 3u64) & 0xffu64).to_u8()
+}
+
+test "rc_compact_input and ur_swap_out_rx amortize prefix compaction and preserve unread read budget" {
+    // 1. Direct boundary checks: 0, in_at == rem - 1 (deferred), in_at == rem (compacted), drained shrink vs keep.
+    let buf = std.bytes.Bytes.with_capacity(32_768u64)
+    for i in 0u64..1001u64 { buf.push_byte((i & 0xffu64).to_u8()) }
+    let at: u64 = 0u64
+    rc_compact_input(mut buf, mut at, true)
+    assert at == 0u64 && buf.len() == 1001u64
+
+    // 500 consumed vs 501 unread (`in_at == rem - 1`) -> deferred.
+    at = 500u64
+    rc_compact_input(mut buf, mut at, true)
+    assert at == 500u64 && buf.len() == 1001u64 && rc_queued_len(at, buf) == 501u64
+
+    // 501 consumed vs 500 unread (`in_at > rem`) -> compacted.
+    at = 501u64
+    rc_compact_input(mut buf, mut at, true)
+    assert at == 0u64 && buf.len() == 500u64 && buf.view_of()[0] == (501u64 & 0xffu64).to_u8() && buf.view_of()[499] == (1000u64 & 0xffu64).to_u8()
+
+    // Exact midpoint: 250 consumed vs 250 unread (`in_at == rem`) -> compacted.
+    at = 250u64
+    rc_compact_input(mut buf, mut at, true)
+    assert at == 0u64 && buf.len() == 250u64 && buf.view_of()[0] == (751u64 & 0xffu64).to_u8() && buf.view_of()[249] == (1000u64 & 0xffu64).to_u8()
+
+    at = 250u64
+    rc_compact_input(mut buf, mut at, false)
+    assert at == 0u64 && buf.len() == 0u64 && buf.cap() >= 32_768u64
+    for i in 0u64..64u64 { buf.push_byte(i.to_u8()) }
+    at = 64u64
+    rc_compact_input(mut buf, mut at, true)
+    assert at == 0u64 && buf.len() == 0u64 && buf.cap() == 0u64
+
+    // 2. Interleaved consume + append stays bounded (`in_at < rem`) and exercises both deferred and nonempty rebase.
+    //    Use a non-256-aligned tail length and non-periodic byte sequence so a stale head cannot alias after rebase.
+    let ib = std.bytes.Bytes.new()
+    let tail_len: u64 = 16_381u64
+    for i in 0u64..tail_len { ib.push_byte(rt_seq_byte(i)) }
+    let iat: u64 = 0u64
+    let saw_deferred: bool = false
+    let saw_rebased: bool = false
+    let head_seq: u64 = 0u64
+    let write_seq: u64 = tail_len
+    for _step in 0u64..2_000u64 {
+        let prev_at: u64 = iat + 61u64
+        iat = prev_at
+        head_seq += 61u64
+        for _k in 0u64..61u64 {
+            ib.push_byte(rt_seq_byte(write_seq))
+            write_seq += 1u64
+        }
+        rc_compact_input(mut ib, mut iat, true)
+        if iat == prev_at { saw_deferred = true }
+        else if iat == 0u64 { saw_rebased = true }
+        assert iat < rc_queued_len(iat, ib) && rc_queued_len(iat, ib) == tail_len
+        assert ib.view_of()[iat] == rt_seq_byte(head_seq)
+        assert ib.view_of()[iat + tail_len - 1u64] == rt_seq_byte(write_seq - 1u64)
+    }
+    assert saw_deferred && saw_rebased
+
+    // 3. `ur_swap_out_rx` defers compaction when `!swapped_in` and `in_at < rem`, and compacts at `in_at >= rem`.
+    let (_uc, _ucw, us, _uscr) = rt_open_pair()?
+    us.input.clear()
+    for i in 0u64..50_000u64 { us.input.push_byte(rt_seq_byte(i)) }
+    let rbuf = std.bytes.Bytes.with_capacity(RC_READ_BATCH_MAX)
+    us.in_at = 10_000u64
+    ur_swap_out_rx<RtEchoHandler>(mut us, false, mut rbuf)
+    assert us.in_at == 10_000u64 && us.input.len() == 50_000u64
+    us.in_at = 25_000u64
+    ur_swap_out_rx<RtEchoHandler>(mut us, false, mut rbuf)
+    assert us.in_at == 0u64 && us.input.len() == 25_000u64 && us.input.view_of()[0] == rt_seq_byte(25_000u64)
+
+    // 4a. `unary_slot_readable` still reads in a reachable retained-prefix state (`in_at < unread < RC_READ_BATCH_MAX`,
+    //     `in_at + unread >= RC_READ_BATCH_MAX`, `unread > 32_768` so `swapped_in == false`).
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let (_c1, _cw1, s1, scr1) = rt_open_pair()?
+            let prefix_len: u64 = 135_000u64
+            s1.input.clear()
+            rt_push_fill(mut s1.input, prefix_len, 0u8)
+            // 9 * 15_009 = 135_081; plus 9 + 5_000 = 140_090 (> 135_000, total 275_090 > 262_144).
+            for _f in 0u64..9u64 {
+                rt_frame_hdr(mut s1.input, 0x7fu8, 0u8, 0u32, 15_000u64)
+                rt_push_fill(mut s1.input, 15_000u64, 0x11u8)
+            }
+            rt_frame_hdr(mut s1.input, 0x7fu8, 0u8, 0u32, 10_000u64)
+            rt_push_fill(mut s1.input, 5_000u64, 0x22u8)
+            s1.in_at = prefix_len
+            let unread1: u64 = rc_queued_len(s1.in_at, s1.input)
+            assert s1.in_at < unread1 && unread1 == 140_090u64 && s1.input.len() > RC_READ_BATCH_MAX
+            // Complete the partial 10_000-byte frame and follow with a PING so the flushed PING ACK proves recv ran.
+            let extra = std.bytes.Bytes.new()
+            rt_push_fill(mut extra, 5_000u64, 0xa5u8)
+            rt_frame_hdr(mut extra, 6u8, 0u8, 0u32, 8u64)
+            extra.push_bytes(b"12345678")
+            RtCtrl.push_rx(extra.view_of())
+            let rb1 = std.bytes.Bytes.with_capacity(RC_READ_BATCH_MAX)
+            let wb1 = std.bytes.Bytes.with_capacity(RC_WRITE_BUF_CAP)
+            let now: u64 = 0u64
+            let nv: bool = false
+            let out1 = unary_slot_readable<RtEchoHandler>(mut s1, mut scr1, mut rb1, mut wb1, mut now, mut nv)
+            assert !out1.io_failed && !out1.conn_failed
+            assert s1.in_at == 0u64 && s1.input.len() == 0u64
+            let tx1 = RtCtrl.tx_copy()
+            assert tx1.len() == 17u64 && tx1[3] == 6u8 && tx1[4] == 1u8 && tx1[9] == 0x31u8 && tx1[16] == 0x38u8
+        }
+    }
+
+    // 4b. `ur_poll_read_slot` reads exactly the remaining unread budget (sets `hit_cap`, does not over-read excess bytes)
+    //     when `in_at + unread >= RC_READ_BATCH_MAX`.
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let (_c2, _cw2, s2, scr2) = rt_open_pair()?
+            let prefix_len: u64 = 100_000u64
+            s2.input.clear()
+            rt_push_fill(mut s2.input, prefix_len, 0u8)
+            // 17 * 15_009 = 255_153; plus 9 + 6_000 = 261_162 = RC_READ_BATCH_MAX - 982.
+            for _f in 0u64..17u64 {
+                rt_frame_hdr(mut s2.input, 0x7fu8, 0u8, 0u32, 15_000u64)
+                rt_push_fill(mut s2.input, 15_000u64, 0x11u8)
+            }
+            rt_frame_hdr(mut s2.input, 0x7fu8, 0u8, 0u32, 16_000u64)
+            rt_push_fill(mut s2.input, 6_000u64, 0x22u8)
+            s2.in_at = prefix_len
+            let rem_budget: u64 = RC_READ_BATCH_MAX - rc_queued_len(s2.in_at, s2.input)
+            assert s2.in_at < rc_queued_len(s2.in_at, s2.input) && s2.input.len() > RC_READ_BATCH_MAX && rem_budget == 982u64
+            let more = std.bytes.Bytes.new()
+            rt_push_fill(mut more, rem_budget, 0x7bu8)
+            rt_push_fill(mut more, 500u64, 0x99u8)
+            RtCtrl.push_rx(more.view_of())
+            let rb2 = std.bytes.Bytes.with_capacity(RC_READ_BATCH_MAX)
+            let wb2 = std.bytes.Bytes.with_capacity(RC_WRITE_BUF_CAP)
+            let free_tx: Vec<std.bytes.Bytes> = []
+            let td: u64 = 0u64
+            let ed: u64 = 0u64
+            let now: u64 = 0u64
+            let nv: bool = false
+            let (close2, hit2) = ur_poll_read_slot<RtEchoHandler>(mut s2, false, mut free_tx, mut scr2, mut rb2, mut wb2, mut td, mut ed, mut now, mut nv)
+            assert !close2 && hit2
+            assert s2.in_at == 0u64 && s2.input.len() == 0u64
+            // Exactly the 982-byte budget was read; all 500 excess bytes stay queued in `RtCtrl`.
+            let excess = std.bytes.Bytes.new()
+            let left_n: u64 = RtCtrl.recv(mut excess, 1024u64)?
+            assert left_n == 500u64 && excess.view_of()[0] == 0x99u8 && excess.view_of()[499u64] == 0x99u8
+        }
+    }
+
+    // 4c. `ReactorWorker.handle_readable` defers compaction when `in_at < rem` and still reads in a reachable
+    //     retained-prefix state where `in_at + unread >= RC_READ_BATCH_MAX`.
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            let cw = std.bytes.Bytes.new()
+            let cl = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw)
+            let rs = reactor_slot_new<RtSvc>(1u64, 21, RtSvc { early_bytes: 0 })
+            rs.input.push_bytes(cw.view_of())
+            cw.clear()
+            let hat: u64 = 0u64
+            loop {
+                if hat >= rs.input.len() { break }
+                let ev_o = rs.conn.receive_stream(rs.input.view_of(), mut hat, mut rs.output)?
+                let .Some(ev) = move ev_o else { break }
+                rc_t_reactor_handle_event<RtSvc>(mut rs, move ev)
+            }
+            rs.input.clear()
+            rs.output.clear()
+            // Emit one complete HEADERS frame (returns an event so the outer loop stops before `has_complete_frame`
+            // pulls the trailing incomplete frame into `H2Conn.frame`), followed by a 10_009-byte incomplete frame.
+            let _sid = rt_send_req(mut cl, mut cw, "/svc/Ping", .None, b"", false)?
+            let hdr_len: u64 = cw.len()
+            assert hdr_len > 0u64 && hdr_len < 10_009u64
+            rs.input.push_bytes(cw.view_of())
+            cw.clear()
+            rt_frame_hdr(mut rs.input, 0x7fu8, 0u8, 0u32, 16_000u64)
+            rt_push_fill(mut rs.input, 10_000u64, 0x44u8)
+            rs.in_at = 0u64
+
+            let poll = std.sys.Poll.open()?
+            let w = ReactorWorker<RtSvc> {
+                poll, events: [], slots: [], listener: -1, worker_id: 0, gen_next: 2,
+            }
+            std.sys.Poll.register(mut w.poll, 21, std.sys.Token { raw: (1u64 << 32) }, std.sys.Interest.of(.Readable))?
+            w.slots.push(Option.Some { value: move rs })
+            rc_t_reactor_readable<RtSvc>(mut w, 0, 1)
+            match w.slots[0] {
+                .Some { value: s_mid } => {
+                    assert s_mid.in_at == hdr_len && s_mid.input.len() == hdr_len + 10_009u64
+                },
+                .None => assert false,
+            }
+
+            // Reachable retained-prefix state: `in_at = 135_000 < unread = 140_090` (`len = 275_090 > RC_READ_BATCH_MAX`).
+            let taken: Option<ReactorSlot<RtSvc>> = rc_take<ReactorSlot<RtSvc>>(mut w.slots[0])
+            let .Some(s_cap) = move taken else { assert false; reactor_worker_shutdown<RtSvc>(move w); return }
+            s_cap.input.clear()
+            rt_push_fill(mut s_cap.input, 135_000u64, 0u8)
+            for _f in 0u64..9u64 {
+                rt_frame_hdr(mut s_cap.input, 0x7fu8, 0u8, 0u32, 15_000u64)
+                rt_push_fill(mut s_cap.input, 15_000u64, 0x11u8)
+            }
+            rt_frame_hdr(mut s_cap.input, 0x7fu8, 0u8, 0u32, 10_000u64)
+            rt_push_fill(mut s_cap.input, 5_000u64, 0x55u8)
+            s_cap.in_at = 135_000u64
+            w.slots[0] = Option.Some { value: move s_cap }
+            let fin = std.bytes.Bytes.new()
+            rt_push_fill(mut fin, 5_000u64, 0x66u8)
+            rt_frame_hdr(mut fin, 6u8, 0u8, 0u32, 8u64)
+            fin.push_bytes(b"abcdefgh")
+            RtCtrl.push_rx(fin.view_of())
+            rc_t_reactor_readable<RtSvc>(mut w, 0, 1)
+            match w.slots[0] {
+                .Some { value: s_end } => {
+                    assert s_end.in_at == 0u64 && s_end.input.len() == 0u64
+                },
+                .None => assert false,
+            }
+            let tx3 = RtCtrl.tx_copy()
+            assert tx3.len() == 17u64 && tx3[3] == 6u8 && tx3[4] == 1u8 && tx3[9] == 0x61u8 && tx3[16] == 0x68u8
+            reactor_worker_shutdown<RtSvc>(move w)
+        }
+    }
+}

@@ -1,0 +1,805 @@
+namespace flac
+
+/// Slow fallback when a Rice code or batch exceeds the 64-bit load window
+/// or crosses the 8-byte tail guard. Keeps callers free of error-path spills.
+@cold
+priv fn read_rice_slow(mut b: Bits, data: [u8], k: u64) -> i64 fails { Error } {
+    let run = read_unary(mut b, data, 4_294_967_294u64 >> k)?
+    let tail = read_bits(mut b, data, k)?
+    unfold((run << k) | tail)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unfold_unchecked(value: u64) -> i64 {
+    (value >> 1).to_i64() ^ (-(value & 1).to_i64())
+}
+
+// Decoder quad/triple batch cutoffs for the 57..=64-bit load window (at k = 10,
+// 4 * 11 = 44 leaves 13..=20 unary bits; at k = 15, 3 * 16 = 48 leaves 9..=16).
+priv const RICE_DEC_QUAD_MAX_K: u64 = 10
+priv const RICE_DEC_TRIPLE_MAX_K: u64 = 15
+
+/// Decode consecutive groups of `step` (`2`, `3`, or `4`) Rice codes from one
+/// big-endian 64-bit load per group (`avail = 64 - (pos & 7)` in `57..=64`),
+/// replacing the per-sample refill branch with one `tot > avail` check per
+/// group. Intermediate shift counts are masked with `& 63` before checking
+/// `tot > avail` so wide codes never overshift: since `q <= 64`, `prefix <= 25`,
+/// and `step <= 4`, `tot <= 356` cannot wrap, and since `step >= 2` and each
+/// `l_r >= prefix >= 1`, any `l_j >= 64` forces `tot >= 65 > avail`, exiting
+/// before writing `samples` or advancing `pos`. When `tot <= avail <= 64`,
+/// every `l_j` is in `1..=63`, so `l_j & 63 == l_j`, `64 - l_j` is in `1..=63`,
+/// every terminating `1` lies inside the `avail` valid bits (never reading the
+/// zero-padded `skip` low bits), and `q_j <= 62 - 2 * k` gives
+/// `(q_j << k) | tail_j <= 251_658_239 < 4_294_967_294`. Because
+/// `index = pos >> 3 <= safe = data.len() - 8` and `tot <= 64 - skip`,
+/// `pos + tot <= (index + 8) * 8 <= data.len() * 8 <= std.u64.MAX` (for
+/// `data.len() <= std.u64.MAX / 8`, checked by `read_partition`).
+/// Caller guarantees `data.len() >= 8`, `safe == data.len() - 8`, `k <= 24`,
+/// `mask == (1 << k) - 1`, `prefix == 1 + k`, `step` in `2..=4`, and
+/// `start <= samples.len()`.
+@inline(always)
+@overflow(wrap)
+priv fn read_rice_batch(
+    data: [u8], k: u64, mask: u64, prefix: u64, safe: u64,
+    mut pos: u64, mut samples: [i64], start: u64, step: u64,
+) -> u64 {
+    let n = samples.len()
+    if n < step { return start }
+    let lim = n - (step - 1)
+    let i = start
+    while i < lim {
+        let index = pos >> 3
+        if index > safe { break }
+        let skip = pos & 7
+        let w0 = std.bytes.load_u64_be(data, index) << skip
+        let avail = 64 - skip
+        let q0 = w0.leading_zeros()
+        let l0 = q0 + prefix
+        let w1 = w0 << (l0 & 63)
+        let q1 = w1.leading_zeros()
+        let l1 = q1 + prefix
+        let tot = l0 + l1
+        let w2 = 0u64
+        let q2 = 0u64
+        let l2 = 0u64
+        if step >= 3 {
+            w2 = w1 << (l1 & 63)
+            q2 = w2.leading_zeros()
+            l2 = q2 + prefix
+            tot += l2
+        }
+        let w3 = 0u64
+        let q3 = 0u64
+        let l3 = 0u64
+        if step >= 4 {
+            w3 = w2 << (l2 & 63)
+            q3 = w3.leading_zeros()
+            l3 = q3 + prefix
+            tot += l3
+        }
+        if tot > avail { break }
+        samples[i] = unfold_unchecked((q0 << k) | ((w0 >> (64 - l0)) & mask))
+        samples[i + 1] = unfold_unchecked((q1 << k) | ((w1 >> (64 - l1)) & mask))
+        if step >= 3 {
+            samples[i + 2] = unfold_unchecked((q2 << k) | ((w2 >> (64 - l2)) & mask))
+        }
+        if step >= 4 {
+            samples[i + 3] = unfold_unchecked((q3 << k) | ((w3 >> (64 - l3)) & mask))
+        }
+        pos += tot
+        i += step
+    }
+    i
+}
+
+/// Inner fast loop for `data.len() >= 8 && k <= 24`: decodes 4, 3, or 2 codes
+/// per big-endian 64-bit load via `read_rice_batch`. A failing 4- or 3-wide
+/// group drops to the next narrower width; when even the 2-wide batch exceeds
+/// `avail` bits, `read_rice_slow` consumes one sample and the outer loop
+/// returns to the widest tier while `i + 1 < n && (pos >> 3) <= safe`.
+@inline(never)
+@overflow(wrap)
+priv fn read_partition_fast_words(
+    mut b: Bits, data: [u8], k: u64, mut samples: [i64],
+) fails { Error } {
+    assert data.len() >= 8 && k <= 24
+    let mask = (1u64 << k) - 1
+    let prefix = 1 + k
+    let safe = data.len() - 8
+    let pos = b.pos
+    let n = samples.len()
+    let i = 0u64
+    while i + 1 < n && (pos >> 3) <= safe {
+        if k <= RICE_DEC_QUAD_MAX_K {
+            i = read_rice_batch(data, k, mask, prefix, safe, mut pos, mut samples, i, 4)
+        }
+        if k <= RICE_DEC_TRIPLE_MAX_K {
+            i = read_rice_batch(data, k, mask, prefix, safe, mut pos, mut samples, i, 3)
+        }
+        i = read_rice_batch(data, k, mask, prefix, safe, mut pos, mut samples, i, 2)
+        if i + 1 >= n || (pos >> 3) > safe { break }
+        b.pos = pos
+        samples[i] = read_rice_slow(mut b, data, k)?
+        pos = b.pos
+        i += 1
+    }
+    b.pos = pos
+    while i < n {
+        samples[i] = read_rice_slow(mut b, data, k)?
+        i += 1
+    }
+}
+
+/// Fast path for k <= 24: when width < 64, q = width - 1 - k < 63 - k,
+/// so (q << k) | tail <= 63 * 2^24 < 2^30 < 4_294_967_294 and cannot be -2^31.
+/// Direct test callers may also pass k > 24 or data.len() < 8, which delegate
+/// to `read_rice_slow`.
+priv fn read_partition_fast(mut b: Bits, data: [u8], k: u64, mut samples: [i64]) fails { Error } {
+    if data.len() >= 8 && k <= 24 {
+        read_partition_fast_words(mut b, data, k, mut samples)?
+        return
+    }
+    for sample in mut samples {
+        sample = read_rice_slow(mut b, data, k)?
+    }
+}
+
+/// Keep a word of unread bits. Refill only when the next Rice code
+/// crosses the word boundary. Near the end or across a long run of
+/// zeros, the byte reader provides the same bounds checks.
+priv fn read_partition(mut b: Bits, data: [u8], k: u64, mut samples: [i64]) fails { Error } {
+    if k <= 24 && data.len() <= std.u64.MAX / 8 && b.pos <= data.len() * 8 {
+        read_partition_fast(mut b, data, k, mut samples)?
+        return
+    }
+    let mask = (1u64 << k) - 1
+    let prefix = 1 + k
+    let available = 0u64
+    let word = 0u64
+    for sample in mut samples {
+        let q = word.leading_zeros()
+        let width = q + prefix
+        if width > available {
+            let index = b.pos / 8
+            if index + 8 <= data.len() {
+                let skip = b.pos % 8
+                word = std.bytes.load_u64_be(data, index) << skip
+                available = 64 - skip
+                q = word.leading_zeros()
+                width = q + prefix
+            }
+            if width > available || width == 64 {
+                sample = read_rice_slow(mut b, data, k)?
+                available = 0
+                word = 0
+                continue
+            }
+        }
+        let tail = (word >> (64 - width)) & mask
+        sample = unfold((q << k) | tail)?
+        word = word << width
+        available -= width
+        b.pos += width
+    }
+}
+
+@inline
+priv fn unfold(value: u64) -> i64 fails { Error } {
+    // -2^31 is excluded by RFC 9639 section 9.2.7.
+    if value > 4_294_967_294 { fail .Malformed }
+    (value >> 1).to_i64() ^ (-(value & 1).to_i64())
+}
+
+priv fn residuals(mut b: Bits, data: [u8], order: u64, mut samples: [i64]) fails { Error } {
+    let method = read_bits(mut b, data, 2)?
+    if method > 1 { fail .Malformed }
+    let param_bits = 4 + method
+    let escape = (1u64 << param_bits) - 1
+    let porder = read_bits(mut b, data, 4)?
+    let partitions = 1u64 << porder
+    let count = samples.len() >> porder
+    if count <= order || count * partitions != samples.len() { fail .Malformed }
+    for part in 0..partitions {
+        let start = if part == 0 { order } else { part * count }
+        let end = (part + 1) * count
+        let param = read_bits(mut b, data, param_bits)?
+        if param == escape {
+            let width = read_bits(mut b, data, 5)?
+            for i in start..end { samples[i] = if width == 0 { 0i64 } else { read_signed(mut b, data, width)? } }
+        } else {
+            read_partition(mut b, data, param, mut samples[start..end])?
+        }
+    }
+}
+
+// IEEE 754 `2^52 + 2^51` (`0x4338_0000_0000_0000`). Adding any exact integer
+// `x` in `[-2^51, 2^51)` yields a value in `[2^52, 2^53)` with unit ULP under
+// every rounding mode (sign 0, exponent `0x433`, never `-0.0`), so subtracting
+// `F64_INT_BIAS_BITS` from `.to_bits().to_i64()` recovers `x` branchlessly
+// without float-to-int range/NaN checks.
+priv const F64_INT_BIAS: f64 = 6_755_399_441_055_744.0
+priv const F64_INT_BIAS_BITS: i64 = F64_INT_BIAS.to_bits().to_i64()
+
+@inline(always)
+priv fn pair_x2(a: f64, b: f64) -> simd<f64, 2> {
+    std.simd.f64x2.from_array([a, b])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bias_x2_to_i64(acc: simd<f64, 2>) -> i64 {
+    (acc.lane(0) + acc.lane(1)).to_bits().to_i64() - F64_INT_BIAS_BITS
+}
+
+@inline(always)
+priv fn dot2_x2(
+    p0: simd<f64, 2>, p1: simd<f64, 2>, bias: simd<f64, 2>,
+    a0: f64, a1: f64, a2: f64, a3: f64,
+) -> i64 {
+    let acc = std.simd.f64x2.fma(p0, pair_x2(a0, a1), bias)
+    bias_x2_to_i64(std.simd.f64x2.fma(p1, pair_x2(a2, a3), acc))
+}
+
+@inline(always)
+priv fn dot3_x2(
+    p0: simd<f64, 2>, p1: simd<f64, 2>, p2: simd<f64, 2>, bias: simd<f64, 2>,
+    a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64,
+) -> i64 {
+    let acc = std.simd.f64x2.fma(p0, pair_x2(a0, a1), bias)
+    let acc1 = std.simd.f64x2.fma(p1, pair_x2(a2, a3), acc)
+    bias_x2_to_i64(std.simd.f64x2.fma(p2, pair_x2(a4, a5), acc1))
+}
+
+@inline(always)
+priv fn dot5_x2(
+    p0: simd<f64, 2>, p1: simd<f64, 2>, p2: simd<f64, 2>, p3: simd<f64, 2>, p4: simd<f64, 2>,
+    bias: simd<f64, 2>,
+    a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: f64, a9: f64,
+) -> i64 {
+    let acc = std.simd.f64x2.fma(p0, pair_x2(a0, a1), bias)
+    let acc1 = std.simd.f64x2.fma(p1, pair_x2(a2, a3), acc)
+    let acc2 = std.simd.f64x2.fma(p2, pair_x2(a4, a5), acc1)
+    let acc3 = std.simd.f64x2.fma(p3, pair_x2(a6, a7), acc2)
+    bias_x2_to_i64(std.simd.f64x2.fma(p4, pair_x2(a8, a9), acc3))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn restore_lpc_small(
+    order: u64, mut samples: [i64], coeffs: [i64], shift: i64, limit: i64,
+) -> bool {
+    let span = limit.to_u64() << 1
+    let c0 = coeffs[0]
+    let c1 = if order > 1 { coeffs[1] } else { 0 }
+    let c2 = if order > 2 { coeffs[2] } else { 0 }
+    let s0 = samples[0]
+    let s1 = if order > 1 { samples[1] } else { 0 }
+    let s2 = if order > 2 { samples[2] } else { 0 }
+    for i in order..samples.len() {
+        let sum = c0 * s0
+        if order > 1 { sum += c1 * s1 }
+        if order > 2 { sum += c2 * s2 }
+        let v = (sum >> shift) + samples[i]
+        if (v + limit).to_u64() >= span { return false }
+        samples[i] = v
+        if order == 1 {
+            s0 = v
+        } else if order == 2 {
+            s0 = s1
+            s1 = v
+        } else {
+            s0 = s1
+            s1 = s2
+            s2 = v
+        }
+    }
+    true
+}
+
+/// Hybrid sliding-window LPC restoration for `order = 2 * pairs + tail`
+/// (`pairs` in `1..=5`, `tail` in `2..=3`, covering `order` in `4..=12`).
+/// Keeps the oldest `2 * pairs` taps in `simd<f64, 2>` FMAs and the newest
+/// `tail` taps in scalar `i64` so the feedback critical path stays integer
+/// while freeing integer multiply throughput and register pressure.
+@inline(always)
+@overflow(wrap)
+priv fn restore_lpc_x2(
+    pairs: u64, tail: u64, mut samples: [i64], coeffs: [i64], shift: i64, limit: i64,
+) -> bool {
+    let nf = pairs * 2
+    let order = nf + tail
+    let span = limit.to_u64() << 1
+    let bias = pair_x2(0.0, F64_INT_BIAS)
+    let zero = pair_x2(0.0, 0.0)
+    let p0 = pair_x2(coeffs[0].to_f64(), coeffs[1].to_f64())
+    let p1 = if pairs >= 2 { pair_x2(coeffs[2].to_f64(), coeffs[3].to_f64()) } else { zero }
+    let p2 = if pairs >= 3 { pair_x2(coeffs[4].to_f64(), coeffs[5].to_f64()) } else { zero }
+    let p3 = if pairs >= 4 { pair_x2(coeffs[6].to_f64(), coeffs[7].to_f64()) } else { zero }
+    let p4 = if pairs >= 5 { pair_x2(coeffs[8].to_f64(), coeffs[9].to_f64()) } else { zero }
+    let t0 = coeffs[nf]
+    let t1 = coeffs[nf + 1]
+    let t2 = if tail == 3 { coeffs[nf + 2] } else { 0 }
+    let f0 = samples[0].to_f64()
+    let f1 = samples[1].to_f64()
+    let f2 = if pairs >= 2 { samples[2].to_f64() } else { 0.0 }
+    let f3 = if pairs >= 2 { samples[3].to_f64() } else { 0.0 }
+    let f4 = if pairs >= 3 { samples[4].to_f64() } else { 0.0 }
+    let f5 = if pairs >= 3 { samples[5].to_f64() } else { 0.0 }
+    let f6 = if pairs >= 4 { samples[6].to_f64() } else { 0.0 }
+    let f7 = if pairs >= 4 { samples[7].to_f64() } else { 0.0 }
+    let f8 = if pairs >= 5 { samples[8].to_f64() } else { 0.0 }
+    let f9 = if pairs >= 5 { samples[9].to_f64() } else { 0.0 }
+    let s0 = samples[nf]
+    let s1 = samples[nf + 1]
+    let s2 = if tail == 3 { samples[nf + 2] } else { 0 }
+    for i in order..samples.len() {
+        let acc = std.simd.f64x2.fma(p0, pair_x2(f0, f1), bias)
+        if pairs >= 2 { acc = std.simd.f64x2.fma(p1, pair_x2(f2, f3), acc) }
+        if pairs >= 3 { acc = std.simd.f64x2.fma(p2, pair_x2(f4, f5), acc) }
+        if pairs >= 4 { acc = std.simd.f64x2.fma(p3, pair_x2(f6, f7), acc) }
+        if pairs >= 5 { acc = std.simd.f64x2.fma(p4, pair_x2(f8, f9), acc) }
+        let d = bias_x2_to_i64(acc)
+        let sum = if tail == 3 {
+            ((d + t0 * s0) + t1 * s1) + t2 * s2
+        } else {
+            (d + t0 * s0) + t1 * s1
+        }
+        let v = (sum >> shift) + samples[i]
+        if (v + limit).to_u64() >= span { return false }
+        samples[i] = v
+        let entering = s0.to_f64()
+        f0 = f1
+        if pairs == 1 {
+            f1 = entering
+        } else {
+            f1 = f2
+            f2 = f3
+            if pairs == 2 {
+                f3 = entering
+            } else {
+                f3 = f4
+                f4 = f5
+                if pairs == 3 {
+                    f5 = entering
+                } else {
+                    f5 = f6
+                    f6 = f7
+                    if pairs == 4 {
+                        f7 = entering
+                    } else {
+                        f7 = f8
+                        f8 = f9
+                        f9 = entering
+                    }
+                }
+            }
+        }
+        s0 = s1
+        if tail == 3 {
+            s1 = s2
+            s2 = v
+        } else {
+            s1 = v
+        }
+    }
+    true
+}
+
+/// Sliding-window LPC restoration for `order` in `1..=12` (1..=3 in scalar
+/// `i64`; 4..=12 via `restore_lpc_x2`). Coefficients are stored oldest-first,
+/// so the newest sample is added last on the critical path. Returns `false`
+/// without overwriting the failing slot if any restored sample leaves
+/// `[-limit, limit)`.
+///
+/// Caller guarantees `order` in `1..=12`, `coeffs.len() == order`,
+/// `samples.len() >= order`, `|coeffs[j]| <= 2^14` (15-bit signed precision),
+/// warm-up samples in `[-limit, limit)` with `0 < limit <= 2^32`, residuals in
+/// `(-2^31, 2^31)`, and `0 <= shift < 64`. Each product has magnitude at most
+/// `2^46`, so the 10-tap `f64x2` sum stays within `10 * 2^46 < 2^50 < 2^51`
+/// (each lane at most `5 * 2^46 < 2^49`), keeping every `fma` and the biased
+/// sum exact in IEEE 754 `f64`, and the full sum stays below `2^50`. Each
+/// validated `v` is checked before feeding back into the window.
+@inline(always)
+priv fn restore_lpc_fixed(
+    order: u64, mut samples: [i64], coeffs: [i64], shift: i64, limit: i64,
+) -> bool {
+    if order <= 3 {
+        restore_lpc_small(order, mut samples, coeffs, shift, limit)
+    } else {
+        let pairs = (order - 2) >> 1
+        restore_lpc_x2(pairs, order - pairs * 2, mut samples, coeffs, shift, limit)
+    }
+}
+
+@overflow(wrap)
+priv fn restore_lpc_general(mut samples: [i64], coeffs: [i64], shift: i64, limit: i64) -> bool {
+    let order = coeffs.len()
+    let span = limit.to_u64() << 1
+    for i in order..samples.len() {
+        let sum = 0i64
+        let base = i - order
+        for j in 0..order { sum += coeffs[j] * samples[base + j] }
+        let value = (sum >> shift) + samples[i]
+        if (value + limit).to_u64() >= span { return false }
+        samples[i] = value
+    }
+    true
+}
+
+/// Rotated-register LPC restoration for order 6: oldest 4 taps accumulate
+/// in `simd<f64, 2>` via `dot2_x2` and newest 2 stay in scalar `i64`.
+/// Same caller preconditions as `restore_lpc_fixed`.
+@inline(never)
+@overflow(wrap)
+priv fn restore_lpc_6(mut samples: [i64], coeffs: [i64], shift: i64, limit: i64) -> bool {
+    assert coeffs.len() == 6 && samples.len() >= 6
+    let span = limit.to_u64() << 1
+    let bias = pair_x2(0.0, F64_INT_BIAS)
+    let p0 = pair_x2(coeffs[0].to_f64(), coeffs[1].to_f64())
+    let p1 = pair_x2(coeffs[2].to_f64(), coeffs[3].to_f64())
+    let t0 = coeffs[4]
+    let t1 = coeffs[5]
+    let f0 = samples[0].to_f64()
+    let f1 = samples[1].to_f64()
+    let f2 = samples[2].to_f64()
+    let f3 = samples[3].to_f64()
+    let f4 = samples[4].to_f64()
+    let f5 = samples[5].to_f64()
+    let s_prev = samples[4]
+    let s_curr = samples[5]
+    let n = samples.len()
+    let lim = n - 5
+    let i = 6u64
+    while i < lim {
+        let d0 = dot2_x2(p0, p1, bias, f0, f1, f2, f3)
+        let v0 = (((d0 + t0 * s_prev) + t1 * s_curr) >> shift) + samples[i + 0]
+        if (v0 + limit).to_u64() >= span { return false }
+        samples[i + 0] = v0
+        f0 = v0.to_f64()
+        let d1 = dot2_x2(p0, p1, bias, f1, f2, f3, f4)
+        let v1 = (((d1 + t0 * s_curr) + t1 * v0) >> shift) + samples[i + 1]
+        if (v1 + limit).to_u64() >= span { return false }
+        samples[i + 1] = v1
+        f1 = v1.to_f64()
+        let d2 = dot2_x2(p0, p1, bias, f2, f3, f4, f5)
+        let v2 = (((d2 + t0 * v0) + t1 * v1) >> shift) + samples[i + 2]
+        if (v2 + limit).to_u64() >= span { return false }
+        samples[i + 2] = v2
+        f2 = v2.to_f64()
+        let d3 = dot2_x2(p0, p1, bias, f3, f4, f5, f0)
+        let v3 = (((d3 + t0 * v1) + t1 * v2) >> shift) + samples[i + 3]
+        if (v3 + limit).to_u64() >= span { return false }
+        samples[i + 3] = v3
+        f3 = v3.to_f64()
+        let d4 = dot2_x2(p0, p1, bias, f4, f5, f0, f1)
+        let v4 = (((d4 + t0 * v2) + t1 * v3) >> shift) + samples[i + 4]
+        if (v4 + limit).to_u64() >= span { return false }
+        samples[i + 4] = v4
+        f4 = v4.to_f64()
+        let d5 = dot2_x2(p0, p1, bias, f5, f0, f1, f2)
+        let v5 = (((d5 + t0 * v3) + t1 * v4) >> shift) + samples[i + 5]
+        if (v5 + limit).to_u64() >= span { return false }
+        samples[i + 5] = v5
+        f5 = v5.to_f64()
+        s_prev = v4
+        s_curr = v5
+        i += 6
+    }
+    while i < n {
+        let d = dot2_x2(p0, p1, bias, f0, f1, f2, f3)
+        let v = (((d + t0 * s_prev) + t1 * s_curr) >> shift) + samples[i]
+        if (v + limit).to_u64() >= span { return false }
+        samples[i] = v
+        f0 = f1
+        f1 = f2
+        f2 = f3
+        f3 = f4
+        f4 = f5
+        f5 = v.to_f64()
+        s_prev = s_curr
+        s_curr = v
+        i += 1
+    }
+    true
+}
+
+/// Rotated-register LPC restoration for order 8: oldest 6 taps accumulate
+/// in `simd<f64, 2>` via `dot3_x2` and newest 2 stay in scalar `i64`.
+/// Same caller preconditions as `restore_lpc_fixed`.
+@inline(never)
+@overflow(wrap)
+priv fn restore_lpc_8(mut samples: [i64], coeffs: [i64], shift: i64, limit: i64) -> bool {
+    assert coeffs.len() == 8 && samples.len() >= 8
+    let span = limit.to_u64() << 1
+    let bias = pair_x2(0.0, F64_INT_BIAS)
+    let p0 = pair_x2(coeffs[0].to_f64(), coeffs[1].to_f64())
+    let p1 = pair_x2(coeffs[2].to_f64(), coeffs[3].to_f64())
+    let p2 = pair_x2(coeffs[4].to_f64(), coeffs[5].to_f64())
+    let t0 = coeffs[6]
+    let t1 = coeffs[7]
+    let f0 = samples[0].to_f64()
+    let f1 = samples[1].to_f64()
+    let f2 = samples[2].to_f64()
+    let f3 = samples[3].to_f64()
+    let f4 = samples[4].to_f64()
+    let f5 = samples[5].to_f64()
+    let f6 = samples[6].to_f64()
+    let f7 = samples[7].to_f64()
+    let s_prev = samples[6]
+    let s_curr = samples[7]
+    let n = samples.len()
+    let lim = n - 7
+    let i = 8u64
+    while i < lim {
+        let d0 = dot3_x2(p0, p1, p2, bias, f0, f1, f2, f3, f4, f5)
+        let v0 = (((d0 + t0 * s_prev) + t1 * s_curr) >> shift) + samples[i + 0]
+        if (v0 + limit).to_u64() >= span { return false }
+        samples[i + 0] = v0
+        f0 = v0.to_f64()
+        let d1 = dot3_x2(p0, p1, p2, bias, f1, f2, f3, f4, f5, f6)
+        let v1 = (((d1 + t0 * s_curr) + t1 * v0) >> shift) + samples[i + 1]
+        if (v1 + limit).to_u64() >= span { return false }
+        samples[i + 1] = v1
+        f1 = v1.to_f64()
+        let d2 = dot3_x2(p0, p1, p2, bias, f2, f3, f4, f5, f6, f7)
+        let v2 = (((d2 + t0 * v0) + t1 * v1) >> shift) + samples[i + 2]
+        if (v2 + limit).to_u64() >= span { return false }
+        samples[i + 2] = v2
+        f2 = v2.to_f64()
+        let d3 = dot3_x2(p0, p1, p2, bias, f3, f4, f5, f6, f7, f0)
+        let v3 = (((d3 + t0 * v1) + t1 * v2) >> shift) + samples[i + 3]
+        if (v3 + limit).to_u64() >= span { return false }
+        samples[i + 3] = v3
+        f3 = v3.to_f64()
+        let d4 = dot3_x2(p0, p1, p2, bias, f4, f5, f6, f7, f0, f1)
+        let v4 = (((d4 + t0 * v2) + t1 * v3) >> shift) + samples[i + 4]
+        if (v4 + limit).to_u64() >= span { return false }
+        samples[i + 4] = v4
+        f4 = v4.to_f64()
+        let d5 = dot3_x2(p0, p1, p2, bias, f5, f6, f7, f0, f1, f2)
+        let v5 = (((d5 + t0 * v3) + t1 * v4) >> shift) + samples[i + 5]
+        if (v5 + limit).to_u64() >= span { return false }
+        samples[i + 5] = v5
+        f5 = v5.to_f64()
+        let d6 = dot3_x2(p0, p1, p2, bias, f6, f7, f0, f1, f2, f3)
+        let v6 = (((d6 + t0 * v4) + t1 * v5) >> shift) + samples[i + 6]
+        if (v6 + limit).to_u64() >= span { return false }
+        samples[i + 6] = v6
+        f6 = v6.to_f64()
+        let d7 = dot3_x2(p0, p1, p2, bias, f7, f0, f1, f2, f3, f4)
+        let v7 = (((d7 + t0 * v5) + t1 * v6) >> shift) + samples[i + 7]
+        if (v7 + limit).to_u64() >= span { return false }
+        samples[i + 7] = v7
+        f7 = v7.to_f64()
+        s_prev = v6
+        s_curr = v7
+        i += 8
+    }
+    while i < n {
+        let d = dot3_x2(p0, p1, p2, bias, f0, f1, f2, f3, f4, f5)
+        let v = (((d + t0 * s_prev) + t1 * s_curr) >> shift) + samples[i]
+        if (v + limit).to_u64() >= span { return false }
+        samples[i] = v
+        f0 = f1
+        f1 = f2
+        f2 = f3
+        f3 = f4
+        f4 = f5
+        f5 = f6
+        f6 = f7
+        f7 = v.to_f64()
+        s_prev = s_curr
+        s_curr = v
+        i += 1
+    }
+    true
+}
+
+/// Rotated-register LPC restoration for order 12: oldest 10 taps accumulate
+/// in `simd<f64, 2>` via `dot5_x2` and newest 2 stay in scalar `i64`.
+/// Same caller preconditions as `restore_lpc_fixed`.
+@inline(never)
+@overflow(wrap)
+priv fn restore_lpc_12(mut samples: [i64], coeffs: [i64], shift: i64, limit: i64) -> bool {
+    assert coeffs.len() == 12 && samples.len() >= 12
+    let span = limit.to_u64() << 1
+    let bias = pair_x2(0.0, F64_INT_BIAS)
+    let p0 = pair_x2(coeffs[0].to_f64(), coeffs[1].to_f64())
+    let p1 = pair_x2(coeffs[2].to_f64(), coeffs[3].to_f64())
+    let p2 = pair_x2(coeffs[4].to_f64(), coeffs[5].to_f64())
+    let p3 = pair_x2(coeffs[6].to_f64(), coeffs[7].to_f64())
+    let p4 = pair_x2(coeffs[8].to_f64(), coeffs[9].to_f64())
+    let t0 = coeffs[10]
+    let t1 = coeffs[11]
+    let f0 = samples[0].to_f64()
+    let f1 = samples[1].to_f64()
+    let f2 = samples[2].to_f64()
+    let f3 = samples[3].to_f64()
+    let f4 = samples[4].to_f64()
+    let f5 = samples[5].to_f64()
+    let f6 = samples[6].to_f64()
+    let f7 = samples[7].to_f64()
+    let f8 = samples[8].to_f64()
+    let f9 = samples[9].to_f64()
+    let f10 = samples[10].to_f64()
+    let f11 = samples[11].to_f64()
+    let s_prev = samples[10]
+    let s_curr = samples[11]
+    let n = samples.len()
+    let lim = n - 11
+    let i = 12u64
+    while i < lim {
+        let d0 = dot5_x2(p0, p1, p2, p3, p4, bias, f0, f1, f2, f3, f4, f5, f6, f7, f8, f9)
+        let v0 = (((d0 + t0 * s_prev) + t1 * s_curr) >> shift) + samples[i + 0]
+        if (v0 + limit).to_u64() >= span { return false }
+        samples[i + 0] = v0
+        f0 = v0.to_f64()
+        let d1 = dot5_x2(p0, p1, p2, p3, p4, bias, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10)
+        let v1 = (((d1 + t0 * s_curr) + t1 * v0) >> shift) + samples[i + 1]
+        if (v1 + limit).to_u64() >= span { return false }
+        samples[i + 1] = v1
+        f1 = v1.to_f64()
+        let d2 = dot5_x2(p0, p1, p2, p3, p4, bias, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11)
+        let v2 = (((d2 + t0 * v0) + t1 * v1) >> shift) + samples[i + 2]
+        if (v2 + limit).to_u64() >= span { return false }
+        samples[i + 2] = v2
+        f2 = v2.to_f64()
+        let d3 = dot5_x2(p0, p1, p2, p3, p4, bias, f3, f4, f5, f6, f7, f8, f9, f10, f11, f0)
+        let v3 = (((d3 + t0 * v1) + t1 * v2) >> shift) + samples[i + 3]
+        if (v3 + limit).to_u64() >= span { return false }
+        samples[i + 3] = v3
+        f3 = v3.to_f64()
+        let d4 = dot5_x2(p0, p1, p2, p3, p4, bias, f4, f5, f6, f7, f8, f9, f10, f11, f0, f1)
+        let v4 = (((d4 + t0 * v2) + t1 * v3) >> shift) + samples[i + 4]
+        if (v4 + limit).to_u64() >= span { return false }
+        samples[i + 4] = v4
+        f4 = v4.to_f64()
+        let d5 = dot5_x2(p0, p1, p2, p3, p4, bias, f5, f6, f7, f8, f9, f10, f11, f0, f1, f2)
+        let v5 = (((d5 + t0 * v3) + t1 * v4) >> shift) + samples[i + 5]
+        if (v5 + limit).to_u64() >= span { return false }
+        samples[i + 5] = v5
+        f5 = v5.to_f64()
+        let d6 = dot5_x2(p0, p1, p2, p3, p4, bias, f6, f7, f8, f9, f10, f11, f0, f1, f2, f3)
+        let v6 = (((d6 + t0 * v4) + t1 * v5) >> shift) + samples[i + 6]
+        if (v6 + limit).to_u64() >= span { return false }
+        samples[i + 6] = v6
+        f6 = v6.to_f64()
+        let d7 = dot5_x2(p0, p1, p2, p3, p4, bias, f7, f8, f9, f10, f11, f0, f1, f2, f3, f4)
+        let v7 = (((d7 + t0 * v5) + t1 * v6) >> shift) + samples[i + 7]
+        if (v7 + limit).to_u64() >= span { return false }
+        samples[i + 7] = v7
+        f7 = v7.to_f64()
+        let d8 = dot5_x2(p0, p1, p2, p3, p4, bias, f8, f9, f10, f11, f0, f1, f2, f3, f4, f5)
+        let v8 = (((d8 + t0 * v6) + t1 * v7) >> shift) + samples[i + 8]
+        if (v8 + limit).to_u64() >= span { return false }
+        samples[i + 8] = v8
+        f8 = v8.to_f64()
+        let d9 = dot5_x2(p0, p1, p2, p3, p4, bias, f9, f10, f11, f0, f1, f2, f3, f4, f5, f6)
+        let v9 = (((d9 + t0 * v7) + t1 * v8) >> shift) + samples[i + 9]
+        if (v9 + limit).to_u64() >= span { return false }
+        samples[i + 9] = v9
+        f9 = v9.to_f64()
+        let d10 = dot5_x2(p0, p1, p2, p3, p4, bias, f10, f11, f0, f1, f2, f3, f4, f5, f6, f7)
+        let v10 = (((d10 + t0 * v8) + t1 * v9) >> shift) + samples[i + 10]
+        if (v10 + limit).to_u64() >= span { return false }
+        samples[i + 10] = v10
+        f10 = v10.to_f64()
+        let d11 = dot5_x2(p0, p1, p2, p3, p4, bias, f11, f0, f1, f2, f3, f4, f5, f6, f7, f8)
+        let v11 = (((d11 + t0 * v9) + t1 * v10) >> shift) + samples[i + 11]
+        if (v11 + limit).to_u64() >= span { return false }
+        samples[i + 11] = v11
+        f11 = v11.to_f64()
+        s_prev = v10
+        s_curr = v11
+        i += 12
+    }
+    while i < n {
+        let d = dot5_x2(p0, p1, p2, p3, p4, bias, f0, f1, f2, f3, f4, f5, f6, f7, f8, f9)
+        let v = (((d + t0 * s_prev) + t1 * s_curr) >> shift) + samples[i]
+        if (v + limit).to_u64() >= span { return false }
+        samples[i] = v
+        f0 = f1
+        f1 = f2
+        f2 = f3
+        f3 = f4
+        f4 = f5
+        f5 = f6
+        f6 = f7
+        f7 = f8
+        f8 = f9
+        f9 = f10
+        f10 = f11
+        f11 = v.to_f64()
+        s_prev = s_curr
+        s_curr = v
+        i += 1
+    }
+    true
+}
+
+priv fn restore_lpc(mut samples: [i64], coeffs: [i64], shift: i64, limit: i64) fails { Error } {
+    assert coeffs.len() >= 1 && coeffs.len() <= 32 && samples.len() >= coeffs.len()
+        && shift >= 0 && shift < 64 && limit > 0 && limit <= (1i64 << 32)
+    let ok = match coeffs.len() {
+        1 => restore_lpc_fixed(1, mut samples, coeffs, shift, limit),
+        2 => restore_lpc_fixed(2, mut samples, coeffs, shift, limit),
+        3 => restore_lpc_fixed(3, mut samples, coeffs, shift, limit),
+        4 => restore_lpc_fixed(4, mut samples, coeffs, shift, limit),
+        5 => restore_lpc_fixed(5, mut samples, coeffs, shift, limit),
+        6 => restore_lpc_6(mut samples, coeffs, shift, limit),
+        7 => restore_lpc_fixed(7, mut samples, coeffs, shift, limit),
+        8 => restore_lpc_8(mut samples, coeffs, shift, limit),
+        9 => restore_lpc_fixed(9, mut samples, coeffs, shift, limit),
+        10 => restore_lpc_fixed(10, mut samples, coeffs, shift, limit),
+        11 => restore_lpc_fixed(11, mut samples, coeffs, shift, limit),
+        12 => restore_lpc_12(mut samples, coeffs, shift, limit),
+        _ => restore_lpc_general(mut samples, coeffs, shift, limit),
+    }
+    if !ok { fail .Malformed }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn restore_fixed_order(order: u64, mut samples: [i64], limit: i64) -> bool {
+    let span = limit.to_u64() << 1
+    for i in order..samples.len() {
+        let value = fixed_prediction(samples, i, order) + samples[i]
+        if (value + limit).to_u64() >= span { return false }
+        samples[i] = value
+    }
+    true
+}
+
+priv fn read_subframe(mut b: Bits, data: [u8], depth: u64, mut samples: [i64]) fails { Error } {
+    if depth == 0 { fail .Malformed }
+    if depth > 33 { fail .Unsupported }
+    if read_bits(mut b, data, 1)? != 0 { fail .Malformed }
+    let kind = read_bits(mut b, data, 6)?
+    let wasted = 0u64
+    if read_bits(mut b, data, 1)? != 0 {
+        if depth < 2 { fail .Malformed }
+        wasted = read_unary(mut b, data, depth - 2)? + 1
+    }
+    let width = depth - wasted
+    let n = samples.len()
+    if kind == 0 {
+        let value = read_signed(mut b, data, width)?
+        for sample in mut samples { sample = value }
+    } else if kind == 1 {
+        for sample in mut samples { sample = read_signed(mut b, data, width)? }
+    } else {
+        let fixed = kind >= 8 && kind <= 12
+        if !fixed && kind < 32 { fail .Malformed }
+        let order = if fixed { kind - 8 } else { kind - 31 }
+        if n <= order { fail .Malformed }
+        for i in 0..order { samples[i] = read_signed(mut b, data, width)? }
+        let coeffs: [i64; 32] = [0; 32]
+        let shift = 0i64
+        if !fixed {
+            let precision = read_bits(mut b, data, 4)? + 1
+            if precision > 15 { fail .Malformed }
+            shift = read_signed(mut b, data, 5)?
+            if shift < 0 { fail .Malformed }
+            for j in 0..order { coeffs[order - 1 - j] = read_signed(mut b, data, precision)? }
+        }
+        residuals(mut b, data, order, mut samples)?
+        let limit = 1i64 << (width - 1).to_i64()
+        if fixed {
+            let ok = match order {
+                0 => restore_fixed_order(0, mut samples, limit),
+                1 => restore_fixed_order(1, mut samples, limit),
+                2 => restore_fixed_order(2, mut samples, limit),
+                3 => restore_fixed_order(3, mut samples, limit),
+                _ => restore_fixed_order(4, mut samples, limit),
+            }
+            if !ok { fail .Malformed }
+        } else {
+            restore_lpc(mut samples, coeffs[..order], shift, limit)?
+        }
+    }
+    if wasted != 0 {
+        let scale = 1i64 << wasted.to_i64()
+        for sample in mut samples { sample *= scale }
+    }
+}

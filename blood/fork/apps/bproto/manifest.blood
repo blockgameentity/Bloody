@@ -1,0 +1,824 @@
+/// Manifest comparison, path helpers, and CLI command handlers for `bproto`.
+namespace bproto;
+
+priv fn manifest_same_sources(rows: Vec<ManifestRow>, generated: Vec<proto.gen.GeneratedFile>) -> bool {
+    let row_sources: Set<str> = Set.new<str>()
+    for i in 0..rows.len() {
+        let _ = row_sources.insert_str_view(rows[i].source)
+    }
+    let gen_sources: Set<str> = Set.new<str>()
+    for i in 0..generated.len() {
+        let _ = gen_sources.insert_str_view(generated[i].source_path)
+    }
+    if row_sources.len() != gen_sources.len() { return false }
+    for i in 0..rows.len() {
+        if !gen_sources.contains_str(rows[i].source) { return false }
+    }
+    true
+}
+
+priv fn manifest_mode_mismatch_msg(out_dir: str, rows: Vec<ManifestRow>, generated: Vec<proto.gen.GeneratedFile>) -> Option<str> {
+    if rows.len() == 0 || !manifest_same_sources(rows, generated) {
+        return .None
+    }
+    let had_grpc: bool = for i in 0..rows.len() {
+        if rows[i].output.ends_with(".grpc.blood") { break true }
+    } else { false }
+    let want_grpc: bool = for i in 0..generated.len() {
+        if generated[i].output_path.ends_with(".grpc.blood") { break true }
+    } else { false }
+    if had_grpc && !want_grpc {
+        return .Some("bproto: output directory '${out_dir}' was generated with --grpc; re-run with --grpc")
+    }
+    if !had_grpc && want_grpc {
+        return .Some("bproto: output directory '${out_dir}' was generated without --grpc; re-run without --grpc")
+    }
+    .None
+}
+
+priv fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Normalizes a resolved or fallback comparison key under `flavor`. On Windows, also uppercases
+/// the drive letter so `c:\...` and `C:\...` share one key while keeping path segments exact-case
+/// for `PathAliasIndex` on case-sensitive filesystems.
+priv fn normalize_key_in(flavor: std.path.PathFlavor, path: str) -> str {
+    let norm: str = std.path.normalize_in(flavor, path)
+    if flavor is .Windows {
+        let wp: std.path.WinPrefix = std.path.parse_win_prefix(norm)
+        let drive_at: Option<u64> = match wp.kind {
+            .DriveAbs => if norm.len() >= 2 { .Some(0u64) } else { .None },
+            .VerbatimDrive => if norm.len() >= 6 { .Some(4u64) } else { .None },
+            .Relative | .Rooted | .DriveRel | .Unc | .VerbatimUnc | .Verbatim | .Device => .None,
+        }
+        if drive_at is .Some(at) && norm.byte(at) >= 'a' && norm.byte(at) <= 'z' {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(norm.len())
+            if at > 0 { out.push_str(norm[0..at]) }
+            out.push_byte(wp.drive)
+            out.push_str(norm[at + 1..norm.len()])
+            return out.to_str() ?? norm
+        }
+    }
+    norm
+}
+
+/// Strips a leading Windows verbatim-drive prefix (`\\?\`) for lexical comparison only, so
+/// `\\?\C:\...` and `C:\...` match in equality and prefix checks. Never pass the returned string
+/// to `lstat_optional` or other filesystem calls, so verbatim trailing-dot/space names stay literal.
+priv fn compare_key_in(flavor: std.path.PathFlavor, key: str) -> str {
+    if flavor is .Windows {
+        let wp: std.path.WinPrefix = std.path.parse_win_prefix(key)
+        if wp.kind is .VerbatimDrive && wp.root_end == 7 && !key.contains("/") {
+            let stripped: str = key[4..key.len()].clone()
+            return std.path.trim_dir_in(.Windows, stripped)
+        }
+    }
+    key.clone()
+}
+
+priv fn compare_key(key: str) -> str {
+    compare_key_in(std.path.host_flavor(), key)
+}
+
+/// Resolves a path to a canonical comparison key, including relative paths and missing trailing
+/// components by walking to the nearest existing ancestor when `Fs.resolve` cannot.
+priv fn canonical_path_key(path: str) -> str needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    try {
+        normalize_key_in(flavor, std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => canonical_path_key_from_ancestor(path),
+    }
+}
+
+priv fn canonical_path_key_from_ancestor(path: str) -> str needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let norm: str = std.path.normalize_in(flavor, path)
+    let suffix: Vec<str> = []
+    let cur: str = norm.clone()
+    let found: bool = false
+    let steps: u64 = 0
+    while steps < 256u64 {
+        steps += 1
+        if path_exists_quiet(cur) { found = true; break }
+        let (parent, base): (str, str) = split_parent_base(cur)
+        if base.len() == 0 || base == "." || base == ".." || parent == cur || parent.len() == 0 { break }
+        suffix.push(base)
+        cur = parent
+    }
+    if !found { return normalize_key_in(flavor, norm) }
+    let base_key: str = try {
+        std.sys.Fs.resolve(cur)?
+    } catch {
+        std.sys.IoError { .. } => cur.clone(),
+    }
+    let key: str = base_key
+    let i: u64 = suffix.len()
+    while i > 0u64 {
+        i -= 1u64
+        key = std.path.join_in(flavor, key, suffix[i])
+    }
+    normalize_key_in(flavor, key)
+}
+
+/// Splits `path` into `(parent, base)` under `flavor`. Returns `("", "")` for empty and root paths
+/// (such as `/` or `C:\`) so callers never fall back to `.` when walking past a missing drive root.
+priv fn split_parent_base_in(flavor: std.path.PathFlavor, path: str) -> (str, str) {
+    let .Some(p) = std.path.parent_view_in(flavor, path) else {
+        return ("", "")
+    }
+    let parent: str = if p.len() > 0 {
+        let s: str = ""
+        s.push(p)
+        s
+    } else {
+        "."
+    }
+    let base: str = match std.path.file_name_view_in(flavor, path) {
+        .Some(b) => {
+            let s: str = ""
+            s.push(b)
+            s
+        },
+        .None => "",
+    }
+    (parent, base)
+}
+
+priv fn split_parent_base(path: str) -> (str, str) {
+    split_parent_base_in(std.path.host_flavor(), path)
+}
+
+priv fn file_id_of(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { OpError } {
+    let .Some(st) = lstat_optional(path)? else { return .None }
+    std.sys.Stat.file_id(st)
+}
+
+priv fn file_id_key(id: std.sys.FileId) -> str { "${id.dev}:${id.low}:${id.high}" }
+
+/// Key for a path's intended location: the nearest existing ancestor directory's file identity
+/// plus the exact normalized missing suffix. Works for paths that do not exist yet.
+priv fn path_anchor_key(path: str) -> Option<str> needs { std.sys.Fs } fails { OpError } {
+    path_anchor_key_from_key(canonical_path_key(path))?
+}
+
+priv fn path_anchor_key_from_key(key: str) -> Option<str> needs { std.sys.Fs } fails { OpError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let norm: str = std.path.normalize_in(flavor, key)
+    let (parent0, base): (str, str) = split_parent_base(norm)
+    let parent: str = parent0
+    if base.len == 0 || base == "." || base == ".." { return .None }
+    let suffix: Vec<str> = []
+    suffix.push(base.clone())
+    let anchor: Option<std.sys.FileId> = .None
+    let steps: u64 = 0
+    while steps < 256u64 {
+        steps += 1
+        match lstat_optional(parent)? {
+            .Some(st) => {
+                if st.kind is std.sys.FileKind.Dir {
+                    anchor = std.sys.Stat.file_id(st)
+                }
+                break
+            },
+            .None => {
+                let (next_parent, seg): (str, str) = split_parent_base(parent)
+                if seg.len == 0 || seg == "." || seg == ".." || next_parent == parent || next_parent.len == 0 { break }
+                suffix.push(seg.clone())
+                parent = next_parent
+            },
+        }
+    }
+    let id: std.sys.FileId = match anchor {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let tail: str = ""
+    let i: u64 = suffix.len()
+    while i > 0u64 {
+        i -= 1u64
+        if tail.len > 0 { tail.push("/") }
+        tail.push(suffix[i].clone())
+    }
+    .Some("${file_id_key(id)}/${tail}")
+}
+
+/// Lazy 3-stage exact-case alias index mirroring `same_or_alias` (canonical path key, raw-path
+/// `lstat` file identity, and canonical-key nearest-ancestor anchor). Valid only while the
+/// filesystem is unmutated; reset with `path_alias_index_empty()` after writes or directory creation.
+priv struct PathAliasIndex {
+    by_canon: Set<str>,
+    by_id: Set<str>,
+    by_anchor: Set<str>,
+    canons: Vec<str>,
+    built: bool,
+    has_id: bool,
+    has_anchor: bool,
+}
+
+priv fn path_alias_index_empty() -> PathAliasIndex {
+    PathAliasIndex {
+        by_canon: Set.new<str>(),
+        by_id: Set.new<str>(),
+        by_anchor: Set.new<str>(),
+        canons: [],
+        built: false,
+        has_id: false,
+        has_anchor: false,
+    }
+}
+
+priv fn path_alias_index_contains(mut idx: PathAliasIndex, paths: [str], query: str) -> bool needs { std.sys.Fs } fails { OpError } {
+    if paths.len == 0u64 { return false }
+    let canon: str = canonical_path_key(query)
+    if !idx.built {
+        for i in 0..paths.len {
+            let c: str = canonical_path_key(paths[i])
+            let ck: str = compare_key(c)
+            idx.canons.push(move c)
+            let _ = idx.by_canon.insert(move ck)
+        }
+        idx.built = true
+    }
+    if idx.by_canon.contains_str(compare_key(canon)) { return true }
+    if !idx.has_id {
+        for i in 0..paths.len {
+            if file_id_of(paths[i])? is .Some(id) {
+                let ik: str = file_id_key(id)
+                let _ = idx.by_id.insert(move ik)
+            }
+        }
+        idx.has_id = true
+    }
+    if idx.by_id.len() > 0u64 {
+        if file_id_of(query)? is .Some(qid) {
+            if idx.by_id.contains_str(file_id_key(qid)) { return true }
+        }
+    }
+    if !idx.has_anchor {
+        for i in 0..idx.canons.len() {
+            if path_anchor_key_from_key(idx.canons[i])? is .Some(ak) {
+                let _ = idx.by_anchor.insert(move ak)
+            }
+        }
+        idx.has_anchor = true
+    }
+    if idx.by_anchor.len() > 0u64 {
+        if path_anchor_key_from_key(canon)? is .Some(qak) {
+            if idx.by_anchor.contains_str(qak) { return true }
+        }
+    }
+    false
+}
+
+/// True when two paths name the same file or output location: exact normalized path equality,
+/// existing file identity (hardlinks, case-only aliases on case-insensitive filesystems, and
+/// symlink aliases through file_id_of), or the same nearest existing ancestor directory identity
+/// plus the exact normalized missing suffix for paths that do not exist yet.
+priv fn same_or_alias(a: str, b: str) -> bool needs { std.sys.Fs } fails { OpError } {
+    if compare_key(canonical_path_key(a)) == compare_key(canonical_path_key(b)) { return true }
+    match file_id_of(a)? {
+        .Some(aid) => {
+            match file_id_of(b)? {
+                .Some(bid) => { if aid == bid { return true } },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    match path_anchor_key(a)? {
+        .Some(ak) => {
+            match path_anchor_key(b)? {
+                .Some(bk) => ak == bk,
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn path_key_is_segment_prefix_in(flavor: std.path.PathFlavor, prefix: str, path: str) -> bool {
+    if prefix.len() == 0 { return false }
+    match flavor {
+        .Posix => {
+            if path.len() <= prefix.len() { return false }
+            if prefix == "/" { return path.starts_with("/") }
+            if !path.starts_with(prefix) { return false }
+            path.byte(prefix.len()) == '/'
+        },
+        .Windows => {
+            let pfx: str = compare_key_in(.Windows, prefix)
+            let tgt: str = compare_key_in(.Windows, path)
+            let pp: std.path.WinPrefix = std.path.parse_win_prefix(pfx)
+            let dlen: u64 = std.path.win_trim_end(pfx, pp)
+            if pp.kind is .Rooted && dlen == 1 {
+                let kp: std.path.WinPrefix = std.path.parse_win_prefix(tgt)
+                return kp.kind is .Rooted && tgt.len() > 1 && !std.path.is_sep_in(.Windows, tgt.byte(1))
+            }
+            std.path.is_under_in(.Windows, tgt, pfx)
+        },
+    }
+}
+
+priv fn path_key_is_segment_prefix(prefix: str, path: str) -> bool {
+    path_key_is_segment_prefix_in(std.path.host_flavor(), prefix, path)
+}
+
+/// True when both paths resolve to the same nearest existing ancestor directory identity and
+/// `ancestor`'s normalized suffix (ASCII case-folded on Windows) equals `path`'s or is a strict
+/// directory-segment prefix.
+priv fn path_anchor_key_is_segment_prefix(ancestor: str, path: str) -> bool needs { std.sys.Fs } fails { OpError } {
+    let ak_opt: Option<str> = path_anchor_key(ancestor)?
+    let bk_opt: Option<str> = path_anchor_key(path)?
+    match ak_opt {
+        .Some(ak) => {
+            match bk_opt {
+                .Some(bk) => {
+                    let aslash: u64 = ak.find("/") ?? ak.len
+                    let bslash: u64 = bk.find("/") ?? bk.len
+                    if aslash >= ak.len || bslash >= bk.len { return false }
+                    let aid: str = ak[0..aslash].clone()
+                    let bid: str = bk[0..bslash].clone()
+                    if aid != bid { return false }
+                    let atail: str = ak[aslash + 1u64..ak.len].clone()
+                    let btail: str = bk[bslash + 1u64..bk.len].clone()
+                    let flavor: std.path.PathFlavor = std.path.host_flavor()
+                    let same_tail: bool = atail == btail
+                        || (flavor is .Windows && std.text.eq_ignore_ascii_case(atail, btail))
+                    same_tail || path_key_is_segment_prefix_in(flavor, atail, btail)
+                },
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// True when two paths are equal (by exact normalized key, ASCII case-folded key on Windows,
+/// existing-file identity, or same nearest existing ancestor identity with exact normalized suffix)
+/// or one is a strict directory-segment ancestor of the other.
+priv fn paths_equal_or_nested(a: str, b: str) -> bool needs { std.sys.Fs } fails { OpError } {
+    if same_or_alias(a, b)? { return true }
+    let ak: str = compare_key(canonical_path_key(a))
+    let bk: str = compare_key(canonical_path_key(b))
+    if std.path.host_flavor() is .Windows && std.text.eq_ignore_ascii_case(ak, bk) { return true }
+    if path_key_is_segment_prefix(ak, bk) || path_key_is_segment_prefix(bk, ak) { return true }
+    path_anchor_key_is_segment_prefix(a, b)? || path_anchor_key_is_segment_prefix(b, a)?
+}
+
+/// O(1)-lookup alias index over input file paths: ASCII-lowercased resolved path, `(dev, inode)`
+/// when present (hardlinks / case-insensitive / Unicode-normalized FS aliases), and parent
+/// `(dev, inode)` plus ASCII-lowercased basename for outputs that do not exist yet.
+priv struct InputPathIndex {
+    priv by_lower: Map<str, u64>,
+    priv by_id: Map<str, u64>,
+    priv by_parent_base: Map<str, u64>,
+}
+
+priv fn index_input_paths(input_paths: Vec<str>) -> InputPathIndex needs { std.sys.Fs } fails { OpError } {
+    let n: u64 = input_paths.len()
+    let by_lower: Map<str, u64> = Map.with_capacity<str, u64>(n)
+    let by_id: Map<str, u64> = Map.with_capacity<str, u64>(n)
+    let by_parent_base: Map<str, u64> = Map.with_capacity<str, u64>(n)
+    for i in 0..n {
+        let p: str = input_paths[i]
+        let key: str = canonical_path_key(p)
+        let lower: str = std.text.ascii_lower_str(compare_key(key))
+        if !by_lower.contains_str(lower) { by_lower.insert(move lower, i) }
+        if file_id_of(p)? is .Some(id) {
+            let ik: str = file_id_key(id)
+            if !by_id.contains_str(ik) { by_id.insert(move ik, i) }
+        }
+        let (parent, base): (str, str) = split_parent_base(key)
+        if parent.len() > 0 && base.len() > 0 {
+            if file_id_of(parent)? is .Some(pid) {
+                let pb: str = "${file_id_key(pid)}/${std.text.ascii_lower_str(base)}"
+                if !by_parent_base.contains_str(pb) { by_parent_base.insert(move pb, i) }
+            }
+        }
+    }
+    InputPathIndex { by_lower, by_id, by_parent_base }
+}
+
+priv fn find_colliding_input(idx: InputPathIndex, path: str, key: str) -> Option<u64> needs { std.sys.Fs } fails { OpError } {
+    let lower: str = std.text.ascii_lower_str(compare_key(key))
+    if idx.by_lower.get_cloned_str(lower) is .Some(i) { return .Some(i) }
+    if file_id_of(path)? is .Some(id) {
+        if idx.by_id.get_cloned_str(file_id_key(id)) is .Some(i) { return .Some(i) }
+    }
+    let (parent, base): (str, str) = split_parent_base(key)
+    if parent.len() > 0 && base.len() > 0 {
+        if file_id_of(parent)? is .Some(pid) {
+            let pb: str = "${file_id_key(pid)}/${std.text.ascii_lower_str(base)}"
+            if idx.by_parent_base.get_cloned_str(pb) is .Some(i) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn check_descriptor_out_collisions(out_dir: str, desc_path: str, outputs: Vec<proto.gen.GeneratedFile>, input_paths: Vec<str>) needs { std.sys.Fs } fails { OpError } {
+    let desc_key: str = canonical_path_key(desc_path)
+    let out_key: str = canonical_path_key(out_dir)
+    let desc_cmp: str = compare_key(desc_key)
+    let out_cmp: str = compare_key(out_key)
+    let same_path: bool = same_or_alias(desc_path, out_dir)?
+    let same_key: bool = desc_cmp == out_cmp
+        || (std.path.host_flavor() is .Windows && std.text.eq_ignore_ascii_case(desc_cmp, out_cmp))
+    let key_collides: bool = same_key || path_key_is_segment_prefix(desc_cmp, out_cmp)
+    let anchor_collides: bool = path_anchor_key_is_segment_prefix(desc_path, out_dir)?
+    let collides_out_dir: bool = same_path || key_collides || anchor_collides
+    if collides_out_dir {
+        fail fail_msg("bproto: descriptor output '${desc_path}' collides with output directory '${out_dir}'")
+    }
+    let manifest_path: str = fs_join(out_dir, proto.gen.MANIFEST_FILE)
+    if paths_equal_or_nested(desc_path, manifest_path)? {
+        fail fail_msg("bproto: descriptor output '${desc_path}' collides with generated manifest '${manifest_path}'")
+    }
+    let inputs: InputPathIndex = index_input_paths(input_paths)?
+    if find_colliding_input(inputs, desc_path, desc_key)? is .Some(k) {
+        fail fail_msg("bproto: descriptor output '${desc_path}' collides with input file '${input_paths[k]}'")
+    }
+    for i in 0..input_paths.len() {
+        if paths_equal_or_nested(desc_path, input_paths[i])? {
+            fail fail_msg("bproto: descriptor output '${desc_path}' collides with input file '${input_paths[i]}'")
+        }
+    }
+    for i in 0..outputs.len() {
+        let target: str = fs_join(out_dir, outputs[i].output_path)
+        if paths_equal_or_nested(desc_path, target)? {
+            fail fail_msg("bproto: descriptor output '${desc_path}' collides with exported proto '${outputs[i].output_path}'")
+        }
+    }
+}
+
+priv fn check_output_collisions(out_dir: str, generated: Vec<proto.gen.GeneratedFile>, input_paths: Vec<str>) needs { std.sys.Fs } fails { OpError } {
+    let inputs: InputPathIndex = index_input_paths(input_paths)?
+    let manifest_path: str = fs_join(out_dir, proto.gen.MANIFEST_FILE)
+    let manifest_key: str = canonical_path_key(manifest_path)
+    let manifest_cmp: str = compare_key(manifest_key)
+    let manifest_id: Option<std.sys.FileId> = file_id_of(manifest_path)?
+    if find_colliding_input(inputs, manifest_path, manifest_key)? is .Some(k) {
+        fail fail_msg("bproto: generated manifest '${manifest_path}' collides with input file '${input_paths[k]}'")
+    }
+    for i in 0..generated.len() {
+        let target: str = fs_join(out_dir, generated[i].output_path)
+        let target_key: str = canonical_path_key(target)
+        let same_manifest_id: bool = manifest_id is .Some(mid) && file_id_of(target)? is .Some(tid) && mid == tid
+        if std.text.eq_ignore_ascii_case(compare_key(target_key), manifest_cmp) || same_manifest_id {
+            fail fail_msg("bproto: generated output '${generated[i].output_path}' collides with bproto.manifest")
+        }
+        if find_colliding_input(inputs, target, target_key)? is .Some(k) {
+            fail fail_msg("bproto: generated output '${generated[i].output_path}' collides with input file '${input_paths[k]}'")
+        }
+    }
+}
+
+priv fn write_outputs(config: Config, generated: Vec<proto.gen.GeneratedFile>, input_paths: Vec<str>, manifest: str) needs { std.sys.Fs } fails { OpError } {
+    let out_dir = config.out_dir
+    let prune = config.prune
+    validate_generated(generated)?
+    guard_output_root(out_dir)?
+    let manifest_path: str = fs_join(out_dir, proto.gen.MANIFEST_FILE)
+    guard_output_file(manifest_path)?
+    check_output_collisions(out_dir, generated, input_paths)?
+    let expected: Set<str> = Set.with_capacity<str>(generated.len())
+    let generated_paths: Vec<str> = Vec.with_capacity<str>(generated.len())
+    for i in 0..generated.len() {
+        let key: str = generated[i].output_path.clone()
+        let _ = expected.insert(move key)
+        generated_paths.push(fs_join(out_dir, generated[i].output_path))
+    }
+    let manifest_text: Option<str> = read_optional_text(manifest_path)?
+    let tracked_outputs: Set<str> = Set.new<str>()
+    let tracked_paths: Vec<str> = []
+    let prune_outputs: Vec<str> = []
+    let gen_idx: PathAliasIndex = path_alias_index_empty()
+    if manifest_text is .Some(text) {
+        let rows: Vec<ManifestRow> = parse_manifest(text)?
+        if manifest_mode_mismatch_msg(out_dir, rows, generated) is .Some(msg) {
+            if !prune { fail fail_msg(msg) }
+        }
+        if !manifest_covers(rows, generated) {
+            if !prune {
+                fail fail_msg("bproto: output directory '${out_dir}' has a bproto.manifest for a different schema set; refusing to overwrite it")
+            }
+            for i in 0..rows.len() {
+                let row: ManifestRow = rows[i]
+                let row_key: str = row.output.clone()
+                let keep: bool = expected.contains_str(row_key)
+                if !keep {
+                    let path: str = fs_join(out_dir, row.output)
+                    keep = path_alias_index_contains(mut gen_idx, generated_paths.view_of(), path)?
+                }
+                if !keep {
+                    let path: str = fs_join(out_dir, row.output)
+                    guard_output_file(path)?
+                    if fs_exists(path)? {
+                        let bytes: Vec<u8> = fs_read_bytes(path)?
+                        verify_orphan_header(row, bytes, out_dir)?
+                        prune_outputs.push(row.output.clone())
+                    }
+                }
+            }
+            verify_orphans(config, rows, prune_outputs)?
+        }
+        for i in 0..rows.len() {
+            let key: str = rows[i].output.clone()
+            let _ = tracked_outputs.insert(move key)
+            tracked_paths.push(fs_join(out_dir, rows[i].output))
+        }
+    }
+    if fs_exists(out_dir)? {
+        let prune_set: Set<str> = Set.new<str>()
+        let prune_paths: Vec<str> = []
+        let prune_idx: PathAliasIndex = path_alias_index_empty()
+        if prune && prune_outputs.len() > 0u64 {
+            for j in 0..prune_outputs.len() {
+                let pk: str = prune_outputs[j].clone()
+                let _ = prune_set.insert(move pk)
+                prune_paths.push(fs_join(out_dir, prune_outputs[j]))
+            }
+        }
+        let found: Vec<str> = []
+        walk_generated(out_dir, "", mut found)?
+        for i in 0..found.len() {
+            let found_name: str = found[i].clone()
+            let found_path: str = fs_join(out_dir, found_name)
+            let known: bool = expected.contains_str(found_name)
+            if !known {
+                known = path_alias_index_contains(mut gen_idx, generated_paths.view_of(), found_path)?
+            }
+            if !known {
+                let planned: bool = false
+                if prune {
+                    planned = prune_set.contains_str(found_name)
+                        || path_alias_index_contains(mut prune_idx, prune_paths.view_of(), found_path)?
+                }
+                if !planned {
+                    fail fail_msg("bproto: stale generated output '${found[i]}' under '${out_dir}'; remove it before generating")
+                }
+            }
+        }
+    }
+    let tracked_idx: PathAliasIndex = path_alias_index_empty()
+    for i in 0..generated.len() {
+        let g = generated[i]
+        let path: str = fs_join(out_dir, g.output_path)
+        guard_output_file(path)?
+        let out_key: str = g.output_path.clone()
+        if !tracked_outputs.contains_str(out_key) {
+            if fs_exists(path)? {
+                let tracked: bool = path_alias_index_contains(mut tracked_idx, tracked_paths.view_of(), path)?
+                if !tracked {
+                    let existing: Vec<u8> = fs_read_bytes(path)?
+                    let want: [u8] = g.content
+                    if !std.bytes.eq(existing.view_of(), want) {
+                        fail fail_msg("bproto: refusing to overwrite untracked file '${path}' without a manifest entry")
+                    }
+                }
+            }
+        }
+    }
+    if !fs_exists(out_dir)? {
+        fs_make_dir_all(out_dir)?
+    }
+    for i in 0..generated.len() {
+        let path: str = fs_join(out_dir, generated[i].output_path)
+        ensure_parent(path)?
+        guard_output_file(path)?
+        fs_write_atomic(path, generated[i].content)?
+    }
+    ensure_parent(manifest_path)?
+    guard_output_file(manifest_path)?
+    fs_write_atomic(manifest_path, manifest)?
+    // Filesystem writes/mkdirs above can change inodes and nearest-ancestor anchors; rebuild lazily.
+    gen_idx = path_alias_index_empty()
+    for i in 0..prune_outputs.len() {
+        let orphan: str = prune_outputs[i].clone()
+        let orphan_path: str = fs_join(out_dir, orphan)
+        let aliases_new: bool = path_alias_index_contains(mut gen_idx, generated_paths.view_of(), orphan_path)?
+        if aliases_new { continue }
+        guard_output_file(orphan_path)?
+        try {
+            std.sys.Fs.remove(orphan_path)?
+        } catch {
+            e => fail fail_msg("bproto: cannot remove pruned output '${orphan}': ${e}"),
+        }
+    }
+}
+
+priv fn walk_generated(out_dir: str, prefix: str, mut found: Vec<str>) needs { std.sys.Fs } fails { OpError } {
+    if !fs_exists(out_dir)? { return }
+    let entries: Vec<std.sys.DirEntry> = fs_list(out_dir)?
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        let child: str = if prefix.len == 0 { name.clone() } else { "${prefix}/${name}" }
+        let full: str = fs_join(out_dir, name)
+        let kind: std.sys.FileKind = entries[i].kind
+        if kind is std.sys.FileKind.Symlink {
+            fail fail_msg("bproto: symbolic link '${child}' is not allowed under output directory '${out_dir}'")
+        }
+        if kind is std.sys.FileKind.Dir {
+            if is_generated_name(name) {
+                fail fail_msg("bproto: generated output path '${child}' is a directory")
+            }
+            walk_generated(full, child, mut found)?
+        } else if kind is std.sys.FileKind.File {
+            if is_generated_name(name) {
+                found.push(child)
+            }
+        } else if is_generated_name(name) {
+            fail fail_msg("bproto: generated output path '${child}' is not a regular file")
+        }
+    }
+}
+
+priv fn check_outputs(out_dir: str, generated: Vec<proto.gen.GeneratedFile>, input_paths: Vec<str>, want_manifest: str) needs { std.sys.Fs } fails { OpError } {
+    validate_generated(generated)?
+    guard_output_root(out_dir)?
+    let manifest_path: str = fs_join(out_dir, proto.gen.MANIFEST_FILE)
+    guard_output_file(manifest_path)?
+    check_output_collisions(out_dir, generated, input_paths)?
+    if fs_exists(manifest_path)? {
+        if read_optional_text(manifest_path)? is .Some(text) {
+            let rows: Vec<ManifestRow> = parse_manifest(text)?
+            if manifest_mode_mismatch_msg(out_dir, rows, generated) is .Some(msg) {
+                fail OpError.CheckFailed { lines: [msg] }
+            }
+        }
+    }
+    let lines: Vec<str> = []
+    let expected: Set<str> = Set.with_capacity<str>(generated.len())
+    let expected_paths: Vec<str> = Vec.with_capacity<str>(generated.len())
+    for i in 0..generated.len() {
+        let g = generated[i]
+        let key: str = g.output_path.clone()
+        let _ = expected.insert(move key)
+        expected_paths.push(fs_join(out_dir, g.output_path))
+        let path: str = fs_join(out_dir, g.output_path)
+        guard_output_file(path)?
+        if !fs_exists(path)? {
+            lines.push("${g.output_path}: missing; run bproto generate")
+        } else {
+            let existing: Vec<u8> = fs_read_bytes(path)?
+            let want: [u8] = g.content
+            if !std.bytes.eq(existing.view_of(), want) {
+                lines.push("${g.output_path}: outdated; run bproto generate")
+            }
+        }
+    }
+    if !fs_exists(manifest_path)? {
+        lines.push("${proto.gen.MANIFEST_FILE}: missing; run bproto generate")
+    } else {
+        if read_optional_text(manifest_path)? is .Some(text) { let _ = parse_manifest(text)? }
+        let existing_manifest: Vec<u8> = fs_read_bytes(manifest_path)?
+        let want_bytes: [u8] = want_manifest
+        if !std.bytes.eq(existing_manifest.view_of(), want_bytes) {
+            lines.push("${proto.gen.MANIFEST_FILE}: outdated; run bproto generate")
+        }
+    }
+    let exp_idx: PathAliasIndex = path_alias_index_empty()
+    let found: Vec<str> = []
+    walk_generated(out_dir, "", mut found)?
+    for i in 0..found.len() {
+        let found_name: str = found[i].clone()
+        let found_path: str = fs_join(out_dir, found_name)
+        let known: bool = expected.contains_str(found_name)
+        if !known {
+            known = path_alias_index_contains(mut exp_idx, expected_paths.view_of(), found_path)?
+        }
+        if !known {
+            lines.push("${found[i]}: stale generated output; remove it or regenerate")
+        }
+    }
+    if lines.len() > 0 {
+        lines.sort()
+        fail OpError.CheckFailed { lines }
+    }
+}
+
+priv fn run_config(config: Config) needs { std.sys.Fs } fails { OpError } {
+    let input_paths: Vec<str> = []
+    let built: proto.gen.SchemaResult = match config.descriptor_set {
+        .Some(desc_path) => {
+            guard_input_path(desc_path)?
+            input_paths.push(desc_path.clone())
+            let bytes: Vec<u8> = fs_read_bytes(desc_path)?
+            if config.grpc {
+                proto.gen.build_schema_from_descriptor_grpc(bytes.view_of())
+            } else {
+                proto.gen.build_schema_from_descriptor(bytes.view_of())
+            }
+        },
+        .None => {
+            let requested: Vec<str> = normalize_inputs(config.proto_path, config.inputs)?
+            let sources: Vec<proto.gen.SourceFile> = load_sources(config.proto_path, requested)?
+            input_paths.reserve(sources.len())
+            for i in 0..sources.len() {
+                input_paths.push(fs_join(config.proto_path, sources[i].path))
+            }
+            if config.grpc {
+                proto.gen.build_schema_grpc(move sources)
+            } else {
+                proto.gen.build_schema(move sources)
+            }
+        },
+    }
+    if built.diagnostics.len() > 0 {
+        fail OpError.Schema { diagnostics: built.diagnostics.clone() }
+    }
+    let schema: proto.gen.Schema = match built.schema {
+        .Some(s) => s,
+        .None => fail fail_msg("bproto: schema build produced no model"),
+    }
+    if config.command is .Export {
+        run_export(config, schema, input_paths)?
+        return
+    }
+    if config.command is .Lock {
+        guard_output_file(config.lock_file)?
+        let inputs_idx: InputPathIndex = index_input_paths(input_paths)?
+        let lock_key: str = canonical_path_key(config.lock_file)
+        if find_colliding_input(inputs_idx, config.lock_file, lock_key)? is .Some(k) {
+            fail fail_msg("bproto: lock file '${config.lock_file}' collides with input file '${input_paths[k]}'")
+        }
+        let lock: proto.gen.ProtoLock = proto.gen.build_lock(schema, config.emit_options)
+        let rendered: str = proto.gen.render_lock(lock)
+        ensure_parent(config.lock_file)?
+        if config.lock_init {
+            fs_write_exclusive(config.lock_file, rendered)?
+        } else {
+            fs_write_atomic(config.lock_file, rendered)?
+        }
+        return
+    }
+    if config.against is .Some(base_path) {
+        guard_input_path(base_path)?
+        let raw_lock: str = read_required_text(base_path, base_path)?
+        let baseline: proto.gen.ProtoLock = try {
+            proto.gen.parse_lock(raw_lock)?
+        } catch {
+            proto.gen.LockError { message } => fail fail_msg("bproto: invalid lock file '${base_path}': ${message}"),
+        }
+        let current: proto.gen.ProtoLock = proto.gen.build_lock(schema, config.emit_options)
+        let changes: Vec<proto.gen.BreakingChange> = proto.gen.check_breaking(baseline, current, config.rules)
+        if changes.len() > 0 {
+            fail OpError.CheckFailed { lines: [proto.gen.render_breaking(changes)] }
+        }
+        return
+    }
+    let generated: Vec<proto.gen.GeneratedFile> = match config.descriptor_set {
+        .Some(_) => if config.grpc { proto.gen.generate_all_grpc(schema) } else { proto.gen.generate_all(schema) },
+        .None => {
+            let requested: Vec<str> = normalize_inputs(config.proto_path, config.inputs)?
+            try {
+                if config.grpc { proto.gen.generate_selected_grpc(schema, requested)? } else { proto.gen.generate_selected(schema, requested)? }
+            } catch {
+                proto.gen.MissingSchema { path } => fail fail_msg("bproto: requested schema file missing: ${path}"),
+            }
+        },
+    }
+    let manifest = match config.descriptor_set {
+        .Some(_) => proto.gen.render_descriptor_manifest(generated),
+        .None => proto.gen.render_manifest(generated),
+    }
+    match config.command {
+        .Generate => write_outputs(config, generated, input_paths, manifest)?,
+        .Check => check_outputs(config.out_dir, generated, input_paths, manifest)?,
+        .Lock => (),
+        .Export => (),
+    }
+}
+
+pub fn run_op(args: Vec<str>) -> Outcome needs { std.sys.Fs } {
+    if args.len() >= 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+        return Outcome { code: 0u8, stdout: "${USAGE}\n", stderr: "" }
+    }
+    if args.len() >= 1 && (args[0] == "--version" || args[0] == "-V") {
+        return Outcome { code: 0u8, stdout: "${VERSION}\n", stderr: "" }
+    }
+    try {
+        let config: Config = parse_args(args)?
+        run_config(config)?
+        Outcome { code: 0u8, stdout: "", stderr: "" }
+    } catch {
+        OpError.Usage { message } => Outcome { code: 2u8, stdout: "", stderr: message },
+        OpError.Message { message } => Outcome { code: 2u8, stdout: "", stderr: message },
+        OpError.Schema { diagnostics } => Outcome {
+            code: 2u8, stdout: "", stderr: proto.gen.render_diagnostics(diagnostics),
+        },
+        OpError.CheckFailed { lines } => {
+            let text: str = ""
+            for i in 0..lines.len() {
+                if i > 0 { text.push("\n") }
+                text.push(lines[i])
+            }
+            Outcome { code: 1u8, stdout: "", stderr: text }
+        },
+    }
+}

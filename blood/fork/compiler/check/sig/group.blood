@@ -1,0 +1,586 @@
+namespace blood.check;
+
+/// Stands in a member's edge list where a sibling's sig hash would go. The sibling's whole
+/// interface is in the group digest instead, so nothing is lost.
+priv fn sig_sibling_edge(i: u64) -> blood.Hash {
+    let material: Vec<u8> = []
+    for k in 0..4 { material.push(((i >> (8 * k)) & 255).to_u8()) }
+    blood.digest("b2.sig.sibling.v1", material.view_of())
+}
+
+/// A sibling's sig can't exist before the group's does. Projection only checks that a sibling
+/// slot has a row, so this stand-in is never hashed; a variant type naming a sibling enum needs
+/// its variant names and is refused.
+priv fn sig_sibling_placeholder() -> blood.Sig {
+    blood.Sig { hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [] }, node: blood.SigNode.Test { params: [] } }
+}
+
+/// The sigs of one recursive group, in member order. `members[i]` is member `i`; every member
+/// names the same group and count. `env.defs`/`env.sigs` hold the sigs of every external
+/// interface dependency of any member, looked up by definition hash (`env.slot` is not read,
+/// since each member numbers its slots apart).
+///
+///     group digest  = BLAKE3("b2.sig.group.v1", per-member sig digests in member order)
+///     member i hash = BLAKE3("b2.sig.member.v1", group digest || i as 4 LE bytes)
+///
+/// Each per-member digest is sig_digest over its own generics, types, node and edges, with a
+/// sibling's edge the fixed `sig_sibling_edge(j)`. So every member's hash covers every member's
+/// interface and every external edge of the group: a caller reading `A.b.x` with `b: B` sees a
+/// change to `B` through `A`'s hash.
+priv fn sig_of_group(members: Vec<blood.Def>, env: blood.Sigs) -> Vec<blood.Sig> fails { blood.Rejected, blood.Unsupported } {
+    try { sig_of_group_at(members, env)? } catch {
+        GroupRefused { why, .. } => match why {
+            GroupWhy.Rejected { diags } => fail blood.Rejected { diags }
+            GroupWhy.Unsupported { gap } => fail gap
+        }
+    }
+}
+
+/// A group's signatures refused: the member the refusal is about, or none when the group as a
+/// whole is malformed (fewer than two members, a member naming another group or index, an env
+/// whose defs and sigs differ in length).
+pub struct GroupRefused { member: Option<u64>, why: GroupWhy }
+pub enum GroupWhy { Rejected { diags: Vec<blood.Diag> }, Unsupported { gap: blood.Unsupported } }
+
+priv fn group_gap(member: Option<u64>) -> GroupRefused {
+    GroupRefused { member, why: GroupWhy.Unsupported { gap: sig_gap(blood.Construct.GroupMember) } }
+}
+
+/// First index of `target` in `ids`, lazily indexing `ids` into `ids_by_def` once when
+/// `ids.len() > SMALL_INDEX_THRESHOLD`. Uses `Map.ensure` so duplicate entries keep their
+/// earliest index, matching the linear scan for smaller groups.
+priv fn sig_group_find_id(ids: Vec<blood.Hash>, mut ids_by_def: Map<blood.Hash, u64>, target: blood.Hash) -> Option<u64> {
+    if ids.len() > SMALL_INDEX_THRESHOLD {
+        if ids_by_def.len() == 0u64 {
+            ids_by_def.reserve(ids.len())
+            for j in 0u64..ids.len() { let _ = ids_by_def.ensure(ids[j], j) }
+        }
+        return ids_by_def.get_cloned(target)
+    }
+    for j in 0u64..ids.len() {
+        if ids[j] == target { return Option.Some(j) }
+    }
+    Option<u64>.None
+}
+
+/// Copy external row `root` and its transitive `env.edges` into `deps`.
+priv fn sig_group_add_ext(mut deps: blood.Sigs, env: blood.Sigs, root: u64, mut ext_map: Map<u64, u32>) -> u32 {
+    if ext_map.get_cloned(root) is Option.Some(value) { return value }
+    let work: Vec<u64> = []
+    let first = sig_ext_open(mut deps, env, root, mut ext_map, mut work)
+    sig_ext_close(mut deps, env, mut ext_map, mut work)
+    first
+}
+
+@derive(Copy)
+priv enum SibDefaultState { Fresh, Active, Done }
+
+priv struct SibDfsFrame { member: u64, deps: Vec<u64>, next: u64 }
+
+priv struct GroupSlotEnv {
+    deps: blood.Sigs
+    ext_map: Map<u64, u32> = Map.new()
+    priv ids_by_def: Map<blood.Hash, u64> = Map.new()
+    env_by_def: Map<blood.Hash, u64> = Map.new()
+    use_def_map: bool = false
+}
+
+priv fn sig_member_default_kind(kind: blood.DefKind) -> SigSiblingKind {
+    match kind {
+        blood.DefKind.Struct { .. } => SigSiblingKind.Struct
+        blood.DefKind.Enum { .. } => SigSiblingKind.Enum
+        blood.DefKind.Trait { .. } => SigSiblingKind.Trait
+        _ => SigSiblingKind.None
+    }
+}
+
+/// Only nominal value types (`Struct`, `Enum`, `Refined`) use `SlotPath { slots: [] }` for themselves;
+/// for a `Trait`, the empty slot path means the abstract `Self` type parameter, not the trait itself.
+priv fn sig_member_collapse_self(kind: blood.DefKind) -> bool {
+    kind is blood.DefKind.Struct { .. } | blood.DefKind.Enum { .. } | blood.DefKind.Refined { .. }
+}
+
+priv fn sig_member_any_default(kind: blood.DefKind) -> bool {
+    match kind {
+        blood.DefKind.Struct { type_params, .. } | blood.DefKind.Enum { type_params, .. } | blood.DefKind.Trait { type_params, .. } => {
+            for p in type_params { if p.default is Option.Some { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn sig_member_has_type_default_at(kind: blood.DefKind, written: u64) -> bool {
+    match kind {
+        blood.DefKind.Struct { type_params, .. } | blood.DefKind.Enum { type_params, .. } =>
+            written < type_params.len() && type_params[written].default is Option.Some
+        _ => false
+    }
+}
+
+priv fn sig_group_ref_sibling(d: blood.Def, self_idx: u64, ids: Vec<blood.Hash>, def: std.meta.Def) -> Option<u64> {
+    if def.id >= d.refs.len() { return Option.None }
+    match d.refs[def.id] {
+        blood.DefRef.SelfRef => Option.Some(self_idx)
+        blood.DefRef.Member { index } => {
+            let idx = index.to_u64()
+            if idx < ids.len() { Option.Some(idx) } else { Option.None }
+        }
+        blood.DefRef.External { slot } => {
+            let si = slot.to_u64()
+            if si >= d.slots.len() || !d.slots[si].iface { return Option.None }
+            let target = d.slots[si].target
+            for k in 0..ids.len() { if ids[k] == target { break Option.Some(k) } } else { Option.None }
+        }
+        blood.DefRef.Open => Option.None
+    }
+}
+
+priv fn sig_group_push_binder_tys(binders: Vec<std.meta.Binder>, mut work: Vec<u64>) {
+    for b in binders {
+        let ty = match b {
+            std.meta.Binder.View { ty } | std.meta.Binder.Mut { ty } | std.meta.Binder.Move { ty } => ty
+        }
+        work.push(ty.id)
+    }
+}
+
+priv fn sig_group_record_dep(
+    members: Vec<blood.Def>,
+    ids: Vec<blood.Hash>,
+    self_idx: u64,
+    def: std.meta.Def,
+    written: u64,
+    mut seen: Vec<bool>,
+    mut out: Vec<u64>,
+) {
+    if sig_group_ref_sibling(members[self_idx], self_idx, ids, def) is Option.Some(k) {
+        if !seen[k] && sig_member_has_type_default_at(members[k].kind, written) {
+            seen[k] = true
+            out.push(k)
+        }
+    }
+}
+
+/// Sibling indices whose generic defaults must be resolved before resolving `members[self_idx]`'s
+/// default arguments (walking only `param.default` type positions; bounds are resolved in the main
+/// pass once every sibling's defaults are ready, so bound-mediated edges never cause false cycles).
+priv fn sig_group_collect_default_deps(members: Vec<blood.Def>, ids: Vec<blood.Hash>, self_idx: u64) -> Vec<u64> {
+    let d = members[self_idx]
+    let dep_seen = Vec.filled<bool>(members.len(), false)
+    let out: Vec<u64> = []
+    let work: Vec<u64> = []
+    match d.kind {
+        blood.DefKind.Struct { type_params, .. } | blood.DefKind.Enum { type_params, .. } | blood.DefKind.Trait { type_params, .. } => {
+            for p in type_params {
+                if p.default is Option.Some(dt) { work.push(dt.id) }
+            }
+        }
+        _ => return out
+    }
+    if work.len() == 0 { return out }
+    let ty_seen = Vec.filled<bool>(d.types.len(), false)
+    let wi: u64 = 0
+    while wi < work.len() {
+        let tid = work[wi]
+        wi += 1
+        if tid >= d.types.len() || ty_seen[tid] { continue }
+        ty_seen[tid] = true
+        match d.types[tid] {
+            std.meta.TyNode.Named { def, args } => {
+                sig_group_record_dep(members, ids, self_idx, def, args.len(), mut dep_seen, mut out)
+                for a in args { work.push(a.id) }
+            }
+            std.meta.TyNode.Tuple { items } => { for it in items { work.push(it.id) } }
+            std.meta.TyNode.Slice { elem } | std.meta.TyNode.Array { elem, .. } | std.meta.TyNode.Buf { elem } | std.meta.TyNode.View { elem } | std.meta.TyNode.Mut { elem } => work.push(elem.id)
+            std.meta.TyNode.Fn { ty } => {
+                sig_group_push_binder_tys(ty.params, mut work)
+                work.push(ty.ret.id)
+            }
+            std.meta.TyNode.Closure { ty } => {
+                sig_group_push_binder_tys(ty.params, mut work)
+                work.push(ty.ret.id)
+            }
+            std.meta.TyNode.ClosureFrom { ty, .. } => {
+                sig_group_push_binder_tys(ty.params, mut work)
+                work.push(ty.ret.id)
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn sig_group_bind_member(
+    mut g: GroupSlotEnv,
+    d: blood.Def,
+    ids: Vec<blood.Hash>,
+    env: blood.Sigs,
+    row_idx: u64,
+    record_row_edges: bool,
+) -> (Vec<u32>, Vec<blood.Hash>) fails { blood.Unsupported } {
+    let slot_map: Vec<u32> = Vec.with_capacity(d.slots.len())
+    let edges: Vec<blood.Hash> = []
+    let row_edges: Vec<Option<u32>> = if record_row_edges { Vec.with_capacity(d.slots.len()) } else { [] }
+    for s in d.slots {
+        if s.iface {
+            let sib: Option<u64> = sig_group_find_id(ids, mut g.ids_by_def, s.target)
+            if sib is Option.Some(value) {
+                edges.push(sig_sibling_edge(value))
+                let r = value.to_u32()
+                slot_map.push(r)
+                if record_row_edges { row_edges.push(Option.Some(r)) }
+            } else {
+                let at: u64 = if g.use_def_map {
+                    g.env_by_def.get_cloned(s.target) ?? fail sig_gap(blood.Construct.UnsignedDep)
+                } else {
+                    for j in 0..env.defs.len() { if env.defs[j] == s.target { break j } } else { fail sig_gap(blood.Construct.UnsignedDep) }
+                }
+                edges.push(env.sig_view(at).hash)
+                let row = sig_group_add_ext(mut g.deps, env, at, mut g.ext_map)
+                slot_map.push(row)
+                if record_row_edges { row_edges.push(Option.Some(row)) }
+            }
+        } else {
+            slot_map.push(std.u32.MAX)
+            if record_row_edges { row_edges.push(Option<u32>.None) }
+        }
+    }
+    if record_row_edges { g.deps.edges[row_idx] = row_edges }
+    (slot_map, edges)
+}
+
+priv fn sig_group_resolve_one_default(
+    d: blood.Def,
+    mut deps: blood.Sigs,
+    mut member_slot: Vec<u32>,
+    cur: u64,
+    mut sib_defs: Vec<SigSiblingDefaults>,
+    members: Vec<blood.Def>,
+    ids: Vec<blood.Hash>,
+    id_ix: Map<blood.Hash, u64>,
+) fails { GroupRefused } {
+    deps.slot = std.mem.take(mut member_slot)
+    defer { member_slot = std.mem.take(mut deps.slot) }
+    let kind = sig_member_default_kind(d.kind)
+    let pre_types = blood.Types { nodes: [] }
+    let ix = type_interner_new()
+    ty_ix_set_group_defaults(mut ix, std.mem.take(mut sib_defs), Option.Some(cur), sig_member_collapse_self(d.kind))
+    let r = try {
+        match d.kind {
+            blood.DefKind.Struct { type_params, .. } | blood.DefKind.Enum { type_params, .. } | blood.DefKind.Trait { type_params, .. } =>
+                sn_generic_defaults_with_ix(d, deps, type_params, mut pre_types, mut ix)?
+            _ => []
+        }
+    }
+    sib_defs = ty_ix_take_group_defaults(mut ix)
+    let defaults: Vec<Option<blood.TyId>> = match r {
+        Result.Ok(ds) => move ds
+        Result.Err(gap) => fail GroupRefused { member: Option.Some(cur), why: GroupWhy.Unsupported { gap } }
+    }
+    try {
+        let roots: Vec<blood.TyId> = []
+        for pi in 0..defaults.len() {
+            if defaults[pi] is Option.Some(dty) {
+                sig_wf_default_param_scope(pre_types, dty, pi)?
+                roots.push(dty)
+            }
+        }
+        let names = sig_wf_names(pre_types, roots)?
+        for id in names {
+            sig_wf_shape_ix(d, deps, pre_types.nodes[blood.Ordinal.index(id)], defaults.len(), members, ids, id_ix, blood.Site.Whole)?
+        }
+    } catch {
+        blood.Rejected { diags } => fail GroupRefused { member: Option.Some(cur), why: GroupWhy.Rejected { diags } }
+        blood.Unsupported { feature, site, rule } => fail GroupRefused { member: Option.Some(cur), why: GroupWhy.Unsupported { gap: blood.Unsupported { feature, site, rule } } }
+    }
+    sib_defs[cur] = SigSiblingDefaults { kind, defaults: move defaults, types: move pre_types }
+}
+
+/// Resolve each defaulting member's generic defaults in iterative dependency order, keeping sibling
+/// placeholder rows (`SigNode.Test`) intact in `deps` while exposing resolved defaults keyed by row.
+priv fn sig_group_resolve_defaults(
+    members: Vec<blood.Def>,
+    ids: Vec<blood.Hash>,
+    has_def: Vec<bool>,
+    mut deps: blood.Sigs,
+    mut member_slots: Vec<Vec<u32>>,
+) -> Vec<SigSiblingDefaults> fails { GroupRefused } {
+    let n = members.len()
+    let sib_defs: Vec<SigSiblingDefaults> = [SigSiblingDefaults {} for _ in 0..n]
+    let id_ix = if ids.len() > 8 || members.len() > 8 { sig_wf_hash_index(ids) } else { Map.new<blood.Hash, u64>() }
+    let state = Vec.filled<SibDefaultState>(n, SibDefaultState.Fresh)
+    let stack: Vec<SibDfsFrame> = []
+    for start in 0..n {
+        if !(state[start] is SibDefaultState.Fresh) || !has_def[start] { continue }
+        state[start] = SibDefaultState.Active
+        stack.push(SibDfsFrame { member: start, deps: sig_group_collect_default_deps(members, ids, start), next: 0 })
+        while stack.len() != 0 {
+            let top = stack.len() - 1
+            if stack[top].next < stack[top].deps.len() {
+                let dep = stack[top].deps[stack[top].next]
+                stack[top].next += 1
+                match state[dep] {
+                    SibDefaultState.Done => ()
+                    SibDefaultState.Active => fail GroupRefused {
+                        member: Option.Some(stack[top].member),
+                        why: GroupWhy.Rejected { diags: [blood.Diag { site: blood.Site.Whole, code: blood.Code.TypeArgument, args: [blood.DiagArg.Word { text: "cyclic default generic type argument" }] }] },
+                    }
+                    SibDefaultState.Fresh => {
+                        state[dep] = SibDefaultState.Active
+                        stack.push(SibDfsFrame { member: dep, deps: sig_group_collect_default_deps(members, ids, dep), next: 0 })
+                    }
+                }
+            } else {
+                let frame = stack.pop() ?? break
+                let cur = frame.member
+                sig_group_resolve_one_default(members[cur], mut deps, mut member_slots[cur], cur, mut sib_defs, members, ids, id_ix)?
+                state[cur] = SibDefaultState.Done
+            }
+        }
+    }
+    sib_defs
+}
+
+priv fn sig_fields_open_defaults(fields: [blood.SigField]) -> u64 {
+    let count: u64 = 0
+    for f in fields { if f.has_default && f.default is .None { count += 1 } }
+    count
+}
+
+priv fn sig_node_open_defaults(node: blood.SigNode) -> u64 {
+    match node {
+        .Struct { fields, .. } => sig_fields_open_defaults(fields.view_of())
+        .Enum { variants, .. } => {
+            let count: u64 = 0
+            for v in variants { count += sig_fields_open_defaults(v.fields.view_of()) }
+            count
+        }
+        _ => 0
+    }
+}
+
+priv fn sig_group_bind_all(
+    mut slot_env: GroupSlotEnv,
+    members: Vec<blood.Def>,
+    ids: Vec<blood.Hash>,
+    env: blood.Sigs,
+) -> (Vec<Vec<u32>>, Vec<Vec<blood.Hash>>) fails { GroupRefused } {
+    let n = members.len()
+    let slot_maps: Vec<Vec<u32>> = Vec.with_capacity(n)
+    let edge_maps: Vec<Vec<blood.Hash>> = Vec.with_capacity(n)
+    for j in 0..n {
+        try {
+            let (sm, em) = sig_group_bind_member(mut slot_env, members[j], ids, env, j, true)?
+            slot_maps.push(move sm)
+            edge_maps.push(move em)
+        } catch {
+            blood.Unsupported { feature, site, rule } => fail GroupRefused {
+                member: Option.Some(j),
+                why: GroupWhy.Unsupported { gap: blood.Unsupported { feature, site, rule } },
+            }
+        }
+    }
+    (slot_maps, edge_maps)
+}
+
+/// Re-sign `Struct`/`Enum` members whose field defaults stayed open during pass 1 because sibling
+/// rows `0..n` held `sig_sibling_placeholder()` (`SigNode.Test`). Runs synchronous rounds against
+/// the prior snapshot in `slot_env.deps.sigs[0..n]` (with `deps.edges[0..n]` populated), refreshing
+/// changed rows only between rounds until no open default closes. Each continuing round strictly
+/// reduces the open-default count, so closing is order-independent, resolves acyclic multi-hop
+/// chains, and terminates on cyclic defaults.
+priv fn sig_group_close_field_defaults(
+    members: Vec<blood.Def>,
+    ids: Vec<blood.Hash>,
+    env: blood.Sigs,
+    mut slot_env: GroupSlotEnv,
+    mut gens: Vec<Vec<blood.SigGeneric>>,
+    mut tys: Vec<blood.Types>,
+    mut nodes: Vec<blood.SigNode>,
+    mut vals: Vec<Vec<blood.SigValue>>,
+    mut sib_defs: Vec<SigSiblingDefaults>,
+    mut material: Vec<u8>,
+) fails { GroupRefused } {
+    let n = members.len()
+    // `slot_env.deps` is built from `Sigs.empty()` using only `push_sig`, so rows `0..n` are local.
+    for j in 0..n {
+        slot_env.deps.sigs[j] = blood.Sig {
+            hash: sig_sibling_edge(j), generics: gens[j].clone(), types: tys[j].clone(),
+            node: nodes[j].clone(), values: vals[j].clone(),
+        }
+    }
+    let (slot_maps, edge_maps) = sig_group_bind_all(mut slot_env, members, ids, env)?
+    let closure_free = !sig_wf_env_has_closure(slot_env.deps)
+    let open: Vec<u64> = [sig_node_open_defaults(nodes[i]) for i in 0..n]
+    let dirty = Vec.filled<bool>(n, false)
+    let has_group_defs = sib_defs.len() != 0
+    loop {
+        let changed: Vec<u64> = []
+        for i in 0..n {
+            if open[i] == 0 { continue }
+            let d = members[i]
+            slot_env.deps.slot = std.mem.take(mut slot_maps[i])
+            defer { slot_maps[i] = std.mem.take(mut slot_env.deps.slot) }
+            try {
+                let types = blood.Types { nodes: [] }
+                let generics: Vec<blood.SigGeneric> = []
+                let values: Vec<blood.SigValue> = []
+                let ix = type_interner_new()
+                ix.closure_free_env = closure_free
+                if has_group_defs {
+                    ty_ix_set_group_defaults(
+                        mut ix, std.mem.take(mut sib_defs), Option.Some(i),
+                        sig_member_collapse_self(d.kind),
+                    )
+                }
+                defer { if has_group_defs { sib_defs = ty_ix_take_group_defaults(mut ix) } }
+                let node = sn_node_with_ix(
+                    d, slot_env.deps, mut types, mut ix, mut generics, mut values,
+                )?
+                let left = sig_node_open_defaults(node)
+                if left < open[i] {
+                    gens[i] = move generics
+                    tys[i] = move types
+                    nodes[i] = move node
+                    vals[i] = move values
+                    open[i] = left
+                    dirty[i] = true
+                    changed.push(i)
+                }
+            } catch {
+                blood.Rejected { diags } => fail GroupRefused {
+                    member: Option.Some(i), why: GroupWhy.Rejected { diags },
+                }
+                blood.Unsupported { feature, site, rule } => fail GroupRefused {
+                    member: Option.Some(i),
+                    why: GroupWhy.Unsupported { gap: blood.Unsupported { feature, site, rule } },
+                }
+            }
+        }
+        if changed.len() == 0 { break }
+        for j in changed {
+            if closure_free && sig_wf_has_closure_in_types(tys[j]) { closure_free = false }
+            slot_env.deps.sigs[j] = blood.Sig {
+                hash: sig_sibling_edge(j), generics: gens[j].clone(), types: tys[j].clone(),
+                node: nodes[j].clone(), values: vals[j].clone(),
+            }
+        }
+    }
+    for i in 0..n {
+        if !dirty[i] { continue }
+        let h = blood.hash_to_bytes(
+            sig_digest(gens[i], tys[i], nodes[i], [], vals[i], edge_maps[i]),
+        )
+        let base = i * 32
+        for k in 0..32 { material[base + k] = h[k] }
+    }
+}
+
+/// sig_of_group, saying which member a refusal came from.
+pub fn sig_of_group_at(members: Vec<blood.Def>, env: blood.Sigs) -> Vec<blood.Sig> fails { GroupRefused } {
+    let n: u64 = members.len()
+    if n < 2 || env.defs.len() != env.sig_count() { fail group_gap(Option<u64>.None) }
+    let g: blood.GroupMember = members[0].group ?? fail group_gap(Option<u64>.None)
+    let ids: Vec<blood.Hash> = []
+    for i in 0..n {
+        let m: blood.GroupMember = members[i].group ?? fail group_gap(Option.Some(i))
+        if m.group_hash != g.group_hash || m.index.to_u64() != i || m.count.to_u64() != n { fail group_gap(Option.Some(i)) }
+        ids.push(blood.member_hash(g.group_hash, i))
+    }
+    let gens: Vec<Vec<blood.SigGeneric>> = []
+    let tys: Vec<blood.Types> = []
+    let nodes: Vec<blood.SigNode> = []
+    let vals: Vec<Vec<blood.SigValue>> = []
+    let material: Vec<u8> = []
+    let any_open_default = false
+    // Share sibling placeholder rows (0..n) and opened external rows across all group members
+    // so mutual-recursion groups clone each external Sig once instead of once per member.
+    let deps = blood.Sigs.empty()
+    for j in 0..n {
+        deps.defs.push(ids[j])
+        deps.push_sig(sig_sibling_placeholder())
+        deps.names.push("")
+        deps.edges.push([])
+    }
+    let slot_env = GroupSlotEnv { deps, use_def_map: env.defs.len() > 16 }
+    if slot_env.use_def_map {
+        for j in 0..env.defs.len() {
+            if !slot_env.env_by_def.contains(env.defs[j]) { slot_env.env_by_def.insert(env.defs[j], j) }
+        }
+    }
+    let has_def = [sig_member_any_default(m.kind) for m in members]
+    let any_defaults = for hd in has_def { if hd { break true } } else { false }
+    let member_slots: Vec<Vec<u32>> = []
+    let member_edges: Vec<Vec<blood.Hash>> = []
+    let sib_defs: Vec<SigSiblingDefaults> = []
+    if any_defaults {
+        let (ms, me) = sig_group_bind_all(mut slot_env, members, ids, env)?
+        member_slots = move ms
+        member_edges = move me
+        sib_defs = sig_group_resolve_defaults(members, ids, has_def, mut slot_env.deps, mut member_slots)?
+    }
+    for i in 0..n {
+        try {
+            let d: blood.Def = members[i]
+            let edges: Vec<blood.Hash> = if any_defaults {
+                slot_env.deps.slot = std.mem.take(mut member_slots[i])
+                std.mem.take(mut member_edges[i])
+            } else {
+                let (sm, em) = sig_group_bind_member(mut slot_env, d, ids, env, i, false)?
+                slot_env.deps.slot = move sm
+                move em
+            }
+            let types = blood.Types { nodes: [] }
+            let generics: Vec<blood.SigGeneric> = []
+            let values: Vec<blood.SigValue> = []
+            let node: blood.SigNode = if any_defaults {
+                let ix = type_interner_new()
+                ty_ix_set_group_defaults(mut ix, std.mem.take(mut sib_defs), Option.Some(i), sig_member_collapse_self(d.kind))
+                defer { sib_defs = ty_ix_take_group_defaults(mut ix) }
+                sn_node_with_ix(d, slot_env.deps, mut types, mut ix, mut generics, mut values)?
+            } else {
+                sn_node(d, slot_env.deps, mut types, mut generics, mut values)?
+            }
+            sig_wf_header(d, slot_env.deps, types, generics, node, members, ids)?
+            check_op_generics(d, slot_env.deps)?
+            if !any_open_default && sig_node_open_defaults(node) != 0 { any_open_default = true }
+            let h = blood.hash_to_bytes(sig_digest(generics, types, node, [], values, edges))
+            for k in 0..32 { material.push(h[k]) }
+            gens.push(generics)
+            tys.push(types)
+            nodes.push(node)
+            vals.push(values)
+        } catch {
+            blood.Rejected { diags } => fail GroupRefused { member: Option.Some(i), why: GroupWhy.Rejected { diags } }
+            blood.Unsupported { feature, site, rule } => fail GroupRefused { member: Option.Some(i), why: GroupWhy.Unsupported { gap: blood.Unsupported { feature, site, rule } } }
+        }
+    }
+    slot_env.deps.slot = []
+    if sig_wf_finite_group(members, tys, nodes, gens, ids, slot_env.deps) is Option.Some(r) {
+        fail GroupRefused { member: Option.Some(r.member), why: GroupWhy.Rejected { diags: [sig_wf_infinite(r.why, r.site)] } }
+    }
+    if sig_wf_closure_wrappers_group(members, tys, nodes, ids, slot_env.deps) is Option.Some(m) {
+        fail GroupRefused { member: Option.Some(m), why: GroupWhy.Unsupported { gap: blood.Unsupported { feature: blood.Feature.Closure, site: blood.Site.Whole } } }
+    }
+    if any_open_default {
+        sig_group_close_field_defaults(
+            members, ids, env, mut slot_env, mut gens, mut tys, mut nodes, mut vals,
+            mut sib_defs, mut material,
+        )?
+    }
+    let group: [u8; 32] = std.hash.blake3_derive_key("b2.sig.group.v1", material.view_of())
+    let out: Vec<blood.Sig> = Vec.with_capacity(n)
+    for i in 0..n {
+        let key: Vec<u8> = []
+        for k in 0..32 { key.push(group[k]) }
+        for k in 0..4 { key.push(((i >> (8 * k)) & 255).to_u8()) }
+        let hash: blood.Hash = blood.digest("b2.sig.member.v1", key.view_of())
+        let generics = std.mem.replace<Vec<blood.SigGeneric>>(mut gens[i], [])
+        let types = std.mem.replace<blood.Types>(mut tys[i], blood.Types { nodes: [] })
+        let node = std.mem.replace<blood.SigNode>(mut nodes[i], blood.SigNode.Test { params: [] })
+        let values = std.mem.replace<Vec<blood.SigValue>>(mut vals[i], [])
+        out.push(blood.Sig { hash, generics, types, node, values })
+    }
+    out
+}

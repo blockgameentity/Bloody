@@ -1,0 +1,1495 @@
+namespace bsqlite
+
+// Concurrent active statements on a single Database (B10c):
+// - per-statement cursor/frame isolation (fast_paths on and off)
+// - active_readers / active_writer refcounting and WAL read-mark pinning
+// - autocommit and explicit-transaction interleaving (different & same table)
+// - RETURNING drain concurrency and clean Busy refusal on DDL/VACUUM/ROLLBACK/close
+
+priv fn cs_finish(move st: Statement, mut db: Database) -> Result<(), Error> needs { std.sys.Fs } {
+    match Statement.finish(move st, mut db) {
+        .Closed => .Ok(()),
+        .Failed(e) => .Err(e),
+        .WrongOwner(still) => { release_statement(move still); .Err(.Usage) },
+    }
+}
+
+priv fn cs_cell_int(v: OwnedVal) -> i64 fails { Error } {
+    if v is .Int(n) { return n }
+    fail Error.Corrupt
+}
+
+priv fn cs_int(st: Statement, col: u32) -> i64 fails { Error } {
+    cs_cell_int(st.column(col)?)?
+}
+
+priv fn cs_cell_text_eq(v: OwnedVal, want: [u8]) -> bool {
+    let .Text(got) = v else { return false }
+    if got.len() != want.len { return false }
+    for i in 0..want.len { if got[i] != want[i] { return false } }
+    true
+}
+
+priv fn cs_text_eq(st: Statement, col: u32, want: [u8]) -> bool fails { Error } {
+    cs_cell_text_eq(st.column(col)?, want)
+}
+
+priv fn cs_expect(cond: bool) fails { Error } {
+    if !cond { fail Error.Corrupt }
+}
+
+priv fn cs_query_int(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let r = db.query(sql)?
+    if r.rows.len() == 1 && r.rows[0].vals.len() >= 1 && r.rows[0].vals[0] is .Int(v) { return v }
+    fail Error.Corrupt
+}
+
+priv fn cs_assert_idle(db: Database) {
+    assert db.active_readers == 0
+    assert db.active_writer == 0
+    assert db.active_serial == 0
+    assert db.session.active_readers == 0
+    assert db.session.active_writer == 0
+    assert db.session.frame_owner == 0
+    assert db.session.reading.len() == 0
+    assert db.session.draining.len() == 0
+    assert !db.session.pager.read_lock_held
+    assert !db.session.pager.tx_write_lock
+}
+
+priv fn cs_seed_wal(path: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer(path, "/")?
+    defer Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); CREATE TABLE log(id INTEGER PRIMARY KEY, k INT, tag TEXT); INSERT INTO t VALUES(1,'one'),(2,'two'),(3,'three'),(4,'four');")?
+}
+
+priv fn cs_run_nested(fast: bool) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer("/cs_nested", "/")?
+    defer Database.close(move db)
+    let flag = if fast { "1" } else { "0" }
+    let _ = db.exec("PRAGMA bsqlite_fast_paths=${flag}; CREATE TABLE t(k INTEGER PRIMARY KEY, grp INT, v TEXT); INSERT INTO t VALUES(1,1,'a'),(2,1,'b'),(3,2,'c'),(4,2,'d'),(5,3,'e');")?
+    let outer = db.prepare("SELECT k, grp, v FROM t ORDER BY k")?
+    let inner = match (try db.prepare("SELECT k, v FROM t WHERE grp = ?1 ORDER BY k DESC")) {
+        .Ok(s) => move s,
+        .Err(e) => { let _ = cs_finish(move outer, mut db); fail e },
+    }
+    let pt = match (try db.prepare("SELECT v FROM t WHERE k = ?1")) {
+        .Ok(s) => move s,
+        .Err(e) => { let _ = cs_finish(move outer, mut db); let _ = cs_finish(move inner, mut db); fail e },
+    }
+    let run: Result<(), Error> = try {
+        let seen_outer = 0i64
+        let pairs = 0i64
+        while outer.step(mut db)? == .Row {
+            seen_outer += 1
+            let ok = cs_int(outer, 0)?
+            let grp = cs_int(outer, 1)?
+            cs_expect(ok == seen_outer)?
+            cs_expect(db.active_readers == 1)?
+            // Point lookup inside active scan (FastSelect when fast_paths=1).
+            pt.bind(1, .Int(ok))?
+            cs_expect(pt.step(mut db)? == .Row)?
+            cs_expect(db.active_readers == 2)?
+            // Inner ordered scan while both outer and pt are parked on ROW.
+            inner.bind(1, .Int(grp))?
+            while inner.step(mut db)? == .Row {
+                cs_expect(db.active_readers == 3)?
+                let ik = cs_int(inner, 0)?
+                cs_expect(ik >= 1 && ik <= 5)?
+                pairs += 1
+            }
+            cs_expect(db.active_readers == 2)?
+            inner.reset(mut db)?
+            // Stepping inner and resetting it must not clobber outer or pt column values.
+            cs_expect(cs_int(outer, 0)? == ok && cs_int(outer, 1)? == grp)?
+            if ok == 1 { cs_expect(cs_text_eq(pt, 0, b"a")? && cs_text_eq(outer, 2, b"a")?)? }
+            if ok == 5 { cs_expect(cs_text_eq(pt, 0, b"e")? && cs_text_eq(outer, 2, b"e")?)? }
+            cs_expect(pt.step(mut db)? == .Done)?
+            pt.reset(mut db)?
+            cs_expect(db.active_readers == 1)?
+        }
+        cs_expect(seen_outer == 5)?
+        // grp 1 has 2 rows (2*2=4), grp 2 has 2 rows (2*2=4), grp 3 has 1 row (1*1=1) => 9
+        cs_expect(pairs == 9)?
+    }
+    let r1 = cs_finish(move pt, mut db)
+    let r2 = cs_finish(move inner, mut db)
+    let r3 = cs_finish(move outer, mut db)
+    if run is .Err(e) { fail e }
+    if r1 is .Err(e) { fail e }
+    if r2 is .Err(e) { fail e }
+    if r3 is .Err(e) { fail e }
+    cs_assert_idle(db)
+}
+
+test "concurrent: nested SELECT inside SELECT matches with fast_paths on and off" {
+    provide { std.sys.MemFs } { cs_run_nested(true)? }
+    provide { std.sys.MemFs } { cs_run_nested(false)? }
+}
+
+test "concurrent: six interleaved SELECTs with out-of-order reset, finish, GROUP BY and PRAGMA" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/cs_six", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, g INT, v TEXT); INSERT INTO t VALUES(1,0,'v1'),(2,1,'v2'),(3,0,'v3'),(4,1,'v4'),(5,0,'v5');")?
+        let a = db.prepare("SELECT k, v FROM t ORDER BY k")?
+        let b = match (try db.prepare("SELECT k, v FROM t ORDER BY k DESC")) {
+            .Ok(s) => move s,
+            .Err(err) => { let _ = cs_finish(move a, mut db); fail err },
+        }
+        let c = match (try db.prepare("SELECT k FROM t WHERE k >= 2 ORDER BY k")) {
+            .Ok(s) => move s,
+            .Err(err) => { let _ = cs_finish(move a, mut db); let _ = cs_finish(move b, mut db); fail err },
+        }
+        let d = match (try db.prepare("SELECT g, count(*) FROM t GROUP BY g ORDER BY g")) {
+            .Ok(s) => move s,
+            .Err(err) => { let _ = cs_finish(move a, mut db); let _ = cs_finish(move b, mut db); let _ = cs_finish(move c, mut db); fail err },
+        }
+        let e = match (try db.prepare("SELECT k, v FROM t WHERE k = 4")) {
+            .Ok(s) => move s,
+            .Err(err) => { let _ = cs_finish(move a, mut db); let _ = cs_finish(move b, mut db); let _ = cs_finish(move c, mut db); let _ = cs_finish(move d, mut db); fail err },
+        }
+        let f = match (try db.prepare("PRAGMA table_info(t)")) {
+            .Ok(s) => move s,
+            .Err(err) => { let _ = cs_finish(move a, mut db); let _ = cs_finish(move b, mut db); let _ = cs_finish(move c, mut db); let _ = cs_finish(move d, mut db); let _ = cs_finish(move e, mut db); fail err },
+        }
+        let run: Result<(), Error> = try {
+            // Round 1: activate all 6 concurrently.
+            assert a.step(mut db)? == .Row && cs_int(a, 0)? == 1
+            assert b.step(mut db)? == .Row && cs_int(b, 0)? == 5
+            assert c.step(mut db)? == .Row && cs_int(c, 0)? == 2
+            assert d.step(mut db)? == .Row && cs_int(d, 0)? == 0 && cs_int(d, 1)? == 3
+            assert e.step(mut db)? == .Row && cs_int(e, 0)? == 4
+            assert f.step(mut db)? == .Row && cs_text_eq(f, 1, b"k")?
+            assert db.active_readers == 6
+            assert db.session.frame_owner == a.serial
+            assert db.session.reading.len() == 0
+            // All 6 retained their own column values.
+            assert cs_text_eq(a, 1, b"v1")? && cs_text_eq(b, 1, b"v5")?
+            assert cs_int(c, 0)? == 2 && cs_text_eq(e, 1, b"v4")?
+            // Reset the middle statement c early, then step remaining.
+            c.reset(mut db)?
+            assert db.active_readers == 5
+            // Finish a (which owned Session.frame) while b, d, e, f remain active.
+            assert a.step(mut db)? == .Row && cs_int(a, 0)? == 2
+            a.reset(mut db)?
+            assert db.active_readers == 4
+            assert db.session.frame_owner == 0
+            // Re-start c: it claims Session.frame without disturbing b's overflow frame.
+            assert c.step(mut db)? == .Row && cs_int(c, 0)? == 2
+            assert db.active_readers == 5
+            assert b.step(mut db)? == .Row && cs_int(b, 0)? == 4 && cs_text_eq(b, 1, b"v4")?
+            assert d.step(mut db)? == .Row && cs_int(d, 0)? == 1 && cs_int(d, 1)? == 2
+            assert d.step(mut db)? == .Done
+            assert e.step(mut db)? == .Done
+            assert f.step(mut db)? == .Row && cs_text_eq(f, 1, b"g")?
+            assert f.step(mut db)? == .Row && cs_text_eq(f, 1, b"v")?
+            assert f.step(mut db)? == .Done
+            assert db.active_readers == 2
+            // Drain b and c out of order.
+            assert b.step(mut db)? == .Row && cs_int(b, 0)? == 3
+            assert c.step(mut db)? == .Row && cs_int(c, 0)? == 3
+            assert b.step(mut db)? == .Row && cs_int(b, 0)? == 2
+            assert b.step(mut db)? == .Row && cs_int(b, 0)? == 1
+            assert b.step(mut db)? == .Done
+            assert db.active_readers == 1
+            assert c.step(mut db)? == .Row && cs_int(c, 0)? == 4
+            assert c.step(mut db)? == .Row && cs_int(c, 0)? == 5
+            assert c.step(mut db)? == .Done
+            assert db.active_readers == 0
+        }
+        let ra = cs_finish(move a, mut db)
+        let rb = cs_finish(move b, mut db)
+        let rc = cs_finish(move c, mut db)
+        let rd = cs_finish(move d, mut db)
+        let re = cs_finish(move e, mut db)
+        let rf = cs_finish(move f, mut db)
+        if run is .Err(err) { fail err }
+        if ra is .Err(err) { fail err }
+        if rb is .Err(err) { fail err }
+        if rc is .Err(err) { fail err }
+        if rd is .Err(err) { fail err }
+        if re is .Err(err) { fail err }
+        if rf is .Err(err) { fail err }
+        cs_assert_idle(db)
+    }
+}
+
+test "concurrent: WAL read-mark stays pinned across sibling finish, local commit, failed insert and blocks conn2 checkpoint" {
+    provide { std.sys.MemFs } {
+        cs_seed_wal("/cs_wal")?
+        let c1 = Database.open_writer("/cs_wal", "/")?
+        defer Database.close(move c1)
+        let c2 = Database.open_writer("/cs_wal", "/")?
+        defer Database.close(move c2)
+        // Ensure a fresh WAL commit exists so TRUNCATE has real frames to block on.
+        let _ = c1.exec("INSERT INTO t VALUES(5,'five')")?
+        let s1 = c1.prepare("SELECT k, v FROM t ORDER BY k")?
+        let s2 = match (try c1.prepare("SELECT k FROM t WHERE k >= 3 ORDER BY k")) {
+            .Ok(s) => move s,
+            .Err(e) => { let _ = cs_finish(move s1, mut c1); fail e },
+        }
+        let ins = match (try c1.prepare("INSERT INTO log(k, tag) VALUES(?1, ?2)")) {
+            .Ok(s) => move s,
+            .Err(e) => { let _ = cs_finish(move s1, mut c1); let _ = cs_finish(move s2, mut c1); fail e },
+        }
+        let run: Result<(), Error> = try {
+            assert s1.step(mut c1)? == .Row && cs_int(s1, 0)? == 1
+            assert c1.active_readers == 1 && c1.session.pager.read_lock_held
+            // Second reader enters and finishes: read-mark must remain pinned for s1.
+            assert s2.step(mut c1)? == .Row && cs_int(s2, 0)? == 3
+            assert c1.active_readers == 2 && c1.session.pager.read_lock_held
+            s2.reset(mut c1)?
+            assert c1.active_readers == 1 && c1.session.pager.read_lock_held
+            // Local autocommit INSERT commits on another table; read-mark stays pinned.
+            ins.bind(1, .Int(1))?
+            ins.bind(2, .Text(std.bytes.of_str("ok")))?
+            assert ins.step(mut c1)? == .Done
+            ins.reset(mut c1)?
+            assert c1.active_readers == 1 && c1.active_writer == 0
+            assert c1.session.pager.read_lock_held && !c1.session.pager.tx_write_lock
+            // A failed autocommit INSERT (UNIQUE violation) rolls back without dropping
+            // the read-mark or poisoning catalog_current (B4).
+            assert (try c1.exec("INSERT INTO t VALUES(1,'dup')")) is .Err(.Constraint)
+            assert c1.active_readers == 1 && c1.session.pager.read_lock_held && !c1.session.pager.tx_write_lock
+            assert cs_query_int(mut c1, "SELECT count(*) FROM log")? == 1
+            // Another connection attempting TRUNCATE checkpoint is blocked while s1 is active.
+            assert (try c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+            // Another connection commits a new row; c1's own autocommit write while s1 is
+            // pinned to the older snapshot must fail Busy with EXT_BUSY_SNAPSHOT.
+            let _ = c2.exec("INSERT INTO log(k, tag) VALUES(99, 'from_c2')")?
+            clear_pager_err(mut c1.session.pager)
+            assert (try c1.exec("INSERT INTO log(k, tag) VALUES(2, 'stale')")) is .Err(.Busy)
+            assert c1.session.pager.err_ext == EXT_BUSY_SNAPSHOT && c1.session.pager.err_primary == 0
+            assert !(c1.session.pager.phase is .Poisoned)
+            assert c1.active_readers == 1 && c1.session.pager.read_lock_held && !c1.session.pager.tx_write_lock
+            // Direct Session calls to change_schema and reindex_control bypass ss_execute's
+            // outer busy guard and defer; when ensure_fresh_session fails EXT_BUSY_SNAPSHOT they
+            // must release tx_write_lock (leaving c2 writable) and keep s1's WAL read-mark pinned.
+            assert c1.session.active_readers == 1
+            clear_pager_err(mut c1.session.pager)
+            assert (try change_schema(mut c1.session, "CREATE TABLE stale_ddl(x INTEGER)")) is .Err(.Busy)
+            assert c1.session.pager.err_ext == EXT_BUSY_SNAPSHOT && c1.session.pager.err_primary == 0
+            assert !c1.session.pager.tx_write_lock && c1.session.pager.read_lock_held
+            clear_pager_err(mut c1.session.pager)
+            assert (try reindex_control(mut c1.session, .All)) is .Err(.Busy)
+            assert c1.session.pager.err_ext == EXT_BUSY_SNAPSHOT && c1.session.pager.err_primary == 0
+            assert !c1.session.pager.tx_write_lock && c1.session.pager.read_lock_held
+            // Direct control() for Vacuum, SetJournalMode, and SetLockingMode must likewise keep
+            // s1's WAL read-mark pinned (via release_session_locks) when refresh fails Busy.
+            let ctl_out = Output.staged("")
+            defer ctl_out.release()
+            clear_pager_err(mut c1.session.pager)
+            assert (try control(mut c1.session, .Vacuum, false, mut ctl_out)) is .Err(.Busy)
+            assert c1.session.pager.err_ext == EXT_BUSY_SNAPSHOT && !c1.session.pager.tx_write_lock && c1.session.pager.read_lock_held
+            clear_pager_err(mut c1.session.pager)
+            assert (try control(mut c1.session, .Pragma(.SetJournalMode(.Rollback)), false, mut ctl_out)) is .Err(.Busy)
+            assert c1.session.pager.err_ext == EXT_BUSY_SNAPSHOT && !c1.session.pager.tx_write_lock && c1.session.pager.read_lock_held
+            clear_pager_err(mut c1.session.pager)
+            assert (try control(mut c1.session, .Pragma(.SetLockingMode(true)), false, mut ctl_out)) is .Err(.Busy)
+            assert c1.session.pager.err_ext == EXT_BUSY_SNAPSHOT && !c1.session.pager.tx_write_lock && c1.session.pager.read_lock_held
+            let _ = c2.exec("DELETE FROM log WHERE k = 999")?
+            // s1 still completes reading its rows cleanly.
+            assert s1.step(mut c1)? == .Row && cs_int(s1, 0)? == 2
+            assert s1.step(mut c1)? == .Row && cs_int(s1, 0)? == 3
+            assert s1.step(mut c1)? == .Row && cs_int(s1, 0)? == 4
+            assert s1.step(mut c1)? == .Row && cs_int(s1, 0)? == 5
+            assert s1.step(mut c1)? == .Done
+            assert c1.active_readers == 0 && !c1.session.pager.read_lock_held
+            // Now that s1 finished, c2 can TRUNCATE checkpoint cleanly.
+            let _ = c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+            assert cs_query_int(mut c1, "SELECT count(*) FROM log")? == 2
+        }
+        let r1 = cs_finish(move ins, mut c1)
+        let r2 = cs_finish(move s2, mut c1)
+        let r3 = cs_finish(move s1, mut c1)
+        if run is .Err(e) { fail e }
+        if r1 is .Err(e) { fail e }
+        if r2 is .Err(e) { fail e }
+        if r3 is .Err(e) { fail e }
+        cs_assert_idle(c1)
+        cs_assert_idle(c2)
+    }
+}
+
+priv fn cs_pad(tag: str) -> str {
+    let s = tag.clone()
+    for _ in 0..40 { s.push("abcde") }
+    s
+}
+
+test "concurrent: autocommit SELECT interleaved with INSERT/UPDATE/DELETE on different and same table (with page splits)" {
+    provide { std.sys.MemFs } {
+        for fast in [true, false] {
+            let path = if fast { "/cs_same_1" } else { "/cs_same_0" }
+            let db = Database.open_writer(path, "/")?
+            defer Database.close(move db)
+            let flag = if fast { "1" } else { "0" }
+            let _ = db.exec("PRAGMA bsqlite_fast_paths=${flag}; PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t1(k INTEGER PRIMARY KEY, v TEXT); CREATE TABLE t2(k INTEGER PRIMARY KEY, v TEXT);")?
+            let _ = db.exec("INSERT INTO t1 VALUES(1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e'),(6,'f'),(7,'g'),(8,'h'),(9,'i'),(10,'j');")?
+            // 1) Read t1 while writing t2 via prepared statement and db.exec.
+            let scan = db.prepare("SELECT k, v FROM t1 ORDER BY k")?
+            let ins2 = match (try db.prepare("INSERT INTO t2 VALUES(?1, ?2)")) {
+                .Ok(s) => move s,
+                .Err(e) => { let _ = cs_finish(move scan, mut db); fail e },
+            }
+            let r_diff: Result<(), Error> = try {
+                let count = 0i64
+                while scan.step(mut db)? == .Row {
+                    let k = cs_int(scan, 0)?
+                    count += 1
+                    assert k == count
+                    ins2.bind(1, .Int(k))?
+                    ins2.bind(2, .Text(std.bytes.of_str("copied")))?
+                    assert ins2.step(mut db)? == .Done
+                    ins2.reset(mut db)?
+                }
+                assert count == 10
+            }
+            let fd = cs_finish(move ins2, mut db)
+            let fs = cs_finish(move scan, mut db)
+            if r_diff is .Err(e) { fail e }
+            if fd is .Err(e) { fail e }
+            if fs is .Err(e) { fail e }
+            assert cs_query_int(mut db, "SELECT count(*) FROM t2")? == 10
+            cs_assert_idle(db)
+
+            // 2) Same table: scan t1 ascending while deleting next row, updating another,
+            //    and inserting 60 padded rows (>512B pages -> many B-tree splits!).
+            let same = db.prepare("SELECT k, v FROM t1 ORDER BY k")?
+            let ins1 = match (try db.prepare("INSERT INTO t1 VALUES(?1, ?2)")) {
+                .Ok(s) => move s,
+                .Err(e) => { let _ = cs_finish(move same, mut db); fail e },
+            }
+            let r_same: Result<(), Error> = try {
+                assert same.step(mut db)? == .Row && cs_int(same, 0)? == 1
+                // Delete row 2, update row 3, insert rows 100..159 (triggers many 512B splits).
+                let _ = db.exec("DELETE FROM t1 WHERE k = 2; UPDATE t1 SET v = 'updated_3' WHERE k = 3;")?
+                for n in 100..160 {
+                    ins1.bind(1, .Int(n.to_i64()))?
+                    ins1.bind(2, .Text(std.bytes.of_str(cs_pad("row"))))?
+                    assert ins1.step(mut db)? == .Done
+                    ins1.reset(mut db)?
+                }
+                // Next row must be strictly increasing, skip deleted 2, see updated 3, and never panic/duplicate.
+                let prev = 1i64
+                let saw3 = false
+                let total = 1i64
+                while same.step(mut db)? == .Row {
+                    let k = cs_int(same, 0)?
+                    assert k > prev && k != 2
+                    if k == 3 { assert cs_text_eq(same, 1, b"updated_3")?; saw3 = true }
+                    prev = k
+                    total += 1
+                }
+                assert saw3 && total == 69
+            }
+            let f1 = cs_finish(move ins1, mut db)
+            let f2 = cs_finish(move same, mut db)
+            if r_same is .Err(e) { fail e }
+            if f1 is .Err(e) { fail e }
+            if f2 is .Err(e) { fail e }
+            cs_assert_idle(db)
+
+            // 3) Reverse scan with same-table deletes and inserts.
+            let rev = db.prepare("SELECT k FROM t1 WHERE k <= 10 ORDER BY k DESC")?
+            let r_rev: Result<(), Error> = try {
+                assert rev.step(mut db)? == .Row && cs_int(rev, 0)? == 10
+                let _ = db.exec("DELETE FROM t1 WHERE k = 9; INSERT INTO t1 VALUES(2, 'back');")?
+                let prev = 10i64
+                let saw2 = false
+                while rev.step(mut db)? == .Row {
+                    let k = cs_int(rev, 0)?
+                    assert k < prev && k != 9
+                    if k == 2 { saw2 = true }
+                    prev = k
+                }
+                assert saw2 && prev == 1
+            }
+            let fr = cs_finish(move rev, mut db)
+            if r_rev is .Err(e) { fail e }
+            if fr is .Err(e) { fail e }
+            cs_assert_idle(db)
+        }
+    }
+}
+
+test "concurrent: secondary index scan repositions cleanly across same-table deletes and splits" {
+    provide { std.sys.MemFs } {
+        for fast in [true, false] {
+            let path = if fast { "/cs_idx_1" } else { "/cs_idx_0" }
+            let flag = if fast { "1" } else { "0" }
+            let db = Database.open_writer(path, "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; PRAGMA bsqlite_fast_paths=${flag}; CREATE TABLE t(k INTEGER PRIMARY KEY, score INT, pad TEXT); CREATE INDEX ix_score ON t(score);")?
+            for i in 1..15 {
+                let _ = db.exec("INSERT INTO t VALUES(${i}, ${i * 10}, 'init')")?
+            }
+            let scan = db.prepare("SELECT k, score FROM t INDEXED BY ix_score WHERE score >= 10")?
+            let run: Result<(), Error> = try {
+                assert scan.step(mut db)? == .Row && cs_int(scan, 1)? == 10
+                let _ = db.exec("DELETE FROM t WHERE k = 2; UPDATE t SET score = 250 WHERE k = 3;")?
+                for i in 100..160 {
+                    let _ = db.exec("INSERT INTO t VALUES(${i}, ${i * 10}, '${cs_pad("idx")}')")?
+                }
+                let prev_score = 10i64
+                let count = 1i64
+                while scan.step(mut db)? == .Row {
+                    let k = cs_int(scan, 0)?
+                    let sc = cs_int(scan, 1)?
+                    assert k != 2
+                    assert sc >= prev_score
+                    prev_score = sc
+                    count += 1
+                }
+                assert count == 73
+            }
+            let rf = cs_finish(move scan, mut db)
+            if run is .Err(e) { fail e }
+            if rf is .Err(e) { fail e }
+            cs_assert_idle(db)
+        }
+    }
+}
+
+test "concurrent: explicit BEGIN (DEFERRED and IMMEDIATE) with COMMIT and ROLLBACK" {
+    provide { std.sys.MemFs } {
+        cs_seed_wal("/cs_tx")?
+        let c1 = Database.open_writer("/cs_tx", "/")?
+        defer Database.close(move c1)
+        let c2 = Database.open_writer("/cs_tx", "/")?
+        defer Database.close(move c2)
+        // DEFERRED: ROLLBACK while active returns Busy; once reset, ROLLBACK succeeds.
+        let _ = c1.exec("BEGIN; INSERT INTO t VALUES(10,'tmp');")?
+        let s1 = c1.prepare("SELECT k FROM t ORDER BY k")?
+        let r1: Result<(), Error> = try {
+            assert s1.step(mut c1)? == .Row && cs_int(s1, 0)? == 1
+            assert (try c1.exec("ROLLBACK")) is .Err(.Busy)
+            assert in_transaction(c1.session.pager)
+            let _ = c1.exec("UPDATE t SET v = 'u' WHERE k = 10")?
+            assert s1.step(mut c1)? == .Row && cs_int(s1, 0)? == 2
+            s1.reset(mut c1)?
+            let _ = c1.exec("ROLLBACK")?
+            assert !in_transaction(c1.session.pager)
+            assert cs_query_int(mut c1, "SELECT count(*) FROM t")? == 4
+        }
+        let f1 = cs_finish(move s1, mut c1)
+        if r1 is .Err(e) { fail e }
+        if f1 is .Err(e) { fail e }
+        cs_assert_idle(c1)
+
+        // IMMEDIATE: COMMIT while SELECT is active succeeds and keeps WAL read-mark pinned until SELECT ends.
+        let _ = c1.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(11,'perm');")?
+        let s2 = c1.prepare("SELECT k FROM t WHERE k >= 10 ORDER BY k")?
+        let r2: Result<(), Error> = try {
+            assert s2.step(mut c1)? == .Row && cs_int(s2, 0)? == 11
+            let _ = c1.exec("INSERT INTO t VALUES(12,'perm2')")?
+            let _ = c1.exec("COMMIT")?
+            assert !in_transaction(c1.session.pager)
+            assert !c1.session.pager.tx_write_lock
+            assert c1.active_readers == 1 && c1.session.pager.read_lock_held
+            assert (try c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+            assert s2.step(mut c1)? == .Row && cs_int(s2, 0)? == 12
+            assert s2.step(mut c1)? == .Done
+            assert !c1.session.pager.read_lock_held
+            let _ = c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        }
+        let f2 = cs_finish(move s2, mut c1)
+        if r2 is .Err(e) { fail e }
+        if f2 is .Err(e) { fail e }
+        cs_assert_idle(c1)
+
+        // Read-only connection: COMMIT inside BEGIN while SELECT is active keeps read-mark pinned.
+        let _ = c1.exec("INSERT INTO t VALUES(13,'wal_only')")?
+        let ro = Database.open("/cs_tx")?
+        defer Database.close(move ro)
+        let _ = ro.exec("BEGIN")?
+        let rs = ro.prepare("SELECT k FROM t ORDER BY k")?
+        let r3: Result<(), Error> = try {
+            assert rs.step(mut ro)? == .Row && cs_int(rs, 0)? == 1
+            let _ = ro.exec("COMMIT")?
+            assert !in_transaction(ro.session.pager)
+            assert ro.active_readers == 1 && ro.session.pager.read_lock_held
+            assert (try c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+            rs.reset(mut ro)?
+            assert !ro.session.pager.read_lock_held
+            let _ = c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        }
+        let f3 = cs_finish(move rs, mut ro)
+        if r3 is .Err(e) { fail e }
+        if f3 is .Err(e) { fail e }
+        cs_assert_idle(ro)
+    }
+}
+
+test "concurrent: error mid-step, reset mid-step and finalize mid-step never leak active_readers" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/cs_leak", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 5),(2, -9223372036854775808),(3, 7);")?
+        // Error mid-step with a healthy sibling active.
+        let keep = db.prepare("SELECT k FROM t ORDER BY k")?
+        let boom = match (try db.prepare("SELECT abs(v) FROM t ORDER BY k")) {
+            .Ok(s) => move s,
+            .Err(e) => { let _ = cs_finish(move keep, mut db); fail e },
+        }
+        let run: Result<(), Error> = try {
+            assert keep.step(mut db)? == .Row && cs_int(keep, 0)? == 1
+            assert boom.step(mut db)? == .Row && cs_int(boom, 0)? == 5
+            assert db.active_readers == 2
+            // clear_bindings while active fails Usage and does not alter count.
+            assert (try boom.clear_bindings()) is .Err(.Usage)
+            assert db.active_readers == 2
+            assert (try boom.step(mut db)) is .Err(.IntegerOverflow)
+            assert db.active_readers == 1
+            // Resetting failed statement reports sticky error once, leaves count at 1.
+            assert (try boom.reset(mut db)) is .Err(.IntegerOverflow)
+            assert db.active_readers == 1
+            boom.reset(mut db)?
+            assert db.active_readers == 1
+            // Healthy sibling finishes cleanly.
+            assert keep.step(mut db)? == .Row && cs_int(keep, 0)? == 2
+            assert keep.step(mut db)? == .Row && cs_int(keep, 0)? == 3
+            assert keep.step(mut db)? == .Done
+        }
+        let fb = cs_finish(move boom, mut db)
+        let fk = cs_finish(move keep, mut db)
+        if run is .Err(e) { fail e }
+        if fb is .Err(e) { fail e }
+        if fk is .Err(e) { fail e }
+        cs_assert_idle(db)
+
+        // Finalize mid-step (both primary frame owner and overflow frame owner).
+        let s1 = db.prepare("SELECT k FROM t ORDER BY k")?
+        let s2 = match (try db.prepare("SELECT k FROM t ORDER BY k DESC")) {
+            .Ok(s) => move s,
+            .Err(e) => { let _ = cs_finish(move s1, mut db); fail e },
+        }
+        let r2: Result<(), Error> = try {
+            assert s1.step(mut db)? == .Row
+            assert s2.step(mut db)? == .Row
+            assert db.active_readers == 2
+        }
+        let f1 = cs_finish(move s1, mut db)
+        assert db.active_readers == 1 && db.session.frame_owner == 0
+        let f2 = cs_finish(move s2, mut db)
+        if r2 is .Err(e) { fail e }
+        if f1 is .Err(e) { fail e }
+        if f2 is .Err(e) { fail e }
+        cs_assert_idle(db)
+
+        // VACUUM and journal_mode change now succeed because active_readers returned to 0.
+        let _ = db.exec("VACUUM MAIN")?
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        cs_assert_idle(db)
+    }
+}
+
+test "concurrent: INSERT RETURNING interleaves with SELECT and blocks a second concurrent writer" {
+    provide { std.sys.MemFs } {
+        for fast in [true, false] {
+            let path = if fast { "/cs_ret_1" } else { "/cs_ret_0" }
+            let flag = if fast { "1" } else { "0" }
+            let db = Database.open_writer(path, "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA bsqlite_fast_paths=${flag}; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,10),(2,20);")?
+            let sel = db.prepare("SELECT k, v FROM t ORDER BY k")?
+            let w1 = match (try db.prepare("INSERT INTO t VALUES(3,30),(4,40) RETURNING k, v")) {
+                .Ok(s) => move s,
+                .Err(e) => { let _ = cs_finish(move sel, mut db); fail e },
+            }
+            let w2 = match (try db.prepare("INSERT INTO t VALUES(5,50) RETURNING k")) {
+                .Ok(s) => move s,
+                .Err(e) => { let _ = cs_finish(move sel, mut db); let _ = cs_finish(move w1, mut db); fail e },
+            }
+            let run: Result<(), Error> = try {
+                assert sel.step(mut db)? == .Row && cs_int(sel, 0)? == 1
+                assert w1.step(mut db)? == .Row && cs_int(w1, 0)? == 3
+                assert db.active_readers == 1 && db.active_writer == w1.serial
+                // Second concurrent writer and COMMIT fail Busy cleanly.
+                assert (try w2.step(mut db)) is .Err(.Busy)
+                assert (try db.exec("INSERT INTO t VALUES(6,60)")) is .Err(.Busy)
+                assert (try db.exec("COMMIT")) is .Err(.Busy)
+                // SELECT and db.query continue cleanly while w1 is parked.
+                assert cs_query_int(mut db, "SELECT count(*) FROM t")? == 4
+                assert sel.step(mut db)? == .Row && cs_int(sel, 0)? == 2
+                assert w1.step(mut db)? == .Row && cs_int(w1, 0)? == 4
+                // Finish w1 first while sel is still active.
+                assert w1.step(mut db)? == .Done
+                assert db.active_writer == 0 && db.active_readers == 1
+                // Now w2 can run while sel is still active; reset w2 early to finish its commit.
+                assert w2.step(mut db)? == .Row && cs_int(w2, 0)? == 5
+                w2.reset(mut db)?
+                assert db.active_writer == 0 && db.active_readers == 1
+                sel.reset(mut db)?
+            }
+            let fw2 = cs_finish(move w2, mut db)
+            let fw1 = cs_finish(move w1, mut db)
+            let fs = cs_finish(move sel, mut db)
+            if run is .Err(e) { fail e }
+            if fw2 is .Err(e) { fail e }
+            if fw1 is .Err(e) { fail e }
+            if fs is .Err(e) { fail e }
+            assert cs_query_int(mut db, "SELECT count(*) FROM t")? == 5
+            cs_assert_idle(db)
+        }
+    }
+}
+
+test "concurrent: DDL, VACUUM, REINDEX, and mutating PRAGMAs return Busy while SELECT is active" {
+    provide { std.sys.MemFs } {
+        cs_seed_wal("/cs_ddl")?
+        let db = Database.open_writer("/cs_ddl", "/")?
+        defer Database.close(move db)
+        let s = db.prepare("SELECT k FROM t ORDER BY k")?
+        let drop_st = match (try db.prepare("DROP TABLE t")) {
+            .Ok(x) => move x,
+            .Err(e) => { let _ = cs_finish(move s, mut db); fail e },
+        }
+        let vac_st = match (try db.prepare("VACUUM MAIN")) {
+            .Ok(x) => move x,
+            .Err(e) => { let _ = cs_finish(move s, mut db); let _ = cs_finish(move drop_st, mut db); fail e },
+        }
+        let run: Result<(), Error> = try {
+            assert s.step(mut db)? == .Row && cs_int(s, 0)? == 1
+            assert (try drop_st.step(mut db)) is .Err(.Busy)
+            assert (try vac_st.step(mut db)) is .Err(.Busy)
+            assert (try db.exec("DROP TABLE t")) is .Err(.Busy)
+            assert (try db.exec("CREATE TABLE u(x INT)")) is .Err(.Busy)
+            assert (try db.exec("ALTER TABLE t ADD COLUMN z INT")) is .Err(.Busy)
+            assert (try db.exec("VACUUM MAIN")) is .Err(.Busy)
+            assert (try db.exec("REINDEX")) is .Err(.Busy)
+            assert (try db.exec("PRAGMA journal_mode=DELETE")) is .Err(.Busy)
+            assert (try db.exec("PRAGMA wal_checkpoint(PASSIVE)")) is .Err(.Busy)
+            assert (try db.exec("PRAGMA bsqlite_fast_paths=0")) is .Err(.Busy)
+            assert (try db.exec("BEGIN")) is .Err(.Busy)
+            // Cursor remains completely intact.
+            assert s.step(mut db)? == .Row && cs_int(s, 0)? == 2
+            assert s.step(mut db)? == .Row && cs_int(s, 0)? == 3
+            assert s.step(mut db)? == .Row && cs_int(s, 0)? == 4
+            assert s.step(mut db)? == .Done
+        }
+        let fv = cs_finish(move vac_st, mut db)
+        let fd = cs_finish(move drop_st, mut db)
+        let fs = cs_finish(move s, mut db)
+        if run is .Err(e) { fail e }
+        if fv is .Err(e) { fail e }
+        if fd is .Err(e) { fail e }
+        if fs is .Err(e) { fail e }
+        cs_assert_idle(db)
+        // Succeeds once idle.
+        let _ = db.exec("DROP TABLE t")?
+    }
+}
+
+test "concurrent: ABI resident FastSelect/FastPoint isolation and close_handle Busy gate" {
+    provide { std.sys.MemFs } {
+        for fast in [true, false] {
+            let db = 0u64
+            assert abi_open_volume([], ABI_WRITER, mut db) == ABI_OK && db != 0
+            let none: [u8; 0] = []
+            let ignored = 0u64
+            let setup: [u8] = if fast {
+                b"PRAGMA bsqlite_fast_paths=1; CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b INT); INSERT INTO t VALUES(1,'alpha',11),(2,'beta',22),(3,'gamma',33);"
+            } else {
+                b"PRAGMA bsqlite_fast_paths=0; CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT, b INT); INSERT INTO t VALUES(1,'alpha',11),(2,'beta',22),(3,'gamma',33);"
+            }
+            assert call_parent(db, .Exec, setup, mut none, mut ignored) == ABI_OK
+            let s1 = 0u64
+            let s2 = 0u64
+            assert call_parent(db, .Prepare, b"SELECT a, b FROM t WHERE k = ?1", mut none, mut s1) == ABI_OK
+            assert call_parent(db, .Prepare, b"SELECT a FROM t WHERE k = ?1", mut none, mut s2) == ABI_OK
+            assert abi_bind_int64(s1, 1, 1) == ABI_OK
+            assert abi_bind_int64(s2, 1, 2) == ABI_OK
+            // s1 parks via resident FastPoint; s2 enters via FastSelect while s1 is parked.
+            assert call_child(s1, .Step) == ABI_ROW
+            assert call_child(s2, .Step) == ABI_ROW
+            // Prepare while active also succeeds; export still returns ABI_BUSY.
+            let s3 = 0u64
+            assert call_parent(db, .Prepare, b"SELECT ?1", mut none, mut s3) == ABI_OK
+            assert abi_bind(s3, 1, .Text(b"delta")) == ABI_OK
+            assert call_child(s3, .Step) == ABI_ROW
+            let out: [u8; 16] = [0; 16]
+            let needed = 0u64
+            assert call_parent(db, .Export, [], mut out, mut needed) == ABI_BUSY
+            // Column buffers remain distinct and intact across all three parked statements.
+            assert abi_column_bytes(s1, 0, false, mut out, mut needed) == ABI_OK && needed == 5 && out[0] == 'a' && out[4] == 'a'
+            assert abi_column_bytes(s2, 0, false, mut out, mut needed) == ABI_OK && needed == 4 && out[0] == 'b' && out[3] == 'a'
+            assert abi_column_bytes(s3, 0, false, mut out, mut needed) == ABI_OK && needed == 5 && out[0] == 'd' && out[4] == 'a'
+            // close_handle returns ABI_BUSY while active or unfinalized.
+            assert close_handle(db) == ABI_BUSY
+            assert call_child(s2, .Reset) == ABI_OK
+            assert call_child(s1, .Reset) == ABI_OK
+            assert close_handle(db) == ABI_BUSY
+            assert call_child(s3, .Finish) == ABI_OK
+            assert call_child(s2, .Finish) == ABI_OK
+            assert call_child(s1, .Finish) == ABI_OK
+            assert close_handle(db) == ABI_OK
+        }
+    }
+}
+
+test "concurrent: parked mutating PRAGMA preserves WAL read-mark and snapshot until drained" {
+    provide { std.sys.MemFs } {
+        cs_seed_wal("/cs_pragma")?
+        let c1 = Database.open_writer("/cs_pragma", "/")?
+        defer Database.close(move c1)
+        let c2 = Database.open_writer("/cs_pragma", "/")?
+        defer Database.close(move c2)
+        let _ = c1.exec("INSERT INTO t VALUES(5,'five')")?
+
+        let prag = c1.prepare("PRAGMA busy_timeout=150")?
+        let sel = match (try c1.prepare("SELECT k FROM t ORDER BY k")) {
+            .Ok(s) => move s,
+            .Err(e) => { let _ = cs_finish(move prag, mut c1); fail e },
+        }
+        let done_st = match (try c1.prepare("SELECT k FROM t WHERE k = 999")) {
+            .Ok(s) => move s,
+            .Err(e) => { let _ = cs_finish(move prag, mut c1); let _ = cs_finish(move sel, mut c1); fail e },
+        }
+        let run: Result<(), Error> = try {
+            assert done_st.step(mut c1)? == .Done
+            assert !c1.session.pager.read_lock_held
+            assert prag.step(mut c1)? == .Row && cs_int(prag, 0)? == 150
+            assert c1.active_writer == prag.serial && c1.active_readers == 0
+            assert c1.session.pager.read_lock_held && !c1.session.pager.tx_write_lock
+
+            // Peer commits while PRAGMA is parked; sibling queries/steps must keep
+            // the pinned read-mark and avoid advancing c1's snapshot.
+            let _ = c2.exec("INSERT INTO t VALUES(6,'six')")?
+            assert cs_query_int(mut c1, "SELECT count(*) FROM t")? == 5
+            assert c1.session.pager.read_lock_held
+            assert sel.step(mut c1)? == .Row && cs_int(sel, 0)? == 1
+            assert c1.active_readers == 1 && c1.active_writer == prag.serial
+            sel.reset(mut c1)?
+            assert c1.active_readers == 0 && c1.active_writer == prag.serial
+            assert c1.session.pager.read_lock_held
+            assert done_st.step(mut c1)? == .Done
+            assert c1.session.pager.read_lock_held
+            assert (try c1.exec("SELECT count(*) FROM t")) is .Ok
+            assert c1.session.pager.read_lock_held
+            assert (try c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+
+            // Once the parked PRAGMA finishes, the read-mark drops and c1 sees row 6.
+            assert prag.step(mut c1)? == .Done
+            assert c1.active_writer == 0 && !c1.session.pager.read_lock_held
+            assert cs_query_int(mut c1, "SELECT count(*) FROM t")? == 6
+            let _ = c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        }
+        let fd = cs_finish(move done_st, mut c1)
+        let fs = cs_finish(move sel, mut c1)
+        let fp = cs_finish(move prag, mut c1)
+        if run is .Err(e) { fail e }
+        if fd is .Err(e) { fail e }
+        if fs is .Err(e) { fail e }
+        if fp is .Err(e) { fail e }
+        cs_assert_idle(c1)
+
+        // A parked PRAGMA wal_checkpoint(PASSIVE) followed by a sibling SELECT
+        // always leaves the sibling reader pinned on a live WAL read-mark.
+        let _ = c1.exec("INSERT INTO t VALUES(7,'seven')")?
+        let ck = c1.prepare("PRAGMA wal_checkpoint(PASSIVE)")?
+        let s2 = match (try c1.prepare("SELECT k FROM t ORDER BY k")) {
+            .Ok(s) => move s,
+            .Err(e) => { let _ = cs_finish(move ck, mut c1); fail e },
+        }
+        let r2: Result<(), Error> = try {
+            assert ck.step(mut c1)? == .Row
+            assert s2.step(mut c1)? == .Row && cs_int(s2, 0)? == 1
+            assert c1.active_readers == 1 && c1.session.pager.read_lock_held
+            s2.reset(mut c1)?
+            ck.reset(mut c1)?
+        }
+        let f2 = cs_finish(move s2, mut c1)
+        let f1 = cs_finish(move ck, mut c1)
+        if r2 is .Err(e) { fail e }
+        if f2 is .Err(e) { fail e }
+        if f1 is .Err(e) { fail e }
+        cs_assert_idle(c1)
+    }
+}
+
+test "concurrent: BEGIN IMMEDIATE RAISE(ROLLBACK) pins WAL read-mark before dropping write lock" {
+    provide { std.sys.MemFs } {
+        cs_seed_wal("/cs_rb")?
+        let c1 = Database.open_writer("/cs_rb", "/")?
+        defer Database.close(move c1)
+        let c2 = Database.open_writer("/cs_rb", "/")?
+        defer Database.close(move c2)
+        let _ = c1.exec("CREATE TRIGGER tr_rb BEFORE INSERT ON t WHEN NEW.k < 0 BEGIN SELECT RAISE(ROLLBACK, 'boom'); END;")?
+        let _ = c1.exec("INSERT INTO t VALUES(5,'five')")?
+
+        let _ = c1.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(10,'temp');")?
+        assert c1.session.pager.tx_write_lock && !c1.session.pager.read_lock_held
+        let s = c1.prepare("SELECT k FROM t ORDER BY k")?
+        let run: Result<(), Error> = try {
+            assert s.step(mut c1)? == .Row && cs_int(s, 0)? == 1
+            assert c1.active_readers == 1 && c1.session.pager.tx_write_lock && !c1.session.pager.read_lock_held
+            assert (try c1.exec("INSERT INTO t VALUES(-1,'bad')")) is .Err(.Constraint)
+            assert !in_transaction(c1.session.pager)
+            assert !(c1.session.pager.phase is .Poisoned)
+            assert !c1.session.pager.tx_write_lock
+            assert c1.session.pager.read_lock_held
+            // Catalog stayed current after abort (B4) and peer TRUNCATE stays blocked (B3).
+            assert cs_query_int(mut c1, "SELECT count(*) FROM t")? == 5
+            assert (try c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+            let count = 1i64
+            while s.step(mut c1)? == .Row { count += 1 }
+            assert count == 5
+            assert !c1.session.pager.read_lock_held
+            let _ = c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        }
+        let fs = cs_finish(move s, mut c1)
+        if run is .Err(e) { fail e }
+        if fs is .Err(e) { fail e }
+        cs_assert_idle(c1)
+
+        // Nested statement failure inside explicit BEGIN restamps catalog while active.
+        let _ = c1.exec("BEGIN")?
+        let s2 = c1.prepare("SELECT k FROM t ORDER BY k")?
+        let r2: Result<(), Error> = try {
+            assert s2.step(mut c1)? == .Row && cs_int(s2, 0)? == 1
+            assert (try c1.exec("INSERT INTO t VALUES(1,'dup')")) is .Err(.Constraint)
+            assert cs_query_int(mut c1, "SELECT count(*) FROM t")? == 5
+            let _ = c1.exec("INSERT INTO t VALUES(20,'ok')")?
+            let _ = c1.exec("COMMIT")?
+            s2.reset(mut c1)?
+        }
+        let f2 = cs_finish(move s2, mut c1)
+        if r2 is .Err(e) { fail e }
+        if f2 is .Err(e) { fail e }
+        assert cs_query_int(mut c1, "SELECT count(*) FROM t")? == 6
+        cs_assert_idle(c1)
+
+        // Fail-closed: if a live WAL writer with an active reader cannot repin
+        // (missing wal_token), release_session_locks poisons instead of leaving
+        // the reader unpinned.
+        let _ = c1.exec("BEGIN IMMEDIATE")?
+        assert c1.session.pager.tx_write_lock && !c1.session.pager.read_lock_held
+        c1.active_readers = 1
+        c1.session.active_readers = 1
+        c1.session.pager.wal_token = .None
+        assert (try abort_pager_keep_read(mut c1.session)) is .Err(.Io)
+        assert c1.session.pager.phase is .Poisoned
+        assert !c1.session.pager.tx_write_lock && !c1.session.pager.read_lock_held
+        c1.active_readers = 0
+        c1.session.active_readers = 0
+    }
+}
+
+test "concurrent: overflowing secondary index and WITHOUT ROWID scans avoid buf.bytes aliasing" {
+    provide { std.sys.MemFs } {
+        for fast in [true, false] {
+            let path = if fast { "/cs_ovf_1" } else { "/cs_ovf_0" }
+            let db = Database.open_writer(path, "/")?
+            defer Database.close(move db)
+            let flag = if fast { "1" } else { "0" }
+            let _ = db.exec("PRAGMA page_size=512; PRAGMA bsqlite_fast_paths=${flag}; CREATE TABLE t(k INTEGER PRIMARY KEY, big TEXT, body TEXT); CREATE INDEX ix_big ON t(big);")?
+            let p_a = cs_pad("k01_")
+            let p_b = cs_pad("k02_")
+            let p_c = cs_pad("k03_")
+            let body = cs_pad("bdy_")
+            let _ = db.exec("INSERT INTO t VALUES(1,'${p_a}','${body}'),(2,'${p_b}','${body}'),(3,'${p_c}','${body}');")?
+            let scan = db.prepare("SELECT k, big, body FROM t INDEXED BY ix_big WHERE big >= 'k00'")?
+            let run: Result<(), Error> = try {
+                assert scan.step(mut db)? == .Row && cs_int(scan, 0)? == 1
+                // Split and mutate the index while parked on an overflowing index entry
+                // whose base-table row also overflowed into c.buf.bytes.
+                for i in 10..26 {
+                    let tag = cs_pad("z${i}_")
+                    let _ = db.exec("INSERT INTO t VALUES(${i},'${tag}','${body}')")?
+                }
+                let _ = db.exec("DELETE FROM t WHERE k = 2")?
+                let seen3 = false
+                let total = 1i64
+                while scan.step(mut db)? == .Row {
+                    let k = cs_int(scan, 0)?
+                    assert k != 1 && k != 2
+                    if k == 3 { seen3 = true }
+                    total += 1
+                }
+                assert seen3 && total == 18
+            }
+            let fs = cs_finish(move scan, mut db)
+            if run is .Err(e) { fail e }
+            if fs is .Err(e) { fail e }
+            cs_assert_idle(db)
+        }
+
+        // WITHOUT ROWID overflowing scan where the trailing overflow column is undemanded.
+        {
+            let db = Database.open_writer("/cs_wr_ovf", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE wr(k TEXT PRIMARY KEY, pad TEXT) WITHOUT ROWID;")?
+            let pad = cs_pad("w_")
+            let _ = db.exec("INSERT INTO wr VALUES('a1','${pad}'),('a2','${pad}'),('a3','${pad}');")?
+            let scan = db.prepare("SELECT k FROM wr")?
+            let run: Result<(), Error> = try {
+                assert scan.step(mut db)? == .Row && cs_text_eq(scan, 0, b"a1")?
+                for i in 10..26 {
+                    let _ = db.exec("INSERT INTO wr VALUES('z${i}','${pad}')")?
+                }
+                let _ = db.exec("DELETE FROM wr WHERE k = 'a2'")?
+                let seen3 = false
+                let total = 1i64
+                while scan.step(mut db)? == .Row {
+                    if cs_text_eq(scan, 0, b"a3")? { seen3 = true }
+                    total += 1
+                }
+                assert seen3 && total == 18
+            }
+            let fs = cs_finish(move scan, mut db)
+            if run is .Err(e) { fail e }
+            if fs is .Err(e) { fail e }
+            cs_assert_idle(db)
+        }
+
+        // B6: index_cursor_keys rejects expression indexes, unordered clusters,
+        // empty cluster terms, and unknown collations instead of corrupting seeks.
+        let db = Database.open_writer("/cs_keys", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, a TEXT); CREATE INDEX ix_a ON t(a);")?
+        fresh_catalog(mut db.session)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let s = cat.schema.clone()
+        assert s.indexes.len() == 1
+        let root = s.indexes[0].root
+        let ix_spec = ScanSpec { table: .Some(0), index: .Some(IndexPlan { root, arity: 1, access: .All }), root }
+        assert index_cursor_keys(s, ix_spec) is .Some
+        // Expression index: arity > 0, keys empty.
+        let expr_s = s.clone()
+        expr_s.indexes[0].layout = IndexLayout { arity: 2, keys: [] }
+        assert index_cursor_keys(expr_s, ix_spec) is .None
+        // Unknown collation on an index key.
+        let unk_s = s.clone()
+        unk_s.indexes[0].layout.keys[0].coll = .Unknown
+        assert index_cursor_keys(unk_s, ix_spec) is .None
+        // Non-ordered and empty WITHOUT ROWID cluster keys.
+        let wr_spec = ScanSpec { table: .Some(0), index: .None, root: s.tables[0].root }
+        let unord_s = s.clone()
+        unord_s.tables[0].cluster = .Some(ClusterKey { terms: [IndexKey { column: 0, coll: .Binary, desc: false }], number: .None, ordered: false })
+        assert index_cursor_keys(unord_s, wr_spec) is .None
+        let empty_s = s.clone()
+        empty_s.tables[0].cluster = .Some(ClusterKey { terms: [], number: .None, ordered: true })
+        assert index_cursor_keys(empty_s, wr_spec) is .None
+    }
+}
+
+test "concurrent: fast_paths parity on INSERT past the last row of a single leaf" {
+    provide { std.sys.MemFs } {
+        let out_fast: Vec<i64> = []
+        let out_slow: Vec<i64> = []
+        for fast in [true, false] {
+            let path = if fast { "/cs_tail_1" } else { "/cs_tail_0" }
+            let db = Database.open_writer(path, "/")?
+            defer Database.close(move db)
+            let flag = if fast { "1" } else { "0" }
+            let _ = db.exec("PRAGMA bsqlite_fast_paths=${flag}; CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'),(2,'b');")?
+            let s = db.prepare("SELECT k, v FROM t WHERE k >= 1 ORDER BY k")?
+            let rows: Vec<i64> = []
+            let run: Result<(), Error> = try {
+                assert s.step(mut db)? == .Row
+                rows.push(cs_int(s, 0)?)
+                assert s.step(mut db)? == .Row
+                rows.push(cs_int(s, 0)?)
+                // Insert strictly past the last key while parked on k=2.
+                let _ = db.exec("INSERT INTO t VALUES(3,'c')")?
+                while s.step(mut db)? == .Row { rows.push(cs_int(s, 0)?) }
+            }
+            let fs = cs_finish(move s, mut db)
+            if run is .Err(e) { fail e }
+            if fs is .Err(e) { fail e }
+            cs_assert_idle(db)
+            if fast { out_fast = move rows } else { out_slow = move rows }
+        }
+        assert out_fast.len() == 3 && out_slow.len() == 3
+        for i in 0..3 { assert out_fast[i] == out_slow[i] && out_fast[i] == (i + 1).to_i64() }
+    }
+}
+
+test "concurrent: Database.close with active SELECT and RETURNING releases WAL locks cleanly" {
+    provide { std.sys.MemFs } {
+        cs_seed_wal("/cs_close")?
+        let c2 = Database.open_writer("/cs_close", "/")?
+        defer Database.close(move c2)
+        // Close with an active SELECT.
+        let c1 = Database.open_writer("/cs_close", "/")?
+        if (try c1.exec("INSERT INTO t VALUES(5,'five')")) is .Err(e) { Database.close(move c1); fail e }
+        let s = match (try c1.prepare("SELECT k FROM t ORDER BY k")) {
+            .Ok(x) => move x,
+            .Err(e) => { Database.close(move c1); fail e },
+        }
+        let stepped = try s.step(mut c1)
+        let blocked = stepped is .Ok && c1.active_readers == 1 && c1.session.pager.read_lock_held &&
+            (try c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+        Database.close(move c1)
+        release_statement(move s)
+        if stepped is .Err(e) { fail e }
+        assert blocked
+        let _ = c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+
+        // Close with an active autocommit INSERT ... RETURNING (must roll back & unlock).
+        let c3 = Database.open_writer("/cs_close", "/")?
+        let w = match (try c3.prepare("INSERT INTO t VALUES(6,'six'),(7,'seven') RETURNING k")) {
+            .Ok(x) => move x,
+            .Err(e) => { Database.close(move c3); fail e },
+        }
+        let wstep = try w.step(mut c3)
+        let active_w = wstep is .Ok && c3.active_writer == w.serial
+        Database.close(move c3)
+        release_statement(move w)
+        if wstep is .Err(e) { fail e }
+        assert active_w
+        assert cs_query_int(mut c2, "SELECT count(*) FROM t")? == 5
+        let _ = c2.exec("INSERT INTO t VALUES(8,'eight')")?
+    }
+}
+
+test "concurrent: implicit rollback after DDL fails active cursors Busy instead of reading stale roots" {
+    provide { std.sys.MemFs } {
+        let idx = 0i64
+        for fast in [true, false] {
+            for use_trigger in [true, false] {
+                idx += 1
+                let flag = if fast { "1" } else { "0" }
+                let trig = if use_trigger {
+                    "INSERT INTO guard VALUES(-1)"
+                } else {
+                    "INSERT OR ROLLBACK INTO guard VALUES(1)"
+                }
+
+                // 1) DROP + CREATE (freelist root reuse): scratch must never read victim's restored rows.
+                {
+                    let db = Database.open_writer("/cs_ddl_dc_${idx}", "/")?
+                    defer Database.close(move db)
+                    let _ = db.exec("PRAGMA bsqlite_fast_paths=${flag}; CREATE TABLE victim(k INTEGER PRIMARY KEY, secret TEXT); INSERT INTO victim VALUES(1,'s1'),(2,'s2'),(3,'s3'); CREATE TABLE guard(k INTEGER PRIMARY KEY); INSERT INTO guard VALUES(1); CREATE TRIGGER tr_g BEFORE INSERT ON guard WHEN NEW.k < 0 BEGIN SELECT RAISE(ROLLBACK, 'rb'); END;")?
+                    let _ = db.exec("BEGIN; DROP TABLE victim; CREATE TABLE scratch(k INTEGER PRIMARY KEY, label TEXT); INSERT INTO scratch VALUES(1,'a'),(2,'b'),(3,'c');")?
+                    let s = db.prepare("SELECT k, label FROM scratch ORDER BY k")?
+                    let run: Result<(), Error> = try {
+                        assert s.step(mut db)? == .Row && cs_int(s, 0)? == 1 && cs_text_eq(s, 1, b"a")?
+                        assert (try db.exec(trig)) is .Err(.Constraint)
+                        assert !in_transaction(db.session.pager)
+                        assert !catalog_current(db.session)
+                        // Subsequent step fails Busy with ABI_BUSY rather than reading victim's reused root.
+                        clear_pager_err(mut db.session.pager)
+                        assert (try s.step(mut db)) is .Err(.Busy)
+                        assert db.session.pager.err_primary == ABI_BUSY
+                        assert !(db.session.pager.phase is .Poisoned)
+                        // Resetting clears the failed state; re-stepping rebinds against restored catalog.
+                        assert (try s.reset(mut db)) is .Err(.Busy)
+                        assert (try s.step(mut db)) is .Err(.NotFound)
+                        assert (try s.reset(mut db)) is .Err(.NotFound)
+                        assert cs_query_int(mut db, "SELECT count(*) FROM victim")? == 3
+                    }
+                    let fs = cs_finish(move s, mut db)
+                    if run is .Err(e) { fail e }
+                    if fs is .Err(e) { fail e }
+                    cs_assert_idle(db)
+                }
+
+                // 2) CREATE only (extended file root vanishes on rollback) + two concurrent readers.
+                {
+                    let db = Database.open_writer("/cs_ddl_c_${idx}", "/")?
+                    defer Database.close(move db)
+                    let _ = db.exec("PRAGMA bsqlite_fast_paths=${flag}; CREATE TABLE guard(k INTEGER PRIMARY KEY); INSERT INTO guard VALUES(1); CREATE TRIGGER tr_g BEFORE INSERT ON guard WHEN NEW.k < 0 BEGIN SELECT RAISE(ROLLBACK, 'rb'); END;")?
+                    let _ = db.exec("BEGIN; CREATE TABLE scratch(k INTEGER PRIMARY KEY, label TEXT); INSERT INTO scratch VALUES(1,'a'),(2,'b');")?
+                    let s1 = db.prepare("SELECT k, label FROM scratch ORDER BY k")?
+                    let s2 = match (try db.prepare("SELECT label, count(*) FROM scratch GROUP BY label")) {
+                        .Ok(x) => move x,
+                        .Err(e) => { let _ = cs_finish(move s1, mut db); fail e },
+                    }
+                    let run: Result<(), Error> = try {
+                        assert s1.step(mut db)? == .Row && cs_int(s1, 0)? == 1
+                        assert s2.step(mut db)? == .Row
+                        assert (try db.exec(trig)) is .Err(.Constraint)
+                        assert !in_transaction(db.session.pager)
+                        assert (try s1.step(mut db)) is .Err(.Busy)
+                        assert db.active_readers == 1
+                        assert (try s2.step(mut db)) is .Err(.Busy)
+                        assert db.active_readers == 0
+                        assert (try s1.reset(mut db)) is .Err(.Busy)
+                        assert (try s2.reset(mut db)) is .Err(.Busy)
+                        assert (try db.query("SELECT count(*) FROM guard")) is .Ok
+                    }
+                    let f2 = cs_finish(move s2, mut db)
+                    let f1 = cs_finish(move s1, mut db)
+                    if run is .Err(e) { fail e }
+                    if f2 is .Err(e) { fail e }
+                    if f1 is .Err(e) { fail e }
+                    cs_assert_idle(db)
+                }
+
+                // 3) ALTER TABLE ADD COLUMN DEFAULT rolled back must not emit phantom defaults.
+                {
+                    let db = Database.open_writer("/cs_ddl_a_${idx}", "/")?
+                    defer Database.close(move db)
+                    // ALTER TABLE rejects schemas with existing triggers, so install tr_g after ALTER.
+                    let _ = db.exec("PRAGMA bsqlite_fast_paths=${flag}; CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'x'),(2,'y'); CREATE TABLE guard(k INTEGER PRIMARY KEY); INSERT INTO guard VALUES(1);")?
+                    let _ = db.exec("BEGIN; ALTER TABLE t ADD COLUMN z INT NOT NULL DEFAULT 7;")?
+                    if use_trigger {
+                        let _ = db.exec("CREATE TRIGGER tr_g BEFORE INSERT ON guard WHEN NEW.k < 0 BEGIN SELECT RAISE(ROLLBACK, 'rb'); END;")?
+                    }
+                    let s = db.prepare("SELECT k, z FROM t ORDER BY k")?
+                    let run: Result<(), Error> = try {
+                        assert s.step(mut db)? == .Row && cs_int(s, 0)? == 1 && cs_int(s, 1)? == 7
+                        assert (try db.exec(trig)) is .Err(.Constraint)
+                        assert !in_transaction(db.session.pager)
+                        clear_pager_err(mut db.session.pager)
+                        assert (try s.step(mut db)) is .Err(.Busy)
+                        assert db.session.pager.err_primary == ABI_BUSY
+                        assert !(db.session.pager.phase is .Poisoned)
+                        assert (try s.reset(mut db)) is .Err(.Busy)
+                        assert (try s.step(mut db)) is .Err(.NotFound)
+                        assert (try s.reset(mut db)) is .Err(.NotFound)
+                        assert cs_query_int(mut db, "SELECT count(*) FROM t")? == 2
+                    }
+                    let fs = cs_finish(move s, mut db)
+                    if run is .Err(e) { fail e }
+                    if fs is .Err(e) { fail e }
+                    cs_assert_idle(db)
+                }
+            }
+        }
+    }
+}
+
+test "concurrent: abi_prepare_next returns ABI_BUSY (-5) on active-busy refusals" {
+    provide { std.sys.MemFs } {
+        let db = 0u64
+        assert abi_open_volume([], ABI_WRITER, mut db) == ABI_OK && db != 0
+        let none: [u8; 0] = []
+        let ignored = 0u64
+        assert call_parent(db, .Exec, b"CREATE TABLE t(k INTEGER PRIMARY KEY); INSERT INTO t VALUES(1),(2); CREATE TABLE g(k INTEGER PRIMARY KEY); INSERT INTO g VALUES(1);", mut none, mut ignored) == ABI_OK
+        let s = 0u64
+        assert call_parent(db, .Prepare, b"SELECT k FROM t ORDER BY k", mut none, mut s) == ABI_OK
+        assert call_child(s, .Step) == ABI_ROW
+        let next_st = 0u64
+        let tail = 0u64
+        let empty = 0u32
+        // PRAGMA and ALTER fail with ABI_BUSY (-5), matching call_parent(.Prepare).
+        assert abi_prepare_next(db, b"PRAGMA user_version", mut next_st, mut tail, mut empty) == ABI_BUSY
+        assert abi_prepare_next(db, b"ALTER TABLE t ADD COLUMN z INT", mut next_st, mut tail, mut empty) == ABI_BUSY
+        assert call_parent(db, .Prepare, b"PRAGMA user_version", mut none, mut next_st) == ABI_BUSY
+        // SELECT succeeds via abi_prepare_next while s is active.
+        assert abi_prepare_next(db, b"SELECT 1; SELECT 2", mut next_st, mut tail, mut empty) == ABI_OK && next_st != 0
+        assert call_child(next_st, .Finish) == ABI_OK
+        assert call_child(s, .Finish) == ABI_OK
+        // Stale catalog after implicit rollback after DDL also returns ABI_BUSY (-5).
+        assert call_parent(db, .Exec, b"BEGIN; CREATE TABLE sc(k INTEGER PRIMARY KEY); INSERT INTO sc VALUES(1),(2);", mut none, mut ignored) == ABI_OK
+        let sc = 0u64
+        assert call_parent(db, .Prepare, b"SELECT k FROM sc ORDER BY k", mut none, mut sc) == ABI_OK
+        assert call_child(sc, .Step) == ABI_ROW
+        assert call_parent(db, .Exec, b"INSERT OR ROLLBACK INTO g VALUES(1)", mut none, mut ignored) != ABI_OK
+        assert abi_prepare_next(db, b"SELECT 1", mut next_st, mut tail, mut empty) == ABI_BUSY
+        assert call_child(sc, .Step) == ABI_BUSY
+        assert call_child(sc, .Finish) == ABI_BUSY
+        // Synthetic busy also returns ABI_BUSY (-5).
+        let held = match claim_db(db) { .Ok(h) => move h, .Err(_) => fail Error.Io }
+        held.data[0].db.active_serial = 1
+        put_db(move held)
+        assert abi_prepare_next(db, b"SELECT 1", mut next_st, mut tail, mut empty) == ABI_BUSY
+        let held2 = match claim_db(db) { .Ok(h) => move h, .Err(_) => fail Error.Io }
+        held2.data[0].db.active_serial = 0
+        put_db(move held2)
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+priv const CS_CLOCK_T1_S: i64 = 1800000100i64
+priv const CS_CLOCK_T2_S: i64 = 1800000200i64
+priv const CS_CLOCK_T3_S: i64 = 1800000300i64
+
+priv layer CsClockT1: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: CS_CLOCK_T1_S * 1_000_000_000i64 } }
+}
+
+priv layer CsClockT2: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: CS_CLOCK_T2_S * 1_000_000_000i64 } }
+}
+
+priv layer CsClockT3: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: CS_CLOCK_T3_S * 1_000_000_000i64 } }
+}
+
+priv fn cs_abi_open_real() -> u64 needs { std.sys.Fs } fails { Error } {
+    let db = 0u64
+    let err: [u8; 64] = [0; 64]
+    let elen = 0u64
+    let flags = BSQLITE_OPEN_READWRITE | BSQLITE_OPEN_CREATE | BSQLITE_OPEN_REAL_CLOCK
+    if abi_open_v2(b":memory:", flags, mut db, mut err, mut elen) != ABI_OK || db == 0 {
+        fail Error.Io
+    }
+    db
+}
+
+priv fn cs_abi_int(st: u64, col: u32) -> i64 fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    let got: Result<i64, Error> = try { abi_integer(child.data[0].stmt.column(col)?) }
+    put_child(move child)
+    match got { .Ok(v) => v, .Err(e) => fail e }
+}
+
+test "concurrent: per-statement SQL clock survives interleaved reads, writes, and real-clock siblings" {
+    for fast in [true, false] {
+        let flag = if fast { b"PRAGMA bsqlite_fast_paths=1;" } else { b"PRAGMA bsqlite_fast_paths=0;" }
+        let fallback_s = clock_wall_ns() / 1_000_000_000i64
+        provide { std.sys.MemFs } {
+            let db = cs_abi_open_real()?
+            let none: [u8; 0] = []
+            let ignored = 0u64
+            let tail = 0u64
+            let empty = 0u32
+            assert call_parent(db, .Exec, flag, mut none, mut ignored) == ABI_OK
+            assert call_parent(db, .Exec, b"CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c'); CREATE TABLE log(id INTEGER PRIMARY KEY, ts INT);", mut none, mut ignored) == ABI_OK
+
+            // Warm direct_read cache for a parameterized point lookup before parking s1.
+            let h1 = match claim_db(db) { .Ok(x) => move x, .Err(_) => fail Error.Io }
+            let warmed = try h1.data[0].db.query_params("SELECT v FROM t WHERE k = ?1", [.Int(1)])
+            put_db(move h1)
+            assert warmed is .Ok
+
+            // Prepare holder s0 (takes Session.frame so s1 uses st.frame), s1, s2, plain, and s3.
+            let s0 = 0u64
+            let s1 = 0u64
+            let s2 = 0u64
+            let plain = 0u64
+            let ins_st = 0u64
+            assert abi_prepare_next(db, b"SELECT k FROM t ORDER BY k", mut s0, mut tail, mut empty) == ABI_OK
+            assert abi_prepare_next(db, b"SELECT k, unixepoch('now') FROM t ORDER BY k", mut s1, mut tail, mut empty) == ABI_OK
+            assert abi_prepare_next(db, b"SELECT k, unixepoch('now') FROM t ORDER BY k", mut s2, mut tail, mut empty) == ABI_OK
+            assert abi_prepare_next(db, b"SELECT 1", mut plain, mut tail, mut empty) == ABI_OK
+            assert abi_prepare_next(db, b"INSERT INTO log VALUES(99, unixepoch('now'))", mut ins_st, mut tail, mut empty) == ABI_OK
+
+            // Park s0 first, start s1 at T1 (in st.frame), then release s0 so frame_owner == 0.
+            assert provide { CsClockT1 } { step_child_live(s0) } == ABI_ROW
+            assert provide { CsClockT1 } { step_child_live(s1) } == ABI_ROW
+            assert cs_abi_int(s1, 0)? == 1 && cs_abi_int(s1, 1)? == CS_CLOCK_T1_S
+            assert CS_CLOCK_T1_S != fallback_s
+            assert call_child(s0, .Reset) == ABI_OK
+
+            // Interleave non-clock sibling statement (uses_clock == false).
+            assert provide { CsClockT2 } { step_child_live(plain) } == ABI_ROW
+            assert cs_abi_int(plain, 0)? == 1
+
+            // Interleave Database.query, direct_read (query_params), write_tsv_params, and Database.exec INSERT.
+            let fd: std.os.Fd = try { std.sys.Fs.open("/cs_clk_stream", .Truncate)? } catch { _ => fail Error.Io }
+            let raw = std.os.into_raw(move fd)
+            let h2 = match claim_db(db) { .Ok(x) => move x, .Err(_) => fail Error.Io }
+            let base_total = h2.data[0].db.total_changes()
+            let rq = try h2.data[0].db.query("SELECT count(*) FROM t")
+            let rqp = try h2.data[0].db.query_params("SELECT v FROM t WHERE k = ?1", [.Int(2)])
+            let rs = try h2.data[0].db.write_tsv_params("SELECT k FROM t WHERE k = ?1", [.Int(1)], false, raw)
+            let re = try h2.data[0].db.exec("INSERT INTO log VALUES(42, 0)")
+            let ch = h2.data[0].db.changes()
+            let tot = h2.data[0].db.total_changes()
+            let rid = h2.data[0].db.last_insert_rowid()
+            let rc_flag = h2.data[0].db.session.pager.real_clock
+            let rn_none = h2.data[0].db.session.pager.real_now_ns is .None
+            put_db(move h2)
+            std.sys.close_quiet(std.os.from_raw(raw))
+            assert rq is .Ok && rqp is .Ok && rs is .Ok && re is .Ok
+            assert ch == 1 && tot == base_total + 1 && rid == 42
+            assert rc_flag && rn_none
+
+            // Interleave a second uses_clock == true statement started at T2.
+            assert provide { CsClockT2 } { step_child_live(s2) } == ABI_ROW
+            assert cs_abi_int(s2, 0)? == 1 && cs_abi_int(s2, 1)? == CS_CLOCK_T2_S
+
+            // s1 row 2 must keep T1 (never fallback_s or T2); DML counters stay visible.
+            assert provide { CsClockT3 } { step_child_live(s1) } == ABI_ROW
+            assert cs_abi_int(s1, 0)? == 2 && cs_abi_int(s1, 1)? == CS_CLOCK_T1_S
+
+            // Run a prepared real-clock INSERT at T2 while s1 and s2 are parked; counters update cleanly.
+            assert provide { CsClockT2 } { step_child_live(ins_st) } == ABI_DONE
+            let h3 = match claim_db(db) { .Ok(x) => move x, .Err(_) => fail Error.Io }
+            let ch3 = h3.data[0].db.changes()
+            let tot3 = h3.data[0].db.total_changes()
+            let rid3 = h3.data[0].db.last_insert_rowid()
+            let rc3 = h3.data[0].db.session.pager.real_clock
+            let rn3 = h3.data[0].db.session.pager.real_now_ns is .None
+            let ins_ts = try cs_query_int(mut h3.data[0].db, "SELECT ts FROM log WHERE id = 99")
+            put_db(move h3)
+            assert ch3 == 1 && tot3 == base_total + 2 && rid3 == 99
+            assert rc3 && rn3
+            assert ins_ts is .Ok(ts_v) && ts_v == CS_CLOCK_T2_S
+
+            // Finish s1 first, then confirm s2 still emits T2 on rows 2 and 3.
+            assert provide { CsClockT3 } { step_child_live(s1) } == ABI_ROW
+            assert cs_abi_int(s1, 0)? == 3 && cs_abi_int(s1, 1)? == CS_CLOCK_T1_S
+            assert provide { CsClockT3 } { step_child_live(s1) } == ABI_DONE
+
+            assert provide { CsClockT3 } { step_child_live(s2) } == ABI_ROW
+            assert cs_abi_int(s2, 0)? == 2 && cs_abi_int(s2, 1)? == CS_CLOCK_T2_S
+            assert provide { CsClockT3 } { step_child_live(s2) } == ABI_ROW
+            assert cs_abi_int(s2, 0)? == 3 && cs_abi_int(s2, 1)? == CS_CLOCK_T2_S
+            assert provide { CsClockT3 } { step_child_live(s2) } == ABI_DONE
+            assert call_child(plain, .Step) == ABI_DONE
+
+            // Resetting s1 drops its cached clock; re-stepping picks up T3.
+            assert call_child(s1, .Reset) == ABI_OK
+            assert provide { CsClockT3 } { step_child_live(s1) } == ABI_ROW
+            assert cs_abi_int(s1, 0)? == 1 && cs_abi_int(s1, 1)? == CS_CLOCK_T3_S
+
+            assert call_child(ins_st, .Finish) == ABI_OK
+            assert call_child(plain, .Finish) == ABI_OK
+            assert call_child(s2, .Finish) == ABI_OK
+            assert call_child(s1, .Finish) == ABI_OK
+            assert call_child(s0, .Finish) == ABI_OK
+            assert close_handle(db) == ABI_OK
+        }
+    }
+
+    // Distinct wall clock + zone offset via set_clock_wall_ns / set_zone_offset_s and CURRENT_TIMESTAMP default.
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/cs_clk_zone", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY); INSERT INTO t VALUES(1),(2);")?
+        let _ = db.exec("CREATE TABLE clk(k INTEGER PRIMARY KEY); ALTER TABLE clk ADD ts TEXT DEFAULT CURRENT_TIMESTAMP; INSERT INTO clk(k) VALUES(1),(2);")?
+
+        db.set_clock_wall_ns(1000i64 * 1_000_000_000i64)
+        db.set_zone_offset_s(3600)
+        let s1 = db.prepare("SELECT k, datetime('now', 'localtime') FROM t ORDER BY k")?
+        let s2 = match (try db.prepare("SELECT k, datetime('now', 'localtime') FROM t ORDER BY k")) {
+            .Ok(x) => move x,
+            .Err(e) => { let _ = cs_finish(move s1, mut db); fail e },
+        }
+        let sc = match (try db.prepare("SELECT k, unixepoch('now'), ts FROM clk ORDER BY k")) {
+            .Ok(x) => move x,
+            .Err(e) => { let _ = cs_finish(move s2, mut db); let _ = cs_finish(move s1, mut db); fail e },
+        }
+        let run: Result<(), Error> = try {
+            assert s1.step(mut db)? == .Row && cs_text_eq(s1, 1, b"1970-01-01 01:16:40")?
+            assert sc.step(mut db)? == .Row && cs_int(sc, 1)? == 1000i64
+            db.set_clock_wall_ns(2000i64 * 1_000_000_000i64)
+            db.set_zone_offset_s(7200)
+            assert s2.step(mut db)? == .Row && cs_text_eq(s2, 1, b"1970-01-01 02:33:20")?
+            // Finish s2 first; s1 and sc keep their original timestamp and zone offset.
+            assert s2.step(mut db)? == .Row && cs_text_eq(s2, 1, b"1970-01-01 02:33:20")?
+            assert s2.step(mut db)? == .Done
+            assert s1.step(mut db)? == .Row && cs_text_eq(s1, 1, b"1970-01-01 01:16:40")?
+            assert s1.step(mut db)? == .Done
+            assert sc.step(mut db)? == .Row && cs_int(sc, 1)? == 1000i64
+            assert sc.step(mut db)? == .Done
+        }
+        let fc = cs_finish(move sc, mut db)
+        let f2 = cs_finish(move s2, mut db)
+        let f1 = cs_finish(move s1, mut db)
+        if run is .Err(e) { fail e }
+        if fc is .Err(e) { fail e }
+        if f2 is .Err(e) { fail e }
+        if f1 is .Err(e) { fail e }
+        cs_assert_idle(db)
+    }
+
+    // Smoke check with real OS Clock.Live on BSQLITE_OPEN_REAL_CLOCK.
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let db = cs_abi_open_real()?
+        let none: [u8; 0] = []
+        let ignored = 0u64
+        let tail = 0u64
+        let empty = 0u32
+        assert call_parent(db, .Exec, b"CREATE TABLE t(k INTEGER PRIMARY KEY); INSERT INTO t VALUES(1),(2);", mut none, mut ignored) == ABI_OK
+        let s1 = 0u64
+        let s2 = 0u64
+        assert abi_prepare_next(db, b"SELECT k, unixepoch('now') FROM t ORDER BY k", mut s1, mut tail, mut empty) == ABI_OK
+        assert abi_prepare_next(db, b"SELECT 1", mut s2, mut tail, mut empty) == ABI_OK
+        assert step_child_live(s1) == ABI_ROW
+        let t1 = cs_abi_int(s1, 1)?
+        assert t1 > 1700000000i64 && t1 != clock_wall_ns() / 1_000_000_000i64
+        assert step_child_live(s2) == ABI_ROW
+        assert call_child(s2, .Step) == ABI_DONE
+        assert step_child_live(s1) == ABI_ROW
+        assert cs_abi_int(s1, 1)? == t1
+        assert call_child(s2, .Finish) == ABI_OK
+        assert call_child(s1, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+test "concurrent: pin_before_release_write and ensure_fresh_session verify pin.published when read_lock_held is true" {
+    provide { std.sys.MemFs } {
+        cs_seed_wal("/cs_pin_pub")?
+        let c1 = Database.open_writer("/cs_pin_pub", "/")?
+        defer Database.close(move c1)
+        let peer = Database.open_writer("/cs_pin_pub", "/")?
+        defer Database.close(move peer)
+
+        let s = c1.prepare("SELECT k FROM t ORDER BY k")?
+        let old_pub = Published { change: 0, end: 0, pages: 0, size: 0, big: false, salt1: 0, salt2: 0, sum1: 0, sum2: 0 }
+        let run: Result<(), Error> = try {
+            assert s.step(mut c1)? == .Row && cs_int(s, 0)? == 1
+            assert c1.active_readers == 1 && c1.session.pager.read_lock_held
+            old_pub = match c1.session.pager.lease.guard { .Live(p) => p.published, _ => fail Error.Corrupt }
+
+            // Commit a new frame so wal_token advances to tok2 != old_pub.
+            let _ = c1.exec("INSERT INTO t VALUES(5,'five')")?
+            let .Some(tok2) = c1.session.pager.wal_token else { fail Error.Corrupt }
+            assert tok2 != old_pub && has_matching_read_pin(c1.session.pager)
+
+            // Hold both tx_write_lock and read_lock_held (deferred write upgrade while reader parked).
+            s.reset(mut c1)?
+            let _ = c1.exec("BEGIN")?
+            assert s.step(mut c1)? == .Row && cs_int(s, 0)? == 1
+            let _ = c1.exec("INSERT INTO t VALUES(6,'six')")?
+            assert c1.session.pager.tx_write_lock && c1.session.pager.read_lock_held
+
+            // Simulate a stale pin (pin.published == old_pub != tok2) while preserving the real held slot.
+            let cur_pin = match c1.session.pager.lease.guard { .Live(p) => p, _ => fail Error.Corrupt }
+            c1.session.pager.lease.guard = .Live(LivePin {
+                published: old_pub, slot: cur_pin.slot, backfill: cur_pin.backfill, attempted: cur_pin.attempted,
+            })
+            assert !has_matching_read_pin(c1.session.pager)
+            assert pin_before_release_write(mut c1.session)
+            assert !(c1.session.pager.phase is .Poisoned)
+            assert c1.session.pager.tx_write_lock && c1.session.pager.read_lock_held
+            assert has_matching_read_pin(c1.session.pager)
+
+            let _ = c1.exec("COMMIT")?
+            assert !c1.session.pager.tx_write_lock && c1.session.pager.read_lock_held
+            assert (try peer.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+            s.reset(mut c1)?
+        }
+        let fs = cs_finish(move s, mut c1)
+        if run is .Err(e) { fail e }
+        if fs is .Err(e) { fail e }
+        cs_assert_idle(c1)
+        let _ = peer.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+
+        // Mismatched wal_token (stale vs SHM) while read_lock_held == true fails closed and poisons.
+        let s2 = c1.prepare("SELECT k FROM t ORDER BY k")?
+        let r2: Result<(), Error> = try {
+            assert s2.step(mut c1)? == .Row
+            assert c1.active_readers == 1 && c1.session.pager.read_lock_held
+            c1.session.pager.wal_token = .Some(old_pub)
+            assert (try ensure_fresh_session(mut c1.session)) is .Err(.Io)
+            assert c1.session.pager.phase is .Poisoned
+            assert !c1.session.pager.read_lock_held && !c1.session.pager.tx_write_lock
+        }
+        let _ = cs_finish(move s2, mut c1)
+        if r2 is .Err(e) { fail e }
+
+        // Missing wal_token (.None) while read_lock_held == true also fails closed and poisons.
+        let c3 = Database.open_writer("/cs_pin_pub", "/")?
+        defer Database.close(move c3)
+        let s3 = c3.prepare("SELECT k FROM t ORDER BY k")?
+        let r3: Result<(), Error> = try {
+            assert s3.step(mut c3)? == .Row
+            assert c3.active_readers == 1 && c3.session.pager.read_lock_held
+            c3.session.pager.wal_token = .None
+            assert !pin_before_release_write(mut c3.session)
+            assert c3.session.pager.phase is .Poisoned
+            assert !c3.session.pager.read_lock_held && !c3.session.pager.tx_write_lock
+        }
+        let _ = cs_finish(move s3, mut c3)
+        if r3 is .Err(e) { fail e }
+    }
+}

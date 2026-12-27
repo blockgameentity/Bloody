@@ -1,0 +1,867 @@
+/// Result-enum and `unit_refs` helpers (`LowerResult`..`lower_error_ty`), CFG edit helpers,
+/// and fallible/forwarding call lowering (`lower_failures*`) for `lower_bir.blood`.
+namespace blood.cfg;
+
+priv struct LowerResult { decl: compiler.BirEnumDef, ty: blood.TyId }
+
+/// How a newly appended planning-mode `UnitRef` names its paired placeholder in `env.module.refs`.
+priv enum LowerPlanRef {
+    LayoutById { prefix: str }
+    CalleeById { prefix: str }
+    Fixed { bir_ref: compiler.BirRef }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum LowerUnitRefKey {
+    ResultOf { owner: u32 }
+    CallbackResult { ret: u32, unit: u32 }
+    Slot { slot: u16 }
+    Closure { index: u32 }
+}
+
+@derive(Copy)
+priv enum LowerResultExisting {
+    RequireEnum
+    InsertIfMissing
+}
+
+priv fn lower_uses_unit_refs(env: WriteEnv) -> bool { env.unit_refs.len() > 0 }
+
+priv fn lower_plan_layout_ref(prefix: str, id: u32) -> compiler.BirRef {
+    compiler.BirRef.Layout { id: compiler.layout_hash_str("$prefix.$id") }
+}
+
+priv fn lower_plan_callee_ref(prefix: str, id: u32) -> compiler.BirRef {
+    compiler.BirRef.Callee { sym: compiler.symbol_hash(compiler.public_symbol("$prefix.$id")) }
+}
+
+priv fn lower_unit_ref_exact_key(r: blood.UnitRef) -> Option<LowerUnitRefKey> {
+    match r {
+        .ResultOf { owner } => .Some(.ResultOf { owner })
+        .Slot { slot: sp, type_args, evidence } =>
+            if sp.slots.len() == 1 && type_args.len() == 0 && evidence.len() == 0 {
+                .Some(.Slot { slot: sp.slots[0] })
+            } else { .None }
+        .Closure { index } => .Some(.Closure { index })
+        .Here | .QuoteDef | .Member | .Impl | .ImplOp | .CallbackResult => .None
+    }
+}
+
+priv fn lower_unit_ref_matches(m: compiler.BirModule, r: blood.UnitRef, key: LowerUnitRefKey) -> bool {
+    match key {
+        .CallbackResult { ret, unit } =>
+            r is .CallbackResult { fields }
+                && fields.len() == 2
+                && compiler.same_bir_ty(m, fields[0], ret)
+                && compiler.same_bir_ty(m, fields[1], unit)
+        .ResultOf | .Slot | .Closure => lower_unit_ref_exact_key(r) == .Some(key)
+    }
+}
+
+priv fn lower_find_callback_ref(mut ix: LowerIndex, m: compiler.BirModule, refs: [blood.UnitRef], key: LowerUnitRefKey) -> Option<u32> {
+    let n = refs.len()
+    if n < ix.cb_results_len {
+        ix.cb_results.clear()
+        ix.cb_results_len = 0
+    }
+    for i in ix.cb_results_len..n {
+        if refs[i] is .CallbackResult { fields } && fields.len() == 2 {
+            ix.cb_results.push(i.to_u32())
+        }
+    }
+    ix.cb_results_len = n
+    for idx in ix.cb_results {
+        if idx.to_u64() < n && lower_unit_ref_matches(m, refs[idx.to_u64()], key) {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn lower_find_exact_unit_ref(mut ix: LowerIndex, refs: [blood.UnitRef], key: LowerUnitRefKey) -> Option<u32> {
+    let n = refs.len()
+    if n < ix.unit_refs_len {
+        ix.unit_refs.clear()
+        ix.unit_refs_len = 0
+    }
+    if ix.unit_refs_len == 0 { ix.unit_refs.reserve(n) }
+    for i in ix.unit_refs_len..n {
+        if lower_unit_ref_exact_key(refs[i]) is .Some(k) && !ix.unit_refs.contains(k) {
+            ix.unit_refs.insert(k, i.to_u32())
+        }
+    }
+    ix.unit_refs_len = n
+    if ix.unit_refs.get_cloned(key) is .Some(idx)
+        && idx.to_u64() < n
+        && lower_unit_ref_exact_key(refs[idx.to_u64()]) == .Some(key)
+    { .Some(idx) } else { .None }
+}
+
+priv fn lower_find_unit_ref(mut env: WriteEnv, key: LowerUnitRefKey) -> Option<u32> {
+    let is_cb = key is .CallbackResult
+    let spilled = env.index.inner is .Some(b)
+        && (if is_cb { b.view().cb_results_len > 0 } else { b.view().unit_refs_len > 0 })
+    if !spilled && env.unit_refs.len() <= LOWER_LINEAR_LIMIT {
+        for i in 0..env.unit_refs.len() {
+            if lower_unit_ref_matches(env.module, env.unit_refs[i], key) { return .Some(i.to_u32()) }
+        }
+        return .None
+    }
+    let b = lower_index_take(mut env.index)
+    let got = {
+        let s = b.view_of_mut()
+        if is_cb {
+            lower_find_callback_ref(mut s[0], env.module, env.unit_refs.view_of(), key)
+        } else {
+            lower_find_exact_unit_ref(mut s[0], env.unit_refs.view_of(), key)
+        }
+    }
+    env.index.inner = .Some(move b)
+    got
+}
+
+priv fn lower_enum_row(mut env: WriteEnv, def: u32) -> Option<u32> {
+    let spilled = env.index.inner is .Some(b) && b.view().enums_len > 0
+    let n = env.module.enums.len()
+    if !spilled && n <= LOWER_LINEAR_LIMIT { return compiler.enum_at(env.module, def) }
+    let b = lower_index_take(mut env.index)
+    let got: Option<u32> = {
+        let s = b.view_of_mut()
+        if n < s[0].enums_len {
+            s[0].enum_by_def.clear()
+            s[0].enums_len = 0
+        }
+        if s[0].enums_len == 0 { s[0].enum_by_def.reserve(n) }
+        for i in s[0].enums_len..n {
+            let d = env.module.enums[i].def
+            if !s[0].enum_by_def.contains(d) { s[0].enum_by_def.insert(d, i.to_u32()) }
+        }
+        s[0].enums_len = n
+        if s[0].enum_by_def.get_cloned(def) is .Some(di)
+            && di.to_u64() < n
+            && env.module.enums[di.to_u64()].def == def
+        { .Some(di) } else { .None }
+    }
+    env.index.inner = .Some(move b)
+    got
+}
+
+/// Like `lower_find_unit_ref`, for `lower_error_ty`'s slot-or-row match: reads `sigs` and
+/// `error` by view without cloning, and intentionally ignores `UnitRef.Slot.evidence`.
+priv fn lower_find_error_unit_ref(unit_refs: Vec<blood.UnitRef>, sigs: blood.Sigs, error: blood.SlotPath, row: u32) -> Option<u32> {
+    for i in 0..unit_refs.len() {
+        if unit_refs[i] is blood.UnitRef.Slot { slot: sp, type_args } && type_args.len() == 0 {
+            if sp == error || (blood.row_at(sigs, sp) is Option.Some(r2) && r2 == row) { break Option.Some(i.to_u32()) }
+        }
+    } else { Option.None }
+}
+
+/// Append one planning-mode `UnitRef` and its paired placeholder `BirRef`, returning the
+/// pre-push `env.unit_refs.len()` index (which can differ from `env.module.refs.len()`).
+priv fn lower_push_unit_ref(mut env: WriteEnv, move unit_ref: blood.UnitRef, bir: LowerPlanRef) -> u32 {
+    let def = env.unit_refs.len().to_u32()
+    let bir_ref = match bir {
+        LowerPlanRef.LayoutById { prefix } => lower_plan_layout_ref(prefix, def)
+        LowerPlanRef.CalleeById { prefix } => lower_plan_callee_ref(prefix, def)
+        LowerPlanRef.Fixed { bir_ref } => bir_ref
+    }
+    env.unit_refs.push(move unit_ref)
+    env.module.refs.push(bir_ref)
+    def
+}
+
+/// Direct-mode (`!lower_uses_unit_refs(env)`) interning of an exact `BirRef` in `env.module.refs`.
+priv fn lower_intern_module_ref(mut env: WriteEnv, want: compiler.BirRef) -> u32 {
+    for i in 0..env.module.refs.len() {
+        if env.module.refs[i] == want { break i.to_u32() }
+    } else {
+        let def = env.module.refs.len().to_u32()
+        env.module.refs.push(want)
+        def
+    }
+}
+
+priv fn lower_result_variants(fields: Vec<u32>) -> Vec<compiler.BirVariantDef> {
+    if fields.len() == 0 { return [] }
+    compiler.result_enum_variants(fields[0], fields.view_of()[1..fields.len()])
+}
+
+priv fn lower_result_matches(m: compiler.BirModule, decl: compiler.BirEnumDef, fields: Vec<u32>) -> bool {
+    if fields.len() == 0 || decl.variants.len() != fields.len() { return false }
+    if decl.group.len() != 0 || !(decl.repr is compiler.BirRepr.Default) || decl.align != 0 || decl.linear || decl.copy { return false }
+    for i in 0..fields.len() {
+        let v = decl.variants[i]
+        let want_name = if i == 0 { "Ok" } else { "Err_$i" }
+        let want_field = if i == 0 { "value" } else { "error" }
+        if v.name != want_name || v.fields.len() != 1 || v.field_ranges.len() != 1 || !(v.field_ranges[0] is Option.None) { break false }
+        let f = v.fields[0]
+        if f.name != want_field || f.align != 0 || !compiler.same_bir_ty(m, f.ty, fields[i]) { break false }
+    } else { true }
+}
+
+priv fn lower_check_result_enum(mut env: WriteEnv, def: u32, fields: Vec<u32>, on_existing: LowerResultExisting) -> u32 fails { blood.Unsupported } {
+    match lower_enum_row(mut env, def) {
+        Option.Some(di) => if !lower_result_matches(env.module, env.module.enums[di.to_u64()], fields) { fail cfg_malformed() }
+        Option.None => match on_existing {
+            LowerResultExisting.RequireEnum => fail cfg_malformed()
+            LowerResultExisting.InsertIfMissing => env.module.enums.push(compiler.BirEnumDef { def, variants: lower_result_variants(fields), group: [] })
+        }
+    }
+    def
+}
+
+priv fn lower_alloc_result_unit(mut env: WriteEnv, fields: Vec<u32>, move prefix: str, move unit_ref: blood.UnitRef) -> u32 {
+    let next = lower_push_unit_ref(mut env, move unit_ref, LowerPlanRef.LayoutById { prefix })
+    env.module.enums.push(compiler.BirEnumDef { def: next, variants: lower_result_variants(fields), group: [] })
+    next
+}
+
+priv fn lower_intern_result_direct(mut env: WriteEnv, fields: Vec<u32>, prefix: str) -> u32 {
+    for ei in 0..env.module.enums.len() {
+        if lower_result_matches(env.module, env.module.enums[ei], fields) { break env.module.enums[ei].def }
+    } else {
+        let next = env.module.refs.len().to_u32()
+        for si in 0..env.module.structs.len() { if env.module.structs[si].def >= next { next = env.module.structs[si].def + 1 } }
+        for ei in 0..env.module.enums.len() { if env.module.enums[ei].def >= next { next = env.module.enums[ei].def + 1 } }
+        for k in env.module.refs.len()..next.to_u64() + 1 { env.module.refs.push(lower_plan_layout_ref(prefix, k.to_u32())) }
+        env.module.enums.push(compiler.BirEnumDef { def: next, variants: lower_result_variants(fields), group: [] })
+        next
+    }
+}
+
+priv fn lower_finish_result(mut env: WriteEnv, def: u32) -> LowerResult fails { blood.Unsupported } {
+    let index = lower_module_prim_bir(mut env, compiler.BirTypeNode.Enum { def })
+    let ty = lower_ty_of_bir(mut env, index)
+    let di = lower_enum_row(mut env, def) ?? fail cfg_malformed()
+    let decl = env.module.enums[di.to_u64()].clone()
+    LowerResult { decl, ty }
+}
+
+priv fn lower_result_for(mut env: WriteEnv, owner: Option<u32>, tys: Vec<blood.TyId>) -> LowerResult fails { blood.Unsupported } {
+    let fields: Vec<u32> = []
+    for t in tys { fields.push(lower_type(env, t)?) }
+    let def: u32 = if lower_uses_unit_refs(env) {
+        let Option.Some(owner_ref) = owner else { fail cfg_malformed() }
+        match lower_find_unit_ref(mut env, LowerUnitRefKey.ResultOf { owner: owner_ref }) {
+            Option.Some(value) => lower_check_result_enum(mut env, value, fields, LowerResultExisting.RequireEnum)?
+            Option.None => lower_alloc_result_unit(mut env, fields, "plan.result", blood.UnitRef.ResultOf { owner: owner_ref })
+        }
+    } else {
+        lower_intern_result_direct(mut env, fields, "plan.result")
+    }
+    lower_finish_result(mut env, def)?
+}
+
+priv fn lower_module_prim_bir(mut env: WriteEnv, move node: compiler.BirTypeNode) -> u32 {
+    let spilled = env.index.inner is .Some(b) && !b.view().mod_types.is_empty()
+    if !spilled && env.module.types.len() <= LOWER_LINEAR_LIMIT {
+        return lower_intern_linear<compiler.BirTypeNode>(mut env.module.types, move node)
+    }
+    let b = lower_index_take(mut env.index)
+    let id = { let s = b.view_of_mut(); s[0].mod_types.intern<compiler.BirTypeNode>(mut env.module.types, move node).to_u32() }
+    env.index.inner = .Some(move b)
+    id
+}
+
+priv fn lower_bool_bir(mut env: WriteEnv) -> u32 {
+    if env.bool_bir is Option.Some(id) && id.to_u64() < env.module.types.len() && env.module.types[id.to_u64()] is compiler.BirTypeNode.Bool {
+        return id
+    }
+    let id = lower_module_prim_bir(mut env, compiler.BirTypeNode.Bool)
+    env.bool_bir = Option.Some(id)
+    id
+}
+priv fn lower_unit_bir(mut env: WriteEnv) -> u32 {
+    if env.unit_bir is Option.Some(id) && id.to_u64() < env.module.types.len() && env.module.types[id.to_u64()] is compiler.BirTypeNode.Unit {
+        return id
+    }
+    let id = lower_module_prim_bir(mut env, compiler.BirTypeNode.Unit)
+    env.unit_bir = Option.Some(id)
+    id
+}
+priv fn lower_unit_canonical_ty(mut env: WriteEnv) -> blood.TyId {
+    let ub = lower_unit_bir(mut env)
+    lower_ty_of_bir(mut env, ub)
+}
+
+/// Intern or reuse `UnitRef.CallbackResult { fields: [ret, Unit] }` and its planning `BirEnumDef`.
+priv fn lower_callback_result_for(mut env: WriteEnv, ret_ty: blood.TyId) -> LowerResult fails { blood.Unsupported } {
+    let ret_bir = lower_type(env, ret_ty)?
+    let unit_bir = lower_unit_bir(mut env)
+    let fields: Vec<u32> = [ret_bir, unit_bir]
+    let def: u32 = if lower_uses_unit_refs(env) {
+        match lower_find_unit_ref(mut env, LowerUnitRefKey.CallbackResult { ret: ret_bir, unit: unit_bir }) {
+            Option.Some(value) => lower_check_result_enum(mut env, value, fields, LowerResultExisting.InsertIfMissing)?
+            Option.None => lower_alloc_result_unit(mut env, fields, "plan.cb_result", blood.UnitRef.CallbackResult { fields: fields.clone() })
+        }
+    } else {
+        lower_intern_result_direct(mut env, fields, "plan.cb_result")
+    }
+    lower_finish_result(mut env, def)?
+}
+
+priv fn lower_error_ty(source: Cfg, sigs: blood.Sigs, mut env: WriteEnv, error: blood.SlotPath) -> blood.TyId fails { blood.Unsupported } {
+    let target_row = blood.row_at(sigs, error)
+    let found: Option<blood.TyId> = for i in 0..source.types.nodes.len() {
+        if source.type_node(blood.Ordinal.of(i)) is Option.Some(blood.TyNode.Named { slot, args }) && args.len() == 0 {
+            let same_row = target_row is Option.Some(r) && blood.row_at(sigs, slot) is Option.Some(r2) && r == r2
+            if slot == error || same_row { break Option.Some(blood.Ordinal.of(i)) }
+        }
+    } else { Option.None }
+    if found is Option.Some(value) { return value }
+    if target_row is Option.Some(r) && r.to_u64() < sigs.sig_count() && r.to_u64() < sigs.defs.len() {
+        let sig = sigs.sig_view(r.to_u64())
+        let want = lower_plan_layout_ref("plan.error", r)
+        let def: u32 = if lower_uses_unit_refs(env) {
+            lower_find_error_unit_ref(env.unit_refs, sigs, error, r)
+                ?? lower_push_unit_ref(mut env, blood.UnitRef.Slot { slot: error.clone(), type_args: [], evidence: [] }, LowerPlanRef.Fixed { bir_ref: want })
+        } else {
+            lower_intern_module_ref(mut env, want)
+        }
+        let bir_node: compiler.BirTypeNode = match sig.node {
+            blood.SigNode.Struct => compiler.BirTypeNode.Struct { def }
+            blood.SigNode.Enum => compiler.BirTypeNode.Enum { def }
+            blood.SigNode.Fn | blood.SigNode.Const | blood.SigNode.Test | blood.SigNode.Service
+            | blood.SigNode.Layer | blood.SigNode.Trait | blood.SigNode.Impl | blood.SigNode.Refined
+            | blood.SigNode.Bundle => fail cfg_malformed()
+        }
+        let bir_ty: u32 = for i in 0..env.module.types.len() {
+            if std.Eq.eq(env.module.types[i], bir_node) { break i.to_u32() }
+        } else {
+            let idx = env.module.types.len().to_u32()
+            env.module.types.push(bir_node)
+            idx
+        }
+        return lower_ty_of_bir(mut env, bir_ty)
+    }
+    fail cfg_malformed()
+}
+
+priv fn lower_set_block(mut g: Cfg, id: BlockId, move ops: Vec<OpId>, move term: Term) fails { blood.Unsupported } {
+    let at = blood.Ordinal.index(id)
+    if at >= g.blocks.rows.len() { fail cfg_malformed() }
+    let loop_head = g.blocks.rows[at].loop_head
+    let term_span = g.blocks.rows[at].term_span
+    let params = g.blocks.rows[at].params.clone()
+    let edge_args: Vec<EdgeArgs> = if g.blocks.rows[at].edge_args.len() > 0 && g.blocks.rows[at].term == term {
+        g.blocks.rows[at].edge_args.clone()
+    } else {
+        []
+    }
+    try { blood.put(mut g.blocks, id, Block { ops, term, loop_head, term_span, params, edge_args })? } catch { NotFound {} => fail cfg_malformed() }
+}
+
+priv fn lower_payload(mut g: Cfg, w: TempId, base: PlaceId, variant: u32, dst: TempId, to: BlockId, span: Option<u32>) -> OpId fails { blood.Unsupported } {
+    let up = g.place_view(base)
+    let path = blood.push_id(mut g.paths, Path { root: Root.Temp { temp: w }, steps: [blood.PathStep.VariantField { variant, index: 0 }], up: Option.Some(up.path) })
+    let place = blood.push_id(mut g.places, Place { root: Root.Temp { temp: w }, steps: [Step.VariantField { variant, index: 0 }], ty: g.temp_ty(dst), path, up: Option.Some(base) })
+    let op: OpId = blood.Ordinal.of(g.ops.rows.len())
+    let site = blood.push_id(mut g.uses, UseSite { place, how: Use.Move, op })
+    let read = cfg_append_op(mut g, Op.Read { dst, site }, span)
+    let at = blood.Ordinal.index(to)
+    if at >= g.blocks.rows.len() { fail cfg_malformed() }
+    let ops: Vec<OpId> = [read]
+    ops.append_cloned(g.blocks.rows[at].ops)
+    lower_set_block(mut g, to, ops, g.blocks.rows[at].term.clone())?
+    read
+}
+
+priv fn lower_ty_forwards_fails(types: blood.Types, ty: blood.TyId, is_block: bool) -> bool {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return false }
+    match types.nodes[idx] {
+        blood.TyNode.Closure { forwards_fails, .. } => forwards_fails
+        blood.TyNode.Named { args, .. } => {
+            if is_block && args.len() == 1 {
+                let inner = blood.Ordinal.index(args[0])
+                inner < types.nodes.len() && types.nodes[inner] is blood.TyNode.Closure { forwards_fails: true, .. }
+            } else { false }
+        }
+        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int
+        | blood.TyNode.Float | blood.TyNode.Str | blood.TyNode.Param | blood.TyNode.Slice
+        | blood.TyNode.Array | blood.TyNode.Tuple | blood.TyNode.Simd | blood.TyNode.Buf
+        | blood.TyNode.Fn | blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Variant
+        | blood.TyNode.Infer => false
+    }
+}
+
+priv fn lower_ref_is_closure(unit_refs: Vec<blood.UnitRef>, ref_id: u32) -> bool {
+    ref_id.to_u64() < unit_refs.len() && unit_refs[ref_id.to_u64()] is blood.UnitRef.Closure
+}
+
+/// The `UnitRef` owner of a non-errno fallible foreign call's `ResultOf` enum. `plan_bind_refs`
+/// skips foreign ops and multi-callback `lower_closures` leaves `env.call_refs` unset, so pick
+/// a bound callback whose declared parameter type forwards failures (falling back to any bound
+/// callback only when `sigs` omits the foreign op declaration). When multiple candidates are
+/// bound, prefer a per-call `UnitRef.Closure` over a shared ref such as an infallible named
+/// `fn` `UnitRef.Slot` so distinct call sites avoid colliding on one `ResultOf` owner.
+priv fn lower_foreign_result_owner(sigs: blood.Sigs, unit_refs: Vec<blood.UnitRef>, callee: blood.Callee, foreign: Option<compiler.CSignature>) -> Option<u32> {
+    let Option.Some(sig) = foreign else { return Option.None }
+    let first: Option<u32> = Option.None
+    if callee is blood.Callee.Op { slot, op: op_idx } && slot.to_u64() < sigs.slot.len() {
+        let row = sigs.slot[slot.to_u64()].to_u64()
+        if row < sigs.sig_count() {
+            let svc_sig = sigs.sig_view(row)
+            if svc_sig.node is blood.SigNode.Service { ops, foreign: true } && op_idx.to_u64() < ops.len() {
+                let svc_types = svc_sig.types
+                let svc_op = ops[op_idx.to_u64()]
+                for p in 0..sig.params.len() {
+                    if p >= svc_op.params.len() { break }
+                    let cb_info: Option<(u64, bool)> = match sig.params[p] {
+                        compiler.CParam.Callback { index } => Option.Some((index.to_u64(), false))
+                        compiler.CParam.Block { index, .. } => Option.Some((index.to_u64(), true))
+                        compiler.CParam.Int | compiler.CParam.Float | compiler.CParam.ScalarPtr | compiler.CParam.Handle
+                        | compiler.CParam.Slice | compiler.CParam.CStr | compiler.CParam.Argv | compiler.CParam.StructVal
+                        | compiler.CParam.StructPtr | compiler.CParam.IoVecs | compiler.CParam.HandlePtr
+                        | compiler.CParam.TargetInt | compiler.CParam.TargetIntPtr | compiler.CParam.SlicePtr => Option.None
+                    }
+                    let Option.Some((ci, is_block)) = cb_info else { continue }
+                    if ci < sig.callbacks.len() && lower_ty_forwards_fails(svc_types, svc_op.params[p].ty, is_block) {
+                        if sig.callbacks[ci].target is Option.Some(value) {
+                            if lower_ref_is_closure(unit_refs, value) { return Option.Some(value) }
+                            if first is Option.None { first = Option.Some { value } }
+                        }
+                    }
+                }
+                return first
+            }
+        }
+    }
+    for cb in sig.callbacks {
+        if cb.target is Option.Some(value) {
+            if lower_ref_is_closure(unit_refs, value) { return Option.Some(value) }
+            if first is Option.None { first = Option.Some { value } }
+        }
+    }
+    first
+}
+
+@derive(Copy)
+priv enum LowerFwdCallee { None, Local, Fn }
+
+/// Whether `source` is a non-adapted, non-lifted helper taking a `forwards_fails` closure parameter.
+pub fn Cfg.is_forwarding_helper(source: Cfg) -> bool {
+    if !(source.header.adapter is CallbackAdapter.None) || source.header.lifted { return false }
+    let pc = source.header.param_count.to_u64()
+    if pc > source.locals.rows.len() { return false }
+    for i in 0..pc {
+        let ti = blood.Ordinal.index(source.locals.rows[i].ty)
+        if ti < source.types.nodes.len() && source.types.nodes[ti] is blood.TyNode.Closure { forwards_fails: true } { break true }
+    } else { false }
+}
+
+priv fn lower_callee_fwd(source: Cfg, sigs: blood.Sigs, callee: blood.Callee) -> LowerFwdCallee {
+    match callee {
+        blood.Callee.Local { local } => {
+            let li = local.to_u64()
+            if li < source.locals.rows.len() {
+                let ti = blood.Ordinal.index(source.local_at(li).ty)
+                if ti < source.types.nodes.len() && source.types.nodes[ti] is blood.TyNode.Closure { forwards_fails: true } {
+                    return LowerFwdCallee.Local
+                }
+            }
+            LowerFwdCallee.None
+        }
+        .SelfRef => if source.is_forwarding_helper() { .Fn } else { .None }
+        blood.Callee.Slot { slot } => {
+            let si = slot.to_u64()
+            if si < sigs.slot.len() {
+                let row = sigs.slot[si].to_u64()
+                if row < sigs.sig_count() && sigs.sig_view(row).node is blood.SigNode.Fn { forwards_fails: true, .. } {
+                    return LowerFwdCallee.Fn
+                }
+            }
+            LowerFwdCallee.None
+        }
+        blood.Callee.Member { index } => {
+            if source.header.group is Option.Some(gm) && index < gm.count {
+                let want = blood.member_hash(gm.group_hash, index.to_u64())
+                for r in 0..sigs.defs.len() {
+                    if sigs.defs[r] == want && r < sigs.sig_count() {
+                        if sigs.sig_view(r).node is blood.SigNode.Fn { forwards_fails: true, .. } { return LowerFwdCallee.Fn }
+                        break
+                    }
+                }
+            }
+            LowerFwdCallee.None
+        }
+        blood.Callee.Op => LowerFwdCallee.None
+    }
+}
+
+/// Whether `callee` forwards failures when called from `source` under `sigs` (for non-foreign calls, lowering wraps a bare call in `ResultOf` or `CallbackResult`).
+pub fn Cfg.callee_forwards(source: Cfg, sigs: blood.Sigs, callee: blood.Callee) -> bool {
+    !(lower_callee_fwd(source, sigs, callee) is .None)
+}
+
+priv fn lower_call_is_foreign(env: WriteEnv, extern_sigs: Map<OpId, compiler.CSignature>, call: OpId) -> Option<compiler.CSignature> {
+    let i = blood.Ordinal.index(call)
+    if i < env.ops.len() {
+        if env.ops[i].extern_call is Option.Some(value) {
+            return Option.Some(value.sig.clone())
+        }
+    }
+    extern_sigs.lookup(call)
+}
+
+/// Emit a non-consuming copy of boolean local `pl` (`Use.Copy`, so repeated reads stay valid).
+priv fn lower_copy_bool_local(source: Cfg, mut g: Cfg, pl: u32, span: Option<u32>) -> (OpId, TempId, blood.TyId) fails { blood.Unsupported } {
+    if pl.to_u64() >= source.locals.rows.len() { fail cfg_malformed() }
+    let bty = source.local_at(pl.to_u64()).ty
+    let loc: blood.LocalId = blood.Ordinal.of(pl.to_u64())
+    let path = blood.push_id(mut g.paths, Path { root: Root.Local { local: loc }, steps: [], up: Option.None })
+    let place = blood.push_id(mut g.places, Place { root: Root.Local { local: loc }, steps: [], ty: bty, path, up: Option.None })
+    let op: OpId = blood.Ordinal.of(g.ops.rows.len())
+    let site = blood.push_id(mut g.uses, UseSite { place, how: Use.Copy, op })
+    let t: TempId = blood.push_id(mut g.temps, bty)
+    let read = cfg_append_op(mut g, Op.Read { dst: t, site }, span)
+    (read, t, bty)
+}
+
+/// Emit the `publish: bool` operand (constant `false`/`true` or non-consuming `Use.Copy` of
+/// `publish_local`) into `emit_ops` and append it to `args`/`conventions` for a forwarding local call.
+priv fn lower_emit_publish_arg(source: Cfg, mut g: Cfg, mut env: WriteEnv, call: OpId, span: Option<u32>, mut args: Vec<Arg>, mut conventions: Vec<blood.Binder>, mut emit_ops: Vec<OpId>) fails { blood.Unsupported } {
+    let suppressed = source.suppressed_calls.contains(call) || source.header.adapter is CallbackAdapter.SuppressPublish
+    let dynamic = source.header.adapter is CallbackAdapter.Forwarding || source.header.adapter is CallbackAdapter.Infallible || source.header.adapter is CallbackAdapter.PropagatePublish
+    let pub_t: TempId = if suppressed {
+        let bty = lower_bool(mut env)
+        let t: TempId = blood.push_id(mut g.temps, bty)
+        emit_ops.push(cfg_append_op(mut g, Op.Pure { dst: t, scalar: Scalar.Lit { bits: 0 }, args: [], traps: false }, span))
+        t
+    } else if dynamic {
+        let Option.Some(pl) = source.header.publish_local else { fail cfg_malformed() }
+        let (read_op, read_t, _) = lower_copy_bool_local(source, mut g, pl, span)?
+        emit_ops.push(read_op)
+        read_t
+    } else {
+        let bty = lower_bool(mut env)
+        let t: TempId = blood.push_id(mut g.temps, bty)
+        emit_ops.push(cfg_append_op(mut g, Op.Pure { dst: t, scalar: Scalar.Lit { bits: 1 }, args: [], traps: false }, span))
+        t
+    }
+    args.push(Arg.Temp { temp: pub_t })
+    conventions.push(blood.Binder.View)
+}
+
+/// Emit `InterruptTake` (check-and-clear TLS interruption state) into `ops`, returning its bool temp.
+priv fn lower_emit_interrupt_take(mut g: Cfg, mut env: WriteEnv, mut ops: Vec<OpId>, span: Option<u32>) -> TempId {
+    let bty = lower_bool(mut env)
+    let irq_t: TempId = blood.push_id(mut g.temps, bty)
+    ops.push(cfg_append_op(mut g, Op.Intrinsic { dst: irq_t, row: blood.intrinsics.IntrinsicId.InterruptTake, args: [], type_args: [] }, span))
+    irq_t
+}
+
+/// Whether `target` is an in-bounds block distinct from `id` and its pre-split source `src_owner`.
+priv fn lower_fallible_target_ok(target: BlockId, block_limit: u64, src_owner: u64, id: BlockId) -> bool {
+    let idx = blood.Ordinal.index(target)
+    idx < block_limit && idx != src_owner && target != id
+}
+
+/// Whether `target` has exactly one predecessor edge (counting the implicit entry predecessor).
+priv fn lower_pred_is_unique(preds: Vec<u32>, target: BlockId) -> bool {
+    let i = blood.Ordinal.index(target)
+    i < preds.len() && preds[i] == 1u32
+}
+
+/// Validate every `Term.Fallible` target before lowering mutates `g` or `env`:
+/// each target must stay within `0..block_limit`, be distinct from both `id` and `src_owner`,
+/// and be pairwise distinct across `ok`, every `failures[i].to`, and `interrupt`.
+/// `lower_fallible` additionally requires `preds[idx] == 1` (counting the implicit entry
+/// predecessor) on `ok` and every `failures[i].to` whenever it prepends payload extraction
+/// there; shared `interrupt` targets stay allowed.
+priv fn lower_fallible_targets_ok(
+    ok: BlockId,
+    failures: Vec<Catch>,
+    interrupt: Option<BlockId>,
+    block_limit: u64,
+    src_owner: u64,
+    id: BlockId,
+) -> bool {
+    if !lower_fallible_target_ok(ok, block_limit, src_owner, id) { return false }
+    let n = failures.len()
+    if n > 8 {
+        let seen: Set<u64> = Set.new<u64>()
+        let _ = seen.insert(blood.Ordinal.index(ok))
+        for i in 0..n {
+            let to = failures[i].to
+            if !lower_fallible_target_ok(to, block_limit, src_owner, id) { return false }
+            if !seen.insert(blood.Ordinal.index(to)) { return false }
+        }
+    } else {
+        for i in 0..n {
+            let to = failures[i].to
+            if !lower_fallible_target_ok(to, block_limit, src_owner, id) || to == ok { return false }
+            for j in 0..i {
+                if failures[j].to == to { return false }
+            }
+        }
+    }
+    if interrupt is Option.Some(irq_bb) {
+        if !lower_fallible_target_ok(irq_bb, block_limit, src_owner, id) || irq_bb == ok { return false }
+        for i in 0..n {
+            if failures[i].to == irq_bb { return false }
+        }
+    }
+    true
+}
+
+priv fn lower_fallible(source: Cfg, sigs: blood.Sigs, extern_sigs: Map<OpId, compiler.CSignature>, mut g: Cfg, mut env: WriteEnv, id: BlockId, src_owner: u64, preds: Vec<u32>, ok: BlockId, failures: Vec<Catch>, interrupt: Option<BlockId>) fails { blood.Unsupported } {
+    let ops = g.block_view(id).ops.clone()
+    if ops.len() == 0 || (failures.len() == 0 && interrupt is Option.None) { fail cfg_malformed() }
+    let src_nb = source.blocks.rows.len()
+    let block_limit = std.num.min<u64>(src_nb, g.blocks.rows.len())
+    if !lower_fallible_targets_ok(ok, failures, interrupt, block_limit, src_owner, id) { fail cfg_malformed() }
+    let call = ops[ops.len() - 1]
+    let Op.Call { dst, callee, args, type_args, evidence, conventions } = g.op(call) else { fail cfg_malformed() }
+    let foreign = lower_call_is_foreign(env, extern_sigs, call)
+    if foreign is Option.Some(sig) && sig.errno {
+        if interrupt is Option.Some { fail cfg_malformed() }
+        if failures.len() == 1 && !lower_pred_is_unique(preds, failures[0].to) { fail cfg_malformed() }
+        lower_foreign_fallible(mut g, mut env, id, call, dst, sig.clone(), ok, failures)?
+        return
+    }
+    let fwd_kind = if foreign is Option.Some { LowerFwdCallee.None } else { lower_callee_fwd(source, sigs, callee) }
+    if failures.len() > 0 || !(fwd_kind is LowerFwdCallee.None) {
+        if !lower_pred_is_unique(preds, ok) { fail cfg_malformed() }
+        for i in 0..failures.len() {
+            if !lower_pred_is_unique(preds, failures[i].to) { fail cfg_malformed() }
+        }
+    }
+    let span = g.op_span(call)
+    let call_args = args
+    let call_convs = conventions
+    if fwd_kind is LowerFwdCallee.Local {
+        let call_op = ops.pop() ?? fail cfg_malformed()
+        lower_emit_publish_arg(source, mut g, mut env, call, span, mut call_args, mut call_convs, mut ops)?
+        ops.push(call_op)
+    }
+    let has_fwd_catch = failures.len() > 0 && blood.SlotPath.is_forward_marker(failures[failures.len() - 1].def)
+    if failures.len() == 0 && fwd_kind is LowerFwdCallee.None {
+        // Plain infallible call with an interrupt exit: keep its own result and only branch on the take.
+        let Option.Some(irq_bb) = interrupt else { fail cfg_malformed() }
+        let irq_t = lower_emit_interrupt_take(mut g, mut env, mut ops, span)
+        lower_set_block(mut g, id, ops, Term.Branch { cond: irq_t, yes: irq_bb, no: ok })?
+        return
+    }
+    let result: LowerResult = if fwd_kind is LowerFwdCallee.Local {
+        if failures.len() == 0 {
+            lower_callback_result_for(mut env, g.temp_ty(dst))?
+        } else if failures.len() != 1 || !has_fwd_catch || blood.Ordinal.index(failures[0].row) != 1 {
+            fail cfg_malformed()
+        } else {
+            lower_callback_result_for(mut env, g.temp_ty(dst))?
+        }
+    } else {
+        let tys: Vec<blood.TyId> = [g.temp_ty(dst)]
+        for i in 0..failures.len() {
+            if blood.Ordinal.index(failures[i].row) != i + 1 { fail cfg_malformed() }
+            let err_ty = if blood.SlotPath.is_forward_marker(failures[i].def) {
+                if fwd_kind is LowerFwdCallee.Fn { lower_unit_canonical_ty(mut env) } else { g.temp_ty(failures[i].error) }
+            } else {
+                let resolved = lower_error_ty(source, sigs, mut env, failures[i].def)?
+                try { blood.put(mut g.temps, failures[i].error, resolved)? } catch { NotFound {} => fail cfg_malformed() }
+                resolved
+            }
+            tys.push(err_ty)
+        }
+        if fwd_kind is LowerFwdCallee.Fn && !has_fwd_catch { tys.push(lower_unit_canonical_ty(mut env)) }
+        let owner: Option<u32> = match env.call_refs.lookup(call) {
+            Option.Some(value) => Option.Some(value)
+            Option.None => lower_foreign_result_owner(sigs, env.unit_refs, callee, foreign)
+        }
+        lower_result_for(mut env, owner, tys)?
+    }
+    let w: TempId = blood.push_id(mut g.temps, result.ty)
+    try { blood.put(mut g.ops, call, Op.Call { dst: w, callee, args: call_args, type_args, evidence, conventions: call_convs })? } catch { NotFound {} => fail cfg_malformed() }
+    let root_path = blood.push_id(mut g.paths, Path { root: Root.Temp { temp: w }, steps: [], up: Option.None })
+    let base = blood.push_id(mut g.places, Place { root: Root.Temp { temp: w }, steps: [], ty: result.ty, path: root_path, up: Option.None })
+    let _ = lower_payload(mut g, w, base, 0, dst, ok, span)?
+    let arms: Vec<Arm> = [Arm { tag: 0, to: ok }]
+    let need_dead_tail = failures.len() == 0 || (fwd_kind is LowerFwdCallee.Fn && !has_fwd_catch)
+    for i in 0..failures.len() {
+        let c = failures[i]
+        let _ = lower_payload(mut g, w, base, (i + 1).to_u32(), c.error, c.to, span)?
+        if need_dead_tail || i + 1 < failures.len() { arms.push(Arm { tag: i + 1, to: c.to }) }
+    }
+    let default_bb: BlockId = if need_dead_tail {
+        blood.push_id(mut g.blocks, Block { ops: [], term: Term.Unreachable, loop_head: Option.None })
+    } else {
+        failures[failures.len() - 1].to
+    }
+    let switch_term = Term.Switch { on: w, arms, default: Option.Some(default_bb) }
+    match interrupt {
+        Option.Some(irq_bb) => {
+            // Take the interrupt check first: `BirTerminator.Interrupt` returns a zero result with
+            // `sret` zeroed, so `w`'s tag is still zeroed/synthetic and must not be dispatched
+            // before `InterruptTake`.
+            let dispatch_bb: BlockId = blood.push_id(mut g.blocks, Block { ops: [], term: switch_term, loop_head: Option.None, term_span: span, params: [], edge_args: [] })
+            let irq_t = lower_emit_interrupt_take(mut g, mut env, mut ops, span)
+            // `id` stays the source tail (not advanced to `dispatch_bb`) so plan_loans/plan_actions
+            // block-exit actions in `id` cover both `irq_bb` and `dispatch_bb`.
+            lower_set_block(mut g, id, ops, Term.Branch { cond: irq_t, yes: irq_bb, no: dispatch_bb })?
+        }
+        Option.None => lower_set_block(mut g, id, ops, switch_term)?
+    }
+}
+
+/// Rewrite every bare (non-`Term.Fallible`) non-foreign call to a forwarding callee so it receives
+/// its physical `ResultOf` / `CallbackResult`, extracts tag `0` into `dst`, and routes the missing
+/// trailing `CallbackFailed` variant to `Term.Unreachable`.
+priv fn lower_bare_forwarding_calls(source: Cfg, sigs: blood.Sigs, extern_sigs: Map<OpId, compiler.CSignature>, mut g: Cfg, mut env: WriteEnv, mut tails: Vec<BlockId>, mut owner: Vec<u64>) fails { blood.Unsupported } {
+    let any_fwd = false
+    for idx in 0..g.ops.rows.len() {
+        let oi: OpId = blood.Ordinal.of(idx)
+        if g.ops.rows[idx] is .Call { callee, .. } && lower_call_is_foreign(env, extern_sigs, oi) is .None && source.callee_forwards(sigs, callee) {
+            any_fwd = true
+            break
+        }
+    }
+    if !any_fwd { return }
+    let orig_nb = g.blocks.rows.len()
+    for bi in 0..orig_nb {
+        let n = g.blocks.rows[bi].ops.len()
+        if n == 0 { continue }
+        let limit = if g.blocks.rows[bi].term is Term.Fallible { n - 1 } else { n }
+        let has_any = false
+        for pi in 0..limit {
+            let oi = g.blocks.rows[bi].ops[pi]
+            if g.op_view(oi) is .Call { callee, .. } && lower_call_is_foreign(env, extern_sigs, oi) is .None && source.callee_forwards(sigs, callee) {
+                has_any = true
+                break
+            }
+        }
+        if !has_any { continue }
+        let head: BlockId = blood.Ordinal.of(bi)
+        let blk = g.block(head)
+        let cur_bb = head
+        let cur_ops: Vec<OpId> = []
+        let unit_ty = lower_unit_canonical_ty(mut env)
+        for pi in 0..n {
+            let oi = blk.ops[pi]
+            if pi >= limit {
+                cur_ops.push(oi)
+                continue
+            }
+            let fwd_kind: LowerFwdCallee = match g.op_view(oi) {
+                Op.Call { callee, .. } => if lower_call_is_foreign(env, extern_sigs, oi) is Option.None { lower_callee_fwd(source, sigs, callee) } else { LowerFwdCallee.None }
+                Op.Read | Op.Fill | Op.Bind | Op.Make | Op.Intrinsic | Op.Pure | Op.Closure
+                | Op.Assert | Op.Enter | Op.Leave | Op.ScopeEnd | Op.SpliceMut => LowerFwdCallee.None
+            }
+            if fwd_kind is LowerFwdCallee.None {
+                cur_ops.push(oi)
+                continue
+            }
+            let Op.Call { dst, callee, args, type_args, evidence, conventions } = g.op(oi) else { fail cfg_malformed() }
+            let span = g.op_span(oi)
+            let call_args = args
+            let call_convs = conventions
+            if fwd_kind is LowerFwdCallee.Local {
+                lower_emit_publish_arg(source, mut g, mut env, oi, span, mut call_args, mut call_convs, mut cur_ops)?
+            }
+            let result: LowerResult = match fwd_kind {
+                LowerFwdCallee.Local => lower_callback_result_for(mut env, g.temp_ty(dst))?
+                LowerFwdCallee.Fn => {
+                    let call_owner = env.call_refs.lookup(oi)
+                    lower_result_for(mut env, call_owner, [g.temp_ty(dst), unit_ty])?
+                }
+                LowerFwdCallee.None => fail cfg_malformed()
+            }
+            let w: TempId = blood.push_id(mut g.temps, result.ty)
+            try { blood.put(mut g.ops, oi, Op.Call { dst: w, callee, args: call_args, type_args, evidence, conventions: call_convs })? } catch { NotFound {} => fail cfg_malformed() }
+            cur_ops.push(oi)
+            let ok_bb: BlockId = blood.push_id(mut g.blocks, Block { ops: [], term: Term.Unreachable, loop_head: Option.None })
+            let dead_bb: BlockId = blood.push_id(mut g.blocks, Block { ops: [], term: Term.Unreachable, loop_head: Option.None })
+            let root_path = blood.push_id(mut g.paths, Path { root: Root.Temp { temp: w }, steps: [], up: Option.None })
+            let base = blood.push_id(mut g.places, Place { root: Root.Temp { temp: w }, steps: [], ty: result.ty, path: root_path, up: Option.None })
+            let read_op = lower_payload(mut g, w, base, 0, dst, ok_bb, span)?
+            let piece = Block {
+                ops: cur_ops,
+                term: Term.Switch { on: w, arms: [Arm { tag: 0, to: ok_bb }], default: Option.Some(dead_bb) },
+                loop_head: if cur_bb == head { blk.loop_head } else { Option.None },
+                term_span: span,
+                params: if cur_bb == head { blk.params.clone() } else { [] },
+                edge_args: [],
+            }
+            blood.put(mut g.blocks, cur_bb, move piece) ?? fail cfg_malformed()
+            cur_bb = ok_bb
+            cur_ops = [read_op]
+        }
+        let tail_blk = Block { ops: cur_ops, term: blk.term, loop_head: Option.None, term_span: blk.term_span, params: [], edge_args: blk.edge_args }
+        blood.put(mut g.blocks, cur_bb, move tail_blk) ?? fail cfg_malformed()
+        lower_split_tail(bi, cur_bb, mut tails, mut owner)
+    }
+}
+
+priv fn lower_wrap(mut g: Cfg, id: BlockId, own: LowerResult, variant: u32, value: TempId) fails { blood.Unsupported } {
+    let dst: TempId = blood.push_id(mut g.temps, own.ty)
+    let make = cfg_append_op(mut g, Op.Make { dst, shape: Shape.Enum { variant }, parts: [value] }, Option.None)
+    let ops = g.block_view(id).ops.clone()
+    ops.push(make)
+    lower_set_block(mut g, id, ops, Term.Return { value: dst })?
+}
+
+priv fn lower_failures(source: Cfg, sigs: blood.Sigs, extern_sigs: Map<OpId, compiler.CSignature>, mut g: Cfg, mut env: WriteEnv) fails { blood.Unsupported } {
+    let tails: Vec<BlockId> = [blood.Ordinal.of(i) for i in 0..g.blocks.rows.len()]
+    lower_failures_with_tails(source, sigs, extern_sigs, mut g, mut env, mut tails)?
+}
+
+priv fn lower_failures_with_tails(source: Cfg, sigs: blood.Sigs, extern_sigs: Map<OpId, compiler.CSignature>, mut g: Cfg, mut env: WriteEnv, mut tails: Vec<BlockId>) fails { blood.Unsupported } {
+    let owner: Vec<u64> = [i for i in 0..tails.len()]
+    lower_failures_with_owner(source, sigs, extern_sigs, mut g, mut env, mut tails, mut owner)?
+}
+
+priv fn lower_failures_with_owner(source: Cfg, sigs: blood.Sigs, extern_sigs: Map<OpId, compiler.CSignature>, mut g: Cfg, mut env: WriteEnv, mut tails: Vec<BlockId>, mut owner: Vec<u64>) fails { blood.Unsupported } {
+    let fails_n = source.header.fails.len()
+    let is_adapter = !(source.header.adapter is CallbackAdapter.None)
+    let is_fwd_helper = source.is_forwarding_helper()
+    let own: Option<LowerResult> = if is_adapter {
+        let r = lower_callback_result_for(mut env, source.header.ret)?
+        env.header.fails = Option.None
+        env.header.return_type = lower_type(env, r.ty)?
+        Option.Some(r)
+    } else if fails_n != 0 || is_fwd_helper {
+        let tys: Vec<blood.TyId> = [source.header.ret]
+        for fi in 0..fails_n {
+            if source.header.fails[fi].forwarded { fail cfg_malformed() }
+            tys.push(lower_error_ty(source, sigs, mut env, source.header.fails[fi])?)
+        }
+        if is_fwd_helper { tys.push(lower_unit_canonical_ty(mut env)) }
+        let r = lower_result_for(mut env, Option.Some(0u32), tys)?
+        env.header.fails = Option.Some(r.decl.clone())
+        env.header.return_type = lower_type(env, r.ty)?
+        Option.Some(r)
+    } else {
+        Option.None
+    }
+    lower_bare_forwarding_calls(source, sigs, extern_sigs, mut g, mut env, mut tails, mut owner)?
+    let preds: Vec<u32> = []
+    let src_nb = source.blocks.rows.len()
+    let nb = g.blocks.rows.len()
+    for bi in 0..nb {
+        let id: BlockId = blood.Ordinal.of(bi)
+        match g.blocks.rows[bi].term {
+            Term.Fallible { ok, failures, interrupt } => {
+                if bi >= owner.len() || owner[bi] >= src_nb { fail cfg_malformed() }
+                if preds.len() == 0 { preds = g.incoming_edge_counts() }
+                let fs = failures.clone()
+                lower_fallible(source, sigs, extern_sigs, mut g, mut env, id, owner[bi], preds, ok, fs, interrupt)?
+            }
+            Term.Raise { row, value, trace: _ } => {
+                let at = blood.Ordinal.index(row)
+                let fwd_raise = is_fwd_helper || source.header.adapter is CallbackAdapter.Forwarding || source.header.adapter is CallbackAdapter.SuppressPublish || source.header.adapter is CallbackAdapter.PropagatePublish
+                if at == fails_n + 1 && fwd_raise {
+                    let Option.Some(r) = own else { fail cfg_malformed() }
+                    lower_wrap(mut g, id, r, (fails_n + 1).to_u32(), value)?
+                } else {
+                    let Option.Some(r) = own else { fail cfg_malformed() }
+                    if at == 0 || at > fails_n { fail cfg_malformed() }
+                    lower_wrap(mut g, id, r, at.to_u32(), value)?
+                }
+            }
+            Term.Return { value } => if own is Option.Some(r) { lower_wrap(mut g, id, r, 0, value)? }
+            Term.Goto | Term.Branch | Term.Switch | Term.Unreachable | Term.Trap
+            | Term.Open | Term.Nonlocal | Term.Interrupt => ()
+        }
+    }
+    lower_plain_extern_calls(extern_sigs, g, mut env)?
+}

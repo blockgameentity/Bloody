@@ -1,0 +1,497 @@
+/// Repository discovery and location metadata: normal `.git` directories, linked worktrees
+/// (`.git` files + `commondir`), `.git` symlinks, bare repositories, and `extensions.objectFormat`
+/// detection. Pure Blood (`needs { std.sys.Fs }`, zero FFI).
+namespace git
+
+/// Upper bound on a `.git` or `commondir` pointer file (64 KiB).
+priv const MAX_POINTER_BYTES: u64 = 65_536u64
+
+/// Upper bound on `<common_dir>/config` when reading repository settings (1 MiB).
+priv const MAX_CONFIG_BYTES: u64 = 1_048_576u64
+
+/// How working-tree comparisons handle the regular-file executable bit (`0o100755` vs
+/// `0o100644`). Package-internal across `git`, `git.diff`, and `git.status`; not public API.
+@derive(Copy, Eq, Show)
+pub enum git.internal.FileMode {
+    Track
+    Ignore
+}
+
+/// Default `core.filemode` policy when absent from config (`Ignore` on Windows, `Track` on
+/// POSIX and other targets). Unlike upstream Git (which sets `trust_executable_bit = 1` and writes
+/// `core.filemode = false` during `git init`/`clone` on Windows), `pkg/git` defaults to `Ignore`
+/// on Windows when unset because `Fs.lstat` exposes no POSIX executable bit there and callers may
+/// open repositories without a config file. Package-internal; not public API.
+pub fn git.internal.default_file_mode() -> git.internal.FileMode {
+    match std.os.target() {
+        .Windows => .Ignore,
+        .Linux | .MacOs | .Wasm => .Track,
+    }
+}
+
+/// One resolved Git repository location.
+pub struct Repo {
+    /// The worktree root directory (empty string `""` for a bare repository).
+    pub root: str
+    /// The per-worktree git directory holding `HEAD` and `index`: `.git`, `.git/worktrees/<name>`,
+    /// or the bare repository root itself.
+    pub git_dir: str
+    /// The shared git directory holding `objects/`, `refs/`, `packed-refs`, and `config`; equal to
+    /// `git_dir` outside a linked worktree.
+    pub common_dir: str
+    /// Caller's start directory relative to `root`, ending in `/`; `""` at the root or for a bare repo.
+    pub prefix: str
+    /// `true` when opened as a bare repository with no working tree.
+    pub bare: bool = false
+}
+
+/// Path to `<common_dir>/objects`.
+pub fn Repo.objects_dir(repo: Repo) -> str {
+    std.path.join_in(std.path.host_flavor(), repo.common_dir, "objects")
+}
+
+/// Path to `<common_dir>/objects/pack`.
+pub fn Repo.packs_dir(repo: Repo) -> str {
+    std.path.join_in(std.path.host_flavor(), repo.objects_dir(), "pack")
+}
+
+/// Resolves an object-store path through symlinks, preserving the original path if resolution
+/// fails so the filesystem still interprets components such as a symlink followed by `..`.
+pub fn resolve_object_path(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+}
+
+/// Path to `<git_dir>/index`.
+pub fn Repo.index_path(repo: Repo) -> str {
+    std.path.join_in(std.path.host_flavor(), repo.git_dir, "index")
+}
+
+/// Reads `<common_dir>/config` (bounded to `MAX_CONFIG_BYTES`), returning `.None` when absent
+/// and failing `Error.BadGitFile` when oversized or a non-directory non-regular entry
+/// (`IoKind.Invalid`); `IoKind.IsDir` and other failures propagate as `std.sys.IoError`.
+priv fn read_repo_config(
+    repo: Repo,
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let cfg_path = std.path.join_in(std.path.host_flavor(), repo.common_dir, "config")
+    try {
+        .Some(std.sys.Fs.read_regular_bounded(cfg_path, MAX_CONFIG_BYTES)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => fail .BadGitFile,
+        _ => ?,
+    }
+}
+
+/// Reads `<common_dir>/config` (bounded to 1 MiB) and returns the repository object format.
+/// A missing `config` file returns `Sha1`. Parsing skips a single leading UTF-8 BOM and
+/// supports inline assignments after `[section]` headers, backslash line continuations (`\` +
+/// LF or CRLF), quoted segments and escapes (`\\`, `\"`, `\n`, `\t`, `\b`), inline
+/// `#`/`;` comments outside quotes on assigned values and standalone comment lines, and
+/// bare keys (implicit `true`, with no trailing inline comment). Lexing follows Git's config
+/// syntax except for fail-closed policies: NUL bytes are rejected anywhere instead of truncating,
+/// empty section base names before quoted subsections (such as `[ "x"]`) are rejected,
+/// `repositoryformatversion` accepts only ASCII digits, and `[include]` / `[includeIf]` are not
+/// followed. Malformed syntax (unclosed `[` or `"`, invalid escapes, NUL bytes, trailing
+/// comments on bare keys, or invalid
+/// section/key names) and empty, valueless, or non-ASCII-digit `core.repositoryformatversion`
+/// values fail `Error.BadGitFile`; decimal overflow past `std.u64.MAX` fails
+/// `Error.UnsupportedFormat` immediately. Absent or `0` ignores `[extensions]` and returns `Sha1` (in-range
+/// `u64` versions are last-wins). Version `1` accepts `extensions.objectformat` (`sha1` or
+/// `sha256`, ASCII case-insensitive, last-wins), `extensions.noop`, and
+/// `extensions.relativeworktrees` (bare implicit `true`, or ASCII case-insensitive
+/// `true`/`yes`/`on`, `""`/`false`/`no`/`off`, or signed 32-bit integer with optional `k`/`m`/`g`
+/// suffix, matching `core.filemode`; any invalid assigned value fails `Error.BadGitFile`, even if
+/// overridden later); any other `extensions.*` key (including inside `[extensions "sub"]` or
+/// `[extensions.sub]`) or unsupported format value fails `Error.UnsupportedFormat`. Final version
+/// `>= 2` fails `Error.UnsupportedFormat`, and `Error.UnsupportedFormat` takes precedence over
+/// `Error.BadGitFile` when paired with an invalid `extensions.relativeworktrees` value.
+pub fn Repo.object_format(repo: Repo) -> ObjectFormat needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(raw) = read_repo_config(repo)? else { return .Sha1 }
+    parse_config_object_format(raw.view_of())?
+}
+
+/// Reads `core.filemode` from `<common_dir>/config` (bounded to 1 MiB), falling back to
+/// [[git.internal.default_file_mode]] when the file or key is absent. Does not read
+/// `extensions.worktreeConfig`, `[include]` / `[includeIf]`, or global/system configs (matching
+/// [[Repo.object_format]]). Malformed syntax or invalid `core.filemode` values fail
+/// `Error.BadGitFile`. Package-internal; not public API.
+pub fn git.internal.repo_file_mode(
+    repo: Repo,
+) -> git.internal.FileMode needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(raw) = read_repo_config(repo)? else { return git.internal.default_file_mode() }
+    parse_config_file_mode(raw.view_of())? ?? git.internal.default_file_mode()
+}
+
+/// Which config section the lexer is in: `[core]` (without subsection), top-level `[extensions]`,
+/// any `[extensions "sub"]` / `[extensions.sub]` subsection, or every other section.
+@derive(Copy)
+priv enum ConfigSection { Other, Core, Extensions, ExtensionsSub }
+
+/// Declared `extensions.objectformat` value: known formats and any refused token.
+@derive(Copy)
+priv enum ObjFmtSpec { Sha1, Sha256, Unsupported }
+
+/// Which setting `parse_repo_config` validates while lexing `<common_dir>/config`.
+@derive(Copy)
+priv enum ConfigQuery { ObjectFormat, FileMode }
+
+/// Result of a single `parse_repo_config` scan.
+@derive(Copy)
+priv enum ParsedConfig {
+    ObjectFormat(ObjectFormat)
+    FileMode(Option<git.internal.FileMode>)
+}
+
+/// Parses one assigned Git boolean config value, matching Git's `git_parse_maybe_bool`:
+/// empty string, `false`, `no`, and `off` (ASCII case-insensitive) return `false`; `true`,
+/// `yes`, and `on` return `true`; any other token falls back to `parse_config_bool_int`.
+/// Unquoted `' '`, `'\t'`, and bare `'\r'` are trimmed by `git.config.scan_value_into`; remaining
+/// whitespace is rejected around keyword literals and after integer tokens.
+priv fn parse_config_bool(val: [u8]) -> bool fails { Error } {
+    let n = val.len()
+    if n == 0
+        || std.bytes.eq_ignore_ascii_case(val, 0, n, "false")
+        || std.bytes.eq_ignore_ascii_case(val, 0, n, "no")
+        || std.bytes.eq_ignore_ascii_case(val, 0, n, "off")
+    {
+        return false
+    }
+    if std.bytes.eq_ignore_ascii_case(val, 0, n, "true")
+        || std.bytes.eq_ignore_ascii_case(val, 0, n, "yes")
+        || std.bytes.eq_ignore_ascii_case(val, 0, n, "on")
+    {
+        return true
+    }
+    parse_config_bool_int(val)?
+}
+
+/// Parses Git's signed 32-bit integer fallback (`git_parse_int`) as a boolean (zero -> `false`,
+/// non-zero -> `true`). Skips leading C-locale ASCII whitespace (matching `strtoimax`
+/// for quoted values such as `" 2"`), accepts an optional `+`/`-`, decimal, octal (`0`), or hex
+/// (`0x`/`0X`) digits (rejecting `0b`/`0B`, a C23/glibc extension), and an optional ASCII
+/// case-insensitive `k`/`m`/`g` suffix (`1024`, `1024^2`, `1024^3`). Accumulates in `u64` against
+/// `[-2_147_483_648, 2_147_483_647]` (Git 2.50+) without overflowing; malformed or out-of-range
+/// values fail `Error.BadGitFile`.
+priv fn parse_config_bool_int(val: [u8]) -> bool fails { Error } {
+    let s = std.bytes.trim_ascii_start(val)
+    let n = s.len()
+    if n == 0 { fail .BadGitFile }
+    let i: u64 = 0
+    let negative = s[0] == '-'
+    if negative || s[0] == '+' { i += 1 }
+    if i >= n { fail .BadGitFile }
+    let base: u64 = if s[i] == '0' {
+        if i + 1 < n && (s[i + 1] == 'x' || s[i + 1] == 'X') {
+            i += 2
+            16
+        } else {
+            8
+        }
+    } else {
+        10
+    }
+    let max_mag = std.i32.MAX.to_u64() + (if negative { 1 } else { 0 })
+    let digits_start = i
+    let mag: u64 = 0
+    while i < n {
+        let d = std.num.digit_value(s[i]).to_u64()
+        if d >= base { break }
+        if mag > (max_mag - d) / base { fail .BadGitFile }
+        mag = mag * base + d
+        i += 1
+    }
+    if i == digits_start { fail .BadGitFile }
+    let factor: u64 = match n - i {
+        0 => 1,
+        1 => match s[i] {
+            'k' | 'K' => 1_024,
+            'm' | 'M' => 1_048_576,
+            'g' | 'G' => 1_073_741_824,
+            _ => fail .BadGitFile,
+        },
+        _ => fail .BadGitFile,
+    }
+    if mag > max_mag / factor { fail .BadGitFile }
+    mag != 0
+}
+
+/// Parses a decimal `core.repositoryformatversion` value, failing `Error.BadGitFile` when empty
+/// or non-numeric and `Error.UnsupportedFormat` when it exceeds `std.u64.MAX`.
+priv fn parse_format_version(val: [u8]) -> u64 fails { Error } {
+    if val.len == 0u64 { fail Error.BadGitFile }
+    for k in 0u64..val.len {
+        let c: u8 = val[k]
+        if c < '0' || c > '9' { fail Error.BadGitFile }
+    }
+    let v: u64 = 0u64
+    for k in 0u64..val.len {
+        let d: u64 = (val[k] - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10u64 { fail Error.UnsupportedFormat }
+        v = v * 10u64 + d
+    }
+    v
+}
+
+/// Classifies a lexed Git config section header for repository config queries.
+priv fn classify_config_section(data: [u8], sec: git.config.Section) -> ConfigSection {
+    if !sec.has_subsection && std.bytes.eq_ignore_ascii_case(data, sec.from, sec.to, "core") {
+        return .Core
+    }
+    if std.bytes.eq_ignore_ascii_case(data, sec.from, sec.to, "extensions") {
+        return if sec.has_subsection { .ExtensionsSub } else { .Extensions }
+    }
+    .Other
+}
+
+/// Lexes Git config bytes in one pass (optional leading UTF-8 BOM, inline assignments after
+/// `[section]` headers, backslash line continuations, quoted segments and escapes, inline `#`/`;`
+/// comments on values, standalone comments, and bare keys without trailing comments; NUL bytes and
+/// empty section base names fail `Error.BadGitFile`; `[include]` / `[includeIf]` are not followed).
+/// Every assignment value is lexed even in ignored sections; only the setting named by `query` is
+/// semantically validated and returned.
+priv fn parse_repo_config(data: [u8], query: ConfigQuery) -> ParsedConfig fails { Error } {
+    let i: u64 = 0
+    let section = ConfigSection.Other
+    let fmt_ver: u64 = 0
+    let obj_fmt = ObjFmtSpec.Sha1
+    let has_unknown_ext = false
+    let has_bad_rel_wt = false
+    let file_mode: Option<git.internal.FileMode> = .None
+    let val_buf: Vec<u8> = []
+    loop {
+        let next = try {
+            git.config.next_item(data, mut i)?
+        } catch {
+            std.Malformed { .. } => fail .BadGitFile,
+        }
+        let .Some(item) = next else { break }
+        let (from, to) = match item {
+            .Section(sec) => {
+                section = classify_config_section(data, sec)
+                continue
+            },
+            .BareKey { from, to } => {
+                match query {
+                    .ObjectFormat => match section {
+                        .Core => {
+                            if std.bytes.eq_ignore_ascii_case(
+                                data, from, to, "repositoryformatversion",
+                            ) {
+                                fail .BadGitFile
+                            }
+                        },
+                        .Extensions => {
+                            if std.bytes.eq_ignore_ascii_case(data, from, to, "objectformat") {
+                                obj_fmt = .Unsupported
+                            } else if !std.bytes.eq_ignore_ascii_case(data, from, to, "noop")
+                                && !std.bytes.eq_ignore_ascii_case(
+                                    data, from, to, "relativeworktrees",
+                                )
+                            {
+                                has_unknown_ext = true
+                            }
+                        },
+                        .ExtensionsSub => { has_unknown_ext = true },
+                        .Other => {},
+                    },
+                    .FileMode => {
+                        if section is .Core
+                            && std.bytes.eq_ignore_ascii_case(data, from, to, "filemode")
+                        {
+                            file_mode = .Some(.Track)
+                        }
+                    },
+                }
+                continue
+            },
+            .Key { from, to } => (from, to),
+        }
+        let key = data[from..to]
+        let klen = key.len()
+        match query {
+            .ObjectFormat => {
+                let is_rfv = section is .Core
+                    && std.bytes.eq_ignore_ascii_case(key, 0, klen, "repositoryformatversion")
+                let is_objfmt = section is .Extensions
+                    && std.bytes.eq_ignore_ascii_case(key, 0, klen, "objectformat")
+                let is_rel_wt = section is .Extensions
+                    && std.bytes.eq_ignore_ascii_case(key, 0, klen, "relativeworktrees")
+                try {
+                    if is_rfv || is_objfmt || is_rel_wt {
+                        git.config.scan_value_into(data, mut i, mut val_buf)?
+                    } else {
+                        git.config.skip_value(data, mut i)?
+                    }
+                } catch {
+                    std.Malformed { .. } => fail .BadGitFile,
+                }
+                if is_rfv {
+                    fmt_ver = parse_format_version(val_buf.view_of())?
+                } else if is_objfmt {
+                    let val = val_buf.view_of()
+                    let vlen = val.len()
+                    if std.bytes.eq_ignore_ascii_case(val, 0, vlen, "sha1") {
+                        obj_fmt = .Sha1
+                    } else if std.bytes.eq_ignore_ascii_case(val, 0, vlen, "sha256") {
+                        obj_fmt = .Sha256
+                    } else {
+                        obj_fmt = .Unsupported
+                    }
+                } else if is_rel_wt {
+                    try {
+                        let _ = parse_config_bool(val_buf.view_of())?
+                    } catch {
+                        Error.BadGitFile => { has_bad_rel_wt = true },
+                        _ => ?,
+                    }
+                } else if section is .Extensions {
+                    if !std.bytes.eq_ignore_ascii_case(key, 0, klen, "noop") {
+                        has_unknown_ext = true
+                    }
+                } else if section is .ExtensionsSub {
+                    has_unknown_ext = true
+                }
+            },
+            .FileMode => {
+                let is_fm = section is .Core
+                    && std.bytes.eq_ignore_ascii_case(key, 0, klen, "filemode")
+                try {
+                    if is_fm {
+                        git.config.scan_value_into(data, mut i, mut val_buf)?
+                    } else {
+                        git.config.skip_value(data, mut i)?
+                    }
+                } catch {
+                    std.Malformed { .. } => fail .BadGitFile,
+                }
+                if is_fm {
+                    let track = parse_config_bool(val_buf.view_of())?
+                    file_mode = .Some(if track { .Track } else { .Ignore })
+                }
+            },
+        }
+    }
+    match query {
+        .FileMode => .FileMode(file_mode),
+        .ObjectFormat => {
+            if fmt_ver == 0 { return .ObjectFormat(.Sha1) }
+            if fmt_ver >= 2 || has_unknown_ext || obj_fmt is .Unsupported {
+                fail .UnsupportedFormat
+            }
+            if has_bad_rel_wt { fail .BadGitFile }
+            if obj_fmt is .Sha256 { .ObjectFormat(.Sha256) } else { .ObjectFormat(.Sha1) }
+        },
+    }
+}
+
+/// Parses `core.repositoryformatversion` and `[extensions]` via `parse_repo_config`. Empty,
+/// valueless, or non-ASCII-digit versions fail `Error.BadGitFile`, and overflow past
+/// `std.u64.MAX` fails `Error.UnsupportedFormat` immediately. In-range `u64` versions are
+/// last-wins; absent or `0` ignores `[extensions]` and returns `Sha1`. Version `1` accepts
+/// `extensions.objectformat` (`sha1`/`sha256`, ASCII case-insensitive, last-wins),
+/// `extensions.noop`, and `extensions.relativeworktrees` (bare implicit `true` or Git boolean via
+/// `parse_config_bool`, failing `Error.BadGitFile` if any assigned value is invalid, even if
+/// overridden later); unknown extension keys (including inside subsections) and unsupported format
+/// values fail `Error.UnsupportedFormat`. Version `>= 2` fails `Error.UnsupportedFormat`, taking
+/// precedence over `Error.BadGitFile` alongside unknown extensions and unsupported formats.
+priv fn parse_config_object_format(data: [u8]) -> ObjectFormat fails { Error } {
+    match parse_repo_config(data, .ObjectFormat)? {
+        .ObjectFormat(fmt) => fmt,
+        .FileMode(_) => fail .BadGitFile,
+    }
+}
+
+/// Parses `core.filemode` from git config bytes (`.None` when absent) via `parse_repo_config`.
+/// Bare `filemode` yields `.Some(.Track)`; assigned values accept ASCII case-insensitive
+/// `true`/`yes`/`on` vs `""`/`false`/`no`/`off` and Git's signed 32-bit integer fallback (zero ->
+/// `.Ignore`, non-zero -> `.Track`; see `parse_config_bool`). Malformed syntax or any
+/// other value fails `Error.BadGitFile` immediately (even if overridden later); last valid entry
+/// wins and `[core]` subsections are ignored.
+priv fn parse_config_file_mode(
+    data: [u8],
+) -> Option<git.internal.FileMode> fails { Error } {
+    match parse_repo_config(data, .FileMode)? {
+        .FileMode(fm) => fm,
+        .ObjectFormat(_) => fail .BadGitFile,
+    }
+}
+
+/// Discovers the working-tree Git repository containing `start` (a directory), walking up until an
+/// ancestor holds a `.git` directory, file, or symlink.
+pub fn discover(start: str) -> Repo needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try {
+        git.index.resolve(start)?
+    } catch {
+        git.index.Error.NotARepo => fail Error.NotARepo,
+        git.index.Error.BadGitFile => fail Error.BadGitFile,
+        git.index.Error.TooShort { at } => fail Error.Index { error: git.index.Error.TooShort { at } },
+        git.index.Error.BadMagic => fail Error.Index { error: git.index.Error.BadMagic },
+        git.index.Error.UnsupportedVersion { version } => fail Error.Index { error: git.index.Error.UnsupportedVersion { version } },
+        git.index.Error.Truncated { at } => fail Error.Index { error: git.index.Error.Truncated { at } },
+        git.index.Error.BadEntry { at } => fail Error.Index { error: git.index.Error.BadEntry { at } },
+        git.index.Error.BadPath { at } => fail Error.Index { error: git.index.Error.BadPath { at } },
+        git.index.Error.BadExtension { at } => fail Error.Index { error: git.index.Error.BadExtension { at } },
+        git.index.Error.BadChecksum { at } => fail Error.Index { error: git.index.Error.BadChecksum { at } },
+        git.index.Error.UnsupportedExtension { code } => fail Error.Index { error: git.index.Error.UnsupportedExtension { code } },
+        _ => ?,
+    }
+}
+
+/// Opens a bare repository rooted directly at `path` (requiring a `HEAD` file and an `objects`
+/// directory).
+pub fn open_bare(path: str) -> Repo needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let abs: str = std.path.resolve(path)?
+    let st: std.sys.Stat = try { std.sys.Fs.stat(abs)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail Error.NotARepo,
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => fail Error.NotARepo,
+        _ => ?,
+    }
+    if !(st.kind is std.sys.FileKind.Dir) { fail Error.NotARepo }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let head_path: str = std.path.join_in(flavor, abs, "HEAD")
+    let obj_path: str = std.path.join_in(flavor, abs, "objects")
+    let head_st: std.sys.Stat = try { std.sys.Fs.stat(head_path)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail Error.NotARepo,
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => fail Error.NotARepo,
+        _ => ?,
+    }
+    let obj_st: std.sys.Stat = try { std.sys.Fs.stat(obj_path)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail Error.NotARepo,
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => fail Error.NotARepo,
+        _ => ?,
+    }
+    if !(head_st.kind is std.sys.FileKind.File) || !(obj_st.kind is std.sys.FileKind.Dir) {
+        fail Error.NotARepo
+    }
+    let common_dir: str = try {
+        let cd_path: str = std.path.join_in(flavor, abs, "commondir")
+        let cd_bytes: std.bytes.Bytes = try { std.sys.Fs.read_regular_bounded(cd_path, MAX_POINTER_BYTES)? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => fail Error.BadGitFile,
+            _ => ?,
+        }
+        let raw: [u8] = cd_bytes.view_of()
+        if std.bytes.find_byte(raw, 0u64, raw.len, 0u8) < raw.len { fail Error.BadGitFile }
+        let end: u64 = raw.len
+        while end > 0u64 && (raw[end - 1u64] == '\n' || raw[end - 1u64] == '\r') { end -= 1u64 }
+        if end == 0u64 { fail Error.BadGitFile }
+        if std.bytes.find_byte2(raw, 0u64, end, '\n', '\r') < end { fail Error.BadGitFile }
+        let line: str = try { std.bytes.to_str(raw[0u64..end])? } catch { std.Malformed { .. } => fail Error.BadGitFile }
+        std.path.resolve(std.path.join_in(flavor, abs, line))?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => abs.clone(),
+        Error.BadGitFile => fail Error.BadGitFile,
+        _ => ?,
+    }
+    Repo { root: "", git_dir: abs.clone(), common_dir: common_dir, prefix: "", bare: true }
+}
+
+/// Opens a Git repository starting from `start`: discovers a working tree first, falling back to a
+/// bare repository at `start`.
+pub fn open(start: str) -> Repo needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try {
+        discover(start)?
+    } catch {
+        Error.NotARepo => open_bare(start)?,
+        e => fail e,
+    }
+}

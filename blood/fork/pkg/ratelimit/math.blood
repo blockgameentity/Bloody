@@ -1,0 +1,681 @@
+/// Exact 128-bit rational nanosecond arithmetic and precomputed rate parameters for `ratelimit`.
+/// Zero floats, zero heap allocations, zero overflow traps across all `u64` inputs.
+namespace ratelimit
+
+/// Non-negative rational duration in nanoseconds: `(hi * 2^64 + lo) + rem / mod_n`,
+/// with `0 <= rem < mod_n` whenever `mod_n > 0`.
+@derive(Eq, Show, Copy)
+priv struct RatTime {
+    priv hi: u64,
+    priv lo: u64,
+    priv rem: u64,
+}
+
+@inline
+priv fn rat_zero() -> RatTime {
+    RatTime { hi: 0, lo: 0, rem: 0 }
+}
+
+/// Returns `true` when `t` equals the maximum representable `RatTime` for denominator `mod_n`.
+@inline
+priv fn rat_is_max(t: RatTime, mod_n: u64) -> bool requires mod_n > 0 {
+    t.hi == std.u64.MAX && t.lo == std.u64.MAX && t.rem == mod_n - 1
+}
+
+@inline
+priv fn rat_le(a: RatTime, b: RatTime) -> bool {
+    if a.hi != b.hi {
+        return a.hi < b.hi
+    }
+    if a.lo != b.lo {
+        return a.lo < b.lo
+    }
+    a.rem <= b.rem
+}
+
+/// Euclidean GCD for canonicalizing `Rate` fractions.
+priv fn gcd_u64(a_in: u64, b_in: u64) -> u64 {
+    let a: u64 = a_in
+    let b: u64 = b_in
+    while b != 0 {
+        let r: u64 = a % b
+        a = b
+        b = r
+    }
+    a
+}
+
+/// Restoring 128-by-64 unsigned division for `hi < den` and `den > 2^32`.
+@cold
+@overflow(wrap)
+priv fn div_wide_slow(hi: u64, lo: u64, den: u64) -> (u64, u64) requires den > 0 && hi < den {
+    let rem: u64 = hi
+    let q: u64 = 0
+    for i: u64 in 0..64 {
+        let top: u64 = rem >> 63
+        let bit: u64 = (lo >> (63 - i)) & 1
+        let shifted: u64 = (rem << 1) | bit
+        if top != 0 || shifted >= den {
+            rem = shifted.wrapping_sub(den)
+            q = (q << 1) | 1
+        } else {
+            rem = shifted
+            q = q << 1
+        }
+    }
+    (q, rem)
+}
+
+/// Exact `(quotient, remainder)` of `(hi * 2^64 + lo) / den` when `hi < den` and `den > 0`.
+@inline
+priv fn div_wide_u64(hi: u64, lo: u64, den: u64) -> (u64, u64) requires den > 0 && hi < den {
+    if hi == 0 {
+        let q: u64 = lo / den
+        return (q, lo - q * den)
+    }
+    if den <= 0x1_0000_0000u64 {
+        let d1: u64 = (hi << 32) | (lo >> 32)
+        let q1: u64 = d1 / den
+        let r1: u64 = d1 - q1 * den
+        let d0: u64 = (r1 << 32) | (lo & 0xffff_ffffu64)
+        let q0: u64 = d0 / den
+        let r0: u64 = d0 - q0 * den
+        return ((q1 << 32) | q0, r0)
+    }
+    div_wide_slow(hi, lo, den)
+}
+
+/// Exact 128-bit quotient + remainder of `(a * b) / den`: returns `RatTime { hi, lo, rem }`
+/// where `(hi * 2^64 + lo) * den + rem == a * b` and `0 <= rem < den`. Never overflows.
+@inline
+priv fn mul_div_rat(a: u64, b: u64, den: u64) -> RatTime requires den > 0 {
+    let w: std.u64.Wide = a.mul_wide(b)
+    if den == 1 {
+        return RatTime { hi: w.hi, lo: w.lo, rem: 0 }
+    }
+    if w.hi == 0 {
+        let q: u64 = w.lo / den
+        return RatTime { hi: 0, lo: q, rem: w.lo - q * den }
+    }
+    let q_hi: u64 = w.hi / den
+    let r_hi: u64 = w.hi - q_hi * den
+    let (q_lo, rem): (u64, u64) = div_wide_u64(r_hi, w.lo, den)
+    RatTime { hi: q_hi, lo: q_lo, rem }
+}
+
+/// Adds two `RatTime` values with common denominator `mod_n > 0`. Returns `(sum, overflowed)`.
+@inline
+priv fn rat_add(a: RatTime, b: RatTime, mod_n: u64) -> (RatTime, bool) requires mod_n > 0 {
+    let rem_carry: bool = a.rem >= mod_n - b.rem
+    let rem: u64 = if rem_carry { a.rem - (mod_n - b.rem) } else { a.rem + b.rem }
+    let (lo, c1): (u64, bool) = a.lo.carrying_add(b.lo, rem_carry)
+    let (hi, c2): (u64, bool) = a.hi.carrying_add(b.hi, c1)
+    (RatTime { hi, lo, rem }, c2)
+}
+
+/// Subtracts an integer `delta_ns` from `a`, saturating at `0`.
+@inline
+priv fn rat_sub_u64_sat(a: RatTime, delta_ns: u64) -> RatTime {
+    let (lo, b1): (u64, bool) = a.lo.borrowing_sub(delta_ns, false)
+    let (hi, b2): (u64, bool) = a.hi.borrowing_sub(0, b1)
+    if b2 {
+        rat_zero()
+    } else {
+        RatTime { hi, lo, rem: a.rem }
+    }
+}
+
+/// Computes `max(0, a - b)` for common denominator `mod_n > 0`.
+@inline
+priv fn rat_sub_sat(a: RatTime, b: RatTime, mod_n: u64) -> RatTime requires mod_n > 0 {
+    if rat_le(a, b) {
+        return rat_zero()
+    }
+    let rem_borrow: bool = a.rem < b.rem
+    let rem: u64 = if rem_borrow { mod_n - (b.rem - a.rem) } else { a.rem - b.rem }
+    let (lo, b1): (u64, bool) = a.lo.borrowing_sub(b.lo, rem_borrow)
+    let (hi, _): (u64, bool) = a.hi.borrowing_sub(b.hi, b1)
+    RatTime { hi, lo, rem }
+}
+
+/// Ceiling of `t` in nanoseconds as `(ceil_ns, overflowed)`, returning `(std.u64.MAX, true)`
+/// when `ceil(t) > std.u64.MAX`.
+@inline
+priv fn rat_ceil_u64_checked(t: RatTime) -> (u64, bool) {
+    if t.hi > 0u64 || (t.lo == std.u64.MAX && t.rem != 0u64) {
+        return (std.u64.MAX, true)
+    }
+    (t.lo + (if t.rem != 0u64 { 1u64 } else { 0u64 }), false)
+}
+
+/// Ceiling of `t` in nanoseconds, saturating at `std.u64.MAX`.
+@inline
+priv fn rat_ceil_u64(t: RatTime) -> u64 {
+    let (ns, _): (u64, bool) = rat_ceil_u64_checked(t)
+    ns
+}
+
+/// Exact `floor((t * num) / den)`, saturating at `std.u64.MAX`.
+/// Requires `num > 0`, `den > 0`, and `t.rem < num`.
+priv fn rat_to_tokens_floor(t: RatTime, num: u64, den: u64) -> u64 requires num > 0 && den > 0 {
+    let w0: std.u64.Wide = t.lo.mul_wide(num)
+    let (lo0, c0): (u64, bool) = w0.lo.carrying_add(t.rem, false)
+    let (mid0, c1): (u64, bool) = w0.hi.carrying_add(0, c0)
+    let w1: std.u64.Wide = t.hi.mul_wide(num)
+    let (mid1, c2): (u64, bool) = w1.lo.carrying_add(mid0, false)
+    let carry_top: u64 = if c1 { 1 } else { 0 }
+    let (top, c3): (u64, bool) = w1.hi.carrying_add(carry_top, c2)
+    if c3 || top > 0 || mid1 >= den {
+        return std.u64.MAX
+    }
+    let (q, _): (u64, u64) = div_wide_u64(mid1, lo0, den)
+    q
+}
+
+/// Converts a rational duration `t` under `(old_num, old_den)` into the equivalent rational
+/// duration representing the SAME token count under `(new_num, new_den)`:
+/// `new_t = t * (old_num / old_den) * (new_den / new_num)`.
+/// Preserves whole + fractional token debt across `set_rate` / `set_burst`. Returns
+/// `(floor_val, inexact_or_sat)` where the flag is `true` on fractional truncation, when the
+/// whole-token count exceeds `std.u64.MAX` (even if the converted duration would fit in `u128`),
+/// or when `u128` addition overflows; both saturating cases return the max `RatTime` for
+/// `new_num`. The identity fast path (`old_num == new_num && old_den == new_den`) returns
+/// `(t, false)` unchanged even when the whole-token count exceeds `std.u64.MAX` (relied on by
+/// `set_burst`).
+priv fn rat_convert_rate_checked(
+    t: RatTime,
+    old_num: u64,
+    old_den: u64,
+    new_num: u64,
+    new_den: u64,
+) -> (RatTime, bool) requires old_num > 0 && old_den > 0 && new_num > 0 && new_den > 0 {
+    if old_num == new_num && old_den == new_den {
+        return (t, false)
+    }
+    // Exact whole tokens + fractional numerator over `old_den`:
+    // tokens_num = t * old_num = (top, mid1, lo0) / old_den.
+    // Split into whole tokens `q` and remainder `r < old_den`:
+    let w0: std.u64.Wide = t.lo.mul_wide(old_num)
+    let (lo0, c0): (u64, bool) = w0.lo.carrying_add(t.rem, false)
+    let (mid0, c1): (u64, bool) = w0.hi.carrying_add(0, c0)
+    let w1: std.u64.Wide = t.hi.mul_wide(old_num)
+    let (mid1, c2): (u64, bool) = w1.lo.carrying_add(mid0, false)
+    let carry_top: u64 = if c1 { 1 } else { 0 }
+    let (top, c3): (u64, bool) = w1.hi.carrying_add(carry_top, c2)
+    if c3 || top > 0 || mid1 >= old_den {
+        // Astronomically huge token count (> u64.MAX tokens): saturate.
+        return (RatTime { hi: std.u64.MAX, lo: std.u64.MAX, rem: new_num - 1 }, true)
+    }
+    let (whole_toks, frac_rem): (u64, u64) = div_wide_u64(mid1, lo0, old_den)
+    // Whole part: whole_toks * new_den / new_num.
+    let base: RatTime = mul_div_rat(whole_toks, new_den, new_num)
+    if frac_rem == 0 {
+        return (base, false)
+    }
+    // Fractional part: (frac_rem / old_den) * new_den / new_num
+    // = floor((frac_rem * new_den) / old_den) / new_num -> compute (frac_rem * new_den) / old_den
+    // as RatTime with remainder rounded down conservatively to keep debt non-inflating.
+    let f_w: std.u64.Wide = frac_rem.mul_wide(new_den)
+    let f_qhi: u64 = f_w.hi / old_den
+    let f_rhi: u64 = f_w.hi - f_qhi * old_den
+    let (f_qlo, f_rem): (u64, u64) = div_wide_u64(f_rhi, f_w.lo, old_den)
+    // Divide (f_qhi, f_qlo) by new_num:
+    let fq2_hi: u64 = f_qhi / new_num
+    let fr2_hi: u64 = f_qhi - fq2_hi * new_num
+    let (fq2_lo, f_rem2): (u64, u64) = div_wide_u64(fr2_hi, f_qlo, new_num)
+    let (sum, ovf): (RatTime, bool) = rat_add(base, RatTime { hi: fq2_hi, lo: fq2_lo, rem: f_rem2 }, new_num)
+    if ovf {
+        (RatTime { hi: std.u64.MAX, lo: std.u64.MAX, rem: new_num - 1 }, true)
+    } else {
+        (sum, f_rem != 0u64)
+    }
+}
+
+/// Thin wrapper around [[rat_convert_rate_checked]] that discards the inexact/saturated flag.
+priv fn rat_convert_rate(
+    t: RatTime,
+    old_num: u64,
+    old_den: u64,
+    new_num: u64,
+    new_den: u64,
+) -> RatTime requires old_num > 0 && old_den > 0 && new_num > 0 && new_den > 0 {
+    let (val, _): (RatTime, bool) = rat_convert_rate_checked(t, old_num, old_den, new_num, new_den)
+    val
+}
+
+/// Precomputed immutable rate/burst parameters shared by [[Limiter]], [[KeyedLimiter]], and
+/// [[ShardedKeyedLimiter]].
+@derive(Eq, Show, Copy)
+priv struct RateParams {
+    priv rate: Rate,
+    priv burst: u64,
+    /// Non-zero iff `rate.num == 1 && rate.den > 0 && burst_time.hi == 0 && burst_time.lo < u64.MAX`.
+    /// Enables the branch-minimal `u64` single-word fast path on `allow` / `check` (where
+    /// `burst_time.lo == burst * fast_tau`).
+    priv fast_tau: u64,
+    /// `burst_time.lo - fast_tau` when `fast_tau > 0 && burst >= 1`, else `0`.
+    priv fast_max_debt_one: u64,
+    /// Exact 128-bit rational burst capacity (`burst * den / num`) when `rate` is finite positive.
+    priv burst_time: RatTime,
+}
+
+priv fn rate_params_new(config: Config) -> RateParams {
+    let r: Rate = config.rate
+    let b: u64 = config.burst
+    if !r.is_finite_positive() {
+        return RateParams {
+            rate: r,
+            burst: b,
+            fast_tau: 0,
+            fast_max_debt_one: 0,
+            burst_time: rat_zero(),
+        }
+    }
+    let bt: RatTime = mul_div_rat(b, r.den, r.num)
+    if r.num == 1 && bt.hi == 0 && bt.lo < std.u64.MAX {
+        let max_one: u64 = if b >= 1 { bt.lo - r.den } else { 0 }
+        RateParams {
+            rate: r,
+            burst: b,
+            fast_tau: r.den,
+            fast_max_debt_one: max_one,
+            burst_time: bt,
+        }
+    } else {
+        RateParams {
+            rate: r,
+            burst: b,
+            fast_tau: 0,
+            fast_max_debt_one: 0,
+            burst_time: bt,
+        }
+    }
+}
+
+/// Computes exact `min(base_ns + ceil(wait), 2^128 - 1)` as `(hi, lo)`, saturating at
+/// `(std.u64.MAX, std.u64.MAX)` on overflow.
+priv fn rat_ceil_add_u64_128(base_ns: u64, wait: RatTime) -> (u64, u64) {
+    let add_rem: u64 = if wait.rem != 0 { 1u64 } else { 0u64 }
+    let (w_lo, w_carry): (u64, bool) = wait.lo.carrying_add(add_rem, false)
+    let (w_hi, w_ovf): (u64, bool) = wait.hi.carrying_add(0, w_carry)
+    if w_ovf {
+        return (std.u64.MAX, std.u64.MAX)
+    }
+    let (lo, b_carry): (u64, bool) = w_lo.carrying_add(base_ns, false)
+    let (hi, s_ovf): (u64, bool) = w_hi.carrying_add(0, b_carry)
+    if s_ovf {
+        (std.u64.MAX, std.u64.MAX)
+    } else {
+        (hi, lo)
+    }
+}
+
+/// Exact 128-bit event timestamp `base_ns + ceil(max(0, debt - burst_time))` for an unclamped
+/// bucket.
+///
+/// Whenever `!debt_clamped`, `base_ns <= 2^64 - 1` and `ceil(over)` is at most `2^64 - 1` from
+/// `bucket_reserve_n` or `(2^64 - 1)^2 + (2^64 - 2) = 2^128 - 2^64 - 1` from a rate-changing
+/// `Limiter.set_config`. While a positive deficit remains, clock advancement, `set_burst`, and
+/// `bucket_cancel` cannot increase the event; otherwise the event is the new `base_ns` (at most
+/// `std.u64.MAX`). Thus the result stays `<= 2^128 - 2` and cannot overflow `(u64.MAX, u64.MAX)`.
+@inline
+priv fn bucket_wait_event_128(
+    base_ns: u64,
+    debt: RatTime,
+    burst_time: RatTime,
+    rate_num: u64,
+) -> (u64, u64) requires rate_num > 0 {
+    if rat_le(debt, burst_time) {
+        return (0u64, base_ns)
+    }
+    rat_ceil_add_u64_128(base_ns, rat_sub_sat(debt, burst_time, rate_num))
+}
+
+/// Exact 128-bit event timestamp `issued_at_ns + wait_ns` for an accepted reservation
+/// (at most `2^65 - 2`).
+@inline
+priv fn reservation_event_128(issued_at_ns: u64, wait_ns: u64) -> (u64, u64) {
+    let (lo, carry): (u64, bool) = issued_at_ns.carrying_add(wait_ns, false)
+    (if carry { 1u64 } else { 0u64 }, lo)
+}
+
+/// Advances `last_event_ns` with a 64-bit timestamp only while `last_event_hi == 0`.
+@inline
+priv fn bucket_advance_last_event_u64(mut st: BucketState, now_ns: u64) {
+    if st.last_event_hi == 0u64 && now_ns > st.last_event_ns {
+        st.last_event_ns = now_ns
+    }
+}
+
+/// Computes `max(0, (ahi, alo) - (bhi, blo))` as an exact `RatTime` with zero remainder.
+@inline
+priv fn u128_sub_sat_rat(ahi: u64, alo: u64, bhi: u64, blo: u64) -> RatTime {
+    if ahi < bhi || (ahi == bhi && alo <= blo) {
+        return rat_zero()
+    }
+    let (lo, b1): (u64, bool) = alo.borrowing_sub(blo, false)
+    let (hi, _): (u64, bool) = ahi.borrowing_sub(bhi, b1)
+    RatTime { hi, lo, rem: 0 }
+}
+
+/// Mutable per-bucket token-bucket / GCRA state (56 bytes, Copy, Portable).
+///
+/// For finite positive rates, `(debt_hi, debt_lo, debt_rem)` holds the exact rational nanosecond
+/// debt from a full bucket at `last_ns` (`0` = full, `burst_time` = empty, `> burst_time` = future
+/// reservation). For [[Rate.zero]], `debt_lo` holds consumed tokens (`0..=burst`).
+@derive(Eq, Show, Copy)
+priv struct BucketState {
+    priv last_ns: u64,
+    priv debt_lo: u64,
+    priv debt_hi: u64,
+    priv debt_rem: u64,
+    priv last_event_ns: u64,
+    priv last_event_hi: u64 = 0u64,
+    /// `true` iff `Limiter.set_config` clamped finite-positive debt at
+    /// `(std.u64.MAX, std.u64.MAX, rate.num - 1)` (always paired with
+    /// `(last_event_hi, last_event_ns) == (std.u64.MAX, std.u64.MAX)`). Strictly `false` otherwise.
+    priv debt_clamped: bool = false,
+}
+
+@inline
+priv fn bucket_state_new() -> BucketState {
+    BucketState {
+        last_ns: 0,
+        debt_lo: 0,
+        debt_hi: 0,
+        debt_rem: 0,
+        last_event_ns: 0,
+        last_event_hi: 0,
+        debt_clamped: false,
+    }
+}
+
+/// Canonical clamped finite-positive bucket state produced when `Limiter.set_config` saturates
+/// debt (max `RatTime` for `rate_num`, paired with `(u64.MAX, u64.MAX)` event and flag set).
+@inline
+priv fn bucket_state_clamped(last_ns: u64, rate_num: u64) -> BucketState requires rate_num > 0 {
+    BucketState {
+        last_ns,
+        debt_lo: std.u64.MAX,
+        debt_hi: std.u64.MAX,
+        debt_rem: rate_num - 1,
+        last_event_ns: std.u64.MAX,
+        last_event_hi: std.u64.MAX,
+        debt_clamped: true,
+    }
+}
+
+/// Returns `true` when `st` is completely full (idle) at `now_ns` and observationally identical to
+/// a fresh bucket, so a keyed limiter may safely evict it without altering future decisions.
+@inline
+priv fn bucket_is_idle_at(p: RateParams, st: BucketState, now_ns: u64) -> bool {
+    if p.rate.is_unlimited() {
+        return true
+    }
+    if p.rate.is_zero() {
+        return st.debt_lo == 0
+    }
+    if st.debt_hi == 0 && st.debt_lo == 0 && st.debt_rem == 0 {
+        return true
+    }
+    if now_ns < st.last_ns {
+        return false
+    }
+    let elapsed: u64 = now_ns - st.last_ns
+    st.debt_hi == 0 && (elapsed > st.debt_lo || (elapsed == st.debt_lo && st.debt_rem == 0))
+}
+
+/// Hot-path single-token immediate check (`weight == 1`, `max_wait == 0`) on `st`.
+@inline(always)
+priv fn bucket_allow_one(p: RateParams, mut st: BucketState, now_ns: u64) -> bool {
+    if p.fast_tau > 0 && st.debt_hi == 0 {
+        if p.burst == 0 {
+            return false
+        }
+        let elapsed: u64 = std.u64.saturating_sub(now_ns, st.last_ns)
+        let cur_debt: u64 = std.u64.saturating_sub(st.debt_lo, elapsed)
+        if cur_debt <= p.fast_max_debt_one {
+            if now_ns > st.last_ns {
+                st.last_ns = now_ns
+            }
+            st.debt_lo = cur_debt + p.fast_tau
+            bucket_advance_last_event_u64(mut st, now_ns)
+            return true
+        }
+        return false
+    }
+    bucket_check_n(p, mut st, now_ns, 1).is_allowed()
+}
+
+/// Immediate weighted check (`max_wait == 0`) on `st`, returning [[Decision]].
+@inline
+priv fn bucket_check_n(p: RateParams, mut st: BucketState, now_ns: u64, weight: u64) -> Decision {
+    if weight == 0 || p.rate.is_unlimited() {
+        return .Allowed
+    }
+    if p.fast_tau > 0 && st.debt_hi == 0 {
+        if weight > p.burst {
+            return .ExceedsBurst
+        }
+        let elapsed: u64 = std.u64.saturating_sub(now_ns, st.last_ns)
+        let cur_debt: u64 = std.u64.saturating_sub(st.debt_lo, elapsed)
+        let cost_ns: u64 = weight * p.fast_tau
+        let limit: u64 = p.burst_time.lo - cost_ns
+        if cur_debt <= limit {
+            if now_ns > st.last_ns {
+                st.last_ns = now_ns
+            }
+            st.debt_lo = cur_debt + cost_ns
+            bucket_advance_last_event_u64(mut st, now_ns)
+            return .Allowed
+        }
+        return .Denied { retry_after_ns: cur_debt - limit }
+    }
+    bucket_check_n_slow(p, mut st, now_ns, weight)
+}
+
+@cold
+priv fn bucket_check_n_slow(p: RateParams, mut st: BucketState, now_ns: u64, weight: u64) -> Decision {
+    if p.rate.is_zero() {
+        let avail: u64 = std.u64.saturating_sub(p.burst, st.debt_lo)
+        if weight <= avail {
+            st.debt_lo += weight
+            if now_ns > st.last_ns { st.last_ns = now_ns }
+            bucket_advance_last_event_u64(mut st, now_ns)
+            return .Allowed
+        }
+        return .ExceedsBurst
+    }
+    if weight > p.burst {
+        return .ExceedsBurst
+    }
+    let elapsed: u64 = std.u64.saturating_sub(now_ns, st.last_ns)
+    let cur: RatTime = rat_sub_u64_sat(
+        RatTime { hi: st.debt_hi, lo: st.debt_lo, rem: st.debt_rem },
+        elapsed,
+    )
+    let cost: RatTime = mul_div_rat(weight, p.rate.den, p.rate.num)
+    let (next_d, ovf): (RatTime, bool) = rat_add(cur, cost, p.rate.num)
+    if ovf {
+        return .Denied { retry_after_ns: std.u64.MAX }
+    }
+    if rat_le(next_d, p.burst_time) {
+        if now_ns > st.last_ns { st.last_ns = now_ns }
+        st.debt_hi = next_d.hi
+        st.debt_lo = next_d.lo
+        st.debt_rem = next_d.rem
+        bucket_advance_last_event_u64(mut st, now_ns)
+        return .Allowed
+    }
+    let over: RatTime = rat_sub_sat(next_d, p.burst_time, p.rate.num)
+    .Denied { retry_after_ns: rat_ceil_u64(over) }
+}
+
+/// Weighted pacing reservation with maximum acceptable wait `max_wait_ns`.
+priv fn bucket_reserve_n(
+    p: RateParams,
+    mut st: BucketState,
+    now_ns: u64,
+    weight: u64,
+    max_wait_ns: u64,
+) -> ReserveDecision {
+    if weight == 0 || p.rate.is_unlimited() {
+        return .Reserved(Reservation {
+            issued_at_ns: now_ns,
+            wait_ns: 0,
+            ready_at_ns: now_ns,
+            weight,
+            cost_hi: 0,
+            cost_lo: 0,
+            cost_rem: 0,
+            rate_num: p.rate.num,
+            rate_den: p.rate.den,
+            zero_rate: false,
+        })
+    }
+    if p.rate.is_zero() {
+        let avail: u64 = std.u64.saturating_sub(p.burst, st.debt_lo)
+        if weight <= avail {
+            st.debt_lo += weight
+            if now_ns > st.last_ns { st.last_ns = now_ns }
+            bucket_advance_last_event_u64(mut st, now_ns)
+            return .Reserved(Reservation {
+                issued_at_ns: now_ns,
+                wait_ns: 0,
+                ready_at_ns: now_ns,
+                weight,
+                cost_hi: 0,
+                cost_lo: weight,
+                cost_rem: 0,
+                rate_num: 0,
+                rate_den: 1,
+                zero_rate: true,
+            })
+        }
+        return .ExceedsBurst
+    }
+    if weight > p.burst {
+        return .ExceedsBurst
+    }
+    if st.debt_clamped {
+        return .Denied { retry_after_ns: std.u64.MAX }
+    }
+    let elapsed: u64 = std.u64.saturating_sub(now_ns, st.last_ns)
+    let cur: RatTime = rat_sub_u64_sat(
+        RatTime { hi: st.debt_hi, lo: st.debt_lo, rem: st.debt_rem },
+        elapsed,
+    )
+    let cost: RatTime = mul_div_rat(weight, p.rate.den, p.rate.num)
+    let (next_d, ovf): (RatTime, bool) = rat_add(cur, cost, p.rate.num)
+    if ovf {
+        return .Denied { retry_after_ns: std.u64.MAX }
+    }
+    let (wait_ns, wait_ovf): (u64, bool) = if rat_le(next_d, p.burst_time) {
+        (0u64, false)
+    } else {
+        rat_ceil_u64_checked(rat_sub_sat(next_d, p.burst_time, p.rate.num))
+    }
+    if wait_ovf || wait_ns > max_wait_ns {
+        return .Denied { retry_after_ns: wait_ns }
+    }
+    let eff_now: u64 = if now_ns > st.last_ns { now_ns } else { st.last_ns }
+    st.last_ns = eff_now
+    st.debt_hi = next_d.hi
+    st.debt_lo = next_d.lo
+    st.debt_rem = next_d.rem
+    let (ev_hi, ev_lo): (u64, u64) = reservation_event_128(eff_now, wait_ns)
+    let ready_at_ns: u64 = if ev_hi != 0u64 { std.u64.MAX } else { ev_lo }
+    if ev_hi > st.last_event_hi || (ev_hi == st.last_event_hi && ev_lo > st.last_event_ns) {
+        st.last_event_hi = ev_hi
+        st.last_event_ns = ev_lo
+    }
+    .Reserved(Reservation {
+        issued_at_ns: eff_now,
+        wait_ns,
+        ready_at_ns,
+        weight,
+        cost_hi: cost.hi,
+        cost_lo: cost.lo,
+        cost_rem: cost.rem,
+        rate_num: p.rate.num,
+        rate_den: p.rate.den,
+        zero_rate: false,
+    })
+}
+
+/// Cancels a previously granted `Reservation` at `now_ns` using the eligibility, refund, and
+/// latest-event rollback rules documented on [[Limiter.cancel]]. Fails closed without advancing
+/// `st.last_ns` when the rate does not match `res` or when `st.debt_clamped` is `true`.
+priv fn bucket_cancel(p: RateParams, mut st: BucketState, now_ns: u64, res: Reservation) {
+    if res.weight == 0 || p.rate.is_unlimited() || now_ns > res.ready_at_ns {
+        return
+    }
+    if res.zero_rate {
+        if p.rate.is_zero() {
+            st.debt_lo = std.u64.saturating_sub(st.debt_lo, res.weight)
+        }
+        return
+    }
+    if !p.rate.is_finite_positive()
+        || res.rate_num != p.rate.num
+        || res.rate_den != p.rate.den
+        || st.debt_clamped
+    {
+        return
+    }
+    let elapsed: u64 = std.u64.saturating_sub(now_ns, st.last_ns)
+    let cur: RatTime = rat_sub_u64_sat(
+        RatTime { hi: st.debt_hi, lo: st.debt_lo, rem: st.debt_rem },
+        elapsed,
+    )
+    if now_ns > st.last_ns {
+        st.last_ns = now_ns
+    }
+    let res_cost: RatTime = RatTime { hi: res.cost_hi, lo: res.cost_lo, rem: res.cost_rem }
+    let (res_hi, res_lo): (u64, u64) = reservation_event_128(res.issued_at_ns, res.wait_ns)
+    let after: RatTime = u128_sub_sat_rat(st.last_event_hi, st.last_event_ns, res_hi, res_lo)
+    let is_latest: bool = res_hi == st.last_event_hi && res_lo == st.last_event_ns
+    let restore: RatTime = rat_sub_sat(res_cost, after, p.rate.num)
+    let next_d: RatTime = rat_sub_sat(cur, restore, p.rate.num)
+    st.debt_hi = next_d.hi
+    st.debt_lo = next_d.lo
+    st.debt_rem = next_d.rem
+    if is_latest {
+        let (nhi, nlo): (u64, u64) = bucket_wait_event_128(
+            st.last_ns,
+            next_d,
+            p.burst_time,
+            p.rate.num,
+        )
+        st.last_event_hi = nhi
+        st.last_event_ns = nlo
+    }
+}
+
+/// Computes whole tokens currently available at `now_ns` without mutating `st`.
+priv fn bucket_available_tokens(p: RateParams, st: BucketState, now_ns: u64) -> u64 {
+    if p.rate.is_unlimited() {
+        return std.u64.MAX
+    }
+    if p.rate.is_zero() {
+        return std.u64.saturating_sub(p.burst, st.debt_lo)
+    }
+    if p.fast_tau > 0 && st.debt_hi == 0 {
+        let elapsed: u64 = std.u64.saturating_sub(now_ns, st.last_ns)
+        let cur_debt: u64 = std.u64.saturating_sub(st.debt_lo, elapsed)
+        if cur_debt >= p.burst_time.lo {
+            return 0
+        }
+        return (p.burst_time.lo - cur_debt) / p.fast_tau
+    }
+    let elapsed: u64 = std.u64.saturating_sub(now_ns, st.last_ns)
+    let cur: RatTime = rat_sub_u64_sat(
+        RatTime { hi: st.debt_hi, lo: st.debt_lo, rem: st.debt_rem },
+        elapsed,
+    )
+    if rat_le(p.burst_time, cur) {
+        return 0
+    }
+    let rem_time: RatTime = rat_sub_sat(p.burst_time, cur, p.rate.num)
+    rat_to_tokens_floor(rem_time, p.rate.num, p.rate.den)
+}

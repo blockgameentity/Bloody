@@ -1,0 +1,634 @@
+/// `bdev bench-run`: the unified benchmark runner over `bench/manifest.json`, a pure-Blood port
+/// of `bench/run` with byte-identical output and exit codes and no `jq`, `awk` or `sh -c`. This
+/// file holds the command line, mode dispatch, `--list` and `--validate` (which calls
+/// [[bench_validate]] in-process); rivals live in `rivals.blood`, suite execution in
+/// `exec.blood`, the report in `report.blood` and `--compare` in `compare.blood`.
+namespace bdev;
+
+/// A `bench-run` stop: the exit code and the stderr line (empty for none) that explain it.
+pub struct BrDie {
+    code: u8,
+    msg: str,
+}
+
+/// `bench/run: msg` with exit `2`, as the script's `die` does.
+pub fn br_die(msg: str) -> BrDie {
+    BrDie { code: 2u8, msg: "bench/run: ${msg}" }
+}
+
+/// Which `bench-run` mode the command line selected.
+@derive(Copy, Eq)
+pub enum BrMode {
+    Unset,
+    List,
+    Validate,
+    LockRivals,
+    CheckRivals,
+    Run,
+    Compare,
+}
+
+/// The flag name of `m`, as the script spells it in conflict messages.
+pub fn br_mode_name(m: BrMode) -> str {
+    match m {
+        BrMode.Unset => "",
+        BrMode.List => "list",
+        BrMode.Validate => "validate",
+        BrMode.LockRivals => "lock-rivals",
+        BrMode.CheckRivals => "check-rivals",
+        BrMode.Run => "run",
+        BrMode.Compare => "compare",
+    }
+}
+
+/// Every `bench-run` setting, after the command line and the environment defaults.
+pub struct BrOpts {
+    repo: str,
+    manifest: str,
+    pwd: str,
+    mode: BrMode,
+    help: bool,
+    list_json: bool,
+    status: str,
+    tag: str,
+    suite: Option<str>,
+    runs: str,
+    runs_set: bool,
+    out: str,
+    check_quiet: bool,
+    max_load: str,
+    pin_core: Option<str>,
+    collect: bool,
+    libcnt: str,
+    lock_file: str,
+    lock_set: bool,
+    check_file: str,
+    check_set: bool,
+    dry_run: bool,
+    blood: str,
+    corpus: str,
+    bench_bin: str,
+    bsq_out_dir: str,
+    compare_base: str,
+    compare_cand: str,
+    fail_on_reg: bool,
+}
+
+/// The environment `bench/run` reads its defaults from.
+pub struct BrEnv {
+    pwd: str,
+    blood: str,
+    corpus: str,
+    bench_bin: str,
+    bsq_out_dir: str,
+    libcnt: str,
+}
+
+/// The `bench/run` usage text.
+pub const BR_USAGE: str = "usage:
+  bench/run --list [--json] [--status active|planned|all] [--tag TAG]
+  bench/run --validate
+  bench/run --lock-rivals [FILE|-]
+  bench/run --check-rivals FILE [--suite SPEC] [--tag TAG]
+  bench/run --suite <id[,id...]|all> [--tag TAG] [--runs N] [--out FILE|-]
+            [--check-quiet] [--max-load F] [--pin-core SPEC] [--collect-counters]
+            [--dry-run] [--blood PATH] [--corpus DIR]
+            [--compare BASE.json] [--fail-on-regression]
+  bench/run --compare BASE.json [CANDIDATE.json] [--fail-on-regression]
+
+options:
+  --list                list suites from bench/manifest.json
+  --json                emit JSON output for --list
+  --status STATUS       filter --list by active, planned, or all (default: all)
+  --tag TAG             filter suites by tag
+  --validate            validate bench/manifest.json and exit
+  --lock-rivals [FILE]  emit deterministic sorted rival/toolchain lockfile JSON (default: -)
+  --check-rivals FILE   check host rival versions against lockfile (exit 1 on drift)
+  --suite SPEC          comma-separated suite IDs, or \"all\" for active suites
+  --runs N              timed runs for cli-suite (default: 10), blood-test (default: 3), or rounds for bsqlite (default: 3, max: 15)
+  --out FILE|-          report path (default: bench/out/run.json; - for stdout)
+  --check-quiet         require 1-min load average <= --max-load (exit 3 if noisy)
+  --max-load F          maximum 1-min load average for --check-quiet (default: 0.5)
+  --pin-core SPEC       pin benchmark execution via taskset -c SPEC (e.g. 0 or 0-3; exit 3 if missing)
+  --collect-counters    collect separate 1-shot untimed libcnt.so counters (cli-suite, Linux)
+  --dry-run             validate and print planned commands without executing
+  --blood PATH          blood compiler binary path (relative paths resolved from cwd)
+  --corpus DIR          corpus cache directory (passed as BENCH_CORPUS)
+  --compare BASE [NEW]  compare a new report against BASE.json (with --suite or NEW)
+  --in NEW              candidate report JSON for standalone --compare
+  --fail-on-regression  exit 1 on regression, parity drop, missing item, or 0 overlaps
+  --manifest FILE       override manifest path (default: bench/manifest.json)
+"
+
+/// The value of `--name VALUE` at `args[i + 1]`, or the script's "needs a value" stop.
+priv fn br_next(args: [str], i: u64, what: str) -> str fails { BrDie } {
+    if i + 1u64 >= args.len() { fail br_die("${what}") }
+    args[i + 1u64].clone()
+}
+
+/// The text after the first `=` of `a`, as `${1#*=}` reads it.
+priv fn br_after_eq(a: str) -> str {
+    let at: u64 = std.text.find(a, "=") ?? a.len()
+    if at >= a.len() { "" } else { a[(at + 1u64)..].clone() }
+}
+
+/// Records mode `m`, refusing a second, different mode.
+priv fn br_set_mode(mut o: BrOpts, m: BrMode) fails { BrDie } {
+    if o.mode != BrMode.Unset && o.mode != m {
+        fail br_die("conflicting mode options: --${br_mode_name(o.mode)} and --${br_mode_name(m)}")
+    }
+    o.mode = m
+}
+
+/// `bench/run`'s option `name` (`--x`) as given bare or as `--x=VALUE`: the value, if `a` names it.
+priv fn br_eq_opt(a: str, name: str) -> Option<str> {
+    if a.starts_with("${name}=") { .Some(br_after_eq(a)) } else { .None }
+}
+
+/// The settings before any flag: `bench/run`'s defaults and its environment.
+pub fn br_default_opts(env: BrEnv) -> BrOpts {
+    BrOpts {
+        repo: "",
+        manifest: "",
+        pwd: env.pwd.clone(),
+        mode: BrMode.Unset,
+        help: false,
+        list_json: false,
+        status: "all",
+        tag: "",
+        suite: .None,
+        runs: "10",
+        runs_set: false,
+        out: "",
+        check_quiet: false,
+        max_load: "0.5",
+        pin_core: .None,
+        collect: false,
+        libcnt: env.libcnt.clone(),
+        lock_file: "-",
+        lock_set: false,
+        check_file: "",
+        check_set: false,
+        dry_run: false,
+        blood: env.blood.clone(),
+        corpus: env.corpus.clone(),
+        bench_bin: env.bench_bin.clone(),
+        bsq_out_dir: env.bsq_out_dir.clone(),
+        compare_base: "",
+        compare_cand: "",
+        fail_on_reg: false,
+    }
+}
+
+/// Applies one value-taking flag (`--status`, `--tag`, ...) to `o`; `false` when `name` is none.
+priv fn br_apply_value(mut o: BrOpts, name: str, v: str) -> bool {
+    if name == "--status" { o.status = v.clone() }
+    else if name == "--tag" { o.tag = v.clone() }
+    else if name == "--suite" { o.suite = .Some(v.clone()) }
+    else if name == "--runs" {
+        o.runs = v.clone()
+        o.runs_set = true
+    }
+    else if name == "--out" { o.out = v.clone() }
+    else if name == "--max-load" { o.max_load = v.clone() }
+    else if name == "--pin-core" { o.pin_core = .Some(v.clone()) }
+    else if name == "--blood" { o.blood = v.clone() }
+    else if name == "--corpus" { o.corpus = v.clone() }
+    else if name == "--in" { o.compare_cand = v.clone() }
+    else if name == "--manifest" { o.manifest = v.clone() }
+    else if name == "--repo" { o.repo = v.clone() }
+    else { return false }
+    true
+}
+
+/// The value flags and the stop each prints when its value is missing.
+priv const BR_VALUE_FLAGS: [str; 12] = ["--status", "--tag", "--suite", "--runs", "--out", "--max-load", "--pin-core", "--blood", "--corpus", "--in", "--manifest", "--repo"]
+
+priv fn br_missing_msg(name: str) -> str {
+    if name == "--in" { "--in needs a candidate JSON path" } else { "${name} needs a value" }
+}
+
+/// Parses `bench-run` arguments exactly as `bench/run`'s `while` loop does, then applies its
+/// mode defaults and combination rules.
+pub fn br_parse(args: [str], env: BrEnv) -> BrOpts fails { BrDie } {
+    let o: BrOpts = br_default_opts(env)
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        let matched: bool = for name in BR_VALUE_FLAGS {
+            if a == name {
+                let v: str = br_next(args, i, br_missing_msg(name))?
+                let _ = br_apply_value(mut o, name, v)
+                i += 2u64
+                break true
+            }
+            if br_eq_opt(a, name) is .Some(v) {
+                let _ = br_apply_value(mut o, name, v)
+                i += 1u64
+                break true
+            }
+        } else { false }
+        if matched { continue }
+        if a == "--list" {
+            br_set_mode(mut o, BrMode.List)?
+        } else if a == "--json" {
+            o.list_json = true
+        } else if a == "--validate" {
+            br_set_mode(mut o, BrMode.Validate)?
+        } else if a == "--lock-rivals" {
+            br_set_mode(mut o, BrMode.LockRivals)?
+            if i + 1u64 < args.len() {
+                let nx: str = args[i + 1u64].clone()
+                if nx.len() == 0u64 { fail br_die("--lock-rivals path must not be empty") }
+                if nx == "-" || !nx.starts_with("-") {
+                    o.lock_file = nx
+                    o.lock_set = true
+                    i += 1u64
+                }
+            }
+        } else if a.starts_with("--lock-rivals=") {
+            br_set_mode(mut o, BrMode.LockRivals)?
+            o.lock_file = br_after_eq(a)
+            if o.lock_file.len() == 0u64 { fail br_die("--lock-rivals path must not be empty") }
+            o.lock_set = true
+        } else if a == "--check-rivals" {
+            br_set_mode(mut o, BrMode.CheckRivals)?
+            if i + 1u64 < args.len() {
+                let nx: str = args[i + 1u64].clone()
+                if nx.len() == 0u64 { fail br_die("--check-rivals needs a non-empty lockfile path") }
+                if !nx.starts_with("-") {
+                    o.check_file = nx
+                    o.check_set = true
+                    i += 1u64
+                }
+            }
+        } else if a.starts_with("--check-rivals=") {
+            br_set_mode(mut o, BrMode.CheckRivals)?
+            o.check_file = br_after_eq(a)
+            if o.check_file.len() == 0u64 { fail br_die("--check-rivals needs a non-empty lockfile path") }
+            o.check_set = true
+        } else if a == "--check-quiet" {
+            o.check_quiet = true
+        } else if a == "--collect-counters" {
+            o.collect = true
+        } else if a == "--dry-run" {
+            o.dry_run = true
+        } else if a == "--compare" {
+            o.compare_base = br_next(args, i, "--compare needs a baseline JSON path")?
+            i += 1u64
+            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("-") {
+                o.compare_cand = args[i + 1u64].clone()
+                i += 1u64
+            }
+        } else if a.starts_with("--compare=") {
+            o.compare_base = br_after_eq(a)
+        } else if a == "--fail-on-regression" {
+            o.fail_on_reg = true
+        } else if a == "-h" || a == "--help" {
+            o.help = true
+            return o
+        } else if a.starts_with("-") {
+            fail br_die("unknown option: ${a}")
+        } else if o.mode == BrMode.CheckRivals && !o.check_set {
+            if a.len() == 0u64 { fail br_die("--check-rivals needs a non-empty lockfile path") }
+            o.check_file = a
+            o.check_set = true
+        } else if o.mode == BrMode.LockRivals && !o.lock_set {
+            if a.len() == 0u64 { fail br_die("--lock-rivals path must not be empty") }
+            o.lock_file = a
+            o.lock_set = true
+        } else {
+            fail br_die("unknown option: ${a}")
+        }
+        i += 1u64
+    }
+    if o.mode == BrMode.Unset {
+        if o.suite is .Some(_) {
+            o.mode = BrMode.Run
+        } else if o.compare_base.len() > 0u64 {
+            o.mode = BrMode.Compare
+        } else {
+            fail BrDie { code: 2u8, msg: bench_anchor_end(BR_USAGE) }
+        }
+    }
+    if o.suite is .Some(_) && !(o.mode == BrMode.Run || o.mode == BrMode.CheckRivals) {
+        fail br_die("--suite cannot be combined with --${br_mode_name(o.mode)}")
+    }
+    if (o.compare_base.len() > 0u64 || o.compare_cand.len() > 0u64) && !(o.mode == BrMode.Run || o.mode == BrMode.Compare) {
+        fail br_die("--compare cannot be combined with --${br_mode_name(o.mode)}")
+    }
+    o.repo = br_abs_dir(o.pwd, o.repo)
+    if o.manifest.len() == 0u64 { o.manifest = bench_join(o.repo, "bench/manifest.json") }
+    o
+}
+
+/// `to_abs_path`: `p` as given when absolute, else `$(pwd)/p` with no folding.
+pub fn br_abs(pwd: str, p: str) -> str {
+    if p.starts_with("/") { p.clone() } else { "${pwd}/${p}" }
+}
+
+/// Directory `p` made absolute against `pwd` (`""`, `.` and leading `./` fold away), so a
+/// relative `--repo` such as `sub/dir` or `-weird` names one place before and after a chdir.
+pub fn br_abs_dir(pwd: str, p: str) -> str {
+    if p.starts_with("/") { return p.clone() }
+    let rest: str = p.clone()
+    while rest.starts_with("./") { rest = rest[2u64..].clone() }
+    if rest.len() == 0u64 || rest == "." { pwd.clone() } else { bench_join(pwd, rest) }
+}
+
+/// The working directory as `pwd` prints it: `$PWD` when it is absolute, free of `.` and `..`
+/// parts, and names this directory, else the resolved physical path.
+pub fn br_pwd() -> str needs { std.sys.Fs, std.sys.Env } {
+    cli_pwd_from(std.sys.Env.var("PWD"))
+}
+
+/// `is_pos_int`: one or more digits naming at least 1 (without overflowing).
+pub fn br_is_pos_int(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let nonzero: bool = false
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return false }
+        if b != '0' { nonzero = true }
+    }
+    nonzero && br_digits_fit(s)
+}
+
+/// Whether the digit string `s` names a value that fits an `i64`, as the shell's `test` needs.
+pub fn br_digits_fit(s: str) -> bool {
+    let k: u64 = 0u64
+    while k < s.len() && s.byte(k) == '0' { k += 1u64 }
+    let sig: str = s[k..].clone()
+    sig.len() < 19u64 || (sig.len() == 19u64 && sig <= "9223372036854775807")
+}
+
+/// The value of digit string `s` (saturating at `u64::MAX`).
+pub fn br_digits_value(s: str) -> u64 {
+    let v: u64 = 0u64
+    for i in 0..s.len() {
+        let d: u64 = (s.byte(i) - '0').to_u64()
+        if v > 1_844_674_407_370_955_160u64 { return 18_446_744_073_709_551_615u64 }
+        v = v * 10u64 + d
+    }
+    v
+}
+
+/// `is_nonneg_num`: digits and at most one `.`, not empty and not a lone `.`.
+pub fn br_is_nonneg_num(s: str) -> bool {
+    if s.len() == 0u64 || s == "." { return false }
+    let dots: u64 = 0u64
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '.' { dots += 1u64 } else if !std.text.is_ascii_digit(b) { return false }
+    }
+    dots <= 1u64
+}
+
+/// awk's `v + 0` of a string `is_nonneg_num` accepted.
+pub fn br_num_of(s: str) -> f64 {
+    let t: str = if s.starts_with(".") { "0${s}" } else if s.ends_with(".") { "${s}0" } else { s.clone() }
+    std.num.parse_f64(t) ?? 0.0
+}
+
+/// Whether digit strings `a <= b` numerically.
+priv fn br_digits_le(a: str, b: str) -> bool {
+    let ka: u64 = 0u64
+    while ka + 1u64 < a.len() && a.byte(ka) == '0' { ka += 1u64 }
+    let kb: u64 = 0u64
+    while kb + 1u64 < b.len() && b.byte(kb) == '0' { kb += 1u64 }
+    let sa: str = a[ka..].clone()
+    let sb: str = b[kb..].clone()
+    if sa.len() != sb.len() { return sa.len() < sb.len() }
+    sa <= sb
+}
+
+/// `is_core_spec`: `N[-M](,N[-M])*` with every range ascending.
+pub fn br_is_core_spec(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for part in std.text.split(s, ",") {
+        let ends: Vec<str> = std.text.split(part, "-")
+        if ends.len() > 2u64 { return false }
+        for e in ends.view_of() {
+            if !br_all_digits_pub(e) { return false }
+        }
+        if ends.len() == 2u64 && !br_digits_le(ends[0], ends[1]) { return false }
+    }
+    true
+}
+
+/// Every JSON document in the file at `path`, or `None` when it is unreadable or not JSON
+/// (`jq empty` failing).
+pub fn br_read_docs(path: str) -> Option<Vec<std.json.Value>> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    match bench_json_docs(bytes.view_of()) {
+        .Ok(d) => .Some(d),
+        .Err(_) => .None,
+    }
+}
+
+/// `jq -e '(type == "object") and ((.suites | type) == "array")'` over `docs`: its last answer.
+pub fn br_has_suites(docs: [std.json.Value]) -> bool {
+    if docs.len() == 0u64 { return false }
+    let last: std.json.Value = docs[docs.len() - 1u64].clone()
+    jtype(last) == "object" && jtype(jget(last, "suites")) == "array"
+}
+
+/// The manifest's documents after `require_manifest_json`'s three checks.
+pub fn br_manifest_docs(o: BrOpts) -> Vec<std.json.Value> needs { std.sys.Fs } fails { BrDie } {
+    if !bench_is_file(o.manifest) { fail br_die("manifest not found: ${o.manifest}") }
+    let Some(docs) = br_read_docs(o.manifest) else { fail br_die("manifest is not valid JSON: ${o.manifest}") }
+    if !br_has_suites(docs.view_of()) { fail br_die("manifest missing .suites array: ${o.manifest}") }
+    docs
+}
+
+/// Whether suite `s` passes `--tag tag` the way `(.tags // []) | any(. == $tag)` does.
+pub fn br_has_tag(s: std.json.Value, tag: str) -> bool {
+    if tag.len() == 0u64 { return true }
+    for t in jitems(jget(s, "tags")) {
+        if jstr_is(t, tag) { return true }
+    }
+    false
+}
+
+/// One `@tsv` cell of `--list`: jq's `@tsv` of `v`, or `None` where jq would stop.
+priv fn br_list_cell(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Null => .Some(""),
+        std.json.Value.Bool { value } => .Some(if value { "true" } else { "false" }),
+        std.json.Value.Str { value } => .Some(br_tsv_escape(value)),
+        std.json.Value.Number { .. } => .Some(br_tojson(v)),
+        _ => .None,
+    }
+}
+
+/// `(.tags // []) | join(",")` for `--list`, or `None` when jq would stop.
+priv fn br_list_tags(v: std.json.Value) -> Option<str> {
+    let tags: std.json.Value = jalt(v, br_empty_list())
+    if jtype(tags) == "string" || jtype(tags) == "number" || jtype(tags) == "boolean" { return .None }
+    let parts: Vec<str> = []
+    for t in jitems(tags) {
+        parts.push(match t {
+            std.json.Value.Null => "",
+            std.json.Value.Str { value } => value.clone(),
+            _ => br_tojson(t),
+        })
+    }
+    .Some(br_tsv_escape(std.text.join(parts, ",")))
+}
+
+/// The suites of `doc` that `--list` shows, or `None` when jq would stop on a malformed entry.
+priv fn br_list_select(doc: std.json.Value, status: str, tag: str) -> Option<Vec<std.json.Value>> {
+    let out: Vec<std.json.Value> = []
+    for s in jitems(jget(doc, "suites")) {
+        let shaped: bool = jtype(s) == "object" || jtype(s) == "null"
+        if status != "all" {
+            if !shaped { return .None }
+            if !jstr_is(jget(s, "status"), status) { continue }
+        }
+        if tag.len() > 0u64 {
+            if !shaped { return .None }
+            let tags: std.json.Value = jget(s, "tags")
+            if jtype(tags) == "string" || jtype(tags) == "number" || jtype(tags) == "boolean" { return .None }
+            if !br_has_tag(s, tag) { continue }
+        }
+        out.push(s.clone())
+    }
+    .Some(out)
+}
+
+/// One `--list` table row with `awk`'s `%-14s %-8s %-10s %-8s %-20s %s` layout.
+priv fn br_list_row(cells: [str]) -> str {
+    "${br_pad_right(cells[0], 14u64)} ${br_pad_right(cells[1], 8u64)} ${br_pad_right(cells[2], 10u64)} ${br_pad_right(cells[3], 8u64)} ${br_pad_right(cells[4], 20u64)} ${cells[5]}\n"
+}
+
+/// `bench/run --list`: the selected suites as a table, or as JSON with `--json`.
+pub fn br_list(o: BrOpts) -> BenchRun needs { std.sys.Fs } fails { BrDie } {
+    if !(o.status == "active" || o.status == "planned" || o.status == "all") {
+        fail br_die("--status must be active, planned, or all (got ${o.status})")
+    }
+    let docs: Vec<std.json.Value> = br_manifest_docs(o)?
+    let failed: BrDie = br_die("failed to read manifest: ${o.manifest}")
+    let out: str = ""
+    if o.list_json {
+        for doc in docs.view_of() {
+            let Some(sel) = br_list_select(doc, o.status, o.tag) else { fail failed }
+            out.push(br_pretty(br_list_value(sel), false))
+        }
+        return bench_run(0u8, out, "")
+    }
+    out.push(br_list_row(["ID", "STATUS", "KIND", "THREADS", "TARGET", "TAGS"]))
+    for doc in docs.view_of() {
+        let Some(sel) = br_list_select(doc, o.status, o.tag) else { fail failed }
+        for s in sel.view_of() {
+            if jtype(s) != "object" && jtype(s) != "null" { fail failed }
+            let cells: Vec<str> = []
+            for key in ["id", "status", "kind", "threads", "target"] {
+                let Some(c) = br_list_cell(jalt(jget(s, key), std.json.Value.Str { value: "" })) else { fail failed }
+                cells.push(c)
+            }
+            let Some(tags) = br_list_tags(jget(s, "tags")) else { fail failed }
+            cells.push(tags)
+            out.push(br_list_row(cells.view_of()))
+        }
+    }
+    bench_run(0u8, out, "")
+}
+
+/// A JSON array holding `items`.
+pub fn br_list_value(items: Vec<std.json.Value>) -> std.json.Value {
+    let parts: Vec<str> = []
+    for v in items.view_of() { parts.push(br_tojson(v)) }
+    br_parse_one("[${std.text.join(parts, ",")}]")
+}
+
+/// The environment defaults `bench/run` reads.
+pub fn br_env() -> BrEnv needs { std.sys.Fs, std.sys.Env } {
+    BrEnv {
+        pwd: br_pwd(),
+        blood: std.sys.Env.var("BLOOD") ?? "",
+        corpus: std.sys.Env.var("BENCH_CORPUS") ?? "",
+        bench_bin: std.sys.Env.var("BENCH_BIN") ?? "",
+        bsq_out_dir: std.sys.Env.var("BENCH_BSQLITE_OUT_DIR") ?? "",
+        libcnt: std.sys.Env.var("PROF_LIBCNT") ?? "",
+    }
+}
+
+/// Writes `stop`'s message to stderr and answers its code.
+pub fn br_stop(stop: BrDie) -> u8 needs { std.sys.Stdio } {
+    if stop.msg.len() > 0u64 { std.sys.Stdio.eprintln(stop.msg) }
+    stop.code
+}
+
+/// Runs one selected mode after parsing.
+priv fn br_dispatch(o: BrOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { BrDie } {
+    if o.mode == BrMode.Validate {
+        return bench_emit(bench_validate(.Some(o.repo.clone()), .Some(o.manifest.clone())))
+    }
+    if o.mode == BrMode.List { return bench_emit(br_list(o)?) }
+    if o.mode == BrMode.Compare {
+        if o.compare_cand.len() == 0u64 {
+            fail br_die("--compare without --suite requires a candidate JSON path (use --compare BASE NEW or --in NEW)")
+        }
+        let res: BrCompare = br_compare(o, o.compare_base, o.compare_cand)?
+        let wrote: bool = try { std.sys.Stdio.write_out(res.text)?; true } catch { std.sys.IoError { .. } => false }
+        if !wrote { return 2u8 }
+        return if res.failed { 1u8 } else { 0u8 }
+    }
+    let work: str = br_make_work()?
+    let code: Result<u8, BrDie> = try { .Ok(br_dispatch_work(o, work)?) } catch { BrDie { code, msg } => .Err(BrDie { code, msg }) }
+    let removed: Result<bool, str> = try { std.sys.Fs.remove_tree(work)?; .Ok(true) } catch { std.sys.IoError { kind, .. } => .Err("${kind}") }
+    if removed is .Err(why) { std.sys.Stdio.eprintln("bench/run: cannot remove ${work}: ${why}") }
+    match code {
+        .Ok(c) => c,
+        .Err(stop) => fail stop,
+    }
+}
+
+/// The modes that need a scratch directory: rival locks and checks, and suite runs.
+priv fn br_dispatch_work(o: BrOpts, work: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { BrDie } {
+    let host: BrHost = br_host_init(work)
+    if o.mode == BrMode.LockRivals { return br_lock_rivals(o, host)? }
+    if o.mode == BrMode.CheckRivals { return br_check_rivals(o, host)? }
+    br_run_suites(o, host)?
+}
+
+/// Unique temp-path tag preserving full `pid`, monotonic `now` and `attempt` entropy.
+pub fn br_tmp_tag(now: u64, pid: u32, attempt: u64) -> str {
+    let tag: str = ""
+    std.text.push_hex_u64(mut tag, pid.to_u64(), 8u64)
+    tag.push("-")
+    std.text.push_hex_u64(mut tag, now, 16u64)
+    tag.push("-${attempt}")
+    tag
+}
+
+/// Creates `${TMPDIR:-/tmp}/bench-run.<tag>` (mode `0700`) and answers its path.
+priv fn br_make_work() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { BrDie } {
+    let tmp: str = std.sys.Env.var("TMPDIR") ?? ""
+    let base: str = if tmp.len() == 0u64 { "/tmp" } else { tmp }
+    let now: u64 = std.sys.Clock.now()
+    let pid: u32 = std.sys.Process.pid()
+    for attempt in 0..64u64 {
+        let tag: str = br_tmp_tag(now, pid, attempt)
+        let path: str = bench_join(base, "bench-run.${tag}")
+        let made: Result<bool, std.sys.IoKind> = try { std.sys.Fs.create_dir_mode(path, 448u32)?; .Ok(true) } catch { std.sys.IoError { kind, .. } => .Err(kind) }
+        match made {
+            .Ok(_) => return path,
+            .Err(std.sys.IoKind.Exists) => continue,
+            .Err(_) => fail br_die("cannot create temp dir"),
+        }
+    }
+    fail br_die("cannot create temp dir")
+}
+
+/// `bdev bench-run ARGS...`: parses `args` and runs the mode they select.
+pub fn bench_run_main(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
+    let env: BrEnv = br_env()
+    try {
+        let o: BrOpts = br_parse(args, env)?
+        if o.help { return bench_emit(bench_run(0u8, BR_USAGE, "")) }
+        br_dispatch(o)?
+    } catch {
+        stop => br_stop(stop),
+    }
+}

@@ -1,0 +1,537 @@
+/// PAX attribute/record types, serialization, and parsing for extended tar headers.
+namespace tar
+
+/// Three-state per-entry PAX override for globally inheritable fields:
+/// `Unset` inherits any active global PAX default, `Clear` (a zero-length `key=` record in `'x'`)
+/// bypasses global defaults so the entry's USTAR header field applies without mutating subsequent
+/// entries, and `Set { value }` overrides both global and USTAR values for this entry.
+@derive(Copy)
+priv enum PaxAttr<T> {
+    Unset
+    Clear
+    Set { value: T }
+}
+
+/// Extended attributes one PAX header carries.
+priv struct PaxAttrs {
+    priv path: PaxAttr<str>
+    priv linkpath: PaxAttr<str>
+    priv size: PaxAttr<u64>
+    priv mtime: PaxAttr<Timestamp>
+    priv uid: PaxAttr<u64>
+    priv gid: PaxAttr<u64>
+    priv uname: PaxAttr<str>
+    priv gname: PaxAttr<str>
+}
+
+priv fn pax_attrs_empty() -> PaxAttrs {
+    PaxAttrs {
+        path: .Unset, linkpath: .Unset, size: .Unset, mtime: .Unset,
+        uid: .Unset, gid: .Unset, uname: .Unset, gname: .Unset,
+    }
+}
+
+/// Bounds of one `<len> <key>=<value>\n` record inside a PAX body.
+@derive(Copy)
+priv struct PaxRecord {
+    priv next: u64
+    priv key_start: u64
+    priv key_end: u64
+    priv val_start: u64
+    priv val_end: u64
+}
+
+/// The field a PAX record's key names; `Other` is framed, validated and ignored.
+@derive(Copy)
+priv enum PaxKey {
+    Path
+    Linkpath
+    Size
+    Mtime
+    Uid
+    Gid
+    Uname
+    Gname
+    Other
+}
+
+/// Read position and record count for one PAX body.
+@derive(Copy)
+priv struct PaxCursor {
+    priv pos: u64 = 0
+    priv count: u64 = 0
+}
+
+/// Frame the next record of `body`, enforcing `opts.max_pax_records` per body;
+/// `Option.None` once the body is consumed.
+@inline(always)
+priv fn pax_next(body: [u8], at: u64, opts: Options, mut cur: PaxCursor) -> Option<PaxRecord> fails { Error } {
+    if cur.pos >= body.len { return Option.None }
+    cur.count += 1
+    if cur.count > opts.max_pax_records { fail Error.PaxMalformed { at } }
+    let rec: PaxRecord = pax_record_at(body, at, cur.pos)?
+    cur.pos = rec.next
+    Option.Some(rec)
+}
+
+/// Honor a caller's unusually low record cap on write as well as read.
+priv fn check_pax_count(body: [u8], at: u64, opts: Options) fails { Error } {
+    let cur = PaxCursor {}
+    while pax_next(body, at, opts, mut cur)? is .Some(rec) {
+        let kb: [u8] = body[rec.key_start..rec.key_end]
+        if pax_key(kb) is .Other { validate_other_pax_key(kb, at)? }
+    }
+}
+
+/// Map a framed record's key bytes to the field it sets.
+@inline
+priv fn pax_key(kb: [u8]) -> PaxKey {
+    match kb.len {
+        3 => {
+            if kb[1] == 'i' && kb[2] == 'd' {
+                if kb[0] == 'u' { return .Uid }
+                if kb[0] == 'g' { return .Gid }
+            }
+            .Other
+        },
+        4 => {
+            let w: u32 = std.bytes.load_u32_le(kb, 0u64)
+            if w == 0x6874_6170u32 { return .Path }
+            if w == 0x657a_6973u32 { return .Size }
+            .Other
+        },
+        5 => {
+            let w: u32 = std.bytes.load_u32_le(kb, 0u64)
+            if kb[4] == 'e' {
+                if w == 0x6d69_746du32 { return .Mtime }
+                if w == 0x6d61_6e75u32 { return .Uname }
+                if w == 0x6d61_6e67u32 { return .Gname }
+            }
+            .Other
+        },
+        8 => if std.bytes.load_u64_le(kb, 0u64) == 0x6874_6170_6b6e_696cu64 { .Linkpath } else { .Other },
+        _ => .Other,
+    }
+}
+
+/// A differing global forces a local value even when USTAR can store it.
+priv fn overridden<T: std.Eq>(global: Option<T>, local: T) -> bool {
+    match global { .Some(v) => v != local, .None => false }
+}
+
+/// Emit the non-USTAR fields and explicit overrides in a stable order.
+priv fn build_pax_local_into(h: Header, g: Globals, mut out: Vec<u8>) {
+    if path_needs_pax(h.path) || overridden(g.path, h.path) { push_pax_record(mut out, "path", h.path) }
+    if link_needs_pax(h.link) || overridden(g.linkpath, h.link) { push_pax_record(mut out, "linkpath", h.link) }
+    if h.size > MAX_OCTAL_SIZE || overridden(g.size, h.size) { push_pax_u64(mut out, "size", h.size) }
+    let local_time = match g.mtime {
+        .Some(sec) => sec != h.mtime || g.mtime_nsec != h.mtime_nsec,
+        .None => h.mtime_nsec != 0 || h.mtime < 0 || h.mtime > MAX_OCTAL_SIZE.to_i64(),
+    }
+    if local_time { push_pax_time(mut out, h.mtime, h.mtime_nsec) }
+    if h.uid > MAX_OCTAL_UID || overridden(g.uid, h.uid) { push_pax_u64(mut out, "uid", h.uid) }
+    if h.gid > MAX_OCTAL_UID || overridden(g.gid, h.gid) { push_pax_u64(mut out, "gid", h.gid) }
+    if h.uname.len() > 32 || (h.uname.len() > 0 && has_non_ascii(h.uname)) || overridden(g.uname, h.uname) { push_pax_record(mut out, "uname", h.uname) }
+    if h.gname.len() > 32 || (h.gname.len() > 0 && has_non_ascii(h.gname)) || overridden(g.gname, h.gname) { push_pax_record(mut out, "gname", h.gname) }
+}
+
+/// GNU recognizes all eight keys in global headers. An empty text value
+/// cancels inheritance; each subsequent member still states its own metadata.
+priv fn build_pax_global_into(g: Globals, mut out: Vec<u8>) {
+    if g.path is .Some(v) { push_pax_record(mut out, "path", v) }
+    if g.linkpath is .Some(v) { push_pax_record(mut out, "linkpath", v) }
+    if g.size is .Some(v) { push_pax_u64(mut out, "size", v) }
+    if g.mtime is .Some(v) { push_pax_time(mut out, v, g.mtime_nsec) }
+    if g.uid is .Some(v) { push_pax_u64(mut out, "uid", v) }
+    if g.gid is .Some(v) { push_pax_u64(mut out, "gid", v) }
+    if g.uname is .Some(v) { push_pax_record(mut out, "uname", v) }
+    if g.gname is .Some(v) { push_pax_record(mut out, "gname", v) }
+}
+
+priv const DEC_PAIRS: [u8; 200] = [
+    48,48,48,49,48,50,48,51,48,52,48,53,48,54,48,55,48,56,48,57,49,48,49,49,49,50,49,51,49,52,49,53,49,54,49,55,49,56,49,57,50,48,50,49,50,50,50,51,50,52,
+    50,53,50,54,50,55,50,56,50,57,51,48,51,49,51,50,51,51,51,52,51,53,51,54,51,55,51,56,51,57,52,48,52,49,52,50,52,51,52,52,52,53,52,54,52,55,52,56,52,57,
+    53,48,53,49,53,50,53,51,53,52,53,53,53,54,53,55,53,56,53,57,54,48,54,49,54,50,54,51,54,52,54,53,54,54,54,55,54,56,54,57,55,48,55,49,55,50,55,51,55,52,
+    55,53,55,54,55,55,55,56,55,57,56,48,56,49,56,50,56,51,56,52,56,53,56,54,56,55,56,56,56,57,57,48,57,49,57,50,57,51,57,52,57,53,57,54,57,55,57,56,57,57,
+]
+
+priv const POW10_NSEC: [u32; 9] = [100_000_000u32, 10_000_000u32, 1_000_000u32, 100_000u32, 10_000u32, 1_000u32, 100u32, 10u32, 1u32]
+
+/// Format `value` right-aligned into `buf[..20]`, returning the start index (`0..=19`).
+@inline
+@overflow(wrap)
+priv fn fmt_u64_rev20(mut buf: [u8], value: u64) -> u64 requires buf.len >= 20u64 {
+    let pos: u64 = 20u64
+    let rest: u64 = value
+    while rest >= 100u64 {
+        let q: u64 = rest / 100u64
+        let r: u64 = (rest - q * 100u64) * 2u64
+        pos -= 2u64
+        buf[pos] = DEC_PAIRS[r]
+        buf[pos + 1u64] = DEC_PAIRS[r + 1u64]
+        rest = q
+    }
+    if rest >= 10u64 {
+        let r: u64 = rest * 2u64
+        pos -= 2u64
+        buf[pos] = DEC_PAIRS[r]
+        buf[pos + 1u64] = DEC_PAIRS[r + 1u64]
+    } else {
+        pos -= 1u64
+        buf[pos] = 48u8 + rest.to_u8()
+    }
+    pos
+}
+
+/// Format a PAX timestamp into `buf[0..len]`, returning `len <= 32`.
+@inline
+@overflow(wrap)
+priv fn fmt_pax_time_buf(mut buf: [u8], sec: i64, nsec: u32) -> u64 requires buf.len >= 32u64 {
+    let pos: u64 = 0u64
+    let has_ns: bool = nsec != 0u32 && nsec < NANOS
+    if has_ns && sec == -1 {
+        buf[0] = '-'; buf[1] = '0'; pos = 2u64
+    } else {
+        let whole: i64 = if has_ns && sec < 0 { sec + 1 } else { sec }
+        let mag: u64 = if whole < 0 { buf[0] = '-'; pos = 1u64; 0u64 - whole.to_u64() } else { whole.to_u64() }
+        let tmp: [u8; 20] = [0u8; 20]
+        let tp: u64 = fmt_u64_rev20(mut tmp, mag)
+        let dl: u64 = 20u64 - tp
+        copy_bytes_fast(mut buf, pos, tmp[tp..20u64], dl)
+        pos += dl
+    }
+    if has_ns {
+        buf[pos] = '.'; pos += 1u64
+        let v: u32 = if sec < 0 { NANOS - nsec } else { nsec }
+        let q1: u32 = v / 1000u32; let lo: u32 = v - q1 * 1000u32
+        let q2: u32 = q1 / 100_000u32; let r1: u32 = q1 - q2 * 100_000u32
+        let p1: u64 = (r1 / 1000u32).to_u64() * 2u64; let r2: u32 = r1 % 1000u32
+        let p2: u64 = (r2 / 10u32).to_u64() * 2u64; let p3: u64 = (lo % 100u32).to_u64() * 2u64
+        let frac: [u8; 9] = [48u8 + q2.to_u8(), DEC_PAIRS[p1], DEC_PAIRS[p1 + 1u64], DEC_PAIRS[p2], DEC_PAIRS[p2 + 1u64], 48u8 + (r2 % 10u32).to_u8(), 48u8 + (lo / 100u32).to_u8(), DEC_PAIRS[p3], DEC_PAIRS[p3 + 1u64]]
+        let fl: u64 = 9u64
+        while fl > 1u64 && frac[fl - 1u64] == '0' { fl -= 1u64 }
+        copy_bytes_fast(mut buf, pos, frac[0..fl], fl); pos += fl
+    }
+    pos
+}
+
+@inline
+priv fn push_pax_u64(mut out: Vec<u8>, key: str, value: u64) {
+    let buf: [u8; 20] = [0u8; 20]
+    let pos: u64 = fmt_u64_rev20(mut buf, value)
+    push_pax_kv(mut out, key, buf[pos..20u64])
+}
+
+@inline
+priv fn push_pax_time(mut out: Vec<u8>, sec: i64, nsec: u32) {
+    let buf: [u8; 32] = [0u8; 32]
+    let pos: u64 = fmt_pax_time_buf(mut buf, sec, nsec)
+    push_pax_kv(mut out, b"mtime", buf[0..pos])
+}
+
+/// Emit local PAX records without globals, reusing caller-known ASCII and USTAR-split facts.
+priv fn build_pax_local_fast(h: Header, path_is_ascii: bool, split: u64, mut out: Vec<u8>) {
+    let pb: [u8] = h.path
+    if !path_is_ascii || (pb.len > 100u64 && split == std.u64.MAX) {
+        push_pax_record(mut out, "path", h.path)
+    }
+    let lb: [u8] = h.link
+    if lb.len > 0u64 && (lb.len > 100u64 || has_non_ascii(lb)) {
+        push_pax_record(mut out, "linkpath", h.link)
+    }
+    if h.size > MAX_OCTAL_SIZE { push_pax_u64(mut out, "size", h.size) }
+    if h.mtime_nsec != 0u32 || h.mtime < 0 || h.mtime > MAX_OCTAL_SIZE.to_i64() {
+        push_pax_time(mut out, h.mtime, h.mtime_nsec)
+    }
+    if h.uid > MAX_OCTAL_UID { push_pax_u64(mut out, "uid", h.uid) }
+    if h.gid > MAX_OCTAL_UID { push_pax_u64(mut out, "gid", h.gid) }
+    let ub: [u8] = h.uname
+    if ub.len > 0u64 && (ub.len > 32u64 || has_non_ascii(ub)) {
+        push_pax_record(mut out, "uname", h.uname)
+    }
+    let gb: [u8] = h.gname
+    if gb.len > 0u64 && (gb.len > 32u64 || has_non_ascii(gb)) {
+        push_pax_record(mut out, "gname", h.gname)
+    }
+}
+
+@cold
+priv fn pax_total_len_slow(body: u64) -> u64 {
+    let digits: u64 = std.text.decimal_len(body + 1u64)
+    let total: u64 = body + digits
+    while std.text.decimal_len(total) != digits {
+        digits = std.text.decimal_len(total)
+        total = body + digits
+    }
+    total
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pax_total_len(body: u64) -> u64 {
+    if body < 9u64 { body + 1u64 }
+    else if body < 98u64 { body + 2u64 }
+    else if body < 997u64 { body + 3u64 }
+    else if body < 9996u64 { body + 4u64 }
+    else if body < 99995u64 { body + 5u64 }
+    else { pax_total_len_slow(body) }
+}
+
+/// Append one PAX record into `dst[pos..limit]`, returning the new offset or `std.u64.MAX` if it doesn't fit.
+@inline(always)
+@overflow(wrap)
+priv fn put_pax_kv_at(mut dst: [u8], pos: u64, limit: u64, key: [u8], value: [u8]) -> u64
+    requires limit <= dst.len && pos <= limit {
+    let room: u64 = limit - pos
+    if key.len > room || value.len > room - key.len || 3u64 > room - key.len - value.len { return std.u64.MAX }
+    let total: u64 = pax_total_len(3u64 + key.len + value.len)
+    if total > room { return std.u64.MAX }
+    let p: u64 = pos
+    if total < 100u64 {
+        let r: u64 = total * 2u64
+        if total >= 10u64 { dst[p] = DEC_PAIRS[r]; p += 1u64 }
+        dst[p] = DEC_PAIRS[r + 1u64]; p += 1u64
+    } else if total < 1000u64 {
+        let h: u64 = total / 100u64
+        let r: u64 = (total - h * 100u64) * 2u64
+        dst[p] = 48u8 + h.to_u8(); dst[p + 1u64] = DEC_PAIRS[r]; dst[p + 2u64] = DEC_PAIRS[r + 1u64]; p += 3u64
+    } else {
+        let dbuf: [u8; 20] = [0u8; 20]
+        let dp: u64 = fmt_u64_rev20(mut dbuf, total)
+        let dl: u64 = 20u64 - dp
+        copy_bytes_fast(mut dst, p, dbuf[dp..20u64], dl); p += dl
+    }
+    dst[p] = ' '; p += 1u64
+    copy_bytes_fast(mut dst, p, key, key.len); p += key.len
+    dst[p] = '='; p += 1u64
+    if value.len > 0u64 { copy_bytes_fast(mut dst, p, value, value.len); p += value.len }
+    dst[p] = '\n'
+    pos + total
+}
+
+@inline(always)
+priv fn put_pax_u64_at(mut dst: [u8], pos: u64, key: [u8], value: u64) -> u64 requires dst.len >= BLOCK_SIZE && pos <= BLOCK_SIZE {
+    let nb: [u8; 20] = [0u8; 20]
+    let np: u64 = fmt_u64_rev20(mut nb, value)
+    put_pax_kv_at(mut dst, pos, BLOCK_SIZE, key, nb[np..20u64])
+}
+
+/// Emit all local PAX records (no globals) into `dst[0..512]`, returning `(len, count)` or `(MAX, 0)` on overflow.
+priv fn build_pax_local_into_512(h: Header, path_is_ascii: bool, split: u64, mut dst: [u8]) -> (u64, u64)
+    requires dst.len >= BLOCK_SIZE {
+    let p: u64 = 0u64; let cnt: u64 = 0u64
+    let pb: [u8] = h.path
+    if !path_is_ascii || (pb.len > 100u64 && split == std.u64.MAX) { p = put_pax_kv_at(mut dst, p, BLOCK_SIZE, b"path", pb); if p == std.u64.MAX { return (p, 0u64) }; cnt += 1u64 }
+    let lb: [u8] = h.link
+    if lb.len > 0u64 && (lb.len > 100u64 || has_non_ascii(lb)) { p = put_pax_kv_at(mut dst, p, BLOCK_SIZE, b"linkpath", lb); if p == std.u64.MAX { return (p, 0u64) }; cnt += 1u64 }
+    if h.size > MAX_OCTAL_SIZE { p = put_pax_u64_at(mut dst, p, b"size", h.size); if p == std.u64.MAX { return (p, 0u64) }; cnt += 1u64 }
+    if h.mtime_nsec != 0u32 || h.mtime < 0 || h.mtime > MAX_OCTAL_SIZE.to_i64() {
+        let tb: [u8; 32] = [0u8; 32]
+        p = put_pax_kv_at(mut dst, p, BLOCK_SIZE, b"mtime", tb[0..fmt_pax_time_buf(mut tb, h.mtime, h.mtime_nsec)])
+        if p == std.u64.MAX { return (p, 0u64) }; cnt += 1u64
+    }
+    if h.uid > MAX_OCTAL_UID { p = put_pax_u64_at(mut dst, p, b"uid", h.uid); if p == std.u64.MAX { return (p, 0u64) }; cnt += 1u64 }
+    if h.gid > MAX_OCTAL_UID { p = put_pax_u64_at(mut dst, p, b"gid", h.gid); if p == std.u64.MAX { return (p, 0u64) }; cnt += 1u64 }
+    let ub: [u8] = h.uname
+    if ub.len > 0u64 && (ub.len > 32u64 || has_non_ascii(ub)) { p = put_pax_kv_at(mut dst, p, BLOCK_SIZE, b"uname", ub); if p == std.u64.MAX { return (p, 0u64) }; cnt += 1u64 }
+    let gb: [u8] = h.gname
+    if gb.len > 0u64 && (gb.len > 32u64 || has_non_ascii(gb)) { p = put_pax_kv_at(mut dst, p, BLOCK_SIZE, b"gname", gb); if p == std.u64.MAX { return (p, 0u64) }; cnt += 1u64 }
+    (p, cnt)
+}
+
+priv fn push_pax_kv(mut out: Vec<u8>, key: [u8], value: [u8]) {
+    let body: u64 = 3u64 + key.len + value.len
+    let total: u64 = pax_total_len(body)
+    let _ = out.write_spare_u8(total, |mut sw: std.bytes.SpareWriter| -> () {
+        let dbuf: [u8; 20] = [0u8; 20]
+        let dp: u64 = fmt_u64_rev20(mut dbuf, total)
+        sw.push_bytes(dbuf[dp..20u64])
+        sw.push(' ')
+        sw.push_bytes(key)
+        sw.push('=')
+        sw.push_bytes(value)
+        sw.push('\n')
+    })
+}
+
+/// Emit `<len> <key>=<value>\n` with the length computed to its own fixed point.
+priv fn push_pax_record(mut out: Vec<u8>, key: str, value: str) {
+    push_pax_kv(mut out, key, value)
+}
+
+/// Both 'x' and 'g' use this table. GNU applies even global path, linkpath and size
+/// records; resolve them *before* validating the name and opening the data phase.
+priv fn parse_pax_into(body: [u8], at: u64, opts: Options, mut attrs: PaxAttrs) fails { Error } {
+    let cur = PaxCursor {}
+    while pax_next(body, at, opts, mut cur)? is .Some(rec) {
+        let value = body[rec.val_start..rec.val_end]
+        let key = body[rec.key_start..rec.key_end]
+        match pax_key(key) {
+            .Path => attrs.path = pax_text(value, at, .Path, opts.max_path_bytes)?,
+            .Linkpath => attrs.linkpath = pax_text(value, at, .Link, opts.max_link_bytes)?,
+            .Size => attrs.size = pax_number(value, at, .Size)?,
+            .Uid => attrs.uid = pax_number(value, at, .Uid)?,
+            .Gid => attrs.gid = pax_number(value, at, .Gid)?,
+            .Mtime => attrs.mtime = if value.len() == 0 { .Clear } else { .Set(parse_pax_mtime(value, at)?) },
+            .Uname => attrs.uname = pax_text(value, at, .Pax, opts.max_metadata_bytes)?,
+            .Gname => attrs.gname = pax_text(value, at, .Pax, opts.max_metadata_bytes)?,
+            .Other => {
+                validate_other_pax_key(key, at)?
+                // A sparse payload is not the bytes of a regular file. Never publish a
+                // map or a concatenation of its extents as if it were the file.
+                if (key.len() >= 11 && key[0..11].eq(b"GNU.sparse.")) || key.eq(b"SCHILY.realsize") {
+                    fail Error.UnsupportedType { at, flag: 'S' }
+                }
+            },
+        }
+    }
+}
+
+priv fn pax_number(value: [u8], at: u64, field: Field) -> PaxAttr<u64> fails { Error } {
+    if value.len() == 0 { .Clear } else { .Set(parse_decimal_u64(value, at, field)?) }
+}
+
+priv fn pax_text(value: [u8], at: u64, what: Blob, cap: u64) -> PaxAttr<str> fails { Error } {
+    if value.len() == 0 { return .Clear }
+    if value.len() > cap { fail Error.TooLarge { at, what, len: value.len(), cap } }
+    .Set(pax_value(value, at)?)
+}
+
+/// Frame one `<len> <key>=<value>\n` record starting at `pos`.
+@inline(always)
+@overflow(wrap)
+priv fn pax_record_at(body: [u8], at: u64, pos: u64) -> PaxRecord fails { Error } {
+    let p: u64 = pos
+    let len: u64 = 0u64
+    while p < body.len {
+        let d: u8 = body[p] - 48u8
+        if d > 9u8 { break }
+        let digits: u64 = p - pos
+        if digits >= 19u64 {
+            if digits >= 20u64 || len > (std.u64.MAX - d.to_u64()) / 10u64 {
+                fail Error.PaxMalformed { at }
+            }
+        }
+        len = len * 10u64 + d.to_u64()
+        p += 1u64
+    }
+    if p == pos || len < 5u64 || p >= body.len || body[p] != ' ' || len > body.len - pos {
+        fail Error.PaxMalformed { at }
+    }
+    let rec_end: u64 = pos + len
+    if body[rec_end - 1u64] != '\n' { fail Error.PaxMalformed { at } }
+    let key_start: u64 = p + 1u64
+    let key_end: u64 = rec_end - 1u64
+    if key_start >= key_end || body[key_start] == ' ' { fail Error.PaxMalformed { at } }
+    let eq_lim: u64 = key_start + 16u64
+    let scan_end: u64 = if eq_lim < key_end { eq_lim } else { key_end }
+    let eq: u64 = key_start
+    while eq < scan_end && body[eq] != '=' { eq += 1u64 }
+    if eq == scan_end && scan_end < key_end { eq = std.bytes.find_byte(body, scan_end, key_end, '=') }
+    if eq == key_end || eq == key_start { fail Error.PaxMalformed { at } }
+    PaxRecord { next: rec_end, key_start, key_end: eq, val_start: eq + 1u64, val_end: key_end }
+}
+
+@cold
+priv fn validate_other_pax_key(kb: [u8], at: u64) fails { Error } {
+    let hi_bits: u8 = 0u8
+    let i: u64 = 0u64
+    while i < kb.len {
+        let c: u8 = kb[i]
+        if c == 0u8 || c == '\n' { fail Error.PaxMalformed { at } }
+        hi_bits |= c
+        i += 1u64
+    }
+    if hi_bits >= 128u8 && !std.bytes.is_valid_utf8(kb) { fail Error.PaxMalformed { at } }
+}
+
+/// Decode one known PAX text value as NUL-free owned UTF-8 text.
+priv fn pax_value(vb: [u8], at: u64) -> str fails { Error } {
+    if std.bytes.find_byte(vb, 0u64, vb.len, 0u8) < vb.len {
+        fail Error.PaxMalformed { at }
+    }
+    try { std.text.from_utf8_slice(vb)? } catch {
+        std.Malformed { .. } => fail Error.PaxMalformed { at }
+    }
+}
+
+/// Strict unsigned decimal (`0`..`9` only) into `u64`.
+@overflow(wrap)
+priv fn parse_decimal_u64(b: [u8], at: u64, field: Field) -> u64 fails { Error } {
+    let n: u64 = b.len
+    if n == 0u64 { fail Error.BadNumber { at, field } }
+    let value: u64 = 0u64
+    if n <= 19u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let d: u8 = b[i] - 48u8
+            if d > 9u8 { fail Error.BadNumber { at, field } }
+            value = value * 10u64 + d.to_u64()
+            i += 1u64
+        }
+        return value
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let d: u8 = b[i] - 48u8
+        if d > 9u8 { fail Error.BadNumber { at, field } }
+        let digit: u64 = d.to_u64()
+        if value > (std.u64.MAX - digit) / 10u64 { fail Error.NumberOverflow { at, field } }
+        value = value * 10u64 + digit
+        i += 1u64
+    }
+    value
+}
+
+/// Parse exactly, including pre-epoch fractions, without an intermediate float or
+/// a signed negation of MIN. Sub-nanosecond precision rounds toward earlier time.
+priv fn parse_pax_mtime(b: [u8], at: u64) -> Timestamp fails { Error } {
+    let bad = Error.BadNumber { at, field: .Mtime }
+    let overflow = Error.NumberOverflow { at, field: .Mtime }
+    if b.len() == 0 { fail bad }
+    let negative = b[0] == '-'
+    let start: u64 = if negative || b[0] == '+' { 1 } else { 0 }
+    let n: u64 = b.len
+    let end: u64 = start
+    let mag: u64 = 0u64
+    let ilim: u64 = if n - start > 19u64 { start + 19u64 } else { n }
+    while end < ilim && b[end] != '.' {
+        let c: u8 = b[end]
+        if c < '0' || c > '9' { fail bad }
+        mag = mag * 10u64 + (c - '0').to_u64()
+        end += 1u64
+    }
+    if end == start { fail bad }
+    if end < n && b[end] != '.' {
+        while end < n && b[end] != '.' { end += 1u64 }
+        mag = parse_decimal_u64(b[start..end], at, .Mtime)?
+    }
+    let limit: u64 = 9_223_372_036_854_775_808
+    if mag > limit || (mag == limit && !negative) { fail overflow }
+    let fraction: u32 = 0
+    if end < b.len() {
+        if end + 1 == b.len() { fail bad }
+        let round_up: bool = false
+        let fstart: u64 = end + 1u64
+        let fi: u64 = 0u64
+        while fstart + fi < n {
+            let c: u8 = b[fstart + fi]
+            if c < '0' || c > '9' { fail bad }
+            let digit: u32 = (c - '0').to_u32()
+            if fi < 9u64 {
+                fraction += POW10_NSEC[fi] * digit
+            } else if digit != 0u32 {
+                round_up = true
+            }
+            fi += 1u64
+        }
+        if negative && round_up { fraction += 1 }
+    }
+    if !negative { return Timestamp { sec: mag.to_i64(), nsec: fraction } }
+    if mag == limit {
+        if fraction != 0 { fail overflow }
+        return Timestamp { sec: std.i64.MIN }
+    }
+    let sec: i64 = 0 - mag.to_i64()
+    if fraction == 0 { Timestamp { sec } } else { Timestamp { sec: sec - 1, nsec: NANOS - fraction } }
+}

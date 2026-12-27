@@ -1,0 +1,873 @@
+/// Dialect-neutral composable `Query`, Tier 1 `QueryBuilder` protocol (`begin`/`lit`/`val`/
+/// `finish`), `Param` trait, fragment helpers (`frag`, `ident`, `list`, `bind`), and
+/// lightweight prepared-statement handles (`Stmt`, `Query.prepare`).
+namespace sql;
+
+@derive(Eq, Show)
+priv enum QueryHole {
+    Val { cut: u64, val: Val },
+    Ident { cut: u64, name: str },
+    GuardStart { cut: u64 },
+    GuardEnd { cut: u64 },
+}
+
+@inline
+priv fn hole_cut(h: QueryHole) -> u64 {
+    match h {
+        QueryHole.Val { cut, .. } | QueryHole.Ident { cut, .. } => cut,
+        QueryHole.GuardStart { cut } | QueryHole.GuardEnd { cut } => cut,
+    }
+}
+
+@inline
+priv fn clone_hole_at(h: QueryHole, cut: u64) -> QueryHole {
+    match h {
+        QueryHole.Val { val, .. } => QueryHole.Val { cut, val: clone_val_fast(val) },
+        QueryHole.Ident { name, .. } => QueryHole.Ident { cut, name: name.clone() },
+        QueryHole.GuardStart { .. } => QueryHole.GuardStart { cut },
+        QueryHole.GuardEnd { .. } => QueryHole.GuardEnd { cut },
+    }
+}
+
+/// Dialect-neutral parameterized SQL query or composable fragment.
+///
+/// Stores literal SQL bytes in a single buffer alongside `holes` sorted by non-decreasing byte
+/// offset `cut`, marking where each bound parameter or deferred identifier sits. `holes` also
+/// carries private `GuardStart`/`GuardEnd` delimiter markers emitted by clause combinators.
+/// Keeping all hole kinds in one sequence preserves their exact relative order even when adjacent
+/// at the same byte offset. Because neither placeholder syntax nor identifier quotes are committed
+/// during construction, the same `Query` can be rendered for any `Dialect` (`?` on SQLite/MySQL,
+/// `$1`, `$2`, ... on PostgreSQL/DuckDB; backticks on MySQL, double quotes elsewhere) and spliced
+/// inside an outer `QueryBuilder` without altering literal text (including `?` inside SQL string
+/// literals).
+///
+/// Building via `begin`/`lit`/`val`/`finish` is infallible so helpers can return `Query` without
+/// `?`. The first encoding or validation failure (such as `u64 > std.i64.MAX`, an empty `list`, or
+/// an invalid `ident`) is recorded in `err`, turns subsequent appends into no-ops, propagates
+/// when embedded in another query, and is returned by `build` and every execution helper.
+/// Derived `Eq` and `Show` include the private `prepare` and `static_shape` fields
+/// (with `static_shape` normalized to `true` on errored queries), and also distinguish queries
+/// with private guard markers (e.g. `and_all([frag("a = 1"), frag("b = 2")]) !=
+/// frag("(a = 1) AND (b = 2)")`).
+@derive(Eq, Show)
+pub struct Query {
+    priv sql: str,
+    priv holes: Vec<QueryHole>,
+    priv param_count: u64,
+    priv err: Option<Error>,
+    priv prepare: PrepareMode = PrepareMode.Auto,
+    priv static_shape: bool = true,
+}
+
+/// Incremental builder backing the Tier 1 tagged-string protocol (`begin`/`lit`/`val`/`finish`).
+/// Consume with `finish` to produce a dialect-neutral `Query` without cloning.
+pub struct QueryBuilder {
+    priv sql: str,
+    priv holes: Vec<QueryHole>,
+    priv param_count: u64,
+    priv err: Option<Error>,
+    priv static_shape: bool,
+}
+
+@inline
+priv fn query_from_parts(
+    move sql: str,
+    move holes: Vec<QueryHole>,
+    param_count: u64,
+    err: Option<Error>,
+    static_shape: bool,
+) -> Query {
+    let is_static: bool = if err is Option.Some { .. } { true } else { static_shape }
+    Query { sql, holes, param_count, err, prepare: PrepareMode.Auto, static_shape: is_static }
+}
+
+@inline
+priv fn query_err(err: Error) -> Query {
+    Query { sql: "", holes: Vec.new<QueryHole>(), param_count: 0u64, err: Option.Some(err), prepare: PrepareMode.Auto, static_shape: true }
+}
+
+@inline
+priv fn dynamic_frag(s: str) -> Query {
+    query_from_parts(s.clone(), Vec.new<QueryHole>(), 0u64, Option<Error>.None, false)
+}
+
+@inline
+priv fn query_deferred_err(q: Query) -> Option<Error> { q.err }
+
+/// Pure value or fragment accepted by `QueryBuilder.val` (the interpolation holes of `sql"..."`).
+///
+/// Encoding or validation failures are recorded on `b` via `QueryBuilder.push_to_val` or
+/// `QueryBuilder.record_error` and surfaced when the finished `Query` is built or executed.
+///
+/// Implemented for all built-in `ToVal` types (`bool`, `i8`–`i64`, `u8`–`u64`, `f32`, `f64`,
+/// `str`, `Vec<u8>` as a single BLOB, `Val`), `Option<T: ToVal>`, and `Query` (for splicing
+/// nested fragments, `frag`, `unsafe_raw`, `ident`, `list`, and `bind`). Because Blood forbids blanket
+/// `impl<T: ToVal> Param for T`, custom `ToVal` types can either implement `Param` in one
+/// line delegating to `b.push_to_val(x)` or pass `sql.bind(x)`. For borrowed `view str` slices,
+/// pass `slice.to_owned()` (matching `ToVal` and `sql.text`).
+pub trait Param {
+    fn write_sql(x: Self, mut b: QueryBuilder) from {}
+}
+
+/// Pure SQL column reference accepted in the column position of clause helpers (`eq`, `ne`, `lt`,
+/// `le`, `gt`, `ge`, `like`, `is_null`, `is_not_null`, `assign`, `in_list`, `not_in_list`,
+/// `order`, `asc`, and `desc`).
+///
+/// Implemented only for `Query` (such as `sql.ident`, `sql.frag`, or `Col.of`) and `Col<T>` — not
+/// for scalar `ToVal` types such as `str` or `i64` — so passing a bare string like
+/// `sql.eq("status", x)` is rejected at compile time instead of compiling to `? = ?`.
+/// Validation failures are recorded on `b` via `QueryBuilder.push_ident`, `QueryBuilder.push_query`,
+/// or `QueryBuilder.record_error`.
+pub trait Column {
+    fn write_col(x: Self, mut b: QueryBuilder) from {}
+}
+
+/// Maximum upfront parameter-slot reservation honored by `sql.begin`.
+priv const MAX_HINT_HOLES: u64 = 4_096u64
+
+/// Maximum upfront SQL byte-buffer reservation honored by `sql.begin`.
+priv const MAX_HINT_BYTES: u64 = 65_536u64
+
+/// Start building a parameterized `Query` with upfront capacity for `holes` bound slots and
+/// `static_bytes` UTF-8 bytes of literal SQL text; initial capacity hints are clamped (to
+/// 4,096 holes and 64 KiB) and the builder still grows as needed.
+///
+/// Marked `@interpolator` so `sql"..."` and `sql"""..."""` tagged strings lower directly into
+/// `sql.begin`, `QueryBuilder.lit`, `QueryBuilder.val`, and `QueryBuilder.finish`.
+@interpolator
+@inline
+pub fn begin(holes: u64, static_bytes: u64) -> QueryBuilder {
+    let cap_holes: u64 = if holes > MAX_HINT_HOLES { MAX_HINT_HOLES } else { holes }
+    let cap_bytes: u64 = if static_bytes > MAX_HINT_BYTES { MAX_HINT_BYTES } else { static_bytes }
+    QueryBuilder {
+        sql: str_reserve_heap(cap_bytes),
+        holes: Vec.with_capacity<QueryHole>(cap_holes),
+        param_count: 0u64,
+        err: Option<Error>.None,
+        static_shape: true,
+    }
+}
+
+/// Append a trusted literal SQL chunk `s` to `b`.
+/// Empty chunks are accepted as a no-op (the Tier 1 lowering emits all `n + 1` alternating
+/// literal chunks, including empty ones). Ignored once `b` holds a deferred error.
+@inline
+pub fn QueryBuilder.lit(mut b: QueryBuilder, s: str) {
+    if b.err is Option.Some { .. } { return }
+    if s.len() > 0u64 {
+        std.text.push(mut b.sql, s)
+    }
+}
+
+/// Append one interpolated argument `x` to `b` via its `Param` implementation.
+/// Takes `x` by read (`Convention.Read`) to match the Tier 1 lowering contract.
+/// Ignored once `b` holds a deferred error.
+@inline
+pub fn QueryBuilder.val<T: Param>(mut b: QueryBuilder, x: T) {
+    if b.err is Option.Some { .. } { return }
+    Param.write_sql(x, mut b)
+}
+
+/// Append one column expression `x` to `b` via its `Column` implementation.
+/// Ignored once `b` holds a deferred error.
+@inline
+pub fn QueryBuilder.col<C: Column>(mut b: QueryBuilder, x: C) {
+    if b.err is Option.Some { .. } { return }
+    Column.write_col(x, mut b)
+}
+
+/// Append a pre-built `Val` as a single bound parameter slot without cloning.
+/// Ignored once `b` holds a deferred error.
+@inline
+pub fn QueryBuilder.push_val(mut b: QueryBuilder, move v: Val) {
+    if b.err is Option.Some { .. } { return }
+    b.holes.push(QueryHole.Val { cut: b.sql.len(), val: move v })
+    b.param_count += 1u64
+}
+
+/// Validate `name` with `validate_ident` and append a dialect-deferred SQL identifier slot
+/// without clearing `static_shape`. Used by schema-derived helpers (`Col`, `sql.internal.table_ident`,
+/// `sql.internal.table_cols`, `sql.internal.table_cols_as`) so typed table/column references still auto-cache.
+priv fn builder_push_static_ident(mut b: QueryBuilder, name: view str) {
+    if b.err is Option.Some { .. } { return }
+    if !is_valid_ident(name) {
+        b.err = Option.Some(Error.Usage)
+        return
+    }
+    b.holes.push(QueryHole.Ident { cut: b.sql.len(), name: name.to_owned() })
+}
+
+/// Validate `name` with `validate_ident` and append a dialect-deferred SQL identifier slot
+/// (emitted with backticks on MySQL and double quotes on SQLite, PostgreSQL, and DuckDB by
+/// `Query.build`). Does not increment `param_count`. Marks the builder as dynamic-shape so
+/// execution skips automatic prepared-statement caching unless `with_prepare(PrepareMode.Always)`
+/// is set. Records `Error.Usage` (and ignores subsequent appends) if invalid.
+pub fn QueryBuilder.push_ident(mut b: QueryBuilder, name: str) {
+    if b.err is Option.Some { .. } { return }
+    builder_push_static_ident(mut b, name)
+    if b.err is Option.None {
+        b.static_shape = false
+    }
+}
+
+@inline
+priv fn builder_mark_dynamic(mut b: QueryBuilder) {
+    if b.err is Option.None {
+        b.static_shape = false
+    }
+}
+
+priv fn builder_mark_guard_start(mut b: QueryBuilder) {
+    if b.err is Option.Some { .. } { return }
+    b.holes.push(QueryHole.GuardStart { cut: b.sql.len() })
+}
+
+priv fn builder_mark_guard_end(mut b: QueryBuilder) {
+    if b.err is Option.Some { .. } { return }
+    b.holes.push(QueryHole.GuardEnd { cut: b.sql.len() })
+}
+
+/// Encode `x` via `ToVal` and append it as a single bound parameter slot.
+/// Records the `Error` (and ignores subsequent appends) if encoding fails.
+@inline
+pub fn QueryBuilder.push_to_val<T: ToVal>(mut b: QueryBuilder, x: T) {
+    if b.err is Option.Some { .. } { return }
+    match (try ToVal.to_val(x)) {
+        Result.Ok { value } => {
+            b.holes.push(QueryHole.Val { cut: b.sql.len(), val: move value })
+            b.param_count += 1u64
+        },
+        Result.Err { error } => {
+            b.err = Option.Some(error)
+        },
+    }
+}
+
+/// Splice a dialect-neutral `Query` fragment directly into `b` without altering literal text or
+/// rewriting placeholders, rebasing both bound-parameter and deferred-identifier cuts by `b`'s
+/// current byte length. Propagates any deferred error from `q` (preserving the first error on
+/// `b`) and verifies combined byte-length and cut invariants before mutating `b`. Statement
+/// metadata (`prepare`) on `q` is not copied into `b`, so composing fragments resets
+/// the resulting query to `PrepareMode.Auto` unless set on the final `Query`.
+/// Dynamic shape propagates (`b.static_shape = b.static_shape && q.static_shape`).
+pub fn QueryBuilder.push_query(mut b: QueryBuilder, q: Query) {
+    if b.err is Option.Some { .. } { return }
+    if q.err is Option.Some(e) {
+        b.err = Option.Some(e)
+        return
+    }
+    let n: u64 = q.holes.len()
+    let base: u64 = b.sql.len()
+    let sub_len: u64 = q.sql.len()
+    if sub_len > U64_MAX - base { b.err = Option.Some(Error.Usage); return }
+    let prev: u64 = 0u64
+    for i in 0u64..n {
+        let c: u64 = hole_cut(q.holes[i])
+        if c < prev || c > sub_len { b.err = Option.Some(Error.Usage); return }
+        prev = c
+    }
+    if !q.static_shape { b.static_shape = false }
+    if sub_len > 0u64 { std.text.push(mut b.sql, q.sql) }
+    if n > 0u64 {
+        b.holes.reserve(n)
+        for i in 0u64..n {
+            let c: u64 = base + hole_cut(q.holes[i])
+            if q.holes[i] is QueryHole.Val { .. } { b.param_count += 1u64 }
+            b.holes.push(clone_hole_at(q.holes[i], c))
+        }
+    }
+}
+
+/// Record the first deferred `Error` on `b`; subsequent appends and errors are ignored.
+@inline
+pub fn QueryBuilder.record_error(mut b: QueryBuilder, err: Error) {
+    if b.err is Option.None {
+        b.err = Option.Some(err)
+    }
+}
+
+/// Consume `b` and return the completed dialect-neutral `Query` without cloning.
+/// Any deferred error recorded on `b` is preserved and surfaced by `Query.build` and runners.
+@inline
+pub fn QueryBuilder.finish(move b: QueryBuilder) -> Query {
+    let QueryBuilder { sql, holes, param_count, err, static_shape } = move b
+    query_from_parts(move sql, move holes, param_count, err, static_shape)
+}
+
+impl Param for bool {
+    @inline fn write_sql(x: bool, mut b: QueryBuilder) { b.push_val(Val.Bool(x)) }
+}
+
+impl Param for i8 {
+    @inline fn write_sql(x: i8, mut b: QueryBuilder) { b.push_val(Val.Int(x.to_i64())) }
+}
+
+impl Param for i16 {
+    @inline fn write_sql(x: i16, mut b: QueryBuilder) { b.push_val(Val.Int(x.to_i64())) }
+}
+
+impl Param for i32 {
+    @inline fn write_sql(x: i32, mut b: QueryBuilder) { b.push_val(Val.Int(x.to_i64())) }
+}
+
+impl Param for i64 {
+    @inline fn write_sql(x: i64, mut b: QueryBuilder) { b.push_val(Val.Int(x)) }
+}
+
+impl Param for u8 {
+    @inline fn write_sql(x: u8, mut b: QueryBuilder) { b.push_val(Val.Int(x.to_i64())) }
+}
+
+impl Param for u16 {
+    @inline fn write_sql(x: u16, mut b: QueryBuilder) { b.push_val(Val.Int(x.to_i64())) }
+}
+
+impl Param for u32 {
+    @inline fn write_sql(x: u32, mut b: QueryBuilder) { b.push_val(Val.Int(x.to_i64())) }
+}
+
+impl Param for u64 {
+    @inline fn write_sql(x: u64, mut b: QueryBuilder) { b.push_to_val(x) }
+}
+
+impl Param for f32 {
+    @inline fn write_sql(x: f32, mut b: QueryBuilder) { b.push_val(Val.Real(x.to_f64())) }
+}
+
+impl Param for f64 {
+    @inline fn write_sql(x: f64, mut b: QueryBuilder) { b.push_val(Val.Real(x)) }
+}
+
+impl Param for str {
+    @inline fn write_sql(x: str, mut b: QueryBuilder) { b.push_val(Val.Text(x.clone())) }
+}
+
+impl Param for Vec<u8> {
+    fn write_sql(x: Vec<u8>, mut b: QueryBuilder) { b.push_val(Val.Bytes(x.clone())) }
+}
+
+impl Param for Val {
+    fn write_sql(x: Val, mut b: QueryBuilder) { b.push_val(x.clone()) }
+}
+
+impl<T: ToVal> Param for Option<T> {
+    fn write_sql(x: Option<T>, mut b: QueryBuilder) {
+        match x {
+            Option.None => b.push_val(Val.Null),
+            Option.Some { value } => b.push_to_val(value),
+        }
+    }
+}
+
+impl Param for Query {
+    fn write_sql(x: Query, mut b: QueryBuilder) { b.push_query(x) }
+}
+
+impl Column for Query {
+    fn write_col(x: Query, mut b: QueryBuilder) { b.push_query(x) }
+}
+
+/// Wrap a trusted static SQL fragment with zero bound parameters as a `Query`.
+/// Keeps static shape so the enclosing query auto-caches under `PrepareMode.Auto`; pass fixed
+/// literals rather than unbounded runtime strings (use `unsafe_raw` for dynamic allowlisted
+/// tokens or `ident` for identifiers).
+@inline
+pub fn frag(s: str) -> Query {
+    query_from_parts(s.clone(), Vec.new<QueryHole>(), 0u64, Option<Error>.None, true)
+}
+
+priv fn ident_with_shape(name: str, static_shape: bool) -> Query from {} {
+    if !is_valid_ident(name) {
+        return query_err(Error.Usage)
+    }
+    query_from_parts("", [QueryHole.Ident { cut: 0u64, name: name.clone() }], 0u64, Option<Error>.None, static_shape)
+}
+
+/// Build a validated SQL identifier fragment whose quote delimiter is chosen when `Query.build`
+/// runs (backticks on `Dialect.Mysql`, double quotes on SQLite, PostgreSQL, and DuckDB).
+/// Reuses `validate_ident` eagerly; invalid identifiers record `Error.Usage` on the returned
+/// `Query`. Counts as non-empty (`is_empty() == false`) with `param_count() == 0`.
+/// Treated as dynamic-shape so execution skips automatic prepared-statement caching unless
+/// `with_prepare(PrepareMode.Always)` is set.
+pub fn ident(name: str) -> Query {
+    ident_with_shape(name, false)
+}
+
+/// Encode a non-empty slice as a parenthesized bound-parameter list (`(?, ...)` on SQLite,
+/// `($k, ...)` on PostgreSQL) for `IN` clauses.
+///
+/// Records `Error.Usage` when `xs` is empty (avoids invalid `IN ()` and prevents silently
+/// inverting `NOT IN` via `1 = 0`). Kept as an explicit helper so `Vec<u8>` stays unambiguously
+/// a single `Val.Bytes` BLOB parameter. Treated as dynamic-shape so variable-length lists skip
+/// automatic prepared-statement caching unless `with_prepare(PrepareMode.Always)` is set.
+pub fn list<T: ToVal>(xs: [T]) -> Query {
+    let n: u64 = xs.len()
+    if n == 0u64 || n > U64_MAX / 2u64 {
+        return query_err(Error.Usage)
+    }
+    let b: QueryBuilder = begin(n, n * 2u64)
+    b.lit("(")
+    for i in 0u64..n {
+        if i > 0u64 { b.lit(", ") }
+        b.push_to_val(xs[i])
+        if b.err is Option.Some { .. } { return b.finish() }
+    }
+    b.lit(")")
+    builder_mark_dynamic(mut b)
+    b.finish()
+}
+
+/// Encode any `ToVal` value (such as a user-defined enum or newtype without a `Param` impl)
+/// as a single-parameter `Query` fragment. Encoding errors are deferred on the returned `Query`.
+@inline
+pub fn bind<T: ToVal>(x: T) -> Query {
+    let b: QueryBuilder = begin(1u64, 0u64)
+    b.push_to_val(x)
+    b.finish()
+}
+
+/// Return `q` tagged with the prepared-statement strategy `mode` for `Db.run`, `Batch`, and
+/// `Query.prepare`. Passing `PrepareMode.Never` forces uncached execution (`stmt_id = 0`),
+/// `PrepareMode.Always` caches even dynamic-shape queries, and `PrepareMode.Auto` (default) caches
+/// only static-shape queries. Preserves all SQL text, holes, shape flag, and any deferred error
+/// without cloning.
+@inline
+pub fn Query.with_prepare(move q: Query, mode: PrepareMode) -> Query {
+    let Query { sql, holes, param_count, err, prepare: _, static_shape } = move q
+    Query { sql, holes, param_count, err, prepare: mode, static_shape }
+}
+
+/// Return the prepared-statement strategy attached to `q` (`PrepareMode.Auto` by default).
+@inline
+pub fn Query.prepare_mode(q: Query) -> PrepareMode { q.prepare }
+
+/// True when `q` holds no deferred encoding or validation error.
+@inline
+pub fn Query.is_ok(q: Query) -> bool { q.err is Option.None }
+
+/// Number of bound value parameters in `q`, excluding deferred identifier slots (`0` when `q`
+/// holds a deferred error).
+@inline
+pub fn Query.param_count(q: Query) -> u64 {
+    if q.err is Option.Some { .. } { 0u64 } else { q.param_count }
+}
+
+/// True when `q` has no literal SQL text, no holes (no bound parameters or deferred identifiers;
+/// clause-joiner guard markers are emitted only when at least two non-empty parts remain), and no
+/// deferred error.
+@inline
+pub fn Query.is_empty(q: Query) -> bool {
+    q.sql.len() == 0u64 && q.holes.len() == 0u64 && q.err is Option.None
+}
+
+priv fn query_has_value_or_ident(q: Query) -> bool {
+    if q.param_count > 0u64 { return true }
+    let n: u64 = q.holes.len()
+    for i in 0u64..n {
+        if q.holes[i] is QueryHole.Ident { .. } { return true }
+    }
+    false
+}
+
+priv fn guard_scan_enter(mut s: GuardScan, buf: str) fails { Error } {
+    guard_scan_advance(mut s, buf)
+    if s.depth == U64_MAX { fail Error.Usage }
+    s.depth += 1u64
+}
+
+priv fn peek_next_rendered_byte(q: Query, hole_idx: u64, cut: u64, dialect: Dialect, mut cursor: u64) -> (bool, u8) {
+    let n: u64 = q.holes.len()
+    if cursor <= hole_idx { cursor = hole_idx + 1u64 }
+    while cursor < n {
+        if hole_cut(q.holes[cursor]) > cut { break }
+        match q.holes[cursor] {
+            QueryHole.Val { .. } => {
+                let ph: u8 = match dialect {
+                    .Postgres | .Duckdb => 36u8,
+                    .Sqlite | .Mysql => 63u8,
+                }
+                return (true, ph)
+            },
+            QueryHole.Ident { .. } => {
+                let qc: u8 = if dialect is Dialect.Mysql { 96u8 } else { 34u8 }
+                return (true, qc)
+            },
+            QueryHole.GuardStart { .. } | QueryHole.GuardEnd { .. } => cursor += 1u64,
+        }
+    }
+    if cut < q.sql.len() { (true, std.text.byte(q.sql, cut)) } else { (false, 0u8) }
+}
+
+priv fn guard_scan_leave(
+    mut s: GuardScan,
+    mut buf: str,
+    q: Query,
+    hole_idx: u64,
+    cut: u64,
+    dialect: Dialect,
+    mut peek_cursor: u64,
+) fails { Error } {
+    if s.depth == 0u64 { fail Error.Usage }
+    guard_scan_advance(mut s, buf)
+    let closing: u64 = s.depth
+    s.depth -= 1u64
+    let mode: GuardLexMode = s.mode
+    match mode {
+        GuardLexMode.LineComment { depth, .. } => {
+            if depth >= closing {
+                std.text.push(mut buf, "\n")
+                s.pos = buf.len()
+                guard_scan_end_line_comment(mut s)
+            }
+        },
+        GuardLexMode.MysqlDash2 { at, depth } => {
+            let (has_next, next_b) = peek_next_rendered_byte(q, hole_idx, cut, dialect, mut peek_cursor)
+            if !has_next || is_mysql_dash_follow(next_b) {
+                if depth >= closing {
+                    std.text.push(mut buf, "\n")
+                    s.pos = buf.len()
+                    s.mode = GuardLexMode.Plain
+                    s.prev_pg_ident = false
+                    s.prev_esc_e = false
+                } else {
+                    s.mode = GuardLexMode.LineComment { stop_on_cr: s.syn.stop_on_cr, at, depth }
+                }
+            }
+        },
+        GuardLexMode.Quote { quote, esc, pending_q, at, depth, .. } => {
+            if pending_q {
+                let (has_next, next_b) = peek_next_rendered_byte(q, hole_idx, cut, dialect, mut peek_cursor)
+                if !(has_next && next_b == quote) {
+                    guard_scan_close_quote(mut s, quote, esc)
+                } else if depth >= closing {
+                    fail Error.Syntax { at: at - s.base }
+                }
+            } else if depth >= closing {
+                fail Error.Syntax { at: at - s.base }
+            }
+        },
+        GuardLexMode.Bracket { at, depth }
+        | GuardLexMode.BlockComment { at, depth, .. }
+        | GuardLexMode.DollarQuote { at, depth, .. } => {
+            if depth >= closing { fail Error.Syntax { at: at - s.base } }
+        },
+        _ => (),
+    }
+}
+
+/// Render `q` into a dialect-native `(sql, params)` pair without consuming `q`.
+/// Emits `?` for `Dialect.Sqlite`/`Dialect.Mysql` and 1-based monotonic `$1`, `$2`, ... for
+/// `Dialect.Postgres`/`Dialect.Duckdb`, and quotes deferred identifiers with backticks on
+/// `Dialect.Mysql` and double quotes elsewhere, with checked 1-based `u64` placeholder numbering.
+/// Identifier slots do not increment placeholder indices or append to `params`.
+/// Literal text (including `?` inside SQL string literals) is copied verbatim. Clause-joiner
+/// delimiter guards (from `and_all`, `or_all`, `where_all`, `where_any`, `set_all`,
+/// `order_by`, `join_queries`) are checked incrementally under `dialect` during rendering,
+/// inserting `"\n"` after an unterminated trailing line comment before `)` or `sep` and failing
+/// with `Error.Syntax { at }` (0-based byte offset in the rendered SQL string) on an unclosed
+/// literal, identifier, dollar-quote, or block comment. Because lexical state is scanned
+/// incrementally from the start of the rendered SQL, preceding outer quotes/comments and tokens
+/// split across adjacent parts (`--`, `/*`, `$tag$`, `E'...'`, doubled quotes) are tracked
+/// accurately, and an inner guard does not inject `"\n"` inside a line comment opened in an
+/// enclosing guard or unguarded prefix. Fails with any deferred error recorded on `q`.
+pub fn Query.build(q: Query, dialect: Dialect) -> (str, Vec<Val>) fails { Error } {
+    if q.err is Option.Some(e) { fail e }
+    let n: u64 = q.holes.len()
+    if q.param_count > n { fail Error.Usage }
+    if n == 0u64 { return (q.sql.clone(), Vec.new<Val>()) }
+    let val_n: u64 = q.param_count
+    let sql_len: u64 = q.sql.len()
+    let extra: u64 = placeholder_bytes_range(dialect, 1u64, val_n)
+    if val_n < n {
+        for i in 0u64..n {
+            match q.holes[i] {
+                QueryHole.Ident { name, .. } => {
+                    extra = sat_add_u64(extra, sat_add_u64(name.len(), 2u64))
+                },
+                QueryHole.GuardEnd { .. } => extra = sat_add_u64(extra, 1u64),
+                _ => {},
+            }
+        }
+    }
+    let buf: str = str_reserve_heap(sat_add_u64(sql_len, extra))
+    let args: Vec<Val> = Vec.with_capacity<Val>(val_n)
+    let prev: u64 = 0u64
+    let idx: u64 = 1u64
+    let scan: GuardScan = guard_scan_new(dialect, 0u64)
+    let peek_cursor: u64 = 0u64
+    for i in 0u64..n {
+        let cut: u64 = hole_cut(q.holes[i])
+        if cut < prev || cut > sql_len { fail Error.Usage }
+        if cut > prev { push_str_slice(mut buf, q.sql, prev, cut) }
+        match q.holes[i] {
+            QueryHole.Val { val, .. } => {
+                if idx == 0u64 { fail Error.Usage }
+                push_placeholder(dialect, mut buf, idx)
+                idx = if idx == U64_MAX { 0u64 } else { idx + 1u64 }
+                args.push(clone_val_fast(val))
+            },
+            QueryHole.Ident { name, .. } => push_ident_raw(dialect, mut buf, name),
+            QueryHole.GuardStart { .. } => guard_scan_enter(mut scan, buf)?,
+            QueryHole.GuardEnd { .. } => guard_scan_leave(mut scan, mut buf, q, i, cut, dialect, mut peek_cursor)?,
+        }
+        prev = cut
+    }
+    if sql_len > prev { push_str_slice(mut buf, q.sql, prev, sql_len) }
+    if scan.depth != 0u64 { fail Error.Usage }
+    (buf, args)
+}
+
+/// Render `q` directly into an existing `QueryBuf`, continuing its 1-based placeholder index.
+/// Guard scanning starts fresh at `frag_start` (ignoring prior `qb.buf` bytes; safe because
+/// `qb_push_wheres` precedes it with `' '` or `'('`) and reports `Error.Syntax { at }` relative to
+/// the rendered fragment.
+priv fn qb_push_query(mut qb: QueryBuf, q: Query) fails { Error } {
+    if q.err is Option.Some(e) { fail e }
+    let n: u64 = q.holes.len()
+    if q.param_count > n { fail Error.Usage }
+    let sql_len: u64 = q.sql.len()
+    if n == 0u64 {
+        if sql_len > 0u64 { std.text.push(mut qb.buf, q.sql) }
+        return
+    }
+    let prev: u64 = 0u64
+    let frag_start: u64 = qb.buf.len()
+    let scan: GuardScan = guard_scan_new(qb.dialect, frag_start)
+    let peek_cursor: u64 = 0u64
+    for i in 0u64..n {
+        let cut: u64 = hole_cut(q.holes[i])
+        if cut < prev || cut > sql_len { fail Error.Usage }
+        if cut > prev { push_str_slice(mut qb.buf, q.sql, prev, cut) }
+        match q.holes[i] {
+            QueryHole.Val { val, .. } => qb_push_val(mut qb, clone_val_fast(val))?,
+            QueryHole.Ident { name, .. } => push_ident_raw(qb.dialect, mut qb.buf, name),
+            QueryHole.GuardStart { .. } => guard_scan_enter(mut scan, qb.buf)?,
+            QueryHole.GuardEnd { .. } => guard_scan_leave(mut scan, mut qb.buf, q, i, cut, qb.dialect, mut peek_cursor)?,
+        }
+        prev = cut
+    }
+    if sql_len > prev { push_str_slice(mut qb.buf, q.sql, prev, sql_len) }
+    if scan.depth != 0u64 { fail Error.Usage }
+}
+
+priv fn Query.build_for_db(q: Query) -> (str, Vec<Val>) needs { Db } fails { Error } {
+    if q.err is Option.Some(e) { fail e }
+    q.build(Db.dialect())?
+}
+
+/// Resolve the statement identifier to pass to `Db` for `q` and its rendered `built_sql`.
+/// `PrepareMode.Never` always resolves to `0` (uncached); `PrepareMode.Always` returns a
+/// deterministic non-zero wyhash digest for any shape; `PrepareMode.Auto` hashes static-shape
+/// queries and returns `0` for dynamic-shape queries (`ident`, `push_ident`, `list`, `in_list`,
+/// `not_in_list`, `unsafe_raw`, or anything splicing them).
+@inline
+priv fn query_effective_stmt_id(q: Query, built_sql: str) -> u64 {
+    match q.prepare {
+        PrepareMode.Never => 0u64,
+        PrepareMode.Always => stmt_id_for_sql(built_sql),
+        PrepareMode.Auto => if q.static_shape { stmt_id_for_sql(built_sql) } else { 0u64 },
+    }
+}
+
+priv fn query_run_exec(tx: TxScope, q: Query) -> i64 needs { Db } fails { Error } {
+    let (s, params) = q.build_for_db()?
+    let stmt_id: u64 = query_effective_stmt_id(q, s)
+    db_run_exec(tx, s, params.view_of(), stmt_id)?
+}
+
+priv fn query_run_rows(tx: TxScope, kind: BatchKind, q: Query) -> Rows needs { Db } fails { Error } {
+    let (s, params) = q.build_for_db()?
+    let stmt_id: u64 = query_effective_stmt_id(q, s)
+    db_run_rows(tx, kind, s, params.view_of(), stmt_id)?
+}
+
+/// Build `q` for `Db.dialect()` and execute it via `Db.run(TxScope.Auto, BatchKind.Exec, ...)`,
+/// returning the affected row count. Forwards `query_effective_stmt_id` (`0` for `PrepareMode.Never`
+/// or `PrepareMode.Auto` on dynamic-shape queries). Fails immediately without calling `Db` on deferred error.
+pub fn Query.exec(q: Query) -> i64 needs { Db } fails { Error } {
+    query_run_exec(TxScope.Auto, q)?
+}
+
+/// Build `q` for `Db.dialect()`, execute it, and decode every row into `T`.
+/// Fails immediately without calling `Db` if `q` holds a deferred error.
+pub fn Query.query_as<T: Row>(q: Query) -> Vec<T> needs { Db } fails { Error } {
+    let rows: Rows = query_run_rows(TxScope.Auto, BatchKind.Query, q)?
+    decode_rows_all<T>(rows)?
+}
+
+/// Build `q` for `Db.dialect()`, execute it, and decode the single returned row into `T`.
+/// Fails immediately without calling `Db` if `q` holds a deferred error.
+pub fn Query.query_one<T: Row>(q: Query) -> T needs { Db } fails { Error } {
+    let rows: Rows = query_run_rows(TxScope.Auto, BatchKind.Query, q)?
+    decode_rows_one<T>(rows)?
+}
+
+/// Build `q` for `Db.dialect()`, execute it, and decode at most one returned row into `T`.
+/// Fails immediately without calling `Db` if `q` holds a deferred error.
+pub fn Query.query_opt<T: Row>(q: Query) -> Option<T> needs { Db } fails { Error } {
+    let rows: Rows = query_run_rows(TxScope.Auto, BatchKind.Query, q)?
+    decode_rows_opt<T>(rows)?
+}
+
+/// Build `q` for `Db.dialect()`, execute it, and decode the single cell into `T`.
+/// Expects exactly one row and one column (accepting empty `Rows.columns` metadata and rejecting
+/// `columns.len() > 1`, matching `sql.scalar`). Fails with `Error.NotFound` on 0 rows and
+/// `Error.Decode` on more than 1 row, !=1 column, or a `FromVal` decode error.
+pub fn Query.scalar<T: FromVal>(q: Query) -> T needs { Db } fails { Error } {
+    let rows: Rows = query_run_rows(TxScope.Auto, BatchKind.Query, q)?
+    decode_scalar<T>(rows)?
+}
+
+/// Build `q` for `Db.dialect()`, execute it, and decode zero or one single-column row into `T`.
+/// Returns `None` on 0 rows or a single `NULL` cell (matching `sql.scalar_opt`), and fails with
+/// `Error.Decode` on more than 1 row, !=1 column, or a `FromVal` decode error.
+pub fn Query.scalar_opt<T: FromVal>(q: Query) -> Option<T> needs { Db } fails { Error } {
+    let rows: Rows = query_run_rows(TxScope.Auto, BatchKind.Query, q)?
+    decode_scalar_opt<T>(rows)?
+}
+
+/// Build `q` for `Db.dialect()` and execute it via `Db.run(TxScope.Auto, BatchKind.Returning, ...)`,
+/// decoding the single returned row and forwarding its effective `stmt_id`.
+/// Fails immediately without calling `Db` if `q` holds a deferred error.
+pub fn Query.returning_one<T: Row>(q: Query) -> T needs { Db } fails { Error } {
+    let rows: Rows = query_run_rows(TxScope.Auto, BatchKind.Returning, q)?
+    decode_rows_one<T>(rows)?
+}
+
+/// Build `q` for `Db.dialect()` and execute it via `Db.run(TxScope.Auto, BatchKind.Returning, ...)`,
+/// decoding at most one returned row and forwarding its effective `stmt_id`.
+/// Fails immediately without calling `Db` if `q` holds a deferred error.
+pub fn Query.returning_opt<T: Row>(q: Query) -> Option<T> needs { Db } fails { Error } {
+    let rows: Rows = query_run_rows(TxScope.Auto, BatchKind.Returning, q)?
+    decode_rows_opt<T>(rows)?
+}
+
+/// Build `q` for `Db.dialect()` and execute it via `Db.run(TxScope.Auto, BatchKind.Returning, ...)`,
+/// decoding every returned row and forwarding its effective `stmt_id`.
+/// Fails immediately without calling `Db` if `q` holds a deferred error.
+pub fn Query.returning_all<T: Row>(q: Query) -> Vec<T> needs { Db } fails { Error } {
+    let rows: Rows = query_run_rows(TxScope.Auto, BatchKind.Returning, q)?
+    decode_rows_all<T>(rows)?
+}
+
+/// Domain-separation seed shared by `Query.prepare` and statement auto-hashing
+/// (`std.hash.fnv1a(b"blood.sql.prepare.v1")`).
+priv const STMT_ID_SEED: u64 = 0xd3a7_ef8d_af91_032fu64
+
+/// Compute a deterministic, domain-separated, non-zero 64-bit statement identifier for `s`.
+/// Maps a `0` digest to `1` so `0` remains reserved for uncached / unnumbered statements.
+@inline
+priv fn stmt_id_for_sql(s: str) -> u64 {
+    let h: u64 = std.hash.wyhash(s, STMT_ID_SEED)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Lightweight reusable prepared-statement handle pairing rendered dialect-native SQL text with a
+/// resolved `stmt_id` (`0` when created from a `PrepareMode.Never` query, deterministic non-zero
+/// wyhash digest otherwise) for execution via `Db.run`.
+///
+/// Because `Db` has no `close_stmt` or `deallocate` operation — backend adapters (`sql.sqlite`,
+/// `sql.pg`) manage prepared-statement lifetimes in their per-connection LRU caches keyed by
+/// `(stmt_id, sql)` (plus parameter OIDs on PostgreSQL) — `Stmt` is a plain affine value with no
+/// `close()` method and can be reused across repeated calls and loops without cloning.
+///
+/// Inside `provide { sql.InTx(tx.id()) }`, `stmt_id` is preserved through `Db.run` (unless `0`
+/// from `PrepareMode.Never` or disabled pool-wide via `StmtCache.Off`).
+@derive(Eq, Show)
+pub struct Stmt {
+    priv sql: str,
+    priv stmt_id: u64,
+}
+
+/// Render `q` for `Db.dialect()` into a reusable `Stmt` with a deterministic non-zero `stmt_id`
+/// (or `0` when `q` has `PrepareMode.Never`). Because calling `prepare` explicitly opts into
+/// statement reuse, `PrepareMode.Auto` and `PrepareMode.Always` both hash the rendered SQL even
+/// when `q` contains dynamic-shape fragments such as `sql.ident`.
+///
+/// Fails with `q`'s deferred error, or `Error.Usage` if `q` carries already-bound parameters
+/// (`q.param_count() > 0`, since `Stmt` runners supply fresh `params` on each call), before
+/// calling `Db.dialect()`. Then delegates to `q.build(Db.dialect())`, which enforces clause-joiner
+/// delimiter guards (inserting `"\n"` after an unterminated trailing line comment before `)` or
+/// `sep`, and failing eagerly with `Error.Syntax { at }` on an unclosed literal, identifier,
+/// dollar-quote, or block comment). All other SQL syntax and emptiness are validated by the active
+/// `Db` at execution time.
+pub fn Query.prepare(q: Query) -> Stmt needs { Db } fails { Error } {
+    if q.err is Option.Some(e) { fail e }
+    if q.param_count > 0u64 { fail Error.Usage }
+    let (s, _) = q.build(Db.dialect())?
+    let id: u64 = if q.prepare is PrepareMode.Never { 0u64 } else { stmt_id_for_sql(s) }
+    Stmt { sql: s, stmt_id: id }
+}
+
+/// Return a cloned copy of the rendered SQL text stored in `st`.
+@inline
+pub fn Stmt.sql(st: Stmt) -> str { st.sql.clone() }
+
+/// Return the resolved statement identifier attached to `st` (`0` when created from a
+/// `PrepareMode.Never` query; deterministic non-zero wyhash digest otherwise).
+@inline
+pub fn Stmt.id(st: Stmt) -> u64 { st.stmt_id }
+
+/// Execute `st` with `params` via `Db.run(TxScope.Auto, BatchKind.Exec, ...)`, returning the
+/// affected row count.
+pub fn Stmt.exec(st: Stmt, params: [Val]) -> i64 needs { Db } fails { Error } {
+    db_run_exec(TxScope.Auto, st.sql, params, st.stmt_id)?
+}
+
+/// Execute `st` with `params` via `Db.run` and decode every returned row into `T`.
+pub fn Stmt.query_as<T: Row>(st: Stmt, params: [Val]) -> Vec<T> needs { Db } fails { Error } {
+    let rows: Rows = db_run_rows(TxScope.Auto, BatchKind.Query, st.sql, params, st.stmt_id)?
+    decode_rows_all<T>(rows)?
+}
+
+/// Execute `st` with `params` via `Db.run` and decode the single returned row into `T`.
+/// Fails with `Error.NotFound` on 0 rows and `Error.Decode` on more than 1 row.
+pub fn Stmt.query_one<T: Row>(st: Stmt, params: [Val]) -> T needs { Db } fails { Error } {
+    let rows: Rows = db_run_rows(TxScope.Auto, BatchKind.Query, st.sql, params, st.stmt_id)?
+    decode_rows_one<T>(rows)?
+}
+
+/// Execute `st` with `params` via `Db.run` and decode at most one returned row into `T`.
+/// Returns `None` on 0 rows and fails with `Error.Decode` on more than 1 row.
+pub fn Stmt.query_opt<T: Row>(st: Stmt, params: [Val]) -> Option<T> needs { Db } fails { Error } {
+    let rows: Rows = db_run_rows(TxScope.Auto, BatchKind.Query, st.sql, params, st.stmt_id)?
+    decode_rows_opt<T>(rows)?
+}
+
+/// Execute `st` with `params` via `Db.run` and decode the single cell into `T`.
+/// Expects exactly one row and one column (matching `sql.scalar`). Fails with `Error.NotFound`
+/// on 0 rows and `Error.Decode` on more than 1 row, !=1 column, or a `FromVal` decode error.
+pub fn Stmt.scalar<T: FromVal>(st: Stmt, params: [Val]) -> T needs { Db } fails { Error } {
+    let rows: Rows = db_run_rows(TxScope.Auto, BatchKind.Query, st.sql, params, st.stmt_id)?
+    decode_scalar<T>(rows)?
+}
+
+/// Execute `st` with `params` via `Db.run` and decode zero or one single-column row into `T`.
+/// Returns `None` on 0 rows or a single `NULL` cell (matching `sql.scalar_opt`), and fails with
+/// `Error.Decode` on more than 1 row, !=1 column, or a `FromVal` decode error.
+pub fn Stmt.scalar_opt<T: FromVal>(st: Stmt, params: [Val]) -> Option<T> needs { Db } fails { Error } {
+    let rows: Rows = db_run_rows(TxScope.Auto, BatchKind.Query, st.sql, params, st.stmt_id)?
+    decode_scalar_opt<T>(rows)?
+}
+
+/// Execute `st` with `params` via `Db.run(TxScope.Auto, BatchKind.Returning, ...)` (so
+/// `sql.ReadOnly` rejects it and `sql.sqlite` routes it to the writer, while preserving `stmt_id`),
+/// decoding the single returned row.
+pub fn Stmt.returning_one<T: Row>(st: Stmt, params: [Val]) -> T needs { Db } fails { Error } {
+    let rows: Rows = db_run_rows(TxScope.Auto, BatchKind.Returning, st.sql, params, st.stmt_id)?
+    decode_rows_one<T>(rows)?
+}
+
+/// Execute `st` with `params` via `Db.run(TxScope.Auto, BatchKind.Returning, ...)`, decoding at
+/// most one returned row.
+pub fn Stmt.returning_opt<T: Row>(st: Stmt, params: [Val]) -> Option<T> needs { Db } fails { Error } {
+    let rows: Rows = db_run_rows(TxScope.Auto, BatchKind.Returning, st.sql, params, st.stmt_id)?
+    decode_rows_opt<T>(rows)?
+}
+
+/// Execute `st` with `params` via `Db.run(TxScope.Auto, BatchKind.Returning, ...)`, decoding every
+/// returned row.
+pub fn Stmt.returning_all<T: Row>(st: Stmt, params: [Val]) -> Vec<T> needs { Db } fails { Error } {
+    let rows: Rows = db_run_rows(TxScope.Auto, BatchKind.Returning, st.sql, params, st.stmt_id)?
+    decode_rows_all<T>(rows)?
+}

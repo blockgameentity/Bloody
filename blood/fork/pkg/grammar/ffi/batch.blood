@@ -1,0 +1,444 @@
+/// MatcherPeek state matching, batched accept-and-fill, and shadow-compare stepping.
+namespace grammar;
+
+priv fn make_empty_peek() -> MatcherPeek {
+    MatcherPeek {
+        grammar_h: 0u64,
+        reusable: false,
+        state: MachineState {
+            pc: 0u32,
+            sub: 0u32,
+            depth: 0u16,
+            utf8_state: 0u8,
+            terminated: false,
+            trig: 0u16,
+            esc_acc: 0u16,
+            min_rem: 0u32,
+            max_rem: 0u32,
+            cur_cnt: 0u64,
+            aux_cnt: 0u32,
+            stack_id: STACK_EMPTY,
+        },
+        stack_len: 0u8,
+        stack_hash: 0u32,
+        stack_pc: [0u32; 8],
+        stack_cnt: [0u64; 8],
+        stack_aux: [0u32; 8],
+    }
+}
+
+priv fn capture_matcher_peek(has_forks: bool, m: Matcher) -> MatcherPeek {
+    let reusable: bool = !has_forks
+        && !m.has_override_stops
+        && m.cur.trig == 0u16
+        && m.cur.depth.to_u64() <= PEEK_STACK_CAP;
+    let pk: MatcherPeek = make_empty_peek();
+    pk.grammar_h = m.grammar_h;
+    pk.reusable = reusable;
+    pk.state = m.cur;
+    if reusable && m.cur.depth > 0u16 {
+        let d: u64 = m.cur.depth.to_u64();
+        pk.stack_len = d.to_u8();
+        let cur: u64 = m.cur.stack_id.to_u64();
+        pk.stack_hash = m.arena.frames[cur].hash;
+        let i: u64 = 0u64;
+        while i < d {
+            let fr: StackFrame = m.arena.frames[cur];
+            pk.stack_pc[i] = fr.ret_pc;
+            pk.stack_cnt[i] = fr.cur_cnt;
+            pk.stack_aux[i] = fr.aux_cnt;
+            cur = fr.parent.to_u64();
+            i += 1u64;
+        };
+    };
+    pk
+}
+
+priv fn peek_matches_matcher(pk: MatcherPeek, has_forks: bool, m: Matcher) -> bool {
+    if !pk.reusable || pk.grammar_h != m.grammar_h { return false };
+    if has_forks || m.has_override_stops || m.cur.trig != 0u16 {
+        return false
+    };
+    let a: MachineState = pk.state;
+    let b: MachineState = m.cur;
+    if a.pc != b.pc || a.sub != b.sub || a.depth != b.depth || a.utf8_state != b.utf8_state || a.terminated != b.terminated || a.trig != b.trig || a.esc_acc != b.esc_acc {
+        return false
+    };
+    if a.min_rem != b.min_rem || a.max_rem != b.max_rem || a.cur_cnt != b.cur_cnt || a.aux_cnt != b.aux_cnt {
+        return false
+    };
+    let d: u64 = a.depth.to_u64();
+    if d == 0u64 { return true };
+    if d > PEEK_STACK_CAP || d != pk.stack_len.to_u64() { return false };
+    let cur: u64 = b.stack_id.to_u64();
+    if m.arena.frames[cur].hash != pk.stack_hash { return false };
+    let i: u64 = 0u64;
+    while i < d {
+        let fr: StackFrame = m.arena.frames[cur];
+        if fr.ret_pc != pk.stack_pc[i] || fr.cur_cnt != pk.stack_cnt[i] || fr.aux_cnt != pk.stack_aux[i] {
+            return false
+        };
+        cur = fr.parent.to_u64();
+        i += 1u64;
+    };
+    true
+}
+
+/// Fused batched step: validates every handle, homogeneous vocabulary, stride, buffer bounds,
+/// optional `out_accepted` length, and uniqueness of handles before advancing any matcher.
+/// Shares ONE `Shared<VocabIndex>` borrow across the batch and broadcasts identical deterministic
+/// post-step masks via a single staging row.
+///
+/// When `stop_on_reject` is `true`, stops at the first rejected token and returns `ERR_REJECTED`
+/// (earlier rows remain advanced). Otherwise steps-or-rejects every row, fills its mask, and
+/// records `1`/`0` in `out_accepted[i]` when `out_accepted.len >= bsz`.
+priv linear struct ClaimedMatcher {
+    lease: std.hot.BoxLease<MatcherEntry>,
+    entry: MatcherEntry,
+}
+
+priv fn release_claimed_matchers(move claimed: Vec<ClaimedMatcher>) {
+    for item in move claimed {
+        let ClaimedMatcher { lease, entry } = move item;
+        std.hot.box_restore<MatcherEntry>(move lease, move entry);
+    };
+}
+
+priv fn has_dup_row_indices(row_indices: [i32], bsz: u64) -> bool {
+    if bsz <= 64u64 {
+        for i in 1..bsz {
+            let ri: i32 = row_indices[i];
+            let j: u64 = 0u64;
+            while j < i {
+                if row_indices[j] == ri { return true };
+                j += 1u64;
+            };
+        };
+        return false
+    };
+    let cap: u64 = 256u64;
+    while cap < bsz * 2u64 { cap = cap << 1u64; };
+    let mask: u64 = cap - 1u64;
+    let seen: Vec<i32> = Vec.with_capacity<i32>(cap);
+    for _ in 0..cap { seen.push(-1i32); };
+    for i in 0..bsz {
+        let ri: i32 = row_indices[i];
+        let slot: u64 = (ri.to_u32().to_u64() * 2654435761u64) & mask;
+        loop {
+            let cur: i32 = seen[slot];
+            if cur == -1i32 { seen[slot] = ri; break };
+            if cur == ri { return true };
+            slot = (slot + 1u64) & mask;
+        };
+    };
+    false
+}
+
+@inline
+priv fn copy_words_within(mut buf: [u32], src_off: u64, dst_off: u64, n: u64) {
+    let blen: u64 = buf.len();
+    if n == 0u64 || src_off == dst_off || n > blen || src_off > blen - n || dst_off > blen - n { return };
+    if dst_off < src_off || dst_off - src_off >= n {
+        let w: u64 = 0u64;
+        while w < n {
+            buf[dst_off + w] = buf[src_off + w];
+            w += 1u64;
+        };
+        return
+    };
+    std.slice.copy_within<u32>(mut buf, dst_off, src_off, n);
+}
+
+priv fn impl_accept_and_fill_batch_core(
+    matcher_handles: [u64],
+    accepted_tokens: [i32],
+    row_indices: [i32],
+    indexed: bool,
+    mut out_bitmasks: [u32],
+    row_stride_words: u32,
+    stop_on_reject: bool,
+    mut out_accepted: [u8],
+) -> i32 {
+    let bsz: u64 = matcher_handles.len;
+    if bsz == 0u64 { return 0i32 };
+    let stride: u64 = row_stride_words.to_u64();
+    if stride == 0u64 { return ERR_ARGS };
+    if accepted_tokens.len > 0u64 && accepted_tokens.len < bsz {
+        return ERR_ARGS
+    };
+    if !stop_on_reject && out_accepted.len > 0u64 && out_accepted.len < bsz {
+        return ERR_ARGS
+    };
+    if indexed {
+        if row_indices.len < bsz { return ERR_ARGS };
+        let max_rows: u64 = out_bitmasks.len / stride;
+        for i in 0..bsz {
+            let ri: i32 = row_indices[i];
+            if ri < 0i32 { return ERR_ARGS };
+            let ri_u: u64 = ri.to_u32().to_u64();
+            if ri_u >= max_rows || ri_u * stride + stride > out_bitmasks.len { return ERR_ARGS };
+        };
+        if has_dup_row_indices(row_indices, bsz) { return ERR_ARGS };
+    } else if bsz > out_bitmasks.len / stride {
+        return ERR_ARGS
+    };
+
+    if bsz == 1u64 {
+        let tok: i32 = if accepted_tokens.len >= 1u64 { accepted_tokens[0] } else { -1i32 };
+        let row0: u64 = if indexed { row_indices[0].to_u32().to_u64() * stride } else { 0u64 };
+        let _m_lease_tok: std.hot.BoxTicket<MatcherEntry> = match claim_matcher(matcher_handles[0]) { .Some(__t) => move __t, .None => { return ERR_HANDLE } };
+        let (m_lease, me) = std.hot.box_open<MatcherEntry>(move _m_lease_tok);
+        if me.inner.len() == 0u64 { std.hot.box_restore<MatcherEntry>(move m_lease, move me); return ERR_HANDLE };
+        let batch_vh: u64 = me.inner[0].vocab_h;
+        let batch_mw: u64 = me.inner[0].mask_words.to_u64();
+        if batch_vh == 0u64 {
+            std.hot.box_restore<MatcherEntry>(move m_lease, move me);
+            return ERR_HANDLE
+        };
+        if batch_mw == 0u64 || stride < batch_mw {
+            std.hot.box_restore<MatcherEntry>(move m_lease, move me);
+            return ERR_ARGS
+        };
+
+        let (rc1, accepted_ok): (i32, bool) = step_inner(mut me.inner[0], tok, stop_on_reject, mut out_bitmasks[row0..(row0 + stride)]);
+        std.hot.box_restore<MatcherEntry>(move m_lease, move me);
+        if rc1 == 0i32 && out_accepted.len >= 1u64 { out_accepted[0] = if accepted_ok { 1u8 } else { 0u8 }; };
+        return rc1
+    };
+
+    // Sort row indices by ascending matcher handle so all matchers are claimed in a single global
+    // order (eliminating AB-BA deadlocks across concurrent batches) BEFORE checking out any
+    // Shared<VocabIndex> borrow (eliminating lock-order inversion with single-matcher calls).
+    let strictly_asc: bool = for k in 1..bsz {
+        let prev_h: u64 = matcher_handles[k - 1u64];
+        let cur_h: u64 = matcher_handles[k];
+        if cur_h == prev_h { return ERR_ARGS };
+        if cur_h < prev_h { break false };
+    } else { true };
+    let order: Vec<u64> = [];
+    if !strictly_asc {
+        order = Vec.with_capacity<u64>(bsz);
+        for i in 0..bsz { order.push(i); };
+        let gap: u64 = 1u64;
+        while gap < bsz / 3u64 { gap = gap * 3u64 + 1u64; };
+        while gap >= 1u64 {
+            let i: u64 = gap;
+            while i < bsz {
+                let tmp_idx: u64 = order[i];
+                let tmp_h: u64 = matcher_handles[tmp_idx];
+                let j: u64 = i;
+                while j >= gap && matcher_handles[order[j - gap]] > tmp_h {
+                    order[j] = order[j - gap];
+                    j -= gap;
+                };
+                order[j] = tmp_idx;
+                i += 1u64;
+            };
+            gap = gap / 3u64;
+        };
+        for k in 1..bsz {
+            if matcher_handles[order[k]] == matcher_handles[order[k - 1u64]] { return ERR_ARGS };
+        };
+    };
+
+    let tokenless: bool = accepted_tokens.len() == 0u64;
+    let claimed: Vec<ClaimedMatcher> = Vec.with_capacity<ClaimedMatcher>(bsz);
+    let rev_pos: Vec<u64> = if tokenless { [] } else { Vec.with_capacity<u64>(bsz) };
+    let batch_vh: u64 = 0u64;
+    let batch_vid: u64 = 0u64;
+    let batch_mw: u64 = 0u64;
+    for k in 0..bsz {
+        let orig_i: u64 = if strictly_asc { k } else { order[k] };
+        let mh: u64 = matcher_handles[orig_i];
+        let _lease_tok: std.hot.BoxTicket<MatcherEntry> = match claim_matcher(mh) { .Some(__t) => move __t, .None => {
+            release_claimed_matchers(move claimed);
+            return ERR_HANDLE
+        } };
+        let (lease, me) = std.hot.box_open<MatcherEntry>(move _lease_tok);
+        if me.inner.len() == 0u64 {
+            std.hot.box_restore<MatcherEntry>(move lease, move me);
+            release_claimed_matchers(move claimed);
+            return ERR_HANDLE
+        };
+        let vh_i: u64 = me.inner[0].vocab_h;
+        let vid_i: u64 = me.inner[0].vocab_id;
+        let mw_i: u64 = me.inner[0].mask_words.to_u64();
+        claimed.push(ClaimedMatcher { lease: move lease, entry: move me });
+        if !tokenless { rev_pos.push(bsz - 1u64 - orig_i); };
+        if vh_i == 0u64 {
+            release_claimed_matchers(move claimed);
+            return ERR_HANDLE
+        };
+        if k == 0u64 {
+            batch_vh = vh_i;
+            batch_vid = vid_i;
+            batch_mw = mw_i;
+        } else if vid_i != batch_vid || vh_i != batch_vh {
+            release_claimed_matchers(move claimed);
+            return ERR_VOCAB_MISMATCH
+        };
+        if mw_i == 0u64 || stride < mw_i {
+            release_claimed_matchers(move claimed);
+            return ERR_ARGS
+        };
+    };
+
+    // Permute claimed matchers into reverse caller order only when stepping tokens (so
+    // `stop_on_reject` preserves exact caller order). Tokenless fills pop directly in reverse
+    // claimed order without allocating `rev_pos` or swapping `ClaimedMatcher` structs.
+    if !tokenless {
+        for i in 0..bsz {
+            while rev_pos[i] != i {
+                let dst: u64 = rev_pos[i];
+                rev_pos.items.swap(i, dst);
+                claimed.items.swap(i, dst);
+            };
+        };
+    };
+
+    let mw: u64 = batch_mw;
+    let has_prev: bool = false;
+    let prev_row_start: u64 = 0u64;
+    let prev_pk: MatcherPeek = make_empty_peek();
+    let rc: i32 = 0i32;
+
+    if tokenless {
+        let rem: u64 = bsz;
+        while rem > 0u64 {
+            rem -= 1u64;
+            let orig_i: u64 = if strictly_asc { rem } else { order[rem] };
+            let row_start: u64 = if indexed { row_indices[orig_i].to_u32().to_u64() * stride } else { orig_i * stride };
+            let item: ClaimedMatcher = claimed.items.pop();
+            let ClaimedMatcher { lease: m_lease, entry: me } = move item;
+            if rc != 0i32 {
+                std.hot.box_restore<MatcherEntry>(move m_lease, move me);
+                continue
+            };
+            let (row_rc, copied_prev): (i32, bool) = if me.inner.len() == 0u64 { (ERR_HANDLE, false) } else { batch_tokenless_inner(mut me.inner[0], mut has_prev, mut prev_pk, mut out_bitmasks[row_start..(row_start + mw)]) };
+            std.hot.box_restore<MatcherEntry>(move m_lease, move me);
+            if row_rc != 0i32 {
+                rc = row_rc;
+            } else if copied_prev {
+                if row_start != prev_row_start {
+                    copy_words_within(mut out_bitmasks, prev_row_start, row_start, mw);
+                };
+                if out_accepted.len() >= bsz { out_accepted[orig_i] = 1u8; };
+            } else {
+                prev_row_start = row_start;
+                if out_accepted.len() >= bsz { out_accepted[orig_i] = 1u8; };
+            };
+        };
+        release_claimed_matchers(move claimed);
+        return rc
+    };
+
+    let i: u64 = 0u64;
+    while i < bsz {
+        let item: ClaimedMatcher = claimed.items.pop();
+        let ClaimedMatcher { lease: m_lease, entry: me } = move item;
+        if rc != 0i32 {
+            std.hot.box_restore<MatcherEntry>(move m_lease, move me);
+            i += 1u64;
+            continue
+        };
+        let tok: i32 = if accepted_tokens.len >= bsz { accepted_tokens[i] } else { -1i32 };
+        let row_start: u64 = if indexed { row_indices[i].to_u32().to_u64() * stride } else { i * stride };
+        let (row_rc, accepted_ok, copied_prev): (i32, bool, bool) = if me.inner.len() == 0u64 { (ERR_HANDLE, false, false) } else { batch_step_inner(mut me.inner[0], tok, if stop_on_reject { 1u8 } else { 0u8 }, mut has_prev, mut prev_pk, mut out_bitmasks[row_start..(row_start + mw)]) };
+        std.hot.box_restore<MatcherEntry>(move m_lease, move me);
+        if row_rc != 0i32 {
+            rc = row_rc;
+        } else {
+            if copied_prev {
+                if row_start != prev_row_start {
+                    copy_words_within(mut out_bitmasks, prev_row_start, row_start, mw);
+                };
+            } else {
+                prev_row_start = row_start;
+            };
+            if out_accepted.len >= bsz { out_accepted[i] = if accepted_ok { 1u8 } else { 0u8 }; };
+        };
+        i += 1u64;
+    };
+
+    release_claimed_matchers(move claimed);
+    rc
+}
+
+/// Stop-on-reject fused entry point: stops at the first rejected row (`ERR_REJECTED`).
+priv fn impl_accept_and_fill_batch(
+    matcher_handles: [u64],
+    accepted_tokens: [i32],
+    mut out_bitmasks: [u32],
+    row_stride_words: u32,
+) -> i32 {
+    let no_flags: [u8; 0] = [];
+    let no_rows: [i32; 0] = [];
+    impl_accept_and_fill_batch_core(matcher_handles, accepted_tokens, no_rows, false, mut out_bitmasks, row_stride_words, true, mut no_flags)
+}
+
+/// One-pass batched step: every row is stepped-or-rejected and filled, and `out_accepted[i]`
+/// reports whether row `i` advanced.
+priv fn impl_accept_and_fill_batch_flags(
+    matcher_handles: [u64],
+    accepted_tokens: [i32],
+    mut out_bitmasks: [u32],
+    row_stride_words: u32,
+    mut out_accepted: [u8],
+) -> i32 {
+    let no_rows: [i32; 0] = [];
+    impl_accept_and_fill_batch_core(matcher_handles, accepted_tokens, no_rows, false, mut out_bitmasks, row_stride_words, false, mut out_accepted)
+}
+
+/// Scatter form: row `i` lands at `out_bitmasks[row_indices[i] * stride]`, with every handle,
+/// index, stride, and optional flag buffer validated before any matcher moves.
+priv fn impl_accept_and_fill_batch_indexed(
+    matcher_handles: [u64],
+    accepted_tokens: [i32],
+    row_indices: [i32],
+    mut out_bitmasks: [u32],
+    row_stride_words: u32,
+    mut out_accepted: [u8],
+) -> i32 {
+    impl_accept_and_fill_batch_core(matcher_handles, accepted_tokens, row_indices, true, mut out_bitmasks, row_stride_words, false, mut out_accepted)
+}
+
+/// Zero-logit shadow diff: compare a mask with a reference mask token-for-token up to `vocab_size`
+/// (padding bits above it are ignored in the last word), return the differing token count (`0` =
+/// identical) and write the first differing token id, or `-1`.
+priv fn impl_shadow_compare_step(
+    bg_mask: [u32],
+    ref_mask: [u32],
+    vocab_size: u32,
+    mut out_first_diff_token: [i32],
+) -> i32 {
+    if out_first_diff_token.len > 0u64 { out_first_diff_token[0] = -1i32; };
+    if vocab_size > 0x7fff_ffffu32 { return ERR_ARGS };
+    if vocab_size == 0u32 { return 0i32 };
+    let mw: u64 = (vocab_size.to_u64() + 31u64) / 32u64;
+    if bg_mask.len < mw || ref_mask.len < mw { return ERR_ARGS };
+    let rem: u32 = vocab_size & 31u32;
+    let total: u64 = 0u64;
+    let first: i32 = -1i32;
+    let w: u64 = 0u64;
+    while w < mw {
+        let diff: u32 = bg_mask[w] ^ ref_mask[w];
+        if w + 1u64 == mw && rem != 0u32 {
+            diff = diff & ((1u32 << rem) - 1u32);
+        };
+        if diff != 0u32 {
+            total += std.u32.popcount(diff).to_u64();
+            if first < 0i32 {
+                let b: u32 = 0u32;
+                while b < 32u32 {
+                    if ((diff >> b) & 1u32) != 0u32 { break };
+                    b += 1u32;
+                };
+                first = (w * 32u64 + b.to_u64()).to_i32();
+            };
+        };
+        w += 1u64;
+    };
+    if out_first_diff_token.len > 0u64 { out_first_diff_token[0] = first; };
+    if total > 0x7fff_ffffu64 { return 0x7fff_ffffi32 };
+    total.to_i32()
+}

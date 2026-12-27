@@ -1,0 +1,2340 @@
+/// Tests for `xml`: incremental XML 1.0 token scanning, attribute iteration and lookup,
+/// predefined and numeric entity decoding, XML text/attribute escaping, UTF-8 and Unicode name
+/// validation, token/attribute/buffer bounds, SIMD/LUT width boundaries, zero-allocation
+/// `@budget` guards, and pure seeded differential models across chunk splits.
+namespace xml
+
+// Types, enums and data-driven tables
+@derive(Copy) priv enum OffsetMode { Omit, Absolute }
+
+@derive(Copy) priv enum EscapeMode { Text, Attr }
+
+@derive(Copy) priv enum AttrLookup { Local, Qualified }
+
+@derive(Copy) priv enum CapKind { Token(u64), Attrs(u64) }
+
+@derive(Copy) priv enum ChunkSize { Whole, Fixed(u64) }
+
+@derive(Copy) priv enum Utf8CapKind { TooLarge(u64), InvalidUtf8 }
+
+@derive(Copy) priv enum QuoteKind { Double, Single }
+
+@derive(Copy) priv enum DupPolicy { Unique, AllowDuplicates }
+
+@derive(Copy) priv enum NodeKind { Text, Tag, EndTag, Comment, Cdata, Pi, Decl }
+
+@derive(Copy) priv enum MalformedShape { WrappedAtom, MixFragments, CutValid, RawBytes }
+
+@derive(Copy) priv enum FragPool { Valid, BadAtom, SyntaxFault }
+
+@derive(Copy) priv enum StepOutcome { Token, NeedMore, Failed(Error) }
+
+@derive(Copy) priv enum DrainPhase { Feeding, Finished }
+
+@derive(Eq, Show, Copy)
+priv struct WorksheetRun {
+    priv tokens: u64
+    priv rows: u64
+    priv cells: u64
+    priv text_bytes: u64
+    priv examined: u64
+    priv max_carry: u64
+    priv max_peak: u64
+}
+
+@derive(Eq, Show, Copy)
+priv struct BoundedScan { priv err: Option<Error>, priv max_pull_carry: u64, priv max_need_more_carry: u64 }
+
+priv struct TraceRun { priv log: str, priv err: Option<Error>, priv examined: u64, priv offset: u64, priv buffered: u64 }
+
+priv struct AttrCheck { priv qual: str, priv prefix: str, priv local: str, priv value: str, priv quote: u8 }
+
+@derive(Copy) priv struct Utf8CapErr { priv input: [u8], priv at: u64, priv kind: Utf8CapKind }
+
+priv const CHUNKS_STD: [u64; 5] = [1, 2, 3, 4, 7]
+
+priv const ESCAPE_MODES: [EscapeMode; 2] = [.Text, .Attr]
+
+priv const WORKBOOK_XML: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Data &amp; List\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+
+priv const WORKSHEET_XML: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><dimension ref=\"A1:B2\"/><sheetData><row r=\"1\" spans=\"1:2\"><c r=\"A1\" t=\"inlineStr\"><is><t xml:space=\"preserve\"> A &amp; B </t></is></c><c r=\"B1\"><v>42</v></c></row></sheetData></worksheet>"
+
+priv const SHARED_STRINGS_XML: str = "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"2\" uniqueCount=\"2\"><si><t>Alpha &amp; Beta</t></si><si><t xml:space=\"preserve\"> Gamma &#x1F642; </t></si></sst>"
+
+priv const CONTENT_TYPES_XML: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/></Types>"
+
+priv const RELS_XML: str = "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/><Relationship Id=\"rId2\" Type=\"urn:example/hyperlink\" Target=\"https://example.com/?a=1&amp;b=2\" TargetMode=\"External\"/></Relationships>"
+
+priv const DOCTYPE_SUBSET_CASES: [(str, str); 5] = [
+    ("<!DOCTYPE doc [ <!-- don't --> ]><doc/>", "DOCTYPE doc [ <!-- don't --> ]"),
+    ("<!DOCTYPE doc [ <!-- ] --> ]><doc/>", "DOCTYPE doc [ <!-- ] --> ]"),
+    ("<!DOCTYPE doc [ <!-- ]> --> ]><doc/>", "DOCTYPE doc [ <!-- ]> --> ]"),
+    ("<!DOCTYPE doc [ <?pi ]> ?> ]><doc/>", "DOCTYPE doc [ <?pi ]> ?> ]"),
+    ("<!DOCTYPE doc [ <?pi don't \"quote\" ]> ?> ]><doc/>", "DOCTYPE doc [ <?pi don't \"quote\" ]> ?> ]"),
+]
+
+priv const ENTITY_CASES: [(str, str); 20] = [
+    ("plain", "plain"), ("&amp;&lt;&gt;&quot;&apos;", "&<>\"'"), ("&#65;&#x41;&#x4a;&#x4A;", "AAJJ"),
+    ("&#X41;", "&#X41;"), ("&#X1F642;", "&#X1F642;"), ("&#x1F642;", "\u{1F642}"), ("&#13;&#10;&#9;", "\r\n\t"),
+    ("a & b &amp; c", "a & b & c"), ("&amp", "&amp"), ("&#;", "&#;"), ("&#x;", "&#x;"), ("&#0;", "&#0;"),
+    ("&#1;", "&#1;"), ("&#xD800;", "&#xD800;"), ("&#x110000;", "&#x110000;"), ("&#xFFFE;", "&#xFFFE;"),
+    ("&#999999999999999999999999;", "&#999999999999999999999999;"), ("&#x1F642", "&#x1F642"),
+    ("&&amp;", "&&"), ("&unknown;&copy;", "&unknown;&copy;"),
+]
+
+priv const DECODE_FLUSH_LEADS: [u64; 12] = [0, 1, 127, 128, 129, 249, 250, 251, 252, 253, 255, 260]
+
+priv const ESCAPE_TEXT_CASES: [(str, str); 2] = [
+    ("a & < > \" ' \t\n\r", "a &amp; &lt; &gt; \" ' \t\n&#13;"),
+    ("a\u{0}\u{1}\u{9}\u{b}\u{1f}&z", "a\t&amp;z"),
+]
+
+priv const ESCAPE_ATTR_CASES: [(str, str); 2] = [
+    ("\t\n\r<&>\"' \u{e9}", "&#9;&#10;&#13;&lt;&amp;&gt;&quot;&apos; \u{e9}"),
+    ("x\u{0}\u{1f}\u{7f}", "x\u{7f}"),
+]
+
+priv const ESCAPE_UNITS: [str; 18] = [
+    "&", "<", ">", "\"", "'", "\t", "\n", "\r", "\u{0}", "\u{1f}",
+    "\u{e9}", "\u{1F600}", "\u{20AC}", "\u{FEFF}", "\u{F8FF}", "\u{FFFE}", "\u{FFFF}", "z",
+]
+
+priv const ESCAPE_OFFSETS: [u64; 10] = [0, 1, 30, 31, 32, 33, 62, 63, 64, 65]
+
+priv const ESCAPE_TAIL_99: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv const ESCAPE_512_PADS: [u64; 9] = [505, 508, 509, 510, 511, 512, 513, 514, 520]
+
+priv const ESCAPE_EDGE_LENS: [u64; 19] = [0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 95, 96, 128, 511, 512, 513]
+
+priv const ESCAPE_SPARSE_LENS: [u64; 15] = [0, 1, 31, 32, 33, 63, 64, 65, 480, 509, 510, 511, 512, 513, 600]
+
+priv const MARKUP_ERR_CASES: [(str, Error); 25] = [
+    ("<", .Truncated(0)), ("</a", .Truncated(0)), ("<a", .Truncated(0)),
+    ("<a ", .Truncated(0)), ("<a x", .Truncated(0)), ("<a x=", .Truncated(0)),
+    ("<a x=\"v", .Truncated(0)), ("<!-- unclosed", .Truncated(0)), ("<![CDATA[unclosed", .Truncated(0)),
+    ("<?pi", .Truncated(0)), ("<!DOCTYPE root [", .Truncated(0)),
+    ("<>", .Malformed { at: 1, fault: .MissingName }), ("<1>", .Malformed { at: 1, fault: .BadName }),
+    ("<a x>", .Malformed { at: 4, fault: .MissingEquals }), ("<a x=>", .Malformed { at: 5, fault: .MissingQuote }),
+    ("<a x=y>", .Malformed { at: 5, fault: .MissingQuote }), ("<a x=\"a<b\">", .Malformed { at: 7, fault: .BadAttribute }),
+    ("<a/ >", .Malformed { at: 2, fault: .BadMarkup }), ("</a x>", .Malformed { at: 4, fault: .BadMarkup }),
+    ("</>", .Malformed { at: 2, fault: .MissingName }), ("<!-- a -- b -->", .Malformed { at: 7, fault: .InvalidComment }),
+    ("<? version=\"1.0\"?>", .Malformed { at: 2, fault: .MissingName }), ("<?1?>", .Malformed { at: 2, fault: .InvalidPi }),
+    ("<!>", .Malformed { at: 2, fault: .MissingName }), ("<!1>", .Malformed { at: 2, fault: .BadName }),
+]
+
+priv const CDATA_END_ERR_CASES: [(str, u64); 5] = [
+    ("]]>", 0), ("a]]>b", 1), ("<r>x]]>y</r>", 4), ("<r>]]]]> </r>", 5), ("<r>caf\u{e9}]]>ok</r>", 8),
+]
+
+priv const LINEAR_FORMS: [(str, u8, str); 13] = [
+    ("", 'a', "<r/>"), ("<", 'a', "/>"), ("</", 'a', ">"), ("<a x=\"", 'b', "\"/>"),
+    ("<a x='", 'c', "'/>"), ("<a ", 'd', "='1'/>"), ("<a", ' ', "x='1'/>"), ("<!--", 'e', "-->"),
+    ("<![CDATA[", 'f', "]]>"), ("<?", 'g', "?>"), ("<?pi ", 'g', "?>"), ("<!", 'h', ">"),
+    ("<!DOCTYPE r [<!ENTITY x \"", 'h', "\">]>"),
+]
+
+priv const CAP_ERR_CASES: [(str, CapKind, Error); 6] = [
+    ("12345", .Token(4), .TooLarge { at: 0, cap: 4 }),
+    ("<a x=\"1\"/>", .Token(9), .TooLarge { at: 0, cap: 9 }),
+    ("<!--1234567890-->", .Token(10), .TooLarge { at: 0, cap: 10 }),
+    ("<a/><bbbbbb/>", .Token(8), .TooLarge { at: 4, cap: 8 }),
+    ("<a x=\"12345", .Token(8), .TooLarge { at: 0, cap: 8 }),
+    ("<r a=\"1\" b=\"2\" c=\"3\"/>", .Attrs(2), .TooManyAttributes { at: 15, cap: 2 }),
+]
+
+priv const VALID_ATTR_SPACING: [str; 7] = [
+    "<a></a>", "<a/>", "<a b=\"1\"/>", "<a b=\"1\"></a>", "<a b=\"1\" c=\"2\"/>",
+    "<a b=\"1\"\tc=\"2\"\nd=\"3\"\re=\"4\"/>", "<a b='1' c=\"2\"></a>",
+]
+
+priv const DUP_ATTR_OK_TAGS: [str; 8] = [
+    "<pt cx=\"1\" cy=\"2\"/>", "<seg x1=\"0\" x2=\"9\"/>", "<arc rx=\"3\" ry=\"4\"/>",
+    "<e abcd=\"1\" aecd=\"2\"/>", "<e abcd=\"1\" aecd=\"2\" abce=\"3\"/>",
+    "<e a=\"1\" b=\"2\" c=\"3\" d=\"4\" e=\"5\" f=\"6\" g=\"7\" h=\"8\"/>",
+    "<e a0=\"0\" a1=\"1\" a2=\"2\" a3=\"3\" a4=\"4\" a5=\"5\" a6=\"6\" a7=\"7\" a8=\"8\" a9=\"9\" b0=\"0\" b1=\"1\" b2=\"2\" b3=\"3\" b4=\"4\" b5=\"5\" b6=\"6\"/>",
+    "<e long1=\"abcdefghijklmnopqrstuvwxyz012345\" long2=\"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"/>",
+]
+
+priv const DUP_ATTR_ERR_CASES: [(str, u64); 13] = [
+    ("<a x=\"1\" x=\"2\"/>", 9), ("<a x=\"1\" x=\"2\"></a>", 9),
+    ("<a p:x=\"1\" p:x=\"2\"/>", 11), ("<t a=\"1\" a=\"2\"/>", 9), ("<t id=\"1\" flag=\"2\" id=\"3\"/>", 19),
+    ("<t id=\"1\" flag=\"2\" flag=\"3\"/>", 19), ("<t id=\"1\" flag=\"2\" extra=\"3\" flag=\"4\"/>", 29),
+    ("<t aa=\"1\" ab=\"2\" ab=\"3\"/>", 17), ("<pt cx=\"1\" cx=\"2\"/>", 11),
+    ("<e abcd=\"1\" aecd=\"2\" abcd=\"3\"/>", 21), ("<e abcd=\"1\" abcd=\"2\" z=\"3\"/>", 12),
+    ("<e a=\"1\" b=\"2\" c=\"3\" d=\"4\" e=\"5\" f=\"6\" g=\"7\" h=\"8\" c=\"9\"/>", 51),
+    ("<e a0=\"0\" a1=\"1\" a2=\"2\" a3=\"3\" a4=\"4\" a5=\"5\" a6=\"6\" a7=\"7\" a8=\"8\" a9=\"9\" b0=\"0\" b1=\"1\" b2=\"2\" b3=\"3\" b4=\"4\" b5=\"5\" b6=\"6\" a3=\"dup\"/>", 122),
+]
+
+priv const FIND_BYTE_LENS: [u64; 16] = [0, 1, 7, 8, 15, 16, 17, 23, 31, 32, 33, 47, 63, 64, 65, 97]
+
+priv const WIDE_DELIM_PADS: [u64; 17] = [0, 1, 61, 62, 63, 64, 65, 125, 126, 127, 128, 129, 130, 191, 192, 255, 256]
+
+priv const EF_SKIP_PADS: [u64; 11] = [0, 1, 30, 31, 32, 33, 61, 62, 63, 64, 65]
+
+priv const NS_FAST_SAMPLE: str = "<a:b:c x:y=\"1\" z = 'hi'/>"
+
+priv const END_SP_SAMPLE: str = "</a:b:c  >"
+
+priv const LONG_TXT_SAMPLE: str = "0123456789abcdef0123456789abcdef012345678901<r/>"
+
+priv const LONG_WS_SAMPLE: str = "\n\t  0123456789abcdef0123456789abcdef\r\n  <r/>"
+
+priv const UTF8_TXT_SAMPLE: str = "0123456789abcdef0123456789abcdef0123456789\u{e9}<r/>"
+
+priv const BANG_PI_DOC: str = "<!----><![CDATA[]]><?a?><?a:b c?d?><!--a-b-c--><![CDATA[a]b]]c]]>end"
+
+priv const EXAMINED_PINS: [(str, ChunkSize, u64); 17] = [
+    (NS_FAST_SAMPLE, .Whole, 29), (NS_FAST_SAMPLE, .Fixed(7), 29), (NS_FAST_SAMPLE, .Fixed(1), 30),
+    (END_SP_SAMPLE, .Whole, 11), (END_SP_SAMPLE, .Fixed(7), 11), (END_SP_SAMPLE, .Fixed(1), 12),
+    (LONG_TXT_SAMPLE, .Whole, 51), (LONG_TXT_SAMPLE, .Fixed(7), 51), (LONG_TXT_SAMPLE, .Fixed(1), 52),
+    (LONG_WS_SAMPLE, .Whole, 47), (LONG_WS_SAMPLE, .Fixed(7), 47),
+    (UTF8_TXT_SAMPLE, .Whole, 51), (UTF8_TXT_SAMPLE, .Fixed(7), 51),
+    (BANG_PI_DOC, .Whole, 77), (BANG_PI_DOC, .Fixed(32), 80), (BANG_PI_DOC, .Fixed(7), 84), (BANG_PI_DOC, .Fixed(1), 160),
+]
+
+// Zero-allocation budgets
+@budget(max_heap_allocs: 0) priv fn budget_find_byte_far(buf: [u8], from: u64, to: u64, needle: u8) -> u64 { find_byte_far(buf, from, to, needle) }
+
+@budget(max_heap_allocs: 0) priv fn budget_find_dquote_wide(buf: [u8], from: u64, to: u64) -> u64 { find_dquote_wide(buf, from, to) }
+
+@budget(max_heap_allocs: 0) priv fn budget_token_attr(t: Token, buf: [u8], name: str) -> Option<Attribute> { t.attr(buf, name) }
+
+@budget(max_heap_allocs: 0) priv fn budget_token_attr_qualified(t: Token, buf: [u8], qualified: str) -> Option<Attribute> { t.attr_qualified(buf, qualified) }
+
+@budget(max_heap_allocs: 0) priv fn budget_attributes_next(mut it: Attributes, buf: [u8]) -> Option<Attribute> { it.next(buf) }
+
+@budget(max_heap_allocs: 0) priv fn budget_scanner_next(mut s: Scanner) -> Step fails { Error } { s.next()? }
+
+@budget(max_heap_allocs: 0) priv fn budget_decode_into(src: [u8], mut out: std.bytes.Bytes) { decode_into(src, mut out) }
+
+@budget(max_heap_allocs: 0) priv fn budget_escape_text(mut out: std.bytes.Bytes, s: str) { escape_text(mut out, s) }
+
+@budget(max_heap_allocs: 0) priv fn budget_escape_attr(mut out: std.bytes.Bytes, s: str) { escape_attr(mut out, s) }
+
+// Scanner, reference and assertion helpers
+priv fn kind_name(k: TokenKind) -> str {
+    match k { .Text => "text", .StartTag => "start", .EndTag => "end", .EmptyTag => "empty", .Comment => "comment", .Cdata => "cdata", .Pi => "pi", .Declaration => "decl" }
+}
+
+priv fn options_for_cap(cap: CapKind) -> Options { match cap { .Token(n) => Options { max_token_bytes: n }, .Attrs(n) => Options { max_attributes: n } } }
+
+priv fn quote_byte(q: QuoteKind) -> u8 { match q { .Double => '"', .Single => '\'' } }
+
+priv fn opposite_quote_byte(q: QuoteKind) -> u8 { match q { .Double => '\'', .Single => '"' } }
+
+priv fn escape_with_mode(mut out: std.bytes.Bytes, s: str, mode: EscapeMode) {
+    match mode { .Text => escape_text(mut out, s), .Attr => escape_attr(mut out, s) }
+}
+
+priv fn escape_budget_fresh(s: str, mode: EscapeMode) -> std.bytes.Bytes {
+    match mode {
+        .Text => {
+            let out = std.bytes.Bytes.with_capacity(s.len() * 5)
+            budget_escape_text(mut out, s)
+            out
+        },
+        .Attr => {
+            let out = std.bytes.Bytes.with_capacity(s.len() * 6)
+            budget_escape_attr(mut out, s)
+            out
+        },
+    }
+}
+
+priv fn decode_budget_fresh(src: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    budget_decode_into(src, mut out)
+    out
+}
+
+priv fn push_repeat(mut out: std.bytes.Bytes, b: u8, count: u64) {
+    if count == 0 { return }
+    let _ = out.write_spare(count, { mut w: std.bytes.SpareWriter => w.fill(b, count) })
+}
+
+priv fn push_pad(mut out: std.bytes.Bytes, prefix: str, fill: u8, count: u64, suffix: str) {
+    out.push_str(prefix)
+    push_repeat(mut out, fill, count)
+    out.push_str(suffix)
+}
+
+priv fn fill_pad(mut out: std.bytes.Bytes, prefix: str, fill: u8, count: u64, suffix: str) {
+    out.clear()
+    push_pad(mut out, prefix, fill, count, suffix)
+}
+
+priv fn bytes_with_pad(prefix: str, fill: u8, count: u64, suffix: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + count + suffix.len())
+    push_pad(mut out, prefix, fill, count, suffix)
+    out
+}
+
+priv fn probe_text(prefix: u64, unit: str, tail: str) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.with_capacity(prefix + unit.len() + tail.len())
+    push_repeat(mut b, 'a', prefix)
+    b.push_str(unit)
+    b.push_str(tail)
+    b.to_str()?
+}
+
+priv fn is_nonchar_seq(bytes: [u8], i: u64) -> bool {
+    i + 2 < bytes.len() && bytes[i] == 0xEF && bytes[i + 1] == 0xBF && (bytes[i + 2] == 0xBE || bytes[i + 2] == 0xBF)
+}
+
+/// Byte-by-byte scalar reference for `escape_text` and `escape_attr`. Calls no `xml` production helpers.
+priv fn scalar_escape_ref(bytes: [u8], mode: EscapeMode) -> std.bytes.Bytes {
+    let mul: u64 = match mode { .Text => 5, .Attr => 6 }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * mul)
+    let i: u64 = 0
+    while i < bytes.len() {
+        if is_nonchar_seq(bytes, i) { i += 3 } else {
+            let c = bytes[i]
+            if c == '&' { out.push_bytes(b"&amp;") }
+            else if c == '<' { out.push_bytes(b"&lt;") }
+            else if c == '>' { out.push_bytes(b"&gt;") }
+            else if c == '\r' { out.push_bytes(b"&#13;") }
+            else if c == '"' { match mode { .Attr => out.push_bytes(b"&quot;"), .Text => out.push_byte(c) } }
+            else if c == '\'' { match mode { .Attr => out.push_bytes(b"&apos;"), .Text => out.push_byte(c) } }
+            else if c == '\t' { match mode { .Attr => out.push_bytes(b"&#9;"), .Text => out.push_byte(c) } }
+            else if c == '\n' { match mode { .Attr => out.push_bytes(b"&#10;"), .Text => out.push_byte(c) } }
+            else if c >= ' ' { out.push_byte(c) }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Byte-by-byte scalar stripper removing only disallowed XML 1.0 C0 controls (`< 0x20` except
+/// tab, LF, CR) and UTF-8 `U+FFFE`/`U+FFFF`. Calls no `xml` production helpers.
+priv fn scalar_strip_illegal(bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        if is_nonchar_seq(bytes, i) { i += 3 } else {
+            let c = bytes[i]
+            if c >= ' ' || c == '\t' || c == '\n' || c == '\r' { out.push_byte(c) }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn open_scanner_with(data: [u8], opts: Options) -> Scanner {
+    let s = Scanner.with_options(opts)
+    s.push(data)
+    s.finish()
+    s
+}
+
+priv fn open_scanner(data: [u8]) -> Scanner { open_scanner_with(data, Options.standard()) }
+
+priv fn describe_token(mut out: std.bytes.Bytes, t: Token, buf: [u8], abs_start: u64, abs_end: u64, mode: OffsetMode) {
+    match mode {
+        .Omit => (),
+        .Absolute => {
+            out.push_byte('[')
+            out.push_u64(abs_start)
+            out.push_str("..")
+            out.push_u64(abs_end)
+            out.push_str("] ")
+        },
+    }
+    out.push_str(kind_name(t.kind))
+    if t.kind is .StartTag || t.kind is .EndTag || t.kind is .EmptyTag || t.kind is .Pi || t.kind is .Declaration {
+        out.push_str(" q=")
+        out.push_bytes(t.qualified(buf))
+        out.push_str(" l=")
+        out.push_bytes(t.local(buf))
+        out.push_str(" p=")
+        out.push_bytes(t.prefix(buf))
+    }
+    if t.kind is .Text || t.kind is .Comment || t.kind is .Cdata || t.kind is .Pi || t.kind is .Declaration {
+        out.push_str(" body=")
+        out.push_bytes(t.content(buf))
+    }
+    if t.kind is .StartTag || t.kind is .EmptyTag {
+        let it = t.attrs(buf)
+        while it.next(buf) is .Some(a) {
+            out.push_str(" @")
+            out.push_bytes(a.qualified(buf))
+            out.push_byte('=')
+            out.push_byte(a.quote)
+            out.push_bytes(a.raw_value(buf))
+            out.push_byte(a.quote)
+            out.push_byte('/')
+            out.push_bytes(a.local(buf))
+            out.push_byte('/')
+            out.push_bytes(a.prefix(buf))
+        }
+    }
+    out.push_byte('\n')
+}
+
+priv fn next_step(mut s: Scanner) -> Result<Step, Error> { try { .Ok(s.next()?) } catch { e => .Err(e) } }
+
+priv fn check_idle_step(step: Step, phase: DrainPhase) needs { std.r#test.Asserts } {
+    match step {
+        .NeedMore => if phase is .Finished { std.r#test.fail_msg("unexpected NeedMore after finish") },
+        .Eof => if phase is .Feeding { std.r#test.fail_msg("unexpected Eof before finish") },
+        .Token(_) => (),
+    }
+}
+
+priv fn next_err(mut s: Scanner) -> Option<Error> { match next_step(mut s) { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+priv fn try_push_err(mut s: Scanner, chunk: [u8]) -> Option<Error> {
+    try {
+        s.try_push(chunk)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn pull_token(mut s: Scanner) -> Token fails { Error } {
+    match s.next()? { .Token(token) => token, .NeedMore | .Eof => fail .Truncated(s.offset()) }
+}
+
+priv fn pull_kind(mut s: Scanner, want: TokenKind) -> Token needs { std.r#test.Asserts } fails { Error } {
+    let tok = pull_token(mut s)?
+    assert tok.kind == want
+    tok
+}
+
+priv fn pull_named(mut s: Scanner, want: TokenKind, name: str) -> Token needs { std.r#test.Asserts } fails { Error } {
+    let tok = pull_kind(mut s, want)?
+    assert tok.named(s.buffer(), name)
+    tok
+}
+
+priv fn assert_terminal(mut s: Scanner) needs { std.r#test.Asserts } {
+    let off = s.offset()
+    assert next_err(mut s) == .Some(.WrongState(off))
+    assert try_push_err(mut s, b" ") == .Some(.WrongState(off))
+}
+
+priv fn drain_trace(mut s: Scanner, mut out: std.bytes.Bytes, mode: OffsetMode, phase: DrainPhase, mut prev_exam: u64) -> Option<Error> needs { std.r#test.Asserts } {
+    loop {
+        let step = next_step(mut s)
+        let cur_exam = s.examined_bytes()
+        assert cur_exam >= prev_exam
+        prev_exam = cur_exam
+        match step {
+            .Ok(.Token(token)) => {
+                let abs_end = s.offset()
+                describe_token(mut out, token, s.buffer(), abs_end - (token.end - token.start), abs_end, mode)
+            },
+            .Ok(idle) => {
+                check_idle_step(idle, phase)
+                return .None
+            },
+            .Err(e) => {
+                assert_terminal(mut s)
+                return .Some(e)
+            },
+        }
+    }
+}
+
+priv fn finish_trace(mut s: Scanner, mut out: std.bytes.Bytes, mode: OffsetMode, mut prev_exam: u64, err: Option<Error>) -> TraceRun needs { std.r#test.Asserts } {
+    let final_err = if err is .None {
+        s.finish()
+        drain_trace(mut s, mut out, mode, .Finished, mut prev_exam)
+    } else {
+        err
+    }
+    TraceRun { log: std.text.from_utf8_lossy(out.view_of()), err: final_err, examined: s.examined_bytes(), offset: s.offset(), buffered: s.buffered_bytes() }
+}
+
+priv fn scan_trace_fixed(data: [u8], chunk: u64, opts: Options, mode: OffsetMode) -> TraceRun needs { std.r#test.Asserts } {
+    let s = Scanner.with_options(opts)
+    let out = std.bytes.Bytes.with_capacity(128)
+    let prev_exam: u64 = 0
+    let cur: u64 = 0
+    let err: Option<Error> = .None
+    while cur < data.len() && err is .None {
+        let stop = std.num.min(cur + chunk, data.len())
+        s.push(data[cur..stop])
+        cur = stop
+        err = drain_trace(mut s, mut out, mode, .Feeding, mut prev_exam)
+    }
+    finish_trace(mut s, mut out, mode, mut prev_exam, err)
+}
+
+priv fn scan_trace_splits(data: [u8], splits: [u64], opts: Options, mode: OffsetMode) -> TraceRun needs { std.r#test.Asserts } {
+    let s = Scanner.with_options(opts)
+    let out = std.bytes.Bytes.with_capacity(128)
+    let prev_exam: u64 = 0
+    let cur: u64 = 0
+    let err: Option<Error> = .None
+    for size in splits {
+        if cur >= data.len() || err is .Some(_) { break }
+        let stop = std.num.min(cur + size, data.len())
+        s.push(data[cur..stop])
+        cur = stop
+        err = drain_trace(mut s, mut out, mode, .Feeding, mut prev_exam)
+    }
+    if cur < data.len() && err is .None {
+        s.push(data[cur..data.len()])
+        err = drain_trace(mut s, mut out, mode, .Feeding, mut prev_exam)
+    }
+    finish_trace(mut s, mut out, mode, mut prev_exam, err)
+}
+
+priv fn token_log(data: [u8], chunk: u64, opts: Options) -> str needs { std.r#test.Asserts } fails { Error } {
+    let run = scan_trace_fixed(data, chunk, opts, .Omit)
+    if run.err is .Some(e) { fail e }
+    run.log
+}
+
+priv fn assert_log_same(data: [u8], chunks: [u64], opts: Options) -> str needs { std.r#test.Asserts } fails { Error } {
+    let whole = token_log(data, std.num.max(1u64, data.len()), opts)?
+    for c in chunks { assert token_log(data, c, opts)? == whole }
+    whole
+}
+
+priv fn drain_error(mut s: Scanner, phase: DrainPhase) -> Option<Error> needs { std.r#test.Asserts } {
+    loop {
+        match next_step(mut s) {
+            .Ok(.Token(_)) => (),
+            .Ok(idle) => {
+                check_idle_step(idle, phase)
+                return .None
+            },
+            .Err(e) => return .Some(e),
+        }
+    }
+}
+
+priv fn scan_error(data: [u8], chunk: u64, opts: Options) -> Option<Error> needs { std.r#test.Asserts } {
+    let s = Scanner.with_options(opts)
+    let cur: u64 = 0
+    while cur < data.len() {
+        let stop = std.num.min(cur + chunk, data.len())
+        s.push(data[cur..stop])
+        cur = stop
+        let err = drain_error(mut s, .Feeding)
+        if err is .Some(_) { return err }
+    }
+    s.finish()
+    drain_error(mut s, .Finished)
+}
+
+priv fn finish_error(data: [u8], opts: Options) -> Option<Error> needs { std.r#test.Asserts } {
+    let s = open_scanner_with(data, opts)
+    drain_error(mut s, .Finished)
+}
+
+priv fn split_push_error(parts: [str]) -> Option<Error> needs { std.r#test.Asserts } {
+    let s = Scanner.new()
+    for part in parts {
+        s.push(part)
+        let err = drain_error(mut s, .Feeding)
+        if err is .Some(_) { return err }
+    }
+    s.finish()
+    drain_error(mut s, .Finished)
+}
+
+priv fn assert_error_same(data: [u8], want: Error) needs { std.r#test.Asserts } {
+    let opts = Options.standard()
+    let whole = scan_error(data, std.num.max(1u64, data.len()), opts)
+    assert whole == .Some(want)
+    for c in CHUNKS_STD { assert scan_error(data, c, opts) == whole }
+}
+
+priv fn lookup_attr(tok: Token, buf: [u8], name: str, kind: AttrLookup) -> Option<Attribute> {
+    match kind { .Local => tok.attr(buf, name), .Qualified => tok.attr_qualified(buf, name) }
+}
+
+priv fn assert_attr_val(tok: Token, buf: [u8], name: str, kind: AttrLookup, want: str) needs { std.r#test.Asserts } {
+    match lookup_attr(tok, buf, name, kind) {
+        .Some(a) => assert a.value(buf) == want,
+        .None => std.r#test.fail_msg("expected attribute"),
+    }
+}
+
+priv fn assert_attr_raw(tok: Token, buf: [u8], name: str, kind: AttrLookup, want: [u8]) needs { std.r#test.Asserts } {
+    match lookup_attr(tok, buf, name, kind) {
+        .Some(a) => assert std.bytes.eq(a.raw_value(buf), want),
+        .None => std.r#test.fail_msg("expected attribute"),
+    }
+}
+
+priv fn assert_attr_check(a: Attribute, buf: [u8], want: AttrCheck) needs { std.r#test.Asserts } {
+    assert std.bytes.eq(a.qualified(buf), want.qual)
+    assert std.bytes.eq(a.prefix(buf), want.prefix)
+    assert std.bytes.eq(a.local(buf), want.local)
+    assert a.value(buf) == want.value
+    assert a.quote == want.quote
+}
+
+priv fn first_attr(seen: [Attribute], buf: [u8], target: [u8], kind: AttrLookup) -> Option<Attribute> {
+    for a in seen {
+        let name = match kind { .Local => a.local(buf), .Qualified => a.qualified(buf) }
+        if std.bytes.eq(name, target) { return .Some(a) }
+    }
+    .None
+}
+
+priv fn verify_doc_attr_lookups(data: [u8], opts: Options) needs { std.r#test.Asserts } fails { Error, std.Malformed } {
+    let s = open_scanner_with(data, opts)
+    let seen: Vec<Attribute> = []
+    loop {
+        match s.next()? {
+            .Token(token) => {
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    let buf = s.buffer()
+                    seen.clear()
+                    let it = token.attrs(buf)
+                    while it.next(buf) is .Some(a) { seen.push(a) }
+                    assert seen.len() == token.attr_count
+                    let sv = seen.view_of()
+                    for a in sv {
+                        let loc = a.local(buf)
+                        let loc_s = std.text.from_utf8_slice(loc)?
+                        assert token.attr(buf, loc_s) == first_attr(sv, buf, loc, .Local)
+                        let qual = a.qualified(buf)
+                        let qual_s = std.text.from_utf8_slice(qual)?
+                        assert token.attr_qualified(buf, qual_s) == first_attr(sv, buf, qual, .Qualified)
+                    }
+                    assert token.attr(buf, "__absent__") is .None
+                    assert token.attr_qualified(buf, "__absent__") is .None
+                }
+            },
+            idle => {
+                check_idle_step(idle, .Finished)
+                break
+            },
+        }
+    }
+}
+
+priv fn build_many_attrs_tag(mut out: std.bytes.Bytes, count: u64) {
+    out.push_str("<r")
+    for i in 0..count {
+        out.push_str(" a")
+        out.push_u64(i)
+        out.push_str("=\"")
+        out.push_u64(i)
+        out.push_byte('"')
+    }
+}
+
+priv fn make_forged_empty_tag(raw: [u8], attr_count: u64) -> Token {
+    Token { kind: .EmptyTag, start: 0, end: raw.len(), name_start: 1, name_end: 2, prefix_end: 1, local_start: 1, body_start: 2, body_end: raw.len(), attr_count }
+}
+
+priv fn drain_progress(mut s: Scanner, phase: DrainPhase, mut calls: u64, mut tokens: u64, mut prev: u64) needs { std.r#test.Asserts } fails { Error } {
+    loop {
+        calls += 1
+        match s.next()? {
+            .Token(token) => {
+                tokens += 1
+                assert token.start < token.end
+                let off = s.offset()
+                assert off > prev
+                assert off - prev == token.end - token.start
+                prev = off
+            },
+            idle => {
+                check_idle_step(idle, phase)
+                return
+            },
+        }
+    }
+}
+
+priv fn drain_named_count(mut s: Scanner, phase: DrainPhase, name: str, mut seen: u64) needs { std.r#test.Asserts } fails { Error } {
+    loop {
+        match s.next()? {
+            .Token(token) => {
+                assert token.named(s.buffer(), name)
+                seen += 1
+            },
+            idle => {
+                check_idle_step(idle, phase)
+                return
+            },
+        }
+    }
+}
+
+priv fn step_record(mut s: Scanner, mut log: std.bytes.Bytes, mut prev_off: u64, mut prev_exam: u64) -> StepOutcome needs { std.r#test.Asserts } {
+    let step = next_step(mut s)
+    let cur_exam = s.examined_bytes()
+    assert cur_exam >= prev_exam
+    prev_exam = cur_exam
+    match step {
+        .Ok(.Token(token)) => {
+            let abs_end = s.offset()
+            let abs_start = abs_end - (token.end - token.start)
+            assert abs_end > prev_off
+            assert abs_start == prev_off
+            prev_off = abs_end
+            describe_token(mut log, token, s.buffer(), abs_start, abs_end, .Absolute)
+            .Token
+        },
+        .Ok(idle) => {
+            check_idle_step(idle, .Feeding)
+            .NeedMore
+        },
+        .Err(e) => .Failed(e),
+    }
+}
+
+priv fn build_streaming_worksheet(row_count: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(row_count * 180 + 256)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheetData>")
+    for idx in 0..row_count {
+        let r = idx + 1
+        out.push_str("<row r=\"")
+        out.push_u64(r)
+        out.push_str("\" spans=\"1:3\"><c r=\"A")
+        out.push_u64(r)
+        out.push_str("\" t=\"inlineStr\"><is><t>Caf\u{e9} &amp; \u{0394} ")
+        out.push_u64(r)
+        out.push_str("</t></is></c><c r=\"B")
+        out.push_u64(r)
+        out.push_str("\"><v>")
+        out.push_u64(r * 7)
+        out.push_str("</v></c><c r=\"C")
+        out.push_u64(r)
+        out.push_str("\" s=\"1\"><v>")
+        out.push_u64(r * 13)
+        out.push_str("</v></c></row>")
+    }
+    out.push_str("</sheetData></worksheet>")
+    out
+}
+
+priv fn drain_worksheet(mut s: Scanner, phase: DrainPhase, mut tokens: u64, mut rows: u64, mut cells: u64, mut text_bytes: u64) needs { std.r#test.Asserts } fails { Error } {
+    loop {
+        match s.next()? {
+            .Token(token) => {
+                tokens += 1
+                let buf = s.buffer()
+                if token.kind is .StartTag {
+                    if token.named(buf, "row") { rows += 1 }
+                    if token.named(buf, "c") { cells += 1 }
+                } else if token.kind is .Text {
+                    text_bytes += token.content(buf).len()
+                }
+            },
+            idle => {
+                check_idle_step(idle, phase)
+                return
+            },
+        }
+    }
+}
+
+priv fn run_streaming_worksheet(data: [u8], chunk: u64) -> WorksheetRun needs { std.r#test.Asserts } fails { Error } {
+    let s = Scanner.new()
+    let cur: u64 = 0
+    let tokens: u64 = 0
+    let rows: u64 = 0
+    let cells: u64 = 0
+    let text_bytes: u64 = 0
+    let max_carry: u64 = 0
+    let max_peak: u64 = 0
+    while cur < data.len() {
+        let stop = std.num.min(cur + chunk, data.len())
+        s.push(data[cur..stop])
+        cur = stop
+        max_peak = std.num.max(max_peak, s.buffered_bytes())
+        drain_worksheet(mut s, .Feeding, mut tokens, mut rows, mut cells, mut text_bytes)?
+        max_carry = std.num.max(max_carry, s.buffered_bytes())
+    }
+    s.finish()
+    drain_worksheet(mut s, .Finished, mut tokens, mut rows, mut cells, mut text_bytes)?
+    if s.offset() != data.len() || s.buffered_bytes() != 0 { fail .WrongState(s.offset()) }
+    WorksheetRun { tokens, rows, cells, text_bytes, examined: s.examined_bytes(), max_carry, max_peak }
+}
+
+priv fn assert_examined_band(run: WorksheetRun, len: u64) needs { std.r#test.Asserts } {
+    assert run.examined >= len
+    assert run.examined <= 2 * len
+}
+
+priv fn drain_bounded(mut s: Scanner, phase: DrainPhase, mut max_pull: u64, mut max_need: u64) -> Option<Error> needs { std.r#test.Asserts } {
+    loop {
+        match next_step(mut s) {
+            .Ok(step) => {
+                let carry = s.buffered_bytes()
+                max_pull = std.num.max(max_pull, carry)
+                match step {
+                    .Token(_) => (),
+                    idle => {
+                        check_idle_step(idle, phase)
+                        if idle is .NeedMore { max_need = std.num.max(max_need, carry) }
+                        return .None
+                    },
+                }
+            },
+            .Err(e) => return .Some(e),
+        }
+    }
+}
+
+priv fn scan_bounded_carry(data: [u8], chunk: u64, opts: Options) -> BoundedScan needs { std.r#test.Asserts } {
+    let s = Scanner.with_options(opts)
+    let max_pull: u64 = 0
+    let max_need: u64 = 0
+    let cur: u64 = 0
+    let err: Option<Error> = .None
+    while cur < data.len() && err is .None {
+        let stop = std.num.min(cur + chunk, data.len())
+        s.push(data[cur..stop])
+        cur = stop
+        err = drain_bounded(mut s, .Feeding, mut max_pull, mut max_need)
+    }
+    if err is .None {
+        s.finish()
+        err = drain_bounded(mut s, .Finished, mut max_pull, mut max_need)
+    }
+    BoundedScan { err, max_pull_carry: max_pull, max_need_more_carry: max_need }
+}
+
+// Seeded generators
+priv fn push_rand_ncname(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    let starts: [str; 7] = ["a", "Z", "_", "\u{03a9}", "\u{e9}", "\u{540d}", "\u{10400}"]
+    let conts: [str; 10] = ["a", "0", "-", ".", "_", "\u{b7}", "\u{0301}", "\u{203f}", "\u{2040}", "\u{e9}"]
+    out.push_str(starts[t.pick(starts.len())])
+    let extra = t.pick(4)
+    for _ in 0..extra { out.push_str(conts[t.pick(conts.len())]) }
+}
+
+priv fn push_rand_qname(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    if t.pick(3) == 0 {
+        push_rand_ncname(mut t, mut out)
+        out.push_byte(':')
+    }
+    push_rand_ncname(mut t, mut out)
+}
+
+priv fn push_rand_ws(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    let ws: [str; 5] = [" ", "  ", "\t", "\n", "\r\n"]
+    out.push_str(ws[t.pick(ws.len())])
+}
+
+priv fn push_rand_valid_tag(mut t: std.Tape, mut out: std.bytes.Bytes, dup: DupPolicy) {
+    let prefixes: [str; 4] = ["", "p:", "q:", "\u{03a9}:"]
+    let locals: [str; 5] = ["x", "id", "v", "caf\u{e9}", "\u{540d}"]
+    let val_pieces: [str; 18] = [
+        "a", " ", "x", ">", "]", "&amp;", "&lt;", "&gt;", "&#65;",
+        "\u{e9}", "\u{20ac}", "\u{65e5}", "\u{1f680}", "\u{ff0c}", "\u{fffd}", "\t", "\n", "\r",
+    ]
+    out.push_byte('<')
+    push_rand_qname(mut t, mut out)
+    let attr_count: u64 = if t.pick(12) == 0 { 17 + t.pick(5) } else { t.pick(6) }
+    for idx in 0..attr_count {
+        push_rand_ws(mut t, mut out)
+        out.push_str(prefixes[t.pick(prefixes.len())])
+        out.push_str(locals[t.pick(locals.len())])
+        match dup {
+            .Unique => {
+                out.push_byte('_')
+                out.push_u64(idx)
+            },
+            .AllowDuplicates => (),
+        }
+        if t.pick(4) == 0 { push_rand_ws(mut t, mut out) }
+        out.push_byte('=')
+        if t.pick(4) == 0 { push_rand_ws(mut t, mut out) }
+        let q: QuoteKind = if t.bool() { .Double } else { .Single }
+        let qb = quote_byte(q)
+        out.push_byte(qb)
+        let vcount = t.pick(6)
+        for _ in 0..vcount {
+            if t.pick(6) == 0 { out.push_byte(opposite_quote_byte(q)) } else { out.push_str(val_pieces[t.pick(val_pieces.len())]) }
+        }
+        if t.pick(10) == 0 { push_repeat(mut out, 'v', 15 + t.pick(125)) }
+        out.push_byte(qb)
+    }
+    if dup is .Unique && t.pick(4) == 0 { out.push_str(" p:shared=\"1\" q:shared='2'") }
+    if t.pick(4) == 0 { push_rand_ws(mut t, mut out) }
+    if t.bool() { out.push_str("/>") } else { out.push_byte('>') }
+}
+
+priv fn push_rand_no_cdata_end(mut t: std.Tape, mut out: std.bytes.Bytes, pieces: [str], count: u64, mut trail_rb: u64) {
+    for _ in 0..count {
+        let piece = pieces[t.pick(pieces.len())]
+        if piece == ">" && trail_rb >= 2 {
+            out.push_byte('x')
+            trail_rb = 0
+        } else {
+            out.push_str(piece)
+            trail_rb = if piece == "]" { trail_rb + 1 } else { 0 }
+        }
+    }
+}
+
+priv fn push_rand_valid_doc(mut t: std.Tape, mut out: std.bytes.Bytes, dup: DupPolicy) {
+    let kinds: [NodeKind; 7] = [.Text, .Tag, .EndTag, .Comment, .Cdata, .Pi, .Decl]
+    let text_pieces: [str; 22] = [
+        "a", " ", "x", "]", ">", "&amp;", "&lt;", "&gt;", "&quot;", "&apos;", "&#65;",
+        "&#x1F642;", "&unknown;", "\u{e9}", "\u{20ac}", "\u{65e5}", "\u{1f680}", "\u{ff0c}", "\u{feff}", "\u{fffd}", "\t", "\n",
+    ]
+    let cdata_pieces: [str; 13] = ["a", " ", "x", "]", ">", "<tag>", "&amp;", "-", "\u{e9}", "\u{65e5}", "\u{ff0c}", "\r", "\n"]
+    let cmt_pieces: [str; 11] = ["a", " ", "x", "-", "<tag>", "&amp;", "]", "]]>", "\u{e9}", "\u{65e5}", "\u{ff0c}"]
+    let pi_pieces: [str; 11] = ["a", " ", "x", "?", ">", "<tag>", "&amp;", "]", "\u{e9}", "\u{65e5}", "\u{ff0c}"]
+    let subset_items: [str; 4] = ["<!-- don't ]> -->", "<?pi ]> ?>", "<!ELEMENT x EMPTY>", "<!ENTITY e \"val\">"]
+    let trail_rb: u64 = 0
+    let nodes = 1 + t.pick(8)
+    for _ in 0..nodes {
+        match kinds[t.pick(kinds.len())] {
+            .Text => {
+                let tcount = 1 + t.pick(8)
+                push_rand_no_cdata_end(mut t, mut out, text_pieces, tcount, mut trail_rb)
+                if t.pick(10) == 0 {
+                    push_repeat(mut out, 't', 30 + t.pick(90))
+                    trail_rb = 0
+                }
+            },
+            .Tag => {
+                trail_rb = 0
+                push_rand_valid_tag(mut t, mut out, dup)
+            },
+            .EndTag => {
+                trail_rb = 0
+                out.push_str("</")
+                push_rand_qname(mut t, mut out)
+                if t.pick(4) == 0 { push_rand_ws(mut t, mut out) }
+                out.push_byte('>')
+            },
+            .Comment => {
+                trail_rb = 0
+                out.push_str("<!--")
+                let prev_dash = false
+                let ccount = t.pick(10)
+                for _ in 0..ccount {
+                    let piece = cmt_pieces[t.pick(cmt_pieces.len())]
+                    if piece == "-" && prev_dash {
+                        out.push_byte('x')
+                        prev_dash = false
+                    } else {
+                        out.push_str(piece)
+                        prev_dash = piece == "-"
+                    }
+                }
+                if t.pick(10) == 0 {
+                    push_repeat(mut out, 'c', 60 + t.pick(80))
+                    prev_dash = false
+                }
+                if prev_dash { out.push_byte('x') }
+                out.push_str("-->")
+            },
+            .Cdata => {
+                trail_rb = 0
+                out.push_str("<![CDATA[")
+                let cd_rb: u64 = 0
+                let dcount = t.pick(10)
+                push_rand_no_cdata_end(mut t, mut out, cdata_pieces, dcount, mut cd_rb)
+                if t.pick(10) == 0 {
+                    push_repeat(mut out, 'd', 60 + t.pick(80))
+                    cd_rb = 0
+                }
+                if cd_rb > 0 { out.push_byte('x') }
+                out.push_str("]]>")
+            },
+            .Pi => {
+                trail_rb = 0
+                out.push_str("<?")
+                push_rand_qname(mut t, mut out)
+                if t.bool() {
+                    push_rand_ws(mut t, mut out)
+                    let prev_q = false
+                    let pcount = t.pick(8)
+                    for _ in 0..pcount {
+                        let piece = pi_pieces[t.pick(pi_pieces.len())]
+                        if piece == ">" && prev_q {
+                            out.push_byte('x')
+                            prev_q = false
+                        } else {
+                            out.push_str(piece)
+                            prev_q = piece == "?"
+                        }
+                    }
+                    if prev_q { out.push_byte('x') }
+                }
+                out.push_str("?>")
+            },
+            .Decl => {
+                trail_rb = 0
+                out.push_str("<!DOCTYPE ")
+                push_rand_ncname(mut t, mut out)
+                if t.bool() {
+                    out.push_str(" [")
+                    let scount = t.pick(3)
+                    for _ in 0..scount {
+                        out.push_byte(' ')
+                        out.push_str(subset_items[t.pick(subset_items.len())])
+                    }
+                    out.push_str(" ]>")
+                } else {
+                    out.push_str(" \"quoted ]\">")
+                }
+            },
+        }
+    }
+}
+
+priv fn fill_random_splits(mut t: std.Tape, total: u64, mut splits: Vec<u64>) {
+    splits.clear()
+    let rem = total
+    while rem > 1 {
+        let step = 1 + t.pick(std.num.min(rem, 19))
+        splits.push(step)
+        rem -= step
+    }
+}
+
+priv fn push_rand_malformed(mut t: std.Tape, mut out: std.bytes.Bytes, mut tmp: std.bytes.Bytes) {
+    let shapes: [MalformedShape; 4] = [.WrappedAtom, .MixFragments, .CutValid, .RawBytes]
+    let pools: [FragPool; 3] = [.Valid, .BadAtom, .SyntaxFault]
+    let valid_frags: [[u8]; 16] = [
+        b"<a/>", b"<r>", b"</r>", b"text", b" ", b"<!--", b"-->", b"<![CDATA[",
+        b"]]>", b"<?pi ", b"?>", b"<!DOCTYPE d [", b"]>", b"x=\"1\" x=\"2\"", b"caf\xc3\xa9", b"\xef\xbc\x8c",
+    ]
+    let bad_atoms: [[u8]; 26] = [
+        b"\x80", b"\xbf", b"\xc0\xaf", b"\xc1\xbf", b"\xc3", b"\xe0\x80\xaf", b"\xe2\x82", b"\xed\xa0\x80",
+        b"\xed\xbf\xbf", b"\xf0\x80\x80\xaf", b"\xf0\x9f\x99", b"\xf4\x90\x80\x80", b"\xff", b"\x00", b"\x01",
+        b"\x07", b"\x0b", b"\x0c", b"\x1f", b"\xef\xbf\xbe", b"\xef\xbf\xbf", b"\xc2\xb7", b"\xc3\x97",
+        b"\xef\xb7\x90", b"\xf3\xb0\x80\x80", b"]]>",
+    ]
+    let fault_atoms: [[u8]; 16] = [
+        b"<>", b"</>", b"<1>", b"<a x>", b"<a x=>", b"<a x=y>", b"<a x=\"a<b\">", b"<a/ >",
+        b"</a x>", b"<a b=\"1\"c=\"2\"/>", b"<!-- -- -->", b"<?1?>", b"<? ?>", b"<!>", b"<!1>", b"<!DOCTYPE a]>",
+    ]
+    let ctx_pairs: [([u8], [u8]); 9] = [
+        (b"", b""), (b"<!--", b"-->"), (b"<![CDATA[", b"]]>"), (b"<?pi ", b"?>"),
+        (b"<a x=\"", b"\"/>"), (b"<", b"/>"), (b"</", b">"), (b"<a ", b"=\"1\"/>"), (b"<!DOCTYPE d [", b"]>"),
+    ]
+    match shapes[t.pick(shapes.len())] {
+        .WrappedAtom => {
+            let (open, close) = ctx_pairs[t.pick(ctx_pairs.len())]
+            out.push_bytes(open)
+            if t.bool() { push_repeat(mut out, 'a', t.pick(40)) }
+            out.push_bytes(bad_atoms[t.pick(bad_atoms.len())])
+            out.push_bytes(close)
+        },
+        .MixFragments => {
+            let mcount = 1 + t.pick(6)
+            for _ in 0..mcount {
+                match pools[t.pick(pools.len())] {
+                    .Valid => out.push_bytes(valid_frags[t.pick(valid_frags.len())]),
+                    .BadAtom => out.push_bytes(bad_atoms[t.pick(bad_atoms.len())]),
+                    .SyntaxFault => out.push_bytes(fault_atoms[t.pick(fault_atoms.len())]),
+                }
+            }
+        },
+        .CutValid => {
+            tmp.clear()
+            push_rand_valid_doc(mut t, mut tmp, .Unique)
+            let tv = tmp.view_of()
+            out.push_bytes(tv[0..t.pick(tv.len() + 1)])
+            if t.bool() { out.push_bytes(bad_atoms[t.pick(bad_atoms.len())]) }
+        },
+        .RawBytes => {
+            let rlen = t.pick(48)
+            for _ in 0..rlen { out.push_byte(t.pick(256).to_u8()) }
+        },
+    }
+}
+
+priv fn assert_trace_bounds(run: TraceRun, len: u64) needs { std.r#test.Asserts } {
+    assert run.err is .None
+    assert run.offset == len
+    assert run.buffered == 0
+    assert run.examined >= len
+    assert run.examined <= 6 * len + 64
+}
+
+// Deterministic tests
+test "scanner parses OOXML workbook, worksheet, shared strings, content types, and relationships across chunks" {
+    let std_opts = Options.standard()
+    let _ = assert_log_same(WORKBOOK_XML, CHUNKS_STD, std_opts)?
+    let s = open_scanner(WORKBOOK_XML)
+    let pi = pull_kind(mut s, .Pi)?
+    assert std.bytes.eq(pi.qualified(s.buffer()), "xml")
+    assert std.bytes.eq(pi.local(s.buffer()), "xml")
+    assert pi.prefix(s.buffer()).len() == 0
+    assert std.bytes.eq(pi.content(s.buffer()), " version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"")
+    let nl = pull_kind(mut s, .Text)?
+    assert std.bytes.eq(nl.content(s.buffer()), "\n")
+    let book = pull_named(mut s, .StartTag, "workbook")?
+    let bbuf = s.buffer()
+    assert book.attr_count == 2
+    assert std.bytes.eq(book.qualified(bbuf), "workbook")
+    assert book.prefix(bbuf).len() == 0
+    match book.attr(bbuf, "xmlns") {
+        .Some(xmlns_a) => {
+            assert std.bytes.eq(xmlns_a.qualified(bbuf), "xmlns")
+            assert xmlns_a.value(bbuf) == "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        },
+        .None => std.r#test.fail_msg("expected xmlns attribute"),
+    }
+    let it = book.attrs(bbuf)
+    if it.next(bbuf) is .Some(a0) { assert std.bytes.eq(a0.qualified(bbuf), "xmlns") } else { std.r#test.fail_msg("expected first workbook attribute") }
+    if it.next(bbuf) is .Some(a1) {
+        assert_attr_check(a1, bbuf, AttrCheck { qual: "xmlns:r", prefix: "xmlns", local: "r", value: "http://schemas.openxmlformats.org/officeDocument/2006/relationships", quote: '"' })
+    } else {
+        std.r#test.fail_msg("expected second workbook attribute")
+    }
+    assert it.next(bbuf) is .None
+    let _ = pull_named(mut s, .StartTag, "sheets")?
+    let sheet = pull_kind(mut s, .EmptyTag)?
+    let sbuf = s.buffer()
+    assert std.bytes.eq(sheet.qualified(sbuf), "sheet")
+    assert sheet.attr_count == 3
+    assert_attr_val(sheet, sbuf, "name", .Local, "Data & List")
+    assert_attr_val(sheet, sbuf, "sheetId", .Local, "1")
+    assert_attr_val(sheet, sbuf, "id", .Local, "rId1")
+    match sheet.attr(sbuf, "id") {
+        .Some(aid) => assert std.bytes.eq(aid.prefix(sbuf), "r"),
+        .None => std.r#test.fail_msg("expected id attribute"),
+    }
+    let _ = pull_named(mut s, .EndTag, "sheets")?
+    let _ = pull_named(mut s, .EndTag, "workbook")?
+    assert s.next()? is .Eof
+    assert s.next()? is .Eof
+
+    let ws_log = assert_log_same(WORKSHEET_XML, [1u64, 2, 3, 7], std_opts)?
+    assert ws_log.contains("start q=worksheet l=worksheet p=")
+    assert ws_log.contains("empty q=dimension l=dimension p= @ref=\"A1:B2\"/ref/")
+    assert ws_log.contains("start q=c l=c p= @r=\"A1\"/r/ @t=\"inlineStr\"/t/")
+    assert ws_log.contains("start q=is l=is p=")
+    assert ws_log.contains("start q=t l=t p= @xml:space=\"preserve\"/space/xml")
+    assert ws_log.contains("text")
+    let ws = open_scanner(WORKSHEET_XML)
+    let _ = pull_kind(mut ws, .Pi)?
+    let _ = pull_named(mut ws, .StartTag, "worksheet")?
+    let ws_dim = pull_kind(mut ws, .EmptyTag)?
+    assert_attr_val(ws_dim, ws.buffer(), "ref", .Local, "A1:B2")
+
+    let sst_log = assert_log_same(SHARED_STRINGS_XML, [1u64, 5], std_opts)?
+    assert sst_log.contains("@count=\"2\"/count/ @uniqueCount=\"2\"/uniqueCount/")
+    let ss = open_scanner(SHARED_STRINGS_XML)
+    for _ in 0..3u64 { let _ = pull_token(mut ss)? }
+    let text1 = pull_kind(mut ss, .Text)?
+    assert decode(text1.content(ss.buffer())) == "Alpha & Beta"
+    for _ in 0..4u64 { let _ = pull_token(mut ss)? }
+    let text2 = pull_token(mut ss)?
+    assert decode(text2.content(ss.buffer())) == " Gamma \u{1F642} "
+
+    let ct_log = assert_log_same(CONTENT_TYPES_XML, [3u64], std_opts)?
+    assert ct_log.contains("empty q=Default l=Default p= @Extension=\"rels\"")
+    assert ct_log.contains("@PartName=\"/xl/workbook.xml\"")
+    let rl_log = assert_log_same(RELS_XML, [1u64, 11], std_opts)?
+    assert rl_log.contains("empty q=Relationship l=Relationship p= @Id=\"rId1\"")
+    let rs = open_scanner(RELS_XML)
+    let _ = pull_token(mut rs)?
+    let _ = pull_token(mut rs)?
+    let rel1 = pull_token(mut rs)?
+    let rel2 = pull_token(mut rs)?
+    assert_attr_val(rel2, rs.buffer(), "Target", .Local, "https://example.com/?a=1&b=2")
+    assert rel1.attr(rs.buffer(), "missing") is .None
+}
+
+test "scanner preserves quoted tag delimiters, attribute whitespace, and empty non-tag iterators" {
+    let data = "<p:sldId id=\"256\" r:id=\"rId2\" note=\"a > b &amp; c\" single='x>y'/>"
+    let log = assert_log_same(data, [1u64, 2], Options.standard())?
+    for needle in ["empty", "q=p:sldId l=sldId p=p", "@id=\"256\"", "@r:id=\"rId2\"", "@note=\"a > b &amp; c\"", "@single='x>y'"] {
+        assert log.contains(needle)
+    }
+    let s = open_scanner(data)
+    let t = pull_token(mut s)?
+    let buf = s.buffer()
+    assert t.end == data.len()
+    assert t.attr_count == 4
+    assert_attr_val(t, buf, "note", .Local, "a > b & c")
+    assert_attr_val(t, buf, "r:id", .Qualified, "rId2")
+    assert_attr_raw(t, buf, "r:id", .Qualified, b"rId2")
+    assert_attr_val(t, buf, "id", .Qualified, "256")
+    assert_attr_raw(t, buf, "id", .Qualified, b"256")
+    assert t.attr_qualified(buf, "missing") is .None
+    assert s.next()? is .Eof
+
+    let sp = open_scanner("<a ></a><b x = \"1\" y= '2' z=\"\"/>")
+    let a = pull_kind(mut sp, .StartTag)?
+    assert a.attr_count == 0
+    let ait = a.attrs(sp.buffer())
+    assert ait.next(sp.buffer()) is .None
+    let end_a = pull_kind(mut sp, .EndTag)?
+    let eit = end_a.attrs(sp.buffer())
+    assert eit.next(sp.buffer()) is .None
+    let b = pull_kind(mut sp, .EmptyTag)?
+    let sbuf = sp.buffer()
+    assert b.attr_count == 3
+    let wants: [AttrCheck; 3] = [
+        AttrCheck { qual: "x", prefix: "", local: "x", value: "1", quote: '"' },
+        AttrCheck { qual: "y", prefix: "", local: "y", value: "2", quote: '\'' },
+        AttrCheck { qual: "z", prefix: "", local: "z", value: "", quote: '"' },
+    ]
+    let bit = b.attrs(sbuf)
+    for want in wants {
+        if bit.next(sbuf) is .Some(attr) { assert_attr_check(attr, sbuf, want) } else { std.r#test.fail_msg("expected attribute ${want.qual}") }
+    }
+    assert bit.next(sbuf) is .None
+}
+
+test "scanner emits comments, CDATA, PIs, declarations, and literal CDATA-end errors without loading external entities" {
+    let std_opts = Options.standard()
+    let data = "<?xml version=\"1.0\"?><!-- note <x> &amp; --><!DOCTYPE root [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><root><![CDATA[<tag> &amp; ]] b]]><t xml:space=\"preserve\">A &amp; &#65; &#x1F642; &xxe; &unknown;</t><!-- <ignored/> --></root>"
+    let _ = assert_log_same(data, [1u64, 7], std_opts)?
+    let s = open_scanner(data)
+    let _ = pull_named(mut s, .Pi, "xml")?
+    let comment = pull_kind(mut s, .Comment)?
+    assert std.bytes.eq(comment.content(s.buffer()), " note <x> &amp; ")
+    let decl = pull_kind(mut s, .Declaration)?
+    assert std.bytes.eq(decl.qualified(s.buffer()), "DOCTYPE")
+    assert std.bytes.eq(decl.content(s.buffer()), "DOCTYPE root [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]")
+    let _ = pull_named(mut s, .StartTag, "root")?
+    let cdata = pull_kind(mut s, .Cdata)?
+    assert std.bytes.eq(cdata.content(s.buffer()), "<tag> &amp; ]] b")
+    let t = pull_named(mut s, .StartTag, "t")?
+    let tbuf = s.buffer()
+    if t.attr(tbuf, "space") is .Some(a) {
+        assert_attr_check(a, tbuf, AttrCheck { qual: "xml:space", prefix: "xml", local: "space", value: "preserve", quote: '"' })
+    } else {
+        std.r#test.fail_msg("expected xml:space attribute")
+    }
+    let text = pull_kind(mut s, .Text)?
+    let raw = text.content(s.buffer())
+    assert std.bytes.eq(raw, b"A &amp; &#65; &#x1F642; &xxe; &unknown;")
+    assert decode(raw) == "A & A \u{1F642} &xxe; &unknown;"
+    let _ = pull_named(mut s, .EndTag, "t")?
+    let second = pull_kind(mut s, .Comment)?
+    assert std.bytes.eq(second.content(s.buffer()), " <ignored/> ")
+    let _ = pull_named(mut s, .EndTag, "root")?
+    assert s.next()? is .Eof
+
+    let _ = assert_log_same(BANG_PI_DOC, [1u64, 7], std_opts)?
+    for (input, at) in CDATA_END_ERR_CASES { assert_error_same(input, .Malformed { at, fault: .UnexpectedCdataEnd }) }
+    let want_split: Error = .Malformed { at: 6, fault: .UnexpectedCdataEnd }
+    assert split_push_error(["<r>abc]", "]>def</r>"]) == .Some(want_split)
+    assert split_push_error(["<r>abc]]", ">def</r>"]) == .Some(want_split)
+    assert split_push_error(["<r>abc]", "]", ">def</r>"]) == .Some(want_split)
+    assert split_push_error(["<r>abc", "]]", ">def</r>"]) == .Some(want_split)
+    let _ = assert_log_same("<r a=\"]]>\">a]b>c ]> a]]b>c<!-- ]]> --><?pi ]]>?>tail]]</r>", [1u64, 2, 3], std_opts)?
+}
+
+test "DOCTYPE internal subsets ignore nested comments and PIs and enforce caps and bracket depth" {
+    let std_opts = Options.standard()
+    for (input, body) in DOCTYPE_SUBSET_CASES {
+        let log = assert_log_same(input, [1u64, 2, 3], std_opts)?
+        assert log == "decl q=DOCTYPE l=DOCTYPE p= body=${body}\nempty q=doc l=doc p=\n"
+    }
+    assert_error_same("<!DOCTYPE doc [ <!-- ]><doc/>", .Truncated(0))
+    assert_error_same("<!DOCTYPE doc [ <?pi ]><doc/>", .Truncated(0))
+    assert_error_same("<!DOCTYPE d [<!-- a -- b -->]>", .Malformed { at: 20, fault: .InvalidComment })
+    assert_error_same("<!DOCTYPE d [<!-- a --->]>", .Malformed { at: 20, fault: .InvalidComment })
+    assert_error_same("<!DOCTYPE a]>", .Malformed { at: 11, fault: .BadMarkup })
+    assert_error_same("<!DOCTYPE a [<!ELEMENT b EMPTY>]]>", .Malformed { at: 32, fault: .BadMarkup })
+    let _ = assert_log_same("<!DOCTYPE a [<!ELEMENT b EMPTY>]><a/>", [1u64], std_opts)?
+    let _ = assert_log_same("<!DOCTYPE a \"]\"><a/>", [1u64], std_opts)?
+
+    let prefix_doc = "<!DOCTYPE d [<!-- a --><?p b?>]>"
+    for k in 1..prefix_doc.len() { assert_error_same(prefix_doc[0..k], .Truncated(0)) }
+
+    let c_doc = "<!DOCTYPE d [<!--x-->]>"
+    let _ = assert_log_same(c_doc, [1u64], Options { max_token_bytes: 23 })?
+    for cap in [14u64, 15, 16, 22] {
+        let opts = Options { max_token_bytes: cap }
+        let want: Error = .TooLarge { at: 0, cap }
+        assert scan_error(c_doc, 1, opts) == .Some(want)
+        assert scan_error(c_doc, c_doc.len(), opts) == .Some(want)
+    }
+    let p_doc = "<!DOCTYPE d [<?p ]>?>]>"
+    let _ = assert_log_same(p_doc, [1u64], Options { max_token_bytes: 23 })?
+    for cap in [14u64, 22] {
+        let opts = Options { max_token_bytes: cap }
+        let want: Error = .TooLarge { at: 0, cap }
+        assert scan_error(p_doc, 1, opts) == .Some(want)
+        assert scan_error(p_doc, p_doc.len(), opts) == .Some(want)
+    }
+}
+
+test "entity decoding resolves predefined and numeric references and preserves malformed or invalid-UTF-8 bytes" {
+    for (input, want) in ENTITY_CASES { assert decode(input) == want }
+    let bad: [u8; 1] = [255]
+    let out = std.bytes.Bytes.with_capacity(512)
+    decode_into(bad, mut out)
+    assert std.bytes.eq(out.view_of(), bad)
+    assert decode(bad) == "\u{FFFD}"
+    assert std.bytes.eq(decode(b"hi\xFF&amp;ok\xC3<"), b"hi\xEF\xBF\xBD&ok\xEF\xBF\xBD<")
+
+    let tail_pad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefXYZ"
+    let src = std.bytes.Bytes.with_capacity(512)
+    let want = std.bytes.Bytes.with_capacity(512)
+    for lead in DECODE_FLUSH_LEADS {
+        src.clear()
+        want.clear()
+        out.clear()
+        push_repeat(mut src, 'p', lead)
+        push_repeat(mut want, 'p', lead)
+        src.push_str("&#x1F600;&amp;&lt;&gt;&quot;&apos;&#000000000000000065;&#x0000000041;&#X41;&#0;&#x110000;&unknown;")
+        want.push_str("\u{1F600}&<>\"'AA&#X41;&#0;&#x110000;&unknown;")
+        src.push_str(tail_pad)
+        want.push_str(tail_pad)
+        src.push_byte('&')
+        want.push_byte('&')
+        decode_into(src.view_of(), mut out)
+        assert std.bytes.eq(out.view_of(), want.view_of())
+        let want_s = want.to_str()?
+        assert decode(src.view_of()) == want_s
+    }
+
+    let dec_cases: [([u8], [u8]); 24] = [
+        (b"&", b"&"), (b"&a", b"&a"), (b"&am", b"&am"), (b"&amp", b"&amp"), (b"&amp;", b"&"), (b"&lt;", b"<"),
+        (b"&gt;", b">"), (b"&lt", b"&lt"), (b"&quot", b"&quot"), (b"&quot;", b"\""), (b"&apos", b"&apos"), (b"&apos;", b"'"),
+        (b"&#", b"&#"), (b"&#9", b"&#9"), (b"&#9;", b"\t"), (b"&#x9;", b"\t"), (b"&#x;", b"&#x;"), (b"&#;", b"&#;"),
+        (b"x&lt;", b"x<"), (b"xy&amp;", b"xy&"), (b"xyz&quot;", b"xyz\""), (b"01234567&apos;", b"01234567'"),
+        (b"0123456789abcdef&gt;", b"0123456789abcdef>"), (b"0123456789abcdef0123456789abcdef&amp;", b"0123456789abcdef0123456789abcdef&"),
+    ]
+    for (inp, expected) in dec_cases {
+        out.clear()
+        decode_into(inp, mut out)
+        assert std.bytes.eq(out.view_of(), expected)
+        assert std.bytes.eq(decode(inp), expected)
+    }
+}
+
+test "escaping strips illegal controls and noncharacters and round-trips through Scanner" {
+    let out = std.bytes.Bytes.with_capacity(512)
+    for (input, want) in ESCAPE_TEXT_CASES {
+        out.clear()
+        escape_text(mut out, input)
+        assert out.to_str()? == want
+    }
+    for (input, want) in ESCAPE_ATTR_CASES {
+        out.clear()
+        escape_attr(mut out, input)
+        assert out.to_str()? == want
+    }
+    let sample = "line 1\r\nline 2\t\"quoted\" & <tag> \u{e9} \u{1F642}"
+    for mode in ESCAPE_MODES {
+        out.clear()
+        escape_with_mode(mut out, sample, mode)
+        assert decode(out.view_of()) == sample
+    }
+
+    let raw = "\u{FFFE}a\u{FFFF}\u{FFFE}&\u{FFFD}\u{10FFFF}b\u{FFFF}"
+    let tbuf = std.bytes.Bytes.new()
+    escape_text(mut tbuf, raw)
+    assert tbuf.to_str()? == "a&amp;\u{FFFD}\u{10FFFF}b"
+    let abuf = std.bytes.Bytes.new()
+    escape_attr(mut abuf, raw)
+    assert abuf.to_str()? == "a&amp;\u{FFFD}\u{10FFFF}b"
+    let doc = std.bytes.Bytes.new()
+    doc.push_str("<r v=\"")
+    doc.push_bytes(abuf.view_of())
+    doc.push_str("\">")
+    doc.push_bytes(tbuf.view_of())
+    doc.push_str("</r>")
+    let _ = assert_log_same(doc.view_of(), [1u64], Options.standard())?
+    let s = open_scanner(doc.view_of())
+    let open = pull_token(mut s)?
+    assert_attr_val(open, s.buffer(), "v", .Local, "a&\u{FFFD}\u{10FFFF}b")
+    let body = pull_token(mut s)?
+    assert decode(body.content(s.buffer())) == "a&\u{FFFD}\u{10FFFF}b"
+
+    let pad = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let ef_src = probe_text(31, "\u{FEFF}\u{F8FF}\u{FFFE}\u{FFFF}\u{20AC}\u{e9}\u{1F600}", pad)?
+    let ef_want = probe_text(31, "\u{FEFF}\u{F8FF}\u{20AC}\u{e9}\u{1F600}", pad)?
+    out.clear()
+    escape_text(mut out, ef_src)
+    assert std.bytes.eq(out.view_of(), ef_want)
+
+    let clean = "The quick brown fox jumps over the lazy dog 0123456789 The quick brown fox jumps over the lazy dog 0123456789 end"
+    for mode in ESCAPE_MODES {
+        out.clear()
+        escape_with_mode(mut out, clean, mode)
+        assert std.bytes.eq(out.view_of(), clean)
+    }
+    let mixed = probe_text(40, "\u{0}\t\n\r\u{1f}\"'&<>", clean)?
+    let mixed_tw = probe_text(40, "\t\n&#13;\"'&amp;&lt;&gt;", clean)?
+    let mixed_aw = probe_text(40, "&#9;&#10;&#13;&quot;&apos;&amp;&lt;&gt;", clean)?
+    out.clear()
+    escape_text(mut out, mixed)
+    assert std.bytes.eq(out.view_of(), mixed_tw)
+    out.clear()
+    escape_attr(mut out, mixed)
+    assert std.bytes.eq(out.view_of(), mixed_aw)
+}
+
+test "escaping matches scalar reference across 32-byte, 512-byte, edge-length, and sparse-tail boundaries" {
+    let got = std.bytes.Bytes.with_capacity(1024)
+    for mode in ESCAPE_MODES {
+        for u in ESCAPE_UNITS {
+            got.clear()
+            escape_with_mode(mut got, u, mode)
+            let want_u = scalar_escape_ref(u, mode)
+            assert std.bytes.eq(got.view_of(), want_u.view_of())
+            for off in ESCAPE_OFFSETS {
+                let s = probe_text(off, u, ESCAPE_TAIL_99)?
+                got.clear()
+                escape_with_mode(mut got, s, mode)
+                let want = scalar_escape_ref(s, mode)
+                assert std.bytes.eq(got.view_of(), want.view_of())
+            }
+        }
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(600)
+    let want_t = std.bytes.Bytes.with_capacity(600)
+    let want_a = std.bytes.Bytes.with_capacity(600)
+    let ot = std.bytes.Bytes.with_capacity(600)
+    let oa = std.bytes.Bytes.with_capacity(600)
+    let di = std.bytes.Bytes.with_capacity(600)
+    for pad_len in ESCAPE_512_PADS {
+        fill_pad(mut raw, "&", 'a', pad_len, "\u{FFFE}\u{FFFD}\u{FFFF}<>\"'\r\n\tZ")
+        fill_pad(mut want_t, "&amp;", 'a', pad_len, "\u{FFFD}&lt;&gt;\"'&#13;\n\tZ")
+        fill_pad(mut want_a, "&amp;", 'a', pad_len, "\u{FFFD}&lt;&gt;&quot;&apos;&#13;&#10;&#9;Z")
+        ot.clear()
+        oa.clear()
+        let rs = raw.to_str()?
+        escape_text(mut ot, rs)
+        escape_attr(mut oa, rs)
+        assert std.bytes.eq(ot.view_of(), want_t.view_of())
+        assert std.bytes.eq(oa.view_of(), want_a.view_of())
+    }
+
+    for n in ESCAPE_EDGE_LENS {
+        fill_pad(mut raw, "", 'z', n, "")
+        ot.clear()
+        oa.clear()
+        di.clear()
+        let ps = raw.to_str()?
+        escape_text(mut ot, ps)
+        escape_attr(mut oa, ps)
+        decode_into(raw.view_of(), mut di)
+        assert ot.len() == n
+        assert oa.len() == n
+        assert di.len() == n
+        if n > 0 {
+            fill_pad(mut raw, "", 'z', n - 1, "&")
+            ot.clear()
+            oa.clear()
+            let hs = raw.to_str()?
+            escape_text(mut ot, hs)
+            escape_attr(mut oa, hs)
+            assert ot.len() == n + 4
+            assert oa.len() == n + 4
+        }
+    }
+
+    for n in ESCAPE_SPARSE_LENS {
+        raw.clear()
+        ot.clear()
+        raw.push_bytes(b"a\xEF\xBC\x8C&")
+        push_repeat(mut raw, 'm', n)
+        raw.push_byte('z')
+        escape_text(mut ot, raw.to_str()?)
+        assert ot.len() == raw.len() + 4
+        assert std.bytes.eq(decode(ot.view_of()), raw.view_of())
+    }
+
+    raw.clear()
+    oa.clear()
+    push_repeat(mut raw, 'x', 511)
+    raw.push_bytes(b"\xEF\xBF\xBEy")
+    escape_attr(mut oa, raw.to_str()?)
+    assert oa.len() == 512
+}
+
+test "malformed and truncated markup fail consistently and every document prefix matches across chunk splits" {
+    let std_opts = Options.standard()
+    for (input, want) in MARKUP_ERR_CASES { assert_error_same(input, want) }
+
+    let tag = "<a x=\"1\"/>"
+    for cut in 1..tag.len() {
+        let prefix = tag[0..cut]
+        assert scan_error(prefix, 1, std_opts) == .Some(.Truncated(0))
+        assert scan_error(prefix, cut, std_opts) == .Some(.Truncated(0))
+    }
+    assert assert_log_same("hello", [1u64], std_opts)? == "text body=hello\n"
+
+    let doc = "<?xml version=\"1.0\"?><root a=\"1\"><!--c--><![CDATA[x<y]]><t>text &amp;</t></root>"
+    for cut in 0..=doc.len() {
+        let prefix = doc[0..cut]
+        let whole = scan_error(prefix, std.num.max(1u64, cut), std_opts)
+        assert scan_error(prefix, 1, std_opts) == whole
+        if whole is .Some(err) { assert err is .Truncated(_) }
+    }
+}
+
+test "scanner advances offsets on closing bytes, compacts carry buffers, and preserves pending resume state" {
+    let data = "<a><b x=\"1\">text</b></a>"
+    let s = Scanner.new()
+    let calls: u64 = 0
+    let tokens: u64 = 0
+    let prev: u64 = 0
+    for cur in 0..data.len() {
+        s.push(data[cur..cur + 1])
+        drain_progress(mut s, .Feeding, mut calls, mut tokens, mut prev)?
+    }
+    s.finish()
+    drain_progress(mut s, .Finished, mut calls, mut tokens, mut prev)?
+    assert tokens == 5
+    assert s.offset() == data.len()
+    assert calls <= data.len() + tokens + 4
+    assert s.next()? is .Eof
+    assert s.offset() == data.len()
+
+    let many = std.bytes.Bytes.with_capacity(2048)
+    for _ in 0..200u64 { many.push_str("<r a=\"1\"/>") }
+    let stream = Scanner.new()
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < many.len() {
+        let stop = std.num.min(at + 5, many.len())
+        stream.push(many.view_range(at, stop))
+        at = stop
+        drain_named_count(mut stream, .Feeding, "r", mut seen)?
+        assert stream.buffered_bytes() <= 32
+    }
+    stream.finish()
+    drain_named_count(mut stream, .Finished, "r", mut seen)?
+    assert seen == 200
+
+    let eager_data = "hi<a x=\"1\"><!--c--><![CDATA[d]]><?p e?><!DOCTYPE q [<!ELEMENT q ANY>]></a>"
+    let eager = Scanner.new()
+    let eager_seen: u64 = 0
+    for cur in 0..eager_data.len() {
+        eager.push(eager_data[cur..cur + 1])
+        loop {
+            match eager.next()? {
+                .Token(_) => eager_seen += 1,
+                idle => {
+                    check_idle_step(idle, .Feeding)
+                    break
+                },
+            }
+        }
+    }
+    assert eager_seen == 7
+    assert eager.offset() == eager_data.len()
+    eager.finish()
+    assert eager.next()? is .Eof
+
+    let pending = bytes_with_pad("<r/>", 'a', 96, "<r/>")
+    let cs = Scanner.new()
+    cs.push(pending.view_range(0, 45))
+    let _ = pull_kind(mut cs, .EmptyTag)?
+    assert cs.next()? is .NeedMore
+    assert cs.offset() == 4
+    assert cs.buffered_bytes() == 41
+    cs.push(pending.view_range(45, pending.len()))
+    let text = pull_kind(mut cs, .Text)?
+    assert text.start == 0
+    assert text.end == 96
+    assert text.content(cs.buffer()).len() == 96
+    assert cs.offset() == 100
+    let _ = pull_kind(mut cs, .EmptyTag)?
+    cs.finish()
+    assert cs.next()? is .Eof
+    assert cs.offset() == pending.len()
+}
+
+test "scanner enforces token and attribute caps identically across whole and fragmented chunks" {
+    let std_opts = Options.standard()
+    assert scan_error("<a/>", 1, Options { max_token_bytes: 4 }) is .None
+    assert scan_error("1234", 1, Options { max_token_bytes: 4 }) is .None
+    assert scan_error("<a x=\"1\"/>", 1, Options { max_token_bytes: 10 }) is .None
+    assert scan_error("<r a=\"1\" b=\"2\"/>", 1, Options { max_attributes: 2 }) is .None
+    for (input, cap, want) in CAP_ERR_CASES {
+        let opts = options_for_cap(cap)
+        assert scan_error(input, 1, opts) == .Some(want)
+        assert scan_error(input, input.len(), opts) == .Some(want)
+    }
+    assert scan_error("<a/><1>", 1, std_opts) == .Some(.Malformed { at: 5, fault: .BadName })
+    assert scan_error("<a/><!--x", 1, std_opts) == .Some(.Truncated(4))
+    assert scan_error("<a/><", 1, std_opts) == .Some(.Truncated(4))
+
+    let cap16 = Options { max_token_bytes: 16 }
+    let want16: Error = .TooLarge { at: 0, cap: 16 }
+    let buf = std.bytes.Bytes.with_capacity(48)
+    let frag_forms: [(str, u8, str); 4] = [("<!--", 'c', "-->"), ("<![CDATA[", 'd', "]]>"), ("<?pi ", 'e', "?>"), ("<!DOCTYPE ", 'f', ">")]
+    for (prefix, fill, suffix) in frag_forms {
+        fill_pad(mut buf, prefix, fill, 20, suffix)
+        let bv = buf.view_of()
+        assert scan_error(bv, 1, cap16) == .Some(want16)
+        assert scan_error(bv, bv.len(), cap16) == .Some(want16)
+    }
+}
+
+test "try_push enforces max_buffer_bytes without mutation and keeps scanner errors terminal" {
+    let err_s = open_scanner("<>")
+    assert next_err(mut err_s) == .Some(.Malformed { at: 1, fault: .MissingName })
+    assert next_err(mut err_s) == .Some(.WrongState(0))
+
+    let fin_s = open_scanner("<a/>")
+    let _ = pull_kind(mut fin_s, .EmptyTag)?
+    assert fin_s.next()? is .Eof
+    fin_s.push(" ")
+    assert next_err(mut fin_s) == .Some(.WrongState(4))
+
+    let s = Scanner.with_options(Options { max_buffer_bytes: 8 })
+    assert try_push_err(mut s, "<a/>") is .None
+    assert s.buffered_bytes() == 4
+    let before_len = s.buffer().len()
+    assert try_push_err(mut s, "<bcd/>") == .Some(.TooLarge { at: 0, cap: 8 })
+    assert s.buffered_bytes() == 4
+    assert s.buffer().len() == before_len
+    assert s.offset() == 0
+
+    assert try_push_err(mut s, "<b/>") is .None
+    assert s.buffered_bytes() == 8
+    let _ = pull_kind(mut s, .EmptyTag)?
+    assert s.offset() == 4
+    assert s.buffered_bytes() == 4
+
+    let pre_compact_len = s.buffer().len()
+    assert try_push_err(mut s, "12345") == .Some(.TooLarge { at: 4, cap: 8 })
+    assert s.buffer().len() == pre_compact_len
+    assert s.buffered_bytes() == 4
+    assert s.offset() == 4
+
+    assert try_push_err(mut s, "<c/>") is .None
+    assert s.buffered_bytes() == 8
+    let _ = pull_kind(mut s, .EmptyTag)?
+    let _ = pull_kind(mut s, .EmptyTag)?
+    s.finish()
+    assert s.next()? is .Eof
+    assert try_push_err(mut s, " ") == .Some(.WrongState(12))
+    assert next_err(mut s) == .Some(.WrongState(12))
+
+    let def = Scanner.with_options(Options { max_token_bytes: 5 })
+    assert try_push_err(mut def, "01234567890") == .Some(.TooLarge { at: 0, cap: 10 })
+    assert def.buffered_bytes() == 0
+    assert try_push_err(mut def, "0123456789") is .None
+    assert def.buffered_bytes() == 10
+
+    let zero = Scanner.with_options(Options { max_token_bytes: 0 })
+    assert try_push_err(mut zero, "") is .None
+    assert try_push_err(mut zero, "x") == .Some(.TooLarge { at: 0, cap: 0 })
+    assert zero.buffered_bytes() == 0
+
+    let sat = Scanner.with_options(Options { max_token_bytes: std.u64.MAX })
+    assert try_push_err(mut sat, "<ok/>") is .None
+    assert sat.buffered_bytes() == 5
+
+    let bad = Scanner.new()
+    bad.push("<>")
+    assert next_err(mut bad) == .Some(.Malformed { at: 1, fault: .MissingName })
+    assert try_push_err(mut bad, "<a/>") == .Some(.WrongState(0))
+}
+
+test "fragmented tokens and streaming worksheets scale linearly in examined_bytes with bounded buffered_bytes" {
+    let std_opts = Options.standard()
+    let data = std.bytes.Bytes.with_capacity(200)
+    for (prefix, fill, suffix) in LINEAR_FORMS {
+        let prev: Option<u64> = .None
+        for n in [64u64, 128] {
+            fill_pad(mut data, prefix, fill, n, suffix)
+            let run = scan_trace_fixed(data.view_of(), 1, std_opts, .Omit)
+            assert run.err is .None
+            assert run.offset == data.len()
+            assert run.examined >= data.len()
+            assert run.examined <= 4 * data.len() + 64
+            if prev is .Some(pw) { assert run.examined <= pw * 2 + 64 }
+            prev = .Some(run.examined)
+        }
+    }
+
+    let chunk_64k: u64 = 65_536
+    let sheet250 = build_streaming_worksheet(250)
+    let sheet500 = build_streaming_worksheet(500)
+    let sheet1000 = build_streaming_worksheet(1000)
+    assert sheet500.len() > chunk_64k
+    assert sheet1000.len() > chunk_64k * 2
+
+    let run250_1 = run_streaming_worksheet(sheet250.view_of(), 1)?
+    let run250_64k = run_streaming_worksheet(sheet250.view_of(), chunk_64k)?
+    assert run250_1.rows == 250
+    assert run250_1.cells == 750
+    assert run250_1.tokens == run250_64k.tokens
+    assert run250_1.text_bytes == run250_64k.text_bytes
+
+    let run500_1 = run_streaming_worksheet(sheet500.view_of(), 1)?
+    let run500_64k = run_streaming_worksheet(sheet500.view_of(), chunk_64k)?
+    assert run500_1.rows == 500
+    assert run500_1.cells == 1500
+    assert run500_1.tokens == run500_64k.tokens
+    assert run500_1.rows == run500_64k.rows
+    assert run500_1.cells == run500_64k.cells
+    assert run500_1.text_bytes == run500_64k.text_bytes
+
+    assert_examined_band(run250_1, sheet250.len())
+    assert_examined_band(run500_1, sheet500.len())
+    assert run500_1.examined * sheet250.len() <= run250_1.examined * sheet500.len() + 64 * sheet250.len()
+    assert run500_1.max_carry <= 256
+    assert run500_1.max_peak <= 256
+
+    let run1000_64k = run_streaming_worksheet(sheet1000.view_of(), chunk_64k)?
+    assert run1000_64k.rows == 1000
+    assert run1000_64k.cells == 3000
+    assert_examined_band(run500_64k, sheet500.len())
+    assert_examined_band(run1000_64k, sheet1000.len())
+    assert run1000_64k.examined * sheet500.len() <= run500_64k.examined * sheet1000.len() + 64 * sheet500.len()
+    assert run500_64k.max_carry <= 256
+    assert run1000_64k.max_carry <= 256
+    assert run1000_64k.max_peak <= chunk_64k + 256
+}
+
+test "malformed UTF-8, illegal controls, and noncharacters fail identically across chunk splits" {
+    let bad_utf8: [([u8], u64); 51] = [
+        (b"a\x80b", 1), (b"<!--\x80-->", 4), (b"<![CDATA[\xbf]]>", 9), (b"<?\x80?>", 2),
+        (b"<?pi \x80?>", 5), (b"<a x=\"\x80\"/>", 6), (b"<\x80/>", 1), (b"<a\x80/>", 2),
+        (b"</\x80>", 2), (b"</a\x80>", 3), (b"<a \x80=\"1\"/>", 3), (b"<a x\x80=\"1\"/>", 4),
+        (b"<!\x80>", 2), (b"<!DOCTYPE \x80>", 10),
+        (b"<\xc0\xaf>", 1), (b"x\xc1\xbfy", 1), (b"<a v=\"\xc0\x80\"/>", 6), (b"<a\xe0\x80\xaf/>", 2),
+        (b"<!--\xe0\x9f\xbf-->", 4), (b"<![CDATA[\xf0\x80\x80\xaf]]>", 9), (b"<a \xf0\x8f\xbf\xbf=\"1\"/>", 3),
+        (b"<\xed\xa0\x80/>", 1), (b"<a\xed\xbf\xbf/>", 2), (b"<r>\xed\xa0\x80</r>", 3), (b"<r a=\"\xed\xbf\xbf\"/>", 6),
+        (b"<!--\xed\xa0\x80-->", 4), (b"<![CDATA[\xed\xbf\xbf]]>", 9), (b"<?pi \xed\xa0\x80?>", 5),
+        (b"ok\xf4\x90\x80\x80", 2), (b"ok\xf5\x80\x80\x80", 2), (b"ok\xff", 2), (b"<\xf4\x90\x80\x80/>", 1),
+        (b"a\xc3<b/>", 1), (b"a\xc3", 1), (b"a\xe2\x82", 1), (b"a\xf0\x9f\x99", 1),
+        (b"<a\xc3/>", 2), (b"<a x=\"\xe2\x82\"/>", 6), (b"<!--\xc3-->", 4), (b"<![CDATA[\xf0\x9f\x99]]>", 9),
+        (b"<?pi \xc3?>", 5), (b"<a>\xc0\xaf</a>", 3), (b"<a>\xe0\x80\xaf</a>", 3), (b"<a>\xed\xa0\x80</a>", 3), (b"<a>\xf0\x80\x80\xaf</a>", 3),
+        (b"<a>\xf4\x90\x80\x80</a>", 3), (b"<a>\x80</a>", 3), (b"<a v=\"\xed\xa0\x80\"/>", 6),
+        (b"</a\xff>", 3), (b"<p>\xE6\x97\xA5\xEF\xBF</p>", 6), (b"<p>\xE6\x97<x/></p>", 3),
+    ]
+    for (input, at) in bad_utf8 { assert_error_same(input, .Malformed { at, fault: .InvalidUtf8 }) }
+
+    let bad_char: [([u8], u64); 36] = [
+        (b"a\x00b", 1), (b"<!--\x00-->", 4), (b"<![CDATA[\x00]]>", 9), (b"<?pi \x00?>", 5),
+        (b"<a x=\"\x00\"/>", 6), (b"<\x00/>", 1), (b"<a \x00=\"1\"/>", 3),
+        (b"a\x01b", 1), (b"a\x08b", 1), (b"a\x0bb", 1), (b"a\x0cb", 1), (b"a\x0eb", 1), (b"a\x1fb", 1),
+        (b"<!--a\x0bb-->", 5), (b"<![CDATA[a\x0cb]]>", 10), (b"<?pi a\x1f?>", 6), (b"<a x=\"a\x07b\"/>", 7),
+        (b"a\xef\xbf\xbeb", 1), (b"a\xef\xbf\xbfb", 1), (b"<!--\xef\xbf\xbe-->", 4), (b"<!--\xef\xbf\xbf-->", 4),
+        (b"<![CDATA[\xef\xbf\xbe]]>", 9), (b"<![CDATA[\xef\xbf\xbf]]>", 9), (b"<?pi \xef\xbf\xbe?>", 5), (b"<?pi \xef\xbf\xbf?>", 5),
+        (b"<a x=\"\xef\xbf\xbe\"/>", 6), (b"<a x=\"\xef\xbf\xbf\"/>", 6), (b"<\xef\xbf\xbe/>", 1), (b"<a \xef\xbf\xbf=\"1\"/>", 3),
+        (b"<a>\xef\xbf\xbe</a>", 3), (b"<a>\xef\xbf\xbf</a>", 3), (b"<?p \xef\xbf\xbe?>", 4), (b"<a v=\"\xef\xbf\xbe\"/>", 6),
+        (b"<a\xef\xbf\xbe/>", 2), (b"<p>\xE6\x97\xA5\xEF\xBF\xBE</p>", 6), (b"<p>\xE6\x97\xA5\xEF\xBF\xBF</p>", 6),
+    ]
+    for (input, at) in bad_char { assert_error_same(input, .Malformed { at, fault: .InvalidChar }) }
+
+    let legal = "<r a=\"\t\r\n\u{7f}\u{e000}\u{fffd}\u{10ffff}\">\t\r\n\u{7f}\u{fffd}<!--\t\r\n\u{fffd}--><![CDATA[\t\r\n\u{10ffff}]]><?pi \t\r\n\u{fffd}?></r>"
+    let _ = assert_log_same(legal, [1u64, 2, 5], Options.standard())?
+}
+
+test "Unicode XML 1.0 names and UTF-8 documents match across chunk splits and reject non-name scalars" {
+    let std_opts = Options.standard()
+    let valid = "<?\u{03c0} \u{e9}?><\u{03a9}:caf\u{e9}\u{b7}\u{0301} \u{03a9}:\u{540d}\u{203f}\u{2040}=\"ok\" \u{10400}=\"\u{1f642}\">\u{e000}\u{f0000}</\u{03a9}:caf\u{e9}\u{b7}\u{0301}>"
+    let _ = assert_log_same(valid, [1u64, 2, 3, 5], std_opts)?
+    let s = open_scanner(valid)
+    let pi = pull_kind(mut s, .Pi)?
+    assert std.bytes.eq(pi.qualified(s.buffer()), "\u{03c0}")
+    let tag = pull_kind(mut s, .StartTag)?
+    let tbuf = s.buffer()
+    assert tag.attr_count == 2
+    assert std.bytes.eq(tag.prefix(tbuf), "\u{03a9}")
+    assert std.bytes.eq(tag.local(tbuf), "caf\u{e9}\u{b7}\u{0301}")
+    assert_attr_val(tag, tbuf, "\u{540d}\u{203f}\u{2040}", .Local, "ok")
+    assert_attr_val(tag, tbuf, "\u{10400}", .Local, "\u{1f642}")
+
+    let udoc: [u8] = b"<caf\xc3\xa9:\xc3\xa9l\xc3\xa9ment na\xc3\xafve=\"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\" a='1'  b = \"2\" \tc=\"\xf0\x9f\x9a\x80\">caf\xc3\xa9\r\n\t\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xef\xbf\xbd\xf0\x9f\x9a\x80<!-- \xc3\xa9 - \xe6\x97\xa5 --><![CDATA[\xc3\xa9]\xe6\x97\xa5]]><?caf\xc3\xa9 \xc3\xa9?><\xc3\xa9mpty/\x3e<\xc3\xa9:a\x3e</\xc3\xa9:a></caf\xc3\xa9:\xc3\xa9l\xc3\xa9ment >"
+    let _ = assert_log_same(udoc, [1u64, 3, 7, 31], std_opts)?
+    let _ = assert_log_same(b"<a\xc2\xb7b a\xc2\xb7c=\"x\"/>", [1u64], std_opts)?
+
+    let ok_u8 = "<p>\u{65e5}\u{672c}\u{8a9e}\u{ff0c}\u{30c6}\u{30b9}\u{30c8} \u{1f680} r\u{e9}sum\u{e9} na\u{ef}ve caf\u{e9} \u{43f}\u{440}\u{438}\u{432}\u{435}\u{442}\u{ff0c}\u{4e16}\u{754c}</p>"
+    let _ = assert_log_same(ok_u8, [1u64, 3], std_opts)?
+    let su = open_scanner(ok_u8)
+    let _ = pull_kind(mut su, .StartTag)?
+    let _ = pull_kind(mut su, .Text)?
+    let _ = pull_kind(mut su, .EndTag)?
+    assert su.next()? is .Eof
+
+    let bad_names: [([u8], u64); 33] = [
+        (b"<\xc2\xb7/>", 1), (b"<\xcc\x81/>", 1), (b"<\xe2\x80\xbf/>", 1),
+        (b"<a \xc2\xb7=\"1\"/>", 3), (b"<a \xcc\x81=\"1\"/>", 3), (b"<a \xe2\x80\xbf=\"1\"/>", 3),
+        (b"<\xc2\x85/>", 1), (b"<a\xc2\x85/>", 2), (b"<\xc2\xa1/>", 1), (b"<a \xc2\xa1=\"1\"/>", 3),
+        (b"<\xc3\x97/>", 1), (b"<a\xc3\x97/>", 2), (b"</\xc3\x97>", 2), (b"</a\xc3\x97>", 3),
+        (b"<a \xc3\x97=\"1\"/>", 3), (b"<a x\xc3\x97=\"1\"/>", 4), (b"<\xc3\xb7/>", 1), (b"<a x\xc3\xb7=\"1\"/>", 4),
+        (b"<\xcd\xbe/>", 1), (b"<\xe2\x80\x80/>", 1), (b"<a\xe2\x80\x80/>", 2), (b"<\xe2\x80\x94/>", 1),
+        (b"<a \xe2\x80\x94=\"1\"/>", 3), (b"<a x\xe2\x80\x94=\"1\"/>", 4), (b"<a\xe2\x86\x92/>", 2), (b"<\xe2\xbf\xb0/>", 1),
+        (b"<\xe3\x80\x80/>", 1), (b"<a \xe3\x80\x80=\"1\"/>", 3), (b"<\xee\x80\x80/>", 1), (b"<a x\xee\x80\x80=\"1\"/>", 4),
+        (b"<\xef\xb7\x90/>", 1), (b"<\xf3\xb0\x80\x80/>", 1), (b"<a x\xf3\xb0\x80\x80=\"1\"/>", 4),
+    ]
+    for (input, at) in bad_names { assert_error_same(input, .Malformed { at, fault: .BadName }) }
+    assert_error_same(b"<?\xc3\x97?>", .Malformed { at: 2, fault: .InvalidPi })
+    assert_error_same(b"<?pi\xc3\x97?>", .Malformed { at: 4, fault: .InvalidPi })
+    assert_error_same(b"<?\xc3\x97 ok?>", .Malformed { at: 2, fault: .InvalidPi })
+
+    let forged_raw: [u8] = b"<a x\xc3\x97=\"1\"/>"
+    let forged_tok = make_forged_empty_tag(forged_raw, 1)
+    let forged_it = forged_tok.attrs(forged_raw)
+    assert forged_it.next(forged_raw) is .None
+}
+
+test "multi-byte UTF-8 prefixes enforce max_token_bytes before NeedMore and pass at exact cap" {
+    let cap4 = Options { max_token_bytes: 4 }
+    let err_cases: [Utf8CapErr; 9] = [
+        Utf8CapErr { input: b"abc\xf0\x90\x80", at: 0, kind: .TooLarge(4) },
+        Utf8CapErr { input: b"<ab\xf0\x90\x80", at: 0, kind: .TooLarge(4) },
+        Utf8CapErr { input: b"<?\xf0\x90\x80", at: 0, kind: .TooLarge(4) },
+        Utf8CapErr { input: b"<!\xf0\x90\x80", at: 0, kind: .TooLarge(4) },
+        Utf8CapErr { input: b"abc\xf0\x90\x20", at: 0, kind: .TooLarge(4) },
+        Utf8CapErr { input: b"abc\xff\x90\x80", at: 3, kind: .InvalidUtf8 },
+        Utf8CapErr { input: b"a\xf0<r/>", at: 1, kind: .InvalidUtf8 },
+        Utf8CapErr { input: b"abc\xf0<r/>", at: 3, kind: .InvalidUtf8 },
+        Utf8CapErr { input: b"abc\xf0", at: 3, kind: .InvalidUtf8 },
+    ]
+    for row in err_cases {
+        let want: Error = match row.kind {
+            .TooLarge(cap) => .TooLarge { at: row.at, cap },
+            .InvalidUtf8 => .Malformed { at: row.at, fault: .InvalidUtf8 },
+        }
+        let r1 = scan_bounded_carry(row.input, 1, cap4)
+        let rfull = scan_bounded_carry(row.input, row.input.len(), cap4)
+        assert r1.err == .Some(want)
+        assert r1.max_pull_carry <= 4
+        assert r1.max_need_more_carry <= 4
+        assert rfull.err == .Some(want)
+        assert rfull.max_need_more_carry <= 4
+        assert scan_error(row.input, 2, cap4) == .Some(want)
+        assert scan_error(row.input, 3, cap4) == .Some(want)
+        assert finish_error(row.input, cap4) == .Some(want)
+    }
+
+    let ok_cases: [[u8]; 5] = [b"ab\xc3\xa9", b"a\xe2\x82\xac", b"\xf0\x9f\x99\x82", b"<\xc3\xa9>", b"\xf0\x9f\x99\x82<\xc3\xa9>"]
+    for sample in ok_cases {
+        let r1 = scan_bounded_carry(sample, 1, cap4)
+        let rfull = scan_bounded_carry(sample, sample.len(), cap4)
+        assert r1.err is .None
+        assert r1.max_pull_carry <= 4
+        assert rfull.err is .None
+        assert rfull.max_pull_carry <= 4
+        let _ = assert_log_same(sample, [1u64], cap4)?
+    }
+}
+
+test "attributes require whitespace, reject duplicates across bloom and hash paths, and allow opt-out" {
+    let std_opts = Options.standard()
+    let no_ws: [[u8]; 5] = [b"<a b=\"1\"c=\"2\"/>", b"<a b='1'c='2'/>", b"<a b=\"1\"c=\"2\">", b"<a b=\"1\"1=\"2\"/>", b"<a b=\"1\"\xce\xb1=\"2\"/>"]
+    for sample in no_ws { assert_error_same(sample, .Malformed { at: 8, fault: .BadAttribute }) }
+    assert split_push_error(["<a b=\"1\"", "c=\"2\"/>"]) == .Some(.Malformed { at: 8, fault: .BadAttribute })
+    assert split_push_error(["<a b=\"1\"", " ", "c=\"2\"/>"]) is .None
+    for sample in VALID_ATTR_SPACING { let _ = assert_log_same(sample, [1u64], std_opts)? }
+
+    let raw_ns: [u8] = b"<a b=\"1\"c=\"2\"/>"
+    let tok_ns = make_forged_empty_tag(raw_ns, 2)
+    let it_ns = tok_ns.attrs(raw_ns)
+    if it_ns.next(raw_ns) is .Some(first_a) { assert std.bytes.eq(first_a.qualified(raw_ns), "b") } else { std.r#test.fail_msg("expected first attribute before missing space") }
+    assert it_ns.next(raw_ns) is .None
+
+    for (input, at) in DUP_ATTR_ERR_CASES {
+        let want: Error = .Malformed { at, fault: .BadAttribute }
+        assert_error_same(input, want)
+        let fin = open_scanner(input)
+        assert next_err(mut fin) == .Some(want)
+    }
+    let dup_second: Error = .Malformed { at: 13, fault: .BadAttribute }
+    assert_error_same("<r/><a x=\"1\" x=\"2\"/>", dup_second)
+    assert finish_error("<r/><a x=\"1\" x=\"2\"/>", std_opts) == .Some(dup_second)
+    assert_error_same(b"<a \xc3\xa9=\"1\" \xc3\xa9=\"2\"/>", .Malformed { at: 10, fault: .BadAttribute })
+    assert_error_same("<a x=\"1\" x=\"2\" bad>", .Malformed { at: 18, fault: .MissingEquals })
+    let _ = assert_log_same("<a p:x=\"1\" q:x=\"2\"/>", [1u64], std_opts)?
+
+    let sf = Scanner.new()
+    sf.push("<a x=\"1\" x=\"2\"/>")
+    assert next_err(mut sf) == .Some(.Malformed { at: 9, fault: .BadAttribute })
+    assert next_err(mut sf) == .Some(.WrongState(0))
+    let ss = Scanner.new()
+    ss.push("<a x=\"1\"")
+    assert ss.next()? is .NeedMore
+    ss.push(" x=\"2\"/>")
+    assert next_err(mut ss) == .Some(.Malformed { at: 9, fault: .BadAttribute })
+    assert next_err(mut ss) == .Some(.WrongState(0))
+
+    let permissive = Options { reject_duplicate_attrs: false }
+    let dup_src = "<a x=\"1\" x=\"2\"/>"
+    let _ = assert_log_same(dup_src, [1u64], permissive)?
+    let sp = open_scanner_with(dup_src, permissive)
+    let ptok = pull_token(mut sp)?
+    assert_attr_val(ptok, sp.buffer(), "x", .Local, "1")
+
+    for ok_tag in DUP_ATTR_OK_TAGS {
+        let s = open_scanner(ok_tag)
+        let _ = pull_token(mut s)?
+        assert s.next()? is .Eof
+    }
+
+    let spair = open_scanner("<t aa=\"1\" ab=\"2\"/><u a=\"1\" b=\"2\" c=\"3\" d=\"4\" e=\"5\"/>")
+    let tp = pull_token(mut spair)?
+    assert tp.attr_count == 2
+    let tu = pull_token(mut spair)?
+    assert tu.attr_count == 5
+    assert spair.next()? is .Eof
+
+    let near_src = "<t a=\"123456789012345\" b=\"1234567890123456\" c=\"12345678901234567\">123456789012345</t><u x=\"1\" y=\"2\">1234567890123456</u><v>12345678901234567</v>"
+    let s2 = open_scanner(near_src)
+    let want_texts: [str; 3] = ["123456789012345", "1234567890123456", "12345678901234567"]
+    let ti: u64 = 0
+    let counts: u64 = 0
+    loop {
+        match s2.next()? {
+            .Token(token) => {
+                counts += 1
+                if token.kind is .Text {
+                    assert std.bytes.eq(token.content(s2.buffer()), want_texts[ti])
+                    ti += 1
+                }
+            },
+            idle => {
+                check_idle_step(idle, .Finished)
+                break
+            },
+        }
+    }
+    assert counts == 9
+    assert ti == 3
+
+    let big_ok = std.bytes.Bytes.new()
+    build_many_attrs_tag(mut big_ok, 20)
+    big_ok.push_str("/>")
+    let _ = assert_log_same(big_ok.view_of(), [1u64], std_opts)?
+
+    let big_dup = std.bytes.Bytes.new()
+    build_many_attrs_tag(mut big_dup, 20)
+    big_dup.push_byte(' ')
+    let dup_off = big_dup.len()
+    big_dup.push_str("a0=\"dup\"/>")
+    assert_error_same(big_dup.view_of(), .Malformed { at: dup_off, fault: .BadAttribute })
+    let _ = assert_log_same(big_dup.view_of(), [1u64], permissive)?
+}
+
+test "classification tables, SIMD scanners, and lookup windows stay exact across width boundaries" {
+    for b: u32 in 0..256 {
+        let cls = XML_CHAR_CLASS[b.to_u64()]
+        let want_stop = if b < 0x80 {
+            let ascii_start = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == ':'
+            let ascii_name = ascii_start || (b >= '0' && b <= '9') || b == '-' || b == '.'
+            let ascii_ws = b == '\t' || b == '\n' || b == '\r' || b == ' '
+            let ascii_xml = ascii_ws || b >= ' '
+            let ascii_text = ascii_xml && b != '<' && b != '>'
+            let ascii_ncname = ascii_name && b != ':'
+            assert is_name_start_char(b) == ascii_start
+            assert is_name_char(b) == ascii_name
+            assert is_xml_char(b) == ascii_xml
+            assert ((cls & 1) != 0) == ascii_start
+            assert ((cls & 2) != 0) == ascii_name
+            assert ((cls & 4) != 0) == ascii_ws
+            assert ((cls & 8) != 0) == ascii_text
+            assert ((cls & 16) != 0) == ascii_ncname
+            !ascii_text
+        } else {
+            assert cls == 0
+            true
+        }
+        let got_stop = (TEXT_STOP_LO[(b & 15).to_u64()] & TEXT_STOP_HI[(b >> 4).to_u64()]) != 0
+        assert got_stop == want_stop
+    }
+
+    let std_opts = Options.standard()
+    let ns_full = assert_log_same(NS_FAST_SAMPLE, [1u64, 7], std_opts)?
+    let _ = assert_log_same(LONG_TXT_SAMPLE, [1u64, 7], std_opts)?
+    let mix = "<:a :x=\"1\" v=\"0123456789abcdef0123456789abcdef01234567>ok\">0123456789abcdef0123456789abcdef\u{7f}01234567\u{e9}\u{20ac}<!--0123456789abcdef0123456789abcdef0123456789--><![CDATA[0123456789abcdef0123456789abcdef0123456789]]><?pi0123 0123456789abcdef0123456789abcdef0123456789?></:a >"
+    let _ = assert_log_same(mix, [1u64, 7, 16, 32], std_opts)?
+    let _ = assert_log_same("<:lead/><a:b:c/><ns:el x=\"1\" y:z='2'/>", [1u64], std_opts)?
+
+    for (input, csize, want) in EXAMINED_PINS {
+        let chunk = match csize { .Whole => input.len(), .Fixed(n) => n }
+        let run = scan_trace_fixed(input, chunk, std_opts, .Omit)
+        assert run.err is .None
+        assert run.examined == want
+    }
+
+    assert_error_same(b"0123456789abcdef0123456789abcdef0123456789\x0b<r/>", .Malformed { at: 42, fault: .InvalidChar })
+    assert_error_same(b"0123456789abcdef0123456789abcdef0123456789]]><r/>", .Malformed { at: 42, fault: .UnexpectedCdataEnd })
+    assert_error_same(b"0123456789abcdef0123456789abcde]]><r/>", .Malformed { at: 31, fault: .UnexpectedCdataEnd })
+
+    assert assert_log_same(NS_FAST_SAMPLE, [1u64], Options { max_token_bytes: 25 })? == ns_full
+    for c in [1u64, 7, NS_FAST_SAMPLE.len()] { assert scan_error(NS_FAST_SAMPLE, c, Options { max_token_bytes: 24 }) == .Some(.TooLarge { at: 0, cap: 24 }) }
+    let _ = assert_log_same(LONG_TXT_SAMPLE, [1u64], Options { max_token_bytes: 44 })?
+    for c in [1u64, 7, LONG_TXT_SAMPLE.len()] { assert scan_error(LONG_TXT_SAMPLE, c, Options { max_token_bytes: 43 }) == .Some(.TooLarge { at: 0, cap: 43 }) }
+    for c in [1u64, 7, NS_FAST_SAMPLE.len()] { assert scan_error(NS_FAST_SAMPLE, c, Options { max_attributes: 1 }) == .Some(.TooManyAttributes { at: 15, cap: 1 }) }
+
+    let scratch = std.bytes.Bytes.with_capacity(600)
+    let hit = std.bytes.Bytes.with_capacity(128)
+    for n in FIND_BYTE_LENS {
+        fill_pad(mut scratch, "", 'a', n, "")
+        let bv = scratch.view_of()
+        assert find_byte_far(bv, 0, n, '"') == n
+        assert find_dquote_wide(bv, 0, n) == n
+        if n > 0 {
+            let positions: [u64; 3] = [0, n / 2, n - 1]
+            for pos in positions {
+                fill_pad(mut hit, "", 'a', pos, "\"")
+                push_repeat(mut hit, 'a', n - pos - 1)
+                let hv = hit.view_of()
+                assert find_byte_far(hv, 0, n, '"') == pos
+                assert find_dquote_wide(hv, 0, n) == pos
+                if pos > 0 { assert find_byte_far(hv, pos, n, '"') == pos }
+            }
+        }
+    }
+
+    for pad in 58u64..=65 {
+        fill_pad(mut scratch, "<![CDATA[", 'a', pad, "]]x]\u{65e5}\u{672c}\u{8a9e}]]>")
+        let sc = open_scanner(scratch.view_of())
+        let _ = pull_kind(mut sc, .Cdata)?
+        assert sc.next()? is .Eof
+        fill_pad(mut scratch, "<!--", 'b', pad, "-x-\u{65e5}\u{672c}\u{8a9e}-->")
+        let sm = open_scanner(scratch.view_of())
+        let _ = pull_kind(mut sm, .Comment)?
+        assert sm.next()? is .Eof
+    }
+
+    for pad in WIDE_DELIM_PADS {
+        fill_pad(mut scratch, "<![CDATA[", 'x', pad, "]a]]b]]>")
+        let _ = assert_log_same(scratch.view_of(), [7u64], std_opts)?
+        fill_pad(mut scratch, "<!--", 'y', pad, "-a-b-->")
+        let _ = assert_log_same(scratch.view_of(), [7u64], std_opts)?
+        scratch.clear()
+        scratch.push_str("<t a='")
+        push_repeat(mut scratch, 'v', pad)
+        scratch.push_str("' b=\"")
+        push_repeat(mut scratch, 'w', pad)
+        scratch.push_str("\"/>")
+        let _ = assert_log_same(scratch.view_of(), [11u64], std_opts)?
+    }
+    fill_pad(mut scratch, "<!--", 'a', 127, "-->")
+    let _ = assert_log_same(scratch.view_of(), [5u64], std_opts)?
+    fill_pad(mut scratch, "<!--", 'a', 127, "--bad-->")
+    assert_error_same(scratch.view_of(), .Malformed { at: 131, fault: .InvalidComment })
+
+    for pad in EF_SKIP_PADS {
+        scratch.clear()
+        scratch.push_str("<p>")
+        push_repeat(mut scratch, 'a', pad)
+        scratch.push_bytes(b"\xEF\xBC\x8C\xEF\xBB\xBF\xEF\xBF\xBD")
+        push_repeat(mut scratch, 'b', 4)
+        scratch.push_str("</p>")
+        let _ = assert_log_same(scratch.view_of(), [1u64], std_opts)?
+        scratch.clear()
+        scratch.push_str("<p>")
+        push_repeat(mut scratch, 'a', pad)
+        scratch.push_bytes(b"\xEF\xBF\xBE</p>")
+        assert_error_same(scratch.view_of(), .Malformed { at: 3 + pad, fault: .InvalidChar })
+    }
+
+    let sn = open_scanner("<p id=\"1\" xlink:href=\"#x\" a:b=\"2\" empty:=\"3\" sp = '4' \t t=\"5\" />")
+    let ntok = pull_token(mut sn)?
+    let nbuf = sn.buffer()
+    assert_attr_raw(ntok, nbuf, "id", .Local, b"1")
+    if ntok.attr(nbuf, "href") is .Some(ha) {
+        assert std.bytes.eq(ha.prefix(nbuf), "xlink")
+        assert std.bytes.eq(ha.raw_value(nbuf), "#x")
+    } else {
+        std.r#test.fail_msg("expected href attribute")
+    }
+    assert ntok.attr(nbuf, "a:b") is .None
+    assert_attr_raw(ntok, nbuf, "a:b", .Qualified, b"2")
+    assert ntok.attr_qualified(nbuf, "href") is .None
+    assert_attr_raw(ntok, nbuf, "", .Local, b"3")
+    assert_attr_raw(ntok, nbuf, "sp", .Local, b"4")
+    assert_attr_raw(ntok, nbuf, "t", .Local, b"5")
+
+    let ts = open_scanner(b"<a b=\"1\" c='2'/>")
+    let ttok = pull_token(mut ts)?
+    let tbuf = ts.buffer()
+    assert_attr_raw(ttok, tbuf, "b", .Local, b"1")
+    assert_attr_raw(ttok, tbuf, "c", .Local, b"2")
+    assert ttok.attr(tbuf, "missing") is .None
+
+    let wide_tag = std.bytes.Bytes.with_capacity(200)
+    wide_tag.push_str("<e ")
+    for k in 0u64..14 {
+        wide_tag.push_byte('k')
+        wide_tag.push_u64(k)
+        wide_tag.push_str("=\"v")
+        wide_tag.push_u64(k * 7)
+        wide_tag.push_str("\" ")
+    }
+    wide_tag.push_str("ns:tail=\"ok\" sq='yes'/>")
+    let ws = open_scanner(wide_tag.view_of())
+    let wtok = pull_token(mut ws)?
+    let wbuf = ws.buffer()
+    assert_attr_raw(wtok, wbuf, "k0", .Local, b"v0")
+    assert_attr_raw(wtok, wbuf, "k13", .Local, b"v91")
+    assert_attr_raw(wtok, wbuf, "tail", .Local, b"ok")
+    assert_attr_raw(wtok, wbuf, "ns:tail", .Qualified, b"ok")
+    assert_attr_raw(wtok, wbuf, "sq", .Local, b"yes")
+    assert wtok.attr(wbuf, "absent") is .None
+}
+
+test "hot scanning, lookup, decoding, and escaping paths allocate zero heap memory" {
+    let hay = bytes_with_pad("", 'a', 80, "\"tail")
+    let hv = hay.view_of()
+    assert budget_find_byte_far(hv, 0, hv.len(), '"') == 80
+    assert budget_find_dquote_wide(hv, 0, hv.len()) == 80
+
+    let doc = std.bytes.Bytes.with_capacity(512)
+    doc.push_str("<?xml version=\"1.0\"?>")
+    build_many_attrs_tag(mut doc, 14)
+    doc.push_str(" ns:k=\"v\" sq='z'>caf\u{e9}\u{ff0c}<!-- ok --><![CDATA[raw]]></r>")
+    let s = open_scanner(doc.view_of())
+    assert budget_scanner_next(mut s)? is .Token(_)
+    if budget_scanner_next(mut s)? is .Token(tag) {
+        let buf = s.buffer()
+        match budget_token_attr(tag, buf, "k") {
+            .Some(a) => assert std.bytes.eq(a.raw_value(buf), b"v"),
+            .None => std.r#test.fail_msg("expected k attribute"),
+        }
+        match budget_token_attr_qualified(tag, buf, "ns:k") {
+            .Some(a) => assert std.bytes.eq(a.raw_value(buf), b"v"),
+            .None => std.r#test.fail_msg("expected ns:k attribute"),
+        }
+        let it = tag.attrs(buf)
+        let seen: u64 = 0
+        while budget_attributes_next(mut it, buf) is .Some(_) { seen += 1 }
+        assert seen == 16
+    } else {
+        std.r#test.fail_msg("expected start tag token")
+    }
+    let remaining: u64 = 0
+    loop {
+        match budget_scanner_next(mut s)? {
+            .Token(_) => remaining += 1,
+            idle => {
+                check_idle_step(idle, .Finished)
+                break
+            },
+        }
+    }
+    assert remaining == 4
+
+    let dec_plain: [u8] = b"plain-ascii-0123456789abcdef0123456789abcdef"
+    let dec_plain_out = decode_budget_fresh(dec_plain)
+    assert std.bytes.eq(dec_plain_out.view_of(), dec_plain)
+
+    let dec_ent: [u8] = b"a&amp;&lt;&gt;&quot;&apos;&#65;&#x1F642;&unknown;z"
+    let dec_ent_out = decode_budget_fresh(dec_ent)
+    assert std.bytes.eq(dec_ent_out.view_of(), "a&<>\"'A\u{1F642}&unknown;z")
+
+    let esc_src = probe_text(520, "&<>\"'\t\n\r\u{0}\u{FFFE}\u{FFFD}\u{FFFF}", "end")?
+    let esc_t_out = escape_budget_fresh(esc_src, .Text)
+    let esc_t_want = scalar_escape_ref(esc_src, .Text)
+    assert std.bytes.eq(esc_t_out.view_of(), esc_t_want.view_of())
+    let esc_a_out = escape_budget_fresh(esc_src, .Attr)
+    let esc_a_want = scalar_escape_ref(esc_src, .Attr)
+    assert std.bytes.eq(esc_a_out.view_of(), esc_a_want.view_of())
+}
+
+// Seeded differential and invariant models
+test "seeded accepted token streams scan identically across chunk splits and match whole-input attribute lookups" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let doc = std.bytes.Bytes.with_capacity(512)
+    let splits: Vec<u64> = []
+    for _ in 0..48u64 {
+        doc.clear()
+        let dup: DupPolicy = if t.pick(5) == 0 { .AllowDuplicates } else { .Unique }
+        let opts = match dup { .Unique => Options.standard(), .AllowDuplicates => Options { reject_duplicate_attrs: false } }
+        push_rand_valid_doc(mut t, mut doc, dup)
+        let dv = doc.view_of()
+        let whole = scan_trace_fixed(dv, std.num.max(1u64, dv.len()), opts, .Absolute)
+        assert_trace_bounds(whole, dv.len())
+        let one = scan_trace_fixed(dv, 1, opts, .Absolute)
+        assert_trace_bounds(one, dv.len())
+        assert one.log == whole.log
+        fill_random_splits(mut t, dv.len(), mut splits)
+        let rand = scan_trace_splits(dv, splits.view_of(), opts, .Absolute)
+        assert_trace_bounds(rand, dv.len())
+        assert rand.log == whole.log
+        verify_doc_attr_lookups(dv, opts)?
+    }
+}
+
+test "seeded mixed and malformed byte inputs produce identical outcomes across chunk splits" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let opts = Options.standard()
+    let doc = std.bytes.Bytes.with_capacity(256)
+    let tmp = std.bytes.Bytes.with_capacity(256)
+    let splits: Vec<u64> = []
+    let errs: u64 = 0
+    for _ in 0..80u64 {
+        doc.clear()
+        push_rand_malformed(mut t, mut doc, mut tmp)
+        let dv = doc.view_of()
+        let whole = scan_trace_fixed(dv, std.num.max(1u64, dv.len()), opts, .Absolute)
+        if whole.err is .Some(_) { errs += 1 }
+        let one = scan_trace_fixed(dv, 1, opts, .Absolute)
+        assert one.err == whole.err
+        assert one.log == whole.log
+        fill_random_splits(mut t, dv.len(), mut splits)
+        let rand = scan_trace_splits(dv, splits.view_of(), opts, .Absolute)
+        assert rand.err == whole.err
+        assert rand.log == whole.log
+    }
+    assert errs > 0
+}
+
+test "seeded escape_text and escape_attr match scalar reference and round-trip through Scanner and decode_into" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let edge_pads: [u64; 18] = [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 250, 256, 511, 512, 513]
+    let atoms: [str; 31] = [
+        "&", "<", ">", "\"", "'", "\t", "\n", "\r", "\u{0}", "\u{1}", "\u{8}",
+        "\u{b}", "\u{c}", "\u{1f}", "\u{7f}", "]", "]]>", "\u{e9}", "\u{20ac}",
+        "\u{65e5}", "\u{1f680}", "\u{ff0c}", "\u{feff}", "\u{f8ff}", "\u{fffd}",
+        "\u{fffe}", "\u{ffff}", "&#65;", "&amp;", "&unknown;", "x",
+    ]
+    let raw = std.bytes.Bytes.with_capacity(768)
+    let wrapped = std.bytes.Bytes.with_capacity(1024)
+    for _ in 0..48u64 {
+        raw.clear()
+        if t.bool() {
+            let pad = if t.bool() { edge_pads[t.pick(edge_pads.len())] } else { t.pick(80) }
+            push_repeat(mut raw, 'a', pad)
+        }
+        let pieces = t.pick(24)
+        for _ in 0..pieces {
+            if t.pick(8) == 0 { push_repeat(mut raw, 'b', 1 + t.pick(40)) } else { raw.push_str(atoms[t.pick(atoms.len())]) }
+        }
+        let s = raw.to_str()?
+        let stripped = scalar_strip_illegal(raw.view_of())
+        let stripped_s = stripped.to_str()?
+        for mode in ESCAPE_MODES {
+            let want = scalar_escape_ref(raw.view_of(), mode)
+            let got = escape_budget_fresh(s, mode)
+            let gv = got.view_of()
+            assert std.bytes.eq(gv, want.view_of())
+            let dec_out = decode_budget_fresh(gv)
+            assert std.bytes.eq(dec_out.view_of(), stripped.view_of())
+            assert decode(gv) == stripped_s
+
+            wrapped.clear()
+            match mode {
+                .Text => {
+                    wrapped.push_str("<r>")
+                    wrapped.push_bytes(gv)
+                    wrapped.push_str("</r>")
+                    let wv = wrapped.view_of()
+                    let _ = assert_log_same(wv, [1u64], Options.standard())?
+                    let sc = open_scanner(wv)
+                    let _ = pull_kind(mut sc, .StartTag)?
+                    if gv.len() > 0 {
+                        let body = pull_kind(mut sc, .Text)?
+                        assert decode(body.content(sc.buffer())) == stripped_s
+                    }
+                    let _ = pull_kind(mut sc, .EndTag)?
+                    assert sc.next()? is .Eof
+                },
+                .Attr => {
+                    let q: QuoteKind = if t.bool() { .Double } else { .Single }
+                    let qb = quote_byte(q)
+                    wrapped.push_str("<r v=")
+                    wrapped.push_byte(qb)
+                    wrapped.push_bytes(gv)
+                    wrapped.push_byte(qb)
+                    wrapped.push_str("/>")
+                    let wv = wrapped.view_of()
+                    let _ = assert_log_same(wv, [1u64], Options.standard())?
+                    let sc = open_scanner(wv)
+                    let tok = pull_kind(mut sc, .EmptyTag)?
+                    let sbuf = sc.buffer()
+                    if tok.attr(sbuf, "v") is .Some(attr) {
+                        assert std.bytes.eq(attr.raw_value(sbuf), gv)
+                        assert attr.value(sbuf) == stripped_s
+                    } else {
+                        std.r#test.fail_msg("expected v attribute after escaping")
+                    }
+                    assert sc.next()? is .Eof
+                },
+            }
+        }
+    }
+}
+
+test "seeded try_push, buffer caps, token caps, and compaction preserve scanner invariants" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let doc = std.bytes.Bytes.with_capacity(512)
+    let before_buf = std.bytes.Bytes.with_capacity(512)
+    let log = std.bytes.Bytes.with_capacity(512)
+    for _ in 0..64u64 {
+        doc.clear()
+        log.clear()
+        push_rand_valid_doc(mut t, mut doc, .Unique)
+        let dv = doc.view_of()
+        let max_tok: u64 = if t.pick(10) == 0 { 0 } else if t.bool() { 4 + t.pick(61) } else { 4_096 }
+        let max_buf: u64 = if t.pick(3) == 0 { 0 } else { 1 + t.pick(std.num.max(32u64, dv.len() + 4)) }
+        let opts = Options { max_token_bytes: max_tok, max_buffer_bytes: max_buf }
+        let eff_cap: u64 = if max_buf > 0 { max_buf } else { max_tok * 2 }
+        let s = Scanner.with_options(opts)
+        let cur: u64 = 0
+        let prev_off: u64 = 0
+        let prev_exam: u64 = 0
+        let stalled = false
+        let got_err: Option<Error> = .None
+        while cur < dv.len() && !stalled && got_err is .None {
+            if t.pick(6) == 0 { assert try_push_err(mut s, b"") is .None }
+            let stop = std.num.min(cur + 1 + t.pick(24), dv.len())
+            let chunk = dv[cur..stop]
+            let unread = s.buffered_bytes()
+            let off_before = s.offset()
+            let exam_before = s.examined_bytes()
+            before_buf.clear()
+            before_buf.push_bytes(s.buffer())
+            if unread > eff_cap || chunk.len() > eff_cap - unread {
+                assert try_push_err(mut s, chunk) == .Some(.TooLarge { at: off_before, cap: eff_cap })
+                assert s.buffered_bytes() == unread
+                assert s.offset() == off_before
+                assert s.examined_bytes() == exam_before
+                assert std.bytes.eq(s.buffer(), before_buf.view_of())
+                if unread < eff_cap {
+                    let take = eff_cap - unread
+                    assert try_push_err(mut s, dv[cur..cur + take]) is .None
+                    cur += take
+                } else {
+                    match step_record(mut s, mut log, mut prev_off, mut prev_exam) {
+                        .Token => (),
+                        .NeedMore => stalled = true,
+                        .Failed(e) => got_err = .Some(e),
+                    }
+                }
+            } else {
+                assert try_push_err(mut s, chunk) is .None
+                assert s.buffered_bytes() == unread + chunk.len()
+                assert s.offset() == off_before
+                cur = stop
+            }
+            let drains = t.pick(4)
+            for _ in 0..drains {
+                if stalled || got_err is .Some(_) { break }
+                match step_record(mut s, mut log, mut prev_off, mut prev_exam) {
+                    .Token => (),
+                    .NeedMore => break,
+                    .Failed(e) => got_err = .Some(e),
+                }
+            }
+        }
+        let whole_chunk = std.num.max(1u64, dv.len())
+        if got_err is .Some(err) {
+            assert err is .TooLarge { .. }
+            assert_terminal(mut s)
+            assert scan_error(dv, whole_chunk, opts) == .Some(err)
+        } else if !stalled {
+            s.finish()
+            got_err = drain_trace(mut s, mut log, .Absolute, .Finished, mut prev_exam)
+            if got_err is .Some(err) {
+                assert scan_error(dv, whole_chunk, opts) == .Some(err)
+            } else {
+                assert s.offset() == dv.len()
+                assert s.buffered_bytes() == 0
+                let whole = scan_trace_fixed(dv, whole_chunk, opts, .Absolute)
+                assert whole.err is .None
+                assert std.text.from_utf8_lossy(log.view_of()) == whole.log
+                assert try_push_err(mut s, b" ") == .Some(.WrongState(dv.len()))
+                assert next_err(mut s) == .Some(.WrongState(dv.len()))
+            }
+        } else {
+            assert s.buffered_bytes() == eff_cap
+            assert cur < dv.len()
+        }
+        assert s.offset() <= dv.len()
+        assert s.buffered_bytes() <= eff_cap
+    }
+}

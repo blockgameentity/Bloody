@@ -1,0 +1,652 @@
+/// Slot occupancy, hole pool, and hole-tracking helpers for `plan/slots.blood`,
+/// extracted mechanically into cohesive sibling files with no behavior changes.
+namespace blood.own;
+
+priv const HOLE_FLAG_WILD: u8 = 1u8
+priv const HOLE_FLAG_FIELD: u8 = 2u8
+priv const HOLE_FLAG_VARIANT: u8 = 4u8
+priv const HOLE_INIT_CAP: u64 = 16u64
+priv const HOLE_LOAD_NUM: u64 = 10u64
+priv const HOLE_LOAD_DEN: u64 = 7u64
+priv const HOLE_COMPACT_MIN_ELEMS: u64 = 65536u64
+priv const HOLE_COMPACT_ELEM_FACTOR: u64 = 4u64
+priv const HOLE_CACHE_MIN_ENTRIES: u64 = 16384u64
+priv const HOLE_CACHE_SET_FACTOR: u64 = 8u64
+priv const HOLE_REWALK_COMPACT_ELEMS: u64 = 4096u64
+
+/// Flat interner for per-slot canonical (lexicographically sorted, prefix-free) hole sets.
+/// Path IDs are 0-based; set IDs are 1-based with `0` reserved for the empty hole set so
+/// functions without holes allocate nothing. Compaction reclaims dead sets into `free_sets`
+/// (keeping live IDs stable without remapping) so retained elements stay `O(live)`.
+priv struct PlanHolePool {
+    priv path_steps: Vec<blood.cfg.Step> = []
+    priv path_off: Vec<u64> = []
+    priv path_len: Vec<u64> = []
+    priv path_flags: Vec<u8> = []
+    priv path_hashes: Vec<u64> = []
+    priv path_buckets: Vec<Option<u32>> = []
+    priv set_elems: Vec<u32> = []
+    priv set_off: Vec<u64> = []
+    priv set_len: Vec<u64> = []
+    priv set_flags: Vec<u8> = []
+    priv set_hashes: Vec<u64> = []
+    priv set_buckets: Vec<Option<u32>> = []
+    priv free_sets: Vec<u32> = []
+    priv live_set_count: u64 = 0
+    priv last_live_elems: u64 = 0
+    priv last_live_sets: u64 = 0
+    priv scratch: Vec<u32> = []
+    priv insert_cache: Map<u64, u32> = Map.new()
+    priv union_cache: Map<u64, u32> = Map.new()
+}
+
+/// What every slot holds at one point, as `verify_bir_own` walks it: its state, its interned
+/// per-slot hole-set ID (`0` when empty; lazily allocated like `mixed`), and the slots (`mixed`)
+/// whose holes differ between paths that met since it was last whole or empty, so a hole there
+/// may be one only some paths made.
+priv struct PlanOcc { priv states: Vec<compiler.SlotState>, priv holes: Vec<u32> = [], priv mixed: Vec<bool> = [] }
+
+priv fn plan_hole_id(occ: PlanOcc, slot: u64) -> u32 {
+    if slot < occ.holes.len() { occ.holes[slot] } else { 0u32 }
+}
+
+priv fn plan_set_hole_id(mut occ: PlanOcc, slot: u64, id: u32) {
+    if slot >= occ.holes.len() {
+        if id == 0u32 { return }
+        let need = occ.states.len()
+        compiler.grow_to(mut occ.holes, need, 0u32)
+    }
+    occ.holes[slot] = id
+}
+
+priv fn plan_occ_copy_into(mut dst: PlanOcc, src: PlanOcc) {
+    dst.states.clear()
+    dst.states.append_copy(src.states)
+    dst.holes.clear()
+    if src.holes.len() > 0 { dst.holes.append_copy(src.holes) }
+    dst.mixed.clear()
+    if src.mixed.len() > 0 { dst.mixed.append_copy(src.mixed) }
+}
+
+priv fn plan_mixed(occ: PlanOcc, slot: u64) -> bool { slot < occ.mixed.len() && occ.mixed[slot] }
+
+priv fn plan_set_mixed(mut occ: PlanOcc, slot: u64, v: bool) {
+    if slot >= occ.mixed.len() { if !v { return }; occ.mixed = [plan_mixed(occ, i) for i in 0..occ.states.len()] }
+    occ.mixed[slot] = v
+}
+
+@overflow(wrap)
+priv fn plan_hash_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * std.hash.FNV_PRIME
+}
+
+priv fn plan_step_tag(s: blood.cfg.Step) -> u8 {
+    match s {
+        blood.cfg.Step.Field { .. } => 0u8
+        blood.cfg.Step.VariantField { .. } => 1u8
+        blood.cfg.Step.Element { .. } => 2u8
+        blood.cfg.Step.Deref => 3u8
+        blood.cfg.Step.UnionField { .. } => 4u8
+    }
+}
+
+priv fn plan_step_flag(s: blood.cfg.Step) -> u8 {
+    match s {
+        blood.cfg.Step.Field { .. } => HOLE_FLAG_FIELD
+        blood.cfg.Step.VariantField { .. } => HOLE_FLAG_VARIANT
+        blood.cfg.Step.Element { .. } | blood.cfg.Step.Deref | blood.cfg.Step.UnionField { .. } => HOLE_FLAG_WILD
+    }
+}
+
+priv fn plan_slice_flags(steps: [blood.cfg.Step]) -> u8 {
+    let flags: u8 = 0u8
+    for s in steps { flags = flags | plan_step_flag(s) }
+    flags
+}
+
+priv fn plan_step_hash(h: u64, s: blood.cfg.Step) -> u64 {
+    let tagged = plan_hash_mix(h, plan_step_tag(s).to_u64())
+    match s {
+        blood.cfg.Step.Field { index } => plan_hash_mix(tagged, index.to_u64())
+        blood.cfg.Step.VariantField { variant, index } => plan_hash_mix(plan_hash_mix(tagged, variant.to_u64()), index.to_u64())
+        blood.cfg.Step.Element { at } => plan_hash_mix(tagged, blood.Ordinal.index(at))
+        blood.cfg.Step.Deref => tagged
+        blood.cfg.Step.UnionField { index } => plan_hash_mix(tagged, index.to_u64())
+    }
+}
+
+priv fn plan_step_cmp(a: blood.cfg.Step, b: blood.cfg.Step) -> Ordering {
+    let ta = plan_step_tag(a)
+    let tb = plan_step_tag(b)
+    if ta != tb { return ta.cmp(tb) }
+    match a {
+        blood.cfg.Step.Field { index: i } => if b is blood.cfg.Step.Field { index: j } { i.cmp(j) } else { Ordering.Equal }
+        blood.cfg.Step.VariantField { variant: va, index: ia } => if b is blood.cfg.Step.VariantField { variant: vb, index: ib } {
+            if va != vb { va.cmp(vb) } else { ia.cmp(ib) }
+        } else { Ordering.Equal }
+        blood.cfg.Step.Element { at: x } => if b is blood.cfg.Step.Element { at: y } {
+            blood.Ordinal.index(x).cmp(blood.Ordinal.index(y))
+        } else { Ordering.Equal }
+        blood.cfg.Step.Deref => Ordering.Equal
+        blood.cfg.Step.UnionField { index: i } => if b is blood.cfg.Step.UnionField { index: j } { i.cmp(j) } else { Ordering.Equal }
+    }
+}
+
+priv fn plan_mul_sat(a: u64, b: u64) -> u64 {
+    if b != 0 && a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+priv fn plan_max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// Precondition: `lens` is empty (all `n` entries live) or length `>= n` (skipping entries with `lens[i] == 0`), and `count` covers every non-skipped entry.
+priv fn plan_rehash_buckets(hashes: Vec<u64>, n: u64, count: u64, old_cap: u64, lens: Vec<u64>) -> Vec<Option<u32>> fails { blood.Unsupported } {
+    if n >= std.u32.MAX.to_u64() { fail plan_invalid() }
+    let cap: u64 = if old_cap == 0 { HOLE_INIT_CAP } else {
+        if old_cap > std.u64.MAX / 2 { fail plan_invalid() }
+        old_cap * 2
+    }
+    while plan_mul_sat(count, HOLE_LOAD_NUM) >= plan_mul_sat(cap, HOLE_LOAD_DEN) {
+        if cap > std.u64.MAX / 2 { fail plan_invalid() }
+        cap = cap * 2
+    }
+    let mask = cap - 1
+    let buckets = Vec.filled(cap, Option<u32>.None)
+    for i in 0..n {
+        if lens.len() != 0 && lens[i] == 0 { continue }
+        let slot = hashes[i] & mask
+        while buckets[slot] is .Some(_) { slot = (slot + 1) & mask }
+        buckets[slot] = .Some(i.to_u32())
+    }
+    buckets
+}
+
+priv fn plan_pool_path_eq_slice(pool: PlanHolePool, pid: u32, steps: [blood.cfg.Step]) -> bool {
+    let pi = pid.to_u64()
+    let len = pool.path_len[pi]
+    if len != steps.len() { return false }
+    let off = pool.path_off[pi]
+    for i in 0..len { if pool.path_steps[off + i] != steps[i] { break false } } else { true }
+}
+
+priv fn plan_pool_intern_slice(mut pool: PlanHolePool, steps: [blood.cfg.Step]) -> u32 fails { blood.Unsupported } {
+    let h: u64 = std.hash.FNV_BASIS
+    let flags: u8 = 0u8
+    for s in steps {
+        h = plan_step_hash(h, s)
+        flags = flags | plan_step_flag(s)
+    }
+    h = plan_hash_mix(h, steps.len())
+    let bcap = pool.path_buckets.len()
+    let insert_slot: u64 = 0
+    if bcap > 0 {
+        let mask = bcap - 1
+        let slot = h & mask
+        loop {
+            match pool.path_buckets[slot] {
+                .None => { insert_slot = slot; break }
+                .Some(cand) => {
+                    if pool.path_hashes[cand.to_u64()] == h && plan_pool_path_eq_slice(pool, cand, steps) {
+                        return cand
+                    }
+                    slot = (slot + 1) & mask
+                }
+            }
+        }
+    }
+    let idx = pool.path_len.len()
+    if idx >= std.u32.MAX.to_u64() { fail plan_invalid() }
+    let off = pool.path_steps.len()
+    pool.path_steps.reserve(steps.len())
+    for s in steps { pool.path_steps.push(s) }
+    pool.path_off.push(off)
+    pool.path_len.push(steps.len())
+    pool.path_flags.push(flags)
+    pool.path_hashes.push(h)
+    let n = idx + 1
+    if plan_mul_sat(n, HOLE_LOAD_NUM) >= plan_mul_sat(bcap, HOLE_LOAD_DEN) {
+        pool.path_buckets = plan_rehash_buckets(pool.path_hashes, n, n, bcap, [])?
+    } else {
+        pool.path_buckets[insert_slot] = .Some(idx.to_u32())
+    }
+    idx.to_u32()
+}
+
+priv fn plan_steps_slice_cmp(a: [blood.cfg.Step], b: [blood.cfg.Step]) -> Ordering {
+    let alen = a.len()
+    let blen = b.len()
+    let n = if alen < blen { alen } else { blen }
+    for i in 0..n {
+        let c = plan_step_cmp(a[i], b[i])
+        if !(c is Ordering.Equal) { return c }
+    }
+    alen.cmp(blen)
+}
+
+priv fn plan_steps_slice_prefix(a: [blood.cfg.Step], b: [blood.cfg.Step]) -> bool {
+    let alen = a.len()
+    if alen > b.len() { return false }
+    for i in 0..alen { if a[i] != b[i] { break false } } else { true }
+}
+
+priv fn plan_pool_pids_cmp(pool: PlanHolePool, a: u32, b: u32) -> Ordering {
+    if a == b { return Ordering.Equal }
+    let all = pool.path_steps.view_of()
+    let ai = a.to_u64()
+    let bi = b.to_u64()
+    let ao = pool.path_off[ai]
+    let bo = pool.path_off[bi]
+    plan_steps_slice_cmp(all[ao..ao + pool.path_len[ai]], all[bo..bo + pool.path_len[bi]])
+}
+
+priv fn plan_pool_path_prefix_of_slice(pool: PlanHolePool, pid: u32, steps: [blood.cfg.Step]) -> bool {
+    let pi = pid.to_u64()
+    let off = pool.path_off[pi]
+    plan_steps_slice_prefix(pool.path_steps.view_of()[off..off + pool.path_len[pi]], steps)
+}
+
+priv fn plan_pool_slice_prefix_of_path(steps: [blood.cfg.Step], pool: PlanHolePool, pid: u32) -> bool {
+    let pi = pid.to_u64()
+    let off = pool.path_off[pi]
+    plan_steps_slice_prefix(steps, pool.path_steps.view_of()[off..off + pool.path_len[pi]])
+}
+
+priv fn plan_pool_pids_prefix(pool: PlanHolePool, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let bi = b.to_u64()
+    let bo = pool.path_off[bi]
+    plan_pool_path_prefix_of_slice(pool, a, pool.path_steps.view_of()[bo..bo + pool.path_len[bi]])
+}
+
+priv fn plan_pool_lower_bound(pool: PlanHolePool, off: u64, len: u64, steps: [blood.cfg.Step]) -> u64 {
+    let all = pool.path_steps.view_of()
+    let lo: u64 = 0
+    let hi = len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let pi = pool.set_elems[off + mid].to_u64()
+        let po = pool.path_off[pi]
+        if plan_steps_slice_cmp(all[po..po + pool.path_len[pi]], steps) is Ordering.Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn plan_pool_lower_bound_pid(pool: PlanHolePool, off: u64, len: u64, pid: u32) -> u64 {
+    let pi = pid.to_u64()
+    let po = pool.path_off[pi]
+    plan_pool_lower_bound(pool, off, len, pool.path_steps.view_of()[po..po + pool.path_len[pi]])
+}
+
+priv fn plan_pool_push_elems(mut dst: Vec<u32>, src: Vec<u32>, from: u64, to: u64) {
+    if to <= from { return }
+    dst.reserve(to - from)
+    for i in from..to { dst.push(src[i]) }
+}
+
+/// Binary-search bound in `set_elems[off..off+len]` for entries extending `parent` with a next
+/// step whose tag equals `tag` (and, when `match_variant`, whose variant equals `variant`).
+/// `upper = false` gives the first matching entry; `upper = true` gives one past the last.
+priv fn plan_pool_bound_kind(pool: PlanHolePool, off: u64, len: u64, parent: [blood.cfg.Step], tag: u8, match_variant: bool, variant: u32, upper: bool) -> u64 {
+    let d = parent.len()
+    let lo: u64 = 0
+    let hi = len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let pi = pool.set_elems[off + mid].to_u64()
+        let poff = pool.path_off[pi]
+        let plen = pool.path_len[pi]
+        let n = if plen < d { plen } else { d }
+        let compared: Option<bool> = for k in 0..n {
+            let c = plan_step_cmp(pool.path_steps[poff + k], parent[k])
+            if !(c is Ordering.Equal) { break .Some(c is Ordering.Less) }
+        } else { .None }
+        let before = match compared {
+            .Some(value) => value
+            .None => if plen <= d {
+                true
+            } else {
+                let ps = pool.path_steps[poff + d]
+                let pt = plan_step_tag(ps)
+                if pt != tag {
+                    pt < tag
+                } else if match_variant && ps is blood.cfg.Step.VariantField { variant: pv, .. } && pv != variant {
+                    pv < variant
+                } else {
+                    upper
+                }
+            }
+        }
+        if before { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn plan_pool_in_holes(pool: PlanHolePool, set_id: u32, steps: [blood.cfg.Step]) -> bool {
+    plan_pool_find_cover(pool, set_id, steps) is .Some(_)
+}
+
+priv fn plan_pool_find_cover(pool: PlanHolePool, set_id: u32, steps: [blood.cfg.Step]) -> Option<u32> {
+    if set_id == 0u32 { return .None }
+    let si = (set_id - 1u32).to_u64()
+    let off = pool.set_off[si]
+    let len = pool.set_len[si]
+    let pos = plan_pool_lower_bound(pool, off, len, steps)
+    if pos < len && plan_pool_path_eq_slice(pool, pool.set_elems[off + pos], steps) {
+        return .Some(pool.set_elems[off + pos])
+    }
+    if pos > 0 && plan_pool_path_prefix_of_slice(pool, pool.set_elems[off + pos - 1], steps) {
+        return .Some(pool.set_elems[off + pos - 1])
+    }
+    .None
+}
+
+priv fn plan_pool_hits_hole(pool: PlanHolePool, set_id: u32, steps: [blood.cfg.Step]) -> bool {
+    if set_id == 0u32 { return false }
+    let si = (set_id - 1u32).to_u64()
+    let off = pool.set_off[si]
+    let len = pool.set_len[si]
+    let both = pool.set_flags[si] | plan_slice_flags(steps)
+    if (both & HOLE_FLAG_WILD) != 0u8 {
+        let all = pool.path_steps.view_of()
+        for k in 0..len {
+            let pi = pool.set_elems[off + k].to_u64()
+            let po = pool.path_off[pi]
+            if blood.cfg.steps_alias(all[po..po + pool.path_len[pi]], steps) { break true }
+        } else { false }
+    } else {
+        let pos = plan_pool_lower_bound(pool, off, len, steps)
+        if pos < len && plan_pool_slice_prefix_of_path(steps, pool, pool.set_elems[off + pos]) { return true }
+        if pos > 0 && plan_pool_path_prefix_of_slice(pool, pool.set_elems[off + pos - 1], steps) { return true }
+        if (both & (HOLE_FLAG_FIELD | HOLE_FLAG_VARIANT)) == (HOLE_FLAG_FIELD | HOLE_FLAG_VARIANT) {
+            for d in 0..steps.len() {
+                let opp: u8 = if steps[d] is blood.cfg.Step.Field { .. } { 1u8 } else { 0u8 }
+                let lo = plan_pool_bound_kind(pool, off, len, steps[0..d], opp, false, 0u32, false)
+                let hi = plan_pool_bound_kind(pool, off, len, steps[0..d], opp, false, 0u32, true)
+                if lo < hi { return true }
+            }
+        }
+        false
+    }
+}
+
+priv fn plan_pool_set_eq_scratch(pool: PlanHolePool, cand: u64, n: u64) -> bool {
+    if pool.set_len[cand] != n { return false }
+    let off = pool.set_off[cand]
+    for i in 0..n { if pool.set_elems[off + i] != pool.scratch[i] { break false } } else { true }
+}
+
+priv fn plan_pool_intern_scratch(mut pool: PlanHolePool) -> u32 fails { blood.Unsupported } {
+    let n = pool.scratch.len()
+    if n == 0 { return 0u32 }
+    let h: u64 = std.hash.FNV_BASIS
+    let flags: u8 = 0u8
+    for i in 0..n {
+        let pid = pool.scratch[i]
+        h = plan_hash_mix(h, pid.to_u64())
+        flags = flags | pool.path_flags[pid.to_u64()]
+    }
+    h = plan_hash_mix(h, n)
+    let bcap = pool.set_buckets.len()
+    let insert_slot: u64 = 0
+    if bcap > 0 {
+        let mask = bcap - 1
+        let slot = h & mask
+        loop {
+            match pool.set_buckets[slot] {
+                .None => { insert_slot = slot; break }
+                .Some(cand) => {
+                    let ci = cand.to_u64()
+                    if pool.set_hashes[ci] == h && plan_pool_set_eq_scratch(pool, ci, n) {
+                        return cand + 1u32
+                    }
+                    slot = (slot + 1) & mask
+                }
+            }
+        }
+    }
+    let reused = pool.free_sets.len() > 0
+    let idx: u64 = if reused {
+        let recycled = pool.free_sets.pop() catch { std.NotFound { .. } => fail plan_invalid() }
+        recycled.to_u64()
+    } else {
+        let next_idx = pool.set_len.len()
+        if next_idx >= std.u32.MAX.to_u64() - 1u64 { fail plan_invalid() }
+        next_idx
+    }
+    let off = pool.set_elems.len()
+    pool.set_elems.reserve(n)
+    for i in 0..n {
+        let pid = pool.scratch[i]
+        pool.set_elems.push(pid)
+    }
+    if reused {
+        pool.set_off[idx] = off
+        pool.set_len[idx] = n
+        pool.set_flags[idx] = flags
+        pool.set_hashes[idx] = h
+    } else {
+        pool.set_off.push(off)
+        pool.set_len.push(n)
+        pool.set_flags.push(flags)
+        pool.set_hashes.push(h)
+    }
+    pool.live_set_count += 1
+    if plan_mul_sat(pool.live_set_count, HOLE_LOAD_NUM) >= plan_mul_sat(bcap, HOLE_LOAD_DEN) {
+        pool.set_buckets = plan_rehash_buckets(pool.set_hashes, pool.set_len.len(), pool.live_set_count, 0u64, pool.set_len)?
+    } else {
+        pool.set_buckets[insert_slot] = .Some(idx.to_u32())
+    }
+    idx.to_u32() + 1u32
+}
+
+priv fn plan_pool_insert_pid(mut pool: PlanHolePool, set_id: u32, pid: u32) -> u32 fails { blood.Unsupported } {
+    let key = (set_id.to_u64() << 32) | pid.to_u64()
+    if pool.insert_cache.get_cloned(key) is .Some(cached) { return cached }
+    if set_id == 0u32 {
+        pool.scratch.clear()
+        pool.scratch.push(pid)
+        let res = plan_pool_intern_scratch(mut pool)?
+        pool.insert_cache.insert(key, res)
+        return res
+    }
+    let si = (set_id - 1u32).to_u64()
+    let off = pool.set_off[si]
+    let len = pool.set_len[si]
+    let pos = plan_pool_lower_bound_pid(pool, off, len, pid)
+    if (pos < len && pool.set_elems[off + pos] == pid)
+        || (pos > 0 && plan_pool_pids_prefix(pool, pool.set_elems[off + pos - 1], pid)) {
+        pool.insert_cache.insert(key, set_id)
+        return set_id
+    }
+    let skip_end = pos
+    while skip_end < len && plan_pool_pids_prefix(pool, pid, pool.set_elems[off + skip_end]) {
+        skip_end += 1
+    }
+    pool.scratch.clear()
+    plan_pool_push_elems(mut pool.scratch, pool.set_elems, off, off + pos)
+    pool.scratch.push(pid)
+    plan_pool_push_elems(mut pool.scratch, pool.set_elems, off + skip_end, off + len)
+    let res = plan_pool_intern_scratch(mut pool)?
+    pool.insert_cache.insert(key, res)
+    res
+}
+
+/// Forget every hole in `set_id` at or under `steps`; returns `set_id` without allocating on miss.
+priv fn plan_pool_drop_prefix(mut pool: PlanHolePool, set_id: u32, steps: [blood.cfg.Step]) -> u32 fails { blood.Unsupported } {
+    if set_id == 0u32 || steps.len() == 0 { return 0u32 }
+    let si = (set_id - 1u32).to_u64()
+    let off = pool.set_off[si]
+    let len = pool.set_len[si]
+    let lo = plan_pool_lower_bound(pool, off, len, steps)
+    if lo == len || !plan_pool_slice_prefix_of_path(steps, pool, pool.set_elems[off + lo]) {
+        return set_id
+    }
+    let hi = lo + 1
+    while hi < len && plan_pool_slice_prefix_of_path(steps, pool, pool.set_elems[off + hi]) {
+        hi += 1
+    }
+    if lo == 0 && hi == len { return 0u32 }
+    pool.scratch.clear()
+    plan_pool_push_elems(mut pool.scratch, pool.set_elems, off, off + lo)
+    plan_pool_push_elems(mut pool.scratch, pool.set_elems, off + hi, off + len)
+    plan_pool_intern_scratch(mut pool)?
+}
+
+priv fn plan_pool_remove_exact(mut pool: PlanHolePool, set_id: u32, pid: u32) -> u32 fails { blood.Unsupported } {
+    if set_id == 0u32 { return 0u32 }
+    let si = (set_id - 1u32).to_u64()
+    let off = pool.set_off[si]
+    let len = pool.set_len[si]
+    let pos = plan_pool_lower_bound_pid(pool, off, len, pid)
+    if pos == len || pool.set_elems[off + pos] != pid { return set_id }
+    if len == 1 { return 0u32 }
+    pool.scratch.clear()
+    plan_pool_push_elems(mut pool.scratch, pool.set_elems, off, off + pos)
+    plan_pool_push_elems(mut pool.scratch, pool.set_elems, off + pos + 1, off + len)
+    plan_pool_intern_scratch(mut pool)?
+}
+
+priv fn plan_pool_merge_into(mut scratch: Vec<u32>, pool: PlanHolePool, aoff: u64, alen: u64, b: [u32]) {
+    let blen = b.len()
+    scratch.clear()
+    scratch.reserve(alen + blen)
+    let i: u64 = 0; let j: u64 = 0; let has_last = false; let last: u32 = 0u32
+    while i < alen || j < blen {
+        let cand: u32 = if i < alen && (j == blen || !(plan_pool_pids_cmp(pool, pool.set_elems[aoff + i], b[j]) is Ordering.Greater)) {
+            let e = pool.set_elems[aoff + i]; i += 1; e
+        } else {
+            let e = b[j]; j += 1; e
+        }
+        if !has_last || !plan_pool_pids_prefix(pool, last, cand) { scratch.push(cand); last = cand; has_last = true }
+    }
+}
+
+priv fn plan_pool_union(mut pool: PlanHolePool, a_id: u32, b_id: u32) -> u32 fails { blood.Unsupported } {
+    if a_id == b_id || b_id == 0u32 { return a_id }
+    if a_id == 0u32 { return b_id }
+    let lo_id = if a_id < b_id { a_id } else { b_id }
+    let hi_id = if a_id < b_id { b_id } else { a_id }
+    let key = (lo_id.to_u64() << 32) | hi_id.to_u64()
+    if pool.union_cache.get_cloned(key) is .Some(cached) { return cached }
+    let ai = (lo_id - 1u32).to_u64(); let bi = (hi_id - 1u32).to_u64()
+    let boff = pool.set_off[bi]
+    let blen = pool.set_len[bi]
+    let scratch = std.mem.replace<Vec<u32>>(mut pool.scratch, [])
+    plan_pool_merge_into(mut scratch, pool, pool.set_off[ai], pool.set_len[ai], pool.set_elems.view_of()[boff..boff + blen])
+    pool.scratch = move scratch
+    let res = plan_pool_intern_scratch(mut pool)?
+    pool.union_cache.insert(key, res)
+    res
+}
+
+/// Merge an already-sorted, prefix-free slice of path IDs directly into `a_id` without
+/// interning a separate temporary set for `sorted_b`.
+priv fn plan_pool_union_sorted(mut pool: PlanHolePool, a_id: u32, sorted_b: [u32]) -> u32 fails { blood.Unsupported } {
+    let blen = sorted_b.len()
+    if blen == 0 { return a_id }
+    let (aoff, alen) = if a_id == 0u32 { (0u64, 0u64) } else { let ai = (a_id - 1u32).to_u64(); (pool.set_off[ai], pool.set_len[ai]) }
+    let scratch = std.mem.replace<Vec<u32>>(mut pool.scratch, [])
+    plan_pool_merge_into(mut scratch, pool, aoff, alen, sorted_b)
+    pool.scratch = move scratch
+    plan_pool_intern_scratch(mut pool)?
+}
+
+/// Reclaim every interned hole set not referenced by `entry[*].holes` or `occ.holes`, keeping
+/// live set IDs stable without remapping and recycling freed interior IDs via `free_sets`.
+/// Must only be called when no local variable outside `entry` and `occ` holds a live set ID.
+priv fn plan_pool_compact(mut pool: PlanHolePool, entry: Vec<PlanOcc>, occ: PlanOcc) fails { blood.Unsupported } {
+    let nsets = pool.set_len.len()
+    if nsets == 0 {
+        pool.last_live_elems = 0
+        pool.last_live_sets = 0
+        pool.insert_cache = Map.new()
+        pool.union_cache = Map.new()
+        return
+    }
+    let live = Vec.filled(nsets, false)
+    for bi in 0..entry.len() {
+        let nh = entry[bi].holes.len()
+        for si in 0..nh {
+            let id = entry[bi].holes[si]
+            if id != 0u32 && (id - 1u32).to_u64() < nsets { live[(id - 1u32).to_u64()] = true }
+        }
+    }
+    for si in 0..occ.holes.len() {
+        let id = occ.holes[si]
+        if id != 0u32 && (id - 1u32).to_u64() < nsets { live[(id - 1u32).to_u64()] = true }
+    }
+    let live_sets: u64 = 0
+    let live_elems: u64 = 0
+    let new_nsets: u64 = 0
+    for i in 0..nsets {
+        let len = pool.set_len[i]
+        if live[i] && len > 0 {
+            live_sets += 1
+            live_elems += len
+            new_nsets = i + 1
+        }
+    }
+    if live_sets == 0 {
+        pool.set_elems = []
+        pool.set_off = []
+        pool.set_len = []
+        pool.set_flags = []
+        pool.set_hashes = []
+        pool.set_buckets = []
+        pool.free_sets = []
+        pool.live_set_count = 0
+        pool.last_live_elems = 0
+        pool.last_live_sets = 0
+        pool.insert_cache = Map.new()
+        pool.union_cache = Map.new()
+        return
+    }
+    if new_nsets >= std.u32.MAX.to_u64() - 1u64 { fail plan_invalid() }
+    let new_elems: Vec<u32> = Vec.with_capacity(live_elems)
+    let new_free: Vec<u32> = []
+    for i in 0..new_nsets {
+        let len = pool.set_len[i]
+        if live[i] && len > 0 {
+            let old_off = pool.set_off[i]
+            let new_off = new_elems.len()
+            plan_pool_push_elems(mut new_elems, pool.set_elems, old_off, old_off + len)
+            pool.set_off[i] = new_off
+        } else {
+            pool.set_off[i] = 0
+            pool.set_len[i] = 0
+            pool.set_flags[i] = 0u8
+            pool.set_hashes[i] = 0u64
+            new_free.push(i.to_u32())
+        }
+    }
+    pool.set_off.truncate(new_nsets)
+    pool.set_len.truncate(new_nsets)
+    pool.set_flags.truncate(new_nsets)
+    pool.set_hashes.truncate(new_nsets)
+    pool.set_elems = new_elems
+    pool.free_sets = new_free
+    pool.live_set_count = live_sets
+    pool.last_live_elems = live_elems
+    pool.last_live_sets = live_sets
+    pool.set_buckets = plan_rehash_buckets(pool.set_hashes, pool.set_len.len(), live_sets, 0u64, pool.set_len)?
+    pool.insert_cache = Map.new()
+    pool.union_cache = Map.new()
+}
+
+priv fn plan_pool_maybe_compact(mut pool: PlanHolePool, entry: Vec<PlanOcc>, occ: PlanOcc) fails { blood.Unsupported } {
+    let elem_limit = plan_max_u64(HOLE_COMPACT_MIN_ELEMS, plan_mul_sat(pool.last_live_elems, HOLE_COMPACT_ELEM_FACTOR))
+    if pool.set_elems.len() > elem_limit {
+        plan_pool_compact(mut pool, entry, occ)?
+        return
+    }
+    let cache_limit = plan_max_u64(HOLE_CACHE_MIN_ENTRIES, plan_mul_sat(pool.last_live_sets, HOLE_CACHE_SET_FACTOR))
+    if pool.insert_cache.len() + pool.union_cache.len() > cache_limit {
+        pool.insert_cache = Map.new()
+        pool.union_cache = Map.new()
+    }
+}

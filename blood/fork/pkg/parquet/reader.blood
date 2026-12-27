@@ -1,0 +1,297 @@
+/// Byte-slice, column-pruned Apache Parquet reader with row-group min/max statistics
+/// pruning, definition-level null bitmap handling, late-materialized selection-bitset
+/// filtering, and reusable scratch buffers (zero `unsafe`, zero FFI, zero host I/O).
+namespace parquet
+
+/// Comparison operator for `filter-sum` predicates.
+@derive(Copy, Eq, Show)
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Typed scalar literal for a filter predicate.
+@derive(Eq, Show)
+pub enum PredValue {
+    Int { v: i64 },
+    Float { v: f64 },
+    Bytes { v: Vec<u8> },
+}
+
+/// Resolved predicate bound to a leaf column index.
+@derive(Eq, Show)
+pub struct Predicate {
+    pub col_index: u64,
+    pub op: CmpOp,
+    pub value: PredValue,
+}
+
+/// Reusable scratch buffers shared across row groups and pages to avoid heap churn.
+pub struct QueryScratch {
+    priv page_buf: Vec<u8>,
+    priv dict_buf: Vec<u8>,
+    priv dict_i32: Vec<i32>,
+    priv dict_i64: Vec<i64>,
+    priv dict_f64: Vec<f64>,
+    priv dict_str_data: Vec<u8>,
+    priv dict_str_off: Vec<u64>,
+    priv codes: Vec<u32>,
+    priv def_bits: Vec<u64>,
+    priv sel_bits: Vec<u64>,
+    priv delta_vals: Vec<i64>,
+    priv zstd: std.compress.zstd.DecompressScratch,
+}
+
+pub fn QueryScratch.new() -> QueryScratch {
+    QueryScratch {
+        page_buf: Vec.new(),
+        dict_buf: Vec.new(),
+        dict_i32: Vec.new(),
+        dict_i64: Vec.new(),
+        dict_f64: Vec.new(),
+        dict_str_data: Vec.new(),
+        dict_str_off: Vec.new(),
+        codes: Vec.new(),
+        def_bits: Vec.new(),
+        sel_bits: Vec.new(),
+        delta_vals: Vec.new(),
+        zstd: std.compress.zstd.DecompressScratch.new(),
+    }
+}
+
+/// Result of `sum` over a single integer column.
+@derive(Copy, Eq, Show)
+pub struct SumResult {
+    pub count: u64,
+    pub nulls: u64,
+    pub sum: I128,
+}
+
+/// Result of exact `stats` over a single column.
+@derive(Eq, Show)
+pub struct ColStatsResult {
+    pub count: u64,
+    pub nulls: u64,
+    /// Signed bounds are available when both extrema fit in i64.
+    pub has_int: bool,
+    pub min_int: i64,
+    pub max_int: i64,
+    /// Exact bounds for any non-empty unsigned integer column.
+    pub has_uint: bool,
+    pub min_uint: u64,
+    pub max_uint: u64,
+    pub has_bytes: bool,
+    pub min_bytes: Vec<u8>,
+    pub max_bytes: Vec<u8>,
+    pub has_float: bool,
+    pub min_float: f64,
+    pub max_float: f64,
+}
+
+/// Result of `filter-sum`.
+@derive(Eq, Show)
+pub struct FilterSumResult {
+    pub count: u64,
+    pub sums: Vec<I128>,
+    pub has_val: Vec<bool>,
+}
+
+/// Read and validate `FileMetaData` from an in-memory Parquet file byte slice.
+pub fn read_metadata_slice(file: [u8]) -> FileMetaData fails { Error } {
+    let file_len: u64 = file.len()
+    if file_len < 12 {
+        fail .Truncated
+    }
+    if !has_parquet_magic(file, 0) {
+        fail .InvalidMagic
+    }
+    let footer_len: u64 = parse_footer_len(file[file_len - 8..file_len], file_len)?
+    let footer_start: u64 = file_len - 8 - footer_len
+    parse_file_metadata(file[footer_start..footer_start + footer_len])?
+}
+
+/// Extract `(codec, num_values, start, len)` for column `col_idx` in row group `rg_idx`.
+priv fn resolve_chunk_loc(
+    meta: FileMetaData,
+    rg_idx: u64,
+    col_idx: u64,
+    file_len: u64,
+) -> (CompressionCodec, u64, u64, u64) fails { Error } {
+    if rg_idx >= meta.row_groups.len() || col_idx >= meta.row_groups[rg_idx].columns.len() {
+        fail .InvalidPage
+    }
+    if meta.row_groups[rg_idx].columns[col_idx].file_path is .Some(_) {
+        fail .UnsupportedSchema { msg: "external column chunks are not supported" }
+    }
+    let cm = match meta.row_groups[rg_idx].columns[col_idx].meta_data {
+        .Some(m) => m,
+        .None => fail .InvalidPage,
+    }
+    let rg_rows: u64 = meta.row_groups[rg_idx].num_rows.to_u64()
+    let nvals: u64 = cm.num_values.to_u64()
+    if rg_rows > MAX_RG_ROWS || nvals > MAX_RG_ROWS {
+        fail .SizeLimit
+    }
+    if nvals != rg_rows {
+        fail .InvalidPage
+    }
+    let (start, clen) = column_chunk_span(cm, file_len)?
+    (cm.codec, nvals, start, clen)
+}
+
+/// Sum an `INT32` or `INT64` column over an in-memory Parquet file slice.
+pub fn sum_column_slice(file: [u8], meta: FileMetaData, col_idx: u64) -> SumResult fails { Error } {
+    check_col_index(meta, col_idx)?
+    let pt: PhysicalType = meta.leaves[col_idx].phys_type
+    if pt != .Int32 && pt != .Int64 {
+        fail .UnsupportedType { code: physical_type_code(pt) }
+    }
+    let is_opt: bool = meta.leaves[col_idx].repetition == .Optional
+    let sc = QueryScratch.new()
+    let res = SumResult { count: 0, nulls: 0, sum: I128.zero() }
+    for rg_i in 0..meta.row_groups.len() {
+        let (codec, nvals, start, clen) = resolve_chunk_loc(meta, rg_i, col_idx, file.len())?
+        let chunk = file[start..start + clen]
+        if meta.leaves[col_idx].is_unsigned {
+            let u = scan_unsigned_chunk(chunk, codec, meta.leaves[col_idx], nvals, .Sum, mut sc)?
+            res.count += u.count
+            res.nulls += u.nulls
+            res.sum.add_assign(u.sum)
+        } else {
+            sum_column_chunk(chunk, codec, pt, is_opt, nvals, mut sc, mut res)?
+        }
+    }
+    res
+}
+
+/// Compute exact `count`/`nulls`/`min`/`max` for a column over a byte slice.
+pub fn stats_column_slice(file: [u8], meta: FileMetaData, col_idx: u64) -> ColStatsResult fails { Error } {
+    check_col_index(meta, col_idx)?
+    let pt: PhysicalType = meta.leaves[col_idx].phys_type
+    let is_opt: bool = meta.leaves[col_idx].repetition == .Optional
+    let sc = QueryScratch.new()
+    let st = ColStatsResult {
+        count: 0,
+        nulls: 0,
+        has_int: false,
+        min_int: 0,
+        max_int: 0,
+        has_uint: false,
+        min_uint: 0,
+        max_uint: 0,
+        has_bytes: false,
+        min_bytes: Vec.new(),
+        max_bytes: Vec.new(),
+        has_float: false,
+        min_float: 0.0,
+        max_float: 0.0,
+    }
+    for rg_i in 0..meta.row_groups.len() {
+        let (codec, nvals, start, clen) = resolve_chunk_loc(meta, rg_i, col_idx, file.len())?
+        let chunk = file[start..start + clen]
+        if meta.leaves[col_idx].is_unsigned {
+            let u = scan_unsigned_chunk(chunk, codec, meta.leaves[col_idx], nvals, .Stats, mut sc)?
+            st.count += u.count
+            st.nulls += u.nulls
+            if u.count == 0 { continue }
+            if !st.has_uint || u.min < st.min_uint { st.min_uint = u.min }
+            if !st.has_uint || u.max > st.max_uint { st.max_uint = u.max }
+            st.has_uint = true
+        } else {
+            stats_column_chunk(chunk, codec, pt, is_opt, nvals, mut sc, mut st)?
+        }
+    }
+    if st.has_uint && st.max_uint <= std.i64.MAX.to_u64() {
+        st.has_int = true
+        st.min_int = st.min_uint.to_i64()
+        st.max_int = st.max_uint.to_i64()
+    }
+    st
+}
+
+/// Execute `filter-sum` over an in-memory Parquet file slice.
+pub fn filter_sum_slice(
+    file: [u8],
+    meta: FileMetaData,
+    preds: Vec<Predicate>,
+    sum_cols: Vec<u64>,
+) -> FilterSumResult fails { Error } {
+    for pi in 0..preds.len() {
+        let ci: u64 = preds[pi].col_index
+        check_col_index(meta, ci)?
+        check_predicate_type(meta.leaves[ci].phys_type, preds[pi].value)?
+    }
+    for si in 0..sum_cols.len() {
+        let ci: u64 = sum_cols[si]
+        check_col_index(meta, ci)?
+        let pt: PhysicalType = meta.leaves[ci].phys_type
+        if pt != .Int32 && pt != .Int64 {
+            fail .UnsupportedType { code: physical_type_code(pt) }
+        }
+    }
+    let sc = QueryScratch.new()
+    let sums: Vec<I128> = Vec.with_capacity(sum_cols.len())
+    let has_val: Vec<bool> = Vec.with_capacity(sum_cols.len())
+    for _ in 0..sum_cols.len() {
+        sums.push(I128.zero())
+        has_val.push(false)
+    }
+    let total_count: u64 = 0
+    for rg_i in 0..meta.row_groups.len() {
+        let rg_rows: u64 = meta.row_groups[rg_i].num_rows.to_u64()
+        if rg_rows > MAX_RG_ROWS {
+            fail .SizeLimit
+        }
+        if !row_group_can_match(meta, rg_i, preds)? {
+            continue
+        }
+        if rg_rows == 0 { continue }
+        bitset_reset(mut sc.sel_bits, rg_rows, true)?
+        let nw: u64 = bitset_words(rg_rows)
+        let n_preds: u64 = preds.len()
+        let alive: bool = for pi in 0..n_preds {
+            let ci: u64 = preds[pi].col_index
+            let pt: PhysicalType = meta.leaves[ci].phys_type
+            let is_opt: bool = meta.leaves[ci].repetition == .Optional
+            let (codec, _, start, clen) = resolve_chunk_loc(meta, rg_i, ci, file.len())?
+            let chunk = file[start..start + clen]
+            if meta.leaves[ci].is_unsigned {
+                let .Int { v } = preds[pi].value else { fail .InvalidQuery { msg: "integer predicate expected" } }
+                let op = UnsignedOp.Filter { op: preds[pi].op, target: v }
+                let _ = scan_unsigned_chunk(chunk, codec, meta.leaves[ci], rg_rows, op, mut sc)?
+            } else {
+                apply_predicate_chunk(chunk, codec, pt, is_opt, rg_rows, preds[pi], mut sc)?
+            }
+            if pi + 1 < n_preds && !bitset_any_in_range(sc.sel_bits, 0, rg_rows) {
+                break false
+            }
+        } else { true }
+        if !alive { continue }
+        let matched: u64 = bitset_count(sc.sel_bits, nw)
+        if matched == 0 { continue }
+        total_count += matched
+        for si in 0..sum_cols.len() {
+            let ci: u64 = sum_cols[si]
+            let pt: PhysicalType = meta.leaves[ci].phys_type
+            let is_opt: bool = meta.leaves[ci].repetition == .Optional
+            let (codec, _, start, clen) = resolve_chunk_loc(meta, rg_i, ci, file.len())?
+            if meta.leaves[ci].is_unsigned {
+                let u = scan_unsigned_chunk(file[start..start + clen], codec, meta.leaves[ci], rg_rows, .SelectedSum, mut sc)?
+                sums[si].add_assign(u.sum)
+                if u.count > 0 { has_val[si] = true }
+                continue
+            }
+            let acc: I128 = sums[si]
+            let av: bool = has_val[si]
+            sum_selected_chunk(file[start..start + clen], codec, pt, is_opt, rg_rows, mut sc, mut acc, mut av)?
+            sums[si] = acc
+            has_val[si] = av
+        }
+    }
+    FilterSumResult { count: total_count, sums: move sums, has_val: move has_val }
+}
+

@@ -1,0 +1,1128 @@
+namespace csv
+
+/// Result of pulling one record from [[StreamReader.next_row]] or [[StreamReader.scan_row]].
+/// `Row` delivers a complete record whose spans index [[StreamReader.buffer]] until the next
+/// [[StreamReader.feed]]; `NeedMore` asks for more bytes via [[StreamReader.feed]] or
+/// [[StreamReader.finish]]; `Eof` marks clean end of stream after [[StreamReader.finish]].
+@derive(Eq, Show, Copy)
+pub enum StreamStep {
+    Row { row: Row }
+    NeedMore
+    Eof
+}
+
+/// Bounded-memory streaming CSV/TSV parser over arbitrary chunk boundaries.
+/// Reuses the unified 64-byte SIMD structural scanner across chunks, retaining only the
+/// incomplete trailing record (plus an amortized consumed prefix below `max(4 KiB, unread)`
+/// across [[StreamReader.feed]] calls, or zero consumed prefix across [[StreamReader.feed_sink]]).
+pub struct StreamReader {
+    priv opts: Options
+    priv buf: std.bytes.Bytes
+    priv cur: Cursor
+    priv base_offset: u64
+    priv eof: bool
+    priv in_comment: bool
+    priv probe_active: bool
+    priv plain_dirty: bool
+    priv probe_at: u64
+    priv plain_checked: u64
+    priv probe: RecordState
+    priv state: StreamState
+    priv ubuf: UnescBuf
+}
+
+/// Create a new streaming CSV/TSV reader with default buffer sizing.
+pub fn StreamReader.new(opts: Options) -> StreamReader {
+    StreamReader.with_capacity(opts, 4096)
+}
+
+/// Create a new streaming CSV/TSV reader with pre-reserved internal carry buffer capacity.
+pub fn StreamReader.with_capacity(opts: Options, cap: u64) -> StreamReader {
+    StreamReader {
+        opts,
+        buf: std.bytes.Bytes.with_capacity(cap),
+        cur: Cursor.new(0, 1),
+        base_offset: 0,
+        eof: false,
+        in_comment: false,
+        probe_active: false,
+        plain_dirty: false,
+        probe_at: 0,
+        plain_checked: 0,
+        probe: record_start(0),
+        state: stream_state_new(),
+        ubuf: unesc_buf_new(),
+    }
+}
+
+/// Currently buffered bytes; `FieldSpan`s from [[StreamReader.next_row]] index this slice until
+/// the next [[StreamReader.feed]] or [[StreamReader.drain_sink]] call.
+@inline
+pub fn StreamReader.buffer(r: StreamReader) -> [u8] {
+    r.buf.view_of()
+}
+
+/// 1-based line number of the next record to be parsed.
+@inline
+pub fn StreamReader.line(r: StreamReader) -> u64 {
+    r.cur.line
+}
+
+/// Total stream bytes consumed across completed records so far.
+@inline
+pub fn StreamReader.consumed_bytes(r: StreamReader) -> u64 {
+    r.base_offset + r.cur.at
+}
+
+/// Unconsumed bytes currently held in the internal carry buffer.
+@inline
+pub fn StreamReader.buffered_bytes(r: StreamReader) -> u64 {
+    let n = r.buf.len()
+    if r.cur.at < n { n - r.cur.at } else { 0 }
+}
+
+/// Whether [[StreamReader.finish]] / [[StreamReader.finish_sink]] has been called.
+@inline
+pub fn StreamReader.is_finished(r: StreamReader) -> bool {
+    r.eof
+}
+
+@cold
+priv fn compact_reader_slow(mut r: StreamReader, at: u64) {
+    r.buf.consume(at)
+    r.base_offset += at
+    if r.probe_active {
+        r.probe_at = if r.probe_at > at { r.probe_at - at } else { 0 }
+    }
+    r.plain_checked = if r.plain_checked > at { r.plain_checked - at } else { 0 }
+    if r.plain_checked == 0 { r.plain_dirty = false }
+    reset_cursor(mut r.cur, 0, r.cur.line)
+}
+
+priv const STREAM_COMPACT_MIN: u64 = 4096
+
+@inline(always)
+priv fn compact_reader(mut r: StreamReader) {
+    let at = r.cur.at
+    if at != 0 { compact_reader_slow(mut r, at) }
+}
+
+@inline(always)
+priv fn compact_reader_amortized(mut r: StreamReader, appending: bool) {
+    let at = r.cur.at
+    if at == 0 { return }
+    let n = r.buf.len()
+    if at >= n || (at >= STREAM_COMPACT_MIN && at >= n - at) {
+        compact_reader_slow(mut r, at)
+    } else if appending {
+        // Invalidate any cached 64-byte SIMD mask that may have spanned the prior buffer end.
+        reset_cursor(mut r.cur, at, r.cur.line)
+    }
+}
+
+/// Append `chunk` into the reader's buffer, compacting already-consumed bytes once fully consumed
+/// (`at >= n`) or once at least half the buffer (and at least 4 KiB) has been consumed so
+/// compaction across interleaved `feed`/`next_row` calls stays amortized `O(n)` while leaving the
+/// retained consumed prefix at the start of [[StreamReader.buffer]] below `max(4 KiB, unread)` at
+/// each `feed`. Any `Row` spans taken from [[StreamReader.buffer]] before this call are invalidated.
+pub fn StreamReader.feed(mut r: StreamReader, chunk: [u8]) {
+    compact_reader_amortized(mut r, chunk.len > 0)
+    if chunk.len > 0 {
+        r.buf.push_bytes(chunk)
+    }
+}
+
+/// Mark end-of-stream so any trailing record without a final newline is finalized.
+pub fn StreamReader.finish(mut r: StreamReader) {
+    r.eof = true
+    r.probe_active = false
+    r.plain_checked = 0
+    r.plain_dirty = false
+}
+
+priv fn seed_probe(mut r: StreamReader, data: [u8], from: u64) {
+    if !can_probe(r.opts) {
+        r.probe_active = false
+        return
+    }
+    r.probe = record_start(0)
+    r.probe_active = probe_record(data, from, r.opts, mut r.probe) is .None
+    r.probe_at = data.len
+}
+
+@inline
+priv fn pull_row<B: FieldSink>(mut r: StreamReader, mut buf: B) -> StreamStep fails { Error } {
+    let data = r.buf.view_of()
+    let prev_at = r.cur.at
+    let prev_line = r.cur.line
+    if prev_at >= data.len {
+        return if r.eof { .Eof } else { .NeedMore }
+    }
+    if !r.eof && r.probe_active {
+        if probe_record(data, r.probe_at, r.opts, mut r.probe) is .None {
+            r.probe_at = data.len
+            return .NeedMore
+        }
+        r.probe_active = false
+    }
+    let row_opts = exact_line_opts(r.opts)
+    let stepped: Option<Row> = try {
+        r.cur.scan_row(data, row_opts, mut buf)?
+    } catch {
+        Error.UnclosedQuote { line, offset } => {
+            if !r.eof {
+                reset_cursor(mut r.cur, prev_at, prev_line)
+                seed_probe(mut r, data, prev_at)
+                return .NeedMore
+            }
+            fail Error.UnclosedQuote { line, offset: offset + r.base_offset }
+        },
+        e => {
+            reset_cursor(mut r.cur, prev_at, prev_line)
+            fail Error.shifted(e, r.base_offset)
+        },
+    }
+    match stepped {
+        .None => if r.eof { .Eof } else { .NeedMore },
+        .Some(row) => {
+            if !row_is_complete(data, row.next, r.opts, r.eof) {
+                reset_cursor(mut r.cur, prev_at, prev_line)
+                seed_probe(mut r, data, prev_at)
+                return .NeedMore
+            }
+            .Row(row)
+        },
+    }
+}
+
+/// Pull the next complete record into `spans` (cleared first), reusing the cached 64-byte SIMD
+/// structural block across rows in [[StreamReader.buffer]].
+pub fn StreamReader.next_row(mut r: StreamReader, mut spans: Vec<FieldSpan>) -> StreamStep fails { Error } {
+    spans.clear()
+    let step = try {
+        pull_row(mut r, mut spans)?
+    } catch {
+        e => {
+            spans.clear()
+            fail e
+        },
+    }
+    if !(step is .Row { .. }) { spans.clear() }
+    step
+}
+
+/// At a record boundary, skip physical lines starting with marker, treating quotes inside
+/// comments as ordinary bytes. Call before each pull. False means feed more or finish:
+/// even an unterminated comment retains at most a trailing CR for CRLF lookahead.
+pub fn StreamReader.skip_comments(mut r: StreamReader, marker: u8) -> bool {
+    let data = r.buf.view_of()
+    while r.cur.at < data.len {
+        let at = r.cur.at
+        if !r.in_comment && data[at] != marker { return true }
+        let stop = std.bytes.find_byte2(data, at, data.len, '\r', '\n')
+        if stop == data.len || (data[stop] == '\r' && stop + 1 == data.len && !r.eof) {
+            reset_cursor(mut r.cur, stop, r.cur.line)
+            r.in_comment = !r.eof
+            r.plain_checked = 0
+            r.plain_dirty = false
+            return r.eof
+        }
+        let next = if data[stop] == '\r' { skip_cr(data, stop) } else { stop + 1 }
+        reset_cursor(mut r.cur, next, r.cur.line + 1)
+        r.in_comment = false
+        r.plain_checked = 0
+        r.plain_dirty = false
+    }
+    r.eof
+}
+
+/// Pull the next complete record into `sink` with zero premature `on_field` callbacks on
+/// incomplete trailing rows.
+pub fn StreamReader.scan_row<S: FieldSink>(mut r: StreamReader, mut sink: S) -> StreamStep fails { Error } {
+    let unesc = unescape_mode(sink)
+    if !r.probe_active {
+        if cursor_try_plain_row(mut r.cur, r.buf.view_of(), r.opts, true, mut sink) is .Some(row) {
+            return .Row(row)
+        }
+    }
+    let pending = stream_state_new()
+    let step = pull_row(mut r, mut pending)?
+    match step {
+        .Row(row) => {
+            if unesc is .Decode && !pending.all_plain && r.ubuf.scratch.len() < SCRATCH_INIT {
+                grow_scratch(mut r.ubuf.scratch, SCRATCH_INIT)
+            }
+            let data = r.buf.view_of()
+            let sc = r.ubuf.scratch.slice_mut(0, r.ubuf.scratch.len())
+            flush_buf(mut pending, mut sink, data, r.opts, unesc, mut sc, mut r.ubuf.overflow)
+            FieldSink.on_row(mut sink, row)
+            .Row(row)
+        },
+        other => other,
+    }
+}
+
+/// Drain every complete record currently buffered in `r` into `sink` using the unified linear
+/// 64-byte SIMD scanner, compacting consumed bytes.
+pub fn StreamReader.drain_sink<S: FieldSink>(mut r: StreamReader, mut sink: S) -> ScanStats fails { Error } {
+    drain_sink_with(mut r, mut sink, unescape_mode(sink))?
+}
+
+priv fn drain_sink_with<S: FieldSink>(mut r: StreamReader, mut sink: S, unesc: Unescape) -> ScanStats fails { Error } {
+    compact_reader(mut r)
+    if r.buf.len() == 0 {
+        return ScanStats { rows: 0, fields: 0, line: r.cur.line }
+    }
+    let res = scan_stream(r.buf.view_of(), mut sink, r.cur.line, r.base_offset, r.opts, unesc, mut r.ubuf, mut r.state, r.eof)?
+    if res.consumed > 0 {
+        r.buf.consume(res.consumed)
+        r.base_offset += res.consumed
+        reset_cursor(mut r.cur, 0, res.line)
+        r.probe_active = false
+        r.plain_checked = 0
+        r.plain_dirty = false
+    }
+    ScanStats { rows: res.rows, fields: res.fields, line: r.cur.line }
+}
+
+/// Stream `chunk` directly into `sink` via the unified linear 64-byte SIMD scanner with zero-copy
+/// on full chunks (carrying only the incomplete trailing record across boundaries).
+@inline
+pub fn StreamReader.feed_sink<S: FieldSink>(mut r: StreamReader, chunk: [u8], mut sink: S) -> ScanStats fails { Error } {
+    feed_chunk(mut r, chunk, mut sink, .Fields)?
+}
+
+/// Count complete records, using the block counter on fresh input and the same incremental
+/// probe as feed_sink for straddling rows. Finish with finish_count to include the final row.
+pub fn StreamReader.feed_count(mut r: StreamReader, chunk: [u8]) -> u64 fails { Error } {
+    let skip = NoopSink {}
+    feed_chunk(mut r, chunk, mut skip, .Count)?.rows
+}
+
+pub fn StreamReader.finish_count(mut r: StreamReader) -> u64 fails { Error } {
+    let skip = NoopSink {}
+    r.finish_sink(mut skip)?.rows
+}
+
+@derive(Copy)
+priv enum Delivery { Fields, Count }
+
+@inline(always)
+priv fn feed_chunk<S: FieldSink>(mut r: StreamReader, chunk: [u8], mut sink: S, delivery: Delivery) -> ScanStats fails { Error } {
+    let unesc = unescape_mode(sink)
+    let from: u64 = 0
+    let head = feed_carry(mut r, chunk, mut sink, delivery, unesc, mut from)?
+    if from == chunk.len { return head }
+    feed_direct(mut r, chunk[from..chunk.len], mut sink, delivery, unesc, head)?
+}
+
+/// Finish only the pending row. On return `direct` points to the first
+/// record we can borrow from this chunk, or its end when all bytes were used.
+@inline
+priv fn feed_carry<S: FieldSink>(mut r: StreamReader, chunk: [u8], mut sink: S, delivery: Delivery, unesc: Unescape, mut direct: u64) -> ScanStats fails { Error } {
+    direct = chunk.len
+    if chunk.len == 0 {
+        return drain_sink_with(mut r, mut sink, unesc)?
+    }
+    compact_reader(mut r)
+    let total_rows: u64 = 0
+    let total_fields: u64 = 0
+    let chunk_off: u64 = 0
+
+    // Pathological options (delimiter/quote is newline): fall back to buffered drain.
+    if !can_probe(r.opts) {
+        r.buf.push_bytes(chunk)
+        return drain_sink_with(mut r, mut sink, unesc)?
+    }
+
+    // If a previous chunk left an incomplete row in `r.buf`, complete ONLY that straddling row
+    // by copying just its finishing bytes from `chunk`, then scan the rest of `chunk` zero-copy.
+    if r.buf.len() > 0 {
+        if !r.in_comment && !r.eof && !r.plain_dirty && !r.probe_active {
+            let blen = r.buf.len()
+            if blen <= r.opts.max_field_bytes && blen < r.opts.max_fields_per_row {
+                let qch = r.opts.quote
+                if r.plain_checked < blen {
+                    let bv = r.buf.view_of()
+                    let checked = std.bytes.find_byte3(bv, r.plain_checked, blen, '\n', qch, '\r')
+                    r.plain_checked = checked
+                    if checked < blen { r.plain_dirty = true }
+                }
+                if !r.plain_dirty {
+                    let stop = std.bytes.find_byte3(chunk, 0, chunk.len, '\n', qch, '\r')
+                    if stop == chunk.len {
+                        let next_len = blen + chunk.len
+                        if next_len <= r.opts.max_field_bytes && next_len < r.opts.max_fields_per_row {
+                            r.buf.push_bytes(chunk)
+                            r.plain_checked = next_len
+                            return ScanStats { rows: 0, fields: 0, line: r.cur.line }
+                        }
+                        r.plain_dirty = true
+                    } else if chunk[stop] == '\n' {
+                        let row_len = blen + stop
+                        if row_len <= r.opts.max_field_bytes && row_len < r.opts.max_fields_per_row {
+                            let adv = stop + 1
+                            let fields = if delivery is .Fields {
+                                r.buf.push_bytes(chunk[0..adv])
+                                scan_plain(r.buf.view_of(), r.opts, r.cur.line, mut sink, EagerLinePolicy {}, NoCr {}).fields
+                            } else { 0 }
+                            r.base_offset += blen + adv
+                            reset_cursor(mut r.cur, 0, r.cur.line + 1)
+                            r.plain_checked = 0
+                            r.buf.clear()
+                            direct = adv
+                            return ScanStats { rows: 1, fields, line: r.cur.line }
+                        }
+                        r.plain_dirty = true
+                    } else {
+                        r.plain_dirty = true
+                    }
+                }
+            }
+        }
+        // A pull may have left several complete rows, or appended bytes
+        // since the probe last ran. Drain those before probing fresh input.
+        if !r.probe_active || r.probe_at != r.buf.len() {
+            seed_probe(mut r, r.buf.view_of(), 0)
+            if !r.probe_active {
+                let d = drain_sink_with(mut r, mut sink, unesc)?
+                total_rows += d.rows
+                total_fields += d.fields
+                if r.buf.len() > 0 { seed_probe(mut r, r.buf.view_of(), 0) }
+            }
+        }
+        if r.buf.len() > 0 {
+            let .Some(take_end) = probe_record(chunk, 0, r.opts, mut r.probe) else {
+                r.buf.push_bytes(chunk)
+                r.probe_at = r.buf.len()
+                return ScanStats { rows: total_rows, fields: total_fields, line: r.cur.line }
+            }
+            r.probe_active = false
+            let carry_len = r.buf.len()
+            r.buf.push_bytes(chunk[0..take_end])
+            stream_state_clear(mut r.state)
+            if unesc is .Decode && r.ubuf.scratch.len() < SCRATCH_INIT {
+                grow_scratch(mut r.ubuf.scratch, SCRATCH_INIT)
+            }
+            let got: Option<Row> = .None;
+            {
+                let data = r.buf.view_of()
+                let sc = r.ubuf.scratch.slice_mut(0, r.ubuf.scratch.len())
+                got = finish_cold_step(data, 0, 0, 0, r.cur.line, true, scan_plan(r.cur.line, r.base_offset), r.opts, unesc, mut r.state, mut sink, mut sc, mut r.ubuf.overflow)?
+            }
+            match got {
+                .Some(row) => {
+                    total_rows += 1
+                    total_fields += row.fields
+                    r.base_offset += row.next
+                    reset_cursor(mut r.cur, 0, row.line)
+                    r.plain_checked = 0
+                    r.plain_dirty = false
+                    chunk_off = row.next - carry_len
+                    r.buf.clear()
+                },
+                .None => {
+                    // The exact grammar still wants more bytes after the probe's boundary, so
+                    // the rest of `chunk` belongs after this carry: buffer it and drain rather
+                    // than dropping `chunk[take_end..]`, and leave nothing for the direct pass.
+                    r.buf.push_bytes(chunk[take_end..chunk.len])
+                    r.plain_dirty = true
+                    let d = drain_sink_with(mut r, mut sink, unesc)?
+                    total_rows += d.rows
+                    total_fields += d.fields
+                    chunk_off = chunk.len
+                },
+            }
+        }
+    }
+
+    if r.buf.len() == 0 { direct = chunk_off }
+    ScanStats { rows: total_rows, fields: total_fields, line: r.cur.line }
+}
+
+/// True when `data[end..]` is known free of CR (already checked by `bounded_end` when `!has_cr`),
+/// so the fast path cannot leave a complete bare-CR record buffered after the last LF.
+@inline(always)
+priv fn tail_has_no_cr(data: [u8], end: u64, has_cr: bool) -> bool {
+    !has_cr || end == data.len || std.bytes.find_byte(data, end, data.len, '\r') == data.len
+}
+
+priv fn feed_direct<S: FieldSink>(mut r: StreamReader, rem: [u8], mut sink: S, delivery: Delivery, unesc: Unescape, head: ScanStats) -> ScanStats fails { Error } {
+    let qch = r.opts.quote
+    let sn = if rem.len < 256 { rem.len } else { 256 }
+    let res = if delivery is .Count {
+        let cut: u64 = 0u64; let rows: u64 = 0u64
+        if rem.len >= 128 && can_probe(r.opts) {
+            let hit = std.bytes.find_byte2(rem, 0, sn, qch, '\r')
+            if hit == sn || (rem[hit] == '\r' && std.bytes.find_byte(rem, hit, sn, qch) == sn) {
+                let has_cr = hit < sn
+                let end = bounded_end(rem, r.opts, has_cr)
+                if end > 0 {
+                    let (c, k, ok) = if has_cr { plain_count_crlf_prefix(rem[0..end], qch) } else { plain_count_prefix(rem[0..end], qch) }
+                    if ok && tail_has_no_cr(rem, end, has_cr) {
+                        let stats = finish_direct(mut r, rem, head, PrefixResult { consumed: end, rows: k, fields: 0, line: r.cur.line + k })
+                        r.plain_checked = rem.len - end
+                        return stats
+                    }
+                    cut = c; rows = k
+                }
+            }
+        }
+        let prefix = try { count_rows_prefix(rem, cut, r.cur.line + rows, r.opts, false)? } catch { e => fail e.shifted(r.base_offset) }
+        PrefixResult { consumed: prefix.consumed, rows: rows + prefix.rows, fields: 0, line: prefix.line }
+    } else {
+        if rem.len > 0 && can_probe(r.opts) {
+            let hit = std.bytes.find_byte2(rem, 0, sn, qch, '\r')
+            if hit == sn || (rem[hit] == '\r' && std.bytes.find_byte(rem, hit, sn, qch) == sn) {
+                let has_cr = hit < sn; let end = bounded_end(rem, r.opts, has_cr)
+                if end > 0 && tail_has_no_cr(rem, end, has_cr) && (end <= sn || (if has_cr { std.bytes.find_byte(rem, sn, end, qch) == end } else { std.bytes.find_byte2(rem, sn, end, qch, '\r') == end })) {
+                    let st = if has_cr { scan_plain(rem[0..end], r.opts, r.cur.line, mut sink, EagerLinePolicy {}, AnyCr {}) }
+                             else { scan_plain(rem[0..end], r.opts, r.cur.line, mut sink, EagerLinePolicy {}, NoCr {}) }
+                    let stats = finish_direct(mut r, rem, head, PrefixResult { consumed: end, rows: st.rows, fields: st.fields, line: st.line })
+                    if !has_cr { r.plain_checked = rem.len - end }
+                    return stats
+                }
+            }
+        }
+        if rem.len >= 256 && can_probe(r.opts) {
+            let safe = try { count_only(rem, 0, r.cur.line, r.opts, false, LazyLinePolicy {})?.consumed } catch { Error.UnclosedQuote { .. } | Error.BareQuote { .. } | Error.TrailingAfterQuote { .. } | Error.FieldTooLarge { .. } | Error.TooManyFields { .. } => 0u64 }
+            if safe > 0 {
+                let pr = scan_stream(rem[0..safe], mut sink, r.cur.line, r.base_offset, r.opts, unesc, mut r.ubuf, mut r.state, true)?
+                return finish_direct(mut r, rem, head, pr)
+            }
+        }
+        scan_stream(rem, mut sink, r.cur.line, r.base_offset, r.opts, unesc, mut r.ubuf, mut r.state, false)?
+    }
+    finish_direct(mut r, rem, head, res)
+}
+
+@inline(always)
+priv fn finish_direct(mut r: StreamReader, rem: [u8], head: ScanStats, res: PrefixResult) -> ScanStats {
+    r.base_offset += res.consumed
+    r.cur.line = res.line
+    r.plain_checked = 0
+    r.plain_dirty = false
+    if res.consumed < rem.len {
+        r.buf.push_bytes(rem[res.consumed..rem.len])
+        r.probe_active = false
+    }
+    ScanStats { rows: head.rows + res.rows, fields: head.fields + res.fields, line: res.line }
+}
+
+/// Mark EOF and flush any remaining trailing record into `sink`.
+pub fn StreamReader.finish_sink<S: FieldSink>(mut r: StreamReader, mut sink: S) -> ScanStats fails { Error } {
+    let unesc = unescape_mode(sink)
+    r.eof = true
+    r.probe_active = false
+    r.plain_checked = 0
+    r.plain_dirty = false
+    drain_sink_with(mut r, mut sink, unesc)?
+}
+
+/// A sink may specialize complete LF records containing neither quotes nor
+/// CR. The input remains borrowed for the callback. `next_column` is the
+/// earliest zero-based column still needed in this row; None skips the rest.
+/// `on_plain_row` receives the original record including its LF.
+pub trait PlainSink {
+    fn accepts(s: Self) -> bool
+    fn next_column(s: Self) -> Option<u64>
+    fn on_plain_field(mut s: Self, field: [u8])
+    fn on_plain_row(mut s: Self, raw: [u8], row: Row)
+}
+
+/// An LF-terminated record of N bytes has at most N columns, each shorter
+/// than N. This proof lets a short chunk bypass both per-field cap checks.
+/// Longer input, unusual dialects and ambiguous bytes use the full parser.
+@inline
+@overflow(wrap)
+priv fn bounded_end(data: [u8], opts: Options, allow_cr: bool) -> u64 {
+    if data.len == 0 || !can_probe(opts) { return 0 }
+    let limit = if opts.max_fields_per_row < opts.max_field_bytes { opts.max_fields_per_row } else { opts.max_field_bytes }
+    if data.len > limit {
+        // One LF per half-limit suffices: even a record spanning adjacent
+        // tiles is no longer than two tiles. A miss only costs a fallback.
+        let step = limit / 2
+        if step < 64 { return 0 }
+        let at: u64 = 0
+        while data.len - at >= step {
+            let stop = at + step
+            if std.bytes.find_byte(data, at, stop, '\n') == stop { return 0 }
+            at = stop
+        }
+    }
+    if data[data.len - 1] == '\n' { return data.len }
+    // Don't defer strict-quote diagnostics or split CRLF in the pending suffix.
+    let end = last_lf(data, 0)
+    if end == 0 { return 0 }
+    let bad = if allow_cr { std.bytes.find_byte(data, end, data.len, opts.quote) } else { std.bytes.find_byte2(data, end, data.len, opts.quote, '\r') }
+    if bad < data.len { 0 } else { end }
+}
+
+@overflow(wrap)
+priv fn last_lf(data: [u8], floor: u64) -> u64 {
+    let end = data.len
+    while end >= 64 && end - 64 >= floor {
+        let mask = std.bytes.mask64(data, end - 64, '\n')
+        if mask != 0 { return end - mask.leading_zeros() }
+        end -= 64
+    }
+    while end > floor && data[end - 1] != '\n' { end -= 1 }
+    if end > floor { end } else { 0 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stream_clamp(data: [u8], start: u64, end: u64) -> [u8] {
+    let e = if end <= data.len { end } else { data.len }
+    let s = if start <= e { start } else { e }
+    data[s..e]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn visit_plain_delims<S: PlainSink>(
+    data: [u8],
+    base: u64,
+    d_in: u64,
+    mut col: u64,
+    mut start: u64,
+    mut want: Option<u64>,
+    mut sink: S,
+) {
+    if d_in == 0 { return }
+    let d_cnt = d_in.popcount()
+    let end_col = col + d_cnt
+    let skip_all = match want {
+        .None => true,
+        .Some(k) => k < col || k >= end_col,
+    }
+    if skip_all {
+        col = end_col
+        start = base + 64 - d_in.leading_zeros()
+        return
+    }
+    let wk: u64 = match want { .Some(k) => k, .None => 0 }
+    let d = d_in
+    while d != 0 {
+        let stop = base + (d.trailing_zeros() & 63)
+        d = d.clear_lowest()
+        if col == wk {
+            PlainSink.on_plain_field(mut sink, stream_clamp(data, start, stop))
+            want = PlainSink.next_column(sink)
+            col += 1
+            start = stop + 1
+            match want {
+                .Some(nk) => {
+                    if nk < col || nk >= end_col {
+                        col = end_col
+                        if d != 0 { start = base + 64 - d.leading_zeros() }
+                        return
+                    }
+                    wk = nk
+                },
+                .None => {
+                    col = end_col
+                    if d != 0 { start = base + 64 - d.leading_zeros() }
+                    return
+                },
+            }
+        } else {
+            col += 1
+            start = stop + 1
+        }
+    }
+}
+
+/// Walk only selected fields. A mask with no newline can be skipped as a
+/// unit if the next requested field starts after its last separator.
+@overflow(wrap)
+priv fn visit_plain<S: PlainSink>(data: [u8], delim: u8, line: u64, mut sink: S) -> ScanStats {
+    let rows: u64 = 0
+    let fields: u64 = 0
+    let start: u64 = 0
+    let first: u64 = 0
+    let col: u64 = 0
+    let base: u64 = 0
+    let n = data.len
+    let want = PlainSink.next_column(sink)
+    if n >= 64 {
+        let lim64 = n - 64
+        while base <= lim64 {
+            let w = data[base..base + 64]
+            let v0 = std.simd.u8x32.load(w, 0)
+            let v1 = std.simd.u8x32.load(w, 32)
+            let nl = (v0 == '\n').bitmask().to_u64() | ((v1 == '\n').bitmask().to_u64() << 32)
+            let d_all = (v0 == delim).bitmask().to_u64() | ((v1 == delim).bitmask().to_u64() << 32)
+            while nl != 0 {
+                let ebit = nl.trailing_zeros() & 63
+                nl = nl.clear_lowest()
+                let before = (1u64 << ebit) - 1
+                let d = d_all & before
+                d_all = d_all & ~before
+                visit_plain_delims(data, base, d, mut col, mut start, mut want, mut sink)
+                let stop = base + ebit
+                if first < stop {
+                    if want is .Some(k) && k == col {
+                        PlainSink.on_plain_field(mut sink, stream_clamp(data, start, stop))
+                    }
+                    col += 1
+                }
+                start = stop + 1
+                rows += 1
+                fields += col
+                PlainSink.on_plain_row(mut sink, stream_clamp(data, first, start), Row { next: start, fields: col, line: line + rows })
+                want = PlainSink.next_column(sink)
+                first = start
+                col = 0
+            }
+            visit_plain_delims(data, base, d_all, mut col, mut start, mut want, mut sink)
+            base += 64
+        }
+    }
+    while base < n {
+        let b = data[base]
+        if b == delim {
+            if want is .Some(k) && k == col {
+                PlainSink.on_plain_field(mut sink, stream_clamp(data, start, base))
+                want = PlainSink.next_column(sink)
+            }
+            col += 1
+            start = base + 1
+        } else if b == '\n' {
+            if first < base {
+                if want is .Some(k) && k == col {
+                    PlainSink.on_plain_field(mut sink, stream_clamp(data, start, base))
+                }
+                col += 1
+            }
+            start = base + 1
+            rows += 1
+            fields += col
+            PlainSink.on_plain_row(mut sink, stream_clamp(data, first, start), Row { next: start, fields: col, line: line + rows })
+            want = PlainSink.next_column(sink)
+            first = start
+            col = 0
+        }
+        base += 1
+    }
+    ScanStats { rows, fields, line: line + rows }
+}
+
+/// Projection sink for LF-only chunks that may contain RFC 4180 quotes and doubled-quote escapes.
+/// Field spans are relative to the raw record passed to `on_quoted_row`. A projection can
+/// remember offsets (never a borrowed slice) to emit fields in a different order.
+/// Any CR, malformed quote, or trailing partial row rolls back the current row cleanly via
+/// `rollback_row` and delegates to the full parser from `row_start`.
+pub trait QuotedSink {
+    fn accepts_quoted(s: Self) -> bool
+    fn next_quoted_col(s: Self) -> Option<u64>
+    fn on_quoted_field(mut s: Self, field: [u8], span: FieldSpan, need_quotes: bool)
+    fn on_quoted_row(mut s: Self, raw: [u8], has_quote: bool, row: Row)
+    fn rollback_row(mut s: Self)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn project_field<S: QuotedSink>(mut sink: S, data: [u8], row_start: u64, start: u64, end: u64, quoting: Quoting, need_quotes: bool) {
+    let span = FieldSpan { start: start - row_start, end: end - row_start, quoting }
+    QuotedSink.on_quoted_field(mut sink, data[start..end], span, need_quotes)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn want_skips(want: Option<u64>, col: u64, cnt: u64) -> bool {
+    match want { .None => true, .Some(k) => k < col || k >= col + cnt }
+}
+
+/// Direct 64-byte SIMD quoted projection scanner over LF-only blocks: zero span buffering, skips
+/// unselected columns in bitmask arithmetic, fast-passes quote-free 64-byte blocks without
+/// prefix-XOR, and rolls back cleanly to `row_start` on any CR, syntax error, or incomplete tail.
+@overflow(wrap)
+priv fn visit_quoted<S: QuotedSink>(data: [u8], o: Options, start_line: u64, mut sink: S) -> PrefixResult {
+    let dch = o.delimiter
+    let qch = o.quote
+    let max_field = o.max_field_bytes
+    let max_fields = o.max_fields_per_row
+    if is_bad_opts(data.len, o) || data.len < 65 || max_field <= 64 || max_fields <= 65 {
+        return PrefixResult { consumed: 0, rows: 0, fields: 0, line: start_line }
+    }
+    let stop_lim = data.len - 65
+    let field_lim = max_field - 64
+    let cols_lim = max_fields - 65
+    let base: u64 = 0
+    let row_start: u64 = 0
+    let field_start: u64 = 0
+    let col: u64 = 0
+    let rows: u64 = 0
+    let total_fields: u64 = 0
+    let row_line = start_line
+    let lines_total = start_line
+    let carry: QuoteCarry = .Closed
+    let flags: u64 = F_SEP
+    let field_special = false
+    let row_has_quote = false
+    let want = QuotedSink.next_quoted_col(sink)
+
+    while base <= stop_lim {
+        if (base > field_start && base - field_start > field_lim) || col > cols_lim {
+            QuotedSink.rollback_row(mut sink)
+            return PrefixResult { consumed: row_start, rows, fields: total_fields, line: row_line }
+        }
+        let v = std.simd.u8x64.load(data, base)
+        let masks = block_masks_of(v, dch, qch)
+        if masks.cr != 0 {
+            QuotedSink.rollback_row(mut sink)
+            return PrefixResult { consumed: row_start, rows, fields: total_fields, line: row_line }
+        }
+        let q = masks.quote
+        let lf = masks.lf
+        let delim = masks.delim
+
+        // Quote-free 64B block fast path (zero prefix-XOR).
+        if carry is .Closed && q == 0 {
+            let sep = delim | lf
+            let d_all = delim
+            let nl = lf
+            while nl != 0 {
+                let ebit = nl.trailing_zeros() & 63
+                nl = nl.clear_lowest()
+                let before = (1u64 << ebit) - 1
+                let d = d_all & before; d_all = d_all & ~before
+                if d != 0 {
+                    let dc = d.popcount()
+                    if want_skips(want, col, dc) { col += dc; field_start = base + 64 - d.leading_zeros() }
+                    else {
+                        while d != 0 {
+                            let stop = base + (d.trailing_zeros() & 63); d = d.clear_lowest()
+                            if want is .Some(k) && k == col { project_field(mut sink, data, row_start, field_start, stop, .Plain, false); want = QuotedSink.next_quoted_col(sink) }
+                            col += 1; field_start = stop + 1
+                        }
+                    }
+                }
+                let stop = base + ebit
+                if col != 0 || stop != row_start {
+                    if want is .Some(k) && k == col { project_field(mut sink, data, row_start, field_start, stop, .Plain, false) }
+                    col += 1
+                }
+                field_start = stop + 1; lines_total += 1; rows += 1; total_fields += col
+                QuotedSink.on_quoted_row(mut sink, data[row_start..field_start], row_has_quote, Row { next: field_start, fields: col, line: lines_total })
+                row_start = field_start; row_line = lines_total; row_has_quote = false; col = 0
+                want = QuotedSink.next_quoted_col(sink)
+            }
+            if d_all != 0 {
+                let dc = d_all.popcount()
+                if want_skips(want, col, dc) { col += dc; field_start = base + 64 - d_all.leading_zeros() }
+                else {
+                    while d_all != 0 {
+                        let stop = base + (d_all.trailing_zeros() & 63); d_all = d_all.clear_lowest()
+                        if want is .Some(k) && k == col { project_field(mut sink, data, row_start, field_start, stop, .Plain, false); want = QuotedSink.next_quoted_col(sink) }
+                        col += 1; field_start = stop + 1
+                    }
+                }
+            }
+            flags = (sep >> 63) << 1
+            base += 64
+            continue
+        }
+
+        // Quoted 64B block path via the shared quote-parity step.
+        let step = quote_block_step(masks, carry)
+        let q_open = step.q_open
+        let real_d = step.real_delim
+        let real_lf = step.real_lf
+        let real_sep = step.real_sep
+        let prev_sep = (flags >> 1) & 1
+        if quote_faults(q_open, real_sep, prev_sep, step.after_q_close) != 0 {
+            QuotedSink.rollback_row(mut sink)
+            return PrefixResult { consumed: row_start, rows, fields: total_fields, line: row_line }
+        }
+        let esc_mask = step.esc_mask
+        let prev_lines = lines_total
+        if lf != 0 { lines_total = prev_lines + lf.popcount() }
+
+        // No row ends in this block, so its quote or carry belongs to the current row.
+        if real_lf == 0 { row_has_quote = true }
+
+        // Straddling field with no separators in this block.
+        if real_sep == 0 {
+            // A quoted field may start exactly at this block boundary.
+            if field_start == base && (q_open & 1) != 0 { flags |= F_CQUOTED }
+            if esc_mask != 0 { flags = flags | F_CESC }
+            if (delim | lf) != 0 { field_special = true }
+            carry = step.next
+            flags = flags & (F_CQUOTED | F_CESC)
+            base += 64
+            continue
+        }
+
+        // Fast skip across unselected columns when no newline in this block.
+        if real_lf == 0 {
+            let d_cnt = real_d.popcount()
+            if want is .None || (want is .Some(k) && (k < col || k >= col + d_cnt)) {
+                col += d_cnt
+                let top = 63 - real_d.leading_zeros()
+                field_start = base + top + 1
+                let nf = (real_sep >> 63) << 1
+                field_special = false
+                if field_start < base + 64 {
+                    let srel = (field_start - base) & 63
+                    let tmask = ALL << srel
+                    if ((q_open >> srel) & 1) != 0 {
+                        nf = nf | F_CQUOTED
+                        if (esc_mask & tmask) != 0 { nf = nf | F_CESC }
+                        field_special = ((delim | lf) & tmask) != 0
+                    }
+                }
+                carry = step.next
+                flags = nf
+                base += 64
+                continue
+            }
+        }
+
+        let s = real_sep
+        let sep_spec = delim | lf
+        let row_rel: u64 = 0
+        while s != 0 {
+            let bit = s.trailing_zeros() & 63
+            s = s.clear_lowest()
+            let stop = base + bit
+            let is_nl = real_lf.bit(bit)
+            if !is_nl || col != 0 || stop != row_start {
+                if want is .Some(k) && k == col {
+                    if field_start < base {
+                        if (flags & F_CQUOTED) != 0 {
+                            let fmask = bit.mask_below()
+                            let is_esc = (flags & F_CESC) != 0 || (esc_mask & fmask) != 0
+                            let need_q = is_esc || field_special || (sep_spec & fmask) != 0
+                            let qk = if is_esc { Quoting.Escaped } else { Quoting.Quoted }
+                            project_field(mut sink, data, row_start, field_start + 1, stop - 1, qk, need_q)
+                        } else {
+                            project_field(mut sink, data, row_start, field_start, stop, .Plain, false)
+                        }
+                    } else {
+                        let frel = (field_start - base) & 63
+                        if ((q_open >> frel) & 1) != 0 {
+                            let fmask = bit.mask_below() ^ frel.mask_below()
+                            let is_esc = (esc_mask & fmask) != 0
+                            let need_q = is_esc || (sep_spec & fmask) != 0
+                            let qk = if is_esc { Quoting.Escaped } else { Quoting.Quoted }
+                            project_field(mut sink, data, row_start, field_start + 1, stop - 1, qk, need_q)
+                        } else {
+                            project_field(mut sink, data, row_start, field_start, stop, .Plain, false)
+                        }
+                    }
+                    want = QuotedSink.next_quoted_col(sink)
+                }
+                col += 1
+            }
+            field_start = stop + 1
+            flags = flags & ~(F_CQUOTED | F_CESC)
+            field_special = false
+            if is_nl {
+                let nl_line = if lf == real_lf {
+                    prev_lines + (real_lf & (bit + 1).mask_below()).popcount()
+                } else {
+                    prev_lines + (lf & (bit + 1).mask_below()).popcount()
+                }
+                let has_q = row_has_quote || (q & (bit.mask_below() ^ row_rel.mask_below())) != 0
+                rows += 1
+                total_fields += col
+                QuotedSink.on_quoted_row(mut sink, data[row_start..field_start], has_q, Row { next: field_start, fields: col, line: nl_line })
+                row_start = field_start
+                row_rel = bit + 1
+                row_line = nl_line
+                row_has_quote = false
+                col = 0
+                want = QuotedSink.next_quoted_col(sink)
+            }
+        }
+        row_has_quote = row_has_quote || (q & ~(row_rel.mask_below())) != 0
+        let nf = (real_sep >> 63) << 1
+        if field_start < base + 64 {
+            let srel = (field_start - base) & 63
+            let tmask = ALL << srel
+            if ((q_open >> srel) & 1) != 0 {
+                nf = nf | F_CQUOTED
+                if (esc_mask & tmask) != 0 { nf = nf | F_CESC }
+                field_special = (sep_spec & tmask) != 0
+            }
+        }
+        carry = step.next
+        flags = nf
+        base += 64
+    }
+
+    if row_start < base {
+        QuotedSink.rollback_row(mut sink)
+    }
+    PrefixResult { consumed: row_start, rows, fields: total_fields, line: row_line }
+}
+
+/// Like [[StreamReader.feed_sink]], but routes quote-free LF batches through [[PlainSink]] and
+/// quoted LF batches through [[QuotedSink]] (zero span buffering, skipping unselected columns),
+/// falling back to the regular parser on declined fast paths, CR, split rows, or errors.
+pub fn StreamReader.feed_projected<S: QuotedSink + PlainSink + FieldSink>(mut r: StreamReader, chunk: [u8], mut sink: S) -> ScanStats fails { Error } {
+    let unesc = unescape_mode(sink)
+    let from: u64 = 0
+    let head = feed_carry(mut r, chunk, mut sink, .Fields, unesc, mut from)?
+    if from == chunk.len { return head }
+    let data = chunk[from..chunk.len]
+    let end = if data.len >= 128 && PlainSink.accepts(sink) { bounded_end(data, r.opts, false) } else { 0 }
+    if end > 0 {
+        let sniff_end = if end < 256 { end } else { 256 }
+        if std.bytes.find_byte2(data, 0, sniff_end, r.opts.quote, '\r') == sniff_end
+            && std.bytes.find_byte2(data, sniff_end, end, r.opts.quote, '\r') == end
+        {
+            let res = visit_plain(data[0..end], r.opts.delimiter, r.cur.line, mut sink)
+            return finish_direct(mut r, data, head, PrefixResult { consumed: end, rows: res.rows, fields: res.fields, line: res.line })
+        }
+    }
+    if QuotedSink.accepts_quoted(sink) && can_probe(r.opts) && data.len >= 65 {
+        let res = visit_quoted(data, r.opts, r.cur.line, mut sink)
+        if res.consumed > 0 {
+            let acc = ScanStats { rows: head.rows + res.rows, fields: head.fields + res.fields, line: res.line }
+            r.base_offset += res.consumed
+            r.cur.line = res.line
+            let rem = data[res.consumed..data.len]
+            if rem.len == 0 { return acc }
+            // Drain any remaining complete rows (or CR/error tail) via scan_core so
+            // chunks ending on a row boundary leave zero unconsumed rows in r.buf.
+            return feed_direct(mut r, rem, mut sink, .Fields, unesc, acc)?
+        }
+    }
+    feed_direct(mut r, data, mut sink, .Fields, unesc, head)?
+}
+
+/// Prefer an LF near the end of a read, leaving at most half for the next
+/// read. This is a hint, not a record boundary: the LF may be inside quotes.
+pub fn chunk_cut(data: [u8]) -> u64 {
+    let end = last_lf(data, data.len / 2)
+    if end == 0 { data.len } else { end }
+}
+
+/// Count and guard a plain LF-only prefix in one pass using 256-byte (`8x u8x32`) blocks.
+/// Returns `(cut, rows, hit_end)`: when `hit_end` is true, `cut == data.len` and no quote or CR
+/// occurred; otherwise `cut` is right after the last LF strictly before the offending block/byte.
+@overflow(wrap)
+priv fn plain_count_prefix(data: [u8], quote: u8) -> (u64, u64, bool) {
+    let n = data.len
+    let at: u64 = 0
+    let rows: u64 = 0
+    if n >= 256 {
+        let lim256 = n - 256
+        while at <= lim256 {
+            let blk = data[at..at + 256]
+            let a0 = std.simd.u8x32.load(blk, 0)
+            let a1 = std.simd.u8x32.load(blk, 32)
+            let b0 = std.simd.u8x32.load(blk, 64)
+            let b1 = std.simd.u8x32.load(blk, 96)
+            let c0 = std.simd.u8x32.load(blk, 128)
+            let c1 = std.simd.u8x32.load(blk, 160)
+            let d0 = std.simd.u8x32.load(blk, 192)
+            let d1 = std.simd.u8x32.load(blk, 224)
+            let q = ((a0 == quote) | (a1 == quote)) | ((b0 == quote) | (b1 == quote))
+                | ((c0 == quote) | (c1 == quote)) | ((d0 == quote) | (d1 == quote))
+            let cr = ((a0 == '\r') | (a1 == '\r')) | ((b0 == '\r') | (b1 == '\r'))
+                | ((c0 == '\r') | (c1 == '\r')) | ((d0 == '\r') | (d1 == '\r'))
+            if (q | cr).bitmask() != 0 {
+                return (last_lf(data[0..at], 0), rows, false)
+            }
+            let r0 = (a0 == '\n').bitmask().popcount() + (a1 == '\n').bitmask().popcount()
+            let r1 = (b0 == '\n').bitmask().popcount() + (b1 == '\n').bitmask().popcount()
+            let r2 = (c0 == '\n').bitmask().popcount() + (c1 == '\n').bitmask().popcount()
+            let r3 = (d0 == '\n').bitmask().popcount() + (d1 == '\n').bitmask().popcount()
+            rows += (r0 + r1 + r2 + r3).to_u64()
+            at += 256
+        }
+    }
+    if n >= 64 {
+        let lim64 = n - 64
+        while at <= lim64 {
+            let w = data[at..at + 64]
+            let v0 = std.simd.u8x32.load(w, 0)
+            let v1 = std.simd.u8x32.load(w, 32)
+            if ((v0 == quote) | (v1 == quote) | (v0 == '\r') | (v1 == '\r')).bitmask() != 0 {
+                return (last_lf(data[0..at], 0), rows, false)
+            }
+            rows += ((v0 == '\n').bitmask().popcount() + (v1 == '\n').bitmask().popcount()).to_u64()
+            at += 64
+        }
+    }
+    if n >= 32 && at <= n - 32 {
+        let v = std.simd.u8x32.load(data, at)
+        if ((v == quote) | (v == '\r')).bitmask() != 0 {
+            return (last_lf(data[0..at], 0), rows, false)
+        }
+        rows += (v == '\n').bitmask().popcount().to_u64()
+        at += 32
+    }
+    if n >= 16 && at <= n - 16 {
+        let v = std.simd.u8x16.load(data, at)
+        if ((v == quote) | (v == '\r')).bitmask() != 0 {
+            return (last_lf(data[0..at], 0), rows, false)
+        }
+        rows += (v == '\n').bitmask().popcount().to_u64()
+        at += 16
+    }
+    while at < n {
+        let b = data[at]
+        if b == quote || b == '\r' {
+            return (last_lf(data[0..at], 0), rows, false)
+        }
+        if b == '\n' { rows += 1 }
+        at += 1
+    }
+    (n, rows, true)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn count_crlf_64(v0: simd<u8, 32>, v1: simd<u8, 32>, mut prev_cr: u64) -> u64 {
+    let cr = (v0 == '\r').bitmask().to_u64() | ((v1 == '\r').bitmask().to_u64() << 32)
+    let lf = (v0 == '\n').bitmask().to_u64() | ((v1 == '\n').bitmask().to_u64() << 32)
+    let add = (cr | (lf & ~((cr << 1) | prev_cr))).popcount()
+    prev_cr = cr >> 63
+    add
+}
+
+@cold
+@overflow(wrap)
+priv fn crlf_bail(data: [u8], at: u64, rows: u64) -> (u64, u64, bool) {
+    let cut = last_lf(data[0..at], 0)
+    (cut, rows - count_newlines(data, cut, at), false)
+}
+
+/// Count and guard a quote-free prefix containing LF, CR, or CRLF in one pass (256B `8x u8x32`).
+@overflow(wrap)
+priv fn plain_count_crlf_prefix(data: [u8], quote: u8) -> (u64, u64, bool) {
+    let n = data.len; let at: u64 = 0; let rows: u64 = 0; let prev_cr: u64 = 0
+    if n >= 256 {
+        let lim256 = n - 256
+        while at <= lim256 {
+            let blk = data[at..at + 256]
+            let a0 = std.simd.u8x32.load(blk, 0); let a1 = std.simd.u8x32.load(blk, 32)
+            let b0 = std.simd.u8x32.load(blk, 64); let b1 = std.simd.u8x32.load(blk, 96)
+            let c0 = std.simd.u8x32.load(blk, 128); let c1 = std.simd.u8x32.load(blk, 160)
+            let d0 = std.simd.u8x32.load(blk, 192); let d1 = std.simd.u8x32.load(blk, 224)
+            let q = ((a0 == quote) | (a1 == quote)) | ((b0 == quote) | (b1 == quote)) | ((c0 == quote) | (c1 == quote)) | ((d0 == quote) | (d1 == quote))
+            if q.bitmask() != 0 { return crlf_bail(data, at, rows) }
+            let r0 = count_crlf_64(a0, a1, mut prev_cr); let r1 = count_crlf_64(b0, b1, mut prev_cr)
+            let r2 = count_crlf_64(c0, c1, mut prev_cr); let r3 = count_crlf_64(d0, d1, mut prev_cr)
+            rows += r0 + r1 + r2 + r3; at += 256
+        }
+    }
+    while n >= 64 && at <= n - 64 {
+        let w = data[at..at + 64]
+        let v0 = std.simd.u8x32.load(w, 0); let v1 = std.simd.u8x32.load(w, 32)
+        if ((v0 == quote) | (v1 == quote)).bitmask() != 0 { return crlf_bail(data, at, rows) }
+        rows += count_crlf_64(v0, v1, mut prev_cr); at += 64
+    }
+    while at < n {
+        let b = data[at]
+        if b == quote { return crlf_bail(data, at, rows) }
+        if b == '\r' { rows += 1; prev_cr = 1 } else { if b == '\n' && prev_cr == 0 { rows += 1 }; prev_cr = 0 }
+        at += 1
+    }
+    (n, rows, true)
+}

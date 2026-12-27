@@ -1,0 +1,577 @@
+/// Exact base-10 fixed-precision decimal (`Decimal`), representing `(-1)^neg * mantissa * 10^(-scale)`
+/// where `0 <= mantissa < 2^96` (up to 28–29 significant decimal digits) and `0 <= scale <= 28`.
+///
+/// Layout is a tightly packed 16-byte `@repr(C)` `Copy` value (`lo: u64`, `hi: u32`, `flags: u32`)
+/// so the 99% money hot path (`|mantissa| < 2^64`) operates directly on a single `u64` word without
+/// 32-bit limb packing. Zero is always canonicalized to non-negative (`neg == false`) while
+/// preserving scale (`0.00` keeps `scale == 2`).
+namespace decimal
+
+/// Sign bit in `Decimal.flags` (bit 31: `1` = strictly negative, `0` = non-negative).
+priv const SIGN_MASK: u32 = 0x8000_0000u32
+/// Low-byte scale mask in `Decimal.flags` (`0..=28`).
+priv const SCALE_MASK: u32 = 0x0000_00ffu32
+/// Maximum supported decimal scale (`10^-28`).
+pub const Decimal.MAX_SCALE: u8 = 28u8
+/// Maximum formatted byte length of a canonical decimal string (`"-0."` + 28 digits = 31 bytes).
+pub const Decimal.MAX_STR_LEN: u64 = 31u64
+/// Fixed binary wire byte length (`16` bytes, LE and BE codecs).
+pub const Decimal.BYTES: u64 = 16u64
+
+/// Raised when an exact-mode operation (`rescale_exact`, `div_exact`, `parse_exact`) would discard
+/// a non-zero fractional digit.
+@derive(Copy, std.Eq, std.Show)
+pub struct Inexact {}
+
+/// Raised when a caller supplies a scale greater than `Decimal.MAX_SCALE` (`28`).
+@derive(Copy, std.Eq, std.Show)
+pub struct InvalidScale {
+    pub scale: u32,
+}
+
+/// Explicit rounding policy for decimal scale reduction, division, and parsing.
+@derive(Copy, std.Eq, std.Show)
+@repr(u8)
+pub enum Rounding {
+    /// Round to nearest; exact midpoints round to an even last digit (banker's rounding).
+    HalfEven,
+    /// Round to nearest; exact midpoints round away from zero (`2.5 -> 3`, `-2.5 -> -3`).
+    HalfAwayFromZero,
+    /// Round to nearest; exact midpoints round toward zero (`2.5 -> 2`, `-2.5 -> -2`).
+    HalfTowardZero,
+    /// Always truncate toward zero (`2.9 -> 2`, `-2.9 -> -2`).
+    TowardZero,
+    /// Always round away from zero (`2.1 -> 3`, `-2.1 -> -3`).
+    AwayFromZero,
+    /// Always round toward positive infinity (`2.1 -> 3`, `-2.9 -> -2`).
+    Ceiling,
+    /// Always round toward negative infinity (`2.9 -> 2`, `-2.1 -> -3`).
+    Floor,
+}
+
+/// A 16-byte exact base-10 decimal value: `(-1)^neg * (hi * 2^64 + lo) * 10^(-scale)`.
+///
+/// Invariants:
+/// - `scale = flags & 0xff` satisfies `0 <= scale <= 28`.
+/// - `(flags & ~SIGN_MASK) == scale` (all reserved bits `8..30` are zero).
+/// - Zero is always non-negative: `(lo == 0 && hi == 0) => (flags & SIGN_MASK) == 0`.
+@repr(C)
+@derive(Copy)
+pub struct Decimal {
+    priv lo: u64 = 0u64,
+    priv hi: u32 = 0u32,
+    priv flags: u32 = 0u32,
+}
+
+pub const Decimal.ZERO: Decimal = Decimal { lo: 0u64, hi: 0u32, flags: 0u32 }
+pub const Decimal.ONE: Decimal = Decimal { lo: 1u64, hi: 0u32, flags: 0u32 }
+pub const Decimal.TWO: Decimal = Decimal { lo: 2u64, hi: 0u32, flags: 0u32 }
+pub const Decimal.TEN: Decimal = Decimal { lo: 10u64, hi: 0u32, flags: 0u32 }
+pub const Decimal.ONE_HUNDRED: Decimal = Decimal { lo: 100u64, hi: 0u32, flags: 0u32 }
+pub const Decimal.ONE_THOUSAND: Decimal = Decimal { lo: 1_000u64, hi: 0u32, flags: 0u32 }
+pub const Decimal.NEG_ONE: Decimal = Decimal { lo: 1u64, hi: 0u32, flags: 0x8000_0000u32 }
+/// Maximum representable decimal: `+79_228_162_514_264_337_593_543_950_335` (`2^96 - 1`).
+pub const Decimal.MAX: Decimal = Decimal { lo: std.u64.MAX, hi: std.u32.MAX, flags: 0u32 }
+/// Minimum representable decimal: `-79_228_162_514_264_337_593_543_950_335` (`-(2^96 - 1)`).
+pub const Decimal.MIN: Decimal = Decimal { lo: std.u64.MAX, hi: std.u32.MAX, flags: 0x8000_0000u32 }
+
+/// Internal constructor enforcing canonical non-negative zero and valid scale.
+@inline(always)
+priv fn dec_make(lo: u64, hi: u32, negative: bool, scale: u32) -> Decimal
+    requires scale <= 28u32
+{
+    let is_zero: bool = (lo | hi.to_u64()) == 0u64
+    let sign_bit: u32 = if negative && !is_zero { SIGN_MASK } else { 0u32 }
+    Decimal { lo, hi, flags: sign_bit | scale }
+}
+
+/// Internal constructor when caller already knows `(lo, hi)` is non-zero or sign is already cleared.
+@inline(always)
+priv fn dec_raw(lo: u64, hi: u32, flags: u32) -> Decimal {
+    Decimal { lo, hi, flags }
+}
+
+// --- Constructors & Conversions ---
+
+@inline
+pub fn Decimal.zero() -> Decimal { Decimal.ZERO }
+
+@inline
+pub fn Decimal.one() -> Decimal { Decimal.ONE }
+
+/// Constructs a scale-0 `Decimal` from a signed 64-bit integer.
+@inline
+@overflow(wrap)
+pub fn Decimal.from_i64(v: i64) -> Decimal {
+    if v < 0i64 {
+        let mag: u64 = 0u64 - v.to_u64()
+        Decimal { lo: mag, hi: 0u32, flags: SIGN_MASK }
+    } else {
+        Decimal { lo: v.to_u64(), hi: 0u32, flags: 0u32 }
+    }
+}
+
+/// Constructs a scale-0 `Decimal` from an unsigned 64-bit integer.
+@inline
+pub fn Decimal.from_u64(v: u64) -> Decimal {
+    Decimal { lo: v, hi: 0u32, flags: 0u32 }
+}
+
+/// Constructs `mantissa * 10^(-scale)`. Fails `InvalidScale` if `scale > 28`.
+@inline
+@overflow(wrap)
+pub fn Decimal.from_i64_scale(mantissa: i64, scale: u8) -> Decimal fails { InvalidScale } {
+    let sc: u32 = scale.to_u32()
+    if sc > 28u32 { fail InvalidScale { scale: sc } }
+    if mantissa < 0i64 {
+        let mag: u64 = 0u64 - mantissa.to_u64()
+        Decimal { lo: mag, hi: 0u32, flags: SIGN_MASK | sc }
+    } else {
+        Decimal { lo: mantissa.to_u64(), hi: 0u32, flags: sc }
+    }
+}
+
+/// Constructs `mantissa * 10^(-scale)` from an unsigned 64-bit mantissa.
+@inline
+pub fn Decimal.from_u64_scale(mantissa: u64, scale: u8) -> Decimal fails { InvalidScale } {
+    let sc: u32 = scale.to_u32()
+    if sc > 28u32 { fail InvalidScale { scale: sc } }
+    Decimal { lo: mantissa, hi: 0u32, flags: sc }
+}
+
+/// Constructs `(-1)^negative * (hi * 2^64 + lo) * 10^(-scale)`.
+/// Canonicalizes zero to non-negative while keeping `scale`.
+@inline
+pub fn Decimal.from_parts(lo: u64, hi: u32, negative: bool, scale: u8) -> Decimal fails { InvalidScale } {
+    let sc: u32 = scale.to_u32()
+    if sc > 28u32 { fail InvalidScale { scale: sc } }
+    dec_make(lo, hi, negative, sc)
+}
+
+/// Constructs `(-1)^negative * (hi * 2^64 + mid * 2^32 + lo) * 10^(-scale)` from three `u32` words
+/// (matching .NET / `rust_decimal` part ordering).
+@inline
+@overflow(wrap)
+pub fn Decimal.from_parts_u32(lo: u32, mid: u32, hi: u32, negative: bool, scale: u8) -> Decimal fails { InvalidScale } {
+    let sc: u32 = scale.to_u32()
+    if sc > 28u32 { fail InvalidScale { scale: sc } }
+    let lo64: u64 = lo.to_u64() | (mid.to_u64() << 32u64)
+    dec_make(lo64, hi, negative, sc)
+}
+
+/// Constructs from a 128-bit unsigned mantissa `(hi * 2^64 + lo)`, sign, and `scale`.
+/// Fails `InvalidScale` if `scale > 28` and `std.Overflow` if `mantissa_hi > u32.MAX`.
+@inline
+pub fn Decimal.from_u128_scale(mantissa_lo: u64, mantissa_hi: u64, negative: bool, scale: u8) -> Decimal fails { InvalidScale, std.Overflow } {
+    let sc: u32 = scale.to_u32()
+    if sc > 28u32 { fail InvalidScale { scale: sc } }
+    if mantissa_hi > std.u32.MAX.to_u64() { fail std.Overflow {} }
+    dec_make(mantissa_lo, mantissa_hi.to_u32(), negative, sc)
+}
+
+/// Converts a finite `f64` via its shortest exact decimal representation (matching `std.json.put_f64`),
+/// rounding excess fractional digits via `Decimal.parse_bytes` (`Rounding.HalfEven`, so finite values
+/// with magnitude `<= 5e-29` round to zero (`.is_zero()`) instead of failing `std.Overflow`).
+/// Fails `std.Malformed` for NaN/Infinity and `std.Overflow` when magnitude exceeds `Decimal` range.
+pub fn Decimal.from_f64(v: f64) -> Decimal fails { std.Malformed, std.Overflow } {
+    if !std.f64.is_finite(v) { fail std.Malformed { at: 0u64 } }
+    if v == 0.0f64 { return Decimal.ZERO }
+    let buf: [u8; 40] = [0u8; 40]
+    let at: u64 = 0u64
+    std.json.put_f64(mut buf, mut at, v)
+    assert at <= 40u64
+    Decimal.parse_bytes(buf[0u64..at])?
+}
+
+// --- Accessors & Predicates ---
+
+/// Number of fractional decimal digits (`0..=28`).
+@inline(always)
+pub fn Decimal.scale(x: Decimal) -> u8 {
+    (x.flags & SCALE_MASK).to_u8()
+}
+
+/// Low 64 bits of the unsigned 96-bit mantissa.
+@inline(always)
+pub fn Decimal.mantissa_lo(x: Decimal) -> u64 { x.lo }
+
+/// High 32 bits (bits `64..96`) of the unsigned 96-bit mantissa.
+@inline(always)
+pub fn Decimal.mantissa_hi(x: Decimal) -> u32 { x.hi }
+
+/// Unpacks `(mantissa_lo, mantissa_hi, is_negative, scale)`.
+@inline
+pub fn Decimal.to_parts(x: Decimal) -> (u64, u32, bool, u8) {
+    (x.lo, x.hi, (x.flags & SIGN_MASK) != 0u32, (x.flags & SCALE_MASK).to_u8())
+}
+
+/// True iff `x == 0` (at any scale).
+@inline(always)
+pub fn Decimal.is_zero(x: Decimal) -> bool {
+    (x.lo | x.hi.to_u64()) == 0u64
+}
+
+/// True iff `x < 0` (strictly negative; zero is never negative).
+@inline(always)
+pub fn Decimal.is_negative(x: Decimal) -> bool {
+    (x.flags & SIGN_MASK) != 0u32
+}
+
+/// True iff `x > 0` (strictly positive).
+@inline(always)
+pub fn Decimal.is_positive(x: Decimal) -> bool {
+    (x.flags & SIGN_MASK) == 0u32 && (x.lo | x.hi.to_u64()) != 0u64
+}
+
+/// Returns `-1i8` for negative, `0i8` for zero, and `1i8` for positive.
+@inline
+pub fn Decimal.signum(x: Decimal) -> i8 {
+    if (x.lo | x.hi.to_u64()) == 0u64 { return 0i8 }
+    if (x.flags & SIGN_MASK) != 0u32 { -1i8 } else { 1i8 }
+}
+
+/// True iff `x` has no non-zero fractional digits.
+pub fn Decimal.is_integer(x: Decimal) -> bool {
+    let sc: u32 = x.flags & SCALE_MASK
+    if sc == 0u32 || (x.lo | x.hi.to_u64()) == 0u64 { return true }
+    let (_, _, rem_nz): (u64, u32, bool) = u96_div_pow10_rem_nz(x.lo, x.hi, sc)
+    !rem_nz
+}
+
+/// Bit-exact equality: true iff `a` and `b` have identical mantissa, sign, and scale
+/// (`1.20` and `1.2` are numerically `==`, but `exact_eq` returns `false`).
+@inline
+pub fn Decimal.exact_eq(a: Decimal, b: Decimal) -> bool {
+    a.lo == b.lo && a.hi == b.hi && a.flags == b.flags
+}
+
+/// Negates `x` while preserving scale (`neg(0.00) == 0.00`, never overflows).
+@inline(always)
+pub fn Decimal.neg(x: Decimal) -> Decimal {
+    if (x.lo | x.hi.to_u64()) == 0u64 { return x }
+    Decimal { lo: x.lo, hi: x.hi, flags: x.flags ^ SIGN_MASK }
+}
+
+/// Absolute value of `x`, preserving scale (never overflows).
+@inline(always)
+pub fn Decimal.abs(x: Decimal) -> Decimal {
+    Decimal { lo: x.lo, hi: x.hi, flags: x.flags & SCALE_MASK }
+}
+
+/// Truncated unsigned integer magnitude of `x`, failing `std.Overflow` when `>= 2^64`.
+@inline
+priv fn trunc_mag_u64(x: Decimal) -> u64 fails { std.Overflow } {
+    let sc: u32 = x.flags & SCALE_MASK
+    let (q_lo, q_hi, _): (u64, u32, bool) = if sc == 0u32 { (x.lo, x.hi, false) } else { u96_div_pow10_rem_nz(x.lo, x.hi, sc) }
+    if q_hi != 0u32 { fail std.Overflow {} }
+    q_lo
+}
+
+/// Truncates `x` toward zero to an integer `i64`. Fails `std.Overflow` if outside `i64` range.
+@overflow(wrap)
+pub fn Decimal.to_i64_trunc(x: Decimal) -> i64 fails { std.Overflow } {
+    let q_lo: u64 = trunc_mag_u64(x)?
+    if (x.flags & SIGN_MASK) != 0u32 {
+        if q_lo > 0x8000_0000_0000_0000u64 { fail std.Overflow {} }
+        if q_lo == 0x8000_0000_0000_0000u64 { return std.i64.MIN }
+        return (0u64 - q_lo).to_i64()
+    }
+    if q_lo > 0x7fff_ffff_ffff_ffffu64 { fail std.Overflow {} }
+    q_lo.to_i64()
+}
+
+/// Truncates `x` toward zero to an unsigned `u64`. Fails `std.Overflow` if `< 0` (after truncation)
+/// or `> u64.MAX`.
+pub fn Decimal.to_u64_trunc(x: Decimal) -> u64 fails { std.Overflow } {
+    let q_lo: u64 = trunc_mag_u64(x)?
+    if (x.flags & SIGN_MASK) != 0u32 && q_lo != 0u64 { fail std.Overflow {} }
+    q_lo
+}
+
+/// Exact IEEE-754 `f64` powers of ten `10^0 ..= 10^22` (all 23 are exactly representable in 53 bits).
+priv const POW10_F64: [f64; 23] = [
+    1.0f64, 1e1f64, 1e2f64, 1e3f64, 1e4f64, 1e5f64, 1e6f64, 1e7f64,
+    1e8f64, 1e9f64, 1e10f64, 1e11f64, 1e12f64, 1e13f64, 1e14f64, 1e15f64,
+    1e16f64, 1e17f64, 1e18f64, 1e19f64, 1e20f64, 1e21f64, 1e22f64,
+]
+
+/// Normalized 128-bit reciprocals `floor(2^POW5_INV_EXP[s] / 5^s)` (`>= 2^127`) for zero-alloc
+/// 0.5-ULP exact Eisel-Lemire `Decimal.to_f64` across `s = 0..=28`.
+priv const POW5_INV_EXP: [i32; 29] = [
+    127i32, 130i32, 132i32, 134i32, 137i32, 139i32, 141i32, 144i32, 146i32, 148i32,
+    151i32, 153i32, 155i32, 158i32, 160i32, 162i32, 165i32, 167i32, 169i32, 172i32,
+    174i32, 176i32, 179i32, 181i32, 183i32, 186i32, 188i32, 190i32, 193i32,
+]
+
+priv const POW5_INV_HI: [u64; 29] = [
+    0x8000_0000_0000_0000u64, 0xcccc_cccc_cccc_ccccu64, 0xa3d7_0a3d_70a3_d70au64,
+    0x8312_6e97_8d4f_df3bu64, 0xd1b7_1758_e219_652bu64, 0xa7c5_ac47_1b47_8423u64,
+    0x8637_bd05_af6c_69b5u64, 0xd6bf_94d5_e57a_42bcu64, 0xabcc_7711_8461_cefcu64,
+    0x8970_5f41_36b4_a597u64, 0xdbe6_fece_bded_d5beu64, 0xafeb_ff0b_cb24_aafeu64,
+    0x8cbc_cc09_6f50_88cbu64, 0xe12e_1342_4bb4_0e13u64, 0xb424_dc35_095c_d80fu64,
+    0x901d_7cf7_3ab0_acd9u64, 0xe695_94be_c44d_e15bu64, 0xb877_aa32_36a4_b449u64,
+    0x9392_ee8e_921d_5d07u64, 0xec1e_4a7d_b695_61a5u64, 0xbce5_0864_9211_1aeau64,
+    0x971d_a050_74da_7beeu64, 0xf1c9_0080_baf7_2cb1u64, 0xc16d_9a00_9592_8a27u64,
+    0x9abe_14cd_4475_3b52u64, 0xf796_87ae_d3ee_c551u64, 0xc612_0625_7658_9ddau64,
+    0x9e74_d1b7_91e0_7e48u64, 0xfd87_b5f2_8300_ca0du64,
+]
+
+priv const POW5_INV_LO: [u64; 29] = [
+    0x0000_0000_0000_0000u64, 0xcccc_cccc_cccc_ccccu64, 0x3d70_a3d7_0a3d_70a3u64,
+    0x645a_1cac_0831_26e9u64, 0xd3c3_6113_404e_a4a8u64, 0x0fcf_80dc_3372_1d53u64,
+    0xa63f_9a49_c2c1_b10fu64, 0x3d32_9076_0469_1b4cu64, 0xfdc2_0d2b_36ba_7c3du64,
+    0x3168_0a88_f895_3030u64, 0xb573_440e_5a88_4d1bu64, 0xf78f_69a5_1539_d748u64,
+    0xf93f_87b7_442e_45d3u64, 0x2865_a5f2_06b0_6fb9u64, 0x5384_84c1_9ef3_8c94u64,
+    0x0f9d_3701_4bf6_0a10u64, 0x4c2e_be68_7989_a9b3u64, 0x09be_feb9_fad4_87c2u64,
+    0x3aff_322e_6243_9fcfu64, 0x2b31_e9e3_d06c_32e5u64, 0x88f4_bb1c_a6bc_f584u64,
+    0xd3f6_fc16_ebca_5e03u64, 0x5324_c68b_12dd_6338u64, 0x75b7_053c_0f17_8293u64,
+    0xc492_6a96_7279_3542u64, 0x3a83_ddbd_83f5_2204u64, 0x9536_4afe_032a_819du64,
+    0x775e_a264_cf55_347du64, 0x8bca_9d6e_1888_53fcu64,
+]
+
+/// Cold zero-allocation exact decimal-to-`f64` fallback for ambiguous near-halfway points (~0.5%).
+@cold
+priv fn dec_to_f64_slow(x: Decimal) -> f64 {
+    let buf: [u8; 32] = [0u8; 32]
+    let .Ok(n) = try x.format_into(mut buf) else { assert false; return 0.0f64 }
+    assert n <= 32u64
+    try { std.num.parse_f64_bytes(buf[0u64..n])? } catch { std.Malformed { .. } => 0.0f64 }
+}
+
+/// Converts `x` to the correctly rounded (0.5-ULP exact IEEE-754 ties-to-even) `f64` with zero
+/// heap allocation.
+@inline
+@overflow(wrap)
+pub fn Decimal.to_f64(x: Decimal) -> f64 {
+    if (x.lo | x.hi.to_u64()) == 0u64 { return 0.0f64 }
+    let sc: u32 = x.flags & SCALE_MASK
+    let neg: bool = (x.flags & SIGN_MASK) != 0u32
+    // Clinger exact fast path: mantissa <= 2^53 and scale <= 22 -> single exact IEEE fdiv!
+    if x.hi == 0u32 && x.lo <= 9_007_199_254_740_992u64 && sc <= 22u32 {
+        let v: f64 = x.lo.to_f64() / POW10_F64[sc.to_u64()]
+        return if neg { -v } else { v }
+    }
+    // Eisel-Lemire direct 96-bit -> f64 using normalized 128-bit 5^(-sc) reciprocals.
+    let (sig, exp2_m): (u64, i32) = if x.hi == 0u32 {
+        let lz: u64 = x.lo.leading_zeros()
+        (x.lo << lz, 0i32 - lz.to_i32())
+    } else {
+        let rsh: u64 = 64u64 - x.hi.to_u64().leading_zeros()
+        let lsh: u64 = 64u64 - rsh
+        ((x.hi.to_u64() << lsh) | (x.lo >> rsh), rsh.to_i32())
+    }
+    let idx: u64 = sc.to_u64()
+    if idx >= 29u64 { return dec_to_f64_slow(x) }
+    let p_hi: std.u64.Wide = std.u64.mul_wide(sig, POW5_INV_HI[idx])
+    let p_lo_hi: u64 = std.u64.mul_hi(sig, POW5_INV_LO[idx])
+    let (_, carry): (u64, bool) = std.u64.carrying_add(p_hi.lo, p_lo_hi, false)
+    let top: u64 = p_hi.hi + (if carry { 1u64 } else { 0u64 })
+    let top_bit: u64 = top >> 63u64
+    let sh: u64 = 10u64 + top_bit
+    let half: u64 = 1u64 << (sh - 1u64)
+    let mask: u64 = (1u64 << sh) - 1u64
+    let rem: u64 = top & mask
+    if (rem >= half - 2u64 && rem <= half + 1u64) || rem >= mask - 2u64 {
+        return dec_to_f64_slow(x)
+    }
+    let mant: u64 = (top >> sh) + (if rem > half { 1u64 } else { 0u64 })
+    let exp2: i32 = (62i32 + top_bit.to_i32()) + 128i32 + exp2_m - sc.to_i32() - POW5_INV_EXP[idx]
+    let biased_exp: u64 = (exp2 + 1023i32).to_u64()
+    let sign_bit: u64 = if neg { 0x8000_0000_0000_0000u64 } else { 0u64 }
+    // Carry `mant == 2^53` into `biased_exp` (matching `std/parse/float.blood`); non-zero
+    // `Decimal`s span `1e-28..2^96`, so `biased_exp` stays well within `1..=2045`.
+    let bits: u64 = sign_bit | (((biased_exp - 1u64) << 52u64) + mant)
+    std.f64.from_bits(bits)
+}
+
+/// Strips all trailing fractional zeros (`1.2500 -> 1.25`, `0.00 -> 0`).
+@overflow(wrap)
+pub fn Decimal.normalize(x: Decimal) -> Decimal {
+    let sc: u32 = x.flags & SCALE_MASK
+    if sc == 0u32 { return x }
+    if (x.lo | x.hi.to_u64()) == 0u64 { return Decimal.ZERO }
+    let lo: u64 = x.lo
+    let hi: u32 = x.hi
+    let cur: u32 = sc
+    // Strip chunks of 9 zeros when divisible by 10^9.
+    while cur >= 9u32 {
+        let (ql, qh, rem): (u64, u32, u64) = u96_div_rem_pow10_small(lo, hi, 9u32)
+        if rem != 0u64 { break }
+        lo = ql
+        hi = qh
+        cur -= 9u32
+    }
+    // Strip remaining single trailing zeros.
+    while cur > 0u32 {
+        // Quick divisibility check by 2 and 5 before dividing: if odd, cannot divide by 10.
+        if (lo & 1u64) != 0u64 { break }
+        let (ql, qh, rem): (u64, u32, u64) = u96_div_rem_pow10_small(lo, hi, 1u32)
+        if rem != 0u64 { break }
+        lo = ql
+        hi = qh
+        cur -= 1u32
+    }
+    Decimal { lo, hi, flags: (x.flags & SIGN_MASK) | cur }
+}
+
+/// Truncates fractional digits beyond `dp` toward zero (scale becomes `min(x.scale(), dp)`).
+pub fn Decimal.trunc_dp(x: Decimal, dp: u8) -> Decimal {
+    let sc: u32 = x.flags & SCALE_MASK
+    let d: u32 = dp.to_u32()
+    if sc <= d { return x }
+    if (x.lo | x.hi.to_u64()) == 0u64 { return Decimal { lo: 0u64, hi: 0u32, flags: d } }
+    let (ql, qh, _): (u64, u32, bool) = u96_div_pow10_rem_nz(x.lo, x.hi, sc - d)
+    dec_make(ql, qh, (x.flags & SIGN_MASK) != 0u32, d)
+}
+
+/// Truncates `x` toward zero to an integer (scale 0).
+@inline
+pub fn Decimal.trunc(x: Decimal) -> Decimal {
+    x.trunc_dp(0u8)
+}
+
+/// Fractional part of `x` (`x - x.trunc()`), keeping sign and scale (canonical zero if integer).
+@overflow(wrap)
+pub fn Decimal.fract(x: Decimal) -> Decimal {
+    let sc: u32 = x.flags & SCALE_MASK
+    if sc == 0u32 || (x.lo | x.hi.to_u64()) == 0u64 { return Decimal { lo: 0u64, hi: 0u32, flags: sc } }
+    let (rl, rh): (u64, u32) = u96_rem_pow10(x.lo, x.hi, sc)
+    dec_make(rl, rh, (x.flags & SIGN_MASK) != 0u32, sc)
+}
+
+// --- Comparisons & Standard Traits ---
+
+/// Compares magnitudes `(|a| * 10^(-sa))` vs `(|b| * 10^(-sb))` without sign.
+@inline
+@overflow(wrap)
+priv fn cmp_mag_unaligned(a_lo: u64, a_hi: u32, sa: u32, b_lo: u64, b_hi: u32, sb: u32) -> Ordering {
+    if (a_lo | a_hi.to_u64()) == 0u64 {
+        return if (b_lo | b_hi.to_u64()) == 0u64 { .Equal } else { .Less }
+    }
+    if (b_lo | b_hi.to_u64()) == 0u64 { return .Greater }
+
+    // Fast path: both fit in 64 bits and scale diff <= 19 -> single 64x64->128 widening multiply.
+    if (a_hi | b_hi) == 0u32 {
+        if sa < sb {
+            let diff: u32 = sb - sa
+            if diff <= 19u32 {
+                let p: std.u64.Wide = std.u64.mul_wide(a_lo, POW10_U64[diff.to_u64()])
+                if p.hi != 0u64 { return .Greater }
+                if p.lo != b_lo { return if p.lo < b_lo { .Less } else { .Greater } }
+                return .Equal
+            }
+        } else {
+            let diff: u32 = sa - sb
+            if diff <= 19u32 {
+                let p: std.u64.Wide = std.u64.mul_wide(b_lo, POW10_U64[diff.to_u64()])
+                if p.hi != 0u64 { return .Less }
+                if a_lo != p.lo { return if a_lo < p.lo { .Less } else { .Greater } }
+                return .Equal
+            }
+        }
+    }
+
+    // General 192-bit scale-up compare: multiply smaller-scale mantissa by 10^diff.
+    if sa < sb {
+        let (w0, w1, w2): (u64, u64, u64) = mul_u96_pow10(a_lo, a_hi, sb - sa)
+        if w2 != 0u64 || w1 > b_hi.to_u64() { return .Greater }
+        if w1 < b_hi.to_u64() { return .Less }
+        if w0 != b_lo { return if w0 < b_lo { .Less } else { .Greater } }
+        .Equal
+    } else {
+        let (w0, w1, w2): (u64, u64, u64) = mul_u96_pow10(b_lo, b_hi, sa - sb)
+        if w2 != 0u64 || w1 > a_hi.to_u64() { return .Less }
+        if w1 < a_hi.to_u64() { return .Greater }
+        if a_lo != w0 { return if a_lo < w0 { .Less } else { .Greater } }
+        .Equal
+    }
+}
+
+/// Compares `a` and `b` by numerical value (`1.20 == 1.2`, `0.00 == 0`).
+@inline
+pub fn Decimal.cmp(a: Decimal, b: Decimal) -> Ordering {
+    // Fast path: identical flags (same sign AND same scale).
+    if a.flags == b.flags {
+        let mag_lt: bool = if a.hi != b.hi { a.hi < b.hi } else if a.lo != b.lo { a.lo < b.lo } else { return .Equal }
+        let neg: bool = (a.flags & SIGN_MASK) != 0u32
+        return if mag_lt != neg { .Less } else { .Greater }
+    }
+    // Signs differ -> canonical non-negative zero guarantees negative < non-negative.
+    if ((a.flags ^ b.flags) & SIGN_MASK) != 0u32 {
+        return if (a.flags & SIGN_MASK) != 0u32 { .Less } else { .Greater }
+    }
+    let ord: Ordering = cmp_mag_unaligned(a.lo, a.hi, a.flags & SCALE_MASK, b.lo, b.hi, b.flags & SCALE_MASK)
+    if (a.flags & SIGN_MASK) != 0u32 { ord.reverse() } else { ord }
+}
+
+impl std.Eq for Decimal {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        if a.flags == b.flags {
+            return a.lo == b.lo && a.hi == b.hi
+        }
+        if ((a.flags ^ b.flags) & SIGN_MASK) != 0u32 {
+            return false
+        }
+        cmp_mag_unaligned(a.lo, a.hi, a.flags & SCALE_MASK, b.lo, b.hi, b.flags & SCALE_MASK) is .Equal
+    }
+}
+
+impl std.Ord for Decimal {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering { Decimal.cmp(a, b) }
+
+    @inline
+    fn unordered(_x: Self) -> bool { false }
+}
+
+/// Hash is normalized so numerically equal decimals (`1.2` and `1.20`, `0` and `0.00`) hash identically.
+impl std.Hash for Decimal {
+    @inline
+    fn hash(x: Self) -> u64 {
+        let n: Decimal = x.normalize()
+        let h: u64 = (std.hash.FNV_BASIS ^ n.lo).wrapping_mul(std.hash.FNV_PRIME)
+        let w: u64 = n.hi.to_u64() | (n.flags.to_u64() << 32u64)
+        (h ^ w).wrapping_mul(std.hash.FNV_PRIME)
+    }
+}
+
+impl std.Default for Decimal {
+    @inline
+    fn default() -> Self { Decimal.ZERO }
+}
+
+impl std.Show for Decimal {
+    fn show(x: Self, mut s: str) {
+        let buf: [u8; 32] = [0u8; 32]
+        let .Ok(n) = try x.format_into(mut buf) else { assert false; return }
+        assert n <= 32u64
+        for i in 0u64..n {
+            let b: u8 = buf[i]
+            if b < 128u8 { s.push_byte(b) } else { assert false }
+        }
+    }
+}
+
+@inline
+pub fn Decimal.lt(a: Decimal, b: Decimal) -> bool { a.cmp(b) is .Less }
+
+@inline
+pub fn Decimal.le(a: Decimal, b: Decimal) -> bool { !(a.cmp(b) is .Greater) }
+
+@inline
+pub fn Decimal.gt(a: Decimal, b: Decimal) -> bool { a.cmp(b) is .Greater }
+
+@inline
+pub fn Decimal.ge(a: Decimal, b: Decimal) -> bool { !(a.cmp(b) is .Less) }
+
+@inline
+pub fn Decimal.min(a: Decimal, b: Decimal) -> Decimal { if a.le(b) { a } else { b } }
+
+@inline
+pub fn Decimal.max(a: Decimal, b: Decimal) -> Decimal { if a.ge(b) { a } else { b } }
+
+@inline
+pub fn Decimal.clamp(x: Decimal, lo: Decimal, hi: Decimal) -> Decimal requires lo.le(hi) {
+    if x.lt(lo) { lo } else if x.gt(hi) { hi } else { x }
+}

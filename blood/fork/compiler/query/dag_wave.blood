@@ -1,0 +1,1581 @@
+namespace blood.query;
+
+// The overlapping-epoch scheduler for cold reconcile waves (`run_frontier` routes them here). A
+// cold reconcile wave only appends settled answers, so its workers need no round barrier: each
+// packet runs on the newest immutable epoch (`dag.blood`) while Thread 0 admits earlier packets,
+// claims what they freed and publishes the next epoch. Admission is `frontier_ticket` and
+// `frontier_group_ticket` unchanged. `run_frontier_dag` pre-admits the head's image best-effort
+// when worthwhile and faults remaining missing inputs through a cursor-matched sidecar while
+// `wave.admitted` is below `ADMIT_MEMO_LIMIT`, taking the image back for a serial ring solve, a
+// non-sidecar / over-limit miss, or a stall. Once a gap or a refusal settles, the wave drains its
+// packets and finishes on the barrier loop; `run_frontier` keeps its gap and its issues
+// canonically (`Wave.dag_canonical`) whatever order they arrived in.
+
+/// Claims one packet carries at most: enough to amortise its fork, few enough that one packet
+/// never holds a wide pool's tail.
+const DAG_PACKET_MAX: u64 = 128
+
+/// Fewest pending roots that make eager cold image admission worthwhile on a narrow wave.
+priv const DAG_ADMIT_IMAGE_MIN_ROOTS: u64 = 4096
+/// Maximum times a narrow sidecar wave trims sealed memo entries from `wave.admitted` (and
+/// `state.admitted`) after `dag_return` transfers verified pages back onto
+/// `owner.store.pages`, before escalating to full `Session.admit_image`.
+priv const DAG_SIDECAR_MAX_REFILLS: u64 = 3
+
+/// Deriver programs a DAG wave decodes once for every lane (`horizon_warm_program` keeps as many).
+const DAG_PROGRAMS_MAX: u64 = 64
+
+/// How long Thread 0 waits on its packets before it checks that none of them trapped.
+const DAG_WAIT_NS: u64 = 5_000_000
+
+/// How long Thread 0 holds a lone free slot back for a second to free up (`dag_min_free`) before
+/// it fills it anyway (`DagSched.flush`).
+const DAG_COALESCE_NS: u64 = 200_000
+
+/// Staged writes a shared front table holds back before an epoch publishes it (`dag_publish`).
+const DAG_FRONT_BATCH: u64 = 64
+
+/// Signatures staged before `dag_sig_seal` seals them into one chunk workers borrow in place.
+const DAG_SIG_POOL_BATCH: u64 = 256
+
+/// Chunks one wave seals at most: one per pool id a `Sigs` table can attach (`backing` and
+/// `SIG_MAX_EXTRA_BACKINGS` more), so no attempt borrowing from every chunk runs out of ids.
+const DAG_SIG_POOL_MAX_CHUNKS: u64 = 4096
+
+/// Chunks a forced epoch may seal short of `DAG_SIG_POOL_BATCH`: a small wave pools too, and a
+/// long one spends no more of `DAG_SIG_POOL_MAX_CHUNKS` on small chunks.
+const DAG_SIG_POOL_SMALL: u64 = 64
+
+/// Observation entries `dag_obs_publish` may copy beyond eight times the tables' size.
+const DAG_OBS_GROWTH: u64 = 4096
+
+/// Staged writes an observation delta map holds back before an epoch publishes it.
+const DAG_OBS_BATCH: u64 = 32
+
+/// The fewest free slots Thread 0 refills at once while packets still run: two on a pool of 16 or
+/// more, so packets returning microseconds apart share one epoch, and one on a narrower pool,
+/// which never waits.
+fn dag_min_free(width: u64) -> u64 { if width >= 16 { 2 } else { 1 } }
+
+/// The width `run_frontier_dag` would fork onto: 1 under VM fibers, which keep the round barrier.
+fn dag_pool_width() -> u64 {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+}
+
+priv fn dag_trim_admitted(mut wave: Wave, mut sched: DagSched, mut state: DagState) {
+    let prev = std.mem.take(mut wave.admitted)
+    let keys = prev.keys_view().to_vec()
+    let synced = sched.admitted
+    let kept = Map.new<blood_core.InputKey, AdmittedInput>()
+    // Inserting into an empty map in ascending index order preserves already-synced entries as a prefix.
+    let kept_synced: u64 = 0
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if prev.remove(k) is .Some(entry) {
+            if entry.value.stability is .HostVolatile {
+                kept.insert(k, move entry)
+                if i < synced { kept_synced += 1 }
+            } else if i < synced {
+                state.admitted.remove(k)
+            }
+        }
+    }
+    wave.admitted = move kept
+    sched.admitted = kept_synced
+}
+
+priv fn dag_admit_wave_image(mut owner: blood.store_v2.Session, mut wave: Wave, mut cache: Cache) needs { std.sys.Fs } {
+    let fence = owner.view().fence()
+    if wave.dag_image_fence == .Some(fence) { return }
+    let t_image = std.rt.monotonic_ns()
+    let _ = owner.admit_image()
+    // Count upfront image admission under leftover_ns without altering QueryStats schema.
+    cache.stats.leftover_ns += std.rt.monotonic_ns() - t_image
+    wave.dag_image_fence = .Some(fence)
+}
+
+/// One packet a pool task runs as a single lane on epoch `ep`: single claims first, then sink
+/// heads (`frontier_worker`).
+struct DagPacket {
+    seq: u64 = 0
+    ep: u64 = 0
+    // The raw `Shared<DagView>` of epoch `ep`, and the retirement generation its lane is fresh at.
+    view: u64 = 0
+    retire_gen: u64 = 0
+    fence: blood_core.PublishFence
+    width: u64
+    profile: bool = false
+    tasks: Vec<Claim> = []
+    groups: Vec<QueryGroup> = []
+    order: Vec<u64> = []
+    lane: Lane = Lane {}
+}
+
+/// One place in `run_frontier_dag`'s rack: empty, or the packet whose index is on `jobs` or
+/// `done`. The pool task holding that index runs the packet in place (`dag_worker`), so one that
+/// traps leaves the packet here for the rack to drop.
+struct DagBay { held: Vec<DagPacket> = [] }
+
+/// A finished packet, its tickets in `replies`, handed back with its lane.
+struct DagDone {
+    seq: u64
+    ep: u64
+    retire_gen: u64
+    tasks: Vec<Claim>
+    groups: Vec<QueryGroup>
+    replies: Replies
+    lane: Lane
+}
+
+enum DagTurn {
+    Dispatch(Vec<DagPacket>)
+    Wait
+    Coalesce
+    Finish
+    // A gap or a refusal settled and every packet is admitted: the barrier loop finishes the wave.
+    Fallback
+}
+
+/// The keys each shared front table of a DAG wave holds, for its limit, its duplicates and
+/// handing it back (`dag_front_back`).
+struct DagFront {
+    signatures: Set<blood_core.DefId> = Set.new()
+    fields: Set<blood_core.DefId> = Set.new()
+    loans: Set<blood_core.DefId> = Set.new()
+    buckets: Set<CandidateBucket> = Set.new()
+    bindings: Set<blood_core.DefId> = Set.new()
+}
+
+/// Thread 0's bookkeeping for one DAG wave.
+struct DagSched {
+    width: u64
+    profile: bool = false
+    // The newest epoch, the raw box of the view that publishes it (0 before the first), and how
+    // many running packets still read each older or current epoch.
+    epoch: u64 = 0
+    view: u64 = 0
+    ep_live: Map<u64, u64> = Map.new()
+    // Something changed that the staged rows do not show (a new lend or sharing stopped).
+    republish: bool = false
+    seq: u64 = 0
+    in_flight: u64 = 0
+    peak: u64 = 0
+    // The rack's pin (`std.rt.slice_pin_addr`) and its empty places: `dag_turn` never has more
+    // than `width` packets in flight, one per place.
+    rack: u64 = 0
+    free: Vec<u64> = []
+    // Finished packets not admitted yet; admission goes by `seq`.
+    backlog: Vec<DagDone> = []
+    // Products a dispatched, unadmitted packet holds, so none is claimed twice.
+    flight: Set<blood_core.Product> = Set.new()
+    lanes: Vec<Lane> = []
+    share: bool = true
+    // Opaque sidecar lease returned by `Session.lend_sidecar` while `owner` holds a cursor sidecar
+    // alongside the lent image so Thread 0 can fault missing immutable pages without draining.
+    sidecar: blood.store_v2.SidecarMark = blood.store_v2.SidecarMark.none()
+    sidecar_refills: u64 = 0
+    // A gap or a refusal settled: dispatch nothing more, drain and fall back (`dag_admit`).
+    dirty: bool = false
+    // The last wait for a packet timed out: the next turn checks the pool before waiting again.
+    timed_out: bool = false
+    // A coalescing wait timed out with slots free: the next turn fills them however few they are.
+    flush: bool = false
+    // How the coordinator stopped (`dag_stop`): every claim settled, or the first fault.
+    finished: bool = false
+    fault: Option<QueryFault> = .None
+    front: DagFront = DagFront {}
+    // Members settled again this wave: a lane that verified their front rows earlier never pools them.
+    evicted: Set<blood_core.DefId> = Set.new()
+    // Bumped at every retirement (`dag_retire`): a lane that verified rows at an older one is stale.
+    retire_gen: u64 = 0
+    // Deriver programs lanes asked for, for Thread 0 to decode once.
+    warm: Vec<blood_core.DefId> = []
+    programs: Map<blood_core.DefId, DagProgram> = Map.new()
+    by_digest: Map<blood_core.ContentDigest, DagProgram> = Map.new()
+    // How much of each append-only wave table the epochs already hold.
+    computed: u64 = 0
+    digests: u64 = 0
+    admitted: u64 = 0
+    params: u64 = 0
+    // The retirement generation the shared front tables were last all published at.
+    front_gen: u64 = 0
+    // The raw box of the newest `wave.obs` snapshot (0 for none), the epoch and size it copied,
+    // and how many entries every snapshot so far copied (`dag_obs_publish`).
+    obs_raw: u64 = 0
+    obs_epoch: u64 = 0
+    obs_size: u64 = 0
+    obs_cloned: u64 = 0
+    // Snapshot of the wait graph and completed-packet count at the last empty `dag_pair` scan, so
+    // `dag_turn` skips repeated full-frontier Tarjan scans while nothing that can unblock a busy
+    // sink changed.
+    pair_tried: bool = false
+    pair_loops: u64 = 0
+    pair_done: u64 = 0
+    pair_settled: u64 = 0
+    // Signatures staged for `DagState.sig_chunks` this wave (at most `SHARED_SIG_POOL_LIMIT`), and
+    // how many chunks are sealed (`dag_sig_seal`).
+    sig_pooled: u64 = 0
+    sig_chunk_count: u64 = 0
+}
+
+/// Every box a DAG wave lends its workers.
+linear struct DagState {
+    computed: EbrMap<blood_core.Product, Vec<blood_core.Output>>
+    digests: EbrMap<blood_core.OutputKey, blood_core.ContentDigest>
+    admitted: EbrMap<blood_core.InputKey, AdmittedInput>
+    params: EbrMap<blood_core.InputKey, DagParam>
+    signatures: EbrMap<blood_core.DefId, DagPooled<(blood_core.Read, SigShellRow)>>
+    fields: EbrMap<blood_core.DefId, DagPooled<(blood_core.Read, FrontSigRow)>>
+    loans: EbrMap<blood_core.DefId, (blood_core.Read, Option<blood.FactsSig>)>
+    buckets: EbrMap<CandidateBucket, HotCandidates>
+    bindings: EbrMap<blood_core.DefId, HotBinding>
+    programs: EbrMap<blood_core.DefId, DagProgram>
+    // Sealed signature chunks workers borrow in place (`dag_shared_row`, `Sigs.push_shared_row`).
+    // Never retired: each lives until `DagState.close`, after every packet ended.
+    sig_chunks: DagBag<Vec<blood.Sig>>
+    // The next chunk's signatures, and each still-shared row's slot there, until `dag_sig_seal`.
+    sig_buf: Vec<blood.Sig>
+    sig_pending: Map<blood_core.DefId, u32>
+    field_pending: Map<blood_core.DefId, u32>
+    progs: DagBag<DecodedProgram>
+    // Read-only snapshots of `wave.obs` (`dag_obs_publish`), and what Thread 0 tabled since the
+    // newest one (`ObsDelta`).
+    obs: DagBag<ObsTables>
+    obs_outs: EbrMap<OutObs, ObsHit>
+    obs_ins: EbrMap<InObs, u32>
+    obs_buckets: EbrMap<BucketObs, BucketIds>
+    // One boxed `DagView` per published epoch.
+    views: DagBag<DagView>
+    // The owner's image while it is lent: no box or one.
+    store: Vec<std.sync.Shared<blood.store_v2.Store>>
+}
+
+fn DagState.new() -> DagState {
+    DagState {
+        computed: EbrMap.new<blood_core.Product, Vec<blood_core.Output>>()
+        digests: EbrMap.new<blood_core.OutputKey, blood_core.ContentDigest>()
+        admitted: EbrMap.new<blood_core.InputKey, AdmittedInput>()
+        params: EbrMap.new<blood_core.InputKey, DagParam>()
+        signatures: EbrMap.new<blood_core.DefId, DagPooled<(blood_core.Read, SigShellRow)>>()
+        fields: EbrMap.new<blood_core.DefId, DagPooled<(blood_core.Read, FrontSigRow)>>()
+        loans: EbrMap.new<blood_core.DefId, (blood_core.Read, Option<blood.FactsSig>)>()
+        buckets: EbrMap.new<CandidateBucket, HotCandidates>()
+        bindings: EbrMap.new<blood_core.DefId, HotBinding>()
+        programs: EbrMap.new<blood_core.DefId, DagProgram>()
+        sig_chunks: DagBag.new<Vec<blood.Sig>>()
+        sig_buf: []
+        sig_pending: Map.new()
+        field_pending: Map.new()
+        progs: DagBag.new<DecodedProgram>()
+        obs: DagBag.new<ObsTables>()
+        obs_outs: EbrMap.new<OutObs, ObsHit>()
+        obs_ins: EbrMap.new<InObs, u32>()
+        obs_buckets: EbrMap.new<BucketObs, BucketIds>()
+        views: DagBag.new<DagView>()
+        store: Vec.new()
+    }
+}
+
+/// Release every box. The owner's image is back already unless the wave failed mid-lend.
+fn DagState.close_par(move s: DagState, workers: u64) {
+    let DagState { computed, digests, admitted, params, signatures, fields, loans, buckets, bindings, programs, sig_chunks, progs, obs, obs_outs, obs_ins, obs_buckets, views, store, .. } = move s
+    let budget = std.num.min(workers, dag_pool_width())
+    EbrMap.close_par<blood_core.Product, Vec<blood_core.Output>>(move computed, budget)
+    EbrMap.close_par<blood_core.OutputKey, blood_core.ContentDigest>(move digests, budget)
+    EbrMap.close_par<blood_core.InputKey, AdmittedInput>(move admitted, budget)
+    EbrMap.close_par<blood_core.InputKey, DagParam>(move params, budget)
+    EbrMap.close_par<blood_core.DefId, DagPooled<(blood_core.Read, SigShellRow)>>(move signatures, budget)
+    EbrMap.close_par<blood_core.DefId, DagPooled<(blood_core.Read, FrontSigRow)>>(move fields, budget)
+    EbrMap.close_par<blood_core.DefId, (blood_core.Read, Option<blood.FactsSig>)>(move loans, budget)
+    EbrMap.close_par<CandidateBucket, HotCandidates>(move buckets, budget)
+    EbrMap.close_par<blood_core.DefId, HotBinding>(move bindings, budget)
+    EbrMap.close_par<blood_core.DefId, DagProgram>(move programs, budget)
+    DagBag.close_par<Vec<blood.Sig>>(move sig_chunks, budget)
+    DagBag.close<DecodedProgram>(move progs)
+    DagBag.close<ObsTables>(move obs)
+    EbrMap.close_par<OutObs, ObsHit>(move obs_outs, budget)
+    EbrMap.close_par<InObs, u32>(move obs_ins, budget)
+    EbrMap.close_par<BucketObs, BucketIds>(move obs_buckets, budget)
+    DagBag.close<DagView>(move views)
+    for sh in move store { std.sync.Shared.release<blood.store_v2.Store>(move sh) }
+}
+
+/// One pool task: take one packet's rack index, run the packet in place as a single lane on its
+/// epoch and hand the index back. Each fork follows its packet's send (`dag_step`), so a fork the
+/// pool runs inline still finds one waiting; one that starts after the wave stopped finds the
+/// channel closed. The packet never leaves the rack (`std.rt.slice_elem_mut_at`), so a trap in
+/// `frontier_worker` strands none of its claims, groups or lane: `run_frontier_dag` drops them
+/// once its scope's drain returns. The lane's memo, programs and scratch ride on
+/// `frontier_worker`'s own frame while it runs, as on the barrier path.
+fn dag_worker<S: blood_core.Stage<WaveRecorder> + std.Copy>(stage: S, jobs: std.sync.Channel<u64>, done: std.sync.Channel<u64>, domains: StageDomains, rack: u64) {
+    let at = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+    std.rt.slice_elem_mut_at<DagBay>(rack, at, |mut bay: DagBay| -> () {
+        if bay.held.len() == 1 { dag_run(stage, domains, mut bay.held[0]) }
+    })
+    let _ = done.send(at)
+}
+
+/// Run `pkt` where it lies as a single lane on its epoch: its tickets land in `pkt.lane.replies`.
+fn dag_run<S: blood_core.Stage<WaveRecorder> + std.Copy>(stage: S, domains: StageDomains, mut pkt: DagPacket) {
+    let next = std.sync.Atomic.new<u32>(1u32)
+    let job = FrontierJob<S> {
+        lane: 0, lane_count: pkt.width, width: pkt.width, reconcile: true, profile: pkt.profile, stage, next: std.rt.atomic_addr(next)
+        order: pkt.order.view_of(), horizon: 0, dag: pkt.view, tasks: pkt.tasks.view_of(), groups: pkt.groups.view_of(), domains, fence: pkt.fence
+    }
+    frontier_worker(job, mut pkt.lane)
+    let _ = std.sync.Atomic.into_inner(move next)
+}
+
+/// `run_frontier` without a round barrier, for a cold reconcile wave on a pool at least two wide.
+/// Thread 0 alone admits, so acceptance is exactly the barrier path's; what may differ with
+/// timing is the order answers settle in, never the answers. `true` once the wave is done;
+/// `false` once a gap or a refusal settled, with every packet admitted and the image home, for
+/// `run_frontier`'s barrier loop to finish the same `f` and `questions`.
+fn run_frontier_dag<S: blood_core.Stage<WaveRecorder> + std.Copy>(
+    mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, stage: S, width: u64, mut questions: Vec<blood_core.Product>,
+) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    f.solve_width = width
+    if wave.dag_workspace || wave.pending.len() + f.todo.len() >= DAG_ADMIT_IMAGE_MIN_ROOTS || !owner.can_sidecar() {
+        dag_admit_wave_image(mut owner, mut wave, mut cache)
+    }
+    let sched = DagSched { width, profile: wave.profile }
+    let state = DagState.new()
+    let domains = wave.domains
+    // Thread 0 records what it tables for the epochs' observation deltas (`dag_obs_publish`).
+    let prev_track = wave.obs.track_delta
+    wave.obs.track_delta = wave.obs.on
+    let trap: u8 = 0
+    let step_fault: Option<QueryFault> = .None
+    wave.dag_live = true
+    let jobs = std.sync.Channel.unbounded<u64>()
+    let done = std.sync.Channel.unbounded<u64>()
+    // Every packet runs in its own rack place; only the holder of its index on `jobs` or `done`
+    // reaches it, and only through the pin, so a trapped task's packet stays here.
+    let rack: Vec<DagBay> = [DagBay {} for _ in 0..width]
+    let pin = std.rt.SlicePin<DagBay> { slice: std.buf.slice_mut<DagBay>(mut rack.items, 0, width) }
+    let rack_addr = std.rt.slice_pin_addr<DagBay>(pin)
+    sched.rack = rack_addr
+    sched.free = [width - 1 - i for i in 0..width]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Thread 0's turns run in this scope and every packet's fork lands in it. The drain waits for
+        // every packet still running, trapped or not, so none reads the image, an epoch or a
+        // channel once the scope exits.
+        scope {
+            let tok = std.tasks.scope_token()
+            let live_addr: u64 = 0u64
+            let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+            loop {
+                handles = dag_sweep(move handles)
+                let (live, trapped) = std.rt.pool_live_state(live_addr)
+                let pool = DagPool { live, trap: trapped, cancelled: std.tasks.CancelToken.is_cancelled(tok) }
+                let n = try {
+                    dag_step(mut f, mut cache, mut owner, mut wave, mut sched, mut state, stage, mut questions, jobs, done, pool)?
+                } catch {
+                    e => {
+                        step_fault = .Some(e)
+                        dag_stop(mut sched, jobs, .None)
+                    }
+                }
+                if n < 0i64 { break }
+                for _ in 0..n.to_u64() {
+                    let t = fork { dag_worker(stage, jobs, done, domains, rack_addr) }
+                    // Every fork of one scope shares its live word, which its id names.
+                    if live_addr == 0u64 { live_addr = std.tasks.Task.id<(), std.tasks.NoError>(t) }
+                    let reaped = std.rt.pool_task_try_reap(move t)
+                    match move reaped {
+                        .Some(running) => handles.push(move running)
+                        .None => ()
+                    }
+                }
+            }
+            trap = std.rt.pool_live_drain(live_addr)
+            for h in move handles { std.rt.pool_task_drop_drained(move h) }
+        }
+    }
+    // Every task of the scope has ended, so none reaches the rack any more: it drops every packet
+    // still in it, a trapped one's included.
+    let _ = pin.slice.len
+    std.sync.Channel.release<u64>(move jobs)
+    std.sync.Channel.release<u64>(move done)
+    sched.backlog = []
+    let finished = sched.finished
+    let fault = std.mem.replace<Option<QueryFault>>(mut sched.fault, .None)
+    if fault is .None { fault = move step_fault }
+    if trap != 0u8 && fault is .None { fault = .Some(QueryFault.SchedulerFault) }
+    let back: Option<QueryFault> = try {
+        dag_return(mut owner, mut wave, mut sched, mut state)?
+        Option.None
+    } catch { e => .Some(e) }
+    if finished && fault is .None && back is .None && wave.gap is .None && wave.issues.len() == 0 {
+        // A product settled again since the last dispatch must not hand its stale rows back.
+        dag_retire(mut sched, mut state, mut wave)
+        dag_front_back(sched, mut state, mut wave)
+    }
+    DagState.close_par(move state, width)
+    wave.obs.track_delta = prev_track
+    wave.obs.delta_outs.clear()
+    wave.obs.delta_ins.clear()
+    wave.obs.delta_buckets.clear()
+    wave.dag_live = false
+    wave.dag_computed = EbrView {}
+    wave.dag_dirty = []
+    wave.dag_retired = []
+    if sched.peak > cache.stats.work.frontier_width { cache.stats.work.frontier_width = sched.peak }
+    cache.stats.work.dag_packets += sched.seq
+    match move fault {
+        .Some(e) => fail move e
+        .None => ()
+    }
+    match move back {
+        .Some(e) => fail move e
+        .None => ()
+    }
+    finished
+}
+
+/// The packets in `handles` still running; a finished one's box is released as a join releases it.
+fn dag_sweep(move handles: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> {
+    let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+    for h in move handles {
+        match std.rt.pool_task_try_reap(move h) {
+            .Some(t) => running.push(move t)
+            .None => ()
+        }
+    }
+    running
+}
+
+/// What `run_frontier_dag` read of its scope just before a `dag_step` (`std.rt.pool_live_state`):
+/// its live packets, the first trap one recorded (`0` when none has) and whether the wave was
+/// cancelled.
+@derive(Copy)
+struct DagPool { live: u64, trap: u8, cancelled: bool }
+
+/// One coordinator turn of `run_frontier_dag`: how many packets it sent on `jobs` for it to
+/// fork, `0` once it took finished packets or waited for one, or `-1` to stop, with
+/// `jobs` closed. A wait that timed out is judged on the next turn, against a `pool` read after
+/// it: a packet that answered meanwhile is already on `done`, so one that ended without sending
+/// is never taken for a slow one.
+fn dag_step<S: blood_core.Stage<WaveRecorder> + std.Copy>(
+    mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, mut sched: DagSched, mut state: DagState,
+    stage: S, mut questions: Vec<blood_core.Product>, jobs: std.sync.Channel<u64>, done: std.sync.Channel<u64>, pool: DagPool,
+) -> i64 needs { std.sys.Fs } fails { QueryFault } {
+    if pool.trap != 0u8 || pool.cancelled { return dag_stop(mut sched, jobs, .Some(QueryFault.SchedulerFault)) }
+    if sched.timed_out {
+        sched.timed_out = false
+        let got: Vec<DagDone> = []
+        if !dag_take(mut sched, done, mut got) { return dag_stop(mut sched, jobs, .Some(QueryFault.SchedulerFault)) }
+        if got.len() == 0 {
+            if pool.live < sched.in_flight { return dag_stop(mut sched, jobs, .Some(QueryFault.SchedulerFault)) }
+            // A coalescing wait ran out with slots free: fill them now (`dag_turn`).
+            if !sched.flush { return dag_wait(mut cache, mut sched, jobs, done, false) }
+        }
+        for d in move got { dag_received(mut sched, move d) }
+    }
+    let turn = dag_turn(mut f, mut cache, mut owner, mut wave, mut sched, mut state, stage, mut questions)?
+    match move turn {
+        .Dispatch(packets) => {
+            let n = packets.len()
+            for pkt in move packets {
+                let at = sched.free.pop() ?? return dag_stop(mut sched, jobs, .Some(QueryFault.SchedulerFault))
+                let _ = std.rt.slice_elem_swap_at<DagBay>(sched.rack, at, DagBay { held: [move pkt] })
+                if jobs.send(at) is .Err(_) { return dag_stop(mut sched, jobs, .Some(QueryFault.SchedulerFault)) }
+            }
+            n.to_i64()
+        }
+        .Wait => {
+            if sched.in_flight == 0 { return dag_stop(mut sched, jobs, .Some(QueryFault.SchedulerFault)) }
+            dag_wait(mut cache, mut sched, jobs, done, false)
+        }
+        .Coalesce => {
+            if sched.in_flight == 0 { return dag_stop(mut sched, jobs, .Some(QueryFault.SchedulerFault)) }
+            dag_wait(mut cache, mut sched, jobs, done, true)
+        }
+        .Finish => {
+            sched.finished = true
+            dag_stop(mut sched, jobs, .None)
+        }
+        .Fallback => dag_stop(mut sched, jobs, .None)
+    }
+}
+
+/// Stop dispatching, keeping the first fault: a packet not yet started finds `jobs` closed and
+/// ends at once, so `run_frontier_dag`'s drain waits only for the ones still running.
+fn dag_stop(mut sched: DagSched, jobs: std.sync.Channel<u64>, move fault: Option<QueryFault>) -> i64 {
+    if sched.fault is .None { sched.fault = move fault }
+    jobs.close()
+    // An unsent packet stays in its rack place, which `run_frontier_dag` drops.
+    let unsent: Vec<u64> = []
+    let _ = jobs.drain(mut unsent)
+    -1
+}
+
+/// Wait for one finished packet and take every other one already waiting: `0` either way, with
+/// `DagSched.timed_out` set when none came. When `coalesce` is true (holding a lone free slot
+/// back), the wait is `DAG_COALESCE_NS` and a timeout sets `DagSched.flush` so the next turn fills
+/// it; otherwise the wait is `DAG_WAIT_NS`.
+fn dag_wait(mut cache: Cache, mut sched: DagSched, jobs: std.sync.Channel<u64>, done: std.sync.Channel<u64>, coalesce: bool) -> i64 {
+    let got: Vec<DagDone> = []
+    let t0 = std.rt.monotonic_ns()
+    let lost = false
+    let closed = match done.recv_timeout(if coalesce { DAG_COALESCE_NS } else { DAG_WAIT_NS }) {
+        .Ok { value: at } => {
+            match dag_back(mut sched, at) {
+                .Some(d) => got.push(move d)
+                .None => { lost = true }
+            }
+            false
+        }
+        .Err(.Closed) => true
+        .Err(.Timeout) => false
+    }
+    if got.len() != 0 && !dag_take(mut sched, done, mut got) { lost = true }
+    let waited = std.rt.monotonic_ns() - t0
+    cache.stats.frontier_ns += waited
+    if closed || lost { return dag_stop(mut sched, jobs, .Some(QueryFault.SchedulerFault)) }
+    if got.len() == 0 {
+        sched.timed_out = true
+        if coalesce { sched.flush = true }
+        return 0
+    }
+    // Thread 0's waits never overlap, so each lands once, on the band it waited for.
+    if got[0].tasks.len() != 0 { cache.stats.phases[frontier_band(got[0].tasks[0].product.phase)].pool += waited }
+    for d in move got { dag_received(mut sched, move d) }
+    0
+}
+
+/// Take every finished packet already waiting on `done` back from the rack: `false` once an index
+/// came back that names no running packet.
+fn dag_take(mut sched: DagSched, done: std.sync.Channel<u64>, mut got: Vec<DagDone>) -> bool {
+    loop {
+        match done.try_recv() {
+            .Ok { value: at } => {
+                let .Some(d) = dag_back(mut sched, at) else { return false }
+                got.push(move d)
+            }
+            .Err(_) => break
+        }
+    }
+    true
+}
+
+/// Take the packet at rack place `at` back once its index came back on `done`, freeing the place:
+/// `.None` when `at` names no place a packet holds.
+fn dag_back(mut sched: DagSched, at: u64) -> Option<DagDone> {
+    if at >= sched.width || sched.free.contains(at) { return .None }
+    let bay = std.rt.slice_elem_swap_at<DagBay>(sched.rack, at, DagBay {})
+    sched.free.push(at)
+    let pkt = bay.held.pop() ?? return .None
+    let replies = pkt.lane.collect()
+    .Some(DagDone { seq: pkt.seq, ep: pkt.ep, retire_gen: pkt.retire_gen, tasks: move pkt.tasks, groups: move pkt.groups, replies: move replies, lane: move pkt.lane })
+}
+
+/// A packet finished: it no longer pins its epoch, and waits in the backlog for admission.
+fn dag_received(mut sched: DagSched, move d: DagDone) {
+    sched.in_flight -= 1
+    let live = sched.ep_live.get_cloned(d.ep) ?? 1
+    if live <= 1 { let _ = sched.ep_live.remove(d.ep) } else { sched.ep_live.insert(d.ep, live - 1) }
+    sched.backlog.push(move d)
+}
+
+/// Admit what finished, claim what that freed and dispatch it, or say why nothing can start:
+/// `.Wait` for a running packet, `.Fallback` once a dirty wave is drained, `.Finish` once the
+/// frontier, questions and deferred retirements are all empty. Mirrors one `run_frontier` loop
+/// pass per inner iteration.
+fn dag_turn<S: blood_core.Stage<WaveRecorder> + std.Copy>(
+    mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, mut sched: DagSched, mut state: DagState,
+    stage: S, mut questions: Vec<blood_core.Product>,
+) -> DagTurn needs { std.sys.Fs } fails { QueryFault } {
+    dag_reclaim(sched, mut state)
+    loop {
+        if !dag_admit(mut f, mut cache, mut owner, mut wave, mut sched, mut state, stage)? { return .Wait }
+        if sched.dirty { return .Fallback }
+        f.wake(wave)?
+        f.arrive(mut cache, wave)?
+        let free = sched.width - sched.in_flight
+        if free == 0 { return .Wait }
+        // While packets still run on a wide pool, refill a lone free slot only once another frees
+        // or a short wait ran out (`DagSched.flush`): each dispatch publishes an epoch. A wave with
+        // none running never waits here.
+        if !sched.flush && sched.in_flight != 0 && free < dag_min_free(sched.width) && sched.view != 0 && !sched.republish { return .Coalesce }
+        sched.flush = false
+        let fence = frontier_fence(owner, wave)
+        let ready: u64 = 0
+        for band in 1..14 { ready += f.bands[band].len() - f.at[band] }
+        let packets: Vec<DagPacket> = []
+        if ready != 0 {
+            let per: u64 = if ready <= free { 1 } else { std.num.min(DAG_PACKET_MAX, (ready + free - 1) / free) }
+            let claims: Vec<Claim> = []
+            for band in 1..14 {
+                if claims.len() >= free * per { break }
+                if f.at[band] < f.bands[band].len() {
+                    let _ = frontier_tasks(mut f, mut cache, mut owner, mut wave, stage, band, free * per, mut claims)?
+                }
+            }
+            dag_deal(mut sched, wave, claims.view_of(), per, free, fence, mut packets)
+        }
+        // Defer full-frontier Tarjan sink pairing until no ordinary claims are ready and at most a
+        // quarter of the pool is still busy (always scanning once `in_flight == 0` before any
+        // stall), and skip repeat scans when neither `f.loops`, completed packets, nor settled
+        // count advanced since an empty scan.
+        let done_count = sched.seq - sched.in_flight
+        let pair_changed = !sched.pair_tried || f.loops != sched.pair_loops || done_count != sched.pair_done || wave.computed.len() != sched.pair_settled
+        let released = if ready == 0 && packets.len() == 0 && sched.in_flight <= sched.width / 4 && (sched.in_flight == 0 || pair_changed) {
+            let r = dag_pair(mut f, mut sched, wave, free, fence, mut packets)?
+            if !r && packets.len() == 0 {
+                sched.pair_tried = true
+                sched.pair_loops = f.loops
+                sched.pair_done = done_count
+                sched.pair_settled = wave.computed.len()
+            } else {
+                sched.pair_tried = false
+            }
+            r
+        } else { false }
+        if packets.len() != 0 {
+            dag_dispatch(mut owner, mut wave, mut sched, mut state, mut cache, mut packets)?
+            return .Dispatch(move packets)
+        }
+        // Thread 0 settled or parked every claim it popped, or released a sink: look again.
+        if ready != 0 || released { continue }
+        if sched.in_flight != 0 { return .Wait }
+        if f.first != f.todo.len() {
+            dag_return_for_wave(mut owner, mut wave, mut sched, mut state, mut cache, false)?
+            frontier_stall(mut f, mut cache, mut owner, mut wave, stage)?
+        } else if questions.len() != 0 {
+            for p in questions { if wave.scheduled.insert(p) { wave.pending.push(p) } }
+            questions.clear()
+        } else if wave.deferred.len() != 0 {
+            try { retire_deferred(mut cache, mut wave)? } catch { fault => fail QueryFault.Cache(fault) }
+        } else {
+            return .Finish
+        }
+    }
+}
+
+/// Admit finished packets in dispatch order, as one observation round (`frontier_round`).
+/// `false` while the next one needs the owner's image and other packets still read it, or while
+/// a dirty wave still has packets running: a dirty wave admits only once every packet is back,
+/// with the image home. Its gap and its issues are kept canonically (`Wave.dag_canonical`), so
+/// they never hang on which packet finished first.
+fn dag_admit<S: blood_core.Stage<WaveRecorder> + std.Copy>(
+    mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, mut sched: DagSched, mut state: DagState, stage: S,
+) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    if wave.gap is .Some(_) || wave.issues.len() != 0 { sched.dirty = true }
+    if !sched.dirty {
+        for k in 0..sched.backlog.len() {
+            if dag_done_dirty(f, sched.backlog[k]) { sched.dirty = true; break }
+        }
+    }
+    if sched.dirty && sched.in_flight != 0 { return false }
+    if sched.backlog.len() == 0 { return true }
+    if sched.dirty { dag_return_for_wave(mut owner, mut wave, mut sched, mut state, mut cache, false)? }
+    let all = true
+    if wave.obs.on { wave.obs.begin_round() }
+    let accepted: Option<QueryFault> = try {
+        while sched.backlog.len() != 0 {
+            let k: u64 = 0
+            for j in 1..sched.backlog.len() { if sched.backlog[j].seq < sched.backlog[k].seq { k = j } }
+            if wave.dag_store != 0 {
+                let need = dag_owner_need(sched.backlog[k], wave, sched.sidecar.is_active())
+                if !(need is .None) {
+                    if sched.in_flight != 0 { all = false; break }
+                    let capped = need is .Missing || wave.admitted.len() >= ADMIT_MEMO_LIMIT
+                    dag_return_for_wave(mut owner, mut wave, mut sched, mut state, mut cache, capped)?
+                }
+            }
+            let d = (try sched.backlog.swap_remove(k)).ok() ?? fail QueryFault.SchedulerFault
+            let accept = accept_span_start(cache.stats, std.rt.monotonic_ns())
+            dag_accept(mut f, mut cache, mut owner, mut wave, mut sched, mut state, stage, move d)?
+            accept_span_finish(mut cache.stats, accept, std.rt.monotonic_ns())
+        }
+        Option.None
+    } catch { fault => .Some(fault) }
+    if wave.obs.on { wave.obs.finish_round() }
+    if accepted is .Some(fault) { fail fault }
+    // A ring only the serial solve settled (`.Ring`) can leave a gap or a refusal no reply showed:
+    // the wave is dirty, and falls back once every packet still running is back and admitted.
+    if wave.gap is .Some(_) || wave.issues.len() != 0 {
+        sched.dirty = true
+        if sched.in_flight != 0 { return false }
+    }
+    all
+}
+
+/// Whether Thread 0 admits `p` as demanded: a speculative claim's gap or refusal only drops it
+/// (`frontier_ticket`).
+fn dag_demanded(f: ReadyFrontier, p: blood_core.Product) -> bool {
+    let .Some(i) = f.index.get_cloned(p) else { return true }
+    f.todo[i].kind is .Demanded
+}
+
+/// Whether accepting `proposal` leaves a gap or an issue on the wave (`accept_ticket`).
+fn proposal_dirty(proposal: blood_core.Proposal) -> bool {
+    if proposal.evidence is .RunOnly(_) { return true }
+    for out in proposal.outputs.view_of() {
+        if out.answer is .Rejected(_) | .Blocked(_) | .Failed(_) { return true }
+    }
+    false
+}
+
+/// Whether admitting `d` may leave a gap or an issue on the wave.
+fn dag_done_dirty(f: ReadyFrontier, d: DagDone) -> bool {
+    if d.groups.len() > d.tasks.len() { return false }
+    let split = d.tasks.len() - d.groups.len()
+    for t in d.replies.tickets.view_of() {
+        if t.index >= d.tasks.len() { continue }
+        if t.index >= split {
+            if t.answer is .Solved(batch) {
+                for proposal in batch.proposals.view_of() { if proposal_dirty(proposal) { return true } }
+            }
+            continue
+        }
+        if !dag_demanded(f, d.tasks[t.index].product) { continue }
+        if t.gap is .Some(_) || t.answer is .Blocked(_) { return true }
+        if t.answer is .Ready(proposal) {
+            if proposal_dirty(proposal) { return true }
+        }
+    }
+    false
+}
+
+/// The canonical order of gaps: a dirty DAG wave keeps its smallest.
+fn gap_order(g: blood_core.Gap) -> u64 {
+    match g {
+        .Unsealed => 0
+        .UnknownReach => 1
+    }
+}
+
+/// Record gap `g` on the wave: the first one, or on a DAG wave (`Wave.dag_canonical`) the
+/// canonically smallest, whatever order its packets were admitted in.
+fn wave_note_gap(mut wave: Wave, g: blood_core.Gap) {
+    let .Some(had) = wave.gap else {
+        wave.gap = .Some(g)
+        return
+    }
+    if wave.dag_canonical && gap_order(g) < gap_order(had) { wave.gap = .Some(g) }
+}
+
+/// Make a DAG wave's issues independent of the order it admitted them in, across its barrier
+/// fallback too (`Wave.dag_canonical`): every root cause once, in packed order, or with none the
+/// smallest blocked link alone (`reported_issues`).
+fn dag_canonical_issues(mut wave: Wave) {
+    if wave.issues.len() == 0 { return }
+    let causes = false
+    for issue in wave.issues.view_of() { if !issue.blocked { causes = true; break } }
+    let all = std.mem.replace<Vec<QueryIssue>>(mut wave.issues, [])
+    let keyed: Vec<(Vec<u8>, QueryIssue)> = []
+    for issue in move all {
+        // With a root cause every blocked link goes; without one, every issue is a blocked link.
+        if causes && issue.blocked { continue }
+        let key = blood_core.packed(issue)
+        keyed.push((move key, move issue))
+    }
+    keyed.sort_by(|a: (Vec<u8>, QueryIssue), b: (Vec<u8>, QueryIssue)| -> std.Ordering { std.bytes.cmp(a.0.view_of(), b.0.view_of()) })
+    let last: Vec<u8> = []
+    for e in move keyed {
+        let (key, issue) = move e
+        if wave.issues.len() != 0 && (!causes || key == last) { continue }
+        wave.issues.push(move issue)
+        last = move key
+    }
+}
+
+@derive(Copy)
+enum DagOwnerNeed { None, Ring, Missing }
+
+/// Return the lent image during an active wave. When a sidecar drain hit `ADMIT_MEMO_LIMIT`
+/// (`capped`), trim sealed entries from `wave.admitted` (and `state.admitted`) for up to
+/// `DAG_SIDECAR_MAX_REFILLS` refills once `dag_return` has transferred the sidecar's verified
+/// pages back onto `owner`, escalating to [[dag_admit_wave_image]] if refills are exhausted,
+/// at least half of `ADMIT_MEMO_LIMIT` remains pinned (for example `.HostVolatile` entries,
+/// saturating `sched.sidecar_refills` at `DAG_SIDECAR_MAX_REFILLS` so later capped drains skip trimming), or
+/// `owner.can_sidecar()` became false mid-wave (for example after a backing-pack fallback), so
+/// the next `dag_lend` does not spin on a cold sentinel. `Session.admit_image` loads indexes and
+/// definitions but leaves individual asset blobs cold, so past the cap each unseen cold asset
+/// still drains once while `fetch_input` memoizes it.
+priv fn dag_return_for_wave(mut owner: blood.store_v2.Session, mut wave: Wave, mut sched: DagSched, mut state: DagState, mut cache: Cache, capped: bool) needs { std.sys.Fs } fails { QueryFault } {
+    let was_sidecar = sched.sidecar.is_active()
+    dag_return(mut owner, mut wave, mut sched, mut state)?
+    if !was_sidecar { return }
+    if !owner.can_sidecar() {
+        dag_admit_wave_image(mut owner, mut wave, mut cache)
+        return
+    }
+    if capped {
+        if sched.sidecar_refills < DAG_SIDECAR_MAX_REFILLS {
+            dag_trim_admitted(mut wave, mut sched, mut state)
+            if wave.admitted.len() >= ADMIT_MEMO_LIMIT / 2 {
+                sched.sidecar_refills = DAG_SIDECAR_MAX_REFILLS
+                dag_admit_wave_image(mut owner, mut wave, mut cache)
+            } else {
+                sched.sidecar_refills += 1
+            }
+        } else {
+            dag_admit_wave_image(mut owner, mut wave, mut cache)
+        }
+    }
+}
+
+/// Why admitting `d` needs the owner's image: a ring only a serial solve settles
+/// (`frontier_solve`), or an unavailable input the lent image cannot serve (`frontier_input`). With
+/// a `sidecar`, every unseen demand decrements `rem` while below `ADMIT_MEMO_LIMIT` (matching
+/// `frontier_input`, which inserts unseen `.Parameter`/`.Environment`, resident, and paged inputs
+/// while below the cap). Duplicate unseen keys within one packet are charged conservatively
+/// without allocating a per-packet `Set`. `.Missing` takes precedence over `.Ring` regardless of
+/// ticket order so an earlier `.Ring` ticket never hides a mid-packet cap crossing.
+fn dag_owner_need(d: DagDone, wave: Wave, sidecar: bool) -> DagOwnerNeed {
+    if d.groups.len() > d.tasks.len() { return .None }
+    let split = d.tasks.len() - d.groups.len()
+    let rem: u64 = if sidecar && wave.admitted.len() < ADMIT_MEMO_LIMIT { ADMIT_MEMO_LIMIT - wave.admitted.len() } else { 0u64 }
+    let has_ring = false
+    for t in d.replies.tickets.view_of() {
+        if t.answer is .Ring && t.index < split { has_ring = true; continue }
+        let .NeedInput(demands) = t.answer else { continue }
+        for demand in demands.view_of() {
+            let .Input(key) = demand else { continue }
+            if wave.admitted.contains(key) { continue }
+            if key.kind is .Parameter | .Environment {
+                if sidecar && rem > 0u64 { rem -= 1u64 }
+                continue
+            }
+            if sidecar && rem > 0u64 { rem -= 1u64; continue }
+            if !dag_can_fetch(wave.dag_store, wave.dag_fence, key) { return .Missing }
+        }
+    }
+    if has_ring { .Ring } else { .None }
+}
+
+/// Admit one packet exactly as `frontier_round` admits a round: verified front rows first, then
+/// each ticket in claim order.
+fn dag_accept<S: blood_core.Stage<WaveRecorder> + std.Copy>(
+    mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, mut sched: DagSched, mut state: DagState, stage: S, move d: DagDone,
+) needs { std.sys.Fs } fails { QueryFault } {
+    let DagDone { tasks, groups, replies, lane, retire_gen, .. } = move d
+    for c in tasks.view_of() { let _ = sched.flight.remove(c.product) }
+    for g in groups.view_of() { for p in g.members.view_of() { let _ = sched.flight.remove(p) } }
+    if groups.len() > tasks.len() || replies.timing.calls != tasks.len() { fail QueryFault.SchedulerFault }
+    let slots: Vec<Option<Ticket>> = [.None for _ in 0..tasks.len()]
+    loop {
+        let t = replies.tickets.pop() ?? break
+        let i = t.index
+        if i >= tasks.len() || slots[i] is .Some(_) { fail QueryFault.SchedulerFault }
+        slots[i] = .Some(move t)
+    }
+    for pid in replies.warm_programs { if !sched.warm.contains(pid) { sched.warm.push(pid) } }
+    // A lane that ran across a retirement may have verified rows a product settled again since:
+    // none of them is pooled, and the lane revalidates every one before reuse.
+    let fresh = retire_gen == sched.retire_gen
+    if !fresh { lane.expire() }
+    // Pool what the lane verified before its own tickets can evict it (`frontier_batch`).
+    dag_share_check(mut sched, mut wave)
+    let shared = sched.share
+    if shared && fresh {
+        dag_promote_front(mut sched, mut state, mut lane.memo)
+        dag_lane_programs(mut lane, sched.programs)
+    }
+    // Worker time stays in `worker_ns` (`frontier_work`); `pool` takes only Thread 0's wall waits.
+    if tasks.len() != 0 { cache.stats.phases[frontier_band(tasks[0].product.phase)].batches += 1 }
+    cache.stats.phases[2].attempts += groups.len()
+    if groups.len() != 0 { cache.stats.phases[2].add_work(replies.timing) }
+    let split = tasks.len() - groups.len()
+    slots.reverse()
+    for i in 0..tasks.len() {
+        let t = (slots.pop() ?? fail QueryFault.SchedulerFault) ?? fail QueryFault.SchedulerFault
+        if i >= split {
+            let _ = frontier_group_ticket(mut f, mut cache, mut owner, mut wave, stage, groups[i - split].members, move t, true)?
+            continue
+        }
+        frontier_work(mut cache.stats, tasks[i].product.phase, t)
+        frontier_ticket(mut f, mut cache, mut owner, mut wave, stage, tasks[i].product, move t)?
+    }
+    // A lane goes back to the pool only while the wave stays clean (`frontier_batch`).
+    dag_share_check(mut sched, mut wave)
+    if shared && sched.share {
+        lane.trim(sched.width, true)
+        sched.lanes.push(move lane)
+    }
+}
+
+/// A gap or an issue stops sharing front decodes, deriver programs and lanes, as in
+/// `frontier_batch`.
+fn dag_share_check(mut sched: DagSched, mut wave: Wave) {
+    if !sched.share || (wave.gap is .None && wave.issues.len() == 0) { return }
+    sched.share = false
+    sched.republish = true
+    sched.lanes.clear()
+    sched.warm.clear()
+    wave.shared_front = SharedFrontCache {}
+    wave.pending_programs = []
+}
+
+/// Drop a lane's own decode of each deriver an epoch now shares (`frontier_batch`).
+fn dag_lane_programs(mut lane: Lane, shared: Map<blood_core.DefId, DagProgram>) {
+    if shared.len() == 0 || lane.memo.programs.len() == 0 { return }
+    let ids: Vec<blood_core.DefId> = [id for id in lane.memo.programs.keys_view() if shared.contains(id)]
+    for id in ids {
+        if lane.memo.programs.remove(id) is .Some(old) && old.index < lane.programs.len() { lane.programs[old.index] = [] }
+    }
+}
+
+/// A fresh packet for `fence`, on a lane a finished packet handed back when one is free.
+fn dag_packet(mut sched: DagSched, fence: blood_core.PublishFence) -> DagPacket {
+    let lane = sched.lanes.pop() ?? Lane {}
+    DagPacket { retire_gen: sched.retire_gen, fence, width: sched.width, profile: sched.profile, lane: move lane }
+}
+
+/// Deal `claims` round-robin, largest input first (`claim_costs`), into at most `free` packets
+/// of at most `per` claims each. A claim a running packet already holds stays with it. One packet
+/// or one claim needs no ranking (`frontier_batch`).
+fn dag_deal(mut sched: DagSched, wave: Wave, claims: [Claim], per: u64, free: u64, fence: blood_core.PublishFence, mut packets: Vec<DagPacket>) {
+    let fresh: Vec<Claim> = [c for c in claims if !sched.flight.contains(c.product)]
+    if fresh.len() == 0 { return }
+    let n = std.num.min(free, (fresh.len() + per - 1) / per)
+    let order: Vec<u64> = [i for i in 0..fresh.len()]
+    if n > 1 && fresh.len() > 1 {
+        let cost = claim_costs(wave, fresh.view_of())
+        order.sort_by_key(|i: u64| -> u64 { cost[i] })
+    }
+    let base = packets.len()
+    for _ in 0..n { packets.push(dag_packet(mut sched, fence)) }
+    for k in 0..order.len() {
+        let c = fresh[order[k]]
+        let _ = sched.flight.insert(c.product)
+        packets[base + k % n].tasks.push(c)
+    }
+}
+
+/// Pair ready Access sinks, one per packet, while slots stay free (`frontier_pair`). No barrier
+/// holds other claims at a long joint solve here, so neither its round nor its ring bound
+/// applies. A sink touching a running packet waits for the next scan or the stall, and is never
+/// released early either. The scan counts as done only when it skipped nothing and released
+/// nothing. `true` when it released a sink, so the caller looks at the frontier again.
+fn dag_pair(mut f: ReadyFrontier, mut sched: DagSched, wave: Wave, free: u64, fence: blood_core.PublishFence, mut packets: Vec<DagPacket>) -> bool fails { QueryFault } {
+    if f.loops == f.scanned { return false }
+    let loops = f.loops
+    let sinks = frontier_ready_sinks(f, wave)?
+    let released = false
+    let skipped = false
+    for group in move sinks {
+        if packets.len() >= free { skipped = true; break }
+        let busy = false
+        for p in group.members.view_of() { if sched.flight.contains(p) { busy = true; break } }
+        if busy { skipped = true; continue }
+        if frontier_release(mut f, wave, group)? { released = true; continue }
+        if f.unpaired.contains(group.members[0]) { continue }
+        let fits = true
+        for p in group.members.view_of() { if !(p.phase is .Access) { fits = false; break } }
+        if !fits { continue }
+        for p in group.members.view_of() { let _ = sched.flight.insert(p) }
+        let pkt = dag_packet(mut sched, fence)
+        pkt.tasks.push(Claim { product: group.members[0], gap: .None })
+        pkt.groups.push(move group)
+        packets.push(move pkt)
+    }
+    if !skipped && !released { f.scanned = loops }
+    released
+}
+
+/// Lend the image if it is home (admitting the wave image first when `owner.can_sidecar()`
+/// turned false while the owner was home, e.g. during `frontier_stall` or post-drain admission),
+/// stage what Thread 0 settled, publish an epoch if anything changed and stamp `packets` with it.
+fn dag_dispatch(mut owner: blood.store_v2.Session, mut wave: Wave, mut sched: DagSched, mut state: DagState, mut cache: Cache, mut packets: Vec<DagPacket>) needs { std.sys.Fs } fails { QueryFault } {
+    if wave.dag_store == 0 && !owner.can_sidecar() {
+        dag_admit_wave_image(mut owner, mut wave, mut cache)
+    }
+    dag_share_check(mut sched, mut wave)
+    dag_lend(mut owner, mut wave, mut sched, mut state)
+    // Retire stale programs and warm before `dag_sync` moves new rows into the unpublished batch.
+    dag_retire(mut sched, mut state, mut wave)
+    if sched.share {
+        let expand = false
+        for k in 0..packets.len() {
+            for c in packets[k].tasks.view_of() { if c.product.phase is .Expand { expand = true } }
+        }
+        dag_warm_programs(mut sched, mut state, mut wave, expand)
+    }
+    dag_sync(mut sched, mut state, mut wave)?
+    let store = wave.dag_store
+    dag_publish(mut sched, mut state, store, mut wave)
+    for k in 0..packets.len() {
+        packets[k].seq = sched.seq
+        sched.seq += 1
+        packets[k].ep = sched.epoch
+        packets[k].view = sched.view
+        packets[k].order = [i for i in 0..packets[k].tasks.len()]
+        // A lane taken before the `dag_retire` above revalidates every row it holds.
+        if packets[k].retire_gen != sched.retire_gen {
+            packets[k].lane.expire()
+            packets[k].retire_gen = sched.retire_gen
+        }
+    }
+    let n = packets.len()
+    sched.ep_live.insert(sched.epoch, (sched.ep_live.get_cloned(sched.epoch) ?? 0) + n)
+    sched.in_flight += n
+    if sched.in_flight > sched.peak { sched.peak = sched.in_flight }
+}
+
+/// Withdraw what each product `accept_ticket` settled again left in the epochs (`dag_evict`), and
+/// make every lane that verified rows before it stale: the retained lanes are dropped, and one
+/// still running comes back behind `retire_gen` (`dag_accept`).
+fn dag_retire(mut sched: DagSched, mut state: DagState, mut wave: Wave) {
+    if wave.dag_retired.len() == 0 { return }
+    let retired = std.mem.replace<Vec<blood_core.Product>>(mut wave.dag_retired, [])
+    for p in retired.view_of() {
+        dag_evict(mut sched, mut state, wave.task_facets.view_of(), p)
+        wave.dag_dirty.push(p)
+    }
+    // `Map.remove` moved digests the epochs may not hold yet below the staged tail.
+    sched.digests = 0
+    sched.retire_gen += 1
+    sched.lanes.clear()
+}
+
+/// Swap the settled row out of slot `i` of `computed`, leaving an empty stub so `len()`,
+/// `contains()` and `ReadyFrontier.wake`'s tail scan stay exact while `DagState.computed` owns it.
+priv fn dag_take_computed_at(mut computed: Map<blood_core.Product, Vec<blood_core.Output>>, i: u64) -> Vec<blood_core.Output> {
+    let vals: [Vec<blood_core.Output>] = computed.values_view_mut()
+    std.mem.replace<Vec<blood_core.Output>>(mut vals[i], [])
+}
+
+/// Stage what Thread 0 settled, admitted, pinned or retired since the last epoch.
+/// Staging computed rows (dirty, retired or new) requires `wave.dag_live`: each settled output
+/// vector moves into `state.computed` with zero copy, leaving an empty stub in `wave.computed`
+/// until `dag_return` moves live rows back. No `wave_computed_with` or `wave_restore_computed_at`
+/// reader may run between `dag_sync` and `dag_publish`, while `wave.dag_computed` still names the
+/// prior version and `wave.dag_dirty` has been cleared.
+fn dag_sync(mut sched: DagSched, mut state: DagState, mut wave: Wave) fails { QueryFault } {
+    let total = wave.computed.len()
+    if !wave.dag_live && (wave.dag_dirty.len() != 0 || wave.dag_retired.len() != 0 || total > sched.computed) {
+        fail QueryFault.SchedulerFault
+    }
+    dag_retire(mut sched, mut state, mut wave)
+    if total < sched.computed || wave.memo.digests.len() < sched.digests ||
+        wave.admitted.len() < sched.admitted || wave.parameters.len() < sched.params {
+        fail QueryFault.SchedulerFault
+    }
+    if wave.dag_dirty.len() != 0 {
+        let dirty = std.mem.replace<Vec<blood_core.Product>>(mut wave.dag_dirty, [])
+        let dirty_n = dirty.len()
+        let seen: Set<blood_core.Product> = Set.new()
+        for p in dirty.view_of() {
+            if dirty_n > 1 && !seen.insert(p) { continue }
+            match wave.computed.index_of_opt(p) {
+                .Some(i) => if i < sched.computed {
+                    let rows = dag_take_computed_at(mut wave.computed, i)
+                    state.computed.put(p, move rows)
+                }
+                .None => state.computed.remove(p)
+            }
+        }
+        // Hand the emptied list back (up to `EBR_SCRATCH_MAX`) so the next round reuses its block.
+        if dirty_n <= EBR_SCRATCH_MAX {
+            dirty.clear()
+            wave.dag_dirty = move dirty
+        }
+    }
+    if total > sched.computed {
+        for i in sched.computed..total {
+            let p = wave.computed.keys_view()[i]
+            let rows = dag_take_computed_at(mut wave.computed, i)
+            state.computed.put(p, move rows)
+        }
+        sched.computed = total
+    }
+    let dk = wave.memo.digests.keys_view(); let dv = wave.memo.digests.values_view()
+    for i in sched.digests..dk.len() { state.digests.put(dk[i], dv[i]) }
+    sched.digests = dk.len()
+    let ak = wave.admitted.keys_view(); let av = wave.admitted.values_view()
+    for i in sched.admitted..ak.len() { state.admitted.put(ak[i], av[i].clone()) }
+    sched.admitted = ak.len()
+    seal_param_digests(mut wave.memo.param_digests, mut wave.memo.param_sealed, wave.parameters)
+    let keys = wave.parameters.keys_view()
+    let vals = wave.parameters.values_view()
+    for i in sched.params..keys.len() {
+        let digest = wave.memo.param_digests.get_cloned(keys[i]) ?? blood_core.input_digest(vals[i].view_of())
+        state.params.put(keys[i], DagParam { bytes: vals[i].clone(), digest })
+    }
+    sched.params = keys.len()
+}
+
+/// Withdraw what a product `accept_ticket` settled again leaves behind in the epochs: its
+/// digests, a Contract's signature and fields rows with their pooled signatures, staged or sealed,
+/// an Access's loans row and a Behavior's shared program (`accept_ticket` retires the wave's own
+/// copies).
+fn dag_evict(mut sched: DagSched, mut state: DagState, facets: [blood_core.Facet], p: blood_core.Product) {
+    for facet in facets { state.digests.remove(output_key(p, facet)) }
+    let .Member(id) = p.subject else { return }
+    match p.phase {
+        .Contract => {
+            let _ = sched.evicted.insert(id)
+            if sched.front.signatures.remove(id) {
+                state.signatures.remove(id)
+                // A staged signature is dropped before sealing; a sealed slot retires with its row.
+                let _ = state.sig_pending.remove(id)
+            }
+            if sched.front.fields.remove(id) {
+                state.fields.remove(id)
+                let _ = state.field_pending.remove(id)
+            }
+        }
+        .Access => {
+            let _ = sched.evicted.insert(id)
+            if sched.front.loans.remove(id) { state.loans.remove(id) }
+        }
+        .Behavior => if sched.programs.remove(id) is .Some(held) {
+            state.programs.remove(id)
+            // Keep the digest entry and decoded box alive while another member still shares it.
+            let survivor: Option<blood_core.Read> = .None
+            for entry in sched.programs.values_view() {
+                if entry.item == held.item { survivor = .Some(entry.read); break }
+            }
+            if held.read.seen is .Present(digest) && sched.by_digest.get_cloned(digest) is .Some(alias) && alias.item == held.item {
+                match survivor {
+                    .Some(read) => if alias.read.selector == held.read.selector {
+                        sched.by_digest.insert(digest, DagProgram { read, item: held.item })
+                    }
+                    .None => { let _ = sched.by_digest.remove(digest) }
+                }
+            }
+            if survivor is .None { state.progs.retire(held.item, sched.epoch) }
+        }
+        _ => ()
+    }
+}
+
+/// DAG counterpart of `promote_def_map`: walk `src` from the tail (swap-remove keeps unvisited
+/// slots in place), drop `front` duplicates and `evicted` members, publish eligible rows via `put`
+/// up to `limit`, and clear an emptied table to drop tombstones.
+@inline
+priv fn promote_dag_def_map<S>(
+    mut front: Set<blood_core.DefId>, evicted: Set<blood_core.DefId>,
+    mut src: Map<blood_core.DefId, S>, limit: u64,
+    ready: S -> bool, put: (blood_core.DefId, move S) -> (),
+) {
+    if front.len() >= limit || src.len() == 0 { return }
+    let i = src.len()
+    while i > 0 {
+        i -= 1
+        let id = src.keys_view()[i]
+        if front.contains(id) || evicted.contains(id) { let _ = src.remove(id); continue }
+        if front.len() >= limit || !ready(src.values_view()[i]) { continue }
+        let .Some(hit) = src.remove(id) else { continue }
+        let _ = front.insert(id)
+        put(id, move hit)
+    }
+    if src.len() == 0 { src.clear() }
+}
+
+/// Move a lane's rows verified on its epoch into the epochs' shared front tables, up to each
+/// table's limit (`promote_shared_front`). A row already shared, or of a member settled again
+/// since, is dropped; a stale row or one past the limit stays in `memo`.
+fn dag_promote_front(mut sched: DagSched, mut state: DagState, mut memo: FrontMemo) {
+    let ep = memo.epoch
+    let front = std.mem.replace(mut sched.front, DagFront {})
+    let evicted = std.mem.replace(mut sched.evicted, Set.new())
+    promote_dag_def_map(mut front.signatures, evicted, mut memo.signatures, SHARED_SIG_LIMIT,
+        { hit => hit.verified == ep }) { id, move hit =>
+        dag_sig_stage(mut sched, mut state, false, id, hit.row.row.sig)
+        state.signatures.put(id, dag_pooled_new((hit.read, move hit.row)))
+    }
+    promote_dag_def_map(mut front.fields, evicted, mut memo.fields, SHARED_FIELDS_LIMIT,
+        { hit => hit.verified == ep }) { id, move hit =>
+        dag_sig_stage(mut sched, mut state, true, id, hit.row.sig)
+        state.fields.put(id, dag_pooled_new((hit.read, move hit.row)))
+    }
+    promote_dag_def_map(mut front.loans, evicted, mut memo.loans, SHARED_LOANS_LIMIT,
+        { hit => hit.verified == ep }) { id, move hit =>
+        state.loans.put(id, (hit.read, move hit.sig))
+    }
+    if front.buckets.len() < SHARED_BUCKETS_LIMIT && memo.buckets.len() != 0 {
+        let local = std.mem.take(mut memo.buckets)
+        for e in move local.into_entries() {
+            let (bucket, hit) = move e
+            if front.buckets.contains(bucket) { continue }
+            if front.buckets.len() < SHARED_BUCKETS_LIMIT {
+                state.buckets.put(bucket.clone(), move hit)
+                let _ = front.buckets.insert(move bucket)
+            } else { memo.buckets.insert(move bucket, move hit) }
+        }
+    }
+    let no_evict = Set.new<blood_core.DefId>()
+    promote_dag_def_map(mut front.bindings, no_evict, mut memo.bindings, SHARED_BINDINGS_LIMIT,
+        { _ => true }) { id, move hit => state.bindings.put(id, move hit) }
+    sched.front = move front
+    sched.evicted = move evicted
+}
+
+/// Stage a copy of `sig`, the signature of the `signatures` row (or, `is_field`, the `fields`
+/// row) just shared for `id`, for the next `sig_chunks` chunk, while the wave's pool has room.
+/// A row past the room keeps its owned path.
+priv fn dag_sig_stage(mut sched: DagSched, mut state: DagState, is_field: bool, id: blood_core.DefId, sig: blood.Sig) {
+    if sched.sig_pooled >= SHARED_SIG_POOL_LIMIT || sched.sig_chunk_count >= DAG_SIG_POOL_MAX_CHUNKS { return }
+    let at = state.sig_buf.len().to_u32()
+    state.sig_buf.push(sig.clone())
+    sched.sig_pooled += 1
+    if is_field { state.field_pending.insert(id, at) } else { state.sig_pending.insert(id, at) }
+}
+
+/// Whether staged signatures should seal on this `dag_publish`, dropping `sig_buf` when every
+/// staged row was settled again since (`dag_evict`). Waits for `DAG_SIG_POOL_BATCH` signatures,
+/// except on a forced epoch while fewer than `DAG_SIG_POOL_SMALL` chunks are sealed.
+priv fn dag_sig_ready(sched: DagSched, mut state: DagState, force: bool) -> bool {
+    let n = state.sig_buf.len()
+    if n == 0 || sched.sig_chunk_count >= DAG_SIG_POOL_MAX_CHUNKS { return false }
+    if state.sig_pending.len() == 0 && state.field_pending.len() == 0 {
+        state.sig_buf.clear()
+        return false
+    }
+    n >= DAG_SIG_POOL_BATCH || (force && sched.sig_chunk_count < DAG_SIG_POOL_SMALL)
+}
+
+/// Seal the staged signatures into one `sig_chunks` chunk and stamp each still-shared row's slot
+/// onto its already-published `signatures` or `fields` entry (`dag_stamp_pool`).
+priv fn dag_sig_seal(mut sched: DagSched, mut state: DagState) {
+    let buf = std.mem.replace<Vec<blood.Sig>>(mut state.sig_buf, [])
+    let chunk = state.sig_chunks.add(move buf)
+    sched.sig_chunk_count += 1
+    let sigs = std.mem.replace<Map<blood_core.DefId, u32>>(mut state.sig_pending, Map.new())
+    dag_stamp_pool<(blood_core.Read, SigShellRow)>(state.signatures.view(), sigs, chunk)
+    let fields = std.mem.replace<Map<blood_core.DefId, u32>>(mut state.field_pending, Map.new())
+    dag_stamp_pool<(blood_core.Read, FrontSigRow)>(state.fields.view(), fields, chunk)
+}
+
+/// Move the front rows Thread 0 pooled while the image was home (`frontier_batch` on a stall)
+/// into the epochs, so the wave's own table stays empty while the image is lent.
+fn dag_front_seed(mut sched: DagSched, mut state: DagState, mut wave: Wave) {
+    let SharedFrontCache { signatures, fields, buckets, bindings, loans, .. } = std.mem.replace<SharedFrontCache>(mut wave.shared_front, SharedFrontCache {})
+    for e in move signatures.into_entries() {
+        let (id, row) = move e
+        if sched.front.signatures.insert(id) {
+            dag_sig_stage(mut sched, mut state, false, id, row.1.row.sig)
+            state.signatures.put(id, dag_pooled_new(move row))
+        }
+    }
+    for e in move fields.into_entries() {
+        let (id, row) = move e
+        if sched.front.fields.insert(id) {
+            dag_sig_stage(mut sched, mut state, true, id, row.1.sig)
+            state.fields.put(id, dag_pooled_new(move row))
+        }
+    }
+    for e in move loans.into_entries() {
+        let (id, row) = move e
+        if sched.front.loans.insert(id) { state.loans.put(id, move row) }
+    }
+    for e in move buckets.into_entries() {
+        let (bucket, hit) = move e
+        if sched.front.buckets.contains(bucket) { continue }
+        state.buckets.put(bucket.clone(), move hit)
+        let _ = sched.front.buckets.insert(move bucket)
+    }
+    for e in move bindings.into_entries() {
+        let (id, hit) = move e
+        if sched.front.bindings.insert(id) { state.bindings.put(id, move hit) }
+    }
+}
+
+/// Hand a clean wave's shared Signature and Fields rows back to `wave.shared_front`, as a clean
+/// barrier wave keeps them for `close_link`'s layout closure. Every packet has drained, so each
+/// row moves out of its chunk (`ebr_drain_live`).
+fn dag_front_back(sched: DagSched, mut state: DagState, mut wave: Wave) {
+    let _ = state.signatures.publish(sched.epoch)
+    let _ = state.fields.publish(sched.epoch)
+    wave.shared_front.signatures.reserve(sched.front.signatures.len())
+    wave.shared_front.fields.reserve(sched.front.fields.len())
+    ebr_drain_pooled<(blood_core.Read, SigShellRow)>(mut state.signatures, mut wave.shared_front.signatures, |p: DagPooled<(blood_core.Read, SigShellRow)>| -> (blood_core.Read, SigShellRow) { p.entry.clone() })
+    ebr_drain_pooled<(blood_core.Read, FrontSigRow)>(mut state.fields, mut wave.shared_front.fields, |p: DagPooled<(blood_core.Read, FrontSigRow)>| -> (blood_core.Read, FrontSigRow) { p.entry.clone() })
+}
+
+/// Move every live output row `state.computed` owns back into `wave.computed` once no packet runs.
+/// Pending local keys (`dag_dirty` / `dag_retired`) are removed before draining so stale sealed
+/// entries never overwrite fresh rows written since the last `dag_sync` (including empty
+/// re-settlements). Leaves `dag_dirty` and `dag_retired` intact for `dag_retire` and later syncs.
+priv fn dag_computed_back(mut sched: DagSched, mut state: DagState, mut wave: Wave) {
+    wave.dag_computed = EbrView {}
+    if !wave.dag_live { return }
+    if state.computed.table == 0 && state.computed.staged() == 0 {
+        sched.computed = 0
+        return
+    }
+    for p in wave.dag_dirty.view_of() { state.computed.remove(p) }
+    for p in wave.dag_retired.view_of() { state.computed.remove(p) }
+    let _ = state.computed.publish(sched.epoch)
+    let old_table = state.computed.table
+    ebr_drain_live<blood_core.Product, Vec<blood_core.Output>>(
+        mut state.computed,
+        mut wave.computed,
+        |k: blood_core.Product| -> blood_core.Product { k },
+        |rows: Vec<blood_core.Output>| -> Vec<blood_core.Output> { rows.clone() },
+    )
+    if old_table != 0 { state.computed.tables.retire(old_table, sched.epoch) }
+    sched.computed = 0
+    sched.republish = true
+}
+
+/// The digest of deriver `key`'s settled program: a wave row, else a `std.front` row on the lent
+/// image (`settled_output_digest`).
+fn dag_program_digest(wave: Wave, head: blood_core.SnapshotId, key: blood_core.OutputKey) -> Option<blood_core.ContentDigest> {
+    let digest = wave.memo.digests.get_cloned(key)
+    let found: Option<blood_core.ContentDigest> = .None
+    if wave_computed_with(wave, key.provider, |rows: [blood_core.Output]| {
+        found = rows_digest(rows, digest, key)
+    }) { return found }
+    if wave.dag_store == 0 { return .None }
+    std.rt.shared_with_at<blood.store_v2.Store, Option<blood_core.ContentDigest>>(wave.dag_store, |s: blood.store_v2.Store| -> Option<blood_core.ContentDigest> {
+        genesis_digest(s.genesis_table(head), key)
+    })
+}
+
+fn decode_deriver(bytes: [u8]) -> Option<DeriverProgram> from {} { (try decode_answer<DeriverProgram>(bytes)).ok() }
+
+/// Deriver `key`'s settled program, decoded from where `dag_program_digest` found it.
+fn dag_program_decode(wave: Wave, head: blood_core.SnapshotId, key: blood_core.OutputKey) -> Option<DeriverProgram> {
+    let digest = wave.memo.digests.get_cloned(key)
+    let dec: HorizonDecode<DeriverProgram> = HorizonDecode {}
+    let hit = wave_computed_with(wave, key.provider, |rows: [blood_core.Output]| {
+        dec = rows_decode(rows, digest, key, |b: [u8]| -> Option<DeriverProgram> { decode_deriver(b) })
+    })
+    if !hit && wave.dag_store != 0 {
+        dec = std.rt.shared_with_at<blood.store_v2.Store, HorizonDecode<DeriverProgram>>(wave.dag_store, |s: blood.store_v2.Store| -> HorizonDecode<DeriverProgram> {
+            genesis_decode(s.genesis_table(head), key, |b: [u8]| -> Option<DeriverProgram> { decode_deriver(b) })
+        })
+    }
+    move dec.value
+}
+
+/// Decode each deriver program a lane asked for, and on an Expand dispatch each one newly
+/// settled, once into a box every later epoch shares (`horizon_warm_program`), seeded `std.front`
+/// derivers included.
+fn dag_warm_programs(mut sched: DagSched, mut state: DagState, mut wave: Wave, expand: bool) {
+    let ids = std.mem.replace<Vec<blood_core.DefId>>(mut sched.warm, [])
+    if expand {
+        for pid in wave.pending_programs { if !ids.contains(pid) { ids.push(pid) } }
+        wave.pending_programs = []
+    }
+    if ids.len() == 0 { return }
+    let .Some(fence) = wave.dag_fence else { return }
+    let head = fence.head
+    for pid in ids {
+        if sched.programs.contains(pid) { continue }
+        let key = output_key(member_product(pid, .Behavior), .Behavior)
+        let .Some(digest) = dag_program_digest(wave, head, key) else { continue }
+        let read = blood_core.Read { selector: .Output(key), seen: .Present(digest) }
+        if sched.by_digest.get_view(digest) is .Some(alias) {
+            let item = alias.item
+            sched.programs.insert(pid, DagProgram { read, item })
+            state.programs.put(pid, DagProgram { read, item })
+            continue
+        }
+        if sched.by_digest.len() >= DAG_PROGRAMS_MAX { continue }
+        let .Some(prog) = dag_program_decode(wave, head, key) else { continue }
+        let .Some(item) = decoded_program(move prog) else { continue }
+        let raw = state.progs.add(move item)
+        sched.by_digest.insert(digest, DagProgram { read, item: raw })
+        sched.programs.insert(pid, DagProgram { read, item: raw })
+        state.programs.put(pid, DagProgram { read, item: raw })
+    }
+}
+
+/// Seal the staged rows into epoch `epoch + 1` over the lent image `store` when anything changed
+/// or no epoch exists yet. Every box it replaces stays readable through the current epoch. The
+/// shared front tables are only decode hints (a miss decodes from `computed`), so each waits for
+/// `DAG_FRONT_BATCH` staged writes unless the epoch is the first, a lend, an idle pool's or one
+/// after a retirement, which must withdraw rows (`dag_evict`).
+fn dag_publish(mut sched: DagSched, mut state: DagState, store: u64, mut wave: Wave) {
+    let last = sched.epoch
+    let changed = sched.view == 0 || sched.republish
+    let force = changed || sched.in_flight == 0 || sched.front_gen != sched.retire_gen
+    if state.computed.publish(last) { changed = true }
+    if wave.dag_live { wave.dag_computed = state.computed.view() }
+    if state.digests.publish(last) { changed = true }
+    if state.admitted.publish(last) { changed = true }
+    if state.params.publish(last) { changed = true }
+    let seal = dag_sig_ready(sched, mut state, force)
+    if (force || seal || state.signatures.staged() >= DAG_FRONT_BATCH) && state.signatures.publish(last) { changed = true }
+    if (force || seal || state.fields.staged() >= DAG_FRONT_BATCH) && state.fields.publish(last) { changed = true }
+    // Publish pending rows before stamping so every live pending entry is in the current view.
+    if seal {
+        dag_sig_seal(mut sched, mut state)
+        changed = true
+    }
+    if (force || state.loans.staged() >= DAG_FRONT_BATCH) && state.loans.publish(last) { changed = true }
+    if (force || state.buckets.staged() >= DAG_FRONT_BATCH) && state.buckets.publish(last) { changed = true }
+    if (force || state.bindings.staged() >= DAG_FRONT_BATCH) && state.bindings.publish(last) { changed = true }
+    if state.programs.publish(last) { changed = true }
+    if force { sched.front_gen = sched.retire_gen }
+    if dag_obs_publish(mut sched, mut state, mut wave.obs, last, force) { changed = true }
+    if !changed { return }
+    sched.republish = false
+    let none = EbrView {}
+    let share = sched.share
+    let view = DagView {
+        store
+        obs: sched.obs_raw
+        obs_delta: ObsDelta { outs: state.obs_outs.view(), ins: state.obs_ins.view(), buckets: state.obs_buckets.view() }
+        computed: state.computed.view(), digests: state.digests.view(), admitted: state.admitted.view(), params: state.params.view()
+        signatures: if share { state.signatures.view() } else { none }
+        fields: if share { state.fields.view() } else { none }
+        loans: if share { state.loans.view() } else { none }
+        buckets: if share { state.buckets.view() } else { none }
+        bindings: if share { state.bindings.view() } else { none }
+        programs: if share { state.programs.view() } else { none }
+        has_sig_pool: share && state.sig_chunks.raws.len() != 0
+    }
+    let raw = state.views.add(move view)
+    state.views.retire(sched.view, last)
+    sched.view = raw
+    sched.epoch = last + 1
+}
+
+/// Lend the next epoch's workers what `obs` knows, so a worker resolves a proposal's known reads
+/// (`horizon_obs_pre`) and Thread 0 only the rest (`compact_memo`), in two tiers: a boxed read-only
+/// copy of the tables, and delta maps of every entry Thread 0 tabled since (`ObsTables.track_delta`).
+/// `true` when either changed. A copy is taken first, and once an eviction bumped `obs.epoch`, which
+/// voids every `ObsPre` of an older snapshot; it resets the deltas. The deltas grow in place
+/// (`run_frontier_dag` records them whenever `obs.on`), so the copy is kept however far the
+/// tables grow. Between copies the deltas publish once `DAG_OBS_BATCH` writes are staged or on a
+/// `force`d epoch, and every hit in either tier names the ordinal Thread 0 would assign. It runs
+/// between admission rounds, so `obs.pending_evict` is empty. Copies stop once they exceed eight
+/// times the tables (plus `DAG_OBS_GROWTH`), allowing multiple evictions; a snapshot that still
+/// holds then keeps taking deltas, and one an eviction voided is dropped.
+fn dag_obs_publish(mut sched: DagSched, mut state: DagState, mut obs: ObsTables, last: u64, force: bool) -> bool {
+    let size = obs.outs.len() + obs.ins.len() + obs.buckets.len()
+    if !obs.on || size == 0 { return dag_obs_drop(mut sched, mut state, mut obs, last) }
+    if sched.obs_raw == 0 || sched.obs_epoch != obs.epoch || size < sched.obs_size {
+        let cap = 8 * size + DAG_OBS_GROWTH
+        if size <= cap && sched.obs_cloned <= cap - size {
+            let snap = ObsTables {
+                on: true, lib: obs.lib, selection: obs.selection, epoch: obs.epoch
+                outs: obs.outs.clone(), ins: obs.ins.clone(), buckets: obs.buckets.clone()
+            }
+            let raw = state.obs.add(move snap)
+            state.obs.retire(sched.obs_raw, last)
+            sched.obs_raw = raw
+            sched.obs_epoch = obs.epoch
+            sched.obs_size = size
+            sched.obs_cloned += size
+            let _ = dag_obs_reset(mut state, mut obs, last)
+            return true
+        }
+        return dag_obs_drop(mut sched, mut state, mut obs, last)
+    }
+    for e in obs.delta_outs.view_of() { state.obs_outs.put(e.0, e.1) }
+    for e in obs.delta_ins.view_of() { state.obs_ins.put(e.0, e.1) }
+    for e in obs.delta_buckets.view_of() { state.obs_buckets.put(e.0, e.1) }
+    obs.delta_outs.clear()
+    obs.delta_ins.clear()
+    obs.delta_buckets.clear()
+    let changed = false
+    if (force || state.obs_outs.staged() >= DAG_OBS_BATCH) && state.obs_outs.publish(last) { changed = true }
+    if (force || state.obs_ins.staged() >= DAG_OBS_BATCH) && state.obs_ins.publish(last) { changed = true }
+    if (force || state.obs_buckets.staged() >= DAG_OBS_BATCH) && state.obs_buckets.publish(last) { changed = true }
+    changed
+}
+
+/// Withdraw the observation deltas from the next epoch on, and what Thread 0 recorded for them:
+/// `true` when any was lent.
+priv fn dag_obs_reset(mut state: DagState, mut obs: ObsTables, last: u64) -> bool {
+    obs.delta_outs.clear()
+    obs.delta_ins.clear()
+    obs.delta_buckets.clear()
+    let outs = state.obs_outs.reset(last)
+    let ins = state.obs_ins.reset(last)
+    let buckets = state.obs_buckets.reset(last)
+    outs || ins || buckets
+}
+
+/// Lend no `wave.obs` snapshot or delta from the next epoch on: `true` when one was lent.
+fn dag_obs_drop(mut sched: DagSched, mut state: DagState, mut obs: ObsTables, last: u64) -> bool {
+    let reset = dag_obs_reset(mut state, mut obs, last)
+    if sched.obs_raw == 0 { return reset }
+    state.obs.retire(sched.obs_raw, last)
+    sched.obs_raw = 0
+    true
+}
+
+/// Release every box no running packet's epoch can still see.
+fn dag_reclaim(sched: DagSched, mut state: DagState) {
+    let oldest = sched.epoch
+    let eps = sched.ep_live.keys_view()
+    for i in 0..eps.len() { if eps[i] < oldest { oldest = eps[i] } }
+    state.computed.reclaim(oldest)
+    state.digests.reclaim(oldest)
+    state.admitted.reclaim(oldest)
+    state.params.reclaim(oldest)
+    state.signatures.reclaim(oldest)
+    state.fields.reclaim(oldest)
+    state.loans.reclaim(oldest)
+    state.buckets.reclaim(oldest)
+    state.bindings.reclaim(oldest)
+    state.programs.reclaim(oldest)
+    state.progs.reclaim(oldest)
+    state.obs.reclaim(oldest)
+    state.obs_outs.reclaim(oldest)
+    state.obs_ins.reclaim(oldest)
+    state.obs_buckets.reclaim(oldest)
+    state.views.reclaim(oldest)
+}
+
+/// Lend the owner's image to the pool, if it is home, with the front rows pooled while it was.
+/// The next epoch must publish its new box.
+fn dag_lend(mut owner: blood.store_v2.Session, mut wave: Wave, mut sched: DagSched, mut state: DagState) {
+    if wave.dag_store != 0 { return }
+    if sched.share { dag_front_seed(mut sched, mut state, mut wave) }
+    let fence = owner.view().fence()
+    let (image, mark) = owner.lend_sidecar()
+    sched.sidecar = mark
+    let sh = std.sync.Shared.new<blood.store_v2.Store>(move image)
+    wave.dag_store = std.rt.shared_raw_ptr<blood.store_v2.Store>(sh)
+    wave.dag_fence = .Some(fence)
+    state.store.push(move sh)
+    sched.republish = true
+}
+
+/// Take lent output rows and the owner's image back. Only with no packet running: no epoch is
+/// read any more, and the next lend publishes a fresh one naming the image's new box.
+fn dag_return(mut owner: blood.store_v2.Session, mut wave: Wave, mut sched: DagSched, mut state: DagState) fails { QueryFault } {
+    dag_computed_back(mut sched, mut state, mut wave)
+    if (wave.dag_live || wave.dag_store != 0) && sched.view != 0 {
+        state.views.retire(sched.view, sched.epoch)
+        sched.view = 0
+    }
+    let mark = std.mem.replace<blood.store_v2.SidecarMark>(mut sched.sidecar, blood.store_v2.SidecarMark.none())
+    if wave.dag_store == 0 {
+        if mark.is_active() { owner.abort_sidecar(mark, owner.owner().scope) }
+        return
+    }
+    let lent_scope = match wave.dag_fence {
+        .Some(f) => f.scope
+        .None => owner.owner().scope
+    }
+    wave.dag_store = 0
+    wave.dag_fence = .None
+    let popped = try state.store.pop()
+    match move popped {
+        .Ok { value: sh } => {
+            match std.sync.Shared.try_unwrap<blood.store_v2.Store>(move sh) {
+                std.Result.Ok { value: image } => { owner.restore_sidecar(move image, move mark) }
+                std.Result.Err { error: held } => {
+                    std.sync.Shared.release<blood.store_v2.Store>(move held)
+                    owner.abort_sidecar(mark, lent_scope)
+                    fail QueryFault.SchedulerFault
+                }
+            }
+        }
+        .Err(_) => {
+            owner.abort_sidecar(mark, lent_scope)
+            fail QueryFault.SchedulerFault
+        }
+    }
+}
+
+/// The Contract/Check lookahead (`ReadyFrontier.lookahead`) against the lent image's std table.
+fn dag_lookahead<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, wave: Wave, stage: S, at: blood_core.SnapshotId, p: blood_core.Product, move hints: Vec<blood_core.Product>) {
+    let held: Vec<Vec<blood_core.Product>> = [move hints]
+    std.rt.shared_with_at<blood.store_v2.Store, ()>(wave.dag_store, |s: blood.store_v2.Store| {
+        let popped: Option<Vec<blood_core.Product>> = (try held.pop()).ok()
+        if popped is .Some(hs) { f.lookahead(wave, stage, at, s.genesis_table(at), p, move hs) }
+    })
+}

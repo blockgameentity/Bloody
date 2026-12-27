@@ -1,0 +1,2689 @@
+/// Target codegen SSOT (`compiler/codegen/`): the exact bytes and alignments every backend reads,
+/// the ABI vocabulary a call is classified into, and the trap-site record contract.
+namespace compiler;
+
+priv fn cg_layout_ref(n: u64) -> BirRef { BirRef.Layout { id: LayoutHash { a: n, b: 0, c: 0, d: 0 } } }
+
+priv fn cg_variant(name: str, fs: Vec<BirField>) -> BirVariantDef {
+    BirVariantDef { name: name.clone(), fields: fs.clone(), field_ranges: Vec.new() }
+}
+
+priv fn cg_inst(op: BirOp) -> BirInst { BirInst { origin: Option.None, op: op.clone(), body_start: 0, body_len: 0 } }
+
+/// One function with one block of `insts`, enough for the barrier and capture walkers.
+priv fn cg_fn(def: u32, ret: u32, regs: Vec<u32>, insts: Vec<BirInst>) -> BirFunction {
+    BirFunction { def, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: ret, slots: [], reg_types: regs.clone(), blocks: [BirBlock { id: 0, label: "", insts: insts.clone(), term: BirTerminator.Return { value: 0, origin: Option.None }, loop_origin: Option.None }], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+}
+
+/// A solved row with no dead use, no unused definition and no slot change.
+priv fn cg_row(dead: Vec<u32>) -> InstOwnership {
+    InstOwnership { dead_uses: dead.clone(), single_use_dead: [], unused_def: Option.None, changes: [] }
+}
+
+/// Solved ownership over one block: `regs` as given and `rows` in instruction order.
+priv fn cg_own(regs: Vec<RcFlags>, rows: Vec<InstOwnership>) -> FnOwnership {
+    FnOwnership { regs: regs.clone(), slots: [], blocks: [BlockOwnership { dead_on_entry: [], entry: [], insts: rows.clone() }] }
+}
+
+/// A `ByPlace` `Inout` call argument at slot 0, so a call is not mistaken for a scalar-only one.
+priv fn cg_ptr_arg() -> BirCallArg {
+    BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }
+}
+
+test "pointer widths and scalar layouts are exact bytes at B64 and B32" {
+    assert ptr_bytes(PtrWidth.B64) == 8
+    assert ptr_bytes(PtrWidth.B32) == 4
+    assert PtrWidth.B32 == PtrWidth.B32
+    assert PtrWidth.B64 != PtrWidth.B32
+    assert scalar_layout(BirScalar.U8).size == 1 && scalar_layout(BirScalar.U8).align == 1
+    assert scalar_layout(BirScalar.U16).size == 2 && scalar_layout(BirScalar.U16).align == 2
+    assert scalar_layout(BirScalar.U32).size == 4 && scalar_layout(BirScalar.U32).align == 4
+    assert scalar_layout(BirScalar.U64).size == 8 && scalar_layout(BirScalar.U64).align == 8
+    assert scalar_layout(BirScalar.I64).size == 8
+    assert scalar_layout(BirScalar.F32).size == 4
+    assert scalar_layout(BirScalar.F64).size == 8 && scalar_layout(BirScalar.F64).align == 8
+}
+
+test "str, slice and buf handles are 16/24 bytes at either pointer width; fn and cell follow it" {
+    let m: BirModule = empty_module()
+    m.types.push(BirTypeNode.Str)
+    m.types.push(BirTypeNode.Slice { elem: 0 })
+    m.types.push(BirTypeNode.Buf { elem: 0 })
+    m.types.push(BirTypeNode.Fn { params: Vec.new(), ret: 0 })
+    m.types.push(BirTypeNode.RuntimeCell { kind: RuntimeCellKind.Shared, elem: 0 })
+    for w in [PtrWidth.B64, PtrWidth.B32] {
+        let memo: AbiMemo = abi_memo_at(m, w)
+        let str_l = type_layout(m, mut memo, 0) ?? fail std.Malformed { at: 0 }
+        assert str_l.size == 24 && str_l.align == 8
+        let slice_l = type_layout(m, mut memo, 1) ?? fail std.Malformed { at: 1 }
+        assert slice_l.size == 16 && slice_l.align == 8
+        let buf_l = type_layout(m, mut memo, 2) ?? fail std.Malformed { at: 2 }
+        assert buf_l.size == 24 && buf_l.align == 8
+        let fn_l = type_layout(m, mut memo, 3) ?? fail std.Malformed { at: 3 }
+        assert fn_l.size == 2 * ptr_bytes(w) && fn_l.align == ptr_bytes(w)
+        let cell_l = type_layout(m, mut memo, 4) ?? fail std.Malformed { at: 4 }
+        assert cell_l.size == ptr_bytes(w) && cell_l.align == ptr_bytes(w)
+    }
+}
+
+test "a struct places each field at its alignment, not at its rank" {
+    let m: BirModule = empty_module()
+    m.refs.push(cg_layout_ref(1))
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U8 })
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U64 })
+    m.types.push(BirTypeNode.Struct { def: 0 })
+    m.structs.push(BirStructDef { def: 0, fields: [BirField { name: "tag", ty: 0, align: 0 }, BirField { name: "word", ty: 1, align: 0 }], field_ranges: [Option.None, Option.None], repr: BirRepr.C { nopad: false }, align: 0 })
+    m.struct_order.push(0)
+    let memo: AbiMemo = abi_memo(m)
+    let plan = struct_plan(m, mut memo, 0) ?? fail std.Malformed { at: 0 }
+    assert plan.offsets[0] == 0
+    assert plan.offsets[1] == 8
+    assert plan.total.size == 16 && plan.total.align == 8
+    assert field_slot(m, mut memo, 2, 1) == 1
+}
+
+test "b2513: BirRepr.Default structs reorder fields by align, size, niche, source index" {
+    let m: BirModule = empty_module()
+    for i in 0..11u64 { m.refs.push(cg_layout_ref(i + 1u64)) }
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },   // 0
+        BirTypeNode.Scalar { scalar: BirScalar.U32 },  // 1
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },  // 2
+        BirTypeNode.Bool,                              // 3
+        BirTypeNode.Scalar { scalar: BirScalar.U16 },  // 4
+        BirTypeNode.Array { elem: 0u32, len: 3 },      // 5: [u8; 3]
+        BirTypeNode.Struct { def: 0 },                 // 6
+        BirTypeNode.Struct { def: 1 },                 // 7
+        BirTypeNode.Struct { def: 2 },                 // 8
+        BirTypeNode.Struct { def: 3 },                 // 9
+        BirTypeNode.Struct { def: 4 },                 // 10
+        BirTypeNode.Struct { def: 5 },                 // 11
+        BirTypeNode.Struct { def: 6 },                 // 12
+        BirTypeNode.Struct { def: 7 },                 // 13
+        BirTypeNode.Struct { def: 8 },                 // 14
+        BirTypeNode.Struct { def: 9 },                 // 15
+        BirTypeNode.Struct { def: 10 },                // 16
+    ]
+    let u8_a = BirField { name: "a", ty: 0u32, align: 0u32 }
+    let u8_b = BirField { name: "b", ty: 0u32, align: 0u32 }
+    let u8_c = BirField { name: "c", ty: 0u32, align: 0u32 }
+    let nr3: Vec<Option<WrappingRange>> = [Option.None, Option.None, Option.None]
+    let nr4: Vec<Option<WrappingRange>> = [Option.None, Option.None, Option.None, Option.None]
+    m.structs = [
+        BirStructDef { def: 0, fields: [u8_a.clone(), BirField { name: "b", ty: 2u32 }, u8_c.clone()], field_ranges: nr3.clone(), repr: BirRepr.Default },
+        BirStructDef { def: 1, fields: [u8_a.clone(), BirField { name: "b", ty: 2u32 }, u8_c.clone()], field_ranges: nr3.clone(), repr: BirRepr.C { nopad: false } },
+        BirStructDef { def: 2, fields: [u8_a.clone(), BirField { name: "b", ty: 1u32 }, u8_c.clone(), BirField { name: "d", ty: 4u32 }], field_ranges: nr4, repr: BirRepr.Default },
+        BirStructDef { def: 3, fields: [BirField { name: "a", ty: 2u32 }, BirField { name: "b", ty: 0u32, align: 16u32 }], field_ranges: [Option.None, Option.None], repr: BirRepr.Default },
+        BirStructDef { def: 4, fields: [u8_a.clone(), BirField { name: "b", ty: 5u32 }], field_ranges: [Option.None, Option.None], repr: BirRepr.Default },
+        BirStructDef { def: 5, fields: [u8_a.clone(), BirField { name: "b", ty: 3u32 }], field_ranges: [Option.None, Option.None], repr: BirRepr.Default },
+        BirStructDef { def: 6, fields: [BirField { name: "a", ty: 1u32 }, BirField { name: "b", ty: 1u32 }, BirField { name: "c", ty: 1u32 }], field_ranges: nr3.clone(), repr: BirRepr.Default },
+        BirStructDef { def: 7, fields: [u8_a.clone(), BirField { name: "b", ty: 0u32, align: 8u32 }, BirField { name: "c", ty: 0u32, align: 8u32 }], field_ranges: nr3.clone(), repr: BirRepr.Default },
+        BirStructDef { def: 8, fields: [BirField { name: "a", ty: 2u32 }, BirField { name: "b", ty: 1u32 }, u8_c.clone()], field_ranges: nr3.clone(), repr: BirRepr.Default },
+        BirStructDef { def: 9, fields: [], field_ranges: [], repr: BirRepr.Default },
+        BirStructDef { def: 10, fields: [u8_b], field_ranges: [Option.None], repr: BirRepr.Default },
+    ]
+    m.struct_order = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let memo: AbiMemo = abi_memo(m)
+
+    let d0 = struct_plan(m, mut memo, 0) ?? fail std.Malformed { at: 0 }
+    assert d0.total.size == 16 && d0.total.align == 8
+    assert d0.offsets == [8u64, 0, 9]
+    assert d0.order == [1u64, 0, 2]
+    assert field_slot(m, mut memo, 6u32, 0) == 1 && field_slot(m, mut memo, 6u32, 1) == 0 && field_slot(m, mut memo, 6u32, 2) == 2
+
+    let c0 = struct_plan(m, mut memo, 1) ?? fail std.Malformed { at: 0 }
+    assert c0.total.size == 24 && c0.total.align == 8
+    assert c0.offsets == [0u64, 8, 16]
+    assert c0.order.len() == 0
+    assert field_slot(m, mut memo, 7u32, 0) == 0 && field_slot(m, mut memo, 7u32, 1) == 1 && field_slot(m, mut memo, 7u32, 2) == 2
+
+    let d2 = struct_plan(m, mut memo, 2) ?? fail std.Malformed { at: 0 }
+    assert d2.total.size == 8 && d2.total.align == 4
+    assert d2.holes == 0 && dense_layout(m, mut memo, 8u32)
+    assert d2.offsets == [6u64, 0, 7, 4]
+
+    let d3 = struct_plan(m, mut memo, 3) ?? fail std.Malformed { at: 0 }
+    assert d3.total.size == 16 && d3.total.align == 16
+    assert d3.offsets == [8u64, 0] && d3.aligner
+    assert field_slot(m, mut memo, 9u32, 0) == 1 && field_slot(m, mut memo, 9u32, 1) == 0
+
+    let d4 = struct_plan(m, mut memo, 4) ?? fail std.Malformed { at: 0 }
+    assert d4.offsets == [3u64, 0]
+    let d5 = struct_plan(m, mut memo, 5) ?? fail std.Malformed { at: 0 }
+    assert d5.offsets == [1u64, 0]
+    let d6 = struct_plan(m, mut memo, 6) ?? fail std.Malformed { at: 0 }
+    assert d6.order.len() == 0
+
+    let d7 = struct_plan(m, mut memo, 7) ?? fail std.Malformed { at: 0 }
+    assert d7.offsets == [9u64, 0, 8] && d7.pads == [0u64, 7, 0]
+    assert field_slot(m, mut memo, 13u32, 0) == 3 && field_slot(m, mut memo, 13u32, 1) == 0 && field_slot(m, mut memo, 13u32, 2) == 2
+
+    let d8 = struct_plan(m, mut memo, 8) ?? fail std.Malformed { at: 0 }
+    assert d8.order.len() == 0
+    let d9 = struct_plan(m, mut memo, 9) ?? fail std.Malformed { at: 0 }
+    assert d9.order.len() == 0
+    let d10 = struct_plan(m, mut memo, 10) ?? fail std.Malformed { at: 0 }
+    assert d10.order.len() == 0
+}
+
+test "b2513: aligned ZST reordering, refined field_ranges niche tie-break, and non-Default preservation" {
+    let m: BirModule = empty_module()
+    m.refs = [cg_layout_ref(1), cg_layout_ref(2), cg_layout_ref(3), cg_layout_ref(4), cg_layout_ref(5), cg_layout_ref(6), cg_layout_ref(7)]
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },   // 0
+        BirTypeNode.Enum { def: 0 },                   // 1: Never16
+        BirTypeNode.Struct { def: 0 },                 // 2: { n: Never16, @align(16) x: u8 }
+        BirTypeNode.Struct { def: 1 },                 // 3: { a: u8, b: u8 } niche tie-break
+        BirTypeNode.Struct { def: 2 },                 // 4: @repr(C, nopad) { a: u8, b: u8 }
+        BirTypeNode.Tuple { items: [0u32, 6u32, 0u32] }, // 5: (u8, u64, u8)
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },  // 6
+        BirTypeNode.Enum { def: 1 },                   // 7: enum with V(u8, u64, u8)
+    ]
+    let niche_ranges: Vec<Option<WrappingRange>> = [Option.None, Option.Some(WrappingRange { start: 0u64, end: 10u64 })]
+    m.structs = [
+        BirStructDef {
+            def: 0,
+            fields: [BirField { name: "n", ty: 1u32 }, BirField { name: "x", ty: 0u32, align: 16u32 }],
+            field_ranges: [Option.None, Option.None],
+            repr: BirRepr.Default,
+        },
+        BirStructDef {
+            def: 1,
+            fields: [BirField { name: "a", ty: 0u32 }, BirField { name: "b", ty: 0u32 }],
+            field_ranges: niche_ranges,
+            repr: BirRepr.Default,
+        },
+        BirStructDef {
+            def: 2,
+            fields: [BirField { name: "a", ty: 0u32 }, BirField { name: "b", ty: 0u32 }],
+            field_ranges: [Option.None, Option.None],
+            repr: BirRepr.C { nopad: true },
+        },
+    ]
+    m.struct_order = [0u32, 1, 2]
+    m.enums = [
+        BirEnumDef { def: 0, variants: [], group: Vec.new(), align: 16 },
+        BirEnumDef {
+            def: 1,
+            variants: [BirVariantDef {
+                name: "V",
+                fields: [BirField { name: "a", ty: 0u32 }, BirField { name: "b", ty: 6u32 }, BirField { name: "c", ty: 0u32 }],
+                field_ranges: [Option.None, Option.None, Option.None],
+            }],
+            group: Vec.new(),
+        },
+    ]
+    m.enum_order = [0u32, 1]
+    let memo: AbiMemo = abi_memo(m)
+
+    let zst = struct_plan(m, mut memo, 0) ?? fail std.Malformed { at: 0 }
+    assert zst.order == [1u64, 0]
+    assert zst.offsets == [16u64, 0]
+    assert zst.pads == [0u64, 15]
+    assert zst.aligner && zst.total.size == 16 && zst.total.align == 16
+    assert field_slot(m, mut memo, 2u32, 0) == 2 && field_slot(m, mut memo, 2u32, 1) == 0
+
+    let niche = struct_plan(m, mut memo, 1) ?? fail std.Malformed { at: 1 }
+    assert niche.order == [1u64, 0]
+    assert niche.offsets == [1u64, 0]
+
+    let tup = tuple_plan(m, mut memo, 5u32) ?? fail std.Malformed { at: 5 }
+    assert tup.order.len() == 0
+    assert tup.offsets == [0u64, 8, 16]
+
+    let base = enum_variant_payload_offset(m, mut memo, 1u32, 0u32) ?? fail std.Malformed { at: 7 }
+    assert variant_field_offset(m, mut memo, 7u32, 0u32, 0u64) == Option.Some(base)
+    assert variant_field_offset(m, mut memo, 7u32, 0u32, 1u64) == Option.Some(base + 8u64)
+    assert variant_field_offset(m, mut memo, 7u32, 0u32, 2u64) == Option.Some(base + 16u64)
+
+    let c_nopad = struct_plan(m, mut memo, 2) ?? fail std.Malformed { at: 2 }
+    assert c_nopad.order.len() == 0
+    assert c_nopad.offsets == [0u64, 1]
+}
+
+test "Option<str> is a 24-byte capacity niche at B64 and a 32-byte tagged record at B32" {
+    let m: BirModule = empty_module()
+    m.refs.push(cg_layout_ref(1))
+    m.types.push(BirTypeNode.Str)
+    m.types.push(BirTypeNode.Enum { def: 0 })
+    m.enums.push(BirEnumDef { def: 0, variants: [cg_variant("None", []), cg_variant("Some", [BirField { name: "value", ty: 0, align: 0 }])], group: Vec.new() })
+    m.enum_order.push(0)
+    let memo64: AbiMemo = abi_memo_at(m, PtrWidth.B64)
+    let e64 = enum_layout(m, mut memo64, 0) ?? fail std.Malformed { at: 1 }
+    assert e64.total.size == 24 && e64.total.align == 8
+    assert niche_in_payload(e64) && niche_offset(e64) == 16
+    match enum_abi_kind(m, mut memo64, 0) {
+        Option.Some(EnumAbiKind.NicheWords { size, align }) => assert size == 24 && align == 8
+        Option.Some(_) => assert false
+        Option.None => assert false
+    }
+    let memo32: AbiMemo = abi_memo_at(m, PtrWidth.B32)
+    let e32 = enum_layout(m, mut memo32, 0) ?? fail std.Malformed { at: 2 }
+    assert e32.total.size == 32 && e32.total.align == 8
+    assert e32.encoding is EnumEncoding.Tagged
+}
+
+priv fn cg_one(name: str, ty: u32) -> Vec<BirField> { [BirField { name: name.clone(), ty, align: 0 }] }
+
+priv fn cg_span(start: u64, end: u64) -> Vec<Option<WrappingRange>> { [Option<WrappingRange>.Some(WrappingRange { start, end })] }
+
+priv fn cg_option(def: u32, payload: u32) -> BirEnumDef {
+    BirEnumDef { def, variants: [cg_variant("None", []), cg_variant("Some", cg_one("value", payload))], group: Vec.new() }
+}
+
+/// Stage 3 of the niche plan: a one-field record offers its field's niche. Types: 0 `u32`,
+/// 1 `Wrap { raw: NonMaxU32 }`, 2 `Nz { raw: NonZeroU32 }`, 3 `Outer { w: Wrap }`, 4 `bool`,
+/// 5 `Flag { b: bool }`, 6 `Plain { raw: u32 }`, 7 `@repr(C) CWrap { raw: NonMaxU32 }`, 8 `str`,
+/// 9 `Option<str>`, 10 `Named { o: Option<str> }`, then 11..=18 the options over defs 8..=15.
+priv fn cg_wrapper_module() -> BirModule {
+    let m: BirModule = empty_module()
+    m.refs = [cg_layout_ref(i + 1) for i in 0..16]
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U32 }, BirTypeNode.Struct { def: 0 }, BirTypeNode.Struct { def: 1 }, BirTypeNode.Struct { def: 2 },
+        BirTypeNode.Bool, BirTypeNode.Struct { def: 3 }, BirTypeNode.Struct { def: 4 }, BirTypeNode.Struct { def: 5 },
+        BirTypeNode.Str, BirTypeNode.Enum { def: 6 }, BirTypeNode.Struct { def: 7 },
+        BirTypeNode.Enum { def: 8 }, BirTypeNode.Enum { def: 9 }, BirTypeNode.Enum { def: 10 }, BirTypeNode.Enum { def: 11 },
+        BirTypeNode.Enum { def: 12 }, BirTypeNode.Enum { def: 13 }, BirTypeNode.Enum { def: 14 }, BirTypeNode.Enum { def: 15 },
+    ]
+    m.structs = [
+        BirStructDef { def: 0, fields: cg_one("raw", 0), field_ranges: cg_span(0, 4294967294) },
+        BirStructDef { def: 1, fields: cg_one("raw", 0), field_ranges: cg_span(1, 4294967295) },
+        BirStructDef { def: 2, fields: cg_one("w", 1), field_ranges: [Option.None] },
+        BirStructDef { def: 3, fields: cg_one("b", 4), field_ranges: [Option.None] },
+        BirStructDef { def: 4, fields: cg_one("raw", 0), field_ranges: [Option.None] },
+        BirStructDef { def: 5, fields: cg_one("raw", 0), field_ranges: cg_span(0, 4294967294), repr: BirRepr.C { nopad: false } },
+        BirStructDef { def: 7, fields: cg_one("o", 9), field_ranges: [Option.None] },
+    ]
+    m.struct_order = [0, 1, 2, 3, 4, 5, 7]
+    m.enums = [cg_option(6, 8), cg_option(8, 1), cg_option(9, 2), cg_option(10, 3), cg_option(11, 5), cg_option(12, 6), cg_option(13, 7), cg_option(14, 14), cg_option(15, 10)]
+    m.enum_order = [6, 8, 9, 10, 11, 12, 13, 14, 15]
+    m
+}
+
+priv fn cg_unit_word(m: BirModule, mut memo: AbiMemo, def: u32) -> u64 fails { std.Malformed } {
+    let l = enum_layout(m, mut memo, def) ?? fail std.Malformed { at: def.to_u64() }
+    encoded_unit(l, 0) ?? fail std.Malformed { at: def.to_u64() }
+}
+
+test "a one-field record offers its field's refined, bool or enum niche, so Option<Wrap<NonMaxU32>> is 4 bytes" {
+    let m = cg_wrapper_module()
+    let memo: AbiMemo = abi_memo(m)
+    for def in [8u32, 9, 10] {
+        let l = enum_layout(m, mut memo, def) ?? fail std.Malformed { at: def.to_u64() }
+        assert l.total.size == 4 && l.total.align == 4 && l.encoding is EnumEncoding.Niche && !niche_in_payload(l)
+        match enum_abi_kind(m, mut memo, def) {
+            Option.Some(EnumAbiKind.Scalar { scalar, payload }) => assert scalar is BirScalar.U32 && payload is ScalarPayload.Record
+            _ => assert false
+        }
+    }
+    // NonMax keeps u32.MAX for None, NonZero keeps 0, and a record of a record reads through both.
+    assert cg_unit_word(m, mut memo, 8)? == 4294967295
+    assert cg_unit_word(m, mut memo, 9)? == 0
+    assert cg_unit_word(m, mut memo, 10)? == 4294967295
+    // `Flag { b: bool }` is one byte with None at 2, and an option of that option at 3.
+    let flag = enum_layout(m, mut memo, 11) ?? fail std.Malformed { at: 11 }
+    assert flag.total.size == 1 && cg_unit_word(m, mut memo, 11)? == 2
+    let twice = enum_layout(m, mut memo, 14) ?? fail std.Malformed { at: 14 }
+    assert twice.total.size == 1 && cg_unit_word(m, mut memo, 14)? == 3
+    // A record over an option of `str` offers what is left of the capacity run past that None.
+    let named = enum_layout(m, mut memo, 15) ?? fail std.Malformed { at: 15 }
+    assert named.total.size == 24 && niche_in_payload(named) && niche_offset(named) == 16
+    assert cg_unit_word(m, mut memo, 15)? == STR_NICHE_FIRST + 1
+    assert enum_abi_kind(m, mut memo, 15) is Option.Some { value: EnumAbiKind.NicheWords { .. } }
+}
+
+test "a record whose field holds every value, or a @repr(C) record, keeps a tag" {
+    let m = cg_wrapper_module()
+    let memo: AbiMemo = abi_memo(m)
+    for def in [12u32, 13] {
+        let l = enum_layout(m, mut memo, def) ?? fail std.Malformed { at: def.to_u64() }
+        assert l.total.size == 8 && l.encoding is EnumEncoding.Tagged
+    }
+    assert wrapper_niche(m, mut memo, 4) is Option.None
+    assert wrapper_niche(m, mut memo, 5) is Option.None
+    let b32: AbiMemo = abi_memo_at(m, PtrWidth.B32)
+    // A 32-bit target has no capacity niche, so the record over `Option<str>` is tagged there.
+    assert (enum_layout(m, mut b32, 15) ?? fail std.Malformed { at: 15 }).encoding is EnumEncoding.Tagged
+    assert (enum_layout(m, mut b32, 8) ?? fail std.Malformed { at: 8 }).total.size == 4
+}
+
+test "an @interior_mut record and any wrapper around it expose no niche and keep a tag" {
+    let m: BirModule = empty_module()
+    m.refs = [cg_layout_ref(i + 1) for i in 0..8]
+    m.types = [
+        BirTypeNode.Bool, BirTypeNode.Scalar { scalar: BirScalar.U32 },
+        BirTypeNode.Struct { def: 0 }, BirTypeNode.Struct { def: 1 }, BirTypeNode.Struct { def: 2 }, BirTypeNode.Struct { def: 3 },
+        BirTypeNode.Enum { def: 4 }, BirTypeNode.Enum { def: 5 }, BirTypeNode.Enum { def: 6 }, BirTypeNode.Enum { def: 7 },
+    ]
+    m.structs = [
+        BirStructDef { def: 0, fields: cg_one("v", 0), field_ranges: [Option.None], interior_mut: true },
+        BirStructDef { def: 1, fields: cg_one("raw", 1), field_ranges: cg_span(0, 4294967294), interior_mut: true },
+        BirStructDef { def: 2, fields: cg_one("cell", 2), field_ranges: [Option.None] },
+        BirStructDef { def: 3, fields: cg_one("v", 0), field_ranges: [Option.None] },
+    ]
+    m.struct_order = [0, 1, 2, 3]
+    m.enums = [cg_option(4, 2), cg_option(5, 3), cg_option(6, 4), cg_option(7, 5)]
+    m.enum_order = [4, 5, 6, 7]
+    let memo: AbiMemo = abi_memo(m)
+    for def in [0u32, 1, 2] {
+        assert wrapper_niche(m, mut memo, def) is Option.None
+    }
+    for def in [4u32, 6] {
+        let l = enum_layout(m, mut memo, def) ?? fail std.Malformed { at: def.to_u64() }
+        assert l.total.size == 2 && l.total.align == 1 && l.encoding is EnumEncoding.Tagged
+    }
+    let nonmax = enum_layout(m, mut memo, 5) ?? fail std.Malformed { at: 5 }
+    assert nonmax.total.size == 8 && nonmax.total.align == 4 && nonmax.encoding is EnumEncoding.Tagged
+    assert wrapper_niche(m, mut memo, 3) is Option.Some
+    let plain = enum_layout(m, mut memo, 7) ?? fail std.Malformed { at: 7 }
+    assert plain.total.size == 1 && plain.total.align == 1 && plain.encoding is EnumEncoding.Niche
+    assert cg_unit_word(m, mut memo, 7)? == 2
+}
+
+test "each target projects its C ABI, pointer width and name" {
+    assert c_abi(LlvmTarget.Aarch64MacOs) is CAbi.Aapcs64
+    assert c_abi(LlvmTarget.X86_64MacOs) is CAbi.SysV64
+    assert c_abi(LlvmTarget.X86_64Linux) is CAbi.SysV64
+    assert c_abi(LlvmTarget.Aarch64Linux) is CAbi.Aapcs64
+    assert c_abi(LlvmTarget.X86_64Windows) is CAbi.Win64
+    assert c_abi(LlvmTarget.Aarch64Windows) is CAbi.Aapcs64
+    assert c_abi(LlvmTarget.Wasm32Unknown) is CAbi.Wasm32
+    assert c_abi(LlvmTarget.Wasm32Wasi) is CAbi.Wasm32
+    assert c_abi(LlvmTarget.Aarch64Ios) is CAbi.Aapcs64
+    assert c_abi(LlvmTarget.Aarch64IosSimulator) is CAbi.Aapcs64
+    assert c_abi_ptr(CAbi.Aapcs64) is PtrWidth.B64 && c_abi_ptr(CAbi.SysV64) is PtrWidth.B64
+    assert c_abi_ptr(CAbi.Win64) is PtrWidth.B64 && c_abi_ptr(CAbi.Wasm32) is PtrWidth.B32
+    assert c_abi_name(CAbi.Aapcs64) == "Aapcs64" && c_abi_name(CAbi.SysV64) == "SysV64"
+    assert c_abi_name(CAbi.Win64) == "Win64" && c_abi_name(CAbi.Wasm32) == "Wasm32"
+}
+
+test "AAPCS64 C.8 ignores outer @align(16) on Linux but honors member and Darwin/Windows alignment" {
+    assert aapcs_align_for(LlvmTarget.Aarch64Linux) is AapcsAlign.Unadjusted
+    assert aapcs_align_for(LlvmTarget.Aarch64MacOs) is AapcsAlign.Declared
+    assert aapcs_align_for(LlvmTarget.Aarch64Windows) is AapcsAlign.Declared
+    assert aapcs_align_for(LlvmTarget.Aarch64Ios) is AapcsAlign.Declared
+    let m: BirModule = empty_module()
+    m.refs = [cg_layout_ref(1), cg_layout_ref(2), cg_layout_ref(3), cg_layout_ref(4), cg_layout_ref(5), cg_layout_ref(6)]
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Scalar { scalar: BirScalar.F32 },
+        BirTypeNode.Scalar { scalar: BirScalar.F64 },
+        BirTypeNode.Simd { lane: BirScalar.F32, width: 4 },
+        BirTypeNode.Array { elem: 0, len: 2 },
+        BirTypeNode.Struct { def: 0 },
+    ]
+    m.structs = [
+        BirStructDef { def: 0, fields: [BirField { name: "a", ty: 0, align: 0 }, BirField { name: "b", ty: 0, align: 0 }], field_ranges: [Option.None, Option.None], repr: BirRepr.C { nopad: false }, align: 16 },
+        BirStructDef { def: 1, fields: [BirField { name: "a", ty: 0, align: 16 }, BirField { name: "b", ty: 0, align: 0 }], field_ranges: [Option.None, Option.None], repr: BirRepr.C { nopad: false }, align: 0 },
+        BirStructDef { def: 2, fields: [BirField { name: "inner", ty: 5, align: 0 }], field_ranges: [Option.None], repr: BirRepr.C { nopad: false }, align: 0 },
+        BirStructDef { def: 3, fields: [BirField { name: "v", ty: 3, align: 0 }, BirField { name: "x", ty: 4, align: 0 }], field_ranges: [Option.None, Option.None], repr: BirRepr.Union, align: 0 },
+        BirStructDef { def: 4, fields: [BirField { name: "a", ty: 0, align: 0 }, BirField { name: "b", ty: 2, align: 0 }], field_ranges: [Option.None, Option.None], repr: BirRepr.Union, align: 16 },
+        BirStructDef { def: 5, fields: [BirField { name: "a", ty: 1, align: 0 }, BirField { name: "b", ty: 1, align: 0 }], field_ranges: [Option.None, Option.None], repr: BirRepr.C { nopad: false }, align: 16 },
+    ]
+    m.struct_order = [0, 1, 2, 3, 4, 5]
+    let memo: AbiMemo = abi_memo(m)
+    let lay = TypeLayout { size: 16, align: 16 }
+    assert aapcs_unadjusted_align(m, mut memo, 0) == 8
+    assert aapcs_unadjusted_align(m, mut memo, 1) == 16
+    assert aapcs_unadjusted_align(m, mut memo, 2) == 16
+    assert aapcs_unadjusted_align(m, mut memo, 3) == 16
+    assert aapcs_unadjusted_align(m, mut memo, 4) == 8
+    assert aapcs_unadjusted_align(m, mut memo, 5) == 4
+    let s0 = leaves_of(m, mut memo, 0)
+    assert aapcs_pass_aligned(lay, s0, AapcsHfa.Allow, 8) is CPass.Pair
+    assert aapcs_pass_aligned(lay, s0, AapcsHfa.Allow, lay.align) is CPass.Wide
+    let s1 = leaves_of(m, mut memo, 1)
+    assert aapcs_pass_aligned(lay, s1, AapcsHfa.Allow, 16) is CPass.Wide
+    let s5 = leaves_of(m, mut memo, 5)
+    assert aapcs_pass_aligned(lay, s5, AapcsHfa.Allow, 4) is CPass.Pair
+    assert aapcs_pass_aligned(lay, s5, AapcsHfa.Allow, lay.align) is CPass.Wide
+}
+
+test "AAPCS64 unadjusted alignment unwraps transparent record wrappers and stops on arrays or cycles" {
+    let m: BirModule = empty_module()
+    m.refs = [cg_layout_ref(i) for i in 1u64..20u64]
+    // 0: u64, 1: f32, 2: Pair(0), 3: Field16(1), 4: U16(2), 5: Hfa16(3), 6: E16(4),
+    // 7: Wrap(5), 8: [Pair; 1], 9: SelfCyc(12), 10: WrapArr(11), 11: CycA(17), 12: CycB(18).
+    m.types = [
+        .Scalar { scalar: .U64 },
+        .Scalar { scalar: .F32 },
+        .Struct { def: 0 },
+        .Struct { def: 1 },
+        .Struct { def: 2 },
+        .Struct { def: 3 },
+        .Enum { def: 4 },
+        .Struct { def: 5 },
+        .Array { elem: 2, len: 1 },
+        .Struct { def: 12 },
+        .Struct { def: 11 },
+        .Struct { def: 17 },
+        .Struct { def: 18 },
+    ]
+    m.structs = [
+        BirStructDef { def: 0, fields: [BirField { name: "a", ty: 0, align: 0 }, BirField { name: "b", ty: 0, align: 0 }], field_ranges: [.None, .None], repr: .C { nopad: false }, align: 16 },
+        BirStructDef { def: 1, fields: [BirField { name: "a", ty: 0, align: 16 }, BirField { name: "b", ty: 0, align: 0 }], field_ranges: [.None, .None], repr: .C { nopad: false }, align: 0 },
+        BirStructDef { def: 2, fields: [BirField { name: "a", ty: 0, align: 0 }, BirField { name: "b", ty: 1, align: 0 }], field_ranges: [.None, .None], repr: .Union, align: 16 },
+        BirStructDef { def: 3, fields: [BirField { name: "a", ty: 1, align: 0 }, BirField { name: "b", ty: 1, align: 0 }, BirField { name: "c", ty: 1, align: 0 }, BirField { name: "d", ty: 1, align: 0 }], field_ranges: [.None, .None, .None, .None], repr: .C { nopad: false }, align: 16 },
+        BirStructDef { def: 5, fields: [BirField { name: "x", ty: 2, align: 0 }], field_ranges: [.None], repr: .Transparent, align: 0 },
+        BirStructDef { def: 6, fields: [BirField { name: "x", ty: 7, align: 0 }], field_ranges: [.None], repr: .Transparent, align: 0 },
+        BirStructDef { def: 7, fields: [BirField { name: "x", ty: 3, align: 0 }], field_ranges: [.None], repr: .Transparent, align: 0 },
+        BirStructDef { def: 8, fields: [BirField { name: "x", ty: 4, align: 0 }], field_ranges: [.None], repr: .Transparent, align: 0 },
+        BirStructDef { def: 9, fields: [BirField { name: "x", ty: 5, align: 0 }], field_ranges: [.None], repr: .Transparent, align: 0 },
+        BirStructDef { def: 10, fields: [BirField { name: "x", ty: 6, align: 0 }], field_ranges: [.None], repr: .Transparent, align: 0 },
+        BirStructDef { def: 11, fields: [BirField { name: "x", ty: 8, align: 0 }], field_ranges: [.None], repr: .Transparent, align: 0 },
+        BirStructDef { def: 12, fields: [BirField { name: "x", ty: 9, align: 0 }], field_ranges: [.None], repr: .Transparent, align: 0 },
+        BirStructDef { def: 13, fields: [BirField { name: "x", ty: 7, align: 0 }], field_ranges: [.None], repr: .C { nopad: false }, align: 0 },
+        BirStructDef { def: 14, fields: [BirField { name: "x", ty: 2, align: 0 }], field_ranges: [.None], repr: .Transparent, align: 8 },
+        BirStructDef { def: 15, fields: [BirField { name: "x", ty: 2, align: 8 }], field_ranges: [.None], repr: .Transparent, align: 0 },
+        BirStructDef { def: 16, fields: [BirField { name: "x", ty: 10, align: 0 }], field_ranges: [.None], repr: .Transparent, align: 0 },
+        BirStructDef { def: 17, fields: [BirField { name: "x", ty: 12, align: 0 }], field_ranges: [.None], repr: .Transparent, align: 0 },
+        BirStructDef { def: 18, fields: [BirField { name: "x", ty: 11, align: 0 }], field_ranges: [.None], repr: .Transparent, align: 0 },
+    ]
+    m.enums = [
+        BirEnumDef {
+            def: 4,
+            variants: [
+                BirVariantDef { name: "A", fields: [], field_ranges: [] },
+                BirVariantDef { name: "B", fields: [BirField { name: "x", ty: 0, align: 0 }], field_ranges: [.None] },
+            ],
+            group: [], repr: .Tag { tag: .U8 }, align: 16,
+        },
+    ]
+    m.struct_order = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+    let memo: AbiMemo = abi_memo(m)
+    assert aapcs_unadjusted_align(m, mut memo, 5) == 8
+    assert aapcs_unadjusted_align(m, mut memo, 6) == 8
+    assert aapcs_unadjusted_align(m, mut memo, 7) == 16
+    assert aapcs_unadjusted_align(m, mut memo, 8) == 8
+    assert aapcs_unadjusted_align(m, mut memo, 9) == 4
+    assert aapcs_unadjusted_align(m, mut memo, 10) == 8
+    assert aapcs_unadjusted_align(m, mut memo, 11) == 16
+    assert aapcs_unadjusted_align(m, mut memo, 12) == 1
+    assert aapcs_unadjusted_align(m, mut memo, 13) == 16
+    assert bir_unwrap_transparent_record(m, memo, 14) is .Some(14)
+    assert aapcs_unadjusted_align(m, mut memo, 14) == 16
+    assert bir_unwrap_transparent_record(m, memo, 15) is .Some(15)
+    assert aapcs_unadjusted_align(m, mut memo, 15) == 16
+    assert bir_unwrap_transparent_record(m, memo, 16) is .Some(11)
+    assert aapcs_unadjusted_align(m, mut memo, 16) == 16
+    assert bir_unwrap_transparent_record(m, memo, 12) is .None
+    assert bir_unwrap_transparent_record(m, memo, 17) is .None
+    assert aapcs_unadjusted_align(m, mut memo, 17) == 1
+    assert aapcs_unadjusted_align(m, mut memo, 18) == 1
+
+    // Single-struct module wrapping an enum must still unwrap when steps == m.structs.len().
+    let me: BirModule = empty_module()
+    me.refs = [cg_layout_ref(1), cg_layout_ref(2)]
+    me.types = [.Scalar { scalar: .U64 }, .Enum { def: 0 }]
+    me.enums = [
+        BirEnumDef {
+            def: 0,
+            variants: [BirVariantDef { name: "B", fields: [BirField { name: "x", ty: 0, align: 0 }], field_ranges: [.None] }],
+            group: [], repr: .Tag { tag: .U8 }, align: 16,
+        },
+    ]
+    me.structs = [BirStructDef { def: 1, fields: [BirField { name: "e", ty: 1, align: 0 }], field_ranges: [.None], repr: .Transparent, align: 0 }]
+    me.struct_order = [1]
+    let ememo: AbiMemo = abi_memo(me)
+    assert aapcs_unadjusted_align(me, mut ememo, 1) == 8
+}
+
+test "a trap site is an 8 or 12 byte zero-relocation record with a stable symbol" {
+    assert SITE_RECORD_BYTES_UNLOCATED == 8
+    assert SITE_RECORD_BYTES_LOCATED == 12
+    assert SITE_RECORD_ALIGN == 4
+    assert SITE_LOCATED_EXPR == -2
+    assert site_expr_word(Option.None) == SITE_EXPR_NONE
+    assert site_expr_word(.Some(42)) == 42
+    assert site_expr_word(Option.Some(0x7fff_ffffu32)) == 2147483647
+    // An id that does not fit the positive word is no id: it can never wrap onto the located
+    // sentinel (`-2`) or collide with `SITE_EXPR_NONE` (`-1`).
+    assert site_expr_word(Option.Some(0xffff_fffeu32)) == SITE_EXPR_NONE
+    assert site_expr_word(Option.Some(0xffff_ffffu32)) == SITE_EXPR_NONE
+    assert site_symbol("@blood$$x", 7) == "@.site_blood$$x_7"
+    assert site_symbol("\"@blood\"", 7) == "@.site_blood_7"
+    // An annotated owner keeps its quotes only until here: every byte an unquoted LLVM identifier
+    // cannot hold becomes `_`, so the global stays bare.
+    assert site_symbol("\"@foo bar\"", 7) == "@.site_foo_bar_7"
+    assert site_symbol("\"@foo_bar\"", 7) == "@.site_foo_bar_7"
+    assert site_symbol("blood$$x", -1) == "@.site_blood$$x_-1"
+    // A located symbol is 128 bits of the length-prefixed (owner name, loc) pair: `@f` and `"@f"`
+    // share one, while owners `site_symbol` would spell alike, or a different line, do not.
+    let lf = located_site_symbol("@f", "ab")
+    assert lf.starts_with("@.lsite_") && lf.len == 8 + FN_HEX_DIGITS
+    assert located_site_symbol("\"@f\"", "ab") == lf && located_site_symbol("f", "ab") == lf
+    assert located_site_symbol("@\"@f\"", "ab") != lf && located_site_symbol("@@f", "ab") != lf
+    assert located_site_symbol("@f", "ac") != lf && located_site_symbol("@fa", "b") != lf
+    assert located_site_symbol("\"@foo bar\"", "ab") != located_site_symbol("@foo_bar", "ab")
+    let full: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert loc_symbol(full) == "@.loc_0123456789abcdef0123456789abcdef"
+    assert loc_symbol("0123456789abcdef") == "@.loc_0123456789abcdef"
+}
+
+test "a variant field index past the variant answers Option.None" {
+    let m: BirModule = empty_module()
+    m.refs.push(cg_layout_ref(1))
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U32 })
+    m.types.push(BirTypeNode.Enum { def: 0 })
+    m.enums.push(BirEnumDef { def: 0, variants: [cg_variant("A", [BirField { name: "x", ty: 0, align: 0 }]), cg_variant("B", [])], group: Vec.new() })
+    m.enum_order.push(0)
+    let memo: AbiMemo = abi_memo(m)
+    let layout: EnumLayout = enum_layout(m, mut memo, 0) ?? fail std.Malformed { at: 1 }
+    let base: u64 = if layout.encoding is EnumEncoding.Tagged { layout.payload_offset } else { 0 }
+    assert variant_field_offset(m, mut memo, 1, 0, 0) == Option.Some(base)
+    assert variant_field_offset(m, mut memo, 1, 0, 1) == Option.None
+    assert variant_field_offset(m, mut memo, 1, 1, 0) == Option.None
+}
+
+test "one cold prefix table decides hot and cold placement for every CLI, rewrite, lint and print namespace" {
+    assert COLD_PREFIXES.len() == 123
+    for cold in [
+        "blood.diag.render", "blood.drive.cli_parse", "blood.drive.render.span",
+        "blood.drive.ws_commit", "blood.drive.profile_row",
+        "blood.drive.not_found_page",
+        "blood.rewrite.query", "blood.lint.fix", "blood.print.buf",
+        "blood.drive.psamp_collect", "blood.drive.pstat_split_ws", "blood.drive.profdata_parse_u64",
+        "blood.drive.prof_asm_split_cold", "blood.drive.prof_sample_rows", "blood.lsp.server_run",
+        "blood.lsp.Index.lookup", "blood.find.plan", "blood.find.Scope.of",
+        "blood.drive.pkg_cli_join", "blood.drive.pkg_fetch_one",
+        "blood.drive.pkg_resolve_graph", "blood.drive.pkg_prune_mounts",
+        "blood.drive.pkg_apply_prior", "blood.drive.pkg_cache_git_raw",
+        "blood.drive.pkg_normalize_add_spec", "blood.drive.pkg_normalize_github_dep_list",
+        "blood.drive.pkg_lock_refusal_why", "blood.drive.pkg_check_allowed_flags",
+        "blood.drive.pkg_render_ok", "blood.drive.pkg_read_lock",
+        "blood.drive.new_validate_path",
+        "blood.drive_core.me_field_name",
+        "blood.drive.prof_yaml_indent", "blood.drive.prof_run_suite", "blood.drive.prof_fmt_count",
+        "blood.drive.prof_is_elf64", "blood.drive.prof_perf_stderr_summary",
+        "blood.drive.daemon_try_route_cli", "blood.drive.hc_prune_configured",
+        "blood.drive.host_cache_auto_prune_if_under", "blood.drive.parse_args",
+        "blood.drive.lsp_run_stdio", "blood.drive.expect_update_file_posix",
+        "blood.drive.exec_pkg_with_opts", "blood.drive.test_run_log_maybe_record",
+        "blood.drive_core.toolchain_exec", "blood.drive_core.tc_is_hex64",
+        "blood.drive.callers_kind_of", "blood.drive.extract_def_sig", "blood.drive.map_aggregate",
+        "blood.drive.prof_static_target_info", "blood.drive.prof_read_file",
+        "blood.drive.prof_parse_u64_dec", "blood.drive_core.perfetto_sort_key",
+        "blood.drive_core.diag_row", "blood.drive_core.spell_ty", "blood.drive_core.win_res_encode",
+        "blood.drive.run_workspace_cache_key", "blood.drive.exec_run",
+        "blood.drive.exec_profile_v2", "blood.drive.dispatch_profile_v2", "blood.drive.prove_apply_profdata",
+        "blood.drive.prof_k2_labels", "blood.drive.prof_k2_prove_targets", "blood.drive.prof_k2_parent_path",
+        "blood.drive.prof_k2_merge_objdump", "blood.drive.prof_k2_scan_object_bytes",
+        "blood.drive.prof_k2_subject_def", "blood.drive.prof_k2_origin_path", "blood.drive.prof_k2_lifted_label",
+        "blood.drive.prof_k2_link", "blood.drive.prof_k2_link_fault", "blood.drive.prof_k2_non_lifted_base_label",
+        "blood.drive.prof_k2_collect_prove_labels", "blood.drive.prof_k2_static_acc",
+        "blood.drive.prof_k2_access_open", "blood.drive.prof_k2_load_sums",
+        "blood.drive.prof_scan_elf64", "blood.drive.prof_collect_samples", "blood.drive.prof_symbolize_addrs",
+        "blood.drive.prof_refresh_linux_rss", "blood.drive.prof_retry_linux_perf_user",
+        "blood.drive.prof_build_summary", "blood.drive.prof_compile_linux_rss_wrapper",
+        "blood.drive.prof_split_glue_sym", "blood.drive.prof_render_callers", "blood.drive.prof_detect_cpu",
+        "blood.drive.prof_compare_failure_with", "blood.drive.prof_probe_linux_rss",
+        "blood.drive.prof_pin_baseline", "blood.drive.prof_loop_blocks",
+        "blood.drive.defs_owner_of", "blood.drive.sig_is_space", "blood.drive.k2_read_prepare",
+        "blood.drive.k2_apply_expect_updates", "blood.drive.qv2_read_run",
+        "blood.drive.guide_text", "blood.drive.exec_guide", "blood.drive.scaffold_package_in",
+        "blood.drive.exec_new", "blood.drive.exec_cache", "blood.drive.exec_daemon",
+        "blood.drive.scan_format_choice",
+        "blood.drive_core.manifest_workspace_members", "blood.drive_core.manifest_validate_local_graph",
+        "blood.drive_core.manifest_set_toolchain", "blood.drive_core.manifest_upsert_dep",
+        "blood.drive_core.manifest_check_caps_gate", "blood.drive_core.manifest_render_dep",
+        "blood.drive_core.access_causal_clause", "blood.drive_core.decode_access_cause",
+        "blood.drive_core.missing_provider_tail", "blood.drive_core.format_profile_json",
+        "blood.drive_core.win_ld_flags_has_pdb", "blood.drive_core.windows_llvm_dirs",
+        "blood.drive_core.translate_win_clang_argv_to_lld", "blood.drive_core.discover_win_lld_toolchain_cached",
+        "compiler.push_wasm_intrinsics", "compiler.push_wasi_weak_libc_fallbacks", "compiler.wasm_rt_ir",
+        "blood.emit.hdr_abi_memo", "blood.emit.cdylib_header_const", "blood.emit.cdylib_const_c_value",
+        "blood.emit.cdylib_emit_header_with", "blood.emit.cdylib_c_ident",
+        "blood.emit.cdylib_include_guard", "blood.emit.cdylib_pick_guard",
+    ] {
+        assert cold_label(cold)
+        assert cold_label("blood_${cold}")
+    }
+    for hot in [
+        "std.rt.buf_free_sized", "blood.check.infer", "blood.own.solve_flow", "blood.prove.kernel",
+        "blood.cfg.write_intrinsic", "blood.parse_expr", "blood.resolve.inst", "blood.eval.step",
+        "bench.nbody.energy", "blood.runner.exec_sim", "blood.runner.test_batch_run",
+        "blood.emit.build", "blood.link.merge", "blood.codec.read_fn_at",
+        "blood.drive.dispatch_with_identity", "blood.diag",
+        "blood.drive.prof_nominal_by_key", "blood.drive.prof_nominal_foo",
+        "blood.drive.prof_k2_def_row_label", "blood.drive.prof_k2_foo",
+        "blood.hub.foo", "blood.drive.sim_step", "blood.drive.telemetry_flush", "blood.drive.diag_span",
+        "blood.forge.sync", "blood.drive.pub_run", "blood.drive_core.api_diff_fn",
+        "blood.drive.prof_tiny_evicted_join", "blood.drive.tiny_evicted_parse_pct",
+        "blood.drive.pkg_git_export", "blood.drive.pkg_ws_lock", "blood.drive.pkg_ws_effective_sha",
+        "blood.drive.pkg_ws_receipt_read", "blood.drive.pkg_ws_member_receipt_read",
+        "blood.drive.pkg_ws_member_path_ok", "blood.drive.pkg_git_subpath_ok",
+        "blood.drive.pkg_mount_hit", "blood.drive.pkg_tree_scan_into",
+        "blood.drive.pkg_stream_chunks", "blood.drive.pkg_verify_receipt",
+        "blood.drive.pkg_cache_root", "blood.drive.pkg_normalize_github_git_source",
+        "blood.drive.pkg_reachable_locked", "blood.drive.pkg_checkout_allow_file",
+        "blood.drive.pkg_lock_index", "blood.drive.test_request",
+        "blood.drive_core.pkg_git_path_confined", "blood.drive.me_field_name",
+        "blood.drive.api_diff_fn", "blood.drive.lint_config",
+        "blood.drive.qv2_b2b_prepare", "blood.drive.test_plan_k2_run",
+        "blood.drive_core.Profile.advance", "blood.lsp", "blood.finder.scan",
+        "blood.drive.q_is_test_file", "blood.drive.show_tail_is", "blood.drive.prof_spawn_env",
+        "blood.drive.admit_write_catalog", "blood.drive.admit.OracleMode.from_cache",
+        "blood.drive.exec_build", "blood.drive.k2_run_plan", "blood.drive.k2_verdict",
+        "blood.drive.k2_cohort_run", "blood.drive.k2_reach_deps",
+        "blood.drive.k2_attached", "blood.drive.k2_render", "blood.drive.k2_test_request",
+        "blood.drive_core.manifest_files", "blood.drive_core.parse_jobs_override",
+        "blood.drive.diag_row", "blood.drive.spell_ty", "blood.drive.toolchain_exec",
+        "blood.drive.win_res_encode", "blood.emit.cdylib_norm_rel", "blood.emit.cdylib_is_test_file",
+        "blood.emit.prove_native_inputs", "blood.dev.compile", "blood.emit.dev_build",
+        "cli.main", "std.sim.step", "std.r#test.run",
+    ] {
+        assert !cold_label(hot)
+        assert !cold_label("blood_${hot}")
+    }
+    for foreign in ["evil_blood.lint.fix", "blood_core_blood.lint.fix", "blood_", "std.rt.guard: plain"] {
+        assert !cold_label(foreign)
+    }
+}
+
+test "cold_symbol reads a definition symbol's plain, K2 blood_ and shard-private label the same way" {
+    for cold in [
+        "@blood$$blood.lsp.server_run$$0f0f", "@blood$$blood_blood.find.plan$$0f0f",
+        "@blood$$blood_blood.drive.psamp_collect$$clos1$$0f0f", "@blood$$priv.server.blood.lsp.reply$$0f0f",
+        "@blood$$priv.replace.blood_blood.find.apply$$0f0f", "@blood$$blood_blood.lint.fix$$0f0f",
+    ] {
+        assert cold_symbol(cold)
+    }
+    for hot in [
+        "@blood$$blood_blood.check.infer$$0f0f", "@blood$$priv.rules.blood.check.helper$$0f0f",
+        "@blood$$blood_blood.drive.prof_nominal_by_key$$0f0f", "@blood$$priv.rules$$0f0f",
+        "@blood$$priv.rules$$x.blood.lint.fix$$0f0f", "@blood$$blood_blood.lint.fix",
+        "@\"blood$$blood_blood.lint.fix$$0f0f\"", "@blood$$evil_blood.find.plan$$0f0f", "blood.find.plan",
+    ] {
+        assert !cold_symbol(hot)
+    }
+}
+
+test "target profiles move to codegen with triples and artifact suffixes intact" {
+    for p in TARGET_PROFILES {
+        assert target_profile(p.target) == p
+        assert target_from_triple(p.triple()) == Option.Some(p.target)
+        let pt = ParsedTarget { target: p.target, env: triple_default_env(p.os) }
+        assert target_from_name_or_triple(p.spelling()) == Option.Some(pt)
+        assert pt.profile() == p
+        assert pt.triple() == p.triple()
+        assert p.obj_format == ObjFormat.MachO || p.obj_format == ObjFormat.Elf || p.obj_format == ObjFormat.Coff || p.obj_format == ObjFormat.Wasm
+    }
+    assert TargetArch.Aarch64.llvm_name() == "aarch64" && TargetArch.X86_64.llvm_name() == "x86_64" && TargetArch.Wasm32.llvm_name() == "wasm32"
+    let musl_x64 = ParsedTarget { target: LlvmTarget.X86_64Linux, env: ParsedEnv.Musl }
+    let musl_arm = ParsedTarget { target: LlvmTarget.Aarch64Linux, env: ParsedEnv.Musl }
+    let gnu_x64 = ParsedTarget { target: LlvmTarget.X86_64Linux, env: ParsedEnv.Gnu }
+    assert target_from_name_or_triple("x86_64-unknown-linux-musl") == Option.Some(musl_x64)
+    assert target_from_name_or_triple("aarch64-unknown-linux-musl") == Option.Some(musl_arm)
+    assert musl_x64.triple() == "x86_64-unknown-linux-musl" && musl_arm.triple() == "aarch64-unknown-linux-musl"
+    assert musl_x64 != gnu_x64 && musl_x64.profile() == gnu_x64.profile()
+    assert !(std.Ord.cmp(musl_x64, gnu_x64) is Ordering.Equal)
+    assert std.Hash.hash(musl_x64) != std.Hash.hash(gnu_x64)
+    let raw: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(musl_x64, mut raw)
+    let sl = raw.view_of()
+    let r: bind.Reader = bind.reader(sl)?
+    let unpacked: ParsedTarget = bind.Pack.unpack(sl, mut r)?
+    bind.finished(sl, r)?
+    assert unpacked == musl_x64
+    assert target_profile(LlvmTarget.Aarch64MacOs).triple() == "aarch64-apple-darwin"
+    assert target_profile(LlvmTarget.Wasm32Wasi).triple() == "wasm32-wasip1"
+    assert target_profile(LlvmTarget.X86_64Windows).exe_ext() == ".exe"
+    assert target_profile(LlvmTarget.Aarch64MacOs).dylib_ext() == ".dylib"
+    assert target_from_triple("arm64-apple-darwin24.0.0") == Option.Some(LlvmTarget.Aarch64MacOs)
+    assert target_from_triple("wasm32-wasip2") == Option.Some(LlvmTarget.Wasm32Wasi)
+    assert target_from_triple("x86_64-linux-msvc") is Option.None
+    assert target_from_triple("x86_64-redhat-linux-gnu") == Option.Some(LlvmTarget.X86_64Linux)
+    assert target_from_triple("aarch64-alpine-linux-musl") == Option.Some(LlvmTarget.Aarch64Linux)
+    assert target_from_triple("x86_64-redhat-darwin") is Option.None
+}
+
+/// A recursive variant is a refcounted heap cell, so the enum physically carries a pointer however
+/// scalar its leaf fields are: `noalias` on an aliased cell pointer is instant undefined behaviour.
+test "a recursive scalar enum carries a pointer, and a plain scalar enum does not" {
+    let m: BirModule = empty_module()
+    m.refs = [cg_layout_ref(1), cg_layout_ref(2)]
+    m.types = [BirTypeNode.Scalar { scalar: BirScalar.U64 }, BirTypeNode.Enum { def: 0 }, BirTypeNode.Enum { def: 1 }]
+    m.enums = [
+        BirEnumDef { def: 0, variants: [cg_variant("Nil", []), cg_variant("Cons", [BirField { name: "len", ty: 0, align: 0 }, BirField { name: "tail", ty: 1, align: 0 }])], group: Vec.new() },
+        BirEnumDef { def: 1, variants: [cg_variant("A", []), cg_variant("B", [BirField { name: "v", ty: 0, align: 0 }])], group: Vec.new() },
+    ]
+    m.enum_order = [0, 1]
+    let memo: AbiMemo = abi_memo(m)
+    assert has_cells(m.enums[0], m) && !has_cells(m.enums[1], m)
+    let seen: Vec<u32> = Vec.new()
+    assert type_carries_pointer(m, mut memo, 1, mut seen)
+    let plain: Vec<u32> = Vec.new()
+    assert !type_carries_pointer(m, mut memo, 2, mut plain)
+}
+
+/// A body that calls the same clean leaf twice, or twenty distinct clean leaves, still lets no
+/// pointer out: the call stack is popped as each callee returns, so neither a repeated leaf nor the
+/// depth cap alone can turn a `nocapture` signature into a capture.
+test "body_captures_pointers stays false for one clean leaf called twice and for twenty distinct ones" {
+    let m: BirModule = empty_module()
+    m.types = [BirTypeNode.Unit]
+    for i in 1..21 {
+        let leaf = cg_fn(i.to_u32(), 0, [0], [cg_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })])
+        leaf.counted = Option.Some(cg_own([], []))
+        m.functions.push(BirFunctionEntry { def: i.to_u32(), function: leaf })
+    }
+    let twice: Vec<BirInst> = [cg_inst(BirOp.Call { dst: 0, callee: 1, args: [cg_ptr_arg()] }), cg_inst(BirOp.Call { dst: 0, callee: 1, args: [cg_ptr_arg()] })]
+    let outer = cg_fn(0, 0, [0], twice)
+    outer.counted = Option.Some(cg_own([], []))
+    let memo: AbiMemo = abi_memo(m)
+    let seen: Vec<u32> = Vec.new()
+    assert !body_captures_pointers(m, mut memo, outer, mut seen)
+    let many: Vec<BirInst> = []
+    for i in 1..21 { many.push(cg_inst(BirOp.Call { dst: 0, callee: i.to_u32(), args: [cg_ptr_arg()] })) }
+    let wide = cg_fn(0, 0, [0], many)
+    wide.counted = Option.Some(cg_own([], []))
+    let stopped: Vec<u32> = Vec.new()
+    assert !body_captures_pointers(m, mut memo, wide, mut stopped)
+}
+
+/// `A` calls `B` and `B` calls `A`: the walk meets its own stack, and a cycle answers "captures"
+/// rather than publishing a "lets nothing out" it never finished proving.
+test "body_captures_pointers answers true for a two-function cycle" {
+    let m: BirModule = empty_module()
+    m.refs = [cg_layout_ref(1), cg_layout_ref(2)]
+    m.types = [BirTypeNode.Unit]
+    let a = cg_fn(0, 0, [0], [cg_inst(BirOp.Call { dst: 0, callee: 1, args: [cg_ptr_arg()] })])
+    a.counted = Option.Some(cg_own([], []))
+    let b = cg_fn(1, 0, [0], [cg_inst(BirOp.Call { dst: 0, callee: 0, args: [cg_ptr_arg()] })])
+    b.counted = Option.Some(cg_own([], []))
+    m.functions.push(BirFunctionEntry { def: 0, function: a })
+    m.functions.push(BirFunctionEntry { def: 1, function: b })
+    let memo: AbiMemo = abi_memo(m)
+    let seen: Vec<u32> = Vec.new()
+    assert body_captures_pointers(m, mut memo, m.functions[0].function.clone(), mut seen)
+}
+
+/// One counted function taking a mutable `u64` parameter (classified as `RefPtr`, so
+/// `param_escapes` runs `body_captures_pointers`) and making direct calls to `callees`.
+priv fn cg_clean_caller(def: u32, callees: Vec<u32>) -> BirFunction {
+    let insts: Vec<BirInst> = [cg_inst(BirOp.Call { dst: 0, callee: c, args: [cg_ptr_arg()] }) for c in callees]
+    let f = cg_fn(def, 0, [0], insts)
+    f.params = [BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Inout }]
+    f.slots = [BirSlot { id: 0, name: "x", ty: 1, kind: BirSlotKind.ParamInout }]
+    f.counted = Option.Some(cg_own([], []))
+    f
+}
+
+/// Clean diamond DAGs crossing depth 16 (`R -> A -> L` and `R -> B1..B15 -> L`, height 17; plus a
+/// height-2 shared node `A` entered at depth 15) must return `true` (captures) identically cold,
+/// warm, in either callee or pre-warming order, and between `for_function` and `callee_abi`
+/// sharing one `AbiMemo`. A height-16 diamond (`R16 -> A -> L` and `R16 -> B2..B15 -> L`) stays
+/// `false` (`PtrEscape.Cannot`) in every order.
+test "body_captures_pointers and for_function/callee_abi are idempotent on depth-16 diamond DAGs" {
+    let m: BirModule = empty_module()
+    m.types = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }]
+    // 0: L (h=1), 1: A -> L (h=2), 2..=16: B1..=B15 -> next -> L (h=16..=2), 17: R -> [A, B1] (h=17),
+    // 18: R16 -> [A, B2] (h=16), 19: R_rev -> [B1, A] (h=17), 20..=33: C1..=C14 -> next -> A (h=16..=3),
+    // 34: R_mid -> [A, C1] (h=17, reaches A at stack depth 15 where 15 + 2 > 16).
+    for i in 0..35 { m.refs.push(cg_layout_ref(i + 1)) }
+    m.functions.push(BirFunctionEntry { def: 0, function: cg_clean_caller(0, []) })
+    m.functions.push(BirFunctionEntry { def: 1, function: cg_clean_caller(1, [0]) })
+    for d: u32 in 2u32..16u32 {
+        m.functions.push(BirFunctionEntry { def: d, function: cg_clean_caller(d, [d + 1u32]) })
+    }
+    m.functions.push(BirFunctionEntry { def: 16, function: cg_clean_caller(16, [0]) })
+    m.functions.push(BirFunctionEntry { def: 17, function: cg_clean_caller(17, [1, 2]) })
+    m.functions.push(BirFunctionEntry { def: 18, function: cg_clean_caller(18, [1, 3]) })
+    m.functions.push(BirFunctionEntry { def: 19, function: cg_clean_caller(19, [2, 1]) })
+    for d: u32 in 20u32..33u32 {
+        m.functions.push(BirFunctionEntry { def: d, function: cg_clean_caller(d, [d + 1u32]) })
+    }
+    m.functions.push(BirFunctionEntry { def: 33, function: cg_clean_caller(33, [1]) })
+    m.functions.push(BirFunctionEntry { def: 34, function: cg_clean_caller(34, [1, 20]) })
+    let r = m.functions[17].function.clone()
+    let r16 = m.functions[18].function.clone()
+    let r_rev = m.functions[19].function.clone()
+    let r_mid = m.functions[34].function.clone()
+    let caller = m.functions[0].function.clone()
+
+    let memo_cold: AbiMemo = abi_memo(m)
+    let s1: Vec<u32> = Vec.new()
+    assert body_captures_pointers(m, mut memo_cold, r.clone(), mut s1)
+    let s2: Vec<u32> = Vec.new()
+    assert body_captures_pointers(m, mut memo_cold, r.clone(), mut s2)
+    let s3: Vec<u32> = Vec.new()
+    assert body_captures_pointers(m, mut memo_cold, r_rev.clone(), mut s3)
+
+    let memo_rev: AbiMemo = abi_memo(m)
+    let sr: Vec<u32> = Vec.new()
+    assert body_captures_pointers(m, mut memo_rev, r_rev, mut sr)
+
+    let memo_warm_a: AbiMemo = abi_memo(m)
+    let sa: Vec<u32> = Vec.new()
+    let ca: Vec<u32> = Vec.new()
+    assert !op_hands_pointer_on(m, mut memo_warm_a, caller, BirOp.Call { dst: 0, callee: 1, args: [cg_ptr_arg()] }, mut sa, mut ca)
+    assert LazyBuf.get(memo_warm_a.body_captures, 1) == 2u8
+    let sr_a: Vec<u32> = Vec.new()
+    assert body_captures_pointers(m, mut memo_warm_a, r.clone(), mut sr_a)
+    let sm_a: Vec<u32> = Vec.new()
+    assert body_captures_pointers(m, mut memo_warm_a, r_mid.clone(), mut sm_a)
+
+    let memo_mid: AbiMemo = abi_memo(m)
+    let sm1: Vec<u32> = Vec.new()
+    assert body_captures_pointers(m, mut memo_mid, r_mid.clone(), mut sm1)
+    let sm2: Vec<u32> = Vec.new()
+    assert body_captures_pointers(m, mut memo_mid, r_mid, mut sm2)
+
+    let memo_ok: AbiMemo = abi_memo(m)
+    let ok1: Vec<u32> = Vec.new()
+    assert !body_captures_pointers(m, mut memo_ok, r16.clone(), mut ok1)
+    let ok2: Vec<u32> = Vec.new()
+    assert !body_captures_pointers(m, mut memo_ok, r16.clone(), mut ok2)
+    let ok_a: Vec<u32> = Vec.new()
+    assert !body_captures_pointers(m, mut memo_warm_a, r16.clone(), mut ok_a)
+
+    // `for_function` and `callee_abi` share one `AbiMemo` and must agree in either call order.
+    let memo_abi1: AbiMemo = abi_memo(m)
+    let ff1 = for_function(m, mut memo_abi1, r.clone())
+    assert ff1.params[0] is ParamAbi.RefPtr
+    let ca1 = callee_abi(m, mut memo_abi1, r.def, r.clone())
+    assert ff1.escape == [PtrEscape.May] && ca1.escape == ff1.escape
+
+    let memo_abi2: AbiMemo = abi_memo(m)
+    let ca2 = callee_abi(m, mut memo_abi2, r.def, r.clone())
+    let ff2 = for_function(m, mut memo_abi2, r.clone())
+    assert ca2.escape == [PtrEscape.May] && ff2.escape == ca2.escape
+
+    let ca3 = callee_abi(m, mut memo_warm_a, r.def, r.clone())
+    let ff3 = for_function(m, mut memo_warm_a, r)
+    assert ca3.escape == [PtrEscape.May] && ff3.escape == ca3.escape
+
+    let memo_abi16: AbiMemo = abi_memo(m)
+    let ff16 = for_function(m, mut memo_abi16, r16.clone())
+    let ca16 = callee_abi(m, mut memo_abi16, r16.def, r16)
+    assert ff16.escape == [PtrEscape.Cannot] && ca16.escape == ff16.escape
+}
+
+/// A non-empty caller-supplied `seen`/`stack` bypasses `memo.body_captures` (reads and writes) so
+/// warming `g` or `h -> g` never hides a cycle or depth-cap hit, and a cycle forced by `seen`
+/// never poisons the memo for an unwarmed callee.
+test "body_captures_pointers with non-empty seen still reports cycle after warming memo" {
+    let m: BirModule = empty_module()
+    m.types = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }]
+    for i in 0..4 { m.refs.push(cg_layout_ref(i + 1)) }
+    // 0: g (leaf), 1: h -> g, 2: w -> h, 3: k -> g (kept unwarmed initially)
+    m.functions.push(BirFunctionEntry { def: 0, function: cg_clean_caller(0, []) })
+    m.functions.push(BirFunctionEntry { def: 1, function: cg_clean_caller(1, [0]) })
+    m.functions.push(BirFunctionEntry { def: 2, function: cg_clean_caller(2, [1]) })
+    m.functions.push(BirFunctionEntry { def: 3, function: cg_clean_caller(3, [0]) })
+    let g = m.functions[0].function.clone()
+    let h = m.functions[1].function.clone()
+    let w = m.functions[2].function.clone()
+    let k = m.functions[3].function.clone()
+
+    let memo: AbiMemo = abi_memo(m)
+    let sw: Vec<u32> = Vec.new()
+    assert !body_captures_pointers(m, mut memo, w.clone(), mut sw)
+    assert LazyBuf.get(memo.body_captures, 0) == 1u8 && LazyBuf.get(memo.body_captures, 1) == 2u8
+
+    let sg: Vec<u32> = [0u32]
+    assert body_captures_pointers(m, mut memo, g.clone(), mut sg)
+    assert sg == [0u32]
+    let sh: Vec<u32> = [0u32]
+    assert body_captures_pointers(m, mut memo, h.clone(), mut sh)
+    let op_s1: Vec<u32> = [0u32]
+    let op_c1: Vec<u32> = Vec.new()
+    assert op_hands_pointer_on(m, mut memo, w.clone(), BirOp.Call { dst: 0, callee: 0, args: [cg_ptr_arg()] }, mut op_s1, mut op_c1)
+    let op_s2: Vec<u32> = [0u32]
+    let op_c2: Vec<u32> = Vec.new()
+    assert op_hands_pointer_on(m, mut memo, w.clone(), BirOp.Call { dst: 0, callee: 1, args: [cg_ptr_arg()] }, mut op_s2, mut op_c2)
+    let op_sk: Vec<u32> = [0u32]
+    let op_ck: Vec<u32> = Vec.new()
+    assert op_hands_pointer_on(m, mut memo, w, BirOp.Call { dst: 0, callee: 3, args: [cg_ptr_arg()] }, mut op_sk, mut op_ck)
+    assert LazyBuf.get(memo.body_captures, 3) == 0u8
+    let sk: Vec<u32> = Vec.new()
+    assert !body_captures_pointers(m, mut memo, k, mut sk)
+
+    let deep: Vec<u32> = Vec.filled(16, 99u32)
+    assert body_captures_pointers(m, mut memo, g, mut deep)
+    let sh_clean: Vec<u32> = Vec.new()
+    assert !body_captures_pointers(m, mut memo, h, mut sh_clean)
+}
+
+/// A non-empty caller-seeded `clean` in `op_hands_pointer_on` bypasses `memo.body_captures` for
+/// both reads and writes, keeping the unmemoized walk without reading cached captures or caching
+/// a clean answer that depended on the seed.
+test "op_hands_pointer_on with non-empty caller-seeded clean bypasses memo" {
+    let m: BirModule = empty_module()
+    m.types = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }]
+    for i in 0..3 { m.refs.push(cg_layout_ref(i + 1)) }
+    // 0: bad (captures via CallFn), 1: h -> bad, 2: caller
+    let bad = cg_fn(0, 0, [0], [cg_inst(BirOp.CallFn { dst: 0, callee: 0, args: [] })])
+    bad.params = [BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Inout }]
+    bad.slots = [BirSlot { id: 0, name: "x", ty: 1, kind: BirSlotKind.ParamInout }]
+    bad.counted = Option.Some(cg_own([], []))
+    m.functions.push(BirFunctionEntry { def: 0, function: bad })
+    m.functions.push(BirFunctionEntry { def: 1, function: cg_clean_caller(1, [0]) })
+    m.functions.push(BirFunctionEntry { def: 2, function: cg_clean_caller(2, []) })
+    let h = m.functions[1].function.clone()
+    let caller = m.functions[2].function.clone()
+
+    let memo: AbiMemo = abi_memo(m)
+    let s0: Vec<u32> = Vec.new()
+    let c0: Vec<u32> = Vec.new()
+    assert op_hands_pointer_on(m, mut memo, caller.clone(), BirOp.Call { dst: 0, callee: 0, args: [cg_ptr_arg()] }, mut s0, mut c0)
+    assert LazyBuf.get(memo.body_captures, 0) == 255u8 && LazyBuf.get(memo.body_captures, 1) == 0u8
+
+    let s1: Vec<u32> = Vec.new()
+    let c1: Vec<u32> = [0u32]
+    assert !op_hands_pointer_on(m, mut memo, caller.clone(), BirOp.Call { dst: 0, callee: 0, args: [cg_ptr_arg()] }, mut s1, mut c1)
+    let s2: Vec<u32> = Vec.new()
+    let c2: Vec<u32> = [0u32]
+    assert !op_hands_pointer_on(m, mut memo, caller.clone(), BirOp.Call { dst: 0, callee: 1, args: [cg_ptr_arg()] }, mut s2, mut c2)
+    assert LazyBuf.get(memo.body_captures, 1) == 0u8
+
+    let deep: Vec<u32> = Vec.filled(16, 99u32)
+    let c3: Vec<u32> = [0u32]
+    assert !op_hands_pointer_on(m, mut memo, caller.clone(), BirOp.Call { dst: 0, callee: 0, args: [cg_ptr_arg()] }, mut deep, mut c3)
+
+    let s4: Vec<u32> = Vec.new()
+    let c4: Vec<u32> = Vec.new()
+    assert op_hands_pointer_on(m, mut memo, caller.clone(), BirOp.Call { dst: 0, callee: 1, args: [cg_ptr_arg()] }, mut s4, mut c4)
+    let sh: Vec<u32> = Vec.new()
+    assert body_captures_pointers(m, mut memo, h, mut sh)
+
+    let memo2: AbiMemo = abi_memo(m)
+    let s5: Vec<u32> = Vec.new()
+    let c5: Vec<u32> = [99u32]
+    assert op_hands_pointer_on(m, mut memo2, caller, BirOp.Call { dst: 0, callee: 1, args: [cg_ptr_arg()] }, mut s5, mut c5)
+    assert LazyBuf.len(memo2.body_captures) == 0
+}
+
+/// The thread-id sentinel is exactly a one-field record whose only field is `blood_tls_tid: u64`;
+/// a second field or another width keeps its own address instead of reading the thread id.
+test "the thread-id sentinel is exactly one u64 field, never a wider or narrower record" {
+    let m: BirModule = empty_module()
+    m.refs = [cg_layout_ref(1), cg_layout_ref(2), cg_layout_ref(3)]
+    m.types = [BirTypeNode.Scalar { scalar: BirScalar.U64 }, BirTypeNode.Scalar { scalar: BirScalar.U8 }, BirTypeNode.Struct { def: 0 }, BirTypeNode.Struct { def: 1 }, BirTypeNode.Struct { def: 2 }]
+    m.structs = [
+        BirStructDef { def: 0, fields: [BirField { name: TLS_TID_FIELD, ty: 0, align: 0 }], field_ranges: [Option.None] },
+        BirStructDef { def: 1, fields: [BirField { name: TLS_TID_FIELD, ty: 0, align: 0 }, BirField { name: "pad", ty: 0, align: 0 }], field_ranges: [Option.None, Option.None] },
+        BirStructDef { def: 2, fields: [BirField { name: TLS_TID_FIELD, ty: 1, align: 0 }], field_ranges: [Option.None] },
+    ]
+    m.struct_order = [0, 1, 2]
+    assert is_sentinel_struct(m, abi_memo(m), 2, TLS_TID_FIELD)
+    assert !is_sentinel_struct(m, abi_memo(m), 3, TLS_TID_FIELD)
+    assert !is_sentinel_struct(m, abi_memo(m), 4, TLS_TID_FIELD)
+    assert !is_sentinel_struct(m, abi_memo(m), 9, TLS_TID_FIELD)
+}
+
+/// A check operand is dead once the plan says it is: a borrowed register is the one exemption,
+/// because `drop_reg` frees nothing for it, so the `StrEq` under an `assert view_s == "lit"` still
+/// promotes to `CheckState.Full`. An owning dead operand, a buffer drop, a volatile wipe, an arena
+/// restore, a free or an ended loan between the comparison and its check all refuse the promotion,
+/// while a pure op between them keeps it.
+test "a borrowed dead operand keeps its check while every owning release is a barrier" {
+    let p = BirPlace { root: 0, projections: [] }
+    let site = BirOp.Const { dst: 3, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 } }
+    let eq = BirOp.StrEq { dst: 2, lhs: 0, rhs: 1 }
+    let check = BirOp.TestCheck { site: 3, ok: 2 }
+
+    // A borrowed temp the plan marks dead on the comparison releases nothing: no barrier, and the
+    // check still reads the two operands.
+    let borrowed: Vec<BirOp> = [site.clone(), eq.clone(), check.clone()]
+    let borrow_fn = cg_fn(0, 0, [0, 0, 0, 3], [cg_inst(borrowed[0].clone()), cg_inst(borrowed[1].clone()), cg_inst(borrowed[2].clone())])
+    borrow_fn.counted = Option.Some(cg_own([RcFlags { borrowed: true, needs_zero: false }], [cg_row([]), cg_row([0u32]), cg_row([])]))
+    assert !check_operand_barrier(borrow_fn, 0, 1)
+    let bscan = scan_checks_rows(borrow_fn, borrowed)
+    assert bscan.lookup_at(0, 2) is Option.Some(CheckState.Full { arm }) && arm.l == 0 && arm.r == 1 && arm.site == 7
+
+    // The same row over a register that owns its bytes released them, so the promotion is refused.
+    let owned: Vec<BirOp> = [site.clone(), eq.clone(), check.clone()]
+    let owner_fn = cg_fn(0, 0, [0, 0, 0, 3], [cg_inst(owned[0].clone()), cg_inst(owned[1].clone()), cg_inst(owned[2].clone())])
+    owner_fn.counted = Option.Some(cg_own([RcFlags { borrowed: false, needs_zero: false }], [cg_row([]), cg_row([0u32]), cg_row([])]))
+    assert check_operand_barrier(owner_fn, 0, 1)
+    assert scan_checks_rows(owner_fn, owned).lookup_at(0, 2) is Option.Some(CheckState.Miss)
+
+    let barriers: Vec<BirOp> = [
+        BirOp.BufDropFrom { place: p.clone(), start: 1 },
+        BirOp.VolatileZero { place: p.clone() },
+        BirOp.ArenaRestore { watermark: 1 },
+        BirOp.RtFree { addr: 1 },
+    ]
+    for barrier in move barriers {
+        let s_op = BirOp.Const { dst: 3, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 } }
+        let e_op = BirOp.StrEq { dst: 2, lhs: 0, rhs: 1 }
+        let c_op = BirOp.TestCheck { site: 3, ok: 2 }
+        let ops: Vec<BirOp> = [s_op, e_op, barrier, c_op]
+        let insts: Vec<BirInst> = [cg_inst(BirOp.Const { dst: 3, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 } }), cg_inst(BirOp.StrEq { dst: 2, lhs: 0, rhs: 1 }), cg_inst(ops[2]), cg_inst(BirOp.TestCheck { site: 3, ok: 2 })]
+        let bf = cg_fn(0, 0, [0, 0, 0, 3], insts)
+        bf.counted = Option.Some(cg_own([], [cg_row([]), cg_row([]), cg_row([]), cg_row([])]))
+        assert check_operand_barrier(bf, 0, 2)
+        assert scan_checks_rows(bf, ops).lookup_at(0, 3) is Option.Some(CheckState.Miss)
+    }
+
+    let ended = cg_inst(site.clone())
+    ended.ownership = Option.Some(OwnershipOp.End { loan: 0 })
+    let end_ops: Vec<BirOp> = [eq.clone(), site.clone(), check.clone()]
+    let ef = cg_fn(0, 0, [0, 0, 0, 3], [cg_inst(end_ops[0].clone()), ended, cg_inst(end_ops[2].clone())])
+    ef.counted = Option.Some(cg_own([], [cg_row([]), cg_row([]), cg_row([])]))
+    assert check_operand_barrier(ef, 0, 1)
+    assert scan_checks_rows(ef, end_ops).lookup_at(0, 2) is Option.Some(CheckState.Miss)
+
+    let pure_ops: Vec<BirOp> = [eq.clone(), site.clone(), check.clone()]
+    let pf = cg_fn(0, 0, [0, 0, 0, 3], [cg_inst(pure_ops[0].clone()), cg_inst(pure_ops[1].clone()), cg_inst(pure_ops[2].clone())])
+    pf.counted = Option.Some(cg_own([], [cg_row([]), cg_row([]), cg_row([])]))
+    assert !check_operand_barrier(pf, 0, 1)
+    let scan = scan_checks_rows(pf, pure_ops)
+    assert scan.lookup_at(0, 2) is Option.Some(CheckState.Full { arm }) && arm.l == 0 && arm.r == 1 && arm.site == 7
+
+    for op in [
+        BirOp.Copy { dst: 3, src: 0 },
+        BirOp.Unary { dst: 3, ty: 0, op: BirUnaryOp.BoolNot, src: 0 },
+        BirOp.Binary { dst: 3, operand_ty: 0, op: BirBinOp.Eq, lhs: 0, rhs: 1 },
+        BirOp.LoadPlace { dst: 3, place: p.clone() },
+        BirOp.ExtractField { dst: 3, base_ty: 0, base: 0, field_idx: 0 },
+        BirOp.ExtractEnumTag { dst: 3, enum_hash: 0, src: 0 },
+        BirOp.ExtractEnumField { dst: 3, enum_hash: 0, variant_idx: 0, field_idx: 0, src: 0 },
+        BirOp.SliceLen { dst: 3, place: p.clone() },
+        BirOp.BufLen { dst: 3, source: BirBufRead.Place { place: p.clone() } },
+        BirOp.LendPlace { dst: 3, place: p.clone() },
+        BirOp.BufGet { dst: 3, source: BirBufRead.Place { place: p.clone() }, index: 0, bounds: Bounds.Checked, take: false },
+        BirOp.RtStrParts { dst: 3, src: 0 },
+        BirOp.LaneOp { dst: Option.None, ty: 0, kind: LaneOpKind.Load, args: [], place: Option.None, bounds: Bounds.Checked },
+    ] {
+        let one = cg_fn(0, 0, [0, 0, 0, 3], [cg_inst(op.clone())])
+        assert !check_operand_barrier(one, 0, 0)
+    }
+    for op in [
+        BirOp.BufGet { dst: 3, source: BirBufRead.Place { place: p.clone() }, index: 0, bounds: Bounds.Checked, take: true },
+        BirOp.LaneOp { dst: Option.None, ty: 0, kind: LaneOpKind.Store, args: [], place: Option.Some(p.clone()), bounds: Bounds.Checked },
+    ] {
+        let one = cg_fn(0, 0, [0, 0, 0, 3], [cg_inst(op.clone())])
+        assert check_operand_barrier(one, 0, 0)
+    }
+}
+
+test "scan_checks_rows records negated binary comparisons with the inverted check op" {
+    let cases: Vec<(BirBinOp, str)> = [
+        (BirBinOp.Eq, "=="),
+        (BirBinOp.Ne, "!="),
+        (BirBinOp.Lt, "<"),
+        (BirBinOp.Le, "<="),
+        (BirBinOp.Gt, ">"),
+        (BirBinOp.Ge, ">="),
+    ]
+    for row in cases {
+        let ops: Vec<BirOp> = [
+            BirOp.Const { dst: 4, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 9 } },
+            BirOp.Binary { dst: 2, operand_ty: 0, op: row.0, lhs: 0, rhs: 1 },
+            BirOp.Unary { dst: 3, ty: 1, op: BirUnaryOp.BoolNot, src: 2 },
+            BirOp.TestCheck { site: 4, ok: 3 },
+        ]
+        let f = cg_fn(0, 0, [0, 0, 1, 1, 2], [cg_inst(op) for op in ops])
+        assert scan_checks_rows(f, ops).lookup_at(0, 3) is Option.Some(CheckState.Full { arm }) && arm.site == 9 && arm.ty == 0 && arm.l == 0 && arm.r == 1 && check_comparison(arm.op) == row.1
+    }
+    let dbl: Vec<BirOp> = [
+        BirOp.Const { dst: 5, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 11 } },
+        BirOp.Binary { dst: 2, operand_ty: 0, op: BirBinOp.Lt, lhs: 0, rhs: 1 },
+        BirOp.Unary { dst: 3, ty: 1, op: BirUnaryOp.BoolNot, src: 2 },
+        BirOp.Unary { dst: 4, ty: 1, op: BirUnaryOp.BoolNot, src: 3 },
+        BirOp.TestCheck { site: 5, ok: 4 },
+    ]
+    let df = cg_fn(0, 0, [0, 0, 1, 1, 1, 2], [cg_inst(op) for op in dbl])
+    assert scan_checks_rows(df, dbl).lookup_at(0, 4) is Option.Some(CheckState.Full { arm }) && arm.op is BirBinOp.Lt && check_comparison(arm.op) == ">="
+    let blocked: Vec<BirOp> = [
+        BirOp.Const { dst: 4, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 12 } },
+        BirOp.Binary { dst: 2, operand_ty: 0, op: BirBinOp.Eq, lhs: 0, rhs: 1 },
+        BirOp.Unary { dst: 3, ty: 1, op: BirUnaryOp.BoolNot, src: 2 },
+        BirOp.RtFree { addr: 1 },
+        BirOp.TestCheck { site: 4, ok: 3 },
+    ]
+    let bf = cg_fn(0, 0, [0, 0, 1, 1, 2], [cg_inst(op) for op in blocked])
+    assert scan_checks_rows(bf, blocked).lookup_at(0, 4) is Option.Some(CheckState.Miss)
+}
+
+test "CheckScan orders keys numerically across blocks 2 and 10 and keeps full u64 indexes" {
+    let wide: u64 = 1u64 << 32
+    let k_b2_i2 = CheckKey { block: 2, index: 2 }
+    let k_b2_i10 = CheckKey { block: 2, index: 10 }
+    let k_b2_wide = CheckKey { block: 2, index: wide + 2 }
+    let k_b10_i0 = CheckKey { block: 10, index: 0 }
+    let scan = check_scan()
+    scan.state.insert(k_b10_i0, CheckState.Miss)
+    scan.state.insert(k_b2_wide, CheckState.Miss)
+    scan.state.insert(k_b2_i10, CheckState.Prop)
+    scan.state.insert(k_b2_i2, CheckState.Prop)
+    let keys = scan.state.keys()
+    keys.sort()
+    assert keys == [k_b2_i2, k_b2_i10, k_b2_wide, k_b10_i0]
+    assert scan.lookup_at(2, 2) is Option.Some(CheckState.Prop)
+    assert scan.lookup_at(2, wide + 2) is Option.Some(CheckState.Miss)
+    assert scan.lookup_at(2, 10) is Option.Some(CheckState.Prop)
+    assert scan.lookup_at(10, 0) is Option.Some(CheckState.Miss)
+    assert scan.lookup_at(2, 1) is Option.None
+    let s10 = BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 100 } }
+    let c10 = BirOp.TestCheck { site: 0, ok: 1 }
+    let s2 = BirOp.Const { dst: 2, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 200 } }
+    let c2 = BirOp.TestCheck { site: 2, ok: 1 }
+    let mf = cg_fn(0, 0, [0, 1, 0], [cg_inst(s10.clone()), cg_inst(c10.clone())])
+    mf.blocks[0].id = 10
+    mf.blocks.push(BirBlock { id: 2, label: "", insts: [cg_inst(s2.clone()), cg_inst(c2.clone())], term: BirTerminator.Return { value: 0, origin: Option.None }, loop_origin: Option.None })
+    let mf_keys = scan_checks_rows(mf, [s10.clone(), c10.clone(), s2, c2]).state.keys()
+    mf_keys.sort()
+    assert mf_keys == [CheckKey { block: 2, index: 1 }, CheckKey { block: 10, index: 1 }]
+    // Cross-block isolation: `Const` from block 0 does not leak into block 1.
+    assert scan_checks_rows(cg_fn(0, 0, [0, 1], [cg_inst(s10.clone())]), [s10.clone()]).state.len() == 0
+    let xb = cg_fn(0, 0, [0, 1], [cg_inst(s10.clone())])
+    xb.blocks.push(BirBlock { id: 1, label: "", insts: [cg_inst(c10.clone())], term: BirTerminator.Return { value: 0, origin: Option.None }, loop_origin: Option.None })
+    assert scan_checks_rows(xb, [s10, c10]).lookup_at(1, 0) is Option.Some(CheckState.Prop)
+    // Self-`BoolNot` (`r2 = !r2`), `BoolNot` from an untracked reg clearing a prior comparison,
+    // `StrEq` double negation, and `Const` surviving an operand barrier while comparisons expire.
+    let eops: Vec<BirOp> = [
+        BirOp.Const { dst: 4, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 77 } },
+        BirOp.Binary { dst: 2, operand_ty: 0, op: BirBinOp.Lt, lhs: 0, rhs: 1 },
+        BirOp.Unary { dst: 2, ty: 1, op: BirUnaryOp.BoolNot, src: 2 },
+        BirOp.TestCheck { site: 4, ok: 2 },
+        BirOp.Unary { dst: 2, ty: 1, op: BirUnaryOp.BoolNot, src: 3 },
+        BirOp.TestCheck { site: 4, ok: 2 },
+        BirOp.StrEq { dst: 2, lhs: 0, rhs: 1 },
+        BirOp.Unary { dst: 2, ty: 1, op: BirUnaryOp.BoolNot, src: 2 },
+        BirOp.Unary { dst: 2, ty: 1, op: BirUnaryOp.BoolNot, src: 2 },
+        BirOp.TestCheck { site: 4, ok: 2 },
+        BirOp.StorePlace { place: BirPlace { root: 0, projections: [] }, src: 0 },
+        BirOp.TestCheck { site: 4, ok: 2 },
+    ]
+    let ef2 = cg_fn(0, 0, [0, 0, 1, 1, 0], [cg_inst(o.clone()) for o in eops])
+    let es = scan_checks_rows(ef2, eops)
+    assert es.lookup_at(0, 3) is Option.Some(CheckState.Full { arm }) && arm.site == 77 && arm.op is BirBinOp.Ge
+    assert es.lookup_at(0, 5) is Option.Some(CheckState.Miss)
+    assert es.lookup_at(0, 9) is Option.Some(CheckState.Full { arm }) && arm.site == 77 && arm.op is BirBinOp.Eq
+    assert es.lookup_at(0, 11) is Option.Some(CheckState.Miss)
+    // Dense 512-check block runs cleanly in O(n).
+    let dops: Vec<BirOp> = [BirOp.Const { dst: 3, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 } }]
+    for i in 0u64..512u64 {
+        dops.push(BirOp.Binary { dst: 2, operand_ty: 0, op: if (i & 1u64) == 0u64 { BirBinOp.Eq } else { BirBinOp.Ne }, lhs: 0, rhs: 1 })
+        dops.push(BirOp.TestCheck { site: 3, ok: 2 })
+    }
+    let df2 = cg_fn(0, 0, [0, 0, 1, 0], [cg_inst(o.clone()) for o in dops])
+    let ds = scan_checks_rows(df2, dops)
+    assert ds.lookup_at(0, 2) is Option.Some(CheckState.Full { arm }) && arm.op is BirBinOp.Eq
+    assert ds.lookup_at(0, 1024) is Option.Some(CheckState.Full { arm }) && arm.op is BirBinOp.Ne
+}
+
+/// A type past the table, or a nominal row this module lacks, answers "owns nothing" without a panic
+/// and without caching that miss: a later pass that populates the rows must still be able to ask.
+test "owns_buf survives an out-of-range type and never caches a missing nominal row" {
+    let m: BirModule = empty_module()
+    m.types = [BirTypeNode.Struct { def: 7 }, BirTypeNode.Str]
+    let memo: AbiMemo = abi_memo(m)
+    assert !owns_buf(m, 0, mut memo)
+    assert memo.owns_buf.get(0) is MemoCell.Unseen
+    assert !owns_buf(m, 99, mut memo)
+    assert owns_buf(m, 1, mut memo)
+    assert !holds_inline_str(m, 0, mut memo)
+}
+
+/// A run with nothing left is no niche: skipping as many values as the run holds answers none, so an
+/// enum wrapping an exhausted one falls back to a tag instead of claiming a live value as its own.
+test "niche_skip refuses an exhausted run, and a wrapper over one is a tagged enum" {
+    assert niche_skip(Niche { scalar: BirScalar.U8, first: 3, count: 1 }, 1) is Option.None
+    assert niche_skip(Niche { scalar: BirScalar.U8, first: 255, count: 1 }, 1) is Option.None
+    match niche_skip(Niche { scalar: BirScalar.U8, first: 3, count: 2 }, 1) {
+        Option.Some(n) => assert n.first == 4 && n.count == 1
+        Option.None => assert false
+    }
+    let m: BirModule = empty_module()
+    m.refs = [cg_layout_ref(1), cg_layout_ref(2)]
+    m.types = [BirTypeNode.Scalar { scalar: BirScalar.U8 }, BirTypeNode.Enum { def: 0 }, BirTypeNode.Enum { def: 1 }]
+    m.enums = [
+        BirEnumDef { def: 0, variants: [cg_variant("A", []), BirVariantDef { name: "B", fields: [BirField { name: "v", ty: 0, align: 0 }], field_ranges: [Option.Some(WrappingRange { start: 0, end: 254 })] }], group: Vec.new() },
+        BirEnumDef { def: 1, variants: [cg_variant("Only", [BirField { name: "x", ty: 1, align: 0 }])], group: Vec.new() },
+    ]
+    m.enum_order = [0, 1]
+    let memo: AbiMemo = abi_memo(m)
+    let inner = enum_layout(m, mut memo, 0) ?? fail std.Malformed { at: 0 }
+    assert layout_is_niche(inner) && inner.total.size == 1
+    let wrapped = enum_layout(m, mut memo, 1) ?? fail std.Malformed { at: 1 }
+    assert wrapped.encoding is EnumEncoding.Tagged
+}
+
+/// Density answers false for a type the table does not hold and for a type that holds itself, in
+/// bounded stack: the layout walk's visiting phase ends the cycle, never an unbounded recursion.
+test "dense_layout answers false for an out-of-range type and a cyclic array without recursing away" {
+    let m: BirModule = empty_module()
+    m.types = [BirTypeNode.Array { elem: 0, len: 1 }]
+    let memo: AbiMemo = abi_memo(m)
+    assert !dense_layout(m, mut memo, 0)
+    assert !dense_layout(m, mut memo, 5)
+    let ok: BirModule = empty_module()
+    ok.types = [BirTypeNode.Scalar { scalar: BirScalar.U64 }, BirTypeNode.Array { elem: 0, len: 2 }]
+    let okmemo: AbiMemo = abi_memo(ok)
+    assert dense_layout(ok, mut okmemo, 1)
+}
+
+/// `@align(16) enum Never16 {}` is spelled `{}` (natural alignment 1) by LLVM, so a struct holding
+/// one needs the explicit 15-byte pad and the aligner for LLVM's `%S` to match Blood's bytes.
+test "an uninhabited @align enum field emits its explicit pad and aligner" {
+    let m: BirModule = empty_module()
+    m.refs = [cg_layout_ref(1), cg_layout_ref(2)]
+    m.types = [BirTypeNode.Scalar { scalar: BirScalar.U8 }, BirTypeNode.Enum { def: 0 }, BirTypeNode.Struct { def: 1 }]
+    m.enums = [BirEnumDef { def: 0, variants: [], group: Vec.new(), align: 16 }]
+    m.enum_order = [0]
+    m.structs = [BirStructDef { def: 1, fields: [BirField { name: "a", ty: 0, align: 0 }, BirField { name: "n", ty: 1, align: 0 }, BirField { name: "b", ty: 0, align: 0 }], field_ranges: [Option.None, Option.None, Option.None], repr: BirRepr.C { nopad: false } }]
+    m.struct_order = [1]
+    let memo: AbiMemo = abi_memo(m)
+    let never = type_layout(m, mut memo, 1) ?? fail std.Malformed { at: 1 }
+    assert never.size == 0 && never.align == 16
+    let plan = struct_plan(m, mut memo, 1) ?? fail std.Malformed { at: 2 }
+    assert plan.offsets == [0u64, 16, 16]
+    assert plan.pads == [0u64, 15, 0]
+    assert plan.aligner
+    let total = type_layout(m, mut memo, 2) ?? fail std.Malformed { at: 2 }
+    assert total.size == 32 && total.align == 16
+    assert field_slot(m, mut memo, 2, 2) == 3
+
+    // An array of the uninhabited enum is a zero-sized aggregate whose LLVM carrier (`[2 x {}]`)
+    // keeps alignment 1, so a field of it still needs the pad the enum field itself needs, and the
+    // member index still steps past it. The tuple spells the enum's aligner itself
+    // (`{ {}, [0 x <16 x i8>] }`), so its LLVM carrier is 16 and the whole needs no aligner.
+    m.refs.push(cg_layout_ref(3))
+    m.types.push(BirTypeNode.Array { elem: 1, len: 2 })
+    m.types.push(BirTypeNode.Tuple { items: [1] })
+    m.types.push(BirTypeNode.Struct { def: 2 })
+    m.structs.push(BirStructDef { def: 2, fields: [BirField { name: "a", ty: 0, align: 0 }, BirField { name: "arr", ty: 3, align: 0 }, BirField { name: "tup", ty: 4, align: 0 }, BirField { name: "b", ty: 0, align: 0 }], field_ranges: [Option.None, Option.None, Option.None, Option.None], repr: BirRepr.C { nopad: false } })
+    m.struct_order.push(2)
+    let memo2: AbiMemo = abi_memo(m)
+    let arr = type_layout(m, mut memo2, 3) ?? fail std.Malformed { at: 3 }
+    assert arr.size == 0 && arr.align == 16
+    let tup = type_layout(m, mut memo2, 4) ?? fail std.Malformed { at: 4 }
+    assert tup.size == 0 && tup.align == 16
+    let nested = struct_plan(m, mut memo2, 2) ?? fail std.Malformed { at: 3 }
+    assert nested.offsets == [0u64, 16, 16, 16]
+    assert nested.pads == [0u64, 15, 0, 0]
+    assert !nested.aligner
+    let nested_total = type_layout(m, mut memo2, 5) ?? fail std.Malformed { at: 5 }
+    assert nested_total.size == 32 && nested_total.align == 16
+    assert field_slot(m, mut memo2, 5, 1) == 2 && field_slot(m, mut memo2, 5, 3) == 4
+}
+
+/// `(u8, [Never16; 0], u64)`: the zero-length array's LLVM carrier is 1 but Blood aligns it to 16,
+/// so LLVM spells the explicit 15-byte pad, and the tuple's own aligner raises the whole to 16.
+/// Its field GEP steps past the pad, and its `const`/`alloca` size is the plan's 32 bytes.
+test "a tuple holding a zero-length aligned-ZST array emits its pad and tail aligner" {
+    let m: BirModule = empty_module()
+    m.refs = [cg_layout_ref(1), cg_layout_ref(2)]
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },
+        BirTypeNode.Enum { def: 0 },
+        BirTypeNode.Array { elem: 1, len: 0 },
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Tuple { items: [0, 2, 3] },
+    ]
+    m.enums = [BirEnumDef { def: 0, variants: [], group: Vec.new(), align: 16 }]
+    m.enum_order = [0]
+    let memo: AbiMemo = abi_memo(m)
+    let plan = plan_layout(m, mut memo, [0u32, 2, 3], [], 0) ?? fail std.Malformed { at: 4 }
+    assert plan.offsets == [0u64, 16, 16]
+    assert plan.pads == [0u64, 15, 0]
+    assert plan.aligner && plan.total.size == 32 && plan.total.align == 16
+    let whole = type_layout(m, mut memo, 4) ?? fail std.Malformed { at: 4 }
+    assert whole.size == 32 && whole.align == 16
+    assert field_slot(m, mut memo, 4, 2) == 3
+}
+
+/// The dense table is exactly the module's own refs, never a heuristic guess: a def inside them
+/// answers from `rows` in one index, a sparse hash id near `u32.MAX` costs one map row in `extra`,
+/// and two functions sharing a def keep the first row in both.
+test "fn_index covers the module's refs densely and answers a sparse def in constant memory" {
+    let m: BirModule = empty_module()
+    m.refs = [cg_layout_ref(1), cg_layout_ref(2)]
+    let body: Vec<BirInst> = [cg_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })]
+    m.functions.push(BirFunctionEntry { def: 0, function: cg_fn(0, 0, [0], body.clone()) })
+    m.functions.push(BirFunctionEntry { def: 0, function: cg_fn(1, 0, [0], body.clone()) })
+    m.functions.push(BirFunctionEntry { def: 1, function: cg_fn(2, 0, [0], body.clone()) })
+    // Past the refs: a sparse id no table could afford a slot for, answered from `extra`.
+    m.functions.push(BirFunctionEntry { def: std.u32.MAX, function: cg_fn(3, 0, [0], body.clone()) })
+    let index = fn_index(m)
+    assert index.rows.len() <= m.refs.len()
+    assert fn_row(index, 0) == Option.Some(0u64)
+    assert fn_row(index, 1) == Option.Some(2u64)
+    assert fn_row(index, std.u32.MAX) == Option.Some(3u64)
+    assert fn_row(index, 2) is Option.None && fn_row(index, 7) is Option.None
+}
+
+test "single-field scalar newtypes and @repr(transparent) wrappers cross fastcc in registers" {
+    let m: BirModule = empty_module()
+    for i in 0..12 { m.refs.push(cg_layout_ref(i + 1)) }
+    // 0..6: scalars u8, i16, u32, i32, f32, u64, f64
+    // 7..12: default single-field newtypes over u8, i16, u32, f32, u64, f64
+    // 13: nested wrapper Outer { inner: Id32 }
+    // 14..16: @repr(transparent) single-field wrappers over u64, i32, f32
+    // 17: Pair { x: f64, y: f64 }, 18: @repr(transparent) WrapPair { p: Pair }
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },
+        BirTypeNode.Scalar { scalar: BirScalar.I16 },
+        BirTypeNode.Scalar { scalar: BirScalar.U32 },
+        BirTypeNode.Scalar { scalar: BirScalar.I32 },
+        BirTypeNode.Scalar { scalar: BirScalar.F32 },
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Scalar { scalar: BirScalar.F64 },
+        BirTypeNode.Struct { def: 0 },
+        BirTypeNode.Struct { def: 1 },
+        BirTypeNode.Struct { def: 2 },
+        BirTypeNode.Struct { def: 3 },
+        BirTypeNode.Struct { def: 4 },
+        BirTypeNode.Struct { def: 5 },
+        BirTypeNode.Struct { def: 6 },
+        BirTypeNode.Struct { def: 7 },
+        BirTypeNode.Struct { def: 8 },
+        BirTypeNode.Struct { def: 9 },
+        BirTypeNode.Struct { def: 10 },
+        BirTypeNode.Struct { def: 11 },
+    ]
+    m.structs = [
+        BirStructDef { def: 0, fields: cg_one("raw", 0), field_ranges: [Option.None] },
+        BirStructDef { def: 1, fields: cg_one("raw", 1), field_ranges: [Option.None] },
+        BirStructDef { def: 2, fields: cg_one("raw", 2), field_ranges: [Option.None] },
+        BirStructDef { def: 3, fields: cg_one("raw", 4), field_ranges: [Option.None] },
+        BirStructDef { def: 4, fields: cg_one("raw", 5), field_ranges: [Option.None] },
+        BirStructDef { def: 5, fields: cg_one("raw", 6), field_ranges: [Option.None] },
+        BirStructDef { def: 6, fields: cg_one("inner", 9), field_ranges: [Option.None] },
+        BirStructDef { def: 7, fields: cg_one("addr", 5), field_ranges: [Option.None], repr: BirRepr.Transparent },
+        BirStructDef { def: 8, fields: cg_one("raw", 3), field_ranges: [Option.None], repr: BirRepr.Transparent },
+        BirStructDef { def: 9, fields: cg_one("value", 4), field_ranges: [Option.None], repr: BirRepr.Transparent },
+        BirStructDef { def: 10, fields: [BirField { name: "x", ty: 6, align: 0 }, BirField { name: "y", ty: 6, align: 0 }], field_ranges: [Option.None, Option.None] },
+        BirStructDef { def: 11, fields: cg_one("p", 17), field_ranges: [Option.None], repr: BirRepr.Transparent },
+    ]
+    m.struct_order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    let cases: Vec<(u32, BirScalar)> = [
+        (7u32, BirScalar.U8), (8u32, BirScalar.I16), (9u32, BirScalar.U32),
+        (10u32, BirScalar.F32), (11u32, BirScalar.U64), (12u32, BirScalar.F64),
+        (13u32, BirScalar.U32), (14u32, BirScalar.U64), (15u32, BirScalar.I32),
+        (16u32, BirScalar.F32),
+    ]
+    for w in [PtrWidth.B64, PtrWidth.B32] {
+        let memo: AbiMemo = abi_memo_at(m, w)
+        for c in cases {
+            let (ty, scalar): (u32, BirScalar) = c
+            assert register_words(m, mut memo, ty) == Option<AbiValue>.Some(AbiValue.Scalar { scalar })
+            assert return_abi(m, mut memo, ty) == RetAbi.Scalar { value: AbiValue.Scalar { scalar } }
+            assert param_abi(m, mut memo, ty, ParamConvention.Move) == ParamAbi.Scalar { value: AbiValue.Scalar { scalar } }
+            assert param_abi(m, mut memo, ty, ParamConvention.Read) is ParamAbi.RefPtr
+            assert for_signature(m, mut memo, [(ty, ParamConvention.Move)], ty, false).ret == RetAbi.Scalar { value: AbiValue.Scalar { scalar } }
+        }
+        assert return_abi(m, mut memo, 18) == RetAbi.Scalar { value: AbiValue.Words { lanes: [WordClass.Double, WordClass.Double] } }
+        assert param_abi(m, mut memo, 18, ParamConvention.Move) == ParamAbi.Scalar { value: AbiValue.Words { lanes: [WordClass.Double, WordClass.Double] } }
+    }
+}
+
+test "dense 8, 16, and 24-byte aggregates with alignment 1, 2, or 4 cross in register words" {
+    let m: BirModule = empty_module()
+    for i in 0..10 { m.refs.push(cg_layout_ref(i + 1)) }
+    // 0: u8, 1: u16, 2: u32, 3: f32
+    // 4: [u8; 8], 5: [u16; 4], 6: [u32; 4], 7: [u32; 6], 8: [f32; 4], 9: (u32, u32)
+    // 10: [u32; 8], 11: [u32; 1], 12: [u8; 24]
+    // 13..21: structs defs 0..8
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },
+        BirTypeNode.Scalar { scalar: BirScalar.U16 },
+        BirTypeNode.Scalar { scalar: BirScalar.U32 },
+        BirTypeNode.Scalar { scalar: BirScalar.F32 },
+        BirTypeNode.Array { elem: 0, len: 8 },
+        BirTypeNode.Array { elem: 1, len: 4 },
+        BirTypeNode.Array { elem: 2, len: 4 },
+        BirTypeNode.Array { elem: 2, len: 6 },
+        BirTypeNode.Array { elem: 3, len: 4 },
+        BirTypeNode.Tuple { items: [2, 2] },
+        BirTypeNode.Array { elem: 2, len: 8 },
+        BirTypeNode.Array { elem: 2, len: 1 },
+        BirTypeNode.Array { elem: 0, len: 24 },
+        BirTypeNode.Struct { def: 0 },
+        BirTypeNode.Struct { def: 1 },
+        BirTypeNode.Struct { def: 2 },
+        BirTypeNode.Struct { def: 3 },
+        BirTypeNode.Struct { def: 4 },
+        BirTypeNode.Struct { def: 5 },
+        BirTypeNode.Struct { def: 6 },
+        BirTypeNode.Struct { def: 7 },
+        BirTypeNode.Struct { def: 8 },
+    ]
+    let nr2: Vec<Option<WrappingRange>> = [Option.None, Option.None]
+    let nr4: Vec<Option<WrappingRange>> = [Option.None, Option.None, Option.None, Option.None]
+    let f_u32_2: Vec<BirField> = [BirField { name: "a", ty: 2, align: 0 }, BirField { name: "b", ty: 2, align: 0 }]
+    m.structs = [
+        BirStructDef { def: 0, fields: f_u32_2.clone(), field_ranges: nr2.clone() },
+        BirStructDef { def: 1, fields: [BirField { name: "a", ty: 3, align: 0 }, BirField { name: "b", ty: 3, align: 0 }], field_ranges: nr2.clone() },
+        BirStructDef { def: 2, fields: [BirField { name: "a", ty: 3, align: 0 }, BirField { name: "b", ty: 2, align: 0 }], field_ranges: nr2.clone() },
+        BirStructDef { def: 3, fields: [BirField { name: "a", ty: 2, align: 0 }, BirField { name: "b", ty: 3, align: 0 }], field_ranges: nr2.clone() },
+        BirStructDef { def: 4, fields: [BirField { name: "a", ty: 0, align: 0 }, BirField { name: "b", ty: 2, align: 0 }], field_ranges: nr2.clone() },
+        BirStructDef { def: 5, fields: f_u32_2, field_ranges: nr2.clone(), repr: BirRepr.C { nopad: false } },
+        BirStructDef { def: 6, fields: [BirField { name: "a", ty: 2, align: 0 }, BirField { name: "b", ty: 2, align: 0 }, BirField { name: "c", ty: 2, align: 0 }, BirField { name: "d", ty: 2, align: 0 }], field_ranges: nr4.clone(), align: 16 },
+        BirStructDef { def: 7, fields: [BirField { name: "a", ty: 0, align: 0 }, BirField { name: "b", ty: 0, align: 0 }], field_ranges: nr2 },
+        BirStructDef { def: 8, fields: [BirField { name: "a", ty: 0, align: 0 }, BirField { name: "b", ty: 0, align: 0 }, BirField { name: "c", ty: 0, align: 0 }, BirField { name: "d", ty: 0, align: 0 }], field_ranges: nr4 },
+    ]
+    m.struct_order = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    for w in [PtrWidth.B64, PtrWidth.B32] {
+        let memo: AbiMemo = abi_memo_at(m, w)
+        for ty in [13u32, 15u32, 16u32, 4u32, 5u32, 9u32] {
+            let want = AbiValue.Words { lanes: [WordClass.Int] }
+            assert register_words(m, mut memo, ty) == Option<AbiValue>.Some(want.clone())
+            assert return_abi(m, mut memo, ty) == RetAbi.Scalar { value: want.clone() }
+            assert param_abi(m, mut memo, ty, ParamConvention.Move) == ParamAbi.Scalar { value: want }
+            assert param_abi(m, mut memo, ty, ParamConvention.Read) is ParamAbi.RefPtr
+        }
+        assert param_abi(m, mut memo, 13, ParamConvention.Read) == ParamAbi.RefPtr { align: 4, access: RefAccess.Read, size: 8 }
+        assert register_words(m, mut memo, 14) == Option<AbiValue>.Some(AbiValue.Words { lanes: [WordClass.FloatPair] })
+        assert return_abi(m, mut memo, 14) == RetAbi.Scalar { value: AbiValue.Words { lanes: [WordClass.FloatPair] } }
+        assert param_abi(m, mut memo, 14, ParamConvention.Move) == ParamAbi.Scalar { value: AbiValue.Words { lanes: [WordClass.FloatPair] } }
+        assert register_words(m, mut memo, 6) == Option<AbiValue>.Some(AbiValue.Words { lanes: [WordClass.Int, WordClass.Int] })
+        assert register_words(m, mut memo, 7) == Option<AbiValue>.Some(AbiValue.Words { lanes: [WordClass.Int, WordClass.Int, WordClass.Int] })
+        assert register_words(m, mut memo, 12) == Option<AbiValue>.Some(AbiValue.Words { lanes: [WordClass.Int, WordClass.Int, WordClass.Int] })
+        assert register_words(m, mut memo, 8) == Option<AbiValue>.Some(AbiValue.Words { lanes: [WordClass.FloatPair, WordClass.FloatPair] })
+        for ty in [17u32, 10u32, 18u32, 19u32, 20u32, 11u32, 21u32] {
+            assert register_words(m, mut memo, ty) is Option.None
+            assert return_abi(m, mut memo, ty) is RetAbi.Sret
+            assert param_abi(m, mut memo, ty, ParamConvention.Move) is ParamAbi.AggregateByMovePtr
+        }
+    }
+}
+
+test "C-repr, aligned, bool, oversized transparent, multi-field sub-word, and B32 view arrays keep sret" {
+    let m: BirModule = empty_module()
+    for i in 0..9 { m.refs.push(cg_layout_ref(i + 1)) }
+    // 0: u8, 1: u32, 2: u64, 3: bool, 4: [u64; 4], 5: view u64, 6: [view u64; 1], 7: [u32; 1]
+    // 8..16: structs defs 0..8
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },
+        BirTypeNode.Scalar { scalar: BirScalar.U32 },
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Bool,
+        BirTypeNode.Array { elem: 2, len: 4 },
+        BirTypeNode.View { elem: 2 },
+        BirTypeNode.Array { elem: 5, len: 1 },
+        BirTypeNode.Array { elem: 1, len: 1 },
+        BirTypeNode.Struct { def: 0 },
+        BirTypeNode.Struct { def: 1 },
+        BirTypeNode.Struct { def: 2 },
+        BirTypeNode.Struct { def: 3 },
+        BirTypeNode.Struct { def: 4 },
+        BirTypeNode.Struct { def: 5 },
+        BirTypeNode.Struct { def: 6 },
+        BirTypeNode.Struct { def: 7 },
+        BirTypeNode.Struct { def: 8 },
+    ]
+    m.structs = [
+        BirStructDef { def: 0, fields: cg_one("raw", 1), field_ranges: [Option.None], repr: BirRepr.C { nopad: false } },
+        BirStructDef { def: 1, fields: cg_one("raw", 2), field_ranges: [Option.None], repr: BirRepr.C { nopad: false } },
+        BirStructDef { def: 2, fields: cg_one("raw", 1), field_ranges: [Option.None], align: 8 },
+        BirStructDef { def: 3, fields: [BirField { name: "raw", ty: 1, align: 8 }], field_ranges: [Option.None] },
+        BirStructDef { def: 4, fields: [BirField { name: "raw", ty: 1, align: 4 }], field_ranges: [Option.None] },
+        BirStructDef { def: 5, fields: cg_one("b", 3), field_ranges: [Option.None] },
+        BirStructDef { def: 6, fields: cg_one("xs", 4), field_ranges: [Option.None], repr: BirRepr.Transparent },
+        BirStructDef { def: 7, fields: cg_one("raw", 2), field_ranges: [Option.None], repr: BirRepr.TargetInt { kind: CTargetIntKind.Long, signed: false } },
+        BirStructDef { def: 8, fields: [BirField { name: "a", ty: 0, align: 0 }, BirField { name: "b", ty: 0, align: 0 }], field_ranges: [Option.None, Option.None] },
+    ]
+    m.struct_order = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    let memo64: AbiMemo = abi_memo(m)
+    for ty in [7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32] {
+        assert register_words(m, mut memo64, ty) is Option.None
+        assert return_abi(m, mut memo64, ty) is RetAbi.Sret
+        assert param_abi(m, mut memo64, ty, ParamConvention.Move) is ParamAbi.AggregateByMovePtr
+    }
+    let memo32: AbiMemo = abi_memo_at(m, PtrWidth.B32)
+    assert register_words(m, mut memo32, 6) is Option.None
+    assert return_abi(m, mut memo32, 6) is RetAbi.Sret
+}
+
+test "reads_by_value_in matches reads_by_value across primitives, wrappers, depth cap, cycles, enums, and wide modules" {
+    let empty: BirModule = empty_module()
+    let ememo: AbiMemo = abi_memo(empty)
+    assert !reads_by_value_in(empty, mut ememo, 0u32)
+    assert !reads_by_value_in(empty, mut ememo, std.u32.MAX)
+    assert LazyBuf.len(ememo.reads_by_value) == 0
+
+    let m: BirModule = empty_module()
+    // 0..=11: primitives (Unit, Bool, scalars)
+    m.types.push(BirTypeNode.Unit)
+    m.types.push(BirTypeNode.Bool)
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U8 })
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.I8 })
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U16 })
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.I16 })
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U32 })
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.I32 })
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U64 })
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.I64 })
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.F32 })
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.F64 })
+    let u64_ty = 8u32
+    // 12..=22: non-nominal, non-primitive types (including borrows)
+    m.types.push(BirTypeNode.Str)
+    m.types.push(BirTypeNode.Slice { elem: u64_ty })
+    m.types.push(BirTypeNode.Buf { elem: u64_ty })
+    m.types.push(BirTypeNode.Tuple { items: [u64_ty] })
+    m.types.push(BirTypeNode.Array { elem: u64_ty, len: 1u32 })
+    m.types.push(BirTypeNode.Simd { lane: BirScalar.U32, width: 4u32 })
+    let view_u64 = m.types.len().to_u32()
+    m.types.push(BirTypeNode.View { elem: u64_ty })
+    let mut_u64 = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Mut { elem: u64_ty })
+    m.types.push(BirTypeNode.Fn { params: [], ret: 0u32 })
+    m.types.push(BirTypeNode.Closure { params: [], ret: 0u32, forwards_fails: false })
+    m.types.push(BirTypeNode.RuntimeCell { kind: RuntimeCellKind.Shared, elem: u64_ty })
+
+    // Non-contiguous def ids to prove lookup does not assume `def` indexes `m.structs`/`m.enums`.
+    let next_def = 100u32
+    // Explicit-Copy scalar newtype (Default) and Transparent
+    let d_copy_u64 = next_def; next_def += 3u32
+    m.structs.push(BirStructDef { def: d_copy_u64, fields: cg_one("v", u64_ty), field_ranges: [Option.None], copy: true })
+    let t_copy_u64 = m.types.len().to_u32(); m.types.push(BirTypeNode.Struct { def: d_copy_u64 })
+
+    let d_copy_trans = next_def; next_def += 3u32
+    m.structs.push(BirStructDef { def: d_copy_trans, fields: cg_one("v", 2u32), field_ranges: [Option.None], repr: BirRepr.Transparent, copy: true })
+    let t_copy_trans = m.types.len().to_u32(); m.types.push(BirTypeNode.Struct { def: d_copy_trans })
+
+    // Non-Copy scalar newtype
+    let d_nocopy = next_def; next_def += 3u32
+    m.structs.push(BirStructDef { def: d_nocopy, fields: cg_one("v", u64_ty), field_ranges: [Option.None], copy: false })
+    let t_nocopy = m.types.len().to_u32(); m.types.push(BirTypeNode.Struct { def: d_nocopy })
+
+    // Disqualified Copy structs: linear, interior_mut, repr(C), Union, TargetInt, struct align, field align, empty, 2 fields, borrow/mut/str/bool/unit/OOB field
+    let bad_structs: Vec<BirStructDef> = [
+        BirStructDef { def: next_def, fields: cg_one("v", u64_ty), field_ranges: [Option.None], linear: true, copy: true },
+        BirStructDef { def: next_def + 1u32, fields: cg_one("v", u64_ty), field_ranges: [Option.None], interior_mut: true, copy: true },
+        BirStructDef { def: next_def + 2u32, fields: cg_one("v", u64_ty), field_ranges: [Option.None], repr: BirRepr.C { nopad: false }, copy: true },
+        BirStructDef { def: next_def + 3u32, fields: cg_one("v", u64_ty), field_ranges: [Option.None], repr: BirRepr.Union, copy: true },
+        BirStructDef { def: next_def + 4u32, fields: cg_one("v", u64_ty), field_ranges: [Option.None], repr: BirRepr.TargetInt { kind: CTargetIntKind.Long, signed: false }, copy: true },
+        BirStructDef { def: next_def + 5u32, fields: cg_one("v", u64_ty), field_ranges: [Option.None], align: 8u32, copy: true },
+        BirStructDef { def: next_def + 6u32, fields: [BirField { name: "v", ty: u64_ty, align: 8u32 }], field_ranges: [Option.None], copy: true },
+        BirStructDef { def: next_def + 7u32, fields: [], field_ranges: [], copy: true },
+        BirStructDef { def: next_def + 8u32, fields: [BirField { name: "a", ty: u64_ty, align: 0u32 }, BirField { name: "b", ty: u64_ty, align: 0u32 }], field_ranges: [Option.None, Option.None], copy: true },
+        BirStructDef { def: next_def + 9u32, fields: cg_one("r", view_u64), field_ranges: [Option.None], copy: true },
+        BirStructDef { def: next_def + 10u32, fields: cg_one("r", mut_u64), field_ranges: [Option.None], copy: true },
+        BirStructDef { def: next_def + 11u32, fields: cg_one("s", 12u32), field_ranges: [Option.None], copy: true },
+        BirStructDef { def: next_def + 12u32, fields: cg_one("b", 1u32), field_ranges: [Option.None], copy: true },
+        BirStructDef { def: next_def + 13u32, fields: cg_one("u", 0u32), field_ranges: [Option.None], copy: true },
+        BirStructDef { def: next_def + 14u32, fields: cg_one("x", 999999u32), field_ranges: [Option.None], copy: true },
+    ]
+    for s in bad_structs {
+        let d = s.def
+        m.structs.push(s.clone())
+        m.types.push(BirTypeNode.Struct { def: d })
+    }
+    next_def += 20u32
+
+    // Copy wrapper around a non-Copy wrapper -> false
+    let d_wrap_nocopy = next_def; next_def += 3u32
+    m.structs.push(BirStructDef { def: d_wrap_nocopy, fields: cg_one("v", t_nocopy), field_ranges: [Option.None], copy: true })
+    m.types.push(BirTypeNode.Struct { def: d_wrap_nocopy })
+
+    // Missing struct def -> false
+    m.types.push(BirTypeNode.Struct { def: 77777u32 })
+
+    // Duplicate struct def: first row is Copy scalar, second is non-Copy; first wins (matching `reads_by_value`).
+    let d_dup_s = next_def; next_def += 3u32
+    m.structs.push(BirStructDef { def: d_dup_s, fields: cg_one("v", u64_ty), field_ranges: [Option.None], copy: true })
+    m.structs.push(BirStructDef { def: d_dup_s, fields: cg_one("v", 12u32), field_ranges: [Option.None], copy: false })
+    let t_dup_s = m.types.len().to_u32(); m.types.push(BirTypeNode.Struct { def: d_dup_s })
+
+    // Nested Copy wrapper chain: chain[0] wraps u64 (depth 0), ..., chain[16] (depth 16 -> true), chain[17..=18] (depth 17..=18 -> false).
+    let chain_tys: Vec<u32> = []
+    let inner_ty = u64_ty
+    for k: u32 in 0u32..19u32 {
+        let d = next_def + k
+        m.structs.push(BirStructDef { def: d, fields: cg_one("v", inner_ty), field_ranges: [Option.None], copy: true })
+        let tid = m.types.len().to_u32()
+        m.types.push(BirTypeNode.Struct { def: d })
+        chain_tys.push(tid)
+        inner_ty = tid
+    }
+    next_def += 25u32
+
+    // Self-cyclic Copy struct (A -> A) and mutually cyclic Copy structs (B -> C -> B)
+    let d_self = next_def; next_def += 1u32
+    let t_self = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Struct { def: d_self })
+    m.structs.push(BirStructDef { def: d_self, fields: cg_one("a", t_self), field_ranges: [Option.None], copy: true })
+
+    let d_b = next_def; let d_c = next_def + 1u32; next_def += 5u32
+    let t_b = m.types.len().to_u32(); m.types.push(BirTypeNode.Struct { def: d_b })
+    let t_c = m.types.len().to_u32(); m.types.push(BirTypeNode.Struct { def: d_c })
+    m.structs.push(BirStructDef { def: d_b, fields: cg_one("c", t_c), field_ranges: [Option.None], copy: true })
+    m.structs.push(BirStructDef { def: d_c, fields: cg_one("b", t_b), field_ranges: [Option.None], copy: true })
+
+    // Enums: fieldless Copy (Default, Tag U8, Tag I8), Copy struct wrapping fieldless enum (false),
+    // non-Copy, linear, empty, align != 0, non-empty group, payload variant, repr(C), Tag F32, overflowing Tag I8, missing def, duplicate def.
+    let two_unit: Vec<BirVariantDef> = [cg_variant("A", []), cg_variant("B", [])]
+    let d_e_ok = next_def; next_def += 2u32
+    m.enums.push(BirEnumDef { def: d_e_ok, variants: two_unit.clone(), group: [], copy: true })
+    let t_e_ok = m.types.len().to_u32(); m.types.push(BirTypeNode.Enum { def: d_e_ok })
+
+    let d_e_u8 = next_def; next_def += 2u32
+    m.enums.push(BirEnumDef { def: d_e_u8, variants: two_unit.clone(), group: [], repr: BirRepr.Tag { tag: BirScalar.U8 }, copy: true })
+    let t_e_u8 = m.types.len().to_u32(); m.types.push(BirTypeNode.Enum { def: d_e_u8 })
+
+    let d_wrap_enum = next_def; next_def += 2u32
+    m.structs.push(BirStructDef { def: d_wrap_enum, fields: cg_one("e", t_e_ok), field_ranges: [Option.None], copy: true })
+    m.types.push(BirTypeNode.Struct { def: d_wrap_enum })
+
+    let vs_129: Vec<BirVariantDef> = [cg_variant("V$i", []) for i in 0..129]
+    let bad_enums: Vec<BirEnumDef> = [
+        BirEnumDef { def: next_def, variants: two_unit.clone(), group: [], copy: false },
+        BirEnumDef { def: next_def + 1u32, variants: two_unit.clone(), group: [], linear: true, copy: true },
+        BirEnumDef { def: next_def + 2u32, variants: [], group: [], copy: true },
+        BirEnumDef { def: next_def + 3u32, variants: two_unit.clone(), group: [], align: 4u32, copy: true },
+        BirEnumDef { def: next_def + 4u32, variants: two_unit.clone(), group: [d_e_ok], copy: true },
+        BirEnumDef { def: next_def + 5u32, variants: [cg_variant("A", []), cg_variant("B", cg_one("x", u64_ty))], group: [], copy: true },
+        BirEnumDef { def: next_def + 6u32, variants: two_unit.clone(), group: [], repr: BirRepr.C { nopad: false }, copy: true },
+        BirEnumDef { def: next_def + 7u32, variants: two_unit.clone(), group: [], repr: BirRepr.Tag { tag: BirScalar.F32 }, copy: true },
+        BirEnumDef { def: next_def + 8u32, variants: vs_129, group: [], repr: BirRepr.Tag { tag: BirScalar.I8 }, copy: true },
+    ]
+    for e in bad_enums {
+        let d = e.def
+        m.enums.push(e.clone())
+        m.types.push(BirTypeNode.Enum { def: d })
+    }
+    next_def += 15u32
+    m.types.push(BirTypeNode.Enum { def: 88888u32 })
+
+    let d_dup_e = next_def; next_def += 2u32
+    m.enums.push(BirEnumDef { def: d_dup_e, variants: two_unit.clone(), group: [], copy: false })
+    m.enums.push(BirEnumDef { def: d_dup_e, variants: two_unit, group: [], copy: true })
+    let t_dup_e = m.types.len().to_u32(); m.types.push(BirTypeNode.Enum { def: d_dup_e })
+
+    // Wide tail: 250 structs and 250 enums (mix of Copy and non-Copy, plus a 100-variant fieldless enum).
+    for i: u32 in 0u32..250u32 {
+        let ds = next_def + i * 2u32
+        let de = ds + 1u32
+        m.structs.push(BirStructDef { def: ds, fields: cg_one("v", if i % 3u32 == 0u32 { u64_ty } else { view_u64 }), field_ranges: [Option.None], copy: i % 2u32 == 0u32 })
+        m.types.push(BirTypeNode.Struct { def: ds })
+        let evs: Vec<BirVariantDef> = if i == 200u32 { [cg_variant("W$k", []) for k in 0..100] }
+            else if i % 4u32 == 0u32 { [cg_variant("A", []), cg_variant("B", [])] }
+            else { [cg_variant("A", []), cg_variant("B", cg_one("x", u64_ty))] }
+        m.enums.push(BirEnumDef { def: de, variants: evs, group: [], copy: i % 2u32 == 0u32 })
+        m.types.push(BirTypeNode.Enum { def: de })
+    }
+
+    // Sanity-check key expectations on `reads_by_value`.
+    assert reads_by_value(m, t_copy_u64) && reads_by_value(m, t_copy_trans) && !reads_by_value(m, t_nocopy)
+    assert reads_by_value(m, t_dup_s) && !reads_by_value(m, t_dup_e)
+    assert reads_by_value(m, t_e_ok) && reads_by_value(m, t_e_u8)
+    assert !reads_by_value(m, t_self) && !reads_by_value(m, t_b) && !reads_by_value(m, t_c)
+    assert reads_by_value(m, chain_tys[16]) && !reads_by_value(m, chain_tys[17]) && !reads_by_value(m, chain_tys[18])
+
+    // Primitive/non-nominal queries must not allocate `memo.reads_by_value`.
+    let lazy: Option<AbiMemo> = .None
+    let memo_fwd: AbiMemo = abi_memo(m)
+    for t: u32 in 0u32..23u32 {
+        assert reads_by_value_in(m, mut memo_fwd, t) == reads_by_value(m, t)
+        assert reads_by_value_lazy(m, mut lazy, t) == reads_by_value(m, t)
+    }
+    assert lazy is .None
+    assert LazyBuf.len(memo_fwd.reads_by_value) == 0
+
+    // Forward pass (cold), then repeated warm passes.
+    let nt = m.types.len().to_u32()
+    for t: u32 in 0u32..nt {
+        assert reads_by_value_in(m, mut memo_fwd, t) == reads_by_value(m, t)
+        assert reads_by_value_lazy(m, mut lazy, t) == reads_by_value(m, t)
+    }
+    assert lazy is .Some(saved) && LazyBuf.len(saved.reads_by_value) == m.types.len()
+    assert LazyBuf.len(memo_fwd.reads_by_value) == m.types.len()
+    for _pass: u32 in 0u32..3u32 {
+        for t: u32 in 0u32..nt {
+            assert reads_by_value_in(m, mut memo_fwd, t) == reads_by_value(m, t)
+            assert reads_by_value_lazy(m, mut lazy, t) == reads_by_value(m, t)
+        }
+    }
+    // Out-of-bounds indices agree and never panic.
+    assert !reads_by_value_in(m, mut memo_fwd, nt)
+    assert !reads_by_value_in(m, mut memo_fwd, nt + 1u32)
+    assert !reads_by_value_in(m, mut memo_fwd, std.u32.MAX)
+
+    // Reverse pass on a fresh `AbiMemo` (tests depth-18 queried before depth-16 and cycles).
+    let memo_rev: AbiMemo = abi_memo(m)
+    let r = nt
+    while r > 0u32 {
+        r -= 1u32
+        assert reads_by_value_in(m, mut memo_rev, r) == reads_by_value(m, r)
+    }
+    for k in 0..chain_tys.len() {
+        assert reads_by_value_in(m, mut memo_rev, chain_tys[k]) == (k <= 16)
+        assert reads_by_value_in(m, mut memo_fwd, chain_tys[k]) == (k <= 16)
+    }
+
+    // Bounds-safety only: an appended alias referencing an already-indexed def avoids OOB on
+    // `memo_fwd.reads_by_value` and agrees (new struct/enum defs or other table mutations require
+    // a fresh `AbiMemo`).
+    let extra_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Struct { def: d_copy_u64 })
+    assert reads_by_value_in(m, mut memo_fwd, extra_ty)
+    assert reads_by_value_in(m, mut memo_fwd, extra_ty) == reads_by_value(m, extra_ty)
+}
+
+test "abi_memo_at sizes the enum cache to the enum defs, not every ref, and fills it on first use" {
+    let m: BirModule = empty_module()
+    m.refs = [cg_layout_ref(i + 1) for i in 0..64]
+    m.types.push(BirTypeNode.Str)
+    m.types.push(BirTypeNode.Enum { def: 2 })
+    m.enums.push(cg_option(2, 0))
+    m.enum_order.push(2)
+    let memo: AbiMemo = abi_memo(m)
+    assert memo.enum_slots == 3 && memo.enums.len() == 0
+    assert enum_layout(m, mut memo, 40) is Option.None && memo.enums.len() == 0
+    let l = enum_layout(m, mut memo, 2) ?? fail std.Malformed { at: 2 }
+    assert l.total.size == 24 && memo.enums.len() == 3
+    assert memo.enums.get(2) is Memo.Ready
+    assert enum_layout(m, mut memo, 1) is Option.None && memo.enums.get(1) is Memo.Fresh
+    let bare_m: BirModule = empty_module()
+    bare_m.refs = [cg_layout_ref(i + 1) for i in 0..8]
+    let bare: AbiMemo = abi_memo(bare_m)
+    assert bare.enum_slots == 0 && enum_layout(bare_m, mut bare, 0) is Option.None && bare.enums.len() == 0
+}
+
+test "sanitize_glue_label returns a clean label as is and rewrites every other one" {
+    assert sanitize_glue_label("") == ""
+    assert sanitize_glue_label("_") == "" && sanitize_glue_label("___") == "" && sanitize_glue_label("-") == ""
+    assert sanitize_glue_label("Vec") == "Vec" && sanitize_glue_label("Vec_u8") == "Vec_u8" && sanitize_glue_label("a_1_b") == "a_1_b"
+    assert sanitize_glue_label("_Vec") == "Vec" && sanitize_glue_label("Vec_") == "Vec" && sanitize_glue_label("_a_") == "a"
+    assert sanitize_glue_label("a__b") == "a_b" && sanitize_glue_label("Vec<u8>") == "Vec_u8" && sanitize_glue_label("a b  c") == "a_b_c"
+    assert sanitize_glue_label("日本") == "" && sanitize_glue_label("a日b") == "a_b"
+    let forty: str = std.text.repeat("a", 40)
+    assert sanitize_glue_label(forty) == forty
+    assert sanitize_glue_label(std.text.repeat("a", 41)) == forty
+    let near: str = std.text.repeat("a", 38)
+    near.push("_b")
+    assert sanitize_glue_label(near) == near
+    let over: str = std.text.repeat("a", 39)
+    over.push("_b")
+    assert sanitize_glue_label(over) == std.text.repeat("a", 39)
+}
+
+test "glue tags keep the first 32 digits of the full derivation over the key's own bytes" {
+    let data = std.bytes.Bytes.new()
+    data.push_str("S(#N4:leftB)")
+    let full: str = derive_hex64(TYPE_GLUE_DOMAIN, "S(#N4:leftB)")
+    assert full == std.enc.hex_32(std.hash.blake3_derive_key(TYPE_GLUE_DOMAIN, data.view_of()))
+    let tag: str = labeled_glue_tag("S(#N4:leftB)", "Vec<u8>")
+    assert tag.len == 9 + FN_HEX_DIGITS && tag.starts_with("t_Vec_u8_") && full.starts_with(tag[9..tag.len])
+    let bare: str = labeled_glue_tag("S(#N4:leftB)", "__")
+    assert bare.len == 2 + FN_HEX_DIGITS && bare.starts_with("t_") && full.starts_with(bare[2..bare.len])
+}
+
+test "packed default tagged enum shrinks when lower-aligned variants fit after tag" {
+    let m = empty_module()
+    // 0: i64, 1: u32, 2: Node (default), 3: NodeC (@repr(u8)), 4: SameSize (default), 5: RecNode (default + cell)
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.I64 },
+        BirTypeNode.Scalar { scalar: BirScalar.U32 },
+        BirTypeNode.Enum { def: 0u32 },
+        BirTypeNode.Enum { def: 1u32 },
+        BirTypeNode.Enum { def: 2u32 },
+        BirTypeNode.Enum { def: 3u32 },
+    ]
+    m.refs = [
+        BirRef.Layout { id: layout_hash_str("pe_node") },
+        BirRef.Layout { id: layout_hash_str("pe_nodec") },
+        BirRef.Layout { id: layout_hash_str("pe_same") },
+        BirRef.Layout { id: layout_hash_str("pe_rec") },
+    ]
+    let v_lit = BirVariantDef { name: "Lit", fields: [BirField { name: "val", ty: 0u32, align: 0u32 }], field_ranges: [Option.None] }
+    let v_ifpos = BirVariantDef {
+        name: "IfPos",
+        fields: [BirField { name: "c", ty: 1u32, align: 0u32 }, BirField { name: "a", ty: 1u32, align: 0u32 }, BirField { name: "b", ty: 1u32, align: 0u32 }],
+        field_ranges: [Option.None, Option.None, Option.None],
+    }
+    let v_pair = BirVariantDef {
+        name: "Pair",
+        fields: [BirField { name: "a", ty: 1u32, align: 0u32 }, BirField { name: "b", ty: 1u32, align: 0u32 }],
+        field_ranges: [Option.None, Option.None],
+    }
+    let v_rec = BirVariantDef { name: "Rec", fields: [BirField { name: "next", ty: 5u32, align: 0u32 }], field_ranges: [Option.None] }
+    m.enums = [
+        BirEnumDef { def: 0u32, variants: [v_lit.clone(), v_ifpos.clone()], group: [], repr: BirRepr.Default },
+        BirEnumDef { def: 1u32, variants: [v_lit.clone(), v_ifpos.clone()], group: [], repr: BirRepr.Tag { tag: BirScalar.U8 } },
+        BirEnumDef { def: 2u32, variants: [v_lit.clone(), v_pair], group: [], repr: BirRepr.Default },
+        BirEnumDef { def: 3u32, variants: [v_lit, v_ifpos, v_rec], group: [], repr: BirRepr.Default },
+    ]
+    let memo = abi_memo_at(m, PtrWidth.B64)
+    let l_def = enum_layout(m, mut memo, 0u32) ?? { assert false; return }
+    assert l_def.packed_variants && l_def.total.size == 16u64 && l_def.total.align == 8u64
+    assert enum_variant_payload_offset(m, mut memo, 0u32, 0u32) == Option.Some(8u64)
+    assert enum_variant_payload_offset(m, mut memo, 0u32, 1u32) == Option.Some(4u64)
+    assert variant_field_offset(m, mut memo, 2u32, 0u32, 0u64) == Option.Some(8u64)
+    assert variant_field_offset(m, mut memo, 2u32, 1u32, 0u64) == Option.Some(4u64)
+    assert variant_field_offset(m, mut memo, 2u32, 1u32, 1u64) == Option.Some(8u64)
+    assert variant_field_offset(m, mut memo, 2u32, 1u32, 2u64) == Option.Some(12u64)
+
+    let l_c = enum_layout(m, mut memo, 1u32) ?? { assert false; return }
+    assert !l_c.packed_variants && l_c.total.size == 24u64 && l_c.total.align == 8u64
+    assert enum_variant_payload_offset(m, mut memo, 1u32, 1u32) == Option.Some(8u64)
+
+    let l_same = enum_layout(m, mut memo, 2u32) ?? { assert false; return }
+    assert !l_same.packed_variants && l_same.total.size == 16u64 && l_same.total.align == 8u64
+
+    let l_rec = enum_layout(m, mut memo, 3u32) ?? { assert false; return }
+    assert l_rec.packed_variants && l_rec.total.size == 16u64 && l_rec.total.align == 8u64
+    assert enum_variant_payload_offset(m, mut memo, 3u32, 2u32) == Option.Some(8u64)
+
+    // 32-bit target places recursive cell pointer at align 4.
+    let memo32 = abi_memo_at(m, PtrWidth.B32)
+    let l_rec32 = enum_layout(m, mut memo32, 3u32) ?? { assert false; return }
+    assert l_rec32.packed_variants && l_rec32.total.size == 16u64
+    assert enum_variant_payload_offset(m, mut memo32, 3u32, 2u32) == Option.Some(4u64)
+
+    // Explicit @align(16) still shrinks 32 -> 16 when all variants end within 16 bytes.
+    let m_al = m.clone()
+    m_al.enums[0].align = 16u32
+    let memo_al = abi_memo_at(m_al, PtrWidth.B64)
+    let l_al = enum_layout(m_al, mut memo_al, 0u32) ?? { assert false; return }
+    assert l_al.packed_variants && l_al.total.size == 16u64 && l_al.total.align == 16u64
+}
+
+test "is_bytes_ty and is_string_pool_ty reject aligned or union layouts, and const_handle_length_in/field_slot guard bounds" {
+    let m = empty_module()
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },  // 0
+        BirTypeNode.Scalar { scalar: BirScalar.U64 }, // 1
+        BirTypeNode.Buf { elem: 0u32 },               // 2
+        BirTypeNode.Struct { def: 0u32 },             // 3: plain Bytes
+        BirTypeNode.Struct { def: 1u32 },             // 4: @align(32) field Bytes
+        BirTypeNode.Struct { def: 2u32 },             // 5: @align(32) struct Bytes
+        BirTypeNode.Struct { def: 3u32 },             // 6: Union Bytes
+        BirTypeNode.Struct { def: 4u32 },             // 7: plain StringPool
+        BirTypeNode.Struct { def: 5u32 },             // 8: @align(32) StringPool
+        BirTypeNode.Struct { def: 6u32 },             // 9: Union StringPool
+        BirTypeNode.Struct { def: 7u32 },             // 10: StringPool wrapping aligned Bytes
+        BirTypeNode.Struct { def: 8u32 },             // 11: @repr(C) Bytes
+        BirTypeNode.Struct { def: 9u32 },             // 12: @repr(transparent) StringPool
+        BirTypeNode.Struct { def: 10u32 },            // 13: @align(16) field StringPool
+    ]
+    let f_data = BirField { name: "data", ty: 2u32, align: 0u32 }
+    let f_len = BirField { name: "len", ty: 1u32, align: 0u32 }
+    let f_len_al = BirField { name: "len", ty: 1u32, align: 32u32 }
+    m.structs = [
+        BirStructDef { def: 0u32, fields: [f_data.clone(), f_len.clone()], field_ranges: [Option.None, Option.None], repr: BirRepr.Default, align: 0u32 },
+        BirStructDef { def: 1u32, fields: [f_data.clone(), f_len_al], field_ranges: [Option.None, Option.None], repr: BirRepr.Default, align: 0u32 },
+        BirStructDef { def: 2u32, fields: [f_data.clone(), f_len.clone()], field_ranges: [Option.None, Option.None], repr: BirRepr.Default, align: 32u32 },
+        BirStructDef { def: 3u32, fields: [f_data.clone(), f_len.clone()], field_ranges: [Option.None, Option.None], repr: BirRepr.Union, align: 0u32 },
+        BirStructDef { def: 4u32, fields: [BirField { name: "bytes", ty: 3u32, align: 0u32 }], field_ranges: [Option.None], repr: BirRepr.Default, align: 0u32 },
+        BirStructDef { def: 5u32, fields: [BirField { name: "bytes", ty: 3u32, align: 0u32 }], field_ranges: [Option.None], repr: BirRepr.Default, align: 32u32 },
+        BirStructDef { def: 6u32, fields: [BirField { name: "bytes", ty: 3u32, align: 0u32 }], field_ranges: [Option.None], repr: BirRepr.Union, align: 0u32 },
+        BirStructDef { def: 7u32, fields: [BirField { name: "bytes", ty: 4u32, align: 0u32 }], field_ranges: [Option.None], repr: BirRepr.Default, align: 0u32 },
+        BirStructDef { def: 8u32, fields: [f_data, f_len], field_ranges: [Option.None, Option.None], repr: BirRepr.C { nopad: false }, align: 0u32 },
+        BirStructDef { def: 9u32, fields: [BirField { name: "bytes", ty: 3u32, align: 0u32 }], field_ranges: [Option.None], repr: BirRepr.Transparent, align: 0u32 },
+        BirStructDef { def: 10u32, fields: [BirField { name: "bytes", ty: 3u32, align: 16u32 }], field_ranges: [Option.None], repr: BirRepr.Default, align: 0u32 },
+    ]
+    assert is_bytes_ty(m, 3u32) && is_bytes_ty(m, 11u32)
+    assert !is_bytes_ty(m, 4u32) && !is_bytes_ty(m, 5u32) && !is_bytes_ty(m, 6u32)
+    assert is_string_pool_ty(m, 7u32) && is_string_pool_ty(m, 12u32)
+    assert !is_string_pool_ty(m, 8u32) && !is_string_pool_ty(m, 9u32) && !is_string_pool_ty(m, 10u32) && !is_string_pool_ty(m, 13u32)
+
+    let memo = abi_memo(m)
+    assert field_slot(m, mut memo, m.types.len().to_u32(), 5u64) == 5u64
+
+    m.baked = [
+        BirConstNode.Struct { def: 0u32, fields: [] },
+        BirConstNode.Struct { def: 0u32, fields: [BirConstField { name: "x", value: 99u32 }] },
+    ]
+    m.consts = [
+        BirConstDef { def: 0u32, ty: 3u32, init_fn: cg_fn(0u32, 3u32, [3u32], []), value: Option<u32>.None, blob: Option<DefHash>.None, baked: Option.Some(BirConstValue.Value { value: 0u32 }) },
+        BirConstDef { def: 1u32, ty: 3u32, init_fn: cg_fn(1u32, 3u32, [3u32], []), value: Option<u32>.None, blob: Option<DefHash>.None, baked: Option.Some(BirConstValue.Value { value: 99u32 }) },
+        BirConstDef { def: 2u32, ty: 3u32, init_fn: cg_fn(2u32, 3u32, [3u32], []), value: Option<u32>.None, blob: Option<DefHash>.None, baked: Option.Some(BirConstValue.Value { value: 1u32 }) },
+    ]
+    let idx = const_index(m)
+    assert (try { let _ = const_handle_length_in(m, idx, 0u32, [0u64])?; false } catch { BodyGap { .. } => true })
+    assert (try { let _ = const_handle_length_in(m, idx, 1u32, [])?; false } catch { BodyGap { .. } => true })
+    assert (try { let _ = const_handle_length_in(m, idx, 1u32, [0u64])?; false } catch { BodyGap { .. } => true })
+    assert (try { let _ = const_handle_length_in(m, idx, 2u32, [0u64])?; false } catch { BodyGap { .. } => true })
+}
+
+test "abi_memo small def tables match Map at boundary 16 vs 17 and preserve first-row duplicates" {
+    let m0 = empty_module()
+    let memo0 = abi_memo(m0)
+    assert memo0.struct_small.len() == 0 && memo0.struct_rows.len() == 0
+    assert memo0.enum_small.len() == 0 && memo0.enum_rows.len() == 0
+    assert memo0.enum_slots == 0 && memo_struct_row(memo0, 0) is Option.None && memo_enum_row(memo0, 0) is Option.None
+
+    let m16 = empty_module()
+    for i: u32 in 0u32..200u32 { m16.refs.push(cg_layout_ref(i.to_u64())) }
+    for i: u32 in 0u32..16u32 {
+        let d = if i == 2u32 || i == 15u32 { 100u32 } else { i }
+        m16.structs.push(BirStructDef { def: d, fields: [], field_ranges: [] })
+        m16.struct_order.push(i)
+        m16.enums.push(cg_option(d, 0))
+        m16.enum_order.push(i)
+    }
+    let memo16 = abi_memo(m16)
+    assert memo16.struct_small.len() == 16 && memo16.struct_rows.len() == 0
+    assert memo16.enum_small.len() == 16 && memo16.enum_rows.len() == 0
+    assert memo16.enum_slots == 101
+    assert memo_struct_row(memo16, 100) is Option.Some(2)
+    assert memo_enum_row(memo16, 100) is Option.Some(2)
+    assert memo_struct_row(memo16, 0) is Option.Some(0) && memo_struct_row(memo16, 14) is Option.Some(14)
+    assert memo_struct_row(memo16, 999) is Option.None && memo_enum_row(memo16, 999) is Option.None
+
+    let m17 = empty_module()
+    for i: u32 in 0u32..200u32 { m17.refs.push(cg_layout_ref(i.to_u64())) }
+    for i: u32 in 0u32..17u32 {
+        let d = if i == 3u32 || i == 16u32 { 100u32 } else { i }
+        m17.structs.push(BirStructDef { def: d, fields: [], field_ranges: [] })
+        m17.struct_order.push(i)
+        m17.enums.push(cg_option(d, 0))
+        m17.enum_order.push(i)
+    }
+    let memo17 = abi_memo(m17)
+    assert memo17.struct_small.len() == 0 && memo17.struct_rows.len() == 16
+    assert memo17.enum_small.len() == 0 && memo17.enum_rows.len() == 16
+    assert memo17.enum_slots == 101
+    assert memo_struct_row(memo17, 100) is Option.Some(3)
+    assert memo_enum_row(memo17, 100) is Option.Some(3)
+    assert memo_struct_row(memo17, 15) is Option.Some(15) && memo_struct_row(memo17, 999) is Option.None
+}
+
+test "value_reaches skips val_parent for leaves/1-level composites, handles cycles and incomplete defs, and resets val_parent" {
+    let m = empty_module()
+    m.types = [
+        BirTypeNode.Unit,
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.View { elem: 1 },
+        BirTypeNode.Str,
+        BirTypeNode.Buf { elem: 5 },
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },
+        BirTypeNode.Struct { def: 1 },
+        BirTypeNode.Struct { def: 2 },
+        BirTypeNode.Struct { def: 3 },
+        BirTypeNode.Struct { def: 4 },
+        BirTypeNode.Array { elem: 1, len: 0 },
+        BirTypeNode.Array { elem: 4, len: 0 },
+        BirTypeNode.Struct { def: 5 },
+        BirTypeNode.Struct { def: 6 },
+        BirTypeNode.Struct { def: 7 },
+        BirTypeNode.Struct { def: 8 },
+        BirTypeNode.Struct { def: 99 },
+        BirTypeNode.Struct { def: 9 },
+    ]
+    m.structs = [
+        BirStructDef { def: 1, fields: [BirField { name: "a", ty: 1 }, BirField { name: "b", ty: 2 }], field_ranges: [] },
+        BirStructDef { def: 2, fields: [BirField { name: "a", ty: 1 }, BirField { name: "b", ty: 4 }], field_ranges: [] },
+        BirStructDef { def: 3, fields: [BirField { name: "a", ty: 1 }, BirField { name: "b", ty: 3 }], field_ranges: [] },
+        BirStructDef { def: 4, fields: [BirField { name: "a", ty: 6 }, BirField { name: "b", ty: 10 }], field_ranges: [] },
+        BirStructDef { def: 5, fields: [BirField { name: "b", ty: 13 }], field_ranges: [] },
+        BirStructDef { def: 6, fields: [BirField { name: "a", ty: 12 }], field_ranges: [] },
+        BirStructDef { def: 7, fields: [BirField { name: "b", ty: 15 }], field_ranges: [] },
+        BirStructDef { def: 8, fields: [BirField { name: "a", ty: 14 }, BirField { name: "s", ty: 8 }], field_ranges: [] },
+        BirStructDef { def: 9, fields: [BirField { name: "x", ty: 16 }], field_ranges: [] },
+    ]
+    m.struct_order = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    let memo = abi_memo(m)
+    assert !owns_buf(m, 0, mut memo) && !owns_buf(m, 1, mut memo) && !owns_buf(m, 2, mut memo)
+    assert owns_buf(m, 3, mut memo) && owns_buf(m, 4, mut memo)
+    assert !owns_buf(m, 6, mut memo) && owns_buf(m, 7, mut memo) && owns_buf(m, 8, mut memo)
+    assert !holds_inline_str(m, 7, mut memo) && holds_inline_str(m, 8, mut memo)
+    assert !owns_buf(m, 10, mut memo) && owns_buf(m, 11, mut memo)
+    assert LazyBuf.len(memo.val_parent) == 0
+    assert !owns_buf(m, 9, mut memo)
+    assert !owns_buf(m, 12, mut memo)
+    for i in 0..LazyBuf.len(memo.val_parent) { assert LazyBuf.get(memo.val_parent, i) == std.u32.MAX }
+    assert owns_buf(m, 14, mut memo) && holds_inline_str(m, 14, mut memo)
+    for i in 0..LazyBuf.len(memo.val_parent) { assert LazyBuf.get(memo.val_parent, i) == std.u32.MAX }
+    assert !owns_buf(m, 17, mut memo) && memo.owns_buf.get(17) is MemoCell.Unseen
+    for i in 0..LazyBuf.len(memo.val_parent) { assert LazyBuf.get(memo.val_parent, i) == std.u32.MAX }
+}
+
+test "const_text_at_row and field_ty_at_in guard bounds and argv_list rejects union or aligned wrappers" {
+    let m = empty_module()
+    m.types = [
+        BirTypeNode.Str,                    // 0
+        BirTypeNode.Buf { elem: 0u32 },     // 1
+        BirTypeNode.Struct { def: 1u32 },   // 2: plain Vec<str>-shaped
+        BirTypeNode.Struct { def: 2u32 },   // 3: union
+        BirTypeNode.Struct { def: 3u32 },   // 4: over-aligned struct
+        BirTypeNode.Struct { def: 4u32 },   // 5: over-aligned field
+        BirTypeNode.Struct { def: 5u32 },   // 6: transparent wrapper
+    ]
+    m.structs = [
+        BirStructDef { def: 1u32, fields: [BirField { name: "data", ty: 1u32 }], field_ranges: [] },
+        BirStructDef { def: 2u32, fields: [BirField { name: "data", ty: 1u32 }], field_ranges: [], repr: BirRepr.Union },
+        BirStructDef { def: 3u32, fields: [BirField { name: "data", ty: 1u32 }], field_ranges: [], align: 64u32 },
+        BirStructDef { def: 4u32, fields: [BirField { name: "data", ty: 1u32, align: 64u32 }], field_ranges: [] },
+        BirStructDef { def: 5u32, fields: [BirField { name: "data", ty: 1u32 }], field_ranges: [], repr: BirRepr.Transparent },
+    ]
+    m.consts = [
+        BirConstDef { def: 0u32, ty: 0u32, init_fn: cg_fn(0u32, 0u32, [0u32], []), value: Option<u32>.None, blob: Option<DefHash>.None, baked: Option.Some(BirConstValue.Value { value: 99u32 }) },
+    ]
+    assert static_const_text(m, 0u32) is Option.None
+    let memo = abi_memo(m)
+    assert field_ty_at_in(m, memo, 99u32, 0u64) is Option.None
+    assert argv_list(m, 2u32)
+    assert argv_list(m, 6u32)
+    assert !argv_list(m, 3u32)
+    assert !argv_list(m, 4u32)
+    assert !argv_list(m, 5u32)
+}
+
+test "enum_layout_now and niche_layout skip niches for non-default reprs and explicit align" {
+    let m = empty_module()
+    m.types = [
+        BirTypeNode.Bool, // 0: bool (has niche)
+    ]
+    let vs: Vec<BirVariantDef> = [
+        BirVariantDef { name: "None", fields: [], field_ranges: [] },
+        BirVariantDef { name: "Some", fields: [BirField { name: "v", ty: 0u32, align: 0u32 }], field_ranges: [Option.None] },
+    ]
+    m.enums = [
+        BirEnumDef { def: 0u32, variants: vs.clone(), group: [], repr: BirRepr.Default, align: 0u32 },
+        BirEnumDef { def: 1u32, variants: vs.clone(), group: [], repr: BirRepr.C { nopad: false }, align: 0u32 },
+        BirEnumDef { def: 2u32, variants: vs.clone(), group: [], repr: BirRepr.Transparent, align: 0u32 },
+        BirEnumDef { def: 3u32, variants: vs, group: [], repr: BirRepr.Default, align: 4u32 },
+    ]
+    let memo = abi_memo(m)
+    assert niche_layout(m, mut memo, 0u32) is Option.Some
+    let def_l = enum_layout_now(m, mut memo, 0u32) ?? fail std.Malformed { at: 0 }
+    assert !(def_l.encoding is EnumEncoding.Tagged)
+    for d in [1u32, 2u32, 3u32] {
+        assert niche_layout(m, mut memo, d) is Option.None
+        let el = enum_layout_now(m, mut memo, d) ?? fail std.Malformed { at: d.to_u64() }
+        assert el.encoding is EnumEncoding.Tagged
+    }
+}
+
+test "cell-niche encoding tightens 2-variant default-repr unaligned recursive enums on B64 and B32" {
+    // Recursive enum heap cells are headerless; their payload starts at offset 0.
+    let m = empty_module()
+    for i in 0u64..10 { m.refs.push(BirRef.Layout { id: LayoutHash { a: 0xD200u64 + i, b: 0, c: 0, d: 0 } }) }
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U64 }, // 0
+        BirTypeNode.Enum { def: 0u32 },               // 1: List = Nil | Cons(u64, List)
+        BirTypeNode.Enum { def: 1u32 },               // 2: RevList = Cons(u64, RevList) | Nil
+        BirTypeNode.Enum { def: 2u32 },               // 3: Three = A | B | Cons(u64, Three)
+        BirTypeNode.Enum { def: 3u32 },               // 4: TwoData = Leaf(u64) | Node(TwoData, TwoData)
+        BirTypeNode.Enum { def: 4u32 },               // 5: CList (@repr(C))
+        BirTypeNode.Enum { def: 5u32 },               // 6: TagList (@repr(u8))
+        BirTypeNode.Enum { def: 6u32 },               // 7: AlignList (@align(16))
+        BirTypeNode.Enum { def: 7u32 },               // 8: Option<List>
+        BirTypeNode.Enum { def: 8u32 },               // 9: MutA
+        BirTypeNode.Enum { def: 9u32 },               // 10: MutB
+    ]
+    m.enums = [
+        BirEnumDef { def: 0u32, variants: [cg_variant("Nil", []), cg_variant("Cons", [BirField { name: "h", ty: 0, align: 0 }, BirField { name: "t", ty: 1, align: 0 }])], group: [] },
+        BirEnumDef { def: 1u32, variants: [cg_variant("Cons", [BirField { name: "h", ty: 0, align: 0 }, BirField { name: "t", ty: 2, align: 0 }]), cg_variant("Nil", [])], group: [] },
+        BirEnumDef { def: 2u32, variants: [cg_variant("A", []), cg_variant("B", []), cg_variant("Cons", [BirField { name: "h", ty: 0, align: 0 }, BirField { name: "t", ty: 3, align: 0 }])], group: [] },
+        BirEnumDef { def: 3u32, variants: [cg_variant("Leaf", [BirField { name: "v", ty: 0, align: 0 }]), cg_variant("Node", [BirField { name: "l", ty: 4, align: 0 }, BirField { name: "r", ty: 4, align: 0 }])], group: [] },
+        BirEnumDef { def: 4u32, variants: [cg_variant("Nil", []), cg_variant("Cons", [BirField { name: "h", ty: 0, align: 0 }, BirField { name: "t", ty: 5, align: 0 }])], group: [], repr: BirRepr.C { nopad: false } },
+        BirEnumDef { def: 5u32, variants: [cg_variant("Nil", []), cg_variant("Cons", [BirField { name: "h", ty: 0, align: 0 }, BirField { name: "t", ty: 6, align: 0 }])], group: [], repr: BirRepr.Tag { tag: BirScalar.U8 } },
+        BirEnumDef { def: 6u32, variants: [cg_variant("Nil", []), cg_variant("Cons", [BirField { name: "h", ty: 0, align: 0 }, BirField { name: "t", ty: 7, align: 0 }])], group: [], align: 16u32 },
+        BirEnumDef { def: 7u32, variants: [cg_variant("None", []), cg_variant("Some", [BirField { name: "v", ty: 1, align: 0 }])], group: [] },
+        BirEnumDef { def: 8u32, variants: [cg_variant("Done", []), cg_variant("Go", [BirField { name: "b", ty: 10, align: 0 }])], group: [8u32, 9u32] },
+        BirEnumDef { def: 9u32, variants: [cg_variant("Stop", []), cg_variant("Back", [BirField { name: "a", ty: 9, align: 0 }])], group: [8u32, 9u32] },
+    ]
+    for (pw, psz) in [(PtrWidth.B64, 8u64), (PtrWidth.B32, 4u64)] {
+        let memo = abi_memo_at(m, pw)
+        let l0 = enum_layout(m, mut memo, 0u32) ?? { assert false; return }
+        assert l0.total.size == psz && l0.total.align == psz && is_cell_niche(m, memo, 0u32, l0)
+        assert !niche_in_payload(l0) && !niche_run_tops(m, mut memo, m.enums[0], l0)
+        assert encoded_unit(l0, 0u32) == Option.Some(0u64) && encoded_unit(l0, 1u32) is Option.None
+        assert enum_abi_kind(m, mut memo, 0u32) is Option.Some(EnumAbiKind.CellPtr)
+        assert is_aggregate_ty(m, mut memo, 1u32)
+        assert return_abi(m, mut memo, 1u32) == RetAbi.Scalar { value: AbiValue.Pointer }
+        assert param_abi(m, mut memo, 1u32, ParamConvention.Move) == ParamAbi.Scalar { value: AbiValue.Pointer }
+        assert param_abi(m, mut memo, 1u32, ParamConvention.Read) is ParamAbi.RefPtr { .. }
+
+        let l1 = enum_layout(m, mut memo, 1u32) ?? { assert false; return }
+        assert l1.total.size == psz && is_cell_niche(m, memo, 1u32, l1)
+        assert encoded_unit(l1, 1u32) == Option.Some(0u64) && encoded_unit(l1, 0u32) is Option.None
+
+        for d in [2u32, 3u32, 4u32, 5u32, 6u32, 7u32] {
+            let el = enum_layout(m, mut memo, d) ?? { assert d == 99u32; return }
+            assert !is_cell_niche(m, memo, d, el) && el.encoding is EnumEncoding.Tagged
+        }
+        for d in [8u32, 9u32] {
+            let el = enum_layout(m, mut memo, d) ?? { assert d == 99u32; return }
+            assert el.total.size == psz && is_cell_niche(m, memo, d, el)
+        }
+        if pw is PtrWidth.B32 {
+            assert wasm32_ty_leaf(m, mut memo, 1u32, 0u32) == WasmLeaf.Pointer
+        }
+    }
+}
+
+/// Builds a `levels`-deep binary `@repr(C)` diamond whose root is `(ty, def) = (levels, levels)`
+/// and whose leaf `0` carries `leaf_repr`.
+priv fn cg_target_int_diamond(levels: u32, leaf_repr: BirRepr) -> BirModule {
+    let m = empty_module()
+    m.types.push(BirTypeNode.Struct { def: 0u32 })
+    m.structs.push(BirStructDef { def: 0u32, fields: [], field_ranges: [], repr: leaf_repr })
+    let end = levels + 1u32
+    for i in 1u32..end {
+        let prev = i - 1u32
+        let fs: Vec<BirField> = [
+            BirField { name: "l", ty: prev, align: 0u32 },
+            BirField { name: "r", ty: prev, align: 0u32 },
+        ]
+        m.types.push(BirTypeNode.Struct { def: i })
+        m.structs.push(BirStructDef { def: i, fields: fs, field_ranges: [Option.None, Option.None], repr: BirRepr.C { nopad: false } })
+    }
+    m
+}
+
+test "c_layout_target_int_mismatch short-circuits Linux and caches 24-deep diamond DAGs" {
+    let clean24 = cg_target_int_diamond(24u32, BirRepr.C { nopad: false })
+    let long24 = cg_target_int_diamond(24u32, BirRepr.TargetInt { kind: CTargetIntKind.Long, signed: true })
+    let size24 = cg_target_int_diamond(24u32, BirRepr.TargetInt { kind: CTargetIntKind.Size, signed: false })
+    let nfds24 = cg_target_int_diamond(24u32, BirRepr.TargetInt { kind: CTargetIntKind.Nfds, signed: false })
+    let off24 = cg_target_int_diamond(24u32, BirRepr.TargetInt { kind: CTargetIntKind.Off, signed: true })
+    let long25 = cg_target_int_diamond(25u32, BirRepr.TargetInt { kind: CTargetIntKind.Long, signed: true })
+
+    let all_kinds: Vec<CTargetIntKind> = [
+        CTargetIntKind.Long, CTargetIntKind.Size, CTargetIntKind.Nfds, CTargetIntKind.Off,
+    ]
+    let linux_targets: Vec<LlvmTarget> = [LlvmTarget.X86_64Linux, LlvmTarget.Aarch64Linux]
+    for t in linux_targets {
+        for kind in all_kinds {
+            assert c_target_int_bits(t, kind) == 64u64
+        }
+        assert c_layout_target_int_mismatch(clean24, t, 24u32, 0u32) is Option.None
+        assert c_layout_target_int_mismatch(long24, t, 24u32, 0u32) is Option.None
+        assert c_layout_target_int_mismatch(size24, t, 24u32, 0u32) is Option.None
+        assert c_layout_target_int_mismatch(nfds24, t, 24u32, 0u32) is Option.None
+        assert c_layout_target_int_mismatch(off24, t, 24u32, 0u32) is Option.None
+        assert c_def_target_int_mismatch(long24, t, 0u32, 0u32) is Option.None
+        assert c_def_target_int_mismatch(long24, t, 24u32, 0u32) is Option.None
+        assert c_layout_target_int_mismatch(long24, t, 999u32, 0u32) is Option.None
+    }
+
+    let win_targets: Vec<LlvmTarget> = [LlvmTarget.X86_64Windows, LlvmTarget.Aarch64Windows]
+    for t in win_targets {
+        assert c_layout_target_int_mismatch(clean24, t, 24u32, 0u32) is Option.None
+        assert c_def_target_int_mismatch(clean24, t, 24u32, 0u32) is Option.None
+        assert c_layout_target_int_mismatch(long24, t, 24u32, 0u32) == Option.Some(32u64)
+        assert c_def_target_int_mismatch(long24, t, 24u32, 0u32) == Option.Some(32u64)
+        assert c_layout_target_int_mismatch(size24, t, 24u32, 0u32) is Option.None
+        assert c_layout_target_int_mismatch(nfds24, t, 24u32, 0u32) == Option.Some(32u64)
+        assert c_layout_target_int_mismatch(off24, t, 24u32, 0u32) == Option.Some(32u64)
+    }
+
+    let wasm_targets: Vec<LlvmTarget> = [LlvmTarget.Wasm32Unknown, LlvmTarget.Wasm32Wasi]
+    for t in wasm_targets {
+        assert c_layout_target_int_mismatch(clean24, t, 24u32, 0u32) is Option.None
+        assert c_def_target_int_mismatch(clean24, t, 24u32, 0u32) is Option.None
+        assert c_layout_target_int_mismatch(long24, t, 24u32, 0u32) == Option.Some(32u64)
+        assert c_def_target_int_mismatch(long24, t, 24u32, 0u32) == Option.Some(32u64)
+        assert c_layout_target_int_mismatch(size24, t, 24u32, 0u32) == Option.Some(32u64)
+        assert c_layout_target_int_mismatch(nfds24, t, 24u32, 0u32) == Option.Some(32u64)
+        assert c_layout_target_int_mismatch(off24, t, 24u32, 0u32) is Option.None
+    }
+
+    // Darwin keeps `long` at 64 bits and `nfds_t` at 32 bits (must not take the Linux bypass).
+    let mac_targets: Vec<LlvmTarget> = [LlvmTarget.Aarch64MacOs, LlvmTarget.X86_64MacOs]
+    for t in mac_targets {
+        assert c_layout_target_int_mismatch(long24, t, 24u32, 0u32) is Option.None
+        assert c_layout_target_int_mismatch(nfds24, t, 24u32, 0u32) == Option.Some(32u64)
+    }
+
+    // Leaf at depth 25 is past the inclusive depth-24 cutoff.
+    assert c_layout_target_int_mismatch(long25, LlvmTarget.X86_64Windows, 25u32, 0u32) is Option.None
+    assert c_def_target_int_mismatch(long25, LlvmTarget.Wasm32Wasi, 25u32, 0u32) is Option.None
+
+    // Full clean 23-deep diamond on the left (spilling past the inline buffer), then `Long` on the right.
+    let right_hit = cg_target_int_diamond(23u32, BirRepr.C { nopad: false })
+    right_hit.types.push(BirTypeNode.Struct { def: 24u32 })
+    right_hit.structs.push(BirStructDef { def: 24u32, fields: [], field_ranges: [], repr: BirRepr.TargetInt { kind: CTargetIntKind.Long, signed: true } })
+    let rh_fs: Vec<BirField> = [
+        BirField { name: "left_clean", ty: 23u32, align: 0u32 },
+        BirField { name: "right_long", ty: 24u32, align: 0u32 },
+    ]
+    right_hit.types.push(BirTypeNode.Struct { def: 25u32 })
+    right_hit.structs.push(BirStructDef { def: 25u32, fields: rh_fs, field_ranges: [Option.None, Option.None], repr: BirRepr.C { nopad: false } })
+    assert c_layout_target_int_mismatch(right_hit, LlvmTarget.X86_64Windows, 25u32, 0u32) == Option.Some(32u64)
+
+    // 24-deep tuple diamond exercises `ty`-key caching directly.
+    let tup = empty_module()
+    tup.types.push(BirTypeNode.Scalar { scalar: BirScalar.U64 })
+    for i in 1u32..25u32 {
+        let prev = i - 1u32
+        let items: Vec<u32> = [prev, prev]
+        tup.types.push(BirTypeNode.Tuple { items })
+    }
+    assert c_layout_target_int_mismatch(tup, LlvmTarget.X86_64Windows, 24u32, 0u32) is Option.None
+    assert c_layout_target_int_mismatch(tup, LlvmTarget.Wasm32Unknown, 24u32, 0u32) is Option.None
+}
+
+test "c_layout_target_int_mismatch preserves depth-cut exactness, key separation, and cycles" {
+    // Spilled cache (> 16 entries): node 22 is a 22-deep diamond to `Long` (0).
+    // `deep` visits 22 at depth 3 (leaf at 25, cut off as clean); `shallow` revisits 22 at depth 2
+    // (leaf at 24) and must still report `Some(32)` rather than trusting the deeper clean entry.
+    let md = cg_target_int_diamond(22u32, BirRepr.TargetInt { kind: CTargetIntKind.Long, signed: true })
+    md.types.push(BirTypeNode.Struct { def: 23u32 })
+    md.structs.push(BirStructDef { def: 23u32, fields: cg_one("x", 22u32), field_ranges: [Option.None], repr: BirRepr.C { nopad: false } })
+    md.types.push(BirTypeNode.Struct { def: 24u32 })
+    md.structs.push(BirStructDef { def: 24u32, fields: cg_one("x", 23u32), field_ranges: [Option.None], repr: BirRepr.C { nopad: false } })
+    let hit_fs: Vec<BirField> = [
+        BirField { name: "deep", ty: 24u32, align: 0u32 },
+        BirField { name: "shallow", ty: 23u32, align: 0u32 },
+    ]
+    md.types.push(BirTypeNode.Struct { def: 25u32 })
+    md.structs.push(BirStructDef { def: 25u32, fields: hit_fs, field_ranges: [Option.None, Option.None], repr: BirRepr.C { nopad: false } })
+    let miss_fs: Vec<BirField> = [
+        BirField { name: "deep_a", ty: 24u32, align: 0u32 },
+        BirField { name: "deep_b", ty: 24u32, align: 0u32 },
+    ]
+    md.types.push(BirTypeNode.Struct { def: 26u32 })
+    md.structs.push(BirStructDef { def: 26u32, fields: miss_fs, field_ranges: [Option.None, Option.None], repr: BirRepr.C { nopad: false } })
+    assert c_layout_target_int_mismatch(md, LlvmTarget.X86_64Windows, 25u32, 0u32) == Option.Some(32u64)
+    assert c_def_target_int_mismatch(md, LlvmTarget.Wasm32Unknown, 25u32, 0u32) == Option.Some(32u64)
+    assert c_layout_target_int_mismatch(md, LlvmTarget.X86_64Windows, 25u32, 1u32) is Option.None
+    assert c_layout_target_int_mismatch(md, LlvmTarget.X86_64Windows, 26u32, 0u32) is Option.None
+    assert c_layout_target_int_mismatch(md, LlvmTarget.X86_64Linux, 25u32, 0u32) is Option.None
+
+    // Inline cache (<= 16 entries): deep visit at depth 23 cuts off `Long` at 25; shallow visit at 22 hits 24.
+    let ms = cg_target_int_diamond(2u32, BirRepr.TargetInt { kind: CTargetIntKind.Long, signed: true })
+    ms.types.push(BirTypeNode.Struct { def: 3u32 })
+    ms.structs.push(BirStructDef { def: 3u32, fields: cg_one("x", 2u32), field_ranges: [Option.None], repr: BirRepr.C { nopad: false } })
+    ms.types.push(BirTypeNode.Struct { def: 4u32 })
+    ms.structs.push(BirStructDef { def: 4u32, fields: cg_one("x", 3u32), field_ranges: [Option.None], repr: BirRepr.C { nopad: false } })
+    let sm_fs: Vec<BirField> = [
+        BirField { name: "deep", ty: 4u32, align: 0u32 },
+        BirField { name: "shallow", ty: 3u32, align: 0u32 },
+    ]
+    ms.types.push(BirTypeNode.Struct { def: 5u32 })
+    ms.structs.push(BirStructDef { def: 5u32, fields: sm_fs, field_ranges: [Option.None, Option.None], repr: BirRepr.C { nopad: false } })
+    assert c_layout_target_int_mismatch(ms, LlvmTarget.X86_64Windows, 5u32, 20u32) == Option.Some(32u64)
+    assert c_layout_target_int_mismatch(ms, LlvmTarget.X86_64Windows, 5u32, 21u32) is Option.None
+
+    // `ty = 0` (clean tuple) and `def = 0` (`TargetInt.Long`) must not share one cache key.
+    let mk = empty_module()
+    let mk_tup: Vec<u32> = [3u32]
+    mk.types = [
+        BirTypeNode.Tuple { items: mk_tup },
+        BirTypeNode.Struct { def: 0u32 },
+        BirTypeNode.Struct { def: 1u32 },
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+    ]
+    let mk_fs: Vec<BirField> = [
+        BirField { name: "clean_tup", ty: 0u32, align: 0u32 },
+        BirField { name: "long_def", ty: 1u32, align: 0u32 },
+    ]
+    mk.structs = [
+        BirStructDef { def: 0u32, fields: [], field_ranges: [], repr: BirRepr.TargetInt { kind: CTargetIntKind.Long, signed: true } },
+        BirStructDef { def: 1u32, fields: mk_fs, field_ranges: [Option.None, Option.None], repr: BirRepr.C { nopad: false } },
+    ]
+    assert c_layout_target_int_mismatch(mk, LlvmTarget.X86_64Windows, 2u32, 0u32) == Option.Some(32u64)
+
+    // Cyclic struct with a `Long` sibling still terminates and reports `Some(32)` once depth <= 23.
+    let mc = empty_module()
+    mc.types = [BirTypeNode.Struct { def: 0u32 }, BirTypeNode.Struct { def: 1u32 }]
+    let mc_fs: Vec<BirField> = [
+        BirField { name: "a", ty: 0u32, align: 0u32 },
+        BirField { name: "b", ty: 0u32, align: 0u32 },
+        BirField { name: "leaf", ty: 1u32, align: 0u32 },
+    ]
+    mc.structs = [
+        BirStructDef { def: 0u32, fields: mc_fs, field_ranges: [Option.None, Option.None, Option.None], repr: BirRepr.C { nopad: false } },
+        BirStructDef { def: 1u32, fields: [], field_ranges: [], repr: BirRepr.TargetInt { kind: CTargetIntKind.Long, signed: true } },
+    ]
+    assert c_layout_target_int_mismatch(mc, LlvmTarget.X86_64Windows, 0u32, 0u32) == Option.Some(32u64)
+    assert c_layout_target_int_mismatch(mc, LlvmTarget.X86_64Windows, 0u32, 24u32) is Option.None
+
+    // Enum lazy transition skips unit variant and leading scalar field before catching `Long`.
+    let me = empty_module()
+    me.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Struct { def: 0u32 },
+        BirTypeNode.Enum { def: 1u32 },
+    ]
+    me.structs = [
+        BirStructDef { def: 0u32, fields: [], field_ranges: [], repr: BirRepr.TargetInt { kind: CTargetIntKind.Long, signed: true } },
+    ]
+    let me_pair: Vec<BirField> = [
+        BirField { name: "x", ty: 0u32, align: 0u32 },
+        BirField { name: "y", ty: 1u32, align: 0u32 },
+    ]
+    me.enums = [
+        BirEnumDef { def: 1u32, variants: [cg_variant("None", []), cg_variant("Pair", me_pair)], group: [] },
+    ]
+    assert c_layout_target_int_mismatch(me, LlvmTarget.X86_64Windows, 2u32, 0u32) == Option.Some(32u64)
+    assert c_layout_target_int_mismatch(me, LlvmTarget.X86_64Linux, 2u32, 0u32) is Option.None
+}
+
+priv fn cg_baked_const(def: u32, move baked: Option<BirConstValue>) -> BirConstDef {
+    BirConstDef { def, ty: 1u32, init_fn: cg_fn(def, 1u32, [1u32], []), value: Option<u32>.None, blob: Option<DefHash>.None, baked }
+}
+
+priv fn cg_const_len_in_tag(m: BirModule, index: ConstIndex, def: u32, fields: Vec<u64>) -> str {
+    try { let n = const_handle_length_in(m, index, def, fields)?; "ok:$n" } catch { BodyGap { reason } => "gap:$reason" }
+}
+
+test "const_handle_length_in handles projected, duplicate, sparse, error, and trap cases" {
+    let empty_m = empty_module()
+    let empty_idx = empty_const_index()
+    assert cg_const_len_in_tag(empty_m, empty_idx, 0u32, []) == "gap:missing buffer constant"
+
+    let m = empty_module()
+    for i in 0..8 { m.refs.push(cg_layout_ref(i)) }
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Buf { elem: 0u32 },
+        BirTypeNode.Struct { def: 0u32 },
+    ]
+    m.baked = [
+        BirConstNode.Scalar { scalar: BirScalar.U64, bits: 7u64 },
+        BirConstNode.Array { items: [] },
+        BirConstNode.Array { items: [0u32, 0u32, 0u32] },
+        BirConstNode.Array { items: [0u32, 0u32, 0u32, 0u32, 0u32] },
+        BirConstNode.Struct { def: 0u32, fields: [
+            BirConstField { name: "empty", value: 1u32 },
+            BirConstField { name: "xs", value: 2u32 },
+            BirConstField { name: "bad", value: 99u32 },
+        ] },
+        BirConstNode.Struct { def: 0u32, fields: [BirConstField { name: "inner", value: 4u32 }] },
+    ]
+    let shadowed_trap = BirConstTrap { kind: BirTrapKind.DivisionByZero, def: 4u32, expr_id: Option<u32>.None }
+    let deferred_trap = BirConstTrap { kind: BirTrapKind.DivisionByZero, def: 500u32, expr_id: Option<u32>.None }
+    m.consts = [
+        cg_baked_const(1u32, Option<BirConstValue>.Some(BirConstValue.Value { value: 2u32 })),
+        cg_baked_const(2u32, Option<BirConstValue>.Some(BirConstValue.Value { value: 5u32 })),
+        cg_baked_const(3u32, Option<BirConstValue>.Some(BirConstValue.Value { value: 1u32 })),
+        cg_baked_const(3u32, Option<BirConstValue>.Some(BirConstValue.Value { value: 3u32 })),
+        cg_baked_const(4u32, Option<BirConstValue>.Some(BirConstValue.Value { value: 2u32 })),
+        cg_baked_const(4u32, Option<BirConstValue>.Some(BirConstValue.Trap { trap: shadowed_trap })),
+        cg_baked_const(5u32, Option<BirConstValue>.None),
+        cg_baked_const(6u32, Option<BirConstValue>.Some(BirConstValue.Failed { message: "boom" })),
+        cg_baked_const(7u32, Option<BirConstValue>.Some(BirConstValue.Value { value: 0u32 })),
+        cg_baked_const(500u32, Option<BirConstValue>.Some(BirConstValue.Trap { trap: deferred_trap })),
+        cg_baked_const(999u32, Option<BirConstValue>.Some(BirConstValue.Value { value: 3u32 })),
+        cg_baked_const(999u32, Option<BirConstValue>.Some(BirConstValue.Value { value: 1u32 })),
+        cg_baked_const(1000u32, Option<BirConstValue>.Some(BirConstValue.Value { value: 99u32 })),
+    ]
+    m.const_order = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 999u32]
+    let idx = const_index(m)
+    assert idx.trap is Option.None
+
+    assert cg_const_len_in_tag(m, idx, 0u32, []) == "gap:missing buffer constant"
+    assert cg_const_len_in_tag(m, idx, 1u32, []) == "ok:3"
+    assert cg_const_len_in_tag(m, idx, 2u32, [0u64]) == "gap:not a constant buffer"
+    assert cg_const_len_in_tag(m, idx, 2u32, [0u64, 0u64]) == "ok:0"
+    assert cg_const_len_in_tag(m, idx, 2u32, [0u64, 1u64]) == "ok:3"
+    assert cg_const_len_in_tag(m, idx, 2u32, [0u64, 2u64]) == "gap:invalid constant projection"
+    assert cg_const_len_in_tag(m, idx, 2u32, [0u64, 9u64]) == "gap:invalid constant projection"
+    assert cg_const_len_in_tag(m, idx, 3u32, []) == "ok:0"
+    assert cg_const_len_in_tag(m, idx, 4u32, []) == "ok:3"
+    assert cg_const_len_in_tag(m, idx, 5u32, []) == "gap:unbaked buffer"
+    assert cg_const_len_in_tag(m, idx, 6u32, []) == "gap:missing baked buffer"
+    assert cg_const_len_in_tag(m, idx, 7u32, []) == "gap:not a constant buffer"
+    assert cg_const_len_in_tag(m, idx, 500u32, []) == "gap:missing baked buffer"
+    assert cg_const_len_in_tag(m, idx, 999u32, []) == "ok:5"
+    assert cg_const_len_in_tag(m, idx, 1000u32, []) == "gap:invalid constant projection"
+    assert cg_const_len_in_tag(m, idx, 1234u32, []) == "gap:missing buffer constant"
+
+    // Once the trap enters `const_order`, lookup returns `0` for valid, unbaked, and missing defs.
+    m.const_order.push(500u32)
+    let trap_idx = const_index(m)
+    assert trap_idx.trap is Option.Some
+    for probe in [0u32, 1u32, 5u32, 500u32, 999u32, 1234u32] {
+        assert cg_const_len_in_tag(m, trap_idx, probe, []) == "ok:0"
+    }
+}
+
+test "field_ty_at_in resolves small, indexed, duplicate, sparse, tuple, non-field, and OOB types" {
+    let ms = empty_module()
+    ms.types = [
+        BirTypeNode.Unit,                                                   // 0
+        BirTypeNode.Bool,                                                   // 1
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },                        // 2
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },                       // 3
+        BirTypeNode.Struct { def: 10u32 },                                  // 4
+        BirTypeNode.Struct { def: 999u32 },                                 // 5: missing def
+        BirTypeNode.Struct { def: 11u32 },                                  // 6: empty struct
+        BirTypeNode.Tuple { items: [1u32, 3u32, 0u32] },                    // 7
+        BirTypeNode.Tuple { items: [] },                                    // 8
+        BirTypeNode.Enum { def: 1u32 },                                     // 9
+        BirTypeNode.Array { elem: 3u32, len: 4u32 },                        // 10
+        BirTypeNode.Slice { elem: 3u32 },                                   // 11
+        BirTypeNode.Str,                                                    // 12
+        BirTypeNode.Buf { elem: 2u32 },                                     // 13
+        BirTypeNode.Fn { params: [], ret: 0u32 },                           // 14
+        BirTypeNode.Closure { params: [], ret: 0u32 },                      // 15
+        BirTypeNode.Simd { lane: BirScalar.U64, width: 2u32 },              // 16
+        BirTypeNode.View { elem: 3u32 },                                    // 17
+        BirTypeNode.Mut { elem: 3u32 },                                     // 18
+        BirTypeNode.RuntimeCell { kind: RuntimeCellKind.Shared, elem: 3u32 }, // 19
+    ]
+    ms.structs = [
+        BirStructDef { def: 10u32, fields: [BirField { name: "a", ty: 2u32 }, BirField { name: "b", ty: 3u32 }], field_ranges: [] },
+        BirStructDef { def: 10u32, fields: [BirField { name: "dup", ty: 0u32 }], field_ranges: [] },
+        BirStructDef { def: 11u32, fields: [], field_ranges: [] },
+    ]
+    let memo_s = abi_memo(ms)
+    assert field_ty_at_in(ms, memo_s, 4u32, 0u64) == Option<u32>.Some(2u32)
+    assert field_ty_at_in(ms, memo_s, 4u32, 1u64) == Option<u32>.Some(3u32)
+    assert field_ty_at_in(ms, memo_s, 4u32, 2u64) is Option.None
+    assert field_ty_at_in(ms, memo_s, 5u32, 0u64) is Option.None
+    assert field_ty_at_in(ms, memo_s, 7u32, 1u64) == Option<u32>.Some(3u32)
+    assert field_ty_at_in(ms, memo_s, 7u32, 3u64) is Option.None
+    assert field_ty_at_in(ms, memo_s, 99u32, 0u64) is Option.None
+    for ty_i in 0..(ms.types.len() + 2) {
+        let ty = ty_i.to_u32()
+        for fi in 0..4 {
+            let want: Option<u32> = if ty == 4u32 && fi == 0u64 { Option<u32>.Some(2u32) }
+                else if ty == 4u32 && fi == 1u64 { Option<u32>.Some(3u32) }
+                else if ty == 7u32 && fi == 0u64 { Option<u32>.Some(1u32) }
+                else if ty == 7u32 && fi == 1u64 { Option<u32>.Some(3u32) }
+                else if ty == 7u32 && fi == 2u64 { Option<u32>.Some(0u32) }
+                else { Option<u32>.None }
+            assert field_ty_at_in(ms, memo_s, ty, fi) == want
+        }
+    }
+
+    // Exercise `AbiMemo.struct_rows` Map path (> 16 structs) with duplicate first-wins and sparse def.
+    let ml = empty_module()
+    ml.types = [
+        BirTypeNode.Unit,
+        BirTypeNode.Bool,
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Struct { def: 100u32 },
+        BirTypeNode.Struct { def: 500_000u32 },
+        BirTypeNode.Struct { def: 777u32 },
+    ]
+    for i in 0..20 {
+        let d = if i == 2 || i == 19 { 100u32 } else if i == 18 { 500_000u32 } else { i.to_u32() }
+        let fty = if i == 2 { 2u32 } else if i == 19 { 0u32 } else { 1u32 }
+        ml.structs.push(BirStructDef { def: d, fields: [BirField { name: "f", ty: fty }], field_ranges: [] })
+    }
+    let memo_l = abi_memo(ml)
+    assert memo_l.struct_small.len() == 0
+    assert field_ty_at_in(ml, memo_l, 3u32, 0u64) == Option<u32>.Some(2u32)
+    assert field_ty_at_in(ml, memo_l, 3u32, 1u64) is Option.None
+    assert field_ty_at_in(ml, memo_l, 4u32, 0u64) == Option<u32>.Some(1u32)
+    assert field_ty_at_in(ml, memo_l, 5u32, 0u64) is Option.None
+    for ty_i in 0..(ml.types.len() + 1) {
+        let ty = ty_i.to_u32()
+        for fi in 0..2 {
+            let want: Option<u32> = if ty == 3u32 && fi == 0u64 { Option<u32>.Some(2u32) }
+                else if ty == 4u32 && fi == 0u64 { Option<u32>.Some(1u32) }
+                else { Option<u32>.None }
+            assert field_ty_at_in(ml, memo_l, ty, fi) == want
+        }
+    }
+}
+
+/// `staged_const_slot_use` and `staged_const_slot_eligible`: only ordinary or lexical temps and
+/// locals may stage a baked array copy, and only indexed reads, whole fills, whole drops and
+/// non-writable slices count as fill/read/drop uses rather than moves or writes.
+test "staged_const_slot_use and staged_const_slot_eligible classify bounds, calls, and ownership" {
+    assert staged_const_slot_eligible(BirSlot { id: 0, name: "t", ty: 0, kind: BirSlotKind.Temp, ownership: BirSlotOwn.Ordinary })
+    assert staged_const_slot_eligible(BirSlot { id: 0, name: "tl", ty: 0, kind: BirSlotKind.Temp, ownership: BirSlotOwn.Lexical })
+    assert staged_const_slot_eligible(BirSlot { id: 0, name: "lo", ty: 0, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary })
+    assert staged_const_slot_eligible(BirSlot { id: 0, name: "l", ty: 0, kind: BirSlotKind.Local, ownership: BirSlotOwn.Lexical })
+    assert !staged_const_slot_eligible(BirSlot { id: 0, name: "p", ty: 0, kind: BirSlotKind.ParamValue, ownership: BirSlotOwn.Ordinary })
+    assert !staged_const_slot_eligible(BirSlot { id: 0, name: "lp", ty: 0, kind: BirSlotKind.ParamValue, ownership: BirSlotOwn.Lexical })
+    assert !staged_const_slot_eligible(BirSlot { id: 0, name: "ps", ty: 0, kind: BirSlotKind.ParamSink, ownership: BirSlotOwn.Ordinary })
+    assert !staged_const_slot_eligible(BirSlot { id: 0, name: "pb", ty: 0, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary })
+    assert !staged_const_slot_eligible(BirSlot { id: 0, name: "pi", ty: 0, kind: BirSlotKind.ParamInout, ownership: BirSlotOwn.Ordinary })
+    assert !staged_const_slot_eligible(BirSlot { id: 0, name: "x", ty: 0, kind: BirSlotKind.Temp, ownership: BirSlotOwn.LendingTemp { loan: 0 } })
+    assert !staged_const_slot_eligible(BirSlot { id: 0, name: "xt", ty: 0, kind: BirSlotKind.Temp, ownership: BirSlotOwn.CellDrop })
+    assert !staged_const_slot_eligible(BirSlot { id: 0, name: "lx", ty: 0, kind: BirSlotKind.Local, ownership: BirSlotOwn.LendingTemp { loan: 0 } })
+    assert !staged_const_slot_eligible(BirSlot { id: 0, name: "c", ty: 0, kind: BirSlotKind.Local, ownership: BirSlotOwn.CellDrop })
+
+    let m: BirModule = empty_module()
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U64 })
+    m.types.push(BirTypeNode.View { elem: 0 })
+    m.types.push(BirTypeNode.Mut { elem: 0 })
+    let whole = BirPlace { root: 0, projections: [] }
+    let indexed = BirPlace { root: 0, projections: [BirProj.Index { index: 1, elem_ty: 0, bounds: Bounds.Proved }] }
+    let projected = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 0, field_ty: 0 }] }
+    let other = BirPlace { root: 1, projections: [] }
+    let other_indexed = BirPlace { root: 1, projections: [BirProj.Index { index: 1, elem_ty: 0, bounds: Bounds.Proved }] }
+    let f = cg_fn(0, 0, [0, 1], [])
+
+    assert staged_const_slot_use(f, m, cg_inst(.StorePlace { place: whole.clone(), src: 3 }), 0) is .Fill { src, mode: .Consume } && src == 3
+    assert staged_const_slot_use(f, m, cg_inst(.StorePlace { place: projected.clone(), src: 3 }), 0) is .Other
+    assert staged_const_slot_use(f, m, cg_inst(.StorePlace { place: other.clone(), src: 3 }), 0) is .Other
+    let fill = cg_inst(.StorePlace { place: whole.clone(), src: 3 })
+    fill.ownership = .Some(.Fill { access: .Root { at: whole.clone() }, src: .Consume { reg: 3 } })
+    assert staged_const_slot_use(f, m, fill, 0) is .Fill { src, mode: .Consume } && src == 3
+    let acquire = cg_inst(.StorePlace { place: whole.clone(), src: 3 })
+    acquire.ownership = .Some(.Fill { access: .Root { at: whole.clone() }, src: .Acquire { reg: 3 } })
+    assert staged_const_slot_use(f, m, acquire, 0) is .Fill { src, mode: .Acquire } && src == 3
+    let acquire_mismatch = cg_inst(.StorePlace { place: whole.clone(), src: 3 })
+    acquire_mismatch.ownership = .Some(.Fill { access: .Root { at: whole.clone() }, src: .Acquire { reg: 2 } })
+    assert staged_const_slot_use(f, m, acquire_mismatch, 0) is .Other
+    let fill_non_store = cg_inst(.LoadPlace { dst: 0, place: indexed.clone() })
+    fill_non_store.ownership = .Some(.Fill { access: .Root { at: whole.clone() }, src: .Consume { reg: 3 } })
+    assert staged_const_slot_use(f, m, fill_non_store, 0) is .Other
+    let read_whole = cg_inst(.LoadPlace { dst: 0, place: indexed.clone() })
+    read_whole.ownership = .Some(.Read { dst: 0, access: .Root { at: whole.clone() }, loan: 0 })
+    assert staged_const_slot_use(f, m, read_whole, 0) is .Other
+    let read_on_store = cg_inst(.StorePlace { place: whole.clone(), src: 3 })
+    read_on_store.ownership = .Some(.Read { dst: 0, access: .Root { at: indexed.clone() }, loan: 0 })
+    assert staged_const_slot_use(f, m, read_on_store, 0) is .Other
+    let inspect = cg_inst(.StorePlace { place: whole.clone(), src: 3 })
+    inspect.ownership = .Some(.Fill { access: .Root { at: whole.clone() }, src: .Inspect { reg: 3 } })
+    assert staged_const_slot_use(f, m, inspect, 0) is .Other
+
+    // Shared multi-fill policy helpers (SSOT for LLVM plan_staged_consts and VM eval_is_staged_const_array).
+    let drop_consume = cg_inst(.ContractEnd)
+    drop_consume.ownership = .Some(.DropValue { src: .Consume { reg: 3 } })
+    assert staged_const_own_read(fill, 3, .ConsumeOnly) is .Fill
+    assert staged_const_own_read(fill, 2, .ConsumeOnly) is .Reject
+    assert staged_const_own_read(acquire, 3, .Owning) is .Fill
+    assert staged_const_own_read(acquire, 2, .Owning) is .Reject
+    assert staged_const_own_read(acquire, 3, .ConsumeOnly) is .Reject
+    assert staged_const_own_read(drop_consume, 3, .Owning) is .ConsumeDrop
+    assert staged_const_own_read(drop_consume, 3, .ConsumeOnly) is .ConsumeDrop
+    assert staged_const_own_read(inspect, 3, .Owning) is .Reject
+    let ok_slot = BirSlot { id: 0, name: "t", ty: 0, kind: .Temp, ownership: .Ordinary }
+    assert staged_array_slot_eligible(ok_slot, StagedArraySlot { slot_idx: 0, fills: 1, ok: true, used: true }, 0)
+    assert !staged_array_slot_eligible(ok_slot, StagedArraySlot { slot_idx: 1, fills: 1, ok: true, used: true }, 0)
+    assert !staged_array_slot_eligible(ok_slot, StagedArraySlot { slot_idx: 0, fills: 2, ok: true, used: true }, 0)
+    assert !staged_array_slot_eligible(ok_slot, StagedArraySlot { slot_idx: 0, fills: 1, ok: false, used: true }, 0)
+    assert !staged_array_slot_eligible(ok_slot, StagedArraySlot { slot_idx: 0, fills: 1, ok: true, used: false }, 0)
+    assert !staged_array_slot_eligible(ok_slot, StagedArraySlot { slot_idx: 0, fills: 1, ok: true, used: true }, 1)
+    assert staged_array_reg_eligible(StagedArrayReg { defs: 1, reads: 2, staged_fills: 2, bad: false, saw_acquire: true, saw_consume: true })
+    assert !staged_array_reg_eligible(StagedArrayReg { defs: 1, reads: 2, staged_fills: 2, bad: false, saw_acquire: true, saw_consume: false })
+    assert !staged_array_reg_eligible(StagedArrayReg { defs: 1, reads: 2, staged_fills: 1, bad: false, saw_acquire: false, saw_consume: true })
+    assert !staged_array_reg_eligible(StagedArrayReg { defs: 1, reads: 0, staged_fills: 0, bad: false, saw_acquire: false, saw_consume: true })
+    assert !staged_array_reg_eligible(StagedArrayReg { defs: 1, reads: 1, staged_fills: 1, bad: true, saw_acquire: false, saw_consume: true })
+    let fill_proj = cg_inst(BirOp.StorePlace { place: whole.clone(), src: 3 })
+    fill_proj.ownership = Option.Some(OwnershipOp.Fill { access: BirMem.Root { at: projected.clone() }, src: BirValueUse.Consume { reg: 3 } })
+    assert staged_const_slot_use(f, m, fill_proj, 0) is SlotUse.Other
+    let fill_other = cg_inst(BirOp.StorePlace { place: whole.clone(), src: 3 })
+    fill_other.ownership = Option.Some(OwnershipOp.Fill { access: BirMem.Root { at: other.clone() }, src: BirValueUse.Consume { reg: 3 } })
+    assert staged_const_slot_use(f, m, fill_other, 0) is SlotUse.Other
+
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.DropSlot { slot: 0 }), 0) is SlotUse.Other
+    let drop = cg_inst(BirOp.DropSlot { slot: 0 })
+    drop.ownership = Option.Some(OwnershipOp.Drop { access: BirMem.Root { at: whole.clone() }, flag: Option.None, reuse: Option.None })
+    assert staged_const_slot_use(f, m, drop, 0) is SlotUse.Drop
+    let drop_proj = cg_inst(BirOp.DropSlot { slot: 0 })
+    drop_proj.ownership = Option.Some(OwnershipOp.Drop { access: BirMem.Root { at: projected.clone() }, flag: Option.None, reuse: Option.None })
+    assert staged_const_slot_use(f, m, drop_proj, 0) is SlotUse.Other
+    let drop_other = cg_inst(BirOp.DropSlot { slot: 0 })
+    drop_other.ownership = Option.Some(OwnershipOp.Drop { access: BirMem.Root { at: other.clone() }, flag: Option.None, reuse: Option.None })
+    assert staged_const_slot_use(f, m, drop_other, 0) is SlotUse.Other
+
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.LoadPlace { dst: 0, place: indexed.clone() }), 0) is SlotUse.Indexed
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.LoadPlace { dst: 0, place: whole.clone() }), 0) is SlotUse.Other
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.LoadPlace { dst: 0, place: projected.clone() }), 0) is SlotUse.Other
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.LoadPlace { dst: 0, place: other_indexed.clone() }), 0) is SlotUse.Other
+
+    let load_read = cg_inst(BirOp.LoadPlace { dst: 0, place: indexed.clone() })
+    load_read.ownership = Option.Some(OwnershipOp.Read { dst: 0, access: BirMem.Root { at: indexed.clone() }, loan: 0 })
+    assert staged_const_slot_use(f, m, load_read, 0) is SlotUse.Indexed
+    let load_copy = cg_inst(BirOp.LoadPlace { dst: 0, place: indexed.clone() })
+    load_copy.ownership = Option.Some(OwnershipOp.Copy { dst: 0, access: BirMem.Root { at: indexed.clone() } })
+    assert staged_const_slot_use(f, m, load_copy, 0) is SlotUse.Indexed
+    let load_take = cg_inst(BirOp.LoadPlace { dst: 0, place: indexed.clone() })
+    load_take.ownership = Option.Some(OwnershipOp.Take { dst: 0, access: BirMem.Root { at: indexed.clone() } })
+    assert staged_const_slot_use(f, m, load_take, 0) is SlotUse.Other
+    let load_lend = cg_inst(BirOp.LoadPlace { dst: 0, place: indexed.clone() })
+    load_lend.ownership = Option.Some(OwnershipOp.Lend { loan: 0, access: BirMem.Root { at: indexed.clone() }, kind: BirLoanKind.View, parent: Option.None })
+    assert staged_const_slot_use(f, m, load_lend, 0) is SlotUse.Other
+
+    let view_fn = cg_fn(0, 0, [1], [])
+    assert staged_const_slot_use(view_fn, m, cg_inst(BirOp.LendPlace { dst: 0, place: indexed.clone() }), 0) is SlotUse.Indexed
+    assert staged_const_slot_use(view_fn, m, cg_inst(BirOp.LendPlace { dst: 0, place: whole.clone() }), 0) is SlotUse.Other
+    assert staged_const_slot_use(view_fn, m, cg_inst(BirOp.LendPlace { dst: 0, place: other_indexed.clone() }), 0) is SlotUse.Other
+    assert staged_const_slot_use(cg_fn(0, 0, [0], []), m, cg_inst(BirOp.LendPlace { dst: 0, place: indexed.clone() }), 0) is SlotUse.Other
+    assert staged_const_slot_use(cg_fn(0, 0, [2], []), m, cg_inst(BirOp.LendPlace { dst: 0, place: indexed.clone() }), 0) is SlotUse.Other
+    let boundary_fn = cg_fn(0, 0, [1, 1], [])
+    let boundary_dst = boundary_fn.reg_types.len().to_u32()
+    assert staged_const_slot_use(boundary_fn, m, cg_inst(BirOp.LendPlace { dst: boundary_dst, place: indexed.clone() }), 0) is SlotUse.Other
+    let type_boundary = m.types.len().to_u32()
+    assert staged_const_slot_use(cg_fn(0, 0, [type_boundary], []), m, cg_inst(BirOp.LendPlace { dst: 0, place: indexed.clone() }), 0) is SlotUse.Other
+
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.BufLen { dst: 0, source: BirBufRead.Place { place: indexed.clone() } }), 0) is SlotUse.Indexed
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.BufLen { dst: 0, source: BirBufRead.Place { place: whole.clone() } }), 0) is SlotUse.Other
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.BufLen { dst: 0, source: BirBufRead.Place { place: other_indexed.clone() } }), 0) is SlotUse.Other
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.BufLen { dst: 0, source: BirBufRead.Const { def: 0, fields: [] } }), 0) is SlotUse.Other
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.BufGet { dst: 0, source: BirBufRead.Place { place: indexed.clone() }, index: 0, bounds: Bounds.Proved, take: false }), 0) is SlotUse.Indexed
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.BufGet { dst: 0, source: BirBufRead.Place { place: indexed.clone() }, index: 0, bounds: Bounds.Proved, take: true }), 0) is SlotUse.Other
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.BufGet { dst: 0, source: BirBufRead.Place { place: whole.clone() }, index: 0, bounds: Bounds.Proved, take: false }), 0) is SlotUse.Other
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.BufGet { dst: 0, source: BirBufRead.Place { place: other_indexed.clone() }, index: 0, bounds: Bounds.Proved, take: false }), 0) is SlotUse.Other
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.BufGet { dst: 0, source: BirBufRead.Const { def: 0, fields: [] }, index: 0, bounds: Bounds.Proved, take: false }), 0) is SlotUse.Other
+
+    let slice_op = BirOp.BufSlice { dst: 0, elem_ty: 0, place: whole.clone(), start: 0, end: 0, writable: false, bounds: Bounds.Proved }
+    assert staged_const_slot_use(f, m, cg_inst(slice_op), 0) is SlotUse.Indexed
+    let slice_idx = BirOp.BufSlice { dst: 0, elem_ty: 0, place: indexed.clone(), start: 0, end: 0, writable: false, bounds: Bounds.Proved }
+    assert staged_const_slot_use(f, m, cg_inst(slice_idx), 0) is SlotUse.Indexed
+    let slice_proj = BirOp.BufSlice { dst: 0, elem_ty: 0, place: projected.clone(), start: 0, end: 0, writable: false, bounds: Bounds.Proved }
+    assert staged_const_slot_use(f, m, cg_inst(slice_proj), 0) is SlotUse.Other
+    let slice_other = BirOp.BufSlice { dst: 0, elem_ty: 0, place: other.clone(), start: 0, end: 0, writable: false, bounds: Bounds.Proved }
+    assert staged_const_slot_use(f, m, cg_inst(slice_other), 0) is SlotUse.Other
+    let slice_other_idx = BirOp.BufSlice { dst: 0, elem_ty: 0, place: other_indexed.clone(), start: 0, end: 0, writable: false, bounds: Bounds.Proved }
+    assert staged_const_slot_use(f, m, cg_inst(slice_other_idx), 0) is SlotUse.Other
+    let slice_w = BirOp.BufSlice { dst: 0, elem_ty: 0, place: whole.clone(), start: 0, end: 0, writable: true, bounds: Bounds.Proved }
+    assert staged_const_slot_use(f, m, cg_inst(slice_w), 0) is SlotUse.Other
+    let slice_own = cg_inst(slice_op)
+    slice_own.ownership = Option.Some(OwnershipOp.Read { dst: 0, access: BirMem.Root { at: whole.clone() }, loan: 0 })
+    assert staged_const_slot_use(f, m, slice_own, 0) is SlotUse.Other
+    assert staged_const_slot_use(f, m, cg_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit }), 0) is SlotUse.Other
+
+    let indexed_read = BirCallArg.ByPlace { place: indexed.clone(), convention: ParamConvention.Read }
+    let good_args: Vec<Vec<BirCallArg>> = [
+        [indexed_read.clone()],
+        [indexed_read.clone(), indexed_read.clone()],
+        [BirCallArg.ByPlace { place: other.clone(), convention: ParamConvention.Read }, indexed_read.clone()],
+        [indexed_read.clone(), BirCallArg.ByPlace { place: other.clone(), convention: ParamConvention.Read }],
+    ]
+    for args in good_args {
+        let call = cg_inst(BirOp.Call { dst: 0, callee: 1, args: args.clone() })
+        let callfn = cg_inst(BirOp.CallFn { dst: 0, callee: 1, args: args.clone() })
+        assert staged_const_slot_use(f, m, call, 0) is SlotUse.Indexed
+        assert staged_const_slot_use(f, m, callfn, 0) is SlotUse.Indexed
+    }
+    let other_args: Vec<Vec<BirCallArg>> = [
+        [BirCallArg.ByPlace { place: other.clone(), convention: ParamConvention.Read }],
+        [BirCallArg.ByValue { reg: 1, convention: ParamConvention.Read }],
+        [BirCallArg.ByPlace { place: whole.clone(), convention: ParamConvention.Read }],
+        [BirCallArg.ByPlace { place: projected.clone(), convention: ParamConvention.Read }],
+        [BirCallArg.ByPlace { place: indexed.clone(), convention: ParamConvention.Move }],
+        [BirCallArg.ByPlace { place: indexed.clone(), convention: ParamConvention.Inout }],
+        [indexed_read.clone(), BirCallArg.ByPlace { place: indexed.clone(), convention: ParamConvention.Inout }],
+        [indexed_read.clone(), BirCallArg.ByPlace { place: indexed.clone(), convention: ParamConvention.Move }],
+        [indexed_read.clone(), BirCallArg.ByPlace { place: whole.clone(), convention: ParamConvention.Read }],
+        [BirCallArg.ByPlace { place: whole.clone(), convention: ParamConvention.Read }, indexed_read.clone()],
+    ]
+    for args in other_args {
+        let call = cg_inst(BirOp.Call { dst: 0, callee: 1, args: args.clone() })
+        let callfn = cg_inst(BirOp.CallFn { dst: 0, callee: 1, args: args.clone() })
+        assert staged_const_slot_use(f, m, call, 0) is SlotUse.Other
+        assert staged_const_slot_use(f, m, callfn, 0) is SlotUse.Other
+    }
+}

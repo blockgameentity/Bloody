@@ -1,0 +1,474 @@
+/// BIR operand collectors plus H6 (`DestField`) aggregate-offset and
+/// H7 (`DestBuf`) in-place buffer-push safety helpers.
+namespace compiler;
+
+/// Decides register and slot homes in one walk (H1 `BorrowedPtr`, H2 `DestPlace`/`DestSret`, H3 `SretOut`, join
+/// edges, else `ScratchAlloca`/`Own`). A function naming a slot it does not have homes nothing.
+/// Appends `op`'s `defs`, `reads`, and `slots` into caller-owned scratch buffers via
+/// [[BirIds.push_locals]] with `.IdsOnly` (zero `writes` allocations or `BirPlace` clones).
+priv fn home_push_operands(op: BirOp, mut defs: Vec<u32>, mut reads: Vec<u32>, mut slots: Vec<u32>) {
+    let loc = LocalOperands {
+        defs: std.mem.take(mut defs),
+        reads: std.mem.take(mut reads),
+        slots: std.mem.take(mut slots),
+        writes: Vec.new(),
+        places: Vec.new(),
+        capture: .IdsOnly,
+    }
+    BirIds.push_locals(op, mut loc)
+    let LocalOperands { defs: d, reads: r, slots: s, .. } = move loc
+    defs = move d
+    reads = move r
+    slots = move s
+}
+
+@derive(Copy)
+priv struct DestFieldHead {
+    priv dst: u32
+    priv nfields: u64
+    priv use_byte_offset: bool
+}
+
+@derive(Copy)
+priv enum DestFieldSrc {
+    Struct { row: u64 }
+    Tuple
+    Enum { row: u64, vi: u64 }
+}
+
+priv fn dest_field_head(op: BirOp) -> Option<DestFieldHead> {
+    match op {
+        BirOp.MakeStruct { dst, fields, .. } => Option.Some(DestFieldHead { dst, nfields: fields.len(), use_byte_offset: false })
+        BirOp.MakeTuple { dst, elems, .. } => Option.Some(DestFieldHead { dst, nfields: elems.len(), use_byte_offset: false })
+        BirOp.MakeEnum { dst, fields, .. } => Option.Some(DestFieldHead { dst, nfields: fields.len(), use_byte_offset: true })
+        _ => Option.None
+    }
+}
+
+priv fn dest_field_reg(op: BirOp, fi: u64) -> u32 {
+    match op {
+        BirOp.MakeStruct { fields, .. } => fields[fi]
+        BirOp.MakeTuple { elems, .. } => elems[fi]
+        BirOp.MakeEnum { fields, .. } => fields[fi]
+        _ => 0u32
+    }
+}
+
+priv fn dest_field_ty(m: BirModule, src: DestFieldSrc, dty: u32, fi: u64) -> u32 {
+    match src {
+        DestFieldSrc.Struct { row } => m.structs[row].fields[fi].ty
+        DestFieldSrc.Tuple => match m.types[dty.to_u64()] { BirTypeNode.Tuple { items } => items[fi], _ => 0u32 }
+        DestFieldSrc.Enum { row, vi } => m.enums[row].variants[vi].fields[fi].ty
+    }
+}
+
+priv fn copy_offsets_if_len(mut out: Vec<u64>, src: Vec<u64>, want: u64) -> bool {
+    if src.len() != want { return false }
+    out.clear()
+    Vec.append_copy(mut out, src)
+    true
+}
+
+/// Validates an aggregate construction op whose fields are written directly without first zeroing
+/// `%areg_<dst>` and writes its field byte offsets into the caller's scratch `offsets` buffer:
+/// non-union `MakeStruct`, non-empty `MakeTuple`, dataful `MakeEnum` `NicheWords` (payload stored
+/// at byte 0), and non-cell dataful `MakeEnum` `LargeAggregate` tagged enums (each field at
+/// `payload_offset + variant_plan.offsets[i]`, strictly past the tag). `WordPair` enums and unions
+/// zero `%areg_<dst>` before writing fields and are excluded.
+priv fn fill_dest_field_offsets(m: BirModule, mut memo: AbiMemo, op: BirOp, dty: u32, mut offsets: Vec<u64>) -> Option<DestFieldSrc> {
+    match op {
+        BirOp.MakeStruct { fields, .. } => {
+            let BirTypeNode.Struct { def } = m.types[dty.to_u64()] else { return Option.None }
+            if ty_is_union(m, memo, dty) { return Option.None }
+            let at = memo_struct_row(memo, def) ?? return Option.None
+            let row = at.to_u64()
+            if m.structs[row].fields.len() != fields.len() { return Option.None }
+            let idx = ensure_struct_plan(m, mut memo, def) ?? return Option.None
+            let vs = memo.struct_plans.values_view()
+            if !copy_offsets_if_len(mut offsets, vs[idx].plan.offsets, fields.len()) { return Option.None }
+            Option.Some(DestFieldSrc.Struct { row })
+        }
+        BirOp.MakeTuple { elems, .. } => {
+            let BirTypeNode.Tuple { items } = m.types[dty.to_u64()] else { return Option.None }
+            if items.len() != elems.len() { return Option.None }
+            let idx = ensure_tuple_plan(m, mut memo, dty) ?? return Option.None
+            let vs = memo.tuple_plans.values_view()
+            if !copy_offsets_if_len(mut offsets, vs[idx].plan.offsets, elems.len()) { return Option.None }
+            Option.Some(DestFieldSrc.Tuple)
+        }
+        BirOp.MakeEnum { enum_hash, variant_idx, fields, .. } => {
+            let BirTypeNode.Enum { def } = m.types[dty.to_u64()] else { return Option.None }
+            if def != enum_hash { return Option.None }
+            let at = memo_enum_row(memo, enum_hash) ?? return Option.None
+            let row = at.to_u64()
+            let vi = variant_idx.to_u64()
+            if vi >= m.enums[row].variants.len() || is_cell(m.enums[row], m, variant_idx) { return Option.None }
+            if m.enums[row].variants[vi].fields.len() != fields.len() { return Option.None }
+            let kind = enum_abi_kind(m, mut memo, enum_hash) ?? return Option.None
+            let el = enum_layout(m, mut memo, enum_hash) ?? return Option.None
+            match kind {
+                EnumAbiKind.NicheWords { .. } => {
+                    if fields.len() != 1 || !(encoded_unit(el, variant_idx) is Option.None) { return Option.None }
+                    offsets.clear()
+                    offsets.push(0u64)
+                    Option.Some(DestFieldSrc.Enum { row, vi })
+                }
+                EnumAbiKind.LargeAggregate { .. } => {
+                    if !(el.encoding is EnumEncoding.Tagged) { return Option.None }
+                    let idx = ensure_variant_plan(m, mut memo, enum_hash, variant_idx) ?? return Option.None
+                    let v_align: u64 = 1
+                    let v_size: u64 = 0
+                    {
+                        let vs = memo.variant_plans.values_view()
+                        if !copy_offsets_if_len(mut offsets, vs[idx].plan.offsets, fields.len()) { return Option.None }
+                        v_align = vs[idx].plan.total.align
+                        v_size = vs[idx].plan.total.size
+                    }
+                    let voff = variant_payload_offset_in(el, v_align) ?? return Option.None
+                    if voff < el.tag_size { return Option.None }
+                    let pay_end = checked_add(voff, v_size) ?? return Option.None
+                    if pay_end > el.total.size { return Option.None }
+                    let prev_end: u64 = voff
+                    for i in 0..fields.len() {
+                        let off = checked_add(voff, offsets[i]) ?? return Option.None
+                        if off < prev_end { return Option.None }
+                        let fty = m.enums[row].variants[vi].fields[i].ty
+                        let fl = type_layout(m, mut memo, fty) ?? return Option.None
+                        let end = checked_add(off, fl.size) ?? return Option.None
+                        if end > pay_end { return Option.None }
+                        offsets[i] = off
+                        prev_end = end
+                    }
+                    Option.Some(DestFieldSrc.Enum { row, vi })
+                }
+                _ => Option.None
+            }
+        }
+        _ => Option.None
+    }
+}
+
+priv fn dest_buf_field_only(place: BirPlace, ns: u64) -> bool {
+    if place.root.to_u64() >= ns { return false }
+    for p in place.projections { if !(p is BirProj.Field { .. }) { return false } }
+    true
+}
+
+priv fn dest_buf_reg_borrowed(c: FnCtx, r: u32) -> bool {
+    let i = r.to_u64()
+    i < c.ownership.regs.len() && c.ownership.regs[i].borrowed
+}
+
+/// Whether `r` writes strictly to a private scratch cell or inside the H7 candidate `root_elem`
+/// (never a `DestPlace`, `DestSret`, `BorrowedPtr`, `BorrowPlace`, or another `DestBuf`).
+priv fn dest_buf_dst_local(regs: Vec<RegHome>, r: u32) -> bool {
+    let nr = regs.len()
+    let cur = r
+    for _step in 0..(nr + 1) {
+        let cu = cur.to_u64()
+        if cu >= nr { return false }
+        match regs[cu] {
+            RegHome.ScratchAlloca | RegHome.Dead => return true
+            RegHome.DestField { parent, .. } => { cur = parent }
+            _ => return false
+        }
+    }
+    false
+}
+
+/// Whether every `dead_uses` / `unused_def` on instruction `j` (with `io`) emits neither a drop
+/// call nor a zeroing store (i.e. owning dead uses are moved directly into a composite literal).
+priv fn dest_buf_kills_silent(m: BirModule, mut memo: AbiMemo, c: FnCtx, op: BirOp, io: InstOwnership) -> bool {
+    let nr = c.f.reg_types.len()
+    if io.unused_def is Option.Some(r) {
+        let ru = r.to_u64()
+        if ru >= nr { return false }
+        if !dest_buf_reg_borrowed(c, r) && (reg_needs_zero(c, r) || owns_buf(m, body_reg_ty(c, r), mut memo)) { return false }
+    }
+    for i in 0..io.dead_uses.len() {
+        let r = io.dead_uses[i]
+        let ru = r.to_u64()
+        if ru >= nr { return false }
+        if dest_buf_reg_borrowed(c, r) { continue }
+        if reg_needs_zero(c, r) { return false }
+        if !owns_buf(m, body_reg_ty(c, r), mut memo) { continue }
+        if !has_index(io.single_use_dead, r) { return false }
+        let moved_into = match op {
+            BirOp.MakeStruct { fields, .. } => has_index(fields, r)
+            BirOp.MakeTuple { elems, .. } => has_index(elems, r)
+            BirOp.MakeEnum { fields, .. } => has_index(fields, r)
+            _ => false
+        }
+        if !moved_into { return false }
+    }
+    true
+}
+
+/// Field-count threshold above which [[dest_buf_fields_moved]] builds lookup sets lazily.
+priv const DEST_FIELDS_SPILL: u64 = 16u64
+
+/// Whether every owning field of a composite literal at `j` is moved cleanly (no `glue_retain`).
+/// When `fs.len() > DEST_FIELDS_SPILL`, builds `seen_own` lazily on the first owning field (and
+/// `dead_set` as well when `io.single_use_dead.len() > DEST_FIELDS_SPILL`) to avoid `O(F * (D + F))`
+/// scans on wide literals.
+priv fn dest_buf_fields_moved(m: BirModule, mut memo: AbiMemo, c: FnCtx, own: Option<view InstOwnership>, fs: Vec<u32>) -> bool {
+    let nr = c.f.reg_types.len()
+    let n_own_regs = c.ownership.regs.len()
+    let nf = fs.len()
+    let wide = nf > DEST_FIELDS_SPILL
+    let seen_own: Set<u32> = Set.new<u32>()
+    let seen_ready = false
+    let dead_set: Set<u32> = Set.new<u32>()
+    let dead_ready = false
+    for i in 0..nf {
+        let fr = fs[i]
+        let fu = fr.to_u64()
+        if fu >= nr { return false }
+        let fty = body_reg_ty(c, fr)
+        if fty.to_u64() >= m.types.len() { return false }
+        if owns_buf(m, fty, mut memo) {
+            let Option.Some(io) = own else { return false }
+            if fu >= n_own_regs || c.ownership.regs[fu].borrowed { return false }
+            let is_dead = if wide && io.single_use_dead.len() > DEST_FIELDS_SPILL {
+                if !dead_ready {
+                    let ds: Set<u32> = Set.with_capacity(io.single_use_dead.len())
+                    for d in io.single_use_dead { let _ = ds.insert(d) }
+                    dead_set = ds
+                    dead_ready = true
+                }
+                dead_set.contains(fr)
+            } else { has_index(io.single_use_dead, fr) }
+            if !is_dead { return false }
+            if wide {
+                // Any duplicate of an owning register `fr` in `fs[0..i]` shares `body_reg_ty(c, fr)`,
+                // so tracking only owning fields is equivalent to scanning all of `fs[0..i]`.
+                if !seen_ready {
+                    let nd = io.single_use_dead.len()
+                    seen_own = Set.with_capacity(if nf < nd { nf } else { nd })
+                    seen_ready = true
+                }
+                if !seen_own.insert(fr) { return false }
+            } else if read_twice(fs, i, fr) { return false }
+        }
+    }
+    true
+}
+
+priv fn dest_buf_is_ref_ty(m: BirModule, ty: u32) -> bool {
+    let tu = ty.to_u64()
+    tu >= m.types.len() || m.types[tu] is BirTypeNode.View | BirTypeNode.Mut || is_thin_view(m, ty)
+}
+
+priv fn dest_buf_slot_disjoint(slots: Vec<SlotHome>, s: u32, g_ps: u32) -> bool {
+    let su = s.to_u64()
+    if su >= slots.len() || slots[su] is SlotHome.BorrowPtr { return false }
+    let g = group(slots, s)
+    g != g_ps && g.to_u64() < slots.len() && !(slots[g.to_u64()] is SlotHome.BorrowPtr)
+}
+
+/// Walks `DestField` and `InlinePlace` chains from `r`, rejecting `g_ps`, `SlotHome.BorrowPtr`
+/// roots, non-field `InlinePlace` loads (`Deref`/`Index`), and `view`/`mut` enum extractions so a
+/// read inside `[j_start, j_push)` can never dereference memory replaced by the hoisted grow.
+priv fn dest_buf_read_clean(m: BirModule, c: FnCtx, ops: Vec<BirOp>, regs: Vec<RegHome>, slots: Vec<SlotHome>, defs: Vec<SiteCount>, ns: u64, r: u32, g_ps: u32) -> bool {
+    let nr = regs.len()
+    let cur = r
+    for _step in 0..(nr + 1) {
+        let cu = cur.to_u64()
+        if cu >= nr { return false }
+        match regs[cu] {
+            RegHome.BorrowedPtr { slot } | RegHome.DestPlace { slot, .. } => return dest_buf_slot_disjoint(slots, slot, g_ps)
+            RegHome.DestSret | RegHome.ScratchAlloca => return true
+            RegHome.DestField { parent, .. } => { cur = parent }
+            RegHome.InlinePlace => {
+                let SiteCount.One { site: dk } = defs[cu] else { return false }
+                if dk >= ops.len() { return false }
+                match ops[dk] {
+                    BirOp.LoadPlace { place, .. } => return dest_buf_field_only(place, ns) && dest_buf_slot_disjoint(slots, place.root, g_ps)
+                    BirOp.ExtractEnumField { src, .. } => {
+                        if src.to_u64() >= nr || dest_buf_is_ref_ty(m, body_reg_ty(c, src)) { return false }
+                        cur = src
+                    }
+                    _ => return false
+                }
+            }
+            RegHome.Dead | RegHome.BorrowPlace { .. } | RegHome.DestBuf { .. } => return false
+        }
+    }
+    false
+}
+
+priv fn dest_buf_load_ok(m: BirModule, mut memo: AbiMemo, c: FnCtx, regs: Vec<RegHome>, slots: Vec<SlotHome>, inst: BirInst, dst: u32, lp: BirPlace, g_ps: u32) -> bool {
+    let ns = c.f.slots.len()
+    let nr = c.f.reg_types.len()
+    let du = dst.to_u64()
+    if du >= nr || !dest_buf_field_only(lp, ns) || !dest_buf_slot_disjoint(slots, lp.root, g_ps) { return false }
+    let dty = body_reg_ty(c, dst)
+    if dty.to_u64() >= m.types.len() { return false }
+    let owned_ty = owns_buf(m, dty, mut memo)
+    let own_ok = match inst.ownership {
+        Option.None => !owned_ty
+        Option.Some(OwnershipOp.Take { dst: td, access }) => {
+            td == dst && match access {
+                BirMem.Root { at } => dest_buf_field_only(at, ns) && dest_buf_slot_disjoint(slots, at.root, g_ps)
+                _ => false
+            }
+        }
+        Option.Some(OwnershipOp.Read { dst: rd, access, .. }) | Option.Some(OwnershipOp.Copy { dst: rd, access }) => {
+            !owned_ty && rd == dst && match access {
+                BirMem.Root { at } => dest_buf_field_only(at, ns) && dest_buf_slot_disjoint(slots, at.root, g_ps)
+                _ => false
+            }
+        }
+        _ => false
+    }
+    if !own_ok { return false }
+    match regs[du] {
+        RegHome.BorrowedPtr { slot } => slot == lp.root && !owned_ty && !(inst.ownership is Option.Some(OwnershipOp.Take { .. }))
+        RegHome.InlinePlace => !owned_ty
+        _ => dest_buf_dst_local(regs, dst)
+    }
+}
+
+/// Role of an instruction inside a `DestBuf` candidate interval `[j_start, j_push)`.
+@derive(Copy)
+priv enum DestBufInstRole {
+    /// Defines the pushed aggregate register `elem`.
+    Root,
+    /// Defines a nested H6 `DestField` descendant of `elem`.
+    Homed,
+    /// Any other instruction intervening inside the interval.
+    Other,
+}
+
+/// Borrowed per-candidate inputs shared across instructions checked by [[dest_buf_inst_ok]].
+@derive(Copy)
+priv struct DestBufCheckCtx {
+    priv m: view BirModule
+    priv c: view FnCtx
+    priv ops: view Vec<BirOp>
+    priv regs: view Vec<RegHome>
+    priv slots: view Vec<SlotHome>
+    priv defs: view Vec<SiteCount>
+    priv g_ps: u32
+}
+
+/// Whether `inst` in `[j_start, j_push)` is trap-free, call-free, allocation-free, and cannot
+/// mutate or alias the target buffer's slot group `ctx.g_ps` (nor write a shared destination).
+priv fn dest_buf_inst_ok(
+    ctx: DestBufCheckCtx,
+    mut memo: AbiMemo,
+    inst: BirInst,
+    own: Option<view InstOwnership>,
+    role: DestBufInstRole,
+    mut sc_defs: Vec<u32>,
+    mut sc_reads: Vec<u32>,
+    mut sc_slots: Vec<u32>,
+) -> bool {
+    let DestBufCheckCtx { m, c, ops, regs, slots, defs, g_ps } = ctx
+    let nr = c.f.reg_types.len()
+    let ns = c.f.slots.len()
+    match own {
+        Option.Some(io) => if !dest_buf_kills_silent(m, mut memo, c, inst.op, io) { return false }
+        Option.None => ()
+    }
+    let not_root = !(role is DestBufInstRole.Root)
+    let is_other = role is DestBufInstRole.Other
+    let op_ok = match inst.op {
+        BirOp.MakeArrayRepeat { dst, elem_ty, elem: fill_r, .. } => {
+            inst.ownership is Option.None && dst.to_u64() < nr && elem_ty.to_u64() < m.types.len()
+                && fill_r.to_u64() < nr && !owns_buf(m, elem_ty, mut memo)
+                && !owns_buf(m, body_reg_ty(c, fill_r), mut memo)
+                && dest_buf_dst_local(regs, dst)
+        }
+        BirOp.MakeStruct { dst, fields, .. } => {
+            inst.ownership is Option.None && dst.to_u64() < nr
+                && body_reg_ty(c, dst).to_u64() < m.types.len()
+                && !ty_is_union(m, memo, body_reg_ty(c, dst))
+                && dest_buf_dst_local(regs, dst)
+                && dest_buf_fields_moved(m, mut memo, c, own, fields)
+                && make_struct_narrow_trap_free(m, memo, c.f, dst, fields)
+        }
+        BirOp.MakeTuple { dst, elems } => {
+            inst.ownership is Option.None && dst.to_u64() < nr
+                && dest_buf_dst_local(regs, dst)
+                && dest_buf_fields_moved(m, mut memo, c, own, elems)
+        }
+        .MakeEnum { dst, enum_hash, variant_idx, fields } => {
+            inst.ownership is .None && dst.to_u64() < nr
+                && dest_buf_dst_local(regs, dst)
+                && dest_buf_fields_moved(m, mut memo, c, own, fields)
+                && make_enum_narrow_trap_free(m, memo, c.f, enum_hash, variant_idx, fields)
+        }
+        BirOp.BufNew { dst, .. } | BirOp.StrConst { dst, .. } => {
+            not_root && inst.ownership is Option.None && dst.to_u64() < nr && dest_buf_dst_local(regs, dst)
+        }
+        BirOp.LoadConstDef { dst, .. } => {
+            not_root && inst.ownership is Option.None && dst.to_u64() < nr
+                && body_reg_ty(c, dst).to_u64() < m.types.len()
+                && !owns_buf(m, body_reg_ty(c, dst), mut memo)
+                && dest_buf_dst_local(regs, dst)
+        }
+        BirOp.LoadPlace { dst, place } => {
+            not_root && dest_buf_load_ok(m, mut memo, c, regs, slots, inst, dst, place, g_ps)
+        }
+        BirOp.TakeSlot { dst, slot } => {
+            not_root && dest_buf_load_ok(m, mut memo, c, regs, slots, inst, dst, BirPlace { root: slot, projections: [] }, g_ps)
+        }
+        BirOp.Copy { dst, src } => {
+            not_root && dst.to_u64() < nr && src.to_u64() < nr
+                && body_reg_ty(c, dst).to_u64() < m.types.len()
+                && body_reg_ty(c, src).to_u64() < m.types.len()
+                && !owns_buf(m, body_reg_ty(c, dst), mut memo)
+                && !owns_buf(m, body_reg_ty(c, src), mut memo)
+                && (inst.ownership is Option.None || inst.ownership is Option.Some(OwnershipOp.CopyReg { .. }))
+                && dest_buf_dst_local(regs, dst)
+        }
+        BirOp.Const { dst, .. } | BirOp.TypeSize { dst, .. } | BirOp.TargetLinux { dst } | BirOp.TargetOs { dst } | BirOp.Cast { dst, .. } => {
+            is_other && inst.ownership is Option.None && dst.to_u64() < nr && dest_buf_dst_local(regs, dst)
+        }
+        BirOp.ExtractEnumTag { dst, src, .. } => {
+            is_other && inst.ownership is Option.None && dst.to_u64() < nr && src.to_u64() < nr
+                && !dest_buf_is_ref_ty(m, body_reg_ty(c, src))
+                && dest_buf_dst_local(regs, dst)
+        }
+        BirOp.SliceLen { dst, place } => {
+            if !is_other || !(inst.ownership is Option.None) || dst.to_u64() >= nr { false }
+            else if !dest_buf_field_only(place, ns) || !dest_buf_slot_disjoint(slots, place.root, g_ps) { false }
+            else {
+                let pty = place_type(c.f, place).to_u64()
+                pty < m.types.len() && m.types[pty] is BirTypeNode.Slice && dest_buf_dst_local(regs, dst)
+            }
+        }
+        BirOp.Unary { dst, op: uo, .. } => is_other && inst.ownership is Option.None && dst.to_u64() < nr && dest_buf_dst_local(regs, dst) && is_pure_scalar_unary(uo)
+        BirOp.Binary { dst, op: bo, .. } => is_other && inst.ownership is Option.None && dst.to_u64() < nr && dest_buf_dst_local(regs, dst) && is_pure_scalar_binary(bo)
+        BirOp.ExtractField { dst, base_ty, base, .. } => {
+            is_other && inst.ownership is Option.None && dst.to_u64() < nr && base.to_u64() < nr
+                && base_ty.to_u64() < m.types.len() && body_reg_ty(c, dst).to_u64() < m.types.len()
+                && !dest_buf_is_ref_ty(m, body_reg_ty(c, base))
+                && !owns_buf(m, base_ty, mut memo) && !owns_buf(m, body_reg_ty(c, dst), mut memo)
+                && dest_buf_dst_local(regs, dst)
+        }
+        BirOp.ExtractEnumField { dst, src, .. } => {
+            is_other && inst.ownership is Option.None && dst.to_u64() < nr && src.to_u64() < nr
+                && body_reg_ty(c, src).to_u64() < m.types.len() && body_reg_ty(c, dst).to_u64() < m.types.len()
+                && !dest_buf_is_ref_ty(m, body_reg_ty(c, src))
+                && !owns_buf(m, body_reg_ty(c, src), mut memo) && !owns_buf(m, body_reg_ty(c, dst), mut memo)
+                && !reg_needs_zero(c, src)
+                && (regs[dst.to_u64()] is RegHome.InlinePlace || dest_buf_dst_local(regs, dst))
+        }
+        _ => false
+    }
+    if !op_ok { return false }
+    sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
+    home_push_operands(inst.op, mut sc_defs, mut sc_reads, mut sc_slots)
+    for r in sc_reads {
+        if r.to_u64() >= nr || !dest_buf_read_clean(m, c, ops, regs, slots, defs, ns, r, g_ps) { return false }
+    }
+    if own_read_reg(inst.ownership) is Option.Some(r) {
+        if r.to_u64() >= nr || !dest_buf_read_clean(m, c, ops, regs, slots, defs, ns, r, g_ps) { return false }
+    }
+    for s in sc_slots {
+        if s.to_u64() >= ns || group(slots, s) == g_ps { return false }
+    }
+    true
+}

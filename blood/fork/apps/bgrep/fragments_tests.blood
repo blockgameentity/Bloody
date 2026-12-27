@@ -1,0 +1,429 @@
+namespace bgrep
+
+fn fragment_matches_data(plan: FragmentPlan, data: [u8]) -> bool {
+    let n: u64 = plan.count.to_u64()
+    if plan.is_and {
+        for i in 0..n {
+            if (partition_bits32(data, plan.reqs[i].desc) & plan.reqs[i].bit) == 0u32 { return false }
+        }
+        true
+    } else {
+        for i in 0..n {
+            if (partition_bits32(data, plan.reqs[i].desc) & plan.reqs[i].bit) != 0u32 { return true }
+        }
+        false
+    }
+}
+
+fn test_plan(args: Vec<str>) -> Option<FragmentPlan> fails { Fault, regex.Refused } {
+    let opts = parse_argv(args.view_of())?
+    fragment_plan_opts(Engine.new(opts)?, query_no_unicode(opts))
+}
+
+test "a required trigram survives every byte alignment and either arm of a choice" {
+    let .Some(plan) = test_plan(["foo|bar"])? else { assert false; return }
+    let data = std.bytes.Bytes.new()
+    for _i in 0..130 {
+        data.push_byte('x')
+        let pos = data.len()
+        data.push_bytes(b"foo")
+        assert fragment_matches_data(plan, data.view_of())
+        data.truncate(pos)
+        data.push_bytes(b"bar")
+        assert fragment_matches_data(plan, data.view_of())
+        data.truncate(pos)
+    }
+    assert !fragment_matches_data(plan, b"nothing here")
+}
+
+test "fragment selection uses required literals, inner suffixes, folds, and refuses unsafe/nullable arms" {
+    assert test_plan(["foo[0-9]+"])? is .Some(_)
+    assert test_plan(["-F", "a.b"])? is .Some(_)
+    assert test_plan(["-F", "-e", "foo", "-e", "ba"])? is .None
+    assert test_plan(["foo|b?"])? is .None
+    assert test_plan(["a.*b"])? is .None
+    assert test_plan(["[a-z]+"])? is .None
+    // Inner required literals & folded patterns are soundly extracted:
+    let .Some(susp) = test_plan(["[A-Z]+_SUSPEND"])? else { assert false; return }
+    assert fragment_matches_data(susp, b"PM_SUSPEND_MEM")
+    assert !fragment_matches_data(susp, b"just ordinary c code")
+
+    let .Some(crbug) = test_plan(["(?i)\\bTODO\\((?:crbug\\.com/\\d+|[a-zA-Z][\\w.-]*)\\)"])? else { assert false; return }
+    assert fragment_matches_data(crbug, b"// ToDo(crbug.com/12345)")
+    assert fragment_matches_data(crbug, b"// todo(alice)")
+    assert !fragment_matches_data(crbug, b"// nothing to do here")
+
+    let .Some(alt3) = test_plan(["ERROR|WARN|FATAL"])? else { assert false; return }
+    assert fragment_matches_data(alt3, b"x ERROR y")
+    assert fragment_matches_data(alt3, b"x WARN y")
+    assert fragment_matches_data(alt3, b"x FATAL y")
+    assert !fragment_matches_data(alt3, b"all good info")
+
+    // Unicode fold orbits (`k`/`K`, `s`/`ſ`): safe suffix `elvin` / `tep` still matches Unicode twins!
+    let .Some(kelv) = test_plan(["(?i)kelvin"])? else { assert false; return }
+    assert fragment_matches_data(kelv, "Kelvin")
+    assert fragment_matches_data(kelv, b"KELVIN")
+    let .Some(step) = test_plan(["-i", "ſtep"])? else { assert false; return }
+    assert fragment_matches_data(step, "ſtep")
+    assert fragment_matches_data(step, b"STEP")
+    // Pure s/k folded short literals with no 3-byte safe run are refused.
+    assert test_plan(["(?i)sks"])? is .None
+    assert test_plan(["-i", "ks"])? is .None
+}
+
+test "a fragment partition records other windows and includes the final trigram" {
+    let .Some(first) = test_plan(["TODO"])? else { assert false; return }
+    let .Some(next) = test_plan(["TOP"])? else { assert false; return }
+    let bits = partition_bits32(b"xxTOOTOP", next.reqs[0].desc)
+    assert (bits & next.reqs[0].bit) != 0u32
+    assert !fragment_matches_data(first, b"xxTOOTOP")
+    assert partition_bits32(b"TO", next.reqs[0].desc) == 0u32
+}
+
+test "folded trigram partition survives every byte alignment across 64-byte SIMD boundaries" {
+    let .Some(plan) = test_plan(["(?i)\\bTODO\\((?:crbug\\.com/\\d+|[a-zA-Z][\\w.-]*)\\)"])? else { assert false; return }
+    let data = std.bytes.Bytes.new()
+    for _i in 0..140 {
+        data.push_byte('z')
+        let pos = data.len()
+        data.push_bytes(b"tOdO(crbug.com/1)")
+        assert fragment_matches_data(plan, data.view_of())
+        data.truncate(pos)
+    }
+    assert !fragment_matches_data(plan, b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+}
+
+test "per-row integrity tag catches single-bit corruption in every byte of a 64-byte row" {
+    let row = std.bytes.Bytes.with_capacity(ROW_V2)
+    let bits: [u32; 8] = [0x11u32, 0x22u32, 0x33u32, 0x44u32, 0x55u32, 0x66u32, 0x77u32, 0x88u32]
+    push_row_v2(mut row, 12345u64, 999_000_000_123u64, 999_000_000_456u64, 4096u32, 0x00FFu16, bits)
+    assert row.len() == ROW_V2
+    assert row_tag_ok(row.view_of(), 0)
+    for byte_i in 0..ROW_V2 {
+        let corrupted = std.bytes.Bytes.with_capacity(ROW_V2)
+        corrupted.push_bytes(row.view_of())
+        let sl: [u8] = corrupted.slice_mut(byte_i, byte_i + 1)
+        sl[0] = sl[0] ^ 1u8
+        assert !row_tag_ok(corrupted.view_of(), 0)
+    }
+}
+
+test "multi-slot resolver packs 4 benchmark patterns into 8 slots with zero eviction and evicts cleanly on 9th" {
+    let .Some(p1) = test_plan(["TODO"])? else { assert false; return }
+    let .Some(p2) = test_plan(["(?i)\\bTODO\\((?:crbug\\.com/\\d+|[a-zA-Z][\\w.-]*)\\)"])? else { assert false; return }
+    let .Some(p3) = test_plan(["[A-Z]+_SUSPEND"])? else { assert false; return }
+    let .Some(p4) = test_plan(["ERROR|WARN|FATAL"])? else { assert false; return }
+    let .Some(p5) = test_plan(["XYZ123"])? else { assert false; return }
+    let c = FragmentCache {
+        path: "", root: DevIno { dev: 1, ino: 1 }, plan: p1, before: 100, written: 0, header_before: 0,
+        row_count: 0, table_len: 0, table_mask: 0, rows_off: 0, dir_section_off: 0,
+        dir_snap_ok: false, dir_filter_sig: 0, dir_has_loaded: false,
+        dir_count: 0, dir_table_len: 0, dir_table_mask: 0, dir_blob_off: 0, dir_blob_end: 0,
+        active_slot_count: 0u32, active_descs: [0u32; 8], evicted_mask: 0u16, has_loaded: false,
+    }
+    resolve_plan_slots(mut c)
+    assert c.evicted_mask == 0u16
+    c.plan = p2; resolve_plan_slots(mut c); assert c.evicted_mask == 0u16
+    c.plan = p3; resolve_plan_slots(mut c); assert c.evicted_mask == 0u16
+    c.plan = p4; resolve_plan_slots(mut c); assert c.evicted_mask == 0u16
+    assert c.active_slot_count == 8u32
+    // A 9th distinct bigram evicts a non-pinned slot cleanly and records it in `evicted_mask`.
+    c.plan = p5; resolve_plan_slots(mut c)
+    assert c.active_slot_count == 8u32 && c.evicted_mask != 0u16
+}
+
+test "FragmentAccum matches whole-file partition_bits32 across line-bounded chunks" {
+    let .Some(p) = test_plan(["[A-Z]+_SUSPEND"])? else { assert false; return }
+    let c = FragmentCache {
+        path: "", root: DevIno { dev: 1, ino: 1 }, plan: p, before: 100, written: 0, header_before: 0,
+        row_count: 0, table_len: 0, table_mask: 0, rows_off: 0, dir_section_off: 0,
+        dir_snap_ok: false, dir_filter_sig: 0, dir_has_loaded: false,
+        dir_count: 0, dir_table_len: 0, dir_table_mask: 0, dir_blob_off: 0, dir_blob_end: 0,
+        active_slot_count: 0u32, active_descs: [0u32; 8], evicted_mask: 0u16, has_loaded: false,
+    }
+    resolve_plan_slots(mut c)
+    let acc = FragmentAccum.begin(c, b"", 0)
+    acc.feed(c, b"alpha line one\n")
+    acc.feed(c, b"PM_SUSPEND_MEM\n")
+    acc.feed(c, b"omega trailing\n")
+    let whole: [u8] = b"alpha line one\nPM_SUSPEND_MEM\nomega trailing\n"
+    for i in 0..c.plan.count.to_u64() {
+        let s: u64 = c.plan.reqs[i].slot.to_u64()
+        assert acc.bits[s] == partition_bits32(whole, c.plan.reqs[i].desc)
+    }
+}
+
+test "cache switches follow command-line order" {
+    let off: Vec<str> = ["--cache", "--no-cache", "foo"]
+    let on: Vec<str> = ["--no-cache", "--cache", "foo"]
+    assert parse_argv(off.view_of())?.cache == .Some(false)
+    assert parse_argv(on.view_of())?.cache == .Some(true)
+}
+
+test "an opted-in walk saves mapped file and directory hits and rejects stale ones" {
+    if std.os.target_os() >= 2 { return }
+    provide {
+        std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live,
+        std.sys.Env.Test, std.sys.Stdio.Null,
+        std.tasks.Tasks.Deterministic, walk.DarwinBulkSys,
+    } {
+        let tmp = std.os.temp_dir("/tmp", "b2_bgrep_mapped")?
+        defer t_cleanup(tmp)
+        std.sys.Env.Test.set("BGREP_CACHE_DIR", "$tmp/cache")
+        let root = "$tmp/root"
+        let sub = "$root/sub"
+        std.sys.Fs.make_dir_all(sub)?
+        let path = t_text(sub, "a", "bar\n")?
+        let opts = t_opts(["--cache", "--no-ignore", "foo", root.clone()])?
+        let engine = Engine.new(opts)?
+
+        // Cross only the fixture's current second, plus one coarse filesystem clock tick.
+        // Both the file and its directory must predate the real generation cutoff.
+        let now = std.time.wall_ns().to_u64()
+        std.sys.Clock.sleep(std.time.nanos(1_000_000_000 - now % 1_000_000_000 + 10_000_000))
+        let (cold, empty) = open_fragments(opts, engine)
+        defer { let _ = try std.ReadMap.close(move empty); () }
+        assert cold is .Some
+        assert empty.len() == 0
+        opts.fragments = cold
+        let totals = Totals {}
+        let sink = std.bytes.Bytes.new()
+        let ctx = Ctx.new(0, 0)
+        let result = par_search_dir_cached(root, .Keep, .None, [], opts, engine, false, 2, .Buffer,
+            std.ReadMap.view_of(empty), mut totals, mut sink, mut ctx)?
+        assert !result.had_error && !result.matched
+
+        // Reopen with only the environment opt-in. A cold fallback cannot satisfy either hit.
+        std.sys.Env.Test.set("BGREP_CACHE", "1")
+        let env_opts = t_opts(["--no-ignore", "foo", root.clone()])?
+        let (warm, mapped) = open_fragments(env_opts, engine)
+        defer { let _ = try std.ReadMap.close(move mapped); () }
+        let .Some(c) = warm else { assert false; return }
+        assert c.has_loaded && c.row_count == 1
+        assert c.dir_has_loaded && c.dir_count == 1
+        let bytes = std.ReadMap.view_of(mapped)
+        let dir = std.os.DirFd.open_dir(sub)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let names = std.bytes.Bytes.new()
+        let subs: Vec<walk.RawDirItem> = []
+        let files: Vec<walk.RawDirItem> = []
+        assert probe_dir_snap(c, bytes, dir, c.dir_filter_sig, mut names, mut subs, mut files)
+        assert files.len() == 1 && subs.len() == 0
+        let off = files[0].off.to_u64()
+        let len = files[0].len.to_u64()
+        assert names.view_of()[off..off + len].eq(b"a")
+        assert probe_fragments(c, bytes, dir, names, off, len) is .Skip
+
+        // An in-place same-length edit invalidates only the row; adding a name invalidates the listing.
+        let fd = std.os.open(path, std.os.O_RDWR, 0)?
+        defer std.os.close_quiet(move fd)
+        assert fd.pwrite(b"foo", 0)? == 3
+        assert !(probe_fragments(c, bytes, dir, names, off, len) is .Skip)
+        assert probe_dir_snap(c, bytes, dir, c.dir_filter_sig, mut names, mut subs, mut files)
+        let _ = t_text(sub, "b", "foo\n")?
+        assert !probe_dir_snap(c, bytes, dir, c.dir_filter_sig, mut names, mut subs, mut files)
+
+        std.sys.Env.Test.set("BGREP_NO_CACHE", "1")
+        let (disabled, unused) = open_fragments(opts, engine)
+        defer { let _ = try std.ReadMap.close(move unused); () }
+        assert disabled is .None && unused.len() == 0
+    }
+}
+
+test "DirSnap filter signature stamps parent ignores and worktree excludes from relative roots" {
+    provide { std.sys.SystemFs, std.os.Libc, EmptyEnv } {
+        let root: str = std.os.temp_dir("/tmp", "b2_bgrep_dsig")?
+        defer t_cleanup(root)
+        let sub: str = std.path.join(root, "sub")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git/info"))?
+        std.sys.Fs.write(std.path.join(root, ".gitignore"), text("a\n"))?
+        let opts: Options = argv_opts(["foo"])?
+        // No file is inside the racy window, so every stamp is trusted.
+        let never: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+        // `sub` (as for `bgrep foo sub`) and `.` from inside it resolve to the absolute root.
+        let (ok_rel, s_rel) = compute_dir_filter_sig_at(opts, b"sub", root, never)
+        let (ok_dot, s_dot) = compute_dir_filter_sig_at(opts, b".", sub, never)
+        let (ok_abs, s_abs) = compute_dir_filter_sig_at(opts, sub, b"", never)
+        assert ok_rel && ok_dot && ok_abs && s_rel == s_abs && s_dot == s_abs
+        // Ignore-file glob case folding changes which paths a listing keeps, so it keys the signature.
+        let ci: Options = argv_opts(["--ignore-file-case-insensitive", "foo"])?
+        let (ok_ci, s_ci) = compute_dir_filter_sig_at(ci, sub, b"", never)
+        assert ok_ci && s_ci != s_abs
+        // A non-UTF-8 root never trusts DirSnap: it cannot be canonicalized like the walker's root.
+        let raw_root: Vec<u8> = [47u8, 116u8, 109u8, 112u8, 47u8, 0xFFu8]
+        let (ok_raw, _) = compute_dir_filter_sig_at(opts, raw_root.view_of(), b"", never)
+        assert !ok_raw
+        // A relative root with no absolute working directory never trusts DirSnap.
+        let (ok_nocwd, _) = compute_dir_filter_sig_at(opts, b"sub", b"", never)
+        assert !ok_nocwd
+
+        // A parent `.gitignore` edit invalidates a relative root.
+        std.sys.Fs.write(std.path.join(root, ".gitignore"), text("a\nb\n"))?
+        let (ok2, s2) = compute_dir_filter_sig_at(opts, b"sub", root, never)
+        let (_, s2_dot) = compute_dir_filter_sig_at(opts, b".", sub, never)
+        assert ok2 && s2 != s_rel && s2_dot == s2
+        // So does a parent `.git/info/exclude`, and a new `.git` boundary right at the root.
+        std.sys.Fs.write(std.path.join(root, ".git/info/exclude"), text("x\n"))?
+        let (_, s3) = compute_dir_filter_sig_at(opts, b".", sub, never)
+        assert s3 != s2
+        std.sys.Fs.make_dir_all(std.path.join(sub, ".git"))?
+        let (_, s4) = compute_dir_filter_sig_at(opts, b".", sub, never)
+        assert s4 != s3
+
+        // A linked worktree's `.git` pointer file leads to the shared `commondir` exclude.
+        let main_git: str = std.path.join(root, "main/.git")
+        std.sys.Fs.make_dir_all(std.path.join(main_git, "info"))?
+        std.sys.Fs.make_dir_all(std.path.join(main_git, "worktrees/wt"))?
+        std.sys.Fs.write(std.path.join(main_git, "worktrees/wt/commondir"), text("../..\n"))?
+        let wt: str = std.path.join(root, "wt")
+        std.sys.Fs.make_dir_all(wt)?
+        std.sys.Fs.write(std.path.join(wt, ".git"), text("gitdir: ${main_git}/worktrees/wt\n"))?
+        let (ok_w1, w1) = compute_dir_filter_sig_at(opts, b".", wt, never)
+        std.sys.Fs.write(std.path.join(main_git, "info/exclude"), text("secret\n"))?
+        let (ok_w2, w2) = compute_dir_filter_sig_at(opts, b".", wt, never)
+        assert ok_w1 && ok_w2 && w1 != w2
+        // `--no-ignore-parent` drops parent rules but keeps the ancestor `.git` boundary.
+        let np: Options = argv_opts(["--no-ignore-parent", "foo"])?
+        let (_, n1) = compute_dir_filter_sig_at(np, b"sub", root, never)
+        std.sys.Fs.write(std.path.join(root, ".gitignore"), text("a\nb\nc\n"))?
+        let (_, n2) = compute_dir_filter_sig_at(np, b"sub", root, never)
+        assert n1 == n2
+    }
+}
+
+test "the cache directory keeps at most CACHE_MAX_FILES generations and drops pre-v2 files" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_bgrep_prune")?
+        defer t_cleanup(dir)
+        for i in 0..40 {
+            std.sys.Fs.write("$dir/fragments-1-${i}.v2.bin", text("x"))?
+        }
+        std.sys.Fs.write("$dir/fragments-1-900.bin", text("old"))?
+        std.sys.Fs.write("$dir/unrelated.bin", text("keep"))?
+        std.sys.Fs.make_dir_all("$dir/fragments-dir.v2.bin")?
+        let keep: str = "$dir/fragments-1-7.v2.bin"
+        prune_cache_dir(dir, keep)
+        let gens: u64 = 0
+        for ent in std.sys.Fs.list(dir)? {
+            if ent.kind is std.sys.FileKind.File && ent.name.ends_with(".v2.bin") { gens += 1 }
+        }
+        assert gens == CACHE_MAX_FILES
+        assert std.sys.Fs.exists(keep)?
+        assert !std.sys.Fs.exists("$dir/fragments-1-900.bin")?
+        assert std.sys.Fs.exists("$dir/unrelated.bin")? && std.sys.Fs.exists("$dir/fragments-dir.v2.bin")?
+        // Under the cap, nothing is removed.
+        prune_cache_dir(dir, keep)
+        let again: u64 = 0
+        for ent in std.sys.Fs.list(dir)? {
+            if ent.kind is std.sys.FileKind.File && ent.name.ends_with(".v2.bin") { again += 1 }
+        }
+        assert again == CACHE_MAX_FILES
+    }
+}
+
+priv fn make_dir_snap_blob(
+    ino: u64, mtime: u64, ctime: u64, dig_sig: u64, n_subs: u32, n_files: u32, payload: [u8],
+) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(DIR_HEADER + 4 + DIR_REC_HDR + payload.len)
+    for _i in 0..DIR_HEADER { out.push_byte(0u8) }
+    out.push_u32_le(1u32)
+    let names_len: u32 = payload.len.to_u32()
+    let tag: u32 = compute_dir_tag(ino, mtime, ctime, dig_sig, n_subs, n_files, names_len, payload)
+    out.push_u64_le(ino)
+    out.push_u64_le(mtime)
+    out.push_u64_le(ctime)
+    out.push_u64_le(dig_sig)
+    out.push_u32_le(n_subs)
+    out.push_u32_le(n_files)
+    out.push_u32_le(names_len)
+    out.push_u32_le(tag)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn make_dir_snap_cache(dev: u64, ino: u64, cutoff: u64, blob_end: u64, plan: FragmentPlan, loaded: bool) -> FragmentCache {
+    FragmentCache {
+        path: "", root: DevIno { dev, ino }, plan, before: cutoff, written: cutoff, header_before: cutoff,
+        row_count: 0, table_len: 0, table_mask: 0, rows_off: 0, dir_section_off: 0,
+        dir_snap_ok: true, dir_filter_sig: 0, dir_has_loaded: loaded,
+        dir_count: 1, dir_table_len: 1, dir_table_mask: 0,
+        dir_blob_off: DIR_HEADER + 4, dir_blob_end: blob_end,
+        active_slot_count: 0u32, active_descs: [0u32; 8], evicted_mask: 0u16, has_loaded: false,
+    }
+}
+
+priv fn seed_stale_dir_items(mut subs: Vec<walk.RawDirItem>, mut files: Vec<walk.RawDirItem>) {
+    subs.clear()
+    files.clear()
+    subs.push(walk.RawDirItem { off: 0u32, len: 1u32, kind: std.sys.FileKind.Dir })
+    files.push(walk.RawDirItem { off: 0u32, len: 1u32, kind: std.sys.FileKind.File })
+}
+
+test "probe_dir_snap clears pre-populated subs and kept_files on every false return" {
+    if !std.os.linux() && !std.os.macos() { return }
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let .Some(plan) = test_plan(["TODO"])? else { assert false; return }
+        let tmp: str = std.os.temp_dir("/tmp", "b2_bgrep_snap_clr")?
+        defer t_cleanup(tmp)
+        let dir: std.os.DirFd = std.os.DirFd.open_dir(tmp)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let st = dir.borrow().fstat()?
+        let dev: u64 = std.sys.stat_dev(st)
+        let ino: u64 = std.sys.stat_ino(st)
+        let .Some(mtime) = stamp(std.sys.stat_mtime(st)) else { assert false; return }
+        let .Some(ctime) = stamp(std.sys.stat_ctime(st)) else { assert false; return }
+        let cutoff: u64 = (if mtime > ctime { mtime } else { ctime }) + 1
+        let sig: u64 = 0x1234_5678u64
+        let names: std.bytes.Bytes = std.bytes.Bytes.new()
+        let subs: Vec<walk.RawDirItem> = []
+        let files: Vec<walk.RawDirItem> = []
+
+        // Sanity check: a well-formed record succeeds and populates both vectors.
+        let good: std.bytes.Bytes = make_dir_snap_blob(ino, mtime, ctime, sig, 1u32, 1u32, b"sub\x00file\x00")
+        let c_good: FragmentCache = make_dir_snap_cache(dev, ino, cutoff, good.len(), plan, true)
+        seed_stale_dir_items(mut subs, mut files)
+        assert probe_dir_snap(c_good, good.view_of(), dir, sig, mut names, mut subs, mut files)
+        assert subs.len() == 1 && files.len() == 1 && std.bytes.eq(names.view_of(), b"sub\x00file\x00")
+
+        // Early miss: unloaded cache.
+        let c_off: FragmentCache = make_dir_snap_cache(dev, ino, cutoff, good.len(), plan, false)
+        seed_stale_dir_items(mut subs, mut files)
+        assert !probe_dir_snap(c_off, good.view_of(), dir, sig, mut names, mut subs, mut files)
+        assert subs.len() == 0 && files.len() == 0
+
+        // Early miss: filter signature mismatch.
+        seed_stale_dir_items(mut subs, mut files)
+        assert !probe_dir_snap(c_good, good.view_of(), dir, sig + 1, mut names, mut subs, mut files)
+        assert subs.len() == 0 && files.len() == 0
+
+        // Post-tag failure mid-subs loop after pushing the first valid subdirectory.
+        let bad_sub: std.bytes.Bytes = make_dir_snap_blob(ino, mtime, ctime, sig, 2u32, 1u32, b"ok\x00no_nul")
+        let c_bs: FragmentCache = make_dir_snap_cache(dev, ino, cutoff, bad_sub.len(), plan, true)
+        seed_stale_dir_items(mut subs, mut files)
+        assert !probe_dir_snap(c_bs, bad_sub.view_of(), dir, sig, mut names, mut subs, mut files)
+        assert subs.len() == 0 && files.len() == 0
+
+        // Post-tag failure mid-files loop (empty NUL frame after one valid sub and one valid file).
+        let bad_file: std.bytes.Bytes = make_dir_snap_blob(ino, mtime, ctime, sig, 1u32, 2u32, b"ok\x00a\x00\x00")
+        let c_bf: FragmentCache = make_dir_snap_cache(dev, ino, cutoff, bad_file.len(), plan, true)
+        seed_stale_dir_items(mut subs, mut files)
+        assert !probe_dir_snap(c_bf, bad_file.view_of(), dir, sig, mut names, mut subs, mut files)
+        assert subs.len() == 0 && files.len() == 0
+
+        // Post-tag failure: truncated before expected file entry.
+        let trunc_file: std.bytes.Bytes = make_dir_snap_blob(ino, mtime, ctime, sig, 1u32, 1u32, b"ok\x00")
+        let c_tf: FragmentCache = make_dir_snap_cache(dev, ino, cutoff, trunc_file.len(), plan, true)
+        seed_stale_dir_items(mut subs, mut files)
+        assert !probe_dir_snap(c_tf, trunc_file.view_of(), dir, sig, mut names, mut subs, mut files)
+        assert subs.len() == 0 && files.len() == 0
+
+        // Post-tag failure: trailing bytes after all declared entries.
+        let trailing: std.bytes.Bytes = make_dir_snap_blob(ino, mtime, ctime, sig, 1u32, 1u32, b"ok\x00a\x00extra")
+        let c_tr: FragmentCache = make_dir_snap_cache(dev, ino, cutoff, trailing.len(), plan, true)
+        seed_stale_dir_items(mut subs, mut files)
+        assert !probe_dir_snap(c_tr, trailing.view_of(), dir, sig, mut names, mut subs, mut files)
+        assert subs.len() == 0 && files.len() == 0
+    }
+}

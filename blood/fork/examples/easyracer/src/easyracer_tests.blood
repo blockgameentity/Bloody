@@ -1,0 +1,526 @@
+/// Self-contained loopback contract tests for EasyRacer scenarios 1–9 and 11–15.
+/// Scenario 10 (all-core CPU burn + Linux `/proc/self/stat`) is verified against the official
+/// `ghcr.io/jamesward/easyracer` scenario server (see `README.md`).
+namespace easyracer
+
+priv const TEST_LOOPBACK: u32 = 0x7f00_0001u32
+priv const LISTENER_TOKEN: u64 = 0xffff_ffffu64
+
+priv struct MockStats {
+    total_reqs: u64 = 0,
+    peak_open: u64 = 0,
+    closed_before_reply: u64 = 0,
+    er4_closed: u64 = 0,
+    er8_closes: u64 = 0,
+    er12_attempts: u64 = 0,
+    er12_releases: u64 = 0,
+    er12_after_ok: bool = false,
+    er13_count: u64 = 0,
+    er13_peak: u64 = 0,
+    er14_done: u64 = 0,
+    er14_peak: u64 = 0,
+    er15_losers_closed: u64 = 0,
+}
+
+priv enum ReplyAction {
+    Wait,
+    Hold,
+    Drop,
+    WaitEr15 { deadline_ns: u64 },
+    Send { due_ns: u64, status: u16, extra: str, body: str, is_er12_release: bool },
+}
+
+priv struct ConnMeta {
+    buf: std.bytes.Bytes,
+    parsed: bool = false,
+    path: str = "",
+    action: ReplyAction = ReplyAction.Wait,
+}
+
+priv fn extract_get_target(raw: str) -> Option<str> {
+    if !raw.starts_with("GET ") { return .None }
+    let rest = raw[4u64..raw.len()]
+    let .Ok(sp) = (try rest.find(" ")) else { return .None }
+    .Some(rest[0..sp].clone())
+}
+
+priv fn http_reply(status: u16, extra: str, body: str) -> str {
+    let reason = if status == 200u16 { "OK" } else if status == 503u16 { "Service Unavailable" } else { "Internal Server Error" }
+    "HTTP/1.1 $status $reason\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n$extra\r\n$body"
+}
+
+priv fn test_cfg() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+        .with_max_idle_per_host(0)
+}
+
+priv fn stop_is_set(s: Shared<Atomic<u64>>) -> bool {
+    Shared.with<Atomic<u64>, bool>(s, { at => at.load(.Acquire) != 0 })
+}
+
+priv fn run_mock_server(move listener: std.os.Fd, stop: Shared<Atomic<u64>>, er3_target: u64) -> MockStats
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    defer std.sys.Net.close_quiet(move listener)
+    let stats = MockStats {}
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return stats }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let _ = try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))
+
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    let metas: Vec<ConnMeta> = []
+    let free: Vec<u64> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let live_open = 0u64
+
+    let s1_seen = 0u64
+    let s2_seen = 0u64
+    let s3_seen = 0u64
+    let s3_held: Vec<u64> = []
+    let s4_held: Vec<u64> = []
+    let s5_seen = 0u64
+    let s6_seen = 0u64
+    let s7_seen = 0u64
+    let s8_open_seq = 0u64
+    let s8_use_seq = 0u64
+    let s8_first_use: Option<u64> = .None
+    let s8_use_deadline = 0u64
+    let s9_seen = 0u64
+    let s11_seen = 0u64
+    let s12_release_done = false
+    let s12_win_slot: Option<u64> = .None
+    let s12_win_deadline = 0u64
+    let s13_live = 0u64
+    let s13_wave_held: Vec<u64> = []
+    let s13_wave_released = false
+    let s13_wave_deadline = 0u64
+    let s14_live = 0u64
+    let s14_seen_items: Vec<u64> = []
+    let s14_done_items: Vec<u64> = []
+    let s15_held: Vec<u64> = []
+
+    for _ in 0..100 {
+        s14_seen_items.push(0)
+        s14_done_items.push(0)
+    }
+
+    while !stop_is_set(stop) {
+        let now = std.sys.Clock.now()
+
+        // Accept all pending connections.
+        loop {
+            let acc: Option<std.os.Fd> = try { std.sys.Net.accept_nonblocking(listener)? }
+            let .Some(cfd) = move acc else { break }
+            let _ = try std.sys.Net.set_nonblocking(cfd, true)
+            let slot = match (try free.pop()) {
+                .Ok(idx) => {
+                    let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[idx], .Some(move cfd))
+                    if move prev is .Some(old) { std.sys.Net.close_quiet(move old) }
+                    metas[idx] = ConnMeta { buf: std.bytes.Bytes.new() }
+                    idx
+                }
+                .Err(_) => {
+                    let idx = fds.len_linear()
+                    fds.push_linear(.Some(move cfd))
+                    metas.push(ConnMeta { buf: std.bytes.Bytes.new() })
+                    idx
+                }
+            }
+            if fds[slot] is .Some(ref_fd) {
+                let _ = try std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))
+            }
+            live_open += 1
+            if live_open > stats.peak_open { stats.peak_open = live_open }
+        }
+
+        // Release barrier-gated mock replies once peer arrivals are observed.
+        if s8_first_use is .Some(us) && (s8_use_seq >= 2 || now >= s8_use_deadline) {
+            if us < fds.len_linear() && fds[us] is .Some && metas[us].path.starts_with("/8?use=") {
+                metas[us].action = ReplyAction.Send { due_ns: now, status: 200u16, extra: "", body: "right-8", is_er12_release: false }
+            }
+            s8_first_use = .None
+        }
+        if s12_win_slot is .Some(ws) && (stats.er12_attempts >= 1 || now >= s12_win_deadline) {
+            if ws < fds.len_linear() && fds[ws] is .Some && metas[ws].path.starts_with("/12?") {
+                let due = if stats.er12_attempts >= 1 { now + 20_000_000 } else { now }
+                metas[ws].action = ReplyAction.Send { due_ns: due, status: 200u16, extra: "", body: "win", is_er12_release: false }
+            }
+            s12_win_slot = .None
+        }
+        if !s13_wave_released && s13_wave_held.len() > 0 && (s13_live >= 10 || now >= s13_wave_deadline) {
+            s13_wave_released = true
+            for wi in 0..s13_wave_held.len() {
+                let ws = s13_wave_held[wi]
+                if ws < fds.len_linear() && fds[ws] is .Some && metas[ws].path.starts_with("/13?") {
+                    metas[ws].action = ReplyAction.Send { due_ns: now, status: 200u16, extra: "", body: "ok", is_er12_release: false }
+                }
+            }
+            s13_wave_held.clear()
+        }
+
+        // Flush ready replies.
+        for i in 0..metas.len() {
+            if fds[i] is .None { continue }
+            match metas[i].action {
+                ReplyAction.WaitEr15 { deadline_ns } => {
+                    if stats.er15_losers_closed == 4 || now >= deadline_ns {
+                        let ok = stats.er15_losers_closed == 4
+                        metas[i].action = ReplyAction.Send { due_ns: now, status: 200u16, extra: "", body: if ok { "right-15" } else { "bad-15" }, is_er12_release: false }
+                    }
+                }
+                _ => ()
+            }
+            let should_send = match metas[i].action {
+                ReplyAction.Send { due_ns, .. } => now >= due_ns
+                _ => false
+            }
+            let should_drop = metas[i].action is ReplyAction.Drop
+            if should_send || should_drop {
+                let path_copy = metas[i].path.clone()
+                if should_send {
+                    match metas[i].action {
+                        ReplyAction.Send { status, extra, body, is_er12_release, .. } => {
+                            let wire = http_reply(status, extra, body)
+                            let wire_bytes = std.bytes.of_str(wire)
+                            if fds[i] is .Some(ref_fd) {
+                                let _ = try std.sys.Net.send(ref_fd, wire_bytes.view_of())
+                            }
+                            if is_er12_release {
+                                stats.er12_releases += 1
+                                s12_release_done = true
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[i], .None)
+                if move prev is .Some(cfd) {
+                    let _ = try std.sys.Poll.deregister_fd(mut poller, cfd.borrow())
+                    std.sys.Net.close_quiet(move cfd)
+                }
+                if path_copy.starts_with("/13?") && !path_copy.starts_with("/13?result=") && s13_live > 0 { s13_live -= 1 }
+                if path_copy.starts_with("/14?") && !path_copy.starts_with("/14?result=") && s14_live > 0 { s14_live -= 1 }
+                if live_open > 0 { live_open -= 1 }
+                metas[i].action = ReplyAction.Wait
+                free.push(i)
+            }
+        }
+
+        events.clear()
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000u64))
+        let ev_now = std.sys.Clock.now()
+
+        for k in 0..events.len() {
+            let tok = events[k].token.raw
+            if tok == LISTENER_TOKEN { continue }
+            let slot = tok
+            if slot >= fds.len_linear() || fds[slot] is .None { continue }
+
+            let closed = false
+            if fds[slot] is .Some(ref_fd) {
+                match (try std.sys.Net.recv_upto(ref_fd, mut metas[slot].buf, 4096)) {
+                    .Ok(n) => if n == 0 { closed = true }
+                    .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => ()
+                    .Err(_) => closed = true
+                }
+            }
+            if closed {
+                let was_unreplied = metas[slot].parsed && (metas[slot].action is ReplyAction.Hold || metas[slot].action is ReplyAction.Send { .. })
+                if was_unreplied {
+                    stats.closed_before_reply += 1
+                    if metas[slot].path == "/4" {
+                        stats.er4_closed += 1
+                        for hi in 0..s4_held.len() {
+                            let hs = s4_held[hi]
+                            if hs != slot && hs < fds.len_linear() && fds[hs] is .Some && metas[hs].path == "/4" {
+                                metas[hs].action = ReplyAction.Send { due_ns: ev_now, status: 200u16, extra: "", body: "right-4", is_er12_release: false }
+                            }
+                        }
+                        s4_held.clear()
+                    }
+                    if metas[slot].path.starts_with("/15?") && !metas[slot].path.starts_with("/15?result=") {
+                        stats.er15_losers_closed += 1
+                    }
+                }
+                let p = metas[slot].path.clone()
+                if p.starts_with("/13?") && !p.starts_with("/13?result=") && s13_live > 0 { s13_live -= 1 }
+                if p.starts_with("/14?") && !p.starts_with("/14?result=") && s14_live > 0 { s14_live -= 1 }
+                let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+                if move prev is .Some(cfd) {
+                    let _ = try std.sys.Poll.deregister_fd(mut poller, cfd.borrow())
+                    std.sys.Net.close_quiet(move cfd)
+                }
+                if s8_first_use is .Some(us) && us == slot { s8_first_use = .None }
+                if s12_win_slot is .Some(ws) && ws == slot { s12_win_slot = .None }
+                if live_open > 0 { live_open -= 1 }
+                metas[slot].path = ""
+                metas[slot].action = ReplyAction.Wait
+                free.push(slot)
+                continue
+            }
+
+            if !metas[slot].parsed {
+                let txt = metas[slot].buf.to_str() ?? ""
+                if !txt.contains("\r\n\r\n") { continue }
+                metas[slot].parsed = true
+                let target = extract_get_target(txt) ?? "/"
+                metas[slot].path = target.clone()
+                stats.total_reqs += 1
+
+                if target == "/1" {
+                    s1_seen += 1
+                    if s1_seen == 1 {
+                        metas[slot].action = ReplyAction.Hold
+                    } else {
+                        metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 200u16, extra: "", body: "right-1", is_er12_release: false }
+                    }
+                } else if target == "/2" {
+                    s2_seen += 1
+                    if s2_seen == 1 {
+                        metas[slot].action = ReplyAction.Drop
+                    } else {
+                        metas[slot].action = ReplyAction.Send { due_ns: ev_now + 5_000_000, status: 200u16, extra: "", body: "right-2", is_er12_release: false }
+                    }
+                } else if target == "/3" {
+                    s3_seen += 1
+                    if s3_seen == 1 {
+                        metas[slot].action = ReplyAction.Drop
+                    } else {
+                        metas[slot].action = ReplyAction.Hold
+                        s3_held.push(slot)
+                        if s3_seen >= er3_target {
+                            metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 200u16, extra: "", body: "right-3", is_er12_release: false }
+                        }
+                    }
+                } else if target == "/4" {
+                    if stats.er4_closed > 0 {
+                        metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 200u16, extra: "", body: "right-4", is_er12_release: false }
+                    } else {
+                        metas[slot].action = ReplyAction.Hold
+                        s4_held.push(slot)
+                    }
+                } else if target == "/5" {
+                    s5_seen += 1
+                    if s5_seen == 1 {
+                        metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 500u16, extra: "", body: "boom", is_er12_release: false }
+                    } else {
+                        metas[slot].action = ReplyAction.Send { due_ns: ev_now + 5_000_000, status: 200u16, extra: "", body: "right-5", is_er12_release: false }
+                    }
+                } else if target == "/6" {
+                    s6_seen += 1
+                    if s6_seen <= 2 {
+                        metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 500u16, extra: "", body: "boom", is_er12_release: false }
+                    } else {
+                        metas[slot].action = ReplyAction.Send { due_ns: ev_now + 5_000_000, status: 200u16, extra: "", body: "right-6", is_er12_release: false }
+                    }
+                } else if target == "/7" {
+                    s7_seen += 1
+                    metas[slot].action = ReplyAction.Send { due_ns: ev_now + 5_000_000, status: 200u16, extra: "", body: "right-7", is_er12_release: false }
+                } else if target == "/8?open" {
+                    s8_open_seq += 1
+                    metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 200u16, extra: "", body: "res-$s8_open_seq", is_er12_release: false }
+                } else if target.starts_with("/8?use=") {
+                    s8_use_seq += 1
+                    metas[slot].action = ReplyAction.Hold
+                    if s8_use_seq == 1 {
+                        s8_first_use = .Some(slot)
+                        s8_use_deadline = ev_now + 2_000_000_000
+                    }
+                } else if target.starts_with("/8?close=") {
+                    stats.er8_closes += 1
+                    metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 200u16, extra: "", body: "closed", is_er12_release: false }
+                } else if target == "/9" {
+                    s9_seen += 1
+                    if s9_seen == 1 { metas[slot].action = ReplyAction.Send { due_ns: ev_now + 70_000_000, status: 200u16, extra: "", body: "C", is_er12_release: false } }
+                    else if s9_seen == 2 { metas[slot].action = ReplyAction.Send { due_ns: ev_now + 5_000_000, status: 200u16, extra: "", body: "A", is_er12_release: false } }
+                    else if s9_seen == 3 { metas[slot].action = ReplyAction.Send { due_ns: ev_now + 35_000_000, status: 200u16, extra: "", body: "B", is_er12_release: false } }
+                    else { metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 500u16, extra: "", body: "no", is_er12_release: false } }
+                } else if target == "/11" {
+                    s11_seen += 1
+                    if s11_seen <= 2 {
+                        metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 500u16, extra: "", body: "nope", is_er12_release: false }
+                    } else {
+                        metas[slot].action = ReplyAction.Send { due_ns: ev_now + 10_000_000, status: 200u16, extra: "", body: "right-11", is_er12_release: false }
+                    }
+                } else if target.starts_with("/12?attempt=") {
+                    stats.er12_attempts += 1
+                    metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 503u16, extra: "Retry-After: 10\r\n", body: "retry", is_er12_release: false }
+                } else if target.starts_with("/12?release=") {
+                    metas[slot].action = ReplyAction.Send { due_ns: ev_now + 20_000_000, status: 200u16, extra: "", body: "released", is_er12_release: true }
+                } else if target.starts_with("/12?after=") {
+                    let ok = s12_release_done && stats.er12_attempts == 1
+                    stats.er12_after_ok = ok
+                    metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 200u16, extra: "", body: if ok { "right-12" } else { "early" }, is_er12_release: false }
+                } else if target.starts_with("/12?") {
+                    metas[slot].action = ReplyAction.Hold
+                    s12_win_slot = .Some(slot)
+                    s12_win_deadline = ev_now + 2_000_000_000
+                } else if target.starts_with("/13?result=") {
+                    let ok = stats.er13_count == 200 && stats.er13_peak == 10
+                    metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 200u16, extra: "", body: if ok { "right-13" } else { "bad-13" }, is_er12_release: false }
+                } else if target.starts_with("/13?") {
+                    stats.er13_count += 1
+                    s13_live += 1
+                    if s13_live > stats.er13_peak { stats.er13_peak = s13_live }
+                    if !s13_wave_released {
+                        if s13_wave_held.len() == 0 { s13_wave_deadline = ev_now + 2_000_000_000 }
+                        metas[slot].action = ReplyAction.Hold
+                        s13_wave_held.push(slot)
+                    } else {
+                        metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 200u16, extra: "", body: "ok", is_er12_release: false }
+                    }
+                } else if target.starts_with("/14?result=") {
+                    let ok = stats.er14_done == 100 && stats.er14_peak <= 10
+                    metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 200u16, extra: "", body: if ok { "right-14" } else { "bad-14" }, is_er12_release: false }
+                } else if target.starts_with("/14?") {
+                    if stats.er14_done == 100 {
+                        metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 500u16, extra: "", body: "boom", is_er12_release: false }
+                        continue
+                    }
+                    s14_live += 1
+                    if s14_live > stats.er14_peak { stats.er14_peak = s14_live }
+                    let eq = target.find("=") ?? 0
+                    let item = std.num.parse_u64(target[eq + 1..target.len()]) ?? 0
+                    if item < 100 {
+                        s14_seen_items[item] += 1
+                        if (item == 7 || item == 42) && s14_seen_items[item] == 1 {
+                            metas[slot].action = ReplyAction.Hold
+                        } else {
+                            if s14_done_items[item] == 0 {
+                                s14_done_items[item] = 1
+                                stats.er14_done += 1
+                            }
+                            metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 200u16, extra: "", body: "ok", is_er12_release: false }
+                        }
+                    } else {
+                        metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 200u16, extra: "", body: "ok", is_er12_release: false }
+                    }
+                } else if target.starts_with("/15?result=") {
+                    metas[slot].action = ReplyAction.WaitEr15 { deadline_ns: ev_now + 200_000_000 }
+                } else if target.starts_with("/15?") {
+                    metas[slot].action = ReplyAction.Hold
+                    s15_held.push(slot)
+                    if s15_held.len() == 5 {
+                        let victim = s15_held[0]
+                        metas[victim].action = ReplyAction.Send { due_ns: ev_now, status: 500u16, extra: "", body: "fail", is_er12_release: false }
+                    }
+                } else {
+                    metas[slot].action = ReplyAction.Send { due_ns: ev_now, status: 404u16, extra: "", body: "not found", is_er12_release: false }
+                }
+            }
+        }
+    }
+
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
+        if move opt is .Some(cfd) { std.sys.Net.close_quiet(move cfd) }
+    }
+    stats
+}
+
+priv fn serve_loopback(port_ch: std.sync.Channel<u16>, stop: Shared<Atomic<u64>>, er3_target: u64) -> MockStats
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(TEST_LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 256 }) catch { std.sys.IoError { .. } => { let _ = port_ch.send(0u16); return MockStats {} } }
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move listener); let _ = port_ch.send(0u16); return MockStats {} } }
+    let _ = port_ch.send(port)
+    run_mock_server(move listener, stop, er3_target)
+}
+
+test "url formats scenario path and query" {
+    assert url("http://127.0.0.1:8080", 1, "") == "http://127.0.0.1:8080/1"
+    assert url("http://127.0.0.1:8080", 8, "?open") == "http://127.0.0.1:8080/8?open"
+}
+
+test "EasyRacer loopback contracts for scenarios 1-9 and 11-15" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let cfg = test_cfg()
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move port_ch)
+        let stop = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move stop)
+
+        scope {
+            let srv = fork {
+                let stop_srv = stop.share()
+                defer Shared.release_atomic(move stop_srv)
+                serve_loopback(port_ch, stop_srv, 32)
+            }
+            let port = port_ch.recv() catch { std.sync.ChannelClosed {} => 0u16 }
+            assert port != 0u16
+            let base = "http://127.0.0.1:$port"
+            provide { http.Client.Reactor(cfg) } {
+                assert (scenario1.run(base) ?? "") == "right-1"
+                assert (scenario2.run(base) ?? "") == "right-2"
+                assert (scenario3.run_count(base, cfg, 32) ?? "") == "right-3"
+                assert (scenario4.run(base) ?? "") == "right-4"
+                assert (scenario5.run(base) ?? "") == "right-5"
+                assert (scenario6.run(base) ?? "") == "right-6"
+
+                let t7_0 = std.sys.Clock.now()
+                assert (scenario7.run(base) ?? "") == "right-7"
+                assert std.sys.Clock.now() - t7_0 < 1_000_000_000
+
+                assert (scenario8.run(base) ?? "") == "right-8"
+                assert scenario9.run(base) == "ABC"
+                assert (scenario11.run(base) ?? "") == "right-11"
+
+                let t12_0 = std.sys.Clock.now()
+                assert (scenario12.run(base) ?? "") == "right-12"
+                assert std.sys.Clock.now() - t12_0 < 1_000_000_000
+
+                assert (scenario13.run(base) ?? "") == "right-13"
+                assert (scenario14.run(base) ?? "") == "right-14"
+                assert (scenario15.run(base) ?? "") == "right-15"
+
+                // ER14 must fail fast with ClientError on 500 instead of hot-spinning or timing out.
+                let er14_500: Option<Result<str, http.ClientError>> = try {
+                    .Some(with_timeout(std.time.seconds(2)) {
+                        let r: Result<str, http.ClientError> = try { scenario14.run(base)? }
+                        r
+                    })
+                } catch { std.tasks.Timeout {} => .None }
+                assert match er14_500 {
+                    .Some(.Err(_)) => true
+                    _ => false
+                }
+            }
+            Shared.with<Atomic<u64>, ()>(stop, { at => at.store(1, .Release) })
+            let stats = srv.join_ok()
+            assert stats.peak_open >= 30
+            assert stats.er4_closed == 1
+            assert stats.er8_closes == 2
+            assert stats.er12_attempts == 1
+            assert stats.er12_releases == 1
+            assert stats.er12_after_ok
+            assert stats.er13_count == 200
+            assert stats.er13_peak == 10
+            assert stats.er14_done == 100
+            assert stats.er14_peak <= 10
+            assert stats.er15_losers_closed == 4
+
+            // After server stops, ER10 and ER14 must fail fast instead of hanging or spinning.
+            provide { http.Client.Reactor(cfg) } {
+                assert try {
+                    let _ = with_timeout(std.time.seconds(2)) { scenario10.run(base)? }
+                    false
+                } catch {
+                    scenario10.Failed { .. } => true
+                    std.tasks.Timeout {} => false
+                }
+                let er14_dead: Option<Result<str, http.ClientError>> = try {
+                    .Some(with_timeout(std.time.seconds(2)) {
+                        let r: Result<str, http.ClientError> = try { scenario14.run(base)? }
+                        r
+                    })
+                } catch { std.tasks.Timeout {} => .None }
+                assert match er14_dead {
+                    .Some(.Err(_)) => true
+                    _ => false
+                }
+            }
+        }
+    }
+}

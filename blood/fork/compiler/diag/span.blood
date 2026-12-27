@@ -1,0 +1,424 @@
+/// Diagnostic span legibility and private lookup resolution for the driver.
+namespace blood.diag;
+
+/// Half-open UTF-8 byte range `[start, end)` within a named source path.
+@derive(Eq)
+pub struct SourceSpan {
+    pub path: str
+    pub start: u64
+    pub end: u64
+}
+
+pub fn SourceSpan.new(path: str, start: u64, end: u64) -> SourceSpan {
+    let hi: u64 = if end < start { start } else { end }
+    SourceSpan { path: path.clone(), start, end: hi }
+}
+
+/// A diagnostic site resolved onto concrete source text together with its starting position.
+@derive(Eq)
+pub struct ResolvedSpan {
+    pub span: SourceSpan
+    pub source: str
+    pub loc: blood.drive_core.LineCol
+    pub start_line: u64 = 1
+    pub start_col: u64 = 1
+}
+
+/// O(1) store-backed diagnostic span & presentation context (`Kind.Text` + `Kind.SourceMap` + `ItemAnchor`).
+pub struct StoreSpanContext {
+    pub path: str
+    pub item_text: str
+    pub smap: blood.ingest.SourceMap
+    pub anchor: Option<blood.ingest.ItemAnchor>
+    pub pres: blood.Presentation
+    /// Names of the slot paths two hops below `pres` (`slot_key` packed): a type or
+    /// error reached through a callee signature names its target there.
+    pub deep: Map<u64, str> = Map.new<u64, str>()
+    /// Display names of unshared `extern service` definitions on the view, keyed by `NominalOrigin`.
+    pub origins: Map<blood.NominalOrigin, str> = Map.new<blood.NominalOrigin, str>()
+}
+
+/// Format `path:line:col` directly from a `ResolvedSpan`'s precomputed `loc`.
+pub fn format_resolved_location(r: ResolvedSpan) -> str {
+    blood.drive_core.format_location(r.span.path, r.loc)
+}
+
+/// The source text half-open byte span `[start, end)` covers, clamped to `source`.
+pub fn span_text(source: str, start: u64, end: u64) -> str {
+    let (lo, hi) = blood.drive_core.clamp_span(source, start, end)
+    source[lo..hi].clone()
+}
+
+/// Render a caret snippet for a resolved span honoring its `start_line`/`start_col` anchor.
+pub fn render_resolved_snippet(r: ResolvedSpan, label: str) -> str {
+    render_span_snippet_at(r.span.path, r.source, r.span.start, r.span.end, r.start_line, r.start_col, label)
+}
+
+/// Underline policy for a snippet: every span line (driver diagnostics) or the span's first
+/// line only (`@derive` expanded source).
+@derive(Copy)
+pub enum SpanCarets {
+    EveryLine
+    FirstLine
+}
+
+/// A snippet's layout: source lines shown either side of the span, the span-line cap before the
+/// middle is elided, the indent every produced line carries, and the caret policy.
+pub struct SnippetLayout {
+    pub before: u64 = 0
+    pub after: u64 = 0
+    pub max_lines: u64 = blood.drive_core.MAX_MULTILINE_SNIPPET_LINES
+    pub indent: str = ""
+    pub carets: SpanCarets = SpanCarets.EveryLine
+}
+
+priv fn pad_line_num(n: u64, width: u64) -> str {
+    let digits = std.text.decimal_len(n)
+    let pad = if width > digits { std.text.repeat(" ", width - digits) } else { "" }
+    "$pad$n"
+}
+
+priv fn first_non_space_col(source: str, ln: LineSlice) -> u64 {
+    for i in ln.lo..ln.hi {
+        let b = source.byte(i)
+        if b != ' ' && b != '\t' {
+            break blood.drive_core.raw_span_cols_in_line(source, ln.lo, ln.hi, i, i).0
+        }
+    } else { 0 }
+}
+
+priv fn append_source_line(mut out: str, source: str, ln: LineSlice, gutter: u64, indent: str) {
+    let num = pad_line_num(ln.num, gutter)
+    if ln.hi <= ln.lo {
+        out.push("$indent$num |\n")
+        return
+    }
+    let line = blood.drive_core.expand_terminal_tabs(source[ln.lo..ln.hi].clone())
+    out.push("$indent$num | $line\n")
+}
+
+priv fn trim_trailing_nl(out: str) -> str {
+    if out.len() > 0 && out.byte(out.len() - 1) == '\n' { out[0u64..out.len() - 1].clone() } else { out.clone() }
+}
+
+priv fn append_caret_span(mut out: str, pad: str, indent: str, col0: u64, col1: u64, label: str) {
+    let width = if col1 > col0 { col1 - col0 } else { 1 }
+    let lead = std.text.repeat(" ", col0)
+    let carets = std.text.repeat("^", width)
+    let tail = if label != "" { " $label" } else { "" }
+    out.push("$indent$pad | $lead$carets$tail")
+}
+
+/// Render half-open byte span `[start, end)` of `source` as a `path:line:col` header, numbered
+/// lines and `^^^` carets: the one snippet renderer the driver and `@derive` faults share.
+/// `layout` adds surrounding context, elides a span past its cap (first and last two lines
+/// around `...`), indents the block and picks the caret policy.
+pub fn render_snippet_lines(path: str, source: str, start: u64, end: u64, base_line: u64, base_col: u64, label: str, layout: SnippetLayout) -> str {
+    let indent = layout.indent.clone()
+    let (lo, hi) = blood.drive_core.clamp_span(source, start, end)
+    let lines = collect_lines(source, base_line, base_line == 1u64 && base_col == 1u64)
+    let first_idx = line_index_for(lines, lo)
+    let last_raw = if hi > lo { line_index_for(lines, hi - 1) } else { first_idx }
+    let last_idx = if last_raw < first_idx { first_idx } else { last_raw }
+    let ctx_lo = if first_idx >= layout.before { first_idx - layout.before } else { 0 }
+    let rem = lines.len() - 1 - last_idx
+    let ctx_hi = if layout.after < rem { last_idx + layout.after } else { lines.len() - 1 }
+    let gutter = std.text.decimal_len(lines[ctx_hi].num)
+    let pad = std.text.repeat(" ", gutter)
+    let loc = blood.drive_core.format_location(path, blood.drive_core.byte_to_line_col_at(source, lo, base_line, base_col))
+    let out = "$indent$pad--> $loc\n$indent$pad |\n"
+    let first_only = layout.carets is SpanCarets.FirstLine
+    let elide = last_idx - first_idx + 1 > layout.max_lines && last_idx >= first_idx + 4
+    for idx in ctx_lo..(ctx_hi + 1) {
+        let ln = lines[idx]
+        let in_span = idx >= first_idx && idx <= last_idx
+        let shown = !in_span || !elide || idx == first_idx || idx == first_idx + 1 || idx == last_idx - 1 || idx == last_idx
+        if elide && idx == first_idx + 2 { out.push("$indent$pad ...\n") }
+        if shown {
+            append_source_line(mut out, source, ln, gutter, indent)
+            if in_span && (!first_only || idx == first_idx) {
+                let (span_lo_col, hi_col) = blood.drive_core.raw_span_cols_in_line(
+                    source, ln.lo, ln.hi, lo, hi,
+                )
+                let lo_col = if idx == first_idx {
+                    span_lo_col
+                } else {
+                    let ind = first_non_space_col(source, ln)
+                    if ind < hi_col { ind } else { 0 }
+                }
+                append_caret_span(mut out, pad, indent, lo_col, hi_col, if first_only || idx == last_idx { label } else { "" })
+                if idx < ctx_hi { out.push("\n") }
+            }
+        }
+    }
+    trim_trailing_nl(out)
+}
+
+/// Render a caret snippet for `[start, end)` in a slice beginning at 1-based `(base_line, base_col)`.
+priv fn render_span_snippet_at(path: str, source: str, start: u64, end: u64, base_line: u64, base_col: u64, label: str) -> str {
+    let cap = std.u64.MAX - source.len()
+    let safe_line = if base_line > cap { cap } else { base_line }
+    let safe_col = if base_col > cap { cap } else { base_col }
+    let layout = SnippetLayout { before: 0, after: 0, max_lines: blood.drive_core.MAX_MULTILINE_SNIPPET_LINES, indent: "", carets: SpanCarets.EveryLine }
+    render_snippet_lines(path, source, start, end, safe_line, safe_col, label, layout)
+}
+
+priv fn first_line_bounds(text: str) -> (u64, u64) {
+    let start: u64 = if blood.drive_core.has_leading_utf8_bom(text) { 3u64 } else { 0u64 }
+    let lo: u64 = start
+    while lo < text.len() && (text.byte(lo) == ' ' || text.byte(lo) == '\t' || text.byte(lo) == '\n' || text.byte(lo) == '\r') { lo += 1 }
+    if lo == text.len() { (start, lo) } else { (lo, line_break_from(text, lo)) }
+}
+
+priv fn resolve_decl_op_members(surf: blood.Surface, members: Vec<blood.SurfaceMemberId>, sorted: bool, index: u64, fallback: (u64, u64)) -> (u64, u64) {
+    let op_ids: Vec<u64> = []
+    for mid in members {
+        if mid.index() >= surf.members.len() { continue }
+        if surf.members[mid.index()].kind is (blood.SurfaceItemKind.LayerLet | blood.SurfaceItemKind.Cleanup) { continue }
+        op_ids.push(mid.index())
+    }
+    if index >= op_ids.len() { return fallback }
+    if sorted {
+        op_ids.sort_by(|a: u64, b: u64| -> std.Ordering { surf.members[a].name.cmp(surf.members[b].name) })
+    }
+    let m = surf.members[op_ids[index]]
+    let lo = m.span.lo.to_u64()
+    let m_hi = m.span.hi.to_u64()
+    let ret_hi: u64 = match m.kind {
+        .Fn { ret: .Some(r), .. } | .Sig { ret: .Some(r), .. } if r.index() < surf.types.len() => surf.types[r.index()].span.hi.to_u64()
+        _ => 0u64
+    }
+    let name_hi = m.name_span.hi.to_u64()
+    let hi = if ret_hi > lo && ret_hi <= m_hi { ret_hi } else if name_hi > lo && name_hi <= m_hi { name_hi } else if m_hi >= lo { m_hi } else { lo }
+    (lo, hi)
+}
+
+/// Resolve an op index onto the op's declaration header (`fn name(...) -> Ret`), never its body
+/// literal. `DefKind.Layer.ops` and `DefKind.Impl.ops` are sorted by name; a trait's and a
+/// service's ops keep the order they are written in.
+priv fn resolve_decl_op_span(surf: blood.Surface, it: blood.SurfaceItem, index: u64, fallback: (u64, u64)) -> (u64, u64) {
+    match it.kind {
+        .Layer { members, .. } | .Impl { members, .. } => resolve_decl_op_members(surf, members, true, index, fallback)
+        .Trait { members, .. } | .Service { members, .. } => resolve_decl_op_members(surf, members, false, index, fallback)
+        _ => fallback
+    }
+}
+
+/// Clamped declaration-head start: a valid `head` lies inside the item span, otherwise fall
+/// back to the item start so a synthetic or malformed offset never inverts the span.
+priv fn clamped_item_head_lo(it: blood.SurfaceItem) -> u64 {
+    if it.head >= it.span.lo && it.head < it.span.hi { it.head.to_u64() } else { it.span.lo.to_u64() }
+}
+
+/// Clamped item-name end above `head_lo` and inside the item span, or `.None` to fall back to
+/// the kind-specific header end.
+priv fn clamped_item_name_hi(it: blood.SurfaceItem, head_lo: u64) -> Option<u64> {
+    let hi = it.name_span.hi.to_u64()
+    if hi > head_lo && hi <= it.span.hi.to_u64() { Option<u64>.Some(hi) } else { Option<u64>.None }
+}
+
+/// Whether one surface item matches the pre-stripped display label `want`: named items compare
+/// declared full names (plus short `it.name` only when `want` is undotted, so dotted local
+/// companions or `test "a.b"` items under another namespace cannot shadow `a.b`); unnamed items
+/// compare `item_store_names`' display name, which already strips private keys.
+priv fn surface_item_matches_name(surf: blood.Surface, file_path: str, it: blood.SurfaceItem, want: str) -> bool {
+    if want == "" { return false }
+    if it.name != "" {
+        let full = blood.declared_full(it, if it.ns != "" { it.ns } else { surf.ns }, it.name)
+        return full == want || (!want.contains(".") && it.name == want)
+    }
+    let (disp, _): (str, str) = try { blood.ingest.item_store_names(surf, file_path, it)? } catch {
+        blood.Rejected { .. } => ("", "")
+    }
+    disp != "" && disp == want
+}
+
+/// Source-item ids whose `@derive` claim names `target_sym` (or its stripped label): derived
+/// impls have no `SurfaceItem` of their own, so the declaring item supplies the span.
+priv fn surface_derive_claimed_items(surf: blood.Surface, file_path: str, target_sym: str) -> Set<u64> {
+    let claimed: Set<u64> = Set.new<u64>()
+    let (claims, _) = blood.ingest.surface_derive_claims(surf, file_path)
+    for cl in claims {
+        if cl.full == target_sym || blood.ingest.vis_label(cl.full) == target_sym {
+            let _ = claimed.insert(cl.item.to_u64())
+        }
+    }
+    claimed
+}
+
+priv fn resolve_decl_span_in_surface(surf: blood.Surface, idx: u64, part: blood.DeclSitePart) -> (u64, u64) {
+    let it = surf.items[idx]
+    let head_lo = clamped_item_head_lo(it)
+    let head_hi = match clamped_item_name_hi(it, head_lo) {
+        Option.Some(hi) => hi
+        Option.None => match it.kind {
+            .Impl { for_ty, .. } | .DerivedImpl { for_ty, .. } if for_ty.index() < surf.types.len() => {
+                let fhi = surf.types[for_ty.index()].span.hi.to_u64()
+                if fhi > head_lo && fhi <= it.span.hi.to_u64() { fhi } else { it.span.hi.to_u64() }
+            }
+            _ => it.span.hi.to_u64()
+        }
+    }
+    let header = (head_lo, head_hi)
+    match part {
+        .Header => header
+        .StructField(fi) => match it.kind {
+            .Struct { fields } if fi < fields.len() => (fields[fi].span.lo.to_u64(), fields[fi].span.hi.to_u64())
+            _ => header
+        }
+        .EnumVariant { index, field } => match it.kind {
+            .Enum { variants } if index < variants.len() => {
+                let v = variants[index]
+                if field is .Some(fi) && fi < v.fields.len() {
+                    (v.fields[fi].span.lo.to_u64(), v.fields[fi].span.hi.to_u64())
+                } else { (v.span.lo.to_u64(), v.span.hi.to_u64()) }
+            }
+            _ => header
+        }
+        .Op { index } => resolve_decl_op_span(surf, it, index, header)
+    }
+}
+
+priv fn match_surface_item_index(surf: blood.Surface, path: str, item_name: str) -> Option<u64> {
+    let want = blood.ingest.vis_label(item_name)
+    if want != "" {
+        for i in 0..surf.items.len() {
+            if surface_item_matches_name(surf, path, surf.items[i], want) { return Option<u64>.Some(i) }
+        }
+        let claimed = surface_derive_claimed_items(surf, path, want)
+        for i in 0..surf.items.len() {
+            if claimed.contains(i) { return Option<u64>.Some(i) }
+        }
+        if want.contains(".") {
+            for i in 0..surf.items.len() {
+                if surf.items[i].name == want && !(surf.items[i].kind is blood.SurfaceItemKind.Test { .. }) { return Option<u64>.Some(i) }
+            }
+        }
+        return Option<u64>.None
+    }
+    if surf.items.len() == 1 { return Option<u64>.Some(0u64) }
+    for i in 0..surf.items.len() {
+        if surf.items[i].kind is (blood.SurfaceItemKind.Struct | blood.SurfaceItemKind.Enum) {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn parse_surface_for_path(path: str, source: str, default_ns: str = "") -> Option<blood.Surface> {
+    try { .Some(blood.resolve.parse_for_path(path, source, default_ns)?) } catch {
+        blood.Rejected { .. } => try { .Some(blood.parse(source)?) } catch { blood.Rejected { .. } => .None }
+    }
+}
+
+priv fn resolved_span_at(path: str, source: str, lo: u64, hi: u64) -> ResolvedSpan {
+    let span = SourceSpan.new(path, lo, hi)
+    let loc = blood.drive_core.byte_to_line_col(source, span.start)
+    ResolvedSpan { span, source: source.clone(), loc }
+}
+
+/// Resolve a `[sig]` declaration site in full file `source`, honoring an optional `default_ns`
+/// override when non-empty.
+pub fn resolve_decl_site_in_text(path: str, source: str, item_name: str, part: blood.DeclSitePart, default_ns: str = "") -> Option<ResolvedSpan> {
+    let .Some(surf) = parse_surface_for_path(path, source, default_ns) else { return .None }
+    let .Some(idx) = match_surface_item_index(surf, path, item_name) else { return .None }
+    let (lo, hi) = resolve_decl_span_in_surface(surf, idx, part)
+    .Some(resolved_span_at(path, source, lo, hi))
+}
+
+/// Validated byte offset where the stored item body begins after `smap.prefix_bytes`.
+priv fn store_body_lo(item_text: str, smap: blood.ingest.SourceMap) -> u64 {
+    let pfx = smap.prefix_bytes.to_u64()
+    if pfx <= item_text.len && std.text.is_char_boundary(item_text, pfx) { pfx } else { 0u64 }
+}
+
+priv fn resolve_site_in_sourcemap(path: str, item_text: str, smap: blood.ingest.SourceMap, anchor: Option<blood.ingest.ItemAnchor>, site: blood.Site) -> Option<ResolvedSpan> {
+    let body_lo = store_body_lo(item_text, smap)
+    let (base_line, base_col): (u64, u64) = match anchor { Option.Some(a) => (a.start_line.to_u64(), a.start_col.to_u64()), Option.None => (1, 1) }
+    let (rel_lo, rel_hi): (u64, u64) = match site {
+        blood.Site.Expr { id } => {
+            if id.to_u64() >= smap.expr_spans.len() { return Option<ResolvedSpan>.None }
+            let es = smap.expr_spans[id.to_u64()]
+            if es.rel_lo == 0u32 && es.len == 0u32 { return Option<ResolvedSpan>.None }
+            (es.rel_lo.to_u64(), es.rel_lo.to_u64() + es.len.to_u64())
+        }
+        blood.Site.Decl(part) => {
+            let parsed: Option<blood.Surface> = try { Option<blood.Surface>.Some(blood.parse(item_text[body_lo..item_text.len])?) } catch { blood.Rejected { .. } => Option<blood.Surface>.None }
+            match parsed {
+                Option.Some(surf) if surf.items.len() > 0 => resolve_decl_span_in_surface(surf, 0, part)
+                _ => first_line_bounds(item_text[body_lo..item_text.len])
+            }
+        }
+        blood.Site.Text { lo, hi } => match anchor {
+            Option.Some(a) if lo.to_u64() >= a.file_byte_lo.to_u64() => (lo.to_u64() - a.file_byte_lo.to_u64(), if hi.to_u64() >= a.file_byte_lo.to_u64() { hi.to_u64() - a.file_byte_lo.to_u64() } else { lo.to_u64() - a.file_byte_lo.to_u64() })
+            _ => (lo.to_u64(), hi.to_u64())
+        }
+        blood.Site.Whole => return Option<ResolvedSpan>.None
+    }
+    let body = item_text[body_lo..item_text.len].clone()
+    let span = SourceSpan.new(path, rel_lo, rel_hi)
+    let loc = blood.drive_core.byte_to_line_col_at(body, span.start, base_line, base_col)
+    Option<ResolvedSpan>.Some(ResolvedSpan { span, source: body, loc, start_line: base_line, start_col: base_col })
+}
+pub fn resolve_store_site(ctx: StoreSpanContext, site: blood.Site) -> Option<ResolvedSpan> { resolve_site_in_sourcemap(ctx.path, ctx.item_text, ctx.smap, ctx.anchor, site) }
+
+/// Resolve `site` directly into original file `source` using `blood.resolve.Presented`'s
+/// recorded expression byte offsets (`expr_offsets` / `expr_ends`).
+pub fn resolve_site_in_presented(path: str, source: str, presented: blood.resolve.Presented, site: blood.Site) -> Option<ResolvedSpan> {
+    match site {
+        blood.Site.Expr { id } => {
+            let idx = id.to_u64()
+            if idx >= presented.expr_offsets.len() || idx >= presented.expr_ends.len() {
+                return Option<ResolvedSpan>.None
+            }
+            let lo = presented.expr_offsets[idx].to_u64()
+            let hi = presented.expr_ends[idx].to_u64()
+            if lo == 0 && hi == 0 { return Option<ResolvedSpan>.None }
+            Option<ResolvedSpan>.Some(resolved_span_at(path, source, lo, hi))
+        }
+        blood.Site.Decl(part) => {
+            resolve_decl_site_in_text(path, source, presented.presentation.name, part)
+        }
+        blood.Site.Text { lo, hi } => {
+            Option<ResolvedSpan>.Some(resolved_span_at(path, source, lo.to_u64(), hi.to_u64()))
+        }
+        blood.Site.Whole => Option<ResolvedSpan>.None
+    }
+}
+
+/// Format an actionable disambiguation message listing each matching `<file>:<name>` selector.
+pub fn format_priv_disambiguation(query: str, candidates: Vec<str>) -> str {
+    if candidates.len() == 0 {
+        return "no private definition matching `$query`"
+    }
+    let out = "ambiguous private definition `$query` (${candidates.len()} matches):\n"
+    for c in candidates {
+        match blood.ingest.vis_parts(c) {
+            Option.Some((p, full)) => out.push("  $p:$full\n")
+            Option.None => out.push("  $c\n")
+        }
+    }
+    out.push("hint: pass `<file>:<name>` to pick one")
+    out
+}
+
+/// Byte offset of the next CR or LF, clamped to EOF. Preserve whitespace for compact messages.
+pub fn line_break_from(source: str, offset: u64) -> u64 {
+    let end = source.len()
+    if offset >= end { return end }
+    for i in offset..end {
+        let b = source.byte(i)
+        if b == '\n' || b == '\r' { break i }
+    } else { end }
+}
+
+/// The end of the line holding `offset`: the first `\n` or `\r` at or after it, with trailing
+/// spaces and tabs trimmed.
+pub fn line_end_from(source: str, offset: u64) -> u64 {
+    let raw_end = line_break_from(source, offset)
+    loop (hi: u64 = raw_end) {
+        if hi <= offset { break hi }
+        let b = source.byte(hi - 1)
+        if b == ' ' || b == '\t' { continue(hi - 1) } else { break hi }
+    }
+}

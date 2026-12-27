@@ -1,0 +1,450 @@
+/// Darwin's process table: `sysctl` (`KERN_PROC_ALL`, `KERN_PROCARGS2`, `hw.*`, `vm.loadavg`)
+/// and `proc_pidinfo(PROC_PIDTASKINFO)`. The decoders are plain byte arithmetic over the kernel's
+/// records (offsets from the arm64 macOS 26 SDK's `offsetof`), so tests feed them synthetic
+/// records on any host; the `extern service` is the only foreign surface and its calls stay
+/// private to this file.
+namespace bpm.procs
+
+/// `sizeof(struct kinfo_proc)` on 64-bit Darwin, and where each field this reads sits in it.
+pub const KINFO_SIZE: u64 = 648
+priv const KI_START_SEC: u64 = 0
+/// `kp_proc.p_un.__p_starttime.tv_usec` (`suseconds_t`, 4 bytes on 64-bit Darwin).
+priv const KI_START_USEC: u64 = 8
+priv const KI_STAT: u64 = 36
+priv const KI_PID: u64 = 40
+priv const KI_COMM: u64 = 243
+priv const KI_COMM_LEN: u64 = 17
+priv const KI_RUID: u64 = 392
+/// `kp_eproc.e_ucred.cr_uid`: the effective uid.
+priv const KI_EUID: u64 = 420
+priv const KI_PPID: u64 = 560
+
+/// `sizeof(struct proc_taskinfo)` and its fields.
+pub const TASKINFO_SIZE: u64 = 96
+priv const TI_RESIDENT: u64 = 8
+priv const TI_USER: u64 = 16
+priv const TI_SYSTEM: u64 = 24
+priv const TI_THREADS: u64 = 84
+priv const TI_RUNNING: u64 = 88
+
+priv const CTL_KERN: i32 = 1
+priv const CTL_VM: i32 = 2
+priv const CTL_HW: i32 = 6
+priv const KERN_PROC: i32 = 14
+priv const KERN_PROC_PID: i32 = 1
+/// Sizing and retry bounds for `proc_listallpids(void *buffer, int buffersize)`.
+/// Each slot holds one 4-byte `pid_t`/`int`; starts at 4096 PIDs (16 KiB) and doubles while full,
+/// up to 1,048,576 PIDs (4 MiB, well under `std.i32.MAX` bytes).
+priv const PID_BYTES: u64 = 4
+priv const PID_INIT_CAP: u64 = 4096
+priv const PID_MAX_CAP: u64 = 1_048_576
+priv const PID_MAX_TRIES: u64 = 16
+priv const KERN_BOOTTIME: i32 = 21
+priv const KERN_PROCARGS2: i32 = 49
+priv const HW_NCPU: i32 = 3
+priv const HW_MEMSIZE: i32 = 24
+priv const VM_LOADAVG: i32 = 2
+priv const PROC_PIDLISTFDS: i32 = 1
+priv const PROC_PIDTASKINFO: i32 = 4
+priv const PROC_PIDVNODEPATHINFO: i32 = 9
+priv const PROC_PIDFDVNODEPATHINFO: i32 = 2
+priv const PROC_PIDFDSOCKETINFO: i32 = 3
+priv const DARWIN_ENOMEM: i32 = 12
+
+/// Verified sizes and offsets from the macOS SDK (`<sys/proc_info.h>`, `<libproc.h>`, `<sys/vnode.h>`,
+/// identical on 64-bit arm64 and x86_64) for `darwin_detail`.
+pub const VNODEPATH_SIZE: u64 = 2352
+priv const VP_CDIR_PATH: u64 = 152
+priv const DARWIN_MAXPATHLEN: u64 = 1024
+pub const DARWIN_PIDPATH_MAX: u64 = 4096
+pub const FDINFO_SIZE: u64 = 8
+priv const FD_INIT_CAP: u64 = 256
+priv const PROX_FDTYPE_VNODE: u32 = 1
+priv const PROX_FDTYPE_SOCKET: u32 = 2
+pub const VNODEFD_SIZE: u64 = 1200
+priv const VF_VTYPE: u64 = 160
+priv const VF_PATH: u64 = 176
+priv const DARWIN_VREG: u32 = 1
+pub const SOCKFD_SIZE: u64 = 792
+priv const SI_PROTOCOL: u64 = 180
+priv const SI_FAMILY: u64 = 184
+priv const SI_KIND: u64 = 256
+priv const SI_LPORT: u64 = 268
+priv const SI_VFLAG: u64 = 288
+priv const SI_ADDR6: u64 = 312
+priv const SI_ADDR4: u64 = 324
+priv const SI_TCP_STATE: u64 = 344
+priv const DARWIN_AF_INET: i32 = 2
+priv const DARWIN_AF_INET6: i32 = 30
+priv const SOCKINFO_IN: i32 = 1
+priv const SOCKINFO_TCP: i32 = 2
+priv const DARWIN_IPPROTO_UDP: i32 = 17
+priv const TSI_S_LISTEN: i32 = 1
+priv const INI_IPV4: u8 = 1
+priv const INI_IPV6: u8 = 2
+
+@derive(Copy)
+@repr(C)
+pub struct DarwinTimebase { numer: u32, denom: u32 }
+
+/// The buffers `sysctl` writes into: one `kinfo_proc`, one `KERN_PROCARGS2` (arguments past
+/// `ARGS_CAP` bytes are cut), and a small scalar answer.
+@derive(Copy)
+@repr(C)
+pub struct DarwinKinfoBuf { b: [u8; 648] }
+pub const ARGS_CAP: u64 = 16384
+@derive(Copy)
+@repr(C)
+pub struct DarwinArgsBuf { b: [u8; 16384] }
+@derive(Copy)
+@repr(C)
+pub struct DarwinSmallBuf { b: [u8; 64] }
+
+/// The calls behind the Darwin reading. A `[T]` argument lowers to the C pair `(pointer,
+/// element count)`, which matches `proc_pidinfo`'s `[u8]` buffer and `sysctl`'s `[i32]` name.
+/// `proc_listallpids(void *buffer, int buffersize)` takes a byte count and writes `int` PIDs, so
+/// `list_pids` uses `@ptr` for the `[i32]` buffer pointer beside an explicit `i32` byte size.
+/// `sysctl`'s answer goes into one of the fixed buffers above and `newp` is always `NULL`.
+/// Every call is private: callers get decoded readings, never a buffer or an
+/// address.
+pub shareable extern service DarwinProcSys {
+    @target(os: "macos")
+    priv fn list_pids(@ptr mut pids: [i32], bytes: i32) -> i32 = "proc_listallpids";
+    @target(os: "macos")
+    priv fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, mut buf: [u8]) -> i32 = "proc_pidinfo";
+    @target(os: "macos")
+    priv fn proc_pidpath(pid: i32, @ptr mut buf: [u8], bufsize: u32) -> i32 = "proc_pidpath";
+    @target(os: "macos")
+    priv fn proc_pidfdinfo(pid: i32, fd: i32, flavor: i32, @ptr mut buf: [u8], bufsize: i32) -> i32 = "proc_pidfdinfo";
+    @target(os: "macos")
+    priv fn sysctl_kinfo(mut mib: [i32], mut out: DarwinKinfoBuf, mut len: u64, newp: u64, newlen: u64) -> i32 fails { std.os.Errno } = "sysctl";
+    @target(os: "macos")
+    priv fn sysctl_args(mut mib: [i32], mut out: DarwinArgsBuf, mut len: u64, newp: u64, newlen: u64) -> i32 fails { std.os.Errno } = "sysctl";
+    @target(os: "macos")
+    priv fn sysctl_small(mut mib: [i32], mut out: DarwinSmallBuf, mut len: u64, newp: u64, newlen: u64) -> i32 fails { std.os.Errno } = "sysctl";
+    @target(os: "macos")
+    priv fn mach_timebase_info(mut info: DarwinTimebase) -> i32 = "mach_timebase_info";
+}
+
+/// The little-endian `u32` at `b[at..at + 4]` (0 past the end).
+pub fn le_u32(b: [u8], at: u64) -> u32 {
+    if at + 4 > b.len { return 0 }
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+/// The little-endian `u64` at `b[at..at + 8]` (0 past the end).
+pub fn le_u64(b: [u8], at: u64) -> u64 {
+    le_u32(b, at).to_u64() | (le_u32(b, at + 4).to_u64() << 32)
+}
+
+/// `p_stat`'s `SIDL`..`SZOMB` as a state.
+pub fn darwin_state(stat: u8) -> State {
+    match stat { 1 => .Idle, 2 => .Running, 3 => .Sleeping, 4 => .Stopped, 5 => .Zombie, _ => .Unknown }
+}
+
+/// One `kinfo_proc` record: the process with no CPU, memory or threads yet (`darwin_task`
+/// adds them where the kernel lets this user see them).
+pub fn darwin_kinfo(rec: [u8]) -> Option<Proc> {
+    if rec.len < KINFO_SIZE { return .None }
+    let comm_end: u64 = for i in KI_COMM..KI_COMM + KI_COMM_LEN { if rec[i] == 0 { break i } } else { KI_COMM + KI_COMM_LEN }
+    let raw_usec: u32 = le_u32(rec, KI_START_USEC)
+    .Some(Proc {
+        pid: le_u32(rec, KI_PID), kind: if le_u32(rec, KI_PID) == 0 { .Kernel } else { .User }, ppid: le_u32(rec, KI_PPID), uid: le_u32(rec, KI_EUID), ruid: le_u32(rec, KI_RUID),
+        state: darwin_state(rec[KI_STAT]), threads: 0, cpu_ns: 0, rss_bytes: 0,
+        start_unix: le_u64(rec, KI_START_SEC).to_i64(),
+        start_usec: if raw_usec < 1_000_000 { raw_usec } else { 0 },
+        name: std.text.from_utf8_lossy(rec[KI_COMM..comm_end]), args: [],
+    })
+}
+
+/// Lays a `proc_taskinfo` onto `p`: resident bytes, thread count and CPU time, whose units are
+/// mach ticks (`numer / denom` nanoseconds each).
+pub fn darwin_task(mut p: Proc, ti: [u8], tb: DarwinTimebase) {
+    if ti.len < TASKINFO_SIZE { return }
+    p.rss_bytes = le_u64(ti, TI_RESIDENT)
+    p.threads = le_u32(ti, TI_THREADS)
+    // `p_stat` says `SRUN` for nearly every live process; its running threads say more.
+    if p.state is .Running && le_u32(ti, TI_RUNNING) == 0 { p.state = .Sleeping }
+    let ticks: u64 = std.u64.saturating_add(le_u64(ti, TI_USER), le_u64(ti, TI_SYSTEM))
+    let denom: u64 = if tb.denom == 0 { 1 } else { tb.denom.to_u64() }
+    let numer: u64 = tb.numer.to_u64()
+    // `ticks % denom` and `numer` are both <= u32.MAX (with the remainder < u32.MAX), so their product fits in u64.
+    p.cpu_ns = std.u64.saturating_add(std.u64.saturating_mul(ticks / denom, numer), (ticks % denom) * numer / denom)
+}
+
+/// `KERN_PROCARGS2`: `argc` (`u32`), the executable path, NUL padding, then `argc` words.
+pub fn darwin_procargs(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.len < 4 { return out }
+    let argc: u64 = le_u32(b, 0).to_u64()
+    let at: u64 = 4
+    while at < b.len && b[at] != 0 { at += 1 }
+    while at < b.len && b[at] == 0 { at += 1 }
+    while out.len() < argc && at < b.len {
+        let s: u64 = at
+        while at < b.len && b[at] != 0 { at += 1 }
+        out.push(std.text.from_utf8_lossy(b[s..at]))
+        at += 1
+    }
+    out
+}
+
+/// `vm.loadavg`: three `u32` fixed-point averages and the `fscale` (a `long` at 16) they
+/// are scaled by, as hundredths.
+pub fn darwin_loadavg(b: [u8]) -> Option<(u64, u64, u64)> {
+    if b.len < 24 { return .None }
+    let scale: u64 = le_u64(b, 16)
+    if scale == 0 { return .None }
+    let h = le_u32(b, 0).to_u64() * 100 / scale
+    .Some((h, le_u32(b, 4).to_u64() * 100 / scale, le_u32(b, 8).to_u64() * 100 / scale))
+}
+
+/// A small `sysctl` answer (`hw.ncpu`, `hw.memsize`, `kern.boottime`, `vm.loadavg`).
+priv fn darwin_small(a: i32, b: i32) -> std.bytes.Bytes needs { DarwinProcSys } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    if !(std.os.target() is .MacOs) { return out }
+    let mib: [i32; 2] = [a, b]
+    let buf: DarwinSmallBuf = DarwinSmallBuf { b: [0u8; 64] }
+    let len: u64 = 64
+    let ok: bool = try { let _ = DarwinProcSys.sysctl_small(mut mib, mut buf, mut len, 0, 0)?; true } catch { std.os.Errno { .. } => false }
+    if ok { out.push_bytes(buf.b[0..(if len < 64 { len } else { 64 })]) }
+    out
+}
+
+priv fn darwin_u64(a: i32, b: i32) -> u64 needs { DarwinProcSys } {
+    let v: std.bytes.Bytes = darwin_small(a, b)
+    if v.len() >= 8 { le_u64(v.view_of(), 0) } else { le_u32(v.view_of(), 0).to_u64() }
+}
+
+/// `pid`'s `kinfo_proc` (every process answers it, whoever owns it).
+pub fn darwin_kinfo_of(pid: i32) -> Option<Proc> needs { DarwinProcSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let mib: [i32; 4] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    let buf: DarwinKinfoBuf = DarwinKinfoBuf { b: [0u8; 648] }
+    let len: u64 = KINFO_SIZE
+    let ok: bool = try { let _ = DarwinProcSys.sysctl_kinfo(mut mib, mut buf, mut len, 0, 0)?; true } catch { std.os.Errno { .. } => false }
+    if !ok || len < KINFO_SIZE { return .None }
+    darwin_kinfo(buf.b[0..KINFO_SIZE])
+}
+
+/// `pid`'s arguments, where the kernel lets this user read them.
+priv fn darwin_args_of(pid: i32) -> Vec<str> needs { DarwinProcSys } {
+    if !(std.os.target() is .MacOs) { return [] }
+    let mib: [i32; 3] = [CTL_KERN, KERN_PROCARGS2, pid]
+    let buf: DarwinArgsBuf = DarwinArgsBuf { b: [0u8; 16384] }
+    let len: u64 = ARGS_CAP
+    let ok: bool = try { let _ = DarwinProcSys.sysctl_args(mut mib, mut buf, mut len, 0, 0)?; true } catch { std.os.Errno { .. } => false }
+    if !ok { return [] }
+    darwin_procargs(buf.b[0..(if len < ARGS_CAP { len } else { ARGS_CAP })])
+}
+
+/// Internal seam over `DarwinProcSys.list_pids` so tests verify byte-count passing and buffer
+/// growth on any host (Blood refuses test layers directly implementing an `extern service`).
+priv service DarwinPidList {
+    fn list_pids(mut pids: [i32], bytes: i32) -> i32;
+}
+
+priv layer SystemDarwinPidList: DarwinPidList needs { DarwinProcSys } {
+    fn list_pids(mut pids: [i32], bytes: i32) -> i32 {
+        if !(std.os.target() is .MacOs) { return -1 }
+        DarwinProcSys.list_pids(mut pids, bytes)
+    }
+}
+
+/// Enumerates Darwin PIDs via `proc_listallpids`, passing `cap * 4` bytes and doubling `cap`
+/// whenever the call fills the buffer (`n >= cap`). `proc_listallpids` returns a PID count (not a
+/// byte count), or `-1` on error; any return at or above `cap` at the upper bound is clamped to
+/// `cap` so callers never read past initialized slots.
+priv fn darwin_list_pids() -> Vec<i32> needs { DarwinPidList } fails { std.os.Errno } {
+    let max_i32_pids: u64 = std.i32.MAX.to_u64() / PID_BYTES
+    let cap: u64 = PID_INIT_CAP
+    let pids: Vec<i32> = Vec.with_capacity(cap)
+    for attempt in 0..PID_MAX_TRIES {
+        if cap > max_i32_pids { fail std.os.Errno { code: DARWIN_ENOMEM } }
+        if cap > pids.len() { pids.reserve(cap - pids.len()) }
+        while pids.len() < cap { pids.push(0) }
+        let n: i32 = DarwinPidList.list_pids(mut pids, (cap * PID_BYTES).to_i32())
+        if n < 0 { fail std.os.Errno { code: DARWIN_ENOMEM } }
+        let got: u64 = n.to_u64()
+        let count: u64 = if got < cap { got } else { cap }
+        if got < cap || cap >= PID_MAX_CAP || attempt + 1 >= PID_MAX_TRIES {
+            pids.truncate(count)
+            return pids
+        }
+        cap = if cap > PID_MAX_CAP / 2 { PID_MAX_CAP } else { cap * 2 }
+    }
+    pids
+}
+
+/// One reading of every process on a Darwin host. Processes another user owns come back without
+/// CPU, memory, threads and arguments unless this runs as root: the kernel refuses
+/// `PROC_PIDTASKINFO` and `KERN_PROCARGS2` for them.
+pub fn darwin_reading(taken_ns: u64, now_unix: i64) -> Reading needs { DarwinProcSys } fails { std.os.Errno } {
+    if !(std.os.target() is .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let tb: DarwinTimebase = DarwinTimebase { numer: 1, denom: 1 }
+    let _ = DarwinProcSys.mach_timebase_info(mut tb)
+    let pids: Vec<i32> = provide { SystemDarwinPidList } { darwin_list_pids()? }
+    let procs: Vec<Proc> = Vec.with_capacity(pids.len())
+    let ti: std.bytes.Bytes = std.bytes.Bytes.zeroed(TASKINFO_SIZE)
+    for k in 0..pids.len() {
+        let pid: i32 = pids[k]
+        let .Some(p) = darwin_kinfo_of(pid) else { continue }
+        let slice: [u8] = ti.slice_mut(0, TASKINFO_SIZE)
+        if DarwinProcSys.proc_pidinfo(pid, PROC_PIDTASKINFO, 0, mut slice) == TASKINFO_SIZE.to_i32() {
+            darwin_task(mut p, ti.view_of(), tb)
+        } else if p.state is .Running {
+            p.state = .Unknown
+        }
+        p.args = darwin_args_of(pid)
+        procs.push(p)
+    }
+    let boot: std.bytes.Bytes = darwin_small(CTL_KERN, KERN_BOOTTIME)
+    let load_b: std.bytes.Bytes = darwin_small(CTL_VM, VM_LOADAVG)
+    Reading {
+        procs, taken_ns, now_unix, ncpu: darwin_u64(CTL_HW, HW_NCPU).to_u32(),
+        mem_total: darwin_u64(CTL_HW, HW_MEMSIZE), mem_available: .None, load: darwin_loadavg(load_b.view_of()),
+        boot_unix: le_u64(boot.view_of(), 0).to_i64(),
+    }
+}
+
+/// Reads a non-empty NUL-terminated path at `b[off..off + max_len]`, decoded lossily.
+priv fn darwin_cstr(b: [u8], off: u64, max_len: u64) -> Option<str> {
+    if off >= b.len() { return .None }
+    let avail: u64 = b.len() - off
+    let lim: u64 = if max_len < avail { max_len } else { avail }
+    let end: u64 = for i in 0..lim { if b[off + i] == 0 { break i } } else { lim }
+    if end == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(b[off..off + end]))
+}
+
+/// Extracts `pvi_cdir.vip_path` from a `struct proc_vnodepathinfo` record.
+pub fn darwin_cdir(rec: [u8]) -> Option<str> {
+    if rec.len() < VNODEPATH_SIZE { return .None }
+    darwin_cstr(rec, VP_CDIR_PATH, DARWIN_MAXPATHLEN)
+}
+
+/// Extracts the path of an open regular-file vnode (`VREG`) from `struct vnode_fdinfowithpath`.
+pub fn darwin_fd_vnode_path(rec: [u8]) -> Option<str> {
+    if rec.len() < VNODEFD_SIZE { return .None }
+    if le_u32(rec, VF_VTYPE) != DARWIN_VREG { return .None }
+    let path: str = darwin_cstr(rec, VF_PATH, DARWIN_MAXPATHLEN)?
+    if !path.starts_with("/") { return .None }
+    .Some(path)
+}
+
+/// Extracts a listening TCP or bound UDP socket from `struct socket_fdinfo`.
+pub fn darwin_fd_socket(rec: [u8]) -> Option<Socket> {
+    if rec.len() < SOCKFD_SIZE { return .None }
+    let fam: i32 = le_u32(rec, SI_FAMILY).to_i32()
+    let kind: i32 = le_u32(rec, SI_KIND).to_i32()
+    let proto_num: i32 = le_u32(rec, SI_PROTOCOL).to_i32()
+    let is_tcp: bool = kind == SOCKINFO_TCP && le_u32(rec, SI_TCP_STATE).to_i32() == TSI_S_LISTEN
+    let is_udp: bool = kind == SOCKINFO_IN && proto_num == DARWIN_IPPROTO_UDP
+    if !is_tcp && !is_udp { return .None }
+    // `insi_lport` stores the 16-bit port in network byte order in the low two bytes.
+    let port: u64 = (rec[SI_LPORT].to_u64() << 8) | rec[SI_LPORT + 1].to_u64()
+    if port == 0 { return .None }
+    let vflag: u8 = rec[SI_VFLAG]
+    let is_v4: bool = fam == DARWIN_AF_INET && (vflag & INI_IPV4) != 0
+    let is_v6: bool = fam == DARWIN_AF_INET6 && (vflag & INI_IPV6) != 0
+    if !is_v4 && !is_v6 { return .None }
+    let proto: Proto = if is_tcp {
+        if is_v4 { .Tcp } else { .Tcp6 }
+    } else {
+        if is_v4 { .Udp } else { .Udp6 }
+    }
+    let addr: str = if is_v4 {
+        format_ip_port(rec[SI_ADDR4..SI_ADDR4 + 4], port)?
+    } else {
+        format_ip_port(rec[SI_ADDR6..SI_ADDR6 + 16], port)?
+    }
+    .Some(Socket { proto, addr, inode: 0 })
+}
+
+/// Internal seam over Darwin `libproc` detail queries so tests verify `darwin_detail` on any host.
+priv service DarwinDetailOps {
+    fn pidinfo(pid: i32, flavor: i32, mut buf: [u8]) -> i32;
+    fn pidpath(pid: i32, mut buf: [u8]) -> i32;
+    fn pidfdinfo(pid: i32, fd: i32, flavor: i32, mut buf: [u8]) -> i32;
+}
+
+priv layer SystemDarwinDetailOps: DarwinDetailOps needs { DarwinProcSys } {
+    fn pidinfo(pid: i32, flavor: i32, mut buf: [u8]) -> i32 {
+        if !(std.os.target() is .MacOs) { return -1 }
+        DarwinProcSys.proc_pidinfo(pid, flavor, 0, mut buf)
+    }
+    fn pidpath(pid: i32, mut buf: [u8]) -> i32 {
+        if !(std.os.target() is .MacOs) { return -1 }
+        DarwinProcSys.proc_pidpath(pid, mut buf, buf.len().to_u32())
+    }
+    fn pidfdinfo(pid: i32, fd: i32, flavor: i32, mut buf: [u8]) -> i32 {
+        if !(std.os.target() is .MacOs) { return -1 }
+        DarwinProcSys.proc_pidfdinfo(pid, fd, flavor, mut buf, buf.len().to_i32())
+    }
+}
+
+priv fn darwin_detail_with(pid: i32) -> Detail needs { DarwinDetailOps } {
+    let d: Detail = Detail {}
+    if pid < 0 { return d }
+    let vnp: std.bytes.Bytes = std.bytes.Bytes.zeroed(VNODEPATH_SIZE)
+    let vnp_sl: [u8] = vnp.slice_mut(0, VNODEPATH_SIZE)
+    if DarwinDetailOps.pidinfo(pid, PROC_PIDVNODEPATHINFO, mut vnp_sl) == VNODEPATH_SIZE.to_i32() {
+        d.cwd = darwin_cdir(vnp.view_of())
+    }
+    let pbuf: std.bytes.Bytes = std.bytes.Bytes.zeroed(DARWIN_PIDPATH_MAX)
+    let psl: [u8] = pbuf.slice_mut(0, DARWIN_PIDPATH_MAX)
+    let pn: i32 = DarwinDetailOps.pidpath(pid, mut psl)
+    if pn > 0 {
+        let len: u64 = if pn.to_u64() < DARWIN_PIDPATH_MAX { pn.to_u64() } else { DARWIN_PIDPATH_MAX }
+        d.exe = darwin_cstr(pbuf.view_of(), 0, len)
+    }
+    let cap: u64 = FD_INIT_CAP
+    let fbuf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap * FDINFO_SIZE)
+    let got_bytes: i32 = 0
+    for _attempt in 0..8u64 {
+        let want: u64 = cap * FDINFO_SIZE
+        if fbuf.len() < want { fbuf.reserve(want - fbuf.len()) }
+        while fbuf.len() < want { fbuf.push_byte(0u8) }
+        let fsl: [u8] = fbuf.slice_mut(0, want)
+        got_bytes = DarwinDetailOps.pidinfo(pid, PROC_PIDLISTFDS, mut fsl)
+        if got_bytes <= 0 { break }
+        if got_bytes.to_u64() < want || cap >= DETAIL_FD_CAP { break }
+        cap = if cap > DETAIL_FD_CAP / 2 { DETAIL_FD_CAP } else { cap * 2 }
+    }
+    // `proc_pidinfo(PROC_PIDLISTFDS)` returns 0 with errno `EPERM`/`ESRCH` when inaccessible.
+    if got_bytes <= 0 { return d }
+    let used: u64 = if got_bytes.to_u64() < fbuf.len() { got_bytes.to_u64() } else { fbuf.len() }
+    let count: u64 = used / FDINFO_SIZE
+    d.fds = .Some(count)
+    let vfbuf: std.bytes.Bytes = std.bytes.Bytes.zeroed(VNODEFD_SIZE)
+    let sbuf: std.bytes.Bytes = std.bytes.Bytes.zeroed(SOCKFD_SIZE)
+    for k in 0..count {
+        let off: u64 = k * FDINFO_SIZE
+        let fb: [u8] = fbuf.view_of()
+        let fd: i32 = le_u32(fb, off).to_i32()
+        let fdtype: u32 = le_u32(fb, off + 4)
+        if fdtype == PROX_FDTYPE_VNODE && d.files.len() < DETAIL_FILES {
+            let vsl: [u8] = vfbuf.slice_mut(0, VNODEFD_SIZE)
+            if DarwinDetailOps.pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO, mut vsl) == VNODEFD_SIZE.to_i32() {
+                if darwin_fd_vnode_path(vfbuf.view_of()) is .Some(path) {
+                    let seen: bool = for f in d.files { if f == path { break true } } else { false }
+                    if !seen { d.files.push(path) }
+                }
+            }
+        } else if fdtype == PROX_FDTYPE_SOCKET {
+            let ssl: [u8] = sbuf.slice_mut(0, SOCKFD_SIZE)
+            if DarwinDetailOps.pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, mut ssl) == SOCKFD_SIZE.to_i32() {
+                if darwin_fd_socket(sbuf.view_of()) is .Some(sock) {
+                    d.listening.push(sock)
+                }
+            }
+        }
+    }
+    d
+}
+
+/// `pid`'s cwd, executable path, open regular files and listening/bound sockets on Darwin.
+pub fn darwin_detail(pid: u32) -> Detail needs { DarwinProcSys } {
+    if !(std.os.target() is .MacOs) || pid > std.i32.MAX.to_u32() { return Detail {} }
+    provide { SystemDarwinDetailOps } { darwin_detail_with(pid.to_i32()) }
+}

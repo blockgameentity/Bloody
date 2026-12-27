@@ -1,0 +1,1341 @@
+/// Resolve: one parsed item to a `Draft` whose names are settled. Names only, never a type:
+/// `check` is the one typing engine (architecture §1.1, change 13). Every written path becomes a
+/// dependency slot, a binder level (parameters as `Param`) or a member name, and whatever only
+/// check can decide is an `Open` entry. The canonical slot order, slot flags and stem hashes come
+/// from the codec: `seal` encodes the Def built here and decodes it back, so resolve never
+/// re-derives first-encounter order or the interface/body/call rules.
+///
+/// The Draft's shape, which check (track T3) relies on:
+/// - Expressions are built in wire preorder (`reserve_expr` before the children, `fill_expr`
+///   after), so their ids equal the sealed ones and an `Open` id names the same node in both.
+/// - Locals are named by binder level as the codec names them (`level_name`): parameters are
+///   levels `0..params` and read as `ExprNode.Param { index }`; every other binder (let, loop
+///   state, pattern, closure parameter, `for`) takes the next level, `Local { name: "v<level>" }`.
+/// - `Open.DotCall { expr, member }`: `recv.member(args)` that names no definition. The node is
+///   `Call { callee: <the zero-hash slot>, type_args: <as written>, has_member: false, member: "",
+///   args: [recv with Read, args...] }`; check picks the callee, the receiver's convention and
+///   reseals with `seal_def`. The zero hash is never a real definition.
+/// - `Open.TypeArgs { expr }`: a `Call`, `StructInit`, `EnumInit` or `StructUpdate` naming a
+///   definition with no type arguments written. Whether it needs any is check's to say.
+/// - `Open.LetType { expr }`: a `let` (or `let` pattern) with no written type. Its `ty` is a
+///   `TyNode.Unit` stand-in so the Draft still encodes.
+/// - `Open.ClosureOpen { expr, open_params, ret_open }`: a closure literal with at least one
+///   omitted parameter type or omitted `-> R`. Stand-in `TyNode.Unit` slots stay until seal.
+/// - `Open.LoopInitType { expr, index }`: a `loop` state initializer with no written type. Its
+///   `ty` is a `TyNode.Unit` stand-in until seal.
+///
+/// Refusals carry `Site.Text` spans of the parsed source: no definition exists yet.
+///
+/// File plan (each a child builder's, except this file and `resolve_spec.blood`):
+/// `names` paths to meanings, the prelude, written types and minted origins, and `items` each
+/// item kind's header, attributes and members (the names child); `expr` expressions, `let`
+/// binders and open entries (the expressions child); `control` and `pat` control forms, their
+/// binders and patterns (the control child); `oracle` the native runner over `blood show` text.
+namespace blood.resolve;
+
+pub enum Meaning {
+    Param { index: u32 }
+    /// A non-parameter binder in scope, by binder level.
+    Local { level: u32 }
+    Def { target: blood.Hash }
+    /// The item being resolved: a recursive call, or a type naming itself.
+    SelfRef
+    /// `Owner.name` where `Owner` resolves (to `owner`, or to the item itself when `self_owner`)
+    /// and `Owner.name` is not bound: a variant of an enum, or an op of a service or trait.
+    /// Which of those is check's to confirm; resolve only refuses when `Owner` is unbound.
+    Member { owner: blood.Hash, self_owner: bool, name: str }
+}
+
+/// A dotted name after resolution: what its head means, and the segments written after that
+/// head, which an expression reads as field selections in order.
+pub struct Resolved { meaning: Meaning, rest: Vec<str> }
+
+/// Whether a recorded reference site may be rewritten directly or only observed for capture.
+@derive(Copy, Eq)
+pub enum RefSite.Kind { Editable, ObserveOnly }
+
+/// One user-written definition reference recorded during resolve when `record_refs` is enabled.
+/// `target` is `None` with `self_ref: true` for self-references. `seg_count` counts the
+/// `.`-separated segments belonging to the resolved reference (excluding a trailing member when
+/// `is_member` is true), or `0` when a caller leaves segment counting to the span consumer.
+/// `pat_role` is populated on nominal pattern heads (including `catch` arm patterns, which resolve
+/// under `PatRole.Test`) and stays `.None` for expression and type sites.
+@derive(Copy)
+pub struct RefSite {
+    target: Option<blood.Hash> = Option.None
+    span: blood.TextSpan
+    expr_id: Option<u32> = Option.None
+    seg_count: u16 = 0u16
+    self_ref: bool = false
+    is_member: bool = false
+    pub kind: RefSite.Kind = .Editable
+    pub pat_role: Option<blood.PatRole> = .None
+}
+
+@inline
+priv fn opt_hash_eq(a: Option<blood.Hash>, b: Option<blood.Hash>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => hash_eq(x, y)
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+@inline
+priv fn pat_role_tag(role: Option<blood.PatRole>) -> u8 {
+    match role { .None => 0u8, .Some(.Test) => 1u8, .Some(.Binder) => 2u8 }
+}
+
+impl std.Eq for RefSite {
+    fn eq(a: RefSite, b: RefSite) -> bool {
+        let same_expr = match (a.expr_id, b.expr_id) {
+            (.Some(x), .Some(y)) => x == y
+            (.None, .None) => true
+            _ => false
+        }
+        opt_hash_eq(a.target, b.target)
+            && a.self_ref == b.self_ref
+            && a.span.lo == b.span.lo
+            && a.span.hi == b.span.hi
+            && a.is_member == b.is_member
+            && a.seg_count == b.seg_count
+            && a.kind == b.kind
+            && pat_role_tag(a.pat_role) == pat_role_tag(b.pat_role)
+            && same_expr
+    }
+}
+
+/// Entry-count threshold above which `def_ref` and `push_ref_site` spill from linear scan to hash index.
+priv const RESOLVE_INDEX_SPILL: u64 = 16u64
+
+/// Capacity ceilings for per-session scratch buffers reused across files.
+priv const RESOLVE_SCRATCH_MAX_VEC: u64 = 4096u64
+priv const RESOLVE_SCRATCH_MAX_MAP: u64 = 1024u64
+priv const RESOLVE_SCRATCH_MAX_BYTES: u64 = 16384u64
+
+/// Dedup key matching `push_ref_site`'s seven-field equality (excluding `expr_id` and `seg_count`).
+@derive(Copy, Eq, std.Hash)
+priv struct RefSiteKey {
+    priv lo: u32
+    priv hi: u32
+    priv target: blood.Hash
+    priv has_target: bool
+    priv self_ref: bool
+    priv is_member: bool
+    priv observe_only: bool
+    priv pat_role: u8
+}
+
+/// Build the seven-field deduplication key used by `push_ref_site`.
+@inline
+priv fn ref_site_key(target: Option<blood.Hash>, self_ref: bool, at: blood.TextSpan, is_member: bool, kind: RefSite.Kind, pat_role: Option<blood.PatRole>) -> RefSiteKey {
+    let observe_only = kind is .ObserveOnly
+    let role = pat_role_tag(pat_role)
+    match target {
+        .Some(h) => RefSiteKey { lo: at.lo, hi: at.hi, target: h, has_target: true, self_ref, is_member, observe_only, pat_role: role }
+        .None => RefSiteKey { lo: at.lo, hi: at.hi, target: blood.zero_hash(), has_target: false, self_ref, is_member, observe_only, pat_role: role }
+    }
+}
+
+/// The loop a jump can reach, one fact in one field (b3719): `NoLoop` outside every loop,
+/// `InLoop { arity }` inside one — a `loop` sets it from its inits, a `for` or comprehension
+/// clause binder sets 0, mirroring the codec's `ExprFrame` (`compiler/codec/codec_expr.blood:38`),
+/// and `InClosure` inside a pipe literal's body or a block closure no loop encloses, where a stray
+/// jump resolves as written and check refuses it (b1654), so resolve's pre-seal jump checks stay
+/// silent there. A block closure under a loop keeps `InLoop`: the codec keeps that loop's arity
+/// for the body it expands (`control_closure_reach`). A concurrent arm (`fork`, `all`, `race`)
+/// keeps its site's reach, as the codec's frame crosses it unchanged; check refuses the jump that
+/// would leave the task. One enum, not a count plus a flag: no scope can hold half the fact.
+@derive(Copy)
+pub enum LoopReach { NoLoop, InLoop { arity: u64 }, InClosure }
+
+priv const LEX_NONE: u32 = 0xFFFF_FFFFu32
+
+/// A lexical scope is a cursor into the item's append-only binder arena. Sibling scopes
+/// can share a parent without sharing a tail. Levels below `Ctx.params` name parameters.
+@derive(Copy)
+pub struct Scope { top: u32 = 0xFFFF_FFFFu32, depth: u32 = 0, bloom: u64 = 0u64, reach: LoopReach = LoopReach.NoLoop }
+
+@inline
+@overflow(wrap)
+priv fn hash_eq(a: blood.Hash, b: blood.Hash) -> bool {
+    a.a == b.a && a.b == b.b && a.c == b.c && a.d == b.d
+}
+
+@inline
+@overflow(wrap)
+priv fn lex_name_tag(name: str) -> u32 {
+    let n = name.len
+    if n == 0 { 0u32 } else {
+        let b0 = name.byte(0).to_u32()
+        let bl = name.byte(n - 1).to_u32()
+        ((n.to_u32() & 0xFFFFu32) << 16u32) | (b0 << 8u32) | bl
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn lex_name_bit(name: str) -> u64 {
+    let n = name.len
+    if n == 0 { 1u64 } else {
+        let b0 = name.byte(0).to_u64()
+        let bl = name.byte(n - 1).to_u64()
+        let bm = name.byte(n >> 1u64).to_u64()
+        let h = (b0 ^ (bl * 31u64) ^ (bm * 131u64) ^ (n * 17u64)) * 0x9E37_79B9_7F4A_7C15u64
+        1u64 << ((h >> 58u64) & 63u64)
+    }
+}
+
+/// How an associated call `T.op(..)` resolves for a type parameter `T`, stored beside `generics`.
+pub enum ParamBound {
+    None
+    One { target: std.meta.Def }
+    Applied { spelling: str }
+    Many { spellings: Vec<str> }
+}
+
+/// One item being resolved: its source, the names snapshot, where it is written, and the Def
+/// built so far. `d.slots` holds distinct targets in first-resolved order with no flags until
+/// `seal` puts them in canonical order.
+pub struct Ctx {
+    s: blood.Surface
+    names: blood.Names
+    /// The namespace the item is written in (`Surface.ns`) and its own name.
+    ns: str
+    name: str
+    /// The file the item was written in, for Law S3's realm check; "" when the caller cannot say.
+    path: str = ""
+    /// The file's package trust from the load's `PKG1`, when the caller holds it; `None` keeps
+    /// the namespace rule alone (a fixture), `Some` proves a `src/` realm.
+    trust: Option<blood.PackageTrust> = Option.None
+    /// Whether unbound-name misses skip `near_bound` (another file failed to parse, or a parallel
+    /// worker discards faults for main-thread retry).
+    priv hints: UnboundHints = .Full
+    /// Optional miss-only fallback overlay moved from `DotSnapshot.fallback` for this item.
+    priv fallback: Option<Box<FallbackNames>> = .None
+    /// Whether the item being resolved is a `fn` or `Sig` (so `SelfRef` cannot own fields/members).
+    priv self_is_fn: bool = false
+    /// Whether the item's own name means `SelfRef` (fn, struct, enum, trait), not a slot.
+    allow_self: bool
+    /// Whether a module-private item of the same name is written in this item's namespace:
+    /// its binding then never means this item's own name. A function of the surface and the
+    /// item alone, so `item_kind` scans it once beside `self_identity`, never once per
+    /// path head.
+    priv_self: bool = false
+    /// The item's type parameter names: `T` at position `i` is `TyNode.Param { index: i }`.
+    generics: Vec<str>
+    /// How many binder levels are parameters.
+    params: u32
+    /// Surface parameters of the function, method, layer op, or test currently being resolved
+    /// (matching levels `0..params` when `params > 0`); cleared whenever `params = 0`.
+    cur_params: Vec<blood.SurfaceParam> = []
+    d: blood.Def
+    open: Vec<blood.Open>
+    /// Source offsets in sealed expression order, where each expression starts and ends; sugar
+    /// inherits its enclosing expression's.
+    expr_offsets: Vec<u32> = []
+    expr_offset: u32 = 0
+    expr_ends: Vec<u32> = []
+    expr_end: u32 = 0
+    /// Each binder's written name in the order the codec reads binders (parameters first), as
+    /// `bind_named` records them: the presentation's `locals`.
+    binders: Vec<str> = []
+    lex_names: Vec<str> = []
+    lex_parents: Vec<u32> = []
+    lex_tags: Vec<u32> = []
+    lex_levels: Vec<u32> = []
+    /// Reusable par_map-safe scratch byte buffer for >23B binding map probes (<=23B uses stack SSO).
+    qbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Lazily populated per-session suggestion cache (`.None` until a miss).
+    priv near_cache: Option<Box<NearBoundCache>> = .None
+    /// Incremental high-water mark for `ql_used` (`c.s.exprs[0..ql_scanned]` already scanned).
+    ql_scanned: u64 = 0
+    ql_hi: u64 = 0
+    /// Cached `std.caller` / `std.Site` hashes (populated once per `Session`).
+    std_caller_ready: bool = false
+    std_caller: Option<blood.Hash> = Option.None
+    std_site_ready: bool = false
+    std_site: Option<blood.Hash> = Option.None
+    /// Whether `c.priv_self` was precomputed by `Session`.
+    priv_self_ready: bool = false
+    /// Each hole's written name in one definition (b2541): a duplicate refuses, so `DEF.$name`
+    /// addresses exactly one hole.
+    hole_names: Vec<str> = []
+    hole_spans: Vec<blood.TextSpan> = []
+    pat_spans: Map<u32, blood.TextSpan> = Map.new()
+    /// The key the item binds, carried whole from `declared_key` and never re-split from its
+    /// joined form: the binding namespace, the own name at the key's end, and the full key.
+    /// A test's name is text, so its leaf may itself carry dots. `SelfRef` matches the leaf
+    /// and the full key, never the written spelling, so `trait syntax.Canon` written in
+    /// `namespace syntax.gen` still names itself by `Canon` and `syntax.Canon`.
+    self_key: blood.DeclaredKey = blood.DeclaredKey { bind_ns: "", leaf: "", full: "" }
+    /// Beside `generics`, how each type parameter's bounds shape an associated call `T.op(..)`.
+    param_bounds: Vec<ParamBound> = []
+    /// Expression ids lowered from `SurfaceExprKind.Format`, carried in `Presentation.formats`.
+    formats: Vec<u32> = []
+    /// The `for` type of the enclosing `impl`, resolved directly in `ty` instead of mutating `c.s.types`.
+    impl_self: Option<blood.SurfaceTyId> = Option.None
+    /// The written path of the type an impl is for, "" outside an impl or when that type is no
+    /// path: what `Self` at the head of a pattern names (`let Self { fd, .. } = move self`).
+    self_path: str = ""
+    /// The names of the parameter list being resolved, held only while one of its parameters
+    /// whose own type is a closure type with a written `from { .. }` is resolved: the names that
+    /// ceiling may say. None everywhere else, so a ceiling written on any other closure type
+    /// has no list to name and is refused.
+    ceiling: Option<Vec<str>> = Option.None
+    /// Whether the type keyword `Self` is valid here (struct, enum, trait; impl resolves via `impl_self`).
+    allow_self_type: bool = false
+    /// External receiver ref for the enclosing trait while resolving a default method body.
+    trait_self: Option<std.meta.Def> = Option.None
+    /// Shared nesting depth across recursive expression, type, pattern, and quote resolution.
+    depth: u64 = 0
+    /// Extra wire levels the current flattened construct emits between one `depth` step and its
+    /// children: a `while` adds the `If` around its lowered body, and a body `let`/`block` chain
+    /// adds one per open frame. `depth + wire_extra` is the wire depth of the node being built, so
+    /// `enter_depth` refuses before the codec's 512-node limit turns a deep chain into an
+    /// `InternalError` in `seal_def`.
+    wire_extra: u64 = 0
+    /// Set when `def_ref` would exceed the 65536-slot u16 table limit instead of truncating.
+    slot_overflow: bool = false
+    /// Lazy hash index over `d.slots[0..slot_indexed]` once `d.slots` exceeds `RESOLVE_INDEX_SPILL`.
+    priv slot_index: Map<blood.Hash, u32> = Map.new<blood.Hash, u32>()
+    /// High-water mark of `d.slots` entries mirrored into `slot_index` (`0` while unindexed).
+    priv slot_indexed: u64 = 0u64
+    /// Whether user-written definition references are collected into `ref_sites`.
+    record_refs: bool = false
+    /// Temporarily suppresses `ref_sites` recording during synthetic re-resolutions.
+    suppress_refs: bool = false
+    /// Kind stamped on recorded `ref_sites` (`.ObserveOnly` in `quote` or `@deriver` strings).
+    ref_kind: RefSite.Kind = .Editable
+    /// Pre-lowering surface arena lengths so quote-appended synthetic nodes stay excluded.
+    orig_exprs: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    orig_types: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    orig_pats: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    /// Collected reference sites when `record_refs` is true; stays unallocated otherwise.
+    ref_sites: Vec<RefSite> = []
+    /// Lazy dedup set over `ref_sites[0..ref_sites_indexed]` once `ref_sites` exceeds `RESOLVE_INDEX_SPILL`.
+    priv ref_site_index: Set<RefSiteKey> = Set.new<RefSiteKey>()
+    /// High-water mark of `ref_sites` entries mirrored into `ref_site_index` (`0` while unindexed).
+    priv ref_sites_indexed: u64 = 0u64
+}
+
+priv const MAX_RESOLVE_DEPTH: u64 = 192
+priv const MAX_WIRE_RESOLVE_DEPTH: u64 = 512
+
+priv fn depth_reject(at: blood.TextSpan) -> blood.Rejected {
+    word_reject(blood.Code.Syntax, at, "nesting exceeds maximum resolve depth")
+}
+
+priv fn enter_depth(mut c: Ctx, at: blood.TextSpan) fails { blood.Rejected } {
+    if c.depth >= MAX_RESOLVE_DEPTH { fail depth_reject(at) }
+    if c.depth + c.wire_extra >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(at) }
+    c.depth = c.depth + 1
+}
+
+/// Typed `(ns, short)` key for unqualified local and sibling-private bindings.
+@derive(Eq, std.Hash, bind.Pack)
+pub struct UnqualKey { ns: str, short: str }
+
+/// Wire/map spelling of `UnqualKey` for `blood.Names.bindings` (`Map<str, Hash>`).
+pub fn unqual_key(ns: str, short: str) -> str { "$ns\n$short" }
+
+/// An unresolved open expression reference (dot call or implicit variant); allocates zero slots.
+priv fn open_ref(mut c: Ctx) -> std.meta.Def { push_ref(mut c, blood.DefRef.Open) }
+
+/// One rejection of one word: the shape `internal`, `unbound`, `duplicate_hole` and
+/// `item_caller_reject` share, stated once (the census's drifted-twin group 20, unified after
+/// 1267a9a07326 added its fourth spelling).
+priv fn word_reject(code: blood.Code, at: blood.TextSpan, text: str) -> blood.Rejected {
+    blood.Rejected { diags: [blood.Diag { code: code, site: span_site(at), args: [blood.DiagArg.Word { text: text.clone() }] }] }
+}
+
+priv fn binder_type_args_reject(at: blood.TextSpan, name: str) -> blood.Rejected {
+    word_reject(blood.Code.TypeArgument, at, "local or closure binding `$name` takes no type arguments")
+}
+
+priv fn variant_type_args_reject(at: blood.TextSpan, path: str, variant: str) -> blood.Rejected {
+    let owner = std.text.strip_suffix(path, ".$variant") ?? ""
+    let hint = if owner.len() > 0 { " (for example `$owner<...>`)" } else { "" }
+    word_reject(blood.Code.TypeArgument, at, "enum variant `$path` takes no type arguments; write them on the enum itself$hint")
+}
+
+priv fn dup_reject_at(at: blood.TextSpan, prev: blood.TextSpan, text: str) -> blood.Rejected {
+    blood.Rejected { diags: [blood.Diag {
+        code: blood.Code.DuplicateDefinition,
+        site: span_site(at),
+        args: [
+            blood.DiagArg.Word { text: text.clone() },
+            blood.DiagArg.Num { n: prev.lo.to_u64() },
+            blood.DiagArg.Num { n: prev.hi.to_u64() },
+        ],
+    }] }
+}
+
+pub fn unbound(at: blood.TextSpan, name: str) -> blood.Rejected {
+    word_reject(blood.Code.UnboundName, at, name)
+}
+
+/// An `unbound` refusal that also names what the written name most plausibly meant, when a bound
+/// key shares its leaf. The written name stays the first word (the edit route's same-file wait
+/// matches it); the trailing word is the one refusal lines print, so a wrong path is a
+/// one-second fix: `blood.demo.Unsupported is not bound; did you mean blood.Unsupported?`.
+priv fn unbound_near(at: blood.TextSpan, name: str, near: str) -> blood.Rejected {
+    if near == "" { unbound(at, name) } else {
+        blood.Rejected { diags: [blood.Diag { code: blood.Code.UnboundName, site: span_site(at), args: [
+            blood.DiagArg.Word { text: name.clone() },
+            blood.DiagArg.Word { text: near_bound_message(name, near) }
+        ] }] }
+    }
+}
+
+/// A recognized form without a rule yet.
+pub fn gap(at: blood.TextSpan, feature: blood.Feature) -> blood.Unsupported { blood.Unsupported { feature, site: span_site(at) } }
+
+priv fn level_name(level: u32) -> str { blood.codec.expr_local_name(level.to_u64()) }
+
+/// Advance only this cursor. The parent and sibling cursors remain valid, including after
+/// a refused child; no exit path needs to undo a push. Only `top` and `depth` are written:
+/// `reach` is left alone, so a `let`, pattern or `for` binder inside a loop body cannot hide
+/// the loop from a later `break` or `recur` (b3719).
+/// Bind `name` at an explicit canonical level while advancing `scope.depth`. Or-pattern
+/// alternatives pass the first alternative's canonical level so nested reordered Or-patterns
+/// preserve canonical binder identity.
+pub fn bind_level(mut c: Ctx, mut scope: Scope, name: str, level: u32) {
+    let id = c.lex_names.len().to_u32()
+    c.lex_names.push(name.clone())
+    c.lex_parents.push(scope.top)
+    c.lex_tags.push(lex_name_tag(name))
+    c.lex_levels.push(level)
+    scope.top = id
+    scope.bloom = scope.bloom | lex_name_bit(name)
+    scope.depth = scope.depth + 1
+}
+
+pub fn bind(mut c: Ctx, mut scope: Scope, name: str) {
+    bind_level(mut c, mut scope, name, scope.depth)
+}
+
+/// `bind`, and record the written name for the presentation. Every binder the Def gets goes
+/// through this, at the point the codec reads it (a `let` after its value, a pattern's binders
+/// in pattern order), so `c.binders` lines up with the codec's binder order.
+pub fn bind_named(mut c: Ctx, mut scope: Scope, name: str) {
+    c.binders.push(name.clone())
+    if name.len == 0 { scope.depth = scope.depth + 1 } else { bind(mut c, mut scope, name) }
+}
+
+/// Reserve one synthetic binder level with a presentation label disjoint from `scope` and `avoid`
+/// and no lexical spelling that source code can capture.
+priv fn fresh_binder(mut c: Ctx, scope: Scope, prefix: str, avoid: Set<str>) -> (u32, Scope) {
+    let label = loop (i: u64 = 0) {
+        let name = "$prefix$i"
+        if !avoid.contains_str(name) && level_of(c, scope, name) is .None { break name }
+        continue(i + 1)
+    }
+    c.binders.push(label)
+    let level = scope.depth
+    let inner = scope
+    bind(mut c, mut inner, "")
+    (level, inner)
+}
+
+/// The innermost level named `name`, if any.
+@inline
+pub fn level_of(c: Ctx, scope: Scope, name: str) -> Option<u32> { level_since(c, scope, name, 0) }
+
+/// Search only this branch and only levels at or above `low` (pattern-local duplicate check).
+priv fn level_since(c: Ctx, scope: Scope, name: str, low: u32) -> Option<u32> {
+    if scope.depth <= low || scope.top == LEX_NONE { return Option.None }
+    let bit = lex_name_bit(name)
+    if (scope.bloom & bit) == 0u64 { return Option.None }
+    let want_tag = lex_name_tag(name)
+    loop (cur: u32 = scope.top) {
+        if cur == LEX_NONE { break Option.None }
+        let idx = cur.to_u64()
+        let lv = c.lex_levels[idx]
+        if lv < low { break Option.None }
+        if c.lex_tags[idx] == want_tag && c.lex_names[idx] == name { break Option.Some(lv) }
+        continue(c.lex_parents[idx])
+    }
+}
+
+/// The node id an expression gets before its children, so ids follow wire preorder.
+priv fn reserve_expr(mut c: Ctx) -> std.meta.Expr {
+    let id: u64 = c.d.exprs.len()
+    c.d.exprs.push(std.meta.ExprNode.Unit)
+    c.expr_offsets.push(c.expr_offset)
+    c.expr_ends.push(c.expr_end)
+    std.meta.Expr { id }
+}
+
+/// Reserve one synthetic expression at the source span it stands for: the same `reserve_expr`,
+/// so ids and hashes are unchanged, but a diagnostic there resolves to a real `file:line:col`.
+priv fn reserve_expr_at(mut c: Ctx, lo: u32, hi: u32) -> std.meta.Expr {
+    let (p, pe) = (c.expr_offset, c.expr_end)
+    c.expr_offset = lo; c.expr_end = hi
+    let e = reserve_expr(mut c)
+    c.expr_offset = p; c.expr_end = pe
+    e
+}
+
+@inline
+priv fn fill_expr(mut c: Ctx, e: std.meta.Expr, move n: std.meta.ExprNode) { c.d.exprs[e.id] = n }
+
+@inline
+pub fn push_ty(mut c: Ctx, move n: std.meta.TyNode) -> std.meta.Ty {
+    let id: u64 = c.d.types.len()
+    c.d.types.push(n)
+    std.meta.Ty { id }
+}
+
+@inline
+pub fn push_pat(mut c: Ctx, move n: std.meta.PatNode) -> std.meta.Pat {
+    let id: u64 = c.d.pats.len()
+    c.d.pats.push(n)
+    std.meta.Pat { id }
+}
+
+priv fn push_ref(mut c: Ctx, r: blood.DefRef) -> std.meta.Def {
+    let id: u64 = c.d.refs.len()
+    c.d.refs.push(r)
+    std.meta.Def { id }
+}
+
+/// Index newly appended `d.slots[slot_indexed..n]` first-wins so direct pushes stay visible.
+priv fn sync_slot_index(mut c: Ctx, n: u64) {
+    if c.slot_indexed == n { return }
+    c.slot_index.reserve(n - c.slot_indexed)
+    for k in c.slot_indexed..n {
+        let h = c.d.slots[k].target
+        let _ = c.slot_index.ensure(h, k.to_u32())
+    }
+    c.slot_indexed = n
+}
+
+/// A reference to a bound definition through its slot (added on first use).
+/// Stops cleanly at the 65536-slot u16 table limit instead of silently truncating to slot 0.
+priv fn def_ref(mut c: Ctx, target: blood.Hash) -> std.meta.Def {
+    let n: u64 = c.d.slots.len()
+    if c.slot_indexed > n {
+        c.slot_index.clear()
+        c.slot_indexed = 0u64
+    }
+    let slot: u64 = if n <= RESOLVE_INDEX_SPILL {
+        for k in 0..n { if hash_eq(c.d.slots[k].target, target) { break k } } else {
+            if !blood.slot_index_fits(n) {
+                c.slot_overflow = true
+                return push_ref(mut c, blood.DefRef.Open)
+            }
+            c.d.slots.push(blood.Slot { target, iface: false, body: false, calls: false })
+            n
+        }
+    } else {
+        sync_slot_index(mut c, n)
+        if blood.slot_index_fits(n) {
+            let entry = c.slot_index.ensure(target, n.to_u32())
+            let found = c.slot_index.values_view()[entry].to_u64()
+            if found == n {
+                c.d.slots.push(blood.Slot { target, iface: false, body: false, calls: false })
+                c.slot_indexed = n + 1u64
+            }
+            found
+        } else if c.slot_index.index_of_opt(target) is .Some(entry) {
+            c.slot_index.values_view()[entry].to_u64()
+        } else {
+            c.slot_overflow = true
+            return push_ref(mut c, blood.DefRef.Open)
+        }
+    }
+    if !blood.slot_index_fits(slot) {
+        c.slot_overflow = true
+        return push_ref(mut c, blood.DefRef.Open)
+    }
+    push_ref(mut c, blood.DefRef.External { slot: slot.to_u16() })
+}
+
+pub fn self_ref(mut c: Ctx) -> std.meta.Def { push_ref(mut c, blood.DefRef.SelfRef) }
+
+@inline
+priv fn recording(c: Ctx) -> bool { c.record_refs && !c.suppress_refs }
+
+priv const ZERO_SPAN: blood.TextSpan = blood.TextSpan { lo: 0u32, hi: 0u32 }
+
+/// Source span of `e` when recording and `e` belongs to the pre-lowering surface, else empty.
+@inline
+priv fn expr_ref_span(c: Ctx, e: blood.SurfaceExprId) -> blood.TextSpan {
+    if !recording(c) { return ZERO_SPAN }
+    let i = e.index()
+    if i < c.orig_exprs && i < c.s.exprs.len() { c.s.exprs[i].span } else { ZERO_SPAN }
+}
+
+/// Count `.`-separated segments in `path`, excluding the trailing member when `is_member`.
+priv fn path_seg_count(path: str, is_member: bool) -> u16 {
+    let segs: u64 = 1u64
+    for i in 0..path.len {
+        if path.byte(i) == '.' { segs += 1u64 }
+    }
+    let n = if is_member && segs > 0u64 { segs - 1u64 } else { segs }
+    if n > 0xFFFFu64 { 0xFFFFu16 } else { n.to_u16() }
+}
+
+@inline
+priv fn parts_seg_count(total: u64, rest: u64, is_member: bool) -> u16 {
+    let head = if total > rest { total - rest } else { 0u64 }
+    let n = if is_member && head > 0u64 { head - 1u64 } else { head }
+    if n > 0xFFFFu64 { 0xFFFFu16 } else { n.to_u16() }
+}
+
+/// Index newly appended `ref_sites[ref_sites_indexed..n]` into `ref_site_index`.
+priv fn sync_ref_site_index(mut c: Ctx, n: u64) {
+    if c.ref_sites_indexed == n { return }
+    c.ref_site_index.reserve(n - c.ref_sites_indexed)
+    for k in c.ref_sites_indexed..n {
+        let prev = c.ref_sites[k]
+        let _ = c.ref_site_index.insert(ref_site_key(prev.target, prev.self_ref, prev.span, prev.is_member, prev.kind, prev.pat_role))
+    }
+    c.ref_sites_indexed = n
+}
+
+/// Append one deduplicated `RefSite` when recording is active and `at` is non-empty.
+priv fn push_ref_site(mut c: Ctx, target: Option<blood.Hash>, self_ref: bool, at: blood.TextSpan, seg_count: u16, is_member: bool, expr_id: Option<u32>, pat_role: Option<blood.PatRole> = .None) {
+    if !recording(c) || at.lo >= at.hi { return }
+    let kind = c.ref_kind
+    let n: u64 = c.ref_sites.len()
+    if c.ref_sites_indexed > n {
+        c.ref_site_index.clear()
+        c.ref_sites_indexed = 0u64
+    }
+    if n <= RESOLVE_INDEX_SPILL {
+        let role = pat_role_tag(pat_role)
+        let i = n
+        while i > 0 {
+            i -= 1
+            let prev = c.ref_sites[i]
+            if prev.span.lo == at.lo && prev.span.hi == at.hi && prev.self_ref == self_ref && prev.is_member == is_member && prev.kind == kind && pat_role_tag(prev.pat_role) == role && opt_hash_eq(prev.target, target) {
+                return
+            }
+        }
+    } else {
+        sync_ref_site_index(mut c, n)
+        if !c.ref_site_index.insert(ref_site_key(target, self_ref, at, is_member, kind, pat_role)) {
+            return
+        }
+        c.ref_sites_indexed = n + 1u64
+    }
+    c.ref_sites.push(RefSite { target, span: at, expr_id, seg_count, self_ref, is_member, kind, pat_role })
+}
+
+/// Record a user-written reference site for `m` when `record_refs` is active and not suppressed.
+priv fn record_ref_at(mut c: Ctx, m: Meaning, at: blood.TextSpan, seg_count: u16, is_member: bool, expr_id: Option<u32>, pat_role: Option<blood.PatRole> = .None) {
+    if !recording(c) || at.lo >= at.hi { return }
+    match m {
+        Meaning.Def { target } => push_ref_site(mut c, .Some(target), false, at, seg_count, is_member, expr_id, pat_role)
+        Meaning.SelfRef => push_ref_site(mut c, .None, true, at, seg_count, is_member, expr_id, pat_role)
+        Meaning.Member { owner, self_owner, .. } => push_ref_site(mut c, if self_owner { .None } else { .Some(owner) }, self_owner, at, seg_count, true, expr_id, pat_role)
+        Meaning.Param { .. } | Meaning.Local { .. } => ()
+    }
+}
+
+/// Like `meaning_ref`, without recording a `RefSite` (for compiler-synthesized references).
+priv fn meaning_ref_synth(mut c: Ctx, m: Meaning, at: blood.TextSpan) -> std.meta.Def fails { blood.Rejected } {
+    match m {
+        Meaning.Def { target, .. } => def_ref(mut c, target)
+        Meaning.SelfRef => self_ref(mut c)
+        Meaning.Member { owner, self_owner, .. } => if self_owner { self_ref(mut c) } else { def_ref(mut c, owner) }
+        _ => fail internal(at, "a binder has no definition reference")
+    }
+}
+
+/// Like `meaning_ref`, recording at `ref_at` with explicit segment count and optional expression id.
+priv fn meaning_ref_with(mut c: Ctx, m: Meaning, diag_at: blood.TextSpan, ref_at: blood.TextSpan, seg_count: u16, expr_id: Option<u32>, pat_role: Option<blood.PatRole> = .None) -> std.meta.Def fails { blood.Rejected } {
+    let r = meaning_ref_synth(mut c, m, diag_at)?
+    if recording(c) { record_ref_at(mut c, m, ref_at, seg_count, m is Meaning.Member, expr_id, pat_role) }
+    r
+}
+
+/// The reference a `Meaning.Def`, `SelfRef` or `Member` owner stands for. A binder has none.
+priv fn meaning_ref(mut c: Ctx, m: Meaning, at: blood.TextSpan) -> std.meta.Def fails { blood.Rejected } {
+    meaning_ref_with(mut c, m, at, at, 0u16, Option.None)?
+}
+
+/// Like `meaning_ref`, recording an `.ObserveOnly` `RefSite` for non-editable user-written syntax.
+priv fn meaning_ref_observe(mut c: Ctx, m: Meaning, diag_at: blood.TextSpan, ref_at: blood.TextSpan) -> std.meta.Def fails { blood.Rejected } {
+    let prev = c.ref_kind
+    c.ref_kind = .ObserveOnly
+    defer { c.ref_kind = prev }
+    meaning_ref_with(mut c, m, diag_at, ref_at, 0u16, Option.None)?
+}
+
+@inline
+priv fn add_open(mut c: Ctx, move o: blood.Open) { c.open.push(o) }
+
+/// The dotted name an expression spells: a `Path`, or `Field` selections over one, outermost
+/// last. None for any other expression.
+pub fn segments(s: blood.Surface, e: blood.SurfaceExprId) -> Option<Vec<str>> {
+    let rev: Vec<str> = Vec.new()
+    let at: u64 = blood.Ordinal.index(e)
+    let steps: u64 = 0
+    let limit = s.exprs.len()
+    let found: bool = loop {
+        if at >= limit || steps >= limit { break false }
+        steps = steps + 1
+        match s.exprs[at].kind {
+            blood.SurfaceExprKind.Path { name } => { rev.push(name.clone()); break true }
+            blood.SurfaceExprKind.Field { base, name } => { rev.push(name.clone()); at = base.index(); continue }
+            _ => break false
+        }
+    }
+    if !found { Option.None } else {
+        rev.reverse()
+        Option.Some(rev)
+    }
+}
+
+pub struct Presented { draft: blood.Draft, presentation: blood.Presentation, expr_offsets: Vec<u32> = [], expr_ends: Vec<u32> = [], ref_sites: Vec<RefSite> = [] }
+
+/// Document ids in arena order, indexed by their attachment offset. The map is immutable
+/// throughout a batch; a provenance check and a presentation read the same selection.
+pub fn doc_index(s: blood.Surface) -> Map<u32, Vec<u64>> {
+    let n = s.docs.len()
+    if n == 0 { return Map.new<u32, Vec<u64>>() }
+    let out: Map<u32, Vec<u64>> = Map.with_capacity<u32, Vec<u64>>(if n > 8 { n / 2 } else { n })
+    for i in 0..n { out.push_entry<u32, u64>(s.docs[i].target, i) }
+    out
+}
+
+priv fn merge_doc_ids(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.with_capacity<u64>(a.len() + b.len())
+    loop (i: u64 = 0, j: u64 = 0) {
+        if i == a.len() && j == b.len() { break }
+        if j == b.len() || (i < a.len() && a[i] < b[j]) { ids.push(a[i]); continue(i + 1, j) }
+        else { ids.push(b[j]); continue(i, j + 1) }
+    }
+    ids
+}
+
+/// Docs may attach at the first attribute, any subsequent attribute in `extra_los`, or the item
+/// head. Keep arena order across all distinct offsets; coinciding or repeated offsets emit each
+/// doc exactly once.
+priv fn item_docs_direct(s: blood.Surface, index: Map<u32, Vec<u64>>, lo: u32, extra_los: Vec<u32>, head: u32) -> str {
+    if index.len() == 0u64 { return "" }
+    let ai = index.index_of_opt(lo)
+    let bi: Option<u64> = if head == lo { .None } else { index.index_of_opt(head) }
+    if extra_los.len() == 0u64 {
+        return match (ai, bi) {
+            (.None, .None) => ""
+            (.Some(i), .None) => item_docs(s, index.values.get(i))
+            (.None, .Some(j)) => item_docs(s, index.values.get(j))
+            (.Some(i), .Some(j)) => item_docs(s, merge_doc_ids(index.values.get(i), index.values.get(j)))
+        }
+    }
+    let buckets: Vec<u64> = Vec.with_capacity<u64>(extra_los.len() + 2u64)
+    if ai is .Some(i) { buckets.push(i) }
+    for ei in 0u64..extra_los.len() {
+        let elo = extra_los[ei]
+        if elo == lo || elo == head { continue }
+        if index.index_of_opt(elo) is .Some(k) && !buckets.contains(k) {
+            buckets.push(k)
+        }
+    }
+    if bi is .Some(j) { buckets.push(j) }
+    if buckets.len() == 0u64 { return "" }
+    if buckets.len() == 1u64 { return item_docs(s, index.values.get(buckets[0u64])) }
+    let total: u64 = 0u64
+    for ti in 0u64..buckets.len() {
+        let bucket = index.values.get(buckets[ti])
+        total = total + bucket.len()
+    }
+    let ids: Vec<u64> = Vec.with_capacity<u64>(total)
+    let sorted = true
+    let prev: u64 = 0u64
+    for mi in 0u64..buckets.len() {
+        let bucket = index.values.get(buckets[mi])
+        for mj in 0u64..bucket.len() {
+            let id = bucket[mj]
+            if ids.len() > 0u64 && id < prev { sorted = false }
+            prev = id
+            ids.push(id)
+        }
+    }
+    if !sorted { ids.sort() }
+    item_docs(s, ids)
+}
+
+/// The item's docs, one `///` line's text per line, joined with newlines.
+pub fn item_docs(s: blood.Surface, ids: Vec<u64>) -> str {
+    let out: str = ""
+    for id in ids {
+        if out.len > 0 { out.push("\n") }
+        out.push(s.docs[id].text)
+    }
+    out
+}
+
+/// Return the first alias bound to `h`, preferring `names.by_hash` when populated and falling back
+/// to scanning `names.bindings` (skipping `\n`-delimited unqualified keys) when a caller such as
+/// M2's `names_from_projected` omits the inverse index.
+priv fn names_first_alias(names: blood.Names, h: blood.Hash) -> Option<str> {
+    if names.by_hash.len() > 0u64 {
+        if names.by_hash.get_view(h) is Option.Some(aliases) && aliases.len() > 0u64 {
+            return Option<str>.Some(aliases[0].clone())
+        }
+        return Option<str>.None
+    }
+    let keys = names.bindings.keys_view()
+    let vals = names.bindings.values_view()
+    for i in 0u64..keys.len {
+        if hash_eq(vals[i], h) && !keys[i].contains("\n") {
+            return Option<str>.Some(keys[i].clone())
+        }
+    }
+    Option<str>.None
+}
+
+/// One presentation name per sealed slot: a name the snapshot binds to that slot's target
+/// (the first, when aliases share a hash), or "" for an open placeholder or an unbound target.
+/// Uses `names.by_hash` when populated and falls back to one pass over `names.bindings` (skipping
+/// `\n`-delimited unqualified keys) when `by_hash` is empty.
+pub fn slot_names(d: blood.Def, names: blood.Names) -> Vec<str> {
+    let n = d.slots.len()
+    let out: Vec<str> = Vec.with_capacity<str>(n)
+    if n == 0u64 { return out }
+    if names.by_hash.len() > 0u64 || names.bindings.len() == 0u64 {
+        for i in 0u64..n {
+            if names.by_hash.get_view(d.slots[i].target) is Option.Some(all) && all.len() > 0u64 {
+                out.push(all[0].clone())
+            } else {
+                out.push("")
+            }
+        }
+        return out
+    }
+    let first_idx = Map.with_capacity<blood.Hash, u64>(n)
+    for i in 0u64..n { let _ = first_idx.ensure(d.slots[i].target, std.u64.MAX) }
+    let rem: u64 = first_idx.len()
+    let keys = names.bindings.keys_view()
+    let vals = names.bindings.values_view()
+    for bi in 0u64..keys.len {
+        if first_idx.index_of_opt(vals[bi]) is Option.Some(wi) {
+            if first_idx.values_view()[wi] == std.u64.MAX && !keys[bi].contains("\n") {
+                first_idx.with_value_mut<blood.Hash, u64>(wi, |mut slot: u64| -> () { slot = bi })
+                rem = rem - 1u64
+                if rem == 0u64 { break }
+            }
+        }
+    }
+    for i in 0u64..n {
+        if first_idx.index_of_opt(d.slots[i].target) is Option.Some(wi) {
+            let bi = first_idx.values_view()[wi]
+            out.push(if bi != std.u64.MAX { keys[bi].clone() } else { "" })
+        } else {
+            out.push("")
+        }
+    }
+    out
+}
+
+/// `resolve_presented` with the file the surface came from, for Laws S3 and S4's realm check.
+pub fn resolve_presented_at(s: blood.Surface, item: u32, names: blood.Names, path: str) -> Presented fails { blood.Rejected, blood.Unsupported } {
+    let snapshot = DotSnapshot { names: names.clone(), path: path.clone() }
+    resolve_indexed(s, item, doc_index(s), mut snapshot)?
+}
+
+/// A resolved item, or why not.
+pub enum ItemOut { Ok { pres: Presented }, Rejected { diags: Vec<blood.Diag> }, Unsupported { err: blood.Unsupported } }
+priv enum KindRes { Ok { kind: blood.DefKind }, Rejected { diags: Vec<blood.Diag> }, Unsupported { err: blood.Unsupported } }
+
+/// One item's answer beside the `Surface` and `Names` that moved in to build it.
+pub struct Resolving { out: ItemOut, s: blood.Surface, names: blood.Names }
+
+/// No item at that index, or no surface or names left to resolve it with.
+priv fn no_item() -> blood.Unsupported { gap(blood.TextSpan { lo: 0, hi: 0 }, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+
+priv fn res_restore_surface(mut s: blood.Surface, orig_types: u64, orig_exprs: u64, orig_pats: u64) {
+    while s.types.len() > orig_types { let _ = s.types.pop() ?? break }
+    while s.exprs.len() > orig_exprs { let _ = s.exprs.pop() ?? break }
+    while s.pats.len() > orig_pats { let _ = s.pats.pop() ?? break }
+}
+
+/// Clear a scratch vector and drop its backing buffer when it exceeds `max_cap`.
+@inline
+priv fn scratch_reset_vec<T>(mut v: Vec<T>, max_cap: u64) {
+    v.clear()
+    if v.cap() > max_cap {
+        v = Vec.new<T>()
+    }
+}
+
+/// Clear a scratch map, replacing an oversized table so its memory returns to the allocator.
+@inline
+priv fn scratch_reset_map<K, V>(mut m: Map<K, V>, max_cap: u64) {
+    if m.capacity() > max_cap {
+        m = Map.new<K, V>()
+    } else {
+        m.clear()
+    }
+}
+
+/// Clear a scratch set, replacing an oversized table so its memory returns to the allocator.
+@inline
+priv fn scratch_reset_set<T>(mut s: Set<T>, max_cap: u64) {
+    if s.capacity() > max_cap {
+        s = Set.new<T>()
+    } else {
+        s.clear()
+    }
+}
+
+/// Clear a scratch byte buffer and drop its backing block when it exceeds `max_cap`.
+@inline
+priv fn scratch_reset_bytes(mut b: std.bytes.Bytes, max_cap: u64) {
+    b.clear()
+    if b.cap() > max_cap {
+        b = std.bytes.Bytes.new()
+    }
+}
+
+/// Reusable per-file resolver session: keeps `Names`, `DocIndex`, and `DotSnapshot`'s companion
+/// index in place across items without enum-match copies of `Surface` or `Presented`.
+/// Per-session reusable scratch & immutable-per-surface caches.
+pub struct SessionScratch {
+    lex_names: Vec<str> = []
+    lex_parents: Vec<u32> = []
+    lex_tags: Vec<u32> = []
+    lex_levels: Vec<u32> = []
+    qbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Reusable backing table for `Ctx.slot_index`; cleared before each item starts.
+    priv slot_index: Map<blood.Hash, u32> = Map.new<blood.Hash, u32>()
+    /// Reusable backing table for `Ctx.ref_site_index`; cleared before each item starts.
+    priv ref_site_index: Set<RefSiteKey> = Set.new<RefSiteKey>()
+    /// Reusable backing buffers for `Ctx.d`, `dot_candidates_into`, span maps, and `Ctx.pat_spans`.
+    priv def_slots: Vec<blood.Slot> = []
+    priv def_refs: Vec<blood.DefRef> = []
+    priv def_types: Vec<std.meta.TyNode> = []
+    priv def_exprs: Vec<std.meta.ExprNode> = []
+    priv def_pats: Vec<std.meta.PatNode> = []
+    priv dots: Vec<blood.DotCandidate> = []
+    priv expr_offsets: Vec<u32> = []
+    priv expr_ends: Vec<u32> = []
+    priv ref_sites: Vec<RefSite> = []
+    priv pat_spans: Map<u32, blood.TextSpan> = Map.new<u32, blood.TextSpan>()
+    priv_ready: bool = false
+    has_priv: bool = false
+    priv_keys: Set<str> = Set.new()
+    ql_base_ready: bool = false
+    ql_base_len: u64 = 0
+    ql_base_hi: u64 = 0
+    std_caller: Option<blood.Hash> = Option.None
+    std_site: Option<blood.Hash> = Option.None
+    /// Per-file suggestion cache; cleared in `resolve_session_reuse`.
+    priv near_cache: Option<Box<NearBoundCache>> = .None
+}
+
+pub struct Session {
+    names: Vec<blood.Names>
+    docs: Map<u32, Vec<u64>>
+    snap_rest: DotSnapshot
+    scratch: SessionScratch = SessionScratch {}
+    /// Opt-in recording of user-written reference sites into `Presented.ref_sites`.
+    record_refs: bool = false
+}
+
+pub fn resolve_session_new(move docs: Map<u32, Vec<u64>>, move snapshot: DotSnapshot) -> Session {
+    let std_caller = snapshot.names.bindings.get_cloned("std.caller")
+    let std_site = snapshot.names.bindings.get_cloned("std.Site")
+    let snap_rest = DotSnapshot {
+        names: blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: Map.new() },
+        index: snapshot.index,
+        index_ready: snapshot.index_ready,
+        path: move snapshot.path,
+        trust: snapshot.trust,
+        fallback: move snapshot.fallback,
+        hints: snapshot.hints,
+        local_dots: move snapshot.local_dots,
+    }
+    let names: Vec<blood.Names> = Vec.with_capacity<blood.Names>(1)
+    names.push(move snapshot.names)
+    let scratch = SessionScratch {
+        std_caller,
+        std_site,
+    }
+    Session { names, docs, snap_rest, scratch }
+}
+
+/// Reset `sess` for a new file while keeping cleared, capacity-capped scratch buffers.
+pub fn resolve_session_reuse(mut sess: Session, move docs: Map<u32, Vec<u64>>, move snapshot: DotSnapshot) {
+    let std_caller = snapshot.names.bindings.get_cloned("std.caller")
+    let std_site = snapshot.names.bindings.get_cloned("std.Site")
+    let DotSnapshot {
+        names: new_names,
+        index,
+        index_ready,
+        path,
+        trust,
+        fallback,
+        hints,
+        local_dots,
+    } = move snapshot
+    // `dot_candidates_into` overwrites `index` with a fresh map, so idle capacity is never reused.
+    let index_next: Map<str, Vec<blood.DotCandidate>> = if index_ready {
+        move index
+    } else {
+        Map.new()
+    }
+    sess.snap_rest = DotSnapshot {
+        names: blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: Map.new() },
+        index: move index_next,
+        index_ready,
+        path: move path,
+        trust,
+        fallback: move fallback,
+        hints,
+        local_dots: move local_dots,
+    }
+    sess.names.clear()
+    sess.names.push(move new_names)
+    sess.docs = move docs
+    sess.record_refs = false
+    scratch_reset_vec(mut sess.scratch.lex_names, RESOLVE_SCRATCH_MAX_VEC)
+    scratch_reset_vec(mut sess.scratch.lex_parents, RESOLVE_SCRATCH_MAX_VEC)
+    scratch_reset_vec(mut sess.scratch.lex_tags, RESOLVE_SCRATCH_MAX_VEC)
+    scratch_reset_vec(mut sess.scratch.lex_levels, RESOLVE_SCRATCH_MAX_VEC)
+    scratch_reset_bytes(mut sess.scratch.qbuf, RESOLVE_SCRATCH_MAX_BYTES)
+    scratch_reset_map(mut sess.scratch.slot_index, RESOLVE_SCRATCH_MAX_MAP)
+    scratch_reset_set(mut sess.scratch.ref_site_index, RESOLVE_SCRATCH_MAX_MAP)
+    scratch_reset_vec(mut sess.scratch.def_slots, RESOLVE_SCRATCH_MAX_VEC)
+    scratch_reset_vec(mut sess.scratch.def_refs, RESOLVE_SCRATCH_MAX_VEC)
+    scratch_reset_vec(mut sess.scratch.def_types, RESOLVE_SCRATCH_MAX_VEC)
+    scratch_reset_vec(mut sess.scratch.def_exprs, RESOLVE_SCRATCH_MAX_VEC)
+    scratch_reset_vec(mut sess.scratch.def_pats, RESOLVE_SCRATCH_MAX_VEC)
+    scratch_reset_vec(mut sess.scratch.dots, RESOLVE_SCRATCH_MAX_VEC)
+    scratch_reset_vec(mut sess.scratch.expr_offsets, RESOLVE_SCRATCH_MAX_VEC)
+    scratch_reset_vec(mut sess.scratch.expr_ends, RESOLVE_SCRATCH_MAX_VEC)
+    scratch_reset_vec(mut sess.scratch.ref_sites, RESOLVE_SCRATCH_MAX_VEC)
+    scratch_reset_map(mut sess.scratch.pat_spans, RESOLVE_SCRATCH_MAX_MAP)
+    sess.scratch.priv_ready = false
+    sess.scratch.has_priv = false
+    scratch_reset_set(mut sess.scratch.priv_keys, RESOLVE_SCRATCH_MAX_MAP)
+    sess.scratch.ql_base_ready = false
+    sess.scratch.ql_base_len = 0u64
+    sess.scratch.ql_base_hi = 0u64
+    sess.scratch.std_caller = std_caller
+    sess.scratch.std_site = std_site
+    sess.scratch.near_cache = .None
+}
+
+/// Move the active fallback overlay out of `sess` so a caller reusing one overlay across files
+/// can pass it into the next [[DotSnapshot]] without cloning.
+pub fn Session.take_fallback(mut sess: Session) -> Option<Box<FallbackNames>> {
+    std.mem.take(mut sess.snap_rest.fallback)
+}
+
+/// Borrow the active fallback overlay slot on `sess`.
+pub fn Session.fallback(sess: Session) -> view Option<Box<FallbackNames>> from { sess } {
+    sess.snap_rest.fallback
+}
+
+/// The one way an item is resolved, unsealed: `s` and `names` move into its `Ctx` and come back
+/// intact on every path (ok or failure), with quote-appended nodes truncated, so no caller copies a
+/// `Surface` or `Names` to resolve one item. `rest` gives the file path and the dot-call index
+/// cache; its own `names` are not read.
+pub fn resolve_moved(move s: blood.Surface, move names: blood.Names, item: u32, docs: Map<u32, Vec<u64>>, mut rest: DotSnapshot) -> Resolving {
+    let sc = SessionScratch {}
+    resolve_moved_with(move s, move names, item, docs, mut rest, mut sc, false, false)
+}
+
+priv fn session_priv_init(s: blood.Surface, mut sc: SessionScratch) {
+    if sc.priv_ready { return }
+    sc.priv_ready = true
+    let n = s.items.len()
+    if n <= 12 {
+        for i in 0..n {
+            if s.items[i].private_item { sc.has_priv = true; return }
+        }
+        return
+    }
+    for i in 0..n {
+        if s.items[i].private_item {
+            sc.has_priv = true
+            session_priv_insert(mut sc.priv_keys, s.items[i].ns, s.ns, s.items[i].name)
+        }
+    }
+}
+
+priv fn session_priv_insert(mut keys: Set<str>, item_ns: str, file_ns: str, short: str) {
+    let _ = keys.insert(if item_ns != "" { unqual_key(item_ns, short) } else { unqual_key(file_ns, short) })
+}
+
+priv fn session_priv_contains(keys: Set<str>, mut qbuf: std.bytes.Bytes, ns: str, short: str) -> bool {
+    if ns.len + 1 + short.len <= 23 {
+        let k: str = ""
+        k.push(ns)
+        k.push("\n")
+        k.push(short)
+        return keys.contains_str(k)
+    }
+    qbuf.clear()
+    qbuf.push_str(ns)
+    qbuf.push_byte('\n')
+    qbuf.push_str(short)
+    keys.contains_bytes(qbuf.view_of())
+}
+
+priv fn resolve_moved_with(move s: blood.Surface, move names: blood.Names, item: u32, docs: Map<u32, Vec<u64>>, mut rest: DotSnapshot, mut sc: SessionScratch, use_session_cache: bool, record_refs: bool) -> Resolving {
+    if item.to_u64() >= s.items.len() { return Resolving { out: ItemOut.Unsupported { err: no_item() }, s, names } }
+    let idx = item.to_u64()
+    let it: blood.SurfaceItem = s.items[idx].clone()
+    let ns: str = if it.ns != "" { it.ns.clone() } else { s.ns.clone() }
+    let orig_types = s.types.len()
+    let orig_exprs = s.exprs.len()
+    let orig_pats = s.pats.len()
+    let it_lo = it.span.lo
+    let it_span = it.span
+    let it_head = it.head
+    let priv_self_val = false
+    let priv_ready = false
+    if use_session_cache {
+        session_priv_init(s, mut sc)
+        priv_ready = true
+        if sc.has_priv {
+            if s.items.len() <= 12 {
+                for pi in 0..s.items.len() {
+                    if s.items[pi].private_item && s.items[pi].name == it.name {
+                        let same_ns = if s.items[pi].ns != "" { s.items[pi].ns == ns } else { s.ns == ns }
+                        if same_ns { priv_self_val = true; break }
+                    }
+                }
+            } else {
+                priv_self_val = session_priv_contains(sc.priv_keys, mut sc.qbuf, ns, it.name)
+            }
+        }
+    }
+    sc.lex_names.clear()
+    sc.lex_parents.clear()
+    sc.lex_tags.clear()
+    sc.lex_levels.clear()
+    sc.slot_index.clear()
+    sc.ref_site_index.clear()
+    if sc.pat_spans.capacity() > 1024u64 && sc.pat_spans.len() < sc.pat_spans.capacity() / 16u64 {
+        sc.pat_spans = Map.new<u32, blood.TextSpan>()
+    } else {
+        sc.pat_spans.clear()
+    }
+    sc.def_slots.clear()
+    sc.def_refs.clear()
+    sc.def_types.clear()
+    sc.def_exprs.clear()
+    sc.def_pats.clear()
+    sc.expr_offsets.clear()
+    sc.expr_ends.clear()
+    sc.ref_sites.clear()
+    let d = blood.codec.empty_def()
+    d.slots = std.mem.take(mut sc.def_slots)
+    d.refs = std.mem.take(mut sc.def_refs)
+    d.types = std.mem.take(mut sc.def_types)
+    d.exprs = std.mem.take(mut sc.def_exprs)
+    d.pats = std.mem.take(mut sc.def_pats)
+    let ql_sc = if use_session_cache && sc.ql_base_ready && sc.ql_base_len == orig_exprs { orig_exprs } else { 0u64 }
+    let ql_hi = if ql_sc != 0 { sc.ql_base_hi } else { 0u64 }
+    let c: Ctx = Ctx {
+        s, names, ns, name: it.name.clone(), path: std.mem.take(mut rest.path), trust: rest.trust,
+        hints: rest.hints, fallback: std.mem.take(mut rest.fallback), self_is_fn: it.kind is .Fn | .Sig,
+        allow_self: false, priv_self: priv_self_val, priv_self_ready: priv_ready,
+        generics: [], params: 0, d, open: [],
+        expr_offsets: std.mem.take(mut sc.expr_offsets), expr_ends: std.mem.take(mut sc.expr_ends),
+        lex_names: std.mem.take(mut sc.lex_names), lex_parents: std.mem.take(mut sc.lex_parents),
+        lex_tags: std.mem.take(mut sc.lex_tags), lex_levels: std.mem.take(mut sc.lex_levels),
+        qbuf: std.mem.take(mut sc.qbuf),
+        near_cache: std.mem.take(mut sc.near_cache),
+        pat_spans: std.mem.take(mut sc.pat_spans),
+        slot_index: std.mem.take(mut sc.slot_index), ref_site_index: std.mem.take(mut sc.ref_site_index),
+        ql_scanned: ql_sc, ql_hi,
+        std_caller_ready: use_session_cache, std_caller: sc.std_caller,
+        std_site_ready: use_session_cache, std_site: sc.std_site,
+        record_refs, ref_sites: std.mem.take(mut sc.ref_sites), orig_exprs, orig_types, orig_pats,
+    }
+    c.expr_offset = it_lo
+    c.expr_end = it.span.hi
+    let extra_los: Vec<u32> = Vec.new<u32>()
+    if it.attrs.len() > 1u64 && docs.len() != 0u64 {
+        for ai in 0u64..it.attrs.len() {
+            let alo = it.attrs[ai].span.lo
+            if alo > it_lo && alo < it_head && !extra_los.contains(alo) && docs.index_of_opt(alo) is .Some(_) {
+                extra_los.push(alo)
+            }
+        }
+    }
+    let kres: KindRes = try {
+        KindRes.Ok { kind: if use_session_cache { item_kind_owned(mut c, move it)? } else { item_kind(mut c, it)? } }
+    } catch {
+        blood.Rejected { diags } => KindRes.Rejected { diags }
+        blood.Unsupported { feature, site } => KindRes.Unsupported { err: blood.Unsupported { feature, site } }
+    }
+    rest.path = std.mem.take(mut c.path)
+    rest.fallback = std.mem.take(mut c.fallback)
+    if use_session_cache && !sc.ql_base_ready && c.ql_scanned >= orig_exprs {
+        // Re-scan only if quote_lower expanded past orig_exprs before updating base; exact when scanned == orig_exprs
+        if c.ql_scanned == orig_exprs {
+            sc.ql_base_ready = true
+            sc.ql_base_len = orig_exprs
+            sc.ql_base_hi = c.ql_hi
+        } else {
+            sc.ql_base_ready = true
+            sc.ql_base_len = orig_exprs
+            sc.ql_base_hi = ql_scan_range(c.s, 0, orig_exprs, 0)
+        }
+    }
+    res_restore_surface(mut c.s, orig_types, orig_exprs, orig_pats)
+    match kres {
+        KindRes.Ok { kind } => {
+            if c.slot_overflow {
+                scratch_restore_base(
+                    mut sc, move c.lex_names, move c.lex_parents, move c.lex_tags,
+                    move c.lex_levels, move c.qbuf, move c.slot_index, move c.ref_site_index,
+                    move c.pat_spans, move c.near_cache,
+                )
+                scratch_restore_outputs(mut sc, move c.d, [], move c.expr_offsets, move c.expr_ends, move c.ref_sites)
+                let rej = word_reject(blood.Code.UnsupportedType, it_span, "definition references more than 65536 distinct external definitions")
+                return Resolving { out: ItemOut.Rejected { diags: rej.diags }, s: c.s, names: c.names }
+            }
+            c.d.kind = kind
+            let dots = std.mem.take(mut sc.dots)
+            dot_candidates_into(c.names, c.d, c.open, mut rest, mut dots)
+            scratch_restore_base(
+                mut sc, move c.lex_names, move c.lex_parents, move c.lex_tags, move c.lex_levels,
+                move c.qbuf, move c.slot_index, move c.ref_site_index, move c.pat_spans,
+                move c.near_cache,
+            )
+            let doc_text = item_docs_direct(c.s, docs, it_lo, extra_los, it_head)
+            let p = blood.Presentation { name: c.name, leaf: c.self_key.leaf, docs: doc_text, doc_form: .Raw, locals: c.binders, slots: [], type_params: c.generics, formats: c.formats }
+            let pres = Presented { draft: blood.Draft { def: c.d, open: c.open, dots }, presentation: p, expr_offsets: c.expr_offsets, expr_ends: c.expr_ends, ref_sites: c.ref_sites }
+            Resolving { out: ItemOut.Ok { pres }, s: c.s, names: c.names }
+        }
+        KindRes.Rejected { diags } => {
+            scratch_restore_base(
+                mut sc, move c.lex_names, move c.lex_parents, move c.lex_tags, move c.lex_levels,
+                move c.qbuf, move c.slot_index, move c.ref_site_index, move c.pat_spans,
+                move c.near_cache,
+            )
+            scratch_restore_outputs(mut sc, move c.d, [], move c.expr_offsets, move c.expr_ends, move c.ref_sites)
+            Resolving { out: ItemOut.Rejected { diags }, s: c.s, names: c.names }
+        }
+        KindRes.Unsupported { err } => {
+            scratch_restore_base(
+                mut sc, move c.lex_names, move c.lex_parents, move c.lex_tags, move c.lex_levels,
+                move c.qbuf, move c.slot_index, move c.ref_site_index, move c.pat_spans,
+                move c.near_cache,
+            )
+            scratch_restore_outputs(mut sc, move c.d, [], move c.expr_offsets, move c.expr_ends, move c.ref_sites)
+            Resolving { out: ItemOut.Unsupported { err }, s: c.s, names: c.names }
+        }
+    }
+}
+
+/// An item's answer as its caller's failure row.
+pub fn item_out(move out: ItemOut) -> Presented fails { blood.Rejected, blood.Unsupported } {
+    match out {
+        ItemOut.Ok { pres } => pres
+        ItemOut.Rejected { diags } => fail blood.Rejected { diags }
+        ItemOut.Unsupported { err } => fail err
+    }
+}
+
+/// Resolve `item` of the `Surface` held in 1-element `surf_slot` with zero copies of `Surface`,
+/// `Names`, or `Presented`: both move out of their 1-element slots and back on every path.
+pub fn resolve_session_item(mut sess: Session, mut surf_slot: Vec<blood.Surface>, item: u32) -> ItemOut {
+    let s = surf_slot.pop() ?? return ItemOut.Unsupported { err: no_item() }
+    let names = sess.names.pop() ?? { surf_slot.push(move s); return ItemOut.Unsupported { err: no_item() } }
+    let r = resolve_moved_with(move s, move names, item, sess.docs, mut sess.snap_rest, mut sess.scratch, true, sess.record_refs)
+    surf_slot.push(move r.s)
+    sess.names.push(move r.names)
+    r.out
+}
+
+@inline
+priv fn scratch_keep_vec<T>(mut dst: Vec<T>, move src: Vec<T>) {
+    // Clear before comparing `.cap()` so static literals (whose header capacity is 0, so `.cap()`
+    // returns `len` until cleared) cannot evict a smaller real heap allocation.
+    src.clear()
+    if src.cap() > dst.cap() {
+        dst = move src
+    }
+}
+
+priv fn scratch_restore_base(
+    mut sc: SessionScratch,
+    move lex_names: Vec<str>,
+    move lex_parents: Vec<u32>,
+    move lex_tags: Vec<u32>,
+    move lex_levels: Vec<u32>,
+    move qbuf: std.bytes.Bytes,
+    move slot_index: Map<blood.Hash, u32>,
+    move ref_site_index: Set<RefSiteKey>,
+    move pat_spans: Map<u32, blood.TextSpan>,
+    move near_cache: Option<Box<NearBoundCache>>,
+) {
+    sc.lex_names = move lex_names
+    sc.lex_parents = move lex_parents
+    sc.lex_tags = move lex_tags
+    sc.lex_levels = move lex_levels
+    sc.qbuf = move qbuf
+    sc.slot_index = move slot_index
+    sc.ref_site_index = move ref_site_index
+    sc.pat_spans = move pat_spans
+    sc.near_cache = move near_cache
+}
+
+priv fn scratch_restore_outputs(
+    mut sc: SessionScratch,
+    move def: blood.Def,
+    move dots: Vec<blood.DotCandidate>,
+    move expr_offsets: Vec<u32>,
+    move expr_ends: Vec<u32>,
+    move ref_sites: Vec<RefSite>,
+) {
+    let blood.Def { slots, refs, types, exprs, pats, .. } = move def
+    scratch_keep_vec(mut sc.def_slots, move slots)
+    scratch_keep_vec(mut sc.def_refs, move refs)
+    scratch_keep_vec(mut sc.def_types, move types)
+    scratch_keep_vec(mut sc.def_exprs, move exprs)
+    scratch_keep_vec(mut sc.def_pats, move pats)
+    scratch_keep_vec(mut sc.dots, move dots)
+    scratch_keep_vec(mut sc.expr_offsets, move expr_offsets)
+    scratch_keep_vec(mut sc.expr_ends, move expr_ends)
+    scratch_keep_vec(mut sc.ref_sites, move ref_sites)
+}
+
+/// Return cleared backing buffers from a consumed `Presented` to `sess` so the next item in the
+/// same file reuses their allocations instead of growing fresh `Def`, dot-candidate, and span arrays.
+pub fn resolve_session_recycle(
+    mut sess: Session,
+    move def: blood.Def,
+    move dots: Vec<blood.DotCandidate>,
+    move expr_offsets: Vec<u32>,
+    move expr_ends: Vec<u32>,
+    move ref_sites: Vec<RefSite>,
+) {
+    scratch_restore_outputs(mut sess.scratch, move def, move dots, move expr_offsets, move expr_ends, move ref_sites)
+}
+
+/// Resolve item 0 of a freshly parsed derive stub `ds` reusing `sess`'s `Names` and `DotSnapshot`.
+pub fn resolve_session_stub(mut sess: Session, move ds: blood.Surface, ddocs: Map<u32, Vec<u64>>) -> ItemOut {
+    let names = sess.names.pop() ?? return ItemOut.Unsupported { err: no_item() }
+    let r = resolve_moved_with(move ds, move names, 0u32, ddocs, mut sess.snap_rest, mut sess.scratch, false, false)
+    sess.names.push(move r.names)
+    r.out
+}
+
+/// Batch callers that rewrite discovery tokens before sealing skip the first `seal_def` and `slot_names`,
+/// sealing each definition once after its discovery tokens are rewritten.
+pub fn resolve_unsealed(s: blood.Surface, item: u32, index: Map<u32, Vec<u64>>, mut snapshot: DotSnapshot) -> Presented fails { blood.Rejected, blood.Unsupported } {
+    let r = resolve_moved(s.clone(), snapshot.names.clone(), item, index, mut snapshot)
+    item_out(move r.out)?
+}
+
+/// Batch callers reuse the snapshot across items. The index stays absent until an open dot call.
+priv fn resolve_indexed(s: blood.Surface, item: u32, index: Map<u32, Vec<u64>>, mut snapshot: DotSnapshot) -> Presented fails { blood.Rejected, blood.Unsupported } {
+    let raw = resolve_unsealed(s, item, index, mut snapshot)?
+    let d: blood.Def = seal_def(raw.draft.def, s.items[item.to_u64()].span)?
+    let slots = slot_names(d, snapshot.names)
+    let p = blood.Presentation { slots, ..raw.presentation }
+    Presented { draft: blood.Draft { def: d, open: raw.draft.open, dots: raw.draft.dots }, presentation: p, expr_offsets: raw.expr_offsets, expr_ends: raw.expr_ends, ref_sites: raw.ref_sites }
+}

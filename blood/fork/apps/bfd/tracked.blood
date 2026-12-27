@@ -1,0 +1,299 @@
+/// `--tracked`: the file set comes from Git's index (`pkg/git` (`git.index`)) instead of a directory
+/// walk. Listing a repository reads exactly `<git_dir>/index`: no directory is listed, and no
+/// worktree file is stat'ed unless a filter asks for worktree state (`-t e`, `-t x`, `-S`,
+/// `--changed-*`). Every other filter (pattern, `-e`, `-E`, depth, `-H`, the `-t` kinds, result
+/// caps, `-0`, `-a`, `--strip-cwd-prefix`, colour and `-x`/`-X`) applies exactly as it does on a
+/// walk, and a path the index names is printed even when its worktree copy is gone.
+namespace bfd
+
+/// `S_IFLNK`: the index entry names a symlink rather than a regular file.
+priv const TRACKED_MODE_LINK: u32 = 0xA000
+/// The bits of an index mode that name the kind of worktree entry (`S_IFMT`).
+priv const TRACKED_MODE_KIND: u32 = 0xF000
+
+/// What one `--tracked` root did: the list ran to its end, stdout closed early (`EPIPE`), or the
+/// root was refused and the reason already reported.
+@derive(Copy)
+priv enum TrackedRoot {
+    Done,
+    Closed,
+    Refused,
+}
+
+/// The worktree kind a tracked entry names, read from the mode the index recorded: a submodule
+/// entry (`S_IFGITLINK`) is a directory, a symlink entry (`S_IFLNK`) a link, everything else a
+/// file. Directories that hold no submodule never appear in the index at all.
+priv fn tracked_kind(mode: u32) -> std.sys.FileKind {
+    let bits: u32 = mode & TRACKED_MODE_KIND
+    if bits == git.index.MODE_GITLINK { std.sys.FileKind.Dir }
+    else if bits == TRACKED_MODE_LINK { std.sys.FileKind.Symlink }
+    else { std.sys.FileKind.File }
+}
+
+/// How many separators `rel` holds; a tracked path's depth is that plus one, the same depth the
+/// walk gives an entry (the root itself is depth zero and never a result).
+priv fn tracked_depth(rel: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..rel.len {
+        if rel[i] == '/' { n += 1 }
+    }
+    n + 1
+}
+
+/// Whether any component of `rel` begins with `.`. `RawWalk` never descends into a hidden
+/// directory without `-H` and never yields a hidden entry, so a tracked list hides the same
+/// paths (the root named on the command line is not one of them).
+priv fn tracked_hidden(rel: [u8]) -> bool {
+    let i: u64 = 0
+    while i < rel.len {
+        if rel[i] == '.' && (i == 0 || rel[i - 1] == '/') { return true }
+        i += 1
+    }
+    false
+}
+
+/// The one line stderr gets for an index this reader refused: what is wrong, in terms a user can
+/// act on, never a silent short list.
+priv fn tracked_refusal(e: git.index.Error) -> str {
+    match e {
+        git.index.Error.NotARepo => "not a git repository (no .git directory found above it)",
+        git.index.Error.BadMagic => "the git index is not a DIRC index",
+        git.index.Error.UnsupportedVersion { version } => "the git index version $version is not supported (2 through 4)".clone(),
+        git.index.Error.TooShort { at } => "the git index ends early (at byte $at)".clone(),
+        git.index.Error.Truncated { at } => "the git index is truncated (at byte $at)".clone(),
+        git.index.Error.BadEntry { at } => "the git index holds a malformed entry (at byte $at)".clone(),
+        git.index.Error.BadPath { at } => "the git index holds a malformed path (at byte $at)".clone(),
+        git.index.Error.BadExtension { at } => "the git index holds a malformed extension (at byte $at)".clone(),
+        git.index.Error.BadChecksum { at } => "the git index checksum does not match (at byte $at)".clone(),
+        git.index.Error.UnsupportedExtension { code } => "the git index needs a split or sparse-directory extension (signature $code)".clone(),
+        git.index.Error.BadGitFile => "the .git file holds no usable git directory",
+    }
+}
+
+/// The worktree path of `rel` under `base`: the root with its separator, then the index's own
+/// path, whose separators are `/` and become the host's on Windows (so a printed path, a probe
+/// and a `-p` pattern all read one shape).
+priv fn tracked_join(mut out: std.bytes.Bytes, base: [u8], rel: [u8], flavor: std.path.PathFlavor) {
+    out.clear()
+    out.push_bytes(base)
+    if flavor is std.path.PathFlavor.Windows {
+        for i in 0..rel.len {
+            let b: u8 = rel[i]
+            out.push_byte(if b == '/' { sep_byte_in(flavor) } else { b })
+        }
+    } else {
+        out.push_bytes(rel)
+    }
+}
+
+/// Whether `-E` shuts out the tracked path `rel`: every ancestor directory segment is offered to
+/// the excludes first, then the entry itself, because that is the order a walk meets them (it
+/// yields the directory, prunes it, and never reaches the files inside). `scratch` is reset
+/// before each check, so an anchored pattern never reads a previous entry's joined path.
+priv fn tracked_excluded(
+    globs: [walk.Glob], rel: [u8], leaf: [u8], dir: bool, mut scratch: walk.EntryScratch,
+) -> bool {
+    let parent_end: u64 = if leaf.len < rel.len { rel.len - leaf.len - 1 } else { 0 }
+    let seg_start: u64 = 0
+    let k: u64 = 0
+    while k <= parent_end {
+        if k == parent_end {
+            if k > seg_start {
+                let anc_up: u64 = if seg_start == 0 { 0 } else { seg_start - 1 }
+                scratch.reset()
+                if walk.exclude_verdict_entry(globs, rel[0..anc_up], rel[seg_start..k], .Dir, mut scratch) is .Some(true) {
+                    return true
+                }
+            }
+        } else if rel[k] == '/' {
+            let anc_up: u64 = if seg_start == 0 { 0 } else { seg_start - 1 }
+            scratch.reset()
+            if walk.exclude_verdict_entry(globs, rel[0..anc_up], rel[seg_start..k], .Dir, mut scratch) is .Some(true) {
+                return true
+            }
+            seg_start = k + 1
+        }
+        k += 1
+    }
+    scratch.reset()
+    walk.exclude_verdict_entry(globs, rel[0..parent_end], leaf, if dir { .Dir } else { .File }, mut scratch) is .Some(true)
+}
+/// Lists one root's tracked paths into `sink`: the index's own order (byte order, the order
+/// `git ls-files` prints), every filter applied, `base` the root plus its separator so a probe
+/// reads the worktree copy and a record prints the path the walk would print.
+priv fn tracked_list(
+    repo: git.Repo,
+    ix: git.index.Index,
+    root: str,
+    mut sink: Sink,
+    pat: Pattern,
+    opts: Options,
+    cwd: str,
+    want_mask: u16,
+    mut scratch: std.bytes.Bytes,
+    mut abs_buf: std.bytes.Bytes,
+    mut match_buf: std.bytes.Bytes,
+) -> TrackedRoot needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let listed: Vec<git.index.Listed> = ix.list(repo.prefix, git.index.Options.all())
+    let slab: [u8] = ix.path_slab()
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let base: std.bytes.Bytes = ensure_trailing_slash_in(flavor, root)
+    let excl_scratch: walk.EntryScratch = walk.EntryScratch.new()
+    let capture: bool = opts.exec.len() > 0
+    for l in listed {
+        let rel: [u8] = l.path_in(slab)
+        let depth: u64 = tracked_depth(rel)
+        if depth < opts.min_depth || !depth_le(depth, opts.max_depth) { continue }
+        if !opts.hidden && tracked_hidden(rel) { continue }
+        let leaf: [u8] = walk.leaf_of_bytes(rel)
+        let kind: std.sys.FileKind = tracked_kind(l.mode())
+        let dir: bool = kind is std.sys.FileKind.Dir
+        if tracked_excluded(opts.excludes.view_of(), rel, leaf, dir, mut excl_scratch) {
+            continue
+        }
+        let gate: EntryGate = filter_entry(want_mask, kind, leaf, opts)
+        if gate is EntryGate.Drop { continue }
+        tracked_join(mut scratch, base.view_of(), rel, flavor)
+        let joined: [u8] = scratch.view_of()
+        // The record's bytes and the span the pattern found, both decided before any worktree
+        // probe. `-a` is what prints an absolute path; `-p` only matches one, so its record keeps
+        // the prefix the command line named while the subject is the absolute path `fd` reads.
+        let owned: std.bytes.Bytes = std.bytes.Bytes.new()
+        let body: [u8] = joined
+        if opts.absolute {
+            owned = resolve_abs_bytes_in(flavor, cwd, joined)
+            body = owned.view_of()
+        } else if opts.base is .Some(_) {
+            // `-C` prints every record relative to the base it searched from, exactly as the walk
+            // does: the root's own prefix becomes the base's remainder, and an explicit `.` keeps
+            // the `./` `fd -C d '' .` prints.
+            let root_raw: std.bytes.Bytes = bytes_from_slice(root)
+            let (_base_sep, shown): (std.bytes.Bytes, std.bytes.Bytes) = shown_prefix_for(
+                opts, root_raw.view_of(), "", keeps_cwd_prefix(opts),
+            )
+            let printed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(shown.len() + rel.len)
+            printed.push_bytes(shown.view_of())
+            printed.push_bytes(rel)
+            owned = printed
+            body = owned.view_of()
+        } else if !(keeps_cwd_prefix(opts) || !has_dotslash(joined)) {
+            body = strip_cwd_display(joined)
+        }
+        let span: Span = Span { lo: 0, hi: 0 }
+        if pat.reach is .Path && !pat.is_empty() {
+            let subject: [u8] = body
+            if !opts.absolute {
+                fill_abs_subject_in(flavor, cwd, joined, mut abs_buf)
+                subject = abs_buf.view_of()
+            }
+            match pattern_span_in(flavor, pat, subject, leaf, mut match_buf) {
+                .Some(sp) => span = span_in_printed(sp, subject.len, body),
+                .None => continue,
+            }
+        } else {
+            match pattern_span_in(flavor, pat, body, leaf, mut match_buf) {
+                .Some(sp) => span = sp,
+                .None => continue,
+            }
+        }
+        if gate is EntryGate.Probe { needs } {
+            if !(probe_entry_path(joined, needs, kind, opts.follow, opts) is .Pass) { continue }
+        }
+        sink.record(b"", body, span.lo, span.hi, dir)
+        if sink.stop { break }
+        if !capture && sink.due() && !sink.flush()? { return TrackedRoot.Closed }
+    }
+    TrackedRoot.Done
+}
+
+/// Lists one root's tracked paths, reporting why the root was refused: no repository above it, an
+/// unreadable or malformed index, or a root that is not a directory (the index names files, so a
+/// PATH is the directory to list them under).
+priv fn tracked_root(
+    root: str,
+    mut sink: Sink,
+    pat: Pattern,
+    opts: Options,
+    cwd: str,
+    want_mask: u16,
+) -> TrackedRoot needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    // `walk.root_stat` follows a symlinked directory root, so a PATH like macOS `/tmp/repo`
+    // reads the same metadata the walk does instead of being refused as a non-directory.
+    let st: std.sys.Stat = try { walk.root_stat(root.clone())? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bfd: $root: $kind")
+            return TrackedRoot.Refused
+        },
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        std.sys.Stdio.eprintln("bfd: $root: not a directory (--tracked lists the files under a directory)")
+        return TrackedRoot.Refused
+    }
+    let opened: (git.Repo, git.index.Index) = try {
+        git.index.open_with(root.clone(), git.index.Options.all())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bfd: $root: $kind")
+            return TrackedRoot.Refused
+        },
+        e => {
+            std.sys.Stdio.eprintln("bfd: $root: ${tracked_refusal(e)}")
+            return TrackedRoot.Refused
+        },
+    }
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let abs_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let match_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    tracked_list(
+        opened.0, opened.1, root, mut sink, pat, opts, cwd, want_mask,
+        mut scratch, mut abs_buf, mut match_buf,
+    )?
+}
+
+/// The `--tracked` search: every root's repository index, filtered and printed exactly as the
+/// walk's records are. Nothing is walked, so `-j`, `-L`, `--prune` and `--one-file-system` have
+/// nothing to act on; `-x`/`-X` get the same NUL-separated capture a walk hands them.
+priv fn run_tracked(move opts: Options, pat: Pattern) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process } fails { std.sys.IoError } {
+    let only_when_found: bool = opts.quiet
+    let want_mask: u16 = build_want_mask(opts.wants)
+    // `-a` prints and `-p` matches an absolute path; one resolution of `.` serves both.
+    let cwd: str = if opts.absolute || opts.reach is .Path { std.sys.Fs.resolve(".")? } else { "" }
+    let sink: Sink = Sink.new(opts)
+    // A PATH is read losslessly: `opts.raw_roots` holds its bytes, and a root that does not
+    // decode is refused rather than searched as the lossy string it would become.
+    let roots: Vec<str> = Vec.with_capacity(opts.roots.len())
+    if opts.raw_roots.len() > 0 {
+        for rr in opts.raw_roots {
+            let rv: [u8] = rr.view_of()
+            match try_decode_utf8(rv) {
+                .Some(root) => roots.push(root),
+                .None => std.sys.Stdio.eprintln("bfd: ${std.text.from_utf8_lossy(rv)}: not valid UTF-8 (--tracked reads a directory path as text)"),
+            }
+        }
+    } else {
+        for root in opts.roots { roots.push(root.clone()) }
+    }
+    let searched: bool = false
+    let closed: bool = false
+    for root in roots {
+        match tracked_root(root.clone(), mut sink, pat, opts, cwd, want_mask)? {
+            TrackedRoot.Done => searched = true,
+            TrackedRoot.Closed => {
+                searched = true
+                closed = true
+                break
+            },
+            TrackedRoot.Refused => (),
+        }
+    }
+    if !searched { return 1 }
+    if opts.exec.len() > 0 {
+        return Exec.run_many(
+            opts.exec.view_of(), sink.buf.view_of(), opts.threads, opts.base,
+            opts.batch_size, opts.path_separator,
+        )
+    }
+    if closed { return 0 }
+    if !sink.flush()? { return 0 }
+    if sink.found || !only_when_found { 0 } else { 1 }
+}

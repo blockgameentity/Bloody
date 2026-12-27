@@ -1,0 +1,132 @@
+/// Darwin ARM64 test workers use exactly the bytes of the executable. All
+/// internal references are relative. Only dyld's GOT binds need applying.
+/// Never map a test or load its provider in the compiler process.
+namespace blood.dev_arm64;
+
+@derive(bind.Pack)
+pub struct JitImage {
+    path: str
+    mach: Mach
+    imports: Imports
+    digest: str
+}
+
+pub fn jit_image(image: Image) -> JitImage needs { std.sys.Fs } fails { blood.dev.BackendFault } {
+    let path = std.sys.Fs.resolve(image.path) ?? fail io_fault("resolve test executable")
+    JitImage { path, mach: image.mach, imports: image.imports.clone(), digest: runtime_digest(image.path)? }
+}
+
+// Reserve address space once, not resident memory per case. A worker owns
+// one provider and one MAP_JIT; only the disposable children run its code.
+priv const JIT_SIZE: u64 = 256 * 1024 * 1024
+
+struct JitArena {
+    base: u64
+    system: u64
+    runtime: u64
+    root: str
+    digest: str = ""
+    main: u64 = 0
+    priv got: u64 = 0u64
+    priv data: u64 = 0u64
+    priv link: u64 = 0u64
+    priv size: u64 = 0u64
+    priv imports_hash: str = ""
+    priv installed_size: u64 = 0u64
+}
+
+priv fn image_imports_hash(imports: Imports) -> str {
+    let key = std.hash.Blake3.derive_key("blood.dev.arm64.imports.v1")
+    hash_input(mut key, imports)
+    std.enc.hex_32(key.finish())
+}
+
+priv fn arena_matches_image(arena: JitArena, image: JitImage, imports_hash: str) -> bool {
+    if arena.digest == "" || arena.size == 0u64 { return false }
+    arena.digest == image.digest && arena.main == image.mach.main && arena.got == image.mach.got
+        && arena.data == image.mach.data && arena.link == image.mach.link && arena.size == image.mach.size
+        && arena.imports_hash == imports_hash
+}
+
+/// Shrinking the image must zero the old tail after the new m.size and flush
+/// through max(installed_size, m.size) so stale RWX bytes cannot linger and
+/// growing images flush past m.got.
+priv fn shrink_zero_and_flush(installed_size: u64, m: Mach) -> (u64, u64) {
+    let zero_tail = if installed_size > m.size { installed_size - m.size } else { 0u64 }
+    let flush_len = m.size + zero_tail
+    (zero_tail, flush_len)
+}
+
+fn release_arena(base: u64, system: u64, runtime: u64) {
+    if std.os.target_os() != 1u8 { return }
+    if runtime != 0 { let _ = blood.dev.posix_dlclose(runtime) }
+    if system != 0 { let _ = blood.dev.posix_dlclose(system) }
+    if base != 0 { let _ = blood.dev.posix_unmap(base, JIT_SIZE) }
+}
+
+priv fn open_arena(root: str) -> JitArena needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
+    if std.os.target_os() != 1u8 || !root.starts_with("/") { fail blood.dev.BackendFault.Unsupported("Darwin JIT provider") }
+    let base = blood.dev.mac_jit_map(JIT_SIZE) ?? fail blood.dev.BackendFault.Unsupported("MAP_JIT unavailable")
+    let system = blood.dev.posix_dlopen(SYSTEM_PATH, blood.dev.MAC_RTLD_NOW_LOCAL)
+    if system == 0 {
+        release_arena(base, 0u64, 0u64)
+        fail io_fault("load worker libraries")
+    }
+    // macOS dlopen has no fdlopen; verify ancestors with O_NOFOLLOW from `/`, pin the canonical
+    // 0700 parent dir, 0700 provider dir and O_NOFOLLOW | O_NONBLOCK regular dylib fds open across
+    // dlopen, then re-walk and re-check parent FileId/mode/UID and provider dir/dylib FileId, mode, UID, size, mtime and ctime.
+    let pinned = match (try pin_provider_dir_for_dlopen(root)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            release_arena(base, system, 0u64)
+            fail e
+        },
+    }
+    defer close_pinned_provider(move pinned)
+    let runtime = blood.dev.posix_dlopen("${pinned.canonical_root}/$DEV_DYLIB", blood.dev.MAC_RTLD_NOW_LOCAL)
+    if runtime == 0 {
+        release_arena(base, system, 0u64)
+        fail io_fault("load worker libraries")
+    }
+    if !provider_still_pinned(pinned) {
+        release_arena(base, system, runtime)
+        fail io_fault("provider library changed while loading")
+    }
+    JitArena { base, system, runtime, root: root.clone() }
+}
+
+priv fn close_arena(arena: JitArena) {
+    release_arena(arena.base, arena.system, arena.runtime)
+}
+
+priv fn install_image(mut arena: JitArena, image: JitImage) needs { std.sys.Fs } fails { blood.dev.BackendFault } {
+    if std.os.target_os() != 1u8 { fail blood.dev.BackendFault.Unsupported("Darwin JIT worker") }
+    let m = image.mach
+    if arena.root != image.imports.rpath || image.digest.len != 64 || m.main >= m.got || m.main % 4 != 0 || m.got > m.data || m.data > m.link || m.link > m.size || m.size > JIT_SIZE || image.imports.names.len() > (m.data - m.got) / 8 {
+        fail invalid("incompatible test image")
+    }
+    let ih = image_imports_hash(image.imports.clone())
+    if arena_matches_image(arena, image, ih) { return }
+    let b: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(image.path, m.size) ?? fail io_fault("read test image")
+    if b.len() != m.size || std.enc.hex_32(std.hash.blake3(b.view_of())) != image.digest {
+        fail io_fault("test image changed before installation")
+    }
+    for i in 0..image.imports.names.len() {
+        let item = image.imports.names[i]
+        let handle = match item.provider { .System => arena.system, .Runtime => arena.runtime }
+        let address = blood.dev.posix_dlsym(handle, item.name)
+        if address == 0 { fail io_fault("unresolved test import ${item.name}") }
+        b.put_u64_le(m.got + 8 * i, address)
+    }
+    let (zero_tail, flush_len) = shrink_zero_and_flush(arena.installed_size, m)
+    // No outstanding children, no fallible operations in the write window.
+    blood.dev.mac_jit_install(arena.base, b.view_of(), zero_tail, flush_len)
+    arena.digest = image.digest.clone()
+    arena.main = m.main
+    arena.got = m.got
+    arena.data = m.data
+    arena.link = m.link
+    arena.size = m.size
+    arena.imports_hash = ih
+    arena.installed_size = m.size
+}

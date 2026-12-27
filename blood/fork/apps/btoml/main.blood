@@ -1,0 +1,994 @@
+/// `btoml`: read, query, edit, and format TOML 1.1 (or strict TOML 1.0 with `--toml 1.0`).
+/// - Default: read TOML from FILE (or stdin when omitted or `-`) and write compact JSON.
+/// - `--check`: validate one or more files (or stdin), printing nothing on success.
+/// - `--get PATH`: select a dotted/bracket path (`a.b.0`, `pkg."a.b".0`, `arr[0].name`, `items[-1]`).
+/// - `--set PATH=VALUE` / `--set-str PATH=TEXT` / `--del PATH` (and `set` / `del` subcommands):
+///   comment-preserving surgical edits, repeatable in a single pass, with atomic `-i`/`--in-place`
+///   and `-o`/`--output`.
+/// - `btoml fmt`: comment-preserving canonical TOML formatter (`--check`, `-i`, `-o`, `--indent`,
+///   `--sort-keys`).
+/// Exit 0 on success (or EPIPE), 1 on missing key, `fmt --check` mismatch, or invalid TOML in `--tagged` decoder mode, 2 on other errors.
+namespace btoml;
+
+pub const VERSION_TRIPLE: str = "0.2.0"
+pub const VERSION: str = "btoml ${VERSION_TRIPLE}"
+
+priv enum Fault {
+    Usage { message: str },
+    BrokenPipe,
+    Io { path: str, kind: std.sys.IoKind },
+    Parse { path: str, error: toml.Error },
+    Conflict { path: str, target: str, msg: str },
+    NoKey { path: str },
+}
+
+priv enum OutputDest {
+    Stdout,
+    InPlace,
+    File { path: std.path.OsPath },
+}
+
+priv enum Action {
+    Show { message: str },
+    Check { files: Vec<Option<std.path.OsPath>> },
+    Print,
+    Get { path: str, segments: Vec<toml.PathSeg> },
+    Edit { ops: Vec<toml.EditOp>, dest: OutputDest },
+    Fmt {
+        files: Vec<Option<std.path.OsPath>>,
+        check: bool,
+        dest: OutputDest,
+        opts: toml.FmtOptions,
+    },
+}
+
+priv struct Options {
+    priv file: Option<str> = .None,
+    priv raw_file: Option<std.path.OsPath> = .None,
+    priv action: Action = .Print,
+    priv tagged: bool = false,
+    priv spec: toml.Spec = .V1_1,
+}
+
+@derive(cli.Command)
+priv struct GlobalOpts {
+    @cli.Command(last_wins: true, value_name: "VER", help: "TOML specification version: 1.0 or 1.1 (default: 1.1)")
+    priv toml: Option<str>,
+}
+
+@derive(cli.Command)
+priv enum SubCmd {
+    @cli.Command(root: true, help: "Read, query, or edit TOML (default: write compact JSON)")
+    Run {
+        @cli.Command(help: "Validate one or more files (or stdin); print nothing on success")
+        check: bool,
+        @cli.Command(help: "Tag scalars with their TOML types (toml-test JSON; exits 1 on invalid TOML without --get/--check)")
+        tagged: bool,
+        @cli.Command(last_wins: true, value_name: "PATH", help: "Select a path: pkg.\"a.b\".0, arr[0].name, items[-1]")
+        get: Option<str>,
+        @cli.Command(value_name: "PATH=VALUE", help: "Set a TOML value at PATH, preserving comments (repeatable)")
+        set: Vec<str>,
+        @cli.Command(long: "set-str", value_name: "PATH=TEXT", help: "Set a raw string value at PATH without TOML quotes (repeatable)")
+        set_str: Vec<str>,
+        @cli.Command(value_name: "PATH", help: "Delete a key, table, or array element at PATH, preserving comments (repeatable)")
+        del: Vec<str>,
+        @cli.Command(alias: "raw", help: "Treat --set values as raw strings instead of TOML literals")
+        string: bool,
+        @cli.Command(long: "if-exists", help: "Ignore missing paths when using --del")
+        if_exists: bool,
+        @cli.Command(short: "i", long: "in-place", help: "Edit FILE in place atomically (preserves permissions)")
+        in_place: bool,
+        @cli.Command(short: "o", last_wins: true, value_name: "PATH", help: "Write output to PATH instead of stdout")
+        output: Option<std.path.OsPath>,
+        @cli.Command(positional: true, value_name: "FILE", help: "Read FILE (multiple require --check), or stdin when omitted or -; use -- - for a file named -")
+        files: Vec<cli.RawOperand>,
+    },
+    @cli.Command(help: "Format TOML canonically while preserving all comments")
+    Fmt {
+        @cli.Command(help: "Check whether input is already formatted (exit 0 if formatted, 1 if changes needed)")
+        check: bool,
+        @cli.Command(short: "i", long: "in-place", help: "Format FILE(s) in place atomically (preserves permissions)")
+        in_place: bool,
+        @cli.Command(short: "o", last_wins: true, value_name: "PATH", help: "Write formatted output to PATH instead of stdout")
+        output: Option<std.path.OsPath>,
+        @cli.Command(last_wins: true, default: "2", value_name: "N", help: "Spaces per indent level in multiline arrays and inline tables (default: 2)")
+        indent: u64,
+        @cli.Command(long: "sort-keys", help: "Sort keys and tables alphabetically")
+        sort_keys: bool,
+        @cli.Command(positional: true, value_name: "FILE", help: "Files to format (stdin when omitted or -)")
+        files: Vec<cli.RawOperand>,
+    },
+    @cli.Command(help: "Set a TOML value at PATH while preserving comments")
+    Set {
+        @cli.Command(alias: "raw", help: "Treat VALUE as a raw string instead of a TOML literal")
+        string: bool,
+        @cli.Command(short: "i", long: "in-place", help: "Edit FILE in place atomically (preserves permissions)")
+        in_place: bool,
+        @cli.Command(short: "o", last_wins: true, value_name: "PATH", help: "Write output to PATH instead of stdout")
+        output: Option<std.path.OsPath>,
+        @cli.Command(positional: true, value_name: "ARG", help: "PATH=VALUE [FILE], or PATH VALUE [FILE]")
+        args: Vec<cli.RawOperand>,
+    },
+    @cli.Command(help: "Delete a key, table, or array element at PATH while preserving comments")
+    Del {
+        @cli.Command(long: "if-exists", help: "Ignore missing path instead of exiting 1")
+        if_exists: bool,
+        @cli.Command(short: "i", long: "in-place", help: "Edit FILE in place atomically (preserves permissions)")
+        in_place: bool,
+        @cli.Command(short: "o", last_wins: true, value_name: "PATH", help: "Write output to PATH instead of stdout")
+        output: Option<std.path.OsPath>,
+        @cli.Command(positional: true, value_name: "PATH", help: "Path to delete")
+        path: str,
+        @cli.Command(positional: true, value_name: "FILE", help: "Read FILE, or stdin when omitted or -")
+        file: Option<cli.RawOperand>,
+    },
+}
+
+@derive(cli.Command)
+priv struct Cli {
+    priv global: GlobalOpts,
+    priv cmd: SubCmd,
+}
+
+priv struct OrderedEdit {
+    priv arg_no: u64,
+    priv op: toml.EditOp,
+}
+
+priv fn parse_toml_spec(raw: Option<str>) -> toml.Spec fails { Fault } {
+    match raw {
+        .None => .V1_1,
+        .Some(v) => {
+            if v == "1.1" || v == "1.1.0" { .V1_1 }
+            else if v == "1.0" || v == "1.0.0" { .V1_0 }
+            else { fail Fault.Usage("btoml: unsupported TOML version '$v' (expected 1.0 or 1.1)") }
+        },
+    }
+}
+
+priv fn raw_of_words(words: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(words.len)
+    for w in words {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(w.len)
+        b.push_str(w)
+        out.push(move b)
+    }
+    out
+}
+
+priv fn resolve_dest(in_place: bool, move output: Option<std.path.OsPath>, has_file: bool, cmd_name: str) -> OutputDest fails { Fault } {
+    if in_place && output is .Some { .. } {
+        fail Fault.Usage("$cmd_name: --in-place and --output cannot be used together")
+    }
+    if in_place {
+        if !has_file {
+            fail Fault.Usage("$cmd_name: --in-place requires a FILE operand (cannot edit stdin in place)")
+        }
+        return .InPlace
+    }
+    match move output {
+        .Some(p) => .File(p),
+        .None => .Stdout,
+    }
+}
+
+/// Query and edit paths use the same TOML escape rules. Reject them before
+/// reading input, while the CLI can still name the offending argument.
+priv fn parse_cli_path(path: str, label: str, spec: toml.Spec) -> Vec<toml.PathSeg> fails { Fault } {
+    try { toml.parse_segments_with(path, spec)? } catch {
+        toml.Error { col, msg, .. } => fail Fault.Usage("$label: column $col: $msg"),
+    }
+}
+
+priv fn parse_set_expr(expr: str, as_string: bool, flag_label: str, spec: toml.Spec) -> toml.EditOp fails { Fault } {
+    let (path, raw_value): (str, str) = try { toml.split_assignment_with(expr, spec)? } catch {
+        toml.Error { col, msg, .. } => fail Fault.Usage("btoml: $flag_label: column $col: $msg"),
+    }
+    let _ = parse_cli_path(path, "btoml: $flag_label", spec)?
+    .Set { path, raw_value, as_string }
+}
+
+priv fn parse_del_expr(move path: str, if_exists: bool, flag_label: str, spec: toml.Spec) -> toml.EditOp fails { Fault } {
+    let _ = parse_cli_path(path, "btoml: $flag_label", spec)?
+    .Del { path, if_exists }
+}
+
+priv fn collect_targets(move files: Vec<cli.RawOperand>) -> Vec<Option<std.path.OsPath>> {
+    let targets: Vec<Option<std.path.OsPath>> = Vec.with_capacity(if files.len() == 0 { 1 } else { files.len() })
+    if files.len() == 0 {
+        targets.push(.None)
+    } else {
+        for op in move files {
+            if op.is_stdin() { targets.push(.None) } else { targets.push(.Some(move op.path)) }
+        }
+    }
+    targets
+}
+
+priv fn operand_to_utf8(op: cli.RawOperand, label: str) -> str fails { Fault } {
+    try { std.text.from_utf8_slice(op.path.view_of())? } catch {
+        std.Malformed { .. } => fail Fault.Usage("btoml: $label: argument is not valid UTF-8"),
+    }
+}
+
+priv fn parse_raw(raw: [std.bytes.Bytes]) -> Options fails { Fault } {
+    let cli_spec = cli.with_after_help(cli.with_version(cli.describe<Cli>("btoml"), VERSION),
+        "Read, query, edit (--set/--del), or format (fmt) TOML 1.1 (or 1.0 with --toml 1.0). Exit 0 on success, 1 for missing key, fmt --check mismatch, or invalid TOML in --tagged decoder mode, 2 for other errors.")
+    let m: cli.Matches = try {
+        cli.matches_bytes(move cli_spec, raw)?
+    } catch {
+        cli.Usage { kind, message, .. } => return match kind {
+            .Help { .. } | .Completion { .. } | .Version => Options { action: .Show(message) },
+            .Error { .. } => fail Fault.Usage(message),
+        },
+    }
+    let c: Cli = try {
+        cli.Command.decode<Cli>(m, cli.ROOT_CMD)?
+    } catch {
+        cli.Usage { kind, message, .. } => return match kind {
+            .Help { .. } | .Completion { .. } | .Version => Options { action: .Show(message) },
+            .Error { .. } => fail Fault.Usage(message),
+        },
+    }
+    let spec: toml.Spec = parse_toml_spec(c.global.toml)?
+    match move c.cmd {
+        .Run { check, tagged, get, set, set_str, del, string, if_exists, in_place, output, files } => {
+            let targets: Vec<Option<std.path.OsPath>> = collect_targets(move files)
+            let raw_file: Option<std.path.OsPath> = targets[0].clone()
+            let file_name: Option<str> = match raw_file {
+                .Some(p) => .Some(p.display_safe()),
+                .None => .None,
+            }
+            let has_edits: bool = set.len() > 0 || set_str.len() > 0 || del.len() > 0
+            if has_edits {
+                if check || tagged || get is .Some { .. } {
+                    fail Fault.Usage("btoml: --set/--del cannot be combined with --check, --get, or --tagged")
+                }
+                if string && set.len() == 0 {
+                    fail Fault.Usage("btoml: --string requires --set")
+                }
+                if if_exists && del.len() == 0 {
+                    fail Fault.Usage("btoml: --if-exists requires --del")
+                }
+                if targets.len() > 1 {
+                    fail Fault.Usage("btoml: multiple files require --check")
+                }
+                let run_cmd: cli.CmdId = cli.chosen(m, cli.ROOT_CMD)
+                let set_nos: Vec<u64> = cli.hit_arg_nos(m, run_cmd, "set")
+                let set_str_nos: Vec<u64> = cli.hit_arg_nos(m, run_cmd, "set_str")
+                let del_nos: Vec<u64> = cli.hit_arg_nos(m, run_cmd, "del")
+                let ordered: Vec<OrderedEdit> = Vec.with_capacity(set.len() + set_str.len() + del.len())
+                for i in 0..set.len() {
+                    let arg_no: u64 = if i < set_nos.len() { set_nos[i] } else { i }
+                    let op: toml.EditOp = parse_set_expr(set[i], string, "--set", spec)?
+                    ordered.push(OrderedEdit { arg_no, op })
+                }
+                for i in 0..set_str.len() {
+                    let arg_no: u64 = if i < set_str_nos.len() { set_str_nos[i] } else { set.len() + i }
+                    let op: toml.EditOp = parse_set_expr(set_str[i], true, "--set-str", spec)?
+                    ordered.push(OrderedEdit { arg_no, op })
+                }
+                let i: u64 = 0
+                for path in move del {
+                    let arg_no: u64 = if i < del_nos.len() { del_nos[i] } else { set.len() + set_str.len() + i }
+                    let op: toml.EditOp = parse_del_expr(move path, if_exists, "--del", spec)?
+                    ordered.push(OrderedEdit { arg_no, op })
+                    i += 1
+                }
+                ordered.sort_by(|a: OrderedEdit, b: OrderedEdit| -> std.Ordering {
+                    a.arg_no.cmp(b.arg_no)
+                })
+                let ops: Vec<toml.EditOp> = Vec.with_capacity(ordered.len())
+                for item in move ordered {
+                    ops.push(move item.op)
+                }
+                let dest: OutputDest = resolve_dest(in_place, move output, raw_file is .Some { .. }, "btoml")?
+                return Options { file: file_name, raw_file, tagged: false, action: .Edit { ops, dest }, spec }
+            }
+            if in_place || string || if_exists {
+                fail Fault.Usage("btoml: --in-place, --string, and --if-exists require --set or --del")
+            }
+            if output is .Some { .. } {
+                fail Fault.Usage("btoml: --output requires --set, --del, or fmt")
+            }
+            let action: Action = if get is .Some(g) {
+                if check { fail Fault.Usage("btoml: --check and --get cannot be used together") }
+                if targets.len() > 1 { fail Fault.Usage("btoml: multiple files require --check") }
+                let segments = parse_cli_path(g, "btoml: --get", spec)?
+                .Get { path: g, segments }
+            } else if check {
+                .Check { files: move targets }
+            } else {
+                if targets.len() > 1 { fail Fault.Usage("btoml: multiple files require --check") }
+                .Print
+            }
+            Options { file: file_name, raw_file, tagged, action, spec }
+        },
+        .Fmt { check, in_place, output, indent, sort_keys, files } => {
+            if indent > 64 {
+                fail Fault.Usage("btoml fmt: --indent must be between 0 and 64")
+            }
+            if check && in_place {
+                fail Fault.Usage("btoml fmt: --check and --in-place cannot be used together")
+            }
+            if check && output is .Some { .. } {
+                fail Fault.Usage("btoml fmt: --check and --output cannot be used together")
+            }
+            if in_place && output is .Some { .. } {
+                fail Fault.Usage("btoml fmt: --in-place and --output cannot be used together")
+            }
+            let targets: Vec<Option<std.path.OsPath>> = collect_targets(move files)
+            if in_place {
+                for t in targets {
+                    if t is .None {
+                        fail Fault.Usage("btoml fmt: --in-place requires FILE operands (cannot format stdin in place)")
+                    }
+                }
+            }
+            if output is .Some { .. } && targets.len() > 1 {
+                fail Fault.Usage("btoml fmt: --output accepts at most one input FILE")
+            }
+            if !in_place && !check && output is .None && targets.len() > 1 {
+                fail Fault.Usage("btoml fmt: multiple files require --in-place or --check")
+            }
+            let dest: OutputDest = if in_place {
+                .InPlace
+            } else if output is .Some(p) {
+                .File(p)
+            } else {
+                .Stdout
+            }
+            let opts = toml.FmtOptions { indent, sort_keys, spec }
+            Options { action: .Fmt { files: move targets, check, dest, opts }, spec }
+        },
+        .Set { string, in_place, output, args } => {
+            if args.len() == 0 {
+                fail Fault.Usage("btoml set: expected PATH=VALUE [FILE] or PATH VALUE [FILE]")
+            }
+            let first: str = operand_to_utf8(args[0], "set")?
+            let split_ok: Option<(str, str)> = try {
+                .Some(toml.split_assignment_with(first, spec)?)
+            } catch {
+                toml.Error { .. } => .None,
+            }
+            let (op, file_op): (toml.EditOp, Option<cli.RawOperand>) = match split_ok {
+                .Some((p, v)) => {
+                    if args.len() > 2 {
+                        fail Fault.Usage("btoml set: unexpected extra argument")
+                    }
+                    let _ = parse_cli_path(p, "btoml set", spec)?
+                    let f: Option<cli.RawOperand> = if args.len() == 2 {
+                        try { .Some(args.pop()?) } catch { std.NotFound { .. } => .None }
+                    } else { .None }
+                    (.Set { path: p, raw_value: v, as_string: string }, f)
+                },
+                .None => {
+                    if args.len() < 2 {
+                        fail Fault.Usage("btoml set: expected PATH=VALUE [FILE] or PATH VALUE [FILE]")
+                    }
+                    if args.len() > 3 {
+                        fail Fault.Usage("btoml set: unexpected extra argument")
+                    }
+                    let _ = parse_cli_path(first, "btoml set", spec)?
+                    let v: str = operand_to_utf8(args[1], "set")?
+                    let f: Option<cli.RawOperand> = if args.len() == 3 {
+                        try { .Some(args.pop()?) } catch { std.NotFound { .. } => .None }
+                    } else { .None }
+                    (.Set { path: first, raw_value: v, as_string: string }, f)
+                },
+            }
+            let raw_file: Option<std.path.OsPath> = match file_op {
+                .Some(fop) => if fop.is_stdin() { .None } else { .Some(fop.path) },
+                .None => .None,
+            }
+            let file_name: Option<str> = match raw_file {
+                .Some(p) => .Some(p.display_safe()),
+                .None => .None,
+            }
+            let dest: OutputDest = resolve_dest(in_place, move output, raw_file is .Some { .. }, "btoml set")?
+            Options { file: file_name, raw_file, action: .Edit { ops: [op], dest }, spec }
+        },
+        .Del { if_exists, in_place, output, path, file } => {
+            let op: toml.EditOp = parse_del_expr(move path, if_exists, "del", spec)?
+            let raw_file: Option<std.path.OsPath> = match file {
+                .Some(op_f) => if op_f.is_stdin() { .None } else { .Some(op_f.path) },
+                .None => .None,
+            }
+            let file_name: Option<str> = match raw_file {
+                .Some(p) => .Some(p.display_safe()),
+                .None => .None,
+            }
+            let dest: OutputDest = resolve_dest(in_place, move output, raw_file is .Some { .. }, "btoml del")?
+            Options { file: file_name, raw_file, action: .Edit { ops: [op], dest }, spec }
+        },
+    }
+}
+
+priv fn parse_words(words: Vec<str>) -> Options fails { Fault } {
+    let raw: Vec<std.bytes.Bytes> = raw_of_words(words.view_of())
+    parse_raw(raw.view_of())?
+}
+
+priv fn source(o: Options) -> str { o.file.clone() ?? "<stdin>" }
+
+priv fn input_label(raw_file: Option<std.path.OsPath>) -> str {
+    match raw_file {
+        .Some(path) => path.display_safe(),
+        .None => "<stdin>",
+    }
+}
+
+priv fn close_map_quiet(move m: std.ReadMap) {
+    let _: bool = try { std.ReadMap.close(move m)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv fn read_os_or_stdin(raw_file: Option<std.path.OsPath>) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        if raw_file is .Some(path) {
+            std.sys.Fs.read_into_os(path, mut buf)?
+        } else {
+            loop { if std.sys.Stdio.read_in(mut buf)? == 0 { break } }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault.Io { path: input_label(raw_file), kind },
+    }
+    buf
+}
+
+priv fn read_input(o: Options) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    read_os_or_stdin(o.raw_file)?
+}
+
+priv fn write_stdout_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { Fault } {
+    let ok: bool = try { std.sys.Stdio.write_out_or_broken_pipe(bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail Fault.Io { path: "<stdout>", kind },
+    }
+    if !ok { fail Fault.BrokenPipe }
+}
+
+@derive(Copy, std.Eq)
+priv enum InPlaceKind {
+    Direct,
+    Symlink,
+}
+
+priv struct InPlaceAnchor {
+    priv anchor_fd: std.os.Fd,
+    priv orig_path: std.path.OsPath,
+    priv resolved_path: std.path.OsPath,
+    priv file_id: std.sys.FileId,
+    priv parent_id: std.sys.FileId,
+    priv kind: InPlaceKind,
+}
+
+priv fn close_in_place_anchor_quiet(move anchor: InPlaceAnchor) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move anchor.anchor_fd)
+}
+
+priv fn close_in_place_anchor(move anchor: InPlaceAnchor, shown: str) needs { std.sys.Fs } fails { Fault } {
+    try {
+        std.sys.Fs.close(move anchor.anchor_fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: shown.clone(), kind },
+    }
+}
+
+priv fn ensure_in_place_regular(kind: std.sys.FileKind, shown: str) fails { Fault } {
+    match kind {
+        .File => (),
+        .Dir => fail .Io { path: shown.clone(), kind: .IsDir },
+        .Symlink | .Other => fail .Io { path: shown.clone(), kind: .Invalid },
+    }
+}
+
+/// Validates an `--in-place` (`-i`) operand before opening: rejects empty paths (`NotFound`),
+/// embedded NUL bytes (`Invalid`), and trailing path separators (propagating `stat_follow_os`
+/// failures such as `NotFound` first, then `IsDir` for directories and `NotDir` for non-directories,
+/// aligning POSIX behavior with `std/sys/fs.blood`).
+priv fn validate_in_place_path(path: std.path.OsPath, shown: str) needs { std.sys.Fs } fails { Fault } {
+    if path.is_empty() {
+        fail .Io { path: shown.clone(), kind: .NotFound }
+    }
+    if path.has_nul() {
+        fail .Io { path: shown.clone(), kind: .Invalid }
+    }
+    let raw: [u8] = path.view_of()
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if std.path.is_sep_in(flavor, raw[raw.len() - 1]) {
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat_follow_os(path)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: shown.clone(), kind },
+        }
+        if st.kind is .Dir {
+            fail .Io { path: shown.clone(), kind: .IsDir }
+        } else {
+            fail .Io { path: shown.clone(), kind: .NotDir }
+        }
+    }
+}
+
+/// Resolves the target parent directory's `FileId` losslessly via `OsPath` (defaulting bare
+/// filenames to `.` and Windows drive-relative prefixes `X:` to `X:.`). Follows parent directory
+/// symlinks so retargeting a symlinked parent between hardlinked leaves changes the parent `FileId`
+/// even if the OS recycles the symlink entry's own inode.
+priv fn in_place_parent_id(path: std.path.OsPath, shown: str) -> std.sys.FileId needs { std.sys.Fs } fails { Fault } {
+    let .Some(raw_parent) = path.parent() else {
+        fail .Io { path: shown.clone(), kind: .Invalid }
+    }
+    let parent_path: std.path.OsPath = if raw_parent.len() == 0 {
+        std.path.OsPath.from_str(".")
+    } else {
+        let p: std.path.OsPath = std.path.OsPath.from_bytes(raw_parent)
+        if std.os.target() is .Windows
+            && raw_parent.len() == 2
+            && std.path.parse_win_prefix(raw_parent).kind is .DriveRel
+        {
+            p.push_str(".")
+        }
+        p
+    }
+    let pst: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(parent_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: shown.clone(), kind },
+    }
+    if !(pst.kind is .Dir) {
+        fail .Io { path: shown.clone(), kind: .NotDir }
+    }
+    let .Some(pid) = pst.file_id() else {
+        fail .Io { path: shown.clone(), kind: .Invalid }
+    }
+    pid
+}
+
+/// Resolves the publication path and parent directory `FileId` for an already-anchored `-i` regular
+/// file descriptor:
+/// - Regular files (including raw non-UTF-8 `OsPath` operands) return `orig_path` unchanged
+///   without UTF-8 round-tripping once `lstat` confirms matching `FileId`.
+/// - UTF-8 symbolic links (direct, relative, cross-directory, or chained) resolve via `Fs.resolve`
+///   to their final regular-file target so `Fs.write_os` stages its sibling temp file beside the
+///   target, preserves the target's ordinary `0777` permission bits on POSIX, and leaves every
+///   symlink intact. Non-UTF-8 symlink paths/targets and `FileId` mismatches fail closed.
+priv fn resolve_in_place_destination(
+    orig_path: std.path.OsPath,
+    anchor_id: std.sys.FileId,
+    shown: str,
+) -> (std.path.OsPath, InPlaceKind, std.sys.FileId) needs { std.sys.Fs } fails { Fault } {
+    let lst: std.sys.Stat = try {
+        std.sys.Fs.stat_os(orig_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: shown.clone(), kind },
+    }
+    if !(lst.kind is .Symlink) {
+        ensure_in_place_regular(lst.kind, shown)?
+        if lst.file_id() != .Some(anchor_id) {
+            fail .Io { path: shown.clone(), kind: .Invalid }
+        }
+        let parent_id: std.sys.FileId = in_place_parent_id(orig_path, shown)?
+        return (orig_path.clone(), .Direct, parent_id)
+    }
+    let utf8_path: str = try {
+        orig_path.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .Io { path: shown.clone(), kind: .Invalid },
+    }
+    let resolved_str: str = try {
+        std.sys.Fs.resolve(utf8_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: shown.clone(), kind },
+    }
+    let resolved: std.path.OsPath = std.path.OsPath.from_str(resolved_str)
+    let rst: std.sys.Stat = try {
+        std.sys.Fs.stat_os(resolved)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: shown.clone(), kind },
+    }
+    ensure_in_place_regular(rst.kind, shown)?
+    if rst.file_id() != .Some(anchor_id) {
+        fail .Io { path: shown.clone(), kind: .Invalid }
+    }
+    let parent_id: std.sys.FileId = in_place_parent_id(resolved, shown)?
+    (resolved, .Symlink, parent_id)
+}
+
+/// Opens an `--in-place` (`-i`) target with `OpenHow.ReadNonBlock`, validates `stat_fd` as a
+/// regular file with a verifiable `FileId` before reading (preventing writerless-FIFO hangs and
+/// unbounded reads from character devices), resolves and checks the destination and parent
+/// directory while keeping the descriptor open to block inode reuse (ABA), and consumes that exact
+/// descriptor.
+priv fn open_in_place_input(
+    orig_path: std.path.OsPath,
+) -> (InPlaceAnchor, std.bytes.Bytes) needs { std.sys.Fs } fails { Fault } {
+    let shown: str = orig_path.display_safe()
+    validate_in_place_path(orig_path, shown)?
+    let anchor_fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(orig_path, .ReadNonBlock, 0)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: shown, kind },
+    }
+    let (resolved_path, kind, file_id, parent_id, buf): (std.path.OsPath, InPlaceKind, std.sys.FileId, std.sys.FileId, std.bytes.Bytes) = {
+        errdefer std.sys.Fs.close_quiet(move anchor_fd)
+        let anchor_stat: std.sys.Stat = try {
+            std.sys.Fs.stat_fd(anchor_fd)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: shown.clone(), kind },
+        }
+        ensure_in_place_regular(anchor_stat.kind, shown)?
+        let .Some(anchor_id) = anchor_stat.file_id() else {
+            fail .Io { path: shown, kind: .Invalid }
+        }
+        let (resolved, link_kind, dir_id): (std.path.OsPath, InPlaceKind, std.sys.FileId) =
+            resolve_in_place_destination(orig_path, anchor_id, shown)?
+        let input: std.bytes.Bytes = try {
+            std.sys.Fs.read_regular_bounded_fd(anchor_fd, std.sys.MAX_FILE_LEN)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: shown.clone(), kind },
+        }
+        (resolved, link_kind, anchor_id, dir_id, move input)
+    }
+    let anchor = InPlaceAnchor {
+        anchor_fd: move anchor_fd,
+        orig_path: orig_path.clone(),
+        resolved_path,
+        file_id,
+        parent_id,
+        kind,
+    }
+    (move anchor, move buf)
+}
+
+/// Revalidates an anchored `-i` target immediately before publication while `anchor_fd` is still
+/// open by re-running destination resolution and requiring the same link kind, exact resolved
+/// `OsPath` (catching same-inode hardlink retargets), matching parent directory `FileId` (catching
+/// symlinked-parent swaps between hardlinked leaves), and matching target `FileId`.
+priv fn revalidate_in_place_anchor(anchor: InPlaceAnchor, shown: str) needs { std.sys.Fs } fails { Fault } {
+    let (resolved, kind, parent_id): (std.path.OsPath, InPlaceKind, std.sys.FileId) =
+        resolve_in_place_destination(anchor.orig_path, anchor.file_id, shown)?
+    if kind != anchor.kind || resolved != anchor.resolved_path || parent_id != anchor.parent_id {
+        fail .Io { path: shown.clone(), kind: .Invalid }
+    }
+}
+
+/// Publishes edited/formatted bytes for an anchored `-i` operand. Unchanged bytes propagate anchor
+/// close errors and return without writing; changed bytes revalidate destination kind, resolved
+/// path, parent directory, and file identity while `anchor_fd` is still open, close the anchor
+/// descriptor (propagating close errors and avoiding Windows sharing conflicts on rename), and
+/// commit via durable mode-preserving atomic `Fs.write_os`. Because atomic replacement is
+/// path-based (`rename`), an entry swap between revalidation and `rename` remains an inherent
+/// residual window, though `Fs.write_os` never follows a final symlink and never writes through a
+/// swapped-in link.
+priv fn publish_in_place(
+    move anchor: InPlaceAnchor,
+    orig: [u8],
+    move out: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { Fault } {
+    let shown: str = anchor.orig_path.display_safe()
+    if std.bytes.eq(orig, out.view_of()) {
+        close_in_place_anchor(move anchor, shown)?
+        return
+    }
+    let resolved_path: std.path.OsPath = anchor.resolved_path.clone()
+    {
+        errdefer close_in_place_anchor_quiet(move anchor)
+        revalidate_in_place_anchor(anchor, shown)?
+    }
+    close_in_place_anchor(move anchor, shown)?
+    try {
+        std.sys.Fs.write_os(resolved_path, std.bytes.Bytes.into_vec(move out))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: shown, kind },
+    }
+}
+
+/// Write `buf` to `-o path`. Special device targets (e.g. `-o /dev/null`, `-o /dev/full`, including
+/// symlinks to them) write directly to the device; other paths use durable atomic `Fs.write_os`,
+/// which preserves an existing regular file's ordinary `0777` POSIX permission bits and requests
+/// POSIX mode `0600` (subject to umask; Windows has no POSIX mode bits) when creating a new file
+/// or replacing a symlink entry directly rather than following it.
+priv fn write_output_file(path: std.path.OsPath, move buf: std.bytes.Bytes) needs { std.sys.Fs } fails { Fault } {
+    try {
+        let existing: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat_follow_os(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if existing is .Some(st) && st.kind is .Other {
+            let fd: std.os.Fd = std.sys.Fs.open_mode_os(path, .WriteOnly, 420)?
+            {
+                errdefer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, buf.view_of())?
+            }
+            std.sys.Fs.close(move fd)?
+            return
+        }
+        std.sys.Fs.write_os(path, std.bytes.Bytes.into_vec(move buf))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.display_safe(), kind },
+    }
+}
+
+priv fn print_json(v: toml.Value, tagged: bool) needs { std.sys.Stdio } fails { Fault } {
+    let out = std.bytes.Bytes.with_capacity(std.io.STDOUT_BUFFER_BYTES + 1)
+    let cursor = toml.JsonCursor.new(tagged)
+    while !cursor.fill(v, std.io.STDOUT_BUFFER_BYTES, mut out) {
+        write_stdout_bytes(out.view_of())?
+        out.clear()
+    }
+    out.push_byte('\n')
+    write_stdout_bytes(out.view_of())?
+}
+
+priv fn format_input_bytes(
+    bytes: [u8],
+    opts: toml.FmtOptions,
+    label: str,
+) -> std.bytes.Bytes fails { Fault } {
+    try {
+        toml.format_bytes_with(bytes, opts)?
+    } catch {
+        e => fail .Parse { path: label.clone(), error: e },
+    }
+}
+
+priv fn format_file_in_place(
+    target: std.path.OsPath,
+    opts: toml.FmtOptions,
+) needs { std.sys.Fs } fails { Fault } {
+    let shown: str = target.display_safe()
+    let (anchor, input): (InPlaceAnchor, std.bytes.Bytes) = open_in_place_input(target)?
+    let formatted: std.bytes.Bytes = {
+        errdefer close_in_place_anchor_quiet(move anchor)
+        format_input_bytes(input.view_of(), opts, shown)?
+    }
+    publish_in_place(move anchor, input.view_of(), move formatted)?
+}
+
+priv fn run_fmt(
+    files: Vec<Option<std.path.OsPath>>,
+    check: bool,
+    dest: OutputDest,
+    opts: toml.FmtOptions,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let needs_fmt: bool = false
+    for f in files {
+        if dest is .InPlace {
+            let .Some(target) = f else {
+                fail .Usage("btoml: --in-place requires a FILE operand")
+            }
+            format_file_in_place(target, opts)?
+            continue
+        }
+        let label: str = input_label(f)
+        let input: std.bytes.Bytes = read_os_or_stdin(f)?
+        let formatted: std.bytes.Bytes = format_input_bytes(input.view_of(), opts, label)?
+        if check {
+            if !std.bytes.eq(input.view_of(), formatted.view_of()) {
+                std.sys.Stdio.eprintln("btoml: $label: needs formatting")
+                needs_fmt = true
+            }
+        } else if dest is .File(path) {
+            write_output_file(path, move formatted)?
+        } else {
+            write_stdout_bytes(formatted.view_of())?
+        }
+    }
+    if needs_fmt { 1 } else { 0 }
+}
+
+priv fn run_read_action(o: Options, bytes: [u8]) -> u8 needs { std.sys.Stdio } fails { Fault } {
+    if o.action is .Check { .. } {
+        try { toml.check_bytes_with(bytes, o.spec)? } catch {
+            e => fail Fault.Parse { path: source(o), error: e },
+        }
+        return 0
+    }
+    let out = std.bytes.Bytes.new()
+    let found_json: toml.SelectResult = .Missing
+    let value: Option<toml.Value> = try {
+        if o.action is .Get { segments, .. } {
+            if o.tagged {
+                toml.select_segments_bytes_with(bytes, segments.view_of(), o.spec)?
+            } else {
+                found_json = toml.select_json_into_with(bytes, segments.view_of(), mut out, o.spec)?
+                .None
+            }
+        } else if o.tagged {
+            toml.tagged_json_into_with(bytes, o.spec, mut out)?
+            .None
+        } else {
+            toml.json_into_with(bytes, mut out, o.spec)?
+            .None
+        }
+    } catch {
+        e => fail Fault.Parse { path: source(o), error: e },
+    }
+    if value is .Some(v) {
+        print_json(v, o.tagged)?
+    } else if found_json is .Missing && o.action is .Get { path, .. } {
+        fail Fault.NoKey(path.clone())
+    } else {
+        out.push_byte('\n')
+        write_stdout_bytes(out.view_of())?
+    }
+    0
+}
+
+/// Opens `path` once and reads through a non-empty read-only mapping when available; otherwise
+/// drains the same descriptor with `Fs.read_some`. Avoids double-opening FIFOs, TOCTOU
+/// re-resolution, and treating `st_size == 0` pseudo-files (e.g. procfs/sysfs) as empty input.
+priv fn run_file_read_action(o: Options, path: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(path, std.sys.OpenHow.Read, 0)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault.Io { path: path.display_safe(), kind },
+    }
+    let mapped: Option<std.ReadMap> = try {
+        .Some(std.sys.Fs.mmap_ro_fd(fd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move mapped {
+        .Some(m) => {
+            if std.ReadMap.view_of(m).len > 0 {
+                defer close_map_quiet(move m)
+                try {
+                    std.sys.Fs.close(move fd)?
+                } catch {
+                    std.sys.IoError { kind, .. } => fail Fault.Io { path: path.display_safe(), kind },
+                }
+                return run_read_action(o, std.ReadMap.view_of(m))?
+            }
+            close_map_quiet(move m)
+        },
+        .None => (),
+    }
+    let buf = std.bytes.Bytes.new()
+    try {
+        {
+            errdefer std.sys.close_quiet(move fd)
+            loop { if std.sys.Fs.read_some(fd, mut buf)? == 0 { break } }
+        }
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault.Io { path: path.display_safe(), kind },
+    }
+    run_read_action(o, buf.view_of())?
+}
+
+priv fn apply_edit_bytes(
+    bytes: [u8],
+    ops: [toml.EditOp],
+    spec: toml.Spec,
+    label: str,
+) -> std.bytes.Bytes fails { Fault } {
+    try {
+        toml.edit_bytes_with(bytes, ops, spec)?
+    } catch {
+        toml.EditError.Parse(e) => fail .Parse { path: label.clone(), error: e },
+        toml.EditError.NotFound(p) => fail .NoKey(p),
+        toml.EditError.Conflict { path: target, msg } => fail .Conflict {
+            path: label.clone(),
+            target,
+            msg,
+        },
+    }
+}
+
+priv fn run_opts(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    if o.action is .Show(message) {
+        write_stdout_bytes(message)?
+        return 0
+    }
+    if o.action is .Fmt { files, check, dest, opts } {
+        return run_fmt(files, check, dest, opts)?
+    }
+    if o.action is .Check { files } {
+        return run_check(files, o.spec)
+    }
+    if o.action is .Edit { ops, dest } {
+        if dest is .InPlace {
+            let .Some(target) = o.raw_file else {
+                fail .Usage("btoml: --in-place requires a FILE operand")
+            }
+            let (anchor, input): (InPlaceAnchor, std.bytes.Bytes) = open_in_place_input(target)?
+            let edited: std.bytes.Bytes = {
+                errdefer close_in_place_anchor_quiet(move anchor)
+                apply_edit_bytes(input.view_of(), ops.view_of(), o.spec, source(o))?
+            }
+            publish_in_place(move anchor, input.view_of(), move edited)?
+            return 0
+        }
+        let input: std.bytes.Bytes = read_input(o)?
+        let edited: std.bytes.Bytes = apply_edit_bytes(input.view_of(), ops.view_of(), o.spec, source(o))?
+        if dest is .File(path) {
+            write_output_file(path, move edited)?
+        } else {
+            write_stdout_bytes(edited.view_of())?
+        }
+        return 0
+    }
+    if o.raw_file is .Some(path) {
+        return run_file_read_action(o, path)?
+    }
+    let input = read_input(o)?
+    run_read_action(o, input.view_of())?
+}
+
+priv fn run_check(files: Vec<Option<std.path.OsPath>>, spec: toml.Spec) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let status: u8 = 0
+    for f in files {
+        let label: Option<str> = match f {
+            .Some(p) => .Some(p.display_safe()),
+            .None => .None,
+        }
+        let one = Options { file: label, action: .Check { files: [] }, spec }
+        try {
+            match f {
+                .Some(path) => { let _ = run_file_read_action(one, path)? },
+                .None => {
+                    let input = read_os_or_stdin(.None)?
+                    let _ = run_read_action(one, input.view_of())?
+                },
+            }
+        } catch {
+            err => {
+                let code: u8 = report_fault(err, 2)
+                if code > status { status = code }
+            },
+        }
+    }
+    status
+}
+
+priv fn report_fault(err: Fault, parse_code: u8) -> u8 needs { std.sys.Stdio } {
+    match err {
+        Fault.BrokenPipe => 0,
+        Fault.Usage(message) => {
+            std.sys.Stdio.eprintln(message.trim_end())
+            2
+        },
+        Fault.Io { path, kind } => {
+            std.sys.Stdio.eprintln("btoml: $path: $kind")
+            2
+        },
+        Fault.Parse { path, error } => {
+            std.sys.Stdio.eprintln("btoml: $path:${error.line}:${error.col}: ${error.msg} (byte ${error.offset})")
+            parse_code
+        },
+        Fault.Conflict { path, target, msg } => {
+            std.sys.Stdio.eprintln("btoml: $path: `$target`: $msg")
+            2
+        },
+        Fault.NoKey { path } => {
+            std.sys.Stdio.eprintln("btoml: no value at `$path`")
+            1
+        },
+    }
+}
+
+pub fn exec_raw(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let o: Options = try { parse_raw(raw)? } catch {
+        err => return report_fault(err, 2),
+    }
+    // `toml-test` requires exit 1 when a decoder rejects invalid TOML; in `--tagged`
+    // decoder mode (without `--get` or `--check`), exit 1 has no other meaning.
+    let parse_code: u8 = if o.tagged && o.action is .Print { 1 } else { 2 }
+    try { run_opts(o)? } catch {
+        err => report_fault(err, parse_code),
+    }
+}
+
+priv fn exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw: Vec<std.bytes.Bytes> = raw_of_words(words.view_of())
+    exec_raw(raw.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+        std.sys.Process.ignore_sigpipe()
+        let raw: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        exec_raw(raw.view_of())
+    }
+}

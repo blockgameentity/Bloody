@@ -1,0 +1,564 @@
+/// Name-keyed adaptation plan compilation from a guest `BirModule`.
+namespace blood.eval
+
+priv const MA_DENSE_DEF_SLACK: u64 = 4096
+priv const MA_DENSE_DEF_MAX: u64 = 262_144
+
+priv enum MaDefIndex {
+    Dense { rows: Vec<Option<std.NonMaxU32>> },
+    Sparse { rows: Map<u32, u64> },
+}
+
+priv fn ma_def_index_get(idx: MaDefIndex, def: u32) -> Option<u64> {
+    match idx {
+        .Dense(rows) => {
+            let k = def.to_u64()
+            if k >= rows.len() { return .None }
+            if rows[k] is .Some(row) { .Some(row.to_u64()) } else { .None }
+        },
+        .Sparse(rows) => rows.get_cloned(def),
+    }
+}
+
+priv fn ma_use_dense_defs(n: u64, size: u64) -> bool {
+    n < std.u32.MAX.to_u64()
+        && size <= MA_DENSE_DEF_MAX
+        && (size <= MA_DENSE_DEF_SLACK || (size - MA_DENSE_DEF_SLACK) / 8 <= n)
+}
+
+priv struct MaPlanState {
+    priv direction: AdaptDirection,
+    priv memo: Map<u64, u32>,
+    priv nodes: Vec<MaNode>,
+    priv drifted: Set<str>,
+    priv ty_node_def: MaSeenDef,
+    priv pat_node_def: MaSeenDef,
+    priv expr_node_def: MaSeenDef,
+    priv def_def: MaSeenDef,
+    priv fn_sig_def: MaSeenDef,
+}
+
+priv struct MaCompiler {
+    priv cat: MaCatalog,
+    priv s_map: MaDefIndex,
+    priv e_map: MaDefIndex,
+}
+
+priv fn ma_empty_plan_state(direction: AdaptDirection) -> MaPlanState {
+    MaPlanState {
+        direction,
+        memo: Map.new(),
+        nodes: [],
+        drifted: Set.new(),
+        ty_node_def: .Unseen,
+        pat_node_def: .Unseen,
+        expr_node_def: .Unseen,
+        def_def: .Unseen,
+        fn_sig_def: .Unseen,
+    }
+}
+
+priv fn ma_peel_ref(m: compiler.BirModule, start: u32) -> Option<u32> {
+    let ty = eval_unwrap_view_ty(m, start)
+    let idx = ty.to_u64()
+    if idx >= m.types.len() || m.types[idx] is .View | .Mut { return .None }
+    .Some(ty)
+}
+
+/// Cold error-path check for a `None` from `ma_peel_ref`: returns `true` only when `start`
+/// begins an in-bounds, acyclic chain of more than `EVAL_MAX_VIEW_PEEL` `View`/`Mut` wrappers.
+priv fn adapt_peel_is_deep(m: compiler.BirModule, start: u32) -> bool {
+    if m.types.len() <= EVAL_MAX_VIEW_PEEL { return false }
+    let seen: Set<u32> = Set.new()
+    let cur = start
+    for _step in 0..(EVAL_MAX_VIEW_PEEL + 1) {
+        let idx = cur.to_u64()
+        if idx >= m.types.len() || !seen.insert(cur) { return false }
+        if m.types[idx] is .View(elem) | .Mut(elem) { cur = elem } else { return false }
+    }
+    cur.to_u64() < m.types.len() && !seen.contains(cur)
+}
+
+priv fn ma_guest_vec_elem(m: compiler.BirModule, s_map: MaDefIndex, ty: u32) -> Option<u32> {
+    let .Struct(def) = m.types[ty.to_u64()] else { return .None }
+    let .Some(row) = ma_def_index_get(s_map, def) else { return .None }
+    let fs = m.structs[row].fields
+    if fs.len() != 1 || fs[0].name != "items" { return .None }
+    let .Some(bty) = ma_peel_ref(m, fs[0].ty) else { return .None }
+    match m.types[bty.to_u64()] {
+        .Buf(elem) => .Some(elem),
+        _ => .None,
+    }
+}
+
+priv fn ma_guest_option_parts(m: compiler.BirModule, e_map: MaDefIndex, def: u32) -> Option<(u32, u32, u32)> {
+    let .Some(row) = ma_def_index_get(e_map, def) else { return .None }
+    let vs = m.enums[row].variants
+    if vs.len() != 2 { return .None }
+    if vs[0].name == "None" && vs[0].fields.len() == 0 && vs[1].name == "Some" && vs[1].fields.len() == 1 {
+        return .Some((0, 1, vs[1].fields[0].ty))
+    }
+    if vs[1].name == "None" && vs[1].fields.len() == 0 && vs[0].name == "Some" && vs[0].fields.len() == 1 {
+        return .Some((1, 0, vs[0].fields[0].ty))
+    }
+    .None
+}
+
+priv fn ma_guest_default_fill(m: compiler.BirModule, s_map: MaDefIndex, e_map: MaDefIndex, start: u32) -> Option<MaFill> {
+    let .Some(ty) = ma_peel_ref(m, start) else { return .None }
+    match m.types[ty.to_u64()] {
+        .Bool => .Some(.Bool(false)),
+        .Str => .Some(.Str("")),
+        .Struct => {
+            if ma_guest_vec_elem(m, s_map, ty) is .Some {
+                .Some(.EmptyVec)
+            } else {
+                .None
+            }
+        },
+        .Enum(def) => {
+            if ma_guest_option_parts(m, e_map, def) is .Some((none_tag, _, _)) {
+                .Some(.UnitVariant(none_tag))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn ma_host_default_fill(d: MaDefault) -> Option<MaFill> {
+    match d {
+        .Required => .None,
+        .Unit => .Some(.Unit),
+        .Bool(value) => .Some(.Bool(value)),
+        .Bits(value) => .Some(.Bits(value)),
+        .Str(value) => .Some(.Str(value.clone())),
+        .EmptyVec => .Some(.EmptyVec),
+        .OptionNone => .Some(.UnitVariant(META_OPTION_NONE)),
+    }
+}
+
+priv fn ma_insert_name(mut map: Map<str, u32>, name: str, idx: u32, kind: str, owner: str) fails { Gap } {
+    if map.get_cloned(name) is .Some {
+        fail Gap { what: "reflection: duplicate ${kind} `${name}` on `${owner}`" }
+    }
+    let _ = map.insert(name.clone(), idx)
+}
+
+priv fn ma_fmt_owner(owner: str, sub: str) -> str {
+    if sub.len() == 0 { owner.clone() } else { "${owner}.${sub}" }
+}
+
+priv fn ma_fmt_ctx(owner: str, sub: str, field: str) -> str {
+    if sub.len() == 0 {
+        if field.len() == 0 { "${owner}" } else { "${owner}.${field}" }
+    } else {
+        "${owner}.${sub}.${field}"
+    }
+}
+
+priv fn ma_compile_row(
+    m: compiler.BirModule,
+    cat: MaCatalog,
+    s_map: MaDefIndex,
+    e_map: MaDefIndex,
+    mut state: MaPlanState,
+    owner: str,
+    sub: str,
+    h_fields: Vec<MaField>,
+    g_fields: Vec<compiler.BirField>,
+    depth: u64,
+) -> MaRowPlan fails { Gap } {
+    let n = h_fields.len()
+    // Host catalog field names are compiler-guaranteed distinct, so an exact positional name match
+    // implies both lists are duplicate-free; any mismatch falls through to the map-based path so
+    // duplicate/missing diagnostics stay identical.
+    if n == g_fields.len() {
+        let aligned = for i in 0..n {
+            if h_fields[i].name != g_fields[i].name { break false }
+        } else { true }
+        if aligned {
+            let slots: Vec<MaSlot> = Vec.with_capacity(n)
+            for i in 0..n {
+                let child = ma_compile_pair(m, cat, s_map, e_map, mut state, h_fields[i].ty, g_fields[i].ty, owner, sub, h_fields[i].name, depth + 1, "")?
+                slots.push(.Copy { src: i.to_u32(), node: child })
+            }
+            return MaRowPlan { src_len: n, slots, same_order: true }
+        }
+    }
+    let owner_lbl = ma_fmt_owner(owner, sub)
+    let h_idx: Map<str, u32> = Map.with_capacity(n)
+    for i in 0..n {
+        ma_insert_name(mut h_idx, h_fields[i].name, i.to_u32(), "field", owner_lbl)?
+    }
+    let g_idx: Map<str, u32> = Map.with_capacity(g_fields.len())
+    for i in 0..g_fields.len() {
+        ma_insert_name(mut g_idx, g_fields[i].name, i.to_u32(), "field", owner_lbl)?
+    }
+    let slots: Vec<MaSlot> = []
+    let same_order = true
+    if state.direction is .HostToGuest {
+        if g_fields.len() != n { same_order = false }
+        for di in 0..g_fields.len() {
+            let gf = g_fields[di]
+            if h_idx.get_cloned(gf.name) is .Some(si) {
+                if si.to_u64() != di { same_order = false }
+                let child = ma_compile_pair(m, cat, s_map, e_map, mut state, h_fields[si.to_u64()].ty, gf.ty, owner, sub, gf.name, depth + 1, "")?
+                slots.push(.Copy { src: si, node: child })
+            } else {
+                same_order = false
+                let .Some(fill) = ma_guest_default_fill(m, s_map, e_map, gf.ty) else {
+                    fail Gap { what: "reflection: missing field `${gf.name}` on `${owner_lbl}` (no default for target type)" }
+                }
+                slots.push(.Fill(fill))
+            }
+        }
+        MaRowPlan { src_len: n, slots, same_order }
+    } else {
+        if n != g_fields.len() { same_order = false }
+        for di in 0..n {
+            let hf = h_fields[di]
+            if g_idx.get_cloned(hf.name) is .Some(si) {
+                if si.to_u64() != di { same_order = false }
+                let child = ma_compile_pair(m, cat, s_map, e_map, mut state, hf.ty, g_fields[si.to_u64()].ty, owner, sub, hf.name, depth + 1, "")?
+                slots.push(.Copy { src: si, node: child })
+            } else {
+                same_order = false
+                let .Some(fill) = ma_host_default_fill(hf.def) else {
+                    fail Gap { what: "reflection: missing required field `${hf.name}` on `${owner_lbl}`" }
+                }
+                slots.push(.Fill(fill))
+            }
+        }
+        MaRowPlan { src_len: g_fields.len(), slots, same_order }
+    }
+}
+
+priv fn ma_compile_enum(
+    m: compiler.BirModule,
+    cat: MaCatalog,
+    s_map: MaDefIndex,
+    e_map: MaDefIndex,
+    mut state: MaPlanState,
+    owner: str,
+    h_vars: Vec<MaVariant>,
+    g_vars: Vec<compiler.BirVariantDef>,
+    depth: u64,
+) -> (Vec<MaEnumArm>, bool) fails { Gap } {
+    let n = h_vars.len()
+    // Host catalog variant names are compiler-guaranteed distinct; see `ma_compile_row`.
+    if n == g_vars.len() {
+        let aligned = for i in 0..n {
+            if h_vars[i].name != g_vars[i].name { break false }
+        } else { true }
+        if aligned {
+            let arms: Vec<MaEnumArm> = Vec.with_capacity(n)
+            let drifted = false
+            for i in 0..n {
+                let row = ma_compile_row(m, cat, s_map, e_map, mut state, owner, h_vars[i].name, h_vars[i].fields, g_vars[i].fields, depth)?
+                if !row.same_order { drifted = true }
+                arms.push(.Map { dst_tag: i.to_u32(), row })
+            }
+            return (arms, drifted)
+        }
+    }
+    let h_idx: Map<str, u32> = Map.with_capacity(n)
+    for i in 0..n {
+        ma_insert_name(mut h_idx, h_vars[i].name, i.to_u32(), "variant", owner)?
+    }
+    let g_idx: Map<str, u32> = Map.with_capacity(g_vars.len())
+    for i in 0..g_vars.len() {
+        ma_insert_name(mut g_idx, g_vars[i].name, i.to_u32(), "variant", owner)?
+    }
+    let arms: Vec<MaEnumArm> = []
+    let drifted = n != g_vars.len()
+    if state.direction is .HostToGuest {
+        for si in 0..n {
+            let hv = h_vars[si]
+            if g_idx.get_cloned(hv.name) is .Some(di) {
+                let row = ma_compile_row(m, cat, s_map, e_map, mut state, owner, hv.name, hv.fields, g_vars[di.to_u64()].fields, depth)?
+                if di.to_u64() != si || !row.same_order { drifted = true }
+                arms.push(.Map { dst_tag: di, row })
+            } else {
+                drifted = true
+                arms.push(.Missing(hv.name.clone()))
+            }
+        }
+    } else {
+        for si in 0..g_vars.len() {
+            let gv = g_vars[si]
+            if h_idx.get_cloned(gv.name) is .Some(di) {
+                let row = ma_compile_row(m, cat, s_map, e_map, mut state, owner, gv.name, h_vars[di.to_u64()].fields, gv.fields, depth)?
+                if di.to_u64() != si || !row.same_order { drifted = true }
+                arms.push(.Map { dst_tag: di, row })
+            } else {
+                drifted = true
+                arms.push(.Missing(gv.name.clone()))
+            }
+        }
+    }
+    (arms, drifted)
+}
+
+priv fn ma_compile_pair(m: compiler.BirModule, cat: MaCatalog, s_map: MaDefIndex, e_map: MaDefIndex, mut state: MaPlanState, host_ty: u32, raw_guest_ty: u32, owner: str, sub: str, field: str, depth: u64, suffix: str) -> u32 fails { Gap } {
+    if depth > MA_MAX_COMPILE_DEPTH {
+        fail Gap { what: "reflection: type nesting exceeds ${MA_MAX_COMPILE_DEPTH} at `${ma_fmt_ctx(owner, sub, field)}${suffix}`" }
+    }
+    let .Some(guest_ty) = ma_peel_ref(m, raw_guest_ty) else {
+        let ctx = "${ma_fmt_ctx(owner, sub, field)}${suffix}"
+        if adapt_peel_is_deep(m, raw_guest_ty) {
+            fail Gap { what: "reflection: reference nesting exceeds ${EVAL_MAX_VIEW_PEEL} on target type ${raw_guest_ty} at `${ctx}`" }
+        }
+        fail Gap { what: "reflection: cyclic or out-of-bounds target type ${raw_guest_ty} at `${ctx}`" }
+    }
+    let key = (host_ty.to_u64() << 32) | guest_ty.to_u64()
+    if state.memo.get_cloned(key) is .Some(value) { return value }
+    let nid = state.nodes.len().to_u32()
+    state.nodes.push(.Identity)
+    let _ = state.memo.insert(key, nid)
+    let hkind = cat.types[host_ty.to_u64()]
+    let gnode = m.types[guest_ty.to_u64()]
+    let built: MaNode = match hkind {
+        .Unit => {
+            if !(gnode is .Unit) {
+                fail Gap { what: "reflection: type mismatch at `${ma_fmt_ctx(owner, sub, field)}${suffix}` (expected unit)" }
+            }
+            .Identity
+        },
+        .Bool => {
+            if !(gnode is .Bool) {
+                fail Gap { what: "reflection: type mismatch at `${ma_fmt_ctx(owner, sub, field)}${suffix}` (expected bool)" }
+            }
+            .Identity
+        },
+        .Str => {
+            if !(gnode is .Str) {
+                fail Gap { what: "reflection: type mismatch at `${ma_fmt_ctx(owner, sub, field)}${suffix}` (expected str)" }
+            }
+            .Identity
+        },
+        .Scalar(kind) => if gnode is .Scalar(scalar) && compiler.scalar_tag(scalar).to_u8() == kind {
+            .Identity
+        } else {
+            fail Gap { what: "reflection: scalar type mismatch at `${ma_fmt_ctx(owner, sub, field)}${suffix}`" }
+        },
+        .Vec(elem) => match gnode {
+            .Struct => {
+                let .Some(ge) = ma_guest_vec_elem(m, s_map, guest_ty) else {
+                    fail Gap { what: "reflection: expected Vec<T> layout at `${ma_fmt_ctx(owner, sub, field)}${suffix}`" }
+                }
+                let child = ma_compile_pair(m, cat, s_map, e_map, mut state, elem, ge, owner, sub, field, depth + 1, "${suffix}[]")?
+                let is_u8 = match cat.types[elem.to_u64()] {
+                    .Scalar(kind) => kind == compiler.scalar_tag(.U8).to_u8(),
+                    _ => false,
+                }
+                .Vec { elem: child, is_u8 }
+            },
+            _ => fail Gap { what: "reflection: expected Vec<T> struct at `${ma_fmt_ctx(owner, sub, field)}${suffix}`" },
+        },
+        .Option(elem) => match gnode {
+            .Enum(def) => {
+                let .Some((g_none, g_some, ge)) = ma_guest_option_parts(m, e_map, def) else {
+                    fail Gap { what: "reflection: expected Option<T> layout at `${ma_fmt_ctx(owner, sub, field)}${suffix}`" }
+                }
+                if g_none != META_OPTION_NONE || g_some != META_OPTION_SOME { let _ = state.drifted.insert("std.Option") }
+                let child = ma_compile_pair(m, cat, s_map, e_map, mut state, elem, ge, owner, sub, field, depth + 1, "${suffix}?")?
+                if state.direction is .HostToGuest {
+                    .Option { src_none: META_OPTION_NONE, src_some: META_OPTION_SOME, dst_none: g_none, dst_some: g_some, elem: child }
+                } else {
+                    .Option { src_none: g_none, src_some: g_some, dst_none: META_OPTION_NONE, dst_some: META_OPTION_SOME, elem: child }
+                }
+            },
+            _ => fail Gap { what: "reflection: expected Option<T> enum at `${ma_fmt_ctx(owner, sub, field)}${suffix}`" },
+        },
+        .Struct(id) => match gnode {
+            .Struct(def) => {
+                let .Some(grow) = ma_def_index_get(s_map, def) else {
+                    fail Gap { what: "reflection: missing BirStructDef for def ${def}" }
+                }
+                let hs = cat.structs[id.to_u64()]
+                if hs.name == "std.meta.Def" { state.def_def = ma_record_seen_def(state.def_def, def) }
+                else if hs.name == "std.meta.FnSig" { state.fn_sig_def = ma_record_seen_def(state.fn_sig_def, def) }
+                let row = ma_compile_row(m, cat, s_map, e_map, mut state, hs.name, "", hs.fields, m.structs[grow].fields, depth)?
+                if !row.same_order { let _ = state.drifted.insert(hs.name.clone()) }
+                .Struct { owner: hs.name.clone(), row }
+            },
+            _ => fail Gap { what: "reflection: expected struct at `${ma_fmt_ctx(owner, sub, field)}${suffix}`" },
+        },
+        .Enum(id) => match gnode {
+            .Enum(def) => {
+                let .Some(grow) = ma_def_index_get(e_map, def) else {
+                    fail Gap { what: "reflection: missing BirEnumDef for def ${def}" }
+                }
+                let he = cat.enums[id.to_u64()]
+                if he.name == "std.meta.TyNode" { state.ty_node_def = ma_record_seen_def(state.ty_node_def, def) }
+                else if he.name == "std.meta.PatNode" { state.pat_node_def = ma_record_seen_def(state.pat_node_def, def) }
+                else if he.name == "std.meta.ExprNode" { state.expr_node_def = ma_record_seen_def(state.expr_node_def, def) }
+                let (arms, drifted) = ma_compile_enum(m, cat, s_map, e_map, mut state, he.name, he.variants, m.enums[grow].variants, depth)?
+                if drifted { let _ = state.drifted.insert(he.name.clone()) }
+                .Enum { owner: he.name.clone(), arms }
+            },
+            _ => fail Gap { what: "reflection: expected enum at `${ma_fmt_ctx(owner, sub, field)}${suffix}`" },
+        },
+    }
+    state.nodes[nid.to_u64()] = built
+    nid
+}
+
+priv fn ma_row_needs_walk(row: MaRowPlan, nw: Vec<bool>) -> bool {
+    if !row.same_order { return true }
+    for slot in row.slots {
+        if slot is .Copy { node, .. } && nw[node.to_u64()] { return true }
+        if slot is .Fill { return true }
+    }
+    false
+}
+
+priv fn ma_compute_needs_walk(nodes: Vec<MaNode>) -> Vec<bool> {
+    let n = nodes.len()
+    let nw = Vec.filled(n, false)
+    loop {
+        let changed = false
+        for r in 0..n {
+            let i = n - 1 - r
+            if nw[i] { continue }
+            let hit = match nodes[i] {
+                .Identity => false,
+                .Vec { elem, .. } => nw[elem.to_u64()],
+                .Option { src_none, src_some, dst_none, dst_some, elem } =>
+                    src_none != dst_none || src_some != dst_some || nw[elem.to_u64()],
+                .FalliblePlan => true,
+                .Struct { row, .. } => ma_row_needs_walk(row, nw),
+                .Enum { arms, .. } => {
+                    let any = for si in 0..arms.len() {
+                        match arms[si] {
+                            .Missing => { break true },
+                            .Map { dst_tag, row } => {
+                                if dst_tag.to_u64() != si || ma_row_needs_walk(row, nw) { break true }
+                            },
+                        }
+                    } else { false }
+                    any
+                },
+            }
+            if hit {
+                nw[i] = true
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    nw
+}
+
+@derive(Copy)
+priv enum AdaptDefKind { Struct, Enum }
+
+priv fn adapt_build_def_index(m: compiler.BirModule, kind: AdaptDefKind) -> MaDefIndex fails { Gap } {
+    let (n, label) = match kind {
+        .Struct => (m.structs.len(), "BirStructDef"),
+        .Enum => (m.enums.len(), "BirEnumDef"),
+    }
+    let size: u64 = 0
+    for i in 0..n {
+        let d = match kind { .Struct => m.structs[i].def, .Enum => m.enums[i].def }
+        let end = d.to_u64() + 1
+        if end > size { size = end }
+    }
+    if ma_use_dense_defs(n, size) {
+        let rows: Vec<Option<std.NonMaxU32>> = Vec.filled(size, .None)
+        for i in 0..n {
+            let d = match kind { .Struct => m.structs[i].def, .Enum => m.enums[i].def }
+            let k = d.to_u64()
+            if rows[k] is .Some { fail Gap { what: "reflection: duplicate ${label} for def ${d}" } }
+            rows[k] = std.NonMaxU32.new(i.to_u32())
+        }
+        .Dense(rows)
+    } else {
+        let rows: Map<u32, u64> = Map.with_capacity(n)
+        for i in 0..n {
+            let d = match kind { .Struct => m.structs[i].def, .Enum => m.enums[i].def }
+            if rows.contains(d) { fail Gap { what: "reflection: duplicate ${label} for def ${d}" } }
+            rows.insert(d, i)
+        }
+        .Sparse(rows)
+    }
+}
+
+priv fn ma_build_maps(m: compiler.BirModule) -> (MaDefIndex, MaDefIndex) fails { Gap } {
+    (adapt_build_def_index(m, .Struct)?, adapt_build_def_index(m, .Enum)?)
+}
+
+priv fn ma_finish_plan(move state: MaPlanState, root: u32) -> MaPlan {
+    let nw = ma_compute_needs_walk(state.nodes)
+    MaPlan {
+        nodes: move state.nodes,
+        needs_walk: nw,
+        drifted: move state.drifted,
+        root,
+        direction: state.direction,
+        ty_node_def: state.ty_node_def,
+        pat_node_def: state.pat_node_def,
+        expr_node_def: state.expr_node_def,
+        def_def: state.def_def,
+        fn_sig_def: state.fn_sig_def,
+    }
+}
+
+priv fn ma_compile_root(m: compiler.BirModule, c: MaCompiler, host_root: u32, guest_root: u32, direction: AdaptDirection, label: str) -> MaPlan fails { Gap } {
+    let state = ma_empty_plan_state(direction)
+    let root = ma_compile_pair(m, c.cat, c.s_map, c.e_map, mut state, host_root, guest_root, label, "", "", 0, "")?
+    ma_finish_plan(move state, root)
+}
+
+priv fn ma_new_compiler(move cat: MaCatalog, m: compiler.BirModule) -> MaCompiler fails { Gap } {
+    let (s_map, e_map) = ma_build_maps(m)?
+    MaCompiler {
+        cat,
+        s_map,
+        e_map,
+    }
+}
+
+priv fn ma_fields_are_refused(cat: MaCatalog, fields: Vec<MaField>) -> bool {
+    fields.len() == 2 && fields[0].name == "field" && fields[1].name == "reason"
+        && fields[0].ty.to_u64() < cat.types.len() && fields[1].ty.to_u64() < cat.types.len()
+        && cat.types[fields[0].ty.to_u64()] is .Str && cat.types[fields[1].ty.to_u64()] is .Str
+}
+
+priv fn ma_refuse_tag(cat: MaCatalog) -> u32 fails { Gap } {
+    if cat.plan_ty.to_u64() >= cat.types.len() { fail Gap { what: "reflection: missing std.meta.DerivePlan type" } }
+    let .Enum(id) = cat.types[cat.plan_ty.to_u64()] else { fail Gap { what: "reflection: std.meta.DerivePlan is not an enum" } }
+    if id.to_u64() >= cat.enums.len() { fail Gap { what: "reflection: missing std.meta.DerivePlan enum" } }
+    if cat.refused_ty.to_u64() >= cat.types.len() {
+        fail Gap { what: "reflection: host std.meta.Refused does not match { field: str, reason: str }" }
+    }
+    let refused_ok = match cat.types[cat.refused_ty.to_u64()] {
+        .Struct(id) => id.to_u64() < cat.structs.len() && ma_fields_are_refused(cat, cat.structs[id.to_u64()].fields),
+        _ => false,
+    }
+    if !refused_ok {
+        fail Gap { what: "reflection: host std.meta.Refused does not match { field: str, reason: str }" }
+    }
+    let es = cat.enums[id.to_u64()]
+    for i in 0..es.variants.len() {
+        let v = es.variants[i]
+        if v.name == "Refuse" && ma_fields_are_refused(cat, v.fields) {
+            return i.to_u32()
+        }
+    }
+    fail Gap { what: "reflection: std.meta.DerivePlan has no Refuse { field, reason } variant" }
+}
+
+priv fn ma_compile_fallible_plan(m: compiler.BirModule, c: MaCompiler, ft: compiler.FallibleDeriveTys) -> MaPlan fails { Gap } {
+    let state = ma_empty_plan_state(.GuestToHost)
+    let plan_root = c.cat.plan_ty
+    let refused_root = c.cat.refused_ty
+    let ok = ma_compile_pair(m, c.cat, c.s_map, c.e_map, mut state, plan_root, ft.plan_ty, "std.meta.DerivePlan", "", "", 0, "")?
+    let err = ma_compile_pair(m, c.cat, c.s_map, c.e_map, mut state, refused_root, ft.refused_ty, "std.meta.Refused", "", "", 0, "")?
+    let refuse_tag = ma_refuse_tag(c.cat)?
+    let root = state.nodes.len().to_u32()
+    state.nodes.push(.FalliblePlan { ok, err, refuse_tag })
+    ma_finish_plan(move state, root)
+}

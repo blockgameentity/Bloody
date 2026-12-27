@@ -1,0 +1,990 @@
+/// `FnShard` wave dispatch helpers (`emit_direct_run_fn_specs_*`, `direct_emit_is_optimized`)
+/// and object-receipt fencing, atomic move, batch publishing, and host-cache guards for `direct.blood`.
+namespace blood.emit;
+
+/// Validate member and leaf presence for each `FnShard` in `fn_idxs` (in input order) and return
+/// its LPT wave weight alongside its bucket id without cloning any `DirectFnUnit`.
+priv fn emit_direct_fn_spec_weights(
+    specs: Vec<ShardSpec>,
+    fn_idxs: Vec<u64>,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    release_leaves: Option<ReleaseLeafPlan>,
+) -> (Vec<u64>, Vec<ShardBucket>) fails { EmitFault } {
+    let total = fn_idxs.len()
+    let wts: Vec<u64> = Vec.with_capacity(total)
+    let want_buckets: Vec<ShardBucket> = Vec.with_capacity(total)
+    let seen_nodes = Set.new<blood.query.CloseNode>()
+    let all = fn_units.values_view()
+    for si in fn_idxs {
+        let spec = specs[si]
+        if spec.kind is ShardKind.FnShard { bucket } {
+            let w: u64 = 0u64
+            for m in spec.members {
+                let at = try { fn_units.index_of(m)? } catch {
+                    std.NotFound { .. } => fail EmitFault.BodyGap { item: "shard_${bucket.label()}", reason: "no fn unit for member" }
+                }
+                if !seen_nodes.insert(m) {
+                    fail EmitFault.BodyGap { item: "shard_${bucket.label()}", reason: "duplicate fn unit member" }
+                }
+                w = w + all[at].unit.body.len() + 64u64
+            }
+            if release_leaves is Option.Some { value: rlp } {
+                let folded: u64 = if rlp.digests_by_bucket.get_view(bucket) is Option.Some { value } { value.len() } else { 0u64 }
+                match rlp.leaf_idxs_by_bucket.get_view(bucket) {
+                    Option.Some { value: idxs } => {
+                        if idxs.len() != folded {
+                            fail EmitFault.BodyGap { item: "shard_${bucket.label()}", reason: "no leaf bodies for a shard the patch did not read" }
+                        }
+                        for ii: u64 in 0..idxs.len() {
+                            let k = idxs[ii].to_u64()
+                            if k >= rlp.leaf_pool.len() { fail EmitFault.Malformed { item: "emit_direct", at: k } }
+                            w = w + rlp.leaf_pool[k].unit.body.len() + 32u64
+                        }
+                    }
+                    Option.None => {
+                        if folded != 0u64 {
+                            fail EmitFault.BodyGap { item: "shard_${bucket.label()}", reason: "no leaf bodies for a shard the patch did not read" }
+                        }
+                    }
+                }
+            }
+            wts.push(w)
+            want_buckets.push(bucket)
+        } else {
+            wts.push(0u64)
+            want_buckets.push(ShardBucket.body(0u8))
+        }
+    }
+    (wts, want_buckets)
+}
+
+priv fn emit_direct_fn_spec_units_clone(
+    spec: ShardSpec,
+    bucket: ShardBucket,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+) -> Vec<DirectFnUnit> fails { EmitFault } {
+    let out: Vec<DirectFnUnit> = Vec.with_capacity(spec.members.len())
+    let all = fn_units.values_view()
+    for m in spec.members {
+        let at = try { fn_units.index_of(m)? } catch {
+            std.NotFound { .. } => fail EmitFault.BodyGap { item: "shard_${bucket.label()}", reason: "no fn unit for member" }
+        }
+        out.push(all[at].clone())
+    }
+    out
+}
+
+/// Effective optimization tier carried into direct shard lowering: `Size` (`-Os`/`-Oz`)
+/// preserves DWARF `isOptimized` while suppressing code-duplicating `PCLMULQDQ` twin cloning.
+@derive(Copy)
+priv enum DirectOptimizationMode { Unoptimized, Size, Speed }
+
+/// Effective numeric optimization level for `cc`, reusing
+/// [[emit_llvm_options]] / [[emit_flags_opt_level]].
+priv fn direct_emit_opt_level(cc: CcIdentity) -> i32 {
+    if cc.backend is .LibLlvm { emit_llvm_options(cc).level }
+    else { emit_flags_opt_level(cc.flags.view_of()) }
+}
+
+/// Classifies `cc` into unoptimized (`-O0`), size (`-Os`/`-Oz`), or speed (`-O1`..`-O3`).
+priv fn direct_emit_opt_mode(cc: CcIdentity) -> DirectOptimizationMode {
+    let level = direct_emit_opt_level(cc)
+    if level <= 0 { .Unoptimized }
+    else if libllvm_level_is_size(level) { .Size }
+    else { .Speed }
+}
+
+/// Whether `cc` compiles emitted LLVM IR with optimization enabled (including `-Os`/`-Oz`).
+priv fn direct_emit_is_optimized(cc: CcIdentity) -> bool {
+    direct_emit_opt_level(cc) > 0
+}
+
+/// Lower missed `FnShard`s in one shared-context wave while keeping `fn_units`, `release_leaves`
+/// and `table` intact for cold fallback: one context pruned from `table`, one decoded leaf pool,
+/// and each lane clones only the members of the bucket it claims.
+priv fn emit_direct_run_fn_specs_borrowed(
+    table: EmitFrozenTable,
+    specs: Vec<ShardSpec>,
+    fn_idxs: Vec<u64>,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    release_leaves: Option<ReleaseLeafPlan>,
+    locate: compiler.LocateMode,
+    sanitizer: compiler.Sanitizer,
+    opt_mode: DirectOptimizationMode,
+    workers: u64,
+) -> Vec<DirectBuiltShard> fails { EmitFault } {
+    if fn_idxs.len() == 0 { return [] }
+    let (wts, buckets) = emit_direct_fn_spec_weights(specs, fn_idxs, fn_units, release_leaves)?
+    let ctx = emit_direct_specs_ctx(table, specs, fn_idxs, fn_units, release_leaves)?
+    let leaves = emit_direct_wave_leaves(ctx, release_leaves, buckets, workers)?
+    let common = DirectWaveSpecs {
+        leaves, specs, fn_idxs, release_leaves, locate, sanitizer, opt_mode,
+    }
+    emit_direct_run_wave(ctx, DirectWaveFeed.Specs { common, fn_units }, wts, workers)?
+}
+
+/// Lower every `FnShard` in one shared-context wave. `table`'s rows move into that context
+/// unpruned and uncloned, leaving `table` the header-only `emit_empty_frozen_table` shell; the
+/// wave answers exactly what a pruned context would, since `DirectEmitEnv` is only looked up by
+/// the ids the members and leaves name, `emit_direct_worker_ctx_from_table` keeps only the last
+/// row per non-runtime callee id, and `emit_direct_fn_spec_weights` has already checked every
+/// member and leaf index. Each bucket's members, and under closed-world buffer facts its masks,
+/// move out of `fn_units` and `release_leaves` into the wave's slots ([[emit_direct_fn_spec_takes]]),
+/// so no lane clones a unit; both are released once the wave has lowered every bucket.
+priv fn emit_direct_run_fn_specs_take(
+    mut table: EmitFrozenTable,
+    specs: Vec<ShardSpec>,
+    fn_idxs: Vec<u64>,
+    mut fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    mut release_leaves: Option<ReleaseLeafPlan>,
+    locate: compiler.LocateMode,
+    sanitizer: compiler.Sanitizer,
+    opt_mode: DirectOptimizationMode,
+    workers: u64,
+) -> Vec<DirectBuiltShard> fails { EmitFault } {
+    if fn_idxs.len() == 0 { return [] }
+    let (wts, buckets) = emit_direct_fn_spec_weights(specs, fn_idxs, fn_units, release_leaves)?
+    let empty = emit_empty_frozen_table(table)
+    let owned = std.mem.replace<EmitFrozenTable>(mut table, move empty)
+    let ctx = emit_direct_worker_ctx_from_table(move owned)?
+    let leaves = emit_direct_wave_leaves(ctx, release_leaves, buckets, workers)?
+    let (takes, decs_pool) = emit_direct_fn_spec_takes(specs, fn_idxs, mut fn_units, mut release_leaves, workers)?
+    fn_units = Map.new()
+    let common = DirectWaveSpecs {
+        leaves, specs, fn_idxs, release_leaves, locate, sanitizer, opt_mode,
+    }
+    let built = emit_direct_run_wave(ctx, DirectWaveFeed.Owned { common, takes: move takes, decs_pool: move decs_pool }, wts, workers)?
+    release_leaves = Option.None
+    built
+}
+
+/// Receipt header without `glue_blob`, keeping `obj_stat` and `obj_cas` so
+/// `obj_receipt_fence_ok_with` re-hashes any stat-hit object whose live stat moved mid-compile.
+priv fn emit_receipt_fence_stub(r: ObjReceipt) -> ObjReceipt {
+    ObjReceipt {
+        scope: r.scope, kind: r.kind, bucket: r.bucket, spec_digest: r.spec_digest,
+        name: r.name.clone(), obj_name: r.obj_name.clone(), obj_len: r.obj_len, obj_cas: r.obj_cas,
+        obj_stat: r.obj_stat.clone(),
+    }
+}
+
+/// Multi-root fence over `(stubs[i], paths[i])`: partitions each entry by exact
+/// `"$root/${r.obj_name}"` match across `objs_dir`, `host_dir` (`o*` only, also requiring
+/// [[emit_host_blob_stat_ok]]), and `seed_dir`, verifies cross-root `(obj_len, obj_cas)` agreement
+/// for repeated `obj_name`s, and calls [[obj_receipt_fence_ok_with]] once per non-empty root.
+priv fn emit_receipt_fence_pairs_ok(
+    objs_dir: str,
+    host_dir: Option<str>,
+    seed_dir: Option<str>,
+    stubs: Vec<ObjReceipt>,
+    paths: Vec<str>,
+) -> bool needs { std.os.Libc } {
+    if stubs.len() != paths.len() { return false }
+    if stubs.len() == 0u64 { return true }
+    let seen: Map<str, (u64, blood.Hash)> = Map.new()
+    let local_rs: Vec<ObjReceipt> = []
+    let host_rs: Vec<ObjReceipt> = []
+    let seed_rs: Vec<ObjReceipt> = []
+    for i: u64 in 0..stubs.len() {
+        let r = stubs[i]
+        let p = paths[i]
+        if !obj_receipt_entry_ok(r) { return false }
+        if seen.get_cloned(r.obj_name) is .Some((slen, scas)) {
+            if slen != r.obj_len || !scas.eq(r.obj_cas) { return false }
+        } else {
+            seen.insert(r.obj_name.clone(), (r.obj_len, r.obj_cas))
+        }
+        if p == "$objs_dir/${r.obj_name}" {
+            local_rs.push(r.clone())
+        } else if host_dir is .Some(hd) && r.obj_name.starts_with("o") && p == "$hd/${r.obj_name}" {
+            host_rs.push(r.clone())
+        } else if seed_dir is .Some(sd) && p == "$sd/${r.obj_name}" {
+            seed_rs.push(r.clone())
+        } else {
+            return false
+        }
+    }
+    if local_rs.len() > 0u64 && !obj_receipt_fence_ok(objs_dir, local_rs) {
+        return false
+    }
+    if host_rs.len() > 0u64 {
+        let .Some(hd) = host_dir else { return false }
+        if !obj_receipt_fence_ok_with(hd, host_rs, .Host) { return false }
+    }
+    if seed_rs.len() > 0u64 {
+        let .Some(sd) = seed_dir else { return false }
+        if !obj_receipt_fence_ok(sd, seed_rs) { return false }
+    }
+    true
+}
+
+/// Post-compile/post-publish fence: fails closed with the offending shard name when a cached or
+/// published object changed under the build after the lowering corpus was released.
+priv fn emit_receipt_fence_or_fail(
+    objs_dir: str,
+    stubs: Vec<ObjReceipt>,
+    paths: Vec<str>,
+    host_dir: Option<str> = .None,
+    seed_dir: Option<str> = .None,
+) needs { std.os.Libc } fails { EmitFault } {
+    if emit_receipt_fence_pairs_ok(objs_dir, host_dir, seed_dir, stubs, paths) { return }
+    let bad_name: str = if stubs.len() == paths.len() {
+        for i: u64 in 0..stubs.len() {
+            if !emit_receipt_fence_pairs_ok(
+                objs_dir, host_dir, seed_dir, [stubs[i].clone()], [paths[i].clone()],
+            ) {
+                break stubs[i].name.clone()
+            }
+        } else { "shards" }
+    } else { "shards" }
+    fail EmitFault.BodyGap { item: bad_name, reason: "object changed under the build during compile" }
+}
+
+/// Resolve a failed `replace_file` at `dst` for `target_os`. POSIX fails closed; on Windows
+/// (`std.os.Os.Windows`), a regular file already at `dst` is accepted when it is byte-identical to `bytes`, or
+/// (only when `allow_receipt_fallback` is true) when `receipts` already binds it for this shard.
+/// Bypassed runs (`cold_oracle`, `remarks`, `LocateMode.Profile`) pass
+/// `allow_receipt_fallback = false` so they never read or accept an ordinary cached receipt.
+priv fn emit_receipt_accept_on_disk(
+    target_os: std.os.Os,
+    dest: ReceiptMoveDest,
+    scope: blood.Hash,
+    kind: ShardKind,
+    spec_digest: blood.Hash,
+    dst: str,
+    bytes: [u8],
+    err: i32,
+) -> (u64, blood.Hash) needs { std.os.Libc } fails { EmitFault } {
+    if target_os != std.os.Os.Windows { fail EmitFault.Io { op: .Replace, code: err, path: dst.clone() } }
+    let Option.Some { value: on_disk } = emit_read_regular_obj(dst) else {
+        fail EmitFault.Io { op: .Replace, code: err, path: dst.clone() }
+    }
+    let on_disk_cas = emit_obj_cas_digest(on_disk.view_of())
+    if on_disk.len() == bytes.len && on_disk_cas.eq(emit_obj_cas_digest(bytes)) {
+        return (on_disk.len(), on_disk_cas)
+    }
+    if !dest.allow_receipt_fallback { fail EmitFault.Io { op: .Replace, code: err, path: dst.clone() } }
+    if dest.receipts.ask(dest.objs_dir, scope, kind, spec_digest) is Option.Some { value: existing_hit } {
+        let (existing, _path) = existing_hit
+        if existing.obj_len == on_disk.len() && existing.obj_cas.eq(on_disk_cas) {
+            return (on_disk.len(), on_disk_cas)
+        }
+    }
+    fail EmitFault.Io { op: .Replace, code: err, path: dst.clone() }
+}
+
+/// Publish one compiled object's bytes at `dst` and answer the length and CAS digest its receipt
+/// binds, hashing in RAM on success so no second `.o` read and no `F_FULLFSYNC` stall occurs. A
+/// failed replace fails closed on POSIX; on Windows a concurrent writer that won the name is
+/// accepted only when its on-disk object is byte-identical to `bytes` or (when
+/// `allow_receipt_fallback` is true) already bound by the receipt `receipts` holds for this shard,
+/// so an unreplaceable or corrupt destination is never certified into `.k2r` and bypassed runs
+/// (`cold_oracle`, `remarks`, `LocateMode.Profile`) never read an ordinary cached receipt.
+priv fn emit_receipt_publish_obj(
+    receipts: ObjectReceipts,
+    objs_dir: str,
+    scope: blood.Hash,
+    kind: ShardKind,
+    spec_digest: blood.Hash,
+    dst: str,
+    bytes: [u8],
+    allow_receipt_fallback: bool,
+) -> (u64, blood.Hash) needs { std.os.Libc } fails { EmitFault } {
+    let err: i32 = try {
+        std.os.replace_file(dst, bytes, std.os.Durability.RenameOnly)?
+        0
+    } catch {
+        std.os.Errno { code } => code
+    }
+    if err == 0 { return (bytes.len, emit_obj_cas_digest(bytes)) }
+    emit_receipt_accept_on_disk(
+        std.os.target(),
+        ReceiptMoveDest { receipts, objs_dir, allow_receipt_fallback },
+        scope, kind, spec_digest, dst, bytes, err,
+    )?
+}
+
+/// Whether `src` now stands at `dst`: one atomic same-filesystem rename replacing any file there.
+/// A refusal answers false so the caller publishes by rewrite and keeps its fail-closed rules.
+priv fn emit_receipt_rename_obj(src: str, dst: str) -> bool needs { std.os.Libc } {
+    try {
+        std.os.rename(src, dst)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+/// Borrowed receipt store, object directory, and fallback policy for `emit_receipt_move_one_with`
+/// and `emit_receipt_accept_on_disk`.
+@derive(Copy)
+priv struct ReceiptMoveDest {
+    priv receipts: view ObjectReceipts
+    priv objs_dir: view str
+    priv allow_receipt_fallback: bool
+}
+
+/// Shard identity and backing flag for `emit_receipt_move_one_with`.
+@derive(Copy)
+priv struct ReceiptMoveShard {
+    priv spec_digest: blood.Hash
+    priv kind: ShardKind
+    priv readonly_src: bool
+    priv in_host: bool = false
+}
+
+/// One published move's answer: the object length and CAS digest its receipt binds, whether
+/// `src` was renamed into place, and the effective sealed PGO note (the copied note, or the
+/// concurrent winner returned when another writer already published the same key).
+priv struct ReceiptMoveDone {
+    priv len: u64
+    priv cas: blood.Hash
+    priv renamed: bool
+    priv pgo: Option<PgoNote> = Option<PgoNote>.None
+}
+
+/// Read back and hash a direct-published host object at `src`, checking it against `known` when
+/// the compile already supplied `(len, cas)`.
+priv fn emit_receipt_read_host_moved(
+    src: str,
+    unit_name: str,
+    known: Option<(u64, blood.Hash)>,
+    move pgo_done: Option<PgoNote>,
+) -> ReceiptMoveDone needs { std.os.Libc } fails { EmitFault } {
+    let .Some(bytes) = emit_read_host_obj(src) else {
+        fail EmitFault.BodyGap {
+            item: unit_name.clone(),
+            reason: "host object missing or unreadable after compile",
+        }
+    }
+    let cas = emit_obj_cas_digest(bytes.view_of())
+    if known is .Some((klen, kcas)) && (bytes.len() != klen || !cas.eq(kcas)) {
+        fail EmitFault.BodyGap {
+            item: unit_name.clone(),
+            reason: "host object changed after compile",
+        }
+    }
+    ReceiptMoveDone {
+        len: bytes.len(),
+        cas,
+        renamed: true,
+        pgo: pgo_done,
+    }
+}
+
+/// Move one freshly compiled object from private `src` (under this build's scratch directory, on
+/// the object directory's filesystem) to `dst` and answer the length and CAS digest its receipt
+/// binds, and whether `src` was renamed into place (so a later shard naming the same bytes reuses
+/// this answer instead of finding `src` gone). When the in-process compile already knows the bytes
+/// it wrote are fresh and unshared (`known`, from `CompileObjectsResult.obj_digests`: never a
+/// host-cache hit or an object hard-linked into the host cache), POSIX renames at once with no
+/// `open`/`fstat`/`close`; the post-publish fence still re-checks every object's kind and length
+/// without following a symlink. Otherwise `src` must be an unshared regular file (`nlink == 1`),
+/// read and hashed once, before it is renamed. A failed rename (a Windows destination held open, a
+/// refused replace, a shared inode) falls back to `emit_receipt_publish_obj` using
+/// `dest.allow_receipt_fallback`, so the same fail-closed and verified concurrent-winner rules
+/// apply, and answers `false`: `src` stays in scratch and each later shard runs its own checked
+/// publish.
+///
+/// When `shard.readonly_src` is true (a hit in read-only `backing_objs`), `src` is read via
+/// `emit_read_regular_obj` (`O_NOFOLLOW`) and published via atomic `emit_receipt_publish_obj`,
+/// never renamed or hard-linked (leaving the backing inode untouched).
+priv fn emit_receipt_move_one_with(
+    dest: ReceiptMoveDest,
+    scope: blood.Hash,
+    shard: ReceiptMoveShard,
+    unit_name: str,
+    src: str,
+    dst: str,
+    known: Option<(u64, blood.Hash)>,
+    pgo_note: Option<(str, str, blood.Hash)>,
+) -> ReceiptMoveDone needs { std.os.Libc } fails { EmitFault } {
+    let pgo_done: Option<PgoNote> = Option<PgoNote>.None
+    if shard.in_host {
+        if pgo_note is .Some((pgo_src, _, pk)) {
+            let .Some(note) = emit_pgo_note_read(pgo_src, pk) else {
+                fail EmitFault.BodyGap {
+                    item: unit_name.clone(),
+                    reason: "PGO note missing or corrupt in host cache",
+                }
+            }
+            pgo_done = .Some(note)
+        }
+        if !std.os.windows() && known is .Some((klen, kcas))
+            && klen > 0u64 && klen <= EMIT_MAX_OBJ_BYTES {
+            return ReceiptMoveDone { len: klen, cas: kcas, renamed: true, pgo: pgo_done }
+        }
+        return emit_receipt_read_host_moved(src, unit_name, known, move pgo_done)?
+    }
+    match pgo_note {
+        Option.Some { value: (pgo_src, pgo_dst, pk) } => {
+            if shard.readonly_src {
+                fail EmitFault.BodyGap { item: unit_name.clone(), reason: "backing object is not eligible under PGO use" }
+            }
+            let Option.Some { value: copied } = emit_pgo_note_copy_verified(pgo_src, pgo_dst, pk) else {
+                fail EmitFault.BodyGap { item: unit_name.clone(), reason: "PGO note missing or corrupt after compile" }
+            }
+            pgo_done = Option.Some { value: copied }
+        }
+        Option.None => ()
+    }
+    if shard.readonly_src {
+        let Option.Some { value: bytes } = emit_read_regular_obj(src) else {
+            fail EmitFault.BodyGap { item: unit_name.clone(), reason: "backing object missing or unreadable after lookup" }
+        }
+        let (obj_len, obj_cas) = emit_receipt_publish_obj(dest.receipts, dest.objs_dir, scope, shard.kind, shard.spec_digest, dst, bytes.view_of(), dest.allow_receipt_fallback)?
+        return ReceiptMoveDone { len: obj_len, cas: obj_cas, renamed: std.os.target() != std.os.Os.Windows, pgo: pgo_done }
+    }
+    let fast = !std.os.windows() && known is Option.Some { .. }
+    if fast && known is .Some((obj_len, dig)) && emit_receipt_rename_obj(src, dst) {
+        return ReceiptMoveDone { len: obj_len, cas: dig, renamed: true, pgo: pgo_done }
+    }
+    let sole_len = emit_unshared_obj_len(src)
+    let Option.Some { value: bytes } = emit_read_regular_obj(src) else {
+        fail EmitFault.BodyGap { item: unit_name.clone(), reason: "scratch object missing after compile" }
+    }
+    if !fast && sole_len is Option.Some { .. } && emit_receipt_rename_obj(src, dst) {
+        return ReceiptMoveDone { len: bytes.len(), cas: emit_obj_cas_digest(bytes.view_of()), renamed: true, pgo: pgo_done }
+    }
+    let (obj_len, obj_cas) = emit_receipt_publish_obj(dest.receipts, dest.objs_dir, scope, shard.kind, shard.spec_digest, dst, bytes.view_of(), dest.allow_receipt_fallback)?
+    ReceiptMoveDone { len: obj_len, cas: obj_cas, renamed: false, pgo: pgo_done }
+}
+
+/// One scratch object [[emit_receipt_move_all]] moves into the object directory: the first shard
+/// of a batch that names its bytes, with the `(length, CAS digest)` the compile already knows.
+priv struct ReceiptObjMove {
+    priv kind: ShardKind
+    priv spec_digest: blood.Hash
+    priv unit_name: str
+    priv src: str
+    priv dst: str
+    priv known: Option<(u64, blood.Hash)> = Option<(u64, blood.Hash)>.None
+    priv readonly_src: bool = false
+    priv in_host: bool = false
+    priv pgo_key: Option<blood.Hash> = Option<blood.Hash>.None
+    priv pgo_src: str = ""
+    priv pgo_dst: str = ""
+}
+
+/// [[emit_receipt_move_one_with]] with its fault carried back as a value, off the calling thread.
+priv fn emit_receipt_move_result(receipts: ObjectReceipts, objs_dir: str, scope: blood.Hash, mv: ReceiptObjMove, allow_receipt_fallback: bool) -> std.Result<ReceiptMoveDone, EmitFault> needs { std.os.Libc } {
+    try {
+        let dest = ReceiptMoveDest { receipts, objs_dir, allow_receipt_fallback }
+        let shard = ReceiptMoveShard {
+            spec_digest: mv.spec_digest, kind: mv.kind,
+            readonly_src: mv.readonly_src, in_host: mv.in_host,
+        }
+        let pgo_note: Option<(str, str, blood.Hash)> = match mv.pgo_key {
+            Option.Some { value: pk } => Option.Some { value: (mv.pgo_src.clone(), mv.pgo_dst.clone(), pk) }
+            Option.None => Option.None
+        }
+        std.Result<ReceiptMoveDone, EmitFault>.Ok { value: emit_receipt_move_one_with(dest, scope, shard, mv.unit_name, mv.src, mv.dst, mv.known, pgo_note)? }
+    } catch {
+        fault => std.Result<ReceiptMoveDone, EmitFault>.Err { error: fault }
+    }
+}
+
+/// Every move of `moves` run once and answered in `moves` order, faults included. Each move owns
+/// a distinct `src` and `dst` (one per distinct object), so from `OBJ_RECEIPT_PUBLISH_PAR_MIN`
+/// moves and two workers the renames run across `PoolTasks`; the caller then reads the answers in
+/// shard order ([[emit_receipt_move_answer]]) and fails on the first fault there, exactly the fault
+/// a serial walk reports.
+priv fn emit_receipt_move_all(receipts: ObjectReceipts, objs_dir: str, scope: blood.Hash, moves: Vec<ReceiptObjMove>, allow_receipt_fallback: bool, workers: u64) -> Vec<std.Result<ReceiptMoveDone, EmitFault>> needs { std.os.Libc } {
+    let n = moves.len()
+    if workers <= 1u64 || n < OBJ_RECEIPT_PUBLISH_PAR_MIN {
+        let out: Vec<std.Result<ReceiptMoveDone, EmitFault>> = Vec.with_capacity(n)
+        for mv in moves { out.push(emit_receipt_move_result(receipts, objs_dir, scope, mv, allow_receipt_fallback)) }
+        return out
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(moves.view_of(), |mv: ReceiptObjMove| -> std.Result<ReceiptMoveDone, EmitFault> {
+            emit_receipt_move_result(receipts, objs_dir, scope, mv, allow_receipt_fallback)
+        })
+    }
+}
+
+/// Move `ji`'s answer, or its fault taken out of `moved`.
+priv fn emit_receipt_move_answer(mut moved: Vec<std.Result<ReceiptMoveDone, EmitFault>>, ji: u64) -> ReceiptMoveDone fails { EmitFault } {
+    if moved[ji] is std.Result.Ok { value: done } {
+        let pgo: Option<PgoNote> = match done.pgo {
+            Option.Some { value: n } => Option.Some { value: n.clone() }
+            Option.None => Option.None
+        }
+        return ReceiptMoveDone { len: done.len, cas: done.cas, renamed: done.renamed, pgo }
+    }
+    let dummy = std.Result<ReceiptMoveDone, EmitFault>.Ok { value: ReceiptMoveDone { len: 0u64, cas: blood.zero_hash(), renamed: false } }
+    let taken = std.mem.replace<std.Result<ReceiptMoveDone, EmitFault>>(mut moved[ji], dummy)
+    match taken {
+        std.Result.Ok { value } => value
+        std.Result.Err { error } => fail error
+    }
+}
+
+priv fn emit_receipt_obj_name(use_plain: bool, cc: CcIdentity, plain_cc: CcIdentity, hex: str) -> str {
+    if use_plain { emit_shard_obj_name(plain_cc, hex) } else { emit_shard_obj_name(cc, hex) }
+}
+
+/// Drain every slot of `answered` in index order into `(objects, receipts)`, or `None` if any
+/// slot is still empty or two shards share an `obj_name` with differing `(obj_len, obj_cas)`.
+/// Duplicate `obj_name`s with identical `(obj_len, obj_cas)` are canonicalized to their first path
+/// so `link_dedup_objects_for` (which deduplicates by full path) never links both a local and a
+/// shared host copy of the same object.
+priv fn emit_receipt_drain_answered(move answered: Vec<Option<(ObjReceipt, str)>>) -> Option<(Vec<str>, Vec<ObjReceipt>)> {
+    let n = answered.len()
+    let objects: Vec<str> = Vec.with_capacity(n)
+    let all_receipts: Vec<ObjReceipt> = Vec.with_capacity(n)
+    let canon: Map<str, (u64, blood.Hash, str)> = Map.new()
+    for slot in move answered {
+        let Option.Some { value: answered_one } = slot else { return Option.None }
+        let (r, obj_path) = move answered_one
+        let out_path: str = match canon.get_cloned(r.obj_name) {
+            .Some((clen, ccas, cpath)) => {
+                if clen != r.obj_len || !ccas.eq(r.obj_cas) { return Option.None }
+                cpath
+            }
+            .None => {
+                canon.insert(r.obj_name.clone(), (r.obj_len, r.obj_cas, obj_path.clone()))
+                obj_path
+            }
+        }
+        objects.push(out_path)
+        all_receipts.push(r)
+    }
+    Option.Some { value: (objects, all_receipts) }
+}
+
+/// Compiler identities, publish flags, and worker count for `emit_receipt_publish_batch`.
+@derive(Copy)
+priv struct ReceiptPublishPolicy {
+    priv cc: view CcIdentity
+    priv plain_cc: view CcIdentity
+    priv workers: u64
+    priv sanitized: bool
+    priv keep_evidence: bool
+    priv remarks: bool
+}
+
+/// Parallel shard inputs and compile-run lookup maps for `emit_receipt_publish_batch`.
+@derive(Copy)
+priv struct ReceiptPublishBatch {
+    priv units: view Vec<EmittedUnit>
+    priv kinds: view Vec<ShardKind>
+    priv specs: view Vec<Option<blood.Hash>>
+    priv obj_digests: view Map<str, (u64, blood.Hash)>
+    priv backing_paths: view Map<str, str>
+    priv host_paths: view Map<str, str>
+}
+
+/// Published glue-bundle index and landed keys for `emit_receipt_publish_batch`.
+@derive(Copy)
+priv struct ReceiptPublishGlue {
+    priv built_at: view Map<ShardBucket, u64>
+    priv glue_keys: view Vec<Option<blood.Hash>>
+    priv written_glue: view Set<blood.Hash>
+    priv host_written_glue: view Set<blood.Hash>
+}
+
+/// Move every distinct compiled object of `batch.units` from `scratch` into `objs_dir` once, then
+/// resolve each shard in input order (re-running a checked publish for a duplicate shard whose
+/// first owner fell back to a rewrite, moving `.opt.yaml` beside the published object when
+/// `policy.remarks` is set, and failing on a missing `batch.specs[k]` at its shard index).
+/// Publishes all eligible receipts together once every object stands and returns
+/// `(objects, fence_stubs, host_pending, pgo_notes)`: the receipts whose object, glue bundle and
+/// receipt landed and whose unit was rendered in-process, eligible for host-tier publish after
+/// the caller's post-compile fence when `want_host` is true (empty otherwise), plus every
+/// effective sealed note the moves copied or adopted, one per distinct object (empty when no
+/// unit compiled under PGO use).
+priv fn emit_receipt_publish_batch(
+    receipts: ObjectReceipts,
+    scratch: str,
+    objs_dir: str,
+    scope: blood.Hash,
+    policy: ReceiptPublishPolicy,
+    batch: ReceiptPublishBatch,
+    glue: ReceiptPublishGlue,
+    want_host: bool,
+) -> (Vec<str>, Vec<ObjReceipt>, Vec<ObjReceipt>, Vec<PgoNote>) needs { std.os.Libc } fails { EmitFault } {
+    let n = batch.units.len()
+    // One move per distinct object (the first shard naming its object), run together. Objects
+    // are told apart by name, so under a sanitizer an rt/entry object (`policy.plain_cc`) never
+    // shares a move with a sanitized function object of the same bytes, and a backing hit publishes
+    // under its own `b<hex>.o` backing key instead of the host `CcIdentity`-keyed `o<hex>.o`.
+    let job_of: Vec<u64> = Vec.with_capacity(n)
+    let job_first: Vec<u64> = []
+    let job_obj_name: Vec<str> = []
+    let moves: Vec<ReceiptObjMove> = []
+    let first_of = Map.with_capacity<str, u64>(n)
+    let dup_backed_src = Map.new<u64, str>()
+    for k: u64 in 0..n {
+        let Option.Some { value: spec_digest } = batch.specs[k] else {
+            job_of.push(0u64)
+            continue
+        }
+        let kind = batch.kinds[k]
+        let use_plain = policy.sanitized && emit_shard_uses_plain_cc(kind)
+        let unit_pgo = if use_plain { cc_is_pgo_use(policy.plain_cc) } else { cc_is_pgo_use(policy.cc) }
+        let local_name = emit_receipt_obj_name(use_plain, policy.cc, policy.plain_cc, batch.units[k].bytes_hex)
+        let backed_opt = batch.backing_paths.get_view(local_name)
+        let is_backed = backed_opt is Option.Some { .. }
+        let host_opt: Option<str> = if is_backed || policy.remarks {
+            .None
+        } else {
+            batch.host_paths.get_cloned(local_name)
+        }
+        let is_host = host_opt is Option.Some { .. }
+        let obj_name: str = match backed_opt {
+            Option.Some { value: bp } => {
+                let bn = link_obj_name(bp)
+                if !emit_obj_name_ok(bn) || !bn.starts_with("b") {
+                    fail EmitFault.BodyGap { item: batch.units[k].name.clone(), reason: "invalid backing object name" }
+                }
+                bn
+            }
+            Option.None => local_name.clone()
+        }
+        let pgo_key: Option<blood.Hash> = Option<blood.Hash>.None
+        let pgo_src = ""
+        let pgo_dst = ""
+        if unit_pgo {
+            if is_backed {
+                fail EmitFault.BodyGap { item: batch.units[k].name.clone(), reason: "backing object is not eligible under PGO use" }
+            }
+            let Option.Some { value: pk } = emit_pgo_obj_key(obj_name) else {
+                fail EmitFault.BodyGap { item: batch.units[k].name.clone(), reason: "invalid PGO object name" }
+            }
+            let pgo_name = blob_name(BlobKind.Pgo, pk)
+            pgo_key = Option.Some { value: pk }
+            if host_opt is .Some(hp) {
+                let parent = (try std.path.parent_in(std.path.host_flavor(), hp)).ok()
+                    ?? fail EmitFault.BodyGap {
+                        item: batch.units[k].name.clone(), reason: "invalid host object path",
+                    }
+                pgo_src = "$parent/$pgo_name"
+            } else {
+                pgo_src = "$scratch/$pgo_name"
+                pgo_dst = "$objs_dir/$pgo_name"
+            }
+        }
+        if first_of.lookup(obj_name) is Option.Some { value: ji } {
+            // Backed (`b*`) and unbacked (`o*`) names are disjoint, so duplicates agree on flags.
+            assert is_backed == moves[ji].readonly_src && is_host == moves[ji].in_host
+            if backed_opt is Option.Some { value: bp } {
+                if bp != moves[ji].src { dup_backed_src.insert(k, bp.to_owned()) }
+            }
+            job_of.push(ji)
+            continue
+        }
+        let ji = moves.len()
+        let known = if is_backed { Option<(u64, blood.Hash)>.None } else { batch.obj_digests.lookup(local_name) }
+        let (src, dst): (str, str) = match backed_opt {
+            .Some(bp) => (bp.to_owned(), "$objs_dir/$obj_name")
+            .None => match host_opt {
+                .Some(hp) => (hp.clone(), hp.clone())
+                .None => ("$scratch/$local_name", "$objs_dir/$obj_name")
+            }
+        }
+        job_obj_name.push(obj_name.clone())
+        first_of.insert(move obj_name, ji)
+        job_of.push(ji)
+        job_first.push(k)
+        moves.push(ReceiptObjMove {
+            kind, spec_digest, unit_name: batch.units[k].name.clone(), src, dst, known,
+            readonly_src: is_backed, in_host: is_host, pgo_key, pgo_src, pgo_dst,
+        })
+    }
+    let moved = emit_receipt_move_all(receipts, objs_dir, scope, moves, policy.keep_evidence, policy.workers)
+    let eff_pgo: Vec<Option<PgoNote>> = Vec.filled<Option<PgoNote>>(moves.len(), Option<PgoNote>.None)
+    let to_publish: Vec<ObjReceipt> = if policy.keep_evidence { Vec.with_capacity(n) } else { [] }
+    let to_publish_host_ok: Vec<bool> = if want_host { Vec.with_capacity(n) } else { [] }
+    let objects: Vec<str> = Vec.with_capacity(n)
+    let fence_stubs: Vec<ObjReceipt> = Vec.with_capacity(n)
+    for k: u64 in 0..n {
+        let kind = batch.kinds[k]
+        let Option.Some { value: spec_digest } = batch.specs[k] else {
+            fail EmitFault.BodyGap { item: batch.units[k].name.clone(), reason: "glue bucket out of range" }
+        }
+        // A later shard naming the same object shares what its first shard renamed; when that one
+        // fell back to a rewrite (`src` still in scratch), this shard runs its own checked publish.
+        // Backed names start with `b` and unbacked `emit_receipt_obj_name` values start with `o`,
+        // so `moves[ji].readonly_src`, `moves[ji].dst`, `moves[ji].src` (overridden by
+        // `dup_backed_src` only when a duplicate backed entry resolves a distinct full path to
+        // the same basename), and `job_obj_name[ji]` stay exact per job.
+        let ji = job_of[k]
+        let is_first = job_first[ji] == k
+        let is_backed = moves[ji].readonly_src
+        let obj_name = job_obj_name[ji].clone()
+        let dst = moves[ji].dst.clone()
+        let done = emit_receipt_move_answer(mut moved, ji)?
+        let got_len = done.len
+        let got_cas = done.cas
+        let renamed = done.renamed
+        let need_retry = !(is_first || renamed)
+        let src: str = if need_retry || policy.remarks {
+            match dup_backed_src.get_view(k) {
+                Option.Some { value: bp } => bp.to_owned()
+                Option.None => moves[ji].src.clone()
+            }
+        } else { "" }
+        let (obj_len, obj_cas) = if !need_retry {
+            if done.pgo is Option.Some { value: n } { eff_pgo[ji] = Option.Some { value: n } }
+            (got_len, got_cas)
+        } else {
+            let retry_known = if is_backed { Option<(u64, blood.Hash)>.None } else { batch.obj_digests.lookup(obj_name) }
+            let dest = ReceiptMoveDest { receipts, objs_dir, allow_receipt_fallback: policy.keep_evidence }
+            let shard = ReceiptMoveShard { spec_digest, kind, readonly_src: is_backed }
+            let retry_pgo: Option<(str, str, blood.Hash)> = match moves[ji].pgo_key {
+                Option.Some { value: pk } => Option.Some { value: (moves[ji].pgo_src.clone(), moves[ji].pgo_dst.clone(), pk) }
+                Option.None => Option.None
+            }
+            let again = emit_receipt_move_one_with(dest, scope, shard, batch.units[k].name, src, dst, retry_known, retry_pgo)?
+            let again_renamed = again.renamed
+            let again_len = again.len
+            let again_cas = again.cas
+            if again_renamed { moved[ji] = std.Result.Ok { value: ReceiptMoveDone { len: again_len, cas: again_cas, renamed: true } } }
+            eff_pgo[ji] = again.pgo
+            (again_len, again_cas)
+        }
+        // A remarks compile's optimization record lives beside its scratch object; scratch is
+        // deleted on the way out, so the record moves beside the published object with it. A
+        // remarks compile that wrote none is a broken build, never "no remarks".
+        // Two units with the same bytes share one object and one record: the first moved it.
+        if policy.remarks {
+            let yaml_moved = try { let _ = std.os.rename("$src.opt.yaml", "$dst.opt.yaml")?; true } catch { std.os.Errno { .. } => false }
+            if !yaml_moved && !emit_regular_file_present("$dst.opt.yaml", false) {
+                fail EmitFault.BodyGap { item: batch.units[k].name.clone(), reason: "optimization record missing after a remarks compile" }
+            }
+        }
+        let glue_blob = emit_receipt_shard_glue_key(kind, glue.built_at, glue.glue_keys)
+        let keep = policy.keep_evidence && emit_receipt_glue_landed(glue_blob, glue.written_glue)
+        let receipt = ObjReceipt {
+            scope, kind: obj_receipt_kind_tag(kind), bucket: obj_receipt_kind_bucket(kind),
+            spec_digest, name: batch.units[k].name.clone(), obj_name: move obj_name, obj_len, obj_cas, glue_blob,
+        }
+        fence_stubs.push(emit_receipt_fence_stub(receipt))
+        if keep {
+            if want_host {
+                let host_ok = moves[ji].in_host
+                    && batch.units[k].rendered_in_process
+                    && emit_receipt_glue_landed(glue_blob, glue.host_written_glue)
+                to_publish_host_ok.push(host_ok)
+            }
+            to_publish.push(move receipt)
+        }
+        objects.push(move dst)
+    }
+    // Every object stands before any receipt names it; the receipts then publish together.
+    let published = receipts.publish_many(to_publish.view_of())
+    let host_pending: Vec<ObjReceipt> = if want_host { Vec.with_capacity(to_publish.len()) } else { [] }
+    if want_host && policy.keep_evidence && !policy.remarks && !cc_is_profile(policy.cc) {
+        let i: u64 = 0u64
+        for r in move to_publish {
+            if i < published.len() && published[i] && i < to_publish_host_ok.len() && to_publish_host_ok[i] {
+                host_pending.push(r)
+            }
+            i += 1u64
+        }
+    }
+    let pub_pgo_notes: Vec<PgoNote> = Vec.with_capacity(eff_pgo.len())
+    for slot in move eff_pgo {
+        if slot is Option.Some { value: note } {
+            pub_pgo_notes.push(move note)
+        }
+    }
+    (objects, fence_stubs, host_pending, pub_pgo_notes)
+}
+
+/// Per-shard reuse (`emit_receipt_prepare_partial` / `emit_receipt_finish_partial`): ask every
+/// shard's receipt, lower only the missed function buckets, rebuild only the glue buckets whose
+/// bodies changed, render only the missed const/rt/entry units, and compile only those units in
+/// private scratch (reusing eligible `inp.backing_objs` and `inp.host_cache` when set).
+/// Answers `None` when receipts disagree with each other or with the glue pool, or when the
+/// pre-compile fence sees an invalidated hit, so the caller rebuilds cold; once the lowering
+/// corpus is released, a post-compile or post-publish fence failure fails closed with
+/// `EmitFault.BodyGap`.
+priv fn emit_receipt_host_cache(host_cache: Option<str>, objs_dir: str) -> Option<str> {
+    match host_cache {
+        Option.Some { value: dir } => emit_host_cache_guard(dir, emit_trim_slash(objs_dir))
+        Option.None => Option<str>.None
+    }
+}
+
+/// Whether `a` and `b_path` may refer to the same real directory (same device and file identity,
+/// never by path spelling): catches `/tmp/x` vs `/private/tmp/x`, `/a/./b` vs `/a/b`, case
+/// variants and trailing symlinks. Returns `false` only when `b_path` is empty, absent (`ENOENT`),
+/// or both directories open with distinct `FileId`s; fails closed (`true`) when an existing path
+/// cannot be compared (e.g. unavailable `FileId` or unexpected open/`fstat` error).
+priv fn emit_same_real_dir(a: std.os.DirFd, b_path: str) -> bool needs { std.os.Libc } {
+    if b_path == "" { return false }
+    let b: std.os.DirFd = try {
+        std.os.DirFd.open_dir(b_path)?
+    } catch {
+        std.os.Errno { code } => return code != std.os.ENOENT
+    }
+    defer std.os.DirFd.close_quiet(move b)
+    let sa: std.sys.CStat = (try a.borrow().fstat()).ok() ?? return true
+    let sb: std.sys.CStat = (try b.borrow().fstat()).ok() ?? return true
+    let Option.Some { value: ia } = std.sys.stat_meta(sa).file_id() else { return true }
+    let Option.Some { value: ib } = std.sys.stat_meta(sb).file_id() else { return true }
+    ia == ib
+}
+
+/// Outcome of probing a host object cache root and its `object_receipt` child in one pass.
+priv enum HostCacheProbe {
+    /// Disabled by configuration (or syntactically equal to `objs_dir`).
+    Disabled
+    /// Both root and `object_receipt` opened as real, distinct, readable and searchable directories.
+    Ready { dir: str, receipts: ObjectReceipts }
+    /// Root or `object_receipt` child is genuinely absent (`ENOENT`), preserving `.o`-only fallback
+    /// and writable creation.
+    Absent { dir: str }
+    /// Aliases `objs_dir`, or obstructed by a symlink, non-directory, or unreadable/non-searchable
+    /// (`0111`/`0444`) directory; callers suppress raw host reuse as well as receipts.
+    Rejected
+}
+
+/// Probes `host_cache` and its `object_receipt` child (opened pinned via `host_fd`, without
+/// following symlinks, and verified searchable on POSIX) in one pass so partial lookup never
+/// re-probes and cannot race a concurrent `chmod`.
+priv fn emit_host_cache_probe(host_cache: Option<str>, objs_dir: str) -> HostCacheProbe needs { std.os.Libc } {
+    let Option.Some { value: host_dir } = emit_receipt_host_cache(host_cache, objs_dir) else {
+        return HostCacheProbe.Disabled
+    }
+    let host_fd: std.os.DirFd = try {
+        emit_open_real_dir(host_dir)?
+    } catch {
+        err => return if err is EmitFault.StoreIo { code, .. } && code == std.os.ENOENT {
+            HostCacheProbe.Absent { dir: host_dir }
+        } else {
+            HostCacheProbe.Rejected
+        }
+    }
+    defer std.os.DirFd.close_quiet(move host_fd)
+    if emit_same_real_dir(host_fd, objs_dir) { return HostCacheProbe.Rejected }
+    let rfd: std.os.DirFd = try {
+        host_fd.open_dir_at_nofollow(OBJ_RECEIPT_LEAF)?
+    } catch {
+        std.os.Errno { code } => return if code == std.os.ENOENT {
+            HostCacheProbe.Absent { dir: host_dir }
+        } else {
+            HostCacheProbe.Rejected
+        }
+    }
+    defer std.os.DirFd.close_quiet(move rfd)
+    let rst: std.sys.CStat = (try rfd.borrow().fstat()).ok() ?? return HostCacheProbe.Rejected
+    if !(std.sys.stat_meta(rst).kind is std.sys.FileKind.Dir) { return HostCacheProbe.Rejected }
+    // Verify directory search (+x) permission: on POSIX a `0444` dir opens `O_RDONLY | O_DIRECTORY`
+    // yet rejects every entry lookup with `EACCES`.
+    let searchable: bool = try {
+        let _ = rfd.fstatat(".probe", std.os.AT_SYMLINK_NOFOLLOW)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.ENOENT
+    }
+    if !searchable { return HostCacheProbe.Rejected }
+    let hr = ObjectReceipts.at(host_dir)
+    HostCacheProbe.Ready { dir: host_dir, receipts: hr }
+}
+
+/// Like [[emit_receipt_host_cache]], sharing [[emit_host_cache_probe]] so rejected roots and
+/// inaccessible/obstructed `object_receipt` directories suppress raw host reuse too.
+priv fn emit_receipt_host_cache_real(host_cache: Option<str>, objs_dir: str) -> Option<str> needs { std.os.Libc } {
+    match emit_host_cache_probe(host_cache, objs_dir) {
+        HostCacheProbe.Ready { dir, .. } => Option<str>.Some { value: dir }
+        HostCacheProbe.Absent { dir } => Option<str>.Some { value: dir }
+        HostCacheProbe.Disabled | HostCacheProbe.Rejected => Option<str>.None
+    }
+}
+
+/// Ensure `path` is a real directory (creating it when absent), answering whether it now stands.
+priv fn emit_receipt_ensure_real_dir_ok(path: str) -> bool needs { std.os.Libc } {
+    let fd: std.os.DirFd = (try emit_ensure_real_dir(path)).ok() ?? return false
+    std.os.DirFd.close_quiet(move fd)
+    true
+}
+
+/// The open host object cache and its receipt directory, both verified real directories
+/// (never symlinks, files or missing), or `Option.None` when disabled, bypassed, aliasing the
+/// build's own `objs_dir` by real directory identity, or not yet existing. Used for host-tier
+/// receipt lookup only.
+priv fn emit_host_receipts_open(host_cache: Option<str>, objs_dir: str, bypass: bool) -> Option<(str, ObjectReceipts)> needs { std.os.Libc } {
+    if bypass { return Option<(str, ObjectReceipts)>.None }
+    match emit_host_cache_probe(host_cache, objs_dir) {
+        HostCacheProbe.Ready { dir, receipts } => Option.Some { value: (dir, receipts) }
+        HostCacheProbe.Disabled | HostCacheProbe.Absent { .. } | HostCacheProbe.Rejected => Option<(str, ObjectReceipts)>.None
+    }
+}
+
+/// The host object cache and its receipt directory, creating missing directories with mode `0700`
+/// via [[blood.drive_core.ensure_cache_dir]], or `Option.None` when disabled, aliasing `objs_dir`
+/// by real directory identity, owned by another user, group- or other-writable, or obstructed by
+/// a symlink or file at either level. Used for host-tier receipt publish only.
+priv fn emit_host_receipts_ensure(host_dir: str, objs_dir: str) -> Option<ObjectReceipts> needs { std.os.Libc } {
+    (try blood.drive_core.ensure_cache_dir(host_dir)).ok() ?? return .None
+    let host_fd: std.os.DirFd = (try emit_ensure_real_dir(host_dir)).ok() ?? return Option<ObjectReceipts>.None
+    if emit_same_real_dir(host_fd, objs_dir) {
+        std.os.DirFd.close_quiet(move host_fd)
+        return Option<ObjectReceipts>.None
+    }
+    std.os.DirFd.close_quiet(move host_fd)
+    let hr = ObjectReceipts.at(host_dir)
+    (try blood.drive_core.ensure_cache_dir(hr.dir)).ok() ?? return .None
+    let rcpt_fd: std.os.DirFd = (try emit_ensure_real_dir(hr.dir)).ok() ?? return Option<ObjectReceipts>.None
+    std.os.DirFd.close_quiet(move rcpt_fd)
+    Option.Some { value: hr }
+}
+
+/// Publish read-only (`.k2r`, `EMIT_HOST_BLOB_MODE`) receipts into `host_dir/object_receipt` for
+/// eligible `o*` entries of `scope` whose `.o` (plus `.pgo` under `pgo_use` and `.k2g` when named)
+/// were already direct-published into `host_dir`. Never copies blobs from `objs_dir`. Creates
+/// `host_dir/object_receipt` lazily on the first eligible entry, skips entries whose host blob or
+/// companion note is absent/invalid or whose duplicate `obj_name` disagrees on `(len, cas)`, and
+/// does nothing when `host_dir == ""` or aliases `objs_dir`.
+priv fn emit_receipt_publish_host(
+    objs_dir: str,
+    host_dir: str,
+    scope: blood.Hash,
+    pgo_use: bool,
+    move rs: Vec<ObjReceipt>,
+) needs { std.os.Libc } {
+    if host_dir == "" || rs.len() == 0u64 { return }
+    let .Some(eff_host) = emit_host_cache_guard(host_dir, emit_trim_slash(objs_dir)) else { return }
+    let pub_objs: Map<str, (u64, blood.Hash)> = Map.new()
+    let pub_glues = Set.new<blood.Hash>()
+    let ready_rs: Vec<ObjReceipt> = []
+    let host_rcpts = ObjectReceipts.at(eff_host)
+    let have_host = false
+    for r in move rs {
+        if !r.scope.eq(scope) || r.obj_len == 0u64
+            || !r.obj_name.starts_with("o") || !emit_obj_name_ok(r.obj_name) { continue }
+        if pgo_use && emit_pgo_obj_key(r.obj_name) is .None { continue }
+        if !have_host {
+            let .Some(hr) = emit_host_receipts_ensure(eff_host, objs_dir) else { return }
+            host_rcpts = hr
+            have_host = true
+        }
+        match pub_objs.get_view(r.obj_name) {
+            .Some(prev) => {
+                if prev.0 != r.obj_len || !prev.1.eq(r.obj_cas) { continue }
+            }
+            .None => {
+                if pgo_use {
+                    let .Some(pk) = emit_pgo_obj_key(r.obj_name) else { continue }
+                    let pgo_path = blob_path(eff_host, BlobKind.Pgo, pk)
+                    if emit_pgo_note_read(pgo_path, pk) is .None { continue }
+                }
+                if !emit_host_obj_len_ok("$eff_host/${r.obj_name}", r.obj_len) { continue }
+                pub_objs.insert_str_view(r.obj_name, (r.obj_len, r.obj_cas))
+            }
+        }
+        if r.glue_blob is .Some(gk) && !pub_glues.contains(gk) {
+            if obj_receipt_glue_read_frame(host_rcpts, gk, .Host) is .None {
+                continue
+            }
+            let _ = pub_glues.insert(gk)
+        }
+        ready_rs.push(r)
+    }
+    if ready_rs.len() > 0u64 {
+        let _ = obj_receipt_publish_many_mode(host_rcpts, ready_rs.view_of(), EMIT_HOST_BLOB_MODE)
+    }
+}

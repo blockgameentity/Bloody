@@ -1,0 +1,704 @@
+/// Tests for `proto.lock` sealing/tamper detection and layered breaking-change rules.
+namespace proto.gen
+
+priv fn lock_of(move sources: Vec<SourceFile>, options: EmitProtoOptions) -> ProtoLock {
+    let res: SchemaResult = build_schema(move sources)
+    assert res.diagnostics.len() == 0
+    let .Some(s) = res.schema else { assert false; return ProtoLock { version: 0, digest: "", files: [] } }
+    build_lock(s, options)
+}
+
+priv fn has_code(changes: Vec<BreakingChange>, want: BreakingCode) -> bool {
+    for c in changes {
+        if c.code == want { return true }
+    }
+    false
+}
+
+test "proto.lock round-trips deterministically and fails closed on tampering or wrong version" {
+    let a: str = "syntax = \"proto3\";\npackage acme.v1;\nmessage User { string name = 2; uint64 id = 1; reserved 9, 100 to max; reserved \"old\"; }\n"
+    let b: str = "syntax = \"proto3\";\npackage acme.v1;\nmessage User { uint64 id = 1; string name = 2; reserved \"old\"; reserved 100 to max, 9; }\n"
+    let la: ProtoLock = lock_of([SourceFile { path: "u.proto", source: a }], EmitProtoOptions {})
+    let lb: ProtoLock = lock_of([SourceFile { path: "u.proto", source: b }], EmitProtoOptions {})
+    assert la == lb
+    assert la.digest.len() == 64
+
+    let text: str = render_lock(la)
+    assert text.ends_with("\n")
+    let parsed: ProtoLock = parse_lock(text)?
+    assert parsed == la
+    // `to max` normalized to PROTO_MESSAGE_MAX_TAG.
+    assert parsed.files[0].messages[0].reserved_ranges[1] == LockRange { start: 100, end: PROTO_MESSAGE_MAX_TAG }
+
+    // Tampered body fails digest check.
+    let tampered: str = text.replace("\"name\": \"User\"", "\"name\": \"Account\"")
+    assert try { let _ = parse_lock(tampered)?; false } catch { LockError { message } => message.contains("digest mismatch") }
+
+    // Unsupported version fails closed.
+    let bad_ver: str = text.replace("\"version\": 1", "\"version\": 99")
+    assert try { let _ = parse_lock(bad_ver)?; false } catch { LockError { message } => message.contains("unsupported lock version") }
+}
+
+test "check_breaking allows safe additive changes and wire-compatible integer widening" {
+    let base: ProtoLock = lock_of([SourceFile {
+        path: "u.proto",
+        source: "syntax = \"proto3\";\npackage acme.v1;\nenum Role { ROLE_UNSPECIFIED = 0; ROLE_USER = 1; }\nmessage User { int32 id = 1; fixed32 crc = 2; Role role = 3; }\nservice Users { rpc Get(User) returns (User); }\n",
+    }], EmitProtoOptions {})
+    let next: ProtoLock = lock_of([SourceFile {
+        path: "u.proto",
+        source: "syntax = \"proto3\";\npackage acme.v1;\nenum Role { ROLE_UNSPECIFIED = 0; ROLE_USER = 1; ROLE_ADMIN = 2; }\nmessage User { int64 id = 1; sfixed32 crc = 2; Role role = 3; optional string bio = 4; }\nservice Users { rpc Get(User) returns (User); rpc List(User) returns (User); }\n",
+    }], EmitProtoOptions {})
+    // int32 -> int64 and fixed32 -> sfixed32 are wire-compatible; int32 -> int64 breaks ProtoJSON
+    // (number vs quoted string); both break generated APIs under PACKAGE/FILE.
+    assert check_breaking(base, next, .Wire).len() == 0
+    assert check_breaking(base, next, .WireJson).len() == 1
+    assert has_code(check_breaking(base, next, .WireJson), .FieldTypeIncompatible)
+    assert check_breaking(base, next, .Package).len() == 2
+    assert check_breaking(base, next, .File).len() == 2
+
+    // Pure additive changes with unchanged types pass every tier.
+    let additive: ProtoLock = lock_of([SourceFile {
+        path: "u.proto",
+        source: "syntax = \"proto3\";\npackage acme.v1;\nenum Role { ROLE_UNSPECIFIED = 0; ROLE_USER = 1; ROLE_ADMIN = 2; }\nmessage User { int32 id = 1; fixed32 crc = 2; Role role = 3; optional string bio = 4; }\nservice Users { rpc Get(User) returns (User); rpc List(User) returns (User); }\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(base, additive, .File).len() == 0
+}
+
+test "check_breaking catches wire, reserved, oneof, presence, enum, RPC, and tier-specific breaks" {
+    let base: ProtoLock = lock_of([SourceFile {
+        path: "a.proto",
+        source: "syntax = \"proto3\";\npackage acme.v1;\nenum State { STATE_UNSPECIFIED = 0; STATE_OK = 1; STATE_OLD = 2; reserved 7; }\nmessage M {\n  int32 count = 1;\n  string title = 2;\n  string body = 3;\n  string extra = 4;\n  repeated int32 tags = 5;\n  oneof pick { string left = 6; }\n  map<string, int32> meta = 8;\n  reserved 9;\n  reserved \"gone\";\n}\nmessage Other {}\nservice Api { rpc Call(M) returns (M); }\n",
+    }], EmitProtoOptions {})
+
+    let next_clean: ProtoLock = lock_of([SourceFile {
+        path: "a.proto",
+        source: "syntax = \"proto3\";\npackage acme.v1;\nenum State { STATE_NONE = 0; STATE_DONE = 1; reserved 7; }\nmessage M {\n  sint32 count = 1;\n  bytes title = 2;\n  optional string body = 3;\n  repeated int32 tags = 5 [packed = false];\n  string left = 6;\n  map<string, sint32> meta = 8;\n  string reused = 9;\n  string gone = 10;\n  reserved 4;\n}\nmessage Other {}\nservice Api { rpc Call(stream M) returns (Other); }\n",
+    }], EmitProtoOptions {})
+
+    let w_changes: Vec<BreakingChange> = check_breaking(base, next_clean, .Wire)
+    assert has_code(w_changes, .FieldTypeIncompatible)
+    assert has_code(w_changes, .FieldPresenceChanged)
+    assert has_code(w_changes, .FieldPackedChanged)
+    assert has_code(w_changes, .FieldOneofChanged)
+    assert has_code(w_changes, .ReservedNumberReused)
+    assert has_code(w_changes, .ReservedRangeRemoved)
+    assert !has_code(w_changes, .FieldRemovedWithoutReserve) // #4 was reserved!
+    assert has_code(w_changes, .EnumZeroValueChanged)
+    assert has_code(w_changes, .EnumValueRemovedWithoutReserve) // STATE_OLD = 2 unreserved
+    assert has_code(w_changes, .MethodSignatureChanged)
+    assert has_code(w_changes, .MethodStreamingChanged)
+    assert !has_code(w_changes, .ReservedNameReused) // WireJson+
+    assert !has_code(w_changes, .EnumValueNameChanged) // WireJson+
+
+    let wj_changes: Vec<BreakingChange> = check_breaking(base, next_clean, .WireJson)
+    assert has_code(wj_changes, .ReservedNameReused)
+    assert has_code(wj_changes, .EnumValueNameChanged)
+    assert !has_code(wj_changes, .FieldDeleted) // Package+
+
+    let pkg_changes: Vec<BreakingChange> = check_breaking(base, next_clean, .Package)
+    assert has_code(pkg_changes, .FieldDeleted)
+    assert has_code(pkg_changes, .EnumValueDeleted)
+    assert has_code(pkg_changes, .ReservedNameRemoved)
+    assert render_breaking(pkg_changes).contains("help: ")
+
+    // Moving a message between files in the same package passes PACKAGE, fails FILE.
+    let mv_base: ProtoLock = lock_of([SourceFile { path: "a.proto", source: "syntax = \"proto3\";\npackage p;\nmessage A { int32 x = 1; }\nmessage B { int32 y = 1; }\n" }], EmitProtoOptions {})
+    let mv_next: ProtoLock = lock_of([
+        SourceFile { path: "a.proto", source: "syntax = \"proto3\";\npackage p;\nmessage A { int32 x = 1; }\n" },
+        SourceFile { path: "b.proto", source: "syntax = \"proto3\";\npackage p;\nmessage B { int32 y = 1; }\n" },
+    ], EmitProtoOptions {})
+    assert check_breaking(mv_base, mv_next, .Package).len() == 0
+    assert has_code(check_breaking(mv_base, mv_next, .File), .FileMovedType)
+
+    // Field rename: allowed in WIRE, rejected in WIRE_JSON (json_name changed) and PACKAGE (name changed).
+    let rn_base: ProtoLock = lock_of([SourceFile { path: "r.proto", source: "syntax = \"proto3\";\npackage p;\nmessage R { string old_name = 1; }\n" }], EmitProtoOptions {})
+    let rn_next: ProtoLock = lock_of([SourceFile { path: "r.proto", source: "syntax = \"proto3\";\npackage p;\nmessage R { string new_name = 1; }\n" }], EmitProtoOptions {})
+    assert check_breaking(rn_base, rn_next, .Wire).len() == 0
+    assert has_code(check_breaking(rn_base, rn_next, .WireJson), .FieldJsonNameChanged)
+    assert has_code(check_breaking(rn_base, rn_next, .Package), .FieldNameChanged)
+}
+
+test "check_breaking handles allow_alias zero values, additions, renames, and removals" {
+    let aliased_zero: ProtoLock = lock_of([SourceFile {
+        path: "e.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum E { option allow_alias = true; ZERO = 0; NONE = 0; FOO = 1; BAR = 1; }\n",
+    }], EmitProtoOptions {})
+    // Identical aliased schema (including aliased zero value) reports zero breaks at every tier.
+    assert check_breaking(aliased_zero, aliased_zero, .File).len() == 0
+
+    // Adding a new alias is compatible.
+    let added: ProtoLock = lock_of([SourceFile {
+        path: "e.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum E { option allow_alias = true; ZERO = 0; NONE = 0; FOO = 1; BAR = 1; EXTRA = 1; }\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(aliased_zero, added, .File).len() == 0
+
+    // Reordering the primary zero value breaks EnumZeroValueChanged even when both names remain.
+    let reordered: ProtoLock = lock_of([SourceFile {
+        path: "e.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum E { option allow_alias = true; NONE = 0; ZERO = 0; FOO = 1; BAR = 1; }\n",
+    }], EmitProtoOptions {})
+    assert has_code(check_breaking(aliased_zero, reordered, .Wire), .EnumZeroValueChanged)
+
+    // Removing alias BAR or renaming FOO -> BAZ while allow_alias = true still fails WIRE_JSON.
+    let renamed: ProtoLock = lock_of([SourceFile {
+        path: "e.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum E { option allow_alias = true; ZERO = 0; NONE = 0; BAZ = 1; }\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(aliased_zero, renamed, .Wire).len() == 0
+    assert check_breaking(aliased_zero, renamed, .WireJson).len() == 2
+    assert has_code(check_breaking(aliased_zero, renamed, .WireJson), .EnumValueNameChanged)
+}
+
+test "check_breaking enforces distinct WIRE, WIRE_JSON, and PACKAGE/FILE type compatibility incl. maps and enums" {
+    let base: ProtoLock = lock_of([SourceFile {
+        path: "t.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum A { A_UNSPECIFIED = 0; A_ONE = 1; }\nenum B { B_UNSPECIFIED = 0; B_ONE = 1; }\nmessage M {\n  bool flag = 1;\n  int32 count = 2;\n  sint32 delta = 3;\n  A kind = 4;\n  map<bool, string> by_flag = 5;\n  map<string, int32> scores = 6;\n  map<string, A> by_name = 7;\n}\n",
+    }], EmitProtoOptions {})
+
+    // bool -> int32: passes WIRE, fails WIRE_JSON / PACKAGE / FILE.
+    let bool_to_i32: ProtoLock = lock_of([SourceFile {
+        path: "t.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum A { A_UNSPECIFIED = 0; A_ONE = 1; }\nenum B { B_UNSPECIFIED = 0; B_ONE = 1; }\nmessage M {\n  int32 flag = 1;\n  int32 count = 2;\n  sint32 delta = 3;\n  A kind = 4;\n  map<bool, string> by_flag = 5;\n  map<string, int32> scores = 6;\n  map<string, A> by_name = 7;\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(base, bool_to_i32, .Wire).len() == 0
+    assert has_code(check_breaking(base, bool_to_i32, .WireJson), .FieldTypeIncompatible)
+    assert has_code(check_breaking(base, bool_to_i32, .Package), .FieldTypeIncompatible)
+    assert has_code(check_breaking(base, bool_to_i32, .File), .FieldTypeIncompatible)
+
+    // int32 -> uint32: passes WIRE and WIRE_JSON, fails PACKAGE / FILE.
+    let i32_to_u32: ProtoLock = lock_of([SourceFile {
+        path: "t.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum A { A_UNSPECIFIED = 0; A_ONE = 1; }\nenum B { B_UNSPECIFIED = 0; B_ONE = 1; }\nmessage M {\n  bool flag = 1;\n  uint32 count = 2;\n  sint32 delta = 3;\n  A kind = 4;\n  map<bool, string> by_flag = 5;\n  map<string, int32> scores = 6;\n  map<string, A> by_name = 7;\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(base, i32_to_u32, .WireJson).len() == 0
+    assert has_code(check_breaking(base, i32_to_u32, .Package), .FieldTypeIncompatible)
+    assert has_code(check_breaking(base, i32_to_u32, .File), .FieldTypeIncompatible)
+
+    // sint32 -> sint64: passes WIRE, fails WIRE_JSON / FILE.
+    let s32_to_s64: ProtoLock = lock_of([SourceFile {
+        path: "t.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum A { A_UNSPECIFIED = 0; A_ONE = 1; }\nenum B { B_UNSPECIFIED = 0; B_ONE = 1; }\nmessage M {\n  bool flag = 1;\n  int32 count = 2;\n  sint64 delta = 3;\n  A kind = 4;\n  map<bool, string> by_flag = 5;\n  map<string, int32> scores = 6;\n  map<string, A> by_name = 7;\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(base, s32_to_s64, .Wire).len() == 0
+    assert has_code(check_breaking(base, s32_to_s64, .WireJson), .FieldTypeIncompatible)
+
+    // Unrelated enum swap (A -> B) and map key/value changes.
+    let swap_enum: ProtoLock = lock_of([SourceFile {
+        path: "t.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum A { A_UNSPECIFIED = 0; A_ONE = 1; }\nenum B { B_UNSPECIFIED = 0; B_ONE = 1; }\nmessage M {\n  bool flag = 1;\n  int32 count = 2;\n  sint32 delta = 3;\n  B kind = 4;\n  map<bool, string> by_flag = 5;\n  map<string, int32> scores = 6;\n  map<string, B> by_name = 7;\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(base, swap_enum, .Wire).len() == 2
+    assert check_breaking(base, swap_enum, .WireJson).len() == 2
+    assert check_breaking(base, swap_enum, .File).len() == 2
+
+    let map_changes: ProtoLock = lock_of([SourceFile {
+        path: "t.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum A { A_UNSPECIFIED = 0; A_ONE = 1; }\nenum B { B_UNSPECIFIED = 0; B_ONE = 1; }\nmessage M {\n  bool flag = 1;\n  int32 count = 2;\n  sint32 delta = 3;\n  A kind = 4;\n  map<int32, string> by_flag = 5;\n  map<string, int64> scores = 6;\n  map<string, A> by_name = 7;\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(base, map_changes, .Wire).len() == 0
+    assert check_breaking(base, map_changes, .WireJson).len() == 2
+    assert check_breaking(base, map_changes, .File).len() == 2
+}
+
+test "proto.lock preserves explicit json_name overrides across source, descriptors, and breaking checks" {
+    let src1: str = "syntax = \"proto3\";\npackage p;\nmessage M {\n  string user_id = 1 [json_name = \"uid\"];\n  string note = 2 [json_name = \"a\" \"b\"];\n  string blank = 3 [json_name = \"\"];\n  map<string, int32> meta = 4 [json_name = \"customMeta\"];\n  oneof pick { string left_side = 5 [json_name = \"L\"]; }\n  string plain_name = 6;\n}\n"
+    let built1: SchemaResult = build_schema([SourceFile { path: "j.proto", source: src1.clone() }])
+    assert built1.diagnostics.len() == 0
+    let .Some(s1) = built1.schema else { assert false; return }
+    let l1: ProtoLock = build_lock(s1, EmitProtoOptions {})
+    let fs = l1.files[0].messages[0].fields
+    assert fs[0].json_name == "uid"
+    assert fs[1].json_name == "ab"
+    assert fs[2].json_name == ""
+    assert fs[3].json_name == "customMeta"
+    assert fs[4].json_name == "L"
+    assert fs[5].json_name == "plainName"
+    assert parse_lock(render_lock(l1))? == l1
+
+    // Descriptor round-trip preserves explicit overrides including empty string.
+    let fds: Vec<u8> = encode_descriptor_set(s1, EmitProtoOptions {})
+    let built_d: SchemaResult = build_schema_from_descriptor(fds.view_of())
+    assert built_d.diagnostics.len() == 0
+    let .Some(sd) = built_d.schema else { assert false; return }
+    assert build_lock(sd, EmitProtoOptions {}) == l1
+
+    // emit_proto emits json_name only when overridden, and re-parses to the same lock.
+    let emitted: str = emit_proto(s1.files[0])
+    assert emitted.contains("json_name = \"uid\"") && emitted.contains("json_name = \"customMeta\"")
+    assert emitted.contains("json_name = \"\"") && !emitted.contains("plainName")
+
+    // Changing only json_name passes WIRE and fails WIRE_JSON.
+    let src_changed_jn: str = src1.replace("json_name = \"uid\"", "json_name = \"userId\"")
+    let l_changed: ProtoLock = lock_of([SourceFile { path: "j.proto", source: src_changed_jn }], EmitProtoOptions {})
+    assert check_breaking(l1, l_changed, .Wire).len() == 0
+    assert has_code(check_breaking(l1, l_changed, .WireJson), .FieldJsonNameChanged)
+
+    // Renaming field while keeping the same explicit json_name passes WIRE_JSON and fails PACKAGE.
+    let src_renamed: str = src1.replace("string user_id = 1", "string account_id = 1")
+    let l_renamed: ProtoLock = lock_of([SourceFile { path: "j.proto", source: src_renamed }], EmitProtoOptions {})
+    assert check_breaking(l1, l_renamed, .WireJson).len() == 0
+    assert has_code(check_breaking(l1, l_renamed, .Package), .FieldNameChanged)
+
+    // Matching explicit override equals derived default.
+    let src_default_explicit: str = src1.replace("string plain_name = 6;", "string plain_name = 6 [json_name = \"plainName\"];")
+    let l_def: ProtoLock = lock_of([SourceFile { path: "j.proto", source: src_default_explicit }], EmitProtoOptions {})
+    assert check_breaking(l1, l_def, .File).len() == 0
+
+    // Invalid json_name option value fails parse.
+    let bad1: SchemaResult = build_schema([SourceFile { path: "b.proto", source: "syntax = \"proto3\";\npackage p;\nmessage M { string x = 1 [json_name = 123]; }\n" }])
+    assert bad1.schema is .None && bad1.diagnostics.len() > 0
+    let bad2: SchemaResult = build_schema([SourceFile { path: "b.proto", source: "syntax = \"proto3\";\npackage p;\nmessage M { string x = 1 [json_name = \"a\" 123]; }\n" }])
+    assert bad2.schema is .None && bad2.diagnostics.len() > 0
+}
+
+test "check_breaking enforces WIRE_JSON name reservations, JSON-name reuse, moved enum names, and prepended aliases" {
+    // 1. Removing `string title = 1` with only `reserved 1;` passes WIRE, fails WIRE_JSON.
+    let f_base: ProtoLock = lock_of([SourceFile {
+        path: "f.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  string title = 1;\n  string user_title = 2;\n  string custom_col = 3 [json_name = \"cCol\"];\n}\n",
+    }], EmitProtoOptions {})
+    let f_num_only: ProtoLock = lock_of([SourceFile {
+        path: "f.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved 1, 2, 3;\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(f_base, f_num_only, .Wire).len() == 0
+    assert has_code(check_breaking(f_base, f_num_only, .WireJson), .FieldRemovedWithoutNameReserve)
+
+    // Reserving proto name + explicit JSON name passes WIRE_JSON, still fails PACKAGE (FieldDeleted).
+    let f_reserved_ok: ProtoLock = lock_of([SourceFile {
+        path: "f.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved 1, 2, 3;\n  reserved \"title\", \"user_title\", \"custom_col\", \"cCol\";\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(f_base, f_reserved_ok, .WireJson).len() == 0
+    assert has_code(check_breaking(f_base, f_reserved_ok, .Package), .FieldDeleted)
+
+    // Reserving only proto name (omitting explicit json_name "cCol") fails WIRE_JSON.
+    let f_miss_explicit: ProtoLock = lock_of([SourceFile {
+        path: "f.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved 1, 2, 3;\n  reserved \"title\", \"user_title\", \"custom_col\";\n}\n",
+    }], EmitProtoOptions {})
+    assert has_code(check_breaking(f_base, f_miss_explicit, .WireJson), .FieldRemovedWithoutNameReserve)
+
+    // Removing a field whose explicit json_name is empty ("") or not a valid proto identifier
+    // fails closed under WIRE_JSON because it cannot be reserved in .proto.
+    let f_unres_base: ProtoLock = lock_of([SourceFile {
+        path: "u.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  string blank = 1 [json_name = \"\"];\n  string dashed = 2 [json_name = \"a-b\"];\n}\n",
+    }], EmitProtoOptions {})
+    let f_unres_rm: ProtoLock = lock_of([SourceFile {
+        path: "u.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved 1, 2;\n  reserved \"blank\", \"dashed\";\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(f_unres_base, f_unres_rm, .Wire).len() == 0
+    assert check_breaking(f_unres_base, f_unres_rm, .WireJson).len() == 2
+    assert has_code(check_breaking(f_unres_base, f_unres_rm, .WireJson), .FieldRemovedWithoutNameReserve)
+
+    // Reusing a removed field's JSON name at a new field number (same step or next step) fails WIRE_JSON.
+    let f_reuse_same: ProtoLock = lock_of([SourceFile {
+        path: "f.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved 1, 2, 3;\n  reserved \"title\", \"user_title\", \"custom_col\", \"cCol\";\n  int32 other = 4 [json_name = \"userTitle\"];\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(f_base, f_reuse_same, .Wire).len() == 0
+    assert has_code(check_breaking(f_base, f_reuse_same, .WireJson), .ReservedNameReused)
+    // Next step from f_reserved_ok also catches reusing reserved name's derived camelCase or explicit json_name.
+    assert has_code(check_breaking(f_reserved_ok, f_reuse_same, .WireJson), .ReservedNameReused)
+
+    // Dropping a previously reserved name fails WIRE_JSON.
+    let f_drop_res: ProtoLock = lock_of([SourceFile {
+        path: "f.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved 1, 2, 3;\n  reserved \"user_title\", \"custom_col\", \"cCol\";\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(f_reserved_ok, f_drop_res, .Wire).len() == 0
+    assert has_code(check_breaking(f_reserved_ok, f_drop_res, .WireJson), .ReservedNameRemoved)
+
+    // 2. Enum: OK = 1 -> OK = 2; reserved 1; passes WIRE, fails WIRE_JSON (EnumValueNameChanged).
+    let e_base: ProtoLock = lock_of([SourceFile {
+        path: "e.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum S { S_UNSPECIFIED = 0; OK = 1; }\n",
+    }], EmitProtoOptions {})
+    let e_moved: ProtoLock = lock_of([SourceFile {
+        path: "e.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum S { S_UNSPECIFIED = 0; OK = 2; reserved 1; }\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(e_base, e_moved, .Wire).len() == 0
+    assert has_code(check_breaking(e_base, e_moved, .WireJson), .EnumValueNameChanged)
+
+    // Removing OK with only `reserved 1;` fails WIRE_JSON; adding `reserved "OK";` passes WIRE_JSON.
+    let e_num_only: ProtoLock = lock_of([SourceFile {
+        path: "e.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum S { S_UNSPECIFIED = 0; reserved 1; }\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(e_base, e_num_only, .Wire).len() == 0
+    assert has_code(check_breaking(e_base, e_num_only, .WireJson), .EnumValueRemovedWithoutNameReserve)
+    let e_both_res: ProtoLock = lock_of([SourceFile {
+        path: "e.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum S { S_UNSPECIFIED = 0; reserved 1; reserved \"OK\"; }\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(e_base, e_both_res, .WireJson).len() == 0
+    assert has_code(check_breaking(e_base, e_both_res, .Package), .EnumValueDeleted)
+
+    // 3. Inserting a new primary alias ahead of OK = 1 fails WIRE_JSON; appending after OK = 1 passes.
+    let e_prepend: ProtoLock = lock_of([SourceFile {
+        path: "e.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum S { option allow_alias = true; S_UNSPECIFIED = 0; SUCCESS = 1; OK = 1; }\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(e_base, e_prepend, .Wire).len() == 0
+    assert has_code(check_breaking(e_base, e_prepend, .WireJson), .EnumValueNameChanged)
+    let e_append: ProtoLock = lock_of([SourceFile {
+        path: "e.proto",
+        source: "syntax = \"proto3\";\npackage p;\nenum S { option allow_alias = true; S_UNSPECIFIED = 0; OK = 1; SUCCESS = 1; }\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(e_base, e_append, .File).len() == 0
+}
+
+test "check_breaking is reflexive on camelCase-colliding reserved names and catches renamed proto-name reuse" {
+    // Valid baseline where a live field's JSON name matches a reserved name's camelCase passes against itself.
+    let base: ProtoLock = lock_of([SourceFile {
+        path: "r.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved \"foo_bar\", \"userId\";\n  string fooBar = 1;\n  string user_id = 2;\n  string foo = 3 [json_name = \"x\"];\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(base, base, .WireJson).len() == 0
+    assert check_breaking(base, base, .File).len() == 0
+
+    // Adding a NEW field whose JSON name collides with the pre-existing reserved name still fails WIRE_JSON.
+    // Construct this lock directly: the schema builder now rejects duplicate JSON names.
+    let add_dup = base.clone()
+    add_dup.files[0].messages[0].fields.push(LockField {
+        name: "sneak", number: 4, type_name: "int32", label: "singular", json_name: "fooBar",
+    })
+    assert has_code(check_breaking(base, add_dup, .WireJson), .ReservedNameReused)
+
+    // Renaming `foo = 3 [json_name = "x"]` to `bar = 3 [json_name = "x"]` and reassigning `foo` to
+    // another field number (either as proto name or json_name) fails WIRE_JSON.
+    let reassign_name: ProtoLock = lock_of([SourceFile {
+        path: "r.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved \"foo_bar\", \"userId\";\n  string fooBar = 1;\n  string user_id = 2;\n  string bar = 3 [json_name = \"x\"];\n  int32 foo = 4;\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(base, reassign_name, .Wire).len() == 0
+    assert has_code(check_breaking(base, reassign_name, .WireJson), .ReservedNameReused)
+
+    let reassign_json: ProtoLock = lock_of([SourceFile {
+        path: "r.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved \"foo_bar\", \"userId\";\n  string fooBar = 1;\n  string user_id = 2;\n  string bar = 3 [json_name = \"x\"];\n  int32 other = 4 [json_name = \"foo\"];\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(base, reassign_json, .Wire).len() == 0
+    assert has_code(check_breaking(base, reassign_json, .WireJson), .ReservedNameReused)
+
+    // Keeping `foo = 3 [json_name = "x"]` unchanged and adding a field whose json_name is "foo"
+    // or whose proto name / json_name is "x" also breaks WIRE_JSON (while passing WIRE).
+    let hijack_proto: ProtoLock = lock_of([SourceFile {
+        path: "r.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved \"foo_bar\", \"userId\";\n  string fooBar = 1;\n  string user_id = 2;\n  string foo = 3 [json_name = \"x\"];\n  int32 other = 4 [json_name = \"foo\"];\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(base, hijack_proto, .Wire).len() == 0
+    assert has_code(check_breaking(base, hijack_proto, .WireJson), .ReservedNameReused)
+    // Reflexivity: a baseline that already contains that collision passes against itself.
+    assert check_breaking(hijack_proto, hijack_proto, .WireJson).len() == 0
+    assert check_breaking(hijack_proto, hijack_proto, .File).len() == 0
+
+    let hijack_json: ProtoLock = lock_of([SourceFile {
+        path: "r.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved \"foo_bar\", \"userId\";\n  string fooBar = 1;\n  string user_id = 2;\n  string foo = 3 [json_name = \"x\"];\n  int32 x = 4 [json_name = \"extra\"];\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(base, hijack_json, .Wire).len() == 0
+    assert has_code(check_breaking(base, hijack_json, .WireJson), .ReservedNameReused)
+
+    // Editing an existing non-colliding field's json_name to hijack `foo` also fails WIRE_JSON.
+    let hijack_edit_base: ProtoLock = lock_of([SourceFile {
+        path: "r.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved \"foo_bar\", \"userId\";\n  string fooBar = 1;\n  string user_id = 2;\n  string foo = 3 [json_name = \"x\"];\n  int32 other = 4;\n}\n",
+    }], EmitProtoOptions {})
+    assert has_code(check_breaking(hijack_edit_base, hijack_proto, .WireJson), .ReservedNameReused)
+
+    // Renaming `foo = 3 [json_name = "x"]` -> `bar = 3 [json_name = "x"]` AND adding
+    // `other = 4 [json_name = "bar"]` (both now accept `bar`) fails WIRE_JSON, passes WIRE, and
+    // stays reflexive when compared against itself.
+    let renamed_collide: ProtoLock = lock_of([SourceFile {
+        path: "r.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved \"foo_bar\", \"userId\";\n  string fooBar = 1;\n  string user_id = 2;\n  string bar = 3 [json_name = \"x\"];\n  int32 other = 4 [json_name = \"bar\"];\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(base, renamed_collide, .Wire).len() == 0
+    assert has_code(check_breaking(base, renamed_collide, .WireJson), .ReservedNameReused)
+    assert check_breaking(renamed_collide, renamed_collide, .WireJson).len() == 0
+    assert check_breaking(renamed_collide, renamed_collide, .File).len() == 0
+
+    // Two brand-new fields sharing an accepted JSON name fail WIRE_JSON and stay reflexive.
+    let two_new_collide: ProtoLock = lock_of([SourceFile {
+        path: "r.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved \"foo_bar\", \"userId\";\n  string fooBar = 1;\n  string user_id = 2;\n  string foo = 3 [json_name = \"x\"];\n  int32 a = 4 [json_name = \"z\"];\n  int32 z = 5 [json_name = \"b\"];\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(base, two_new_collide, .Wire).len() == 0
+    assert has_code(check_breaking(base, two_new_collide, .WireJson), .ReservedNameReused)
+    assert check_breaking(two_new_collide, two_new_collide, .File).len() == 0
+
+    // Newly added top-level and nested messages with duplicate accepted JSON names fail WIRE_JSON
+    // (passing WIRE), while staying reflexive once recorded in the baseline.
+    let added_msgs: ProtoLock = lock_of([SourceFile {
+        path: "r.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved \"foo_bar\", \"userId\";\n  string fooBar = 1;\n  string user_id = 2;\n  string foo = 3 [json_name = \"x\"];\n}\nmessage N {\n  string a = 1 [json_name = \"z\"];\n  string z = 2 [json_name = \"b\"];\n  message Inner {\n    string first = 1 [json_name = \"k\"];\n    int32 k = 2 [json_name = \"second\"];\n  }\n}\n",
+    }], EmitProtoOptions {})
+    assert check_breaking(base, added_msgs, .Wire).len() == 0
+    assert check_breaking(base, added_msgs, .WireJson).len() == 2
+    assert has_code(check_breaking(base, added_msgs, .WireJson), .ReservedNameReused)
+    assert check_breaking(added_msgs, added_msgs, .File).len() == 0
+}
+
+priv fn mk_range_lock(rrs: Vec<LockRange>, reuse_num: Option<u32>) -> ProtoLock {
+    let fields: Vec<LockField> = []
+    if reuse_num is .Some(n) {
+        fields.push(LockField { name: "reused", number: n, type_name: "int32", label: "singular", json_name: "reused" })
+    }
+    ProtoLock {
+        version: 1, digest: "",
+        files: [LockFile {
+            path: "a.proto", package: "p", syntax: "proto3", imports: [], public_imports: [],
+            enums: [], services: [],
+            messages: [LockMessage { full_name: "p.M", name: "M", fields, reserved_ranges: rrs.clone(), reserved_names: [] }],
+        }],
+    }
+}
+
+priv fn mk_enum_lock(vals: Vec<LockEnumValue>, rns: Vec<str>) -> ProtoLock {
+    ProtoLock {
+        version: 1, digest: "",
+        files: [LockFile {
+            path: "e.proto", package: "p", syntax: "proto3", imports: [], public_imports: [],
+            messages: [], services: [],
+            enums: [LockEnum { full_name: "p.E", name: "E", allow_alias: true, values: vals.clone(), reserved_ranges: [], reserved_names: rns.clone() }],
+        }],
+    }
+}
+
+test "check_breaking indexed paths match linear semantics across ranges, enums, methods, and files" {
+    // 1. RangeIndex >= 9: sorted-disjoint, unsorted/adjacent/overlapping, i64.MAX, inverted, and gap.
+    let disjoint: Vec<LockRange> = [
+        LockRange { start: 10, end: 11 }, LockRange { start: 13, end: 14 }, LockRange { start: 16, end: 16 },
+        LockRange { start: 18, end: 19 }, LockRange { start: 21, end: 21 }, LockRange { start: 23, end: 25 },
+        LockRange { start: 27, end: 27 }, LockRange { start: 29, end: 30 }, LockRange { start: 100, end: std.i64.MAX },
+    ]
+    let messy: Vec<LockRange> = [
+        LockRange { start: 30, end: 29 },
+        LockRange { start: std.i64.MAX, end: std.i64.MAX },
+        LockRange { start: 100, end: std.i64.MAX - 1 },
+        LockRange { start: 24, end: 25 }, LockRange { start: 23, end: 24 },
+        LockRange { start: 10, end: 11 }, LockRange { start: 12, end: 14 },
+        LockRange { start: 16, end: 21 }, LockRange { start: 27, end: 30 },
+    ]
+    let l_dis = mk_range_lock(disjoint, .None)
+    let l_mes = mk_range_lock(messy, .None)
+    assert check_breaking(l_dis, l_dis, .Wire).len() == 0
+    assert check_breaking(l_dis, l_mes, .Wire).len() == 0
+    assert has_code(check_breaking(l_mes, l_dis, .Wire), .ReservedRangeRemoved)
+    assert has_code(check_breaking(l_dis, mk_range_lock(disjoint, .Some(16)), .Wire), .ReservedNumberReused)
+    assert check_breaking(l_dis, mk_range_lock(disjoint, .Some(12)), .Wire).len() == 0
+    assert has_code(check_breaking(l_mes, mk_range_lock(messy, .Some(12)), .Wire), .ReservedNumberReused)
+
+    // 2. EnumValueIndex >= 9: unique names, aliases, reserved names, moved value, and duplicate-name fallback.
+    let evs_old: Vec<LockEnumValue> = []
+    let erns: Vec<str> = []
+    for i in 0..12u64 {
+        evs_old.push(LockEnumValue { name: "V${i}", number: i.to_i32() })
+        erns.push("OLD_${i}")
+    }
+    evs_old.push(LockEnumValue { name: "V2_ALIAS", number: 2 })
+    let evs_dup: Vec<LockEnumValue> = evs_old.clone()
+    evs_dup.push(LockEnumValue { name: "V1", number: 99 })
+    let evs_cur: Vec<LockEnumValue> = evs_dup.clone()
+    evs_cur[5] = LockEnumValue { name: "V5", number: 55 }
+    evs_cur.push(LockEnumValue { name: "OLD_9", number: 77 })
+    let le_dup = mk_enum_lock(evs_dup, erns)
+    assert check_breaking(le_dup, le_dup, .File).len() == 0
+    let ec = check_breaking(le_dup, mk_enum_lock(evs_cur, erns), .WireJson)
+    assert has_code(ec, .EnumValueNameChanged)
+    assert has_code(ec, .ReservedNameReused)
+    assert has_code(ec, .EnumValueRemovedWithoutReserve)
+
+    // 3. >= 9 files (File rules) and >= 9 methods (Service rules).
+    let files_old: Vec<LockFile> = []
+    let files_cur: Vec<LockFile> = []
+    let meths_old: Vec<LockMethod> = []
+    let meths_cur: Vec<LockMethod> = []
+    for i in 0..11u64 {
+        meths_old.push(LockMethod { name: "M${i}", input: "p.A", output: "p.B", client_streaming: false, server_streaming: false })
+        if i != 7u64 { meths_cur.push(LockMethod { name: "M${i}", input: "p.A", output: "p.B", client_streaming: false, server_streaming: false }) }
+        files_old.push(LockFile { path: "f${i}.proto", package: "p", syntax: "proto3", imports: [], public_imports: [], enums: [], messages: [], services: [] })
+        if i != 9u64 { files_cur.push(LockFile { path: "f${i}.proto", package: "p", syntax: "proto3", imports: [], public_imports: [], enums: [], messages: [], services: [] }) }
+    }
+    files_old[0].services.push(LockService { full_name: "p.S", name: "S", methods: meths_old })
+    files_cur[0].services.push(LockService { full_name: "p.S", name: "S", methods: meths_cur })
+    let lf_old = ProtoLock { version: 1, digest: "", files: files_old }
+    let lf_cur = ProtoLock { version: 1, digest: "", files: files_cur }
+    let fc = check_breaking(lf_old, lf_cur, .File)
+    assert has_code(fc, .FileDeleted) && has_code(fc, .MethodDeleted)
+}
+
+test "check_breaking checks removed field name and explicit json_name independently when only one is reassigned" {
+    let base: ProtoLock = lock_of([SourceFile {
+        path: "f.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  string old_name = 1 [json_name = \"oldJson\"];\n}\n",
+    }], EmitProtoOptions {})
+    let steal_json: ProtoLock = lock_of([SourceFile {
+        path: "f.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved 1;\n  string other = 2 [json_name = \"oldJson\"];\n}\n",
+    }], EmitProtoOptions {})
+    let c1: Vec<BreakingChange> = check_breaking(base, steal_json, .WireJson)
+    assert has_code(c1, .ReservedNameReused) && has_code(c1, .FieldRemovedWithoutNameReserve)
+
+    let steal_name: ProtoLock = lock_of([SourceFile {
+        path: "f.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved 1;\n  string old_name = 2;\n}\n",
+    }], EmitProtoOptions {})
+    let c2: Vec<BreakingChange> = check_breaking(base, steal_name, .WireJson)
+    assert has_code(c2, .ReservedNameReused) && has_code(c2, .FieldRemovedWithoutNameReserve)
+
+    let steal_json_res: ProtoLock = lock_of([SourceFile {
+        path: "f.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M {\n  reserved 1;\n  reserved \"old_name\";\n  string other = 2 [json_name = \"oldJson\"];\n}\n",
+    }], EmitProtoOptions {})
+    let c3: Vec<BreakingChange> = check_breaking(base, steal_json_res, .WireJson)
+    assert has_code(c3, .ReservedNameReused) && !has_code(c3, .FieldRemovedWithoutNameReserve)
+}
+
+test "check_breaking unchanged fast path preserves findings on self-conflicting and duplicate-number locks" {
+    let self_bad: ProtoLock = ProtoLock {
+        version: 1, digest: "",
+        files: [LockFile {
+            path: "b.proto", package: "p", syntax: "proto3", imports: [], public_imports: [],
+            messages: [
+                LockMessage {
+                    full_name: "p.ResHit", name: "ResHit",
+                    fields: [LockField { name: "x", number: 2, type_name: "int32", label: "singular", json_name: "x" }],
+                    reserved_ranges: [LockRange { start: 1, end: 3 }], reserved_names: [],
+                },
+                LockMessage {
+                    full_name: "p.DupNum", name: "DupNum",
+                    fields: [
+                        LockField { name: "a", number: 1, type_name: "int32", label: "singular", json_name: "a" },
+                        LockField { name: "b", number: 1, type_name: "string", label: "singular", json_name: "b" },
+                    ],
+                    reserved_ranges: [], reserved_names: [],
+                },
+            ],
+            enums: [LockEnum {
+                full_name: "p.EResHit", name: "EResHit", allow_alias: false,
+                values: [LockEnumValue { name: "E0", number: 0 }, LockEnumValue { name: "E5", number: 5 }],
+                reserved_ranges: [LockRange { start: 5, end: 5 }], reserved_names: [],
+            }],
+            services: [LockService {
+                full_name: "p.SDup", name: "SDup",
+                methods: [
+                    LockMethod { name: "Call", input: "p.A", output: "p.B", client_streaming: false, server_streaming: false },
+                    LockMethod { name: "Call", input: "p.C", output: "p.B", client_streaming: false, server_streaming: false },
+                ],
+            }],
+        }],
+    }
+    let ch: Vec<BreakingChange> = check_breaking(self_bad, self_bad, .File)
+    let saw_msg_res: bool = false
+    let saw_enum_res: bool = false
+    let saw_dup_type: bool = false
+    let saw_dup_rpc: bool = false
+    for c in ch {
+        if c.code == .ReservedNumberReused && c.location == "p.ResHit.x" { saw_msg_res = true }
+        if c.code == .ReservedNumberReused && c.location == "p.EResHit.E5" { saw_enum_res = true }
+        if c.code == .FieldTypeIncompatible && c.location == "p.DupNum.a" { saw_dup_type = true }
+        if c.code == .MethodSignatureChanged && c.location == "p.SDup.Call" { saw_dup_rpc = true }
+    }
+    assert saw_msg_res && saw_enum_res && saw_dup_type && saw_dup_rpc
+
+    // Reflexive reserved_names, non-conflicting reserved_ranges, enum aliases, and deprecated flips.
+    let self_ok: ProtoLock = ProtoLock {
+        version: 1, digest: "",
+        files: [LockFile {
+            path: "ok.proto", package: "p", syntax: "proto3", imports: [], public_imports: [],
+            messages: [LockMessage {
+                full_name: "p.Ok", name: "Ok",
+                fields: [LockField { name: "foo_bar", number: 1, type_name: "string", label: "singular", json_name: "fooBar" }],
+                reserved_ranges: [LockRange { start: 10, end: 20 }], reserved_names: ["foo_bar"],
+            }],
+            enums: [LockEnum {
+                full_name: "p.EOk", name: "EOk", allow_alias: true,
+                values: [
+                    LockEnumValue { name: "E0", number: 0 },
+                    LockEnumValue { name: "E0_ALIAS", number: 0 },
+                    LockEnumValue { name: "E1", number: 1 },
+                ],
+                reserved_ranges: [LockRange { start: 9, end: 9 }], reserved_names: ["E1"],
+            }],
+            services: [LockService {
+                full_name: "p.SOk", name: "SOk",
+                methods: [
+                    LockMethod { name: "Alpha", input: "p.Ok", output: "p.Ok", client_streaming: false, server_streaming: false },
+                    LockMethod { name: "Beta", input: "p.Ok", output: "p.Ok", client_streaming: true, server_streaming: true },
+                ],
+            }],
+        }],
+    }
+    let self_ok_copy: ProtoLock = self_ok.clone()
+    assert check_breaking(self_ok, self_ok_copy, .File).len() == 0
+    self_ok_copy.files[0].messages[0].fields[0].deprecated = true
+    assert check_breaking(self_ok, self_ok_copy, .File).len() == 0
+}
+
+test "parse_lock rejects empty or missing digest and render_lock preserves wire field order" {
+    let lock: ProtoLock = lock_of([SourceFile {
+        path: "s.proto",
+        source: "syntax = \"proto3\";\npackage p;\nmessage M { int32 id = 1; }\n",
+    }], EmitProtoOptions {})
+    let rendered: str = render_lock(lock)
+    assert rendered.contains("\"version\": 1,")
+    assert rendered.contains("\"digest\": \"${lock.digest}\",")
+    assert rendered.contains("\"files\": [")
+    assert parse_lock(rendered)? == lock
+
+    let empty_digest: str = rendered.replace(lock.digest, "")
+    assert try { let _ = parse_lock(empty_digest)?; false } catch { LockError { message } => message.contains("digest mismatch") }
+
+    let missing_digest: str = rendered.replace("\"digest\": \"${lock.digest}\",\n", "")
+    assert try { let _ = parse_lock(missing_digest)?; false } catch { LockError { .. } => true }
+}
+
+test "deprecated survives proto and descriptor round trips into the same lock" {
+    let src: str = """
+syntax = "proto3";
+package p;
+option deprecated = true;
+enum E {
+  option deprecated = true;
+  option allow_alias = true;
+  ZERO = 0;
+  OLD = 1 [deprecated = true];
+  NEW = 1;
+}
+message M {
+  option deprecated = true;
+  repeated int32 ids = 1 [packed = false, deprecated = true];
+  map<string, E> items = 2 [deprecated = true];
+  oneof pick { string label = 3 [deprecated = true]; }
+  int32 current = 4 [deprecated = false];
+}
+service Api {
+  option deprecated = true;
+  rpc Call(M) returns (M) { option deprecated = true; }
+}
+"""
+    let .Some(schema) = build_one("dep.proto", src).schema else { assert false; return }
+    let options = EmitProtoOptions {}
+    let lock = build_lock(schema, options)
+    let file = lock.files[0]
+    assert file.deprecated == .Some(true)
+    assert parse_lock(render_lock(lock))? == lock
+    assert file.enums[0].deprecated
+    assert !file.enums[0].values[0].deprecated && file.enums[0].values[1].deprecated
+    assert file.messages[0].deprecated
+    let fields = file.messages[0].fields
+    assert fields[0].deprecated && fields[1].deprecated && fields[2].deprecated && !fields[3].deprecated
+    assert file.services[0].deprecated && file.services[0].methods[0].deprecated
+
+    let text = emit_proto(schema.files[0])
+    assert lock_of([SourceFile { path: "dep.proto", source: text }], options) == lock
+    let bytes = encode_descriptor_set(schema, options)
+    let .Some(decoded) = build_schema_from_descriptor(bytes.view_of()).schema else { assert false; return }
+    assert build_lock(decoded, options) == lock
+}

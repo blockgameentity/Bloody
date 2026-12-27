@@ -1,0 +1,410 @@
+/// Lane vector `<N x T>` load/store/SSA helpers, mask builders, and unary/binary lowering.
+/// Also lowers bounds-checked span checks and cached lane constant lookup.
+namespace compiler;
+
+pub fn lane_is_pow2(w: u32) -> bool { w > 0 && (w & (w - 1)) == 0 }
+
+/// Direct `<N x T>` load from `%areg_<reg>` using explicit ABI alignment (never over-aligned).
+pub fn load_lane_vec(mut out: str, mut fe: FnEmitter, reg: u32, vt: str, align: u64) -> str {
+    let n: u64 = fresh_tmp(mut fe)
+    emit_ir3(mut out, fe, "  %lnv_~n = load ~0, ptr %areg_~1, align ~2\n", n, vt, "${reg}", "${align}")
+    "%lnv_$n"
+}
+
+/// Direct `<N x T>` store into `%areg_<reg>` using explicit ABI alignment.
+pub fn store_lane_vec(mut out: str, fe: FnEmitter, reg: u32, vt: str, val: str, align: u64) {
+    emit_ir4(mut out, fe, "  store ~0 ~1, ptr %areg_~2, align ~3\n", 0, vt, val, "${reg}", "${align}")
+}
+
+/// Whether a `LaneOp` kind answers a lane vector rather than a mask or a scalar.
+priv fn lane_vec_kind(kind: LaneOpKind) -> bool {
+    match kind {
+        LaneOpKind.Load | LaneOpKind.LoadSlice | LaneOpKind.Select | LaneOpKind.Swizzle
+        | LaneOpKind.Alignr | LaneOpKind.Fma | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.PopCount
+        | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8 | LaneOpKind.WidenI8 | LaneOpKind.UsDot | LaneOpKind.Compress => true
+        _ => false
+    }
+}
+
+/// Whether `op` binds its lane result to an SSA name beside its `%areg_` cell: a `LaneBinary`, a
+/// lane `Unary`, and every `LaneOp` that answers a vector. A `LaneSplat`, `LaneGet`, lane rotate,
+/// cast or copy fills only the cell, so [[load_lane_value]] never reuses an SSA name for one of
+/// their values and loads the cell instead.
+pub fn lane_ssa_producer(op: BirOp) -> bool {
+    match op {
+        BirOp.LaneBinary { .. } => true
+        BirOp.Unary { .. } => true
+        BirOp.LaneOp { dst, kind, .. } => match dst {
+            Option.Some(_) => lane_vec_kind(kind)
+            Option.None => false
+        }
+        _ => false
+    }
+}
+
+/// The SSA name a lane producer gives its `<W x T>` result: the register, the block and the
+/// instruction that defined it. A BIR register may be defined in more than one place, so the name
+/// carries its site and two definitions never collide; the register's cell stays one storage.
+pub fn lane_ssa_name(reg: u32, pos: InstPosition) -> str {
+    let out: str = "%rl_"
+    out.push_u64(reg.to_u64())
+    out.push("_")
+    out.push_u64(pos.block.to_u64())
+    out.push("_")
+    out.push_u64(pos.index)
+    out
+}
+
+/// Binds a lane producer's `<W x T>` result `val` at the site `fe` is emitting: the value takes
+/// [[lane_ssa_name]] (a free `select i1 true`, the idiom `emit_cast` names a value with) and the
+/// register's `%areg_<reg>` cell, which every op that reaches the register by name or by address
+/// still reads.
+pub fn bind_lane_vec(mut out: str, fe: FnEmitter, dst: u32, vt: str, val: str, align: u64) {
+    match fe.at {
+        Option.Some(pos) => {
+            let nm = lane_ssa_name(dst, pos)
+            push_select(mut out, fe, nm, vt, val)
+            store_lane_vec(mut out, fe, dst, vt, nm, align)
+        }
+        Option.None => store_lane_vec(mut out, fe, dst, vt, val, align)
+    }
+}
+
+/// The nearest earlier definition of `reg` within `at`'s own block,
+/// regardless of producer kind, amortized across forward block emission via `cache` (`O(B + L)`
+/// instead of `O(B * L)`). Resets on block switch or rewind before `cache.scanned`.
+priv fn lane_prior_def_cached(f: BirFunction, mut cache: LaneDefCache, at: Option<InstPosition>, reg: u32) -> Option<InstPosition> {
+    let Option.Some(pos) = at else { return Option.None }
+    let bi = pos.block
+    if bi.to_u64() >= f.blocks.len() || f.blocks[bi.to_u64()].id != bi { return Option.None }
+    let insts = f.blocks[bi.to_u64()].insts
+    let limit = if pos.index < insts.len() { pos.index } else { insts.len() }
+    let same_block = cache.block is Option.Some(b) && b == bi
+    if !same_block {
+        cache.block = Option.Some(bi)
+        cache.scanned = 0u64
+        cache.last.clear()
+    } else if limit < cache.scanned {
+        cache.scanned = 0u64
+        cache.last.clear()
+    }
+    while cache.scanned < limit {
+        let i = cache.scanned
+        cache.scanned += 1u64
+        let (d0, d1) = op_defs(insts[i].op)
+        if d0 is Option.Some(v) { cache.last.insert(v, i) }
+        if d1 is Option.Some(v) { cache.last.insert(v, i) }
+    }
+    match cache.last.get_cloned(reg) {
+        Option.Some(i) => Option.Some(InstPosition { block: bi, index: i, origin: pos.origin })
+        Option.None => Option.None
+    }
+}
+
+/// The `<W x T>` a lane op emitting at `fe` reads from `reg`: the SSA name of the definition the
+/// block reached last when [[lane_prior_def_cached]] names a [[lane_ssa_producer]], else the load
+/// from its `%areg_<reg>` cell. A producer fills both with the value, so naming the register removes
+/// a redundant load and never changes what is read.
+pub fn load_lane_value(mut out: str, mut fe: FnEmitter, f: BirFunction, reg: u32, vt: str, align: u64) -> str {
+    let hit = lane_prior_def_cached(f, mut fe.lane_defs, fe.at, reg)
+    match hit {
+        Option.Some(pos) if lane_ssa_producer(f.blocks[pos.block.to_u64()].insts[pos.index].op) => lane_ssa_name(reg, pos),
+        _ => load_lane_vec(mut out, mut fe, reg, vt, align),
+    }
+}
+
+/// Builds a constant LLVM vector literal `<T v, T v, ...>` compatible across LLVM versions.
+pub fn lane_splat_const(t: str, w: u64, val: str) -> str {
+    let out: str = "<"
+    for i in 0..w {
+        if i > 0 { out.push(", ") }
+        out.push(t); out.push(" "); out.push(val)
+    }
+    out.push(">")
+    out
+}
+
+priv fn lane_range_mask(start: u64, count: u64) -> str {
+    let out: str = "<"
+    for i in 0..count {
+        if i > 0 { out.push(", ") }
+        out.push("i32 "); out.push_u64(start + i)
+    }
+    out.push(">")
+    out
+}
+
+priv fn lane_stride_mask(start: u64, stride: u64, count: u64) -> str {
+    let out: str = "<"
+    for i in 0..count {
+        if i > 0 { out.push(", ") }
+        out.push("i32 "); out.push_u64(start + i * stride)
+    }
+    out.push(">")
+    out
+}
+
+priv fn lane_const_at(f: BirFunction, pos: InstPosition) -> Option<u64> {
+    if f.blocks[pos.block.to_u64()].insts[pos.index].op is BirOp.Const { value: BirLiteral.Scalar { bits, .. }, .. } {
+        Option.Some(bits)
+    } else { Option.None }
+}
+
+/// The scalar constant `u64` of `reg` reaching `at` within `at`'s own block, backed by
+/// `fe.lane_defs`.
+priv fn lane_const_u64_cached(f: BirFunction, mut cache: LaneDefCache, at: Option<InstPosition>, reg: u32) -> Option<u64> {
+    lane_const_at(f, lane_prior_def_cached(f, mut cache, at, reg)?)
+}
+
+priv fn emit_span_check(mut out: str, mut fe: FnEmitter, at: str, need: u64, len: str) {
+    let n = fresh_tmp(mut fe)
+    if need == 0u64 {
+        emit_ir2(mut out, fe, "  %ls_c_~n = icmp ugt i64 ~0, ~1\n", n, at, len)
+    } else {
+        // Loop-invariant `len < need` and `len - need` let LLVM hoist both out of loops and fold
+        // `at > len - need` away against `while at + need <= len` / `while at <= lim` guards.
+        emit_ir3(mut out, fe, "  %ls_a_~n = icmp ult i64 ~1, ~2\n  %ls_r_~n = sub i64 ~1, ~2\n  %ls_b_~n = icmp ugt i64 ~0, %ls_r_~n\n  %ls_c_~n = or i1 %ls_a_~n, %ls_b_~n\n", n, at, len, "$need")
+    }
+    trap_guard(mut out, mut fe, TrapGuard { cond: "%ls_c_$n", bad: "ls_trap_$n", ok: "ls_ok_$n" }, "bounds_check")
+}
+
+/// Emits `BirOp.Unary` on a `simd<T, N>` or `simd<bool, N>` (`[N x i8]`) operand.
+pub fn emit_lane_unary(mut out: str, mut fe: FnEmitter, parts: LaneEmit, op: BirUnaryOp, dst: u32, src: u32) fails { BodyGap } {
+    let t = parts.lane_text
+    let w = parts.width.to_u64()
+    let vt = lane_ty_text("<", ">", t, parts.width)
+    let al = if parts.align > 0 { parts.align } else { 1 }
+    let sv = load_lane_vec(mut out, mut fe, src, vt, al)
+    let n = fresh_tmp(mut fe)
+    match op {
+        BirUnaryOp.BoolNot => {
+            let ones = lane_splat_const("i8", w, "1")
+            emit_ir3(mut out, fe, "  %lnu_~n = xor ~0 ~1, ~2\n", n, vt, sv, ones)
+            bind_lane_vec(mut out, fe, dst, vt, "%lnu_$n", 1)
+        }
+        BirUnaryOp.BitNot => {
+            let all1 = lane_splat_const(t, w, "-1")
+            emit_ir3(mut out, fe, "  %lnu_~n = xor ~0 ~1, ~2\n", n, vt, sv, all1)
+            bind_lane_vec(mut out, fe, dst, vt, "%lnu_$n", al)
+        }
+        BirUnaryOp.FloatNeg => {
+            emit_ir2(mut out, fe, "  %lnu_~n = fneg ~0 ~1\n", n, vt, sv)
+            bind_lane_vec(mut out, fe, dst, vt, "%lnu_$n", al)
+        }
+        BirUnaryOp.IntNegWrap | BirUnaryOp.IntNegNoWrap => {
+            let flag = if op is BirUnaryOp.IntNegNoWrap { "sub nsw" } else { "sub" }
+            emit_ir3(mut out, fe, "  %lnu_~n = ~0 ~1 zeroinitializer, ~2\n", n, flag, vt, sv)
+            bind_lane_vec(mut out, fe, dst, vt, "%lnu_$n", al)
+        }
+        BirUnaryOp.IntNegChecked => {
+            let mins = lane_splat_const(t, w, scalar_min_text(parts.scalar))
+            let bt = lane_ty_text("<", ">", "i1", parts.width)
+            emit_ir3(mut out, fe, "  %lnu_ov_~n = icmp eq ~0 ~1, ~2\n", n, vt, sv, mins)
+            emit_ir2(mut out, fe, "  %lnu_any_~n = call i1 @llvm.vector.reduce.or.v~1i1(~0 %lnu_ov_~n)\n", n, bt, "$w")
+            trap_guard(mut out, mut fe, TrapGuard { cond: "%lnu_any_$n", bad: "lnu_trap_$n", ok: "lnu_ok_$n" }, "integer_overflow")
+            emit_ir2(mut out, fe, "  %lnu_~n = sub nsw ~0 zeroinitializer, ~1\n", n, vt, sv)
+            bind_lane_vec(mut out, fe, dst, vt, "%lnu_$n", al)
+        }
+        _ => fail BodyGap { reason: "lane_unary: unsupported unary op" }
+    }
+}
+
+/// Whether checked vector add/sub/mul must avoid `@llvm.*.with.overflow` on `target`.
+priv fn lane_avoid_overflow_intrinsic(target: LlvmTarget) -> bool {
+    // LLVM's AArch64 backend before 23.1.1 passes an `SDNode*` instead of an `SDValue` to
+    // `vectorToScalarBitmask` (llvm/llvm-project#218717, fixing #218668), so it reads result 0
+    // (the arithmetic value) instead of result 1 (the overflow mask) whenever a
+    // `bitcast <W x i1>` reaches `replaceBoolVectorBitcast`. That miscompiles `v32i8`/`v64i8`
+    // directly at `-O1+` and also hits legal 64/128-bit vectors (`v8i8`..`v2i64`) when
+    // `SimplifyCFG`/`DAGCombiner` merges the check with a sibling `iW != 0` branch.
+    // Remove once the minimum supported Clang is >= 23.1.1.
+    target_is_arm64(target)
+}
+
+/// Emits checked vector add/sub/mul into `%lnb_c_<n>` and traps on overflow without forming
+/// `@llvm.*.with.overflow` or `<W x i1>` masks. `op` must be `Int{Add,Sub,Mul}Checked`.
+priv fn emit_lane_checked_arith_arm64(
+    mut out: str,
+    mut fe: FnEmitter,
+    parts: LaneEmit,
+    op: BirBinOp,
+    n: u64,
+    vt: str,
+    lv: str,
+    rv: str,
+) {
+    // Add/sub compares wrapping vs saturating output: for every B-bit signed or unsigned pair,
+    // overflow holds iff `wrap != sat` (wrapping lands in the opposite half of the range, or at
+    // most `MAX - 1` / at least `1` for unsigned). Mul widens to `2 * B` bits so the exact
+    // product fits and checks `hi != 0` (unsigned) or `hi != ashr(lo, B - 1)` (signed).
+    // Reduce lane-width differences directly with `vector.reduce.or.v<W>i<B>`, avoiding
+    // overflow-result masks and `<W x i1>` reductions in the emitted IR.
+    let t = parts.lane_text
+    let w = parts.width.to_u64()
+    let sign = is_signed_int(parts.scalar)
+    let suf = "${w}${t}"
+    let diff = if op is .IntMulChecked {
+        let bw = bit_width(parts.scalar)
+        let wt = "i${bw * 2}"
+        let wvt = lane_ty_text("<", ">", wt, parts.width)
+        let ext = if sign { "sext" } else { "zext" }
+        let sh = lane_splat_const(wt, w, "$bw")
+        emit_ir4(mut out, fe, "  %lnb_lw_~n = ~0 ~1 ~2 to ~3\n", n, ext, vt, lv, wvt)
+        emit_ir4(mut out, fe, "  %lnb_rw_~n = ~0 ~1 ~2 to ~3\n", n, ext, vt, rv, wvt)
+        emit_ir1(mut out, fe, "  %lnb_pw_~n = mul ~0 %lnb_lw_~n, %lnb_rw_~n\n", n, wvt)
+        emit_ir2(mut out, fe, "  %lnb_c_~n = trunc ~0 %lnb_pw_~n to ~1\n", n, wvt, vt)
+        emit_ir2(mut out, fe, "  %lnb_hs_~n = lshr ~0 %lnb_pw_~n, ~1\n", n, wvt, sh)
+        emit_ir2(mut out, fe, "  %lnb_hi_~n = trunc ~0 %lnb_hs_~n to ~1\n", n, wvt, vt)
+        if sign {
+            let shs = lane_splat_const(t, w, "${bw - 1}")
+            emit_ir2(mut out, fe, "  %lnb_sg_~n = ashr ~0 %lnb_c_~n, ~1\n", n, vt, shs)
+            emit_ir1(mut out, fe, "  %lnb_df_~n = xor ~0 %lnb_hi_~n, %lnb_sg_~n\n", n, vt)
+            "%lnb_df_$n"
+        } else {
+            "%lnb_hi_$n"
+        }
+    } else {
+        let base = if op is .IntAddChecked { "add" } else { "sub" }
+        let prefix = or_empty(overflow_op(op, sign))
+        emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, base, vt, lv, rv)
+        emit_ir3(mut out, fe, "  %lnb_sat_~n = call ~0 @llvm.~1.sat.v~2", n, vt, prefix, suf)
+        emit_ir3(mut out, fe, "(~0 ~1, ~0 ~2)\n", n, vt, lv, rv)
+        emit_ir1(mut out, fe, "  %lnb_df_~n = xor ~0 %lnb_c_~n, %lnb_sat_~n\n", n, vt)
+        "%lnb_df_$n"
+    }
+    emit_ir4(
+        mut out, fe, "  %lnb_rd_~n = call ~0 @llvm.vector.reduce.or.v~1(~2 ~3)\n",
+        n, t, suf, vt, diff,
+    )
+    emit_ir1(mut out, fe, "  %lnb_any_~n = icmp ne ~0 %lnb_rd_~n, 0\n", n, t)
+    let guard = TrapGuard { cond: "%lnb_any_$n", bad: "lnb_trap_$n", ok: "lnb_ok_$n" }
+    trap_guard(mut out, mut fe, guard, "integer_overflow")
+}
+
+/// Emits full vector binary operations (arithmetic, bitwise, shifts, comparisons) with direct `<N x T>` loads/stores.
+pub fn emit_lane_binary_full(mut out: str, mut fe: FnEmitter, parts: LaneEmit, op: BirBinOp, dst: u32, l: u32, r: u32) fails { BodyGap } {
+    let t = parts.lane_text
+    let w = parts.width.to_u64()
+    let vt = lane_ty_text("<", ">", t, parts.width)
+    let bt = lane_ty_text("<", ">", "i1", parts.width)
+    let al = if parts.align > 0 { parts.align } else { 1 }
+    let lv = load_lane_vec(mut out, mut fe, l, vt, al)
+    let rv = load_lane_vec(mut out, mut fe, r, vt, al)
+    let n = fresh_tmp(mut fe)
+    if parts.bool_lane {
+        let inst: str = match op {
+            BirBinOp.BitOr => "or"
+            BirBinOp.BitAnd => "and"
+            BirBinOp.BitXor | BirBinOp.Ne => "xor"
+            BirBinOp.Eq => {
+                emit_ir3(mut out, fe, "  %lnb_c_~n = icmp eq ~0 ~1, ~2\n", n, vt, lv, rv)
+                emit_ir2(mut out, fe, "  %lnb_z_~n = zext ~0 %lnb_c_~n to ~1\n", n, bt, vt)
+                bind_lane_vec(mut out, fe, dst, vt, "%lnb_z_$n", 1)
+                return
+            }
+            _ => fail BodyGap { reason: "lane_binary: unsupported bool lane op" }
+        }
+        emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, inst, vt, lv, rv)
+        bind_lane_vec(mut out, fe, dst, vt, "%lnb_c_$n", 1)
+        return
+    }
+    let sign = is_signed_int(parts.scalar)
+    let fp = parts.float
+    let arith = scalar_class(parts.scalar)
+    if is_comparison(op) {
+        let inst = simple_binary(op, arith)
+        let zt = lane_ty_text("<", ">", "i8", parts.width)
+        emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, inst, vt, lv, rv)
+        emit_ir2(mut out, fe, "  %lnb_z_~n = zext ~0 %lnb_c_~n to ~1\n", n, bt, zt)
+        bind_lane_vec(mut out, fe, dst, zt, "%lnb_z_$n", 1)
+        return
+    }
+    match op {
+        BirBinOp.IntAddChecked | BirBinOp.IntSubChecked | BirBinOp.IntMulChecked => {
+            if lane_avoid_overflow_intrinsic(fe.target) {
+                emit_lane_checked_arith_arm64(mut out, mut fe, parts, op, n, vt, lv, rv)
+            } else {
+                let prefix = or_empty(overflow_op(op, sign))
+                emit_ir4(
+                    mut out, fe, "  %lnb_p_~n = call { ~0, ~1 } @llvm.~2.with.overflow.v~3",
+                    n, vt, bt, prefix, "${w}${t}",
+                )
+                emit_ir3(mut out, fe, "(~0 ~1, ~0 ~2)\n", n, vt, lv, rv)
+                emit_ir2(
+                    mut out, fe, "  %lnb_ov_~n = extractvalue { ~0, ~1 } %lnb_p_~n, 1\n",
+                    n, vt, bt,
+                )
+                emit_ir2(
+                    mut out, fe,
+                    "  %lnb_any_~n = call i1 @llvm.vector.reduce.or.v~1i1(~0 %lnb_ov_~n)\n",
+                    n, bt, "$w",
+                )
+                let guard = TrapGuard { cond: "%lnb_any_$n", bad: "lnb_trap_$n", ok: "lnb_ok_$n" }
+                trap_guard(mut out, mut fe, guard, "integer_overflow")
+                emit_ir2(
+                    mut out, fe, "  %lnb_c_~n = extractvalue { ~0, ~1 } %lnb_p_~n, 0\n",
+                    n, vt, bt,
+                )
+            }
+            bind_lane_vec(mut out, fe, dst, vt, "%lnb_c_$n", al)
+        }
+        BirBinOp.IntDivChecked | BirBinOp.IntRemChecked | BirBinOp.IntDivNonZero | BirBinOp.IntRemNonZero => {
+            let checked = op is BirBinOp.IntDivChecked || op is BirBinOp.IntRemChecked
+            if checked {
+                emit_ir2(mut out, fe, "  %lnb_dz_~n = icmp eq ~0 ~1, zeroinitializer\n", n, vt, rv)
+                emit_ir2(mut out, fe, "  %lnb_dza_~n = call i1 @llvm.vector.reduce.or.v~1i1(~0 %lnb_dz_~n)\n", n, bt, "$w")
+                trap_guard(mut out, mut fe, TrapGuard { cond: "%lnb_dza_$n", bad: "lnb_dzt_$n", ok: "lnb_dzok_$n" }, "division_by_zero")
+            }
+            if sign && checked {
+                let mins = lane_splat_const(t, w, scalar_min_text(parts.scalar))
+                let m1s = lane_splat_const(t, w, "-1")
+                emit_ir3(mut out, fe, "  %lnb_mn_~n = icmp eq ~0 ~1, ~2\n", n, vt, lv, mins)
+                emit_ir3(mut out, fe, "  %lnb_m1_~n = icmp eq ~0 ~1, ~2\n", n, vt, rv, m1s)
+                emit_ir1(mut out, fe, "  %lnb_do_~n = and ~0 %lnb_mn_~n, %lnb_m1_~n\n", n, bt)
+                emit_ir2(mut out, fe, "  %lnb_doa_~n = call i1 @llvm.vector.reduce.or.v~1i1(~0 %lnb_do_~n)\n", n, bt, "$w")
+                trap_guard(mut out, mut fe, TrapGuard { cond: "%lnb_doa_$n", bad: "lnb_dot_$n", ok: "lnb_dook_$n" }, "integer_overflow")
+            }
+            let pref = if sign { "s" } else { "u" }
+            let kind = if op is BirBinOp.IntDivChecked || op is BirBinOp.IntDivNonZero { "div" } else { "rem" }
+            emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, "${pref}${kind}", vt, lv, rv)
+            bind_lane_vec(mut out, fe, dst, vt, "%lnb_c_$n", al)
+        }
+        BirBinOp.ShlWrap | BirBinOp.ShrWrap => {
+            // A wrap shift masks each lane's amount below the lane width, the scalar rule.
+            let m1 = lane_splat_const(t, w, "${bit_width(parts.scalar) - 1}")
+            emit_ir3(mut out, fe, "  %lnb_shm_~n = and ~0 ~1, ~2\n", n, vt, rv, m1)
+            let inst = if op is BirBinOp.ShlWrap { "shl" } else if sign { "ashr" } else { "lshr" }
+            emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, %lnb_shm_~n\n", n, inst, vt, lv, "")
+            bind_lane_vec(mut out, fe, dst, vt, "%lnb_c_$n", al)
+        }
+        BirBinOp.ShlChecked | BirBinOp.ShrChecked | BirBinOp.ShlInRange | BirBinOp.ShrInRange => {
+            if op is BirBinOp.ShlChecked || op is BirBinOp.ShrChecked {
+                let bws = lane_splat_const(t, w, "${bit_width(parts.scalar)}")
+                emit_ir3(mut out, fe, "  %lnb_sh_~n = icmp uge ~0 ~1, ~2\n", n, vt, rv, bws)
+                emit_ir2(mut out, fe, "  %lnb_sha_~n = call i1 @llvm.vector.reduce.or.v~1i1(~0 %lnb_sh_~n)\n", n, bt, "$w")
+                trap_guard(mut out, mut fe, TrapGuard { cond: "%lnb_sha_$n", bad: "lnb_sht_$n", ok: "lnb_shok_$n" }, "shift_out_of_bounds")
+            }
+            let inst = if op is BirBinOp.ShlChecked || op is BirBinOp.ShlInRange { "shl" } else if sign { "ashr" } else { "lshr" }
+            emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, inst, vt, lv, rv)
+            bind_lane_vec(mut out, fe, dst, vt, "%lnb_c_$n", al)
+        }
+        BirBinOp.IntAddNoWrap | BirBinOp.IntSubNoWrap | BirBinOp.IntMulNoWrap => {
+            let base = if op is BirBinOp.IntAddNoWrap { "add" } else if op is BirBinOp.IntSubNoWrap { "sub" } else { "mul" }
+            let flag = if sign { "nsw" } else { "nuw" }
+            emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, "$base $flag", vt, lv, rv)
+            bind_lane_vec(mut out, fe, dst, vt, "%lnb_c_$n", al)
+        }
+        _ => {
+            let inst = simple_binary(op, arith)
+            if inst.len() == 0 { fail BodyGap { reason: "lane_binary: unsupported vector op" } }
+            let raw = if needs_wasm_f16_round(fe, parts.scalar, op) {
+                emit_wasm_f16_vec_binop(mut out, mut fe, op, parts.width, lv, rv)
+            } else {
+                emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, inst, vt, lv, rv)
+                "%lnb_c_$n"
+            }
+            let res = if fe.monotonic_contracts && fp && is_float_arith_binop(op) { emit_canon_nan_vec(mut out, mut fe, parts.scalar, parts.width, raw) } else { raw }
+            bind_lane_vec(mut out, fe, dst, vt, res, al)
+        }
+    }
+}

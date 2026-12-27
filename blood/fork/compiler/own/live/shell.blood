@@ -1,0 +1,404 @@
+/// Opened-shell liveness ends and entry-loan indexing helpers for `live.blood`.
+/// Covers `live_shell_def_local`, `live_index_entry_loans`, `live_shell_push_ord`, `live_shell_solve_root`, and `live_shell_ends_with`.
+namespace blood.own;
+
+/// The local index defined whole by `g.ops.rows[oi]` (a zero-step `Fill` or a `Bind`).
+@inline
+priv fn live_shell_def_local(g: blood.cfg.Cfg, oi: u64) -> Option<u64> {
+    match g.ops.rows[oi] {
+        blood.cfg.Op.Fill { dst, .. } => {
+            let pi = blood.Ordinal.index(dst)
+            if g.places.rows[pi].steps.len() == 0 && g.places.rows[pi].root is blood.cfg.Root.Local { local } {
+                .Some(blood.Ordinal.index(local))
+            } else {
+                .None
+            }
+        }
+        blood.cfg.Op.Bind { local, .. } => .Some(blood.Ordinal.index(local))
+        _ => .None
+    }
+}
+
+/// `Point.BlockEntry` loan indices grouped by start block in ascending loan order.
+priv enum EntryLoans {
+    Empty
+    Single { block: u64, ids: Vec<u32> }
+    Multi { off: Vec<u32>, ids: Vec<u32> }
+}
+
+/// Groups `Point.BlockEntry` loan indices by start block in ascending loan order.
+/// Returns `EntryLoans.Empty` when none exist, `EntryLoans.Single { block, ids }` when all start
+/// at one in-range block, or `EntryLoans.Multi { off, ids }` packed via `live_shell_pack_csr`
+/// across blocks.
+priv fn live_index_entry_loans(metas: Vec<LoanMeta>, bcount: u64) -> EntryLoans {
+    let single: Option<u64> = .None
+    let ids: Vec<u32> = []
+    let counts: Vec<u32> = []
+    let pairs: Vec<(u32, u32)> = []
+    for li in 0..metas.len() {
+        let blood.cfg.Point.BlockEntry { block: start } = metas[li].starts else { continue }
+        let si = blood.Ordinal.index(start)
+        if si >= bcount { continue }
+        if counts.len() > 0 {
+            counts[si] = counts[si] + 1u32
+            pairs.push((si.to_u32(), li.to_u32()))
+        } else if single is .None || single == .Some(si) {
+            single = .Some(si)
+            ids.push(li.to_u32())
+        } else {
+            let prev_single = single ?? 0u64
+            counts = Vec.filled(bcount, 0u32)
+            counts[prev_single] = ids.len().to_u32()
+            for prev in ids { pairs.push((prev_single.to_u32(), prev)) }
+            counts[si] = 1u32
+            pairs.push((si.to_u32(), li.to_u32()))
+        }
+    }
+    if counts.len() > 0 {
+        let (off, packed) = live_shell_pack_csr(bcount, mut counts, pairs)
+        EntryLoans.Multi { off, ids: packed }
+    } else if single is .Some(block) {
+        EntryLoans.Single { block, ids }
+    } else {
+        EntryLoans.Empty
+    }
+}
+
+/// Appends `ord` and any earlier reachable occurrences of the same `OpId` chained in `dup_next`.
+/// `dup_next` stays empty unless a reachable `OpId` repeats across `mode.rpo.order`, in which case
+/// its length matches `ord_op` and each link strictly decreases down to `std.u32.MAX`.
+@inline
+priv fn live_shell_push_ord(ord: u32, dup_next: Vec<u32>, mut touched: Vec<u32>) {
+    touched.push(ord)
+    if dup_next.len() > 0 {
+        let cur = dup_next[ord.to_u64()]
+        while cur != std.u32.MAX {
+            touched.push(cur)
+            cur = dup_next[cur.to_u64()]
+        }
+    }
+}
+
+@derive(Copy)
+priv enum ShellTouch { None, Read, Define }
+
+priv const SHELL_MARK_TOUCHED: u8 = 1u8
+priv const SHELL_MARK_LIVE_IN: u8 = 2u8
+priv const SHELL_MARK_LIVE_OUT: u8 = 4u8
+
+@derive(Copy)
+priv struct ShellBlockMark { priv bits: u8 }
+
+@inline
+priv fn ShellBlockMark.empty() -> ShellBlockMark { ShellBlockMark { bits: 0u8 } }
+
+@inline
+priv fn ShellBlockMark.touched() -> ShellBlockMark { ShellBlockMark { bits: SHELL_MARK_TOUCHED } }
+
+@inline
+priv fn ShellBlockMark.touched_live_in() -> ShellBlockMark { ShellBlockMark { bits: SHELL_MARK_TOUCHED | SHELL_MARK_LIVE_IN } }
+
+@inline
+priv fn ShellBlockMark.is_empty(m: ShellBlockMark) -> bool { m.bits == 0u8 }
+
+@inline
+priv fn ShellBlockMark.has_touch(m: ShellBlockMark) -> bool { (m.bits & SHELL_MARK_TOUCHED) != 0u8 }
+
+@inline
+priv fn ShellBlockMark.is_live_in(m: ShellBlockMark) -> bool { (m.bits & SHELL_MARK_LIVE_IN) != 0u8 }
+
+@inline
+priv fn ShellBlockMark.is_live_out(m: ShellBlockMark) -> bool { (m.bits & SHELL_MARK_LIVE_OUT) != 0u8 }
+
+@inline
+priv fn ShellBlockMark.add_live_out(m: ShellBlockMark) -> ShellBlockMark { ShellBlockMark { bits: m.bits | SHELL_MARK_LIVE_OUT } }
+
+@inline
+priv fn ShellBlockMark.add_live_in_and_out(m: ShellBlockMark) -> ShellBlockMark {
+    ShellBlockMark { bits: m.bits | SHELL_MARK_LIVE_IN | SHELL_MARK_LIVE_OUT }
+}
+
+/// Propagates single-local backward liveness across reachable blocks from `touched_ops` and its
+/// parallel reachable block indices `touched_blks` (one entry per reachable touched occurrence,
+/// sorted ascending by `(rpo_index, position-in-block)`) and appends the root's end points in
+/// exact `(rpo_index, reverse-op)` order, then resets `blk_mark`, `emit_rpo`, and `worklist` via
+/// the dirty indices only.
+/// Uses `touched_blks` rather than `mode.rpo.op_block` because a shared `OpId` may also appear in
+/// another reachable block or a later unreachable block whose `rpo_index` is `std.u32.MAX`.
+/// `blk_mark` bits per block: touched, `live_in`, and `live_out`.
+priv fn live_shell_solve_root(
+    mode: ModeResult,
+    local: blood.LocalId,
+    touch: Vec<ShellTouch>,
+    touched_ops: Vec<u32>,
+    touched_blks: Vec<u32>,
+    unreach: Vec<bool>,
+    mut blk_mark: Vec<ShellBlockMark>,
+    mut emit_rpo: Vec<u32>,
+    mut worklist: Vec<u32>,
+    mut out: Vec<(blood.LocalId, blood.cfg.Point)>,
+) {
+    let tn = touched_ops.len()
+    if tn == 0 { return }
+    let ti: u64 = 0
+    while ti < tn {
+        let first_oi = touched_ops[ti].to_u64()
+        let b = touched_blks[ti].to_u64()
+        if touch[first_oi] is .Read {
+            blk_mark[b] = ShellBlockMark.touched_live_in()
+            worklist.push(b.to_u32())
+        } else {
+            blk_mark[b] = ShellBlockMark.touched()
+        }
+        emit_rpo.push(mode.rpo.rpo_index[b])
+        ti += 1
+        while ti < tn && touched_blks[ti].to_u64() == b {
+            ti += 1
+        }
+    }
+    let propagated = false
+    while worklist.len() > 0 {
+        let b = (worklist.pop() ?? 0u32).to_u64()
+        for pred in mode.rpo.preds[b] {
+            let p = blood.Ordinal.index(pred)
+            if !mode.rpo.reached[p] { continue }
+            let pm = blk_mark[p]
+            if pm.is_empty() {
+                emit_rpo.push(mode.rpo.rpo_index[p])
+                propagated = true
+            }
+            let next = if !pm.has_touch() && !pm.is_live_in() {
+                worklist.push(p.to_u32())
+                pm.add_live_in_and_out()
+            } else {
+                pm.add_live_out()
+            }
+            if next.bits != pm.bits { blk_mark[p] = next }
+        }
+    }
+    if propagated && emit_rpo.len() > 1 { emit_rpo.sort_unstable() }
+    let ei: u64 = 0
+    for r in emit_rpo {
+        let b = blood.Ordinal.index(mode.rpo.order[r.to_u64()])
+        let m = blk_mark[b]
+        let live = m.is_live_out()
+        if live {
+            for s in mode.rpo.succs[b] {
+                let si = blood.Ordinal.index(s)
+                if !blk_mark[si].is_live_in() && !(unreach.len() > 0 && unreach[si]) {
+                    out.push((local, blood.cfg.Point.BlockEntry { block: s }))
+                }
+            }
+        }
+        if m.has_touch() {
+            let skip_b = unreach.len() > 0 && unreach[b]
+            let lo = ei
+            while ei < tn && touched_blks[ei].to_u64() == b {
+                ei += 1
+            }
+            let k = ei
+            while k > lo {
+                k -= 1
+                let oi = touched_ops[k].to_u64()
+                if !live && !skip_b { out.push((local, blood.cfg.Point.AfterOp { op: blood.Ordinal.of(oi) })) }
+                live = touch[oi] is .Read
+            }
+        }
+    }
+    for r in emit_rpo { blk_mark[blood.Ordinal.index(mode.rpo.order[r.to_u64()])] = ShellBlockMark.empty() }
+    emit_rpo.clear()
+}
+
+/// Per-slot CSR index of whole-definition and read-use op indices for active shell roots.
+priv struct ShellRootCsr { priv def_off: Vec<u32>, priv def_ops: Vec<u32>, priv use_off: Vec<u32>, priv use_ops: Vec<u32> }
+
+/// Reachable op occurrences in `(rpo_index, position-in-block)` order with duplicate-`OpId` links.
+priv struct ShellOpOrder { priv op_ord: Vec<u32>, priv ord_op: Vec<u32>, priv ord_blk: Vec<u32>, priv dup_next: Vec<u32> }
+
+/// Fast path for `live_shell_ends_with` when exactly one opened shell root (`only_li`) is active.
+priv fn live_shell_solve_single(g: blood.cfg.Cfg, mode: ModeResult, only_li: u64, unreach: Vec<bool>, mut out: Vec<(blood.LocalId, blood.cfg.Point)>) {
+    let no = g.ops.rows.len()
+    let def_ops: Vec<u32> = []
+    for oi in 0..no {
+        if live_shell_def_local(g, oi) is .Some(at) {
+            if at == only_li { def_ops.push(oi.to_u32()) }
+        }
+    }
+    if def_ops.len() == 0 { return }
+    // Per op: Read reads the shell, Define defines it whole (Define wins on same-op read + write).
+    let touch: Vec<ShellTouch> = Vec.filled(no, ShellTouch.None)
+    for oi in def_ops { touch[oi.to_u64()] = ShellTouch.Define }
+    for u in g.uses.rows {
+        if g.places.rows[blood.Ordinal.index(u.place)].root is blood.cfg.Root.Local { local } {
+            if blood.Ordinal.index(local) == only_li {
+                let oi = blood.Ordinal.index(u.op)
+                if touch[oi] is .None { touch[oi] = ShellTouch.Read }
+            }
+        }
+    }
+    let touched_ops: Vec<u32> = []
+    let touched_blks: Vec<u32> = []
+    for bid in mode.rpo.order {
+        let b = blood.Ordinal.index(bid)
+        let b32 = b.to_u32()
+        for op in g.blocks.rows[b].ops {
+            let oi = blood.Ordinal.index(op)
+            if !(touch[oi] is .None) {
+                touched_ops.push(oi.to_u32())
+                touched_blks.push(b32)
+            }
+        }
+    }
+    if touched_ops.len() == 0 { return }
+    let blk_mark: Vec<ShellBlockMark> = Vec.filled(g.blocks.rows.len(), ShellBlockMark.empty())
+    let emit_rpo: Vec<u32> = []
+    let worklist: Vec<u32> = []
+    live_shell_solve_root(mode, blood.Ordinal.of(only_li), touch, touched_ops, touched_blks, unreach, mut blk_mark, mut emit_rpo, mut worklist, mut out)
+}
+
+/// Packs whole-definition and read-use ops for each active root slot; returns `None` if none is defined.
+priv fn live_shell_index_roots(g: blood.cfg.Cfg, active_count: u64, root_slot: Vec<u32>) -> Option<ShellRootCsr> {
+    let no = g.ops.rows.len()
+    let nroots = root_slot.len()
+    let def_counts: Vec<u32> = Vec.filled(active_count, 0u32)
+    let def_pairs: Vec<(u32, u32)> = Vec.with_capacity(active_count)
+    for oi in 0..no {
+        if live_shell_def_local(g, oi) is .Some(at) {
+            if at < nroots {
+                let slot = root_slot[at]
+                if slot != std.u32.MAX {
+                    let si = slot.to_u64()
+                    def_counts[si] = def_counts[si] + 1u32
+                    def_pairs.push((slot, oi.to_u32()))
+                }
+            }
+        }
+    }
+    if def_pairs.len() == 0 { return .None }
+    let use_counts: Vec<u32> = Vec.filled(active_count, 0u32)
+    let use_pairs: Vec<(u32, u32)> = Vec.with_capacity(active_count)
+    for u in g.uses.rows {
+        if g.places.rows[blood.Ordinal.index(u.place)].root is blood.cfg.Root.Local { local } {
+            let at = blood.Ordinal.index(local)
+            if at < nroots {
+                let slot = root_slot[at]
+                if slot != std.u32.MAX && def_counts[slot.to_u64()] > 0u32 {
+                    let si = slot.to_u64()
+                    use_counts[si] = use_counts[si] + 1u32
+                    use_pairs.push((slot, blood.Ordinal.index(u.op).to_u32()))
+                }
+            }
+        }
+    }
+    let (def_off, def_ops) = live_shell_pack_csr(active_count, mut def_counts, def_pairs)
+    let (use_off, use_ops) = live_shell_pack_csr(active_count, mut use_counts, use_pairs)
+    .Some(ShellRootCsr { def_off, def_ops, use_off, use_ops })
+}
+
+/// Solves each defined active root slot using one shared set of scratch buffers, resetting only dirty entries.
+priv fn live_shell_solve_multi(mode: ModeResult, nblocks: u64, active_locals: Vec<u32>, csr: ShellRootCsr, order: ShellOpOrder, unreach: Vec<bool>, mut out: Vec<(blood.LocalId, blood.cfg.Point)>) {
+    // Per op: Read reads the shell, Define defines it whole (Define wins on same-op read + write).
+    let touch: Vec<ShellTouch> = Vec.filled(order.op_ord.len(), ShellTouch.None)
+    let touched: Vec<u32> = []
+    let touched_blk: Vec<u32> = []
+    let blk_mark: Vec<ShellBlockMark> = Vec.filled(nblocks, ShellBlockMark.empty())
+    let emit_rpo: Vec<u32> = []
+    let worklist: Vec<u32> = []
+    for slot in 0..active_locals.len() {
+        let d_lo = csr.def_off[slot].to_u64()
+        let d_hi = csr.def_off[slot + 1].to_u64()
+        if d_lo == d_hi { continue }
+        let u_lo = csr.use_off[slot].to_u64()
+        let u_hi = csr.use_off[slot + 1].to_u64()
+        for k in u_lo..u_hi {
+            let oi = csr.use_ops[k].to_u64()
+            let ord = order.op_ord[oi]
+            if ord != std.u32.MAX && touch[oi] is .None {
+                touch[oi] = ShellTouch.Read
+                live_shell_push_ord(ord, order.dup_next, mut touched)
+            }
+        }
+        for k in d_lo..d_hi {
+            let oi = csr.def_ops[k].to_u64()
+            let ord = order.op_ord[oi]
+            if ord != std.u32.MAX {
+                let prev = touch[oi]
+                if !(prev is .Define) {
+                    if prev is .None { live_shell_push_ord(ord, order.dup_next, mut touched) }
+                    touch[oi] = ShellTouch.Define
+                }
+            }
+        }
+        if touched.len() > 0 {
+            if touched.len() > 1 { touched.sort_unstable() }
+            for slot_op in mut touched {
+                let ord = slot_op.to_u64()
+                slot_op = order.ord_op[ord]
+                touched_blk.push(order.ord_blk[ord])
+            }
+            live_shell_solve_root(mode, blood.Ordinal.of(active_locals[slot].to_u64()), touch, touched, touched_blk, unreach, mut blk_mark, mut emit_rpo, mut worklist, mut out)
+            for oi in touched { touch[oi.to_u64()] = ShellTouch.None }
+            touched.clear()
+            touched_blk.clear()
+        }
+    }
+}
+
+/// Where each opened shell (`BodyDomains.opened_roots`) is done with: by the local's own
+/// liveness (a whole fill or a bind defines it, a use of any part reads it), after its last read
+/// on every path, after the definition itself when nothing reads it, and on entry to a block an
+/// edge reaches with it unread. Omits `BlockEntry` and `AfterOp` ends inside blocks marked in
+/// `unreach` (from `live_unreachable_blocks`). Every root in `BodyDomains.opened_roots` is a
+/// linear nominal (`is_linear_nominal`), so skipping those ends prevents `DropKind.Shell` from
+/// emitting `BirOp.DropSlot` on a live linear slot and tripping `OwnRule.LinearAtExit`.
+priv fn live_shell_ends_with(g: blood.cfg.Cfg, mode: ModeResult, roots: Vec<bool>, unreach: Vec<bool>, mut out: Vec<(blood.LocalId, blood.cfg.Point)>) {
+    let no = g.ops.rows.len()
+    let nroots = roots.len()
+    let active_count: u64 = 0
+    let only_li: u64 = 0
+    for li in 0..nroots {
+        if roots[li] {
+            active_count += 1
+            only_li = li
+        }
+    }
+    if active_count == 0 || no == 0 { return }
+    if active_count == 1 {
+        live_shell_solve_single(g, mode, only_li, unreach, mut out)
+        return
+    }
+    let root_slot: Vec<u32> = Vec.filled(nroots, std.u32.MAX)
+    let active_locals: Vec<u32> = Vec.with_capacity(active_count)
+    for li in 0..nroots {
+        if roots[li] {
+            root_slot[li] = active_locals.len().to_u32()
+            active_locals.push(li.to_u32())
+        }
+    }
+    let .Some(csr) = live_shell_index_roots(g, active_count, root_slot) else { return }
+    let op_ord: Vec<u32> = Vec.filled(no, std.u32.MAX)
+    let ord_op: Vec<u32> = Vec.with_capacity(no)
+    let ord_blk: Vec<u32> = Vec.with_capacity(no)
+    let dup_next: Vec<u32> = []
+    for bid in mode.rpo.order {
+        let b = blood.Ordinal.index(bid)
+        let b32 = b.to_u32()
+        for op in g.blocks.rows[b].ops {
+            let oi = blood.Ordinal.index(op)
+            let ord = ord_op.len()
+            let prev = op_ord[oi]
+            if prev != std.u32.MAX {
+                if dup_next.len() == 0 { dup_next = Vec.filled(ord, std.u32.MAX) }
+                dup_next.push(prev)
+            } else if dup_next.len() > 0 {
+                dup_next.push(std.u32.MAX)
+            }
+            op_ord[oi] = ord.to_u32()
+            ord_op.push(oi.to_u32())
+            ord_blk.push(b32)
+        }
+    }
+    if ord_op.len() == 0 { return }
+    let order = ShellOpOrder { op_ord, ord_op, ord_blk, dup_next }
+    live_shell_solve_multi(mode, g.blocks.rows.len(), active_locals, csr, order, unreach, mut out)
+}

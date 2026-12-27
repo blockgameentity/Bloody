@@ -1,0 +1,643 @@
+/// Disassembly `div`/`idiv` gate and Markdown summary writer for `tools/ctgrind`.
+namespace ctgrind;
+
+priv struct Config {
+    priv root: str,
+    priv out: str,
+    priv blood: str,
+    priv cpu: str,
+    priv lto: str,
+    priv include_known_leaks: bool,
+    priv arm64_div: bool,
+    priv arm64_div_only: bool,
+}
+
+@derive(Copy, Eq)
+priv enum DisasmArch {
+    X86_64,
+    Aarch64,
+}
+
+priv struct CheckResult {
+    priv name: str,
+    priv ok: bool,
+    priv detail: str,
+    priv log_path: str,
+}
+
+@derive(Copy, Eq)
+priv enum DivStatus {
+    Pass,
+    Skipped,
+    Failed,
+}
+
+@derive(Copy, Eq)
+priv enum SymScope {
+    Other,
+    Crypto,
+    Redacted,
+    Tls,
+    Harness,
+}
+
+priv struct DivReport {
+    priv arch: DisasmArch,
+    priv status: DivStatus,
+    priv format_headers: u64,
+    priv crypto_syms: u64,
+    priv redacted_syms: u64,
+    priv tls_syms: u64,
+    priv harness_syms: u64,
+    priv crypto_insns: u64,
+    priv tls_insns: u64,
+    priv harness_insns: u64,
+    priv unrecognized_insns: u64,
+    priv total_div: u64,
+    priv total_idiv: u64,
+    priv violations: Vec<str>,
+    priv lines: Vec<str>,
+    priv detail: str,
+}
+
+priv fn empty_div_report_arch(arch: DisasmArch, status: DivStatus, detail: str) -> DivReport {
+    DivReport {
+        arch,
+        status,
+        format_headers: 0,
+        crypto_syms: 0,
+        redacted_syms: 0,
+        tls_syms: 0,
+        harness_syms: 0,
+        crypto_insns: 0,
+        tls_insns: 0,
+        harness_insns: 0,
+        unrecognized_insns: 0,
+        total_div: 0,
+        total_idiv: 0,
+        violations: [],
+        lines: [],
+        detail: detail.clone(),
+    }
+}
+
+priv fn empty_div_report(status: DivStatus, detail: str) -> DivReport {
+    empty_div_report_arch(.X86_64, status, detail)
+}
+
+priv fn div_mnemonic_labels(arch: DisasmArch) -> (str, str) {
+    match arch {
+        .X86_64 => ("div", "idiv")
+        .Aarch64 => ("udiv", "sdiv")
+    }
+}
+
+priv const EXCERPT_CHUNK_BYTES: u64 = 4096
+priv const EXCERPT_MAX_BYTES: u64 = 65536
+
+priv fn read_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Reads at most `limit` lines (bounded to `EXCERPT_MAX_BYTES` bytes) in `EXCERPT_CHUNK_BYTES`
+/// chunks via `std.sys.Fs.read_at`, stopping at the `limit`-th newline so large failure logs are
+/// not loaded into memory just to render a short excerpt.
+priv fn read_head_lines(path: str, limit: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if limit == 0 { return "" }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let buf = std.bytes.Bytes.with_capacity(EXCERPT_CHUNK_BYTES)
+    let off: u64 = 0
+    let cut: u64 = 0
+    let lines: u64 = 0
+    try {
+        while lines < limit && off < EXCERPT_MAX_BYTES {
+            let rem = EXCERPT_MAX_BYTES - off
+            let want = if rem < EXCERPT_CHUNK_BYTES { rem } else { EXCERPT_CHUNK_BYTES }
+            let n = std.sys.Fs.read_at(fd, off, want, mut buf)?
+            if n == 0 { break }
+            let end = off + n
+            for i in off..end {
+                if buf.byte(i) == '\n' {
+                    lines += 1
+                    if lines >= limit {
+                        cut = i + 1
+                        break
+                    }
+                }
+            }
+            off = end
+            if lines < limit { cut = off }
+        }
+    } catch {
+        err => { std.sys.Fs.close_quiet(move fd); fail err }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    head_lines(std.text.from_utf8_lossy(buf.view_of()[0..cut]), limit)
+}
+
+priv fn append_div_hits(mut md: str, heading: str, lines: [str]) {
+    if lines.len == 0 { return }
+    md.push("\n### $heading\n\n")
+    let body = ""
+    let shown: u64 = 0
+    for h in lines {
+        if shown >= 40 { break }
+        body.push("$h\n")
+        shown += 1
+    }
+    push_fenced_block(mut md, body)
+}
+
+priv fn append_failure_excerpt(mut md: str, name: str, log_path: str) needs { std.sys.Fs } {
+    let excerpt = try { read_head_lines(log_path, 40)? } catch {
+        std.sys.IoError { kind, .. } => head_lines("(could not read $log_path: $kind)\n", 40)
+    }
+    if excerpt.len() > 0 {
+        md.push("\n### Failure excerpt: `$name`\n\n")
+        push_fenced_block(mut md, excerpt)
+    }
+}
+
+priv fn is_lower_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn valid_clone_suffix(tail: str) -> bool {
+    if tail == ".cold" { return true }
+    let prefixes: [str; 5] = [".llvm.", ".cold.", ".part.", ".isra.", ".constprop."]
+    for p in prefixes {
+        if tail.starts_with(p) {
+            return all_digits(tail[p.len()..tail.len()])
+        }
+    }
+    false
+}
+
+/// Extracts `<name>` strictly from `blood$<name>$<32-lower-hex>[.<clone>]`.
+/// Returns `None` for any unmangled, short-hashed, uppercase-hashed, or unrecognized suffix so
+/// canonical frame matching fails closed even when `classify_sym` scans the symbol.
+priv fn canonical_allowlist_name(sym: str) -> Option<str> from {} {
+    if !sym.starts_with("blood$$") { return .None }
+    let n = sym.len()
+    let start: u64 = 6
+    let d2 = std.text.find_byte_in(sym, start, n, '$')
+    if d2 <= start || d2 + 33 > n { return .None }
+    for i in d2 + 1..d2 + 33 {
+        if !is_lower_hex(sym.byte(i)) { return .None }
+    }
+    if d2 + 33 < n && !valid_clone_suffix(sym[d2 + 33..n]) { return .None }
+    .Some(sym[start..d2].clone())
+}
+
+priv fn is_div_mnemonic_for(arch: DisasmArch, tok: str) -> u8 {
+    // 0 = neither, 1 = unsigned (div/udiv), 2 = signed (idiv/sdiv)
+    match arch {
+        .X86_64 => {
+            if tok == "div" || tok == "divb" || tok == "divw" || tok == "divl" || tok == "divq" { return 1 }
+            if tok == "idiv" || tok == "idivb" || tok == "idivw" || tok == "idivl" || tok == "idivq" { return 2 }
+            0
+        }
+        .Aarch64 => {
+            if tok == "udiv" { return 1 }
+            if tok == "sdiv" { return 2 }
+            0
+        }
+    }
+}
+
+priv fn is_x86_prefix(tok: str) -> bool {
+    tok == "rex"
+        || tok.starts_with("rex.")
+        || tok == "lock"
+        || tok == "rep"
+        || tok == "repe"
+        || tok == "repz"
+        || tok == "repne"
+        || tok == "repnz"
+        || tok == "data16"
+        || tok == "addr32"
+        || tok == "cs"
+        || tok == "ds"
+        || tok == "es"
+        || tok == "fs"
+        || tok == "gs"
+        || tok == "ss"
+        || tok == "notrack"
+        || tok == "bnd"
+        || tok == "xacquire"
+        || tok == "xrelease"
+        || tok == "wait"
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn all_lower_hex(tok: str) -> bool {
+    if tok.len() == 0 { return false }
+    for i in 0u64..tok.len() {
+        if !is_lower_hex(tok.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_valid_insn_token_for(arch: DisasmArch, tok: str) -> bool {
+    let n = tok.len()
+    if n == 0 { return false }
+    // Reject decoder failures (`(bad)`), data directives (`.byte`/`.word`/etc.), and 2-hex-digit
+    // raw opcode bytes (e.g. `48`, `89`, `ab`, `f7`, `c3`) or, on AArch64, 8-hex-digit raw
+    // 32-bit instruction words (e.g. `d65f03c0`) when `objdump` is invoked without
+    // `--no-show-raw-insn`. No x86-64 or AArch64 mnemonic matches those shapes.
+    if n == 2 && all_lower_hex(tok) { return false }
+    if (arch is .Aarch64) && n == 8 && all_lower_hex(tok) { return false }
+    let first = tok.byte(0)
+    if first < 'a' || first > 'z' { return false }
+    for i in 1u64..n {
+        let b = tok.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum InsnParse {
+    Other,
+    Div,
+    Idiv,
+    Invalid,
+}
+
+/// Parses an `objdump -d --no-show-raw-insn` instruction line `<ws>*<hex>+:<ws>+<mnemonic>...`
+/// independently of leading indentation (column-zero addresses are parsed).
+priv fn parse_insn_line_for(arch: DisasmArch, dis: str, lo: u64, hi: u64) -> InsnParse {
+    let p = lo
+    while p < hi && is_ws(dis.byte(p)) { p += 1 }
+    let addr_start = p
+    while p < hi && is_hex_digit(dis.byte(p)) { p += 1 }
+    if p == addr_start || p >= hi || dis.byte(p) != ':' { return .Invalid }
+    p += 1
+    let ws_start = p
+    while p < hi && is_ws(dis.byte(p)) { p += 1 }
+    if p == ws_start || p >= hi { return .Invalid }
+    loop (cur: u64 = p) {
+        while cur < hi && is_ws(dis.byte(cur)) { cur += 1 }
+        if cur >= hi { break .Invalid }
+        let start = cur
+        while cur < hi && !is_ws(dis.byte(cur)) { cur += 1 }
+        if cur == start { break .Invalid }
+        let tok = dis[start..cur]
+        if !is_valid_insn_token_for(arch, tok) { break .Invalid }
+        if (arch is .X86_64) && is_x86_prefix(tok) {
+            continue(cur)
+        }
+        let kind = is_div_mnemonic_for(arch, tok)
+        break if kind == 1 { .Div } else if kind == 2 { .Idiv } else { .Other }
+    }
+}
+
+priv fn parse_header_symbol(dis: str, lo: u64, hi: u64) -> str from {} {
+    if hi - lo < 4 || is_ws(dis.byte(lo)) { return "" }
+    if dis.byte(hi - 2) != '>' || dis.byte(hi - 1) != ':' { return "" }
+    let lt = std.text.find_byte_in(dis, lo, hi, '<')
+    let gt = hi - 2
+    if lt + 1 >= gt { return "" }
+    dis[lt + 1..gt].clone()
+}
+
+priv fn classify_sym(sym: str) -> SymScope {
+    if sym.starts_with("blood$$std.crypto.") || sym.starts_with("std.crypto.") || sym.starts_with("blood$$std.hash.") || sym.starts_with("std.hash.") {
+        .Crypto
+    } else if sym.starts_with("blood$$std.Redacted.") || sym.starts_with("std.Redacted.") {
+        .Redacted
+    } else if sym.starts_with("blood$$tls_tls.")
+        || sym.starts_with("tls_tls.")
+        || sym.starts_with("blood$$tls.")
+        || sym.starts_with("tls.")
+    {
+        .Tls
+    } else if sym.starts_with("blood$$ctgrind_harness_ctgrind_harness.")
+        || sym.starts_with("ctgrind_harness_ctgrind_harness.")
+        || sym.starts_with("blood$$ctgrind_harness.")
+        || sym.starts_with("ctgrind_harness.")
+    {
+        .Harness
+    } else {
+        .Other
+    }
+}
+
+priv fn scope_tag(scope: SymScope) -> str {
+    match scope {
+        .Crypto => "crypto"
+        .Redacted => "redacted"
+        .Tls => "tls"
+        .Harness => "harness"
+        .Other => "other"
+    }
+}
+
+priv fn extract_file_format(line: str) -> Option<str> {
+    let gnu = ":     file format "
+    match (try std.text.find(line, gnu)) {
+        .Ok(idx) => return .Some(line[idx + gnu.len()..line.len()].clone())
+        .Err(_) => ()
+    }
+    let llvm = ":\tfile format "
+    match (try std.text.find(line, llvm)) {
+        .Ok(idx) => return .Some(line[idx + llvm.len()..line.len()].clone())
+        .Err(_) => ()
+    }
+    .None
+}
+
+priv fn format_matches_arch(fmt: str, arch: DisasmArch) -> bool {
+    let low = std.text.lower(fmt)
+    match arch {
+        .X86_64 => low.contains("x86-64") || low.contains("x86_64")
+        .Aarch64 => low.contains("aarch64") || low.contains("arm64")
+    }
+}
+
+/// Every integer division (`div`/`idiv` on x86-64, `udiv`/`sdiv` on AArch64) in a scanned scope
+/// is a violation; no instruction is allowlisted. Floating-point division (`divsd`/`vdivpd`/`fdiv`)
+/// is not integer division.
+priv fn scan_objdump_arch(dis: str, arch: DisasmArch) -> DivReport {
+    let (u_label, s_label) = div_mnemonic_labels(arch)
+    let format_headers: u64 = 0
+    let crypto_syms: u64 = 0
+    let redacted_syms: u64 = 0
+    let tls_syms: u64 = 0
+    let harness_syms: u64 = 0
+    let crypto_insns: u64 = 0
+    let tls_insns: u64 = 0
+    let harness_insns: u64 = 0
+    let unrecognized_insns: u64 = 0
+    let total_div: u64 = 0
+    let total_idiv: u64 = 0
+    let lines: Vec<str> = []
+    let violations: Vec<str> = []
+    let cur_sym = ""
+    let scope: SymScope = .Other
+    let in_data = false
+    let n = dis.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.text.find_byte_in(dis, pos, n, '\n')
+        let hi = if nl > pos && dis.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let next = if nl < n { nl + 1 } else { n }
+        let line = dis[pos..hi]
+        let trimmed = line.trim()
+        if trimmed.len() == 0 {
+            // Preserve `scope` across blank lines so a blank line cannot hide a subsequent div/idiv.
+            pos = next
+            continue
+        }
+        if !is_ws(dis.byte(pos)) {
+            if line.starts_with("Disassembly of section ") && line.ends_with(":") {
+                scope = .Other
+                in_data = false
+                pos = next
+                continue
+            }
+            if extract_file_format(line) is .Some(fmt) {
+                format_headers += 1
+                if !format_matches_arch(fmt, arch) {
+                    let msg = "[VIOLATION:arch] unexpected file format: $trimmed"
+                    violations.push(msg.clone())
+                    lines.push(move msg)
+                }
+                scope = .Other
+                in_data = false
+                pos = next
+                continue
+            }
+        }
+        let hdr = parse_header_symbol(dis, pos, hi)
+        if hdr.len() > 0 {
+            if arch is .Aarch64 {
+                if hdr == "$$d" || hdr.starts_with("$$d.") {
+                    // Inline literal pools / jump tables inside a function keep `scope`/`cur_sym`
+                    // so the subsequent `$x` resumes scanning trailing instructions.
+                    in_data = true
+                    pos = next
+                    continue
+                }
+                if hdr == "$$x" || hdr.starts_with("$$x.") {
+                    in_data = false
+                    pos = next
+                    continue
+                }
+            }
+            in_data = false
+            scope = classify_sym(hdr)
+            match scope {
+                .Crypto => crypto_syms += 1
+                .Redacted => redacted_syms += 1
+                .Tls => tls_syms += 1
+                .Harness => harness_syms += 1
+                .Other => ()
+            }
+            cur_sym = move hdr
+            pos = next
+            continue
+        }
+        if !(scope is .Other) {
+            if in_data || trimmed == "..." {
+                pos = next
+                continue
+            }
+            let parsed = parse_insn_line_for(arch, dis, pos, hi)
+            if parsed is .Invalid {
+                unrecognized_insns += 1
+                if violations.len() < 32 {
+                    let msg = "[VIOLATION:parse] [${scope_tag(scope)}] $cur_sym :: $trimmed"
+                    violations.push(msg.clone())
+                    lines.push(move msg)
+                }
+                pos = next
+                continue
+            }
+            match scope {
+                .Crypto => crypto_insns += 1
+                .Tls => tls_insns += 1
+                .Harness => harness_insns += 1
+                .Redacted | .Other => ()
+            }
+            if parsed is .Idiv {
+                total_idiv += 1
+                let msg = "[VIOLATION:$s_label] [${scope_tag(scope)}] $cur_sym :: $trimmed"
+                violations.push(msg.clone())
+                lines.push(move msg)
+            } else if parsed is .Div {
+                total_div += 1
+                let msg = "[VIOLATION:$u_label] [${scope_tag(scope)}] $cur_sym :: $trimmed"
+                violations.push(msg.clone())
+                lines.push(move msg)
+            }
+        }
+        pos = next
+    }
+    let coverage = "std.crypto=$crypto_syms/$crypto_insns, tls=$tls_syms/$tls_insns, harness=$harness_syms/$harness_insns (syms/insns)"
+    if crypto_syms == 0 || tls_syms == 0 || harness_syms == 0 || crypto_insns == 0 || tls_insns == 0 || harness_insns == 0 {
+        return DivReport {
+            arch, status: .Failed, format_headers,
+            crypto_syms, redacted_syms, tls_syms, harness_syms,
+            crypto_insns, tls_insns, harness_insns, unrecognized_insns,
+            total_div, total_idiv, violations, lines,
+            detail: "incomplete disassembly coverage: $coverage (stripped, mangling drift, or unparsed instructions)",
+        }
+    }
+    let bad = violations.len()
+    let counts = "$coverage; $u_label=$total_div, $s_label=$total_idiv"
+    if bad > 0 || unrecognized_insns > 0 {
+        DivReport {
+            arch, status: .Failed, format_headers,
+            crypto_syms, redacted_syms, tls_syms, harness_syms,
+            crypto_insns, tls_insns, harness_insns, unrecognized_insns,
+            total_div, total_idiv, violations, lines,
+            detail: "$counts — $bad violation(s), unrecognized=$unrecognized_insns",
+        }
+    } else {
+        DivReport {
+            arch, status: .Pass, format_headers,
+            crypto_syms, redacted_syms, tls_syms, harness_syms,
+            crypto_insns, tls_insns, harness_insns, unrecognized_insns,
+            total_div, total_idiv, violations, lines,
+            detail: "$counts (0 violations)",
+        }
+    }
+}
+
+priv fn scan_objdump(dis: str) -> DivReport {
+    scan_objdump_arch(dis, .X86_64)
+}
+
+priv fn head_lines(text: str, limit: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for line_v in std.text.lines_views(text) {
+        if count >= limit { break }
+        out.push(line_v)
+        out.push("\n")
+        count += 1
+    }
+    out
+}
+
+priv fn md_cell(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let start: u64 = 0
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == '|' || b == '\n' || b == '\r' {
+            if i > start { out.push(s[start..i]) }
+            out.push(if b == '|' { "\\|" } else { " " })
+            start = i + 1
+        }
+    }
+    if start < n { out.push(s[start..n]) }
+    out
+}
+
+priv fn push_fenced_block(mut md: str, body: str) {
+    let max_run: u64 = 0
+    let run_len: u64 = 0
+    for i in 0u64..body.len() {
+        if body.byte(i) == '`' {
+            run_len += 1
+            if run_len > max_run { max_run = run_len }
+        } else {
+            run_len = 0
+        }
+    }
+    let fence_len = if max_run >= 3 { max_run + 1 } else { 3 }
+    let fence = ""
+    for _ in 0u64..fence_len { fence.push("`") }
+    md.push("$fence\n")
+    md.push(body)
+    if body.len() > 0 && body.byte(body.len() - 1) != '\n' {
+        md.push("\n")
+    }
+    md.push("$fence\n")
+}
+
+priv fn div_status_label(st: DivStatus) -> str {
+    match st {
+        .Pass => "PASS"
+        .Skipped => "SKIP"
+        .Failed => "FAIL"
+    }
+}
+
+priv fn write_summary(
+    out_dir: str,
+    cfg: Config,
+    checks: [CheckResult],
+    known: [KnownLeakResult],
+    div: DivReport,
+    arm64_div: DivReport,
+    overall_ok: bool,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let verdict = if overall_ok { "PASS" } else { "FAIL" }
+    let md = "## Crypto `ctgrind` — $verdict\n\n"
+    md.push("- **CPU:** `${cfg.cpu}` · **LTO:** `${cfg.lto}` · **Runtime:** `BLOOD_RT_NOCACHE=1 BLOOD_RT_SCRUB=1`\n")
+    md.push("- **Integer `div`/`idiv` (x86-64):** `div=${div.total_div}`, `idiv=${div.total_idiv}`, violations `${div.violations.len()}` (zero allowlisted)\n")
+    if cfg.arm64_div {
+        md.push("- **Integer `udiv`/`sdiv` (aarch64):** `udiv=${arm64_div.total_div}`, `sdiv=${arm64_div.total_idiv}`, violations `${arm64_div.violations.len()}` (zero allowlisted)\n")
+    }
+    md.push("\n| Check | Status | Detail |\n|---|---|---|\n")
+    for c in checks {
+        let st = if c.ok { "PASS" } else { "FAIL" }
+        md.push("| `${md_cell(c.name)}` | $st | ${md_cell(c.detail)} |\n")
+    }
+    md.push("| `objdump-div` | ${div_status_label(div.status)} | ${md_cell(div.detail)} |\n")
+    if cfg.arm64_div {
+        md.push("| `objdump-arm64-div` | ${div_status_label(arm64_div.status)} | ${md_cell(arm64_div.detail)} |\n")
+    }
+    if known.len() > 0 {
+        md.push("\n### Tracked Pre-Existing CT Findings (baseline-gated)\n\n")
+        md.push("| Suite | Status | Valgrind Summary | Location | Root Cause |\n|---|---|---|---|---|\n")
+        for k in known {
+            let kst = match k.status {
+                .Known => "KNOWN_ISSUE"
+                .Resolved => "RESOLVED"
+                .Failed => "FAIL"
+            }
+            let sum = if k.summary_line.len() > 0 { k.summary_line } else { k.detail }
+            md.push("| `${md_cell(k.name)}` | $kst | ${md_cell(sum)} | `${md_cell(k.location)}` | ${md_cell(k.root_cause)} |\n")
+        }
+    }
+    append_div_hits(mut md, "`objdump -d` `div`/`idiv` gate hits", div.lines.view_of())
+    if cfg.arm64_div {
+        append_div_hits(mut md, "`llvm-objdump -d` `udiv`/`sdiv` (aarch64) gate hits", arm64_div.lines.view_of())
+    }
+    for c in checks {
+        if !c.ok && c.log_path.len() > 0 {
+            append_failure_excerpt(mut md, c.name, c.log_path)
+        }
+    }
+    for k in known {
+        if (k.status is .Failed) && k.log_path.len() > 0 {
+            append_failure_excerpt(mut md, k.name, k.log_path)
+        }
+    }
+    let path = "$out_dir/summary.md"
+    match (try std.sys.Fs.write_atomic(path, md)) {
+        .Ok(_) => true
+        .Err(e) => {
+            std.sys.Stdio.eprintln("ctgrind: error: failed to write $path: $e")
+            false
+        }
+    }
+}

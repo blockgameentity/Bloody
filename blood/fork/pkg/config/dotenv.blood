@@ -1,0 +1,749 @@
+/// Pure, deterministic `.env` parser with exact 1-based `line:col` provenance, all-errors-at-once
+/// accumulation, and zero secret echo in parse errors.
+///
+/// Performs no I/O, no `setenv`, no shell execution, and no `$VAR` expansion.
+namespace config.dotenv
+
+/// One parsed `.env` assignment with the 1-based `line:col` where its key starts.
+///
+/// Intentionally omits `std.Show` so raw values are not printed implicitly.
+@derive(std.Eq)
+pub struct Entry {
+    pub key: str,
+    pub value: str,
+    pub line: u64,
+    pub col: u64,
+}
+
+@derive(Copy, std.Eq)
+priv struct DotEnvCursor {
+    priv at: u64,
+    priv line: u64,
+    priv col: u64,
+}
+
+@inline
+priv fn dotenv_is_hspace(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+@inline
+@overflow(wrap)
+priv fn dotenv_is_key_start(b: u8) -> bool {
+    ((b | 32u8) - 'a') < 26u8 || b == '_'
+}
+
+@inline
+@overflow(wrap)
+priv fn dotenv_is_key_cont(b: u8) -> bool {
+    ((b | 32u8) - 'a') < 26u8 || (b - '0') < 10u8 || b == '_'
+}
+
+@cold
+priv fn dotenv_is_valid_key(text: str, start: u64, end: u64) -> bool {
+    let tb: [u8] = text
+    start < end && dotenv_is_key_start(tb[start]) && dotenv_skip_key_cont(tb, start + 1u64, end) == end
+}
+
+@inline
+@overflow(wrap)
+priv fn dotenv_skip_key_cont(bs: [u8], from: u64, n: u64) -> u64 {
+    let i: u64 = from
+    if n >= 32u64 {
+        let v32 = std.simd.u8x32.splat(32u8)
+        let va = std.simd.u8x32.splat('a')
+        let v26 = std.simd.u8x32.splat(26u8)
+        let v0 = std.simd.u8x32.splat('0')
+        let v10 = std.simd.u8x32.splat(10u8)
+        let vu = std.simd.u8x32.splat('_')
+        let lim: u64 = n - 32u64
+        while i <= lim {
+            let v = std.simd.u8x32.load(bs, i)
+            let ok = (((v | v32) - va) < v26) | ((v - v0) < v10) | (v == vu)
+            let stop: u32 = ok.bitmask() ^ 0xFFFF_FFFFu32
+            if stop != 0u32 {
+                return i + stop.to_u64().trailing_zeros()
+            }
+            i += 32u64
+        }
+    }
+    while i < n && dotenv_is_key_cont(bs[i]) {
+        i += 1u64
+    }
+    i
+}
+
+@inline
+priv fn dotenv_col_step(b: u8) -> u64 {
+    if (b & 0xC0u8) == 0x80u8 { 0 } else { 1 }
+}
+
+@inline
+@overflow(wrap)
+priv fn dotenv_advance_byte(text: str, mut c: DotEnvCursor) {
+    let b: u8 = text.byte(c.at)
+    c.at += 1u64
+    c.col += dotenv_col_step(b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dotenv_skip_ascii(bs: [u8], from: u64, n: u64, s1: u8, s2: u8) -> u64 {
+    let a1: u64 = from
+    if n >= 32u64 {
+        let v_nul = std.simd.u8x32.splat(0u8)
+        let v_lf = std.simd.u8x32.splat(10u8)
+        let v_cr = std.simd.u8x32.splat(13u8)
+        let v_s1 = std.simd.u8x32.splat(s1)
+        let v_s2 = std.simd.u8x32.splat(s2)
+        let v_hi = std.simd.u8x32.splat(0x80u8)
+        let lim: u64 = n - 32u64
+        while a1 <= lim {
+            let v = std.simd.u8x32.load(bs, a1)
+            let stop: u32 = (((v == v_nul) | (v == v_lf))
+                | ((v == v_cr) | (v == v_s1))
+                | ((v == v_s2) | (v >= v_hi))).bitmask()
+            if stop != 0u32 {
+                return a1 + stop.to_u64().trailing_zeros()
+            }
+            a1 += 32u64
+        }
+    }
+    while a1 < n {
+        let ch: u8 = bs[a1]
+        if ch == 0u8 || ch == 10u8 || ch == 13u8 || ch == s1 || ch == s2 || ch >= 0x80u8 { break }
+        a1 += 1u64
+    }
+    a1
+}
+
+@inline
+@overflow(wrap)
+priv fn dotenv_skip_hspace(text: str, mut c: DotEnvCursor) {
+    let n: u64 = text.len()
+    while c.at < n && dotenv_is_hspace(text.byte(c.at)) {
+        c.at += 1u64
+        c.col += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn dotenv_is_eol(text: str, at: u64) -> bool {
+    let n: u64 = text.len()
+    if at >= n {
+        return false
+    }
+    let b: u8 = text.byte(at)
+    b == '\n' || (b == '\r' && at + 1u64 < n && text.byte(at + 1u64) == '\n')
+}
+
+@inline
+@overflow(wrap)
+priv fn dotenv_eat_eol(text: str, mut c: DotEnvCursor) -> bool {
+    let n: u64 = text.len()
+    if c.at >= n {
+        return false
+    }
+    let b: u8 = text.byte(c.at)
+    if b == '\n' {
+        c.at += 1u64
+        c.line += 1u64
+        c.col = 1u64
+        return true
+    }
+    if b == '\r' && c.at + 1u64 < n && text.byte(c.at + 1u64) == '\n' {
+        c.at += 2u64
+        c.line += 1u64
+        c.col = 1u64
+        return true
+    }
+    false
+}
+
+@cold
+priv fn dotenv_push_error(
+    mut errors: config.Error,
+    label: str,
+    key: str,
+    line: u64,
+    col: u64,
+    message: str,
+) {
+    let orig: config.Origin = config.Origin.dotenv(label, key, config.Location.new(line, col))
+    errors.push(config.Issue {
+        key: key.clone(),
+        kind: config.IssueKind.InvalidSyntax,
+        message: message.clone(),
+        origin: .Some(orig),
+        secret: false,
+    })
+}
+
+@overflow(wrap)
+priv fn dotenv_skip_to_eol(
+    text: str,
+    label: str,
+    check_ctrl: bool,
+    mut c: DotEnvCursor,
+    mut errors: config.Error,
+) {
+    let bs: [u8] = text
+    let n: u64 = bs.len
+    let saw_nul: bool = false
+    let saw_cr: bool = false
+    while c.at < n {
+        let next: u64 = dotenv_skip_ascii(bs, c.at, n, 0u8, 0u8)
+        if next > c.at {
+            c.col += next - c.at
+            c.at = next
+            if c.at >= n { return }
+        }
+        if dotenv_eat_eol(text, mut c) {
+            return
+        }
+        let b: u8 = bs[c.at]
+        if check_ctrl && b == '\r' && !saw_cr {
+            saw_cr = true
+            dotenv_push_error(mut errors, label, "", c.line, c.col, "unexpected bare carriage return")
+        }
+        if check_ctrl && b == 0u8 && !saw_nul {
+            saw_nul = true
+            dotenv_push_error(mut errors, label, "", c.line, c.col, "unexpected NUL byte")
+        }
+        dotenv_advance_byte(text, mut c)
+    }
+}
+
+@cold
+priv fn dotenv_skip_quoted_literal(text: str, delim: u8, mut c: DotEnvCursor) {
+    let n: u64 = text.len()
+    c.at += 1
+    c.col += 1
+    while c.at < n {
+        let b: u8 = text.byte(c.at)
+        if b == delim {
+            c.at += 1
+            c.col += 1
+            return
+        }
+        if delim == '"' && b == '\\' {
+            c.at += 1
+            c.col += 1
+            if c.at < n && !dotenv_eat_eol(text, mut c) {
+                dotenv_advance_byte(text, mut c)
+            }
+            continue
+        }
+        if dotenv_eat_eol(text, mut c) {
+            continue
+        }
+        dotenv_advance_byte(text, mut c)
+    }
+}
+
+// Skips the remainder of a malformed assignment. When `=` is followed by a single- or
+// double-quoted literal, consumes the entire quoted literal (or advances to EOF if unterminated)
+// so continuation lines are never re-parsed as new keys and echoed into later diagnostics.
+@cold
+priv fn dotenv_skip_after_eq(
+    text: str,
+    label: str,
+    mut c: DotEnvCursor,
+    mut errors: config.Error,
+) {
+    let n: u64 = text.len()
+    if c.at < n && text.byte(c.at) == '=' {
+        c.at += 1
+        c.col += 1
+        dotenv_skip_hspace(text, mut c)
+        if c.at < n {
+            let vfirst: u8 = text.byte(c.at)
+            if vfirst == '\'' || vfirst == '"' {
+                dotenv_skip_quoted_literal(text, vfirst, mut c)
+            }
+        }
+    }
+    dotenv_skip_to_eol(text, label, false, mut c, mut errors)
+}
+
+@derive(Copy)
+priv struct DotEnvQuoteOpen {
+    priv line: u64,
+    priv col: u64,
+    priv start: u64,
+    priv quote: u8,
+}
+
+@overflow(wrap)
+priv fn dotenv_parse_quoted_at(
+    text: str,
+    label: str,
+    key: str,
+    open: DotEnvQuoteOpen,
+    mut c: DotEnvCursor,
+    mut errors: config.Error,
+) -> Option<str> {
+    let is_double: bool = open.quote == '"'
+    let stop2: u8 = if is_double { '\\' } else { open.quote }
+    let bs: [u8] = text
+    let run: u64 = open.start
+    let n: u64 = bs.len
+    let has_esc: bool = false
+    let out: std.text.Builder = std.text.Builder.new()
+    let ok: bool = true
+    let saw_nul: bool = false
+    let saw_cr: bool = false
+    while c.at < n {
+        let a1: u64 = dotenv_skip_ascii(bs, c.at, n, open.quote, stop2)
+        if a1 > c.at {
+            c.col += a1 - c.at
+            c.at = a1
+            if c.at >= n { break }
+        }
+        let b: u8 = bs[c.at]
+        if b == open.quote {
+            let end: u64 = c.at
+            c.at += 1u64
+            c.col += 1u64
+            if !ok { return .None }
+            if !has_esc {
+                let val: str = if end > open.start { text[open.start..end].clone() } else { "" }
+                return .Some(val)
+            }
+            if end > run { out.push_str_range(text, run, end - run) }
+            let val: str = if out.len() <= 23u64 { out.to_str() } else { (move out).finish() }
+            return .Some(val)
+        }
+        if is_double && b == '\\' {
+            let esc_line: u64 = c.line
+            let esc_col: u64 = c.col
+            if ok {
+                if !has_esc {
+                    has_esc = true
+                    out.reserve((c.at - open.start) + 32u64)
+                }
+                if c.at > run { out.push_str_range(text, run, c.at - run) }
+            }
+            c.at += 1u64
+            c.col += 1u64
+            if c.at >= n {
+                dotenv_push_error(mut errors, label, key, open.line, open.col, "unterminated double-quoted value")
+                return .None
+            }
+            let esc: u8 = bs[c.at]
+            let ch: u8 = if esc == 'n' { '\n' } else if esc == 'r' { '\r' } else if esc == 't' { '\t' } else if esc == '"' { '"' } else if esc == '\\' { '\\' } else { 0u8 }
+            if ch != 0u8 {
+                if ok { out.push_byte(ch) }
+                c.at += 1u64
+                c.col += 1u64
+            } else {
+                ok = false
+                dotenv_push_error(mut errors, label, key, esc_line, esc_col, "invalid escape sequence in double-quoted value")
+                if !dotenv_eat_eol(text, mut c) { dotenv_advance_byte(text, mut c) }
+            }
+            run = c.at
+            continue
+        }
+        if dotenv_eat_eol(text, mut c) { continue }
+        if b == '\r' && !saw_cr {
+            saw_cr = true
+            ok = false
+            dotenv_push_error(mut errors, label, key, c.line, c.col, "unexpected bare carriage return")
+        }
+        if b == 0u8 && !saw_nul {
+            saw_nul = true
+            ok = false
+            dotenv_push_error(mut errors, label, key, c.line, c.col, "unexpected NUL byte")
+        }
+        dotenv_advance_byte(text, mut c)
+    }
+    let msg: str = if is_double { "unterminated double-quoted value" } else { "unterminated single-quoted value" }
+    dotenv_push_error(mut errors, label, key, open.line, open.col, msg)
+    .None
+}
+
+priv fn dotenv_parse_single_quoted(text: str, label: str, key: str, mut c: DotEnvCursor, mut errors: config.Error) -> Option<str> {
+    let open: DotEnvQuoteOpen = DotEnvQuoteOpen { line: c.line, col: c.col, start: c.at + 1u64, quote: '\'' }
+    c.at += 1u64
+    c.col += 1u64
+    dotenv_parse_quoted_at(text, label, key, open, mut c, mut errors)
+}
+
+priv fn dotenv_parse_double_quoted_at(text: str, label: str, key: str, open_line: u64, open_col: u64, start: u64, mut c: DotEnvCursor, mut errors: config.Error) -> Option<str> {
+    dotenv_parse_quoted_at(text, label, key, DotEnvQuoteOpen { line: open_line, col: open_col, start, quote: '"' }, mut c, mut errors)
+}
+@overflow(wrap)
+priv fn dotenv_parse_quoted_tail(
+    text: str,
+    label: str,
+    key: str,
+    mut c: DotEnvCursor,
+    mut errors: config.Error,
+) -> bool {
+    let after_quote: u64 = c.at
+    dotenv_skip_hspace(text, mut c)
+    let had_ws: bool = c.at > after_quote
+    if c.at >= text.len() || dotenv_eat_eol(text, mut c) {
+        return true
+    }
+    let b: u8 = text.byte(c.at)
+    if had_ws && b == '#' {
+        dotenv_skip_to_eol(text, label, true, mut c, mut errors)
+        return true
+    }
+    if b == '\r' {
+        dotenv_push_error(mut errors, label, key, c.line, c.col, "unexpected bare carriage return")
+        dotenv_skip_to_eol(text, label, false, mut c, mut errors)
+        return false
+    }
+    dotenv_push_error(
+        mut errors,
+        label,
+        key,
+        c.line,
+        c.col,
+        "unexpected trailing characters after quoted value",
+    )
+    dotenv_skip_to_eol(text, label, false, mut c, mut errors)
+    false
+}
+
+@overflow(wrap)
+priv fn dotenv_parse_unquoted(
+    text: str,
+    label: str,
+    key: str,
+    eq_at: u64,
+    mut c: DotEnvCursor,
+    mut errors: config.Error,
+) -> Option<str> {
+    let start: u64 = c.at
+    let val_end: u64 = start
+    let bs: [u8] = text
+    let n: u64 = bs.len
+    let in_comment: bool = false
+    let ok: bool = true
+    let saw_nul: bool = false
+    while c.at < n {
+        let a0: u64 = c.at
+        let a1: u64 = dotenv_skip_ascii(bs, a0, n, 35u8, 35u8)
+        if a1 > a0 {
+            c.col += a1 - a0
+            if !in_comment {
+                let p: u64 = a1
+                while p > a0 && dotenv_is_hspace(bs[p - 1u64]) { p -= 1u64 }
+                if p > a0 { val_end = p }
+            }
+            c.at = a1
+            if c.at >= n { break }
+        }
+        if dotenv_eat_eol(text, mut c) {
+            break
+        }
+        let b: u8 = bs[c.at]
+        if b == '\r' {
+            dotenv_push_error(mut errors, label, key, c.line, c.col, "unexpected bare carriage return")
+            dotenv_skip_to_eol(text, label, false, mut c, mut errors)
+            return .None
+        }
+        if b == 0u8 && !saw_nul {
+            saw_nul = true
+            ok = false
+            dotenv_push_error(mut errors, label, key, c.line, c.col, "unexpected NUL byte")
+        }
+        if !in_comment && b == '#' && c.at > eq_at + 1u64 && dotenv_is_hspace(bs[c.at - 1u64]) {
+            in_comment = true
+        }
+        if !in_comment && !dotenv_is_hspace(b) {
+            val_end = c.at + 1u64
+        }
+        dotenv_advance_byte(text, mut c)
+    }
+    if ok {
+        let val: str = if val_end > start { text[start..val_end].clone() } else { "" }
+        .Some(val)
+    } else {
+        .None
+    }
+}
+
+priv fn dotenv_consume_export(
+    text: str,
+    label: str,
+    mut c: DotEnvCursor,
+    mut errors: config.Error,
+) -> bool {
+    let n: u64 = text.len()
+    if !text.matches_at(c.at, "export") || c.at + 6 >= n || !dotenv_is_hspace(text.byte(c.at + 6)) {
+        return true
+    }
+    c.at += 6
+    c.col += 6
+    dotenv_skip_hspace(text, mut c)
+    if c.at >= n {
+        dotenv_push_error(mut errors, label, "", c.line, c.col, "expected variable name after 'export'")
+        return false
+    }
+    if dotenv_is_eol(text, c.at) || text.byte(c.at) == '#' {
+        dotenv_push_error(mut errors, label, "", c.line, c.col, "expected variable name after 'export'")
+        dotenv_skip_to_eol(text, label, false, mut c, mut errors)
+        return false
+    }
+    true
+}
+
+@cold
+priv fn dotenv_parse_line_slow(
+    text: str,
+    label: str,
+    mut c: DotEnvCursor,
+    mut errors: config.Error,
+) -> Option<Entry> {
+    let bs: [u8] = text
+    let n: u64 = bs.len
+    dotenv_skip_hspace(text, mut c)
+    if c.at >= n || dotenv_eat_eol(text, mut c) {
+        return .None
+    }
+    if bs[c.at] == '#' {
+        dotenv_skip_to_eol(text, label, true, mut c, mut errors)
+        return .None
+    }
+    if bs[c.at] == 'e' && !dotenv_consume_export(text, label, mut c, mut errors) {
+        return .None
+    }
+    let key_line: u64 = c.line
+    let key_col: u64 = c.col
+    let key_start: u64 = c.at
+    let key_end: u64 = key_start
+    {
+        let found_eq: bool = false
+        let key_nul: bool = false
+        let nul_col: u64 = 0
+        while c.at < n {
+            let b: u8 = bs[c.at]
+            if b == '=' {
+                found_eq = true
+                break
+            }
+            if dotenv_is_eol(text, c.at) {
+                break
+            }
+            if b == 0u8 && !key_nul {
+                key_nul = true
+                nul_col = c.col
+            }
+            if !dotenv_is_hspace(b) {
+                key_end = c.at + 1
+            }
+            dotenv_advance_byte(text, mut c)
+        }
+        if key_nul {
+            dotenv_push_error(mut errors, label, "", key_line, nul_col, "unexpected NUL byte")
+            dotenv_skip_after_eq(text, label, mut c, mut errors)
+            return .None
+        }
+        if !found_eq {
+            dotenv_push_error(mut errors, label, "", key_line, key_col, "missing '=' in assignment")
+            if c.at < n && !dotenv_eat_eol(text, mut c) {
+                dotenv_skip_to_eol(text, label, false, mut c, mut errors)
+            }
+            return .None
+        }
+        if key_end == key_start {
+            dotenv_push_error(mut errors, label, "", key_line, key_col, "empty key before '='")
+            dotenv_skip_after_eq(text, label, mut c, mut errors)
+            return .None
+        }
+        if !dotenv_is_valid_key(text, key_start, key_end) {
+            dotenv_push_error(mut errors, label, "", key_line, key_col, "invalid key name")
+            dotenv_skip_after_eq(text, label, mut c, mut errors)
+            return .None
+        }
+    }
+    let eq_at: u64 = c.at
+    let key: str = text[key_start..key_end].clone()
+    c.at += 1
+    c.col += 1
+    dotenv_skip_hspace(text, mut c)
+    if c.at >= n || dotenv_eat_eol(text, mut c) {
+        return .Some(Entry { key, value: "", line: key_line, col: key_col })
+    }
+    let vfirst: u8 = bs[c.at]
+    if vfirst == '\'' || vfirst == '"' {
+        let parsed: Option<str> = if vfirst == '\'' {
+            dotenv_parse_single_quoted(text, label, key, mut c, mut errors)
+        } else {
+            let ol: u64 = c.line; let oc: u64 = c.col
+            c.at += 1u64; c.col += 1u64
+            dotenv_parse_double_quoted_at(text, label, key, ol, oc, c.at, mut c, mut errors)
+        }
+        let tail_ok: bool = if c.at < n {
+            dotenv_parse_quoted_tail(text, label, key, mut c, mut errors)
+        } else {
+            true
+        }
+        if tail_ok {
+            if move parsed is .Some(value) {
+                return .Some(Entry { key, value, line: key_line, col: key_col })
+            }
+        }
+        return .None
+    }
+    if move dotenv_parse_unquoted(text, label, key, eq_at, mut c, mut errors) is .Some(value) {
+        return .Some(Entry { key, value, line: key_line, col: key_col })
+    }
+    .None
+}
+
+@inline
+@overflow(wrap)
+priv fn dotenv_estimate_cap(n: u64) -> u64 {
+    if n == 0u64 { return 0u64 }
+    let e: u64 = n >> 5u64
+    if e < 4u64 { 4u64 } else if e > 4096u64 { 4096u64 } else { e }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dotenv_try_eol(bs: [u8], at: u64, n: u64) -> u64 {
+    if at >= n { return n }
+    let b: u8 = bs[at]
+    if b == '\n' { return at + 1u64 }
+    if b == '\r' && at + 1u64 < n && bs[at + 1u64] == '\n' { return at + 2u64 }
+    n + 1u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dotenv_emit(
+    text: str, ks: u64, ke: u64, vs: u64, ve: u64,
+    line: u64, col: u64, mut entries: Vec<Entry>,
+) {
+    let key: str = text[ks..ke].clone()
+    let value: str = if ve > vs { text[vs..ve].clone() } else { "" }
+    entries.push(Entry { key, value, line, col })
+}
+
+@cold
+priv fn dotenv_slow_step(
+    text: str, label: str, emit: bool,
+    mut c: DotEnvCursor, mut entries: Vec<Entry>, mut errors: config.Error,
+) {
+    if move dotenv_parse_line_slow(text, label, mut c, mut errors) is .Some(entry) {
+        if emit && errors.is_empty() {
+            entries.push(move entry)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn dotenv_run(
+    text: str, label: str,
+    mut entries: Vec<Entry>, mut errors: config.Error,
+) {
+    let bs: [u8] = text
+    let n: u64 = bs.len
+    let at: u64 = if n >= 3u64 && bs[0u64] == 0xEFu8 && bs[1u64] == 0xBBu8 && bs[2u64] == 0xBFu8 { 3u64 } else { 0u64 }
+    let line: u64 = 1u64
+    let emit: bool = true
+    while at < n {
+        let ls: u64 = at
+        let p: u64 = at
+        while p < n && dotenv_is_hspace(bs[p]) { p += 1u64 }
+        if p >= n { break }
+        let b0: u8 = bs[p]
+        let eol0: u64 = dotenv_try_eol(bs, p, n)
+        if eol0 <= n { at = eol0; line += 1u64; continue }
+        if b0 == '#' {
+            let nxt: u64 = dotenv_try_eol(bs, dotenv_skip_ascii(bs, p + 1u64, n, 0u8, 0u8), n)
+            if nxt <= n { at = nxt; line += 1u64; continue }
+        } else {
+            if emit && entries.is_empty() { entries.reserve(dotenv_estimate_cap(n - p)) }
+            let ks: u64 = p
+            let ok_kw: bool = true
+            if b0 == 'e' && p + 6u64 < n && bs[p + 1u64] == 'x' && bs[p + 2u64] == 'p'
+                && bs[p + 3u64] == 'o' && bs[p + 4u64] == 'r' && bs[p + 5u64] == 't'
+                && dotenv_is_hspace(bs[p + 6u64]) {
+                let ep: u64 = p + 7u64
+                while ep < n && dotenv_is_hspace(bs[ep]) { ep += 1u64 }
+                if ep < n && dotenv_is_key_start(bs[ep]) { ks = ep } else { ok_kw = false }
+            }
+            if ok_kw && dotenv_is_key_start(bs[ks]) {
+                let ke: u64 = dotenv_skip_key_cont(bs, ks + 1u64, n)
+                let sp: u64 = ke
+                while sp < n && dotenv_is_hspace(bs[sp]) { sp += 1u64 }
+                if sp < n && bs[sp] == '=' {
+                    let vp: u64 = sp + 1u64
+                    while vp < n && dotenv_is_hspace(bs[vp]) { vp += 1u64 }
+                    let nxt: u64 = dotenv_try_eol(bs, vp, n)
+                    let vs: u64 = vp
+                    let ve: u64 = vp
+                    if nxt > n {
+                        let vf: u8 = bs[vp]
+                        if vf == '\'' || vf == '"' {
+                            vs = vp + 1u64
+                            let a1: u64 = dotenv_skip_ascii(bs, vs, n, vf, if vf == '"' { '\\' } else { '\'' })
+                            if a1 < n && bs[a1] == vf {
+                                ve = a1
+                                let tp: u64 = a1 + 1u64
+                                while tp < n && dotenv_is_hspace(bs[tp]) { tp += 1u64 }
+                                nxt = dotenv_try_eol(bs, tp, n)
+                                if nxt > n && tp < n && tp > a1 + 1u64 && bs[tp] == '#' {
+                                    nxt = dotenv_try_eol(bs, dotenv_skip_ascii(bs, tp + 1u64, n, 0u8, 0u8), n)
+                                }
+                            } else if vf == '"' && a1 < n && bs[a1] == '\\' {
+                                let key: str = text[ks..ke].clone()
+                                let c = DotEnvCursor { at: a1, line, col: (a1 - ls) + 1u64 }
+                                let parsed = dotenv_parse_double_quoted_at(text, label, key, line, (vp - ls) + 1u64, vs, mut c, mut errors)
+                                let tn: u64 = dotenv_try_eol(bs, c.at, n)
+                                let tail_ok: bool = if tn <= n { c.at = tn; c.line += 1u64; true }
+                                    else { dotenv_parse_quoted_tail(text, label, key, mut c, mut errors) }
+                                if tail_ok && emit && errors.is_empty() {
+                                    if move parsed is .Some(value) {
+                                        let kc: u64 = (ks - ls) + 1u64
+                                        entries.push(Entry { key, value, line, col: kc })
+                                    }
+                                }
+                                at = c.at; line = c.line
+                                if !errors.is_empty() { emit = false }
+                                continue
+                            }
+                        } else if vf != '#' && vf != 0u8 && vf != '\r' {
+                            let a1: u64 = dotenv_skip_ascii(bs, vp, n, '#', '#')
+                            nxt = dotenv_try_eol(bs, a1, n)
+                            if nxt > n && a1 < n && bs[a1] == '#' && a1 > vp && dotenv_is_hspace(bs[a1 - 1u64]) {
+                                nxt = dotenv_try_eol(bs, dotenv_skip_ascii(bs, a1 + 1u64, n, 0u8, 0u8), n)
+                            }
+                            if nxt <= n {
+                                ve = a1
+                                while ve > vp && dotenv_is_hspace(bs[ve - 1u64]) { ve -= 1u64 }
+                            }
+                        }
+                    }
+                    if nxt <= n {
+                        if emit { dotenv_emit(text, ks, ke, vs, ve, line, (ks - ls) + 1u64, mut entries) }
+                        at = nxt; line += 1u64; continue
+                    }
+                }
+            }
+        }
+        let c = DotEnvCursor { at: ls, line, col: 1u64 }
+        dotenv_slow_step(text, label, emit, mut c, mut entries, mut errors)
+        at = c.at; line = c.line
+        if !errors.is_empty() { emit = false }
+    }
+}
+
+/// Parses `.env` text tagged with `label`, preserving duplicate keys in source order.
+///
+/// Accumulates all syntax issues before failing with [[config.Error]]; no raw value text,
+/// invalid key text, or line content is echoed into any reported error.
+pub fn parse(text: str, label: str) -> Vec<Entry> fails { config.Error } {
+    let entries: Vec<Entry> = []
+    let errors: config.Error = config.Error.new()
+    dotenv_run(text, label, mut entries, mut errors)
+    if !errors.is_empty() { fail errors }
+    entries
+}

@@ -1,0 +1,489 @@
+namespace bsort
+
+// GNU `sort` (`LC_ALL=C`) key extraction and text comparison, byte for byte: the half of
+// `bsort` that decides which bytes a key covers and how `-d`, `-i` and `-f` read them.
+//
+// A record is `data[line_off .. line_off + line_len]`, with `line_len` excluding the record's
+// terminator, so `'\n'` only occurs inside a `-z` record, where GNU still counts it among the
+// blanks. Every span is half-open and clamped to the record, matching `sort.c`'s
+// `begfield`/`limfield`.
+
+/// Always-inline ASCII digit check (avoids out-of-line `std.text.is_ascii_*` calls).
+@inline(always)
+@overflow(wrap)
+priv fn key_is_digit(b: u8) -> bool {
+    (b - '0') <= 9u8
+}
+
+/// Always-inline ASCII letter check (avoids out-of-line `std.text.is_ascii_upper`).
+@inline(always)
+@overflow(wrap)
+priv fn key_is_alpha(b: u8) -> bool {
+    ((b | 32u8) - 'a') <= 25u8
+}
+
+/// Always-inline ASCII alphanumeric check.
+@inline(always)
+@overflow(wrap)
+priv fn key_is_alnum(b: u8) -> bool {
+    (b - '0') <= 9u8 || ((b | 32u8) - 'a') <= 25u8
+}
+
+/// Always-inline ASCII uppercase fold.
+@inline(always)
+@overflow(wrap)
+priv fn key_to_upper(b: u8) -> u8 {
+    if (b - 'a') <= 25u8 { b - 32u8 } else { b }
+}
+
+/// Always-inline ASCII whitespace check matching `std.bytes.is_space` (`' '`, `'\t'..'\r'`).
+@inline(always)
+@overflow(wrap)
+priv fn key_is_space(b: u8) -> bool {
+    b == ' ' || (b - 9u8) <= 4u8
+}
+
+/// SWAR check whether all 8 bytes of `w` are printable ASCII (`32..=126`).
+@inline(always)
+@overflow(wrap)
+priv fn key_is_all_print_u64(w: u64) -> bool {
+    if (w & 0x8080_8080_8080_8080u64) != 0u64 { return false }
+    let lt32: u64 = (w - 0x2020_2020_2020_2020u64) & 0x8080_8080_8080_8080u64
+    let eq127: u64 = (w + 0x0101_0101_0101_0101u64) & 0x8080_8080_8080_8080u64
+    (lt32 | eq127) == 0u64
+}
+
+/// GNU's blank class: space, TAB and newline. ``\v``, ``\f`` and ``\r`` are not blank.
+@inline(always)
+@overflow(wrap)
+priv fn key_is_blank(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n'
+}
+
+/// `-d`'s byte class: blanks, ASCII digits, and uppercase and lowercase letters.
+@inline(always)
+@overflow(wrap)
+priv fn key_is_dict(b: u8) -> bool {
+    key_is_blank(b) || key_is_alnum(b)
+}
+
+/// `-i`'s printable class: ASCII 32 through 126 inclusive.
+@inline(always)
+@overflow(wrap)
+priv fn key_is_print(b: u8) -> bool {
+    (b - 32u8) <= 94u8
+}
+
+/// Builds a 256-byte filter/fold lookup table (0 = dropped byte, 1..255 = kept byte;
+/// NUL is always dropped by both `-d` and `-i`). `kind`: 0=dict, 1=dict+fold, 2=print, 3=print+fold.
+@overflow(wrap)
+priv fn key_build_filter_lut(kind: u8) -> [u8; 256] {
+    let lut: [u8; 256] = [0u8; 256]
+    let dict: bool = kind == 0u8 || kind == 1u8
+    let fold: bool = kind == 1u8 || kind == 3u8
+    for i in 0u64..256u64 {
+        let b: u8 = i.to_u8()
+        let keep: bool = if dict { key_is_dict(b) } else { key_is_print(b) }
+        if keep {
+            lut[i] = if fold { key_to_upper(b) } else { b }
+        }
+    }
+    lut
+}
+
+priv const KEY_LUT_DICT: [u8; 256] = key_build_filter_lut(0u8)
+priv const KEY_LUT_DICT_FOLD: [u8; 256] = key_build_filter_lut(1u8)
+priv const KEY_LUT_PRINT: [u8; 256] = key_build_filter_lut(2u8)
+priv const KEY_LUT_PRINT_FOLD: [u8; 256] = key_build_filter_lut(3u8)
+
+/// Inline fast scan for `sep` in `data[pos..eol]`, returning `eol` when absent.
+/// Uses 32-byte SIMD or 16-byte SIMD / 8-byte SWAR for typical short fields to avoid the
+/// out-of-line `std.bytes.find_byte` call and contract-blame stack overhead, deferring long runs.
+@inline
+@overflow(wrap)
+priv fn key_find_sep(data: [u8], pos: u64, eol: u64, sep: u8) -> u64 {
+    let rem: u64 = eol - pos
+    if rem >= 32u64 {
+        let m: u32 = (std.simd.u8x32.load(data, pos) == sep).bitmask()
+        if m != 0u32 { return pos + m.trailing_zeros().to_u64() }
+        if rem == 32u64 { return eol }
+        return std.bytes.find_byte(data, pos + 32u64, eol, sep)
+    }
+    if rem >= 16u64 {
+        let m: u32 = (std.simd.u8x16.load(data, pos) == sep).bitmask()
+        if m != 0u32 { return pos + m.trailing_zeros().to_u64() }
+        let at: u64 = pos + 16u64
+        if eol - at >= 8u64 {
+            let pat: u64 = sep.to_u64() * 0x0101_0101_0101_0101u64
+            let x: u64 = std.bytes.load_u64_le(data, at) ^ pat
+            let wm: u64 = (x - 0x0101_0101_0101_0101u64) & (x ^ std.u64.MAX) & 0x8080_8080_8080_8080u64
+            if wm != 0u64 { return at + (wm.trailing_zeros() >> 3u64) }
+            at += 8u64
+        }
+        while at < eol {
+            if data[at] == sep { return at }
+            at += 1u64
+        }
+        return eol
+    }
+    let at: u64 = pos
+    if rem >= 8u64 {
+        let pat: u64 = sep.to_u64() * 0x0101_0101_0101_0101u64
+        let x: u64 = std.bytes.load_u64_le(data, at) ^ pat
+        let wm: u64 = (x - 0x0101_0101_0101_0101u64) & (x ^ std.u64.MAX) & 0x8080_8080_8080_8080u64
+        if wm != 0u64 { return at + (wm.trailing_zeros() >> 3u64) }
+        at += 8u64
+    }
+    while at < eol {
+        if data[at] == sep { return at }
+        at += 1u64
+    }
+    eol
+}
+
+/// `pos` advanced past `count` separators, stopping at `eol`: a separator ends its field and is
+/// never part of one, so each step lands just past the `sep` it found.
+@inline(always)
+priv fn key_skip_seps(data: [u8], pos: u64, eol: u64, count: u64, sep: u8) -> u64 {
+    let at: u64 = pos
+    let left: u64 = count
+    while left > 0 && at < eol {
+        let found: u64 = key_find_sep(data, at, eol, sep)
+        at = if found < eol { found + 1 } else { eol }
+        left -= 1
+    }
+    at
+}
+
+/// `pos` advanced past `count` blank-separated fields: each field is a run of blanks and then a run
+/// of non-blanks, stopped at `eol` the way GNU's `begfield` stops at the record's terminator.
+@inline(always)
+priv fn key_skip_blank_fields(data: [u8], pos: u64, eol: u64, count: u64) -> u64 {
+    let at: u64 = pos
+    let left: u64 = count
+    while left > 0 && at < eol {
+        while at < eol && key_is_blank(data[at]) { at += 1 }
+        while at < eol && !key_is_blank(data[at]) { at += 1 }
+        left -= 1
+    }
+    at
+}
+
+/// `pos` advanced past `count` fields, by separator when `sep` (`-t`) is set else by blanks.
+@inline(always)
+priv fn key_skip_fields(data: [u8], pos: u64, eol: u64, count: u64, sep: Option<u8>) -> u64 {
+    match sep {
+        .Some(s) => key_skip_seps(data, pos, eol, count, s),
+        .None => key_skip_blank_fields(data, pos, eol, count),
+    }
+}
+
+/// A single separator-delimited field whose whole content is the key: the radix planner and
+/// comparator share this shape so both can skip the general field scanner.
+@inline
+priv fn key_simple_sep_field(spec: KeySpec, sep: Option<u8>) -> bool {
+    sep is .Some(_) && spec.start_field > 0 && spec.start_field == spec.end_field
+        && spec.start_char <= 1 && spec.end_char == 0 && !spec.flags.ignore_blanks_start
+}
+
+/// The byte range `spec` selects in one record, half-open `[lo, hi)`, clamped to the record.
+///
+/// `start_char`/`end_char` are 1-based byte offsets (0 means unset). A start offset moves past the
+/// record's end to `eol`; an end offset counts from the start of its field and is clamped to `eol`
+/// but not to the field, exactly like GNU. An end before the start yields an empty key at the
+/// start, which GNU reports with "no match for key".
+priv fn key_extract(data: [u8], line_off: u64, line_len: u64, spec: KeySpec, sep: Option<u8>) -> Span {
+    if sep is .Some(s) && key_simple_sep_field(spec, sep) {
+        return key_extract_sep_field(data, line_off, line_len, spec.start_field, s)
+    }
+    if key_simple_blank_field(spec, sep) {
+        return key_extract_blank_field(data, line_off, line_len, spec.start_field, spec.flags.ignore_blanks_start)
+    }
+    let eol: u64 = line_off + line_len
+    let skip: u64 = if spec.start_field > 0 { spec.start_field - 1 } else { 0 }
+    let field_at: u64 = key_skip_fields(data, line_off, eol, skip, sep)
+    let stripped: u64 = field_at
+    if spec.flags.ignore_blanks_start {
+        while stripped < eol && key_is_blank(data[stripped]) { stripped += 1 }
+    }
+    let c_off: u64 = if spec.start_char > 0 { spec.start_char - 1 } else { 0 }
+    let start: u64 = if c_off < eol - stripped { stripped + c_off } else { eol }
+    let end: u64 = if spec.end_field == 0 {
+        eol
+    } else if spec.end_char == 0 {
+        // Continue from the start field's position when the end follows it, instead of
+        // rescanning every earlier field from the record start.
+        match sep {
+            .Some(s) => {
+                let field_start: u64 = if spec.end_field > skip {
+                    key_skip_seps(data, field_at, eol, spec.end_field - 1 - skip, s)
+                } else {
+                    key_skip_seps(data, line_off, eol, spec.end_field - 1, s)
+                }
+                key_find_sep(data, field_start, eol, s)
+            },
+            .None => {
+                if spec.end_field >= skip {
+                    key_skip_blank_fields(data, field_at, eol, spec.end_field - skip)
+                } else {
+                    key_skip_blank_fields(data, line_off, eol, spec.end_field)
+                }
+            },
+        }
+    } else {
+        let epos: u64 = key_skip_fields(data, line_off, eol, spec.end_field - 1, sep)
+        if spec.flags.ignore_blanks_end {
+            while epos < eol && key_is_blank(data[epos]) { epos += 1 }
+        }
+        if spec.end_char < eol - epos { epos + spec.end_char } else { eol }
+    }
+    if end < start { Span { lo: start, hi: start } } else { Span { lo: start, hi: end } }
+}
+
+/// Whether `spec` selects one whole blank-separated field (no `-t`, no char offsets).
+@inline(always)
+priv fn key_simple_blank_field(spec: KeySpec, sep: Option<u8>) -> bool {
+    sep is .None && spec.start_field > 0u64 && spec.start_field == spec.end_field
+        && spec.start_char <= 1u64 && spec.end_char == 0u64
+}
+
+/// Cold scalar fallback for `key_extract_blank_field`.
+@cold
+@overflow(wrap)
+priv fn key_extract_blank_slow(data: [u8], line_off: u64, line_len: u64, field_1based: u64, skip_blanks: bool) -> Span {
+    let n: u64 = data.len()
+    if line_off > n || line_len > n - line_off || line_len == 0u64 {
+        return Span { lo: line_off, hi: line_off }
+    }
+    let eol: u64 = line_off + line_len
+    let skip: u64 = if field_1based > 0u64 { field_1based - 1u64 } else { 0u64 }
+    let field_at: u64 = key_skip_blank_fields(data, line_off, eol, skip)
+    let lo: u64 = field_at
+    if skip_blanks {
+        while lo < eol && key_is_blank(data[lo]) { lo += 1u64 }
+    }
+    let hi: u64 = key_skip_blank_fields(data, field_at, eol, 1u64)
+    if hi < lo { Span { lo: lo, hi: lo } } else { Span { lo: lo, hi: hi } }
+}
+
+/// Compact branch-reduced decoder for field `field_1based` (1..=4) from a 32-byte blank bitmask
+/// using `tzcnt` edge stepping. Returns `None` when a `line_len >= 32` record reaches byte 32.
+@inline(always)
+@overflow(wrap)
+priv fn key_blank_mask_decode(line_off: u64, line_len: u64, field_1based: u64, skip_blanks: bool, bm: u32) -> Option<Span> {
+    if line_len > std.u64.MAX - line_off || field_1based > 4u64 { return .None }
+    let short_rec: bool = line_len < 32u64
+    let limit: u32 = if short_rec { line_len.to_u32() } else { 32u32 }
+    let eol: u64 = line_off + line_len
+    let nbm: u32 = bm ^ 0xFFFF_FFFFu32
+    let p: u32 = 0u32
+    let left: u64 = if field_1based > 0u64 { field_1based - 1u64 } else { 0u64 }
+    while left > 0u64 && p < limit {
+        p = (nbm & (0xFFFF_FFFFu32 << p)).trailing_zeros()
+        if p >= limit { break }
+        p = (bm & (0xFFFF_FFFFu32 << p)).trailing_zeros()
+        left -= 1u64
+    }
+    if p >= limit {
+        return if short_rec { .Some(Span { lo: eol, hi: eol }) } else { .None }
+    }
+    let q: u32 = (nbm & (0xFFFF_FFFFu32 << p)).trailing_zeros()
+    let lo_p: u32 = if skip_blanks { q } else { p }
+    if q >= limit {
+        return if short_rec {
+            let clo: u32 = if lo_p > limit { limit } else { lo_p }
+            .Some(Span { lo: line_off + clo.to_u64(), hi: eol })
+        } else {
+            .None
+        }
+    }
+    let hi_p: u32 = (bm & (0xFFFF_FFFFu32 << q)).trailing_zeros()
+    if hi_p < limit {
+        .Some(Span { lo: line_off + lo_p.to_u64(), hi: line_off + hi_p.to_u64() })
+    } else if short_rec {
+        .Some(Span { lo: line_off + lo_p.to_u64(), hi: eol })
+    } else {
+        .None
+    }
+}
+
+/// Field `field_1based` of a blank-separated record using a 32-byte SIMD blank bitmask when
+/// the field terminates within the leading 32 bytes and `field_1based <= 4`.
+@inline(always)
+@overflow(wrap)
+priv fn key_extract_blank_field(data: [u8], line_off: u64, line_len: u64, field_1based: u64, skip_blanks: bool) -> Span {
+    let n: u64 = data.len()
+    if line_off > n || line_len > n - line_off || line_len == 0u64 {
+        return Span { lo: line_off, hi: line_off }
+    }
+    if n >= 32u64 && line_off <= n - 32u64 && field_1based <= 4u64 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(data, line_off)
+        let bm: u32 = ((v == ' ') | (v == '\t') | (v == '\n')).bitmask()
+        if key_blank_mask_decode(line_off, line_len, field_1based, skip_blanks, bm) is .Some(sp) {
+            return sp
+        }
+    }
+    key_extract_blank_slow(data, line_off, line_len, field_1based, skip_blanks)
+}
+
+/// Decodes field `field_1based` (1..=4) of a blank-separated record from a precomputed 32-byte
+/// blank bitmask (bit 32 set marks a valid 32-byte load at `line_off`), avoiding a redundant SIMD load.
+@inline(always)
+@overflow(wrap)
+priv fn key_blank_from_mask(data: [u8], line_off: u64, line_len: u64, field_1based: u64, skip_blanks: bool, tagged_mask: u64) -> Span {
+    let n: u64 = data.len()
+    if line_off > n || line_len > n - line_off || line_len == 0u64 {
+        return Span { lo: line_off, hi: line_off }
+    }
+    if tagged_mask != 0u64 && field_1based <= 4u64 {
+        if key_blank_mask_decode(line_off, line_len, field_1based, skip_blanks, tagged_mask.to_u32()) is .Some(sp) {
+            return sp
+        }
+    }
+    key_extract_blank_slow(data, line_off, line_len, field_1based, skip_blanks)
+}
+
+/// Decodes field `field_1based` (1..=4) from a 32-byte separator bitmask loaded at `line_off`.
+/// Returns `None` when `field_1based > 4`, `line_off + line_len` overflows, or a `line_len >= 32`
+/// record's target field reaches or passes byte 32.
+@inline(always)
+@overflow(wrap)
+priv fn key_sep_mask_decode(line_off: u64, line_len: u64, field_1based: u64, m_raw: u32) -> Option<Span> {
+    if line_len > std.u64.MAX - line_off { return .None }
+    if line_len == 0u64 { return .Some(Span { lo: line_off, hi: line_off }) }
+    let short_rec: bool = line_len < 32u64
+    let m: u32 = if short_rec { m_raw & ((1u32 << line_len.to_u32()) - 1u32) } else { m_raw }
+    let eol: u64 = line_off + line_len
+    if field_1based <= 1u64 {
+        if m != 0u32 { return .Some(Span { lo: line_off, hi: line_off + m.trailing_zeros().to_u64() }) }
+        return if short_rec { .Some(Span { lo: line_off, hi: eol }) } else { .None }
+    }
+    if field_1based == 2u64 {
+        if m == 0u32 { return if short_rec { .Some(Span { lo: eol, hi: eol }) } else { .None } }
+        let lo: u64 = line_off + m.trailing_zeros().to_u64() + 1u64
+        let m2: u32 = m & (m - 1u32)
+        if m2 != 0u32 { return .Some(Span { lo, hi: line_off + m2.trailing_zeros().to_u64() }) }
+        return if short_rec { .Some(Span { lo, hi: eol }) } else { .None }
+    }
+    if field_1based == 3u64 {
+        let m1: u32 = m & (m - 1u32)
+        if m1 == 0u32 { return if short_rec { .Some(Span { lo: eol, hi: eol }) } else { .None } }
+        let lo: u64 = line_off + m1.trailing_zeros().to_u64() + 1u64
+        let m2: u32 = m1 & (m1 - 1u32)
+        if m2 != 0u32 { return .Some(Span { lo, hi: line_off + m2.trailing_zeros().to_u64() }) }
+        return if short_rec { .Some(Span { lo, hi: eol }) } else { .None }
+    }
+    if field_1based == 4u64 {
+        let m1: u32 = m & (m - 1u32)
+        let m2: u32 = m1 & (m1 - 1u32)
+        if m2 == 0u32 { return if short_rec { .Some(Span { lo: eol, hi: eol }) } else { .None } }
+        let lo: u64 = line_off + m2.trailing_zeros().to_u64() + 1u64
+        let m3: u32 = m2 & (m2 - 1u32)
+        if m3 != 0u32 { return .Some(Span { lo, hi: line_off + m3.trailing_zeros().to_u64() }) }
+        return if short_rec { .Some(Span { lo, hi: eol }) } else { .None }
+    }
+    .None
+}
+
+/// Cold fallback for `key_extract_sep_field` and `key_sep_from_mask` when fewer than 32 bytes
+/// remain in `data`, the field reaches past byte 31, or `field_1based >= 5`.
+@cold
+@overflow(wrap)
+priv fn key_extract_sep_slow(data: [u8], line_off: u64, line_len: u64, field_1based: u64, sep: u8) -> Span {
+    let n: u64 = data.len()
+    if line_off > n || line_len > n - line_off { return Span { lo: line_off, hi: line_off } }
+    let eol: u64 = line_off + line_len
+    let skip: u64 = if field_1based > 0 { field_1based - 1 } else { 0 }
+    let lo: u64 = key_skip_seps(data, line_off, eol, skip, sep)
+    if lo >= eol { Span { lo: eol, hi: eol } } else { Span { lo: lo, hi: key_find_sep(data, lo, eol, sep) } }
+}
+
+/// Field `field_1based` of a `-t SEP` record, half-open `[lo, hi)`, for the radix paths that only
+/// need one field's bytes (`-t, -k2,2n`, `-t, -k3,3`). A field past the record is empty at `eol`.
+/// Always-inline 32-byte SIMD probe for fields 1..=4 (including records shorter than 32 bytes
+/// when at least 32 bytes remain in `data`) so callers hoist `vpbroadcastb` and avoid `vzeroupper`.
+@inline(always)
+@overflow(wrap)
+priv fn key_extract_sep_field(data: [u8], line_off: u64, line_len: u64, field_1based: u64, sep: u8) -> Span {
+    let n: u64 = data.len()
+    if n >= 32u64 && line_off <= n - 32u64 && line_len <= n - line_off {
+        let m: u32 = (std.simd.u8x32.load(data, line_off) == sep).bitmask()
+        if key_sep_mask_decode(line_off, line_len, field_1based, m) is .Some(sp) {
+            return sp
+        }
+    }
+    key_extract_sep_slow(data, line_off, line_len, field_1based, sep)
+}
+
+/// Decodes field `field_1based` (1..=4) from a precomputed 32-byte separator bitmask
+/// (with bit 32 set to indicate a valid 32-byte load at `line_off`), avoiding a redundant SIMD load.
+@inline(always)
+@overflow(wrap)
+priv fn key_sep_from_mask(data: [u8], line_off: u64, line_len: u64, field_1based: u64, sep: u8, tagged_mask: u64) -> Span {
+    let n: u64 = data.len()
+    if tagged_mask != 0u64 && line_off <= n && line_len <= n - line_off {
+        if key_sep_mask_decode(line_off, line_len, field_1based, tagged_mask.to_u32()) is .Some(sp) {
+            return sp
+        }
+    }
+    key_extract_sep_slow(data, line_off, line_len, field_1based, sep)
+}
+
+/// Whether `-d` or `-i` drops byte `c` from the compared text.
+@inline
+priv fn key_ignored(c: u8, flags: KeyFlags) -> bool {
+    if flags.dictionary { !key_is_dict(c) } else if flags.ignore_nonprinting { !key_is_print(c) } else { false }
+}
+
+/// Folds `c` to ASCII uppercase when `-f` (`flags.ignore_case`) is set.
+@inline(always)
+@overflow(wrap)
+priv fn key_fold_byte(c: u8, flags: KeyFlags) -> u8 {
+    if flags.ignore_case { key_to_upper(c) } else { c }
+}
+
+/// Applies `-d`/`-i` filtering and `-f` ASCII case folding to one key byte,
+/// returning `None` when the active text filter drops `c`.
+@inline(always)
+priv fn key_normalize_byte(c: u8, flags: KeyFlags) -> Option<u8> {
+    if key_ignored(c, flags) { return .None }
+    .Some(key_fold_byte(c, flags))
+}
+
+/// The first position at or after `from` whose byte the text filters keep.
+@inline
+priv fn key_skip_ignored(s: [u8], from: u64, flags: KeyFlags) -> u64 {
+    let i: u64 = from
+    while i < s.len && key_ignored(s[i], flags) { i += 1 }
+    i
+}
+
+/// Compares two key texts with `-d`, `-i` and `-f` applied, allocating nothing: bytes the filters
+/// drop are stepped over on both sides before the next kept bytes are folded and compared. Equal
+/// here is equal for ordering, so the caller breaks the tie on the whole line.
+priv fn key_cmp_text(a: [u8], b: [u8], flags: KeyFlags) -> std.Ordering {
+    let ia: u64 = 0
+    let ib: u64 = 0
+    loop {
+        ia = key_skip_ignored(a, ia, flags)
+        ib = key_skip_ignored(b, ib, flags)
+        if ia >= a.len && ib >= b.len { break std.Ordering.Equal }
+        if ia >= a.len { break std.Ordering.Less }
+        if ib >= b.len { break std.Ordering.Greater }
+        let ca: u8 = key_fold_byte(a[ia], flags)
+        let cb: u8 = key_fold_byte(b[ib], flags)
+        if ca != cb {
+            if ca < cb { break std.Ordering.Less } else { break std.Ordering.Greater }
+        }
+        ia += 1
+        ib += 1
+    }
+}
+
+/// `s` without its leading blanks, for whole-line `-b` (no `-k` key given). With keys, the
+/// extractor has already applied the key's own leading-blank skip.
+priv fn key_skip_leading_blanks(s: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < s.len && key_is_blank(s[i]) { i += 1 }
+    s[i..s.len]
+}

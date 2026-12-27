@@ -1,0 +1,446 @@
+/// Compile recursive comparisons into a loop. Each pending job is a pair of borrowed `view Self`
+/// pointers on `vals` and a step counter on `pcs`. Counter 0 compares leading non-recursive fields
+/// (and single-side-empty `Vec<Self>` variants with no direct `Self` field) inline so leaf
+/// comparisons skip allocating the worklist, then pushes remaining children in reverse declaration
+/// order; a positive counter answers one field's own work on the same `buf<(view Self, view Self)>`
+/// worklist.
+namespace std;
+
+@derive(Copy)
+pub enum std.meta.Zip {
+    Eq,
+    Ord { ordering: std.meta.Def },
+}
+
+/// The one comparison a derived `Eq` or `Ord` runs: which answer it wants, and the trait
+/// signature every generated call names.
+pub struct std.meta.Zipper {
+    pub kind: std.meta.Zip,
+    pub sig: std.meta.FnSig,
+}
+
+pub fn std.meta.target_field(s: std.meta.Schema, field: std.meta.Field) -> bool {
+    std.meta.is_target_ty(s, field.ty)
+}
+
+/// Whether `t` is the target itself: its definition applied to its own type parameters in
+/// order (`S<T>` inside `S<T>`), never another instance such as `S<u64>`, which is an
+/// ordinary field the derived trait's own impl answers.
+pub fn std.meta.is_target_ty(s: std.meta.Schema, t: std.meta.Ty) -> bool {
+    match std.meta.ty_node(s, t) {
+        std.meta.TyNode.Named { def, args } => {
+            if def.id != s.target.id { return false }
+            for i in 0..args.len() {
+                match std.meta.ty_node(s, args[i]) {
+                    std.meta.TyNode.Param { index } => if index.to_u64() != i { return false },
+                    _ => return false,
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn std.meta.named_ty(mut b: std.meta.Builder, def: std.meta.Def) -> std.meta.Ty {
+    std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args: [] })
+}
+
+pub fn std.meta.recursive(s: std.meta.Schema) -> bool {
+    match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Enum { linear: _, variants } => for v in variants {
+            for f in v.fields { if std.meta.target_field(s, f) { return true } }
+        },
+        _ => (),
+    }
+    false
+}
+
+/// Whether `f` is a `std.Vec<Self>` field the flat walk steps through item by item.
+priv fn vec_of_target(s: std.meta.Schema, f: std.meta.Field) -> bool {
+    match std.meta.instance_item(s, f.ty, "std.Vec") {
+        .Some(elem) => std.meta.is_target_ty(s, elem),
+        .None => false,
+    }
+}
+
+priv fn fields_have_vec_target(s: std.meta.Schema, fields: std.Vec<std.meta.Field>) -> bool {
+    for f in fields {
+        if vec_of_target(s, f) { return true }
+    }
+    false
+}
+
+/// Whether any enum variant or struct field holds a `std.Vec<Self>`.
+priv fn has_vec_target(s: std.meta.Schema) -> bool {
+    if s.target.id >= s.defs.len() { return false }
+    match s.defs[s.target.id].shape {
+        .Enum { variants, .. } => for v in variants {
+            if fields_have_vec_target(s, v.fields) { return true }
+        },
+        .Struct { fields, .. } => return fields_have_vec_target(s, fields),
+        _ => (),
+    }
+    false
+}
+
+/// Whether any field or variant payload of the target mentions a type parameter. Generic targets
+/// stay on the direct read-only recursive match instead. Only the target's own field and variant
+/// types are read: `s.types` also holds the parameters of every other definition the schema
+/// reached (`std.Vec<T>`, `std.Option<T>`), which say nothing about the target.
+priv fn target_is_generic(s: std.meta.Schema) -> bool {
+    match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Enum { linear: _, variants } => generic_payloads(s, variants),
+        std.meta.DefShape.Struct { linear: _, fields } => generic_fields(s, fields),
+        _ => false,
+    }
+}
+
+/// Whether the target is structurally eligible for the flat walk: a non-generic enum matching
+/// `std.meta.recursive`, or a non-generic enum or struct holding a `Vec<Self>` field. Individual
+/// derivations may still emit direct code (for example on refined fields, `@show` overrides,
+/// non-standard traits on structs, or struct `Json` encoding), and eligible structs take a direct
+/// runtime branch when every `Vec<Self>` field is empty (or empty on at least one side for
+/// `Eq`/`Ord`).
+pub fn std.meta.walks(s: std.meta.Schema) -> bool {
+    if target_is_generic(s) { return false }
+    std.meta.recursive(s) || has_vec_target(s)
+}
+
+priv fn walks(s: std.meta.Schema) -> bool { std.meta.walks(s) }
+
+priv fn single_struct_variant(s: std.meta.Schema, move fields: std.Vec<std.meta.Field>) -> std.Vec<std.meta.Variant> {
+    [std.meta.Variant { name: target_name(s), fields, attrs: [] }]
+}
+
+priv fn target_bind_pat(mut b: std.meta.Builder, s: std.meta.Schema, v: std.meta.Variant, side: str) -> std.meta.Pat {
+    if target_is_enum(s) {
+        std.meta.variant_bind_pat(mut b, s.target, v.name, side, v.fields)
+    } else {
+        struct_bind_pat(mut b, s.target, side, v.fields)
+    }
+}
+
+priv fn vec_op_is_empty(mut b: std.meta.Builder, op: std.meta.Operand) -> std.meta.Expr {
+    let items: std.meta.Expr = items_of(mut b, std.meta.read_op(mut b, op))
+    quote { std.buf.len($items) == 0u64 }
+}
+
+/// True when every `Vec<Self>` field is empty, so unary direct evaluation cannot recurse into `Self`.
+priv fn empty_vec_targets_guard(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    fields: std.Vec<std.meta.Field>,
+    ops: std.Vec<std.meta.Operand>,
+) -> std.meta.Expr {
+    let terms: std.Vec<std.meta.Expr> = []
+    for i in 0..fields.len() {
+        if vec_of_target(s, fields[i]) {
+            terms.push(vec_op_is_empty(mut b, ops[i]))
+        }
+    }
+    and_exprs(mut b, terms)
+}
+
+/// True when at least one side of every `Vec<Self>` field is empty, so standard elementwise `Vec`
+/// comparison finishes without recursing into `Self`.
+priv fn one_side_empty_vec_guard(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    fields: std.Vec<std.meta.Field>,
+    left: std.Vec<std.meta.Operand>,
+    right: std.Vec<std.meta.Operand>,
+) -> std.meta.Expr {
+    let terms: std.Vec<std.meta.Expr> = []
+    for i in 0..fields.len() {
+        if vec_of_target(s, fields[i]) {
+            let le: std.meta.Expr = vec_op_is_empty(mut b, left[i])
+            let re: std.meta.Expr = vec_op_is_empty(mut b, right[i])
+            terms.push(quote { $le || $re })
+        }
+    }
+    and_exprs(mut b, terms)
+}
+
+priv fn view_ty(mut b: std.meta.Builder, target: std.meta.Def) -> std.meta.Ty {
+    let e = std.meta.named_ty(mut b, target)
+    std.meta.push_ty(mut b, std.meta.TyNode.View { elem: e })
+}
+
+priv fn items_of(mut b: std.meta.Builder, v: std.meta.Expr) -> std.meta.Expr { quote { $v.items } }
+
+priv fn zip_requeue_self(mut b: std.meta.Builder, pc: std.meta.Expr) -> std.meta.Expr {
+    let (vals, pcs) = (std.meta.local(mut b, "vals"), std.meta.local(mut b, "pcs"))
+    let (lv, rv) = (std.meta.local(mut b, "left_v"), std.meta.local(mut b, "right_v"))
+    quote { std.buf.push(mut $vals, ($lv, $rv)); std.buf.push(mut $pcs, $pc) }
+}
+
+/// What an emptied stack answers: `true` for `Eq`, `Equal` for `Ord`.
+priv fn zip_done(mut b: std.meta.Builder, z: std.meta.Zipper) -> std.meta.Expr {
+    match z.kind {
+        .Eq => quote { break true },
+        .Ord { ordering } => quote { break $ordering.Equal {} },
+    }
+}
+
+/// Stop on the first unequal field.
+priv fn zip_scalar(mut b: std.meta.Builder, s: std.meta.Schema, mask: buf<u8>, z: std.meta.Zipper, f: std.meta.Field, l: std.meta.Expr, r: std.meta.Expr, next: std.meta.Expr) -> std.meta.Expr {
+    let cmp = match z.kind {
+        .Ord { ordering } => {
+            if field_uses_array_loop(s, mask, f, ord_sig_read_only(z.sig)) {
+                ord_cmp_array_expr(mut b, s, mask, ordering, z.sig, f.ty, l, r, 0)
+            } else {
+                call_two(mut b, s.trait_def, z.sig, l, r)
+            }
+        },
+        .Eq => call_two(mut b, s.trait_def, z.sig, l, r),
+    }
+    match z.kind {
+        .Eq => quote { if $cmp { $next } else { break false } },
+        .Ord { ordering } => quote { match $cmp { $ordering.Equal => $next, other => break other } },
+    }
+}
+
+/// Compare lengths only after the shared prefix has answered.
+priv fn zip_len(mut b: std.meta.Builder, ordering: std.meta.Def, l: std.meta.Expr, r: std.meta.Expr, next: std.meta.Expr) -> std.meta.Expr {
+    quote {
+        let left: u64 = std.buf.len($l.items);
+        let right: u64 = std.buf.len($r.items);
+        if left == right { $next } else {
+            if left < right { break $ordering.Less {} } else { break $ordering.Greater {} }
+        }
+    }
+}
+
+/// Push the common prefix last-to-first as borrowed `view Self` pairs.
+priv fn zip_items(mut b: std.meta.Builder, s: std.meta.Schema, l: std.meta.Expr, r: std.meta.Expr) -> std.meta.Expr {
+    let vt = view_ty(mut b, s.target)
+    let (vals, pcs) = (std.meta.local(mut b, "vals"), std.meta.local(mut b, "pcs"))
+    quote {
+        let left_len: u64 = std.buf.len($l.items);
+        let right_len: u64 = std.buf.len($r.items);
+        let n: u64 = if left_len < right_len { left_len } else { right_len };
+        if n > 0u64 {
+            std.buf.reserve(mut $vals, n);
+            std.buf.reserve(mut $pcs, n);
+        };
+        loop (i: u64 = n) {
+            if i == 0u64 { break () } else {
+                let k: u64 = i - 1u64;
+                let x: $(vt) = std.buf.get($l.items, k);
+                let y: $(vt) = std.buf.get($r.items, k);
+                std.buf.push(mut $vals, (move x, move y));
+                std.buf.push(mut $pcs, 0u64);
+                continue(k)
+            }
+        }
+    }
+}
+
+/// Fold participating non-recursive fields (and `Vec<Self>` length checks when at least one side
+/// is already known empty) in `lo..hi` inline ahead of `acc`, preserving declaration order and
+/// short-circuiting without pushing `self` onto the worklist.
+priv fn zip_inline_range(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    mask: buf<u8>,
+    z: std.meta.Zipper,
+    fields: std.Vec<std.meta.Field>,
+    lo: u64,
+    hi: u64,
+    acc: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let allow_array = z.kind is .Ord && ord_sig_read_only(z.sig)
+    let cur: std.meta.Expr = acc
+    for k in 0..(hi - lo) {
+        let i: u64 = hi - k - 1
+        let f: std.meta.Field = fields[i]
+        let l: std.meta.Expr = std.meta.local(mut b, "l_".concat(f.name))
+        let r: std.meta.Expr = std.meta.local(mut b, "r_".concat(f.name))
+        if vec_of_target(s, f) {
+            let (lb, rb) = (items_of(mut b, l), items_of(mut b, r))
+            let same_len: std.meta.Expr = quote { std.buf.len($lb) == std.buf.len($rb) }
+            cur = match z.kind {
+                .Eq => quote { if $same_len { $cur } else { break false } },
+                .Ord { ordering } => zip_len(mut b, ordering, l, r, cur),
+            }
+        } else if array_field_takes_part_in(s, mask, f, allow_array)? {
+            cur = zip_scalar(mut b, s, mask, z, f, l, r, cur)
+        }
+    }
+    cur
+}
+
+/// One variant (or a struct walked as one variant) of the walk: visit (`left_pc == 0`) compares
+/// leading non-recursive fields (and any variant whose `Vec<Self>` fields are empty on at least
+/// one side, with no direct `Self` field) inline so leaf comparisons never allocate the worklist,
+/// then enqueues remaining children in reverse declaration order; dispatch (`left_pc == i + 1`)
+/// runs field `i`'s own work.
+priv fn zip_case(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    mask: buf<u8>,
+    z: std.meta.Zipper,
+    v: std.meta.Variant,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let resume: std.meta.Expr = quote { () }
+    let allow_array = z.kind is .Ord && ord_sig_read_only(z.sig)
+    let n: u64 = v.fields.len()
+    let first_rec: u64 = n
+    let has_direct = false
+    let has_vec = false
+    for i in 0..n {
+        let f: std.meta.Field = v.fields[i]
+        let is_direct = std.meta.target_field(s, f)
+        let is_vec = !is_direct && vec_of_target(s, f)
+        if is_direct { has_direct = true }
+        if is_vec { has_vec = true }
+        if first_rec == n && (is_direct || is_vec) { first_rec = i }
+    }
+    if first_rec == n {
+        return zip_inline_range(mut b, s, mask, z, v.fields, 0, n, resume)?
+    }
+    let stmts: std.Vec<std.meta.Expr> = []
+    let dispatch: std.meta.Expr = resume
+    let nothing: std.meta.Expr = quote { () }
+    let has_trailing_scalar = false
+    for k in 0..(n - first_rec) {
+        let i: u64 = n - k - 1
+        let f: std.meta.Field = v.fields[i]
+        let l: std.meta.Expr = std.meta.local(mut b, "l_".concat(f.name))
+        let r: std.meta.Expr = std.meta.local(mut b, "r_".concat(f.name))
+        if std.meta.target_field(s, f) {
+            let vt: std.meta.Ty = view_ty(mut b, s.target)
+            let (vals, pcs) = (std.meta.local(mut b, "vals"), std.meta.local(mut b, "pcs"))
+            stmts.push(quote {
+                {
+                    let w_lv: $(vt) = $l;
+                    let w_rv: $(vt) = $r;
+                    std.buf.push(mut $vals, (move w_lv, move w_rv));
+                    std.buf.push(mut $pcs, 0u64)
+                }
+            })
+        } else if vec_of_target(s, f) {
+            let (lb, rb) = (items_of(mut b, l), items_of(mut b, r))
+            let differs: std.meta.Expr = quote { std.buf.len($lb) != std.buf.len($rb) }
+            match z.kind {
+                .Eq => {
+                    stmts.push(quote { if $differs { break false } else { $nothing } })
+                    stmts.push(zip_items(mut b, s, l, r))
+                },
+                .Ord { ordering } => {
+                    let id: std.meta.Expr = quote { $(i + 1) }
+                    let tail: std.meta.Expr = zip_requeue_self(mut b, id)
+                    stmts.push(quote { if $differs { $tail } else { $nothing } })
+                    stmts.push(zip_items(mut b, s, l, r))
+                    let test_pc: std.meta.Expr = std.meta.eq_local_uint(mut b, "left_pc", i + 1)
+                    let compare: std.meta.Expr = zip_len(mut b, ordering, l, r, resume)
+                    dispatch = quote { if $test_pc { $compare } else { $dispatch } }
+                },
+            }
+        } else if array_field_takes_part_in(s, mask, f, allow_array)? {
+            has_trailing_scalar = true
+            let id: std.meta.Expr = quote { $(i + 1) }
+            stmts.push(zip_requeue_self(mut b, id))
+            let test_pc: std.meta.Expr = std.meta.eq_local_uint(mut b, "left_pc", i + 1)
+            let compare: std.meta.Expr = zip_scalar(mut b, s, mask, z, f, l, r, resume)
+            dispatch = quote { if $test_pc { $compare } else { $dispatch } }
+        }
+    }
+    let rec_tail: std.meta.Expr = quote { ..$stmts; $resume }
+    if !has_direct && has_vec && (has_trailing_scalar || z.kind is .Ord) {
+        let lops: std.Vec<std.meta.Operand> = std.meta.local_ops("l_", v.fields)
+        let rops: std.Vec<std.meta.Operand> = std.meta.local_ops("r_", v.fields)
+        let guard: std.meta.Expr = one_side_empty_vec_guard(mut b, s, v.fields, lops, rops)
+        let direct: std.meta.Expr = zip_inline_range(
+            mut b, s, mask, z, v.fields, first_rec, n, resume,
+        )?
+        rec_tail = quote { if $guard { $direct } else { $rec_tail } }
+    }
+    let body: std.meta.Expr = zip_inline_range(
+        mut b, s, mask, z, v.fields, 0, first_rec, rec_tail,
+    )?
+    let visit: std.meta.Expr = std.meta.eq_local_uint(mut b, "left_pc", 0)
+    quote { if $visit { $body } else { $dispatch } }
+}
+
+/// Compare variant tags first (`O(nv)` arms via `enum_tag`) and inspect payloads only when the
+/// tags agree, collapsing unit variants into one trailing `_ => ()` arm.
+priv fn zip_nodes(mut b: std.meta.Builder, s: std.meta.Schema, z: std.meta.Zipper, variants: std.Vec<std.meta.Variant>) -> std.meta.Expr fails { std.meta.Refused } {
+    let nv: u64 = variants.len()
+    if nv == 0u64 { return quote { () } }
+    let mask: buf<u8> = impl_mask_for(s)
+    let outer: std.Vec<std.meta.MatchArm> = []
+    let has_unit: bool = false
+    for i in 0..nv {
+        let v: std.meta.Variant = variants[i]
+        if v.fields.len() == 0u64 {
+            has_unit = true
+        } else {
+            let body: std.meta.Expr = zip_case(mut b, s, mask, z, v)?
+            let rpat: std.meta.Pat = target_bind_pat(mut b, s, v, "r_")
+            let right: std.meta.Expr = std.meta.local(mut b, "right_v")
+            let inner: std.meta.Expr = if nv == 1u64 {
+                quote { match $right { $rpat => $body } }
+            } else {
+                let miss: std.meta.Expr = quote { () }
+                quote { match $right { $rpat => $body, _ => $miss } }
+            }
+            let lpat: std.meta.Pat = target_bind_pat(mut b, s, v, "l_")
+            outer.push(std.meta.arm(mut b, lpat, inner))
+        }
+    }
+    let same: std.meta.Expr = if outer.len() == 0u64 {
+        quote { () }
+    } else {
+        if has_unit {
+            let wild: std.meta.Pat = std.meta.wild_pat(mut b)
+            let nop: std.meta.Expr = quote { () }
+            outer.push(std.meta.arm(mut b, wild, nop))
+        }
+        let left: std.meta.Expr = std.meta.local(mut b, "left_v")
+        quote { match $left { ..$outer } }
+    }
+    if nv == 1u64 { return same }
+    let tag_ty: std.meta.Ty = enum_tag_ty(mut b, nv)
+    let sl: std.meta.Expr = std.meta.local(mut b, "left_v")
+    let tag_l: std.meta.Expr = enum_tag(mut b, s, variants, sl)
+    let sr: std.meta.Expr = std.meta.local(mut b, "right_v")
+    let tag_r: std.meta.Expr = enum_tag(mut b, s, variants, sr)
+    match z.kind {
+        std.meta.Zip.Eq => quote {
+            let w_lt: $(tag_ty) = $tag_l;
+            let w_rt: $(tag_ty) = $tag_r;
+            if w_lt != w_rt { break false } else { $same }
+        },
+        std.meta.Zip.Ord { ordering } => quote {
+            let w_lt: $(tag_ty) = $tag_l;
+            let w_rt: $(tag_ty) = $tag_r;
+            if w_lt != w_rt {
+                if w_lt < w_rt { break $ordering.Less {} } else { break $ordering.Greater {} }
+            } else { $same }
+        },
+    }
+}
+
+/// The whole walk: `left_v` and `right_v` borrow `param(0)`/`param(1)` and descend through both
+/// direct `Self` fields and `Vec<Self>` elements via one zero-copy `buf<(view Self, view Self)>`.
+pub fn std.meta.zip_walk(mut b: std.meta.Builder, s: std.meta.Schema, z: std.meta.Zipper, variants: std.Vec<std.meta.Variant>) -> std.meta.Expr fails { std.meta.Refused } {
+    let (u64t, vt, zero) = (std.meta.u64_ty(mut b), view_ty(mut b, s.target), quote { 0u64 })
+    let vals = std.meta.Stack { name: "vals", elem: std.meta.push_ty(mut b, std.meta.TyNode.Tuple { items: [vt, vt] }) }
+    let pcs = std.meta.Stack { name: "pcs", elem: u64t }
+    let step = zip_nodes(mut b, s, z, variants)?
+    let (nl, nr, np) = (std.meta.local(mut b, "next_l"), std.meta.local(mut b, "next_r"), std.meta.local(mut b, "next_pc"))
+    let (popv, popp, ep, done) = (std.meta.stack_pop(mut b, vals), std.meta.stack_pop(mut b, pcs), std.meta.stack_empty(mut b, pcs), zip_done(mut b, z))
+    let disp = std.meta.let_expr(mut b, "next_pc", u64t, popp, quote { continue($nl, $nr, $np) })
+    let pj = std.meta.tuple_bind(mut b, ["next_l", "next_r"], popv, disp)
+    let body = quote { $step; if $ep { $done } else { $pj } }
+    // The match arms address these loop binders by name across quote fragments.
+    let inits: std.Vec<std.meta.LoopInit> = [
+        std.meta.LoopInit { name: "left_v", ty: vt, value: std.meta.param(mut b, 0u32) },
+        std.meta.LoopInit { name: "right_v", ty: vt, value: std.meta.param(mut b, 1u32) },
+        std.meta.LoopInit { name: "left_pc", ty: u64t, value: zero },
+    ]
+    let run = std.meta.push_expr(mut b, std.meta.ExprNode.TailLoop { inits, body })
+    std.meta.stack_local(mut b, pcs, std.meta.stack_local(mut b, vals, run))
+}

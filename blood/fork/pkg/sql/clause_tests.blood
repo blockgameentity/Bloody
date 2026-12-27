@@ -1,0 +1,855 @@
+/// Unit tests for composable SQL clause helpers, list predicates, typed ordering, and
+/// `unsafe_raw`.
+namespace sql.tests;
+
+@derive(Eq)
+priv struct ClCol {
+    priv table: str,
+    priv name: str,
+}
+
+impl sql.Column for ClCol {
+    fn write_col(x: ClCol, mut b: sql.QueryBuilder) {
+        b.push_query(sql.ident(x.table))
+        b.lit(".")
+        b.push_query(sql.ident(x.name))
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ClStatus {
+    priv code: i64,
+}
+
+impl sql.ToVal for ClStatus {
+    fn to_val(v: ClStatus) -> sql.Val fails { sql.Error } {
+        if v.code < 0i64 { fail sql.Error.Constraint }
+        sql.Val.Int(v.code)
+    }
+}
+
+priv fn assert_empty_query(q: sql.Query) fails { sql.Error } {
+    assert q.is_ok() && q.is_empty() && q.param_count() == 0u64
+    let (s, p) = q.build(sql.Dialect.Sqlite)?
+    let (pg, pp) = q.build(sql.Dialect.Postgres)?
+    assert s == "" && p.len() == 0u64
+    assert pg == "" && pp.len() == 0u64
+}
+
+test "Empty-eliding combinators return empty on blank input and omit parens for single entry" {
+    assert_empty_query(sql.join_queries([], ", "))?
+    assert_empty_query(sql.join_queries([sql.frag(""), sql.frag("")], " AND "))?
+    assert_empty_query(sql.and_all([]))?
+    assert_empty_query(sql.and_all([sql.frag(""), sql.frag("")]))?
+    assert_empty_query(sql.or_all([]))?
+    assert_empty_query(sql.or_all([sql.frag("")]))?
+    assert_empty_query(sql.where_clause(sql.frag("")))?
+    assert_empty_query(sql.where_all([]))?
+    assert_empty_query(sql.where_all([sql.frag(""), sql.opt(Option<i64>.None, |n| sql.eq(sql.ident("id"), n))]))?
+    assert_empty_query(sql.where_any([]))?
+    assert_empty_query(sql.set_all([]))?
+    assert_empty_query(sql.set_all([sql.frag("")]))?
+    assert_empty_query(sql.order_by([]))?
+    assert_empty_query(sql.order_by([sql.frag(""), sql.frag("")]))?
+
+    // Single non-empty entry keeps exact SQL with no wrapping parentheses.
+    let a1 = sql.and_all([sql.frag(""), sql.eq(sql.ident("a"), 1i64), sql.frag("")])
+    let (a1s, a1p) = a1.build(sql.Dialect.Sqlite)?
+    assert a1s == "\"a\" = ?" && a1p == [sql.int(1i64)]
+
+    let o1 = sql.or_all([sql.eq(sql.frag("t.b"), "hi"), sql.frag("")])
+    let (o1s, o1p) = o1.build(sql.Dialect.Postgres)?
+    assert o1s == r"t.b = $1" && o1p == [sql.text("hi")]
+
+    let w1 = sql.where_clause(sql.eq(sql.ident("x"), true))
+    let (w1s, w1p) = w1.build(sql.Dialect.Sqlite)?
+    assert w1s == "WHERE \"x\" = ?" && w1p == [sql.bool(true)]
+
+    let wa1 = sql.where_all([sql.frag(""), sql.eq(sql.ident("a"), 7i64)])
+    let (wa1s, wa1p) = wa1.build(sql.Dialect.Postgres)?
+    assert wa1s == r#"WHERE "a" = $1"# && wa1p == [sql.int(7i64)]
+
+    let s1 = sql.set_all([sql.frag(""), sql.assign(sql.ident("title"), "renamed")])
+    let (s1s, s1p) = s1.build(sql.Dialect.Sqlite)?
+    assert s1s == "SET \"title\" = ?" && s1p == [sql.text("renamed")]
+
+    let j = sql.join_queries([sql.frag(""), sql.frag("a"), sql.frag(""), sql.frag("b"), sql.frag("c")], " | ")
+    let (js, jp) = j.build(sql.Dialect.Sqlite)?
+    assert js == "a | b | c" && jp.len() == 0u64
+
+    // A bare parameter with empty literal text is not empty and is preserved.
+    let bare = sql.join_queries([sql.frag(""), sql.bind(9i64), sql.frag("")], ", ")
+    let (bs, bp) = bare.build(sql.Dialect.Postgres)?
+    assert bs == r"$1" && bp == [sql.int(9i64)]
+}
+
+test "and_all and or_all parenthesize 2+ entries to prevent precedence hijacking" {
+    let raw_or = sql.frag("a = 1 OR b = 2")
+    let q = sql.and_all([raw_or, sql.frag(""), sql.eq(sql.ident("c"), 3i64)])
+    let (qs, qp) = q.build(sql.Dialect.Sqlite)?
+    assert qs == "(a = 1 OR b = 2) AND (\"c\" = ?)" && qp == [sql.int(3i64)]
+
+    let nested = sql.where_all([
+        sql.or_all([
+            sql.eq(sql.ident("role"), "admin"),
+            sql.eq(sql.ident("owner_id"), 42i64),
+        ]),
+        sql.eq(sql.ident("active"), true),
+    ])
+    let (ns, np) = nested.build(sql.Dialect.Postgres)?
+    assert ns == r#"WHERE (("role" = $1) OR ("owner_id" = $2)) AND ("active" = $3)"#
+    assert np == [sql.text("admin"), sql.int(42i64), sql.bool(true)]
+
+    let any_q = sql.where_any([
+        sql.and_all([sql.eq(sql.ident("a"), 1i64), sql.eq(sql.ident("b"), 2i64)]),
+        sql.eq(sql.ident("c"), 3i64),
+    ])
+    let (asq, ap) = any_q.build(sql.Dialect.Sqlite)?
+    assert asq == "WHERE ((\"a\" = ?) AND (\"b\" = ?)) OR (\"c\" = ?)"
+    assert ap == [sql.int(1i64), sql.int(2i64), sql.int(3i64)]
+}
+
+test "opt elides None and includes Some for Copy, owned str, and capturing closures" {
+    let col = sql.ident("tenant_id")
+    let none_i: Option<i64> = Option<i64>.None
+    let some_i: Option<i64> = Option.Some(5i64)
+    let none_s: Option<str> = Option<str>.None
+    let some_s: Option<str> = Option.Some("needle%")
+
+    assert_empty_query(sql.opt(none_i, |v| sql.eq(col, v)))?
+    assert_empty_query(sql.opt(none_s, |v| sql.like(sql.ident("title"), v)))?
+
+    let q1 = sql.opt(some_i, |v| sql.eq(col, v))
+    let (s1, p1) = q1.build(sql.Dialect.Postgres)?
+    assert s1 == r#""tenant_id" = $1"# && p1 == [sql.int(5i64)]
+
+    let q2 = sql.opt(some_s, |v| sql.like(sql.ident("title"), v))
+    let (s2, p2) = q2.build(sql.Dialect.Sqlite)?
+    assert s2 == "\"title\" LIKE ?" && p2 == [sql.text("needle%")]
+    // Borrowed Option<str> remains usable at the call site.
+    assert some_s == Option.Some("needle%")
+
+    // Deferred error produced inside the opt closure propagates through where_all.
+    let bad = sql.where_all([
+        sql.opt(Option.Some(std.u64.MAX), |v| sql.eq(sql.ident("id"), v)),
+    ])
+    assert !bad.is_ok() && !bad.is_empty()
+    assert (try bad.build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+}
+
+test "Comparison, null, and assign helpers support ident, frag, custom SqlColumn, BLOB, and custom ToVal" {
+    let c_id = ClCol { table: "todos", name: "id" }
+    let blob: Vec<u8> = [0x01u8, 0x02u8, 0x03u8]
+    let status = ClStatus { code: 2i64 }
+
+    let preds = sql.join_queries([
+        sql.eq(sql.ident("a"), 1i64),
+        sql.ne(sql.ident("b"), 2i64),
+        sql.lt(sql.frag("t.c"), 3i64),
+        sql.le(sql.frag("t.d"), 4i64),
+        sql.gt(c_id, 5i64),
+        sql.ge(c_id, status),
+        sql.like(sql.ident("name"), "%kit%"),
+        sql.is_null(sql.ident("deleted_at")),
+        sql.is_not_null(ClCol { table: "todos", name: "created_at" }),
+        sql.eq(sql.ident("payload"), blob),
+        sql.eq(sql.ident("opt_null"), Option<i64>.None),
+    ], " AND ")
+    let (s, p) = preds.build(sql.Dialect.Sqlite)?
+    assert s == "\"a\" = ? AND \"b\" <> ? AND t.c < ? AND t.d <= ? AND \"todos\".\"id\" > ? AND \"todos\".\"id\" >= ? AND \"name\" LIKE ? AND \"deleted_at\" IS NULL AND \"todos\".\"created_at\" IS NOT NULL AND \"payload\" = ? AND \"opt_null\" = ?"
+    assert p == [
+        sql.int(1i64),
+        sql.int(2i64),
+        sql.int(3i64),
+        sql.int(4i64),
+        sql.int(5i64),
+        sql.int(2i64),
+        sql.text("%kit%"),
+        sql.Val.Bytes([0x01u8, 0x02u8, 0x03u8]),
+        sql.null(),
+    ]
+
+    let sets = sql.set_all([
+        sql.assign(sql.ident("title"), "ship"),
+        sql.opt(Option<str>.None, |v| sql.assign(sql.ident("note"), v)),
+        sql.opt(Option.Some(true), |v| sql.assign(sql.ident("done"), v)),
+    ])
+    let (ss, sp) = sets.build(sql.Dialect.Postgres)?
+    assert ss == r#"SET "title" = $1, "done" = $2"# && sp == [sql.text("ship"), sql.bool(true)]
+}
+
+test "in_list and not_in_list handle empty slices, single and multiple values, both dialects, and errors" {
+    let empty_ids: [i64; 0] = []
+    let empty_in = sql.in_list(sql.ident("id"), empty_ids)
+    let (eis, eip) = empty_in.build(sql.Dialect.Sqlite)?
+    let (eipg, eipp) = empty_in.build(sql.Dialect.Postgres)?
+    assert !empty_in.is_empty() && eis == "1 = 0" && eip.len() == 0u64
+    assert eipg == "1 = 0" && eipp.len() == 0u64
+
+    let empty_not_in = sql.not_in_list(sql.ident("id"), empty_ids)
+    let (ens, enp) = empty_not_in.build(sql.Dialect.Sqlite)?
+    let (enpg, enpp) = empty_not_in.build(sql.Dialect.Postgres)?
+    assert !empty_not_in.is_empty() && ens == "1 = 1" && enp.len() == 0u64
+    assert enpg == "1 = 1" && enpp.len() == 0u64
+
+    // Empty in_list inside where_all is NOT elided (must keep WHERE 1 = 0).
+    let (wes, _) = sql.where_all([sql.in_list(sql.ident("id"), empty_ids)]).build(sql.Dialect.Sqlite)?
+    assert wes == "WHERE 1 = 0"
+    let (wens, _) = sql.where_all([sql.not_in_list(sql.ident("id"), empty_ids)]).build(sql.Dialect.Sqlite)?
+    assert wens == "WHERE 1 = 1"
+
+    // Single and multiple items, Vec and array slices, SQLite and Postgres.
+    let ids: Vec<i64> = [10i64, 20i64, 30i64]
+    let in_q = sql.in_list(sql.ident("id"), ids)
+    let (ins, inp) = in_q.build(sql.Dialect.Sqlite)?
+    let (inpg, inpp) = in_q.build(sql.Dialect.Postgres)?
+    assert ins == "\"id\" IN (?, ?, ?)" && inp == [sql.int(10i64), sql.int(20i64), sql.int(30i64)]
+    assert inpg == r#""id" IN ($1, $2, $3)"# && inpp == inp
+
+    let nin_q = sql.not_in_list(sql.frag("t.tag"), ["draft", "archived"])
+    let (nins, ninp) = nin_q.build(sql.Dialect.Sqlite)?
+    let (ninpg, ninpp) = nin_q.build(sql.Dialect.Postgres)?
+    assert nins == "t.tag NOT IN (?, ?)" && ninp == [sql.text("draft"), sql.text("archived")]
+    assert ninpg == r"t.tag NOT IN ($1, $2)" && ninpp == ninp
+
+    let one_q = sql.in_list(sql.ident("status"), [ClStatus { code: 7i64 }])
+    let (os, op) = one_q.build(sql.Dialect.Postgres)?
+    assert os == r#""status" IN ($1)"# && op == [sql.int(7i64)]
+
+    // Invalid col MUST propagate sql.Error.Usage even when xs is empty!
+    let bad_empty_in = sql.in_list(sql.ident("bad col"), empty_ids)
+    assert !bad_empty_in.is_ok() && !bad_empty_in.is_empty()
+    assert (try bad_empty_in.build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+
+    let bad_empty_not_in = sql.not_in_list(sql.ident("bad col"), empty_ids)
+    assert !bad_empty_not_in.is_ok() && !bad_empty_not_in.is_empty()
+    assert (try bad_empty_not_in.build(sql.Dialect.Postgres)).err() == Option.Some(sql.Error.Usage)
+
+    // u64.MAX inside in_list and not_in_list propagates sql.Error.Usage.
+    let overflow_in = sql.in_list(sql.ident("id"), [1u64, std.u64.MAX])
+    assert !overflow_in.is_ok()
+    assert (try overflow_in.build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+
+    let overflow_not_in = sql.not_in_list(sql.ident("id"), [std.u64.MAX, 2u64])
+    assert !overflow_not_in.is_ok()
+    assert (try overflow_not_in.build(sql.Dialect.Postgres)).err() == Option.Some(sql.Error.Usage)
+
+    // First error wins: invalid col error takes precedence over element error.
+    let col_first = sql.in_list(sql.ident("bad col"), [ClStatus { code: -1i64 }])
+    assert (try col_first.build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+
+    let elem_err = sql.in_list(sql.ident("status"), [ClStatus { code: 1i64 }, ClStatus { code: -3i64 }])
+    assert (try elem_err.build(sql.Dialect.Postgres)).err() == Option.Some(sql.Error.Constraint)
+}
+
+priv fn cl_err_usage() -> sql.Query {
+    sql.ident("bad col")
+}
+
+priv fn cl_err_constraint() -> sql.Query {
+    sql.eq(sql.ident("status"), ClStatus { code: -9i64 })
+}
+
+test "Deferred errors are never dropped by combinators and preserve first-error semantics" {
+    assert (try sql.join_queries([sql.frag(""), cl_err_usage(), sql.frag("x = 1")], ", ").build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.join_queries([sql.frag("x = 1"), cl_err_constraint(), cl_err_usage()], ", ").build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Constraint)
+    assert (try sql.and_all([sql.frag(""), cl_err_usage()]).build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.and_all([sql.frag("a = 1"), cl_err_constraint(), cl_err_usage()]).build(sql.Dialect.Postgres)).err() == Option.Some(sql.Error.Constraint)
+    assert (try sql.or_all([sql.frag("a = 1"), cl_err_usage(), cl_err_constraint()]).build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.where_clause(cl_err_constraint()).build(sql.Dialect.Postgres)).err() == Option.Some(sql.Error.Constraint)
+    assert (try sql.where_all([sql.frag("a = 1"), cl_err_usage()]).build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.where_any([cl_err_constraint(), sql.frag("b = 2")]).build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Constraint)
+    assert (try sql.set_all([sql.assign(sql.ident("a"), 1i64), sql.assign(sql.ident("bad col"), 2i64)]).build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.order_by([sql.asc(sql.ident("a")), sql.desc(sql.ident("bad col"))]).build(sql.Dialect.Postgres)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.is_null(sql.ident("bad col")).build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.is_not_null(ClCol { table: "todos", name: "9bad" }).build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+}
+
+test "Typed ordering emits all Dir/Nulls combinations, asc/desc defaults, and unsafe_raw" {
+    let col = sql.ident("rank")
+    let (af, _) = sql.order(col, sql.Dir.Asc, sql.Nulls.First).build(sql.Dialect.Sqlite)?
+    let (al, _) = sql.order(col, sql.Dir.Asc, sql.Nulls.Last).build(sql.Dialect.Sqlite)?
+    let (df, _) = sql.order(col, sql.Dir.Desc, sql.Nulls.First).build(sql.Dialect.Sqlite)?
+    let (dl, _) = sql.order(col, sql.Dir.Desc, sql.Nulls.Last).build(sql.Dialect.Sqlite)?
+    assert af == "\"rank\" ASC NULLS FIRST"
+    assert al == "\"rank\" ASC NULLS LAST"
+    assert df == "\"rank\" DESC NULLS FIRST"
+    assert dl == "\"rank\" DESC NULLS LAST"
+
+    let (as_, _) = sql.asc(col).build(sql.Dialect.Postgres)?
+    let (ds_, _) = sql.desc(ClCol { table: "t", name: "created_at" }).build(sql.Dialect.Postgres)?
+    assert as_ == "\"rank\" ASC NULLS LAST"
+    assert ds_ == "\"t\".\"created_at\" DESC NULLS LAST"
+
+    let ob = sql.order_by([
+        sql.frag(""),
+        sql.asc(sql.ident("priority")),
+        sql.frag(""),
+        sql.order(sql.ident("due_at"), sql.Dir.Asc, sql.Nulls.First),
+        sql.desc(sql.ident("id")),
+    ])
+    let (obs, obp) = ob.build(sql.Dialect.Sqlite)?
+    assert obs == "ORDER BY \"priority\" ASC NULLS LAST, \"due_at\" ASC NULLS FIRST, \"id\" DESC NULLS LAST"
+    assert obp.len() == 0u64
+
+    // Dir and Nulls derive Copy, Eq, and Show.
+    let d = sql.Dir.Asc
+    let d2 = d
+    assert d == d2 && d != sql.Dir.Desc
+    let nl = sql.Nulls.Last
+    assert nl == sql.Nulls.Last && nl != sql.Nulls.First
+    assert "${d}" == "Dir.Asc" || "${d}" == "sql.Dir.Asc"
+    assert "${nl}" == "Nulls.Last" || "${nl}" == "sql.Nulls.Last"
+
+    let raw_q = sql.unsafe_raw("COALESCE(a, b)")
+    let (rs, rp) = raw_q.build(sql.Dialect.Postgres)?
+    assert rs == "COALESCE(a, b)" && rp.len() == 0u64
+}
+
+test "End-to-end Postgres numbering across nested where_all, opt, in_list, not_in_list, and order_by" {
+    let maybe_owner: Option<i64> = Option.Some(99i64)
+    let maybe_search: Option<str> = Option<str>.None
+    let maybe_tag: Option<str> = Option.Some("urgent%")
+    let show_archived: bool = false
+
+    let query = sql.join_queries([
+        sql.frag("SELECT id, title FROM todos"),
+        sql.where_all([
+            sql.eq(sql.ident("org_id"), 1i64),
+            sql.opt(maybe_owner, |o| sql.eq(sql.ident("owner_id"), o)),
+            sql.opt(maybe_search, |s| sql.like(sql.ident("title"), s)),
+            sql.or_all([
+                sql.opt(maybe_tag, |t| sql.like(sql.ident("tag"), t)),
+                sql.in_list(sql.ident("priority"), [1i64, 2i64, 3i64]),
+            ]),
+            sql.not_in_list(sql.ident("status"), ["deleted", "spam"]),
+            if show_archived { sql.frag("") } else { sql.is_null(sql.ident("archived_at")) },
+            sql.unsafe_raw("note <> '?'"),
+            sql.ge(sql.ident("score"), 10i64),
+        ]),
+        sql.order_by([
+            sql.asc(sql.ident("priority")),
+            sql.desc(sql.ident("id")),
+        ]),
+    ], " ")
+
+    let want: Vec<sql.Val> = [
+        sql.int(1i64),
+        sql.int(99i64),
+        sql.text("urgent%"),
+        sql.int(1i64),
+        sql.int(2i64),
+        sql.int(3i64),
+        sql.text("deleted"),
+        sql.text("spam"),
+        sql.int(10i64),
+    ]
+    let (sq, sp) = query.build(sql.Dialect.Sqlite)?
+    let (pg, pp) = query.build(sql.Dialect.Postgres)?
+    assert sq == "SELECT id, title FROM todos WHERE (\"org_id\" = ?) AND (\"owner_id\" = ?) AND ((\"tag\" LIKE ?) OR (\"priority\" IN (?, ?, ?))) AND (\"status\" NOT IN (?, ?)) AND (\"archived_at\" IS NULL) AND (note <> '?') AND (\"score\" >= ?) ORDER BY \"priority\" ASC NULLS LAST, \"id\" DESC NULLS LAST"
+    assert pg == r#"SELECT id, title FROM todos WHERE ("org_id" = $1) AND ("owner_id" = $2) AND (("tag" LIKE $3) OR ("priority" IN ($4, $5, $6))) AND ("status" NOT IN ($7, $8)) AND ("archived_at" IS NULL) AND (note <> '?') AND ("score" >= $9) ORDER BY "priority" ASC NULLS LAST, "id" DESC NULLS LAST"#
+    assert sp == want && pp == want
+
+    // Full dynamic UPDATE with set_all + where_all.
+    let upd = sql.join_queries([
+        sql.frag("UPDATE todos"),
+        sql.set_all([
+            sql.assign(sql.ident("title"), "done"),
+            sql.opt(Option.Some(true), |v| sql.assign(sql.ident("completed"), v)),
+            sql.opt(Option<i64>.None, |v| sql.assign(sql.ident("priority"), v)),
+        ]),
+        sql.where_all([
+            sql.eq(sql.ident("org_id"), 1i64),
+            sql.in_list(sql.ident("id"), [7i64, 8i64]),
+        ]),
+    ], " ")
+    let (upg, upp) = upd.build(sql.Dialect.Postgres)?
+    assert upg == r#"UPDATE todos SET "title" = $1, "completed" = $2 WHERE ("org_id" = $3) AND ("id" IN ($4, $5))"#
+    assert upp == [sql.text("done"), sql.bool(true), sql.int(1i64), sql.int(7i64), sql.int(8i64)]
+}
+
+test "Clause helpers accept typed Col<T> via SqlColumn and propagate deferred identifier errors" {
+    let c_id: sql.Col<i64> = sql.Col.new<i64>("todos", "id")?
+    let c_title: sql.Col<str> = sql.Col.new<str>("todos", "title")?
+    let c_done: sql.Col<bool> = sql.Col.new<bool>("todos", "done")?
+
+    let q = sql.join_queries([
+        sql.frag("SELECT id FROM todos"),
+        sql.where_all([
+            sql.eq(c_id, 10i64),
+            sql.ne(c_done, true),
+            sql.like(c_title, "%ship%"),
+            sql.is_not_null(c_title),
+            sql.in_list(c_id, [1i64, 2i64]),
+            sql.not_in_list(c_id, [9i64]),
+        ]),
+        sql.order_by([sql.asc(c_id), sql.desc(c_title)]),
+    ], " ")
+    let (pg_s, pg_p) = q.build(sql.Dialect.Postgres)?
+    assert pg_s == "SELECT id FROM todos WHERE (\"id\" = $1) AND (\"done\" <> $2) AND (\"title\" LIKE $3) AND (\"title\" IS NOT NULL) AND (\"id\" IN ($4, $5)) AND (\"id\" NOT IN ($6)) ORDER BY \"id\" ASC NULLS LAST, \"title\" DESC NULLS LAST"
+    assert pg_p == [sql.int(10i64), sql.bool(true), sql.text("%ship%"), sql.int(1i64), sql.int(2i64), sql.int(9i64)]
+
+    let (my_s, _) = sql.set_all([sql.assign(c_title, "ok")]).build(sql.Dialect.Mysql)?
+    assert my_s == "SET `title` = ?"
+
+    let bad_col: sql.Col<i64> = sql.internal.derive_col<i64>("todos", "bad col")
+    let empty_ids: [i64; 0] = []
+    assert (try sql.eq(bad_col, 1i64).build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.in_list(bad_col, empty_ids).build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.order(bad_col, sql.Dir.Asc, sql.Nulls.First).build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+}
+
+test "Join combinators newline-terminate trailing line comments and reject unclosed literals" {
+    let (a_s, _) = sql.and_all([sql.frag("a = 1 -- note"), sql.frag("b = 2")]).build(sql.Dialect.Sqlite)?
+    assert a_s == "(a = 1 -- note\n) AND (b = 2)"
+
+    let (an_s, _) = sql.and_all([sql.frag("a = 1 -- note\n"), sql.frag("b = 2")]).build(sql.Dialect.Sqlite)?
+    assert an_s == "(a = 1 -- note\n) AND (b = 2)"
+
+    let (o_s, _) = sql.or_all([sql.frag("a = 1 -- cr\r"), sql.frag("b = 2")]).build(sql.Dialect.Sqlite)?
+    assert o_s == "(a = 1 -- cr\r\n) OR (b = 2)"
+    let (op_s, _) = sql.or_all([sql.frag("a = 1 -- cr\r"), sql.frag("b = 2")]).build(sql.Dialect.Postgres)?
+    assert op_s == "(a = 1 -- cr\r) OR (b = 2)"
+
+    let (w_s, _) = sql.where_all([sql.frag("a = 1 # mysql"), sql.frag("b = 2")]).build(sql.Dialect.Mysql)?
+    assert w_s == "WHERE (a = 1 # mysql\n) AND (b = 2)"
+    let (wp_s, _) = sql.where_all([sql.frag("a = 1 # mysql"), sql.frag("b = 2")]).build(sql.Dialect.Postgres)?
+    assert wp_s == "WHERE (a = 1 # mysql) AND (b = 2)"
+
+    let (s_s, _) = sql.set_all([sql.frag("a = 1 -- note"), sql.frag("b = 2")]).build(sql.Dialect.Sqlite)?
+    assert s_s == "SET a = 1 -- note\n, b = 2"
+    let (se_s, _) = sql.set_all([sql.frag("a = 1 -- note"), sql.frag("b = 2"), sql.frag("")]).build(sql.Dialect.Sqlite)?
+    assert se_s == "SET a = 1 -- note\n, b = 2"
+    let (st_s, _) = sql.set_all([sql.frag("a = 1"), sql.frag("b = 2 -- tail")]).build(sql.Dialect.Sqlite)?
+    assert st_s == "SET a = 1, b = 2 -- tail"
+    let (s1_s, _) = sql.set_all([sql.frag("a = 1 -- only")]).build(sql.Dialect.Sqlite)?
+    assert s1_s == "SET a = 1 -- only"
+
+    // MySQL "#" comments cannot mask an unclosed block comment on SQLite/Postgres.
+    let p1 = sql.join_queries([sql.frag("SELECT 1 AS [a#] /*"), sql.frag("2 AS b WHERE 0")], ", ")
+    assert match (try p1.build(sql.Dialect.Sqlite)) {
+        Result.Err { error: sql.Error.Syntax { .. } } => true, _ => false,
+    }
+    assert match (try p1.build(sql.Dialect.Postgres)) {
+        Result.Err { error: sql.Error.Syntax { .. } } => true, _ => false,
+    }
+    let (p1m, _) = p1.build(sql.Dialect.Mysql)?
+    assert p1m == "SELECT 1 AS [a#] /*\n, 2 AS b WHERE 0"
+
+    // No synthetic "0" placeholder is spliced between holes, so Postgres dollar-quotes do not
+    // collide across rendered identifier quotes.
+    let db = sql.begin(0u64, 13u64)
+    db.lit(r"$a0$x$a")
+    db.push_query(sql.ident("foo"))
+    db.lit(r"$'$a0$")
+    let dollar_q = db.finish()
+    assert dollar_q.param_count() == 0u64
+    let (dq_s, _) = sql.and_all([dollar_q, sql.frag("b = 2")]).build(sql.Dialect.Postgres)?
+    assert dq_s == r#"($a0$x$a"foo"$'$a0$) AND (b = 2)"#
+
+    // Placeholders and identifiers render before boundary guards are checked.
+    let pb = sql.begin(1u64, 2u64)
+    pb.lit("-")
+    pb.val(1i64)
+    pb.lit("-")
+    let dash_q = pb.finish()
+    assert dash_q.param_count() == 1u64
+    let (d_s, d_p) = sql.and_all([dash_q, sql.frag("b = 2")]).build(sql.Dialect.Sqlite)?
+    assert d_s == "(-?-) AND (b = 2)" && d_p == [sql.int(1i64)]
+
+    let cb = sql.begin(1u64, 9u64)
+    cb.lit("a = ")
+    cb.val(1i64)
+    cb.lit(" -- c")
+    let comment_q = cb.finish()
+    assert comment_q.param_count() == 1u64
+    let (c_s, c_p) = sql.and_all([comment_q, sql.frag("b = 2")]).build(sql.Dialect.Sqlite)?
+    assert c_s == "(a = ? -- c\n) AND (b = 2)" && c_p == [sql.int(1i64)]
+
+    let (n_s, _) = sql.or_all([
+        sql.and_all([sql.frag("a = 1 -- in"), sql.frag("b = 2")]),
+        sql.frag("c = 3 -- out"),
+    ]).build(sql.Dialect.Sqlite)?
+    assert n_s == "((a = 1 -- in\n) AND (b = 2)) OR (c = 3 -- out\n)"
+
+    let (q_s, _) = sql.and_all([sql.frag("a = '-- not a comment'"), sql.frag("b = 2")]).build(sql.Dialect.Sqlite)?
+    assert q_s == "(a = '-- not a comment') AND (b = 2)"
+
+    let pg_src = r"a = E'\'' -- pg"
+    let (pg_s, _) = sql.and_all([sql.frag(pg_src), sql.frag("b = 2")]).build(sql.Dialect.Postgres)?
+    assert pg_s == "(a = E'\\'' -- pg\n) AND (b = 2)"
+    assert match (try sql.and_all([sql.frag(pg_src), sql.frag("b = 2")]).build(sql.Dialect.Sqlite)) {
+        Result.Err { error: sql.Error.Syntax { .. } } => true, _ => false,
+    }
+
+    let ub = sql.begin(0u64, 0u64)
+    ub.lit("/* ")
+    ub.push_query(sql.and_all([sql.frag("a"), sql.frag("b")]))
+    let nested_bad = sql.or_all([ub.finish(), sql.frag("c")])
+    assert match (try nested_bad.build(sql.Dialect.Sqlite)) {
+        Result.Err { error: sql.Error.Syntax { .. } } => true, _ => false,
+    }
+
+    // Guards are validated during build (not at construction); queries carry no added params and
+    // static shape reaches Update's qb_push_query rendering path.
+    let uq = sql.and_all([sql.frag("a = 'unclosed"), sql.frag("b = 2")])
+    assert uq.is_ok() && uq.param_count() == 0u64
+    assert (try uq.build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Syntax { at: 5u64 })
+    let uc = sql.or_all([sql.frag("a = 1"), sql.frag("a = /* open")])
+    assert uc.is_ok() && uc.param_count() == 0u64
+    assert (try uc.build(sql.Dialect.Postgres)).err() == Option.Some(sql.Error.Syntax { at: 16u64 })
+
+    let u = sql.Update.new("t")?
+    u.set("x", sql.int(1i64))?
+    u.where_query(sql.and_all([sql.frag("a = 1 -- c"), sql.frag("b = 2")]))?
+    let (us, up) = u.build(sql.Dialect.Sqlite)?
+    assert us == "UPDATE \"t\" SET \"x\" = ? WHERE (a = 1 -- c\n) AND (b = 2)"
+    assert up == [sql.int(1i64)]
+}
+
+@derive(Copy, Eq)
+priv enum GuardJoinKind { And, Join }
+
+test "Incremental guard scanning tracks lexical state across parts and outer scopes" {
+    // Split comment and PG dollar-quote openers across adjacent parts.
+    let sd = sql.and_all([
+        sql.join_queries([sql.frag("a = 1 -"), sql.frag("- c")], ""),
+        sql.frag("b = 2"),
+    ])
+    let (sd_s, _) = sd.build(sql.Dialect.Sqlite)?
+    assert sd_s == "(a = 1 -- c\n) AND (b = 2)"
+
+    let sbc = sql.and_all([
+        sql.join_queries([sql.frag("a = 1 /"), sql.frag("* c")], ""),
+        sql.frag("b = 2"),
+    ])
+    assert (try sbc.build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Syntax { at: 7u64 })
+
+    let pg_d1 = sql.and_all([
+        sql.join_queries([sql.frag(r"$t"), sql.bind(1i64)], ""),
+        sql.frag("b = 2"),
+    ])
+    assert (try pg_d1.build(sql.Dialect.Postgres)).err() == Option.Some(sql.Error.Syntax { at: 1u64 })
+    let pg_d2 = sql.and_all([
+        sql.join_queries([sql.frag(r"$"), sql.bind(1i64)], ""),
+        sql.frag("b = 2"),
+    ])
+    assert (try pg_d2.build(sql.Dialect.Postgres)).err() == Option.Some(sql.Error.Syntax { at: 1u64 })
+    let pg_d3 = sql.and_all([
+        sql.join_queries([sql.frag(r"$tag"), sql.frag(r"$ c")], ""),
+        sql.frag("b = 2"),
+    ])
+    assert (try pg_d3.build(sql.Dialect.Postgres)).err() == Option.Some(sql.Error.Syntax { at: 1u64 })
+
+    let lb = sql.begin(0u64, 0u64)
+    lb.lit("a = 1 -")
+    lb.push_query(sql.join_queries([sql.frag("- c"), sql.frag("d")], ", "))
+    let lbq = lb.finish()
+    let (lb_s, _) = lbq.build(sql.Dialect.Sqlite)?
+    assert lb_s == "a = 1 -- c\n, d"
+
+    // Inner guards never terminate line comments opened in an enclosing guard or unguarded prefix.
+    let ib1 = sql.begin(0u64, 0u64)
+    ib1.lit("a = 1 -- ")
+    ib1.push_query(sql.join_queries([sql.frag("x"), sql.frag("OR 1 = 1")], " "))
+    let in1 = sql.and_all([ib1.finish(), sql.frag("tenant_id = 5")])
+    let (in1_s, _) = in1.build(sql.Dialect.Sqlite)?
+    assert in1_s == "(a = 1 -- x OR 1 = 1\n) AND (tenant_id = 5)"
+
+    let ib2 = sql.begin(0u64, 0u64)
+    ib2.lit("a = 1 -- ")
+    ib2.push_query(sql.and_all([sql.frag("x"), sql.frag("y")]))
+    let in2 = sql.or_all([ib2.finish(), sql.frag("c")])
+    let (in2_s, _) = in2.build(sql.Dialect.Sqlite)?
+    assert in2_s == "(a = 1 -- (x) AND (y)\n) OR (c)"
+
+    // Unguarded outer quote/comment context is carried into nested guards.
+    let ob1 = sql.begin(0u64, 0u64)
+    ob1.lit("SELECT '")
+    ob1.push_query(sql.join_queries([sql.frag("a--note"), sql.frag("b")], ", "))
+    ob1.lit("'")
+    let ob1q = ob1.finish()
+    let (ob1_s, _) = ob1q.build(sql.Dialect.Postgres)?
+    assert ob1_s == "SELECT 'a--note, b'"
+
+    let ob2 = sql.begin(0u64, 0u64)
+    ob2.lit("/* ")
+    ob2.push_query(sql.and_all([sql.frag("a"), sql.frag("b")]))
+    ob2.lit(" */")
+    let ob2q = ob2.finish()
+    let (ob2_s, _) = ob2q.build(sql.Dialect.Sqlite)?
+    assert ob2_s == "/* (a) AND (b) */"
+
+    // A boundary inside a doubled quote is an unclosed literal for that guard scope.
+    let dq_bad = sql.join_queries([sql.frag("a = 'hi'"), sql.frag("'lo'")], "")
+    assert (try dq_bad.build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Syntax { at: 4u64 })
+
+    // Update.where_query ignores guard-only holes for whitespace rejection and reports
+    // fragment-relative syntax offsets.
+    let u0 = sql.Update.new("t")?
+    u0.set("x", sql.int(1i64))?
+    assert (try u0.where_query(sql.join_queries([sql.frag(" "), sql.frag(" ")], " "))).err() == Option.Some(sql.Error.Usage)
+    assert (try u0.where_query(sql.join_queries([sql.frag(" "), sql.frag(" ")], ""))).err() == Option.Some(sql.Error.Usage)
+    u0.where_query(sql.join_queries([sql.frag(" "), sql.ident("ok")], " "))?
+    let (u0_s, _) = u0.build(sql.Dialect.Sqlite)?
+    assert u0_s == "UPDATE \"t\" SET \"x\" = ? WHERE   \"ok\""
+
+    let u1 = sql.Update.new("t")?
+    u1.set("x", sql.int(1i64))?
+    u1.where_query(sql.and_all([sql.frag("a"), sql.frag("b = '")]))?
+    assert (try u1.build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Syntax { at: 13u64 })
+
+    // Split MySQL 3-dash runs across nested joins.
+    let (ds1_s, _) = sql.and_all([
+        sql.join_queries([sql.frag("a = 1 --"), sql.frag("- note")], ""),
+        sql.frag("b = 2"),
+    ]).build(sql.Dialect.Mysql)?
+    assert ds1_s == "(a = 1 --- note\n) AND (b = 2)"
+    let (ds2_s, _) = sql.and_all([
+        sql.join_queries([sql.frag("a = 1 -"), sql.frag("-- note")], ""),
+        sql.frag("b = 2"),
+    ]).build(sql.Dialect.Mysql)?
+    assert ds2_s == "(a = 1 --- note\n) AND (b = 2)"
+
+    let lu1 = sql.Update.new("t")?
+    lu1.set("x", sql.int(1i64))?
+    lu1.where_query(sql.frag("a = 1 ---"))?
+    let (lu1_s, _) = lu1.build(sql.Dialect.Mysql)?
+    assert lu1_s.ends_with("WHERE a = 1 ---\n")
+
+    let lu2 = sql.Update.new("t")?
+    lu2.set("x", sql.int(1i64))?
+    lu2.where_query(sql.frag("a = 1 ---x"))?
+    let (lu2_s, _) = lu2.build(sql.Dialect.Mysql)?
+    assert lu2_s.ends_with("WHERE a = 1 ---x")
+
+    let lu3 = sql.Update.new("t")?
+    lu3.set("x", sql.int(1i64))?
+    lu3.where_query(sql.frag("a = 1 --- note"))?
+    let (lu3_s, _) = lu3.build(sql.Dialect.Mysql)?
+    assert lu3_s.ends_with("WHERE a = 1 --- note\n")
+
+    // Outer MySQL "--" retains its outer depth when an inner part supplies the trailing space.
+    let ob3 = sql.begin(0u64, 0u64)
+    ob3.lit("a = 1 --")
+    ob3.push_query(sql.join_queries([sql.frag(" x"), sql.frag("OR 1 = 1")], " "))
+    let ob3q = ob3.finish()
+    let (ob3_so, _) = ob3q.build(sql.Dialect.Mysql)?
+    assert ob3_so == "a = 1 -- x OR 1 = 1"
+    let (ob3_sa, _) = sql.and_all([ob3q, sql.frag("tenant_id = 5")]).build(sql.Dialect.Mysql)?
+    assert ob3_sa == "(a = 1 -- x OR 1 = 1\n) AND (tenant_id = 5)"
+
+    // Flat join_queries / and_all boundary cases with uniqueness check on (dialect, kind, parts, sep).
+    let flat_cases: Vec<(sql.Dialect, GuardJoinKind, Vec<str>, str, str)> = [
+        (sql.Dialect.Sqlite, .Join, ["a = 1 -", "- c", "b = 2"], "", "a = 1 -- c\nb = 2"),
+        (sql.Dialect.Sqlite, .And, ["a = /* */", "* b"], "", "(a = /* */) AND (* b)"),
+        (sql.Dialect.Sqlite, .Join, ["/* */", "*"], "", "/* */*"),
+        (sql.Dialect.Mysql, .And, ["a = 1 --", "b = 2"], "", "(a = 1 --) AND (b = 2)"),
+        (sql.Dialect.Mysql, .And, ["a = 1 -- ", "b = 2"], "", "(a = 1 -- \n) AND (b = 2)"),
+        (sql.Dialect.Mysql, .Join, ["a = 1 --", " c"], "", "a = 1 --\n c"),
+        (sql.Dialect.Sqlite, .And, ["a = 'hi'", "b = 2"], "", "(a = 'hi') AND (b = 2)"),
+        (sql.Dialect.Mysql, .And, ["a = 1 --- note", "b = 2"], "", "(a = 1 --- note\n) AND (b = 2)"),
+        (sql.Dialect.Mysql, .And, ["a = 1 ---- note", "b = 2"], "", "(a = 1 ---- note\n) AND (b = 2)"),
+        (sql.Dialect.Mysql, .And, ["a = 1 ---", "b = 2"], "", "(a = 1 ---) AND (b = 2)"),
+        (sql.Dialect.Mysql, .Join, ["a = 1 ---", " c"], "", "a = 1 ---\n c"),
+        (sql.Dialect.Mysql, .And, ["a = 1 ---x", "b = 2"], "", "(a = 1 ---x) AND (b = 2)"),
+    ]
+    for i: u64 in 0u64..flat_cases.len() {
+        let (di, ki, pi, si, want) = flat_cases[i]
+        for j: u64 in 0u64..i {
+            let (dj, kj, pj, sj, _) = flat_cases[j]
+            assert !(di == dj && ki == kj && si == sj && pi == pj)
+        }
+        let frags: Vec<sql.Query> = []
+        for p in pi { frags.push(sql.frag(p)) }
+        let q: sql.Query = match ki {
+            .And => sql.and_all(frags),
+            .Join => sql.join_queries(frags, si),
+        }
+        let (got, _) = q.build(di)?
+        assert got == want
+    }
+}
+
+test "Query.prepare fails eagerly with Error.Syntax on unclosed guarded clause-joiner after dialect" {
+    provide { sql.Recorder(sql.Dialect.Sqlite) } {
+        let bad: sql.Query = sql.and_all([sql.frag("a = 'open"), sql.frag("b = 2")])
+        let res: Result<sql.Stmt, sql.Error> = try {
+            .Ok(bad.prepare()?)
+        } catch { e => .Err(e) }
+        assert res.err() == Option.Some(sql.Error.Syntax { at: 5u64 })
+        let calls = sql.RecorderCtrl.calls()
+        assert calls.len() == 1u64
+        assert calls[0u64] == sql.RecordedCall.Dialect
+    }
+}
+
+priv fn ref_skip_span_status(src: str, d: sql.Dialect) -> Result<bool, sql.Error> {
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let end: u64 = match (try sql.internal.skip_sql_span(src, i, d)) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        if end == i {
+            i += 1u64
+        } else if end == n {
+            let b: u8 = std.text.byte(src, i)
+            let is_line: bool = (b == 45u8 && i + 1u64 < n && std.text.byte(src, i + 1u64) == 45u8)
+                || (d is sql.Dialect.Mysql && b == 35u8)
+            return .Ok(is_line)
+        } else {
+            i = end
+        }
+    }
+    .Ok(false)
+}
+
+priv fn diff_xorshift64(mut state: u64) -> u64 {
+    state = state ^ (state << 13u64)
+    state = state ^ (state >> 7u64)
+    state = state ^ (state << 17u64)
+    state
+}
+
+priv fn check_guard_matches_skip(src: str, d: sql.Dialect, rand_cuts: [u64]) {
+    let want: Result<bool, sql.Error> = ref_skip_span_status(src, d)
+    let single: Result<bool, sql.Error> = try {
+        .Ok(sql.internal.guard_scan_chunks(src, [], d)?)
+    } catch { e => .Err(e) }
+    assert single == want
+
+    let n: u64 = src.len()
+    let by_char: Vec<u64> = []
+    for k: u64 in 0u64..n {
+        if std.text.is_char_boundary(src, k) { by_char.push(k) }
+    }
+    by_char.push(n)
+    let step1: Result<bool, sql.Error> = try {
+        .Ok(sql.internal.guard_scan_chunks(src, by_char.view_of(), d)?)
+    } catch { e => .Err(e) }
+    assert step1 == want
+
+    let chunked: Result<bool, sql.Error> = try {
+        .Ok(sql.internal.guard_scan_chunks(src, rand_cuts, d)?)
+    } catch { e => .Err(e) }
+    assert chunked == want
+}
+
+test "GuardScan matches skip_sql_span across all dialects and chunk splits" {
+    let dialects: [sql.Dialect; 4] = [
+        sql.Dialect.Postgres,
+        sql.Dialect.Duckdb,
+        sql.Dialect.Sqlite,
+        sql.Dialect.Mysql,
+    ]
+    let curated: [str] = [
+        "", " ", "a = 1", "-", "--", "---", "----", "---x", "-- ", "--\t", "--\x7f",
+        "--\n", "--\r", "--\r\n", "#", "#c", "#\r", "#\n", "/", "/*", "*/", "/* */",
+        "/* /* */", "/* /* */ */", "/*/", "/**/", "/***/", "'", "''", "'''", "''''",
+        "'a''b'", "'\\'", "'\\\\'", "E'\\'", "E'\\\\'", "e'a\\'b'", "xE'\\'", "1E'\\'",
+        "\"", "\"\"", "\"a\"\"b\"", "\"\\\"", "\"\\\\\"", "`", "``", "`a``b`", "`\\`",
+        "[", "[]", "[a]", "[a", "[\n]", r"$", r"$$", r"$$$", r"$$$$", r"$$a$$",
+        r"$$a$$$$open", r"$1$$open", r"$$a$$E'\'", r"$tag$x$tag$", r"$tag$x$ta$tag$",
+        r"$t$a$$t$", r"$1'a'", r"$1--", r"a$b$$", r"$_$ok$_$", "aéb", "café'x'",
+        "café--", "e'a\nb'--", "a = 1 -- \r", "a = 1 --x -- ", "/* ' */ --",
+        "E'a'\n'b\\'c'", "E'a'\r\n'b\\'c'", "E'a'\r'b\\'c'", "E'a'\n'b\\'c'\n'd\\'e'",
+        "E'a'\n'b\\'", "E'a' 'b\\'", "E'a' -- c\n 'b\\'c'", "E'a' -- c\r 'b\\'c'",
+        "E'a' -- c1\n -- c2\n'b\\''", "E'a' -- c", "E'a' -\n'b\\'",
+        "E'a' /* c */\n'b\\'", "E'a'\n/* c */'b\\'", "E'a''b'\n'c\\''", "e'a'\nE'b\\''",
+        "'a'\n'b\\'", "E'a'\n'b\\'' -- tail", "E'a'\t\x0c\n'b\\''",
+    ]
+    let rng: u64 = 0x5EED_C630_1234_9ABCu64
+    for ci in 0u64..curated.len() {
+        let s: str = curated[ci]
+        let cuts: Vec<u64> = []
+        let n: u64 = s.len()
+        for k: u64 in 0u64..n {
+            if std.text.is_char_boundary(s, k) {
+                let r: u64 = diff_xorshift64(mut rng) & 3u64
+                if r == 0u64 { cuts.push(k) } else if r == 1u64 { cuts.push(k); cuts.push(k) }
+            }
+        }
+        for di in 0u64..4u64 {
+            check_guard_matches_skip(s, dialects[di], cuts.view_of())
+        }
+    }
+
+    let atoms: [str] = [
+        "a", "e", "E", "1", "_", " ", "\t", "\n", "\r", "\x7f",
+        "-", "--", "#", "/", "/*", "*/", "'", "''", "\"", "\\",
+        "`", "[", "]", r"$", r"$$", r"$t$", r"$1", ";", "?", "(", ")",
+    ]
+    let na: u64 = atoms.len()
+    for _trial in 0u64..400u64 {
+        let count: u64 = diff_xorshift64(mut rng) % 18u64
+        let buf: str = ""
+        let cuts: Vec<u64> = []
+        for _j in 0u64..count {
+            let pick: u64 = diff_xorshift64(mut rng) % na
+            std.text.push(mut buf, atoms[pick])
+            let r: u64 = diff_xorshift64(mut rng) & 3u64
+            if r == 0u64 {
+                cuts.push(buf.len())
+            } else if r == 1u64 {
+                cuts.push(buf.len())
+                cuts.push(buf.len())
+            }
+        }
+        for di in 0u64..4u64 {
+            check_guard_matches_skip(buf, dialects[di], cuts.view_of())
+        }
+    }
+
+    // Reject non-monotonic, out-of-range, and mid-UTF-8 cuts with Error.Usage.
+    assert (try sql.internal.guard_scan_chunks("abc", [2u64, 1u64], sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.internal.guard_scan_chunks("abc", [4u64], sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.internal.guard_scan_chunks("é", [1u64], sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
+}
+
+test "E-string newline continuations stay escaped across skip_sql_span, guards, and savepoints" {
+    let chained = "E'a'\n'b\\'c'\n'd'"
+    let cr_comment = "E'a' -- c\r 'b\\'c'"
+    for d in [sql.Dialect.Postgres, sql.Dialect.Duckdb] {
+        assert sql.internal.skip_sql_span(chained, 1, d)? == chained.len()
+        assert sql.internal.skip_sql_span(cr_comment, 1, d)? == cr_comment.len()
+        assert sql.internal.skip_sql_span("E'a' -- c\n SELECT", 1, d)? == 4
+        assert sql.internal.skip_sql_span("E'a' 'b\\'", 1, d)? == 4
+        assert sql.internal.skip_sql_span("E'a' /* c */\n'b\\'", 1, d)? == 4
+        let unterm = try sql.internal.skip_sql_span("E'a'\n'b\\'", 1, d)
+        assert unterm.err() == .Some(sql.Error.Syntax { at: 5 })
+
+        let (ok_nl, _) = sql.join_queries(
+            [sql.frag("E'a'"), sql.frag("'b\\''"), sql.frag("x")], "\n",
+        ).build(d)?
+        assert ok_nl == "E'a'\n'b\\''\nx"
+        let bad_nl = try sql.join_queries(
+            [sql.frag("E'a'"), sql.frag("'b\\'"), sql.frag("x")], "\n",
+        ).build(d)
+        assert bad_nl.err() == .Some(sql.Error.Syntax { at: 5 })
+        let (ok_c, _) = sql.join_queries(
+            [sql.frag("E'a' -- c"), sql.frag("'b\\''"), sql.frag(" x")], "",
+        ).build(d)?
+        assert ok_c == "E'a' -- c\n'b\\'' x"
+        let bad_c = try sql.join_queries(
+            [sql.frag("E'a' -- c"), sql.frag("'b\\'"), sql.frag(" x")], "",
+        ).build(d)
+        assert bad_c.err() == .Some(sql.Error.Syntax { at: 10 })
+
+        provide { MockDb(d) } {
+            MockCtl.push_begin(1)
+            let t = sql.Db.begin(.Immediate)?
+            provide { sql.InTx(t) } {
+                let h = sql.Db.begin(.Deferred)?
+                let bypass = "SELECT E'a'\n'b\\''; SAVEPOINT sp_1"
+                let res = try sql.Db.run(.Auto, .Exec, bypass, [], 0)
+                assert res.err() == .Some(sql.Error.Usage)
+                let _ = sql.Db.run(.Auto, .Exec, "SELECT E'a'\n'b\\'; SAVEPOINT sp_1'", [], 0)?
+                sql.Db.commit(h)?
+            }
+            sql.Db.commit(t)?
+        }
+    }
+    assert sql.internal.skip_sql_span("E'a'\n'b\\'", 1, .Sqlite)? == 4
+}

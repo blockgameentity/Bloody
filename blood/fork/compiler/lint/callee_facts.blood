@@ -1,0 +1,368 @@
+/// Shared same-file callee-slot indexing, helper-body fact scanning, and expression-reachability
+/// helpers used by `rules/test_quality.blood`, `rules/cache_key.blood`, and the lint driver.
+namespace blood.lint
+
+/// Fast lookup for a set of callee slots (for example same-file helpers proved to check, hash, or
+/// sort, or checked-CFG slots whose canonical `env.names` entry satisfies `name_checks_or_skips`).
+/// Stays inactive (zero CFG scan, zero map inserts) unless at least one slot is present, and skips
+/// the CFG scan when `def.refs` contains no `DefRef.Open`.
+priv struct CalleeSlotIndex {
+    priv active: bool
+    priv has_checked: bool
+    priv draft_slots: Set<u16>
+    priv env_rows: Set<u64>
+    priv target_handles: Set<blood.Hash>
+    priv open_exprs: Set<u32>
+}
+
+// Free `priv fn`s because `priv fn Type.method` is file-local (`docs/style.md`), and
+// `docs/invariants.md` prefers free `priv fn`s over widening a `priv` type or adding `pub` methods.
+priv fn callee_slot_index_empty() -> CalleeSlotIndex {
+    CalleeSlotIndex {
+        active: false,
+        has_checked: false,
+        draft_slots: Set.new<u16>(),
+        env_rows: Set.new<u64>(),
+        target_handles: Set.new<blood.Hash>(),
+        open_exprs: Set.new<u32>(),
+    }
+}
+
+/// Build a slot-identity lookup index for `slots` in `subject`, shared by `test_quality` and
+/// `cache_key` same-file callee-fact rules. Visits `checked.cfg`, `checked.ops`, and (for `layer`
+/// definitions) `checked.step_cfg` via `each_checked_cfg` and `each_cfg_slot_call`.
+priv fn callee_slot_index_from_slots(subject: LintSubject, move slots: Set<u16>) -> CalleeSlotIndex {
+    if slots.len() == 0 { return callee_slot_index_empty() }
+    match subject.checked {
+        .Some(checked) => {
+            let env_rows = Set.new<u64>()
+            let target_handles = Set.new<blood.Hash>()
+            for slot in slots.items_view() {
+                let slot_index = slot.to_u64()
+                if slot_index >= subject.env.slot.len() { continue }
+                let row = subject.env.slot[slot_index].to_u64()
+                if row < subject.env.defs.len() { let _ = env_rows.insert(row) }
+                if row < subject.env.lineages.len() {
+                    if subject.env.lineages[row] is .Definition { hi, lo } {
+                        let _ = target_handles.insert(blood.slot_lineage_handle(hi, lo))
+                    }
+                }
+            }
+            let open_exprs = Set.new<u32>()
+            let has_open = for item in subject.def.refs {
+                if item is .Open { break true }
+            } else { false }
+            if has_open {
+                each_checked_cfg(checked, { graph =>
+                    each_cfg_slot_call(graph, 0, { owner, op_index, slot =>
+                        if slots.contains(slot) {
+                            if perf_op_span(owner, op_index) is .Some(span) {
+                                let _ = open_exprs.insert(span)
+                            }
+                        }
+                    })
+                })
+            }
+            CalleeSlotIndex {
+                active: true,
+                has_checked: true,
+                draft_slots: Set.new<u16>(),
+                env_rows,
+                target_handles,
+                open_exprs,
+            }
+        }
+        .None => CalleeSlotIndex {
+            active: true,
+            has_checked: false,
+            draft_slots: slots,
+            env_rows: Set.new<u64>(),
+            target_handles: Set.new<blood.Hash>(),
+            open_exprs: Set.new<u32>(),
+        }
+    }
+}
+
+/// Whether the `ExprNode.Call` at `expr_id` resolves to a slot recorded in `index`. Direct refs
+/// match by slot identity (never by name), and open dot calls match only through their checked CFG
+/// call span (never on sealed defs).
+priv fn callee_slot_index_matches(index: CalleeSlotIndex, subject: LintSubject, expr_id: u32) -> bool {
+    if !index.active || expr_id.to_u64() >= subject.def.exprs.len() { return false }
+    let .Call { callee, has_member, .. } = subject.def.exprs[expr_id.to_u64()] else { return false }
+    if callee.id >= subject.def.refs.len() { return false }
+    match subject.def.refs[callee.id] {
+        .External { slot } if !has_member => {
+            if !index.has_checked { return index.draft_slots.contains(slot) }
+            let slot_index = slot.to_u64()
+            if slot_index >= subject.def.slots.len() { return false }
+            let target = subject.def.slots[slot_index].target
+            if blood.slot_lineage_words(target) is .Some {
+                return index.target_handles.contains(target)
+            }
+            if def_slot_env_row(subject, slot) is .Some(row) {
+                return index.env_rows.contains(row)
+            }
+            false
+        }
+        .Open => index.has_checked && index.open_exprs.contains(expr_id)
+        _ => false
+    }
+}
+
+/// Direct or transitive execution facts for a same-file helper function, shared by `test_quality`
+/// (`checks`, `always_skips`) and `cache_key` (`hashes`, `sorts`). `always_skips` is direct only
+/// and must not be propagated over flow-insensitive callee edges.
+@derive(Copy, Eq)
+pub struct HelperFacts {
+    pub checks: bool = false
+    pub always_skips: bool = false
+    pub hashes: bool = false
+    pub sorts: bool = false
+}
+
+/// Which transitive helper facts `fn_body_facts_scan` and the driver's helper-fact pass collect,
+/// and whether unresolved open dot calls may match sort member names or ambiguous `pkg/verify`
+/// check leaves. Every mode also records direct-only `always_skips` when `checks` stays `false`.
+@derive(Copy, Eq)
+pub enum HelperFacts.Mode {
+    /// Collect `checks` only and stop on the first direct `assert` or unambiguous check call
+    /// (defers open dot calls matching a non-asserting `pkg/verify` method leaf to the checked CFG).
+    ChecksOnly
+    /// Collect `checks` only for an unchecked helper (no `TypedCore`), matching all open dot-call
+    /// check member names.
+    ChecksUnchecked
+    /// Collect `checks`, `hashes`, and `sorts` for a helper with a checked CFG (defers ambiguous
+    /// `pkg/verify` open dot-call check leaves and open sort member names to the checked CFG).
+    AllChecked
+    /// Collect `checks`, `hashes`, and `sorts` for an unchecked helper, including all open dot-call
+    /// check and sort member names.
+    AllUnchecked
+}
+
+/// Direct check, hashing, and sorting facts for a resolved canonical callee name.
+pub fn HelperFacts.from_name(name: str) -> HelperFacts {
+    HelperFacts {
+        checks: name_checks(name),
+        hashes: is_hash_callee_name(name),
+        sorts: is_sort_callee_name(name),
+    }
+}
+
+/// Merge a callee's flow-insensitive facts (`right`) into a caller's (`left`). Keeps only
+/// `left.always_skips` so a conditional call to a skipping helper never marks the caller.
+pub fn HelperFacts.merge(left: HelperFacts, right: HelperFacts) -> HelperFacts {
+    HelperFacts {
+        checks: left.checks || right.checks,
+        always_skips: left.always_skips,
+        hashes: left.hashes || right.hashes,
+        sorts: left.sorts || right.sorts,
+    }
+}
+
+/// Whether every transitive fact requested by `mode` is already `true` in `facts`. Excludes
+/// direct-only `always_skips` so a skipping helper still discovers transitive `checks`, `hashes`,
+/// or `sorts` for its callers.
+pub fn HelperFacts.is_saturated(facts: HelperFacts, mode: HelperFacts.Mode) -> bool {
+    match mode {
+        .ChecksOnly | .ChecksUnchecked => facts.checks
+        .AllChecked | .AllUnchecked => facts.checks && facts.hashes && facts.sorts
+    }
+}
+
+/// Scan a helper function body for direct `assert` (including `let assert`), named check calls
+/// recognized by `name_checks` (including open dot calls recorded in `open`, deferring
+/// `VERIFY_NON_CHECK_NAMES` method leaves in `ChecksOnly` and `AllChecked` to the checked CFG), and
+/// (when `mode` is `AllChecked` or `AllUnchecked`) direct hashing and sorting calls. `fail` and `?`
+/// are intentionally excluded from `checks` so fallible helpers swallowed via `try`/`??` do not
+/// masquerade as assertion helpers (a caller that writes `helper()?` is already checked by `?`).
+/// Direct `std.test.skip` calls never set `checks`; they set `always_skips` only when `checks` is
+/// still `false`, `body` contains no `fail`, `?`, `with_timeout`, or `provide` (`ProvideItems`,
+/// since stateful layer construction can fail without `?`), and `ft_flow_checks_before_exit` proves
+/// a skip runs on every path before any early exit. Bare function-value references (`.Def`) are not
+/// treated as execution. When the requested facts are not yet saturated, returns the unique direct
+/// external call slots referenced in `body`.
+pub fn fn_body_facts_scan(
+    def: blood.Def,
+    open: [blood.Open],
+    slot_names: [str],
+    body: std.meta.Expr,
+    mode: HelperFacts.Mode,
+) -> (HelperFacts, Vec<u16>) {
+    let expr_len = def.exprs.len()
+    let facts = HelperFacts {}
+    if body.id >= expr_len || body.id > std.u32.MAX.to_u64() { return (facts, []) }
+    let want_cache_keys = mode is (.AllChecked | .AllUnchecked)
+    let want_open_sorts = mode is .AllUnchecked
+    let defer_open_checks = mode is (.ChecksOnly | .AllChecked)
+    let open_checks = Set.new<u32>()
+    let open_sorts = Set.new<u32>()
+    for item in open {
+        if item is .DotCall { expr, member } {
+            if name_checks(member) && !(defer_open_checks && is_deferred_open_check_leaf(member)) {
+                let _ = open_checks.insert(expr)
+            }
+            if want_open_sorts && is_sort_member_name(member) { let _ = open_sorts.insert(expr) }
+        }
+    }
+    let has_open_checks = open_checks.len() != 0
+    let has_open_sorts = open_sorts.len() != 0
+    let seen = Vec.filled(expr_len, false)
+    let seen_slots = Set.new<u16>()
+    let slots: Vec<u16> = []
+    let saw_skip = false
+    let saw_fail = false
+    let stack: Vec<u32> = [body.id.to_u32()]
+    loop {
+        let current_id = stack.pop() ?? break ()
+        let current = current_id.to_u64()
+        if current >= expr_len || seen[current] { continue }
+        seen[current] = true
+        match def.exprs[current] {
+            .Assert => {
+                facts.checks = true
+                if facts.is_saturated(mode) { return (facts, []) }
+                blood.push_expr_children(mut stack, def.exprs[current])
+            }
+            .Fail | .Propagate | .WithTimeout | .ProvideItems => {
+                saw_fail = true
+                blood.push_expr_children(mut stack, def.exprs[current])
+            }
+            .Call { callee, has_member, member, .. } => {
+                if !facts.checks && has_member && member.len() != 0 && name_checks(member) {
+                    facts.checks = true
+                }
+                if want_cache_keys && (!facts.hashes || !facts.sorts) {
+                    let base: view str = draft_slot_name(def, slot_names, callee)
+                    let word: view str = if has_member { member } else { "" }
+                    if base.len() != 0 {
+                        let full = perf_join_call_name(base, word)
+                        if is_hash_callee_name(full) { facts.hashes = true }
+                        if is_sort_callee_name(full) { facts.sorts = true }
+                    }
+                }
+                if callee.id < def.refs.len() {
+                    match def.refs[callee.id] {
+                        .External { slot } if !has_member => {
+                            let slot_index = slot.to_u64()
+                            if !facts.checks && slot_index < slot_names.len() {
+                                if name_checks(slot_names[slot_index]) {
+                                    facts.checks = true
+                                } else if slot_names[slot_index] == STD_TEST_SKIP_NAME {
+                                    saw_skip = true
+                                }
+                            }
+                            if seen_slots.insert(slot) { slots.push(slot) }
+                        }
+                        .Open => {
+                            if !facts.checks && has_open_checks && open_checks.contains(current_id) {
+                                facts.checks = true
+                            }
+                            if has_open_sorts && open_sorts.contains(current_id) {
+                                facts.sorts = true
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                if facts.is_saturated(mode) { return (facts, []) }
+                blood.push_expr_children(mut stack, def.exprs[current])
+            }
+            node => blood.push_expr_children(mut stack, node)
+        }
+    }
+    if !facts.checks && saw_skip && !saw_fail {
+        let pres = blood.Presentation { name: "", docs: "", slots: [s.clone() for s in slot_names], locals: [] }
+        let sub = LintSubject { def_name: "", def: def.clone(), presentation: .Some(pres) }
+        let scratch: Vec<u32> = []
+        facts.always_skips = ft_flow_checks_before_exit(sub, body, callee_slot_index_empty(), Map.new<u32, FtBranch>(), mut scratch)
+    }
+    (facts, slots)
+}
+
+/// Mark every expression reachable from `root` (skipping `quote` templates via
+/// `push_expr_children`) in `seen` and append each newly marked ID to `out`. Callers pass a
+/// cleared `seen` of length `exprs.len()` and reset only the IDs written to `out` when reusing
+/// `seen` and `stack` across multiple roots, keeping total work proportional to visited nodes.
+priv fn mark_reachable_exprs(
+    exprs: [std.meta.ExprNode],
+    root: std.meta.Expr,
+    mut seen: Vec<bool>,
+    mut stack: Vec<u32>,
+    mut out: Vec<u32>,
+) {
+    let expr_len = exprs.len()
+    if root.id >= expr_len || root.id > std.u32.MAX.to_u64() { return }
+    stack.clear()
+    stack.push(root.id.to_u32())
+    loop {
+        let current_id = stack.pop() ?? break ()
+        let current = current_id.to_u64()
+        if current >= expr_len || seen[current] { continue }
+        seen[current] = true
+        out.push(current_id)
+        blood.push_expr_children(mut stack, exprs[current])
+    }
+}
+
+/// Resolved call slots belonging to `func.body` in `cfg` (and its nested closures), excluding
+/// `requires` and `ensures` calls that the checker emits into the same CFG. Matches the per-root
+/// membership of `check_cache_key_rules` so a contract-only hash never masks a sort-only body.
+/// (`DefKind.Fn` helpers never carry `step_cfg`, which belongs only to `layer` definitions.)
+pub fn fn_body_callee_slots(def: blood.Def, func: blood.DefFn, cfg: blood.cfg.Cfg) -> Vec<u16> {
+    if func.pre.len() == 0 && func.post.len() == 0 {
+        return cfg_callee_slots(cfg)
+    }
+    let expr_len = def.exprs.len()
+    if func.body.id >= expr_len || func.body.id > std.u32.MAX.to_u64() { return [] }
+    let body_mask = Vec.filled(expr_len, false)
+    let stack: Vec<u32> = []
+    let visited: Vec<u32> = []
+    mark_reachable_exprs(def.exprs.view_of(), func.body, mut body_mask, mut stack, mut visited)
+    if visited.len() == 0 { return [] }
+    let out: Vec<u16> = []
+    let seen = Set.new<u16>()
+    resolved_slots_cfg(cfg, .Some(body_mask.view_of()), mut seen, mut out)
+    out
+}
+
+/// Unique direct external call slots reachable from `roots` in `def` using one visited bitmap.
+priv fn collect_direct_call_slots(def: blood.Def, move roots: Vec<u32>) -> Vec<u16> {
+    let expr_len = def.exprs.len()
+    if expr_len == 0 || roots.len() == 0 { return [] }
+    let seen = Vec.filled(expr_len, false)
+    let seen_slots = Set.new<u16>()
+    let slots: Vec<u16> = []
+    let stack = move roots
+    loop {
+        let current_id = stack.pop() ?? break ()
+        let current = current_id.to_u64()
+        if current >= expr_len || seen[current] { continue }
+        seen[current] = true
+        if def.exprs[current] is .Call { callee, has_member, .. } {
+            if !has_member && callee.id < def.refs.len() {
+                if def.refs[callee.id] is .External { slot } {
+                    if seen_slots.insert(slot) { slots.push(slot) }
+                }
+            }
+        }
+        blood.push_expr_children(mut stack, def.exprs[current])
+    }
+    slots
+}
+
+/// Unique direct external call slots reachable from `body` in `def` (used only when `checked` is
+/// absent). Unlike `fn_body_facts_scan`, never short-circuits on `assert`.
+pub fn def_direct_call_slots(def: blood.Def, body: std.meta.Expr) -> Vec<u16> {
+    if body.id >= def.exprs.len() || body.id > std.u32.MAX.to_u64() { return [] }
+    collect_direct_call_slots(def, [body.id.to_u32()])
+}
+
+/// Unique direct external call slots reachable from all non-quote, non-test, non-derived root
+/// expressions of `def` (including contracts, `layer` steps, and default trait/service methods;
+/// excluding parameter defaults and `struct`/`enum` field defaults), collected in one visited
+/// bitmap for unchecked callers.
+pub fn def_root_call_slots(def: blood.Def) -> Vec<u16> {
+    let roots: Vec<u32> = []
+    push_def_expr_roots(mut roots, def)
+    collect_direct_call_slots(def, move roots)
+}

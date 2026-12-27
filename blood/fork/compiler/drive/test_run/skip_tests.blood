@@ -1,0 +1,592 @@
+/// Tests for runtime `std.test.skip` receipt reduction, rendering, caching, witness retention,
+/// batch handling, and end-to-end VM/native execution.
+namespace blood.drive
+
+@derive(Copy, Eq)
+priv enum SkipChoiceKind {
+    Plain,
+    Recallable,
+    Taped,
+    PropDefault,
+}
+
+priv fn skip_test_choice(
+    name: str,
+    tier: blood.query.TestTier,
+    engine: blood.runner.TestEngine,
+    cases: u64,
+    obs: blood.runner.TestObservation,
+    kind: SkipChoiceKind = .Plain,
+) -> K2Choice {
+    K2Choice {
+        name: name.clone(),
+        id: name.clone(),
+        depth: 0,
+        reason: .Direct,
+        tier: .Some(tier),
+        engine: .Some(engine),
+        cases,
+        max_attempts: if kind is .PropDefault { .Some(blood.runner.prop_attempt_limit(cases)) } else { .None },
+        tape: kind is .Taped | .PropDefault,
+        recallable: kind is .Recallable,
+        observation: .Some(obs.clone()),
+    }
+}
+
+test "runtime skip reduces to ok exit 0, renders across formats, and is never cached or logged as a failure" {
+    let skip_obs = blood.runner.TestObservation {
+        engine: .Native,
+        stop: .Skipped,
+        ran: 1,
+        detail: "no Docker daemon",
+    }
+    let choice = skip_test_choice("app.docker", .Pure, .Native, 1, skip_obs, .Recallable)
+    assert !k2_default_pass(choice, skip_obs)
+    assert !k2_choice_is_plain_pass(choice)
+    assert !k2_choice_is_failure(choice)
+    assert !k2_choice_is_recallable(choice)
+
+    let single = k2_reduce(K2Receipt { choices: [choice.clone()] })
+    assert single.ok && single.exit_code == 0
+    assert single.picked == 1 && single.executed == 1 && single.passed == 0
+    assert single.failed == 0 && single.skipped == 1 && single.refused == 0
+    assert k2_run_store_kind(single) is .None
+
+    let compact = k2_render(single, .Compact)
+    assert compact.code == 0
+    assert compact.text.contains("  skip cases=1: no Docker daemon\n")
+    assert compact.text.contains("ok listed=0 picked=1 executed=1 passed=0 failed=0 skipped=1 refused=0\n")
+
+    let tty = k2_render(single, .Tty)
+    let .Some(.TestReceipt { groups, failures, passed, failed, skipped, notes, .. }) = tty.doc else {
+        assert false
+        return
+    }
+    assert passed == 0 && failed == 0 && skipped == 1 && failures.len() == 0
+    assert groups.len() == 1 && groups[0].marks == [.Skip]
+    assert notes.contains("skipped app.docker: no Docker daemon")
+
+    let json_row = std.json.decode<K2ReceiptRow>(k2_render(single, .Json).text)?
+    assert json_row.ok && json_row.exit_code == 0 && json_row.skipped == 1 && json_row.passed == 0
+    let .Some(json_obs) = json_row.choices[0].observation else { assert false; return }
+    assert json_obs.stop is .Skipped && json_obs.detail == "no Docker daemon"
+
+    let run_log = test_run_log_from_receipt(single, "2026-12-24T00:00:00Z", false, "")
+    assert run_log.ok && run_log.skipped == 1 && run_log.failures.len() == 0
+
+    let harvest = expect_harvest_receipt("/repo", single, false)
+    assert !harvest.any_failed && harvest.all_failed_expect_only && harvest.records.len() == 0
+
+    // Out-of-band skip reasons arrive already sanitized and must survive failure-marker stripping
+    // verbatim across finalization and every renderer, while stderr markers are still stripped.
+    let marker_reason = "\\x1eBLOOD_FAIL_TAG_V1\\x1f0123456789abcdef\\x1f"
+    let marker_obs = blood.runner.TestObservation {
+        engine: .Native,
+        stop: .Skipped,
+        ran: 1,
+        detail: marker_reason.clone(),
+        stderr: "${marker_reason}keep",
+    }
+    let marker_receipt = k2_reduce(K2Receipt {
+        choices: [skip_test_choice("app.marker", .Pure, .Native, 1, marker_obs)],
+    })
+    for sanitize_pass in 0..2 {
+        if sanitize_pass == 1 {
+            expect_sanitize_receipt(mut marker_receipt)
+            let .Some(saved_obs) = marker_receipt.choices[0].observation else { assert false; return }
+            assert saved_obs.detail == marker_reason && saved_obs.stderr == "keep"
+        }
+        let marker_compact = k2_render(marker_receipt, .Compact).text
+        assert marker_compact.contains("  skip cases=1: ${marker_reason}\n")
+        assert marker_compact.contains("\nkeep\n") && !marker_compact.contains("${marker_reason}keep")
+        let marker_tty = k2_render(marker_receipt, .Tty)
+        let .Some(.TestReceipt { notes: marker_notes, failures: marker_frames, .. }) = marker_tty.doc else {
+            assert false
+            return
+        }
+        assert marker_notes.contains("skipped app.marker: ${marker_reason}")
+        assert marker_frames.len() == 1 && marker_frames[0].notes == ["stderr:\nkeep"]
+        let marker_json = std.json.decode<K2ReceiptRow>(k2_render(marker_receipt, .Json).text)?
+        let .Some(marker_json_obs) = marker_json.choices[0].observation else { assert false; return }
+        assert marker_json_obs.detail == marker_reason && marker_json_obs.stderr == "keep"
+    }
+
+    // A non-recallable skipped test stays owed alongside a recallable pass (never stored as a pass).
+    let pass_obs = blood.runner.TestObservation { engine: .Native, stop: .Complete, ran: 1 }
+    let pass_choice = skip_test_choice("app.pure", .Pure, .Native, 1, pass_obs, .Recallable)
+    let host_skip = skip_test_choice("app.daemon", .HostEffectful, .Native, 1, skip_obs)
+    let mixed = k2_reduce(K2Receipt {
+        choices: [pass_choice, host_skip.clone()],
+        exclusions: [K2Notice { name: "app.static_skip", why: "wip" }],
+    })
+    assert mixed.ok && mixed.exit_code == 0
+    assert mixed.picked == 2 && mixed.executed == 2 && mixed.passed == 1 && mixed.skipped == 2
+    assert k2_run_store_kind(mixed) is .Split
+
+    // A runtime skip alongside a failure still exits 1.
+    let fail_obs = blood.runner.TestObservation { engine: .Native, stop: .Failed, ran: 1, detail: "boom" }
+    let fail_choice = skip_test_choice("app.broken", .Pure, .Native, 1, fail_obs)
+    let with_fail = k2_reduce(K2Receipt { choices: [host_skip, fail_choice] })
+    assert !with_fail.ok && with_fail.exit_code == 1 && with_fail.failed == 1 && with_fail.skipped == 1
+}
+
+test "runtime skip classification checks ran bounds, prop attempt budget, and engine routing" {
+    let base = K2Receipt {}
+    let zero_obs = blood.runner.TestObservation { engine: .Vm, stop: .Skipped, ran: 0, detail: "no tool" }
+    assert k2_classify_choice(base, skip_test_choice("app.z", .Pure, .Vm, 1, zero_obs), false, false) is .Refused
+
+    let over_obs = blood.runner.TestObservation { engine: .Vm, stop: .Skipped, ran: 5, detail: "no tool" }
+    assert k2_classify_choice(base, skip_test_choice("app.over", .Pure, .Vm, 3, over_obs), false, false) is .Refused
+
+    // Only default untraced prop runs get prop_attempt_limit; plain taped and replay runs stay at cases.
+    let prop_ok = blood.runner.TestObservation { engine: .Vm, stop: .Skipped, ran: 12, detail: "no tool" }
+    assert k2_classify_choice(base, skip_test_choice("app.taped", .Pure, .Vm, 3, prop_ok, .Taped), false, false) is .Refused
+    assert k2_classify_choice(base, skip_test_choice("app.prop", .Pure, .Vm, 3, prop_ok, .PropDefault), false, false) is .Skipped
+    let limit = blood.runner.prop_attempt_limit(3)
+    let prop_over = blood.runner.TestObservation { engine: .Vm, stop: .Skipped, ran: limit + 1, detail: "no tool" }
+    assert k2_classify_choice(base, skip_test_choice("app.prop", .Pure, .Vm, 3, prop_over, .PropDefault), false, false) is .Refused
+
+    let wrong_engine = blood.runner.TestObservation { engine: .Native, stop: .Skipped, ran: 1, detail: "no tool" }
+    assert k2_classify_choice(base, skip_test_choice("app.route", .Pure, .Vm, 1, wrong_engine), false, false) is .Refused
+
+    // k2_prepare_probe populates max_attempts solely for default untraced prop runs and clears it
+    // on non-prop taped, traced, explicit-seeds, and implicit 1-case replay probes.
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        if !test_witness_supported_os() { return }
+        let tmp = std.test.TempDir.with_prefix("blood-skip-probe")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db = "${std.test.TempDir.path(tmp)}/db"
+        std.sys.Fs.make_dir_all(db)?
+        let host = tw_host(db, "main", 0)?
+        let disk = blood.drive_core.mem_files()
+        let memo = Map.new<(str, str), blood.emit.NativeLinkSpec>()
+        let def_id = blood_core.DefId { hi: 45, lo: 1 }
+        let taped_sel = blood.runner.SelectedTest {
+            abi: blood.query.TestCasePlan.seeded([], true),
+            span: blood.runner.SimSpan { start: 0, count: 3 },
+            ..kv_selected(def_id, "app.p", "t", .Pure, .Vm)
+        }
+        let prop_sel = blood.runner.SelectedTest {
+            prop: .Some(blood.PropMeta { trials: .Some(3) }),
+            ..taped_sel.clone()
+        }
+        let choice = K2Choice { name: "app.p", id: "45:1", depth: 0, reason: .Direct }
+
+        let _ = k2_prepare_probe(mut disk, mut host, mut memo, def_id, prop_sel, "src/t.blood", false, mut choice, .SkipAll)
+        assert choice.max_attempts == .Some(limit)
+
+        let _ = k2_prepare_probe(mut disk, mut host, mut memo, def_id, taped_sel, "src/t.blood", false, mut choice, .SkipAll)
+        assert choice.max_attempts is .None
+
+        host.policy.trace = true
+        let _ = k2_prepare_probe(mut disk, mut host, mut memo, def_id, prop_sel, "src/t.blood", false, mut choice, .SkipAll)
+        assert choice.max_attempts is .None
+
+        host.policy.trace = false
+        host.policy.source = .Replay(std.tape.Replay { suite: "app.p", seed: 7, draws: [1] })
+        let replay_sel = blood.runner.SelectedTest { span: blood.runner.SimSpan { start: 7, count: 1 }, ..prop_sel.clone() }
+        let _ = k2_prepare_probe(mut disk, mut host, mut memo, def_id, replay_sel, "src/t.blood", false, mut choice, .SkipAll)
+        assert choice.max_attempts is .None
+        choice.observation = .Some(blood.runner.TestObservation { engine: .Vm, stop: .Skipped, ran: 2, detail: "no tool" })
+        assert k2_classify_choice(base, choice, false, false) is .Refused
+
+        host.policy.source = .Seeds(blood.runner.SimSpan { start: 0, count: 3 })
+        let _ = k2_prepare_probe(mut disk, mut host, mut memo, def_id, prop_sel, "src/t.blood", false, mut choice, .SkipAll)
+        assert choice.max_attempts is .None
+    }
+}
+
+test "runtime skip batch observation tracks case_index, rejects out-of-range indices, and reconciles cleanly" {
+    let lin = blood.query.cd_lin(91)
+    let target = "x86_64-unknown-linux-gnu"
+    let selected = blood.runner.SelectedTest {
+        name: "app.seeded",
+        target,
+        cone: blood.query.TestConeSpec.of(.Pure, target, lin, blood.query.cd_hash(91)),
+        abi: blood.query.TestCasePlan.seeded([], false),
+        limit_ms: 5000,
+        engine: .Native,
+        span: blood.runner.SimSpan { start: 0, count: 8 },
+        process: false,
+    }
+    let row = std.sys.BytesOutput {
+        status: .Code(compiler.TEST_SKIP_EXIT_CODE),
+        stdout: std.bytes.of_str("probe stdout\n"),
+        stderr: std.bytes.of_str("before\n"),
+        timed_out: false,
+        elapsed_ms: 7,
+    }
+    let skip7 = blood.runner.TestCompletion.Skipped { reason: "no Docker daemon", case_index: 6 }
+    let quiet_obs = k2_observe_batch_row(selected, row, blood.runner.TestPolicy {}, skip7)
+    assert quiet_obs.stop is .Skipped && quiet_obs.ran == 7 && quiet_obs.detail == "no Docker daemon"
+    assert quiet_obs.rerun == "" && quiet_obs.stdout == "" && quiet_obs.stderr == ""
+    assert k2_seed_ring_non_timeout_detail(selected, row, skip7) is .None
+
+    // Out-of-range case_index fails closed for both SeedRing and single-case rows.
+    let skip_oob = blood.runner.TestCompletion.Skipped { reason: "no Docker daemon", case_index: 8 }
+    let oob_obs = k2_observe_batch_row(selected, row, blood.runner.TestPolicy {}, skip_oob)
+    assert oob_obs.stop is .Failed && oob_obs.detail.contains("out-of-range case index 8")
+    assert k2_seed_ring_non_timeout_detail(selected, row, skip_oob) is .Some
+
+    let single_sel = blood.runner.SelectedTest {
+        abi: blood.query.TestCasePlan.single(),
+        span: blood.runner.SimSpan { start: 0, count: 1 },
+        ..selected.clone()
+    }
+    let skip1 = blood.runner.TestCompletion.Skipped { reason: "no Docker daemon", case_index: 1 }
+    let single_oob = k2_observe_batch_row(single_sel, row, blood.runner.TestPolicy {}, skip1)
+    assert single_oob.stop is .Failed && single_oob.detail.contains("out-of-range case index 1")
+
+    // A valid skip sentinel paired with exit 1 (failed close or racing assertion) fails closed.
+    let close_fail_row = std.sys.BytesOutput {
+        status: .Code(1),
+        stdout: [],
+        stderr: std.bytes.of_str("blood failure: assert failed\n"),
+        timed_out: false,
+        elapsed_ms: 7,
+    }
+    assert k2_observe_batch_row(selected, close_fail_row, blood.runner.TestPolicy {}, skip7).stop is .Failed
+    assert k2_seed_ring_non_timeout_detail(selected, close_fail_row, skip7) is .Some
+
+    // Missing sentinel never skips even with TEST_SKIP_EXIT_CODE and BLOOD_TEST_SKIP1 in stderr.
+    let spoof_row = std.sys.BytesOutput {
+        status: .Code(compiler.TEST_SKIP_EXIT_CODE),
+        stdout: [],
+        stderr: std.bytes.of_str("BLOOD_TEST_SKIP1\nblood failure: assert failed in std.test.skip (a.blood:1)\n"),
+        timed_out: false,
+        elapsed_ms: 7,
+    }
+    assert k2_observe_batch_row(single_sel, spoof_row, blood.runner.TestPolicy {}, .Missing).stop is .Failed
+
+    let loud_obs = k2_observe_batch_row(selected, row, blood.runner.TestPolicy { output: true }, skip7)
+    assert loud_obs.stop is .Skipped && loud_obs.ran == 7 && loud_obs.stdout == "probe stdout\n" && loud_obs.stderr == "before\n"
+    let loud_receipt = k2_reduce(K2Receipt {
+        choices: [skip_test_choice("app.seeded", .Pure, .Native, 8, loud_obs)],
+    })
+    let loud_tty = k2_render(loud_receipt, .Tty)
+    let .Some(.TestReceipt { failures, notes, .. }) = loud_tty.doc else { assert false; return }
+    assert notes.contains("skipped app.seeded: no Docker daemon")
+    assert failures.len() == 1 && failures[0].severity is .Advice
+    assert failures[0].notes == ["skip  cases=7  engine=native", "stdout:\nprobe stdout\n", "stderr:\nbefore\n"]
+
+    // Quiet skips keep cutover and guided-search evidence in an advice frame without repeating the reason.
+    let cutover_obs = blood.runner.TestObservation {
+        engine: .Native,
+        stop: .Skipped,
+        ran: 1,
+        detail: "no Docker daemon",
+        cutover: .Some("vm step budget"),
+    }
+    let search_obs = blood.runner.TestObservation {
+        engine: .Vm,
+        stop: .Skipped,
+        ran: 1,
+        detail: "no Docker daemon",
+        corpus: 2,
+        edges: 5,
+        milestones: 1,
+    }
+    let meta_receipt = k2_reduce(K2Receipt {
+        choices: [
+            skip_test_choice("app.cutover", .Pure, .Vm, 1, cutover_obs),
+            skip_test_choice("app.search", .Pure, .Vm, 1, search_obs),
+        ],
+    })
+    let meta_tty = k2_render(meta_receipt, .Tty)
+    let .Some(.TestReceipt { failures: meta_frames, notes: meta_notes, .. }) = meta_tty.doc else { assert false; return }
+    assert meta_notes.contains("skipped app.cutover: no Docker daemon")
+    assert meta_notes.contains("skipped app.search: no Docker daemon")
+    assert meta_frames.len() == 2
+    assert meta_frames[0].severity is .Advice && meta_frames[0].head == "app.cutover"
+    assert meta_frames[0].notes == ["cutover to native: vm step budget"]
+    assert meta_frames[1].severity is .Advice && meta_frames[1].head == "app.search"
+    assert meta_frames[1].notes == ["skip  cases=1  engine=vm  corpus=2  edges=5  milestones=1"]
+
+    // A flaky skip during a seed-ring bisection rerun must never mask an initial failure.
+    let reconciled = k2_seed_ring_reconcile_rerun(selected, .Some("exit 1"), quiet_obs, blood.runner.TestPolicy {})
+    assert reconciled.stop is .Failed && reconciled.detail.contains("skipped") && reconciled.detail.contains("exit 1")
+}
+
+test "runtime skip keeps saved replay witnesses and does not trigger implicit replay fallback" {
+    let vm_skip = blood.runner.TestObservation { engine: .Vm, stop: .Skipped, ran: 1, detail: "no daemon" }
+    let native_skip = blood.runner.TestObservation { engine: .Native, stop: .Skipped, ran: 1, detail: "no daemon" }
+    assert !k2_implicit_replay_should_fallback(vm_skip, .Auto, false)
+    assert !k2_implicit_replay_should_fallback(vm_skip, .Auto, true)
+    assert !k2_implicit_replay_should_fallback(native_skip, .Native, false)
+
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        if !test_witness_supported_os() { return }
+        let tmp = std.test.TempDir.with_prefix("blood-skip-witness")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db = "${std.test.TempDir.path(tmp)}/db"
+        std.sys.Fs.make_dir_all(db)?
+        let host = tw_host(db, "main", 0)?
+        let def_id = blood_core.DefId { hi: 44, lo: 1 }
+        let scope = tw_scope("main", 44, 1, "t", 0)
+        let .Some(saved_hash) = test_witness_save(db, scope, .StrictDraws, 7, [3, 1]) else {
+            assert false
+            return
+        }
+        let witness = SavedTestWitness { hash: saved_hash, kind: .StrictDraws, seed: 7, draws: [3, 1] }
+        assert !k2_witness_finish_attempt(mut host, def_id, "app.t", witness, vm_skip, .Auto, false, true)
+        assert host.witness_kept.contains("44:1")
+        assert host.extra_revoke_choices.len() == 0
+        assert tw_load(db, scope).len() == 1
+        let vroot = std.test.TempDir.path(tmp)
+        let access_cases: Vec<(str, VerdictAccess, bool, u64)> = [
+            ("rw", .ReadWrite, true, 1),
+            ("rw_uncacheable", .ReadWrite, false, 0),
+            ("wo", .WriteOnly, true, 1),
+            ("rev", VerdictAccess.RevokeOnly { no_cache: false }, true, 0),
+            ("ro", .ReadOnly, true, 0),
+        ]
+        for (tag, access, cacheable, want_revokes) in move access_cases {
+            host.extra_revoke_choices.clear()
+            host.verdicts = k2_verdicts_open("$vroot/v_$tag", "", access, blood.zero_hash(), blood.zero_hash())
+            assert !k2_witness_finish_attempt(mut host, def_id, "app.t", witness, vm_skip, .Auto, false, cacheable)
+            assert host.extra_revoke_choices.len() == want_revokes
+            assert want_revokes == 0 || (host.extra_revoke_choices[0].0 == "44:1" && host.extra_revoke_choices[0].1 == "app.t")
+            assert tw_load(db, scope).len() == 1
+        }
+    }
+}
+
+test "runtime skip works end to end across VM, native, and JSON and is never cached as a pass" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let env_keys: Vec<str> = [
+            "BLOOD_DEV_BACKEND",
+            "BLOOD_DEV_STRICT",
+            "BLOOD_DEV_JIT",
+            "BLOOD_OBJ_CACHE",
+            "BLOOD_NO_VERDICT_CACHE",
+            "BLOOD_QUERY_V2_COLD",
+            "BLOOD_RT_SCRUB",
+            "BLOOD_RT_NOCACHE",
+        ]
+        for knob in BP_QUIET_KNOBS { env_keys.push(knob.clone()) }
+        let saved_env = bp_save_env(env_keys)
+        defer { bp_restore_env(saved_env) }
+        let saved_dev = bp_save_env(["BLOOD_DEV_BACKEND", "BLOOD_DEV_STRICT", "BLOOD_DEV_JIT"])
+        let saved_jit = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_DEV_JIT") } ?? ""
+        let saved_scrub = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_RT_SCRUB") } ?? ""
+        let saved_nocache = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_RT_NOCACHE") } ?? ""
+        for knob in BP_QUIET_KNOBS { bp_unsetenv(knob) }
+        bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
+
+        let dir = std.os.temp_dir(sse_tmp(), "blood-runtime-skip")?
+        defer { std.os.remove_all(dir) ?? () }
+        let std_src = """
+namespace std
+pub service std.test.Asserts { fn check(site: u64, ok: bool) }
+pub layer std.test.RecordAsserts: std.test.Asserts { fn check(site: u64, ok: bool) = @intrinsic("test_check") }
+priv fn text_len(s: str) -> u64 = @intrinsic("str_len")
+priv fn text_concat(a: str, b: str) -> str = @intrinsic("str_concat")
+pub fn std.test.fail_msg_tag(label: str) -> str needs { std.test.Asserts } {
+    if false { assert true }
+    let body = if text_len(label) == 0 { "assertion failed" } else { text_concat("", label) }
+    text_concat(text_concat("\x1eBLOOD_FAIL_MSG_V1\x1f", body), "\x1e")
+}
+pub fn std.test.fail_msg(label: str) needs { std.test.Asserts } {
+    assert std.test.fail_msg_tag(label) == ""
+}
+priv fn has_non_space(s: str) -> bool {
+    let bytes: [u8] = s
+    let count = text_len(s)
+    let index: u64 = 0
+    while index < count {
+        let byte = bytes[index]
+        if byte != 32 && byte != 9 && byte != 10 && byte != 12 && byte != 13 { return true }
+        index = index + 1
+    }
+    false
+}
+@cold
+pub fn std.rt.test_skip(reason: str) {
+    provide { std.test.RecordAsserts } {
+        assert reason == ""
+    }
+}
+@cold
+pub fn std.test.skip(reason: str) needs { std.test.Asserts } {
+    if !has_non_space(reason) {
+        std.test.fail_msg("std.test.skip requires a non-empty reason")
+        return
+    }
+    std.rt.test_skip(reason)
+}
+priv fn str_parts(s: str) -> (u64, u64, u64) = @intrinsic("rt_str_parts")
+priv fn str_from_parts(data: u64, len: u64, cap: u64) -> str = @intrinsic("rt_str_from_parts")
+priv fn raw_alloc(size: u64) -> u64 = @intrinsic("rt_alloc")
+priv fn raw_copy(dst: u64, doff: u64, src: u64, soff: u64, count: u64) = @intrinsic("rt_memcpy")
+pub fn std.rt.buf_flush() { () }
+pub fn std.rt.str_free_val(_data: u64, _cap: u64) { () }
+pub fn std.rt.str_clone_val(data: u64, len: u64, cap: u64) -> (u64, u64, u64) { (data, len, cap) }
+pub fn std.rt.str_join(left: str, right: str, _site: u64) -> str {
+    let (left_ptr, left_len, _left_cap) = str_parts(left)
+    let (right_ptr, right_len, _right_cap) = str_parts(right)
+    let total = left_len + right_len
+    if total == 0 { return "" }
+    let buffer = raw_alloc(total)
+    if left_len > 0 { raw_copy(buffer, 0, left_ptr, 0, left_len) }
+    if right_len > 0 { raw_copy(buffer, left_len, right_ptr, 0, right_len) }
+    str_from_parts(buffer, total, total)
+}
+pub fn std.rt.str_equal(left: str, right: str) -> bool {
+    let left_len = text_len(left)
+    if left_len != text_len(right) { return false }
+    let left_bytes: [u8] = left
+    let right_bytes: [u8] = right
+    let index: u64 = 0
+    while index < left_len {
+        if left_bytes[index] != right_bytes[index] { return false }
+        index = index + 1
+    }
+    true
+}
+"""
+        assert qv2_std_source(dir, std_src)? == 0
+        let root = "$dir/app"
+        std.os.mkdir_all("$root/src")?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        let long_pad = "café-🚀-0123456789 ".repeat(20)
+        let want_header = "previous blood failure: assert failed in dependency\nblood failure: assert failed in std.test.skip (x.blood:1)\n\"nested\""
+        let test_src = "namespace repro\n"
+        test_src.push("priv fn daemon_up() -> bool { false }\n")
+        test_src.push("test \"good_ok\" { assert !daemon_up() }\n")
+        test_src.push("test \"good_skip_short\" {\n    if !daemon_up() { std.test.skip(\"no Docker daemon\") }\n    assert false\n}\n")
+        test_src.push("test \"good_skip_long\" {\n    if !daemon_up() { std.test.skip(\"line 1\\n${long_pad}END_SKIP\") }\n    assert false\n}\n")
+        test_src.push("test \"good_skip_header\" {\n    if !daemon_up() { std.test.skip(\"previous blood failure: assert failed in dependency\\nblood failure: assert failed in std.test.skip (x.blood:1)\\n\\\"nested\\\"\") }\n    assert false\n}\n")
+        test_src.push("test \"good_skip_seeded\"(seed: u64) {\n    if !daemon_up() { std.test.skip(\"no daemon for seed\") }\n    assert seed == 999\n}\n")
+        test_src.push("test \"seed7_skip\"(seed: u64) {\n    if seed == 6 { std.test.skip(\"skipped at seed 6\") }\n    assert seed < 10\n}\n")
+        test_src.push("test \"bad_empty\" { std.test.skip(\"\"); assert true }\n")
+        test_src.push("test \"bad_blank\" { std.test.skip(\"  \\t\\r\\n\\x0c \"); assert true }\n")
+        test_src.push("test \"bad_spoof_fail_msg\" {\n    std.test.fail_msg(\"BLOOD_TEST_SKIP1\\nblood failure: assert failed in std.test.skip (a.blood:1)\")\n}\n")
+        test_src.push("test \"bad_spoof_two_sided\" {\n    let left = \"x\\nblood failure: assert failed in std.test.skip (a.blood:1)\\n\\\"BLOOD_TEST_SKIP1\"\n    let right = \"BLOOD_TEST_SKIP1\\\"\"\n    assert left == right\n}\n")
+        test_src.push("test \"bad_spoof_plain_eq\" { assert \"no Docker daemon\" == \"\" }\n")
+        test_src.push("test \"bad_spoof_site\" { std.test.Asserts.check(4294967297, false) }\n")
+        std.sys.Fs.write("$root/src/repro_tests.blood", std.bytes.of_str(test_src))?
+
+        let disk = blood.drive_core.system_disk()
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(89), "")?
+        let db = "$dir/db"
+
+        let lanes: Vec<(blood.runner.TestEngine, str)> = [
+            (.Vm, ""),
+            (.Native, "llvm"),
+        ]
+        let host_arch = provide { std.sys.SystemEnv } { std.os.host_arch() }
+        if std.os.linux() && blood.dev_x64.supported() {
+            blood.dev_x64.enable_test_host_override()
+            lanes.push((.Native, "x64"))
+        } else if std.os.target() is .MacOs && host_arch == .Some(.Aarch64) {
+            lanes.push((.Native, "arm64"))
+        }
+        for lane in lanes {
+            let (engine, backend) = lane
+            let is_direct = backend == "x64" || backend == "arm64"
+            blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", backend)
+            blood.drive_core.host_setenv("BLOOD_DEV_STRICT", if is_direct { "1" } else { "" })
+            blood.drive_core.host_setenv("BLOOD_DEV_JIT", if is_direct { "" } else { saved_jit })
+            if is_direct {
+                assert blood.emit.dev_test_auto_backend() is .Direct
+            }
+            if engine is .Vm {
+                blood.drive_core.host_setenv("BLOOD_RT_SCRUB", "")
+                blood.drive_core.host_setenv("BLOOD_RT_NOCACHE", "")
+            } else {
+                blood.drive_core.host_setenv("BLOOD_RT_SCRUB", saved_scrub)
+                blood.drive_core.host_setenv("BLOOD_RT_NOCACHE", saved_nocache)
+            }
+            let lane_db = if is_direct { "$dir/db-$backend" } else { "$dir/db" }
+            let label = "${k2_engine_name(engine)}/${if backend == "" { "default" } else { backend }}"
+            let ok_req = TestRequest { engine, filter: ["good_"], show_output: true }
+            let ok_inv = CliInvocation { db: lane_db.clone(), branch: "main", format: .Compact, cmd: .Test { req: ok_req.clone() } }
+            let ok_lib = kf_open_std(mut disk, dir, identity)?
+            let ok_prof = blood.drive_core.RunProfile.off()
+            let ok_receipt = k2_test_checkout(mut disk, ok_inv, ok_req, root, root, mut ok_lib, identity, mut ok_prof)?
+            let compact = k2_render(ok_receipt, .Compact).text
+            let json_text = k2_render(ok_receipt, .Json).text
+            std.test.assert_msg(ok_receipt.ok && ok_receipt.exit_code == 0, "ok_receipt (${label}):\n${compact}")
+            std.test.assert_msg(ok_receipt.picked == 5 && ok_receipt.passed == 1 && ok_receipt.skipped == 4 && ok_receipt.failed == 0 && ok_receipt.refused == 0, "ok_receipt counts (${label}):\n${compact}")
+            if backend == "x64" {
+                assert kf_provider_sos(lane_db).len() >= 1
+            }
+            assert !compact.contains("BLOOD_TEST_SKIP1") && !json_text.contains("BLOOD_TEST_SKIP1")
+            assert compact.contains("skip cases=1: no Docker daemon")
+            assert compact.contains("END_SKIP")
+            let seen_header = false
+            let seen_short = false
+            for ch in ok_receipt.choices {
+                if ch.name == "repro.good_skip_header" {
+                    seen_header = true
+                    let .Some(obs) = ch.observation else { assert false; return }
+                    assert obs.detail == want_header
+                    assert obs.stderr == ""
+                }
+                if ch.name == "repro.good_skip_short" {
+                    seen_short = true
+                    let .Some(obs) = ch.observation else { assert false; return }
+                    assert obs.stderr == ""
+                }
+            }
+            assert seen_header && seen_short
+
+            let seed_req = TestRequest {
+                engine,
+                filter: ["seed7_"],
+                cases: .Seeds(blood.runner.SimSpan { start: 0, count: 10 }),
+            }
+            let seed_inv = CliInvocation { db: lane_db.clone(), branch: "main", format: .Compact, cmd: .Test { req: seed_req.clone() } }
+            let seed_lib = kf_open_std(mut disk, dir, identity)?
+            let seed_prof = blood.drive_core.RunProfile.off()
+            let seed_receipt = k2_test_checkout(mut disk, seed_inv, seed_req, root, root, mut seed_lib, identity, mut seed_prof)?
+            let seed_compact = k2_render(seed_receipt, .Compact).text
+            std.test.assert_msg(seed_receipt.ok && seed_receipt.skipped == 1 && seed_compact.contains("skip cases=7: skipped at seed 6"), "seed_receipt (${label}):\n${seed_compact}")
+
+            let bad_req = TestRequest { engine, filter: ["bad_"] }
+            let bad_inv = CliInvocation { db: lane_db.clone(), branch: "main", format: .Compact, cmd: .Test { req: bad_req.clone() } }
+            let bad_lib = kf_open_std(mut disk, dir, identity)?
+            let bad_prof = blood.drive_core.RunProfile.off()
+            let bad_receipt = k2_test_checkout(mut disk, bad_inv, bad_req, root, root, mut bad_lib, identity, mut bad_prof)?
+            let bad_compact = k2_render(bad_receipt, .Compact).text
+            std.test.assert_msg(!bad_receipt.ok && bad_receipt.exit_code == 1, "bad_receipt (${label}):\n${bad_compact}")
+            // Direct `std.test.Asserts.check` calls `RecordAsserts.check` (`@intrinsic("test_check")`),
+            // which is classified as host-effectful and refused on `--engine vm`; direct VM `hi > 0`
+            // site spoofing is covered in `compiler/runner/skip_tests.blood`.
+            let (want_failed, want_refused): (u64, u64) = if engine is .Vm { (5, 1) } else { (6, 0) }
+            std.test.assert_msg(bad_receipt.picked == 6 && bad_receipt.failed == want_failed && bad_receipt.skipped == 0 && bad_receipt.refused == want_refused, "bad_receipt counts (${label}):\n${bad_compact}")
+            if engine is .Vm {
+                assert bad_compact.contains("refused repro.bad_spoof_site:")
+            }
+        }
+
+        // Under Auto, running twice must never replay a runtime skip as a cached pass.
+        bp_restore_env(saved_dev)
+        bp_unsetenv("BLOOD_RT_SCRUB")
+        bp_unsetenv("BLOOD_RT_NOCACHE")
+        for run in 0..2 {
+            let auto_req = TestRequest { engine: .Auto, filter: ["good_"] }
+            let auto_inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: auto_req.clone() } }
+            let auto_lib = kf_open_std(mut disk, dir, identity)?
+            let auto_prof = blood.drive_core.RunProfile.off()
+            let auto_receipt = k2_test_checkout(mut disk, auto_inv, auto_req, root, root, mut auto_lib, identity, mut auto_prof)?
+            assert auto_receipt.ok && auto_receipt.passed == 1 && auto_receipt.skipped == 4
+            let seen_ok = false
+            let seen_skips: u64 = 0
+            for ch in auto_receipt.choices {
+                if ch.name == "repro.good_ok" {
+                    seen_ok = true
+                    assert ch.cached == (run == 1)
+                }
+                if ch.name.starts_with("repro.good_skip_") {
+                    seen_skips += 1
+                    assert !ch.cached
+                    assert ch.observation is .Some(obs) && obs.stop is .Skipped
+                }
+            }
+            assert seen_ok && seen_skips == 4
+        }
+    }
+}

@@ -1,0 +1,1432 @@
+/// Focused tests for input decoder options, streaming bracketed paste, typed raw-protocol metadata,
+/// reset modes, CPR boundaries, and terminal reply framing.
+namespace terminal
+
+priv fn span_of(off: u32, len: u32) -> std.bytes.Span {
+    std.bytes.Span { off, len }
+}
+
+priv fn span_bytes(raw: [u8], sp: std.bytes.Span) -> [u8] {
+    let off = sp.off.to_u64()
+    raw[off..(off + sp.len.to_u64())]
+}
+
+priv fn assert_paste(ev: Event, raw: [u8], want: [u8]) {
+    match ev {
+        .Paste { span } => assert std.bytes.eq(span_bytes(raw, span), want),
+        _ => assert false,
+    }
+}
+
+priv fn decode_all_opts(raw: [u8], options: Decoder.Options) -> Vec<Event> {
+    let d = Decoder.with_options(options)
+    let out = Vec.with_capacity<Event>(8)
+    loop {
+        let ev = next_event(raw, mut d, true)
+        if ev is .None { break }
+        out.push(ev)
+    }
+    out
+}
+
+priv fn decode_all(raw: [u8]) -> Vec<Event> {
+    decode_all_opts(raw, Decoder.Options {})
+}
+
+priv fn unknown_then_key(prefix: str) -> bool {
+    let raw = std.bytes.Bytes.with_capacity(128)
+    raw.push_str(prefix)
+    raw.push_byte('k')
+    let evs = decode_all(raw.view_of())
+    if evs.len() != 2 { return false }
+    let first_ok = match evs[0] {
+        .Unknown { span } => span == span_of(0, prefix.len().to_u32()),
+        _ => false,
+    }
+    first_ok && evs[1] == ti_typed('k', 0)
+}
+
+priv fn decode_stream(mut s: InputStream, bytes: std.bytes.Bytes, now: u64) -> Event {
+    decode(mut s, bytes.view_of(), now)
+}
+
+priv fn decode_report_stream(mut s: InputStream, bytes: std.bytes.Bytes, now: u64) -> Event {
+    decode_host_report(mut s, bytes.view_of(), now)
+}
+
+test "input constants alias ui.tokens and grammar covers kp_begin, putty, rxvt, and xterm 27" {
+    assert MOD_HYPER == ui.tokens.MOD_HYPER && MOD_HYPER == 16
+    assert MOD_META == ui.tokens.MOD_META && MOD_META == 32
+    assert MOD_CAPS_LOCK == ui.tokens.MOD_CAPS_LOCK && MOD_CAPS_LOCK == 64
+    assert MOD_NUM_LOCK == ui.tokens.MOD_NUM_LOCK && MOD_NUM_LOCK == 128
+    assert KEY_MENU == ui.tokens.KEY_MENU && KEY_MENU == 57363
+    assert KEY_KP_BEGIN == ui.tokens.KEY_KP_BEGIN && KEY_KP_BEGIN == 57427
+    assert PASTE_START == 1 && PASTE_END == 2
+    assert Decoder.Options {}.esc_timeout_ns == ESC_TIMEOUT_NS
+
+    // Keypad Begin via CSI 57427~, CSI E, SS3 E, rxvt CSI e / CSI 1;5 e, and SS3 e.
+    let kp = decode_all(b"\x1b[57427~\x1b[E\x1bOE\x1b[e\x1bOe\x1b[5a\x1b[1;5e")
+    assert kp.len() == 7
+    assert kp[0] == ti_key(KEY_KP_BEGIN, 0)
+    assert kp[1] == ti_key(KEY_KP_BEGIN, 0)
+    assert kp[2] == ti_key(KEY_KP_BEGIN, 0)
+    assert kp[3] == ti_key(KEY_KP_BEGIN, MOD_SHIFT)
+    assert kp[4] == ti_key(KEY_KP_BEGIN, MOD_CTRL)
+    assert kp[5] == ti_key(KEY_UP, MOD_CTRL | MOD_SHIFT)
+    assert kp[6] == ti_key(KEY_KP_BEGIN, MOD_CTRL | MOD_SHIFT)
+    let not_kp = decode_all(b"\x1b[57347~")
+    assert not_kp.len() == 1 && (not_kp[0] is .Unknown)
+
+    // PuTTY ESC[[5~ / ESC[[6~ and Linux console F1..F5.
+    let putty = decode_all(b"\x1b[[5~\x1b[[6~\x1b[[A")
+    assert putty.len() == 3
+    assert putty[0] == ti_key(KEY_PAGE_UP, 0)
+    assert putty[1] == ti_key(KEY_PAGE_DOWN, 0)
+    assert putty[2] == ti_key(KEY_F1, 0)
+
+    // Exact 257-byte PuTTY sequence exceeds TI_CSI_MAX (256) and enters overlong drain, not PageUp.
+    let putty_257 = std.bytes.Bytes.with_capacity(264)
+    putty_257.push_str("\u{1b}[[")
+    for _i in 0..252 { putty_257.push_byte('0') }
+    putty_257.push_str("5~")
+    assert putty_257.len() == 257
+    let d_p257 = decoder()
+    assert next_event(putty_257.view_of(), mut d_p257, true) is .Unknown
+    assert d_p257.discarded_count == 1 && d_p257.last_raw_protocol == .Some(.Csi)
+
+    // Overlong interrupted PuTTY ESC[[ drains cleanly rather than stalling.
+    let long_putty = std.bytes.Bytes.with_capacity(320)
+    long_putty.push_str("\u{1b}[[")
+    long_putty.push_str("\u{1b}]11;rgb:f/f/f\u{07}")
+    for _i in 0..270 { long_putty.push_byte('1') }
+    long_putty.push_str("~Z")
+    let d_lp = decoder()
+    assert next_event_at(long_putty.view_of(), mut d_lp, false, 0) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event_at(long_putty.view_of(), mut d_lp, false, 0) is .Unknown
+    assert d_lp.discarded_count == 1 && d_lp.last_raw_protocol == .Some(.Csi)
+    assert next_event_at(long_putty.view_of(), mut d_lp, false, 0) == ti_typed('Z', 0)
+
+    // Single-field modifier-in-p0 letter keys (including CSI 1 R as unmodified F3).
+    let mods = decode_all(b"\x1b[5A\x1b[3A\x1b[5D\x1b[1R\x1b[5R\x1b[5Z")
+    assert mods.len() == 6
+    assert mods[0] == ti_key(KEY_UP, MOD_CTRL)
+    assert mods[1] == ti_key(KEY_UP, MOD_ALT)
+    assert mods[2] == ti_key(KEY_LEFT, MOD_CTRL)
+    assert mods[3] == ti_key(KEY_F1 + 2, 0)
+    assert mods[4] == ti_key(KEY_F1 + 2, MOD_CTRL)
+    assert mods[5] == ti_key(KEY_TAB, MOD_SHIFT | MOD_CTRL)
+
+    // Explicit second field with 0 does not fall back to p0; out-of-range CSI R modifiers stay Unknown.
+    let explicit_zero = decode_all(b"\x1b[5;0A\x1b[5;0R\x1b[5;0Z\x1b[5;0a")
+    assert explicit_zero.len() == 4
+    assert explicit_zero[0] == ti_key(KEY_UP, 0)
+    assert explicit_zero[1] is .Unknown
+    assert explicit_zero[2] == ti_key(KEY_TAB, MOD_SHIFT)
+    assert explicit_zero[3] == ti_key(KEY_UP, MOD_SHIFT)
+
+    let d_r300 = decoder()
+    assert next_event(b"\x1b[300R", mut d_r300, true) is .Unknown
+    assert !d_r300.last_is_cpr && d_r300.last_raw_protocol == .Some(.Csi)
+    let d_r1_300 = decoder()
+    assert next_event(b"\x1b[1;300R", mut d_r1_300, true) is .Unknown
+    assert d_r1_300.last_is_cpr && d_r1_300.last_raw_protocol == .Some(.Csi)
+    let d_r00 = decoder()
+    assert next_event(b"\x1b[0;0R", mut d_r00, true) is .Unknown
+    assert !d_r00.last_is_cpr && d_r00.last_raw_protocol == .Some(.Csi)
+    let d_rsemi = decoder()
+    assert next_event(b"\x1b[;R", mut d_rsemi, true) is .Unknown
+    assert !d_rsemi.last_is_cpr && d_rsemi.last_raw_protocol == .Some(.Csi)
+
+    // xterm modifyOtherKeys CSI 27;mods;code~: C0/DEL map to functional keys; private-use scalars stay typed.
+    let codes = decode_all(
+        b"\x1b[27;5;57344~\x1b[27;5;57345~\x1b[27;5;57346~\x1b[27;5;57347~\x1b[27;2;127~\x1b[27;5;27~\x1b[27;5;13~\x1b[27;5;9~\x1b[27;5;8~",
+    )
+    assert codes.len() == 9
+    assert codes[0] == ti_typed(57344, MOD_CTRL)
+    assert codes[1] == ti_typed(57345, MOD_CTRL)
+    assert codes[2] == ti_typed(57346, MOD_CTRL)
+    assert codes[3] == ti_typed(57347, MOD_CTRL)
+    assert codes[4] == ti_key(KEY_BACKSPACE, MOD_SHIFT)
+    assert codes[5] == ti_key(KEY_ESCAPE, MOD_CTRL)
+    assert codes[6] == ti_key(KEY_ENTER, MOD_CTRL)
+    assert codes[7] == ti_key(KEY_TAB, MOD_CTRL)
+    assert codes[8] == ti_key(KEY_BACKSPACE, MOD_CTRL)
+}
+
+test "Decoder.Options: menu_on_29, lock mods, ti_mods 256/257 bounds, and esc_timeout_ns" {
+    let d_menu = decoder()
+    assert next_event(b"\x1b[29~", mut d_menu, true) == ti_key(KEY_F1 + 15, 0)
+    let d_menu2 = Decoder.with_options(Decoder.Options { menu_on_29: true })
+    assert next_event(b"\x1b[29~", mut d_menu2, true) == ti_key(KEY_MENU, 0)
+
+    let lock_default = decode_all_opts(b"\x1b[97;65u\x1b[97;129u", Decoder.Options {})
+    assert lock_default[0] == ti_typed(97, 0)
+    assert lock_default[1] == ti_typed(97, 0)
+    let lock_keep = decode_all_opts(b"\x1b[97;65u\x1b[97;129u", Decoder.Options { keep_lock_mods: true })
+    assert lock_keep[0] == ti_typed(97, MOD_CAPS_LOCK)
+    assert lock_keep[1] == ti_typed(97, MOD_NUM_LOCK)
+
+    // Modifier parameter bounds: 256 keeps all 8 bits (or 6 base bits), 257+ becomes 0.
+    let mod_256_base = decode_all_opts(b"\x1b[97;256u\x1b[97;257u\x1b[97;258u", Decoder.Options {})
+    assert mod_256_base.len() == 3
+    assert mod_256_base[0] == ti_typed(97, MOD_SHIFT | MOD_ALT | MOD_CTRL | MOD_SUPER | MOD_HYPER | MOD_META)
+    assert mod_256_base[1] == ti_typed(97, 0)
+    assert mod_256_base[2] == ti_typed(97, 0)
+    let mod_256_all = decode_all_opts(b"\x1b[97;256u\x1b[97;257u", Decoder.Options { keep_lock_mods: true })
+    assert mod_256_all.len() == 2
+    assert mod_256_all[0] == ti_typed(97, 255)
+    assert mod_256_all[1] == ti_typed(97, 0)
+
+    // esc_timeout_ns drives the decoder deadline and flushes at the exact boundary; 0 clamps to >= 1.
+    let d_time = Decoder.with_options(Decoder.Options { esc_timeout_ns: 777 })
+    assert next_event_at(b"\x1b", mut d_time, false, 10) == .None
+    assert decoder_deadline(d_time, 1, false, 10) == 787
+    let s_time = InputStream.with_options(Decoder.Options { esc_timeout_ns: 777 })
+    assert decode(mut s_time, b"\x1b", 10) == .None
+    assert s_time.deadline == 787
+    assert decode(mut s_time, b"\x1b", 786) == .None
+    assert decode(mut s_time, b"\x1b", 787) == ti_key(KEY_ESCAPE, 0)
+    let d_zero = Decoder.with_options(Decoder.Options { esc_timeout_ns: 0 })
+    assert decoder_deadline(d_zero, 1, false, 0) == 1
+}
+
+test "Decoder.Options eight_bit_meta decodes high-bit bytes while preserving valid UTF-8" {
+    let meta_default = decode_all(b"\xe1")
+    assert meta_default.len() == 1 && (meta_default[0] is .Unknown)
+
+    let meta_pair = decode_all_opts(b"\xe1\x81", Decoder.Options { eight_bit_meta: true })
+    assert meta_pair.len() == 2
+    assert meta_pair[0] == ti_typed(97, MOD_ALT)
+    assert meta_pair[1] == ti_typed(97, MOD_CTRL | MOD_ALT)
+
+    let meta_edges = decode_all_opts(b"\x9b\xff\xc0\xf5", Decoder.Options { eight_bit_meta: true })
+    assert meta_edges.len() == 4
+    assert meta_edges[0] == ti_key(KEY_ESCAPE, MOD_ALT)
+    assert meta_edges[1] == ti_key(KEY_BACKSPACE, MOD_ALT)
+    assert meta_edges[2] == ti_typed('@', MOD_ALT)
+    assert meta_edges[3] == ti_typed('u', MOD_ALT)
+
+    // Valid multi-byte UTF-8 is preserved under eight_bit_meta; C1 scalar stays Unknown.
+    let utf8_ok = decode_all_opts(b"\xe1\x81\x8a\xc2\xa0\xc2\x80", Decoder.Options { eight_bit_meta: true })
+    assert utf8_ok.len() == 3
+    assert utf8_ok[0] == ti_typed(0x104a, 0)
+    assert utf8_ok[1] == ti_typed(0x00a0, 0)
+    assert utf8_ok[2] is .Unknown
+
+    // Invalid continuation with final=false immediately decodes the lead byte as Alt+ASCII.
+    let d_inv = Decoder.with_options(Decoder.Options { eight_bit_meta: true })
+    assert next_event_at(b"\xe1A", mut d_inv, false, 0) == ti_typed('a', MOD_ALT)
+    assert next_event_at(b"\xe1A", mut d_inv, false, 0) == ti_typed('A', 0)
+
+    // Valid UTF-8 prefix waits when final=false and flushes as Alt+ASCII at timeout / final=true.
+    let d_wait = Decoder.with_options(Decoder.Options { eight_bit_meta: true })
+    assert next_event_at(b"\xe1", mut d_wait, false, 0) == .None
+    assert next_event_at(b"\xe1", mut d_wait, true, 0) == ti_typed('a', MOD_ALT)
+}
+
+test "Decoder.Options preserve_kitty_code exposes raw text spans and queues interrupted text" {
+    let raw: [u8] = b"\x1b[97;1;104:105u"
+    let d_keep = Decoder.with_options(Decoder.Options { preserve_kitty_code: true })
+    let ev = next_event(raw, mut d_keep, true)
+    assert ev == .Key { code: 97, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    assert d_keep.last_text == span_of(7, 7)
+    assert std.bytes.eq(span_bytes(raw, d_keep.last_text), b"104:105")
+
+    // Extra trailing semicolon stops last_text at field 2; empty field 2 before 3rd semicolon returns (0, 0).
+    let raw_extra: [u8] = b"\x1b[97;1;104:105;99u"
+    let d_extra = Decoder.with_options(Decoder.Options { preserve_kitty_code: true })
+    assert next_event(raw_extra, mut d_extra, true) == .Key { code: 97, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    assert std.bytes.eq(span_bytes(raw_extra, d_extra.last_text), b"104:105")
+
+    let raw_empty: [u8] = b"\x1b[97;1;;99u"
+    let d_empty = Decoder.with_options(Decoder.Options { preserve_kitty_code: true })
+    assert next_event(raw_empty, mut d_empty, true) == .Key { code: 97, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    assert d_empty.last_text == span_of(0, 0)
+
+    // Interrupted Kitty text-only key recovers associated text span and protocol from the post-reply tail.
+    let intr: [u8] = b"\x1b[0;1;\x1b]11;rgb:f/f/f\x07104:105u"
+    let d_intr = Decoder.with_options(Decoder.Options { preserve_kitty_code: true })
+    assert next_event(intr, mut d_intr, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(intr, mut d_intr, true) == .Key { code: 0, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert d_intr.last_raw_protocol == .Some(.Csi)
+    assert std.bytes.eq(span_bytes(intr, d_intr.last_text), b"104:105")
+
+    // Mid-text-field interruption (after scalar and mid-decimal) queues all text scalars without data loss.
+    let mid1: [u8] = b"\x1b[0;1;104:\x1b]11;rgb:f/f/f\x07105u"
+    let d_mid1 = Decoder.with_options(Decoder.Options { preserve_kitty_code: true })
+    assert next_event(mid1, mut d_mid1, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(mid1, mut d_mid1, true) == .Key { code: 0, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert d_mid1.last_raw_protocol == .Some(.Csi) && d_mid1.last_text == span_of(0, 0)
+    assert next_event(mid1, mut d_mid1, true) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert next_event(mid1, mut d_mid1, true) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+
+    let mid2: [u8] = b"\x1b[0;1;10\x1b]11;rgb:f/f/f\x074:105u"
+    let d_mid2 = Decoder.with_options(Decoder.Options { preserve_kitty_code: true })
+    assert next_event(mid2, mut d_mid2, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(mid2, mut d_mid2, true) == .Key { code: 0, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert next_event(mid2, mut d_mid2, true) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert next_event(mid2, mut d_mid2, true) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+
+    // Interruption immediately after lone ESC still recovers Kitty associated text and CSI protocol.
+    let lone_esc_intr: [u8] = b"\x1b\x1b]11;rgb:f/f/f\x07[0;1;104:105u"
+    let d_lone = Decoder.with_options(Decoder.Options { preserve_kitty_code: true })
+    assert next_event(lone_esc_intr, mut d_lone, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(lone_esc_intr, mut d_lone, true) == .Key { code: 0, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert d_lone.last_raw_protocol == .Some(.Csi)
+    assert std.bytes.eq(span_bytes(lone_esc_intr, d_lone.last_text), b"104:105")
+}
+
+test "raw protocol metadata covers interrupted keys, ETX aborts, queued text, and compaction" {
+    // Interrupted SS3 key preserves Ss3 across an interrupting reply.
+    let ss3_intr: [u8] = b"\x1bO\x1b]11;rgb:f/f/f\x07A"
+    let d_ss3i = decoder()
+    assert next_event(ss3_intr, mut d_ss3i, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert d_ss3i.last_raw_protocol == .Some(.Osc)
+    assert next_event(ss3_intr, mut d_ss3i, true) == ti_key(KEY_UP, 0)
+    assert d_ss3i.last_raw_protocol == .Some(.Ss3)
+
+    // Interrupted CSI focus report preserves Csi across an interrupting reply.
+    let foc_intr: [u8] = b"\x1b[\x1b]11;rgb:f/f/f\x07I"
+    let d_foci = decoder()
+    assert next_event(foc_intr, mut d_foci, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(foc_intr, mut d_foci, true) == .Focus { gained: true }
+    assert d_foci.last_raw_protocol == .Some(.Csi)
+
+    // ETX aborting a control string records only the ETX byte with protocol .None.
+    let d_etx = decoder()
+    assert next_event(b"\x1b]11;x\x03", mut d_etx, true) == ti_typed('c', MOD_CTRL)
+    assert d_etx.last_span == span_of(6, 1) && d_etx.last_raw_protocol == .None
+    let d_etx2 = decoder()
+    let etx_key: [u8] = b"\x1b[\x1b]11;x\x03A"
+    assert next_event(etx_key, mut d_etx2, true) == ti_typed('c', MOD_CTRL)
+    assert d_etx2.last_span == span_of(8, 1) && d_etx2.last_raw_protocol == .None
+    assert next_event(etx_key, mut d_etx2, true) == ti_key(KEY_UP, 0) && d_etx2.last_raw_protocol == .Some(.Csi)
+
+    // Two replies interrupting the same key each record their own Osc protocol span accurately.
+    let dbl: [u8] = b"\x1b[\x1b]11;rgb:f/f/f\x071;\x1b]10;rgb:0/0/0\x075A"
+    let d_dbl = decoder()
+    assert next_event(dbl, mut d_dbl, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert d_dbl.last_raw_protocol == .Some(.Osc)
+    assert next_event(dbl, mut d_dbl, true) == .Foreground { rgb: 0 }
+    assert d_dbl.last_raw_protocol == .Some(.Osc)
+    assert next_event(dbl, mut d_dbl, true) == ti_key(KEY_UP, MOD_CTRL)
+    assert d_dbl.last_raw_protocol == .Some(.Csi)
+
+    // Expired incomplete OSC string does not contaminate the next decoded key's span/protocol.
+    let exp_buf = std.bytes.Bytes.with_capacity(32)
+    exp_buf.push_str("\u{1b}]11;rgb:f/")
+    let d_exp = decoder()
+    assert next_event_at(exp_buf.view_of(), mut d_exp, false, 10) == .None
+    exp_buf.push_byte('Z')
+    assert next_event_at(exp_buf.view_of(), mut d_exp, false, 10 + REPLY_TIMEOUT_NS) == ti_typed('Z', 0)
+    assert d_exp.last_raw_protocol == .None && d_exp.last_span == span_of(11, 1)
+
+    // Queued multi-scalar Kitty text keys preserve originating span metadata; compaction invalidates it.
+    let queued_raw: [u8] = b"\x1b[97;1;104:105uZ"
+    let d_q = decoder()
+    assert next_event(queued_raw, mut d_q, true) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    assert d_q.last_span == span_of(0, 15) && d_q.last_raw_protocol == .Some(.Csi)
+    assert next_event(queued_raw, mut d_q, true) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert d_q.last_span == span_of(0, 15) && d_q.last_raw_protocol == .Some(.Csi)
+    assert next_event(queued_raw, mut d_q, true) == ti_typed('Z', 0)
+    assert d_q.last_span == span_of(15, 1) && d_q.last_raw_protocol == .None
+
+    let cbuf = std.bytes.Bytes.with_capacity(32)
+    cbuf.push_str("\u{1b}[97;1;104:105uZ")
+    let d_qc = decoder()
+    assert next_event(cbuf.view_of(), mut d_qc, true) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    assert d_qc.last_span == span_of(0, 15)
+    decoder_compact(mut d_qc, mut cbuf)
+    assert cbuf.len() == 1 && d_qc.last_span == span_of(0, 0)
+    assert next_event(cbuf.view_of(), mut d_qc, true) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert d_qc.last_span == span_of(0, 0)
+
+    // Protocol classification for each escape family.
+    let d_key = decoder()
+    let _ = next_event(b"A", mut d_key, true)
+    assert d_key.last_raw_protocol == .None && d_key.last_span == span_of(0, 1)
+    let d_ss3 = decoder()
+    let _ = next_event(b"\x1bOA", mut d_ss3, true)
+    assert d_ss3.last_raw_protocol == .Some(.Ss3) && d_ss3.last_span == span_of(0, 3)
+    let d_osc = decoder()
+    let _ = next_event(b"\x1b]11;rgb:f/f/f\x07", mut d_osc, true)
+    assert d_osc.last_raw_protocol == .Some(.Osc)
+    let d_dcs = decoder()
+    let _ = next_event(b"\x1bP>|kitty(0.40.1)\x1b\\", mut d_dcs, true)
+    assert d_dcs.last_raw_protocol == .Some(.Dcs)
+    let d_apc = decoder()
+    assert (next_event(b"\x1b_Gi=31337;OK\x1b\\", mut d_apc, true) is .Unknown) && d_apc.last_raw_protocol == .Some(.Apc)
+
+    // Legacy 2-byte Alt keys (contiguous and interrupted after ESC or after 2nd byte) report protocol .None.
+    let alt_cases: [u8; 7] = ['[', 'O', ']', 'P', '_', '^', 'X']
+    for ch in alt_cases {
+        let pair: [u8; 2] = [27, ch]
+        let d_alt = decoder()
+        let ev_alt = next_event(pair, mut d_alt, true)
+        assert (ev_alt is .Key) && d_alt.last_raw_protocol == .None
+    }
+    let alt_intr_csi: [u8] = b"\x1b[\x1b]11;rgb:f/f/f\x07"
+    let d_aic = decoder()
+    assert next_event(alt_intr_csi, mut d_aic, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(alt_intr_csi, mut d_aic, true) == ti_key('[', MOD_ALT) && d_aic.last_raw_protocol == .None
+    let alt_intr_ss3: [u8] = b"\x1bO\x1b]11;rgb:f/f/f\x07"
+    let d_ais = decoder()
+    assert next_event(alt_intr_ss3, mut d_ais, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(alt_intr_ss3, mut d_ais, true) == ti_typed('O', MOD_ALT) && d_ais.last_raw_protocol == .None
+    let alt_lone_csi: [u8] = b"\x1b\x1b]11;rgb:f/f/f\x07["
+    let d_alc = decoder()
+    assert next_event(alt_lone_csi, mut d_alc, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(alt_lone_csi, mut d_alc, true) == ti_key('[', MOD_ALT) && d_alc.last_raw_protocol == .None
+    let alt_lone_ss3: [u8] = b"\x1b\x1b]11;rgb:f/f/f\x07O"
+    let d_als = decoder()
+    assert next_event(alt_lone_ss3, mut d_als, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(alt_lone_ss3, mut d_als, true) == ti_typed('O', MOD_ALT) && d_als.last_raw_protocol == .None
+}
+
+test "Decoder reset modes and CsiDrain/overflow protocols" {
+    let d = Decoder.with_options(Decoder.Options { preserve_kitty_code: true, menu_on_29: true })
+    d.form.us_keys = true
+    d.form.held_buttons = 3
+    let ev = next_event(b"\x1b[A", mut d, true)
+    assert ev == .Key { code: KEY_UP, mods: 0, kind: KEY_PRESS, key: KEY_UP, us_key: .Some(KEY_UP) }
+    assert d.last_span == span_of(0, 3) && d.last_raw_protocol == .Some(.Csi) && !d.last_is_cpr
+
+    d.reset(.ClearAll)
+    assert d.at == 0 && d.scan == 0 && (d.mode is .Key)
+    assert d.form.held_buttons == 0 && d.form.us_keys
+    assert d.options.preserve_kitty_code && d.options.menu_on_29
+    assert d.last_span == span_of(0, 0) && d.last_raw_protocol == .None
+
+    // KeepPendingReply resumes an unfinished control string across reset, but drops active paste.
+    let buf = std.bytes.Bytes.with_capacity(64)
+    buf.push_str("\u{1b}]11;rgb:f/")
+    let d2 = decoder()
+    assert next_event_at(buf.view_of(), mut d2, false, 0) == .None
+    assert d2.mode is .String
+    d2.reset(.KeepPendingReply)
+    assert d2.mode is .String
+    buf.push_str("f/f\u{07}")
+    assert next_event_at(buf.view_of(), mut d2, false, 0) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert (d2.mode is .Key) && d2.last_raw_protocol == .Some(.Osc)
+
+    // KeepPendingReply preserves an active CsiDrain and its originating protocol (Csi / Ss3).
+    let drain_buf = std.bytes.Bytes.with_capacity(320)
+    drain_buf.push_str("\u{1b}[")
+    for _i in 0..270 { drain_buf.push_byte('1') }
+    let d_dr = decoder()
+    assert next_event_at(drain_buf.view_of(), mut d_dr, false, 10) == .None
+    assert (d_dr.mode is .CsiDrain) && d_dr.discarded_count == 1
+    d_dr.reset(.KeepPendingReply)
+    assert (d_dr.mode is .CsiDrain) && d_dr.discarded_count == 1
+    drain_buf.push_str("~Q")
+    assert next_event_at(drain_buf.view_of(), mut d_dr, false, 20) is .Unknown
+    assert d_dr.last_raw_protocol == .Some(.Csi)
+    assert (d_dr.mode is .Key) && next_event_at(drain_buf.view_of(), mut d_dr, false, 20) == ti_typed('Q', 0)
+
+    let ss3_drain = std.bytes.Bytes.with_capacity(64)
+    ss3_drain.push_str("\u{1b}O123456789012345678")
+    let d_ss3d = decoder()
+    assert next_event_at(ss3_drain.view_of(), mut d_ss3d, false, 10) == .None
+    assert (d_ss3d.mode is .CsiDrain) && d_ss3d.discarded_count == 1
+    d_ss3d.reset(.KeepPendingReply)
+    assert d_ss3d.mode is .CsiDrain
+    assert d_ss3d.discarded_count == 1
+    ss3_drain.push_str("A")
+    assert next_event_at(ss3_drain.view_of(), mut d_ss3d, false, 20) is .Unknown
+    assert d_ss3d.last_raw_protocol == .Some(.Ss3)
+
+    // Interrupted CsiDrain followed in the next read by a new Unknown token records the new token's protocol.
+    let ss3_osc = std.bytes.Bytes.with_capacity(64)
+    ss3_osc.push_str("\u{1b}O123456789012345678")
+    let d_ss3_osc = decoder()
+    assert next_event_at(ss3_osc.view_of(), mut d_ss3_osc, false, 10) == .None
+    decoder_compact(mut d_ss3_osc, mut ss3_osc)
+    ss3_osc.push_str("\u{1b}]99;x\u{07}")
+    assert next_event_at(ss3_osc.view_of(), mut d_ss3_osc, false, 20) is .Unknown
+    assert d_ss3_osc.last_raw_protocol == .Some(.Osc)
+
+    let csi_bad = std.bytes.Bytes.with_capacity(320)
+    csi_bad.push_str("\u{1b}[")
+    for _i in 0..270 { csi_bad.push_byte('1') }
+    let d_csi_bad = decoder()
+    assert next_event_at(csi_bad.view_of(), mut d_csi_bad, false, 10) == .None
+    decoder_compact(mut d_csi_bad, mut csi_bad)
+    csi_bad.push_byte(0xff)
+    assert next_event_at(csi_bad.view_of(), mut d_csi_bad, false, 20) is .Unknown
+    assert d_csi_bad.last_raw_protocol == .None
+
+    // Overflowing DCS split across reads preserves Dcs protocol even if surviving chunk starts with ESC ].
+    let dcs_over = std.bytes.Bytes.with_capacity(200)
+    dcs_over.push_str("\u{1b}P")
+    for _i in 0..140 { dcs_over.push_byte('a') }
+    let d_dcso = decoder()
+    assert next_event_at(dcs_over.view_of(), mut d_dcso, false, 0) == .None
+    decoder_compact(mut d_dcso, mut dcs_over)
+    dcs_over.push_str("\u{1b}]fake\u{1b}\\")
+    assert next_event_at(dcs_over.view_of(), mut d_dcso, false, 0) is .Unknown
+    assert d_dcso.last_raw_protocol == .Some(.Dcs) && d_dcso.discarded_count == 1
+
+    let dp = Decoder.with_options(Decoder.Options { streaming_paste: true })
+    assert_paste(next_event_at(b"\x1b[200~hi", mut dp, false, 0), b"\x1b[200~hi", b"hi")
+    assert (dp.mode is .Paste) && dp.paste_flags == PASTE_START
+    dp.reset(.KeepPendingReply)
+    assert (dp.mode is .Key) && dp.paste_flags == 0
+
+    // Overlong CSI is drained once and counted; an overflowing OSC string counts too.
+    let long_csi = std.bytes.Bytes.with_capacity(320)
+    long_csi.push_str("\u{1b}[")
+    for _i in 0..300 { long_csi.push_byte('1') }
+    long_csi.push_byte('~')
+    let d_long = decoder()
+    assert next_event(long_csi.view_of(), mut d_long, true) is .Unknown
+    assert d_long.discarded_count == 1 && d_long.last_span == span_of(0, long_csi.len().to_u32())
+    let long_osc = std.bytes.Bytes.with_capacity(160)
+    long_osc.push_str("\u{1b}]11;")
+    for _i in 0..140 { long_osc.push_byte('a') }
+    long_osc.push_str("\u{1b}\\")
+    let d_osc_long = decoder()
+    assert (next_event(long_osc.view_of(), mut d_osc_long, true) is .Unknown) && d_osc_long.discarded_count == 1 && d_osc_long.last_raw_protocol == .Some(.Osc)
+
+    // Delegated token after 256-byte interrupted CSI prefix does not inherit CSI protocol or stale Kitty text.
+    let del_buf = std.bytes.Bytes.with_capacity(300)
+    del_buf.push_str("\u{1b}[")
+    for _i in 0..254 { del_buf.push_byte('1') }
+    del_buf.push_str("\u{1b}]11;rgb:f/f/f\u{07}\u{01}")
+    let d_del = decoder()
+    assert next_event(del_buf.view_of(), mut d_del, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(del_buf.view_of(), mut d_del, true) == ti_key('a', MOD_CTRL)
+    assert d_del.last_raw_protocol == .None
+
+    let del_kitty = std.bytes.Bytes.with_capacity(340)
+    del_kitty.push_str("\u{1b}[97;1;104:105:")
+    for _i in 0..241 { del_kitty.push_byte('0') }
+    assert del_kitty.len() == 256
+    del_kitty.push_str("\u{1b}]11;rgb:f/f/f\u{07}\u{1b}[98;1;120u")
+    let d_dk1 = decoder()
+    assert next_event(del_kitty.view_of(), mut d_dk1, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(del_kitty.view_of(), mut d_dk1, true) == .Key { code: 120, mods: 0, kind: KEY_PRESS, key: 98, us_key: .None }
+    assert next_event(del_kitty.view_of(), mut d_dk1, true) == .None
+
+    let d_dk2 = Decoder.with_options(Decoder.Options { preserve_kitty_code: true })
+    assert next_event(del_kitty.view_of(), mut d_dk2, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(del_kitty.view_of(), mut d_dk2, true) == .Key { code: 98, mods: 0, kind: KEY_PRESS, key: 98, us_key: .None }
+    assert std.bytes.eq(del_kitty.view_span(d_dk2.last_text), b"120")
+    assert next_event(del_kitty.view_of(), mut d_dk2, true) == .None
+
+    let del_kitty_m = std.bytes.Bytes.with_capacity(340)
+    del_kitty_m.push_str("\u{1b}[1;1;")
+    for _i in 0..249 { del_kitty_m.push_byte('0') }
+    del_kitty_m.push_byte('9')
+    assert del_kitty_m.len() == 256
+    del_kitty_m.push_str("\u{1b}]11;rgb:f/f/f\u{07}\u{1b}[97;1;104:105u")
+    let d_dkm = decoder()
+    assert next_event(del_kitty_m.view_of(), mut d_dkm, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(del_kitty_m.view_of(), mut d_dkm, true) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    assert next_event(del_kitty_m.view_of(), mut d_dkm, true) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert next_event(del_kitty_m.view_of(), mut d_dkm, true) == .None
+
+    let d_dkmp = Decoder.with_options(Decoder.Options { preserve_kitty_code: true })
+    assert next_event(del_kitty_m.view_of(), mut d_dkmp, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(del_kitty_m.view_of(), mut d_dkmp, true) == .Key { code: 97, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    assert std.bytes.eq(del_kitty_m.view_span(d_dkmp.last_text), b"104:105")
+    assert next_event(del_kitty_m.view_of(), mut d_dkmp, true) == .None
+
+    // Delegated drain followed by a fresh key interrupted by OSC records only the OSC span and protocol Osc.
+    let del_intr = std.bytes.Bytes.with_capacity(340)
+    del_intr.push_str("\u{1b}[")
+    for _i in 0..254 { del_intr.push_byte('1') }
+    del_intr.push_str("\u{1b}]11;rgb:f/f/f\u{07}\u{1b}[97")
+    let osc2_off = del_intr.len()
+    del_intr.push_str("\u{1b}]11;rgb:0/0/0\u{07}")
+    let osc2_len = del_intr.len() - osc2_off
+    del_intr.push_byte('u')
+    let d_di = decoder()
+    assert next_event(del_intr.view_of(), mut d_di, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert next_event(del_intr.view_of(), mut d_di, true) == .Background { light: false, rgb: .Some(0) }
+    assert d_di.last_raw_protocol == .Some(.Osc) && d_di.last_span == span_of(osc2_off.to_u32(), osc2_len.to_u32())
+    assert next_event(del_intr.view_of(), mut d_di, true) == .Key { code: 97, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+
+    // Clamping oversized public text_i/text_n counters records metadata for the fresh key.
+    let d_cl = decoder()
+    d_cl.text_i = 150
+    d_cl.text_n = 200
+    assert next_event(b"\x1b[A", mut d_cl, true) == ti_key(KEY_UP, 0)
+    assert d_cl.last_span == span_of(0, 3) && d_cl.last_raw_protocol == .Some(.Csi)
+}
+
+test "CPR metadata enforces 1..=65535 bounds, handles interruptions, and preserves paste openers" {
+    // Valid 1-based CPR coordinates (including 65535;65535) set last_is_cpr; 0 and >65535 do not.
+    let d_cpr = decoder()
+    d_cpr.form.expect_cpr = true
+    assert (next_event(b"\x1b[12;34R", mut d_cpr, true) is .Unknown) && d_cpr.last_is_cpr && d_cpr.last_raw_protocol == .Some(.Csi)
+    let d_max = decoder()
+    d_max.form.expect_cpr = true
+    assert (next_event(b"\x1b[65535;65535R", mut d_max, true) is .Unknown) && d_max.last_is_cpr
+
+    for bad_cpr in ["\u{1b}[0;1R", "\u{1b}[1;0R", "\u{1b}[65536;1R", "\u{1b}[1;65536R", "\u{1b}[?999z"] {
+        let d_bad = decoder()
+        d_bad.form.expect_cpr = true
+        let raw_bad: [u8] = bad_cpr
+        assert (next_event(raw_bad, mut d_bad, true) is .Unknown) && !d_bad.last_is_cpr
+    }
+
+    // Interrupted CPR and >64-byte zero-padded interrupted CPR classify identically to contiguous CPR.
+    let cpr_intr: [u8] = b"\x1b[2;\x1b]11;rgb:f/f/f\x073R"
+    let d_cpri = decoder()
+    d_cpri.form.expect_cpr = true
+    assert next_event(cpr_intr, mut d_cpri, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert (next_event(cpr_intr, mut d_cpri, true) is .Unknown) && d_cpri.last_raw_protocol == .Some(.Csi) && d_cpri.last_is_cpr
+
+    let long_cpr = std.bytes.Bytes.with_capacity(128)
+    long_cpr.push_str("\u{1b}[")
+    for _i in 0..70 { long_cpr.push_byte('0') }
+    long_cpr.push_str("1;\u{1b}]11;rgb:f/f/f\u{07}2R")
+    let d_lcpr = decoder()
+    d_lcpr.form.expect_cpr = true
+    assert next_event(long_cpr.view_of(), mut d_lcpr, true) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert (next_event(long_cpr.view_of(), mut d_lcpr, true) is .Unknown) && d_lcpr.last_raw_protocol == .Some(.Csi) && d_lcpr.last_is_cpr
+
+    // Overlong >256-byte contiguous CPR enters CsiDrain and is excluded from last_is_cpr.
+    let over_cpr = std.bytes.Bytes.with_capacity(280)
+    over_cpr.push_str("\u{1b}[")
+    for _i in 0..260 { over_cpr.push_byte('0') }
+    over_cpr.push_str("1;2R")
+    let d_ocpr = decoder()
+    d_ocpr.form.expect_cpr = true
+    assert next_event(over_cpr.view_of(), mut d_ocpr, true) is .Unknown
+    assert d_ocpr.discarded_count == 1 && !d_ocpr.last_is_cpr && d_ocpr.last_raw_protocol == .Some(.Csi)
+
+    // Expected CPR interrupting a bracketed-paste opener preserves opener and Csi protocol (bounded & streaming).
+    let d_cpr_paste = decoder()
+    d_cpr_paste.form.expect_cpr = true
+    let cpr_paste_raw: [u8] = b"\x1b[20\x1b[12;34R0~payload\x1b[201~"
+    assert (next_event(cpr_paste_raw, mut d_cpr_paste, true) is .Unknown) && d_cpr_paste.last_is_cpr && d_cpr_paste.last_raw_protocol == .Some(.Csi)
+    assert_paste(next_event(cpr_paste_raw, mut d_cpr_paste, true), cpr_paste_raw, b"payload")
+    assert d_cpr_paste.last_raw_protocol == .Some(.Csi)
+
+    let d_cpr_sp = Decoder.with_options(Decoder.Options { streaming_paste: true })
+    d_cpr_sp.form.expect_cpr = true
+    assert next_event(cpr_paste_raw, mut d_cpr_sp, true) is .Unknown
+    assert_paste(next_event(cpr_paste_raw, mut d_cpr_sp, true), cpr_paste_raw, b"payload")
+    assert d_cpr_sp.last_raw_protocol == .Some(.Csi) && d_cpr_sp.paste_flags == (PASTE_START | PASTE_END)
+
+    // Split expected CPR interrupting a paste opener.
+    let d_cpr_split = decoder()
+    d_cpr_split.form.expect_cpr = true
+    let cpr_sbuf = std.bytes.Bytes.with_capacity(64)
+    cpr_sbuf.push_str("\u{1b}[20\u{1b}[12;")
+    assert next_event_at(cpr_sbuf.view_of(), mut d_cpr_split, false, 0) == .None
+    cpr_sbuf.push_str("34R0~ok\u{1b}[201~")
+    assert (next_event_at(cpr_sbuf.view_of(), mut d_cpr_split, false, 0) is .Unknown) && d_cpr_split.last_is_cpr
+    assert_paste(next_event_at(cpr_sbuf.view_of(), mut d_cpr_split, false, 0), cpr_sbuf.view_of(), b"ok")
+
+    // Multi-call interrupted paste openers retain Csi protocol for bounded and streaming modes.
+    let db_mc = decoder()
+    db_mc.form.expect_cpr = true
+    let b_mc = std.bytes.Bytes.with_capacity(64)
+    b_mc.push_str("\u{1b}[20\u{1b}[12;34R0~abc")
+    assert next_event_at(b_mc.view_of(), mut db_mc, false, 0) is .Unknown
+    assert next_event_at(b_mc.view_of(), mut db_mc, false, 0) == .None
+    b_mc.push_str("def\u{1b}[201~")
+    assert_paste(next_event_at(b_mc.view_of(), mut db_mc, false, 0), b_mc.view_of(), b"abcdef")
+    assert db_mc.last_raw_protocol == .Some(.Csi)
+
+    let ds_mc = Decoder.with_options(Decoder.Options { streaming_paste: true })
+    ds_mc.form.expect_cpr = true
+    let bs_mc = std.bytes.Bytes.with_capacity(64)
+    bs_mc.push_str("\u{1b}[20\u{1b}[12;34R0~\u{1b}[2")
+    assert next_event_at(bs_mc.view_of(), mut ds_mc, false, 0) is .Unknown
+    assert next_event_at(bs_mc.view_of(), mut ds_mc, false, 0) == .None
+    bs_mc.push_str("01~")
+    assert_paste(next_event_at(bs_mc.view_of(), mut ds_mc, false, 0), bs_mc.view_of(), b"")
+    assert ds_mc.last_raw_protocol == .Some(.Csi) && ds_mc.paste_flags == (PASTE_START | PASTE_END)
+
+    // Split ETX-aborted bounded paste keeps Csi protocol and cannot spoof last_is_cpr from payload.
+    let d_posc = decoder()
+    let b_posc = std.bytes.Bytes.with_capacity(32)
+    b_posc.push_str("\u{1b}[200~\u{03}\u{1b}]abc")
+    assert next_event_at(b_posc.view_of(), mut d_posc, false, 0) == .None
+    b_posc.push_str("\u{1b}[201~")
+    assert next_event_at(b_posc.view_of(), mut d_posc, false, 0) is .Unknown
+    assert d_posc.last_raw_protocol == .Some(.Csi) && !d_posc.last_is_cpr
+
+    let d_pcpr = decoder()
+    let b_pcpr = std.bytes.Bytes.with_capacity(32)
+    b_pcpr.push_str("\u{1b}[200~\u{03}\u{1b}[1;2")
+    assert next_event_at(b_pcpr.view_of(), mut d_pcpr, false, 0) == .None
+    decoder_compact(mut d_pcpr, mut b_pcpr)
+    b_pcpr.push_byte('R')
+    assert next_event_at(b_pcpr.view_of(), mut d_pcpr, true, 0) is .Unknown
+    assert d_pcpr.last_raw_protocol == .Some(.Csi) && !d_pcpr.last_is_cpr
+}
+
+test "streaming paste chunks, flags, ETX payload, latching, and InputStream reset" {
+    let d = Decoder.with_options(Decoder.Options { streaming_paste: true })
+    let buf = std.bytes.Bytes.with_capacity(64)
+    buf.push_str("\u{1b}[200~hel")
+    assert_paste(next_event_at(buf.view_of(), mut d, false, 0), buf.view_of(), b"hel")
+    assert d.paste_flags == PASTE_START && (d.mode is .Paste) && d.last_raw_protocol == .Some(.Csi)
+
+    // Continuation chunk beginning with ESC ] stays protocol .None (not misclassified as Osc).
+    buf.push_str("\u{1b}]lo\u{03}")
+    assert_paste(next_event_at(buf.view_of(), mut d, false, 0), buf.view_of(), b"\x1b]lo\x03")
+    assert d.paste_flags == 0 && d.last_raw_protocol == .None
+
+    buf.push_str("\u{1b}[20")
+    assert next_event_at(buf.view_of(), mut d, false, 0) == .None
+    assert d.mode is .Paste
+
+    buf.push_str("1~Z")
+    assert_paste(next_event_at(buf.view_of(), mut d, false, 0), buf.view_of(), b"")
+    assert d.paste_flags == PASTE_END && (d.mode is .Key)
+    assert next_event_at(buf.view_of(), mut d, false, 0) == ti_typed('Z', 0)
+    assert d.paste_flags == 0
+
+    // Streaming paste preserves PASTE_START when the first read ends in a prefix of CSI 201 ~.
+    let ds = Decoder.with_options(Decoder.Options { streaming_paste: true })
+    let bsplit = std.bytes.Bytes.with_capacity(32)
+    bsplit.push_str("\u{1b}[200~\u{1b}[2")
+    assert next_event_at(bsplit.view_of(), mut ds, false, 0) == .None
+    assert ds.mode is .Paste
+    bsplit.push_str("01~")
+    assert_paste(next_event_at(bsplit.view_of(), mut ds, false, 0), bsplit.view_of(), b"")
+    assert ds.paste_flags == (PASTE_START | PASTE_END) && (ds.mode is .Key)
+
+    // Non-empty continuation after a deferred partial end marker still emits PASTE_START once.
+    let ds2 = Decoder.with_options(Decoder.Options { streaming_paste: true })
+    let bsplit2 = std.bytes.Bytes.with_capacity(32)
+    bsplit2.push_str("\u{1b}[200~\u{1b}[2")
+    assert next_event_at(bsplit2.view_of(), mut ds2, false, 0) == .None
+    bsplit2.push_str("x")
+    assert_paste(next_event_at(bsplit2.view_of(), mut ds2, false, 0), bsplit2.view_of(), b"\x1b[2x")
+    assert ds2.paste_flags == PASTE_START
+    bsplit2.push_str("\u{1b}[201~")
+    assert_paste(next_event_at(bsplit2.view_of(), mut ds2, false, 0), bsplit2.view_of(), b"")
+    assert ds2.paste_flags == PASTE_END
+
+    // Split start marker ESC[2 + 00~hi enters streaming paste cleanly.
+    let dstart = Decoder.with_options(Decoder.Options { streaming_paste: true })
+    let bstart = std.bytes.Bytes.with_capacity(32)
+    bstart.push_str("\u{1b}[2")
+    assert next_event_at(bstart.view_of(), mut dstart, false, 0) == .None
+    bstart.push_str("00~hi\u{1b}[201~")
+    assert_paste(next_event_at(bstart.view_of(), mut dstart, false, 0), bstart.view_of(), b"hi")
+    assert dstart.paste_flags == (PASTE_START | PASTE_END)
+
+    // Unterminated streaming paste closes cleanly with PASTE_END on final input (first chunk and continuation).
+    let d_eof1 = Decoder.with_options(Decoder.Options { streaming_paste: true })
+    assert_paste(next_event_at(b"\x1b[200~hello", mut d_eof1, true, 0), b"\x1b[200~hello", b"hello")
+    assert d_eof1.paste_flags == (PASTE_START | PASTE_END) && (d_eof1.mode is .Key)
+    let d_eof2 = Decoder.with_options(Decoder.Options { streaming_paste: true })
+    let b_eof2 = std.bytes.Bytes.with_capacity(32)
+    b_eof2.push_str("\u{1b}[200~hi")
+    assert_paste(next_event_at(b_eof2.view_of(), mut d_eof2, false, 0), b_eof2.view_of(), b"hi")
+    assert d_eof2.paste_flags == PASTE_START && (d_eof2.mode is .Paste)
+    assert_paste(next_event_at(b_eof2.view_of(), mut d_eof2, true, 0), b_eof2.view_of(), b"")
+    assert d_eof2.paste_flags == PASTE_END && (d_eof2.mode is .Key)
+
+    // Paste framing policy latches on opener: toggling options mid-paste keeps balanced PASTE_END and blocks ETX resurrection.
+    let d_sw = Decoder.with_options(Decoder.Options { streaming_paste: true })
+    let b_sw = std.bytes.Bytes.with_capacity(32)
+    b_sw.push_str("\u{1b}[200~a")
+    assert_paste(next_event_at(b_sw.view_of(), mut d_sw, false, 0), b_sw.view_of(), b"a")
+    assert d_sw.paste_flags == PASTE_START
+    b_sw.push_str("b\u{1b}[201~")
+    d_sw.options = Decoder.Options { streaming_paste: false }
+    assert_paste(next_event_at(b_sw.view_of(), mut d_sw, false, 0), b_sw.view_of(), b"b")
+    assert d_sw.paste_flags == PASTE_END && (d_sw.mode is .Key)
+
+    let d_ab = decoder()
+    let b_ab = std.bytes.Bytes.with_capacity(32)
+    b_ab.push_str("\u{1b}[200~bad\u{03}")
+    assert next_event_at(b_ab.view_of(), mut d_ab, false, 10) == .None
+    assert d_ab.overflow && d_ab.discarded_count == 1 && (d_ab.mode is .Paste)
+    b_ab.push_str("more\u{1b}[201~")
+    d_ab.options = Decoder.Options { streaming_paste: true }
+    assert (next_event_at(b_ab.view_of(), mut d_ab, false, 20) is .Unknown) && (d_ab.mode is .Key)
+
+    // Manually resetting d.mode = .Key mid-streaming-paste clears stale paste/scan/overflow state cleanly.
+    let d_mut = Decoder.with_options(Decoder.Options { streaming_paste: true })
+    assert_paste(next_event_at(b"\x1b[200~hi", mut d_mut, false, 0), b"\x1b[200~hi", b"hi")
+    d_mut.mode = .Key
+    d_mut.at = 0
+    d_mut.overflow = true
+    d_mut.options = Decoder.Options { streaming_paste: false }
+    let fresh_paste: [u8] = b"\x1b[200~\x1b[201~Z"
+    assert_paste(next_event_at(fresh_paste, mut d_mut, false, 0), fresh_paste, b"")
+    assert next_event_at(fresh_paste, mut d_mut, false, 0) == ti_typed('Z', 0)
+    assert !d_mut.paste_streaming && !d_mut.paste_started
+
+    // InputStream.with_options + ResetMode.KeepPendingReply (preserves observed/deadline) and ClearAll.
+    let s = InputStream.with_options(Decoder.Options { menu_on_29: true })
+    assert decode(mut s, b"\x1b[29~", 100) == ti_key(KEY_MENU, 0)
+
+    let s2 = input_stream()
+    let sb = std.bytes.Bytes.with_capacity(64)
+    sb.push_str("\u{1b}]11;rgb:f/")
+    assert decode_stream(mut s2, sb, 50) == .None
+    let old_deadline = s2.deadline
+    assert old_deadline == 50 + REPLY_TIMEOUT_NS && s2.observed == 11
+    s2.reset(.KeepPendingReply)
+    assert s2.observed == 11 && s2.deadline == old_deadline && (s2.cursor.mode is .String)
+    sb.push_str("f/f\u{07}")
+    assert decode_stream(mut s2, sb, 60) == .Background { light: true, rgb: .Some(0xffffff) }
+    assert s2.deadline == 0
+
+    let s2r = input_stream()
+    let sb2r = std.bytes.Bytes.with_capacity(64)
+    sb2r.push_str("\u{1b}]11;rgb:f/")
+    assert decode_stream(mut s2r, sb2r, 50) == .None
+    s2r.reset(.KeepPendingReply)
+    sb2r.push_str("\u{1b}[=48;24;80;0;0t")
+    assert decode_report_stream(mut s2r, sb2r, 60) == .Resize { cols: 80, rows: 24, width: 0, height: 0, inband: false }
+
+    let s3 = input_stream()
+    let sb3 = std.bytes.Bytes.with_capacity(16)
+    sb3.push_str("\u{1b}]11;rgb:f/")
+    assert decode_stream(mut s3, sb3, 50) == .None
+    s3.reset(.ClearAll)
+    assert s3.observed == 0 && s3.deadline == 0 && (s3.cursor.mode is .Key)
+    assert decode(mut s3, b"Z", 60) == ti_typed('Z', 0)
+}
+
+test "streaming paste delivers out-of-band host reports and preserves held terminators losslessly" {
+    // Mid-paste resize + held partial CSI 201 ~ + resize + "01~Z".
+    let s_rep = InputStream.with_options(Decoder.Options { streaming_paste: true })
+    let rbuf = std.bytes.Bytes.with_capacity(64)
+    rbuf.push_str("\u{1b}[200~hi")
+    assert_paste(decode_stream(mut s_rep, rbuf, 10), rbuf.view_of(), b"hi")
+    assert s_rep.cursor.paste_flags == PASTE_START && s_rep.deadline == 0
+    compact_input(mut s_rep, mut rbuf)
+    rbuf.push_str("\u{1b}[=48;30;100;0;0t")
+    assert decode_report_stream(mut s_rep, rbuf, 6_000_000_000) == .Resize { cols: 100, rows: 30, width: 0, height: 0, inband: false }
+    assert (s_rep.cursor.mode is .Paste) && s_rep.deadline == 0
+    compact_input(mut s_rep, mut rbuf)
+    rbuf.push_str("yo\u{1b}[2")
+    assert_paste(decode_stream(mut s_rep, rbuf, 6_000_000_010), rbuf.view_of(), b"yo")
+    assert s_rep.cursor.paste_flags == 0
+    compact_input(mut s_rep, mut rbuf)
+    assert std.bytes.eq(rbuf.view_of(), b"\x1b[2")
+    rbuf.push_str("\u{1b}[=48;40;120;0;0t")
+    assert decode_report_stream(mut s_rep, rbuf, 12_000_000_000) == .Resize { cols: 120, rows: 40, width: 0, height: 0, inband: false }
+    assert s_rep.cursor.mode is .Paste
+    compact_input(mut s_rep, mut rbuf)
+    rbuf.push_str("01~Z")
+    assert_paste(decode_stream(mut s_rep, rbuf, 12_000_000_010), rbuf.view_of(), b"")
+    assert s_rep.cursor.paste_flags == PASTE_END && (s_rep.cursor.mode is .Key)
+    assert decode_stream(mut s_rep, rbuf, 12_000_000_010) == ti_typed('Z', 0)
+
+    // Multiple host reports interrupting one CSI 201 ~ with compaction between reads.
+    let s_m = InputStream.with_options(Decoder.Options { streaming_paste: true })
+    let mbuf = std.bytes.Bytes.with_capacity(128)
+    mbuf.push_str("\u{1b}[200~abc\u{1b}[2")
+    assert_paste(decode_stream(mut s_m, mbuf, 10), mbuf.view_of(), b"abc")
+    compact_input(mut s_m, mut mbuf)
+    mbuf.push_str("\u{1b}[=48;25;80;0;0t")
+    assert decode_report_stream(mut s_m, mbuf, 6_000_000_000) == .Resize { cols: 80, rows: 25, width: 0, height: 0, inband: false }
+    compact_input(mut s_m, mut mbuf)
+    mbuf.push_str("0")
+    assert decode_stream(mut s_m, mbuf, 6_000_000_010) == .None
+    compact_input(mut s_m, mut mbuf)
+    mbuf.push_str("\u{1b}[=48;30;90;0;0t")
+    assert decode_report_stream(mut s_m, mbuf, 12_000_000_000) == .Resize { cols: 90, rows: 30, width: 0, height: 0, inband: false }
+    compact_input(mut s_m, mut mbuf)
+    mbuf.push_str("1~Z")
+    assert_paste(decode_stream(mut s_m, mbuf, 12_000_000_010), mbuf.view_of(), b"")
+    assert s_m.cursor.paste_flags == PASTE_END && (s_m.cursor.mode is .Key)
+    assert decode_stream(mut s_m, mbuf, 12_000_000_010) == ti_typed('Z', 0)
+
+    // Mismatched partial CSI 201 ~ across two host reports emits every held byte losslessly.
+    let s_mm = InputStream.with_options(Decoder.Options { streaming_paste: true })
+    let mmbuf = std.bytes.Bytes.with_capacity(128)
+    mmbuf.push_str("\u{1b}[200~abc\u{1b}[2")
+    assert_paste(decode_stream(mut s_mm, mmbuf, 10), mmbuf.view_of(), b"abc")
+    compact_input(mut s_mm, mut mmbuf)
+    mmbuf.push_str("\u{1b}[=48;25;80;0;0t")
+    assert decode_report_stream(mut s_mm, mmbuf, 6_000_000_000) is .Resize
+    compact_input(mut s_mm, mut mmbuf)
+    mmbuf.push_str("0")
+    assert decode_stream(mut s_mm, mmbuf, 6_000_000_010) == .None
+    mmbuf.push_str("\u{1b}[=48;30;90;0;0t")
+    assert decode_report_stream(mut s_mm, mmbuf, 12_000_000_000) is .Resize
+    compact_input(mut s_mm, mut mmbuf)
+    mmbuf.push_str("x\u{1b}[201~")
+    let out_mm = std.bytes.Bytes.with_capacity(32)
+    loop {
+        let ev_mm = decode_stream(mut s_mm, mmbuf, 12_000_000_010)
+        if ev_mm is .None { break }
+        match ev_mm {
+            .Paste { span } => out_mm.push_bytes(mmbuf.view_span(span)),
+            _ => assert false,
+        }
+        compact_input(mut s_mm, mut mmbuf)
+    }
+    assert std.bytes.eq(out_mm.view_of(), b"\x1b[20x")
+    assert s_mm.cursor.paste_flags == PASTE_END && (s_mm.cursor.mode is .Key)
+
+    // EOF after held partial CSI 201 ~ WITHOUT calling compact_input first exercises held-segment EOF flush directly.
+    let s_eof_raw = InputStream.with_options(Decoder.Options { streaming_paste: true })
+    let ebuf_raw = std.bytes.Bytes.with_capacity(64)
+    ebuf_raw.push_str("\u{1b}[200~hi\u{1b}[2")
+    assert_paste(decode_stream(mut s_eof_raw, ebuf_raw, 10), ebuf_raw.view_of(), b"hi")
+    ebuf_raw.push_str("\u{1b}[=48;25;80;0;0t")
+    assert decode_report_stream(mut s_eof_raw, ebuf_raw, 6_000_000_000) is .Resize
+    assert s_eof_raw.cursor.paste_seg_n == 1
+    let ev_eof_raw = next_event_at(ebuf_raw.view_of(), mut s_eof_raw.cursor, true, 6_000_000_010)
+    assert_paste(ev_eof_raw, ebuf_raw.view_of(), b"\x1b[2")
+    assert s_eof_raw.cursor.paste_flags == PASTE_END && (s_eof_raw.cursor.mode is .Key)
+
+    // Same EOF case after compact_input.
+    let s_eof = InputStream.with_options(Decoder.Options { streaming_paste: true })
+    let ebuf = std.bytes.Bytes.with_capacity(64)
+    ebuf.push_str("\u{1b}[200~hi\u{1b}[2")
+    assert_paste(decode_stream(mut s_eof, ebuf, 10), ebuf.view_of(), b"hi")
+    compact_input(mut s_eof, mut ebuf)
+    ebuf.push_str("\u{1b}[=48;25;80;0;0t")
+    assert decode_report_stream(mut s_eof, ebuf, 6_000_000_000) is .Resize
+    compact_input(mut s_eof, mut ebuf)
+    assert_paste(next_event_at(ebuf.view_of(), mut s_eof.cursor, true, 6_000_000_010), ebuf.view_of(), b"\x1b[2")
+    assert s_eof.cursor.paste_flags == PASTE_END && (s_eof.cursor.mode is .Key)
+
+    // Repeated host reports while ESC[2 is held stay O(1) memory after compact_input.
+    let s_pack = InputStream.with_options(Decoder.Options { streaming_paste: true })
+    let pbuf = std.bytes.Bytes.with_capacity(64)
+    pbuf.push_str("\u{1b}[200~hi\u{1b}[2")
+    assert_paste(decode_stream(mut s_pack, pbuf, 10), pbuf.view_of(), b"hi")
+    compact_input(mut s_pack, mut pbuf)
+    for k in 0..10 {
+        pbuf.push_str("\u{1b}[=48;25;80;0;0t")
+        assert decode_report_stream(mut s_pack, pbuf, 20 + k) is .Resize
+        compact_input(mut s_pack, mut pbuf)
+        assert pbuf.len() == 3 && std.bytes.eq(pbuf.view_of(), b"\x1b[2")
+    }
+    pbuf.push_str("01~Z")
+    assert_paste(decode_stream(mut s_pack, pbuf, 100), pbuf.view_of(), b"")
+    assert s_pack.cursor.paste_flags == PASTE_END
+    assert decode_stream(mut s_pack, pbuf, 100) == ti_typed('Z', 0)
+
+    // Uncompacted segmented paste closure records the consumed terminator suffix in last_span.
+    let s_sc = InputStream.with_options(Decoder.Options { streaming_paste: true })
+    let b_sc = std.bytes.Bytes.with_capacity(64)
+    b_sc.push_str("\u{1b}[200~hi\u{1b}[2")
+    assert_paste(decode_stream(mut s_sc, b_sc, 10), b_sc.view_of(), b"hi")
+    b_sc.push_str("\u{1b}[=48;24;80;0;0t")
+    assert decode_report_stream(mut s_sc, b_sc, 20) is .Resize
+    let term_off = b_sc.len()
+    b_sc.push_str("01~Z")
+    assert_paste(decode_stream(mut s_sc, b_sc, 30), b_sc.view_of(), b"")
+    assert s_sc.cursor.paste_flags == PASTE_END && (s_sc.cursor.mode is .Key)
+    assert s_sc.cursor.last_span == span_of(term_off.to_u32(), 3)
+    assert std.bytes.eq(b_sc.view_span(s_sc.cursor.last_span), b"01~")
+    assert decode_stream(mut s_sc, b_sc, 30) == ti_typed('Z', 0)
+}
+
+test "streaming paste pre-report flush and mid-flush host reports preserve every byte and span" {
+    // Streaming paste opening during pre-report flush preserves both paste and host resize (InputStream & Screen).
+    let s1 = InputStream.with_options(Decoder.Options { streaming_paste: true })
+    let b1 = std.bytes.Bytes.with_capacity(64)
+    b1.push_str("A\u{1b}[200~hi")
+    assert decode_stream(mut s1, b1, 10) == ti_typed('A', 0)
+    b1.push_str("\u{1b}[=48;24;80;0;0t")
+    assert_paste(decode_report_stream(mut s1, b1, 20), b1.view_of(), b"hi")
+    assert s1.cursor.paste_flags == PASTE_START && (s1.cursor.mode is .Paste)
+    assert decode_report_stream(mut s1, b1, 20) == .Resize { cols: 80, rows: 24, width: 0, height: 0, inband: false }
+    assert s1.cursor.mode is .Paste
+    compact_input(mut s1, mut b1)
+    b1.push_str("\u{1b}[201~Z")
+    assert_paste(decode_stream(mut s1, b1, 30), b1.view_of(), b"")
+    assert s1.cursor.paste_flags == PASTE_END
+    assert decode_stream(mut s1, b1, 30) == ti_typed('Z', 0)
+
+    let s2 = InputStream.with_options(Decoder.Options { streaming_paste: true })
+    let b2 = std.bytes.Bytes.with_capacity(64)
+    b2.push_str("A\u{1b}[200~\u{1b}[2")
+    assert decode_stream(mut s2, b2, 10) == ti_typed('A', 0)
+    b2.push_str("\u{1b}[=48;24;80;0;0t")
+    assert decode_report_stream(mut s2, b2, 20) == .Resize { cols: 80, rows: 24, width: 0, height: 0, inband: false }
+    assert s2.cursor.mode is .Paste
+    compact_input(mut s2, mut b2)
+    assert std.bytes.eq(b2.view_of(), b"\x1b[2")
+    b2.push_str("01~Z")
+    assert_paste(decode_stream(mut s2, b2, 30), b2.view_of(), b"")
+    assert s2.cursor.paste_flags == (PASTE_START | PASTE_END) && (s2.cursor.mode is .Key)
+    assert decode_stream(mut s2, b2, 30) == ti_typed('Z', 0)
+
+    let sc1 = Screen.new(Look { theme: .Dark, depth: .C256 }, 40, 12)
+    sc1.keys.options = Decoder.Options { streaming_paste: true }
+    sc1.keys_from_start()
+    assert sc1.read_event_at(b"A\x1b[200~hi", 10) == ti_typed('A', 0)
+    sc1.keys_from_start()
+    sc1.fresh_report = true
+    assert_paste(sc1.read_event_at(b"\x1b[=48;24;80;0;0t", 20), sc1.rx.view_of(), b"hi")
+    assert sc1.keys.paste_flags == PASTE_START
+    assert sc1.read_event_at(b"", 20) == .Resize { cols: 80, rows: 24, width: 0, height: 0, inband: false }
+    assert sc1.keys.mode is .Paste
+
+    let sc2 = Screen.new(Look { theme: .Dark, depth: .C256 }, 40, 12)
+    sc2.keys.options = Decoder.Options { streaming_paste: true }
+    sc2.keys_from_start()
+    assert sc2.read_event_at(b"A\x1b[200~\x1b[2", 10) == ti_typed('A', 0)
+    sc2.keys_from_start()
+    sc2.fresh_report = true
+    assert sc2.read_event_at(b"\x1b[=48;24;80;0;0t", 20) == .Resize { cols: 80, rows: 24, width: 0, height: 0, inband: false }
+    assert sc2.keys.mode is .Paste
+
+    // One-event-per-call mismatch followed by another host report drains pre-report payload first, preserving last_span.
+    let sm1 = InputStream.with_options(Decoder.Options { streaming_paste: true })
+    let bm1 = std.bytes.Bytes.with_capacity(128)
+    bm1.push_str("\u{1b}[200~abc\u{1b}[2")
+    assert_paste(decode_stream(mut sm1, bm1, 10), bm1.view_of(), b"abc")
+    bm1.push_str("\u{1b}[=48;25;80;0;0t")
+    assert decode_report_stream(mut sm1, bm1, 20) is .Resize
+    bm1.push_str("x\u{1b}[201~")
+    let f1 = decode_stream(mut sm1, bm1, 30)
+    match f1 {
+        .Paste { span } => assert sm1.cursor.last_span == span && std.bytes.eq(bm1.view_span(span), b"\x1b[2"),
+        _ => assert false,
+    }
+    bm1.push_str("\u{1b}[=48;30;90;0;0t")
+    assert_paste(decode_report_stream(mut sm1, bm1, 40), bm1.view_of(), b"x")
+    assert sm1.cursor.paste_flags == PASTE_END && (sm1.cursor.mode is .Key)
+    assert decode_report_stream(mut sm1, bm1, 40) == .Resize { cols: 90, rows: 30, width: 0, height: 0, inband: false }
+
+    // Multi-segment mismatch interrupted by another host report mid-flush preserves every byte and last_span.
+    let sm2 = InputStream.with_options(Decoder.Options { streaming_paste: true })
+    let bm2 = std.bytes.Bytes.with_capacity(160)
+    bm2.push_str("\u{1b}[200~a\u{1b}[2")
+    assert_paste(decode_stream(mut sm2, bm2, 10), bm2.view_of(), b"a")
+    bm2.push_str("\u{1b}[=48;25;80;0;0t")
+    assert decode_report_stream(mut sm2, bm2, 20) is .Resize
+    bm2.push_str("0")
+    assert decode_stream(mut sm2, bm2, 25) == .None
+    bm2.push_str("\u{1b}[=48;26;81;0;0t")
+    assert decode_report_stream(mut sm2, bm2, 30) is .Resize
+    bm2.push_str("x\u{1b}[201~")
+    let mf1 = decode_stream(mut sm2, bm2, 35)
+    match mf1 {
+        .Paste { span } => assert sm2.cursor.last_span == span && std.bytes.eq(bm2.view_span(span), b"\x1b[2"),
+        _ => assert false,
+    }
+    bm2.push_str("\u{1b}[=48;27;82;0;0t")
+    let mf2 = decode_report_stream(mut sm2, bm2, 40)
+    match mf2 {
+        .Paste { span } => assert sm2.cursor.last_span == span && std.bytes.eq(bm2.view_span(span), b"0"),
+        _ => assert false,
+    }
+    assert_paste(decode_report_stream(mut sm2, bm2, 40), bm2.view_of(), b"x")
+    assert sm2.cursor.paste_flags == PASTE_END && (sm2.cursor.mode is .Key)
+    assert decode_report_stream(mut sm2, bm2, 40) == .Resize { cols: 82, rows: 27, width: 0, height: 0, inband: false }
+}
+
+test "queued Kitty text preserves deadlines, trusted boundaries, and promotable-string expiry" {
+    // 1. Raw reads refresh observed and deadline on queued scalar return so a later trusted resize stays aligned.
+    let sq = InputStream.with_options(Decoder.Options { streaming_paste: true })
+    let bq = std.bytes.Bytes.with_capacity(64)
+    bq.push_str("\u{1b}[97;1;104:105u")
+    assert decode_stream(mut sq, bq, 10) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    bq.push_str("\u{1b}[200~hi")
+    assert decode_stream(mut sq, bq, 20) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert sq.observed == bq.len()
+    bq.push_str("\u{1b}[=48;24;80;0;0t")
+    assert_paste(decode_report_stream(mut sq, bq, 30), bq.view_of(), b"hi")
+    assert decode_report_stream(mut sq, bq, 30) == .Resize { cols: 80, rows: 24, width: 0, height: 0, inband: false }
+
+    let scq = Screen.new(Look { theme: .Dark, depth: .C256 }, 40, 12)
+    scq.keys.options = Decoder.Options { streaming_paste: true }
+    scq.keys_from_start()
+    assert scq.read_event_at(b"\x1b[97;1;104:105u", 10) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    scq.keys_from_start()
+    assert scq.read_event_at(b"\x1b[200~hi", 20) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    scq.keys_from_start()
+    scq.fresh_report = true
+    assert_paste(scq.read_event_at(b"\x1b[=48;24;80;0;0t", 30), scq.rx.view_of(), b"hi")
+    assert scq.read_event_at(b"", 30) == .Resize { cols: 80, rows: 24, width: 0, height: 0, inband: false }
+
+    // 2. Refreshing deadline on newly appended Escape prefix avoids flushing Alt+[ prematurely.
+    let sqd = input_stream()
+    let bqd = std.bytes.Bytes.with_capacity(64)
+    bqd.push_str("\u{1b}[97;1;104:105u\u{1b}")
+    assert decode_stream(mut sqd, bqd, 10) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    assert sqd.deadline == 10 + ESC_TIMEOUT_NS
+    bqd.push_byte('[')
+    assert decode_stream(mut sqd, bqd, 30_000_000) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert sqd.deadline == 30_000_000 + ESC_TIMEOUT_NS
+    assert decode_stream(mut sqd, bqd, 30_000_000) == .None
+    bqd.push_byte('A')
+    assert decode_stream(mut sqd, bqd, 30_000_010) == ti_key(KEY_UP, 0)
+
+    let scqd = Screen.new(Look { theme: .Dark, depth: .C256 }, 40, 12)
+    scqd.keys_from_start()
+    assert scqd.read_event_at(b"\x1b[97;1;104:105u\x1b", 10) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    scqd.keys_from_start()
+    assert scqd.read_event_at(b"[", 30_000_000) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert scqd.read_event_at(b"", 30_000_000) == .None
+    scqd.keys_from_start()
+    assert scqd.read_event_at(b"A", 30_000_010) == ti_key(KEY_UP, 0)
+
+    // 3. Trusted reads returning a queued scalar preserve both observed and deadline unchanged.
+    let sqt = input_stream()
+    let bqt = std.bytes.Bytes.with_capacity(64)
+    bqt.push_str("\u{1b}[97;1;104:105u\u{1b}")
+    assert decode_stream(mut sqt, bqt, 10) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    let obs_t0 = sqt.observed
+    let due_t0 = sqt.deadline
+    assert due_t0 == 10 + ESC_TIMEOUT_NS
+    bqt.push_str("\u{1b}[=48;24;80;0;0t")
+    assert decode_report_stream(mut sqt, bqt, 30_000_000) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert sqt.observed == obs_t0 && sqt.deadline == due_t0
+    assert decode_report_stream(mut sqt, bqt, 30_000_000) == ti_key(KEY_ESCAPE, 0)
+    assert decode_report_stream(mut sqt, bqt, 30_000_000) == .Resize { cols: 80, rows: 24, width: 0, height: 0, inband: false }
+
+    let scqt = Screen.new(Look { theme: .Dark, depth: .C256 }, 40, 12)
+    scqt.keys_from_start()
+    assert scqt.read_event_at(b"\x1b[97;1;104:105u\x1b", 10) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    let sc_due0 = scqt.esc_due
+    assert sc_due0 == 10 + ESC_TIMEOUT_NS
+    scqt.keys_from_start()
+    scqt.fresh_report = true
+    assert scqt.read_event_at(b"\x1b[=48;24;80;0;0t", 30_000_000) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert scqt.esc_due == sc_due0
+    assert scqt.read_event_at(b"", 30_000_000) == ti_key(KEY_ESCAPE, 0)
+    assert scqt.read_event_at(b"", 30_000_000) == .Resize { cols: 80, rows: 24, width: 0, height: 0, inband: false }
+
+    // 4. Overdue promotable string prefix (ESC ] 1) behind 1 or 2 queued Kitty scalars promotes and expires
+    //    rather than swallowing a newly appended key 'Z' into a fresh UnknownOsc (InputStream & Screen).
+    let t_exp = 10 + ESC_TIMEOUT_NS + REPLY_TIMEOUT_NS + 1
+    let sp1 = input_stream()
+    let bp1 = std.bytes.Bytes.with_capacity(64)
+    bp1.push_str("\u{1b}[97;1;104:105u\u{1b}]1")
+    assert decode_stream(mut sp1, bp1, 10) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    bp1.push_byte('Z')
+    assert decode_stream(mut sp1, bp1, t_exp) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sp1, bp1, t_exp) == ti_typed('Z', 0)
+
+    let sp2 = input_stream()
+    let bp2 = std.bytes.Bytes.with_capacity(64)
+    bp2.push_str("\u{1b}[97;1;104:105:106u\u{1b}]1")
+    assert decode_stream(mut sp2, bp2, 10) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    bp2.push_byte('Z')
+    assert decode_stream(mut sp2, bp2, t_exp) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sp2, bp2, t_exp) == .Key { code: 106, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sp2, bp2, t_exp) == ti_typed('Z', 0)
+
+    let scp = Screen.new(Look { theme: .Dark, depth: .C256 }, 40, 12)
+    scp.keys_from_start()
+    assert scp.read_event_at(b"\x1b[97;1;104:105:106u\x1b]1", 10) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    scp.keys_from_start()
+    assert scp.read_event_at(b"Z", t_exp) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert scp.read_event_at(b"", t_exp) == .Key { code: 106, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert scp.read_event_at(b"", t_exp) == ti_typed('Z', 0)
+
+    // 5. Same overdue promotion for DCS (ESC P 1) across 1 and 2 queued scalars.
+    let sd1 = input_stream()
+    let bd1 = std.bytes.Bytes.with_capacity(64)
+    bd1.push_str("\u{1b}[97;1;104:105u\u{1b}P1")
+    assert decode_stream(mut sd1, bd1, 10) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    bd1.push_byte('Z')
+    assert decode_stream(mut sd1, bd1, t_exp) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sd1, bd1, t_exp) == ti_typed('Z', 0)
+
+    let sd2 = input_stream()
+    let bd2 = std.bytes.Bytes.with_capacity(64)
+    bd2.push_str("\u{1b}[97;1;104:105:106u\u{1b}P1")
+    assert decode_stream(mut sd2, bd2, 10) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    bd2.push_byte('Z')
+    assert decode_stream(mut sd2, bd2, t_exp) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sd2, bd2, t_exp) == .Key { code: 106, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sd2, bd2, t_exp) == ti_typed('Z', 0)
+
+    // 6. Mid-window bytes (100 ms, before 275 ms expiry) arriving during queued Kitty drain are
+    //    scanned as string payload so expiry at 280 ms discards them (OSC & DCS, including embedded ESC[200~).
+    let t_mid: u64 = 100_000_000
+    let t_late: u64 = 280_000_000
+    let sm_osc = input_stream()
+    let bm_osc = std.bytes.Bytes.with_capacity(64)
+    bm_osc.push_str("\u{1b}[97;1;104:105:106u\u{1b}]1")
+    assert decode_stream(mut sm_osc, bm_osc, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    bm_osc.push_str("q\u{1b}[200~")
+    assert decode_stream(mut sm_osc, bm_osc, t_mid) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    bm_osc.push_byte('Z')
+    assert decode_stream(mut sm_osc, bm_osc, t_late) == .Key { code: 106, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sm_osc, bm_osc, t_late) == ti_typed('Z', 0)
+
+    let sm_dcs = input_stream()
+    let bm_dcs = std.bytes.Bytes.with_capacity(64)
+    bm_dcs.push_str("\u{1b}[97;1;104:105:106u\u{1b}P1")
+    assert decode_stream(mut sm_dcs, bm_dcs, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    bm_dcs.push_str("q\u{1b}[200~")
+    assert decode_stream(mut sm_dcs, bm_dcs, t_mid) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    bm_dcs.push_byte('Z')
+    assert decode_stream(mut sm_dcs, bm_dcs, t_late) == .Key { code: 106, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sm_dcs, bm_dcs, t_late) == ti_typed('Z', 0)
+
+    // 7. Completed reply (BEL, ST, or ETX with saved ESC) arriving mid-window during queued drain is
+    //    NOT expired at t_late and never leaks its terminator as a phantom key (including under trusted resize).
+    let sm_bel = input_stream()
+    let bm_bel = std.bytes.Bytes.with_capacity(64)
+    bm_bel.push_str("\u{1b}[97;1;104:105:106u\u{1b}]1")
+    assert decode_stream(mut sm_bel, bm_bel, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    bm_bel.push_str("x\u{07}")
+    assert decode_stream(mut sm_bel, bm_bel, t_mid) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sm_bel, bm_bel, t_late) == .Key { code: 106, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert (decode_stream(mut sm_bel, bm_bel, t_late) is .Unknown) && sm_bel.cursor.last_raw_protocol == .Some(.Osc)
+    assert decode_stream(mut sm_bel, bm_bel, t_late) == .None
+
+    let sm_st = input_stream()
+    let bm_st = std.bytes.Bytes.with_capacity(64)
+    bm_st.push_str("\u{1b}[97;1;104:105:106u\u{1b}P1")
+    assert decode_stream(mut sm_st, bm_st, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    bm_st.push_str("x\u{1b}\\")
+    assert decode_stream(mut sm_st, bm_st, t_mid) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sm_st, bm_st, t_late) == .Key { code: 106, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert (decode_stream(mut sm_st, bm_st, t_late) is .Unknown) && sm_st.cursor.last_raw_protocol == .Some(.Dcs)
+    assert decode_stream(mut sm_st, bm_st, t_late) == .None
+
+    let sm_etx = input_stream()
+    let bm_etx = std.bytes.Bytes.with_capacity(64)
+    bm_etx.push_str("\u{1b}[97;1;104:105:106u\u{1b}\u{1b}]1")
+    assert decode_stream(mut sm_etx, bm_etx, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    bm_etx.push_str("1;x\u{03}A")
+    assert decode_stream(mut sm_etx, bm_etx, t_mid) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sm_etx, bm_etx, t_late) == .Key { code: 106, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sm_etx, bm_etx, t_late) == ti_typed('c', MOD_CTRL)
+    assert decode_stream(mut sm_etx, bm_etx, t_late) == ti_typed('A', MOD_ALT)
+
+    // Trusted host resize arriving after a completed reply during queued drain delivers reply before Resize.
+    let sm_tr = input_stream()
+    let bm_tr = std.bytes.Bytes.with_capacity(96)
+    bm_tr.push_str("\u{1b}[97;1;104:105:106u\u{1b}]1")
+    assert decode_stream(mut sm_tr, bm_tr, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    bm_tr.push_str("x\u{07}")
+    assert decode_stream(mut sm_tr, bm_tr, t_mid) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    bm_tr.push_str("\u{1b}[=48;24;80;0;0t")
+    assert decode_report_stream(mut sm_tr, bm_tr, t_mid + 10) == .Key { code: 106, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert (decode_report_stream(mut sm_tr, bm_tr, t_mid + 10) is .Unknown) && sm_tr.cursor.last_raw_protocol == .Some(.Osc)
+    assert decode_report_stream(mut sm_tr, bm_tr, t_mid + 10) == .Resize { cols: 80, rows: 24, width: 0, height: 0, inband: false }
+
+    // 8. Newly committed OSC / DCS string arriving at t=10ms (before ESC timeout) anchors its 250ms
+    //    deadline at 10ms so expiry at 280ms discards the string and preserves newly appended 'Z'.
+    let t_early: u64 = 10_000_000
+    let sc_osc = input_stream()
+    let bc_osc = std.bytes.Bytes.with_capacity(64)
+    bc_osc.push_str("\u{1b}[97;1;104:105:106u\u{1b}]1")
+    assert decode_stream(mut sc_osc, bc_osc, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    bc_osc.push_str("1;x")
+    assert decode_stream(mut sc_osc, bc_osc, t_early) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert sc_osc.deadline == t_early + REPLY_TIMEOUT_NS
+    bc_osc.push_byte('Z')
+    assert decode_stream(mut sc_osc, bc_osc, t_late) == .Key { code: 106, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sc_osc, bc_osc, t_late) == ti_typed('Z', 0)
+
+    let sc_dcs = input_stream()
+    let bc_dcs = std.bytes.Bytes.with_capacity(64)
+    bc_dcs.push_str("\u{1b}[97;1;104:105:106u\u{1b}P1")
+    assert decode_stream(mut sc_dcs, bc_dcs, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    bc_dcs.push_str("+r00")
+    assert decode_stream(mut sc_dcs, bc_dcs, t_early) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert sc_dcs.deadline == t_early + REPLY_TIMEOUT_NS
+    bc_dcs.push_byte('Z')
+    assert decode_stream(mut sc_dcs, bc_dcs, t_late) == .Key { code: 106, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sc_dcs, bc_dcs, t_late) == ti_typed('Z', 0)
+
+    // 9. Speculative string scanner counts 129-byte ESC+x overflow identically to ti_string.
+    let s_ov = input_stream()
+    let b_ov = std.bytes.Bytes.with_capacity(200)
+    b_ov.push_str("\u{1b}[97;1;104:105:106u\u{1b}]1")
+    assert decode_stream(mut s_ov, b_ov, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    for _i in 0..124 { b_ov.push_byte('a') }
+    b_ov.push_str("\u{1b}x")
+    assert decode_stream(mut s_ov, b_ov, t_mid) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert s_ov.cursor.overflow && s_ov.cursor.discarded_count == 1
+
+    // 10. Committed trailing OSC / DCS in the SAME initial read as a multi-scalar Kitty key anchors its
+    //     250ms deadline immediately so expiry at 280ms does not swallow a later paste opener or key.
+    let s_same_osc = input_stream()
+    let b_same_osc = std.bytes.Bytes.with_capacity(64)
+    b_same_osc.push_str("\u{1b}[97;1;104:105u\u{1b}]11;x")
+    assert decode_stream(mut s_same_osc, b_same_osc, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    assert s_same_osc.deadline == REPLY_TIMEOUT_NS
+    b_same_osc.push_str("\u{1b}[200~hi\u{1b}[201~")
+    assert decode_stream(mut s_same_osc, b_same_osc, t_late) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert_paste(decode_stream(mut s_same_osc, b_same_osc, t_late), b_same_osc.view_of(), b"hi")
+
+    let s_same_dcs = input_stream()
+    let b_same_dcs = std.bytes.Bytes.with_capacity(64)
+    b_same_dcs.push_str("\u{1b}[97;1;104:105u\u{1b}P1+r00")
+    assert decode_stream(mut s_same_dcs, b_same_dcs, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    assert s_same_dcs.deadline == REPLY_TIMEOUT_NS
+    b_same_dcs.push_byte('Z')
+    assert decode_stream(mut s_same_dcs, b_same_dcs, t_late) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut s_same_dcs, b_same_dcs, t_late) == ti_typed('Z', 0)
+
+    // 11. ResetMode.KeepPendingReply preserves string_ready on buffered BEL/ST across expiry and trusted resize.
+    let sr_bel = input_stream()
+    let br_bel = std.bytes.Bytes.with_capacity(64)
+    br_bel.push_str("\u{1b}[97;1;104:105:106u\u{1b}]1")
+    assert decode_stream(mut sr_bel, br_bel, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    br_bel.push_str("x\u{07}")
+    assert decode_stream(mut sr_bel, br_bel, t_mid) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    sr_bel.reset(.KeepPendingReply)
+    assert (decode_stream(mut sr_bel, br_bel, t_late) is .Unknown) && sr_bel.cursor.last_raw_protocol == .Some(.Osc)
+    assert decode_stream(mut sr_bel, br_bel, t_late) == .None
+
+    let sr_st = input_stream()
+    let br_st = std.bytes.Bytes.with_capacity(96)
+    br_st.push_str("\u{1b}[97;1;104:105:106u\u{1b}P1")
+    assert decode_stream(mut sr_st, br_st, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    br_st.push_str("x\u{1b}\\")
+    assert decode_stream(mut sr_st, br_st, t_mid) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    sr_st.reset(.KeepPendingReply)
+    br_st.push_str("\u{1b}[=48;24;80;0;0t")
+    assert (decode_report_stream(mut sr_st, br_st, t_mid + 10) is .Unknown) && sr_st.cursor.last_raw_protocol == .Some(.Dcs)
+    assert decode_report_stream(mut sr_st, br_st, t_mid + 10) == .Resize { cols: 80, rows: 24, width: 0, height: 0, inband: false }
+
+    // 12. Dropping buffered bytes clears a stale string_ready latch in ti_clamp so expiry recovers cleanly.
+    let sr_drop = input_stream()
+    let br_drop = std.bytes.Bytes.with_capacity(64)
+    br_drop.push_str("\u{1b}[97;1;104:105:106u\u{1b}]1")
+    assert decode_stream(mut sr_drop, br_drop, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    br_drop.push_str("x\u{07}")
+    assert decode_stream(mut sr_drop, br_drop, t_mid) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut sr_drop, br_drop, t_mid) == .Key { code: 106, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert sr_drop.cursor.string_ready
+    // Caller drops buffer without reset; decoding past the deadline clamps, expires, and decodes 'Z'.
+    assert next_event_at(b"Z", mut sr_drop.cursor, false, t_late) == .None
+    assert !sr_drop.cursor.string_ready && (sr_drop.cursor.mode is .Key)
+    sr_drop.cursor.at = 0
+    assert next_event_at(b"Z", mut sr_drop.cursor, false, t_late) == ti_typed('Z', 0)
+
+    // 13. Consecutive expiring OSC strings across multiple queued Kitty text reads both expire on schedule.
+    let s_ce = input_stream()
+    let b_ce = std.bytes.Bytes.with_capacity(64)
+    b_ce.push_str("\u{1b}[97;1;104:105:106u\u{1b}]11;x")
+    assert decode_stream(mut s_ce, b_ce, 0) == .Key { code: 104, mods: 0, kind: KEY_PRESS, key: 97, us_key: .None }
+    b_ce.push_str("\u{1b}]11;y")
+    assert decode_stream(mut s_ce, b_ce, 280_000_000) == .Key { code: 105, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert s_ce.deadline == 280_000_000 + REPLY_TIMEOUT_NS
+    b_ce.push_byte('Z')
+    assert decode_stream(mut s_ce, b_ce, 560_000_000) == .Key { code: 106, mods: 0, kind: KEY_PRESS, key: 0, us_key: .None }
+    assert decode_stream(mut s_ce, b_ce, 560_000_000) == ti_typed('Z', 0)
+}
+
+test "terminal reply framing owns payloads, validates XTGETTCAP Tc, and counts ETX overflow" {
+    assert unknown_then_key("\u{1b}P1+r4d73=2570312573\u{1b}\\")
+    assert unknown_then_key("\u{1b}P1+r4D73=2570312573\u{1b}\\")
+    assert unknown_then_key("\u{1b}Pforeign\u{1b}\\")
+    assert unknown_then_key("\u{1b}]99;i=opentui-notifications:p=?;p=title,body\u{1b}\\")
+    assert unknown_then_key("\u{1b}]1337;Capabilities=T2NoH\u{1b}\\")
+    assert unknown_then_key("\u{1b}]7501;?\u{1b}\\")
+    assert unknown_then_key("\u{1b}_Gi=31337;OK\u{1b}\\")
+
+    let tc_ok = decode_all(b"\x1bP1+r5463=382f382f38\x1b\\")
+    assert tc_ok.len() == 1 && tc_ok[0] == .Truecolor
+    let tc_empty = decode_all(b"\x1bP1+r5463\x1b\\")
+    assert tc_empty.len() == 1 && tc_empty[0] == .Truecolor
+    let tc_eq_empty = decode_all(b"\x1bP1+r5463=\x1b\\")
+    assert tc_eq_empty.len() == 1 && (tc_eq_empty[0] is .Unknown)
+    let tc_bad = decode_all(b"\x1bP1+r5463=nothex\x1b\\")
+    assert tc_bad.len() == 1 && (tc_bad[0] is .Unknown)
+    let tc_odd = decode_all(b"\x1bP1+r5463=F\x1b\\")
+    assert tc_odd.len() == 1 && (tc_odd[0] is .Unknown)
+
+    // EOF-truncated CSI emits Unknown; unterminated OSC enters String and expires at REPLY_TIMEOUT_NS.
+    let eof_csi = decode_all(b"\x1b[27;5;")
+    assert eof_csi.len() == 1 && (eof_csi[0] is .Unknown)
+    let d_osc_eof = decoder()
+    assert next_event_at(b"\x1b]52;c", mut d_osc_eof, true, 10) == .None
+    assert d_osc_eof.mode is .String
+    decoder_expire(mut d_osc_eof, 10 + REPLY_TIMEOUT_NS)
+    assert d_osc_eof.mode is .Key
+
+    // >128-byte OSC aborted by ETX counts as overflow identically in one read or split before ETX.
+    let short_etx = std.bytes.Bytes.with_capacity(32)
+    short_etx.push_str("\u{1b}]11;abc\u{03}")
+    let d_se = decoder()
+    assert next_event(short_etx.view_of(), mut d_se, true) == ti_typed('c', MOD_CTRL)
+    assert d_se.discarded_count == 0
+
+    let big_one = std.bytes.Bytes.with_capacity(160)
+    big_one.push_str("\u{1b}]11;")
+    for _i in 0..135 { big_one.push_byte('a') }
+    big_one.push_byte(3)
+    let d_bo = decoder()
+    assert next_event(big_one.view_of(), mut d_bo, true) == ti_typed('c', MOD_CTRL)
+    assert d_bo.discarded_count == 1
+
+    let big_sp = std.bytes.Bytes.with_capacity(160)
+    big_sp.push_str("\u{1b}]11;")
+    for _i in 0..135 { big_sp.push_byte('a') }
+    let d_bs = decoder()
+    assert next_event_at(big_sp.view_of(), mut d_bs, false, 0) == .None
+    big_sp.push_byte(3)
+    assert next_event_at(big_sp.view_of(), mut d_bs, false, 0) == ti_typed('c', MOD_CTRL)
+    assert d_bs.discarded_count == 1
+}
+
+test "Decoder.needs_compact, TI_SPAN_MAX boundaries, resumed clearing, and deferred ETX deadline" {
+    let d = decoder()
+    assert !d.needs_compact()
+    d.at = TI_SPAN_MAX - TI_CSI_MAX
+    assert !d.needs_compact()
+    d.at = TI_SPAN_MAX - TI_CSI_MAX + 1
+    assert d.needs_compact()
+
+    // Non-Key modes allow up to TI_SPAN_MAX before requiring compaction.
+    d.mode = .Paste { body: TI_SPAN_MAX, deadline: 0, seen: TI_SPAN_MAX }
+    d.at = TI_SPAN_MAX
+    assert !d.needs_compact()
+    d.at = TI_SPAN_MAX + 1
+    assert d.needs_compact()
+
+    // Held paste segment resume offset past TI_SPAN_MAX also requires compaction.
+    d.at = 0
+    d.paste_seg_n = 1
+    d.paste_resume_at = TI_SPAN_MAX
+    assert !d.needs_compact()
+    d.paste_resume_at = TI_SPAN_MAX + 1
+    assert d.needs_compact()
+
+    // Clamping to a short buffer clears out-of-range offsets before needs_compact; blocked report_needs_compact clears resumed on early None.
+    let s = input_stream()
+    s.cursor.at = TI_SPAN_MAX + 10
+    s.cursor.resumed = true
+    assert decode(mut s, b"A", 0) == .None
+    assert !s.cursor.resumed && s.cursor.at == 1
+
+    let s_nc = input_stream()
+    s_nc.cursor.report_needs_compact = true
+    s_nc.observed = TI_SPAN_MAX + 1
+    s_nc.cursor.resumed = true
+    assert decode(mut s_nc, b"A", 0) == .None
+    assert !s_nc.cursor.resumed && s_nc.cursor.needs_compact() && s_nc.cursor.at == 0
+
+    // ti_string_etx past TI_SPAN_MAX clears string_ready (so expiry remains active) AND delivers Ctrl+C
+    // independently of any saved ESC prefix even if the string expires before retry.
+    let d_etx = decoder()
+    d_etx.saved[0] = 27
+    d_etx.saved_len = 1
+    d_etx.string_ready = true
+    d_etx.mode = .String { kind: .UnknownOsc, deadline: 100 + REPLY_TIMEOUT_NS }
+    assert ti_string_etx(mut d_etx, 0, TI_SPAN_MAX + 1) == .None
+    assert !d_etx.string_ready
+    match d_etx.mode {
+        .String { kind: _, deadline } => assert deadline == 100 + REPLY_TIMEOUT_NS,
+        _ => assert false,
+    }
+    assert d_etx.at == TI_SPAN_MAX + 1 && d_etx.scan == TI_SPAN_MAX + 1 && d_etx.discarded_count == 1
+    assert d_etx.needs_compact()
+    // Simulate compaction to offset 0 followed by retry past the original deadline.
+    d_etx.at = 0
+    d_etx.scan = 0
+    assert next_event_at(b"\x03A", mut d_etx, false, 100 + REPLY_TIMEOUT_NS) == ti_typed('c', MOD_CTRL)
+    assert d_etx.last_span == span_of(0, 1) && d_etx.last_raw_protocol == .None
+    assert next_event_at(b"\x03A", mut d_etx, false, 100 + REPLY_TIMEOUT_NS) == ti_typed('A', MOD_ALT)
+
+    // Blocked report boundary sets report_needs_compact and exposes it via needs_compact().
+    let d_rep = decoder()
+    d_rep.report_needs_compact = true
+    assert d_rep.needs_compact()
+    let b_rep = std.bytes.Bytes.with_capacity(8)
+    decoder_compact(mut d_rep, mut b_rep)
+    assert !d_rep.needs_compact()
+}

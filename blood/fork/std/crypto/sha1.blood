@@ -1,0 +1,553 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// FIPS 180-4 SHA-1 for legacy formats that still name it: git index trailers, the RFC 6455
+/// WebSocket accept key, and BitTorrent infohash and piece verification. SHA-1 is broken for
+/// collision resistance, so never use it to authenticate data; use `sha256` or `Sha256` for that.
+/// Zero heap allocations. Block compression runs on x86-64 SHA-NI or ARMv8 `FEAT_SHA1`
+/// instructions through `try_crypto_sha1_blocks` when the target has them (keeping the message schedule in vector
+/// registers with no stack schedule to wipe), and otherwise in pure Blood: when two or more blocks
+/// remain, an 8-lane SIMD schedule expands two blocks' `W + K` interleaved with the first block's
+/// rounds off the scalar ALU critical path; single blocks run a 16-word rolling schedule. Schedule
+/// buffers, chaining state, and partial block are zeroed before return (`Sha1.wipe`, also run
+/// automatically by `finish`, `finish_into_wipe`, `finish_into` on its fork, `sha1`, and
+/// `sha1_into`). Tests: `sha1_tests.blood`, `sha1_hw_tests.blood`.
+namespace std.crypto;
+
+priv fn sha1_blocks_hw_raw(mut state: [u32], blocks: [u8]) -> bool = @intrinsic("try_crypto_sha1_blocks");
+
+/// Compresses the `blocks.len / 64` complete 64-byte blocks of `blocks` into the 5-word chaining
+/// state `state` with x86-64 SHA-NI (cached CPUID probe on Linux/macOS/Windows via
+/// `@__blood_cpuid_shani`, unless disabled or under `SimdIsa.Generic` / `monotonic_contracts`) or
+/// ARMv8 `FEAT_SHA1` (direct on Apple ARM64 `NeonCrypto`, a cached `AT_HWCAP` `HWCAP_SHA1` probe on
+/// AArch64 Linux) and answers `true`. Answers `false` without touching `state` everywhere else
+/// (Wasm32, Windows ARM64, CPUs without the feature, disabled builds, and the BIR VM), so the caller
+/// runs [[sha1_compress_soft]] or the rolling single-block path. The message
+/// schedule stays in vector registers, so there is no stack schedule to wipe. Wrapped so callers
+/// can pass `mut` on a `[u32; 5]` through array-to-slice coercion.
+priv fn sha1_compress_hw(mut state: [u32], blocks: [u8]) -> bool {
+    sha1_blocks_hw_raw(mut state, blocks)
+}
+priv const SHA1_IV: [u32; 5] = [0x67452301u32, 0xEFCDAB89u32, 0x98BADCFEu32, 0x10325476u32, 0xC3D2E1F0u32]
+
+@inline @overflow(wrap)
+priv fn load8_pair(win: [u8], off: u64) -> simd<u32, 8> {
+    let lo = std.simd.u32x4.load(win, off)
+    let hi = std.simd.u32x4.load(win, off + 64)
+    let v = std.simd.u32x8.from_array([
+        std.simd.u32x4.lane(lo, 0), std.simd.u32x4.lane(lo, 1), std.simd.u32x4.lane(lo, 2), std.simd.u32x4.lane(lo, 3),
+        std.simd.u32x4.lane(hi, 0), std.simd.u32x4.lane(hi, 1), std.simd.u32x4.lane(hi, 2), std.simd.u32x4.lane(hi, 3),
+    ])
+    ((v >> std.simd.u32x8.splat(24u32)) | (v << std.simd.u32x8.splat(24u32)))
+        | ((v & std.simd.u32x8.splat(0x00FF_0000u32)) >> std.simd.u32x8.splat(8u32))
+        | ((v & std.simd.u32x8.splat(0x0000_FF00u32)) << std.simd.u32x8.splat(8u32))
+}
+
+@inline @overflow(wrap)
+priv fn align2_8(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        std.simd.u32x8.lane(a, 2), std.simd.u32x8.lane(a, 3), std.simd.u32x8.lane(b, 0), std.simd.u32x8.lane(b, 1),
+        std.simd.u32x8.lane(a, 6), std.simd.u32x8.lane(a, 7), std.simd.u32x8.lane(b, 4), std.simd.u32x8.lane(b, 5),
+    ])
+}
+
+@inline @overflow(wrap)
+priv fn sched16_8(w0: simd<u32, 8>, w1: simd<u32, 8>, w2: simd<u32, 8>, w3: simd<u32, 8>) -> simd<u32, 8> {
+    let wm3 = std.simd.u32x8.from_array([
+        std.simd.u32x8.lane(w3, 1), std.simd.u32x8.lane(w3, 2), std.simd.u32x8.lane(w3, 3), 0u32,
+        std.simd.u32x8.lane(w3, 5), std.simd.u32x8.lane(w3, 6), std.simd.u32x8.lane(w3, 7), 0u32,
+    ])
+    let t = std.simd.u32x8.rotate_left(w0 ^ align2_8(w0, w1) ^ w2 ^ wm3, 1u32)
+    let t1 = std.simd.u32x8.rotate_left(t, 1u32)
+    t ^ std.simd.u32x8.from_array([0u32, 0u32, 0u32, std.simd.u32x8.lane(t1, 0), 0u32, 0u32, 0u32, std.simd.u32x8.lane(t1, 4)])
+}
+
+@inline @overflow(wrap)
+priv fn sched32_8(w0: simd<u32, 8>, w1: simd<u32, 8>, w4: simd<u32, 8>, w6: simd<u32, 8>, w7: simd<u32, 8>) -> simd<u32, 8> {
+    std.simd.u32x8.rotate_left(w0 ^ w1 ^ w4 ^ align2_8(w6, w7), 2u32)
+}
+
+@inline @overflow(wrap)
+priv fn store8_pair(v: simd<u32, 8>, mut wk0: [u32; 80], mut wk1: [u32; 80], off: u64) {
+    let lo = std.simd.u32x4.from_array([
+        std.simd.u32x8.lane(v, 0), std.simd.u32x8.lane(v, 1), std.simd.u32x8.lane(v, 2), std.simd.u32x8.lane(v, 3),
+    ])
+    let hi = std.simd.u32x4.from_array([
+        std.simd.u32x8.lane(v, 4), std.simd.u32x8.lane(v, 5), std.simd.u32x8.lane(v, 6), std.simd.u32x8.lane(v, 7),
+    ])
+    std.simd.u32x4.store_slice(lo, mut wk0, off)
+    std.simd.u32x4.store_slice(hi, mut wk1, off)
+}
+
+@inline(always) @overflow(wrap)
+priv fn sha1_r0_4(mut a: u32, mut b: u32, mut c: u32, mut d: u32, mut e: u32, wk: [u32; 80], i: u64) {
+    e = ((e + wk[i]) + (d ^ (b & (c ^ d)))) + a.rotate_left(5u32); b = b.rotate_right(2u32)
+    d = ((d + wk[i + 1]) + (c ^ (a & (b ^ c)))) + e.rotate_left(5u32); a = a.rotate_right(2u32)
+    c = ((c + wk[i + 2]) + (b ^ (e & (a ^ b)))) + d.rotate_left(5u32); e = e.rotate_right(2u32)
+    b = ((b + wk[i + 3]) + (a ^ (d & (e ^ a)))) + c.rotate_left(5u32); d = d.rotate_right(2u32)
+}
+
+@inline(always) @overflow(wrap)
+priv fn sha1_r1_4(mut a: u32, mut b: u32, mut c: u32, mut d: u32, mut e: u32, wk: [u32; 80], i: u64) {
+    e = ((e + wk[i]) + (b ^ c ^ d)) + a.rotate_left(5u32); b = b.rotate_right(2u32)
+    d = ((d + wk[i + 1]) + (a ^ b ^ c)) + e.rotate_left(5u32); a = a.rotate_right(2u32)
+    c = ((c + wk[i + 2]) + (e ^ a ^ b)) + d.rotate_left(5u32); e = e.rotate_right(2u32)
+    b = ((b + wk[i + 3]) + (d ^ e ^ a)) + c.rotate_left(5u32); d = d.rotate_right(2u32)
+}
+
+@inline(always) @overflow(wrap)
+priv fn sha1_r2_4(mut a: u32, mut b: u32, mut c: u32, mut d: u32, mut e: u32, wk: [u32; 80], i: u64) {
+    e = ((e + wk[i]) + ((b & c) | (d & (b | c)))) + a.rotate_left(5u32); b = b.rotate_right(2u32)
+    d = ((d + wk[i + 1]) + ((a & b) | (c & (a | b)))) + e.rotate_left(5u32); a = a.rotate_right(2u32)
+    c = ((c + wk[i + 2]) + ((e & a) | (b & (e | a)))) + d.rotate_left(5u32); e = e.rotate_right(2u32)
+    b = ((b + wk[i + 3]) + ((d & e) | (a & (d | e)))) + c.rotate_left(5u32); d = d.rotate_right(2u32)
+}
+
+@inline(always) @overflow(wrap)
+priv fn sha1_rounds(mut h: [u32; 5], wk: [u32; 80]) {
+    let a: u32 = h[0]; let b: u32 = h[1]; let c: u32 = h[2]; let d: u32 = h[3]; let e: u32 = h[4]
+    sha1_r0_4(mut a, mut b, mut c, mut d, mut e, wk, 0)
+    sha1_r0_4(mut b, mut c, mut d, mut e, mut a, wk, 4)
+    sha1_r0_4(mut c, mut d, mut e, mut a, mut b, wk, 8)
+    sha1_r0_4(mut d, mut e, mut a, mut b, mut c, wk, 12)
+    sha1_r0_4(mut e, mut a, mut b, mut c, mut d, wk, 16)
+    sha1_r1_4(mut a, mut b, mut c, mut d, mut e, wk, 20)
+    sha1_r1_4(mut b, mut c, mut d, mut e, mut a, wk, 24)
+    sha1_r1_4(mut c, mut d, mut e, mut a, mut b, wk, 28)
+    sha1_r1_4(mut d, mut e, mut a, mut b, mut c, wk, 32)
+    sha1_r1_4(mut e, mut a, mut b, mut c, mut d, wk, 36)
+    sha1_r2_4(mut a, mut b, mut c, mut d, mut e, wk, 40)
+    sha1_r2_4(mut b, mut c, mut d, mut e, mut a, wk, 44)
+    sha1_r2_4(mut c, mut d, mut e, mut a, mut b, wk, 48)
+    sha1_r2_4(mut d, mut e, mut a, mut b, mut c, wk, 52)
+    sha1_r2_4(mut e, mut a, mut b, mut c, mut d, wk, 56)
+    sha1_r1_4(mut a, mut b, mut c, mut d, mut e, wk, 60)
+    sha1_r1_4(mut b, mut c, mut d, mut e, mut a, wk, 64)
+    sha1_r1_4(mut c, mut d, mut e, mut a, mut b, wk, 68)
+    sha1_r1_4(mut d, mut e, mut a, mut b, mut c, wk, 72)
+    sha1_r1_4(mut e, mut a, mut b, mut c, mut d, wk, 76)
+    h[0] = h[0] + a; h[1] = h[1] + b; h[2] = h[2] + c; h[3] = h[3] + d; h[4] = h[4] + e
+}
+
+@inline(always) @overflow(wrap)
+priv fn sha1_step_w(mut w: [u32; 16], i: u64) -> u32 {
+    let idx: u64 = i & 15
+    let v: u32 = (w[(i + 13) & 15] ^ w[(i + 8) & 15] ^ w[(i + 2) & 15] ^ w[idx]).rotate_left(1u32)
+    w[idx] = v
+    v
+}
+
+@inline(always) @overflow(wrap)
+priv fn sha1_f0(mut a: u32, mut b: u32, c: u32, d: u32, mut e: u32, x: u32) {
+    e = ((e + x + 0x5A82_7999u32) + (d ^ (b & (c ^ d)))) + a.rotate_left(5u32); b = b.rotate_right(2u32)
+}
+
+@inline(always) @overflow(wrap)
+priv fn sha1_f1(mut a: u32, mut b: u32, c: u32, d: u32, mut e: u32, x: u32) {
+    e = ((e + x + 0x6ED9_EBA1u32) + (b ^ c ^ d)) + a.rotate_left(5u32); b = b.rotate_right(2u32)
+}
+
+@inline(always) @overflow(wrap)
+priv fn sha1_f2(mut a: u32, mut b: u32, c: u32, d: u32, mut e: u32, x: u32) {
+    e = ((e + x + 0x8F1B_BCDCu32) + ((b & c) | (d & (b | c)))) + a.rotate_left(5u32); b = b.rotate_right(2u32)
+}
+
+@inline(always) @overflow(wrap)
+priv fn sha1_f3(mut a: u32, mut b: u32, c: u32, d: u32, mut e: u32, x: u32) {
+    e = ((e + x + 0xCA62_C1D6u32) + (b ^ c ^ d)) + a.rotate_left(5u32); b = b.rotate_right(2u32)
+}
+
+/// Compresses the first 64-byte SHA-1 block of `block` via [[sha1_compress_hw]] when available,
+/// else [[sha1_block_one_soft]].
+@inline
+priv fn sha1_block_one_roll(mut h: [u32; 5], block: [u8]) requires block.len >= 64 {
+    if sha1_compress_hw(mut h, block[0..64]) { return }
+    sha1_block_one_soft(mut h, block)
+}
+
+/// Pure-Blood single-block SHA-1 compression using a compact 16-word rolling schedule, wiping the
+/// schedule before return.
+@overflow(wrap)
+priv fn sha1_block_one_soft(mut h: [u32; 5], block: [u8]) requires block.len >= 64 {
+    let w: [u32; 16] = [
+        std.bytes.load_u32_le(block, 0).swap_bytes(), std.bytes.load_u32_le(block, 4).swap_bytes(), std.bytes.load_u32_le(block, 8).swap_bytes(), std.bytes.load_u32_le(block, 12).swap_bytes(),
+        std.bytes.load_u32_le(block, 16).swap_bytes(), std.bytes.load_u32_le(block, 20).swap_bytes(), std.bytes.load_u32_le(block, 24).swap_bytes(), std.bytes.load_u32_le(block, 28).swap_bytes(),
+        std.bytes.load_u32_le(block, 32).swap_bytes(), std.bytes.load_u32_le(block, 36).swap_bytes(), std.bytes.load_u32_le(block, 40).swap_bytes(), std.bytes.load_u32_le(block, 44).swap_bytes(),
+        std.bytes.load_u32_le(block, 48).swap_bytes(), std.bytes.load_u32_le(block, 52).swap_bytes(), std.bytes.load_u32_le(block, 56).swap_bytes(), std.bytes.load_u32_le(block, 60).swap_bytes(),
+    ]
+    let a: u32 = h[0]; let b: u32 = h[1]; let c: u32 = h[2]; let d: u32 = h[3]; let e: u32 = h[4]
+    sha1_f0(mut a, mut b, c, d, mut e, w[0])
+    sha1_f0(mut e, mut a, b, c, mut d, w[1])
+    sha1_f0(mut d, mut e, a, b, mut c, w[2])
+    sha1_f0(mut c, mut d, e, a, mut b, w[3])
+    sha1_f0(mut b, mut c, d, e, mut a, w[4])
+    sha1_f0(mut a, mut b, c, d, mut e, w[5])
+    sha1_f0(mut e, mut a, b, c, mut d, w[6])
+    sha1_f0(mut d, mut e, a, b, mut c, w[7])
+    sha1_f0(mut c, mut d, e, a, mut b, w[8])
+    sha1_f0(mut b, mut c, d, e, mut a, w[9])
+    sha1_f0(mut a, mut b, c, d, mut e, w[10])
+    sha1_f0(mut e, mut a, b, c, mut d, w[11])
+    sha1_f0(mut d, mut e, a, b, mut c, w[12])
+    sha1_f0(mut c, mut d, e, a, mut b, w[13])
+    sha1_f0(mut b, mut c, d, e, mut a, w[14])
+    sha1_f0(mut a, mut b, c, d, mut e, w[15])
+    sha1_f0(mut e, mut a, b, c, mut d, sha1_step_w(mut w, 16))
+    sha1_f0(mut d, mut e, a, b, mut c, sha1_step_w(mut w, 17))
+    sha1_f0(mut c, mut d, e, a, mut b, sha1_step_w(mut w, 18))
+    sha1_f0(mut b, mut c, d, e, mut a, sha1_step_w(mut w, 19))
+    sha1_f1(mut a, mut b, c, d, mut e, sha1_step_w(mut w, 20))
+    sha1_f1(mut e, mut a, b, c, mut d, sha1_step_w(mut w, 21))
+    sha1_f1(mut d, mut e, a, b, mut c, sha1_step_w(mut w, 22))
+    sha1_f1(mut c, mut d, e, a, mut b, sha1_step_w(mut w, 23))
+    sha1_f1(mut b, mut c, d, e, mut a, sha1_step_w(mut w, 24))
+    sha1_f1(mut a, mut b, c, d, mut e, sha1_step_w(mut w, 25))
+    sha1_f1(mut e, mut a, b, c, mut d, sha1_step_w(mut w, 26))
+    sha1_f1(mut d, mut e, a, b, mut c, sha1_step_w(mut w, 27))
+    sha1_f1(mut c, mut d, e, a, mut b, sha1_step_w(mut w, 28))
+    sha1_f1(mut b, mut c, d, e, mut a, sha1_step_w(mut w, 29))
+    sha1_f1(mut a, mut b, c, d, mut e, sha1_step_w(mut w, 30))
+    sha1_f1(mut e, mut a, b, c, mut d, sha1_step_w(mut w, 31))
+    sha1_f1(mut d, mut e, a, b, mut c, sha1_step_w(mut w, 32))
+    sha1_f1(mut c, mut d, e, a, mut b, sha1_step_w(mut w, 33))
+    sha1_f1(mut b, mut c, d, e, mut a, sha1_step_w(mut w, 34))
+    sha1_f1(mut a, mut b, c, d, mut e, sha1_step_w(mut w, 35))
+    sha1_f1(mut e, mut a, b, c, mut d, sha1_step_w(mut w, 36))
+    sha1_f1(mut d, mut e, a, b, mut c, sha1_step_w(mut w, 37))
+    sha1_f1(mut c, mut d, e, a, mut b, sha1_step_w(mut w, 38))
+    sha1_f1(mut b, mut c, d, e, mut a, sha1_step_w(mut w, 39))
+    sha1_f2(mut a, mut b, c, d, mut e, sha1_step_w(mut w, 40))
+    sha1_f2(mut e, mut a, b, c, mut d, sha1_step_w(mut w, 41))
+    sha1_f2(mut d, mut e, a, b, mut c, sha1_step_w(mut w, 42))
+    sha1_f2(mut c, mut d, e, a, mut b, sha1_step_w(mut w, 43))
+    sha1_f2(mut b, mut c, d, e, mut a, sha1_step_w(mut w, 44))
+    sha1_f2(mut a, mut b, c, d, mut e, sha1_step_w(mut w, 45))
+    sha1_f2(mut e, mut a, b, c, mut d, sha1_step_w(mut w, 46))
+    sha1_f2(mut d, mut e, a, b, mut c, sha1_step_w(mut w, 47))
+    sha1_f2(mut c, mut d, e, a, mut b, sha1_step_w(mut w, 48))
+    sha1_f2(mut b, mut c, d, e, mut a, sha1_step_w(mut w, 49))
+    sha1_f2(mut a, mut b, c, d, mut e, sha1_step_w(mut w, 50))
+    sha1_f2(mut e, mut a, b, c, mut d, sha1_step_w(mut w, 51))
+    sha1_f2(mut d, mut e, a, b, mut c, sha1_step_w(mut w, 52))
+    sha1_f2(mut c, mut d, e, a, mut b, sha1_step_w(mut w, 53))
+    sha1_f2(mut b, mut c, d, e, mut a, sha1_step_w(mut w, 54))
+    sha1_f2(mut a, mut b, c, d, mut e, sha1_step_w(mut w, 55))
+    sha1_f2(mut e, mut a, b, c, mut d, sha1_step_w(mut w, 56))
+    sha1_f2(mut d, mut e, a, b, mut c, sha1_step_w(mut w, 57))
+    sha1_f2(mut c, mut d, e, a, mut b, sha1_step_w(mut w, 58))
+    sha1_f2(mut b, mut c, d, e, mut a, sha1_step_w(mut w, 59))
+    sha1_f3(mut a, mut b, c, d, mut e, sha1_step_w(mut w, 60))
+    sha1_f3(mut e, mut a, b, c, mut d, sha1_step_w(mut w, 61))
+    sha1_f3(mut d, mut e, a, b, mut c, sha1_step_w(mut w, 62))
+    sha1_f3(mut c, mut d, e, a, mut b, sha1_step_w(mut w, 63))
+    sha1_f3(mut b, mut c, d, e, mut a, sha1_step_w(mut w, 64))
+    sha1_f3(mut a, mut b, c, d, mut e, sha1_step_w(mut w, 65))
+    sha1_f3(mut e, mut a, b, c, mut d, sha1_step_w(mut w, 66))
+    sha1_f3(mut d, mut e, a, b, mut c, sha1_step_w(mut w, 67))
+    sha1_f3(mut c, mut d, e, a, mut b, sha1_step_w(mut w, 68))
+    sha1_f3(mut b, mut c, d, e, mut a, sha1_step_w(mut w, 69))
+    sha1_f3(mut a, mut b, c, d, mut e, sha1_step_w(mut w, 70))
+    sha1_f3(mut e, mut a, b, c, mut d, sha1_step_w(mut w, 71))
+    sha1_f3(mut d, mut e, a, b, mut c, sha1_step_w(mut w, 72))
+    sha1_f3(mut c, mut d, e, a, mut b, sha1_step_w(mut w, 73))
+    sha1_f3(mut b, mut c, d, e, mut a, sha1_step_w(mut w, 74))
+    sha1_f3(mut a, mut b, c, d, mut e, sha1_step_w(mut w, 75))
+    sha1_f3(mut e, mut a, b, c, mut d, sha1_step_w(mut w, 76))
+    sha1_f3(mut d, mut e, a, b, mut c, sha1_step_w(mut w, 77))
+    sha1_f3(mut c, mut d, e, a, mut b, sha1_step_w(mut w, 78))
+    sha1_f3(mut b, mut c, d, e, mut a, sha1_step_w(mut w, 79))
+    h[0] = h[0] + a; h[1] = h[1] + b; h[2] = h[2] + c; h[3] = h[3] + d; h[4] = h[4] + e
+    std.mem.volatile_zero_slice(mut w)
+}
+
+/// Compresses the `blocks.len / 64` complete 64-byte blocks of `blocks` via [[sha1_compress_hw]]
+/// when available, else [[sha1_compress_soft]].
+@inline
+priv fn sha1_compress_blocks(mut h: [u32; 5], mut wk0: [u32; 80], blocks: [u8]) {
+    if sha1_compress_hw(mut h, blocks) { return }
+    sha1_compress_soft(mut h, mut wk0, blocks)
+}
+
+/// Pure-Blood SHA-1 block compressor over complete 64-byte blocks (2-block interleaved SIMD
+/// schedule plus rolling single-block tail), wiping `wk1` before return.
+@overflow(wrap)
+priv fn sha1_compress_soft(mut h: [u32; 5], mut wk0: [u32; 80], blocks: [u8]) {
+    let wk1: [u32; 80] = [0; 80]
+    let k0 = std.simd.u32x8.splat(0x5A82_7999u32)
+    let k1 = std.simd.u32x8.splat(0x6ED9_EBA1u32)
+    let k2 = std.simd.u32x8.splat(0x8F1B_BCDCu32)
+    let k3 = std.simd.u32x8.splat(0xCA62_C1D6u32)
+    let end128: u64 = blocks.len & ~127u64
+    let at: u64 = 0
+    while at < end128 {
+        let win: [u8] = blocks[at..at + 128]
+        let w0 = load8_pair(win, 0); store8_pair(w0 + k0, mut wk0, mut wk1, 0)
+        let w1 = load8_pair(win, 16); store8_pair(w1 + k0, mut wk0, mut wk1, 4)
+        let w2 = load8_pair(win, 32); store8_pair(w2 + k0, mut wk0, mut wk1, 8)
+        let w3 = load8_pair(win, 48); store8_pair(w3 + k0, mut wk0, mut wk1, 12)
+        let a: u32 = h[0]; let b: u32 = h[1]; let c: u32 = h[2]; let d: u32 = h[3]; let e: u32 = h[4]
+        let w4 = sched16_8(w0, w1, w2, w3); store8_pair(w4 + k0, mut wk0, mut wk1, 16)
+        sha1_r0_4(mut a, mut b, mut c, mut d, mut e, wk0, 0)
+        let w5 = sched16_8(w1, w2, w3, w4); store8_pair(w5 + k1, mut wk0, mut wk1, 20)
+        sha1_r0_4(mut b, mut c, mut d, mut e, mut a, wk0, 4)
+        let w6 = sched16_8(w2, w3, w4, w5); store8_pair(w6 + k1, mut wk0, mut wk1, 24)
+        sha1_r0_4(mut c, mut d, mut e, mut a, mut b, wk0, 8)
+        let w7 = sched16_8(w3, w4, w5, w6); store8_pair(w7 + k1, mut wk0, mut wk1, 28)
+        sha1_r0_4(mut d, mut e, mut a, mut b, mut c, wk0, 12)
+        w0 = sched32_8(w0, w1, w4, w6, w7); store8_pair(w0 + k1, mut wk0, mut wk1, 32)
+        sha1_r0_4(mut e, mut a, mut b, mut c, mut d, wk0, 16)
+        w1 = sched32_8(w1, w2, w5, w7, w0); store8_pair(w1 + k1, mut wk0, mut wk1, 36)
+        sha1_r1_4(mut a, mut b, mut c, mut d, mut e, wk0, 20)
+        w2 = sched32_8(w2, w3, w6, w0, w1); store8_pair(w2 + k2, mut wk0, mut wk1, 40)
+        sha1_r1_4(mut b, mut c, mut d, mut e, mut a, wk0, 24)
+        w3 = sched32_8(w3, w4, w7, w1, w2); store8_pair(w3 + k2, mut wk0, mut wk1, 44)
+        sha1_r1_4(mut c, mut d, mut e, mut a, mut b, wk0, 28)
+        w4 = sched32_8(w4, w5, w0, w2, w3); store8_pair(w4 + k2, mut wk0, mut wk1, 48)
+        sha1_r1_4(mut d, mut e, mut a, mut b, mut c, wk0, 32)
+        w5 = sched32_8(w5, w6, w1, w3, w4); store8_pair(w5 + k2, mut wk0, mut wk1, 52)
+        sha1_r1_4(mut e, mut a, mut b, mut c, mut d, wk0, 36)
+        w6 = sched32_8(w6, w7, w2, w4, w5); store8_pair(w6 + k2, mut wk0, mut wk1, 56)
+        sha1_r2_4(mut a, mut b, mut c, mut d, mut e, wk0, 40)
+        w7 = sched32_8(w7, w0, w3, w5, w6); store8_pair(w7 + k3, mut wk0, mut wk1, 60)
+        sha1_r2_4(mut b, mut c, mut d, mut e, mut a, wk0, 44)
+        w0 = sched32_8(w0, w1, w4, w6, w7); store8_pair(w0 + k3, mut wk0, mut wk1, 64)
+        sha1_r2_4(mut c, mut d, mut e, mut a, mut b, wk0, 48)
+        w1 = sched32_8(w1, w2, w5, w7, w0); store8_pair(w1 + k3, mut wk0, mut wk1, 68)
+        sha1_r2_4(mut d, mut e, mut a, mut b, mut c, wk0, 52)
+        w2 = sched32_8(w2, w3, w6, w0, w1); store8_pair(w2 + k3, mut wk0, mut wk1, 72)
+        sha1_r2_4(mut e, mut a, mut b, mut c, mut d, wk0, 56)
+        w3 = sched32_8(w3, w4, w7, w1, w2); store8_pair(w3 + k3, mut wk0, mut wk1, 76)
+        sha1_r1_4(mut a, mut b, mut c, mut d, mut e, wk0, 60)
+        sha1_r1_4(mut b, mut c, mut d, mut e, mut a, wk0, 64)
+        sha1_r1_4(mut c, mut d, mut e, mut a, mut b, wk0, 68)
+        sha1_r1_4(mut d, mut e, mut a, mut b, mut c, wk0, 72)
+        sha1_r1_4(mut e, mut a, mut b, mut c, mut d, wk0, 76)
+        h[0] = h[0] + a; h[1] = h[1] + b; h[2] = h[2] + c; h[3] = h[3] + d; h[4] = h[4] + e
+        sha1_rounds(mut h, wk1)
+        at = at + 128
+    }
+    if blocks.len - at >= 64 { sha1_block_one_soft(mut h, blocks[at..at + 64]) }
+    std.mem.volatile_zero_slice(mut wk1)
+}
+
+/// A running FIPS 180-4 SHA-1 digest keeping native 32-bit chaining words and a 64-byte partial
+/// block. Legacy formats only: SHA-1 is broken for collision resistance; use [[Sha256]] for
+/// authentication or integrity against an attacker.
+@derive(Copy)
+pub struct Sha1 {
+    priv state: [u32; 5]
+    priv block: [u8; 64]
+    priv fill: u64
+    priv total: u64
+    priv wiped: bool
+}
+
+/// Compresses `blocks` (whose length is a multiple of 64) using the 2-block SIMD schedule when
+/// at least 128 bytes remain, or a single-block rolling compression for 64 bytes without
+/// allocating an 80-word schedule.
+@inline
+priv fn sha1_feed_full(mut h: [u32; 5], blocks: [u8]) {
+    if sha1_compress_hw(mut h, blocks) { return }
+    if blocks.len >= 128 {
+        let wk0: [u32; 80] = [0; 80]
+        sha1_compress_soft(mut h, mut wk0, blocks)
+        std.mem.volatile_zero_slice(mut wk0)
+    } else if blocks.len == 64 {
+        sha1_block_one_soft(mut h, blocks)
+    }
+}
+
+/// Writes the 5 big-endian SHA-1 state words into `out[0..20]`.
+@inline(always)
+priv fn sha1_store_digest(state: [u32; 5], mut out: [u8]) requires out.len >= 20 {
+    for i in 0..5 {
+        std.bytes.store_u32_le_slice(mut out, i * 4, state[i].swap_bytes())
+    }
+}
+
+/// Starts an empty SHA-1 digest.
+@inline
+pub fn Sha1.new() -> Sha1 {
+    Sha1 { state: SHA1_IV, block: [0u8; 64], fill: 0, total: 0, wiped: false }
+}
+
+priv fn sha1_update_blocks(mut h: Sha1, data: [u8]) {
+    let n: u64 = data.len
+    let next_total: u64 = h.total + n
+    sha256_len_ok(next_total)
+    let at: u64 = 0
+    if h.fill > 0 {
+        let room: u64 = 64 - h.fill
+        sha512_copy_lt128(mut h.block, h.fill, data[0..room])
+        sha1_block_one_roll(mut h.state, h.block)
+        h.fill = 0
+        at = room
+    }
+    let full: u64 = (n - at) & ~63u64
+    if full > 0 {
+        let end: u64 = at + full
+        sha1_feed_full(mut h.state, data[at..end])
+        at = end
+    }
+    if at < n {
+        let tail: u64 = n - at
+        sha512_copy_lt128(mut h.block, 0, data[at..n])
+        h.fill = tail
+    }
+    h.total = next_total
+}
+
+/// Absorbs `data` of any length, compressing full 64-byte blocks directly (using the 2-block SIMD
+/// schedule whenever 128 or more aligned bytes remain) and wiping any temporary message schedule.
+/// Refuses a wiped state: call [[Sha1.reset]] first to start a new message.
+pub fn Sha1.update(mut h: Sha1, data: [u8]) requires !h.wiped {
+    let n: u64 = data.len
+    if n == 0 { return }
+    let fill: u64 = h.fill
+    if n < 64 - fill {
+        let next_total: u64 = h.total + n
+        sha256_len_ok(next_total)
+        sha512_copy_lt128(mut h.block, fill, data)
+        h.fill = fill + n
+        h.total = next_total
+        return
+    }
+    sha1_update_blocks(mut h, data)
+}
+
+/// Overwrites the chaining state and partial block of `h` in place, resets counters, and marks
+/// `h` wiped. Idempotent: wiping an already wiped state is always safe.
+pub fn Sha1.wipe(mut h: Sha1) {
+    std.mem.volatile_zero(mut h.block)
+    std.mem.volatile_zero_slice(mut h.state)
+    h.fill = 0
+    h.total = 0
+    h.wiped = true
+}
+
+/// Restarts `h` from the FIPS 180-4 initial hash value after wiping its old state, so a digest
+/// that was finished or wiped can absorb a new message.
+pub fn Sha1.reset(mut h: Sha1) {
+    h.wipe()
+    h.state = SHA1_IV
+    h.wiped = false
+}
+
+/// Whether `h` has been finished or wiped and requires [[Sha1.reset]] before reuse.
+@inline
+pub fn Sha1.is_wiped(h: Sha1) -> bool {
+    h.wiped
+}
+
+/// Two-block padded finish (`pos > 56`) for [[Sha1.finish_into_wipe]], batching both trailing
+/// blocks into one 128-byte `sha1_feed_full` call (one call on hardware SHA-1; the 2-block SIMD
+/// schedule on software SHA-1). Marked `@inline(never)` so the `pos <= 56` path keeps its 64-byte
+/// frame.
+@inline(never) @overflow(wrap)
+priv fn sha1_finish_two_blocks(mut h: Sha1, pos: u64, mut out: [u8])
+    requires pos > 56 && pos <= 64 && out.len >= 20 {
+    let pair: [u8; 128] = [0u8; 128]
+    sha512_copy_lt128(mut pair, 0, h.block[0..pos])
+    std.bytes.store_u64_le_slice(mut pair, 120, h.total.wrapping_mul(8).swap_bytes())
+    sha1_feed_full(mut h.state, pair)
+    std.mem.volatile_zero(mut pair)
+    sha1_store_digest(h.state, mut out)
+    h.wipe()
+}
+
+/// Pads `h` in place (FIPS 180-4 §5.1.1), writes the 20-byte big-endian digest into `out`,
+/// and wipes `h`.
+@overflow(wrap)
+pub fn Sha1.finish_into_wipe(mut h: Sha1, mut out: [u8]) requires !h.wiped && out.len >= 20 {
+    sha256_len_ok(h.total)
+    h.block[h.fill] = 0x80u8
+    let pos: u64 = h.fill + 1
+    if pos > 56 {
+        sha1_finish_two_blocks(mut h, pos, mut out)
+        return
+    }
+    for i in pos..56 { h.block[i] = 0u8 }
+    std.bytes.store_u64_le_slice(mut h.block, 56, h.total.wrapping_mul(8).swap_bytes())
+    sha1_block_one_roll(mut h.state, h.block)
+    sha1_store_digest(h.state, mut out)
+    h.wipe()
+}
+
+/// Writes the digest of everything absorbed so far into `out`, leaving `h` usable.
+pub fn Sha1.finish_into(h: Sha1, mut out: [u8]) requires !h.wiped && out.len == 20 {
+    let c: Sha1 = h
+    c.finish_into_wipe(mut out)
+}
+
+/// Finishes `h` in place, wipes `h`, and returns the 20-byte digest.
+pub fn Sha1.finish(mut h: Sha1) -> [u8; 20] requires !h.wiped {
+    let out: [u8; 20] = [0u8; 20]
+    h.finish_into_wipe(mut out)
+    out
+}
+
+/// Multi-block one-shot path (`data.len >= 56`): batches a 2-block padded tail (or an odd
+/// trailing full block paired with a single-block padded tail) into one 128-byte `sha1_feed_full`
+/// call so hardware SHA-1 makes one call and software SHA-1 runs the 2-block SIMD schedule.
+/// Leaves even full-block counts with `rem < 56` on a 64-byte scratch block.
+@overflow(wrap)
+priv fn sha1_oneshot_long(mut h: [u32; 5], data: [u8]) requires data.len >= 56 {
+    let n: u64 = data.len
+    let full: u64 = n & ~63u64
+    let rem: u64 = n - full
+    if rem >= 56 {
+        if full > 0 { sha1_feed_full(mut h, data[0..full]) }
+        let blk: [u8; 128] = [0u8; 128]
+        sha512_copy_lt128(mut blk, 0, data[full..n])
+        blk[rem] = 0x80u8
+        std.bytes.store_u64_le_slice(mut blk, 120, n.wrapping_mul(8).swap_bytes())
+        sha1_feed_full(mut h, blk)
+        std.mem.volatile_zero(mut blk)
+    } else if (full & 64u64) != 0 {
+        let even: u64 = full - 64
+        if even > 0 { sha1_feed_full(mut h, data[0..even]) }
+        let blk: [u8; 128] = [0u8; 128]
+        std.simd.u8x32.store(std.simd.u8x32.load(data, even), mut blk, 0)
+        std.simd.u8x32.store(std.simd.u8x32.load(data, even + 32), mut blk, 32)
+        sha512_copy_lt128(mut blk, 64, data[full..n])
+        blk[64 + rem] = 0x80u8
+        std.bytes.store_u64_le_slice(mut blk, 120, n.wrapping_mul(8).swap_bytes())
+        sha1_feed_full(mut h, blk)
+        std.mem.volatile_zero(mut blk)
+    } else {
+        sha1_feed_full(mut h, data[0..full])
+        let blk: [u8; 64] = [0u8; 64]
+        sha512_copy_lt128(mut blk, 0, data[full..n])
+        blk[rem] = 0x80u8
+        std.bytes.store_u64_le_slice(mut blk, 56, n.wrapping_mul(8).swap_bytes())
+        sha1_block_one_roll(mut h, blk)
+        std.mem.volatile_zero(mut blk)
+    }
+}
+
+/// Computes SHA-1(`data`) directly into `out` in one call, wiping temporary stack state.
+@overflow(wrap)
+pub fn sha1_into(data: [u8], mut out: [u8]) requires out.len == 20 {
+    let n: u64 = data.len
+    sha256_len_ok(n)
+    let h: [u32; 5] = SHA1_IV
+    if n < 56 {
+        let blk: [u8; 64] = [0; 64]
+        sha512_copy_lt128(mut blk, 0, data)
+        blk[n] = 0x80u8
+        std.bytes.store_u64_le_slice(mut blk, 56, n.wrapping_mul(8).swap_bytes())
+        sha1_block_one_roll(mut h, blk)
+        std.mem.volatile_zero(mut blk)
+    } else {
+        sha1_oneshot_long(mut h, data)
+    }
+    sha1_store_digest(h, mut out)
+    std.mem.volatile_zero_slice(mut h)
+}
+
+/// SHA-1 of `data` as its 20 big-endian digest bytes.
+pub fn sha1(data: [u8]) -> [u8; 20] requires data.len < (1u64 << 61) {
+    let out: [u8; 20] = [0; 20]
+    sha1_into(data, mut out)
+    out
+}

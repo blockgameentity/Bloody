@@ -1,0 +1,610 @@
+/// Exact O(1) bounded generic LRU cache (`Lru<K, V>`) backed by a dense flat entry arena and
+/// a direct tagged open-addressed hash table with backward-shift deletion.
+///
+/// Key properties:
+/// - **Single-cache-line entry layout**: each slot packs `{ prev, next, hash_lo, key, val }`
+///   contiguously in one flat `buf<LruSlot<K, V>>` (32 bytes for `<u64, u64>`, zero per-entry
+///   heap allocations, zero `Option` wrapper overhead, zero `K: Clone` or `V: Default` bounds).
+/// - **Single-load tagged hash table (`table: buf<u64>`)**: each slot packs
+///   `(mixed32 << 32) | (slot + 1)` (`0` = empty). Lookups resolve in one `u64` load + 32-bit
+///   tag check (no separate control/index indirection, no SWAR/SIMD movemask dependency chain).
+///   Deletions use Knuth Algorithm R backward-shift so zero tombstones ever accumulate and
+///   steady-state eviction churn never triggers a rehash.
+/// - **HashDoS note**: uses `std.Hash` + `mix_hash` (matching `std.Map`), which is fast and
+///   deterministic for trusted keys but not HashDoS-resistant against adversarial untrusted keys.
+namespace cache
+
+/// One dense slot inside [[Lru]]'s flat arena.
+@derive(Copy)
+priv struct LruSlot<K, V> {
+    priv prev: u32,
+    priv next: u32,
+    priv hash_lo: u32,
+    priv key: K,
+    priv val: V,
+}
+
+/// Bounded generic Least-Recently-Used cache holding at most `max_entries` live entries.
+///
+/// Most-recently-used entries sit at `head`; least-recently-used entries sit at `tail`.
+/// `Lru<K, V>` is `std.Portable` whenever `K: std.Portable` and `V: std.Portable`.
+pub struct Lru<K, V> {
+    priv slots: buf<LruSlot<K, V>>,
+    priv table: buf<u64>,
+    priv max_entries: u32,
+    priv max_load: u32,
+    priv head: u32,
+    priv tail: u32,
+    priv hits: u64,
+    priv misses: u64,
+    priv inserts: u64,
+    priv updates: u64,
+    priv evicted: u64,
+    priv removed: u64,
+}
+
+
+
+/// Creates a new bounded [[Lru]] cache holding at most `max_entries` entries.
+///
+/// Fails with [[Error.InvalidConfig]] if `max_entries == 0` or `max_entries > MAX_ENTRIES`.
+/// Backing storage is allocated lazily on the first insert (or up front with
+/// [[Lru.with_capacity]]).
+pub fn Lru.new<K: Eq + Hash, V>(max_entries: u64) -> Lru<K, V> fails { Error } {
+    if max_entries == 0u64 || max_entries > MAX_ENTRIES {
+        fail Error.InvalidConfig
+    }
+    Lru<K, V> {
+        slots: std.buf.new<LruSlot<K, V>>(),
+        table: std.buf.new<u64>(),
+        max_entries: max_entries.to_u32(),
+        max_load: 0u32,
+        head: NO_SLOT,
+        tail: NO_SLOT,
+        hits: 0u64,
+        misses: 0u64,
+        inserts: 0u64,
+        updates: 0u64,
+        evicted: 0u64,
+        removed: 0u64,
+    }
+}
+
+/// Creates a new bounded [[Lru]] cache and pre-allocates its entry arena and hash table for
+/// `max_entries` entries so filling the cache performs zero reallocations.
+///
+/// Fails with [[Error.InvalidConfig]] if `max_entries == 0` or `max_entries > MAX_ENTRIES`.
+pub fn Lru.with_capacity<K: Eq + Hash, V>(max_entries: u64) -> Lru<K, V> fails { Error } {
+    let cache = Lru.new<K, V>(max_entries)?
+    let tcap = tagged_table_cap_for(max_entries)
+    cache.slots.reserve(max_entries)
+    cache.table = std.buf.filled(tcap, 0)
+    cache.max_load = tagged_table_max_load(tcap).to_u32()
+    cache
+}
+
+/// Number of live entries currently in `c`.
+@inline
+pub fn Lru.len<K, V>(c: Lru<K, V>) -> u64 {
+    c.slots.len()
+}
+
+/// Returns `true` when `c` holds zero entries.
+@inline
+pub fn Lru.is_empty<K, V>(c: Lru<K, V>) -> bool {
+    c.slots.len() == 0u64
+}
+
+/// Configured maximum entry capacity of `c`.
+@inline
+pub fn Lru.capacity<K, V>(c: Lru<K, V>) -> u64 {
+    c.max_entries.to_u64()
+}
+
+/// Returns point-in-time occupancy and lifetime statistics for `c`.
+pub fn Lru.stats<K, V>(c: Lru<K, V>) -> Stats {
+    let n: u64 = c.slots.len()
+    Stats {
+        entries: n,
+        weight: n,
+        hits: c.hits,
+        misses: c.misses,
+        inserts: c.inserts,
+        updates: c.updates,
+        evicted_capacity: c.evicted,
+        evicted_expired: 0u64,
+        rejected_oversized: 0u64,
+        rejected_admission: 0u64,
+        removed: c.removed,
+    }
+}
+
+/// Resets cumulative hit/miss/eviction counters on `c` to zero without modifying entries.
+pub fn Lru.reset_stats<K, V>(mut c: Lru<K, V>) {
+    c.hits = 0u64
+    c.misses = 0u64
+    c.inserts = 0u64
+    c.updates = 0u64
+    c.evicted = 0u64
+    c.removed = 0u64
+}
+
+/// Removes all entries from `c`, keeping allocated storage for reuse.
+pub fn Lru.clear<K, V>(mut c: Lru<K, V>) {
+    c.slots.clear()
+    if c.table.len() > 0u64 {
+        c.table.fill(0u64)
+    }
+    c.head = NO_SLOT
+    c.tail = NO_SLOT
+}
+
+// ---- Internal doubly-linked list helpers ----
+
+@inline(always)
+@overflow(wrap)
+priv fn lru_move_to_head_in<K, V>(mut s: [LruSlot<K, V>], mut head: u32, mut tail: u32, slot: u32) {
+    let old_head: u32 = head
+    if slot == old_head {
+        return
+    }
+    let si: u64 = slot.to_u64()
+    let p: u32 = s[si].prev
+    let n: u32 = s[si].next
+    s[p.to_u64()].next = n
+    if n != NO_SLOT {
+        s[n.to_u64()].prev = p
+    } else {
+        tail = p
+    }
+    s[old_head.to_u64()].prev = slot
+    s[si].prev = NO_SLOT
+    s[si].next = old_head
+    head = slot
+}
+
+@inline(always)
+priv fn lru_move_to_head<K, V>(mut c: Lru<K, V>, slot: u32) {
+    if slot == c.head {
+        return
+    }
+    let s: [LruSlot<K, V>] = std.buf.slice_mut<LruSlot<K, V>>(mut c.slots, 0u64, c.slots.len())
+    lru_move_to_head_in<K, V>(mut s, mut c.head, mut c.tail, slot)
+}
+
+@inline(always)
+priv fn lru_push_head<K, V>(mut c: Lru<K, V>, slot: u32) {
+    let old_head: u32 = c.head
+    let s: [LruSlot<K, V>] = std.buf.slice_mut<LruSlot<K, V>>(mut c.slots, 0u64, c.slots.len())
+    let si: u64 = slot.to_u64()
+    s[si].prev = NO_SLOT
+    s[si].next = old_head
+    if old_head != NO_SLOT {
+        s[old_head.to_u64()].prev = slot
+    } else {
+        c.tail = slot
+    }
+    c.head = slot
+}
+
+@inline
+priv fn lru_unlink<K, V>(mut c: Lru<K, V>, slot: u32) {
+    let s: [LruSlot<K, V>] = std.buf.slice_mut<LruSlot<K, V>>(mut c.slots, 0u64, c.slots.len())
+    let si: u64 = slot.to_u64()
+    let p: u32 = s[si].prev
+    let n: u32 = s[si].next
+    if p != NO_SLOT {
+        s[p.to_u64()].next = n
+    } else {
+        c.head = n
+    }
+    if n != NO_SLOT {
+        s[n.to_u64()].prev = p
+    } else {
+        c.tail = p
+    }
+}
+
+// ---- Internal direct tagged linear-probe table (backward-shift deletion, zero tombstones) ----
+
+priv impl<K: Eq, V> SlotKey<K> for LruSlot<K, V> {
+    @inline(always)
+    fn key_eq(s: LruSlot<K, V>, k: K) -> bool { std.Eq.eq(s.key, k) }
+}
+
+@inline(always)
+priv fn lru_probe<K: Eq + Hash, V>(c: Lru<K, V>, k: K, m32: u64) -> u32 {
+    tagged_table_probe<K, LruSlot<K, V>>(c.table, c.slots, k, m32)
+}
+
+/// Evicts the LRU tail in place, replacing `(key, val, hash_lo)`, updating `table` via
+/// backward-shift + insert in one `slice_mut`, and moving `victim` to MRU head in one `slice_mut`.
+@overflow(wrap)
+priv fn lru_evict_and_replace<K, V>(mut c: Lru<K, V>, m32: u32, move k: K, move v: V) {
+    let victim: u32 = c.tail
+    let vi: u64 = victim.to_u64()
+    let s: [LruSlot<K, V>] = std.buf.slice_mut<LruSlot<K, V>>(mut c.slots, 0u64, c.slots.len())
+    let old_hash: u32 = s[vi].hash_lo
+    let tbl: [u64] = std.buf.slice_mut<u64>(mut c.table, 0u64, c.table.len())
+    tagged_table_erase_in(mut tbl, old_hash, victim)
+    tagged_table_insert_in(mut tbl, m32, victim)
+    s[vi].key = move k
+    s[vi].val = move v
+    s[vi].hash_lo = m32
+    let old_head: u32 = c.head
+    if victim != old_head {
+        let p: u32 = s[vi].prev
+        s[p.to_u64()].next = NO_SLOT
+        c.tail = p
+        s[old_head.to_u64()].prev = victim
+        s[vi].prev = NO_SLOT
+        s[vi].next = old_head
+        c.head = victim
+    }
+    c.evicted = c.evicted + 1u64
+    c.inserts = c.inserts + 1u64
+}
+
+@cold
+@overflow(wrap)
+priv fn lru_put_grow<K, V>(mut c: Lru<K, V>, m32: u32, move k: K, move v: V) {
+    let n: u64 = c.slots.len()
+    if n >= c.max_load.to_u64() {
+        c.max_load = tagged_table_ensure_space(mut c.table, c.max_entries.to_u64()).to_u32()
+    }
+    let slot: u32 = n.to_u32()
+    c.slots.push(LruSlot<K, V> {
+        prev: NO_SLOT,
+        next: NO_SLOT,
+        hash_lo: m32,
+        key: move k,
+        val: move v,
+    })
+    {
+        let tbl: [u64] = std.buf.slice_mut<u64>(mut c.table, 0u64, c.table.len())
+        tagged_table_insert_in(mut tbl, m32, slot)
+    }
+    lru_push_head<K, V>(mut c, slot)
+    c.inserts = c.inserts + 1u64
+}
+
+/// Removes dense slot `slot` via O(1) swap-remove, returning `(removed_key, removed_val)`.
+priv fn lru_remove_slot<K, V>(mut c: Lru<K, V>, slot: u32) -> (K, V) {
+    let si: u64 = slot.to_u64()
+    let victim_hash: u32 = c.slots.get(si).hash_lo
+    let last_idx: u64 = c.slots.len() - 1u64
+    let last_slot: u32 = last_idx.to_u32()
+    {
+        let tbl: [u64] = std.buf.slice_mut<u64>(mut c.table, 0u64, c.table.len())
+        tagged_table_erase_in(mut tbl, victim_hash, slot)
+        if slot != last_slot {
+            let moved_hash: u32 = c.slots.get(last_idx).hash_lo
+            tagged_table_reseat_in(mut tbl, moved_hash, last_slot, slot)
+        }
+    }
+    lru_unlink<K, V>(mut c, slot)
+    if slot != last_slot {
+        c.slots.swap(si, last_idx)
+        let s: [LruSlot<K, V>] = std.buf.slice_mut<LruSlot<K, V>>(mut c.slots, 0u64, c.slots.len())
+        let p: u32 = s[si].prev
+        let n: u32 = s[si].next
+        if p != NO_SLOT {
+            s[p.to_u64()].next = slot
+        } else {
+            c.head = slot
+        }
+        if n != NO_SLOT {
+            s[n.to_u64()].prev = slot
+        } else {
+            c.tail = slot
+        }
+    }
+    let LruSlot { key, val, .. } = c.slots.pop()
+    (move key, move val)
+}
+
+// ---- Public lookup, mutation, and maintenance API ----
+
+/// Pre-hashed lookup used by [[Lru.get]] and [[Lru.get_str]].
+@inline(always)
+@overflow(wrap)
+priv fn lru_get_hashed<K: Eq + Hash, V: Clone>(mut c: Lru<K, V>, k: K, m32: u64) -> Option<V> {
+    let slot: u32 = lru_probe<K, V>(c, k, m32)
+    if slot == NO_SLOT {
+        c.misses = c.misses + 1u64
+        return .None
+    }
+    c.hits = c.hits + 1u64
+    let si: u64 = slot.to_u64()
+    if slot == c.head {
+        return .Some(c.slots.get(si).val.clone())
+    }
+    let s: [LruSlot<K, V>] = std.buf.slice_mut<LruSlot<K, V>>(mut c.slots, 0u64, c.slots.len())
+    lru_move_to_head_in<K, V>(mut s, mut c.head, mut c.tail, slot)
+    .Some(s[si].val.clone())
+}
+
+/// Pre-hashed insert used by [[Lru.put]].
+@inline
+@overflow(wrap)
+priv fn lru_put_hashed<K: Eq + Hash, V>(mut c: Lru<K, V>, move k: K, move v: V, m32: u64) -> Option<V> {
+    let existing: u32 = lru_probe<K, V>(c, k, m32)
+    if existing != NO_SLOT {
+        let s: [LruSlot<K, V>] = std.buf.slice_mut<LruSlot<K, V>>(mut c.slots, 0u64, c.slots.len())
+        let prev: V = replace_field<V>(mut s[existing.to_u64()].val, move v)
+        lru_move_to_head_in<K, V>(mut s, mut c.head, mut c.tail, existing)
+        c.updates = c.updates + 1u64
+        return .Some(move prev)
+    }
+    if c.slots.len() >= c.max_entries.to_u64() {
+        lru_evict_and_replace<K, V>(mut c, m32.to_u32(), move k, move v)
+        return .None
+    }
+    lru_put_grow<K, V>(mut c, m32.to_u32(), move k, move v)
+    .None
+}
+
+/// Pre-hashed `str` insert used by [[Lru.put_str]].
+@inline
+@overflow(wrap)
+priv fn lru_put_str_hashed<V>(mut c: Lru<str, V>, key: view str, move v: V, m32: u64) -> Option<V> {
+    let existing: u32 = lru_probe<str, V>(c, key, m32)
+    if existing != NO_SLOT {
+        let s: [LruSlot<str, V>] = std.buf.slice_mut<LruSlot<str, V>>(mut c.slots, 0u64, c.slots.len())
+        let prev: V = replace_field<V>(mut s[existing.to_u64()].val, move v)
+        lru_move_to_head_in<str, V>(mut s, mut c.head, mut c.tail, existing)
+        c.updates = c.updates + 1u64
+        return .Some(move prev)
+    }
+    let owned: str = key.to_owned()
+    if c.slots.len() >= c.max_entries.to_u64() {
+        lru_evict_and_replace<str, V>(mut c, m32.to_u32(), move owned, move v)
+        return .None
+    }
+    lru_put_grow<str, V>(mut c, m32.to_u32(), move owned, move v)
+    .None
+}
+
+/// Looks up `k`, promotes it to MRU on hit, and returns a cloned/copied value (or `None`).
+@inline(always)
+@overflow(wrap)
+pub fn Lru.get<K: Eq + Hash, V: Clone>(mut c: Lru<K, V>, k: K) -> Option<V> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    lru_get_hashed<K, V>(mut c, k, m32)
+}
+
+/// Looks up `k`, promotes it to MRU on hit, and runs `f` on the stored value in place without
+/// cloning `V`. Returns `Some(r)` on hit or `None` on miss.
+pub fn Lru.with_get_mut<K: Eq + Hash, V, R>(mut c: Lru<K, V>, k: K, f: |mut V| -> R) -> Option<R> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    let slot: u32 = lru_probe<K, V>(c, k, m32)
+    if slot == NO_SLOT {
+        c.misses = c.misses + 1u64
+        return .None
+    }
+    c.hits = c.hits + 1u64
+    let s: [LruSlot<K, V>] = std.buf.slice_mut<LruSlot<K, V>>(mut c.slots, 0u64, c.slots.len())
+    lru_move_to_head_in<K, V>(mut s, mut c.head, mut c.tail, slot)
+    .Some(f(mut s[slot.to_u64()].val))
+}
+
+/// Looks up `k` without changing recency order or stats, returning a cloned/copied value.
+@inline
+@overflow(wrap)
+pub fn Lru.peek<K: Eq + Hash, V: Clone>(c: Lru<K, V>, k: K) -> Option<V> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    let slot: u32 = lru_probe<K, V>(c, k, m32)
+    if slot == NO_SLOT {
+        .None
+    } else {
+        .Some(c.slots.get(slot.to_u64()).val.clone())
+    }
+}
+
+/// Borrows the value at `k` without cloning or updating recency order.
+@inline
+@overflow(wrap)
+pub fn Lru.peek_view<K: Eq + Hash, V>(c: Lru<K, V>, k: K) -> Option<view V> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    let slot: u32 = lru_probe<K, V>(c, k, m32)
+    if slot == NO_SLOT {
+        .None
+    } else {
+        .Some(c.slots.get(slot.to_u64()).val)
+    }
+}
+
+/// Returns `true` if `k` is present in `c`, without changing recency order or stats.
+@inline
+@overflow(wrap)
+pub fn Lru.contains<K: Eq + Hash, V>(c: Lru<K, V>, k: K) -> bool {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    lru_probe<K, V>(c, k, m32) != NO_SLOT
+}
+
+/// Moves `k` to MRU if present and returns `true`; returns `false` if absent.
+@inline
+@overflow(wrap)
+pub fn Lru.promote<K: Eq + Hash, V>(mut c: Lru<K, V>, k: K) -> bool {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    let slot: u32 = lru_probe<K, V>(c, k, m32)
+    if slot == NO_SLOT {
+        return false
+    }
+    lru_move_to_head<K, V>(mut c, slot)
+    true
+}
+
+/// Inserts `(k, v)` at MRU, overwriting any existing value for `k` and returning the previous
+/// value. If `c` is already at `max_entries`, evicts the least-recently-used entry in place.
+@inline
+@overflow(wrap)
+pub fn Lru.put<K: Eq + Hash, V>(mut c: Lru<K, V>, move k: K, move v: V) -> Option<V> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    lru_put_hashed<K, V>(mut c, move k, move v, m32)
+}
+
+/// Inserts `(k, v)` at MRU, returning `Some((evicted_k, evicted_v))` if an existing entry was
+/// displaced (either an overwritten old `(k, v)` or the evicted LRU tail), or `None` if the
+/// cache grew without displacement.
+@overflow(wrap)
+pub fn Lru.push<K: Eq + Hash, V>(mut c: Lru<K, V>, move k: K, move v: V) -> Option<(K, V)> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    let existing: u32 = lru_probe<K, V>(c, k, m32)
+    if existing != NO_SLOT {
+        let ei: u64 = existing.to_u64()
+        let s: [LruSlot<K, V>] = std.buf.slice_mut<LruSlot<K, V>>(mut c.slots, 0u64, c.slots.len())
+        let old_k: K = replace_field<K>(mut s[ei].key, move k)
+        let old_v: V = replace_field<V>(mut s[ei].val, move v)
+        lru_move_to_head_in<K, V>(mut s, mut c.head, mut c.tail, existing)
+        c.updates = c.updates + 1u64
+        return .Some((move old_k, move old_v))
+    }
+    let n: u64 = c.slots.len()
+    if n >= c.max_entries.to_u64() {
+        let victim: u32 = c.tail
+        let vi: u64 = victim.to_u64()
+        let old_hash: u32 = c.slots.get(vi).hash_lo
+        {
+            let tbl: [u64] = std.buf.slice_mut<u64>(mut c.table, 0u64, c.table.len())
+            tagged_table_erase_in(mut tbl, old_hash, victim)
+            tagged_table_insert_in(mut tbl, m32.to_u32(), victim)
+        }
+        let s: [LruSlot<K, V>] = std.buf.slice_mut<LruSlot<K, V>>(mut c.slots, 0u64, n)
+        let old_k: K = replace_field<K>(mut s[vi].key, move k)
+        let old_v: V = replace_field<V>(mut s[vi].val, move v)
+        s[vi].hash_lo = m32.to_u32()
+        lru_move_to_head_in<K, V>(mut s, mut c.head, mut c.tail, victim)
+        c.evicted = c.evicted + 1u64
+        c.inserts = c.inserts + 1u64
+        return .Some((move old_k, move old_v))
+    }
+    lru_put_grow<K, V>(mut c, m32.to_u32(), move k, move v)
+    .None
+}
+
+/// Inserts or updates a `str`-keyed [[Lru]] using a borrowed `view str`, allocating an owned
+/// key only on a miss (zero string allocation on overwrite hits).
+@inline
+@overflow(wrap)
+pub fn Lru.put_str<V>(mut c: Lru<str, V>, key: view str, move v: V) -> Option<V> {
+    let m32: u64 = mix_hash(std.Hash.hash(key)).to_u32().to_u64()
+    lru_put_str_hashed<V>(mut c, key, move v, m32)
+}
+
+/// Looks up borrowed `key` without allocating it, promotes it to MRU on hit, and returns a
+/// cloned/copied value (or `None`).
+@inline(always)
+@overflow(wrap)
+pub fn Lru.get_str<V: Clone>(mut c: Lru<str, V>, key: view str) -> Option<V> {
+    let m32: u64 = mix_hash(std.Hash.hash(key)).to_u32().to_u64()
+    lru_get_hashed<str, V>(mut c, key, m32)
+}
+
+/// Removes `k` from `c`, returning its owned value if present.
+@overflow(wrap)
+pub fn Lru.remove<K: Eq + Hash, V>(mut c: Lru<K, V>, k: K) -> Option<V> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    let slot: u32 = lru_probe<K, V>(c, k, m32)
+    if slot == NO_SLOT {
+        return .None
+    }
+    let (_, v): (K, V) = lru_remove_slot<K, V>(mut c, slot)
+    c.removed = c.removed + 1u64
+    .Some(move v)
+}
+
+/// Removes `k` from `c`, returning both its owned key and value if present.
+@overflow(wrap)
+pub fn Lru.remove_entry<K: Eq + Hash, V>(mut c: Lru<K, V>, k: K) -> Option<(K, V)> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    let slot: u32 = lru_probe<K, V>(c, k, m32)
+    if slot == NO_SLOT {
+        return .None
+    }
+    let entry: (K, V) = lru_remove_slot<K, V>(mut c, slot)
+    c.removed = c.removed + 1u64
+    .Some(move entry)
+}
+
+/// Removes and returns the least-recently-used `(K, V)` entry, or `None` if empty.
+pub fn Lru.pop_lru<K, V>(mut c: Lru<K, V>) -> Option<(K, V)> {
+    let tail: u32 = c.tail
+    if tail == NO_SLOT {
+        return .None
+    }
+    let entry: (K, V) = lru_remove_slot<K, V>(mut c, tail)
+    c.removed = c.removed + 1u64
+    .Some(move entry)
+}
+
+/// Returns a cloned copy of the least-recently-used `(K, V)` pair without removing or
+/// promoting it, or `None` if empty.
+pub fn Lru.peek_lru<K: Clone, V: Clone>(c: Lru<K, V>) -> Option<(K, V)> {
+    let tail: u32 = c.tail
+    if tail == NO_SLOT {
+        return .None
+    }
+    let ti: u64 = tail.to_u64()
+    .Some((c.slots.get(ti).key.clone(), c.slots.get(ti).val.clone()))
+}
+
+/// Returns a cloned copy of the most-recently-used `(K, V)` pair without modifying `c`,
+/// or `None` if empty.
+pub fn Lru.peek_mru<K: Clone, V: Clone>(c: Lru<K, V>) -> Option<(K, V)> {
+    let head: u32 = c.head
+    if head == NO_SLOT {
+        return .None
+    }
+    let hi: u64 = head.to_u64()
+    .Some((c.slots.get(hi).key.clone(), c.slots.get(hi).val.clone()))
+}
+
+/// Looks up `k`, promoting and returning it on hit; on miss, invokes `make()`, inserts the
+/// resulting value at MRU (evicting if full), and returns a clone. If `make` fails, `c` is
+/// left unchanged (only `misses` increments).
+pub fn Lru.get_or_insert_with<K: Eq + Hash, V: Clone>(
+    mut c: Lru<K, V>,
+    move k: K,
+    make: || -> V fails E,
+) -> V fails E {
+    match c.get(k) {
+        .Some(v) => move v,
+        .None => {
+            let created: V = make()?
+            let out: V = created.clone()
+            let _ = c.put(move k, move created)
+            move out
+        },
+    }
+}
+
+/// Updates the maximum entry capacity of `c`, evicting least-recently-used entries until
+/// `c.len() <= new_max_entries`. Returns the number of entries evicted.
+///
+/// Fails with [[Error.InvalidConfig]] if `new_max_entries == 0` or `new_max_entries > MAX_ENTRIES`.
+pub fn Lru.resize<K, V>(mut c: Lru<K, V>, new_max_entries: u64) -> u64 fails { Error } {
+    if new_max_entries == 0u64 || new_max_entries > MAX_ENTRIES {
+        fail Error.InvalidConfig
+    }
+    c.max_entries = new_max_entries.to_u32()
+    let dropped: u64 = 0u64
+    while c.slots.len() > new_max_entries {
+        let _ = lru_remove_slot<K, V>(mut c, c.tail)
+        c.evicted = c.evicted + 1u64
+        dropped = dropped + 1u64
+    }
+    dropped
+}
+
+/// Returns all keys in recency order from most-recently-used to least-recently-used.
+pub fn Lru.keys_mru<K: Clone, V>(c: Lru<K, V>) -> Vec<K> {
+    let out: Vec<K> = Vec.with_capacity<K>(c.slots.len())
+    let cur: u32 = c.head
+    while cur != NO_SLOT {
+        let ci: u64 = cur.to_u64()
+        out.push(c.slots.get(ci).key.clone())
+        cur = c.slots.get(ci).next
+    }
+    out
+}

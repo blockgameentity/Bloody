@@ -1,0 +1,126 @@
+/// Process-wide async-signal-safe `SIGTERM` latch for `blood run` (`compiler/drive/cli/run.blood`).
+///
+/// Installed via `sigaction(2)` rather than Linux `signalfd` so a process-directed `SIGTERM`
+/// delivered to an idle runtime worker thread left over from compilation is latched instead of
+/// terminating the driver before it can forward the signal to its spawned child.
+namespace std.rt
+
+/// Async-signal-safe `SIGTERM` handler. Calls zero shared Blood helpers (only `@intrinsic`s
+/// `rt_root_addr` and `atomic_store_at`) so it cannot inherit a `@budget(max_steps)` cone or touch
+/// Blood TLS, arenas, `errno`, or trap paths.
+@target(os: "linux", os: "macos")
+@c_fn("blood_run_on_signal", signal_safe: true)
+@overflow(wrap)
+priv fn run_on_signal(signo: i32) {
+    if signo == std.os.SIGTERM {
+        std.rt.atomic_store_at<u32>(
+            rt_root_addr<RtRoot>() + ROOT_RUN_SIG_PENDING,
+            1u32,
+            std.sync.Ordering.Release,
+        )
+    }
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service RunSigSym {
+    @c_symbol("blood_run_on_signal")
+    fn on_signal() -> std.ffi.CFn<fn(i32)>
+}
+
+/// Link-time address of [[run_on_signal]] on Linux and macOS (`0` elsewhere).
+priv fn std.sys.run_sigterm_handler_addr() -> u64 {
+    if std.os.target() is .MacOs || std.os.linux() {
+        return provide { RunSigSym } { std.ffi.CFn.raw(RunSigSym.on_signal()) }
+    }
+    0u64
+}
+
+/// Atomically clears and returns whether `SIGTERM` was latched since the previous call.
+pub fn run_sigterm_take() -> bool {
+    std.rt.atomic_swap_at<u32>(
+        rt_root_addr<RtRoot>() + ROOT_RUN_SIG_PENDING,
+        0u32,
+        std.sync.Ordering.AcqRel,
+    ) != 0u32
+}
+
+/// Saved POSIX `sigaction(2)` disposition (160 B; intentionally not `Copy`).
+pub enum SavedSigaction {
+    Darwin { saved: std.os.DarwinSigaction },
+    Linux { saved: std.os.LinuxSigaction },
+}
+
+namespace std.sys
+
+/// Queries the current `sa_handler` address for `sig` via the shared `EINTR`-retrying,
+/// Bionic-safe `sigaction(2)` helpers.
+pub fn std.rt.sigaction_handler(sig: i32) -> Option<u64> needs { std.sys.ProcSys } {
+    if std.os.target() is .MacOs {
+        let cur = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+        if darwin_sigaction_retry(sig, .None, mut cur) == 0 { return .Some(cur.handler) }
+        return .None
+    }
+    if std.os.linux() {
+        let cur = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        if linux_sigaction_retry(sig, .None, mut cur) == 0 { return .Some(cur.handler) }
+        return .None
+    }
+    .None
+}
+
+/// Installs `(handler, flags)` with an empty `sa_mask` for `sig` and returns the prior
+/// disposition, or `None` if `sigaction(2)` fails or the target is not Linux or macOS.
+/// `handler` must be `std.os.SIG_DFL`, `std.os.SIG_IGN`, or a `signal_safe` `@c_fn` address.
+pub fn std.rt.sigaction_swap(sig: i32, handler: u64, flags: i32) -> Option<std.rt.SavedSigaction> needs { std.sys.ProcSys } {
+    if std.os.target() is .MacOs {
+        let act = std.os.DarwinSigaction { handler, mask: 0u32, flags }
+        let saved = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+        if darwin_sigaction_retry(sig, .Some(act), mut saved) == 0 { return .Some(.Darwin { saved }) }
+        return .None
+    }
+    if std.os.linux() {
+        let act = std.os.LinuxSigaction { handler, mask: [0u64; 16], flags, pad: 0i32, restorer: 0u64 }
+        let saved = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        if linux_sigaction_retry(sig, .Some(act), mut saved) == 0 { return .Some(.Linux { saved }) }
+        return .None
+    }
+    .None
+}
+
+/// Restores a previously saved `sigaction(2)` disposition for `sig`.
+pub fn std.rt.sigaction_restore(sig: i32, saved: std.rt.SavedSigaction) needs { std.sys.ProcSys } {
+    match saved {
+        .Darwin { saved: prev } => if std.os.target() is .MacOs {
+            let ignored = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+            let _ = darwin_sigaction_retry(sig, .Some(prev), mut ignored)
+        },
+        .Linux { saved: prev } => if std.os.linux() {
+            let ignored = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+            let _ = linux_sigaction_retry(sig, .Some(prev), mut ignored)
+        },
+    }
+}
+
+/// Clears any stale latch and installs `blood_run_on_signal` (with `SA_RESTART`) for `SIGTERM`
+/// unless the current disposition is `SIG_IGN`. `execve` resets the caught handler back to
+/// `SIG_DFL` in spawned children while leaving inherited `SIG_IGN` intact.
+pub fn std.rt.run_sigterm_install() -> Option<std.rt.SavedSigaction> needs { std.sys.ProcSys } {
+    let _ = std.rt.run_sigterm_take()
+    let .Some(cur) = std.rt.sigaction_handler(std.os.SIGTERM) else { return .None }
+    if cur == std.os.SIG_IGN { return .None }
+    let addr = run_sigterm_handler_addr()
+    if addr == 0u64 { return .None }
+    std.rt.sigaction_swap(std.os.SIGTERM, addr, std.rt.TH_SA_RESTART)
+}
+
+/// Restores `saved` for `SIGTERM` when `blood_run_on_signal` is still installed (a no-op on
+/// `None` or if another handler replaced it), then clears any late latched `SIGTERM`.
+pub fn std.rt.run_sigterm_restore(saved: Option<std.rt.SavedSigaction>) needs { std.sys.ProcSys } {
+    if saved is .Some(prev) {
+        let addr = run_sigterm_handler_addr()
+        if addr != 0u64 && std.rt.sigaction_handler(std.os.SIGTERM) is .Some(cur) && cur == addr {
+            std.rt.sigaction_restore(std.os.SIGTERM, prev)
+        }
+    }
+    let _ = std.rt.run_sigterm_take()
+}

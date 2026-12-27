@@ -1,0 +1,343 @@
+/// FTS5 weighted `bm25()` lowering, stats encoding, and evaluation.
+namespace bsqlite
+
+priv const BM25_K1: f64 = 1.2
+priv const BM25_B: f64 = 0.75
+priv const BM25_MIN_IDF: f64 = 1.0e-6
+priv const BM25_INLINE_WEIGHTS: u64 = 8
+priv const BM25_MAX_VARINT_BYTES: u64 = 9
+
+@derive(Copy)
+priv struct Bm25ColumnCount {
+    priv count: u64,
+    priv column: u32,
+}
+
+@derive(Copy)
+priv struct Bm25Document {
+    priv rowid: i64,
+    priv start: u64,
+    priv end: u64,
+}
+
+priv struct Bm25Phrase {
+    priv n_hit: u64,
+    priv repeats: u64,
+    /// Sorted ascending by `rowid`; holds only rows surviving the running AND intersection.
+    priv docs: Vec<Bm25Document>,
+    priv counts: Vec<Bm25ColumnCount>,
+}
+
+priv struct Bm25Index {
+    priv phrases: Vec<Bm25Phrase>,
+}
+
+priv fn checked_mul_retained(count: u64, elem_bytes: u64) -> u64 fails { Error } {
+    if count > MAX_RETAINED / elem_bytes { fail .ResourceLimit }
+    count * elem_bytes
+}
+
+priv fn fts_query_has_bm25(q: Query) -> bool {
+    for node in q.exprs {
+        if node.kind is .Call(c) && c.func is .Core(.Bm25) { return true }
+    }
+    false
+}
+
+/// Rewrite `bm25(tbl, ...)` calls whose first argument resolves to an FTS5
+/// source's hidden table-name column into internal `CoreFn.FtsBm25` calls.
+/// `fts_bind_bm25_slots` binds each recorded `arg0` directly to its source's
+/// non-addressable `Visibility.Internal` stats column after `prepare_sources`.
+/// `bm25(tbl COLLATE ...)` stays `CoreFn.Bm25` with `arg0` bound to the source's
+/// `Visibility.Rowid` slot (without enabling stats collection) so source
+/// dependencies stay intact, empty inputs and `LIMIT 0` return zero rows, and
+/// evaluated rows fail `Sql`.
+/// Unmatched calls stay `CoreFn.Bm25` for normal name resolution in `bind_query`.
+priv fn fts_lower_bm25(
+    mut q: Query,
+    s: Schema,
+    fts_srcs: [(u64, u64)],
+    src_cols: [Option<FtsSrcCols>],
+    mut plans: Vec<FtsSourcePlan>,
+) fails { Error } {
+    let n_exprs = q.exprs.len()
+    for i in 0..n_exprs {
+        let .Call(c) = q.exprs[i].kind else { continue }
+        if !(c.func is .Core(.Bm25)) || c.count == 0 { continue }
+        let arg0 = q.args[c.first.to_u64()]
+        let anode = q.exprs[arg0.raw]
+        let .Name(span) = anode.kind else { continue }
+        let name = span_str(q.lits.view_of(), span)
+        let qual: Option<str> = match anode.qualifier {
+            .Some(qs) => .Some(span_str(q.lits.view_of(), qs)),
+            .None => .None,
+        }
+        let scope: FtsTargetScope = if anode.in_main { .MainOnly } else { .Any }
+        let resolved = fts_resolve_target(q, s, fts_srcs, src_cols, q.sources.len(), name, qual, scope)?
+        let .Some((chosen, .None)) = resolved else { continue }
+        q.exprs[arg0.raw].kind = .Lit(.Null)
+        q.exprs[arg0.raw].qualifier = .None
+        q.exprs[arg0.raw].in_main = false
+        if anode.collate is .Some {
+            plans[chosen].bm25_collated_args.push(arg0)
+            continue
+        }
+        q.exprs[i].kind = .Call(Call { func: .Core(.FtsBm25), first: c.first, count: c.count })
+        plans[chosen].bm25_args.push(arg0)
+    }
+}
+
+priv fn find_source_slot(cols: [ColSpec], source_idx: u64, want: Visibility) -> u32 fails { Error } {
+    for ci in 0..cols.len() {
+        if cols[ci].source.to_u64() == source_idx && cols[ci].visibility == want {
+            return ci.to_u32()
+        }
+    }
+    fail .Corrupt
+}
+
+/// Bind each lowered `CoreFn.FtsBm25` first argument to its owning FTS5
+/// source's `Visibility.Internal` stats column, and each collated unlowered
+/// `CoreFn.Bm25` first argument to its `Visibility.Rowid` slot.
+priv fn fts_bind_bm25_slots(mut q: Query, cols: [ColSpec], plans: [FtsSourcePlan]) fails { Error } {
+    for fp in plans {
+        if fp.bm25_args.len() > 0 {
+            let col_idx = find_source_slot(cols, fp.source_idx, .Internal)?
+            for arg in fp.bm25_args {
+                q.exprs[arg.raw].kind = .Col(col_idx)
+            }
+        }
+        if fp.bm25_collated_args.len() > 0 {
+            let rowid_idx = find_source_slot(cols, fp.source_idx, .Rowid)?
+            for arg in fp.bm25_collated_args {
+                q.exprs[arg.raw].kind = .Col(rowid_idx)
+            }
+        }
+    }
+}
+
+priv fn fts_append_bm25_col(mut rel: Relation, ncols: u64) {
+    let col = result_column("", .None, .Binary, ncols + 1)
+    col.visibility = .Internal
+    rel.cols.push(move col)
+    rel.set_coll.push(.None)
+    rel.in_coll.push(.Binary)
+}
+
+priv fn fts_attach_empty_bm25(mut rel: Relation, base_retained: u64) fails { Error } {
+    let live = base_retained
+    charge(mut live, rel.retained)?
+    for ri in 0..rel.rows.len() {
+        charge(mut live, 32)?
+        charge(mut rel.retained, 32)?
+        rel.rows[ri].bytes += 32
+        rel.rows[ri].vals.push(.Blob([]))
+    }
+}
+
+priv fn compact_phrase_hits(
+    hits: [FtsTokenHit],
+    keep_ids: [i64],
+    ncols: u64,
+    repeats: u64,
+    mut retained: u64,
+) -> Bm25Phrase fails { Error } {
+    charge(mut retained, checked_mul_retained(keep_ids.len(), 24)?)?
+    let docs: Vec<Bm25Document> = Vec.with_capacity(keep_ids.len())
+    let counts: Vec<Bm25ColumnCount> = []
+    let hi: u64 = 0
+    let ki: u64 = 0
+    while hi < hits.len() && ki < keep_ids.len() {
+        let rid = hits[hi].rowid
+        if rid < keep_ids[ki] { hi += 1; continue }
+        if rid > keep_ids[ki] { ki += 1; continue }
+        let start = counts.len()
+        let positions = hits[hi].positions.view_of()
+        let pi: u64 = 0
+        while pi < positions.len() {
+            let column = positions[pi] >> 32
+            if column >= ncols { fail .Corrupt }
+            let count: u64 = 1
+            pi += 1
+            while pi < positions.len() && (positions[pi] >> 32) == column {
+                count += 1
+                pi += 1
+            }
+            charge(mut retained, 16)?
+            counts.push(Bm25ColumnCount { count, column: column.to_u32() })
+        }
+        docs.push(Bm25Document { rowid: rid, start, end: counts.len() })
+        hi += 1
+        ki += 1
+    }
+    Bm25Phrase { n_hit: hits.len(), repeats, docs: move docs, counts: move counts }
+}
+
+priv fn checked_add_corrupt(a: u64, b: u64) -> u64 fails { Error } {
+    try { a.checked_add(b)? } catch { std.Overflow => fail .Corrupt }
+}
+
+priv fn read_bm25_varint(raw: [u8], at: u64) -> (u64, u64) fails { Error } {
+    if at >= raw.len() { fail .Corrupt }
+    varint(raw, at)?
+}
+
+priv fn read_doc_tokens(mut p: Pager, sh: FtsShadows, ft: FtsTable, rowid: i64, mut d: Decode) -> u64 needs { std.sys.Fs } fails { Error } {
+    let sz_raw: Vec<u8> = if ft.content is .ContentlessDelete {
+        let .Some((sz, _)) = fts_get_docsize_cd(mut p, sh.docsize, rowid, mut d)? else { fail .Corrupt }
+        sz
+    } else {
+        let .Some(sz) = fts_get_blob(mut p, sh.docsize, rowid, mut d)? else { fail .Corrupt }
+        sz
+    }
+    let b = sz_raw.view_of()
+    let at: u64 = 0
+    let total: u64 = 0
+    for _ in 0..ft.cols.len() {
+        let (len_v, next) = read_bm25_varint(b, at)?
+        total = checked_add_corrupt(total, len_v)?
+        at = next
+    }
+    if at != b.len() { fail .Corrupt }
+    total
+}
+
+priv fn find_bm25_doc(docs: [Bm25Document], rowid: i64) -> Option<Bm25Document> {
+    let lo: u64 = 0
+    let hi: u64 = docs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if docs[mid].rowid < rowid { lo = mid + 1 }
+        else if docs[mid].rowid > rowid { hi = mid }
+        else { return .Some(docs[mid]) }
+    }
+    .None
+}
+
+/// Append one encoded BM25 stats blob per surviving row of `rel`.
+/// Layout: `norm: f64 LE`, `n_phrases: varint`, then for each phrase
+/// `idf: f64 LE`, `repeats: varint`, `n_pairs: varint`, and `n_pairs`
+/// `(column: varint, count: varint)` entries with `count > 0`.
+priv fn fts_attach_bm25_col(mut p: Pager, s: Schema, ft: FtsTable, bm: Bm25Index, base_retained: u64, mut rel: Relation) needs { std.sys.Fs } fails { Error } {
+    if rel.rows.len() == 0 { return }
+    let live = base_retained
+    charge(mut live, rel.retained)?
+    let sh = fts_open_shadows_read(p, s, ft)?
+    let d = decode_new()
+    let avg = fts_read_avg(mut p, sh, ft.cols.len(), mut d)?
+    let total_tokens: u64 = 0
+    for sum in avg.sums {
+        total_tokens = checked_add_corrupt(total_tokens, sum)?
+    }
+    if avg.n_row == 0 || total_tokens == 0 { fail .Corrupt }
+    charge(mut live, checked_mul_retained(bm.phrases.len(), 8)?)?
+    let idfs: Vec<f64> = Vec.with_capacity(bm.phrases.len())
+    for ph in bm.phrases {
+        if ph.n_hit == 0 || ph.n_hit > avg.n_row { fail .Corrupt }
+        let raw_idf = std.f64.ln(((avg.n_row - ph.n_hit).to_f64() + 0.5) / (ph.n_hit.to_f64() + 0.5))
+        idfs.push(if raw_idf <= 0.0 { BM25_MIN_IDF } else { raw_idf })
+    }
+    let avgdl = total_tokens.to_f64() / avg.n_row.to_f64()
+    let out = std.bytes.Bytes.new()
+    for ri in 0..rel.rows.len() {
+        let .Int(rid) = rel.rows[ri].vals[0] else { fail .Corrupt }
+        let doc_tokens = read_doc_tokens(mut p, sh, ft, rid, mut d)?
+        let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * doc_tokens.to_f64() / avgdl)
+        if out.cap() > 4_096 { out = std.bytes.Bytes.new() } else { out.clear() }
+        let scratch_cap = live
+        charge(mut scratch_cap, 8 + BM25_MAX_VARINT_BYTES)?
+        out.push_u64_le(norm.to_bits())
+        put_varint(mut out, bm.phrases.len())
+        for pi in 0..bm.phrases.len() {
+            let ph = bm.phrases[pi]
+            let .Some(doc) = find_bm25_doc(ph.docs.view_of(), rid) else { fail .Corrupt }
+            let pair_count = doc.end - doc.start
+            let phrase_bound = 8 + 2 * BM25_MAX_VARINT_BYTES
+            charge(mut scratch_cap, phrase_bound)?
+            charge(mut scratch_cap, checked_mul_retained(pair_count, 2 * BM25_MAX_VARINT_BYTES)?)?
+            out.push_u64_le(idfs[pi].to_bits())
+            put_varint(mut out, ph.repeats)
+            put_varint(mut out, pair_count)
+            for ci in doc.start..doc.end {
+                let entry = ph.counts[ci]
+                put_varint(mut out, entry.column.to_u64())
+                put_varint(mut out, entry.count)
+            }
+        }
+        let add: u64 = 32
+        charge(mut add, out.len())?
+        let copy_live = live
+        charge(mut copy_live, add)?
+        charge(mut copy_live, out.cap())?
+        charge(mut live, add)?
+        charge(mut rel.retained, add)?
+        let blob = own_bytes(out.view_of())
+        rel.rows[ri].bytes += add
+        rel.rows[ri].vals.push(.Blob(move blob))
+    }
+}
+
+/// Evaluate an unlowered `bm25(...)` call: evaluate arguments first so operand
+/// errors (such as a missing external-content row) surface, then fail `Sql`.
+priv fn eval_unlowered_bm25(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    for k in 0..args.len() {
+        let _ = arg_at(q, row, args, k, mut tmp)?
+    }
+    fail .Sql { at: 0 }
+}
+
+/// Evaluate a lowered internal `CoreFn.FtsBm25(stats_blob, w0, w1, ...)` call.
+priv fn eval_fts_bm25(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    if args.len() == 0 { fail .Corrupt }
+    let inline_weights: [f64; 8] = [1.0; 8]
+    let extra_weights: Vec<f64> = []
+    let n_weights = args.len() - 1
+    for k in 0..n_weights {
+        let wv = arg_at(q, row, args, k + 1, mut tmp)?
+        let w = real_of(numeric(wv, row.buf(q, tmp)))
+        if k < BM25_INLINE_WEIGHTS { inline_weights[k] = w } else { extra_weights.push(w) }
+    }
+    let stats = arg_at(q, row, args, 0, mut tmp)?
+    if stats is .Null { fail .Sql { at: 0 } }
+    if !(stats is .Blob | .LitBlob | .AggBlob) { fail .Corrupt }
+    let raw = val_bytes(stats, row.buf(q, tmp))
+    if raw.len() == 0 { return .Real(0.0) }
+    if raw.len() < 8 { fail .Corrupt }
+    let norm = std.f64.from_bits(std.bytes.load_u64_le(raw, 0))
+    let (n_phrases, at) = read_bm25_varint(raw, 8)?
+    let score: f64 = 0.0
+    for _ in 0..n_phrases {
+        if raw.len() - at < 8 { fail .Corrupt }
+        let idf = std.f64.from_bits(std.bytes.load_u64_le(raw, at))
+        let (repeats, at1) = read_bm25_varint(raw, at + 8)?
+        let (n_pairs, at2) = read_bm25_varint(raw, at1)?
+        at = at2
+        let freq: f64 = 0.0
+        for _ in 0..n_pairs {
+            let (col, at3) = read_bm25_varint(raw, at)?
+            let (count, at4) = read_bm25_varint(raw, at3)?
+            at = at4
+            let weight = if col < n_weights {
+                if col < BM25_INLINE_WEIGHTS { inline_weights[col] } else { extra_weights[col - BM25_INLINE_WEIGHTS] }
+            } else {
+                1.0
+            }
+            freq += weight * count.to_f64()
+        }
+        if freq != 0.0 {
+            let numerator = freq * (BM25_K1 + 1.0)
+            let denominator = freq + norm
+            let ratio = if denominator == 0.0 {
+                if numerator > 0.0 { std.f64.INFINITY }
+                else if numerator < 0.0 { -std.f64.INFINITY }
+                else { std.f64.NAN }
+            } else {
+                numerator / denominator
+            }
+            let term = idf * ratio
+            score += if repeats == 1 { term } else { term * repeats.to_f64() }
+        }
+    }
+    if at != raw.len() { fail .Corrupt }
+    number_result(if score == 0.0 { 0.0 } else { -score })
+}

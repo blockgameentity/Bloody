@@ -1,0 +1,245 @@
+/// Shared Linux `sigaction(2)` wrapper handling glibc/musl vs Android Bionic LP64 layout.
+///
+/// Android builds share the Linux target (`std.os.linux()`), but Bionic's little-endian LP64
+/// `struct sigaction` is 32 bytes (`sa_flags` at 0, `sa_handler` at 8, 8-byte `sa_mask` at 16,
+/// `sa_restorer` at 24) rather than glibc/musl's 152-byte layout (`sa_handler` at 0, `sa_mask`
+/// at 8, `sa_flags` at 136, `sa_restorer` at 144). Because `SIGKILL` (9) cannot have an action
+/// installed, querying `sigaction(SIGKILL, NULL, &probe)` always succeeds with `sa_flags == 0`:
+/// glibc and musl overwrite byte 136 with `0`, while Bionic leaves the pre-filled sentinel
+/// untouched. The probe is async-signal-safe, `fork`-safe, fail-closed on probe error, and cached
+/// in `RtRoot`.
+namespace std.rt;
+
+/// `sa_flags` sentinel written into a `SIGKILL` query before calling `sigaction(2)`.
+priv const LINUX_SA_PROBE_SENTINEL: i32 = -1
+
+/// Cached `RtRoot[ROOT_LINUX_SIGACTION_ABI]` states: `0` unset, `1` glibc/musl, `2` Bionic LP64.
+priv const LINUX_SA_ABI_UNKNOWN: u32 = 0
+priv const LINUX_SA_ABI_GLIBC: u32 = 1
+priv const LINUX_SA_ABI_BIONIC: u32 = 2
+
+/// Raw Linux `sigaction(2)` seam for normal-context and post-`fork` callers.
+@target(os: "linux")
+priv shareable extern service LinuxSigactionSys {
+    fn sigaction(
+        sig: i32,
+        act: Option<std.os.LinuxSigaction>,
+        mut old: std.os.LinuxSigaction,
+    ) -> i32 = "sigaction";
+}
+
+/// `act` in Bionic's little-endian LP64 `struct sigaction` (Android): `sa_flags` at 0,
+/// `sa_handler` at 8, an 8-byte `sa_mask` at 16, and `sa_restorer` at 24, held in the leading
+/// words of the glibc struct.
+@inline
+@overflow(wrap)
+priv fn to_bionic_sigaction(act: std.os.LinuxSigaction) -> std.os.LinuxSigaction {
+    let mask: [u64; 16] = [0; 16]
+    mask[0] = act.handler
+    mask[1] = act.mask[0]
+    mask[2] = act.restorer
+    std.os.LinuxSigaction {
+        handler: act.flags.to_u32().to_u64(),
+        mask,
+        flags: 0,
+        pad: 0,
+        restorer: 0,
+    }
+}
+
+/// Reads back what Bionic wrote over `raw`, ignoring the 4 padding bytes after `sa_flags`.
+@inline
+@overflow(wrap)
+priv fn from_bionic_sigaction(raw: std.os.LinuxSigaction) -> std.os.LinuxSigaction {
+    let mask: [u64; 16] = [0; 16]
+    mask[0] = raw.mask[1]
+    std.os.LinuxSigaction {
+        handler: raw.mask[0],
+        mask,
+        flags: (raw.handler & 0xffff_ffff).to_u32().to_i32(),
+        pad: 0,
+        restorer: raw.mask[2],
+    }
+}
+
+/// Pre-filled `LinuxSigaction` buffer for a `SIGKILL` ABI layout probe.
+@inline
+@overflow(wrap)
+priv fn linux_sigaction_probe_buf() -> std.os.LinuxSigaction {
+    std.os.LinuxSigaction {
+        handler: 0,
+        mask: [0; 16],
+        flags: LINUX_SA_PROBE_SENTINEL,
+        pad: 0,
+        restorer: 0,
+    }
+}
+
+/// Encodes `act` for `sigaction(2)` in Bionic (`bionic == true`) or glibc/musl layout.
+@inline
+@overflow(wrap)
+priv fn linux_sigaction_encode(
+    bionic: bool,
+    act: Option<std.os.LinuxSigaction>,
+) -> Option<std.os.LinuxSigaction> {
+    match act {
+        .Some(want) => .Some(if bionic { to_bionic_sigaction(want) } else { want }),
+        .None => .None,
+    }
+}
+
+/// Decodes `raw` from `sigaction(2)` in Bionic (`bionic == true`) or glibc/musl layout.
+@inline
+@overflow(wrap)
+priv fn linux_sigaction_decode(
+    bionic: bool,
+    raw: std.os.LinuxSigaction,
+) -> std.os.LinuxSigaction {
+    if bionic { from_bionic_sigaction(raw) } else { raw }
+}
+
+/// Maps a completed `SIGKILL` probe buffer to its cached ABI tag (`LINUX_SA_ABI_BIONIC` or
+/// `LINUX_SA_ABI_GLIBC`).
+@inline
+@overflow(wrap)
+priv fn linux_sigaction_abi_tag(probe: std.os.LinuxSigaction) -> u32 {
+    if probe.flags == LINUX_SA_PROBE_SENTINEL { LINUX_SA_ABI_BIONIC } else { LINUX_SA_ABI_GLIBC }
+}
+
+/// Reads the cached `RtRoot[ROOT_LINUX_SIGACTION_ABI]` tag (`0` unset, `1` glibc/musl, `2` Bionic)
+/// via `rt_root_addr<RtRoot>()` for normal-context and post-`fork` callers.
+@inline
+@overflow(wrap)
+priv fn linux_sigaction_abi_load() -> u32 {
+    std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_LINUX_SIGACTION_ABI, .Acquire)
+}
+
+/// Publishes `tag` into `RtRoot[ROOT_LINUX_SIGACTION_ABI]` on the first `0 -> tag` transition
+/// via `rt_root_addr<RtRoot>()` for normal-context and post-`fork` callers.
+@inline
+@overflow(wrap)
+priv fn linux_sigaction_abi_publish(tag: u32) {
+    let _ = std.rt.atomic_cas_at<u32>(
+        rt_root_addr<RtRoot>() + ROOT_LINUX_SIGACTION_ABI,
+        LINUX_SA_ABI_UNKNOWN,
+        tag,
+        .AcqRel,
+        .Acquire,
+    )
+}
+
+/// Probes immutable `SIGKILL` through `raw` and returns the classified ABI tag, or
+/// `LINUX_SA_ABI_UNKNOWN` when `raw` fails.
+@inline
+@overflow(wrap)
+priv fn linux_sigaction_probe(
+    raw: (i32, Option<std.os.LinuxSigaction>, mut std.os.LinuxSigaction) -> i32,
+) -> u32 {
+    let probe = linux_sigaction_probe_buf()
+    if raw(std.sys.SIGKILL, .None, mut probe) != 0 { return LINUX_SA_ABI_UNKNOWN }
+    linux_sigaction_abi_tag(probe)
+}
+
+/// Returns the cached Linux libc `sigaction(2)` ABI tag (`LINUX_SA_ABI_GLIBC` or
+/// `LINUX_SA_ABI_BIONIC`), probing immutable `SIGKILL` on a cache miss (concurrent misses may each
+/// probe; the first `0 -> tag` CAS publishes). Returns `LINUX_SA_ABI_UNKNOWN` off Linux or when the
+/// probe fails, and does not publish on failure.
+@overflow(wrap)
+priv fn linux_sigaction_abi() -> u32 {
+    if !std.os.linux() { return LINUX_SA_ABI_UNKNOWN }
+    let cached = linux_sigaction_abi_load()
+    if cached != LINUX_SA_ABI_UNKNOWN { return cached }
+    let tag = provide { LinuxSigactionSys } {
+        linux_sigaction_probe { s, a, mut o =>
+            if std.os.linux() { LinuxSigactionSys.sigaction(s, a, mut o) } else { -1 }
+        }
+    }
+    if tag != LINUX_SA_ABI_UNKNOWN {
+        linux_sigaction_abi_publish(tag)
+    }
+    tag
+}
+
+/// Shared probe-and-dispatch state machine for Linux `sigaction(2)`.
+/// When `cache == LINUX_SA_ABI_UNKNOWN`, queries immutable `SIGKILL` through `raw` to distinguish
+/// glibc/musl from Bionic LP64; if the probe fails, returns `-1` immediately (leaving `cache`
+/// unset and skipping the target call) so Bionic never receives a malformed glibc-layout action.
+@overflow(wrap)
+priv fn linux_sigaction_core(
+    mut cache: u32,
+    signo: i32,
+    act: Option<std.os.LinuxSigaction>,
+    mut old: std.os.LinuxSigaction,
+    raw: (i32, Option<std.os.LinuxSigaction>, mut std.os.LinuxSigaction) -> i32,
+) -> i32 {
+    let tag = cache
+    if tag == LINUX_SA_ABI_UNKNOWN {
+        tag = linux_sigaction_probe(raw)
+        if tag == LINUX_SA_ABI_UNKNOWN { return -1 }
+        cache = tag
+    }
+    let bionic = tag == LINUX_SA_ABI_BIONIC
+    let native = linux_sigaction_encode(bionic, act)
+    if raw(signo, native, mut old) != 0 { return -1 }
+    old = linux_sigaction_decode(bionic, old)
+    0
+}
+
+/// Linux `sigaction(2)` in the loaded libc's layout for normal-context and post-`fork` callers.
+/// Caches the `SIGKILL` ABI probe in `RtRoot[ROOT_LINUX_SIGACTION_ABI]`; signal handlers must
+/// use [[linux_sigaction_signal_safe]] in `std/rt/term_exit/abi.blood` instead so `@budget`
+/// step counting cannot reach them. Returns `-1` on failure (with `errno` set on Linux, or
+/// without setting `errno` on non-Linux), leaving `old` unspecified.
+@overflow(wrap)
+priv fn linux_sigaction(
+    signo: i32,
+    act: Option<std.os.LinuxSigaction>,
+    mut old: std.os.LinuxSigaction,
+) -> i32 needs { LinuxSigactionSys } {
+    if !std.os.linux() { return -1 }
+    let cached = linux_sigaction_abi_load()
+    let next = cached
+    let rc = linux_sigaction_core(
+        mut next,
+        signo,
+        act,
+        mut old,
+        { s, a, mut o => if std.os.linux() { LinuxSigactionSys.sigaction(s, a, mut o) } else { -1 } },
+    )
+    if cached == LINUX_SA_ABI_UNKNOWN && next != LINUX_SA_ABI_UNKNOWN {
+        linux_sigaction_abi_publish(next)
+    }
+    rc
+}
+
+/// [[linux_sigaction]] for normal-context callers: returns `0` or the errno (`ENOSYS` off Linux).
+priv fn linux_sigaction_errno(
+    signo: i32,
+    act: Option<std.os.LinuxSigaction>,
+    mut old: std.os.LinuxSigaction,
+) -> i32 {
+    if !std.os.linux() { return std.os.ENOSYS }
+    let rc = provide { LinuxSigactionSys } { linux_sigaction(signo, act, mut old) }
+    if rc == 0 { 0 } else { rt_posix_errno(std.os.EINVAL) }
+}
+
+/// [[linux_sigaction_errno]] under the name `std.sys` files can reach.
+priv fn std.sys.linux_sigaction_errno(
+    signo: i32,
+    act: Option<std.os.LinuxSigaction>,
+    mut old: std.os.LinuxSigaction,
+) -> i32 {
+    std.rt.linux_sigaction_errno(signo, act, mut old)
+}
+
+/// [[linux_sigaction]] for the `fork` child in `std/sys/process/linux_chdir.blood`.
+@inline
+@overflow(wrap)
+priv fn std.fork_sigaction(
+    signo: i32,
+    act: Option<std.os.LinuxSigaction>,
+    mut old: std.os.LinuxSigaction,
+) -> i32 {
+    if !std.os.linux() { return -1 }
+    provide { LinuxSigactionSys } { linux_sigaction(signo, act, mut old) }
+}

@@ -1,0 +1,697 @@
+/// Unit tests for `blood.lsp` byte-span indexing, last-good snapshots, offset mapping,
+/// and LSP 3.17 payloads (`DocumentSymbol`, diagnostic sorting and publishing, and `Hover`).
+namespace blood.lsp;
+
+fn lsp_idx_test_def(def_index: u64, lo: u64, hi: u64, sel_lo: u64, sel_hi: u64, move exprs: Vec<IndexedExpr>) -> IndexedDef {
+    IndexedDef {
+        def_index,
+        span: ByteSpan.new(lo, hi),
+        selection_span: ByteSpan.new(sel_lo, sel_hi),
+        parent_def_index: Option.None,
+        exprs,
+    }
+}
+
+fn lsp_idx_test_sym(id: u64, parent_id: Option<u64>, name: str, kind: u32, lo: u64, hi: u64, sel_lo: u64, sel_hi: u64) -> SymbolDraft {
+    SymbolDraft {
+        id,
+        parent_id,
+        name: name.clone(),
+        detail: Option.None,
+        kind,
+        span: ByteSpan.new(lo, hi),
+        selection_span: ByteSpan.new(sel_lo, sel_hi),
+    }
+}
+
+priv fn DocSnapshot.lookup_mapped(snap: DocSnapshot, live_text: str, live_offset: u64) -> Option<LookupHit> {
+    let mapped = map_unchanged_offset_to_old(snap.text, live_text, live_offset) ?? return .None
+    snap.index.lookup(mapped)
+}
+
+test "lsp index: ByteSpan normalizes, clamps, maps item-relative spans, and handles ranges" {
+    let inverted: ByteSpan = ByteSpan.new(10u64, 4u64)
+    assert inverted == ByteSpan { lo: 10u64, hi: 10u64 }
+    assert inverted.is_empty() && inverted.len() == 0u64
+    assert !inverted.contains(10u64) && inverted.touches(10u64)
+
+    let outer: ByteSpan = ByteSpan.new(5u64, 15u64)
+    assert ByteSpan.clamp_within(ByteSpan.new(1u64, 8u64), outer) == ByteSpan { lo: 5u64, hi: 8u64 }
+    assert ByteSpan.clamp_within(ByteSpan.new(12u64, 30u64), outer) == ByteSpan { lo: 12u64, hi: 15u64 }
+    assert ByteSpan.clamp_within(ByteSpan.new(0u64, 2u64), outer) == ByteSpan { lo: 5u64, hi: 5u64 }
+    assert ByteSpan.clamp_within(ByteSpan.new(20u64, 25u64), outer) == ByteSpan { lo: 15u64, hi: 15u64 }
+
+    // Post-prefix item-relative spans anchored at file byte 100 (matching SourceMap.expr_spans).
+    assert ByteSpan.from_item_rel(100u64, 0u64, 0u64) is Option.None
+    assert ByteSpan.from_item_rel(0u64, 0u64, 0u64) is Option.None
+    assert ByteSpan.from_item_rel(std.u64.MAX, 0u64, 0u64) is Option.None
+    assert ByteSpan.from_item_rel(100u64, 0u64, 10u64) == Option.Some(ByteSpan { lo: 100u64, hi: 110u64 })
+    assert ByteSpan.from_item_rel(100u64, 15u64, 5u64) == Option.Some(ByteSpan { lo: 115u64, hi: 120u64 })
+    assert ByteSpan.from_item_rel(100u64, 20u64, 0u64) == Option.Some(ByteSpan { lo: 120u64, hi: 120u64 })
+    assert ByteSpan.from_item_rel(100u64, 15u64, 10u64) == Option.Some(ByteSpan { lo: 115u64, hi: 125u64 })
+    assert ByteSpan.from_item_rel(100u64, 24u64, 3u64) == Option.Some(ByteSpan { lo: 124u64, hi: 127u64 })
+    assert ByteSpan.from_item_rel(0u64, 5u64, 3u64) == Option.Some(ByteSpan { lo: 5u64, hi: 8u64 })
+    assert ByteSpan.from_item_rel(100u64, std.u64.MAX, 10u64) == Option.Some(ByteSpan { lo: std.u64.MAX, hi: std.u64.MAX })
+    assert ByteSpan.from_item_rel(std.u64.MAX - 2u64, 1u64, 10u64) == Option.Some(ByteSpan { lo: std.u64.MAX - 1u64, hi: std.u64.MAX })
+    assert ByteSpan.from_item_rel(std.u64.MAX, 0u64, 5u64) == Option.Some(ByteSpan { lo: std.u64.MAX, hi: std.u64.MAX })
+
+    // Round-trip ByteSpan <-> Range with UTF-16 surrogate pair.
+    let src: str = "a😀b"
+    let li: LineIndex = LineIndex.build(src)
+    let r: Range = ByteSpan.new(1u64, 5u64).to_range(li, src, PositionEncoding.Utf16)
+    assert r == Range { start: Position { line: 0u32, character: 1u32 }, end: Position { line: 0u32, character: 3u32 } }
+    assert range_to_span(li, src, r, PositionEncoding.Utf16) == ByteSpan { lo: 1u64, hi: 5u64 }
+}
+
+test "lsp index: FileIndex picks innermost nested def/expr and favors strict over boundary touch" {
+    let empty: FileIndex = FileIndex.build([])
+    assert empty.defs.is_empty()
+    assert empty.lookup(0u64) is Option.None
+
+    // Outer impl [0, 200) containing method1 [25, 80) and method2 [100, 150), plus later fn [220, 260).
+    let m1_exprs: Vec<IndexedExpr> = [
+        IndexedExpr { expr_id: 2u32, span: ByteSpan.new(40u64, 43u64) },
+        IndexedExpr { expr_id: 1u32, span: ByteSpan.new(35u64, 50u64) },
+        IndexedExpr { expr_id: 3u32, span: ByteSpan.new(60u64, 65u64) },
+        IndexedExpr { expr_id: 4u32, span: ByteSpan.new(65u64, 70u64) },
+    ]
+    let m2_exprs: Vec<IndexedExpr> = [
+        IndexedExpr { expr_id: 9u32, span: ByteSpan.new(110u64, 114u64) },
+    ]
+    let defs: Vec<IndexedDef> = [
+        lsp_idx_test_def(30u64, 220u64, 260u64, 223u64, 226u64, []),
+        lsp_idx_test_def(11u64, 25u64, 80u64, 28u64, 34u64, m1_exprs),
+        lsp_idx_test_def(10u64, 0u64, 200u64, 0u64, 250u64, []),
+        lsp_idx_test_def(12u64, 100u64, 150u64, 103u64, 109u64, m2_exprs),
+    ]
+    let idx: FileIndex = FileIndex.build(defs)
+    assert idx.defs.len() == 4
+
+    // selection_span of def 10 was clamped inside [0, 200).
+    let sel10: Option<ByteSpan> = .None
+    for i in 0..idx.defs.len() {
+        if idx.defs[i].def_index == 10 {
+            sel10 = .Some(idx.defs[i].selection_span)
+        }
+    }
+    assert sel10 == .Some(ByteSpan { lo: 0, hi: 200 })
+
+    // Inside impl header -> def 10, no expr.
+    assert idx.lookup(10u64) == Option.Some(LookupHit { def_index: 10u64, expr_id: Option.None, span: ByteSpan { lo: 0u64, hi: 200u64 } })
+    // Inside nested expr 2 [40, 43) within expr 1 [35, 50) within method1 -> expr 2 wins.
+    assert idx.lookup(41u64) == Option.Some(LookupHit { def_index: 11u64, expr_id: Option.Some(2u32), span: ByteSpan { lo: 40u64, hi: 43u64 } })
+    // At boundary 43 between expr 2 end and enclosing expr 1 -> strict expr 1 wins.
+    assert idx.lookup(43u64) == Option.Some(LookupHit { def_index: 11u64, expr_id: Option.Some(1u32), span: ByteSpan { lo: 35u64, hi: 50u64 } })
+    // At boundary 65 between adjacent expr 3 [60, 65) and expr 4 [65, 70) -> strict expr 4 wins.
+    assert idx.lookup(65u64) == Option.Some(LookupHit { def_index: 11u64, expr_id: Option.Some(4u32), span: ByteSpan { lo: 65u64, hi: 70u64 } })
+    // Gap between method1 and method2 -> still inside enclosing impl 10 (max_hi pruning keeps it).
+    assert idx.lookup(90u64) == Option.Some(LookupHit { def_index: 10u64, expr_id: Option.None, span: ByteSpan { lo: 0u64, hi: 200u64 } })
+    // At closing boundary of lone leaf expr 9 [110, 114) inside method2 -> touch fallback hits expr 9.
+    assert idx.lookup(114u64) == Option.Some(LookupHit { def_index: 12u64, expr_id: Option.Some(9u32), span: ByteSpan { lo: 110u64, hi: 114u64 } })
+    // Closing boundary of def 10 [0, 200) -> touch fallback hits def 10; 210 is a gap -> None.
+    assert idx.lookup(200u64) == Option.Some(LookupHit { def_index: 10u64, expr_id: Option.None, span: ByteSpan { lo: 0u64, hi: 200u64 } })
+    assert idx.lookup(210u64) is Option.None
+    // Past last def -> None.
+    assert idx.lookup(261u64) is Option.None
+}
+
+test "lsp index: map_offset_to_old and SnapshotStore keep lookups aligned across edits and UTF-8" {
+    let old_src: str = "fn a() { 1 }\nfn b() { 2 }"
+    // Insert "let broken = " inside line 0 (13 bytes at offset 9).
+    let new_src: str = "fn a() { let broken = 1 }\nfn b() { 2 }"
+    // Before edit: unchanged.
+    assert map_offset_to_old(old_src, new_src, 3u64) == 3u64
+    // Inside edit: maps to edit start (9).
+    assert map_offset_to_old(old_src, new_src, 15u64) == 9u64
+    // After edit ("b" is at byte 16 in old_src, byte 29 in new_src): shifted back by 13.
+    assert map_offset_to_old(old_src, new_src, 29u64) == 16u64
+    // Past EOF clamps to old EOF.
+    assert map_offset_to_old(old_src, new_src, 999u64) == old_src.len()
+    // Deletion shifts forward into old_src.
+    assert map_offset_to_old("aXYbc", "abc", 2u64) == 4u64
+    // Multi-byte UTF-8 ("é" vs "ê" share leading 0xC3) floors to scalar start (byte 3).
+    assert map_offset_to_old("café", "cafê", 4u64) == 3u64
+
+    let docs: OpenDocs = OpenDocs.new()
+    docs.open("file:///workspace/a.blood", "blood", 1i64, old_src)
+    let doc: OpenDoc = match docs.get_cloned("file:///workspace/a.blood") {
+        Option.Some(value) => value,
+        Option.None => {
+            assert false
+            return
+        },
+    }
+    let idx: FileIndex = FileIndex.build([
+        lsp_idx_test_def(1u64, 0u64, 12u64, 3u64, 4u64, []),
+        lsp_idx_test_def(2u64, 13u64, 25u64, 16u64, 17u64, []),
+    ])
+    let snaps: SnapshotStore = SnapshotStore.new()
+    snaps.record_doc(doc, idx)
+    assert snaps.entries.len() == 1
+    let snap: DocSnapshot = match snaps.get_cloned("file:///workspace/a.blood") {
+        Option.Some(value) => value,
+        Option.None => {
+            assert false
+            return
+        },
+    }
+    assert snap.lookup_mapped(new_src, 29u64) == Option.Some(LookupHit { def_index: 2u64, expr_id: Option.None, span: ByteSpan { lo: 13u64, hi: 25u64 } })
+    assert snaps.remove("file:///workspace/a.blood")
+    assert snaps.entries.len() == 0
+    assert snaps.get_cloned("file:///workspace/a.blood") is .None
+}
+
+test "lsp index: map_offset_to_old prefers nonempty suffix at deletion boundary" {
+    let old_src: str = "fn f() { a + b }"
+    let live_src: str = "fn f() { b }"
+    // Pure deletion of "a + ": pref == 9 == new_len - suff with nonempty suffix "b }".
+    assert map_offset_to_old(old_src, live_src, 8u64) == 8u64
+    assert map_offset_to_old(old_src, live_src, 9u64) == 13u64
+    assert map_offset_to_old(old_src, live_src, 10u64) == 14u64
+
+    // First surviving byte after mid-string and leading deletions.
+    assert map_offset_to_old("aXYbc", "abc", 0u64) == 0u64
+    assert map_offset_to_old("aXYbc", "abc", 1u64) == 3u64
+    assert map_offset_to_old("aXYbc", "abc", 2u64) == 4u64
+    assert map_offset_to_old("aXYbc", "abc", 3u64) == 5u64
+    assert map_offset_to_old("XYbc", "bc", 0u64) == 2u64
+
+    // Empty suffix (suff == 0): trailing deletions stay at pref; trailing replacements clamp EOF to old_len.
+    assert map_offset_to_old("abcXY", "abc", 3u64) == 3u64
+    assert map_offset_to_old("abcXY", "abc", 99u64) == 3u64
+    assert map_offset_to_old("abc", "", 0u64) == 0u64
+    assert map_offset_to_old("", "", 0u64) == 0u64
+    assert map_offset_to_old("aa", "a", 0u64) == 0u64
+    assert map_offset_to_old("aa", "a", 1u64) == 1u64
+    assert map_offset_to_old("aXY", "aZ", 1u64) == 1u64
+    assert map_offset_to_old("aXY", "aZ", 2u64) == 3u64
+    assert map_offset_to_old("aXY", "aZ", 99u64) == 3u64
+    assert map_offset_to_old("café", "cafê", 99u64) == 5u64
+
+    // Insertion and mid-string replacement boundaries (pref < suff_start) keep pref at edit start.
+    assert map_offset_to_old("abc", "aXYbc", 0u64) == 0u64
+    assert map_offset_to_old("abc", "aXYbc", 1u64) == 1u64
+    assert map_offset_to_old("abc", "aXYbc", 2u64) == 1u64
+    assert map_offset_to_old("abc", "aXYbc", 3u64) == 1u64
+    assert map_offset_to_old("abc", "aXYbc", 4u64) == 2u64
+    assert map_offset_to_old("abc", "abcXY", 3u64) == 3u64
+    assert map_offset_to_old("abc", "abcXY", 5u64) == 3u64
+    assert map_offset_to_old("", "abc", 0u64) == 0u64
+    assert map_offset_to_old("aXYbc", "aZbc", 1u64) == 1u64
+    assert map_offset_to_old("aXYbc", "aZbc", 2u64) == 3u64
+    assert map_offset_to_old("abc", "abc", 3u64) == 3u64
+
+    // Same-line repeats must not slide a hunk across a mid-line suffix start.
+    let decl = "pub fn f() {}"
+    let sp = ByteSpan.new(0u64, decl.len())
+    assert map_span_to_live(decl, "pub fn f() {} /* pub fn f() {}", sp) == sp
+    assert map_span_to_live("pub fn f() {} // pub fn f() {}", decl, sp) == sp
+
+    let docs: OpenDocs = OpenDocs.new()
+    docs.open("file:///workspace/b.blood", "blood", 1i64, old_src)
+    let doc: OpenDoc = match docs.get_cloned("file:///workspace/b.blood") {
+        Option.Some(value) => value,
+        Option.None => {
+            assert false
+            return
+        },
+    }
+    let exprs: Vec<IndexedExpr> = [
+        IndexedExpr { expr_id: 1u32, span: ByteSpan.new(9u64, 10u64) },
+        IndexedExpr { expr_id: 2u32, span: ByteSpan.new(13u64, 14u64) },
+    ]
+    let idx: FileIndex = FileIndex.build([
+        lsp_idx_test_def(1u64, 0u64, 16u64, 3u64, 4u64, exprs),
+    ])
+    let snaps: SnapshotStore = SnapshotStore.new()
+    snaps.record_doc(doc, idx)
+    let snap: DocSnapshot = match snaps.get_cloned("file:///workspace/b.blood") {
+        Option.Some(value) => value,
+        Option.None => {
+            assert false
+            return
+        },
+    }
+    assert snap.lookup_mapped(live_src, 9u64) == Option.Some(LookupHit { def_index: 1u64, expr_id: Option.Some(2u32), span: ByteSpan { lo: 13u64, hi: 14u64 } })
+}
+
+test "lsp index: build_document_symbols nests, sorts, clamps selectionRange, and breaks cycles" {
+    assert def_tag_to_symbol_kind("fn") == SYMBOL_FUNCTION
+    assert def_tag_to_symbol_kind("test") == SYMBOL_FUNCTION
+    assert def_tag_to_symbol_kind("method") == SYMBOL_METHOD
+    assert def_tag_to_symbol_kind("op") == SYMBOL_METHOD
+    assert def_tag_to_symbol_kind("struct") == SYMBOL_STRUCT
+    assert def_tag_to_symbol_kind("enum") == SYMBOL_ENUM
+    assert def_tag_to_symbol_kind("refined") == SYMBOL_TYPE_PARAMETER
+    assert def_tag_to_symbol_kind("trait") == SYMBOL_INTERFACE
+    assert def_tag_to_symbol_kind("service") == SYMBOL_INTERFACE
+    assert def_tag_to_symbol_kind("const") == SYMBOL_CONSTANT
+    assert def_tag_to_symbol_kind("field") == SYMBOL_FIELD
+    assert def_tag_to_symbol_kind("variant") == SYMBOL_ENUM_MEMBER
+    assert def_tag_to_symbol_kind("namespace") == SYMBOL_NAMESPACE
+    assert def_tag_to_symbol_kind("bundle") == SYMBOL_NAMESPACE
+    assert def_tag_to_symbol_kind("impl") == SYMBOL_MODULE
+    assert def_tag_to_symbol_kind("layer") == SYMBOL_MODULE
+
+    let src: str = "struct S {\n    x: u64,\n    y: u64,\n}\nfn helper() { 0 }"
+    let li: LineIndex = LineIndex.build(src)
+    let drafts: Vec<SymbolDraft> = [
+        // Out-of-order child with out-of-bounds selection_span.
+        lsp_idx_test_sym(3u64, Option.Some(1u64), "y", SYMBOL_FIELD, 27u64, 33u64, 0u64, 50u64),
+        // Missing parent -> promoted to root; blank name -> "<anonymous>".
+        lsp_idx_test_sym(4u64, Option.Some(999u64), "   ", SYMBOL_FUNCTION, 37u64, 54u64, 40u64, 46u64),
+        // Parent struct.
+        lsp_idx_test_sym(1u64, Option.None, "S", SYMBOL_STRUCT, 0u64, 36u64, 7u64, 8u64),
+        // Earlier child.
+        lsp_idx_test_sym(2u64, Option.Some(1u64), "x", SYMBOL_FIELD, 15u64, 21u64, 15u64, 16u64),
+    ]
+    let syms: Vec<DocumentSymbol> = build_document_symbols(drafts, li, src, PositionEncoding.Utf16)
+    assert syms.len() == 2u64
+    assert syms[0u64].name == "S"
+    assert syms[0u64].children.len() == 2u64
+    assert syms[0u64].children[0u64].name == "x"
+    assert syms[0u64].children[1u64].name == "y"
+    let outer: Range = syms[0].children[1].range
+    let inner: Range = syms[0].children[1].selection_range
+    assert !(compare_positions(inner.start, outer.start) is .Less)
+    assert !(compare_positions(outer.end, inner.end) is .Less)
+    assert syms[1u64].name == "<anonymous>"
+
+    // Cycle (10 -> 11 -> 10) and self-parent (12 -> 12) terminate without dropping symbols.
+    let cyclic: Vec<SymbolDraft> = [
+        lsp_idx_test_sym(10u64, Option.Some(11u64), "a", SYMBOL_FUNCTION, 0u64, 5u64, 0u64, 1u64),
+        lsp_idx_test_sym(11u64, Option.Some(10u64), "b", SYMBOL_FUNCTION, 6u64, 10u64, 6u64, 7u64),
+        lsp_idx_test_sym(12u64, Option.Some(12u64), "c", SYMBOL_FUNCTION, 11u64, 15u64, 11u64, 12u64),
+    ]
+    let c_syms: Vec<DocumentSymbol> = build_document_symbols(cyclic, li, src, PositionEncoding.Utf8)
+    assert c_syms.len() == 2u64
+    assert c_syms[0u64].name == "a" && c_syms[0u64].children.len() == 1u64 && c_syms[0u64].children[0u64].name == "b"
+    assert c_syms[1u64].name == "c" && c_syms[1u64].children.len() == 0u64
+}
+
+fn lsp_idx_collect_names(syms: Vec<DocumentSymbol>, mut names: Vec<str>) {
+    let i: u64 = 0u64
+    while i < syms.len() {
+        names.push(syms[i].name.clone())
+        lsp_idx_collect_names(syms[i].children, mut names)
+        i += 1u64
+    }
+}
+
+fn lsp_idx_max_depth(syms: Vec<DocumentSymbol>, depth: u64) -> u64 {
+    let best: u64 = 0u64
+    let i: u64 = 0u64
+    while i < syms.len() {
+        if depth > best {
+            best = depth
+        }
+        let sub: u64 = lsp_idx_max_depth(syms[i].children, depth + 1u64)
+        if sub > best {
+            best = sub
+        }
+        i += 1u64
+    }
+    best
+}
+
+test "lsp index: build_document_symbols preserves non-cycle tails and breaks multi-node cycles" {
+    let src: str = std.text.repeat("a", 64u64)
+    let li: LineIndex = LineIndex.build(src)
+
+    // Empty and single-node inputs.
+    assert build_document_symbols([], li, src, PositionEncoding.Utf8).len() == 0u64
+    let single: Vec<DocumentSymbol> = build_document_symbols(
+        [lsp_idx_test_sym(1u64, .None, "only", SYMBOL_FUNCTION, 0u64, 2u64, 0u64, 1u64)],
+        li,
+        src,
+        PositionEncoding.Utf8,
+    )
+    assert single.len() == 1u64 && single[0u64].name == "only" && single[0u64].children.len() == 0u64
+
+    // Rho-shaped tail before cycle: 0 -> 1 -> 2 <-> 1; entry is 1, so 0 stays under 1.
+    let rho: Vec<SymbolDraft> = [
+        lsp_idx_test_sym(10u64, .Some(11u64), "n0", SYMBOL_FUNCTION, 0u64, 2u64, 0u64, 1u64),
+        lsp_idx_test_sym(11u64, .Some(12u64), "n1", SYMBOL_FUNCTION, 3u64, 5u64, 3u64, 4u64),
+        lsp_idx_test_sym(12u64, .Some(11u64), "n2", SYMBOL_FUNCTION, 6u64, 8u64, 6u64, 7u64),
+    ]
+    let rho_syms: Vec<DocumentSymbol> = build_document_symbols(rho, li, src, PositionEncoding.Utf8)
+    let rho_names: Vec<str> = []
+    lsp_idx_collect_names(rho_syms, mut rho_names)
+    assert rho_names.len() == 3u64
+    assert rho_syms.len() == 1u64
+    assert rho_syms[0u64].name == "n1"
+    assert rho_syms[0u64].children.len() == 2u64
+    assert rho_syms[0u64].children[0u64].name == "n0" && rho_syms[0u64].children[0u64].children.len() == 0u64
+    assert rho_syms[0u64].children[1u64].name == "n2" && rho_syms[0u64].children[1u64].children.len() == 0u64
+
+    // Longer tail before cycle: 0 -> 1 -> 2 <-> 3; entry is 2, with 0 -> 1 -> 2 and 3 -> 2.
+    let long_rho: Vec<SymbolDraft> = [
+        lsp_idx_test_sym(20u64, .Some(21u64), "a", SYMBOL_FUNCTION, 0u64, 2u64, 0u64, 1u64),
+        lsp_idx_test_sym(21u64, .Some(22u64), "b", SYMBOL_FUNCTION, 3u64, 5u64, 3u64, 4u64),
+        lsp_idx_test_sym(22u64, .Some(23u64), "c", SYMBOL_FUNCTION, 6u64, 8u64, 6u64, 7u64),
+        lsp_idx_test_sym(23u64, .Some(22u64), "d", SYMBOL_FUNCTION, 9u64, 11u64, 9u64, 10u64),
+    ]
+    let long_syms: Vec<DocumentSymbol> = build_document_symbols(long_rho, li, src, PositionEncoding.Utf8)
+    let long_names: Vec<str> = []
+    lsp_idx_collect_names(long_syms, mut long_names)
+    assert long_names.len() == 4u64
+    assert long_syms.len() == 1u64
+    assert long_syms[0u64].name == "c"
+    assert long_syms[0u64].children.len() == 2u64
+    assert long_syms[0u64].children[0u64].name == "b" && long_syms[0u64].children[0u64].children.len() == 1u64
+    assert long_syms[0u64].children[0u64].children[0u64].name == "a"
+    assert long_syms[0u64].children[0u64].children[0u64].children.len() == 0u64
+    assert long_syms[0u64].children[1u64].name == "d" && long_syms[0u64].children[1u64].children.len() == 0u64
+
+    // Tail after cycle: 0 <-> 1, 2 -> 1; 0 becomes root, 2 remains under 1.
+    let tail_after: Vec<SymbolDraft> = [
+        lsp_idx_test_sym(30u64, .Some(31u64), "p", SYMBOL_FUNCTION, 0u64, 2u64, 0u64, 1u64),
+        lsp_idx_test_sym(31u64, .Some(30u64), "q", SYMBOL_FUNCTION, 3u64, 5u64, 3u64, 4u64),
+        lsp_idx_test_sym(32u64, .Some(31u64), "r", SYMBOL_FUNCTION, 6u64, 8u64, 6u64, 7u64),
+    ]
+    let after_syms: Vec<DocumentSymbol> = build_document_symbols(tail_after, li, src, PositionEncoding.Utf8)
+    let after_names: Vec<str> = []
+    lsp_idx_collect_names(after_syms, mut after_names)
+    assert after_names.len() == 3u64
+    assert after_syms.len() == 1u64
+    assert after_syms[0u64].name == "p" && after_syms[0u64].children.len() == 1u64
+    assert after_syms[0u64].children[0u64].name == "q" && after_syms[0u64].children[0u64].children.len() == 1u64
+    assert after_syms[0u64].children[0u64].children[0u64].name == "r"
+    assert after_syms[0u64].children[0u64].children[0u64].children.len() == 0u64
+
+    // 3-cycle: 0 -> 1 -> 2 -> 0; entry is 0, so 2 -> 0 and 1 -> 2.
+    let tri: Vec<SymbolDraft> = [
+        lsp_idx_test_sym(40u64, .Some(41u64), "x", SYMBOL_FUNCTION, 0u64, 2u64, 0u64, 1u64),
+        lsp_idx_test_sym(41u64, .Some(42u64), "y", SYMBOL_FUNCTION, 3u64, 5u64, 3u64, 4u64),
+        lsp_idx_test_sym(42u64, .Some(40u64), "z", SYMBOL_FUNCTION, 6u64, 8u64, 6u64, 7u64),
+    ]
+    let tri_syms: Vec<DocumentSymbol> = build_document_symbols(tri, li, src, PositionEncoding.Utf8)
+    let tri_names: Vec<str> = []
+    lsp_idx_collect_names(tri_syms, mut tri_names)
+    assert tri_names.len() == 3u64
+    assert tri_syms.len() == 1u64
+    assert tri_syms[0u64].name == "x" && tri_syms[0u64].children.len() == 1u64
+    assert tri_syms[0u64].children[0u64].name == "z" && tri_syms[0u64].children[0u64].children.len() == 1u64
+    assert tri_syms[0u64].children[0u64].children[0u64].name == "y"
+    assert tri_syms[0u64].children[0u64].children[0u64].children.len() == 0u64
+
+    // Two disjoint 2-cycles: 0 <-> 1 and 2 <-> 3.
+    let disjoint: Vec<SymbolDraft> = [
+        lsp_idx_test_sym(50u64, .Some(51u64), "u0", SYMBOL_FUNCTION, 0u64, 2u64, 0u64, 1u64),
+        lsp_idx_test_sym(51u64, .Some(50u64), "u1", SYMBOL_FUNCTION, 3u64, 5u64, 3u64, 4u64),
+        lsp_idx_test_sym(52u64, .Some(53u64), "v0", SYMBOL_FUNCTION, 6u64, 8u64, 6u64, 7u64),
+        lsp_idx_test_sym(53u64, .Some(52u64), "v1", SYMBOL_FUNCTION, 9u64, 11u64, 9u64, 10u64),
+    ]
+    let disj_syms: Vec<DocumentSymbol> = build_document_symbols(disjoint, li, src, PositionEncoding.Utf8)
+    let disj_names: Vec<str> = []
+    lsp_idx_collect_names(disj_syms, mut disj_names)
+    assert disj_names.len() == 4u64
+    assert disj_syms.len() == 2u64
+    assert disj_syms[0u64].name == "u0" && disj_syms[0u64].children.len() == 1u64 && disj_syms[0u64].children[0u64].name == "u1"
+    assert disj_syms[1u64].name == "v0" && disj_syms[1u64].children.len() == 1u64 && disj_syms[1u64].children[0u64].name == "v1"
+}
+
+test "lsp index: build_document_symbols preserves all symbols past MAX_SYMBOL_DEPTH" {
+    let src: str = std.text.repeat("a", 140u64)
+    let li: LineIndex = LineIndex.build(src)
+    let drafts: Vec<SymbolDraft> = []
+    let i: u64 = 0u64
+    while i < 70u64 {
+        let parent: Option<u64> = if i == 0u64 { Option.None } else { Option.Some(i) }
+        drafts.push(lsp_idx_test_sym(i + 1u64, parent, "s${i}", SYMBOL_MODULE, i, 140u64 - i, i, i + 1u64))
+        i += 1u64
+    }
+    let syms: Vec<DocumentSymbol> = build_document_symbols(drafts, li, src, PositionEncoding.Utf16)
+    assert syms.len() == 1u64
+    let names: Vec<str> = []
+    lsp_idx_collect_names(syms, mut names)
+    assert names.len() == 70u64
+    let j: u64 = 0u64
+    while j < 70u64 {
+        assert names[j] == "s${j}"
+        j += 1u64
+    }
+    assert lsp_idx_max_depth(syms, 0u64) == MAX_SYMBOL_DEPTH + 1u64
+}
+
+test "lsp index: diagnostic sorting, publishing, and hover format UTF-16 ranges and fences" {
+    let src: str = "let 😀: u64 = 1\nlet b: str = \"hi\""
+    let li: LineIndex = LineIndex.build(src)
+    let uri: str = "file:///workspace/a.blood"
+
+    let rel_range: Range = li.span_to_range(src, 4, 8, .Utf16)
+    assert rel_range == Range {
+        start: Position { line: 0, character: 4 },
+        end: Position { line: 0, character: 6 },
+    }
+    let diag_range: Range = li.span_to_range(src, 10, 13, .Utf16)
+    assert diag_range == Range {
+        start: Position { line: 0, character: 8 },
+        end: Position { line: 0, character: 11 },
+    }
+    let d_warn: Diagnostic = Diagnostic {
+        range: diag_range,
+        severity: .Some(DIAG_WARNING),
+        code: .Some("unused"),
+        source: .Some(DIAG_SOURCE_BLOOD),
+        message: "unused binding",
+    }
+    let d_err: Diagnostic = Diagnostic {
+        range: diag_range,
+        severity: .Some(DIAG_ERROR),
+        code: .Some("type_mismatch"),
+        source: .Some("blood-check"),
+        message: "mismatch",
+    }
+    let diags: Vec<Diagnostic> = [d_warn, d_err]
+    sort_diagnostics(mut diags)
+    // Same range: DIAG_ERROR (1) sorts before DIAG_WARNING (2).
+    assert diags[0u64].severity == Option.Some(DIAG_ERROR)
+    assert diags[1u64].severity == Option.Some(DIAG_WARNING)
+
+    let pub_params: PublishDiagnosticsParams = build_publish_diagnostics(uri, Option.Some(3i64), diags)
+    assert pub_params.uri == uri && pub_params.version == Option.Some(3i64) && pub_params.diagnostics.len() == 2u64
+
+    // Empty hover returns None.
+    assert build_hover("  ", "\n", "\t", Option.None, li, src, PositionEncoding.Utf16) is Option.None
+    // Signature + docs + note with triple-backtick escaping.
+    let h: Hover = match build_hover("const S: str = \"```\"", "Doc line.", "borrows nothing", Option.Some(ByteSpan.new(4u64, 8u64)), li, src, PositionEncoding.Utf16) {
+        Option.Some(value) => value,
+        Option.None => {
+            assert false
+            return
+        },
+    }
+    assert h.contents.kind == MARKUP_MARKDOWN
+    assert h.contents.value.starts_with("````blood\nconst S: str = \"```\"\n````\n\n---\n\nDoc line.\n\nborrows nothing")
+    assert h.range == Option.Some(Range { start: Position { line: 0u32, character: 4u32 }, end: Position { line: 0u32, character: 6u32 } })
+}
+
+test "lsp index: ByteSpan.from_item_rel matches post-prefix SourceMap.expr_spans with namespace prefix" {
+    let ns: str = "lsp.prefix_check.very_long_namespace_for_prefix_regression_coverage_case_padding_extra_pad_pad_xxx"
+    let header: str = "namespace ${ns};\n\n// Leading file comment.\n"
+    let short_src: str = "fn short_item() -> u64 { 7 }\n\n"
+    let doc_src: str = "/// Line one.\n/// Café line two.\n@inline\nfn documented(v: u64) -> u64 {\n    let head = 11\n    let tail = 222222\n    head + tail + v\n}\n"
+    let src: str = "${header}${short_src}${doc_src}"
+    let li: LineIndex = LineIndex.build(src)
+    let path: str = "src/lsp_prefix.blood"
+
+    // Item 1: no docs, expression `7` lies well before `prefix_bytes`.
+    let (_, short_ctx) = blood.diag.ds_stage_span_ctx(path, src, "${ns}.short_item")?
+    let .Some(short_anchor) = short_ctx.anchor else { assert false; return }
+    let short_lo: u64 = short_anchor.file_byte_lo.to_u64()
+    let short_pfx: u64 = short_ctx.smap.prefix_bytes.to_u64()
+    assert short_pfx == ("namespace ${ns};\n").len()
+    assert short_ctx.smap.docs_len == 0u32
+    assert short_lo == header.len()
+    let short_body: view str = short_ctx.item_text[short_pfx..short_ctx.item_text.len()]
+    let short_exprs: Vec<IndexedExpr> = []
+    let found_7: Option<ByteSpan> = Option.None
+    for i in 0..short_ctx.smap.expr_spans.len() {
+        let es = short_ctx.smap.expr_spans[i]
+        let mapped = ByteSpan.from_item_rel(short_lo, es.rel_lo.to_u64(), es.len.to_u64())
+        if es.rel_lo == 0u32 && es.len == 0u32 {
+            assert mapped is Option.None
+            continue
+        }
+        let .Some(sp) = mapped else { assert false; continue }
+        let rlo: u64 = es.rel_lo.to_u64()
+        let rhi: u64 = rlo + es.len.to_u64()
+        assert sp.lo <= sp.hi && sp.hi <= src.len()
+        assert src[sp.lo..sp.hi] == short_body[rlo..rhi]
+        if src[sp.lo..sp.hi] == "7" {
+            assert rhi < short_pfx
+            found_7 = Option.Some(sp)
+        }
+        short_exprs.push(IndexedExpr { expr_id: i.to_u32(), span: sp })
+    }
+    let .Some(sp_7) = found_7 else { assert false; return }
+
+    // Item 2: multi-line UTF-8 doc comments + attribute + expressions before, straddling, and after `prefix_bytes`.
+    let (_, doc_ctx) = blood.diag.ds_stage_span_ctx(path, src, "${ns}.documented")?
+    let .Some(doc_anchor) = doc_ctx.anchor else { assert false; return }
+    let doc_lo: u64 = doc_anchor.file_byte_lo.to_u64()
+    let doc_pfx: u64 = doc_ctx.smap.prefix_bytes.to_u64()
+    assert doc_pfx == short_pfx
+    assert doc_ctx.smap.docs_len == ("/// Line one.\n/// Café line two.\n").len().to_u32()
+    assert doc_lo == header.len() + short_src.len()
+    let doc_body: view str = doc_ctx.item_text[doc_pfx..doc_ctx.item_text.len()]
+    let doc_exprs: Vec<IndexedExpr> = []
+    let saw_before: bool = false
+    let saw_straddle: bool = false
+    let saw_after: bool = false
+    let found_11: Option<ByteSpan> = Option.None
+    let found_22: Option<ByteSpan> = Option.None
+    let found_v: Option<ByteSpan> = Option.None
+    for i in 0..doc_ctx.smap.expr_spans.len() {
+        let es = doc_ctx.smap.expr_spans[i]
+        let mapped = ByteSpan.from_item_rel(doc_lo, es.rel_lo.to_u64(), es.len.to_u64())
+        if es.rel_lo == 0u32 && es.len == 0u32 {
+            assert mapped is Option.None
+            continue
+        }
+        let .Some(sp) = mapped else { assert false; continue }
+        let rlo: u64 = es.rel_lo.to_u64()
+        let rhi: u64 = rlo + es.len.to_u64()
+        assert sp.lo <= sp.hi && sp.hi <= src.len()
+        assert src[sp.lo..sp.hi] == doc_body[rlo..rhi]
+        let .Some(resolved) = blood.diag.resolve_store_site(doc_ctx, blood.Site.Expr { id: i.to_u32() }) else { assert false; continue }
+        assert doc_lo + resolved.span.start == sp.lo && doc_lo + resolved.span.end == sp.hi
+        let slice: view str = src[sp.lo..sp.hi]
+        if slice == "11" {
+            assert rhi < doc_pfx
+            saw_before = true
+            found_11 = Option.Some(sp)
+        } else if slice == "222222" {
+            assert rlo < doc_pfx && rhi > doc_pfx
+            saw_straddle = true
+            found_22 = Option.Some(sp)
+        } else if slice == "v" {
+            assert rlo > doc_pfx
+            saw_after = true
+            found_v = Option.Some(sp)
+        }
+        doc_exprs.push(IndexedExpr { expr_id: i.to_u32(), span: sp })
+    }
+    assert saw_before && saw_straddle && saw_after
+    let .Some(sp_11) = found_11 else { assert false; return }
+    let .Some(sp_22) = found_22 else { assert false; return }
+    let .Some(sp_v) = found_v else { assert false; return }
+
+    // Unmapped (0, 0) sentinel yields None, so hovering at item start hits the def rather than a bogus expr.
+    assert ByteSpan.from_item_rel(doc_lo, 0u64, 0u64) is Option.None
+    let idx: FileIndex = FileIndex.build([
+        lsp_idx_test_def(0u64, short_lo, short_lo + short_body.len(), short_lo, short_lo + short_body.len(), move short_exprs),
+        lsp_idx_test_def(1u64, doc_lo, doc_lo + doc_body.len(), doc_lo, doc_lo + doc_body.len(), move doc_exprs),
+    ])
+    let .Some(hit_doc_start) = idx.lookup(doc_lo) else { assert false; return }
+    assert hit_doc_start.def_index == 1u64 && hit_doc_start.expr_id is Option.None
+    let .Some(hit_7) = idx.lookup(sp_7.lo) else { assert false; return }
+    assert hit_7.def_index == 0u64 && hit_7.span == sp_7
+    let .Some(hit_11) = idx.lookup(sp_11.lo) else { assert false; return }
+    assert hit_11.def_index == 1u64 && hit_11.span == sp_11
+    let .Some(hit_22) = idx.lookup(sp_22.lo) else { assert false; return }
+    assert hit_22.def_index == 1u64 && hit_22.span == sp_22
+    let .Some(hit_v) = idx.lookup(sp_v.lo) else { assert false; return }
+    assert hit_v.def_index == 1u64 && hit_v.span == sp_v
+
+    // Ranges align to the exact 0-based (line, character) after the multi-byte UTF-8 doc comment.
+    assert sp_11.to_range(li, src, PositionEncoding.Utf16) == Range { start: Position { line: 9u32, character: 15u32 }, end: Position { line: 9u32, character: 17u32 } }
+    assert sp_22.to_range(li, src, PositionEncoding.Utf8) == Range { start: Position { line: 10u32, character: 15u32 }, end: Position { line: 10u32, character: 21u32 } }
+}
+
+test "lsp index: lookup_mapped returns None inside edited spans (#3314)" {
+    let old_src = "pub fn main() { 1 }\npub fn extra(w: u64) { w }"
+    let old_len = old_src.len()
+    let docs = OpenDocs.new()
+    docs.open("file:///workspace/h.blood", "blood", 1, old_src)
+    let .Some(doc) = docs.get_cloned("file:///workspace/h.blood") else { assert false; return }
+    let idx = FileIndex.build([
+        lsp_idx_test_def(1, 0, 19, 7, 11, []),
+        lsp_idx_test_def(2, 20, old_len, 27, 32, []),
+    ])
+    let snaps = SnapshotStore.new()
+    snaps.record_doc(doc, idx)
+    let .Some(snap) = snaps.get_cloned("file:///workspace/h.blood") else { assert false; return }
+    let main_hit = LookupHit { def_index: 1, expr_id: .None, span: ByteSpan { lo: 0, hi: 19 } }
+    let extra_hit = LookupHit { def_index: 2, expr_id: .None, span: ByteSpan { lo: 20, hi: old_len } }
+
+    // Appended broken function: offsets in appended text and at new EOF return None,
+    // while unchanged definitions still resolve.
+    let appended = "pub fn main() { 1 }\npub fn extra(w: u64) { w }\npub fn get_or2(v: Vecc) { v.get(0) }"
+    assert snap.lookup_mapped(appended, 7) == .Some(main_hit)
+    assert snap.lookup_mapped(appended, old_len - 1) == .Some(extra_hit)
+    assert snap.lookup_mapped(appended, old_len) is .None
+    assert snap.lookup_mapped(appended, old_len + 10) is .None
+    assert snap.lookup_mapped(appended, appended.len() - 5) is .None
+    assert snap.lookup_mapped(appended, appended.len()) is .None
+
+    // Replaced function sharing the "pub fn " prefix: inside the new name and body returns
+    // None instead of `extra`, while `main` stays mapped.
+    let replaced = "pub fn main() { 1 }\npub fn get_or2(v: Vecc) { v.get(0) }"
+    assert snap.lookup_mapped(replaced, 7) == .Some(main_hit)
+    assert snap.lookup_mapped(replaced, 27) is .None
+    assert snap.lookup_mapped(replaced, 48) is .None
+
+    // Mid-document insertion: inside inserted text returns None; surviving suffix still resolves.
+    let inserted = "pub fn main() { let x = 1 }\npub fn extra(w: u64) { w }"
+    assert snap.lookup_mapped(inserted, 15) == .Some(main_hit)
+    assert snap.lookup_mapped(inserted, 16) is .None
+    assert snap.lookup_mapped(inserted, 23) is .None
+    assert snap.lookup_mapped(inserted, 24) == .Some(main_hit)
+    assert snap.lookup_mapped(inserted, 35) == .Some(extra_hit)
+
+    // Pure trailing deletion keeps the surviving EOF boundary mapped (pref == suff_start).
+    let truncated = "pub fn main() { 1 }"
+    assert snap.lookup_mapped(truncated, truncated.len()) == .Some(main_hit)
+
+    // Multi-byte UTF-8 replacement sharing a leading byte ("é" vs "ê") or trailing byte ("é" vs "ĩ"),
+    // plus insertion before a scalar sharing the same leading byte ("café" -> "cafêé").
+    let u_old = "café"
+    let u_len = u_old.len()
+    let u_docs = OpenDocs.new()
+    u_docs.open("file:///workspace/u.blood", "blood", 1, u_old)
+    let .Some(u_doc) = u_docs.get_cloned("file:///workspace/u.blood") else { assert false; return }
+    let u_snaps = SnapshotStore.new()
+    u_snaps.record_doc(u_doc, FileIndex.build([
+        lsp_idx_test_def(1, 0, u_len, 0, u_len, [
+            IndexedExpr { expr_id: 10, span: ByteSpan { lo: 0, hi: 3 } },
+            IndexedExpr { expr_id: 11, span: ByteSpan { lo: 3, hi: u_len } },
+        ]),
+    ]))
+    let .Some(u_snap) = u_snaps.get_cloned("file:///workspace/u.blood") else { assert false; return }
+    let caf_hit = LookupHit { def_index: 1, expr_id: .Some(10), span: ByteSpan { lo: 0, hi: 3 } }
+    let e_hit = LookupHit { def_index: 1, expr_id: .Some(11), span: ByteSpan { lo: 3, hi: u_len } }
+    assert u_snap.lookup_mapped("cafê", 2) == .Some(caf_hit)
+    assert u_snap.lookup_mapped("cafê", 3) is .None
+    assert u_snap.lookup_mapped("cafê", 4) is .None
+    assert u_snap.lookup_mapped("cafê", 5) is .None
+    assert u_snap.lookup_mapped("cafĩ", 2) == .Some(caf_hit)
+    assert u_snap.lookup_mapped("cafĩ", 3) is .None
+    assert u_snap.lookup_mapped("cafĩ", 4) is .None
+    assert u_snap.lookup_mapped("cafĩ", 5) is .None
+    // Inserting "ê" (0xC3 0xAA) before "é" (0xC3 0xA9): "ê" is edited, surviving "é" and EOF still map.
+    assert u_snap.lookup_mapped("cafêé", 2) == .Some(caf_hit)
+    assert u_snap.lookup_mapped("cafêé", 3) is .None
+    assert u_snap.lookup_mapped("cafêé", 4) is .None
+    assert u_snap.lookup_mapped("cafêé", 5) == .Some(e_hit)
+    assert u_snap.lookup_mapped("cafêé", 7) == .Some(e_hit)
+
+    // Reverse deletion ("cafêé" -> "café"): deleting "ê" maps the surviving "é" at byte 3 to old byte 5.
+    let d_old = "cafêé"
+    let d_len = d_old.len()
+    let d_docs = OpenDocs.new()
+    d_docs.open("file:///workspace/d.blood", "blood", 1, d_old)
+    let .Some(d_doc) = d_docs.get_cloned("file:///workspace/d.blood") else { assert false; return }
+    let d_snaps = SnapshotStore.new()
+    d_snaps.record_doc(d_doc, FileIndex.build([
+        lsp_idx_test_def(1, 0, d_len, 0, d_len, [
+            IndexedExpr { expr_id: 20, span: ByteSpan { lo: 3, hi: 5 } },
+            IndexedExpr { expr_id: 21, span: ByteSpan { lo: 5, hi: d_len } },
+        ]),
+    ]))
+    let .Some(d_snap) = d_snaps.get_cloned("file:///workspace/d.blood") else { assert false; return }
+    let tail_e_hit = LookupHit { def_index: 1, expr_id: .Some(21), span: ByteSpan { lo: 5, hi: d_len } }
+    assert d_snap.lookup_mapped("café", 3) == .Some(tail_e_hit)
+    assert d_snap.lookup_mapped("café", 5) == .Some(tail_e_hit)
+}

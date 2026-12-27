@@ -1,0 +1,197 @@
+/// Pass 5 of `bawk2`'s optimizer: whole-program `AwkType` and field demand.
+namespace bawk2;
+
+// ─── Pass 5: Whole-Program AwkType + Field Demand ────────────────────────────
+
+priv fn pass5_types_and_demand(mut ctx: OptCtx) {
+    let ng: u64 = ctx.global_names.len()
+    let mutates_argv: bool = opt_prog_mutates_argv(ctx)
+    for g in 0..ng {
+        if mutates_argv || opt_is_cli_var(ctx, ctx.global_names[g]) {
+            ctx.global_ty[g] = AwkType { bits: AWK_TY_ANY }
+        } else {
+            ctx.global_ty[g] = AwkType { bits: AWK_TY_UNINIT }
+        }
+    }
+    // Seed every defined `BANK_V` register in active functions from `AWK_TY_EMPTY` so the
+    // fixed point below is strictly monotonic (no narrowing away `AWK_TY_ANY`); any register
+    // without a definition fails closed to `AWK_TY_ANY`.
+    for fi in 0..ctx.funcs.len() {
+        if !ctx.funcs[fi].active { continue }
+        let nv: u64 = ctx.funcs[fi].v_ty.len()
+        let has_def: Vec<bool> = Vec.filled<bool>(nv, false)
+        for i in 0..ctx.funcs[fi].insts.len() {
+            let ins: IrInst = ctx.funcs[fi].insts[i]
+            if ins.kind is IrKind.ForInNext { has_def[ins.a.to_u64()] = true }
+            let (db, dr) = inst_def_bank_reg(ins)
+            if db == BANK_V { has_def[dr.to_u64()] = true }
+        }
+        for v in 0..nv {
+            ctx.funcs[fi].v_ty[v] = AwkType { bits: if has_def[v] { AWK_TY_EMPTY } else { AWK_TY_ANY } }
+        }
+    }
+    let converged: bool = false
+    for _ in 0..OPT_TYPE_MAX_ROUNDS {
+        let changed: bool = false
+        for fi in 0..ctx.funcs.len() {
+            if !ctx.funcs[fi].active { continue }
+            for i in 0..ctx.funcs[fi].insts.len() {
+                let ins: IrInst = ctx.funcs[fi].insts[i]
+                let def_v: u32 = OPT_U32_SENTINEL
+                let add_bits: u8 = AWK_TY_EMPTY
+                match ins.kind {
+                    .ConstS | .ToStr | .ConcatAppend | .ConcatTake => { def_v = ins.dst; add_bits = AWK_TY_STR },
+                    .ConstU => { def_v = ins.dst; add_bits = AWK_TY_UNINIT },
+                    .I2V => { def_v = ins.dst; add_bits = AWK_TY_INT },
+                    .F2V => { def_v = ins.dst; add_bits = AWK_TY_FLOAT },
+                    .MovV => { def_v = ins.dst; add_bits = ctx.funcs[fi].v_ty[ins.a.to_u64()].bits },
+                    .LdG => {
+                        if (ins.flags & 0x0fu8) != BANK_F {
+                            def_v = ins.dst
+                            add_bits = ctx.global_ty[ins.a.to_u64()].bits
+                        }
+                    },
+                    .LdL | .LdFldV | .ArrLd => { def_v = ins.dst; add_bits = AWK_TY_ANY },
+                    .LdSpec => {
+                        if (ins.flags & 0x10u8) == 0u8 { def_v = ins.dst; add_bits = AWK_TY_ANY }
+                    },
+                    .CallFn => {
+                        if ins.dst != OPT_U32_SENTINEL { def_v = ins.dst; add_bits = AWK_TY_ANY }
+                    },
+                    .CallBuiltin => {
+                        def_v = ins.dst
+                        add_bits = match BuiltinFn.from_u8_tag(ins.flags) {
+                            .Some(BuiltinFn.Sprintf) | .Some(BuiltinFn.Substr)
+                            | .Some(BuiltinFn.Tolower) | .Some(BuiltinFn.Toupper) => AWK_TY_STR,
+                            .Some(BuiltinFn.Length) | .Some(BuiltinFn.Index)
+                            | .Some(BuiltinFn.Match) | .Some(BuiltinFn.Split)
+                            | .Some(BuiltinFn.Sub) | .Some(BuiltinFn.Gsub)
+                            | .Some(BuiltinFn.System) | .Some(BuiltinFn.Close)
+                            | .Some(BuiltinFn.Fflush) => AWK_TY_INT,
+                            .Some(BuiltinFn.Atan2) | .Some(BuiltinFn.Cos)
+                            | .Some(BuiltinFn.Sin) | .Some(BuiltinFn.Exp)
+                            | .Some(BuiltinFn.Log) | .Some(BuiltinFn.Sqrt)
+                            | .Some(BuiltinFn.Int) | .Some(BuiltinFn.Rand)
+                            | .Some(BuiltinFn.Srand) => AWK_TY_FLOAT,
+                            .None => AWK_TY_ANY,
+                        }
+                    },
+                    .ForInNext => { def_v = ins.a; add_bits = AWK_TY_STR },
+                    .PinV => {
+                        if ins.flags == 0u8 { def_v = ins.dst; add_bits = AWK_TY_STR }
+                    },
+                    .StG => {
+                        let sb: u8 = if (ins.flags & 0x0fu8) == BANK_F { AWK_TY_FLOAT } else { ctx.funcs[fi].v_ty[ins.a.to_u64()].bits }
+                        let g: u64 = ins.dst.to_u64()
+                        let jt: AwkType = ctx.global_ty[g].join(AwkType { bits: sb })
+                        if jt.bits != ctx.global_ty[g].bits { ctx.global_ty[g] = jt; changed = true }
+                    },
+                    .SubOp => {
+                        let sm: IrSubMeta = ctx.sub_metas[ins.a.to_u64()]
+                        if sm.tgt_kind == TGT_GLOBAL_V {
+                            let g: u64 = sm.tgt_slot.to_u64()
+                            let jt: AwkType = ctx.global_ty[g].join(AwkType { bits: AWK_TY_STR })
+                            if jt.bits != ctx.global_ty[g].bits { ctx.global_ty[g] = jt; changed = true }
+                        }
+                    },
+                    .Getline => {
+                        let gm: IrGetlineMeta = ctx.getline_metas[ins.a.to_u64()]
+                        if gm.tgt_kind == TGT_GLOBAL_V {
+                            let g: u64 = gm.tgt_slot.to_u64()
+                            let jt: AwkType = ctx.global_ty[g].join(AwkType { bits: AWK_TY_STR | AWK_TY_STRNUM })
+                            if jt.bits != ctx.global_ty[g].bits { ctx.global_ty[g] = jt; changed = true }
+                        }
+                    },
+                    _ => {
+                        let (db, dr) = inst_def_bank_reg(ins)
+                        if db == BANK_V { def_v = dr; add_bits = AWK_TY_ANY }
+                    },
+                }
+                if def_v != OPT_U32_SENTINEL && add_bits != AWK_TY_EMPTY {
+                    let d: u64 = def_v.to_u64()
+                    let jt: AwkType = ctx.funcs[fi].v_ty[d].join(AwkType { bits: add_bits })
+                    if jt.bits != ctx.funcs[fi].v_ty[d].bits { ctx.funcs[fi].v_ty[d] = jt; changed = true }
+                }
+            }
+        }
+        if !changed { converged = true; break }
+    }
+    if !converged {
+        for g in 0..ng { ctx.global_ty[g] = AwkType { bits: AWK_TY_ANY } }
+        for fi in 0..ctx.funcs.len() {
+            if !ctx.funcs[fi].active { continue }
+            for v in 0..ctx.funcs[fi].v_ty.len() { ctx.funcs[fi].v_ty[v] = AwkType { bits: AWK_TY_ANY } }
+        }
+    } else {
+        for fi in 0..ctx.funcs.len() {
+            if !ctx.funcs[fi].active { continue }
+            let any_empty: bool = false
+            for v in 0..ctx.funcs[fi].v_ty.len() {
+                if ctx.funcs[fi].v_ty[v].bits == AWK_TY_EMPTY { any_empty = true; break }
+            }
+            if !any_empty { continue }
+            for i in 0..ctx.funcs[fi].insts.len() {
+                let ins: IrInst = ctx.funcs[fi].insts[i]
+                if ins.kind is IrKind.StG && (ins.flags & 0x0fu8) != BANK_F
+                    && ctx.funcs[fi].v_ty[ins.a.to_u64()].bits == AWK_TY_EMPTY
+                {
+                    ctx.global_ty[ins.dst.to_u64()] = AwkType { bits: AWK_TY_ANY }
+                }
+            }
+            for v in 0..ctx.funcs[fi].v_ty.len() {
+                if ctx.funcs[fi].v_ty[v].bits == AWK_TY_EMPTY {
+                    ctx.funcs[fi].v_ty[v] = AwkType { bits: AWK_TY_ANY }
+                }
+            }
+        }
+        for g in 0..ng {
+            if ctx.global_ty[g].bits == AWK_TY_EMPTY { ctx.global_ty[g] = AwkType { bits: AWK_TY_ANY } }
+        }
+    }
+
+    // Compute direct + transitive effects after inlining & DCE (sole owner; widens fail-closed).
+    let nf: u64 = ctx.funcs.len()
+    for fi in 0..nf {
+        if ctx.funcs[fi].active { compute_direct_effects(mut ctx, fi) }
+    }
+    let ch: bool = true
+    let it: u64 = 0
+    while ch && it < 32 {
+        ch = false; it += 1
+        for fi in 0..nf {
+            if !ctx.funcs[fi].active { continue }
+            for i in 0..ctx.funcs[fi].insts.len() {
+                let ins: IrInst = ctx.funcs[fi].insts[i]
+                if !(ins.kind is IrKind.CallFn) { continue }
+                let cfi: u64 = FN_USER_BASE.to_u64() + ins.a.to_u64()
+                let ne: u32 = ctx.funcs[fi].effects.bits | ctx.funcs[cfi].effects.bits
+                if ne != ctx.funcs[fi].effects.bits { ctx.funcs[fi].effects = EffectMask { bits: ne }; ch = true }
+                if ctx.funcs[cfi].max_field > ctx.funcs[fi].max_field { ctx.funcs[fi].max_field = ctx.funcs[cfi].max_field; ch = true }
+                if (ctx.funcs[fi].writes_specials | ctx.funcs[cfi].writes_specials) != ctx.funcs[fi].writes_specials {
+                    ctx.funcs[fi].writes_specials = ctx.funcs[fi].writes_specials | ctx.funcs[cfi].writes_specials; ch = true
+                }
+                if ctx.funcs[cfi].reads_nr_fnr && !ctx.funcs[fi].reads_nr_fnr { ctx.funcs[fi].reads_nr_fnr = true; ch = true }
+                if ctx.funcs[cfi].reads_rec && !ctx.funcs[fi].reads_rec { ctx.funcs[fi].reads_rec = true; ch = true }
+            }
+        }
+    }
+    if ch {
+        let all_eff: u32 = EFF_NONE
+        let all_max_f: u32 = 0u32
+        let all_wspec: u16 = 0u16
+        for fi in 0..nf {
+            all_eff = all_eff | ctx.funcs[fi].effects.bits
+            if ctx.funcs[fi].max_field > all_max_f { all_max_f = ctx.funcs[fi].max_field }
+            all_wspec = all_wspec | ctx.funcs[fi].writes_specials
+        }
+        for fi in 0..nf {
+            if ctx.funcs[fi].active {
+                ctx.funcs[fi].effects = EffectMask { bits: all_eff }
+                ctx.funcs[fi].max_field = all_max_f
+                ctx.funcs[fi].writes_specials = all_wspec
+                ctx.funcs[fi].reads_nr_fnr = true
+                ctx.funcs[fi].reads_rec = true
+            }
+        }
+    }
+}

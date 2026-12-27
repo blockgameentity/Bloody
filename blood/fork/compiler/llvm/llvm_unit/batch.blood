@@ -1,0 +1,560 @@
+/// Callee nocapture seeding, buffer-clean analysis, and inline leaf emission for `llvm_unit.blood`.
+namespace compiler;
+
+/// Seeds `memo.fn_abis` and `memo.callee_nocapture` from one callee's proved `body_nocapture`.
+priv fn seed_callee_nocapture(m: BirModule, mut memo: AbiMemo, c: UnitCallee) {
+    if !c.body_nocapture { return }
+    let def = c.def
+    let base = callee_abi(m, mut memo, def, callee_stub_fn(c))
+    memo.fn_abis.insert(def, FnAbi { escape: escape_answers(PtrEscape.Cannot, base.params), ..base })
+    memo.callee_nocapture.insert(def); ()
+}
+
+priv fn place_has_index(p: BirPlace) -> bool {
+    for i in 0..p.projections.len() { if p.projections[i] is BirProj.Index { return true } }
+    false
+}
+
+priv fn args_have_index(args: Vec<BirCallArg>) -> bool {
+    for i in 0..args.len() { if args[i] is BirCallArg.ByPlace { place, .. } && place_has_index(place) { return true } }
+    false
+}
+
+/// Whether `f` contains any op or mutable indexed place that can query `c.never_static`.
+priv fn fn_may_read_never_static(f: BirFunction) -> bool {
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            match f.blocks[bi].insts[ii].op {
+                BirOp.BufSet { .. } | BirOp.BufPop { .. } | BirOp.BufTruncate { .. }
+                | BirOp.BufCopyBytes { .. } | BirOp.StoreLe { .. } | BirOp.BufSlice { .. } => return true
+                BirOp.StorePlace { place, .. } | BirOp.LendPlace { place, .. } | BirOp.StrPush { place, .. }
+                | BirOp.BufPush { place, .. } | BirOp.BufPushWithinCap { place, .. } | BirOp.BufGrowU8 { place, .. }
+                | BirOp.BufStrView { place, .. } | BirOp.RtSliceFromParts { place, .. } | BirOp.RtBindBorrow { place, .. } | BirOp.CryptoSha256Blocks { state: place, .. } | BirOp.CryptoAesCtrXor { dst: place, .. } | BirOp.CryptoGhashBlocks { tag: place, .. } | BirOp.CryptoSha512Blocks { state: place, .. } | BirOp.CryptoSha1Blocks { state: place, .. } | BirOp.AtomicAddr { place, .. } | BirOp.VolatileZero { place, .. } => if place_has_index(place) { return true }
+                BirOp.LaneOp { place: Option.Some(value), .. } => if place_has_index(value) { return true }
+                BirOp.SwapPlaces { a, b } => if place_has_index(a) || place_has_index(b) { return true }
+                BirOp.Call { args, .. } | BirOp.CallFn { args, .. } | BirOp.CCall { args, .. } => if args_have_index(args) { return true }
+                BirOp.MakeStackFn { captures, .. } => if args_have_index(captures) { return true }
+                _ => ()
+            }
+            match f.blocks[bi].insts[ii].ownership {
+                Option.Some(value) => match value {
+                    OwnershipOp.Fill { access, .. } | OwnershipOp.Replace { access, .. }
+                    | OwnershipOp.Drop { access, .. } | OwnershipOp.Lend { access, .. }
+                    | OwnershipOp.BeginEdit { access, .. } => if place_has_index(access_place(access)) { return true }
+                    _ => ()
+                }
+                Option.None => ()
+            }
+        }
+    }
+    false
+}
+
+/// Each callee's `clean_buf_params` by def (`callee_clean`), plus `f`'s own mask proved against
+/// them when `f` or a leaf actually calls `f.def`.
+priv fn unit_buf_clean_in(callee_clean: Map<u32, u64>, f: BirFunction, types: [BirTypeNode], no_buf: [bool], calls_self: bool) -> Map<u32, u64> {
+    let clean = callee_clean.clone()
+    if calls_self {
+        let own = buf_clean_self_mask(f, types, no_buf, clean)
+        if own != 0 { clean.insert(f.def, own) }
+    }
+    clean
+}
+
+/// Weighted BIR op+block count (`inline_weight` non-shuffle insts + block count) without cloning ops.
+pub fn leaf_weight(f: BirFunction) -> u64 {
+    let n: u64 = f.blocks.len()
+    for bi in 0..f.blocks.len() {
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let shuf: bool = match f.blocks[bi].insts[ii].op {
+                BirOp.Copy { .. } => true
+                BirOp.LoadPlace { place, .. } | BirOp.StorePlace { place, .. } => place.projections.len() == 0
+                _ => false
+            }
+            if !shuf { n = n + 1 }
+        }
+    }
+    n
+}
+
+/// Whether `f` has a loop (`loop_origin` or CFG backedge via 3-color DFS).
+pub fn leaf_has_loop(f: BirFunction) -> bool {
+    let nb = f.blocks.len()
+    if nb == 0 { return false }
+    let by_id = Map.new<u32, u64>()
+    for i in 0..nb { if f.blocks[i].loop_origin is Option.Some { return true }; by_id.insert(f.blocks[i].id, i) }
+    let color: Vec<u8> = Vec.filled(nb, 0u8); let next_i: Vec<u64> = Vec.filled(nb, 0u64); let stk: Vec<u64> = [0u64]
+    color[0] = 1u8
+    while stk.len() > 0 {
+        let u = stk[stk.len() - 1]; let ni = next_i[u]
+        let succ: Option<u32> = match f.blocks[u].term {
+            BirTerminator.Jump { target } => if ni == 0 { Option.Some(target) } else { Option.None }
+            BirTerminator.Branch { then_bb, else_bb, .. } => if ni == 0 { Option.Some(then_bb) } else if ni == 1 { Option.Some(else_bb) } else { Option.None }
+            BirTerminator.Switch { cases, default_bb, .. } => if ni < cases.len() { Option.Some(cases[ni].block) } else if ni == cases.len() { Option.Some(default_bb) } else { Option.None }
+            _ => Option.None
+        }
+        let Option.Some(sid) = succ else { color[u] = 2u8; let _ = stk.pop() ?? break; continue }
+        next_i[u] = ni + 1
+        let Option.Some(s) = by_id.lookup(sid) else { continue }
+        if color[s] == 1u8 { return true }
+        if color[s] == 0u8 { color[s] = 1u8; stk.push(s) }
+    }
+    false
+}
+
+/// Minimum `Switch` case count at which LLVM's unprofiled synthetic `BlockFrequencyInfo` (default
+/// `2%` `-cold-callsite-rel-freq`) classifies every switch arm as a cold call site and drops the
+/// inline threshold to `45` (`50` cases + default = 51 targets -> 1/51 < 2%).
+pub const SWITCH_COLD_ARMS_MIN: u64 = 50u64
+
+/// Maximum `leaf_weight` (non-shuffle BIR ops + blocks) for an unmarked helper eligible for
+/// call-site `alwaysinline` inside arms of a large `Switch`, matching `LEAF_TIER2_MAX_WOPS` (`96`)
+/// so cross-shard mirrored Tier-0/1/2 leaves also qualify.
+pub const SWITCH_ARM_INLINE_MAX_WEIGHT: u64 = LEAF_TIER2_MAX_WOPS
+
+/// Maximum `leaf_weight` for an explicit `@inline` (`inline_hint`) helper eligible for call-site
+/// `alwaysinline` inside arms of a large `Switch`.
+pub const SWITCH_ARM_INLINE_HINT_MAX_WEIGHT: u64 = 128u64
+
+/// Whether `fn_sym` belongs to `std.crypto`, `std.hash`, `std.Redacted`, or `pkg/tls` (matching
+/// `tools/ctgrind/src/report.blood:classify_sym`), where constant-time / secret-handling helpers
+/// (such as `std.crypto.ct_carry_u64`) must never receive heuristic large-switch `alwaysinline`.
+pub fn fn_sym_is_crypto_or_tls(fn_sym: str) -> bool {
+    fn_sym.starts_with("@blood$$std.crypto.")
+        || fn_sym.contains(".std.crypto.")
+        || fn_sym.starts_with("@blood$$std.hash.")
+        || fn_sym.contains(".std.hash.")
+        || fn_sym.starts_with("@blood$$std.Redacted.")
+        || fn_sym.contains(".std.Redacted.")
+        || fn_sym.starts_with("@blood$$tls_tls.")
+        || fn_sym.contains(".tls_tls.")
+        || fn_sym.starts_with("@blood$$tls.")
+        || fn_sym.contains(".tls.")
+}
+
+/// Whether `f` is a small, non-looping, call-free leaf helper eligible for call-site `alwaysinline`
+/// inside arms of a large `Switch` (issue #1308). Excludes `@cold`, `@inline(never)`,
+/// `@inline(always)` (already forced on its definition), `@target_feature`, `signal_safe`,
+/// budgeted functions, loops, any outbound call (`calls_out` — preventing both direct and mutual
+/// recursion cycles as well as transitive `alwaysinline` chains), runtime-allocating / C-runtime /
+/// blocking ops (`RtAlloc`, `RtFree*`, `RtTrap`, `HostIo`, `Park`, `InterruptTake`, `Arena*`,
+/// `BufFilled`, `BufGrowU8`, `StrConcat`), constant-time / crypto barrier ops (`BlackBox`,
+/// `VolatileZero`, `CarryArith`, `Crypto*`), and functions containing a large switch or interrupt.
+pub fn body_switch_arm_inline(f: BirFunction) -> bool {
+    if f.cold || f.inline_never || f.always_inline || f.target_features != 0u16 || f.signal_safe || f.budget is Option.Some {
+        return false
+    }
+    let cap: u64 = if f.inline_hint { SWITCH_ARM_INLINE_HINT_MAX_WEIGHT } else { SWITCH_ARM_INLINE_MAX_WEIGHT }
+    if leaf_weight(f) > cap { return false }
+    if calls_out(f) || leaf_has_loop(f) { return false }
+    for bi in 0..f.blocks.len() {
+        let blk = f.blocks[bi]
+        if blk.term is BirTerminator.Interrupt { return false }
+        if blk.term is BirTerminator.Switch { cases, .. } && cases.len() >= SWITCH_COLD_ARMS_MIN {
+            return false
+        }
+        for ii in 0..blk.insts.len() {
+            match blk.insts[ii].op {
+                BirOp.BlackBox { .. }
+                | BirOp.VolatileZero { .. }
+                | BirOp.CarryArith { .. }
+                | BirOp.CryptoSha256Blocks { .. }
+                | BirOp.CryptoAesCtrXor { .. }
+                | BirOp.CryptoGhashBlocks { .. }
+                | BirOp.CryptoSha512Blocks { .. }
+                | BirOp.CryptoSha1Blocks { .. }
+                | BirOp.RtAlloc { .. }
+                | BirOp.RtFree { .. }
+                | BirOp.RtFreeGuarded { .. }
+                | BirOp.RtTrap { .. }
+                | BirOp.HostIo { .. }
+                | BirOp.Park { .. }
+                | BirOp.InterruptTake { .. }
+                | BirOp.ArenaAllocSlice { .. }
+                | BirOp.ArenaRestore { .. }
+                | BirOp.BufFilled { .. }
+                | BirOp.BufGrowU8 { .. }
+                | BirOp.StrConcat { .. } => return false
+                _ => ()
+            }
+        }
+    }
+    true
+}
+
+/// Whether `blk` constructs and returns a non-`Ok` (`variant_idx != 0`) error variant of `f`'s
+/// result enum `fail_def` (`fail <err>` path inside a fallible function).
+priv fn block_returns_fail_variant(blk: BirBlock, fail_def: u32, ret_reg: u32) -> bool {
+    let cur = ret_reg
+    let n = blk.insts.len()
+    for i in 0..n {
+        match blk.insts[n - 1u64 - i].op {
+            BirOp.Copy { dst, src } if dst == cur => cur = src
+            BirOp.MakeEnum { dst, enum_hash, variant_idx, .. } if dst == cur => {
+                return enum_hash == fail_def && variant_idx != 0u32
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// [[large_switch_arm_blocks_core]] with `memo`'s `Result`-enum table so fallible-call error
+/// dispatch switches (`is_fallible_result_switch`) are never seeded and only their `Ok` (`case 0`)
+/// edge counts as non-cold during forward entry reachability.
+pub fn large_switch_arm_blocks_in(f: BirFunction, memo: EmitMemo) -> Set<u32> {
+    let nb = f.blocks.len()
+    let has_large = for bi in 0..nb {
+        if f.blocks[bi].term is BirTerminator.Switch { cases, .. } && cases.len() >= SWITCH_COLD_ARMS_MIN {
+            break true
+        }
+    } else { false }
+    if !has_large { return Set.new<u32>() }
+    let fallible_sw: Vec<bool> = [is_fallible_result_switch(memo, f.blocks[bi]) for bi in 0..nb]
+    large_switch_arm_blocks_core(f, fallible_sw)
+}
+
+/// [[large_switch_arm_blocks_in]] without an `EmitMemo` (for pure CFG unit tests where no
+/// external `Result` enum metadata is attached).
+priv fn large_switch_arm_blocks(f: BirFunction) -> Set<u32> {
+    let nb = f.blocks.len()
+    let has_large = for bi in 0..nb {
+        if f.blocks[bi].term is BirTerminator.Switch { cases, .. } && cases.len() >= SWITCH_COLD_ARMS_MIN {
+            break true
+        }
+    } else { false }
+    if !has_large { return Set.new<u32>() }
+    large_switch_arm_blocks_core(f, Vec.filled(nb, false))
+}
+
+/// Returns the set of BIR block IDs belonging exclusively to arms of a non-cold, non-fallible
+/// large `Switch` (`cases.len() >= SWITCH_COLD_ARMS_MIN`) inside `f`, requiring each seeded
+/// `Switch` to be forward-reachable from block `0` along non-cold edges (excluding `1:10000`
+/// weighted cold edges, unweighted C `errno_guard` edges, `fail`/trap-only edges, and fallible
+/// `Result` error-variant edges) and excluding post-switch join blocks, default arms, and cold
+/// arm-local sub-paths.
+priv fn large_switch_arm_blocks_core(f: BirFunction, fallible_sw: Vec<bool>) -> Set<u32> {
+    let nb = f.blocks.len()
+    if nb == 0u64 { return Set.new<u32>() }
+
+    let blk_idx = Map.with_capacity<u32, u64>(nb)
+    for bi in 0..nb { blk_idx.insert(f.blocks[bi].id, bi) }
+
+    // Record distinct predecessor block IDs (and predecessor indices) per block.
+    let preds: Vec<Vec<u32>> = [Vec.new<u32>() for _ in 0..nb]
+    let pred_idxs: Vec<Vec<u64>> = [Vec.new<u64>() for _ in 0..nb]
+    for bi in 0..nb {
+        let src = f.blocks[bi].id
+        match f.blocks[bi].term {
+            BirTerminator.Jump { target } => {
+                if blk_idx.lookup(target) is Option.Some(ti) && !preds[ti].contains(src) {
+                    preds[ti].push(src); pred_idxs[ti].push(bi)
+                }
+            }
+            BirTerminator.Branch { then_bb, else_bb, .. } => {
+                if blk_idx.lookup(then_bb) is Option.Some(ti) && !preds[ti].contains(src) {
+                    preds[ti].push(src); pred_idxs[ti].push(bi)
+                }
+                if blk_idx.lookup(else_bb) is Option.Some(ei) && !preds[ei].contains(src) {
+                    preds[ei].push(src); pred_idxs[ei].push(bi)
+                }
+            }
+            BirTerminator.Switch { cases, default_bb, .. } => {
+                for c in cases {
+                    if blk_idx.lookup(c.block) is Option.Some(ci) && !preds[ci].contains(src) {
+                        preds[ci].push(src); pred_idxs[ci].push(bi)
+                    }
+                }
+                if blk_idx.lookup(default_bb) is Option.Some(di) && !preds[di].contains(src) {
+                    preds[di].push(src); pred_idxs[di].push(bi)
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // 1. Reverse reachability from non-error `Return` blocks: any block that can only reach `Trap`,
+    //    `Interrupt`, or a `fail` error-variant `Return` is excluded as a cold error/failure path.
+    let fail_def: Option<u32> = match f.fails {
+        Option.Some(fen) => Option.Some(fen.def)
+        Option.None => Option.None
+    }
+    let reaches_ok: Vec<bool> = Vec.filled(nb, false)
+    let ok_work: Vec<u64> = Vec.new()
+    for bi in 0..nb {
+        if f.blocks[bi].term is BirTerminator.Return { value, .. } {
+            let is_err_ret = match fail_def {
+                Option.Some(fd) => block_returns_fail_variant(f.blocks[bi], fd, value)
+                Option.None => false
+            }
+            if !is_err_ret {
+                reaches_ok[bi] = true
+                ok_work.push(bi)
+            }
+        }
+    }
+    let oi: u64 = 0u64
+    while oi < ok_work.len() {
+        let cur = ok_work[oi]
+        oi += 1u64
+        for pi in pred_idxs[cur] {
+            if !reaches_ok[pi] {
+                reaches_ok[pi] = true
+                ok_work.push(pi)
+            }
+        }
+    }
+
+    // 2. Forward non-cold reachability from entry block `0`: switches sitting inside a cold
+    //    `1:10000` branch, an unweighted `errno_guard` branch, a fallible `catch` error arm, or a
+    //    trap/fail-only region are never seeded.
+    let hot_from_entry: Vec<bool> = Vec.filled(nb, false)
+    let fwd_work: Vec<u64> = Vec.new()
+    if reaches_ok[0] {
+        hot_from_entry[0] = true
+        fwd_work.push(0u64)
+    }
+    let fi: u64 = 0u64
+    while fi < fwd_work.len() {
+        let u = fwd_work[fi]
+        fi += 1u64
+        let nexts: Vec<u32> = Vec.new()
+        match f.blocks[u].term {
+            BirTerminator.Jump { target } => nexts.push(target)
+            BirTerminator.Branch { cond, then_bb, else_bb, weights } => {
+                let (then_cold, else_cold): (bool, bool) = match weights {
+                    Option.Some(w) => (w.then_ppm.to_u64() * 10u64 < w.else_ppm.to_u64(), w.else_ppm.to_u64() * 10u64 < w.then_ppm.to_u64())
+                    Option.None => (errno_guard(f.blocks[u].insts, cond), false)
+                }
+                if !then_cold { nexts.push(then_bb) }
+                if !else_cold { nexts.push(else_bb) }
+            }
+            BirTerminator.Switch { cases, default_bb, .. } => {
+                if fallible_sw[u] {
+                    // Only `case 0` (`Ok`) is non-cold on a fallible-call Result dispatch switch.
+                    for c in cases { if c.case == 0u64 { nexts.push(c.block) } }
+                } else {
+                    for c in cases { nexts.push(c.block) }
+                    nexts.push(default_bb)
+                }
+            }
+            _ => ()
+        }
+        for tid in nexts {
+            let Option.Some(ti) = blk_idx.lookup(tid) else { continue }
+            if !reaches_ok[ti] || hot_from_entry[ti] { continue }
+            hot_from_entry[ti] = true
+            fwd_work.push(ti)
+        }
+    }
+
+    // 3. Seed arm blocks only for hot, non-fallible large switches.
+    let arms = Set.new<u32>()
+    let work: Vec<u64> = Vec.new()
+    let max_shared = SWITCH_COLD_ARMS_MIN / 2u64
+    for bi in 0..nb {
+        if !hot_from_entry[bi] || fallible_sw[bi] { continue }
+        let BirTerminator.Switch { cases, default_bb, .. } = f.blocks[bi].term else { continue }
+        if cases.len() < SWITCH_COLD_ARMS_MIN { continue }
+        let sw_id = f.blocks[bi].id
+        let hits = Map.new<u32, u64>()
+        for c in cases {
+            let prev = hits.lookup(c.block) ?? 0u64
+            hits.insert(c.block, prev + 1u64)
+        }
+        for c in cases {
+            let tid = c.block
+            if tid == default_bb || arms.contains(tid) { continue }
+            if (hits.lookup(tid) ?? 0u64) >= max_shared { continue }
+            let Option.Some(ti) = blk_idx.lookup(tid) else { continue }
+            if !reaches_ok[ti] { continue }
+            if preds[ti].len() == 1u64 && preds[ti][0] == sw_id {
+                let _ = arms.insert(tid)
+                work.push(ti)
+            }
+        }
+    }
+
+    // 4. Propagate into non-cold arm-local sub-blocks whose predecessors all lie inside `arms`
+    //    (capped at <= 2 predecessors so post-switch merge blocks are never included), skipping
+    //    weighted cold edges (1:10000), unweighted C errno failure edges (`errno_guard`), and
+    //    blocks that only reach `Trap`/`Interrupt`/`fail`.
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        let u = work[wi]
+        wi += 1u64
+        let cands: Vec<u32> = Vec.new()
+        match f.blocks[u].term {
+            BirTerminator.Jump { target } => cands.push(target)
+            BirTerminator.Branch { cond, then_bb, else_bb, weights } => {
+                let (then_cold, else_cold): (bool, bool) = match weights {
+                    Option.Some(w) => (w.then_ppm.to_u64() * 10u64 < w.else_ppm.to_u64(), w.else_ppm.to_u64() * 10u64 < w.then_ppm.to_u64())
+                    Option.None => (errno_guard(f.blocks[u].insts, cond), false)
+                }
+                if !then_cold { cands.push(then_bb) }
+                if !else_cold { cands.push(else_bb) }
+            }
+            _ => ()
+        }
+        for tid in cands {
+            if arms.contains(tid) { continue }
+            let Option.Some(ti) = blk_idx.lookup(tid) else { continue }
+            if !reaches_ok[ti] { continue }
+            if preds[ti].len() == 0u64 || preds[ti].len() > 2u64 { continue }
+            let all_in_arms = for pid in preds[ti] {
+                if !arms.contains(pid) { break false }
+            } else { true }
+            if all_in_arms {
+                let _ = arms.insert(tid)
+                work.push(ti)
+            }
+        }
+    }
+    arms
+}
+
+/// Pure Tier-0 leaf: unannotated, `<= 14` w-ops, `<= 3` BBs, no loops/calls/explicit traps/allocs.
+pub fn leaf_is_tier0(f: BirFunction, weight: u64) -> bool {
+    if f.always_inline || f.inline_hint || weight > LEAF_TIER0_MAX_WOPS || f.blocks.len() > LEAF_TIER0_MAX_BLOCKS || calls_out(f) || leaf_has_loop(f) { return false }
+    for bi in 0..f.blocks.len() {
+        if f.blocks[bi].term is BirTerminator.Trap || f.blocks[bi].term is BirTerminator.Interrupt { return false }
+        for ii in 0..f.blocks[bi].insts.len() {
+            match f.blocks[bi].insts[ii].op { BirOp.RtTrap | BirOp.RtAlloc | BirOp.BufFilled | BirOp.ArenaAllocSlice | BirOp.InterruptTake => return false, _ => () }
+        }
+    }
+    true
+}
+
+/// Returns the first local callee `def` in `callees` whose `unit_name` matches `pred`.
+priv fn unit_callee_def(callees: Vec<UnitCallee>, pred: str -> bool) -> Option<u32> {
+    for c in callees {
+        if pred(c.syms.unit_name) { return .Some(c.def) }
+    }
+    .None
+}
+
+/// Returns the local callee `def` matching `std.rt.spin_loop_hint` in `callees`, if present.
+pub fn unit_spin_loop_hint_def(callees: Vec<UnitCallee>) -> Option<u32> {
+    unit_callee_def(callees, { name => unit_name_is_spin_loop_hint(name) })
+}
+
+/// Returns the local callee `def` matching `std.rt.frame_address` in `callees`, if present.
+priv fn unit_frame_address_def(callees: Vec<UnitCallee>) -> Option<u32> {
+    unit_callee_def(callees, { name => unit_name_is_frame_address(name) })
+}
+
+/// Returns `(def, kind)` pairs for any `std.core.{select_*, prefetch_read_*}` callees present.
+priv fn unit_call_hint_defs(callees: Vec<UnitCallee>) -> Vec<(u32, CallHintKind)> {
+    let out: Vec<(u32, CallHintKind)> = []
+    for c in callees {
+        let k = unit_name_call_hint(c.syms.unit_name)
+        if !(k is .None) { out.push((c.def, k)) }
+    }
+    out
+}
+
+/// Emit every attached leaf as `available_externally`: forced `@inline(always)` and fixed-array
+/// SROA leaves (`<= 128` w-ops) get `alwaysinline`; soft `@inline`, pure Tier 0 (`<= 14` w-ops)
+/// and Tier 1 (`<= 40` w-ops) get `inlinehint`, so LLVM's `-O3` cost model rather than
+/// `AlwaysInliner` weighs every unannotated copy; Tier 2 (`41..96` w-ops) uses `InlineAttr.Auto`.
+priv fn emit_unit_leaves(
+    input: UnitInput,
+    m: BirModule,
+    target: LlvmTarget,
+    mut strings: StaticStrings,
+    clean: Map<u32, u64>,
+    no_buf: [bool],
+    with_cap_defs: Vec<u32>,
+    move leaf_ops: Vec<Vec<BirOp>>,
+    clmul_leaves: ClmulLeafPlan,
+    mut all_ops: Vec<BirOp>,
+    mut e: Emit,
+    mut bodies: Vec<EmitRow>,
+) -> EmittedLeaves fails { Malformed, BodyGap } {
+    let n_leaves = input.leaves.len()
+    let leaf_defs: Vec<u32> = Vec.with_capacity(n_leaves)
+    let clmul_attr: ClmulAttributeNeed = .None
+    if n_leaves == 0 { return EmittedLeaves { defs: leaf_defs, clmul_attr } }
+    let spin_hint_def = unit_spin_loop_hint_def(input.callees)
+    let frame_addr_def = unit_frame_address_def(input.callees)
+    let call_hints = unit_call_hint_defs(input.callees)
+    let saved_debug = e.md.debug; let saved_mode = e.md.mode
+    defer { e.md.debug = saved_debug; e.md.mode = saved_mode }
+    if !locate_line_tables(saved_mode) { e.md.debug = false }
+    // Each leaf's `emit_function` only reads the strings: they pass leaf to leaf and come back whole.
+    let cur_strings = std.mem.replace<StaticStrings>(mut strings, static_strings())
+    let cur_target_attrs = input.target_attrs.clone()
+    let ops_in = move leaf_ops
+    while ops_in.len() < n_leaves { ops_in.push(Vec.new()) }
+    let li_next: u64 = 0
+    for lops in move ops_in {
+        if li_next >= n_leaves { break }; let li = li_next; li_next += 1
+        let lf = input.leaves[li].function.clone()
+        let ldef = lf.def
+        let weight = leaf_weight(lf)
+        if lf.counted is Option.None { fail Malformed { at: 4 } }
+        // Compute `labi` before stripping `lf.counted`: `body_captures_pointers` rejects uncounted bodies.
+        let labi = for_function(m, mut e.memo.abi, lf)
+        let lown = match move lf.counted { Option.Some(value) => value, Option.None => fail Malformed { at: 4 } }
+        lf.counted = Option<FnOwnership>.None
+        let inline_attr: InlineAttr = if lf.always_inline { InlineAttr.Always } else if lf.inline_hint { InlineAttr.Hint } else if weight <= ARRAY_PLACE_INLINE_LINE && takes_array_place(lf, m, labi) { InlineAttr.Always } else if weight <= INLINE_LEAF_MAX { InlineAttr.Hint } else { InlineAttr.Auto }
+        e.out = ""
+        let lns: Vec<u32> = if fn_may_read_never_static(lf) { buf_never_static_roots(lf, m.types.view_of(), no_buf, 0, clean) } else { Vec.new() }
+        // Scope Apple Mach-O's `"."` `DW_AT_comp_dir` placeholder strictly to the compile unit:
+        // child `UnitLeaf` `!DIFile`s use `""` so inlined sealed `std` leaves never emit `./std/...`.
+        let leaf_source: Option<UnitSource> = match input.leaves[li].source {
+            .Some(s) => {
+                let ls = s.clone()
+                if ls.dir == "." { ls.dir = "" }
+                .Some(ls)
+            }
+            .None => .None
+        }
+        let box_prim = classify_std_box_primitive_in_module(m, lf)
+        let leaf_twin_own: Option<FnOwnership> = if clmul_leaves.emit_twins.contains(ldef) {
+            .Some(lown.clone())
+        } else {
+            .None
+        }
+        let is_spin = spin_hint_def is .Some(sd) && ldef == sd
+        let ldot = target_has_dotprod(target, cur_target_attrs)
+        let lrun = FnEmit {
+            ctx: FnCtx {
+                f: move lf, target, abi: labi, ownership: move lown, strings: move cur_strings,
+                recoverable_handles: input.recoverable_handles, never_static: lns,
+                simd_isa: input.simd_isa, simd_dotprod: ldot, rt_mode: input.rt_mode,
+                target_attrs: move cur_target_attrs,
+                monotonic_contracts: input.monotonic_contracts,
+                with_cap_defs: with_cap_defs.clone(), spin_loop_hint: is_spin,
+                frame_addr_def,
+                call_hints: call_hints.clone(),
+            },
+            key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: StepCount.Off, ops: move lops,
+            scan: check_scan(), inline_attr,
+            linkage: IrLinkage.AvailableExternally, source: leaf_source,
+            decl_attrs: input.leaves[li].decl_attrs.clone(),
+        }
+        let leaf_def = match box_prim {
+            .Some(prim) => emit_std_box_primitive(mut e, mut lrun, m, prim)?
+            .None => emit_function(mut e, mut lrun, m)?
+        }
+        let lret = render_ret_signature(m, lrun.ctx.f.return_type, lrun.ctx.abi.ret)
+        let lsym = leaf_def.sym.clone()
+        leaf_def.ret = lret.clone()
+        bodies.push(fn_def_row(move leaf_def))
+        if leaf_twin_own is .Some(base_own) {
+            clmul_attr = .Needed
+            push_clmul_helper_twins(
+                mut e, mut lrun, m, base_own, clmul_leaves.twin_callees,
+                lsym, lret, inline_attr, mut bodies,
+            )?
+        }
+        cur_strings = move lrun.ctx.strings
+        cur_target_attrs = move lrun.ctx.target_attrs
+        all_ops.append_move(move lrun.ops)
+        leaf_defs.push(ldef)
+    }
+    strings = move cur_strings
+    EmittedLeaves { defs: leaf_defs, clmul_attr }
+}

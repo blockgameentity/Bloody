@@ -1,0 +1,438 @@
+/// Workspace member glob compilation and matching, member manifest entry collection,
+/// staged tree and workspace manifest export, and monorepo member resolution.
+namespace blood.drive;
+
+priv fn pkg_ws_has_dot_segment(rel: str) -> bool {
+    for seg in rel.split("/") {
+        if seg.starts_with(".") { return true }
+    }
+    false
+}
+
+priv fn pkg_ws_compile_patterns(members: Vec<str>) -> Vec<PkgWsMemberPattern> fails { PkgFault } {
+    let out: Vec<PkgWsMemberPattern> = []
+    for member in members {
+        if !pkg_workspace_member_raw_ok(member) {
+            fail PkgFault { why: "workspace member escapes repository root: $member" }
+        }
+        let recursive = member == "**" || member.ends_with("/**")
+        if recursive || member.ends_with("/*") {
+            let raw_parent: str = if member == "**" {
+                "."
+            } else if recursive {
+                member[0u64..member.len() - 3u64].clone()
+            } else {
+                member[0u64..member.len() - 2u64].clone()
+            }
+            let norm = std.path.normalize_in(std.path.PathFlavor.Posix, raw_parent)
+            let parent = if norm == "" { "." } else { norm.clone() }
+            if parent == ".blood" || parent.starts_with(".blood/") {
+                fail PkgFault { why: "workspace member names the package cache: $member" }
+            }
+            if parent != "." && !pkg_git_subpath_ok(parent) {
+                fail PkgFault { why: "workspace member escapes repository root: $member" }
+            }
+            out.push(PkgWsMemberPattern.Glob { parent, recursive })
+        } else {
+            let norm = std.path.normalize_in(std.path.PathFlavor.Posix, member)
+            let dir = if norm == "" { "." } else { norm.clone() }
+            if dir == ".blood" || dir.starts_with(".blood/") {
+                fail PkgFault { why: "workspace member names the package cache: $member" }
+            }
+            if dir != "." && !pkg_git_subpath_ok(dir) {
+                fail PkgFault { why: "workspace member escapes repository root: $member" }
+            }
+            out.push(PkgWsMemberPattern.Exact { dir })
+        }
+    }
+    out
+}
+
+priv fn pkg_ws_pattern_touches_dir(pat: PkgWsMemberPattern, rel: str) -> bool {
+    match pat {
+        PkgWsMemberPattern.Exact { dir } => dir != "." && (rel == dir || dir.starts_with("$rel/"))
+        PkgWsMemberPattern.Glob { parent, recursive } => {
+            if parent == "." {
+                if recursive {
+                    rel != "" && rel != "." && !pkg_ws_has_dot_segment(rel)
+                } else {
+                    !rel.contains("/") && !rel.starts_with(".")
+                }
+            } else if rel == parent || parent.starts_with("$rel/") {
+                true
+            } else if rel.starts_with("$parent/") {
+                let rest = rel[parent.len() + 1u64..rel.len()].clone()
+                if recursive {
+                    rest != "" && !pkg_ws_has_dot_segment(rest)
+                } else {
+                    !rest.contains("/") && !rest.starts_with(".")
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn pkg_ws_patterns_match_member_dir(patterns: Vec<PkgWsMemberPattern>, dir: str) -> bool {
+    for pat in patterns {
+        let hit = match pat {
+            PkgWsMemberPattern.Exact { dir: d } => d == dir
+            PkgWsMemberPattern.Glob { parent, recursive } => {
+                if parent == "." {
+                    if recursive {
+                        dir != "" && dir != "." && !pkg_ws_has_dot_segment(dir)
+                    } else {
+                        !dir.contains("/") && !dir.starts_with(".")
+                    }
+                } else if dir.starts_with("$parent/") {
+                    let rest = dir[parent.len() + 1u64..dir.len()].clone()
+                    if recursive {
+                        rest != "" && !pkg_ws_has_dot_segment(rest)
+                    } else {
+                        !rest.contains("/") && !rest.starts_with(".")
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+        if hit { return true }
+    }
+    false
+}
+
+priv fn pkg_git_collect_member_manifest_entries(raw: str, patterns: Vec<PkgWsMemberPattern>, mut seen_files: Set<str>, mut seen_dirs: Set<str>) -> Vec<PkgGitManifestEntry> fails { PkgFault } {
+    let out: Vec<PkgGitManifestEntry> = []
+    let pos: u64 = 0
+    let total = raw.len()
+    while pos < total {
+        let end = std.text.find_byte_in(raw, pos, total, 0u8)
+        let rec = raw[pos..end]
+        pos = if end < total { end + 1 } else { total }
+        if rec == "" { continue }
+        let (mode, kind, oid, rel) = pkg_git_parse_ls_tree_entry(rec)?
+        if mode != "100644" && mode != "100755" {
+            let touched = false
+            for pat in patterns {
+                if pkg_ws_pattern_touches_dir(pat, rel) { touched = true; break }
+            }
+            if touched { pkg_git_check_manifest_entry_mode(mode, rel)? }
+        }
+        if !rel.ends_with("/package.blood") { continue }
+        let dir = rel[0u64..rel.len() - 14u64]
+        if !pkg_ws_patterns_match_member_dir(patterns, dir) { continue }
+        pkg_git_check_manifest_entry_mode(mode, rel)?
+        if kind != "blob" || !pkg_git_is_commit_sha(oid) {
+            fail PkgFault { why: "malformed Git tree listing entry" }
+        }
+        pkg_git_tree_rel_check(rel)?
+        pkg_git_record_tree_path(rel, mut seen_files, mut seen_dirs)?
+        out.push(PkgGitManifestEntry { rel, mode, oid })
+        if out.len() > PKG_GIT_MAX_WORKSPACE_MEMBERS {
+            fail PkgFault { why: "workspace exceeds maximum member count ($PKG_GIT_MAX_WORKSPACE_MEMBERS)" }
+        }
+    }
+    out
+}
+
+priv fn pkg_git_export_workspace_manifests_staged(
+    mirror_abs: str,
+    tree_spec: str,
+    wt: str,
+    proto: PkgGitProto,
+    move root_entries: Vec<PkgGitManifestEntry>,
+    mut seen_files: Set<str>,
+    mut seen_dirs: Set<str>,
+) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
+    let root_paths: Vec<str> = [e.rel.clone() for e in root_entries]
+    pkg_git_prefetch_missing_blobs(mirror_abs, tree_spec, .Some(root_paths), proto)?
+    pkg_git_extract_manifest_blobs(mirror_abs, wt, root_entries)?
+    let disk = blood.drive_core.system_disk()
+    let ws = try { blood.drive_core.pkg_read_workspace(mut disk, "$wt/workspace.blood")? } catch {
+        err => fail pkg_workspace_fault(err)
+    }
+    let patterns = pkg_ws_compile_patterns(ws.members)?
+    let has_non_root = false
+    for pat in patterns {
+        if !(pat is PkgWsMemberPattern.Exact { dir } && dir == ".") {
+            has_non_root = true
+            break
+        }
+    }
+    if !has_non_root { return }
+    let listing = pkg_cache_git_raw(["--git-dir", mirror_abs.clone(), "ls-tree", "-r", "-z", "--full-name", "--end-of-options", tree_spec.clone()], PkgGitProto.None, .None)?
+    let member_entries = pkg_git_collect_member_manifest_entries(listing, patterns, mut seen_files, mut seen_dirs)?
+    if member_entries.len() == 0u64 { return }
+    let member_paths: Vec<str> = [e.rel.clone() for e in member_entries]
+    pkg_git_prefetch_missing_blobs(mirror_abs, tree_spec, .Some(member_paths), proto)?
+    pkg_git_extract_manifest_blobs(mirror_abs, wt, member_entries)?
+}
+
+priv fn pkg_git_validate_export_args(mirror: str, commit: str, dest: str) fails { PkgFault } {
+    if mirror == "" { fail PkgFault { why: "Git mirror path is empty" } }
+    if dest == "" { fail PkgFault { why: "export destination path is empty" } }
+    if !pkg_git_is_commit_sha(commit) { fail PkgFault { why: "invalid Git commit SHA (expected 40 lowercase hex chars): $commit" } }
+}
+
+priv fn pkg_git_resolve_export_mirror(mirror: str) -> (str, str) needs { std.sys.Fs } fails { PkgFault } {
+    let mirror_clean = blood.drive_core.trim_trailing_seps(mirror)
+    if !pkg_git_mirror_ready(mirror_clean)? { fail PkgFault { why: "Git mirror is missing: $mirror_clean" } }
+    let mirror_abs = try { std.sys.Fs.resolve(mirror_clean)? } catch {
+        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot resolve Git mirror $path: $kind" }
+    }
+    (mirror_clean, mirror_abs)
+}
+
+/// Recheck `mirror_clean` against `mirror_abs` with the export lock held when available,
+/// and verify `commit` is present locally.
+priv fn pkg_git_verify_export_mirror(mirror_clean: str, mirror_abs: str, commit: str) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
+    pkg_git_export_recheck_mirror(mirror_clean, mirror_abs)?
+    if pkg_git_local_commit(mirror_abs, commit) is .None { fail PkgFault { why: "Git commit $commit is not present in mirror" } }
+}
+
+priv fn pkg_git_prepare_export_parent(dest: str) -> (str, str) needs { std.sys.Fs } fails { PkgFault } {
+    let dest_clean = blood.drive_core.trim_trailing_seps(dest)
+    let raw_parent = blood.drive_core.path_parent_dir(dest_clean)
+    let parent_dir = if raw_parent == "" { "." } else { raw_parent }
+    try { std.sys.Fs.make_dir_all(parent_dir)? } catch {
+        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create destination parent $path: $kind" }
+    }
+    (dest_clean, parent_dir)
+}
+
+priv struct PkgGitStageDir { priv raw: str, priv root: str, priv work_tree: str }
+
+/// Create a staging directory under `parent_dir`, resolve it, and create its `tree` work dir
+/// (removing the raw temp dir if a later step fails). Callers must remove the returned raw dir
+/// via `pkg_git_remove_tree`.
+priv fn pkg_git_create_staging_dir(parent_dir: str, prefix: str, label: str) -> PkgGitStageDir needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
+    let raw = try { std.os.temp_dir(parent_dir, prefix)? } catch {
+        std.os.Errno { code } => fail PkgFault { why: "cannot create $label staging directory: errno $code" }
+    }
+    errdefer pkg_git_remove_tree(raw)
+    let root = try { std.sys.Fs.resolve(raw)? } catch {
+        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot resolve $label staging directory $path: $kind" }
+    }
+    let work_tree = "$root/tree"
+    try { std.sys.Fs.create_dir_mode(work_tree, 448)? } catch {
+        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create $label work tree $path: $kind" }
+    }
+    PkgGitStageDir { raw, root, work_tree }
+}
+
+@derive(Copy, Eq)
+priv enum PkgGitPublishTarget { IntoExisting, AtomicRename }
+
+priv fn pkg_git_publish_staged(stage: PkgGitStageDir, dest_clean: str, target: PkgGitPublishTarget, what: str) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
+    try {
+        match target {
+            .IntoExisting => pkg_copy_tree(stage.work_tree, dest_clean)?
+            .AtomicRename => {
+                let pub_dir = "${stage.root}/pub"
+                std.sys.Fs.create_dir_mode(pub_dir, 493)?
+                pkg_copy_tree(stage.work_tree, pub_dir)?
+                std.sys.Fs.rename(pub_dir, dest_clean)?
+            }
+        }
+    } catch {
+        PkgFault { why } => fail PkgFault { why }
+        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot publish $what $path: $kind" }
+    }
+}
+
+/// Export `commit` (and optional confined `subpath`) from bare mirror `mirror` into `dest` using a
+/// throwaway `GIT_INDEX_FILE` and `read-tree` + `checkout-index` (never mutating the mirror's
+/// index, worktree, or hooks, and never requiring an external `tar` binary). Refuses symlinks,
+/// submodules, `.git` entries, escaping subpaths, and non-empty or symlinked destinations.
+///
+/// Holds the mirror's sibling `.lock` across `pkg_git_mirror_ready`, `ls-tree`, and staging
+/// checkout (`FlockMode.Shared` when `offline`, or unlocked when absent in a read-only directory
+/// or under `.ReadOnly`; `FlockMode.Exclusive` when online) so `blood cache prune` and writers
+/// cannot race the read.
+/// When `offline` is true, all Git transport protocols remain disabled so promisor fetches cannot
+/// fire; when `offline` is false on a blobless mirror, only the requested tree's missing blobs are
+/// batch-fetched (using `https` for HTTPS mirrors, or `file` for local mirrors when `local` is
+/// `PkgGitLocal.Allow` or `BLOOD_PKG_ALLOW_LOCAL=1`).
+priv fn pkg_git_export_tree_with(
+    mirror: str,
+    commit: str,
+    subpath: str,
+    dest: str,
+    offline: bool,
+    local: PkgGitLocal,
+    access: blood.host.CacheAccess = .ReadWrite,
+) needs { std.os.Libc } fails { PkgFault } {
+    pkg_git_validate_export_args(mirror, commit, dest)?
+    if !pkg_git_subpath_ok(subpath) {
+        if pkg_git_has_dot_git_segment(subpath) {
+            fail PkgFault { why: "refusing .git segment in Git export subpath: $subpath" }
+        }
+        fail PkgFault { why: "unsafe Git export subpath: $subpath" }
+    }
+    provide { std.sys.SystemFs } {
+        let (mirror_clean, mirror_abs) = pkg_git_resolve_export_mirror(mirror)?
+        let lock_fd = pkg_git_export_lock_acquire(mirror_abs, offline, access)?
+        defer pkg_git_lock_release_opt(move lock_fd)
+        pkg_git_verify_export_mirror(mirror_clean, mirror_abs, commit)?
+        let tree_spec = if subpath == "" { "${commit}^{tree}" } else { "$commit:$subpath" }
+        if subpath != "" {
+            let kind = try {
+                pkg_cache_git(["--git-dir", mirror_abs.clone(), "cat-file", "-t", "--end-of-options", tree_spec.clone()], PkgGitProto.None)?
+            } catch {
+                PkgFault { .. } => fail PkgFault { why: "Git subpath '$subpath' does not exist at commit $commit" }
+            }
+            if kind != "tree" {
+                fail PkgFault { why: "Git subpath '$subpath' is not a directory at commit $commit" }
+            }
+        }
+        let listing = pkg_cache_git_raw(["--git-dir", mirror_abs.clone(), "ls-tree", "-r", "-z", "--full-name", "--end-of-options", tree_spec.clone()], PkgGitProto.None, .None)?
+        pkg_git_validate_tree_entries(listing)?
+        let (dest_clean, parent_dir) = pkg_git_prepare_export_parent(dest)?
+        let existed = if pkg_git_lstat_opt(dest_clean, "export destination")? is .Some(dst_st) {
+            pkg_git_check_dir_not_symlink(dst_st, dest_clean, "export destination")?
+            let items = try { std.sys.Fs.list(dest_clean)? } catch {
+                std.sys.IoError { kind, path } => fail PkgFault { why: "cannot list export destination $path: $kind" }
+            }
+            if items.len() > 0 {
+                fail PkgFault { why: "export destination is not empty: $dest_clean" }
+            }
+            true
+        } else {
+            false
+        }
+        let stage = pkg_git_create_staging_dir(parent_dir, "git-export", "export")?
+        defer pkg_git_remove_tree(stage.raw)
+        pkg_git_checkout_into_staged(mirror_abs, tree_spec, stage.work_tree, "${stage.root}/index", pkg_git_export_proto(mirror_abs, offline, local)?)?
+        pkg_git_publish_staged(stage, dest_clean, if existed { .IntoExisting } else { .AtomicRename }, "exported tree")?
+    }
+}
+
+/// Strictly offline wrapper around `pkg_git_export_tree_with` (no network or `file://` transport).
+priv fn pkg_git_export_tree(mirror: str, commit: str, subpath: str, dest: str) needs { std.os.Libc } fails { PkgFault } {
+    pkg_git_export_tree_with(mirror, commit, subpath, dest, true, .Deny)?
+}
+
+/// Export root `workspace.blood`, root `package.blood` (if present), and `<member>/package.blood`
+/// strictly for directories listed in `Workspace.members` (including trailing `/*` globs) at
+/// `commit` from bare `mirror` into a new directory `dest`. Returns `false` without fetching any
+/// blobs when the commit has no root `workspace.blood`. On blobless partial clones, prefetches
+/// root manifests first (1-2 blobs) and then all listed member manifests in one batched fetch.
+priv fn pkg_git_export_workspace_manifests(
+    mirror: str,
+    commit: str,
+    dest: str,
+    offline: bool,
+    local: PkgGitLocal,
+    access: blood.host.CacheAccess = .ReadWrite,
+) -> bool needs { std.os.Libc } fails { PkgFault } {
+    pkg_git_validate_export_args(mirror, commit, dest)?
+    provide { std.sys.SystemFs } {
+        let (mirror_clean, mirror_abs) = pkg_git_resolve_export_mirror(mirror)?
+        let lock_fd = pkg_git_export_lock_acquire(mirror_abs, offline, access)?
+        defer pkg_git_lock_release_opt(move lock_fd)
+        pkg_git_verify_export_mirror(mirror_clean, mirror_abs, commit)?
+        let tree_spec = "${commit}^{tree}"
+        let probe = pkg_cache_git_raw(["--git-dir", mirror_abs.clone(), "ls-tree", "-z", "--end-of-options", tree_spec.clone(), "--", "workspace.blood", "package.blood"], PkgGitProto.None, .None)?
+        if probe == "" { return false }
+        let seen_files = Set.new<str>()
+        let seen_dirs = Set.new<str>()
+        let (root_entries, has_ws) = pkg_git_collect_root_manifest_entries(probe, mut seen_files, mut seen_dirs)?
+        if !has_ws { return false }
+        let (dest_clean, parent_dir) = pkg_git_prepare_export_parent(dest)?
+        let stage = pkg_git_create_staging_dir(parent_dir, "git-ws", "workspace manifest")?
+        defer pkg_git_remove_tree(stage.raw)
+        pkg_git_export_workspace_manifests_staged(mirror_abs, tree_spec, stage.work_tree, pkg_git_export_proto(mirror_abs, offline, local)?, move root_entries, mut seen_files, mut seen_dirs)?
+        pkg_git_publish_staged(stage, dest_clean, .AtomicRename, "workspace manifests")?
+        true
+    }
+}
+
+priv fn pkg_workspace_member_raw_ok(member: str) -> bool {
+    if member == "" || member.starts_with("/") || member.contains("\\") { return false }
+    if std.text.find_byte_in(member, 0, member.len(), 0u8) < member.len() { return false }
+    if member.len() >= 2 && blood.drive_core.ascii_is_alpha(member.byte(0)) && member.byte(1) == ':' { return false }
+    for seg in member.split("/") {
+        if seg == ".." { return false }
+    }
+    true
+}
+
+/// Look up `dep_name` inside a fetched monorepo checkout at `repo_root` by reading its
+/// `workspace.blood` via the canonical workspace parser, expanding `members` globs (such as
+/// `pkg/*`, `apps/*`, `tools/*`), and returning the matching member's normalized relative subpath
+/// (or `.None` when no `workspace.blood` exists or no member matches).
+///
+/// Fails closed on malformed/symlinked manifests, escaping member patterns (`..`, absolute paths,
+/// drive letters, `/*`), or any member directory resolving outside `repo_root` via a symlink.
+priv fn pkg_resolve_monorepo_member(repo_root: str, dep_name: str) -> Option<str> needs { std.os.Libc } fails { PkgFault } {
+    if repo_root == "" { fail PkgFault { why: "monorepo root path is empty" } }
+    if dep_name.contains("/") || !blood.drive_core.pkg_git_path_confined(dep_name) {
+        fail PkgFault { why: "unsafe workspace dependency name: $dep_name" }
+    }
+    let root = blood.drive_core.trim_trailing_seps(repo_root)
+    let ws_path = "$root/workspace.blood"
+    let disk = blood.drive_core.system_disk()
+    let ws = try { blood.drive_core.pkg_read_workspace(mut disk, ws_path)? } catch {
+        blood.drive_core.WorkspaceFault.Missing { .. } => return .None
+        err => fail pkg_workspace_fault(err)
+    }
+    let flavor = std.path.host_flavor()
+    provide { std.sys.SystemFs } {
+        let resolved_root = try { std.sys.Fs.resolve(root)? } catch {
+            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot resolve monorepo root $path: $kind" }
+        }
+        let seen = Set.new<str>()
+        let checked: u64 = 0
+        for member in move ws.members {
+            if !pkg_workspace_member_raw_ok(member) {
+                fail PkgFault { why: "workspace member escapes repository root: $member" }
+            }
+            let expanded = try { blood.drive_core.pkg_expand_in(mut disk, root, member)? } catch {
+                err => fail pkg_workspace_fault(err)
+            }
+            for raw_dir in move expanded {
+                let norm = std.path.normalize_in(std.path.PathFlavor.Posix, raw_dir)
+                let rel = if norm == "" { "." } else { norm }
+                if !seen.insert(rel.clone()) { continue }
+                checked += 1
+                if checked > PKG_GIT_MAX_WORKSPACE_MEMBERS {
+                    fail PkgFault { why: "workspace exceeds maximum member count ($PKG_GIT_MAX_WORKSPACE_MEMBERS)" }
+                }
+                let manifest_path = if rel == "." {
+                    "$root/package.blood"
+                } else {
+                    if !pkg_git_subpath_ok(rel) {
+                        fail PkgFault { why: "workspace member escapes repository root: $rel" }
+                    }
+                    let full = "$root/$rel"
+                    let st = try { std.sys.Fs.stat(full)? } catch {
+                        std.sys.IoError { kind, .. } => {
+                            if kind is std.sys.IoKind.NotFound { continue }
+                            fail PkgFault { why: "cannot stat workspace member $rel: $kind" }
+                        }
+                    }
+                    if st.kind is std.sys.FileKind.Symlink {
+                        fail PkgFault { why: "workspace member is a symbolic link: $rel" }
+                    }
+                    if !(st.kind is std.sys.FileKind.Dir) {
+                        fail PkgFault { why: "workspace member is not a directory: $rel" }
+                    }
+                    let resolved_member = try { std.sys.Fs.resolve(full)? } catch {
+                        std.sys.IoError { kind, .. } => fail PkgFault { why: "cannot resolve workspace member $rel: $kind" }
+                    }
+                    if !pkg_subtree_at(flavor, resolved_root, rel, resolved_member) {
+                        fail PkgFault { why: "workspace member escapes repository root: $rel" }
+                    }
+                    "$full/package.blood"
+                }
+                let manifest = try { blood.drive_core.pkg_read_package(mut disk, manifest_path)? } catch {
+                    blood.drive_core.WorkspaceFault.Missing { .. } => continue
+                    err => fail pkg_workspace_fault(err)
+                }
+                if manifest.name == dep_name { return .Some(rel) }
+            }
+        }
+        .None
+    }
+}

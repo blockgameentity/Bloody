@@ -1,0 +1,654 @@
+/// Unit tests for `span.blood`: byte-to-line-col conversion, caret snippet
+/// rendering, `blood.Site.Expr` span mapping on real parsed `blood.Def`s, and private resolution.
+namespace blood.diag;
+
+test "declaration sites select enum fields and fall back to the enclosing variant or header" {
+    let source = "namespace w;\nstruct Other { x: u64 }\nenum Choice {\n    Empty\n    Pair { first: u64, second: u64 }\n}\n"
+    let path = "src/choice.blood"
+    let field = resolve_decl_site_in_text(path, source, "w.Choice", .EnumVariant { index: 1, field: .Some(1) }) ?? fail NotFound {}
+    assert span_text(source, field.span.start, field.span.end) == "second: u64"
+    let variant = resolve_decl_site_in_text(path, source, "w.Choice", .EnumVariant { index: 1, field: .None }) ?? fail NotFound {}
+    assert variant.loc.line == 5 && variant.span.start < field.span.start
+    let stale = resolve_decl_site_in_text(path, source, "w.Choice", .EnumVariant { index: 1, field: .Some(99) }) ?? fail NotFound {}
+    assert stale.span.start == variant.span.start && stale.span.end == variant.span.end
+    let header = resolve_decl_site_in_text(path, source, "w.Choice", .EnumVariant { index: 99, field: .None }) ?? fail NotFound {}
+    assert header.loc.line == 3
+}
+
+test "declaration sites select layer op headers by sorted op index and fall back to header" {
+    let source = "namespace w;\nlayer L: Calc {\n    let seed: u8 = 0u8\n    fn b() -> u16 { 2 }\n    fn c() -> u8 { 3 }\n    fn a() -> u8 { 1 }\n}\n"
+    let path = "src/layer.blood"
+    // Sorted ops: 0 = a, 1 = b, 2 = c (ignoring `let seed`).
+    let op_a = resolve_decl_site_in_text(path, source, "w.L", .Op(0)) ?? fail NotFound {}
+    assert op_a.loc.line == 6 && op_a.loc.col == 5 && span_text(source, op_a.span.start, op_a.span.end) == "fn a() -> u8"
+    let op_b = resolve_decl_site_in_text(path, source, "w.L", .Op(1)) ?? fail NotFound {}
+    assert op_b.loc.line == 4 && op_b.loc.col == 5 && span_text(source, op_b.span.start, op_b.span.end) == "fn b() -> u16"
+    let op_c = resolve_decl_site_in_text(path, source, "w.L", .Op(2)) ?? fail NotFound {}
+    assert op_c.loc.line == 5 && op_c.loc.col == 5 && span_text(source, op_c.span.start, op_c.span.end) == "fn c() -> u8"
+    let stale = resolve_decl_site_in_text(path, source, "w.L", .Op(99)) ?? fail NotFound {}
+    assert stale.loc.line == 2 && stale.loc.col == 1
+}
+
+priv fn ds_origin_from_bytes(bytes: [u8; 16]) -> blood.NominalOrigin {
+    let a: u64 = 0u64
+    let b: u64 = 0u64
+    for i in 0..8 {
+        a = a | (bytes[i].to_u64() << (8u64 * i))
+        b = b | (bytes[i + 8u64].to_u64() << (8u64 * i))
+    }
+    blood.NominalOrigin { a, b }
+}
+
+pub fn ds_stage_span_ctx(path: str, src: str, item_name: str) -> (blood.Def, StoreSpanContext) fails { NotFound, std.Malformed, blood.drive_core.Corrupt, blood.Unsupported } {
+    let delta = blood.ingest.IngestDelta { ops: [blood.ingest.DeltaOp.Upsert { unit: blood.ingest.SourceUnit { path: path.clone(), batch: "app", text: src.clone() } }] }
+    let cand = blood.ingest.stage_projected(delta, blood.ingest.CommitRule.WhenClean, 2)?
+    assert cand.faults.len() == 0
+    let binding = for m in cand.moves {
+        if m is blood.ingest.Move.Set { binding } && binding.name == item_name { break binding.clone() }
+    } else { fail NotFound {} }
+    let recs = Map.new<blood.Hash, Vec<u8>>()
+    for r in cand.records { recs.insert(r.key, r.payload.clone()) }
+    let sf = blood.ingest.slot_form_decode(recs.get_view(binding.form) ?? fail NotFound {})?
+    let def = blood.ingest.hydrate_slot_def(sf, binding.targets.clone())?
+    let tk = binding.text ?? fail NotFound {}
+    let raw_text = recs.get_view(tk) ?? fail NotFound {}
+    let item_text = std.bytes.to_str(raw_text.view_of())?
+    let raw_smap = recs.get_view(blood.ingest.sourcemap_key(tk)) ?? fail NotFound {}
+    let smap: blood.ingest.SourceMap = blood.codec.unpack_bytes(raw_smap.view_of())?
+    let anchor: Option<blood.ingest.ItemAnchor> = Option.None
+    for cf in cand.checkout_files {
+        if cf.path == binding.path {
+            for a in cf.anchors {
+                if a.lineage == binding.lineage { anchor = Option.Some(a) }
+            }
+        }
+    }
+    let disp = blood.ingest.vis_label(binding.name)
+    let pres = blood.Presentation {
+        name: disp.clone(),
+        docs: blood.ingest.sourcemap_docs(item_text, smap.prefix_bytes, smap.docs_len),
+        locals: smap.locals.clone(),
+        slots: [],
+        type_params: smap.type_params.clone(),
+    }
+    (def, StoreSpanContext { path: binding.path, item_text, smap, anchor, pres })
+}
+
+priv fn ds_find_binary_expr(d: blood.Def) -> Option<u32> {
+    for i in 0..d.exprs.len() {
+        if d.exprs[i] is std.meta.ExprNode.Binary { .. } {
+            break Option<u32>.Some(i.to_u32())
+        }
+    } else { Option<u32>.None }
+}
+
+priv fn empty_source_map() -> blood.ingest.SourceMap {
+    blood.ingest.SourceMap { text_key: blood.zero_hash(), prefix_bytes: 0u32, docs_len: 0u32, expr_spans: [], locals: [], type_params: [] }
+}
+
+test "diag_span: compact messages and source spans share byte boundaries" {
+    let src = "€ \t\r\nnext\nlast"
+    assert render_diag_compact(ws.Diagnostic { code: "", stage: .Check, message: src.clone() }) == "<unknown>: error check: € \t"
+    assert line_end_from(src, 0) == 3
+    assert line_end_from(src, 5) == 5
+    assert line_end_from(src, 7) == 11
+    assert line_end_from(src, 12) == src.len()
+    assert line_end_from(src, 99) == src.len()
+    assert line_end_from("", 0) == 0
+    assert render_diag_compact(ws.Diagnostic { code: "", stage: .Check, message: "" }) == "<unknown>: error check: "
+    assert render_diag_compact(ws.Diagnostic { code: "", stage: .Check, message: "\nnext" }) == "<unknown>: error check: "
+    assert render_diag_compact(ws.Diagnostic { code: "", stage: .Check, message: "last" }) == "<unknown>: error check: last"
+    assert first_line_bounds(" \r\n\tfirst\nlast") == (4u64, 9u64)
+    assert render_diag_compact(ws.Diagnostic { code: "", stage: .Load, message: "missing", span: .Some(ws.FileSpan { file: .Some("package.blood") }) }) == "package.blood: error load: missing"
+    assert render_diag_compact(ws.Diagnostic { code: "", stage: .Load, message: "missing", span: .Some(ws.FileSpan { file: .Some("package.blood"), line: .Some(4) }) }) == "package.blood:4: error load: missing"
+    assert render_diag_compact(ws.Diagnostic { code: "", stage: .Load, symbol: .Some("app.x"), message: "missing", span: .Some(ws.FileSpan {}) }) == "app.x: error load (app.x): missing"
+    assert render_diag_compact(ws.Diagnostic { code: "", stage: .Lint, severity: .Advice, symbol: .Some("app.x"), message: "tip", span: .Some(ws.FileSpan { line: .Some(4), col: .Some(3) }) }) == "app.x: advice lint (app.x): tip"
+}
+
+test "diag_span: byte_to_line_col handles ASCII, LF, CRLF, empty source, and EOF" {
+    assert blood.drive_core.byte_to_line_col("", 0) == blood.drive_core.LineCol { line: 1, col: 1 }
+    assert blood.drive_core.byte_to_line_col("", 42) == blood.drive_core.LineCol { line: 1, col: 1 }
+
+    let ascii = "fn add(a: u64) -> u64"
+    assert blood.drive_core.byte_to_line_col(ascii, 0) == blood.drive_core.LineCol { line: 1, col: 1 }
+    assert blood.drive_core.byte_to_line_col(ascii, 3) == blood.drive_core.LineCol { line: 1, col: 4 }
+    assert blood.drive_core.byte_to_line_col(ascii, ascii.len) == blood.drive_core.LineCol { line: 1, col: ascii.len + 1 }
+    assert blood.drive_core.byte_to_line_col(ascii, 999) == blood.drive_core.LineCol { line: 1, col: ascii.len + 1 }
+
+    let lf = "line1\nline2\nline3"
+    assert blood.drive_core.byte_to_line_col(lf, 0) == blood.drive_core.LineCol { line: 1, col: 1 }
+    assert blood.drive_core.byte_to_line_col(lf, 5) == blood.drive_core.LineCol { line: 1, col: 6 }
+    assert blood.drive_core.byte_to_line_col(lf, 6) == blood.drive_core.LineCol { line: 2, col: 1 }
+    assert blood.drive_core.byte_to_line_col(lf, 10) == blood.drive_core.LineCol { line: 2, col: 5 }
+    assert blood.drive_core.byte_to_line_col(lf, 12) == blood.drive_core.LineCol { line: 3, col: 1 }
+    assert blood.drive_core.byte_to_line_col(lf, lf.len) == blood.drive_core.LineCol { line: 3, col: 6 }
+
+    let trailing_lf = "ab\n"
+    assert blood.drive_core.byte_to_line_col(trailing_lf, 3) == blood.drive_core.LineCol { line: 2, col: 1 }
+
+    let crlf = "ab\r\ncd\r\nef"
+    assert blood.drive_core.byte_to_line_col(crlf, 0) == blood.drive_core.LineCol { line: 1, col: 1 }
+    assert blood.drive_core.byte_to_line_col(crlf, 2) == blood.drive_core.LineCol { line: 1, col: 3 }
+    assert blood.drive_core.byte_to_line_col(crlf, 3) == blood.drive_core.LineCol { line: 1, col: 3 }
+    assert blood.drive_core.byte_to_line_col(crlf, 4) == blood.drive_core.LineCol { line: 2, col: 1 }
+    assert blood.drive_core.byte_to_line_col(crlf, 5) == blood.drive_core.LineCol { line: 2, col: 2 }
+    assert blood.drive_core.byte_to_line_col(crlf, 8) == blood.drive_core.LineCol { line: 3, col: 1 }
+    assert blood.drive_core.byte_to_line_col(crlf, crlf.len) == blood.drive_core.LineCol { line: 3, col: 3 }
+
+    assert format_span_location("src/a.blood", lf, 10) == "src/a.blood:2:5"
+    assert format_span_location("", lf, 10) == "2:5"
+}
+
+/// A span end inside a multi-byte scalar widens to hold the whole scalar: `span_text` and the
+/// snippet renderer never slice half a character, so a diagnostic on non-ASCII source renders.
+test "diag_span: span_text widens ends that fall inside a multi-byte scalar" {
+    let src = "a€b"
+    assert span_text(src, 0u64, 2u64) == "a€"
+    assert span_text(src, 1u64, 3u64) == "€"
+    assert span_text(src, 0u64, 99u64) == src
+    let snip = render_span_snippet("src/a.blood", src, 1u64, 3u64, "scalar")
+    assert snip.contains("1 | a€b") && snip.ends_with("  |  ^ scalar")
+}
+
+test "diag_span: render_span_snippet renders single-line, multi-line, CRLF, empty, and EOF spans" {
+    let src = "fn demo(x: u64) -> u64 {\n    let y = x + 1\n    y\n}"
+    let expr_lo = std.text.find(src, "x + 1")?
+    let single = render_span_snippet("src/demo.blood", src, expr_lo, expr_lo + 5, "type mismatch")
+    assert single.contains("--> src/demo.blood:2:13")
+    assert single.contains("2 |     let y = x + 1")
+    assert single.contains("  |             ^^^^^ type mismatch")
+
+    let no_label = render_span_snippet("src/demo.blood", src, expr_lo, expr_lo + 5, "")
+    assert no_label.ends_with("^^^^^")
+
+    let multi_lo = std.text.find(src, "let y")?
+    let multi_hi = std.text.find(src, "    y")? + 5
+    let multi = render_span_snippet("src/demo.blood", src, multi_lo, multi_hi, "spans two lines")
+    assert multi.contains("--> src/demo.blood:2:5")
+    assert multi.contains("2 |     let y = x + 1")
+    assert multi.contains("  |     ^^^^^^^^^^^^^")
+    assert multi.contains("3 |     y")
+    assert multi.contains("  |     ^ spans two lines")
+
+    let crlf_src = "first\r\nsecond_bad\r\nthird"
+    let bad_lo = std.text.find(crlf_src, "second_bad")?
+    let crlf_snip = render_span_snippet("src/win.blood", crlf_src, bad_lo, bad_lo + 10, "crlf ok")
+    assert crlf_snip.contains("--> src/win.blood:2:1")
+    assert crlf_snip.contains("2 | second_bad\n")
+    assert !crlf_snip.contains("\r")
+    assert crlf_snip.contains("^^^^^^^^^^ crlf ok")
+
+    let empty_snip = render_span_snippet("src/empty.blood", "", 0, 0, "empty file")
+    assert empty_snip.contains("--> src/empty.blood:1:1")
+    assert empty_snip.contains("1 |\n")
+    assert empty_snip.contains("^ empty file")
+
+    let eof_snip = render_span_snippet("src/eof.blood", "fn f() {}", 99, 120, "unexpected eof")
+    assert eof_snip.contains("--> src/eof.blood:1:10")
+    assert eof_snip.contains("1 | fn f() {}")
+    assert eof_snip.contains("         ^ unexpected eof")
+}
+
+test "diag_span: blood.Site.Expr maps on a real parsed blood.Def via both Presentation and Presented" {
+    let src = "namespace demo;\n\nfn compute(a: u64, b: u64) -> u64 {\n    let sum = a + b\n    sum\n}\n"
+    let surf = blood.parse(src)?
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let presented = blood.resolve.resolve_presented(surf, 0, names)?
+    let d = presented.draft.def
+    let pres = presented.presentation
+
+    let bin_id = ds_find_binary_expr(d) ?? fail NotFound {}
+    let site = blood.Site.Expr { id: bin_id }
+
+    let from_orig = resolve_site_in_presented("src/demo.blood", src, presented, site) ?? fail NotFound {}
+    assert from_orig.loc == blood.drive_core.LineCol { line: 4, col: 15 }
+    assert src[from_orig.span.start..from_orig.span.end] == "a + b"
+    let orig_snip = render_resolved_snippet(from_orig, "checked here")
+    assert orig_snip.contains("--> src/demo.blood:4:15")
+    assert orig_snip.contains("4 |     let sum = a + b")
+    assert orig_snip.contains("^^^^^ checked here")
+
+    let _ = pres
+    assert resolve_site_in_presented("src/demo.blood", src, blood.resolve.resolve_presented(blood.parse(src)?, 0, names)?, blood.Site.Whole) is Option.None
+}
+
+test "diag_span: format_priv_disambiguation lists <file>:<name> selectors" {
+    let ambig: Vec<str> = [
+        blood.ingest.vis_private_key("pkg/dep/body.blood", "blood.drive.helper"),
+        blood.ingest.vis_private_key("src/drive/cli.blood", "blood.drive.helper"),
+    ]
+    let disambig_msg = format_priv_disambiguation("blood.drive.helper", ambig)
+    assert disambig_msg.contains("2 matches")
+    assert disambig_msg.contains("pkg/dep/body.blood:blood.drive.helper")
+    assert disambig_msg.contains("src/drive/cli.blood:blood.drive.helper")
+    assert disambig_msg.contains("<file>:<name>")
+}
+
+test "diag_span: SourceMap + CheckoutFile.anchors resolves O(1) file:line:col and real local names after line shift with zero re-parse" {
+    let body = "/// Sums two values.\nfn compute<Tag>(alpha: u64, beta: u64, tag: Tag) -> u64 {\n    let sum = alpha + beta\n    sum\n}\n"
+    let shifted = "namespace demo;\n\n\n\n\n\n\n\n\n\n\n\n$body"
+    let (def, ctx) = ds_stage_span_ctx("src/demo.blood", shifted, "demo.compute")?
+    let bin_id = ds_find_binary_expr(def) ?? fail NotFound {}
+    assert ctx.smap.locals == ["alpha", "beta", "tag", "sum"]
+    assert ctx.pres.type_params == ["Tag"] && ctx.pres.docs == "Sums two values."
+
+    let r = resolve_store_site(ctx, blood.Site.Expr { id: bin_id }) ?? fail NotFound {}
+    assert r.loc == blood.drive_core.LineCol { line: 15, col: 15 }
+    assert r.source[r.span.start..r.span.end] == "alpha + beta"
+    let snip = render_resolved_snippet(r, "checked here")
+    assert snip.contains("--> src/demo.blood:15:15")
+    assert snip.contains("15 |     let sum = alpha + beta")
+    assert snip.contains("^^^^^^^^^^^^ checked here")
+}
+
+/// Format `path:line:col` for a byte offset in `source`.
+priv fn format_span_location(path: str, source: str, offset: u64) -> str {
+    blood.drive_core.format_location(path, blood.drive_core.byte_to_line_col(source, offset))
+}
+
+/// Render a Rust/Blood-style source snippet for half-open byte span `[start, end)` in `source`,
+/// with a right-aligned line-number gutter, `^^^` caret underline, and optional `label`.
+priv fn render_span_snippet(path: str, source: str, start: u64, end: u64, label: str) -> str {
+    render_span_snippet_at(path, source, start, end, 1, 1, label)
+}
+
+test "diag_span: resolve_store_site accepts non-zero zero-width ExprSpan and rejects (0, 0)" {
+    let text = "fn f() -> u64 {\n    42\n}\n"
+    let smap = blood.ingest.SourceMap {
+        text_key: blood.zero_hash(),
+        prefix_bytes: 0u32,
+        docs_len: 0u32,
+        expr_spans: [
+            blood.ingest.ExprSpan { rel_lo: 0u32, len: 0u32 },
+            blood.ingest.ExprSpan { rel_lo: 20u32, len: 0u32 },
+        ],
+        locals: [],
+        type_params: [],
+    }
+    let ctx = StoreSpanContext {
+        path: "src/z.blood",
+        item_text: text,
+        smap,
+        anchor: Option.Some(blood.ingest.ItemAnchor { lineage: blood.ingest.Lineage { hi: 0, lo: 1 }, file_byte_lo: 0u32, start_line: 10u32, start_col: 1u32 }),
+        pres: blood.Presentation { name: "z.f", docs: "", locals: [], slots: [] },
+    }
+    assert resolve_store_site(ctx, blood.Site.Expr { id: 0u32 }) is Option.None
+    let r = resolve_store_site(ctx, blood.Site.Expr { id: 1u32 }) ?? fail NotFound {}
+    assert r.loc == blood.drive_core.LineCol { line: 11, col: 5 }
+}
+
+test "diag_span: resolve_store_site guards mid-scalar prefix_bytes, inverted and EOF spans" {
+    let text = "// café\nfn f() { 1 }\n"
+    // 'é' occupies bytes 6..8, so prefix_bytes = 7 is mid-scalar and must not trap.
+    let smap = blood.ingest.SourceMap {
+        text_key: blood.zero_hash(),
+        prefix_bytes: 7u32,
+        docs_len: 0u32,
+        expr_spans: [blood.ingest.ExprSpan { rel_lo: 18u32, len: 1u32 }],
+        locals: [],
+        type_params: [],
+    }
+    let ctx = StoreSpanContext {
+        path: "src/u.blood",
+        item_text: text.clone(),
+        smap,
+        anchor: Option<blood.ingest.ItemAnchor>.None,
+        pres: blood.Presentation { name: "u.f", docs: "", locals: [], slots: [] },
+    }
+    let r = resolve_store_site(ctx, blood.Site.Expr { id: 0u32 }) ?? fail NotFound {}
+    assert r.source == text
+    let inv = resolve_store_site(ctx, blood.Site.Text { lo: 12u32, hi: 5u32 }) ?? fail NotFound {}
+    assert inv.span.start == 12u64 && inv.span.end == 12u64
+    let eof = resolve_store_site(ctx, blood.Site.Text { lo: 999u32, hi: 1005u32 }) ?? fail NotFound {}
+    assert span_text(eof.source, eof.span.start, eof.span.end) == ""
+}
+
+test "diag_span torture: huge start_line/start_col, multi-byte UTF-8, empty and EOF spans never trap" {
+    let src = "a🦀b\ncafé\n日本語\n"
+    let cases: Vec<(u64, u64, u64, u64)> = [
+        (0u64, 0u64, std.u64.MAX, std.u64.MAX),
+        (2u64, 3u64, std.u64.MAX - 1u64, std.u64.MAX - 1u64),
+        (7u64, 8u64, std.u64.MAX, 1u64),
+        (12u64, 14u64, 1u64, std.u64.MAX),
+        (src.len, src.len, std.u64.MAX, std.u64.MAX),
+        (std.u64.MAX - 1u64, std.u64.MAX, std.u64.MAX, std.u64.MAX),
+        (99u64, 2u64, std.u64.MAX, std.u64.MAX),
+    ]
+    for (lo, hi, sl, sc) in cases {
+        let sp = SourceSpan.new("src/utf8.blood", lo, hi)
+        let rendered = render_span_snippet_at(sp.path, src, sp.start, sp.end, sl, sc, "here")
+        assert rendered.len > 0
+        let _ = span_text(src, lo, hi)
+    }
+    let empty_r = ResolvedSpan {
+        span: SourceSpan.new("src/empty.blood", std.u64.MAX, std.u64.MAX),
+        source: "",
+        loc: blood.drive_core.LineCol { line: std.u64.MAX, col: std.u64.MAX },
+        start_line: std.u64.MAX,
+        start_col: std.u64.MAX,
+    }
+    let _ = render_resolved_snippet(empty_r, "eof")
+    assert span_text("", 0u64, 5u64) == ""
+    assert span_text(src, 2u64, 3u64) == "🦀"
+    assert span_text(src, 10u64, 11u64) == "é"
+}
+
+test "diag_span: StoreSpanContext origins resolves unshared extern service NominalOrigin to display name" {
+    let orig = ds_origin_from_bytes(blood.resolve.origin("demo", "RawEnv", 0))
+    let origins = Map.new<blood.NominalOrigin, str>()
+    origins.insert(orig, "demo.RawEnv")
+    let ctx = StoreSpanContext {
+        path: "src/demo.blood",
+        item_text: "fn caller() -> u64 { 0u64 }\n",
+        smap: empty_source_map(),
+        anchor: Option.None,
+        pres: blood.Presentation { name: "demo.caller", docs: "", locals: [], slots: [] },
+        origins,
+    }
+    let names = diag_span_names(DiagSpanContext.Store { ctx })
+    let d = blood.Diag {
+        code: blood.Code.WorkerViolation,
+        site: blood.Site.Whole,
+        args: [
+            blood.DiagArg.Word { text: "unshared_extern" },
+            blood.DiagArg.Num { n: orig.a },
+            blood.DiagArg.Num { n: orig.b },
+        ],
+    }
+    let msg = blood.drive_core.diag_row_message(blood.drive_core.diag_row(blood.drive.Why.Rejected { diags: [d] }, names))
+    assert msg.contains("the worker reaches `extern service demo.RawEnv`, which is not declared `shareable`")
+}
+
+test "diag_span: impl Decl(.Header) underlines the impl head and Decl(.Op) underlines the sorted method header" {
+    let item = "impl std.Ord for Foo {\n    fn cmp(a: Foo, b: Foo) -> i64 { 0 }\n    fn extra() -> i64 { 1 }\n}"
+    let sctx = StoreSpanContext {
+        path: "src/foo.blood",
+        item_text: item,
+        smap: empty_source_map(),
+        anchor: Option.Some { value: blood.ingest.ItemAnchor { lineage: blood.ingest.Lineage { hi: 1u64, lo: 210u64 }, file_byte_lo: 12u32, start_line: 3u32, start_col: 1u32 } },
+        pres: blood.Presentation { name: "Ord_for_Foo", docs: "", locals: [], slots: [] },
+    }
+    let head = resolve_store_site(sctx, blood.Site.Decl { part: blood.DeclSitePart.Header }) ?? fail std.Malformed { at: 0 }
+    assert head.loc.line == 3u64 && head.loc.col == 1u64 && span_text(head.source, head.span.start, head.span.end) == "impl std.Ord for Foo"
+    let extra = resolve_store_site(sctx, blood.Site.Decl { part: blood.DeclSitePart.Op { index: 1u64 } }) ?? fail std.Malformed { at: 1 }
+    assert extra.loc.line == 5u64 && extra.loc.col == 5u64 && span_text(extra.source, extra.span.start, extra.span.end) == "fn extra() -> i64"
+}
+
+test "diag_span: resolve_decl_site_in_text matches unnamed impl via item_store_names and never falls back to struct" {
+    let source = "namespace w;\nstruct Foo { x: u64 }\nimpl std.Ord for Foo {\n    fn b() -> u64 { 2 }\n    fn a() -> u64 { 1 }\n}\n"
+    let path = "src/impl_span.blood"
+    let Option.Some(surf) = parse_surface_for_path(path, source) else { fail NotFound {} }
+    assert surf.items.len() == 2
+    let (disp, store_n): (str, str) = try { blood.ingest.item_store_names(surf, path, surf.items[1])? } catch { blood.Rejected { .. } => ("", "") }
+    assert disp != "" && store_n != ""
+    let impl_head = resolve_decl_site_in_text(path, source, disp, .Header) ?? fail NotFound {}
+    assert impl_head.loc.line == 3 && impl_head.loc.col == 1
+    assert span_text(source, impl_head.span.start, impl_head.span.end) == "impl std.Ord for Foo"
+    let stored_head = resolve_decl_site_in_text(path, source, store_n, .Header) ?? fail NotFound {}
+    assert stored_head.span.start == impl_head.span.start && stored_head.span.end == impl_head.span.end
+    let op_a = resolve_decl_site_in_text(path, source, disp, .Op(0)) ?? fail NotFound {}
+    assert op_a.loc.line == 5 && op_a.loc.col == 5 && span_text(source, op_a.span.start, op_a.span.end) == "fn a() -> u64"
+    let op_b = resolve_decl_site_in_text(path, source, disp, .Op(1)) ?? fail NotFound {}
+    assert op_b.loc.line == 4 && op_b.loc.col == 5 && span_text(source, op_b.span.start, op_b.span.end) == "fn b() -> u64"
+}
+
+test "diag_span: non-empty unmatched item_name never falls back to a struct; empty item_name keeps fallback" {
+    let multi = "namespace w;\nstruct Foo { x: u64 }\nstruct Bar { y: u64 }\n"
+    let multi_path = "src/multi_span.blood"
+    assert resolve_decl_site_in_text(multi_path, multi, "w.Missing", .Header) is Option.None
+    assert resolve_decl_site_in_text(multi_path, multi, "w.Bar", .Header) is Option.Some
+    let single = "namespace w;\nstruct Foo { x: u64 }\n"
+    let single_path = "src/single_span.blood"
+    assert resolve_decl_site_in_text(single_path, single, "w.Missing", .Header) is Option.None
+    let fallback = resolve_decl_site_in_text(single_path, single, "", .Header) ?? fail NotFound {}
+    assert fallback.loc.line == 2
+}
+
+test "diag_span: store_body_lo accepts valid boundaries and rejects out-of-range or mid-scalar offsets" {
+    let text = "a€b"
+    let zero_map = blood.ingest.SourceMap { text_key: blood.zero_hash(), prefix_bytes: 0u32, docs_len: 0u32, expr_spans: [], locals: [], type_params: [] }
+    assert store_body_lo(text, zero_map) == 0u64
+    let ascii = "hello\nworld"
+    let ascii_map = blood.ingest.SourceMap { text_key: blood.zero_hash(), prefix_bytes: 6u32, docs_len: 0u32, expr_spans: [], locals: [], type_params: [] }
+    assert store_body_lo(ascii, ascii_map) == 6u64
+    let oob = blood.ingest.SourceMap { text_key: blood.zero_hash(), prefix_bytes: 100u32, docs_len: 0u32, expr_spans: [], locals: [], type_params: [] }
+    assert store_body_lo(text, oob) == 0u64
+    let mid = blood.ingest.SourceMap { text_key: blood.zero_hash(), prefix_bytes: 2u32, docs_len: 0u32, expr_spans: [], locals: [], type_params: [] }
+    assert store_body_lo(text, mid) == 0u64
+}
+
+test "diag_span: header resolution clamps synthetic head and name offsets inside the item span" {
+    let low_head = blood.SurfaceItem {
+        name: "Foo",
+        span: blood.TextSpan { lo: 100u32, hi: 140u32 },
+        kind: blood.SurfaceItemKind.Struct { fields: [] },
+        head: 80u32,
+        name_span: blood.TextSpan { lo: 0u32, hi: 90u32 },
+    }
+    let struct_surf = blood.Surface { ns: "w", items: [low_head], exprs: [], types: [], pats: [] }
+    assert resolve_decl_span_in_surface(struct_surf, 0u64, blood.DeclSitePart.Header) == (100u64, 140u64)
+    let for_ty: blood.SurfaceTyId = blood.Ordinal.of(0u64)
+    let trait_ty: blood.SurfaceTyId = blood.Ordinal.of(0u64)
+    let impl_head = blood.SurfaceItem {
+        name: "",
+        span: blood.TextSpan { lo: 100u32, hi: 140u32 },
+        kind: blood.SurfaceItemKind.Impl { generics: [], trait_ty, for_ty, members: [] },
+        head: 80u32,
+        name_span: blood.TextSpan { lo: 0u32, hi: 90u32 },
+    }
+    let impl_surf = blood.Surface {
+        ns: "w", items: [impl_head], exprs: [],
+        types: [blood.SurfaceType { span: blood.TextSpan { lo: 70u32, hi: 95u32 }, kind: blood.SurfaceTypeKind.Unit }],
+        pats: [],
+    }
+    assert resolve_decl_span_in_surface(impl_surf, 0u64, blood.DeclSitePart.Header) == (100u64, 140u64)
+    let high_head = blood.SurfaceItem {
+        name: "Foo",
+        span: blood.TextSpan { lo: 100u32, hi: 140u32 },
+        kind: blood.SurfaceItemKind.Struct { fields: [] },
+        head: 200u32,
+        name_span: blood.TextSpan { lo: 105u32, hi: 120u32 },
+    }
+    let high_surf = blood.Surface { ns: "w", items: [high_head], exprs: [], types: [], pats: [] }
+    assert resolve_decl_span_in_surface(high_surf, 0u64, blood.DeclSitePart.Header) == (100u64, 120u64)
+}
+
+test "diag_span: resolve_decl_site_in_text matches a private store key for an unnamed impl" {
+    let source = "namespace w;\npriv struct Foo { x: u64 }\npriv impl std.Ord for Foo {\n    fn a() -> u64 { 1 }\n}\n"
+    let path = "src/priv_impl_span.blood"
+    let Option.Some(surf) = parse_surface_for_path(path, source) else { fail NotFound {} }
+    assert surf.items.len() == 2
+    let (disp, store_n): (str, str) = try { blood.ingest.item_store_names(surf, path, surf.items[1])? } catch { blood.Rejected { .. } => ("", "") }
+    assert disp != "" && store_n != "" && disp != store_n
+    assert store_n == "~priv:$path:$disp"
+    let head = resolve_decl_site_in_text(path, source, store_n, .Header) ?? fail NotFound {}
+    assert head.loc.line == 3 && head.loc.col == 1
+    assert span_text(source, head.span.start, head.span.end) == "priv impl std.Ord for Foo"
+}
+
+test "diag_span: resolve_decl_site_in_text matches a derived impl claim to its declaring item" {
+    let source = "namespace w;\n@derive(std.Eq)\nstruct Foo { x: u64 }\n"
+    let path = "src/derive_impl_span.blood"
+    let Option.Some(surf) = parse_surface_for_path(path, source) else { fail NotFound {} }
+    let claimed = surface_derive_claimed_items(surf, path, "w.Eq_for_Foo")
+    assert claimed.contains(0u64)
+    let head = resolve_decl_site_in_text(path, source, "w.Eq_for_Foo", .Header) ?? fail NotFound {}
+    assert head.loc.line == 3 && head.loc.col == 1
+    assert span_text(source, head.span.start, head.span.end) == "struct Foo"
+}
+
+test "diag_span: match_surface_item_index finds dotted short-name companions for presented callers" {
+    let source = "namespace app;\nstruct Foo { x: u64 }\nfn Foo.new() {}\n"
+    let path = "src/dotted_companion.blood"
+    let Option.Some(surf) = parse_surface_for_path(path, source) else { fail NotFound {} }
+    let idx = match_surface_item_index(surf, path, "Foo.new") ?? fail NotFound {}
+    assert idx == 1u64
+    let head = resolve_decl_site_in_text(path, source, "Foo.new", .Header) ?? fail NotFound {}
+    assert head.loc.line == 3 && head.loc.col == 1
+}
+
+test "diag_span: match_surface_item_index prefers an explicit impl over an earlier derive claim" {
+    let source = "namespace w;\n@derive(std.Eq)\nstruct Box { x: i64 }\nimpl std.Eq for Box { fn eq(a: Box, b: Box) -> bool { true } }\n"
+    let path = "src/derive_explicit_span.blood"
+    let Option.Some(surf) = parse_surface_for_path(path, source) else { fail NotFound {} }
+    assert surf.items.len() == 2
+    let (disp, _): (str, str) = try { blood.ingest.item_store_names(surf, path, surf.items[1])? } catch { blood.Rejected { .. } => ("", "") }
+    assert disp == "w.Eq_for_Box"
+    let idx = match_surface_item_index(surf, path, disp) ?? fail NotFound {}
+    assert idx == 1u64
+    let claimed = surface_derive_claimed_items(surf, path, disp)
+    assert claimed.contains(0u64)
+}
+
+test "diag_span: match_surface_item_index prefers a derive claim over a dotted short-name fallback" {
+    let source = "namespace w;\n@derive(std.Eq)\nstruct Box { x: i64 }\ntest \"w.Eq_for_Box\" { () }\n"
+    let path = "src/derive_vs_dotted_test.blood"
+    let Option.Some(surf) = parse_surface_for_path(path, source) else { fail NotFound {} }
+    assert surf.items.len() == 2
+    let idx = match_surface_item_index(surf, path, "w.Eq_for_Box") ?? fail NotFound {}
+    assert idx == 0u64
+    let head = resolve_decl_site_in_text(path, source, "w.Eq_for_Box", .Header) ?? fail NotFound {}
+    assert head.loc.line == 3 && head.loc.col == 1
+}
+
+test "diag_span: op member spans clamp ret and name ends to the member span" {
+    let mid: blood.SurfaceMemberId = blood.Ordinal.of(0u64)
+    let ty: blood.SurfaceTyId = blood.Ordinal.of(0u64)
+    let body: blood.SurfaceExprId = blood.Ordinal.of(0u64)
+    let ret_surf = blood.Surface {
+        ns: "w",
+        items: [blood.SurfaceItem {
+            name: "L",
+            span: blood.TextSpan { lo: 0u32, hi: 300u32 },
+            kind: blood.SurfaceItemKind.Layer { params: [], services: [], needs_row: Option.None, fails_row: blood.FailsRow.None, members: [mid], forward: Option.None },
+        }],
+        members: [blood.SurfaceItem {
+            name: "a",
+            span: blood.TextSpan { lo: 100u32, hi: 140u32 },
+            head: 100u32,
+            name_span: blood.TextSpan { lo: 0u32, hi: 0u32 },
+            kind: blood.SurfaceItemKind.Fn { generics: [], params: [], ret: Option.Some(ty), needs_row: Option.None, fails_row: blood.FailsRow.None, body },
+        }],
+        exprs: [],
+        types: [blood.SurfaceType { span: blood.TextSpan { lo: 110u32, hi: 180u32 }, kind: blood.SurfaceTypeKind.Unit }],
+        pats: [],
+    }
+    assert resolve_decl_op_members(ret_surf, [mid], true, 0u64, (0u64, 0u64)) == (100u64, 140u64)
+    let name_surf = blood.Surface {
+        ns: "w",
+        items: [blood.SurfaceItem {
+            name: "L",
+            span: blood.TextSpan { lo: 0u32, hi: 300u32 },
+            kind: blood.SurfaceItemKind.Layer { params: [], services: [], needs_row: Option.None, fails_row: blood.FailsRow.None, members: [mid], forward: Option.None },
+        }],
+        members: [blood.SurfaceItem {
+            name: "b",
+            span: blood.TextSpan { lo: 200u32, hi: 230u32 },
+            head: 200u32,
+            name_span: blood.TextSpan { lo: 203u32, hi: 260u32 },
+            kind: blood.SurfaceItemKind.Fn { generics: [], params: [], ret: Option.None, needs_row: Option.None, fails_row: blood.FailsRow.None, body },
+        }],
+        exprs: [],
+        types: [],
+        pats: [],
+    }
+    assert resolve_decl_op_members(name_surf, [mid], true, 0u64, (0u64, 0u64)) == (200u64, 230u64)
+    let bad_surf = blood.Surface {
+        ns: "w",
+        items: [blood.SurfaceItem {
+            name: "L",
+            span: blood.TextSpan { lo: 0u32, hi: 300u32 },
+            kind: blood.SurfaceItemKind.Layer { params: [], services: [], needs_row: Option.None, fails_row: blood.FailsRow.None, members: [mid], forward: Option.None },
+        }],
+        members: [blood.SurfaceItem {
+            name: "c",
+            span: blood.TextSpan { lo: 100u32, hi: 90u32 },
+            head: 100u32,
+            name_span: blood.TextSpan { lo: 0u32, hi: 0u32 },
+            kind: blood.SurfaceItemKind.Fn { generics: [], params: [], ret: Option.None, needs_row: Option.None, fails_row: blood.FailsRow.None, body },
+        }],
+        exprs: [],
+        types: [],
+        pats: [],
+    }
+    assert resolve_decl_op_members(bad_surf, [mid], true, 0u64, (0u64, 0u64)) == (100u64, 100u64)
+}
+
+test "diag_span: impl header clamps for-type span end to the item span" {
+    let for_ty: blood.SurfaceTyId = blood.Ordinal.of(0u64)
+    let trait_ty: blood.SurfaceTyId = blood.Ordinal.of(0u64)
+    let surf = blood.Surface {
+        ns: "w",
+        items: [blood.SurfaceItem {
+            name: "",
+            span: blood.TextSpan { lo: 100u32, hi: 140u32 },
+            kind: blood.SurfaceItemKind.Impl { generics: [], trait_ty, for_ty, members: [] },
+            head: 100u32,
+            name_span: blood.TextSpan { lo: 0u32, hi: 0u32 },
+        }],
+        exprs: [],
+        types: [blood.SurfaceType { span: blood.TextSpan { lo: 105u32, hi: 200u32 }, kind: blood.SurfaceTypeKind.Unit }],
+        pats: [],
+    }
+    assert resolve_decl_span_in_surface(surf, 0u64, blood.DeclSitePart.Header) == (100u64, 140u64)
+}
+
+test "diag_span: dotted fallback skips test items named a.b" {
+    let source = "namespace w;\ntest \"a.b\" { () }\n"
+    let path = "src/dotted_test_only.blood"
+    let Option.Some(surf) = parse_surface_for_path(path, source) else { fail NotFound {} }
+    assert match_surface_item_index(surf, path, "a.b") is Option.None
+    assert resolve_decl_site_in_text(path, source, "a.b", .Header) is Option.None
+}
+
+test "diag_span: impl method fails-row mismatch underlines sorted op header without .to_u64() fallback (#704)" {
+    let item = "impl Run for J {\n    fn run(me: J) -> u64 fails { E } { fail E {} }\n    fn alpha(me: J) -> u64 { me.a }\n}"
+    let sctx = StoreSpanContext {
+        path: "src/main.blood",
+        item_text: item,
+        smap: empty_source_map(),
+        anchor: .Some(blood.ingest.ItemAnchor {
+            lineage: blood.ingest.Lineage { hi: 1, lo: 704 },
+            file_byte_lo: 80,
+            start_line: 5,
+            start_col: 1,
+        }),
+        pres: blood.Presentation { name: "ua.Run_for_J", docs: "", locals: [], slots: [] },
+    }
+    let word = "impl method `run` has `fails { ua.E }`, but trait `ua.Run` declares `run` with an empty `fails` row: an impl method's `fails` row must match its trait's"
+    // Sorted ops in `impl Run for J`: 0 = `alpha` (line 7), 1 = `run` (line 6).
+    let diag = blood.Diag {
+        code: .TypeMismatch,
+        site: .Decl(.Op(1)),
+        args: [.Word(word)],
+    }
+    let fault = blood.drive_core.Fault.rejected(.Check, "ua.Run_for_J", [diag])
+    let tty = render_fault_with_store_context(fault, sctx, .Tty)
+    assert tty.contains("impl method `run` has `fails { ua.E }`")
+    assert tty.contains("src/main.blood:6:5")
+    assert tty.contains("6 |     fn run(me: J) -> u64 fails { E } { fail E {} }")
+    assert !tty.contains("to_u64")
+    assert !tty.contains("to_owned")
+    assert fault_hint(fault.why, blood.drive_core.slot_names_of(.None)) == ""
+
+    // Control: signed-index `InvalidIndexType` still renders the `.to_u64()` conversion hint.
+    let idx_diag = blood.Diag { code: .InvalidIndexType, site: .Whole, args: [] }
+    let idx_fault = blood.drive_core.Fault.rejected(.Check, "ua.bad_idx", [idx_diag])
+    let idx_tty = render_fault_with_store_context(idx_fault, sctx, .Tty)
+    assert idx_tty.contains(".to_u64()")
+}
+
+test "diag_span: empty block type mismatch renders brace line and carets in Store context" {
+    let src = "namespace demo\n\nfn bad() -> u64 {\n    {}\n}\n"
+    let (def, sctx) = ds_stage_span_ctx("src/demo.blood", src, "demo.bad")?
+    let unit_id: Option<u32> = for i in 0..def.exprs.len() {
+        if def.exprs[i] is .Lit { lit: .Unit } { break .Some(i.to_u32()) }
+    } else { .None }
+    let expr_id = unit_id ?? fail NotFound {}
+    let diag = blood.Diag { code: .TypeMismatch, site: .Expr { id: expr_id }, args: [] }
+    let fault = blood.drive_core.Fault.rejected(.Check, "demo.bad", [diag])
+    let rendered = render_fault_with_store_context(fault, sctx, .Tty)
+    assert rendered.contains("--> src/demo.blood:4:5")
+    assert rendered.contains("^^ type_mismatch")
+    assert !rendered.contains("at expression")
+}

@@ -1,0 +1,279 @@
+/// Deadlines for a readiness loop with no thread behind them: [[std.sys.TimerHeap]] keeps one
+/// optional deadline per caller-owned slot in an indexed 4-ary min-heap, and
+/// [[std.sys.Poll.wait_timers]] bounds a [[std.sys.Poll]] wait by the earliest one and reports
+/// every due timer as an ordinary [[std.sys.PollEvent]] tagged [[std.sys.timer_token]].
+///
+/// Arming, moving or cancelling a deadline is `O(log4 n)` sifts over the `n` armed slots, plus a
+/// one-time growth of the position table up to the highest slot ever armed. Finding a slot's entry
+/// and reading the earliest deadline are `O(1)`. Equal deadlines fire in ascending slot order
+/// whatever order they were armed in, so a replayed run fires them identically. Deadlines are
+/// absolute `u64`s in whatever unit the caller keeps (nanoseconds for `wait_timers`), compared and
+/// never added, so `0` and `u64.MAX` are both valid and nothing overflows.
+///
+/// For dense slots the logical cost is one 16-byte `(due, slot)` entry per armed slot and one
+/// 4-byte position per slot up to the highest ever armed, plus whatever spare capacity the two
+/// vectors keep (a warm heap re-arms without allocating). There is no per-deadline kernel object
+/// (no `timerfd`, no `EVFILT_TIMER`) and no background thread: an idle loop sleeps in the kernel
+/// until the earliest deadline or a descriptor event, whichever comes first.
+///
+/// Covers [[std.sys.TimerHeap]], [[std.sys.TIMER_SLOTS]], [[std.sys.TIMER_TOKEN_TAG]],
+/// [[std.sys.timer_token]], [[std.sys.Token.timer_slot]], [[std.sys.TimerHeap.take_fired]],
+/// [[std.sys.Poll.wait_timers]].
+namespace std.sys;
+
+/// How many slots a [[std.sys.TimerHeap]] can index: slots `0` through `TIMER_SLOTS - 1`. The
+/// last two `u32` values mark a slot with no deadline and one whose reported firing is untaken.
+pub const std.sys.TIMER_SLOTS: u64 = 4294967294u64;
+
+/// The high word reserved for timer events: [[std.sys.timer_token]] is `TIMER_TOKEN_TAG | slot`.
+/// A loop that uses [[std.sys.Poll.wait_timers]] must give every descriptor and every
+/// [[std.sys.Poller.waker]] a token whose high word differs, or its events decode as timers too.
+/// [[std.sys.WAKE_TOKEN]]'s high word is `0xffff_ffff`, so it never collides.
+pub const std.sys.TIMER_TOKEN_TAG: u64 = 0xffff_fffe_0000_0000u64;
+
+/// `TimerHeap.pos` of a slot with no deadline: 4 bytes per slot rather than an 8-byte `Option<u32>`.
+priv const TIMER_UNARMED: u32 = 0xffff_ffffu32;
+
+/// `TimerHeap.pos` of a slot with no deadline whose firing [[std.sys.Poll.wait_timers]] reported
+/// and nothing has taken or overwritten since; see [[std.sys.TimerHeap.take_fired]].
+priv const TIMER_FIRED: u32 = 0xffff_fffeu32;
+
+/// One armed deadline and its slot, stored inline in `TimerHeap.heap` so sifting compares
+/// contiguous words with no indirect load.
+@derive(Copy)
+priv struct TimerEntry {
+    due: u64,
+    slot: u32,
+}
+
+/// One optional deadline per slot as an indexed 4-ary min-heap ordered by `(due, slot)`.
+/// [[std.sys.TimerHeap.set]] arms, moves or cancels a slot's deadline; [[std.sys.TimerHeap.next]]
+/// reads the earliest; [[std.sys.TimerHeap.pop_due]] takes the earliest once it is due.
+///
+/// Slots are the caller's dense indices (a connection's slab index, say): the position table
+/// grows to the highest slot armed, so pick small numbers and reuse freed ones. A slot is
+/// cancelled by setting `None`; cancelling a slot with no deadline, or one never armed, allocates
+/// nothing and only clears an untaken [[std.sys.TimerHeap.take_fired]] mark. Free a slot for reuse
+/// by setting `None` even when it has no deadline, so a firing reported for its old owner is dropped.
+pub struct std.sys.TimerHeap {
+    /// Armed entries in heap order: each one's `(due, slot)` no later than its four children's.
+    priv heap: Vec<TimerEntry>,
+    /// Where each slot sits in `heap`, or `TIMER_UNARMED` / `TIMER_FIRED`.
+    priv pos: Vec<u32>,
+}
+
+/// An empty heap. Nothing is allocated until a slot is armed.
+pub fn std.sys.TimerHeap.new() -> std.sys.TimerHeap {
+    std.sys.TimerHeap { heap: [], pos: [] }
+}
+
+/// Gives `slot` the deadline `due`, moves the one it has, or (`None`) cancels it.
+pub fn std.sys.TimerHeap.set(mut h: std.sys.TimerHeap, slot: u64, due: Option<u64>) requires slot < std.sys.TIMER_SLOTS {
+    if due is .Some(value) {
+        while h.pos.len() <= slot {
+            h.pos.push(TIMER_UNARMED)
+        }
+        let entry: TimerEntry = TimerEntry { due: value, slot: slot.to_u32() }
+        let at: u32 = h.pos[slot]
+        if at >= TIMER_FIRED {
+            let idx: u64 = h.heap.len()
+            h.heap.push(entry)
+            h.pos[slot] = idx.to_u32()
+            timer_sift_up(mut h, idx)
+        } else {
+            let idx: u64 = at.to_u64()
+            let old: u64 = h.heap[idx].due
+            if old == value { return }
+            h.heap[idx] = entry
+            if value < old { timer_sift_up(mut h, idx) } else { timer_sift_down(mut h, idx) }
+        }
+    } else {
+        if slot >= h.pos.len() { return }
+        let at: u32 = h.pos[slot]
+        if at >= TIMER_FIRED {
+            h.pos[slot] = TIMER_UNARMED
+            return
+        }
+        let idx: u64 = at.to_u64()
+        let last: u64 = h.heap.len() - 1
+        h.pos[slot] = TIMER_UNARMED
+        if idx == last {
+            h.heap.truncate(last)
+            return
+        }
+        let moved: TimerEntry = h.heap[last]
+        h.heap.truncate(last)
+        h.heap[idx] = moved
+        h.pos[moved.slot.to_u64()] = at
+        if idx > 0 && timer_before(moved, h.heap[(idx - 1) / 4]) {
+            timer_sift_up(mut h, idx)
+        } else {
+            timer_sift_down(mut h, idx)
+        }
+    }
+}
+
+/// The earliest deadline, when any slot has one.
+@inline
+pub fn std.sys.TimerHeap.next(h: std.sys.TimerHeap) -> Option<u64> {
+    if h.heap.len() == 0 { .None } else { .Some(h.heap[0].due) }
+}
+
+/// The deadline `slot` has, or `None`.
+pub fn std.sys.TimerHeap.due_of(h: std.sys.TimerHeap, slot: u64) -> Option<u64> {
+    if slot >= h.pos.len() { return .None }
+    let at: u32 = h.pos[slot]
+    if at >= TIMER_FIRED { .None } else { .Some(h.heap[at.to_u64()].due) }
+}
+
+/// Whether `slot`'s timer event from [[std.sys.Poll.wait_timers]] is live, consuming it: true once
+/// per reported firing, false when nothing fired or the slot was set (cancelled, re-armed, or
+/// cancelled to be freed and reused) after the wait reported it. A loop answers a timer event only
+/// when this says true, since an earlier event in the same batch may have changed the slot.
+pub fn std.sys.TimerHeap.take_fired(mut h: std.sys.TimerHeap, slot: u64) -> bool {
+    if slot >= h.pos.len() || h.pos[slot] != TIMER_FIRED { return false }
+    h.pos[slot] = TIMER_UNARMED
+    true
+}
+
+/// How many slots have a deadline.
+@inline
+pub fn std.sys.TimerHeap.len(h: std.sys.TimerHeap) -> u64 {
+    h.heap.len()
+}
+
+/// Pops the non-empty root entry (caller must verify `h.heap.len() > 0` and `h.heap[0].due <= now`)
+/// and stores `mark` into its `pos` slot (`TIMER_UNARMED` or `TIMER_FIRED`), skipping the general
+/// `set(slot, .None)` lookup and sift-up branch.
+priv fn timer_pop_root_mark(mut h: std.sys.TimerHeap, mark: u32) -> u64 {
+    let slot: u64 = h.heap[0].slot.to_u64()
+    let last: u64 = h.heap.len() - 1
+    h.pos[slot] = mark
+    if last == 0 {
+        h.heap.truncate(0)
+        return slot
+    }
+    let moved: TimerEntry = h.heap[last]
+    h.heap.truncate(last)
+    h.heap[0] = moved
+    h.pos[moved.slot.to_u64()] = 0u32
+    timer_sift_down(mut h, 0)
+    slot
+}
+
+/// Takes the slot with the earliest deadline when that deadline is at or before `now`, cancelling
+/// it; `None` when nothing is due. Equal deadlines come out lowest slot first.
+@inline
+pub fn std.sys.TimerHeap.pop_due(mut h: std.sys.TimerHeap, now: u64) -> Option<u64> {
+    if h.heap.len() == 0 || h.heap[0].due > now { return .None }
+    .Some(timer_pop_root_mark(mut h, TIMER_UNARMED))
+}
+
+/// [[std.sys.TimerHeap.pop_due]] for [[std.sys.Poll.wait_timers]]: also marks the slot fired, for
+/// [[std.sys.TimerHeap.take_fired]].
+@inline
+priv fn std.sys.TimerHeap.pop_fired(mut h: std.sys.TimerHeap, now: u64) -> Option<u64> {
+    if h.heap.len() == 0 || h.heap[0].due > now { return .None }
+    .Some(timer_pop_root_mark(mut h, TIMER_FIRED))
+}
+
+/// Whether `a` fires before `b`: the earlier deadline, then the lower slot.
+@inline
+fn timer_before(a: TimerEntry, b: TimerEntry) -> bool {
+    a.due < b.due || (a.due == b.due && a.slot < b.slot)
+}
+
+/// Moves the entry at `from` toward the root while it fires before its parent.
+fn timer_sift_up(mut h: std.sys.TimerHeap, from: u64) {
+    let entry: TimerEntry = h.heap[from]
+    let landed: u64 = loop (i: u64 = from) {
+        if i == 0 { break 0 }
+        let p: u64 = (i - 1) / 4
+        let parent: TimerEntry = h.heap[p]
+        if !timer_before(entry, parent) { break i }
+        h.heap[i] = parent
+        h.pos[parent.slot.to_u64()] = i.to_u32()
+        continue(p)
+    }
+    h.heap[landed] = entry
+    h.pos[entry.slot.to_u64()] = landed.to_u32()
+}
+
+/// Moves the entry at `from` toward the leaves while one of its up to four children fires first.
+fn timer_sift_down(mut h: std.sys.TimerHeap, from: u64) {
+    let n: u64 = h.heap.len()
+    let entry: TimerEntry = h.heap[from]
+    let landed: u64 = loop (i: u64 = from) {
+        let first: u64 = 4 * i + 1
+        if first >= n { break i }
+        let end: u64 = if first + 4 < n { first + 4 } else { n }
+        let (best, child): (u64, TimerEntry) = loop (c: u64 = first + 1, m: u64 = first, me: TimerEntry = h.heap[first]) {
+            if c >= end { break (m, me) }
+            let ce: TimerEntry = h.heap[c]
+            if timer_before(ce, me) { continue(c + 1, c, ce) } else { continue(c + 1, m, me) }
+        }
+        if !timer_before(child, entry) { break i }
+        h.heap[i] = child
+        h.pos[child.slot.to_u64()] = i.to_u32()
+        continue(best)
+    }
+    h.heap[landed] = entry
+    h.pos[entry.slot.to_u64()] = landed.to_u32()
+}
+
+/// The token [[std.sys.Poll.wait_timers]] reports `slot`'s due timer under.
+pub fn std.sys.timer_token(slot: u64) -> std.sys.Token requires slot < std.sys.TIMER_SLOTS {
+    std.sys.Token { raw: std.sys.TIMER_TOKEN_TAG | slot }
+}
+
+/// Decodes `t`'s bit pattern: the slot when its high word is [[std.sys.TIMER_TOKEN_TAG]]'s,
+/// `None` otherwise. It reads only the token, so it names a timer only when the loop keeps every
+/// other token out of that high word (see [[std.sys.TIMER_TOKEN_TAG]]).
+pub fn std.sys.Token.timer_slot(t: std.sys.Token) -> Option<u64> {
+    if (t.raw & 0xffff_ffff_0000_0000u64) == std.sys.TIMER_TOKEN_TAG && (t.raw & 0xffff_ffffu64) < std.sys.TIMER_SLOTS {
+        .Some(t.raw & 0xffff_ffffu64)
+    } else {
+        .None
+    }
+}
+
+/// [[std.sys.Poll]]'s `wait` bounded by `timers`. With no timer armed it is exactly
+/// `Poll.wait(p, out, timeout_ns)` and reads no clock. Otherwise it reads [[std.sys.Clock]]
+/// (nanoseconds) once, asks the queue to wait at most `min(timeout_ns, earliest - now)` (`None`
+/// means no caller bound; a past deadline asks for `0`), reads the clock again after the wait,
+/// and appends one event per timer due by that second reading, after the descriptor events, in
+/// firing order: tagged [[std.sys.timer_token]], every readiness bit clear, the deadline removed
+/// and the slot marked fired. Answers how many events `out` holds.
+///
+/// Handling the descriptor events first can cancel, re-arm or free a slot whose timer event is
+/// already queued later in the same `out`, so dispatch a timer event only when
+/// [[std.sys.TimerHeap.take_fired]] answers true for its slot; any `set` on the slot clears the mark.
+/// The mark names the slot, not one firing, so finish a batch before the next `wait_timers`.
+///
+/// The bound is a request, not a guarantee: `epoll_wait` (the `epoll_pwait2` fallback) and
+/// `WSAPoll` round up to whole milliseconds and the scheduler can run late, so a timer fires on
+/// the first wait that ends at or after its deadline. A wait that ends just short of one reports
+/// what it saw; call again. Under [[std.sys.Poll.Test]] with a stepped clock, or `std.sim.NetEnv`
+/// (whose `SimPoll` advances the virtual clock through the wait), a run fires the same timers in
+/// the same order every time.
+pub fn std.sys.Poll.wait_timers(mut p: std.sys.Poller, mut timers: std.sys.TimerHeap, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let bound: Option<u64> = match timers.next() {
+        .None => timeout_ns,
+        .Some(due) => {
+            let now: u64 = std.sys.Clock.now()
+            let left: u64 = if due > now { due - now } else { 0 }
+            match timeout_ns {
+                .Some(ns) => .Some(if ns < left { ns } else { left }),
+                .None => .Some(left),
+            }
+        }
+    }
+    let _ = std.sys.Poll.wait(mut p, mut out, bound)?
+    if timers.len() > 0 {
+        let now: u64 = std.sys.Clock.now()
+        while timers.pop_fired(now) is .Some(slot) {
+            out.push(std.sys.PollEvent { token: std.sys.timer_token(slot), readable: false, writable: false, hangup: false, error: false })
+        }
+    }
+    out.len()
+}

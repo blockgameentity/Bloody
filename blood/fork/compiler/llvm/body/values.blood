@@ -1,0 +1,1244 @@
+/// Scalar and aggregate memory operations shared by the plain and reference-counted paths.
+namespace compiler;
+
+pub fn word_pair(m: BirModule, mut memo: AbiMemo, ty: u32) -> Option<u64> {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Enum { def } => match enum_abi_kind(m, mut memo, def) {
+            Option.Some(EnumAbiKind.WordPair { size, align: _ }) => Option<u64>.Some(size)
+            _ => Option<u64>.None
+        }
+        _ => Option<u64>.None
+    }
+}
+
+/// Whether `push_load` and `push_frozen_load` lower `ty` to `i8 0` via `push_select`.
+priv fn load_is_unit_zero(m: BirModule, mut abi: AbiMemo, ty: u32) -> bool {
+    let tu = ty.to_u64()
+    tu < m.types.len() && m.types[tu] is BirTypeNode.Unit && !uses_reg_cell(m, mut abi, ty)
+}
+
+priv fn reg_load_is_unit_zero(f: BirFunction, m: BirModule, mut abi: AbiMemo, reg: u32) -> bool {
+    let ru = reg.to_u64()
+    ru < f.reg_types.len() && load_is_unit_zero(m, mut abi, f.reg_types[ru])
+}
+
+/// Whether `push_copy` lowers a copy of type `ty` to a direct SSA `select i1 true` alias.
+priv fn copy_is_ssa_alias(m: BirModule, mut abi: AbiMemo, ty: u32) -> bool {
+    ty.to_u64() < m.types.len() && !uses_reg_cell(m, mut abi, ty)
+}
+
+pub fn push_load(mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, ptr: str) fails { BodyGap } {
+    let ty = body_reg_ty(c, dst)
+    let sa = type_size_align(m, mut memo.abi, ty)
+    if uses_reg_cell(m, mut memo.abi, ty) {
+        if word_pair(m, mut memo.abi, ty) is Option.Some(value) && value < 16 { push_ir_store(mut out, fe, "{ i64, i64 }", "zeroinitializer", ir_id("%areg_", dst.to_u64()), 8) }
+        if sa.size != 0 {
+            // Never attach active_alias_md to memcpy: LLVM applies it to both %areg_<dst> and ptr.
+            out.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align "); out.push_u64(sa.align); out.push(" %areg_"); out.push_u64(dst.to_u64()); out.push(", ptr nonnull align "); out.push_u64(sa.align); out.push(" "); out.push(ptr); out.push(", i64 "); out.push_u64(sa.size); out.push(", i1 false)")
+            push_inst_end(mut out, fe)
+        }
+    } else if load_is_unit_zero(m, mut memo.abi, ty) { push_select(mut out, fe, fe.frame.regs[dst.to_u64()], "i8", "0") }
+    else if m.types[ty.to_u64()] is BirTypeNode.Bool {
+        push_bool_load(mut out, fe, fe.frame.regs[dst.to_u64()], ptr, sa.align, fe.active_alias_md)
+    }
+    else {
+        out.push("  "); out.push(fe.frame.regs[dst.to_u64()]); out.push(" = load "); push_ty_fast(mut out, m, mut memo, ty); out.push(", ptr "); out.push(ptr); out.push(", align "); out.push_u64(sa.align); push_load_md(mut out, m, mut memo.abi, ty)
+        if fe.active_alias_md.len() > 0u64 { out.push(fe.active_alias_md) }
+        push_inst_end(mut out, fe)
+    }
+}
+
+/// Sound load metadata for non-`bool`, non-cell [[compiler.push_load]] values (union reads route
+/// through [[compiler.push_frozen_load]] instead): thin `view T` / `mut T` borrow pointers get
+/// `!nonnull`, pointee `!align` (`> 1`), `!dereferenceable` (`size > 0`, omitted for ZSTs), and
+/// `!noundef` (loads keep `!dereferenceable` for all nonzero pointees, whereas
+/// [[compiler.ref_ptr_attrs]] omits it on read-only signatures of 64 bytes or more); default-repr
+/// fieldless enums reuse [[compiler.enum_tag_range_md]] (skipping non-default FFI reprs and
+/// full-width variant counts).
+priv fn push_load_md(mut out: str, m: BirModule, mut memo: AbiMemo, ty: u32) {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => if !view_is_pair(m, elem) {
+            let esa = type_size_align(m, mut memo, elem)
+            out.push(", !nonnull !{}")
+            if esa.align > 1u64 && esa.align <= 4294967296u64 && (esa.align & (esa.align - 1u64)) == 0u64 {
+                out.push(", !align !{i64 ")
+                out.push_u64(esa.align)
+                out.push("}")
+            }
+            if esa.size > 0u64 {
+                out.push(", !dereferenceable !{i64 ")
+                out.push_u64(esa.size)
+                out.push("}")
+            }
+            out.push(", !noundef !{}")
+        }
+        BirTypeNode.Enum { def } => if enum_abi_kind(m, mut memo, def) is Option.Some(EnumAbiKind.Fieldless { tag_scalar }) {
+            if memo_enum_row(memo, def) is Option.Some(row) {
+                out.push(enum_tag_range_md(m.enums[row.to_u64()], tag_scalar))
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn frozen_min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn frozen_chunk_ty(step: u64) -> str {
+    match step { 8 => "<8 x i8>", 4 => "<4 x i8>", 2 => "<2 x i8>", _ => "i8" }
+}
+
+priv fn frozen_align(a: u64, step: u64) -> u64 {
+    frozen_min_u64(if a == 0 { 1u64 } else { a }, step)
+}
+
+priv fn push_frozen_loop_raw(mut out: str, ptr_width: PtrWidth, pfx: str, dst: str, da: u64, src: str, sa: u64, step: u64, count: str, id: u64) {
+    let idx_ty: str = if ptr_width is PtrWidth.B32 { "i32" } else { "i64" }
+    let gep_op = unsigned_gep_op(ptr_width)
+    let ity = frozen_chunk_ty(step)
+    let dal = frozen_align(da, step)
+    let sal = frozen_align(sa, step)
+    out.push("  br label %"); out.push(pfx); out.push("_pre_"); out.push_u64(id); out.push("\n"); out.push(pfx); out.push("_pre_"); out.push_u64(id); out.push(":\n  br label %"); out.push(pfx); out.push("_hdr_"); out.push_u64(id); out.push("\n"); out.push(pfx); out.push("_hdr_"); out.push_u64(id); out.push(":\n")
+    out.push("  %"); out.push(pfx); out.push("i_"); out.push_u64(id); out.push(" = phi "); out.push(idx_ty); out.push(" [ 0, %"); out.push(pfx); out.push("_pre_"); out.push_u64(id); out.push(" ], [ %"); out.push(pfx); out.push("n_"); out.push_u64(id); out.push(", %"); out.push(pfx); out.push("_body_"); out.push_u64(id); out.push(" ]\n")
+    out.push("  %"); out.push(pfx); out.push("c_"); out.push_u64(id); out.push(" = icmp ult "); out.push(idx_ty); out.push(" %"); out.push(pfx); out.push("i_"); out.push_u64(id); out.push(", "); out.push(count); out.push("\n")
+    out.push("  br i1 %"); out.push(pfx); out.push("c_"); out.push_u64(id); out.push(", label %"); out.push(pfx); out.push("_body_"); out.push_u64(id); out.push(", label %"); out.push(pfx); out.push("_done_"); out.push_u64(id); out.push("\n"); out.push(pfx); out.push("_body_"); out.push_u64(id); out.push(":\n")
+    out.push("  %"); out.push(pfx); out.push("s_"); out.push_u64(id); out.push(" = "); out.push(gep_op); out.push(ity); out.push(", ptr "); out.push(src); out.push(", "); out.push(idx_ty); out.push(" %"); out.push(pfx); out.push("i_"); out.push_u64(id); out.push("\n")
+    out.push("  %"); out.push(pfx); out.push("d_"); out.push_u64(id); out.push(" = "); out.push(gep_op); out.push(ity); out.push(", ptr "); out.push(dst); out.push(", "); out.push(idx_ty); out.push(" %"); out.push(pfx); out.push("i_"); out.push_u64(id); out.push("\n")
+    out.push("  %"); out.push(pfx); out.push("l_"); out.push_u64(id); out.push(" = load "); out.push(ity); out.push(", ptr %"); out.push(pfx); out.push("s_"); out.push_u64(id); out.push(", align "); out.push_u64(sal); out.push("\n")
+    out.push("  %"); out.push(pfx); out.push("v_"); out.push_u64(id); out.push(" = freeze "); out.push(ity); out.push(" %"); out.push(pfx); out.push("l_"); out.push_u64(id); out.push("\n")
+    out.push("  store "); out.push(ity); out.push(" %"); out.push(pfx); out.push("v_"); out.push_u64(id); out.push(", ptr %"); out.push(pfx); out.push("d_"); out.push_u64(id); out.push(", align "); out.push_u64(dal); out.push("\n")
+    out.push("  %"); out.push(pfx); out.push("n_"); out.push_u64(id); out.push(" = add nuw "); out.push(idx_ty); out.push(" %"); out.push(pfx); out.push("i_"); out.push_u64(id); out.push(", 1\n")
+    out.push("  br label %"); out.push(pfx); out.push("_hdr_"); out.push_u64(id); out.push("\n"); out.push(pfx); out.push("_done_"); out.push_u64(id); out.push(":\n")
+}
+
+/// Copies `size` bytes from `src` to `dst`, freezing every byte-vector chunk (`<8 x i8>` /
+/// `<4 x i8>` / `<2 x i8>` / `i8`) elementwise per lane so a single `poison` padding byte from a
+/// `@repr(C, union)` (including padding inside a nested `@repr(C)` record) becomes an arbitrary
+/// well-defined byte without clobbering adjacent initialized bytes. Safe in place when `dst` and
+/// `src` name the same slot.
+/// `id` must uniquely suffix all SSA values and labels emitted for this copy within the enclosing
+/// function. Returns `true` when it emitted a loop (`size > 64`), so the caller can set its
+/// `looped` flag (`FnEmitter.looped` / `Tramp.looped`) for [[loop_align]].
+pub fn push_frozen_copy_raw(mut out: str, ptr_width: PtrWidth, dst: str, da: u64, src: str, sa: u64, size: u64, id: u64) -> bool {
+    if size == 0 { return false }
+    let idx_ty: str = if ptr_width is PtrWidth.B32 { "i32" } else { "i64" }
+    if size <= 64 {
+        let off: u64 = 0
+        while off < size {
+            let rem = size - off
+            // Greedy 8/4/2/1 descent keeps `off` a multiple of `step`, and `da`/`sa` are powers of
+            // two, so `min(align, step)` is always a valid alignment for `base + off`.
+            let step: u64 = if rem >= 8 { 8 } else if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 }
+            let ity = frozen_chunk_ty(step)
+            let dal = frozen_align(da, step)
+            let sal = frozen_align(sa, step)
+            let sp: str = if off == 0 { src } else {
+                out.push("  %fzs_"); out.push_u64(id); out.push("_"); out.push_u64(off); out.push(" = getelementptr inbounds i8, ptr "); out.push(src); out.push(", "); out.push(idx_ty); out.push(" "); out.push_u64(off); out.push("\n")
+                "%fzs_${id}_${off}"
+            }
+            let dp: str = if off == 0 { dst } else {
+                out.push("  %fzd_"); out.push_u64(id); out.push("_"); out.push_u64(off); out.push(" = getelementptr inbounds i8, ptr "); out.push(dst); out.push(", "); out.push(idx_ty); out.push(" "); out.push_u64(off); out.push("\n")
+                "%fzd_${id}_${off}"
+            }
+            out.push("  %fzl_"); out.push_u64(id); out.push("_"); out.push_u64(off); out.push(" = load "); out.push(ity); out.push(", ptr "); out.push(sp); out.push(", align "); out.push_u64(sal); out.push("\n")
+            out.push("  %fzv_"); out.push_u64(id); out.push("_"); out.push_u64(off); out.push(" = freeze "); out.push(ity); out.push(" %fzl_"); out.push_u64(id); out.push("_"); out.push_u64(off); out.push("\n")
+            out.push("  store "); out.push(ity); out.push(" %fzv_"); out.push_u64(id); out.push("_"); out.push_u64(off); out.push(", ptr "); out.push(dp); out.push(", align "); out.push_u64(dal); out.push("\n")
+            off = off + step
+        }
+        return false
+    }
+    let step: u64 = if size % 8 == 0 { 8 } else if size % 4 == 0 { 4 } else if size % 2 == 0 { 2 } else { 1 }
+    push_frozen_loop_raw(mut out, ptr_width, "fz", dst, da, src, sa, step, "${size / step}", id)
+    true
+}
+
+/// Emits a loop copying `len` elements of `elem_size` bytes from `src` to `dst`, freezing every
+/// byte-vector chunk elementwise per lane. Safe in place when `dst` and `src` name the same slot, and safe when `len == 0`
+/// (including a null pointer). `len` is an `i64` element count whose byte span already fits the
+/// target address space. Returns `true` when a loop was emitted (`elem_size > 0`).
+pub fn push_frozen_slice_raw(mut out: str, ptr_width: PtrWidth, dst: str, da: u64, src: str, sa: u64, len: str, elem_size: u64, id: u64) -> bool {
+    if elem_size == 0 { return false }
+    let step: u64 = if elem_size % 8 == 0 { 8 } else if elem_size % 4 == 0 { 4 } else if elem_size % 2 == 0 { 2 } else { 1 }
+    let per = elem_size / step
+    let count64: str = if per == 1 { len.clone() } else {
+        out.push("  %fzslm_"); out.push_u64(id); out.push(" = mul nuw i64 "); out.push(len); out.push(", "); out.push_u64(per); out.push("\n")
+        ir_id("%fzslm_", id)
+    }
+    let count: str = if ptr_width is PtrWidth.B32 {
+        out.push("  %fzslt_"); out.push_u64(id); out.push(" = trunc i64 "); out.push(count64); out.push(" to i32\n")
+        ir_id("%fzslt_", id)
+    } else { count64 }
+    push_frozen_loop_raw(mut out, ptr_width, "fzsl", dst, da, src, sa, step, count, id)
+    true
+}
+
+/// [[push_frozen_copy_raw]] inside a Blood function body, taking a fresh local suffix from `fe`
+/// and recording `fe.looped = true` when a loop is emitted.
+pub fn push_frozen_copy(mut out: str, mut fe: FnEmitter, dst: str, da: u64, src: str, sa: u64, size: u64) {
+    if size == 0 { return }
+    if push_frozen_copy_raw(mut out, fe.ptr_width, dst, da, src, sa, size, fresh_tmp(mut fe)) {
+        fe.looped = true
+    }
+}
+
+/// [[push_frozen_slice_raw]] inside a Blood function body, taking a fresh local suffix from `fe`
+/// and recording `fe.looped = true` when a loop is emitted.
+pub fn push_frozen_slice(mut out: str, mut fe: FnEmitter, dst: str, da: u64, src: str, sa: u64, len: str, elem_size: u64) {
+    if elem_size == 0 { return }
+    if push_frozen_slice_raw(mut out, fe.ptr_width, dst, da, src, sa, len, elem_size, fresh_tmp(mut fe)) {
+        fe.looped = true
+    }
+}
+
+/// Like [[push_load]], freezing the loaded bits so `undef` or `poison` bytes read through a
+/// `@repr(C, union)` become arbitrary well-defined values before reaching `ret noundef`,
+/// `arg noundef`, `br i1` or `switch`. A `bool` loads the raw byte without `!range`/`!noundef`
+/// (LLVM treats `!noundef` on a load of `undef`/`poison` as immediate UB, and drops a trailing
+/// `freeze`) and freezes before truncating to `i1`. `Unit` yields `i8 0` without reading a
+/// zero-sized slot, and a zero-sized aggregate emits nothing.
+pub fn push_frozen_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, ptr: str) fails { BodyGap } {
+    let ty = body_reg_ty(c, dst)
+    let sa = type_size_align(m, mut memo.abi, ty)
+    if uses_reg_cell(m, mut memo.abi, ty) {
+        if word_pair(m, mut memo.abi, ty) is Option.Some(value) && value < 16 { push_ir_store(mut out, fe, "{ i64, i64 }", "zeroinitializer", ir_id("%areg_", dst.to_u64()), 8) }
+        if sa.size != 0 { push_frozen_copy(mut out, mut fe, ir_id("%areg_", dst.to_u64()), sa.align, ptr, sa.align, sa.size) }
+    } else if load_is_unit_zero(m, mut memo.abi, ty) {
+        push_select(mut out, fe, reg_ssa(fe, dst), "i8", "0")
+    } else if m.types[ty.to_u64()] is BirTypeNode.Bool {
+        let n = fresh_tmp(mut fe)
+        let d = reg_ssa(fe, dst)
+        out.push("  %frzb_"); out.push_u64(n); out.push(" = load i8, ptr "); out.push(ptr); out.push(", align "); out.push_u64(sa.align); push_inst_end(mut out, fe)
+        out.push("  %frz_"); out.push_u64(n); out.push(" = freeze i8 %frzb_"); out.push_u64(n); push_inst_end(mut out, fe)
+        out.push("  "); out.push(d); out.push(" = trunc i8 %frz_"); out.push_u64(n); out.push(" to i1"); push_inst_end(mut out, fe)
+    } else {
+        let n = fresh_tmp(mut fe)
+        let d = reg_ssa(fe, dst)
+        out.push("  %frz_"); out.push_u64(n); out.push(" = load "); push_ty_fast(mut out, m, mut memo, ty); out.push(", ptr "); out.push(ptr); out.push(", align "); out.push_u64(sa.align); push_inst_end(mut out, fe)
+        out.push("  "); out.push(d); out.push(" = freeze "); push_ty_fast(mut out, m, mut memo, ty); out.push(" %frz_"); out.push_u64(n); push_inst_end(mut out, fe)
+    }
+}
+
+pub fn retained_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, ptr: str) fails { BodyGap } {
+    push_load(mut out, fe, c, m, mut memo, dst, ptr)?
+    if owns_buf(m, body_reg_ty(c, dst), mut memo.abi) { glue_retain(mut out, mut fe, c, m, mut memo, body_reg_ty(c, dst), "%areg_$dst")? }
+}
+
+pub fn push_store(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, src: u32, ptr: str) fails { BodyGap } {
+    let sa = type_size_align(m, mut memo.abi, body_reg_ty(c, src))
+    push_store_aligned(mut out, mut fe, c, m, mut memo, src, ptr, sa.align)?
+}
+
+/// Like [[push_store]], with `ptr`'s own ABI alignment (`dst_align`) rather than `src`'s.
+/// Cross-type bitwise copies (`simd<T, N>` <-> `[T; N]`) differ in alignment; stamping
+/// `src`'s 16-byte vector align on an `align 4` array alloca triggers aligned `vmovdqa` #GP at `-O0`.
+pub fn push_store_aligned(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, src: u32, ptr: str, dst_align: u64) fails { BodyGap } {
+    let ty = body_reg_ty(c, src)
+    let sa = type_size_align(m, mut memo.abi, ty)
+    if uses_reg_cell(m, mut memo.abi, ty) {
+        if sa.size != 0 && !cell_at(fe, src, ptr) {
+            // A cell homed in a slot (H1, H2) is storage `ptr` may name another way, through a view or
+            // a projection: `memmove` stays defined when the two are one, which `memcpy` does not.
+            // An H5 `InlinePlace` marked `PtrAlias.NoAlias` is proved disjoint from its sole store target.
+            let mv: str = if (reg_home_ptr(fe, src) == "" && !reg_borrows_slot(fe, src)) || reg_inline_noalias(fe, src) { "memcpy" } else { "memmove" }
+            // Never attach active_alias_md to memcpy/memmove: LLVM applies it to both ptr and %areg_<src>.
+            out.push("  call void @llvm."); out.push(mv); out.push(".p0.p0.i64(ptr nonnull align "); out.push_u64(dst_align); out.push(" "); out.push(ptr); out.push(", ptr nonnull align "); out.push_u64(sa.align); out.push(" %areg_"); out.push_u64(src.to_u64()); out.push(", i64 "); out.push_u64(sa.size); out.push(", i1 false)")
+            push_inst_end(mut out, fe)
+            // A borrowed read homed at its slot skipped its rehome, so the copy it hands on still holds
+            // the lender's inline bytes: point it at them, or a view of the copy outlives them.
+            if reg_borrows_slot(fe, src) && src.to_u64() < c.ownership.regs.len() && c.ownership.regs[src.to_u64()].borrowed && holds_inline_str(m, ty, mut memo.abi) { rehome_strs_at(mut out, mut fe, c, m, mut memo, ty, ptr, "%areg_$src")? }
+        }
+    } else if m.types[ty.to_u64()] is BirTypeNode.Unit { () }
+    else if m.types[ty.to_u64()] is BirTypeNode.Bool {
+        let tmp = "%bz8_${fresh_tmp(mut fe)}"
+        push_bool_store(mut out, fe, fe.frame.regs[src.to_u64()], ptr, dst_align, tmp, fe.active_alias_md)
+    }
+    else {
+        out.push("  store "); push_ty_fast(mut out, m, mut memo, ty); out.push(" "); out.push(fe.frame.regs[src.to_u64()]); out.push(", ptr "); out.push(ptr); out.push(", align "); out.push_u64(dst_align)
+        if fe.active_alias_md.len() > 0u64 { out.push(fe.active_alias_md) }
+        push_inst_end(mut out, fe)
+    }
+}
+
+pub fn push_select(mut out: str, fe: FnEmitter, dst: str, ty: str, src: str) {
+    if dst == src { return }
+    out.push("  "); out.push(dst); out.push(" = select i1 true, "); out.push(ty); out.push(" "); out.push(src); out.push(", "); out.push(ty); out.push(" "); out.push(src); push_inst_end(mut out, fe)
+}
+
+pub fn push_copy(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, src: u32, acquire: bool) fails { BodyGap } {
+    let ty = body_reg_ty(c, dst)
+    if !copy_is_ssa_alias(m, mut memo.abi, ty) {
+        if dst == src { return }
+        // Homes that are one storage need no bytes moved, but an acquire still owes its retain or move.
+        let shared = cell_at(fe, src, reg_home_ptr(fe, dst))
+        if !shared {
+            let sty = body_reg_ty(c, src)
+            let vec_shape: Option<(BirScalar, u32)> = match (m.types[ty.to_u64()], m.types[sty.to_u64()]) {
+                (BirTypeNode.Simd { lane, width }, BirTypeNode.Array { elem, len })
+                    if lane_is_pow2(width) && width >= 2u32 && len == width && m.types[elem.to_u64()] is BirTypeNode.Scalar { scalar } && scalar == lane => Option<(BirScalar, u32)>.Some((lane, width)),
+                (BirTypeNode.Array { elem, len }, BirTypeNode.Simd { lane, width })
+                    if lane_is_pow2(width) && width >= 2u32 && len == width && m.types[elem.to_u64()] is BirTypeNode.Scalar { scalar } && scalar == lane => Option<(BirScalar, u32)>.Some((lane, width)),
+                _ => Option<(BirScalar, u32)>.None
+            }
+            if vec_shape is Option.Some((lane, width)) {
+                let vt = lane_ty_text("<", ">", llvm_scalar(lane), width)
+                let sa = type_size_align(m, mut memo.abi, sty).align
+                let da = type_size_align(m, mut memo.abi, ty).align
+                let n = fresh_tmp(mut fe)
+                let cpv = ir_id("%cpv_", n)
+                let src_cell = ir_id("%areg_", src.to_u64())
+                let dst_cell = ir_id("%areg_", dst.to_u64())
+                push_ir_load(mut out, fe, cpv, vt, src_cell, sa)
+                push_ir_store(mut out, fe, vt, cpv, dst_cell, da)
+            } else if word_pair(m, mut memo.abi, ty) is Option.Some {
+                let n = fresh_tmp(mut fe)
+                let cpw = ir_id("%cpw_", n)
+                push_ir_load(mut out, fe, cpw, "{ i64, i64 }", ir_id("%areg_", src.to_u64()), 8)
+                push_ir_store(mut out, fe, "{ i64, i64 }", cpw, ir_id("%areg_", dst.to_u64()), 8)
+            } else { let da = type_size_align(m, mut memo.abi, ty).align; push_store_aligned(mut out, mut fe, c, m, mut memo, src, "%areg_$dst", da)? }
+        }
+        if acquire {
+            // Two owners in one storage cannot both be dropped: only a move may share it.
+            if shared && owns_buf(m, ty, mut memo.abi) && !moving(fe, c, m, mut memo.abi, src) { fail BodyGap { reason: "an acquiring copy between registers homed in one storage" } }
+            finish_copy(mut out, mut fe, c, m, mut memo, src, "%areg_$dst", CopyMode.Move)?
+        }
+    } else {
+        let d = fe.frame.regs[dst.to_u64()]
+        let s = fe.frame.regs[src.to_u64()]
+        if d != s {
+            out.push("  "); out.push(d); out.push(" = select i1 true, "); push_ty_fast(mut out, m, mut memo, ty); out.push(" "); out.push(s); out.push(", "); push_ty_fast(mut out, m, mut memo, ty); out.push(" "); out.push(s); push_inst_end(mut out, fe)
+        }
+    }
+}
+
+/// The row of `m.enums` the enum `key` names, from the memo's index: a body emitter reads
+/// `m.enums[row]` in place, with no copy of the record and no scan of the rows.
+pub fn body_enum_row(memo: AbiMemo, key: u32) -> u64 fails { BodyGap } {
+    match memo_enum_row(memo, key) { Option.Some(value) => value.to_u64(), Option.None => fail BodyGap { reason: "missing enum" } }
+}
+
+pub fn body_layout(m: BirModule, mut memo: AbiMemo, key: u32) -> EnumLayout fails { BodyGap } {
+    match enum_layout(m, mut memo, key) { Option.Some(value) => value, Option.None => fail BodyGap { reason: "missing enum layout" } }
+}
+
+pub fn body_kind(m: BirModule, mut memo: AbiMemo, key: u32) -> EnumAbiKind fails { BodyGap } {
+    match enum_abi_kind(m, mut memo, key) { Option.Some(value) => value, Option.None => fail BodyGap { reason: "missing enum ABI" } }
+}
+
+/// Identity `(scalar, operand)` when `push_make_enum` lowers directly to `push_select`.
+priv fn make_enum_identity(
+    m: BirModule, mut abi: AbiMemo, key: u32, kind: EnumAbiKind, vi: u32, fields: Vec<u32>,
+) -> Option<(BirScalar, TrivialReg)> {
+    match kind {
+        EnumAbiKind.Fieldless { tag_scalar } => {
+            Option.Some((tag_scalar, TrivialReg.Lit { text: ir_id("", vi.to_u64()) }))
+        }
+        EnumAbiKind.Scalar { scalar, payload } => {
+            let Option.Some(layout) = enum_layout(m, mut abi, key) else { return Option.None }
+            match encoded_unit(layout, vi) {
+                Option.Some(value) => Option.Some((scalar, TrivialReg.Lit { text: ir_id("", value) }))
+                Option.None => if payload is ScalarPayload.Int && fields.len() > 0 {
+                    Option.Some((scalar, TrivialReg.Reg { src: fields[0] }))
+                } else { Option.None }
+            }
+        }
+        _ => Option.None
+    }
+}
+
+pub fn push_make_enum(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, key: u32, vi: u32, fields: Vec<u32>) fails { BodyGap } {
+    let row = body_enum_row(memo.abi, key)?
+    if is_cell(m.enums[row], m, vi) {
+        fail BodyGap {
+            reason: "MakeEnum needs an inline variant; the wire declares a recursive cell",
+        }
+    }
+    let d = reg_ssa(fe, dst)
+    let kind = body_kind(m, mut memo.abi, key)?
+    if make_enum_identity(m, mut memo.abi, key, kind, vi, fields) is Option.Some((sc, tr)) {
+        push_select(mut out, fe, d, llvm_scalar(sc), trivial_reg_operand(fe, tr))
+        return
+    }
+    match kind {
+        EnumAbiKind.Fieldless { .. } => fail BodyGap { reason: "fieldless enum bypassed make_enum_identity" }
+        EnumAbiKind.Scalar { scalar, payload } => {
+            let ity = llvm_scalar(scalar)
+            let _ = body_layout(m, mut memo.abi, key)?
+            let operand: str = match payload {
+                ScalarPayload.Int => fail BodyGap { reason: "scalar enum payload missing field" }
+                ScalarPayload.Bool => {
+                    let n = fresh_tmp(mut fe)
+                    let nmb = ir_id("%nmb_", n)
+                    inst_ir3(mut out, fe, "  ~0 = zext i1 ~1 to ~2", nmb, reg_ssa(fe, fields[0]), ity)
+                    nmb
+                }
+                // A one-field record is its scalar's bytes at offset 0 of its own cell.
+                ScalarPayload.Record => {
+                    let n = fresh_tmp(mut fe)
+                    let nmr = ir_id("%nmr_", n)
+                    push_ir_load(mut out, fe, nmr, ity, ir_id("%areg_", fields[0].to_u64()), scalar_layout(scalar).align)
+                    nmr
+                }
+            }
+            push_select(mut out, fe, d, ity, operand)
+        }
+        EnumAbiKind.CellPtr => push_ir_store(mut out, fe, "ptr", "null", ir_id("%areg_", dst.to_u64()), ptr_bytes(memo.abi.ptr))
+        EnumAbiKind.NullablePtr => {
+            let layout = body_layout(m, mut memo.abi, key)?
+            let operand: str = if encoded_unit(layout, vi) is Option.Some {
+                "null"
+            } else if m.types[body_reg_ty(c, fields[0]).to_u64()] is BirTypeNode.Struct {
+                // A one-field wrapper record holds its thin-ref `ptr` at offset 0 of its own cell.
+                let n = fresh_tmp(mut fe)
+                let nmr = ir_id("%nmr_", n)
+                let cell = ir_id("%areg_", fields[0].to_u64())
+                push_ir_load(mut out, fe, nmr, "ptr", cell, ptr_bytes(memo.abi.ptr))
+                nmr
+            } else {
+                reg_ssa(fe, fields[0])
+            }
+            push_select(mut out, fe, d, "ptr", operand)
+        }
+        EnumAbiKind.NicheWords { size, align: _ } => {
+            let layout = body_layout(m, mut memo.abi, key)?
+            match encoded_unit(layout, vi) {
+                Option.Some(value) => {
+                    push_niche_unit(mut out, fe, layout, size, value, "%areg_$dst")?
+                    if fields.len() > 0 { init_value(mut out, mut fe, c, m, mut memo, fields[0], "%areg_$dst", CopyMode.Move)? }
+                }
+                Option.None => if reg_is_dest_field(fe, fields[0], dst, 0) {
+                    finish_copy(mut out, mut fe, c, m, mut memo, fields[0], ir_id("%areg_", fields[0].to_u64()), CopyMode.Move)?
+                } else {
+                    init_value(mut out, mut fe, c, m, mut memo, fields[0], "%areg_$dst", CopyMode.Move)?
+                }
+            }
+        }
+        _ => {
+            if kind is EnumAbiKind.WordPair { .. } {
+                push_ir_store(mut out, fe, "{ i64, i64 }", "zeroinitializer", ir_id("%areg_", dst.to_u64()), 8)
+            }
+            let e = require_tagged(m, mut memo, key, "an enum value")?
+            let layout = e.layout
+            let voff = require_variant_payload_offset(m, mut memo.abi, key, vi)?
+            // The tag is the `%E_` typedef's member 0, at byte 0 of the value.
+            push_ir_store(mut out, fe, llvm_scalar(layout.tag), ir_id("", vi.to_u64()), ir_id("%areg_", dst.to_u64()), layout.tag_size)
+            let vrepr = variant_layout_repr(m, m.enums[row], vi)
+            // H6 excludes WordPair enums, so reg_is_dest_field cannot fire after the zeroinitializer above.
+            for i in 0..fields.len() {
+                if reg_is_dest_field(fe, fields[i], dst, i) {
+                    finish_copy(mut out, mut fe, c, m, mut memo, fields[i], ir_id("%areg_", fields[i].to_u64()), CopyMode.Move)?
+                } else {
+                    let off = variant_field_byte_offset(m, mut memo.abi, key, vi, i) ?? fail BodyGap { reason: "an enum value names a field its variant's layout lacks" }
+                    let name = ir_id("%mef_", fresh_tmp(mut fe))
+                    let p = byte_gep(mut out, fe, name, "%areg_$dst", voff + off)
+                    let fty = body_reg_ty(c, fields[i])
+                    if compact_c_words(m, memo.abi, vrepr, fty) is .Some(count) {
+                        let cell = ir_id("%areg_", fields[i].to_u64())
+                        copy_c_words(mut out, mut fe, .Store, count, p, cell)
+                    } else {
+                        init_value(mut out, mut fe, c, m, mut memo, fields[i], p, .Move)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A payload-wide niche enum's unit variant `raw`: every payload word zero but the niche word, so a
+/// `None` carries no undefined bytes into a register copy or a compare.
+pub fn push_niche_unit(mut out: str, fe: FnEmitter, layout: EnumLayout, size: u64, raw: u64, ptr: str) fails { BodyGap } {
+    let off = niche_offset(layout)
+    if size == 0 || size % 8 != 0 || off % 8 != 0 || off >= size || layout.tag_size != 8 { fail BodyGap { reason: "a payload-wide niche needs whole 8-byte words and an in-bounds 8-byte niche word" } }
+    let tys: Vec<str> = Vec.new()
+    let vals: Vec<str> = Vec.new()
+    for w in 0..(size / 8) { tys.push("i64"); vals.push(if w == off / 8 { "i64 $raw" } else { "i64 0" }) }
+    let ty = "{ ${c_join(tys)} }"
+    inst_ir3(mut out, fe, "  store ~0 { ~1 }, ptr ~2, align 8", ty, c_join(vals), ptr)
+}
+
+priv fn load_niche_raw(mut out: str, mut fe: FnEmitter, layout: EnumLayout, ptr: str) -> u64 {
+    let n = fresh_tmp(mut fe)
+    let off = niche_offset(layout)
+    let at: str = if off == 0 { ptr.clone() } else {
+        let nwp = ir_id("%nwp_", n)
+        inst_ir3(mut out, fe, "  ~0 = getelementptr inbounds i8, ptr ~1, i64 ~2", nwp, ptr, ir_id("", off))
+        nwp
+    }
+    push_ir_load(mut out, fe, ir_id("%rrt_", n), llvm_scalar(layout.tag), at, scalar_layout(layout.tag).align)
+    n
+}
+
+/// A null-pointer niche enum's logical tag from a `ptr` SSA value `src`, or loaded as `ptr` from
+/// `src` when `load_align` is `Some` (preserving pointer provenance). Returns `dataful_variant`
+/// directly for a single-variant wrapper (`unit_count == 0`), else the lone unit variant on `null`.
+priv fn push_ptr_niche_tag(
+    mut out: str, mut fe: FnEmitter, layout: EnumLayout, tag: BirScalar,
+    src: str, load_align: Option<u64>, dst: str,
+) fails { BodyGap } {
+    let EnumEncoding.Niche { niche } = layout.encoding else {
+        fail BodyGap { reason: "expected niche" }
+    }
+    let logical = llvm_scalar(tag)
+    if niche.unit_count == 0u32 {
+        push_select(mut out, fe, dst, logical, ir_id("", niche.dataful_variant.to_u64()))
+        return
+    }
+    let unit_vi: u32 = if niche.dataful_variant == 0 { 1 } else { 0 }
+    let n = fresh_tmp(mut fe)
+    let raw: str = match load_align {
+        Option.Some(al) => {
+            let ncp = ir_id("%ncp_", n)
+            push_ir_load(mut out, fe, ncp, "ptr", src, al)
+            ncp
+        }
+        Option.None => src.clone()
+    }
+    let ncd = ir_id("%ncd_", n)
+    push_ir_icmp(mut out, fe, ncd, IcmpPred.Eq, "ptr", raw, "null")
+    emit_ir3(
+        mut out, fe, "  %nce_~n = select i1 %ncd_~n, ~0 ~1, ~0 ~2\n",
+        n, logical, ir_id("", unit_vi.to_u64()), ir_id("", niche.dataful_variant.to_u64()),
+    )
+    push_select(mut out, fe, dst, logical, "%nce_$n")
+}
+
+/// A null-pointer niche enum's logical tag from `at`: loads `ptr` to preserve pointer provenance,
+/// returning the lone unit variant on `null` and `dataful_variant` otherwise.
+pub fn push_cell_niche_tag(
+    mut out: str, mut fe: FnEmitter, layout: EnumLayout, tag: BirScalar,
+    at: str, ptr_align: u64, dst: str,
+) fails { BodyGap } {
+    push_ptr_niche_tag(mut out, mut fe, layout, tag, at, Option.Some(ptr_align), dst)?
+}
+
+/// A niche enum's logical tag from the value at `ptr`: its niche scalar, at the niche's offset.
+/// `tag` is the enum's own tag scalar ([[compiler.enum_tag_scalar]]), the one [[compiler.enum_tag_ty]]
+/// types every `switch` on the index with: deriving it here from `count` would state that fact a
+/// second time, and the two spellings would have to agree for the module to be IR at all.
+pub fn push_niche_tag_at(mut out: str, mut fe: FnEmitter, layout: EnumLayout, tag: BirScalar, count: u64, ptr: str, dst: str) fails { BodyGap } {
+    let n = load_niche_raw(mut out, mut fe, layout, ptr)
+    push_niche_tag(mut out, mut fe, layout, tag, count, "%rrt_$n", dst)?
+}
+
+/// Each unit variant's stored value ([[compiler.encoded_unit]]) is tested with `eq`, so one unit
+/// variant is one compare, and a niche starting at 0, in a gap or wrapping past the top reads
+/// exactly as a capacity niche does: no payload word outside the unit values ever reads as a unit.
+pub fn push_niche_tag(mut out: str, mut fe: FnEmitter, layout: EnumLayout, tag: BirScalar, count: u64, raw: str, dst: str) fails { BodyGap } {
+    let logical = llvm_scalar(tag)
+    let ity = llvm_scalar(layout.tag)
+    let cur: str = match layout.encoding { EnumEncoding.Niche { niche } => "${niche.dataful_variant}", _ => fail BodyGap { reason: "expected niche" } }
+    let last_unit: Option<u64> = Option.None
+    let k = count
+    while k > 0u64 {
+        k -= 1u64
+        if encoded_unit(layout, k.to_u32()) is Option.Some(_) {
+            last_unit = Option.Some(k)
+            break
+        }
+    }
+    let Option.Some(last) = last_unit else {
+        push_select(mut out, fe, dst, logical, cur)
+        return
+    }
+    for i in 0..(last + 1u64) {
+        if encoded_unit(layout, i.to_u32()) is Option.Some(value) {
+            let n = fresh_tmp(mut fe)
+            push_ir_icmp(mut out, fe, ir_id("%ncd_", n), IcmpPred.Eq, ity, raw, ir_id("", value))
+            let target: str = if i == last { dst.clone() } else { "%nce_$n" }
+            emit_ir4(mut out, fe, "  ~0 = select i1 %ncd_~n, ~1 ~2, ~1 ~3\n", n, target, logical, ir_id("", i), cur)
+            cur = target
+        }
+    }
+}
+
+/// Identity `(scalar, operand)` when `push_enum_tag` returns `src` directly without loading.
+priv fn enum_tag_identity(m: BirModule, kind: EnumAbiKind, src_ty: u32, src: u32) -> Option<(BirScalar, TrivialReg)> {
+    if src_ty.to_u64() >= m.types.len() || is_thin_view(m, src_ty) { return Option.None }
+    match kind {
+        EnumAbiKind.Fieldless { tag_scalar } => Option.Some((tag_scalar, TrivialReg.Reg { src }))
+        _ => Option.None
+    }
+}
+
+/// The tag of the enum in `src`, or of the one it points at when `src` is a `view E`: a thin
+/// view's value is the pointer to its `E` (`view_is_pair`), so the enum's memory is read in place.
+pub fn push_enum_tag(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, key: u32, src: u32) fails { BodyGap } {
+    let d = reg_ssa(fe, dst)
+    let src_ty = body_reg_ty(c, src)
+    let layout = body_layout(m, mut memo.abi, key)?
+    let kind = body_kind(m, mut memo.abi, key)?
+    if enum_tag_identity(m, kind, src_ty, src) is Option.Some((sc, tr)) {
+        let _ = body_enum_row(memo.abi, key)?
+        push_select(mut out, fe, d, llvm_scalar(sc), trivial_reg_operand(fe, tr))
+        return
+    }
+    let through = is_thin_view(m, src_ty)
+    let at: str = if through { reg_ssa(fe, src) } else { "%areg_$src" }
+    match kind {
+        EnumAbiKind.Fieldless { tag_scalar } => {
+            let e = m.enums[body_enum_row(memo.abi, key)?]
+            let raw = enum_word_md(mut out, mut fe, true, tag_scalar, at, reg_ssa(fe, src), enum_tag_range_md(e, tag_scalar))
+            push_select(mut out, fe, d, llvm_scalar(tag_scalar), raw)
+        }
+        EnumAbiKind.Scalar { scalar, payload: _ } => {
+            let raw = enum_word(mut out, mut fe, through, scalar, at, reg_ssa(fe, src))
+            let e = m.enums[body_enum_row(memo.abi, key)?]
+            push_niche_tag(mut out, mut fe, layout, enum_tag_scalar(e), e.variants.len(), raw, d)?
+        }
+        EnumAbiKind.CellPtr => {
+            let e = m.enums[body_enum_row(memo.abi, key)?]
+            push_cell_niche_tag(mut out, mut fe, layout, enum_tag_scalar(e), at, ptr_bytes(memo.abi.ptr), d)?
+        }
+        EnumAbiKind.NullablePtr => {
+            let e = m.enums[body_enum_row(memo.abi, key)?]
+            let al = if through { Option.Some(ptr_bytes(memo.abi.ptr)) } else { Option<u64>.None }
+            let raw = if through { at } else { reg_ssa(fe, src) }
+            push_ptr_niche_tag(mut out, mut fe, layout, enum_tag_scalar(e), raw, al, d)?
+        }
+        EnumAbiKind.NicheWords { .. } => {
+            let e = m.enums[body_enum_row(memo.abi, key)?]
+            push_niche_tag_at(mut out, mut fe, layout, enum_tag_scalar(e), e.variants.len(), at, d)?
+        }
+        _ => {
+            let e = m.enums[body_enum_row(memo.abi, key)?]
+            let rng = enum_tag_range_md(e, layout.tag)
+            // A tagged enum's tag is its `%E_` typedef's member 0, at byte 0 of the value.
+            if !(layout.encoding is EnumEncoding.Tagged) { fail BodyGap { reason: "an enum tag needs a tag and payload, but this enum is fieldless or niche and has no %E_ type" } }
+            emit_ir4(mut out, fe, "  ~0 = load ~1, ptr ~2, align ~n~3\n", layout.tag_size, d, llvm_scalar(layout.tag), at, rng)
+        }
+    }
+}
+
+/// `!range` + `!noundef` metadata for sequential `0..variants.len() - 1` tags on default-repr enums,
+/// skipping full-width variant counts (where LLVM forbids `[0, 0)`) and non-default FFI reprs.
+priv fn enum_tag_range_md(e: BirEnumDef, tag: BirScalar) -> str {
+    if !(e.repr is BirRepr.Default) { return "" }
+    let nv = e.variants.len()
+    let sz = scalar_layout(tag).size
+    let fits = if sz == 1 { nv > 0 && nv < 256 }
+        else if sz == 2 { nv > 0 && nv < 65536 }
+        else if sz == 4 { nv > 0 && nv < 4294967296 }
+        else { nv > 0 }
+    if !fits { return "" }
+    let ty = llvm_scalar(tag)
+    ", !range !{$ty 0, $ty $nv}, !noundef !{}"
+}
+
+/// A one-scalar enum's word: the register itself, or loaded from `at` when the register views it.
+priv fn enum_word(mut out: str, mut fe: FnEmitter, through: bool, scalar: BirScalar, at: str, reg: str) -> str {
+    enum_word_md(mut out, mut fe, through, scalar, at, reg, "")
+}
+
+priv fn enum_word_md(mut out: str, mut fe: FnEmitter, through: bool, scalar: BirScalar, at: str, reg: str, md: str) -> str {
+    if !through { return reg.clone() }
+    let n = fresh_tmp(mut fe)
+    emit_ir4(mut out, fe, "  %evw_~n = load ~0, ptr ~1, align ~2~3\n", n, llvm_scalar(scalar), at, ir_id("", scalar_layout(scalar).align), md)
+    "%evw_$n"
+}
+
+/// Where a variant's record starts given its payload at `ptr`: through the headerless cell pointer
+/// when the variant holds a recursive child. `vi` is in range because `verify_fn` checks every
+/// variant index (`VerifyRule.VariantRange`) before the emitter runs.
+pub fn row_data_ptr(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMemo, row: u64, vi: u32, ptr: str, n: u64) -> str {
+    if is_cell(m.enums[row], m, vi) {
+        let cellptr = ir_id("%cellptr_", n)
+        push_ir_load(mut out, fe, cellptr, "ptr", ptr, ptr_bytes(memo.ptr))
+        cellptr
+    } else { ptr.clone() }
+}
+
+/// Identity `(scalar, operand)` when `push_enum_field` returns a scalar-niche `Int` payload
+/// directly via `push_select` with no layout check, memory read, or ownership effect.
+priv fn enum_field_identity(kind: EnumAbiKind, src: u32) -> Option<(BirScalar, TrivialReg)> {
+    match kind {
+        EnumAbiKind.Scalar { scalar, payload: ScalarPayload.Int } => Option.Some((scalar, TrivialReg.Reg { src }))
+        _ => Option.None
+    }
+}
+
+/// Emits an enum field read: `e.variants[vi].fields[fi]` is in range because `verify_fn` checks
+/// `ExtractEnumField`'s variant and field indices (`VerifyRule.VariantRange`, `VerifyRule.FieldRange`).
+pub fn push_enum_field(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, key: u32, vi: u32, fi: u64, src: u32) fails { BodyGap } {
+    let kind = body_kind(m, mut memo.abi, key)?
+    if enum_field_identity(kind, src) is Option.Some((sc, tr)) {
+        push_select(mut out, fe, reg_ssa(fe, dst), llvm_scalar(sc), trivial_reg_operand(fe, tr))
+        return
+    }
+    match kind {
+        EnumAbiKind.Scalar { scalar, payload } => {
+            let ty = llvm_scalar(scalar)
+            let s = reg_ssa(fe, src)
+            match payload {
+                ScalarPayload.Int => fail BodyGap { reason: "scalar int enum field bypassed enum_field_identity" }
+                ScalarPayload.Bool => inst_ir3(mut out, fe, "  ~0 = trunc ~1 ~2 to i1", reg_ssa(fe, dst), ty, s)
+                ScalarPayload.Record => push_ir_store(mut out, fe, ty, s, ir_id("%areg_", dst.to_u64()), scalar_layout(scalar).align)
+            }
+        }
+        EnumAbiKind.NullablePtr => {
+            let pb = ptr_bytes(memo.abi.ptr)
+            // `ExtractEnumField` accepts a `view E` source (`node_is_enum`); load through it
+            // instead of forwarding the enum cell's own address.
+            let s: str = if is_thin_view(m, body_reg_ty(c, src)) {
+                let evp = ir_id("%evp_", fresh_tmp(mut fe))
+                push_ir_load(mut out, fe, evp, "ptr", reg_ssa(fe, src), pb)
+                evp
+            } else {
+                reg_ssa(fe, src)
+            }
+            if m.types[body_reg_ty(c, dst).to_u64()] is BirTypeNode.Struct {
+                let cell = ir_id("%areg_", dst.to_u64())
+                push_ir_store(mut out, fe, "ptr", s, cell, pb)
+            } else {
+                push_select(mut out, fe, reg_ssa(fe, dst), "ptr", s)
+            }
+        }
+        EnumAbiKind.CellPtr => {
+            if reg_is_inline_place(fe, dst) { fail BodyGap { reason: "cell or owning enum field in an inline-place register" } }
+            let n = fresh_tmp(mut fe)
+            let row = body_enum_row(memo.abi, key)?
+            if !is_cell(m.enums[row], m, vi) { fail BodyGap { reason: "a cell-niche enum field read must name the cell variant" } }
+            let off = variant_field_byte_offset(m, mut memo.abi, key, vi, fi) ?? fail BodyGap { reason: "an enum field read names a field its variant's layout lacks" }
+            let data = row_data_ptr(mut out, fe, m, mut memo.abi, row, vi, "%areg_$src", n)
+            let fp = byte_gep(mut out, fe, "%eef_$n", data, off)
+            retained_load(mut out, mut fe, c, m, mut memo, dst, fp)?
+        }
+        EnumAbiKind.Fieldless { .. } => {
+            if reg_is_inline_place(fe, dst) { fail BodyGap { reason: "fieldless enum field in an inline-place register" } }
+            let dst_ty = body_reg_ty(c, dst)
+            if m.types[dst_ty.to_u64()] is BirTypeNode.Unit {
+                push_select(mut out, fe, reg_ssa(fe, dst), "i8", "0")
+            } else {
+                let sa = layout_or_gap(m, mut memo.abi, dst_ty, "a fieldless enum field")?
+                if sa.size != 0 { fail BodyGap { reason: "a fieldless enum field must be zero-sized" } }
+            }
+        }
+        EnumAbiKind.NicheWords { .. } => {
+            let fs = m.enums[body_enum_row(memo.abi, key)?].variants[vi.to_u64()].fields
+            if fs.len() != 1 || fi != 0 { fail BodyGap { reason: "a payload-wide niche variant holds one field" } }
+            if reg_is_inline_place(fe, dst) {
+                if owns_buf(m, body_reg_ty(c, dst), mut memo.abi) { fail BodyGap { reason: "owning enum field in an inline-place register" } }
+                inst_ir3(mut out, fe, "  ~0 = getelementptr inbounds i8, ptr ~1, ~2 0", ir_id("%areg_", dst.to_u64()), ir_id("%areg_", src.to_u64()), ptr_idx_ty(fe.ptr_width))
+                return
+            }
+            let pay = fs[0].ty
+            push_load(mut out, fe, c, m, mut memo, dst, "%areg_$src")?
+            take_or_retain_field(mut out, mut fe, c, m, mut memo, dst, src, "%areg_$src", [pay], 0, Option<(u32, u32, u64)>.None)?
+        }
+        _ => {
+            let n = fresh_tmp(mut fe)
+            let _ = require_tagged(m, mut memo, key, "an enum field")?
+            let row = body_enum_row(memo.abi, key)?
+            let cell = is_cell(m.enums[row], m, vi)
+            let voff = require_variant_payload_offset(m, mut memo.abi, key, vi)?
+            let off = variant_field_byte_offset(m, mut memo.abi, key, vi, fi) ?? fail BodyGap { reason: "an enum field read names a field its variant's layout lacks" }
+            let dst_ty = body_reg_ty(c, dst)
+            let vrepr = variant_layout_repr(m, m.enums[row], vi)
+            let compact = compact_c_words(m, memo.abi, vrepr, dst_ty)
+            if reg_is_inline_place(fe, dst) {
+                if cell || compact is .Some || owns_buf(m, dst_ty, mut memo.abi) {
+                    fail BodyGap {
+                        reason: "cell, compact, or owning enum field in an inline-place register",
+                    }
+                }
+                // Later instructions name the field `%areg_$dst`, so it is defined even at byte 0.
+                let total = voff + off
+                inst_ir4(mut out, fe, "  ~0 = getelementptr inbounds i8, ptr ~1, ~2 ~3", ir_id("%areg_", dst.to_u64()), ir_id("%areg_", src.to_u64()), ptr_idx_ty(fe.ptr_width), ir_id("", total))
+                if moving(fe, c, m, mut memo.abi, src) && !owning_variant(m, mut memo.abi, m.enums[row], vi.to_u64()) { mark_move(mut out, mut fe, c, m, mut memo, src) }
+                return
+            }
+            // An inline variant's record starts at the variant payload offset; a cell's behind the pointer there.
+            let data: str = "%areg_$src"
+            let rec: u64 = voff
+            if cell {
+                let pay = byte_gep(mut out, fe, "%eep_$n", data, rec)
+                data = row_data_ptr(mut out, fe, m, mut memo.abi, row, vi, pay, n)
+                rec = 0
+            }
+            let fp = byte_gep(mut out, fe, "%eef_$n", data, rec + off)
+            if cell {
+                retained_load(mut out, mut fe, c, m, mut memo, dst, fp)?
+            } else if compact is .Some(count) {
+                copy_c_words(mut out, mut fe, .Load, count, fp, ir_id("%areg_", dst.to_u64()))
+                if moving(fe, c, m, mut memo.abi, src)
+                    && !owning_variant(m, mut memo.abi, m.enums[row], vi.to_u64())
+                {
+                    mark_move(mut out, mut fe, c, m, mut memo, src)
+                }
+            } else {
+                push_load(mut out, fe, c, m, mut memo, dst, fp)?
+                if owns_buf(m, dst_ty, mut memo.abi) {
+                    let tys: Vec<u32> = [f.ty for f in m.enums[row].variants[vi.to_u64()].fields]
+                    take_or_retain_field(
+                        mut out, mut fe, c, m, mut memo, dst, src, data, tys, fi,
+                        .Some((key, vi, rec)),
+                    )?
+                }
+                else if moving(fe, c, m, mut memo.abi, src) && !owning_variant(m, mut memo.abi, m.enums[row], vi.to_u64()) { mark_move(mut out, mut fe, c, m, mut memo, src) }
+            }
+        }
+    }
+}
+
+/// After field `fi` of the inline aggregate `src` (at `base`) was copied into `dst`: when `src`
+/// dies here, the copy takes over the field's reference, the other owning `fields` drop now and
+/// `src` is moved, so nothing retains the field and nothing drops the whole aggregate after.
+/// Otherwise the copy retains, as Rust's `retain_or_take_field`. `variant` names an
+/// enum's `(def, variant, record offset past base)`; without one `src` is a struct or tuple.
+pub fn take_or_retain_field(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, src: u32, base: str, fields: Vec<u32>, fi: u64, variant: Option<(u32, u32, u64)>) fails { BodyGap } {
+    let dty = body_reg_ty(c, dst)
+    if owns_buf(m, dty, mut memo.abi) {
+        if moving(fe, c, m, mut memo.abi, src) {
+            for j in 0..fields.len() {
+                if j != fi && owns_buf(m, fields[j], mut memo.abi) {
+                    let name = ir_id("%tfs_", fresh_tmp(mut fe))
+                    let fp: str = match variant {
+                        Option.Some((key, vi, rec)) => {
+                            let off = variant_field_byte_offset(m, mut memo.abi, key, vi, j) ?? fail BodyGap { reason: "an enum field to drop has no layout offset" }
+                            byte_gep(mut out, fe, name, base, rec + off)
+                        }
+                        Option.None => field_gep(mut out, fe, m, mut memo, body_reg_ty(c, src), j, name, base)
+                    }
+                    glue_drop(mut out, mut fe, c, m, mut memo, fields[j], fp)?
+                }
+            }
+            mark_move(mut out, mut fe, c, m, mut memo, src)
+        } else { glue_retain(mut out, mut fe, c, m, mut memo, dty, "%areg_$dst")? }
+    }
+}
+
+/// One SSA name carrying two numbers (`%fcap_3_1`): a count and an index.
+pub fn ir_id2(pfx: str, a: u64, b: u64) -> str {
+    let s: str = ir_id(pfx, a)
+    s.push("_")
+    s.push_u64(b)
+    s
+}
+
+pub fn push_str_literal(mut out: str, mut fe: FnEmitter, c: FnCtx, dst: u32, text: str) fails { BodyGap } {
+    let sym: str = match string_row(c.strings, text) {
+        Option.Some(at) => c.strings.syms[at].clone()
+        Option.None => fail BodyGap { reason: "missing literal" }
+    }
+    let n = fresh_tmp(mut fe)
+    let at = ir_id("%areg_", dst.to_u64())
+    if fe.ptr_width is PtrWidth.B32 {
+        emit_ir3(mut out, fe, "  %stsv0_~n = insertvalue ~s poison, ptr ~0, 0\n  %stsv0b_~n = insertvalue ~s %stsv0_~n, i32 0, 1\n  %stsv1_~n = insertvalue ~s %stsv0b_~n, i64 ~1, 2\n  %stsv2_~n = insertvalue ~s %stsv1_~n, i64 0, 3\n  store ~s %stsv2_~n, ptr ~2, align 8\n", n, sym, ir_id("", text.len()), at)
+    } else {
+        emit_ir3(mut out, fe, "  %stsv0_~n = insertvalue ~s poison, ptr ~0, 0\n  %stsv1_~n = insertvalue ~s %stsv0_~n, i64 ~1, 1\n  %stsv2_~n = insertvalue ~s %stsv1_~n, i64 0, 2\n  store ~s %stsv2_~n, ptr ~2, align 8\n", n, sym, ir_id("", text.len()), at)
+    }
+}
+
+pub fn push_make_fn(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, key: u32, caps: Vec<u32>) fails { BodyGap } {
+    if caps.len() > 0 { fail BodyGap { reason: "capturing MakeFn is not supported; use MakeStackFn" } }
+    let _ = c
+    let n = fresh_tmp(mut fe)
+    let thunk = memo_closure_thunk_symbol(m, memo, key)?
+    emit_ir2(mut out, fe, "  %fv0_~n = insertvalue { ptr, ptr } poison, ptr ~0, 0\n  %fv1_~n = insertvalue { ptr, ptr } %fv0_~n, ptr ~1, 1\n", n, thunk, "null")
+    emit_ir1(mut out, fe, "  store { ptr, ptr } %fv1_~n, ptr ~0, align ~p\n", n, ir_id("%areg_", dst.to_u64()))
+}
+
+/// Per-capture storage mode in a `|| -> ()` task-packet stack closure env:
+/// read-only values snapshot by value at `MakeStackFn` time (loop-safe across `for`+`fork`);
+/// `Inout`, interior-mutable, heap-owning non-`str`, and over-8-aligned captures hold a `ptr`.
+pub enum TaskCapKind {
+    ByValScalar { lty: str, mty: str, align: u64 }
+    ByValCoerced
+    ByValSlice
+    ByValThinPtr
+    ByValStr
+    ByValPlain { size: u64, align: u64, pkt_align: u64 }
+    ByPtr
+}
+
+/// Layout of `{ [pad], i64 pay_size, { cap0, ... } }`: `%env` points to the payload struct so
+/// direct `fastcc` calls work unchanged and `PoolTasks.fork` copies `*(i64*)(%env - 8)` bytes
+/// inline into its 64 B Chase-Lev ring slot when `<= 40` B (`std.rt.JOB_INLINE`, zero heap
+/// allocs), or spills larger payloads to a heap copy.
+pub struct TaskPacketPlan {
+    wrap_ty: str, pay_ty: str, header_idx: u64, pay_idx: u64, pay_size: u64, align: u64
+    needs_freeze: bool, slots: Vec<u64>, kinds: Vec<TaskCapKind>
+}
+
+pub fn is_task_packet_closure(m: BirModule, params_len: u64, ret: u32, ncaps: u64) -> bool {
+    bir_task_packet_shape(params_len, ret.to_u64() < m.types.len() && m.types[ret.to_u64()] is BirTypeNode.Unit, ncaps)
+}
+
+pub fn is_task_packet_dst(m: BirModule, ty: u32, ncaps: u64) -> bool {
+    bir_task_packet_ty_status(m.types.view_of(), ty, ncaps) is ValueReach.Yes
+}
+
+/// Shared capture layout for task packets: every by-value field size, alignment, offset,
+/// payload size and wrapped-header overflow check lives here, used by [[task_packet_plan]] and
+/// closure validation alike.
+pub struct TaskPacketLayout {
+    pay_size: u64, align: u64, needs_freeze: bool, caps: Vec<TaskCapLayout>
+}
+
+pub struct TaskCapLayout {
+    at: u64, size: u64, kind: TaskCapLayoutKind
+}
+
+pub enum TaskCapLayoutKind {
+    Scalar { lty: str, ty: u32, align: u64 }
+    Coerced
+    Slice
+    ThinPtr
+    Str
+    Plain { size: u64, align: u64, pkt_align: u64 }
+    Ptr
+}
+
+/// Charges one thunk-entry scratch `alloca` (for over-aligned `ByValPlain` copies or
+/// `AggregateByMovePtr` captures) into the thunk's running frame budget, deferring failure
+/// until after `plan_task_packet_layout`'s `u64` overflow diagnostics.
+priv fn packet_charge_thunk(mut total: u64, mut max_align: u64, mut overflow: bool, mut align_over: bool, size: u64, align: u64) {
+    let al = if align < 1u64 { 1u64 } else { align }
+    if al > MAX_STACK_FRAME_BYTES || (al & (al - 1u64)) != 0u64 { align_over = true; return }
+    let .Some(aligned) = align_up(total, al) else { overflow = true; return }
+    let .Some(next) = checked_add(aligned, size) else { overflow = true; return }
+    total = next
+    if al > max_align { max_align = al }
+}
+
+pub fn plan_task_packet_layout(m: BirModule, mut abi: AbiMemo, f: BirFunction, f_abi: FnAbi, ncaps: u64) -> TaskPacketLayout fails { BodyGap } {
+    if ncaps > f.params.len() {
+        fail BodyGap { reason: "closure task packet captures exceed function parameters" }
+    }
+    let np = f.params.len() - ncaps
+    let max_u64: u64 = std.u64.MAX
+    let caps: Vec<TaskCapLayout> = Vec.with_capacity(ncaps)
+    let off: u64 = 0
+    let pay_align: u64 = 8
+    let thunk_bytes: u64 = 0u64
+    let thunk_align: u64 = 16u64
+    let thunk_overflow: bool = false
+    let thunk_align_over: bool = false
+    let needs_freeze: bool = false
+    let pb = ptr_bytes(abi.ptr)
+    let is_b32 = abi.ptr is PtrWidth.B32
+    for i in 0..ncaps {
+        let p = f.params[np + i]
+        let pa = f_abi.params[np + i]
+        let (kind, fsz, fal, field_pad): (TaskCapLayoutKind, u64, u64, bool) = if p.convention is ParamConvention.Inout {
+            (TaskCapLayoutKind.Ptr, pb, pb, false)
+        } else {
+            match pa {
+                ParamAbi.Scalar { value: av } => {
+                    let sa = type_size_align(m, mut abi, p.ty)
+                    let al = if sa.align > 0 { sa.align } else { 1u64 }
+                    let pad = ty_may_have_padding(m, mut abi, p.ty, 0) || ty_contains_union(m, abi, p.ty, 0)
+                    (TaskCapLayoutKind.Scalar { lty: llvm_value_ty(av), ty: p.ty, align: al }, sa.size, al, pad)
+                }
+                ParamAbi.Coerced => {
+                    let sa = type_size_align(m, mut abi, p.ty)
+                    let pad = sa.size != 16u64 || ty_may_have_padding(m, mut abi, p.ty, 0) || ty_contains_union(m, abi, p.ty, 0)
+                    (TaskCapLayoutKind.Coerced, 16u64, 8u64, pad)
+                }
+                ParamAbi.UnpackedSlice { .. } => (TaskCapLayoutKind.Slice, 16u64, 8u64, is_b32)
+                ParamAbi.RefPtr { via: RefVia.ThinView, .. } => (TaskCapLayoutKind.ThinPtr, pb, pb, false)
+                ParamAbi.RefPtr { via: RefVia.Place, access: RefAccess.Read, .. } => {
+                    if m.types[p.ty.to_u64()] is BirTypeNode.Str {
+                        (TaskCapLayoutKind.Str, 24u64, 8u64, is_b32)
+                    } else if !owns_buf(m, p.ty, mut abi) && !interior_mut(m, mut abi, p.ty) {
+                        let sa = type_size_align(m, mut abi, p.ty)
+                        // Any size & alignment: a pointer to the caller's slot would alias one stack
+                        // slot every iteration of `for job in jobs { fork { ... } }` overwrites.
+                        // Cap packet field alignment to what `malloc` guarantees (`16` B64, `8` B32)
+                        // and copy wider types (`simd` 32/64, `@align(32+)`) in the thunk entry.
+                        if sa.size > 0 && sa.align > 0 {
+                            let max_direct: u64 = if is_b32 { 8u64 } else { 16u64 }
+                            let pkt_align: u64 = if sa.align > max_direct { max_direct } else { sa.align }
+                            if sa.align > pkt_align {
+                                packet_charge_thunk(mut thunk_bytes, mut thunk_align, mut thunk_overflow, mut thunk_align_over, sa.size, sa.align)
+                            }
+                            let pad = ty_may_have_padding(m, mut abi, p.ty, 0) || ty_contains_union(m, abi, p.ty, 0)
+                            (TaskCapLayoutKind.Plain { size: sa.size, align: sa.align, pkt_align }, sa.size, pkt_align, pad)
+                        } else { (TaskCapLayoutKind.Ptr, pb, pb, false) }
+                    } else { (TaskCapLayoutKind.Ptr, pb, pb, false) }
+                }
+                ParamAbi.AggregateByMovePtr { size: pa_size, align: pa_align, .. } => {
+                    match type_layout(m, mut abi, p.ty) {
+                        Option.Some(l) => {
+                            let ts = if l.size > pa_size { l.size } else { pa_size }
+                            let ta = if l.align > pa_align { l.align } else { pa_align }
+                            packet_charge_thunk(mut thunk_bytes, mut thunk_align, mut thunk_overflow, mut thunk_align_over, ts, ta)
+                        }
+                        Option.None => { thunk_overflow = true }
+                    }
+                    (TaskCapLayoutKind.Ptr, pb, pb, false)
+                }
+                _ => (TaskCapLayoutKind.Ptr, pb, pb, false)
+            }
+        }
+        if field_pad { needs_freeze = true }
+        let a = if fal > 0 { fal } else { 1u64 }
+        if a > pay_align { pay_align = a }
+        if a > max_u64 - off { fail BodyGap { reason: "closure task packet capture $i alignment overflows u64" } }
+        let at = (off + (a - 1)) / a * a
+        if fsz > max_u64 - at { fail BodyGap { reason: "closure task packet capture $i size overflows u64" } }
+        if at > off { needs_freeze = true }
+        caps.push(TaskCapLayout { at, size: fsz, kind })
+        off = at + fsz
+    }
+    if off > 0 && pay_align > max_u64 - off {
+        fail BodyGap { reason: "closure task packet payload alignment overflows u64" }
+    }
+    let pay_size: u64 = if off == 0 { 0u64 } else { (off + (pay_align - 1)) / pay_align * pay_align }
+    // Emit explicit trailing padding so `wrap_ty` allocates the full `pay_size` even when an
+    // over-aligned `ByValPlain` (`[N x i8]`, LLVM align 1) raises `pay_align` above 8.
+    if pay_size > off { needs_freeze = true }
+    let hdr: u64 = if pay_align > 8u64 { pay_align } else { 8u64 }
+    if hdr > max_u64 - pay_size {
+        fail BodyGap { reason: "closure task packet wrapped size overflows u64" }
+    }
+    let wrap_size = hdr + pay_size
+    if pay_align > MAX_STACK_FRAME_BYTES || hdr > MAX_STACK_FRAME_BYTES || thunk_align_over || thunk_align > MAX_STACK_FRAME_BYTES {
+        fail BodyGap { reason: "closure task packet alignment exceeds limit ($MAX_STACK_FRAME_BYTES bytes)" }
+    }
+    let caller_align: u64 = if hdr > 16u64 { hdr } else { 16u64 }
+    let caller_slack: u64 = caller_align - 16u64
+    let caller_rounded = align_up(wrap_size, caller_align) ?? fail BodyGap { reason: "closure task packet size overflows stack limit" }
+    let caller_worst = checked_add(caller_rounded, caller_slack) ?? fail BodyGap { reason: "closure task packet size overflows stack limit" }
+    if caller_worst > MAX_STACK_FRAME_BYTES {
+        fail BodyGap { reason: "closure task packet size ($caller_worst bytes) exceeds limit ($MAX_STACK_FRAME_BYTES bytes)" }
+    }
+    if thunk_overflow {
+        fail BodyGap { reason: "closure task packet size overflows stack limit" }
+    }
+    let thunk_slack: u64 = thunk_align - 16u64
+    let thunk_rounded = align_up(thunk_bytes, thunk_align) ?? fail BodyGap { reason: "closure task packet size overflows stack limit" }
+    let thunk_worst = checked_add(thunk_rounded, thunk_slack) ?? fail BodyGap { reason: "closure task packet size overflows stack limit" }
+    if thunk_worst > MAX_STACK_FRAME_BYTES {
+        fail BodyGap { reason: "closure task packet size ($thunk_worst bytes) exceeds limit ($MAX_STACK_FRAME_BYTES bytes)" }
+    }
+    TaskPacketLayout { pay_size, align: pay_align, needs_freeze, caps }
+}
+
+pub fn task_packet_plan(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ncaps: u64) -> TaskPacketPlan fails { BodyGap } {
+    let layout = plan_task_packet_layout(m, mut memo.abi, f, abi, ncaps)?
+    let inner: Vec<str> = Vec.with_capacity(2u64 * ncaps + 1u64)
+    let slots: Vec<u64> = Vec.with_capacity(ncaps)
+    let kinds: Vec<TaskCapKind> = Vec.with_capacity(ncaps)
+    let pay_size = layout.pay_size
+    let align = layout.align
+    let needs_freeze = layout.needs_freeze
+    let last: u64 = 0
+    for cap in move layout.caps {
+        let at = cap.at
+        let size = cap.size
+        if at > last { inner.push("[${at - last} x i8]") }
+        slots.push(inner.len())
+        let kind: TaskCapKind = match cap.kind {
+            TaskCapLayoutKind.Scalar { lty, ty, align } => {
+                inner.push(mem_ty(m, mut memo, ty))
+                TaskCapKind.ByValScalar { lty, mty: mem_ty(m, mut memo, ty), align }
+            }
+            TaskCapLayoutKind.Coerced => { inner.push("{ i64, i64 }"); TaskCapKind.ByValCoerced }
+            TaskCapLayoutKind.Slice => { inner.push("{ ptr, i64 }"); TaskCapKind.ByValSlice }
+            TaskCapLayoutKind.ThinPtr => { inner.push("ptr"); TaskCapKind.ByValThinPtr }
+            TaskCapLayoutKind.Str => { inner.push(str_handle_ty(memo.abi.ptr)); TaskCapKind.ByValStr }
+            TaskCapLayoutKind.Plain { size, align, pkt_align } => { inner.push("[${size} x i8]"); TaskCapKind.ByValPlain { size, align, pkt_align } }
+            TaskCapLayoutKind.Ptr => { inner.push("ptr"); TaskCapKind.ByPtr }
+        }
+        kinds.push(kind)
+        last = at + size
+    }
+    if pay_size > last { inner.push("[${pay_size - last} x i8]") }
+    let pay_ty = "{ "; push_join(mut pay_ty, inner); pay_ty.push(" }")
+    if align > 8 { TaskPacketPlan { wrap_ty: "{ [${align - 8} x i8], i64, $pay_ty }", pay_ty, header_idx: 1u64, pay_idx: 2u64, pay_size, align, needs_freeze, slots, kinds } }
+    else { TaskPacketPlan { wrap_ty: "{ i64, $pay_ty }", pay_ty, header_idx: 0u64, pay_idx: 1u64, pay_size, align: 8u64, needs_freeze, slots, kinds } }
+}
+
+/// Zero-allocation stack-environment closure: `|| -> ()` closures pack a self-contained by-value
+/// task packet with `*(i64*)(%env - 8) == pay_size` for lock-free 64 B deque copy; all other
+/// stack closures pack `[N x ptr]` into an entry-block alloca with zero heap calls.
+pub fn push_make_stack_fn(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, key: u32, caps: Vec<BirCallArg>) fails { BodyGap } {
+    let n = fresh_tmp(mut fe)
+    let thunk = memo_closure_thunk_symbol(m, memo, key)?
+    let env: str = if caps.len() == 0 { "null" } else {
+        let senv = c_slot(mut fe)
+        let f = m.functions[fn_row_or_gap(memo.abi.functions, key)?].function
+        let abi = callee_abi(m, mut memo.abi, key, f)
+        if f.params.len() < caps.len() { fail BodyGap { reason: "stack closure captures more than its function takes" } }
+        let np = f.params.len() - caps.len()
+        for i in 0..caps.len() {
+            if f.params[np + i].convention is ParamConvention.Move && owns_buf(m, f.params[np + i].ty, mut memo.abi) {
+                fail BodyGap { reason: "a stack closure capture moves a buffer owner by value: every call would drop its handle words" }
+            }
+        }
+        invalidate_union_caps_args_except_fn(mut out, fe, caps, dst)
+        if is_task_packet_dst(m, body_reg_ty(c, dst), caps.len()) {
+            let plan = task_packet_plan(m, mut memo, f, abi, caps.len())?
+            let hdrp = ir_id("%tph_", n); let payp = ir_id("%tpp_", n)
+            emit_ir4(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr ~2, i64 0, i32 ~3\n", 0, hdrp, plan.wrap_ty, senv, ir_id("", plan.header_idx))
+            emit_ir2(mut out, fe, "  store i64 ~0, ptr ~1, align 8\n", 0, ir_id("", plan.pay_size), hdrp)
+            emit_ir4(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr ~2, i64 0, i32 ~3\n", 0, payp, plan.wrap_ty, senv, ir_id("", plan.pay_idx))
+            for i in 0..caps.len() {
+                let dstp = ir_id2("%tpd_", n, i); let pty = f.params[np + i].ty; let pa = abi.params[np + i]
+                emit_ir4(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr ~2, i64 0, i32 ~3\n", 0, dstp, plan.pay_ty, payp, ir_id("", plan.slots[i]))
+                match plan.kinds[i] {
+                    TaskCapKind.ByValScalar { lty, mty, align } => {
+                        let cell = stack_capture_cell(mut out, mut fe, c, m, mut memo, caps[i], i, pa, pty, StackCapLifetime.RetainUntilReturn)?
+                        record_stack_fn_union_cap(mut out, mut fe, dst, i, cell, Option<(str, str)>.None)
+                        if mty != "{}" {
+                            let v = ir_id2("%tpv_", n, i); let z = ir_id2("%tpz_", n, i)
+                            push_scalar_load(mut out, fe, v, lty, cell, align)
+                            push_scalar_store(mut out, fe, lty, v, dstp, align, z)
+                        }
+                    }
+                    TaskCapKind.ByValCoerced => {
+                        let cell = stack_capture_cell(mut out, mut fe, c, m, mut memo, caps[i], i, pa, pty, StackCapLifetime.RetainUntilReturn)?
+                        let sa = type_size_align(m, mut memo.abi, pty)
+                        let scr = if pair_exact(sa.size, sa.align) { "" } else { let sc = ir_id2("%tps_", n, i); c_push_entry_alloca(mut fe, sc, "{ i64, i64 }", 8); sc }
+                        let v = ir_id2("%tpv_", n, i)
+                        load_word_pair(mut out, v, cell, sa.size, sa.align, scr)
+                        emit_ir2(mut out, fe, "  store { i64, i64 } ~0, ptr ~1, align 8\n", 0, v, dstp)
+                    }
+                    TaskCapKind.ByValSlice => {
+                        let direct: Option<(str, str)> = match caps[i] {
+                            BirCallArg.ByPlace { place, .. } => match ssa_slice(fe, place) {
+                                Option.Some(SlotStorage.SsaSlice { ptr, len }) => Option.Some((ptr, len))
+                                _ => Option.None
+                            }
+                            _ => Option.None
+                        }
+                        match direct {
+                            Option.Some((sp, sl)) => {
+                                record_stack_fn_union_cap(mut out, mut fe, dst, i, "", Option<(str, str)>.Some((sp.clone(), sl.clone())))
+                                let s0 = ir_id2("%tps0_", n, i); let s1 = ir_id2("%tps1_", n, i)
+                                emit_ir2(mut out, fe, "  ~0 = insertvalue { ptr, i64 } poison, ptr ~1, 0\n", 0, s0, sp)
+                                emit_ir3(mut out, fe, "  ~0 = insertvalue { ptr, i64 } ~1, i64 ~2, 1\n", 0, s1, s0, sl)
+                                emit_ir2(mut out, fe, "  store { ptr, i64 } ~0, ptr ~1, align 8\n", 0, s1, dstp)
+                            }
+                            Option.None => {
+                                let cell = stack_capture_cell(mut out, mut fe, c, m, mut memo, caps[i], i, pa, pty, StackCapLifetime.RetainUntilReturn)?
+                                record_stack_fn_union_cap(mut out, mut fe, dst, i, cell, Option<(str, str)>.None)
+                                let v = ir_id2("%tpv_", n, i)
+                                emit_ir2(mut out, fe, "  ~0 = load { ptr, i64 }, ptr ~1, align 8\n", 0, v, cell)
+                                emit_ir2(mut out, fe, "  store { ptr, i64 } ~0, ptr ~1, align 8\n", 0, v, dstp)
+                            }
+                        }
+                    }
+                    TaskCapKind.ByValThinPtr => {
+                        let cell = stack_capture_cell(mut out, mut fe, c, m, mut memo, caps[i], i, pa, pty, StackCapLifetime.RetainUntilReturn)?
+                        let v = ir_id2("%tpv_", n, i)
+                        emit_ir2(mut out, fe, "  ~0 = load ptr, ptr ~1, align ~p\n", 0, v, cell)
+                        emit_ir2(mut out, fe, "  store ptr ~0, ptr ~1, align ~p\n", 0, v, dstp)
+                    }
+                    TaskCapKind.ByValStr => {
+                        let cell = stack_capture_cell(mut out, mut fe, c, m, mut memo, caps[i], i, pa, pty, StackCapLifetime.RetainUntilReturn)?
+                        let v = ir_id2("%tpv_", n, i)
+                        emit_ir2(mut out, fe, "  ~0 = load ~s, ptr ~1, align 8\n", 0, v, cell)
+                        emit_ir2(mut out, fe, "  store ~s ~0, ptr ~1, align 8\n", 0, v, dstp)
+                    }
+                    TaskCapKind.ByValPlain { size, align, pkt_align } => {
+                        let cell = stack_capture_cell(mut out, mut fe, c, m, mut memo, caps[i], i, pa, pty, StackCapLifetime.RetainUntilReturn)?
+                        push_memcpy(mut out, fe, dstp, pkt_align, cell, align, size)
+                    }
+                    TaskCapKind.ByPtr => {
+                        let cell = stack_capture_cell(mut out, mut fe, c, m, mut memo, caps[i], i, pa, pty, StackCapLifetime.RetainUntilReturn)?
+                        record_stack_fn_union_cap(mut out, mut fe, dst, i, cell, Option<(str, str)>.None)
+                        emit_ir2(mut out, fe, "  store ptr ~0, ptr ~1, align ~p\n", 0, cell, dstp)
+                    }
+                }
+            }
+            // Byte-freeze the full advertised payload in place so inter-field, trailing, and inner
+            // `ByValPlain` aggregate padding never reach `pool_read`/`pool_copy_inline_env` as `undef`/`poison`.
+            if plan.needs_freeze { push_frozen_copy(mut out, mut fe, payp, plan.align, payp, plan.align, plan.pay_size) }
+            payp
+        } else {
+            let pb = ptr_bytes(memo.abi.ptr)
+            if caps.len() > MAX_STACK_FRAME_BYTES / pb {
+                fail BodyGap { reason: "stack closure capture table exceeds limit ($MAX_STACK_FRAME_BYTES bytes)" }
+            }
+            let et = "[${caps.len()} x ptr]"
+            for i in 0..caps.len() {
+                let p = stack_capture_cell(mut out, mut fe, c, m, mut memo, caps[i], i, abi.params[np + i], f.params[np + i].ty, StackCapLifetime.Replace)?
+                record_stack_fn_union_cap(mut out, mut fe, dst, i, p, Option<(str, str)>.None)
+                let se = ir_id2("%se_", n, i)
+                emit_ir4(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr ~2, i64 0, i64 ~3\n", 0, se, et, senv, ir_id("", i))
+                emit_ir2(mut out, fe, "  store ptr ~0, ptr ~1, align ~p\n", 0, p, se)
+            }
+            senv
+        }
+    }
+    record_stack_fn_union_env(mut out, fe, dst, env)
+    emit_ir2(mut out, fe, "  %fv0_~n = insertvalue { ptr, ptr } poison, ptr ~0, 0\n  %fv1_~n = insertvalue { ptr, ptr } %fv0_~n, ptr ~1, 1\n", n, thunk, env)
+    emit_ir1(mut out, fe, "  store { ptr, ptr } %fv1_~n, ptr ~0, align ~p\n", n, ir_id("%areg_", dst.to_u64()))
+}
+
+pub fn push_call_fn(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, dst: u32, callee: u32, args: Vec<BirCallArg>) fails { BodyGap } {
+    match m.types[body_reg_ty(c, callee).to_u64()] {
+        BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret } => {
+            let n = fresh_tmp(mut fe)
+            emit_ir1(mut e.out, fe, "  %fcv_~n = load { ptr, ptr }, ptr ~0, align ~p\n  %fct_~n = extractvalue { ptr, ptr } %fcv_~n, 0\n  %fce_~n = extractvalue { ptr, ptr } %fcv_~n, 1\n", n, ir_id("%areg_", callee.to_u64()))
+            let abi = for_fn_type(m, mut e.memo.abi, params, ret)
+            let param_tys: Vec<u32> = [p.ty for p in params]
+            let env = Option<ClosureArg>.Some(ClosureArg { reg: callee, ptr: ir_id("%fce_", n) })
+            push_blood_call(mut e, mut fe, c, m, dst, ir_id("%fct_", n), abi, param_tys, args, env)?
+        }
+        _ => fail BodyGap { reason: "not a function value" }
+    }
+}
+
+pub fn construct_cell(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, key: u32, vi: u32, regs: Vec<u32>) fails { BodyGap } {
+    let row = body_enum_row(memo.abi, key)?
+    if !is_cell(m.enums[row], m, vi) { fail BodyGap { reason: "ConstructRec needs a recursive cell; the wire declares an inline variant" } }
+    let n = fresh_tmp(mut fe)
+    let layout = body_layout(m, mut memo.abi, key)?
+    let cell_niche = is_cell_niche(m, memo.abi, key, layout)
+    let fs = m.enums[row].variants[vi.to_u64()].fields
+    let pay = aggregate_fields(m, mut memo.abi, fs) ?? fail BodyGap { reason: "recursive payload size" }
+    let size: u64 = pay.size
+    let cell_align: u64 = if pay.align > 1 { pay.align } else { 1 }
+    let site = emitter_alloc_site(mut fe)
+    let at = ir_id("%areg_", dst.to_u64())
+    emit_ir3(mut out, fe, "  %hdr_~n = call ptr @__blood_cell_alloc(i64 ~0, i64 ~1, ptr ~2)\n", n, ir_id("", size), ir_id("", cell_align), site)
+    if cell_niche {
+        emit_ir1(mut out, fe, "  store ptr %hdr_~n, ptr ~0, align ~p\n", n, at)
+        let data = ir_id("%hdr_", n)
+        for i in 0..regs.len() {
+            let foff = variant_field_byte_offset(m, mut memo.abi, key, vi, i) ?? fail BodyGap { reason: "a recursive cell names a field its variant's layout lacks" }
+            let fp = byte_gep(mut out, fe, ir_id2("%rec_", n, i), data, foff)
+            init_value(mut out, mut fe, c, m, mut memo, regs[i], fp, CopyMode.Move)?
+        }
+    } else {
+        let h = require_tagged(m, mut memo, key, "a recursive cell")?
+        let vt = enum_variant_type_name(h, vi)
+        let voff = require_variant_payload_offset(m, mut memo.abi, key, vi)?
+        let tag_s = enum_tag_scalar(m.enums[row])
+        zero_value(mut out, fe, c, m, mut memo, body_reg_ty(c, dst), at, ValueStorage.Register)
+        emit_ir4(mut out, fe, "  store ~0 ~1, ptr ~2, align ~3\n", 0, llvm_scalar(tag_s), ir_id("", vi.to_u64()), at, ir_id("", scalar_layout(tag_s).align))
+        emit_ir2(mut out, fe, "  %outp_~n = getelementptr inbounds i8, ptr ~1, i64 ~0\n  store ptr %hdr_~n, ptr %outp_~n, align ~p\n", n, ir_id("", voff), at)
+        for i in 0..regs.len() {
+            let fp: str = ir_id2("%rec_", n, i)
+            emit_ir3(mut out, fe, "  ~0 = getelementptr inbounds ~1,ptr %hdr_~n,i64 0,i32 ~2\n", n, fp, vt, ir_id("", variant_field_slot(m, mut memo.abi, m.enums[row].def, vi, i)))
+            init_value(mut out, mut fe, c, m, mut memo, regs[i], fp, CopyMode.Move)?
+        }
+    }
+}
+
+/// Moves one field out of a recursive cell. `vi` and `fi` name `TakeRec`'s variant and field,
+/// which `verify_fn` checked against the enum table (`VerifyRule.VariantRange`, `VerifyRule.FieldRange`).
+pub fn take_field(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, key: u32, vi: u32, fi: u64, owner: u32) fails { BodyGap } {
+    invalidate_union_caps_slot(mut out, fe, owner)
+    let n = fresh_tmp(mut fe)
+    let p = slot_ptr(fe, owner)?
+    let row = body_enum_row(memo.abi, key)?
+    if !is_cell(m.enums[row], m, vi) { fail BodyGap { reason: "TakeRec needs a recursive cell; the wire declares an inline variant" } }
+    let layout = body_layout(m, mut memo.abi, key)?
+    let cell_niche = is_cell_niche(m, memo.abi, key, layout)
+    let fp: str = if cell_niche {
+        emit_ir1(mut out, fe, "  %h_~n = load ptr, ptr ~0, align ~p\n", n, p)
+        let foff = variant_field_byte_offset(m, mut memo.abi, key, vi, fi) ?? fail BodyGap { reason: "a recursive cell field names a field its variant's layout lacks" }
+        byte_gep(mut out, fe, ir_id("%take_", n), ir_id("%h_", n), foff)
+    } else {
+        let h = require_tagged(m, mut memo, key, "a recursive cell field")?
+        let voff = require_variant_payload_offset(m, mut memo.abi, key, vi)?
+        let out_fp: str = ir_id("%take_", n)
+        emit_ir2(mut out, fe, "  %sp_~n = getelementptr inbounds i8,ptr ~1,i64 ~0\n  %h_~n = load ptr, ptr %sp_~n, align ~p\n", n, ir_id("", voff), p)
+        emit_ir3(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr %h_~n, i64 0,i32 ~2\n", n, out_fp, enum_variant_type_name(h, vi), ir_id("", variant_field_slot(m, mut memo.abi, m.enums[row].def, vi, fi)))
+        out_fp
+    }
+    push_load(mut out, fe, c, m, mut memo, dst, fp)?
+    let ty = body_reg_ty(c, dst)
+    if owns_buf(m, ty, mut memo.abi) { zero_value(mut out, fe, c, m, mut memo, ty, fp, ValueStorage.Slot) }
+}

@@ -1,0 +1,1591 @@
+/// The raw filesystem calls under `std.sys`: `std.sys.FsSys` past `std.os.Libc` that opens,
+/// reads, writes, flushes, locks, clones and range-copies files, and the one process call that
+/// names the running program (`std.os.self_path`). Every call retries `EINTR`, and every `Fd` it
+/// opens is closed on its failure paths, so a failed call leaks no descriptor.
+namespace std;
+
+/// The filesystem calls past `std.os.Libc`: the ones `std.sys.SystemFs` makes, and `link`, which
+/// a caller reaches directly to give a file's bytes a second name. Apart from `Libc` so its fakes
+/// needn't grow with them. `getdents64` (Linux) and `getdirentries` (Darwin) pack many directory
+/// entries into one call, each answering how many bytes of `buf` it filled.
+pub shareable extern service std.sys.FsSys {
+    @target(os = "linux", os = "macos", os = "wasm") fn mkdir(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
+    @target(os = "linux", os = "macos", os = "wasm") fn rmdir(path: str) -> i32 fails { std.os.Errno } = "rmdir";
+    @target(os = "linux", os = "macos", os = "wasm") fn readlink(path: str, mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlink";
+    @target(os = "linux", os = "macos", os = "wasm") fn getpid() -> i32 = "getpid";
+    @target(os = "linux", os = "macos", os = "wasm") fn lstat(path: str, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
+    @target(os = "macos") fn getdirentries(fd: i32, mut buf: [u8], mut base: std.sys.DirSeek) -> i64 fails { std.os.Errno } = "__getdirentries64";
+    @target(os = "linux", os = "macos", os = "wasm") fn getcwd(mut buf: [u8]) -> u64 = "getcwd";
+    @target(os = "linux", os = "macos", os = "wasm") fn link(from: str, to: str) -> i32 fails { std.os.Errno } = "link";
+    @target(os = "linux", os = "macos", os = "wasm") fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate";
+    @target(os = "linux", os = "macos", os = "wasm") fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+    /// Clones the file open as `src_fd` to the new path `dst`, under `dst_dirfd` (`AT_FDCWD` for
+    /// a path): the clone shares the source's bytes copy-on-write and copies its mode. `dst` must
+    /// not exist (`EEXIST`), and `src_fd` is left open. `0` on success.
+    @target(os = "macos") fn fclonefileat(src_fd: i32, dst_dirfd: i32, dst: str, flags: u32) -> i32 fails { std.os.Errno } = "fclonefileat";
+    /// Copies up to `len` bytes from `fd_in` to `fd_out` in the kernel, advancing `off_in` and
+    /// `off_out` rather than either descriptor's own offset: how many bytes it moved, `0` at end
+    /// of file.
+    @target(os = "linux") fn copy_file_range(fd_in: i32, mut off_in: i64, fd_out: i32, mut off_out: i64, len: u64, flags: u32) -> i64 fails { std.os.Errno } = "copy_file_range";
+    /// Reserves disk space for `[offset, offset + len)` on Linux, returning `0` on success or
+    /// a positive POSIX error code directly (never `-1` + `errno`).
+    @target(os = "linux") fn posix_fallocate(fd: i32, offset: i64, len: i64) -> i32 = "posix_fallocate";
+    /// Atomically renames/exchanges `from` and `to` on macOS (`<sys/stdio.h>`).
+    @target(os = "macos") fn renamex_np(from: str, to: str, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np";
+}
+
+/// Raw Linux `renameat2(2)` via `syscall(2)` and macOS `renameatx_np(2)`, kept private so callers
+/// cannot pass arbitrary syscall numbers while Linux binaries stay within the `GLIBC_2.27` floor
+/// (`renameat2` is `GLIBC_2.28` and absent in musl `<= 1.2.5`).
+priv shareable extern service std.os.ExchangeSys {
+    @target(os: "linux") fn renameat2_sys(nr: i64, ...olddirfd: i64, oldpath: str, newdirfd: i64, newpath: str, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os: "macos") fn renameatx_np_sys(from_dirfd: i32, from: str, to_dirfd: i32, to: str, flags: u32) -> i32 fails { std.os.Errno } = "renameatx_np";
+}
+
+/// Constants for the calls below: one value where Darwin and Linux agree, else chosen by
+/// `std.os.linux()`.
+///
+/// `open` flags (`<fcntl.h>`).
+pub const std.os.O_RDONLY: i32 = 0;
+pub const std.os.O_WRONLY: i32 = 1;
+pub const std.os.O_RDWR: i32 = 2;
+pub const std.os.O_NONBLOCK: i32 = if std.os.linux() { 2048 } else { 4 };
+pub const std.os.O_APPEND: i32 = if std.os.linux() { 1024 } else { 8 };
+pub const std.os.O_CREAT: i32 = if std.os.linux() { 64 } else { 512 };
+pub const std.os.O_TRUNC: i32 = if std.os.linux() { 512 } else { 1024 };
+pub const std.os.O_EXCL: i32 = if std.os.linux() { 128 } else { 2048 };
+pub const std.os.O_CLOEXEC: i32 = if std.os.linux() { 524288 } else { 16777216 };
+/// Darwin's `open` flag that takes `flock(LOCK_EX)` on the file as it opens it.
+pub const std.os.O_EXLOCK: i32 = 32;
+
+/// `fcntl` commands for reading and setting a descriptor's flags, the `FD_CLOEXEC` flag
+/// `F_SETFD` sets on one, and one that flushes a file through the drive's own write cache.
+pub const std.os.F_SETFD: i32 = 2;
+pub const std.os.FD_CLOEXEC: i32 = 1;
+pub const std.os.F_GETFL: i32 = 3;
+pub const std.os.F_SETFL: i32 = 4;
+pub const std.os.F_FULLFSYNC: i32 = 51;
+/// Darwin's `fcntl` command that orders a file's data blocks without the drive-cache flush
+/// `F_FULLFSYNC` does: the ordered half of `std.os.sync_as` there.
+pub const std.os.F_BARRIERFSYNC: i32 = 85;
+/// Darwin's `fcntl` command that preallocates backing storage (`<sys/fcntl.h>`).
+pub const std.os.F_PREALLOCATE: i32 = 42;
+priv const F_ALLOCATECONTIG: u64 = 2u64;
+priv const F_ALLOCATEALL: u64 = 4u64;
+priv const F_PEOFPOSMODE: u64 = 3u64;
+
+/// `flock` operations, the same four values on Darwin and Linux.
+pub const std.os.LOCK_SH: i32 = 1;
+pub const std.os.LOCK_EX: i32 = 2;
+pub const std.os.LOCK_NB: i32 = 4;
+pub const std.os.LOCK_UN: i32 = 8;
+
+/// Linux `renameat2(2)` flag that fails `EEXIST` instead of replacing an existing target
+/// (`<linux/fs.h>`).
+pub const std.os.RENAME_NOREPLACE: u32 = 1u32;
+/// Linux `renameat2(2)` flag that atomically exchanges two existing entries (`<linux/fs.h>`).
+pub const std.os.RENAME_EXCHANGE: u32 = 2u32;
+/// Darwin `renamex_np(2)` / `renameatx_np(2)` flag that atomically exchanges two existing entries
+/// (`<sys/stdio.h>`).
+pub const std.os.RENAME_SWAP: u32 = 2u32;
+/// Darwin `renamex_np(2)` / `renameatx_np(2)` flag that fails `EEXIST` instead of replacing an
+/// existing target (`<sys/stdio.h>`).
+pub const std.os.RENAME_EXCL: u32 = 4u32;
+
+/// Returns the current process identifier across all targets: Win32 `GetCurrentProcessId` on
+/// Windows, POSIX `getpid` on Linux/macOS, and `0` on WASM.
+pub fn std.os.current_pid() -> u32 {
+    if std.os.target() is .Windows {
+        provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_current_process_id() }
+    } else if std.os.target() is .Wasm {
+        0u32
+    } else {
+        provide { std.sys.FsSys } { std.sys.FsSys.getpid() }.to_u32()
+    }
+}
+
+/// Creates a single directory at `path` with POSIX permission bits `mode` (ignored on Windows).
+pub fn std.os.mkdir(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        std.rt.win_mkdir(path)?;
+        return
+    };
+    provide { std.sys.FsSys } { let _ = std.sys.FsSys.mkdir(path, mode)?; }
+}
+
+/// Removes an empty directory at `path`.
+pub fn std.os.rmdir(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        std.rt.win_rmdir(path)?;
+        return
+    };
+    provide { std.sys.FsSys } { let _ = std.sys.FsSys.rmdir(path)?; }
+}
+
+/// Sets POSIX permission bits `mode` on open descriptor `raw_fd` (or maps write bits to
+/// `FILE_ATTRIBUTE_READONLY` on Windows regular files, no-op on directories), retrying `EINTR`.
+pub fn std.os.fchmod(raw_fd: i32, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        std.rt.win_fchmod(raw_fd, mode)?;
+        return
+    };
+    loop {
+        let got: std.os.Attempt<()> = try {
+            provide { std.sys.FsSys } { let _ = std.sys.FsSys.fchmod(raw_fd, mode)?; }
+            std.os.Attempt.Done { value: () }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        };
+        if std.os.settle(got)? is Option.Some { .. } { break }
+    }
+}
+
+/// Closes `fd` on an error cleanup path, ignoring any secondary `close` error so the caller's
+/// original `Errno` is preserved.
+pub fn std.os.close_quiet(move fd: std.os.Fd) needs { std.os.Libc } {
+    let _ = try std.os.close(move fd)
+}
+
+/// Unlinks `path` on an error cleanup path, ignoring any secondary `unlink` error.
+pub fn std.os.unlink_quiet(path: str) needs { std.os.Libc } {
+    let _ = try std.os.unlink(path)
+}
+
+/// Opens `path` with `open` `flags` (`O_*`), creating it with permission bits `mode` when
+/// `flags` has `O_CREAT`. The descriptor is close-on-exec.
+pub fn std.os.open(path: str, flags: i32, mode: u32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        return std.os.from_raw(std.rt.win_open(path, flags, mode)?)
+    };
+    let open_flags: i32 = flags | std.os.O_CLOEXEC;
+    loop {
+        let got: std.os.Attempt<i32> = try {
+            std.os.Attempt.Done { value: std.os.Libc.open(path, open_flags, mode)? }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        };
+        if std.os.settle(got)? is Option.Some(raw) { break std.os.from_raw(raw) } else { continue }
+    }
+}
+
+/// The most bytes one `read` or `write` call asks for: macOS rejects counts over `INT_MAX`
+/// and Linux caps one call at `0x7ffff000`, so bigger transfers go in chunks.
+pub const std.os.IO_MAX: u64 = 1073741824;
+
+/// The end of the next chunk of `at..end` one `read` or `write` call may take, at most
+/// `std.os.IO_MAX` bytes past `at`.
+pub fn std.os.io_end(at: u64, end: u64) -> u64 {
+    if end > at && end - at > std.os.IO_MAX { at + std.os.IO_MAX } else { end }
+}
+
+/// Reads once from `fd` into `buf` (at most `std.os.IO_MAX` bytes), retrying `EINTR`,
+/// and returns how many bytes it read (`0` on an empty `buf` or at end of file).
+pub fn std.os.read(fd: std.os.Fd, mut buf: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    fd.borrow().read(mut buf)?
+}
+
+/// Writes all of `bytes` to raw descriptor `raw`, retrying `EINTR` and continuing short writes.
+pub fn std.os.write_raw_all(raw: i32, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        std.rt.win_write_all(raw, bytes)?
+        return
+    }
+    let written: u64 = 0
+    write_posix_all(raw, bytes, mut written)?
+}
+
+/// An interrupted write leaves the cursor in place. A successful write of zero bytes
+/// cannot make progress, so stop instead of retrying forever.
+priv fn write_step(got: std.os.Attempt<u64>, requested: u64, mut written: u64) fails { std.os.Errno } {
+    if std.os.settle(got)? is .Some(n) {
+        if n == 0 { fail std.os.Errno { code: std.os.EPIPE } }
+        written += std.num.min(n, requested)
+    }
+}
+
+priv fn write_posix_all(raw: i32, bytes: [u8], mut written: u64) fails { std.os.Errno } requires written == 0 {
+    if std.os.target() is .Windows { fail std.os.Errno { code: std.os.ENOSYS } }
+    while written < bytes.len() {
+        let tail = bytes[written..std.os.io_end(written, bytes.len())]
+        let got: std.os.Attempt<u64> = try {
+            .Done(provide { std.os.FdAtSys } { std.os.FdAtSys.write(raw, tail)? }.to_u64())
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        write_step(got, tail.len(), mut written)?
+    }
+}
+
+/// Writes all of `bytes` to `fd`, writing again after each short write.
+pub fn std.os.write_all(fd: std.os.Fd, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.write_raw_all(fd.borrow().raw_fd(), bytes)?;
+}
+
+/// Maximum initial buffer reservation taken from unbacked `fstat` `st_size` (sparse or virtual
+/// files) before streaming reads prove the file's real byte length.
+priv const READ_PREALLOC_CAP: u64 = 16_777_216;
+/// Maximum single-shot exact reservation for block-backed regular files (`st_blocks * 512`,
+/// allowing up to 4x for transparent filesystem compression) so whole-file reads avoid doubling
+/// past `READ_PREALLOC_CAP` without trusting multi-exabyte sparse `st_size`.
+priv const READ_BACKED_PREALLOC_CAP: u64 = 268_435_456;
+/// Minimum spare bytes requested once `read_to_end` fills its initial reservation past 4 KiB.
+priv const READ_STREAM_CHUNK: u64 = 65_536;
+
+/// Initial byte reservation hint for `read_to_end` from `fstat(2)`: `0` for non-regular files
+/// (pipes, sockets) or zero-size virtual files (`/proc`); exact `st_size` up to
+/// `READ_PREALLOC_CAP`, or up to `min(st_blocks * 2048, READ_BACKED_PREALLOC_CAP)` when backed
+/// by allocated disk blocks.
+priv fn regular_file_prealloc(fd: std.os.Fd) -> u64 needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat();
+    if fstat_code(fd.borrow().raw_fd(), mut st) != 0 { return 0 };
+    let n: std.sys.StatLayout = std.sys.stat_layout();
+    if !(mode_kind(mode_of(st, n)) is std.sys.FileKind.File) { return 0 };
+    let raw_i: i64 = st.words[n.size_at];
+    if raw_i <= 0 { return 0 };
+    let raw: u64 = raw_i.to_u64();
+    if raw <= READ_PREALLOC_CAP { return raw };
+    let blocks_i: i64 = st.words[n.blocks_at];
+    let backed: u64 = if blocks_i <= 0 {
+        0
+    } else {
+        let blocks: u64 = blocks_i.to_u64();
+        if blocks >= READ_BACKED_PREALLOC_CAP / 2048 { READ_BACKED_PREALLOC_CAP } else { blocks * 2048 }
+    };
+    let cap_limit: u64 = if backed > READ_PREALLOC_CAP { backed } else { READ_PREALLOC_CAP };
+    if raw > cap_limit { cap_limit } else { raw }
+}
+
+/// Appends through EOF without taking ownership of `fd`; discards any partial append on error.
+priv fn read_to_end(fd: std.os.Fd, mut into: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+    let start_len: u64 = into.len();
+    try {
+        let size: u64 = regular_file_prealloc(fd);
+        if size > 0 {
+            let want_opt: Option<u64> = try {
+                let plus_size: u64 = std.u64.checked_add(start_len, size)?;
+                .Some(std.u64.checked_add(plus_size, 1)?)
+            } catch {
+                std.Overflow {} => .None,
+            };
+            if want_opt is .Some(want) && want > into.cap() {
+                if start_len == 0 {
+                    into = std.bytes.Bytes.with_capacity(want);
+                } else if size > start_len && size > READ_PREALLOC_CAP {
+                    let exact: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want);
+                    exact.push_bytes(into.view_of());
+                    into = exact;
+                } else {
+                    into.reserve(want - start_len);
+                }
+            };
+        };
+        loop {
+            let min_spare: u64 = if into.cap() > into.len() {
+                1
+            } else if into.len() - start_len >= 4096 {
+                READ_STREAM_CHUNK
+            } else {
+                4096
+            };
+            let n: u64 = into.read_from_fd(fd, min_spare)?;
+            if n == 0 {
+                break
+            }
+        };
+    } catch {
+        std.os.Errno { code } => {
+            into.truncate(start_len);
+            fail std.os.Errno { code }
+        },
+    }
+}
+
+/// Appends the whole of the file at `path` to `into`.
+pub fn std.os.read_file(path: str, mut into: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0)?;
+    let start_len: u64 = into.len();
+    let read_err: Option<i32> = try {
+        read_to_end(fd, mut into)?;
+        Option.None
+    } catch {
+        std.os.Errno { code } => Option.Some(code),
+    };
+    match read_err {
+        Option.Some(code) => {
+            std.os.close_quiet(move fd);
+            fail std.os.Errno { code }
+        },
+        Option.None => {
+            try {
+                std.os.close(move fd)?;
+                ()
+            } catch {
+                std.os.Errno { code } => {
+                    into.truncate(start_len);
+                    fail std.os.Errno { code }
+                },
+            }
+        },
+    }
+}
+
+/// Appends all of standard input (descriptor 0) to `into`, reading until end of file, from a
+/// pipe, a file or a terminal alike. A redirected regular file is sized from `fstat` and read
+/// into one allocation, like `read_file`. Leaves descriptor 0 open; on an error `into` keeps
+/// only what it held before.
+pub fn std.os.read_stdin(mut into: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.from_raw(0);
+    let read_err: Option<i32> = try {
+        read_to_end(fd, mut into)?;
+        Option.None
+    } catch {
+        std.os.Errno { code } => Option.Some(code),
+    };
+    let _ = std.os.into_raw(move fd);
+    match read_err {
+        Option.Some(code) => fail std.os.Errno { code },
+        Option.None => (),
+    }
+}
+
+/// The size of the regular file open as `fd` (`fstat`), or `0` when it is not a regular file
+/// or `fstat` fails, as for a pipe. Use it only to size a buffer: the file can grow or shrink
+/// before it is read.
+pub fn std.os.regular_file_size(fd: std.os.Fd) -> u64 needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat();
+    if fstat_code(fd.borrow().raw_fd(), mut st) != 0 { return 0 };
+    let n: std.sys.StatLayout = std.sys.stat_layout();
+    let size: i64 = st.words[n.size_at];
+    if mode_kind(mode_of(st, n)) is std.sys.FileKind.File && size > 0 { size.to_u64() } else { 0 }
+}
+
+/// `fstat`s the file open as `raw` into `st`: `0`, or the `errno` it failed with.
+priv fn fstat_code(raw: i32, mut st: std.sys.CStat) -> i32 needs { std.os.Libc } {
+    if std.os.target() is .Windows {
+        return try {
+            std.sys.win_fstat(raw, mut st)?;
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    };
+    try {
+        std.os.Libc.fstat(raw, mut st)?;
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+pub fn std.os.unlink(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        std.rt.win_unlink(path)?;
+        return
+    };
+    loop {
+        let got: std.os.Attempt<()> = try {
+            std.os.Libc.unlink(path)?;
+            std.os.Attempt.Done { value: () }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        };
+        if std.os.settle(got)? is Option.Some(value) { break value } else { continue }
+    }
+}
+
+/// Moves `from` to `to` in one step, replacing any file at `to`.
+pub fn std.os.rename(from: str, to: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        std.rt.win_rename(from, to)?;
+        return
+    };
+    loop {
+        let got: std.os.Attempt<()> = try {
+            std.os.Libc.rename(from, to)?;
+            std.os.Attempt.Done { value: () }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        };
+        if std.os.settle(got)? is Option.Some(value) { break value } else { continue }
+    }
+}
+
+/// Atomically exchanges the directory entries at `from` and `to` without following a trailing
+/// symbolic link on either path (`syscall(SYS_renameat2, AT_FDCWD, ..., RENAME_EXCHANGE)` on Linux;
+/// `renameatx_np(AT_FDCWD, ..., RENAME_SWAP)` on macOS), retrying `EINTR`. Both entries must already exist
+/// and may differ in kind (for example a regular file and a directory, or a file and a symbolic
+/// link). Exchanging a path with itself is a no-op when it exists and fails `ENOENT` when missing.
+/// Never falls back to a non-atomic three-way rename: Windows fails `ENOTSUP`, WASM fails
+/// `ENOSYS`, and filesystems without swap support propagate the kernel error unchanged. Rejects
+/// embedded NUL bytes with `EINVAL` and empty paths with `ENOENT`.
+pub fn std.os.exchange(from: str, to: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        fail std.os.Errno { code: std.os.ENOTSUP }
+    };
+    if std.os.target() is .Wasm {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    };
+    if std.text.find_byte_in(from, 0u64, from.len, 0u8) < from.len
+        || std.text.find_byte_in(to, 0u64, to.len, 0u8) < to.len
+    {
+        fail std.os.Errno { code: std.os.EINVAL }
+    };
+    if from.len == 0u64 || to.len == 0u64 {
+        fail std.os.Errno { code: std.os.ENOENT }
+    };
+    std.os.unix_rename_at_flags(std.os.AT_FDCWD, from, std.os.AT_FDCWD, to, std.os.RENAME_EXCHANGE, std.os.RENAME_SWAP)?
+}
+
+priv fn linux_renameat2_nr() -> i64 fails { std.os.Errno } {
+    match std.rt.host_cpu_word() {
+        2 => 276,
+        1 => 316,
+        _ => match std.os.host_arch_raw() {
+            .Some(.Aarch64) => {
+                std.rt.set_host_cpu_word(2)
+                276
+            },
+            .Some(.X86_64) => {
+                std.rt.set_host_cpu_word(1)
+                316
+            },
+            .None => fail std.os.Errno { code: std.os.ENOSYS },
+        },
+    }
+}
+
+/// Shared Linux `renameat2(2)` / macOS `renameatx_np(2)` helper with `EINTR` retry, used by
+/// [[std.os.exchange]], [[publish_rename_noreplace]], and `std/os/unix.blood`'s
+/// `unix_publish_noreplace`.
+priv fn std.os.unix_rename_at_flags(
+    from_dirfd: i32,
+    from: str,
+    to_dirfd: i32,
+    to: str,
+    linux_flags: u32,
+    macos_flags: u32,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        let nr = linux_renameat2_nr()?
+        let fdfd = from_dirfd.to_i64()
+        let tdfd = to_dirfd.to_i64()
+        let flags = linux_flags.to_i64()
+        loop {
+            let got: std.os.Attempt<()> = try {
+                provide { std.os.ExchangeSys } {
+                    let _ = std.os.ExchangeSys.renameat2_sys(nr, fdfd, from, tdfd, to, flags)?
+                }
+                .Done(())
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            }
+            if std.os.settle(got)? is .Some(_) { break }
+        }
+    } else if std.os.target() is .MacOs {
+        loop {
+            let got: std.os.Attempt<()> = try {
+                provide { std.os.ExchangeSys } {
+                    let _ = std.os.ExchangeSys.renameatx_np_sys(from_dirfd, from, to_dirfd, to, macos_flags)?
+                }
+                .Done(())
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            }
+            if std.os.settle(got)? is .Some(_) { break }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Outcome of [[publish_rename_noreplace]]: keeps pre-syscall path validation errors (including
+/// Windows `EINVAL`) strictly separate from unsupported-filesystem fallback signals.
+@derive(Copy, Eq)
+priv enum RenameNoReplaceOutcome {
+    Renamed,
+    Unsupported,
+}
+
+/// Atomically renames `from` to `to` without replacing an existing entry or following a trailing
+/// symlink (`renameat2(..., RENAME_NOREPLACE)` on Linux, `renameatx_np(..., RENAME_EXCL)` on
+/// macOS, `NtSetInformationFile(FileRenameInformation)` with `ReplaceIfExists = FALSE` on Windows
+/// for sibling names in the same directory).
+///
+/// Pre-syscall validation errors (`ENOENT` on empty paths, `EINVAL` on embedded NUL, and on
+/// Windows trailing separators, incomplete prefixes, `.`/`..` leaves, or non-verbatim trailing
+/// ASCII dots/spaces or `':'` past the prefix via `win_require_remove_path`) always fail and never
+/// return `.Unsupported`.
+/// Returns `.Unsupported` only when the OS/filesystem call itself reports no-replace rename
+/// unsupported ([[rename_noreplace_unsupported]] on POSIX; `ENOSYS`/`ENOTSUP` on Windows; always
+/// on Wasm).
+priv fn publish_rename_noreplace(
+    from: str,
+    to: str,
+) -> RenameNoReplaceOutcome needs { std.os.Libc } fails { std.os.Errno } {
+    if from.len() == 0 || to.len() == 0 {
+        fail std.os.Errno { code: std.os.ENOENT }
+    }
+    if std.text.find_byte_in(from, 0, from.len(), 0) < from.len()
+        || std.text.find_byte_in(to, 0, to.len(), 0) < to.len()
+    {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if std.os.target() is .Linux | .MacOs {
+        try {
+            std.os.unix_rename_at_flags(std.os.AT_FDCWD, from, std.os.AT_FDCWD, to, std.os.RENAME_NOREPLACE, std.os.RENAME_EXCL)?
+            .Renamed
+        } catch {
+            std.os.Errno { code } => if rename_noreplace_unsupported(code) { .Unsupported } else { fail std.os.Errno { code } }
+        }
+    } else if std.os.target() is .Windows {
+        let flavor = std.path.PathFlavor.Windows
+        if std.path.is_sep_in(flavor, from.byte(from.len() - 1))
+            || std.path.is_sep_in(flavor, to.byte(to.len() - 1))
+        {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        win_require_remove_path(from)?
+        win_require_remove_path(to)?
+        let raw_from_dir = std.path.parent_in(flavor, from) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let raw_to_dir = std.path.parent_in(flavor, to) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let from_dir = std.path.normalize_in(flavor, if raw_from_dir.len() == 0 { "." } else { raw_from_dir })
+        let to_dir = std.path.normalize_in(flavor, if raw_to_dir.len() == 0 { "." } else { raw_to_dir })
+        let dir_fd = std.os.DirFd.open_dir(from_dir)?
+        defer std.os.DirFd.close_quiet(move dir_fd)
+        // Note: on Windows volumes without `FileIdInfo`, `from_dir != to_dir` is case-sensitive
+        // and conservatively fails `EXDEV` rather than guessing case equivalence.
+        if from_dir != to_dir {
+            let to_dfd = std.os.DirFd.open_dir(to_dir)?
+            defer std.os.DirFd.close_quiet(move to_dfd)
+            let from_id = std.sys.stat_meta(dir_fd.borrow().fstat()?).file_id()
+            let to_id = std.sys.stat_meta(to_dfd.borrow().fstat()?).file_id()
+            let same_dir = match (from_id, to_id) {
+                (.Some(a), .Some(b)) => a == b
+                _ => false
+            }
+            if !same_dir { fail std.os.Errno { code: std.os.EXDEV } }
+        }
+        let from_leaf = std.path.file_name_in(flavor, from) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let to_leaf = std.path.file_name_in(flavor, to) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let old_bytes = std.bytes.of_str(from_leaf)
+        let new_bytes = std.bytes.of_str(to_leaf)
+        try {
+            std.rt.win_rename_at_noreplace(dir_fd.raw_fd(), old_bytes.view_of(), new_bytes.view_of())?
+            .Renamed
+        } catch {
+            std.os.Errno { code } => if code == std.os.ENOSYS || code == std.os.ENOTSUP { .Unsupported } else { fail std.os.Errno { code } }
+        }
+    } else {
+        .Unsupported
+    }
+}
+
+/// Gives `to` a second name for the file at `from`, one directory entry of the same bytes, and
+/// fails `EEXIST` when `to` already stands (also used as the `FailIfExists` publish fallback on
+/// hosts lacking atomic no-replace rename).
+pub fn std.os.link(from: str, to: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        std.rt.win_link(from, to)?;
+        return
+    };
+    loop {
+        let got: std.os.Attempt<()> = try {
+            provide { std.sys.FsSys } { let _ = std.sys.FsSys.link(from, to)?; };
+            std.os.Attempt.Done { value: () }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        };
+        if std.os.settle(got)? is Option.Some(value) { break value } else { continue }
+    }
+}
+
+/// Open File Description (`OFD`) advisory byte-range lock `fcntl` commands and lock types
+/// (`<fcntl.h>` on Linux 3.15+, `<sys/fcntl.h>` on Darwin 10.12+). Unlike legacy `F_SETLK`,
+/// OFD locks belong to the open file description rather than `(pid, inode)`, so closing a
+/// second descriptor to the same inode in the same process never strips locks held on `fd`,
+/// while interoperating in the kernel VFS lock table with foreign processes' `F_SETLK`.
+pub const std.os.F_OFD_GETLK: i32 = if std.os.linux() { 36 } else { 92 };
+pub const std.os.F_OFD_SETLK: i32 = if std.os.linux() { 37 } else { 90 };
+pub const std.os.F_RDLCK: i32 = if std.os.linux() { 0 } else { 1 };
+pub const std.os.F_WRLCK: i32 = if std.os.linux() { 1 } else { 3 };
+pub const std.os.F_UNLCK: i32 = 2;
+
+/// An advisory lock ask: whole-file (`flock`) or non-blocking Open File Description byte-range
+/// (`fcntl` `F_OFD_SETLK` / `F_OFD_GETLK`) operations. Every `Range*` variant requires `len > 0`
+/// and `start + len <= std.sys.MAX_FILE_LEN`; `len == 0` or a range past `std.sys.MAX_FILE_LEN`
+/// fails with `EINVAL`.
+@derive(Copy)
+pub enum std.os.FlockMode {
+    Shared,
+    SharedNonBlocking,
+    Exclusive,
+    ExclusiveNonBlocking,
+    RangeShared { start: u64, len: u64 },
+    RangeExclusive { start: u64, len: u64 },
+    RangeTestExclusive { start: u64, len: u64 },
+    RangeUnlock { start: u64, len: u64 },
+    Unlock,
+}
+
+/// The `flock` operation `mode` names — public, like `std.os.full_sync_unsupported`, so a
+/// test can read the rule the raw `std.os.Libc.flock` flags spell (`0` for byte-range `fcntl` asks).
+pub fn std.os.flock_flags(mode: std.os.FlockMode) -> i32 {
+    match mode {
+        std.os.FlockMode.Shared => std.os.LOCK_SH,
+        std.os.FlockMode.SharedNonBlocking => std.os.LOCK_SH | std.os.LOCK_NB,
+        std.os.FlockMode.Exclusive => std.os.LOCK_EX,
+        std.os.FlockMode.ExclusiveNonBlocking => std.os.LOCK_EX | std.os.LOCK_NB,
+        std.os.FlockMode.Unlock => std.os.LOCK_UN,
+        _ => 0,
+    }
+}
+
+@overflow(trap)
+priv fn flock_u64_mut_slice_ptr(mut s: [u64]) -> u64 = @intrinsic("rt_slice_ptr");
+
+/// Non-blocking POSIX Open File Description advisory byte-range lock (`F_OFD_SETLK` /
+/// `F_OFD_GETLK`, `l_pid = 0`) over an 8-byte-aligned stack `struct flock` on Linux (`32`B)
+/// and Darwin (`24`B). Contention (`EACCES` or `EAGAIN`) always reports `EAGAIN`.
+priv fn posix_range_lock(raw: i32, start: u64, len: u64, kind: u8) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    };
+    if start > std.sys.MAX_FILE_LEN || len == 0u64 || len > std.sys.MAX_FILE_LEN - start {
+        fail std.os.Errno { code: std.os.EINVAL }
+    };
+    let linux: bool = std.os.linux();
+    let f_rdlck: u64 = std.os.F_RDLCK.to_u64();
+    let f_wrlck: u64 = std.os.F_WRLCK.to_u64();
+    let f_unlck: u64 = std.os.F_UNLCK.to_u64();
+    let l_type: u64 = if kind == 0u8 { f_rdlck } else if kind == 3u8 { f_unlck } else { f_wrlck };
+    let cmd: i32 = if kind == 2u8 { std.os.F_OFD_GETLK } else { std.os.F_OFD_SETLK };
+    loop {
+        let raw_fl: [u64; 4] = [0u64; 4];
+        if linux {
+            raw_fl[0] = l_type & 0xffffu64;
+            raw_fl[1] = start;
+            raw_fl[2] = len;
+        } else {
+            raw_fl[0] = start;
+            raw_fl[1] = len;
+            raw_fl[2] = (l_type & 0xffffu64) << 32u64;
+        };
+        let ptr: u64 = flock_u64_mut_slice_ptr(mut raw_fl);
+        let got: std.os.Attempt<u64> = try {
+            std.os.Libc.fcntl_ptr(raw, cmd, ptr)?;
+            let out_type: u64 = if linux { raw_fl[0] & 0xffffu64 } else { (raw_fl[2] >> 32u64) & 0xffffu64 };
+            std.os.Attempt.Done { value: out_type }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EACCES {
+                std.os.Attempt.Err { code: std.os.EAGAIN }
+            } else {
+                std.os.interrupted(code)
+            },
+        };
+        if std.os.settle(got)? is Option.Some(out_type) {
+            if kind == 2u8 && out_type != f_unlck {
+                fail std.os.Errno { code: std.os.EAGAIN }
+            };
+            break
+        }
+    }
+}
+
+/// Takes or probes the advisory lock `mode` names on the file open as `fd`. For all `Range*`
+/// modes, fails `EINVAL` when `len == 0`, `start > std.sys.MAX_FILE_LEN`, or
+/// `len > std.sys.MAX_FILE_LEN - start`. Fails `ENOSYS` cleanly on targets without OS file locking
+/// (`wasm`).
+pub fn std.os.flock(fd: std.os.Fd, mode: std.os.FlockMode) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        std.rt.win_flock(fd.borrow().raw_fd(), mode)?;
+        return
+    };
+    if std.os.target() is .Wasm {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    };
+    let raw: i32 = fd.borrow().raw_fd();
+    match mode {
+        std.os.FlockMode.RangeShared { start, len } => { posix_range_lock(raw, start, len, 0u8)?; return },
+        std.os.FlockMode.RangeExclusive { start, len } => { posix_range_lock(raw, start, len, 1u8)?; return },
+        std.os.FlockMode.RangeTestExclusive { start, len } => { posix_range_lock(raw, start, len, 2u8)?; return },
+        std.os.FlockMode.RangeUnlock { start, len } => { posix_range_lock(raw, start, len, 3u8)?; return },
+        _ => (),
+    };
+    loop {
+        let got: std.os.Attempt<()> = try {
+            std.os.Libc.flock(raw, std.os.flock_flags(mode))?;
+            std.os.Attempt.Done { value: () }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code)
+        };
+        if std.os.settle(got)? is Option.Some(value) { break value } else { continue }
+    }
+}
+
+/// How hard a flush pushes the file's bytes out: `Ordered` lands the data blocks in a
+/// crash-consistent order for a fraction of the stable flush's cost (Linux `fdatasync`,
+/// macOS `F_BARRIERFSYNC`); `Stable` also pushes metadata through the drive's own cache
+/// (Linux `fsync`, macOS `F_FULLFSYNC` — `std.os.sync`). A local edit asks `Ordered`;
+/// a seal others may build on asks `Stable`.
+@derive(Copy)
+pub enum std.os.SyncMode {
+    Ordered,
+    Stable,
+}
+
+/// Whether a full flush that failed with `code` means the file system has none (`EINVAL`,
+/// `ENOTSUP`), so a plain `fsync` is the right fallback. Any other code (`EIO`) is a disk error.
+/// It's a public function so other files can share the rule and tests can check it directly, because
+/// the compiler refuses a test layer over `std.os.Libc`.
+pub fn std.os.full_sync_unsupported(code: i32) -> bool {
+    code == std.os.EINVAL || code == std.os.ENOTSUP
+}
+
+/// Issues Darwin `fcntl(F_PREALLOCATE)` over a 32-byte 8-byte-aligned `fstore_t`
+/// (`{ fst_flags: u32, fst_posmode: i32, fst_offset: i64, fst_length: i64, fst_bytesalloc: i64 }`),
+/// retrying `EINTR`. Returns `0` or the failing `errno`.
+priv fn darwin_fpreallocate(raw: i32, flags: u64, add: u64) -> i32 needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return std.os.ENOSYS };
+    loop {
+        let store: [u64; 4] = [0u64; 4];
+        store[0] = (flags & 0xffffffffu64) | (F_PEOFPOSMODE << 32u64);
+        store[2] = add;
+        let ptr: u64 = flock_u64_mut_slice_ptr(mut store);
+        let got: std.os.Attempt<i32> = try {
+            let _ = std.os.Libc.fcntl_ptr(raw, std.os.F_PREALLOCATE, ptr)?;
+            std.os.Attempt.Done { value: 0 }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        };
+        match got {
+            std.os.Attempt.Done { value } => break value,
+            std.os.Attempt.Again {} => continue,
+            std.os.Attempt.Err { code } => break code,
+        }
+    }
+}
+
+/// Calls `ftruncate(raw, len)`, retrying `EINTR`.
+priv fn ftruncate_raw(raw: i32, len: i64) fails { std.os.Errno } {
+    if std.os.target() is .Windows { fail std.os.Errno { code: std.os.ENOSYS } };
+    loop {
+        let got: std.os.Attempt<()> = try {
+            provide { std.sys.FsSys } { let _ = std.sys.FsSys.ftruncate(raw, len)?; };
+            std.os.Attempt.Done { value: () }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        };
+        if std.os.settle(got)? is Option.Some { .. } { break } else { continue }
+    }
+}
+
+/// Reserves backing storage and extends regular file `fd` to `len` bytes when shorter: Linux uses
+/// `posix_fallocate(fd, 0, len)` over `[0, len)`, while macOS uses `fcntl(F_PREALLOCATE)` with
+/// `F_PEOFPOSMODE` + `ftruncate`, reserving `[cur, len)` past EOF (where `cur` is the current
+/// size) without materializing pre-existing sparse holes (so `cur >= len` is a no-op after
+/// validation, and a failed `ftruncate` trims best-effort back to `cur`). Leaves `fd`'s cursor
+/// unchanged and never shrinks a file already at least `len` bytes long. On Linux and macOS,
+/// `len == 0` still validates `fd` without extending the file or calling `posix_fallocate` with a
+/// zero length. Fails `EBADF` on a negative, invalid, or non-writable descriptor, `EINVAL` on a
+/// non-regular file or when `len` exceeds `std.sys.MAX_FILE_LEN`, and `ENOSYS` on Windows and
+/// WASM.
+pub fn std.os.preallocate(fd: std.os.Fd, len: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let raw: i32 = fd.borrow().raw_fd();
+    if raw < 0 {
+        fail std.os.Errno { code: std.os.EBADF }
+    };
+    if len > std.sys.MAX_FILE_LEN {
+        fail std.os.Errno { code: std.os.EINVAL }
+    };
+    if !(std.os.target() is .Linux | .MacOs) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    };
+    let fl: i32 = fcntl_retry(raw, std.os.F_GETFL, 0)?;
+    let acc: i32 = fl & 3;
+    if acc != std.os.O_WRONLY && acc != std.os.O_RDWR {
+        fail std.os.Errno { code: std.os.EBADF }
+    };
+    let st: std.sys.CStat = fd.fstat()?;
+    if (std.sys.stat_mode(st) & 0xf000u16) != 0x8000u16 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    };
+    if len == 0u64 { return };
+    if std.os.target() is .Linux {
+        loop {
+            let rc: i32 = provide { std.sys.FsSys } { std.sys.FsSys.posix_fallocate(raw, 0i64, len.to_i64()) };
+            if rc == 0 {
+                break
+            } else if rc == std.os.EINTR {
+                continue
+            } else {
+                fail std.os.Errno { code: rc }
+            }
+        }
+    } else {
+        let cur_i: i64 = std.sys.stat_size(st);
+        let cur: u64 = if cur_i > 0i64 { cur_i.to_u64() } else { 0u64 };
+        if cur >= len { return };
+        let add: u64 = len - cur;
+        let rc: i32 = darwin_fpreallocate(raw, F_ALLOCATECONTIG | F_ALLOCATEALL, add);
+        if rc != 0 {
+            if rc == std.os.EBADF {
+                fail std.os.Errno { code: rc }
+            };
+            let rc2: i32 = darwin_fpreallocate(raw, F_ALLOCATEALL, add);
+            if rc2 != 0 {
+                fail std.os.Errno { code: rc2 }
+            }
+        };
+        errdefer { let _ = try ftruncate_raw(raw, cur.to_i64()); };
+        ftruncate_raw(raw, len.to_i64())?
+    }
+}
+
+/// Flushes `raw` with `fcntl(cmd)`, or with a plain `fsync` where the file system has no such
+/// flush (`std.os.full_sync_unsupported`). A disk error on the `fcntl` flush fails.
+priv fn fcntl_or_fsync(raw: i32, cmd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        std.rt.win_sync(raw)?;
+        return
+    };
+    let code: i32 = try {
+        let _ = fcntl_retry(raw, cmd, 0)?;
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    };
+    if code != 0 && !std.os.full_sync_unsupported(code) { fail std.os.Errno { code } };
+    if code != 0 {
+        loop {
+            let got: std.os.Attempt<()> = try {
+                std.os.Libc.fsync(raw)?;
+                std.os.Attempt.Done { value: () }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            };
+            if std.os.settle(got)? is Option.Some(value) { break value } else { continue }
+        }
+    };
+}
+
+/// Flushes `fd`'s written bytes to stable storage: `fsync` on Linux, `fcntl(F_FULLFSYNC)` on
+/// macOS, and `FlushFileBuffers` on Windows.
+pub fn std.os.sync(fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    let raw: i32 = fd.borrow().raw_fd();
+    if std.os.target() is .Windows {
+        std.rt.win_sync(raw)?
+    } else if std.os.linux() {
+        loop {
+            let got: std.os.Attempt<()> = try {
+                std.os.Libc.fsync(raw)?;
+                std.os.Attempt.Done { value: () }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            };
+            if std.os.settle(got)? is Option.Some(value) { break value } else { continue }
+        }
+    } else {
+        fcntl_or_fsync(raw, std.os.F_FULLFSYNC)?
+    }
+}
+
+/// The ordered flush `std.os.sync_as`'s `Ordered` asks for: `fdatasync` on Linux,
+/// `fcntl(F_BARRIERFSYNC)` on macOS, `FlushFileBuffers` on Windows.
+pub fn std.os.sync_ordered(fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    let raw: i32 = fd.borrow().raw_fd();
+    if std.os.target() is .Windows {
+        std.rt.win_sync(raw)?
+    } else if std.os.linux() {
+        loop {
+            let got: std.os.Attempt<()> = try {
+                std.os.Libc.fdatasync(raw)?;
+                std.os.Attempt.Done { value: () }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            };
+            if std.os.settle(got)? is Option.Some(value) { break value } else { continue }
+        }
+    } else {
+        fcntl_or_fsync(raw, std.os.F_BARRIERFSYNC)?
+    }
+}
+
+/// Flushes `fd`'s written bytes as `mode` asks: the ordered data flush, or the stable one.
+pub fn std.os.sync_as(fd: std.os.Fd, mode: std.os.SyncMode) needs { std.os.Libc } fails { std.os.Errno } {
+    match mode {
+        std.os.SyncMode.Ordered => std.os.sync_ordered(fd)?,
+        std.os.SyncMode.Stable => std.os.sync(fd)?,
+    }
+}
+
+/// Flushes directory `dir` (`""` is the working directory), so an entry a `rename` changed in it
+/// survives a crash. A file system that can't sync a directory (`EINVAL`, `ENOTSUP`) counts as
+/// done; Windows directories need no explicit directory flush (NTFS journals metadata).
+pub fn std.os.sync_dir(dir: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        if std.text.find_byte_in(dir, 0u64, dir.len, 0u8) < dir.len {
+            fail std.os.Errno { code: std.os.EINVAL }
+        };
+        return
+    };
+    let at: str = if dir.len == 0 { "." } else { dir.clone() };
+    let fd: std.os.Fd = std.os.open(at, std.os.O_RDONLY | std.os.o_directory(), 0)?;
+    let err: Option<i32> = try {
+        std.os.sync(fd)?;
+        Option.None
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINVAL || code == std.os.ENOTSUP {
+                Option.None
+            } else {
+                Option.Some(code)
+            }
+        },
+    };
+    match err {
+        Option.Some(code) => {
+            std.os.close_quiet(move fd);
+            fail std.os.Errno { code }
+        },
+        Option.None => std.os.close(move fd)?,
+    }
+}
+
+/// Open flags shared by path-based read-only mapping helpers (`mmap_ro_range` and
+/// `std.os.mmap_ro_bytes`). `O_NONBLOCK` is a no-op on regular files and prevents POSIX `open(2)`
+/// from blocking on a writerless FIFO before `mmap_ro_fd_range` rejects it with `EINVAL`.
+priv const MMAP_RO_OPEN_FLAGS: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK;
+
+/// Opens `path` read-only with `O_NONBLOCK`, validates it is a regular file (and at least `limit`
+/// bytes when `Some`), maps the requested prefix `PROT_READ | MAP_PRIVATE`, and always closes the
+/// descriptor before returning — even when mapping fails.
+priv fn mmap_ro_range(path: str, limit: Option<u64>) -> std.ReadMap needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.open(path, MMAP_RO_OPEN_FLAGS, 0)?;
+    defer std.os.close_quiet(move fd);
+    mmap_ro_fd_range(fd.borrow(), limit)?
+}
+
+/// A read-only memory-mapped view of the whole file at `path`: its bytes without reading
+/// them, each `byte` and `read_slice` answered by the host's page cache, handed back with
+/// `ReadMap.close`. The file is opened read-only with `O_NONBLOCK` (so a writerless POSIX FIFO
+/// reaches `fstat` instead of blocking in `open(2)`), sized with `fstat` and mapped
+/// `PROT_READ | MAP_PRIVATE`, so the view never writes it; only a regular file maps — once
+/// opened, the `st_mode` check is `S_IFMT` (61440) against `S_IFREG` (32768), so a non-regular
+/// file fails `EINVAL` (while earlier `open` failures such as `EISDIR` on Windows directories,
+/// `ENXIO`/`ENODEV`, or `ENOENT` propagate directly). The descriptor is closed before
+/// the view returns; the mapping outlives it. An empty file is an empty view, not a failure. Map a file
+/// nothing truncates: a truncation under a mapped view is a fault the host raises, not a failure
+/// this call can carry.
+pub fn std.os.mmap_ro(path: str) -> std.ReadMap needs { std.os.Libc } fails { std.os.Errno } {
+    mmap_ro_range(path, Option<u64>.None)?
+}
+
+/// Maps ONLY the first `prefix` bytes of `path` read-only (`PROT_READ | MAP_PRIVATE`), failing
+/// `EINVAL` if the file is shorter than `prefix` or not a regular file. Opens with `O_NONBLOCK`
+/// so a writerless POSIX FIFO reaches `fstat` instead of blocking in `open(2)`, failing `EINVAL`
+/// if the opened file is not regular or is shorter than `prefix` (earlier `open` failures
+/// propagate directly). The descriptor is always closed before returning. Use this for
+/// append-only files whose tail past `prefix` may be truncated by recovery, so no mapped page
+/// ever lies past EOF.
+pub fn std.os.mmap_ro_prefix(path: str, prefix: u64) -> std.ReadMap needs { std.os.Libc } fails { std.os.Errno } {
+    mmap_ro_range(path, Option<u64>.Some(prefix))?
+}
+
+/// Appends the whole of the file at raw OS-byte `path` to `into`.
+pub fn std.os.read_file_bytes(path: [u8], mut into: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.open_bytes(path, std.os.O_RDONLY, 0)?;
+    let start_len: u64 = into.len();
+    let read_err: Option<i32> = try {
+        read_to_end(fd, mut into)?;
+        Option.None
+    } catch {
+        std.os.Errno { code } => Option.Some(code),
+    };
+    match read_err {
+        Option.Some(code) => {
+            std.os.close_quiet(move fd);
+            fail std.os.Errno { code }
+        },
+        Option.None => {
+            try {
+                std.os.close(move fd)?;
+                ()
+            } catch {
+                std.os.Errno { code } => {
+                    into.truncate(start_len);
+                    fail std.os.Errno { code }
+                },
+            }
+        },
+    }
+}
+
+/// Flushes directory at raw OS-byte `dir` (`b""` is the working directory `b"."`).
+pub fn std.os.sync_dir_bytes(dir: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        if std.bytes.find_byte(dir, 0u64, dir.len, 0u8) < dir.len {
+            fail std.os.Errno { code: std.os.EINVAL }
+        };
+        return
+    };
+    let at: [u8] = if dir.len == 0 { b"." } else { dir };
+    let fd: std.os.Fd = std.os.open_bytes(at, std.os.O_RDONLY | std.os.o_directory(), 0)?;
+    let err: Option<i32> = try {
+        std.os.sync(fd)?;
+        Option.None
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINVAL || code == std.os.ENOTSUP {
+                Option.None
+            } else {
+                Option.Some(code)
+            }
+        },
+    };
+    match err {
+        Option.Some(code) => {
+            std.os.close_quiet(move fd);
+            fail std.os.Errno { code }
+        },
+        Option.None => std.os.close(move fd)?,
+    }
+}
+
+/// Read-only memory-mapped view of the regular file at raw OS-byte `path`, closing the descriptor
+/// before returning. Opens with `O_NONBLOCK` so a planted FIFO reaches `fstat` (and fails
+/// `EINVAL` as non-regular) instead of blocking forever for a writer.
+pub fn std.os.mmap_ro_bytes(path: [u8]) -> std.ReadMap needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.open_bytes(path, MMAP_RO_OPEN_FLAGS, 0)?;
+    defer std.os.close_quiet(move fd);
+    mmap_ro_fd_range(fd.borrow(), Option<u64>.None)?
+}
+
+/// Maps the regular file already open as `fd` read-only as a `std.SharedReadMap`: checks
+/// `fstat` for a non-negative size and a regular file (failing `EINVAL`/`Invalid` otherwise,
+/// matching [[mmap_ro_fd_range]]), verifies read access on empty files (Linux, macOS, and Windows)
+/// via [[check_mmap_fd_access]], and otherwise maps the whole file through
+/// [[std.rt.read_map_shared_raw]] (`PROT_READ | MAP_SHARED` on POSIX, the shared read-only
+/// Windows file view, `ENOSYS` on WASM).
+priv fn fs_mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap needs { std.os.Libc } fails { std.sys.IoError } {
+    let st: std.sys.CStat = try {
+        fd.borrow().fstat()?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    };
+    let raw_size: i64 = std.sys.stat_size(st);
+    if raw_size < 0 || !(mode_kind(std.sys.stat_mode(st)) is std.sys.FileKind.File) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "")
+    };
+    let bytes: u64 = raw_size.to_u64();
+    try {
+        if bytes == 0 {
+            check_mmap_fd_access(fd.borrow(), .Read)?
+            std.SharedReadMap.empty()
+        } else {
+            shared_map_from_raw(std.rt.read_map_shared_raw(fd.borrow().raw_fd(), bytes)?, bytes)
+        }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+}
+
+/// Maps the regular file open as `fd` read-write and shared (`PROT_READ | PROT_WRITE`,
+/// `MAP_SHARED`) over its current length as a [[std.SharedReadWriteMap]], through the active
+/// `std.sys.Fs` layer: only a descriptor that layer vouches for with `Fs.native_fd` maps, so
+/// [[std.sys.NativeFileFd]] stays an opaque witness and code without `Fs` maps nothing.
+/// Fails `IoKind.Other { code: ENOSYS }` on Windows, WASM and virtual layers (`MemFs`, `SimFs`),
+/// which keep descriptor `read_at`/`write_at`; `Denied` for a descriptor opened without both read
+/// and write access (an empty file included), or `IoKind.Other { code: EBADF }` for a Linux
+/// `O_PATH` descriptor; `Invalid` for a non-regular file; the `ENOMEM` kind when the process-wide
+/// view table is full (the pages are unmapped first); or the host error. An
+/// empty read-write file maps as the empty map.
+pub fn std.sys.mmap_shm_rw_fd(fd: std.os.Fd) -> std.SharedReadWriteMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Windows | .Wasm { fail std.sys.io_of(std.os.ENOSYS, "") };
+    let native: std.sys.NativeFileFd = match std.sys.Fs.native_fd(fd) {
+        Option.Some(value) => value,
+        Option.None => fail std.sys.io_of(std.os.ENOSYS, ""),
+    };
+    let host: std.os.BorrowedFd = native.inner;
+    let st: std.sys.CStat = try {
+        provide { std.os.Libc } { host.fstat()? }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    };
+    let raw_size: i64 = std.sys.stat_size(st);
+    if raw_size < 0 || !(mode_kind(std.sys.stat_mode(st)) is std.sys.FileKind.File) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "")
+    };
+    let bytes: u64 = raw_size.to_u64();
+    try {
+        if bytes == 0 {
+            // mmap refuses descriptors lacking read-write access; verify access mode directly.
+            provide { std.os.Libc } { check_mmap_fd_access(host, .ReadWrite)? }
+            std.SharedReadWriteMap.empty()
+        } else {
+            shared_rw_from_raw(std.rt.rw_map_shared_raw(host.raw_fd(), bytes)?, bytes)?
+        }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+}
+
+/// Writes all of `bytes` to the file open as `fd` from offset `at`, as `Fs.write_at` does, but
+/// without its per-write `fcntl(F_GETFL)` append probe on a host descriptor. The caller proves
+/// `fd`'s *current* status flags carry no `O_APPEND`: it was opened with an [[std.sys.OpenHow]]
+/// other than `Append` and nothing has set the flag since (`fcntl(F_SETFL)`). A descriptor the
+/// active `std.sys.Fs` layer does not vouch for with `Fs.native_fd` (`MemFs`, `SimFs`, test
+/// layers) goes through `Fs.write_at`. Fails `Invalid` past `MAX_FILE_LEN`, else the host error.
+pub fn std.sys.write_at_non_append_fd(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    match std.sys.Fs.native_fd(fd) {
+        Option.Some(value) => provide { std.os.Libc } { write_at_host(value.inner, at, bytes, false)? },
+        Option.None => std.sys.Fs.write_at(fd, at, bytes)?,
+    }
+}
+
+/// The one host write loop: all of `bytes` to `fd` from offset `at`, for `SystemFs.write_at`
+/// and [[std.sys.write_at_non_append_fd]]. `probe_append` checks each write's current flags
+/// (`BorrowedFd.pwrite`); without it the caller has proved `fd` carries no `O_APPEND`
+/// (`BorrowedFd.pwrite_non_append`). An empty write still asks the kernel, so a bad descriptor
+/// refuses; a write that makes no progress fails `EIO`. Nonempty writes bracket the host loop
+/// with `enter_blocking` / `exit_blocking`, after the range check so refused offsets and empty
+/// writes never enter blocking.
+priv fn write_at_host(fd: std.os.BorrowedFd, at: u64, bytes: [u8], probe_append: bool) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    if at > std.sys.MAX_FILE_LEN || bytes.len > std.sys.MAX_FILE_LEN - at {
+        fail std.sys.io(std.sys.IoKind.Invalid, "")
+    };
+    let tok = if bytes.len > 0u64 { fs_enter_blocking() } else { std.rt.block_token_none() };
+    defer std.rt.exit_blocking(tok);
+    try {
+        let done: u64 = 0u64;
+        loop {
+            let rest: [u8] = bytes[done..bytes.len];
+            let step: u64 = if probe_append { fd.pwrite(rest, at + done)? } else { fd.pwrite_non_append(rest, at + done)? };
+            done += step;
+            if done == bytes.len { break done };
+            if step == 0u64 { fail std.os.Errno { code: std.os.EIO } };
+        }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+}
+
+/// The bytes `std.os.SelfBuf` holds — the count `_NSGetExecutablePath` is offered. The call
+/// writes no length back on success, so the path ends at the buffer's first NUL.
+pub const std.os.SELF_BUF_LEN: u32 = 1024;
+
+/// The record `_NSGetExecutablePath` fills: the path's bytes, NUL-terminated. One flat fixed
+/// array, because the C call wants a single `char *` out-buffer, and a flat record crosses as
+/// one pointer (`std.sys.CStat` for `lstat` is the shape).
+@derive(Copy)
+@repr(C)
+pub struct std.os.SelfBuf {
+    bytes: [u8; 1024],
+}
+
+/// The one process call C answers for std.os directly: Darwin's own way of naming the running
+/// program. A Linux build never runs it (`std.os.linux()` gates the call) but still names the
+/// symbol at link, so the emitter's Darwin-only stub list carries it
+/// (`compiler/llvm/llvm_runtime_c.blood`).
+priv shareable extern service std.os.ProcSys {
+    @target(os = "macos") fn exec_path(mut buf: std.os.SelfBuf, mut size: u32) -> i32 = "_NSGetExecutablePath";
+}
+
+/// The place of the first NUL among `b`'s bytes, or none: `_NSGetExecutablePath` writes no
+/// length back on success, so the path is the bytes before that NUL.
+pub fn std.os.self_end(b: std.os.SelfBuf) -> Option<u64> {
+    for i in 0..std.os.SELF_BUF_LEN.to_u64() {
+        if b.bytes[i] == 0 { break Option.Some(i) }
+    } else {
+        Option.None
+    }
+}
+
+/// Canonicalize a symlinked executable path on macOS (`_NSGetExecutablePath` can return an
+/// unresolved symlink, unlike Linux `/proc/self/exe`), falling back to `raw` if resolution fails.
+priv fn self_path_canonicalize(raw: str) -> str needs { std.os.Libc } {
+    provide { std.sys.SystemFs } { std.sys.Fs.resolve(raw.clone()) ?? raw.clone() }
+}
+
+/// The running program's own path as the platform states it: `/proc/self/exe` on Linux, read
+/// like any link (`read_link_text`; not UTF-8 fails `EINVAL`), `_NSGetExecutablePath` canonicalized
+/// through symlink resolution on macOS. The macOS read fills one
+/// `std.os.SELF_BUF_LEN`-byte buffer and writes no length back on success, so the path is
+/// the bytes up to its first NUL: no NUL there fails `EINVAL`.
+pub fn std.os.self_path() -> str needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        std.rt.win_self_path()?
+    } else if std.os.linux() {
+        read_link_text("/proc/self/exe")?
+    } else if std.os.target() is .MacOs {
+        let b: std.os.SelfBuf = std.os.SelfBuf { bytes: [0; 1024] };
+        let size: u32 = std.os.SELF_BUF_LEN;
+        let rc: i32 = provide { std.os.ProcSys } { std.os.ProcSys.exec_path(mut b, mut size) };
+        if rc != 0 {
+            fail std.os.Errno { code: std.os.ENAMETOOLONG }
+        } else {
+            match std.os.self_end(b) {
+                Option.None => fail std.os.Errno { code: std.os.EINVAL },
+                Option.Some(at) => {
+                    let raw: str = provide { Arena } {
+                        let buf: [u8] = std.slice.new<u8>(at, 0);
+                        for i in 0..at {
+                            buf[i] = b.bytes[i]
+                        };
+                        try {
+                            std.bytes.to_str(buf)?
+                        } catch {
+                            std.Malformed { at: _ } => fail std.os.Errno { code: std.os.EINVAL },
+                        }
+                    };
+                    self_path_canonicalize(raw)
+                },
+            }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Whether a failed `fclonefileat` means this host or file system cannot clone a file, so the
+/// caller copies the bytes instead: a cross-device pair (`EXDEV`), a file system or kernel
+/// without cloning (`ENOTSUP`, `EINVAL`, `ENOSYS`), or a permission only the clone needs
+/// (`EACCES`, `EPERM`). `EEXIST`, `ENOSPC` and `EIO` are real failures, not fallbacks.
+/// Public, like `std.os.full_sync_unsupported`, so a test can read the rule the copy path spells.
+pub fn std.os.clone_unsupported(code: i32) -> bool {
+    code == std.os.EXDEV || code == std.os.ENOTSUP || code == std.os.EINVAL || code == std.os.ENOSYS || code == std.os.EACCES || code == std.os.EPERM
+}
+
+/// Whether a failed `copy_file_range` means the kernel cannot copy this pair, so the caller
+/// streams the bytes instead: a cross-device pair (`EXDEV`), a kernel or file system without
+/// the call (`ENOSYS`, `ENOTSUP`, `EINVAL`), or a seccomp/container sandbox blocking it
+/// (`EPERM`). Public for the same reason as `std.os.clone_unsupported`.
+pub fn std.os.copy_range_unsupported(code: i32) -> bool {
+    code == std.os.EXDEV || code == std.os.ENOSYS || code == std.os.ENOTSUP || code == std.os.EINVAL || code == std.os.EPERM
+}
+
+/// Whether a failed POSIX `renameat2(RENAME_NOREPLACE)` or `renameatx_np(RENAME_EXCL)` syscall
+/// means this kernel or file system lacks atomic no-replace rename, so
+/// `CopyOverwrite.FailIfExists` should fall back to `link`+`unlink`. `EEXIST`, `EXDEV`, `EPERM`,
+/// `ENOSPC`, `ENOENT`, and `EIO` are real failures, not fallbacks.
+priv fn rename_noreplace_unsupported(code: i32) -> bool {
+    code == std.os.ENOSYS || code == std.os.ENOTSUP || code == std.os.EINVAL
+        || (std.os.target() is .MacOs && code == std.rt.TH_EOPNOTSUPP)
+}
+
+/// Clones the file open as `src_fd` to the new path `dst_path` in one call on macOS
+/// (`fclonefileat`, which shares the bytes copy-on-write and copies the source's mode too).
+/// Answers `true` when the clone landed, and `false` when this host or file system cannot
+/// clone ([[std.os.clone_unsupported]]) so the caller copies the bytes; a real failure
+/// (`EEXIST`, `ENOSPC`, `EIO`) fails. Non-macOS targets (Linux, Windows, WASM) answer `false`
+/// at once without reaching the `@target(os = "macos")` symbol.
+pub fn std.os.clone_file_fd_to_path(src_fd: std.os.Fd, dst_path: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .MacOs {
+        let raw: i32 = src_fd.borrow().raw_fd();
+        loop {
+            let got: std.os.Attempt<bool> = try {
+                provide { std.sys.FsSys } {
+                    let rc: i32 = std.sys.FsSys.fclonefileat(raw, std.os.AT_FDCWD, dst_path, 0u32)?;
+                    std.os.Attempt.Done { value: rc == 0 }
+                }
+            } catch {
+                std.os.Errno { code } => if std.os.clone_unsupported(code) {
+                    std.os.Attempt.Done { value: false }
+                } else {
+                    std.os.interrupted(code)
+                },
+            };
+            if std.os.settle(got)? is Option.Some(value) { break value } else { continue }
+        }
+    } else {
+        false
+    }
+}
+
+/// Copies bytes from offset 0 in `src_fd` to offset 0 in `dst_fd` in the kernel
+/// (`copy_file_range`), answering the byte count, or `None` when the first call cannot copy this
+/// pair ([[std.os.copy_range_unsupported]]) or moves `0` bytes, so the caller streams the bytes
+/// instead. Neither descriptor's own offset moves; non-Linux targets answer `None` at once.
+pub fn std.os.copy_file_range_all(src_fd: std.os.Fd, dst_fd: std.os.Fd) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    if !std.os.linux() { return .None }
+    let raw_in = src_fd.borrow().raw_fd()
+    let raw_out = dst_fd.borrow().raw_fd()
+    let off_in: i64 = 0
+    let off_out: i64 = 0
+    let total: u64 = 0
+    loop {
+        let moved: Option<u64> = try {
+            .Some(copy_file_range_once(raw_in, mut off_in, raw_out, mut off_out, std.os.IO_MAX)?)
+        } catch {
+            std.os.Errno { code } => if total == 0 && std.os.copy_range_unsupported(code) {
+                .None
+            } else {
+                fail std.os.Errno { code }
+            },
+        }
+        let .Some(n) = moved else { break .None }
+        if n == 0 {
+            // A 0-byte first call cannot distinguish EOF from a virtual file reporting
+            // st_size == 0 (such as /proc or /sys); fall back to streaming via read/write.
+            break if total == 0 { .None } else { .Some(total) }
+        }
+        total += n
+    }
+}
+
+/// Linux `lseek(2)` `whence` values for sparse-file extent probing (`<unistd.h>` / `<linux/fs.h>`).
+priv const LINUX_SEEK_DATA: i32 = 3
+priv const LINUX_SEEK_HOLE: i32 = 4
+/// Linux `ENXIO` (`<asm-generic/errno-base.h>`): `SEEK_DATA` or `SEEK_HOLE` past the last data
+/// byte or past end of file.
+priv const LINUX_ENXIO: i32 = 6
+
+/// Outcome of one `lseek(SEEK_DATA)` or `lseek(SEEK_HOLE)` probe.
+@derive(Copy)
+priv enum SeekExtent {
+    At(u64),
+    End,
+    Unsupported,
+}
+
+/// Transfer mechanism for one data extent during a sparse copy.
+@derive(Copy)
+priv enum SparseSpanMode {
+    CopyFileRange,
+    PreadPwrite,
+}
+
+/// One `EINTR`-retrying Linux `copy_file_range(2)` call advancing `off_in` and `off_out`.
+priv fn copy_file_range_once(
+    raw_in: i32,
+    mut off_in: i64,
+    raw_out: i32,
+    mut off_out: i64,
+    len: u64,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.linux() {
+        loop {
+            let tried: std.os.Attempt<i64> = try {
+                .Done(provide { std.sys.FsSys } {
+                    std.sys.FsSys.copy_file_range(
+                        raw_in, mut off_in, raw_out, mut off_out, len, 0,
+                    )?
+                })
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            }
+            if std.os.settle(tried)? is .Some(n) { break n.to_u64() }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Returns `st`'s logical size on Linux when fewer 512-byte blocks are allocated than `st_size`
+/// requires, keeping dense and preallocated files on the zero-probe fast path.
+priv fn sparse_copy_size(st: std.sys.CStat) -> Option<u64> {
+    if !std.os.linux() { return .None }
+    let size_i = std.sys.stat_size(st)
+    let blocks_i = std.sys.stat_blocks(st)
+    if size_i <= 0 || blocks_i < 0 { return .None }
+    let size = size_i.to_u64()
+    let full_blocks = (size / 512) + (if size % 512 == 0 { 0 } else { 1 })
+    if blocks_i.to_u64() < full_blocks { .Some(size) } else { .None }
+}
+
+/// Probes `src_fd` with `LINUX_SEEK_DATA` or `LINUX_SEEK_HOLE` from `offset`, mapping `ENXIO` to
+/// `.End` and unsupported-seek errnos to `.Unsupported`.
+priv fn seek_sparse_extent(
+    src_fd: std.os.Fd,
+    offset: u64,
+    whence: i32,
+) -> SeekExtent needs { std.os.Libc } fails { std.sys.IoError } {
+    if offset > std.sys.MAX_FILE_LEN { return .End }
+    try {
+        .At(src_fd.lseek(offset.to_i64(), whence)?)
+    } catch {
+        std.os.Errno { code } => {
+            if code == LINUX_ENXIO {
+                .End
+            } else if code == std.os.EINVAL || code == std.os.ENOTSUP
+                || code == std.os.ENOSYS || code == std.os.ESPIPE {
+                .Unsupported
+            } else {
+                fail std.sys.io_of(code, "")
+            }
+        },
+    }
+}
+
+/// Copies `[start, end)` from `src_fd` to the same offset in non-`O_APPEND` `dst_fd`, returning
+/// the offset reached (less than `end` only on EOF). Uses `copy_file_range` until unsupported or
+/// a zero-byte return, then finishes with `pread` and `pwrite` through the shared `chunk` buffer.
+priv fn copy_sparse_span(
+    src_fd: std.os.Fd,
+    dst_fd: std.os.Fd,
+    start: u64,
+    end: u64,
+    mut mode: SparseSpanMode,
+    mut chunk: std.bytes.Bytes,
+) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let raw_in = src_fd.borrow().raw_fd()
+    let raw_out = dst_fd.borrow().raw_fd()
+    let at = start
+    if mode is .CopyFileRange {
+        while at < end {
+            let rem = end - at
+            let want = if rem > std.os.IO_MAX { std.os.IO_MAX } else { rem }
+            let off_in = at.to_i64()
+            let off_out = at.to_i64()
+            let moved: Option<u64> = try {
+                .Some(copy_file_range_once(raw_in, mut off_in, raw_out, mut off_out, want)?)
+            } catch {
+                std.os.Errno { code } => if std.os.copy_range_unsupported(code) {
+                    .None
+                } else {
+                    fail std.sys.io_of(code, "")
+                },
+            }
+            if moved is .Some(n) && n > 0 {
+                at += n
+            } else {
+                mode = .PreadPwrite
+                break
+            }
+        }
+    }
+    while at < end {
+        let rem = end - at
+        let want = if rem > std.sys.COPY_CHUNK { std.sys.COPY_CHUNK } else { rem }
+        chunk.clear()
+        let got = try {
+            chunk.read_at(raw_in, at, want)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+        if got == 0 { break }
+        let _ = write_at_host(dst_fd.borrow(), at, chunk.view_of(), false)?
+        at += got
+        if got < want { break }
+    }
+    at
+}
+
+/// Reads `src_fd`'s current logical size, clamping non-positive `st_size` to 0.
+priv fn sparse_stat_len(src_fd: std.os.Fd) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let cur_i = try {
+        std.sys.stat_size(src_fd.fstat()?)
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+    if cur_i > 0 { cur_i.to_u64() } else { 0 }
+}
+
+/// Copies a possibly sparse Linux regular file of initial length `size` from `src_fd` into an
+/// empty, non-`O_APPEND` `dst_fd`, preserving holes via `SEEK_DATA`/`SEEK_HOLE`. Returns `None`
+/// with `dst_fd` untouched and `src_fd` rewound to 0 when the source has no holes or lacks extent
+/// seeking before any byte is written.
+priv fn copy_sparse_fd(
+    src_fd: std.os.Fd,
+    mut dst_fd: std.os.Fd,
+    size: u64,
+) -> Option<u64> needs { std.os.Libc } fails { std.sys.IoError } {
+    if !std.os.linux() { return .None }
+    let cursor: u64 = 0
+    let written_end: u64 = 0
+    let tail_limit = size
+    let mode = SparseSpanMode.CopyFileRange
+    let chunk = std.bytes.Bytes.new()
+    let dense_from = Option<u64>.None
+    let seeked = false
+    loop {
+        let extent = seek_sparse_extent(src_fd, cursor, LINUX_SEEK_DATA)?
+        if extent is .End {
+            // Re-probe once after fstat to close one O_TRUNC + rewrite; two or more cycles
+            // alternating across all four syscalls remain an lseek(2) ENXIO limit without FICLONE.
+            let cur = sparse_stat_len(src_fd)?
+            if cur <= written_end {
+                tail_limit = written_end
+                break
+            }
+            extent = seek_sparse_extent(src_fd, cursor, LINUX_SEEK_DATA)?
+            if extent is .End && cur < tail_limit { tail_limit = cur }
+        }
+        let data_start = match extent {
+            .At(pos) => {
+                seeked = true
+                pos
+            },
+            .End => break,
+            .Unsupported => {
+                dense_from = .Some(cursor)
+                break
+            },
+        }
+        if data_start < cursor {
+            dense_from = .Some(cursor)
+            break
+        }
+        if data_start >= size { break }
+        let hole_start = match seek_sparse_extent(src_fd, data_start, LINUX_SEEK_HOLE)? {
+            .At(pos) => pos,
+            .End => size,
+            .Unsupported => {
+                dense_from = .Some(data_start)
+                break
+            },
+        }
+        if cursor == 0 && data_start == 0 && hole_start >= size {
+            // One extent covers the whole file (e.g. compressed data, a growing file, or a
+            // virtual file with st_blocks == 0); defer to the dense path to avoid clipping.
+            dense_from = .Some(0)
+            break
+        }
+        let span_end = if hole_start < size { hole_start } else { size }
+        if span_end <= data_start {
+            dense_from = .Some(data_start)
+            break
+        }
+        let copied_end = copy_sparse_span(
+            src_fd, dst_fd, data_start, span_end, mut mode, mut chunk,
+        )?
+        if copied_end == data_start {
+            tail_limit = data_start
+            break
+        }
+        if copied_end > written_end { written_end = copied_end }
+        if copied_end < span_end { return .Some(written_end) }
+        if span_end >= size { break }
+        cursor = span_end
+    }
+    if dense_from is .Some(from) {
+        if written_end == 0 {
+            if seeked {
+                try {
+                    let _ = src_fd.lseek(0, std.os.SEEK_SET)?
+                } catch {
+                    std.os.Errno { code } => fail std.sys.io_of(code, ""),
+                }
+            }
+            return .None
+        }
+        let tail_end = copy_sparse_span(src_fd, dst_fd, from, size, mut mode, mut chunk)?
+        if tail_end > from {
+            return .Some(if tail_end > written_end { tail_end } else { written_end })
+        }
+        tail_limit = from
+    }
+    if written_end < tail_limit {
+        // Re-check size before extending a trailing hole so concurrent truncation is not padded.
+        let cur = sparse_stat_len(src_fd)?
+        let final_end = if cur < tail_limit { cur } else { tail_limit }
+        if final_end > written_end {
+            try {
+                std.os.ftruncate(mut dst_fd, final_end)?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+            written_end = final_end
+        }
+    }
+    .Some(written_end)
+}

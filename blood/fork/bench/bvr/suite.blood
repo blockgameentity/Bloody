@@ -1,0 +1,1433 @@
+/// bench/bvr/suite.blood — 41-workload pure-Blood checksum-gated comparison suite.
+///
+/// One machine-readable line per row:
+///   ROW <name> <checksum> <ns> <insts> <heap_bytes> <buf_copies> <peak_rss>
+/// By default spawns one isolated child process per row (`--only <name>`) so `peak_rss` reports
+/// each row's true uncontaminated `ru_maxrss`. Pass `--in-process` to run all rows in one process
+/// with marginal per-row `ru_maxrss` delta reporting.
+///
+/// Checksum gate: a row passes only when all five samples agree and equal that row's golden value
+/// in `bench/bvr/sums.tsv` (`BVR_SUMS` overrides the path). A disagreement, a mismatch, or a
+/// missing or duplicated golden row explains the failure on stderr and exits 1 (`--only` and
+/// `--in-process` still print the failing row's measured `ROW` line; the isolated parent stops at
+/// the first failing row and forwards its stderr).
+namespace bench.bvr.suite;
+
+/// Words summed by vec_sum_i64.
+pub const N_VEC: u64 = 4000000;
+/// Decimal strings formatted and parsed by the two number rows.
+pub const N_NUM: u64 = 200000;
+/// std.Map<u64, u64> keys inserted, then looked up.
+pub const N_MAP: u64 = 200000;
+/// Short str keys inserted into std.Map<str, u64>.
+pub const N_STR: u64 = 100000;
+/// Distinct strings interned.
+pub const N_INTERN: u64 = 100000;
+/// Arena nodes allocated.
+pub const N_ARENA: u64 = 20000;
+/// Bytes compared by bytes_eq.
+pub const N_EQ: u64 = 8388608;
+/// Bytes behind the line-splitting text.
+pub const N_TEXT: u64 = 4194304;
+/// Bytes hashed by BLAKE3.
+pub const N_HASH: u64 = 16777216;
+/// Bytes hex-encoded, then decoded.
+pub const N_HEX: u64 = 2097152;
+/// Bits in each bitset.
+pub const N_BITS: u64 = 10000000;
+/// JSON objects parsed.
+pub const N_JSON: u64 = 20000;
+/// Lines in each side of the diff.
+pub const N_DIFF: u64 = 10000;
+
+/// Sizes for the 10 std_speed rows.
+pub const N_STD_STR_PUSH: u64 = 1000000;
+pub const N_STD_MAP_COUNT_WORDS: u64 = 2000000;
+pub const N_STD_VEC_SORT_STR: u64 = 51200;
+pub const N_STD_STR_JOIN: u64 = 200000;
+pub const N_STD_VEC_SORT_U64: u64 = 262144;
+pub const N_STD_BYTES_PUSH: u64 = 4000000;
+pub const N_STD_MAP_INSERT_U64: u64 = 4194304;
+pub const N_STD_VEC_INDEX_WRITE: u64 = 4000000;
+pub const N_STD_VEC_PUSH_POP: u64 = 4000000;
+pub const N_STD_VEC_PUSH: u64 = 4000000;
+
+/// Sizes for the 4 classic compute rows.
+pub const N_HEAPSORT: u64 = 1048576;
+pub const N_NBODY: u64 = 2000000;
+pub const N_PARTICLES: u64 = 4096;
+pub const STEPS_PARTICLES: u64 = 20000;
+pub const N_HASHMAP: u64 = 262144;
+
+/// Splitmix64 finalizer shared with the Rust reference twin.
+@inline
+@overflow(wrap)
+pub fn mix(x0: u64) -> u64 {
+    let x: u64 = x0;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111eb;
+    x ^ (x >> 31)
+}
+
+/// FNV-1a prime fold combiner.
+@overflow(wrap)
+pub fn fold(acc: u64, x: u64) -> u64 {
+    (acc ^ x) * 0x100000001b3
+}
+
+/// Order-sensitive word absorb for full 64-bit values. Unlike `fold` alone, whose odd multiply
+/// carries a flipped bit 63 only into bit 63 (so two such errors cancel), the splitmix finalizer
+/// spreads every input bit across the whole state.
+priv fn absorb(acc: u64, x: u64) -> u64 {
+    mix(fold(acc, x))
+}
+
+/// Prevents LLVM from constant-folding a size or discarding a checksum.
+@overflow(wrap)
+priv fn opaque(x: u64) -> u64 {
+    x + (std.perf.now_ns() >> 63)
+}
+
+/// A row's checksum, median nanoseconds, median retired user instructions, and memory telemetry.
+pub struct Timing {
+    ck: u64,
+    /// Whether all five samples returned the same checksum.
+    ck_ok: bool,
+    ns: u64,
+    insts: u64,
+    heap_bytes: u64,
+    buf_copies: u64,
+    peak_rss: u64,
+}
+
+/// Median of a 5-element sample vector.
+priv fn median5_vec(mut xs: std.Vec<u64>) -> u64 {
+    xs.sort_u64();
+    xs[2]
+}
+
+priv fn sat_diff(after: u64, before: u64) -> u64 {
+    if after >= before { after - before } else { 0u64 }
+}
+
+priv fn finish_med5(cks: std.Vec<u64>, mut ns: std.Vec<u64>, mut insts: std.Vec<u64>, mut hb: std.Vec<u64>, mut bc: std.Vec<u64>) -> Timing {
+    let ck_ok: bool = cks[0] == cks[1] && cks[1] == cks[2] && cks[2] == cks[3] && cks[3] == cks[4];
+    let ck: u64 = if ck_ok { cks[4] } else { 0u64 };
+    Timing {
+        ck,
+        ck_ok,
+        ns: median5_vec(mut ns),
+        insts: median5_vec(mut insts),
+        heap_bytes: median5_vec(mut hb),
+        buf_copies: median5_vec(mut bc),
+        peak_rss: std.perf.peak_rss_bytes() ?? 0u64,
+    }
+}
+
+/// Five timed runs with simultaneous wall-clock and hardware instruction counters.
+/// Pre-allocated vectors and heap/copy counter reads sit strictly outside the timed window.
+pub fn med5(ic: std.perf.InstCounter, f: || -> u64) -> Timing {
+    let cks: std.Vec<u64> = std.Vec.with_capacity<u64>(5u64);
+    let ns: std.Vec<u64> = std.Vec.with_capacity<u64>(5u64);
+    let insts: std.Vec<u64> = std.Vec.with_capacity<u64>(5u64);
+    let hb: std.Vec<u64> = std.Vec.with_capacity<u64>(5u64);
+    let bc: std.Vec<u64> = std.Vec.with_capacity<u64>(5u64);
+    for _r: u64 in 0..5u64 {
+        let h0: u64 = std.perf.heap_bytes();
+        let b0: u64 = std.perf.buffer_copies();
+        let t0: u64 = std.perf.now_ns();
+        let i0: u64 = ic.read();
+        let c: u64 = f();
+        let j0: u64 = ic.read();
+        let t1: u64 = std.perf.now_ns();
+        let ha: u64 = std.perf.heap_bytes();
+        let ba: u64 = std.perf.buffer_copies();
+        cks.push(c);
+        ns.push(sat_diff(t1, t0));
+        insts.push(sat_diff(j0, i0));
+        hb.push(sat_diff(ha, h0));
+        bc.push(sat_diff(ba, b0));
+    };
+    finish_med5(cks, mut ns, mut insts, mut hb, mut bc)
+}
+
+/// Five timed runs for the map lookup row (std.Map cannot ride a closure capture).
+pub fn med5_map(ic: std.perf.InstCounter, m: view std.Map<u64, u64>, n: u64) -> Timing {
+    let cks: std.Vec<u64> = std.Vec.with_capacity<u64>(5u64);
+    let ns: std.Vec<u64> = std.Vec.with_capacity<u64>(5u64);
+    let insts: std.Vec<u64> = std.Vec.with_capacity<u64>(5u64);
+    let hb: std.Vec<u64> = std.Vec.with_capacity<u64>(5u64);
+    let bc: std.Vec<u64> = std.Vec.with_capacity<u64>(5u64);
+    for _r: u64 in 0..5u64 {
+        let h0: u64 = std.perf.heap_bytes();
+        let b0: u64 = std.perf.buffer_copies();
+        let t0: u64 = std.perf.now_ns();
+        let i0: u64 = ic.read();
+        let c: u64 = row_map_u64(m, n);
+        let j0: u64 = ic.read();
+        let t1: u64 = std.perf.now_ns();
+        let ha: u64 = std.perf.heap_bytes();
+        let ba: u64 = std.perf.buffer_copies();
+        cks.push(c);
+        ns.push(sat_diff(t1, t0));
+        insts.push(sat_diff(j0, i0));
+        hb.push(sat_diff(ha, h0));
+        bc.push(sat_diff(ba, b0));
+    };
+    finish_med5(cks, mut ns, mut insts, mut hb, mut bc)
+}
+
+/// The golden checksum for `name` in `sums.tsv` (`BVR_SUMS` overrides the repo-relative path).
+/// `None` when the file is unreadable, or the row is missing, duplicated, or not a decimal `u64`.
+priv fn golden(name: str) -> std.Option<u64> needs { std.sys.Env, std.sys.Fs } {
+    let path: str = match std.sys.Env.var("BVR_SUMS") {
+        std.Option.Some { value } => value,
+        std.Option.None {} => "bench/bvr/sums.tsv",
+    };
+    let bytes: std.Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return std.Option.None };
+    let text: str = std.text.from_utf8_lossy(bytes.view_of());
+    let found: std.Option<u64> = std.Option.None;
+    let at: u64 = 0;
+    while at < text.len {
+        let end: u64 = try { std.text.find_from(text, "\n", at)? } catch { std.NotFound { .. } => text.len };
+        let line: str = text[at..end].clone();
+        let tab: u64 = try { std.text.find_from(line, "\t", 0)? } catch { std.NotFound { .. } => line.len };
+        if tab < line.len {
+            let key: str = line[0..tab].clone();
+            if key == name {
+                if found is std.Option.Some { return std.Option.None };
+                let digits: str = line[tab + 1..line.len].clone();
+                let v: u64 = try { std.text.parse_u64(digits)? } catch { _ => return std.Option.None };
+                found = std.Option.Some { value: v }
+            }
+        };
+        at = end + 1
+    };
+    found
+}
+
+/// Prints one machine-readable ROW line:
+/// ROW <name> <checksum> <ns> <insts> <heap_bytes> <buf_copies> <peak_rss>.
+/// Subtracts `rss_base` (`0` in isolated subprocess mode; pre-row high-water mark in `--in-process`).
+/// Then gates the checksum (five samples agree and equal the golden); returns whether the row passed.
+pub fn report(name: str, t: Timing, rss_base: u64) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let out: str = "ROW ";
+    out.push(name);
+    out.push(" ");
+    out.push_u64(t.ck);
+    out.push(" ");
+    out.push_u64(t.ns);
+    out.push(" ");
+    out.push_u64(t.insts);
+    out.push(" ");
+    out.push_u64(t.heap_bytes);
+    out.push(" ");
+    out.push_u64(t.buf_copies);
+    out.push(" ");
+    out.push_u64(sat_diff(t.peak_rss, rss_base));
+    out.push("\n");
+    let _ = try {
+        std.os.print(out)?;
+        true
+    } catch {
+        _ => false
+    };
+    if !t.ck_ok {
+        eprint_line("bvr: row $name returned different checksums across its five samples\n");
+        return false
+    };
+    match golden(name) {
+        std.Option.Some { value } => {
+            if value == t.ck {
+                true
+            } else {
+                let msg: str = "bvr: row $name checksum ";
+                msg.push_u64(t.ck);
+                msg.push(" does not match golden ");
+                msg.push_u64(value);
+                msg.push(" in sums.tsv\n");
+                eprint_line(msg);
+                false
+            }
+        }
+        std.Option.None {} => {
+            eprint_line("bvr: row $name has no unique golden checksum in sums.tsv (run from the repo root or set BVR_SUMS)\n");
+            false
+        }
+    }
+}
+
+/// len bytes from the shared splitmix64 finalizer.
+pub fn gen_bytes(len: u64) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len);
+    for i: u64 in 0..len {
+        b.push_byte((mix(i) & 255).to_u8())
+    }
+    b
+}
+
+/// len bytes of a..p with a newline every 20 to 83 bytes, from Knuth's MMIX LCG.
+@overflow(wrap)
+pub fn gen_text(len: u64) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len);
+    let x: u64 = 12345;
+    let line: u64 = 0;
+    for i: u64 in 0..len {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        if line == 0 {
+            b.push_byte(10u8);
+            line = 20 + (x >> 58)
+        } else {
+            b.push_byte((97 + (x >> 60)).to_u8());
+            line = line - 1
+        }
+    }
+    b
+}
+
+/// Ten to the power `d` for `d <= 19` (10^19 still fits a `u64`).
+@overflow(wrap)
+priv fn pow10_u64(d: u64) -> u64 {
+    let p: u64 = 1u64;
+    for _k: u64 in 0..d {
+        p = p * 10u64
+    };
+    p
+}
+
+/// n decimal renderings of the shared stream: one 1..19-digit value per digit count, matching
+/// the Rust twins' `gen_decimals` byte for byte.
+pub fn gen_decimals(n: u64) -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec<str>.new();
+    for i: u64 in 0..n {
+        let d: u64 = 1u64 + (mix(i ^ 0x9e3779b97f4a7c15u64) % 19u64);
+        let lo: u64 = if d == 1u64 { 1u64 } else { pow10_u64(d - 1u64) };
+        let span: u64 = pow10_u64(d) - lo;
+        let v: u64 = lo + (mix(i) % span);
+        let s: str = "";
+        s.push_u64(v);
+        out.push(s)
+    }
+    out
+}
+
+/// Unsigned words summed by vec_sum_i64 and formatted by u64_to_str.
+pub fn gen_words(n: u64) -> std.Vec<u64> {
+    let out: std.Vec<u64> = std.Vec<u64>.new();
+    for i: u64 in 0..n {
+        out.push(mix(i))
+    }
+    out
+}
+
+/// n short unique string keys: k0, k1, ...
+pub fn gen_keys(n: u64) -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec<str>.new();
+    for i: u64 in 0..n {
+        let s: str = "k";
+        s.push_u64(i);
+        out.push(s)
+    }
+    out
+}
+
+/// n objects of four fields, four value kinds.
+pub fn gen_json(n: u64) -> std.bytes.Bytes {
+    let t: std.bytes.Bytes = std.bytes.Bytes.new();
+    t.push_str("[");
+    for i: u64 in 0..n {
+        if i > 0 {
+            t.push_str(",")
+        };
+        t.push_str("{\"id\":");
+        t.push_u64(mix(i) % 1000000);
+        t.push_str(",\"name\":\"user");
+        t.push_u64(mix(i + 1) % 10000);
+        t.push_str("\",\"ok\":");
+        if mix(i + 2) & 1 == 0 {
+            t.push_str("true")
+        } else {
+            t.push_str("false")
+        };
+        t.push_str(",\"v\":");
+        t.push_u64(mix(i + 3) % 100000000);
+        t.push_str("}")
+    }
+    t.push_str("]");
+    t
+}
+
+/// Two texts of n lines: b changes every twentieth line and adds one.
+pub struct Two {
+    a: std.bytes.Bytes,
+    b: std.bytes.Bytes,
+}
+
+pub fn gen_diff(n: u64) -> Two {
+    let before: std.bytes.Bytes = std.bytes.Bytes.new();
+    let after: std.bytes.Bytes = std.bytes.Bytes.new();
+    for i: u64 in 0..n {
+        before.push_str("line ");
+        before.push_u64(i);
+        before.push_byte(10u8);
+        after.push_str("line ");
+        after.push_u64(i);
+        if i % 20 == 0 {
+            after.push_str(" changed")
+        };
+        after.push_byte(10u8)
+    }
+    after.push_str("extra tail\n");
+    Two { a: before, b: after }
+}
+
+
+@overflow(wrap)
+pub fn row_vec_sum(data: [u64], n: u64) -> u64 {
+    let s: u64 = 0;
+    for i: u64 in 0..n {
+        s = s + data[i]
+    }
+    s
+}
+
+@overflow(wrap)
+pub fn row_bytes_eq(a: [u8], b: [u8]) -> u64 {
+    if std.bytes.eq(a, b) {
+        fold(1, a.len)
+    } else {
+        0
+    }
+}
+
+@overflow(wrap)
+pub fn row_lines(src: [u8]) -> u64 {
+    let lens: std.Vec<u64> = std.Vec.new();
+    let at: u64 = 0;
+    while at < src.len {
+        let start: u64 = at;
+        let end: u64 = std.bytes.next_line(src, mut at);
+        lens.push(end - start)
+    };
+    let acc: u64 = lens.len();
+    for i: u64 in 0..lens.len() {
+        acc = fold(acc, lens[i])
+    }
+    acc
+}
+
+@overflow(wrap)
+pub fn row_u64_to_str(vals: [u64]) -> u64 {
+    let acc: u64 = 0;
+    for i: u64 in 0..vals.len {
+        let s: str = "";
+        s.push_u64(vals[i]);
+        acc = fold(acc, s.len);
+        let n: u64 = s.len;
+        if n > 0 {
+            let first: u8 = s.byte(0);
+            let last: u8 = s.byte(n - 1);
+            acc = fold(acc, first.to_u64() + last.to_u64())
+        }
+    }
+    acc
+}
+
+@overflow(wrap)
+pub fn row_str_to_u64(strs: [str]) -> u64 {
+    let s: u64 = 0;
+    for i: u64 in 0..strs.len {
+        let v: u64 = try { std.num.parse_u64(strs[i])? } catch { _ => 0 };
+        s = s + v
+    }
+    s
+}
+
+@overflow(wrap)
+pub fn row_hex_encode(raw: [u8]) -> u64 {
+    let h: str = std.enc.hex_str(raw);
+    let acc: u64 = h.len;
+    let i: u64 = 0;
+    while i < h.len {
+        acc = fold(acc, h.byte(i).to_u64());
+        i = i + 97
+    };
+    acc
+}
+
+@overflow(wrap)
+pub fn row_hex_decode(hexs: str) -> u64 {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new();
+    let n: u64 = try { b.push_hex_decoded(hexs)? } catch { std.Malformed { .. } => 0 };
+    let out: [u8] = b.view_of();
+    let s: u64 = n;
+    for j: u64 in 0..out.len {
+        s = s + out[j].to_u64()
+    };
+    s
+}
+
+@overflow(wrap)
+pub fn json_fold(acc0: u64, v: std.json.Value) -> u64 {
+    let acc: u64 = acc0;
+    match v {
+        std.json.Value.Null => {
+            acc = fold(acc, 0x11)
+        },
+        std.json.Value.Bool { value } => {
+            acc = fold(acc, if value { 0x22 } else { 0x33 })
+        },
+        std.json.Value.Number { value } => {
+            acc = fold(acc, 0x44 + value.text.len)
+        },
+        std.json.Value.Str { value } => {
+            acc = fold(acc, 0x55 + value.len)
+        },
+        std.json.Value.List { items } => {
+            acc = fold(acc, 0x66 + items.len());
+            for i: u64 in 0..items.len() {
+                acc = json_fold(acc, items[i])
+            }
+        },
+        std.json.Value.Object { keys, values } => {
+            acc = fold(acc, 0x77 + keys.len());
+            for i: u64 in 0..keys.len() {
+                acc = fold(acc, 0x88 + keys[i].len);
+                acc = json_fold(acc, values[i])
+            }
+        },
+    }
+    acc
+}
+
+@overflow(wrap)
+pub fn row_json(text: [u8]) -> u64 {
+    let v: std.json.Value = try { std.json.decode_bytes<std.json.Value>(text)? } catch { _ => std.json.Value.Null };
+    json_fold(0, v)
+}
+
+@overflow(wrap)
+pub fn row_blake3(raw: [u8]) -> u64 {
+    let d: [u8; 32] = std.hash.blake3(raw);
+    let s: u64 = 0;
+    for i: u64 in 0..32 {
+        s = s * 257 + d[i].to_u64()
+    }
+    s
+}
+
+@derive(Copy)
+pub struct Node {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+@derive(std.Eq, std.Hash, std.Show)
+pub struct NodeId {
+    priv raw: u32,
+}
+
+impl std.arena.Ordinal for NodeId {
+    fn of(value: u64) -> Self {
+        NodeId { raw: std.arena.narrow_u32(value) }
+    }
+    fn index(id: Self) -> u64 {
+        id.raw.to_u64()
+    }
+}
+
+@overflow(wrap)
+pub fn row_arena(n: u64) -> u64 {
+    let ar: std.arena.Arena<NodeId, Node> = std.arena.Arena.with_capacity<NodeId, Node>(n);
+    let last: u64 = 0;
+    for i: u64 in 0..n {
+        let id: NodeId = ar.alloc(Node { a: i, b: mix(i), c: i + 1, d: mix(i + 1) });
+        last = std.arena.Ordinal.index(id)
+    }
+    // Read every stored node back so each field of each allocation reaches the checksum.
+    let h: u64 = fold(last, ar.len());
+    for j: u64 in 0..ar.len() {
+        let nd: Node = ar.at(std.arena.Ordinal.of(j));
+        h = absorb(absorb(absorb(absorb(h, nd.a), nd.b), nd.c), nd.d)
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn row_interner(keys: [str]) -> u64 {
+    let m: std.Map<str, ()> = std.Map.with_capacity<str, ()>(keys.len);
+    let s: u64 = 0;
+    for i: u64 in 0..keys.len {
+        s = s + m.put(keys[i].clone(), ())
+    };
+    fold(s, m.len())
+}
+
+@overflow(wrap)
+pub fn row_bitset_and(a: [u64], b: [u64]) -> u64 {
+    let n: u64 = if a.len < b.len { a.len } else { b.len };
+    let c: std.Vec<u64> = std.Vec.filled<u64>(n, 0);
+    let cs: [u64] = c.items.slice_mut(0, n);
+    for i: u64 in 0..n {
+        cs[i] = a[i] & b[i]
+    };
+    let ones: u64 = 0;
+    for i: u64 in 0..n {
+        ones = ones + std.u64.popcount(cs[i])
+    };
+    ones
+}
+
+@overflow(wrap)
+pub fn row_map_u64(m: view std.Map<u64, u64>, n: u64) -> u64 {
+    let s: u64 = 0;
+    for i: u64 in 0..n {
+        let v: u64 = try { m.get(i)? } catch { _ => 0 };
+        s = s + v
+    }
+    s
+}
+
+@overflow(wrap)
+pub fn row_map_str(keys: [str]) -> u64 {
+    let m: std.Map<str, u64> = std.Map.with_capacity<str, u64>(keys.len);
+    for i: u64 in 0..keys.len {
+        m.insert(keys[i].clone(), i)
+    }
+    // Walk the stored entries in insertion order: every key byte, key length and value is folded.
+    let ks: [str] = m.keys_view();
+    let vs: [u64] = m.values_view();
+    let h: u64 = fold(m.len(), keys[0].len);
+    for j: u64 in 0..ks.len {
+        for bi: u64 in 0..ks[j].len {
+            h = fold(h, ks[j].byte(bi).to_u64())
+        };
+        h = absorb(absorb(h, ks[j].len), vs[j])
+    }
+    // Look every 8th key back up through the hash index, so an insert that only appends entries
+    // without indexing them cannot pass.
+    for j: u64 in 0..(keys.len + 7) / 8 {
+        let idx: u64 = j * 8;
+        let v: u64 = try { m.get_str(keys[idx])? } catch { _ => std.u64.MAX };
+        h = absorb(h, v ^ idx)
+    }
+    h
+}
+
+pub struct Marks {
+    deleted: std.Vec<bool>,
+    inserted: std.Vec<bool>,
+}
+
+pub struct Lines {
+    starts: std.Vec<u64>,
+    ends: std.Vec<u64>,
+}
+
+pub fn split_lines(src: [u8]) -> Lines {
+    let starts: std.Vec<u64> = std.Vec.new();
+    let ends: std.Vec<u64> = std.Vec.new();
+    let at: u64 = 0;
+    while at < src.len {
+        let start: u64 = at;
+        let end: u64 = std.bytes.next_line(src, mut at);
+        starts.push(start);
+        ends.push(end)
+    };
+    Lines { starts: starts, ends: ends }
+}
+
+@overflow(wrap)
+pub fn myers(a: [u8], la: Lines, b: [u8], lb: Lines) -> Marks {
+    let n: i64 = la.starts.len().to_i64();
+    let m: i64 = lb.starts.len().to_i64();
+    let max: u64 = (n + m).to_u64();
+    let off: i64 = max.to_i64() + 1;
+    let total: u64 = 2 * max + 3;
+    let v: std.Vec<i32> = std.Vec.filled<i32>(total, 0i32);
+    let windows: std.Vec<std.Vec<i32>> = std.Vec.new();
+    let found: bool = false;
+    let d: i64 = 0;
+    while !found {
+        let w: std.Vec<i32> = std.Vec.with_capacity<i32>((2 * d + 3).to_u64());
+        let kk: i64 = -(d + 1);
+        while kk <= d + 1 {
+            w.push(v[(off + kk).to_u64()]);
+            kk = kk + 1
+        };
+        windows.push(w);
+        let k: i64 = -d;
+        while k <= d && !found {
+            let x: i64 = if k == -d || (k != d && v[(off + k - 1).to_u64()] < v[(off + k + 1).to_u64()]) {
+                v[(off + k + 1).to_u64()].to_i64()
+            } else {
+                v[(off + k - 1).to_u64()].to_i64() + 1
+            };
+            let y: i64 = x - k;
+            while x < n && y < m && line_eq(a, la, x.to_u64(), b, lb, y.to_u64()) {
+                x = x + 1;
+                y = y + 1
+            };
+            v[(off + k).to_u64()] = x.to_i32();
+            if x >= n && y >= m {
+                found = true
+            };
+            k = k + 2
+        };
+        d = d + 1
+    };
+    let deleted: std.Vec<bool> = std.Vec.filled<bool>(la.starts.len(), false);
+    let inserted: std.Vec<bool> = std.Vec.filled<bool>(lb.starts.len(), false);
+    let x: i64 = n;
+    let y: i64 = m;
+    let d: i64 = windows.len().to_i64() - 1;
+    while d >= 0 {
+        let w: std.Vec<i32> = windows[d.to_u64()];
+        let base: i64 = d + 1;
+        let k: i64 = x - y;
+        let prev_k: i64 = if k == -d
+            || (k != d && w[(base + k - 1).to_u64()] < w[(base + k + 1).to_u64()])
+        {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x: i64 = w[(base + prev_k).to_u64()].to_i64();
+        let prev_y: i64 = prev_x - prev_k;
+        while x > prev_x && y > prev_y {
+            x = x - 1;
+            y = y - 1
+        };
+        if d > 0 {
+            if x == prev_x {
+                inserted[(y - 1).to_u64()] = true;
+                y = y - 1
+            } else {
+                deleted[(x - 1).to_u64()] = true;
+                x = x - 1
+            }
+        };
+        d = d - 1
+    };
+    Marks { deleted: deleted, inserted: inserted }
+}
+
+@overflow(wrap)
+pub fn line_eq(a: [u8], la: Lines, i: u64, b: [u8], lb: Lines, j: u64) -> bool {
+    let alen: u64 = la.ends[i] - la.starts[i];
+    let blen: u64 = lb.ends[j] - lb.starts[j];
+    if alen != blen {
+        false
+    } else {
+        std.bytes.eq(a[la.starts[i]..la.ends[i]], b[lb.starts[j]..lb.ends[j]])
+    }
+}
+
+@overflow(wrap)
+pub fn row_diff(before: [u8], after: [u8]) -> u64 {
+    let la: Lines = split_lines(before);
+    let lb: Lines = split_lines(after);
+    let marks: Marks = myers(before, la, after, lb);
+    let adds: u64 = 0;
+    let dels: u64 = 0;
+    let alen: u64 = 0;
+    let dlen: u64 = 0;
+    for i: u64 in 0..la.starts.len() {
+        if marks.deleted[i] {
+            dels = dels + 1;
+            dlen = dlen + (la.ends[i] - la.starts[i]) + 1
+        }
+    };
+    for j: u64 in 0..lb.starts.len() {
+        if marks.inserted[j] {
+            adds = adds + 1;
+            alen = alen + (lb.ends[j] - lb.starts[j]) + 1
+        }
+    };
+    fold(fold(fold(adds, dels), alen), dlen)
+}
+
+
+pub fn row_std_str_push(n: u64) -> u64 {
+    let s: str = "";
+    let sum: u64 = 0;
+    for i: u64 in 0..n {
+        s.push("abcdefgh");
+        if s.len == 4096 {
+            sum = sum.wrapping_add(s.byte(i & 4095).to_u64());
+            s.clear()
+        }
+    };
+    sum ^ s.len
+}
+
+pub fn row_std_map_count_words(n: u64) -> u64 {
+    let words: std.Vec<str> = std.Vec.new();
+    for i: u64 in 0..256 {
+        let w: str = "word";
+        w.push_u64(i + 100);
+        words.push(w)
+    };
+    let wv: [str] = words.view_of();
+    let m: std.Map<str, u64> = std.Map.new<str, u64>();
+    for i: u64 in 0..n {
+        let idx: u64 = (i * 7) & 255;
+        let slot: u64 = m.ensure_str(wv[idx], 0);
+        m.with_value_mut(slot, |mut c: u64| { c = c + 1 })
+    };
+    let c3: u64 = try { m.get(wv[3])? } catch { _ => 0 };
+    m.len() ^ c3
+}
+
+pub fn row_std_vec_sort_str(n: u64) -> u64 {
+    let base: std.Vec<str> = std.Vec.new();
+    for i: u64 in 0..256 {
+        let k: str = "key_";
+        k.push_u64((i * 2654435761) % 1000003 + 1000000);
+        base.push(k)
+    };
+    let sum: u64 = 0;
+    for p: u64 in 0..n / 256 {
+        let v: std.Vec<str> = base.clone();
+        v.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) });
+        let word: u64 = 0;
+        for i: u64 in 0..256 {
+            let s_len: u64 = v[i].len;
+            for bi: u64 in 0..s_len {
+                word = word.wrapping_mul(31).wrapping_add(v[i].byte(bi).to_u64())
+            };
+            if i < 255 && v[i].cmp(v[i + 1]) is std.Ordering.Greater {
+                word = word.wrapping_add(i + 1)
+            }
+        };
+        sum = sum.wrapping_add(word)
+    };
+    sum
+}
+
+/// Every joined string's length and every byte reach an order-sensitive FNV fold, so an empty,
+/// truncated or reordered join changes the checksum. The separator cycles through 64 values
+/// (`,0` .. `,63`), so one cached join cannot answer every iteration.
+pub fn row_std_str_join(n: u64) -> u64 {
+    let parts: std.Vec<str> = std.Vec.new();
+    for i: u64 in 0..8 {
+        let p: str = "part";
+        p.push_u64(i);
+        parts.push(p)
+    };
+    let seps: std.Vec<str> = std.Vec.new();
+    for k: u64 in 0..64 {
+        let sp: str = ",";
+        sp.push_u64(k);
+        seps.push(sp)
+    };
+    let h: u64 = 0xcbf29ce484222325;
+    for i: u64 in 0..n {
+        let joined: str = std.text.join(parts, seps[i & 63]);
+        h = fold(h, joined.len ^ i);
+        for bi: u64 in 0..joined.len {
+            h = fold(h, joined.byte(bi).to_u64())
+        }
+    };
+    h
+}
+
+pub fn row_std_vec_sort_u64(n: u64) -> u64 {
+    let sum: u64 = 0;
+    for p: u64 in 0..n / 4096 {
+        let v: std.Vec<u64> = std.Vec.with_capacity<u64>(4096);
+        for i: u64 in 0..4096 {
+            v.push(mix((p << 12) | i))
+        };
+        v.sort_u64();
+        let word: u64 = 0;
+        for i: u64 in 0..4095 {
+            word = word.wrapping_mul(31).wrapping_add(v[i]);
+            if v[i] > v[i + 1] {
+                word = word.wrapping_add(i + 1)
+            }
+        };
+        word = word.wrapping_mul(31).wrapping_add(v[4095]);
+        sum = sum.wrapping_add(word)
+    };
+    sum
+}
+
+pub fn row_std_bytes_push(n: u64) -> u64 {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new();
+    for i: u64 in 0..n {
+        b.push_byte((i & 255).to_u8())
+    };
+    b.len() ^ (if n > 0 { b.byte(n / 2).to_u64() } else { 0 })
+}
+
+pub fn row_std_map_insert_u64(n: u64) -> u64 {
+    let sum: u64 = 0;
+    for p: u64 in 0..n / 4096 {
+        let m: std.Map<u64, u64> = std.Map.new<u64, u64>();
+        for i: u64 in 0..4096 {
+            m.insert((i + p) * 2654435761, i)
+        };
+        let hit: u64 = try { m.get((p + 5) * 2654435761)? } catch { _ => 0 };
+        sum = sum.wrapping_add(m.len() + hit)
+    };
+    sum
+}
+
+pub fn row_std_vec_index_write(n: u64) -> u64 {
+    let v: std.Vec<u64> = std.Vec.filled<u64>(4096, 0);
+    for i: u64 in 0..n {
+        v[(i * 7) & 4095] = i
+    };
+    v[0] ^ v[4095]
+}
+
+pub fn row_std_vec_push_pop(n: u64) -> u64 {
+    let v: std.Vec<u64> = std.Vec.new();
+    for i: u64 in 0..n {
+        v.push(i)
+    };
+    let sum: u64 = 0;
+    for i: u64 in 0..n {
+        sum = sum.wrapping_add(v.pop() ?? 0)
+    };
+    sum
+}
+
+pub fn row_std_vec_push(n: u64) -> u64 {
+    let v: std.Vec<u64> = std.Vec.new();
+    for i: u64 in 0..n {
+        v.push(i)
+    };
+    v.len() ^ (if v.len() > 0 { v[v.len() - 1] } else { 7 })
+}
+
+
+priv fn lcg_raw(mut s: u64) -> u64 {
+    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    s
+}
+
+priv fn lcg_next31(mut s: u64) -> u64 {
+    lcg_raw(mut s) >> 33
+}
+
+pub fn heap_sift_down(mut a: [i64], root0: u64, end: u64) requires end <= a.len {
+    loop (root: u64 = root0) {
+        let c0: u64 = 2 * root + 1;
+        if c0 >= end {
+            break
+        } else {
+            let child: u64 = if c0 + 1 < end && a[c0] < a[c0 + 1] { c0 + 1 } else { c0 };
+            let ar: i64 = a[root];
+            let ac: i64 = a[child];
+            if ar >= ac {
+                break
+            } else {
+                a[root] = ac;
+                a[child] = ar;
+                continue(child)
+            }
+        }
+    }
+}
+
+pub fn heap_sort(mut a: [i64]) {
+    let n: u64 = a.len;
+    loop (i: u64 = n / 2) {
+        if i > 0 {
+            let i1: u64 = i - 1;
+            heap_sift_down(mut a, i1, n);
+            continue(i1)
+        } else {
+            break
+        }
+    };
+    loop (end: u64 = n) {
+        if end > 1 {
+            let end1: u64 = end - 1;
+            let t0: i64 = a[0];
+            a[0] = a[end1];
+            a[end1] = t0;
+            heap_sift_down(mut a, 0, end1);
+            continue(end1)
+        } else {
+            break
+        }
+    }
+}
+
+pub fn row_heapsort(n: u64) -> u64 {
+    provide { Arena } {
+        let nb: u64 = opaque(n);
+        let a: [i64] = std.slice.new<i64>(nb, 0);
+        let rng: u64 = 2;
+        for i: u64 in 0..a.len {
+            a[i] = lcg_next31(mut rng).to_i64() - 1073741824
+        };
+        heap_sort(mut a);
+        let h: u64 = 0;
+        for i: u64 in 0..a.len {
+            h = h.wrapping_add(a[i].to_u64().wrapping_mul(i + 1))
+        };
+        opaque(h)
+    }
+}
+
+@derive(Copy)
+pub struct Body {
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    mass: f64,
+}
+
+pub const NBODY_DT: f64 = 0.01;
+pub const NBODY_PI: f64 = 3.141592653589793;
+pub const NBODY_SOLAR: f64 = 4.0 * NBODY_PI * NBODY_PI;
+pub const NBODY_DAYS: f64 = 365.24;
+
+pub fn nbody_init() -> [Body; 5] {
+    let b: [Body; 5] = [Body { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, mass: NBODY_SOLAR }; 5];
+    b[1] = Body { x: 4.841431442464721, y: -1.1603200440274284, z: -0.10362204447112311, vx: 0.001660076642744037 * NBODY_DAYS, vy: 0.007699011184197404 * NBODY_DAYS, vz: -6.90460016972063e-5 * NBODY_DAYS, mass: 0.0009547919384243266 * NBODY_SOLAR };
+    b[2] = Body { x: 8.34336671824458, y: 4.124798564124305, z: -0.4035234171143214, vx: -0.002767425107268624 * NBODY_DAYS, vy: 0.004998528012349172 * NBODY_DAYS, vz: 2.3041729757376393e-5 * NBODY_DAYS, mass: 0.0002858859806661308 * NBODY_SOLAR };
+    b[3] = Body { x: 12.894369562139131, y: -15.111151401698631, z: -0.22330757889265573, vx: 0.002964601375647616 * NBODY_DAYS, vy: 0.0023784717395948095 * NBODY_DAYS, vz: -2.9658956854023756e-5 * NBODY_DAYS, mass: 4.366244043351563e-5 * NBODY_SOLAR };
+    b[4] = Body { x: 15.379697114850917, y: -25.919314609987964, z: 0.17925877295037118, vx: 0.0026806777249038932 * NBODY_DAYS, vy: 0.001628241700382423 * NBODY_DAYS, vz: -9.515922545197159e-5 * NBODY_DAYS, mass: 5.1513890204661145e-5 * NBODY_SOLAR };
+    let px: f64 = 0.0;
+    let py: f64 = 0.0;
+    let pz: f64 = 0.0;
+    for i: u64 in 0..5 {
+        px = px + b[i].vx * b[i].mass;
+        py = py + b[i].vy * b[i].mass;
+        pz = pz + b[i].vz * b[i].mass
+    };
+    b[0].vx = -px / NBODY_SOLAR;
+    b[0].vy = -py / NBODY_SOLAR;
+    b[0].vz = -pz / NBODY_SOLAR;
+    b
+}
+
+pub fn nbody_energy(b: [Body; 5]) -> f64 {
+    let e: f64 = 0.0;
+    for i: u64 in 0..5 {
+        e = e + 0.5 * b[i].mass * (b[i].vx * b[i].vx + b[i].vy * b[i].vy + b[i].vz * b[i].vz);
+        for j: u64 in (i + 1)..5 {
+            let dx: f64 = b[i].x - b[j].x;
+            let dy: f64 = b[i].y - b[j].y;
+            let dz: f64 = b[i].z - b[j].z;
+            let dist: f64 = (dx * dx + dy * dy + dz * dz).sqrt();
+            e = e - b[i].mass * b[j].mass / dist
+        }
+    };
+    e
+}
+
+pub fn nbody_advance(mut b: [Body; 5]) {
+    for i: u64 in 0..5 {
+        for j: u64 in (i + 1)..5 {
+            let dx: f64 = b[i].x - b[j].x;
+            let dy: f64 = b[i].y - b[j].y;
+            let dz: f64 = b[i].z - b[j].z;
+            let d2: f64 = dx * dx + dy * dy + dz * dz;
+            let mag: f64 = NBODY_DT / (d2 * d2.sqrt());
+            let mi: f64 = b[i].mass;
+            let mj: f64 = b[j].mass;
+            b[i].vx = b[i].vx - dx * mj * mag;
+            b[i].vy = b[i].vy - dy * mj * mag;
+            b[i].vz = b[i].vz - dz * mj * mag;
+            b[j].vx = b[j].vx + dx * mi * mag;
+            b[j].vy = b[j].vy + dy * mi * mag;
+            b[j].vz = b[j].vz + dz * mi * mag
+        }
+    };
+    for k: u64 in 0..5 {
+        b[k].x = b[k].x + NBODY_DT * b[k].vx;
+        b[k].y = b[k].y + NBODY_DT * b[k].vy;
+        b[k].z = b[k].z + NBODY_DT * b[k].vz
+    }
+}
+
+pub fn row_nbody(steps: u64) -> u64 {
+    let sb: u64 = opaque(steps);
+    let b: [Body; 5] = nbody_init();
+    let e0: f64 = nbody_energy(b);
+    for s: u64 in 0..sb {
+        nbody_advance(mut b)
+    };
+    let e1: f64 = nbody_energy(b);
+    opaque(fold(e0.to_bits(), e1.to_bits()))
+}
+
+pub struct Particle {
+    x: i64,
+    y: i64,
+    vx: i64,
+    vy: i64,
+}
+
+pub const PARTICLE_W: i64 = 1048576;
+
+priv fn pmix(h: u64, v: i64) -> u64 {
+    h.wrapping_mul(1000003).wrapping_add(v.to_u64())
+}
+
+@overflow(wrap)
+pub fn particles_step(mut ps: [Particle]) {
+    let len: u64 = ps.len;
+    for i: u64 in 0..len {
+        let p: Particle = ps[i];
+        p.vy = p.vy + 1;
+        p.x = p.x + p.vx;
+        p.y = p.y + p.vy;
+        if p.x < 0 {
+            p.x = -p.x;
+            p.vx = -p.vx
+        };
+        if p.x >= PARTICLE_W {
+            p.x = 2 * (PARTICLE_W - 1) - p.x;
+            p.vx = -p.vx
+        };
+        if p.y < 0 {
+            p.y = -p.y;
+            p.vy = -p.vy
+        };
+        if p.y >= PARTICLE_W {
+            p.y = 2 * (PARTICLE_W - 1) - p.y;
+            p.vy = -p.vy
+        };
+        ps[i] = p
+    }
+}
+
+pub fn row_particles(n: u64, steps: u64) -> u64 {
+    provide { Arena } {
+        let nb: u64 = opaque(n);
+        let sb: u64 = opaque(steps);
+        let ps: [Particle] = std.slice.new<Particle>(nb, Particle { x: 0, y: 0, vx: 0, vy: 0 });
+        let rng: u64 = 1;
+        for i: u64 in 0..ps.len {
+            let x: i64 = (lcg_next31(mut rng) % PARTICLE_W.to_u64()).to_i64();
+            let y: i64 = (lcg_next31(mut rng) % PARTICLE_W.to_u64()).to_i64();
+            let vx: i64 = (lcg_next31(mut rng) % 2001).to_i64() - 1000;
+            let vy: i64 = (lcg_next31(mut rng) % 2001).to_i64() - 1000;
+            ps[i] = Particle { x, y, vx, vy }
+        };
+        for s: u64 in 0..sb {
+            particles_step(mut ps)
+        };
+        let h: u64 = 0;
+        for i: u64 in 0..ps.len {
+            let p: Particle = ps[i];
+            h = pmix(pmix(pmix(pmix(h, p.x), p.y), p.vx), p.vy)
+        };
+        opaque(h)
+    }
+}
+
+pub fn hm_slot(key: u64, mask: u64) -> u64 {
+    (key.wrapping_mul(11400714819323198485) >> 44) & mask
+}
+
+pub fn hm_insert(mut keys: [u64], mut vals: [u64], key: u64, val: u64) {
+    let mask: u64 = keys.len - 1;
+    loop (i: u64 = hm_slot(key, mask)) {
+        let ki: u64 = keys[i];
+        if ki == 0 {
+            keys[i] = key;
+            vals[i] = val;
+            break
+        } else if ki == key {
+            vals[i] = val;
+            break
+        } else {
+            continue((i + 1) & mask)
+        }
+    }
+}
+
+pub fn hm_lookup(keys: [u64], vals: [u64], key: u64) -> u64 {
+    let mask: u64 = keys.len - 1;
+    loop (i: u64 = hm_slot(key, mask)) {
+        let ki: u64 = keys[i];
+        if ki == 0 {
+            break 0
+        } else if ki == key {
+            break vals[i].wrapping_add(1)
+        } else {
+            continue((i + 1) & mask)
+        }
+    }
+}
+
+pub fn row_hashmap(n: u64) -> u64 {
+    provide { Arena } {
+        let nb: u64 = opaque(n);
+        let inputs: [u64] = std.slice.new<u64>(nb, 0);
+        let rng: u64 = 3;
+        for i: u64 in 0..inputs.len {
+            inputs[i] = lcg_raw(mut rng) | 1
+        };
+        provide { Arena } {
+            let keys: [u64] = std.slice.new<u64>(1048576, 0);
+            provide { Arena } {
+                let vals: [u64] = std.slice.new<u64>(1048576, 0);
+                for i: u64 in 0..inputs.len {
+                    hm_insert(mut keys, mut vals, inputs[i], i)
+                };
+                let h: u64 = 14695981039346656037;
+                for j: u64 in 0..(2 * inputs.len) {
+                    let k: u64 = inputs[(j * 7) % inputs.len] ^ (if j % 2 == 1 { 2 } else { 0 });
+                    h = (h ^ hm_lookup(keys, vals, k)).wrapping_mul(1099511628211)
+                };
+                opaque(h)
+            }
+        }
+    }
+}
+
+priv fn row_names() -> std.Vec<str> {
+    [
+        "vec_sum_i64", "bytes_eq", "str_split_lines", "u64_to_str", "str_to_u64",
+        "hex_encode", "hex_decode", "json_parse", "blake3_16mb", "arena_alloc_20k",
+        "interner_100k", "bitset_and", "map_u64_lookup", "map_str_insert", "diff_10k",
+        "str_push", "map_count_words", "vec_sort_str", "str_join", "vec_sort_u64",
+        "bytes_push", "map_insert_u64", "vec_index_write", "vec_push_pop", "vec_push",
+        "heapsort", "nbody", "particles", "hashmap", "ast_enum_fold",
+        "closure_hof_chain", "fails_propagate", "service_dispatch", "alloc_churn_mixed",
+        "nested_map_vec_mut", "bytes_find_any", "utf8_validate_16mb", "f64_parse_and_fmt",
+        "wire_varint_codec", "zstd_decompress", "sha256_16mb",
+    ]
+}
+
+/// Runs one row: `0` passed, `1` failed its checksum gate, `2` unknown row.
+priv fn run_row(ic: std.perf.InstCounter, name: str, rss_base: u64) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let ok: bool = true;
+    if name == "vec_sum_i64" {
+        let words: std.Vec<u64> = gen_words(N_VEC);
+        let wv: [u64] = words.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_vec_sum(wv, N_VEC) }), rss_base);
+    } else if name == "bytes_eq" {
+        let eqa: std.bytes.Bytes = gen_bytes(N_EQ);
+        let eqb: std.bytes.Bytes = gen_bytes(N_EQ);
+        let va: [u8] = eqa.view_of();
+        let vb: [u8] = eqb.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_bytes_eq(va, vb) }), rss_base);
+    } else if name == "str_split_lines" {
+        let text_b: std.bytes.Bytes = gen_text(N_TEXT);
+        let text: [u8] = text_b.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_lines(text) }), rss_base);
+    } else if name == "u64_to_str" {
+        let words: std.Vec<u64> = gen_words(N_VEC);
+        let wv: [u64] = words.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_u64_to_str(wv) }), rss_base);
+    } else if name == "str_to_u64" {
+        let nums: std.Vec<str> = gen_decimals(N_NUM);
+        let nv: [str] = nums.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_str_to_u64(nv) }), rss_base);
+    } else if name == "hex_encode" {
+        let raw: std.bytes.Bytes = gen_bytes(N_HEX);
+        let rv: [u8] = raw.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_hex_encode(rv) }), rss_base);
+    } else if name == "hex_decode" {
+        let raw: std.bytes.Bytes = gen_bytes(N_HEX);
+        let hexs: str = provide { Arena } { std.enc.hex_str(raw.view_of()) };
+        ok = report(name, med5(ic, || -> u64 { row_hex_decode(hexs) }), rss_base);
+    } else if name == "json_parse" {
+        let doc_b: std.bytes.Bytes = gen_json(N_JSON);
+        let doc: [u8] = doc_b.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_json(doc) }), rss_base);
+    } else if name == "blake3_16mb" {
+        let hashed: std.bytes.Bytes = gen_bytes(N_HASH);
+        let hv: [u8] = hashed.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_blake3(hv) }), rss_base);
+    } else if name == "arena_alloc_20k" {
+        ok = report(name, med5(ic, || -> u64 { row_arena(N_ARENA) }), rss_base);
+    } else if name == "interner_100k" {
+        let keys: std.Vec<str> = gen_keys(N_INTERN);
+        let kv: [str] = keys.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_interner(kv) }), rss_base);
+    } else if name == "bitset_and" {
+        let nwords: u64 = (N_BITS + 63) / 64;
+        let ba: std.Vec<u64> = std.Vec.filled<u64>(nwords, 0);
+        let bb: std.Vec<u64> = std.Vec.filled<u64>(nwords, 0);
+        for i: u64 in 0..N_BITS {
+            if mix(i) & 1 == 0 { ba[i / 64] = ba[i / 64] | (1u64 << (i % 64)) };
+            if mix(i + 999) & 1 == 0 { bb[i / 64] = bb[i / 64] | (1u64 << (i % 64)) }
+        };
+        let bav: [u64] = ba.view_of();
+        let bbv: [u64] = bb.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_bitset_and(bav, bbv) }), rss_base);
+    } else if name == "map_u64_lookup" {
+        let m: std.Map<u64, u64> = std.Map.new<u64, u64>();
+        for i: u64 in 0..N_MAP { m.insert(i, mix(i)) };
+        ok = report(name, med5_map(ic, m, N_MAP), rss_base);
+    } else if name == "map_str_insert" {
+        let skeys: std.Vec<str> = gen_keys(N_STR);
+        let skv: [str] = skeys.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_map_str(skv) }), rss_base);
+    } else if name == "diff_10k" {
+        let pair: Two = gen_diff(N_DIFF);
+        let dbefore: [u8] = pair.a.view_of();
+        let dafter: [u8] = pair.b.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_diff(dbefore, dafter) }), rss_base);
+    } else if name == "str_push" {
+        ok = report(name, med5(ic, || -> u64 { row_std_str_push(N_STD_STR_PUSH) }), rss_base);
+    } else if name == "map_count_words" {
+        ok = report(name, med5(ic, || -> u64 { row_std_map_count_words(N_STD_MAP_COUNT_WORDS) }), rss_base);
+    } else if name == "vec_sort_str" {
+        ok = report(name, med5(ic, || -> u64 { row_std_vec_sort_str(N_STD_VEC_SORT_STR) }), rss_base);
+    } else if name == "str_join" {
+        ok = report(name, med5(ic, || -> u64 { row_std_str_join(N_STD_STR_JOIN) }), rss_base);
+    } else if name == "vec_sort_u64" {
+        ok = report(name, med5(ic, || -> u64 { row_std_vec_sort_u64(N_STD_VEC_SORT_U64) }), rss_base);
+    } else if name == "bytes_push" {
+        ok = report(name, med5(ic, || -> u64 { row_std_bytes_push(N_STD_BYTES_PUSH) }), rss_base);
+    } else if name == "map_insert_u64" {
+        ok = report(name, med5(ic, || -> u64 { row_std_map_insert_u64(N_STD_MAP_INSERT_U64) }), rss_base);
+    } else if name == "vec_index_write" {
+        ok = report(name, med5(ic, || -> u64 { row_std_vec_index_write(N_STD_VEC_INDEX_WRITE) }), rss_base);
+    } else if name == "vec_push_pop" {
+        ok = report(name, med5(ic, || -> u64 { row_std_vec_push_pop(N_STD_VEC_PUSH_POP) }), rss_base);
+    } else if name == "vec_push" {
+        ok = report(name, med5(ic, || -> u64 { row_std_vec_push(N_STD_VEC_PUSH) }), rss_base);
+    } else if name == "heapsort" {
+        ok = report(name, med5(ic, || -> u64 { row_heapsort(N_HEAPSORT) }), rss_base);
+    } else if name == "nbody" {
+        ok = report(name, med5(ic, || -> u64 { row_nbody(N_NBODY) }), rss_base);
+    } else if name == "particles" {
+        ok = report(name, med5(ic, || -> u64 { row_particles(N_PARTICLES, STEPS_PARTICLES) }), rss_base);
+    } else if name == "hashmap" {
+        ok = report(name, med5(ic, || -> u64 { row_hashmap(N_HASHMAP) }), rss_base);
+    } else if name == "ast_enum_fold" {
+        let ast: AstForest = gen_ast_forest(N_AST_TREES, N_AST_TREE_SIZE);
+        let ast_nodes: [AstNode] = ast.nodes.view_of();
+        let ast_roots: [u32] = ast.roots.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_ast_enum_fold(ast_nodes, ast_roots, N_AST_ROUNDS) }), rss_base);
+    } else if name == "closure_hof_chain" {
+        let hof_xs: std.Vec<u64> = gen_hof_data(N_HOF);
+        ok = report(name, med5(ic, || -> u64 { row_closure_hof_chain(hof_xs) }), rss_base);
+    } else if name == "fails_propagate" {
+        ok = report(name, med5(ic, || -> u64 { row_fails_propagate(N_FAILS) }), rss_base);
+    } else if name == "service_dispatch" {
+        ok = report(name, med5(ic, || -> u64 { row_service_dispatch(N_SERVICE) }), rss_base);
+    } else if name == "alloc_churn_mixed" {
+        ok = report(name, med5(ic, || -> u64 { row_alloc_churn_mixed(N_CHURN) }), rss_base);
+    } else if name == "nested_map_vec_mut" {
+        let sym_keys: std.Vec<str> = gen_symbol_keys(N_NMAP_KEYS);
+        let sym_kv: [str] = sym_keys.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_nested_map_vec_mut(sym_kv, N_NMAP_OPS) }), rss_base);
+    } else if name == "bytes_find_any" {
+        let src_buf: std.bytes.Bytes = gen_blood_source(N_FIND_BUF);
+        let src_v: [u8] = src_buf.view_of();
+        let kw_needles: std.Vec<std.bytes.Bytes> = gen_keyword_needles();
+        let kw_nv: [std.bytes.Bytes] = kw_needles.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_bytes_find_any(src_v, kw_nv) }), rss_base);
+    } else if name == "utf8_validate_16mb" {
+        let utf8_buf: std.bytes.Bytes = gen_utf8_16mb(N_UTF8_BUF);
+        let utf8_v: [u8] = utf8_buf.view_of();
+        let utf8_bad: std.Vec<std.bytes.Bytes> = gen_utf8_bad_probes();
+        let utf8_bv: [std.bytes.Bytes] = utf8_bad.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_utf8_validate_16mb(utf8_v, utf8_bv) }), rss_base);
+    } else if name == "f64_parse_and_fmt" {
+        let f64_vals: std.Vec<f64> = gen_f64_values(N_F64);
+        let f64_vv: [f64] = f64_vals.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_f64_parse_and_fmt(f64_vv) }), rss_base);
+    } else if name == "wire_varint_codec" {
+        let wbatch: WireBatch = gen_wire_batch(N_WIRE);
+        let wrv: [WireRec] = wbatch.recs.view_of();
+        let wpv: [u8] = wbatch.payload.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_wire_varint_codec(wrv, wpv) }), rss_base);
+    } else if name == "zstd_decompress" {
+        let zraw: std.bytes.Bytes = gen_zstd_corpus(N_ZSTD_RAW);
+        let zpath: str = match std.sys.Env.var("BVR_ZSTD_FRAME") {
+            std.Option.Some { value } => value,
+            std.Option.None {} => "bench/bvr/fixtures/zstd_frame.bin",
+        };
+        let zloaded: std.Option<std.Vec<u8>> = try {
+            std.Option.Some { value: std.sys.Fs.read(zpath)? }
+        } catch { std.sys.IoError { .. } => std.Option.None };
+        let zcomp: std.Vec<u8> = match zloaded {
+            std.Option.Some { value } => value,
+            std.Option.None {} => std.compress.zstd.compress(zraw.view_of()),
+        };
+        let zcv: [u8] = zcomp.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_zstd_decompress(zcv, N_ZSTD_RAW + 1024u64) }), rss_base);
+    } else if name == "sha256_16mb" {
+        let hashed: std.bytes.Bytes = gen_bytes(N_HASH);
+        let hv: [u8] = hashed.view_of();
+        ok = report(name, med5(ic, || -> u64 { row_sha256_16mb(hv) }), rss_base);
+    } else {
+        return 2u8
+    };
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn eprint_line(msg: str) needs { std.os.Libc } {
+    let _ = (try std.os.eprint(msg)).ok();
+}
+
+priv fn run_isolated_all() -> u8 needs { std.os.Libc, std.sys.Process } {
+    let self_bin: str = match (try std.os.self_path()).ok() {
+        std.Option.Some { value } => value,
+        std.Option.None => { eprint_line("bvr: could not resolve self executable path\n"); return 1u8 },
+    };
+    let names: std.Vec<str> = row_names();
+    for i: u64 in 0..names.len() {
+        let cmd = std.sys.command(self_bin);
+        std.sys.arg(mut cmd, "--only");
+        std.sys.arg(mut cmd, names[i]);
+        let out = match (try std.sys.Process.run_status(cmd)).ok() {
+            std.Option.Some { value } => value,
+            std.Option.None => { eprint_line("bvr: failed to spawn row ${names[i]}\n"); return 1u8 },
+        };
+        if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+            if out.stderr.len > 0u64 { eprint_line(out.stderr) };
+            eprint_line("bvr: row ${names[i]} failed\n");
+            return 1u8
+        };
+        let _ = (try std.os.print(out.stdout)).ok();
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let arg0: std.Option<str> = provide { std.sys.SystemEnv } { std.sys.Env.arg(0u64) };
+        match arg0 {
+            std.Option.None => run_isolated_all(),
+            std.Option.Some { value: flag } => {
+                if flag == "--only" {
+                    let arg1: std.Option<str> = provide { std.sys.SystemEnv } { std.sys.Env.arg(1u64) };
+                    match arg1 {
+                        std.Option.Some { value: name } => {
+                            let ic: std.perf.InstCounter = std.perf.InstCounter.open();
+                            let rc: u8 = run_row(ic, name, 0u64);
+                            std.perf.InstCounter.close(move ic);
+                            if rc == 2u8 { eprint_line("bvr: unknown row $name\n") };
+                            rc
+                        }
+                        std.Option.None => { eprint_line("bvr: --only requires a row name\n"); 2u8 }
+                    }
+                } else if flag == "--in-process" {
+                    let ic: std.perf.InstCounter = std.perf.InstCounter.open();
+                    let names: std.Vec<str> = row_names();
+                    let failed: u64 = 0;
+                    for i: u64 in 0..names.len() {
+                        let base_rss: u64 = std.perf.peak_rss_bytes() ?? 0u64;
+                        if run_row(ic, names[i], base_rss) != 0u8 { failed = failed + 1 };
+                    };
+                    std.perf.InstCounter.close(move ic);
+                    if failed > 0 { eprint_line("bvr: checksum gate failed\n"); 1u8 } else { 0u8 }
+                } else {
+                    eprint_line("usage: bvr [--only <row> | --in-process]\n");
+                    2u8
+                }
+            }
+        }
+    }
+}

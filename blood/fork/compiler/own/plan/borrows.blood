@@ -1,0 +1,1019 @@
+/// Place addressability, root-mutation and drop-deferral checks (`BorrowedPlace`), view-only
+/// checks, and zero-retain projection rewrites (`plan_borrowed_binds`) for `plan.blood`.
+namespace blood.own;
+
+/// Every step along a rewritten place resolves to an addressable offset (`plan_steps_addressable`)
+/// from its root's slot, a `Deref` through a `mut` reference included.
+priv fn plan_place_addressable(env: blood.cfg.WriteEnv, root: blood.cfg.Root, steps: Vec<blood.cfg.Step>, mut memo: compiler.AbiMemo) -> bool {
+    let slot: u32 = match root {
+        blood.cfg.Root.Local { local } => blood.Ordinal.index(local).to_u32()
+        blood.cfg.Root.Temp { temp } => env.temp_slots.get_cloned(temp) ?? return false
+        blood.cfg.Root.Arena => return false
+    }
+    if slot.to_u64() >= env.header.slots.len() { return false }
+    plan_steps_addressable(env, env.header.slots[slot.to_u64()].ty, steps, mut memo, true)
+}
+
+/// Every step from a value of BIR type `start` resolves to an addressable offset: no `Deref` of a
+/// pair view, valid struct, tuple, enum and container hops, and each variant hop on a `Tagged`
+/// enum, a payload-cell niche enum ([[compiler.niche_uses_payload_cell]]), a cell-niche enum, or a
+/// null-pointer niche enum ([[compiler.is_ptr_niche]]), whose payload sits at offset 0.
+/// Without `allow_mut_deref` every `Deref` must cross a shared `view`: the verifier lets a
+/// rewrite of the cell holding a view only repoint it (`own_repoints_view`), never a `mut` one.
+priv fn plan_steps_addressable(env: blood.cfg.WriteEnv, start: u32, steps: Vec<blood.cfg.Step>, mut memo: compiler.AbiMemo, allow_mut_deref: bool) -> bool {
+    let ty = start
+    for step in steps {
+        if ty.to_u64() >= env.module.types.len() { return false }
+        match step {
+            blood.cfg.Step.Field { index } | blood.cfg.Step.UnionField { index } => {
+                ty = blood.cfg.bir_struct_field_ty(env.module, ty, index.to_u64()) ?? return false
+            }
+            blood.cfg.Step.VariantField { variant, index } => {
+                let compiler.BirTypeNode.Enum { def } = env.module.types[ty.to_u64()] else { return false }
+                let layout = compiler.enum_layout(env.module, mut memo, def) ?? return false
+                let addressable = layout.encoding is compiler.EnumEncoding.Tagged
+                    || compiler.niche_uses_payload_cell(env.module, mut memo, def, layout)
+                    || compiler.is_cell_niche(env.module, memo, def, layout)
+                    || compiler.is_ptr_niche(layout)
+                if !addressable { return false }
+                ty = blood.cfg.bir_variant_field_ty(env.module, def, variant, index.to_u64()) ?? return false
+            }
+            blood.cfg.Step.Element => {
+                ty = match env.module.types[ty.to_u64()] {
+                    compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.Array { elem } => elem
+                    _ => return false
+                }
+            }
+            blood.cfg.Step.Deref => {
+                ty = match env.module.types[ty.to_u64()] {
+                    compiler.BirTypeNode.View { elem } if !compiler.view_is_pair(env.module, elem) => elem
+                    compiler.BirTypeNode.Mut { elem } if allow_mut_deref && !compiler.view_is_pair(env.module, elem) => elem
+                    _ => return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The BIR type `ty` lowers to, when the module has it.
+priv fn plan_bir_ty(env: blood.cfg.WriteEnv, ty: blood.TyId) -> Option<u32> {
+    let ti = blood.Ordinal.index(ty)
+    if ti >= env.types.len() { return .None }
+    let bt = env.types[ti]
+    if bt.to_u64() >= env.module.types.len() { return .None }
+    Option.Some(bt)
+}
+
+/// Whether BIR type `bt` is a one-pointer `view T` or `mut T`: `T` is not text or a slice
+/// (`view_is_pair`).
+priv fn plan_bir_is_thin_view(env: blood.cfg.WriteEnv, bt: u32) -> bool {
+    if bt.to_u64() >= env.module.types.len() { return false }
+    match env.module.types[bt.to_u64()] {
+        .View { elem } | .Mut { elem } => !compiler.view_is_pair(env.module, elem)
+        _ => false
+    }
+}
+
+/// Whether `ty` is a one-pointer `view T` or `mut T`: `T` is not text or a slice (`view_is_pair`).
+priv fn plan_is_thin_view(env: blood.cfg.WriteEnv, ty: blood.TyId) -> bool {
+    let bt = plan_bir_ty(env, ty) ?? return false
+    plan_bir_is_thin_view(env, bt)
+}
+
+/// Whether `root`'s own slot holds a whole thin view (`view T` or `mut T`, never a composite or
+/// owning slot): its whole-value drop frees nothing, so `plan_defer_root_drop_indexed` may let it
+/// go across blocks when `plan_root_set_once` holds.
+priv fn plan_root_is_thin_view(env: blood.cfg.WriteEnv, root: blood.cfg.Root) -> bool {
+    let slot = plan_root_slot(env, root) ?? return false
+    slot < env.header.slots.len() && plan_bir_is_thin_view(env, env.header.slots[slot].ty)
+}
+
+/// Whether `ty` is a one-pointer shared `view T`, never `mut T`: rewriting the cell that holds
+/// one only repoints it (`own_repoints_view`), so a loan read through its `Deref` survives that.
+priv fn plan_is_thin_shared_view(env: blood.cfg.WriteEnv, ty: blood.TyId) -> bool {
+    let bt = plan_bir_ty(env, ty) ?? return false
+    env.module.types[bt.to_u64()] is compiler.BirTypeNode.View { elem } && !compiler.view_is_pair(env.module, elem)
+}
+
+/// Whether `ty` lowers to a non-owning slice header `[T]` (`TempStorage.Bits`).
+priv fn plan_is_slice(env: blood.cfg.WriteEnv, ty: blood.TyId) -> bool {
+    let bt = plan_bir_ty(env, ty) ?? return false
+    env.module.types[bt.to_u64()] is compiler.BirTypeNode.Slice
+}
+
+/// Whether op `op_idx` reads `pid` through a staged non-owning computed pointer: either `Deref`
+/// of a thin shared `view T` or `Element` of a slice `[T]`, with every step addressable and no
+/// `mut` deref along the suffix. Returns that computed root temp when valid.
+priv fn plan_staged_borrow_shape(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, op_idx: u64, pid: blood.cfg.PlaceId, mut memo: compiler.AbiMemo) -> Option<blood.cfg.TempId> {
+    if op_idx >= env.ops.len() || !(env.ops[op_idx].slot is Option.Some) { return Option.None }
+    let place = g.place_view(pid)
+    let blood.cfg.Root.Temp { temp } = place.root else { return Option.None }
+    if !blood.cfg.cfg_defines(env, temp) || place.steps.len() == 0 { return Option.None }
+    let tty = g.temp_ty(temp)
+    let head_ok = match place.steps[0] {
+        blood.cfg.Step.Deref => plan_is_thin_shared_view(env, tty)
+        blood.cfg.Step.Element => plan_is_slice(env, tty)
+        _ => false
+    }
+    if !head_ok { return Option.None }
+    let start = plan_bir_ty(env, tty) ?? return Option.None
+    if plan_steps_addressable(env, start, place.steps, mut memo, false) { Option.Some(temp) } else { Option.None }
+}
+
+/// Whether op `op_idx` reads `pid` through the `Deref` of a computed thin shared view
+/// (`env.sig_view(r).node`, `Column.get_view`) that lowering stages in a scratch slot
+/// (`lower_stage_declarations`): the slot holds only the pointer (`TempStorage.Bits`), so the
+/// read borrows the viewed storage in place like a slot read, never a copy of it. The view is
+/// one `lent` admits (`plan_lent_views`), and every `Deref` on the way crosses a shared view.
+priv fn plan_staged_shared_view_deref(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, op_idx: u64, pid: blood.cfg.PlaceId, lent: Vec<bool>, mut memo: compiler.AbiMemo) -> bool {
+    if op_idx >= env.ops.len() || !(env.ops[op_idx].slot is Option.Some) { return false }
+    let place = g.place_view(pid)
+    let blood.cfg.Root.Temp { temp } = place.root else { return false }
+    let ti = blood.Ordinal.index(temp)
+    if ti >= lent.len() || !lent[ti] || !blood.cfg.cfg_defines(env, temp) || place.steps.len() == 0 || !(place.steps[0] is blood.cfg.Step.Deref) { return false }
+    let start = plan_bir_ty(env, g.temp_ty(temp)) ?? return false
+    plan_steps_addressable(env, start, place.steps, mut memo, false)
+}
+
+/// Whether op `op_idx` reads `pid` through `Element` of a computed slice `[T]`
+/// (`m.values_view()[idx].val`) staged in a scratch slot (`lower_stage_declarations`), where
+/// `lent` admits that slice (`plan_mark_lent_slices`).
+priv fn plan_staged_slice_elem(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, op_idx: u64, pid: blood.cfg.PlaceId, lent: Vec<bool>, mut memo: compiler.AbiMemo) -> bool {
+    let place = g.place_view(pid)
+    if place.steps.len() == 0 || !(place.steps[0] is blood.cfg.Step.Element) { return false }
+    let temp = plan_staged_borrow_shape(g, env, op_idx, pid, mut memo) ?? return false
+    let ti = blood.Ordinal.index(temp)
+    ti < lent.len() && lent[ti]
+}
+
+/// Temps an unstaged `Read` or `Bind` projects (`t.f`, no `Deref` or `Element`) where some
+/// step's value may be counted. That projection lowers to `ExtractField`/`ExtractEnumField` into
+/// an owned register, which a borrowed temp may never hand out (`own_extracts_lent_owner`), so a
+/// staged view read into such a temp keeps its copy. A chain of more than one step counts, since
+/// its inner registers are laid out owned (`lower_proj_steps`).
+priv fn plan_extracting_temps(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, mut memo: compiler.AbiMemo) -> Vec<bool> fails { blood.Unsupported } {
+    let out = Vec.filled(g.temps.rows.len(), false)
+    for i in 0..g.ops.rows.len() {
+        let site = match g.ops.rows[i] {
+            blood.cfg.Op.Read { site } | blood.cfg.Op.Bind { site } => site
+            _ => continue
+        }
+        if i < env.ops.len() && env.ops[i].slot is Option.Some { continue }
+        let place = g.place_view(g.use_site(site).place)
+        let blood.cfg.Root.Temp { temp } = place.root else { continue }
+        let ti = blood.Ordinal.index(temp)
+        if ti >= out.len() || place.steps.len() == 0 || !blood.cfg.cfg_defines(env, temp) { continue }
+        if place.steps.len() > 1 || blood.cfg.lower_storage(env, place.ty, mut memo)? is blood.cfg.TempStorage.Counted { out[ti] = true }
+    }
+    out
+}
+
+/// `root` of `site` when its use mutably borrows or moves (`Mut`/`Move`).
+priv fn plan_use_taken_root(g: blood.cfg.Cfg, site: blood.cfg.UseId) -> Option<blood.cfg.Root> {
+    let u = g.use_site(site)
+    if u.how is blood.cfg.Use.Mut || u.how is blood.cfg.Use.Move { .Some(g.place_view(u.place).root) } else { .None }
+}
+
+priv fn plan_op_mutates_root(g: blood.cfg.Cfg, op: blood.cfg.Op, root: blood.cfg.Root) -> bool {
+    match op {
+        blood.cfg.Op.Fill { dst } => g.place_view(dst).root == root
+        blood.cfg.Op.Read { site } | blood.cfg.Op.Bind { site } => {
+            if op is blood.cfg.Op.Bind { local } && (blood.cfg.Root.Local { local } == root) { return true }
+            plan_use_taken_root(g, site) is .Some(found) && found == root
+        }
+        blood.cfg.Op.Call { args, conventions } => {
+            for j in 0..args.len() {
+                if j < conventions.len() && !(conventions[j] is blood.Binder.View) && args[j] is blood.cfg.Arg.Site { site } && g.place_view(g.use_site(site).place).root == root {
+                    break true
+                }
+            } else { false }
+        }
+        blood.cfg.Op.Intrinsic { args, .. } => {
+            for arg in args {
+                if arg is blood.cfg.Arg.Site { site } && plan_use_taken_root(g, site) is .Some(found) && found == root { break true }
+            } else { false }
+        }
+        blood.cfg.Op.Closure { captures, .. } => {
+            for site in captures {
+                if plan_use_taken_root(g, site) is .Some(found) && found == root { break true }
+            } else { false }
+        }
+        _ => false
+    }
+}
+
+/// Whether some closure holds `root` by `mut`/`move`: it changes it at calls that name no site of `root`.
+priv fn plan_closure_changes(g: blood.cfg.Cfg, root: blood.cfg.Root) -> bool {
+    for op in g.ops.rows { if op is blood.cfg.Op.Closure && plan_op_mutates_root(g, op, root) { return true } }
+    false
+}
+
+/// `(block, fp, tp)` when ops `fi` and `ti` are in one block with `fp < tp`.
+priv fn plan_same_block_span(ix: PlanOrder, fi: u64, ti: u64) -> Option<(u64, u64, u64)> {
+    if fi < ix.op_block.len() && ti < ix.op_block.len() && ix.op_block[fi] is .Some(fb) && ix.op_block[ti] is .Some(tb) && fb == tb {
+        let fp = ix.op_pos[fi]
+        let tp = ix.op_pos[ti]
+        if fp < tp { return .Some((fb, fp, tp)) }
+    }
+    .None
+}
+
+/// Whether `root` is untouched by every op strictly between `fp` and `tp` in `block`.
+priv fn plan_span_clear(g: blood.cfg.Cfg, root: blood.cfg.Root, block: u64, fp: u64, tp: u64) -> bool {
+    let ops = g.blocks.rows[block].ops
+    for pos in (fp + 1)..tp {
+        if plan_op_mutates_root(g, g.op_view(ops[pos]), root) { return false }
+    }
+    true
+}
+
+/// Whether nothing changes `root` between `from_oi` and `to_oi`: within one block, no op in
+/// between; across blocks, no op anywhere.
+priv fn plan_root_unchanged(g: blood.cfg.Cfg, ix: PlanOrder, root: blood.cfg.Root, from_oi: blood.cfg.OpId, to_oi: blood.cfg.OpId) -> bool {
+    if plan_closure_changes(g, root) { return false }
+    if plan_same_block_span(ix, blood.Ordinal.index(from_oi), blood.Ordinal.index(to_oi)) is .Some((block, fp, tp)) {
+        return plan_span_clear(g, root, block, fp, tp)
+    }
+    plan_root_unwritten(g, root)
+}
+
+/// Provenance of a `Copy`-derived thin-view rewrite: `.WholeThin` when the original
+/// `Release.Copy` read a whole thin-view root slot and no `BufGet` element is on the chain
+/// (eligible for `plan_root_set_once` + `let_go`), `.Projected` when copied from a
+/// composite/projected place or chained through a `BufGet` element (requires
+/// `plan_root_unchanged_or`, never `let_go`).
+@derive(Copy)
+priv enum CopyOrigin { None, Projected, WholeThin }
+
+@derive(Copy)
+priv enum BorrowLookup { Direct, Indexed }
+
+/// The slot place a use reads in place of its computed temp (`plan_borrowed_place`).
+/// `copied_at` is the op that copied (or chained from a copy of) a thin view out of `root`, when
+/// the use reads through `root` instead of that copy: `root` must stand until the use
+/// (`plan_defer_root_drop_indexed`). `copy_origin` distinguishes whole thin-view root slots from
+/// projected copies so `plan_defer_root_drop_indexed` never lets go an owning drop.
+priv struct BorrowedPlace {
+    priv root: blood.cfg.Root
+    priv steps: Vec<blood.cfg.Step>
+    priv copied_at: Option<blood.cfg.OpId> = .None
+    priv copy_origin: CopyOrigin = .None
+}
+
+/// Where `at` falls in block order: its block and twice its position, so a point before op `k`
+/// sorts at `2k` and one after it at `2k + 1`. A block's entry and its terminator have none.
+priv fn plan_point_pos(ix: PlanOrder, at: blood.cfg.Point) -> Option<(u64, u64)> {
+    let (op, after) = match at { blood.cfg.Point.BeforeOp { op } => (op, 0u64), blood.cfg.Point.AfterOp { op } => (op, 1u64), _ => return .None }
+    let oi = blood.Ordinal.index(op)
+    if oi >= ix.op_block.len() { return .None }
+    let block = ix.op_block[oi] ?? return .None
+    Option.Some((block, 2 * ix.op_pos[oi] + after))
+}
+
+@inline
+priv fn plan_borrow_vec_get(v: Vec<u32>, i: u64) -> u32 {
+    if i < v.len() { v[i] } else { 0u32 }
+}
+
+@inline
+priv fn plan_borrow_vec_add(mut v: Vec<u32>, i: u64, delta: u32, hint: u64) {
+    if i >= v.len() {
+        let need = i + 1u64
+        let target = if hint > need { hint } else { need }
+        compiler.grow_to(mut v, target, 0u32)
+    }
+    v[i] += delta
+}
+
+@inline
+priv fn plan_borrow_vec_sub(mut v: Vec<u32>, i: u64, delta: u32) {
+    if i < v.len() && v[i] >= delta { v[i] -= delta }
+}
+
+/// Per-root mutation or closure-capture counts, lazily grown with `plan_borrow_vec_add`.
+priv struct RootCounts { priv local: Vec<u32> = [], priv temp: Vec<u32> = [], priv arena: Vec<u32> = [] }
+
+@inline
+priv fn RootCounts.get(counts: RootCounts, root: blood.cfg.Root) -> u32 {
+    match root {
+        blood.cfg.Root.Local { local } => plan_borrow_vec_get(counts.local, blood.Ordinal.index(local))
+        blood.cfg.Root.Temp { temp } => plan_borrow_vec_get(counts.temp, blood.Ordinal.index(temp))
+        blood.cfg.Root.Arena { block } => plan_borrow_vec_get(counts.arena, blood.Ordinal.index(block))
+    }
+}
+
+priv fn RootCounts.add(mut counts: RootCounts, root: blood.cfg.Root, delta: u32, nl: u64, nt: u64, nb: u64) {
+    match root {
+        blood.cfg.Root.Local { local } => plan_borrow_vec_add(mut counts.local, blood.Ordinal.index(local), delta, nl)
+        blood.cfg.Root.Temp { temp } => plan_borrow_vec_add(mut counts.temp, blood.Ordinal.index(temp), delta, nt)
+        blood.cfg.Root.Arena { block } => plan_borrow_vec_add(mut counts.arena, blood.Ordinal.index(block), delta, nb)
+    }
+}
+
+priv fn RootCounts.sub(mut counts: RootCounts, root: blood.cfg.Root, delta: u32) {
+    match root {
+        blood.cfg.Root.Local { local } => plan_borrow_vec_sub(mut counts.local, blood.Ordinal.index(local), delta)
+        blood.cfg.Root.Temp { temp } => plan_borrow_vec_sub(mut counts.temp, blood.Ordinal.index(temp), delta)
+        blood.cfg.Root.Arena { block } => plan_borrow_vec_sub(mut counts.arena, blood.Ordinal.index(block), delta)
+    }
+}
+
+/// Lazy root-mutation, closure-capture, `Value`/`Shell` drop, and `UseId` user index shared across
+/// `plan_borrowed_binds` (`plan_rewrite_site` -> `plan_borrowed_place_indexed`).
+/// Counts mutating operand occurrences per root so rewriting a `UseSite` updates in O(1);
+/// `drop_off`/`drop_ids` stay invariant across `plan_defer_root_drop_indexed` (only `d.at` moves).
+priv struct PlanBorrowIndex {
+    priv built: bool = false
+    priv muts: RootCounts = RootCounts {}
+    /// The `muts` that store a local whole: its `let`, its rebinds.
+    priv sets: RootCounts = RootCounts {}
+    priv closures: RootCounts = RootCounts {}
+    priv site_mut: Vec<u32> = []
+    priv site_closure: Vec<u32> = []
+    priv has_drop: Vec<bool> = []
+    priv drop_off: Vec<u32> = []
+    priv drop_ids: Vec<u32> = []
+    /// The drops `plan_defer_root_drop_indexed` lets go.
+    priv let_go: Vec<bool> = []
+    priv copied_ops: Vec<CopyOrigin> = []
+    priv site_users_built: bool = false
+    priv site_users_off: Vec<u32> = []
+    priv site_users: Vec<u32> = []
+}
+
+priv struct PlanSiteUsersSink {
+    priv cur_op: u32
+    priv last_op: Vec<u64>
+    priv counts: Vec<u32>
+    priv pairs: Vec<(u32, u32)>
+}
+
+@inline
+priv fn PlanSiteUsersSink.record_site(mut s: PlanSiteUsersSink, site: blood.cfg.UseId) {
+    let si = blood.Ordinal.index(site)
+    let cur = s.cur_op.to_u64()
+    if si < s.last_op.len() && s.last_op[si] != cur {
+        s.last_op[si] = cur
+        s.counts[si] += 1
+        s.pairs.push((si.to_u32(), s.cur_op))
+    }
+}
+
+impl blood.cfg.RoleSink for PlanSiteUsersSink {
+    @inline
+    fn role(mut s: Self, _g: blood.cfg.Cfg, r: blood.cfg.Role) {
+        match r {
+            .AsWritten { site } => s.record_site(site)
+            .Stated { touch } => if touch.operand is .Site { site } { s.record_site(site) }
+        }
+    }
+}
+
+/// Builds a CSR mapping every `UseId` to all placed ops that reference it, walking `Cfg.each_role`
+/// via `PlanSiteUsersSink` so operand traversal shares the single table in `cfg_effects.blood`.
+priv fn plan_build_site_users(g: blood.cfg.Cfg) -> (Vec<u32>, Vec<u32>) {
+    let nu = g.uses.rows.len()
+    if nu == 0 { return ([], []) }
+    let sink = PlanSiteUsersSink {
+        cur_op: 0,
+        last_op: Vec.filled(nu, std.u64.MAX),
+        counts: Vec.filled(nu, 0),
+        pairs: Vec.with_capacity<(u32, u32)>(nu),
+    }
+    for bi in 0..g.blocks.rows.len() {
+        for oid in g.blocks.rows[bi].ops {
+            sink.cur_op = blood.Ordinal.index(oid).to_u32()
+            blood.cfg.Cfg.each_role<PlanSiteUsersSink>(g, g.op_view(oid), mut sink)
+        }
+    }
+    let PlanSiteUsersSink { counts, pairs, .. } = move sink
+    if pairs.len() == 0 { return ([], []) }
+    live_shell_pack_csr(nu, mut counts, pairs)
+}
+
+@derive(Copy)
+priv enum BorrowSiteKind { Mutation, Closure }
+
+priv fn plan_borrow_index_record_site(mut idx: PlanBorrowIndex, site: blood.cfg.UseId, root: blood.cfg.Root, kind: BorrowSiteKind, nu: u64, nl: u64, nt: u64, nb: u64) {
+    let si = blood.Ordinal.index(site)
+    idx.muts.add(root, 1u32, nl, nt, nb)
+    plan_borrow_vec_add(mut idx.site_mut, si, 1u32, nu)
+    if kind is BorrowSiteKind.Closure {
+        idx.closures.add(root, 1u32, nl, nt, nb)
+        plan_borrow_vec_add(mut idx.site_closure, si, 1u32, nu)
+    }
+}
+
+priv fn RootCounts.rebind(mut counts: RootCounts, sites: Vec<u32>, si: u64, old_root: blood.cfg.Root, new_root: blood.cfg.Root) {
+    let count = plan_borrow_vec_get(sites, si)
+    if count > 0u32 {
+        counts.sub(old_root, count)
+        counts.add(new_root, count, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn plan_borrow_index_rebind_site(mut idx: PlanBorrowIndex, site: blood.cfg.UseId, old_root: blood.cfg.Root, new_root: blood.cfg.Root) {
+    if old_root == new_root { return }
+    let si = blood.Ordinal.index(site)
+    idx.muts.rebind(idx.site_mut, si, old_root, new_root)
+    idx.closures.rebind(idx.site_closure, si, old_root, new_root)
+}
+
+/// Whether drop `d` drops its slot's whole value (no steps, `Value` kind).
+priv fn plan_drop_whole(d: blood.cfg.Drop) -> bool {
+    d.steps.len() == 0 && d.kind is blood.cfg.DropKind.Value
+}
+
+priv fn plan_borrow_index_ensure(mut idx: PlanBorrowIndex, env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>) {
+    if idx.built { return }
+    idx.built = true
+    let nl = if env.header.slots.len() > g.locals.rows.len() { env.header.slots.len() } else { g.locals.rows.len() }
+    let nt = g.temps.rows.len()
+    let nb = g.blocks.rows.len()
+    let nu = g.uses.rows.len()
+    if nl > 0 { idx.muts.local = Vec.filled(nl, 0u32) }
+    if nt > 0 { idx.muts.temp = Vec.filled(nt, 0u32) }
+    for i in 0..g.ops.rows.len() {
+        match g.ops.rows[i] {
+            blood.cfg.Op.Fill { dst } => {
+                let place = g.place_view(dst)
+                idx.muts.add(place.root, 1u32, nl, nt, nb)
+                if place.steps.len() == 0 { idx.sets.add(place.root, 1u32, nl, nt, nb) }
+            }
+            blood.cfg.Op.Bind { local, site } => {
+                idx.muts.add(blood.cfg.Root.Local { local }, 1u32, nl, nt, nb)
+                idx.sets.add(blood.cfg.Root.Local { local }, 1u32, nl, nt, nb)
+                if plan_use_taken_root(g, site) is .Some(root) {
+                    plan_borrow_index_record_site(mut idx, site, root, BorrowSiteKind.Mutation, nu, nl, nt, nb)
+                }
+            }
+            blood.cfg.Op.Read { site } => {
+                if plan_use_taken_root(g, site) is .Some(root) {
+                    plan_borrow_index_record_site(mut idx, site, root, BorrowSiteKind.Mutation, nu, nl, nt, nb)
+                }
+            }
+            blood.cfg.Op.Call { args, conventions } => {
+                let clim = conventions.len()
+                for j in 0..args.len() {
+                    if j >= clim { break }
+                    if !(conventions[j] is blood.Binder.View) {
+                        if args[j] is blood.cfg.Arg.Site { site } {
+                            plan_borrow_index_record_site(mut idx, site, g.place_view(g.use_site(site).place).root, BorrowSiteKind.Mutation, nu, nl, nt, nb)
+                        }
+                    }
+                }
+            }
+            blood.cfg.Op.Intrinsic { args, .. } => {
+                for j in 0..args.len() {
+                    if args[j] is blood.cfg.Arg.Site { site } {
+                        if plan_use_taken_root(g, site) is .Some(root) {
+                            plan_borrow_index_record_site(mut idx, site, root, BorrowSiteKind.Mutation, nu, nl, nt, nb)
+                        }
+                    }
+                }
+            }
+            blood.cfg.Op.Closure { captures, .. } => {
+                for j in 0..captures.len() {
+                    let site = captures[j]
+                    if plan_use_taken_root(g, site) is .Some(root) {
+                        plan_borrow_index_record_site(mut idx, site, root, BorrowSiteKind.Closure, nu, nl, nt, nb)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    if drops.len() > 0 {
+        let max_slot = env.header.slots.len()
+        for di in 0..drops.len() {
+            let s = drops[di].slot.to_u64() + 1u64
+            if s > max_slot { max_slot = s }
+        }
+        idx.has_drop = Vec.filled(max_slot, false)
+        let off = Vec.filled(max_slot + 1u64, 0u32)
+        let n_drops: u64 = 0
+        for di in 0..drops.len() {
+            let s = drops[di].slot.to_u64()
+            idx.has_drop[s] = true
+            if drops[di].kind is .Value | .Shell {
+                off[s + 1] += 1
+                n_drops += 1
+            }
+        }
+        if n_drops > 0 {
+            s2_csr_prefix(mut off)
+            let ids: Vec<u32> = Vec.filled(n_drops, 0)
+            for di in 0..drops.len() {
+                if drops[di].kind is .Value | .Shell {
+                    let s = drops[di].slot.to_u64()
+                    let pos = off[s].to_u64()
+                    ids[pos] = di.to_u32()
+                    off[s] += 1u32
+                }
+            }
+            s2_csr_restore(mut off)
+            idx.drop_off = move off
+            idx.drop_ids = move ids
+        }
+    }
+}
+
+priv fn plan_root_unchanged_indexed(mut idx: PlanBorrowIndex, env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, ix: PlanOrder, root: blood.cfg.Root, from_oi: blood.cfg.OpId, to_oi: blood.cfg.OpId) -> bool {
+    plan_borrow_index_ensure(mut idx, env, g, drops)
+    if idx.closures.get(root) != 0u32 { return false }
+    if idx.muts.get(root) == 0u32 { return true }
+    if plan_same_block_span(ix, blood.Ordinal.index(from_oi), blood.Ordinal.index(to_oi)) is .Some((block, fp, tp)) {
+        return plan_span_clear(g, root, block, fp, tp)
+    }
+    false
+}
+
+/// Whether one whole store is all that writes local `root`: a `let` nothing rebinds, or the slot a
+/// `match` keeps its scrutinee in. The store runs before every read of `root`, so no path from a
+/// read to the use of what it read runs the store again. A parameter is also written by its call.
+priv fn plan_root_set_once(g: blood.cfg.Cfg, idx: PlanBorrowIndex, root: blood.cfg.Root) -> bool {
+    root is blood.cfg.Root.Local { local } && blood.Ordinal.index(local) >= g.header.param_count.to_u64()
+        && idx.muts.get(root) == 1u32 && idx.sets.get(root) == 1u32
+}
+
+/// Whether a thin view copied out of `root` at `from` can be read through `root` at `to`:
+/// `root`'s own drop is moved past the use when it falls between them in one block
+/// (`plan_defer_root_drop_indexed`). Across blocks the copy stands unless `root` is never dropped.
+priv fn plan_root_drop_movable(env: blood.cfg.WriteEnv, ix: PlanOrder, drops: Vec<blood.cfg.Drop>, root: blood.cfg.Root, from: blood.cfg.OpId, to: blood.cfg.OpId) -> bool {
+    let slot = plan_root_slot(env, root) ?? return false
+    if plan_same_block_span(ix, blood.Ordinal.index(from), blood.Ordinal.index(to)) is .Some(_) { return true }
+    !drops.any(|d| d.slot.to_u64() == slot)
+}
+
+priv fn plan_root_drop_movable_indexed(mut idx: PlanBorrowIndex, env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, ix: PlanOrder, root: blood.cfg.Root, from: blood.cfg.OpId, to: blood.cfg.OpId) -> bool {
+    let slot = plan_root_slot(env, root) ?? return false
+    if plan_same_block_span(ix, blood.Ordinal.index(from), blood.Ordinal.index(to)) is .Some(_) { return true }
+    plan_borrow_index_ensure(mut idx, env, g, drops)
+    !(slot < idx.has_drop.len() && idx.has_drop[slot])
+}
+
+/// Under `Strict` a view local is copied where it is read (`Release.Copy`), so the copy is its
+/// last use and its drop lands there; a use that reads through the local in place of the copy
+/// (`v.inner` of `let v: view SharedWrap<T> = ..`) keeps it standing until that use. For a use in
+/// another block (a `match` arm's binding) the drop, which frees nothing, is let go.
+priv fn plan_defer_root_drop_indexed(env: blood.cfg.WriteEnv, ix: PlanOrder, g: blood.cfg.Cfg, mut drops: Vec<blood.cfg.Drop>, mut idx: PlanBorrowIndex, root: blood.cfg.Root, from: blood.cfg.OpId, to: blood.cfg.OpId) -> bool {
+    let slot = plan_root_slot(env, root) ?? return false
+    let (fb, fp) = plan_point_pos(ix, blood.cfg.Point.AfterOp { op: from }) ?? return false
+    let (tb, tp) = plan_point_pos(ix, blood.cfg.Point.BeforeOp { op: to }) ?? return false
+    plan_borrow_index_ensure(mut idx, env, g, drops)
+    if slot + 1u64 >= idx.drop_off.len() { return false }
+    let moved = false
+    let thin_root = plan_root_is_thin_view(env, root)
+    let lo = idx.drop_off[slot].to_u64()
+    let hi = idx.drop_off[slot + 1u64].to_u64()
+    for k in lo..hi {
+        let di = idx.drop_ids[k].to_u64()
+        if !plan_drop_whole(drops[di]) { continue }
+        if fb != tb {
+            if thin_root {
+                if idx.let_go.len() == 0 { idx.let_go = Vec.filled(drops.len(), false) }
+                idx.let_go[di] = true
+                moved = true
+            }
+        } else if plan_point_pos(ix, drops[di].at) is .Some((b, at)) {
+            if b == fb && at >= fp && at <= tp {
+                drops[di].at = .AfterOp { op: to }
+                moved = true
+            }
+        }
+    }
+    moved
+}
+
+priv fn plan_root_slot(env: blood.cfg.WriteEnv, root: blood.cfg.Root) -> Option<u64> {
+    match root {
+        blood.cfg.Root.Local { local } => Option.Some(blood.Ordinal.index(local))
+        blood.cfg.Root.Temp { temp } => match env.temp_slots.get_cloned(temp) { .Some(value) => Option.Some(value.to_u64()), .None => Option<u64>.None }
+        blood.cfg.Root.Arena => Option<u64>.None
+    }
+}
+
+/// Whether no op of `g` writes `root` (`plan_op_mutates_root`).
+priv fn plan_root_unwritten(g: blood.cfg.Cfg, root: blood.cfg.Root) -> bool {
+    for op in g.ops.rows { if plan_op_mutates_root(g, op, root) { return false } }
+    true
+}
+
+/// Whether `root` stands for the whole body: no op writes it and no drop ends it. A parameter
+/// nothing rebinds stands; a `let` local never does, since its own binding writes it.
+priv fn plan_root_stands(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, root: blood.cfg.Root) -> bool {
+    if !plan_root_unwritten(g, root) { return false }
+    let slot = plan_root_slot(env, root) ?? return false
+    !drops.any(|d| d.slot.to_u64() == slot)
+}
+
+priv fn plan_root_stands_indexed(mut idx: PlanBorrowIndex, env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, root: blood.cfg.Root) -> bool {
+    plan_borrow_index_ensure(mut idx, env, g, drops)
+    if idx.muts.get(root) != 0u32 { return false }
+    let slot = plan_root_slot(env, root) ?? return false
+    !(slot < idx.has_drop.len() && idx.has_drop[slot])
+}
+
+@inline
+priv fn plan_root_unchanged_or(use_index: bool, mut idx: PlanBorrowIndex, env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, ix: PlanOrder, root: blood.cfg.Root, from_oi: blood.cfg.OpId, to_oi: blood.cfg.OpId) -> bool {
+    if use_index { plan_root_unchanged_indexed(mut idx, env, g, drops, ix, root, from_oi, to_oi) }
+    else { plan_root_unchanged(g, ix, root, from_oi, to_oi) }
+}
+
+@inline
+priv fn plan_root_stands_or(use_index: bool, mut idx: PlanBorrowIndex, env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, root: blood.cfg.Root) -> bool {
+    if use_index { plan_root_stands_indexed(mut idx, env, g, drops, root) }
+    else { plan_root_stands(env, g, drops, root) }
+}
+
+@inline
+priv fn plan_root_drop_movable_or(use_index: bool, mut idx: PlanBorrowIndex, env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, ix: PlanOrder, root: blood.cfg.Root, from: blood.cfg.OpId, to: blood.cfg.OpId) -> bool {
+    if use_index { plan_root_drop_movable_indexed(mut idx, env, g, drops, ix, root, from, to) }
+    else { plan_root_drop_movable(env, ix, drops, root, from, to) }
+}
+
+/// Whether a thin view copied from `root` at `from_oi` can safely be read through `root` at
+/// `to_oi`: both endpoints must be placed without a non-forward same-block span, and either
+/// `root` is unchanged with movable drops across `from_oi..to_oi` (and no intervening projected
+/// `Value` or `Shell` drop on a composite slot), or (when indexed with `CopyOrigin.WholeThin`)
+/// `root` is a single-store whole thin-view local whose drop frees nothing and may be let go
+/// across blocks (`plan_root_set_once` + `plan_root_is_thin_view`).
+priv fn plan_copy_root_reachable(
+    ctx: PlanBorrowCtx,
+    g: blood.cfg.Cfg,
+    drops: Vec<blood.cfg.Drop>,
+    mut idx: PlanBorrowIndex,
+    lookup: BorrowLookup,
+    root: blood.cfg.Root,
+    from_oi: blood.cfg.OpId,
+    to_oi: blood.cfg.OpId,
+    origin: CopyOrigin,
+) -> bool {
+    let (fb, fp) = plan_point_pos(ctx.ix, .AfterOp { op: from_oi }) ?? return false
+    let (tb, tp) = plan_point_pos(ctx.ix, .BeforeOp { op: to_oi }) ?? return false
+    if fb == tb && tp < fp { return false }
+    let indexed = lookup is .Indexed
+    let root_thin = plan_root_is_thin_view(ctx.env, root)
+    if plan_root_unchanged_or(indexed, mut idx, ctx.env, g, drops, ctx.ix, root, from_oi, to_oi)
+        && plan_root_drop_movable_or(indexed, mut idx, ctx.env, g, drops, ctx.ix, root, from_oi, to_oi) {
+        if fb == tb && !root_thin {
+            if plan_root_slot(ctx.env, root) is .Some(slot) {
+                if indexed {
+                    let (lo, hi) = s2_drop_span(idx.drop_off, slot)
+                    for k in lo..hi {
+                        let d = drops[idx.drop_ids[k].to_u64()]
+                        if !plan_drop_whole(d) {
+                            if plan_point_pos(ctx.ix, d.at) is .Some((b, at)) {
+                                if b == fb && at >= fp && at <= tp { return false }
+                            }
+                        }
+                    }
+                } else {
+                    for d in drops {
+                        if d.slot.to_u64() != slot { continue }
+                        if (d.steps.len() > 0 && d.kind is .Value) || d.kind is .Shell {
+                            if plan_point_pos(ctx.ix, d.at) is .Some((b, at)) {
+                                if b == fb && at >= fp && at <= tp { return false }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if indexed && origin is .WholeThin && root_thin {
+        plan_borrow_index_ensure(mut idx, ctx.env, g, drops)
+        return plan_root_set_once(g, idx, root)
+    }
+    false
+}
+
+/// Shared reachability + addressability check for `Copy`-derived thin views in
+/// `plan_borrowed_place_impl` (both `Op.Read` and chained `BufGet`).
+priv fn plan_borrowed_copy_place(
+    ctx: PlanBorrowCtx,
+    g: blood.cfg.Cfg,
+    drops: Vec<blood.cfg.Drop>,
+    mut memo: compiler.AbiMemo,
+    mut bidx: PlanBorrowIndex,
+    lookup: BorrowLookup,
+    root: blood.cfg.Root,
+    move steps: Vec<blood.cfg.Step>,
+    def_oi: blood.cfg.OpId,
+    use_oi: blood.cfg.OpId,
+    origin: CopyOrigin,
+) -> Option<BorrowedPlace> {
+    if !plan_copy_root_reachable(ctx, g, drops, mut bidx, lookup, root, def_oi, use_oi, origin) {
+        return .None
+    }
+    if !plan_place_addressable(ctx.env, root, steps, mut memo) { return .None }
+    .Some(BorrowedPlace {
+        root,
+        steps: move steps,
+        copied_at: .Some(def_oi),
+        copy_origin: origin,
+    })
+}
+
+/// Trace a computed temp back through borrowed reads, tuple wrappers and `BufGet` element reads
+/// to the addressable slot place it projects, or to the `Deref` of the computed thin shared view
+/// it reads through, so the use reads that place without a retain. A
+/// `BufGet` element is read in place only when it is counted (its result holds a loan on the
+/// buffer) and nothing changes the buffer between the get and the use: a `Bits`
+/// element holds no loan, so a `buf_set`/`buf_truncate` in between is legal and the copy stands.
+/// A `Lend`'s view outlives the op itself (`take_two(env.program.files[i], { env = ..; 0 })`
+/// holds it across the rebind). It lends through the slot place only where that place's root
+/// stands for the whole body (`plan_root_stands`); elsewhere lowering stages the view it read and
+/// lends through the staged slot's `Deref`. The BIR verifier accepts either shape, since
+/// rebinding `env` or reusing the staged slot only repoints a view (`own_repoints_view`). Staging
+/// stays for `let` wrappers because the BIR interpreter cannot yet run a lend straight through a
+/// `let` local's view field (`env.program.files[i]` in `sec_vix.entry` fails "expected heap cell").
+priv fn plan_borrowed_place(ctx: PlanBorrowCtx, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, mut memo: compiler.AbiMemo, use_oi: blood.cfg.OpId, temp: blood.cfg.TempId, steps: Vec<blood.cfg.Step>) -> Option<BorrowedPlace> {
+    let idx = PlanBorrowIndex {}
+    plan_borrowed_place_impl(ctx, g, drops, mut memo, mut idx, false, use_oi, temp, steps)
+}
+
+priv fn plan_borrowed_place_indexed(ctx: PlanBorrowCtx, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, mut memo: compiler.AbiMemo, mut idx: PlanBorrowIndex, use_oi: blood.cfg.OpId, temp: blood.cfg.TempId, steps: Vec<blood.cfg.Step>) -> Option<BorrowedPlace> {
+    plan_borrowed_place_impl(ctx, g, drops, mut memo, mut idx, true, use_oi, temp, steps)
+}
+
+priv fn plan_borrowed_place_impl(ctx: PlanBorrowCtx, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, mut memo: compiler.AbiMemo, mut bidx: PlanBorrowIndex, use_index: bool, use_oi: blood.cfg.OpId, temp: blood.cfg.TempId, steps: Vec<blood.cfg.Step>) -> Option<BorrowedPlace> {
+    let lookup: BorrowLookup = if use_index { .Indexed } else { .Direct }
+    let outlives = g.op_view(use_oi) is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.Lend, .. }
+    let cur = temp
+    let suffix = steps.clone()
+    let through_buf = false
+    for _depth in 0..ctx.defs.len() {
+        let ti = blood.Ordinal.index(cur)
+        if ti >= ctx.defs.len() { return .None }
+        let def_oi = ctx.defs[ti] ?? return .None
+        let di = blood.Ordinal.index(def_oi)
+        let def_copy: CopyOrigin = if use_index && di < bidx.copied_ops.len() { bidx.copied_ops[di] } else { .None }
+        let def_copied = !(def_copy is .None)
+        match g.op_view(def_oi) {
+            blood.cfg.Op.Read { site: read_site } => {
+                let pl = g.place_view(g.use_site(read_site).place)
+                let rel = blood.at(ctx.p.release, read_site)
+                let combined = pl.steps.clone()
+                combined.append_move(move suffix)
+                if pl.root is .Temp { temp: inner } && blood.cfg.cfg_defines(ctx.env, inner) {
+                    // A non-Read intermediate hop ends the root's loan here; do not rewrite past it.
+                    if !(rel is .Read) || def_copied { return .None }
+                    cur = inner
+                    suffix = combined
+                    continue
+                }
+                if outlives && !plan_root_stands_or(use_index, mut bidx, ctx.env, g, drops, pl.root) { return .None }
+                let is_copy = rel is .Copy
+                if !(rel is .Read) && !(is_copy && plan_is_thin_view(ctx.env, pl.ty)) { return .None }
+                if is_copy || def_copied {
+                    let whole_thin = plan_root_is_thin_view(ctx.env, pl.root)
+                        && (if is_copy { pl.steps.len() == 0 && (!def_copied || def_copy is .WholeThin) } else { def_copy is .WholeThin })
+                    let origin: CopyOrigin = if whole_thin && !through_buf { .WholeThin } else { .Projected }
+                    return plan_borrowed_copy_place(ctx, g, drops, mut memo, mut bidx, lookup, pl.root, move combined, def_oi, use_oi, origin)
+                }
+                if through_buf && !plan_root_unchanged_or(use_index, mut bidx, ctx.env, g, drops, ctx.ix, pl.root, def_oi, use_oi) { return .None }
+                if !plan_place_addressable(ctx.env, pl.root, combined, mut memo) { return .None }
+                return .Some(BorrowedPlace { root: pl.root, steps: combined })
+            }
+            blood.cfg.Op.Make { shape: blood.cfg.Shape.Tuple, parts } => {
+                if suffix.len() == 0 { return .None }
+                let blood.cfg.Step.Field { index } = suffix[0] else { return .None }
+                if index.to_u64() >= parts.len() { return .None }
+                cur = parts[index.to_u64()]
+                let rest: Vec<blood.cfg.Step> = []
+                for k in 1..suffix.len() { rest.push(suffix[k]) }
+                suffix = rest
+            }
+            blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufGet, args } => {
+                if args.len() != 2 || ctx.env.op_buf_take(def_oi) { return .None }
+                let ei = blood.Ordinal.index(g.temp_ty(cur))
+                if ei >= ctx.env.types.len() || !compiler.owns_buf(ctx.env.module, ctx.env.types[ei], mut memo) { return .None }
+                let blood.cfg.Arg.Site { site: buf_site } = args[0] else { return .None }
+                let blood.cfg.Arg.Temp { temp: idx } = args[1] else { return .None }
+                if !(blood.at(ctx.p.release, buf_site) is blood.Release.Read) { return .None }
+                let pl = g.place_view(g.use_site(buf_site).place)
+                let combined = pl.steps.clone()
+                combined.push(blood.cfg.Step.Element { at: idx })
+                combined.append_move(move suffix)
+                if pl.root is .Temp { temp: inner } && blood.cfg.cfg_defines(ctx.env, inner) {
+                    if def_copied { return .None }
+                    cur = inner
+                    suffix = combined
+                    through_buf = true
+                    continue
+                }
+                if outlives && !plan_root_stands_or(use_index, mut bidx, ctx.env, g, drops, pl.root) { return .None }
+                if def_copied {
+                    return plan_borrowed_copy_place(ctx, g, drops, mut memo, mut bidx, lookup, pl.root, move combined, def_oi, use_oi, .Projected)
+                }
+                if !plan_root_unchanged_or(use_index, mut bidx, ctx.env, g, drops, ctx.ix, pl.root, def_oi, use_oi) { return .None }
+                if !plan_place_addressable(ctx.env, pl.root, combined, mut memo) { return .None }
+                return .Some(BorrowedPlace { root: pl.root, steps: combined })
+            }
+            _ => {
+                // A computed thin shared view (`match v().node { .S { f } => .. }`): the use reads
+                // through its `Deref`, and lowering stages the view in a scratch slot it reads
+                // (`lower_stage_declarations`); rewriting that slot only repoints the view
+                // (`own_repoints_view`). A `Lend` outlives the op, so it keeps its own staging, and
+                // a `BufGet` hop stays copied: nothing here proves the viewed buffer unchanged
+                // between the get and the use (`plan_root_unchanged` sees only the view temp).
+                // The view's call lends only what the checker sees (`plan_lent_views`), and no
+                // `Deref` on the way crosses a `mut` reference.
+                if cur == temp || outlives || through_buf || suffix.len() == 0 || !(suffix[0] is blood.cfg.Step.Deref || suffix[0] is blood.cfg.Step.Element) { return .None }
+                if ti >= ctx.lent.len() || !ctx.lent[ti] { return .None }
+                let start = plan_bir_ty(ctx.env, g.temp_ty(cur)) ?? return .None
+                if !plan_steps_addressable(ctx.env, start, suffix, mut memo, false) { return .None }
+                return Option.Some(BorrowedPlace { root: blood.cfg.Root.Temp { temp: cur }, steps: suffix })
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn plan_compares(op: std.meta.BinOp) -> bool {
+    op is std.meta.BinOp.Eq || op is std.meta.BinOp.Ne || op is std.meta.BinOp.Lt || op is std.meta.BinOp.Le || op is std.meta.BinOp.Gt || op is std.meta.BinOp.Ge
+}
+
+/// Whether operand `arg` reads `want` directly or as a place root/element index, without allocating.
+@inline
+priv fn plan_arg_reads_temp(g: blood.cfg.Cfg, arg: blood.cfg.Arg, want: blood.cfg.TempId) -> bool {
+    match arg {
+        blood.cfg.Arg.Temp { temp } => temp == want
+        blood.cfg.Arg.Site { site } => plan_place_reads_temp(g, g.use_site(site).place, want)
+    }
+}
+
+/// Whether `op` is an `Op.Read` whose destination register is already non-owning (`Borrowed`, or
+/// `Plain` non-`Counted`), so a `Release.Take` at `op` can be demoted to `Release.Read` after
+/// register layout without leaving a `TakeSlot` on a `LendingTemp` slot.
+@inline
+priv fn plan_can_untake_plain(g: blood.cfg.Cfg, p: blood.cfg.Plan, op: blood.cfg.OpId) -> bool {
+    let oi = blood.Ordinal.index(op)
+    if oi >= g.ops.rows.len() { return false }
+    let .Read { dst: read, .. } = g.ops.rows[oi] else { return false }
+    let ri = blood.Ordinal.index(read)
+    if ri >= p.temps.flags.len() { return false }
+    let kind = p.temps.flags[ri].kind
+    kind.own is .Borrowed || (kind.own is .Plain && !(kind.storage is .Counted))
+}
+
+/// A local that holds a view loan owns nothing, so a `move` out of it moves nothing: a taking
+/// read of it becomes a plain read, since `TakeSlot` from a lending slot is a `BorrowedWrite`
+/// (e.g. `exact_f64`'s `move a` of an arena slice). A `.copy()` read stays a copy: it
+/// copies at the read, where live ends the loan, and a plain read would put the copy at the later
+/// store, after the lender's drop (`short_hash`'s `hex[0..8].copy()`, a `LenderKilled`).
+/// `plain_only`: registers are already laid out, so only a read whose register is not owned is
+/// changed (an owned one cannot become a plain read).
+priv fn plan_untake_use(g: blood.cfg.Cfg, mut p: blood.cfg.Plan, ui: u64, op: blood.cfg.OpId, plain_only: bool) fails { blood.Unsupported } {
+    if !(ui < p.release.rows.len() && p.release.rows[ui] is blood.Release.Take) { return }
+    if plain_only {
+        if !plan_can_untake_plain(g, p, op) { return }
+    } else if !(g.op_view(op) is .Read) {
+        return
+    }
+    plan_set_release(mut p, blood.Ordinal.of(ui), blood.Release.Read)?
+}
+
+/// Read-only inputs shared by `plan_borrowed_binds`, `plan_rewrite_site`, and `plan_borrowed_place`.
+@derive(Copy)
+priv struct PlanBorrowCtx {
+    priv env: view blood.cfg.WriteEnv
+    priv ix: view PlanOrder
+    priv p: view blood.cfg.Plan
+    priv defs: view Vec<Option<blood.cfg.OpId>>
+    priv lent: view Vec<bool>
+}
+
+/// A pattern `Bind` or borrowed `Read` of a computed projection reads the slot place it projects
+/// (`LoadPlace(Read)`) instead of `ExtractField`/`ExtractEnumField`, which always retain.
+priv fn plan_rewrite_site(ctx: PlanBorrowCtx, mut g: blood.cfg.Cfg, mut drops: Vec<blood.cfg.Drop>, mut memo: compiler.AbiMemo, mut idx: PlanBorrowIndex, oi: blood.cfg.OpId, site: blood.cfg.UseId) -> bool fails { blood.Unsupported } {
+    let source = blood.Column.get_view(g.places, g.use_site(site).place)
+    let moved = false
+    if source.root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(ctx.env, temp) {
+        let old_root = blood.cfg.Root.Temp { temp }
+        let source_ty = source.ty
+        if plan_borrowed_place_indexed(ctx, g, drops, mut memo, mut idx, oi, temp, source.steps) is .Some(BorrowedPlace { root, steps, copied_at, copy_origin }) {
+            if copied_at is .Some(from) {
+                // Rewriting `site` in place updates every placed op referencing `site` (not only
+                // `oi` and a single outer consumer, but also any reservation-exit `Op.Read` on a
+                // diverging branch). Verify `Lend` standing and `Copy`-root reachability for every
+                // placed user before mutating `drops` or `g.uses`; if any user cannot be covered
+                // safely, skip rewriting `site`.
+                if !idx.site_users_built {
+                    let (su_off, su_ids) = plan_build_site_users(g)
+                    idx.site_users_off = move su_off
+                    idx.site_users = move su_ids
+                    idx.site_users_built = true
+                }
+                let (lo, hi) = s2_drop_span(idx.site_users_off, blood.Ordinal.index(site))
+                let cross_target: Option<blood.cfg.OpId> = .None
+                let same_target: Option<blood.cfg.OpId> = .None
+                let same_pos: u64 = 0
+                let fi = blood.Ordinal.index(from)
+                for ui in lo..hi {
+                    let u_oi: blood.cfg.OpId = blood.Ordinal.of(idx.site_users[ui].to_u64())
+                    if u_oi != oi {
+                        let u_outlives = g.op_view(u_oi) is .Intrinsic { row: .Lend, .. }
+                        if (u_outlives && !plan_root_stands_indexed(mut idx, ctx.env, g, drops, root))
+                            || !plan_copy_root_reachable(ctx, g, drops, mut idx, .Indexed, root, from, u_oi, copy_origin) {
+                            return false
+                        }
+                    }
+                    if plan_same_block_span(ctx.ix, fi, blood.Ordinal.index(u_oi)) is .Some((_, _, tp)) {
+                        if same_target is .None || tp > same_pos {
+                            same_pos = tp
+                            same_target = .Some(u_oi)
+                        }
+                    } else if cross_target is .None {
+                        cross_target = .Some(u_oi)
+                    }
+                }
+                let defer_target = if cross_target is .None { same_target } else { cross_target }
+                if defer_target is .Some(defer_to) {
+                    moved = plan_defer_root_drop_indexed(ctx.env, ctx.ix, g, mut drops, mut idx, root, from, defer_to)
+                }
+                compiler.ensure_vec(mut idx.copied_ops, g.ops.rows.len(), .None)
+                idx.copied_ops[blood.Ordinal.index(oi)] = copy_origin
+                for ui in lo..hi {
+                    idx.copied_ops[idx.site_users[ui].to_u64()] = copy_origin
+                }
+            }
+            let path_steps = [blood.cfg.place_step(s) for s in steps]
+            let path = blood.push_id(mut g.paths, blood.cfg.Path { root, steps: path_steps, up: Option.None })
+            let place = blood.push_id(mut g.places, blood.cfg.Place { root, steps, ty: source_ty, path, up: Option.None })
+            let u = g.use_site(site)
+            own_put(mut g.uses, site, blood.cfg.UseSite { place, ..u }, own_span_site(g.op_span(oi)))?
+            if idx.built { plan_borrow_index_rebind_site(mut idx, site, old_root, root) }
+        }
+    }
+    moved
+}
+
+/// Zero-retain projection chains: a pattern bind into a loan-holding local, a borrowed read of
+/// counted text, a borrowed `BufGet`/`BufLen`/`BufSlice`/`BufStrView` buffer, a `Lend` through a
+/// computed view (`env.program.files[i].parsed`) and a call's `view` argument all read the slot
+/// place their computed temp projects, so `Borrowed{loan}` carries
+/// across `str_slice`, borrowed `BufGet`, lent calls and join temps. `ctx.defs` are `g`'s unique
+/// temp definitions and `ctx.lent` the views read through in place (`plan_lent_views`).
+priv fn plan_borrowed_binds(ctx: PlanBorrowCtx, facts: blood.Facts, ret_temps: Vec<bool>, local_loans: Vec<u32>, mut g: blood.cfg.Cfg, mut memo: compiler.AbiMemo, mut acts: PlanActs) fails { blood.Unsupported } {
+    let moved = false
+    let idx = PlanBorrowIndex {}
+    let call_sites: Vec<blood.cfg.UseId> = []
+    let nops = g.ops.rows.len()
+    for i in 0..nops {
+        let oi: blood.cfg.OpId = blood.Ordinal.of(i)
+        if i >= ctx.ix.op_block.len() || ctx.ix.op_block[i] is .None { continue }
+        if ctx.env.op_slot(oi) is Option.Some { continue }
+        let single: Option<blood.cfg.UseId> = Option.None
+        call_sites.truncate(0)
+        match g.ops.rows[i] {
+            blood.cfg.Op.Bind { local, site, .. } => {
+                let li = blood.Ordinal.index(local)
+                if li < local_loans.len() && local_loans[li] != std.u32.MAX { single = Option.Some(site) }
+            }
+            blood.cfg.Op.Read { dst, site, .. } => if !ret_temps[blood.Ordinal.index(dst)] {
+                let si = blood.Ordinal.index(site)
+                let u = g.uses.rows[si]
+                let spi = blood.Ordinal.index(u.place)
+                if g.places.rows[spi].root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(ctx.env, temp) {
+                    let ti = blood.Ordinal.index(g.places.rows[spi].ty)
+                    if !(u.how is blood.cfg.Use.Copy || u.how is blood.cfg.Use.Move) && ctx.p.release.rows[si] is blood.Release.Read && si < facts.release.rows.len() && facts.release.rows[si] is blood.Release.Read && ti < ctx.env.types.len() && compiler.owns_buf(ctx.env.module, ctx.env.types[ti], mut memo) {
+                        single = Option.Some(site)
+                    }
+                }
+            }
+            blood.cfg.Op.Intrinsic { row, args, .. } if args.len() > 0 && ((row is blood.intrinsics.IntrinsicId.BufGet && !ctx.env.op_buf_take(oi)) || row is blood.intrinsics.IntrinsicId.BufLen || row is blood.intrinsics.IntrinsicId.BufSlice || row is blood.intrinsics.IntrinsicId.RtSliceFromParts || row is blood.intrinsics.IntrinsicId.RtBindBorrow || row is blood.intrinsics.IntrinsicId.BufStrView || (row is blood.intrinsics.IntrinsicId.Lend && args.len() == 1)) => {
+                if args[0] is blood.cfg.Arg.Site { site } { single = Option.Some(site) }
+            }
+            blood.cfg.Op.Call { args, conventions, .. } => {
+                for j in 0..args.len() {
+                    if j < conventions.len() && conventions[j] is blood.Binder.View && args[j] is blood.cfg.Arg.Site { site } && blood.at(ctx.p.release, site) is blood.Release.Read {
+                        let spi = blood.Ordinal.index(g.use_site(site).place)
+                        if g.places.rows[spi].root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(ctx.env, temp) {
+                            call_sites.push(site)
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+        if single is .Some(site) {
+            if plan_rewrite_site(ctx, mut g, mut acts.drops, mut memo, mut idx, oi, site)? { moved = true }
+        } else if call_sites.len() > 0 {
+            for ci in 0..call_sites.len() {
+                if plan_rewrite_site(ctx, mut g, mut acts.drops, mut memo, mut idx, oi, call_sites[ci])? { moved = true }
+            }
+        }
+    }
+    // A moved drop may now share its point with a lender's: holders still drop first.
+    if moved {
+        let order = plan_unwind_order(g, ctx.env, facts, acts.drops)
+        if idx.let_go.len() > 0 { order = [i for i in order if !idx.let_go[i]] }
+        acts.drops = [acts.drops[i].clone() for i in order]
+        acts.unknown = [acts.unknown[i] for i in order]
+        if acts.requires_s2.len() > 0 { acts.requires_s2 = [acts.requires_s2[i] for i in order] }
+    }
+}

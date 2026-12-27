@@ -1,0 +1,571 @@
+/// CLI entrypoint (`@derive(cli.Command)`), streaming stdin / low-RSS atomic file routing, quiet `EPIPE`.
+namespace blood_sd
+
+/// The release triple: the one place this build's `X.Y.Z` is stated; `--version` derives from it.
+pub const VERSION_TRIPLE: str = "0.1.0"
+
+/// `--version`'s line and the name `cli.parse_versioned` is told, derived so the number above is
+/// the only copy.
+pub const VERSION: str = "blood-sd ${VERSION_TRIPLE}"
+
+pub const STREAM_CHUNK: u64 = 262144
+pub const HELP: str = "usage: blood-sd [OPTIONS] FIND REPLACE [FILES...]\n\nFind and replace text across stdin or files (atomic in-place rename).\nWith no FILE, or when FILE is - before --, read stdin (use -- - for a literal -).\n\nOptions:\n  -F, --fixed-strings         Treat FIND and REPLACE as literal strings (no escape or $$ expansion)\n  -p, --preview               Print unified diff preview to stdout without modifying files\n  -n, --max-replacements N    Cap replacements per file (0 = unlimited)\n  -f, --flags FLAGS           Match flags: c (case-sensitive), e (disable multi-line), i (ignore-case), m (multi-line, default), s (dot matches newline), w (whole-word)\n      --stdin                 Read from standard input and write to standard output\n      --json                  Print JSON summary {files_scanned, files_changed, replacements, preview?}\n      --completions SHELL     Print shell completion script (bash, zsh, or fish) and exit 0\n  -h, --help                  Show this help and exit 0\n  -V, --version               Show version and exit 0\n\nReplacement syntax (regex mode):\n  \\n, \\r, \\t, \\\\              Newline, carriage return, tab, backslash\n  \\b, \\f, \\', \\\"              Backspace, form feed, single quote, double quote\n  \\xHH, \\uHHHH, \\NN, \\NNN     Hex, Unicode, or octal (UTF-8 output)\n  Invalid escapes keep all backslashes literal.\n  $$$$                          Literal $$\n  $$0, $${0}                    Entire matched text\n  $$1, $${1}                    Numbered capture group (1-based)\n  $$name, $${name}              Named capture group ((?P<name>...) or (?<name>...))\n\nExit codes: 0 success (including EPIPE), 2 usage / regex / capture / I/O error.\n"
+
+@derive(cli.Command)
+priv struct RawCli {
+    @cli.Command(short: "F") fixed_strings: bool,
+    @cli.Command(short: "p") preview: bool,
+    @cli.Command(short: "n", last_wins: true, default: "0") max_replacements: u64,
+    @cli.Command(short: "f") flags: Vec<str>,
+    stdin: bool,
+    json: bool,
+    @cli.Command(positional: true) find: str,
+    @cli.Command(positional: true) repl: str,
+    @cli.Command(positional: true) files: Vec<cli.RawOperand>,
+}
+
+/// One target operand: `-` before `--` reads stdin, while `-- -` names a literal file `-`.
+pub enum Target { Stdin, File { path: str } }
+
+pub struct Options {
+    fixed: bool, preview: bool, max_repl: u64, flags: Flags, json: bool,
+    find: str, repl: str, files: Vec<Target>,
+    raw_files: Vec<Option<std.path.OsPath>> = [],
+}
+@derive(Copy)
+pub struct RunStats {
+    scanned: u64 = 0, changed: u64 = 0, replacements: u64 = 0,
+    had_error: bool = false, broken_pipe: bool = false,
+}
+
+pub fn parse_raw(raw_args: [std.bytes.Bytes]) -> Options fails { SdError } {
+    let raw: RawCli = try { cli.parse_versioned_bytes<RawCli>("blood-sd", VERSION, raw_args)? } catch {
+        cli.Usage { kind, message, .. } => fail match kind {
+            .Version => SdError.Version
+            .Help => SdError.Help
+            .Completion => SdError.Completion { script: message }
+            .Error => SdError.Usage { detail: message }
+        }
+    }
+    let RawCli { fixed_strings, preview, max_replacements, flags: raw_flags, stdin, json, find, repl, files: raw_ops } = raw
+    let flags: Flags = parse_flags(raw_flags)?
+    let raw_targets: Vec<Target> = Vec.with_capacity(raw_ops.len())
+    let raw_paths: Vec<Option<std.path.OsPath>> = Vec.with_capacity(raw_ops.len())
+    for op in raw_ops {
+        if op.is_stdin() {
+            raw_targets.push(Target.Stdin)
+            raw_paths.push(.None)
+        } else {
+            raw_targets.push(Target.File { path: op.path.display_safe() })
+            raw_paths.push(.Some(op.path.clone()))
+        }
+    }
+    if stdin && raw_targets.len() > 0 && !(raw_targets.len() == 1 && (raw_targets[0] is Target.Stdin)) {
+        fail SdError.Usage { detail: "--stdin cannot be combined with file paths" }
+    }
+    let use_stdin: bool = stdin || raw_targets.len() == 0
+    let files: Vec<Target> = if use_stdin { [Target.Stdin] } else { raw_targets }
+    let raw_files: Vec<Option<std.path.OsPath>> = if use_stdin { [.None] } else { raw_paths }
+    Options { fixed: fixed_strings, preview, max_repl: max_replacements, flags, json, find, repl, files, raw_files }
+}
+
+priv fn emit_out(data: [u8], mut st: RunStats) needs { std.sys.Stdio } {
+    try { if !std.sys.Stdio.write_out_or_broken_pipe(data)? { st.broken_pipe = true } } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("blood-sd: stdout: $path $kind")
+            st.had_error = true
+        }
+    }
+}
+
+priv fn report_error(e: SdError) -> u8 needs { std.sys.Stdio } {
+    let st = RunStats {}
+    match e {
+        .Help => {
+            emit_out(HELP, mut st)
+            if st.had_error { 2 } else { 0 }
+        }
+        .Version => {
+            emit_out("$VERSION\n", mut st)
+            if st.had_error { 2 } else { 0 }
+        }
+        .Completion { script } => {
+            emit_out(script, mut st)
+            if st.had_error { 2 } else { 0 }
+        }
+        .Usage { detail } => {
+            std.sys.Stdio.eprintln("blood-sd: $detail (try `blood-sd --help`)")
+            2
+        }
+        .BadFlag { flag } => {
+            std.sys.Stdio.eprintln("blood-sd: unknown flag '$flag' (supported: c, e, i, m, s, w)")
+            2
+        }
+        .BadRegex { from, to, why } => {
+            std.sys.Stdio.eprintln("blood-sd: invalid regex: $why (bytes $from..$to)")
+            2
+        }
+        .BadTemplate { detail } => {
+            std.sys.Stdio.eprintln("blood-sd: invalid replacement: $detail")
+            2
+        }
+    }
+}
+
+priv fn ensure_read_spare(mut into: std.bytes.Bytes) {
+    let len: u64 = into.len()
+    if into.cap() - len < std.sys.READ_SPARE {
+        let grow: u64 = if len > STREAM_CHUNK { len } else { STREAM_CHUNK }
+        into.reserve(grow)
+    }
+}
+
+priv fn stream_rem(max_repl: u64, total_count: u64) -> u64 {
+    if max_repl == 0u64 || total_count >= max_repl { 0u64 } else { max_repl - total_count }
+}
+
+/// Shared 256 KiB chunk-streaming loop driving stdin and large (`> 256 KiB`) regular files for
+/// non-preview streamable engines (preview and non-line-safe engines read the whole input).
+/// Read-buffer memory stays bounded by `STREAM_CHUNK` plus match overlap for fixed strings, or by
+/// `STREAM_CHUNK` plus the longest newline-free line on line-safe engines (an incomplete line
+/// grows `in_buf` via `ensure_read_spare` until `\n` or EOF); matching files also buffer rewritten
+/// output inside `emit_chunk` (`file_out`) before write-on-success. `emit_chunk(data, count,
+/// consumed)` borrows the processed slice directly before `consumed` bytes are dropped, returning
+/// `false` to stop early (e.g. on `EPIPE`).
+@derive(Copy)
+priv struct StreamPos { prev_word: bool = false, pending_eof: bool = false, at_eof: bool = false }
+
+@inline
+priv fn stream_apply(
+    engine: Engine, max_repl: u64, mut re_scratch: ReplaceScratch, mut spos: StreamPos,
+    read_next: |mut std.bytes.Bytes| -> u64 fails E,
+    emit_chunk: |[u8], u64, u64| -> bool fails E,
+) -> u64 fails E {
+    // +2048 B skews `out_buf` away from `in_buf + 0x40010` to avoid 4 KiB-aliasing stalls on `memcpy`.
+    let in_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STREAM_CHUNK + 2048u64)
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hits_buf: buf<u64> = std.buf.new<u64>()
+    let pike_work: Option<regex.PikeWork> = match engine {
+        Engine.RegexCap { pike, .. } => Option.Some(pike.work()),
+        Engine.PivotAscii { pike, .. } => Option.Some(pike.work()),
+        _ => Option.None,
+    }
+    let total_count: u64 = 0u64
+    let prev_word: bool = spos.prev_word
+    let done_limit: bool = false
+    let no_nl_to: u64 = 0u64
+    let pending_eof: bool = spos.pending_eof
+    let eof: bool = false
+    loop {
+        if !eof && !done_limit {
+            ensure_read_spare(mut in_buf)
+            let got: u64 = read_next(mut in_buf)?
+            if got == 0u64 { eof = true }
+        }
+        let n: u64 = in_buf.len()
+        let do_emit: bool = false
+        let use_out: bool = false
+        let emit_end: u64 = 0u64
+        let step_count: u64 = 0u64
+        let consumed: u64 = 0u64
+        let stop_after: bool = false
+        if n == 0u64 {
+            if !eof { continue }
+            if pending_eof && !done_limit {
+                let rem: u64 = stream_rem(max_repl, total_count)
+                let r: StreamRes = step_stream_chunk(engine, mut in_buf, true, 0u64, rem, mut prev_word, mut hits_buf, mut pike_work, mut re_scratch, mut out_buf)
+                if r.count > 0u64 || r.used_out {
+                    do_emit = true
+                    use_out = r.used_out
+                    emit_end = if r.used_out && r.out_len <= out_buf.len() { r.out_len } else if r.used_out { out_buf.len() } else { 0u64 }
+                    step_count = r.count
+                }
+            }
+            stop_after = true
+        } else if done_limit {
+            do_emit = true
+            emit_end = n
+            consumed = n
+            stop_after = eof
+        } else {
+            let rem: u64 = stream_rem(max_repl, total_count)
+            let r: StreamRes = step_stream_chunk(engine, mut in_buf, eof, no_nl_to, rem, mut prev_word, mut hits_buf, mut pike_work, mut re_scratch, mut out_buf)
+            consumed = if r.consumed <= n { r.consumed } else { n }
+            if !eof && consumed == 0u64 { no_nl_to = n; continue }
+            no_nl_to = 0u64
+            do_emit = true
+            use_out = r.used_out
+            emit_end = if r.used_out {
+                if r.out_len <= out_buf.len() { r.out_len } else { out_buf.len() }
+            } else {
+                consumed
+            }
+            step_count = r.count
+            pending_eof = if eof { false } else { r.set_pending_eof }
+            stop_after = eof && (consumed == n || consumed == 0u64)
+        }
+        let keep_going: bool = true
+        if do_emit {
+            total_count = total_count + step_count
+            spos = StreamPos { prev_word, pending_eof, at_eof: stop_after }
+            let out_slice: [u8] = if use_out { out_buf.view_of()[0..emit_end] } else { in_buf.view_of()[0..emit_end] }
+            keep_going = emit_chunk(out_slice, step_count, consumed)?
+            if max_repl > 0u64 && total_count >= max_repl { done_limit = true }
+            if consumed == n { in_buf.clear() } else if consumed > 0u64 { in_buf.consume(consumed) }
+        }
+        if !keep_going || stop_after || (done_limit && in_buf.len() == 0u64) {
+            spos = StreamPos { prev_word, pending_eof, at_eof: stop_after }
+            break
+        }
+    }
+    total_count
+}
+
+priv fn stream_stdin_apply(
+    engine: Engine, o: Options, mut re_scratch: ReplaceScratch, mut st: RunStats,
+) needs { std.sys.Stdio } {
+    let total_opt: Option<u64> = try {
+        let spos: StreamPos = StreamPos { pending_eof: engine_can_match_empty(engine) }
+        let total: u64 = stream_apply(
+            engine, o.max_repl, mut re_scratch, mut spos,
+            |mut into: std.bytes.Bytes| -> u64 { std.sys.Stdio.read_in(mut into)? },
+            |data: [u8], _count: u64, _consumed: u64| -> bool {
+                if !o.json { emit_out(data, mut st) }
+                !st.broken_pipe && !st.had_error
+            },
+        )
+        if !spos.at_eof && o.max_repl > 0u64 && total >= o.max_repl && !st.broken_pipe && !st.had_error {
+            let dbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1048576u64)
+            while std.sys.Stdio.read_in(mut dbuf)? > 0u64 {
+                if !o.json { emit_out(dbuf.view_of(), mut st) }
+                if st.broken_pipe || st.had_error { break }
+                dbuf.clear()
+            }
+        }
+        Option.Some(total)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blood-sd: <stdin>: $kind")
+            .None
+        }
+    }
+    let total_count: u64 = match total_opt {
+        Option.Some { value } => value,
+        Option.None => { st.had_error = true; return },
+    }
+    st.scanned = st.scanned + 1u64
+    st.replacements = st.replacements + total_count
+    if total_count > 0u64 { st.changed = st.changed + 1u64 }
+}
+
+priv fn copy_range_to_atomic(fd: std.os.Fd, from: u64, upto: u64, af: std.sys.AtomicFile, path: str, exact: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if upto <= from { return }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+    let off: u64 = from
+    while off < upto {
+        buf.clear()
+        let got: u64 = std.sys.Fs.read_at(fd, off, if upto - off > STREAM_CHUNK { STREAM_CHUNK } else { upto - off }, mut buf)?
+        if got == 0u64 {
+            if exact { fail std.sys.IoError { kind: std.sys.IoKind.Other { code: std.os.EIO }, path: path.clone() } }
+            break
+        }
+        std.sys.AtomicFile.write_all(af, buf.view_of())?
+        off = off + got
+    }
+}
+
+priv fn commit_staged_file(move af: std.sys.AtomicFile, os_path: std.path.OsPath, orig_mode: u16) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if orig_mode == 0u16 { std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)?; return }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move af)
+    let prep_err: Option<std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, (orig_mode & 511u16).to_u32())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        Option.None
+    } catch { e => Option.Some(e) }
+    if prep_err is Option.Some(e) { std.sys.close_quiet(move fd); std.sys.Fs.remove_os(tmp) ?? (); fail e }
+    try { std.sys.Fs.close(move fd)?; std.sys.Fs.rename_os(tmp, os_path)? } catch { e => { std.sys.Fs.remove_os(tmp) ?? (); fail e } }
+    if os_path.parent_in(std.path.host_flavor()) is Option.Some(dir) { std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(dir))? }
+}
+
+/// Streams a large (`> 256 KiB`) regular file: zero-hit files skip rewriting; matching files
+/// stream directly into a sibling `std.sys.AtomicFile` (O(1) RAM, mode-preserving, durable).
+priv fn stream_file_apply(
+    os_path: std.path.OsPath, path: str, orig_st: std.sys.Stat, engine: Engine, o: Options,
+    mut re_scratch: ReplaceScratch, mut st: RunStats,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    let clean_bytes: u64 = 0u64; let resume_at: u64 = 0u64
+    let scanned_ok: bool = false; let counted: u64 = 0u64
+    let first_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let spos: StreamPos = StreamPos { pending_eof: engine_can_match_empty(engine) }
+    let res: Option<u64> = try {
+        let fd = std.sys.Fs.open_os(os_path, std.sys.OpenHow.Read)?
+        defer std.sys.close_quiet(move fd)
+        let first_cnt: u64 = stream_apply(
+            engine, o.max_repl, mut re_scratch, mut spos,
+            |mut into: std.bytes.Bytes| -> u64 { std.sys.Fs.read_some(fd, mut into)? },
+            |data: [u8], count: u64, consumed: u64| -> bool {
+                if count > 0u64 { first_chunk.push_bytes(data); resume_at = clean_bytes + consumed; false }
+                else { clean_bytes = clean_bytes + consumed; true }
+            },
+        )
+        if first_cnt == 0u64 { scanned_ok = true; counted = 0u64; Option.Some(0u64) } else {
+            let af_res: std.Result<std.sys.AtomicFile, std.sys.IoError> = try {
+                std.Result.Ok { value: std.sys.AtomicFile.create_os(os_path, 384u32)? }
+            } catch { e => std.Result.Err { error: e } }
+            let af: std.sys.AtomicFile = match move af_res {
+                .Ok(v) => move v,
+                .Err(e) => {
+                    let tot: u64 = first_cnt
+                    let drained: std.Result<u64, std.sys.IoError> = try {
+                        if !spos.at_eof && (o.max_repl == 0u64 || tot < o.max_repl) {
+                            let rem: u64 = if o.max_repl > 0u64 { o.max_repl - tot } else { 0u64 }
+                            let roff: u64 = resume_at
+                            tot = tot + stream_apply(
+                                engine, rem, mut re_scratch, mut spos,
+                                |mut into: std.bytes.Bytes| -> u64 {
+                                    let sp: u64 = into.cap() - into.len()
+                                    let got: u64 = std.sys.Fs.read_at(fd, roff, if sp > STREAM_CHUNK { STREAM_CHUNK } else { sp }, mut into)?
+                                    roff = roff + got; got
+                                },
+                                |_data: [u8], _c: u64, _consumed: u64| -> bool { true },
+                            )
+                        }
+                        std.Result.Ok { value: tot }
+                    } catch { de => std.Result.Err { error: de } }
+                    if drained is .Ok(done_tot) { scanned_ok = true; counted = done_tot }
+                    fail e
+                },
+            }
+            let total: u64 = first_cnt
+            let werr: Option<std.sys.IoError> = try {
+                copy_range_to_atomic(fd, 0u64, clean_bytes, af, path, true)?
+                std.sys.AtomicFile.write_all(af, first_chunk.view_of())?
+                if !spos.at_eof {
+                    if o.max_repl > 0u64 && first_cnt >= o.max_repl {
+                        copy_range_to_atomic(fd, resume_at, std.u64.MAX, af, path, false)?
+                    } else {
+                        let rem: u64 = if o.max_repl > 0u64 { o.max_repl - first_cnt } else { 0u64 }
+                        let roff: u64 = resume_at
+                        let _ = stream_apply(
+                            engine, rem, mut re_scratch, mut spos,
+                            |mut into: std.bytes.Bytes| -> u64 {
+                                let sp: u64 = into.cap() - into.len()
+                                let got: u64 = std.sys.Fs.read_at(fd, roff, if sp > STREAM_CHUNK { STREAM_CHUNK } else { sp }, mut into)?
+                                roff = roff + got; got
+                            },
+                            |data: [u8], c: u64, _consumed: u64| -> bool { total = total + c; std.sys.AtomicFile.write_all(af, data)?; true },
+                        )
+                        if !spos.at_eof && o.max_repl > 0u64 && total >= o.max_repl {
+                            copy_range_to_atomic(fd, roff, std.u64.MAX, af, path, false)?
+                        }
+                    }
+                }
+                Option.None
+            } catch { e => Option.Some(e) }
+            if werr is Option.Some(e) {
+                if spos.at_eof || (o.max_repl > 0u64 && total >= o.max_repl) { scanned_ok = true; counted = total }
+                std.sys.AtomicFile.abort(move af); fail e
+            }
+            scanned_ok = true; counted = total
+            let commit_mode: u16 = if std.sys.Fs.native_fd(fd) is Option.Some {
+                let st_res: std.Result<std.sys.Stat, std.sys.IoError> = try {
+                    let cur: std.sys.Stat = std.sys.Fs.stat_os(os_path)?
+                    if !(cur.kind is std.sys.FileKind.File)
+                        || cur.dev != orig_st.dev
+                        || cur.inode != orig_st.inode
+                        || cur.inode_hi != orig_st.inode_hi
+                    {
+                        fail std.sys.IoError { kind: std.sys.IoKind.Other { code: std.os.EEXIST }, path: path.clone() }
+                    }
+                    std.Result.Ok { value: cur }
+                } catch { e => std.Result.Err { error: e } }
+                match st_res {
+                    .Ok(cur) => cur.mode,
+                    .Err(e) => { std.sys.AtomicFile.abort(move af); fail e },
+                }
+            } else { 0u16 }
+            commit_staged_file(move af, os_path, commit_mode)?
+            Option.Some(total)
+        }
+    } catch {
+        error => {
+            let wrapped = error.with_path(path)
+            std.sys.Stdio.eprintln("blood-sd: ${wrapped.path}: ${wrapped.kind}")
+            .None
+        }
+    }
+    if scanned_ok { st.scanned = st.scanned + 1u64; st.replacements = st.replacements + counted }
+    match res {
+        Option.Some(total) => { if total > 0u64 { st.changed = st.changed + 1u64 } },
+        Option.None => { st.had_error = true },
+    }
+}
+
+/// Returns an error reason when `kind` cannot be opened safely (refuses directories always, and
+/// refuses special files and symlinks on in-place writes while allowing read-only `-p` preview).
+pub fn unsafe_file_reason(kind: std.sys.FileKind, preview: bool) -> Option<str> {
+    match kind {
+        std.sys.FileKind.File => Option.None,
+        std.sys.FileKind.Dir => Option.Some { value: "is_dir" },
+        std.sys.FileKind.Other => if preview { Option.None } else { Option.Some { value: "not a regular file" } },
+        std.sys.FileKind.Symlink => if preview { Option.None } else { Option.Some { value: "refusing to replace symlink" } },
+    }
+}
+
+priv fn stat_checked_file(
+    os_path: std.path.OsPath, path: str, preview: bool,
+) -> Option<std.sys.Stat> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat_os(os_path)?
+        if unsafe_file_reason(st.kind, preview) is Option.Some(why) {
+            std.sys.Stdio.eprintln("blood-sd: $path: $why")
+            return Option.None
+        }
+        if st.kind is std.sys.FileKind.Symlink {
+            let tst: std.sys.Stat = std.sys.Fs.stat_follow_os(os_path)?
+            if unsafe_file_reason(tst.kind, true) is Option.Some(why) {
+                std.sys.Stdio.eprintln("blood-sd: $path: $why")
+                return Option.None
+            }
+        }
+        Option.Some(st)
+    } catch {
+        error => {
+            let wrapped = error.with_path(path)
+            std.sys.Stdio.eprintln("blood-sd: ${wrapped.path}: ${wrapped.kind}")
+            .None
+        }
+    }
+}
+
+priv fn read_source(
+    os_path: std.path.OsPath, path: str, is_stdin: bool, mut into: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    into.clear()
+    try {
+        if is_stdin {
+            into = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        } else {
+            std.sys.Fs.read_into_os(os_path, mut into)?
+        }
+        true
+    } catch {
+        error => {
+            let wrapped = error.with_path(if is_stdin { "<stdin>" } else { path })
+            std.sys.Stdio.eprintln("blood-sd: ${wrapped.path}: ${wrapped.kind}")
+            false
+        }
+    }
+}
+
+priv fn write_file_bytes(
+    os_path: std.path.OsPath, path: str, move bytes: std.bytes.Bytes, mut st: RunStats,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    let payload: Vec<u8> = bytes.into_vec()
+    try { std.sys.Fs.write_os(os_path, payload)?; st.changed = st.changed + 1 } catch {
+        error => {
+            let wrapped = error.with_path(path)
+            std.sys.Stdio.eprintln("blood-sd: ${wrapped.path}: ${wrapped.kind}")
+            st.had_error = true
+        }
+    }
+}
+
+priv fn process_target(
+    engine: Engine, o: Options, target: Target, os_path: std.path.OsPath,
+    mut input: std.bytes.Bytes, mut prev: std.bytes.Bytes, mut re_scratch: ReplaceScratch,
+    mut st: RunStats,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    let is_stdin: bool = target is Target.Stdin
+    let path: str = match target { Target.Stdin => "-", Target.File { path: p } => p }
+    if is_stdin && !o.preview && can_stream_engine(engine) {
+        stream_stdin_apply(engine, o, mut re_scratch, mut st)
+        return
+    }
+    if !is_stdin {
+        let fst = match stat_checked_file(os_path, path, o.preview) {
+            Option.Some { value } => value,
+            Option.None => { st.had_error = true; return },
+        }
+        if !o.preview && (fst.kind is std.sys.FileKind.File) && fst.len > STREAM_CHUNK && can_stream_engine(engine) {
+            stream_file_apply(os_path, path, fst, engine, o, mut re_scratch, mut st)
+            return
+        }
+    }
+    if !read_source(os_path, path, is_stdin, mut input) {
+        st.had_error = true
+        return
+    }
+    st.scanned = st.scanned + 1
+    if !o.preview && !is_stdin {
+        if try_patch_in_place(engine, mut input, o.max_repl) is .Some(count) {
+            st.replacements = st.replacements + count
+            if count > 0u64 {
+                let owned: std.bytes.Bytes = move input
+                input = std.bytes.Bytes.new()
+                write_file_bytes(os_path, path, move owned, mut st)
+            }
+            return
+        }
+    }
+    let raw: [u8] = input.view_of()
+    let ReplaceOut { bytes, spans, caps, count } = replace_bytes_scratch(engine, raw, o.max_repl, if o.preview { WorkMode.Preview } else { WorkMode.Apply }, mut re_scratch)
+    st.replacements = st.replacements + count
+    if o.preview {
+        if count == 0 { return }
+        st.changed = st.changed + 1
+        let label: str = if is_stdin { "<stdin>" } else { path }
+        if o.json { append_preview(mut prev, label, raw, spans, caps, engine) }
+        else {
+            prev.clear()
+            append_preview(mut prev, label, raw, spans, caps, engine)
+            emit_out(prev.view_of(), mut st)
+        }
+    } else if is_stdin {
+        if count > 0 { st.changed = st.changed + 1 }
+        if !o.json { emit_out(if count > 0 { bytes.view_of() } else { raw }, mut st) }
+    } else if count > 0 {
+        write_file_bytes(os_path, path, move bytes, mut st)
+    }
+}
+
+priv fn run_options(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { SdError } {
+    let engine: Engine = compile_engine(o.find, o.repl, o.fixed, o.flags)?
+    let input: std.bytes.Bytes = std.bytes.Bytes.new()
+    let prev: std.bytes.Bytes = std.bytes.Bytes.new()
+    let re_scratch: ReplaceScratch = ReplaceScratch.for_engine(engine)
+    let st = RunStats {}
+    for idx in 0..o.files.len() {
+        if st.broken_pipe { break }
+        let tgt: Target = o.files[idx]
+        if idx < o.raw_files.len() && o.raw_files[idx] is .Some(rp) {
+            process_target(engine, o, tgt, rp, mut input, mut prev, mut re_scratch, mut st)
+        } else {
+            let p: str = match tgt { Target.Stdin => "-", Target.File { path: s } => s }
+            let os_path = std.path.OsPath.from_str(p)
+            process_target(engine, o, tgt, os_path, mut input, mut prev, mut re_scratch, mut st)
+        }
+    }
+    if !st.broken_pipe && o.json {
+        let j: std.bytes.Bytes = format_json(st.scanned, st.changed, st.replacements, o.preview, prev.view_of())
+        emit_out(j.view_of(), mut st)
+    }
+    if st.had_error { 2u8 } else { 0u8 }
+}
+
+priv fn run_raw(raw_args: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let o: Options = parse_raw(raw_args)?
+        run_options(o)?
+    } catch {
+        error => report_error(error)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+        std.sys.Process.ignore_sigpipe()
+        let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        run_raw(raw_args.view_of())
+    }
+}

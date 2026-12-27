@@ -1,0 +1,543 @@
+/// Quote construction helpers, spelling claim sets, and relation validation for
+/// [[derive_command]].
+namespace cli.internal
+
+/// A small-vector string set that spills to a `Set<str>` once it holds more than 16 entries,
+/// keeping tiny CLIs free of hash-table allocations and avoiding O(N^2) scans on large ones.
+priv struct ClaimSet {
+    priv items: Vec<str> = [],
+    priv set: Set<str> = Set.new(),
+}
+
+priv fn claim_set_len(s: ClaimSet) -> u64 {
+    if !s.set.is_empty() { s.set.len() } else { s.items.len() }
+}
+
+priv fn claim_set_has(s: ClaimSet, name: str) -> bool {
+    if !s.set.is_empty() {
+        return s.set.contains(name)
+    }
+    for held in s.items {
+        if held == name { break true }
+    } else {
+        false
+    }
+}
+
+priv fn claim_set_insert(mut s: ClaimSet, move name: str) {
+    if !s.set.is_empty() {
+        let _ = s.set.insert(move name)
+    } else if s.items.len() >= 16 {
+        s.set.reserve(s.items.len() + 1)
+        let old: Vec<str> = std.mem.take(mut s.items)
+        for item in mut old {
+            let _ = s.set.insert(std.mem.replace(mut item, ""))
+        }
+        let _ = s.set.insert(move name)
+    } else {
+        s.items.push(move name)
+    }
+}
+
+
+/// The `spec` or `matches` argument: param 0 in an impl (`first` empty), else the local `first`.
+priv fn first_ref(mut b: std.meta.Builder, first: str) -> std.meta.Expr {
+    if first.len == 0 { std.meta.param(mut b, 0) } else { std.meta.local(mut b, first) }
+}
+
+/// The command argument: param 1 at the top, or the local holding a subcommand's index.
+priv fn cmd_expr(mut b: std.meta.Builder, local: str) -> std.meta.Expr {
+    if local.len == 0 { std.meta.param(mut b, 1) } else { std.meta.local(mut b, local) }
+}
+
+/// Binds `value` to the named local `name` as one step and returns that local's read. A quoted
+/// `let` is hygienic, so this is the one way a value crosses template fragments (the quote gap
+/// `docs/design/eval.md` lists): every `f_<field>` and `g_out` local the decoders share goes
+/// through here.
+priv fn bind_step(
+    mut b: std.meta.Builder,
+    mut steps: Vec<std.meta.Step>,
+    name: str,
+    ty: std.meta.Ty,
+    value: std.meta.Expr,
+) -> std.meta.Expr {
+    steps.push(std.meta.Step.Let { name: name.clone(), ty, value })
+    std.meta.local(mut b, name)
+}
+
+/// Binds field `f`'s decoded `value` to its local `f_<field>` and returns the literal member that
+/// reads it.
+priv fn bind_field(
+    mut b: std.meta.Builder,
+    mut steps: Vec<std.meta.Step>,
+    f: std.meta.Field,
+    value: std.meta.Expr,
+) -> std.meta.FieldInit {
+    let read: std.meta.Expr = bind_step(mut b, mut steps, "f_${f.name}", f.ty, value)
+    std.meta.FieldInit { name: f.name.clone(), value: read }
+}
+
+/// A `Vec<str>` literal: each item is spliced as a quoted string, the same node a template's own
+/// `"..."` writes.
+priv fn str_list(mut b: std.meta.Builder, items: Vec<str>) -> std.meta.Expr {
+    let exprs: Vec<std.meta.Expr> = Vec.with_capacity(items.len())
+    for text in items {
+        exprs.push(quote { $text })
+    }
+    quote { [..$exprs] }
+}
+
+/// The matcher keys a field's attribute sets, as a `cli.ArgOptions` literal.
+priv fn opts_expr(mut b: std.meta.Builder, opts: Opts) -> std.meta.Expr {
+    let neg: std.meta.Expr = str_list(mut b, opts.negate)
+    let exp: std.meta.Expr = str_list(mut b, opts.expand)
+    let req: std.meta.Expr = str_list(mut b, opts.require)
+    let con: std.meta.Expr = str_list(mut b, opts.conflicts)
+    let dm = opts.default_missing
+    let dl = opts.delimiter
+    let env = opts.env
+    let ahv: bool = opts.allow_hyphen_values
+    let anlh: bool = opts.allow_non_letter_hyphens
+    let tva: bool = opts.trailing_var_arg
+    let psc: bool = opts.prescan
+    let eex: bool = opts.early_exit
+    let raw_b: bool = opts.raw_bytes
+    let raw_pv: bool = opts.raw_pair_value
+    quote {
+        cli.ArgOptions {
+            default_missing: $dm,
+            delimiter: $dl,
+            negate: $neg,
+            expand: $exp,
+            allow_hyphen_values: $ahv,
+            allow_non_letter_hyphens: $anlh,
+            trailing_var_arg: $tva,
+            prescan: $psc,
+            early_exit: $eex,
+            require: $req,
+            conflicts: $con,
+            env: $env,
+            raw_bytes: $raw_b,
+            raw_pair_value: $raw_pv,
+        }
+    }
+}
+
+/// The presentation keys a field's own attributes set: the section it is listed under, whether it
+/// waits for `--help` (`short_help: false`) or `--help-all` (`hidden`), and what a shell should
+/// complete for its value.
+priv struct Presentation {
+    priv section: str = "",
+    priv hidden: bool = false,
+    priv short_help: bool = true,
+    priv complete: str = "",
+}
+
+/// Reads [[Presentation]] from a field's `@cli.Command(...)` keys.
+priv fn presentation(attrs: Vec<std.meta.AttrArg>) -> Presentation fails { std.meta.Refused } {
+    let short_help: bool = match std.meta.attr(attrs, "short_help")? {
+        Some(std.meta.AttrValue.Bool { value }) => value,
+        None => true,
+        Some(_) => fail std.meta.Refused { field: "", reason: "`short_help` must be a boolean" },
+    }
+    Presentation {
+        section: std.meta.attr_str(attrs, "section", "")?,
+        hidden: std.meta.attr_bool(attrs, "hidden")?,
+        short_help,
+        complete: std.meta.attr_str(attrs, "complete", "")?,
+    }
+}
+
+/// The `cli.Attrs` literal `cli.arg` reads: role, help line, matcher keys, presentation and the
+/// value type's own accepted spellings.
+priv fn attrs_expr(
+    mut b: std.meta.Builder,
+    role: std.meta.Expr,
+    help: str,
+    opts: std.meta.Expr,
+    look: Presentation,
+    choices: std.meta.Expr,
+) -> std.meta.Expr {
+    let section = look.section
+    let complete = look.complete
+    let hidden: bool = look.hidden
+    let short_help: bool = look.short_help
+    quote {
+        cli.Attrs {
+            role: $role,
+            help: $help,
+            opts: $opts,
+            section: $section,
+            hidden: $hidden,
+            short_help: $short_help,
+            complete: $complete,
+            choices: $choices,
+        }
+    }
+}
+
+/// An `Option<str>` as an expression.
+priv fn emit_opt_str(mut b: std.meta.Builder, value: Option<str>) -> std.meta.Expr {
+    match value {
+        Some(text) => quote { std.Option.Some { value: $text } },
+        None => quote { std.Option.None },
+    }
+}
+
+/// The role as a `cli.ArgRole` arm.
+priv fn emit_role(mut b: std.meta.Builder, role: cli.ArgRole) -> std.meta.Expr {
+    match role {
+        cli.ArgRole.Option { short, long, aliases, last_wins, arity, value_name, default } => {
+            let al: std.meta.Expr = str_list(mut b, aliases)
+            let ar: std.meta.Expr = std.meta.uint_lit(mut b, arity.to_u64())
+            let df: std.meta.Expr = emit_opt_str(mut b, default)
+            quote {
+                cli.ArgRole.Option {
+                    short: $short,
+                    long: $long,
+                    aliases: $al,
+                    last_wins: $last_wins,
+                    arity: $ar,
+                    value_name: $value_name,
+                    default: $df,
+                }
+            }
+        },
+        cli.ArgRole.Flag { short, long, aliases, negatable, default } => {
+            let al: std.meta.Expr = str_list(mut b, aliases)
+            let df: std.meta.Expr = emit_opt_str(mut b, default)
+            quote {
+                cli.ArgRole.Flag { short: $short, long: $long, aliases: $al, negatable: $negatable, default: $df }
+            }
+        },
+        cli.ArgRole.Count { short, long, aliases } => {
+            let al: std.meta.Expr = str_list(mut b, aliases)
+            quote { cli.ArgRole.Count { short: $short, long: $long, aliases: $al } }
+        },
+        cli.ArgRole.Positional { value_name, default } => {
+            let df: std.meta.Expr = emit_opt_str(mut b, default)
+            quote { cli.ArgRole.Positional { value_name: $value_name, default: $df } }
+        },
+    }
+}
+
+/// The matcher kind for `shape`. `optional` says `decode` leaves the value to the field's own
+/// computed initializer, so the argument is a `Maybe` rather than the `One` its value type would
+/// name: a required `One` would fail `cli.matches` before the initializer could run.
+priv fn emit_kind(mut b: std.meta.Builder, u: Uses, shape: FieldShape, vty: std.meta.Ty, optional: bool) -> std.meta.Expr {
+    let kind = u.kind_t
+    if optional {
+        return quote { $kind.Maybe {} }
+    }
+    match shape {
+        FieldShape.Count { .. } => quote { $kind.Flag {} },
+        FieldShape.RawOperandOne | FieldShape.OsPathOne | FieldShape.OsPathPairOne | FieldShape.PairOne | FieldShape.ChoiceOne => {
+            quote { $kind.One {} }
+        },
+        FieldShape.RawOperandOpt | FieldShape.OsPathOpt | FieldShape.OsPathPairOpt | FieldShape.PairOpt | FieldShape.GroupOpt | FieldShape.ChoiceOpt => {
+            quote { $kind.Maybe {} }
+        },
+        FieldShape.RawOperandVec | FieldShape.OsPathVec | FieldShape.OsPathPairVec | FieldShape.PairVec | FieldShape.GroupVec => {
+            quote { $kind.Many {} }
+        },
+        FieldShape.Value => {
+            let value_def: std.meta.Def = u.value
+            let vt: std.meta.Ty = vty
+            quote { $value_def.kind::<$vt>() }
+        },
+    }
+}
+
+/// The spellings the field's value type accepts, as a `Vec<str>` literal: `T.choices()` for a plain
+/// value, `[]` for an operand, pair, group or count (none of which spell values its type knows).
+priv fn choice_words(mut b: std.meta.Builder, u: Uses, shape: FieldShape, vty: std.meta.Ty) -> std.meta.Expr {
+    if shape is FieldShape.Value {
+        let value_def: std.meta.Def = u.value
+        let vt: std.meta.Ty = vty
+        quote { $value_def.choices::<$vt>() }
+    } else {
+        str_list(mut b, [])
+    }
+}
+
+/// Whether `f`'s type is itself a `Command`. The one place that decides it: the spec writer and
+/// the decoder both ask here, so the two answers cannot drift apart.
+priv fn subcommand(s: std.meta.Schema, f: std.meta.Field) -> bool fails { std.meta.Refused } {
+    if !std.meta.has_impl(s, f.ty) { return false }
+    match named_def(s, f.ty) {
+        Some(d) => !is_group_enum(s, d)?,
+        None => true,
+    }
+}
+
+/// Every spelling taken on one command, gathered across the struct's flattened `Command` fields
+/// so a parent and its child cannot claim the same name, and the field names a relation names.
+priv struct Claims {
+    priv tokens: ClaimSet = ClaimSet {},
+    priv longs: ClaimSet = ClaimSet {},
+    priv shorts: ClaimSet = ClaimSet {},
+    priv exacts: ClaimSet = ClaimSet {},
+    priv negated_longs: ClaimSet = ClaimSet {},
+    priv negated_aliases: ClaimSet = ClaimSet {},
+    priv fields: ClaimSet = ClaimSet {},
+}
+
+priv fn empty_claims() -> Claims {
+    Claims {}
+}
+
+/// Inserts every actual argv spelling of one named option (primary long/short, bare and exact
+/// aliases, generated `--no-*` forms when `is_neg`, and explicit `negates`) into `claims.tokens`
+/// in turn, refusing collisions within the same field and across siblings regardless of order.
+priv fn claim_named(
+    mut claims: Claims,
+    fname: str,
+    eff_long: str,
+    eff_short: str,
+    aliases: Vec<str>,
+    is_neg: bool,
+    negates: Vec<str>,
+) fails { std.meta.Refused } {
+    if eff_long.len() > 0 {
+        let tok: str = "--$eff_long"
+        if claim_set_has(claims.tokens, tok) {
+            fail std.meta.Refused { field: fname.clone(), reason: "the long name '$eff_long' is already used on this command" }
+        }
+        claim_set_insert(mut claims.tokens, move tok)
+        claim_set_insert(mut claims.longs, eff_long.clone())
+    }
+    if eff_short.len() > 0 {
+        let tok: str = "-$eff_short"
+        if claim_set_has(claims.tokens, tok) {
+            fail std.meta.Refused { field: fname.clone(), reason: "the short name '$eff_short' is already used on this command" }
+        }
+        claim_set_insert(mut claims.tokens, move tok)
+        claim_set_insert(mut claims.shorts, eff_short.clone())
+    }
+    for a in aliases {
+        let exact: bool = is_exact_alias(a)
+        let tok: str = if exact { a.clone() } else { "--$a" }
+        if claim_set_has(claims.tokens, tok) {
+            fail std.meta.Refused { field: fname.clone(), reason: "`alias` '$a' is already used on this command" }
+        }
+        claim_set_insert(mut claims.tokens, move tok)
+        if exact {
+            claim_set_insert(mut claims.exacts, a.clone())
+        } else {
+            claim_set_insert(mut claims.longs, a.clone())
+        }
+    }
+    if is_neg {
+        if eff_long.len() > 0 {
+            let neg_long: str = "no-$eff_long"
+            let tok: str = "--$neg_long"
+            if claim_set_has(claims.tokens, tok) {
+                fail std.meta.Refused { field: fname.clone(), reason: "negated flag '$tok' is already used on this command" }
+            }
+            claim_set_insert(mut claims.tokens, move tok)
+            claim_set_insert(mut claims.negated_longs, move neg_long)
+        }
+        for a in aliases {
+            if !is_exact_alias(a) {
+                let neg_a: str = "no-$a"
+                let tok: str = "--$neg_a"
+                if claim_set_has(claims.tokens, tok) {
+                    fail std.meta.Refused { field: fname.clone(), reason: "negated alias '$tok' is already used on this command" }
+                }
+                claim_set_insert(mut claims.tokens, move tok)
+                claim_set_insert(mut claims.negated_aliases, move neg_a)
+            }
+        }
+    }
+    for neg in negates {
+        if claim_set_has(claims.tokens, neg) {
+            fail std.meta.Refused { field: fname.clone(), reason: "`negate` '$neg' is already used on this command" }
+        }
+        claim_set_insert(mut claims.tokens, neg.clone())
+        if neg.starts_with("--") && neg.len() > 2u64 {
+            let body = neg[2..neg.len()]
+            if !body.contains("=") {
+                claim_set_insert(mut claims.negated_longs, body.clone())
+            }
+        } else if !neg.starts_with("--") && neg.len() > 1u64 {
+            let body = neg[1..neg.len()]
+            if std.text.decode_char(body, 0).len == body.len() {
+                claim_set_insert(mut claims.shorts, body.clone())
+            } else if !body.contains("=") && is_exact_alias(neg) {
+                claim_set_insert(mut claims.exacts, neg.clone())
+            }
+        }
+    }
+}
+
+/// Records `key` in `claims.fields`, refusing a duplicate so a second flattened field cannot
+/// shadow the first at decode time.
+priv fn claim_field_key(mut claims: Claims, owner: str, key: str) fails { std.meta.Refused } {
+    if claim_set_has(claims.fields, key) {
+        fail std.meta.Refused {
+            field: owner.clone(),
+            reason: "the field name '${key}' is already used on this command",
+        }
+    }
+    claim_set_insert(mut claims.fields, key.clone())
+}
+
+/// Adds one field's spellings to the command's claims, refusing a duplicate.
+priv fn claim_field(move claims: Claims, f: std.meta.Field, plan: FieldPlan) -> Claims fails { std.meta.Refused } {
+    if is_choice_shape(plan.shape) {
+        for c in plan.choices {
+            for a in c.aliases {
+                check_own_alias(f.name, a, c.long, c.short)?
+            }
+            claim_named(mut claims, f.name, c.long, c.short, c.aliases, false, [])?
+            claim_field_key(mut claims, f.name, c.key)?
+        }
+        return claims
+    }
+    match plan.role {
+        cli.ArgRole.Positional { .. } => (),
+        cli.ArgRole.Option { short, long, aliases, .. } => {
+            claim_named(mut claims, f.name, long, short, aliases, false, plan.opts.negate)?
+        },
+        cli.ArgRole.Flag { short, long, aliases, negatable, .. } => {
+            claim_named(mut claims, f.name, long, short, aliases, negatable, plan.opts.negate)?
+        },
+        cli.ArgRole.Count { short, long, aliases } => {
+            claim_named(mut claims, f.name, long, short, aliases, false, plan.opts.negate)?
+        },
+    }
+    claim_field_key(mut claims, f.name, f.name)?
+    claims
+}
+
+/// Every spelling of every option this command declares, flattened `Command` structs included.
+/// Checked here, once, so `spec` only writes what was already accepted and a collision between a
+/// parent and a child's field cannot reach argv.
+priv fn gather(s: std.meta.Schema, fields: Vec<std.meta.Field>, depth: u64, move claims: Claims) -> Claims fails { std.meta.Refused } {
+    if depth > 16 {
+        fail std.meta.Refused { field: "", reason: "the command's flattened fields nest more than 16 deep" }
+    }
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if header_only_key(f.attrs) is .Some(k) {
+            fail std.meta.Refused { field: f.name.clone(), reason: "`$k` belongs on the command header, not a field" }
+        }
+        if std.meta.attr_bool(f.attrs, "root")? {
+            fail std.meta.Refused { field: f.name.clone(), reason: "`root` belongs on an enum variant, not a field" }
+        }
+        if subcommand(s, f)? {
+            if has_field_only_attr(f.attrs)? {
+                fail std.meta.Refused { field: f.name.clone(), reason: "a flattened Command field takes no option or positional attributes" }
+            }
+            if named_def(s, f.ty) is .Some(d) {
+                if struct_fields(s, d) is .Some(inner) {
+                    claims = gather(s, inner, depth + 1, claims)?
+                }
+            }
+            continue
+        }
+        let plan: FieldPlan = plan_field(s, f)?
+        claims = claim_field(claims, f, plan)?
+    }
+    claims
+}
+
+/// Whether `name` is a flag spelling this command declares: a long name or an alias.
+priv fn is_long_name(claims: Claims, name: str) -> bool {
+    claim_set_has(claims.longs, name) || claim_set_has(claims.negated_longs, name) || claim_set_has(claims.negated_aliases, name)
+}
+
+/// Refuses a `require`, `conflicts` or `expand` that names a sibling the command does not
+/// declare (or the field itself), matching the relations check's lookup over `s.args` keys.
+priv fn check_relations(
+    name: str,
+    wants: Vec<str>,
+    avoids: Vec<str>,
+    exps: Vec<str>,
+    claims: Claims,
+) fails { std.meta.Refused } {
+    for want in wants {
+        if want == name {
+            fail std.meta.Refused { field: name.clone(), reason: "`require` '${want}' cannot name the field itself" }
+        }
+        if !claim_set_has(claims.fields, want) {
+            fail std.meta.Refused { field: name.clone(), reason: "`require` '${want}' names no field of this command" }
+        }
+    }
+    for avoid in avoids {
+        if avoid == name {
+            fail std.meta.Refused { field: name.clone(), reason: "`conflicts` '${avoid}' cannot name the field itself" }
+        }
+        if !claim_set_has(claims.fields, avoid) {
+            fail std.meta.Refused { field: name.clone(), reason: "`conflicts` '${avoid}' names no field of this command" }
+        }
+    }
+    for token in exps {
+        if is_exact_alias(token) && claim_set_has(claims.exacts, token) {
+            continue
+        }
+        let is_long: bool = token.starts_with("--")
+        let skip: u64 = if is_long { 2 } else if token.starts_with("-") { 1 } else { token.len }
+        let body = token[skip..token.len]
+        if body.len == 0 {
+            fail std.meta.Refused { field: name.clone(), reason: "`expand` '${token}' must be a flag spelling starting with `-`" }
+        }
+        let eq: u64 = body.find("=") ?? body.len
+        let spelled = body[0..eq]
+        let ok: bool = if is_long {
+            is_long_name(claims, spelled)
+        } else {
+            spelled.len > 0 && std.text.decode_char(spelled, 0).len == spelled.len && claim_set_has(claims.shorts, spelled)
+        }
+        if !ok {
+            fail std.meta.Refused {
+                field: name.clone(),
+                reason: "`expand` '${token}' names no option of this command",
+            }
+        }
+    }
+}
+
+/// Walks the command's fields (flattened ones included) checking every relation after all the
+/// spellings and field names are known.
+priv fn validate_relations(s: std.meta.Schema, fields: Vec<std.meta.Field>, claims: Claims, depth: u64) fails { std.meta.Refused } {
+    if depth > 16 { return }
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if subcommand(s, f)? {
+            if named_def(s, f.ty) is .Some(d) {
+                if struct_fields(s, d) is .Some(inner) {
+                    validate_relations(s, inner, claims, depth + 1)?
+                }
+            }
+            continue
+        }
+        let wants: Vec<str> = word_list(std.meta.attr_str(f.attrs, "require", "")?)
+        let avoids: Vec<str> = word_list(std.meta.attr_str(f.attrs, "conflicts", "")?)
+        let exps: Vec<str> = word_list(std.meta.attr_str(f.attrs, "expand", "")?)
+        check_relations(f.name, wants, avoids, exps, claims)?
+        if !wants.is_empty() || !avoids.is_empty() {
+            let plan: FieldPlan = plan_field(s, f)?
+            if is_choice_shape(plan.shape) && !plan.choices.is_empty() {
+                let want_set: Set<str> = Set.new()
+                for w in wants { let _ = want_set.insert(w.clone()) }
+                let avoid_set: Set<str> = Set.new()
+                for a in avoids { let _ = avoid_set.insert(a.clone()) }
+                for c in plan.choices {
+                    if want_set.contains(c.key) {
+                        fail std.meta.Refused {
+                            field: f.name.clone(),
+                            reason: "`require` '${c.key}' cannot name an arm of the field itself",
+                        }
+                    }
+                    if avoid_set.contains(c.key) {
+                        fail std.meta.Refused {
+                            field: f.name.clone(),
+                            reason: "`conflicts` '${c.key}' cannot name an arm of the field itself",
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

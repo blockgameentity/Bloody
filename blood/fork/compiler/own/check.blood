@@ -1,0 +1,545 @@
+namespace blood.own;
+
+/// One rejection: its code, where it stands, and the evidence its judgment names.
+pub struct CheckDiag {
+    code: blood.Code
+    site: blood.Site
+    why: Why = Why.Plain
+    from_closure: Option<u32> = Option<u32>.None
+}
+
+/// The outer capture blamed by a `Why.Worker` rejection, keyed by its presentation index
+/// because closure checking can reorder CFG locals before rendering.
+pub struct WorkerCapture {
+    pub pres_local: u32
+    pub mode: blood.Binder
+    pub ty: blood.TyTree
+}
+
+/// What a rejection names beside its code: each judgment fills only its own variant.
+pub enum Why {
+    /// Nothing beyond the code.
+    Plain
+    /// The local a refused path is rooted at.
+    Local { local: u32 }
+    /// A use after a move: the moved local, the op that moved it, and the field it took when it
+    /// took a part (`x.f` moved, `x` used).
+    Moved { local: Option<u32>, move_op: Option<blood.cfg.OpId>, field: Option<str> = Option<str>.None }
+    /// A live loan an access ran into: the owner written (`local`), who lent it, the local holding
+    /// the view, and the op that took the loan.
+    Loan { local: Option<u32>, lender: Option<u32>, view_holder: Option<u32>, borrow_op: Option<blood.cfg.OpId> }
+    /// A call argument reaching a loan another argument holds, with both arguments' ops.
+    CallLoan { lender: Option<u32>, borrow_op: blood.cfg.OpId, arg_op: Option<blood.cfg.OpId>, other_op: Option<blood.cfg.OpId> }
+    /// An escaping loan: the borrowed variable (`local`), who lent it (`lender`), and the op that took it.
+    /// A `for` element's storage escaping also names the loop's binder.
+    Escape { local: Option<u32> = Option<u32>.None, lender: Option<u32> = Option<u32>.None, borrow_op: blood.cfg.OpId, binder: Option<u32> = Option<u32>.None }
+    /// Two call arguments that overlap, by position.
+    Args { first: u32, second: u32 }
+    /// A `view` param moved out, through `local` when that is not the param itself.
+    ReadParam { param: u32, local: Option<u32> }
+    Worker { violation: blood.WorkerViolation, capture: Option<WorkerCapture> = .None }
+    Bound { bound: blood.SlotBound }
+    /// A closure parameter's ceiling, broken: what was held or passed that it leaves out.
+    Ceiling { text: str }
+    /// A failure type that does not satisfy `Discard`.
+    LinearError { slot: Option<blood.SlotPath> }
+    /// A `Task` spawned inside a `scope` still live when that `scope` exits.
+    TaskScopeEscape { borrow_op: Option<blood.cfg.OpId> }
+    /// A `.clone()` of a value whose type is one of the body's type parameters under no
+    /// `std.Clone` bound.
+    CloneBound
+    /// An array repeat `[x; n]` of a value whose type does not copy implicitly.
+    RepeatCopy
+    /// An overwriting `Op.Fill` that would discard a live `linear` value before it is consumed:
+    /// the root local, whether `dst` projects into a sub-place, its dotted field/tuple path when
+    /// every step is directly spellable (`p.a` -> `"a"`), and how the old value can be extracted.
+    Overwrite {
+        local: Option<u32>,
+        field: Option<str> = .None,
+        subplace: bool = false,
+        mode: blood.OverwriteMode = .Direct,
+    }
+}
+
+pub struct CheckResult {
+    diags: Vec<CheckDiag>
+    scope_escaped: Vec<bool> = []
+    /// Refusal-only `diags` index (`std.u32.MAX` when absent) for each `Op.Read` refused with
+    /// `ViewEscapes` by `check_in_place_authority`; empty on the accepting path.
+    priv refused_reads: Vec<u32> = []
+    /// Lazily cached `own_temp_defs(g, TempDefMode.Unique)` for refusal-path `Op.Read` dedup.
+    priv unique_temp_defs: Vec<Option<blood.cfg.OpId>> = []
+}
+
+priv fn check_body_rules(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, mode: ModeResult, flow: FlowResult, live: LiveResult, oracle: CalleeOracle) -> CheckResult fails { blood.Unsupported } {
+    check_body_rules_in(g, g, Option<u32>.None, env, domains, mode, flow, live, oracle)?
+}
+
+/// The rules over `g`, `root` or one of its closure bodies: a call of the definition itself
+/// (`Callee.SelfRef`) reads the ceilings `root`'s header wrote, wherever it is made, and
+/// `self_row` carries `root`'s signature row into `sg_closure_sig_in` and `build_callee_oracle_in`.
+priv fn check_body_rules_in(root: blood.cfg.Cfg, g: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, domains: BodyDomains, mode: ModeResult, flow: FlowResult, live: LiveResult, oracle: CalleeOracle) -> CheckResult fails { blood.Unsupported } {
+    check_body_rules_with(root, g, self_row, env, domains, mode, flow, live, oracle, [])?
+}
+
+priv fn check_body_rules_with(root: blood.cfg.Cfg, g: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, domains: BodyDomains, mode: ModeResult, flow: FlowResult, live: LiveResult, oracle: CalleeOracle, cap_contracts: Vec<Option<ClosureContract>>) -> CheckResult fails { blood.Unsupported } {
+    let out = CheckResult { diags: [] }
+    // `fails { E }` needs `E: std.Discard`: a failure unwinds through frames that drop it.
+    for err in mode.linear_errors { out.diags.push(CheckDiag { code: blood.Code.InvalidErrorType, site: err.site, why: Why.LinearError { slot: err.slot.clone() } }) }
+    if live.enum_drop_partial is Option.Some(at) { fail own_ownership_gap(own_point_site(g, at), blood.PartialGap.BranchFieldState, Option<u32>.None) }
+    let in_place_borrow = mode_in_place_borrow_locals(g, domains, mode)
+    let temp_ctx = check_temp_ctx_build(g, env, domains, mode, flow.loans, live, oracle)
+    let bind_places: Vec<Option<blood.cfg.PlaceId>> = []
+    // Per-body TypeMemo scoped strictly to this (g, env); nested closure bodies create their own.
+    let memo: Option<TypeMemo> = .None
+    let cur = flow_cursor(g, domains, flow.slabs, g.entry)
+    let ctx = CheckBodyCtx { g, env, domains, mode, flow, live, oracle }
+    // Resolve each frame with the loans reaching the copied callee, before its first op.
+    // A pair conflict takes precedence over a live-view error on either individual use.
+    for sc in g.spliced_calls {
+        flow_load_cursor(mut cur, flow.slabs, sc.entry ?? g.entry)
+        check_spliced_call(root, self_row, g, env, domains, oracle, flow, cur, sc, mut memo, mut out)
+    }
+    for bid in mode.rpo.order {
+        flow_load_cursor(mut cur, flow.slabs, bid)
+        let bi = blood.Ordinal.index(bid)
+        let blen = g.blocks.rows[bi].ops.len()
+        let temp_cyclic = temp_ctx.has_any && bi < mode.cyclic.len() && mode.cyclic[bi]
+        let temp_need_hp = temp_ctx.has_any && temp_ctx.hw > 0 && ((temp_cyclic && (blen > 0 || g.blocks.rows[bi].params.len() > 0)) || (!temp_cyclic && check_block_has_call(g, bi)))
+        let temp_has_hp = temp_need_hp && check_block_live_holders(g, domains, flow, live, bi, mut temp_ctx)
+        if temp_cyclic && g.blocks.rows[bi].params.len() > 0 {
+            check_block_param_refills(ctx, mut temp_ctx, temp_has_hp, cur, bid, bi, mut out)
+        }
+        for pos in 0..blen {
+            let id = g.blocks.rows[bi].ops[pos]
+            let oi = blood.Ordinal.index(id)
+            let is_call = g.ops.rows[oi] is blood.cfg.Op.Call | blood.cfg.Op.Intrinsic | blood.cfg.Op.SpliceMut
+            let tlo = domains.op_touch_off[oi].to_u64()
+            let thi = domains.op_touch_off[oi + 1].to_u64()
+            for ti in tlo..thi {
+                if domains.op_touches[ti].operand is blood.cfg.Operand.Site { site } { check_use(ctx, cur, id, site, is_call, mut out)? }
+            }
+            check_op_rules(ctx, in_place_borrow, mut bind_places, cur, id, oi, mut memo, mut out)?
+            let cl_ex = CheckResult { diags: [] }
+            match g.ops.rows[oi] {
+                blood.cfg.Op.Call { args, .. } | blood.cfg.Op.Intrinsic { args, .. } => {
+                    let cap_n = if oi < oracle.call_captures.len() { oracle.call_captures[oi].len() } else { 0 }
+                    let _ = check_call_closure_exclusivity(g, domains, flow, cur, id, oracle_call_args(oracle, oi, args), cap_n, mut cl_ex)
+                }
+                _ => ()
+            }
+            if temp_cyclic { check_temp_refills(ctx, mut temp_ctx, pos * temp_ctx.hw, temp_has_hp, cur, id, mut out) }
+            flow_step(g, domains, mode, oracle, flow.loans, mut cur, id)
+            if flow.has_opaque {
+                // A field fill can pair its value with a sibling already in the container, and a
+                // callee can pair two of its arguments.
+                let result = match g.ops.rows[oi] {
+                    .Make { dst, .. } | .Call { dst, .. } => flow_root(domains, .Temp { temp: dst })
+                    blood.cfg.Op.Fill { dst } => flow_root(domains, g.places.rows[blood.Ordinal.index(dst)].root)
+                    _ => Option<OwnPathId>.None
+                }
+                if result is .Some(path) { check_package(g, domains, flow, cur, id, path, live.after_op_active, mut out) }
+            }
+            if g.ops.rows[oi] is blood.cfg.Op.Call { dst, callee, args, conventions, .. } {
+                check_ceiling_kept(g, domains, mode, flow, cur, id, mut out)
+                check_ceiling_given(root, g, env, domains, cap_contracts, id, mut out)
+                if temp_ctx.has_any { check_call_temp_drops(ctx, mut temp_ctx, (pos + 1) * temp_ctx.hw, temp_has_hp, cur, CheckCallSite { id, callee, dst, args, conventions }, mut out) }
+            }
+            for cd in cl_ex.diags { out.diags.push(cd.clone()) }
+        }
+        if temp_cyclic { check_fallible_error_refills(ctx, mut temp_ctx, cur, bid, bi, mut out) }
+        check_exit(g, domains, mode, flow, cur, bid, mut out)
+    }
+    memo = .None
+    check_body_finalize(ctx, root, self_row, cap_contracts, mut out)?
+    out
+}
+
+/// Read-only per-body inputs shared across `check_body_rules_with` phase and op helpers.
+@derive(Copy)
+priv struct CheckBodyCtx {
+    priv g: view blood.cfg.Cfg
+    priv env: view blood.Sigs
+    priv domains: view BodyDomains
+    priv mode: view ModeResult
+    priv flow: view FlowResult
+    priv live: view LiveResult
+    priv oracle: view CalleeOracle
+}
+
+@derive(Copy)
+priv enum LiveLoanScope {
+    Arena { block: blood.cfg.BlockId }
+    ScopedCell
+    SplitOp { op: blood.cfg.OpId }
+}
+
+/// The first active loan at `oi` matching `scope`; `solve_live` sizes rows as `ocount * lw`, so
+/// skip unreachable short `before_op_active` rows.
+priv fn check_first_live_loan(ctx: CheckBodyCtx, oi: u64, scope: LiveLoanScope) -> Option<u64> {
+    let .Some(base) = check_live_row_base(ctx.live.before_op_active, oi, ctx.live.loan_stride.to_u64()) else { return .None }
+    for li in 0..ctx.flow.loans.metas.len() {
+        if !own_bit(ctx.live.before_op_active, base, li) { continue }
+        let matched = match scope {
+            LiveLoanScope.Arena { block } => ctx.flow.loans.metas[li].source is LoanSource.Arena { block: actual } && actual == block
+            LiveLoanScope.ScopedCell => ctx.flow.loans.metas[li].source is LoanSource.ScopedCell
+            LiveLoanScope.SplitOp { op } => ctx.flow.loans.metas[li].source is LoanSource.SplitHalf { op: actual, .. } && actual == op
+        }
+        if matched { return .Some(li) }
+    }
+    .None
+}
+
+/// Dispatches pre-step ownership rules for op `id` (index `oi`), lazily indexing whole-local
+/// places in `bind_places` on the first `Op.Bind`.
+priv fn check_op_rules(ctx: CheckBodyCtx, in_place_borrow: Vec<bool>, mut bind_places: Vec<Option<blood.cfg.PlaceId>>, cur: StateCursor, id: blood.cfg.OpId, oi: u64, mut memo: Option<TypeMemo>, mut out: CheckResult) fails { blood.Unsupported } {
+    match ctx.g.ops.rows[oi] {
+        blood.cfg.Op.Fill { dst, src } => check_fill_op(ctx, in_place_borrow, cur, id, dst, src, mut out)?
+        blood.cfg.Op.Bind { local } => {
+            // A pattern binder is a store, too: on a back edge its slot may still be lent.
+            if bind_places.len() == 0 {
+                bind_places = Vec.filled(ctx.g.locals.rows.len(), Option<blood.cfg.PlaceId>.None)
+                for pi in 0..ctx.g.places.rows.len() {
+                    let place = ctx.g.places.rows[pi]
+                    if place.steps.len() == 0 {
+                        if place.root is blood.cfg.Root.Local { local: l } {
+                            bind_places[blood.Ordinal.index(l)] = Option.Some(blood.Ordinal.of(pi))
+                        }
+                    }
+                }
+            }
+            let path = flow_root(ctx.domains, blood.cfg.Root.Local { local }) ?? fail own_malformed(ctx.g.header.hash, oi.to_u32())
+            check_exclusive(ctx, cur, ExclusiveCheck { id, path, exclusive: true, site: Option.None, refill: bind_places[blood.Ordinal.index(local)] }, [], mut out)
+        }
+        blood.cfg.Op.Call { args } | blood.cfg.Op.Intrinsic { args } => check_call_or_intrinsic_op(ctx, cur, id, oi, args, mut memo, mut out)
+        blood.cfg.Op.Leave { arena } => {
+            if check_first_live_loan(ctx, oi, LiveLoanScope.Arena { block: arena }) is .Some(_) {
+                check_note(ctx.g, mut out, id, blood.Code.RegionEscapeReturn, Option<OwnPathId>.None, ctx.domains)
+            }
+        }
+        blood.cfg.Op.SpliceMut { site } => {
+            let place = ctx.g.use_site(site).place
+            if mut_formal_handle_step(ctx.g, ctx.env, ctx.g.places.rows[blood.Ordinal.index(place)].ty) is Option.Some(step) {
+                let base = flow_path(ctx.g, ctx.domains, place)
+                let handle = flow_extend(ctx.domains, base, [step]) ?? fail own_malformed(ctx.g.header.hash, oi.to_u32())
+                let write = ResolveAccess.Write { g: ctx.g, env: ctx.env }
+                let resolved = check_resolved_paths_in(
+                    ctx.domains, ctx.flow.loans, cur, [handle], write, mut memo,
+                )
+                for path in resolved {
+                    check_call_authority(ctx.g, ctx.env, ctx.domains, ctx.mode, ctx.flow, cur, id, .Site(site), path, mut memo, mut out)
+                    check_exclusive(ctx, cur, ExclusiveCheck { id, path, exclusive: true, site: Option.Some(site), refill: Option.None }, [], mut out)
+                }
+            }
+        }
+        blood.cfg.Op.ScopeEnd { locals } => check_scope_end(ctx.g, ctx.domains, ctx.mode, in_place_borrow, ctx.flow, ctx.live, cur, id, locals, mut out)
+        blood.cfg.Op.Make { dst, shape, parts } => check_make_op(ctx, cur, id, dst, shape, parts, mut out)
+        blood.cfg.Op.Closure { closure, captures, .. } => check_closure_op(ctx, cur, id, closure, captures, mut memo, mut out)
+        _ => ()
+    }
+}
+
+/// Checks an `Op.Fill` store into `dst` from `src`: ownership, write authority, variant arm,
+/// moved parent, exclusivity, live-linear overwrite, and sibling closure aliasing.
+priv fn check_fill_op(ctx: CheckBodyCtx, in_place_borrow: Vec<bool>, cur: StateCursor, id: blood.cfg.OpId, dst: blood.cfg.PlaceId, src: blood.cfg.TempId, mut out: CheckResult) fails { blood.Unsupported } {
+    let dpi = blood.Ordinal.index(dst)
+    let has_steps = ctx.g.places.rows[dpi].steps.len() > 0
+    let is_mut_param = !has_steps && ctx.g.places.rows[dpi].root is .Local(local)
+        && blood.Ordinal.index(local) < ctx.domains.local_root_cap.len()
+        && ctx.domains.local_root_cap[blood.Ordinal.index(local)] is .Inout
+    let opens_shell = !has_steps && ctx.g.places.rows[dpi].root is blood.cfg.Root.Local { local } && (ctx.domains.opened_roots[blood.Ordinal.index(local)] || (root_taken_apart(ctx.g, blood.Ordinal.index(local)) && ctx.domains.type_own[blood.Ordinal.index(ctx.g.places.rows[dpi].ty)].linear))
+    if has_steps || opens_shell {
+        check_owned_value(ctx.g, ctx.domains, ctx.flow, cur, id, src, false, mut out)
+    } else if is_mut_param && flow_root(ctx.domains, .Temp(src)) is .Some(spath) {
+        check_owned_path(ctx.g, ctx.domains, ctx.flow, cur, id, spath, ctx.g.temp_ty(src), .Some(src), .MutRefill { env: ctx.env }, mut out)
+    }
+    let path = flow_path(ctx.g, ctx.domains, dst)
+    check_authority(ctx, cur, dst, true, false, false, id, mut out)?
+    if has_steps {
+        let p_idx = blood.Ordinal.index(path)
+        for si in 0..ctx.domains.tree.paths[p_idx].steps.len() {
+            if ctx.domains.tree.paths[p_idx].steps[si] is blood.PathStep.VariantField {
+                if !check_variant_arm(ctx.g, ctx.domains, ctx.mode, id, path, si) {
+                    fail own_ownership_gap(ctx.g.op_site(id), blood.PartialGap.ReplaceState, check_path_local(ctx.domains, path))
+                }
+            }
+        }
+    }
+    let parent_moved = has_steps && check_parent_moved(ctx.g, ctx.domains, cur, flow_union_fill_whole(ctx.domains, path) ?? path)
+    if parent_moved { out.diags.push(CheckDiag { code: blood.Code.UseAfterMove, site: ctx.g.op_site(id), why: check_moved(ctx.g, ctx.env, ctx.domains, ctx.mode, cur, path, id) }) }
+    check_exclusive(ctx, cur, ExclusiveCheck { id, path, exclusive: true, site: Option<blood.cfg.UseId>.None, refill: Option.Some(dst) }, [], mut out)
+    let action = ctx.flow.store_actions.get(id) ?? blood.cfg.StoreAction.IntoEmpty
+    let target_lin = ctx.domains.type_own[blood.Ordinal.index(ctx.g.places.rows[dpi].ty)].linear
+        || (dpi < ctx.domains.place_crossed_target.len() && ctx.domains.place_crossed_target[dpi] is CrossedTarget.Linear)
+    let in_place_rebind = !has_steps && ctx.g.places.rows[dpi].root is blood.cfg.Root.Local { local } && in_place_borrow[blood.Ordinal.index(local)]
+    let overwrite_target = has_steps
+        || (ctx.g.places.rows[dpi].root is .Local { local }
+            && blood.Ordinal.index(local) < ctx.g.header.param_count.to_u64())
+    if !in_place_rebind && target_lin && ((action == blood.cfg.StoreAction.ReplaceOld && check_linear_leaf_live(ctx.g, ctx.domains, cur, path)) || (ctx.domains.place_crosses_linear[dpi] && !parent_moved)) {
+        if overwrite_target {
+            let why = check_overwrite(ctx.g, ctx.env, ctx.domains, cur, dst, path)
+            out.diags.push(CheckDiag { code: .LinearNotConsumed, site: ctx.g.op_site(id), why })
+        } else {
+            check_note(ctx.g, mut out, id, .LinearNotConsumed, .Some(path), ctx.domains)
+        }
+    }
+    if has_steps && body_has_closure(ctx.domains) && type_has_closure(ctx.domains, ctx.g.temp_ty(src)) {
+        let src_roots: Vec<u32> = []
+        check_collect_temp_closures(ctx.g, ctx.domains, ctx.flow.loans, cur, src, 0u64, mut src_roots)
+        if src_roots.len() != 0 {
+            if flow_root(ctx.domains, ctx.g.places.rows[dpi].root) is Option.Some(rpid) {
+                if ctx.domains.catch_all_roots.contains(rpid) {
+                    out.diags.push(CheckDiag { code: blood.Code.AliasedCallArguments, site: ctx.g.op_site(id) })
+                } else {
+                    let sib_roots: Vec<u32> = []
+                    let bx = blood.Ordinal.index(rpid)
+                    for pi in 0..ctx.domains.tree.paths.len() {
+                        if ctx.domains.tree.paths[pi].root == ctx.domains.tree.paths[bx].root && ctx.domains.tree.paths[pi].steps.len() > 0 {
+                            let pid = blood.Ordinal.of<OwnPathId>(pi)
+                            if pid != path && !own_path_overlaps(ctx.domains.tree, path, pid) && path_has_closure(ctx.domains, pid) {
+                                check_collect_path_closures_fallback(ctx.g, ctx.domains, ctx.flow.loans, cur, pid, mut sib_roots)
+                            }
+                        }
+                    }
+                    if check_roots_overlap(ctx.domains, src_roots, sib_roots) {
+                        out.diags.push(CheckDiag { code: blood.Code.AliasedCallArguments, site: ctx.g.op_site(id) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Checks an `Op.Call` or `Op.Intrinsic` (call/task rules, `BufGet`/`BufSet`, buffer holder
+/// window exclusivity, `RtSliceMutAt` scoped-cell uniqueness, and `AtomicAddr` param storage).
+priv fn check_call_or_intrinsic_op(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, oi: u64, args: Vec<blood.cfg.Arg>, mut memo: Option<TypeMemo>, mut out: CheckResult) {
+    let diags_before = out.diags.len()
+    check_call(ctx, cur, id, args, mut memo, mut out)
+    check_task_consume(ctx.g, ctx.env, ctx.domains, ctx.flow, ctx.live, ctx.oracle, cur, id, mut out)
+    match ctx.g.ops.rows[oi] {
+        blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufGet, dst } => {
+            if ctx.domains.type_own[blood.Ordinal.index(ctx.g.temp_ty(dst))].inline_cell && domains_buf_holder(ctx.domains, id) is Option.None {
+                check_note(ctx.g, mut out, id, blood.Code.NotCopyable, flow_arg_path(ctx.g, ctx.domains, args[0]), ctx.domains)
+            }
+        }
+        // Buffer assignment lowers to BufSet, not Fill. It replaces a full element
+        // unless this is the closing set of a proven take/refill window. Judge the
+        // slot's type, not the incoming value (which may be a non-linear variant).
+        blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufSet } => {
+            if ctx.g.type_node(sg_arg_ty(ctx.g, args[0])) is .Some(blood.TyNode.Buf { elem }) {
+                if ctx.domains.type_own[blood.Ordinal.index(elem)].linear && !ctx.domains.buf_holders.any(|w| w.set == id) {
+                    check_note(ctx.g, mut out, id, blood.Code.LinearNotConsumed, flow_arg_path(ctx.g, ctx.domains, args[0]), ctx.domains)
+                }
+            }
+        }
+        _ => ()
+    }
+    // A holder window's get takes the element out until its set refills it: no
+    // live loan may view the buffer meanwhile (the plan's `plan_buf_lent`).
+    if domains_buf_holder(ctx.domains, id) is Option.Some(w) {
+        check_exclusive(ctx, cur, ExclusiveCheck { id, path: flow_path(ctx.g, ctx.domains, ctx.g.use_site(w.site).place), exclusive: true, site: Option.Some(w.site), refill: Option<blood.cfg.PlaceId>.None }, [], mut out)
+    }
+    match ctx.g.ops.rows[oi] {
+        // Two live `rt_slice_mut_at` mints in one frame could alias the same cell
+        // behind `noalias` `mut [T]` slices; the earlier borrow must end first.
+        blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.RtSliceMutAt, .. } => {
+            if check_first_live_loan(ctx, oi, LiveLoanScope.ScopedCell) is .Some(li) {
+                let meta = ctx.flow.loans.metas[li]
+                out.diags.push(CheckDiag { code: blood.Code.LiveView, site: ctx.g.op_site(id), why: Why.Loan { local: Option<u32>.None, lender: Option<u32>.None, view_holder: check_loan_holder(ctx.g, ctx.domains, cur, li), borrow_op: Option.Some(meta.site) } })
+            }
+        }
+        // Re-executing the same `slice_split_at_mut` while either half from an earlier
+        // execution is still live (e.g. across a loop back-edge) could pair halves from
+        // distinct cuts as disjoint; the earlier halves must end first.
+        blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.SliceSplitAtMut, .. } => {
+            // Law M1 fail-closed guard: even if the path tree omits `args[0][]` (e.g. an unused
+            // result or path-cap truncation), splitting a slice requires writable `mut` authority.
+            if out.diags.len() == diags_before && args.len() > 0 {
+                if flow_arg_path(ctx.g, ctx.domains, args[0]) is Option.Some(base) && !check_handle_lent_mut(ctx.g, ctx.domains, ctx.flow, cur, base) {
+                    check_note(ctx.g, mut out, id, blood.Code.CannotMutateImmutableBorrow, Option.Some(base), ctx.domains)
+                }
+            }
+            if check_first_live_loan(ctx, oi, LiveLoanScope.SplitOp { op: id }) is .Some(li) {
+                let meta = ctx.flow.loans.metas[li]
+                out.diags.push(CheckDiag { code: blood.Code.LiveView, site: ctx.g.op_site(id), why: Why.Loan { local: Option<u32>.None, lender: Option<u32>.None, view_holder: check_loan_holder(ctx.g, ctx.domains, cur, li), borrow_op: Option.Some(meta.site) } })
+            }
+        }
+        // `atomic_addr` yields the place's storage address. A by-value `Read` parameter
+        // (or open generic `may_be_value_nominal` wrapper) arrives in a callee-local
+        // `ParamValue` slot unless stepped through a `Deref`, so its address dies on return.
+        blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.AtomicAddr, .. } => {
+            if args.len() > 0 {
+                if args[0] is blood.cfg.Arg.Site { site } {
+                    let ix = blood.Ordinal.index(flow_path(ctx.g, ctx.domains, ctx.g.use_site(site).place))
+                    if ctx.domains.tree.paths[ix].root is blood.cfg.Root.Local { local } {
+                        if !ctx.domains.tree.paths[ix].has_deref && blood.Ordinal.index(local) < ctx.g.header.param_count.to_u64() {
+                            let param = ctx.g.locals.rows[blood.Ordinal.index(local)]
+                            let ti = blood.Ordinal.index(param.ty)
+                            let by_val = flow_by_value(ctx.g, ctx.domains, param.ty) || (ti < ctx.domains.type_own.len() && ctx.domains.type_own[ti].may_be_value_nominal)
+                            if param.binder == blood.Binder.View && by_val {
+                                out.diags.push(CheckDiag { code: blood.Code.InvalidIntrinsicSignature, site: ctx.g.op_site(id), why: Why.Ceiling { text: "@intrinsic(\"atomic_addr\") cannot take the address of a by-value read parameter; pass it `mut` for caller-backed storage, or wrap the state in a non-`Copy` `@interior_mut` type" } })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// The first pair of root sets that overlap, by position.
+priv fn check_first_root_pair(domains: BodyDomains, roots: Vec<Vec<u32>>) -> Option<(u32, u32)> {
+    for i in 0..roots.len() {
+        if roots[i].len() == 0 { continue }
+        for j in (i + 1)..roots.len() {
+            if check_roots_overlap(domains, roots[i], roots[j]) { return .Some((i.to_u32(), j.to_u32())) }
+        }
+    }
+    .None
+}
+
+/// Checks an `Op.Make` aggregate: owned parts, disjoint closure roots across parts, and
+/// `Shape.Repeat` copyability and closure uniqueness for lengths other than 1.
+priv fn check_make_op(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, dst: blood.cfg.TempId, shape: blood.cfg.Shape, parts: Vec<blood.cfg.TempId>, mut out: CheckResult) {
+    for part in parts { check_owned_value(ctx.g, ctx.domains, ctx.flow, cur, id, part, false, mut out) }
+    if body_has_closure(ctx.domains) && parts.len() > 1 && type_has_closure(ctx.domains, ctx.g.temp_ty(dst)) {
+        let mk_roots: Vec<Vec<u32>> = []
+        for part in parts {
+            let r: Vec<u32> = []
+            check_collect_temp_closures(ctx.g, ctx.domains, ctx.flow.loans, cur, part, 0u64, mut r)
+            mk_roots.push(r)
+        }
+        if check_first_root_pair(ctx.domains, mk_roots) is .Some((first, second)) {
+            out.diags.push(CheckDiag { code: blood.Code.AliasedCallArguments, site: ctx.g.op_site(id), why: Why.Args { first, second } })
+        }
+    }
+    if shape is blood.cfg.Shape.Repeat {
+        let single = match ctx.g.types.nodes[blood.Ordinal.index(ctx.g.temps.rows[blood.Ordinal.index(dst)])] { blood.TyNode.Array { len } => len == 1, _ => false }
+        if !single && parts.len() > 0 {
+            let own = ctx.domains.type_own[blood.Ordinal.index(ctx.g.temps.rows[blood.Ordinal.index(parts[0])])]
+            if !own.implicit_copy { out.diags.push(CheckDiag { code: blood.Code.NotCopyable, site: ctx.g.op_site(id), why: Why.RepeatCopy }) }
+            else if body_has_closure(ctx.domains) && type_has_closure(ctx.domains, ctx.g.temps.rows[blood.Ordinal.index(parts[0])]) { out.diags.push(CheckDiag { code: blood.Code.AliasedCallArguments, site: ctx.g.op_site(id) }) }
+        }
+    }
+}
+
+/// Checks an `Op.Closure` construction: pairwise closure-root disjointness across captures and
+/// write authority on each `mut` capture's formal handle and projected changes.
+priv fn check_closure_op(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, closure: blood.ClosureId, captures: Vec<blood.cfg.UseId>, mut memo: Option<TypeMemo>, mut out: CheckResult) {
+    let cap_roots: Vec<Vec<u32>> = []
+    if body_has_closure(ctx.domains) {
+        for s in captures {
+            let r: Vec<u32> = []
+            check_collect_place_closures(ctx.g, ctx.domains, ctx.flow.loans, cur, ctx.g.use_site(s).place, 0u64, mut r)
+            cap_roots.push(r)
+        }
+    }
+    if check_first_root_pair(ctx.domains, cap_roots) is .Some(_) {
+        out.diags.push(CheckDiag { code: blood.Code.CallAliases, site: ctx.g.op_site(id) })
+    }
+    if ctx.flow.has_opaque {
+        let aliased = false
+        for i in 0..captures.len() {
+            let site_i = ctx.g.use_site(captures[i])
+            let how = site_i.how
+            let a = flow_path(ctx.g, ctx.domains, site_i.place)
+            if how != .View {
+                let ty = ctx.g.places.rows[blood.Ordinal.index(site_i.place)].ty
+                let to = HandOver.Closure { env: ctx.env, ty }
+                check_handle_once(ctx.g, ctx.domains, ctx.flow, cur, id, a, to, mut out)
+            }
+            if aliased { continue }
+            for j in (i + 1)..captures.len() {
+                if how == .View && ctx.g.use_site(captures[j]).how == .View { continue }
+                let b = flow_path(ctx.g, ctx.domains, ctx.g.use_site(captures[j]).place)
+                if !own_path_overlaps(ctx.domains.tree, a, b)
+                    && check_opaque_overlap(ctx.domains, ctx.flow, cur, a, b) {
+                    out.diags.push(CheckDiag { code: .CallAliases, site: ctx.g.op_site(id) })
+                    aliased = true
+                    break
+                }
+            }
+        }
+    }
+    for k in 0..captures.len() {
+        let site = captures[k]
+        if ctx.g.use_site(site).how != blood.cfg.Use.Mut { continue }
+        let place = ctx.g.use_site(site).place
+        let base = flow_path(ctx.g, ctx.domains, place)
+        // Direct read-only slice captures are already diagnosed in `check_use`.
+        if path_handle(ctx.domains, base) == HandleKind.Slice && !check_handle_lent_mut(ctx.g, ctx.domains, ctx.flow, cur, base) { continue }
+        let wp: Vec<OwnPathId> = []
+        if mut_formal_handle_step(ctx.g, ctx.env, ctx.g.places.rows[blood.Ordinal.index(place)].ty) is Option.Some(step) {
+            let at = flow_extend(ctx.domains, base, [step]) ?? base
+            if !wp.contains(at) { wp.push(at) }
+        }
+        for cp in oracle_closure_changes(ctx.oracle, closure, k) {
+            let at = flow_extend(ctx.domains, base, cp.steps) ?? base
+            if !wp.contains(at) { wp.push(at) }
+        }
+        let write = ResolveAccess.Write { g: ctx.g, env: ctx.env }
+        for path in check_resolved_paths_in(ctx.domains, ctx.flow.loans, cur, wp, write, mut memo) {
+            check_call_authority(ctx.g, ctx.env, ctx.domains, ctx.mode, ctx.flow, cur, id, .Site(site), path, mut memo, mut out)
+        }
+    }
+}
+
+/// Runs post-RPO body checks: linear temps, loop sources, linear owner/whole drops, nested
+/// closure bodies and first-class callback rules, and wrapped second-class closures.
+priv fn check_body_finalize(ctx: CheckBodyCtx, root: blood.cfg.Cfg, self_row: Option<u32>, cap_contracts: Vec<Option<ClosureContract>>, mut out: CheckResult) fails { blood.Unsupported } {
+    check_linear_temps(ctx.g, ctx.env, ctx.domains, ctx.mode, mut out)
+    check_loop_sources(ctx.g, ctx.domains, ctx.mode, ctx.oracle, mut out)
+    for drop in ctx.live.owner_drops {
+        if ctx.domains.leaves[blood.Ordinal.index(drop.0)].linear {
+            let site = check_linear_drop_site(ctx.g, drop.1)
+            check_note_at(mut out, site, blood.Code.LinearNotConsumed, Option.Some(ctx.domains.leaves[blood.Ordinal.index(drop.0)].path), ctx.domains)
+        }
+    }
+    for drop in ctx.live.whole_drops {
+        for leaf in ctx.domains.leaves {
+            if leaf.linear && own_path_covers(ctx.domains.tree, drop.0, leaf.path) {
+                let site = check_linear_drop_site(ctx.g, drop.1)
+                check_note_at(mut out, site, blood.Code.LinearNotConsumed, Option.Some(leaf.path), ctx.domains)
+                break
+            }
+        }
+    }
+    for ci in 0..ctx.g.closures.rows.len() {
+        let cl = ctx.g.closures.rows[ci]
+        let child_caps: Vec<Option<ClosureContract>> = [
+            if k < cl.capture_modes.len() && !(cl.capture_modes[k] is blood.Binder.View) {
+                Option<ClosureContract>.None
+            } else {
+                check_capture_contract(ctx.g, cap_contracts, ctx.domains, ci, cl.captures[k], 0)
+            } for k in 0..cl.captures.len()
+        ]
+        let child_formal: Vec<bool> = [c is Option.Some for c in child_caps]
+        let (body, order) = check_closure_input_ordered(ctx.g, cl)?
+        let d = build_body_domains_from(body, ctx.env, ctx.oracle.slot_sigs, [])?
+        let co = build_callee_oracle_in_caps(body, root, self_row, ctx.env, mut d, ctx.oracle.slot_sigs, ctx.oracle.self_sig, ctx.oracle.group_sigs, child_formal)?
+        let m = build_mode_with(body, ctx.env, d, co)?
+        let f = solve_flow(body, ctx.env, d, m, co)?
+        let l = solve_live(body, d, m, f, co)
+        let child = check_body_rules_with(root, body, self_row, ctx.env, d, m, f, l, co, child_caps)?
+        for diag in child.diags { out.diags.push(check_unmap_diag(diag.clone(), ci.to_u32(), order)) }
+        // A closure used as a value is called under `callback_ceiling`'s contract, which lets a
+        // formal's lenders reach only the other formals and the result: it must not keep a
+        // formal's borrow in a capture (`each(s, |v| bag.push(v))` frees `s` under `bag`,
+        // non-direct closure escape). A closure only called by name is summarized at each call instead.
+        // `prune_closures` keeps one flat table, so a closure made inside another closure is
+        // made by that closure's body, not by `g`: each graph that makes it is asked.
+        let at_root = check_first_class(ctx.g, ci)
+        let inner = [j for j in 0..ctx.g.closures.rows.len() if j != ci && check_first_class(ctx.g.closures.rows[j].body, ci) is Option.Some]
+        if at_root is Option.None && inner.len() == 0 { continue }
+        let cap_n = cl.captures.len()
+        let sig = summarize_body(body, ctx.env, d, m, f, co, [])?
+        if at_root is Option.Some(made) { check_made_rules(ctx, MadeSite { root, maker: ctx.g, made, scope: MadeScope.Root }, body, d, sig, cap_n, mut out) }
+        for j in inner {
+            if check_first_class(ctx.g.closures.rows[j].body, ci) is Option.Some(made) { check_made_rules(ctx, MadeSite { root, maker: ctx.g.closures.rows[j].body, made, scope: MadeScope.Nested { closure: j.to_u32() } }, body, d, sig, cap_n, mut out) }
+        }
+    }
+    if check_body_has_wrapped_closure(ctx.g, ctx.env, ctx.domains) {
+        out.diags.push(CheckDiag { code: blood.Code.SecondClassClosure, site: blood.Site.Whole })
+    }
+}

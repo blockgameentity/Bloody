@@ -1,0 +1,646 @@
+/// Extern-call and `errno` lowering (`lower_i32_bir`..`lower_plain_extern_calls`) and closure,
+/// callback, and `@objc_block` lowering (`lower_unit_ty`..`lower_closures`) for `lower_bir.blood`.
+namespace blood.cfg;
+
+priv fn lower_i32_bir(mut env: WriteEnv) -> u32 {
+    lower_module_prim_bir(mut env, compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.I32 })
+}
+
+priv fn lower_i32(mut env: WriteEnv) -> blood.TyId {
+    let bir = lower_i32_bir(mut env)
+    lower_ty_of_bir(mut env, bir)
+}
+
+/// The `CParam` flattened call argument `index` feeds, walked as `c_call` walks a `CCall`'s
+/// arguments: a `Callback` or `Block` takes its callback's `captures` arguments (none for a bare
+/// named fn, which `lower_closures` drops from the call) and answers for each; every other param
+/// takes one. `None` past the last argument.
+priv fn extern_cparam_at(sig: compiler.CSignature, index: u64) -> Option<compiler.CParam> {
+    let k: u64 = 0
+    for i in 0..sig.params.len() {
+        let n: u64 = match sig.params[i] {
+            compiler.CParam.Callback { index: ci } | compiler.CParam.Block { index: ci, .. } => if ci.to_u64() < sig.callbacks.len() { sig.callbacks[ci.to_u64()].captures } else { 0 }
+            compiler.CParam.Int | compiler.CParam.Float | compiler.CParam.ScalarPtr | compiler.CParam.Handle
+            | compiler.CParam.Slice | compiler.CParam.CStr | compiler.CParam.Argv | compiler.CParam.StructVal
+            | compiler.CParam.StructPtr | compiler.CParam.IoVecs | compiler.CParam.HandlePtr
+            | compiler.CParam.TargetInt | compiler.CParam.TargetIntPtr | compiler.CParam.SlicePtr => 1
+        }
+        if index < k + n { break Option.Some(sig.params[i]) }
+        k = k + n
+    } else { Option.None }
+}
+
+priv fn lower_cparam_needs_place(cp: compiler.CParam) -> bool {
+    !(cp is compiler.CParam.Int || cp is compiler.CParam.Float || cp is compiler.CParam.StructVal || cp is compiler.CParam.TargetInt)
+}
+
+@derive(Copy)
+priv enum ErrnoReturn {
+    Scalar
+    StructField { field_bir: u32 }
+    EnumTag { scalar: compiler.BirScalar }
+}
+
+/// The `(def, tag)` of `ty` when it is a non-linear, non-grouped, non-over-aligned, in-capacity
+/// fieldless enum with a signed 32- or 64-bit `@repr` tag (matching `foreign_enum_kind` and
+/// `c_ret_supports_errno`, and excluding over-aligned enums that lay out as `EnumEncoding.Tagged`).
+priv fn errno_enum_tag(m: compiler.BirModule, ty: u32) -> Option<(u32, compiler.BirScalar)> {
+    if ty.to_u64() >= m.types.len() { return Option.None }
+    let compiler.BirTypeNode.Enum { def } = m.types[ty.to_u64()] else { return Option.None }
+    let ei = compiler.enum_at(m, def) ?? return Option.None
+    let e = m.enums[ei.to_u64()]
+    if e.linear || e.group.len() != 0 || e.variants.len() == 0 { return Option.None }
+    let compiler.BirRepr.Tag { tag } = e.repr else { return Option.None }
+    if !(tag is compiler.BirScalar.I32 || tag is compiler.BirScalar.I64) { return Option.None }
+    if !compiler.enum_tag_fits(e) || compiler.bir_overaligned_fieldless_enum(e) { return Option.None }
+    for v in e.variants { if v.fields.len() != 0 { return Option.None } }
+    Option.Some((def, tag))
+}
+
+priv fn errno_unsigned_tag(scalar: compiler.BirScalar) -> compiler.BirScalar {
+    match scalar {
+        compiler.BirScalar.I32 => compiler.BirScalar.U32
+        compiler.BirScalar.U8 | compiler.BirScalar.U16 | compiler.BirScalar.U32 | compiler.BirScalar.U64
+        | compiler.BirScalar.I8 | compiler.BirScalar.I16 | compiler.BirScalar.I64
+        | compiler.BirScalar.F16 | compiler.BirScalar.F32 | compiler.BirScalar.F64 => compiler.BirScalar.U64
+    }
+}
+
+/// How `lower_foreign_fallible` extracts the signed 32- or 64-bit integer to compare `< 0`,
+/// matching `compiler.c_ret_supports_errno` and `blood.check.foreign_errno`:
+/// - `CRet.Int { I32 | I64 }`: matching scalar or signed fieldless enum tag.
+/// - `CRet.TargetInt { kind, signed: true }`: `i64` scalar, or single-field unaligned `i64`
+///   `BirRepr.TargetInt { kind, signed: true }` / `BirRepr.Transparent` wrapper
+///   (`std.ffi.CLong`, `CSsize`, `COff`).
+priv fn lower_errno_return(m: compiler.BirModule, ret: compiler.CRet, dst_bir: u32) -> Option<ErrnoReturn> {
+    if !compiler.c_ret_supports_errno(ret) || dst_bir.to_u64() >= m.types.len() { return Option.None }
+    match ret {
+        compiler.CRet.Int { scalar } => {
+            if compiler.node_has_scalar(m.types[dst_bir.to_u64()], scalar) { return Option.Some(ErrnoReturn.Scalar) }
+            if errno_enum_tag(m, dst_bir) is Option.Some((_, tag)) && compiler.scalar_tag(tag) == compiler.scalar_tag(scalar) {
+                return Option.Some(ErrnoReturn.EnumTag { scalar })
+            }
+            Option.None
+        }
+        compiler.CRet.TargetInt { kind, signed: true } => {
+            if compiler.node_has_scalar(m.types[dst_bir.to_u64()], compiler.BirScalar.I64) { return Option.Some(ErrnoReturn.Scalar) }
+            let compiler.BirTypeNode.Struct { def } = m.types[dst_bir.to_u64()] else { return Option.None }
+            let si = compiler.struct_at(m, def) ?? return Option.None
+            let s = m.structs[si.to_u64()]
+            if s.linear || s.interior_mut || s.align != 0 || s.fields.len() != 1 || s.fields[0].align != 0 { return Option.None }
+            let repr_ok = match s.repr {
+                compiler.BirRepr.TargetInt { kind: sk, signed: true } => sk == kind
+                compiler.BirRepr.Transparent => true
+                compiler.BirRepr.TargetInt { signed: false, .. } | compiler.BirRepr.Default
+                | compiler.BirRepr.C | compiler.BirRepr.Tag | compiler.BirRepr.Union => false
+            }
+            if !repr_ok { return Option.None }
+            let fty = s.fields[0].ty
+            if fty.to_u64() >= m.types.len() || !compiler.node_has_scalar(m.types[fty.to_u64()], compiler.BirScalar.I64) { return Option.None }
+            Option.Some(ErrnoReturn.StructField { field_bir: fty })
+        }
+        compiler.CRet.TargetInt { signed: false, .. } | compiler.CRet.Void | compiler.CRet.Float
+        | compiler.CRet.Handle | compiler.CRet.NullableCStr | compiler.CRet.StructVal => Option.None
+    }
+}
+
+priv fn lower_foreign_fallible(mut g: Cfg, mut env: WriteEnv, id: BlockId, call: OpId, dst: TempId, move sig: compiler.CSignature, ok: BlockId, failures: Vec<Catch>) fails { blood.Unsupported } {
+    if failures.len() != 1 { fail cfg_malformed() }
+    let c = failures[0]
+    let bad_at = blood.Ordinal.index(c.to)
+    if bad_at >= g.blocks.rows.len() { fail cfg_malformed() }
+    let dst_ty = g.temp_ty(dst)
+    let dst_bir = lower_type(env, dst_ty)?
+    let errno_ret = lower_errno_return(env.module, sig.ret, dst_bir) ?? fail cfg_malformed()
+    let i32_ty = lower_i32(mut env)
+    let bool_ty = lower_bool(mut env)
+    let errno_temp: TempId = blood.push_id(mut g.temps, i32_ty)
+    let at = blood.Ordinal.index(call)
+    let span: Option<u32> = if at < g.spans.rows.len() { g.spans.rows[at] } else { Option.None }
+    let ops = g.block_view(id).ops.clone()
+    let (lhs_temp, zero_ty): (TempId, blood.TyId) = match errno_ret {
+        ErrnoReturn.Scalar => (dst, dst_ty)
+        ErrnoReturn.StructField { field_bir } => {
+            let field_ty = lower_ty_of_bir(mut env, field_bir)
+            let root_path = blood.push_id(mut g.paths, Path { root: Root.Temp { temp: dst }, steps: [], up: Option.None })
+            let base = blood.push_id(mut g.places, Place { root: Root.Temp { temp: dst }, steps: [], ty: dst_ty, path: root_path, up: Option.None })
+            let field_path = blood.push_id(mut g.paths, Path { root: Root.Temp { temp: dst }, steps: [blood.PathStep.Field { index: 0 }], up: Option.Some(root_path) })
+            let field_place = blood.push_id(mut g.places, Place { root: Root.Temp { temp: dst }, steps: [Step.Field { index: 0 }], ty: field_ty, path: field_path, up: Option.Some(base) })
+            let raw_temp: TempId = blood.push_id(mut g.temps, field_ty)
+            let read_id: OpId = blood.Ordinal.of(g.ops.rows.len())
+            let site = blood.push_id(mut g.uses, UseSite { place: field_place, how: Use.Copy, op: read_id })
+            let read_op = cfg_append_op(mut g, Op.Read { dst: raw_temp, site }, span)
+            ops.push(read_op)
+            (raw_temp, field_ty)
+        }
+        ErrnoReturn.EnumTag { scalar } => (dst, lower_env_ty(mut env, compiler.BirTypeNode.Scalar { scalar }))
+    }
+    let zero_temp: TempId = blood.push_id(mut g.temps, zero_ty)
+    let neg_temp: TempId = blood.push_id(mut g.temps, bool_ty)
+    let cei = env_ensure_op(mut env, call)
+    env.ops[cei].extern_call = Option.Some(ExternCall { sig, errno_reg: Option.Some(errno_temp) })
+    let zero_op = cfg_append_op(mut g, Op.Pure { dst: zero_temp, scalar: Scalar.Lit { bits: 0 }, args: [], traps: false }, span)
+    let lt_op = cfg_append_op(mut g, Op.Pure { dst: neg_temp, scalar: Scalar.Binary { op: std.meta.BinOp.Lt }, args: [Arg.Temp { temp: lhs_temp }, Arg.Temp { temp: zero_temp }], traps: false }, span)
+    ops.push(zero_op)
+    ops.push(lt_op)
+    lower_set_block(mut g, id, ops, Term.Branch { cond: neg_temp, yes: c.to, no: ok })?
+    let make_err = cfg_append_op(mut g, Op.Make { dst: c.error, shape: Shape.Struct, parts: [errno_temp] }, span)
+    let bad_ops: Vec<OpId> = [make_err]
+    bad_ops.append_cloned(g.blocks.rows[bad_at].ops)
+    lower_set_block(mut g, c.to, bad_ops, g.blocks.rows[bad_at].term.clone())?
+}
+
+priv fn lower_plain_extern_calls(extern_sigs: Map<OpId, compiler.CSignature>, g: Cfg, mut env: WriteEnv) fails { blood.Unsupported } {
+    if extern_sigs.len() == 0 { return }
+    for i in 0..g.ops.rows.len() {
+        let oi: OpId = blood.Ordinal.of(i)
+        if !op_has_extern(env, oi) && g.ops.rows[i] is Op.Call {
+            if extern_sigs.lookup(oi) is Option.Some(sig) {
+                if sig.errno { fail cfg_malformed() }
+                let ei = env_ensure_op(mut env, oi)
+                env.ops[ei].extern_call = Option.Some(ExternCall { sig, errno_reg: Option.None })
+            }
+        }
+    }
+}
+
+priv fn lower_unit_ty(mut env: WriteEnv) -> blood.TyId { lower_env_ty(mut env, compiler.BirTypeNode.Unit) }
+
+priv fn lower_named_fn_slot(g: Cfg, closure: blood.ClosureId) -> Option<u16> {
+    let ci = blood.Ordinal.index(closure)
+    if ci >= g.closures.rows.len() || !(g.closures.rows[ci].adapter is CallbackAdapter.None) || g.closures.rows[ci].captures.len() != 0 { return Option.None }
+    lower_named_fn_slot_body(g.closures.rows[ci].body, g.closures.rows[ci].params)
+}
+
+priv fn lower_named_fn_slot_body(body: Cfg, params: Vec<blood.LocalId>) -> Option<u16> {
+    if body.blocks.rows.len() != 1 { return Option.None }
+    let call_idx: Option<u64> = Option.None
+    for i in 0..body.ops.rows.len() {
+        match body.ops.rows[i] {
+            Op.Read => ()
+            Op.Call => {
+                if call_idx is Option.Some { return Option.None }
+                call_idx = Option.Some(i)
+            }
+            Op.Fill | Op.Bind | Op.Make | Op.Intrinsic | Op.Pure | Op.Closure
+            | Op.Assert | Op.Enter | Op.Leave | Op.ScopeEnd | Op.SpliceMut => return Option.None
+        }
+    }
+    let Term.Return { value } = body.blocks.rows[0].term else { return Option.None }
+    let Option.Some(cidx) = call_idx else { return Option.None }
+    let Op.Call { dst, callee: blood.Callee.Slot { slot }, type_args, evidence, args, conventions } = body.ops.rows[cidx] else { return Option.None }
+    if dst != value || type_args.len() != 0 || evidence.len() != 0 || args.len() != params.len() || conventions.len() != args.len() { return Option.None }
+    for i in 0..args.len() {
+        // The slot replaces the closure only when it takes each argument the way the closure's
+        // caller hands it over: a `move` parameter forwarded to a view would never be dropped.
+        let li = blood.Ordinal.index(params[i])
+        if li >= body.locals.rows.len() || conventions[i] != body.locals.rows[li].binder { return Option.None }
+        let site = body.arg_site(args[i]) ?? return Option.None
+        let pi = blood.Ordinal.index(body.use_site(site).place)
+        if body.places.rows[pi].steps.len() != 0 || !(body.places.rows[pi].root is Root.Local { local } && local == params[i]) { return Option.None }
+    }
+    Option.Some(slot)
+}
+
+priv fn lower_slot_ref(sigs: blood.Sigs, mut env: WriteEnv, slot: u16) -> u32 fails { blood.Unsupported } {
+    if slot.to_u64() >= sigs.slot.len() { fail cfg_malformed() }
+    let row = sigs.slot[slot.to_u64()]
+    if lower_uses_unit_refs(env) {
+        lower_find_unit_ref(mut env, LowerUnitRefKey.Slot { slot })
+            ?? lower_push_unit_ref(mut env, blood.UnitRef.Slot { slot: blood.SlotPath { slots: [slot] }, type_args: [], evidence: [] }, LowerPlanRef.Fixed { bir_ref: lower_plan_callee_ref("plan.slot", row) })
+    } else {
+        if row.to_u64() >= env.module.refs.len() { fail cfg_malformed() }
+        row
+    }
+}
+
+priv fn lower_closure_params(source: Cfg, ci: u64) -> Vec<u32> {
+    [blood.Ordinal.index(p).to_u32() for p in source.closures.rows[ci].params]
+}
+
+priv fn lower_closure_ret(source: Cfg, ci: u64) -> blood.TyId { source.closures.rows[ci].ret }
+
+priv fn lower_fn_bir_ty(source: Cfg, mut env: WriteEnv, closure: blood.ClosureId) -> blood.TyId fails { blood.Unsupported } {
+    let ci = blood.Ordinal.index(closure)
+    if ci >= source.closures.rows.len() { fail cfg_malformed() }
+    let params: Vec<compiler.BirFnParam> = []
+    for l in lower_closure_params(source, ci) {
+        if l.to_u64() >= source.locals.rows.len() { fail cfg_malformed() }
+        let local = source.local_at(l.to_u64())
+        params.push(compiler.BirFnParam { ty: lower_type(env, local.ty)?, convention: blood.binder_convention(local.binder) })
+    }
+    let ret = lower_type(env, lower_closure_ret(source, ci))?
+    let bir_ty = env.module.types.len().to_u32()
+    env.module.types.push(compiler.BirTypeNode.Fn { params, ret })
+    lower_ty_of_bir(mut env, bir_ty)
+}
+
+/// Physical forwarding `BirTypeNode.Closure` for an adapted closure (`adapter != .None`) whose
+/// source `TyNode.Closure` kept `forwards_fails: false`.
+priv fn lower_fwd_closure_bir_ty(source: Cfg, mut env: WriteEnv, closure: blood.ClosureId) -> blood.TyId fails { blood.Unsupported } {
+    let ci = blood.Ordinal.index(closure)
+    if ci >= source.closures.rows.len() { fail cfg_malformed() }
+    let params: Vec<compiler.BirFnParam> = []
+    for l in lower_closure_params(source, ci) {
+        if l.to_u64() >= source.locals.rows.len() { fail cfg_malformed() }
+        let local = source.local_at(l.to_u64())
+        params.push(compiler.BirFnParam { ty: lower_type(env, local.ty)?, convention: blood.binder_convention(local.binder) })
+    }
+    params.push(compiler.BirFnParam { ty: lower_bool_bir(mut env), convention: compiler.ParamConvention.Read })
+    let cb_res = lower_callback_result_for(mut env, lower_closure_ret(source, ci))?
+    let cb_ret = lower_type(env, cb_res.ty)?
+    let bir_ty = env.module.types.len().to_u32()
+    env.module.types.push(compiler.BirTypeNode.Closure { params, ret: cb_ret, forwards_fails: true })
+    lower_ty_of_bir(mut env, bir_ty)
+}
+
+priv fn lower_closure_ref(mut env: WriteEnv, closure: blood.ClosureId) -> u32 {
+    let cidx = blood.Ordinal.index(closure).to_u32()
+    if lower_uses_unit_refs(env) {
+        lower_find_unit_ref(mut env, LowerUnitRefKey.Closure { index: cidx })
+            ?? lower_push_unit_ref(mut env, blood.UnitRef.Closure { index: cidx }, LowerPlanRef.CalleeById { prefix: "plan.closure" })
+    } else {
+        lower_intern_module_ref(mut env, lower_plan_callee_ref("plan.closure", cidx))
+    }
+}
+
+/// Saturating per-temp read counts (capped at 2) for `lower_extern_callbacks`; terminator
+/// reads mark a temp as 2 so `counts[t] == 1` holds iff `t` has one op read and no term read.
+priv struct TempUseCounts { priv counts: Vec<u8> }
+impl TempReads for TempUseCounts {
+    fn read(mut s: Self, t: TempId) {
+        let ti = blood.Ordinal.index(t)
+        if ti < s.counts.len() && s.counts[ti] < 2u8 { s.counts[ti] += 1u8 }
+    }
+    fn def(mut s: Self, _t: TempId) {}
+}
+impl RoleSink for TempUseCounts { fn role(mut s: Self, g: Cfg, r: Role) { temp_role(g, r, mut s) } }
+
+// Replacing a closure with a unit literal is sound only for a single-use argument.
+priv fn lower_callback_use_counts(g: Cfg) -> Vec<u8> {
+    let sink = TempUseCounts { counts: Vec.filled(g.temps.rows.len(), 0u8) }
+    for op in g.ops.rows { Cfg.each_role<TempUseCounts>(g, op, mut sink) }
+    for block in g.blocks.rows {
+        if temp_term(block.term) is .Some(t) {
+            let ti = blood.Ordinal.index(t)
+            if ti < sink.counts.len() { sink.counts[ti] = 2u8 }
+        }
+    }
+    sink.counts
+}
+
+/// Maximum capture alignment in bytes supported by `_Block_copy` heap blocks.
+pub const OBJC_BLOCK_MAX_ALIGN: u32 = 16
+
+/// Why a type cannot be captured by an escaping Objective-C block (`Once` / `Repeatable`).
+@derive(Copy)
+pub enum BlockCapRefusal {
+    Reference, Closure, TypeParam, NonEscaping, OverAligned(u32), Unsupported,
+}
+
+/// Inspects one `(home, ty)` worklist item against its borrowed `types` table (`home == u32.MAX`
+/// for the caller's `Cfg.types`, otherwise a `Sigs` row whose `sig.types` is lent in place).
+/// Out-of-range indices and non-`Named` leaves or rejects return without inserting into `seen`,
+/// `seen_sigs`, or `work`. The `Named` arm inserts `key` into `seen` before validating the target
+/// row, arity, crossing rule, or shell flags (and pushes `args` into `work` and inserts `target`
+/// into `seen_sigs` before checking the signature node kind), so a `Named` rejection leaves them
+/// partial.
+priv fn lower_block_cap_step(
+    types: blood.Types, sigs: blood.Sigs, home: u32, ty: blood.TyId,
+    mut work: Vec<(u32, blood.TyId)>, mut seen: Set<u64>, mut seen_sigs: Set<u32>,
+) -> Option<BlockCapRefusal> {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() || idx > std.u32.MAX.to_u64() { return .Some(.Unsupported) }
+    let key = (home.to_u64() << 32) | idx
+    match types.nodes[idx] {
+        .Unit | .Never | .Bool | .Int | .Float | .Str | .Simd | .Fn => .None
+        .Slice | .View | .Mut => .Some(.Reference)
+        .Closure => .Some(.Closure)
+        .Variant | .Infer => .Some(.Unsupported)
+        // Caller-local uninstantiated type params fail closed; inside an instantiated nominal
+        // `sig`, every actual type argument is checked at the enclosing `Named` site.
+        .Param => if home == std.u32.MAX { .Some(.TypeParam) } else { .None }
+        .Array { elem, .. } | .Buf { elem } => {
+            if seen.insert(key) { work.push((home, elem)) }
+            .None
+        }
+        .Tuple { items } => {
+            if seen.insert(key) {
+                for item in items { work.push((home, item)) }
+            }
+            .None
+        }
+        .Named { slot, args } => {
+            if !seen.insert(key) { return .None }
+            let .Some(target) = blood.row_from(sigs, home, slot) else {
+                return .Some(.Unsupported)
+            }
+            if target == std.u32.MAX || target.to_u64() >= sigs.sig_count() {
+                return .Some(.Unsupported)
+            }
+            let sig = sigs.sig_view(target.to_u64())
+            if args.len() != sig.generics.len() { return .Some(.Unsupported) }
+            if blood.own.sig_origin(sig) is .Some(origin)
+                && !(blood.own.crossing_nominal_rule(origin, sig) is .Structural)
+            {
+                return .Some(.NonEscaping)
+            }
+            if sigs.shell(target.to_u64()) is .Some(facts) {
+                if facts.has(blood.SHELL_HOLDS_REF | blood.SHELL_HAS_REGION_SLICE) {
+                    return .Some(.Reference)
+                }
+                let blocked = blood.SHELL_IS_TASK | blood.SHELL_INLINE_CELL
+                    | blood.SHELL_NON_PORTABLE | blood.SHELL_NON_SHAREABLE
+                    | blood.SHELL_NON_SCOPED | blood.SHELL_LINEAR
+                if facts.has(blocked) || (facts.packet & 3) == 2 { return .Some(.NonEscaping) }
+                if facts.has(blood.SHELL_NEEDS_FIELDS) { return .Some(.Unsupported) }
+            }
+            // Push all type arguments before deduplicating `target` so later instantiations
+            // (e.g. `Box<view i32>` after `Box<i32>`, or `Wrap<view i32>` inside `Wrap<T>`)
+            // are still checked.
+            for arg in args { work.push((home, arg)) }
+            if !seen_sigs.insert(target) { return .None }
+            match sig.node {
+                .Struct { fields, align, .. } => {
+                    if align > OBJC_BLOCK_MAX_ALIGN { return .Some(.OverAligned(align)) }
+                    for f in fields {
+                        if f.align > OBJC_BLOCK_MAX_ALIGN { return .Some(.OverAligned(f.align)) }
+                        work.push((target, f.ty))
+                    }
+                    .None
+                }
+                .Enum { variants, align, .. } => {
+                    if align > OBJC_BLOCK_MAX_ALIGN { return .Some(.OverAligned(align)) }
+                    for v in variants {
+                        for f in v.fields {
+                            if f.align > OBJC_BLOCK_MAX_ALIGN {
+                                return .Some(.OverAligned(f.align))
+                            }
+                            work.push((target, f.ty))
+                        }
+                    }
+                    .None
+                }
+                .Refined { base, .. } => {
+                    work.push((target, base))
+                    .None
+                }
+                .Fn | .Const | .Test | .Service | .Layer | .Trait | .Impl | .Bundle =>
+                    .Some(.Unsupported)
+            }
+        }
+    }
+}
+
+/// Exhaustive fail-closed check for captures of an escaping Objective-C block (`Once` /
+/// `Repeatable`): rejects borrows, slices, closures, unresolved types, `align > 16`, shell-stripped
+/// non-escaping wrappers, and any nominal outside `NominalCrossing.Structural` (such as
+/// `ScopeBound` `BorrowedFd`/`CancelToken`, `Pinned` `Retained`/`Id`/`CStr`, `Linear`, `Guard`,
+/// `InteriorMut`, `SharedCell`, `AlwaysShared`), including when nested inside containers (`Buf`,
+/// `Array`, `Tuple`, `Named`).
+///
+/// Uses an iterative worklist with persistent `(home, ty_idx)` and signature-row visited sets
+/// (cycle-safe greatest fixed point for recursive structural types, no depth cutoff, and zero
+/// heap allocation for non-`Named` leaf captures or immediate non-`Named` rejects). Returns
+/// `.Some(reason)` when `ty` is rejected and `.None` when accepted. Callers may reuse `seen` and
+/// `seen_sigs` only after a `.None` return; returning `.Some` leaves them partial.
+pub fn lower_block_cap_may_escape(
+    types: blood.Types, sigs: blood.Sigs, ty: blood.TyId,
+    mut seen: Set<u64>, mut seen_sigs: Set<u32>,
+) -> Option<BlockCapRefusal> {
+    let work: Vec<(u32, blood.TyId)> = []
+    let first = lower_block_cap_step(
+        types, sigs, std.u32.MAX, ty, mut work, mut seen, mut seen_sigs,
+    )
+    if first is .Some { return first }
+    loop {
+        let (home, cur_ty) = work.pop() ?? break .None
+        // Borrow each signature's `Types` table in place from `sig_view` without copying it.
+        let bad = if home == std.u32.MAX {
+            lower_block_cap_step(types, sigs, home, cur_ty, mut work, mut seen, mut seen_sigs)
+        } else {
+            let sig = sigs.sig_view(home.to_u64())
+            lower_block_cap_step(sig.types, sigs, home, cur_ty, mut work, mut seen, mut seen_sigs)
+        }
+        if bad is .Some { break bad }
+    }
+}
+
+@derive(Copy)
+priv struct LowerCallbackBind { priv ci: u64, priv ai: u64, priv def_op: u64, priv temp: TempId, priv closure: blood.ClosureId, priv escaping_block: bool }
+
+priv fn lower_match_extern_callbacks(source: Cfg, g: Cfg, oi: OpId, f: compiler.CSignature, args: Vec<Arg>, conventions: Vec<blood.Binder>, defs: Vec<Option<u64>>, named: Vec<Option<u16>>) -> Vec<LowerCallbackBind> fails { blood.Unsupported } {
+    if conventions.len() != args.len() { return [] }
+    let n_cb = f.callbacks.len()
+    // Walk `f.params` with each callback/block's `captures` width so already-bound
+    // callbacks and `CParam.Block` parameters stay aligned when `f.params.len() != args.len()`.
+    let seen_cb = Vec.filled(n_cb, false)
+    let binds: Vec<LowerCallbackBind> = []
+    let ai: u64 = 0
+    let unbound_missing = false
+    for p in 0..f.params.len() {
+        match f.params[p] {
+            compiler.CParam.Callback { index } | compiler.CParam.Block { index, .. } => {
+                let escaping_block = f.params[p] is compiler.CParam.Block { kind, .. } && !(kind is compiler.ObjcBlockKind.View)
+                let ci = index.to_u64()
+                if ci >= n_cb || seen_cb[ci] { return [] }
+                seen_cb[ci] = true
+                let cb = f.callbacks[ci]
+                let span = cb.captures
+                if span > args.len() - ai { return [] }
+                if span == 1 {
+                    if cb.target is Option.None {
+                        let matched_op: Option<u64> = match args[ai] {
+                            Arg.Temp { temp: fn_temp } => {
+                                let ti = blood.Ordinal.index(fn_temp)
+                                if ti < defs.len() { defs[ti] } else { Option<u64>.None }
+                            }
+                            Arg.Site { .. } => Option<u64>.None
+                        }
+                        match (args[ai], matched_op) {
+                            (Arg.Temp { temp: fn_temp }, Option.Some(def_op)) => {
+                                let Op.Closure { closure, .. } = g.ops.rows[def_op] else { return [] }
+                                let idx = blood.Ordinal.index(closure)
+                                if idx >= source.closures.rows.len() { return [] }
+                                let cl = source.closures.rows[idx]
+                                if named[idx] is Option.Some || cl.inline is Option.None {
+                                    binds.push(LowerCallbackBind { ci, ai, def_op, temp: fn_temp, closure, escaping_block })
+                                }
+                            }
+                            _ => { unbound_missing = true }
+                        }
+                    }
+                }
+                ai = ai + span
+            }
+            compiler.CParam.Int | compiler.CParam.Float | compiler.CParam.ScalarPtr | compiler.CParam.Handle
+            | compiler.CParam.Slice | compiler.CParam.CStr | compiler.CParam.Argv | compiler.CParam.StructVal
+            | compiler.CParam.StructPtr | compiler.CParam.IoVecs | compiler.CParam.HandlePtr
+            | compiler.CParam.TargetInt | compiler.CParam.TargetIntPtr | compiler.CParam.SlicePtr => {
+                if ai >= args.len() { return [] }
+                ai = ai + 1
+            }
+        }
+    }
+    if ai != args.len() { return [] }
+    if unbound_missing { fail blood.Unsupported { feature: blood.Feature.Closure, site: g.op_site(oi) } }
+    binds
+}
+
+priv fn lower_extern_callbacks(source: Cfg, sigs: blood.Sigs, extern_sigs: Map<OpId, compiler.CSignature>, defs: Vec<Option<u64>>, named: Vec<Option<u16>>, mut g: Cfg, mut env: WriteEnv) fails { blood.Unsupported } {
+    let use_counts: Vec<u8> = []
+    let seen_block_tys: Set<u64> = Set.new()
+    let seen_block_sigs: Set<u32> = Set.new()
+    for i in 0..g.ops.rows.len() {
+        if !(g.ops.rows[i] is Op.Call { callee: blood.Callee.Op, .. }) { continue }
+        let oi: OpId = blood.Ordinal.of(i)
+        let Option.Some(f) = extern_sigs.lookup(oi) else { continue }
+        let n_cb = f.callbacks.len()
+        if n_cb == 0 { continue }
+        let Op.Call { dst, callee: blood.Callee.Op { slot, op: op_idx }, args, conventions, .. } = g.ops.rows[i] else { continue }
+        let binds = lower_match_extern_callbacks(source, g, oi, f, args, conventions, defs, named)?
+        if binds.len() == 0 { continue }
+        // Validate every callback before mutating `g` or `env` (including duplicate `fn_temp`).
+        if use_counts.len() == 0 { use_counts = lower_callback_use_counts(g) }
+        for b in binds {
+            let ti = blood.Ordinal.index(b.temp)
+            if ti >= use_counts.len() || use_counts[ti] != 1u8 { fail cfg_malformed() }
+            let Op.Closure { captures, .. } = g.ops.rows[b.def_op] else { fail cfg_malformed() }
+            let cl = source.closure_view(b.closure)
+            if captures.len() != cl.captures.len() || (cl.capture_modes.len() != 0 && cl.capture_modes.len() != captures.len()) { fail cfg_malformed() }
+            if b.escaping_block {
+                for cap_site in captures {
+                    let pi = blood.Ordinal.index(g.use_site(cap_site).place)
+                    if pi >= g.places.rows.len() || lower_block_cap_may_escape(
+                        source.types, sigs, g.places.rows[pi].ty,
+                        mut seen_block_tys, mut seen_block_sigs,
+                    ) is .Some {
+                        fail blood.Unsupported { feature: blood.Feature.Closure, site: g.op_site(oi) }
+                    }
+                }
+            }
+        }
+        let cs = f.clone()
+        let single_cb = n_cb == 1
+        for b in binds {
+            let idx = blood.Ordinal.index(b.closure)
+            // Planning binds a lifted literal at its definition. A named function keeps its slot.
+            // `env.call_refs` holds one target per op, so preserve it only for single-callback calls;
+            // multi-callback calls store each target directly on `cs.callbacks[ci].target`.
+            let target = match named[idx] {
+                Option.Some(fn_slot) => if single_cb {
+                    env.call_refs.lookup(oi) ?? lower_slot_ref(sigs, mut env, fn_slot)?
+                } else {
+                    lower_slot_ref(sigs, mut env, fn_slot)?
+                }
+                Option.None => env.call_refs.lookup(blood.Ordinal.of(b.def_op)) ?? lower_closure_ref(mut env, b.closure)
+            }
+            if single_cb { env.call_refs.insert(oi, target) }
+            let Op.Closure { captures, .. } = g.ops.rows[b.def_op] else { fail cfg_malformed() }
+            cs.callbacks[b.ci].target = Option.Some(target)
+            cs.callbacks[b.ci].captures = captures.len()
+        }
+        // The environment reads the lifted formals in order, at each callback's argument slot.
+        let new_args: Vec<Arg> = []
+        let new_convs: Vec<blood.Binder> = []
+        let bi: u64 = 0
+        for a in 0..args.len() {
+            if bi < binds.len() && binds[bi].ai == a {
+                let b = binds[bi]
+                bi = bi + 1
+                let Op.Closure { captures, .. } = g.ops.rows[b.def_op] else { fail cfg_malformed() }
+                let cl = source.closure_view(b.closure)
+                for k in 0..captures.len() {
+                    let site = captures[k]
+                    let capture = g.use_site(site)
+                    blood.put(mut g.uses, site, UseSite { op: oi, ..capture }) ?? fail cfg_malformed()
+                    new_args.push(Arg.Site { site })
+                    new_convs.push(if cl.capture_modes.len() == 0 { blood.Binder.View } else { cl.capture_modes[k] })
+                }
+            } else {
+                new_args.push(args[a])
+                new_convs.push(conventions[a])
+            }
+        }
+        let ei = env_ensure_op(mut env, oi)
+        env.ops[ei].extern_call = Option.Some(ExternCall { sig: cs, errno_reg: Option<TempId>.None })
+        let unit_ty = lower_unit_ty(mut env)
+        try {
+            blood.put(mut g.ops, oi, Op.Call { dst, callee: blood.Callee.Op { slot, op: op_idx }, args: new_args, type_args: [], evidence: [], conventions: new_convs })?
+            for b in binds {
+                blood.put(mut g.ops, blood.Ordinal.of(b.def_op), Op.Pure { dst: b.temp, scalar: Scalar.Lit { bits: 0 }, args: [], traps: false })?
+                blood.put(mut g.temps, b.temp, unit_ty)?
+                // Splicing moves each capture site from `Op.Closure` to `Op.Call`; only `b.temp` drops.
+                use_counts[blood.Ordinal.index(b.temp)] = 0u8
+            }
+        } catch { NotFound {} => fail cfg_malformed() }
+    }
+}
+
+priv fn lower_closure_refs(source: Cfg, sigs: blood.Sigs, named: Vec<Option<u16>>, mut g: Cfg, mut env: WriteEnv) fails { blood.Unsupported } {
+    let retyped = Map.new<TempId, blood.TyId>()
+    for i in 0..g.ops.rows.len() {
+        if g.ops.rows[i] is Op.Closure { dst, closure, captures } {
+            let oi: OpId = blood.Ordinal.of(i)
+            let dt = lower_type(env, g.temp_ty(dst))?
+            if captures.len() == 0 && named[blood.Ordinal.index(closure)] is Option.Some(slot) {
+                if !env.call_refs.contains(oi) {
+                    let ref_id = lower_slot_ref(sigs, mut env, slot)?
+                    env.call_refs.insert(oi, ref_id)
+                }
+                if !(env.module.types[dt.to_u64()] is compiler.BirTypeNode.Fn || env.module.types[dt.to_u64()] is compiler.BirTypeNode.Closure) {
+                    let fn_ty = lower_fn_bir_ty(source, mut env, closure)?
+                    try { blood.put(mut g.temps, dst, fn_ty)? } catch { NotFound {} => fail cfg_malformed() }
+                }
+            } else {
+                if !env.call_refs.contains(oi) {
+                    if captures.len() != 0 { fail cfg_malformed() }
+                    let ref_id = lower_closure_ref(mut env, closure)
+                    env.call_refs.insert(oi, ref_id)
+                }
+                let ci = blood.Ordinal.index(closure)
+                let adapted = ci < source.closures.rows.len() && !(source.closures.rows[ci].adapter is CallbackAdapter.None)
+                if adapted && !(env.module.types[dt.to_u64()] is compiler.BirTypeNode.Closure { forwards_fails: true, .. }) {
+                    let fwd_ty = lower_fwd_closure_bir_ty(source, mut env, closure)?
+                    try { blood.put(mut g.temps, dst, fwd_ty)? } catch { NotFound {} => fail cfg_malformed() }
+                    retyped.insert(dst, fwd_ty)
+                } else if !(env.module.types[dt.to_u64()] is compiler.BirTypeNode.Closure || env.module.types[dt.to_u64()] is compiler.BirTypeNode.Fn) {
+                    fail cfg_malformed()
+                }
+            }
+        }
+    }
+    if retyped.len() != 0 {
+        for pi in 0..g.places.rows.len() {
+            if g.places.rows[pi].steps.len() != 0 { continue }
+            if g.places.rows[pi].root is Root.Temp { temp } {
+                if retyped.lookup(temp) is Option.Some(fwd_ty) {
+                    let pl = g.places.rows[pi].clone()
+                    pl.ty = fwd_ty
+                    try { blood.put(mut g.places, blood.Ordinal.of(pi), move pl)? } catch { NotFound {} => fail cfg_malformed() }
+                }
+            }
+        }
+    }
+}
+
+/// Bind single-use closure args of extern calls into callback descriptors and splice their
+/// captures, then resolve remaining `Op.Closure` refs and retype named-fn or adapted closures.
+priv fn lower_closures(source: Cfg, sigs: blood.Sigs, extern_sigs: Map<OpId, compiler.CSignature>, mut g: Cfg, mut env: WriteEnv) fails { blood.Unsupported } {
+    let nops = g.ops.rows.len()
+    let has_closure = for i in 0..nops { if g.ops.rows[i] is Op.Closure { break true } } else { false }
+    if !has_closure && extern_sigs.len() == 0 { return }
+    let defs: Vec<Option<u64>> = if has_closure { Vec.filled(g.temps.rows.len(), Option<u64>.None) } else { [] }
+    if has_closure {
+        for i in 0..nops {
+            if g.ops.rows[i] is Op.Closure { dst, .. } { defs[blood.Ordinal.index(dst)] = Option.Some(i) }
+        }
+    }
+    let named: Vec<Option<u16>> = if has_closure { [lower_named_fn_slot(source, blood.Ordinal.of(i)) for i in 0..source.closures.rows.len()] } else { [] }
+    if extern_sigs.len() != 0 {
+        lower_extern_callbacks(source, sigs, extern_sigs, defs, named, mut g, mut env)?
+    }
+    if has_closure {
+        lower_closure_refs(source, sigs, named, mut g, mut env)?
+    }
+}

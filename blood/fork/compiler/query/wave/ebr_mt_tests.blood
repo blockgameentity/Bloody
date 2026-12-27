@@ -1,0 +1,536 @@
+namespace blood.query;
+
+// Multi-threaded stress for `EbrMap` and `DagBag`: pinned `EbrView` snapshots stay exact while
+// one writer publishes, grows, resets and reclaims underneath concurrent readers.
+
+priv const EBRMT_READERS: u64 = 4u64
+priv const EBRMT_OLD_READERS: u64 = 2u64
+priv const EBRMT_KEYS: u64 = 96u64
+/// Keys each small in-place publish updates; wide publishes update every key.
+priv const EBRMT_SMALL_KEYS: u64 = 8u64
+priv const EBRMT_STEPS: u64 = 4u64
+priv const EBRMT_EPOCHS_PER_STEP: u64 = 3u64
+priv const EBRMT_READ_PASSES: u64 = 2u64
+priv const EBRMT_RESET_KEYS: u64 = 64u64
+
+/// Whether the pool can hold `EBRMT_READERS` cooperating workers without queuing: these tests use
+/// `std.sync.Barrier` (no timeout), which parks via `park_point` so `PoolTasks` hands off its
+/// runnable token instead of starving the worker pool. Each fork needs a detached carrier; the
+/// pool's live carrier ceiling is dynamic, bounded by `POOL_MAX_SLOTS` and the shared
+/// `total_os_threads_max` OS-thread budget. Once carriers are exhausted (tight `RLIMIT_NPROC` /
+/// cgroup `pids.max`, or a lower pool cap), readers queue behind the writer instead of running,
+/// so skip low-budget hosts (the startup rendezvous still aborts safely if a fork ever runs
+/// inline or times out).
+priv fn ebrmt_can_parallel() -> bool {
+    if std.rt.fibers_active() { return true }
+    if std.os.target() is .Wasm { return false }
+    if std.rt.total_os_threads_max(std.rt.cpu_count()) < EBRMT_READERS + 1u64 { return false }
+    std.rt.pool_carrier_limit() > EBRMT_READERS
+}
+
+/// Abortable startup rendezvous: an inline reader on the writer's OS thread aborts (returns false);
+/// others count in and wait for `go` (`1` proceed, `2` abort), yielding under VM fibers and
+/// parking on `go_wf` on OS threads.
+priv fn ebrmt_reader_enter(
+    writer_tid: u64,
+    started: std.sync.Atomic<u64>,
+    go: std.sync.Atomic<u64>,
+    ready_wf: std.sync.WaitFlag,
+    go_wf: std.sync.WaitFlag,
+) -> bool {
+    if !std.rt.fibers_active() && std.perf.thread_id() == writer_tid {
+        let _ = go.compare_exchange(0u64, 2u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        go_wf.notify_all()
+        ready_wf.notify_all()
+        return false
+    }
+    if started.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 == EBRMT_READERS {
+        ready_wf.notify_all()
+    }
+    loop {
+        let s = go.load(std.sync.Ordering.Acquire)
+        if s != 0u64 { return s == 1u64 }
+        if std.rt.fibers_active() {
+            let _ = std.u64.black_box(s)
+            std.tasks.fiber_yield()
+        } else {
+            let _ = go_wf.wait_timeout(100_000_000u64)
+        }
+    }
+}
+
+/// Writer side: waits (bounded) for all readers to count in, opens the barriers (`1`), and returns
+/// false after publishing abort (`2`) on inline abort or timeout.
+priv fn ebrmt_writer_start(
+    started: std.sync.Atomic<u64>,
+    go: std.sync.Atomic<u64>,
+    ready_wf: std.sync.WaitFlag,
+    go_wf: std.sync.WaitFlag,
+) -> bool {
+    let fibers = std.rt.fibers_active()
+    let deadline = if fibers { 0u64 } else { std.rt.monotonic_ns() + 5_000_000_000u64 }
+    let yields: u64 = 0u64
+    loop {
+        if go.load(std.sync.Ordering.Acquire) == 2u64 { return false }
+        if started.load(std.sync.Ordering.Acquire) == EBRMT_READERS {
+            let (_, won) = go.compare_exchange(0u64, 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            if won {
+                go_wf.notify_all()
+                return true
+            }
+        }
+        let expired = if fibers {
+            yields += 1u64
+            yields >= 10_000u64
+        } else {
+            std.rt.monotonic_ns() >= deadline
+        }
+        if expired {
+            let _ = go.compare_exchange(0u64, 2u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            go_wf.notify_all()
+            assert !fibers
+            return false
+        }
+        if fibers {
+            let _ = std.u64.black_box(started.load(std.sync.Ordering.Relaxed))
+            std.tasks.fiber_yield()
+        } else {
+            let _ = ready_wf.wait_timeout(100_000_000u64)
+        }
+    }
+}
+
+/// Wide epochs write every key; odd epochs update only `0..EBRMT_SMALL_KEYS`, staying in place.
+priv fn ebrmt_epoch_writes_all(epoch: u64) -> bool { epoch <= 2u64 || epoch % 2u64 == 0u64 }
+
+/// The newest epoch up to `ver` that wrote key `k`.
+priv fn ebrmt_last_write_epoch(ver: u64, k: u64) -> u64 {
+    if k < EBRMT_SMALL_KEYS || ebrmt_epoch_writes_all(ver) { return ver }
+    ver - 1u64
+}
+
+/// The deterministic `u64` value version `ver` holds for key `k`, or `.None` when it is removed.
+priv fn ebrmt_expected_u64(ver: u64, k: u64) -> Option<u64> {
+    let e = ebrmt_last_write_epoch(ver, k)
+    if (k + e * 11u64) % 9u64 == 4u64 { return .None }
+    .Some(e * 1_000u64 + k)
+}
+
+/// Stage `epoch`'s exact writes on a `u64` map: a small slice for odd epochs, every key for wide.
+priv fn ebrmt_stage_u64(mut m: EbrMap<u64, u64>, epoch: u64) {
+    let upto = if ebrmt_epoch_writes_all(epoch) { EBRMT_KEYS } else { EBRMT_SMALL_KEYS }
+    for k in 0u64..upto {
+        match ebrmt_expected_u64(epoch, k) {
+            .Some(v) => m.put(k, v)
+            .None => m.remove(k)
+        }
+    }
+}
+
+/// The smallest epoch any reader still pins, or `fallback` when every slot is unpinned.
+priv fn ebrmt_oldest_pinned(pinned: Vec<std.sync.Atomic<u64>>, fallback: u64) -> u64 {
+    let pv: [std.sync.Atomic<u64>] = pinned.view_of()
+    let oldest = fallback
+    for i in 0u64..pv.len() {
+        let p = pv[i].load(std.sync.Ordering.Acquire)
+        if p != 0u64 && p < oldest { oldest = p }
+    }
+    oldest
+}
+
+/// Whether every key plus one beyond the key range of `view` holds `ver`'s exact value.
+priv fn ebrmt_u64_exact(view: EbrView, ver: u64) -> bool {
+    for k in 0u64..EBRMT_KEYS { if ebr_with<u64, u64, u64>(view, k, |v: u64| -> u64 { v }) != ebrmt_expected_u64(ver, k) { return false } }
+    ebr_with<u64, u64, u64>(view, EBRMT_KEYS, |v: u64| -> u64 { v }) is .None
+}
+
+/// Check `view` is exact for `ver`, bumping `errors` on any mismatch.
+priv fn ebrmt_check_u64(view: EbrView, ver: u64, errors: std.sync.Atomic<u32>) { if !ebrmt_u64_exact(view, ver) { let _ = errors.fetch_add(1u32, std.sync.Ordering.AcqRel) } }
+
+/// `u64` reader: 0-1 hold the old epoch, 2-3 switch to the newer one at `b_switch`; both final-check.
+priv fn ebrmt_reader_u64(
+    id: u64, tables: Vec<std.sync.Atomic<u64>>, vers: Vec<std.sync.Atomic<u64>>,
+    pinned: Vec<std.sync.Atomic<u64>>, errors: std.sync.Atomic<u32>,
+    b_ready: std.sync.Barrier, b_pin: std.sync.Barrier, b_switch: std.sync.Barrier,
+    b_old: std.sync.Barrier, b_new: std.sync.Barrier,
+) {
+    let tv: [std.sync.Atomic<u64>] = tables.view_of(); let vv: [std.sync.Atomic<u64>] = vers.view_of(); let pv: [std.sync.Atomic<u64>] = pinned.view_of()
+    for _step in 0u64..EBRMT_STEPS {
+        let _ = b_ready.wait()
+        let table = tv[id].load(std.sync.Ordering.Acquire)
+        let ver = vv[id].load(std.sync.Ordering.Acquire)
+        let view = EbrView { table, ver }
+        pv[id].store(ver, std.sync.Ordering.Release)
+        let _ = b_pin.wait()
+        for _pass in 0u64..EBRMT_READ_PASSES { ebrmt_check_u64(view, ver, errors) }
+        if id < EBRMT_OLD_READERS {
+            let _ = b_old.wait()
+            for _pass in 0u64..EBRMT_READ_PASSES { ebrmt_check_u64(view, ver, errors) }
+            pv[id].store(0u64, std.sync.Ordering.Release)
+            let _ = b_old.wait()
+        } else {
+            let _ = b_switch.wait()
+            let ntable = tv[id].load(std.sync.Ordering.Acquire)
+            let nver = vv[id].load(std.sync.Ordering.Acquire)
+            let nview = EbrView { table: ntable, ver: nver }
+            pv[id].store(nver, std.sync.Ordering.Release)
+            let _ = b_switch.wait()
+            for _pass in 0u64..EBRMT_READ_PASSES { ebrmt_check_u64(nview, nver, errors) }
+            let _ = b_new.wait()
+            for _pass in 0u64..EBRMT_READ_PASSES { ebrmt_check_u64(nview, nver, errors) }
+            pv[id].store(0u64, std.sync.Ordering.Release)
+            let _ = b_new.wait()
+        }
+    }
+}
+
+/// The pre-reset value of key `k`.
+priv fn ebrmt_reset_old(k: u64) -> Option<u64> { .Some(1_000u64 + k) }
+
+/// The value of key `k` after the reset's three fresh publishes.
+priv fn ebrmt_reset_final(k: u64) -> Option<u64> {
+    if k < 8u64 { return .None }
+    if k < 16u64 { return .Some(7_000u64 + k) }
+    .Some(5_000u64 + k)
+}
+
+/// Check every pre-reset key plus one beyond the range of `view`.
+priv fn ebrmt_check_reset(view: EbrView, errors: std.sync.Atomic<u32>) {
+    for k in 0u64..EBRMT_RESET_KEYS {
+        let got = ebr_with<u64, u64, u64>(view, k, |v: u64| -> u64 { v })
+        if got != ebrmt_reset_old(k) { let _ = errors.fetch_add(1u32, std.sync.Ordering.AcqRel) }
+    }
+    let beyond = ebr_with<u64, u64, u64>(view, EBRMT_RESET_KEYS, |v: u64| -> u64 { v })
+    if beyond is .Some(_) { let _ = errors.fetch_add(1u32, std.sync.Ordering.AcqRel) }
+}
+
+/// Pre-reset reader: hold the old table through reset and fresh publishes, final-check, release.
+priv fn ebrmt_reset_reader(
+    id: u64, tables: Vec<std.sync.Atomic<u64>>, vers: Vec<std.sync.Atomic<u64>>,
+    pinned: Vec<std.sync.Atomic<u64>>, errors: std.sync.Atomic<u32>,
+    b_ready: std.sync.Barrier, b_pin: std.sync.Barrier,
+    b_done: std.sync.Barrier, b_release: std.sync.Barrier,
+) {
+    let tv: [std.sync.Atomic<u64>] = tables.view_of(); let vv: [std.sync.Atomic<u64>] = vers.view_of(); let pv: [std.sync.Atomic<u64>] = pinned.view_of()
+    let _ = b_ready.wait()
+    let table = tv[id].load(std.sync.Ordering.Acquire)
+    let ver = vv[id].load(std.sync.Ordering.Acquire)
+    let view = EbrView { table, ver }
+    pv[id].store(ver, std.sync.Ordering.Release)
+    let _ = b_pin.wait()
+    for _pass in 0u64..EBRMT_READ_PASSES { ebrmt_check_reset(view, errors) }
+    let _ = b_done.wait()
+    for _pass in 0u64..EBRMT_READ_PASSES { ebrmt_check_reset(view, errors) }
+    pv[id].store(0u64, std.sync.Ordering.Release)
+    let _ = b_release.wait()
+}
+
+/// Whether `epoch` holds key `k` on the owned-`Vec` map.
+priv fn ebrmt_vec_present(epoch: u64, k: u64) -> bool { (k + epoch * 3u64) % 5u64 != 0u64 }
+
+/// How many `u64`s key `k`'s value holds.
+priv fn ebrmt_vec_len(k: u64) -> u64 { (k % 7u64) + 3u64 }
+
+/// Element `i` of key `k`'s value at `epoch`.
+priv fn ebrmt_vec_elem(epoch: u64, k: u64, i: u64) -> u64 { epoch * 100_000u64 + k * 100u64 + i }
+
+/// Stage every key's exact write for `epoch` on a `Vec<u64>` map.
+priv fn ebrmt_stage_vec(mut m: EbrMap<u64, Vec<u64>>, epoch: u64) {
+    for k in 0u64..EBRMT_KEYS {
+        if !ebrmt_vec_present(epoch, k) {
+            m.remove(k)
+            continue
+        }
+        let len = ebrmt_vec_len(k)
+        let v: Vec<u64> = Vec.with_capacity<u64>(len)
+        for i in 0u64..len { v.push(ebrmt_vec_elem(epoch, k, i)) }
+        m.put(k, move v)
+    }
+}
+
+/// Check one owned `Vec<u64>` row copied out by `ebr_with` against `epoch`'s exact value.
+priv fn ebrmt_vec_ok(epoch: u64, k: u64, move got: Option<Vec<u64>>) -> bool {
+    match move got {
+        .None => !ebrmt_vec_present(epoch, k)
+        .Some(v) => {
+            if !ebrmt_vec_present(epoch, k) { return false }
+            let len = ebrmt_vec_len(k)
+            if v.len() != len { return false }
+            for i in 0u64..len {
+                if v[i] != ebrmt_vec_elem(epoch, k, i) { return false }
+            }
+            true
+        }
+    }
+}
+
+/// Clone and verify every owned `Vec<u64>` row of `view` against `ver`.
+priv fn ebrmt_check_vec(view: EbrView, ver: u64, errors: std.sync.Atomic<u32>) {
+    for k in 0u64..EBRMT_KEYS {
+        let got = ebr_with<u64, Vec<u64>, Vec<u64>>(view, k, |v: Vec<u64>| -> Vec<u64> { v.clone() })
+        if !ebrmt_vec_ok(ver, k, move got) { let _ = errors.fetch_add(1u32, std.sync.Ordering.AcqRel) }
+    }
+}
+
+/// Owned-value reader: clone and verify each row under overwrites, growth, resets and reclaim.
+priv fn ebrmt_reader_vec(
+    id: u64, tables: Vec<std.sync.Atomic<u64>>, vers: Vec<std.sync.Atomic<u64>>,
+    pinned: Vec<std.sync.Atomic<u64>>, errors: std.sync.Atomic<u32>,
+    b_ready: std.sync.Barrier, b_pin: std.sync.Barrier,
+    b_done: std.sync.Barrier, b_release: std.sync.Barrier,
+) {
+    let tv: [std.sync.Atomic<u64>] = tables.view_of(); let vv: [std.sync.Atomic<u64>] = vers.view_of(); let pv: [std.sync.Atomic<u64>] = pinned.view_of()
+    for _step in 0u64..EBRMT_STEPS {
+        let _ = b_ready.wait()
+        let table = tv[id].load(std.sync.Ordering.Acquire)
+        let ver = vv[id].load(std.sync.Ordering.Acquire)
+        let view = EbrView { table, ver }
+        pv[id].store(ver, std.sync.Ordering.Release)
+        let _ = b_pin.wait()
+        for _pass in 0u64..EBRMT_READ_PASSES { ebrmt_check_vec(view, ver, errors) }
+        let _ = b_done.wait()
+        for _pass in 0u64..EBRMT_READ_PASSES { ebrmt_check_vec(view, ver, errors) }
+        pv[id].store(0u64, std.sync.Ordering.Release)
+        let _ = b_release.wait()
+    }
+}
+
+/// Stage and publish `epoch` at the current version, returning the new view.
+priv fn ebrmt_publish_u64(mut m: EbrMap<u64, u64>, epoch: u64) -> EbrView {
+    let before = m.view()
+    ebrmt_stage_u64(mut m, epoch)
+    assert m.publish(before.ver)
+    m.view()
+}
+
+/// Concurrent readers keep exact `u64` snapshots through in-place and fresh-table publishes and
+/// partial reclaim: readers 0-1 hold an old epoch, 2-3 a newer one, so releasing 0-1 frees only the old table.
+test "an EbrMap keeps pinned snapshots exact through concurrent publishes, growth and reclaim" {
+    if !ebrmt_can_parallel() { return () }
+    let m = EbrMap.new<u64, u64>()
+    defer EbrMap.close_par<u64, u64>(move m, 4u64)
+    ebrmt_stage_u64(mut m, 1u64)
+    assert m.publish(0u64)
+    ebrmt_stage_u64(mut m, 2u64)
+    assert m.publish(1u64)
+    m.reclaim(m.view().ver)
+    let tables: Vec<std.sync.Atomic<u64>> = Vec.zeroed_atomic_u64(EBRMT_READERS); let vers: Vec<std.sync.Atomic<u64>> = Vec.zeroed_atomic_u64(EBRMT_READERS)
+    let pinned: Vec<std.sync.Atomic<u64>> = Vec.zeroed_atomic_u64(EBRMT_READERS)
+    let errors = std.sync.Atomic.new<u32>(0u32)
+    let (writer_tid, started, go) = (std.perf.thread_id(), std.sync.Atomic.new<u64>(0u64), std.sync.Atomic.new<u64>(0u64))
+    let ready_wf = std.sync.WaitFlag.new()
+    let go_wf = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move go_wf)
+    defer std.sync.WaitFlag.close(move ready_wf)
+    let b_ready = std.sync.Barrier.new(EBRMT_READERS + 1u64); let b_pin = std.sync.Barrier.new(EBRMT_READERS + 1u64)
+    let b_switch = std.sync.Barrier.new((EBRMT_READERS - EBRMT_OLD_READERS) + 1u64); let b_old = std.sync.Barrier.new(EBRMT_OLD_READERS + 1u64)
+    let b_new = std.sync.Barrier.new((EBRMT_READERS - EBRMT_OLD_READERS) + 1u64)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t0 = fork { if ebrmt_reader_enter(writer_tid, started, go, ready_wf, go_wf) { ebrmt_reader_u64(0u64, tables, vers, pinned, errors, b_ready, b_pin, b_switch, b_old, b_new); } };
+            let t1 = fork { if ebrmt_reader_enter(writer_tid, started, go, ready_wf, go_wf) { ebrmt_reader_u64(1u64, tables, vers, pinned, errors, b_ready, b_pin, b_switch, b_old, b_new); } };
+            let t2 = fork { if ebrmt_reader_enter(writer_tid, started, go, ready_wf, go_wf) { ebrmt_reader_u64(2u64, tables, vers, pinned, errors, b_ready, b_pin, b_switch, b_old, b_new); } };
+            let t3 = fork { if ebrmt_reader_enter(writer_tid, started, go, ready_wf, go_wf) { ebrmt_reader_u64(3u64, tables, vers, pinned, errors, b_ready, b_pin, b_switch, b_old, b_new); } };
+            if ebrmt_writer_start(started, go, ready_wf, go_wf) {
+                let tv: [std.sync.Atomic<u64>] = tables.view_of(); let vv: [std.sync.Atomic<u64>] = vers.view_of()
+                for _step in 0u64..EBRMT_STEPS {
+                    let base = m.view()
+                    for i in 0u64..EBRMT_READERS {
+                        tv[i].store(base.table, std.sync.Ordering.Release)
+                        vv[i].store(base.ver, std.sync.Ordering.Release)
+                    }
+                    let _ = b_ready.wait(); let _ = b_pin.wait()
+                    assert ebrmt_oldest_pinned(pinned, base.ver) == base.ver
+                    let after_small = ebrmt_publish_u64(mut m, base.ver + 1u64)
+                    assert after_small.table == base.table && ebrmt_u64_exact(after_small, after_small.ver)
+                    let nxt = ebrmt_publish_u64(mut m, after_small.ver + 1u64)
+                    assert nxt.table != after_small.table
+                    for i in EBRMT_OLD_READERS..EBRMT_READERS {
+                        tv[i].store(nxt.table, std.sync.Ordering.Release)
+                        vv[i].store(nxt.ver, std.sync.Ordering.Release)
+                    }
+                    let _ = b_switch.wait(); let _ = b_switch.wait()
+                    assert base.ver < nxt.ver && ebrmt_oldest_pinned(pinned, nxt.ver) == base.ver
+                    assert m.tables.pos.contains(base.table) && m.tables.pos.contains(nxt.table)
+                    let after_small2 = ebrmt_publish_u64(mut m, nxt.ver + 1u64)
+                    assert after_small2.table == nxt.table && ebrmt_u64_exact(after_small2, after_small2.ver)
+                    let cur = ebrmt_publish_u64(mut m, after_small2.ver + 1u64)
+                    assert cur.table != nxt.table && ebrmt_u64_exact(cur, cur.ver)
+                    m.reclaim(ebrmt_oldest_pinned(pinned, cur.ver))
+                    assert m.tables.pos.contains(base.table) && m.tables.pos.contains(nxt.table)
+                    let _ = b_old.wait(); let _ = b_old.wait()
+                    assert ebrmt_oldest_pinned(pinned, cur.ver) == nxt.ver
+                    m.reclaim(ebrmt_oldest_pinned(pinned, cur.ver))
+                    assert !m.tables.pos.contains(base.table)
+                    assert m.tables.pos.contains(nxt.table) && m.tables.pos.contains(cur.table)
+                    let _ = b_new.wait(); let _ = b_new.wait()
+                    let after = ebrmt_oldest_pinned(pinned, cur.ver)
+                    assert after == cur.ver
+                    m.reclaim(after)
+                    assert !m.tables.pos.contains(nxt.table) && m.tables.pos.contains(cur.table)
+                }
+            }
+            let _ = std.tasks.Task.join(move t0); let _ = std.tasks.Task.join(move t1)
+            let _ = std.tasks.Task.join(move t2); let _ = std.tasks.Task.join(move t3)
+        }
+    }
+    assert errors.load(std.sync.Ordering.Acquire) == 0u32
+}
+
+/// Readers pin a pre-reset view while the writer resets, publishes fresh values under the same
+/// keys and advances epochs; the old table and chunks stay intact until release, then reclaim frees them.
+test "an EbrMap reset keeps pinned pre-reset readers exact until release, then reclaims cleanly" {
+    if !ebrmt_can_parallel() { return () }
+    let m = EbrMap.new<u64, u64>()
+    defer EbrMap.close_par<u64, u64>(move m, 4u64)
+    for k in 0u64..EBRMT_RESET_KEYS { m.put(k, 1_000u64 + k) }
+    assert m.publish(0u64)
+    let old = m.view()
+    let tables: Vec<std.sync.Atomic<u64>> = Vec.zeroed_atomic_u64(EBRMT_READERS); let vers: Vec<std.sync.Atomic<u64>> = Vec.zeroed_atomic_u64(EBRMT_READERS)
+    let pinned: Vec<std.sync.Atomic<u64>> = Vec.zeroed_atomic_u64(EBRMT_READERS)
+    let errors = std.sync.Atomic.new<u32>(0u32)
+    let (writer_tid, started, go) = (std.perf.thread_id(), std.sync.Atomic.new<u64>(0u64), std.sync.Atomic.new<u64>(0u64))
+    let ready_wf = std.sync.WaitFlag.new()
+    let go_wf = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move go_wf)
+    defer std.sync.WaitFlag.close(move ready_wf)
+    let b_ready = std.sync.Barrier.new(EBRMT_READERS + 1u64); let b_pin = std.sync.Barrier.new(EBRMT_READERS + 1u64)
+    let b_done = std.sync.Barrier.new(EBRMT_READERS + 1u64); let b_release = std.sync.Barrier.new(EBRMT_READERS + 1u64)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t0 = fork { if ebrmt_reader_enter(writer_tid, started, go, ready_wf, go_wf) { ebrmt_reset_reader(0u64, tables, vers, pinned, errors, b_ready, b_pin, b_done, b_release); } };
+            let t1 = fork { if ebrmt_reader_enter(writer_tid, started, go, ready_wf, go_wf) { ebrmt_reset_reader(1u64, tables, vers, pinned, errors, b_ready, b_pin, b_done, b_release); } };
+            let t2 = fork { if ebrmt_reader_enter(writer_tid, started, go, ready_wf, go_wf) { ebrmt_reset_reader(2u64, tables, vers, pinned, errors, b_ready, b_pin, b_done, b_release); } };
+            let t3 = fork { if ebrmt_reader_enter(writer_tid, started, go, ready_wf, go_wf) { ebrmt_reset_reader(3u64, tables, vers, pinned, errors, b_ready, b_pin, b_done, b_release); } };
+            if ebrmt_writer_start(started, go, ready_wf, go_wf) {
+                let tv: [std.sync.Atomic<u64>] = tables.view_of(); let vv: [std.sync.Atomic<u64>] = vers.view_of()
+                for i in 0u64..EBRMT_READERS {
+                    tv[i].store(old.table, std.sync.Ordering.Release)
+                    vv[i].store(old.ver, std.sync.Ordering.Release)
+                }
+                let _ = b_ready.wait(); let _ = b_pin.wait()
+                assert m.reset(old.ver)
+                for k in 0u64..EBRMT_RESET_KEYS { m.put(k, 5_000u64 + k) }
+                assert m.publish(old.ver)
+                m.reclaim(ebrmt_oldest_pinned(pinned, m.view().ver))
+                let cur2 = m.view()
+                for k in 0u64..16u64 { m.put(k, 6_000u64 + k) }
+                assert m.publish(cur2.ver)
+                m.reclaim(ebrmt_oldest_pinned(pinned, m.view().ver))
+                let cur3 = m.view()
+                for k in 0u64..8u64 { m.remove(k) }
+                for k in 8u64..16u64 { m.put(k, 7_000u64 + k) }
+                assert m.publish(cur3.ver)
+                m.reclaim(ebrmt_oldest_pinned(pinned, m.view().ver))
+                // Every reader still pins `old.ver`: the retired table and chunk must remain.
+                assert m.tables.pos.contains(old.table)
+                assert m.tables.raws.len() == 2u64
+                assert m.chunks.raws.len() == 4u64
+                let _ = b_done.wait(); let _ = b_release.wait()
+                let after = m.view()
+                m.reclaim(ebrmt_oldest_pinned(pinned, after.ver))
+                assert !m.tables.pos.contains(old.table)
+                assert m.tables.raws.len() == 1u64
+                assert m.chunks.raws.len() == 3u64
+                for k in 0u64..EBRMT_RESET_KEYS { assert ebr_with<u64, u64, u64>(after, k, |v: u64| -> u64 { v }) == ebrmt_reset_final(k) }
+            }
+            let _ = std.tasks.Task.join(move t0); let _ = std.tasks.Task.join(move t1)
+            let _ = std.tasks.Task.join(move t2); let _ = std.tasks.Task.join(move t3)
+        }
+    }
+    assert errors.load(std.sync.Ordering.Acquire) == 0u32
+}
+
+/// Concurrent `ebr_with` clones owned `Vec<u64>` values while the writer overwrites, grows, resets
+/// (retiring whole chunks of heap values) and reclaims: `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1` catches UAF.
+test "an EbrMap serves owned Vec values concurrently across growth, resets and reclaim" {
+    if !ebrmt_can_parallel() { return () }
+    let m = EbrMap.new<u64, Vec<u64>>()
+    defer EbrMap.close_par<u64, Vec<u64>>(move m, 4u64)
+    ebrmt_stage_vec(mut m, 1u64)
+    assert m.publish(0u64)
+    let tables: Vec<std.sync.Atomic<u64>> = Vec.zeroed_atomic_u64(EBRMT_READERS); let vers: Vec<std.sync.Atomic<u64>> = Vec.zeroed_atomic_u64(EBRMT_READERS)
+    let pinned: Vec<std.sync.Atomic<u64>> = Vec.zeroed_atomic_u64(EBRMT_READERS)
+    let errors = std.sync.Atomic.new<u32>(0u32)
+    let (writer_tid, started, go) = (std.perf.thread_id(), std.sync.Atomic.new<u64>(0u64), std.sync.Atomic.new<u64>(0u64))
+    let ready_wf = std.sync.WaitFlag.new()
+    let go_wf = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move go_wf)
+    defer std.sync.WaitFlag.close(move ready_wf)
+    let b_ready = std.sync.Barrier.new(EBRMT_READERS + 1u64); let b_pin = std.sync.Barrier.new(EBRMT_READERS + 1u64)
+    let b_done = std.sync.Barrier.new(EBRMT_READERS + 1u64); let b_release = std.sync.Barrier.new(EBRMT_READERS + 1u64)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t0 = fork { if ebrmt_reader_enter(writer_tid, started, go, ready_wf, go_wf) { ebrmt_reader_vec(0u64, tables, vers, pinned, errors, b_ready, b_pin, b_done, b_release); } };
+            let t1 = fork { if ebrmt_reader_enter(writer_tid, started, go, ready_wf, go_wf) { ebrmt_reader_vec(1u64, tables, vers, pinned, errors, b_ready, b_pin, b_done, b_release); } };
+            let t2 = fork { if ebrmt_reader_enter(writer_tid, started, go, ready_wf, go_wf) { ebrmt_reader_vec(2u64, tables, vers, pinned, errors, b_ready, b_pin, b_done, b_release); } };
+            let t3 = fork { if ebrmt_reader_enter(writer_tid, started, go, ready_wf, go_wf) { ebrmt_reader_vec(3u64, tables, vers, pinned, errors, b_ready, b_pin, b_done, b_release); } };
+            if ebrmt_writer_start(started, go, ready_wf, go_wf) {
+                let view = m.view()
+                for _step in 0u64..EBRMT_STEPS {
+                    let tv: [std.sync.Atomic<u64>] = tables.view_of(); let vv: [std.sync.Atomic<u64>] = vers.view_of()
+                    for i in 0u64..EBRMT_READERS {
+                        tv[i].store(view.table, std.sync.Ordering.Release)
+                        vv[i].store(view.ver, std.sync.Ordering.Release)
+                    }
+                    let _ = b_ready.wait(); let _ = b_pin.wait()
+                    for epoch_step in 0u64..EBRMT_EPOCHS_PER_STEP {
+                        let cur = m.view()
+                        let next = cur.ver + 1u64
+                        let do_reset = epoch_step == EBRMT_EPOCHS_PER_STEP - 1u64
+                        if do_reset { assert m.reset(cur.ver) }
+                        ebrmt_stage_vec(mut m, next)
+                        assert m.publish(cur.ver)
+                        m.reclaim(ebrmt_oldest_pinned(pinned, m.view().ver))
+                    }
+                    assert m.tables.pos.contains(view.table)
+                    let _ = b_done.wait(); let _ = b_release.wait()
+                    let after = m.view()
+                    m.reclaim(ebrmt_oldest_pinned(pinned, after.ver))
+                    if view.table != after.table { assert !m.tables.pos.contains(view.table) }
+                    view = after
+                }
+            }
+            let _ = std.tasks.Task.join(move t0); let _ = std.tasks.Task.join(move t1)
+            let _ = std.tasks.Task.join(move t2); let _ = std.tasks.Task.join(move t3)
+        }
+    }
+    assert errors.load(std.sync.Ordering.Acquire) == 0u32
+}
+
+/// More than `DAG_CLOSE_PAR_MIN` (16) live and retired boxes take the parallel teardown path in both
+/// `DagBag.close_par` (including a still-shared box) and `EbrMap.close_par` (chunks retired by reset).
+test "DagBag and EbrMap close_par tear down more than sixteen boxes on the parallel path" {
+    let bag = DagBag.new<Vec<u64>>()
+    for i in 0u64..24u64 {
+        let v: Vec<u64> = Vec.filled<u64>(4u64, i + 1u64)
+        let raw = bag.add(move v)
+        if i < 6u64 { bag.retire(raw, 0u64) }
+    }
+    bag.reclaim(1u64)
+    assert bag.boxes.len() == 18u64 && bag.raws.len() == 18u64
+    let shared = std.sync.Shared.new<Vec<u64>>(Vec.filled<u64>(2u64, 99u64))
+    let extra = shared.share()
+    let shared_raw = std.rt.shared_raw_ptr<Vec<u64>>(shared)
+    bag.pos.insert(shared_raw, bag.boxes.len())
+    bag.boxes.push(move shared)
+    bag.raws.push(shared_raw)
+    assert bag.boxes.len() == 19u64
+    DagBag.close_par<Vec<u64>>(move bag, 4u64)
+    assert extra.strong_count() == 1u64
+    assert extra.with(|v: Vec<u64>| -> bool { v.len() == 2u64 && v[0] == 99u64 })
+    std.sync.Shared.release<Vec<u64>>(move extra)
+
+    let m = EbrMap.new<u64, Vec<u64>>()
+    let epoch = 0u64
+    for i in 0u64..20u64 {
+        let v: Vec<u64> = Vec.filled<u64>(4u64, i + 1u64)
+        m.put(i, move v)
+        assert m.publish(epoch)
+        epoch += 1u64
+        if i == 11u64 { assert m.reset(epoch) }
+    }
+    assert m.chunks.boxes.len() == 20u64
+    assert m.tables.boxes.len() == 2u64
+    EbrMap.close_par<u64, Vec<u64>>(move m, 4u64)
+}

@@ -1,0 +1,518 @@
+/// Bounded streaming line readers: the line rule of `std.text.lines` (`\n` ends a line, one `\r`
+/// immediately before `\n` or EOF dropped, mid-line `\r` kept) applied to chunked streams with a
+/// hard cap on one line's body so hostile or broken inputs cannot grow memory without bound.
+///
+/// The output-side counterpart [[std.io.StdoutWriter]] buffers standard output. One sans-I/O
+/// `LineBuf` core implements the scanning, compaction, and bound enforcement; the thin wrappers
+/// keep capabilities strictly separate:
+/// - [[std.io.FdLineReader]] is a linear handle owning [[std.os.Fd]] and needs only [[std.sys.Fs]].
+///   Its blocking `next_line*` calls wait for a line or EOF; [[std.io.FdLineReader.try_next_line_bytes]]
+///   drains a non-blocking descriptor and returns `.NeedMore` on `EAGAIN` without waiting.
+/// - [[std.io.StdinLineReader]] reads standard input and needs only [[std.sys.Stdio]].
+/// - [[std.io.StdoutWriter]] buffers standard output and needs only [[std.sys.Stdio]].
+namespace std.io;
+
+/// The largest line body a reader accepts unless [[std.io.Options]] say otherwise: 1 MiB, not
+/// counting `\n` or the `\r` immediately before it.
+pub const std.io.DEFAULT_MAX_LINE_BYTES: u64 = 1_048_576;
+
+/// The bytes a reader pre-allocates for its buffer unless [[std.io.Options]] say otherwise: 8 KiB.
+pub const std.io.DEFAULT_BUFFER_BYTES: u64 = 8_192;
+
+/// A reader's limits. `max_line_bytes` bounds one line's body, so a body of `max + 1` bytes fails
+/// [[std.io.TooLong]] while one of exactly `max` bytes reads whole; `buffer_bytes` is the bytes
+/// pre-allocated, where `0` means [[std.io.DEFAULT_BUFFER_BYTES]].
+@derive(std.Eq, Copy)
+pub struct std.io.Options {
+    pub max_line_bytes: u64 = std.io.DEFAULT_MAX_LINE_BYTES,
+    pub buffer_bytes: u64 = std.io.DEFAULT_BUFFER_BYTES,
+}
+
+/// The default limits: a 1 MiB line and 8 KiB reads.
+pub fn std.io.Options.default() -> std.io.Options {
+    std.io.Options {}
+}
+
+/// The default buffer size, with one line's body bounded at `max_line_bytes`.
+pub fn std.io.Options.bounded(max_line_bytes: u64) -> std.io.Options {
+    std.io.Options { max_line_bytes, buffer_bytes: std.io.DEFAULT_BUFFER_BYTES }
+}
+
+/// A line whose body holds more bytes than `max`. A reader that fails `TooLong` drops its buffer
+/// and reports `TooLong { max }` on every subsequent call without performing further I/O.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.io.TooLong {
+    pub max: u64,
+}
+
+/// Outcome of one non-blocking line read by [[std.io.FdLineReader.try_next_line_bytes]]: a complete
+/// line body without its terminator (no UTF-8 check), `.NeedMore` when the non-blocking descriptor
+/// has nothing ready right now with partial bytes kept for the next call, or `.Eof` at end of
+/// input. Read failures and [[std.io.TooLong]] fail the call instead of returning a variant.
+pub enum std.io.LineRead {
+    Line { bytes: Vec<u8> },
+    NeedMore,
+    Eof,
+}
+
+/// Outcome of one sans-I/O streaming slice-to-slice transform step (encode, decode, escape, or
+/// transcode) without allocating or performing OS I/O.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.io.TransformStatus {
+    Done,
+    DestinationTooSmall,
+    NeedMoreInput,
+    InvalidInput,
+}
+
+/// Progress reported by one sans-I/O streaming transform step: `read` input bytes consumed from
+/// the source slice and `written` output bytes produced into the destination slice before `status`.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.io.TransformStep {
+    pub status: std.io.TransformStatus,
+    pub read: u64,
+    pub written: u64,
+}
+
+/// A completed transform step after consuming `read` bytes and writing `written` bytes.
+@inline
+pub fn std.io.TransformStep.done(read: u64, written: u64) -> std.io.TransformStep {
+    std.io.TransformStep { status: std.io.TransformStatus.Done, read, written }
+}
+
+/// A paused transform step whose destination slice had insufficient room for the next output unit.
+@inline
+pub fn std.io.TransformStep.destination_too_small(read: u64, written: u64) -> std.io.TransformStep {
+    std.io.TransformStep { status: std.io.TransformStatus.DestinationTooSmall, read, written }
+}
+
+/// A paused transform step whose trailing source bytes form an incomplete input sequence.
+@inline
+pub fn std.io.TransformStep.need_more_input(read: u64, written: u64) -> std.io.TransformStep {
+    std.io.TransformStep { status: std.io.TransformStatus.NeedMoreInput, read, written }
+}
+
+/// A halted transform step stopped at invalid input byte `read` after emitting `written` bytes.
+@inline
+pub fn std.io.TransformStep.invalid_input(read: u64, written: u64) -> std.io.TransformStep {
+    std.io.TransformStep { status: std.io.TransformStatus.InvalidInput, read, written }
+}
+
+/// Whether `step` completed cleanly with [[std.io.TransformStatus.Done]].
+@inline
+pub fn std.io.TransformStep.is_done(step: std.io.TransformStep) -> bool {
+    step.status is std.io.TransformStatus.Done
+}
+
+/// Outcome of one sans-I/O scan step over `LineBuf`.
+@derive(Copy)
+priv enum Step {
+    Line { from: u64, end: u64 },
+    NeedFill,
+    Eof,
+}
+
+/// Sans-I/O streaming line buffer shared by [[std.io.FdLineReader]] and [[std.io.StdinLineReader]].
+/// `buf[start..len]` holds unread bytes; `scan` is the furthest byte already searched for `\n` so
+/// multi-chunk lines are scanned once (never quadratically and never re-scanned on extraction).
+/// Bytes after a returned line stay in `buf`, so successive buffered lines cost no extra read.
+priv struct LineBuf {
+    priv buf: std.bytes.Bytes,
+    priv start: u64,
+    priv scan: u64,
+    priv eof: bool,
+    priv failed: bool,
+    priv line: u64,
+    priv opts: std.io.Options,
+}
+
+/// Initializes a `LineBuf` with pre-allocated capacity capped to one bounded line.
+priv fn line_buf_new(opts: std.io.Options) -> LineBuf {
+    LineBuf {
+        buf: std.bytes.Bytes.with_capacity(buffer_cap(opts)),
+        start: 0,
+        scan: 0,
+        eof: false,
+        failed: false,
+        line: 1,
+        opts,
+    }
+}
+
+/// Marks `b` failed closed, dropping its buffer so no further memory is retained or read.
+priv fn fail_closed(mut b: LineBuf) fails { std.io.TooLong } {
+    b.failed = true
+    b.buf = std.bytes.Bytes.new()
+    b.start = 0
+    b.scan = 0
+    fail std.io.TooLong { max: b.opts.max_line_bytes }
+}
+
+/// Single-pass scan for the next complete line in `b`: uses `find_byte` once from `b.scan` and
+/// derives `(from, end)` directly from the found `\n` (or EOF) without re-scanning from `start`.
+/// Enforces `max_line_bytes` both before refill (preventing unbounded growth on newline-free
+/// streams) and on the extracted line body.
+priv fn scan_step(mut b: LineBuf) -> Step fails { std.io.TooLong } {
+    if b.failed {
+        fail std.io.TooLong { max: b.opts.max_line_bytes }
+    }
+    let len: u64 = b.buf.len()
+    let from: u64 = b.start
+    let pending: u64 = len - from
+    if pending > 0 {
+        let nl: u64 = std.bytes.find_byte(b.buf.view_of(), b.scan, len, '\n')
+        if nl < len {
+            let end: u64 = if nl > from && b.buf.view_of()[nl - 1] == '\r' { nl - 1 } else { nl }
+            if end - from > b.opts.max_line_bytes {
+                fail_closed(mut b)?
+            }
+            let next_start: u64 = nl + 1
+            b.start = next_start
+            b.scan = next_start
+            b.line += 1
+            return Step.Line { from, end }
+        }
+        b.scan = len
+    }
+    if b.eof {
+        if pending == 0 {
+            return Step.Eof
+        }
+        let end: u64 = if len > from && b.buf.view_of()[len - 1] == '\r' { len - 1 } else { len }
+        if end - from > b.opts.max_line_bytes {
+            fail_closed(mut b)?
+        }
+        b.start = len
+        b.scan = len
+        b.line += 1
+        return Step.Line { from, end }
+    }
+    // With `pending` bytes and no `\n`, at most one trailing `\r` can be dropped before `\n`/EOF,
+    // so `pending - 1 > max` is guaranteed overlong regardless of what arrives next.
+    if pending > 1 && pending - 1 > b.opts.max_line_bytes {
+        fail_closed(mut b)?
+    }
+    Step.NeedFill
+}
+
+/// Compacts already-consumed bytes from the front of `b.buf` before reading a new chunk.
+priv fn compact_for_fill(mut b: LineBuf) {
+    if b.start > 0 {
+        let taken: u64 = b.start
+        b.buf.consume(taken)
+        b.scan -= taken
+        b.start = 0
+    }
+}
+
+/// The bytes a reader pre-allocates: `buffer_bytes` (the default when `0`), capped at one line's
+/// body plus `\r\n` so `bounded(4)` starts at six bytes rather than a full read block.
+priv fn buffer_cap(opts: std.io.Options) -> u64 {
+    let want: u64 = if opts.buffer_bytes == 0 { std.io.DEFAULT_BUFFER_BYTES } else { opts.buffer_bytes }
+    let room: u64 = if opts.max_line_bytes > std.u64.MAX - 2 { std.u64.MAX } else { opts.max_line_bytes + 2 }
+    if want < room { want } else { room }
+}
+
+/// A linear bounded streaming line reader owning its [[std.os.Fd]]. Needs only [[std.sys.Fs]];
+/// release via [[std.io.FdLineReader.close]], [[std.io.FdLineReader.close_quiet]], or recover
+/// ownership of the descriptor via [[std.io.FdLineReader.into_fd]]. Because ownership of `fd`
+/// stays linear inside the reader, use-after-close and recycled-descriptor reads are rejected at
+/// compile time.
+pub linear struct std.io.FdLineReader {
+    priv core: LineBuf,
+    priv fd: std.os.Fd,
+    priv label: str,
+}
+
+/// Opens a linear reader taking ownership of `fd`. `label` names the stream in an I/O error that
+/// carries no path.
+pub fn std.io.FdLineReader.new(move fd: std.os.Fd, label: str, opts: std.io.Options) -> std.io.FdLineReader {
+    std.io.FdLineReader {
+        core: line_buf_new(opts),
+        fd,
+        label: label.clone(),
+    }
+}
+
+/// The 1-based number of the line [[std.io.FdLineReader.next_line]] returns next.
+pub fn std.io.FdLineReader.line(r: std.io.FdLineReader) -> u64 {
+    r.core.line
+}
+
+/// Closes the owned descriptor through [[std.sys.Fs.close]] and consumes `r`.
+pub fn std.io.FdLineReader.close(move r: std.io.FdLineReader) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let std.io.FdLineReader { core, fd, label } = r
+    let _ = core
+    let _ = label
+    std.sys.Fs.close(move fd)?
+}
+
+/// Closes the owned descriptor quietly (for `defer std.io.FdLineReader.close_quiet(move r)`).
+pub fn std.io.FdLineReader.close_quiet(move r: std.io.FdLineReader) needs { std.sys.Fs } {
+    let std.io.FdLineReader { core, fd, label } = r
+    let _ = core
+    let _ = label
+    std.sys.close_quiet(move fd)
+}
+
+/// Consumes `r` and returns the owned [[std.os.Fd]] to the caller without closing it.
+pub fn std.io.FdLineReader.into_fd(move r: std.io.FdLineReader) -> std.os.Fd {
+    let std.io.FdLineReader { core, fd, label } = r
+    let _ = core
+    let _ = label
+    fd
+}
+
+/// Reads one chunk from `r.fd` into `r.core.buf`, labelling path-less errors with `r.label`.
+priv fn std.io.FdLineReader.fill(mut r: std.io.FdLineReader) needs { std.sys.Fs } fails { std.sys.IoError } {
+    compact_for_fill(mut r.core)
+    let got: u64 = try {
+        std.sys.Fs.read_some(r.fd, mut r.core.buf)?
+    } catch {
+        e => fail e.with_path(r.label),
+    }
+    if got == 0 {
+        r.core.eof = true
+    }
+}
+
+/// What one non-blocking fill attempt learned.
+@derive(Copy)
+priv enum Fill {
+    Read,
+    NeedMore,
+    Eof,
+}
+
+/// Drives `scan_step` + `fill` until a line span is ready or EOF is reached.
+priv fn std.io.FdLineReader.take_span(mut r: std.io.FdLineReader) -> Option<(u64, u64)> needs { std.sys.Fs } fails { std.sys.IoError, std.io.TooLong } {
+    loop {
+        match scan_step(mut r.core)? {
+            Step.Line { from, end } => break .Some((from, end)),
+            Step.Eof => break .None,
+            Step.NeedFill => r.fill()?,
+        }
+    }
+}
+
+/// Reads one chunk without waiting for readiness. `EAGAIN` leaves every partial byte buffered and
+/// reports `NeedMore`; zero bytes mark `Eof`. Other failures carry `r.label` when they name no path.
+priv fn std.io.FdLineReader.try_fill(mut r: std.io.FdLineReader) -> Fill needs { std.sys.Fs } fails { std.sys.IoError } {
+    compact_for_fill(mut r.core)
+    let got: Option<u64> = try {
+        .Some(std.sys.Fs.read_some(r.fd, mut r.core.buf)?)
+    } catch {
+        e => {
+            if e.kind is std.sys.IoKind.WouldBlock {
+                .None
+            } else {
+                fail e.with_path(r.label)
+            }
+        },
+    }
+    match got {
+        .None => Fill.NeedMore,
+        .Some(n) => {
+            if n == 0 {
+                r.core.eof = true
+                Fill.Eof
+            } else {
+                Fill.Read
+            }
+        },
+    }
+}
+
+/// The next line as owned UTF-8 text, or `None` at end of input. Fails `Malformed` on invalid
+/// UTF-8 (having already consumed that line) and `TooLong` past `opts.max_line_bytes`.
+pub fn std.io.FdLineReader.next_line(mut r: std.io.FdLineReader) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    match r.take_span()? {
+        .None => .None,
+        .Some(pair) => {
+            let (from, end): (u64, u64) = pair;
+            .Some(r.core.buf.to_str_range(from, end)?)
+        },
+    }
+}
+
+/// The next line as raw bytes with no UTF-8 check, or `None` at end of input.
+pub fn std.io.FdLineReader.next_line_bytes(mut r: std.io.FdLineReader) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.io.TooLong } {
+    match r.take_span()? {
+        .None => .None,
+        .Some(pair) => {
+            let (from, end): (u64, u64) = pair;
+            .Some(std.slice.to_vec(r.core.buf.view_range(from, end)))
+        },
+    }
+}
+
+/// Reads the next line body as raw bytes from a descriptor that must already be non-blocking,
+/// without polling, waiting, or consulting a clock. A read reporting `EAGAIN` returns `.NeedMore`
+/// with every partial byte and the scan position retained for the next call; `EINTR` is retried
+/// by the active [[std.sys.Fs]] layer. `.Eof` is reported once the stream ended and every line,
+/// including a final unterminated one, was returned; later calls keep returning `.Eof`.
+///
+/// Ending follows [[std.io.FdLineReader.next_line_bytes]]: `\n` ends a line, one `\r` immediately
+/// before `\n` is dropped, a mid-line `\r` stays, and at EOF a final line without `\n` is still
+/// returned with one trailing `\r` dropped. Bytes after a returned line stay buffered, so
+/// successive calls yield every complete line one read delivered before reading again. Scanning
+/// resumes from the last scanned offset, so a line split across many reads is never rescanned
+/// from the start. A body longer than `max_line_bytes` fails [[std.io.TooLong]] and fails the
+/// reader closed: its buffer is dropped and every later call fails `TooLong` without I/O. Other
+/// read failures fail [[std.sys.IoError]] labelled with the reader's label.
+pub fn std.io.FdLineReader.try_next_line_bytes(mut r: std.io.FdLineReader) -> std.io.LineRead needs { std.sys.Fs } fails { std.sys.IoError, std.io.TooLong } {
+    loop {
+        match scan_step(mut r.core)? {
+            Step.Line { from, end } => break .Line { bytes: std.slice.to_vec(r.core.buf.view_range(from, end)) },
+            Step.Eof => break .Eof,
+            Step.NeedFill => match r.try_fill()? {
+                Fill.Read => continue,
+                Fill.Eof => continue,
+                Fill.NeedMore => break .NeedMore,
+            },
+        }
+    }
+}
+
+/// A bounded streaming line reader over standard input. Needs only [[std.sys.Stdio]].
+pub struct std.io.StdinLineReader {
+    priv core: LineBuf,
+}
+
+/// Opens a reader over the process's standard input.
+pub fn std.io.StdinLineReader.new(opts: std.io.Options) -> std.io.StdinLineReader {
+    std.io.StdinLineReader { core: line_buf_new(opts) }
+}
+
+/// The 1-based number of the line [[std.io.StdinLineReader.next_line]] returns next.
+pub fn std.io.StdinLineReader.line(r: std.io.StdinLineReader) -> u64 {
+    r.core.line
+}
+
+/// Reads one chunk from standard input into `r.core.buf`.
+priv fn std.io.StdinLineReader.fill(mut r: std.io.StdinLineReader) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    compact_for_fill(mut r.core)
+    let got: u64 = std.sys.Stdio.read_in(mut r.core.buf)?
+    if got == 0 {
+        r.core.eof = true
+    }
+}
+
+/// Drives `scan_step` + `fill` until a line span is ready or EOF is reached.
+priv fn std.io.StdinLineReader.take_span(mut r: std.io.StdinLineReader) -> Option<(u64, u64)> needs { std.sys.Stdio } fails { std.sys.IoError, std.io.TooLong } {
+    loop {
+        match scan_step(mut r.core)? {
+            Step.Line { from, end } => break .Some((from, end)),
+            Step.Eof => break .None,
+            Step.NeedFill => r.fill()?,
+        }
+    }
+}
+
+/// The next line from standard input as owned UTF-8 text, or `None` at end of input.
+pub fn std.io.StdinLineReader.next_line(mut r: std.io.StdinLineReader) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    match r.take_span()? {
+        .None => .None,
+        .Some(pair) => {
+            let (from, end): (u64, u64) = pair;
+            .Some(r.core.buf.to_str_range(from, end)?)
+        },
+    }
+}
+
+/// The next line from standard input as raw bytes with no UTF-8 check, or `None` at end of input.
+pub fn std.io.StdinLineReader.next_line_bytes(mut r: std.io.StdinLineReader) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { std.sys.IoError, std.io.TooLong } {
+    match r.take_span()? {
+        .None => .None,
+        .Some(pair) => {
+            let (from, end): (u64, u64) = pair;
+            .Some(std.slice.to_vec(r.core.buf.view_range(from, end)))
+        },
+    }
+}
+
+/// Default flush threshold for [[std.io.StdoutWriter]] (64 KiB: one typical `write(2)` and L1-friendly).
+pub const std.io.STDOUT_BUFFER_BYTES: u64 = 65_536;
+
+/// Reusable 64 KiB buffered standard-output writer over `std.bytes.Bytes` and `std.sys.Stdio`.
+/// Flushes automatically once buffered bytes reach `cap`; call [[std.io.StdoutWriter.finish]] (or
+/// [[std.io.StdoutWriter.flush]]) before exit to drain any remaining bytes.
+pub struct std.io.StdoutWriter {
+    priv buf: std.bytes.Bytes,
+    priv cap: u64,
+}
+
+/// Creates a `StdoutWriter` with the default 64 KiB flush threshold.
+pub fn std.io.StdoutWriter.new() -> std.io.StdoutWriter {
+    std.io.StdoutWriter.with_capacity(std.io.STDOUT_BUFFER_BYTES)
+}
+
+/// Creates a `StdoutWriter` that flushes once at least `cap` bytes are buffered (`0` writes each
+/// non-empty chunk immediately).
+pub fn std.io.StdoutWriter.with_capacity(cap: u64) -> std.io.StdoutWriter {
+    std.io.StdoutWriter { buf: std.bytes.Bytes.with_capacity(cap), cap }
+}
+
+/// Number of buffered bytes not yet flushed to standard output.
+pub fn std.io.StdoutWriter.len(w: std.io.StdoutWriter) -> u64 { w.buf.len() }
+
+/// Whether no buffered bytes remain unflushed.
+pub fn std.io.StdoutWriter.is_empty(w: std.io.StdoutWriter) -> bool { w.buf.is_empty() }
+
+priv fn std.sys.Stdio.flush_out(mut buf: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if buf.is_empty() { return }
+    let written: u64 = 0
+    defer buf.consume(written)
+    std.sys.Stdio.write_out_progress(buf.view_of(), mut written)?
+}
+
+/// Flushes buffered bytes to standard output. On failure, [[std.sys.SystemStdio]]
+/// keeps the unwritten suffix. If a Windows console stops between UTF-16 surrogates,
+/// the next flush retries the whole scalar. Custom layers, including forwarding
+/// layers, report only whole writes, so a failed write leaves the full buffer intact.
+pub fn std.io.StdoutWriter.flush(mut w: std.io.StdoutWriter) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.flush_out(mut w.buf)?
+}
+
+/// Appends `bytes`, flushing to standard output when the buffer reaches its threshold.
+pub fn std.io.StdoutWriter.write_bytes(mut w: std.io.StdoutWriter, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if bytes.len == 0 { return }
+    if bytes.len >= w.cap {
+        w.flush()?
+        std.sys.Stdio.write_out(bytes)?
+        return
+    }
+    if w.buf.len() >= w.cap - bytes.len {
+        w.buf.push_bytes(bytes)
+        w.flush()?
+        return
+    }
+    w.buf.push_bytes(bytes)
+}
+
+/// Appends UTF-8 `text`, flushing when the buffer reaches its threshold.
+pub fn std.io.StdoutWriter.write_str(mut w: std.io.StdoutWriter, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    w.write_bytes(text)?
+}
+
+/// Appends a single byte `b`, flushing when the buffer reaches its threshold.
+pub fn std.io.StdoutWriter.write_byte(mut w: std.io.StdoutWriter, b: u8) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    w.buf.push_byte(b)
+    if w.buf.len() >= w.cap {
+        w.flush()?
+    }
+}
+
+/// Formats directly into the staging buffer (avoiding a scratch buffer or extra copy), then
+/// flushes when buffered bytes reach `cap` (including `cap == 0`, emitting one whole write).
+pub fn std.io.StdoutWriter.write_with(mut w: std.io.StdoutWriter, f: |mut std.bytes.Bytes|) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    f(mut w.buf)
+    if w.buf.len() >= w.cap { w.flush()? }
+}
+
+/// Consumes `w` and flushes any remaining buffered bytes to standard output.
+pub fn std.io.StdoutWriter.finish(move w: std.io.StdoutWriter) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if w.buf.len() > 0 {
+        std.sys.Stdio.write_out(w.buf.view_of())?
+    }
+}

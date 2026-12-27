@@ -1,0 +1,272 @@
+/// Unified pure Store v3 `SlotForm` v2 sealer:
+/// encodes any bound `blood.Draft` (closed, open, or `@derive` stub) directly into one
+/// `SlotForm` v2 + `Vec<Target>` in a single linear pass, collapsing every
+/// 32-byte dependency hash to a 2-byte `u16le` slot index and appending dot-only candidate slots.
+namespace blood.ingest;
+
+/// One bound `blood.Draft` sealed directly into the canonical `SlotForm` v2 payload.
+pub struct SealedDraft {
+    slot_form: SlotForm
+    targets: Vec<Target>
+}
+
+/// Capacity ceilings for per-binder scratch buffers reused across items.
+priv const SF_SCRATCH_MAX_CANON: u64 = 65536u64
+priv const SF_SCRATCH_MAX_ITEMS: u64 = 4096u64
+
+/// Reusable per-binder scratch buffers for [[seal_bound_draft_into]] and [[slot_form_recycle]].
+priv struct SlotFormScratch {
+    canon: Vec<u8> = []
+    uses: Vec<Use> = []
+    slots: Vec<blood.SlotUse> = []
+    init_orders: Vec<StoredInitOrder> = []
+    dots: Vec<StoredDot> = []
+}
+
+/// Clear `src` and keep it as `dst` only while its capacity is bounded and larger; drop an
+/// oversized `dst` instead of retaining it.
+@inline
+priv fn sf_keep_vec<T>(mut dst: Vec<T>, move src: Vec<T>, max_cap: u64) {
+    dst.clear()
+    src.clear()
+    let c = src.cap()
+    if c > 0u64 && c <= max_cap && c > dst.cap() {
+        dst = move src
+    } else if dst.cap() > max_cap {
+        dst = Vec.new<T>()
+    }
+}
+
+/// Take a cleared scratch vector, reserving room for at least `want` items.
+@inline
+priv fn sf_take_vec<T: std.Storable>(mut src: Vec<T>, want: u64) -> Vec<T> {
+    let v = std.mem.take(mut src)
+    v.clear()
+    if want > v.cap() { v.reserve(want) }
+    v
+}
+
+/// Return `sf`'s cleared, capacity-capped backing buffers to `sc`.
+priv fn slot_form_recycle(mut sc: SlotFormScratch, move sf: SlotForm) {
+    let SlotForm { canon, uses, slots, init_orders, dots, .. } = move sf
+    sf_keep_vec(mut sc.canon, move canon, SF_SCRATCH_MAX_CANON)
+    sf_keep_vec(mut sc.uses, move uses, SF_SCRATCH_MAX_ITEMS)
+    sf_keep_vec(mut sc.slots, move slots, SF_SCRATCH_MAX_ITEMS)
+    sf_keep_vec(mut sc.init_orders, move init_orders, SF_SCRATCH_MAX_ITEMS)
+    sf_keep_vec(mut sc.dots, move dots, SF_SCRATCH_MAX_ITEMS)
+}
+
+priv fn sf_intern_slot(
+    h: blood.Hash,
+    mut slot_of: Map<blood.Hash, u16>,
+    mut flags: Vec<blood.SlotUse>,
+    mut targets: Vec<Target>,
+) -> u16 fails { blood.Unsupported } {
+    let next = targets.len()
+    if !blood.slot_index_fits(next) {
+        if slot_of.index_of_opt(h) is Option.Some(i) { return slot_of.values_view()[i] }
+        fail blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.Malformed }, site: blood.Site.Whole }
+    }
+    let idx = next.to_u16()
+    let map_before = slot_of.len()
+    let entry = slot_of.ensure(h, idx)
+    if entry < map_before { return slot_of.values_view()[entry] }
+    flags.push(blood.SlotUse.none())
+    targets.push(target_of_handle(h))
+    idx
+}
+
+/// Seal one bound `blood.Draft` (closed, open, or `@derive` stub) directly into `SlotForm` v2:
+/// runs one `encode`, one `decode_with_uses` (canonical first-encounter codec slots, stems, and
+/// exact slot offsets), takes the decoder's 32B->2B projection (or runs `blood.codec.project` when it
+/// built none), and appends dot-only targets.
+pub fn seal_bound_draft(move draft: blood.Draft) -> SealedDraft fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let slot_of: Map<blood.Hash, u16> = Map.new<blood.Hash, u16>()
+    let codec = blood.codec.CodecScratch.new()
+    seal_bound_draft_with(mut draft, mut slot_of, mut codec)?
+}
+
+/// Like [[seal_bound_draft]], reusing caller-owned `slot_of` and `codec` scratch buffers/hashers
+/// across items and leaving `draft.def`'s arena vectors (`slots`, `refs`, `types`, `exprs`,
+/// `pats`) and `draft.dots` in place for recycling via `blood.resolve.resolve_session_recycle`
+/// (on success `draft.dots` is cleared with its backing allocation preserved; on
+/// `encode`/`decode`/`project` failure it stays untouched, and on `sf_intern_slot` failure it is
+/// left empty with its prior backing allocation dropped).
+pub fn seal_bound_draft_with(mut draft: blood.Draft, mut slot_of: Map<blood.Hash, u16>, mut codec: blood.codec.CodecScratch) -> SealedDraft fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let sc = SlotFormScratch {}
+    seal_bound_draft_into(mut draft, mut slot_of, mut codec, mut sc)?
+}
+
+/// Like [[seal_bound_draft_with]], reusing `sc`'s cleared, capacity-capped buffers across items.
+priv fn seal_bound_draft_into(mut draft: blood.Draft, mut slot_of: Map<blood.Hash, u16>, mut codec: blood.codec.CodecScratch, mut sc: SlotFormScratch) -> SealedDraft fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let (codec_slots, stem, iface_stem, slot_uses, canon) = {
+        let bytes = std.mem.take(mut codec.encode_buf)
+        try { blood.codec.encode_into(draft.def, mut bytes)? } catch {
+            std.Malformed { at } => {
+                blood.codec.CodecScratch.put_encode_buf(mut codec, move bytes)
+                fail blood.drive_core.Corrupt { what: "direct seal encode", at }
+            }
+            blood.codec.Unsupported { .. } => {
+                blood.codec.CodecScratch.put_encode_buf(mut codec, move bytes)
+                fail blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.DefKind }, site: blood.Site.Whole }
+            }
+        }
+        let blood.codec.SealedDecode { slots, stem, iface_stem, uses, projected } = try {
+            blood.codec.decode_seal_with(bytes.view_of(), mut codec)?
+        } catch {
+            std.Malformed { at } => {
+                blood.codec.CodecScratch.put_encode_buf(mut codec, move bytes)
+                fail blood.drive_core.Corrupt { what: "direct seal decode", at }
+            }
+            blood.codec.Unsupported { .. } => {
+                blood.codec.CodecScratch.put_encode_buf(mut codec, move bytes)
+                fail blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.DefKind }, site: blood.Site.Whole }
+            }
+        }
+        // The decoder's own full projection, when it built one, is these exact bytes.
+        let compact: Vec<u8> = if uses.len() == 0 {
+            let copy_b: Vec<u8> = sf_take_vec(mut sc.canon, bytes.len())
+            copy_b.push_bytes(bytes.view_of())
+            copy_b
+        } else if projected.len() > 0 {
+            move projected
+        } else {
+            let saved = uses.len() * 30u64
+            let est = if bytes.len() > saved { bytes.len() - saved } else { bytes.len() }
+            let out: Vec<u8> = sf_take_vec(mut sc.canon, est)
+            try { blood.codec.project(bytes.view_of(), uses, 0, bytes.len(), mut out)? } catch {
+                std.Malformed { at } => {
+                    sf_keep_vec(mut sc.canon, move out, SF_SCRATCH_MAX_CANON)
+                    blood.codec.CodecScratch.put_encode_buf(mut codec, move bytes)
+                    fail blood.drive_core.Corrupt { what: "direct seal project", at }
+                }
+            }
+            out
+        }
+        blood.codec.CodecScratch.put_encode_buf(mut codec, move bytes)
+        (move slots, stem, iface_stem, move uses, move compact)
+    }
+    let nslots = codec_slots.len()
+    let ndots = draft.dots.len()
+    // `sf_intern_slot` caps distinct slots at 65,536 (u16), and each nominal dot candidate can add
+    // both an owner and a target slot. Reserve `min(nslots + ndots * 2, 65536)` for `flags`,
+    // `targets`, and `slot_of` (starting at `nslots + ndots` triggers `Vec` doubling to
+    // `2 * (nslots + ndots)` on items with mostly distinct nominal dot candidates, regressing both
+    // total allocation and peak RSS).
+    let want_slots: u64 = if ndots == 0u64 {
+        nslots
+    } else if ndots >= 32768u64 || nslots >= 65536u64 - ndots * 2u64 {
+        65536u64
+    } else {
+        nslots + ndots * 2u64
+    }
+    let flags: Vec<blood.SlotUse> = sf_take_vec(mut sc.slots, want_slots)
+    let targets: Vec<Target> = Vec.with_capacity<Target>(want_slots)
+    let dots: Vec<StoredDot> = sf_take_vec(mut sc.dots, ndots)
+    if ndots == 0u64 {
+        for slot in 0..nslots {
+            let s = codec_slots[slot]
+            flags.push(s.use_of())
+            targets.push(target_of_handle(s.target))
+        }
+    } else {
+        if slot_of.capacity() > 4096u64 && want_slots < slot_of.capacity() / 16u64 {
+            slot_of = Map.new<blood.Hash, u16>()
+        } else {
+            slot_of.clear()
+        }
+        slot_of.reserve(want_slots)
+        for slot in 0..nslots {
+            let s = codec_slots[slot]
+            flags.push(s.use_of())
+            targets.push(target_of_handle(s.target))
+            slot_of.insert(s.target, slot.to_u16())
+        }
+        let raw_dots = std.mem.take(mut draft.dots)
+        try {
+            for dc in mut raw_dots {
+                let owner: StoredDotOwner = match dc.owner {
+                    blood.DotOwner.Nominal { hash } => StoredDotOwner.Nominal {
+                        slot: sf_intern_slot(hash, mut slot_of, mut flags, mut targets)?
+                    }
+                    blood.DotOwner.Builtin { head } => StoredDotOwner.Builtin { head }
+                }
+                let target_slot = sf_intern_slot(dc.target, mut slot_of, mut flags, mut targets)?
+                let member = std.mem.take(mut dc.member)
+                dots.push(StoredDot { member, owner, target_slot })
+            }
+        } catch {
+            err => {
+                sf_keep_vec(mut sc.canon, move canon, SF_SCRATCH_MAX_CANON)
+                sf_keep_vec(mut sc.slots, move flags, SF_SCRATCH_MAX_ITEMS)
+                sf_keep_vec(mut sc.dots, move dots, SF_SCRATCH_MAX_ITEMS)
+                fail err
+            }
+        }
+        raw_dots.clear()
+        draft.dots = move raw_dots
+    }
+    let uses: Vec<Use> = sf_take_vec(mut sc.uses, slot_uses.len())
+    for u in slot_uses { uses.push(Use { at: u.at.to_u32(), slot: u.slot }) }
+    let ninits = draft.def.init_orders.len()
+    let stored_inits: Vec<StoredInitOrder> = sf_take_vec(mut sc.init_orders, ninits)
+    if ninits > 0u64 {
+        let raw_inits = std.mem.take(mut draft.def.init_orders)
+        for o in move raw_inits { stored_inits.push(StoredInitOrder { expr: o.expr, positions: o.positions }) }
+    }
+    let slot_form = SlotForm {
+        stem, iface_stem, canon, uses, slots: flags,
+        init_orders: stored_inits, open: std.mem.take(mut draft.open), dots,
+    }
+    SealedDraft { slot_form, targets }
+}
+
+/// Slot-indexed owner of a stored open dot-call candidate.
+@derive(Eq, bind.Pack, Copy)
+pub enum StoredDotOwner {
+    Nominal { slot: u16 }
+    Builtin { head: blood.DotBuiltin }
+}
+
+/// Slot-indexed open dot-call candidate stored inline on `SlotForm`.
+@derive(Eq, bind.Pack)
+pub struct StoredDot {
+    member: str
+    owner: StoredDotOwner
+    target_slot: u16
+}
+
+/// Packable row for one written struct-literal field order.
+@derive(bind.Pack)
+pub struct StoredInitOrder { expr: u64, positions: Vec<u64> }
+
+/// Store v3 `Kind.SlotForm` payload: canonical bytes with every 32-byte dependency hash
+/// collapsed to a 2-byte `u16le` slot index at `uses`, plus inline `init_orders`, `open`, and `dots`.
+/// `slots` holds codec slots first followed by dot-only candidate slots (`iface/body/calls = false`).
+@derive(bind.Pack)
+pub struct SlotForm {
+    stem: blood.Hash
+    iface_stem: blood.Hash
+    canon: Vec<u8>
+    uses: Vec<Use>
+    slots: Vec<blood.SlotUse>
+    init_orders: Vec<StoredInitOrder> = []
+    open: Vec<blood.Open> = []
+    dots: Vec<StoredDot> = []
+}
+
+/// Decodes the `blood.codec.DefTag` from a `Form`'s canonical template bytes without decoding the body.
+pub fn form_template_tag(template: Vec<u8>) -> Option<blood.codec.DefTag> {
+    if template.len() == 0 {
+        Option<blood.codec.DefTag>.None
+    } else if template[0] == blood.codec.MEMBER_PREFIX {
+        let header_len = blood.codec.MEMBER_MIN_LEN - 1
+        if template.len() > header_len { blood.codec.def_tag_of(template[header_len]) } else { Option<blood.codec.DefTag>.None }
+    } else {
+        blood.codec.def_tag_of(template[0])
+    }
+}
+
+pub fn form_tag_byte(t: Option<blood.codec.DefTag>) -> u8 {
+    match t { Option.Some(value) => blood.codec.def_tag_byte(value) + 1u8, Option.None => 0u8 }
+}

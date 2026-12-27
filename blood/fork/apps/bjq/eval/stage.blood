@@ -1,0 +1,854 @@
+/// Stage-level AST dispatch for the limited evaluator in `eval.blood`.
+namespace bjq;
+
+/// Evaluates `id` against `v` and forwards everything it makes into the pipe position `at` of
+/// `conts` (straight onto `sink` when `at` is past the end). Generators stream one value at a
+/// time; every other node is evaluated once, unbounded, into a buffer of its own.
+priv fn eval_stage_borrow_next(
+    mut ast: Ast,
+    conts: Vec<Cont>,
+    at: u64,
+    borrow_depth: u64,
+    v: Value,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let next = conts[at]
+    let prev = ast.cur
+    ast.cur = next.env
+    defer { ast.cur = prev }
+    eval_stage_limited_at(mut ast, next.id, conts, at + 1, borrow_depth + 1, v, stop, mut sink)?
+}
+
+priv fn eval_stage_limited(
+    mut ast: Ast,
+    id: NodeId,
+    conts: Vec<Cont>,
+    at: u64,
+    v: Value,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    eval_stage_limited_at(mut ast, id, conts, at, 0, v, stop, mut sink)?
+}
+
+priv fn eval_stage_limited_at(
+    mut ast: Ast,
+    id: NodeId,
+    conts: Vec<Cont>,
+    at: u64,
+    borrow_depth: u64,
+    v: Value,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if sink_reached(sink, stop) { return }
+    if at < conts.len() && conts[at].kind is .Step && (borrow_depth < MAX_BORROW_PIPE_DEPTH || (ast.bind_memo.len() > 0u64 && ast.nodes[id.raw] is Node.EnvVar)) {
+        match ast.nodes[id.raw] {
+            Node.Identity => {
+                eval_stage_borrow_next(mut ast, conts, at, borrow_depth, v, stop, mut sink)?
+                return
+            },
+            Node.Field { name, optional } => {
+                match v {
+                    Value.Object(obj) => match json_obj_find_idx(obj, name) {
+                        Option.Some(i) => eval_stage_borrow_next(mut ast, conts, at, borrow_depth, obj.values.get(i), stop, mut sink)?,
+                        Option.None => eval_stage_borrow_next(mut ast, conts, at, borrow_depth, Value.Null, stop, mut sink)?,
+                    },
+                    Value.Null => eval_stage_borrow_next(mut ast, conts, at, borrow_depth, Value.Null, stop, mut sink)?,
+                    _ => if !optional { fail_field(v, name)? },
+                }
+                return
+            },
+            Node.Index { index, optional } => {
+                match v {
+                    Value.List { items } => match resolve_index(items.len(), index) {
+                        Option.Some(i) => eval_stage_borrow_next(mut ast, conts, at, borrow_depth, items.get(i), stop, mut sink)?,
+                        Option.None => eval_stage_borrow_next(mut ast, conts, at, borrow_depth, Value.Null, stop, mut sink)?,
+                    },
+                    Value.Null => eval_stage_borrow_next(mut ast, conts, at, borrow_depth, Value.Null, stop, mut sink)?,
+                    _ => if !optional { fail_index_i64(v, index)? },
+                }
+                return
+            },
+            Node.Var { .. } | Node.EnvVar { .. } => {
+                let (next_at, got) = eval_var_conts(
+                    mut ast, id, conts.view_of(), at, borrow_depth,
+                )?
+                if move got is Option.Some(val) {
+                    if next_at >= conts.len() { sink_push(mut sink, move val)? }
+                    else { eval_pipe_owned_limited(mut ast, conts, next_at, move val, stop, mut sink)? }
+                }
+                return
+            },
+            Node.Array { body } if !ast.effects && is_length_call(ast, conts[at].id) => {
+                let n = match body { .Some(b) => eval_count(mut ast, b, v)?, .None => 0 }
+                let nv = Value.Number { value: std.json.Number { text: u64_text(n) } }
+                eval_pipe_owned_limited(mut ast, conts, at + 1, move nv, stop, mut sink)?
+                return
+            },
+            Node.Array { body } if !ast.effects && is_add_call(ast, conts[at].id) => {
+                let summed = eval_array_add(mut ast, body, v)?
+                eval_pipe_owned_limited(mut ast, conts, at + 1, move summed, stop, mut sink)?
+                return
+            },
+            Node.Call { op: .Map, arg: .Some(f) } if !ast.effects && is_length_call(ast, conts[at].id) => {
+                let n = count_map(mut ast, f, v)?
+                let nv = Value.Number { value: std.json.Number { text: u64_text(n) } }
+                eval_pipe_owned_limited(mut ast, conts, at + 1, move nv, stop, mut sink)?
+                return
+            },
+            _ => (),
+        }
+    }
+    if !ast.effects && at >= conts.len() && sink.mode is .Add {
+        if try_eval_into_add_sink(mut ast, id, v, mut sink)? { return }
+    }
+    if ast.flow[id.raw] is .Product {
+        product_stage(mut ast, id, v, conts, at, stop, mut sink)?
+        return
+    }
+    match ast.nodes[id.raw] {
+        Node.Recurse => recurse_limited(mut ast, .None, .None, v, conts, at, stop, mut sink)?,
+        Node.Regex => product_stage(mut ast, id, v, conts, at, stop, mut sink)?,
+        Node.Pipe { .. } => eval_pipe_node_limited(mut ast, id, conts, at, v, stop, mut sink)?,
+        Node.Comma { left, right } => {
+            if !(ast.nodes[left.raw] is .Comma) {
+                eval_stage_limited(mut ast, left, conts, at, v, stop, mut sink)?
+                if !sink_reached(sink, stop) {
+                    eval_stage_limited(mut ast, right, conts, at, v, stop, mut sink)?
+                }
+            } else {
+                let parts = comma_parts(ast, id)
+                let i = parts.len()
+                while i > 0 && !sink_reached(sink, stop) {
+                    i -= 1
+                    eval_stage_limited(mut ast, parts[i], conts, at, v, stop, mut sink)?
+                }
+            }
+        },
+        Node.Assign { path, op, rhs } => {
+            if op is .Update || (!ast.effects && !multiple(ast.flow, rhs) && can_eval_one_stage(ast, rhs)) {
+                forward_whole(mut ast, id, conts, at, v, stop, mut sink)?
+            } else {
+                let slot = ast.binds.len()
+                ast.binds.push(clone_value(v))
+                defer { truncate_vec_values_iter(mut ast.binds, slot) }
+                let next = conts_prefix(Cont { id, env: ast.cur, kind: .Assign { path, op, slot } }, conts, at)
+                eval_stage_limited(mut ast, rhs, next, 0, v, stop, mut sink)?
+            }
+        },
+        Node.Bind { expr, pattern, body } => {
+            if pattern is Pattern.Var { slot } {
+                if ast.nodes[expr.raw] is Node.Identity {
+                    let prev = ast.cur
+                    let memo_mark: u64 = ast.bind_memo.len()
+                    defer { ast.bind_memo.truncate(memo_mark) }
+                    let vars = bind_id_vars(mut ast, slot, body, v)
+                    let frame = push_frame(mut ast, prev, move vars, [])
+                    defer { pop_frame(mut ast, frame, prev) }
+                    eval_stage_limited(mut ast, body, conts, at, v, stop, mut sink)?
+                    return
+                }
+                if !ast.effects && !multiple(ast.flow, expr) && can_eval_one_stage(ast, expr) {
+                    let .Some(bv) = eval_one(mut ast, expr, v)? else { return }
+                    let prev = ast.cur
+                    let frame = push_frame(mut ast, prev, single_var_frame_owned(slot, move bv), [])
+                    defer { pop_frame(mut ast, frame, prev) }
+                    eval_stage_limited(mut ast, body, conts, at, v, stop, mut sink)?
+                    return
+                }
+            }
+            bind_stream_limited(mut ast, id, expr, conts, at, v, stop, mut sink)?
+        },
+        Node.Try { body, handler } => {
+            // Only catch runtime faults thrown inside `body`; faults from downstream pipe stages
+            // `conts[at..]` pass through `ContKind.TryExit` and re-fail immediately.
+            let has_tail: bool = at < conts.len()
+            let tok: u64 = if has_tail {
+                ast.try_seq = ast.try_seq + 1u64
+                ast.try_seq
+            } else {
+                0u64
+            }
+            let caught: Option<str> = try {
+                if has_tail {
+                    let body_conts = conts_prefix(Cont { id: body, env: ast.cur, kind: ContKind.TryExit { token: tok } }, conts, at)
+                    eval_stage_limited(mut ast, body, body_conts, 0, v, stop, mut sink)?
+                } else {
+                    eval_stage_limited(mut ast, body, conts, at, v, stop, mut sink)?
+                }
+                Option.None
+            } catch {
+                Fault { kind: FaultKind.Runtime, msg, path } => {
+                    if has_tail {
+                        if ast.try_escape is Option.Some(esc) && esc <= tok {
+                            if esc == tok { ast.try_escape = Option.None }
+                            fail Fault { kind: FaultKind.Runtime, msg: msg.clone(), path: path.clone() }
+                        }
+                    }
+                    Option.Some(msg.clone())
+                },
+                other => {
+                    if has_tail {
+                        if ast.try_escape is Option.Some(esc) {
+                            if esc == tok { ast.try_escape = Option.None }
+                        }
+                    }
+                    fail other
+                },
+            }
+            if caught is Option.Some(err_msg) {
+                if handler is Option.Some(h) {
+                    let arg = take_caught_arg(mut ast, move err_msg)
+                    if ast.nodes[h.raw] is .Identity {
+                        if sink_reached(sink, stop) { drop_value_iter(move arg) }
+                        else if at >= conts.len() { sink_push(mut sink, move arg)? }
+                        else { eval_pipe_owned_limited(mut ast, conts, at, move arg, stop, mut sink)? }
+                    } else {
+                        defer { drop_value_iter(move arg) }
+                        eval_stage_limited(mut ast, h, conts, at, arg, stop, mut sink)?
+                    }
+                } else {
+                    drop_opt_value_iter(take_error_value(mut ast))
+                }
+            }
+        },
+        Node.Binary { op: BinOp.Alt, left, right } => {
+            let slot: u64 = ast.alt_seen.len()
+            ast.alt_seen.push(false)
+            let alt_conts: Vec<Cont> = conts_prefix(Cont { id: left, env: ast.cur, kind: ContKind.Alt { flag: slot } }, conts, at)
+            let failed: Option<Fault> = try {
+                eval_stage_limited(mut ast, left, alt_conts, 0u64, v, stop, mut sink)?
+                Option.None
+            } catch {
+                Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
+            }
+            let seen: bool = ast.alt_seen[slot]
+            ast.alt_seen.truncate(slot)
+            if failed is Option.Some(err) { fail err }
+            if !seen && !sink_reached(sink, stop) {
+                eval_stage_limited(mut ast, right, conts, at, v, stop, mut sink)?
+            }
+        },
+        Node.CallUser { func, holder, args } => {
+            if all_val_args_single(ast, func, id) && (is_cheap_value(v) || !reads_dot_at(ast, id)) {
+                let start_in = if is_cheap_value(v) { clone_value(v) } else { Value.Null }
+                eval_call_stage_iter(mut ast, id, move start_in, conts, at, stop, mut sink)?
+            } else {
+                let caller = ast.cur
+                let frame = open_call(mut ast, holder, args)?
+                defer { close_call(mut ast, frame, caller) }
+                call_arguments(mut ast, func, frame, 0, v, conts, at, stop, mut sink)?
+            }
+        },
+        Node.CallParam { holder, slot, .. } => eval_call_param_limited(mut ast, holder, slot, conts, at, v, stop, mut sink)?,
+        Node.Iterate { optional } => iterate_limited(mut ast, v, optional, conts, at, borrow_depth, stop, mut sink)?,
+        Node.Foreach { .. } => foreach_stream_limited(mut ast, id, conts, at, v, stop, mut sink)?,
+        Node.Reduce { .. } => reduce_stream_limited(mut ast, id, conts, at, v, stop, mut sink)?,
+        Node.If => {
+            let cur = id
+            loop {
+                if ast.nodes[cur.raw] is .If { cond, then, els } && !(ast.flow[cur.raw] is .Product) {
+                    let .Some(cv) = eval_one(mut ast, cond, v)? else { return }
+                    let ok = truthy(cv)
+                    drop_value_iter(move cv)
+                    cur = if ok { then } else { els }
+                } else {
+                    eval_stage_limited(mut ast, cur, conts, at, v, stop, mut sink)?
+                    return
+                }
+            }
+        },
+        Node.Call { op, arg } => match arg {
+            Option.Some(a) => match op {
+                Builtin.TruncateStream | Builtin.Fromstream =>
+                    events_limited(mut ast, op, a, v, conts, at, stop, mut sink)?,
+                Builtin.Path => named_paths_limited(mut ast, a, v, conts, at, stop, mut sink)?,
+                Builtin.Paths => paths_limited(mut ast, .Some(a), false, v, conts, at, stop, mut sink)?,
+                Builtin.Select => select_limited(mut ast, a, v, conts, at, borrow_depth, stop, mut sink)?,
+                Builtin.First => first_limited(mut ast, a, v, conts, at, stop, mut sink)?,
+                Builtin.Isempty => isempty_limited(mut ast, a, v, conts, at, stop, mut sink)?,
+                Builtin.Repeat => repeat_limited(mut ast, a, v, conts, at, stop, mut sink)?,
+                Builtin.Combinations => combinations_by_limited(mut ast, a, v, conts, at, stop, mut sink)?,
+                Builtin.Recurse => recurse_limited(mut ast, Option.Some(a), Option.None, v, conts, at, stop, mut sink)?,
+                Builtin.Any | Builtin.All => {
+                    let all_items: bool = op is Builtin.All
+                    let mode: ProbeMode = if all_items { ProbeMode.Falsey } else { ProbeMode.Truthy }
+                    let found: bool = quantifier_answer(
+                        mut ast, Option.None, Option.Some(a), mode, 0u64, v,
+                    )?
+                    let answer: bool = if all_items { !found } else { found }
+                    if !sink_reached(sink, stop) {
+                        { let out_v: Value = Value.Bool { value: answer }; eval_pipe_owned_limited(mut ast, conts, at, move out_v, stop, mut sink)? }
+                    }
+                },
+                Builtin.InStream => {
+                    let found: bool = in_one_answer(mut ast, a, v)?
+                    if !sink_reached(sink, stop) {
+                        { let out_v: Value = Value.Bool { value: found }; eval_pipe_owned_limited(mut ast, conts, at, move out_v, stop, mut sink)? }
+                    }
+                },
+                _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
+            },
+            Option.None => match op {
+                Builtin.Tostream => tostream_limited(mut ast, v, conts, at, stop, mut sink)?,
+                Builtin.Inputs => inputs_limited(mut ast, conts, at, stop, mut sink)?,
+                Builtin.Empty => (),
+                Builtin.Values => if !(v is Value.Null) { eval_pipe_limited(mut ast, conts, at, v, stop, mut sink)? },
+                Builtin.Paths | Builtin.LeafPaths =>
+                    paths_limited(mut ast, .None, op is Builtin.LeafPaths, v, conts, at, stop, mut sink)?,
+                Builtin.Combinations => combinations_limited(mut ast, v, Option.None, conts, at, stop, mut sink)?,
+                Builtin.Recurse => recurse_limited(mut ast, Option.None, Option.None, v, conts, at, stop, mut sink)?,
+                Builtin.RecurseDown => recurse_limited(mut ast, Option.None, Option.None, v, conts, at, stop, mut sink)?,
+                Builtin.Any | Builtin.All => {
+                    let all_items: bool = op is Builtin.All
+                    let mode: ProbeMode = if all_items { ProbeMode.Falsey } else { ProbeMode.Truthy }
+                    let found: bool = quantifier_answer(
+                        mut ast, Option.None, Option.None, mode, 0u64, v,
+                    )?
+                    let answer: bool = if all_items { !found } else { found }
+                    if !sink_reached(sink, stop) {
+                        { let out_v: Value = Value.Bool { value: answer }; eval_pipe_owned_limited(mut ast, conts, at, move out_v, stop, mut sink)? }
+                    }
+                },
+                _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
+            },
+        },
+        Node.Call2 { op, a, b } => match op {
+            Builtin.Limit => limit_limited(mut ast, a, b, v, conts, at, stop, mut sink)?,
+            Builtin.While => while_limited(mut ast, a, b, v, conts, at, stop, mut sink)?,
+            Builtin.Until => until_limited(mut ast, a, b, v, conts, at, stop, mut sink)?,
+            Builtin.Recurse => recurse_limited(mut ast, Option.Some(a), Option.Some(b), v, conts, at, stop, mut sink)?,
+            Builtin.Skip => skip_by_limited(mut ast, a, b, v, conts, at, stop, mut sink)?,
+            Builtin.Any | Builtin.All => {
+                let all_items: bool = op is Builtin.All
+                let mode: ProbeMode = if all_items { ProbeMode.Falsey } else { ProbeMode.Truthy }
+                let found: bool = quantifier_answer(
+                    mut ast, Option.Some(a), Option.Some(b), mode, 0u64, v,
+                )?
+                let answer: bool = if all_items { !found } else { found }
+                if !sink_reached(sink, stop) {
+                    { let out_v: Value = Value.Bool { value: answer }; eval_pipe_owned_limited(mut ast, conts, at, move out_v, stop, mut sink)? }
+                }
+            },
+            Builtin.InStream => {
+                let found: bool = in_two_answer(mut ast, a, b, v)?
+                if !sink_reached(sink, stop) {
+                    { let out_v: Value = Value.Bool { value: found }; eval_pipe_owned_limited(mut ast, conts, at, move out_v, stop, mut sink)? }
+                }
+            },
+            _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
+        },
+        Node.Call3 { op, a, b, c } => match op {
+            Builtin.JoinIndex => join_stream_limited(mut ast, a, b, c, Option.None, v, conts, at, stop, mut sink)?,
+            _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
+        },
+        Node.Call4 { op, a, b, c, d } => match op {
+            Builtin.JoinIndex => join_stream_limited(mut ast, a, b, c, Option.Some(d), v, conts, at, stop, mut sink)?,
+            _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
+        },
+        _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
+    }
+}
+
+/// Hard cap on pending heap-trampoline frames and deferred comma branches so diverging
+/// non-tail generator recursion faults cleanly instead of exhausting memory.
+priv const MAX_HEAP_CALL_DEPTH: u64 = 4_194_304
+
+@inline
+priv fn is_cheap_value(v: Value) -> bool {
+    match v {
+        .Null | .Bool | .Number => true,
+        .Str { value } => value.len() <= 64,
+        .List | .Object => false,
+    }
+}
+
+@inline
+priv fn is_pure_access_leaf(ast: Ast, id: NodeId) -> bool {
+    ast.nodes[id.raw] is .Identity | .Field | .Index | .Slice
+}
+
+/// Bounded, exhaustive check (at most `budget` nodes) that `id`'s subtree contains no `.CallUser`
+/// or `.CallParam`, so neither [[eval_one]] nor [[eval_owned_into]] can bypass
+/// [[eval_call_stage_iter]]'s heap trampoline. `.Bind`, `.Reduce`, `.Foreach`, `.Regex`, `.Call3`,
+/// `.Call4`, and `first(f)` also return `false` to stay on the stage evaluator.
+priv fn stage_has_no_user_call(ast: Ast, id: NodeId, mut budget: u64) -> bool {
+    if budget == 0 { return false }
+    budget -= 1
+    match ast.nodes[id.raw] {
+        .FreshLabel | .Identity | .Recurse | .Field | .Index | .Slice
+            | .Iterate | .Literal | .Var | .EnvVar | .Call { arg: .None, .. } => true,
+        .CallUser | .CallParam | .Bind | .Reduce | .Foreach | .Regex | .Call3 | .Call4 => false,
+        .Negate { operand: a } | .Del { path: a } => stage_has_no_user_call(ast, a, mut budget),
+        .Array { body } => match body {
+            .Some(b) => stage_has_no_user_call(ast, b, mut budget),
+            .None => true,
+        },
+        .Object { entries } => {
+            for e in entries {
+                if e.key is .Expr { node } && !stage_has_no_user_call(ast, node, mut budget) {
+                    return false
+                }
+                if !stage_has_no_user_call(ast, e.value, mut budget) { return false }
+            }
+            true
+        },
+        .Pipe { left: a, right: b } | .Comma { left: a, right: b }
+            | .Binary { left: a, right: b, .. } | .DynIndex { target: a, key: b, .. }
+            | .Assign { path: a, rhs: b, .. } | .Call2 { a, b, .. } =>
+            stage_has_no_user_call(ast, a, mut budget) && stage_has_no_user_call(ast, b, mut budget),
+        .DynSlice { target, from, to, .. } =>
+            stage_has_no_user_call(ast, target, mut budget)
+                && match from { .Some(f) => stage_has_no_user_call(ast, f, mut budget), .None => true }
+                && match to { .Some(t) => stage_has_no_user_call(ast, t, mut budget), .None => true },
+        .If { cond, then, els } =>
+            stage_has_no_user_call(ast, cond, mut budget)
+                && stage_has_no_user_call(ast, then, mut budget)
+                && stage_has_no_user_call(ast, els, mut budget),
+        .Try { body, handler } =>
+            stage_has_no_user_call(ast, body, mut budget)
+                && match handler { .Some(h) => stage_has_no_user_call(ast, h, mut budget), .None => true },
+        .Call { op, arg: .Some(a) } =>
+            !(op is .First) && stage_has_no_user_call(ast, a, mut budget),
+    }
+}
+
+/// Returns `true` when evaluating a `Flow.Single` node through [[eval_one]] or [[eval_owned_into]]
+/// cannot bypass [[eval_call_stage_iter]]'s heap trampoline.
+@inline
+priv fn can_eval_one_stage(ast: Ast, id: NodeId) -> bool {
+    if ast.funcs.len() == 0 { return true }
+    let budget: u64 = 32
+    stage_has_no_user_call(ast, id, mut budget)
+}
+
+/// Evaluates a single-value pipe LHS against an owned non-cheap input, moving through
+/// `.Field`/`.Index`/`.Slice` chains (including `parse_brackets`'s `Pipe(Identity, ...)` wrapper
+/// for `.[0]`, `.[a:b]`, `.["k"]`, and `.a.b`) without cloning intermediate containers.
+priv fn eval_pipe_lhs_owned(
+    mut ast: Ast, left: NodeId, move input: Value, mut scratch: buf<Value>,
+) -> Option<Value> needs { QueryHost } fails { Fault } {
+    if is_pure_access_leaf(ast, left) {
+        return pure_step_owned(mut ast, left, move input)?
+    }
+    if ast.nodes[left.raw] is .Pipe {
+        let steps = flatten_pipe(ast, left)
+        for s in steps {
+            if !is_pure_access_leaf(ast, s) { break }
+        } else {
+            let cur = move input
+            let i = steps.len()
+            while i > 0 {
+                i -= 1
+                let step_in = std.mem.replace(mut cur, .Null)
+                let .Some(next) = pure_step_owned(mut ast, steps[i], move step_in)? else { return .None }
+                cur = move next
+            }
+            return .Some(move cur)
+        }
+    }
+    eval_owned_into(mut ast, left, move input, mut scratch)?
+    if scratch.len() == 0 { .None } else { .Some(scratch.pop()) }
+}
+
+priv enum StageWork {
+    Eval { id: NodeId, env: u64, depth: u64, prog: u64, input: Value },
+    Close { frame: u64 },
+}
+
+priv fn drain_stage_work(mut work: Vec<StageWork>) {
+    while work.len() > 0 {
+        match move work.items.pop() {
+            .Eval { input, .. } => drop_value_iter(move input),
+            .Close => (),
+        }
+    }
+}
+
+@derive(Copy)
+priv enum PipeEdge { First, Last }
+
+/// Returns the first (or last) non-`Identity` step of an unflattened `Node.Pipe` subtree, matching
+/// [[flatten_pipe]]'s associativity and `Identity` stripping in O(1) call stack (allocating only
+/// when a nested `Pipe` sits on the chosen edge with a non-`Identity` fallback sibling).
+priv fn pipe_edge_step(ast: Ast, start: NodeId, edge: PipeEdge) -> Option<NodeId> {
+    let cur = start
+    let stack: Vec<NodeId> = Vec.new()
+    loop {
+        match ast.nodes[cur.raw] {
+            .Pipe { left, right } => {
+                let (primary, fallback) = match edge {
+                    .First => (left, right),
+                    .Last => (right, left),
+                }
+                if ast.nodes[primary.raw] is .Identity {
+                    cur = fallback
+                } else if ast.nodes[primary.raw] is .Pipe {
+                    if !(ast.nodes[fallback.raw] is .Identity) { stack.push(fallback) }
+                    cur = primary
+                } else {
+                    return .Some(primary)
+                }
+            },
+            .Identity => { cur = stack.pop() ?? return .None },
+            _ => return .Some(cur),
+        }
+    }
+}
+
+/// Whether an unflattened `Node.Pipe` subtree ends with a `.Var`/`.EnvVar` followed by zero or
+/// more `.Identity`/`.Field`/`.Index` steps in O(1) call stack (zero allocations on
+/// left-associated pipes).
+priv fn pipe_ends_var_chain(ast: Ast, start: NodeId) -> bool {
+    let cur = start
+    let stack: Vec<NodeId> = Vec.new()
+    loop {
+        match ast.nodes[cur.raw] {
+            .Var | .EnvVar => return true,
+            .Identity | .Field | .Index => { cur = stack.pop() ?? return false },
+            .Pipe { left, right } => match ast.nodes[right.raw] {
+                .Var | .EnvVar => return true,
+                .Identity | .Field | .Index => cur = left,
+                .Pipe => {
+                    if !(ast.nodes[left.raw] is .Identity) { stack.push(left) }
+                    cur = right
+                },
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+}
+
+/// Returns the index of the `.Var`/`.EnvVar` when `steps[1..]` (reverse execution order,
+/// `Identity`-stripped) ends with one followed by zero or more `.Field`/`.Index` projections.
+priv fn steps_end_var_chain(ast: Ast, steps: [NodeId]) -> Option<u64> {
+    for i in 1..steps.len() {
+        match ast.nodes[steps[i].raw] {
+            .Var | .EnvVar => return .Some(i),
+            .Field | .Index => (),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// Whether splitting an unflattened `left | right` pipe in [[eval_call_stage_iter]] would sever a
+/// fused `length`/`add` pair or a borrowed `.Var`/`.EnvVar` chain across the boundary (including
+/// when `right` is all-`Identity` and `conts[at]` is the next `.Step`).
+priv fn pipe_splits_fused_pair(ast: Ast, left: NodeId, right: NodeId, conts: Vec<Cont>, at: u64) -> bool {
+    if !(ast.nodes[right.raw] is .Pipe | .Identity)
+        && !is_add_call(ast, right)
+        && !is_var_chain_rhs(ast, right)
+    {
+        return false
+    }
+    let .Some(lhs) = pipe_edge_step(ast, left, .Last) else { return false }
+    let lhs_count = is_fused_count_step(ast, lhs)
+    let lhs_var = ast.nodes[lhs.raw] is .Var | .EnvVar
+        || (ast.nodes[lhs.raw] is .Field | .Index && pipe_ends_var_chain(ast, left))
+    if !lhs_count && !lhs_var { return false }
+    match pipe_edge_step(ast, right, .First) {
+        .Some(rhs) => (lhs_count && is_fused_pipe_pair(ast, lhs, rhs))
+            || (lhs_var && is_var_chain_rhs(ast, rhs)),
+        .None => (lhs_count && at < conts.len() && conts[at].kind is .Step
+                && is_fused_pipe_pair(ast, lhs, conts[at].id))
+            || (lhs_var && cont_continues_var_chain(ast, conts.view_of(), at)),
+    }
+}
+
+/// Iterative heap-stack driver for streamed user calls whose value parameters are `Flow.Single`
+/// and whose entry input is cheap or unused (container-reading recursion stays borrowed above).
+/// Keeps `Comma`, `If`, scalar-LHS `Pipe`, scalar `Bind`, and nested `CallUser` steps in O(1)
+/// native stack with tail-frame reuse, delegating all other nodes to [[eval_stage_limited_at]].
+priv fn eval_call_stage_iter(
+    mut ast: Ast,
+    start_id: NodeId,
+    move start_in: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if ast.depth >= ast.max_depth {
+        drop_value_iter(move start_in)
+        fail runtime("recursion limit exceeded")
+    }
+    let base_frames = ast.frames.len()
+    let base_cur = ast.cur
+    let base_depth = ast.depth
+    ast.depth += 1
+    let work: Vec<StageWork> = []
+    let scratch = std.buf.new<Value>()
+    let cur_id = start_id
+    let cur_env = base_cur
+    let cur_in = move start_in
+    let have_cur = true
+    let bounded = stop is .Some || has_take_cont(conts, at)
+    // Logical call-chain depth (since entry, or since this branch last saw outer-bound progress),
+    // saved per deferred sibling so wide shallow trees are not capped by total call count.
+    let cur_depth: u64 = 0
+    let last_prog: u64 = if bounded { outer_bound_progress(ast, conts, at, sink) } else { 0 }
+    let failed: Option<Fault> = try {
+        loop {
+            if sink_reached(sink, stop) { break }
+            if !have_cur {
+                let got = false
+                while work.len() > 0 {
+                    match move work.items.pop() {
+                        .Close { frame } => pop_frame(mut ast, frame, base_cur),
+                        .Eval { id, env, depth, prog, input } => {
+                            cur_id = id
+                            cur_env = env
+                            cur_depth = depth
+                            last_prog = prog
+                            cur_in = move input
+                            got = true
+                            break
+                        },
+                    }
+                }
+                if !got { break }
+                have_cur = true
+            }
+            ast.cur = cur_env
+            if ast.flow[cur_id.raw] is .Product {
+                let step_in = std.mem.replace(mut cur_in, .Null)
+                have_cur = false
+                defer { drop_value_iter(move step_in) }
+                product_stage(mut ast, cur_id, step_in, conts, at, stop, mut sink)?
+                continue
+            }
+            match ast.nodes[cur_id.raw] {
+                .Identity => {
+                    let step_in = std.mem.replace(mut cur_in, .Null)
+                    have_cur = false
+                    if at >= conts.len() { sink_push(mut sink, move step_in)? }
+                    else { eval_pipe_owned_limited(mut ast, conts, at, move step_in, stop, mut sink)? }
+                },
+                .Comma { left, right } if is_cheap_value(cur_in)
+                    || ast.nodes[left.raw] is .Identity
+                    || !reads_dot_at(ast, left)
+                    || !reads_dot_at(ast, right) =>
+                {
+                    if ast.nodes[left.raw] is .Identity {
+                        eval_pipe_limited(mut ast, conts, at, cur_in, stop, mut sink)?
+                        cur_id = right
+                    } else {
+                        if work.len() >= MAX_HEAP_CALL_DEPTH { fail runtime("recursion limit exceeded") }
+                        let rhs_in: Value = if !reads_dot_at(ast, right) {
+                            Value.Null
+                        } else if !reads_dot_at(ast, left) {
+                            std.mem.replace(mut cur_in, .Null)
+                        } else {
+                            clone_value(cur_in)
+                        }
+                        work.push(.Eval { id: right, env: cur_env, depth: cur_depth, prog: last_prog, input: move rhs_in })
+                        cur_id = left
+                    }
+                },
+                .If { cond, then, els } => {
+                    let .Some(cv) = eval_single_scratch(mut ast, cond, cur_in, mut scratch)? else {
+                        drop_value_iter(std.mem.replace(mut cur_in, .Null))
+                        have_cur = false
+                        continue
+                    }
+                    let ok = truthy(cv)
+                    drop_value_iter(move cv)
+                    cur_id = if ok { then } else { els }
+                },
+                .Pipe { left, right } if !ast.effects && !multiple(ast.flow, left)
+                    && !(ast.bind_memo.len() > 0 && ast.nodes[left.raw] is .EnvVar) =>
+                {
+                    if pipe_splits_fused_pair(ast, left, right, conts, at) {
+                        // Flatten and run any all-single prefix iteratively so a trailing
+                        // recursive call in `right` (e.g. `[., -1] | (add | f)`) stays on the
+                        // heap trampoline instead of re-entering `eval_call_stage_iter`.
+                        let steps = flatten_pipe(ast, cur_id)
+                        if steps.len() == 1 {
+                            cur_id = steps[0]
+                            continue
+                        }
+                        let prefix_single = for i in 1..steps.len() {
+                            if multiple(ast.flow, steps[i]) { break false }
+                        } else { true }
+                        let prefix_plain = prefix_single && (for i in 1..steps.len() {
+                            if !can_eval_one_stage(ast, steps[i]) { break false }
+                        } else { true })
+                        let tail_single = prefix_single && !multiple(ast.flow, steps[0])
+                        let var_root = if tail_single && is_var_chain_rhs(ast, steps[0]) {
+                            steps_end_var_chain(ast, steps)
+                        } else { Option.None<u64> }
+                        let fuse_tail = var_root is .Some
+                            || (tail_single && is_fused_pipe_pair(ast, steps[1], steps[0]))
+                        let memo_tail = prefix_single && !fuse_tail
+                            && ast.bind_memo.len() > 0 && ast.nodes[steps[1].raw] is .EnvVar
+                            && ast.nodes[steps[0].raw] is .Call { op, arg: .None }
+                            && pure_memo_bit(op) != 0
+                        let step_in = std.mem.replace(mut cur_in, .Null)
+                        if !prefix_single || memo_tail || (fuse_tail && !prefix_plain) {
+                            have_cur = false
+                            eval_stage_limited_at(mut ast, cur_id, conts, at, 0, step_in, stop, mut sink)?
+                            continue
+                        }
+                        if fuse_tail {
+                            have_cur = false
+                            if var_root is .Some(vi) && vi < MAX_BORROW_PIPE_DEPTH
+                                && ast.nodes[steps[0].raw] is .Field | .Index
+                                && cont_continues_var_chain(ast, conts.view_of(), at)
+                            {
+                                if vi + 1 < steps.len() {
+                                    let pre: [NodeId] = steps[(vi + 1)..steps.len()]
+                                    eval_pipe_steps_owned_into(
+                                        mut ast, pre, move step_in, mut scratch,
+                                    )?
+                                    if scratch.len() == 0 { continue }
+                                    let _ = scratch.pop()
+                                } else { let _ = move step_in }
+                                let proj: [NodeId] = steps[0..vi]
+                                let (next_at, got) = eval_var_pipe_conts(
+                                    mut ast, steps[vi], proj, conts.view_of(), at,
+                                )?
+                                if move got is .Some(nv) {
+                                    if next_at >= conts.len() { sink_push(mut sink, move nv)? }
+                                    else {
+                                        eval_pipe_owned_limited(
+                                            mut ast, conts, next_at, move nv, stop, mut sink,
+                                        )?
+                                    }
+                                }
+                                continue
+                            }
+                            eval_pipe_steps_owned_into(mut ast, steps, move step_in, mut scratch)?
+                            if scratch.len() > 0 {
+                                let nv = scratch.pop()
+                                if at >= conts.len() { sink_push(mut sink, move nv)? }
+                                else { eval_pipe_owned_limited(mut ast, conts, at, move nv, stop, mut sink)? }
+                            }
+                            continue
+                        }
+                        if prefix_plain {
+                            let prefix: [NodeId] = steps[1..steps.len()]
+                            eval_pipe_steps_owned_into(mut ast, prefix, move step_in, mut scratch)?
+                        } else {
+                            // Keep `Flow.Single` user calls/binds on the stage evaluator so
+                            // `eval_owned_into` cannot bypass `eval_call_stage_iter`.
+                            let fwd: Vec<NodeId> = Vec.with_capacity(steps.len() - 1)
+                            let i = steps.len()
+                            while i > 1 {
+                                i -= 1
+                                fwd.push(steps[i])
+                            }
+                            let inner = conts_of(ast, fwd)
+                            let pre_sink = sink_buf(std.mem.replace(mut scratch, std.buf.new<Value>()))
+                            eval_stage_limited(mut ast, fwd[0], inner, 1, step_in, .None, mut pre_sink)?
+                            scratch = std.mem.replace(mut pre_sink.items, std.buf.new<Value>())
+                        }
+                        if scratch.len() == 0 {
+                            have_cur = false
+                            continue
+                        }
+                        cur_in = scratch.pop()
+                        cur_id = steps[0]
+                        continue
+                    }
+                    if ast.nodes[left.raw] is .Identity {
+                        cur_id = right
+                        continue
+                    }
+                    let got = if !is_cheap_value(cur_in) {
+                        let owned_in = std.mem.replace(mut cur_in, .Null)
+                        eval_pipe_lhs_owned(mut ast, left, move owned_in, mut scratch)?
+                    } else {
+                        let r = eval_single_scratch(mut ast, left, cur_in, mut scratch)?
+                        drop_value_iter(std.mem.replace(mut cur_in, .Null))
+                        move r
+                    }
+                    let .Some(nv) = move got else {
+                        have_cur = false
+                        continue
+                    }
+                    cur_in = move nv
+                    cur_id = right
+                },
+                .Bind { expr, pattern: .Var { slot }, body }
+                    if !multiple(ast.flow, expr) && !(ast.nodes[expr.raw] is .Identity) =>
+                {
+                    let .Some(bv) = eval_single_scratch(mut ast, expr, cur_in, mut scratch)? else {
+                        drop_value_iter(std.mem.replace(mut cur_in, .Null))
+                        have_cur = false
+                        continue
+                    }
+                    if work.len() >= MAX_HEAP_CALL_DEPTH {
+                        drop_value_iter(move bv)
+                        fail runtime("recursion limit exceeded")
+                    }
+                    let frame = push_frame(mut ast, cur_env, single_var_frame_owned(slot, move bv), [])
+                    work.push(.Close { frame })
+                    cur_env = frame
+                    cur_id = body
+                },
+                .CallUser { func, holder, .. } if all_val_args_single(ast, func, cur_id)
+                    && (is_cheap_value(cur_in) || !reads_dot_at(ast, cur_id)) =>
+                {
+                    if !is_cheap_value(cur_in) {
+                        drop_value_iter(std.mem.replace(mut cur_in, .Null))
+                    }
+                    if bounded {
+                        let prog = outer_bound_progress(ast, conts, at, sink)
+                        if prog != last_prog {
+                            cur_depth = 0
+                            last_prog = prog
+                        }
+                    }
+                    if cur_depth >= MAX_LOOP_STEPS { fail runtime("recursion limit exceeded") }
+                    cur_depth += 1
+                    let need_funcs = ast.funcs[func].has_call_param
+                    if ast.frames.len() - base_frames >= MAX_HEAP_CALL_DEPTH || work.len() >= MAX_HEAP_CALL_DEPTH {
+                        fail runtime("recursion limit exceeded")
+                    }
+                    let frame = open_call_heap(mut ast, holder, cur_id, need_funcs)
+                    let .Some(body) = fill_scalar_call_args(mut ast, func, frame, cur_id, cur_in, mut scratch)? else {
+                        pop_frame(mut ast, frame, cur_env)
+                        drop_value_iter(std.mem.replace(mut cur_in, .Null))
+                        have_cur = false
+                        continue
+                    }
+                    let can_tco = !need_funcs
+                        && work.len() > 0
+                        && (match work[work.len() - 1] {
+                            .Close { frame: prev_f } =>
+                                prev_f + 1 == frame
+                                    && ast.frames[frame].parent < prev_f
+                                    && !has_bind_memo_from(ast, prev_f),
+                            .Eval => false,
+                        })
+                    if can_tco {
+                        let dst = frame - 1
+                        replace_tail_frame(mut ast, dst)
+                        cur_env = dst
+                    } else {
+                        work.push(.Close { frame })
+                        cur_env = frame
+                    }
+                    cur_id = body
+                },
+                _ => {
+                    let step_in = std.mem.replace(mut cur_in, .Null)
+                    have_cur = false
+                    defer { drop_value_iter(move step_in) }
+                    eval_stage_limited_at(mut ast, cur_id, conts, at, 0, step_in, stop, mut sink)?
+                },
+            }
+        }
+        .None
+    } catch { err => .Some(err) }
+    if have_cur { drop_value_iter(move cur_in) }
+    drain_buf_iter(mut scratch)
+    drain_stage_work(mut work)
+    pop_frame(mut ast, base_frames, base_cur)
+    ast.depth = base_depth
+    if failed is .Some(err) { fail err }
+}

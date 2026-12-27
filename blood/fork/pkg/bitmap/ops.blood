@@ -1,0 +1,2001 @@
+// Kernel: 3x3 Roaring container set ops use u8x32 SIMD, galloping merges, and run sweeps.
+// Reference: pkg/bitmap/roaring_tests.blood#ref_set_op
+// Test: pkg/bitmap/roaring_tests.blood#Roaring 3x3 ops match scalar reference oracle
+/// All 3x3 container-pair set operations (`AND`, `OR`, `XOR`, `ANDNOT`), in-place owned variants,
+/// zero-allocation cardinality and predicate kernels, and container range mutations.
+///
+/// Key performance kernels:
+/// - `Bitset x Bitset`: single-pass `std.simd.u8x32` + `u8x32.usdot` (accumulating 16
+///   byte-popcounts per lane, max 128, before widening), plus `u8x64` early-exit scans for
+///   `disjoint` and `subset`.
+/// - `Array x Array`: galloping search for skewed pairs (`32 * small < large`, or
+///   `16 * small < large` for `subset`) and one shared branchless two-pointer merge for balanced
+///   pairs, with 64-element stack scratch for `AND`, `XOR`, and `ANDNOT` (`array_or_array`
+///   allocates `Vec.filled<u16>(sum, 0)` directly).
+/// - `Array x Bitset`: shared branchless byte-table bit extraction (with 64-element stack scratch
+///   for filtering) and in-place mutation.
+/// - `Run x Run` and `Run x Array`: single-pass interval sweeps into an unzeroed `RunBuilder`
+///   holding the open run and exact cardinality in registers, with O(1) contiguous-array shortcuts.
+/// - `Run x Bitset` and ranges: single-pass 64-bit word edits tracking exact cardinality deltas.
+namespace bitmap
+
+priv const SCRATCH_LEN: u64 = 64
+priv const SKEW_FACTOR: u64 = 32
+priv const SUBSET_SKEW_FACTOR: u64 = 16
+priv const FULL_CARD: u32 = 65536
+priv const MAX_VALUE: u32 = 65535
+priv const ALL_ONES: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy)
+priv enum BitOp {
+    And,
+    Or,
+    Xor,
+    AndNot,
+}
+
+@derive(Copy)
+priv enum BitMut {
+    Set,
+    Clear,
+    Flip,
+}
+
+@derive(Copy)
+priv enum BitTest {
+    Disjoint,
+    Subset,
+}
+
+@derive(Copy)
+priv enum KeepMode {
+    Present,
+    Absent,
+}
+
+// --- Shared canonicalization and slice helpers ---
+
+@inline
+priv fn is_full_run(runs: [u32]) -> bool {
+    runs.len() == 1 && runs[0] == FULL_RUN
+}
+
+@inline
+@overflow(wrap)
+priv fn is_skewed(small_len: u64, large_len: u64) -> bool {
+    small_len * SKEW_FACTOR < large_len
+}
+
+@inline
+priv fn container_from_bitset(move bytes: Vec<u8>, card: u32) -> Option<Container> {
+    if card == 0 { return .None }
+    if card.to_u64() <= ARRAY_MAX_LEN {
+        return .Some(.Array { values: bitset_bytes_to_array(bytes.view_of(), card) })
+    }
+    .Some(.Bitset { card, bytes: move bytes })
+}
+
+@inline
+priv fn container_from_array_prefix(move values: Vec<u16>, len: u64) -> Option<Container> {
+    if len == 0 { return .None }
+    values.truncate(len)
+    .Some(.Array { values: move values })
+}
+
+@inline
+priv fn container_from_array_slice(values: [u16]) -> Option<Container> {
+    if values.len() == 0 { return .None }
+    .Some(.Array { values: values.to_vec() })
+}
+
+/// Unwraps the result of a union of canonical non-empty containers; traps if empty.
+@inline
+priv fn unwrap_nonempty(move result: Option<Container>) -> Container {
+    match move result {
+        .Some(c) => move c,
+        .None => {
+            assert false
+            .Array { values: Vec.new<u16>() }
+        },
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn copy_u16_into(src: [u16], at: u64, mut dst: [u16]) -> u64 {
+    let len = src.len()
+    if len > 0 {
+        let _ = std.slice.copy_from(mut dst[at..(at + len)], src)
+    }
+    len
+}
+
+// --- Bitset x Bitset SIMD kernels ---
+
+@inline(always)
+priv fn simd_bitop32(a: simd<u8, 32>, b: simd<u8, 32>, op: BitOp) -> simd<u8, 32> {
+    match op {
+        .And => a & b,
+        .Or => a | b,
+        .Xor => a ^ b,
+        .AndNot => a & ~b,
+    }
+}
+
+/// Single-pass `u8x32` + `usdot` kernel writing `op(a, b)` into `dst` and returning popcount.
+/// Each 16-step block sums at most `16 * 8 = 128` per unsigned `u8` lane before widening against
+/// signed `i8x32.splat(1)`. Kept `@inline(always)` so constant `op` folds without a jump table.
+@inline(always)
+@overflow(wrap)
+priv fn bitset_simd_apply_into(a: [u8], b: [u8], op: BitOp, mut dst: [u8]) -> u32 {
+    assert a.len() >= BITSET_BYTES
+    assert b.len() >= BITSET_BYTES
+    assert dst.len() >= BITSET_BYTES
+    let ones = std.simd.i8x32.splat(1)
+    let acc0 = std.simd.i32x8.splat(0)
+    let acc1 = std.simd.i32x8.splat(0)
+    for block in 0..8 {
+        let base = block << 10
+        let sum0 = std.simd.u8x32.splat(0)
+        let sum1 = std.simd.u8x32.splat(0)
+        for step in 0..16 {
+            let off = base + (step << 6)
+            let r0 = simd_bitop32(std.simd.u8x32.load(a, off), std.simd.u8x32.load(b, off), op)
+            let r1 = simd_bitop32(
+                std.simd.u8x32.load(a, off + 32),
+                std.simd.u8x32.load(b, off + 32),
+                op,
+            )
+            std.simd.u8x32.store(r0, mut dst, off)
+            std.simd.u8x32.store(r1, mut dst, off + 32)
+            sum0 = sum0 + std.simd.u8x32.popcount(r0)
+            sum1 = sum1 + std.simd.u8x32.popcount(r1)
+        }
+        acc0 = std.simd.u8x32.usdot(acc0, sum0, ones)
+        acc1 = std.simd.u8x32.usdot(acc1, sum1, ones)
+    }
+    std.simd.i32x8.reduce_add(acc0 + acc1).to_u32()
+}
+
+/// Single-pass `u8x32` + `usdot` kernel updating `dst = op(dst, b)` in place and returning
+/// popcount. Kept separate from `bitset_simd_apply_into` for disjoint borrowing and marked
+/// `@inline(always)` so constant `op` folds without a jump table.
+@inline(always)
+@overflow(wrap)
+priv fn bitset_simd_apply_in_place(mut dst: [u8], b: [u8], op: BitOp) -> u32 {
+    assert dst.len() >= BITSET_BYTES
+    assert b.len() >= BITSET_BYTES
+    let ones = std.simd.i8x32.splat(1)
+    let acc0 = std.simd.i32x8.splat(0)
+    let acc1 = std.simd.i32x8.splat(0)
+    for block in 0..8 {
+        let base = block << 10
+        let sum0 = std.simd.u8x32.splat(0)
+        let sum1 = std.simd.u8x32.splat(0)
+        for step in 0..16 {
+            let off = base + (step << 6)
+            let r0 = simd_bitop32(std.simd.u8x32.load(dst, off), std.simd.u8x32.load(b, off), op)
+            let r1 = simd_bitop32(
+                std.simd.u8x32.load(dst, off + 32),
+                std.simd.u8x32.load(b, off + 32),
+                op,
+            )
+            std.simd.u8x32.store(r0, mut dst, off)
+            std.simd.u8x32.store(r1, mut dst, off + 32)
+            sum0 = sum0 + std.simd.u8x32.popcount(r0)
+            sum1 = sum1 + std.simd.u8x32.popcount(r1)
+        }
+        acc0 = std.simd.u8x32.usdot(acc0, sum0, ones)
+        acc1 = std.simd.u8x32.usdot(acc1, sum1, ones)
+    }
+    std.simd.i32x8.reduce_add(acc0 + acc1).to_u32()
+}
+
+@inline(always)
+priv fn bitset_apply_new(a: [u8], b: [u8], op: BitOp) -> Option<Container> {
+    let bytes = Vec.filled<u8>(BITSET_BYTES, 0)
+    let card = {
+        let dst = bytes.slice_mut(0, BITSET_BYTES)
+        bitset_simd_apply_into(a, b, op, mut dst)
+    }
+    container_from_bitset(move bytes, card)
+}
+
+@inline(always)
+priv fn bitset_apply_owned(move bytes: Vec<u8>, b: [u8], op: BitOp) -> Option<Container> {
+    let card = {
+        let dst = bytes.slice_mut(0, BITSET_BYTES)
+        bitset_simd_apply_in_place(mut dst, b, op)
+    }
+    container_from_bitset(move bytes, card)
+}
+
+priv fn bitset_or_bitset(a: [u8], b: [u8]) -> Container {
+    let bytes = Vec.filled<u8>(BITSET_BYTES, 0)
+    let card = {
+        let dst = bytes.slice_mut(0, BITSET_BYTES)
+        bitset_simd_apply_into(a, b, .Or, mut dst)
+    }
+    .Bitset { card, bytes: move bytes }
+}
+
+@overflow(wrap)
+priv fn bitset_and_bitset_card(a: [u8], b: [u8]) -> u32 {
+    assert a.len() >= BITSET_BYTES
+    assert b.len() >= BITSET_BYTES
+    let ones = std.simd.i8x32.splat(1)
+    let acc0 = std.simd.i32x8.splat(0)
+    let acc1 = std.simd.i32x8.splat(0)
+    for block in 0..8 {
+        let base = block << 10
+        let sum0 = std.simd.u8x32.splat(0)
+        let sum1 = std.simd.u8x32.splat(0)
+        for step in 0..16 {
+            let off = base + (step << 6)
+            let r0 = std.simd.u8x32.load(a, off) & std.simd.u8x32.load(b, off)
+            let r1 = std.simd.u8x32.load(a, off + 32) & std.simd.u8x32.load(b, off + 32)
+            sum0 = sum0 + std.simd.u8x32.popcount(r0)
+            sum1 = sum1 + std.simd.u8x32.popcount(r1)
+        }
+        acc0 = std.simd.u8x32.usdot(acc0, sum0, ones)
+        acc1 = std.simd.u8x32.usdot(acc1, sum1, ones)
+    }
+    std.simd.i32x8.reduce_add(acc0 + acc1).to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn bitset_test(a: [u8], b: [u8], kind: BitTest) -> bool {
+    assert a.len() >= BITSET_BYTES
+    assert b.len() >= BITSET_BYTES
+    let zero = std.simd.u8x64.splat(0)
+    for step in 0..128 {
+        let off = step << 6
+        let va = std.simd.u8x64.load(a, off)
+        let vb = std.simd.u8x64.load(b, off)
+        let hit = match kind {
+            .Disjoint => va & vb,
+            .Subset => va & ~vb,
+        }
+        if (hit != zero).any() { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn bitset_invert_bytes(src: [u8]) -> Vec<u8> {
+    assert src.len() >= BITSET_BYTES
+    let out = Vec.filled<u8>(BITSET_BYTES, 0)
+    {
+        let dst = out.slice_mut(0, BITSET_BYTES)
+        for step in 0..256 {
+            let off = step << 5
+            std.simd.u8x32.store(~std.simd.u8x32.load(src, off), mut dst, off)
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn bitset_invert_in_place(mut dst: [u8]) {
+    assert dst.len() >= BITSET_BYTES
+    for step in 0..256 {
+        let off = step << 5
+        std.simd.u8x32.store(~std.simd.u8x32.load(dst, off), mut dst, off)
+    }
+}
+
+// --- Array x Array kernels (branchless merge + galloping skewed search) ---
+
+@inline
+priv fn arrays_separated(a: [u16], b: [u16]) -> bool {
+    let a_len = a.len()
+    let b_len = b.len()
+    a_len == 0 || b_len == 0 || a[a_len - 1] < b[0] || b[b_len - 1] < a[0]
+}
+
+@inline
+priv fn arrays_ordered(a: [u16], b: [u16]) -> ([u16], [u16]) {
+    if a.len() <= b.len() { (a, b) } else { (b, a) }
+}
+
+@overflow(wrap)
+priv fn array_filter_skewed_into(
+    small: [u16],
+    large: [u16],
+    mode: KeepMode,
+    mut dst: [u16],
+) -> u64 {
+    assert dst.len() >= small.len()
+    let small_len = small.len()
+    let large_len = large.len()
+    let k = 0
+    let j = 0
+    for i in 0..small_len {
+        let v = small[i]
+        j = advance_until_u16(large, j, v)
+        if j >= large_len {
+            if mode is .Absent {
+                k += copy_u16_into(small[i..small_len], k, mut dst)
+            }
+            break
+        }
+        let hit = large[j] == v
+        if hit { j += 1 }
+        let keep = match mode {
+            .Present => hit,
+            .Absent => !hit,
+        }
+        if keep {
+            dst[k] = v
+            k += 1
+        }
+        if j >= large_len && mode is .Present { break }
+    }
+    k
+}
+
+priv fn array_filter_skewed(small: [u16], large: [u16], mode: KeepMode) -> Option<Container> {
+    let cap = small.len()
+    if cap <= SCRATCH_LEN {
+        let scratch = [0u16; 64]
+        let len = array_filter_skewed_into(small, large, mode, mut scratch)
+        return container_from_array_slice(scratch[0..len])
+    }
+    let out = Vec.filled<u16>(cap, 0)
+    let len = {
+        let dst = out.slice_mut(0, cap)
+        array_filter_skewed_into(small, large, mode, mut dst)
+    }
+    container_from_array_prefix(move out, len)
+}
+
+/// Branchless two-pointer merge for all four `BitOp`s. Kept `@inline(always)` so each caller
+/// specializes `op` at compile time without an indirect jump inside the loop.
+@inline(always)
+@overflow(wrap)
+priv fn array_merge_into(a: [u16], b: [u16], op: BitOp, mut dst: [u16]) -> u64 {
+    let a_len = a.len()
+    let b_len = b.len()
+    let i = 0
+    let j = 0
+    let k = 0
+    while i < a_len && j < b_len {
+        let va = a[i]
+        let vb = b[j]
+        match op {
+            .And => {
+                dst[k] = va
+                k += if va == vb { 1 } else { 0 }
+            },
+            .Or => {
+                dst[k] = if va < vb { va } else { vb }
+                k += 1
+            },
+            .Xor => {
+                dst[k] = if va < vb { va } else { vb }
+                k += if va != vb { 1 } else { 0 }
+            },
+            .AndNot => {
+                dst[k] = va
+                k += if va < vb { 1 } else { 0 }
+            },
+        }
+        i += if va <= vb { 1 } else { 0 }
+        j += if va >= vb { 1 } else { 0 }
+    }
+    if !(op is .And) && i != a_len {
+        k += copy_u16_into(a[i..a_len], k, mut dst)
+    } else if (op is .Or || op is .Xor) && j != b_len {
+        k += copy_u16_into(b[j..b_len], k, mut dst)
+    }
+    k
+}
+
+@overflow(wrap)
+priv fn array_combine_via_bitset(a: [u16], b: [u16], op: BitMut) -> (Vec<u8>, u32) {
+    let bytes = Vec.filled<u8>(BITSET_BYTES, 0)
+    let card = {
+        let dst = bytes.slice_mut(0, BITSET_BYTES)
+        for v in a {
+            let idx = v.to_u64()
+            let byte_idx = idx >> 3
+            dst[byte_idx] = dst[byte_idx] | (1 << (idx & 7).to_u8())
+        }
+        bitset_edit_array_in_place(mut dst, b, a.len().to_u32(), op)
+    }
+    (move bytes, card)
+}
+
+@inline(always)
+priv fn array_merge(a: [u16], b: [u16], cap: u64, op: BitOp) -> Option<Container> {
+    if cap <= SCRATCH_LEN {
+        let scratch = [0u16; 64]
+        let len = array_merge_into(a, b, op, mut scratch)
+        return container_from_array_slice(scratch[0..len])
+    }
+    let out = Vec.filled<u16>(cap, 0)
+    let len = {
+        let dst = out.slice_mut(0, cap)
+        array_merge_into(a, b, op, mut dst)
+    }
+    container_from_array_prefix(move out, len)
+}
+
+priv fn array_and_array(a: [u16], b: [u16]) -> Option<Container> {
+    if arrays_separated(a, b) { return .None }
+    let (small, large) = arrays_ordered(a, b)
+    if is_skewed(small.len(), large.len()) {
+        return array_filter_skewed(small, large, .Present)
+    }
+    array_merge(small, large, small.len(), .And)
+}
+
+@overflow(wrap)
+priv fn array_or_array(a: [u16], b: [u16]) -> Container {
+    let sum = a.len() + b.len()
+    if sum <= ARRAY_MAX_LEN {
+        let out = Vec.filled<u16>(sum, 0)
+        let len = {
+            let dst = out.slice_mut(0, sum)
+            array_merge_into(a, b, .Or, mut dst)
+        }
+        out.truncate(len)
+        return .Array { values: move out }
+    }
+    let (bytes, card) = array_combine_via_bitset(a, b, .Set)
+    unwrap_nonempty(container_from_bitset(move bytes, card))
+}
+
+@overflow(wrap)
+priv fn array_xor_array(a: [u16], b: [u16]) -> Option<Container> {
+    let sum = a.len() + b.len()
+    if sum <= ARRAY_MAX_LEN {
+        return array_merge(a, b, sum, .Xor)
+    }
+    let (bytes, card) = array_combine_via_bitset(a, b, .Flip)
+    container_from_bitset(move bytes, card)
+}
+
+priv fn array_andnot_array(a: [u16], b: [u16]) -> Option<Container> {
+    if a.len() == 0 { return .None }
+    if arrays_separated(a, b) { return .Some(.Array { values: a.to_vec() }) }
+    if is_skewed(a.len(), b.len()) {
+        return array_filter_skewed(a, b, .Absent)
+    }
+    array_merge(a, b, a.len(), .AndNot)
+}
+
+@overflow(wrap)
+priv fn array_filter_array_owned(
+    move values: Vec<u16>,
+    other: [u16],
+    mode: KeepMode,
+) -> Option<Container> {
+    let len = values.len()
+    if len == 0 { return .None }
+    if arrays_separated(values.view_of(), other) {
+        return match mode {
+            .Present => .None,
+            .Absent => .Some(.Array { values: move values }),
+        }
+    }
+    let other_len = other.len()
+    if is_skewed(len, other_len) {
+        return array_filter_skewed(values.view_of(), other, mode)
+    }
+    if mode is .Present && is_skewed(other_len, len) {
+        return array_filter_skewed(other, values.view_of(), .Present)
+    }
+    let i = 0
+    let j = 0
+    let k = 0
+    {
+        let xs = values.slice_mut(0, len)
+        while i < len && j < other_len {
+            let va = xs[i]
+            let vb = other[j]
+            let keep = match mode {
+                .Present => va == vb,
+                .Absent => va < vb,
+            }
+            xs[k] = va
+            k += if keep { 1 } else { 0 }
+            i += if va <= vb { 1 } else { 0 }
+            j += if va >= vb { 1 } else { 0 }
+        }
+    }
+    if mode is .Absent && i < len {
+        let rem = len - i
+        values.copy_within(k, i, rem)
+        k += rem
+    }
+    container_from_array_prefix(move values, k)
+}
+
+@overflow(wrap)
+priv fn array_remove_range_owned(move values: Vec<u16>, lo: u32, hi: u32) -> Option<Container> {
+    let len = values.len()
+    let start = lower_bound_u16(values.view_of(), lo.to_u16())
+    let end = if hi == MAX_VALUE {
+        len
+    } else {
+        lower_bound_u16(values.view_of(), (hi + 1).to_u16())
+    }
+    if start == end { return container_from_array_prefix(move values, len) }
+    let tail = len - end
+    if tail > 0 { values.copy_within(start, end, tail) }
+    container_from_array_prefix(move values, start + tail)
+}
+
+@overflow(wrap)
+priv fn array_and_array_card(a: [u16], b: [u16]) -> u32 {
+    if arrays_separated(a, b) { return 0 }
+    let (small, large) = arrays_ordered(a, b)
+    let small_len = small.len()
+    let large_len = large.len()
+    let count = 0u32
+    let j = 0
+    if is_skewed(small_len, large_len) {
+        for v in small {
+            j = advance_until_u16(large, j, v)
+            if j >= large_len { break }
+            if large[j] == v {
+                count += 1
+                j += 1
+                if j >= large_len { break }
+            }
+        }
+        return count
+    }
+    let i = 0
+    while i < small_len && j < large_len {
+        let va = small[i]
+        let vb = large[j]
+        count += if va == vb { 1 } else { 0 }
+        i += if va <= vb { 1 } else { 0 }
+        j += if va >= vb { 1 } else { 0 }
+    }
+    count
+}
+
+@overflow(wrap)
+priv fn array_disjoint_array(a: [u16], b: [u16]) -> bool {
+    if arrays_separated(a, b) { return true }
+    let (small, large) = arrays_ordered(a, b)
+    let small_len = small.len()
+    let large_len = large.len()
+    let j = 0
+    if is_skewed(small_len, large_len) {
+        for v in small {
+            j = advance_until_u16(large, j, v)
+            if j >= large_len { return true }
+            if large[j] == v { return false }
+        }
+        return true
+    }
+    let i = 0
+    while i < small_len && j < large_len {
+        let va = small[i]
+        let vb = large[j]
+        if va == vb { return false }
+        i += if va < vb { 1 } else { 0 }
+        j += if vb < va { 1 } else { 0 }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn array_subset_array(a: [u16], b: [u16]) -> bool {
+    let a_len = a.len()
+    let b_len = b.len()
+    if a_len > b_len { return false }
+    if a_len == 0 { return true }
+    if a[0] < b[0] || a[a_len - 1] > b[b_len - 1] { return false }
+    let j = 0
+    if a_len * SUBSET_SKEW_FACTOR < b_len {
+        for v in a {
+            j = advance_until_u16(b, j, v)
+            if j >= b_len || b[j] != v { return false }
+            j += 1
+        }
+        return true
+    }
+    let i = 0
+    while i < a_len && j < b_len {
+        let va = a[i]
+        let vb = b[j]
+        if va < vb { return false }
+        i += if va == vb { 1 } else { 0 }
+        j += 1
+    }
+    i == a_len
+}
+
+// --- Array x Bitset kernels (branchless byte-indexed) ---
+
+@inline(always)
+@overflow(wrap)
+priv fn bitset_keep_bit(bytes: [u8], v: u16, mode: KeepMode) -> u64 {
+    let idx = v.to_u64()
+    let bit = (bytes[idx >> 3] >> (idx & 7).to_u8()) & 1
+    let kept = match mode {
+        .Present => bit,
+        .Absent => bit ^ 1,
+    }
+    kept.to_u64()
+}
+
+@overflow(wrap)
+priv fn array_filter_bitset_into(arr: [u16], bytes: [u8], mode: KeepMode, mut dst: [u16]) -> u64 {
+    assert bytes.len() >= BITSET_BYTES
+    assert dst.len() >= arr.len()
+    let k = 0
+    match mode {
+        .Present => {
+            for v in arr {
+                dst[k] = v
+                k += bitset_keep_bit(bytes, v, .Present)
+            }
+        },
+        .Absent => {
+            for v in arr {
+                dst[k] = v
+                k += bitset_keep_bit(bytes, v, .Absent)
+            }
+        },
+    }
+    k
+}
+
+priv fn array_filter_bitset(arr: [u16], bytes: [u8], mode: KeepMode) -> Option<Container> {
+    let cap = arr.len()
+    if cap == 0 { return .None }
+    if cap <= SCRATCH_LEN {
+        let scratch = [0u16; 64]
+        let len = array_filter_bitset_into(arr, bytes, mode, mut scratch)
+        return container_from_array_slice(scratch[0..len])
+    }
+    let out = Vec.filled<u16>(cap, 0)
+    let len = {
+        let dst = out.slice_mut(0, cap)
+        array_filter_bitset_into(arr, bytes, mode, mut dst)
+    }
+    container_from_array_prefix(move out, len)
+}
+
+@overflow(wrap)
+priv fn array_filter_bitset_owned(
+    move values: Vec<u16>,
+    bytes: [u8],
+    mode: KeepMode,
+) -> Option<Container> {
+    assert bytes.len() >= BITSET_BYTES
+    let len = values.len()
+    let k = 0
+    {
+        let dst = values.slice_mut(0, len)
+        match mode {
+            .Present => {
+                for i in 0..len {
+                    let v = dst[i]
+                    dst[k] = v
+                    k += bitset_keep_bit(bytes, v, .Present)
+                }
+            },
+            .Absent => {
+                for i in 0..len {
+                    let v = dst[i]
+                    dst[k] = v
+                    k += bitset_keep_bit(bytes, v, .Absent)
+                }
+            },
+        }
+    }
+    container_from_array_prefix(move values, k)
+}
+
+@overflow(wrap)
+priv fn array_and_bitset_card(arr: [u16], bytes: [u8]) -> u32 {
+    assert bytes.len() >= BITSET_BYTES
+    let count = 0
+    for v in arr {
+        count += bitset_keep_bit(bytes, v, .Present)
+    }
+    count.to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn array_all_bitset(arr: [u16], bytes: [u8], mode: KeepMode) -> bool {
+    assert bytes.len() >= BITSET_BYTES
+    for v in arr {
+        if bitset_keep_bit(bytes, v, mode) == 0 { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn bitset_edit_array_in_place(mut dst: [u8], arr: [u16], card: u32, op: BitMut) -> u32 {
+    assert dst.len() >= BITSET_BYTES
+    let count = card
+    for v in arr {
+        let idx = v.to_u64()
+        let byte_idx = idx >> 3
+        let bit = (idx & 7).to_u8()
+        let mask = 1 << bit
+        let cur = dst[byte_idx]
+        match op {
+            .Set => {
+                dst[byte_idx] = cur | mask
+                count += if (cur & mask) == 0 { 1 } else { 0 }
+            },
+            .Clear => {
+                dst[byte_idx] = cur & ~mask
+                count -= ((cur >> bit) & 1).to_u32()
+            },
+            .Flip => {
+                dst[byte_idx] = cur ^ mask
+                count = count + 1 - (((cur >> bit) & 1).to_u32() << 1)
+            },
+        }
+    }
+    count
+}
+
+@inline
+priv fn bitset_or_array_owned(move bytes: Vec<u8>, card: u32, arr: [u16]) -> Container {
+    if card == FULL_CARD { return .Bitset { card, bytes: move bytes } }
+    let new_card = {
+        let dst = bytes.slice_mut(0, BITSET_BYTES)
+        bitset_edit_array_in_place(mut dst, arr, card, .Set)
+    }
+    .Bitset { card: new_card, bytes: move bytes }
+}
+
+@inline
+priv fn bitset_apply_array_owned(
+    move bytes: Vec<u8>,
+    card: u32,
+    arr: [u16],
+    op: BitMut,
+) -> Option<Container> {
+    let new_card = {
+        let dst = bytes.slice_mut(0, BITSET_BYTES)
+        bitset_edit_array_in_place(mut dst, arr, card, op)
+    }
+    container_from_bitset(move bytes, new_card)
+}
+
+// --- Run cursor and coalescing builder ---
+
+/// Forward cursor over a sorted, disjoint packed-run slice, caching the active `[lo, hi]` bounds.
+@derive(Copy)
+priv struct RunCursor {
+    priv idx: u64,
+    priv lo: u32,
+    priv hi: u32,
+    priv alive: bool,
+}
+
+@inline
+priv fn RunCursor.new(runs: [u32]) -> RunCursor {
+    if runs.len() == 0 { return RunCursor { idx: 0, lo: 0, hi: 0, alive: false } }
+    let first = runs[0]
+    RunCursor { idx: 0, lo: run_start(first), hi: run_end(first), alive: true }
+}
+
+@inline
+@overflow(wrap)
+priv fn RunCursor.step(mut cur: RunCursor, runs: [u32]) {
+    let next = cur.idx + 1
+    cur.idx = next
+    if next < runs.len() {
+        let r = runs[next]
+        cur.lo = run_start(r)
+        cur.hi = run_end(r)
+    } else {
+        cur.alive = false
+    }
+}
+
+/// Advances to the first run with `end >= target`; returns `false` if already or now exhausted.
+@inline(always)
+@overflow(wrap)
+priv fn RunCursor.seek(mut cur: RunCursor, runs: [u32], target: u32) -> bool {
+    if !cur.alive { return false }
+    if cur.hi < target {
+        let next = advance_until_run_end(runs, cur.idx + 1, target)
+        cur.idx = next
+        if next >= runs.len() {
+            cur.alive = false
+            return false
+        }
+        let r = runs[next]
+        cur.lo = run_start(r)
+        cur.hi = run_end(r)
+    }
+    true
+}
+
+/// Accumulates packed runs into an unzeroed `Vec<u32>` while holding the single open interval and
+/// exact cardinality in scalar fields so sweep loops keep them in registers with zero `memset`.
+priv struct RunBuilder {
+    priv runs: Vec<u32>,
+    priv start: u32,
+    priv end: u32,
+    priv card: u32,
+    priv open: bool,
+}
+
+@inline(always)
+priv fn RunBuilder.new(cap: u64) -> RunBuilder {
+    RunBuilder {
+        runs: Vec.with_capacity<u32>(cap),
+        start: 0,
+        end: 0,
+        card: 0,
+        open: false,
+    }
+}
+
+/// Emits an already-disjoint, non-adjacent inclusive run `[start, end]` without coalescing.
+@inline(always)
+@overflow(wrap)
+priv fn RunBuilder.push_raw(mut b: RunBuilder, start: u32, end: u32) {
+    let len_m1 = end - start
+    b.card += len_m1 + 1
+    b.runs.push(run_pack(start, len_m1))
+}
+
+/// Appends `[start, end]` in non-decreasing `start` order, coalescing touching or overlapping runs.
+@inline(always)
+@overflow(wrap)
+priv fn RunBuilder.push(mut b: RunBuilder, start: u32, end: u32) {
+    if !b.open {
+        b.start = start
+        b.end = end
+        b.open = true
+        return
+    }
+    if start <= b.end + 1 {
+        b.end = if end > b.end { end } else { b.end }
+        return
+    }
+    let prev_start = b.start
+    let prev_end = b.end
+    b.start = start
+    b.end = end
+    b.push_raw(prev_start, prev_end)
+}
+
+@inline
+priv fn RunBuilder.push_tail(mut b: RunBuilder, runs: [u32], from: u64) {
+    for k in from..runs.len() {
+        let r = runs[k]
+        b.push(run_start(r), run_end(r))
+    }
+}
+
+@inline
+priv fn RunBuilder.drain_cursor(mut b: RunBuilder, mut cur: RunCursor, runs: [u32]) {
+    while cur.alive {
+        b.push(cur.lo, cur.hi)
+        cur.step(runs)
+    }
+}
+
+@inline
+priv fn RunBuilder.drain_array(mut b: RunBuilder, arr: [u16], from: u64) {
+    for k in from..arr.len() {
+        let v = arr[k].to_u32()
+        b.push(v, v)
+    }
+}
+
+@inline(always)
+priv fn RunBuilder.finish(move b: RunBuilder) -> Option<Container> {
+    if b.open {
+        let start = b.start
+        let end = b.end
+        b.push_raw(start, end)
+    }
+    container_from_runs_card(move b.runs, b.card)
+}
+
+// --- Run x Run kernels ---
+
+@inline
+priv fn runs_disjoint_bounds(a: [u32], b: [u32]) -> bool {
+    let a_len = a.len()
+    let b_len = b.len()
+    a_len == 0 || b_len == 0 || run_end(a[a_len - 1]) < run_start(b[0])
+        || run_end(b[b_len - 1]) < run_start(a[0])
+}
+
+@inline(always)
+priv fn next_run_overlap(
+    mut left: RunCursor,
+    a: [u32],
+    mut right: RunCursor,
+    b: [u32],
+) -> Option<(u32, u32)> {
+    while left.alive && right.alive {
+        if left.hi < right.lo {
+            left.step(a)
+        } else if right.hi < left.lo {
+            right.step(b)
+        } else {
+            let lo = if left.lo > right.lo { left.lo } else { right.lo }
+            let hi = if left.hi < right.hi { left.hi } else { right.hi }
+            if left.hi < right.hi {
+                left.step(a)
+            } else if right.hi < left.hi {
+                right.step(b)
+            } else {
+                left.step(a)
+                right.step(b)
+            }
+            return .Some((lo, hi))
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn run_and_run(a: [u32], b: [u32]) -> Option<Container> {
+    if runs_disjoint_bounds(a, b) { return .None }
+    if is_full_run(a) { return .Some(.Run { runs: b.to_vec() }) }
+    if is_full_run(b) { return .Some(.Run { runs: a.to_vec() }) }
+    let out = RunBuilder.new(a.len() + b.len())
+    let left = RunCursor.new(a)
+    let right = RunCursor.new(b)
+    while next_run_overlap(mut left, a, mut right, b) is .Some((lo, hi)) {
+        out.push_raw(lo, hi)
+    }
+    out.finish()
+}
+
+@overflow(wrap)
+priv fn run_or_run(a: [u32], b: [u32]) -> Container {
+    if is_full_run(a) || is_full_run(b) { return container_full() }
+    let a_len = a.len()
+    let b_len = b.len()
+    let out = RunBuilder.new(a_len + b_len)
+    let i = 0
+    let j = 0
+    while i < a_len && j < b_len {
+        let ra = a[i]
+        let rb = b[j]
+        let sa = run_start(ra)
+        let sb = run_start(rb)
+        if sa <= sb {
+            out.push(sa, run_end(ra))
+            i += 1
+        } else {
+            out.push(sb, run_end(rb))
+            j += 1
+        }
+    }
+    out.push_tail(a, i)
+    out.push_tail(b, j)
+    unwrap_nonempty(out.finish())
+}
+
+@overflow(wrap)
+priv fn run_andnot_run(a: [u32], b: [u32]) -> Option<Container> {
+    if a.len() == 0 || is_full_run(b) { return .None }
+    if runs_disjoint_bounds(a, b) { return container_from_runs_efficient(a.to_vec()) }
+    let b_len = b.len()
+    let out = RunBuilder.new(a.len() + b_len)
+    let j = 0
+    for ra in a {
+        let lo = run_start(ra)
+        let hi = run_end(ra)
+        while j < b_len && run_end(b[j]) < lo { j += 1 }
+        while j < b_len {
+            let rb = b[j]
+            let b_lo = run_start(rb)
+            if b_lo > hi { break }
+            if b_lo > lo { out.push_raw(lo, b_lo - 1) }
+            let b_hi = run_end(rb)
+            lo = b_hi + 1
+            if b_hi >= hi { break }
+            j += 1
+        }
+        if lo <= hi { out.push_raw(lo, hi) }
+    }
+    out.finish()
+}
+
+@overflow(wrap)
+priv fn run_xor_run(a: [u32], b: [u32]) -> Option<Container> {
+    let out = RunBuilder.new(a.len() + b.len())
+    let left = RunCursor.new(a)
+    let right = RunCursor.new(b)
+    while left.alive && right.alive {
+        if left.hi < right.lo {
+            out.push(left.lo, left.hi)
+            left.step(a)
+        } else if right.hi < left.lo {
+            out.push(right.lo, right.hi)
+            right.step(b)
+        } else {
+            if left.lo < right.lo {
+                out.push(left.lo, right.lo - 1)
+            } else if right.lo < left.lo {
+                out.push(right.lo, left.lo - 1)
+            }
+            if left.hi == right.hi {
+                left.step(a)
+                right.step(b)
+            } else if left.hi < right.hi {
+                right.lo = left.hi + 1
+                left.step(a)
+            } else {
+                left.lo = right.hi + 1
+                right.step(b)
+            }
+        }
+    }
+    out.drain_cursor(mut left, a)
+    out.drain_cursor(mut right, b)
+    out.finish()
+}
+
+@overflow(wrap)
+priv fn run_and_run_card(a: [u32], b: [u32]) -> u32 {
+    if runs_disjoint_bounds(a, b) { return 0 }
+    let left = RunCursor.new(a)
+    let right = RunCursor.new(b)
+    let count = 0
+    while next_run_overlap(mut left, a, mut right, b) is .Some((lo, hi)) {
+        count += hi - lo + 1
+    }
+    count
+}
+
+@overflow(wrap)
+priv fn run_disjoint_run(a: [u32], b: [u32]) -> bool {
+    if runs_disjoint_bounds(a, b) { return true }
+    let a_len = a.len()
+    let b_len = b.len()
+    let i = 0
+    let j = 0
+    while i < a_len && j < b_len {
+        let ra = a[i]
+        let rb = b[j]
+        let ea = run_end(ra)
+        let eb = run_end(rb)
+        if run_start(ra) <= eb && run_start(rb) <= ea { return false }
+        if ea < eb { i += 1 } else { j += 1 }
+    }
+    true
+}
+
+priv fn run_subset_run(a: [u32], b: [u32]) -> bool {
+    let b_len = b.len()
+    let j = 0
+    for ra in a {
+        let sa = run_start(ra)
+        let ea = run_end(ra)
+        j = advance_until_run_end(b, j, sa)
+        if j >= b_len || run_start(b[j]) > sa || run_end(b[j]) < ea { return false }
+    }
+    true
+}
+
+// --- Array x Run kernels ---
+
+@overflow(wrap)
+priv fn array_filter_run(arr: [u16], runs: [u32], mode: KeepMode) -> Option<Container> {
+    let arr_len = arr.len()
+    if arr_len == 0 { return .None }
+    if runs.len() == 0 {
+        return match mode {
+            .Present => .None,
+            .Absent => .Some(.Array { values: arr.to_vec() }),
+        }
+    }
+    if is_full_run(runs) {
+        return match mode {
+            .Present => .Some(.Array { values: arr.to_vec() }),
+            .Absent => .None,
+        }
+    }
+    let out = Vec.with_capacity<u16>(arr_len)
+    let cur = RunCursor.new(runs)
+    for i in 0..arr_len {
+        let raw = arr[i]
+        let v = raw.to_u32()
+        if !cur.seek(runs, v) {
+            if mode is .Absent {
+                for k in i..arr_len { out.push(arr[k]) }
+            }
+            break
+        }
+        let inside = v >= cur.lo
+        let keep = match mode {
+            .Present => inside,
+            .Absent => !inside,
+        }
+        if keep { out.push(raw) }
+    }
+    if out.len() == 0 { .None } else { .Some(.Array { values: move out }) }
+}
+
+@overflow(wrap)
+priv fn array_filter_run_owned(
+    move values: Vec<u16>,
+    runs: [u32],
+    mode: KeepMode,
+) -> Option<Container> {
+    let len = values.len()
+    if len == 0 { return .None }
+    if runs.len() == 0 {
+        return match mode {
+            .Present => .None,
+            .Absent => .Some(.Array { values: move values }),
+        }
+    }
+    if is_full_run(runs) {
+        return match mode {
+            .Present => .Some(.Array { values: move values }),
+            .Absent => .None,
+        }
+    }
+    let k = 0
+    let tail_from = len
+    {
+        let xs = values.slice_mut(0, len)
+        let cur = RunCursor.new(runs)
+        for i in 0..len {
+            let raw = xs[i]
+            let v = raw.to_u32()
+            if !cur.seek(runs, v) {
+                if mode is .Absent { tail_from = i }
+                break
+            }
+            let inside = v >= cur.lo
+            let keep = match mode {
+                .Present => inside,
+                .Absent => !inside,
+            }
+            xs[k] = raw
+            k += if keep { 1 } else { 0 }
+        }
+    }
+    if tail_from < len {
+        let rem = len - tail_from
+        values.copy_within(k, tail_from, rem)
+        k += rem
+    }
+    container_from_array_prefix(move values, k)
+}
+
+@overflow(wrap)
+priv fn array_and_run_card(arr: [u16], runs: [u32]) -> u32 {
+    if arr.len() == 0 || runs.len() == 0 { return 0 }
+    if is_full_run(runs) { return arr.len().to_u32() }
+    let cur = RunCursor.new(runs)
+    let count = 0
+    for raw in arr {
+        let v = raw.to_u32()
+        if !cur.seek(runs, v) { break }
+        count += if v >= cur.lo { 1 } else { 0 }
+    }
+    count
+}
+
+@inline
+priv fn array_all_run(arr: [u16], runs: [u32], mode: KeepMode) -> bool {
+    if arr.len() == 0 { return true }
+    if runs.len() == 0 { return mode is .Absent }
+    if is_full_run(runs) { return mode is .Present }
+    let cur = RunCursor.new(runs)
+    for raw in arr {
+        let v = raw.to_u32()
+        if !cur.seek(runs, v) { return mode is .Absent }
+        let inside = v >= cur.lo
+        let ok = match mode {
+            .Present => inside,
+            .Absent => !inside,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn run_subset_array(runs: [u32], arr: [u16]) -> bool {
+    let arr_len = arr.len()
+    if runs.len() > arr_len || runs_cardinality(runs).to_u64() > arr_len { return false }
+    let pos = 0
+    for r in runs {
+        let start = run_start(r)
+        let end = run_end(r)
+        let len = (end - start + 1).to_u64()
+        pos = advance_until_u16(arr, pos, start.to_u16())
+        if pos + len > arr_len { return false }
+        if arr[pos].to_u32() != start || arr[pos + len - 1].to_u32() != end { return false }
+        pos += len
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn is_contiguous_array(arr: [u16]) -> bool {
+    let len = arr.len()
+    len > 0 && (arr[len - 1] - arr[0]).to_u64() + 1 == len
+}
+
+@overflow(wrap)
+priv fn run_andnot_array(runs: [u32], arr: [u16]) -> Option<Container> {
+    let run_len = runs.len()
+    if run_len == 0 { return .None }
+    let arr_len = arr.len()
+    if arr_len == 0 || arr[arr_len - 1].to_u32() < run_start(runs[0])
+        || arr[0].to_u32() > run_end(runs[run_len - 1]) {
+        return container_from_runs_efficient(runs.to_vec())
+    }
+    if is_contiguous_array(arr) {
+        let single = [run_from_bounds(arr[0].to_u32(), arr[arr_len - 1].to_u32())]
+        return run_andnot_run(runs, single)
+    }
+    let out = RunBuilder.new(run_len + 4)
+    let j = 0
+    for r in runs {
+        let lo = run_start(r)
+        let hi = run_end(r)
+        j = advance_until_u16(arr, j, lo.to_u16())
+        while j < arr_len {
+            let v = arr[j].to_u32()
+            if v > hi { break }
+            if v > lo { out.push_raw(lo, v - 1) }
+            lo = v + 1
+            j += 1
+            if v == hi { break }
+        }
+        if lo <= hi { out.push_raw(lo, hi) }
+    }
+    out.finish()
+}
+
+@overflow(wrap)
+priv fn run_or_array(runs: [u32], arr: [u16]) -> Container {
+    if is_full_run(runs) { return container_full() }
+    let run_len = runs.len()
+    let arr_len = arr.len()
+    if is_contiguous_array(arr) {
+        let single = [run_from_bounds(arr[0].to_u32(), arr[arr_len - 1].to_u32())]
+        return run_or_run(runs, single)
+    }
+    let out = RunBuilder.new(run_len + arr_len)
+    let i = 0
+    let j = 0
+    while i < run_len && j < arr_len {
+        let r = runs[i]
+        let start = run_start(r)
+        let v = arr[j].to_u32()
+        if start <= v {
+            out.push(start, run_end(r))
+            i += 1
+        } else {
+            out.push(v, v)
+            j += 1
+        }
+    }
+    out.push_tail(runs, i)
+    out.drain_array(arr, j)
+    unwrap_nonempty(out.finish())
+}
+
+@overflow(wrap)
+priv fn run_xor_array(runs: [u32], arr: [u16]) -> Option<Container> {
+    let arr_len = arr.len()
+    if is_contiguous_array(arr) {
+        let single = [run_from_bounds(arr[0].to_u32(), arr[arr_len - 1].to_u32())]
+        return run_xor_run(runs, single)
+    }
+    let out = RunBuilder.new(runs.len() + array_count_runs(arr))
+    let j = 0
+    for r in runs {
+        let lo = run_start(r)
+        let hi = run_end(r)
+        while j < arr_len {
+            let v = arr[j].to_u32()
+            if v >= lo { break }
+            out.push(v, v)
+            j += 1
+        }
+        while j < arr_len {
+            let v = arr[j].to_u32()
+            if v > hi { break }
+            if v > lo { out.push(lo, v - 1) }
+            lo = v + 1
+            j += 1
+            if v == hi { break }
+        }
+        if lo <= hi { out.push(lo, hi) }
+    }
+    out.drain_array(arr, j)
+    out.finish()
+}
+
+// --- Run x Bitset and 64-bit word-span kernels ---
+
+@derive(Copy)
+priv struct WordSpan {
+    priv first: u64,
+    priv last: u64,
+    priv first_mask: u64,
+    priv last_mask: u64,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn WordSpan.from_bounds(lo: u32, hi: u32) -> WordSpan {
+    assert lo <= hi
+    assert hi <= MAX_VALUE
+    WordSpan {
+        first: (lo >> 6).to_u64(),
+        last: (hi >> 6).to_u64(),
+        first_mask: ALL_ONES << (lo & 63).to_u64(),
+        last_mask: ALL_ONES >> (63 - (hi & 63)).to_u64(),
+    }
+}
+
+@inline(always)
+priv fn mode_flip_mask(mode: KeepMode) -> u64 {
+    match mode {
+        .Present => 0,
+        .Absent => ALL_ONES,
+    }
+}
+
+@inline(always)
+priv fn edit_word_in_place(mut bytes: [u8], at: u64, mask: u64, op: BitMut) -> u64 {
+    let before = std.bytes.load_u64_le(bytes, at)
+    let after = match op {
+        .Set => before | mask,
+        .Clear => before & ~mask,
+        .Flip => before ^ mask,
+    }
+    std.bytes.store_u64_le_slice(mut bytes, at, after)
+    (before & mask).popcount()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn apply_range_card_delta(card: u32, span_len: u32, had: u32, op: BitMut) -> u32 {
+    match op {
+        .Set => card + (span_len - had),
+        .Clear => card - had,
+        .Flip => (card - had) + (span_len - had),
+    }
+}
+
+/// Applies `op` across inclusive `[lo, hi]` and returns how many bits in the range were set before.
+@inline(always)
+@overflow(wrap)
+priv fn bitset_edit_range_had_in_place(mut bytes: [u8], lo: u32, hi: u32, op: BitMut) -> u64 {
+    let span = WordSpan.from_bounds(lo, hi)
+    assert span.last < BITSET_WORDS
+    if span.first == span.last {
+        return edit_word_in_place(mut bytes, span.first << 3, span.first_mask & span.last_mask, op)
+    }
+    let seen = edit_word_in_place(mut bytes, span.first << 3, span.first_mask, op)
+    let wi = span.first + 1
+    while wi < span.last {
+        seen += edit_word_in_place(mut bytes, wi << 3, ALL_ONES, op)
+        wi += 1
+    }
+    seen + edit_word_in_place(mut bytes, span.last << 3, span.last_mask, op)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bitset_edit_runs_op_in_place(mut bytes: [u8], runs: [u32], card: u32, op: BitMut) -> u32 {
+    let total_had = 0
+    let total_len = 0
+    for r in runs {
+        let lo = run_start(r)
+        let hi = run_end(r)
+        total_had += bitset_edit_range_had_in_place(mut bytes, lo, hi, op)
+        total_len += hi - lo + 1
+    }
+    apply_range_card_delta(card, total_len, total_had.to_u32(), op)
+}
+
+/// Applies `op` across disjoint sorted `runs` in one pass and returns the updated cardinality.
+/// Dispatches `op` once outside the loop so each arm folds with a single shared copy in `.text`.
+priv fn bitset_edit_runs_in_place(mut bytes: [u8], runs: [u32], card: u32, op: BitMut) -> u32 {
+    assert bytes.len() >= BITSET_BYTES
+    match op {
+        .Set => bitset_edit_runs_op_in_place(mut bytes, runs, card, .Set),
+        .Clear => bitset_edit_runs_op_in_place(mut bytes, runs, card, .Clear),
+        .Flip => bitset_edit_runs_op_in_place(mut bytes, runs, card, .Flip),
+    }
+}
+
+/// Applies `op` across inclusive `[lo, hi]` in one pass and returns the updated exact cardinality.
+@inline
+priv fn bitset_edit_range_in_place(
+    mut bytes: [u8],
+    lo: u32,
+    hi: u32,
+    card: u32,
+    op: BitMut,
+) -> u32 {
+    assert lo <= hi
+    assert hi <= MAX_VALUE
+    let single = [run_from_bounds(lo, hi)]
+    bitset_edit_runs_in_place(mut bytes, single, card, op)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn or_masked_word_into(
+    bytes: [u8],
+    word_idx: u64,
+    mask: u64,
+    flip: u64,
+    mut dst: [u8],
+) -> u64 {
+    let at = word_idx << 3
+    let piece = (std.bytes.load_u64_le(bytes, at) ^ flip) & mask
+    std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(dst, at) | piece)
+    piece.popcount()
+}
+
+@overflow(wrap)
+priv fn run_mask_bitset_into(runs: [u32], bytes: [u8], mode: KeepMode, mut dst: [u8]) -> u32 {
+    assert bytes.len() >= BITSET_BYTES
+    assert dst.len() >= BITSET_BYTES
+    let flip = mode_flip_mask(mode)
+    let card = 0
+    for r in runs {
+        let span = WordSpan.from_bounds(run_start(r), run_end(r))
+        assert span.last < BITSET_WORDS
+        if span.first == span.last {
+            let mask = span.first_mask & span.last_mask
+            card += or_masked_word_into(bytes, span.first, mask, flip, mut dst)
+        } else {
+            card += or_masked_word_into(bytes, span.first, span.first_mask, flip, mut dst)
+            let wi = span.first + 1
+            while wi < span.last {
+                let at = wi << 3
+                let word = std.bytes.load_u64_le(bytes, at) ^ flip
+                std.bytes.store_u64_le_slice(mut dst, at, word)
+                card += word.popcount()
+                wi += 1
+            }
+            card += or_masked_word_into(bytes, span.last, span.last_mask, flip, mut dst)
+        }
+    }
+    card.to_u32()
+}
+
+@overflow(wrap)
+priv fn run_extract_bitset(
+    runs: [u32],
+    bytes: [u8],
+    cap: u64,
+    mode: KeepMode,
+) -> Option<Container> {
+    assert bytes.len() >= BITSET_BYTES
+    let flip = mode_flip_mask(mode)
+    let out = Vec.with_capacity<u16>(cap)
+    for r in runs {
+        let span = WordSpan.from_bounds(run_start(r), run_end(r))
+        assert span.last < BITSET_WORDS
+        for wi in span.first..=span.last {
+            let word = std.bytes.load_u64_le(bytes, wi << 3) ^ flip
+            if wi == span.first { word = word & span.first_mask }
+            if wi == span.last { word = word & span.last_mask }
+            let base = wi << 6
+            while word != 0 {
+                out.push((base | word.trailing_zeros()).to_u16())
+                word = word.clear_lowest()
+            }
+        }
+    }
+    if out.len() == 0 { .None } else { .Some(.Array { values: move out }) }
+}
+
+@overflow(wrap)
+priv fn run_filter_bitset(
+    runs: [u32],
+    bytes: [u8],
+    bcard: u32,
+    mode: KeepMode,
+) -> Option<Container> {
+    if is_full_run(runs) {
+        if mode is .Present {
+            return .Some(.Bitset { card: bcard, bytes: bytes[0..BITSET_BYTES].to_vec() })
+        }
+        let rem = FULL_CARD - bcard
+        if rem == 0 { return .None }
+        if rem.to_u64() <= ARRAY_MAX_LEN {
+            return run_extract_bitset(runs, bytes, rem.to_u64(), .Absent)
+        }
+        return .Some(.Bitset { card: rem, bytes: bitset_invert_bytes(bytes) })
+    }
+    let rcard = runs_cardinality(runs).to_u64()
+    if rcard == 0 { return .None }
+    if rcard <= ARRAY_MAX_LEN {
+        let hit = run_and_bitset_card(runs, bytes, bcard).to_u64()
+        let card = match mode {
+            .Present => hit,
+            .Absent => rcard - hit,
+        }
+        if card == 0 { return .None }
+        return run_extract_bitset(runs, bytes, card, mode)
+    }
+    let out = Vec.filled<u8>(BITSET_BYTES, 0)
+    let card = {
+        let dst = out.slice_mut(0, BITSET_BYTES)
+        run_mask_bitset_into(runs, bytes, mode, mut dst)
+    }
+    container_from_bitset(move out, card)
+}
+
+@overflow(wrap)
+priv fn run_and_bitset_card(runs: [u32], bytes: [u8], bcard: u32) -> u32 {
+    if is_full_run(runs) { return bcard }
+    let total = 0
+    for r in runs {
+        total += bitset_bytes_range_card(bytes, run_start(r), run_end(r))
+    }
+    total
+}
+
+@inline
+priv fn run_all_bitset(runs: [u32], bytes: [u8], bcard: u32, mode: KeepMode) -> bool {
+    if is_full_run(runs) {
+        return match mode {
+            .Present => bcard == FULL_CARD,
+            .Absent => bcard == 0,
+        }
+    }
+    for r in runs {
+        let lo = run_start(r)
+        let hi = run_end(r)
+        let ok = match mode {
+            .Present => bitset_bytes_contains_range(bytes, lo, hi),
+            .Absent => !bitset_bytes_intersects_range(bytes, lo, hi),
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn bitset_subset_run(bytes: [u8], card: u32, runs: [u32]) -> bool {
+    if is_full_run(runs) { return true }
+    card <= runs_cardinality(runs) && run_and_bitset_card(runs, bytes, card) == card
+}
+
+priv fn bitset_or_run_owned(move bytes: Vec<u8>, card: u32, runs: [u32]) -> Container {
+    if card == FULL_CARD || is_full_run(runs) { return container_full() }
+    let new_card = {
+        let dst = bytes.slice_mut(0, BITSET_BYTES)
+        bitset_edit_runs_in_place(mut dst, runs, card, .Set)
+    }
+    if new_card == FULL_CARD {
+        container_full()
+    } else {
+        .Bitset { card: new_card, bytes: move bytes }
+    }
+}
+
+@inline
+priv fn bitset_or_run(bytes: [u8], card: u32, runs: [u32]) -> Container {
+    if card == FULL_CARD || is_full_run(runs) { return container_full() }
+    bitset_or_run_owned(bytes.to_vec(), card, runs)
+}
+
+@overflow(wrap)
+priv fn bitset_apply_runs_owned(
+    move bytes: Vec<u8>,
+    card: u32,
+    runs: [u32],
+    op: BitMut,
+) -> Option<Container> {
+    if is_full_run(runs) {
+        if op is .Clear { return .None }
+        if op is .Flip {
+            let rem = FULL_CARD - card
+            if rem == 0 { return .None }
+            {
+                let dst = bytes.slice_mut(0, BITSET_BYTES)
+                bitset_invert_in_place(mut dst)
+            }
+            return container_from_bitset(move bytes, rem)
+        }
+    }
+    let new_card = {
+        let dst = bytes.slice_mut(0, BITSET_BYTES)
+        bitset_edit_runs_in_place(mut dst, runs, card, op)
+    }
+    container_from_bitset(move bytes, new_card)
+}
+
+@inline
+priv fn bitset_apply_range_owned(
+    move bytes: Vec<u8>,
+    card: u32,
+    lo: u32,
+    hi: u32,
+    op: BitMut,
+) -> Option<Container> {
+    let new_card = {
+        let dst = bytes.slice_mut(0, BITSET_BYTES)
+        bitset_edit_range_in_place(mut dst, lo, hi, card, op)
+    }
+    container_from_bitset(move bytes, new_card)
+}
+
+// --- Dispatch across all 3x3 container combinations ---
+
+priv fn container_and(a: Container, b: Container) -> Option<Container> {
+    match a {
+        .Array { values: a_vals } => match b {
+            .Array { values: b_vals } => array_and_array(a_vals.view_of(), b_vals.view_of()),
+            .Bitset { bytes, .. } => {
+                array_filter_bitset(a_vals.view_of(), bytes.view_of(), .Present)
+            },
+            .Run { runs } => array_filter_run(a_vals.view_of(), runs.view_of(), .Present),
+        },
+        .Bitset { card, bytes: a_bytes } => match b {
+            .Array { values } => array_filter_bitset(values.view_of(), a_bytes.view_of(), .Present),
+            .Bitset { bytes: b_bytes, .. } => {
+                bitset_apply_new(a_bytes.view_of(), b_bytes.view_of(), .And)
+            },
+            .Run { runs } => run_filter_bitset(runs.view_of(), a_bytes.view_of(), card, .Present),
+        },
+        .Run { runs: a_runs } => match b {
+            .Array { values } => array_filter_run(values.view_of(), a_runs.view_of(), .Present),
+            .Bitset { card, bytes } => {
+                run_filter_bitset(a_runs.view_of(), bytes.view_of(), card, .Present)
+            },
+            .Run { runs: b_runs } => run_and_run(a_runs.view_of(), b_runs.view_of()),
+        },
+    }
+}
+
+priv fn container_or(a: Container, b: Container) -> Container {
+    match a {
+        .Array { values: a_vals } => match b {
+            .Array { values: b_vals } => array_or_array(a_vals.view_of(), b_vals.view_of()),
+            .Bitset { card, bytes } => bitset_or_array_owned(bytes.clone(), card, a_vals.view_of()),
+            .Run { runs } => run_or_array(runs.view_of(), a_vals.view_of()),
+        },
+        .Bitset { card: a_card, bytes: a_bytes } => match b {
+            .Array { values } => bitset_or_array_owned(a_bytes.clone(), a_card, values.view_of()),
+            .Bitset { card: b_card, bytes: b_bytes } => {
+                if a_card == FULL_CARD {
+                    .Bitset { card: a_card, bytes: a_bytes.clone() }
+                } else if b_card == FULL_CARD {
+                    .Bitset { card: b_card, bytes: b_bytes.clone() }
+                } else {
+                    bitset_or_bitset(a_bytes.view_of(), b_bytes.view_of())
+                }
+            },
+            .Run { runs } => bitset_or_run(a_bytes.view_of(), a_card, runs.view_of()),
+        },
+        .Run { runs: a_runs } => match b {
+            .Array { values } => run_or_array(a_runs.view_of(), values.view_of()),
+            .Bitset { card, bytes } => bitset_or_run(bytes.view_of(), card, a_runs.view_of()),
+            .Run { runs: b_runs } => run_or_run(a_runs.view_of(), b_runs.view_of()),
+        },
+    }
+}
+
+priv fn container_xor(a: Container, b: Container) -> Option<Container> {
+    match a {
+        .Array { values: a_vals } => match b {
+            .Array { values: b_vals } => array_xor_array(a_vals.view_of(), b_vals.view_of()),
+            .Bitset { card, bytes } => {
+                bitset_apply_array_owned(bytes.clone(), card, a_vals.view_of(), .Flip)
+            },
+            .Run { runs } => run_xor_array(runs.view_of(), a_vals.view_of()),
+        },
+        .Bitset { card, bytes: a_bytes } => match b {
+            .Array { values } => {
+                bitset_apply_array_owned(a_bytes.clone(), card, values.view_of(), .Flip)
+            },
+            .Bitset { bytes: b_bytes, .. } => {
+                bitset_apply_new(a_bytes.view_of(), b_bytes.view_of(), .Xor)
+            },
+            .Run { runs } => bitset_apply_runs_owned(a_bytes.clone(), card, runs.view_of(), .Flip),
+        },
+        .Run { runs: a_runs } => match b {
+            .Array { values } => run_xor_array(a_runs.view_of(), values.view_of()),
+            .Bitset { card, bytes } => {
+                bitset_apply_runs_owned(bytes.clone(), card, a_runs.view_of(), .Flip)
+            },
+            .Run { runs: b_runs } => run_xor_run(a_runs.view_of(), b_runs.view_of()),
+        },
+    }
+}
+
+priv fn container_andnot(a: Container, b: Container) -> Option<Container> {
+    match a {
+        .Array { values: a_vals } => match b {
+            .Array { values: b_vals } => array_andnot_array(a_vals.view_of(), b_vals.view_of()),
+            .Bitset { bytes, .. } => {
+                array_filter_bitset(a_vals.view_of(), bytes.view_of(), .Absent)
+            },
+            .Run { runs } => array_filter_run(a_vals.view_of(), runs.view_of(), .Absent),
+        },
+        .Bitset { card, bytes: a_bytes } => match b {
+            .Array { values } => {
+                bitset_apply_array_owned(a_bytes.clone(), card, values.view_of(), .Clear)
+            },
+            .Bitset { bytes: b_bytes, .. } => {
+                bitset_apply_new(a_bytes.view_of(), b_bytes.view_of(), .AndNot)
+            },
+            .Run { runs } => {
+                let run_view = runs.view_of()
+                if is_full_run(run_view) {
+                    .None
+                } else {
+                    bitset_apply_runs_owned(a_bytes.clone(), card, run_view, .Clear)
+                }
+            },
+        },
+        .Run { runs: a_runs } => match b {
+            .Array { values } => run_andnot_array(a_runs.view_of(), values.view_of()),
+            .Bitset { card, bytes } => {
+                run_filter_bitset(a_runs.view_of(), bytes.view_of(), card, .Absent)
+            },
+            .Run { runs: b_runs } => run_andnot_run(a_runs.view_of(), b_runs.view_of()),
+        },
+    }
+}
+
+/// Zero-allocation exact cardinality of `a ∩ b`.
+priv fn container_and_card(a: Container, b: Container) -> u32 {
+    match a {
+        .Array { values: a_vals } => match b {
+            .Array { values: b_vals } => array_and_array_card(a_vals.view_of(), b_vals.view_of()),
+            .Bitset { bytes, .. } => array_and_bitset_card(a_vals.view_of(), bytes.view_of()),
+            .Run { runs } => array_and_run_card(a_vals.view_of(), runs.view_of()),
+        },
+        .Bitset { card: a_card, bytes: a_bytes } => match b {
+            .Array { values } => array_and_bitset_card(values.view_of(), a_bytes.view_of()),
+            .Bitset { card: b_card, bytes: b_bytes } => {
+                if a_card == FULL_CARD {
+                    b_card
+                } else if b_card == FULL_CARD {
+                    a_card
+                } else {
+                    bitset_and_bitset_card(a_bytes.view_of(), b_bytes.view_of())
+                }
+            },
+            .Run { runs } => run_and_bitset_card(runs.view_of(), a_bytes.view_of(), a_card),
+        },
+        .Run { runs: a_runs } => match b {
+            .Array { values } => array_and_run_card(values.view_of(), a_runs.view_of()),
+            .Bitset { card, bytes } => run_and_bitset_card(a_runs.view_of(), bytes.view_of(), card),
+            .Run { runs: b_runs } => run_and_run_card(a_runs.view_of(), b_runs.view_of()),
+        },
+    }
+}
+
+/// Zero-allocation disjointness test (`a ∩ b == ∅`).
+priv fn container_disjoint(a: Container, b: Container) -> bool {
+    match a {
+        .Array { values: a_vals } => match b {
+            .Array { values: b_vals } => array_disjoint_array(a_vals.view_of(), b_vals.view_of()),
+            .Bitset { bytes, .. } => array_all_bitset(a_vals.view_of(), bytes.view_of(), .Absent),
+            .Run { runs } => array_all_run(a_vals.view_of(), runs.view_of(), .Absent),
+        },
+        .Bitset { card: a_card, bytes: a_bytes } => match b {
+            .Array { values } => array_all_bitset(values.view_of(), a_bytes.view_of(), .Absent),
+            .Bitset { card: b_card, bytes: b_bytes } => {
+                a_card.to_u64() + b_card.to_u64() <= FULL_CARD.to_u64()
+                    && bitset_test(a_bytes.view_of(), b_bytes.view_of(), .Disjoint)
+            },
+            .Run { runs } => run_all_bitset(runs.view_of(), a_bytes.view_of(), a_card, .Absent),
+        },
+        .Run { runs: a_runs } => match b {
+            .Array { values } => array_all_run(values.view_of(), a_runs.view_of(), .Absent),
+            .Bitset { card, bytes } => {
+                run_all_bitset(a_runs.view_of(), bytes.view_of(), card, .Absent)
+            },
+            .Run { runs: b_runs } => run_disjoint_run(a_runs.view_of(), b_runs.view_of()),
+        },
+    }
+}
+
+/// Zero-allocation subset test (`a ⊆ b`).
+priv fn container_subset(a: Container, b: Container) -> bool {
+    match a {
+        .Array { values: a_vals } => match b {
+            .Array { values: b_vals } => array_subset_array(a_vals.view_of(), b_vals.view_of()),
+            .Bitset { bytes, .. } => array_all_bitset(a_vals.view_of(), bytes.view_of(), .Present),
+            .Run { runs } => array_all_run(a_vals.view_of(), runs.view_of(), .Present),
+        },
+        .Bitset { card: a_card, bytes: a_bytes } => match b {
+            .Array => false,
+            .Bitset { card: b_card, bytes: b_bytes } => {
+                a_card <= b_card && bitset_test(a_bytes.view_of(), b_bytes.view_of(), .Subset)
+            },
+            .Run { runs } => bitset_subset_run(a_bytes.view_of(), a_card, runs.view_of()),
+        },
+        .Run { runs: a_runs } => match b {
+            .Array { values } => run_subset_array(a_runs.view_of(), values.view_of()),
+            .Bitset { card, bytes } => {
+                run_all_bitset(a_runs.view_of(), bytes.view_of(), card, .Present)
+            },
+            .Run { runs: b_runs } => run_subset_run(a_runs.view_of(), b_runs.view_of()),
+        },
+    }
+}
+
+// --- In-place owned container set ops ---
+
+priv fn container_or_owned(move a: Container, b: Container) -> Container {
+    match move a {
+        .Bitset { card, bytes } => match b {
+            .Bitset { bytes: b_bytes, .. } => {
+                if card == FULL_CARD { return .Bitset { card, bytes: move bytes } }
+                let new_card = {
+                    let dst = bytes.slice_mut(0, BITSET_BYTES)
+                    bitset_simd_apply_in_place(mut dst, b_bytes.view_of(), .Or)
+                }
+                .Bitset { card: new_card, bytes: move bytes }
+            },
+            .Array { values } => bitset_or_array_owned(move bytes, card, values.view_of()),
+            .Run { runs } => bitset_or_run_owned(move bytes, card, runs.view_of()),
+        },
+        other => container_or(other, b),
+    }
+}
+
+priv fn container_and_owned(move a: Container, b: Container) -> Option<Container> {
+    match move a {
+        .Bitset { card, bytes } => match b {
+            .Bitset { bytes: b_bytes, .. } => {
+                bitset_apply_owned(move bytes, b_bytes.view_of(), .And)
+            },
+            .Array { values } => array_filter_bitset(values.view_of(), bytes.view_of(), .Present),
+            .Run { runs } => {
+                let run_view = runs.view_of()
+                if is_full_run(run_view) {
+                    .Some(.Bitset { card, bytes: move bytes })
+                } else {
+                    run_filter_bitset(run_view, bytes.view_of(), card, .Present)
+                }
+            },
+        },
+        .Array { values } => match b {
+            .Bitset { bytes, .. } => {
+                array_filter_bitset_owned(move values, bytes.view_of(), .Present)
+            },
+            .Array { values: b_vals } => {
+                array_filter_array_owned(move values, b_vals.view_of(), .Present)
+            },
+            .Run { runs } => array_filter_run_owned(move values, runs.view_of(), .Present),
+        },
+        other => container_and(other, b),
+    }
+}
+
+priv fn container_andnot_owned(move a: Container, b: Container) -> Option<Container> {
+    match move a {
+        .Bitset { card, bytes } => match b {
+            .Bitset { bytes: b_bytes, .. } => {
+                bitset_apply_owned(move bytes, b_bytes.view_of(), .AndNot)
+            },
+            .Array { values } => {
+                bitset_apply_array_owned(move bytes, card, values.view_of(), .Clear)
+            },
+            .Run { runs } => bitset_apply_runs_owned(move bytes, card, runs.view_of(), .Clear),
+        },
+        .Array { values } => match b {
+            .Bitset { bytes, .. } => {
+                array_filter_bitset_owned(move values, bytes.view_of(), .Absent)
+            },
+            .Array { values: b_vals } => {
+                array_filter_array_owned(move values, b_vals.view_of(), .Absent)
+            },
+            .Run { runs } => array_filter_run_owned(move values, runs.view_of(), .Absent),
+        },
+        other => container_andnot(other, b),
+    }
+}
+
+priv fn container_xor_owned(move a: Container, b: Container) -> Option<Container> {
+    match move a {
+        .Bitset { card, bytes } => match b {
+            .Bitset { bytes: b_bytes, .. } => {
+                bitset_apply_owned(move bytes, b_bytes.view_of(), .Xor)
+            },
+            .Array { values } => {
+                bitset_apply_array_owned(move bytes, card, values.view_of(), .Flip)
+            },
+            .Run { runs } => bitset_apply_runs_owned(move bytes, card, runs.view_of(), .Flip),
+        },
+        other => container_xor(other, b),
+    }
+}
+
+// --- Container range mutations (inclusive [lo, hi], zero temporary container allocation) ---
+
+@inline
+@overflow(wrap)
+priv fn small_range_values(lo: u32, count: u32) -> [u16; 3] {
+    let vals = [lo.to_u16(), 0, 0]
+    if count >= 2 { vals[1] = (lo + 1).to_u16() }
+    if count >= 3 { vals[2] = (lo + 2).to_u16() }
+    vals
+}
+
+@overflow(wrap)
+priv fn container_insert_range_owned(move c: Container, lo: u32, hi: u32) -> Container {
+    if lo == 0 && hi == MAX_VALUE { return container_full() }
+    let span = hi - lo + 1
+    match move c {
+        .Bitset { card, bytes } => {
+            if card == FULL_CARD { return .Bitset { card, bytes: move bytes } }
+            let new_card = {
+                let dst = bytes.slice_mut(0, BITSET_BYTES)
+                bitset_edit_range_in_place(mut dst, lo, hi, card, .Set)
+            }
+            if new_card == FULL_CARD && span > RANGE_ARRAY_MAX {
+                container_full()
+            } else {
+                .Bitset { card: new_card, bytes: move bytes }
+            }
+        },
+        .Run { runs } => {
+            let single = [run_from_bounds(lo, hi)]
+            run_or_run(runs.view_of(), single)
+        },
+        .Array { values } => {
+            if span <= RANGE_ARRAY_MAX {
+                let small = small_range_values(lo, span)
+                array_or_array(values.view_of(), small[0..span.to_u64()])
+            } else {
+                let single = [run_from_bounds(lo, hi)]
+                run_or_array(single, values.view_of())
+            }
+        },
+    }
+}
+
+priv fn container_remove_range_owned(move c: Container, lo: u32, hi: u32) -> Option<Container> {
+    if lo == 0 && hi == MAX_VALUE { return .None }
+    match move c {
+        .Bitset { card, bytes } => bitset_apply_range_owned(move bytes, card, lo, hi, .Clear),
+        .Run { runs } => {
+            let single = [run_from_bounds(lo, hi)]
+            run_andnot_run(runs.view_of(), single)
+        },
+        .Array { values } => array_remove_range_owned(move values, lo, hi),
+    }
+}
+
+@overflow(wrap)
+priv fn container_flip_range_owned(move c: Container, lo: u32, hi: u32) -> Option<Container> {
+    let span = hi - lo + 1
+    match move c {
+        .Bitset { card, bytes } => bitset_apply_range_owned(move bytes, card, lo, hi, .Flip),
+        .Run { runs } => {
+            let single = [run_from_bounds(lo, hi)]
+            run_xor_run(runs.view_of(), single)
+        },
+        .Array { values } => {
+            if span <= RANGE_ARRAY_MAX {
+                let small = small_range_values(lo, span)
+                array_xor_array(values.view_of(), small[0..span.to_u64()])
+            } else {
+                let single = [run_from_bounds(lo, hi)]
+                run_xor_array(single, values.view_of())
+            }
+        },
+    }
+}

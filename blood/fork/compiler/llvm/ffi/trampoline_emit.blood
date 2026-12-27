@@ -1,0 +1,860 @@
+/// Trampoline parameter lowering, `@__blood_cb_*` / `cb_abort` emission, and call/return dispatch.
+/// Also holds scalar, integer, enum-tag, and by-value aggregate param and struct-return marshaling.
+namespace compiler;
+
+priv fn tramp_abort_block(mut out: str, m: BirModule, mut memo: EmitMemo, target: LlvmTarget, ret: CRet, rt: str, c_sret: bool, rt_mode: RtMode, embeds_eh: bool, mask_node: bool, pal: u64) fails { BodyGap } {
+    let ret_ir: str = match ret {
+        CRet.Int { scalar } => "  ret ${llvm_scalar(scalar)} 0\n"
+        CRet.Float { scalar } => "  ret ${llvm_scalar(scalar)} 0.0\n"
+        CRet.Handle { .. } => "  ret ptr null\n"
+        CRet.StructVal { def } if c_sret => { let a = c_aggregate(m, mut memo, target, def)?; "  call void @llvm.memset.p0.i64(ptr nonnull align ${a.align} %sret, i8 0, i64 ${a.size}, i1 false)\n  ret void\n" }
+        CRet.StructVal { .. } => if rt == "void" { "  ret void\n" } else { "  ret $rt zeroinitializer\n" }
+        _ => "  ret void\n"
+    }
+    // Post-call abort from `fs_failed`: entry sentinels and `%cb_csave` are live, so arena teardown,
+    // sentinel unlink, firewall restore, and cont-state restore all run before returning zero.
+    out.push("cb_abort:\n")
+    if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_abort_out, label %cb_abort_ret\ncb_abort_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_abort_ret\ncb_abort_ret:\n") }
+    push_cb_sentinel_pop(mut out, embeds_eh, mask_node, pal)
+    if cdylib_firewall(rt_mode, target) { push_cb_jmp_restore(mut out, "abort") }
+    out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cba", "%cb_csave", "cba_done"))
+    out.push("cba_done:\n")
+    out.push(ret_ir)
+    // Pre-call abort when `%cb_was_err` already holds: no sentinel is linked and `%cb_csave` was never
+    // initialized, so only the arena ownership flag and firewall state saved in `head` are live.
+    out.push("cb_abort_pre:\n")
+    if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_abpre_out, label %cb_abpre_ret\ncb_abpre_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_abpre_ret\ncb_abpre_ret:\n") }
+    if cdylib_firewall(rt_mode, target) { push_cb_jmp_restore(mut out, "abpre") }
+    out.push(ret_ir)
+}
+
+/// Whether `e` is a non-empty fieldless enum (a bare integer tag).
+@inline
+priv fn tramp_is_fieldless_enum(e: BirEnumDef) -> bool {
+    e.variants.len() > 0 && !bir_enum_has_payload(e)
+}
+
+/// Lower every `CParam` of `cb` for `entry`, updating `t`, `traps`, and `memo` in parameter order.
+priv fn tramp_lower_params(mut t: Tramp, mut traps: TrapSiteTable, m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, cb: CCallback, entry: TrampEntry) -> TrampParams fails { BodyGap } {
+    let target = t.target
+    let pw = target_ptr_width(target)
+    let (lead, label, ctx_idx, hide_ctx, c_params): (u64, str, Option<u64>, bool, Vec<str>) = match entry {
+        TrampEntry.Callback { ctx_mode, hide_ctx: hide } => (0u64, "callback", match ctx_mode { CbCtxMode.CtxParam { index } => Option<u64>.Some(index), CbCtxMode.Tls => Option<u64>.None }, hide, Vec.new())
+        TrampEntry.ObjcBlock => (1u64, "ObjC block", Option<u64>.None, false, ["ptr %block"])
+    }
+    let body: str = ""
+    let post_disjoint: str = ""
+    let args: Vec<str> = Vec.new()
+    let backs: Vec<str> = Vec.new()
+    let regions: Vec<CRegion> = Vec.new()
+    let sa = c_cb_abi(m, mut memo, target, cb, lead)?
+    if cb.params.len() > abi.params.len() || cb.params.len() > f.params.len() {
+        fail BodyGap { reason: "$label parameter count exceeds function or ABI parameters" }
+    }
+    for j in 0..cb.params.len() {
+        let pa = abi.params[j]
+        let ty = f.params[j].ty
+        match cb.params[j] {
+            CParam.Int { scalar } => {
+                c_params.push("${c_incoming_scalar_param_for(target, scalar)} %p$j")
+                args.push(tramp_int_param(mut body, mut t, mut traps, m, mut memo.abi, pa, ty, scalar, j)?)
+            }
+            CParam.Float { scalar } => {
+                c_params.push("${llvm_scalar(scalar)} %p$j")
+                args.push(tramp_scalar_param(mut body, mut t, pa, scalar, j)?)
+            }
+            CParam.ScalarPtr { scalar, nullable: false } => {
+                // Omit `nocapture`: `tramp_disjoint` converts tracked regions via `ptrtoint`, and
+                // non-staged pointers are passed directly to the callee.
+                c_params.push("ptr %p$j")
+                tramp_nonnull(mut body, t, mut traps, j)
+                let sl = scalar_layout(scalar)
+                let lty = llvm_scalar(scalar)
+                let base: u32 = peel_ref_ty(m, ty)
+                regions.push(c_region("%p$j", "${sl.size}", pa, CReach.Direct))
+                if base.to_u64() < m.types.len() && m.types[base.to_u64()] is BirTypeNode.Bool {
+                    if !(f.params[j].convention is ParamConvention.Inout) { fail BodyGap { reason: "C scalar pointer bool callback parameter requires inout convention" } }
+                    if is_float(scalar) { fail BodyGap { reason: "a C scalar pointer for bool needs an integer scalar" } }
+                    // Copy-in/copy-out staging normalizes any nonzero C byte/word to 0/1 before
+                    // Blood reads it and writes the canonical 0/1 back on normal return (even if
+                    // the callback does not assign, turning e.g. 2 into 1).
+                    tramp_alloca(mut t, "%pbcell$j", "i8", 1u64, 1u64)?
+                    post_disjoint.push("  %pbraw$j = load $lty, ptr %p$j, align ${sl.align}\n  %pb$j = icmp ne $lty %pbraw$j, 0\n")
+                    push_bool_store(mut post_disjoint, plain_frame(), "%pb$j", "%pbcell$j", 1, "%pbz$j")
+                    if lty == "i8" {
+                        backs.push("  %pbout$j = load i8, ptr %pbcell$j, align 1\n  store i8 %pbout$j, ptr %p$j, align ${sl.align}\n")
+                    } else {
+                        backs.push("  %pboutb$j = load i8, ptr %pbcell$j, align 1\n  %pbout$j = zext i8 %pboutb$j to $lty\n  store $lty %pbout$j, ptr %p$j, align ${sl.align}\n")
+                    }
+                    args.push(trampoline_cell_ptr(mut post_disjoint, mut t, pa, j, "%pbcell$j", 1, 1)?)
+                } else if base.to_u64() < m.types.len() && m.types[base.to_u64()] is BirTypeNode.Enum { def } && memo_enum_row(memo.abi, def) is .Some(row) && tramp_is_fieldless_enum(m.enums[row.to_u64()]) {
+                    let e = m.enums[row.to_u64()]
+                    if !(f.params[j].convention is ParamConvention.Inout) { fail BodyGap { reason: "C scalar pointer enum callback parameter requires inout convention" } }
+                    if is_float(scalar) { fail BodyGap { reason: "a C scalar pointer for an enum needs an integer scalar" } }
+                    if llvm_scalar(enum_tag_scalar(e)) != lty {
+                        fail BodyGap { reason: "C scalar pointer width ($lty) does not match fieldless enum tag width" }
+                    }
+                    // Stage into a local cell and validate the single loaded tag once (copy-in/
+                    // copy-out), preventing a second read of caller-owned memory after validation.
+                    tramp_alloca(mut t, "%pecell$j", lty, sl.size, sl.align)?
+                    post_disjoint.push("  %peraw$j = load $lty, ptr %p$j, align ${sl.align}\n  ${foreign_tag_bad("%pebad$j", lty, "%peraw$j", e.variants.len())}\n")
+                    tramp_trap_if(mut post_disjoint, t, mut traps, "assertion_failed", "%pebad$j", "peok$j")
+                    post_disjoint.push("  store $lty %peraw$j, ptr %pecell$j, align ${sl.align}\n")
+                    backs.push("  %peout$j = load $lty, ptr %pecell$j, align ${sl.align}\n  store $lty %peout$j, ptr %p$j, align ${sl.align}\n")
+                    args.push(trampoline_cell_ptr(mut post_disjoint, mut t, pa, j, "%pecell$j", sl.size, sl.align)?)
+                } else {
+                    args.push(trampoline_cell_ptr(mut post_disjoint, mut t, pa, j, "%p$j", sl.size, sl.align)?)
+                }
+            }
+            CParam.StructPtr { writable, nullable } => {
+                check_c_layout_target_int(m, target, ty)?
+                let ro = if writable || has_interior_mut(m, memo.abi, ty) { "" } else { " readonly" }
+                // Omit `nocapture` (`captures(none)`): non-nullable pointers enter `tramp_disjoint`
+                // (`ptrtoint`) or reach the callee directly, and nullable pointers branch on
+                // nullness (`address_is_null`) which can be observed through the callback return.
+                c_params.push("ptr$ro %p$j")
+                if nullable {
+                    let (aty, aal): (str, u64) = tramp_reg_alloca(mut t, m, mut memo, "%pa$j", ty)?
+                    tramp_nullable_ptr_param(mut body, mut t, mut traps, m, mut memo, ty, j, aty, aal)?
+                    if writable { backs.push(tramp_copy_back(m, mut memo, ty, j)?) }
+                    args.push(trampoline_ptr(mut body, pa, j, "%pa$j")?)
+                } else {
+                    tramp_nonnull(mut body, t, mut traps, j)
+                    let tsa: TypeLayout = type_size_align(m, mut memo.abi, peel_ref_ty(m, ty))
+                    regions.push(c_region("%p$j", "${tsa.size}", pa, CReach.Direct))
+                    if writable {
+                        // Freeze, tag-check, and load after `tramp_disjoint` so union bytes are
+                        // frozen before branching on tags or loading into callee registers.
+                        let in_ptr = tramp_freeze_struct_ptr(mut post_disjoint, mut t, m, mut memo, ty, "%p$j", j, .Writable)?
+                        tramp_foreign_ty_tags(mut post_disjoint, mut t, mut traps, m, mut memo.abi, in_ptr, ty, j)
+                        args.push(trampoline_cell_ptr(mut post_disjoint, mut t, pa, j, in_ptr, tsa.size, tsa.align)?)
+                    } else {
+                        let in_ptr = tramp_freeze_struct_ptr(mut body, mut t, m, mut memo, ty, "%p$j", j, .ReadOnly)?
+                        tramp_foreign_ty_tags(mut body, mut t, mut traps, m, mut memo.abi, in_ptr, ty, j)
+                        args.push(trampoline_cell_ptr(mut body, mut t, pa, j, in_ptr, tsa.size, tsa.align)?)
+                    }
+                }
+            }
+            CParam.Slice { writable } => {
+                check_c_layout_target_int(m, target, ty)?
+                let sz_ty = c_slice_size_ty(c_abi(target))
+                let ro = if writable || has_interior_mut(m, memo.abi, ty) { "" } else { " readonly" }
+                // No `nocapture`: a `view str` slice's address goes to `std.rt.str_utf8_valid` as an integer.
+                c_params.push("ptr$ro %p$j")
+                c_params.push("$sz_ty %pl$j")
+                let len64: str = if sz_ty == "i32" { body.push("  %pl64_$j = zext i32 %pl$j to i64\n"); "%pl64_$j" } else { "%pl$j" }
+                let bytes = tramp_slice_bytes(mut body, t, mut traps, m, mut memo.abi, ty, "%p$j", len64, j)
+                regions.push(c_region("%p$j", bytes, pa, if pa is ParamAbi.RefPtr { CReach.Cell } else { CReach.Direct }))
+                tramp_slice_nonnull(mut body, t, mut traps, "pz", "%p$j", len64, j)
+                if m.types[ty.to_u64()] is BirTypeNode.View { elem } && elem.to_u64() < m.types.len() && m.types[elem.to_u64()] is BirTypeNode.Str {
+                    let rt_utf8: str = rt_symbol_in(m, memo, "std.rt.str_utf8_valid")?
+                    body.push("  %psaddr$j = ptrtoint ptr %p$j to i64\n  %psv$j = call fastcc i1 $rt_utf8(i64 %psaddr$j, i64 $len64)\n  %psbad$j = xor i1 %psv$j, true\n")
+                    tramp_trap_if(mut body, t, mut traps, "utf8_boundary", "%psbad$j", "psok$j")
+                }
+                if writable {
+                    tramp_freeze_slice(mut post_disjoint, mut t, m, mut memo.abi, ty, "%p$j", len64, j, .Writable)?
+                    tramp_slice_tags(mut post_disjoint, mut t, mut traps, m, mut memo.abi, ty, "%p$j", len64, j)
+                } else {
+                    tramp_freeze_slice(mut body, mut t, m, mut memo.abi, ty, "%p$j", len64, j, .ReadOnly)?
+                    tramp_slice_tags(mut body, mut t, mut traps, m, mut memo.abi, ty, "%p$j", len64, j)
+                }
+                match pa {
+                    ParamAbi.UnpackedSlice { .. } => { args.push(render_operand(render_call_param(pa, PtrAlias.Shared), "%p$j")); args.push("i64 $len64") }
+                    ParamAbi.RefPtr { .. } => {
+                        tramp_alloca(mut t, "%pa$j", "{ ptr, i64 }", 16u64, 8u64)?
+                        body.push("  %ps0_$j = insertvalue { ptr, i64 } poison, ptr %p$j, 0\n  %ps1_$j = insertvalue { ptr, i64 } %ps0_$j, i64 $len64, 1\n  store { ptr, i64 } %ps1_$j, ptr %pa$j, align 8\n")
+                        args.push(trampoline_ptr(mut body, pa, j, "%pa$j")?)
+                    }
+                    _ => fail BodyGap { reason: "unsupported $label slice ABI" }
+                }
+            }
+            CParam.Handle { nullable } => {
+                c_params.push("ptr %p$j")
+                if ctx_idx is .Some(ci) && ci == j {
+                    // When the trampoline carries captures or a failure slot in `%p$j`, that
+                    // pointer is Blood's internal stack env, not a caller token; hand the closure
+                    // `Ctx.null()` (`0`) so `ctx.as_ptr()` cannot leak the stack frame address.
+                    let word: str = if hide_ctx {
+                        "0"
+                    } else {
+                        body.push("  %paddr$j = ptrtoint ptr %p$j to i64\n")
+                        "%paddr$j"
+                    }
+                    match pa {
+                        ParamAbi.Scalar { value: av } if llvm_value_ty(av) == "i64" => args.push("i64 $word")
+                        _ => { tramp_alloca(mut t, "%pa$j", "i64", 8u64, 8u64)?; body.push("  store i64 $word, ptr %pa$j, align 8\n"); args.push(trampoline_cell_ptr(mut body, mut t, pa, j, "%pa$j", 8, 8)?) }
+                    }
+                } else {
+                    let _ = tramp_reg_alloca(mut t, m, mut memo, "%pa$j", ty)?
+                    tramp_handle_param(mut body, t, mut traps, m, mut memo, ty, nullable, j)?
+                    args.push(trampoline_ptr(mut body, pa, j, "%pa$j")?)
+                }
+            }
+            CParam.StructVal { def } => {
+                let a = c_param_agg(sa, j)?
+                let ptr = tramp_struct_val_param(mut body, mut t, mut c_params, m, mut memo, def, a, pa, j)?
+                if struct_contains_union(m, memo.abi, def, 0) && a.size > 0 {
+                    if push_frozen_copy_raw(mut body, pw, ptr, a.align, ptr, a.align, a.size, j) { t.looped = true }
+                }
+                tramp_foreign_tags(mut body, mut t, mut traps, m, mut memo.abi, ptr, def, j)
+                let (vsz, val): (u64, u64) = tramp_struct_val_extent(a, pa)
+                args.push(trampoline_cell_ptr(mut body, mut t, pa, j, ptr, vsz, val)?)
+            }
+            _ => fail BodyGap { reason: "unsupported $label parameter" }
+        }
+    }
+    TrampParams { c_params, args, backs, regions, body, post_disjoint }
+}
+
+/// Whether the inline `f.fails` enum `res` structurally matches its nominal row `nom` in
+/// `m.enums`, covering the verifier's variant/field contract plus representation and layout
+/// metadata that `push_result_tag` and `result_field_ptr` read from `m.enums`.
+priv fn tramp_fails_enum_matches(m: BirModule, res: BirEnumDef, nom: BirEnumDef) -> bool {
+    if res.def != nom.def || res.repr != nom.repr || res.align != nom.align || res.linear != nom.linear || res.copy != nom.copy {
+        return false
+    }
+    if res.group.len() != nom.group.len() || res.variants.len() != nom.variants.len() {
+        return false
+    }
+    for gi in 0..res.group.len() {
+        if res.group[gi] != nom.group[gi] { return false }
+    }
+    for vi in 0..res.variants.len() {
+        let rv = res.variants[vi]
+        let nv = nom.variants[vi]
+        if rv.name != nv.name || rv.fields.len() != nv.fields.len() || rv.field_ranges.len() != nv.field_ranges.len() {
+            return false
+        }
+        for fi in 0..rv.fields.len() {
+            if rv.fields[fi].name != nv.fields[fi].name || rv.fields[fi].align != nv.fields[fi].align || rv.fields[fi].private != nv.fields[fi].private {
+                return false
+            }
+            if !same_bir_ty(m, rv.fields[fi].ty, nv.fields[fi].ty) { return false }
+        }
+        for ri in 0..rv.field_ranges.len() {
+            let same = match (rv.field_ranges[ri], nv.field_ranges[ri]) {
+                (.None, .None) => true
+                (.Some(a), .Some(b)) => a.start == b.start && a.end == b.end
+                _ => false
+            }
+            if !same { return false }
+        }
+    }
+    true
+}
+
+/// One lifted closure's C entry point `@__blood_cb_<hash>` in `rt_mode`: receives C args +
+/// `ffi.Ctx` (or TLS fallback), restores the arena watermark, and unwinds `fails` via the stack
+/// `Env` error slot. A slice its closure takes as `view str` is C's bytes becoming Blood's, so
+/// its UTF-8 check needs the bound validator: an unbound one is the gap, never a silently skipped
+/// check. Under [[cdylib_firewall]], saves and nulls `@__blood_export_jmp` before the first trap
+/// check (including `callback_off_thread`) and restores it on both normal and `cb_abort` returns
+/// after arena cleanup, so a trap inside a callback exits instead of jumping across intervening C
+/// frames.
+pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, mut traps: TrapSiteTable, target: LlvmTarget, flags: HeadFlags, key: u32, cb: CCallback, rt_mode: RtMode, apple_objc: bool) fails { BodyGap } {
+    require_target_ptr_width(memo.abi.ptr, target, "trampoline ABI memo")?
+    let f = m.functions[fn_row_or_gap(memo.abi.functions, key)?].function
+    if f.signal_safe {
+        fail BodyGap { reason: "signal_safe function cannot be lowered as a C callback trampoline; pass its @c_symbol instead" }
+    }
+    if cb.captures > f.params.len() || cb.params.len() != f.params.len() - cb.captures {
+        fail BodyGap { reason: "callback parameter + capture count does not match target function" }
+    }
+    let ty_seen: Vec<u32> = Vec.new()
+    let ty_spill = SpillU32Set {}
+    let cap_layouts: Vec<TypeLayout> = Vec.with_capacity(cb.captures)
+    for i in 0..f.params.len() {
+        let is_cap = i >= cb.params.len()
+        let site = if is_cap { "trampoline capture ${i - cb.params.len()}" } else { "trampoline param $i" }
+        let sa = tramp_check_sig_ty(m, mut memo.abi, f.params[i].ty, site, mut ty_seen, mut ty_spill)?
+        if is_cap { cap_layouts.push(sa) }
+    }
+    let _ = tramp_check_sig_ty(m, mut memo.abi, f.return_type, "trampoline return", mut ty_seen, mut ty_spill)?
+    if f.fails is Option.Some(res) {
+        if res.variants.len() == 0 {
+            fail BodyGap { reason: "trampoline fails result enum has no variants" }
+        }
+        tramp_check_enum_def(m, mut memo.abi, res, "trampoline fails result", mut ty_seen, mut ty_spill)?
+        // Look up the nominal enum directly (not `tramp_check_c_record`) so a colliding struct def
+        // cannot shadow `res.def` before `push_result_tag` reads `m.enums[row]`.
+        let row = memo_enum_row(memo.abi, res.def) ?? fail BodyGap { reason: "trampoline fails result enum ${res.def.to_u64()} is missing" }
+        let nom = m.enums[row.to_u64()]
+        if nom.variants.len() == 0 {
+            fail BodyGap { reason: "trampoline fails result enum ${res.def.to_u64()} has no variants" }
+        }
+        tramp_check_enum_def(m, mut memo.abi, nom, "trampoline fails result enum", mut ty_seen, mut ty_spill)?
+        if !(m.types[f.return_type.to_u64()] is BirTypeNode.Enum { def } && def == res.def) {
+            fail BodyGap { reason: "trampoline return type does not match fails result enum ${res.def.to_u64()}" }
+        }
+        if !tramp_fails_enum_matches(m, res, nom) {
+            fail BodyGap { reason: "trampoline fails result enum ${res.def.to_u64()} does not match inline declaration" }
+        }
+        for vi in 0..res.variants.len() {
+            if res.variants[vi].fields.len() != 1u64 {
+                fail BodyGap { reason: "trampoline fails result enum ${res.def.to_u64()} variant $vi must have 1 field" }
+            }
+        }
+    }
+    tramp_check_cb_records(m, mut memo.abi, cb, "trampoline", mut ty_seen, mut ty_spill)?
+    let abi = for_function(m, mut memo.abi, f)
+    let sym = memo_fn_symbol(m, memo, key)?
+    let suffix = memo_cb_tag(m, memo, key)?
+    let ctx_mode = cb_ctx_mode(m, f, cb)
+    let is_fallible = f.fails is Option.Some
+    let guard_jmp: bool = cdylib_firewall(rt_mode, target)
+    let embeds_eh: bool = darwin_frame_eh(target, rt_mode, apple_objc)
+    let cb_uw_eh: bool = !embeds_eh && target_is_darwin(target) && apple_objc
+    let unwind_eh: bool = embeds_eh || cb_uw_eh
+    let mask_node: bool = !unwind_eh && !guard_jmp && (rt_mode is RtMode.HostExport || rt_mode is RtMode.Shared) && !target_is_wasm(target)
+    let (env_ty, _, _, res_ty, res_al): (str, u64, u64, str, u64) = cb_env_layout(m, mut memo, f, abi, cb)
+    let t = Tramp { allocas: "", site_fn: memo_blame_symbol(m, memo, key)?, target }
+    let head: str = ""
+    if guard_jmp { push_cb_jmp_save(mut traps, mut t, mut head, rt_mode)? }
+    let pw = target_ptr_width(target)
+    let pal = ptr_bytes(pw)
+    if m.uses_arena { head.push("  %cb_base_p = ${rt_tls_addr_call(rt_mode, target, "@__blood_arena_base")}\n  %cb_base_in = load ptr, ptr %cb_base_p, align $pal\n  %cb_arena_owned = icmp eq ptr %cb_base_in, null\n") }
+    let TrampParams { c_params: params, args, backs, regions, body, post_disjoint } = tramp_lower_params(mut t, mut traps, m, mut memo, f, abi, cb, .Callback { ctx_mode, hide_ctx: cb.captures > 0 || is_fallible })?
+    let c_sret: bool = match cb.ret { CRet.StructVal { def } => c_in_memory(c_aggregate(m, mut memo, target, def)?), _ => false }
+    let sret = if c_sret { TrampSret.Indirect } else { TrampSret.Direct }
+    let (rt, ext) = tramp_lower_ret(m, mut memo, target, cb.ret, sret, mut params, mut regions, "unsupported callback result")?
+    let ctx_val: str = match ctx_mode { CbCtxMode.CtxParam { index } => "%p$index", CbCtxMode.Tls => "%ctx" }
+    let needs_tls_ctx = ctx_mode is CbCtxMode.Tls && (cb.captures > 0 || is_fallible)
+    if cb.captures > 0 || is_fallible {
+        if needs_tls_ctx {
+            head.push("  %ctxp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_cbctx_$suffix)\n  %ctx = load ptr, ptr %ctxp, align $pal\n")
+        }
+        head.push("  %ctxnull = icmp eq ptr $ctx_val, null\n")
+        tramp_trap_if(mut head, t, mut traps, "callback_off_thread", "%ctxnull", "ctxok")
+    }
+    if is_fallible {
+        head.push("  %cb_esp = getelementptr inbounds $env_ty, ptr $ctx_val, i64 0, i32 1\n  %cb_es = load i64, ptr %cb_esp, align 8\n  %cb_was_err = icmp ne i64 %cb_es, 0\n  br i1 %cb_was_err, label %cb_abort_pre, label %cb_run\ncb_run:\n")
+    }
+    if m.uses_arena { head.push("  %wm_p = ${rt_tls_addr_call(rt_mode, target, "@__blood_arena_wm")}\n  %wm_in = load i64, ptr %wm_p, align 8\n") }
+    let ncap = abi.params.len() - cb.params.len()
+    for k in 0..ncap {
+        let j = k + cb.params.len()
+        let csa = cap_layouts[k]
+        if env_capture_scratch_ty(m, mut memo, abi.params[j], f.params[j].ty) is .Some((sty, sal)) {
+            let csz: u64 = match abi.params[j] {
+                ParamAbi.Coerced => 16u64
+                ParamAbi.AggregateByMovePtr { size: pa_size, .. } => if csa.size > pa_size { csa.size } else { pa_size }
+                _ => fail BodyGap { reason: "trampoline capture $k: unexpected scratch slot ABI" }
+            }
+            tramp_alloca(mut t, "%cvw$k", sty, csz, sal)?
+        }
+        head.push("  %cwp$k = getelementptr inbounds [$ncap x ptr], ptr $ctx_val, i64 0, i64 $k\n  %cw$k = load ptr, ptr %cwp$k, align $pal\n")
+        env_capture_arg(mut head, m, mut memo.abi, abi.params[j], f.params[j].ty, f.params[j].ty, "%cw$k", "%cv$k", "%cvw$k", mut args)
+        // A thin `view T` capture's region is the `T` behind the pointer [[env_capture_arg]] loaded into `%cv`.
+        let at: str = match abi.params[j] { ParamAbi.UnpackedSlice { .. } => "%cv$k.p", ParamAbi.RefPtr { via: RefVia.ThinView, .. } => "%cv$k", _ => "%cw$k" }
+        tramp_capture_region(mut body, mut regions, m, mut memo.abi, abi.params[j], f.params[j].ty, j, k, at, "%cv$k.l")
+    }
+    let value_ty: Option<u32> = match f.fails {
+        .Some(value) => if value.variants[0].fields.len() > 0 { Option<u32>.Some(value.variants[0].fields[0].ty) } else { Option<u32>.None }
+        .None => Option<u32>.Some(f.return_type)
+    }
+
+    tramp_disjoint(mut body, t, mut traps, pw, regions)
+    if post_disjoint.len() > 0 { body.push(post_disjoint) }
+    push_cb_cont_save_clear(mut body, mut t, mut traps, rt_mode)?
+    let eh_tls_mark = memo.tracking.meta.tls.len()
+    let eh_tracked_tls: Vec<str> = []
+    if embeds_eh {
+        push_export_personality_decl(mut traps, rt_mode)
+        push_cb_eh_enter(mut body, mut t, mut memo, mut traps, rt_mode, m.uses_arena)?
+        for ti in eh_tls_mark..memo.tracking.meta.tls.len() { eh_tracked_tls.push(memo.tracking.meta.tls[ti].clone()) }
+        memo.tracking.meta.tls.truncate(eh_tls_mark)
+        push_cb_cont_node(mut body, mut t, mut traps, rt_mode)?
+    } else if cb_uw_eh {
+        push_cb_objc_uw_save(mut body, mut t, mut traps, rt_mode)?
+    } else if mask_node {
+        push_cb_mask_node(mut body, mut t, mut traps, rt_mode)?
+        push_cb_cont_node(mut body, mut t, mut traps, rt_mode)?
+    }
+    let unwind_mode = if unwind_eh { TrampUnwind.EhCleanup } else { TrampUnwind.Plain }
+    let value = tramp_call(mut body, mut t, m, mut memo, f, abi, sym, move args, cb.ret, c_sret, env_ty, ctx_val, res_ty, res_al, flags, unwind_mode)?
+    for b in backs { body.push(b) }
+    let result = tramp_c_value(mut body, mut t, mut traps, m, mut memo, cb.ret, value_ty, value)?
+    let pers: str = if embeds_eh { " personality ptr @__blood_export_personality" } else if cb_uw_eh { " personality ptr @__objc_personality_v0" } else { "" }
+    let out = "define internal $ext$rt @__blood_cb_$suffix(${c_join(params)}) ${loop_align(t.looped)}#0$pers {\nentry:\n${t.allocas}$head$body"
+    tramp_arena_restore(mut out, m, flags)
+    if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_arena_out, label %cb_ret\ncb_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_ret\ncb_ret:\n") }
+    push_cb_sentinel_pop(mut out, embeds_eh, mask_node, pal)
+    if guard_jmp { push_cb_jmp_restore(mut out, "ret") }
+    out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cbr", "%cb_csave", "cbr_done"))
+    out.push("cbr_done:\n")
+    match result { .Some(v) => out.push("  ret $rt $v\n"), .None => out.push("  ret void\n") }
+    if unwind_eh {
+        out.push("cb_eh_cleanup:\n  %cb_lp = landingpad { ptr, i32 } cleanup\n")
+        if cb_uw_eh {
+            out.push(embed_unwind_restore_ir(rt_mode, target, "e"))
+            out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cbe", "%cb_csave", "cbe_done"))
+            out.push("cbe_done:\n")
+        } else if guard_jmp {
+            if m.uses_arena {
+                out.push(cb_cont_clear_ir(rt_mode, target, "cbec"))
+                out.push("  br i1 %cb_arena_owned, label %cb_eh_arena_out, label %cb_eh_ret\ncb_eh_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_eh_ret\ncb_eh_ret:\n")
+            }
+            push_cb_jmp_restore(mut out, "eh")
+            if m.uses_arena {
+                out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cber", "%cb_csave", "cber_done"))
+                out.push("cber_done:\n")
+            }
+        } else {
+            out.push("  call void asm sideeffect \"\", \"\"() nounwind\n")
+        }
+        out.push("  resume { ptr, i32 } %cb_lp\n")
+    }
+    if is_fallible { tramp_abort_block(mut out, m, mut memo, target, cb.ret, rt, c_sret, rt_mode, embeds_eh, mask_node, pal)? }
+    out.push("}\n")
+    // Commit TLS global row and TLS tracking only once every fallible emission step succeeds.
+    if needs_tls_ctx {
+        rows.push(global_row("@__blood_cbctx_$suffix", "@__blood_cbctx_$suffix = internal thread_local global ptr null, align $pal\n", true))
+        track_tls(mut memo, ["@__blood_cbctx_$suffix"])
+    }
+    if m.uses_arena { track_tls(mut memo, ["@__blood_arena_base", "@__blood_arena_wm"]) }
+    if eh_tracked_tls.len() > 0u64 { track_tls(mut memo, eh_tracked_tls) }
+    rows.push(text_def_row("@__blood_cb_$suffix", out, true))
+}
+
+/// Emits the `{ ptr, i64 }` loads for a slice or pair-borrow capture cell at `at` and returns its
+/// byte count operand (`%cvl<k>` for byte elements, or the saturated `umul` product).
+priv fn tramp_pair_cell_bytes(mut body: str, m: BirModule, mut memo: AbiMemo, ty: u32, j: u64, k: u64, at: str) -> str {
+    body.push("  %cvd$k = load ptr, ptr $at, align ${ptr_bytes(memo.ptr)}\n  %cvlp$k = getelementptr inbounds { ptr, i64 }, ptr $at, i64 0, i32 1\n  %cvl$k = load i64, ptr %cvlp$k, align 8\n")
+    c_slice_bytes(mut body, m, mut memo, ty, "%cvl$k", j)
+}
+
+/// The memory capture `k` (closure parameter `j`) lends the closure, which C may alias: a reference's
+/// record, a slice's elements, or the pointee or elements behind a slice, `view`, or `mut` cell.
+/// `at` is the slice's data pointer (`len` its length), the loaded `T*` for a thin `view T`, or the
+/// reference's pointer or slot cell.
+pub fn tramp_capture_region(mut body: str, mut regions: Vec<CRegion>, m: BirModule, mut memo: AbiMemo, pa: ParamAbi, ty: u32, j: u64, k: u64, at: str, len: str) {
+    let cell_access: Option<RefAccess> = Option<RefAccess>.None
+    let (ptr, bytes, reach): (str, str, CReach) = if pa is ParamAbi.UnpackedSlice {
+        (at.clone(), c_slice_bytes(mut body, m, mut memo, ty, len, j), CReach.Direct)
+    } else if pa is ParamAbi.RefPtr {
+        let is_thin: bool = pa is ParamAbi.RefPtr { via: RefVia.ThinView, .. }
+        match m.types[ty.to_u64()] {
+            BirTypeNode.Slice { .. } => ("%cvd$k", tramp_pair_cell_bytes(mut body, m, mut memo, ty, j, k, at), CReach.Cell)
+            BirTypeNode.View { elem } if is_thin => {
+                // `at` is the `T*` a thin `view T` lends, so the region spans the `T`, not the 8-byte view.
+                (at.clone(), "${type_size_align(m, mut memo, elem).size}", CReach.Direct)
+            }
+            BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => {
+                // `Read` `mut T` and `Inout` `view T` carry the slot cell's `RefAccess` in `pa`, not
+                // the borrowed pointee's, and `inline_interior_mut_in` stops at `View`/`Mut`/`Slice`.
+                // Pass `CReach.Direct` so an `Inout` `view` keeps `noalias` (matching `ThinView` and
+                // `UnpackedSlice`) when forwarded to a callee; `ExclusiveMut` and `SharedInteriorMut`
+                // are unaffected.
+                let is_mut: bool = m.types[ty.to_u64()] is BirTypeNode.Mut
+                let pointee: u32 = match c_slice_elem(m, ty) { .Some(inner) => inner, .None => elem }
+                cell_access = Option<RefAccess>.Some(if inline_interior_mut_in(m, mut memo, pointee) {
+                    RefAccess.SharedInteriorMut
+                } else if is_mut {
+                    RefAccess.ExclusiveMut
+                } else {
+                    RefAccess.Read
+                })
+                if view_is_pair(m, elem) {
+                    ("%cvd$k", tramp_pair_cell_bytes(mut body, m, mut memo, ty, j, k, at), CReach.Direct)
+                } else {
+                    body.push("  %cvd$k = load ptr, ptr $at, align ${ptr_bytes(memo.ptr)}\n")
+                    ("%cvd$k", "${type_size_align(m, mut memo, elem).size}", CReach.Direct)
+                }
+            }
+            _ => (at.clone(), "${type_size_align(m, mut memo, ty).size}", CReach.Direct)
+        }
+    } else if pa is ParamAbi.AggregateByMovePtr { .. } {
+        // A `move` capture's cell is the callee's to write, so `tramp_disjoint` must refuse a C
+        // region that overlaps it: no `noalias` promise covers two names for the same bytes.
+        (at.clone(), "${type_size_align(m, mut memo, ty).size}", CReach.Direct)
+    } else { return }
+    let r = match cell_access {
+        .Some(access) => c_region(ptr, bytes, ParamAbi.RefPtr { align: 1u64, access }, reach)
+        .None => c_region(ptr, bytes, pa, reach)
+    }
+    r.lent = true
+    regions.push(r)
+}
+
+/// The argument vector stores the new head after the borrow of x ends.
+pub fn push_front(mut v: Vec<str>, x: str) {
+    let prev: Vec<str> = std.mem.take(mut v)
+    let result: Vec<str> = Vec.with_capacity(prev.len() + 1u64)
+    result.push(x.clone())
+    result.append_move(move prev)
+    v = result
+}
+
+/// Calls the closure; on `fails`, records the error into the stack `Env` slot and branches to `cb_abort`.
+priv fn tramp_call(mut body: str, mut t: Tramp, m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, sym: str, move args: Vec<str>, ret: CRet, c_sret: bool, env_ty: str, ctx_val: str, res_ty: str, res_al: u64, flags: HeadFlags, unwind: TrampUnwind) -> Option<str> fails { BodyGap } {
+    push_caller_site(abi, mut args, "@.blame_host", "-1")
+    let call_kw: str = match unwind { TrampUnwind.Plain => "call", TrampUnwind.EhCleanup => "invoke" }
+    let call_tail: str = match unwind {
+        TrampUnwind.Plain => "\n"
+        TrampUnwind.EhCleanup => "\n          to label %cb_ok unwind label %cb_eh_cleanup\ncb_ok:\n"
+    }
+    match f.fails {
+        .None => match abi.ret {
+            RetAbi.Scalar { value: av } => {
+                let llvm_ty = llvm_value_ty(av)
+                body.push("  %r = $call_kw fastcc $llvm_ty $sym(${c_join(args)})$call_tail")
+                if ret is CRet.Void { Option<str>.None }
+                else if ret is CRet.Handle || ret is CRet.StructVal {
+                    let rsa = tramp_check_ty(m, mut memo.abi, f.return_type, "trampoline return")?
+                    let av_sz = tramp_abi_value_bytes(av, target_ptr_width(t.target))?
+                    let rsz = if rsa.size > av_sz { rsa.size } else { av_sz }
+                    tramp_alloca(mut t, "%rbuf", llvm_ty, rsz, rsa.align)?
+                    body.push("  store $llvm_ty %r, ptr %rbuf, align ${rsa.align}\n")
+                    Option<str>.Some("%rbuf")
+                } else { Option<str>.Some("%r") }
+            }
+            RetAbi.Coerced => {
+                let _ = tramp_check_ty(m, mut memo.abi, f.return_type, "trampoline return")?
+                let ra = coerced_align(m, mut memo.abi, f.return_type)
+                tramp_alloca(mut t, "%rbuf", WORD_PAIR_TY, 16u64, ra)?
+                body.push("  %rv = $call_kw fastcc { i64, i64 } $sym(${c_join(args)})${call_tail}  store { i64, i64 } %rv, ptr %rbuf, align $ra\n")
+                Option<str>.Some("%rbuf")
+            }
+            RetAbi.Sret { ty, size, align } => {
+                let ssa = tramp_check_ty(m, mut memo.abi, ty, "trampoline return")?
+                let llvm_ty = llvm_ty(m, mut memo, ty)
+                let dst: str = if c_sret { "%sret" } else {
+                    let base_sz = if ssa.size > size { ssa.size } else { size }
+                    let rsz = if llvm_ty == "i8" && base_sz == 0u64 { 1u64 } else { base_sz }
+                    tramp_alloca(mut t, "%rbuf", llvm_ty, rsz, align)?
+                    "%rbuf"
+                }
+                push_front(mut args, render_sret_arg(llvm_ty, align, SretAccess.Blood, "$dst"))
+                body.push("  $call_kw fastcc void $sym(${c_join(args)})$call_tail")
+                if c_sret { Option<str>.None } else { Option<str>.Some("%rbuf") }
+            }
+        }
+        .Some(result) => {
+            body.push("  %cb_res = getelementptr inbounds $env_ty, ptr $ctx_val, i64 0, i32 2\n")
+            match abi.ret {
+                RetAbi.Sret { .. } => { push_front(mut args, render_sret_arg(res_ty, res_al, SretAccess.Blood, "%cb_res")); body.push("  $call_kw fastcc void $sym(${c_join(args)})$call_tail") }
+                RetAbi.Coerced => body.push("  %rv = $call_kw fastcc { i64, i64 } $sym(${c_join(args)})${call_tail}  store { i64, i64 } %rv, ptr %cb_res, align 8\n")
+                RetAbi.Scalar { value: av } => { let llvm_ty = llvm_value_ty(av); body.push("  %rv = $call_kw fastcc $llvm_ty $sym(${c_join(args)})${call_tail}  store $llvm_ty %rv, ptr %cb_res, align $res_al\n") }
+            }
+            let payload = push_result_tag(mut body, m, mut memo, "%cb_res", result.def)?
+            body.push("  %fs_ok = icmp eq ${enum_tag_ty(m, result.def)} %fs_tag, 0\n  br i1 %fs_ok, label %fs_success, label %fs_failed\nfs_failed:\n  store i64 1, ptr %cb_esp, align 8\n")
+            tramp_arena_restore(mut body, m, flags)
+            body.push("  br label %cb_abort\nfs_success:\n")
+            if ret is CRet.Void { Option<str>.None } else {
+                let p = result_field_ptr(mut body, m, mut memo.abi, "%cb_res", 0, payload)?
+                match ret {
+                    CRet.Int { scalar } | CRet.Float { scalar } => {
+                        let is_b = result.variants[0].fields.len() > 0 && m.types[result.variants[0].fields[0].ty.to_u64()] is BirTypeNode.Bool
+                        if is_b { body.push("  %r.b8 = load i8, ptr $p, align 1, !range !{i8 0, i8 2}\n  %r = trunc i8 %r.b8 to i1\n") }
+                        else { body.push("  %r = load ${llvm_scalar(scalar)}, ptr $p, align ${scalar_layout(scalar).align}\n") }
+                        Option<str>.Some("%r")
+                    }
+                    _ => Option<str>.Some(p)
+                }
+            }
+        }
+    }
+}
+
+priv fn tramp_c_value(mut body: str, mut t: Tramp, mut traps: TrapSiteTable, m: BirModule, mut memo: EmitMemo, ret: CRet, value_ty: Option<u32>, value: Option<str>) -> Option<str> fails { BodyGap } {
+    match ret {
+        CRet.Void => Option<str>.None
+        CRet.Int { scalar } => match value {
+            .Some(v) if value_ty is .Some(ty) && m.types[ty.to_u64()] is BirTypeNode.Bool => {
+                body.push("  %rbool = zext i1 $v to ${llvm_scalar(scalar)}\n"); Option<str>.Some("%rbool")
+            }
+            _ => value.clone()
+        }
+        CRet.Float { .. } => value.clone()
+        CRet.Handle { nullable } => match (value, value_ty) {
+            (.Some(vp), .Some(ty)) => Option<str>.Some(tramp_handle_ret_ty(mut body, t, mut traps, m, mut memo, ty, nullable, vp)?)
+            (Option.Some, .None) => fail BodyGap { reason: "handle result of a unit closure" }
+            _ => Option<str>.None
+        }
+        .StructVal(def) => match value { .Some(vp) => tramp_c_struct_ret(mut body, mut t, m, mut memo, def, vp)?, .None => .None }
+        _ => fail BodyGap { reason: "unsupported callback result" }
+    }
+}
+
+/// A C integer parameter `%p<j>` as the closure takes it: a `bool` is its nonzero test, an enum's
+/// tag past its variants traps, and a parameter the closure reads behind a pointer (a `view` enum's
+/// `RefPtr`) or as a word pair is spilled to its own slot first: an `i8` is never a `ptr`.
+priv fn tramp_scalar_param(mut body: str, mut t: Tramp, pa: ParamAbi, scalar: BirScalar, j: u64) -> str fails { BodyGap } {
+    let lty = llvm_scalar(scalar)
+    match pa {
+        ParamAbi.Scalar { value: av } if llvm_value_ty(av) == lty => "$lty %p$j"
+        ParamAbi.Scalar { value: av } => {
+            let llvm_ty = llvm_value_ty(av)
+            tramp_alloca(mut t, "%pa$j", "i64", 8u64, 8u64)?
+            body.push("  store i64 0, ptr %pa$j, align 8\n  store $lty %p$j, ptr %pa$j, align 8\n  %piv$j = load $llvm_ty, ptr %pa$j, align 8\n")
+            "$llvm_ty %piv$j"
+        }
+        _ => {
+            let sl = scalar_layout(scalar)
+            tramp_alloca(mut t, "%pa$j", "i64", 8u64, 8u64)?
+            body.push("  store i64 0, ptr %pa$j, align 8\n  store $lty %p$j, ptr %pa$j, align 8\n")
+            trampoline_cell_ptr(mut body, mut t, pa, j, "%pa$j", sl.size, sl.align)?
+        }
+    }
+}
+
+pub fn tramp_int_param(mut body: str, mut t: Tramp, mut traps: TrapSiteTable, m: BirModule, mut memo: AbiMemo, pa: ParamAbi, ty: u32, scalar: BirScalar, j: u64) -> str fails { BodyGap } {
+    if ty.to_u64() >= m.types.len() { fail BodyGap { reason: "trampoline parameter type $ty out of range" } }
+    let lty = llvm_scalar(scalar)
+    if m.types[ty.to_u64()] is BirTypeNode.Bool { body.push("  %pb$j = icmp ne $lty %p$j, 0\n"); return "i1 %pb$j" }
+    // A `view` enum is checked as the enum it views: C handed its tag by value either way.
+    let base: u32 = match m.types[ty.to_u64()] { BirTypeNode.View { elem } => elem, _ => ty }
+    if base.to_u64() >= m.types.len() { fail BodyGap { reason: "trampoline parameter type $base out of range" } }
+    if m.types[base.to_u64()] is BirTypeNode.Enum { def } && memo_enum_row(memo, def) is .Some(row) {
+        let e = m.enums[row.to_u64()]
+        if tramp_is_fieldless_enum(e) {
+            body.push("  ${foreign_tag_bad("%pibad$j", lty, "%p$j", e.variants.len())}\n")
+            tramp_trap_if(mut body, t, mut traps, "assertion_failed", "%pibad$j", "piok$j")
+        }
+    }
+    tramp_scalar_param(mut body, mut t, pa, scalar, j)?
+}
+
+/// [[tramp_foreign_tags]] for C memory of Blood type `ty`, a record or a `view` of one.
+pub fn tramp_foreign_ty_tags(mut body: str, mut t: Tramp, mut traps: TrapSiteTable, m: BirModule, mut memo: AbiMemo, ptr: str, ty: u32, j: u64) {
+    if ty.to_u64() >= m.types.len() { return }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Struct { def } | BirTypeNode.Enum { def } => tramp_foreign_tags(mut body, mut t, mut traps, m, mut memo, ptr, def, j)
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } if elem.to_u64() < m.types.len() => match m.types[elem.to_u64()] {
+            BirTypeNode.Struct { def } | BirTypeNode.Enum { def } => tramp_foreign_tags(mut body, mut t, mut traps, m, mut memo, ptr, def, j)
+            _ => ()
+        }
+        _ => ()
+    }
+}
+
+/// Traps `assertion_failed` when the enum tag at `ptr` is out of `0..variants`.
+pub fn tramp_tag_check(mut body: str, t: Tramp, mut traps: TrapSiteTable, ptr: str, scalar: BirScalar, variants: u64, j: u64) {
+    let lty = llvm_scalar(scalar)
+    let sal = scalar_layout(scalar).align
+    body.push("  %ptv$j = load $lty, ptr $ptr, align $sal\n  ${foreign_tag_bad("%ptbad$j", lty, "%ptv$j", variants)}\n")
+    tramp_trap_if(mut body, t, mut traps, "assertion_failed", "%ptbad$j", "ptok$j")
+}
+
+/// Marshals a by-value C aggregate parameter (`%p<j>`), classified `a` by its whole signature
+/// ([[c_cb_abi]]), into the pointer ready for `trampoline_ptr`. A `ZeroSized` record has no C
+/// argument and reads as a zeroed slot of its own; a record whose registers start at byte
+/// `a.skip` stores them there.
+priv fn tramp_struct_val_param(mut body: str, mut t: Tramp, mut c_params: Vec<str>, m: BirModule, mut memo: EmitMemo, def: u32, a: CAgg, pa: ParamAbi, j: u64) -> str fails { BodyGap } {
+    if a.pass is CPass.ZeroSized {
+        if pa is ParamAbi.Coerced {
+            tramp_alloca(mut t, "%pa$j", WORD_PAIR_TY, 16u64, 8u64)?
+            body.push("  store { i64, i64 } zeroinitializer, ptr %pa$j, align 8\n")
+        } else { tramp_alloca(mut t, "%pa$j", c_agg_type_name(m, mut memo, def)?, a.size, a.align)? }
+        return "%pa$j"
+    }
+    if a.skip > 0 {
+        c_params.push("${a.ty} %p$j")
+        let la: u64 = if a.align > 8 { a.align } else { 8 }
+        let skip_bytes = checked_add(a.skip, a.regs) ?? fail BodyGap { reason: "trampoline: C aggregate size overflow" }
+        if pa is ParamAbi.Coerced { tramp_alloca(mut t, "%pa$j", WORD_PAIR_TY, 16u64, la)? } else { tramp_alloca(mut t, "%pa$j", "[$skip_bytes x i8]", skip_bytes, la)? }
+        body.push("  call void @llvm.memset.p0.i64(ptr nonnull align $la %pa$j, i8 0, i64 $skip_bytes, i1 false)\n  %pask$j = getelementptr inbounds i8, ptr %pa$j, i64 ${a.skip}\n  store ${a.ty} %p$j, ptr %pask$j, align 8\n")
+        return "%pa$j"
+    }
+    if c_in_memory(a) {
+        c_params.push(if a.pass is CPass.ByVal { "${a.arg} %p$j" } else { "ptr nonnull align ${a.align} %p$j" })
+        if pa is ParamAbi.Coerced && a.size < 16 {
+            let la: u64 = if a.align > 8 { a.align } else { 8 }
+            tramp_alloca(mut t, "%pa$j", WORD_PAIR_TY, 16u64, la)?
+            body.push("  store { i64, i64 } zeroinitializer, ptr %pa$j, align 8\n  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align $la %pa$j, ptr nonnull align ${a.align} %p$j, i64 ${a.size}, i1 false)\n")
+            "%pa$j"
+        } else { "%p$j" }
+    } else {
+        let al: u64 = a.align
+        c_params.push("${a.arg} %p$j")
+        if pa is ParamAbi.Coerced {
+            let la: u64 = if a.align > 8 { a.align } else { 8 }
+            tramp_alloca(mut t, "%pa$j", WORD_PAIR_TY, 16u64, la)?
+            body.push("  store { i64, i64 } zeroinitializer, ptr %pa$j, align 8\n  store ${a.ty} %p$j, ptr %pa$j, align $al\n")
+        } else {
+            if a.ty == "i1" {
+                tramp_alloca(mut t, "%pa$j", "i8", 1u64, al)?
+                push_bool_store(mut body, plain_frame(), "%p$j", "%pa$j", al, "%pbz$j")
+            } else {
+                let ptr_size = ptr_bytes(target_ptr_width(t.target))
+                let own_slot = a.size > a.regs || tramp_reg_cover(a.ty, a.size, ptr_size) < a.size
+                // AAPCS64 HFAs have no padding and `a.regs` is capped at 16 for 24/32-byte HFAs.
+                if own_slot && !(a.pass is CPass.Hfa) {
+                    tramp_alloca(mut t, "%pa$j", c_agg_type_name(m, mut memo, def)?, a.size, a.align)?
+                } else {
+                    let rsz = tramp_carrier_alloc_size(a, ptr_size)?
+                    tramp_alloca(mut t, "%pa$j", a.ty, rsz, al)?
+                }
+                body.push("  store ${a.ty} %p$j, ptr %pa$j, align $al\n")
+            }
+        }
+        "%pa$j"
+    }
+}
+
+/// The bytes the pointer `tramp_struct_val_param` returns names: a `Coerced` pair staged in
+/// `%pa<j>` holds all 16, while a C cell keeps the record's own size and alignment.
+pub fn tramp_struct_val_extent(a: CAgg, pa: ParamAbi) -> (u64, u64) {
+    if pa is ParamAbi.Coerced && (!c_in_memory(a) || a.size < 16) { (16u64, 8u64) } else { (a.size, a.align) }
+}
+
+/// Round a non-zero LLVM scalar/vector store size (up to 16 bytes) up to its power-of-two ABI
+/// allocation size under Blood's target data layouts (e.g. `i24` -> 4, `i40..i56` -> 8).
+priv fn tramp_pow2_alloc_bytes(bytes: u64) -> Option<u64> {
+    if bytes == 0u64 { Option.None }
+    else if bytes <= 1u64 { Option.Some(1u64) }
+    else if bytes <= 2u64 { Option.Some(2u64) }
+    else if bytes <= 4u64 { Option.Some(4u64) }
+    else if bytes <= 8u64 { Option.Some(8u64) }
+    else if bytes <= 16u64 { Option.Some(16u64) }
+    else { Option.None }
+}
+
+/// Exact LLVM `DataLayout::getTypeAllocSize` in bytes for a register-passed [[CAgg]] carrier `a.ty`.
+priv fn tramp_carrier_alloc_size(a: CAgg, ptr_sz: u64) -> u64 fails { BodyGap } {
+    match a.pass {
+        CPass.Hfa | CPass.Scalar => a.size
+        CPass.Word => 8u64
+        CPass.Wide | CPass.Pair => 16u64
+        CPass.Eightbytes => {
+            let raw: [u8] = a.ty
+            // `sysv_pair` guarantees the second member begins at byte 8 with 8-byte struct align.
+            if raw.len() >= 2u64 && raw[0] == '{' && raw[raw.len() - 1u64] == '}' { return 16u64 }
+            let direct = tramp_elem_bits(raw, ptr_sz * 8u64)
+            if direct > 0u64 {
+                return tramp_pow2_alloc_bytes((direct + 7u64) / 8u64)
+                    ?? fail BodyGap { reason: "trampoline: unexpected C aggregate carrier type ${a.ty}" }
+            }
+            if raw.len() >= 5u64 && raw[0] == '<' && raw[raw.len() - 1u64] == '>' {
+                let sp: u64 = 1u64
+                let count: u64 = 0u64
+                let overflow: bool = false
+                while sp < raw.len() && raw[sp] >= '0' && raw[sp] <= '9' {
+                    let d: u64 = (raw[sp] - '0').to_u64()
+                    if count > (128u64 - d) / 10u64 { overflow = true } else { count = count * 10u64 + d }
+                    sp = sp + 1u64
+                }
+                if !overflow && sp > 1u64 && sp + 3u64 < raw.len() && raw[sp] == ' ' && raw[sp + 1u64] == 'x' && raw[sp + 2u64] == ' ' {
+                    let eb = tramp_elem_bits(raw[sp + 3u64..raw.len() - 1u64], ptr_sz * 8u64)
+                    if eb > 0u64 && count > 0u64 && count <= 128u64 / eb {
+                        return tramp_pow2_alloc_bytes((count * eb + 7u64) / 8u64)
+                            ?? fail BodyGap { reason: "trampoline: unexpected C aggregate carrier type ${a.ty}" }
+                    }
+                }
+            }
+            fail BodyGap { reason: "trampoline: unexpected C aggregate carrier type ${a.ty}" }
+        }
+        CPass.ZeroSized | CPass.Memory | CPass.ByVal => fail BodyGap { reason: "trampoline: non-register C aggregate cannot stage into carrier slot" }
+    }
+}
+
+/// Bit width of a known LLVM scalar/pointer type `s`, or `0` when unknown (caller uses `size`).
+priv fn tramp_elem_bits(s: [u8], ptr_bits: u64) -> u64 {
+    if std.bytes.eq(s, b"i1") { 1 }
+    else if std.bytes.eq(s, b"i8") { 8 }
+    else if std.bytes.eq(s, b"i16") || std.bytes.eq(s, b"half") { 16 }
+    else if std.bytes.eq(s, b"i24") { 24 }
+    else if std.bytes.eq(s, b"i32") || std.bytes.eq(s, b"float") { 32 }
+    else if std.bytes.eq(s, b"i40") { 40 }
+    else if std.bytes.eq(s, b"i48") { 48 }
+    else if std.bytes.eq(s, b"i56") { 56 }
+    else if std.bytes.eq(s, b"i64") || std.bytes.eq(s, b"double") { 64 }
+    else if std.bytes.eq(s, b"ptr") { ptr_bits }
+    else if std.bytes.eq(s, b"i128") || std.bytes.eq(s, b"fp128") { 128 }
+    else { 0 }
+}
+
+/// Store-size bytes of a `size`-byte record that C's register type `ty` covers (given target
+/// pointer width `ptr_sz`): prevents over-reading in [[tramp_struct_val_param]] and over-writing
+/// `%rpair` in [[tramp_c_struct_ret]] when an over-aligned or trailing-eightbyte record coerces to
+/// a narrower scalar, vector `<W x E>` (bit-packed for `i1`), or array `[W x E]` (byte-padded).
+priv fn tramp_reg_cover(ty: str, size: u64, ptr_sz: u64) -> u64 {
+    if size == 0 { return 0 }
+    let ptr_bits: u64 = ptr_sz * 8
+    let raw: [u8] = ty
+    let direct: u64 = tramp_elem_bits(raw, ptr_bits)
+    let w: u64 = if direct > 0 { (direct + 7) / 8 }
+        else if raw.len() >= 5 && ((raw[0] == '<' && raw[raw.len() - 1] == '>') || (raw[0] == '[' && raw[raw.len() - 1] == ']')) {
+            let is_vec: bool = raw[0] == '<'
+            let max_bits: u64 = if size <= std.u64.MAX / 8 { size * 8 } else { std.u64.MAX }
+            let sp: u64 = 1
+            let count: u64 = 0
+            let overflow: bool = false
+            while sp < raw.len() && raw[sp] >= '0' && raw[sp] <= '9' {
+                let d: u64 = (raw[sp] - '0').to_u64()
+                if max_bits < d || count > (max_bits - d) / 10 { overflow = true }
+                else { count = count * 10 + d }
+                sp = sp + 1
+            }
+            if !overflow && sp > 1 && sp + 3 < raw.len() && raw[sp] == ' ' && raw[sp + 1] == 'x' && raw[sp + 2] == ' ' {
+                let eb: u64 = tramp_elem_bits(raw[sp + 3..raw.len() - 1], ptr_bits)
+                if eb > 0 && count > 0 {
+                    if is_vec {
+                        if count <= max_bits / eb { (count * eb + 7) / 8 } else { size }
+                    } else if eb == 1 || eb == 8 || eb == 16 || eb == 32 || eb == 64 || eb == 128 {
+                        // Restrict array stride to element widths whose LLVM alloc size equals store size.
+                        let ebytes: u64 = (eb + 7) / 8
+                        if count <= size / ebytes { count * ebytes } else { size }
+                    } else { size }
+                } else { size }
+            } else { size }
+        } else { size }
+    if w < size { w } else { size }
+}
+
+/// Marshals an aggregate return value at `vp` into C's return register or `%sret`.
+priv fn tramp_c_struct_ret(mut body: str, mut t: Tramp, m: BirModule, mut memo: EmitMemo, def: u32, vp: str) -> Option<str> fails { BodyGap } {
+    let target = t.target
+    let a = c_aggregate(m, mut memo, target, def)?
+    match a.pass {
+        CPass.ZeroSized => Option<str>.None
+        CPass.Hfa | CPass.Word => { body.push("  %rs = load ${a.ret}, ptr $vp, align ${a.align}\n"); Option<str>.Some("%rs") }
+        CPass.Memory | CPass.ByVal => {
+            body.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align ${a.align} %sret, ptr nonnull align ${a.align} $vp, i64 ${a.size}, i1 false)\n")
+            Option<str>.None
+        }
+        _ => {
+            let bytes: u64 = a.size - a.skip
+            let fit = if bytes < a.regs { bytes } else { a.regs }
+            let ptr_size = ptr_bytes(target_ptr_width(target))
+            let cover = tramp_reg_cover(a.ty, bytes, ptr_size)
+            let used = if cover < fit { cover } else { fit }
+            let ra: u64 = if a.align > 8 { a.align } else { 8 }
+            let (from, from_al): (str, u64) = if a.skip == 0 { (vp.clone(), a.align) } else {
+                body.push("  %rsk = getelementptr inbounds i8, ptr $vp, i64 ${a.skip}\n")
+                ("%rsk", if a.align < 8 { a.align } else { 8u64 })
+            }
+            if a.ty == "i1" {
+                body.push("  %rs.b8 = load i8, ptr $from, align 1, !range !{i8 0, i8 2}\n  %rs = trunc i8 %rs.b8 to i1\n")
+            } else {
+                let rsz = tramp_carrier_alloc_size(a, ptr_size)?
+                tramp_alloca(mut t, "%rpair", a.ty, rsz, ra)?
+                body.push("  store ${a.ty} zeroinitializer, ptr %rpair, align $ra\n  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align $ra %rpair, ptr nonnull align $from_al $from, i64 $used, i1 false)\n  %rs = load ${a.ty}, ptr %rpair, align $ra\n")
+            }
+            Option<str>.Some("%rs")
+        }
+    }
+}
+
+@derive(Copy)
+priv enum TrampSret { Direct, Indirect }
+
+priv fn tramp_lower_ret(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, ret: CRet, sret: TrampSret, mut c_params: Vec<str>, mut regions: Vec<CRegion>, unsupported: str) -> (str, str) fails { BodyGap } {
+    let c_sret = sret is TrampSret.Indirect
+    if ret is CRet.StructVal { def } && c_sret {
+        regions.push(CRegion { ptr: "%sret", bytes: "${c_aggregate(m, mut memo, target, def)?.size}", mutable: true, noalias: true })
+    }
+    let rt: str = match ret {
+        CRet.Void => "void"
+        CRet.Int { scalar } | CRet.Float { scalar } => llvm_scalar(scalar)
+        CRet.Handle { .. } => "ptr"
+        CRet.StructVal { def } => {
+            let a = c_aggregate(m, mut memo, target, def)?
+            if c_sret { push_front(mut c_params, render_sret_arg(c_agg_type_name(m, mut memo, def)?, a.align, SretAccess.Blood, "%sret")); "void" } else { a.ret.clone() }
+        }
+        _ => fail BodyGap { reason: unsupported.clone() }
+    }
+    let ext: str = match ret { CRet.Int { scalar } => c_extension_for(target, scalar), _ => "" }
+    if ext.len() > 0 { ext.push(" ") }
+    (rt, ext)
+}

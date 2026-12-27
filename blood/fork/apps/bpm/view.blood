@@ -1,0 +1,339 @@
+/// What the list shows: which rows pass the filter, in which order, at which tree depth. Pure over
+/// `procs.Row`s, so the TUI and the snapshot print the same list.
+namespace bpm
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SortKey { Cpu, Mem, Pid, Name, Start }
+
+pub const SORT_KEYS: [SortKey; 5] = [.Cpu, .Mem, .Pid, .Name, .Start]
+
+pub fn SortKey.name(k: SortKey) -> str {
+    match k { .Cpu => "cpu", .Mem => "mem", .Pid => "pid", .Name => "name", .Start => "start" }
+}
+
+pub fn sort_key_named(s: str) -> Option<SortKey> {
+    for k in SORT_KEYS { if k.name() == s { break .Some(k) } } else { .None }
+}
+
+/// The key after `k` in `SORT_KEYS`, wrapping.
+pub fn SortKey.next(k: SortKey) -> SortKey {
+    let i: u64 = for j in 0..SORT_KEYS.len { if SORT_KEYS[j] == k { break j } } else { 0 }
+    SORT_KEYS[(i + 1) % SORT_KEYS.len]
+}
+
+/// Each key's natural direction: busiest, biggest and newest first; pids and names ascending.
+pub fn SortKey.descending(k: SortKey) -> bool {
+    match k { .Cpu | .Mem | .Start => true, .Pid | .Name => false }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Layout { Flat, Tree }
+
+/// Whether kernel threads are listed.
+@derive(Copy, std.Eq, std.Show)
+pub enum KernelView { Show, Hide }
+
+/// The list's settings, shared by both modes and set by the same flags.
+pub struct ViewOpts {
+    sort: SortKey = .Cpu,
+    reverse: bool = false,
+    filter: str = "",
+    layout: Layout = .Flat,
+    kernel: KernelView = .Hide,
+    /// bpm's own pid: a filter never matches bpm itself (its arguments name the filter).
+    own: u32 = 0,
+}
+
+/// Whether `r` is listed under `opts`' kernel setting.
+pub fn listed(r: procs.Row, opts: ViewOpts) -> bool {
+    if opts.filter.len() > 0 && opts.own != 0 && r.pid == opts.own { return false }
+    !(opts.kernel is .Hide && r.kind is .Kernel)
+}
+
+/// One shown line: the index of its row and, in a tree, its prefix of guides (`│ `, `├─`, `└─`).
+pub struct Line { row: u64, depth: u64, guide: str }
+
+/// The command a row shows: its arguments joined by spaces, or `[name]` when it has none (a
+/// kernel thread, or a process whose arguments this user may not read). Not escaped.
+pub fn command_of(r: procs.Row) -> str {
+    if r.args.len() == 0 { return "[${r.name}]" }
+    std.text.join(r.args, " ")
+}
+
+/// Whether `needle` holds an ASCII uppercase letter, which no lowercased haystack can contain.
+priv fn needle_has_upper(needle: [u8]) -> bool {
+    for i in 0..needle.len {
+        let b: u8 = needle[i]
+        if b >= 'A' && b <= 'Z' { return true }
+    }
+    false
+}
+
+/// Byte order of `a` and `b` under the ASCII fold of [[std.text.ascii_lower_str]], with the
+/// same result and no heap allocation.
+priv fn ascii_cmp_icase(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0..n {
+        let x: u8 = std.text.ascii_lower(ab[i])
+        let y: u8 = std.text.ascii_lower(bb[i])
+        if x < y { return .Less }
+        if x > y { return .Greater }
+    }
+    ab.len.cmp(bb.len)
+}
+
+/// Whether `needle` is exactly the canonical decimal form of `pid`: digits only, no sign, no
+/// leading zeros except `"0"`, the way `"${pid}"` prints it. No allocation.
+priv fn pid_eq_str(pid: u32, needle: str) -> bool {
+    let n: u64 = needle.len
+    if n == 0 || n > 10 { return false }
+    if n > 1 && needle.byte(0) == '0' { return false }
+    let value: u64 = 0
+    for i in 0..n {
+        let b: u8 = needle.byte(i)
+        if b < '0' || b > '9' { return false }
+        value = value * 10 + (b - '0').to_u64()
+    }
+    value == pid.to_u64()
+}
+
+/// Whether folding `hay` with only ASCII `A`..`Z` contains `needle`: identical to
+/// `std.text.ascii_lower_str(hay).contains(needle)` and zero-alloc. A needle with ASCII
+/// uppercase never matches because a folded haystack holds none.
+priv fn slice_contains_folded(hay: [u8], needle: [u8]) -> bool {
+    let m: u64 = needle.len
+    if m == 0 { return true }
+    if m > hay.len { return false }
+    let f0: u8 = needle[0]
+    loop (from: u64 = 0) {
+        let pos: u64 = if f0 >= 'a' && f0 <= 'z' {
+            std.bytes.find_byte2(hay, from, hay.len, f0, f0 - 32)
+        } else {
+            std.bytes.find_byte(hay, from, hay.len, f0)
+        }
+        if pos >= hay.len { break false }
+        if hay.len - pos < m { break false }
+        let matched: bool = loop (k: u64 = 0) {
+            if k >= m { break true }
+            if std.text.ascii_lower(hay[pos + k]) != needle[k] { break false }
+            continue(k + 1)
+        }
+        if matched { break true }
+        continue(pos + 1)
+    }
+}
+
+/// `std.text.ascii_lower_str(hay).contains(needle_lower)` without allocating; an ASCII
+/// uppercase byte in `needle_lower` returns false, as the lowered haystack has none.
+priv fn ascii_contains_lower(hay: [u8], needle_lower: [u8]) -> bool {
+    if needle_has_upper(needle_lower) { return false }
+    slice_contains_folded(hay, needle_lower)
+}
+
+/// Whether `"[" + name + "]"` folded contains `needle`, without building the string.
+priv fn bracket_name_contains_lower(name: str, needle: [u8]) -> bool {
+    let m: u64 = needle.len
+    if m == 0 { return true }
+    let n: u64 = name.len + 2
+    if m > n { return false }
+    let last: u64 = n - m
+    for start in 0..(last + 1) {
+        let matched: bool = loop (k: u64 = 0) {
+            if k >= m { break true }
+            let at: u64 = start + k
+            let hb: u8 = if at == 0 { '[' } else if at <= name.len { name.byte(at - 1) } else { ']' }
+            if std.text.ascii_lower(hb) != needle[k] { break false }
+            continue(k + 1)
+        }
+        if matched { return true }
+    }
+    false
+}
+
+/// Whether `needle` matches the virtual `join(args, " ")` starting at byte `start_off` of
+/// `args[start_arg]`, or at the separator after that argument when `start_off` is its length.
+priv fn args_match_at(args: [str], start_arg: u64, start_off: u64, needle: [u8]) -> bool {
+    loop (mi: u64 = 0, ai: u64 = start_arg, off: u64 = start_off) {
+        if mi >= needle.len { break true }
+        if ai >= args.len { break false }
+        let ab: [u8] = args[ai]
+        if off > ab.len { break false }
+        if off == ab.len && ai + 1 >= args.len { break false }
+        let hb: u8 = if off < ab.len { ab[off] } else { ' ' }
+        if std.text.ascii_lower(hb) != needle[mi] { break false }
+        if off + 1 < ab.len {
+            continue(mi + 1, ai, off + 1)
+        }
+        if off + 1 == ab.len && ai + 1 < args.len {
+            continue(mi + 1, ai, off + 1)
+        }
+        continue(mi + 1, ai + 1, 0)
+    }
+}
+
+/// Whether `needle` (nonempty, lowercased, holding a space) appears in `join(args, " ")`.
+priv fn args_contains_with_space(args: [str], needle: [u8]) -> bool {
+    let first: u8 = needle[0]
+    for ai in 0..args.len {
+        let ab: [u8] = args[ai]
+        for off in 0..ab.len {
+            if std.text.ascii_lower(ab[off]) == first && args_match_at(args, ai, off, needle) {
+                return true
+            }
+        }
+        if ai + 1 < args.len && first == ' ' && args_match_at(args, ai, ab.len, needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `command_of(r)` folded contains `needle`, without allocating the lowered command
+/// or the joined arguments.
+priv fn command_contains_lower(r: procs.Row, needle_lower: [u8]) -> bool {
+    if needle_has_upper(needle_lower) { return false }
+    if needle_lower.len == 0 { return true }
+    let n: u64 = r.args.len()
+    if n == 0 { return bracket_name_contains_lower(r.name, needle_lower) }
+    if n == 1 {
+        let only: [u8] = r.args[0]
+        return slice_contains_folded(only, needle_lower)
+    }
+    if std.bytes.find_byte(needle_lower, 0, needle_lower.len, ' ') < needle_lower.len {
+        return args_contains_with_space(r.args.view_of(), needle_lower)
+    }
+    for i in 0..n {
+        let arg: [u8] = r.args[i]
+        if slice_contains_folded(arg, needle_lower) { return true }
+    }
+    false
+}
+
+/// Whether `r` matches `needle` (already lowercased): a substring of its name, command or
+/// user, or exactly its pid. An empty needle matches everything.
+pub fn matches(r: procs.Row, needle: str) -> bool {
+    if needle.len() == 0 { return true }
+    if pid_eq_str(r.pid, needle) { return true }
+    let nb: [u8] = needle
+    let name_b: [u8] = r.name
+    let user_b: [u8] = r.user
+    ascii_contains_lower(name_b, nb) || command_contains_lower(r, nb) || ascii_contains_lower(user_b, nb)
+}
+
+/// `a` against `b` under `key` in its natural direction, ties broken by pid so the order is
+/// total and stable across refreshes.
+pub fn compare(a: procs.Row, b: procs.Row, key: SortKey) -> Ordering {
+    let o: Ordering = match key {
+        .Cpu => b.cpu_tenths.cmp(a.cpu_tenths),
+        .Mem => b.rss_bytes.cmp(a.rss_bytes),
+        .Pid => a.pid.cmp(b.pid),
+        .Name => ascii_cmp_icase(a.name, b.name),
+        .Start => b.start().cmp(a.start()),
+    }
+    match o { .Equal => a.pid.cmp(b.pid), _ => o }
+}
+
+priv fn compare_idx(rows: [procs.Row], x: u64, y: u64, opts: ViewOpts) -> Ordering {
+    let o: Ordering = compare(rows[x], rows[y], opts.sort)
+    let d: Ordering = if opts.reverse { o.reverse() } else { o }
+    match d { .Equal => x.cmp(y), _ => d }
+}
+
+priv fn ordered(rows: [procs.Row], move idx: Vec<u64>, opts: ViewOpts) -> Vec<u64> {
+    let out: Vec<u64> = idx
+    out.sort_by(|x: u64, y: u64| -> Ordering { compare_idx(rows, x, y, opts) })
+    out
+}
+
+/// The lines to show for `rows` under `opts`. Flat: the matching rows, sorted. Tree: every
+/// process under its parent, siblings sorted, keeping a row when it or anything beneath it
+/// matches; a process whose parent is not listed is a root, and any `ppid` cycle is broken at
+/// its first row in sort order so no process is dropped.
+pub fn arrange(rows: [procs.Row], opts: ViewOpts) -> Vec<Line> {
+    let needle: str = std.text.ascii_lower_str(opts.filter)
+    let lines: Vec<Line> = []
+    if opts.layout is .Flat {
+        let keep: Vec<u64> = []
+        for i in 0..rows.len { if listed(rows[i], opts) && matches(rows[i], needle) { keep.push(i) } }
+        for i in ordered(rows, move keep, opts) { lines.push(Line { row: i, depth: 0, guide: "" }) }
+        return lines
+    }
+    let at: Map<u64, u64> = Map.with_capacity(rows.len)
+    for i in 0..rows.len { if listed(rows[i], opts) { at.insert(rows[i].pid.to_u64(), i) } }
+    let parent: Vec<Option<u64>> = Vec.with_capacity(rows.len)
+    for i in 0..rows.len {
+        let pp: u64 = rows[i].ppid.to_u64()
+        parent.push(if pp == rows[i].pid.to_u64() { .None } else { at.get_cloned(pp) })
+    }
+    let shown: Vec<bool> = Vec.with_capacity(rows.len)
+    for _ in 0..rows.len { shown.push(false) }
+    for i in 0..rows.len {
+        if !listed(rows[i], opts) || !matches(rows[i], needle) { continue }
+        loop (cur: Option<u64> = .Some(i)) {
+            let .Some(c) = cur else { break }
+            if shown[c] { break }
+            shown[c] = true
+            continue(parent[c])
+        }
+    }
+    // Break any 2+ node ppid cycle among shown rows by promoting its first row in sort order to
+    // a root, so no cycle or attached subtree vanishes and sibling guides stay exact.
+    // state: 0 = unvisited, 1 = on current walk, 2 = settled.
+    let state: Vec<u8> = Vec.with_capacity(rows.len)
+    for _ in 0..rows.len { state.push(0) }
+    for i in 0..rows.len {
+        if !shown[i] || state[i] != 0 { continue }
+        let entry_opt: Option<u64> = loop (cur: Option<u64> = .Some(i)) {
+            let .Some(u) = cur else { break .None }
+            if state[u] == 1 { break .Some(u) }
+            if state[u] == 2 { break .None }
+            state[u] = 1
+            continue(parent[u])
+        }
+        let cut: Option<u64> = match entry_opt {
+            .Some(entry) => {
+                let best: u64 = entry
+                loop (u: u64 = parent[entry] ?? entry) {
+                    if u == entry { break }
+                    if compare_idx(rows, u, best, opts) is .Less { best = u }
+                    continue(parent[u] ?? entry)
+                }
+                .Some(best)
+            },
+            .None => .None,
+        }
+        // Settle the walk before severing the cycle edge so every member turns 2.
+        loop (cur: Option<u64> = .Some(i)) {
+            let .Some(u) = cur else { break }
+            if state[u] == 2 { break }
+            state[u] = 2
+            continue(parent[u])
+        }
+        if cut is .Some(best) { parent[best] = .None }
+    }
+    let kids: Vec<Vec<u64>> = Vec.with_capacity(rows.len)
+    for _ in 0..rows.len { kids.push([]) }
+    let roots: Vec<u64> = []
+    for i in 0..rows.len {
+        if !shown[i] { continue }
+        match parent[i] { .Some(p) => kids[p].push(i), .None => roots.push(i) }
+    }
+    // Depth-first with an explicit stack of (row, depth, guide prefix, last sibling).
+    let stack: Vec<(u64, u64, str, bool)> = []
+    let top: Vec<u64> = ordered(rows, move roots, opts)
+    for k in 0..top.len() { let j: u64 = top.len() - 1 - k; stack.push((top[j], 0, "", true)) }
+    while (try stack.pop()) is .Ok(item) {
+        let (i, depth, pre, last) = item
+        let guide: str = if depth == 0 { "" } else if last { "${pre}└─" } else { "${pre}├─" }
+        lines.push(Line { row: i, depth, guide })
+        let child_pre: str = if depth == 0 { "" } else if last { "${pre}  " } else { "${pre}│ " }
+        let ch: Vec<u64> = ordered(rows, move kids[i].clone(), opts)
+        for k in 0..ch.len() {
+            let j: u64 = ch.len() - 1 - k
+            stack.push((ch[j], depth + 1, child_pre.clone(), k == 0))
+        }
+    }
+    lines
+}

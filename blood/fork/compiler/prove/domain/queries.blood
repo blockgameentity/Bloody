@@ -1,0 +1,975 @@
+/// Domain proof queries: nowrap, safe, GVN, bilinear/grid bounds, index/slice/span/copy, and unsigned ordering.
+namespace blood.prove;
+
+priv fn vb_ty_int(types: Vec<compiler.BirTypeNode>, ty: u32) -> Option<(u8, bool)> {
+    if ty.to_u64() >= types.len() { return Option.None }
+    let sp: Option<Span> = match types[ty.to_u64()] {
+        compiler.BirTypeNode.Scalar { scalar } | compiler.BirTypeNode.Simd { lane: scalar, .. } => vb_scalar_span(scalar)
+        _ => Option.None
+    }
+    match sp {
+        Option.Some { value: Span.Unsigned { bits, .. } } => Option.Some { value: (bits, false) }
+        Option.Some { value: Span.Signed { bits, .. } } => Option.Some { value: (bits, true) }
+        _ => Option.None
+    }
+}
+priv fn vb_dst_int(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, dst: u32) -> Option<(u8, bool)> {
+    if dst.to_u64() >= f.reg_types.len() { return Option.None }
+    vb_ty_int(types, f.reg_types[dst.to_u64()])
+}
+priv fn vb_aff_unsigned(f: FlowFacts, aff: Aff) -> bool {
+    FlowFacts.aff_span(f, aff) is Option.Some { value: Span.Unsigned }
+}
+priv fn vb_proves_lane_nowrap(types: Vec<compiler.BirTypeNode>, mut sc: DiffScratch, env: BirEnv, law: WrapOp, ty: u32, lhs_r: u32, rhs_r: u32) -> bool {
+    let Option.Some { value: (bits, signed) } = vb_ty_int(types, ty) else { return false }
+    let Option.Some { value: la } = vb_reg(env, lhs_r) else { return false }
+    let Option.Some { value: ra } = vb_reg(env, rhs_r) else { return false }
+    let Option.Some { value: ls } = FlowFacts.aff_span(env.facts, la) else { return false }
+    let Option.Some { value: rs } = FlowFacts.aff_span(env.facts, ra) else { return false }
+    (match law {
+        WrapOp.Add => check_add_nowrap(bits, signed, ls, rs)
+        WrapOp.Sub => check_sub_nowrap(bits, signed, ls, rs, !signed && vb_proves_u_le(mut sc, env.facts, ra, la, BoundKind.Inclusive))
+        WrapOp.Mul => check_mul_nowrap(bits, signed, ls, rs)
+    }) is WrapVerdict.Holds
+}
+priv fn vb_aff_eq(a: Aff, b: Aff) -> bool { a.root == b.root && a.offset == b.offset && a.scale == b.scale }
+@inline priv fn vb_aff_pair_eq(la: Aff, ra: Aff, a0: Aff, a1: Aff, comm: bool) -> bool {
+    (vb_aff_eq(la, a0) && vb_aff_eq(ra, a1)) || (comm && vb_aff_eq(la, a1) && vb_aff_eq(ra, a0))
+}
+
+priv fn vb_cast_gvn_find(env: BirEnv, tag: u8, src_ty: u32, dst_ty: u32, sa: Aff) -> Option<u32> {
+    if env.cast_gvn.len() == 0 { return Option.None }
+    for i: u64 in 0..env.cast_gvn.len() {
+        let (r, ct, st, dt, a) = env.cast_gvn[i]
+        if ct == tag && st == src_ty && dt == dst_ty && vb_aff_eq(sa, a) { return Option.Some(r) }
+    }
+    Option.None
+}
+
+/// GVN for deterministic unsigned wrapping `IntAddWrap` (`tag = 0`, commutative) and
+/// `IntSubWrap` (`tag = 1`, ordered). Separate from `add_gvn` so wrapping results never prove no-wrap.
+priv fn vb_wrap_gvn_find(env: BirEnv, tag: u8, bits: u8, la: Aff, ra: Aff) -> Option<u32> {
+    if env.wrap_gvn.len() == 0 { return Option.None }
+    for i: u64 in 0..env.wrap_gvn.len() {
+        let (r, wt, wb, a0, a1) = env.wrap_gvn[i]
+        if wt == tag && wb == bits && vb_aff_pair_eq(la, ra, a0, a1, tag == 0u8) {
+            return Option.Some(r)
+        }
+    }
+    Option.None
+}
+priv fn vb_add_gvn_find(env: BirEnv, bits: u8, la: Aff, ra: Aff) -> Option<u32> {
+    if env.add_gvn.len() == 0 || la.scale < 1 || ra.scale < 1 { return Option.None }
+    for i: u64 in 0..env.add_gvn.len() {
+        let (r, ab, a0, a1) = env.add_gvn[i]
+        if ab == bits && vb_aff_pair_eq(la, ra, a0, a1, true) {
+            return Option.Some(r)
+        }
+    }
+    Option.None
+}
+
+/// If `la + ra` shares one addend with a dominating non-wrapping unsigned sum `s = c + d` of the
+/// same bit width and the other addend is proved `<=` (or `<`), returns `Some((s, strict))`,
+/// proving `la + ra <= s` (resp. `< s`) without overflow.
+priv fn vb_add_monotone_bound(mut sc: DiffScratch, env: BirEnv, bits: u8, la: Aff, ra: Aff) -> Option<(u32, bool)> {
+    if env.add_gvn.len() == 0 || la.scale < 1 || ra.scale < 1 { return Option.None }
+    let best: Option<(u32, bool)> = Option.None
+    for i: u64 in 0..env.add_gvn.len() {
+        let (s, ab, c, d) = env.add_gvn[i]
+        if ab != bits { continue }
+        for (same, x, y) in [
+            (vb_aff_eq(ra, d), la, c),
+            (vb_aff_eq(la, c), ra, d),
+            (vb_aff_eq(ra, c), la, d),
+            (vb_aff_eq(la, d), ra, c),
+        ] {
+            if !same { continue }
+            if vb_proves_u_le(mut sc, env.facts, x, y, BoundKind.Strict) { return Option.Some((s, true)) }
+            if best is Option.None && vb_proves_u_le(mut sc, env.facts, x, y, BoundKind.Inclusive) { best = Option.Some((s, false)) }
+        }
+    }
+    best
+}
+
+/// Tightest proved non-positive integer difference `d <= 0` with `a - b <= d` for two scale-1
+/// unsigned affine terms whose upper/lower endpoints are `a_hi` and `b_lo`.
+priv fn vb_u_diff_le0(mut sc: DiffScratch, f: FlowFacts, a: Aff, a_hi: u64, b: Aff, b_lo: u64) -> Option<i64> {
+    if a.scale != 1 || b.scale != 1 { return Option.None }
+    if a.root == b.root {
+        return match sub_i64(a.offset, b.offset) {
+            Option.Some { value: d } if d <= 0 => Option.Some(d)
+            _ => Option.None
+        }
+    }
+    let best: Option<i64> = if a_hi <= b_lo {
+        let gap = b_lo - a_hi
+        let d = if gap > std.i64.MAX.to_u64() { -std.i64.MAX } else { -(gap.to_i64()) }
+        Option.Some(d)
+    } else { Option.None }
+    if facts_diff_bound(f, a.root, b.root, mut sc) is Option.Some { value: c } {
+        if add_i64(c, a.offset) is Option.Some { value: t } {
+            if sub_i64(t, b.offset) is Option.Some { value: d } && d <= 0 {
+                best = match best {
+                    Option.Some { value: cur } if cur <= d => best
+                    _ => Option.Some(d)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn vb_min_i64_opt(best: Option<i64>, cand: i64) -> Option<i64> {
+    match best {
+        Option.Some { value: cur } if cur <= cand => best
+        _ => Option.Some(cand)
+    }
+}
+
+priv fn vb_fold_scaled_le0(best: Option<i64>, raw: i64, a_off: i64, b_off: i64) -> Option<i64> {
+    if add_i64(raw, a_off) is Option.Some { value: t1 } {
+        if sub_i64(t1, b_off) is Option.Some { value: d } && d <= 0 {
+            return vb_min_i64_opt(best, d)
+        }
+    }
+    best
+}
+
+priv fn vb_diff_synced(f: FlowFacts, ns: u64, from: u32, to: u32, mut sc: DiffScratch, mut synced: bool) -> Option<i64> {
+    if from == to { return Option.Some(0i64) }
+    if f.edges.len() == 0 || from.to_u64() >= ns || to.to_u64() >= ns { return Option.None }
+    if !synced { facts_ensure_synced(f, mut sc, true); synced = true }
+    facts_diff_synced_q(f, ns, from, to, mut sc)
+}
+
+/// Tightest proved non-positive integer difference `d <= 0` with `a - b <= d` where `a` has
+/// `scale >= 1` and `b` has `scale == 1` (reusing `vb_u_diff_le0` when `a.scale == 1`, matching
+/// `a.scale * se.a - se.b <= se.c` with root-diff lookup `a.root - se.a <= d1`, and chaining
+/// 2-hop scaled edges via `facts_scaled_chain_bound` otherwise).
+priv fn vb_u_diff_to_unit_le0(mut sc: DiffScratch, f: FlowFacts, a: Aff, a_hi: u64, b: Aff, b_lo: u64) -> Option<i64> {
+    if b.scale != 1 || a.scale < 1 { return Option.None }
+    if a.scale == 1 { return vb_u_diff_le0(mut sc, f, a, a_hi, b, b_lo) }
+    let nse = f.scaled_edges.len()
+    if nse == 0 || !vb_aff_unsigned(f, a) || !vb_aff_unsigned(f, b) { return Option.None }
+    let ns = f.spans.len()
+    let synced = false
+    let best: Option<i64> = Option.None
+    for ei: u64 in 0..nse {
+        let se = f.scaled_edges[ei]
+        if se.sa != a.scale || se.sb != 1 { continue }
+        let d1: i64 = if a.root == se.a { 0i64 } else {
+            let Option.Some { value: v } = vb_diff_synced(f, ns, a.root, se.a, mut sc, mut synced) else { continue }
+            v
+        }
+        let Option.Some { value: sd1 } = mul_i64(se.sa, d1) else { continue }
+        let Option.Some { value: c_shift } = add_i64(se.c, sd1) else { continue }
+        let d2: i64 = if se.b == b.root { 0i64 } else {
+            let Option.Some { value: v } = vb_diff_synced(f, ns, se.b, b.root, mut sc, mut synced) else { continue }
+            v
+        }
+        if add_i64(c_shift, d2) is Option.Some { value: raw } {
+            best = vb_fold_scaled_le0(best, raw, a.offset, b.offset)
+        }
+    }
+    if nse >= 2 {
+        if facts_scaled_chain_bound(f, ns, a.root, a.scale, b.root, 1, MAX_BRIDGE_DIFF_QUERIES, mut sc, true) is Option.Some { value: raw2 } {
+            best = vb_fold_scaled_le0(best, raw2, a.offset, b.offset)
+        }
+    }
+    best
+}
+
+/// If `(la, ra)` (in either order, `scale >= 1`) satisfy `x <= sr.dst + d1` and `y <= sr.rhs + d2`
+/// with `d1, d2 <= 0` for a dominating exact unsigned subtraction `sr.dst = sr.lhs - sr.rhs` of
+/// width `bits`, returns `Some((sr.lhs, slack))` with `slack <= 0`, proving `la + ra <= sr.lhs + slack`
+/// in exact integers (hence without `bits`-bit overflow).
+priv fn vb_sub_rel_add_bound(mut sc: DiffScratch, f: FlowFacts, bits: u8, la: Aff, ra: Aff) -> Option<(Aff, i64)> {
+    let nsr = sub_rel_scan_len(f.sub_rels)
+    if nsr == 0 || la.scale < 1 || ra.scale < 1 { return Option.None }
+    let Option.Some { value: Span.Unsigned { bits: b1, hi: la_hi, .. } } = FlowFacts.aff_span(f, la) else { return Option.None }
+    let Option.Some { value: Span.Unsigned { bits: b2, hi: ra_hi, .. } } = FlowFacts.aff_span(f, ra) else { return Option.None }
+    if b1 != bits || b2 != bits { return Option.None }
+    let ns = f.spans.len()
+    let best: Option<(Aff, i64)> = Option.None
+    for i: u64 in 0..nsr {
+        let sr = f.sub_rels[i]
+        if sr.lhs.scale != 1 || sr.rhs.scale < 1 || sr.dst.to_u64() >= ns { continue }
+        let Option.Some { value: Span.Unsigned { bits: sb, lo: sd_lo, .. } } = f.spans[sr.dst.to_u64()] else { continue }
+        if sb != bits { continue }
+        let Option.Some { value: Span.Unsigned { bits: lb, .. } } = FlowFacts.aff_span(f, sr.lhs) else { continue }
+        if lb != bits { continue }
+        let Option.Some { value: Span.Unsigned { bits: rb, lo: rh_lo, .. } } = FlowFacts.aff_span(f, sr.rhs) else { continue }
+        if rb != bits { continue }
+        let sd = Aff { root: sr.dst, offset: 0, scale: 1 }
+        for (x, x_hi, y, y_hi) in [(la, la_hi, ra, ra_hi), (ra, ra_hi, la, la_hi)] {
+            let d1_o = vb_u_diff_to_unit_le0(mut sc, f, x, x_hi, sd, sd_lo)
+            if d1_o is Option.None && vb_aff_eq(y, sr.rhs) {
+                if vb_proves_u_le(mut sc, f, x, sd, BoundKind.Strict) { d1_o = Option.Some(-1i64) }
+                else if vb_proves_u_le(mut sc, f, x, sd, BoundKind.Inclusive) { d1_o = Option.Some(0i64) }
+            }
+            let Option.Some { value: d1 } = d1_o else { continue }
+            let d2_o: Option<i64> = if sr.rhs.scale == 1 {
+                vb_u_diff_to_unit_le0(mut sc, f, y, y_hi, sr.rhs, rh_lo)
+            } else if y.scale == sr.rhs.scale {
+                // Both `y` and `sr.rhs` are exact unsigned scaled affines (`aff_span` checked above),
+                // so `y.root - sr.rhs.root <= u` implies `y - sr.rhs <= k * u + y.offset - sr.rhs.offset`.
+                let d_res: Option<i64> = Option.None
+                let overflow = false
+                if facts_diff_bound(f, y.root, sr.rhs.root, mut sc) is Option.Some(u) {
+                    match (mul_i64(sr.rhs.scale, u), sub_i64(y.offset, sr.rhs.offset)) {
+                        (Option.Some(ku), Option.Some(doff)) => match add_i64(ku, doff) {
+                            Option.Some(d) => if d <= 0 { d_res = Option.Some(d) }
+                            Option.None => { overflow = true }
+                        }
+                        _ => { overflow = true }
+                    }
+                }
+                if d_res is Option.None && !overflow && f.scaled_edges.len() >= 2 {
+                    if sub_i64(sr.rhs.offset, y.offset) is Option.Some(wi) {
+                        if floor_div_pos(wi, sr.rhs.scale) is Option.Some(ui)
+                            && facts_proves_scaled_bridge_any(f, ns, y.root, sr.rhs.root, ui, MAX_BRIDGE_DIFF_QUERIES, mut sc, true) {
+                            let is_strict = match add_i64(wi, -1i64) {
+                                Option.Some(ws) => match floor_div_pos(ws, sr.rhs.scale) {
+                                    Option.Some(us) => us == ui
+                                        || facts_proves_scaled_bridge_any(f, ns, y.root, sr.rhs.root, us, MAX_BRIDGE_DIFF_QUERIES, mut sc, true)
+                                    Option.None => false
+                                }
+                                Option.None => false
+                            }
+                            d_res = Option.Some(if is_strict { -1i64 } else { 0i64 })
+                        }
+                    }
+                }
+                d_res
+            } else { Option.None }
+            let Option.Some { value: d2 } = d2_o else { continue }
+            let slack = add_i64(d1, d2) ?? std.i64.MIN
+            best = match best {
+                Option.Some { value: (_, cur) } if cur <= slack => best
+                _ => Option.Some((sr.lhs, slack))
+            }
+        }
+    }
+    best
+}
+@inline priv fn vb_u_span_bits(f: FlowFacts, a: Aff, bits: u8) -> Option<(u64, u64)> {
+    match FlowFacts.aff_span(f, a) {
+        Option.Some { value: Span.Unsigned { bits: b, lo, hi } } if b == bits => Option.Some((lo, hi))
+        _ => Option.None
+    }
+}
+
+@inline priv fn vb_mul_target(env: BirEnv, nm_cap: u64, ti: u64) -> (Aff, u8, Aff, Aff) {
+    if ti < nm_cap {
+        let (p, mb, x0, x1) = env.mul_of[ti]
+        (Aff { root: p, offset: 0, scale: 1 }, mb, x0, x1)
+    } else { env.div_mul_ub[ti - nm_cap] }
+}
+
+/// Exact integer division of `b` by `m` when both share one root and `m.scale` divides `b.scale`:
+/// returns `Some((k, r0))` with `k >= 1` and `b == k * m + r0` in exact integers.
+priv fn vb_aff_scale_div(b: Aff, m: Aff) -> Option<(i64, i64)> {
+    if b.root != m.root || m.scale < 1 || b.scale < m.scale || b.scale % m.scale != 0 { return Option.None }
+    let k = b.scale / m.scale
+    let Option.Some(km) = mul_i64(k, m.offset) else { return Option.None }
+    let Option.Some(r0) = sub_i64(b.offset, km) else { return Option.None }
+    Option.Some((k, r0))
+}
+
+@inline priv fn vb_aff_scale_mul(f: FlowFacts, bits: u8, a: Aff, k: i64) -> Option<Aff> {
+    if k < 1 || a.scale < 1 { return Option.None }
+    let res = if k == 1 { a } else {
+        let Option.Some(ks) = mul_i64(a.scale, k) else { return Option.None }
+        let Option.Some(ko) = mul_i64(a.offset, k) else { return Option.None }
+        Aff { root: a.root, offset: ko, scale: ks }
+    }
+    if vb_u_span_bits(f, res, bits) is Option.Some { Option.Some(res) } else { Option.None }
+}
+
+/// Whether `a + k <(=) lim` in exact integers for two same-width unsigned `Aff`s (`k >= 0`),
+/// falling back to diff / `SubRel` queries when `a + k` does not yet fit `aff_span(bits)`.
+priv fn vb_proves_u_add_le(mut sc: DiffScratch, f: FlowFacts, bits: u8, a: Aff, k: i64, lim: Aff, bound: BoundKind) -> bool {
+    if k < 0i64 { return false }
+    let Option.Some((_, a_hi)) = vb_u_span_bits(f, a, bits) else { return false }
+    let Option.Some((lim_lo, _)) = vb_u_span_bits(f, lim, bits) else { return false }
+    if k == 0i64 { return vb_proves_u_le(mut sc, f, a, lim, bound) }
+    if k == 1i64 && bound is BoundKind.Inclusive { return vb_proves_u_le(mut sc, f, a, lim, BoundKind.Strict) }
+    if add_i64(a.offset, k) is Option.Some(off) {
+        let shifted = Aff { root: a.root, offset: off, scale: a.scale }
+        if vb_u_span_bits(f, shifted, bits) is Option.Some { return vb_proves_u_le(mut sc, f, shifted, lim, bound) }
+    }
+    let w_o: Option<i64> = if bound is BoundKind.Strict { add_i64(k, 1i64) } else { Option.Some(k) }
+    let Option.Some(w) = w_o else { return false }
+    let wu = w.to_u64()
+    if wu <= lim_lo && a_hi <= lim_lo - wu { return true }
+    if a.scale == lim.scale {
+        if sub_i64(lim.offset, a.offset) is Option.Some(doff) {
+            if sub_i64(doff, w) is Option.Some(want) {
+                if a.root == lim.root { if want >= 0i64 { return true } }
+                else if floor_div_pos(want, a.scale) is Option.Some(wu_s)
+                    && facts_diff_bound(f, a.root, lim.root, mut sc) is Option.Some(d) && d <= wu_s { return true }
+            }
+        }
+    } else if a.scale >= 2 && lim.scale == 1 && f.scaled_edges.len() > 0 {
+        if vb_u_diff_to_unit_le0(mut sc, f, a, a_hi, lim, lim_lo) is Option.Some(d)
+            && add_i64(d, w) is Option.Some(tot) && tot <= 0i64 { return true }
+    }
+    vb_proves_span_via_sub(mut sc, f, a, a_hi, w, lim, lim_lo)
+        || vb_proves_via_sub_sym(mut sc, f, a, a_hi, w, lim, lim_lo)
+}
+
+priv fn vb_u_le_cmp(mut sc: DiffScratch, f: FlowFacts, a: Aff, b: Aff, strict: bool) -> u8 {
+    if !vb_proves_u_le(mut sc, f, a, b, BoundKind.Inclusive) { 0u8 }
+    else if strict && vb_proves_u_le(mut sc, f, a, b, BoundKind.Strict) { 2u8 } else { 1u8 }
+}
+
+priv fn vb_add_off_cmp(mut sc: DiffScratch, f: FlowFacts, bits: u8, b: Aff, c: i64, m: Aff) -> u8 {
+    if c == 0i64 { return vb_u_le_cmp(mut sc, f, b, m, true) }
+    if c > 0i64 {
+        if !vb_proves_u_add_le(mut sc, f, bits, b, c, m, BoundKind.Inclusive) { return 0u8 }
+        return if vb_proves_u_add_le(mut sc, f, bits, b, c, m, BoundKind.Strict) { 2u8 } else { 1u8 }
+    }
+    if add_i64(b.offset, c) is Option.Some(off2) {
+        let b2 = Aff { root: b.root, offset: off2, scale: b.scale }
+        if vb_u_span_bits(f, b2, bits) is Option.Some { return vb_u_le_cmp(mut sc, f, b2, m, true) }
+    }
+    if vb_proves_u_le(mut sc, f, b, m, BoundKind.Inclusive) { 2u8 } else { 0u8 }
+}
+
+priv fn vb_emit_mul_ub(mut f: FlowFacts, v: u32, bits: u8, ub: Aff, strict: bool) {
+    if ub.scale != 1 { return }
+    FlowFacts.add_edge(mut f, v, ub.root, ub.offset, 0, if strict { BoundKind.Strict } else { BoundKind.Inclusive })
+    let vi = v.to_u64()
+    if vi < f.spans.len() && f.spans[vi] is Option.Some { value: Span.Unsigned { bits: vb, lo, hi } } && vb == bits {
+        if vb_u_span_bits(f, ub, bits) is Option.Some((_, ub_hi)) {
+            let dec = if strict { 1u64 } else { 0u64 }
+            if dec <= ub_hi {
+                let cap = ub_hi - dec
+                if cap >= lo && cap < hi {
+                    FlowFacts.set_span(mut f, vi, Option.Some(Span.Unsigned { bits, lo, hi: cap }))
+                }
+            }
+        }
+    }
+}
+
+priv fn vb_pair_cmp_dir(mut sc: DiffScratch, f: FlowFacts, x: Aff, y: Aff, u: Aff, v: Aff, u_lo: u64, v_lo: u64, strict: bool) -> u8 {
+    if !vb_proves_u_le(mut sc, f, x, u, BoundKind.Inclusive) || !vb_proves_u_le(mut sc, f, y, v, BoundKind.Inclusive) { return 0u8 }
+    if strict && ((v_lo >= 1u64 && vb_proves_u_le(mut sc, f, x, u, BoundKind.Strict))
+        || (u_lo >= 1u64 && vb_proves_u_le(mut sc, f, y, v, BoundKind.Strict))) { 2u8 } else { 1u8 }
+}
+
+/// Compare `la * ra` against `n * m` over exact same-width unsigned integers:
+/// `0` = unknown, `1` = `<=`, `2` = `<` (when `strict` is true and the paired upper factor is `>= 1`).
+priv fn vb_pair_cmp(mut sc: DiffScratch, f: FlowFacts, la: Aff, ra: Aff, n: Aff, m: Aff, strict: bool) -> u8 {
+    let Option.Some { value: Span.Unsigned { bits, .. } } = FlowFacts.aff_span(f, la) else { return 0u8 }
+    if !(vb_u_span_bits(f, ra, bits) is Option.Some) { return 0u8 }
+    let Option.Some((n_lo, _)) = vb_u_span_bits(f, n, bits) else { return 0u8 }
+    let Option.Some((m_lo, _)) = vb_u_span_bits(f, m, bits) else { return 0u8 }
+    let c1 = vb_pair_cmp_dir(mut sc, f, la, ra, n, m, n_lo, m_lo, strict)
+    if c1 == 2u8 || (c1 == 1u8 && !strict) { return c1 }
+    let c2 = vb_pair_cmp_dir(mut sc, f, la, ra, m, n, m_lo, n_lo, strict)
+    if c2 > c1 { c2 } else { c1 }
+}
+
+priv fn vb_grid_mul_add_distrib(mut sc: DiffScratch, env: BirEnv, bits: u8, s: Aff, k: i64, mut out: Vec<(Aff, bool)>, first_only: bool) -> bool {
+    if k < 1 || s.scale != 1 || s.offset != 0 || env.add_gvn.len() == 0 || env.mul_of.len() == 0 { return false }
+    let f = env.facts
+    let ng_cap = if env.add_gvn.len() > MAX_GVN_RELS { MAX_GVN_RELS } else { env.add_gvn.len() }
+    let nm_cap = if env.mul_of.len() > MAX_MUL_RELS { MAX_MUL_RELS } else { env.mul_of.len() }
+    let nd_cap = if env.div_mul_ub.len() > MAX_MUL_RELS { MAX_MUL_RELS } else { env.div_mul_ub.len() }
+    let any = false
+    for gi: u64 in 0..ng_cap {
+        let (sr, ab, a0, a1) = env.add_gvn[gi]
+        if sr != s.root || ab != bits { continue }
+        for (pa, ya) in [(a0, a1), (a1, a0)] {
+            if pa.scale != 1 || pa.offset != 0 { continue }
+            for mi: u64 in 0..nm_cap {
+                let (mr, mb, r0, r1) = env.mul_of[mi]
+                if mr != pa.root || mb != bits { continue }
+                for (a, m) in [(r0, r1), (r1, r0)] {
+                    if !(vb_u_span_bits(f, a, bits) is Option.Some && vb_u_span_bits(f, m, bits) is Option.Some
+                        && vb_u_span_bits(f, ya, bits) is Option.Some) { continue }
+                    let y_cmp = vb_u_le_cmp(mut sc, f, ya, m, !first_only)
+                    if y_cmp == 0u8 { continue }
+                    for ti: u64 in 0..(nm_cap + nd_cap) {
+                        if ti == mi { continue }
+                        let (ub, pb, p0, p1) = vb_mul_target(env, nm_cap, ti)
+                        if pb != bits || ub.scale != 1 || !(vb_u_span_bits(f, ub, bits) is Option.Some) { continue }
+                        for (n, km) in [(p0, p1), (p1, p0)] {
+                            if vb_aff_scale_div(km, m) is Option.Some((k2, r_rem)) && k2 >= k && r_rem >= 0i64
+                                && vb_u_span_bits(f, n, bits) is Option.Some && vb_u_span_bits(f, km, bits) is Option.Some
+                                && vb_proves_u_le(mut sc, f, a, n, BoundKind.Strict) {
+                                out.push((ub, y_cmp == 2u8)); any = true
+                                if first_only { return true }
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    any
+}
+
+/// If `la * ra <= n * m` (or `(a * m + y) * k <= n * (k * m)`) for any dominating non-wrapping
+/// unsigned product `p = n * m` or division quotient bound `n * m <= ub` of width `bits`, returns `Some(ub)`.
+priv fn vb_grid_mul_bound(mut sc: DiffScratch, env: BirEnv, bits: u8, la: Aff, ra: Aff) -> Option<Aff> {
+    if env.mul_of.len() == 0 && env.div_mul_ub.len() == 0 { return Option.None }
+    if !(vb_u_span_bits(env.facts, la, bits) is Option.Some && vb_u_span_bits(env.facts, ra, bits) is Option.Some) { return Option.None }
+    let nm_cap = if env.mul_of.len() > MAX_MUL_RELS { MAX_MUL_RELS } else { env.mul_of.len() }
+    let nd_cap = if env.div_mul_ub.len() > MAX_MUL_RELS { MAX_MUL_RELS } else { env.div_mul_ub.len() }
+    for ti: u64 in 0..(nm_cap + nd_cap) {
+        let (ub, mb, n, m) = vb_mul_target(env, nm_cap, ti)
+        if mb == bits && ub.scale == 1 && vb_u_span_bits(env.facts, ub, bits) is Option.Some
+            && vb_pair_cmp(mut sc, env.facts, la, ra, n, m, false) >= 1u8 { return Option.Some(ub) }
+    }
+    let hit: Vec<(Aff, bool)> = []
+    if FlowFacts.const_i64(env.facts, ra) is Option.Some(k) && vb_grid_mul_add_distrib(mut sc, env, bits, la, k, mut hit, true) { return Option.Some(hit[0].0) }
+    if FlowFacts.const_i64(env.facts, la) is Option.Some(k) && vb_grid_mul_add_distrib(mut sc, env, bits, ra, k, mut hit, true) { return Option.Some(hit[0].0) }
+    Option.None
+}
+
+/// Collect `v <(=) ub` (`mul_of` + `div_mul_ub`) and `p <(=) v` (`mul_of` only, `p != skip_v`)
+/// into local buffers before mutating `env.facts`.
+priv fn vb_grid_mul_collect(mut sc: DiffScratch, env: BirEnv, bits: u8, la: Aff, ra: Aff, skip_v: Option<u32>, mut ubs: Vec<(Aff, bool)>, mut lbs: Vec<(u32, bool)>) {
+    let nm_cap = if env.mul_of.len() > MAX_MUL_RELS { MAX_MUL_RELS } else { env.mul_of.len() }
+    let nd_cap = if env.div_mul_ub.len() > MAX_MUL_RELS { MAX_MUL_RELS } else { env.div_mul_ub.len() }
+    for ti: u64 in 0..(nm_cap + nd_cap) {
+        let is_mul = ti < nm_cap
+        let (ub, mb, n, m) = vb_mul_target(env, nm_cap, ti)
+        if mb != bits || ub.scale != 1 || !(vb_u_span_bits(env.facts, ub, bits) is Option.Some) { continue }
+        if is_mul && skip_v is Option.Some(sv) && ub.root == sv { continue }
+        let cu = vb_pair_cmp(mut sc, env.facts, la, ra, n, m, true)
+        if cu >= 1u8 { ubs.push((ub, cu == 2u8)) }
+        if is_mul {
+            let cl = vb_pair_cmp(mut sc, env.facts, n, m, la, ra, true)
+            if cl >= 1u8 { lbs.push((ub.root, cl == 2u8)) }
+        }
+    }
+}
+
+priv fn vb_grid_mul_add_edges(mut sc: DiffScratch, mut env: BirEnv, v: u32, bits: u8, la: Aff, ra: Aff) {
+    if (env.mul_of.len() == 0 && env.div_mul_ub.len() == 0) || la.scale < 1 || ra.scale < 1 { return }
+    if !(vb_u_span_bits(env.facts, la, bits) is Option.Some && vb_u_span_bits(env.facts, ra, bits) is Option.Some) { return }
+    let ubs: Vec<(Aff, bool)> = []; let lbs: Vec<(u32, bool)> = []
+    vb_grid_mul_collect(mut sc, env, bits, la, ra, Option.Some(v), mut ubs, mut lbs)
+    for (ub, strict) in ubs { vb_emit_mul_ub(mut env.facts, v, bits, ub, strict) }
+    for (p, strict) in lbs { FlowFacts.add_edge(mut env.facts, p, v, 0, 0, if strict { BoundKind.Strict } else { BoundKind.Inclusive }) }
+}
+
+/// Emit `ScaledEdge` UBs (`mul_of` + `div_mul_ub`) and LBs (`mul_of` only) for `k * oa = ns * oa.root + no`.
+priv fn vb_grid_mul_scale_edges(mut sc: DiffScratch, mut env: BirEnv, bits: u8, oa: Aff, ka: Aff, k: i64, ns: i64, no: i64) {
+    let res = Aff { root: oa.root, offset: no, scale: ns }
+    if k < 2 || ns < 2 || oa.scale < 1 { return }
+    if !(vb_u_span_bits(env.facts, oa, bits) is Option.Some && vb_u_span_bits(env.facts, ka, bits) is Option.Some
+        && vb_u_span_bits(env.facts, res, bits) is Option.Some) { return }
+    let ubs: Vec<(Aff, bool)> = []; let lbs: Vec<(u32, bool)> = []
+    vb_grid_mul_collect(mut sc, env, bits, oa, ka, Option<u32>.None, mut ubs, mut lbs)
+    let dubs: Vec<(Aff, bool)> = []
+    if oa.scale == 1 && oa.offset == 0 && env.add_gvn.len() > 0 && env.mul_of.len() > 0 {
+        let _ = vb_grid_mul_add_distrib(mut sc, env, bits, oa, k, mut dubs, false)
+    }
+    for (ub, strict) in ubs {
+        if edge_weight(ub.offset, no, if strict { BoundKind.Strict } else { BoundKind.Inclusive }) is Option.Some(c) {
+            FlowFacts.add_scaled_rel(mut env.facts, oa.root, ns, ub.root, 1, c)
+        }
+    }
+    for (p, strict) in lbs {
+        if edge_weight(no, 0i64, if strict { BoundKind.Strict } else { BoundKind.Inclusive }) is Option.Some(c) {
+            FlowFacts.add_scaled_rel(mut env.facts, p, 1, oa.root, ns, c)
+        }
+    }
+    for (ub, y_lt) in dubs {
+        let c_o: Option<i64> = if y_lt { sub_i64(ub.offset, k) } else { Option.Some(ub.offset) }
+        if c_o is Option.Some(c) { FlowFacts.add_scaled_rel(mut env.facts, oa.root, k, ub.root, 1, c) }
+    }
+}
+
+priv fn vb_grid_scale_pair(mut sc: DiffScratch, f: FlowFacts, bits: u8, a: Aff, m: Aff, m_lo: u64, k: i64, rem: i64, n: Aff, n_lo: u64, pm: Aff, pm_lo: u64) -> u8 {
+    let same_m = vb_aff_eq(m, pm)
+    if !same_m && !vb_proves_u_le(mut sc, f, m, pm, BoundKind.Inclusive) { return 0u8 }
+    if rem == 0i64 {
+        if !vb_proves_u_add_le(mut sc, f, bits, a, k, n, BoundKind.Inclusive) { return 0u8 }
+        if (pm_lo >= 1u64 && vb_proves_u_add_le(mut sc, f, bits, a, k, n, BoundKind.Strict))
+            || (n_lo >= 1u64 && !same_m && vb_proves_u_le(mut sc, f, m, pm, BoundKind.Strict)) { 2u8 } else { 1u8 }
+    } else if rem > 0i64 {
+        let eff_lo = if pm_lo > m_lo { pm_lo } else { m_lo }
+        let ru = rem.to_u64()
+        if ru > eff_lo || !vb_proves_u_add_le(mut sc, f, bits, a, k, n, BoundKind.Strict) { return 0u8 }
+        if ru < eff_lo || (!same_m && vb_proves_u_le(mut sc, f, m, pm, BoundKind.Strict)) { 2u8 } else { 1u8 }
+    } else {
+        // Callers guarantee `la >= 0` and `b >= 0`, so `0 <= (a + k) * m + rem < (a + k) * m <= n * pm`.
+        if vb_proves_u_add_le(mut sc, f, bits, a, k, n, BoundKind.Inclusive) { 2u8 } else { 0u8 }
+    }
+}
+
+priv fn vb_grid_scan_scale(mut sc: DiffScratch, env: BirEnv, bits: u8, nm_cap: u64, nt: u64, skip_i: u64, a: Aff, m: Aff, m_lo: u64, k: i64, rem: i64, scale_ub: i64, mut out: Vec<(Aff, bool)>, first_only: bool) -> bool {
+    let f = env.facts; let any = false
+    for ti: u64 in 0..nt {
+        if ti == skip_i { continue }
+        let (ub, pb, p0, p1) = vb_mul_target(env, nm_cap, ti)
+        if pb != bits || ub.scale != 1 { continue }
+        let Option.Some(sp) = vb_aff_scale_mul(f, bits, ub, scale_ub) else { continue }
+        for (n, pm) in [(p0, p1), (p1, p0)] {
+            let Option.Some((n_lo, _)) = vb_u_span_bits(f, n, bits) else { continue }
+            let Option.Some((pm_lo, _)) = vb_u_span_bits(f, pm, bits) else { continue }
+            let cmp = vb_grid_scale_pair(mut sc, f, bits, a, m, m_lo, k, rem, n, n_lo, pm, pm_lo)
+            if cmp >= 1u8 {
+                if first_only { return true }
+                out.push((sp, cmp == 2u8)); any = true; break
+            }
+        }
+    }
+    any
+}
+
+priv fn vb_grid_add_collect(mut sc: DiffScratch, env: BirEnv, bits: u8, la: Aff, b: Aff, mut out: Vec<(Aff, bool)>, first_only: bool) -> bool {
+    let nm_cap = if env.mul_of.len() > MAX_MUL_RELS { MAX_MUL_RELS } else { env.mul_of.len() }
+    let nd_cap = if env.div_mul_ub.len() > MAX_MUL_RELS { MAX_MUL_RELS } else { env.div_mul_ub.len() }
+    let nt = nm_cap + nd_cap
+    if nt == 0 || la.scale < 1 || b.scale < 1 { return false }
+    let f = env.facts
+    let any = false
+    if la.scale == 1i64 {
+        let c = la.offset
+        for i: u64 in 0..nm_cap {
+            let (rr, rb, r0, r1) = env.mul_of[i]
+            if rr != la.root || rb != bits { continue }
+            for (a, m) in [(r0, r1), (r1, r0)] {
+                let Option.Some((m_lo, _)) = vb_u_span_bits(f, m, bits) else { continue }
+                if !(vb_u_span_bits(f, a, bits) is Option.Some) { continue }
+                let div_o = vb_aff_scale_div(b, m)
+                let rem_o: Option<(i64, i64)> = match div_o {
+                    Option.Some((k, r_off)) => match add_i64(r_off, c) { Option.Some(rem) => Option.Some((k, rem)), Option.None => Option.None }
+                    Option.None => Option.None
+                }
+                if rem_o is Option.Some((k, rem)) {
+                    if vb_grid_scan_scale(mut sc, env, bits, nm_cap, nt, i, a, m, m_lo, k, rem, 1i64, mut out, first_only) {
+                        if first_only { return true }
+                        any = true
+                    }
+                }
+                let b_cmp = vb_add_off_cmp(mut sc, f, bits, b, c, m)
+                if b_cmp == 0u8 { continue }
+                for ti: u64 in 0..nt {
+                    if ti == i { continue }
+                    let (ub, pb, p0, p1) = vb_mul_target(env, nm_cap, ti)
+                    if pb != bits || ub.scale != 1 || !(vb_u_span_bits(f, ub, bits) is Option.Some) { continue }
+                    for (n, pm) in [(p0, p1), (p1, p0)] {
+                        if !(vb_u_span_bits(f, n, bits) is Option.Some && vb_u_span_bits(f, pm, bits) is Option.Some) { continue }
+                        let same_m = vb_aff_eq(m, pm)
+                        if !same_m && !vb_proves_u_le(mut sc, f, m, pm, BoundKind.Inclusive) { continue }
+                        if vb_proves_u_le(mut sc, f, a, n, BoundKind.Strict) {
+                            if first_only { return true }
+                            let strict = b_cmp == 2u8 || (!same_m && vb_proves_u_le(mut sc, f, m, pm, BoundKind.Strict))
+                            out.push((ub, strict)); any = true; break
+                        }
+                    }
+                }
+            }
+        }
+    } else if la.scale >= 2i64 && la.offset == 0i64 {
+        let s = la.scale
+        for i: u64 in 0..nm_cap {
+            let (rr, rb, r0, r1) = env.mul_of[i]
+            if rr != la.root || rb != bits { continue }
+            for (a, m) in [(r0, r1), (r1, r0)] {
+                let Option.Some((m_lo, _)) = vb_u_span_bits(f, m, bits) else { continue }
+                if !(vb_u_span_bits(f, a, bits) is Option.Some) { continue }
+                let Option.Some((sk, r_rem)) = vb_aff_scale_div(b, m) else { continue }
+                if r_rem != 0i64 || sk < s || sk % s != 0i64 { continue }
+                if vb_grid_scan_scale(mut sc, env, bits, nm_cap, nt, i, a, m, m_lo, sk / s, 0i64, s, mut out, first_only) {
+                    if first_only { return true }
+                    any = true
+                }
+            }
+        }
+    }
+    for ti: u64 in 0..nt {
+        let (ub, pb, p0, p1) = vb_mul_target(env, nm_cap, ti)
+        if pb != bits || ub.scale != 1 || !(vb_u_span_bits(f, ub, bits) is Option.Some) { continue }
+        for (n, pm) in [(p0, p1), (p1, p0)] {
+            let Option.Some((k, c)) = vb_aff_scale_div(la, pm) else { continue }
+            let Option.Some(kp1) = add_i64(k, 1i64) else { continue }
+            let Option.Some((n_lo, _)) = vb_u_span_bits(f, n, bits) else { continue }
+            let Option.Some((pm_lo, _)) = vb_u_span_bits(f, pm, bits) else { continue }
+            if n_lo < kp1.to_u64() { continue }
+            let b_cmp = vb_add_off_cmp(mut sc, f, bits, b, c, pm)
+            if b_cmp >= 1u8 {
+                let strict = b_cmp == 2u8 || (n_lo > kp1.to_u64() && pm_lo >= 1u64)
+                if first_only { return true }
+                out.push((ub, strict)); any = true; break
+            }
+        }
+    }
+    any
+}
+
+/// Whether `la + ra` is bounded by a dominating non-wrapping unsigned product `n * m <= ub` of
+/// width `bits` (including shifted/scaled grid additions).
+priv fn vb_grid_add_has(mut sc: DiffScratch, env: BirEnv, bits: u8, la: Aff, ra: Aff) -> bool {
+    if env.mul_of.len() + env.div_mul_ub.len() == 0 || la.scale < 1 || ra.scale < 1 { return false }
+    if !(vb_u_span_bits(env.facts, la, bits) is Option.Some && vb_u_span_bits(env.facts, ra, bits) is Option.Some) { return false }
+    let empty: Vec<(Aff, bool)> = []
+    vb_grid_add_collect(mut sc, env, bits, la, ra, mut empty, true)
+        || vb_grid_add_collect(mut sc, env, bits, ra, la, mut empty, true)
+}
+
+/// Emit diff or scaled upper bounds for every matching grid addition bound.
+priv fn vb_grid_add_edges(mut sc: DiffScratch, mut env: BirEnv, v: u32, bits: u8, la: Aff, ra: Aff) {
+    if env.mul_of.len() + env.div_mul_ub.len() == 0 || la.scale < 1 || ra.scale < 1 { return }
+    if !(vb_u_span_bits(env.facts, la, bits) is Option.Some && vb_u_span_bits(env.facts, ra, bits) is Option.Some) { return }
+    let out: Vec<(Aff, bool)> = []
+    let _ = vb_grid_add_collect(mut sc, env, bits, la, ra, mut out, false)
+    let _ = vb_grid_add_collect(mut sc, env, bits, ra, la, mut out, false)
+    for (ub, strict) in out {
+        if ub.scale == 1 {
+            vb_emit_mul_ub(mut env.facts, v, bits, ub, strict)
+        } else if ub.scale >= 2 {
+            let c_o: Option<i64> = if strict { sub_i64(ub.offset, ub.scale) } else { Option.Some(ub.offset) }
+            if c_o is Option.Some(c_rel) { FlowFacts.add_scaled_rel(mut env.facts, v, 1, ub.root, ub.scale, c_rel) }
+        }
+    }
+}
+
+/// Non-recursive multiplicative ordering check (`lhs <(=) rhs`) over same-width unsigned terms:
+/// `lhs <= k * f <= p <= rhs` (C1), `lhs <= p <= k * f <= rhs` (C1b), and 1-hop `p1 <= ub2 <= rhs` (C1c).
+priv fn vb_mul_proves_le(mut sc: DiffScratch, env: BirEnv, lhs: Aff, rhs: Aff, bound: BoundKind) -> bool {
+    let nm = env.mul_of.len()
+    if nm == 0 { return false }
+    let f = env.facts
+    let Option.Some { value: Span.Unsigned { bits, .. } } = FlowFacts.aff_span(f, lhs) else { return false }
+    if !(vb_u_span_bits(f, rhs, bits) is Option.Some) { return false }
+    let strict = bound is BoundKind.Strict
+    let nm_cap = if nm > MAX_MUL_RELS { MAX_MUL_RELS } else { nm }
+    let nd_cap = if env.div_mul_ub.len() > MAX_MUL_RELS { MAX_MUL_RELS } else { env.div_mul_ub.len() }
+    for i: u64 in 0..nm_cap {
+        let (p, mb, r0, r1) = env.mul_of[i]
+        if mb != bits { continue }
+        let pa = Aff { root: p, offset: 0, scale: 1 }
+        if !(vb_u_span_bits(f, pa, bits) is Option.Some) { continue }
+        let p_cmp = vb_u_le_cmp(mut sc, f, pa, rhs, strict)
+        if p_cmp == 0u8 { continue }
+        let p_lt = p_cmp == 2u8
+        for (fac, other) in [(r0, r1), (r1, r0)] {
+            if fac.scale < 1 { continue }
+            let Option.Some((fac_lo, _)) = vb_u_span_bits(f, fac, bits) else { continue }
+            let Option.Some((oth_lo, _)) = vb_u_span_bits(f, other, bits) else { continue }
+            if vb_aff_scale_div(lhs, fac) is Option.Some((k, rem)) {
+                let ku = k.to_u64()
+                if rem == 0i64 {
+                    if oth_lo >= ku && (!strict || p_lt || (oth_lo > ku && fac_lo >= 1u64)) { return true }
+                } else if rem > 0i64 {
+                    let ru = rem.to_u64()
+                    if add_i64(k, 1i64) is Option.Some(kp1) && oth_lo >= kp1.to_u64() && ru <= fac_lo {
+                        if !strict || p_lt || ru < fac_lo || (oth_lo > kp1.to_u64() && fac_lo >= 1u64) { return true }
+                    }
+                } else if oth_lo >= ku { return true }
+            } else {
+                let k1 = if lhs.scale >= fac.scale && lhs.scale % fac.scale == 0 { lhs.scale / fac.scale } else { 1i64 }
+                for kc in [k1, 1i64] {
+                    let ku = kc.to_u64()
+                    if oth_lo >= ku && vb_aff_scale_mul(f, bits, fac, kc) is Option.Some(kf) {
+                        let l_cmp = vb_u_le_cmp(mut sc, f, lhs, kf, strict && !p_lt)
+                        if l_cmp >= 1u8 && (!strict || p_lt || l_cmp == 2u8 || (oth_lo > ku && fac_lo >= 1u64)) { return true }
+                    }
+                    if k1 == 1i64 { break }
+                }
+            }
+        }
+    }
+    if rhs.scale >= 2 {
+        for i: u64 in 0..nm_cap {
+            let (p, mb, r0, r1) = env.mul_of[i]
+            if mb != bits { continue }
+            let pa = Aff { root: p, offset: 0, scale: 1 }
+            if !(vb_u_span_bits(f, pa, bits) is Option.Some) { continue }
+            let l_cmp = vb_u_le_cmp(mut sc, f, lhs, pa, strict)
+            if l_cmp == 0u8 { continue }
+            let lhs_lt = l_cmp == 2u8
+            for (fac, other) in [(r0, r1), (r1, r0)] {
+                if fac.scale < 1 || rhs.scale < fac.scale || rhs.scale % fac.scale != 0 { continue }
+                let Option.Some((fac_lo, _)) = vb_u_span_bits(f, fac, bits) else { continue }
+                let Option.Some((_, oth_hi)) = vb_u_span_bits(f, other, bits) else { continue }
+                let k = rhs.scale / fac.scale
+                if oth_hi > k.to_u64() { continue }
+                if vb_aff_scale_mul(f, bits, fac, k) is Option.Some(kf) {
+                    let r_cmp = vb_u_le_cmp(mut sc, f, kf, rhs, strict && !lhs_lt)
+                    if r_cmp >= 1u8 && (!strict || lhs_lt || r_cmp == 2u8 || (oth_hi < k.to_u64() && fac_lo >= 1u64)) { return true }
+                }
+            }
+        }
+    }
+    if lhs.scale == 1i64 {
+        for i: u64 in 0..nm_cap {
+            let (p1, mb1, n1, m1) = env.mul_of[i]
+            if p1 != lhs.root || mb1 != bits { continue }
+            for ti: u64 in 0..(nm_cap + nd_cap) {
+                if ti == i { continue }
+                let (ub2, pb2, n2, m2) = vb_mul_target(env, nm_cap, ti)
+                if pb2 != bits || ub2.scale != 1 || !(vb_u_span_bits(f, ub2, bits) is Option.Some) { continue }
+                let c_mul = vb_pair_cmp(mut sc, f, n1, m1, n2, m2, true)
+                if c_mul == 0u8 { continue }
+                let need = if strict && c_mul == 1u8 { BoundKind.Strict } else { BoundKind.Inclusive }
+                if lhs.offset == 0i64 {
+                    if vb_proves_u_le(mut sc, f, ub2, rhs, need) { return true }
+                } else if lhs.offset < 0i64 {
+                    if vb_proves_u_le(mut sc, f, ub2, rhs, BoundKind.Inclusive) { return true }
+                    if add_i64(ub2.offset, lhs.offset) is Option.Some(off2) {
+                        let u2s = Aff { root: ub2.root, offset: off2, scale: 1 }
+                        if vb_u_span_bits(f, u2s, bits) is Option.Some && vb_proves_u_le(mut sc, f, u2s, rhs, need) { return true }
+                    }
+                } else {
+                    let delta = lhs.offset - (if c_mul == 2u8 { 1i64 } else { 0i64 })
+                    if vb_proves_u_add_le(mut sc, f, bits, ub2, delta, rhs, bound) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn vb_proves_nowrap(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut sc: DiffScratch, env: BirEnv, law: WrapOp, dst: u32, lhs_r: u32, rhs_r: u32) -> bool {
+    if dst.to_u64() >= f.reg_types.len() { return false }
+    let ty = f.reg_types[dst.to_u64()]
+    if vb_proves_lane_nowrap(types, mut sc, env, law, ty, lhs_r, rhs_r) { return true }
+    if env.mul_of.len() == 0 && env.div_mul_ub.len() == 0 && env.add_gvn.len() == 0 && env.facts.sub_rels.len() == 0 { return false }
+    let Option.Some { value: (bits, false) } = vb_ty_int(types, ty) else { return false }
+    let Option.Some { value: la } = vb_reg(env, lhs_r) else { return false }
+    let Option.Some { value: ra } = vb_reg(env, rhs_r) else { return false }
+    let (.Some(Span.Unsigned { bits: lb, .. }), .Some(Span.Unsigned { bits: rb, .. })) = (FlowFacts.aff_span(env.facts, la), FlowFacts.aff_span(env.facts, ra)) else { return false }
+    if lb != bits || rb != bits { return false }
+    match law {
+        WrapOp.Add => vb_add_gvn_find(env, bits, la, ra) is Option.Some
+            || vb_sub_rel_add_bound(mut sc, env.facts, bits, la, ra) is Option.Some
+            || vb_add_monotone_bound(mut sc, env, bits, la, ra) is Option.Some
+            || vb_grid_add_has(mut sc, env, bits, la, ra)
+        WrapOp.Mul => vb_grid_mul_bound(mut sc, env, bits, la, ra) is Option.Some
+        WrapOp.Sub => vb_mul_proves_le(mut sc, env, ra, la, BoundKind.Inclusive)
+    }
+}
+priv fn vb_proves_neg_nowrap(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, env: BirEnv, dst: u32, src: u32) -> bool {
+    let Option.Some { value: (bits, true) } = vb_dst_int(types, f, dst) else { return false }
+    let Option.Some { value: sa } = vb_reg(env, src) else { return false }
+    let Option.Some { value: ss } = FlowFacts.aff_span(env.facts, sa) else { return false }
+    check_sub_nowrap(bits, true, Span.Signed { bits, lo: 0, hi: 0 }, ss, false) is WrapVerdict.Holds
+}
+priv fn vb_proves_safe(types: Vec<compiler.BirTypeNode>, env: BirEnv, ty: u32, site: ProofSite, rhs: u32) -> bool {
+    vb_proves_lane_safe(types, env, ty, site, rhs)
+}
+priv fn vb_proves_lane_safe(types: Vec<compiler.BirTypeNode>, env: BirEnv, ty: u32, site: ProofSite, rhs: u32) -> bool {
+    let Option.Some { value: (bits, signed) } = vb_ty_int(types, ty) else { return false }
+    let Option.Some { value: a } = vb_reg(env, rhs) else { return false }
+    let div = site is ProofSite.DivByZero
+    match FlowFacts.aff_span(env.facts, a) {
+        Option.Some { value: Span.Unsigned { bits: sb, lo, hi } } if !signed && sb == bits => if div { lo >= 1 } else { hi < bits.to_u64() }
+        Option.Some { value: Span.Signed { bits: sb, lo, hi } } if signed && sb == bits => if div { lo >= 1 } else { lo >= 0 && hi < bits.to_i64() }
+        _ => false
+    }
+}
+/// Whether `index < len(place)` holds, where `len_root` is the sequence-length root of the place
+/// the index applies to: `v.len()` for `v[i]`, and the same root its `len()` call mints for
+/// `arena[id]` (`arena.items[id]`) behind a `Field` prefix.
+priv fn vb_proves_index_step(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, cur_ty: Option<u32>, len_root: Option<u32>, index: u32) -> bool {
+    let Option.Some { value: ct } = cur_ty else { return false }
+    let Option.Some { value: ia } = vb_reg(env, index) else { return false }
+    if !vb_aff_unsigned(env.facts, ia) { return false }
+    let c = vb_unwrap_borrow(types, ct).to_u64(); if c >= types.len() { return false }
+    match types[c] {
+        compiler.BirTypeNode.Array { len, .. } => FlowFacts.proves_lt_const(env.facts, ia, len.to_u64())
+        compiler.BirTypeNode.Slice | compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf => match len_root {
+            Option.Some { value: r } => {
+                let lr = vb_len_root(types, mut pool, mut env, ct, r); let la = vb_len_of(mut pool, mut env, lr)
+                if env.mul_of.len() > 0 { vb_stamp(mut pool, mut env) }
+                vb_proves_u_le_env(mut pool.sc, env, ia, la, BoundKind.Strict)
+            }
+            Option.None => false
+        }
+        _ => false
+    }
+}
+priv fn vb_proves_slice_range(mut sc: DiffScratch, env: BirEnv, s: u32, e: u32, len_opt: Option<Aff>) -> bool {
+    let Option.Some { value: sa } = vb_reg(env, s) else { return false }
+    let Option.Some { value: ea } = vb_reg(env, e) else { return false }
+    let Option.Some { value: la } = len_opt else { return false }
+    vb_proves_u_le_env(mut sc, env, sa, ea, BoundKind.Inclusive)
+        && vb_proves_u_le_env(mut sc, env, ea, la, BoundKind.Inclusive)
+}
+priv fn vb_u_span_gap(a_hi: u64, b_lo: u64) -> i64 {
+    let gap = b_lo - a_hi
+    if gap > std.i64.MAX.to_u64() { -std.i64.MAX } else { -(gap.to_i64()) }
+}
+
+priv fn vb_u_diff_unit_span(f: FlowFacts, ns: u64, a_root: u32, a_off: i64, a_hi: u64, b_root: u32, b_off: i64, b_lo: u64, mut sc: DiffScratch, mut synced: bool) -> Option<i64> {
+    let d_o: Option<i64> = match vb_diff_synced(f, ns, a_root, b_root, mut sc, mut synced) {
+        Option.Some { value: d } => match add_i64(d, a_off) {
+            Option.Some { value: t } => sub_i64(t, b_off)
+            Option.None => Option.None
+        }
+        Option.None => Option.None
+    }
+    if a_hi <= b_lo { vb_min_i64_opt(d_o, vb_u_span_gap(a_hi, b_lo)) } else { d_o }
+}
+
+priv fn vb_u_aff_diff_budget(f: FlowFacts, ns: u64, a: Aff, a_hi: u64, b: Aff, b_lo: u64, mut sc: DiffScratch, mut synced: bool, mut budget: u64) -> Option<i64> {
+    if a.scale < 1 || a.scale != b.scale { return Option.None }
+    let best: Option<i64> = if a.root == b.root {
+        sub_i64(a.offset, b.offset)
+    } else if f.edges.len() == 0 || a.root.to_u64() >= ns || b.root.to_u64() >= ns || budget == 0u64 {
+        Option.None
+    } else {
+        if !synced { facts_ensure_synced(f, mut sc, true); synced = true }
+        budget -= 1u64
+        match facts_diff_synced_q(f, ns, a.root, b.root, mut sc) {
+            Option.Some(u) => match mul_i64(a.scale, u) {
+                Option.Some(ku) => match add_i64(ku, a.offset) {
+                    Option.Some(t) => sub_i64(t, b.offset)
+                    Option.None => Option.None
+                }
+                Option.None => Option.None
+            }
+            Option.None => Option.None
+        }
+    }
+    if a_hi <= b_lo { vb_min_i64_opt(best, vb_u_span_gap(a_hi, b_lo)) } else { best }
+}
+
+priv fn vb_u_sub_side_diff(f: FlowFacts, ns: u64, a: Aff, a_hi: u64, b: Aff, b_lo: u64, mut sc: DiffScratch, mut synced: bool, mut budget: u64) -> Option<i64> {
+    if a.scale == b.scale {
+        vb_u_aff_diff_budget(f, ns, a, a_hi, b, b_lo, mut sc, mut synced, mut budget)
+    } else if a.scale >= 2 && b.scale == 1 && f.scaled_edges.len() > 0 && budget > 0u64 {
+        budget -= 1u64
+        vb_u_diff_to_unit_le0(mut sc, f, a, a_hi, b, b_lo)
+    } else {
+        Option.None
+    }
+}
+
+/// Whether an exact non-wrapping unsigned subtraction `sr.dst == sr.lhs - sr.rhs` in `f.sub_rels`
+/// proves `ia + width <= la` from `sr.dst <= sr.lhs - lo(sr.rhs)` or the symmetric
+/// `sr.rhs <= sr.lhs - lo(sr.dst)` (`sr.dst + sr.rhs == sr.lhs`), catching lower bounds
+/// established after the subtraction was recorded.
+priv fn vb_proves_span_via_sub(mut sc: DiffScratch, f: FlowFacts, ia: Aff, ia_hi: u64, width: i64, la: Aff, la_lo: u64) -> bool {
+    let nsr = sub_rel_scan_len(f.sub_rels)
+    if nsr == 0 || ia.scale != 1 || la.scale != 1 { return false }
+    let ns = f.spans.len()
+    let i64_max_u = std.i64.MAX.to_u64()
+    let synced = false
+    for si: u64 in 0..nsr {
+        let sr = f.sub_rels[si]
+        if sr.lhs.scale != 1 || sr.rhs.scale < 1 || sr.dst.to_u64() >= ns { continue }
+        let Option.Some { value: Span.Unsigned { lo: rlo, .. } } = FlowFacts.aff_span(f, sr.rhs) else { continue }
+        let Option.Some { value: Span.Unsigned { lo: dl, .. } } = f.spans[sr.dst.to_u64()] else { continue }
+        let Option.Some { value: Span.Unsigned { hi: sh, .. } } = FlowFacts.aff_span(f, sr.lhs) else { continue }
+        let Option.Some { value: d2 } = vb_u_diff_unit_span(f, ns, sr.lhs.root, sr.lhs.offset, sh, la.root, la.offset, la_lo, mut sc, mut synced) else { continue }
+        if vb_u_diff_unit_span(f, ns, ia.root, ia.offset, ia_hi, sr.dst, 0i64, dl, mut sc, mut synced) is Option.Some { value: d1 } {
+            let k: i64 = if rlo > i64_max_u { std.i64.MAX } else { rlo.to_i64() }
+            if add_i64(d1, d2) is Option.Some { value: sum12 } {
+                if add_i64(sum12, width) is Option.Some { value: need } && need <= k { return true }
+            }
+        }
+        if sr.rhs.scale == 1 {
+            if vb_u_diff_unit_span(f, ns, ia.root, ia.offset, ia_hi, sr.rhs.root, sr.rhs.offset, rlo, mut sc, mut synced) is Option.Some { value: d1 } {
+                let k: i64 = if dl > i64_max_u { std.i64.MAX } else { dl.to_i64() }
+                if add_i64(d1, d2) is Option.Some { value: sum12 } {
+                    if add_i64(sum12, width) is Option.Some { value: need } && need <= k { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether two exact non-wrapping unsigned subtractions `sr1` (`p1 + q1 == c1`) and `sr2`
+/// (`base2 + other2 == c2`) prove `lhs + width <= rhs` by rearranging `a <= c - b` into
+/// `b <= c - a`: `lhs - p1 <= d1`, `other2 - q1 <= d2`, `c1 - c2 <= d_c`, `base2 - rhs <= d_r`
+/// with `d_r + d_c + d1 + d2 + width <= 0` in exact checked integers.
+priv fn vb_proves_via_sub_sym(mut sc: DiffScratch, f: FlowFacts, lhs: Aff, lh: u64, width: i64, rhs: Aff, rl: u64) -> bool {
+    let nsr = sub_rel_scan_len(f.sub_rels)
+    if nsr < 2 || lhs.scale < 1 || rhs.scale < 1 || width < 0 { return false }
+    let ns = f.spans.len()
+    let rels: Vec<(SubRel, u64, u64, u64, u64, u64, u64)> = []
+    for si: u64 in 0..nsr {
+        let sr = f.sub_rels[si]
+        if sr.lhs.scale != 1 || sr.rhs.scale < 1 || sr.dst.to_u64() >= ns { continue }
+        let Option.Some { value: Span.Unsigned { lo: dlo, hi: dhi, .. } } = f.spans[sr.dst.to_u64()] else { continue }
+        let Option.Some { value: Span.Unsigned { lo: llo, hi: lhi, .. } } = FlowFacts.aff_span(f, sr.lhs) else { continue }
+        let Option.Some { value: Span.Unsigned { lo: rlo, hi: rhi, .. } } = FlowFacts.aff_span(f, sr.rhs) else { continue }
+        rels.push((sr, dlo, dhi, llo, lhi, rlo, rhi))
+    }
+    let nr = rels.len()
+    if nr < 2 { return false }
+    let synced = false
+    let budget = MAX_BRIDGE_DIFF_QUERIES
+    for exact_only in [true, false] {
+        for i2: u64 in 0..nr {
+            let (sr2, _, d2_hi, l2_lo, _, _, r2_hi) = rels[i2]
+            let sd2 = Aff { root: sr2.dst, offset: 0, scale: 1 }
+            for (base2, b2_hi, other2, o2_hi) in [(sd2, d2_hi, sr2.rhs, r2_hi), (sr2.rhs, r2_hi, sd2, d2_hi)] {
+                if base2.scale != rhs.scale || (base2.root == rhs.root) != exact_only { continue }
+                let Option.Some(d_r) = vb_u_aff_diff_budget(f, ns, base2, b2_hi, rhs, rl, mut sc, mut synced, mut budget) else { continue }
+                for i1: u64 in 0..nr {
+                    if i1 == i2 { continue }
+                    let (sr1, d1_lo, _, _, l1_hi, r1_lo, _) = rels[i1]
+                    let Option.Some(d_c) = vb_u_aff_diff_budget(f, ns, sr1.lhs, l1_hi, sr2.lhs, l2_lo, mut sc, mut synced, mut budget) else { continue }
+                    let Option.Some(d_rc) = add_i64(d_r, d_c) else { continue }
+                    let sd1 = Aff { root: sr1.dst, offset: 0, scale: 1 }
+                    for (p1, p1_lo, q1, q1_lo) in [(sd1, d1_lo, sr1.rhs, r1_lo), (sr1.rhs, r1_lo, sd1, d1_lo)] {
+                        let Option.Some(d1) = vb_u_sub_side_diff(f, ns, lhs, lh, p1, p1_lo, mut sc, mut synced, mut budget) else { continue }
+                        let Option.Some(t1) = add_i64(d_rc, d1) else { continue }
+                        let Option.Some(d2) = vb_u_sub_side_diff(f, ns, other2, o2_hi, q1, q1_lo, mut sc, mut synced, mut budget) else { continue }
+                        let Option.Some(t2) = add_i64(t1, d2) else { continue }
+                        if add_i64(t2, width) is Option.Some(tot) && tot <= 0 { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+priv fn vb_proves_span_end(mut sc: DiffScratch, env: BirEnv, base_r: u32, width: i64, len_opt: Option<Aff>) -> bool {
+    if width < 0 { return false }
+    let Option.Some { value: ia } = vb_reg(env, base_r) else { return false }
+    let Option.Some { value: la } = len_opt else { return false }
+    let Option.Some { value: Span.Unsigned { hi: ia_hi, .. } } = FlowFacts.aff_span(env.facts, ia) else { return false }
+    let Option.Some { value: Span.Unsigned { lo: la_lo, .. } } = FlowFacts.aff_span(env.facts, la) else { return false }
+    if add_i64(ia.offset, width) is Option.Some { value: off } {
+        let end_aff = Aff { root: ia.root, offset: off, scale: ia.scale }
+        if vb_aff_unsigned(env.facts, end_aff) && (facts_proves_le_with(env.facts, end_aff, la, BoundKind.Inclusive, mut sc)
+            || vb_mul_proves_le(mut sc, env, end_aff, la, BoundKind.Inclusive)) { return true }
+    }
+    vb_proves_span_via_sub(mut sc, env.facts, ia, ia_hi, width, la, la_lo)
+        || vb_proves_via_sub_sym(mut sc, env.facts, ia, ia_hi, width, la, la_lo)
+}
+priv fn vb_proves_copy_span(mut sc: DiffScratch, env: BirEnv, at_r: u32, count_r: u32, len_opt: Option<Aff>) -> bool {
+    let Option.Some { value: ca } = vb_reg(env, count_r) else { return false }
+    if !vb_aff_unsigned(env.facts, ca) { return false }
+    match FlowFacts.const_i64(env.facts, ca) { Option.Some { value: k } => vb_proves_span_end(mut sc, env, at_r, k, len_opt), Option.None => false }
+}
+/// Whether `lhs <(=) rhs` for two unsigned affine terms: `FlowFacts.proves_le_with` first, then
+/// `vb_proves_span_via_sub` and symmetric `vb_proves_via_sub_sym` (`width = 1` for `<`, `0` for `<=`).
+priv fn vb_proves_u_le(mut sc: DiffScratch, f: FlowFacts, lhs: Aff, rhs: Aff, bound: BoundKind) -> bool {
+    let Option.Some { value: Span.Unsigned { hi: lh, .. } } = FlowFacts.aff_span(f, lhs) else { return false }
+    let Option.Some { value: Span.Unsigned { lo: rl, .. } } = FlowFacts.aff_span(f, rhs) else { return false }
+    if facts_proves_le_with(f, lhs, rhs, bound, mut sc) { return true }
+    let w = if bound is BoundKind.Strict { 1i64 } else { 0i64 }
+    vb_proves_span_via_sub(mut sc, f, lhs, lh, w, rhs, rl)
+        || vb_proves_via_sub_sym(mut sc, f, lhs, lh, w, rhs, rl)
+}
+priv fn vb_proves_u_le_env(mut sc: DiffScratch, env: BirEnv, lhs: Aff, rhs: Aff, bound: BoundKind) -> bool {
+    vb_proves_u_le(mut sc, env.facts, lhs, rhs, bound)
+        || vb_mul_proves_le(mut sc, env, lhs, rhs, bound)
+}
+priv fn vb_proves_lt(mut sc: DiffScratch, env: BirEnv, idx: u32, len_opt: Option<Aff>) -> bool {
+    let Option.Some { value: ia } = vb_reg(env, idx) else { return false }
+    let Option.Some { value: la } = len_opt else { return false }
+    vb_proves_u_le_env(mut sc, env, ia, la, BoundKind.Strict)
+}
+priv fn vb_proves_le_opt(mut sc: DiffScratch, env: BirEnv, lhs: u32, len_opt: Option<Aff>) -> bool {
+    let Option.Some { value: ea } = vb_reg(env, lhs) else { return false }
+    let Option.Some { value: la } = len_opt else { return false }
+    vb_proves_u_le_env(mut sc, env, ea, la, BoundKind.Inclusive)
+}

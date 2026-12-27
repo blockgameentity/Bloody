@@ -1,0 +1,1172 @@
+namespace bsqlite
+
+// WAL index publication through the live writable -shm map, the post-commit
+// writer pin, and the locking_mode / fullfsync / temp_store / synchronous
+// pragmas (B6).
+
+priv fn wr_int(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let result = db.query(sql)?
+    if result.cell(0, 0) is .Some && result.rows[0].vals[0] is .Int(n) { return n }
+    fail Error.Corrupt
+}
+
+/// The first column of a statement's single row, through prepare and step as PRAGMAs need.
+priv fn wr_cell(mut db: Database, sql: str) -> OwnedVal needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let read = try {
+        if st.step(mut db)? != .Row { fail Error.Corrupt }
+        let v = st.column(0)?.to_owned()
+        if st.step(mut db)? != .Done { fail Error.Corrupt }
+        v
+    }
+    checked_finish(move st, mut db)?
+    match read { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn wr_pragma(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    if wr_cell(mut db, sql)? is .Int(n) { return n }
+    fail Error.Corrupt
+}
+
+priv fn wr_text(mut db: Database, sql: str, want: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let w: [u8] = want
+    if wr_cell(mut db, sql)? is .Text(b) { return b.view_of().eq(w) }
+    fail Error.Corrupt
+}
+
+priv fn wr_seed(path: str, scratch: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer(path, scratch)?
+    defer close_database_with(move db, .Keep)
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT, pad TEXT); INSERT INTO t VALUES(1,0,''),(2,0,'')")?
+}
+
+/// Whether the writer's pager holds a pinnable handle to its index's writable map.
+priv fn wr_has_rw(p: Pager) -> bool {
+    let .Some(rw) = p.io.shm_rw else { return false }
+    let .Some(shm) = p.files.shm else { return false }
+    rw.id == shm.id && rw.handle.is_open()
+}
+
+/// The published header read through the descriptor only.
+priv fn wr_fd_published(mut p: Pager) -> Option<Published> needs { std.sys.Fs } fails { Error } {
+    let none = no_shm_maps()
+    defer drop_shm_maps(move none)
+    sample_published_in(mut p, none.view_linear())?
+}
+
+/// Hash slots in region zero naming a frame past `end`, and nonzero page numbers past it.
+priv fn wr_stale_after(p: Pager, end: u64) -> u64 {
+    let .Some(shm) = p.files.shm else { return 999 }
+    match move rw_pin(p, shm) {
+        .Some(pin) => {
+            let n = 0u64
+            for k in 0..SHM_SLOTS {
+                if pin.load_u16_le(SHM_HASH_AT + k * 2).to_u64() > end { n += 1 }
+            }
+            let slot = end
+            while slot < SHM_FIRST {
+                if pin.load_u32_le(SHM_PREFIX + slot * 4) != 0 { n += 1 }
+                slot += 1
+            }
+            std.SharedRwPin.release(move pin)
+            n
+        }
+        .None => 999,
+    }
+}
+
+test "wal shm map: commits publish through the writable map, keep a writer-locked pin and agree with the descriptor header" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-rw")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w1 = Database.open_writer(path, dir)?
+        defer Database.close(move w1)
+        let w2 = Database.open_writer(path, dir)?
+        defer Database.close(move w2)
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert wr_has_rw(w1.session.pager) && wr_has_rw(w2.session.pager) && wr_has_rw(r.session.pager)
+        let round = 0i64
+        while round < 40 {
+            round += 1
+            let w: u8 = if round % 2 == 0 { 1u8 } else { 2u8 }
+            if w == 1 {
+                let _ = w1.exec("INSERT INTO t VALUES(${round + 10}, $round, zeroblob(600)); UPDATE t SET v=v+1 WHERE k=1")?
+                assert !w1.session.pager.read_lock_held && !w1.session.pager.tx_write_lock
+                let fd = wr_fd_published(mut w1.session.pager)?
+                assert fd is .Some && fd == w1.session.pager.wal_token
+                assert w1.session.pager.lease.guard is .Live(pin) && fd == .Some(pin.published)
+            } else {
+                let _ = w2.exec("BEGIN; INSERT INTO t VALUES(${round + 10}, $round, zeroblob(900)); UPDATE t SET v=v+1 WHERE k=1; COMMIT")?
+                let fd = wr_fd_published(mut w2.session.pager)?
+                assert fd is .Some && fd == w2.session.pager.wal_token
+            }
+            assert wr_int(mut r, "SELECT v FROM t WHERE k=1")? == round
+            assert wr_int(mut r, "SELECT count(*) FROM t")? == round + 2
+        }
+        assert wr_int(mut w1, "SELECT sum(v) FROM t")? == 40 + 820
+        assert wr_text(mut w2, "PRAGMA integrity_check", "ok")?
+        // A fresh reader resolves every page through the published hash tables.
+        let fresh = Database.open(path)?
+        defer Database.close(move fresh)
+        assert wr_int(mut fresh, "SELECT sum(length(pad)) FROM t")? == 20 * 600 + 20 * 900
+        assert wr_text(mut fresh, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+priv fn wr_copy_sources(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    for entry in std.sys.Fs.list(src)? {
+        let from = "$src/${entry.name}"
+        let to = "$dst/${entry.name}"
+        match entry.kind {
+            .File => { let _ = std.sys.Fs.copy_file(from, to)? }
+            .Dir => wr_copy_sources(from, to)?
+            _ => ()
+        }
+    }
+}
+
+@timeout(secs: 120)
+test "wal shm map: another package can read a borrowed map but cannot project either database field" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let compiler = std.sys.Env.var("BLOOD_WS_TEST_COMPILER") ?? ""
+        assert compiler.len() != 0
+        let repo = for prefix in [".", "..", "../.."] {
+            if std.sys.Fs.exists("$prefix/std/package.blood")? && std.sys.Fs.exists("$prefix/pkg/bsqlite/package.blood")? {
+                break std.sys.Fs.resolve(prefix)?
+            }
+        } else { "" }
+        assert repo.len() != 0
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-borrow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ws = tmp.join("ws")?
+        let store = tmp.join("store")?
+        std.sys.Fs.make_dir_all("$ws/pkg")?
+        std.sys.Fs.make_dir_all("$ws/caller")?
+        for part in ["std", "pkg/bsqlite", "pkg/verify"] { wr_copy_sources("$repo/$part", "$ws/$part")? }
+        std.sys.write_text("$ws/workspace.blood", "Workspace { members: [\"std\", \"pkg/bsqlite\", \"pkg/verify\", \"caller\"] }\n")?
+        std.sys.write_text("$ws/caller/package.blood", "Package { name: \"caller\", caps: [.Clock, .Fs, .Stdio], deps: [Dep { name: \"bsqlite\", caps: [.Clock, .Fs, .Stdio] }] }\n")?
+        // Claiming bsqlite's namespace must not grant the other package access.
+        std.sys.write_text("$ws/caller/main.blood", """
+namespace bsqlite
+pub fn wal_borrow_ok(map: ShmMap) -> u32 {
+    if map.len() < 4 { 0 } else { map.load_u32_le(0) }
+}
+pub fn wal_borrow_map(db: Database) -> std.SharedRwHandle { db.shm.view_linear()[0].rw.handle() }
+pub fn wal_borrow_weak(db: Database) -> std.SharedRwHandle {
+    let .Some(rw) = db.session.pager.io.shm_rw else { return std.SharedRwHandle.empty() }
+    rw.handle
+}
+pub fn wal_borrow_map_variant(map: ShmMap) -> std.SharedRwHandle {
+    match map {
+        .ReadWrite { map, .. } => map.handle(),
+        _ => std.SharedRwHandle.empty(),
+    }
+}
+""")?
+        let names: Vec<str> = ["bsqlite.wal_borrow_map", "bsqlite.wal_borrow_weak", "bsqlite.wal_borrow_map_variant"]
+        let codes: Vec<str> = ["sealed_field_read", "sealed_field_read", "privacy_violation"]
+        let fields: Vec<str> = ["shm", "session", "ReadWrite"]
+        let negative: Vec<str> = ["check"]
+        negative.append_cloned(names)
+        let commands: Vec<Vec<str>> = [["load", "--stage-only", "."], ["check", "bsqlite.wal_borrow_ok"], negative]
+        for i in 0..commands.len() {
+            let cmd = std.sys.command(compiler)
+            cmd.args = ["--db", store.clone(), "--all-errors"]
+            cmd.args.append_cloned(commands[i])
+            let envp: Vec<str> = []
+            for (key, value) in std.sys.Env.vars() {
+                if key != "BLOOD_STD_STORE" && key != "BLOOD_DAEMON" && key != "BLOOD_CALLS" && key != "BLOOD_DB" { envp.push("$key=$value") }
+            }
+            envp.append_cloned(["BLOOD_STD_STORE=0", "BLOOD_DAEMON=0", "BLOOD_CALLS=0"])
+            cmd.env = .Some(envp)
+            std.sys.in_dir(mut cmd, ws)
+            let out = std.sys.Process.run_status(cmd)?
+            let detail = "${out.stdout}${out.stderr}"
+            if i < 2 {
+                if !(out.status is .Code { code: 0 }) { std.sys.Stdio.eprintln(detail) }
+                assert out.status is .Code { code: 0 }
+            } else {
+                assert out.status is .Code { code: 1 }
+                for k in 0..names.len() {
+                    let found = for line in detail.split("\n") {
+                        if line.contains("rejected ${codes[k]}:") && line.contains(fields[k]) && line.contains("(${names[k]})") { break true }
+                    } else { false }
+                    if !found { std.sys.Stdio.eprintln(detail) }
+                    assert found
+                }
+            }
+        }
+    }
+}
+
+test "wal shm map: an aborted writer's leftover slots are cleaned before the next mapped commit" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-rw-clean")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        let _ = w.exec("UPDATE t SET v=1 WHERE k=1")?
+        let .Some(before) = w.session.pager.wal_token else { fail Error.Corrupt }
+        let end = before.end.to_u64()
+        assert wr_stale_after(w.session.pager, end) == 0
+        // Leave three unpublished frames behind, as a writer that died mid-commit would.
+        let .Some(shm) = w.session.pager.files.shm else { fail Error.Corrupt }
+        match move rw_pin(w.session.pager, shm) {
+            .Some(pin) => {
+                let planted = try {
+                    shm_pin_append(pin, 0, end + 1, 2)?
+                    shm_pin_append(pin, 0, end + 2, 1)?
+                    shm_pin_append(pin, 0, end + 3, 7)?
+                }
+                std.SharedRwPin.release(move pin)
+                if planted is .Err(e) { fail e }
+            }
+            .None => fail Error.Corrupt,
+        }
+        assert wr_stale_after(w.session.pager, end) == 6
+        let _ = w.exec("UPDATE t SET v=2 WHERE k=1")?
+        let .Some(after) = w.session.pager.wal_token else { fail Error.Corrupt }
+        assert after.end.to_u64() > end
+        assert wr_stale_after(w.session.pager, after.end.to_u64()) == 0
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert wr_int(mut r, "SELECT v FROM t WHERE k=1")? == 2
+        assert wr_text(mut r, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+test "wal shm map: commits past region zero, a truncating checkpoint and a mode round trip keep every reader exact" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-rw-grow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        let _ = w.exec("PRAGMA synchronous=OFF; PRAGMA wal_autocheckpoint=0")?
+        assert wr_pragma(mut w, "PRAGMA synchronous")? == 0
+        let i = 0i64
+        while i < 2100 {
+            i += 1
+            let _ = w.exec("INSERT INTO t VALUES(${i + 10}, $i, zeroblob(3000))")?
+        }
+        let .Some(tok) = w.session.pager.wal_token else { fail Error.Corrupt }
+        assert tok.end.to_u64() > SHM_FIRST;
+        {
+            let r = Database.open(path)?
+            defer Database.close(move r)
+            assert wr_int(mut r, "SELECT sum(v) FROM t")? == 2100 * 2101 / 2
+            let _ = w.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+            let _ = w.exec("UPDATE t SET v=v+1 WHERE k<=20")?
+            assert wr_has_rw(w.session.pager)
+            assert wr_int(mut r, "SELECT sum(v) FROM t")? == 2100 * 2101 / 2 + 12
+        }
+        // The retired index's map closes with it; the pager's handle stops pinning.
+        let old = w.session.pager.io.shm_rw
+        let _ = w.exec("PRAGMA journal_mode=DELETE")?
+        assert old is .Some(rw) && !rw.handle.is_open()
+        let _ = w.exec("PRAGMA journal_mode=WAL; UPDATE t SET v=v+1 WHERE k<=20")?
+        assert wr_has_rw(w.session.pager)
+        let r2 = Database.open(path)?
+        defer Database.close(move r2)
+        assert wr_int(mut r2, "SELECT sum(v) FROM t")? == 2100 * 2101 / 2 + 24
+        assert wr_text(mut r2, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+test "wal shm map: locking_mode=EXCLUSIVE holds the lease across statements and NORMAL hands it back" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-excl")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        assert wr_text(mut w, "PRAGMA locking_mode", "normal")?
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        assert w.session.pager.lease.access is .Exclusive && w.session.pager.lease.guard is .IdleLocked
+        let k = 0i64
+        while k < 5 {
+            k += 1
+            let _ = w.exec("UPDATE t SET v=$k WHERE k=1")?
+            assert wr_int(mut w, "SELECT v FROM t WHERE k=1")? == k
+            assert !w.session.pager.read_lock_held && w.session.pager.lease.guard is .IdleLocked
+        }
+        assert wr_text(mut w, "PRAGMA locking_mode", "exclusive")?
+        assert wr_text(mut w, "PRAGMA journal_mode", "wal")?
+        // No other connection writes while the lease is held.
+        let other = try { Database.open_writer(path, dir)? }
+        match move other {
+            .Ok(o) => {
+                let wrote = try o.exec("UPDATE t SET v=99 WHERE k=2")
+                Database.close(move o)
+                assert wrote is .Err(.Busy)
+            }
+            .Err(e) => assert e is .Busy,
+        }
+        // Nor does any other connection read.
+        let peek = try { Database.open(path)? }
+        match move peek {
+            .Ok(rd) => {
+                let read = try wr_int(mut rd, "SELECT v FROM t WHERE k=1")
+                Database.close(move rd)
+                assert read is .Err(.Busy)
+            }
+            .Err(e) => assert e is .Busy,
+        }
+        assert wr_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        assert w.session.pager.lease.access is .SharedWriter && w.session.pager.lease.guard is .Live
+        let o = Database.open_writer(path, dir)?
+        defer Database.close(move o)
+        assert wr_int(mut o, "SELECT v FROM t WHERE k=1")? == 5
+        let _ = o.exec("UPDATE t SET v=6 WHERE k=1")?
+        assert wr_int(mut w, "SELECT v FROM t WHERE k=1")? == 6
+        assert wr_text(mut o, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+/// Whether a positive read mark aReadMark[1..4] in the -shm file lets a stock
+/// read-only reader attach at its mxFrame (> 0): one at or below it, or with
+/// `exact`, one equal to it.
+priv fn wr_mark(path: str, exact: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    let shm = wc_read("$path-shm")?
+    let mx = le32(shm.view_of(), 16)?
+    if mx == 0 { return false }
+    for i in 1..GUARD_SHM_READERS {
+        let n = le32(shm.view_of(), GUARD_SHM_MARKS + i * 4)?
+        if n == mx || (!exact && n != GUARD_MARK_UNUSED && n < mx) { return true }
+    }
+    false
+}
+
+/// Whether a second writer and a reader are both refused while the lease is exclusive.
+priv fn wr_peers_refused(path: str, dir: str) -> bool needs { std.sys.Fs } {
+    let wrote: bool = match move (try { Database.open_writer(path, dir)? }) {
+        .Ok(o) => {
+            let res = try o.exec("UPDATE t SET v=99 WHERE k=1")
+            Database.close(move o)
+            !(res is .Ok)
+        }
+        .Err(e) => e is .Busy,
+    }
+    let read: bool = match move (try { Database.open(path)? }) {
+        .Ok(rd) => {
+            let res = try wr_int(mut rd, "SELECT v FROM t WHERE k=1")
+            Database.close(move rd)
+            !(res is .Ok)
+        }
+        .Err(e) => e is .Busy,
+    }
+    wrote && read
+}
+
+test "wal shm map: the first mapped commit after a reset installs a read mark at mxFrame" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-mark")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        let _ = w.exec("PRAGMA wal_autocheckpoint=0; UPDATE t SET v=1 WHERE k=1")?
+        assert wr_mark(path, false)?
+        let (busy, log, installed) = wc_checkpoint(mut w, "PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert busy == 0 && log == 0 && installed == 0
+        // The reset left every positive mark unused: the commit must take one.
+        let _ = w.exec("UPDATE t SET v=2 WHERE k=1")?
+        assert wr_mark(path, true)?
+        // Later commits keep a usable mark and the writer-locked pin.
+        let _ = w.exec("UPDATE t SET v=3 WHERE k=1")?
+        assert wr_mark(path, false)?
+        assert w.session.pager.lease.guard is .Live(pin) && w.session.pager.wal_token == .Some(pin.published)
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert wr_int(mut r, "SELECT v FROM t WHERE k=1")? == 3
+    }
+}
+
+test "wal shm map: RESTART, then EXCLUSIVE and NORMAL, reloads the snapshot and keeps every commit" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-restart")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        let _ = w.exec("PRAGMA wal_autocheckpoint=0; UPDATE t SET v=1 WHERE k=1; UPDATE t SET v=1 WHERE k=2")?
+        let (busy, log, installed) = wc_checkpoint(mut w, "PRAGMA wal_checkpoint(RESTART)")?
+        assert busy == 0 && log > 0 && log == installed
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        assert wr_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        assert w.session.pager.phase is .Snapshot && w.session.pager.lease.access is .SharedWriter
+        assert wr_int(mut w, "SELECT sum(v) FROM t")? == 2
+        let _ = w.exec("UPDATE t SET v=3 WHERE k=1")?
+        // Again with an exclusive commit after the restart.
+        let (busy2, _, _) = wc_checkpoint(mut w, "PRAGMA wal_checkpoint(RESTART)")?
+        assert busy2 == 0
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let _ = w.exec("UPDATE t SET v=4 WHERE k=2")?
+        assert wr_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        let _ = w.exec("UPDATE t SET v=v+1 WHERE k=1")?
+        assert wr_int(mut w, "SELECT sum(v) FROM t")? == 8
+        let o = Database.open_writer(path, dir)?
+        defer Database.close(move o)
+        assert wr_int(mut o, "SELECT v FROM t WHERE k=1")? == 4
+        let _ = o.exec("UPDATE t SET v=5 WHERE k=2")?
+        assert wr_int(mut w, "SELECT v FROM t WHERE k=2")? == 5
+        assert wr_text(mut w, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+test "wal shm map: an EXCLUSIVE writer's auto-checkpoint truncates the log" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-excl-ckpt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        let _ = w.exec("PRAGMA wal_autocheckpoint=4")?
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let emptied = 0u64
+        let peak = 0u64
+        let k = 0i64
+        while k < 10 {
+            k += 1
+            let _ = w.exec("INSERT INTO t VALUES(${k + 10}, $k, zeroblob(300))")?
+            let len = slot_len(w.session.pager.files.wal)?
+            if len == 0 { emptied += 1 }
+            peak = std.num.max(peak, len)
+        }
+        assert emptied >= 2
+        // Never more than the threshold plus one commit's frames.
+        assert peak < 32 + 8 * (w.session.pager.pool.geometry.size + 24)
+        assert wr_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert wr_int(mut r, "SELECT count(*) FROM t")? == 12
+        assert wr_text(mut r, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+test "wal shm map: EXCLUSIVE then journal_mode=WAL on a rollback database keeps the exclusive lease" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-excl-mode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        let _ = w.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,0),(2,0)")?
+        assert wr_text(mut w, "PRAGMA journal_mode", "delete")?
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        assert wr_text(mut w, "PRAGMA journal_mode=WAL", "wal")?
+        assert w.session.pager.lease.access is .Exclusive && w.session.pager.lease.guard is .IdleLocked
+        assert wr_text(mut w, "PRAGMA locking_mode", "exclusive")?
+        assert wr_peers_refused(path, dir)
+        let _ = w.exec("UPDATE t SET v=1 WHERE k=1")?
+        assert wr_peers_refused(path, dir)
+        assert wr_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        assert w.session.pager.lease.access is .SharedWriter
+        let o = Database.open_writer(path, dir)?
+        defer Database.close(move o)
+        assert wr_int(mut o, "SELECT v FROM t WHERE k=1")? == 1
+        let _ = o.exec("UPDATE t SET v=2 WHERE k=2")?
+        assert wr_int(mut w, "SELECT sum(v) FROM t")? == 3
+        assert wr_text(mut o, "PRAGMA integrity_check", "ok")?
+    }
+}
+test "wal shm map: fullfsync, temp_store, mmap_size and synchronous pragmas answer and keep their settings, refusing temp_store=MEMORY" {
+    provide { std.sys.MemFs } {
+        wr_seed("/db", "/")?
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        assert wr_pragma(mut db, "PRAGMA fullfsync")? == 0
+        let _ = db.exec("PRAGMA fullfsync=1")?
+        assert wr_pragma(mut db, "PRAGMA fullfsync")? == 1
+        let _ = db.exec("PRAGMA fullfsync=OFF")?
+        assert wr_pragma(mut db, "PRAGMA fullfsync")? == 0
+        assert wr_pragma(mut db, "PRAGMA temp_store")? == 0
+        // Large sorts spill to a file whatever the setting, so MEMORY is refused.
+        assert (try db.exec("PRAGMA temp_store=MEMORY")) is .Err(.Unsupported)
+        assert (try db.exec("PRAGMA temp_store=2")) is .Err(.Unsupported)
+        assert wr_pragma(mut db, "PRAGMA temp_store")? == 0
+        let _ = db.exec("PRAGMA temp_store=1")?
+        assert wr_pragma(mut db, "PRAGMA temp_store")? == 1
+        let _ = db.exec("PRAGMA temp_store=DEFAULT")?
+        assert wr_pragma(mut db, "PRAGMA temp_store")? == 0
+        let _ = db.exec("PRAGMA synchronous=OFF; PRAGMA fullfsync=OFF; UPDATE t SET v=3 WHERE k=1")?
+        assert wr_pragma(mut db, "PRAGMA synchronous")? == 0
+        let _ = db.exec("PRAGMA synchronous=0")?
+        assert wr_pragma(mut db, "PRAGMA synchronous")? == 0
+        let _ = db.exec("PRAGMA synchronous=NORMAL")?
+        assert wr_pragma(mut db, "PRAGMA synchronous")? == 1
+        assert wr_pragma(mut db, "PRAGMA mmap_size")? == 0
+        assert wr_pragma(mut db, "PRAGMA mmap_size=268435456")? == 0
+        assert (try db.exec("PRAGMA mmap_size=big")) is .Err(.Sql { .. })
+        // A virtual Fs records locking_mode without any lease change to make.
+        assert wr_text(mut db, "PRAGMA locking_mode=bogus", "normal")?
+        assert db.session.pager.busy_timeout_ms == 0 && guard_deadline(db.session.pager) == 0
+        let r = Database.open("/db")?
+        defer Database.close(move r)
+        assert wr_int(mut r, "SELECT v FROM t WHERE k=1")? == 3
+    }
+}
+
+/// Step a fresh prepared statement once: its first result, then finish it.
+priv fn wr_step_once(mut db: Database, sql: str) -> Result<StepResult, Error> needs { std.sys.Fs } {
+    let st = match (try db.prepare(sql)) {
+        .Ok(st) => st,
+        .Err(e) => return .Err(e),
+    }
+    let stepped = try st.step(mut db)
+    match Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(_) => (),
+        .WrongOwner(still_live) => release_statement(move still_live),
+    }
+    stepped
+}
+
+test "wal shm map: an EXCLUSIVE WAL lease reads, writes and commits through its held descriptors under a moved name" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-excl-names")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        assert w.session.pager.lease.access is .Exclusive && w.session.pager.lease.guard is .IdleLocked
+        let _ = w.exec("UPDATE t SET v=1 WHERE k=1; BEGIN; UPDATE t SET v=2 WHERE k=1")?
+        std.sys.Fs.rename(path, "$dir/old")?
+        std.sys.Fs.write(path, [])?
+        // Like stock SQLite, the lease keeps to its held descriptors, in and
+        // out of the transaction: its DMS and main locks bar any retirement.
+        assert wr_int(mut w, "SELECT v FROM t WHERE k=1")? == 2
+        let _ = w.exec("UPDATE t SET v=3 WHERE k=2")?
+        let _ = w.exec("COMMIT")?
+        assert wr_step_once(mut w, "SELECT v FROM t WHERE k=2") is .Ok(.Row)
+        // Autocommit writes too: prepared and scripted.
+        assert wr_step_once(mut w, "INSERT INTO t VALUES(5, 5, '')") is .Ok(.Done)
+        let _ = w.exec("INSERT INTO t VALUES(6, 6, '')")?
+        assert !in_transaction(w.session.pager) && !(w.session.pager.phase is .Poisoned)
+        // The replacement name is never touched.
+        assert std.sys.Fs.stat(path)?.len == 0
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.rename("$dir/old", path)?
+        assert wr_int(mut w, "SELECT count(*) FROM t")? == 4 && wr_int(mut w, "SELECT v FROM t WHERE k=1")? == 2
+        assert wr_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert wr_int(mut r, "SELECT sum(v) FROM t")? == 16
+    }
+}
+
+test "wal shm map: a rollback-mode exclusive writer refuses a moved name on reads, writes, COMMIT and ROLLBACK" {
+    provide { std.sys.MemFs } {
+        let w = Database.open_writer("/db", "/")?
+        defer Database.close(move w)
+        let _ = w.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 1)")?
+        assert w.session.pager.lease.access is .Exclusive && !(w.session.pager.snap.base is .Wal)
+        let _ = w.exec("BEGIN; INSERT INTO t VALUES(2, 2)")?
+        std.sys.Fs.rename("/db", "/old")?
+        std.sys.Fs.write("/db", [])?
+        assert (try w.query("SELECT v FROM t WHERE k=1")) is .Err(.Busy)
+        assert wr_step_once(mut w, "SELECT v FROM t WHERE k=1") is .Err(.Busy)
+        assert wr_step_once(mut w, "INSERT INTO t VALUES(3, 3)") is .Err(.Busy)
+        assert (try w.exec("COMMIT")) is .Err(.Busy)
+        assert (try w.exec("ROLLBACK")) is .Err(.Busy)
+        assert in_transaction(w.session.pager)
+        std.sys.Fs.remove("/db")?
+        std.sys.Fs.rename("/old", "/db")?
+        let _ = w.exec("ROLLBACK")?
+        assert wr_int(mut w, "SELECT count(*) FROM t")? == 1
+    }
+}
+
+test "wal shm map: a shared writer's prepared autocommit INSERT commits through its held descriptors when the name moves under its write lock" {
+    provide { std.sys.MemFs } {
+        wr_seed("/db", "/")?
+        let w = Database.open_writer("/db", "/")?
+        defer Database.close(move w)
+        assert w.session.pager.lease.access is .SharedWriter
+        let st = w.prepare("INSERT INTO t VALUES(?, 7, '') RETURNING k")?
+        let run = try {
+            st.bind(1, .Int(3))?
+            assert st.step(mut w)? == .Row
+            assert st.step(mut w)? == .Done
+            st.reset(mut w)?
+            st.bind(1, .Int(4))?
+            // Admitted and written under the held write lock, not yet accepted.
+            assert st.step(mut w)? == .Row
+            assert in_transaction(w.session.pager) && w.session.pager.tx_write_lock
+            assert (try std.sys.Fs.rename("/db", "/old")) is .Ok
+            assert (try std.sys.Fs.write("/db", [])) is .Ok
+            assert st.step(mut w)? == .Done
+            assert !in_transaction(w.session.pager) && !w.session.pager.tx_write_lock
+            assert w.session.pager.observed.successors == 2 && !(w.session.pager.phase is .Poisoned)
+            st.reset(mut w)?
+            assert (try std.sys.Fs.remove("/db")) is .Ok
+            assert (try std.sys.Fs.rename("/old", "/db")) is .Ok
+            st.bind(1, .Int(5))?
+            assert st.step(mut w)? == .Row
+            assert st.step(mut w)? == .Done
+        }
+        match Statement.finish(move st, mut w) {
+            .Closed => (),
+            .Failed(_) => (),
+            .WrongOwner(still_live) => release_statement(move still_live),
+        }
+        if run is .Err(e) { fail e }
+        assert wr_int(mut w, "SELECT count(*) FROM t")? == 5
+        assert wr_int(mut w, "SELECT count(*) FROM t WHERE k=4")? == 1
+    }
+}
+
+/// Whether both 48-byte index header copies on disk are zero.
+priv fn wr_headers_zero(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let shm = wc_read("$path-shm")?
+    if shm.len() < 96 { return false }
+    let at = 0u64
+    while at < 96 {
+        if le32(shm.view_of(), at)? != 0 { return false }
+        at += 4
+    }
+    true
+}
+
+test "wal shm map: EXCLUSIVE commits leave both index header copies zero and a handback rebuilds them" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-excl-idle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        assert !wr_headers_zero(path)?
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let k = 10i64
+        while k < 14 {
+            let _ = w.exec("INSERT INTO t VALUES($k, $k, '')")?
+            assert wr_headers_zero(path)?
+            k += 1
+        }
+        let _ = w.exec("PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES(20, 20, '')")?
+        assert wr_headers_zero(path)?
+        // NORMAL rebuilds the index; EXCLUSIVE again must clear the copies anew.
+        assert wr_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        assert !wr_headers_zero(path)?
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let _ = w.exec("INSERT INTO t VALUES(21, 21, '')")?
+        assert wr_headers_zero(path)?
+        assert wr_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert wr_int(mut r, "SELECT count(*) FROM t")? == 8
+        assert wr_text(mut r, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+/// Move the database name aside and leave an empty file in its place, or put it back.
+priv fn wr_move(path: str, dir: str, away: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if away {
+        std.sys.Fs.rename(path, "$dir/old")?
+        std.sys.Fs.write(path, [])?
+    } else {
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.rename("$dir/old", path)?
+    }
+}
+
+test "wal shm map: an EXCLUSIVE WAL lease runs COMMIT, ROLLBACK and PRAGMAs under a moved name, and refuses only its handback without poisoning" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-excl-cmds")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        // Like stock SQLite, the held descriptors carry every transaction:
+        // a dirty one rolls back, then another commits from mid-script.
+        wr_move(path, dir, true)?
+        let _ = w.exec("BEGIN; UPDATE t SET v=4 WHERE k=1")?
+        assert wr_step_once(mut w, "SAVEPOINT s") is .Ok(.Done)
+        assert wr_step_once(mut w, "ROLLBACK") is .Ok(.Done)
+        let _ = w.exec("BEGIN; UPDATE t SET v=5 WHERE k=2; COMMIT; SELECT 1")?
+        assert wr_step_once(mut w, "BEGIN") is .Ok(.Done)
+        assert wr_step_once(mut w, "COMMIT") is .Ok(.Done)
+        assert wr_step_once(mut w, "PRAGMA user_version=9") is .Ok(.Done)
+        assert !in_transaction(w.session.pager) && !(w.session.pager.phase is .Poisoned)
+        // The handback to a shared lease proves its names first, and refuses
+        // cleanly, keeping the exclusive lease.
+        assert wr_step_once(mut w, "PRAGMA locking_mode=NORMAL") is .Err(.Busy)
+        assert !in_transaction(w.session.pager) && !(w.session.pager.phase is .Poisoned)
+        assert w.session.pager.lease.access is .Exclusive && w.session.pager.lease.guard is .IdleLocked
+        assert std.sys.Fs.stat(path)?.len == 0
+        wr_move(path, dir, false)?
+        assert wr_pragma(mut w, "PRAGMA user_version")? == 9
+        assert wr_int(mut w, "SELECT v FROM t WHERE k=1")? == 0 && wr_int(mut w, "SELECT v FROM t WHERE k=2")? == 5
+        assert wr_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        assert wr_text(mut w, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+test "wal shm map: retrying PRAGMA locking_mode=NORMAL after a moved-name Busy hands back the exclusive lease" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-excl-retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let _ = w.exec("UPDATE t SET v=7 WHERE k=2")?
+        wr_move(path, dir, true)?
+        assert wr_step_once(mut w, "PRAGMA locking_mode=NORMAL") is .Err(.Busy)
+        assert w.session.settings.exclusive
+        assert w.session.pager.lease.access is .Exclusive && w.session.pager.lease.guard is .IdleLocked
+        assert wr_text(mut w, "PRAGMA locking_mode", "exclusive")?
+        wr_move(path, dir, false)?
+        assert wr_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        assert !w.session.settings.exclusive
+        assert w.session.pager.lease.access is .SharedWriter && w.session.pager.lease.guard is .Live
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert wr_int(mut r, "SELECT v FROM t WHERE k=2")? == 7
+    }
+}
+
+/// Cut or extend a file through a descriptor of its own.
+priv fn wr_truncate(name: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(name, .ReadWrite)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, len)?
+}
+
+test "wal shm map: an EXCLUSIVE commit refuses a held index truncated to its zeroed headers" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-excl-trunc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let _ = w.exec("INSERT INTO t VALUES(10, 10, '')")?
+        assert wr_headers_zero(path)?
+        let full = std.sys.Fs.stat("$path-shm")?.len
+        let log = std.sys.Fs.stat("$path-wal")?.len
+        wr_truncate("$path-shm", 96)?
+        assert wr_headers_zero(path)?
+        assert (try w.exec("INSERT INTO t VALUES(11, 11, '')")) is .Err(.Busy)
+        assert std.sys.Fs.stat("$path-wal")?.len == log
+        wr_truncate("$path-shm", full)?
+    }
+}
+
+test "wal shm map: an EXCLUSIVE WAL lease reads warm and evicted leaves alike under a moved name and writes through the same descriptors" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-excl-cold")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        // About seventy 4 KiB leaves behind a ten-page cache.
+        let sql = "PRAGMA cache_size=10; CREATE TABLE big(k INTEGER PRIMARY KEY, b BLOB); BEGIN;"
+        for i in 0..600u64 { sql.push(" INSERT INTO big VALUES($i, zeroblob(400));") }
+        sql.push(" COMMIT")
+        let _ = w.exec(sql)?
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        assert wr_int(mut w, "SELECT length(b) FROM big WHERE k=0")? == 400
+        wr_move(path, dir, true)?
+        // The warm leaf is a hit; an evicted one fills from the held descriptors.
+        let read = w.session.pager.bytes_read
+        assert wr_int(mut w, "SELECT length(b) FROM big WHERE k=0")? == 400
+        assert w.session.pager.bytes_read == read
+        assert wr_int(mut w, "SELECT length(b) FROM big WHERE k=300")? == 400
+        assert w.session.pager.bytes_read > read
+        assert wr_int(mut w, "SELECT sum(length(b)) FROM big")? == 240000
+        // Writes and COMMIT use the very descriptors the reads do.
+        let _ = w.exec("INSERT INTO big VALUES(600, zeroblob(1))")?
+        assert wr_step_once(mut w, "UPDATE big SET b=x'' WHERE k=1") is .Ok(.Done)
+        let _ = w.exec("BEGIN; UPDATE big SET b=zeroblob(1) WHERE k=2")?
+        assert wr_int(mut w, "SELECT length(b) FROM big WHERE k=450")? == 400
+        let _ = w.exec("COMMIT")?
+        assert !in_transaction(w.session.pager) && !(w.session.pager.phase is .Poisoned)
+        wr_move(path, dir, false)?
+        assert wr_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert wr_int(mut r, "SELECT count(*) FROM big WHERE length(b)=400")? == 598
+        assert wr_int(mut r, "SELECT count(*) FROM big")? == 601
+    }
+}
+
+test "wal shm map: a shared writer's prepared INSERT writes through its held descriptors under a name moved before it steps, and waits out a held lock as before" {
+    provide { std.sys.MemFs } {
+        wr_seed("/db", "/")?
+        let w = Database.open_writer("/db", "/")?
+        defer Database.close(move w)
+        assert w.session.pager.lease.access is .SharedWriter
+        let st = w.prepare("INSERT INTO t VALUES(?, 7, '')")?
+        let run = try {
+            st.bind(1, .Int(3))?
+            assert (try wr_move("/db", "", true)) is .Ok
+            assert st.step(mut w)? == .Done
+            assert !w.session.pager.tx_write_lock && !in_transaction(w.session.pager)
+            st.reset(mut w)?
+            assert (try wr_move("/db", "", false)) is .Ok
+            st.bind(1, .Int(5))?
+            assert st.step(mut w)? == .Done
+            assert !w.session.pager.tx_write_lock
+        }
+        match Statement.finish(move st, mut w) {
+            .Closed => (),
+            .Failed(_) => (),
+            .WrongOwner(still_live) => release_statement(move still_live),
+        }
+        if run is .Err(e) { fail e }
+        // A peer's held write lock still refuses at the step, as an error reset reports.
+        let peer = Database.open_writer("/db", "/")?
+        defer Database.close(move peer)
+        let _ = peer.exec("BEGIN IMMEDIATE")?
+        let waiting = w.prepare("INSERT INTO t VALUES(4, 7, '')")?
+        let busy = (try waiting.step(mut w)) is .Err(.Busy) && !w.session.pager.tx_write_lock
+        let committed = (try peer.exec("COMMIT")) is .Ok
+        let reported = (try waiting.reset(mut w)) is .Err(.Busy)
+        let done = (try waiting.step(mut w)) is .Ok(.Done)
+        match Statement.finish(move waiting, mut w) {
+            .Closed => (),
+            .Failed(_) => (),
+            .WrongOwner(still_live) => release_statement(move still_live),
+        }
+        assert busy && committed && reported && done
+        assert wr_int(mut w, "SELECT count(*) FROM t")? == 5
+    }
+}
+
+test "wal shm map: EXCLUSIVE commits in one hold keep the log at its frontier, and a new hold cuts a tail left past it" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-excl-tail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        let stride = WAL_FRAME_HEADER_LEN + wr_pragma(mut w, "PRAGMA page_size")?.to_u64()
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let k = 10i64
+        while k < 14 {
+            let _ = w.exec("INSERT INTO t VALUES($k, $k, ''); PRAGMA wal_checkpoint(PASSIVE)")?
+            assert (std.sys.Fs.stat("$path-wal")?.len - WAL_HEADER_LEN) % stride == 0 && wr_headers_zero(path)?
+            k += 1
+        }
+        assert wr_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        let log = std.sys.Fs.stat("$path-wal")?.len
+        wr_truncate("$path-wal", log + 8 * stride + 100)?
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let _ = w.exec("INSERT INTO t VALUES(20, 20, '')")?
+        let after = std.sys.Fs.stat("$path-wal")?.len
+        assert after < log + 8 * stride && (after - WAL_HEADER_LEN) % stride == 0 && wr_headers_zero(path)?
+        assert wr_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        assert wr_int(mut w, "SELECT count(*) FROM t")? == 7
+        assert wr_text(mut w, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+test "PRAGMA journal_mode=DELETE refuses a moved live WAL name without poisoning or checkpointing" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(1)")?
+        let wal_before = std.sys.Fs.stat("/db-wal")?.len
+        assert wal_before > 0
+        wr_move("/db", "", true)?
+        assert try { let _ = db.exec("PRAGMA journal_mode=DELETE")?; false } catch { e => e is .Busy }
+        assert !(db.session.pager.phase is .Poisoned)
+        assert connection_int(mut db, "SELECT x FROM t")? == 1
+        assert std.sys.Fs.stat("/db-wal")?.len == wal_before
+    }
+}
+
+test "wal shm map: shm_pin_append wide scan handles alignment phases and wrap-around from 8191 to 0" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-rw-wrap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        let _ = w.exec("UPDATE t SET v=1 WHERE k=1")?
+        let .Some(shm) = w.session.pager.files.shm else { fail Error.Corrupt }
+        match move rw_pin(w.session.pager, shm) {
+            .Some(pin) => {
+                let orig_pgnos: Vec<u32> = []
+                for k in 0u64..15u64 {
+                    orig_pgnos.push(pin.load_u32_le(shm_pgnos(0) + k * 4))
+                }
+                let orig_hash: Vec<u16> = []
+                for k in 0u64..SHM_SLOTS {
+                    orig_hash.push(pin.load_u16_le(SHM_HASH_AT + k * 2))
+                }
+                let checked = try {
+                    // Clear region-0 hash table so placement is deterministic across all 4 lanes.
+                    assert pin.zero(SHM_HASH_AT, SHM_SLOTS * 2)
+                    // Start at slot 8190 (lane 2) and insert 12 colliding entries: 8190, 8191, 0..9.
+                    let p_wrap: u32 = 770u32
+                    assert shm_hash(p_wrap) == 8190
+                    for k in 0u64..12u64 {
+                        shm_pin_append(pin, 0, k + 1, p_wrap)?
+                    }
+                    for k in 0u64..12u64 {
+                        let slot = (8190u64 + k) & (SHM_SLOTS - 1)
+                        assert pin.load_u16_le(SHM_HASH_AT + slot * 2).to_u64() == k + 1
+                    }
+                    assert pin.load_u16_le(SHM_HASH_AT + 10u64 * 2) == 0
+                    // Start at slot 8191 (lane 3) -> must skip 8191..9 and land in slot 10.
+                    let p_last: u32 = 385u32
+                    assert shm_hash(p_last) == 8191
+                    shm_pin_append(pin, 0, 13, p_last)?
+                    assert pin.load_u16_le(SHM_HASH_AT + 10u64 * 2) == 13
+                    // Start at slot 1 (lane 1) -> must skip 1..10 and land in slot 11.
+                    let p_one: u32 = 7807u32
+                    assert shm_hash(p_one) == 1
+                    shm_pin_append(pin, 0, 14, p_one)?
+                    assert pin.load_u16_le(SHM_HASH_AT + 11u64 * 2) == 14
+                    // Start at slot 0 (lane 0) -> must skip 0..11 via u64 SWAR and land in slot 12.
+                    let p_zero: u32 = 8192u32
+                    assert shm_hash(p_zero) == 0
+                    shm_pin_append(pin, 0, 15, p_zero)?
+                    assert pin.load_u16_le(SHM_HASH_AT + 12u64 * 2) == 15
+                }
+                for k in 0u64..15u64 {
+                    let _ = pin.store_u32_le(shm_pgnos(0) + k * 4, orig_pgnos[k])
+                }
+                for k in 0u64..SHM_SLOTS {
+                    let _ = pin.store_u16_le(SHM_HASH_AT + k * 2, orig_hash[k])
+                }
+                std.SharedRwPin.release(move pin)
+                if checked is .Err(e) { fail e }
+            }
+            .None => fail Error.Corrupt,
+        }
+    }
+}
+
+/// Seed a WAL-mode database and remove `-wal` and `-shm` after clean close,
+/// matching stock `sqlite3` closing the last connection to an empty WAL DB.
+priv fn wr_seed_wal_without_sidecars(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let seed = Database.open_rw(path)?
+    let res = try seed.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); PRAGMA wal_checkpoint(TRUNCATE)")
+    Database.close(move seed)
+    if res is .Err(e) { fail e }
+    if (try std.sys.Fs.stat("$path-wal")) is .Ok(_) { std.sys.Fs.remove("$path-wal")? }
+    if (try std.sys.Fs.stat("$path-shm")) is .Ok(_) { std.sys.Fs.remove("$path-shm")? }
+}
+
+priv fn wr_peer_insert_once(path: str, val: i64) needs { std.sys.Fs } fails { Error } {
+    let peer = Database.open_rw(path)?
+    defer Database.close(move peer)
+    let _ = peer.exec("INSERT INTO t VALUES($val)")?
+}
+
+test "wal shm map: shared writer adopts empty -wal created after open_rw across autocommit, deferred tx, checkpoint, and mode switch (#655)" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-ext-reader-655")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // 1. Autocommit writes after an external reader creates an empty 0-byte -wal (#655 exact flow).
+        let p1 = "$dir/d1.db"
+        wr_seed_wal_without_sidecars(p1)?
+        let db1 = Database.open_rw(p1)?
+        defer Database.close(move db1)
+        assert db1.session.pager.lease.access is .SharedWriter
+        assert db1.session.pager.files.wal is .None
+        std.sys.Fs.write("$p1-wal", [])?
+        for i in 1i64..6i64 {
+            let _ = db1.exec("INSERT INTO t VALUES($i)")?
+            assert !(db1.session.pager.phase is .Poisoned)
+        }
+        assert db1.session.pager.files.wal is .Some
+        assert wr_int(mut db1, "SELECT count(*) FROM t")? == 5
+        assert wr_int(mut db1, "SELECT sum(x) FROM t")? == 15
+        assert wr_text(mut db1, "PRAGMA integrity_check", "ok")?
+
+        // 2. synchronous=FULL + BEGIN IMMEDIATE after an empty 0-byte -wal appears.
+        let p2 = "$dir/d2.db"
+        wr_seed_wal_without_sidecars(p2)?
+        let db2 = Database.open_rw(p2)?
+        defer Database.close(move db2)
+        let _ = db2.exec("PRAGMA synchronous=FULL")?
+        std.sys.Fs.write("$p2-wal", [])?
+        let _ = db2.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(42); COMMIT")?
+        assert !(db2.session.pager.phase is .Poisoned)
+        assert wr_int(mut db2, "SELECT sum(x) FROM t")? == 42
+
+        // 3. Deferred read-to-write transaction upgrade when 0-byte -wal appears mid-transaction.
+        let p3 = "$dir/d3.db"
+        wr_seed_wal_without_sidecars(p3)?
+        let db3 = Database.open_rw(p3)?
+        defer Database.close(move db3)
+        let _ = db3.exec("BEGIN")?
+        assert wr_int(mut db3, "SELECT count(*) FROM t")? == 0
+        std.sys.Fs.write("$p3-wal", [])?
+        let _ = db3.exec("INSERT INTO t VALUES(77); COMMIT")?
+        assert !(db3.session.pager.phase is .Poisoned)
+        assert wr_int(mut db3, "SELECT sum(x) FROM t")? == 77
+
+        // 4. Checkpoint (PASSIVE + TRUNCATE) and journal_mode=DELETE after 0-byte -wal appears.
+        let p4 = "$dir/d4.db"
+        wr_seed_wal_without_sidecars(p4)?
+        let db4 = Database.open_rw(p4)?
+        defer Database.close(move db4)
+        std.sys.Fs.write("$p4-wal", [])?
+        let _ = db4.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+        let _ = db4.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert wr_text(mut db4, "PRAGMA journal_mode=DELETE", "delete")?
+        let _ = db4.exec("INSERT INTO t VALUES(88)")?
+        assert !(db4.session.pager.phase is .Poisoned)
+        assert wr_int(mut db4, "SELECT sum(x) FROM t")? == 88
+        assert wr_text(mut db4, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+test "wal shm map: peer WAL write between open_rw and first write refreshes cleanly, and Busy write contention recovers without poisoning (#655)" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-ext-writer-655")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/shared.db"
+        wr_seed_wal_without_sidecars(path)?
+
+        let w1 = Database.open_rw(path)?
+        defer Database.close(move w1)
+        assert w1.session.pager.files.wal is .None
+
+        // Another connection creates -wal and commits a row before w1's first write.
+        wr_peer_insert_once(path, 100)?
+        let _ = w1.exec("INSERT INTO t VALUES(200)")?
+        let _ = w1.exec("INSERT INTO t VALUES(300)")?
+        assert !(w1.session.pager.phase is .Poisoned)
+        assert wr_int(mut w1, "SELECT count(*) FROM t")? == 3
+        assert wr_int(mut w1, "SELECT sum(x) FROM t")? == 600
+
+        // Genuine concurrent writer holding WAL_WRITE_LOCK returns Busy without poisoning w1,
+        // and w1 recovers cleanly once the peer commits.
+        let peer = Database.open_rw(path)?
+        defer Database.close(move peer)
+        let _ = peer.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(400)")?
+        assert (try w1.exec("INSERT INTO t VALUES(500)")) is .Err(.Busy)
+        assert !(w1.session.pager.phase is .Poisoned)
+        let _ = peer.exec("COMMIT")?
+
+        let _ = w1.exec("INSERT INTO t VALUES(500)")?
+        let _ = w1.exec("INSERT INTO t VALUES(600)")?
+        assert !(w1.session.pager.phase is .Poisoned)
+        assert wr_int(mut w1, "SELECT count(*) FROM t")? == 6
+        assert wr_int(mut w1, "SELECT sum(x) FROM t")? == 2100
+        assert wr_text(mut w1, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+/// Seed a WAL-mode database via stock `sqlite3` with `PERSIST_WAL` disabled so closing the last
+/// connection removes `-wal` and `-shm` on both Linux and Apple's `sqlite3`.
+priv fn seed_stock_wal_without_sidecars(
+    path: str,
+) needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let out = run_stock_sqlite3(
+        path,
+        "PRAGMA journal_mode=WAL; CREATE TABLE t(x INT);",
+        ["-cmd", ".filectrl persist_wal 0"],
+    )?
+    assert out == "0\nwal\n"
+    assert !std.sys.Fs.exists("$path-wal")?
+    assert !std.sys.Fs.exists("$path-shm")?
+}
+
+test "wal shm map: cross-process stock sqlite3 read and write between open_rw and first write succeed without locking or poisoning (#655)" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !b8_has_stock() { return }
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-stock-proc-655")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // 1. Exact #655 cross-process repro: sqlite3 creates WAL DB (removing sidecars on close),
+        //    bsqlite calls open_rw, child sqlite3 runs SELECT (leaving 0-byte -wal), bsqlite writes 5x.
+        let p_ro = "$dir/stock_ro.db"
+        seed_stock_wal_without_sidecars(p_ro)?
+        let db_ro = Database.open_rw(p_ro)?
+        defer Database.close(move db_ro)
+        assert db_ro.session.pager.files.wal is .None
+        assert b8_stock(p_ro, "SELECT count(*) FROM t;")? == "0\n"
+        for i in 1i64..6i64 {
+            let _ = db_ro.exec("INSERT INTO t VALUES($i)")?
+            assert !(db_ro.session.pager.phase is .Poisoned)
+        }
+        assert b8_stock(
+            p_ro,
+            "SELECT count(*), sum(x) FROM t; PRAGMA integrity_check;",
+        )? == "5\t15\nok\n"
+
+        // 2. Cross-process stock sqlite3 write between open_rw and bsqlite's first write.
+        let p_rw = "$dir/stock_rw.db"
+        seed_stock_wal_without_sidecars(p_rw)?
+        let db_rw = Database.open_rw(p_rw)?
+        defer Database.close(move db_rw)
+        assert db_rw.session.pager.files.wal is .None
+        let _ = b8_stock(p_rw, "INSERT INTO t VALUES(100);")?
+        let _ = db_rw.exec("INSERT INTO t VALUES(25)")?
+        let _ = db_rw.exec("INSERT INTO t VALUES(50)")?
+        assert !(db_rw.session.pager.phase is .Poisoned)
+        assert wr_int(mut db_rw, "SELECT sum(x) FROM t")? == 175
+        assert b8_stock(
+            p_rw,
+            "SELECT count(*), sum(x) FROM t; PRAGMA integrity_check;",
+        )? == "3\t175\nok\n"
+    }
+}

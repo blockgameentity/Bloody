@@ -1,0 +1,322 @@
+/// Public client call operations on `grpc.Channel`: raw streaming primitives plus the
+/// four RPC shapes typed bindings wrap.
+namespace grpc;
+
+/// Open a raw RPC stream without a request message. The returned sender and receiver share
+/// one stream id in the channel's call table. Pass `.Open` to send request messages or
+/// `.HalfClosed` to emit `END_STREAM` on the initial headers.
+pub fn Channel.open_call(mut ch: Channel, path: str, move options: CallOptions, request: RequestState)
+    -> (CallSender, CallReceiver)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    channel_open_stream(mut ch, path, move options, request)?
+}
+
+/// Flush request frames under the call deadline. If the deadline elapsed after DATA was
+/// queued (the pre-flush check fails before the socket writes), fail and clean only this call:
+/// drop its queued unsent DATA bytes (refunding flow credit), send RST_STREAM(CANCEL), and flush controls.
+priv fn client_flush_sent(mut ch: Channel, idx: u64, deadline: u64) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let flush_error: Option<Status> = try {
+        channel_flush_socket(mut ch, deadline)?
+        .None
+    } catch { err => .Some(err) }
+    match flush_error {
+        .None => (),
+        .Some(err) => {
+            if err.code is .DeadlineExceeded && ch.failed is .None && !ch.calls[idx].is_finished() {
+                let status: Status = Status.deadline_exceeded("deadline exceeded")
+                let sid: u32 = ch.calls[idx].stream_id()
+                channel_fail_call(mut ch, idx, status)
+                channel_reset_cancel(mut ch, sid)
+                fail status
+            }
+            fail err
+        },
+    }
+}
+
+/// Record an HTTP/2 error returned by `H2Socket.send_data` on `ch.calls[idx]`.
+///
+/// `H2Code` has no `WouldBlock` variant; `H2Conn.send_data` signals outbound send-buffer
+/// backpressure (`max_send_body` / `max_send_buffered`) with `H2Code.EnhanceYourCalm` before
+/// mutating `out_total`, the pending queue, or the wire buffer. Leaving the stream open on
+/// `EnhanceYourCalm` lets callers retry after draining flow-control credit (for example via
+/// `recv`), send a smaller message, or explicitly call `cancel`/`release` (which `unary` and
+/// `server_stream` do on error). All other codes (including `Protocol` and RFC 9113
+/// `FlowControl`) are non-retriable for this stream: already-closed/refused codes only mark
+/// local call state failed, while live-stream errors also abort and reset the stream once.
+priv fn client_record_send_h2_error(mut ch: Channel, idx: u64, code: http.H2Code, status: Status)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match code {
+        .EnhanceYourCalm => (),
+        .StreamClosed | .Cancel | .RefusedStream | .NoError => {
+            channel_fail_call(mut ch, idx, status)
+        },
+        _ => {
+            if !ch.calls[idx].is_finished() {
+                channel_abort_call(mut ch, idx, status)
+            }
+        },
+    }
+}
+
+priv fn client_send_impl(mut ch: Channel, sender: CallSender, payload: [u8], request: RequestState)
+    -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let idx: u64 = match channel_find_handle(ch, sender.nonce, sender.stream) {
+        .Some(i) => i,
+        .None => fail Status.failed_precondition("send on unknown call"),
+    }
+    if !ch.calls[idx].send_open() {
+        fail Status.failed_precondition("call request side already closed")
+    }
+    let now: u64 = std.sys.Clock.now()
+    let deadline: u64 = ch.calls[idx].deadline()
+    if deadline != std.u64.MAX && now >= deadline {
+        let status: Status = Status.deadline_exceeded("deadline exceeded")
+        let sid: u32 = ch.calls[idx].stream_id()
+        channel_fail_call(mut ch, idx, status)
+        channel_reset_cancel(mut ch, sid)
+        fail status
+    }
+    channel_expire_due(mut ch, now)
+    if ch.failed is .Some(st) { fail st.clone() }
+    let frame: Vec<u8> = ch.calls[idx].encode_request(payload)?
+    let end_stream: bool = request is .HalfClosed
+    let send_error: Option<http.H2Error> = try {
+        ch.socket.send_data(sender.stream, frame.view_of(), end_stream)?
+        .None
+    } catch { err => .Some(err) }
+    match send_error {
+        .Some(err) => {
+            let status: Status = channel_h2_status(err)
+            client_record_send_h2_error(mut ch, idx, err.code, status)
+            fail status
+        },
+        .None => (),
+    }
+    if end_stream { ch.calls[idx].mark_half_closed() }
+    client_flush_sent(mut ch, idx, deadline)?
+}
+
+/// Send one framed request message with the request side left open. `ResourceExhausted` from
+/// HTTP/2 `EnhanceYourCalm` (outbound send-buffer limit exceeded) leaves the stream open for
+/// retry, a smaller payload, or explicit `cancel`/`release`; non-retriable HTTP/2 errors
+/// fail and reset the stream.
+pub fn Channel.send(mut ch: Channel, sender: CallSender, payload: [u8]) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    client_send_impl(mut ch, sender, payload, .Open)?
+}
+
+/// Send one framed request message and half-close the request side (DATA END_STREAM). Like
+/// `send`, HTTP/2 `EnhanceYourCalm` leaves the stream open and non-retriable HTTP/2 errors
+/// fail and reset the stream.
+pub fn Channel.send_last(mut ch: Channel, sender: CallSender, payload: [u8]) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    client_send_impl(mut ch, sender, payload, .HalfClosed)?
+}
+
+/// Half-close the request side with an empty DATA(END_STREAM). Idempotent after close. Like
+/// `send`, HTTP/2 `EnhanceYourCalm` leaves the stream open, `StreamClosed`/`Cancel` mark the
+/// request side closed so `recv` returns the peer's final status, and other non-retriable
+/// HTTP/2 errors fail and reset the stream.
+pub fn Channel.half_close(mut ch: Channel, sender: CallSender) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let idx: u64 = match channel_find_handle(ch, sender.nonce, sender.stream) {
+        .Some(i) => i,
+        .None => fail Status.failed_precondition("half-close on unknown call"),
+    }
+    if !ch.calls[idx].send_open() { return }
+    let now: u64 = std.sys.Clock.now()
+    let deadline: u64 = ch.calls[idx].deadline()
+    if deadline != std.u64.MAX && now >= deadline {
+        let status: Status = Status.deadline_exceeded("deadline exceeded")
+        let sid: u32 = ch.calls[idx].stream_id()
+        channel_fail_call(mut ch, idx, status)
+        channel_reset_cancel(mut ch, sid)
+        fail status
+    }
+    channel_expire_due(mut ch, now)
+    if ch.failed is .Some(st) { fail st.clone() }
+    let send_error: Option<http.H2Error> = try {
+        ch.socket.send_data(sender.stream, b"", true)?
+        .None
+    } catch { err => .Some(err) }
+    match send_error {
+        .Some(err) => {
+            // A peer that already finished its response may have retired the stream; the
+            // caller still observes its final status through recv.
+            if err.code is http.H2Code.StreamClosed || err.code is http.H2Code.Cancel {
+                ch.calls[idx].mark_half_closed()
+                return
+            }
+            let status: Status = channel_h2_status(err)
+            client_record_send_h2_error(mut ch, idx, err.code, status)
+            fail status
+        },
+        .None => (),
+    }
+    ch.calls[idx].mark_half_closed()
+    client_flush_sent(mut ch, idx, deadline)?
+}
+
+/// Receive the next response message payload. Returns None only after Ok trailers; a
+/// late non-Ok trailer fails after queued messages, with trailers still readable.
+pub fn Channel.recv(mut ch: Channel, receiver: CallReceiver) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    loop {
+        let idx: u64 = match channel_find_handle(ch, receiver.nonce, receiver.stream) {
+            .Some(i) => i,
+            .None => fail Status.failed_precondition("recv on unknown call"),
+        }
+        channel_expire_due(mut ch, std.sys.Clock.now())
+        match ch.calls[idx].take_message() {
+            .Some(msg) => break .Some(msg),
+            .None => (),
+        }
+        match ch.calls[idx].terminal_status() {
+            .Some(status) => {
+                if status.code is .Ok {
+                    break .None
+                } else {
+                    fail status
+                }
+            },
+            .None => (),
+        }
+        let own_deadline: u64 = ch.calls[idx].deadline()
+        let now: u64 = std.sys.Clock.now()
+        if own_deadline != std.u64.MAX && now >= own_deadline {
+            channel_expire_due(mut ch, now)
+            continue
+        }
+        let pump_deadline: u64 = channel_earliest_deadline_mut(mut ch, own_deadline)
+        let step_error: Option<Status> = try {
+            channel_pump(mut ch, pump_deadline)?
+            .None
+        } catch { err => {
+            if err.code is .DeadlineExceeded {
+                channel_expire_due(mut ch, std.sys.Clock.now())
+                .None
+            } else {
+                .Some(err)
+            }
+        } }
+        match step_error {
+            .Some(err) => fail err,
+            .None => (),
+        }
+    }
+}
+
+/// Cancel one call with RST_STREAM(CANCEL). Later recv fails Cancelled; the connection and
+/// sibling streams stay usable.
+pub fn Channel.cancel(mut ch: Channel, receiver: CallReceiver)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(idx) = channel_find_handle(ch, receiver.nonce, receiver.stream) else { return }
+    if ch.calls[idx].is_finished() { return }
+    let sid: u32 = ch.calls[idx].stream_id()
+    let d: u64 = ch.calls[idx].deadline()
+    ch.calls[idx].cancel()
+    channel_note_deadline_dropped(mut ch, d)
+    channel_reset_cancel(mut ch, sid)
+}
+
+/// Drop a completed call's channel state. If it was not finished, cancel its stream first.
+pub fn Channel.release(mut ch: Channel, receiver: CallReceiver)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(idx) = channel_find_handle(ch, receiver.nonce, receiver.stream) else { return }
+    let sid: u32 = ch.calls[idx].stream_id()
+    let active: bool = !ch.calls[idx].is_finished()
+    let early: bool = ch.calls[idx].needs_wire_reset()
+    let wire_pending: bool = ch.socket.queued_out(sid) > 0 || ch.socket.has_stream(sid)
+    // Skip pre-take `cancel()` so `channel_take_call_at` sees `removed_active` and drops the deadline.
+    let _ = channel_take_call_at(mut ch, idx)
+    if active {
+        channel_reset_cancel(mut ch, sid)
+    } else if early || wire_pending {
+        // A response that finished before the request side ended (or while its DATA was
+        // still flow-controlled) leaves the HTTP/2 stream open; NO_ERROR closes only our
+        // request side, drops pending DATA and frees the stream slot.
+        channel_reset_stream(mut ch, sid, http.H2Code.NoError)
+    }
+}
+
+pub fn Channel.headers(ch: Channel, receiver: CallReceiver) -> Option<Metadata> {
+    let .Some(idx) = channel_find_handle(ch, receiver.nonce, receiver.stream) else { return .None }
+    ch.calls[idx].headers()
+}
+
+pub fn Channel.trailers(ch: Channel, receiver: CallReceiver) -> Metadata {
+    let .Some(idx) = channel_find_handle(ch, receiver.nonce, receiver.stream) else { return Metadata.new() }
+    ch.calls[idx].trailers()
+}
+
+/// Unary RPC: one request message, one response message, with initial headers and trailers.
+pub fn Channel.unary(mut ch: Channel, path: str, request: [u8], move opts: CallOptions)
+    -> UnaryReply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let pair = Channel.open_call(mut ch, path, move opts, .Open)?
+    let tx: CallSender = pair.0
+    let rx: CallReceiver = pair.1
+    let reply: UnaryReply = try {
+        Channel.send_last(mut ch, tx, request)?
+        let first: Option<Vec<u8>> = Channel.recv(mut ch, rx)?
+        let .Some(payload) = first else {
+            fail Status.internal("unary RPC returned no message")
+        }
+        if Channel.recv(mut ch, rx)? is .Some(_) {
+            fail Status.internal("unary RPC returned more than one message")
+        }
+        let headers: Metadata = Channel.headers(ch, rx) ?? Metadata.new()
+        let trailers: Metadata = Channel.trailers(ch, rx)
+        UnaryReply { payload, headers, trailers }
+    } catch { err => {
+        Channel.release(mut ch, rx)
+        fail err
+    } }
+    Channel.release(mut ch, rx)
+    reply
+}
+
+/// Server-streaming RPC: send one request message and half-close, then recv events until
+/// Ok trailers or a status failure.
+pub fn Channel.server_stream(mut ch: Channel, path: str, request: [u8], move opts: CallOptions)
+    -> CallReceiver
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let pair = Channel.open_call(mut ch, path, move opts, .Open)?
+    let tx: CallSender = pair.0
+    let rx: CallReceiver = pair.1
+    try {
+        Channel.send_last(mut ch, tx, request)?
+    } catch { err => {
+        Channel.release(mut ch, rx)
+        fail err
+    } }
+    rx
+}
+
+/// Client-streaming RPC: returns the request sender and the eventual single reply receiver.
+pub fn Channel.client_stream(mut ch: Channel, path: str, move opts: CallOptions)
+    -> (CallSender, CallReceiver)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    Channel.open_call(mut ch, path, move opts, .Open)?
+}
+
+/// Bidirectional streaming RPC: independent send/half-close and receive halves.
+pub fn Channel.bidi_stream(mut ch: Channel, path: str, move opts: CallOptions)
+    -> (CallSender, CallReceiver)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    Channel.open_call(mut ch, path, move opts, .Open)?
+}

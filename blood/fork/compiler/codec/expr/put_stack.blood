@@ -1,0 +1,748 @@
+namespace blood.codec
+
+@derive(Copy)
+priv enum ExprSeqSlot {
+    BlockStmts, TupleItems, RecurArgs, AllArms, RaceArms,
+    CallArgs, CallClosureArgs,
+    MatchArms, TryArms,
+    LoopInits,
+    StructFields, EnumFields, UpdateFields,
+    ProvidedItems,
+    ListItems,
+}
+
+priv enum ExprPutWork {
+    Expr { id: u64, scope: ExprScope }
+    Outlives { expr_id: u64, next_id: u64, third_id: u64, has_third: bool, or_rhs: bool, scope: ExprScope }
+    LetBody { parent: u64, scope: ExprScope }
+    BlockTail { has_tail: bool, tail_id: u64, scope: ExprScope }
+    Seq { parent: u64, kind: ExprSeqSlot, next: u64, scope: ExprScope }
+    NamedOrd { parent: u64, kind: ExprSeqSlot, order: Vec<u64>, next: u64, scope: ExprScope }
+    BoolByte { b: bool }
+    IsPat { pat: std.meta.Pat, locals: u64 }
+    DestrAfterVal { parent: u64, scope: ExprScope }
+    DestrPatBody { parent: u64, scope: ExprScope }
+    ForAfterSrc { parent: u64, scope: ExprScope }
+    ForBinderBody { parent: u64, scope: ExprScope }
+    ListClause { parent: u64, scope: ExprScope }
+    ClauseAfterSrc { parent: u64, scope: ExprScope }
+    ClauseBody { parent: u64, scope: ExprScope }
+    FailOnFail { parent: u64, scope: ExprScope }
+    QuoteTree { tree: std.meta.QuoteTree, scope: ExprScope, levels: u64 }
+    QuoteName { qname: std.meta.QuoteName, scope: ExprScope }
+}
+
+@inline
+priv fn put_local_ref(name: str, locals: u64, mut out: Vec<u8>) fails { Malformed } {
+    let level = expr_level(name, 0, locals)
+    if level == locals || level > std.u32.MAX.to_u64() { fail Malformed { at: out.len() } }
+    put_le(mut out, level, 4)
+}
+
+priv fn put_for_source(src: std.meta.ForSource, scope: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) {
+    match src {
+        std.meta.ForSource.Range { start, end } => {
+            out.push(0)
+            work.push(ExprPutWork.Expr { id: end.id, scope })
+            work.push(ExprPutWork.Expr { id: start.id, scope })
+        }
+        std.meta.ForSource.Seq { access, seq } => {
+            out.push(1)
+            out.push(WireOrdinal_for_convention_tag(access).to_u8())
+            work.push(ExprPutWork.Expr { id: seq.id, scope })
+        }
+    }
+}
+
+priv fn put_list_item(item: std.meta.ListItem, scope: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) {
+    match item {
+        std.meta.ListItem.Value { expr } => {
+            out.push(0)
+            work.push(ExprPutWork.Expr { id: expr.id, scope })
+        }
+        std.meta.ListItem.Keyed { key, value } => {
+            out.push(1)
+            work.push(ExprPutWork.Expr { id: value.id, scope })
+            work.push(ExprPutWork.Expr { id: key.id, scope })
+        }
+    }
+}
+
+priv fn schedule_named_fields(parent: u64, kind: ExprSeqSlot, fields: Vec<std.meta.FieldInit>, scope: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) fails { Malformed } {
+    let n = fields.len()
+    nominal_put_count(mut out, n)?
+    if n == 0 { return () }
+    if n == 1 {
+        let f = fields[0]
+        if f.name.len == 0 { fail Malformed { at: out.len() } }
+        nominal_put_ident(mut out, f.name)?
+        work.push(ExprPutWork.Expr { id: f.value.id, scope })
+        return ()
+    }
+    let sorted = fields[0].name.len > 0
+    if sorted {
+        for i: u64 in 1..n {
+            if !(fields[i - 1].name.cmp(fields[i].name) is std.Ordering.Less) { sorted = false; break }
+        }
+    }
+    if sorted {
+        work.push(ExprPutWork.Seq { parent, kind, next: 0, scope })
+    } else {
+        let names: Vec<str> = [f.name.clone() for f: std.meta.FieldInit in fields]
+        let order = blood.sort_order<str>(names)
+        work.push(ExprPutWork.NamedOrd { parent, kind, order, next: 0, scope })
+    }
+}
+
+priv fn put_leaf_expr_fast(d: blood.Def, id: u64, params: u64, locals: u64, type_params: u64, mut out: Vec<u8>) -> bool fails { Unsupported, Malformed } {
+    match d.exprs[id] {
+        std.meta.ExprNode.Lit { lit } => { out.push(EXPR_TAG_LIT); put_literal(lit, mut out)?; true }
+        std.meta.ExprNode.Param { index } => {
+            if index.to_u64() >= params { fail Malformed { at: out.len() } }
+            out.push(EXPR_TAG_BINDER); put_le(mut out, index.to_u64(), 4); true
+        }
+        std.meta.ExprNode.Local { name } => {
+            let level = expr_level(name, params, locals)
+            if level == locals || level > std.u32.MAX.to_u64() { fail Malformed { at: out.len() } }
+            out.push(EXPR_TAG_BINDER); put_le(mut out, level, 4); true
+        }
+        std.meta.ExprNode.Def { target, type_args } => {
+            if type_args.len() == 0 { out.push(EXPR_TAG_DEF); put_ref_use(d, target, false, mut out)?; }
+            else {
+                out.push(EXPR_TAG_DEF_TYPED); put_ref_use(d, target, false, mut out)?;
+                put_type_list(d, type_params, type_args, mut out)?
+            }
+            true
+        }
+        std.meta.ExprNode.Hole { expected_type, .. } => { out.push(EXPR_TAG_HOLE); put_type_with(d, type_params, expected_type, mut out)?; true }
+        _ => false
+    }
+}
+
+@inline
+priv fn enter_compound_depth(scope: ExprScope) -> ExprScope fails { Unsupported } {
+    if scope.frame.depth >= MAX_WIRE_DEPTH { fail Unsupported { what: "expression depth" } }
+    let ns = scope
+    ns.frame.depth = scope.frame.depth + 1
+    ns
+}
+
+priv fn stack_put_expr(d: blood.Def, e: std.meta.Expr, mut out: Vec<u8>, params: u64, locals: u64, frame: ExprFrame, type_params: u64) fails { Unsupported, Malformed } {
+    let nexprs = d.exprs.len()
+    if e.id >= nexprs { fail Malformed { at: out.len() } }
+    if put_leaf_expr_fast(d, e.id, params, locals, type_params, mut out)? { return () }
+    if frame.depth >= MAX_WIRE_DEPTH { fail Unsupported { what: "expression depth" } }
+    let work: Vec<ExprPutWork> = Vec.with_capacity<ExprPutWork>(16)
+    let cur_id = e.id
+    let cur_scope = ExprScope { params, locals, frame, type_params }
+    let have_expr = true
+    loop {
+        if have_expr {
+            have_expr = false
+            let id = cur_id
+            let scope = cur_scope
+            if id >= nexprs { fail Malformed { at: out.len() } }
+            if put_leaf_expr_fast(d, id, scope.params, scope.locals, scope.type_params, mut out)? { continue }
+            let ns = enter_compound_depth(scope)?
+            let next = put_compound_expr(d, id, ns, mut out, mut work)?
+            if next is Option.Some { value } { cur_id = value.0; cur_scope = value.1; have_expr = true }
+            continue
+        }
+        let task = work.pop() ?? break ()
+        let next = put_work_step(d, move task, mut out, mut work)?
+        if next is Option.Some { value } { cur_id = value.0; cur_scope = value.1; have_expr = true }
+        continue
+    }
+}
+
+priv fn put_compound_expr(d: blood.Def, id: u64, ns: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) -> Option<(u64, ExprScope)> fails { Unsupported, Malformed } {
+    match d.exprs[id] {
+        std.meta.ExprNode.Unary { op, operand } => {
+            out.push(EXPR_TAG_UNARY); out.push(WireOrdinal_for_unop_tag(op).to_u8())
+            Option.Some { value: (operand.id, ns) }
+        }
+        std.meta.ExprNode.Binary { op, lhs, rhs } => {
+            out.push(EXPR_TAG_BINARY); out.push(binop_wire_tag(op).to_u8())
+            work.push(ExprPutWork.Outlives { expr_id: lhs.id, next_id: rhs.id, third_id: 0, has_third: false, or_rhs: op is std.meta.BinOp.Or, scope: ns })
+            Option.Some { value: (lhs.id, ns) }
+        }
+        std.meta.ExprNode.Let { ty, value, .. } => {
+            out.push(EXPR_TAG_LET); put_type_with(d, ns.type_params, ty, mut out)?
+            work.push(ExprPutWork.LetBody { parent: id, scope: ns })
+            Option.Some { value: (value.id, ns) }
+        }
+        std.meta.ExprNode.Assign { place, value } => {
+            out.push(EXPR_TAG_ASSIGN)
+            work.push(ExprPutWork.Expr { id: value.id, scope: ns })
+            Option.Some { value: (place.id, ns) }
+        }
+        std.meta.ExprNode.Block { stmts, tail, has_tail } => put_expr_block(id, stmts, tail, has_tail, ns, mut out, mut work)?,
+        std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+            out.push(EXPR_TAG_IF)
+            work.push(ExprPutWork.Outlives { expr_id: cond.id, next_id: then_branch.id, third_id: else_branch.id, has_third: true, or_rhs: false, scope: ns })
+            Option.Some { value: (cond.id, ns) }
+        }
+        std.meta.ExprNode.Match { scrutinee, arms } => {
+            if arms.len() == 0 { fail Malformed { at: out.len() } }
+            out.push(EXPR_TAG_MATCH)
+            work.push(ExprPutWork.Seq { parent: id, kind: ExprSeqSlot.MatchArms, next: 0, scope: ns })
+            Option.Some { value: (scrutinee.id, ns) }
+        }
+        std.meta.ExprNode.TailLoop { inits, body } => put_expr_tail_loop(id, inits, body, ns, mut out, mut work)?,
+        std.meta.ExprNode.Recur { args } => put_expr_recur(id, args, ns, mut out, mut work)?,
+        std.meta.ExprNode.Break { value } => {
+            if ns.frame.loop_arity is Option.None && ns.frame.lambda_depth == 0 { fail Malformed { at: out.len() } }
+            out.push(EXPR_TAG_BREAK); Option.Some { value: (value.id, ns) }
+        }
+        std.meta.ExprNode.Region { body } => { out.push(EXPR_TAG_REGION); Option.Some { value: (body.id, ns) } }
+        std.meta.ExprNode.Call { callee, type_args, member, has_member, args } => {
+            out.push(EXPR_TAG_CALL); put_ref_use(d, callee, has_member && blood.builtin_self_member(member), mut out)?
+            put_type_list(d, ns.type_params, type_args, mut out)?
+            put_flag(mut out, has_member)
+            if has_member { nominal_put_ident(mut out, member)? }
+            let n = args.len()
+            nominal_put_count(mut out, n)?
+            if n > 0 {
+                let a0 = args[0]
+                out.push(WireOrdinal_for_convention_tag(a0.convention).to_u8())
+                if n > 1 { work.push(ExprPutWork.Seq { parent: id, kind: ExprSeqSlot.CallArgs, next: 1, scope: ns }) }
+                Option.Some { value: (a0.value.id, ns) }
+            } else { Option.None }
+        }
+        std.meta.ExprNode.StructInit { ty, type_args, fields } => put_expr_struct_init(d, id, ty, type_args, fields, ns, mut out, mut work)?,
+        std.meta.ExprNode.EnumInit { ty, type_args, variant, fields } => {
+            out.push(EXPR_TAG_ENUM_INIT); put_ref_use(d, ty, false, mut out)?
+            put_type_list(d, ns.type_params, type_args, mut out)?
+            member_put_ident(mut out, variant)?
+            schedule_named_fields(id, ExprSeqSlot.EnumFields, fields, ns, mut out, mut work)?
+            Option.None
+        }
+        std.meta.ExprNode.Field { field, base } => {
+            out.push(EXPR_TAG_FIELD); member_put_ident(mut out, field)?
+            Option.Some { value: (base.id, ns) }
+        }
+        std.meta.ExprNode.Index { base, index } => {
+            out.push(EXPR_TAG_INDEX)
+            work.push(ExprPutWork.Expr { id: index.id, scope: ns })
+            Option.Some { value: (base.id, ns) }
+        }
+        std.meta.ExprNode.Tuple { items } => put_expr_tuple(id, items, ns, mut out, mut work)?,
+        std.meta.ExprNode.ByteSlice { base, start, end } => put_expr_byte_slice(base, start, end, ns, mut out, mut work),
+        std.meta.ExprNode.For { each } => {
+            out.push(EXPR_TAG_FOR); put_type_with(d, ns.type_params, each.ty, mut out)?
+            work.push(ExprPutWork.ForAfterSrc { parent: id, scope: ns })
+            put_for_source(each.source, ns, mut out, mut work)
+            Option.None
+        }
+        std.meta.ExprNode.Fail { value } => { out.push(EXPR_TAG_FAIL); Option.Some { value: (value.id, ns) } }
+        std.meta.ExprNode.Propagate { value } => { out.push(EXPR_TAG_PROPAGATE); Option.Some { value: (value.id, ns) } }
+        std.meta.ExprNode.Try { body, arms, pass_on } => put_expr_try(id, body, arms, pass_on, ns, mut out, mut work)?,
+        std.meta.ExprNode.StructUpdate { ty, type_args, fields, base } => {
+            out.push(EXPR_TAG_STRUCT_UPDATE); put_ref_use(d, ty, false, mut out)?
+            put_type_list(d, ns.type_params, type_args, mut out)?
+            work.push(ExprPutWork.Expr { id: base.id, scope: ns })
+            schedule_named_fields(id, ExprSeqSlot.UpdateFields, fields, ns, mut out, mut work)?
+            Option.None
+        }
+        std.meta.ExprNode.ProvideItems { items, body } => put_expr_provide(d, id, items, body, ns, mut out, mut work)?,
+        std.meta.ExprNode.CallClosure { closure, args } => put_expr_call_closure(id, closure, args, ns, mut out, mut work)?,
+        std.meta.ExprNode.Closure { closure } => put_expr_closure(d, closure, ns, mut out)?,
+        std.meta.ExprNode.ArrayRepeat { len, value } => {
+            out.push(EXPR_TAG_ARRAY_REPEAT); put_le(mut out, len.to_u64(), 4)
+            Option.Some { value: (value.id, ns) }
+        }
+        std.meta.ExprNode.List { items, .. } => {
+            out.push(EXPR_TAG_LIST); nominal_put_count(mut out, items.len())?
+            work.push(ExprPutWork.ListClause { parent: id, scope: ns })
+            if items.len() > 0 { work.push(ExprPutWork.Seq { parent: id, kind: ExprSeqSlot.ListItems, next: 0, scope: ns }) }
+            Option.None
+        }
+        std.meta.ExprNode.Is { base, pattern } => {
+            out.push(EXPR_TAG_IS)
+            work.push(ExprPutWork.IsPat { pat: pattern, locals: ns.locals })
+            Option.Some { value: (base.id, ns) }
+        }
+        std.meta.ExprNode.Destructure { ty, value, .. } => {
+            out.push(EXPR_TAG_DESTRUCTURE); put_type_with(d, ns.type_params, ty, mut out)?
+            work.push(ExprPutWork.DestrAfterVal { parent: id, scope: ns })
+            Option.Some { value: (value.id, ns) }
+        }
+        std.meta.ExprNode.Assert { r#service, cond } => {
+            out.push(EXPR_TAG_ASSERT); put_ref_use(d, r#service, false, mut out)?
+            Option.Some { value: (cond.id, ns) }
+        }
+        std.meta.ExprNode.Scope { max_concurrency, body } => {
+            out.push(EXPR_TAG_SCOPE); put_maybe_limit(mut out, max_concurrency)
+            Option.Some { value: (body.id, ns) }
+        }
+        std.meta.ExprNode.All { arms } => {
+            let n = arms.len()
+            if n < 2 { fail Malformed { at: out.len() } }
+            out.push(EXPR_TAG_ALL); nominal_put_count(mut out, n)?
+            work.push(ExprPutWork.Seq { parent: id, kind: ExprSeqSlot.AllArms, next: 1, scope: ns })
+            Option.Some { value: (arms[0].id, ns) }
+        }
+        std.meta.ExprNode.Race { arms, ok_only } => put_expr_race(id, arms, ok_only, ns, mut out, mut work)?,
+        std.meta.ExprNode.Fork { body } => { out.push(EXPR_TAG_FORK); Option.Some { value: (body.id, ns) } }
+        std.meta.ExprNode.Quote { r#quote } => put_expr_quote(d, r#quote, ns, mut out, mut work)?,
+        std.meta.ExprNode.FailValue { value, .. } => {
+            out.push(EXPR_TAG_FAIL_VALUE)
+            work.push(ExprPutWork.FailOnFail { parent: id, scope: ns })
+            Option.Some { value: (value.id, ns) }
+        }
+        std.meta.ExprNode.Return { value } => { out.push(EXPR_TAG_RETURN); Option.Some { value: (value.id, ns) } }
+        std.meta.ExprNode.Defer { action, body } => {
+            out.push(EXPR_TAG_DEFER)
+            work.push(ExprPutWork.Expr { id: body.id, scope: ns })
+            Option.Some { value: (action.id, ns) }
+        }
+        std.meta.ExprNode.Errdefer { action, body } => {
+            out.push(EXPR_TAG_ERRDEFER)
+            work.push(ExprPutWork.Expr { id: body.id, scope: ns })
+            Option.Some { value: (action.id, ns) }
+        }
+        std.meta.ExprNode.Move { value } => { out.push(EXPR_TAG_MOVE); Option.Some { value: (value.id, ns) } }
+        std.meta.ExprNode.WithTimeout { duration_ty, timeout_ty, wait_fn, duration, body } => {
+            out.push(EXPR_TAG_WITH_TIMEOUT)
+            put_ref_use(d, duration_ty, false, mut out)?
+            put_ref_use(d, timeout_ty, false, mut out)?
+            put_ref_use(d, wait_fn, false, mut out)?
+            work.push(ExprPutWork.Expr { id: body.id, scope: ns })
+            Option.Some { value: (duration.id, ns) }
+        }
+        _ => fail Unsupported { what: "expression" }
+    }
+}
+
+priv fn put_expr_block(id: u64, stmts: Vec<std.meta.Expr>, tail: std.meta.Expr, has_tail: bool, ns: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) -> Option<(u64, ExprScope)> fails { Malformed } {
+    let n = stmts.len()
+    if n == 0 {
+        if !has_tail { fail Malformed { at: out.len() } }
+        out.push(EXPR_TAG_BLOCK); nominal_put_count(mut out, 0)?
+        put_flag(mut out, true)
+        Option.Some { value: (tail.id, ns) }
+    } else {
+        out.push(EXPR_TAG_BLOCK); nominal_put_count(mut out, n)?
+        work.push(ExprPutWork.BlockTail { has_tail, tail_id: tail.id, scope: ns })
+        if n > 1 { work.push(ExprPutWork.Seq { parent: id, kind: ExprSeqSlot.BlockStmts, next: 1, scope: ns }) }
+        Option.Some { value: (stmts[0].id, ns) }
+    }
+}
+
+priv fn put_expr_tail_loop(id: u64, inits: Vec<std.meta.LoopInit>, body: std.meta.Expr, ns: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) -> Option<(u64, ExprScope)> fails { Malformed } {
+    let n = inits.len()
+    out.push(EXPR_TAG_TAIL_LOOP); nominal_put_count(mut out, n)?
+    let bscope = ns
+    bscope.locals = ns.locals + n
+    bscope.frame.loop_arity = Option<u64>.Some { value: n }
+    if n == 0 {
+        Option.Some { value: (body.id, bscope) }
+    } else {
+        work.push(ExprPutWork.Expr { id: body.id, scope: bscope })
+        work.push(ExprPutWork.Seq { parent: id, kind: ExprSeqSlot.LoopInits, next: 0, scope: ns })
+        Option.None
+    }
+}
+
+priv fn put_expr_recur(id: u64, args: Vec<std.meta.Expr>, ns: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) -> Option<(u64, ExprScope)> fails { Malformed } {
+    let n = args.len()
+    if !(expr_can_recur(ns.frame.loop_arity, n) || (ns.frame.loop_arity is Option.None && ns.frame.lambda_depth != 0)) { fail Malformed { at: out.len() } }
+    out.push(EXPR_TAG_RECUR); nominal_put_count(mut out, n)?
+    if n == 0 { Option.None }
+    else {
+        if n > 1 { work.push(ExprPutWork.Seq { parent: id, kind: ExprSeqSlot.RecurArgs, next: 1, scope: ns }) }
+        Option.Some { value: (args[0].id, ns) }
+    }
+}
+
+priv fn put_expr_call_closure(id: u64, closure: str, args: Vec<std.meta.CallArg>, ns: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) -> Option<(u64, ExprScope)> fails { Malformed } {
+    out.push(EXPR_TAG_CALL_CLOSURE)
+    put_local_ref(closure, ns.locals, mut out)?
+    let n = args.len()
+    nominal_put_count(mut out, n)?
+    if n == 0 { Option.None }
+    else {
+        let a0 = args[0]
+        out.push(WireOrdinal_for_convention_tag(a0.convention).to_u8())
+        if n > 1 { work.push(ExprPutWork.Seq { parent: id, kind: ExprSeqSlot.CallClosureArgs, next: 1, scope: ns }) }
+        Option.Some { value: (a0.value.id, ns) }
+    }
+}
+
+priv fn put_expr_closure(d: blood.Def, closure: std.meta.Closure, ns: ExprScope, mut out: Vec<u8>) -> Option<(u64, ExprScope)> fails { Unsupported, Malformed } {
+    out.push(EXPR_TAG_CLOSURE)
+    let is_block = closure.spelling is std.meta.ClosureSpelling.Block
+    if is_block { put_le(mut out, std.u32.MAX.to_u64(), 4) }
+    let bns = ns
+    expr_put_params(d, closure.params, mut out, mut bns)?
+    put_type_with(d, bns.type_params, closure.ret, mut out)?
+    put_ref_set(d, closure.r#fails, mut out)?
+    bns.frame.lambda_depth = bns.frame.lambda_depth + 1
+    if !is_block { bns.frame.loop_arity = Option<u64>.None }
+    Option.Some { value: (closure.body.id, bns) }
+}
+
+priv fn put_expr_provide(d: blood.Def, id: u64, items: Vec<std.meta.ProvideItem>, body: std.meta.Expr, ns: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) -> Option<(u64, ExprScope)> fails { Unsupported, Malformed } {
+    out.push(EXPR_TAG_PROVIDE)
+    expr_provider_order(d, items, out.len())?
+    nominal_put_count(mut out, items.len())?
+    if items.len() == 0 { Option.Some { value: (body.id, ns) } }
+    else {
+        work.push(ExprPutWork.Expr { id: body.id, scope: ns })
+        work.push(ExprPutWork.Seq { parent: id, kind: ExprSeqSlot.ProvidedItems, next: 0, scope: ns })
+        Option.None
+    }
+}
+
+priv fn put_expr_race(id: u64, arms: Vec<std.meta.Expr>, ok_only: bool, ns: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) -> Option<(u64, ExprScope)> fails { Malformed } {
+    let n = arms.len()
+    let min_arms: u64 = if ok_only { 1 } else { 2 }
+    if n < min_arms { fail Malformed { at: out.len() } }
+    out.push(if ok_only { EXPR_TAG_RACE_OK } else { EXPR_TAG_RACE }); nominal_put_count(mut out, n)?
+    if n > 1 { work.push(ExprPutWork.Seq { parent: id, kind: ExprSeqSlot.RaceArms, next: 1, scope: ns }) }
+    Option.Some { value: (arms[0].id, ns) }
+}
+
+priv fn put_expr_quote(d: blood.Def, r#quote: std.meta.Quote, ns: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) -> Option<(u64, ExprScope)> fails { Unsupported, Malformed } {
+    out.push(EXPR_TAG_QUOTE)
+    put_local_ref(r#quote.builder, ns.locals, mut out)?
+    nominal_put_count(mut out, r#quote.builders.len())?
+    for target in r#quote.builders { put_ref_use(d, target, false, mut out)? }
+    work.push(ExprPutWork.QuoteTree { tree: r#quote.tree.clone(), scope: ns, levels: 0 })
+    Option.None
+}
+
+priv fn put_expr_tuple(id: u64, items: Vec<std.meta.Expr>, ns: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) -> Option<(u64, ExprScope)> fails { Malformed } {
+    let n = items.len()
+    if n == 0 { fail Malformed { at: out.len() } }
+    out.push(EXPR_TAG_TUPLE); nominal_put_count(mut out, n)?
+    if n > 1 { work.push(ExprPutWork.Seq { parent: id, kind: ExprSeqSlot.TupleItems, next: 1, scope: ns }) }
+    Option.Some { value: (items[0].id, ns) }
+}
+
+priv fn put_expr_struct_init(d: blood.Def, id: u64, ty: std.meta.Def, type_args: Vec<std.meta.Ty>, fields: Vec<std.meta.FieldInit>, ns: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) -> Option<(u64, ExprScope)> fails { Unsupported, Malformed } {
+    out.push(EXPR_TAG_STRUCT_INIT); put_ref_use(d, ty, false, mut out)?
+    put_type_list(d, ns.type_params, type_args, mut out)?
+    schedule_named_fields(id, ExprSeqSlot.StructFields, fields, ns, mut out, mut work)?
+    Option.None
+}
+
+priv fn put_expr_byte_slice(base: std.meta.Expr, start: std.meta.Expr, end: std.meta.Expr, ns: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) -> Option<(u64, ExprScope)> {
+    out.push(EXPR_TAG_BYTE_SLICE)
+    work.push(ExprPutWork.Expr { id: end.id, scope: ns })
+    work.push(ExprPutWork.Expr { id: start.id, scope: ns })
+    Option.Some { value: (base.id, ns) }
+}
+
+priv fn put_expr_try(id: u64, body: std.meta.Expr, arms: Vec<std.meta.MatchArm>, pass_on: bool, ns: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) -> Option<(u64, ExprScope)> fails { Malformed } {
+    if arms.len() == 0 && !pass_on { fail Malformed { at: out.len() } }
+    out.push(EXPR_TAG_TRY)
+    work.push(ExprPutWork.BoolByte { b: pass_on })
+    work.push(ExprPutWork.Seq { parent: id, kind: ExprSeqSlot.TryArms, next: 0, scope: ns })
+    Option.Some { value: (body.id, ns) }
+}
+
+priv fn put_work_step(d: blood.Def, move task: ExprPutWork, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) -> Option<(u64, ExprScope)> fails { Unsupported, Malformed } {
+    match move task {
+        ExprPutWork.Expr { id, scope } => Option.Some { value: (id, scope) }
+        ExprPutWork.Outlives { expr_id, next_id, third_id, has_third, or_rhs, scope } => {
+            let ns = scope
+            ns.locals = if or_rhs { expr_outlives_or(d, std.meta.Expr { id: expr_id }, ns.locals)? } else { expr_outlives(d, std.meta.Expr { id: expr_id }, ns.locals)? }
+            if has_third { work.push(ExprPutWork.Expr { id: third_id, scope: ns }) }
+            Option.Some { value: (next_id, ns) }
+        }
+        ExprPutWork.LetBody { parent, scope } => match d.exprs[parent] {
+            std.meta.ExprNode.Let { name, body, .. } => {
+                if !is_local_name(name, scope.locals) { fail Unsupported { what: "unsynthesized local binder" } }
+                let ns = scope; ns.locals = scope.locals + 1
+                Option.Some { value: (body.id, ns) }
+            }
+            _ => fail Malformed { at: out.len() }
+        }
+        ExprPutWork.BlockTail { has_tail, tail_id, scope } => {
+            put_flag(mut out, has_tail)
+            if has_tail { Option.Some { value: (tail_id, scope) } } else { Option.None }
+        }
+        ExprPutWork.BoolByte { b } => {
+            put_flag(mut out, b)
+            Option.None
+        }
+        ExprPutWork.IsPat { pat, locals: pat_locals } => {
+            let _ = pattern_scope_end(d, pat, pat_locals)?
+            put_pattern(d, pat, mut out)?
+            Option.None
+        }
+        ExprPutWork.Seq { parent, kind, next, scope } => put_seq_step(d, parent, kind, next, scope, mut out, mut work)?,
+        ExprPutWork.NamedOrd { parent, kind, order, next, scope } => {
+            let fields: Vec<std.meta.FieldInit> = match (kind, d.exprs[parent]) {
+                (ExprSeqSlot.StructFields, std.meta.ExprNode.StructInit { fields, .. }) => fields
+                (ExprSeqSlot.EnumFields, std.meta.ExprNode.EnumInit { fields, .. }) => fields
+                (ExprSeqSlot.UpdateFields, std.meta.ExprNode.StructUpdate { fields, .. }) => fields
+                _ => fail Malformed { at: out.len() }
+            }
+            let f = fields[order[next]]
+            if next == 0 { if f.name.len == 0 { fail Malformed { at: out.len() } } }
+            else if !(fields[order[next - 1]].name.cmp(f.name) is std.Ordering.Less) { fail Malformed { at: out.len() } }
+            nominal_put_ident(mut out, f.name)?
+            let vid = f.value.id
+            if next + 1 < order.len() { work.push(ExprPutWork.NamedOrd { parent, kind, order, next: next + 1, scope }) }
+            Option.Some { value: (vid, scope) }
+        }
+        ExprPutWork.DestrAfterVal { parent, scope } => match d.exprs[parent] {
+            std.meta.ExprNode.Destructure { else_body, .. } => {
+                work.push(ExprPutWork.DestrPatBody { parent, scope })
+                match else_body {
+                    Option.Some { value } => { out.push(1); Option.Some { value: (value.id, scope) } }
+                    Option.None => { out.push(0); Option.None }
+                }
+            }
+            _ => fail Malformed { at: out.len() }
+        }
+        ExprPutWork.DestrPatBody { parent, scope } => match d.exprs[parent] {
+            std.meta.ExprNode.Destructure { pattern, body, .. } => {
+                let ns = scope
+                ns.locals = pattern_scope_end(d, pattern, ns.locals)?
+                put_pattern(d, pattern, mut out)?
+                Option.Some { value: (body.id, ns) }
+            }
+            _ => fail Malformed { at: out.len() }
+        }
+        ExprPutWork.ForAfterSrc { parent, scope } => match d.exprs[parent] {
+            std.meta.ExprNode.For { each } => {
+                work.push(ExprPutWork.ForBinderBody { parent, scope })
+                match each.else_body {
+                    Option.Some { value } => { out.push(1); Option.Some { value: (value.id, scope) } }
+                    Option.None => { out.push(0); Option.None }
+                }
+            }
+            _ => fail Malformed { at: out.len() }
+        }
+        ExprPutWork.ForBinderBody { parent, scope } => match d.exprs[parent] {
+            std.meta.ExprNode.For { each } => {
+                let ns = scope
+                ns.locals = pattern_scope_end(d, each.binder, ns.locals)?
+                put_pattern(d, each.binder, mut out)?
+                ns.frame.loop_arity = Option<u64>.Some { value: 0 }
+                Option.Some { value: (each.body.id, ns) }
+            }
+            _ => fail Malformed { at: out.len() }
+        }
+        ExprPutWork.ListClause { parent, scope } => match d.exprs[parent] {
+            std.meta.ExprNode.List { clause, .. } => match clause {
+                Option.None => { out.push(0); Option.None }
+                Option.Some { value: cl } => {
+                    out.push(1)
+                    put_type_with(d, scope.type_params, cl.ty, mut out)?
+                    work.push(ExprPutWork.ClauseAfterSrc { parent, scope })
+                    put_for_source(cl.source, scope, mut out, mut work)
+                    Option.None
+                }
+            }
+            _ => fail Malformed { at: out.len() }
+        }
+        ExprPutWork.ClauseAfterSrc { parent, scope } => match d.exprs[parent] {
+            std.meta.ExprNode.List { clause: Option.Some { value: cl }, .. } => {
+                if !is_local_name(cl.binder, scope.locals) { fail Unsupported { what: "unsynthesized local binder" } }
+                let ns = scope
+                ns.locals = scope.locals + 1
+                ns.frame.loop_arity = Option<u64>.Some { value: 0 }
+                work.push(ExprPutWork.ClauseBody { parent, scope: ns })
+                match cl.filter {
+                    Option.Some { value } => { out.push(1); Option.Some { value: (value.id, ns) } }
+                    Option.None => { out.push(0); Option.None }
+                }
+            }
+            _ => fail Malformed { at: out.len() }
+        }
+        ExprPutWork.ClauseBody { parent, scope } => match d.exprs[parent] {
+            std.meta.ExprNode.List { clause: Option.Some { value: cl }, .. } => {
+                put_list_item(cl.body, scope, mut out, mut work)
+                Option.None
+            }
+            _ => fail Malformed { at: out.len() }
+        }
+        ExprPutWork.FailOnFail { parent, scope } => match d.exprs[parent] {
+            std.meta.ExprNode.FailValue { on_fail, .. } => match on_fail {
+                std.meta.OnFail.Default { fallback } => { out.push(0); Option.Some { value: (fallback.id, scope) } }
+                std.meta.OnFail.Result { result } => {
+                    out.push(1); put_type_with(d, scope.type_params, result, mut out)?
+                    Option.None
+                }
+            }
+            _ => fail Malformed { at: out.len() }
+        }
+        ExprPutWork.QuoteTree { tree, scope, levels } => {
+            put_quote_tree_step(move tree, scope, levels, mut out, mut work)?
+            Option.None
+        }
+        ExprPutWork.QuoteName { qname, scope } => match qname {
+            std.meta.QuoteName.Ident { name } => {
+                out.push(0); member_put_ident(mut out, name)?
+                Option.None
+            }
+            std.meta.QuoteName.Splice { expr } => { out.push(1); Option.Some { value: (expr.id, scope) } }
+        }
+    }
+}
+
+priv fn put_seq_step(d: blood.Def, parent: u64, kind: ExprSeqSlot, next: u64, scope: ExprScope, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) -> Option<(u64, ExprScope)> fails { Unsupported, Malformed } {
+    match kind {
+        ExprSeqSlot.BlockStmts | ExprSeqSlot.TupleItems | ExprSeqSlot.RecurArgs | ExprSeqSlot.AllArms | ExprSeqSlot.RaceArms => {
+            let xs: Vec<std.meta.Expr> = match (kind, d.exprs[parent]) {
+                (ExprSeqSlot.BlockStmts, std.meta.ExprNode.Block { stmts, .. }) => stmts
+                (ExprSeqSlot.TupleItems, std.meta.ExprNode.Tuple { items }) => items
+                (ExprSeqSlot.RecurArgs, std.meta.ExprNode.Recur { args }) => args
+                (ExprSeqSlot.AllArms, std.meta.ExprNode.All { arms }) => arms
+                (ExprSeqSlot.RaceArms, std.meta.ExprNode.Race { arms, .. }) => arms
+                _ => fail Malformed { at: out.len() }
+            }
+            if next + 1 < xs.len() { work.push(ExprPutWork.Seq { parent, kind, next: next + 1, scope }) }
+            Option.Some { value: (xs[next].id, scope) }
+        }
+        ExprSeqSlot.CallArgs | ExprSeqSlot.CallClosureArgs => {
+            let args: Vec<std.meta.CallArg> = match (kind, d.exprs[parent]) {
+                (ExprSeqSlot.CallArgs, std.meta.ExprNode.Call { args, .. }) => args
+                (ExprSeqSlot.CallClosureArgs, std.meta.ExprNode.CallClosure { args, .. }) => args
+                _ => fail Malformed { at: out.len() }
+            }
+            let a = args[next]
+            out.push(WireOrdinal_for_convention_tag(a.convention).to_u8())
+            if next + 1 < args.len() { work.push(ExprPutWork.Seq { parent, kind, next: next + 1, scope }) }
+            Option.Some { value: (a.value.id, scope) }
+        }
+        ExprSeqSlot.MatchArms | ExprSeqSlot.TryArms => {
+            let arms: Vec<std.meta.MatchArm> = match (kind, d.exprs[parent]) {
+                (ExprSeqSlot.MatchArms, std.meta.ExprNode.Match { arms, .. }) => arms
+                (ExprSeqSlot.TryArms, std.meta.ExprNode.Try { arms, .. }) => arms
+                _ => fail Malformed { at: out.len() }
+            }
+            if next == 0 {
+                nominal_put_count(mut out, arms.len())?
+                if arms.len() == 0 { return Option.None }
+            }
+            let arm = arms[next]
+            let arm_scope = scope
+            arm_scope.locals = pattern_scope_end(d, arm.pat, scope.locals)?
+            put_pattern(d, arm.pat, mut out)?
+            if next + 1 < arms.len() { work.push(ExprPutWork.Seq { parent, kind, next: next + 1, scope }) }
+            if arm.has_guard {
+                put_flag(mut out, true)
+                work.push(ExprPutWork.Expr { id: arm.body.id, scope: arm_scope })
+                Option.Some { value: (arm.guard.id, arm_scope) }
+            } else {
+                put_flag(mut out, false)
+                Option.Some { value: (arm.body.id, arm_scope) }
+            }
+        }
+        ExprSeqSlot.LoopInits => match d.exprs[parent] {
+            std.meta.ExprNode.TailLoop { inits, .. } => {
+                let init = inits[next]
+                if !is_local_name(init.name, scope.locals + next) { fail Malformed { at: out.len() } }
+                put_type_with(d, scope.type_params, init.ty, mut out)?
+                if next + 1 < inits.len() { work.push(ExprPutWork.Seq { parent, kind, next: next + 1, scope }) }
+                Option.Some { value: (init.value.id, scope) }
+            }
+            _ => fail Malformed { at: out.len() }
+        }
+        ExprSeqSlot.StructFields | ExprSeqSlot.EnumFields | ExprSeqSlot.UpdateFields => {
+            let fields: Vec<std.meta.FieldInit> = match (kind, d.exprs[parent]) {
+                (ExprSeqSlot.StructFields, std.meta.ExprNode.StructInit { fields, .. }) => fields
+                (ExprSeqSlot.EnumFields, std.meta.ExprNode.EnumInit { fields, .. }) => fields
+                (ExprSeqSlot.UpdateFields, std.meta.ExprNode.StructUpdate { fields, .. }) => fields
+                _ => fail Malformed { at: out.len() }
+            }
+            let f = fields[next]
+            nominal_put_ident(mut out, f.name)?
+            if next + 1 < fields.len() { work.push(ExprPutWork.Seq { parent, kind, next: next + 1, scope }) }
+            Option.Some { value: (f.value.id, scope) }
+        }
+        ExprSeqSlot.ProvidedItems => match d.exprs[parent] {
+            std.meta.ExprNode.ProvideItems { items, .. } => {
+                if next + 1 < items.len() { work.push(ExprPutWork.Seq { parent, kind, next: next + 1, scope }) }
+                match items[next] {
+                    std.meta.ProvideItem.Wiring { item } => {
+                        out.push(0); out.push(WireOrdinal_for_convention_tag(item.convention).to_u8())
+                        Option.Some { value: (item.value.id, scope) }
+                    }
+                    std.meta.ProvideItem.Service { r#service, r#layer } => {
+                        out.push(1); put_not_self(d, r#service, mut out)?
+                        Option.Some { value: (r#layer.id, scope) }
+                    }
+                }
+            }
+            _ => fail Malformed { at: out.len() }
+        }
+        ExprSeqSlot.ListItems => match d.exprs[parent] {
+            std.meta.ExprNode.List { items, .. } => {
+                if next + 1 < items.len() { work.push(ExprPutWork.Seq { parent, kind, next: next + 1, scope }) }
+                put_list_item(items[next], scope, mut out, mut work)
+                Option.None
+            }
+            _ => fail Malformed { at: out.len() }
+        }
+    }
+}
+
+priv fn put_quote_tree_step(move tree: std.meta.QuoteTree, scope: ExprScope, levels: u64, mut out: Vec<u8>, mut work: Vec<ExprPutWork>) fails { Unsupported, Malformed } {
+    match tree {
+        std.meta.QuoteTree.Splice { expr } => { out.push(0); work.push(ExprPutWork.Expr { id: expr.id, scope }) }
+        std.meta.QuoteTree.Lit { literal } => { out.push(1); put_literal(literal, mut out)? }
+        std.meta.QuoteTree.Binary { op, lhs, rhs } => {
+            let ns = enter_compound_depth(scope)?
+            out.push(2); out.push(binop_wire_tag(op).to_u8())
+            work.push(ExprPutWork.QuoteTree { tree: rhs, scope: ns, levels })
+            work.push(ExprPutWork.QuoteTree { tree: lhs, scope: ns, levels })
+        }
+        std.meta.QuoteTree.Field { base, field } => {
+            let ns = enter_compound_depth(scope)?
+            out.push(3)
+            work.push(ExprPutWork.QuoteName { qname: field, scope: ns })
+            work.push(ExprPutWork.QuoteTree { tree: base, scope: ns, levels })
+        }
+        std.meta.QuoteTree.Method { base, member, args } => {
+            let ns = enter_compound_depth(scope)?
+            out.push(4)
+            work.push(ExprPutWork.Expr { id: args.id, scope: ns })
+            work.push(ExprPutWork.QuoteName { qname: member, scope: ns })
+            work.push(ExprPutWork.QuoteTree { tree: base, scope: ns, levels })
+        }
+        std.meta.QuoteTree.Call { callee, args } => {
+            let ns = enter_compound_depth(scope)?
+            out.push(5)
+            work.push(ExprPutWork.Expr { id: args.id, scope: ns })
+            work.push(ExprPutWork.Expr { id: callee.id, scope: ns })
+        }
+        std.meta.QuoteTree.Record { ty, fields } => {
+            let ns = enter_compound_depth(scope)?
+            out.push(6)
+            work.push(ExprPutWork.Expr { id: fields.id, scope: ns })
+            work.push(ExprPutWork.Expr { id: ty.id, scope: ns })
+        }
+        std.meta.QuoteTree.Block { stmts } => {
+            let ns = enter_compound_depth(scope)?
+            out.push(7)
+            work.push(ExprPutWork.Expr { id: stmts.id, scope: ns })
+        }
+        std.meta.QuoteTree.Match { scrutinee, arms } => {
+            let ns = enter_compound_depth(scope)?
+            out.push(8)
+            work.push(ExprPutWork.Expr { id: arms.id, scope: ns })
+            work.push(ExprPutWork.QuoteTree { tree: scrutinee, scope: ns, levels })
+        }
+        std.meta.QuoteTree.Let { name, ty, value, body } => {
+            let ns = enter_compound_depth(scope)?
+            out.push(9)
+            let ok_qb = match local_level(name, 'q') { Option.Some { value: lv } => lv == levels, Option.None => false }
+            if !ok_qb { fail Malformed { at: out.len() } }
+            work.push(ExprPutWork.QuoteTree { tree: body, scope: ns, levels: levels + 1 })
+            work.push(ExprPutWork.QuoteTree { tree: value, scope: ns, levels })
+            work.push(ExprPutWork.Expr { id: ty.id, scope: ns })
+        }
+        std.meta.QuoteTree.Local { name } => {
+            out.push(10)
+            let k = local_level(name, 'q') ?? fail Malformed { at: out.len() }
+            if k >= levels { fail Malformed { at: out.len() } }
+            put_le(mut out, k, 4)
+        }
+    }
+}

@@ -1,0 +1,771 @@
+/// Regression tests for inline-guarded tagged enum drop and retain, non-owning
+/// `ExtractEnumField` move elision, and omitting redundant `llvm.memset` on `LargeAggregate`
+/// `MakeEnum` while preserving `needs_zero`, `WordPair`, recursive-cell, nested-owning, and
+/// niche-encoded enum drop and retain behavior.
+namespace compiler;
+
+priv fn ed_build_run(cc: str, dir: str, name: str) -> bool needs { std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let build = std.sys.command(cc)
+    std.sys.in_dir(mut build, dir)
+    for arg in ["-Wno-override-module", "-O1", "$name.c", "$name.ll", "-o", "${name}_bin"] { std.sys.arg(mut build, arg) }
+    if std.os.linux() { std.sys.arg(mut build, "-fsanitize=address") }
+    let built = provide { std.sys.SystemProcess } { std.sys.Process.run_status(build)? }
+    if !(built.status is std.sys.Exit.Code { code: 0 }) { std.os.print(built.stderr)?; return false }
+    let run = std.sys.command("$dir/${name}_bin")
+    std.sys.in_dir(mut run, dir)
+    let ran = provide { std.sys.SystemProcess } { std.sys.Process.run_status(run)? }
+    if !(ran.status is std.sys.Exit.Code { code: 0 }) { std.os.print(ran.stderr)?; return false }
+    true
+}
+
+priv fn ed_opt_ir(cc: str, dir: str, name: str, ir: str) -> str needs { std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    shard_test_write("$dir/$name.ll", ir)?
+    let opt = std.sys.command(cc)
+    std.sys.in_dir(mut opt, dir)
+    for arg in ["-Wno-override-module", "-O3", "-S", "-emit-llvm", "-x", "ir", "$name.ll", "-o", "-"] { std.sys.arg(mut opt, arg) }
+    let res = provide { std.sys.SystemProcess } { std.sys.Process.run_status(opt)? }
+    if !(res.status is std.sys.Exit.Code { code: 0 }) { std.os.print(res.stderr)? }
+    assert res.status is std.sys.Exit.Code { code: 0 }
+    res.stdout
+}
+
+priv fn ed_ctx(m: BirModule, mut memo: EmitMemo, regs: Vec<u32>, zero_regs: Vec<bool>, dead_single: Vec<u32>) -> (FnCtx, FnEmitter) {
+    let f = BirFunction { def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: regs[0], slots: [], reg_types: regs.clone(), blocks: [BirBlock { id: 0, label: "entry", insts: Vec.new(), term: BirTerminator.Return { value: 0, origin: Option<u32>.None }, loop_origin: Option<u32>.None }], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+    let rflags: Vec<RcFlags> = [RcFlags { needs_zero: zero_regs[i], borrowed: false } for i in 0..regs.len()]
+    let io = InstOwnership { dead_uses: dead_single.clone(), single_use_dead: dead_single.clone(), unused_def: Option<u32>.None, changes: [] }
+    let bo = BlockOwnership { dead_on_entry: [], entry: [], insts: [io] }
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [], regs: rflags, blocks: [bo] }, strings: static_strings() }
+    let fe = FnEmitter { frame: ValueFrame { slots: [], regs: ["%r_$i" for i in 0..regs.len()], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [], moved: [], at: Option<InstPosition>.Some(InstPosition { block: 0, index: 0, origin: Option<u32>.None }) }
+    (c, fe)
+}
+
+/// Shared enum fixtures:
+/// Types: 0 f64, 1 u64, 2 u8, 3 str, 4 [u64; 5], 5 BigErr { msg: str, pad: [u64; 5] } (64 B),
+/// 6 Res<f64, BigErr> (72 B), 7 Res<str, BigErr>, 8 Res<f64, u64>,
+/// 9 Flip (@repr(u8) Own(str) | Plain(u64), 32 B tagged),
+/// 10 Mix { Both(f64, str), Empty }, 11 Tag32 (@repr(u32) Ok(f64) | Err(str)),
+/// 12 Multi1P2O (Ok | E1(str) | E2(str)), 13 Multi2P2O (Ok | P(u64) | E1(str) | E2(str)),
+/// 14 OptStr (NicheWords), 15 NonZeroU64, 16 OptNonNull (Scalar niche),
+/// 17 WordPair { A, B(u64) } (16 B), 18 NestArr ([str; 2]), 19 NestTup ((u64, str)),
+/// 20 NestEnum (Plain | Arr([str; 2]) | Tup((u64, str))), 21 RecNode (Nil | Cons(u64, RecNode)),
+/// 22 FlipNiche (Own(str) | Plain(u64), shared-niche 24 B NicheWords).
+priv fn ed_module() -> BirModule {
+    let m = empty_module()
+    m.refs = [tlayout(100 + i) for i in 0..16]
+    m.refs.push(tcallee(0xc1))
+    m.refs.push(tcallee(0xf1))
+    m.runtime = [BirName { def: 16, name: "std.rt.str_clone_val" }, BirName { def: 17, name: "std.rt.str_free_val" }]
+    let big_arr = BirTypeNode.Array { elem: 1, len: 5 }
+    m.types = [
+        ty_scalar(BirScalar.F64),
+        ty_scalar(BirScalar.U64),
+        ty_scalar(BirScalar.U8),
+        BirTypeNode.Str,
+        big_arr,
+        BirTypeNode.Struct { def: 0 },
+        ty_enum(1),
+        ty_enum(2),
+        ty_enum(3),
+        ty_enum(4),
+        ty_enum(5),
+        ty_enum(6),
+        ty_enum(7),
+        ty_enum(8),
+        ty_enum(9),
+        BirTypeNode.Struct { def: 10 },
+        ty_enum(11),
+        ty_enum(12),
+        BirTypeNode.Array { elem: 3, len: 2 },
+        BirTypeNode.Tuple { items: [1, 3] },
+        ty_enum(13),
+        ty_enum(14),
+        ty_enum(15),
+    ]
+    m.structs = [
+        BirStructDef { def: 0, fields: fields([("msg", 3u32), ("pad", 4u32)]), field_ranges: [Option.None, Option.None], repr: BirRepr.C { nopad: false } },
+        BirStructDef { def: 10, fields: fields([("raw", 1u32)]), field_ranges: one_range(1, std.r#u64.MAX) },
+    ]
+    m.struct_order = [0, 10]
+    m.enums = [
+        BirEnumDef { def: 1, variants: [variant("Ok", fields([("v", 0u32)]), no_ranges()), variant("Err", fields([("e", 5u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 2, variants: [variant("Ok", fields([("v", 3u32)]), no_ranges()), variant("Err", fields([("e", 5u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 3, variants: [variant("Ok", fields([("v", 0u32)]), no_ranges()), variant("Err", fields([("e", 1u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 4, variants: [variant("Own", fields([("s", 3u32)]), no_ranges()), variant("Plain", fields([("n", 1u32)]), no_ranges())], group: [], repr: BirRepr.Tag { tag: BirScalar.U8 } },
+        BirEnumDef { def: 5, variants: [variant("Both", fields([("x", 0u32), ("s", 3u32)]), no_ranges()), variant("Empty", [], no_ranges())], group: [] },
+        BirEnumDef { def: 6, variants: [variant("Ok", fields([("v", 0u32)]), no_ranges()), variant("Err", fields([("s", 3u32)]), no_ranges())], group: [], repr: BirRepr.Tag { tag: BirScalar.U32 } },
+        BirEnumDef { def: 7, variants: [variant("Ok", fields([("v", 0u32)]), no_ranges()), variant("E1", fields([("s", 3u32)]), no_ranges()), variant("E2", fields([("s", 3u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 8, variants: [variant("Ok", fields([("v", 0u32)]), no_ranges()), variant("P", fields([("n", 1u32)]), no_ranges()), variant("E1", fields([("s", 3u32)]), no_ranges()), variant("E2", fields([("s", 3u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 9, variants: [variant("None", [], no_ranges()), variant("Some", fields([("v", 3u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 11, variants: [variant("None", [], no_ranges()), variant("Some", fields([("v", 15u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 12, variants: [variant("A", [], no_ranges()), variant("B", fields([("n", 1u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 13, variants: [variant("Plain", [], no_ranges()), variant("Arr", fields([("a", 18u32)]), no_ranges()), variant("Tup", fields([("t", 19u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 14, variants: [variant("Nil", [], no_ranges()), variant("Cons", fields([("h", 1u32), ("t", 21u32)]), no_ranges())], group: [14] },
+        BirEnumDef { def: 15, variants: [variant("Own", fields([("s", 3u32)]), no_ranges()), variant("Plain", fields([("n", 1u32)]), no_ranges())], group: [] },
+    ]
+    m.enum_order = [1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15]
+    m
+}
+
+priv fn ed_drop_ir(m: BirModule, ty: u32, result_defs: Vec<u32>, zero: bool) -> str fails { BodyGap } {
+    let es = empty_emit_syms("ed_drop")
+    for d in result_defs { es.result_enum_tags.insert(d, "") }
+    let memo = if result_defs.len() > 0 { unit_emit_memo(m, move es) } else { emit_memo(m) }
+    let (c, fe) = ed_ctx(m, mut memo, [ty], [zero], [])
+    let out: str = ""
+    drop_reg(mut out, mut fe, c, m, mut memo, 0)?
+    out
+}
+
+priv fn ed_retain_ir(m: BirModule, ty: u32, result_defs: Vec<u32>) -> str fails { BodyGap } {
+    let es = empty_emit_syms("ed_retain")
+    for d in result_defs { es.result_enum_tags.insert(d, "") }
+    let memo = if result_defs.len() > 0 { unit_emit_memo(m, move es) } else { emit_memo(m) }
+    let (c, fe) = ed_ctx(m, mut memo, [ty], [false], [])
+    let out: str = ""
+    glue_retain(mut out, mut fe, c, m, mut memo, ty, "%areg_0")?
+    out
+}
+
+priv fn ed_entry_section(ir: str) -> str {
+    let after = ir.split("entry_alloca:")
+    if after.len() < 2 { return "" }
+    let parts = after[1].split("bb_0:")
+    if parts.len() > 0 { parts[0].clone() } else { "" }
+}
+
+test "enum drop guard skips plain variants, respects tag index and width, guards niche fields, and leaves all-owning enums direct" {
+    let m = ed_module()
+    // Result<f64, BigErr> is 72 B and guards on tag == 1 with cold Then weight when marked as a result enum.
+    let res_memo = emit_memo(m)
+    assert type_size_align(m, mut res_memo.abi, 6).size == 72
+    let r_plain = ed_drop_ir(m, 6, [1], false)?
+    assert r_plain.contains("load i8, ptr %edtp_0, align 1")
+    assert r_plain.contains("icmp eq i8 %edtg_0, 1")
+    assert r_plain.contains(cold_branch_prof(ColdEdge.Then))
+    assert r_plain.contains("call void @__blood_drop_")
+    // Result<str, BigErr>: both variants own -> unconditional direct drop, no guard.
+    let r_both = ed_drop_ir(m, 7, [2], false)?
+    assert !r_both.contains("%edtp_") && r_both.contains("call void @__blood_drop_")
+    // Result<f64, u64>: neither variant owns -> zero drops.
+    assert ed_drop_ir(m, 8, [3], false)? == ""
+    // Flip (@repr(u8) Own(str) | Plain(u64)): tag 0 owns, tag 1 is plain -> guards on tag == 0, no cold result weight.
+    let flip = ed_drop_ir(m, 9, [], false)?
+    assert flip.contains("icmp eq i8 %edtg_0, 0") && !flip.contains("!prof")
+    // Default-repr FlipNiche packs Plain(u64) into str's shared niche (NicheWords), so only the
+    // dataful Own(str) owns: the payload-niche guard reuses the str capacity guard with no tagged guard.
+    assert tagged_enum(m, mut res_memo, 15) is Option.None
+    let flip_niche = ed_drop_ir(m, 22, [], false)?
+    assert flip_niche.contains("icmp sle i64 %sdcap_0, 0") && flip_niche.contains("\nsdfr_0:\n")
+    assert flip_niche.contains("call void @__blood_drop_") && !flip_niche.contains("%edtp_")
+    // @repr(u32) tag uses i32 align 4 rather than hardcoded i8 align 1.
+    let t32 = ed_drop_ir(m, 11, [], false)?
+    assert t32.contains("load i32, ptr %edtp_0, align 4") && t32.contains("icmp eq i32 %edtg_0, 1")
+    // 1 plain + 2 owning -> icmp ne 0 with cold Then weight on a result enum.
+    let m12 = ed_drop_ir(m, 12, [7], false)?
+    assert m12.contains("icmp ne i8 %edtg_0, 0") && m12.contains(cold_branch_prof(ColdEdge.Then))
+    // 2 plain + 2 owning -> compact switch over owning cases 2 and 3, default %eddn_0 (weight 10000).
+    let m22 = ed_drop_ir(m, 13, [8], false)?
+    assert m22.contains("switch i8 %edtg_0, label %eddn_0 [")
+    assert m22.contains("i8 2, label %edrp_0") && m22.contains("i8 3, label %edrp_0")
+    assert m22.contains("i32 10000, i32 1, i32 1")
+    // Nested owning array/tuple and recursive cell variants are all counted as owning.
+    let nest = ed_drop_ir(m, 20, [], false)?
+    assert nest.contains("icmp ne i8 %edtg_0, 0")
+    let rec = ed_drop_ir(m, 21, [], false)?
+    assert rec.contains("load ptr, ptr ") && rec.contains("align 8")
+    assert rec.contains("icmp ne ptr %edp_0, null") && rec.contains("br i1 %edwn_0, label %edrp_0, label %eddn_0")
+    assert rec.contains("call void @__blood_drop_") && !rec.contains("%edtp_")
+    // Niche-encoded Option<str> reuses the str capacity guard (one signed compare skips None, empty,
+    // SSO and borrowed); Option<NonNull> emits nothing.
+    let opt_str = ed_drop_ir(m, 14, [], false)?
+    assert opt_str.contains("icmp sle i64 %sdcap_0, 0") && opt_str.contains("\nsdfr_0:\n")
+    assert opt_str.contains("call void @__blood_drop_") && !opt_str.contains("%edtp_")
+    assert ed_drop_ir(m, 16, [], false)? == ""
+}
+
+test "MakeEnum skips 72 B memset on LargeAggregate while keeping WordPair and needs_zero slot/reg zeroing" {
+    let m = ed_module()
+    let memo = emit_memo(m)
+    // LargeAggregate Ok(f64) and Err(BigErr) emit zero memset.
+    let (c, fe) = ed_ctx(m, mut memo, [6, 0, 5], [false, false, false], [])
+    let ok_ir: str = ""
+    push_make_enum(mut ok_ir, mut fe, c, m, mut memo, 0, 1, 0, [1])?
+    assert !ok_ir.contains("llvm.memset") && ok_ir.contains("store i8 0, ptr %areg_0, align 1")
+    let err_ir: str = ""
+    push_make_enum(mut err_ir, mut fe, c, m, mut memo, 0, 1, 1, [2])?
+    assert !err_ir.contains("llvm.memset") && err_ir.contains("store i8 1, ptr %areg_0, align 1")
+    // WordPair (16 B) keeps its { i64, i64 } zeroinitializer.
+    let (cw, few) = ed_ctx(m, mut memo, [17, 1], [false, false], [])
+    let wp_ir: str = ""
+    push_make_enum(mut wp_ir, mut few, cw, m, mut memo, 0, 12, 0, [])?
+    assert wp_ir.contains("store { i64, i64 } zeroinitializer, ptr %areg_0, align 8")
+    // needs_zero on drop_reg still runs 72 B memset after the guarded drop.
+    let z_drop = ed_drop_ir(m, 6, [], true)?
+    assert z_drop.contains("eddn_0:\n  call void @llvm.memset.p0.i64(ptr nonnull align 8 %areg_0, i8 0, i64 72, i1 false)")
+    // Maybe-initialized Result<f64, BigErr> register in emit_fn_unit still zeroes in entry_alloca,
+    // and its MakeEnum does not emit a second 72 B memset.
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let z_rc = RcFlags { borrowed: false, needs_zero: true }
+    let eo = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+    let w = three_fn_wire(1, false)
+    let f64_ty = w.module.types.len().to_u32(); w.module.types.push(ty_scalar(BirScalar.F64))
+    let u64_ty = w.module.types.len().to_u32(); w.module.types.push(ty_scalar(BirScalar.U64))
+    let bool_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Bool)
+    let str_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Str)
+    let arr_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Array { elem: u64_ty, len: 5 })
+    let err_def = w.module.refs.len().to_u32(); w.module.refs.push(tlayout(0x8801))
+    let err_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Struct { def: err_def })
+    let res_def = w.module.refs.len().to_u32(); w.module.refs.push(tlayout(0x8802))
+    let res_ty = w.module.types.len().to_u32(); w.module.types.push(ty_enum(res_def))
+    w.module.structs.push(BirStructDef { def: err_def, fields: fields([("msg", str_ty), ("pad", arr_ty)]), field_ranges: [Option.None, Option.None] })
+    w.module.struct_order.push(err_def)
+    let res_enum = BirEnumDef { def: res_def, variants: [variant("Ok", fields([("v", f64_ty)]), no_ranges()), variant("Err", fields([("e", err_ty)]), no_ranges())], group: [] }
+    w.module.enums.push(res_enum)
+    w.module.enum_order.push(res_def)
+    let f = w.module.functions[2].function.clone()
+    f.params = [BirParam { name: "c", slot: 0, ty: bool_ty, convention: ParamConvention.Read }]
+    f.return_type = res_ty
+    f.slots = [BirSlot { id: 0, name: "c", ty: bool_ty, kind: BirSlotKind.ParamValue, ownership: BirSlotOwn.Lexical }]
+    f.reg_types = [bool_ty, f64_ty, res_ty, res_ty]
+    let p0 = BirPlace { root: 0, projections: [] }
+    f.blocks = [
+        quiet_block(0, [ir_probe_copy_load(0, p0), quiet_inst(BirOp.Const { dst: 1, value: BirLiteral.Scalar { scalar: BirScalar.F64, bits: 4607182418800017408 } })], BirTerminator.Branch { cond: 0, then_bb: 1, else_bb: 2, weights: Option<BirBranchWeights>.None }),
+        quiet_block(1, [quiet_inst(BirOp.MakeEnum { dst: 2, enum_hash: res_def, variant_idx: 0, fields: [1] })], BirTerminator.Return { value: 2, origin: Option<u32>.None }),
+        quiet_block(2, [quiet_inst(BirOp.MakeEnum { dst: 3, enum_hash: res_def, variant_idx: 0, fields: [1] })], BirTerminator.Return { value: 3, origin: Option<u32>.None }),
+    ]
+    let st: Vec<SlotState> = [SlotState.Init]
+    f.counted = Option<FnOwnership>.Some {
+        value: FnOwnership {
+            regs: [no_rc, no_rc, z_rc, no_rc],
+            slots: [no_rc],
+            blocks: [
+                BlockOwnership { dead_on_entry: [], entry: st.clone(), insts: [eo.clone(), eo.clone()] },
+                BlockOwnership { dead_on_entry: [], entry: st.clone(), insts: [eo.clone()] },
+                BlockOwnership { dead_on_entry: [2], entry: st.clone(), insts: [eo.clone()] },
+            ],
+        },
+    }
+    w.module.functions[2].function = f
+    let rt_clone = w.module.refs.len().to_u32(); w.module.refs.push(tcallee(0x8811))
+    let rt_free = w.module.refs.len().to_u32(); w.module.refs.push(tcallee(0x8812))
+    let rt_f = BirFunction {
+        def: rt_clone, always_inline: false, budget: Option<BirBudget>.None, overflow: Option<Overflow>.None,
+        params: [BirParam { name: "p", slot: 0, ty: u64_ty, convention: ParamConvention.Read }],
+        return_type: 0, slots: [BirSlot { id: 0, name: "p", ty: u64_ty, kind: BirSlotKind.ParamValue }],
+        reg_types: [0],
+        blocks: [quiet_block(0, [quiet_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })], BirTerminator.Return { value: 0, origin: Option<u32>.None })],
+        uses_arena: false, fails: Option<BirEnumDef>.None, wired: [], needs: [], call_caps: [],
+        counted: Option<FnOwnership>.Some(FnOwnership { regs: [no_rc], slots: [no_rc], blocks: [BlockOwnership { dead_on_entry: [], entry: [SlotState.Init], insts: [eo.clone()] }] }),
+    }
+    let rt_f2 = rt_f.clone(); rt_f2.def = rt_free
+    w.module.functions.push(BirFunctionEntry { def: rt_clone, function: rt_f })
+    w.module.functions.push(BirFunctionEntry { def: rt_free, function: rt_f2 })
+    w.module.runtime.push(BirName { def: rt_clone, name: "std.rt.str_clone_val" })
+    w.module.runtime.push(BirName { def: rt_free, name: "std.rt.str_free_val" })
+    let inp = fixture_with_runtime(fixture_unit_input(w, 2, StepCount.Off, false)?, w.module, ["std.rt.str_clone_val", "std.rt.str_free_val"])?
+    let ir = emit_fn_unit(inp)?
+    assert ed_entry_section(ir).contains("call void @llvm.memset.p0.i64(ptr nonnull align 8 %areg_2, i8 0, i64 72, i1 false)")
+    assert ir.split("call void @llvm.memset.p0.i64(ptr nonnull align 8").len() == 3
+}
+
+test "moving ExtractEnumField elides drop only when the entire variant is non-owning" {
+    let m = ed_module()
+    let memo = emit_memo(m)
+    // Result<f64, BigErr> Ok(f64): single_use_dead -> marked moved, post_kills emits nothing.
+    let op_ok = BirOp.ExtractEnumField { dst: 1, enum_hash: 1, variant_idx: 0, field_idx: 0, src: 0 }
+    let (c1, fe1) = ed_ctx(m, mut memo, [6, 0], [false, false], [0])
+    let out_ok: str = ""
+    push_enum_field(mut out_ok, mut fe1, c1, m, mut memo, 1, 1, 0, 0, 0)?
+    post_kills(mut out_ok, mut fe1, c1, m, mut memo, c1.ownership.blocks[0].insts[0], op_ok)?
+    assert !out_ok.contains("__blood_drop_") && !out_ok.contains("%edtp_")
+    // Same with needs_zero: still zeroes %areg_0 on mark_move without calling drop glue.
+    let (c1z, fe1z) = ed_ctx(m, mut memo, [6, 0], [true, false], [0])
+    let out_okz: str = ""
+    push_enum_field(mut out_okz, mut fe1z, c1z, m, mut memo, 1, 1, 0, 0, 0)?
+    post_kills(mut out_okz, mut fe1z, c1z, m, mut memo, c1z.ownership.blocks[0].insts[0], op_ok)?
+    assert !out_okz.contains("__blood_drop_") && out_okz.contains("llvm.memset.p0.i64(ptr nonnull align 8 %areg_0, i8 0, i64 72, i1 false)")
+    // Flip { Own(str), Plain(u64) } Plain(u64) (tag 1): non-owning -> drop elided.
+    let op_pl = BirOp.ExtractEnumField { dst: 1, enum_hash: 4, variant_idx: 1, field_idx: 0, src: 0 }
+    let (c2, fe2) = ed_ctx(m, mut memo, [9, 1], [false, false], [0])
+    let out_pl: str = ""
+    push_enum_field(mut out_pl, mut fe2, c2, m, mut memo, 1, 4, 1, 0, 0)?
+    post_kills(mut out_pl, mut fe2, c2, m, mut memo, c2.ownership.blocks[0].insts[0], op_pl)?
+    assert !out_pl.contains("__blood_drop_")
+    // Mix { Both(f64, str), Empty } extracting f64 (fi=0): sibling str owns -> NOT moved, drop kept!
+    let op_mx = BirOp.ExtractEnumField { dst: 1, enum_hash: 5, variant_idx: 0, field_idx: 0, src: 0 }
+    let (c3, fe3) = ed_ctx(m, mut memo, [10, 0], [false, false], [0])
+    let out_mx: str = ""
+    push_enum_field(mut out_mx, mut fe3, c3, m, mut memo, 1, 5, 0, 0, 0)?
+    post_kills(mut out_mx, mut fe3, c3, m, mut memo, c3.ownership.blocks[0].insts[0], op_mx)?
+    assert out_mx.contains("call void @__blood_drop_")
+    // Result<str, BigErr> Ok(str): owning field takes ownership and still emits no stale guard.
+    let (c4, fe4) = ed_ctx(m, mut memo, [7, 3], [false, false], [0])
+    let out_rs: str = ""
+    push_enum_field(mut out_rs, mut fe4, c4, m, mut memo, 1, 2, 0, 0, 0)?
+    assert out_rs.contains("llvm.memcpy.p0.p0.i64") && !out_rs.contains("__blood_retain_")
+}
+
+priv const ED_RUNTIME_C: str = "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\ntypedef struct { char *p; uint64_t len; uint64_t cap; } S;\ntypedef struct { S msg; uint64_t pad[5]; } BigErr;\ntypedef struct { uint8_t tag; BigErr err; } Res;\ntypedef struct { uint8_t tag; S s; } Flip;\nextern void drop_res(void *);\nextern void drop_flip(void *);\nextern void drop_opt(void *);\nextern void retain_res(void *);\nextern void retain_flip(void *);\nextern void retain_opt(void *);\nextern void make_res_ok(void *, double);\nstatic int allocs, frees, res_glue_calls, flip_glue_calls, opt_glue_calls;\nvoid c_free(S *s) { frees++; free(s->p); }\nvoid c_clone(S *s) { uint64_t cap = s->cap > 0 && s->cap <= (1ULL << 40) ? s->cap : 32; allocs++; char *q = malloc(cap); memcpy(q, s->p, s->len); s->p = q; s->cap = cap; }\nvoid c_res_glue(void) { res_glue_calls++; }\nvoid c_flip_glue(void) { flip_glue_calls++; }\nvoid c_opt_glue(void) { opt_glue_calls++; }\nstatic S mk_str(const char *lit) { size_t n = strlen(lit); char *q = malloc(32); memcpy(q, lit, n); allocs++; return (S){ q, n, 32 }; }\nint main(void) {\n  Res r; memset(&r, 0x5a, sizeof r);\n  make_res_ok(&r, 3.25);\n  if (r.tag != 0) return 1;\n  drop_res(&r);\n  if (res_glue_calls != 0 || frees != 0) return 2;\n  Res re; memset(&re, 0, sizeof re); re.tag = 1; re.err.msg = mk_str(\"boom-heap-string\");\n  drop_res(&re);\n  if (res_glue_calls != 1 || frees != allocs) return 3;\n  Flip fp; memset(&fp, 0x5a, sizeof fp); fp.tag = 1;\n  drop_flip(&fp);\n  if (flip_glue_calls != 0) return 4;\n  Flip fo; memset(&fo, 0, sizeof fo); fo.tag = 0; fo.s = mk_str(\"owned-tag-zero!\");\n  drop_flip(&fo);\n  if (flip_glue_calls != 1 || frees != allocs) return 5;\n  S on = { NULL, 0, 0xC000000000000000ULL };\n  drop_opt(&on);\n  S oe = { NULL, 0, 0 };\n  drop_opt(&oe);\n  S ob = { (char *)\"hi\", 2, 0xB000000000000000ULL };\n  drop_opt(&ob);\n  S osso; memset(&osso, 0, sizeof osso); memcpy(&osso, \"hi\", 2); osso.cap = 0x8200000000000000ULL;\n  drop_opt(&osso);\n  if (opt_glue_calls != 0 || frees != allocs) return 6;\n  S os = mk_str(\"niche-some-str!\");\n  drop_opt(&os);\n  if (opt_glue_calls != 1 || frees != allocs) return 7;\n  Res rok; memset(&rok, 0, sizeof rok); rok.tag = 0;\n  retain_res(&rok);\n  if (res_glue_calls != 1 || allocs != 3 || frees != 3) return 9;\n  Res rer; memset(&rer, 0, sizeof rer); rer.tag = 1; rer.err.msg = mk_str(\"retain-res-heap!\");\n  char *rer_old = rer.err.msg.p;\n  retain_res(&rer);\n  if (res_glue_calls != 2 || allocs != 5) return 10;\n  S rer_old_s = { rer_old, 0, 0 };\n  c_free(&rer_old_s);\n  c_free(&rer.err.msg);\n  Flip fplain; memset(&fplain, 0, sizeof fplain); fplain.tag = 1;\n  retain_flip(&fplain);\n  if (flip_glue_calls != 1 || allocs != 5 || frees != 5) return 11;\n  Flip fown; memset(&fown, 0, sizeof fown); fown.tag = 0; fown.s = mk_str(\"retain-flip-heap\");\n  char *fown_old = fown.s.p;\n  retain_flip(&fown);\n  if (flip_glue_calls != 2 || allocs != 7) return 12;\n  S fown_old_s = { fown_old, 0, 0 };\n  c_free(&fown_old_s);\n  c_free(&fown.s);\n  if (frees != 7) return 13;\n  S rn = { NULL, 0, 0xC000000000000000ULL };\n  retain_opt(&rn);\n  S re0 = { NULL, 0, 0 };\n  retain_opt(&re0);\n  S rsso; memset(&rsso, 0, sizeof rsso); memcpy(&rsso, \"hi\", 2); rsso.cap = 0x8200000000000000ULL;\n  retain_opt(&rsso);\n  if (opt_glue_calls != 1 || allocs != 7 || frees != 7) return 14;\n  S rbor = { (char *)\"hi\", 2, 0xB000000000000000ULL };\n  retain_opt(&rbor);\n  if (opt_glue_calls != 2 || allocs != 8) return 15;\n  c_free(&rbor);\n  S rheap = mk_str(\"retain-opt-heap!\");\n  char *rheap_old = rheap.p;\n  retain_opt(&rheap);\n  if (opt_glue_calls != 3 || allocs != 10) return 16;\n  S rheap_old_s = { rheap_old, 0, 0 };\n  c_free(&rheap_old_s);\n  c_free(&rheap);\n  if (frees != 10) return 17;\n  return allocs == 10 && frees == 10 ? 0 : 8;\n}\n"
+
+test "guarded drops execute zero glue calls on plain variants, free owning Err/Own/Some cleanly, and fold at clang -O3" {
+    let m = ed_module()
+    let memo = emit_memo(m)
+    let (cr, fer) = ed_ctx(m, mut memo, [6, 0], [false, false], [])
+    let dr_res: str = ""
+    drop_reg(mut dr_res, mut fer, cr, m, mut memo, 0)?
+    let mk_ok: str = ""
+    push_make_enum(mut mk_ok, mut fer, cr, m, mut memo, 0, 1, 0, [1])?
+    let res_tag = memo_glue_tag(m, memo, 0, 6)?
+    let (cf, fef) = ed_ctx(m, mut memo, [9], [false], [])
+    let dr_flip: str = ""
+    drop_reg(mut dr_flip, mut fef, cf, m, mut memo, 0)?
+    let flip_tag = memo_glue_tag(m, memo, 0, 9)?
+    let (co, feo) = ed_ctx(m, mut memo, [14], [false], [])
+    let dr_opt: str = ""
+    drop_reg(mut dr_opt, mut feo, co, m, mut memo, 0)?
+    let opt_tag = memo_glue_tag(m, memo, 0, 14)?
+    let (crr, ferr) = ed_ctx(m, mut memo, [6], [false], [])
+    let re_res: str = ""
+    glue_retain(mut re_res, mut ferr, crr, m, mut memo, 6, "%areg_0")?
+    let (cfr, fefr) = ed_ctx(m, mut memo, [9], [false], [])
+    let re_flip: str = ""
+    glue_retain(mut re_flip, mut fefr, cfr, m, mut memo, 9, "%areg_0")?
+    let (cor2, feor2) = ed_ctx(m, mut memo, [14], [false], [])
+    let re_opt: str = ""
+    glue_retain(mut re_opt, mut feor2, cor2, m, mut memo, 14, "%areg_0")?
+    let ir: str = ""
+    emit_struct_typedefs(mut ir, m, mut memo)
+    emit_enum_typedefs(mut ir, m, mut memo)
+    ir.push("declare void @c_clone(ptr)\ndeclare void @c_free(ptr)\ndeclare void @c_res_glue()\ndeclare void @c_flip_glue()\ndeclare void @c_opt_glue()\n")
+    let clone_sym = memo_fn_symbol(m, memo, 16)?
+    let free_sym = memo_fn_symbol(m, memo, 17)?
+    ir.push("define fastcc { i64, i64, i64 } $clone_sym(i64 %d, i64 %l, i64 %c) {\n  %q = alloca { i64, i64, i64 }, align 8\n  %v0 = insertvalue { i64, i64, i64 } poison, i64 %d, 0\n  %v1 = insertvalue { i64, i64, i64 } %v0, i64 %l, 1\n  %v2 = insertvalue { i64, i64, i64 } %v1, i64 %c, 2\n  store { i64, i64, i64 } %v2, ptr %q, align 8\n  call void @c_clone(ptr %q)\n  %r = load { i64, i64, i64 }, ptr %q, align 8\n  ret { i64, i64, i64 } %r\n}\ndefine fastcc i8 $free_sym(i64 %d, i64 %c) {\n  %q = alloca { i64, i64, i64 }, align 8\n  %v0 = insertvalue { i64, i64, i64 } poison, i64 %d, 0\n  %v1 = insertvalue { i64, i64, i64 } %v0, i64 0, 1\n  %v2 = insertvalue { i64, i64, i64 } %v1, i64 %c, 2\n  store { i64, i64, i64 } %v2, ptr %q, align 8\n  call void @c_free(ptr %q)\n  ret i8 0\n}\n")
+    let ids: Vec<u32> = Vec.new()
+    let id_r = intern_glue(mut ids, m, mut memo.abi, 6)
+    let id_f = intern_glue(mut ids, m, mut memo.abi, 9)
+    let id_o = intern_glue(mut ids, m, mut memo.abi, 14)
+    for i in 0..ids.len() { host_type_glue_ir(mut ir, m, mut memo, ids, i)? }
+    let r_sym = memo_glue_tag(m, memo, id_r, 6)?
+    let f_sym = memo_glue_tag(m, memo, id_f, 9)?
+    let o_sym = memo_glue_tag(m, memo, id_o, 14)?
+    ir.push("define void @__wrap_res(ptr nonnull %p) noinline #0 {\nentry:\n  call void @c_res_glue()\n  call void @__blood_drop_${r_sym}(ptr nonnull %p)\n  ret void\n}\n")
+    ir.push("define void @__wrap_flip(ptr nonnull %p) noinline #0 {\nentry:\n  call void @c_flip_glue()\n  call void @__blood_drop_${f_sym}(ptr nonnull %p)\n  ret void\n}\n")
+    ir.push("define void @__wrap_opt(ptr nonnull %p) noinline #0 {\nentry:\n  call void @c_opt_glue()\n  call void @__blood_drop_${o_sym}(ptr nonnull %p)\n  ret void\n}\n")
+    ir.push("define void @__wrap_retain_res(ptr nonnull %p) noinline #0 {\nentry:\n  call void @c_res_glue()\n  call void @__blood_retain_${r_sym}(ptr nonnull %p)\n  ret void\n}\n")
+    ir.push("define void @__wrap_retain_flip(ptr nonnull %p) noinline #0 {\nentry:\n  call void @c_flip_glue()\n  call void @__blood_retain_${f_sym}(ptr nonnull %p)\n  ret void\n}\n")
+    ir.push("define void @__wrap_retain_opt(ptr nonnull %p) noinline #0 {\nentry:\n  call void @c_opt_glue()\n  call void @__blood_retain_${o_sym}(ptr nonnull %p)\n  ret void\n}\n")
+    ir.push("define void @make_res_ok(ptr %areg_0, double %r_1) #0 {\nentry:\n${mk_ok}  ret void\n}\n")
+    let dr_res_call = dr_res.replace("@__blood_drop_${res_tag}(", "@__wrap_res(")
+    ir.push("define void @drop_res(ptr %areg_0) #0 {\nentry:\n${dr_res_call}  ret void\n}\n")
+    let dr_flip_call = dr_flip.replace("@__blood_drop_${flip_tag}(", "@__wrap_flip(")
+    ir.push("define void @drop_flip(ptr %areg_0) #0 {\nentry:\n${dr_flip_call}  ret void\n}\n")
+    let dr_opt_call = dr_opt.replace("@__blood_drop_${opt_tag}(", "@__wrap_opt(")
+    ir.push("define void @drop_opt(ptr %areg_0) #0 {\nentry:\n${dr_opt_call}  ret void\n}\n")
+    let re_res_call = re_res.replace("@__blood_retain_${res_tag}(", "@__wrap_retain_res(")
+    ir.push("define void @retain_res(ptr %areg_0) #0 {\nentry:\n${re_res_call}  ret void\n}\n")
+    let re_flip_call = re_flip.replace("@__blood_retain_${flip_tag}(", "@__wrap_retain_flip(")
+    ir.push("define void @retain_flip(ptr %areg_0) #0 {\nentry:\n${re_flip_call}  ret void\n}\n")
+    let re_opt_call = re_opt.replace("@__blood_retain_${opt_tag}(", "@__wrap_retain_opt(")
+    ir.push("define void @retain_opt(ptr %areg_0) #0 {\nentry:\n${re_opt_call}  ret void\n}\n")
+    ir.push("attributes #0 = { nounwind }\n")
+    // Separate opt IR checking that a switched Result<f64, BigErr> folds the guarded drop away on tag 0.
+    let (ck, fek) = ed_ctx(m, mut memo, [6], [false], [])
+    let dr_k: str = ""
+    drop_reg(mut dr_k, mut fek, ck, m, mut memo, 0)?
+    let opt_src: str = ""
+    emit_struct_typedefs(mut opt_src, m, mut memo)
+    emit_enum_typedefs(mut opt_src, m, mut memo)
+    opt_src.push("declare void @__blood_drop_ext(ptr nonnull)\n")
+    let dr_ext = dr_k.replace("@__blood_drop_${res_tag}(", "@__blood_drop_ext(")
+    opt_src.push("define i1 @drop_known_ok(ptr %areg_0) {\nentry:\n  %t = load i8, ptr %areg_0, align 1\n  %is_ok = icmp eq i8 %t, 0\n  br i1 %is_ok, label %ok, label %err\nok:\n${dr_ext}  ret i1 true\nerr:\n  ret i1 false\n}\n")
+    let dr_opt_ext = dr_opt.replace("@__blood_drop_${opt_tag}(", "@__blood_drop_ext(")
+    opt_src.push("define i1 @drop_known_opt_none() {\nentry:\n  %areg_0 = alloca { ptr, i64, i64 }, align 8\n  %on_p = getelementptr inbounds { ptr, i64, i64 }, ptr %areg_0, i32 0, i32 0\n  store ptr null, ptr %on_p, align 8\n  %on_l = getelementptr inbounds { ptr, i64, i64 }, ptr %areg_0, i32 0, i32 1\n  store i64 0, ptr %on_l, align 8\n  %on_c = getelementptr inbounds { ptr, i64, i64 }, ptr %areg_0, i32 0, i32 2\n  store i64 -4611686018427387904, ptr %on_c, align 8\n${dr_opt_ext}  ret i1 true\n}\n")
+    let (cor, feor) = ed_ctx(m, mut memo, [14], [false], [])
+    let dr_opt_ret: str = ""
+    glue_retain(mut dr_opt_ret, mut feor, cor, m, mut memo, 14, "%areg_0")?
+    let dr_opt_ret_ext = dr_opt_ret.replace("@__blood_retain_${opt_tag}(", "@__blood_drop_ext(")
+    opt_src.push("define i1 @retain_known_opt_none() {\nentry:\n  %areg_0 = alloca { ptr, i64, i64 }, align 8\n  %on_p = getelementptr inbounds { ptr, i64, i64 }, ptr %areg_0, i32 0, i32 0\n  store ptr null, ptr %on_p, align 8\n  %on_l = getelementptr inbounds { ptr, i64, i64 }, ptr %areg_0, i32 0, i32 1\n  store i64 0, ptr %on_l, align 8\n  %on_c = getelementptr inbounds { ptr, i64, i64 }, ptr %areg_0, i32 0, i32 2\n  store i64 -4611686018427387904, ptr %on_c, align 8\n${dr_opt_ret_ext}  ret i1 true\n}\n")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-enum-drop")?
+        defer { std.os.remove_all(dir) ?? () }
+        let opt_ll = ed_opt_ir(cc, dir, "ed_opt", opt_src)?
+        assert !opt_ll.contains("call void @__blood_drop_ext")
+        if std.os.target_os() != 2u8 {
+            shard_test_write("$dir/ed_rt.ll", ir)?
+            shard_test_write("$dir/ed_rt.c", ED_RUNTIME_C)?
+            assert ed_build_run(cc, dir, "ed_rt")?
+        }
+    }
+}
+
+test "BufTruncate and BufDropFrom over a buffer of Result<f64, BigErr> keep valid loop phis under guarded drops" {
+    let m = ed_module()
+    let buf_res = m.types.len().to_u32()
+    m.types.push(ty_buf(6))
+    m.refs.push(tcallee(0xc2))
+    let cow_def = (m.refs.len() - 1).to_u32()
+    m.runtime.push(BirName { def: cow_def, name: "std.rt.buf_cow_val" })
+    let memo = emit_memo(m)
+    let f = BirFunction { def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 1, slots: [BirSlot { id: 0, name: "b", ty: buf_res, kind: BirSlotKind.Local }], reg_types: [1], blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+    let fl = RcFlags { needs_zero: false, borrowed: false }
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [fl], regs: [fl], blocks: [] }, strings: static_strings() }
+    let fe = FnEmitter { frame: ValueFrame { slots: [SlotStorage.Ptr { name: "%slot_0" }], regs: ["%r_0"], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [SlotState.Init], moved: [], at: Option<InstPosition>.Some(InstPosition { block: 0, index: 0, origin: Option<u32>.None }) }
+    let place = BirPlace { root: 0, projections: [] }
+    let trunc_ir: str = ""
+    push_buf_resize(mut trunc_ir, mut fe, c, m, mut memo, BirOp.BufTruncate { place: place.clone(), len: 0 })?
+    let bt_allocas: str = ""
+    for a in take_entry_allocas(mut fe) { bt_allocas.push("  ${a.name} = alloca ${a.ty}, align ${a.align}\n") }
+    let drop_ir: str = ""
+    push_buf_resize(mut drop_ir, mut fe, c, m, mut memo, BirOp.BufDropFrom { place: place.clone(), start: 0 })?
+    let bdf_allocas: str = ""
+    for a in take_entry_allocas(mut fe) { bdf_allocas.push("  ${a.name} = alloca ${a.ty}, align ${a.align}\n") }
+    assert trunc_ir.contains("%bt_latch_") && trunc_ir.contains("edrp_")
+    assert drop_ir.contains("%bdf_latch_") && drop_ir.contains("edrp_")
+    let cow_sym = memo_fn_symbol(m, memo, cow_def)?
+    let cow_call = std.text.split_once(trunc_ir, " = call ptr ")?.after
+    let cow_site = std.text.split_once(cow_call, "(")?.before
+    let ir: str = ""
+    emit_struct_typedefs(mut ir, m, mut memo)
+    emit_enum_typedefs(mut ir, m, mut memo)
+    ir.push("declare fastcc ptr $cow_sym(i64, i64, i64, i64, i64, i64, i64)\ndeclare ptr $cow_site(ptr nonnull, i64, i64, ptr)\n")
+    for r in fe.traps.sites { if !ir.contains("${r.key} =") { ir.push("${r.key} = external constant i8\n") } }
+    for gi in 0..fe.glue.len() {
+        let gt = memo_glue_tag(m, memo, gi, fe.glue[gi])?
+        ir.push("declare void @__blood_drop_${gt}(ptr nonnull)\n")
+    }
+    ir.push("define void @bt(ptr %slot_0, i64 %r_0) {\nentry:\n${bt_allocas}${trunc_ir}  ret void\n}\n")
+    ir.push("define void @bdf(ptr %slot_0, i64 %r_0) {\nentry:\n${bdf_allocas}${drop_ir}  ret void\n}\n")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "ed_buf_latch", ir)?
+    }
+    // Under Dwarfd debug info, labels (edrp_, eddn_, bt_latch_, bdf_latch_) never receive !dbg attachments.
+    fe.debug = DebugInfo.Dwarfd { location: 7 }
+    let dbg_bt: str = ""
+    push_buf_resize(mut dbg_bt, mut fe, c, m, mut memo, BirOp.BufTruncate { place: place.clone(), len: 0 })?
+    assert !dbg_bt.contains(":, !dbg") && dbg_bt.contains("bt_latch_") && dbg_bt.contains("edrp_")
+    let (cs, fes) = ed_ctx(m, mut memo, [13], [false], [])
+    fes.debug = DebugInfo.Dwarfd { location: 7 }
+    let dbg_sw: str = ""
+    drop_reg(mut dbg_sw, mut fes, cs, m, mut memo, 0)?
+    assert !dbg_sw.contains(":, !dbg") && dbg_sw.contains("], !dbg !7\n")
+}
+
+test "moving resolves permuted block ids and rejects unknown blocks without panicking" {
+    let m = empty_module()
+    m.types = [ty_buf(1), ty_scalar(BirScalar.U8)]
+    let memo = emit_memo(m)
+    let no_rc = RcFlags { needs_zero: false, borrowed: false }
+    let blocks: Vec<BirBlock> = [
+        BirBlock { id: 1, label: "a", insts: Vec.new(), term: BirTerminator.Return { value: 0, origin: Option<u32>.None }, loop_origin: Option<u32>.None },
+        BirBlock { id: 0, label: "b", insts: Vec.new(), term: BirTerminator.Return { value: 0, origin: Option<u32>.None }, loop_origin: Option<u32>.None },
+    ]
+    let f = BirFunction { def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 0, slots: [], reg_types: [0], blocks, uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+    let empty_io = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+    let move_io = InstOwnership { dead_uses: [0], single_use_dead: [0], unused_def: Option<u32>.None, changes: [] }
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [], regs: [no_rc], blocks: [BlockOwnership { dead_on_entry: [], entry: [], insts: [empty_io] }, BlockOwnership { dead_on_entry: [], entry: [], insts: [move_io] }] }, strings: static_strings() }
+    let fe = FnEmitter { frame: ValueFrame { slots: [], regs: ["%r_0"], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [], moved: [], at: Option<InstPosition>.Some(InstPosition { block: 0, index: 0, origin: Option<u32>.None }) }
+    assert moving(fe, c, m, mut memo.abi, 0)
+    fe.at = Option<InstPosition>.Some(InstPosition { block: 1, index: 0, origin: Option<u32>.None })
+    assert !moving(fe, c, m, mut memo.abi, 0)
+    fe.at = Option<InstPosition>.Some(InstPosition { block: 99, index: 0, origin: Option<u32>.None })
+    assert !moving(fe, c, m, mut memo.abi, 0)
+}
+
+test "payload-niche enum guards cover buf, non-top, wrapping, and multi-unit niches and leave owning shared-niche variants direct" {
+    let m = ed_module()
+    // Option<buf<u64>>: topping capacity niche at offset 16 (CAP_LIMIT).
+    let ty_buf_u64 = m.types.len().to_u32()
+    m.types.push(ty_buf(1))
+    let def_opt_buf = m.refs.len().to_u32()
+    m.refs.push(tlayout(201))
+    m.enums.push(BirEnumDef { def: def_opt_buf, variants: [variant("None", [], no_ranges()), variant("Some", fields([("v", ty_buf_u64)]), no_ranges())], group: [] })
+    m.enum_order.push(def_opt_buf)
+    let ty_opt_buf = m.types.len().to_u32()
+    m.types.push(ty_enum(def_opt_buf))
+    // Option<Struct { nz: NonZeroU64, s: str }>: non-topping single-unit niche shape (first 0, unit 1, offset 0).
+    let def_nz_payload = m.refs.len().to_u32()
+    m.refs.push(tlayout(202))
+    m.structs.push(BirStructDef { def: def_nz_payload, fields: fields([("nz", 15u32), ("s", 3u32)]), field_ranges: no_ranges() })
+    m.struct_order.push(def_nz_payload)
+    let ty_nz_payload = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Struct { def: def_nz_payload })
+    let def_opt_nz = m.refs.len().to_u32()
+    m.refs.push(tlayout(203))
+    m.enums.push(BirEnumDef { def: def_opt_nz, variants: [variant("None", [], no_ranges()), variant("Some", fields([("v", ty_nz_payload)]), no_ranges())], group: [] })
+    m.enum_order.push(def_opt_nz)
+    let ty_opt_nz = m.types.len().to_u32()
+    m.types.push(ty_enum(def_opt_nz))
+    // TriNiche (A | B | C(Struct { r: u64 in 2..=MAX, s: str })): non-topping 2-unit niche shape.
+    let def_tri_payload = m.refs.len().to_u32()
+    m.refs.push(tlayout(204))
+    m.structs.push(BirStructDef { def: def_tri_payload, fields: fields([("r", 1u32), ("s", 3u32)]), field_ranges: [Option.Some(WrappingRange { start: 2u64, end: std.r#u64.MAX }), Option.None] })
+    m.struct_order.push(def_tri_payload)
+    let ty_tri_payload = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Struct { def: def_tri_payload })
+    let def_tri = m.refs.len().to_u32()
+    m.refs.push(tlayout(205))
+    m.enums.push(BirEnumDef { def: def_tri, variants: [variant("A", [], no_ranges()), variant("B", [], no_ranges()), variant("C", fields([("v", ty_tri_payload)]), no_ranges())], group: [] })
+    m.enum_order.push(def_tri)
+    let ty_tri = m.types.len().to_u32()
+    m.types.push(ty_enum(def_tri))
+    // SharedOwnNiche (Own(str) | Other(RecNode)): fits str's shared niche, but RecNode owns too.
+    let def_shared = m.refs.len().to_u32()
+    m.refs.push(tlayout(206))
+    m.enums.push(BirEnumDef { def: def_shared, variants: [variant("Own", fields([("s", 3u32)]), no_ranges()), variant("Other", fields([("r", 21u32)]), no_ranges())], group: [] })
+    m.enum_order.push(def_shared)
+    let ty_shared = m.types.len().to_u32()
+    m.types.push(ty_enum(def_shared))
+
+    let opt_buf = ed_drop_ir(m, ty_opt_buf, [], false)?
+    assert opt_buf.contains("icmp ult i64 %ednw_0, 281474976710656")
+    assert opt_buf.contains("getelementptr inbounds i8, ptr %areg_0, i64 16")
+    assert opt_buf.contains("load i64, ptr %ednp_0, align 8")
+    assert opt_buf.contains("edrp_0:") && opt_buf.contains("eddn_0:") && !opt_buf.contains("%edtp_")
+
+    let memo = emit_memo(m)
+    let niche_nz = NicheEncoding { dataful_variant: 1u32, scalar: BirScalar.U64, first: 0u64, unit_count: 1u32, offset: 0u64 }
+    let layout_nz = EnumLayout { tag: BirScalar.U64, tag_size: 8, payload_offset: 0, payload_size: 32, payload_align: 8, total: TypeLayout { size: 32, align: 8 }, encoding: EnumEncoding.Niche { niche: niche_nz } }
+    let (_, fe_nz) = ed_ctx(m, mut memo, [ty_opt_nz], [false], [])
+    let nz_ir: str = ""
+    assert emit_guarded_niche_glue_if_eligible(mut nz_ir, mut fe_nz, m, mut memo, def_opt_nz, layout_nz, niche_nz, "tnz", "%areg_0", GlueOp.Drop)
+    assert nz_ir.contains("icmp ne i64 %ednw_0, 0") && nz_ir.contains("edrp_0:")
+    let (_, fe_nz_ret) = ed_ctx(m, mut memo, [ty_opt_nz], [false], [])
+    let nz_ret: str = ""
+    assert emit_guarded_niche_glue_if_eligible(mut nz_ret, mut fe_nz_ret, m, mut memo, def_opt_nz, layout_nz, niche_nz, "tnz", "%areg_0", GlueOp.Retain)
+    assert nz_ret.contains("icmp ne i64 %ednw_0, 0") && nz_ret.contains("errp_0:") && nz_ret.contains("call void @__blood_retain_") && nz_ret.contains("erdn_0:")
+
+    let niche_tri = NicheEncoding { dataful_variant: 2u32, scalar: BirScalar.U64, first: 0u64, unit_count: 2u32, offset: 0u64 }
+    let layout_tri = EnumLayout { tag: BirScalar.U64, tag_size: 8, payload_offset: 0, payload_size: 32, payload_align: 8, total: TypeLayout { size: 32, align: 8 }, encoding: EnumEncoding.Niche { niche: niche_tri } }
+    let (_, fe_tri) = ed_ctx(m, mut memo, [ty_tri], [false], [])
+    let tri_ir: str = ""
+    assert emit_guarded_niche_glue_if_eligible(mut tri_ir, mut fe_tri, m, mut memo, def_tri, layout_tri, niche_tri, "ttri", "%areg_0", GlueOp.Drop)
+    assert tri_ir.contains("sub i64 %ednw_0, 0") && tri_ir.contains("icmp uge i64 %ednk_0, 2") && tri_ir.contains("edrp_0:")
+    let (_, fe_tri_ret) = ed_ctx(m, mut memo, [ty_tri], [false], [])
+    let tri_ret: str = ""
+    assert emit_guarded_niche_glue_if_eligible(mut tri_ret, mut fe_tri_ret, m, mut memo, def_tri, layout_tri, niche_tri, "ttri", "%areg_0", GlueOp.Retain)
+    assert tri_ret.contains("sub i64 %ednw_0, 0") && tri_ret.contains("icmp uge i64 %ednk_0, 2") && tri_ret.contains("errp_0:") && tri_ret.contains("call void @__blood_retain_")
+
+    // Wrapping non-zero-first U8 niche: RangedD has a synthetic 2-field layout (wrapper_niche
+    // rejects multi-field structs, so this and the nz/tri fixtures exercise only the `tops ==
+    // false` inline guard IR formatting). Its u8 field is 1..=253 (niche 254, 255, 0), so
+    // first + unit_count wraps past 256 and niche_run_tops is false.
+    let def_wrap_payload = m.refs.len().to_u32()
+    m.refs.push(tlayout(207))
+    m.structs.push(BirStructDef { def: def_wrap_payload, fields: fields([("r", 2u32), ("s", 3u32)]), field_ranges: [Option.Some(WrappingRange { start: 1u64, end: 253u64 }), Option.None] })
+    m.struct_order.push(def_wrap_payload)
+    let ty_wrap_payload = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Struct { def: def_wrap_payload })
+    let def_wrap = m.refs.len().to_u32()
+    m.refs.push(tlayout(208))
+    m.enums.push(BirEnumDef { def: def_wrap, variants: [variant("A", [], no_ranges()), variant("B", [], no_ranges()), variant("C", [], no_ranges()), variant("D", fields([("v", ty_wrap_payload)]), no_ranges())], group: [] })
+    m.enum_order.push(def_wrap)
+    let ty_wrap = m.types.len().to_u32()
+    m.types.push(ty_enum(def_wrap))
+    let wrap_memo = emit_memo(m)
+    let niche_wrap = NicheEncoding { dataful_variant: 3u32, scalar: BirScalar.U8, first: 254u64, unit_count: 3u32, offset: 0u64 }
+    let layout_wrap = EnumLayout { tag: BirScalar.U8, tag_size: 1, payload_offset: 0, payload_size: 32, payload_align: 8, total: TypeLayout { size: 32, align: 8 }, encoding: EnumEncoding.Niche { niche: niche_wrap } }
+    let (_, fe_wrap) = ed_ctx(m, mut wrap_memo, [ty_wrap], [false], [])
+    let wrap_ir: str = ""
+    assert emit_guarded_niche_glue_if_eligible(mut wrap_ir, mut fe_wrap, m, mut wrap_memo, def_wrap, layout_wrap, niche_wrap, "twrap", "%areg_0", GlueOp.Drop)
+    assert wrap_ir.contains("load i8, ptr %ednp_0, align 1")
+    assert wrap_ir.contains("sub i8 %ednw_0, 254")
+    assert wrap_ir.contains("icmp uge i8 %ednk_0, 3")
+    assert wrap_ir.contains("edrp_0:")
+    let (_, fe_wrap_ret) = ed_ctx(m, mut wrap_memo, [ty_wrap], [false], [])
+    let wrap_ret: str = ""
+    assert emit_guarded_niche_glue_if_eligible(mut wrap_ret, mut fe_wrap_ret, m, mut wrap_memo, def_wrap, layout_wrap, niche_wrap, "twrap", "%areg_0", GlueOp.Retain)
+    assert wrap_ret.contains("load i8, ptr %ednp_0, align 1")
+    assert wrap_ret.contains("sub i8 %ednw_0, 254")
+    assert wrap_ret.contains("icmp uge i8 %ednk_0, 3")
+    assert wrap_ret.contains("errp_0:") && wrap_ret.contains("call void @__blood_retain_") && wrap_ret.contains("erdn_0:")
+
+    let shared_memo = emit_memo(m)
+    let shared_layout = enum_layout(m, mut shared_memo.abi, def_shared) ?? no_enum_layout()
+    assert niche_in_payload(shared_layout)
+    let shared_ir = ed_drop_ir(m, ty_shared, [], false)?
+    assert !shared_ir.contains("sdfr_") && !shared_ir.contains("edrp_") && shared_ir.contains("call void @__blood_drop_")
+}
+
+test "niche_run_tops rejects a single-field scalar ranged wrapping niche while type_niche reports it" {
+    let m = ed_module()
+    let def_scalar = m.refs.len().to_u32()
+    m.refs.push(tlayout(210))
+    m.enums.push(BirEnumDef { def: def_scalar, variants: [variant("A", [], no_ranges()), variant("B", [], no_ranges()), variant("C", [], no_ranges()), variant("D", fields([("v", 2u32)]), one_range(1, 253))], group: [] })
+    m.enum_order.push(def_scalar)
+    let memo = emit_memo(m)
+    let e_scalar = m.enums[m.enums.len() - 1]
+    let layout = enum_layout(m, mut memo.abi, def_scalar) ?? no_enum_layout()
+    let EnumEncoding.Niche { niche } = layout.encoding else { assert false; return }
+    assert niche.scalar is BirScalar.U8 && niche.first == 254u64 && niche.unit_count == 3u32 && niche.offset == 0u64
+    let Option.Some(ranged) = type_niche(m, mut memo.abi, 2u32, Option.Some(WrappingRange { start: 1u64, end: 253u64 })) else { assert false; return }
+    assert ranged.scalar is BirScalar.U8 && ranged.first == 254u64 && ranged.count == 3u64 && ranged.offset == 0u64
+    assert !niche_run_tops(m, mut memo.abi, e_scalar, layout)
+}
+
+test "NullablePtr enum IR preserves ptr provenance on B64 and B32" {
+    let m = empty_module()
+    m.refs = [tlayout(500 + i) for i in 0..6]
+    // 0: u64, 1: u8, 2: view u64, 3: Wrap { v: view u64 }, 4: Option<view u64>,
+    // 5: Option<Wrap>, 6: Flip { Some(view u64), Empty }, 7: Only { One(view u64) },
+    // 8: Option<Only>, 9: view Option<view u64>.
+    m.types = [
+        ty_scalar(BirScalar.U64),
+        ty_scalar(BirScalar.U8),
+        BirTypeNode.View { elem: 0u32 },
+        BirTypeNode.Struct { def: 0u32 },
+        ty_enum(1u32),
+        ty_enum(2u32),
+        ty_enum(3u32),
+        ty_enum(4u32),
+        ty_enum(5u32),
+        BirTypeNode.View { elem: 4u32 },
+    ]
+    let f_v: Vec<BirField> = [BirField { name: "v", ty: 2u32, align: 0u32 }]
+    let f_w: Vec<BirField> = [BirField { name: "v", ty: 3u32, align: 0u32 }]
+    let f_o: Vec<BirField> = [BirField { name: "v", ty: 7u32, align: 0u32 }]
+    let u_v = BirVariantDef { name: "None", fields: [], field_ranges: [] }
+    m.structs = [BirStructDef { def: 0u32, fields: f_v.clone(), field_ranges: [] }]
+    m.struct_order = [0u32]
+    m.enums = [
+        BirEnumDef {
+            def: 1u32, group: [],
+            variants: [
+                u_v.clone(),
+                BirVariantDef { name: "Some", fields: f_v.clone(), field_ranges: [] },
+            ],
+        },
+        BirEnumDef {
+            def: 2u32, group: [],
+            variants: [u_v.clone(), BirVariantDef { name: "Some", fields: f_w, field_ranges: [] }],
+        },
+        BirEnumDef {
+            def: 3u32, group: [],
+            variants: [
+                BirVariantDef { name: "Some", fields: f_v.clone(), field_ranges: [] },
+                BirVariantDef { name: "Empty", fields: [], field_ranges: [] },
+            ],
+        },
+        BirEnumDef {
+            def: 4u32, group: [],
+            variants: [BirVariantDef { name: "One", fields: f_v, field_ranges: [] }],
+        },
+        BirEnumDef {
+            def: 5u32, group: [],
+            variants: [u_v, BirVariantDef { name: "Some", fields: f_o, field_ranges: [] }],
+        },
+    ]
+    m.enum_order = [1u32, 2u32, 3u32, 4u32, 5u32]
+    let regs: Vec<u32> = [4u32, 2u32, 3u32, 5u32, 6u32, 7u32, 8u32, 9u32, 1u32]
+    let zeros: Vec<bool> = Vec.filled(regs.len(), false)
+    for pw in [PtrWidth.B64, PtrWidth.B32] {
+        let pb = ptr_bytes(pw)
+        let memo = emit_memo_at(m, pw)
+        let (c, fe) = ed_ctx(m, mut memo, regs, zeros, [])
+        c.f.slots = [BirSlot { id: 0u32, name: "s", ty: 4u32, kind: BirSlotKind.Local }]
+        fe.frame.slots = [SlotStorage.Ptr { name: "%slot_0" }]
+        let ret_sig = render_ret_signature(m, 4u32, return_abi(m, mut memo.abi, 4u32))
+        assert ret_sig == "noundef ptr"
+        let mv_pa = param_abi(m, mut memo.abi, 4u32, ParamConvention.Move)
+        let mv_sig = render_param_aliased(mv_pa, AbiSite.Signature, PtrAlias.Shared, PtrEscape.May)
+        assert mv_sig == "ptr noundef"
+
+        let mk: str = ""
+        push_make_enum(mut mk, mut fe, c, m, mut memo, 0u32, 1u32, 0u32, [])?
+        push_make_enum(mut mk, mut fe, c, m, mut memo, 0u32, 1u32, 1u32, [1u32])?
+        push_make_enum(mut mk, mut fe, c, m, mut memo, 3u32, 2u32, 1u32, [2u32])?
+        push_make_enum(mut mk, mut fe, c, m, mut memo, 6u32, 5u32, 1u32, [5u32])?
+        assert mk.contains("%r_0 = select i1 true, ptr null, ptr null")
+        assert mk.contains("%r_0 = select i1 true, ptr %r_1, ptr %r_1")
+        assert mk.contains("= load ptr, ptr %areg_2, align $pb")
+        assert mk.contains("%r_6 = select i1 true, ptr %r_5, ptr %r_5")
+
+        let tg_dir: str = ""
+        push_enum_tag(mut tg_dir, mut fe, c, m, mut memo, 8u32, 1u32, 0u32)?
+        assert !tg_dir.contains("load ") && tg_dir.contains("icmp eq ptr %r_0, null")
+        assert tg_dir.contains(", i8 0, i8 1")
+
+        let tg_view: str = ""
+        push_enum_tag(mut tg_view, mut fe, c, m, mut memo, 8u32, 1u32, 7u32)?
+        assert tg_view.contains("= load ptr, ptr %r_7, align $pb")
+        assert tg_view.contains("icmp eq ptr %ncp_")
+
+        let tg_flip: str = ""
+        push_enum_tag(mut tg_flip, mut fe, c, m, mut memo, 8u32, 3u32, 4u32)?
+        assert tg_flip.contains("icmp eq ptr %r_4, null") && tg_flip.contains(", i8 1, i8 0")
+
+        let tg_only: str = ""
+        push_enum_tag(mut tg_only, mut fe, c, m, mut memo, 8u32, 4u32, 5u32)?
+        assert !tg_only.contains("load ") && !tg_only.contains("icmp ")
+        assert tg_only.contains("%r_8 = select i1 true, i8 0, i8 0")
+
+        let tg_rec: str = ""
+        let pctx = PlaceCtx { c, m }
+        let pl = BirPlace { root: 0u32, projections: [] }
+        push_read_rec_tag(mut tg_rec, mut fe, pctx, mut memo, 8u32, 1u32, pl)?
+        assert tg_rec.contains("= load ptr, ptr %slot_0, align $pb")
+        assert tg_rec.contains("icmp eq ptr %ncp_")
+
+        let ex: str = ""
+        push_enum_field(mut ex, mut fe, c, m, mut memo, 1u32, 1u32, 1u32, 0u64, 0u32)?
+        push_enum_field(mut ex, mut fe, c, m, mut memo, 2u32, 2u32, 1u32, 0u64, 3u32)?
+        assert ex.contains("%r_1 = select i1 true, ptr %r_0, ptr %r_0")
+        assert ex.contains("store ptr %r_3, ptr %areg_2, align $pb")
+
+        let ex_view: str = ""
+        push_enum_field(mut ex_view, mut fe, c, m, mut memo, 1u32, 1u32, 1u32, 0u64, 7u32)?
+        assert ex_view.contains("= load ptr, ptr %r_7, align $pb")
+        assert ex_view.contains("%r_1 = select i1 true, ptr %evp_")
+        assert !ex_view.contains("select i1 true, ptr %r_7")
+
+        let ld: str = ""
+        push_load(mut ld, fe, c, m, mut memo, 0u32, "%slot_0")?
+        assert ld.contains("%r_0 = load ptr, ptr %slot_0, align $pb") && !ld.contains("!nonnull")
+
+        let all = "$mk$tg_dir$tg_view$tg_flip$tg_only$tg_rec$ex$ex_view$ld"
+        assert !all.contains("ptrtoint") && !all.contains("inttoptr")
+    }
+}
+
+test "enum retain guard skips plain, cell-null, and payload-niche values while preserving borrowed str and owning shared niches" {
+    let m = ed_module()
+    let ty_buf_u64 = m.types.len().to_u32()
+    m.types.push(ty_buf(1))
+    let def_opt_buf = m.refs.len().to_u32()
+    m.refs.push(tlayout(201))
+    m.enums.push(BirEnumDef { def: def_opt_buf, variants: [variant("None", [], no_ranges()), variant("Some", fields([("v", ty_buf_u64)]), no_ranges())], group: [] })
+    m.enum_order.push(def_opt_buf)
+    let ty_opt_buf = m.types.len().to_u32()
+    m.types.push(ty_enum(def_opt_buf))
+    let def_shared = m.refs.len().to_u32()
+    m.refs.push(tlayout(202))
+    m.enums.push(BirEnumDef { def: def_shared, variants: [variant("Own", fields([("s", 3u32)]), no_ranges()), variant("Other", fields([("r", 21u32)]), no_ranges())], group: [] })
+    m.enum_order.push(def_shared)
+    let ty_shared = m.types.len().to_u32()
+    m.types.push(ty_enum(def_shared))
+    let r_res = ed_retain_ir(m, 6, [1])?
+    assert r_res.contains("icmp eq i8 %edtg_0, 1") && r_res.contains("errp_0:") && r_res.contains("call void @__blood_retain_") && r_res.contains("erdn_0:") && r_res.contains(cold_branch_prof(ColdEdge.Then))
+    let r_both = ed_retain_ir(m, 7, [])?
+    assert !r_both.contains("%edtp_") && r_both.contains("call void @__blood_retain_")
+    let r_rec = ed_retain_ir(m, 21, [])?
+    assert r_rec.contains("icmp ne ptr %edp_0, null") && r_rec.contains("errp_0:") && r_rec.contains("call void @__blood_retain_")
+    let r_opt = ed_retain_ir(m, 14, [])?
+    assert r_opt.contains("icmp sgt i64 %srcap_0, 0")
+    assert r_opt.contains("icmp eq i64 %srcap_0, ${str_cap_borrowed_word()}")
+    assert r_opt.contains("srcl_0:") && r_opt.contains("call void @__blood_retain_") && r_opt.contains("srdn_0:")
+    let r_opt_buf = ed_retain_ir(m, ty_opt_buf, [])?
+    assert r_opt_buf.contains("icmp ult i64 %ednw_0, 281474976710656") && r_opt_buf.contains("errp_0:") && r_opt_buf.contains("call void @__blood_retain_")
+    let r_shared = ed_retain_ir(m, ty_shared, [])?
+    assert !r_shared.contains("srcl_") && !r_shared.contains("errp_") && r_shared.contains("call void @__blood_retain_")
+    let r_m12 = ed_retain_ir(m, 12, [7])?
+    assert r_m12.contains("icmp ne i8 %edtg_0, 0") && r_m12.contains("errp_0:") && r_m12.contains("erdn_0:") && r_m12.contains("call void @__blood_retain_") && r_m12.contains(cold_branch_prof(ColdEdge.Then))
+    let r_m22 = ed_retain_ir(m, 13, [8])?
+    assert r_m22.contains("switch i8 %edtg_0, label %erdn_0 [") && r_m22.contains("i8 2, label %errp_0") && r_m22.contains("i8 3, label %errp_0") && r_m22.contains("i32 10000, i32 1, i32 1") && r_m22.contains("call void @__blood_retain_")
+    let r_flip_niche = ed_retain_ir(m, 22, [])?
+    assert r_flip_niche.contains("icmp sgt i64 %srcap_0, 0")
+    assert r_flip_niche.contains("icmp eq i64 %srcap_0, ${str_cap_borrowed_word()}")
+    assert r_flip_niche.contains("srcl_0:") && r_flip_niche.contains("call void @__blood_retain_") && r_flip_niche.contains("srdn_0:") && !r_flip_niche.contains("%edtp_")
+}

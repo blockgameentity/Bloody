@@ -1,0 +1,290 @@
+/// Reachability scan rejecting non-deterministic intrinsics (`BufPushWithinCap`, `CpuHas`,
+/// `VolatileLoad`, `VolatileStore`) before compile-time `const` evaluation and `@derive` execution
+/// on the BIR VM.
+namespace blood.comptime
+
+/// Refusal text for a non-deterministic intrinsic disallowed at compile time.
+priv fn nondet_op(op: compiler.BirOp) -> Option<str> {
+    match op {
+        .BufPushWithinCap => .Some("op BufPushWithinCap: capacity-dependent push is not deterministic at comptime"),
+        .CpuHas => .Some("op CpuHas: runtime CPU feature probe is not deterministic at comptime"),
+        // The compiler's address space holds no device registers.
+        .VolatileLoad | .VolatileStore => .Some("op ${compiler.bir_op_name(op)}: device memory is not reachable at comptime"),
+        _ => .None,
+    }
+}
+
+/// Runtime helper names scanned as extra `@derive` roots (`emitter_helper_defs`) to preserve the
+/// previous VM rejection behavior, derived from `blood.link.RT_HELPERS` via an exhaustive `RtNeed`
+/// match so new needs stay explicit.
+priv fn is_emitter_helper_root(name: str) -> bool {
+    let .Some(need) = blood.link.rt_need_of(name) else { return false }
+    match need {
+        .Arena | .AllocExact | .BoxAlloc | .BufGlue | .Grow | .Regrow | .StrGlue | .Append | .Equal
+        | .Slice | .Join | .Char | .CopyBytes | .Utf8 | .CellGlue | .RtFree => true,
+        .Args | .Clock | .WallClock | .Flush | .RtAlloc
+        | .PrintF64 | .PrintI64 | .PrintU64 | .PrintStr => false,
+    }
+}
+
+/// The defs of `m.runtime` rows matched by `is_emitter_helper_root`, scanned only on the `@derive`
+/// path (`derive_nondet_fault`, not `const_nondet_fault`) to preserve prior VM rejection behavior.
+priv fn emitter_helper_defs(m: compiler.BirModule) -> Vec<u32> {
+    [r.def for r in m.runtime if is_emitter_helper_root(r.name)]
+}
+
+priv fn collect_operands(
+    operands: Vec<compiler.OpOperand>,
+    mut callees: Vec<u32>,
+    mut consts: Vec<u32>,
+) {
+    for o in operands {
+        match o {
+            .Callee(id) => callees.push(id),
+            .Const(id) => consts.push(id),
+            .Type | .Layout | .Quote => (),
+        }
+    }
+}
+
+/// Every callee def and const def `f` names: `wired`, `call_muts`, every instruction `BirOp`
+/// (including `Call`, `MakeFn`, `MakeStackFn`, `CCallback.target`, `LoadConstDef`, and
+/// `BirBufRead.Const`), and every terminator `BirTerminator`.
+priv fn push_function_refs(
+    f: compiler.BirFunction,
+    mut scratch: Vec<compiler.OpOperand>,
+    mut callees: Vec<u32>,
+    mut consts: Vec<u32>,
+) {
+    for w in f.wired { callees.push(w.wired.callee) }
+    for cm in f.call_muts { callees.push(cm.callee) }
+    for blk in f.blocks {
+        for inst in blk.insts {
+            compiler.bir_op_operands(inst.op, mut scratch)
+            collect_operands(scratch, mut callees, mut consts)
+        }
+        scratch.truncate(0)
+        compiler.BirIds.push_operands(blk.term, mut scratch)
+        collect_operands(scratch, mut callees, mut consts)
+    }
+}
+
+priv enum FunctionIndex {
+    Unbuilt
+    Unique(Map<u32, u64>)
+    Duplicate { head: Map<u32, u64>, next: Vec<u64> }
+}
+
+/// Index `fns` rows by `def`, falling back to an intrusive ascending `(head, next)` chain when any
+/// `def` is duplicated so every matching row is visited without per-def `Vec` allocations.
+priv fn FunctionIndex.build(fns: Vec<compiler.BirFunctionEntry>) -> FunctionIndex {
+    let n = fns.len()
+    let by_def = Map.with_capacity<u32, u64>(n)
+    let has_dup = false
+    for i in 0..n {
+        let d = fns[i].def
+        if by_def.lookup(d) is .None {
+            by_def.insert(d, i)
+        } else {
+            has_dup = true
+            break
+        }
+    }
+    if !has_dup { return .Unique(by_def) }
+    let head = Map.with_capacity<u32, u64>(n)
+    let next = Vec.filled(n, std.u64.MAX)
+    for rev in 0..n {
+        let i = n - 1 - rev
+        let d = fns[i].def
+        if head.lookup(d) is .Some(prev) { next[i] = prev }
+        head.insert(d, i)
+    }
+    .Duplicate { head, next }
+}
+
+priv fn FunctionIndex.enqueue(idx: FunctionIndex, fn_count: u64, def: u32, mut work: std.Worklist) {
+    match idx {
+        .Unbuilt => (),
+        .Unique(by_def) => {
+            if by_def.lookup(def) is .Some(i) && i < fn_count {
+                let _ = work.push(i)
+            }
+        },
+        .Duplicate { head, next } => {
+            let scan = head.lookup(def) ?? std.u64.MAX
+            while scan < fn_count {
+                let _ = work.push(scan)
+                scan = next[scan]
+            }
+        },
+    }
+}
+
+priv struct ConstIndex {
+    priv head: Map<u32, u64>
+    priv next: Vec<u64>
+}
+
+/// Index unbaked `consts` rows (non-empty initializer, with `baked`, `value`, and `blob` all
+/// `None`) by `def` in ascending row order via an intrusive `(head, next)` chain so duplicate
+/// const `def` rows are all visited without per-def `Vec` allocations or quadratic scans.
+priv fn ConstIndex.build(consts: Vec<compiler.BirConstDef>) -> ConstIndex {
+    let n = consts.len()
+    let head = Map.new<u32, u64>()
+    let next = Vec.filled(n, std.u64.MAX)
+    for rev in 0..n {
+        let i = n - 1 - rev
+        let c = consts[i]
+        if c.init_fn.blocks.len() == 0 { continue }
+        if !(c.baked is .None) || !(c.value is .None) || !(c.blob is .None) { continue }
+        if head.lookup(c.def) is .Some(prev) { next[i] = prev }
+        head.insert(c.def, i)
+    }
+    ConstIndex { head, next }
+}
+
+priv fn ConstIndex.enqueue_unbaked(
+    idx: ConstIndex,
+    const_count: u64,
+    consts: Vec<u32>,
+    mut const_work: std.Worklist,
+) {
+    for cd in consts {
+        let scan_i = idx.head.lookup(cd) ?? std.u64.MAX
+        while scan_i < const_count {
+            let _ = const_work.push(scan_i)
+            scan_i = idx.next[scan_i]
+        }
+    }
+}
+
+priv fn scan_function(
+    f: compiler.BirFunction,
+    mut scratch: Vec<compiler.OpOperand>,
+    mut callees: Vec<u32>,
+    mut consts: Vec<u32>,
+) -> Option<str> {
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if nondet_op(inst.op) is .Some(why) { return .Some(why) }
+        }
+    }
+    callees.truncate(0)
+    consts.truncate(0)
+    push_function_refs(f, mut scratch, mut callees, mut consts)
+    .None
+}
+
+priv struct NondetScan {
+    priv fn_index: FunctionIndex = .Unbuilt
+    priv fn_work: std.Worklist = std.Worklist.new()
+    priv const_index: Option<ConstIndex> = .None
+    priv const_work: std.Worklist = std.Worklist.new()
+    priv scratch: Vec<compiler.OpOperand> = []
+    priv callees: Vec<u32> = []
+    priv consts: Vec<u32> = []
+}
+
+priv fn NondetScan.ensure_function_index(mut scan: NondetScan, m: compiler.BirModule) {
+    if !(scan.fn_index is .Unbuilt) { return }
+    let fn_count = m.functions.len()
+    // Preserve any already-queued duplicate entry rows when indexing lazily.
+    if scan.fn_work.seen_len() == 0 && fn_count > std.IdSet.DEFAULT_CAP.to_u64() {
+        scan.fn_work = std.Worklist.with_capacity(fn_count)
+    }
+    scan.fn_index = FunctionIndex.build(m.functions)
+}
+
+priv fn NondetScan.drain(mut scan: NondetScan, m: compiler.BirModule) -> Option<str> {
+    let fn_count = m.functions.len()
+    let const_count = m.consts.len()
+    loop {
+        let fault: Option<str> = if scan.const_work.pop() is .Some(ci) {
+            scan_function(m.consts[ci].init_fn, mut scan.scratch, mut scan.callees, mut scan.consts)
+        } else if scan.fn_work.pop() is .Some(fi) {
+            scan_function(m.functions[fi].function, mut scan.scratch, mut scan.callees, mut scan.consts)
+        } else {
+            break
+        }
+        if fault is .Some(why) { return .Some(why) }
+        if scan.callees.len() > 0 && fn_count > 0 {
+            scan.ensure_function_index(m)
+            for c in scan.callees { scan.fn_index.enqueue(fn_count, c, mut scan.fn_work) }
+        }
+        if scan.consts.len() > 0 && const_count > 0 {
+            if scan.const_index is .None {
+                scan.const_index = .Some(ConstIndex.build(m.consts))
+            }
+            if scan.const_index is .Some(index) {
+                index.enqueue_unbaked(const_count, scan.consts, mut scan.const_work)
+            }
+        }
+    }
+    .None
+}
+
+priv fn derive_entry_index(m: compiler.BirModule) -> Option<u64> {
+    for i in 0..m.functions.len() {
+        if m.functions[i].def == m.entry { return .Some(i) }
+    }
+    .None
+}
+
+/// First non-deterministic comptime-disallowed intrinsic (`BufPushWithinCap`, `CpuHas`,
+/// `VolatileLoad`, `VolatileStore`) reachable
+/// from `m.entry` (including duplicate `def` rows), `emitter_helper_defs(m)` (scanned to preserve
+/// the previous VM rejection behavior), transitively referenced functions, and transitively loaded
+/// unbaked const initializers.
+priv fn derive_nondet_fault(m: compiler.BirModule) -> Option<str> {
+    let .Some(fn_index) = derive_entry_index(m) else { return .None }
+    let fn_count = m.functions.len()
+    let roots = emitter_helper_defs(m)
+    let scan = NondetScan {}
+    if roots.len() > 0 && fn_count > 0 {
+        scan.ensure_function_index(m)
+        for r in roots { scan.fn_index.enqueue(fn_count, r, mut scan.fn_work) }
+    }
+    let entry_def = m.functions[fn_index].def
+    let _ = scan.fn_work.push(fn_index)
+    if scan.fn_index is .Duplicate {
+        scan.fn_index.enqueue(fn_count, entry_def, mut scan.fn_work)
+    } else if scan.fn_index is .Unbuilt {
+        for j in 0..fn_count {
+            if j != fn_index && m.functions[j].def == entry_def { let _ = scan.fn_work.push(j) }
+        }
+    }
+    scan.drain(m)
+}
+
+/// Reject a `@derive` module when `BufPushWithinCap`, `CpuHas`, `VolatileLoad`, or `VolatileStore`
+/// is reachable from `m.entry` or
+/// the extra runtime roots in `emitter_helper_defs(m)` (scanned to preserve the previous VM
+/// rejection behavior). Returns cleanly when `m.entry` has no function row so the VM reports the
+/// missing entry itself.
+pub fn reject_derive_nondet(m: compiler.BirModule) fails { blood.eval.Gap } {
+    if derive_nondet_fault(m) is .Some(why) {
+        fail blood.eval.Gap { what: "comptime purity: ${why}" }
+    }
+}
+
+/// The first requested `const` row in `const_indices` (`(position, reason)`) whose reachable cone
+/// (its own initializer body, transitively referenced functions via direct calls, wired and
+/// `call_mut` edges, `MakeFn`/`MakeStackFn`, C callback targets, and terminator operands, plus
+/// transitively loaded unbaked const initializers with `baked`, `value`, and `blob` all `None`)
+/// contains a non-deterministic comptime-disallowed intrinsic (`BufPushWithinCap`, `CpuHas`,
+/// `VolatileLoad`, `VolatileStore`).
+/// Builds function and const indexes lazily on the first referenced def, visits all duplicate
+/// `def` rows, and shares seen sets across requests (a request whose full closure returns clean
+/// leaves every node in it proven clean for later requests).
+pub fn const_nondet_fault(m: compiler.BirModule, const_indices: Vec<u64>) -> Option<(u64, str)> {
+    let const_count = m.consts.len()
+    if const_indices.len() == 0 || const_count == 0 { return .None }
+    let scan = NondetScan {}
+    for pos in 0..const_indices.len() {
+        let root = const_indices[pos]
+        if root >= const_count { continue }
+        let _ = scan.const_work.push(root)
+        if scan.drain(m) is .Some(why) { return .Some((pos, why)) }
+    }
+    .None
+}

@@ -1,0 +1,168 @@
+/// Release `--emit ir` and Clang `-O3` regression check for keyed BLAKE3 4-chunk homing and
+/// wipe retention in `std/hash.blood`.
+namespace blood.drive
+
+priv const HASH_WIPE_PROBE: str = """
+namespace probe
+
+pub fn main() -> u8 {
+    let key: [u8; 32] = [0x42; 32]
+    let buf = Vec.filled(16385, 0x5au8)
+    let d = std.hash.blake3_keyed(key, buf.view_of())
+    let s = std.hash.blake3_subtree_cv(buf.view_of()[0..4096], 0)
+    (d[0].to_u32() ^ s[0]).to_u8()
+}
+"""
+
+/// Returns the text of the `define hidden` LLVM IR function whose header line contains `sym`.
+priv fn hash_wipe_find_fn(ir: str, sym: str) -> Option<str> {
+    let at: u64 = 0
+    while at < ir.len() {
+        let start = std.text.find_from(ir, "define hidden ", at) catch { NotFound => return .None }
+        let nl = std.text.find_from(ir, "\n", start) catch { NotFound => return .None }
+        let header = ir[start..nl]
+        if (start == 0 || ir.byte(start - 1) == '\n') && header.contains(sym)
+            && !header.contains(".cold.") {
+            let end = std.text.find_from(ir, "\n}", nl) catch { NotFound => return .None }
+            return .Some(ir[start..end + 2].clone())
+        }
+        at = nl + 1
+    }
+    .None
+}
+
+/// Returns whether `body` contains a non-cold call to the mangled Blood symbol prefix `sym`.
+priv fn hash_wipe_calls(body: str, sym: str) -> bool {
+    let quoted = "@\"blood$$"
+    quoted.push(sym)
+    let plain = "@blood$$"
+    plain.push(sym)
+    for line in std.text.lines_views(body) {
+        if line.contains("call ") && !line.contains(".cold.")
+            && (line.contains(quoted) || line.contains(plain)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Counts volatile zeroing operations (`llvm.memset(..., i1 true)` or `store volatile`) in `body`.
+priv fn hash_wipe_volatile_ops(body: str) -> u64 {
+    std.text.count(body, "i1 true)") + std.text.count(body, "store volatile ")
+}
+
+test "blake3 keyed 4-chunk and collapse paths keep homing and retain wipes at -O3" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !std.os.linux() && !std.os.macos() { return }
+        let parent = provide { std.sys.SystemEnv } { std.sys.temp_dir() }
+        let dir = std.os.temp_dir(parent, "blood-hash-wipe")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        drive_copy_std(dir)?
+        std.sys.Fs.make_dir_all("$dir/src")?
+        std.sys.Fs.write("$dir/workspace.blood", b"Workspace { members: [\".\", \"std\"] }\n")?
+        std.sys.Fs.write("$dir/package.blood", b"Package { name: \"probe\"\n src: \"src\" }\n")?
+        std.sys.Fs.write("$dir/src/main.blood", std.bytes.of_str(HASH_WIPE_PROBE))?
+
+        let ir_dir = "$dir/ir"
+        let inv = parse_args(
+            ["build", "--release", "--emit", "ir", "probe.main", "-o", ir_dir.clone()],
+            "$dir/db", .Compact)?
+        let lib = QueryStd {}
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
+        let prof = blood.drive_core.RunProfile.off()
+        let rep = qv2_run(inv, dir, mut lib, id, mut prof)?
+        if rep.code != 0 { std.os.eprint("emit-ir failed: ${rep.text}\n") ?? () }
+        assert rep.code == 0
+
+        let shard_path = ""
+        let raw_ir = ""
+        for entry in std.sys.Fs.list(ir_dir)? {
+            if !entry.name.ends_with(".ll") { continue }
+            let path = "$ir_dir/${entry.name}"
+            let text = std.sys.Fs.read_text(path)?
+            if hash_wipe_find_fn(text, r"std.hash.compress_4chunks$") is .Some {
+                shard_path = path
+                raw_ir = move text
+                break
+            }
+        }
+        assert shard_path != ""
+
+        // Raw IR: alwaysinline wipe helpers, return-slot homing on compress_4chunks, no
+        // splat_key_x4 staging calls, and destination-homed cvs in collapse4_output_into.
+        for sym in [r"std.hash.blake3_wipe_x4$", r"std.hash.blake3_wipe_x4_if_keyed$"] {
+            let .Some(raw_wipe) = hash_wipe_find_fn(raw_ir, sym) else { assert false; return }
+            let wipe_nl = std.text.find(raw_wipe, "\n")?
+            assert raw_wipe[0..wipe_nl].contains("alwaysinline")
+        }
+        let .Some(raw_c4) = hash_wipe_find_fn(raw_ir, r"std.hash.compress_4chunks$")
+            else { assert false; return }
+        assert std.text.count(raw_c4, "alloca [4 x [8 x i32]]") == 0
+        assert std.text.count(raw_c4, r"std.hash.blake3_wipe_x4_if_keyed$") == 1
+        let .Some(raw_key_into) =
+            hash_wipe_find_fn(raw_ir, r"std.hash.compress_4chunks_x4_key_into$")
+            else { assert false; return }
+        assert !raw_key_into.contains("splat_key_x4")
+        assert std.text.count(raw_key_into, r"std.hash.blake3_wipe_x4$") == 1
+        let .Some(raw_col4) = hash_wipe_find_fn(raw_ir, r"std.hash.collapse4_output_into$")
+            else { assert false; return }
+        assert std.text.count(raw_col4, "alloca [4 x [8 x i32]]") == 1
+        assert std.text.count(raw_col4, r"std.hash.blake3_wipe_words$") == 3
+        let .Some(raw_col8) = hash_wipe_find_fn(raw_ir, r"std.hash.collapse8_output_into$")
+            else { assert false; return }
+        assert !raw_col8.contains("splat_key_x4")
+        assert hash_wipe_find_fn(raw_ir, r"std.hash.collapse16_output_into$") is .Some
+
+        // -O3 IR (single shard, default non-LTO): wipes stay inlined and are not eliminated.
+        let opt_path = "$dir/opt.ll"
+        let cc = blood.drive_core.cc_program()
+        let opt_out = std.sys.Process.run_status(std.sys.argv_command(
+            [cc, "-O3", "-S", "-emit-llvm", "-Wno-override-module", shard_path, "-o",
+             opt_path.clone()]))?
+        if blood.drive_core.exit_code(opt_out.status) != 0 {
+            std.os.eprint("clang -O3 failed: ${opt_out.stderr}\n") ?? ()
+        }
+        assert blood.drive_core.exit_code(opt_out.status) == 0
+        let opt_ir = std.sys.Fs.read_text(opt_path)?
+
+        let .Some(opt_key_into) =
+            hash_wipe_find_fn(opt_ir, r"std.hash.compress_4chunks_x4_key_into$")
+            else { assert false; return }
+        assert std.text.count(opt_key_into, "alloca [8 x [1 x <4 x i32>]]") <= 1
+        assert std.text.count(opt_key_into, "asm sideeffect") >= 3
+        assert !hash_wipe_calls(opt_key_into, r"std.hash.blake3_wipe_x4$")
+
+        let .Some(opt_c4) = hash_wipe_find_fn(opt_ir, r"std.hash.compress_4chunks$")
+            else { assert false; return }
+        assert std.text.count(opt_c4, "alloca [4 x [8 x i32]]") == 0
+        assert std.text.count(opt_c4, "alloca [8 x [1 x <4 x i32>]]") <= 2
+        let key_barriers = std.text.count(opt_key_into, "asm sideeffect")
+        let calls_key_into = hash_wipe_calls(opt_c4, r"std.hash.compress_4chunks_x4_key_into$")
+        let min_c4_barriers: u64 = if calls_key_into { 3 } else { key_barriers + 3 }
+        assert std.text.count(opt_c4, "asm sideeffect") >= min_c4_barriers
+        assert !hash_wipe_calls(opt_c4, r"std.hash.blake3_wipe_x4_if_keyed$")
+        assert !hash_wipe_calls(opt_c4, r"std.hash.blake3_wipe_x4$")
+
+        // Exclude the two 64-byte volatile memsets from inlined parent_cv calls; require all
+        // 192 local wiped bytes (cvs[0..4] = 128 B, p0 = 32 B, p1 = 32 B).
+        let .Some(opt_col4) = hash_wipe_find_fn(opt_ir, r"std.hash.collapse4_output_into$")
+            else { assert false; return }
+        let col4_local_bytes = 32 * std.text.count(opt_col4, "i64 32, i1 true)")
+            + 128 * std.text.count(opt_col4, "i64 128, i1 true)")
+            + 4 * std.text.count(opt_col4, "store volatile i32 0,")
+            + 8 * std.text.count(opt_col4, "store volatile i64 0,")
+            + 16 * std.text.count(opt_col4, "store volatile <4 x i32> zeroinitializer,")
+        assert col4_local_bytes >= 192
+
+        for sym in [
+            r"std.hash.collapse4_to_cv$",
+            r"std.hash.collapse8_to_cv$",
+            r"std.hash.collapse16_to_cv$",
+        ] {
+            let .Some(body) = hash_wipe_find_fn(opt_ir, sym) else { assert false; return }
+            assert std.text.count(body, "alloca [8 x i32]") == 0
+            assert hash_wipe_volatile_ops(body) >= 2
+        }
+    }
+}

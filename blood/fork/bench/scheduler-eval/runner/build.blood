@@ -1,0 +1,478 @@
+/// Toolchain builders with SHA-256 stamp caching, content-hashed
+/// `std-store`, `--skip-build` Rust fallback reuse, and scrubbed banners/commands.
+namespace bench.sched_runner;
+
+pub fn build_cleared_rules() -> Vec<str> {
+    [
+        "BLOOD_CPU", "BLOOD_LTO", "BLOOD_NO_LTO", "BLOOD_PGO_*", "BLOOD_NATIVE_TARGET",
+        "BLOOD_KEEP_SYMS", "BLOOD_NO_RELR", "BLOOD_EMIT_RELOCS", "BLOOD_DIRECT_LD",
+        "BLOOD_DEV_*",
+        "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_*", "CARGO_PROFILE_*",
+        "CARGO_TARGET_*", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+        "GOFLAGS", "GOOS", "GOARCH", "GOAMD64", "GOARM64", "GOEXPERIMENT", "CGO_ENABLED",
+    ]
+}
+
+pub fn run_cleared_rules() -> Vec<str> {
+    [
+        "GOMAXPROCS", "GOGC", "GODEBUG", "GOMEMLIMIT", "GOTRACEBACK",
+        "RAYON_NUM_THREADS", "RAYON_RS_NUM_CPUS", "TOKIO_WORKER_THREADS", "RUST_MIN_STACK",
+        "BLOOD_THREADS", "BLOOD_RT_*", "BLOOD_WORKER*", "BLOOD_BACKTRACE",
+        "MALLOC_*", "Malloc*", "GLIBC_TUNABLES", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",
+    ]
+}
+
+@derive(std.Json)
+pub struct BuildStamp {
+    key: str,
+    sha256: str,
+    version: str = "",
+    command: str = "",
+    flavor: str = "",
+    fallback: str = "",
+}
+
+pub struct ToolRecord {
+    lang: str,
+    version: str,
+    command: str,
+    error: Option<str>,
+    binary_sha256: str,
+    cached: bool,
+    env_cleared: Vec<str>,
+    env_passed: Vec<str>,
+    flavor: str,
+    std_fallback: Option<str>,
+    crate_tokio: str,
+    crate_rayon: str,
+    purge_failed: bool = false,
+}
+
+fn read_stamp(path: str) -> Option<BuildStamp> needs { std.sys.Fs } {
+    try {
+        let txt = std.sys.Fs.read_text(path)?
+        .Some(std.json.decode<BuildStamp>(txt)?)
+    } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None, std.json.Bad { .. } => .None }
+}
+
+fn write_stamp(path: str, st: BuildStamp) needs { std.sys.Fs } {
+    let _ = write_file_text(path, std.json.encode<BuildStamp>(st))
+}
+
+/// Deletes any prior binary and stamp so a failed rebuild cannot be silently reused by `--skip-build`.
+/// Returns `Some(reason)` on any non-`NotFound` removal failure (e.g. `EACCES`).
+fn remove_allow_missing(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        .None
+    } catch {
+        e => if e.kind is std.sys.IoKind.NotFound { .None } else { .Some("cannot remove stale artifact ${basename(path)}") }
+    }
+}
+
+pub fn purge_stale(out: str) -> Option<str> needs { std.sys.Fs } {
+    if remove_allow_missing("$out.stamp.json") is .Some(e) { return .Some(e) }
+    remove_allow_missing(out)
+}
+
+fn can_reuse(out: str, key: str, allow_fallback: bool) -> Option<BuildStamp> needs { std.sys.Fs, std.os.Libc } {
+    let st = read_stamp("$out.stamp.json") ?? return .None
+    if st.key != key { return .None }
+    if !allow_fallback && st.fallback.len > 0 { return .None }
+    let actual = sha256_file(out) ?? return .None
+    if actual != st.sha256 { return .None }
+    .Some(st)
+}
+
+/// Validates a previously built binary under `--skip-build` strictly from its stamp and SHA-256
+/// without spawning any compiler probe (so tight `TasksMax` scopes never invalidate good stamps).
+fn reuse_skip_build(out: str) -> Option<BuildStamp> needs { std.sys.Fs, std.os.Libc } {
+    let st = read_stamp("$out.stamp.json") ?? return .None
+    if st.sha256.len == 0 { return .None }
+    let actual = sha256_file(out) ?? return .None
+    if actual != st.sha256 { return .None }
+    .Some(st)
+}
+
+fn print_tool(rec: ToolRecord) needs { std.sys.Stdio } {
+    let ver = if rec.version.len > 0 { rec.version.clone() } else { "?" }
+    println("  ${rec.lang}  $ver")
+    println("         ${rec.command}")
+    match rec.error {
+        .None => println(if rec.cached { "         ok (cached)" } else { "         ok" }),
+        .Some(err) => {
+            println("         UNAVAILABLE")
+            let ls = split_lines(std.text.trim(err))
+            let start = if ls.len() > 8 { ls.len() - 8 } else { 0 }
+            for i in start..ls.len() { println("           ${ls[i]}") }
+        }
+    }
+    if rec.flavor == "std" {
+        if rec.std_fallback is .Some(fb) {
+            println("         std::thread + std::sync::mpsc only: $fb")
+        }
+    }
+}
+
+pub fn join_vec(xs: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..xs.len() {
+        if i > 0 { out.push(sep) }
+        out.push(xs[i])
+    }
+    out
+}
+
+pub fn build_blood(suite_dir: str, bin_dir: str, blood_arg: str, wrap_arg: str, skip_build: bool, base_env: Vec<str>, priv_pairs: Vec<ScrubPair>) -> ToolRecord
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, RunnerSys }
+{
+    let (env, cleared) = clear_env_list(base_env, build_cleared_rules(), ["BLOOD_CPU"], ["native"])
+    let passed = passed_blood_env(env)
+    let cmd_str = "BLOOD_CPU=native blood build --release bench.sched.main -o <bin>/se-blood"
+    let out = "$bin_dir/se-blood"
+    if skip_build {
+        let rec = match reuse_skip_build(out) {
+            .Some(st) => ToolRecord { lang: "blood", version: scrub(st.version, priv_pairs), command: if st.command.len > 0 { st.command } else { cmd_str }, error: .None, binary_sha256: st.sha256, cached: true, env_cleared: cleared, env_passed: passed, flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" },
+            .None => ToolRecord { lang: "blood", version: "", command: cmd_str, error: .Some("not built (--skip-build)"), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: passed, flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" },
+        }
+        print_tool(rec)
+        return rec
+    }
+    let blood = match which(blood_arg) {
+        .Some(p) => p,
+        .None => {
+            let pf = purge_stale(out)
+            let rec = ToolRecord { lang: "blood", version: "", command: cmd_str, error: .Some(scrub(pf ?? "$blood_arg: command not found", priv_pairs)), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: passed, flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "", purge_failed: pf is .Some(_) }
+            print_tool(rec)
+            return rec
+        }
+    }
+    let wrap = shlex_split(wrap_arg)
+    if wrap.len() > 0 {
+        if which(wrap[0]) is .Some(wp) { wrap[0] = wp }
+    }
+    let blood_real = resolve_or_self(blood)
+    let blood_sha = sha256_file(blood_real) ?? ""
+    let raw_store = env_get_knob(env, "BLOOD_STD_STORE")
+    let store_dir = match raw_store {
+        .Some(sd) => if sd == "0" { "0" } else { resolve_or_self(sd) },
+        .None => "${parent_dir(blood_real)}/std-store",
+    }
+    let store_hash = if store_dir == "0" { "disabled" } else { hash_dir_contents(store_dir) }
+    let passed_kv = ""
+    for k in passed { passed_kv.push("$k=${env_get(env, k) ?? ""}\n") }
+    let extra = "blood\n$blood_sha\n$store_dir\n$store_hash\nBLOOD_CPU=native\nflags=--release\nwrap=${join_vec(wrap, " ")}\n$passed_kv"
+    let key = hash_sources(suite_dir, "blood", [".blood"], extra)
+
+    if can_reuse(out, key, true) is .Some(st) {
+        let rec = ToolRecord { lang: "blood", version: scrub(st.version, priv_pairs), command: cmd_str, error: .None, binary_sha256: st.sha256, cached: true, env_cleared: cleared, env_passed: passed, flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" }
+        print_tool(rec)
+        return rec
+    }
+    if skip_build {
+        let rec = ToolRecord { lang: "blood", version: "", command: cmd_str, error: .Some("not built (--skip-build)"), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: passed, flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" }
+        print_tool(rec)
+        return rec
+    }
+    if purge_stale(out) is .Some(pe) {
+        let rec = ToolRecord { lang: "blood", version: "", command: cmd_str, error: .Some(pe), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: passed, flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "", purge_failed: true }
+        print_tool(rec); return rec
+    }
+    let stage = "$bin_dir/blood-src"
+    let _: bool = try { std.sys.Fs.remove_tree(stage)?; true } catch { std.sys.IoError { .. } => false }
+    let mk_ok: bool = try { std.sys.Fs.make_dir_all(stage)?; true } catch { std.sys.IoError { .. } => false }
+    if !mk_ok {
+        let rec = ToolRecord { lang: "blood", version: "", command: cmd_str, error: .Some("cannot create staging dir"), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: passed, flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" }
+        print_tool(rec)
+        return rec
+    }
+    for rel in collect_sorted_files("$suite_dir/blood", [".blood"]) {
+        let cp_ok: bool = try { let _ = std.sys.Fs.copy_file("$suite_dir/blood/$rel", "$stage/$rel")?; true } catch { std.sys.IoError { .. } => false }
+        if !cp_ok {
+            let rec = ToolRecord { lang: "blood", version: "", command: cmd_str, error: .Some("failed to copy blood/$rel to staging dir"), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: passed, flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" }
+            print_tool(rec)
+            return rec
+        }
+    }
+    let caller_db = env_get(env, "BLOOD_DB") ?? ""
+    let tmp_db = "$bin_dir/blood-db-${std.perf.now_ns()}"
+    let db_path = if caller_db.len > 0 { caller_db.clone() } else { tmp_db.clone() }
+    let run_env = env_set(env, "BLOOD_DB", db_path)
+    if raw_store is .Some(_) { run_env = env_set(run_env, "BLOOD_STD_STORE", store_dir.clone()) }
+    let argv: Vec<str> = [w.clone() for w in wrap]
+    argv.push("sh"); argv.push("-c")
+    argv.push("\"$$0\" --version && \"$$0\" build --release bench.sched.main -o \"$$1\"")
+    argv.push(blood); argv.push(out.clone())
+    let (code, log) = capture_cmd(argv, stage, run_env)
+    if caller_db.len == 0 {
+        let _: bool = try { std.sys.Fs.remove_tree(tmp_db)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let ver = ""
+    for line in split_lines(log) {
+        if std.text.starts_with(line, "blood ") { ver = std.text.trim(line); break }
+    }
+    let sha = if code == 0 { sha256_file(out) ?? "" } else { "" }
+    let err: Option<str> = if code == 0 && sha.len > 0 {
+        write_stamp("$out.stamp.json", BuildStamp { key, sha256: sha.clone(), version: scrub(ver.clone(), priv_pairs), command: cmd_str.clone() })
+        .None
+    } else {
+        let pf = purge_stale(out)
+        let t = tail_chars(scrub(log, priv_pairs), 600)
+        let base_err = if t.len > 0 { t } else { "exit $code" }
+        .Some(match pf { .Some(pe) => "$pe ($base_err)", .None => base_err })
+    }
+    let rec = ToolRecord { lang: "blood", version: scrub(ver, priv_pairs), command: cmd_str, error: err.clone(), binary_sha256: sha, cached: false, env_cleared: cleared, env_passed: passed, flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "", purge_failed: (err is .Some(m)) && std.text.starts_with(m, "cannot remove stale") }
+    print_tool(rec)
+    rec
+}
+
+pub fn build_go(suite_dir: str, bin_dir: str, skip_build: bool, base_env: Vec<str>, priv_pairs: Vec<ScrubPair>) -> ToolRecord
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, RunnerSys }
+{
+    let (env, cleared) = clear_env_list(base_env, build_cleared_rules(), ["GOFLAGS"], ["-buildvcs=false"])
+    let out = "$bin_dir/se-go"
+    let cmd_str = "GOFLAGS=-buildvcs=false go build -o <bin>/se-go .  (in go/)"
+    if skip_build {
+        let rec = match reuse_skip_build(out) {
+            .Some(st) => ToolRecord { lang: "go", version: scrub(st.version, priv_pairs), command: if st.command.len > 0 { st.command } else { cmd_str }, error: .None, binary_sha256: st.sha256, cached: true, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" },
+            .None => ToolRecord { lang: "go", version: "", command: cmd_str, error: .Some("not built (--skip-build)"), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" },
+        }
+        print_tool(rec)
+        return rec
+    }
+    let ver = version_of(["go", "version"], env)
+    let (ec, goenv) = capture_cmd(["go", "env", "GOOS", "GOARCH", "GOAMD64", "GOARM64", "GOEXPERIMENT", "CGO_ENABLED"], "", env)
+    let settings = if ec == 0 { goenv } else { "" }
+    let key = hash_sources(suite_dir, "go", [".go", ".mod"], "go\n$ver\n$settings\nGOFLAGS=-buildvcs=false")
+
+    if can_reuse(out, key, true) is .Some(st) {
+        let rec = ToolRecord { lang: "go", version: scrub(ver, priv_pairs), command: cmd_str, error: .None, binary_sha256: st.sha256, cached: true, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" }
+        print_tool(rec)
+        return rec
+    }
+    if skip_build {
+        let rec = ToolRecord { lang: "go", version: scrub(ver, priv_pairs), command: cmd_str, error: .Some("not built (--skip-build)"), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" }
+        print_tool(rec)
+        return rec
+    }
+    if purge_stale(out) is .Some(pe) {
+        let rec = ToolRecord { lang: "go", version: scrub(ver, priv_pairs), command: cmd_str, error: .Some(pe), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "", purge_failed: true }
+        print_tool(rec); return rec
+    }
+    let (code, log) = capture_cmd(["go", "build", "-o", out.clone(), "."], "$suite_dir/go", env)
+    let sha = if code == 0 { sha256_file(out) ?? "" } else { "" }
+    let err: Option<str> = if code == 0 && sha.len > 0 {
+        write_stamp("$out.stamp.json", BuildStamp { key, sha256: sha.clone(), version: scrub(ver.clone(), priv_pairs), command: cmd_str.clone() })
+        .None
+    } else {
+        let pf = purge_stale(out)
+        let t = tail_chars(scrub(log, priv_pairs), 600)
+        let base_err = if t.len > 0 { t } else { "exit $code" }
+        .Some(match pf { .Some(pe) => "$pe ($base_err)", .None => base_err })
+    }
+    let rec = ToolRecord { lang: "go", version: scrub(ver, priv_pairs), command: cmd_str, error: err.clone(), binary_sha256: sha, cached: false, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "", purge_failed: (err is .Some(m)) && std.text.starts_with(m, "cannot remove stale") }
+    print_tool(rec)
+    rec
+}
+
+fn read_crate_versions(lock_path: str) -> (str, str) needs { std.sys.Fs } {
+    let txt = read_trimmed(lock_path) ?? return ("", "")
+    let cur = ""
+    let tokio_v = ""
+    let rayon_v = ""
+    for line in split_lines(txt) {
+        let t = std.text.trim(line)
+        if std.text.starts_with(t, "name = \"") && t.len > 9 {
+            cur = t[8..t.len - 1].clone()
+        } else if std.text.starts_with(t, "version = \"") && t.len > 12 {
+            let v = t[11..t.len - 1].clone()
+            if cur == "tokio" { tokio_v = v }
+            else if cur == "rayon" { rayon_v = v }
+        }
+    }
+    (tokio_v, rayon_v)
+}
+
+pub fn build_rust(suite_dir: str, bin_dir: str, mode: str, skip_build: bool, base_env: Vec<str>, priv_pairs: Vec<ScrubPair>) -> ToolRecord
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, RunnerSys }
+{
+    let target = "$bin_dir/rust-target"
+    let (env, cleared) = clear_env_list(base_env, build_cleared_rules(), ["RUSTFLAGS", "CARGO_TARGET_DIR"], ["-C target-cpu=native", target.clone()])
+    let src = "$suite_dir/rust"
+    let out = "$bin_dir/se-rust"
+    let (tokio_v, rayon_v) = read_crate_versions("$src/Cargo.lock")
+    if skip_build {
+        let rec = match reuse_skip_build(out) {
+            .Some(st) => {
+                let mode_ok = (mode == "auto") || (mode == st.flavor)
+                if !mode_ok {
+                    ToolRecord { lang: "rust", version: scrub(st.version, priv_pairs), command: st.command, error: .Some("cached rust flavor is ${st.flavor}, requested --rust $mode (--skip-build)"), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" }
+                } else {
+                    let cmd_s = if st.command.len > 0 { st.command.clone() } else if st.flavor == "rt" {
+                        "RUSTFLAGS=\"-C target-cpu=native\" cargo build --release --locked  (in rust/, opt-level=3)"
+                    } else {
+                        "rustc --edition 2021 -C opt-level=3 -C target-cpu=native rust/src/main.rs -o <bin>/se-rust"
+                    }
+                    let fb: Option<str> = if st.flavor == "std" {
+                        .Some(scrub(if mode == "std" { "requested with --rust std" } else { st.fallback }, priv_pairs))
+                    } else { .None }
+                    ToolRecord { lang: "rust", version: scrub(st.version, priv_pairs), command: cmd_s, error: .None, binary_sha256: st.sha256, cached: true, env_cleared: cleared, env_passed: [], flavor: st.flavor.clone(), std_fallback: fb, crate_tokio: if st.flavor == "rt" { tokio_v } else { "" }, crate_rayon: if st.flavor == "rt" { rayon_v } else { "" } }
+                }
+            }
+            .None => ToolRecord { lang: "rust", version: "", command: "rustc --edition 2021 ...", error: .Some("not built (--skip-build)"), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" },
+        }
+        print_tool(rec)
+        return rec
+    }
+    let (rc, verbose) = capture_cmd(["rustc", "-vV"], "", env)
+    let rustc = if rc == 0 { first_nonempty_line(verbose) } else { "" }
+    let cargo = version_of(["cargo", "--version"], env)
+    let ver = if rustc.len > 0 { "$rustc / $cargo" } else { "" }
+    let key = hash_sources(suite_dir, "rust", [".rs", ".toml", ".lock"], "rust\n$verbose\n$cargo\n-C target-cpu=native\n$mode")
+
+    // Under `--skip-build`, accept a valid `std`-only fallback stamp so split builds do not drop Rust.
+    if can_reuse(out, key, skip_build) is .Some(st) {
+        let cmd_s = if st.flavor == "rt" {
+            "RUSTFLAGS=\"-C target-cpu=native\" cargo build --release --locked  (in rust/, opt-level=3)"
+        } else {
+            "rustc --edition 2021 -C opt-level=3 -C target-cpu=native rust/src/main.rs -o <bin>/se-rust"
+        }
+        let fb: Option<str> = if st.flavor == "std" {
+            .Some(scrub(if mode == "std" { "requested with --rust std" } else { st.fallback }, priv_pairs))
+        } else { .None }
+        let rec = ToolRecord { lang: "rust", version: scrub(ver, priv_pairs), command: cmd_s, error: .None, binary_sha256: st.sha256, cached: true, env_cleared: cleared, env_passed: [], flavor: st.flavor.clone(), std_fallback: fb, crate_tokio: if st.flavor == "rt" { tokio_v } else { "" }, crate_rayon: if st.flavor == "rt" { rayon_v } else { "" } }
+        print_tool(rec)
+        return rec
+    }
+    if skip_build {
+        let rec = ToolRecord { lang: "rust", version: scrub(ver, priv_pairs), command: "rustc --edition 2021 ...", error: .Some("not built (--skip-build)"), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" }
+        print_tool(rec)
+        return rec
+    }
+
+    if purge_stale(out) is .Some(pe) {
+        let rec = ToolRecord { lang: "rust", version: scrub(ver, priv_pairs), command: "rustc --edition 2021 ...", error: .Some(pe), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "", purge_failed: true }
+        print_tool(rec); return rec
+    }
+    let flavor = ""
+    let fallback_why = ""
+    let err: Option<str> = .None
+    if mode != "std" {
+        let (c1, log1) = capture_cmd(["cargo", "build", "--release", "--locked"], src, env)
+        let c_use = c1
+        let log_use = log1
+        if c1 != 0 {
+            let (c2, log2) = capture_cmd(["cargo", "build", "--release", "--locked", "--offline"], src, env)
+            c_use = c2; log_use = log2
+        }
+        if c_use == 0 {
+            let cp_ok: bool = try { let _ = std.sys.Fs.copy_file("$target/release/scheduler-eval", out)?; true } catch { std.sys.IoError { .. } => false }
+            if cp_ok { flavor = "rt" } else { err = .Some("failed to copy cargo release binary to <bin>/se-rust") }
+        } else if mode == "rt" {
+            let t = tail_chars(scrub(log_use, priv_pairs), 600)
+            err = .Some(if t.len > 0 { t } else { "cargo build failed" })
+        } else {
+            let ls = split_lines(std.text.trim(log_use))
+            let picked = if ls.len() > 0 { ls[ls.len() - 1].clone() } else { "no output" }
+            for l in ls { if std.text.starts_with(l, "error") { picked = l.clone(); break } }
+            fallback_why = scrub("cargo could not build tokio + rayon: $picked", priv_pairs)
+        }
+    }
+    if flavor.len == 0 && (err is .None) {
+        let (cr, logr) = capture_cmd(["rustc", "--edition", "2021", "-C", "opt-level=3", "-C", "target-cpu=native", "$src/src/main.rs", "-o", out.clone()], "", env)
+        if cr == 0 {
+            flavor = "std"
+        } else {
+            let t = tail_chars(scrub(logr, priv_pairs), 600)
+            err = .Some(if t.len > 0 { t } else { "exit $cr" })
+        }
+    }
+    let sha = if err is .None { sha256_file(out) ?? "" } else { "" }
+    if (err is .None) && sha.len == 0 { err = .Some("compiled rust binary missing or unreadable") }
+    let cmd_s = if flavor == "rt" {
+        "RUSTFLAGS=\"-C target-cpu=native\" cargo build --release --locked  (in rust/, opt-level=3)"
+    } else {
+        "rustc --edition 2021 -C opt-level=3 -C target-cpu=native rust/src/main.rs -o <bin>/se-rust"
+    }
+    let post_pf_r = false
+    if (err is .None) && sha.len > 0 {
+        write_stamp("$out.stamp.json", BuildStamp { key, sha256: sha.clone(), version: scrub(ver.clone(), priv_pairs), command: cmd_s.clone(), flavor: flavor.clone(), fallback: fallback_why.clone() })
+    } else {
+        if purge_stale(out) is .Some(_) { post_pf_r = true }
+        sha = ""
+    }
+    let fb: Option<str> = if flavor == "std" {
+        .Some(if mode == "std" { "requested with --rust std" } else { fallback_why })
+    } else { .None }
+    let rec = ToolRecord { lang: "rust", version: scrub(ver, priv_pairs), command: cmd_s, error: err, binary_sha256: sha, cached: false, env_cleared: cleared, env_passed: [], flavor: flavor.clone(), std_fallback: fb, crate_tokio: if flavor == "rt" { tokio_v } else { "" }, crate_rayon: if flavor == "rt" { rayon_v } else { "" }, purge_failed: post_pf_r }
+    print_tool(rec)
+    rec
+}
+
+pub fn build_c(suite_dir: str, bin_dir: str, arch: str, skip_build: bool, base_env: Vec<str>, priv_pairs: Vec<ScrubPair>) -> ToolRecord
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, RunnerSys }
+{
+    let cc_raw = std.sys.Env.var("CC") ?? ""
+    let cc = shlex_split(cc_raw)
+    if cc.len() == 0 { cc = ["clang"] }
+    let cpu_flag = if arch == "arm64" || arch == "aarch64" { "-mcpu=native" } else { "-march=native" }
+    let flags: Vec<str> = ["-O3", cpu_flag, "-pthread"]
+    let (env, cleared) = clear_env_list(base_env, build_cleared_rules(), [], [])
+    let cmd_str = scrub("${join_vec(cc, " ")} ${join_vec(flags, " ")} c/*.c -o <bin>/se-c", priv_pairs)
+    let out = "$bin_dir/se-c"
+    if skip_build {
+        let rec = match reuse_skip_build(out) {
+            .Some(st) => ToolRecord { lang: "c", version: scrub(st.version, priv_pairs), command: if st.command.len > 0 { st.command } else { cmd_str }, error: .None, binary_sha256: st.sha256, cached: true, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" },
+            .None => ToolRecord { lang: "c", version: "", command: cmd_str, error: .Some("not built (--skip-build)"), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" },
+        }
+        print_tool(rec)
+        return rec
+    }
+    let vcmd: Vec<str> = [a.clone() for a in cc]
+    vcmd.push("--version")
+    let (vc, banner) = capture_cmd(vcmd, "", env)
+    let ver = if vc == 0 { first_nonempty_line(banner) } else { "" }
+    let key = hash_sources(suite_dir, "c", [".c", ".h"], "c\n$banner\n${join_vec(cc, " ")}\n${join_vec(flags, " ")}")
+
+    if can_reuse(out, key, true) is .Some(st) {
+        let rec = ToolRecord { lang: "c", version: scrub(ver, priv_pairs), command: cmd_str, error: .None, binary_sha256: st.sha256, cached: true, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" }
+        print_tool(rec)
+        return rec
+    }
+    if skip_build {
+        let rec = ToolRecord { lang: "c", version: scrub(ver, priv_pairs), command: cmd_str, error: .Some("not built (--skip-build)"), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "" }
+        print_tool(rec)
+        return rec
+    }
+    if purge_stale(out) is .Some(pe) {
+        let rec = ToolRecord { lang: "c", version: scrub(ver, priv_pairs), command: cmd_str, error: .Some(pe), binary_sha256: "", cached: false, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "", purge_failed: true }
+        print_tool(rec); return rec
+    }
+    let err: Option<str> = .None
+    if ver.len == 0 {
+        let t = tail_chars(scrub(banner, priv_pairs), 600)
+        err = .Some(if t.len > 0 { t } else { scrub("${cc[0]} --version failed", priv_pairs) })
+    } else {
+        let bcmd: Vec<str> = [a.clone() for a in cc]
+        for fl in flags { bcmd.push(fl.clone()) }
+        for rel in collect_sorted_files("$suite_dir/c", [".c"]) { bcmd.push("$suite_dir/c/$rel") }
+        bcmd.push("-o"); bcmd.push(out.clone())
+        let (code, log) = capture_cmd(bcmd, "", env)
+        if code != 0 {
+            let t = tail_chars(scrub(log, priv_pairs), 600)
+            err = .Some(if t.len > 0 { t } else { "exit $code" })
+        }
+    }
+    let sha = if err is .None { sha256_file(out) ?? "" } else { "" }
+    if (err is .None) && sha.len == 0 { err = .Some("compiled C binary missing or unreadable") }
+    let post_pf_c = false
+    if (err is .None) && sha.len > 0 {
+        write_stamp("$out.stamp.json", BuildStamp { key, sha256: sha.clone(), version: scrub(ver.clone(), priv_pairs), command: cmd_str.clone() })
+    } else {
+        if purge_stale(out) is .Some(_) { post_pf_c = true }
+        sha = ""
+    }
+    let rec = ToolRecord { lang: "c", version: scrub(ver, priv_pairs), command: cmd_str, error: err, binary_sha256: sha, cached: false, env_cleared: cleared, env_passed: [], flavor: "", std_fallback: .None, crate_tokio: "", crate_rayon: "", purge_failed: post_pf_c }
+    print_tool(rec)
+    rec
+}

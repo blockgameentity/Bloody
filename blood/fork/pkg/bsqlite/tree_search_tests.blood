@@ -1,0 +1,1221 @@
+namespace bsqlite
+
+priv fn w9_make_pay(len: u64, seed: u64) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.zeroed(len)
+    for i in 0..len { p.set(i, ((i * 37 + seed) & 0xff).to_u8()) }
+    p
+}
+
+priv fn w9_build_leaf(usable: u64, keys: [i64], lens: [u64]) -> (std.bytes.Bytes, u64) fails { Error } {
+    assert keys.len == lens.len
+    let page = std.bytes.Bytes.zeroed(usable)
+    page.set(0, PAGE_LEAF_TABLE)
+    page.put_u16_be(3, keys.len.to_u16())
+    let brk = usable
+    let cell = std.bytes.Bytes.new()
+    for i in 0..keys.len {
+        let pay = w9_make_pay(lens[i], i + 3)
+        cell_body(.TableLeaf, .Some(keys[i]), pay.view_of(), .None, usable, mut cell)?
+        let nbyte = std.num.max(4u64, cell.len())
+        brk -= nbyte
+        page.copy_from_slice(brk, cell.view_of(), 0, cell.len())
+        page.put_u16_be(8 + 2 * i, brk.to_u16())
+    }
+    page.put_u16_be(5, (if brk == MAX_PAGE_SIZE { 0u64 } else { brk }).to_u16())
+    (page, brk)
+}
+
+priv fn w9_build_branch(usable: u64, keys: [i64]) -> (std.bytes.Bytes, u64) {
+    let page = std.bytes.Bytes.zeroed(usable)
+    page.set(0, PAGE_INTERIOR_TABLE)
+    page.put_u16_be(3, keys.len.to_u16())
+    page.put_u32_be(8, (keys.len + 100).to_u32())
+    let brk = usable
+    let vb = std.bytes.Bytes.new()
+    for i in 0..keys.len {
+        vb.clear()
+        put_varint(mut vb, keys[i].to_u64())
+        let nbyte = 4 + vb.len()
+        brk -= nbyte
+        page.put_u32_be(brk, (i + 2).to_u32())
+        page.copy_from_slice(brk + 4, vb.view_of(), 0, vb.len())
+        page.put_u16_be(12 + 2 * i, brk.to_u16())
+    }
+    page.put_u16_be(5, (if brk == MAX_PAGE_SIZE { 0u64 } else { brk }).to_u16())
+    (page, brk)
+}
+
+test "page_varint fast 1..3-byte, slow 4..9-byte and truncated edge cases" {
+    let vals = [
+        0u64, 1, 0x7f,
+        0x80, 0x81, 0x3fff,
+        0x4000, 0x4001, 0x1fffff,
+        0x200000, 0x0fffffff, 0x10000000,
+        0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, std.u64.MAX,
+    ]
+    let buf = std.bytes.Bytes.new()
+    for v in vals {
+        buf.clear()
+        buf.push_byte(0xaa)
+        put_varint(mut buf, v)
+        let want_end = buf.len()
+        let (got, end) = page_varint(buf.view_of(), 1)
+        assert got == v && end == want_end
+        let (sgot, send) = page_varint_slow(buf.view_of(), 1)
+        assert sgot == v && send == want_end
+        // Truncate at every prefix shorter than the full encoding.
+        for cut in 1..want_end {
+            let (tv, te) = page_varint(buf.view_range(0, cut), 1)
+            assert tv == 0 && te == 0
+        }
+    }
+    // Empty and out-of-bounds offsets.
+    let empty = std.bytes.Bytes.new()
+    assert page_varint(empty.view_of(), 0) == (0, 0)
+    assert page_varint(empty.view_of(), 5) == (0, 0)
+    // 1..3-byte varints at exact end of buffer (no trailing padding bytes).
+    for v in [0u64, 0x7f, 0x80, 0x3fff, 0x4000, 0x1fffff] {
+        buf.clear()
+        put_varint(mut buf, v)
+        let (got, end) = page_varint(buf.view_of(), 0)
+        assert got == v && end == buf.len()
+    }
+}
+
+test "tr_leaf_slot_ge, tr_branch_slot_ge and tr_rt_search boundaries and corrupt inputs" {
+    // Dense leaf (width == count - 1, zero-div path) with count >= 8.
+    let dkeys: Vec<i64> = []
+    let dlens: Vec<u64> = []
+    for k in 1000i64..1040 {
+        dkeys.push(k)
+        dlens.push(if k == 1000 { 1u64 } else { 6u64 })
+    }
+    let (dpage, dcont) = w9_build_leaf(4096, dkeys.view_of(), dlens.view_of())?
+    let g = geometry(4096, 0)?
+    let spec = layout_tree(3, .Rowids(TableId { raw: 0 }))
+    let check = layout_scratch()
+    let dn = check_node(dpage.view_of(), pg(3), g, spec, mut check)?
+    assert tr_leaf_slot_ge(dpage.view_of(), 8, dcont, 40, 999) == 0
+    assert tr_leaf_slot_ge(dpage.view_of(), 8, dcont, 40, 1000) == 0
+    assert tr_leaf_slot_ge(dpage.view_of(), 8, dcont, 40, 1025) == 25
+    assert tr_leaf_slot_ge(dpage.view_of(), 8, dcont, 40, 1039) == 39
+    assert tr_leaf_slot_ge(dpage.view_of(), 8, dcont, 40, 1040) == 40
+    assert tr_rowid_slot(dpage.view_of(), pg(3), g, dn, 1025, true, .Key)? == 26
+    assert tr_rowid_slot(dpage.view_of(), pg(3), g, dn, std.i64.MAX, true, .Key)? == 40
+    assert tr_rowid_slot(dpage.view_of(), pg(3), g, dn, std.i64.MAX, false, .Key)? == 40
+
+    // Skewed sparse leaf crossing 1B/2B/3B/4B/9B rowids + 4-byte cell at usable - 4 + gallop left & right.
+    let skeys: Vec<i64> = []
+    let slens: Vec<u64> = []
+    let base_keys = [
+        1i64, 2, 127, 128, 129, 200, 300, 400, 500, 600,
+        700, 800, 900, 1000, 16383, 16384, 16385, 20000, 30000, 40000,
+        50000, 60000, 70000, 80000, 2097151, 2097152, 2097153, 5000000, 5000001, 5000002,
+    ]
+    for i in 0..base_keys.len {
+        skeys.push(base_keys[i])
+        // First cell placed at usable - 4 (pay_len=1, rowid=1 => 3 bytes padded to 4).
+        slens.push(if i == 0 { 1u64 } else if i == 15 { 130u64 } else { 4u64 })
+    }
+    let (spage, scont) = w9_build_leaf(4096, skeys.view_of(), slens.view_of())?
+    for i in 0..base_keys.len {
+        let k = base_keys[i]
+        assert tr_leaf_slot_ge(spage.view_of(), 8, scont, base_keys.len.to_u32(), k) == i.to_u32()
+        assert tr_leaf_slot_ge(spage.view_of(), 8, scont, base_keys.len.to_u32(), k - 1) == (if i > 0 && base_keys[i - 1] == k - 1 { i - 1 } else { i }).to_u32()
+    }
+    assert tr_leaf_slot_ge(spage.view_of(), 8, scont, base_keys.len.to_u32(), 0) == 0
+    assert tr_leaf_slot_ge(spage.view_of(), 8, scont, base_keys.len.to_u32(), 9999999) == base_keys.len.to_u32()
+
+    // Branch page with 1B/2B/3B/4B/9B rowids (including gallop both directions and i64.MAX).
+    let bkeys: Vec<i64> = []
+    for k in base_keys { bkeys.push(k) }
+    bkeys.push(std.i64.MAX - 1)
+    let (bpage, bcont) = w9_build_branch(4096, bkeys.view_of())
+    for i in 0..bkeys.len() {
+        let k = bkeys[i]
+        assert tr_branch_slot_ge(bpage.view_of(), 12, bcont, bkeys.len().to_u32(), k) == i.to_u32()
+    }
+    assert tr_branch_slot_ge(bpage.view_of(), 12, bcont, bkeys.len().to_u32(), std.i64.MAX) == bkeys.len().to_u32()
+
+    // Empty and small (< 8) pages.
+    let (epage, econt) = w9_build_leaf(512, [], [])?
+    assert tr_leaf_slot_ge(epage.view_of(), 8, econt, 0, 1) == 0
+    let (tpage, tcont) = w9_build_leaf(512, [10i64, 200, 20000], [4u64, 4, 4])?
+    assert tr_leaf_slot_ge(tpage.view_of(), 8, tcont, 3, 200) == 1
+    assert tr_leaf_slot_ge(tpage.view_of(), 8, tcont, 3, 20001) == 3
+
+    // Corrupt pointers and truncated varints return NO_FRAME.
+    let bad = std.bytes.Bytes.new()
+    bad.push_bytes(tpage.view_of())
+    bad.put_u16_be(8, (tcont - 1).to_u16()) // off < content
+    assert tr_leaf_slot_ge(bad.view_of(), 8, tcont, 3, 10) == NO_FRAME
+    bad.put_u16_be(8, 512) // off >= usable
+    assert tr_leaf_slot_ge(bad.view_of(), 8, tcont, 3, 10) == NO_FRAME
+    assert tr_leaf_slot_ge(bad.view_of(), 8, 600, 3, 10) == NO_FRAME // content > len
+    let badb = std.bytes.Bytes.new()
+    badb.push_bytes(bpage.view_of())
+    badb.put_u16_be(12, 4092) // off + 4 >= len (no room for rowid)
+    assert tr_branch_slot_ge(badb.view_of(), 12, bcont, bkeys.len().to_u32(), 1) == NO_FRAME
+
+    // tr_rt_search boundaries.
+    assert tr_rt_search([], 5) == 0
+    assert tr_rt_search([10i64], 9) == 0
+    assert tr_rt_search([10i64], 10) == 0
+    assert tr_rt_search([10i64], 11) == 1
+    for i in 0..base_keys.len {
+        assert tr_rt_search(base_keys, base_keys[i]) == i.to_u32()
+    }
+    assert tr_rt_search(base_keys, 0) == 0
+    assert tr_rt_search(base_keys, 9999999) == base_keys.len.to_u32()
+}
+
+priv fn check_slot_ge_shape(keys: [i64]) fails { Error } {
+    let lengths: Vec<u64> = []
+    for _ in 0..keys.len() { lengths.push(4u64) }
+    let (leaf, leaf_content) = w9_build_leaf(4096, keys, lengths.view_of())?
+    let (branch, branch_content) = w9_build_branch(4096, keys)
+    let count = keys.len().to_u32()
+    for index in 0..keys.len() {
+        let key = keys[index]
+        assert tr_leaf_slot_ge(leaf.view_of(), 8, leaf_content, count, key) == index.to_u32()
+        assert tr_branch_slot_ge(branch.view_of(), 12, branch_content, count, key) == index.to_u32()
+        if key > std.i64.MIN {
+            let before = if index > 0 && keys[index - 1] == key - 1 { index - 1 } else { index }
+            assert tr_leaf_slot_ge(leaf.view_of(), 8, leaf_content, count, key - 1) == before.to_u32()
+            assert tr_branch_slot_ge(branch.view_of(), 12, branch_content, count, key - 1) == before.to_u32()
+        }
+        if key < std.i64.MAX {
+            let after = (index + 1).to_u32()
+            assert tr_leaf_slot_ge(leaf.view_of(), 8, leaf_content, count, key + 1) == after
+            assert tr_branch_slot_ge(branch.view_of(), 12, branch_content, count, key + 1) == after
+        }
+    }
+}
+
+test "slot searches find lower bounds on skewed and wide-varint pages and reject corrupt branch keys" {
+    // Right-side and left-side interpolation misses leaving remaining spans of 8, 9, and 24.
+    for total in [11u64, 12u64, 27u64] {
+        let ceiling = if total == 27 { 100000i64 } else { 10000i64 }
+        let right_miss: Vec<i64> = []
+        for slot in 0..(total - 1) { right_miss.push((slot * 10).to_i64()) }
+        right_miss.push(ceiling)
+        check_slot_ge_shape(right_miss.view_of())?
+
+        let left_miss: Vec<i64> = []
+        left_miss.push(0i64)
+        for slot in 1..total { left_miss.push(ceiling - ((total - 1 - slot) * 10).to_i64()) }
+        check_slot_ge_shape(left_miss.view_of())?
+
+        // On span 9 (count 12), verify the seeded near-edge probe returns NO_FRAME on a corrupt pointer.
+        if total == 12 {
+            let (bad_right, right_content) = w9_build_branch(4096, right_miss.view_of())
+            bad_right.put_u16_be(12 + 2 * 5, 4092)
+            assert tr_branch_slot_ge(bad_right.view_of(), 12, right_content, 12, 15) == NO_FRAME
+
+            let (bad_left, left_content) = w9_build_branch(4096, left_miss.view_of())
+            bad_left.put_u16_be(12 + 2 * 6, 4092)
+            assert tr_branch_slot_ge(bad_left.view_of(), 12, left_content, 12, 9985) == NO_FRAME
+        }
+    }
+
+    // Threshold counts 7 (plain binary search) and 8 (interpolated, span 6).
+    check_slot_ge_shape([10i64, 25, 40, 100, 500, 900, 1200])?
+    check_slot_ge_shape([10i64, 25, 40, 100, 500, 900, 1200, 5000])?
+
+    // 3-byte, 4-byte, and 5-byte varint boundaries within a 32-bit interpolation span.
+    check_slot_ge_shape([
+        0x1f_ffffi64, 0x20_0000, 0x20_0001, 0x50_0000, 0x0100_0000,
+        0x0400_0000, 0x0800_0000, 0x0fff_fffe, 0x0fff_ffff, 0x1000_0000,
+    ])?
+
+    // Span wider than std.u32.MAX (skips interpolation) with negative 9-byte and extreme rowids.
+    check_slot_ge_shape([
+        std.i64.MIN, -1, 0, 0x7f, 0x80, 0x3fff, 0x4000,
+        0x1f_ffff, 0x20_0000, 0x0fff_ffff, 0x1000_0000, std.i64.MAX,
+    ])?
+
+    // Single branch cell placed flush against the end of a 512-byte page (1..5-byte and 9-byte varints).
+    for key in [0x7fi64, 0x3fff, 0x1f_ffff, 0x20_0000, 0x0fff_ffff, 0x1000_0000, -1] {
+        let (page, content) = w9_build_branch(512, [key])
+        assert tr_branch_slot_ge(page.view_of(), 12, content, 1, key - 1) == 0
+        assert tr_branch_slot_ge(page.view_of(), 12, content, 1, key) == 0
+        assert tr_branch_slot_ge(page.view_of(), 12, content, 1, key + 1) == 1
+    }
+
+    // Overlong 4-byte varint encoding of 5 matches page_varint.
+    let overlong = std.bytes.Bytes.zeroed(512)
+    overlong.set(0, PAGE_INTERIOR_TABLE)
+    overlong.put_u16_be(3, 1)
+    overlong.put_u16_be(5, 504)
+    overlong.put_u16_be(12, 504)
+    overlong.set(508, 0x80)
+    overlong.set(509, 0x80)
+    overlong.set(510, 0x80)
+    overlong.set(511, 0x05)
+    let (decoded_overlong, overlong_end) = page_varint(overlong.view_of(), 508)
+    assert decoded_overlong == 5
+    assert overlong_end == 512
+    assert tr_branch_slot_ge(overlong.view_of(), 12, 504, 1, 5) == 0
+    assert tr_branch_slot_ge(overlong.view_of(), 12, 504, 1, 6) == 1
+
+    // Pointer below content, truncated 5-byte varint (4 bytes left), and truncated 4-byte varint (3 bytes left).
+    overlong.put_u16_be(12, 503)
+    assert tr_branch_slot_ge(overlong.view_of(), 12, 504, 1, 5) == NO_FRAME
+    overlong.put_u16_be(12, 504)
+    overlong.set(508, 0x81)
+    overlong.set(511, 0x80)
+    assert tr_branch_slot_ge(overlong.view_of(), 12, 504, 1, 5) == NO_FRAME
+    overlong.put_u16_be(12, 505)
+    overlong.set(509, 0x81)
+    assert tr_branch_slot_ge(overlong.view_of(), 12, 505, 1, 5) == NO_FRAME
+}
+
+test "ne_repack_end branchless fast path and #1695 total!=0" {
+    let p = std.bytes.Bytes.zeroed(512)
+    // 1-byte pay=1, 1-byte rowid=1 => body=pc+2, stop=pc+3 -> padded to pc+4 (at exact usable-4 = 508).
+    p.set(508, 1); p.set(509, 1)
+    assert ne_repack_end(p.view_of(), 0, 512, true, 477, 508)? == 512
+    // 1-byte pay=5, 1-byte rowid=127 => pc+2+5 = pc+7.
+    p.set(100, 5); p.set(101, 0x7f)
+    assert ne_repack_end(p.view_of(), 0, 512, true, 477, 100)? == 107
+    // 1-byte pay=5, 2-byte rowid=128 (0x81, 0x00) => pc+3+5 = pc+8.
+    p.set(120, 5); p.set(121, 0x81); p.set(122, 0x00)
+    assert ne_repack_end(p.view_of(), 0, 512, true, 477, 120)? == 128
+    // 1-byte pay=5, 3-byte rowid=16384 (0x81, 0x80, 0x00) => pc+4+5 = pc+9.
+    p.set(140, 5); p.set(141, 0x81); p.set(142, 0x80); p.set(143, 0x00)
+    assert ne_repack_end(p.view_of(), 0, 512, true, 477, 140)? == 149
+    // 4-byte rowid fallback (0x81, 0x80, 0x80, 0x00) => pc+5+5 = pc+10.
+    p.set(160, 5); p.set(161, 0x81); p.set(162, 0x80); p.set(163, 0x80); p.set(164, 0x00)
+    assert ne_repack_end(p.view_of(), 0, 512, true, 477, 160)? == 170
+    // 2-byte pay=130 fallback (0x81, 0x02), rowid=1 => pc+3+130 = pc+133.
+    p.set(200, 0x81); p.set(201, 0x02); p.set(202, 1)
+    assert ne_repack_end(p.view_of(), 0, 512, true, 477, 200)? == 333
+    // total == 0 must bypass the fast path and delegate to ne_span (invalid header 0x00 proves delegation;
+    // valid PAGE_LEAF_TABLE matches ne_span's exact stop).
+    p.set(0, 0)
+    p.set(400, 0); p.set(401, 1)
+    assert (try ne_repack_end(p.view_of(), 0, 512, true, 477, 400)) is .Err(.Corrupt)
+    p.set(0, PAGE_LEAF_TABLE)
+    let (_, want_stop, _) = ne_span(p.view_of(), 0, 400, 512)?
+    assert ne_repack_end(p.view_of(), 0, 512, true, 477, 400)? == want_stop
+    // Cell spilling past usable -> Corrupt.
+    p.set(490, 30); p.set(491, 1)
+    assert (try ne_repack_end(p.view_of(), 0, 512, true, 477, 490)) is .Err(.Corrupt)
+}
+
+test "slab_check_swap_into alloc_kind 0/1/2/3, count==1 swap, forged hints and reserved/64K" {
+    let g = geometry(512, 0)?
+    let spec = layout_tree(3, .Rowids(TableId { raw: 0 }))
+    let check = layout_scratch()
+    let cell_buf = std.bytes.Bytes.new()
+    let ref_img = std.bytes.Bytes.new()
+
+    // Helper page with 3 cells: [480..512) (32B), [440..480) (40B), [400..440) (40B).
+    let (p, _) = w9_build_leaf(512, [1i64, 2, 3], [30u64, 38, 38])?
+    let n = check_node(p.view_of(), pg(3), g, spec, mut check)?
+
+    // Case A: alloc_kind == 1 (unlink unmerged self freeblock, x = 1..3).
+    // Swap slot 1 (begin=440, old_len=40) with pay=36 (cell_len=38, x=2).
+    let pay36 = w9_make_pay(36, 11)
+    let fp = empty_free_plan()
+    let k = slab_check_swap_into(p.view_of(), 0, 512, 8, 3, 400, 440, 40, .Leaf(2), pay36.view_of(), 38, mut fp)?
+    assert k == SWAP_DIRECT && fp.alloc_kind == 1
+    let got = std.bytes.Bytes.new(); got.push_bytes(p.view_of())
+    w8_apply_swap_known(mut got, 0, 512, n, 1, 440, false, fp, 2, pay36.view_of())?
+    cell_body(.TableLeaf, .Some(2), pay36.view_of(), .None, 512, mut cell_buf)?
+    assert fd_image(p.view_of(), 0, 512, n, .Swap(1), cell_buf.view_of(), mut ref_img)?
+    assert std.slice.cmp<u8>(got.view_of(), ref_img.view_of()) is .Equal
+
+    // Case B: alloc_kind == 2 (shrink unmerged self freeblock, x >= 4).
+    // Swap slot 1 (40B) with pay=28 (cell_len=30, x=10).
+    let pay28 = w9_make_pay(28, 12)
+    let k2 = slab_check_swap_into(p.view_of(), 0, 512, 8, 3, 400, 440, 40, .Leaf(2), pay28.view_of(), 30, mut fp)?
+    assert k2 == SWAP_DIRECT && fp.alloc_kind == 2
+    got.clear(); got.push_bytes(p.view_of())
+    w8_apply_swap_known(mut got, 0, 512, n, 1, 440, false, fp, 2, pay28.view_of())?
+    cell_body(.TableLeaf, .Some(2), pay28.view_of(), .None, 512, mut cell_buf)?
+    assert fd_image(p.view_of(), 0, 512, n, .Swap(1), cell_buf.view_of(), mut ref_img)?
+    assert std.slice.cmp<u8>(got.view_of(), ref_img.view_of()) is .Equal
+
+    // Case C: alloc_kind == 3 with fp.size == 0 (slot 2 touches content=400, grows to 50B).
+    let pay48 = w9_make_pay(48, 13)
+    let k3 = slab_check_swap_into(p.view_of(), 0, 512, 8, 3, 400, 400, 40, .Leaf(3), pay48.view_of(), 50, mut fp)?
+    assert k3 == SWAP_DIRECT && fp.alloc_kind == 3 && fp.size == 0
+    got.clear(); got.push_bytes(p.view_of())
+    w8_apply_swap_known(mut got, 0, 512, n, 2, 400, false, fp, 3, pay48.view_of())?
+    cell_body(.TableLeaf, .Some(3), pay48.view_of(), .None, 512, mut cell_buf)?
+    assert fd_image(p.view_of(), 0, 512, n, .Swap(2), cell_buf.view_of(), mut ref_img)?
+    assert std.slice.cmp<u8>(got.view_of(), ref_img.view_of()) is .Equal
+
+    // Case D: alloc_kind == 3 with fp.size != 0 (slot 1 interior 40B, grows to 50B -> gap).
+    let k4 = slab_check_swap_into(p.view_of(), 0, 512, 8, 3, 400, 440, 40, .Leaf(2), pay48.view_of(), 50, mut fp)?
+    assert k4 == SWAP_DIRECT && fp.alloc_kind == 3 && fp.size == 40
+    got.clear(); got.push_bytes(p.view_of())
+    w8_apply_swap_known(mut got, 0, 512, n, 1, 440, false, fp, 2, pay48.view_of())?
+    cell_body(.TableLeaf, .Some(2), pay48.view_of(), .None, 512, mut cell_buf)?
+    assert fd_image(p.view_of(), 0, 512, n, .Swap(1), cell_buf.view_of(), mut ref_img)?
+    assert std.slice.cmp<u8>(got.view_of(), ref_img.view_of()) is .Equal
+
+    // Case E: merged self-fit (slot 0 at 480..512 merges with adjacent freeblock 440..480 -> 72B, alloc_kind == 2).
+    let n_got = check_node(got.view_of(), pg(3), g, spec, mut check)?
+    let pay20 = w9_make_pay(20, 14)
+    let k5 = slab_check_swap_into(got.view_of(), 0, 512, 8, 3, 350, 480, 32, .Leaf(1), pay20.view_of(), 22, mut fp)?
+    assert k5 == SWAP_DIRECT && fp.alloc_kind == 2
+    let got2 = std.bytes.Bytes.new(); got2.push_bytes(got.view_of())
+    w8_apply_swap_known(mut got2, 0, 512, n_got, 0, 480, false, fp, 1, pay20.view_of())?
+    cell_body(.TableLeaf, .Some(1), pay20.view_of(), .None, 512, mut cell_buf)?
+    assert fd_image(got.view_of(), 0, 512, n_got, .Swap(0), cell_buf.view_of(), mut ref_img)?
+    assert std.slice.cmp<u8>(got2.view_of(), ref_img.view_of()) is .Equal
+
+    // Case E2: alloc_kind == 0 (non-adjacent earlier freeblock wins -> slab_alloc_proved shrink with put_u32_be).
+    // 4 cells: 0=[480..512), 1=[450..480), 2=[410..450), 3=[380..410). Free slot 2 -> freeblock [410..450) (40B).
+    let (p4, _) = w9_build_leaf(512, [1i64, 2, 3, 4], [30u64, 28, 38, 28])?
+    let n4a = check_node(p4.view_of(), pg(3), g, spec, mut check)?
+    let of4: Option<u32> = .None
+    let .Some(fp4) = slab_check_remove_counted(p4.view_of(), pg(3), g, spec, n4a, 2, 410, 40, .None, mut of4)? else { assert false; return }
+    let io4 = SlabBytes { bytes: std.mem.replace(mut p4, std.bytes.Bytes.new()), base: 0 }
+    slab_apply(mut io4, 0, 512, .Remove(n4a, 2, fp4), [])?
+    let _ = std.mem.replace(mut p4, move io4.bytes)
+    let n4b = check_node(p4.view_of(), pg(3), g, spec, mut check)?
+    let k5b = slab_check_swap_into(p4.view_of(), 0, 512, 8, 3, 380, 480, 32, .Leaf(1), pay20.view_of(), 22, mut fp)?
+    assert k5b == SWAP_DIRECT && fp.alloc_kind == 0
+    let p4c = std.bytes.Bytes.new(); p4c.push_bytes(p4.view_of())
+    w8_apply_swap_known(mut p4c, 0, 512, n4b, 0, 480, false, fp, 1, pay20.view_of())?
+    cell_body(.TableLeaf, .Some(1), pay20.view_of(), .None, 512, mut cell_buf)?
+    assert fd_image(p4.view_of(), 0, 512, n4b, .Swap(0), cell_buf.view_of(), mut ref_img)?
+    assert std.slice.cmp<u8>(p4c.view_of(), ref_img.view_of()) is .Equal
+    let (fnxt, fsz) = ne_fb_pair(p4c.view_of(), 410)
+    assert fnxt == 480 && fsz == 18
+
+    // Case F: count == 1 swap preserves header count == 1 (after slab_reset_empty).
+    let (p1, _) = w9_build_leaf(512, [7i64], [10u64])?
+    let n1 = check_node(p1.view_of(), pg(3), g, spec, mut check)?
+    let pay14 = w9_make_pay(14, 15)
+    let k1 = slab_check_swap_into(p1.view_of(), 0, 512, 8, 1, 500, 500, 12, .Leaf(7), pay14.view_of(), 16, mut fp)?
+    assert k1 == SWAP_DIRECT
+    w8_apply_swap_known(mut p1, 0, 512, n1, 0, 500, false, fp, 7, pay14.view_of())?
+    assert std.bytes.load_u16_be(p1.view_of(), 3) == 1
+
+    // Case G: frags == 58 with x == 2 -> cannot unlink small, falls back to gap (alloc_kind == 3).
+    let pf58 = std.bytes.Bytes.zeroed(512)
+    pf58.set(0, PAGE_LEAF_TABLE)
+    pf58.put_u16_be(3, 2); pf58.put_u16_be(5, 300); pf58.set(7, 58)
+    pf58.put_u16_be(8, 300); pf58.put_u16_be(10, 400)
+    assert slab_check_swap_into(pf58.view_of(), 0, 512, 8, 2, 300, 400, 40, .Leaf(2), pay36.view_of(), 38, mut fp)? == SWAP_DIRECT
+    assert fp.alloc_kind == 3
+
+    // Case H: Forged FreePlan hints rejected with Err(.Corrupt).
+    let forged = std.bytes.Bytes.new(); forged.push_bytes(p.view_of())
+    assert (try w8_apply_swap_known(mut forged, 0, 512, n, 1, 440, false, FreePlan { link: 1, first: 440, after: 0, size: 40, frags: 0, write_frags: false, alloc_kind: 4 }, 2, pay36.view_of())) is .Err(.Corrupt)
+    assert (try w8_apply_swap_known(mut forged, 0, 512, n, 1, 440, false, FreePlan { link: 1, first: 440, after: 0, size: 40, frags: 58, write_frags: true, alloc_kind: 1 }, 2, pay36.view_of())) is .Err(.Corrupt)
+    assert (try w8_apply_swap_known(mut forged, 0, 512, n, 1, 440, false, FreePlan { link: 2, first: 440, after: 0, size: 40, frags: 0, write_frags: false, alloc_kind: 1 }, 2, pay36.view_of())) is .Err(.Corrupt)
+    assert (try w8_apply_swap_known(mut forged, 0, 512, n, 1, 440, false, FreePlan { link: 440, first: 440, after: 0, size: 40, frags: 0, write_frags: false, alloc_kind: 1 }, 2, pay36.view_of())) is .Err(.Corrupt)
+    assert (try w8_apply_swap_known(mut forged, 0, 512, n, 1, 440, false, FreePlan { link: 1, first: 440, after: 0, size: 40, frags: 0, write_frags: false, alloc_kind: 2 }, 2, pay36.view_of())) is .Err(.Corrupt)
+    assert (try w8_apply_swap_known(mut forged, 0, 512, n, 1, 440, false, FreePlan { link: 0, first: 50, after: 0, size: 0, frags: 0, write_frags: false, alloc_kind: 3 }, 2, pay48.view_of())) is .Err(.Corrupt)
+    assert (try w8_apply_swap_known(mut forged, 0, 512, n, 1, 440, false, FreePlan { link: 0, first: 400, after: 0, size: 0, frags: 61, write_frags: true, alloc_kind: 3 }, 2, pay20.view_of())) is .Err(.Corrupt)
+
+    // Case I: Reserved space (usable = 480) + 65,536-byte page (content == 0).
+    let gr = geometry(512, 32)?
+    let pr = std.bytes.Bytes.zeroed(512)
+    pr.set(0, PAGE_LEAF_TABLE); pr.put_u16_be(3, 2); pr.put_u16_be(5, 420)
+    pr.put_u16_be(8, 420); pr.put_u16_be(10, 450)
+    pr.set(420, 28); pr.set(421, 1); pr.set(450, 28); pr.set(451, 2)
+    let nr = check_node(pr.view_of(), pg(3), gr, spec, mut check)?
+    let p20 = w9_make_pay(20, 1)
+    let kr = slab_check_swap_into(pr.view_of(), 0, 480, 8, 2, 420, 450, 30, .Leaf(2), p20.view_of(), 22, mut fp)?
+    assert kr == SWAP_DIRECT && fp.alloc_kind == 2
+    let pr2 = std.bytes.Bytes.new(); pr2.push_bytes(pr.view_of())
+    w8_apply_swap_known(mut pr2, 0, 480, nr, 1, 450, false, fp, 2, p20.view_of())?
+    cell_body(.TableLeaf, .Some(2), p20.view_of(), .None, 480, mut cell_buf)?
+    assert fd_image(pr.view_of(), 0, 480, nr, .Swap(1), cell_buf.view_of(), mut ref_img)?
+    assert std.slice.cmp<u8>(pr2.view_range(0, 480), ref_img.view_range(0, 480)) is .Equal
+
+    let g64 = geometry(65536, 0)?
+    let p64 = std.bytes.Bytes.zeroed(65536)
+    p64.set(0, PAGE_LEAF_TABLE); p64.put_u16_be(3, 2); p64.put_u16_be(5, 65496)
+    p64.put_u16_be(8, 65496); p64.put_u16_be(10, 65516)
+    p64.set(65496, 18); p64.set(65497, 1); p64.set(65516, 18); p64.set(65517, 2)
+    let n64 = check_node(p64.view_of(), pg(3), g64, spec, mut check)?
+    let p10 = w9_make_pay(10, 2)
+    let k64 = slab_check_swap_into(p64.view_of(), 0, 65536, 8, 2, 65496, 65516, 20, .Leaf(2), p10.view_of(), 12, mut fp)?
+    assert k64 == SWAP_DIRECT && fp.alloc_kind == 2
+    let p64b = std.bytes.Bytes.new(); p64b.push_bytes(p64.view_of())
+    w8_apply_swap_known(mut p64b, 0, 65536, n64, 1, 65516, false, fp, 2, p10.view_of())?
+    cell_body(.TableLeaf, .Some(2), p10.view_of(), .None, 65536, mut cell_buf)?
+    assert fd_image(p64.view_of(), 0, 65536, n64, .Swap(1), cell_buf.view_of(), mut ref_img)?
+    assert std.slice.cmp<u8>(p64b.view_of(), ref_img.view_of()) is .Equal
+}
+
+test "slab_check_remove_counted known_free path matches exact walk across multi-freeblock page" {
+    let g = geometry(512, 0)?
+    let spec = layout_tree(3, .Rowids(TableId { raw: 0 }))
+    let check = layout_scratch()
+    let (p, _) = w9_build_leaf(512, [1i64, 2, 3, 4, 5, 6], [10u64, 10, 10, 10, 10, 10])?
+    // Remove slot 1 (488..500) and slot 3 (464..476) first to create 2 disjoint freeblocks.
+    let n0 = check_node(p.view_of(), pg(3), g, spec, mut check)?
+    let of0: Option<u32> = .None
+    let .Some(fp0) = slab_check_remove_counted(p.view_of(), pg(3), g, spec, n0, 1, 488, 12, .None, mut of0)? else { assert false; return }
+    let io = SlabBytes { bytes: std.mem.replace(mut p, std.bytes.Bytes.new()), base: 0 }
+    slab_apply(mut io, 0, 512, .Remove(n0, 1, fp0), [])?
+    let _ = std.mem.replace(mut p, move io.bytes)
+    let n1 = check_node(p.view_of(), pg(3), g, spec, mut check)?
+    let exact1 = w8_exact_free(p.view_of(), 0, n1)
+    assert of0 == .Some(exact1)
+    // Remove slot 2 (now at 464..476) using known_free vs .None.
+    let of_known: Option<u32> = .None
+    let of_none: Option<u32> = .None
+    let .Some(fp_k) = slab_check_remove_counted(p.view_of(), pg(3), g, spec, n1, 2, 464, 12, .Some(exact1), mut of_known)? else { assert false; return }
+    let .Some(fp_n) = slab_check_remove_counted(p.view_of(), pg(3), g, spec, n1, 2, 464, 12, .None, mut of_none)? else { assert false; return }
+    assert of_known == of_none
+    assert fp_k.link == fp_n.link && fp_k.first == fp_n.first && fp_k.after == fp_n.after && fp_k.size == fp_n.size
+}
+
+test "compact LeafCache, root separator cache, eviction, savepoints and fast_paths=0 parity" {
+    provide { std.sys.MemFs } {
+        let a = w8_open("/w9_fast", true)?
+        defer Database.close(move a)
+        let b = w8_open("/w9_slow", false)?
+        defer Database.close(move b)
+        let _ = a.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, pad TEXT)")?
+        let _ = b.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, pad TEXT)")?
+        let _ = a.exec("PRAGMA cache_size=4")?
+        let _ = b.exec("PRAGMA cache_size=4")?
+
+        // Out-of-order inserts exercising tr_rowid_hit hoisted edit_memo + tr_local_leaf head==0 fast path + splits.
+        let _ = a.exec("BEGIN")?; let _ = b.exec("BEGIN")?
+        for i in 0..240i64 {
+            let k = ((i * 73) % 240) + 1
+            let pa = if (i & 3) == 0 { own_bytes(b"abcdefghijklmnopqrstuvwx") } else { own_bytes(b"xy") }
+            let pb = if (i & 3) == 0 { own_bytes(b"abcdefghijklmnopqrstuvwx") } else { own_bytes(b"xy") }
+            w8_exec_args(mut a, "INSERT INTO t VALUES(?, ?, ?)", [.Int(k), .Int(i * 11), .Text(move pa)])?
+            w8_exec_args(mut b, "INSERT INTO t VALUES(?, ?, ?)", [.Int(k), .Int(i * 11), .Text(move pb)])?
+        }
+        // Duplicate key rejected cleanly on both.
+        assert !w8_try_args(mut a, "INSERT INTO t VALUES(?, ?, ?)", [.Int(42), .Int(0), .Text(own_bytes(b"dup"))])?
+        assert !w8_try_args(mut b, "INSERT INTO t VALUES(?, ?, ?)", [.Int(42), .Int(0), .Text(own_bytes(b"dup"))])?
+        let _ = a.exec("COMMIT")?; let _ = b.exec("COMMIT")?
+        assert fd_same(mut a, mut b, "SELECT count(*) || ':' || coalesce(sum(id), 0) || ':' || coalesce(sum(v), 0) FROM t")?
+
+        // Updates & deletes across multi-level tree populate rt_* on fast, NOT on slow.
+        let _ = a.exec("BEGIN")?; let _ = b.exec("BEGIN")?
+        for i in 1..120i64 {
+            let k = ((i * 29) % 240) + 1
+            let nv = if (i & 1) == 0 { i * 100000 } else { i }
+            w8_exec_args(mut a, "UPDATE t SET v = ? WHERE id = ?", [.Int(nv), .Int(k)])?
+            w8_exec_args(mut b, "UPDATE t SET v = ? WHERE id = ?", [.Int(nv), .Int(k)])?
+        }
+        assert a.session.tree.rt_gen != 0 && a.session.tree.rt_keys.len() > 0
+        assert b.session.tree.rt_gen == 0 && b.session.tree.lc_entries.len() == 0
+
+        // Nested savepoints: rollback discards edits and invalidates/re-syncs cache safely.
+        let _ = a.exec("SAVEPOINT s1")?; let _ = b.exec("SAVEPOINT s1")?
+        for i in 1..40i64 {
+            let k = i * 5
+            w8_exec_args(mut a, "DELETE FROM t WHERE id = ?", [.Int(k)])?
+            w8_exec_args(mut b, "DELETE FROM t WHERE id = ?", [.Int(k)])?
+        }
+        let _ = a.exec("SAVEPOINT s2")?; let _ = b.exec("SAVEPOINT s2")?
+        w8_exec_args(mut a, "UPDATE t SET v = ? WHERE id = ?", [.Int(-999), .Int(1)])?
+        w8_exec_args(mut b, "UPDATE t SET v = ? WHERE id = ?", [.Int(-999), .Int(1)])?
+        let _ = a.exec("ROLLBACK TO s2")?; let _ = b.exec("ROLLBACK TO s2")?
+        assert fd_same(mut a, mut b, "SELECT count(*) || ':' || coalesce(sum(id), 0) || ':' || coalesce(sum(v), 0) FROM t")?
+        let _ = a.exec("RELEASE s1")?; let _ = b.exec("RELEASE s1")?
+        // Grow past root split to force rt_gen invalidation.
+        for i in 241..340i64 {
+            w8_exec_args(mut a, "INSERT INTO t VALUES(?, ?, ?)", [.Int(i), .Int(i * 3), .Text(own_bytes(b"grow_payload_123456"))])?
+            w8_exec_args(mut b, "INSERT INTO t VALUES(?, ?, ?)", [.Int(i), .Int(i * 3), .Text(own_bytes(b"grow_payload_123456"))])?
+        }
+        let _ = a.exec("UPDATE t SET v = 777 WHERE id = 300")?
+        let _ = b.exec("UPDATE t SET v = 777 WHERE id = 300")?
+        let _ = a.exec("COMMIT")?; let _ = b.exec("COMMIT")?
+        assert fd_same(mut a, mut b, "SELECT count(*) || ':' || coalesce(sum(id), 0) || ':' || coalesce(sum(v), 0) FROM t")?
+        assert fd_ok(mut a)? && fd_ok(mut b)?
+
+        // Explicit tr_lc_drop clears rt_gen when root matches.
+        let r_raw = a.session.tree.rt_root
+        if r_raw != 0 {
+            a.session.tree.rt_gen = 1
+            a.session.tree.lc_gen = 1
+            tr_lc_drop(mut a.session.tree, PageId { raw: r_raw }, a.session.pager.mutation)
+            assert a.session.tree.rt_gen == 0
+        }
+    }
+}
+
+// ---- zero-copy index/clustered key comparison & slot search parity tests ----
+
+priv fn w9_rec_spec(terms: [SortTerm], nslots: u64) -> TreeSpec {
+    let slots: Vec<Field> = []
+    for i in 0..nslots { slots.push(.Column(ColumnId { raw: i.to_u32() })) }
+    let order: Vec<SortTerm> = []
+    for t in terms { order.push(t) }
+    TreeSpec {
+        id: TreeId { raw: 9 },
+        root: pg(2),
+        kind: .Clustered(TableId { raw: 0 }),
+        slots,
+        order,
+        unique: .None,
+    }
+}
+
+priv fn w9_encode_vals(vals: [OwnedVal]) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    put_record(vals, 0, [], mut out)?
+    out
+}
+
+priv fn w9_ord_code(o: Ordering) -> i8 {
+    match o { .Less => -1i8, .Equal => 0i8, .Greater => 1i8 }
+}
+
+priv fn w9_err_code(e: Error) -> i8 {
+    if e is .Corrupt { 10i8 }
+    else if e is .Unsupported { 11i8 }
+    else { 12i8 }
+}
+
+priv fn w9_assert_cmp_parity(spec: TreeSpec, left: [u8], right: [u8], terms: u32) {
+    let lrec = rec_new()
+    let rrec = rec_new()
+    let ref_res = try compare_split_slow(spec, left, right, terms, mut lrec, mut rrec)
+    let fast_res = try compare_split(spec, left, right, terms, mut lrec, mut rrec)
+    let ref_code = match ref_res { .Ok(o) => w9_ord_code(o), .Err(e) => w9_err_code(e) }
+    let fast_code = match fast_res { .Ok(o) => w9_ord_code(o), .Err(e) => w9_err_code(e) }
+    assert ref_code == fast_code
+    let probe = key_probe_new(spec, right, terms)
+    let kp = compare_probe_local(probe, left, right)
+    if kp != KP_FALLBACK {
+        assert kp == ref_code
+    }
+}
+
+priv fn w9_raw_rec(raw: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(raw)
+    b
+}
+
+test "zero-copy comparator parity across all serial types and int-vs-real edges" {
+    let cands: Vec<std.bytes.Bytes> = [
+        // Serial 0: NULL
+        w9_encode_vals([.Null])?,
+        // Serial 8/9: 0 and 1 constants
+        w9_encode_vals([.Int(0)])?,
+        w9_encode_vals([.Int(1)])?,
+        // Explicit 1-byte ints carrying 0 and 1 (non-canonical serial 1)
+        w9_raw_rec([2u8, 1u8, 0u8]),
+        w9_raw_rec([2u8, 1u8, 1u8]),
+        // Serial 1..6: 1/2/3/4/6/8-byte signed ints
+        w9_encode_vals([.Int(-128)])?,
+        w9_encode_vals([.Int(127)])?,
+        w9_encode_vals([.Int(-32768)])?,
+        w9_encode_vals([.Int(32767)])?,
+        w9_encode_vals([.Int(-8_388_608)])?,
+        w9_encode_vals([.Int(8_388_607)])?,
+        w9_encode_vals([.Int(-2_147_483_648)])?,
+        w9_encode_vals([.Int(2_147_483_647)])?,
+        w9_encode_vals([.Int(-140_737_488_355_328)])?,
+        w9_encode_vals([.Int(140_737_488_355_327)])?,
+        w9_encode_vals([.Int(std.i64.MIN)])?,
+        w9_encode_vals([.Int(std.i64.MAX)])?,
+        w9_encode_vals([.Int(9_007_199_254_740_991)])?,
+        w9_encode_vals([.Int(9_007_199_254_740_992)])?,
+        w9_encode_vals([.Int(9_007_199_254_740_993)])?,
+        w9_encode_vals([.Int(-9_007_199_254_740_993)])?,
+        // Serial 7: IEEE-754 f64 edges
+        w9_encode_vals([.Real(0.0)])?,
+        w9_encode_vals([.Real(-0.0)])?,
+        w9_encode_vals([.Real(1.0)])?,
+        w9_encode_vals([.Real(std.f64.from_bits(std.f64.to_bits(1.0) + 1))])?,
+        w9_encode_vals([.Real(-1.5)])?,
+        w9_encode_vals([.Real(9007199254740992.0)])?,
+        w9_encode_vals([.Real(-9223372036854775808.0)])?,
+        w9_encode_vals([.Real(-1.0e20)])?,
+        w9_encode_vals([.Real(9223372036854775808.0)])?,
+        w9_encode_vals([.Real(9223372036854774784.0)])?,
+        w9_encode_vals([.Real(std.f64.INFINITY)])?,
+        w9_encode_vals([.Real(-std.f64.INFINITY)])?,
+        w9_encode_vals([.Real(std.f64.from_bits(0x7ff8_0000_0000_0000u64))])?,
+        w9_encode_vals([.Real(std.f64.from_bits(0xfff8_0000_0000_0001u64))])?,
+        // TEXT (odd >= 13) and BLOB (even >= 12)
+        w9_encode_vals([.Text([])])?,
+        w9_encode_vals([.Text(b"a".to_vec())])?,
+        w9_encode_vals([.Text(b"Z".to_vec())])?,
+        w9_encode_vals([.Text(b"0123456789abcdef".to_vec())])?,
+        w9_encode_vals([.Text(tt_text(1, 70))])?,
+        w9_encode_vals([.Blob([])])?,
+        w9_encode_vals([.Blob([0u8])])?,
+        w9_encode_vals([.Blob(b"a".to_vec())])?,
+        w9_encode_vals([.Blob(tt_text(2, 70))])?,
+        // Reserved serials 10 and 11
+        w9_raw_rec([2u8, 10u8]),
+        w9_raw_rec([2u8, 11u8]),
+        // Truncated / corrupt records
+        w9_raw_rec([]),
+        w9_raw_rec([0u8]),
+        w9_raw_rec([5u8, 1u8, 2u8]),
+        w9_raw_rec([2u8, 4u8, 1u8, 2u8]),
+        w9_raw_rec([2u8, 1u8, 7u8, 9u8]),
+        w9_raw_rec([2u8, 0x81u8]),
+    ]
+    let colls: [Collation] = [.Binary, .NoCase, .RTrim]
+    let dirs: [Direction] = [.Asc, .Desc]
+    for c in colls {
+        for d in dirs {
+            let spec = w9_rec_spec([SortTerm { field: 0, coll: c, direction: d }], 1)
+            for i in 0..cands.len() {
+                for j in 0..cands.len() {
+                    w9_assert_cmp_parity(spec, cands[i].view_of(), cands[j].view_of(), 1)
+                }
+            }
+        }
+    }
+    // Verify specific exact SQLite int-vs-real & NaN outcomes explicitly.
+    let asc = w9_rec_spec([SortTerm { field: 0, coll: .Binary, direction: .Asc }], 1)
+    let lr = rec_new(); let rr = rec_new()
+    let r_null = w9_encode_vals([.Null])?
+    let r_nan = w9_encode_vals([.Real(std.f64.from_bits(0x7ff8_0000_0000_0000u64))])?
+    let r_zero = w9_encode_vals([.Int(0)])?
+    let r_nzero = w9_encode_vals([.Real(-0.0)])?
+    let r_p53 = w9_encode_vals([.Int(9_007_199_254_740_992)])?
+    let r_p53_1 = w9_encode_vals([.Int(9_007_199_254_740_993)])?
+    let r_fp53 = w9_encode_vals([.Real(9007199254740992.0)])?
+    let r_imax = w9_encode_vals([.Int(std.i64.MAX)])?
+    let r_f2_63 = w9_encode_vals([.Real(9223372036854775808.0)])?
+    let r_fmax = w9_encode_vals([.Real(9223372036854774784.0)])?
+    let r_imin = w9_encode_vals([.Int(std.i64.MIN)])?
+    let r_fmin = w9_encode_vals([.Real(-9223372036854775808.0)])?
+    assert compare_split(asc, r_nan.view_of(), r_null.view_of(), 1, mut lr, mut rr)? is .Equal
+    assert compare_split(asc, r_zero.view_of(), r_nzero.view_of(), 1, mut lr, mut rr)? is .Equal
+    assert compare_split(asc, r_p53.view_of(), r_fp53.view_of(), 1, mut lr, mut rr)? is .Equal
+    assert compare_split(asc, r_p53_1.view_of(), r_fp53.view_of(), 1, mut lr, mut rr)? is .Greater
+    assert compare_split(asc, r_imax.view_of(), r_f2_63.view_of(), 1, mut lr, mut rr)? is .Less
+    assert compare_split(asc, r_imax.view_of(), r_fmax.view_of(), 1, mut lr, mut rr)? is .Greater
+    assert compare_split(asc, r_imin.view_of(), r_fmin.view_of(), 1, mut lr, mut rr)? is .Equal
+}
+
+test "zero-copy comparator collations across lengths 0..40, boundaries, NUL and RTRIM" {
+    let strs: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Text([])])?,
+        w9_encode_vals([.Text(b"@".to_vec())])?,
+        w9_encode_vals([.Text(b"A".to_vec())])?,
+        w9_encode_vals([.Text(b"Z".to_vec())])?,
+        w9_encode_vals([.Text(b"[".to_vec())])?,
+        w9_encode_vals([.Text(b"`".to_vec())])?,
+        w9_encode_vals([.Text(b"a".to_vec())])?,
+        w9_encode_vals([.Text(b"z".to_vec())])?,
+        w9_encode_vals([.Text(b"{".to_vec())])?,
+        w9_encode_vals([.Text([0x80u8, 0xc3u8, 0x89u8, 0xffu8])])?,
+        w9_encode_vals([.Text([0x80u8, 0xc3u8, 0xa9u8, 0xffu8])])?,
+        w9_encode_vals([.Text(b"a\x00".to_vec())])?,
+        w9_encode_vals([.Text(b"a\x00A".to_vec())])?,
+        w9_encode_vals([.Text(b"a\x00z".to_vec())])?,
+        w9_encode_vals([.Text(b"a\x00AZ".to_vec())])?,
+        w9_encode_vals([.Text(b"01234567\x00A".to_vec())])?,
+        w9_encode_vals([.Text(b"01234567\x00z".to_vec())])?,
+        w9_encode_vals([.Text(b"abc".to_vec())])?,
+        w9_encode_vals([.Text(b"abc   ".to_vec())])?,
+        w9_encode_vals([.Text(b"abc\t".to_vec())])?,
+        w9_encode_vals([.Text(b"abc\x00".to_vec())])?,
+        w9_encode_vals([.Text(b"abc\t  ".to_vec())])?,
+        w9_encode_vals([.Text(b"   ".to_vec())])?,
+    ]
+    for n in 0..41u64 {
+        let up: Vec<u8> = []
+        let lo: Vec<u8> = []
+        for k in 0..n {
+            let ch = (65 + (k % 26)).to_u8()
+            up.push(ch)
+            lo.push(ch + 32)
+        }
+        strs.push(w9_encode_vals([.Text(move up)])?)
+        strs.push(w9_encode_vals([.Text(move lo)])?)
+    }
+    for c in [Collation.Binary, Collation.NoCase, Collation.RTrim] {
+        for d in [Direction.Asc, Direction.Desc] {
+            let spec = w9_rec_spec([SortTerm { field: 0, coll: c, direction: d }], 1)
+            for i in 0..strs.len() {
+                for j in 0..strs.len() {
+                    w9_assert_cmp_parity(spec, strs[i].view_of(), strs[j].view_of(), 1)
+                }
+            }
+        }
+    }
+}
+
+test "zero-copy comparator composite, repeated-column, trailing-payload and >8-term fallback" {
+    // 2-col, 3-col, 4-col composite with mixed collations & directions + trailing non-PK columns.
+    let spec4 = w9_rec_spec([
+        SortTerm { field: 0, coll: .NoCase, direction: .Asc },
+        SortTerm { field: 1, coll: .Binary, direction: .Desc },
+        SortTerm { field: 2, coll: .RTrim, direction: .Asc },
+        SortTerm { field: 3, coll: .Binary, direction: .Asc },
+    ], 10)
+    let r1 = w9_encode_vals([.Text(b"Alpha".to_vec()), .Int(10), .Text(b"x  ".to_vec()), .Int(1), .Text(b"trail1".to_vec()), .Int(99)])?
+    let r2 = w9_encode_vals([.Text(b"alpha".to_vec()), .Int(10), .Text(b"x".to_vec()), .Int(2), .Text(b"trail2".to_vec()), .Null])?
+    let r3 = w9_encode_vals([.Text(b"alpha".to_vec()), .Int(9), .Text(b"z".to_vec()), .Int(0)])?
+    for terms in [1u32, 2u32, 3u32, 4u32] {
+        w9_assert_cmp_parity(spec4, r1.view_of(), r2.view_of(), terms)
+        w9_assert_cmp_parity(spec4, r2.view_of(), r1.view_of(), terms)
+        w9_assert_cmp_parity(spec4, r1.view_of(), r3.view_of(), terms)
+    }
+    // Trailing non-PK column with reserved serial 10 must fall back and report Unsupported.
+    let bad_trail = w9_raw_rec([3u8, 8u8, 10u8])
+    let good_pk = w9_encode_vals([.Int(0), .Int(5)])?
+    let spec1 = w9_rec_spec([SortTerm { field: 0, coll: .Binary, direction: .Asc }], 2)
+    w9_assert_cmp_parity(spec1, bad_trail.view_of(), good_pk.view_of(), 1)
+    let lr = rec_new(); let rr = rec_new()
+    assert try { compare_split(spec1, bad_trail.view_of(), good_pk.view_of(), 1, mut lr, mut rr)?; false } catch { e => e is .Unsupported }
+
+    // Repeated column with different collations & directions (non-sequential field mapping).
+    let rep_spec = w9_rec_spec([
+        SortTerm { field: 0, coll: .NoCase, direction: .Asc },
+        SortTerm { field: 0, coll: .Binary, direction: .Desc },
+    ], 2)
+    let ra = w9_encode_vals([.Text(b"AbC".to_vec()), .Int(1)])?
+    let rb = w9_encode_vals([.Text(b"abc".to_vec()), .Int(2)])?
+    w9_assert_cmp_parity(rep_spec, ra.view_of(), rb.view_of(), 2)
+    w9_assert_cmp_parity(rep_spec, rb.view_of(), ra.view_of(), 2)
+    // "AbC" == "abc" under NOCASE; "AbC" < "abc" under BINARY -> flipped to Greater under DESC.
+    assert compare_split(rep_spec, ra.view_of(), rb.view_of(), 2, mut lr, mut rr)? is .Greater
+
+    // Out-of-order fields [1, 0].
+    let ooo_spec = w9_rec_spec([
+        SortTerm { field: 1, coll: .Binary, direction: .Asc },
+        SortTerm { field: 0, coll: .Binary, direction: .Asc },
+    ], 2)
+    w9_assert_cmp_parity(ooo_spec, ra.view_of(), rb.view_of(), 2)
+
+    // 9-term composite (> KP_MAX_TERMS = 8) falls back cleanly.
+    let t9: Vec<SortTerm> = []
+    let v9a: Vec<OwnedVal> = []
+    let v9b: Vec<OwnedVal> = []
+    for i in 0..9u32 {
+        t9.push(SortTerm { field: i, coll: .Binary, direction: .Asc })
+        v9a.push(.Int(i.to_i64()))
+        v9b.push(.Int(if i == 8 { 99 } else { i.to_i64() }))
+    }
+    let spec9 = w9_rec_spec(t9.view_of(), 9)
+    let rec9a = w9_encode_vals(v9a.view_of())?
+    let rec9b = w9_encode_vals(v9b.view_of())?
+    assert !key_probe_new(spec9, rec9b.view_of(), 9).valid
+    w9_assert_cmp_parity(spec9, rec9a.view_of(), rec9b.view_of(), 9)
+    assert compare_split(spec9, rec9a.view_of(), rec9b.view_of(), 9, mut lr, mut rr)? is .Less
+}
+
+test "index tree 4-frame eviction, overflow leaf/branch keys, mixed serials and remove_certified" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w9-idx-evict")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        // 512-byte pages: max_local for index is (512-12)*64/255 - 23 = 102 bytes.
+        let img = tt_image(512, 0, [PAGE_LEAF_INDEX], 0)?
+        let p = tt_open(dir, "db", img.view_of(), 4)?
+        defer Pager.close(move p)
+        let spec = TreeSpec {
+            id: TreeId { raw: 1 },
+            root: pg(2),
+            kind: .Secondary(IndexId { raw: 0 }),
+            slots: [.Column(ColumnId { raw: 0 }), .Rowid],
+            order: [
+                SortTerm { field: 0, coll: .NoCase, direction: .Asc },
+                SortTerm { field: 1, coll: .Binary, direction: .Asc },
+            ],
+            unique: .None,
+        }
+        let w = tree_work()
+        begin(mut p, .Explicit)?
+        // Mix short (1-byte serial), 2-byte serial (len 70), overflow (len 260), NULL, INT, REAL, BLOB.
+        let keys: Vec<std.bytes.Bytes> = []
+        for i in 0..80i64 {
+            let k = (i * 37) % 80
+            let val: OwnedVal = if (k % 7) == 0 {
+                .Text(tt_text(k.to_u64(), 260))
+            } else if (k % 7) == 1 {
+                .Text(tt_text(k.to_u64(), 70))
+            } else if (k % 7) == 2 {
+                .Null
+            } else if (k % 7) == 3 {
+                .Int(k * 1000 - 40000)
+            } else if (k % 7) == 4 {
+                .Real(k.to_f64() + 0.25)
+            } else if (k % 7) == 5 {
+                .Blob(tt_text(k.to_u64(), 12))
+            } else {
+                .Text(tt_text(k.to_u64(), 10))
+            }
+            let rec = w9_encode_vals([move val, .Int(k)])?
+            change_cell(mut p, spec, .Add(.Record(rec.view_of(), 2), rec.view_of()), mut w)?
+            keys.push(move rec)
+        }
+        // Collation-equal stranger must fail remove_certified with Corrupt without deleting the entry.
+        let tbl = Table { name: "t", root: 0, sql: "", cols: [], rowid_alias: .None, without_rowid: false }
+        let orig = w9_encode_vals([.Text(own_bytes(b"HelloKey")), .Int(999)])?
+        let stranger = w9_encode_vals([.Text(own_bytes(b"hellokey")), .Int(999)])?
+        change_cell(mut p, spec, .Add(.Record(orig.view_of(), 2), orig.view_of()), mut w)?
+        assert try { remove_certified(mut p, tbl, spec, stranger.view_of(), mut w)?; false } catch { e => e is .Corrupt }
+        remove_certified(mut p, tbl, spec, orig.view_of(), mut w)?
+        // Remove half of the keys (covering both local & overflow, leaf & interior branch deletes).
+        for i in 0..40u64 {
+            remove_certified(mut p, tbl, spec, keys[i].view_of(), mut w)?
+        }
+        // Remaining half must be found by exact tr_find_record and seek, deleted half must not.
+        for i in 0..keys.len() {
+            let found = tr_find_record(mut p, spec, keys[i].view_of(), 2, mut w)?.0
+            assert found == (i >= 40)
+            let c = open_cursor(p, spec, .Current, .Asc)
+            let pos = seek(mut p, spec, mut c, .Record(keys[i].view_of(), 2), .Lower, mut w.decode)?
+            if i >= 40 {
+                let .Some(pl) = pos else { fail Error.Corrupt }
+                let d = payload_at(mut p, spec, c, pl)?
+                load_payload(mut p, .Current, d, mut w.decode.bytes)?
+                assert mu_bytes(w.decode.bytes.view_of(), keys[i].view_of())
+            }
+        }
+        assert tt_account(mut p, [spec], [1])?
+        abort(mut p)?
+    }
+    provide { std.sys.MemFs } {
+        let db = w8_open("/w9_wr_stress", true)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; PRAGMA cache_size=4;")?
+        let _ = db.exec("CREATE TABLE wr(k TEXT, id INT, v INT, pad TEXT, PRIMARY KEY(k, id)) WITHOUT ROWID;")?
+        let _ = db.exec("CREATE INDEX idx_pad ON wr(pad);")?
+        let _ = db.exec("BEGIN")?
+        for i in 0..160i64 {
+            let k = (i * 53) % 160
+            let key_txt = if (k % 5) == 0 { tt_text(k.to_u64(), 180) } else { tt_text(k.to_u64(), 12) }
+            let pad_txt = tt_text((k + 3).to_u64(), if (k % 4) == 0 { 140 } else { 14 })
+            w8_exec_args(mut db, "INSERT INTO wr VALUES(?, ?, ?, ?)", [.Text(move key_txt), .Int(k), .Int(k * 7), .Text(move pad_txt)])?
+        }
+        for i in 0..80i64 {
+            let k = (i * 19) % 160
+            let key_txt = if (k % 5) == 0 { tt_text(k.to_u64(), 180) } else { tt_text(k.to_u64(), 12) }
+            w8_exec_args(mut db, "INSERT OR REPLACE INTO wr VALUES(?, ?, ?, ?)", [.Text(move key_txt), .Int(k), .Int(k * 100), .Text(own_bytes(b"replaced"))])?
+        }
+        for i in 0..40i64 {
+            let k = i * 4
+            let key_txt = if (k % 5) == 0 { tt_text(k.to_u64(), 180) } else { tt_text(k.to_u64(), 12) }
+            w8_exec_args(mut db, "DELETE FROM wr WHERE k = ? AND id = ?", [.Text(move key_txt), .Int(k)])?
+        }
+        let _ = db.exec("COMMIT")?
+        assert fd_ok(mut db)?
+        assert fd_pragma(mut db, "SELECT count(*) FROM wr")? == 120
+    }
+}
+
+test "tr_record_slot matches linear compare_split_slow on binary/int/composite/desc/mixed pages" {
+    provide { std.sys.MemFs } {
+        let db = w8_open("/w9_wr_shapes", true)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; PRAGMA cache_size=4;")?
+        let _ = db.exec("CREATE TABLE t_txt(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;")?
+        let _ = db.exec("CREATE TABLE t_txt_d(k TEXT PRIMARY KEY DESC, v INT) WITHOUT ROWID;")?
+        let _ = db.exec("CREATE TABLE t_int(k INT PRIMARY KEY, v INT) WITHOUT ROWID;")?
+        let _ = db.exec("CREATE TABLE t_ii(a INT, b INT, v INT, PRIMARY KEY(a, b DESC)) WITHOUT ROWID;")?
+        let _ = db.exec("BEGIN")?
+        for i in 0..120i64 {
+            let k = (i * 43) % 120
+            let s1 = tt_text(k.to_u64(), if (k % 9) == 0 { 72 } else if (k % 5) == 0 { 16 } else { 8 })
+            s1[0] = (48 + (k / 100) % 10).to_u8(); s1[1] = (48 + (k / 10) % 10).to_u8(); s1[2] = (48 + k % 10).to_u8()
+            let s2 = s1.clone()
+            w8_exec_args(mut db, "INSERT INTO t_txt VALUES(?, ?)", [.Text(move s1), .Int(k)])?
+            w8_exec_args(mut db, "INSERT INTO t_txt_d VALUES(?, ?)", [.Text(move s2), .Int(k)])?
+            w8_exec_args(mut db, "INSERT INTO t_int VALUES(?, ?)", [.Int(k * 1000 - 60000), .Int(k)])?
+            w8_exec_args(mut db, "INSERT INTO t_ii VALUES(?, ?, ?)", [.Int(k % 15), .Int(k * 17), .Int(k)])?
+        }
+        // Trigger descending seek + range seek + update + replace on all 4 shapes.
+        let _ = db.exec("INSERT OR REPLACE INTO t_txt VALUES('aaaaaaaa', 999);")?
+        let _ = db.exec("DELETE FROM t_int WHERE k = -60000;")?
+        let _ = db.exec("DELETE FROM t_ii WHERE a = 0 AND b = 0;")?
+        let _ = db.exec("COMMIT")?
+        assert fd_ok(mut db)?
+        assert fd_pragma(mut db, "SELECT count(*) FROM t_txt_d")? == 120
+        assert fd_pragma(mut db, "SELECT count(*) FROM t_int")? == 119
+        assert fd_pragma(mut db, "SELECT count(*) FROM t_ii")? == 119
+        // Compare tr_record_slot directly against linear compare_split_slow on every
+        // leaf and interior branch page of the 4 WITHOUT ROWID trees above.
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let clustered = 0u64
+        let leaves = 0u64
+        let branches = 0u64
+        let done_hits = 0u64
+        for ts in cat.trees {
+            if ts.kind is .Clustered(_) {
+                clustered += 1
+                w9_check_tree_pages(mut db.session.pager, ts, mut leaves, mut branches, mut done_hits)?
+            }
+        }
+        assert clustered == 4 && leaves > 0 && branches > 0 && done_hits > 0
+    }
+    // Direct parity on synthetic local Leaf and Branch pages (both usable=512 -> max_local=102
+    // and usable=1024 -> max_local=230 >= 127) covering every tr_record_slot dispatch path:
+    // text1, text1 DESC, int1 (1-col and 2-col hlen==3), text+int2 (ASC and ASC/DESC),
+    // int+int2 DESC, and mixed/collated, including before/between/after miss probes.
+    let txt_spec = w9_rec_spec([SortTerm { field: 0, coll: .Binary, direction: .Asc }], 2)
+    let txt_recs: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Text([]), .Int(0)])?,
+        w9_encode_vals([.Text(b"alpha".to_vec()), .Int(1)])?,
+        w9_encode_vals([.Text(b"beta".to_vec()), .Int(2)])?,
+        w9_encode_vals([.Text(b"beta".to_vec()), .Int(3)])?,
+        w9_encode_vals([.Text(b"gamma".to_vec()), .Int(4)])?,
+    ]
+    let txt_probes: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Text([])])?,
+        w9_encode_vals([.Text(b"a".to_vec())])?,
+        w9_encode_vals([.Text(b"alpha".to_vec())])?,
+        w9_encode_vals([.Text(b"alpha0".to_vec())])?,
+        w9_encode_vals([.Text(b"beta".to_vec())])?,
+        w9_encode_vals([.Text(b"delta".to_vec())])?,
+        w9_encode_vals([.Text(b"gamma".to_vec())])?,
+        w9_encode_vals([.Text(b"zeta".to_vec())])?,
+    ]
+    w9_check_idx_page_shapes(txt_spec, 1, txt_recs.view_of(), txt_probes.view_of())?
+
+    let txt_desc_spec = w9_rec_spec([SortTerm { field: 0, coll: .Binary, direction: .Desc }], 2)
+    let txt_desc_recs: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Text(b"gamma".to_vec()), .Int(4)])?,
+        w9_encode_vals([.Text(b"beta".to_vec()), .Int(2)])?,
+        w9_encode_vals([.Text(b"beta".to_vec()), .Int(3)])?,
+        w9_encode_vals([.Text(b"alpha".to_vec()), .Int(1)])?,
+        w9_encode_vals([.Text([]), .Int(0)])?,
+    ]
+    w9_check_idx_page_shapes(txt_desc_spec, 1, txt_desc_recs.view_of(), txt_probes.view_of())?
+
+    let int_spec = w9_rec_spec([SortTerm { field: 0, coll: .Binary, direction: .Asc }], 1)
+    let int_recs: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Int(-1000)])?,
+        w9_encode_vals([.Int(0)])?,
+        w9_encode_vals([.Int(1)])?,
+        w9_encode_vals([.Int(42)])?,
+        w9_encode_vals([.Int(100000)])?,
+    ]
+    let int_probes: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Int(-2000)])?,
+        w9_encode_vals([.Int(-1000)])?,
+        w9_encode_vals([.Int(-1)])?,
+        w9_encode_vals([.Int(0)])?,
+        w9_encode_vals([.Int(1)])?,
+        w9_encode_vals([.Int(2)])?,
+        w9_encode_vals([.Int(42)])?,
+        w9_encode_vals([.Int(999999)])?,
+    ]
+    w9_check_idx_page_shapes(int_spec, 1, int_recs.view_of(), int_probes.view_of())?
+
+    // 2-column int1 records (hlen == 3, non-reserved trailing serial type) hit kp_slot_int1's
+    // max_local >= 127 specialized leaf loop when usable == 1024.
+    let int2c_spec = w9_rec_spec([SortTerm { field: 0, coll: .Binary, direction: .Asc }], 2)
+    let int2c_recs: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Int(-1000), .Int(7)])?,
+        w9_encode_vals([.Int(0), .Int(7)])?,
+        w9_encode_vals([.Int(1), .Int(7)])?,
+        w9_encode_vals([.Int(42), .Int(7)])?,
+        w9_encode_vals([.Int(100000), .Int(7)])?,
+    ]
+    w9_check_idx_page_shapes(int2c_spec, 1, int2c_recs.view_of(), int_probes.view_of())?
+
+    let ti_spec = w9_rec_spec([
+        SortTerm { field: 0, coll: .Binary, direction: .Asc },
+        SortTerm { field: 1, coll: .Binary, direction: .Asc },
+    ], 2)
+    let ti_recs: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Text(b"a".to_vec()), .Int(1)])?,
+        w9_encode_vals([.Text(b"a".to_vec()), .Int(5)])?,
+        w9_encode_vals([.Text(b"b".to_vec()), .Int(-3)])?,
+        w9_encode_vals([.Text(b"b".to_vec()), .Int(2)])?,
+    ]
+    let ti_probes: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Text(b"a".to_vec()), .Int(0)])?,
+        w9_encode_vals([.Text(b"a".to_vec()), .Int(1)])?,
+        w9_encode_vals([.Text(b"a".to_vec()), .Int(3)])?,
+        w9_encode_vals([.Text(b"a".to_vec()), .Int(9)])?,
+        w9_encode_vals([.Text(b"b".to_vec()), .Int(-3)])?,
+        w9_encode_vals([.Text(b"b".to_vec()), .Int(10)])?,
+        w9_encode_vals([.Text(b"c".to_vec()), .Int(0)])?,
+    ]
+    w9_check_idx_page_shapes(ti_spec, 2, ti_recs.view_of(), ti_probes.view_of())?
+
+    let ti_desc_spec = w9_rec_spec([
+        SortTerm { field: 0, coll: .Binary, direction: .Asc },
+        SortTerm { field: 1, coll: .Binary, direction: .Desc },
+    ], 2)
+    let ti_desc_recs: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Text(b"a".to_vec()), .Int(5)])?,
+        w9_encode_vals([.Text(b"a".to_vec()), .Int(1)])?,
+        w9_encode_vals([.Text(b"b".to_vec()), .Int(2)])?,
+        w9_encode_vals([.Text(b"b".to_vec()), .Int(2)])?,
+        w9_encode_vals([.Text(b"b".to_vec()), .Int(-3)])?,
+    ]
+    w9_check_idx_page_shapes(ti_desc_spec, 2, ti_desc_recs.view_of(), ti_probes.view_of())?
+
+    let ii_desc_spec = w9_rec_spec([
+        SortTerm { field: 0, coll: .Binary, direction: .Asc },
+        SortTerm { field: 1, coll: .Binary, direction: .Desc },
+    ], 2)
+    let ii_desc_recs: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Int(1), .Int(20)])?,
+        w9_encode_vals([.Int(1), .Int(10)])?,
+        w9_encode_vals([.Int(1), .Int(10)])?,
+        w9_encode_vals([.Int(1), .Int(-5)])?,
+        w9_encode_vals([.Int(3), .Int(7)])?,
+        w9_encode_vals([.Int(3), .Int(0)])?,
+    ]
+    let ii_probes: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Int(0), .Int(99)])?,
+        w9_encode_vals([.Int(1), .Int(50)])?,
+        w9_encode_vals([.Int(1), .Int(20)])?,
+        w9_encode_vals([.Int(1), .Int(15)])?,
+        w9_encode_vals([.Int(1), .Int(10)])?,
+        w9_encode_vals([.Int(1), .Int(0)])?,
+        w9_encode_vals([.Int(1), .Int(-9)])?,
+        w9_encode_vals([.Int(2), .Int(0)])?,
+        w9_encode_vals([.Int(3), .Int(7)])?,
+        w9_encode_vals([.Int(3), .Int(-1)])?,
+        w9_encode_vals([.Int(4), .Int(0)])?,
+    ]
+    w9_check_idx_page_shapes(ii_desc_spec, 2, ii_desc_recs.view_of(), ii_probes.view_of())?
+
+    let mix_spec = w9_rec_spec([SortTerm { field: 0, coll: .NoCase, direction: .Asc }], 2)
+    let mix_recs: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Null, .Int(0)])?,
+        w9_encode_vals([.Int(-5), .Int(1)])?,
+        w9_encode_vals([.Real(1.5), .Int(2)])?,
+        w9_encode_vals([.Int(10), .Int(3)])?,
+        w9_encode_vals([.Text(b"Apple".to_vec()), .Int(4)])?,
+        w9_encode_vals([.Text(b"banana".to_vec()), .Int(5)])?,
+        w9_encode_vals([.Blob([1u8, 2u8]), .Int(6)])?,
+    ]
+    let mix_probes: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Null])?,
+        w9_encode_vals([.Int(-10)])?,
+        w9_encode_vals([.Int(-5)])?,
+        w9_encode_vals([.Int(1)])?,
+        w9_encode_vals([.Real(1.5)])?,
+        w9_encode_vals([.Real(10.0)])?,
+        w9_encode_vals([.Text(b"apple".to_vec())])?,
+        w9_encode_vals([.Text(b"BANANA".to_vec())])?,
+        w9_encode_vals([.Text(b"cherry".to_vec())])?,
+        w9_encode_vals([.Blob([0u8])])?,
+        w9_encode_vals([.Blob([1u8, 2u8])])?,
+        w9_encode_vals([.Blob([9u8])])?,
+    ]
+    w9_check_idx_page_shapes(mix_spec, 1, mix_recs.view_of(), mix_probes.view_of())?
+}
+
+priv fn w9_check_tree_pages(mut p: Pager, ts: TreeSpec, mut leaves: u64, mut branches: u64,
+                            mut done_hits: u64) needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let u = g.usable
+    let max_local = (u - 12) * 64 / 255 - 23
+    let lock_pg = lock_page(g).to_u32()
+    let stack: Vec<PageId> = [ts.root]
+    let terms = ts.order.len().to_u32()
+    while stack.len() > 0 {
+        let pid = match (try stack.pop()) { .Ok(v) => v, .Err(_) => fail Error.Corrupt }
+        let tk = fetch(mut p, pid, .Current, .Seek)?
+        let snap = std.bytes.Bytes.new()
+        let nd = {
+            let pv = page_view(p, tk)?
+            snap.push_bytes(pv[0..u])
+            tr_head(pv, pid, g, ts)?
+        }
+        let is_branch = nd.kind is .IndexBranch
+        if is_branch { branches += 1 } else { leaves += 1 }
+        let sk: SlotKind = if is_branch { .Branch } else { .Leaf }
+        let page = snap.view_of()
+        let first = nd.first.to_u64()
+        let recs: Vec<std.bytes.Bytes> = []
+        for i in 0..nd.count {
+            let at = first + 2 * i.to_u64()
+            let off = (page[at].to_u64() << 8) | page[at + 1].to_u64()
+            let start = if is_branch {
+                stack.push(pg(std.bytes.load_u32_be(page, off)))
+                off + 4
+            } else { off }
+            let (total, body) = page_varint(page, start)
+            assert body != 0 && total <= max_local && body + total <= u
+            recs.push(w9_raw_rec(page[body..body + total]))
+        }
+        if is_branch {
+            let .Some(rp) = nd.right else { fail Error.Corrupt }
+            stack.push(rp)
+        }
+        for pi in 0..recs.len() {
+            let probe_bytes = recs[pi].view_of()
+            for t in 1u32..(terms + 1u32) {
+                done_hits += w9_check_slot_vs_slow(page, pid.raw, lock_pg, first, nd.content.to_u64(),
+                    nd.count, sk, max_local, ts, t, recs.view_of(), probe_bytes)?
+            }
+        }
+    }
+}
+
+priv fn w9_build_index_page(usable: u64, recs: [std.bytes.Bytes], branch: bool) -> (std.bytes.Bytes, u64) fails { Error } {
+    let page = std.bytes.Bytes.zeroed(usable)
+    page.set(0, if branch { PAGE_INTERIOR_INDEX } else { PAGE_LEAF_INDEX })
+    page.put_u16_be(3, recs.len.to_u16())
+    let first: u64 = if branch { 12 } else { 8 }
+    if branch { page.put_u32_be(8, (recs.len + 100).to_u32()) }
+    let brk = usable
+    let cell = std.bytes.Bytes.new()
+    for i in 0..recs.len {
+        let kind: NodeKind = if branch { .IndexBranch } else { .IndexLeaf }
+        cell_body(kind, .None, recs[i].view_of(), .None, usable, mut cell)?
+        let prefix: u64 = if branch { 4 } else { 0 }
+        let nbyte = std.num.max(4u64, prefix + cell.len())
+        brk -= nbyte
+        if branch { page.put_u32_be(brk, (i + 10).to_u32()) }
+        page.copy_from_slice(brk + prefix, cell.view_of(), 0, cell.len())
+        page.put_u16_be(first + 2 * i, brk.to_u16())
+    }
+    page.put_u16_be(5, (if brk == MAX_PAGE_SIZE { 0u64 } else { brk }).to_u16())
+    (page, brk)
+}
+
+priv fn w9_check_slot_vs_slow(page: [u8], id_raw: u32, lock_pg: u32, first: u64, content: u64,
+                              count: u32, kind: SlotKind, max_local: u64, spec: TreeSpec, terms: u32,
+                              recs: [std.bytes.Bytes], probe: [u8]) -> u64 fails { Error } {
+    let kp = key_probe_new(spec, probe, terms)
+    assert kp.valid
+    let lrec = rec_new()
+    let rrec = rec_new()
+    let done_count = 0u64
+    for strict in [false, true] {
+        let want_slot = count
+        let want_eq = false
+        for i in 0..count {
+            let o = compare_split_slow(spec, recs[i].view_of(), probe, terms, mut lrec, mut rrec)?
+            if !(o is .Less || (strict && o is .Equal)) {
+                want_slot = i
+                want_eq = o is .Equal
+                break
+            }
+        }
+        let lo = 0u32
+        let hi = count
+        let eq = NO_FRAME
+        let done = tr_record_slot(page, id_raw, lock_pg, first, content, count, kind, max_local,
+            kp, probe, strict, mut lo, mut hi, mut eq)
+        assert done
+        assert lo == hi && lo == want_slot && eq == (if want_eq { lo } else { NO_FRAME })
+        done_count += 1
+    }
+    done_count
+}
+
+priv fn w9_check_idx_page_shapes(spec: TreeSpec, terms: u32, recs: [std.bytes.Bytes],
+                                 probes: [std.bytes.Bytes]) fails { Error } {
+    for usable in [512u64, 1024u64] {
+        let max_local = (usable - 12) * 64 / 255 - 23
+        for branch in [false, true] {
+            let (page, content) = w9_build_index_page(usable, recs, branch)?
+            let first: u64 = if branch { 12 } else { 8 }
+            let sk: SlotKind = if branch { .Branch } else { .Leaf }
+            for pi in 0..probes.len {
+                let _ = w9_check_slot_vs_slow(page.view_of(), 2u32, 0u32, first, content,
+                    recs.len.to_u32(), sk, max_local, spec, terms, recs, probes[pi].view_of())?
+            }
+        }
+    }
+}

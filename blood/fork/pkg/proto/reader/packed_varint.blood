@@ -1,0 +1,587 @@
+// Kernel: Reader.read_repeated_* varint and bool decoders use Masked-VByte SIMD shuffle tables, SIMD terminator counting, and SWAR bool decoding, with a scalar fallback for short payloads and tails.
+// Reference: pkg/proto/packed_tests.blood#ref_decode_packed_varints
+// Test: pkg/proto/packed_tests.blood#packed varint and bool decoders match ref_decode_packed_varints across boundaries and errors
+/// SIMD packed varint and bool decoders, Masked-VByte lookup tables, and `Reader.read_repeated_*`
+/// varint and enum methods.
+namespace proto
+
+@inline(always)
+priv fn terminator_mask32(src: [u8], at: u64) -> u64 {
+    (std.simd.u8x32.load(src, at) < 128u8).bitmask().to_u64()
+}
+
+/// Counts terminating bytes (`< 0x80`) in a packed varint payload using SIMD masks.
+/// Unrolls 128 bytes per step (four 32-byte vectors) into two 64-bit popcounts.
+@inline(never)
+@overflow(wrap)
+priv fn count_varints(src: [u8]) -> u64 {
+    let n = src.len()
+    let at = 0u64
+    let count = 0u64
+    while n - at >= 128 {
+        let lo = terminator_mask32(src, at) | (terminator_mask32(src, at + 32) << 32)
+        let hi = terminator_mask32(src, at + 64) | (terminator_mask32(src, at + 96) << 32)
+        count += lo.popcount() + hi.popcount()
+        at += 128
+    }
+    if n - at >= 64 {
+        let pair = terminator_mask32(src, at) | (terminator_mask32(src, at + 32) << 32)
+        count += pair.popcount()
+        at += 64
+    }
+    if n - at >= 32 {
+        count += terminator_mask32(src, at).popcount()
+        at += 32
+    }
+    if n - at >= 16 {
+        count += (std.simd.u8x16.load(src, at) < 128u8).bitmask().popcount().to_u64()
+        at += 16
+    }
+    while at < n {
+        if src[at] < 128 { count += 1 }
+        at += 1
+    }
+    count
+}
+
+/// Compile-time Masked-VByte tables indexed by an 8-bit termination mask (`bit i = byte i < 0x80`).
+/// `shuffle` packs up to 4 complete 1..=4-byte varints from the first 8 bytes into four 32-bit
+/// lanes (unused bytes hold `0x80` so `swizzle` zeroes them). `metadata` stores
+/// `(count << 4) | consumed` with `count` in `0..=4` and `consumed` in `0..=8`.
+priv struct MaskedVByteTables {
+    priv shuffle: [u8; 4096]
+    priv metadata: [u8; 256]
+}
+
+@overflow(wrap)
+priv fn MaskedVByteTables.build() -> MaskedVByteTables {
+    let shuffle = [0x80u8; 4096]
+    let metadata = [0u8; 256]
+    for mask in 0u64..256 {
+        let offset = 0u64
+        let lane = 0u64
+        while lane < 4 && offset < 8 {
+            let end = offset
+            while end < 8 && ((mask >> end) & 1) == 0 {
+                end += 1
+            }
+            if end >= 8 || end - offset >= 4 { break }
+            let width = end - offset + 1
+            for j in 0u64..width {
+                shuffle[(mask << 4) + (lane << 2) + j] = (offset + j).to_u8()
+            }
+            offset = end + 1
+            lane += 1
+        }
+        metadata[mask] = ((lane << 4) | offset).to_u8()
+    }
+    MaskedVByteTables { shuffle, metadata }
+}
+
+priv const MASKED_VBYTE: MaskedVByteTables = MaskedVByteTables.build()
+
+/// Reinterprets 16 bytes as four little-endian `u32` lanes (also used by `reader.blood`).
+@inline(always)
+priv fn u8x16_as_u32x4(v: simd<u8, 16>) -> simd<u32, 4> {
+    let scratch = [0u8; 16]
+    std.simd.u8x16.store(v, mut scratch, 0)
+    std.simd.u32x4.load(scratch, 0)
+}
+
+@inline(always)
+priv fn store_u32x4_as_i32(v: simd<u32, 4>, mut dst: [i32], at: u64) {
+    let scratch = [0u8; 16]
+    std.simd.u32x4.store(v, mut scratch, 0)
+    std.simd.i32x4.store_slice(std.simd.i32x4.load(scratch, 0), mut dst, at)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn zigzag_decode_u32x4(u: simd<u32, 4>) -> simd<u32, 4> {
+    (u >> 1u32) ^ (std.simd.u32x4.splat(0) - (u & std.simd.u32x4.splat(1)))
+}
+
+/// Compacts up to 4 complete 1..=4-byte varints from `v` according to 8-bit termination `mask`.
+@inline(always)
+@overflow(wrap)
+priv fn masked_vbyte_compact(v: simd<u8, 16>, mask: u64) -> simd<u32, 4> {
+    let table: [u8] = MASKED_VBYTE.shuffle
+    let indices = std.simd.u8x16.load(table, mask << 4)
+    let packed = u8x16_as_u32x4(std.simd.u8x16.swizzle(v, indices))
+    let pairs = (packed & std.simd.u32x4.splat(0x007f_007f)) | ((packed & std.simd.u32x4.splat(0x7f00_7f00)) >> 1u32)
+    (pairs & std.simd.u32x4.splat(0x0000_3fff)) | ((pairs & std.simd.u32x4.splat(0x3fff_0000)) >> 2u32)
+}
+
+/// Decodes a multi-byte varint at `payload[offset]` when `first >= 128`, with an inline
+/// 2-byte path.
+@inline(always)
+@overflow(wrap)
+priv fn decode_varint_multi(payload: [u8], offset: u64, first: u8) -> (u64, u64) {
+    if offset + 1 < payload.len() {
+        let second = payload[offset + 1]
+        if second < 128 {
+            return ((first & 127).to_u64() | (second.to_u64() << 7), 2)
+        }
+    }
+    decode_varint_bound(payload, offset, payload.len(), first)
+}
+
+/// Decodes one scalar varint at `payload[offset]`, reporting errors at `base + offset`.
+@inline(always)
+@overflow(wrap)
+priv fn decode_varint_at(payload: [u8], offset: u64, base: u64) -> (u64, u64) fails { Error } {
+    let first = payload[offset]
+    if first < 128 { return (first.to_u64(), 1) }
+    let (value, step) = decode_varint_multi(payload, offset, first)
+    if step == 0 || step > 10 { fail err_varint_code(base + offset, step) }
+    (value, step)
+}
+
+/// Scalar and bulk decoding hooks shared by all seven packed varint and bool decoders.
+priv trait VarintCodec<T> {
+    fn zero(c: Self) -> T
+    fn from_u64(c: Self, bits: u64) -> T
+    fn read_bulk(c: Self, payload: [u8], base: u64, mut out: Vec<T>) fails { Error }
+}
+
+/// SIMD decoding hooks shared by the six packed integer varint decoders.
+/// `decode_wide` requires a full 16-byte window whose bytes `0..=3` all continue; under that
+/// invariant `decode_varint_vec_wide32` and `decode_varint_vec_wide64` (in `reader.blood`) always
+/// return `step` in `5..=10`, or `11` on overflow (never `0`).
+priv trait MaskedVByteCodec<T> {
+    fn store_four(c: Self, packed: simd<u32, 4>, mut dst: [T], at: u64)
+    fn decode_wide(c: Self, v: simd<u8, 16>, mask: u64) -> (T, u64)
+}
+
+@derive(Copy) priv struct VarintCodec.Uint64 {}
+@derive(Copy) priv struct VarintCodec.Uint32 {}
+@derive(Copy) priv struct VarintCodec.Int64 {}
+@derive(Copy) priv struct VarintCodec.Int32 {}
+@derive(Copy) priv struct VarintCodec.Sint32 {}
+@derive(Copy) priv struct VarintCodec.Sint64 {}
+@derive(Copy) priv struct VarintCodec.Bool {}
+
+impl VarintCodec<u64> for VarintCodec.Uint64 {
+    @inline(always) fn zero(_c: Self) -> u64 { 0 }
+    @inline(always) fn from_u64(_c: Self, bits: u64) -> u64 { bits }
+    @inline(always) fn read_bulk(c: Self, payload: [u8], base: u64, mut out: Vec<u64>) fails { Error } {
+        read_packed_varint_bulk(c, payload, base, mut out)?
+    }
+}
+
+impl MaskedVByteCodec<u64> for VarintCodec.Uint64 {
+    @inline(always)
+    @overflow(wrap)
+    fn store_four(_c: Self, packed: simd<u32, 4>, mut dst: [u64], at: u64) {
+        let lanes = std.simd.u32x4.to_array(packed)
+        for j in 0u64..4 {
+            dst[at + j] = lanes[j].to_u64()
+        }
+    }
+
+    @inline(always)
+    fn decode_wide(_c: Self, v: simd<u8, 16>, mask: u64) -> (u64, u64) {
+        decode_varint_vec_wide64(v, mask)
+    }
+}
+
+impl VarintCodec<u32> for VarintCodec.Uint32 {
+    @inline(always) fn zero(_c: Self) -> u32 { 0 }
+    @inline(always) fn from_u64(_c: Self, bits: u64) -> u32 { bits.to_u32() }
+    @inline(always) fn read_bulk(c: Self, payload: [u8], base: u64, mut out: Vec<u32>) fails { Error } {
+        read_packed_varint_bulk(c, payload, base, mut out)?
+    }
+}
+
+impl MaskedVByteCodec<u32> for VarintCodec.Uint32 {
+    @inline(always)
+    fn store_four(_c: Self, packed: simd<u32, 4>, mut dst: [u32], at: u64) {
+        std.simd.u32x4.store_slice(packed, mut dst, at)
+    }
+
+    @inline(always)
+    fn decode_wide(_c: Self, v: simd<u8, 16>, mask: u64) -> (u32, u64) {
+        decode_varint_vec_wide32(v, mask)
+    }
+}
+
+impl VarintCodec<i64> for VarintCodec.Int64 {
+    @inline(always) fn zero(_c: Self) -> i64 { 0 }
+    @inline(always) fn from_u64(_c: Self, bits: u64) -> i64 { bits.to_i64() }
+    @inline(always) fn read_bulk(c: Self, payload: [u8], base: u64, mut out: Vec<i64>) fails { Error } {
+        read_packed_varint_bulk(c, payload, base, mut out)?
+    }
+}
+
+impl MaskedVByteCodec<i64> for VarintCodec.Int64 {
+    @inline(always)
+    @overflow(wrap)
+    fn store_four(_c: Self, packed: simd<u32, 4>, mut dst: [i64], at: u64) {
+        let lanes = std.simd.u32x4.to_array(packed)
+        for j in 0u64..4 {
+            dst[at + j] = lanes[j].to_i64()
+        }
+    }
+
+    @inline(always)
+    fn decode_wide(_c: Self, v: simd<u8, 16>, mask: u64) -> (i64, u64) {
+        let (value, step) = decode_varint_vec_wide64(v, mask)
+        (value.to_i64(), step)
+    }
+}
+
+impl VarintCodec<i32> for VarintCodec.Int32 {
+    @inline(always) fn zero(_c: Self) -> i32 { 0 }
+    @inline(always) fn from_u64(_c: Self, bits: u64) -> i32 { bits.to_u32().to_i32() }
+    @inline(always) fn read_bulk(c: Self, payload: [u8], base: u64, mut out: Vec<i32>) fails { Error } {
+        read_packed_varint_bulk(c, payload, base, mut out)?
+    }
+}
+
+impl MaskedVByteCodec<i32> for VarintCodec.Int32 {
+    @inline(always)
+    fn store_four(_c: Self, packed: simd<u32, 4>, mut dst: [i32], at: u64) {
+        store_u32x4_as_i32(packed, mut dst, at)
+    }
+
+    @inline(always)
+    @overflow(wrap)
+    fn decode_wide(_c: Self, v: simd<u8, 16>, mask: u64) -> (i32, u64) {
+        // Negative int32 values sign-extend to 10 bytes on the wire; accept any valid 10-byte
+        // varint here so noncanonical 10-byte values also truncate to their low 32 bits.
+        if mask == 0 && std.simd.u8x16.lane(v, 8) >= 128 && std.simd.u8x16.lane(v, 9) <= 1 {
+            let words = u8x16_as_u32x4(v)
+            let lo = std.simd.u32x4.lane(words, 0)
+            let hi = std.simd.u32x4.lane(words, 1)
+            let pairs = (lo & 0x007f_007f) | ((lo & 0x7f00_7f00) >> 1)
+            let value = (pairs & 0x3fff) | ((pairs & 0x3fff_0000) >> 2) | ((hi & 0x0f) << 28)
+            return (value.to_i32(), 10)
+        }
+        let (value, step) = decode_varint_vec_wide32(v, mask)
+        (value.to_i32(), step)
+    }
+}
+
+impl VarintCodec<i32> for VarintCodec.Sint32 {
+    @inline(always) fn zero(_c: Self) -> i32 { 0 }
+    @inline(always) fn from_u64(_c: Self, bits: u64) -> i32 { zigzag_decode32(bits) }
+    @inline(always) fn read_bulk(c: Self, payload: [u8], base: u64, mut out: Vec<i32>) fails { Error } {
+        read_packed_varint_bulk(c, payload, base, mut out)?
+    }
+}
+
+impl MaskedVByteCodec<i32> for VarintCodec.Sint32 {
+    @inline(always)
+    fn store_four(_c: Self, packed: simd<u32, 4>, mut dst: [i32], at: u64) {
+        store_u32x4_as_i32(zigzag_decode_u32x4(packed), mut dst, at)
+    }
+
+    @inline(always)
+    fn decode_wide(_c: Self, v: simd<u8, 16>, mask: u64) -> (i32, u64) {
+        let (value, step) = decode_varint_vec_wide32(v, mask)
+        (zigzag_decode32(value.to_u64()), step)
+    }
+}
+
+impl VarintCodec<i64> for VarintCodec.Sint64 {
+    @inline(always) fn zero(_c: Self) -> i64 { 0 }
+    @inline(always) fn from_u64(_c: Self, bits: u64) -> i64 { zigzag_decode64(bits) }
+    @inline(always) fn read_bulk(c: Self, payload: [u8], base: u64, mut out: Vec<i64>) fails { Error } {
+        read_packed_varint_bulk(c, payload, base, mut out)?
+    }
+}
+
+impl MaskedVByteCodec<i64> for VarintCodec.Sint64 {
+    @inline(always)
+    @overflow(wrap)
+    fn store_four(_c: Self, packed: simd<u32, 4>, mut dst: [i64], at: u64) {
+        // 1..=4-byte varints are < 2^28, so zigzag32 sign-extends identically to zigzag64.
+        let lanes = std.simd.u32x4.to_array(zigzag_decode_u32x4(packed))
+        for j in 0u64..4 {
+            dst[at + j] = lanes[j].to_i32().to_i64()
+        }
+    }
+
+    @inline(always)
+    fn decode_wide(_c: Self, v: simd<u8, 16>, mask: u64) -> (i64, u64) {
+        let (value, step) = decode_varint_vec_wide64(v, mask)
+        (zigzag_decode64(value), step)
+    }
+}
+
+impl VarintCodec<bool> for VarintCodec.Bool {
+    @inline(always) fn zero(_c: Self) -> bool { false }
+    @inline(always) fn from_u64(_c: Self, bits: u64) -> bool { bits != 0 }
+    @inline(always) fn read_bulk(_c: Self, payload: [u8], base: u64, mut out: Vec<bool>) fails { Error } {
+        read_packed_bool_bulk(payload, base, mut out)?
+    }
+}
+
+/// Decodes `payload` into `dst`, returning the number of decoded elements.
+/// Caller ensures `dst.len() >= payload.len()`.
+@inline(always)
+@overflow(wrap)
+priv fn decode_scalar_into<T: Copy, C: VarintCodec<T>>(
+    codec: C,
+    payload: [u8],
+    base: u64,
+    mut dst: [T],
+) -> u64 fails { Error } {
+    let n = payload.len()
+    let offset = 0u64
+    let filled = 0u64
+    while offset < n {
+        let (value, step) = decode_varint_at(payload, offset, base)?
+        dst[filled] = VarintCodec.from_u64(codec, value)
+        offset += step
+        filled += 1
+    }
+    filled
+}
+
+/// Decodes a trailing scalar tail directly into `out`.
+/// Caller ensures `out` is already reserved and guarded by `errdefer out.truncate(saved)`.
+@inline(always)
+@overflow(wrap)
+priv fn append_scalar_tail<T: Copy, C: VarintCodec<T>>(
+    codec: C,
+    payload: [u8],
+    start: u64,
+    base: u64,
+    mut out: Vec<T>,
+) fails { Error } {
+    let n = payload.len()
+    let offset = start
+    while offset < n {
+        let (value, step) = decode_varint_at(payload, offset, base)?
+        out.push(VarintCodec.from_u64(codec, value))
+        offset += step
+    }
+}
+
+/// Fast path when every byte in `payload` is a complete 1-byte varint (`count == payload.len()`).
+/// Caller ensures `chunk.len() >= width` and `out` has spare capacity for `payload.len()` items.
+@inline(always)
+@overflow(wrap)
+priv fn decode_single_byte_run<T: Copy + Storable, C: VarintCodec<T>>(
+    codec: C,
+    payload: [u8],
+    width: u64,
+    mut chunk: [T],
+    mut out: Vec<T>,
+) {
+    let n = payload.len()
+    let offset = 0u64
+    if n >= width {
+        let limit = n - width
+        while offset <= limit {
+            let block = payload[offset..offset + width]
+            for j in 0u64..width {
+                chunk[j] = VarintCodec.from_u64(codec, block[j].to_u64())
+            }
+            let used = out.len()
+            out.items.copy_from_slice(used, chunk, 0, width)
+            offset += width
+        }
+    }
+    let remaining = n - offset
+    // The `remaining < chunk.len()` clause is always true (`remaining < width <= chunk.len()`)
+    // and lets LLVM prove `chunk[j]` is in bounds.
+    if remaining >= 16 && remaining < chunk.len() {
+        let tail = payload[offset..n]
+        for j in 0u64..remaining {
+            chunk[j] = VarintCodec.from_u64(codec, tail[j].to_u64())
+        }
+        let used = out.len()
+        out.items.copy_from_slice(used, chunk, 0, remaining)
+        return
+    }
+    while offset < n {
+        out.push(VarintCodec.from_u64(codec, payload[offset].to_u64()))
+        offset += 1
+    }
+}
+
+/// Out-of-line bulk decoder for packed integer varint payloads (`payload.len() >= 32`).
+/// Reserves the exact terminating-byte count up front and rolls `out` back on any error.
+@inline(never)
+@overflow(wrap)
+priv fn read_packed_varint_bulk<T: Copy + Storable, C: VarintCodec<T> + MaskedVByteCodec<T>>(
+    codec: C,
+    payload: [u8],
+    base: u64,
+    mut out: Vec<T>,
+) fails { Error } {
+    let n = payload.len()
+    let count = count_varints(payload)
+    out.reserve(count)
+    // Headroom proof: the inner loop guards `filled < 128` (`filled <= 127`), so a 4-lane
+    // `store_four` writes at most `127 + 4 = 131 <= 132` slots before flushing.
+    let chunk = [VarintCodec.zero(codec); 132]
+    if count == n {
+        decode_single_byte_run(codec, payload, 128, mut chunk, mut out)
+        return
+    }
+    let saved = out.len()
+    errdefer out.truncate(saved)
+    let offset = 0u64
+    if n >= 16 {
+        let limit = n - 16
+        while offset <= limit {
+            let filled = 0u64
+            while offset <= limit && filled < 128 {
+                let v = std.simd.u8x16.load(payload, offset)
+                let mask = ((v < 128u8).bitmask() & 0xff).to_u64()
+                let metadata = MASKED_VBYTE.metadata[mask].to_u64()
+                if metadata != 0 {
+                    MaskedVByteCodec.store_four(codec, masked_vbyte_compact(v, mask), mut chunk, filled)
+                    filled += metadata >> 4
+                    offset += metadata & 15
+                } else {
+                    let (value, step) = MaskedVByteCodec.decode_wide(codec, v, mask)
+                    if step > 10 { fail err_varint_code(base + offset, step) }
+                    chunk[filled] = value
+                    filled += 1
+                    offset += step
+                }
+            }
+            let used = out.len()
+            out.items.copy_from_slice(used, chunk, 0, filled)
+        }
+    }
+    if offset < n {
+        append_scalar_tail(codec, payload, offset, base, mut out)?
+    }
+}
+
+/// Decodes one varint at `payload[offset]` into its truth value when at least 10 bytes remain.
+/// Returns `(value, step)` with `step` in `1..=10`, or `(false, 11)` on overflow (`b9 > 1`).
+/// Checks every 7-bit payload lane so overlong encodings of zero still decode as `false`.
+@inline(always)
+@overflow(wrap)
+priv fn decode_bool_varint_fast(payload: [u8], offset: u64) -> (bool, u64) {
+    let first = payload[offset]
+    if first < 128 { return (first != 0, 1) }
+    let second = payload[offset + 1]
+    if second < 128 { return (((first & 127) | second) != 0, 2) }
+    let word = std.bytes.load_u64_le(payload, offset)
+    let terminators = ~word & 0x8080_8080_8080_8080
+    let data_bits = word & 0x7f7f_7f7f_7f7f_7f7f
+    if terminators != 0 {
+        let span_mask = terminators ^ (terminators - 1)
+        return ((data_bits & span_mask) != 0, (terminators.trailing_zeros() >> 3) + 1)
+    }
+    let b8 = payload[offset + 8]
+    if b8 < 128 { return ((data_bits | b8.to_u64()) != 0, 9) }
+    let b9 = payload[offset + 9]
+    if b9 > 1 { return (false, 11) }
+    ((data_bits | (b8 & 127).to_u64() | b9.to_u64()) != 0, 10)
+}
+
+/// Out-of-line bulk decoder for packed bool payloads (`payload.len() >= 32`).
+/// Reserves the exact terminating-byte count up front and rolls `out` back on any error.
+@inline(never)
+@overflow(wrap)
+priv fn read_packed_bool_bulk(payload: [u8], base: u64, mut out: Vec<bool>) fails { Error } {
+    let n = payload.len()
+    let count = count_varints(payload)
+    out.reserve(count)
+    // Headroom proof: the inner loop guards `filled < 256` (`filled <= 255`) and writes one bool
+    // per step, reaching at most `255 + 1 = 256` slots before flushing.
+    let chunk = [false; 256]
+    if count == n {
+        decode_single_byte_run(VarintCodec.Bool {}, payload, 256, mut chunk, mut out)
+        return
+    }
+    let saved = out.len()
+    errdefer out.truncate(saved)
+    let offset = 0u64
+    if n >= 10 {
+        let limit = n - 10
+        while offset <= limit {
+            let filled = 0u64
+            while offset <= limit && filled < 256 {
+                let (value, step) = decode_bool_varint_fast(payload, offset)
+                if step > 10 { fail err_varint_code(base + offset, step) }
+                chunk[filled] = value
+                offset += step
+                filled += 1
+            }
+            let used = out.len()
+            out.items.copy_from_slice(used, chunk, 0, filled)
+        }
+    }
+    if offset < n {
+        append_scalar_tail(VarintCodec.Bool {}, payload, offset, base, mut out)?
+    }
+}
+
+@inline(always)
+priv fn read_repeated_varint<T: Copy, C: VarintCodec<T>>(
+    codec: C,
+    data: [u8],
+    f: Field,
+    mut out: Vec<T>,
+) fails { Error } {
+    match f.wire {
+        LengthDelimited => {
+            let base = f.value_start
+            let payload = checked_slice(data, base, f.value_end)?
+            let n = payload.len()
+            if n == 0 { return }
+            if n < 32 {
+                // Stage short payloads on the stack so `out` stays untouched on error and
+                // reserves once.
+                let chunk = [VarintCodec.zero(codec); 32]
+                let count = decode_scalar_into(codec, payload, base, mut chunk)?
+                let saved = out.len()
+                out.reserve(count)
+                out.items.copy_from_slice(saved, chunk, 0, count)
+                return
+            }
+            VarintCodec.read_bulk(codec, payload, base, mut out)?
+        },
+        Varint => out.push(VarintCodec.from_u64(codec, f.varint_bits)),
+        _ => fail err_unexpected_wire(f, .Varint),
+    }
+}
+
+pub fn Reader.read_repeated_uint64(r: Reader, data: [u8], f: Field, mut out: Vec<u64>) fails { Error } {
+    let _ = r
+    read_repeated_varint(VarintCodec.Uint64 {}, data, f, mut out)?
+}
+
+pub fn Reader.read_repeated_uint32(r: Reader, data: [u8], f: Field, mut out: Vec<u32>) fails { Error } {
+    let _ = r
+    read_repeated_varint(VarintCodec.Uint32 {}, data, f, mut out)?
+}
+
+pub fn Reader.read_repeated_int64(r: Reader, data: [u8], f: Field, mut out: Vec<i64>) fails { Error } {
+    let _ = r
+    read_repeated_varint(VarintCodec.Int64 {}, data, f, mut out)?
+}
+
+pub fn Reader.read_repeated_int32(r: Reader, data: [u8], f: Field, mut out: Vec<i32>) fails { Error } {
+    let _ = r
+    read_repeated_varint(VarintCodec.Int32 {}, data, f, mut out)?
+}
+
+pub fn Reader.read_repeated_sint32(r: Reader, data: [u8], f: Field, mut out: Vec<i32>) fails { Error } {
+    let _ = r
+    read_repeated_varint(VarintCodec.Sint32 {}, data, f, mut out)?
+}
+
+pub fn Reader.read_repeated_sint64(r: Reader, data: [u8], f: Field, mut out: Vec<i64>) fails { Error } {
+    let _ = r
+    read_repeated_varint(VarintCodec.Sint64 {}, data, f, mut out)?
+}
+
+pub fn Reader.read_repeated_bool(r: Reader, data: [u8], f: Field, mut out: Vec<bool>) fails { Error } {
+    let _ = r
+    read_repeated_varint(VarintCodec.Bool {}, data, f, mut out)?
+}
+
+@inline(always)
+pub fn Reader.read_repeated_enum_i32(r: Reader, data: [u8], f: Field, mut out: Vec<i32>) fails { Error } {
+    r.read_repeated_int32(data, f, mut out)?
+}

@@ -1,0 +1,1314 @@
+/// `@repr` and `@align` through the one layout kernel: C and Metal offsets,
+/// `@repr(C, nopad)`'s refusal, `@repr(transparent)`, integer-tagged enums, the typedefs that
+/// make LLVM agree byte for byte, and the layout hash every per-unit cache keys on.
+namespace compiler
+
+/// Types 0..5 are u8, u16, u32, u64, f32, f64; 6 is `()`, 7 `bool`.
+priv fn rl_module() -> BirModule {
+    let m: BirModule = empty_module()
+    for s in [BirScalar.U8, BirScalar.U16, BirScalar.U32, BirScalar.U64, BirScalar.F32, BirScalar.F64] { m.types.push(ty_scalar(s)) }
+    m.types.push(BirTypeNode.Unit)
+    m.types.push(BirTypeNode.Bool)
+    m
+}
+
+priv fn rl_f(name: str, ty: u32, align: u32) -> BirField { BirField { name: name.clone(), ty, align } }
+
+/// Adds a struct whose def is the next ref index (layout `def + 1`) and returns its type id.
+priv fn rl_struct(mut m: BirModule, fs: Vec<BirField>, repr: BirRepr, align: u32) -> u32 {
+    let def = m.refs.len().to_u32()
+    m.refs.push(tlayout(def.to_u64() + 1))
+    m.structs.push(BirStructDef { def, fields: fs.clone(), field_ranges: no_ranges(), repr, align })
+    m.struct_order.push(def)
+    m.types.push(BirTypeNode.Struct { def })
+    (m.types.len() - 1).to_u32()
+}
+
+priv fn rl_enum(mut m: BirModule, vs: Vec<BirVariantDef>, repr: BirRepr, align: u32) -> u32 {
+    let def = m.refs.len().to_u32()
+    m.refs.push(tlayout(def.to_u64() + 1))
+    m.enums.push(BirEnumDef { def, variants: vs.clone(), group: [], repr, align })
+    m.enum_order.push(def)
+    m.types.push(BirTypeNode.Enum { def })
+    (m.types.len() - 1).to_u32()
+}
+
+priv fn rl_def(m: BirModule, ty: u32) -> u32 { match m.types[ty.to_u64()] { BirTypeNode.Struct { def } | BirTypeNode.Enum { def } => def, _ => 0 } }
+
+priv fn rl_plan(m: BirModule, ty: u32) -> LayoutPlan {
+    let memo = abi_memo(m)
+    struct_plan(m, mut memo, rl_def(m, ty)) ?? LayoutPlan { total: TypeLayout { size: 0, align: 0 }, offsets: [], pads: [], holes: 0, first_hole: 0, hole_before: 0, aligner: false }
+}
+
+priv fn rl_typedef(m: BirModule, ty: u32) -> str {
+    let memo = emit_memo(m)
+    let out: str = ""
+    let def = rl_def(m, ty)
+    push_struct_typedef(mut out, m, mut memo, def, m.structs[(struct_at(m, def) ?? 0).to_u64()].clone())
+    out
+}
+
+priv fn rl_fault(m: BirModule, ty: u32) -> str {
+    let memo = abi_memo(m)
+    layout_fault(m, mut memo, rl_def(m, ty)) ?? ""
+}
+
+priv fn rl_name(ty_def: u32) -> str { struct_type_name(tlay(ty_def.to_u64() + 1)) }
+
+test "a @repr(C) struct sits at C's offsets, with LLVM's own typedef and its holes counted" {
+    let m = rl_module()
+    let s = rl_struct(mut m, [rl_f("a", 0, 0), rl_f("b", 2, 0), rl_f("c", 1, 0)], BirRepr.C { nopad: false }, 0)
+    let g = rl_struct(mut m, [rl_f("x", 4, 0), rl_f("y", 5, 0)], BirRepr.C { nopad: false }, 0)
+    let p = rl_plan(m, s)
+    assert p.offsets == [0u64, 4, 8] && p.total.size == 12 && p.total.align == 4 && p.holes == 5 && !p.aligner
+    assert rl_typedef(m, s) == "${rl_name(rl_def(m, s))} = type { i8, i32, i16 }\n"
+    assert rl_plan(m, g).offsets == [0u64, 8] && fs_size_align(m, g) == "16/8"
+}
+
+test "@repr(C, nopad) refuses a padded struct, naming the first hole, and accepts one with none" {
+    let m = rl_module()
+    let inner = rl_struct(mut m, [rl_f("a", 2, 0), rl_f("b", 3, 0)], BirRepr.C { nopad: true }, 0)
+    let tail = rl_struct(mut m, [rl_f("a", 3, 0), rl_f("b", 2, 0)], BirRepr.C { nopad: true }, 0)
+    let tight = rl_struct(mut m, [rl_f("a", 2, 0), rl_f("b", 2, 0), rl_f("c", 3, 0)], BirRepr.C { nopad: true }, 0)
+    let lax = rl_struct(mut m, [rl_f("a", 2, 0), rl_f("b", 3, 0)], BirRepr.C { nopad: false }, 0)
+    assert rl_fault(m, inner) == "@repr(C, nopad) struct has 4 padding bytes, the first at offset 4 before field `b`: write them as explicit fields"
+    assert rl_fault(m, tail) == "@repr(C, nopad) struct has 4 padding bytes, the first at offset 12 at the tail: write them as explicit fields"
+    assert rl_fault(m, tight) == "" && fs_size_align(m, tight) == "16/8"
+    assert rl_fault(m, lax) == ""
+}
+
+test "@align(16) raises a struct to 16 bytes and 16-aligned, so arrays and outer structs agree with C" {
+    let m = rl_module()
+    let a = rl_struct(mut m, [rl_f("a", 2, 0), rl_f("b", 4, 0)], BirRepr.C { nopad: true }, 16)
+    m.types.push(BirTypeNode.Array { elem: a, len: 3 })
+    let arr = (m.types.len() - 1).to_u32()
+    let outer = rl_struct(mut m, [rl_f("x", 0, 0), rl_f("a", a, 0)], BirRepr.C { nopad: false }, 0)
+    assert fs_size_align(m, a) == "16/16" && fs_size_align(m, arr) == "48/16"
+    assert rl_typedef(m, a) == "${rl_name(rl_def(m, a))} = type { i32, float, [0 x <16 x i8>] }\n"
+    assert rl_fault(m, a) == "@repr(C, nopad) struct has 8 padding bytes, the first at offset 8 at the tail: write them as explicit fields"
+    assert rl_plan(m, outer).offsets == [0u64, 16] && fs_size_align(m, outer) == "32/16"
+    assert rl_typedef(m, outer) == "${rl_name(rl_def(m, outer))} = type { i8, ${rl_name(rl_def(m, a))} }\n"
+}
+
+test "a field's @align(16) places it as C's _Alignas does, behind an explicit [n x i8] pad" {
+    let m = rl_module()
+    let f = rl_struct(mut m, [rl_f("a", 2, 0), rl_f("b", 2, 16), rl_f("c", 2, 0)], BirRepr.C { nopad: false }, 0)
+    m.types.push(BirTypeNode.Array { elem: 4, len: 2 })
+    let f2 = (m.types.len() - 1).to_u32()
+    m.types.push(BirTypeNode.Array { elem: 4, len: 4 })
+    let f4 = (m.types.len() - 1).to_u32()
+    let canvas = rl_struct(mut m, [rl_f("viewport", f2, 0), rl_f("scale", 4, 0), rl_f("top", 4, 0), rl_f("cam", f2, 0), rl_f("zoom", 4, 0), rl_f("time", 4, 0), rl_f("count", 2, 0), rl_f("waves", f4, 16)], BirRepr.C { nopad: false }, 16)
+    let p = rl_plan(m, f)
+    assert p.offsets == [0u64, 16, 20] && p.pads == [0u64, 12, 0] && p.total.size == 32 && p.total.align == 16 && p.aligner
+    assert rl_typedef(m, f) == "${rl_name(rl_def(m, f))} = type { i32, [12 x i8], i32, i32, [0 x <16 x i8>] }\n"
+    let memo = abi_memo(m)
+    assert [field_slot(m, mut memo, f, i) for i in 0..3] == [0u64, 2, 3] && field_slot(m, mut memo, canvas, 6) == 6
+    let c = rl_plan(m, canvas)
+    assert c.offsets[7] == 48 && c.pads[7] == 12 && c.total.size == 64 && c.total.align == 16
+}
+
+test "@repr(transparent) is exactly its one field's layout and C class; another sized field is refused" {
+    let m = rl_module()
+    m.types.push(BirTypeNode.Array { elem: 0, len: 0 })
+    let empty = (m.types.len() - 1).to_u32()
+    let h = rl_struct(mut m, [rl_f("raw", 3, 0), rl_f("z", empty, 0)], BirRepr.Transparent, 0)
+    let u = rl_struct(mut m, [rl_f("raw", 3, 0), rl_f("m", 6, 0)], BirRepr.Transparent, 0)
+    let d = rl_struct(mut m, [rl_f("v", 5, 0)], BirRepr.Transparent, 0)
+    let bad = rl_struct(mut m, [rl_f("raw", 3, 0), rl_f("m", 0, 0)], BirRepr.Transparent, 0)
+    assert fs_size_align(m, h) == "8/8" && rl_fault(m, h) == "" && fs_size_align(m, u) == "8/8" && rl_fault(m, u) == "" && rl_fault(m, d) == ""
+    assert rl_fault(m, bad) == "@repr(transparent) struct is 16 bytes but its field is 8: its other fields must take no bytes"
+    let memo = emit_memo(m)
+    let hc = c_aggregate(m, mut memo, LlvmTarget.Aarch64MacOs, rl_def(m, h))?
+    let dc = c_aggregate(m, mut memo, LlvmTarget.Aarch64MacOs, rl_def(m, d))?
+    assert hc.pass is CPass.Word && hc.ty == "i64" && hc.ret == "i64"
+    assert dc.pass is CPass.Hfa && dc.ty == "[1 x double]"
+}
+
+test "@repr(u32) and @repr(C, u32) enums number variants in their tag and never take a niche" {
+    let m = rl_module()
+    let units: Vec<BirVariantDef> = [variant("A", [], no_ranges()), variant("B", [], no_ranges())]
+    let plain = rl_enum(mut m, units.clone(), BirRepr.Default, 0)
+    let wide = rl_enum(mut m, units, BirRepr.Tag { tag: BirScalar.U32 }, 0)
+    let tagged = rl_enum(mut m, [variant("A", fields([("x", 0)]), no_ranges()), variant("B", [], no_ranges())], BirRepr.Tag { tag: BirScalar.U32 }, 0)
+    let opt: Vec<BirVariantDef> = [variant("Some", fields([("x", 7)]), no_ranges()), variant("None", [], no_ranges())]
+    let niche = rl_enum(mut m, opt.clone(), BirRepr.Default, 0)
+    let byte = rl_enum(mut m, opt, BirRepr.Tag { tag: BirScalar.U8 }, 0)
+    let raised = rl_enum(mut m, [variant("A", fields([("x", 2)]), no_ranges()), variant("B", [], no_ranges())], BirRepr.Default, 16)
+    let memo = emit_memo(m)
+    assert fs_size_align(m, plain) == "1/1" && enum_tag_ty(m, rl_def(m, plain)) == "i8"
+    assert fs_size_align(m, wide) == "4/4" && enum_tag_ty(m, rl_def(m, wide)) == "i32"
+    let t = enum_layout(m, mut memo.abi, rl_def(m, tagged)) ?? no_enum_layout()
+    assert t.tag is BirScalar.U32 && t.payload_offset == 4 && t.total.size == 8 && t.total.align == 4 && t.encoding is EnumEncoding.Tagged
+    assert (enum_layout(m, mut memo.abi, rl_def(m, niche)) ?? no_enum_layout()).encoding is EnumEncoding.Niche
+    let b = enum_layout(m, mut memo.abi, rl_def(m, byte)) ?? no_enum_layout()
+    assert b.encoding is EnumEncoding.Tagged && b.total.size == 2
+    assert fs_size_align(m, raised) == "16/16"
+    let out: str = ""
+    emit_enum_typedefs(mut out, m, mut memo)
+    assert out.contains("= type { i8, [1 x i32], [0 x <16 x i8>] }")
+}
+
+test "@repr and @align move the layout hash per-unit caches key on, and equal defaults share one" {
+    let hs: Vec<LayoutHash> = []
+    let shapes: Vec<(BirRepr, u32, u32)> = [(BirRepr.Default, 0, 0), (BirRepr.Default, 16, 0), (BirRepr.Default, 0, 16), (BirRepr.C { nopad: false }, 0, 0), (BirRepr.C { nopad: true }, 0, 0), (BirRepr.Default, 0, 0)]
+    for k in 0..shapes.len() {
+        let (repr, align, field_align): (BirRepr, u32, u32) = shapes[k]
+        let m = rl_module()
+        let s = rl_struct(mut m, [rl_f("a", 2, 0), rl_f("b", 3, field_align)], repr, align)
+        hs.push(compute_nominal_layouts(layout_env_from_module(m)).lookup(rl_def(m, s)) ?? LayoutHash { a: 0, b: 0, c: 0, d: 0 })
+    }
+    for i in 0..5 { for j in (i + 1)..5 { assert !(hs[i] == hs[j]) } }
+    assert hs[0] == hs[5]
+}
+
+/// `@repr(C, union)`: every member at offset 0, the whole as wide as its widest
+/// member rounded up to its most aligned one. Win32 `INPUT_RECORD`, Wayland `wl_argument` and OLE
+/// `VARIANT` are built here as Blood lays them out; [[ru_clang_oracle]] then makes clang-23 hold
+/// the same `sizeof`/`_Alignof`/`offsetof` for each on four targets.
+priv fn ru_push(mut m: BirModule, move t: BirTypeNode) -> u32 { m.types.push(t); (m.types.len() - 1).to_u32() }
+
+priv fn ru_at(m: BirModule, ty: u32, i: u64) -> u64 { rl_plan(m, ty).offsets[i] }
+
+priv fn ru_size(m: BirModule, ty: u32) -> u64 { rl_plan(m, ty).total.size }
+
+priv fn ru_align(m: BirModule, ty: u32) -> u64 { rl_plan(m, ty).total.align }
+
+/// The three C unions the plan names, as one module: their type ids in `(input_record, event,
+/// wl_argument, variant, variant_value, variant_tagged, key_event, uchar)` order.
+priv fn ru_unions(mut m: BirModule) -> Vec<u32> {
+    let c = BirRepr.C { nopad: false }
+    let i16t = ru_push(mut m, ty_scalar(BirScalar.I16))
+    let i32t = ru_push(mut m, ty_scalar(BirScalar.I32))
+    let i64t = ru_push(mut m, ty_scalar(BirScalar.I64))
+    let uchar = rl_struct(mut m, [rl_f("UnicodeChar", 1, 0), rl_f("AsciiChar", 0, 0)], BirRepr.Union, 0)
+    let key = rl_struct(mut m, [rl_f("bKeyDown", i32t, 0), rl_f("wRepeatCount", 1, 0), rl_f("wVirtualKeyCode", 1, 0), rl_f("wVirtualScanCode", 1, 0), rl_f("uChar", uchar, 0), rl_f("dwControlKeyState", 2, 0)], c, 0)
+    let coord = rl_struct(mut m, [rl_f("X", i16t, 0), rl_f("Y", i16t, 0)], c, 0)
+    let mouse = rl_struct(mut m, [rl_f("dwMousePosition", coord, 0), rl_f("dwButtonState", 2, 0), rl_f("dwControlKeyState", 2, 0), rl_f("dwEventFlags", 2, 0)], c, 0)
+    let size = rl_struct(mut m, [rl_f("dwSize", coord, 0)], c, 0)
+    let menu = rl_struct(mut m, [rl_f("dwCommandId", 2, 0)], c, 0)
+    let focus = rl_struct(mut m, [rl_f("bSetFocus", i32t, 0)], c, 0)
+    let event = rl_struct(mut m, [rl_f("KeyEvent", key, 0), rl_f("MouseEvent", mouse, 0), rl_f("WindowBufferSizeEvent", size, 0), rl_f("MenuEvent", menu, 0), rl_f("FocusEvent", focus, 0)], BirRepr.Union, 0)
+    let input = rl_struct(mut m, [rl_f("EventType", 1, 0), rl_f("Event", event, 0)], c, 0)
+    // `wl_argument`'s pointers (`s`, `o`, `a`) are `Ptr<T>`, one 64-bit word.
+    let wl = rl_struct(mut m, [rl_f("i", i32t, 0), rl_f("u", 2, 0), rl_f("f", i32t, 0), rl_f("s", 3, 0), rl_f("o", 3, 0), rl_f("n", 2, 0), rl_f("a", 3, 0), rl_f("h", i32t, 0)], BirRepr.Union, 0)
+    let decimal = rl_struct(mut m, [rl_f("wReserved", 1, 0), rl_f("scale", 0, 0), rl_f("sign", 0, 0), rl_f("Hi32", 2, 0), rl_f("Lo64", 3, 0)], c, 0)
+    let record = rl_struct(mut m, [rl_f("pvRecord", 3, 0), rl_f("pRecInfo", 3, 0)], c, 0)
+    let value = rl_struct(mut m, [rl_f("llVal", i64t, 0), rl_f("lVal", i32t, 0), rl_f("bVal", 0, 0), rl_f("iVal", i16t, 0), rl_f("fltVal", 4, 0), rl_f("dblVal", 5, 0), rl_f("boolVal", i16t, 0), rl_f("punkVal", 3, 0), rl_f("brecord", record, 0)], BirRepr.Union, 0)
+    let tagged = rl_struct(mut m, [rl_f("vt", 1, 0), rl_f("wReserved1", 1, 0), rl_f("wReserved2", 1, 0), rl_f("wReserved3", 1, 0), rl_f("value", value, 0)], c, 0)
+    let variant = rl_struct(mut m, [rl_f("tagged", tagged, 0), rl_f("decVal", decimal, 0)], BirRepr.Union, 0)
+    [input, event, wl, variant, value, tagged, key, uchar]
+}
+
+test "@repr(C, union) puts every member at byte 0 and sizes INPUT_RECORD, wl_argument and VARIANT as C does" {
+    let m = rl_module()
+    let u = ru_unions(mut m)
+    let (input, event, wl, variant, value, tagged, key, uchar) = (u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7])
+    assert fs_size_align(m, uchar) == "2/2" && ru_at(m, key, 4) == 10 && fs_size_align(m, key) == "16/4"
+    assert fs_size_align(m, event) == "16/4" && rl_plan(m, event).offsets.len() == 5
+    for o in rl_plan(m, event).offsets { assert o == 0 }
+    assert fs_size_align(m, input) == "20/4" && ru_at(m, input, 1) == 4
+    assert fs_size_align(m, wl) == "8/8" && rl_plan(m, wl).offsets.len() == 8
+    assert fs_size_align(m, value) == "16/8" && fs_size_align(m, tagged) == "24/8" && ru_at(m, tagged, 4) == 8
+    assert fs_size_align(m, variant) == "24/8"
+    // A union's typedef is whole words at its alignment; every member's slot is that one member.
+    assert rl_typedef(m, event).contains("= type { [4 x i32] }") && rl_typedef(m, wl).contains("= type { [1 x i64] }") && rl_typedef(m, variant).contains("= type { [3 x i64] }")
+    let memo = abi_memo(m)
+    assert field_slot(m, mut memo, wl, 6) == 0 && field_slot(m, mut memo, tagged, 4) == 4
+    assert rl_fault(m, wl) == "" && rl_fault(m, variant) == "" && !dense_layout(m, mut memo, wl)
+}
+
+test "@repr(C, union) is raised by @align, refuses an owning member, and moves the layout hash" {
+    let m = rl_module()
+    let s = rl_struct(mut m, [rl_f("a", 0, 0), rl_f("b", 1, 0)], BirRepr.Union, 16)
+    assert fs_size_align(m, s) == "16/16" && rl_typedef(m, s).contains("= type { [1 x <16 x i8>] }")
+    let text = ru_push(mut m, BirTypeNode.Str)
+    let owning = rl_struct(mut m, [rl_f("n", 3, 0), rl_f("name", text, 0)], BirRepr.Union, 0)
+    assert rl_fault(m, owning).contains("@repr(C, union) field `name` owns or lends memory")
+    let as_c = rl_module()
+    let c = rl_struct(mut as_c, [rl_f("a", 2, 0), rl_f("b", 3, 0)], BirRepr.C { nopad: false }, 0)
+    let as_u = rl_module()
+    let un = rl_struct(mut as_u, [rl_f("a", 2, 0), rl_f("b", 3, 0)], BirRepr.Union, 0)
+    let hc = compute_nominal_layouts(layout_env_from_module(as_c)).lookup(rl_def(as_c, c)) ?? LayoutHash { a: 0, b: 0, c: 0, d: 0 }
+    let hu = compute_nominal_layouts(layout_env_from_module(as_u)).lookup(rl_def(as_u, un)) ?? LayoutHash { a: 0, b: 0, c: 0, d: 0 }
+    assert !(hc == hu)
+}
+
+/// clang's union classification: a union of mixed bases crosses in integer registers (SysV
+/// `union { double d; int64_t i; }` is `i64`, never `double`), `wl_argument` is one `i64`,
+/// and `union { float a; float b[2]; }` is an AAPCS64 HFA of two floats.
+test "a @repr(C, union) passes in C's registers: wl_argument as i64, mixed members as integers, a float union as an HFA" {
+    let m = rl_module()
+    let u = ru_unions(mut m)
+    let mixed = rl_struct(mut m, [rl_f("d", 5, 0), rl_f("i", 3, 0)], BirRepr.Union, 0)
+    let pair = ru_push(mut m, BirTypeNode.Array { elem: 4, len: 2 })
+    let floats = rl_struct(mut m, [rl_f("a", 4, 0), rl_f("b", pair, 0)], BirRepr.Union, 0)
+    let memo = emit_memo(m)
+    assert c_aggregate(m, mut memo, LlvmTarget.X86_64Linux, rl_def(m, u[2]))?.ty == "i64"
+    assert c_aggregate(m, mut memo, LlvmTarget.X86_64Linux, rl_def(m, mixed))?.ty == "i64"
+    assert c_aggregate(m, mut memo, LlvmTarget.Aarch64Linux, rl_def(m, mixed))?.ty == "i64"
+    let hfa = c_aggregate(m, mut memo, LlvmTarget.Aarch64Linux, rl_def(m, floats))?
+    assert hfa.pass is CPass.Hfa && hfa.ty == "[2 x float]"
+    assert c_aggregate(m, mut memo, LlvmTarget.X86_64Linux, rl_def(m, u[0]))?.pass is CPass.ByVal
+}
+
+/// The C declarations of the three unions, each followed by `_Static_assert`s that clang holds the
+/// numbers Blood's layout gave: `ru_clang_oracle` compiles it for four targets.
+priv fn ru_oracle_c(m: BirModule, u: Vec<u32>) -> str {
+    let (input, event, wl, variant, value, tagged, key, uchar) = (u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7])
+    let src = "#include <stddef.h>\n#include <stdint.h>\n"
+    src.push("typedef struct { int32_t bKeyDown; uint16_t wRepeatCount, wVirtualKeyCode, wVirtualScanCode; union { uint16_t UnicodeChar; uint8_t AsciiChar; } uChar; uint32_t dwControlKeyState; } KEY_EVENT_RECORD;\n")
+    src.push("typedef struct { int16_t X, Y; } COORD;\ntypedef struct { COORD dwMousePosition; uint32_t dwButtonState, dwControlKeyState, dwEventFlags; } MOUSE_EVENT_RECORD;\n")
+    src.push("typedef union { KEY_EVENT_RECORD KeyEvent; MOUSE_EVENT_RECORD MouseEvent; struct { COORD dwSize; } WindowBufferSizeEvent; struct { uint32_t dwCommandId; } MenuEvent; struct { int32_t bSetFocus; } FocusEvent; } EVENT;\n")
+    src.push("typedef struct { uint16_t EventType; EVENT Event; } INPUT_RECORD;\n")
+    src.push("union wl_argument { int32_t i; uint32_t u; int32_t f; const char *s; void *o; uint32_t n; void *a; int32_t h; };\n")
+    src.push("typedef struct { uint16_t wReserved; uint8_t scale, sign; uint32_t Hi32; uint64_t Lo64; } DECIMAL;\n")
+    src.push("typedef union { int64_t llVal; int32_t lVal; uint8_t bVal; int16_t iVal; float fltVal; double dblVal; int16_t boolVal; void *punkVal; struct { void *pvRecord; void *pRecInfo; } brecord; } VALUE;\n")
+    src.push("typedef struct { uint16_t vt, wReserved1, wReserved2, wReserved3; VALUE value; } TAGGED;\ntypedef union { TAGGED tagged; DECIMAL decVal; } VARIANT;\n")
+    for (name, ty) in [("INPUT_RECORD", input), ("EVENT", event), ("union wl_argument", wl), ("VARIANT", variant), ("VALUE", value), ("TAGGED", tagged), ("KEY_EVENT_RECORD", key)] {
+        src.push("_Static_assert(sizeof(${name}) == ${ru_size(m, ty)} && _Alignof(${name}) == ${ru_align(m, ty)}, \"${name}\");\n")
+    }
+    src.push("_Static_assert(sizeof(((KEY_EVENT_RECORD *)0)->uChar) == ${ru_size(m, uchar)} && offsetof(KEY_EVENT_RECORD, uChar) == ${ru_at(m, key, 4)}, \"uChar\");\n")
+    src.push("_Static_assert(offsetof(INPUT_RECORD, Event) == ${ru_at(m, input, 1)} && offsetof(TAGGED, value) == ${ru_at(m, tagged, 4)}, \"offsets\");\n")
+    src.push("_Static_assert(offsetof(EVENT, MouseEvent) == 0 && offsetof(union wl_argument, a) == 0 && offsetof(VARIANT, decVal) == 0 && offsetof(VALUE, brecord) == 0, \"union members at 0\");\n")
+    src
+}
+
+priv fn ru_clang_oracle(src: str, triple: str) -> bool needs { std.os.Libc } fails { std.os.Errno, blood.drive_core.IoFailed, std.sys.IoError } {
+    let dir = blood.drive_core.scratch_work_dir("union-oracle")?
+    defer { std.os.remove_all(dir) ?? () }
+    let sys = blood.drive_core.system_disk()
+    blood.drive_core.disk_replace(mut sys, "$dir/oracle.c", [src.byte(i) for i in 0..src.len])?
+    let cc = std.sys.command(blood.drive_core.cc_program())
+    for arg in ["--target=$triple", "-std=c11", "-ffreestanding", "-Wall", "-Werror", "-fsyntax-only", "$dir/oracle.c"] { std.sys.arg(mut cc, arg) }
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cc)? }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) { std.os.eprint("${out.stderr}\n")? }
+    out.status is std.sys.Exit.Code { code: 0 }
+}
+
+test "clang-23 holds Blood's sizeof, _Alignof and offsetof for INPUT_RECORD, wl_argument and VARIANT on four targets" {
+    let m = rl_module()
+    let u = ru_unions(mut m)
+    let src = ru_oracle_c(m, u)
+    provide { std.os.Libc } {
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "arm64-apple-macos15"] { assert ru_clang_oracle(src, triple)? }
+    }
+}
+
+/// Link retains the private field on each instantiated transparent handle.
+/// The pointee (or function signature) is erased before layout.
+priv fn rl_handle(mut m: BirModule) -> u32 {
+    rl_struct(mut m, [BirField { name: "addr", ty: 3, private: true }], BirRepr.Transparent, 0)
+}
+
+test "C pointer fields use the target width while Blood handles keep their u64" {
+    let m = rl_module()
+    let ptr = rl_handle(mut m)
+    let mp = rl_handle(mut m)
+    let cfn = rl_handle(mut m)
+    let c = BirRepr.C { nopad: false }
+    let pair = rl_struct(mut m, [rl_f("a", ptr, 0), rl_f("b", ptr, 0)], c, 0)
+    let single = rl_struct(mut m, [rl_f("fn", cfn, 0)], c, 0)
+    let padded = rl_struct(mut m, [rl_f("p", ptr, 0)], c, 8)
+    let array = ru_push(mut m, BirTypeNode.Array { elem: ptr, len: 3 })
+    let table = rl_struct(mut m, [rl_f("pair", pair, 0), rl_f("items", array, 0), rl_f("tail", 0, 0)], c, 0)
+    let union = rl_struct(mut m, [rl_f("p", ptr, 0), rl_f("bits", 2, 0)], BirRepr.Union, 0)
+    let ordinary = rl_struct(mut m, [rl_f("a", ptr, 0), rl_f("b", mp, 0)], BirRepr.Default, 0)
+    let mixed = rl_struct(mut m, [
+        rl_f("tag", 0, 0), rl_f("p", ptr, 0), rl_f("n", 2, 0),
+        rl_f("out", mp, 0), rl_f("cb", cfn, 0), rl_f("wide", 3, 0),
+    ], c, 0)
+    let small = emit_memo_at(m, PtrWidth.B32)
+    let large = emit_memo_at(m, PtrWidth.B64)
+    let p = struct_plan(m, mut small.abi, rl_def(m, pair)) ?? rl_plan(m, pair)
+    assert p.offsets == [0u64, 4] && p.total.size == 8 && p.total.align == 4
+    assert rl_plan(m, pair).offsets == [0u64, 8] && ru_size(m, pair) == 16 && ru_align(m, pair) == 8
+    let ty: str = ""
+    push_struct_typedef(mut ty, m, mut small, rl_def(m, pair), m.structs[3])
+    assert ty == "${rl_name(rl_def(m, pair))} = type { i32, i32 }\n"
+    assert rl_typedef(m, pair) == "${rl_name(rl_def(m, pair))} = type { ${rl_name(0)}, ${rl_name(0)} }\n"
+    let t = struct_plan(m, mut small.abi, rl_def(m, table)) ?? rl_plan(m, table)
+    assert t.offsets == [0u64, 8, 20] && t.total.size == 24 && t.total.align == 4
+    assert rl_plan(m, table).offsets == [0u64, 16, 40] && ru_size(m, table) == 48
+    assert type_size_align(m, mut small.abi, union).size == 4 && ru_size(m, union) == 8
+    assert type_size_align(m, mut small.abi, ordinary).size == 16
+    assert type_size_align(m, mut small.abi, ptr).size == 8
+    assert type_size_align(m, mut small.abi, array).size == 24
+    for elem in [single, pair, table] {
+        let sa = type_size_align(m, mut small.abi, elem)
+        assert agg_zero_leaves(m, mut small.abi, elem, sa).len() == 0
+    }
+    let a = struct_plan(m, mut small.abi, rl_def(m, mixed)) ?? rl_plan(m, mixed)
+    let b = struct_plan(m, mut large.abi, rl_def(m, mixed)) ?? rl_plan(m, mixed)
+    assert a.offsets == [0u64, 4, 8, 12, 16, 24] && a.total.size == 32 && a.total.align == 8
+    assert b.offsets == [0u64, 8, 16, 24, 32, 40] && b.total.size == 48 && b.total.align == 8
+    for target in [LlvmTarget.Wasm32Unknown, LlvmTarget.Wasm32Wasi] {
+        let arg = c_aggregate(m, mut small, target, rl_def(m, pair))?
+        assert arg.pass is CPass.ByVal && arg.align == 4 && arg.size == 8
+        let pad = c_aggregate(m, mut small, target, rl_def(m, padded))?
+        assert pad.pass is CPass.ByVal && pad.size == 8
+        let one = c_aggregate(m, mut small, target, rl_def(m, single))?
+        assert one.pass is CPass.Scalar && one.ty == "ptr" && one.size == 4
+    }
+    provide { std.os.Libc } {
+        for triple in ["wasm32-unknown-unknown", "wasm32-wasip1", "x86_64-unknown-linux-gnu"] {
+            let wasm = triple.starts_with("wasm32")
+            let total = if wasm { a.total } else { b.total }
+            let src = "typedef struct { unsigned char tag; const void *p; unsigned n; void *out; void (*cb)(void); unsigned long long wide; } Mixed;\n"
+            let names = ["tag", "p", "n", "out", "cb", "wide"]
+            for i in 0..names.len() {
+                let name = names[i]
+                let offset = if wasm { a.offsets[i] } else { b.offsets[i] }
+                src.push("_Static_assert(__builtin_offsetof(Mixed, $name) == ${offset}, \"$name\");\n")
+            }
+            src.push("_Static_assert(sizeof(Mixed) == ${total.size} && _Alignof(Mixed) == ${total.align}, \"layout\");\n")
+            assert ru_clang_oracle(src, triple)?
+        }
+    }
+}
+
+test "a wasm32 Pair loads its second pointer at byte four and narrows on construction" {
+    let m = rl_module()
+    m.refs.push(tcallee(1))
+    let ptr = rl_handle(mut m)
+    let pair = rl_struct(mut m, [rl_f("a", ptr, 0), rl_f("b", ptr, 0)], BirRepr.C { nopad: false }, 0)
+    let p = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 1, field_ty: ptr }] }
+    let f = ir_probe_fn(0, [BirParam { name: "p", slot: 0, ty: pair, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "p", ty: pair, kind: BirSlotKind.ParamBorrow }], pair, [ptr, ptr, pair], [
+            ir_probe_copy_load(0, p),
+            ir_probe_copy_load(1, BirPlace { root: 0, projections: [BirProj.Field { field_idx: 0, field_ty: ptr }] }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 2, struct_hash: rl_def(m, pair), fields: [0, 1] }),
+        ], 2)
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    for triple in ["wasm32-unknown-unknown", "wasm32-wasip1", "x86_64-unknown-linux-gnu"] {
+        let w = BirWire { target: triple.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m.clone(), library: Option.None }
+        let ir = emit_fn_unit(ir_probe_unit(w, [])?)?
+        if triple.starts_with("wasm32") {
+            assert ir.contains("getelementptr inbounds i8, ptr %arg_0, i32 4")
+            assert ir.contains("load i32, ptr %gep_f_") && ir.contains("zext i32")
+            assert ir.contains("trunc i64") && ir.contains("store i32")
+            assert ir.contains("icmp ugt i64") && ir.contains("call void @llvm.trap()")
+            assert ir.contains(DECL_TRAP)
+            provide { std.os.Libc } { ir_judge(ir_judge_cc(), "wasm32_pair", ir)? }
+        } else {
+            assert ir.contains("getelementptr inbounds i8, ptr %arg_0, i64 8")
+            assert !ir.contains("trunc i64") && !ir.contains("zext i32")
+        }
+    }
+}
+
+test "wasm32 C constants narrow handle arrays and keep following fields and relocations intact" {
+    let m = rl_module()
+    let ptr = rl_handle(mut m)
+    let array = ru_push(mut m, BirTypeNode.Array { elem: ptr, len: 2 })
+    let row = rl_struct(mut m, [rl_f("items", array, 0), rl_f("end", 2, 0)], BirRepr.C { nopad: false }, 0)
+    m.baked = [
+        BirConstNode.Scalar { scalar: BirScalar.U64, bits: 0 },
+        BirConstNode.Struct { def: 0, fields: [BirConstField { name: "addr", value: 0 }] },
+        BirConstNode.Str { value: "hello" },
+        BirConstNode.Struct { def: 0, fields: [BirConstField { name: "addr", value: 2 }] },
+        BirConstNode.Array { items: [1, 3] },
+        BirConstNode.Scalar { scalar: BirScalar.U32, bits: 42 },
+        BirConstNode.Struct { def: 1, fields: [BirConstField { name: "items", value: 4 }, BirConstField { name: "end", value: 5 }] },
+    ]
+    let memo = abi_memo_at(m, PtrWidth.B32)
+    let g = ConstGlobals { rows: Vec.new(), next: 0 }
+    let strings = static_strings()
+    let blob = zero_blob_at(12, PtrWidth.B32)
+    assert bake_in(m, mut g, mut strings, mut memo, mut blob, 0, 6, row)
+    assert blob.bytes.get(0) == 0 && blob.bytes.get(8) == 42
+    assert blob.ptrs.len() == 1 && blob.ptrs[0].0 == 4
+    m.baked[0] = BirConstNode.Scalar { scalar: BirScalar.U64, bits: 4294967296 }
+    assert !bake_in(m, mut g, mut strings, mut memo, mut blob, 0, 6, row)
+}
+
+test "a wasm32 C pointer array may be staged only for a nonescaping read" {
+    let m = rl_module()
+    m.refs = [tcallee(1), tcallee(2)]
+    let ptr = rl_handle(mut m)
+    let array = ru_push(mut m, BirTypeNode.Array { elem: ptr, len: 2 })
+    let row = rl_struct(mut m, [rl_f("items", array, 0)], BirRepr.C { nopad: false }, 0)
+    let items = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 0, field_ty: array }] }
+    let caller = ir_probe_fn(0, [BirParam { name: "r", slot: 0, ty: row, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "r", ty: row, kind: BirSlotKind.ParamBorrow }], 3, [3], [
+            ir_probe_inst(BirOp.Call { dst: 0, callee: 1, args: [BirCallArg.ByPlace { place: items, convention: ParamConvention.Read }] }),
+        ], 0)
+    let callee = ir_probe_fn(1, [BirParam { name: "a", slot: 0, ty: array, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "a", ty: array, kind: BirSlotKind.ParamBorrow }], 3, [3], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+        ], 0)
+    m.functions = [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee }]
+    let w = BirWire { target: "wasm32-unknown-unknown", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option.None }
+    let u = ir_probe_unit(w, [])?
+    u.callees[0].body_nocapture = true
+    let ir = emit_fn_unit(u)?
+    assert ir.contains("%cw_arg_") && ir.contains("zext i32")
+    let huge = u.clone()
+    huge.types[array.to_u64()] = BirTypeNode.Array { elem: ptr, len: 262144 }
+    let overflow = try { let _ = emit_fn_unit(huge)?; "" } catch { BodyGap { reason } => reason, Malformed { .. } => "malformed" }
+    assert overflow.contains("wasm32 stack")
+    u.callees[0].body_nocapture = false
+    let refused = try { let _ = emit_fn_unit(u)?; "" } catch { BodyGap { reason } => reason, Malformed { .. } => "malformed" }
+    assert refused.contains("cannot borrow")
+}
+
+test "a local C pointer store can trap on wasm32 even when its result is unused" {
+    let m = rl_module()
+    let ptr = rl_handle(mut m)
+    let rec = rl_struct(mut m, [rl_f("p", ptr, 0)], BirRepr.C { nopad: false }, 0)
+    let place = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 0, field_ty: ptr }] }
+    let store = BirOp.StorePlace { place, src: 0 }
+    let f = ir_probe_fn(0, [], [BirSlot { id: 0, name: "local", ty: rec, kind: BirSlotKind.Local }], 6, [ptr, 6], [
+        ir_probe_inst(store), ir_probe_const(1, BirLiteral.Unit),
+    ], 1)
+    let own = f.counted ?? fail BodyGap { reason: "missing ownership" }
+    for width in [PtrWidth.B32, PtrWidth.B64] {
+        let memo = emit_memo_at(m, width)
+        let abi = for_function(m, mut memo.abi, f)
+        let seen: Vec<u32> = []
+        let effect = op_memory_class(m, mut memo, f, abi, own, BoundsPolicy.Checked, StepCount.Off, store, Option.None, mut seen)
+        if width is PtrWidth.B32 { assert effect is FnMemory.Impure }
+        else { assert effect is FnMemory.Reads }
+    }
+}
+
+test "target-sized integers beside C pointers still require a matching C width" {
+    for signed in [false, true] {
+        let m = rl_module()
+        let ptr = rl_handle(mut m)
+        let bits = ru_push(mut m, ty_scalar(BirScalar.I64))
+        let size = rl_struct(mut m, [rl_f("bits", bits, 0)], BirRepr.TargetInt { kind: CTargetIntKind.Size, signed }, 0)
+        let span = rl_struct(mut m, [rl_f("data", ptr, 0), rl_f("len", size, 0)], BirRepr.C { nopad: false }, 0)
+        for target in [LlvmTarget.Wasm32Unknown, LlvmTarget.Wasm32Wasi] {
+            assert c_layout_target_int_mismatch(m, target, span, 0) == Option.Some(32u64)
+        }
+        assert c_layout_target_int_mismatch(m, LlvmTarget.X86_64Linux, span, 0) is .None
+    }
+}
+
+test "Option of a handle stays tagged in records and is never mistaken for a bare pointer" {
+    let m = rl_module()
+    let ptr = rl_handle(mut m)
+    let opt = rl_enum(mut m, [
+        BirVariantDef { name: "None", fields: [], field_ranges: [] },
+        BirVariantDef { name: "Some", fields: [rl_f("value", ptr, 0)], field_ranges: [Option.None] },
+    ], BirRepr.Default, 0)
+    let record = rl_struct(mut m, [rl_f("maybe", opt, 0)], BirRepr.C { nopad: false }, 0)
+    for width in [PtrWidth.B32, PtrWidth.B64] {
+        let memo = abi_memo_at(m, width)
+        assert compact_field(m, memo, record, opt) is .None
+        assert type_size_align(m, mut memo, record).size == 16
+    }
+}
+
+test "enum_typedef_rows emits byte-span with zero-length aligner for packed default tagged enum" {
+    let m = empty_module()
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.I64 },
+        BirTypeNode.Scalar { scalar: BirScalar.U32 },
+        BirTypeNode.Enum { def: 0u32 },
+    ]
+    m.refs = [BirRef.Layout { id: layout_hash_str("pe_node") }]
+    m.enums = [BirEnumDef {
+        def: 0u32,
+        variants: [
+            BirVariantDef { name: "Lit", fields: [BirField { name: "val", ty: 0u32, align: 0u32 }], field_ranges: [Option.None] },
+            BirVariantDef {
+                name: "Tri",
+                fields: [
+                    BirField { name: "c", ty: 1u32, align: 0u32 },
+                    BirField { name: "a", ty: 1u32, align: 0u32 },
+                    BirField { name: "b", ty: 1u32, align: 0u32 },
+                ],
+                field_ranges: [Option.None, Option.None, Option.None],
+            },
+        ],
+        group: [],
+        repr: BirRepr.Default,
+    }]
+    let memo = emit_memo_at(m, PtrWidth.B64)
+    let te = require_tagged(m, mut memo, 0u32, "test")?
+    let rows = enum_typedef_rows(m, mut memo, 0u32, te)
+    assert rows.len() >= 1u64
+    assert rows[0].text.contains("type { i8, [15 x i8], [0 x i64] }")
+}
+
+test "@repr(C, uN) enum payloads compact C pointer fields on wasm32 and match clang" {
+    let m = rl_module()
+    let ptr = rl_handle(mut m)
+    let cfn = rl_handle(mut m)
+    let arr = ru_push(mut m, .Array { elem: ptr, len: 2 })
+    let text_s = rl_struct(
+        mut m, [rl_f("data", ptr, 0), rl_f("len", 2, 0)], .C { nopad: false }, 0,
+    )
+    let ev = rl_enum(mut m, [
+        BirVariantDef {
+            name: "Text",
+            fields: [rl_f("data", ptr, 0), rl_f("len", 2, 0)],
+            field_ranges: [Option.None, Option.None],
+        },
+        BirVariantDef { name: "Key", fields: [rl_f("code", 2, 0)], field_ranges: [Option.None] },
+    ], .Tag { tag: .U32 }, 0)
+    let small_e = rl_enum(mut m, [
+        BirVariantDef { name: "One", fields: [rl_f("p", ptr, 0)], field_ranges: [Option.None] },
+        BirVariantDef { name: "Empty", fields: [], field_ranges: [] },
+    ], .Tag { tag: .U8 }, 0)
+    let signed_e = rl_enum(mut m, [
+        BirVariantDef {
+            name: "Item",
+            fields: [rl_f("p", ptr, 0), rl_f("b", 0, 0)],
+            field_ranges: [Option.None, Option.None],
+        },
+        BirVariantDef { name: "Empty", fields: [], field_ranges: [] },
+    ], .Tag { tag: .I16 }, 0)
+    let wide_tag = rl_enum(mut m, [
+        BirVariantDef { name: "One", fields: [rl_f("p", ptr, 0)], field_ranges: [Option.None] },
+    ], .Tag { tag: .U64 }, 0)
+    let mixed = rl_enum(mut m, [
+        BirVariantDef {
+            name: "Arr",
+            fields: [rl_f("items", arr, 0), rl_f("cb", cfn, 0), rl_f("tail", 0, 0)],
+            field_ranges: [Option.None, Option.None, Option.None],
+        },
+        BirVariantDef { name: "Wide", fields: [rl_f("v", 3, 0)], field_ranges: [Option.None] },
+        BirVariantDef {
+            name: "Nested", fields: [rl_f("inner", text_s, 0)], field_ranges: [Option.None],
+        },
+    ], .Tag { tag: .U32 }, 0)
+    let def_e = rl_enum(mut m, [
+        BirVariantDef {
+            name: "Text",
+            fields: [rl_f("prefix", 0, 0), rl_f("data", ptr, 0), rl_f("len", 2, 0)],
+            field_ranges: [.None, .None, .None],
+        },
+        BirVariantDef { name: "Key", fields: [rl_f("code", 2, 0)], field_ranges: [.None] },
+    ], .Default, 0)
+    let arr0 = ru_push(mut m, .Array { elem: ptr, len: 0 })
+    let zst_e = rl_enum(mut m, [
+        BirVariantDef {
+            name: "Empty",
+            fields: [rl_f("items", arr0, 0), rl_f("b", 0, 0)],
+            field_ranges: [.None, .None],
+        },
+    ], .Tag { tag: .U8 }, 0)
+    let opt = rl_enum(mut m, [
+        BirVariantDef { name: "None", fields: [], field_ranges: [] },
+        BirVariantDef { name: "Some", fields: [rl_f("value", ptr, 0)], field_ranges: [.None] },
+    ], .Default, 0)
+    let with_opt = rl_enum(mut m, [
+        BirVariantDef { name: "Maybe", fields: [rl_f("v", opt, 0)], field_ranges: [Option.None] },
+    ], .Tag { tag: .U32 }, 0)
+    let rec_def = m.refs.len().to_u32()
+    m.refs.push(tlayout(rec_def.to_u64() + 1))
+    let rec_ty = ru_push(mut m, .Enum { def: rec_def })
+    m.enums.push(BirEnumDef {
+        def: rec_def,
+        variants: [
+            BirVariantDef {
+                name: "Cons",
+                fields: [rl_f("p", ptr, 0), rl_f("next", rec_ty, 0)],
+                field_ranges: [Option.None, Option.None],
+            },
+            BirVariantDef { name: "Leaf", fields: [rl_f("p", ptr, 0)], field_ranges: [.None] },
+        ],
+        group: [rec_def],
+        repr: .Tag { tag: .U32 },
+        align: 0,
+    })
+    m.enum_order.push(rec_def)
+
+    let m32 = emit_memo_at(m, .B32)
+    let m64 = emit_memo_at(m, .B64)
+    let ev_def = rl_def(m, ev)
+    let ev32 = enum_layout(m, mut m32.abi, ev_def) ?? fail BodyGap { reason: "ev32" }
+    let ev64 = enum_layout(m, mut m64.abi, ev_def) ?? fail BodyGap { reason: "ev64" }
+    assert ev32.total.size == 12
+    assert ev32.total.align == 4
+    assert ev32.payload_offset == 4
+    assert ev64.total.size == 24
+    assert ev64.total.align == 8
+    assert ev64.payload_offset == 8
+    let vp32 = variant_plan(m, mut m32.abi, ev_def, 0) ?? fail BodyGap { reason: "vp32" }
+    let vp64 = variant_plan(m, mut m64.abi, ev_def, 0) ?? fail BodyGap { reason: "vp64" }
+    assert vp32.offsets == [0u64, 4]
+    assert vp64.offsets == [0u64, 8]
+
+    let te32 = require_tagged(m, mut m32, ev_def, "ev32")?
+    let rows32 = enum_typedef_rows(m, mut m32, ev_def, te32)
+    assert rows32[1].text.contains("= type { i32, i32 }\n")
+    let te64 = require_tagged(m, mut m64, ev_def, "ev64")?
+    let rows64 = enum_typedef_rows(m, mut m64, ev_def, te64)
+    assert rows64[1].text.contains("= type { ${rl_name(0)}, i32 }\n")
+
+    for target in [LlvmTarget.Wasm32Unknown, LlvmTarget.Wasm32Wasi] {
+        let agg = c_aggregate(m, mut m32, target, ev_def)?
+        assert agg.pass is .ByVal
+        assert agg.size == 12
+        assert agg.align == 4
+    }
+
+    let sm32 = enum_layout(m, mut m32.abi, rl_def(m, small_e)) ?? fail BodyGap { reason: "sm32" }
+    let sm64 = enum_layout(m, mut m64.abi, rl_def(m, small_e)) ?? fail BodyGap { reason: "sm64" }
+    assert sm32.total == TypeLayout { size: 8, align: 4 }
+    assert sm64.total == TypeLayout { size: 16, align: 8 }
+    let sg32 = enum_layout(m, mut m32.abi, rl_def(m, signed_e)) ?? fail BodyGap { reason: "sg32" }
+    let sg64 = enum_layout(m, mut m64.abi, rl_def(m, signed_e)) ?? fail BodyGap { reason: "sg64" }
+    assert sg32.total == TypeLayout { size: 12, align: 4 }
+    assert sg64.total == TypeLayout { size: 24, align: 8 }
+    let wt32 = enum_layout(m, mut m32.abi, rl_def(m, wide_tag)) ?? fail BodyGap { reason: "wt32" }
+    let wt64 = enum_layout(m, mut m64.abi, rl_def(m, wide_tag)) ?? fail BodyGap { reason: "wt64" }
+    assert wt32.total == TypeLayout { size: 16, align: 8 }
+    assert wt64.total == TypeLayout { size: 16, align: 8 }
+    let mx_def = rl_def(m, mixed)
+    let mx32 = enum_layout(m, mut m32.abi, mx_def) ?? fail BodyGap { reason: "mx32" }
+    let mx64 = enum_layout(m, mut m64.abi, mx_def) ?? fail BodyGap { reason: "mx64" }
+    let mxp32 = variant_plan(m, mut m32.abi, mx_def, 0) ?? fail BodyGap { reason: "mxp32" }
+    let mxp64 = variant_plan(m, mut m64.abi, mx_def, 0) ?? fail BodyGap { reason: "mxp64" }
+    assert mx32.total == TypeLayout { size: 24, align: 8 }
+    assert mxp32.offsets == [0u64, 8, 12]
+    assert mx64.total == TypeLayout { size: 40, align: 8 }
+    assert mxp64.offsets == [0u64, 16, 24]
+
+    // Default enums keep declaration order and 8-byte Blood handles on both widths.
+    let dp32 = variant_plan(m, mut m32.abi, rl_def(m, def_e), 0) ?? fail BodyGap { reason: "dp32" }
+    let dp64 = variant_plan(m, mut m64.abi, rl_def(m, def_e), 0) ?? fail BodyGap { reason: "dp64" }
+    assert dp32.offsets == [0u64, 8, 16]
+    assert dp32.total == TypeLayout { size: 24, align: 8 }
+    assert dp64.offsets == [0u64, 8, 16]
+    assert dp64.total == TypeLayout { size: 24, align: 8 }
+    // Zero-length [Ptr; 0] contributes 4-byte alignment and 0 data bytes on B32.
+    let z32 = enum_layout(m, mut m32.abi, rl_def(m, zst_e)) ?? fail BodyGap { reason: "z32" }
+    let z64 = enum_layout(m, mut m64.abi, rl_def(m, zst_e)) ?? fail BodyGap { reason: "z64" }
+    assert z32.total == TypeLayout { size: 8, align: 4 }
+    assert z32.payload_offset == 4
+    assert z64.total == TypeLayout { size: 16, align: 8 }
+    assert compact_variant_field(m, m32.abi, rl_def(m, zst_e), 0, arr0) == .Some(0u64)
+    // Option<Ptr> and recursive cell variants keep 8-byte Blood handles.
+    assert compact_variant_field(m, m32.abi, rl_def(m, with_opt), 0, opt) is .None
+    assert type_size_align(m, mut m32.abi, with_opt).size == 24
+    assert compact_variant_field(m, m32.abi, rec_def, 0, ptr) is .None
+    assert compact_variant_field(m, m32.abi, rec_def, 1, ptr) == .Some(1u64)
+    assert compact_field(m, m32.abi, rec_ty, ptr) is .None
+    let cons_p = variant_plan(m, mut m32.abi, rec_def, 0) ?? fail BodyGap { reason: "cons" }
+    assert cons_p.offsets == [0u64, 8]
+    let leaf_p = variant_plan(m, mut m32.abi, rec_def, 1) ?? fail BodyGap { reason: "leaf" }
+    assert leaf_p.total == TypeLayout { size: 4, align: 4 }
+
+    provide { std.os.Libc } {
+        for triple in ["wasm32-unknown-unknown", "wasm32-wasip1", "x86_64-unknown-linux-gnu"] {
+            let wasm = triple.starts_with("wasm32")
+            let ev_l = if wasm { ev32 } else { ev64 }
+            let ev_p = if wasm { vp32 } else { vp64 }
+            let sm_l = if wasm { sm32 } else { sm64 }
+            let sg_l = if wasm { sg32 } else { sg64 }
+            let wt_l = if wasm { wt32 } else { wt64 }
+            let mx_l = if wasm { mx32 } else { mx64 }
+            let mx_p = if wasm { mxp32 } else { mxp64 }
+            let src = "typedef struct { const unsigned char *data; unsigned len; } Text;\n"
+            src.push("typedef struct { unsigned tag; union { Text text; ")
+            src.push("struct { unsigned code; } key; } p; } Event;\n")
+            src.push("typedef struct { unsigned char tag; union { ")
+            src.push("struct { const void *p; } one; } p; } Small;\n")
+            src.push("typedef struct { short tag; union { ")
+            src.push("struct { const void *p; unsigned char b; } item; } p; } Signed;\n")
+            src.push("typedef struct { unsigned long long tag; union { ")
+            src.push("struct { const void *p; } one; } p; } WideTag;\n")
+            src.push("typedef struct { unsigned tag; union { ")
+            src.push("struct { const void *items[2]; void (*cb)(void); unsigned char tail; } arr; ")
+            src.push("struct { unsigned long long v; } wide; ")
+            src.push("struct { Text inner; } nested; } p; } Mixed;\n")
+            let ev_data = ev_l.payload_offset + ev_p.offsets[0]
+            let ev_len = ev_l.payload_offset + ev_p.offsets[1]
+            let mx_cb = mx_l.payload_offset + mx_p.offsets[1]
+            let mx_tail = mx_l.payload_offset + mx_p.offsets[2]
+            src.push("_Static_assert(sizeof(Event) == ${ev_l.total.size}, \"ev sz\");\n")
+            src.push("_Static_assert(_Alignof(Event) == ${ev_l.total.align}, \"ev al\");\n")
+            src.push("_Static_assert(__builtin_offsetof(Event, p.text.data) == $ev_data, \"d\");\n")
+            src.push("_Static_assert(__builtin_offsetof(Event, p.text.len) == $ev_len, \"l\");\n")
+            src.push("_Static_assert(sizeof(Small) == ${sm_l.total.size}, \"sm\");\n")
+            src.push("_Static_assert(sizeof(Signed) == ${sg_l.total.size}, \"sg\");\n")
+            src.push("_Static_assert(sizeof(WideTag) == ${wt_l.total.size}, \"wt\");\n")
+            src.push("_Static_assert(sizeof(Mixed) == ${mx_l.total.size}, \"mx sz\");\n")
+            src.push("_Static_assert(_Alignof(Mixed) == ${mx_l.total.align}, \"mx al\");\n")
+            src.push("_Static_assert(__builtin_offsetof(Mixed, p.arr.cb) == $mx_cb, \"cb\");\n")
+            src.push("_Static_assert(__builtin_offsetof(Mixed, p.arr.tail) == $mx_tail, \"tl\");\n")
+            assert ru_clang_oracle(src, triple)?
+        }
+    }
+}
+
+test "wasm32 @repr(C, u32) enum narrows on MakeEnum and widens on extract and place ops" {
+    // 1. Place load via BirProj.Variant + MakeEnum on a 12-byte Event.
+    let m = rl_module()
+    m.refs.push(tcallee(1))
+    let ptr = rl_handle(mut m)
+    let ev = rl_enum(mut m, [
+        BirVariantDef {
+            name: "Text",
+            fields: [rl_f("data", ptr, 0), rl_f("len", 2, 0)],
+            field_ranges: [Option.None, Option.None],
+        },
+        BirVariantDef { name: "Key", fields: [rl_f("code", 2, 0)], field_ranges: [Option.None] },
+    ], .Tag { tag: .U32 }, 0)
+    let ev_def = rl_def(m, ev)
+    let p_data = BirPlace {
+        root: 0,
+        projections: [.Variant { variant_idx: 0, field_idx: 0, field_ty: ptr }],
+    }
+    let p_len = BirPlace {
+        root: 0,
+        projections: [.Variant { variant_idx: 0, field_idx: 1, field_ty: 2 }],
+    }
+    let f = ir_probe_fn(
+        0,
+        [BirParam { name: "e", slot: 0, ty: ev, convention: .Read }],
+        [BirSlot { id: 0, name: "e", ty: ev, kind: .ParamBorrow }],
+        ev,
+        [ptr, 2, ev],
+        [
+            ir_probe_copy_load(0, p_data),
+            ir_probe_copy_load(1, p_len),
+            ir_probe_inst(.MakeEnum { dst: 2, enum_hash: ev_def, variant_idx: 0, fields: [0, 1] }),
+        ],
+        2,
+    )
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    for triple in ["wasm32-unknown-unknown", "wasm32-wasip1", "x86_64-unknown-linux-gnu"] {
+        let w = BirWire {
+            target: triple.clone(), entry_abi: .Program, arena_capacity_bytes: 65536,
+            unchecked_bounds: false, module: m.clone(), library: .None,
+        }
+        let ir = emit_fn_unit(ir_probe_unit(w, [])?)?
+        if triple.starts_with("wasm32") {
+            assert ir.contains("getelementptr inbounds i8, ptr %arg_0, i32 4")
+            assert ir.contains("getelementptr inbounds i8, ptr %arg_0, i32 8")
+            assert ir.contains("load i32, ptr %vfield_")
+            assert ir.contains("zext i32 %cw_bits_")
+            assert ir.contains("trunc i64 %cw_addr_")
+            assert ir.contains("store i32 %cw_bits_")
+            assert ir.contains("icmp ugt i64 %cw_addr_")
+            assert ir.contains(", 4294967295")
+            assert ir.contains("call void @llvm.trap()")
+            assert ir.contains(DECL_TRAP)
+            provide { std.os.Libc } {
+                ir_judge(ir_judge_cc(), "wasm32_enum_ev", "target triple = \"$triple\"\n$ir")?
+            }
+        } else {
+            assert ir.contains("getelementptr inbounds i8, ptr %arg_0, i64 8")
+            assert ir.contains("getelementptr inbounds i8, ptr %arg_0, i64 16")
+            assert !ir.contains("trunc i64")
+            assert !ir.contains("zext i32")
+            assert !ir.contains(DECL_TRAP)
+        }
+    }
+    let mk_op = BirOp.MakeEnum { dst: 0, enum_hash: ev_def, variant_idx: 0, fields: [] }
+    assert op_may_add_c_decl(mk_op, .Wasm32Unknown)
+    assert !op_may_add_c_decl(mk_op, .X86_64Linux)
+
+    // 2. 8-aligned enum (Wide variant) + LargeAggregate enum: H5/H6 must not alias 4-byte slot.
+    let m2 = rl_module()
+    m2.refs.push(tcallee(1))
+    let ptr2 = rl_handle(mut m2)
+    let big = rl_enum(mut m2, [
+        BirVariantDef {
+            name: "Big",
+            fields: [rl_f("p", ptr2, 0), rl_f("wide", 3, 0), rl_f("extra", 3, 0)],
+            field_ranges: [Option.None, Option.None, Option.None],
+        },
+        BirVariantDef {
+            name: "Pair",
+            fields: [rl_f("p", ptr2, 0), rl_f("len", 2, 0)],
+            field_ranges: [Option.None, Option.None],
+        },
+    ], .Tag { tag: .U32 }, 0)
+    let big_def = rl_def(m2, big)
+    let f2 = ir_probe_fn(
+        0,
+        [BirParam { name: "e", slot: 0, ty: big, convention: .Read }],
+        [BirSlot { id: 0, name: "e", ty: big, kind: .ParamBorrow }],
+        big,
+        [big, ptr2, 3, big, ptr2],
+        [
+            ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+            ir_probe_inst(.ExtractEnumField {
+                dst: 1, enum_hash: big_def, variant_idx: 1, field_idx: 0, src: 0,
+            }),
+            // Reg 4 is consumed only by ExtractField so H5 reaches inline_enum_field_ok;
+            // reg 1 is consumed by MakeEnum to cover H6.
+            ir_probe_inst(.ExtractEnumField {
+                dst: 4, enum_hash: big_def, variant_idx: 1, field_idx: 0, src: 0,
+            }),
+            ir_probe_inst(.ExtractField { dst: 2, base_ty: ptr2, base: 4, field_idx: 0 }),
+            ir_probe_inst(.MakeEnum {
+                dst: 3, enum_hash: big_def, variant_idx: 0, fields: [1, 2, 2],
+            }),
+        ],
+        3,
+    )
+    m2.functions.push(BirFunctionEntry { def: 0, function: f2 })
+    let w2 = BirWire {
+        target: "wasm32-unknown-unknown", entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m2.clone(), library: .None,
+    }
+    let ir2 = emit_fn_unit(ir_probe_unit(w2, [])?)?
+    assert std.text.count(ir2, "load i32, ptr %eef_") == 2
+    assert std.text.count(ir2, "zext i32 %cw_bits_") == 2
+    assert ir2.contains("trunc i64 %cw_addr_")
+    assert ir2.contains("store i32 %cw_bits_")
+    provide { std.os.Libc } {
+        let t2 = "target triple = \"wasm32-unknown-unknown\"\n$ir2"
+        ir_judge(ir_judge_cc(), "wasm32_enum_big", t2)?
+    }
+
+    // 2b. Projected StorePlace and LoadPlace through BirProj.Variant + BirProj.Index.
+    let m3 = rl_module()
+    m3.refs.push(tcallee(1))
+    let ptr3 = rl_handle(mut m3)
+    let arr3 = ru_push(mut m3, .Array { elem: ptr3, len: 2 })
+    let ae = rl_enum(mut m3, [
+        BirVariantDef {
+            name: "A",
+            fields: [rl_f("items", arr3, 0), rl_f("sentinel", 2, 0)],
+            field_ranges: [.None, .None],
+        },
+        BirVariantDef { name: "B", fields: [], field_ranges: [] },
+    ], .Tag { tag: .U32 }, 0)
+    let elem_pl = BirPlace {
+        root: 0,
+        projections: [
+            .Variant { variant_idx: 0, field_idx: 0, field_ty: arr3 },
+            .Index { index: 0, elem_ty: ptr3, bounds: .Proved },
+        ],
+    }
+    let f3 = ir_probe_fn(
+        0,
+        [
+            BirParam { name: "e", slot: 0, ty: ae, convention: .Inout },
+            BirParam { name: "v", slot: 1, ty: ptr3, convention: .Read },
+        ],
+        [
+            BirSlot { id: 0, name: "e", ty: ae, kind: .ParamInout },
+            BirSlot { id: 1, name: "v", ty: ptr3, kind: .ParamBorrow },
+        ],
+        ptr3,
+        [3, ptr3, ptr3],
+        [
+            ir_probe_const(0, .Scalar { scalar: .U64, bits: 1 }),
+            ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+            ir_probe_inst(.StorePlace { place: elem_pl.clone(), src: 1 }),
+            ir_probe_copy_load(2, elem_pl),
+        ],
+        2,
+    )
+    m3.functions.push(BirFunctionEntry { def: 0, function: f3 })
+    let w3 = BirWire {
+        target: "wasm32-unknown-unknown", entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m3, library: .None,
+    }
+    let ir3 = emit_fn_unit(ir_probe_unit(w3, [])?)?
+    assert ir3.contains("getelementptr [1 x i32], ptr %vfield_")
+    assert ir3.contains("store i32 %cw_bits_")
+    assert ir3.contains("load i32, ptr %gep_a_")
+    assert ir3.contains("zext i32 %cw_bits_")
+    assert ir3.contains(DECL_TRAP)
+    provide { std.os.Libc } {
+        let t3 = "target triple = \"wasm32-unknown-unknown\"\n$ir3"
+        ir_judge(ir_judge_cc(), "wasm32_enum_arr", t3)?
+    }
+
+    // 3. Projected StorePlace into a @repr(C, u32) enum handle can trap on B32.
+    let store = BirOp.StorePlace { place: p_data, src: 0 }
+    let fs = ir_probe_fn(
+        0, [], [BirSlot { id: 0, name: "local", ty: ev, kind: .Local }], 6, [ptr, 6],
+        [ir_probe_inst(store), ir_probe_const(1, .Unit)], 1,
+    )
+    let own = fs.counted ?? fail BodyGap { reason: "missing ownership" }
+    for width in [PtrWidth.B32, PtrWidth.B64] {
+        let memo = emit_memo_at(m, width)
+        let abi = for_function(m, mut memo.abi, fs)
+        let seen: Vec<u32> = []
+        let eff = op_memory_class(
+            m, mut memo, fs, abi, own, .Checked, .Off, store, .None, mut seen,
+        )
+        if width is .B32 { assert eff is .Impure } else { assert eff is .Reads }
+    }
+}
+
+test "wasm32 @repr(C, u32) enum constants narrow handle payloads and reject overflow" {
+    let m = rl_module()
+    let ptr = rl_handle(mut m)
+    let arr = ru_push(mut m, .Array { elem: ptr, len: 2 })
+    let ev = rl_enum(mut m, [
+        BirVariantDef {
+            name: "Text",
+            fields: [rl_f("items", arr, 0), rl_f("len", 2, 0)],
+            field_ranges: [Option.None, Option.None],
+        },
+        BirVariantDef { name: "Key", fields: [rl_f("code", 2, 0)], field_ranges: [Option.None] },
+    ], .Tag { tag: .U32 }, 0)
+    let ev_def = rl_def(m, ev)
+    m.baked = [
+        .Scalar { scalar: .U64, bits: 64 },
+        .Struct { def: 0, fields: [BirConstField { name: "addr", value: 0 }] },
+        .Str { value: "hi" },
+        .Struct { def: 0, fields: [BirConstField { name: "addr", value: 2 }] },
+        .Array { items: [1, 3] },
+        .Scalar { scalar: .U32, bits: 5 },
+        .Enum {
+            def: ev_def,
+            variant: "Text",
+            fields: [
+                BirConstField { name: "items", value: 4 },
+                BirConstField { name: "len", value: 5 },
+            ],
+        },
+    ]
+    let memo = abi_memo_at(m, .B32)
+    let g = ConstGlobals { rows: Vec.new(), next: 0 }
+    let strings = static_strings()
+    let blob = zero_blob_at(16, .B32)
+    assert bake_in(m, mut g, mut strings, mut memo, mut blob, 0, 6, ev)
+    assert blob.bytes.get(0) == 0
+    assert blob.bytes.get(4) == 64
+    assert blob.bytes.get(12) == 5
+    assert blob.ptrs.len() == 1
+    assert blob.ptrs[0].0 == 8
+    m.baked[0] = .Scalar { scalar: .U64, bits: 4294967296 }
+    assert !bake_in(m, mut g, mut strings, mut memo, mut blob, 0, 6, ev)
+}
+
+test "wasm32 @repr(C, u32) enum guards trap-freedom and callback result repr" {
+    let m = rl_module()
+    m.refs.push(tcallee(1))
+    let ptr = rl_handle(mut m)
+    let pad = ru_push(mut m, .Array { elem: 0, len: 64 })
+    let big = rl_enum(mut m, [
+        BirVariantDef {
+            name: "A",
+            fields: [rl_f("p", ptr, 0), rl_f("pad", pad, 0)],
+            field_ranges: [.None, .None],
+        },
+        BirVariantDef { name: "B", fields: [], field_ranges: [] },
+    ], .Tag { tag: .U32 }, 0)
+    let big_def = rl_def(m, big)
+    let arr4 = ru_push(mut m, .Array { elem: ptr, len: 4 })
+    let res_vs: Vec<BirVariantDef> = [
+        BirVariantDef { name: "Ok", fields: [rl_f("v", 6, 0)], field_ranges: [.None] },
+        BirVariantDef { name: "Err", fields: [rl_f("v", arr4, 0)], field_ranges: [.None] },
+    ]
+    let res_def_ty = rl_enum(mut m, res_vs, .Default, 0)
+    let res_tag_ty = rl_enum(mut m, res_vs, .Tag { tag: .U32 }, 0)
+    let res_def = rl_def(m, res_def_ty)
+    let res_tag = rl_def(m, res_tag_ty)
+
+    let arr0 = ru_push(mut m, .Array { elem: ptr, len: 0 })
+    let c_ptr_s = rl_struct(mut m, [rl_f("p", ptr, 0), rl_f("pad", pad, 0)], .C { nopad: false }, 0)
+    let c_arr_s = rl_struct(mut m, [rl_f("a", arr4, 0)], .C { nopad: false }, 0)
+    let c_zst_s = rl_struct(mut m, [rl_f("a", arr0, 0)], .C { nopad: false }, 0)
+    let def_ptr_s = rl_struct(mut m, [rl_f("p", ptr, 0)], .Default, 0)
+    let c_u = rl_struct(mut m, [rl_f("p", ptr, 0), rl_f("pad", pad, 0)], .Union, 0)
+    let unk_s = ru_push(mut m, .Struct { def: 999 })
+    let c_ptr_def = rl_def(m, c_ptr_s)
+    let c_arr_def = rl_def(m, c_arr_s)
+    let c_zst_def = rl_def(m, c_zst_s)
+    let def_ptr_def = rl_def(m, def_ptr_s)
+    let c_u_def = rl_def(m, c_u)
+    // regs: 0=ptr 1=pad 2=big 3=unit 4=arr4 5=arr0 6=c_ptr_s 7=c_arr_s
+    //       8=c_zst_s 9=def_ptr_s 10=c_u 11=unk_s
+    let reg_tys: Vec<u32> = [ptr, pad, big, 6, arr4, arr0, c_ptr_s, c_arr_s, c_zst_s, def_ptr_s, c_u, unk_s]
+    let f = ir_probe_fn(0, [], [], 6, reg_tys, [ir_probe_const(3, .Unit)], 3)
+    let no_own = InstOwnership {
+        dead_uses: [], single_use_dead: [], unused_def: .None, changes: [],
+    }
+    let nowrap = std.buf.filled<u64>(0, 0)
+    let mk_a = BirOp.MakeEnum { dst: 2, enum_hash: big_def, variant_idx: 0, fields: [0, 1] }
+    let mk_b = BirOp.MakeEnum { dst: 2, enum_hash: big_def, variant_idx: 1, fields: [] }
+    let mk_cs = BirOp.MakeStruct { dst: 6, struct_hash: c_ptr_def, fields: [0, 1] }
+    let mk_ca = BirOp.MakeStruct { dst: 7, struct_hash: c_arr_def, fields: [4] }
+    let mk_cz = BirOp.MakeStruct { dst: 8, struct_hash: c_zst_def, fields: [5] }
+    let mk_ds = BirOp.MakeStruct { dst: 9, struct_hash: def_ptr_def, fields: [0] }
+    let mk_up = BirOp.MakeStruct { dst: 10, struct_hash: c_u_def, fields: [0] }
+    let mk_ub = BirOp.MakeStruct { dst: 10, struct_hash: c_u_def, fields: [1] }
+    let bad_ops: Vec<BirOp> = [
+        .MakeEnum { dst: 2, enum_hash: big_def, variant_idx: 0, fields: [99, 1] },
+        .MakeEnum { dst: 2, enum_hash: big_def, variant_idx: 9, fields: [] },
+        .MakeEnum { dst: 2, enum_hash: 999, variant_idx: 0, fields: [] },
+        .MakeStruct { dst: 6, struct_hash: c_ptr_def, fields: [99, 1] },
+        .MakeStruct { dst: 6, struct_hash: c_ptr_def, fields: [1] },
+        .MakeStruct { dst: 10, struct_hash: c_u_def, fields: [1, 1] },
+        .MakeStruct { dst: 3, struct_hash: c_ptr_def, fields: [] },
+        .MakeStruct { dst: 11, struct_hash: 999, fields: [] },
+        .MakeStruct { dst: 99, struct_hash: c_ptr_def, fields: [1, 1] },
+    ]
+    let ops: Vec<BirOp> = []
+    let regs: Vec<RegHome> = Vec.filled(12, RegHome.ScratchAlloca)
+    let slots: Vec<SlotHome> = []
+    let defs: Vec<SiteCount> = Vec.filled(12, SiteCount.None)
+    let sc_d: Vec<u32> = []
+    let sc_r: Vec<u32> = []
+    let sc_s: Vec<u32> = []
+
+    for width in [PtrWidth.B32, PtrWidth.B64] {
+        let memo = emit_memo_at(m, width)
+        assert type_size_align(m, mut memo.abi, big).size >= 64
+        let target: LlvmTarget = if width is .B32 { .Wasm32Unknown } else { .X86_64Linux }
+        let c = FnCtx {
+            f: f.clone(),
+            target,
+            abi: for_function(m, mut memo.abi, f),
+            ownership: FnOwnership {
+                slots: [],
+                regs: Vec.filled(12, RcFlags { needs_zero: false, borrowed: false }),
+                blocks: [],
+            },
+            strings: static_strings(),
+        }
+        let ctx = DestBufCheckCtx { m, c, ops, regs, slots, defs, g_ps: 99 }
+        let is_b64 = width is .B64
+        for narrow_op in [mk_a.clone(), mk_cs.clone(), mk_ca.clone()] {
+            assert cow_inst_trap_and_effect_free(
+                m, mut memo.abi, c, ir_probe_inst(narrow_op), narrow_op, no_own, nowrap, regs,
+            ) == is_b64
+            assert dest_buf_inst_ok(
+                ctx, mut memo.abi, ir_probe_inst(narrow_op), .None, .Root,
+                mut sc_d, mut sc_r, mut sc_s,
+            ) == is_b64
+        }
+        for safe_op in [mk_b.clone(), mk_cz.clone(), mk_ds.clone()] {
+            assert cow_inst_trap_and_effect_free(
+                m, mut memo.abi, c, ir_probe_inst(safe_op), safe_op, no_own, nowrap, regs,
+            )
+            assert dest_buf_inst_ok(
+                ctx, mut memo.abi, ir_probe_inst(safe_op), .None, .Root,
+                mut sc_d, mut sc_r, mut sc_s,
+            )
+        }
+        assert cow_inst_trap_and_effect_free(
+            m, mut memo.abi, c, ir_probe_inst(mk_up), mk_up, no_own, nowrap, regs,
+        ) == is_b64
+        assert cow_inst_trap_and_effect_free(
+            m, mut memo.abi, c, ir_probe_inst(mk_ub), mk_ub, no_own, nowrap, regs,
+        )
+        assert !dest_buf_inst_ok(
+            ctx, mut memo.abi, ir_probe_inst(mk_ub), .None, .Root, mut sc_d, mut sc_r, mut sc_s,
+        )
+        if width is .B32 {
+            for bad in bad_ops {
+                assert !cow_inst_trap_and_effect_free(
+                    m, mut memo.abi, c, ir_probe_inst(bad), bad, no_own, nowrap, regs,
+                )
+                assert !dest_buf_inst_ok(
+                    ctx, mut memo.abi, ir_probe_inst(bad), .None, .Root,
+                    mut sc_d, mut sc_r, mut sc_s,
+                )
+            }
+        }
+    }
+
+    // c_propagate_cb_fail rejects BirRepr.Tag on both dst_def and fc.cb_res_def.
+    for pair in [(res_tag, res_def), (res_def, res_tag)] {
+        let (dst_d, src_d) = pair
+        let cm = emit_memo_at(m, .B32)
+        let fe = plain_frame()
+        let out = ""
+        let cb = CFallibleCb {
+            env_ptr: "%env", env_ty: "%Env", cb_res_def: src_d, cb_res_al: 4, id: 1,
+        }
+        let gap = try {
+            c_propagate_cb_fail(mut out, mut fe, m, mut cm, 0, dst_d, .Void, "", "", [cb])?
+            ""
+        } catch { BodyGap { reason } => reason }
+        assert gap.contains("default repr")
+    }
+}
+
+test "transparent wrappers around C pointer handles compact to 4 bytes on wasm32" {
+    let m = rl_module()
+    m.refs.push(tcallee(1))
+    let ptr = rl_handle(mut m)
+    let buf_ptr = rl_struct(mut m, [rl_f("raw", ptr, 0)], .Transparent, 0)
+    let outer = rl_struct(
+        mut m, [BirField { name: "inner", ty: buf_ptr, private: true }], .Transparent, 0,
+    )
+    let pub_u64 = rl_struct(mut m, [rl_f("raw", 3, 0)], .Transparent, 0)
+    let wrap_pub = rl_struct(
+        mut m, [BirField { name: "raw", ty: pub_u64, private: true }], .Transparent, 0,
+    )
+    let lin_wrap = rl_struct(mut m, [rl_f("raw", ptr, 0)], .Transparent, 0)
+    m.structs[m.structs.len() - 1].linear = true
+    let im_inner = rl_handle(mut m)
+    m.structs[m.structs.len() - 1].interior_mut = true
+    let wrap_im = rl_struct(mut m, [rl_f("raw", im_inner, 0)], .Transparent, 0)
+    let cstr = rl_enum(mut m, [
+        BirVariantDef {
+            name: "Raw",
+            fields: [BirField { name: "addr", ty: 3, private: true }],
+            field_ranges: [.None],
+        },
+    ], .Default, 0)
+    let wrap_cstr = rl_struct(mut m, [rl_f("raw", cstr, 0)], .Transparent, 0)
+    let opt_ptr = rl_enum(mut m, [
+        BirVariantDef { name: "None", fields: [], field_ranges: [] },
+        BirVariantDef { name: "Some", fields: [rl_f("value", ptr, 0)], field_ranges: [.None] },
+    ], .Default, 0)
+    let arr2 = ru_push(mut m, .Array { elem: buf_ptr, len: 2 })
+    let c_repr = BirRepr.C { nopad: false }
+
+    // Three @repr(C) records (4/4/8 bytes on wasm32) checked in both query orders.
+    let r_ptr = rl_struct(mut m, [rl_f("p", ptr, 0)], c_repr, 0)
+    let r_buf = rl_struct(mut m, [rl_f("p", buf_ptr, 0)], c_repr, 0)
+    let r_pub = rl_struct(mut m, [rl_f("p", pub_u64, 0)], c_repr, 0)
+    let fwd = rl_struct(
+        mut m, [rl_f("a", buf_ptr, 0), rl_f("b", 2, 0), rl_f("c", 3, 0)], c_repr, 0,
+    )
+    let rev = rl_struct(
+        mut m, [rl_f("c", 3, 0), rl_f("b", 2, 0), rl_f("a", buf_ptr, 0)], c_repr, 0,
+    )
+    let pkt = rl_struct(mut m, [rl_f("data", buf_ptr, 0), rl_f("len", 2, 0)], c_repr, 0)
+    let pkt_arr = rl_struct(mut m, [rl_f("xs", arr2, 0), rl_f("len", 2, 0)], c_repr, 0)
+    let ev = rl_enum(mut m, [
+        BirVariantDef {
+            name: "Data",
+            fields: [rl_f("data", outer, 0), rl_f("len", 2, 0)],
+            field_ranges: [.None, .None],
+        },
+    ], .Tag { tag: .U32 }, 0)
+
+    assert is_transparent_u64_struct(m, buf_ptr)
+    assert is_transparent_u64_struct(m, outer)
+    assert !is_transparent_u64_struct(m, pub_u64)
+    assert !is_transparent_u64_struct(m, wrap_pub)
+    assert !is_transparent_u64_struct(m, wrap_cstr)
+
+    for order in [[(r_ptr, 4u64), (r_buf, 4u64), (r_pub, 8u64)],
+                  [(r_pub, 8u64), (r_buf, 4u64), (r_ptr, 4u64)]] {
+        let a32 = abi_memo_at(m, .B32)
+        let a64 = abi_memo_at(m, .B64)
+        for (rec, want32) in order {
+            let s32 = type_size_align(m, mut a32, rec)
+            let s64 = type_size_align(m, mut a64, rec)
+            assert s32.size == want32
+            assert s32.align == want32
+            assert s64.size == 8
+            assert s64.align == 8
+        }
+    }
+
+    let m32 = emit_memo_at(m, .B32)
+    let m64 = emit_memo_at(m, .B64)
+    assert compact_c_words(m, m32.abi, c_repr, buf_ptr) == .Some(1u64)
+    assert compact_c_words(m, m32.abi, c_repr, outer) == .Some(1u64)
+    assert compact_c_words(m, m32.abi, c_repr, arr2) == .Some(2u64)
+    for keep in [pub_u64, wrap_pub, lin_wrap, wrap_im, wrap_cstr, opt_ptr] {
+        assert compact_c_words(m, m32.abi, c_repr, keep) is .None
+    }
+    let pf = struct_plan(m, mut m32.abi, rl_def(m, fwd)) ?? fail BodyGap { reason: "fwd" }
+    let pr = struct_plan(m, mut m32.abi, rl_def(m, rev)) ?? fail BodyGap { reason: "rev" }
+    assert pf.offsets == [0u64, 4, 8]
+    assert pf.total == TypeLayout { size: 16, align: 8 }
+    assert pr.offsets == [0u64, 8, 12]
+    assert pr.total == TypeLayout { size: 16, align: 8 }
+    assert type_layout(m, mut m32.abi, pkt) == .Some(TypeLayout { size: 8, align: 4 })
+    assert type_layout(m, mut m64.abi, pkt) == .Some(TypeLayout { size: 16, align: 8 })
+    assert type_layout(m, mut m32.abi, pkt_arr) == .Some(TypeLayout { size: 12, align: 4 })
+    let one = c_aggregate(m, mut m32, .Wasm32Unknown, rl_def(m, r_buf))?
+    assert one.pass is .Scalar
+    assert one.ty == "ptr"
+    assert one.size == 4
+
+    let ev_def = rl_def(m, ev)
+    assert compact_variant_field(m, m32.abi, ev_def, 0, outer) == .Some(1u64)
+    assert type_layout(m, mut m32.abi, ev) == .Some(TypeLayout { size: 12, align: 4 })
+    assert type_layout(m, mut m64.abi, ev) == .Some(TypeLayout { size: 24, align: 8 })
+    let ef = ir_probe_fn(0, [], [], 6, [outer, 2, 6], [ir_probe_const(2, .Unit)], 2)
+    assert !make_enum_narrow_trap_free(m, m32.abi, ef, ev_def, 0, [0, 1])
+    assert make_enum_narrow_trap_free(m, m64.abi, ef, ev_def, 0, [0, 1])
+
+    // Export classification and emitted wrapper pass/return the wrapper as LLVM ptr.
+    let xf = ir_probe_fn(
+        0, [BirParam { name: "p", slot: 0, ty: buf_ptr, convention: .Read }],
+        [BirSlot { id: 0, name: "p", ty: buf_ptr, kind: .ParamBorrow }],
+        buf_ptr, [buf_ptr],
+        [ir_probe_copy_load(0, BirPlace { root: 0, projections: [] })], 0,
+    )
+    xf.export_name = .Some("tp_echo")
+    let xplan = classify_export_signature(m, xf, "tp_echo")?
+    assert xplan.params[0] is .Handle { nullable: false }
+    assert xplan.ret is .Handle { nullable: false }
+    let xm = m.clone()
+    xm.functions = [BirFunctionEntry { def: 0, function: xf }]
+    for triple in ["wasm32-unknown-unknown", "x86_64-unknown-linux-gnu"] {
+        let xw = BirWire {
+            target: triple.clone(), entry_abi: .Program,
+            arena_capacity_bytes: 65536, unchecked_bounds: false,
+            module: xm.clone(), library: .None,
+        }
+        let xir = emit_fn_unit(ir_probe_unit(xw, [])?)?
+        assert xir.contains("ptr @tp_echo(ptr %p0)")
+        assert xir.contains("ptrtoint ptr %p0 to i64")
+        assert xir.contains("inttoptr i64 ")
+    }
+
+    // Projecting pkt.data.raw loads/stores the 4-byte slot; projecting .addr still fails closed.
+    let raw_pl = BirPlace { root: 0, projections: [
+        .Field { field_idx: 0, field_ty: buf_ptr },
+        .Field { field_idx: 0, field_ty: ptr },
+    ] }
+    let f = ir_probe_fn(
+        0, [BirParam { name: "p", slot: 0, ty: pkt, convention: .Inout }],
+        [BirSlot { id: 0, name: "p", ty: pkt, kind: .ParamInout }],
+        ptr, [ptr], [
+            ir_probe_copy_load(0, raw_pl),
+            ir_probe_inst(.StorePlace { place: raw_pl, src: 0 }),
+        ], 0,
+    )
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let w = BirWire {
+        target: "wasm32-unknown-unknown", entry_abi: .Program,
+        arena_capacity_bytes: 65536, unchecked_bounds: false,
+        module: m.clone(), library: .None,
+    }
+    let ir = emit_fn_unit(ir_probe_unit(w, [])?)?
+    assert ir.contains("load i32, ptr %")
+    assert ir.contains("zext i32 %cw_bits_")
+    assert ir.contains("icmp ugt i64 %cw_addr_")
+    assert ir.contains(", 4294967295")
+    assert ir.contains("call void @llvm.trap()")
+    assert ir.contains("trunc i64 %cw_addr_")
+    assert ir.contains("store i32 %cw_bits_")
+    assert ir.contains(DECL_TRAP)
+    provide { std.os.Libc } {
+        let titled = "target triple = \"wasm32-unknown-unknown\"\n$ir"
+        ir_judge(ir_judge_cc(), "wasm32_wrap_ptr", titled)?
+    }
+
+    // Both leaf .addr and a fabricated wrapper field on a direct handle must fail closed.
+    for (bad_ty, bad_pl) in [
+        (3u32, BirPlace { root: 0, projections: [
+            .Field { field_idx: 0, field_ty: buf_ptr },
+            .Field { field_idx: 0, field_ty: ptr },
+            .Field { field_idx: 0, field_ty: 3 },
+        ] }),
+        (buf_ptr, BirPlace { root: 0, projections: [
+            .Field { field_idx: 0, field_ty: buf_ptr },
+            .Field { field_idx: 0, field_ty: ptr },
+            .Field { field_idx: 0, field_ty: buf_ptr },
+        ] }),
+    ] {
+        let bad_f = ir_probe_fn(
+            0, [BirParam { name: "p", slot: 0, ty: pkt, convention: .Read }],
+            [BirSlot { id: 0, name: "p", ty: pkt, kind: .ParamBorrow }],
+            bad_ty, [bad_ty], [ir_probe_copy_load(0, bad_pl)], 0,
+        )
+        let bm = m.clone()
+        bm.functions = [BirFunctionEntry { def: 0, function: bad_f }]
+        let bw = BirWire {
+            target: "wasm32-unknown-unknown", entry_abi: .Program,
+            arena_capacity_bytes: 65536, unchecked_bounds: false,
+            module: bm, library: .None,
+        }
+        let bu = ir_probe_unit(bw, [])?
+        let bgap = try { let _ = emit_fn_unit(bu)?; "" }
+            catch { BodyGap { reason } => reason, _ => ? }
+        assert bgap.contains("cannot project through a compact C pointer")
+    }
+}

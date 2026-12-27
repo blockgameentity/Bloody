@@ -1,0 +1,486 @@
+/// One statistical judge for performance work: paired candidate/baseline ratios, a deterministic
+/// percentile-bootstrap confidence interval over the paired median, MAD/IQR noise gates,
+/// bimodality detection, and a minimum practical effect. Pure: no I/O, clock, or services, so
+/// `blood profile --against` and `bbench` can share one verdict instead of crowning a winner out
+/// of noise. `blood bench` keeps its own deterministic cross-run regression gate because its
+/// baseline came from another process with no ABBA partner.
+namespace std.perf.stats;
+
+/// SplitMix64 seed for the percentile bootstrap. Fixed so the same samples answer the same
+/// interval on every run, in the interpreter and natively.
+priv const BOOTSTRAP_SEED: u64 = 0xb100_d000_5eed_7777u64
+
+/// Most resamples one bootstrap interval draws: a config asking for more is clamped, so a bogus
+/// count cannot allocate and sort without bound (100,000 resamples is 800 KB of `f64`).
+pub const MAX_BOOTSTRAP_RESAMPLES: u64 = 100_000u64
+
+/// The highest two-sided confidence an interval may name, in thousandths: `1000` would leave both
+/// tails empty, so the top permille is `999`.
+pub const MAX_CONFIDENCE_PERMILLE: u32 = 999u32
+
+/// Most slots (`num_cmds * rounds`) [[build_abba_schedule]] allocates for one schedule
+/// (1,000,000 `AbbaSlot` values is 16 MB); larger products return an empty vector.
+pub const MAX_SCHEDULE_SLOTS: u64 = 1_000_000u64
+
+/// One paired timing observation from an interleaved ABBA (or ABBA/BAAB) run: the candidate and
+/// baseline elapsed nanoseconds measured next to each other, so drift cancels inside the pair.
+@derive(std.Eq, std.Show, Copy)
+pub struct Sample {
+    /// Candidate (A) elapsed nanoseconds for this pair.
+    pub candidate_ns: u64
+    /// Baseline (B) elapsed nanoseconds for the same pair.
+    pub baseline_ns: u64
+}
+
+/// Why a measurement earned no crown. Each reason names the next action: collect more pairs,
+/// quiet the host, split the two populations, or accept that the effect is too small to matter.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum InconclusiveReason {
+    /// Fewer usable pairs than `VerdictConfig.min_samples`.
+    InsufficientSamples
+    /// A pair had a zero duration, so no honest ratio exists.
+    InvalidSamples
+    /// The confidence interval contains `1.0`: the two sides are indistinguishable.
+    OverlappingCi
+    /// The interval is one-sided but inside the `min_effect_permille` indifference band.
+    BelowThreshold
+    /// Paired ratios are too dispersed for a quiet-host verdict (MAD/IQR gate) and their
+    /// confidence interval does not decisively clear `1.0`.
+    Noisy
+    /// Sorted ratios split into two separated clusters, not one population, and their confidence
+    /// interval does not decisively clear `1.0`.
+    Bimodal
+}
+
+/// The verdict `blood` may print: `Faster`/`Slower` only when the whole confidence interval clears
+/// the practical-effect band, otherwise `Inconclusive` carrying the exact reason.
+/// `ratio` is `median(baseline / candidate)`, so `1.10` means the candidate is 10% faster.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum PerfVerdict {
+    Faster { ratio: f64, ci_lo: f64, ci_hi: f64 }
+    Slower { ratio: f64, ci_lo: f64, ci_hi: f64 }
+    Inconclusive { ratio: f64, ci_lo: f64, ci_hi: f64, reason: InconclusiveReason }
+}
+
+/// Tunables for [[analyze]]: at least 6 pairs, a 2% practical effect, and a quiet host
+/// (`IQR <= 10%`, `MAD <= 8%`).
+@derive(std.Eq, std.Show, Copy)
+pub struct VerdictConfig {
+    /// Percentile-bootstrap resamples. `2000` gives a stable 2.5/97.5 percentile pair; `0`
+    /// names that default rather than a single degenerate draw.
+    pub bootstrap_resamples: u64 = 2000
+    /// Two-sided confidence in thousandths (`950` = 95%); `0` names `950` and anything past
+    /// [[MAX_CONFIDENCE_PERMILLE]] clamps to it.
+    pub confidence_permille: u32 = 950
+    /// Smallest relative speedup worth crowning, in thousandths (`20` = 2%).
+    pub min_effect_permille: u32 = 20
+    /// Fewest usable pairs before any verdict other than `InsufficientSamples`.
+    pub min_samples: u64 = 6
+    /// Largest `IQR / median` a quiet measurement may show.
+    pub max_relative_iqr: f64 = 0.10
+    /// Largest `MAD / median` a quiet measurement may show.
+    pub max_relative_mad: f64 = 0.08
+    /// Largest gap between neighbouring sorted ratios that still reads as one population.
+    pub max_relative_gap: f64 = 0.10
+}
+
+pub fn VerdictConfig.default() -> VerdictConfig {
+    VerdictConfig {}
+}
+
+/// The same tunables with a different two-sided confidence, in thousandths.
+pub fn VerdictConfig.with_confidence(cfg: VerdictConfig, confidence_permille: u32) -> VerdictConfig {
+    VerdictConfig {
+        bootstrap_resamples: cfg.bootstrap_resamples,
+        confidence_permille,
+        min_effect_permille: cfg.min_effect_permille,
+        min_samples: cfg.min_samples,
+        max_relative_iqr: cfg.max_relative_iqr,
+        max_relative_mad: cfg.max_relative_mad,
+        max_relative_gap: cfg.max_relative_gap,
+    }
+}
+
+/// The same tunables with a different minimum practical effect, in thousandths.
+pub fn VerdictConfig.with_min_effect(cfg: VerdictConfig, min_effect_permille: u32) -> VerdictConfig {
+    VerdictConfig {
+        bootstrap_resamples: cfg.bootstrap_resamples,
+        confidence_permille: cfg.confidence_permille,
+        min_effect_permille,
+        min_samples: cfg.min_samples,
+        max_relative_iqr: cfg.max_relative_iqr,
+        max_relative_mad: cfg.max_relative_mad,
+        max_relative_gap: cfg.max_relative_gap,
+    }
+}
+
+/// The ratio's single definition: baseline over candidate, so `> 1.0` means the candidate won.
+priv fn pair_ratio(s: Sample) -> f64 {
+    s.baseline_ns.to_f64() / s.candidate_ns.to_f64()
+}
+
+/// Paired ratios with zero durations removed, plus whether any pair was unusable.
+priv fn collect_ratios(samples: [Sample]) -> (Vec<f64>, bool) {
+    let ratios: Vec<f64> = Vec.with_capacity(samples.len)
+    let invalid: bool = false
+    for s in samples {
+        if s.candidate_ns == 0u64 || s.baseline_ns == 0u64 {
+            invalid = true
+        } else {
+            ratios.push(pair_ratio(s))
+        }
+    }
+    (ratios, invalid)
+}
+
+/// Sorts `xs` in ascending order in place. Comparisons involving `NaN` return `Ordering.Equal`
+/// (treating `NaN` as equal to non-`NaN`), so callers must pass non-`NaN` values for a total order.
+pub fn sort_f64(mut xs: Vec<f64>) {
+    xs.sort_by(|a: f64, b: f64| -> Ordering {
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
+}
+
+/// Median of a non-empty sorted slice; `1.0` is the neutral ratio for an empty measurement.
+pub fn median_sorted(xs: [f64]) -> f64 {
+    let n: u64 = xs.len
+    if n == 0u64 {
+        1.0
+    } else if (n & 1u64) == 1u64 {
+        xs[n / 2u64]
+    } else {
+        xs[n / 2u64 - 1u64] * 0.5 + xs[n / 2u64] * 0.5
+    }
+}
+
+/// Linear-interpolated quantile (`p` in `[0, 1]`, R type 7) over a non-empty sorted slice.
+pub fn quantile_sorted(xs: [f64], p: f64) -> f64 requires xs.len >= 1u64 && p >= 0.0 && p <= 1.0 {
+    let n: u64 = xs.len
+    if n == 1u64 { return xs[0] }
+    let pos: f64 = p * (n - 1u64).to_f64()
+    let lo: u64 = pos.floor().to_u64()
+    let hi: u64 = if lo + 1u64 < n { lo + 1u64 } else { lo }
+    let frac: f64 = pos - lo.to_f64()
+    xs[lo] * (1.0 - frac) + xs[hi] * frac
+}
+
+/// `IQR / median`: how wide the middle half of the paired ratios is.
+pub fn relative_iqr(sorted: [f64], med: f64) -> f64 {
+    if sorted.len == 0u64 || !(med > 0.0) { return 0.0 }
+    let q1: f64 = quantile_sorted(sorted, 0.25)
+    let q3: f64 = quantile_sorted(sorted, 0.75)
+    (q3 - q1) / med
+}
+
+/// `MAD / median`: robust dispersion that one slow pair cannot inflate.
+pub fn relative_mad(sorted: [f64], med: f64) -> f64 {
+    let n: u64 = sorted.len
+    if n == 0u64 || !(med > 0.0) { return 0.0 }
+    let devs: Vec<f64> = Vec.with_capacity(n)
+    for x in sorted { devs.push((x - med).abs()) }
+    sort_f64(mut devs)
+    median_sorted(devs.view_of()) / med
+}
+
+/// Whether the sorted ratios split into two clusters separated by more than
+/// `max_relative_gap`. Only interior splits with at least three pairs on each side are examined,
+/// so a distant tail outlier (which cannot form a population) can never hide a real interior gap.
+priv fn bimodal_gap(sorted: [f64], med: f64, max_relative_gap: f64) -> bool {
+    let n: u64 = sorted.len
+    if n < 6u64 || !(med > 0.0) { return false }
+    // A split after index `i` has `i + 1` items on the left and `n - i - 1` on the right;
+    // both must reach 3, so `i` runs from 2 through n - 4 inclusive.
+    let best: f64 = 0.0
+    for i in 2u64..(n - 3u64) {
+        let gap: f64 = (sorted[i + 1u64] - sorted[i]) / med
+        if gap > best { best = gap }
+    }
+    best > max_relative_gap
+}
+
+/// One bootstrap resample's median via an O(n) cumulative-count rank scan over `sorted`,
+/// reusing caller-supplied `counts` (at least `sorted.len` elements, overwritten in place) so
+/// no inner sort or allocation happens per resample.
+@overflow(trap)
+pub fn resample_median(sorted: [f64], mut counts: Vec<u64>, mut rng: std.rand.Rng) -> f64 requires sorted.len >= 1u64 && counts.len() >= sorted.len {
+    let n: u64 = sorted.len
+    for i in 0..n { counts[i] = 0u64 }
+    for _ in 0..n {
+        let at: u64 = rng.below(n)
+        counts[at] = counts[at] + 1u64
+    }
+    if (n & 1u64) == 1u64 {
+        let target: u64 = n / 2u64
+        let acc: u64 = 0
+        for i in 0..n {
+            acc += counts[i]
+            if acc > target { return sorted[i] }
+        }
+        sorted[n - 1u64]
+    } else {
+        let t0: u64 = n / 2u64 - 1u64
+        let t1: u64 = n / 2u64
+        let acc: u64 = 0
+        let v0: f64 = 0.0
+        let got0: bool = false
+        for i in 0..n {
+            acc += counts[i]
+            if !got0 && acc > t0 {
+                v0 = sorted[i]
+                got0 = true
+            }
+            if acc > t1 { return v0 * 0.5 + sorted[i] * 0.5 }
+        }
+        v0 * 0.5 + sorted[n - 1u64] * 0.5
+    }
+}
+
+/// Resamples one interval draws: `0` names the `VerdictConfig.default` count instead of one
+/// degenerate draw, and a count past [[MAX_BOOTSTRAP_RESAMPLES]] clamps to it.
+priv fn bootstrap_iterations(cfg: VerdictConfig) -> u64 {
+    let named: u64 = if cfg.bootstrap_resamples == 0u64 {
+        VerdictConfig.default().bootstrap_resamples
+    } else {
+        cfg.bootstrap_resamples
+    }
+    if named > MAX_BOOTSTRAP_RESAMPLES { MAX_BOOTSTRAP_RESAMPLES } else { named }
+}
+
+/// Two-sided confidence in thousandths: `0` names the `VerdictConfig.default` value and anything
+/// past [[MAX_CONFIDENCE_PERMILLE]] clamps to it, so both tails keep at least one thousandth.
+priv fn confidence_permille_of(cfg: VerdictConfig) -> u32 {
+    let named: u32 = if cfg.confidence_permille == 0u32 {
+        VerdictConfig.default().confidence_permille
+    } else {
+        cfg.confidence_permille
+    }
+    if named > MAX_CONFIDENCE_PERMILLE { MAX_CONFIDENCE_PERMILLE } else { named }
+}
+
+/// Deterministic percentile-bootstrap confidence interval for the median paired ratio. The
+/// interval always contains the observed median, and a zero-variance measurement answers that
+/// exact value in both bounds.
+priv fn bootstrap_median_ci(sorted: [f64], cfg: VerdictConfig) -> (f64, f64) {
+    let n: u64 = sorted.len
+    if n == 0u64 { return (1.0, 1.0) }
+    let med: f64 = median_sorted(sorted)
+    if n == 1u64 { return (med, med) }
+    let iters: u64 = bootstrap_iterations(cfg)
+    let conf: f64 = confidence_permille_of(cfg).to_f64()
+    // Symmetric tail in probability space: an odd permille is never truncated by integer
+    // division, no `iters * permille` product can overflow, and `p_hi` is exactly `1 - p_lo`.
+    let tail: f64 = (1000.0 - conf) / 2000.0
+    let boot: Vec<f64> = Vec.with_capacity(iters)
+    let counts: Vec<u64> = Vec.filled(n, 0u64)
+    let rng: std.rand.Rng = std.rand.seeded(BOOTSTRAP_SEED)
+    for _ in 0..iters {
+        boot.push(resample_median(sorted, mut counts, mut rng))
+    }
+    sort_f64(mut boot)
+    let raw_lo: f64 = quantile_sorted(boot.view_of(), tail)
+    let raw_hi: f64 = quantile_sorted(boot.view_of(), 1.0 - tail)
+    (if raw_lo < med { raw_lo } else { med }, if raw_hi > med { raw_hi } else { med })
+}
+
+/// The verdict's point ratio.
+pub fn PerfVerdict.ratio(v: PerfVerdict) -> f64 {
+    match v {
+        PerfVerdict.Faster { ratio, .. } => ratio
+        PerfVerdict.Slower { ratio, .. } => ratio
+        PerfVerdict.Inconclusive { ratio, .. } => ratio
+    }
+}
+
+/// The verdict's confidence interval, low then high.
+pub fn PerfVerdict.ci(v: PerfVerdict) -> (f64, f64) {
+    match v {
+        PerfVerdict.Faster { ci_lo, ci_hi, .. } => (ci_lo, ci_hi)
+        PerfVerdict.Slower { ci_lo, ci_hi, .. } => (ci_lo, ci_hi)
+        PerfVerdict.Inconclusive { ci_lo, ci_hi, .. } => (ci_lo, ci_hi)
+    }
+}
+
+/// Why the measurement earned no crown; `None` when the verdict is a crown.
+pub fn PerfVerdict.reason(v: PerfVerdict) -> Option<InconclusiveReason> {
+    match v {
+        PerfVerdict.Faster { .. } => Option.None
+        PerfVerdict.Slower { .. } => Option.None
+        PerfVerdict.Inconclusive { reason, .. } => Option.Some(reason)
+    }
+}
+
+priv fn inconclusive(ratio: f64, ci_lo: f64, ci_hi: f64, reason: InconclusiveReason) -> PerfVerdict {
+    PerfVerdict.Inconclusive { ratio, ci_lo, ci_hi, reason }
+}
+
+/// Classify a measured median and interval. Kept apart from [[analyze]] so the boundary rules
+/// (strict sides at `1.0`, reciprocal slower ceiling) are testable with synthetic intervals.
+priv fn classify(med: f64, ci_lo: f64, ci_hi: f64, cfg: VerdictConfig) -> PerfVerdict {
+    let effect: f64 = cfg.min_effect_permille.to_f64() / 1000.0
+    let faster_floor: f64 = 1.0 + effect
+    // A crown needs the interval strictly on one side of 1.0 and wholly outside the effect band,
+    // so an effect-free tie (or an interval that merely touches 1.0) is never a win.
+    if ci_lo > 1.0 && ci_lo >= faster_floor {
+        return PerfVerdict.Faster { ratio: med, ci_lo, ci_hi }
+    }
+    // The loss ceiling is the exact reciprocal of the win floor, so a 2% win and a 2% loss
+    // mirror each other when candidate and baseline swap.
+    let slower_ceiling: f64 = 1.0 / faster_floor
+    if ci_hi < 1.0 && ci_hi <= slower_ceiling {
+        return PerfVerdict.Slower { ratio: med, ci_lo, ci_hi }
+    }
+    if ci_lo == ci_hi || ci_hi < 1.0 || ci_lo > 1.0 {
+        return inconclusive(med, ci_lo, ci_hi, InconclusiveReason.BelowThreshold)
+    }
+    inconclusive(med, ci_lo, ci_hi, InconclusiveReason.OverlappingCi)
+}
+
+/// Minimum relative margin a noisy or bimodal measurement's confidence interval must clear past
+/// `1.0` before crowning instead of reporting `InconclusiveReason.Noisy` or
+/// `InconclusiveReason.Bimodal` (matches default `max_relative_iqr`).
+priv const MIN_DECISIVE_NOISY_MARGIN: f64 = 0.10
+
+/// Whether the arithmetic mean of paired ratios agrees with `faster` in both orientations (`r`
+/// and `1 / r`), keeping candidate/baseline swaps symmetric. By AM-HM, `mean(1 / r) < 1.0`
+/// implies both `mean(r) > 1.0` and `gmean(r) > 1.0` (and dually for `mean(r) < 1.0`).
+priv fn mean_agrees(ratios: [f64], faster: bool) -> bool {
+    let sum: f64 = 0.0
+    for r in ratios {
+        sum += if faster { 1.0 / r } else { r }
+    }
+    sum < ratios.len.to_f64()
+}
+
+/// Minimum relative margin a noisy or bimodal measurement's CI must clear past `1.0`: at least
+/// [[MIN_DECISIVE_NOISY_MARGIN]], the configured practical effect, and both noise gates.
+priv fn decisive_noisy_margin(cfg: VerdictConfig) -> f64 {
+    let margin: f64 = MIN_DECISIVE_NOISY_MARGIN
+    let effect: f64 = cfg.min_effect_permille.to_f64() / 1000.0
+    if effect > margin { margin = effect }
+    if cfg.max_relative_iqr > margin { margin = cfg.max_relative_iqr }
+    if cfg.max_relative_mad > margin { margin = cfg.max_relative_mad }
+    margin
+}
+
+/// Crown a noisy or bimodal measurement only when its whole CI strictly clears `1.0` past
+/// [[decisive_noisy_margin]] (with the same reciprocal loss ceiling as [[classify]]) and median
+/// and mean agree on direction; otherwise return `Inconclusive` carrying `reason`.
+priv fn classify_dispersed(
+    ratios: [f64],
+    med: f64,
+    ci_lo: f64,
+    ci_hi: f64,
+    cfg: VerdictConfig,
+    reason: InconclusiveReason,
+) -> PerfVerdict {
+    let faster_floor: f64 = 1.0 + decisive_noisy_margin(cfg)
+    if med > 1.0 && ci_lo > faster_floor && mean_agrees(ratios, true) {
+        return PerfVerdict.Faster { ratio: med, ci_lo, ci_hi }
+    }
+    let slower_ceiling: f64 = 1.0 / faster_floor
+    if med < 1.0 && ci_hi < slower_ceiling && mean_agrees(ratios, false) {
+        return PerfVerdict.Slower { ratio: med, ci_lo, ci_hi }
+    }
+    inconclusive(med, ci_lo, ci_hi, reason)
+}
+
+/// Judge paired samples. Order of reasons is deliberate: an invalid pair fails closed, too few
+/// pairs ask for more data, a bimodal measurement (two separated populations) is checked before
+/// dispersion, and either a bimodal or noisy measurement crowns only when its whole CI strictly
+/// clears `1.0` past [[decisive_noisy_margin]] with median and mean agreeing on direction
+/// (otherwise reporting `InconclusiveReason.Bimodal` or `InconclusiveReason.Noisy`). A quiet
+/// measurement crowns once it clears the effect threshold.
+pub fn analyze(samples: [Sample], cfg: VerdictConfig) -> PerfVerdict {
+    let (picked, invalid): (Vec<f64>, bool) = collect_ratios(samples)
+    if invalid { return inconclusive(1.0, 1.0, 1.0, InconclusiveReason.InvalidSamples) }
+    let ratios = picked
+    let n: u64 = ratios.len()
+    if n == 0u64 { return inconclusive(1.0, 1.0, 1.0, InconclusiveReason.InsufficientSamples) }
+    sort_f64(mut ratios)
+    let med: f64 = median_sorted(ratios.view_of())
+    let (ci_lo, ci_hi): (f64, f64) = bootstrap_median_ci(ratios.view_of(), cfg)
+    if n < cfg.min_samples { return inconclusive(med, ci_lo, ci_hi, InconclusiveReason.InsufficientSamples) }
+    if bimodal_gap(ratios.view_of(), med, cfg.max_relative_gap) {
+        return classify_dispersed(ratios.view_of(), med, ci_lo, ci_hi, cfg, InconclusiveReason.Bimodal)
+    }
+    if relative_iqr(ratios.view_of(), med) > cfg.max_relative_iqr
+        || relative_mad(ratios.view_of(), med) > cfg.max_relative_mad {
+        return classify_dispersed(ratios.view_of(), med, ci_lo, ci_hi, cfg, InconclusiveReason.Noisy)
+    }
+    classify(med, ci_lo, ci_hi, cfg)
+}
+
+/// Judge one pair per index from two duration vectors; the shorter vector bounds the run.
+pub fn analyze_ns(candidate_ns: [u64], baseline_ns: [u64], cfg: VerdictConfig) -> PerfVerdict {
+    let n: u64 = if candidate_ns.len < baseline_ns.len { candidate_ns.len } else { baseline_ns.len }
+    let samples: Vec<Sample> = Vec.with_capacity(n)
+    for i in 0..n {
+        samples.push(Sample { candidate_ns: candidate_ns[i], baseline_ns: baseline_ns[i] })
+    }
+    analyze(samples.view_of(), cfg)
+}
+
+/// Whether paired samples split into two clusters separated by more than `config.max_relative_gap`
+/// relative to their median. Matches the bimodality check in [[analyze]] so callers can report a
+/// magnitude-uncertainty flag alongside a decisive `Faster` or `Slower` verdict. Returns `false`
+/// if any pair has a zero duration or fewer than `config.min_samples` (or 6) pairs are supplied.
+pub fn is_bimodal(samples: [Sample], config: VerdictConfig) -> bool {
+    let (picked, invalid): (Vec<f64>, bool) = collect_ratios(samples)
+    if invalid { return false }
+    let ratios = picked
+    if ratios.len() < config.min_samples { return false }
+    sort_f64(mut ratios)
+    let med: f64 = median_sorted(ratios.view_of())
+    bimodal_gap(ratios.view_of(), med, config.max_relative_gap)
+}
+
+/// Robust spread summary for one series of measurements (shared by `blood profile` and callers).
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct SpreadSummary {
+    pub count: u64
+    pub median: f64
+    pub relative_mad: f64
+    pub relative_iqr: f64
+}
+
+/// Summarizes median, `MAD / median`, and `IQR / median` of `samples`; `None` when empty.
+pub fn summarize_spread_ns(samples: [u64]) -> Option<SpreadSummary> {
+    let n: u64 = samples.len
+    if n == 0u64 { return .None }
+    let sorted: Vec<f64> = Vec.with_capacity(n)
+    for x in samples { sorted.push(x.to_f64()) }
+    sort_f64(mut sorted)
+    let med: f64 = median_sorted(sorted.view_of())
+    let rmad: f64 = relative_mad(sorted.view_of(), med)
+    let riqr: f64 = relative_iqr(sorted.view_of(), med)
+    Option.Some(SpreadSummary { count: n, median: med, relative_mad: rmad, relative_iqr: riqr })
+}
+
+/// One slot in a palindromic ABBA schedule (`blood profile --against` and `bbench`).
+@derive(std.Eq, std.Show, Copy)
+pub struct AbbaSlot {
+    pub round: u64
+    pub index: u64
+}
+
+/// Execution order for ABBA pair `round`: `(0, 1)` on even rounds, `(1, 0)` on odd rounds.
+pub fn abba_order(round: u64) -> (u64, u64) {
+    if (round & 1u64) == 0u64 { (0u64, 1u64) } else { (1u64, 0u64) }
+}
+
+/// Builds a palindromic ABBA schedule (`num_cmds * rounds` slots): even rounds run `0..num_cmds`,
+/// odd rounds run `(num_cmds - 1)..=0`, cancelling linear drift across rounds. Returns an empty
+/// vector when either count is zero or `num_cmds * rounds` exceeds [[MAX_SCHEDULE_SLOTS]].
+pub fn build_abba_schedule(num_cmds: u64, rounds: u64) -> Vec<AbbaSlot> {
+    if num_cmds == 0u64 || rounds == 0u64 { return [] }
+    if num_cmds > MAX_SCHEDULE_SLOTS / rounds { return [] }
+    let out: Vec<AbbaSlot> = Vec.with_capacity(num_cmds * rounds)
+    for r in 0..rounds {
+        if (r & 1u64) == 0u64 {
+            for c in 0..num_cmds { out.push(AbbaSlot { round: r, index: c }) }
+        } else {
+            for step in 0..num_cmds { out.push(AbbaSlot { round: r, index: num_cmds - 1u64 - step }) }
+        }
+    }
+    out
+}

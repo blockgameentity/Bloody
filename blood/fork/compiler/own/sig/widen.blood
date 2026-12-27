@@ -1,0 +1,651 @@
+namespace blood.own;
+
+@derive(Copy)
+priv enum SgWidenKind { Unchanged, StorageOnly, HasHandle }
+
+@derive(Copy, Eq)
+priv enum SgEscTop { Open, StorageTop, HandleTop }
+
+@derive(Copy)
+priv struct SgStepInfo {
+    visit: Option<u32>
+    seen_indirection: bool
+    is_handle: bool
+    is_scope_frame: bool
+    key: ArgKey
+}
+
+priv struct SgStepTrace {
+    info: Vec<SgStepInfo>
+    first_repeat: Option<u64>
+    unproj_at: Option<u64>
+    end_key: ArgKey
+}
+
+/// Monotonic per-member collapse flags so a widened row that hits `MAX_VIEW_PATHS` stays at its
+/// sound top without oscillating across `solve_scc_sigs` rounds.
+priv struct SgWidenState {
+    active: bool
+    chg_storage_top: Vec<bool>
+    esc_top: Vec<SgEscTop>
+    esc_widened: Vec<bool>
+    esc_src_overflow: bool
+    res_top: Vec<bool>
+}
+
+priv fn sg_widen_state(g: blood.cfg.Cfg) -> SgWidenState {
+    let pc = g.header.param_count.to_u64()
+    SgWidenState {
+        active: false,
+        chg_storage_top: Vec.filled(pc, false),
+        esc_top: Vec.filled(pc, SgEscTop.Open),
+        esc_widened: Vec.filled(pc, false),
+        esc_src_overflow: false,
+        res_top: Vec.filled(g.header.fails.len() + 1, false),
+    }
+}
+
+priv fn sg_slice_steps(steps: Vec<blood.PathStep>, lo: u64, hi: u64) -> Vec<blood.PathStep> {
+    [steps[k] for k in lo..hi]
+}
+
+priv fn sg_param_ty(g: blood.cfg.Cfg, i: u64) -> Option<blood.TyId> {
+    if i < g.header.param_count.to_u64() && i < g.locals.rows.len() { .Some(g.locals.rows[i].ty) } else { .None }
+}
+
+priv fn sg_exit_ty(g: blood.cfg.Cfg, e: u64) -> Option<blood.TyId> {
+    if e == 0 { return .Some(g.header.ret) }
+    for blk in g.blocks.rows {
+        if blk.term is blood.cfg.Term.Raise { value, row } && blood.Ordinal.index(row) == e {
+            return .Some(g.temp_ty(value))
+        }
+    }
+    .None
+}
+
+/// Whether `step` from an unwrapped `node` crosses a borrowed or open handle that
+/// `check_handles_writable` inspects (an owned `buf`/`array` element is its own slot).
+priv fn sg_step_crosses_handle(node: blood.TyNode, step: blood.PathStep) -> bool {
+    match (node, step) {
+        (blood.TyNode.Slice { .. }, blood.PathStep.Element) => true
+        (blood.TyNode.Mut { .. } | blood.TyNode.View { .. }, blood.PathStep.Deref) => true
+        (blood.TyNode.Param { .. }, _) => true
+        _ => false
+    }
+}
+
+/// Fail-closed truncation marker at `prefix` (`check_handles_writable` walks past leading `mut`
+/// handles and runs `check_subtree_handles_writable` on the final `Deref` of a non-`view`/`mut`).
+priv fn sg_trunc_path(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, start: ArgKey, input: u32, prefix: Vec<blood.PathStep>) -> blood.ParamPath {
+    let steps = prefix.clone()
+    let cur = start
+    for _ in 0..SG_MUT_DEPTH {
+        let .Some(a) = own_unwrap_refined(dh, types, env, mut memo, cur) else { break }
+        let .Some(blood.TyNode.Mut { elem }) = sg_mut_node(types, env, memo, a) else { break }
+        steps.push(blood.PathStep.Deref)
+        cur = ArgKey { home: a.home, ty: elem }
+    }
+    steps.push(blood.PathStep.Deref)
+    blood.ParamPath { input, steps }
+}
+
+priv fn sg_root_trunc(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, ty: Option<blood.TyId>, input: u32) -> blood.ParamPath {
+    match ty {
+        .Some(root_ty) => sg_trunc_path(dh, types, env, mut memo, ArgKey { home: 0, ty: root_ty }, input, [])
+        .None => blood.ParamPath { input, steps: [blood.PathStep.Deref] }
+    }
+}
+
+/// Project `steps` along a callee formal. When `formal` is `.Row`, callers must pass a fresh
+/// `TypeMemo` with no frame for `row` yet, matching `intern_sig_self_frame`.
+priv fn project_callee_formal(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, formal: SgFormal, steps: [blood.PathStep]) -> Option<ArgKey> {
+    let (home, ty): (u32, blood.TyId) = match formal {
+        .Row { row, ty } => (intern_sig_self_frame(env, mut memo, row, ty), ty),
+        .Body(ty) => (0, ty)
+    }
+    let at = ArgKey { home, ty }
+    for step in steps {
+        let .Some(nxt) = own_project_step(g.header.hash, g.types, env, mut memo, at, step) else { return .None }
+        at = nxt
+    }
+    own_unwrap_refined(g.header.hash, g.types, env, mut memo, at)
+}
+
+/// Whether `steps` ends in a synthetic trailing `PathStep.Deref` (on a non-`view`/`mut` type, or
+/// past `unwrap_cap`) when projected against the callee's uninstantiated formal `param` at
+/// `callee`. Returns `Option.None` when no uninstantiated generic formal is available.
+priv fn sg_callee_steps_trunc_deref(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Callee, param: u64, steps: Vec<blood.PathStep>, unwrap_cap: u64) -> Option<bool> {
+    if steps.len() == 0 || !(steps[steps.len() - 1] is blood.PathStep.Deref) { return Option.Some(false) }
+    let formal = sg_callee_formal(g, env, callee, param) ?? return Option.None
+    let trailing: u64 = 0
+    while trailing < steps.len() && steps[steps.len() - 1 - trailing] is blood.PathStep.Deref { trailing += 1 }
+    if trailing > unwrap_cap { return Option.Some(true) }
+    let memo = type_memo_new()
+    let .Some(a) = project_callee_formal(g, env, mut memo, formal, steps.view_of()[0..(steps.len() - 1)]) else { return .Some(true) }
+    let node_opt: Option<blood.TyNode> = try { .Some(tm_node(g.header.hash, g.types, env, 0, memo, a.home, a.ty)?) } catch { blood.Unsupported { .. } => .None }
+    match node_opt {
+        Option.Some(blood.TyNode.View { .. } | blood.TyNode.Mut { .. }) => Option.Some(false)
+        _ => Option.Some(true)
+    }
+}
+
+/// Whether `steps` of the callee's formal `param` reaches a type parameter in the callee's own
+/// signature: its summary names that place and nothing a caller's instance of it holds deeper.
+/// Also `true` for a callable, or when the formal or a projection fails to resolve, including
+/// `Local` and `Op` callees.
+priv fn callee_steps_open(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Callee, param: u64, steps: Vec<blood.PathStep>) -> bool {
+    if callee is .Local | .Op { return true }
+    let formal = match resolve_callee_formal(g, g, env, callee, param) {
+        .None | .Some(.Local) => return true,
+        .Some(.Root(ty)) => SgFormal.Body(ty),
+        .Some(.Row { row, ty, .. }) =>
+            if env.sig_view(row.to_u64()).generics.len() == 0 { return false } else { SgFormal.Row { row, ty } }
+    }
+    let memo = type_memo_new()
+    let .Some(a) = project_callee_formal(g, env, mut memo, formal, steps.view_of()) else { return true }
+    let seen: Vec<u32> = []
+    let visits: u64 = 0
+    sg_key_has_param(g.header.hash, g.types, env, mut memo, a, mut seen, 0, mut visits)
+}
+
+/// Fail-closed truncation marker for `EscapeRow.into_steps` at `prefix`: unwraps leading `mut` and
+/// `view` handles so the final `Deref` always lands on a non-`view`/`mut` place that
+/// `flow_strip_trunc_deref` turns into subtree handle/frame propagation.
+priv fn sg_escape_trunc_steps(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, start: ArgKey, prefix: Vec<blood.PathStep>) -> Vec<blood.PathStep> {
+    let steps = prefix.clone()
+    let cur = start
+    for _ in 0..MAX_TYPE_DEPTH.to_u64() {
+        let .Some(a) = own_unwrap_refined(dh, types, env, mut memo, cur) else { break }
+        let .Some(node) = sg_mut_node(types, env, memo, a) else { break }
+        let elem = match node {
+            blood.TyNode.Mut { elem } | blood.TyNode.View { elem } => elem
+            _ => break
+        }
+        steps.push(blood.PathStep.Deref)
+        cur = ArgKey { home: a.home, ty: elem }
+    }
+    steps.push(blood.PathStep.Deref)
+    steps
+}
+
+priv fn sg_escape_root_trunc(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, ty: Option<blood.TyId>) -> Vec<blood.PathStep> {
+    match ty {
+        .Some(root_ty) => sg_escape_trunc_steps(dh, types, env, mut memo, ArgKey { home: 0, ty: root_ty }, [])
+        .None => [blood.PathStep.Deref]
+    }
+}
+
+priv fn sg_trace_steps(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, ty: blood.TyId, steps: Vec<blood.PathStep>, need_scope_frame: bool) -> SgStepTrace {
+    let n = steps.len()
+    let info: Vec<SgStepInfo> = Vec.with_capacity(n)
+    let seen_ids: Vec<u32> = []
+    let first_repeat: Option<u64> = .None
+    let unproj_at: Option<u64> = .None
+    let at = ArgKey { home: 0, ty }
+    let indirection = false
+    for k in 0..n {
+        let .Some(a) = own_unwrap_refined(dh, types, env, mut memo, at) else {
+            info.push(SgStepInfo { visit: .None, seen_indirection: indirection, is_handle: true, is_scope_frame: false, key: at })
+            unproj_at = .Some(k)
+            break
+        }
+        let node_opt: Option<blood.TyNode> = try { .Some(tm_node(dh, types, env, 0, memo, a.home, a.ty)?) } catch { blood.Unsupported { .. } => .None }
+        let .Some(node) = node_opt else {
+            info.push(SgStepInfo { visit: .None, seen_indirection: indirection, is_handle: true, is_scope_frame: false, key: a })
+            unproj_at = .Some(k)
+            break
+        }
+        let is_nom = node is blood.TyNode.Named | blood.TyNode.Variant
+        let vid: Option<u32> = if is_nom {
+            try { .Some(tm_open(dh, types, env, 0, mut memo, a)?) } catch { blood.Unsupported { .. } => .None }
+        } else { .None }
+        let sf = need_scope_frame && is_nom && is_scope_frame_opt(dh, types, env, mut memo, Option.Some(a), Option.Some(node.clone()))
+        if vid is .Some(id) {
+            if seen_ids.contains(id) {
+                if first_repeat is .None { first_repeat = .Some(k) }
+            } else {
+                seen_ids.push(id)
+            }
+        }
+        let step = steps[k]
+        let handle = sg_step_crosses_handle(node, step)
+        match own_project_step(dh, types, env, mut memo, a, step) {
+            .Some(nxt) => {
+                info.push(SgStepInfo { visit: vid, seen_indirection: indirection, is_handle: handle, is_scope_frame: sf, key: a })
+                if step is blood.PathStep.Element | blood.PathStep.Deref { indirection = true }
+                at = nxt
+            }
+            .None => {
+                info.push(SgStepInfo { visit: vid, seen_indirection: indirection, is_handle: true, is_scope_frame: sf, key: a })
+                unproj_at = .Some(k)
+                break
+            }
+        }
+    }
+    SgStepTrace { info, first_repeat, unproj_at, end_key: at }
+}
+
+priv fn sg_key_has_param(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, start: ArgKey, mut seen: Vec<u32>, depth: u32, mut visits: u64) -> bool {
+    if depth >= MAX_TYPE_DEPTH || visits >= ORIGIN_VISIT_LIMIT { return true }
+    visits += 1u64
+    let .Some(a) = own_unwrap_refined(dh, types, env, mut memo, start) else { return true }
+    let node_opt: Option<blood.TyNode> = try { .Some(tm_node(dh, types, env, 0, memo, a.home, a.ty)?) } catch { blood.Unsupported { .. } => .None }
+    let .Some(node) = node_opt else { return true }
+    match node {
+        blood.TyNode.Param | blood.TyNode.Infer | blood.TyNode.Fn | blood.TyNode.Closure => true
+        blood.TyNode.View { elem } | blood.TyNode.Mut { elem } | blood.TyNode.Slice { elem } | blood.TyNode.Buf { elem } | blood.TyNode.Array { elem, .. } =>
+            sg_key_has_param(dh, types, env, mut memo, ArgKey { home: a.home, ty: elem }, mut seen, depth + 1u32, mut visits)
+        blood.TyNode.Tuple { items } => for item in items {
+            if sg_key_has_param(dh, types, env, mut memo, ArgKey { home: a.home, ty: item }, mut seen, depth + 1u32, mut visits) { break true }
+        } else { false }
+        blood.TyNode.Named | blood.TyNode.Variant => {
+            let id_opt: Option<u32> = try { .Some(tm_open(dh, types, env, 0, mut memo, a)?) } catch { blood.Unsupported { .. } => .None }
+            let .Some(id) = id_opt else { return true }
+            if seen.contains(id) { return false }
+            let TypeTable.Sig { row } = memo.keys[id.to_u64()].table else { return true }
+            let r = row.to_u64()
+            if r >= env.sig_count() { return true }
+            let sig = env.sig_view(r)
+            if memo.keys[id.to_u64()].args.len() != sig.generics.len() { return true }
+            seen.push(id)
+            match sig.node {
+                blood.SigNode.Struct { fields, .. } => for f in fields {
+                    if sg_key_has_param(dh, types, env, mut memo, ArgKey { home: id, ty: f.ty }, mut seen, depth + 1u32, mut visits) { break true }
+                } else { false }
+                blood.SigNode.Enum { variants, .. } => for v in variants {
+                    let hit = for f in v.fields {
+                        if sg_key_has_param(dh, types, env, mut memo, ArgKey { home: id, ty: f.ty }, mut seen, depth + 1u32, mut visits) { break true }
+                    } else { false }
+                    if hit { break true }
+                } else { false }
+                blood.SigNode.Refined { base } => sg_key_has_param(dh, types, env, mut memo, ArgKey { home: id, ty: base }, mut seen, depth + 1u32, mut visits)
+                _ => true
+            }
+        }
+        _ => false
+    }
+}
+
+/// Fail-closed check whether `start` is, holds, or may be instantiated to a `ScopeFrame` (bare
+/// `ScopeFrame`, frame handle, composite/nominal wrapper, callable, `Param`/`Infer`, non-data
+/// signature node, or unresolved type).
+priv fn sg_key_may_be_scope_frame(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, mut cache: OriginMemo, start: ArgKey) -> bool {
+    let .Some(end_a) = own_unwrap_refined(dh, types, env, mut memo, start) else { return true }
+    let end_node_opt: Option<blood.TyNode> = try { .Some(tm_node(dh, types, env, 0, memo, end_a.home, end_a.ty)?) } catch { blood.Unsupported { .. } => .None }
+    let .Some(end_node) = end_node_opt else { return true }
+    match end_node {
+        blood.TyNode.Param | blood.TyNode.Infer | blood.TyNode.Fn | blood.TyNode.Closure => return true
+        blood.TyNode.Unit | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Str => return false
+        _ => ()
+    }
+    if key_has_origin(dh, types, env, mut memo, mut cache, end_a, ScopeOriginKind.ScopeFrame, 0u32) { return true }
+    let seen: Vec<u32> = []
+    let visits: u64 = 0u64
+    sg_key_has_param(dh, types, env, mut memo, end_a, mut seen, 0u32, mut visits)
+}
+
+/// Whether a completed `sg_trace_steps(..., true)` trace failed to project, crossed a handle or
+/// `ScopeFrame`, or ended on a type that may be or contain a `ScopeFrame`.
+priv fn trace_has_escape_handle(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, mut cache: OriginMemo, tr: SgStepTrace) -> bool {
+    if tr.unproj_at is .Some || tr.info.any({ s => s.is_handle || s.is_scope_frame }) { return true }
+    sg_key_may_be_scope_frame(dh, types, env, mut memo, mut cache, tr.end_key)
+}
+
+priv fn sg_path_has_escape_handle(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, mut cache: OriginMemo, ty: Option<blood.TyId>, steps: Vec<blood.PathStep>) -> bool {
+    let .Some(root_ty) = ty else { return true }
+    let tr = sg_trace_steps(dh, types, env, mut memo, root_ty, steps, true)
+    trace_has_escape_handle(dh, types, env, mut memo, mut cache, tr)
+}
+
+priv fn sg_path_has_handle(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, ty: Option<blood.TyId>, steps: Vec<blood.PathStep>) -> bool {
+    let .Some(root_ty) = ty else {
+        return steps.any(|s| s is blood.PathStep.Element | blood.PathStep.Deref)
+    }
+    let tr = sg_trace_steps(dh, types, env, mut memo, root_ty, steps, false)
+    tr.unproj_at is .Some || tr.info.any(|s| s.is_handle)
+}
+
+/// Truncates `steps` at the first repeated nominal frame or `cap`, returning the shortened steps
+/// and whether widening occurred. Sound wherever a shorter prefix covers every extension.
+priv fn sg_widen_prefix(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, ty: Option<blood.TyId>, steps: Vec<blood.PathStep>, cap: u64) -> (Vec<blood.PathStep>, bool) {
+    let n = steps.len()
+    if n == 0 { return (steps.clone(), false) }
+    let cut = n
+    if ty is .Some(root_ty) {
+        let tr = sg_trace_steps(dh, types, env, mut memo, root_ty, steps, false)
+        if tr.first_repeat is .Some(r) && r < cut { cut = r }
+    }
+    if cut > cap { cut = cap }
+    if cut >= n { return (steps.clone(), false) }
+    (sg_slice_steps(steps, 0, cut), true)
+}
+
+priv fn sg_find_indirection_cycle(info: Vec<SgStepInfo>, start: u64, limit: u64) -> Option<(u64, u64)> {
+    for ki in start..limit {
+        let .Some(id) = info[ki].visit else { continue }
+        for ji in start..ki {
+            if info[ji].visit is .Some(jid) && jid == id && (!info[ki].seen_indirection || info[ji].seen_indirection) {
+                return .Some((ji, ki))
+            }
+        }
+    }
+    .None
+}
+
+priv fn sg_emit_bounded_handle(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, root_ty: blood.TyId, input: u32, move steps: Vec<blood.PathStep>, info: Vec<SgStepInfo>, unproj_at: Option<u64>, mut set: Vec<blood.ParamPath>) {
+    if steps.len() <= SG_MUT_DEPTH {
+        sg_note_change(mut set, blood.ParamPath { input, steps: move steps })
+        return
+    }
+    let cap = match unproj_at {
+        .Some(u) if u < SG_MUT_DEPTH => u
+        _ => SG_MUT_DEPTH
+    }
+    let pref = sg_slice_steps(steps, 0, cap)
+    sg_note_change(mut set, blood.ParamPath { input, steps: pref.clone() })
+    let hi = if steps.len() < info.len() { steps.len() } else { info.len() }
+    let has_tail = (unproj_at is .Some(u) && u >= cap) || (for m in cap..hi { if info[m].is_handle { break true } } else { false })
+    if has_tail {
+        let at = if cap < info.len() { info[cap].key } else { ArgKey { home: 0, ty: root_ty } }
+        sg_note_change(mut set, sg_trunc_path(dh, types, env, mut memo, at, input, pref))
+    }
+}
+
+/// Inserts `p` into a recursive member's `changes` row `set`. Paths that repeat a nominal frame
+/// or exceed `SG_MUT_DEPTH` are widened: the aliasing prefix `steps[..cut]` is always emitted,
+/// and when the discarded suffix crosses a borrowed/open handle (or cannot be projected), cycles
+/// at `>= cut` sharing the same nominal frame and indirection flag are folded while preserving
+/// every handle crossed along the cycle (falling back to `sg_trunc_path` past `SG_MUT_DEPTH`).
+priv fn sg_widen_change_into(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, ty: Option<blood.TyId>, p: blood.ParamPath, storage_top: bool, mut set: Vec<blood.ParamPath>) -> SgWidenKind {
+    if sg_path_subsumed(set, p, true) { return SgWidenKind.Unchanged }
+    let steps = p.steps
+    let n = steps.len()
+    let .Some(root_ty) = ty else {
+        if n <= SG_MUT_DEPTH {
+            let hd = steps.any(|s| s is blood.PathStep.Element | blood.PathStep.Deref)
+            if !(storage_top && !hd) { sg_note_change(mut set, p) }
+            return SgWidenKind.Unchanged
+        }
+        let pref = sg_slice_steps(steps, 0, SG_MUT_DEPTH)
+        let tail_hd = for k in SG_MUT_DEPTH..n { if steps[k] is blood.PathStep.Element | blood.PathStep.Deref { break true } } else { false }
+        let pref_hd = pref.any(|s| s is blood.PathStep.Element | blood.PathStep.Deref)
+        if storage_top && !pref_hd && !tail_hd { return SgWidenKind.Unchanged }
+        sg_note_change(mut set, blood.ParamPath { input: p.input, steps: pref.clone() })
+        if tail_hd {
+            pref.push(blood.PathStep.Deref)
+            sg_note_change(mut set, blood.ParamPath { input: p.input, steps: pref })
+            return SgWidenKind.HasHandle
+        }
+        return if pref_hd { SgWidenKind.HasHandle } else { SgWidenKind.StorageOnly }
+    }
+    let tr = sg_trace_steps(dh, types, env, mut memo, root_ty, steps, false)
+    let any_handle = tr.unproj_at is .Some || tr.info.any(|s| s.is_handle)
+    if storage_top && !any_handle { return SgWidenKind.Unchanged }
+    let cut = n
+    if tr.first_repeat is .Some(r) && r < cut { cut = r }
+    if cut > SG_MUT_DEPTH { cut = SG_MUT_DEPTH }
+    if cut >= n {
+        sg_note_change(mut set, p)
+        return SgWidenKind.Unchanged
+    }
+    if tr.unproj_at is .Some(u) && u < cut { cut = u }
+    sg_note_change(mut set, blood.ParamPath { input: p.input, steps: sg_slice_steps(steps, 0, cut) })
+    let suffix_has_handle = (tr.unproj_at is .Some(u) && u >= cut) || (for k in cut..tr.info.len() { if tr.info[k].is_handle { break true } } else { false })
+    if !suffix_has_handle {
+        return if any_handle { SgWidenKind.HasHandle } else { SgWidenKind.StorageOnly }
+    }
+    let cur_steps = steps.clone()
+    let cur_info = tr.info.clone()
+    let cur_unproj = tr.unproj_at
+    loop {
+        let limit = match cur_unproj { .Some(u) => u + 1, .None => cur_steps.len() }
+        let .Some((found_j, found_k)) = sg_find_indirection_cycle(cur_info, cut, limit) else { break }
+        let last_h: Option<u64> = .None
+        for m in found_j..found_k { if cur_info[m].is_handle { last_h = .Some(m) } }
+        if last_h is .Some(hm) && hm + 1 > cut {
+            sg_emit_bounded_handle(dh, types, env, mut memo, root_ty, p.input, move sg_slice_steps(cur_steps, 0, hm + 1), cur_info, .None, mut set)
+        }
+        let ns: Vec<blood.PathStep> = []
+        let ni: Vec<SgStepInfo> = []
+        for idx in 0..found_j { ns.push(cur_steps[idx]); ni.push(cur_info[idx]) }
+        for idx in found_k..limit { ni.push(cur_info[idx]) }
+        for idx in found_k..cur_steps.len() { ns.push(cur_steps[idx]) }
+        cur_steps = ns
+        cur_info = ni
+        if cur_unproj is .Some(u) { cur_unproj = .Some(u - (found_k - found_j)) }
+    }
+    let end = match cur_unproj {
+        .Some(_) => cur_steps.len()
+        .None => {
+            let last: u64 = 0
+            for m in 0..cur_info.len() { if cur_info[m].is_handle { last = m + 1 } }
+            last
+        }
+    }
+    if end > cut {
+        sg_emit_bounded_handle(dh, types, env, mut memo, root_ty, p.input, move sg_slice_steps(cur_steps, 0, end), cur_info, cur_unproj, mut set)
+    }
+    SgWidenKind.HasHandle
+}
+
+priv fn sg_collapse_paths(mut set: Vec<blood.ParamPath>) {
+    let out: Vec<blood.ParamPath> = Vec.with_capacity(set.len())
+    for p in set { out.push(sg_whole(p.input.to_u64())) }
+    sg_canonicalize_paths(mut out, false)
+    set = out
+}
+
+priv fn sg_source_bucket(x: blood.OriginSource) -> (u8, u32) {
+    match x {
+        blood.OriginSource.Storage { input, .. } => (0u8, input)
+        blood.OriginSource.Held { input, .. } => (1u8, input)
+        blood.OriginSource.TypeSlot { slot, .. } => (2u8, slot)
+        blood.OriginSource.CallableEnv { input, .. } => (3u8, input)
+        blood.OriginSource.ScopedService { slot } => (4u8, slot.to_u32())
+        blood.OriginSource.CopiedReadOnly => (5u8, 0u32)
+    }
+}
+
+/// Emits `x`'s root plus, for a non-empty `Storage` path, a companion `Held` root so
+/// `flow_sigma` preserves inner provenance beside the shortened `Storage`.
+priv fn push_source_root(mut raw: Vec<blood.OriginSource>, x: blood.OriginSource) {
+    match x {
+        .Storage { input, steps } => {
+            raw.push(.Storage { input, steps: [] })
+            if steps.len() > 0 { raw.push(.Held { input, steps: [] }) }
+        }
+        .Held { input, .. } => raw.push(.Held { input, steps: [] })
+        .TypeSlot { slot, .. } => raw.push(.TypeSlot { slot, steps: [] })
+        .CallableEnv { input, .. } => raw.push(.CallableEnv { input, steps: [] })
+        .ScopedService { slot } => raw.push(.ScopedService { slot })
+        .CopiedReadOnly => raw.push(.CopiedReadOnly)
+    }
+}
+
+priv fn sg_collapse_sources(mut srcs: Vec<blood.OriginSource>) {
+    let raw: Vec<blood.OriginSource> = Vec.with_capacity(srcs.len())
+    for x in srcs { push_source_root(mut raw, x) }
+    let out: Vec<blood.OriginSource> = []
+    sg_note_sources(mut out, raw)
+    srcs = out
+}
+
+priv fn sg_count_source_buckets(srcs: Vec<blood.OriginSource>) -> (Vec<(u8, u32)>, Vec<u64>) {
+    let keys: Vec<(u8, u32)> = []
+    let counts: Vec<u64> = []
+    for x in srcs {
+        let bk = sg_source_bucket(x)
+        let idx = keys.len()
+        for i: u64 in 0..keys.len() {
+            if keys[i].0 == bk.0 && keys[i].1 == bk.1 { idx = i; break }
+        }
+        if idx == keys.len() { keys.push(bk); counts.push(1u64) } else { counts[idx] += 1u64 }
+    }
+    (keys, counts)
+}
+
+priv fn sg_bucket_eff_count(keys: Vec<(u8, u32)>, counts: Vec<u64>, i: u64) -> u64 {
+    let bk = keys[i]
+    let n = counts[i]
+    // `sg_note_sources` retains `Held` beside `Storage` and promotes strict prefix-subsumed
+    // `Storage` extensions to `Held` (and collapsing a non-empty `Storage` bucket also emits
+    // `Held(id, [])`). Counting `Storage(id)` into `Held(id)`'s effective count ensures an
+    // over-cap `Storage(id)` bucket and its companion/promoted `Held` entries also trigger
+    // collapsing `Held(id)`.
+    if bk.0 == 1u8 {
+        for j: u64 in 0..keys.len() {
+            if keys[j].0 == 0u8 && keys[j].1 == bk.1 { n += counts[j]; break }
+        }
+    }
+    n
+}
+
+priv fn sg_escape_sources_exceed_cap(srcs: Vec<blood.OriginSource>) -> bool {
+    if srcs.len() <= MAX_VIEW_PATHS { return false }
+    let (keys, counts) = sg_count_source_buckets(srcs)
+    if keys.len() > MAX_VIEW_PATHS { return true }
+    for i: u64 in 0..keys.len() {
+        if sg_bucket_eff_count(keys, counts, i) > MAX_VIEW_PATHS { return true }
+    }
+    false
+}
+
+/// Bounds each `(tag, id)` source bucket independently to `MAX_VIEW_PATHS` without silently
+/// dropping sources or applying a batch-split-sensitive cross-bucket total-row threshold.
+/// Any bucket whose effective count exceeds `MAX_VIEW_PATHS` collapses to its root (`steps: []`),
+/// leaving all other buckets exact. Collapsing an over-cap `Storage` bucket with non-empty paths
+/// also emits a companion `Held(id, [])` root, which counts as its own `(tag, id)` bucket toward
+/// the post-canonicalization `MAX_VIEW_PATHS` check. Returns `true` (overflow -> `Feature.Budget`)
+/// solely when the number of distinct `(tag, id)` buckets after canonicalization exceeds
+/// `MAX_VIEW_PATHS`.
+priv fn sg_collapse_sources_capped(mut srcs: Vec<blood.OriginSource>) -> bool {
+    if srcs.len() <= MAX_VIEW_PATHS { return false }
+    let (keys, counts) = sg_count_source_buckets(srcs)
+    let over: Vec<(u8, u32)> = []
+    for i: u64 in 0..keys.len() {
+        if sg_bucket_eff_count(keys, counts, i) > MAX_VIEW_PATHS { over.push(keys[i]) }
+    }
+    if over.len() > 0 {
+        let raw: Vec<blood.OriginSource> = Vec.with_capacity(srcs.len())
+        for x in srcs {
+            let bk = sg_source_bucket(x)
+            if over.any(|o| o.0 == bk.0 && o.1 == bk.1) { push_source_root(mut raw, x) } else { raw.push(x.clone()) }
+        }
+        let out: Vec<blood.OriginSource> = []
+        sg_note_sources(mut out, raw)
+        srcs = out
+        if srcs.len() <= MAX_VIEW_PATHS { return false }
+        return sg_count_source_buckets(srcs).0.len() > MAX_VIEW_PATHS
+    }
+    keys.len() > MAX_VIEW_PATHS
+}
+
+priv fn sg_widen_sources(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, srcs: Vec<blood.OriginSource>, cap: u64) -> (Vec<blood.OriginSource>, bool) {
+    sg_widen_sources_in(g, env, mut memo, srcs, cap, true)
+}
+
+priv fn sg_widen_sources_in(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, srcs: Vec<blood.OriginSource>, cap: u64, collapse_cap: bool) -> (Vec<blood.OriginSource>, bool) {
+    let dh = g.header.hash
+    let out: Vec<blood.OriginSource> = Vec.with_capacity(srcs.len())
+    let widened = false
+    for x in srcs {
+        match x {
+            blood.OriginSource.Storage { input, steps } => {
+                let (ws, w) = sg_widen_prefix(dh, g.types, env, mut memo, sg_param_ty(g, input.to_u64()), steps, cap)
+                if w {
+                    widened = true
+                    sg_note_source(mut out, .Held { input, steps: ws.clone() })
+                }
+                sg_note_source(mut out, blood.OriginSource.Storage { input, steps: ws })
+            }
+            blood.OriginSource.Held { input, steps } => {
+                let (ws, w) = sg_widen_prefix(dh, g.types, env, mut memo, sg_param_ty(g, input.to_u64()), steps, cap)
+                if w { widened = true }
+                sg_note_source(mut out, blood.OriginSource.Held { input, steps: ws })
+            }
+            blood.OriginSource.TypeSlot { slot, steps } => {
+                if steps.len() > cap {
+                    widened = true
+                    sg_note_source(mut out, blood.OriginSource.TypeSlot { slot, steps: sg_slice_steps(steps, 0, cap) })
+                } else {
+                    sg_note_source(mut out, x)
+                }
+            }
+            blood.OriginSource.CallableEnv { input, steps } => {
+                if steps.len() > cap {
+                    widened = true
+                    sg_note_source(mut out, blood.OriginSource.CallableEnv { input, steps: sg_slice_steps(steps, 0, cap) })
+                } else {
+                    sg_note_source(mut out, x)
+                }
+            }
+            blood.OriginSource.ScopedService { .. } | blood.OriginSource.CopiedReadOnly => sg_note_source(mut out, x)
+        }
+    }
+    if collapse_cap && widened && out.len() > MAX_VIEW_PATHS { sg_collapse_sources(mut out) }
+    (out, widened)
+}
+
+priv fn sg_collapse_result_exit(rows: Vec<blood.ResultOrigin>, widen_srcs: bool) -> Vec<blood.ResultOrigin> {
+    if rows.len() == 0 { return [] }
+    let kind = rows[0].kind
+    let sources: Vec<blood.OriginSource> = []
+    for r in rows {
+        kind = sg_join_kind(kind, r.kind)
+        sg_note_sources(mut sources, r.sources)
+    }
+    if widen_srcs && sources.len() > MAX_VIEW_PATHS { sg_collapse_sources(mut sources) }
+    [blood.ResultOrigin { out_steps: [], kind, sources }]
+}
+
+/// Widens `EscapeRow.into_steps` at the first repeated nominal frame or `cap`. Pure-storage
+/// suffixes drop cleanly; if the dropped suffix crosses a borrowed/open handle, an unprojectable
+/// step, or a `ScopeFrame`, appends a fail-closed trailing `Deref` via `sg_escape_trunc_steps`.
+priv fn sg_widen_escape_steps(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, mut cache: OriginMemo, ty: Option<blood.TyId>, steps: Vec<blood.PathStep>, cap: u64) -> (Vec<blood.PathStep>, SgWidenKind, bool) {
+    let n = steps.len()
+    if n == 0 {
+        let has_h = sg_path_has_escape_handle(dh, types, env, mut memo, mut cache, ty, steps)
+        return (steps.clone(), SgWidenKind.Unchanged, has_h)
+    }
+    let .Some(root_ty) = ty else {
+        if n <= cap { return (steps.clone(), SgWidenKind.Unchanged, true) }
+        let pref = sg_slice_steps(steps, 0, cap)
+        pref.push(blood.PathStep.Deref)
+        return (pref, SgWidenKind.HasHandle, true)
+    }
+    let tr = sg_trace_steps(dh, types, env, mut memo, root_ty, steps, true)
+    let end_sf = tr.unproj_at is .None && sg_key_may_be_scope_frame(dh, types, env, mut memo, mut cache, tr.end_key)
+    let any_handle = tr.unproj_at is .Some || end_sf || tr.info.any(|s| s.is_handle || s.is_scope_frame)
+    let cut = n
+    if tr.first_repeat is .Some(r) && r < cut { cut = r }
+    if cut > cap { cut = cap }
+    if cut >= n { return (steps.clone(), SgWidenKind.Unchanged, any_handle) }
+    if tr.unproj_at is .Some(u) && u < cut { cut = u }
+    let pref = sg_slice_steps(steps, 0, cut)
+    let suffix_has_handle = (tr.unproj_at is .Some(u) && u >= cut)
+        || end_sf
+        || (for k in cut..tr.info.len() { if tr.info[k].is_handle || tr.info[k].is_scope_frame { break true } } else { false })
+    if suffix_has_handle {
+        let at = if cut < tr.info.len() { tr.info[cut].key } else { ArgKey { home: 0, ty: root_ty } }
+        return (sg_escape_trunc_steps(dh, types, env, mut memo, at, pref), SgWidenKind.HasHandle, true)
+    }
+    (pref, SgWidenKind.StorageOnly, any_handle)
+}
+
+priv fn sg_collapse_escape_param(rows: Vec<blood.EscapeRow>, into: u32, into_steps: Vec<blood.PathStep>) -> Vec<blood.EscapeRow> {
+    let out: Vec<blood.EscapeRow> = []
+    let kind: Option<blood.LoanKind> = .None
+    let transfer = blood.EscapeTransfer.Borrow
+    let sources: Vec<blood.OriginSource> = []
+    for r in rows {
+        if r.into_param == into {
+            kind = .Some(sg_join_kind(kind ?? r.kind, r.kind))
+            if r.transfer is .StoreBehind { transfer = .StoreBehind }
+            sg_note_sources(mut sources, r.sources)
+        } else {
+            out.push(r.clone())
+        }
+    }
+    sg_note_escape(mut out, into, into_steps, kind ?? .View, sources, transfer)
+    out
+}

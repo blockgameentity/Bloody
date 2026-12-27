@@ -1,0 +1,317 @@
+/// Loop strength reduction is a cost decision. No value is speculated or
+/// moved here: LLVM proves actual invariance after promotion and inlining.
+namespace compiler;
+
+/// A conditional division is not speculatable. LLVM can usually unswitch
+/// a straight-line kernel. With other exits or calls it may leave the
+/// divide in the loop, so share it explicitly from the first execution.
+/// The key is the actual divisor, not a slot id: re-entry with another
+/// divisor recomputes, and correctness never relies on alias analysis.
+@derive(Copy)
+pub enum ReciprocalSetup { Promote, FirstUse { id: u32 } }
+
+/// Whether every block in `body` executes straight-line and trap-free (aside from `header`'s
+/// terminator and integer divisions/remainders), so a reciprocal setup may be promoted out.
+priv fn div_loop_can_promote(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, body: buf<bool>, header: u32) -> bool {
+    for b in 0..f.blocks.len() {
+        if !body.get(b) { continue }
+        if b != header.to_u64() && !(f.blocks[b].term is .Jump) { return false }
+        for j in 0..f.blocks[b].insts.len() {
+            match ops[start.get(b) + j] {
+                .Const | .Copy | .Cast | .LoadConstDef => ()
+                .LoadPlace { place } | .StorePlace { place } => if !place_reads_trap_free(place, .Checked) { return false }
+                .Binary { op, .. } => if bin_op_traps(op) && !(op is .IntDivChecked | .IntRemChecked) { return false }
+                _ => return false
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+pub enum DivisionPlan { Native, Reciprocal { setup: ReciprocalSetup }, Guarded { setup: ReciprocalSetup, begin: u32, bound: u32, scalar: BirScalar } }
+
+@derive(Copy)
+pub struct DivisionSite { dst: u32, plan: DivisionPlan }
+
+pub fn division_plan(sites: Vec<DivisionSite>, dst: u32) -> DivisionPlan {
+    for site in sites { if site.dst == dst { break site.plan } } else { .Native }
+}
+
+/// A hardware divide plus correction doesn't pay for the first few trips.
+pub const RECIPROCAL_MIN_TRIPS: u64 = 8;
+
+@derive(Copy)
+priv struct DivDef { priv block: u64, priv flat: u64 }
+
+priv struct DivLoop {
+    priv body: buf<bool>
+    priv written: buf<bool>
+}
+
+/// The BIR verifier guarantees a single dominating definition per read.
+/// Keep both coordinates: a definition outside the loop is invariant even
+/// when the slot it once read is no longer invariant.
+priv fn div_defs(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>) -> Vec<Option<DivDef>> {
+    let defs = Vec.filled(f.reg_types.len(), Option<DivDef>.None)
+    for b in 0..f.blocks.len() {
+        for j in 0..f.blocks[b].insts.len() {
+            let flat = start.get(b) + j
+            let (first, second) = op_defs(ops[flat])
+            let def = DivDef { block: b, flat }
+            if first is .Some(r) { defs[r.to_u64()] = .Some(def) }
+            if second is .Some(r) { defs[r.to_u64()] = .Some(def) }
+        }
+    }
+    defs
+}
+
+priv fn div_loop(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, move body: buf<bool>) -> DivLoop {
+    let ns = f.slots.len()
+    let written = std.buf.filled(ns, false)
+    let writes: Vec<u32> = []
+    for b in 0..f.blocks.len() {
+        if !body.get(b) { continue }
+        for j in 0..f.blocks[b].insts.len() { op_push_writes(ops[start.get(b) + j], mut writes) }
+    }
+    for slot in writes { let su = slot.to_u64(); if su < ns { written.set(su, true) } }
+    DivLoop { body, written }
+}
+
+@derive(Copy)
+priv enum PromoteState { Unknown, Promote, FirstUse }
+
+/// Per-function scratch and lazy parked-constant table shared across all `loop_divisions` loops.
+priv struct DivScanCache {
+    priv seen: StampBuf = StampBuf.new()
+    priv pending: Vec<u32> = []
+    priv parked_ready: bool = false
+    /// `0` = no writes seen, `1` = not plain / non-const / conflicting, `2` = unique constant in `parked_val`.
+    priv parked_state: Vec<u8> = []
+    priv parked_val: Vec<u64> = []
+    /// Per-slot `(block, flat)` write coordinates (at most one entry per `flat`), populated lazily with `parked_state`.
+    priv write_slot: Map<u64, u64> = Map.new<u64, u64>()
+    priv write_lists: Vec<Vec<(u64, u64)>> = []
+    priv dom: DomScratch = DomScratch {}
+    priv dom_memo: Map<AtomDomPair, bool> = Map.new<AtomDomPair, bool>()
+}
+
+/// Walk pure SSA operands without recursion. Do not turn a literal divisor
+/// into a reciprocal: LLVM already has cheaper constant-division lowering.
+priv fn dynamic_invariant(ops: Vec<BirOp>, defs: Vec<Option<DivDef>>, facts: DivLoop, reg: u32, mut cache: DivScanCache) -> bool {
+    let n = defs.len()
+    let stamp = cache.seen.alloc(n, 1u64, n)
+    cache.pending.clear()
+    cache.pending.push(reg)
+    let dynamic = false
+    while cache.pending.len() > 0 {
+        let r = cache.pending.pop() ?? break
+        let ru = r.to_u64()
+        if cache.seen.get(ru) == stamp { continue }
+        cache.seen.set(ru, stamp)
+        let .Some(def) = defs[ru] else { return false }
+        let op = ops[def.flat]
+        if op is .Const | .LoadConstDef | .TypeSize { continue }
+        if !facts.body.get(def.block) { dynamic = true; continue }
+        match op {
+            .LoadPlace { place } => {
+                let su = place.root.to_u64()
+                if su >= facts.written.len() || facts.written.get(su) { return false }
+                for proj in place.projections {
+                    if proj is .Deref { return false }
+                    if proj is .Index { index, .. } { cache.pending.push(index) }
+                }
+                dynamic = true
+            }
+            .Copy { src } | .Cast { src } | .Unary { src } => cache.pending.push(src)
+            .Binary { lhs, rhs } => { cache.pending.push(lhs); cache.pending.push(rhs) }
+            _ => return false
+        }
+    }
+    dynamic
+}
+
+/// The initial register is used by the guard, so take it only from a
+/// unique outside write dominating the header. A loop-local counter may
+/// itself be initialized anew on each trip around an enclosing loop.
+priv fn div_initial(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, defs: Vec<Option<DivDef>>, body: buf<bool>, header: u64, slot: u32, mut cache: DivScanCache) -> Option<u32> {
+    if !cache.parked_ready { div_build_parked(f, ops, start, defs, mut cache) }
+    let .Some(wi) = cache.write_slot.get_cloned(slot.to_u64()) else { return .None }
+    let found: Option<(u64, u64)> = .None
+    for (b, flat) in cache.write_lists[wi] {
+        if body.get(b) { continue }
+        if found is .Some { return .None }
+        found = .Some((b, flat))
+    }
+    let .Some((wb, wf)) = found else { return .None }
+    let .StorePlace { place, src } = ops[wf] else { return .None }
+    if place.projections.len() == 0 && block_dominates_cached(f, wb, header, mut cache.dom, mut cache.dom_memo) { .Some(src) } else { .None }
+}
+
+/// A unit-stride unsigned range has `end - begin` trips on the taken
+/// path, barring early exits. Keep short and unpriced loops native.
+/// Only use the bound below the header, after the comparison ran.
+priv fn div_cost(f: BirFunction, m: BirModule, ops: Vec<BirOp>, start: buf<u64>, defs: Vec<Option<DivDef>>, facts: DivLoop, header: u64, latches: Vec<u32>, mut cache: DivScanCache) -> DivisionPlan {
+    let .Branch { cond, then_bb, else_bb, .. } = f.blocks[header].term else { return .Native }
+    if !facts.body.get(then_bb.to_u64()) || facts.body.get(else_bb.to_u64()) { return .Native }
+    let .Some(def) = defs[cond.to_u64()] else { return .Native }
+    let .Binary { op: .Lt, operand_ty, lhs, rhs, .. } = ops[def.flat] else { return .Native }
+    let .Scalar { scalar } = m.types[operand_ty.to_u64()] else { return .Native }
+    if !(scalar is .U32 | .U64) { return .Native }
+    let .Some(slot) = whole_load(def_in(ops, start, f, facts.body, lhs)) else { return .Native }
+    if !unroll_counts_up(ops, start, f, facts.body, latches, slot, then_bb, .Unit) { return .Native }
+    let .Some(begin) = div_initial(f, ops, start, defs, facts.body, header, slot, mut cache) else { return .Native }
+    let upper = div_constant(f, ops, start, defs, facts, rhs, mut cache)
+    if upper is .Some(end) && div_constant(f, ops, start, defs, facts, begin, mut cache) is .Some(lo) {
+        return if end > lo && end - lo >= RECIPROCAL_MIN_TRIPS { .Reciprocal { setup: .Promote } } else { .Native }
+    }
+    if upper is .None && !dynamic_invariant(ops, defs, facts, rhs, mut cache) { return .Native }
+    .Guarded { setup: .Promote, begin, bound: rhs, scalar }
+}
+
+priv fn div_build_parked(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, defs: Vec<Option<DivDef>>, mut cache: DivScanCache) {
+    let ns = f.slots.len()
+    let plain = plain_scalar_slots(f, ops)
+    let state = Vec.filled<u8>(ns, 0u8)
+    for s in 0..ns { if !plain.get(s) { state[s] = 1u8 } }
+    let val = Vec.filled<u64>(ns, 0u64)
+    let write_slot = Map.new<u64, u64>()
+    let write_lists: Vec<Vec<(u64, u64)>> = []
+    let writes: Vec<u32> = []
+    for b in 0..f.blocks.len() {
+        let base = start.get(b)
+        for j in 0..f.blocks[b].insts.len() {
+            let flat = base + j
+            writes.clear()
+            op_push_writes(ops[flat], mut writes)
+            if writes.len() == 0 { continue }
+            let stored: Option<u64> = if ops[flat] is BirOp.StorePlace { place, src } && place.projections.len() == 0 && src.to_u64() < defs.len() {
+                match defs[src.to_u64()] {
+                    .Some(d) => match ops[d.flat] {
+                        BirOp.Const { value: BirLiteral.Scalar { scalar, bits }, .. } if unroll_unsigned_scalar(scalar) => .Some(bits)
+                        _ => .None
+                    }
+                    .None => .None
+                }
+            } else { .None }
+            for s in writes {
+                let su = s.to_u64()
+                match write_slot.get_cloned(su) {
+                    .Some(wi) => {
+                        let wl = write_lists[wi]
+                        if wl[wl.len() - 1u64].1 != flat { write_lists[wi].push((b, flat)) }
+                    }
+                    .None => { write_slot.insert(su, write_lists.len()); write_lists.push([(b, flat)]) }
+                }
+                if su >= ns || state[su] == 1u8 { continue }
+                match stored {
+                    .Some(v) => if state[su] == 0u8 { state[su] = 2u8; val[su] = v } else if val[su] != v { state[su] = 1u8 }
+                    .None => { state[su] = 1u8 }
+                }
+            }
+        }
+    }
+    cache.parked_state = state
+    cache.parked_val = val
+    cache.write_slot = write_slot
+    cache.write_lists = write_lists
+    cache.parked_ready = true
+}
+
+priv fn div_constant(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, defs: Vec<Option<DivDef>>, facts: DivLoop, reg: u32, mut cache: DivScanCache) -> Option<u64> {
+    let .Some(def) = defs[reg.to_u64()] else { return .None }
+    match ops[def.flat] {
+        .Const { value: .Scalar { bits, .. } } => .Some(bits)
+        .LoadPlace { place } if place.projections.len() == 0 => {
+            let su = place.root.to_u64()
+            if su >= f.slots.len() || facts.written.get(su) { return .None }
+            if !cache.parked_ready { div_build_parked(f, ops, start, defs, mut cache) }
+            if cache.parked_state[su] == 2u8 { .Some(cache.parked_val[su]) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv struct DivCandidate {
+    priv block: u64, priv dst: u32, priv rhs: u32
+    priv inner: Option<u32> = .None
+    priv plan: DivisionPlan = .Native
+}
+
+priv fn dominates_latches(f: BirFunction, b: u64, latches: Vec<u32>, mut cache: DivScanCache) -> bool {
+    for l in latches { if !block_dominates_cached(f, b, l.to_u64(), mut cache.dom, mut cache.dom_memo) { return false } }
+    true
+}
+
+/// A DFS back edge alone is insufficient: require a natural loop and
+/// dominance of EVERY latch, including `continue` paths. Group all latches
+/// before computing writes. Only the innermost enclosing loop prices a site.
+pub fn loop_divisions(f: BirFunction, m: BirModule, ops: Vec<BirOp>, blocks: Vec<DebugBlock>) -> Vec<DivisionSite> {
+    let sites: Vec<DivisionSite> = []
+    let candidates: Vec<DivCandidate> = []
+    let flat: u64 = 0
+    for b in 0..blocks.len() {
+        for j in 0..f.blocks[b].insts.len() {
+            let op = ops[flat + j]
+            if op is .Binary { dst, operand_ty, op: bin, rhs, .. }
+                && (bin is .IntDivChecked | .IntDivNonZero | .IntRemChecked | .IntRemNonZero)
+                && m.types[operand_ty.to_u64()] is .Scalar { scalar } && (scalar is .U32 | .U64) {
+                candidates.push(DivCandidate { block: b, dst, rhs })
+            }
+        }
+        flat += f.blocks[b].insts.len()
+    }
+    if candidates.len() == 0 { return sites }
+    let edges = backedges(blocks)
+    if edges.len() == 0 { return sites }
+    let start = block_starts(f)
+    let defs = div_defs(f, ops, start)
+    let cache = DivScanCache {}
+    let nb = blocks.len()
+    let (pred_off, pred_from) = if nb > 8u64 { build_pred_csr(blocks) } else { (std.buf.new<u64>(), std.buf.new<u32>()) }
+    let (h_counts, h_latches) = group_backedges_by_header(nb, edges)
+    let headers: Set<u32> = Set.new()
+    for edge in edges {
+        let h = edge.header
+        if !headers.insert(h) { continue }
+        let hu = h.to_u64()
+        let latches: Vec<u32> = if hu < nb { [h_latches.get(k) for k in h_counts.get(hu)..h_counts.get(hu + 1)] } else { [] }
+        let body = if nb > 8u64 { loop_body_with_preds(nb, pred_off, pred_from, h, latches) } else { loop_body(blocks, h, latches) }
+        let eligible: Vec<u64> = []
+        for i in 0..candidates.len() {
+            let b = candidates[i].block
+            if !body.get(b) { continue }
+            if candidates[i].inner is .Some(old) && body.get(old.to_u64()) { continue }
+            candidates[i].inner = .Some(h)
+            candidates[i].plan = .Native
+            if b != h.to_u64() && dominates_latches(f, b, latches, mut cache) { eligible.push(i) }
+        }
+        if eligible.len() == 0 || !dominates_latches(f, h.to_u64(), latches, mut cache) { continue }
+        let facts = div_loop(f, ops, start, move body)
+        let cost = div_cost(f, m, ops, start, defs, facts, h.to_u64(), latches, mut cache)
+        if cost is .Native { continue }
+        let promote = PromoteState.Unknown
+        for i in eligible {
+            let rhs = candidates[i].rhs
+            if dynamic_invariant(ops, defs, facts, rhs, mut cache) && div_constant(f, ops, start, defs, facts, rhs, mut cache) is .None {
+                if promote is .Unknown {
+                    promote = if div_loop_can_promote(f, ops, start, facts.body, h) { PromoteState.Promote } else { PromoteState.FirstUse }
+                }
+                let setup = match promote {
+                    PromoteState.Promote => ReciprocalSetup.Promote
+                    PromoteState.FirstUse | PromoteState.Unknown => ReciprocalSetup.FirstUse { id: candidates[i].dst }
+                }
+                candidates[i].plan = match cost {
+                    .Reciprocal { .. } => .Reciprocal { setup }
+                    .Guarded { begin, bound, scalar, .. } => .Guarded { setup, begin, bound, scalar }
+                    .Native => .Native
+                }
+            }
+        }
+    }
+    for c in candidates {
+        if !(c.plan is .Native) { sites.push(DivisionSite { dst: c.dst, plan: c.plan }) }
+    }
+    sites
+}

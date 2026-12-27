@@ -1,0 +1,422 @@
+/// Parallel IR string release, pre-compile heap trim check (`emit_trim_before_compile`), and
+/// `PoolTasks` teardown of `DirectEmitInput` and `ReleaseLeafPlan` tables for `direct/receipt.blood`.
+namespace blood.emit;
+
+/// The IR bytes `units` held and, unless `keep_ir`, every unit's IR released: linking and receipt
+/// publishing read objects, never IR. From two units and two workers the strings free across
+/// `PoolTasks` in `workers` contiguous chunks instead of one serial free on the caller.
+priv fn emit_receipt_release_ir(mut units: Vec<EmittedUnit>, keep_ir: bool, workers: u64) -> u64 {
+    let n = units.len()
+    let ir_bytes: u64 = 0u64
+    for k: u64 in 0..n { ir_bytes += units[k].ir.len }
+    if keep_ir { return ir_bytes }
+    if workers <= 1u64 || n < 2u64 {
+        for k: u64 in 0..n { units[k].ir = "" }
+        return ir_bytes
+    }
+    let parts_n: u64 = if workers > n { n } else { workers }
+    let per = (n + parts_n - 1u64) / parts_n
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut<EmittedUnit>(mut units.view_of_mut(), per, |_ci: u64, mut part: [EmittedUnit]| -> () {
+            emit_receipt_release_ir_part(mut part)
+        })
+    }
+    ir_bytes
+}
+
+priv fn emit_receipt_release_ir_part(mut part: [EmittedUnit]) {
+    for item in mut part {
+        let _dead: str = std.mem.replace<str>(mut item.ir, "")
+    }
+}
+
+/// Whether `emit_closed_shards` trims freed heap pages before compiling `n` fresh shards: from
+/// `EMIT_TRIM_MIN_SHARDS`, unless every shard compiles in-process under `CcBackend.LibLlvm`
+/// (`cfg.cc` without remarks and, under a sanitizer, `plain_cc` too), where no `clang` child
+/// is spawned and the trim would only stall the compile.
+priv fn emit_trim_before_compile(n: u64, cfg: EmitConfig, plain_cc: CcIdentity, sanitized: bool) -> bool {
+    if n < EMIT_TRIM_MIN_SHARDS { return false }
+    let cfg_in_process = cfg.cc.backend is CcBackend.LibLlvm && !cfg.remarks
+    let plain_in_process = !sanitized || plain_cc.backend is CcBackend.LibLlvm
+    !(cfg_in_process && plain_in_process)
+}
+
+/// Minimum released IR bytes that still triggers a post-release trim below `EMIT_TRIM_MIN_SHARDS`
+/// (e.g. a small number of very large shards).
+priv const EMIT_TRIM_AFTER_RELEASE_MIN_IR: u64 = 16u64 * 1024u64 * 1024u64
+/// Whether `n` shards and `ir_bytes` of released IR meet the non-RSS threshold for
+/// [[emit_trim_after_release]].
+priv fn emit_trim_after_release_eligible(n: u64, keep_ir: bool, ir_bytes: u64) -> bool {
+    if n == 0u64 { return false }
+    n >= EMIT_TRIM_MIN_SHARDS || (!keep_ir && ir_bytes >= EMIT_TRIM_AFTER_RELEASE_MIN_IR)
+}
+
+/// Whether to return freed heap pages (`std.rt.trim_heap()`) immediately after
+/// `emit_receipt_release_ir` finishes compiling `n` shards. Applies to in-process `LibLlvm` too:
+/// unlike `emit_trim_before_compile`, LLVM compilation has already finished, so trimming frees
+/// both the released IR strings and LLVM's transient allocator arenas before linking and exit.
+/// Skips empty batches, small incremental rebuilds (`n < EMIT_TRIM_MIN_SHARDS` with under 16 MiB
+/// of released IR), and low-RSS processes (`< 256 MiB`).
+priv fn emit_trim_after_release(n: u64, keep_ir: bool, ir_bytes: u64, rss: Option<u64>) -> bool {
+    emit_trim_after_release_eligible(n, keep_ir, ir_bytes) && blood.query.release_should_trim(rss)
+}
+
+/// Trim after release only when the non-RSS threshold is met, skipping the RSS read otherwise.
+priv fn emit_maybe_trim_after_release(n: u64, keep_ir: bool, ir_bytes: u64) {
+    if !emit_trim_after_release_eligible(n, keep_ir, ir_bytes) { return }
+    if emit_trim_after_release(n, keep_ir, ir_bytes, std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
+}
+
+/// Fewest entries worth clearing or offloading onto `PoolTasks` when releasing `DirectEmitInput`.
+priv const EMIT_RELEASE_PAR_MIN: u64 = 1024u64
+/// Target chunks per worker so skewed tables balance under `par_for_chunks_mut`.
+priv const EMIT_RELEASE_CHUNKS_PER_WORKER: u64 = 4u64
+/// Floor on per-chunk entry count near `EMIT_RELEASE_PAR_MIN`.
+priv const EMIT_RELEASE_CHUNK_MIN: u64 = 64u64
+
+priv enum EmitReleaseSlot {
+    Empty
+    UnitIdSet(Set<blood.link.UnitId>)
+    UnitIdStrs(Map<blood.link.UnitId, str>)
+    UnitIdHashes(Map<blood.link.UnitId, blood.Hash>)
+    UnitIdLayoutVecs(Map<blood.link.UnitId, Vec<blood.link.LayoutId>>)
+    LayoutIdHashes(Map<blood.link.LayoutId, blood.Hash>)
+    LayoutIdLayoutVecs(Map<blood.link.LayoutId, Vec<blood.link.LayoutId>>)
+    Noms(NomClosure)
+    LeafCands(Vec<LeafCandSummary>)
+    CallSites(Map<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>)
+    MakeFnTargets(Map<blood.link.UnitId, Vec<blood.link.UnitId>>)
+    FnUnits(Map<blood.query.CloseNode, DirectFnUnit>)
+    FnUnitVec(Vec<DirectFnUnit>)
+    ConstRows(Vec<ConstShardRow>)
+    EmittedUnits(Vec<EmittedUnit>)
+    Callees(Vec<FrozenCalleeEntry>)
+    Consts(Vec<FrozenConstEntry>)
+    Nominals(Vec<blood.link.NominalLayout>)
+    Labels(Vec<(blood.link.UnitId, str)>)
+    NominalLabels(Vec<(blood.link.LayoutId, str)>)
+    Table(EmitFrozenTable)
+    LeafPlan(ReleaseLeafPlan)
+}
+
+priv fn emit_release_width(workers: u64) -> u64 {
+    if workers <= 1u64 { 1u64 } else if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
+}
+
+priv fn emit_release_chunk(n: u64, width: u64) -> u64 {
+    if width < 2u64 || n < EMIT_RELEASE_PAR_MIN { return 0u64 }
+    let targets = width * EMIT_RELEASE_CHUNKS_PER_WORKER
+    let per = (n + targets - 1u64) / targets
+    if per < EMIT_RELEASE_CHUNK_MIN { EMIT_RELEASE_CHUNK_MIN } else { per }
+}
+
+priv fn emit_release_bucket_total<K, T>(m: Map<K, Vec<T>>) -> u64 {
+    let total: u64 = 0u64
+    let vals: [Vec<T>] = m.values_view()
+    for i in 0..vals.len() { total += vals[i].len() }
+    total
+}
+
+priv fn emit_release_prep_is_big(inp: DirectEmitInput) -> bool {
+    let m = EMIT_RELEASE_PAR_MIN
+    if inp.foreign_leaf_units.len() >= m { return true }
+    if inp.dep_index is Option.Some(d) && (
+        d.rt_callee_ids.len() >= m || d.label_by_id.len() >= m || d.callee_dig.len() >= m ||
+        d.callee_noms.len() >= m || d.const_dig.len() >= m || d.const_noms.len() >= m ||
+        d.nom_dig.len() >= m || d.nom_edges.len() >= m || d.noms.idx.len() >= m
+    ) { return true }
+    if inp.leaf_cands is Option.Some(c) && c.len() >= m { return true }
+    if inp.call_sites is Option.Some(s) && s.len() >= m { return true }
+    inp.make_fn_targets is Option.Some(f) && f.len() >= m
+}
+
+priv fn emit_release_input_is_big(inp: DirectEmitInput) -> bool {
+    let m = EMIT_RELEASE_PAR_MIN
+    if inp.fn_units.len() >= m || inp.table.callees.len() >= m || inp.table.consts.len() >= m ||
+        inp.table.nominals.len() >= m || inp.table.labels.len() >= m || inp.table.nominal_labels.len() >= m ||
+        emit_release_bucket_total<u8, EmittedUnit>(inp.const_units) >= m { return true }
+    if inp.pending is Option.Some(p) && emit_release_bucket_total<u8, ConstShardRow>(p.consts) >= m { return true }
+    inp.leaf_plan is Option.Some(r) && (
+        r.leaf_pool.len() >= m || r.const_pool.len() >= m || r.predecoded.len() >= m ||
+        emit_release_bucket_total<ShardBucket, ShardPrivateUnit>(r.private_by_bucket) >= m ||
+        emit_release_bucket_total<ShardBucket, (str, blood.Hash)>(r.digests_by_bucket) >= m ||
+        emit_release_bucket_total<ShardBucket, (str, blood.Hash)>(r.const_digests_by_bucket) >= m ||
+        emit_release_bucket_total<ShardBucket, u32>(r.leaf_idxs_by_bucket) >= m
+    )
+}
+
+priv fn emit_release_map_vecs<K, T: std.Portable>(mut m: Map<K, Vec<T>>, width: u64) needs { std.tasks.Tasks } {
+    let chunk = emit_release_chunk(m.len(), width); if chunk == 0u64 { return }
+    let all: [Vec<T>] = m.values_view_mut()
+    std.tasks.par_for_chunks_mut<Vec<T>>(mut all, chunk, |_c: u64, mut part: [Vec<T>]| -> () {
+        for item in mut part { item = Vec.new<T>() }
+    })
+}
+
+priv fn emit_release_bucket_map<K, T: std.Portable>(mut m: Map<K, Vec<T>>) needs { std.tasks.Tasks } {
+    if m.len() < 2u64 || emit_release_bucket_total<K, T>(m) < EMIT_RELEASE_PAR_MIN { return }
+    let all: [Vec<T>] = m.values_view_mut()
+    std.tasks.par_for_chunks_mut<Vec<T>>(mut all, 1u64, |_c: u64, mut part: [Vec<T>]| -> () {
+        for item in mut part { item = Vec.new<T>() }
+    })
+}
+
+priv fn emit_release_pair_strs<K: std.Copy + std.Portable>(mut pairs: Vec<(K, str)>, width: u64) needs { std.tasks.Tasks } {
+    let chunk = emit_release_chunk(pairs.len(), width); if chunk == 0u64 { return }
+    let all: [(K, str)] = pairs.view_of_mut()
+    std.tasks.par_for_chunks_mut<(K, str)>(mut all, chunk, |_c: u64, mut part: [(K, str)]| -> () {
+        for j in 0..part.len() { let key = part[j].0; part[j] = (key, "") }
+    })
+}
+
+priv fn emit_release_fn_unit_slice(mut all: [DirectFnUnit], width: u64) needs { std.tasks.Tasks } {
+    let chunk = emit_release_chunk(all.len(), width); if chunk == 0u64 { return }
+    std.tasks.par_for_chunks_mut<DirectFnUnit>(mut all, chunk, |_c: u64, mut part: [DirectFnUnit]| -> () {
+        for item in mut part {
+            item.fname = ""; item.source = Option.None; item.unit_refs = []; item.refs = []
+            item.unit.strings = []; item.unit.types = []; item.unit.refs = []
+            item.unit.body = []; item.unit.type_args = []
+        }
+    })
+}
+
+priv fn emit_release_fn_units_vec(mut units: Vec<DirectFnUnit>, width: u64) needs { std.tasks.Tasks } {
+    let all: [DirectFnUnit] = units.view_of_mut()
+    emit_release_fn_unit_slice(mut all, width)
+}
+
+priv fn emit_release_fn_units_map(mut units: Map<blood.query.CloseNode, DirectFnUnit>, width: u64) needs { std.tasks.Tasks } {
+    let all: [DirectFnUnit] = units.values_view_mut()
+    emit_release_fn_unit_slice(mut all, width)
+}
+
+priv fn emit_release_drop_slots(mut bulk: Vec<EmitReleaseSlot>) needs { std.tasks.Tasks } {
+    if bulk.len() < 2u64 { return }
+    let all: [EmitReleaseSlot] = bulk.view_of_mut()
+    std.tasks.par_for_chunks_mut<EmitReleaseSlot>(mut all, 1u64, |_c: u64, mut part: [EmitReleaseSlot]| -> () {
+        for item in mut part { item = EmitReleaseSlot.Empty }
+    })
+}
+
+priv fn emit_release_dep_index(move dep: ShardDepIndex, width: u64, mut bulk: Vec<EmitReleaseSlot>) needs { std.tasks.Tasks } {
+    let ShardDepIndex { rt_callee_ids, label_by_id, callee_dig, callee_noms, const_dig, const_noms, nom_dig, nom_edges, noms, .. } = move dep
+    let lbl_chunk = emit_release_chunk(label_by_id.len(), width)
+    if lbl_chunk != 0u64 {
+        let lbl_all: [str] = label_by_id.values_view_mut()
+        std.tasks.par_for_chunks_mut<str>(mut lbl_all, lbl_chunk, |_c: u64, mut part: [str]| -> () {
+            for item in mut part { item = "" }
+        })
+    }
+    emit_release_map_vecs<blood.link.UnitId, blood.link.LayoutId>(mut callee_noms, width)
+    emit_release_map_vecs<blood.link.UnitId, blood.link.LayoutId>(mut const_noms, width)
+    emit_release_map_vecs<blood.link.LayoutId, blood.link.LayoutId>(mut nom_edges, width)
+    if rt_callee_ids.len() != 0u64 { bulk.push(EmitReleaseSlot.UnitIdSet(move rt_callee_ids)) }
+    if label_by_id.len() != 0u64 { bulk.push(EmitReleaseSlot.UnitIdStrs(move label_by_id)) }
+    if callee_dig.len() != 0u64 { bulk.push(EmitReleaseSlot.UnitIdHashes(move callee_dig)) }
+    if callee_noms.len() != 0u64 { bulk.push(EmitReleaseSlot.UnitIdLayoutVecs(move callee_noms)) }
+    if const_dig.len() != 0u64 { bulk.push(EmitReleaseSlot.UnitIdHashes(move const_dig)) }
+    if const_noms.len() != 0u64 { bulk.push(EmitReleaseSlot.UnitIdLayoutVecs(move const_noms)) }
+    if nom_dig.len() != 0u64 { bulk.push(EmitReleaseSlot.LayoutIdHashes(move nom_dig)) }
+    if nom_edges.len() != 0u64 { bulk.push(EmitReleaseSlot.LayoutIdLayoutVecs(move nom_edges)) }
+    if noms.idx.len() != 0u64 || noms.adj_off.len() != 0u64 || noms.pack.len() != 0u64 { bulk.push(EmitReleaseSlot.Noms(move noms)) }
+}
+
+priv fn emit_release_frozen_table(move table: EmitFrozenTable, width: u64, mut bulk: Vec<EmitReleaseSlot>) needs { std.tasks.Tasks } {
+    let callees = std.mem.take<Vec<FrozenCalleeEntry>>(mut table.callees)
+    let consts = std.mem.take<Vec<FrozenConstEntry>>(mut table.consts)
+    let nominals = std.mem.take<Vec<blood.link.NominalLayout>>(mut table.nominals)
+    let labels = std.mem.take<Vec<(blood.link.UnitId, str)>>(mut table.labels)
+    let nominal_labels = std.mem.take<Vec<(blood.link.LayoutId, str)>>(mut table.nominal_labels)
+    let ce_chunk = emit_release_chunk(callees.len(), width)
+    if ce_chunk != 0u64 {
+        let all: [FrozenCalleeEntry] = callees.view_of_mut()
+        std.tasks.par_for_chunks_mut<FrozenCalleeEntry>(mut all, ce_chunk, |_c: u64, mut part: [FrozenCalleeEntry]| -> () {
+            for item in mut part { item.abi.params = []; item.abi.types = []; item.abi.defs = []; item.failure = Option.None }
+        })
+    }
+    let ko_chunk = emit_release_chunk(consts.len(), width)
+    if ko_chunk != 0u64 {
+        let all: [FrozenConstEntry] = consts.view_of_mut()
+        std.tasks.par_for_chunks_mut<FrozenConstEntry>(mut all, ko_chunk, |_c: u64, mut part: [FrozenConstEntry]| -> () {
+            for item in mut part { item.slice.types = []; item.slice.defs = []; item.slice.static_text = Option.None; item.slice.baked_bufs = [] }
+        })
+    }
+    let nm_chunk = emit_release_chunk(nominals.len(), width)
+    if nm_chunk != 0u64 {
+        let all: [blood.link.NominalLayout] = nominals.view_of_mut()
+        std.tasks.par_for_chunks_mut<blood.link.NominalLayout>(mut all, nm_chunk, |_c: u64, mut part: [blood.link.NominalLayout]| -> () {
+            for item in mut part { item = blood.link.NominalLayout.Struct { id: blood.link.LayoutId { hash: blood.zero_hash() }, fields: [], field_ranges: [], types: [], defs: [] } }
+        })
+    }
+    emit_release_pair_strs<blood.link.UnitId>(mut labels, width)
+    emit_release_pair_strs<blood.link.LayoutId>(mut nominal_labels, width)
+    if callees.len() != 0u64 { bulk.push(EmitReleaseSlot.Callees(move callees)) }
+    if consts.len() != 0u64 { bulk.push(EmitReleaseSlot.Consts(move consts)) }
+    if nominals.len() != 0u64 { bulk.push(EmitReleaseSlot.Nominals(move nominals)) }
+    if labels.len() != 0u64 { bulk.push(EmitReleaseSlot.Labels(move labels)) }
+    if nominal_labels.len() != 0u64 { bulk.push(EmitReleaseSlot.NominalLabels(move nominal_labels)) }
+    if table.rt_bindings.len() != 0u64 || table.rt_callees.len() != 0u64 || table.rt_failures.len() != 0u64 || table.rt_by_name.len() != 0u64 {
+        bulk.push(EmitReleaseSlot.Table(move table))
+    }
+}
+
+priv fn emit_release_leaf_plan(move rlp: ReleaseLeafPlan, width: u64, mut bulk: Vec<EmitReleaseSlot>) needs { std.tasks.Tasks } {
+    emit_release_fn_units_vec(mut rlp.leaf_pool, width)
+    let mc_chunk = emit_release_chunk(rlp.const_pool.len(), width)
+    if mc_chunk != 0u64 {
+        let all: [MirroredConst] = rlp.const_pool.view_of_mut()
+        std.tasks.par_for_chunks_mut<MirroredConst>(mut all, mc_chunk, |_c: u64, mut part: [MirroredConst]| -> () {
+            for item in mut part { item.sym = ""; item.line = "" }
+        })
+    }
+    let dec_chunk = emit_release_chunk(rlp.predecoded.len(), width)
+    if dec_chunk != 0u64 {
+        let all: [Option<blood.link.DecodedClosed>] = rlp.predecoded.view_of_mut()
+        std.tasks.par_for_chunks_mut<Option<blood.link.DecodedClosed>>(mut all, dec_chunk, |_c: u64, mut part: [Option<blood.link.DecodedClosed>]| -> () {
+            for item in mut part { item = Option.None }
+        })
+    }
+    emit_release_bucket_map<ShardBucket, ShardPrivateUnit>(mut rlp.private_by_bucket)
+    emit_release_bucket_map<ShardBucket, (str, blood.Hash)>(mut rlp.digests_by_bucket)
+    emit_release_bucket_map<ShardBucket, (str, blood.Hash)>(mut rlp.const_digests_by_bucket)
+    bulk.push(EmitReleaseSlot.LeafPlan(move rlp))
+}
+
+/// Drop `inp`'s pre-emission planning tables (`dep_index`, `leaf_cands`, `call_sites`,
+/// `make_fn_targets`, `foreign_leaf_units`) once leaf planning is complete. From `inp.workers > 1`
+/// and `EMIT_RELEASE_PAR_MIN` entries, nested payloads clear in place across `PoolTasks` and the
+/// remaining `Portable` containers drop concurrently inside one `PoolTasks` scope.
+priv fn emit_release_prep_inputs(mut inp: DirectEmitInput) {
+    let width = emit_release_width(inp.workers)
+    if width < 2u64 || !emit_release_prep_is_big(inp) {
+        inp.dep_index = Option.None; inp.leaf_cands = Option.None; inp.call_sites = Option.None
+        inp.make_fn_targets = Option.None; inp.foreign_leaf_units = []
+        return
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let bulk: Vec<EmitReleaseSlot> = Vec.with_capacity<EmitReleaseSlot>(16u64)
+        match std.mem.replace<Option<ShardDepIndex>>(mut inp.dep_index, Option.None) {
+            Option.Some(dep) => emit_release_dep_index(move dep, width, mut bulk)
+            Option.None => ()
+        }
+        match std.mem.replace<Option<Vec<LeafCandSummary>>>(mut inp.leaf_cands, Option.None) {
+            Option.Some(cands) => {
+                let chunk = emit_release_chunk(cands.len(), width)
+                if chunk != 0u64 {
+                    let all: [LeafCandSummary] = cands.view_of_mut()
+                    std.tasks.par_for_chunks_mut<LeafCandSummary>(mut all, chunk, |_c: u64, mut part: [LeafCandSummary]| -> () {
+                        for item in mut part { item.calls = []; item.param_convs = [] }
+                    })
+                }
+                if cands.len() != 0u64 { bulk.push(EmitReleaseSlot.LeafCands(move cands)) }
+            }
+            Option.None => ()
+        }
+        match std.mem.replace<Option<Map<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>>>(mut inp.call_sites, Option.None) {
+            Option.Some(sites) => {
+                emit_release_map_vecs<blood.link.UnitId, (blood.link.UnitId, u64, u64)>(mut sites, width)
+                if sites.len() != 0u64 { bulk.push(EmitReleaseSlot.CallSites(move sites)) }
+            }
+            Option.None => ()
+        }
+        match std.mem.replace<Option<Map<blood.link.UnitId, Vec<blood.link.UnitId>>>>(mut inp.make_fn_targets, Option.None) {
+            Option.Some(mf) => {
+                emit_release_map_vecs<blood.link.UnitId, blood.link.UnitId>(mut mf, width)
+                if mf.len() != 0u64 { bulk.push(EmitReleaseSlot.MakeFnTargets(move mf)) }
+            }
+            Option.None => ()
+        }
+        if inp.foreign_leaf_units.len() != 0u64 {
+            let foreign = std.mem.take<Vec<DirectFnUnit>>(mut inp.foreign_leaf_units)
+            emit_release_fn_units_vec(mut foreign, width)
+            bulk.push(EmitReleaseSlot.FnUnitVec(move foreign))
+        } else { inp.foreign_leaf_units = [] }
+        emit_release_drop_slots(mut bulk)
+    }
+}
+
+/// Drop every bulk lowering payload held by `inp` once partial or cold IR rendering is complete,
+/// so `compile_objects_backed` does not share peak RAM with the original lowering corpus. From
+/// `inp.workers > 1` and `EMIT_RELEASE_PAR_MIN` entries, nested payloads clear in place across
+/// `PoolTasks` and the remaining `Portable` containers drop concurrently inside one scope.
+priv fn emit_release_direct_input(mut inp: DirectEmitInput) {
+    emit_release_prep_inputs(mut inp)
+    let width = emit_release_width(inp.workers)
+    if width < 2u64 || !emit_release_input_is_big(inp) {
+        inp.fn_units = Map.new(); inp.const_units = Map.new()
+        inp.table = emit_empty_frozen_table(inp.table)
+        inp.pending = Option.None; inp.leaf_plan = Option.None
+        inp.rt_unit.ir = ""; inp.rt_unit.shared = []
+        inp.entry_unit.ir = ""; inp.entry_unit.shared = []
+        return
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let bulk: Vec<EmitReleaseSlot> = Vec.with_capacity<EmitReleaseSlot>(20u64)
+        if inp.fn_units.len() != 0u64 {
+            let fn_units = std.mem.replace<Map<blood.query.CloseNode, DirectFnUnit>>(mut inp.fn_units, Map.new<blood.query.CloseNode, DirectFnUnit>())
+            emit_release_fn_units_map(mut fn_units, width)
+            bulk.push(EmitReleaseSlot.FnUnits(move fn_units))
+        } else { inp.fn_units = Map.new() }
+        if inp.const_units.len() != 0u64 {
+            let const_units = std.mem.replace<Map<u8, Vec<EmittedUnit>>>(mut inp.const_units, Map.new<u8, Vec<EmittedUnit>>())
+            let buckets: [Vec<EmittedUnit>] = const_units.values_view_mut()
+            for bucket in mut buckets {
+                if bucket.len() != 0u64 {
+                    let rows = std.mem.take<Vec<EmittedUnit>>(mut bucket)
+                    let chunk = emit_release_chunk(rows.len(), width)
+                    if chunk != 0u64 {
+                        let all: [EmittedUnit] = rows.view_of_mut()
+                        std.tasks.par_for_chunks_mut<EmittedUnit>(mut all, chunk, |_c: u64, mut part: [EmittedUnit]| -> () {
+                            for item in mut part { item.name = ""; item.ir = ""; item.bytes_hex = ""; item.shared = [] }
+                        })
+                    }
+                    bulk.push(EmitReleaseSlot.EmittedUnits(move rows))
+                }
+            }
+        } else { inp.const_units = Map.new() }
+        let empty_table = emit_empty_frozen_table(inp.table)
+        let old_table = std.mem.replace<EmitFrozenTable>(mut inp.table, move empty_table)
+        emit_release_frozen_table(move old_table, width, mut bulk)
+        match std.mem.replace<Option<PendingShards>>(mut inp.pending, Option.None) {
+            Option.Some(pending) => {
+                let buckets: [Vec<ConstShardRow>] = pending.consts.values_view_mut()
+                for bucket in mut buckets {
+                    if bucket.len() != 0u64 {
+                        let rows = std.mem.take<Vec<ConstShardRow>>(mut bucket)
+                        let chunk = emit_release_chunk(rows.len(), width)
+                        if chunk != 0u64 {
+                            let all: [ConstShardRow] = rows.view_of_mut()
+                            std.tasks.par_for_chunks_mut<ConstShardRow>(mut all, chunk, |_c: u64, mut part: [ConstShardRow]| -> () {
+                                for item in mut part {
+                                    item.name = ""; item.input.target = ""
+                                    item.input.types = []; item.input.structs = []; item.input.enums = []
+                                    item.input.bytes = []; item.input.ptrs = []; item.input.side = []; item.input.strings = []
+                                }
+                            })
+                        }
+                        bulk.push(EmitReleaseSlot.ConstRows(move rows))
+                    }
+                }
+            }
+            Option.None => ()
+        }
+        match std.mem.replace<Option<ReleaseLeafPlan>>(mut inp.leaf_plan, Option.None) {
+            Option.Some(rlp) => emit_release_leaf_plan(move rlp, width, mut bulk)
+            Option.None => ()
+        }
+        emit_release_drop_slots(mut bulk)
+    }
+    inp.rt_unit.ir = ""; inp.rt_unit.shared = []
+    inp.entry_unit.ir = ""; inp.entry_unit.shared = []
+}
+
+/// Free `release_leaves`' predecoded member bodies across `workers` once no cold wave will claim
+/// them (a partial build lowers its misses from `fn_units`), instead of one serial free later.
+priv fn emit_release_leaves_free_predecoded(mut release_leaves: Option<ReleaseLeafPlan>, workers: u64) {
+    let Option.Some(rlp) = std.mem.replace<Option<ReleaseLeafPlan>>(mut release_leaves, Option.None) else { return }
+    let pre = std.mem.take<Vec<Option<blood.link.DecodedClosed>>>(mut rlp.predecoded)
+    rlp.predecoded_ids = []
+    release_leaves = Option.Some(rlp)
+    let n = pre.len()
+    emit_buf_drop_opt_decs(move pre, emit_buf_worker_count(n, workers))
+}

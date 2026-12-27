@@ -1,0 +1,383 @@
+/// Streaming metadata, large-file, and live multi-chunk stdin parity tests.
+namespace blood_sd
+
+test "stream_meta guards \\z/\\A and enables safe global (?m) streaming" {
+    let e_m: Engine = compile_engine("(?m)^foo$", "BAR", false, Flags {})?
+    assert can_stream_engine(e_m)
+    let e_negm: Engine = compile_engine("(?m)^foo(?-m)bar$", "BAR", false, Flags {})?
+    assert !can_stream_engine(e_negm)
+    let e_z: Engine = compile_engine("foo\\z", "BAR", false, Flags {})?
+    assert !can_stream_engine(e_z)
+    let e_a: Engine = compile_engine("\\Afoo", "BAR", false, Flags {})?
+    assert !can_stream_engine(e_a)
+    let e_la: Engine = compile_engine("(?m)^foo(?!\\n)", "BAR", false, Flags {})?
+    assert !can_stream_engine(e_la)
+}
+
+test "streaming large >256 KiB in-place file replacement preserves prefix, miss skips rewrite, and handles (?m)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir: str = make_scratch("stream_file")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let fp: str = "$dir/big.txt"
+        let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320000u64)
+        for _i: u64 in 0..25000u64 { data.push_str("alpha beta \n") }
+        data.push_str("TAIL_KEY=42\n")
+        write_raw(fp, data.view_of())?
+        let st0: std.sys.Stat = std.sys.Fs.stat(fp)?
+
+        // Zero-hit streaming scan leaves inode untouched.
+        let (cm, om, em) = run_cap(["--json", "-F", "NEVER_PRESENT", "X", fp.clone()], "")
+        assert cm == 0u8 && em == "" && om.contains("\"files_changed\":0")
+        assert std.sys.Fs.stat(fp)?.inode == st0.inode
+
+        // Late hit past 256 KiB copies clean prefix verbatim via pread and replaces tail.
+        let (ch, oh, eh) = run_cap(["--json", "(TAIL_KEY)=([0-9]+)", "$$2:$$1", fp.clone()], "")
+        assert ch == 0u8 && eh == "" && oh.contains("\"files_changed\":1") && oh.contains("\"replacements\":1")
+        let after: std.bytes.Bytes = read_raw(fp)?
+        assert after.len() == data.len()
+        let tail: str = bytes_str(after)[after.len() - 12u64..after.len()]
+        assert tail == "42:TAIL_KEY\n"
+
+        // Multiline (?m)^ streaming replacement across >256 KiB matches at start of tail line.
+        let (c2, o2, e2) = run_cap(["--json", "(?m)^42:", "99:", fp.clone()], "")
+        assert c2 == 0u8 && e2 == "" && o2.contains("\"replacements\":1")
+        let after2: std.bytes.Bytes = read_raw(fp)?
+        assert bytes_str(after2)[after2.len() - 12u64..after2.len()] == "99:TAIL_KEY\n"
+
+        // Early -n cap mid-stream passes remaining >256 KiB tail through verbatim.
+        let (c3, o3, e3) = run_cap(["--json", "-F", "-n", "2", "alpha", "ALPHA", fp.clone()], "")
+        assert c3 == 0u8 && e3 == "" && o3.contains("\"replacements\":2")
+        let after3: std.bytes.Bytes = read_raw(fp)?
+        assert after3.len() == data.len()
+        assert bytes_str(after3)[0..24] == "ALPHA beta \nALPHA beta \n"
+        assert bytes_str(after3)[24..36] == "alpha beta \n"
+        assert bytes_str(after3)[after3.len() - 12u64..after3.len()] == "99:TAIL_KEY\n"
+    }
+}
+
+priv struct ChunkStdioState {
+    priv stdin: Vec<u8>,
+    priv pos: u64,
+    priv max_read: u64,
+    priv stdout: Vec<u8>,
+    priv stderr: Vec<u8>,
+    priv read_calls: u64,
+    priv write_calls: u64,
+    priv fail_read_at: u64,
+    priv fail_write_at: u64,
+    priv write_epipe: bool,
+}
+
+priv shareable service ChunkStdioTape {
+    fn reset(data: [u8], max_read: u64, fail_read_at: u64, fail_write_at: u64, write_epipe: bool);
+    fn stdout_bytes() -> Vec<u8>;
+    fn stderr_bytes() -> Vec<u8>;
+    fn read_calls() -> u64;
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
+    fn write_out(bytes: [u8]) fails { std.sys.IoError };
+    fn eprintln(s: str);
+}
+
+priv layer ChunkStdioTapeMem: ChunkStdioTape {
+    let state: std.sync.Shared<std.sync.Mutex<ChunkStdioState>> =
+        std.sync.Shared.new_mutex<ChunkStdioState>(ChunkStdioState {
+            stdin: Vec.new<u8>(), pos: 0u64, max_read: 4096u64,
+            stdout: Vec.new<u8>(), stderr: Vec.new<u8>(),
+            read_calls: 0u64, write_calls: 0u64,
+            fail_read_at: 0u64, fail_write_at: 0u64, write_epipe: false,
+        })
+    fn reset(data: [u8], max_read: u64, fail_read_at: u64, fail_write_at: u64, write_epipe: bool) {
+        std.sync.Shared.with_mutex<ChunkStdioState, ()>(state, |mut st: ChunkStdioState| {
+            st.stdin.truncate(0u64); st.stdin.push_bytes(data); st.pos = 0u64
+            st.max_read = max_read
+            st.stdout.truncate(0u64); st.stderr.truncate(0u64)
+            st.read_calls = 0u64; st.write_calls = 0u64
+            st.fail_read_at = fail_read_at; st.fail_write_at = fail_write_at; st.write_epipe = write_epipe
+        })
+    }
+    fn stdout_bytes() -> Vec<u8> {
+        let got: Vec<u8> = Vec.new<u8>()
+        std.sync.Shared.with_mutex<ChunkStdioState, ()>(state, |mut st: ChunkStdioState| {
+            got = st.stdout.slice(0u64, st.stdout.len())
+        })
+        got
+    }
+    fn stderr_bytes() -> Vec<u8> {
+        let got: Vec<u8> = Vec.new<u8>()
+        std.sync.Shared.with_mutex<ChunkStdioState, ()>(state, |mut st: ChunkStdioState| {
+            got = st.stderr.slice(0u64, st.stderr.len())
+        })
+        got
+    }
+    fn read_calls() -> u64 {
+        std.sync.Shared.with_mutex<ChunkStdioState, u64>(state, |mut st: ChunkStdioState| -> u64 { st.read_calls })
+    }
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let got: Vec<u8> = Vec.new<u8>()
+        let should_fail: bool = std.sync.Shared.with_mutex<ChunkStdioState, bool>(state, |mut st: ChunkStdioState| -> bool {
+            st.read_calls = st.read_calls + 1u64
+            if st.fail_read_at > 0u64 && st.read_calls >= st.fail_read_at { return true }
+            let left: u64 = st.stdin.len() - st.pos
+            let want: u64 = if left > st.max_read { st.max_read } else { left }
+            got = st.stdin.slice(st.pos, st.pos + want)
+            st.pos = st.pos + want
+            false
+        })
+        if should_fail { fail std.sys.io_of(std.os.EIO, "<stdin>") }
+        let n: u64 = got.len()
+        into.push_bytes(got.view_of())
+        n
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let err_mode: u8 = std.sync.Shared.with_mutex<ChunkStdioState, u8>(state, |mut st: ChunkStdioState| -> u8 {
+            st.write_calls = st.write_calls + 1u64
+            if st.fail_write_at > 0u64 && st.write_calls >= st.fail_write_at {
+                return if st.write_epipe { 1u8 } else { 2u8 }
+            }
+            st.stdout.push_bytes(bytes)
+            0u8
+        })
+        if err_mode == 1u8 { fail std.sys.io_of(std.os.EPIPE, "<stdout>") }
+        if err_mode == 2u8 { fail std.sys.io_of(std.os.ENOSPC, "<stdout>") }
+    }
+    fn eprintln(s: str) {
+        std.sync.Shared.with_mutex<ChunkStdioState, ()>(state, |mut st: ChunkStdioState| {
+            let line: Vec<u8> = std.bytes.of_str(s)
+            st.stderr.push_bytes(line.view_of())
+            st.stderr.push(10u8)
+        })
+    }
+}
+
+priv layer ChunkStdio: std.sys.Stdio needs { ChunkStdioTape } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { ChunkStdioTape.read_in(mut into)? }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { ChunkStdioTape.write_out(bytes)? }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(s: str) { ChunkStdioTape.eprintln(s) }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn run_live_stdin(words: Vec<str>, data: [u8], max_read: u64) -> (u8, Vec<u8>, Vec<u8>) needs { std.sys.Fs, std.sys.Stdio, ChunkStdioTape } {
+    ChunkStdioTape.reset(data, max_read, 0u64, 0u64, false)
+    let code = run_words(words)
+    (code, ChunkStdioTape.stdout_bytes(), ChunkStdioTape.stderr_bytes())
+}
+
+test "live multi-chunk stdin streaming matches batch replace_bytes across boundaries, engines, limits, invalid UTF-8, and errors" {
+    provide { std.sys.SystemFs, ChunkStdioTapeMem, ChunkStdio } {
+        // Fixed same-length, shrinking, growing across tiny chunk sizes splitting matches.
+        let payload: std.bytes.Bytes = make_bytes("abcdef abcde abc ab a\nabc")
+        for step: u64 in [1u64, 2u64, 3u64, 7u64, 64u64] {
+            let (c1, o1, e1) = run_live_stdin(["-F", "abc", "XYZ"], payload.view_of(), step)
+            assert c1 == 0u8 && e1.len() == 0u64 && std.bytes.eq(o1.view_of(), "XYZdef XYZde XYZ ab a\nXYZ")
+            let (c2, o2, _) = run_live_stdin(["-F", "abc", "Q"], payload.view_of(), step)
+            assert c2 == 0u8 && std.bytes.eq(o2.view_of(), "Qdef Qde Q ab a\nQ")
+            let (c3, o3, _) = run_live_stdin(["-F", "abc", "12345"], payload.view_of(), step)
+            assert c3 == 0u8 && std.bytes.eq(o3.view_of(), "12345def 12345de 12345 ab a\n12345")
+        }
+
+        // Whole-word fixed streaming with Unicode word boundaries and space replacement across boundaries.
+        let ww: str = "foo fooé éfoo —foo— foobar foo"
+        for step: u64 in [2u64, 3u64, 5u64, 9u64] {
+            let (cw, ow, _) = run_live_stdin(["-F", "-f", "w", "foo", "   "], ww, step)
+            assert cw == 0u8 && std.bytes.eq(ow.view_of(), "    fooé éfoo —   — foobar    ")
+            let (cw2, ow2, _) = run_live_stdin(["-F", "-f", "w", "foo", "BAR"], ww, step)
+            assert cw2 == 0u8 && std.bytes.eq(ow2.view_of(), "BAR fooé éfoo —BAR— foobar BAR")
+        }
+
+        // ClassRange, ClassAscii, PivotPair (swap_byte + general), and RegexCap (cap1_wrap) across tiny chunks.
+        let lines: str = "a=1 b=22\nno_match_line_without_digits\nc=333 tag:ok; end\n"
+        let (cr, or_, _) = run_live_stdin(["[0-9]+", "N"], lines, 4u64)
+        assert cr == 0u8 && std.bytes.eq(or_.view_of(), "a=N b=N\nno_match_line_without_digits\nc=N tag:ok; end\n")
+        let (ca, oa, _) = run_live_stdin(["[a-z0-9]+", "W"], "ab1 CD\nef2", 3u64)
+        assert ca == 0u8 && std.bytes.eq(oa.view_of(), "W CD\nW")
+        let (cp1, op1, _) = run_live_stdin(["([a-z]+)=([0-9]+)", "$$1:$$2"], lines, 3u64)
+        assert cp1 == 0u8 && std.bytes.eq(op1.view_of(), "a:1 b:22\nno_match_line_without_digits\nc:333 tag:ok; end\n")
+        let (cp2, op2, _) = run_live_stdin(["([a-z]+)=([0-9]+)", "$$2=$$1"], lines, 5u64)
+        assert cp2 == 0u8 && std.bytes.eq(op2.view_of(), "1=a 22=b\nno_match_line_without_digits\n333=c tag:ok; end\n")
+        let (cc, oc, _) = run_live_stdin(["tag:([a-z]+);", "[$$1]"], lines, 4u64)
+        assert cc == 0u8 && std.bytes.eq(oc.view_of(), "a=1 b=22\nno_match_line_without_digits\nc=333 [ok] end\n")
+
+        // Multiline (?m)^ and empty-matching pending_eof parity against batch replace_bytes.
+        let e_bol: Engine = compile_engine("(?m)^", ">", false, Flags {})?
+        for sample: str in ["", "a", "a\n", "a\nb", "a\nb\n"] {
+            let want: ReplaceOut = replace_bytes(e_bol, sample, 0u64, WorkMode.Apply)
+            let (cb, ob, _) = run_live_stdin(["(?m)^", ">"], sample, 1u64)
+            assert cb == 0u8 && want.count > 0u64 && std.bytes.eq(ob.view_of(), want.bytes.view_of())
+        }
+
+        // Empty stdin for non-empty engines.
+        let (ce1, oe1, _) = run_live_stdin(["-F", "abc", "XYZ"], b"", 4u64)
+        assert ce1 == 0u8 && oe1.len() == 0u64
+        let (ce2, oe2, _) = run_live_stdin(["([a-z]+)=([0-9]+)", "$$1:$$2"], b"", 4u64)
+        assert ce2 == 0u8 && oe2.len() == 0u64
+
+        // -n max-replacements mid-stream passes remaining tail and later chunks through unchanged.
+        let (cl, ol, _) = run_live_stdin(["-F", "-n", "2", "abc", "Z"], "abc-abc-abc-abc-abc", 2u64)
+        assert cl == 0u8 && std.bytes.eq(ol.view_of(), "Z-Z-abc-abc-abc")
+
+        // --json suppresses payload and prints summary.
+        let (cj, oj, _) = run_live_stdin(["--json", "-F", "abc", "Z"], "abc-abc", 2u64)
+        assert cj == 0u8 && std.bytes.eq(oj.view_of(), "{\"files_scanned\":1,\"files_changed\":1,\"replacements\":2}\n")
+
+        // Invalid UTF-8 and NUL bytes preserved verbatim across 2-byte chunk boundaries.
+        let raw: std.bytes.Bytes = std.bytes.Bytes.from_vec([0xffu8, 0u8, 'a', 'b', 'c', 0xfeu8, 0x80u8, 'a', 'b', 'c'])
+        let want_raw: std.bytes.Bytes = std.bytes.Bytes.from_vec([0xffu8, 0u8, 'X', 0xfeu8, 0x80u8, 'X'])
+        let (cu, ou, _) = run_live_stdin(["-F", "abc", "X"], raw.view_of(), 2u64)
+        assert cu == 0u8 && std.bytes.eq(ou.view_of(), want_raw.view_of())
+
+        // Mid-stream EPIPE exits 0 with empty stderr and stops reading early.
+        let big: std.bytes.Bytes = fill_bytes(200u64, 'x')
+        ChunkStdioTape.reset(big.view_of(), 4u64, 0u64, 2u64, true)
+        assert run_words(["-F", "x", "y"]) == 0
+        assert ChunkStdioTape.stderr_bytes().len() == 0u64
+        assert ChunkStdioTape.read_calls() == 2u64
+        let out_ep: Vec<u8> = ChunkStdioTape.stdout_bytes()
+        assert std.bytes.eq(out_ep.view_of(), "yyyy")
+
+        // Non-EPIPE stdout write error (ENOSPC) exits 2 with stdout diagnostic.
+        ChunkStdioTape.reset(big.view_of(), 4u64, 0u64, 1u64, false)
+        assert run_words(["-F", "x", "y"]) == 2
+        let err_sp: Vec<u8> = ChunkStdioTape.stderr_bytes()
+        assert (std.bytes.to_str(err_sp.view_of()) ?? "").contains("stdout")
+
+        // Non-EPIPE stdout write error on --completions reports stdout and exits 2.
+        ChunkStdioTape.reset(b"", 4, 0, 1, false)
+        assert run_words(["--completions", "bash"]) == 2
+        let completion_stderr = ChunkStdioTape.stderr_bytes()
+        assert (std.bytes.to_str(completion_stderr.view_of()) ?? "").contains("stdout")
+
+        // --completions EPIPE exits 0 with empty stderr.
+        ChunkStdioTape.reset(b"", 4, 0, 1, true)
+        assert run_words(["--completions", "bash"]) == 0
+        assert ChunkStdioTape.stderr_bytes().len() == 0
+
+        // Stdin read error mid-stream exits 2 with <stdin> diagnostic.
+        ChunkStdioTape.reset(big.view_of(), 4u64, 2u64, 0u64, false)
+        assert run_words(["-F", "x", "y"]) == 2
+        let err_rd: Vec<u8> = ChunkStdioTape.stderr_bytes()
+        assert (std.bytes.to_str(err_rd.view_of()) ?? "").contains("<stdin>")
+    }
+
+    // Multi-chunk streaming via standard std.sys.Stdio.Capture (> READ_SPARE = 4096 bytes) with match spanning boundary 4096.
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let mb: std.bytes.Bytes = fill_bytes(9000u64, '.')
+        put_bytes_at(mut mb, 4094u64, "NEEDLE")
+        put_bytes_at(mut mb, 8190u64, "NEEDLE")
+        std.sys.Stdio.Capture.feed(mb.view_of())
+        assert run_words(["-F", "NEEDLE", "OK"]) == 0
+        let got_m: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert got_m.len() == 8992u64
+        assert std.bytes.eq(got_m.view_of()[4094..4096], "OK")
+        assert std.bytes.eq(got_m.view_of()[8186..8188], "OK")
+        let want_m: std.bytes.Bytes = fill_bytes(8992u64, '.')
+        put_bytes_at(mut want_m, 4094u64, "OK")
+        put_bytes_at(mut want_m, 8186u64, "OK")
+        assert std.bytes.eq(got_m.view_of(), want_m.view_of())
+    }
+}
+
+test "step_stream_chunk and stream_rem guard empty needles, empty buffers, short tails, and exhausted limits" {
+    assert stream_rem(0u64, 0u64) == 0u64
+    assert stream_rem(5u64, 2u64) == 3u64
+    assert stream_rem(5u64, 5u64) == 0u64
+    assert stream_rem(5u64, 9u64) == 0u64
+
+    let e_empty: Engine = make_fixed("", "X", false)
+    let e_fix: Engine = make_fixed("abcd", "WXYZ", false)
+    let sc: ReplaceScratch = ReplaceScratch.for_engine(e_empty)
+    let hits: buf<u64> = std.buf.new<u64>()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pw: Option<regex.PikeWork> = Option.None
+    let prev_word: bool = false
+
+    let b1: std.bytes.Bytes = make_bytes("hi")
+    let r_ne: StreamRes = step_stream_chunk(e_empty, mut b1, false, 0u64, 0u64, mut prev_word, mut hits, mut pw, mut sc, mut out)
+    assert r_ne.count == 0u64 && r_ne.consumed == 0u64
+    let r_ee: StreamRes = step_stream_chunk(e_empty, mut b1, true, 0u64, 0u64, mut prev_word, mut hits, mut pw, mut sc, mut out)
+    assert r_ee.count == 0u64 && r_ee.consumed == 2u64
+
+    let b_zero: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r_z: StreamRes = step_stream_chunk(e_fix, mut b_zero, true, 0u64, 0u64, mut prev_word, mut hits, mut pw, mut sc, mut out)
+    assert r_z.count == 0u64 && r_z.consumed == 0u64
+
+    let b_short: std.bytes.Bytes = make_bytes("abc")
+    let r_s: StreamRes = step_stream_chunk(e_fix, mut b_short, false, 0u64, 0u64, mut prev_word, mut hits, mut pw, mut sc, mut out)
+    assert r_s.count == 0u64 && r_s.consumed == 0u64
+
+    // fast_lit_spare_max never overflows near u64::MAX.
+    assert regex.fast_lit_spare_max(std.u64.MAX, std.u64.MAX, 0, 1, 2) is .None
+}
+
+priv fn check_live_stdin_parity(
+    words: Vec<str>, eng: Engine, data: [u8], max_read: u64, want_reads: u64,
+) needs { std.sys.Fs, std.sys.Stdio, ChunkStdioTape } {
+    let want: ReplaceOut = replace_bytes(eng, data, 0u64, WorkMode.Apply)
+    let (code, got, err) = run_live_stdin(words, data, max_read)
+    assert code == 0u8 && err.len() == 0u64
+    assert ChunkStdioTape.read_calls() == want_reads
+    if want.count == 0u64 {
+        assert std.bytes.eq(got.view_of(), data)
+    } else {
+        assert std.bytes.eq(got.view_of(), want.bytes.view_of())
+    }
+}
+
+test "multi-chunk newline-free stdin streaming grows read buffer and matches batch output" {
+    provide { std.sys.SystemFs, ChunkStdioTapeMem, ChunkStdio } {
+        // Small chunks (17 B) across a 257 B newline-free line (16 data reads + 1 EOF read = 17).
+        let small: std.bytes.Bytes = fill_bytes(257u64, 'x')
+        put_bytes_at(mut small, 0u64, "k=1 ")
+        put_bytes_at(mut small, 63u64, " 42 tag:ab; ")
+        put_bytes_at(mut small, 128u64, "m=99 ")
+        put_bytes_at(mut small, 240u64, " tag:z; end=7")
+        let s_view: [u8] = small.view_of()
+        check_live_stdin_parity(["[0-9]+", "N"], compile_engine("[0-9]+", "N", false, Flags {})?, s_view, 17u64, 17u64)
+        check_live_stdin_parity(["[a-z0-9]+", "W"], compile_engine("[a-z0-9]+", "W", false, Flags {})?, s_view, 17u64, 17u64)
+        check_live_stdin_parity(["([a-z]+)=([0-9]+)", "$$2:$$1"], compile_engine("([a-z]+)=([0-9]+)", "$$2:$$1", false, Flags {})?, s_view, 17u64, 17u64)
+        check_live_stdin_parity(["tag:([a-z]+);", "[$$1]"], compile_engine("tag:([a-z]+);", "[$$1]", false, Flags {})?, s_view, 17u64, 17u64)
+        check_live_stdin_parity(["(?:)tag:[a-z]+;", "T"], compile_engine("(?:)tag:[a-z]+;", "T", false, Flags {})?, s_view, 17u64, 17u64)
+
+        // Exact STREAM_CHUNK (262,144 B) and > STREAM_CHUNK (270,336 B) newline-free inputs
+        // with 64 KiB reads so `ensure_read_spare` must grow `in_buf` before EOF.
+        let chunk: u64 = 65536u64
+        let exact_n: u64 = STREAM_CHUNK
+        let over_n: u64 = STREAM_CHUNK + 8192u64
+
+        // Non-matching line-safe patterns flush unchanged at EOF.
+        let plain_exact: std.bytes.Bytes = fill_bytes(exact_n, 'a')
+        let plain_over: std.bytes.Bytes = fill_bytes(over_n, 'a')
+        let e_digits: Engine = compile_engine("[0-9]+", "NUM", false, Flags {})?
+        let e_re_miss: Engine = compile_engine("(?:)zzz+[0-9]+", "Z", false, Flags {})?
+        check_live_stdin_parity(["[0-9]+", "NUM"], e_digits, plain_exact.view_of(), chunk, 5u64)
+        check_live_stdin_parity(["[0-9]+", "NUM"], e_digits, plain_over.view_of(), chunk, 6u64)
+        check_live_stdin_parity(["(?:)zzz+[0-9]+", "Z"], e_re_miss, plain_over.view_of(), chunk, 6u64)
+
+        // Matching line-safe patterns with hits near start, chunk boundaries, STREAM_CHUNK, and EOF.
+        let hit_exact: std.bytes.Bytes = fill_bytes(exact_n, '.')
+        put_bytes_at(mut hit_exact, 0u64, "12")
+        put_bytes_at(mut hit_exact, 131070u64, "3456")
+        put_bytes_at(mut hit_exact, exact_n - 3u64, "789")
+        check_live_stdin_parity(["[0-9]+", "NUM"], e_digits, hit_exact.view_of(), chunk, 5u64)
+
+        let hit_over: std.bytes.Bytes = fill_bytes(over_n, '.')
+        put_bytes_at(mut hit_over, 0u64, "tag:first;")
+        put_bytes_at(mut hit_over, 65532u64, "tag:mid;")
+        put_bytes_at(mut hit_over, STREAM_CHUNK - 4u64, "tag:edge;")
+        put_bytes_at(mut hit_over, over_n - 9u64, "tag:last;")
+        let e_cap: Engine = compile_engine("tag:([a-z]+);", "[$$1]", false, Flags {})?
+        let e_re: Engine = compile_engine("(?:)tag:[a-z]+;", "X", false, Flags {})?
+        check_live_stdin_parity(["tag:([a-z]+);", "[$$1]"], e_cap, hit_over.view_of(), chunk, 6u64)
+        check_live_stdin_parity(["(?:)tag:[a-z]+;", "X"], e_re, hit_over.view_of(), chunk, 6u64)
+    }
+}
+
+test "stdin keeps the word after a stray byte, with -f w and -f wi" {
+    provide { std.sys.SystemFs, ChunkStdioTapeMem, ChunkStdio } {
+        for (letters, input) in [("w", b"  foo\x80foo "), ("wi", b"  FoO\x80foo ")] {
+            let (code, out, err) = run_live_stdin(["-F", "-f", letters.clone(), "foo", "bar"], input, 10)
+            assert code == 0 && err.is_empty() && ChunkStdioTape.read_calls() == 2
+            assert std.bytes.eq(out.view_of(), b"  bar\x80foo ")
+        }
+    }
+}

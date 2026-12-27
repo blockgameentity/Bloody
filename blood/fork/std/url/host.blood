@@ -1,0 +1,605 @@
+/// WHATWG URL host parsing, IPv4/IPv6 serialization, percent-encode sets, and stack-first buffer.
+namespace std;
+
+priv const URL_PE_C0: u8 = 1u8
+priv const URL_PE_FRAG: u8 = 2u8
+priv const URL_PE_QUERY: u8 = 4u8
+priv const URL_PE_SQUERY: u8 = 8u8
+priv const URL_PE_PATH: u8 = 16u8
+priv const URL_PE_USER: u8 = 32u8
+priv const URL_PE_FORBID_HOST: u8 = 64u8
+
+priv const URL_WTAIL_HI: [u8; 16] = [
+    1u8, 1u8, 2u8, 4u8, 0u8, 8u8, 16u8, 32u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8,
+]
+priv const URL_WTAIL_LO: [u8; 16] = [
+    83u8, 65u8, 67u8, 67u8, 65u8, 67u8, 65u8, 67u8, 65u8, 65u8, 65u8, 97u8, 77u8, 97u8, 79u8, 101u8,
+]
+priv const URL_WTAIL_HI32: [u8; 32] = std.bytes.repeat_lut16_to_32(URL_WTAIL_HI)
+priv const URL_WTAIL_LO32: [u8; 32] = std.bytes.repeat_lut16_to_32(URL_WTAIL_LO)
+
+priv fn build_url_pe_lut() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    let all_enc: u8 = URL_PE_C0 | URL_PE_FRAG | URL_PE_QUERY | URL_PE_SQUERY | URL_PE_PATH | URL_PE_USER
+    for i in 0..256 {
+        let b: u8 = i.to_u8()
+        let f: u8 = 0u8
+        if b <= 0x1fu8 || b >= 0x7fu8 {
+            f = all_enc
+        } else {
+            let is_q: bool = b == ' ' || b == '"' || b == '#' || b == '<' || b == '>'
+            let is_f: bool = b == ' ' || b == '"' || b == '<' || b == '>' || b == '`'
+            let is_sq: bool = is_q || b == '\''
+            let is_p: bool = is_q || b == '?' || b == '^' || b == '`' || b == '{' || b == '}'
+            let is_u: bool = is_p || b == '/' || b == ':' || b == ';' || b == '='
+                || b == '@' || b == '[' || b == '\\' || b == ']' || b == '|'
+            if is_f { f = f | URL_PE_FRAG }
+            if is_q { f = f | URL_PE_QUERY }
+            if is_sq { f = f | URL_PE_SQUERY }
+            if is_p { f = f | URL_PE_PATH }
+            if is_u { f = f | URL_PE_USER }
+        }
+        if b == 0u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == ' '
+            || b == '#' || b == '/' || b == ':' || b == '<' || b == '>'
+            || b == '?' || b == '@' || b == '[' || b == '\\' || b == ']'
+            || b == '^' || b == '|' {
+            f = f | URL_PE_FORBID_HOST
+        }
+        t[i] = f
+    }
+    t
+}
+
+priv const URL_PE_LUT: [u8; 256] = build_url_pe_lut()
+
+/// Stack-backed growable byte buffer (256 bytes inline, spilling lazily to `buf<u8>`).
+priv struct UrlBuf {
+    st: [u8; 256],
+    len: u64,
+    hp: buf<u8>,
+    is_hp: bool,
+}
+
+@inline
+priv fn ub_new() -> UrlBuf {
+    UrlBuf { st: [0u8; 256], len: 0u64, hp: std.buf.new<u8>(), is_hp: false }
+}
+
+@inline
+priv fn ub_clear(mut o: UrlBuf) {
+    o.len = 0u64
+}
+
+@inline
+priv fn ub_truncate(mut o: UrlBuf, n: u64) {
+    if n < o.len { o.len = n }
+}
+
+@inline
+priv fn ub_is_empty(o: UrlBuf) -> bool {
+    o.len == 0u64
+}
+
+@inline
+priv fn ub_byte_at(o: UrlBuf, i: u64) -> u8 {
+    if o.is_hp { o.hp.slice_u8(i, i + 1u64)[0u64] } else { o.st[i] }
+}
+
+@inline
+priv fn ub_set_byte(mut o: UrlBuf, i: u64, b: u8) {
+    if o.is_hp { o.hp.set(i, b) } else { o.st[i] = b }
+}
+
+@inline
+priv fn ub_eq(o: UrlBuf, xs: [u8]) -> bool {
+    if o.is_hp { std.bytes.eq(o.hp.slice_u8(0u64, o.len), xs) } else { std.bytes.eq(o.st[0u64..o.len], xs) }
+}
+
+@cold
+@overflow(wrap)
+priv fn ub_grow_to(mut o: UrlBuf, nl: u64) {
+    if !o.is_hp {
+        let cap: u64 = if nl > 512u64 { nl } else { 512u64 }
+        o.hp = url_buf_alloc(cap)
+        if o.len > 0u64 { o.hp.copy_from_slice(0u64, o.st, 0u64, o.len) }
+        o.is_hp = true
+    } else if nl > o.hp.len() {
+        let cap: u64 = o.hp.len()
+        if cap == 0u64 { cap = 512u64 }
+        while cap < nl {
+            if cap > 9223372036854775807u64 { cap = nl; break }
+            cap = cap * 2u64
+        }
+        grow_u8(mut o.hp, o.len, cap)
+    }
+}
+
+@inline
+priv fn ub_push(mut o: UrlBuf, xs: [u8]) {
+    let n: u64 = xs.len
+    if n == 0u64 { return }
+    let nl: u64 = percent_checked_add(o.len, n)
+    if !o.is_hp && nl <= 256u64 {
+        let _ = std.slice.copy_bytes(mut o.st[o.len..nl], xs)
+        o.len = nl
+        return
+    }
+    ub_grow_to(mut o, nl)
+    o.hp.copy_from_slice(o.len, xs, 0u64, n)
+    o.len = nl
+}
+
+@inline
+priv fn ub_push_b(mut o: UrlBuf, b: u8) {
+    if !o.is_hp && o.len < 256u64 {
+        o.st[o.len] = b
+        o.len = o.len + 1u64
+    } else {
+        let a: [u8; 1] = [b]
+        ub_push(mut o, a)
+    }
+}
+
+@inline
+priv fn ub_push_from(mut o: UrlBuf, src: UrlBuf) {
+    if src.is_hp {
+        ub_push(mut o, src.hp.slice_u8(0u64, src.len))
+    } else {
+        ub_push(mut o, src.st[0u64..src.len])
+    }
+}
+
+@inline
+priv fn ub_push_pct_byte(mut o: UrlBuf, b: u8) {
+    let hi: u8 = HEX_DIGITS[16u64 + (b >> 4u8).to_u64()]
+    let lo: u8 = HEX_DIGITS[16u64 + (b & 15u8).to_u64()]
+    let a: [u8; 3] = ['%', hi, lo]
+    ub_push(mut o, a)
+}
+
+@inline
+priv fn ub_push_encoded_byte(mut o: UrlBuf, b: u8, mask: u8) {
+    if (URL_PE_LUT[b.to_u64()] & mask) != 0u8 {
+        ub_push_pct_byte(mut o, b)
+    } else {
+        ub_push_b(mut o, b)
+    }
+}
+
+priv fn ub_push_encoded(mut o: UrlBuf, xs: [u8], mask: u8) {
+    let n: u64 = xs.len
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = xs[i]
+        if (URL_PE_LUT[b.to_u64()] & mask) != 0u8 {
+            if i > start { ub_push(mut o, xs[start..i]) }
+            ub_push_pct_byte(mut o, b)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n { ub_push(mut o, xs[start..n]) }
+}
+
+priv fn ub_push_u64(mut o: UrlBuf, x: u64) {
+    let tmp: [u8; 24] = [0u8; 24]
+    let n: u64 = std.text.write_decimal(mut tmp, 0u64, x)
+    ub_push(mut o, tmp[0u64..n])
+}
+
+@inline
+priv fn ub_finish(move o: UrlBuf) -> str {
+    let UrlBuf { st, len, hp, is_hp } = move o
+    if is_hp { text_into_str(move hp, len) } else { raw_str_view(st[0u64..len]) }
+}
+
+/// WHATWG special-scheme classification, with `Other` for non-special schemes.
+@derive(Copy, std.Eq)
+priv enum UrlSchemeKind {
+    Other,
+    Http,
+    Https,
+    File,
+    Ws,
+    Wss,
+    Ftp,
+}
+
+/// Returns the WHATWG special-scheme kind for lowercase ASCII `bs`, or `.Other`.
+@inline
+priv fn whatwg_scheme_kind(bs: [u8]) -> UrlSchemeKind {
+    let n: u64 = bs.len
+    if n == 4u64 {
+        if std.bytes.eq(bs, b"http") { return .Http }
+        if std.bytes.eq(bs, b"file") { return .File }
+    } else if n == 5u64 {
+        if std.bytes.eq(bs, b"https") { return .Https }
+    } else if n == 2u64 {
+        if std.bytes.eq(bs, b"ws") { return .Ws }
+    } else if n == 3u64 {
+        if std.bytes.eq(bs, b"wss") { return .Wss }
+        if std.bytes.eq(bs, b"ftp") { return .Ftp }
+    }
+    .Other
+}
+
+/// Returns the WHATWG default port for `kind`, or `.None` for `.File` and `.Other`.
+@inline
+priv fn whatwg_default_port(kind: UrlSchemeKind) -> Option<u16> {
+    match kind {
+        .Http | .Ws => .Some(80u16),
+        .Https | .Wss => .Some(443u16),
+        .Ftp => .Some(21u16),
+        .File | .Other => .None,
+    }
+}
+
+/// Parses a WHATWG IPv4 number (`123`, `0x1f`, `0x`, `0177`). Saturates values `>= 2^32` to
+/// `0x1_0000_0000` so overflow is caught by `whatwg_parse_ipv4` while `whatwg_ends_in_number`
+/// still returns `true` for arbitrarily long hex/decimal numbers.
+priv fn whatwg_parse_ipv4_number(bs: [u8], from: u64, to: u64) -> Option<u64> {
+    if from >= to { return .None }
+    let i: u64 = from
+    let radix: u64 = 10u64
+    if to - i >= 2u64 && bs[i] == '0' && (bs[i + 1u64] == 'x' || bs[i + 1u64] == 'X') {
+        i += 2u64
+        radix = 16u64
+    } else if to - i >= 2u64 && bs[i] == '0' {
+        i += 1u64
+        radix = 8u64
+    }
+    if i == to { return .Some(0u64) }
+    let val: u64 = 0u64
+    let overflow: bool = false
+    while i < to {
+        let d: u8 = std.enc.HEX_VALUES[bs[i].to_u64()]
+        if d.to_u64() >= radix { return .None }
+        if !overflow {
+            val = val * radix + d.to_u64()
+            if val >= 0x1_0000_0000u64 {
+                val = 0x1_0000_0000u64
+                overflow = true
+            }
+        }
+        i += 1u64
+    }
+    .Some(val)
+}
+
+/// Returns whether `bs` satisfies WHATWG "ends in a number" (URL Standard §3.5).
+priv fn whatwg_ends_in_number(bs: [u8]) -> bool {
+    let n: u64 = bs.len
+    if n == 0u64 { return false }
+    let end: u64 = n
+    if bs[end - 1u64] == '.' {
+        if end == 1u64 { return false }
+        end -= 1u64
+    }
+    let start: u64 = end
+    while start > 0u64 && bs[start - 1u64] != '.' { start -= 1u64 }
+    if start == end { return false }
+    let all_digits: bool = true
+    let i: u64 = start
+    while i < end {
+        if !std.text.is_ascii_digit(bs[i]) { all_digits = false; break }
+        i += 1u64
+    }
+    if all_digits { return true }
+    whatwg_parse_ipv4_number(bs, start, end) is .Some(_)
+}
+
+/// Parses a WHATWG IPv4 address (1–4 dot-separated decimal/octal/hex parts, optional single
+/// trailing dot) and appends its canonical dotted-decimal form to `out`.
+priv fn whatwg_parse_ipv4(bs: [u8], err_at: u64, mut out: UrlBuf) fails { std.Malformed } {
+    let n: u64 = bs.len
+    let end: u64 = n
+    if end > 0u64 && bs[end - 1u64] == '.' {
+        if end == 1u64 { fail std.Malformed { at: err_at } }
+        end -= 1u64
+    }
+    let nums: [u64; 4] = [0u64; 4]
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while true {
+        let dot: u64 = url_find1(bs, pos, end, '.')
+        if count == 4u64 { fail std.Malformed { at: err_at } }
+        let .Some(v) = whatwg_parse_ipv4_number(bs, pos, dot) else {
+            fail std.Malformed { at: err_at }
+        }
+        nums[count] = v
+        count += 1u64
+        if dot == end { break }
+        pos = dot + 1u64
+    }
+    if count == 0u64 { fail std.Malformed { at: err_at } }
+    let last_idx: u64 = count - 1u64
+    for k in 0u64..last_idx {
+        if nums[k] > 255u64 { fail std.Malformed { at: err_at } }
+    }
+    let max_last: u64 = 1u64 << ((5u64 - count) * 8u64)
+    if nums[last_idx] >= max_last { fail std.Malformed { at: err_at } }
+    let ipv4: u64 = nums[last_idx]
+    for k in 0u64..last_idx {
+        ipv4 = ipv4 | (nums[k] << ((3u64 - k) * 8u64))
+    }
+    ub_push_u64(mut out, (ipv4 >> 24u64) & 255u64)
+    ub_push_b(mut out, '.')
+    ub_push_u64(mut out, (ipv4 >> 16u64) & 255u64)
+    ub_push_b(mut out, '.')
+    ub_push_u64(mut out, (ipv4 >> 8u64) & 255u64)
+    ub_push_b(mut out, '.')
+    ub_push_u64(mut out, ipv4 & 255u64)
+}
+
+/// Parses a WHATWG IPv6 address `bs` (without surrounding `[` `]`) into 8 `u16` pieces.
+priv fn whatwg_parse_ipv6(bs: [u8], err_at: u64) -> [u16; 8] fails { std.Malformed } {
+    let n: u64 = bs.len
+    let addr: [u16; 8] = [0u16; 8]
+    let piece: u64 = 0u64
+    let compress: Option<u64> = .None
+    let i: u64 = 0u64
+    if i < n && bs[i] == ':' {
+        if i + 1u64 >= n || bs[i + 1u64] != ':' { fail std.Malformed { at: err_at } }
+        i += 2u64
+        piece += 1u64
+        compress = .Some(piece)
+    }
+    while i < n {
+        if piece == 8u64 { fail std.Malformed { at: err_at } }
+        if bs[i] == ':' {
+            if compress is .Some(_) { fail std.Malformed { at: err_at } }
+            i += 1u64
+            piece += 1u64
+            compress = .Some(piece)
+            continue
+        }
+        let val: u32 = 0u32
+        let len: u64 = 0u64
+        while i < n && len < 4u64 {
+            let d: u8 = std.enc.HEX_VALUES[bs[i].to_u64()]
+            if d >= 16u8 { break }
+            val = val * 16u32 + d.to_u32()
+            i += 1u64
+            len += 1u64
+        }
+        if i < n && bs[i] == '.' {
+            if len == 0u64 { fail std.Malformed { at: err_at } }
+            i -= len
+            if piece > 6u64 { fail std.Malformed { at: err_at } }
+            let numbers_seen: u64 = 0u64
+            while i < n {
+                let ipv4_piece: Option<u32> = .None
+                if numbers_seen > 0u64 {
+                    if bs[i] == '.' && numbers_seen < 4u64 {
+                        i += 1u64
+                    } else {
+                        fail std.Malformed { at: err_at }
+                    }
+                }
+                if i >= n || !std.text.is_ascii_digit(bs[i]) { fail std.Malformed { at: err_at } }
+                while i < n && std.text.is_ascii_digit(bs[i]) {
+                    let digit: u32 = (bs[i] - '0').to_u32()
+                    match ipv4_piece {
+                        .None => ipv4_piece = .Some(digit),
+                        .Some(0u32) => fail std.Malformed { at: err_at },
+                        .Some(cur) => {
+                            let next: u32 = cur * 10u32 + digit
+                            if next > 255u32 { fail std.Malformed { at: err_at } }
+                            ipv4_piece = .Some(next)
+                        },
+                    }
+                    i += 1u64
+                }
+                let pv: u32 = ipv4_piece ?? fail std.Malformed { at: err_at }
+                addr[piece] = (addr[piece].to_u32() * 256u32 + pv).to_u16()
+                numbers_seen += 1u64
+                if numbers_seen == 2u64 || numbers_seen == 4u64 { piece += 1u64 }
+            }
+            if numbers_seen != 4u64 { fail std.Malformed { at: err_at } }
+            break
+        } else if i < n && bs[i] == ':' {
+            i += 1u64
+            if i == n { fail std.Malformed { at: err_at } }
+        } else if i < n {
+            fail std.Malformed { at: err_at }
+        }
+        addr[piece] = val.to_u16()
+        piece += 1u64
+    }
+    match compress {
+        .Some(comp) => {
+            let swaps: u64 = piece - comp
+            piece = 7u64
+            while piece != 0u64 && swaps > 0u64 {
+                let target: u64 = comp + swaps - 1u64
+                let tmp: u16 = addr[piece]
+                addr[piece] = addr[target]
+                addr[target] = tmp
+                piece -= 1u64
+                swaps -= 1u64
+            }
+        },
+        .None => {
+            if piece != 8u64 { fail std.Malformed { at: err_at } }
+        },
+    }
+    addr
+}
+
+/// Writes the RFC 5952-canonical bracketed IPv6 literal for `addr` into `out` (at least 41 bytes)
+/// and returns the number of bytes written.
+priv fn whatwg_write_ipv6(addr: [u16; 8], mut out: [u8]) -> u64 {
+    let best_start: u64 = 8
+    let best_len: u64 = 1
+    let cur_start: u64 = 0
+    let cur_len: u64 = 0
+    for i in 0..8u64 {
+        if addr[i] == 0 {
+            if cur_len == 0 { cur_start = i }
+            cur_len += 1
+            if cur_len > best_len {
+                best_len = cur_len
+                best_start = cur_start
+            }
+        } else {
+            cur_len = 0
+        }
+    }
+    let at: u64 = 0
+    out[at] = '['
+    at += 1
+    let ignore0 = false
+    for i in 0..8u64 {
+        if ignore0 && addr[i] == 0 { continue }
+        if ignore0 { ignore0 = false }
+        if best_start == i {
+            out[at] = ':'
+            at += 1
+            if i == 0 {
+                out[at] = ':'
+                at += 1
+            }
+            ignore0 = true
+            continue
+        }
+        let v = addr[i]
+        let started = false
+        for shift_idx in 0..4u64 {
+            let sh = ((3 - shift_idx) * 4).to_u16()
+            let nib = ((v >> sh) & 15).to_u64()
+            if nib != 0 || started || shift_idx == 3 {
+                out[at] = HEX_DIGITS[nib]
+                at += 1
+                started = true
+            }
+        }
+        if i != 7 {
+            out[at] = ':'
+            at += 1
+        }
+    }
+    out[at] = ']'
+    at + 1
+}
+
+/// Serializes `addr` using the WHATWG IPv6 serializer (RFC 5952 compression, lowercase hex,
+/// no embedded IPv4 dotted-quad form) wrapped in `[` `]`.
+priv fn whatwg_serialize_ipv6(addr: [u16; 8], mut out: UrlBuf) {
+    let tmp: [u8; 42] = [0; 42]
+    let n = whatwg_write_ipv6(addr, mut tmp)
+    ub_push(mut out, tmp[0..n])
+}
+
+/// WHATWG percent-decode over `bs`: `%XX` with valid ASCII hex decodes to one byte; any other
+/// `%` stays literal.
+priv fn whatwg_percent_decode(bs: [u8], mut out: UrlBuf) {
+    let n: u64 = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '%' && n - i >= 3u64 {
+            let hi: u8 = std.enc.HEX_VALUES[bs[i + 1u64].to_u64()]
+            let lo: u8 = std.enc.HEX_VALUES[bs[i + 2u64].to_u64()]
+            if (hi | lo) < 16u8 {
+                ub_push_b(mut out, (hi << 4u8) | lo)
+                i += 3u64
+                continue
+            }
+        }
+        ub_push_b(mut out, b)
+        i += 1u64
+    }
+}
+
+/// Parses a WHATWG opaque host (non-special schemes without `[...]`) and appends to `out`.
+priv fn whatwg_parse_opaque_host(bs: [u8], err_at: u64, mut out: UrlBuf) fails { std.Malformed } {
+    for i in 0u64..bs.len {
+        if (URL_PE_LUT[bs[i].to_u64()] & URL_PE_FORBID_HOST) != 0u8 {
+            fail std.Malformed { at: err_at }
+        }
+    }
+    ub_push_encoded(mut out, bs, URL_PE_C0)
+}
+
+/// Parses a WHATWG host (`bs`, non-opaque domain/IPv4 or opaque host or `[IPv6]`) into `out`.
+priv fn whatwg_parse_host(bs: [u8], is_opaque: bool, err_at: u64, mut out: UrlBuf) fails { std.Malformed } {
+    let n: u64 = bs.len
+    if n > 0u64 && bs[0u64] == '[' {
+        if bs[n - 1u64] != ']' { fail std.Malformed { at: err_at } }
+        let addr: [u16; 8] = whatwg_parse_ipv6(bs[1u64..n - 1u64], err_at)?
+        whatwg_serialize_ipv6(addr, mut out)
+        return
+    }
+    if is_opaque {
+        whatwg_parse_opaque_host(bs, err_at, mut out)?
+        return
+    }
+    if n == 0u64 { fail std.Malformed { at: err_at } }
+    let has_pct: bool = url_find1(bs, 0u64, n, '%') < n
+    let ascii_domain: str = if has_pct {
+        let dec: UrlBuf = ub_new()
+        whatwg_percent_decode(bs, mut dec)
+        // UTF-8 decode without BOM yields U+FFFD on malformed sequences, which UTS #46 rejects.
+        let dec_str: str = whatwg_validate_utf8_buf(dec, err_at)?
+        idna_to_ascii_whatwg(dec_str) catch {
+            std.Malformed { .. } => fail std.Malformed { at: err_at },
+        }
+    } else {
+        idna_to_ascii_whatwg(raw_str_view(bs)) catch {
+            std.Malformed { .. } => fail std.Malformed { at: err_at },
+        }
+    }
+    let ab: [u8] = ascii_domain
+    if ab.len == 0u64 { fail std.Malformed { at: err_at } }
+    for i in 0u64..ab.len {
+        let c: u8 = ab[i]
+        if c == '%' || (URL_LUT[c.to_u64()] & URL_LUT_FORBID_HOST) != 0u8 || c >= 128u8 {
+            fail std.Malformed { at: err_at }
+        }
+    }
+    if whatwg_ends_in_number(ab) {
+        whatwg_parse_ipv4(ab, err_at, mut out)?
+    } else {
+        ub_push(mut out, ab)
+    }
+}
+
+/// Fast conservative filter: returns `false` when the last label cannot be a WHATWG IPv4 number.
+@inline(always)
+@overflow(wrap)
+priv fn whatwg_host_maybe_numeric(bs: [u8], from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let end: u64 = if bs[to - 1u64] == '.' { to - 1u64 } else { to }
+    if end <= from { return false }
+    let last_c: u8 = bs[end - 1u64]
+    let is_num_tail: bool = (last_c - '0') < 10u8 || ((last_c | 32u8) - 'a') < 6u8 || (last_c | 32u8) == 'x'
+    if !is_num_tail { return false }
+    let s: u64 = end - 1u64
+    while s > from && bs[s - 1u64] != '.' { s -= 1u64 }
+    (bs[s] - '0') < 10u8
+}
+
+priv fn whatwg_validate_utf8_buf(dec: UrlBuf, err_at: u64) -> str fails { std.Malformed } {
+    if dec.is_hp {
+        let ds: [u8] = dec.hp.slice_u8(0u64, dec.len)
+        std.bytes.validate_utf8(ds) catch { std.Malformed { .. } => fail std.Malformed { at: err_at } }
+        raw_str_view(ds)
+    } else {
+        let ds: [u8] = dec.st[0u64..dec.len]
+        std.bytes.validate_utf8(ds) catch { std.Malformed { .. } => fail std.Malformed { at: err_at } }
+        raw_str_view(ds)
+    }
+}
+
+priv fn whatwg_parse_host_buf(b: UrlBuf, is_opaque: bool, err_at: u64, mut out: UrlBuf) fails { std.Malformed } {
+    if b.is_hp {
+        whatwg_parse_host(b.hp.slice_u8(0u64, b.len), is_opaque, err_at, mut out)?
+    } else {
+        whatwg_parse_host(b.st[0u64..b.len], is_opaque, err_at, mut out)?
+    }
+}
+
+priv fn whatwg_scheme_kind_buf(b: UrlBuf) -> UrlSchemeKind {
+    if b.is_hp { whatwg_scheme_kind(b.hp.slice_u8(0u64, b.len)) } else { whatwg_scheme_kind(b.st[0u64..b.len]) }
+}

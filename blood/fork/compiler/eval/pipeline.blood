@@ -1,0 +1,256 @@
+/// Stage entry points for running a sealed deriver against a linked BIR module.
+namespace blood.eval
+
+priv struct DerivePrepared {
+    priv sealed: Sealed,
+    priv plan: std.meta.DerivePlan,
+    priv meta_reads: Vec<blood.Hash>,
+}
+
+/// Precompiled name-keyed adaptation plans, validated meta-host table, unstamped schema
+/// parameter field count, and eagerly lowered bytecode for one decoded deriver module, reused
+/// across VM expansions.
+///
+/// `bc` is precompiled once (the type cache via `bc_build_type_cache`, every function and const
+/// initializer via `bc_func` against the validated `run_hosts`, and the fiber/cstr scan via
+/// `fibers_for_bc_seeded`), leaving `abi_memo` unpopulated so `PreparedVmDerive` stays independent
+/// of `target_os` / `ptr_width` / run state. Each `derive_sealed_items_prepared` run clones it so
+/// concurrent `Horizon` lanes (`std.rt.shared_with_at<DecodedProgram>`) never share mutable
+/// `ByteCode`.
+pub struct PreparedVmDerive {
+    priv meta: PreparedVmMeta,
+    priv bc: ByteCode,
+}
+
+/// Prepared plans and validated host table for a decoded deriver module, without bytecode lowering.
+priv struct PreparedVmMeta {
+    priv entry: u32,
+    priv schema_plan: Option<MaPlan>,
+    priv ret_plan: Option<MaPlan>,
+    priv hosts: MetaHostTable,
+    priv param_fields: Option<u64>,
+}
+
+/// Compile VM adaptation plans, validate the meta-host table, and precompile bytecode once for a
+/// decoded deriver module so repeated VM expansions do not rebuild `MaCatalog`, re-scan module
+/// signatures, or lower functions and const initializers per run.
+///
+/// `bc` is lowered against the validated `run_hosts` (not the raw `hosts` table) and holds no
+/// per-run state: `abi_memo` stays `None`, and its caches assume this same immutable
+/// `(m, callees)`. Each run clones it before executing. One-shot callers stay lazy via
+/// `prepare_vm_meta`.
+pub fn prepare_vm_derive(m: compiler.BirModule, callees: Vec<Option<u32>>, hosts: MetaHostTable) -> PreparedVmDerive fails { Gap } {
+    let meta = prepare_vm_meta(m, callees, hosts)?
+    let bc = bc_new(m)
+    bc_build_type_cache(mut bc, m)
+    let nf = m.functions.len()
+    for i in 0..nf {
+        let _ = bc_func(mut bc, m, callees, meta.hosts, i.to_u32(), m.functions[i].function)
+    }
+    for i in 0..m.consts.len() {
+        let _ = bc_func(mut bc, m, callees, meta.hosts, (nf + i).to_u32(), m.consts[i].init_fn)
+    }
+    let _ = fibers_for_bc_seeded(m, mut bc, FIBER_SEED)
+    PreparedVmDerive { meta: move meta, bc: move bc }
+}
+
+/// Compile VM adaptation plans, validate the meta-host table, and record the unstamped schema
+/// parameter field count once for `m`, without lowering bytecode.
+priv fn prepare_vm_meta(m: compiler.BirModule, callees: Vec<Option<u32>>, hosts: MetaHostTable) -> PreparedVmMeta fails { Gap } {
+    let entry = eval_module_entry(m)?
+    let (schema_plan, ret_plan) = entry_plans_for_module(m, entry)?
+    let run_hosts = ma_prepare_hosts(m, callees, hosts, schema_plan, ret_plan)?
+    let param_fields = if schema_plan is .None { schema_param_field_count(m, entry) } else { Option<u64>.None }
+    PreparedVmMeta { entry, schema_plan, ret_plan, hosts: run_hosts, param_fields }
+}
+
+/// Run `m` with caller-cached tables and lower any plan (`Emit`, `Define`, or `Items`) into a batch.
+pub fn derive_sealed_items(w: World, move s: Sealed, m: compiler.BirModule, callees: Vec<Option<u32>>, hosts: MetaHostTable, quotes: QuoteHandles, budget: Budget) -> DerivedBatch fails { Refused, Trap, Gap } {
+    let meta = prepare_vm_meta(m, callees, hosts)?
+    if s.rules.len() != 0 { return derive_in_items_oneshot(world_with_rules(w, s.rules), move s, m, callees, move meta, quotes, budget)? }
+    derive_in_items_oneshot(w, move s, m, callees, move meta, quotes, budget)?
+}
+
+/// Like `derive_sealed_items`, reusing `prep` built once via `prepare_vm_derive` for the same
+/// `(m, callees)` (same functions, consts, and types). `prep`'s validated host table and
+/// precompiled bytecode replace any raw host table, and the bytecode is cloned per run so
+/// concurrent lanes never share mutable `ByteCode`.
+pub fn derive_sealed_items_prepared(w: World, move s: Sealed, m: compiler.BirModule, callees: Vec<Option<u32>>, prep: PreparedVmDerive, quotes: QuoteHandles, budget: Budget) -> DerivedBatch fails { Refused, Trap, Gap } {
+    if s.rules.len() != 0 { return derive_in_items_prepared(world_with_rules(w, s.rules), move s, m, callees, prep, quotes, budget)? }
+    derive_in_items_prepared(w, move s, m, callees, prep, quotes, budget)?
+}
+
+/// Field count of `m`'s entry parameter 0 struct (peeling `View`/`Mut`), or `None` when absent, non-struct, or cyclic.
+priv fn schema_param_field_count(m: compiler.BirModule, entry: u32) -> Option<u64> {
+    let .Some((_, def)) = ma_entry_schema_cand(m, entry) else { return .None }
+    let .Some(row) = compiler.struct_at(m, def) else { return .None }
+    .Some(m.structs[row.to_u64()].fields.len())
+}
+
+/// Validate `param_fields` and adapt/stamp the sealed schema argument for `m`'s entry ABI.
+priv fn derive_prepare_schema_arg(s: Sealed, schema_plan: Option<MaPlan>, param_fields: Option<u64>, mut heap: Heap) -> Val fails { Gap } {
+    let schema_def_count = s.schema.defs.len()
+    if schema_plan is .None {
+        // Unstamped positional-ABI stubs (e.g. 6-field `d.Sch` in K2 tests): keep the META_SCHEMA_FIELDS bound.
+        if param_fields is .Some(want) && want > META_SCHEMA_FIELDS {
+            fail Gap { what: "schema parameter layout mismatch: expected ${want} fields, got ${META_SCHEMA_FIELDS}" }
+        }
+    }
+    let raw_arg = schema_val(s.schema, mut heap)?
+    heap_stamp_schema_meta(mut heap, raw_arg, schema_def_count)?
+    if schema_plan is .Some(splan) {
+        let (adapted, _) = ma_apply_plan(mut heap, splan, move raw_arg)?
+        adapted
+    } else {
+        raw_arg
+    }
+}
+
+/// Adapt the raw VM return value through a drifted `ret_plan`, if any.
+priv fn derive_adapt_return(mut heap: Heap, ret_plan: Option<MaPlan>, move raw_val: Val) -> Val fails { Gap } {
+    if ret_plan is .Some(rplan) {
+        let (out, _) = ma_apply_plan(mut heap, rplan, move raw_val)?
+        out
+    } else {
+        raw_val
+    }
+}
+
+/// Run `m` from `prep`, cloning the validated host table and precompiled bytecode for this run.
+priv fn derive_run_vm_prepared(world: World, s: Sealed, m: compiler.BirModule, callees: Vec<Option<u32>>, prep: PreparedVmDerive, quotes: QuoteHandles, budget: Budget, mut heap: Heap) -> EvalAnswer fails { Trap, Gap } {
+    let arg = derive_prepare_schema_arg(s, prep.meta.schema_plan, prep.meta.param_fields, mut heap)?
+    let run_hosts = prep.meta.hosts.clone()
+    let bc = prep.bc.clone()
+    let ran = eval_run_indexed_with_bc(m, callees, prep.meta.entry, [arg], mut heap, EvalRun { budget, target_os: world.target_os, ptr_width: world.ptr_width, sealed: s.defs.clone(), quotes: quotes.clone(), hosts: move run_hosts }, move bc)?
+    heap_observe_deep(mut heap, ran.value)
+    ran
+}
+
+/// Run `m` once with lazy bytecode lowering and `meta` prepared by `prepare_vm_meta`, returning
+/// the answer and unadapted return plan so callers share argument prep and return adaptation.
+priv fn derive_run_vm_oneshot(world: World, s: Sealed, m: compiler.BirModule, callees: Vec<Option<u32>>, move meta: PreparedVmMeta, quotes: QuoteHandles, budget: Budget, mut heap: Heap) -> (EvalAnswer, Option<MaPlan>) fails { Trap, Gap } {
+    let PreparedVmMeta { entry, schema_plan, ret_plan, hosts, param_fields } = move meta
+    let arg = derive_prepare_schema_arg(s, schema_plan, param_fields, mut heap)?
+    let ran = eval_run_indexed(m, callees, entry, [arg], mut heap, EvalRun { budget, target_os: world.target_os, ptr_width: world.ptr_width, sealed: s.defs.clone(), quotes: quotes.clone(), hosts: move hosts })?
+    heap_observe_deep(mut heap, ran.value)
+    (ran, ret_plan)
+}
+
+/// Adapt a finished VM run's value through `ret_plan`, returning the adapted value with the
+/// run's reached quote lineages.
+priv fn derive_adapt_run(mut heap: Heap, move ran: EvalAnswer, ret_plan: Option<MaPlan>) -> (Val, Vec<blood.Hash>) fails { Gap } {
+    let EvalAnswer { value: ran_value, reached, .. } = move ran
+    let raw_val = std.mem.replace(mut ran_value, .Unit)
+    let val = derive_adapt_return(mut heap, ret_plan, move raw_val)?
+    (val, reached)
+}
+
+/// Run a multi-item VM derive against `world`, cloning `prep`'s precompiled bytecode for this run (callers merge any `s.rules` via `world_with_rules` first).
+priv fn derive_in_items_prepared(world: World, move s: Sealed, m: compiler.BirModule, callees: Vec<Option<u32>>, prep: PreparedVmDerive, quotes: QuoteHandles, budget: Budget) -> DerivedBatch fails { Refused, Trap, Gap } {
+    let heap = heap_new()
+    let ran = derive_run_vm_prepared(world, s, m, callees, prep, quotes, budget, mut heap)?
+    let (val, reached) = derive_adapt_run(mut heap, move ran, prep.meta.ret_plan)?
+    derive_finish_items(world, move s, val, mut heap, move reached)?
+}
+
+/// Run a multi-item VM derive against `world`, lazily lowering bytecode for one-shot callers (callers merge any `s.rules` via `world_with_rules` first).
+priv fn derive_in_items_oneshot(world: World, move s: Sealed, m: compiler.BirModule, callees: Vec<Option<u32>>, move meta: PreparedVmMeta, quotes: QuoteHandles, budget: Budget) -> DerivedBatch fails { Refused, Trap, Gap } {
+    let heap = heap_new()
+    let (ran, rp) = derive_run_vm_oneshot(world, s, m, callees, move meta, quotes, budget, mut heap)?
+    let (val, reached) = derive_adapt_run(mut heap, move ran, rp)?
+    derive_finish_items(world, move s, val, mut heap, move reached)?
+}
+
+priv fn derive_prepare(move s: Sealed, value: Val, mut heap: Heap, reached: Vec<blood.Hash>) -> DerivePrepared fails { Gap } {
+    let schema_def_count = s.schema.defs.len()
+    let all = s.defs
+    all.append_cloned(reached)
+    let sealed = Sealed {
+        schema: s.schema, defs: all, trait_: s.trait_, target: s.target, deriver: s.deriver, on_fn: s.on_fn,
+        label: s.label, rules: s.rules, params: s.params,
+    }
+    let plan = plan_of(value, heap)?
+    if plan_emits_trait_params(sealed, plan) && sealed.schema.trait_def.id < schema_def_count {
+        heap_observe_meta(mut heap, (sealed.schema.trait_def.id + 1).to_u32())
+    }
+    if plan is .Items { items, .. } {
+        for item in items {
+            match item {
+                .Impl { trait_def, fns, .. } => {
+                    if trait_def.id < schema_def_count && trait_def.id != sealed.schema.trait_def.id
+                        && plan_fns_emit_trait_params(sealed, trait_def, fns)
+                    {
+                        heap_observe_meta(mut heap, (trait_def.id + 1).to_u32())
+                    }
+                }
+                .Layer { target, ops, .. } => {
+                    let svc_def = target ?? sealed.schema.target
+                    if svc_def.id < schema_def_count && plan_fns_emit_service_params(sealed, svc_def, ops) {
+                        heap_observe_meta(mut heap, (svc_def.id + 1).to_u32())
+                    }
+                }
+                .Fn | .Type | .Struct | .Const => ()
+            }
+        }
+    }
+    let meta_reads = heap_take_meta_owners(heap, sealed.defs)
+    DerivePrepared { sealed, plan, meta_reads }
+}
+
+priv fn derive_kind_of(k: blood.OutKind) -> DeriverKind {
+    match k {
+        .Impl => .Impl
+        .Fn => .Fn
+        .Layer => .LayerOp
+        .Enum => .Enum
+        .Struct => .Struct
+        .Const => .Const
+    }
+}
+
+/// Generate the derived item batch from a finished VM run value, supporting `Emit` (impl),
+/// `Define` (fn), and `Items` (multiple `Impl`/`Fn`/`Layer`/`Type`/`Struct`/`Const` items).
+/// Appends `reached` quotes to the seal, reads the plan from `value`, and records trait or
+/// service metadata when emitted operations carry parameters (or copy stored parameter names
+/// for world-loaded traits/services); `heap` must already have observed every metadata owner
+/// the run read.
+pub fn derive_finish_items(world: World, move s: Sealed, value: Val, mut heap: Heap, move reached: Vec<blood.Hash>) -> DerivedBatch fails { Refused, Gap } {
+    let prep = derive_prepare(move s, value, mut heap, reached)?
+    let sealed = prep.sealed
+    let is_items = prep.plan is .Items
+    try {
+        let extra_meta: Vec<blood.Hash> = []
+        let built = generate_items_with_meta(world, sealed, move prep.plan, mut extra_meta)?
+        let meta_reads = prep.meta_reads
+        if extra_meta.len() > 0 {
+            let seen = Set.new()
+            for h in meta_reads { let _ = seen.insert(h) }
+            for h in extra_meta {
+                if seen.insert(h) { meta_reads.push(h) }
+            }
+        }
+        if meta_reads.len() > 1 {
+            meta_reads = sort_hashes_canon(meta_reads)
+        }
+        let items: Vec<DerivedItem> = Vec.with_capacity(built.len())
+        for item in mut built {
+            let item_kind = item.kind
+            let item_hash = item.hash
+            items.push(DerivedItem {
+                out_kind: item_kind,
+                name: std.mem.replace(mut item.name, ""),
+                derived: Derived {
+                    kind: if is_items { derive_kind_of(item_kind) } else { .Impl },
+                    hash: item_hash,
+                    def: std.mem.replace(mut item.done.written.def, blood.codec.empty_def()),
+                    bytes: std.mem.replace(mut item.done.bytes, []),
+                    names: std.mem.replace(mut item.done.written.names, []),
+                },
+            })
+        }
+        DerivedBatch { items, reached, meta_reads }
+    } catch {
+        Gap { what } => fail Gap { what: "generator ${eval_alias(world, sealed.deriver) ?? hash_hex(sealed.deriver)}: $what" }
+        Refused { field, reason } => fail Refused { field, reason }
+    }
+}

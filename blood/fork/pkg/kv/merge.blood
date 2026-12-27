@@ -1,0 +1,1194 @@
+/// K-way internal-key merge over `MemIter` + raw `TableIter`s, shared by `compact` and `scan`.
+namespace kv
+
+@derive(std.Eq, Copy)
+priv enum ScanBounds { All, From, To, Range }
+
+@inline priv fn bounds_has_lo(b: ScanBounds) -> bool {
+    (b is ScanBounds.From) || (b is ScanBounds.Range)
+}
+@inline priv fn bounds_has_hi(b: ScanBounds) -> bool {
+    (b is ScanBounds.To) || (b is ScanBounds.Range)
+}
+
+priv fn scan_bounds_of(lo: [u8], hi: [u8]) -> ScanBounds {
+    if lo.len > 0u64 && hi.len > 0u64 { ScanBounds.Range }
+    else if lo.len > 0u64 { ScanBounds.From }
+    else if hi.len > 0u64 { ScanBounds.To }
+    else { ScanBounds.All }
+}
+
+priv struct SstCursor { pub table_slot: u64, pub it: TableIter }
+
+/// Stateful MVCC filter used during compaction: keeps all versions `> oldest_snap`, the newest
+/// version `<= oldest_snap`, and drops bottom-level tombstones at/below `oldest_snap`.
+priv struct MvccFilter {
+    priv oldest_snap: u64,
+    priv is_bottom: bool,
+    priv has_key: bool,
+    priv seen_le_snap: bool,
+    priv last_key: std.bytes.Bytes,
+}
+
+priv fn mvcc_filter_new(oldest_snap: u64, is_bottom: bool) -> MvccFilter {
+    MvccFilter {
+        oldest_snap, is_bottom, has_key: false, seen_le_snap: false,
+        last_key: std.bytes.Bytes.with_capacity(64u64),
+    }
+}
+
+/// Returns `(keep, same_user_key_as_prev)` for `(user_key, seq, kind)`.
+priv fn mvcc_filter_keep_info(mut f: MvccFilter, user_key: [u8], seq: u64, kind: ValueKind) -> (bool, bool) {
+    let same: bool = f.has_key && std.bytes.eq(f.last_key.view_of(), user_key)
+    if !same {
+        assign_bytes(mut f.last_key, user_key)
+        f.has_key = true
+        f.seen_le_snap = false
+    }
+    if seq > f.oldest_snap { return (true, same) }
+    if f.seen_le_snap { return (false, same) }
+    f.seen_le_snap = true
+    if f.is_bottom && (kind is ValueKind.Delete) { return (false, same) }
+    (true, same)
+}
+
+/// Picks the cursor index in `cursors` with smallest `(user_key ASC, seq DESC)`, or `cursors.len`.
+priv fn pick_min_sst_cursor(cursors: [SstCursor]) -> u64 {
+    if cursors.len == 1u64 {
+        return if cursors[0u64].it.valid() { 0u64 } else { 1u64 }
+    }
+    let best: u64 = cursors.len
+    let best_be: u64 = 0u64
+    let best_seq: u64 = 0u64
+    for i: u64 in 0u64..cursors.len {
+        if !cursors[i].it.valid() { continue }
+        let cbe: u64 = cursors[i].it.prefix_be()
+        let cseq: u64 = cursors[i].it.seq()
+        let better: bool = if best >= cursors.len { true }
+            else if cbe < best_be { true }
+            else if cbe > best_be { false }
+            else {
+                let ord: std.Ordering = std.bytes.cmp(cursors[i].it.key_view(), cursors[best].it.key_view())
+                (ord is std.Ordering.Less) || ((ord is std.Ordering.Equal) && cseq > best_seq)
+            }
+        if better { best = i; best_be = cbe; best_seq = cseq }
+    }
+    best
+}
+
+/// Finds index of `table_id` in `tables`, failing `Error.Corrupt` if absent.
+@inline
+priv fn find_table_slot(tables: [OpenTable], table_id: u32) -> u64 fails { Error } {
+    for i: u64 in 0u64..tables.len { if tables[i].id == table_id { return i } }
+    fail Error.Corrupt
+}
+
+priv const KV_INDEX_MIN: u64 = 16u64
+priv const KV_INDEX_LAZY_HITS: u64 = 8u64
+
+/// Builds an `id -> slot` map when `len >= KV_INDEX_MIN`, keeping the first index for duplicate
+/// IDs. Returns an empty map below threshold (zero allocs).
+@inline
+priv fn build_slot_index(len: u64, id_at: |u64| -> u32) -> std.Map<u32, u64> {
+    let idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    if len < KV_INDEX_MIN { return idx }
+    idx = std.Map.with_capacity<u32, u64>(len)
+    for i: u64 in 0u64..len {
+        let id: u32 = id_at(i)
+        if !idx.contains(id) { idx.insert(id, i) }
+    }
+    idx
+}
+
+/// Builds a `table_id -> slot` map when `tables.len >= KV_INDEX_MIN`, keeping the first index for
+/// duplicate IDs to match [[find_table_slot]]. Returns an empty map below threshold (zero allocs).
+priv fn build_table_slot_index(tables: [OpenTable]) -> std.Map<u32, u64> {
+    build_slot_index(tables.len, |i: u64| -> u32 { tables[i].id })
+}
+
+@inline
+priv fn lookup_table_slot(tables: [OpenTable], idx: std.Map<u32, u64>, table_id: u32) -> u64 fails { Error } {
+    if !idx.is_empty() {
+        if idx.get_cloned(table_id) is .Some(slot) {
+            if slot < tables.len && tables[slot].id == table_id { return slot }
+        }
+        fail Error.Corrupt
+    }
+    find_table_slot(tables, table_id)?
+}
+
+@inline
+priv fn lookup_table_slot_lazy(tables: [OpenTable], mut idx: std.Map<u32, u64>, mut hits: u64, table_id: u32) -> u64 fails { Error } {
+    hits += 1u64
+    if hits == KV_INDEX_LAZY_HITS { idx = build_table_slot_index(tables) }
+    lookup_table_slot(tables, idx, table_id)?
+}
+
+/// Builds a hash set of `ids` when `ids.len >= KV_INDEX_MIN`, or an empty set below threshold.
+priv fn build_id_set(ids: [u32]) -> std.Set<u32> {
+    let out: std.Set<u32> = std.Set.new<u32>()
+    if ids.len < KV_INDEX_MIN { return out }
+    out = std.Set.with_capacity<u32>(ids.len)
+    for i: u64 in 0u64..ids.len { let _ = out.insert(ids[i]) }
+    out
+}
+
+@inline
+priv fn id_in_set_or_slice(set: std.Set<u32>, ids: [u32], target: u32) -> bool {
+    if !set.is_empty() { set.contains(target) } else { id_in_slice(ids, target) }
+}
+
+@inline(always)
+priv fn scan_intersects(f: SstFileMeta, lo: [u8], hi: [u8], has_lo: bool, has_hi: bool) -> bool {
+    if has_lo && (std.bytes.cmp(f.max_key.view_of(), lo) is std.Ordering.Less) { return false }
+    !has_hi || (std.bytes.cmp(f.min_key.view_of(), hi) is std.Ordering.Less)
+}
+
+@derive(Copy)
+priv enum TableScan { One { slot: u64 }, Ordered, Merge }
+
+/// The prefix interval ends just above its last non-0xff byte. With no such byte the
+/// interval is unbounded above: every key >= the all-0xff prefix necessarily starts with it.
+priv fn prefix_upper(prefix: [u8]) -> std.bytes.Bytes {
+    let i = prefix.len
+    while i > 0u64 && prefix[i - 1u64] == 255u8 { i -= 1u64 }
+    let out = std.bytes.Bytes.with_capacity(i)
+    if i > 0u64 {
+        out.push_bytes(prefix[0u64..i - 1u64])
+        out.push_byte(prefix[i - 1u64] + 1u8)
+    }
+    out
+}
+
+/// Builds raw `SstCursor`s for every table overlapping `[lo, hi)` according to `bounds`.
+priv fn open_scan_cursors(
+    st: ManifestState, tables: [OpenTable], lo: [u8], hi: [u8], bounds: ScanBounds,
+) -> Vec<SstCursor> needs { std.sys.Fs } fails { Error } {
+    let has_lo: bool = bounds_has_lo(bounds)
+    let has_hi: bool = bounds_has_hi(bounds)
+    let out: Vec<SstCursor> = Vec.new<SstCursor>()
+    if st.levels.len() < NUM_LEVELS { fail Error.Corrupt }
+    let slot_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    let hits: u64 = 0u64
+    for l: u64 in 0u64..NUM_LEVELS {
+        let row_len: u64 = st.levels[l].len()
+        if row_len == 0u64 { continue }
+        for i: u64 in 0u64..row_len {
+            if !scan_intersects(st.levels[l][i], lo, hi, has_lo, has_hi) { continue }
+            let slot: u64 = lookup_table_slot_lazy(tables, mut slot_idx, mut hits, st.levels[l][i].id)?
+            let it: TableIter = TableIter.new_raw()
+            if has_lo { table_iter_seek_parts(mut it, tables[slot].backing, tables[slot].meta, lo)? }
+            else { table_iter_seek_first_parts(mut it, tables[slot].backing, tables[slot].meta)? }
+            if it.valid() { out.push(SstCursor { table_slot: slot, it }) }
+        }
+    }
+    out
+}
+
+priv fn mem_before_sst(mem: MemTable, mem_it: MemIter, cursors: [SstCursor], sst_best: u64) -> bool {
+    if !mem_it.valid() { return false }
+    if sst_best >= cursors.len { return true }
+    let mbe: u64 = mem_it.prefix_be()
+    let sbe: u64 = cursors[sst_best].it.prefix_be()
+    if mbe < sbe { return true }
+    if mbe > sbe { return false }
+    let ord: std.Ordering = std.bytes.cmp(mem.iter_key(mem_it), cursors[sst_best].it.key_view())
+    (ord is std.Ordering.Less) || ((ord is std.Ordering.Equal) && mem_it.seq() > cursors[sst_best].it.seq())
+}
+
+/// Forward live-key merging iterator across `MemTable` + `L0..L4` + WiscKey blobs.
+priv struct MergeIter {
+    priv mem_it: MemIter,
+    priv cursors: Vec<SstCursor>,
+    priv heap: Vec<u64>,
+    priv last_key: std.bytes.Bytes,
+    priv has_last: bool,
+    priv cur_key: std.bytes.Bytes,
+    priv cur_val: std.bytes.Bytes,
+    priv blob_scratch: std.bytes.Bytes,
+    priv hi_buf: std.bytes.Bytes,
+    priv has_hi: bool,
+    priv snap_seq: u64,
+    priv valid: bool,
+    priv has_pending_sst: bool,
+    priv pending_sst: u64,
+    priv defer_advance: bool,
+}
+
+@inline priv fn merge_iter_valid(it: MergeIter) -> bool { it.valid }
+@inline priv fn merge_iter_key_view(it: MergeIter) -> [u8] { it.cur_key.view_of() }
+@inline priv fn merge_iter_val_view(it: MergeIter) -> [u8] { it.cur_val.view_of() }
+
+priv fn merge_iter_open(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], blobs: [OpenBlob],
+    lo: [u8], hi: [u8], bounds: ScanBounds, snap_seq: u64,
+) -> MergeIter needs { std.sys.Fs } fails { Error } {
+    merge_iter_open_mode(mem, st, tables, blobs, lo, hi, bounds, snap_seq, false)?
+}
+
+priv fn merge_iter_open_mode(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], blobs: [OpenBlob],
+    lo: [u8], hi: [u8], bounds: ScanBounds, snap_seq: u64, defer_advance: bool,
+) -> MergeIter needs { std.sys.Fs } fails { Error } {
+    let has_lo: bool = bounds_has_lo(bounds)
+    let has_hi: bool = bounds_has_hi(bounds)
+    let mem_it: MemIter = MemIter.new()
+    if !mem.is_empty() {
+        if has_lo { mem_it.seek(mem, lo)? } else { mem_it.seek_first(mem)? }
+    }
+    let cursors: Vec<SstCursor> = open_scan_cursors(st, tables, lo, hi, bounds)?
+    let heap: Vec<u64> = if cursors.len() > SST_HEAP_MAX_LINEAR {
+        sst_heap_build(cursors.view_of())
+    } else {
+        Vec.new<u64>()
+    }
+    let hi_buf: std.bytes.Bytes = if has_hi { std.bytes.Bytes.with_capacity(hi.len) } else { std.bytes.Bytes.new() }
+    if has_hi { assign_bytes(mut hi_buf, hi) }
+    let m: MergeIter = MergeIter {
+        mem_it, cursors, heap,
+        last_key: std.bytes.Bytes.with_capacity(64u64), has_last: false,
+        cur_key: std.bytes.Bytes.with_capacity(64u64),
+        cur_val: std.bytes.Bytes.with_capacity(128u64),
+        blob_scratch: std.bytes.Bytes.new(),
+        hi_buf, has_hi, snap_seq, valid: false,
+        has_pending_sst: false, pending_sst: 0u64, defer_advance,
+    }
+    merge_iter_step(mut m, mem, tables, blobs)?
+    m
+}
+
+/// What one decoded internal entry means for the live view.
+@derive(std.Eq, Copy)
+priv enum StepOutcome { Stop, Skip, Emit }
+
+/// Classifies a decoded row before its cursor moves, and records the row's user key as the newest
+/// live key when it will be emitted. Out-of-range stops the scan; an entry the snapshot cannot see,
+/// or one shadowed by a newer live key, is skipped; a tombstone is skipped after claiming its key.
+priv fn MergeIter.classify(mut m: MergeIter, seq: u64, kind: ValueKind) -> StepOutcome {
+    if m.has_hi && (!(std.bytes.cmp(m.cur_key.view_of(), m.hi_buf.view_of()) is std.Ordering.Less)) {
+        return StepOutcome.Stop
+    }
+    if seq > m.snap_seq { return StepOutcome.Skip }
+    if m.has_last && std.bytes.eq(m.last_key.view_of(), m.cur_key.view_of()) { return StepOutcome.Skip }
+    assign_bytes(mut m.last_key, m.cur_key.view_of())
+    m.has_last = true
+    if kind is ValueKind.Delete { StepOutcome.Skip } else { StepOutcome.Emit }
+}
+
+/// Advances cursor `idx` and refreshes the heap root; caller ensures `idx == m.heap[0u64]` when `use_heap` is true.
+priv fn MergeIter.advance_sst(mut m: MergeIter, tables: [OpenTable], idx: u64, use_heap: bool) needs { std.sys.Fs } fails { Error } {
+    let slot: u64 = m.cursors[idx].table_slot
+    let err: Option<Error> = try {
+        table_iter_next_parts(mut m.cursors[idx].it, tables[slot].backing, tables[slot].meta)?
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    if use_heap { sst_heap_refresh_root(mut m.heap, m.cursors.view_of()) }
+    if err is .Some(e) { fail e }
+}
+
+/// Advances to the next visible live entry, resolving WiscKey `BlobRef`s into `cur_val`. An SST
+/// entry's value is copied only once the row is known to be emitted, so a shadowed or
+/// snapshot-invisible row costs a key copy and nothing more.
+priv fn merge_iter_step(mut m: MergeIter, mem: MemTable, tables: [OpenTable], blobs: [OpenBlob]) needs { std.sys.Fs } fails { Error } {
+    let idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    let hits: u64 = 0u64
+    m.step_lazy_blobs(mem, tables, blobs, mut idx, mut hits)?
+}
+
+priv fn MergeIter.step_lazy_blobs(mut m: MergeIter, mem: MemTable, tables: [OpenTable], blobs: [OpenBlob], mut blob_idx: std.Map<u32, u64>, mut blob_hits: u64) needs { std.sys.Fs } fails { Error } {
+    m.valid = false
+    let n_cursors: u64 = m.cursors.len()
+    let use_heap: bool = n_cursors > SST_HEAP_MAX_LINEAR
+    if m.has_pending_sst {
+        m.has_pending_sst = false
+        m.advance_sst(tables, m.pending_sst, use_heap)?
+    }
+    loop {
+        let sst_best: u64 = if use_heap {
+            if m.heap.len() == 0u64 { n_cursors } else { m.heap[0u64] }
+        } else {
+            pick_min_sst_cursor(m.cursors.view_of())
+        }
+        let take_mem: bool = mem_before_sst(mem, m.mem_it, m.cursors.view_of(), sst_best)
+        if !take_mem && sst_best >= n_cursors { m.valid = false; return }
+        let from_sst: bool = !take_mem
+        let seq: u64 = 0u64
+        let kind: ValueKind = ValueKind.Put
+        if take_mem {
+            { assign_bytes(mut m.cur_key, mem.iter_key(m.mem_it)); assign_bytes(mut m.cur_val, mem.iter_val(m.mem_it)) }
+            seq = m.mem_it.seq(); kind = m.mem_it.kind(); m.mem_it.next(mem)?
+        } else {
+            assign_bytes(mut m.cur_key, m.cursors[sst_best].it.key_view())
+            seq = m.cursors[sst_best].it.seq(); kind = m.cursors[sst_best].it.kind()
+        }
+        let outcome: StepOutcome = m.classify(seq, kind)
+        if outcome is StepOutcome.Stop { m.valid = false; return }
+        if from_sst {
+            if outcome is StepOutcome.Emit {
+                assign_bytes(mut m.cur_val, m.cursors[sst_best].it.val_view())
+                if m.defer_advance {
+                    m.has_pending_sst = true
+                    m.pending_sst = sst_best
+                } else {
+                    m.advance_sst(tables, sst_best, use_heap)?
+                }
+            } else {
+                m.advance_sst(tables, sst_best, use_heap)?
+                continue
+            }
+        } else if outcome is StepOutcome.Skip {
+            continue
+        }
+        if kind is ValueKind.BlobRef {
+            let ptr: BlobPtr = BlobPtr.decode(m.cur_val.view_of())?
+            resolve_blob_into_lazy(blobs, mut blob_idx, mut blob_hits, ptr, mut m.blob_scratch, mut m.cur_val)?
+        }
+        m.valid = true
+        return
+    }
+}
+
+/// Fast single-SST collector: bypasses `MergeIter` intermediate key/value copies directly into `Entry`.
+priv fn single_sst_collect(
+    t: OpenTable, blobs: [OpenBlob], lo: [u8], hi: [u8],
+    has_lo: bool, has_hi: bool, snap_seq: u64,
+) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Entry> = Vec.with_capacity<Entry>(32u64)
+    let it: TableIter = TableIter.new(snap_seq)
+    if has_lo { table_iter_seek_parts(mut it, t.backing, t.meta, lo)? }
+    else { table_iter_seek_first_parts(mut it, t.backing, t.meta)? }
+    let bscratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let blob_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    let blob_hits: u64 = 0u64
+    while it.valid() {
+        if has_hi && !(std.bytes.cmp(it.key_view(), hi) is std.Ordering.Less) { break }
+        if it.kind() is ValueKind.BlobRef {
+            let ptr: BlobPtr = it.blob_ptr()?
+            let vbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+            resolve_blob_into_lazy(blobs, mut blob_idx, mut blob_hits, ptr, mut bscratch, mut vbuf)?
+            let key: Vec<u8> = owned_vec(it.key_view())
+            out.push(Entry { key, value: Vec<u8> { items: std.bytes.Bytes.into_buf(move vbuf) } })
+        } else {
+            out.push(Entry { key: owned_vec(it.key_view()), value: owned_vec(it.val_view()) })
+        }
+        table_iter_next_parts(mut it, t.backing, t.meta)?
+    }
+    out
+}
+
+/// Collects all live entries in `[lo, hi)` visible at `snap_seq`.
+priv fn merge_scan_vec(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], blobs: [OpenBlob],
+    lo: [u8], hi: [u8], bounds: ScanBounds, snap_seq: u64,
+) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    let has_lo: bool = bounds_has_lo(bounds)
+    let has_hi: bool = bounds_has_hi(bounds)
+    if mem.is_empty() {
+        let empty: std.Map<u32, u64> = std.Map.new<u32, u64>()
+        if table_scan_slots(st, tables, empty, lo, hi, has_lo, has_hi)? is TableScan.One { slot } {
+            return single_sst_collect(tables[slot], blobs, lo, hi, has_lo, has_hi, snap_seq)?
+        }
+    }
+    let out: Vec<Entry> = Vec.with_capacity<Entry>(16u64)
+    let it: MergeIter = merge_iter_open(mem, st, tables, blobs, lo, hi, bounds, snap_seq)?
+    let blob_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    let blob_hits: u64 = 0u64
+    while merge_iter_valid(it) {
+        out.push(Entry { key: owned_vec(merge_iter_key_view(it)), value: owned_vec(merge_iter_val_view(it)) })
+        it.step_lazy_blobs(mem, tables, blobs, mut blob_idx, mut blob_hits)?
+    }
+    out
+}
+
+/// Collects all live entries starting with `prefix` visible at `snap_seq`.
+priv fn merge_prefix_vec(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], blobs: [OpenBlob],
+    prefix: [u8], snap_seq: u64,
+) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    let hi: std.bytes.Bytes = prefix_upper(prefix)
+    let bounds: ScanBounds = scan_bounds_of(prefix, hi.view_of())
+    merge_scan_vec(mem, st, tables, blobs, prefix, hi.view_of(), bounds, snap_seq)?
+}
+
+/// Tight `Put`-only loop for a fixed-width, duplicate-free, all-visible block slice.
+/// Returns the number of consecutive `Put` rows emitted starting at `0` (`< n` on a non-`Put`
+/// record or malformed slice), keeping `blobs`, `Bytes` scratch, and `Error` off the loop frame.
+@overflow(wrap)
+priv fn scan_fixed_put_run(
+    tags: [u8], recs: [u8], n: u64, cpfx: u64, klen: u64, tlen: u64, vlen: u64, stride: u64,
+    mut stack_key: [u8], each: |[u8], [u8]| -> (),
+) -> u64
+    requires cpfx <= stack_key.len
+    requires 4u64 <= stack_key.len - cpfx
+    requires cpfx <= klen
+    requires klen <= stack_key.len
+    requires 8u64 <= stride
+    requires tlen <= stride - 8u64
+    requires vlen == stride - 8u64 - tlen
+{
+    if n == 0u64 || tags.len < (n << 2u64) || stack_key.len < cpfx + 4u64 || stack_key.len < klen {
+        return 0u64
+    }
+    let val_delta: u64 = 8u64 + tlen
+    if stride != val_delta + vlen { return 0u64 }
+    let rt: [u8] = tags
+    let rr: [u8] = recs
+    let i: u64 = 0u64
+    if tlen == 0u64 {
+        while i < n && rr.len >= stride && rt.len >= 4u64 {
+            let tag: u32 = std.bytes.load_u32_le(rt, 0u64)
+            std.bytes.store_u32_le_slice(mut stack_key, cpfx, tag.swap_bytes())
+            if rr[0u64] != value_kind_to_byte(ValueKind.Put) { return i }
+            each(stack_key[0u64..klen], rr[8u64..stride])
+            rt = rt[4u64..rt.len]
+            rr = rr[stride..rr.len]
+            i = i + 1u64
+        }
+        return i
+    }
+    let tail_dst: u64 = cpfx + 4u64
+    if tail_dst > klen { return 0u64 }
+    while i < n && rr.len >= stride && rt.len >= 4u64 {
+        let tag: u32 = std.bytes.load_u32_le(rt, 0u64)
+        std.bytes.store_u32_le_slice(mut stack_key, cpfx, tag.swap_bytes())
+        kv_copy_bytes(mut stack_key[tail_dst..klen], rr[8u64..val_delta])
+        if rr[0u64] != value_kind_to_byte(ValueKind.Put) { return i }
+        each(stack_key[0u64..klen], rr[val_delta..stride])
+        rt = rt[4u64..rt.len]
+        rr = rr[stride..rr.len]
+        i = i + 1u64
+    }
+    i
+}
+
+@cold
+@overflow(wrap)
+priv fn scan_fixed_rare_tail(
+    payload: [u8], bv: BlockView, start_i: u64, end_i: u64, blobs: [OpenBlob],
+    mut blob_idx: std.Map<u32, u64>, mut blob_hits: u64,
+    mut stack_key: [u8], mut out_bytes: u64, each: |[u8], [u8]| -> (),
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let cpfx: u64 = bv.common_len
+    let klen: u64 = cpfx + bv.fixed_krem
+    let tlen: u64 = bv.fixed_tail
+    let vlen: u64 = bv.fixed_vlen
+    let stride: u64 = bv.fixed_stride
+    let tail_dst: u64 = cpfx + 4u64
+    let val_delta: u64 = 8u64 + tlen
+    let bscratch = std.bytes.Bytes.new()
+    let bval = std.bytes.Bytes.new()
+    let rows: u64 = 0u64
+    let bytes: u64 = 0u64
+    let i: u64 = start_i
+    while i < end_i {
+        let tag: u32 = std.bytes.load_u32_le(payload, bv.tags_off + (i << 2u64))
+        std.bytes.store_u32_le_slice(mut stack_key, cpfx, tag.swap_bytes())
+        let ro: u64 = bv.recs_off + i * stride
+        if tlen > 0u64 {
+            kv_copy_bytes(mut stack_key[tail_dst..klen], payload[ro + 8u64..ro + val_delta])
+        }
+        let kb: u8 = payload[ro]
+        let vo: u64 = ro + val_delta
+        if kb == value_kind_to_byte(ValueKind.Put) {
+            rows = rows + 1u64
+            bytes = bytes + klen + vlen
+            each(stack_key[0u64..klen], payload[vo..vo + vlen])
+        } else if kb == value_kind_to_byte(ValueKind.BlobRef) {
+            resolve_blob_into_lazy(blobs, mut blob_idx, mut blob_hits, BlobPtr.decode(payload[vo..vo + vlen])?, mut bscratch, mut bval)?
+            let bview: [u8] = bval.view_of()
+            rows = rows + 1u64
+            bytes = bytes + klen + bview.len
+            each(stack_key[0u64..klen], bview)
+        } else if kb != value_kind_to_byte(ValueKind.Delete) {
+            fail Error.Corrupt
+        }
+        i = i + 1u64
+    }
+    out_bytes = out_bytes + bytes
+    rows
+}
+
+/// Returns emitted row count in registers and adds emitted bytes to `out_bytes`, avoiding the
+/// unaligned 24-byte `Result<(u64, u64), Error>` `sret` copy stall on every block return.
+@overflow(wrap)
+priv fn scan_fixed_block_with_buf(
+    payload: [u8], bv: BlockView, start_i: u64, end_i: u64, blobs: [OpenBlob],
+    mut blob_idx: std.Map<u32, u64>, mut blob_hits: u64,
+    mut stack_key: [u8], mut out_bytes: u64, each: |[u8], [u8]| -> (),
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let cpfx: u64 = bv.common_len
+    let klen: u64 = cpfx + bv.fixed_krem
+    if cpfx > 0u64 {
+        kv_copy_bytes(mut stack_key[0u64..cpfx], payload[BLK_HDR_LEN..BLK_HDR_LEN + cpfx])
+    }
+    let n: u64 = end_i - start_i
+    let tlen: u64 = bv.fixed_tail
+    let vlen: u64 = bv.fixed_vlen
+    let stride: u64 = bv.fixed_stride
+    let tag_start: u64 = bv.tags_off + (start_i << 2u64)
+    let rec_start: u64 = bv.recs_off + start_i * stride
+    let done: u64 = scan_fixed_put_run(
+        payload[tag_start..tag_start + (n << 2u64)],
+        payload[rec_start..rec_start + n * stride],
+        n, cpfx, klen, tlen, vlen, stride,
+        mut stack_key, each,
+    )
+    out_bytes = out_bytes + done * (klen + vlen)
+    if done == n { return done }
+    done + scan_fixed_rare_tail(payload, bv, start_i + done, end_i, blobs, mut blob_idx, mut blob_hits, mut stack_key, mut out_bytes, each)?
+}
+
+/// Separate 260-byte stack frame for fixed-width blocks with `24 < klen <= 256`; marked `@cold`
+/// to prevent its AVX2 `ymm` zero-init from inlining into `single_sst_each_table`.
+@cold
+@overflow(wrap)
+priv fn scan_fixed_block_wide(
+    payload: [u8], bv: BlockView, start_i: u64, end_i: u64, blobs: [OpenBlob],
+    mut blob_idx: std.Map<u32, u64>, mut blob_hits: u64,
+    mut out_bytes: u64, each: |[u8], [u8]| -> (),
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let sk: [u8; 260] = [0u8; 260]
+    scan_fixed_block_with_buf(payload, bv, start_i, end_i, blobs, mut blob_idx, mut blob_hits, mut sk, mut out_bytes, each)?
+}
+
+/// Zero-allocation `Put`-only scan for a variable-width, duplicate-free, all-visible block whose
+/// keys fit in 256 bytes. Kept `@cold` (noinline) so its 260-byte zero-init does not pollute
+/// `single_sst_each_table` with `ymm`/`vzeroupper`. Tracks running `r_start` directly instead of
+/// calling `block_entry_at` and `block_write_suffix` (`Bytes.push_u32_le`/`push_bytes`) per row.
+@cold
+@overflow(wrap)
+priv fn scan_var_put_run(
+    payload: [u8], bv: BlockView, start_i: u64, end_i: u64, mut out_bytes: u64, each: |[u8], [u8]| -> (),
+) -> u64 fails { Error } {
+    if bv.common_len > 256u64 { return 0u64 }
+    let sk: [u8; 260] = [0u8; 260]
+    scan_var_put_run_buf(payload, bv, start_i, end_i, mut sk, mut out_bytes, each)?
+}
+
+@overflow(wrap)
+priv fn scan_var_put_run_buf(
+    payload: [u8], bv: BlockView, start_i: u64, end_i: u64, mut sk: [u8],
+    mut out_bytes: u64, each: |[u8], [u8]| -> (),
+) -> u64 fails { Error }
+    requires sk.len >= 260u64
+    requires bv.common_len <= 256u64
+    requires BLK_HDR_LEN <= payload.len
+    requires bv.common_len <= payload.len - BLK_HDR_LEN
+    requires bv.tags_off <= payload.len
+    requires end_i <= (payload.len - bv.tags_off) >> 2u64
+    requires bv.recs_off <= payload.len
+    requires bv.recs_len <= payload.len - bv.recs_off
+    requires start_i <= end_i
+{
+    let tags: [u8] = payload[bv.tags_off..payload.len]
+    let recs: [u8] = payload[bv.recs_off..bv.recs_off + bv.recs_len]
+    let cpfx: u64 = bv.common_len
+    if cpfx > 0u64 {
+        kv_copy_bytes(mut sk[0u64..cpfx], payload[BLK_HDR_LEN..BLK_HDR_LEN + cpfx])
+    }
+    let wide: bool = (bv.flags & BLK_FLAG_WIDE_OFF) != 0u64
+    let fixed_k: bool = (bv.flags & BLK_FLAG_FIXED_KREM) != 0u64
+    let fixed_v: bool = (bv.flags & BLK_FLAG_FIXED_VLEN) != 0u64
+    let r_start: u64 = if start_i == 0u64 { 0u64 } else { read_rec_end(payload, bv.ends_off, wide, start_i - 1u64) }
+    if end_i > (tags.len >> 2u64) { return 0u64 }
+    let i: u64 = start_i
+    let bytes: u64 = 0u64
+    let tail_dst: u64 = cpfx + 4u64
+    while i < end_i {
+        let r_end: u64 = read_rec_end(payload, bv.ends_off, wide, i)
+        if r_end < r_start || r_end > recs.len { fail Error.Corrupt }
+        let rec: [u8] = recs[r_start..r_end]
+        if rec.len < 10u64 { fail Error.Corrupt }
+        let krem: u64 = std.bytes.load_u16_le(rec, 0u64).to_u64()
+        let krem_max: u64 = 256u64 - cpfx
+        if krem > krem_max { out_bytes = out_bytes + bytes; return i - start_i }
+        let klen: u64 = cpfx + krem
+        if fixed_k && krem != bv.fixed_krem { fail Error.Corrupt }
+        let tail_len: u64 = if krem > 4u64 { krem - 4u64 } else { 0u64 }
+        if tail_len > rec.len - 10u64 { fail Error.Corrupt }
+        let val_off: u64 = 10u64 + tail_len
+        let vlen: u64 = rec.len - val_off
+        if fixed_v && vlen != bv.fixed_vlen { fail Error.Corrupt }
+        if rec[2u64] != value_kind_to_byte(ValueKind.Put) { out_bytes = out_bytes + bytes; return i - start_i }
+        if krem > 0u64 {
+            let tag: u32 = std.bytes.load_u32_le(tags, i << 2u64)
+            std.bytes.store_u32_le_slice(mut sk, cpfx, tag.swap_bytes())
+            if krem > 4u64 {
+                kv_copy_bytes(mut sk[tail_dst..260u64], rec[10u64..val_off])
+            }
+        }
+        bytes = bytes + klen + vlen
+        each(sk[0u64..klen], rec[val_off..rec.len])
+        r_start = r_end
+        i = i + 1u64
+    }
+    out_bytes = out_bytes + bytes
+    end_i - start_i
+}
+
+@overflow(wrap)
+priv fn scan_var_block(
+    payload: [u8], bv: BlockView, start_i: u64, end_i: u64, no_dup: bool, snap_seq: u64,
+    blobs: [OpenBlob], mut blob_idx: std.Map<u32, u64>, mut blob_hits: u64,
+    prev_block_key: [u8], has_prev_block: bool, mut last_raw_seen: bool,
+    mut cur_key: std.bytes.Bytes, mut bscratch: std.bytes.Bytes, mut bval: std.bytes.Bytes,
+    each: |[u8], [u8]| -> (),
+) -> (u64, u64, bool) needs { std.sys.Fs } fails { Error } {
+    let cpfx: u64 = bv.common_len
+    cur_key.clear()
+    if cpfx > 0u64 { cur_key.push_bytes(payload[BLK_HDR_LEN..BLK_HDR_LEN + cpfx]) }
+    let has_cur = false
+    let rows: u64 = 0u64
+    let bytes: u64 = 0u64
+    let i: u64 = start_i
+    while i < end_i {
+        let tag: u32 = std.bytes.load_u32_le(payload, bv.tags_off + (i << 2u64))
+        let e: BlockEntry = block_entry_at(payload, bv, i)?
+        let seq: u64 = unpack_seq(e.trailer)
+        let kind: ValueKind = unpack_kind(e.trailer)?
+        let same_key: bool = if !last_raw_seen {
+            false
+        } else if has_cur {
+            if no_dup { false } else { block_same_entry_key(payload, bv, i - 1u64, i)? }
+        } else {
+            block_write_suffix(mut cur_key, payload, cpfx, tag, e.krem, e.tail_off, e.tail_len)
+            has_prev_block && std.bytes.eq(cur_key.view_of(), prev_block_key)
+        }
+        if has_cur || !last_raw_seen {
+            block_write_suffix(mut cur_key, payload, cpfx, tag, e.krem, e.tail_off, e.tail_len)
+        }
+        has_cur = true
+        let kv: [u8] = cur_key.view_of()
+        if seq > snap_seq {
+            last_raw_seen = false
+        } else if !same_key {
+            last_raw_seen = true
+            if kind is ValueKind.Put {
+                let vv: [u8] = payload[e.val_off..e.val_off + e.vlen]
+                rows = rows + 1u64; bytes = bytes + kv.len + vv.len; each(kv, vv)
+            } else if kind is ValueKind.BlobRef {
+                resolve_blob_into_lazy(blobs, mut blob_idx, mut blob_hits, BlobPtr.decode(payload[e.val_off..e.val_off + e.vlen])?, mut bscratch, mut bval)?
+                rows = rows + 1u64; bytes = bytes + kv.len + bval.len(); each(kv, bval.view_of())
+            }
+        }
+        i = i + 1u64
+    }
+    (rows, bytes, has_cur)
+}
+
+@cold
+priv fn check_unverified_plain(frame: [u8], checksum: ChecksumKind) fails { Error } {
+    let (_pl, tag) = block_check_frame(frame, checksum)?
+    if !block_tag_is_plain(tag) { fail Error.Corrupt }
+}
+
+/// General fallback for `single_sst_each_table` when a table has split keys, hidden MVCC
+/// versions, duplicate keys within a block, keys `> 256` bytes, or non-`Put` variable records.
+/// Kept `@cold` so the common all-visible path carries zero `Bytes` scratch allocations or drops.
+@cold
+@overflow(wrap)
+priv fn single_sst_each_general(
+    t: OpenTable, s: [u8], start_b: u64, stop_b: u64, first_start_i: u64, use_first_start: bool,
+    skip_seek: bool, blobs: [OpenBlob], mut blob_idx: std.Map<u32, u64>, mut blob_hits: u64,
+    verified: [u64], lo: [u8], hi: [u8], has_lo: bool, has_hi: bool, snap_seq: u64,
+    mut out_bytes: u64, each: |[u8], [u8]| -> (),
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let bc: u64 = t.meta.block_count.to_u64()
+    let idx_prefixes: [u64] = t.idx_prefixes.view_of()
+    let cur_key = std.bytes.Bytes.new()
+    let prev_block_key = std.bytes.Bytes.new()
+    let bscratch = std.bytes.Bytes.new()
+    let bval = std.bytes.Bytes.new()
+    let has_prev_block = false
+    let last_raw_seen = false
+    let may_split: bool = t.meta.has_split_key
+    let rows: u64 = 0u64
+    let bytes: u64 = 0u64
+    let last_b: u64 = stop_b - 1u64
+    for bi: u64 in start_b..stop_b {
+        let (off, flen) = idx_block_span(s, t.meta, idx_prefixes, bc, bi)?
+        if flen < BLOCK_TRAILER_LEN + BLK_HDR_LEN { fail Error.Corrupt }
+        let payload_len = flen - BLOCK_TRAILER_LEN
+        if !bit_test(verified, t.bit_off + bi) {
+            check_unverified_plain(s[off..off + flen], t.meta.checksum)?
+        }
+        let payload: [u8] = s[off..off + payload_len]
+        let bv: BlockView = block_parse(payload)?
+        let sought_lo: bool = bi == start_b && has_lo && !skip_seek && !use_first_start
+        let start_i: u64 = if bi == start_b && use_first_start {
+            first_start_i
+        } else if sought_lo {
+            block_lower_bound(payload, bv, lo)?
+        } else { 0u64 }
+        let end_i: u64 = if has_hi && bi == last_b {
+            if sought_lo { block_lower_bound_from(payload, bv, start_i, hi)? }
+            else { block_lower_bound(payload, bv, hi)? }
+        } else { bv.count }
+        let hit_hi: bool = has_hi && end_i < bv.count
+        if start_i >= end_i {
+            if hit_hi { out_bytes = out_bytes + bytes; return rows }
+            continue
+        }
+        let no_dup: bool = (bv.flags & BLK_FLAG_NO_DUP) != 0u64
+        let (br, bb, has_cur) = scan_var_block(
+            payload, bv, start_i, end_i, no_dup, snap_seq, blobs, mut blob_idx, mut blob_hits,
+            prev_block_key.view_of(), has_prev_block, mut last_raw_seen,
+            mut cur_key, mut bscratch, mut bval, each,
+        )?
+        rows = rows + br
+        bytes = bytes + bb
+        if hit_hi { out_bytes = out_bytes + bytes; return rows }
+        if may_split && has_cur {
+            assign_bytes(mut prev_block_key, cur_key.view_of())
+            has_prev_block = true
+        } else {
+            has_prev_block = false
+        }
+    }
+    out_bytes = out_bytes + bytes
+    rows
+}
+
+/// Streams one uncompressed `Mapped`/`Mem` table in `[lo, hi)` directly from its backing slice,
+/// taking `OpenTable` directly, returning row count in registers (`out_bytes` by `mut` ref to
+/// avoid 24-byte `sret` copies), and keeping the short-key (`<= 24` B) path `ymm`-free (`sk28`).
+@overflow(wrap)
+priv fn single_sst_each_table(
+    t: OpenTable, blobs: [OpenBlob], verified: [u64],
+    lo: [u8], hi: [u8], has_lo: bool, has_hi: bool, snap_seq: u64,
+    mut out_bytes: u64, each: |[u8], [u8]| -> (),
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let bc: u64 = t.meta.block_count.to_u64()
+    if bc == 0u64 { return 0u64 }
+    let s: [u8] = if t.backing.kind is TableBackingKind.Mapped {
+        t.backing.map.view_of()
+    } else {
+        t.backing.bytes.view_of()
+    }
+    if s.len != t.meta.file_len { fail Error.Corrupt }
+    let idx_pfx: [u8] = t.idx_pfx.view_of()
+    let idx_prefixes: [u64] = t.idx_prefixes.view_of()
+    let start_b: u64 = 0u64
+    let skip_seek: bool = true
+    let may_split: bool = t.meta.has_split_key
+    if has_lo {
+        let (p, p_eq) = find_lower_table_slice(s, t.meta, idx_pfx, idx_prefixes, bc, lo, key_prefix_be(lo))?
+        skip_seek = p_eq && !may_split
+        start_b = if skip_seek { p.to_u64() } else if p > 0u32 { (p - 1u32).to_u64() } else { 0u64 }
+    }
+    let stop_b: u64 = if has_hi {
+        let near: u64 = if has_lo { find_stop_block_near(idx_pfx, idx_prefixes, bc, start_b, hi) } else { bc + 1u64 }
+        if near <= bc {
+            near
+        } else {
+            let (hp, _heq) = find_lower_table_slice(s, t.meta, idx_pfx, idx_prefixes, bc, hi, key_prefix_be(hi))?
+            hp.to_u64()
+        }
+    } else { bc }
+    if start_b >= stop_b { return 0u64 }
+    let blob_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    let blob_hits: u64 = 0u64
+    if may_split || snap_seq < t.meta.max_seq {
+        return single_sst_each_general(t, s, start_b, stop_b, 0u64, false, skip_seek, blobs, mut blob_idx, mut blob_hits, verified, lo, hi, has_lo, has_hi, snap_seq, mut out_bytes, each)?
+    }
+    let sk28: [u8; 28] = [0u8; 28]
+    let rows: u64 = 0u64
+    let bytes: u64 = 0u64
+    let last_b: u64 = stop_b - 1u64
+    for bi: u64 in start_b..stop_b {
+        let (off, flen) = idx_block_span(s, t.meta, idx_prefixes, bc, bi)?
+        if flen < BLOCK_TRAILER_LEN + BLK_HDR_LEN { fail Error.Corrupt }
+        let payload_len = flen - BLOCK_TRAILER_LEN
+        if !bit_test(verified, t.bit_off + bi) {
+            check_unverified_plain(s[off..off + flen], t.meta.checksum)?
+        }
+        let payload: [u8] = s[off..off + payload_len]
+        let bv: BlockView = block_parse(payload)?
+        let sought_lo: bool = bi == start_b && has_lo && !skip_seek
+        let start_i: u64 = if sought_lo {
+            block_lower_bound(payload, bv, lo)?
+        } else { 0u64 }
+        let end_i: u64 = if has_hi && bi == last_b {
+            if sought_lo { block_lower_bound_from(payload, bv, start_i, hi)? }
+            else { block_lower_bound(payload, bv, hi)? }
+        } else { bv.count }
+        let hit_hi: bool = has_hi && end_i < bv.count
+        if start_i >= end_i {
+            if hit_hi { out_bytes = out_bytes + bytes; return rows }
+            continue
+        }
+        let no_dup: bool = (bv.flags & BLK_FLAG_NO_DUP) != 0u64
+        if no_dup {
+            let fixed_both: bool = (bv.flags & BLK_FLAG_FIXED_BOTH) == BLK_FLAG_FIXED_BOTH
+            if fixed_both {
+                let klen: u64 = bv.common_len + bv.fixed_krem
+                if klen <= 24u64 {
+                    rows = rows + scan_fixed_block_with_buf(payload, bv, start_i, end_i, blobs, mut blob_idx, mut blob_hits, mut sk28, mut bytes, each)?
+                    if hit_hi { out_bytes = out_bytes + bytes; return rows }
+                    continue
+                }
+                if klen <= 256u64 {
+                    rows = rows + scan_fixed_block_wide(payload, bv, start_i, end_i, blobs, mut blob_idx, mut blob_hits, mut bytes, each)?
+                    if hit_hi { out_bytes = out_bytes + bytes; return rows }
+                    continue
+                }
+            } else {
+                let done: u64 = scan_var_put_run(payload, bv, start_i, end_i, mut bytes, each)?
+                rows = rows + done
+                if start_i + done == end_i {
+                    if hit_hi { out_bytes = out_bytes + bytes; return rows }
+                    continue
+                }
+                let gr: u64 = single_sst_each_general(t, s, bi, stop_b, start_i + done, true, true, blobs, mut blob_idx, mut blob_hits, verified, lo, hi, has_lo, has_hi, snap_seq, mut bytes, each)?
+                out_bytes = out_bytes + bytes
+                return rows + gr
+            }
+        }
+        let gr: u64 = single_sst_each_general(t, s, bi, stop_b, start_i, true, true, blobs, mut blob_idx, mut blob_hits, verified, lo, hi, has_lo, has_hi, snap_seq, mut bytes, each)?
+        out_bytes = out_bytes + bytes
+        return rows + gr
+    }
+    out_bytes = out_bytes + bytes
+    rows
+}
+
+@cold
+priv fn single_sst_each_slow(
+    t: OpenTable, blobs: [OpenBlob], lo: [u8], hi: [u8],
+    has_lo: bool, has_hi: bool, snap_seq: u64, mut out_bytes: u64, each: |[u8], [u8]| -> (),
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let rows: u64 = 0u64
+    let bytes: u64 = 0u64
+    let it: TableIter = TableIter.new(snap_seq)
+    if has_lo { table_iter_seek_parts(mut it, t.backing, t.meta, lo)? }
+    else { table_iter_seek_first_parts(mut it, t.backing, t.meta)? }
+    let bscratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bval: std.bytes.Bytes = std.bytes.Bytes.new()
+    let blob_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    let blob_hits: u64 = 0u64
+    while it.valid() {
+        let kv: [u8] = it.key_view()
+        if has_hi && !(std.bytes.cmp(kv, hi) is std.Ordering.Less) { break }
+        if it.kind() is ValueKind.BlobRef {
+            let ptr: BlobPtr = it.blob_ptr()?
+            resolve_blob_into_lazy(blobs, mut blob_idx, mut blob_hits, ptr, mut bscratch, mut bval)?
+            rows = rows + 1u64
+            bytes = bytes + kv.len + bval.len()
+            each(kv, bval.view_of())
+        } else {
+            let vv: [u8] = it.val_view()
+            rows = rows + 1u64
+            bytes = bytes + kv.len + vv.len()
+            each(kv, vv)
+        }
+        table_iter_next_parts(mut it, t.backing, t.meta)?
+    }
+    out_bytes = out_bytes + bytes
+    rows
+}
+
+/// Streams one table's live entries inside `[lo, hi)` into `each`
+/// with borrowed views and no per-entry allocation. Returns row count in registers and adds
+/// key+value bytes to `out_bytes`.
+@inline(always)
+priv fn single_sst_each_reg(
+    t: OpenTable, blobs: [OpenBlob], verified: [u64], lo: [u8], hi: [u8],
+    has_lo: bool, has_hi: bool, snap_seq: u64, mut out_bytes: u64, each: |[u8], [u8]| -> (),
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    if (t.meta.compression is CompressionKind.None) && !(t.backing.kind is TableBackingKind.Pread) {
+        return single_sst_each_table(t, blobs, verified, lo, hi, has_lo, has_hi, snap_seq, mut out_bytes, each)?
+    }
+    single_sst_each_slow(t, blobs, lo, hi, has_lo, has_hi, snap_seq, mut out_bytes, each)?
+}
+
+@inline(always)
+priv fn single_sst_each(
+    t: OpenTable, blobs: [OpenBlob], verified: [u64], lo: [u8], hi: [u8],
+    has_lo: bool, has_hi: bool, snap_seq: u64, each: |[u8], [u8]| -> (),
+) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let bytes: u64 = 0u64
+    let rows: u64 = single_sst_each_reg(t, blobs, verified, lo, hi, has_lo, has_hi, snap_seq, mut bytes, each)?
+    (rows, bytes)
+}
+
+/// Without a memtable, an ascending load often spans several levels, oldest keys in
+/// the deepest level. Prove the exact order before emitting any rows. Even equality
+/// at a file boundary requires the merge so only one visible version is reported.
+priv fn table_scan_slots(
+    st: ManifestState, tables: [OpenTable], slots: std.Map<u32, u64>, lo: [u8], hi: [u8], has_lo: bool, has_hi: bool,
+) -> TableScan fails { Error } {
+    let levels: [Vec<SstFileMeta>] = st.levels.view_of()
+    if levels.len < NUM_LEVELS { fail Error.Corrupt }
+    let prev_max: [u8] = b""
+    let prev_id: u32 = 0u32
+    let count = 0u64
+    for step: u64 in 0u64..NUM_LEVELS {
+        let l = NUM_LEVELS - 1u64 - step
+        let row: [SstFileMeta] = levels[l].view_of()
+        if row.len == 0u64 { continue }
+        for i: u64 in 0u64..row.len {
+            if !scan_intersects(row[i], lo, hi, has_lo, has_hi) { continue }
+            if count > 0u64 && !(std.bytes.cmp(prev_max, row[i].min_key.view_of()) is std.Ordering.Less) {
+                return TableScan.Merge
+            }
+            prev_max = levels[l].view_of()[i].max_key.view_of()
+            prev_id = row[i].id
+            if count < 2u64 { count += 1u64 }
+        }
+    }
+    if count == 1u64 {
+        return TableScan.One { slot: lookup_table_slot(tables, slots, prev_id)? }
+    }
+    TableScan.Ordered
+}
+
+priv fn merge_scan_each_slots(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], slots: std.Map<u32, u64>, blobs: [OpenBlob], verified: [u64],
+    lo: [u8], hi: [u8], bounds: ScanBounds, snap_seq: u64, each: |[u8], [u8]| -> (),
+) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let has_lo: bool = bounds_has_lo(bounds)
+    let has_hi: bool = bounds_has_hi(bounds)
+    if mem.is_empty() {
+        match table_scan_slots(st, tables, slots, lo, hi, has_lo, has_hi)? {
+            TableScan.One { slot } => return single_sst_each(tables[slot], blobs, verified, lo, hi, has_lo, has_hi, snap_seq, each)?
+            TableScan.Ordered => {
+                let total_rows = 0u64
+                let total_bytes = 0u64
+                for step: u64 in 0u64..NUM_LEVELS {
+                    let l = NUM_LEVELS - 1u64 - step
+                    let row_len: u64 = st.levels[l].len()
+                    if row_len == 0u64 { continue }
+                    for i: u64 in 0u64..row_len {
+                        if !scan_intersects(st.levels[l][i], lo, hi, has_lo, has_hi) { continue }
+                        let slot = lookup_table_slot(tables, slots, st.levels[l][i].id)?
+                        let (rows, bytes) = single_sst_each(tables[slot], blobs, verified, lo, hi, has_lo, has_hi, snap_seq, each)?
+                        total_rows += rows
+                        total_bytes += bytes
+                    }
+                }
+                return (total_rows, total_bytes)
+            }
+            TableScan.Merge => ()
+        }
+    }
+    // Kept separate from `merge_scan_while` so full scans invoke `each` directly without a wrapper closure or stop branch.
+    let rows: u64 = 0u64
+    let bytes: u64 = 0u64
+    let it: MergeIter = merge_iter_open(mem, st, tables, blobs, lo, hi, bounds, snap_seq)?
+    let blob_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    let blob_hits: u64 = 0u64
+    while merge_iter_valid(it) {
+        let k: [u8] = merge_iter_key_view(it)
+        let v: [u8] = merge_iter_val_view(it)
+        rows = rows + 1u64
+        bytes = bytes + k.len + v.len
+        each(k, v)
+        it.step_lazy_blobs(mem, tables, blobs, mut blob_idx, mut blob_hits)?
+    }
+    (rows, bytes)
+}
+
+@inline(always)
+priv fn write_prefix_upper_into(mut dst: [u8], prefix: [u8]) -> u64
+    requires prefix.len <= dst.len
+{
+    let i: u64 = prefix.len
+    while i > 0u64 && prefix[i - 1u64] == 255u8 { i -= 1u64 }
+    if i > 0u64 {
+        if i > 1u64 { kv_copy_bytes(mut dst[0u64..i - 1u64], prefix[0u64..i - 1u64]) }
+        dst[i - 1u64] = prefix[i - 1u64] + 1u8
+    }
+    i
+}
+
+/// Computes the exclusive upper bound for `prefix` on the stack (`<= 64` / `<= 256` bytes) or heap
+/// for longer prefixes, then invokes `run(hi, bounds)`.
+priv fn with_prefix_bounds(prefix: [u8], run: |[u8], ScanBounds| -> Result<(u64, u64), Error>) -> (u64, u64) fails { Error } {
+    let res: Result<(u64, u64), Error> = if prefix.len <= 64u64 {
+        let hi_arr: [u8; 64] = [0u8; 64]
+        let i: u64 = write_prefix_upper_into(mut hi_arr, prefix)
+        let hi_s: [u8] = hi_arr[0u64..i]
+        run(hi_s, scan_bounds_of(prefix, hi_s))
+    } else if prefix.len <= 256u64 {
+        let hi_arr: [u8; 256] = [0u8; 256]
+        let i: u64 = write_prefix_upper_into(mut hi_arr, prefix)
+        let hi_s: [u8] = hi_arr[0u64..i]
+        run(hi_s, scan_bounds_of(prefix, hi_s))
+    } else {
+        let hi = prefix_upper(prefix)
+        run(hi.view_of(), scan_bounds_of(prefix, hi.view_of()))
+    }
+    match res {
+        .Ok(value) => value,
+        .Err(error) => fail error,
+    }
+}
+
+@cold
+priv fn merge_prefix_each_slots(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], slots: std.Map<u32, u64>, blobs: [OpenBlob], verified: [u64],
+    prefix: [u8], snap_seq: u64, each: |[u8], [u8]| -> (),
+) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    with_prefix_bounds(prefix, |hi: [u8], bounds: ScanBounds| -> Result<(u64, u64), Error> {
+        try { .Ok(merge_scan_each_slots(mem, st, tables, slots, blobs, verified, prefix, hi, bounds, snap_seq, each)?) }
+        catch { e => .Err(e) }
+    })?
+}
+
+/// Early-stopping counterpart of `merge_scan_each_slots`'s drain loop (see the note there for why
+/// they are separate). Opens with `defer_advance = true` so an emitted SST row's cursor, and any
+/// block load its advance needs, waits for the next `step_lazy_blobs`; returning `false` skips
+/// that step and any later blob reads. Counts every delivered row, including the final `false` row.
+@cold
+priv fn merge_scan_while(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], blobs: [OpenBlob],
+    lo: [u8], hi: [u8], bounds: ScanBounds, snap_seq: u64, each: |[u8], [u8]| -> bool,
+) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let rows: u64 = 0u64
+    let bytes: u64 = 0u64
+    let it: MergeIter = merge_iter_open_mode(mem, st, tables, blobs, lo, hi, bounds, snap_seq, true)?
+    let blob_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    let blob_hits: u64 = 0u64
+    while merge_iter_valid(it) {
+        let k: [u8] = merge_iter_key_view(it)
+        let v: [u8] = merge_iter_val_view(it)
+        rows = rows + 1u64
+        bytes = bytes + k.len + v.len
+        if !each(k, v) { break }
+        it.step_lazy_blobs(mem, tables, blobs, mut blob_idx, mut blob_hits)?
+    }
+    (rows, bytes)
+}
+
+@cold
+priv fn merge_prefix_while(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], blobs: [OpenBlob],
+    prefix: [u8], snap_seq: u64, each: |[u8], [u8]| -> bool,
+) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    with_prefix_bounds(prefix, |hi: [u8], bounds: ScanBounds| -> Result<(u64, u64), Error> {
+        try { .Ok(merge_scan_while(mem, st, tables, blobs, prefix, hi, bounds, snap_seq, each)?) }
+        catch { e => .Err(e) }
+    })?
+}
+
+@inline(always)
+priv fn level_slot_intersects(ls: LevelSlot, row: [SstFileMeta], lo: [u8], lo_be: u64, hi: [u8], hi_be: u64, has_lo: bool, has_hi: bool) -> bool {
+    if has_lo {
+        if ls.max_be < lo_be { return false }
+        if ls.max_be == lo_be && (std.bytes.cmp(row[ls.meta_idx.to_u64()].max_key.view_of(), lo) is std.Ordering.Less) {
+            return false
+        }
+    }
+    if has_hi {
+        if ls.min_be > hi_be { return false }
+        if ls.min_be == hi_be && !(std.bytes.cmp(row[ls.meta_idx.to_u64()].min_key.view_of(), hi) is std.Ordering.Less) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn table_scan_fast(
+    st: ManifestState, lvl_slots: [LevelSlot], lvl_off: [u32; 6], lvl_max: u64,
+    lo: [u8], hi: [u8], has_lo: bool, has_hi: bool,
+) -> TableScan
+    requires lvl_max < NUM_LEVELS
+    requires st.levels.len() == NUM_LEVELS
+{
+    let lo_be: u64 = if has_lo { key_prefix_be(lo) } else { 0u64 }
+    let hi_be: u64 = if has_hi { key_prefix_be(hi) } else { 0u64 }
+    let levels: [Vec<SstFileMeta>] = st.levels.view_of()
+    let prev_row: [SstFileMeta] = levels[0u64].view_of()
+    let prev_ls: LevelSlot = LevelSlot { min_be: 0u64, max_be: 0u64, slot: 0u32, meta_idx: 0u32 }
+    let count: u64 = 0u64
+    let l: u64 = lvl_max
+    loop {
+        let a: u64 = lvl_off[l].to_u64()
+        let b: u64 = lvl_off[l + 1u64].to_u64()
+        if b > lvl_slots.len { return TableScan.Merge }
+        if a < b {
+            let row: [SstFileMeta] = levels[l].view_of()
+            let i: u64 = a
+            while i < b {
+                let ls: LevelSlot = lvl_slots[i]
+                if level_slot_intersects(ls, row, lo, lo_be, hi, hi_be, has_lo, has_hi) {
+                    if count > 0u64 {
+                        if prev_ls.max_be > ls.min_be { return TableScan.Merge }
+                        if prev_ls.max_be == ls.min_be && !(std.bytes.cmp(prev_row[prev_ls.meta_idx.to_u64()].max_key.view_of(), row[ls.meta_idx.to_u64()].min_key.view_of()) is std.Ordering.Less) {
+                            return TableScan.Merge
+                        }
+                    }
+                    prev_row = levels[l].view_of()
+                    prev_ls = ls
+                    if count < 2u64 { count = count + 1u64 }
+                }
+                i = i + 1u64
+            }
+        }
+        if l == 0u64 { break }
+        l = l - 1u64
+    }
+    if count == 1u64 { return TableScan.One { slot: prev_ls.slot.to_u64() } }
+    TableScan.Ordered
+}
+
+@inline(always)
+priv fn merge_scan_each_fast(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], slots: std.Map<u32, u64>,
+    lvl_slots: [LevelSlot], lvl_off: [u32; 6], lvl_max: u64,
+    blobs: [OpenBlob], verified: [u64], lo: [u8], hi: [u8], bounds: ScanBounds, snap_seq: u64,
+    mut out_bytes: u64, each: |[u8], [u8]| -> (),
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    if mem.is_empty() {
+        let has_lo: bool = bounds_has_lo(bounds)
+        let has_hi: bool = bounds_has_hi(bounds)
+        if table_scan_fast(st, lvl_slots, lvl_off, lvl_max, lo, hi, has_lo, has_hi) is TableScan.One { slot } {
+            return single_sst_each_reg(tables[slot], blobs, verified, lo, hi, has_lo, has_hi, snap_seq, mut out_bytes, each)?
+        }
+    }
+    merge_scan_each_slots_reg(mem, st, tables, slots, blobs, verified, lo, hi, bounds, snap_seq, mut out_bytes, each)?
+}
+
+@cold
+priv fn merge_scan_each_slots_reg(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], slots: std.Map<u32, u64>, blobs: [OpenBlob], verified: [u64],
+    lo: [u8], hi: [u8], bounds: ScanBounds, snap_seq: u64, mut out_bytes: u64, each: |[u8], [u8]| -> (),
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let (r, b) = merge_scan_each_slots(mem, st, tables, slots, blobs, verified, lo, hi, bounds, snap_seq, each)?
+    out_bytes = out_bytes + b
+    r
+}
+
+@cold
+priv fn merge_prefix_each_fast_wide(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], slots: std.Map<u32, u64>,
+    lvl_slots: [LevelSlot], lvl_off: [u32; 6], lvl_max: u64,
+    blobs: [OpenBlob], verified: [u64], prefix: [u8], snap_seq: u64,
+    mut out_bytes: u64, each: |[u8], [u8]| -> (),
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    if prefix.len <= 256u64 {
+        let hi_arr: [u8; 256] = [0u8; 256]
+        let i: u64 = write_prefix_upper_into(mut hi_arr, prefix)
+        let hi_s: [u8] = hi_arr[0u64..i]
+        return merge_scan_each_fast(mem, st, tables, slots, lvl_slots, lvl_off, lvl_max, blobs, verified, prefix, hi_s, scan_bounds_of(prefix, hi_s), snap_seq, mut out_bytes, each)?
+    }
+    let hi = prefix_upper(prefix)
+    let bounds = scan_bounds_of(prefix, hi.view_of())
+    merge_scan_each_fast(mem, st, tables, slots, lvl_slots, lvl_off, lvl_max, blobs, verified, prefix, hi.view_of(), bounds, snap_seq, mut out_bytes, each)?
+}
+
+@inline(always)
+priv fn merge_prefix_each_fast(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], slots: std.Map<u32, u64>,
+    lvl_slots: [LevelSlot], lvl_off: [u32; 6], lvl_max: u64,
+    blobs: [OpenBlob], verified: [u64], prefix: [u8], snap_seq: u64,
+    mut out_bytes: u64, each: |[u8], [u8]| -> (),
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    if prefix.len <= 28u64 {
+        let hi_arr: [u8; 28] = [0u8; 28]
+        let i: u64 = write_prefix_upper_into(mut hi_arr, prefix)
+        let hi_s: [u8] = hi_arr[0u64..i]
+        return merge_scan_each_fast(mem, st, tables, slots, lvl_slots, lvl_off, lvl_max, blobs, verified, prefix, hi_s, scan_bounds_of(prefix, hi_s), snap_seq, mut out_bytes, each)?
+    }
+    merge_prefix_each_fast_wide(mem, st, tables, slots, lvl_slots, lvl_off, lvl_max, blobs, verified, prefix, snap_seq, mut out_bytes, each)?
+}

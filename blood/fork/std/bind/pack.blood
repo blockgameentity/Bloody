@@ -1,0 +1,590 @@
+/// Compact, canonical, strictly positional binary codec for image-pinned or caller-enveloped
+/// blobs (caches, intra-process handoffs, and lockstep frames). Struct fields are written in
+/// declaration order with no field tags, and enum variants use their zero-based declaration
+/// index; `Pack` carries no version or schema envelope, only byte-length, nesting-depth, and
+/// work-budget limits on `Reader`. Callers that persist or exchange packed bytes across builds
+/// wrap them with an explicit magic and version prefix (for example via `bind.expect_header`);
+/// use `pkg/proto` for evolvable external binary wire formats.
+namespace bind
+
+/// A cursor belongs to one message. Discard it after Malformed. Depth counts
+/// open records and containers; budget is shared by all arguments of a call.
+@derive(Copy)
+pub struct Reader {
+    pub at: u64,
+    // CFG round-trip tests set depth to exercise the nesting limit.
+    pub depth: u64,
+    priv budget: u64,
+    priv empty_budget: u64,
+}
+
+/// Use explicit work limits for a trusted frame. Every message starts outside
+/// any record; each read checks its offset against the supplied byte slice.
+@inline
+pub fn reader_with_budget(at: u64, budget: u64, empty_budget: u64) -> Reader {
+    Reader { at, depth: 0, budget, empty_budget }
+}
+
+@inline
+pub fn remaining_budget(r: Reader) -> u64 { r.budget }
+
+/// Default maximum message length accepted by `bind.reader` (16 MiB).
+pub const MAX_PACK_BYTES: u64 = 16_777_216
+
+/// The error `bind.reader` and `bind.reader_with_limit` fail with when a slice
+/// exceeds the permitted byte length, distinct from `Malformed`.
+@derive(std.Eq, std.Show, Copy)
+pub struct TooLarge {
+    pub len: u64,
+    pub limit: u64,
+}
+
+/// Count actual bytes, never a length prefix. Refuses slices longer than `limit`
+/// with `TooLarge { len, limit }`, clamping the scaled work budget on overflow.
+pub fn reader_with_limit(bytes: [u8], limit: u64) -> Reader fails { TooLarge } {
+    if bytes.len > limit { fail TooLarge { len: bytes.len, limit } }
+    let scaled = if bytes.len > std.u64.MAX / 256 { std.u64.MAX } else { bytes.len * 256 }
+    reader_with_budget(0, if scaled > 1_048_576 { scaled } else { 1_048_576 }, 1_048_576)
+}
+
+/// Count actual bytes, never a length prefix. Refuses slices past `MAX_PACK_BYTES` (16 MiB)
+/// with `TooLarge`.
+pub fn reader(bytes: [u8]) -> Reader fails { TooLarge } {
+    reader_with_limit(bytes, MAX_PACK_BYTES)?
+}
+
+/// Refuses a message with bytes left after its last argument.
+pub fn finished(bytes: [u8], r: Reader) fails { Malformed } {
+    if r.at != bytes.len { fail Malformed { at: r.at } }
+}
+
+/// Verifies and consumes a fixed `magic` prefix followed by a single `version` byte at `r`.
+/// On truncation, magic mismatch, or version mismatch, fails with `Malformed` at the first
+/// offending offset without advancing `r`.
+pub fn expect_header(bytes: [u8], mut r: Reader, magic: [u8], version: u8) fails { Malformed } {
+    let cur: u64 = r.at
+    for i in 0..magic.len {
+        if cur >= bytes.len || bytes[cur] != magic[i] { fail Malformed { at: cur } }
+        cur = cur + 1
+    }
+    if cur >= bytes.len || bytes[cur] != version { fail Malformed { at: cur } }
+    r.at = cur + 1
+}
+
+/// Maximum open record/container nesting depth; leaves room under the seed interpreter's 256 call
+/// frames for the wrapper, scalar readers and the error path.
+priv const MAX_DEPTH: u64 = 200
+
+/// Opens a record of cost 1 (`enter_record`).
+@inline(always)
+pub fn enter(mut r: Reader) fails { Malformed } {
+    enter_record(mut r, 1)?
+}
+
+/// A recursive enum match can use three layers per source level (enum, variants, fields).
+/// Leave room under the seed interpreter's 256 call frames for the wrapper,
+/// scalar readers and the error path; the same limit applies in native code.
+@inline(always)
+@overflow(wrap)
+pub fn enter_record(mut r: Reader, cost: u64) fails { Malformed } {
+    if r.depth >= MAX_DEPTH || cost > r.budget { fail Malformed { at: r.at } }
+    r.budget = r.budget - cost
+    r.depth = r.depth + 1
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn leave(mut r: Reader) {
+    if r.depth > 0 { r.depth -= 1 }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn charge(mut r: Reader, n: u64) fails { Malformed } {
+    if n > r.budget { fail Malformed { at: r.at } }
+    r.budget = r.budget - n
+}
+
+/// A list of `count` items reserves `count` inline items however few bytes each reads as (a
+/// `None`, a unit variant, an `Ok` of a small arm), so it pays one unit per word of `size`, at
+/// least one per item, and 1 when empty. A count no budget could pay is refused before multiplying.
+@inline(always)
+@overflow(wrap)
+priv fn charge_items(mut r: Reader, count: u64, size: u64) fails { Malformed } {
+    if count == 0 { charge(mut r, 1)?; return }
+    if size <= 8 { charge(mut r, count)?; return }
+    let w: u64 = (size - 1) / 8 + 1
+    // Two u32-bounded factors cannot overflow u64, avoiding a hardware division on normal lists.
+    if (count | w) <= std.u32.MAX.to_u64() {
+        charge(mut r, count * w)?
+        return
+    }
+    if count > r.budget / w { fail Malformed { at: r.at } }
+    r.budget = r.budget - count * w
+}
+
+/// Consumes a canonical 1-byte empty list (`0x00`) when depth and budget cover both the frame
+/// open (1) and the empty-list charge (1). Leaves `r` untouched otherwise so the caller falls
+/// through to the full path and preserves the exact `Malformed` offset and `r.at` transition.
+@inline(always)
+@overflow(wrap)
+priv fn take_empty_list(bytes: [u8], mut r: Reader) -> bool {
+    let at: u64 = r.at
+    if at < bytes.len && bytes[at] == 0 && r.depth < MAX_DEPTH && r.budget >= 2 {
+        r.at = at + 1
+        r.budget = r.budget - 2
+        return true
+    }
+    false
+}
+
+/// Items to reserve for a list of `count` with `rem` bytes left, each item `elem` bytes inline:
+/// never more than those bytes could hold and never more than 64 KiB worth, so a count read out of
+/// a corrupt message buys at most that much memory before a byte of it is trusted. The reservation
+/// is a hint (a push still grows the list), so the cap cannot change what a message decodes; a
+/// zero-sized item reserves nothing, and the empty-budget charge bounds how many can be decoded.
+@inline
+priv fn reserve_hint(count: u64, rem: u64, elem: u64) -> u64 {
+    if count == 0u64 || elem == 0u64 { return 0u64 }
+    let by_rem: u64 = if rem / elem < count { rem / elem } else { count }
+    let by_cap: u64 = 65536u64 / elem
+    if by_rem < by_cap { by_rem } else { by_cap }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn byte(bytes: [u8], mut r: Reader) -> u8 fails { Malformed } {
+    if r.at >= bytes.len { fail Malformed { at: r.at } }
+    let n: u8 = bytes[r.at]
+    r.at = r.at + 1
+    n
+}
+
+/// Positional bytes for a value: `pack` appends `x` to `out`, `unpack` reads one back from
+/// `bytes` at `r` and refuses anything `pack` would not have written (README has the format).
+@deriver(bind.derive_pack, uses: [bind.enter_record, bind.leave, std.Malformed, bind.pack_u8_vec, bind.unpack_u8_vec, bind.pack_u8_buf, bind.unpack_u8_buf])
+pub trait Pack {
+    fn pack(x: Self, mut out: buf<u8>);
+    fn unpack(bytes: [u8], mut r: Reader) -> Self from {} fails { Malformed };
+}
+
+/// Packs the low 7 bits of each byte in `w` into bits `0..56` via a 3-stage scalar butterfly.
+@inline(always) @overflow(wrap) priv fn swar_varint7(w: u64) -> u64 {
+    let a: u64 = (w & 0x7f00_7f00_7f00_7f00u64) + ((w & 0x007f_007f_007f_007fu64) << 1)
+    let b: u64 = (a & 0x7ffe_0000_7ffe_0000u64) + ((a & 0x0000_7ffe_0000_7ffeu64) << 2)
+    (b.to_u32().to_u64() >> 3) | ((b >> 35) << 28)
+}
+
+/// The 8 bytes at `at`, with the load's bounds check discharged by the `requires`.
+@inline(always)
+priv fn load_word8(bytes: [u8], at: u64) -> u64 requires at <= bytes.len && bytes.len - at >= 8 {
+    std.bytes.load_u64_le(bytes, at)
+}
+
+/// Inverse of `swar_varint7`: spreads bits `0..56` of `x` (requires `x < (1 << 56)`) into 8 bytes.
+@inline(always) @overflow(wrap) priv fn swar_spread7_56(x: u64) -> u64 {
+    let a: u64 = (x & 0x0fff_ffffu64) | ((x >> 28) << 32)
+    let b: u64 = (a & 0x0000_3fff_0000_3fffu64) + ((a & 0x0fff_c000_0fff_c000u64) << 2)
+    (b & 0x007f_007f_007f_007fu64) + ((b & 0x3f80_3f80_3f80_3f80u64) << 1)
+}
+
+/// Wide 3..=10-byte varint path, inlined into `u64.pack`.
+@inline(always)
+@overflow(wrap)
+priv fn pack_u64_wide(x: u64, mut out: buf<u8>) {
+    if x < (1u64 << 28) {
+        out.push(((x & 127) | 128).to_u8())
+        out.push((((x >> 7) & 127) | 128).to_u8())
+        if x < (1u64 << 21) {
+            out.push((x >> 14).to_u8())
+        } else {
+            out.push((((x >> 14) & 127) | 128).to_u8())
+            out.push((x >> 21).to_u8())
+        }
+    } else if x < (1u64 << 56) {
+        let spread: u64 = swar_spread7_56(x)
+        let k: u64 = ((63 - x.leading_zeros()) * 37) >> 8
+        let cont: u64 = 0x0080_8080_8080_8080u64 >> (56 - (k << 3))
+        let used: u64 = out.len()
+        out.push_le(spread | cont, 8)
+        out.truncate(used + k + 1)
+    } else {
+        let lo: u64 = swar_spread7_56(x & 0x00ff_ffff_ffff_ffffu64) | 0x8080_8080_8080_8080u64
+        out.push_le(lo, 8)
+        let hi: u64 = x >> 56
+        if hi < 128 { out.push(hi.to_u8()) } else { out.push(((hi & 127) | 128).to_u8()); out.push((hi >> 7).to_u8()) }
+    }
+}
+
+/// Outcome of the out-of-line varint decode, carrying the updated cursor by value.
+@derive(Copy)
+priv enum UnpackSlow {
+    Ok { val: u64, next: u64 },
+    Err { err_at: u64, next: u64 },
+}
+
+/// Out-of-line 9..=10-byte and short-tail varint decode. Returning by value instead of taking
+/// `mut r` keeps `Reader.at` unescaped in a register on the 1..=8-byte fast path.
+@cold
+@overflow(wrap)
+priv fn unpack_u64_slow(bytes: [u8], start: u64) -> UnpackSlow {
+    if start >= bytes.len { return UnpackSlow.Err { err_at: start, next: start } }
+    let rem: u64 = bytes.len - start
+    if rem >= 9 {
+        let w: u64 = load_word8(bytes, start)
+        let b8: u8 = bytes[start + 8]
+        if b8 < 128 {
+            if b8 == 0 { return UnpackSlow.Err { err_at: start, next: start } }
+            return UnpackSlow.Ok { val: swar_varint7(w) | (b8.to_u64() << 56), next: start + 9 }
+        }
+        if rem >= 10 {
+            if bytes[start + 9] != 1 { return UnpackSlow.Err { err_at: start, next: start } }
+            return UnpackSlow.Ok { val: swar_varint7(w) | ((b8.to_u64() & 127) << 56) | (1u64 << 63), next: start + 10 }
+        }
+        return UnpackSlow.Err { err_at: bytes.len, next: bytes.len }
+    }
+    let b0: u8 = bytes[start]
+    if b0 < 128 { return UnpackSlow.Ok { val: b0.to_u64(), next: start + 1 } }
+    loop (pos: u64 = start + 1, n: u64 = b0.to_u64() & 127, shift: u64 = 7) {
+        if pos >= bytes.len { break UnpackSlow.Err { err_at: pos, next: pos } }
+        let b: u8 = bytes[pos]
+        let next_pos: u64 = pos + 1
+        if (shift == 63 && b > 1) || b == 0 { break UnpackSlow.Err { err_at: start, next: next_pos } }
+        let next: u64 = n | ((b.to_u64() & 127) << shift)
+        if b < 128 { break UnpackSlow.Ok { val: next, next: next_pos } } else { continue(next_pos, next, shift + 7) }
+    }
+}
+
+impl Pack for u64 {
+    @inline(always) @overflow(wrap) fn pack(x: Self, mut out: buf<u8>) {
+        if x < 128 { out.push(x.to_u8()) }
+        else if x < 16384 { out.push_le(((x & 127) | 128) | ((x >> 7) << 8), 2) }
+        else { pack_u64_wide(x, mut out) }
+    }
+    @inline(always) @overflow(wrap) fn unpack(bytes: [u8], mut r: Reader) -> u64 fails { Malformed } {
+        let at: u64 = r.at
+        if at < bytes.len {
+            let b: u8 = bytes[at]
+            if b < 128 {
+                r.at = at + 1
+                b.to_u64()
+            } else if bytes.len - at >= 2 && bytes[at + 1] < 128 {
+                let b1: u8 = bytes[at + 1]
+                if b1 == 0 { fail Malformed { at } }
+                r.at = at + 2
+                (b & 127).to_u64() | (b1.to_u64() << 7)
+            } else {
+                // `u64.MAX` has every continuation bit set (`stop == 0`), routing `< 8`-byte tails
+                // to the single cold `unpack_u64_slow` call without duplicating it.
+                let w: u64 = if bytes.len - at >= 8 { load_word8(bytes, at) } else { std.u64.MAX }
+                let stop: u64 = (~w) & 0x8080_8080_8080_8080u64
+                if stop != 0 {
+                    let tz: u64 = stop.trailing_zeros()
+                    let sh8: u64 = tz & 56
+                    if ((w >> sh8) & 127) == 0 { fail Malformed { at } }
+                    let k: u64 = tz >> 3
+                    r.at = (at + 1) + k
+                    let keep: u64 = sh8 - k + 7
+                    swar_varint7(w) & ((1u64 << keep) - 1)
+                } else {
+                    match unpack_u64_slow(bytes, at) {
+                        UnpackSlow.Ok { val, next } => { r.at = next; val }
+                        UnpackSlow.Err { err_at, next } => { r.at = next; fail Malformed { at: err_at } }
+                    }
+                }
+            }
+        } else {
+            fail Malformed { at }
+        }
+    }
+}
+
+/// Bulk byte-buffer wire helpers used by derived `Pack` impls for `buf<u8>` and `Vec<u8>` fields.
+@overflow(wrap)
+pub fn pack_u8_buf(x: buf<u8>, mut out: buf<u8>) {
+    let n: u64 = x.len(); n.pack(mut out)
+    if n > 0 { let used: u64 = out.len(); out.reserve(n); out.copy_from_slice(used, x.view_of(), 0, n) }
+}
+@overflow(wrap)
+pub fn unpack_u8_buf(bytes: [u8], mut r: Reader) -> buf<u8> fails { Malformed } {
+    if take_empty_list(bytes, mut r) { return std.buf.new<u8>() }
+    let count: u64 = open_vec_header_slow(bytes, mut r, std.mem.size_of<u8>())?
+    defer leave(mut r)
+    let start = r.at
+    if start > bytes.len || count > bytes.len - start {
+        r.at = bytes.len
+        fail Malformed { at: bytes.len }
+    }
+    let b = std.buf.new<u8>()
+    if count > 0 {
+        b.reserve(count)
+        b.copy_from_slice(0, bytes, start, count)
+        r.at = start + count
+    }
+    b
+}
+pub fn pack_u8_vec(x: Vec<u8>, mut out: buf<u8>) { pack_u8_buf(x.items, mut out) }
+pub fn unpack_u8_vec(bytes: [u8], mut r: Reader) -> Vec<u8> fails { Malformed } { Vec { items: unpack_u8_buf(bytes, mut r)? } }
+
+/// Shared non-generic tail of `open_vec_header` for non-empty lists and boundary/error cases,
+/// avoiding one copy of the full varint decoder per element type.
+@overflow(wrap)
+priv fn open_vec_header_slow(bytes: [u8], mut r: Reader, size: u64) -> u64 fails { Malformed } {
+    enter(mut r)?
+    errdefer leave(mut r)
+    let count: u64 = Pack.unpack(bytes, mut r)?
+    charge_items(mut r, count, size)?
+    count
+}
+
+/// Opens a packed list frame, decodes its element count, and charges the same
+/// word-scaled item budget as `open_vec_buf` without allocating or reserving
+/// storage. On success the caller owns the open frame and must defer `leave`
+/// until all items are read or skipped; on failure the frame is left closed.
+@inline(always)
+@overflow(wrap)
+pub fn open_vec_header<T>(bytes: [u8], mut r: Reader) -> u64 fails { Malformed } {
+    if take_empty_list(bytes, mut r) {
+        r.depth = r.depth + 1
+        return 0
+    }
+    open_vec_header_slow(bytes, mut r, std.mem.size_of<T>())?
+}
+
+@overflow(wrap)
+priv fn open_vec_buf_slow<T>(bytes: [u8], mut r: Reader, mut out_count: u64) -> buf<T> fails { Malformed } {
+    let size = std.mem.size_of<T>()
+    let count: u64 = open_vec_header_slow(bytes, mut r, size)?
+    let b = std.buf.new<T>()
+    if count > 0 && size > 0 {
+        let rem = if r.at <= bytes.len { bytes.len - r.at } else { 0 }
+        let hint = reserve_hint(count, rem, size)
+        if hint > 0 { b.reserve(hint) }
+    }
+    out_count = count
+    b
+}
+
+/// Ordinary and refined lists share the same allocation and work limits. On success
+/// the caller owns the open frame and must defer `leave` until all items are read.
+@inline
+@overflow(wrap)
+pub fn open_vec_buf<T>(bytes: [u8], mut r: Reader, mut out_count: u64) -> buf<T> fails { Malformed } {
+    if take_empty_list(bytes, mut r) {
+        r.depth = r.depth + 1
+        out_count = 0
+        return std.buf.new<T>()
+    }
+    open_vec_buf_slow<T>(bytes, mut r, mut out_count)?
+}
+
+/// An item that consumed no wire bytes pays its work plus one from the empty-item limit.
+@inline
+pub fn charge_empty_item(mut r: Reader, start: u64, before: u64) fails { Malformed } {
+    if r.at != start { return }
+    if before < r.budget || before - r.budget >= r.empty_budget { fail Malformed { at: r.at } }
+    r.empty_budget -= before - r.budget + 1
+}
+
+@overflow(wrap)
+priv fn unpack_buf_slow<T: Pack>(bytes: [u8], mut r: Reader) -> buf<T> fails { Malformed } {
+    let count: u64 = 0
+    let b: buf<T> = open_vec_buf_slow(bytes, mut r, mut count)?
+    defer leave(mut r)
+    for _i in 0..count {
+        let start: u64 = r.at
+        let before: u64 = r.budget
+        let item: T = Pack.unpack(bytes, mut r)?
+        charge_empty_item(mut r, start, before)?
+        b.push(item)
+    }
+    b
+}
+
+@inline
+@overflow(wrap)
+priv fn unpack_buf<T: Pack>(bytes: [u8], mut r: Reader) -> buf<T> fails { Malformed } {
+    if take_empty_list(bytes, mut r) { return std.buf.new<T>() }
+    unpack_buf_slow<T>(bytes, mut r)?
+}
+
+impl<T: Pack> Pack for buf<T> {
+    fn pack(x: Self, mut out: buf<u8>) {
+        let n: u64 = x.len()
+        n.pack(mut out)
+        if n > 0 {
+            if n >= 4 { let sz: u64 = std.mem.size_of<T>(); if sz > 0 { out.reserve(if sz <= 8 { n } else if sz <= 64 { n * (sz >> 1) } else { n * 32 }) } }
+            {
+                let xs: [T] = x.view_of()
+                for i in 0..n { Pack.pack(xs[i], mut out) }
+            }
+        }
+    }
+    @inline
+    fn unpack(bytes: [u8], mut r: Reader) -> buf<T> fails { Malformed } {
+        unpack_buf(bytes, mut r)?
+    }
+}
+
+impl<T: Pack> Pack for Vec<T> {
+    fn pack(x: Self, mut out: buf<u8>) { Pack.pack(x.items, mut out) }
+    @inline
+    fn unpack(bytes: [u8], mut r: Reader) -> Vec<T> fails { Malformed } {
+        Vec { items: unpack_buf(bytes, mut r)? }
+    }
+}
+
+priv fn keys_sorted<K: std.Ord>(ks: [K]) -> bool { for i in 1..ks.len { if !(std.Ord.cmp(ks[i - 1], ks[i]) is Ordering.Less) { break false } } else { true } }
+
+/// Indices `0..ks.len` sorted by `ks[i]` in ascending `std.Ord` order without cloning keys.
+priv fn sorted_key_order<K: std.Ord>(ks: [K]) -> Vec<u64> {
+    let n: u64 = ks.len
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    order.sort_unstable_by(|a: u64, b: u64| -> Ordering { std.Ord.cmp(ks[a], ks[b]).then(a.cmp(b)) })
+    order
+}
+
+/// `Map<K, V>` packs its entry count followed by `(key, value)` pairs in strictly ascending key
+/// order, and `unpack` refuses duplicate or unsorted keys at the offending entry's start byte.
+impl<K: std.Eq + std.Hash + std.Ord + Pack, V: Pack> Pack for Map<K, V> {
+    fn pack(x: Self, mut out: buf<u8>) {
+        let n: u64 = x.len()
+        n.pack(mut out)
+        if n > 0 {
+            {
+                let ks: [K] = x.keys_view()
+                let vs: [V] = x.values_view()
+                if keys_sorted(ks) {
+                    for i in 0..n { Pack.pack(ks[i], mut out); Pack.pack(vs[i], mut out) }
+                } else {
+                    let order: Vec<u64> = sorted_key_order(ks)
+                    for i in 0..n { let idx: u64 = order[i]; Pack.pack(ks[idx], mut out); Pack.pack(vs[idx], mut out) }
+                }
+            }
+        }
+    }
+    fn unpack(bytes: [u8], mut r: Reader) -> Map<K, V> fails { Malformed } {
+        if take_empty_list(bytes, mut r) { return Map.new<K, V>() }
+        let entry: u64 = std.mem.size_of<K>() + std.mem.size_of<V>()
+        let count: u64 = open_vec_header_slow(bytes, mut r, entry)?
+        defer leave(mut r)
+        let rem: u64 = if r.at <= bytes.len { bytes.len - r.at } else { 0 }
+        let m: Map<K, V> = if count == 0 { Map.new<K, V>() } else { Map.with_capacity<K, V>(reserve_hint(count, rem, entry)) }
+        for i in 0..count {
+            let start: u64 = r.at
+            let before: u64 = r.budget
+            let k: K = Pack.unpack(bytes, mut r)?
+            if i > 0 {
+                let ordered: bool = {
+                    let ks: [K] = m.keys_view()
+                    std.Ord.cmp(ks[i - 1], k) is Ordering.Less
+                }
+                if !ordered { fail Malformed { at: start } }
+            }
+            let v: V = Pack.unpack(bytes, mut r)?
+            charge_empty_item(mut r, start, before)?
+            // The key list is what the ordered check above indexes, so the insert must add an
+            // entry: a key whose `Eq` merges it with the one before would otherwise leave `i`
+            // ahead of `m.keys.len()` and the next check would read past the end.
+            let before_len: u64 = m.len()
+            m.insert(k, v)
+            if m.len() == before_len { fail Malformed { at: start } }
+        }
+        m
+    }
+}
+
+/// `Set<T>` packs its item count followed by items in strictly ascending `std.Ord` order, and
+/// `unpack` refuses duplicate or unsorted items at the offending item's start byte.
+impl<T: std.Eq + std.Hash + std.Ord + Pack> Pack for Set<T> {
+    fn pack(x: Self, mut out: buf<u8>) {
+        let n: u64 = x.len()
+        n.pack(mut out)
+        if n > 0 {
+            {
+                let ks: [T] = x.map.keys_view()
+                if keys_sorted(ks) {
+                    for i in 0..n { Pack.pack(ks[i], mut out) }
+                } else {
+                    let order: Vec<u64> = sorted_key_order(ks)
+                    for i in 0..n { Pack.pack(ks[order[i]], mut out) }
+                }
+            }
+        }
+    }
+    fn unpack(bytes: [u8], mut r: Reader) -> Set<T> fails { Malformed } {
+        if take_empty_list(bytes, mut r) { return Set.new<T>() }
+        let item_size: u64 = std.mem.size_of<T>()
+        let count: u64 = open_vec_header_slow(bytes, mut r, item_size)?
+        defer leave(mut r)
+        let rem: u64 = if r.at <= bytes.len { bytes.len - r.at } else { 0 }
+        let s: Set<T> = if count == 0 { Set.new<T>() } else { Set.with_capacity<T>(reserve_hint(count, rem, item_size)) }
+        for i in 0..count {
+            let start: u64 = r.at
+            let before: u64 = r.budget
+            let item: T = Pack.unpack(bytes, mut r)?
+            if i > 0 {
+                let ordered: bool = {
+                    let ks: [T] = s.map.keys_view()
+                    std.Ord.cmp(ks[i - 1], item) is Ordering.Less
+                }
+                if !ordered { fail Malformed { at: start } }
+            }
+            charge_empty_item(mut r, start, before)?
+            // As `Map::unpack`: the ordered check above indexes the item list, so a merged item
+            // (an `Eq` that says equal under an `Ord` that said less) must be refused here.
+            if !s.insert(item) { fail Malformed { at: start } }
+        }
+        s
+    }
+}
+
+/// Open an Option or Result frame and read its tag (0 or 1). On success the caller
+/// must defer `leave` until the payload has been read.
+@inline(always)
+@overflow(wrap)
+pub fn open_tagged(bytes: [u8], mut r: Reader) -> u8 fails { Malformed } {
+    enter(mut r)?
+    errdefer leave(mut r)
+    let t: u8 = byte(bytes, mut r)?
+    if t > 1 { fail Malformed { at: r.at - 1 } }
+    t
+}
+
+/// The payload arm `pack` writes: the arm's own tag byte, then the packed value.
+@inline
+priv fn push_tagged<T: Pack>(tag: u8, v: T, mut out: buf<u8>) {
+    out.push(tag)
+    Pack.pack(v, mut out)
+}
+
+impl<T: Pack> Pack for Option<T> {
+    fn pack(x: Self, mut out: buf<u8>) {
+        match x {
+            .None => out.push(0),
+            .Some(value) => push_tagged(1, value, mut out),
+        }
+    }
+    fn unpack(bytes: [u8], mut r: Reader) -> Option<T> fails { Malformed } {
+        let tag: u8 = open_tagged(bytes, mut r)?
+        defer leave(mut r)
+        if tag == 0 { .None } else { .Some(Pack.unpack(bytes, mut r)?) }
+    }
+}
+
+/// `Ok` is 0 then the value, `Err` is 1 then the error, the same tag-then-payload shape
+/// `Option` has.
+impl<T: Pack, E: Pack> Pack for Result<T, E> {
+    fn pack(x: Self, mut out: buf<u8>) {
+        match x {
+            .Ok(value) => push_tagged(0, value, mut out),
+            .Err(error) => push_tagged(1, error, mut out),
+        }
+    }
+    fn unpack(bytes: [u8], mut r: Reader) -> Result<T, E> fails { Malformed } {
+        let tag: u8 = open_tagged(bytes, mut r)?
+        defer leave(mut r)
+        if tag == 0 { .Ok(Pack.unpack(bytes, mut r)?) } else { .Err(Pack.unpack(bytes, mut r)?) }
+    }
+}

@@ -1,0 +1,1054 @@
+/// Compact, owned flat-tape MessagePack DOM (`Doc` and `Node`).
+///
+/// Stores the validated wire bytes in one owned `std.bytes.Bytes` buffer and every parsed node as
+/// a 16-byte `Copy` entry in one flat `buf<TapeNode>`, with O(1) container subtree skipping and
+/// O(1) drop (no recursive deallocation):
+/// - `Doc.decode` / `Doc.decode_with`: 2 heap allocations (owned byte slab plus flat node tape)
+///   when at most 128 nonempty containers are simultaneously open and the initial tape estimate
+///   fits (empty containers still check `max_depth` but need no patch frame).
+/// - `Doc.decode_bytes` / `Doc.decode_bytes_with`: takes ownership of an existing
+///   `std.bytes.Bytes` with 1 heap allocation for the flat node tape under the same two conditions.
+/// - `Doc.decode_into`: reuses an existing `Doc`'s buffers with 0 heap allocations when its
+///   retained byte buffer has writable (non-static) backing storage with enough capacity for
+///   `data` (a `Doc` built via `decode_bytes` or `decode_bytes_with` from a static-backed `Bytes`,
+///   such as `Bytes.from_vec` over a static constant, can detach via copy-on-write and allocate on
+///   its first nonempty `decode_into`), retained node capacity covers both the initial
+///   node-capacity estimate (reserved before parsing) and the actual parsed tape, and at most 128
+///   nonempty containers are simultaneously open; spills the patch stack to a `Vec` beyond 128 when
+///   `max_depth` allows.
+///
+/// Enforces the same `Options` bounds (`max_bytes`, `max_depth`, `max_elements`, per-type length
+/// caps, UTF-8 validation, Timestamp `-1` validation, and trailing-byte rejection) as
+/// `validate_with`. When `validate_utf8` is `false`, `Doc.as_str_bytes` borrows the raw bytes,
+/// `Doc.as_str` returns `.None` on invalid UTF-8, and `Doc.to_value` substitutes `U+FFFD`.
+namespace msgpack
+
+priv const TAG_MASK: u64 = 0x0f
+priv const TAG_NIL: u64 = 0
+priv const TAG_FALSE: u64 = 1
+priv const TAG_TRUE: u64 = 2
+priv const TAG_INT: u64 = 3
+priv const TAG_UINT: u64 = 4
+priv const TAG_F32: u64 = 5
+priv const TAG_F64: u64 = 6
+priv const TAG_STR: u64 = 7
+priv const TAG_BIN: u64 = 8
+priv const TAG_EXT: u64 = 9
+priv const TAG_TIMESTAMP: u64 = 10
+priv const TAG_ARRAY: u64 = 11
+priv const TAG_MAP: u64 = 12
+
+priv const PATCH_FAST_DEPTH: u64 = 16
+priv const PATCH_INLINE_DEPTH: u64 = 128
+priv const SMALL_DOC_BYTES: u64 = 65_536
+priv const MAX_NODE_PREALLOC: u64 = 65_536
+
+/// One 16-byte entry in the flat depth-first pre-order tape.
+///
+/// The low 4 bits of `meta` hold the `TAG_*` discriminant. Container tags are all `>= TAG_ARRAY`
+/// so subtree skipping is one comparison. Remaining bits of `meta` and `payload` carry:
+/// - `TAG_NIL` / `TAG_FALSE` / `TAG_TRUE`: `payload = 0`.
+/// - `TAG_INT` / `TAG_UINT`: `payload` holds two's-complement `i64` (strictly negative) or `u64`.
+/// - `TAG_F32` / `TAG_F64`: `payload` holds exact IEEE-754 bits (preserving `NaN` payloads).
+/// - `TAG_STR` / `TAG_BIN`: `meta >> 8` is byte length; `payload` is byte offset in `Doc.raw`.
+/// - `TAG_EXT`: `(meta >> 8) & 0xff` is signed type byte; `meta >> 16` is byte length; `payload`
+///   is byte offset in `Doc.raw`.
+/// - `TAG_TIMESTAMP`: `meta >> 32` is `nanoseconds`; `payload` is signed `seconds` bits as `u64`.
+/// - `TAG_ARRAY` / `TAG_MAP`: `meta >> 32` is element or pair count; `payload` is the exclusive
+///   end index of the container's subtree in `Doc.nodes` (for an empty container at `i`, `i + 1`).
+@derive(Copy, Eq)
+@repr(C)
+priv struct TapeNode {
+    priv meta: u64
+    priv payload: u64
+}
+
+@inline(always)
+priv fn TapeNode.tag(entry: TapeNode) -> u64 {
+    entry.meta & TAG_MASK
+}
+
+@inline(always)
+priv fn TapeNode.is_container(entry: TapeNode) -> bool {
+    entry.tag() >= TAG_ARRAY
+}
+
+@inline(always)
+priv fn TapeNode.after(entry: TapeNode, index: u64) -> u64 {
+    if entry.is_container() { entry.payload } else { index + 1 }
+}
+
+@inline(always)
+priv fn TapeNode.count(entry: TapeNode) -> u64 {
+    entry.meta >> 32
+}
+
+@inline(always)
+priv fn TapeNode.span_len(entry: TapeNode) -> u64 {
+    entry.meta >> 8
+}
+
+@inline(always)
+priv fn TapeNode.ext_kind(entry: TapeNode) -> i8 {
+    ((entry.meta >> 8) & 0xff).to_u8().to_i8()
+}
+
+@inline(always)
+priv fn TapeNode.ext_len(entry: TapeNode) -> u64 {
+    entry.meta >> 16
+}
+
+@inline(always)
+priv fn TapeNode.timestamp(entry: TapeNode) -> Timestamp {
+    Timestamp { seconds: entry.payload.to_i64(), nanoseconds: (entry.meta >> 32).to_u32() }
+}
+
+@inline(always)
+priv fn TapeNode.str_meta(len: u64) -> u64 {
+    TAG_STR | (len << 8)
+}
+
+@inline(always)
+priv fn TapeNode.from_ext(kind: i8, start: u64, len: u64) -> TapeNode {
+    TapeNode { meta: TAG_EXT | (kind.to_u8().to_u64() << 8) | (len << 16), payload: start }
+}
+
+@inline(always)
+priv fn TapeNode.from_timestamp(ts: Timestamp) -> TapeNode {
+    TapeNode {
+        meta: TAG_TIMESTAMP | (ts.nanoseconds().to_u64() << 32),
+        payload: ts.seconds().to_u64(),
+    }
+}
+
+@derive(Copy)
+priv struct PatchFrame {
+    priv node_index: u64
+    priv remaining: u64
+}
+
+priv const EMPTY_PATCH_FRAME: PatchFrame = PatchFrame { node_index: 0, remaining: 0 }
+
+/// Open-container patch stack for `parse_tape_deep`: stays inline up to 128 simultaneously open
+/// nonempty containers and spills to `Vec` only beyond 128.
+priv struct PatchStack {
+    priv inline: [PatchFrame; 128]
+    priv spill: Vec<PatchFrame>
+    priv depth: u64
+}
+
+@inline(always)
+priv fn PatchStack.from_fast(seed: [PatchFrame; 16], pending: PatchFrame) -> PatchStack {
+    let inline: [PatchFrame; 128] = [EMPTY_PATCH_FRAME; 128]
+    for i in 0..PATCH_FAST_DEPTH {
+        inline[i] = seed[i]
+    }
+    inline[PATCH_FAST_DEPTH] = pending
+    PatchStack { inline, spill: [], depth: PATCH_FAST_DEPTH + 1 }
+}
+
+@inline(always)
+priv fn PatchStack.push(mut stack: PatchStack, frame: PatchFrame) {
+    if stack.depth < PATCH_INLINE_DEPTH {
+        stack.inline[stack.depth] = frame
+    } else {
+        stack.spill.push(frame)
+    }
+    stack.depth += 1
+}
+
+@inline(always)
+priv fn PatchStack.pop(mut stack: PatchStack) -> Option<PatchFrame> {
+    if stack.depth == 0 { return .None }
+    stack.depth -= 1
+    if stack.depth < PATCH_INLINE_DEPTH {
+        .Some(stack.inline[stack.depth])
+    } else {
+        stack.spill.try_pop()
+    }
+}
+
+/// Lightweight 4-byte handle to a parsed node inside a `Doc`.
+///
+/// Handles are ordinal tape positions; they are not checked for document identity or generation
+/// across `Doc.decode_into` calls.
+@derive(Copy, Eq, Show)
+pub struct Node {
+    priv idx: u32
+}
+
+/// Owned, strictly validated flat-tape MessagePack document.
+pub struct Doc {
+    priv raw: std.bytes.Bytes
+    priv nodes: buf<TapeNode>
+}
+
+@inline(always)
+priv fn Doc.clear(mut d: Doc) {
+    d.raw.clear()
+    d.nodes.clear()
+}
+
+@inline(always)
+priv fn check_input_size(size: u64, max: u64) fails { Error } {
+    if size > max {
+        fail Error { at: 0, fault: .InputTooLarge { size, max } }
+    }
+}
+
+@inline(always)
+priv fn Doc.from_checked_bytes(
+    move raw: std.bytes.Bytes,
+    options: Options,
+) -> Doc fails { Error } {
+    let nodes = std.buf.new<TapeNode>()
+    nodes.reserve(estimate_node_cap(raw.len(), options.max_elements.to_u64()))
+    parse_tape(raw.view_of(), options, mut nodes)?
+    Doc { raw, nodes }
+}
+
+/// Creates an empty `Doc` with no heap allocations, ready for `Doc.decode_into`.
+@inline
+pub fn Doc.new() -> Doc {
+    Doc { raw: std.bytes.Bytes.new(), nodes: std.buf.new<TapeNode>() }
+}
+
+/// Decodes and validates one complete MessagePack document from `data` using `Options.standard()`.
+/// Rejects trailing bytes with `Fault.TrailingBytes`. Uses 2 heap allocations when at most 128
+/// nonempty containers are simultaneously open and the initial tape estimate fits.
+pub fn Doc.decode(data: [u8]) -> Doc fails { Error } {
+    Doc.decode_with(data, Options.standard())?
+}
+
+/// Decodes and validates one complete MessagePack document from `data` with explicit `options`.
+/// Rejects trailing bytes with `Fault.TrailingBytes`. Uses 2 heap allocations when at most 128
+/// nonempty containers are simultaneously open and the initial tape estimate fits.
+pub fn Doc.decode_with(data: [u8], options: Options) -> Doc fails { Error } {
+    let len = data.len()
+    check_input_size(len, options.max_bytes)?
+    let raw = std.bytes.Bytes.with_capacity(len)
+    if len > 0 {
+        raw.push_bytes(data)
+    }
+    Doc.from_checked_bytes(move raw, options)?
+}
+
+/// Takes ownership of `raw` without copying and parses it into a validated `Doc` using
+/// `Options.standard()`. Rejects trailing bytes with `Fault.TrailingBytes`. Uses 1 heap allocation
+/// when at most 128 nonempty containers are simultaneously open and the initial tape estimate fits.
+pub fn Doc.decode_bytes(move raw: std.bytes.Bytes) -> Doc fails { Error } {
+    Doc.decode_bytes_with(move raw, Options.standard())?
+}
+
+/// Takes ownership of `raw` without copying and parses it into a validated `Doc` with `options`.
+/// Rejects trailing bytes with `Fault.TrailingBytes`. Uses 1 heap allocation when at most 128
+/// nonempty containers are simultaneously open and the initial tape estimate fits.
+pub fn Doc.decode_bytes_with(move raw: std.bytes.Bytes, options: Options) -> Doc fails { Error } {
+    check_input_size(raw.len(), options.max_bytes)?
+    Doc.from_checked_bytes(move raw, options)?
+}
+
+/// Decodes `data` into an existing `Doc`, reusing its internal buffers. Performs 0 heap allocations
+/// when `doc`'s retained byte buffer has writable (non-static) backing storage with enough capacity
+/// for `data`, retained node capacity covers both the initial node-capacity estimate (reserved
+/// before parsing) and the actual parsed tape, and at most 128 nonempty containers are
+/// simultaneously open (spills the patch stack to a `Vec` beyond 128 when `max_depth` allows). A
+/// `Doc` created via `decode_bytes` or `decode_bytes_with` from a static-backed `Bytes` (such as
+/// `Bytes.from_vec` over a static constant) can detach via copy-on-write and allocate on its first
+/// nonempty `decode_into`. Clears `doc` on failure, including `Fault.InputTooLarge`.
+pub fn Doc.decode_into(data: [u8], mut doc: Doc, options: Options) fails { Error } {
+    doc.clear()
+    let len = data.len()
+    check_input_size(len, options.max_bytes)?
+    if len > 0 {
+        doc.raw.push_bytes(data)
+    }
+    doc.nodes.reserve(estimate_node_cap(len, options.max_elements.to_u64()))
+    errdefer doc.clear()
+    parse_tape(doc.raw.view_of(), options, mut doc.nodes)?
+}
+
+/// Convenience top-level wrapper for `Doc.decode`.
+@inline
+pub fn decode_doc(data: [u8]) -> Doc fails { Error } {
+    Doc.decode(data)?
+}
+
+/// Convenience top-level wrapper for `Doc.decode_with`.
+@inline
+pub fn decode_doc_with(data: [u8], options: Options) -> Doc fails { Error } {
+    Doc.decode_with(data, options)?
+}
+
+@inline(always)
+priv fn estimate_node_cap(byte_len: u64, max_elements: u64) -> u64 {
+    let estimate = if byte_len <= SMALL_DOC_BYTES {
+        (byte_len >> 2) + 16
+    } else {
+        (byte_len >> 5) + 8192
+    }
+    let limit = if max_elements < MAX_NODE_PREALLOC { max_elements } else { MAX_NODE_PREALLOC }
+    if estimate < limit { estimate } else if limit > 0 { limit } else { 1 }
+}
+
+@inline(always)
+priv fn check_depth_limit(at: u64, depth: u64, max_depth: u64) fails { Error } {
+    if depth >= max_depth {
+        fail Error { at, fault: .DepthLimit { max: max_depth } }
+    }
+}
+
+@inline(always)
+priv fn close_container(mut nodes: buf<TapeNode>, frame: PatchFrame, end_index: u64) -> u64 {
+    let meta = nodes.get(frame.node_index).meta
+    nodes.set(frame.node_index, TapeNode { meta, payload: end_index })
+    frame.remaining
+}
+
+@inline(always)
+priv fn check_trailing(at: u64, src_len: u64) fails { Error } {
+    if at < src_len {
+        fail Error { at, fault: .TrailingBytes { remaining: src_len - at } }
+    }
+}
+
+@inline(always)
+priv fn decode_ext_node(
+    src: [u8],
+    options: Options,
+    at: u64,
+    kind: i8,
+    start: u64,
+    ext_len: u64,
+    mut out_meta: u64,
+    mut out_payload: u64,
+) fails { Error } {
+    // Writes scalar outputs via `mut` so `Result` does not overlap `Fault`'s `i8` tag (see #4863).
+    let entry = if options.decode_timestamps && kind == EXT_TYPE_TIMESTAMP {
+        TapeNode.from_timestamp(decode_timestamp_payload_at(src[start..start + ext_len], at)?)
+    } else {
+        TapeNode.from_ext(kind, start, ext_len)
+    }
+    out_meta = entry.meta
+    out_payload = entry.payload
+}
+
+/// Validates and decodes one MessagePack item (or container header) into `out_meta`, `out_payload`,
+/// and `children` (`0` for leaves and empty containers, `count` for arrays, `count * 2` for maps),
+/// advancing `at`.
+@inline(always)
+priv fn parse_one(
+    src: [u8],
+    options: Options,
+    depth: u64,
+    cur_len: u64,
+    mut at: u64,
+    mut out_meta: u64,
+    mut out_payload: u64,
+    mut children: u64,
+) fails { Error } {
+    // Shared solely by `parse_tape` and `parse_tape_deep` so both enforce identical error
+    // precedence. Uses `mut` outputs instead of returning a tuple so `Result`'s `Ok` payload does
+    // not overlap `Fault`'s `i8` tag (see #4863), and constructs `Error` directly so inline helpers
+    // do not escape their result slot through an out-of-line `sret` call (see #4864).
+    let src_len = src.len()
+    let cur = at
+    if cur >= src_len { fail Error { at: cur, fault: .UnexpectedEof } }
+    let max_elements = options.max_elements.to_u64()
+    if cur_len >= max_elements {
+        fail Error { at: cur, fault: .ElementLimit { max: max_elements } }
+    }
+    let b = src[cur]
+    children = 0
+
+    if b <= 0x7f {
+        out_meta = TAG_UINT
+        out_payload = b.to_u64()
+        at = cur + 1
+        return
+    }
+    if b >= 0xe0 {
+        out_meta = TAG_INT
+        out_payload = b.to_i8().to_i64().to_u64()
+        at = cur + 1
+        return
+    }
+    if is_fixstr(b) {
+        let start = cur + 1
+        let len = (b & 0x1f).to_u64()
+        check_str_span(src_len, cur, start, len, options.max_string_bytes.to_u64())?
+        let end = start + len
+        if options.validate_utf8 && !is_ascii_short(src, start, len) {
+            validate_utf8_at(src[start..end], start)?
+        }
+        out_meta = TapeNode.str_meta(len)
+        out_payload = start
+        at = end
+        return
+    }
+    if b < 0xa0 {
+        check_depth_limit(cur, depth, options.max_depth.to_u64())?
+        let count = (b & 0x0f).to_u64()
+        let next = cur + 1
+        if is_fixarray(b) {
+            check_array_count(src_len, cur, next, count, options.max_array_len.to_u64())?
+            out_meta = TAG_ARRAY | (count << 32)
+            children = count
+        } else {
+            check_map_count(src_len, cur, next, count, options.max_map_len.to_u64())?
+            out_meta = TAG_MAP | (count << 32)
+            children = count << 1
+        }
+        out_payload = cur_len + 1
+        at = next
+        return
+    }
+
+    match b {
+        FMT_NIL => {
+            out_meta = TAG_NIL
+            out_payload = 0
+            at = cur + 1
+        },
+        FMT_FALSE => {
+            out_meta = TAG_FALSE
+            out_payload = 0
+            at = cur + 1
+        },
+        FMT_TRUE => {
+            out_meta = TAG_TRUE
+            out_payload = 0
+            at = cur + 1
+        },
+        FMT_U8 | FMT_U16 | FMT_U32 | FMT_U64 => {
+            let value = 0
+            let next = 0
+            load_uint_tag(src, cur, b, mut value, mut next)?
+            out_meta = TAG_UINT
+            out_payload = value
+            at = next
+        },
+        FMT_I8 | FMT_I16 | FMT_I32 | FMT_I64 => {
+            let value = 0
+            let next = 0
+            load_int_tag(src, cur, b, mut value, mut next)?
+            out_meta = if value < 0 { TAG_INT } else { TAG_UINT }
+            out_payload = value.to_u64()
+            at = next
+        },
+        FMT_F32 => {
+            out_payload = load_f32_at(src, cur)?.to_bits().to_u64()
+            out_meta = TAG_F32
+            at = cur + 5
+        },
+        FMT_F64 => {
+            out_payload = load_f64_at(src, cur)?.to_bits()
+            out_meta = TAG_F64
+            at = cur + 9
+        },
+        FMT_FIXEXT1 | FMT_FIXEXT2 | FMT_FIXEXT4 | FMT_FIXEXT8 | FMT_FIXEXT16 => {
+            let (kind, start, ext_len) = parse_fixext_header(
+                src, cur, b, options.max_ext_bytes.to_u64(),
+            )?
+            let end = start + ext_len
+            decode_ext_node(
+                src, options, cur, kind, start, ext_len, mut out_meta, mut out_payload,
+            )?
+            at = end
+        },
+        FMT_ARRAY16 | FMT_ARRAY32 => {
+            check_depth_limit(cur, depth, options.max_depth.to_u64())?
+            let (next, count) = parse_count_prefix(src, cur, b, FMT_ARRAY16)?
+            check_array_count(src_len, cur, next, count, options.max_array_len.to_u64())?
+            out_meta = TAG_ARRAY | (count << 32)
+            out_payload = cur_len + 1
+            children = count
+            at = next
+        },
+        FMT_MAP16 | FMT_MAP32 => {
+            check_depth_limit(cur, depth, options.max_depth.to_u64())?
+            let (next, count) = parse_count_prefix(src, cur, b, FMT_MAP16)?
+            check_map_count(src_len, cur, next, count, options.max_map_len.to_u64())?
+            out_meta = TAG_MAP | (count << 32)
+            out_payload = cur_len + 1
+            children = count << 1
+            at = next
+        },
+        FMT_BIN8 | FMT_BIN16 | FMT_BIN32 => {
+            let (start, end) = parse_bin_span(src, cur, b, options.max_binary_bytes.to_u64())?
+            out_meta = TAG_BIN | ((end - start) << 8)
+            out_payload = start
+            at = end
+        },
+        FMT_STR8 | FMT_STR16 | FMT_STR32 => {
+            // Keep `len` directly for `str_meta` instead of subtracting `end - start`.
+            let (start, len) = parse_len_prefix(src, cur, b, FMT_STR8, FMT_STR16, 0)?
+            check_str_span(src_len, cur, start, len, options.max_string_bytes.to_u64())?
+            let end = start + len
+            if options.validate_utf8 && len > 0 {
+                validate_utf8_at(src[start..end], start)?
+            }
+            out_meta = TapeNode.str_meta(len)
+            out_payload = start
+            at = end
+        },
+        FMT_EXT8 | FMT_EXT16 | FMT_EXT32 => {
+            let (kind, start, ext_len) = parse_ext_header(src, cur, options.max_ext_bytes.to_u64())?
+            let end = start + ext_len
+            decode_ext_node(
+                src, options, cur, kind, start, ext_len, mut out_meta, mut out_payload,
+            )?
+            at = end
+        },
+        _ => fail Error { at: cur, fault: .InvalidFormat { byte: b } },
+    }
+}
+
+/// Deep continuation for `parse_tape` once more than 16 nonempty containers are open at once.
+/// Only its patch stack stays inline (zero-allocation) up to 128 simultaneously open nonempty
+/// containers, spilling to `Vec` past 128; `nodes` may still grow if the initial estimate is small.
+@cold
+priv fn parse_tape_deep(
+    src: [u8],
+    options: Options,
+    mut nodes: buf<TapeNode>,
+    seed: [PatchFrame; 16],
+    pending: PatchFrame,
+    seed_need: u64,
+    seed_at: u64,
+) fails { Error } {
+    let stack = PatchStack.from_fast(seed, pending)
+    let need = seed_need
+    let at = seed_at
+    let out_meta = 0
+    let out_payload = 0
+    let children = 0
+
+    while need > 0 {
+        let cur_len = nodes.len()
+        parse_one(
+            src, options, stack.depth, cur_len, mut at, mut out_meta, mut out_payload, mut children,
+        )?
+        nodes.push(TapeNode { meta: out_meta, payload: out_payload })
+        if children > 0 {
+            stack.push(PatchFrame { node_index: cur_len, remaining: need - 1 })
+            need = children
+        } else {
+            need -= 1
+            if need == 0 {
+                let end_index = cur_len + 1
+                while need == 0 {
+                    let .Some(frame) = stack.pop() else { break }
+                    need = close_container(mut nodes, frame, end_index)
+                }
+                // Exit here so the common backedge stays unconditionally taken.
+                if need == 0 { break }
+            }
+        }
+    }
+
+    check_trailing(at, src.len())?
+}
+
+/// Parses and validates one complete MessagePack value from `src` into `nodes`, rejecting trailing
+/// bytes with `Fault.TrailingBytes`.
+priv fn parse_tape(src: [u8], options: Options, mut nodes: buf<TapeNode>) fails { Error } {
+    // One `nodes.push` per iteration with a 16-slot inline patch stack; hands off to
+    // `parse_tape_deep` past 16 open nonempty containers without re-decoding the 17th container.
+    let stack: [PatchFrame; 16] = [EMPTY_PATCH_FRAME; 16]
+    let depth = 0
+    let need: u64 = 1
+    let at = 0
+    let out_meta = 0
+    let out_payload = 0
+    let children = 0
+
+    while need > 0 {
+        let cur_len = nodes.len()
+        parse_one(
+            src, options, depth, cur_len, mut at, mut out_meta, mut out_payload, mut children,
+        )?
+        nodes.push(TapeNode { meta: out_meta, payload: out_payload })
+        if children > 0 {
+            if depth >= PATCH_FAST_DEPTH {
+                let pending = PatchFrame { node_index: cur_len, remaining: need - 1 }
+                parse_tape_deep(src, options, mut nodes, stack, pending, children, at)?
+                return
+            }
+            stack[depth] = PatchFrame { node_index: cur_len, remaining: need - 1 }
+            depth += 1
+            need = children
+        } else {
+            need -= 1
+            if need == 0 {
+                let end_index = cur_len + 1
+                while depth > 0 && need == 0 {
+                    depth -= 1
+                    need = close_container(mut nodes, stack[depth], end_index)
+                }
+                // Exit here so the common backedge stays unconditionally taken.
+                if need == 0 { break }
+            }
+        }
+    }
+
+    check_trailing(at, src.len())?
+}
+
+@inline(always)
+priv fn Doc.node(d: Doc, node: Node) -> Option<TapeNode> {
+    let index = node.idx.to_u64()
+    if index >= d.nodes.len() { return .None }
+    .Some(d.nodes.get(index))
+}
+
+@inline(always)
+priv fn Doc.raw_span(d: Doc, off: u64, len: u64) -> Option<[u8]> {
+    let raw = d.raw.view_of()
+    if off <= raw.len() && raw.len() - off >= len {
+        .Some(raw[off..off + len])
+    } else {
+        .None
+    }
+}
+
+@inline(always)
+priv fn Doc.tagged_bytes(d: Doc, node: Node, want_tag: u64) -> Option<[u8]> {
+    let .Some(entry) = d.node(node) else { return .None }
+    if entry.tag() != want_tag { return .None }
+    d.raw_span(entry.payload, entry.span_len())
+}
+
+@inline(always)
+priv fn Doc.container_span(d: Doc, node: Node, want_tag: u64) -> ([TapeNode], u64) {
+    let nodes = d.nodes.view_of()
+    let index = node.idx.to_u64()
+    if index < nodes.len() {
+        let entry = nodes[index]
+        if entry.tag() == want_tag {
+            let end = if entry.payload <= nodes.len() { entry.payload } else { nodes.len() }
+            return (nodes[0..end], index + 1)
+        }
+    }
+    (nodes[0..0], 0)
+}
+
+/// Root node of the document (ordinal index `0`).
+@inline
+pub fn Doc.root(d: Doc) -> Node {
+    let _ = d
+    Node { idx: 0 }
+}
+
+/// Total parsed nodes in `d`.
+@inline
+pub fn Doc.node_count(d: Doc) -> u64 {
+    d.nodes.len()
+}
+
+/// Exact validated MessagePack wire bytes owned by `d`.
+@inline
+pub fn Doc.raw_bytes(d: Doc) -> [u8] {
+    d.raw.view_of()
+}
+
+/// High-level `Kind` of `node`, or `.Nil` when `node` is out of range.
+@inline
+pub fn Doc.kind(d: Doc, node: Node) -> Kind {
+    let .Some(entry) = d.node(node) else { return .Nil }
+    match entry.tag() {
+        TAG_NIL => .Nil,
+        TAG_FALSE | TAG_TRUE => .Bool,
+        TAG_INT => .Int,
+        TAG_UINT => .Uint,
+        TAG_F32 => .F32,
+        TAG_F64 => .F64,
+        TAG_STR => .Str,
+        TAG_BIN => .Bin,
+        TAG_EXT => .Ext,
+        TAG_TIMESTAMP => .Timestamp,
+        TAG_ARRAY => .Array,
+        TAG_MAP => .Map,
+        _ => .Nil,
+    }
+}
+
+/// True iff `node` is in range and holds `nil`.
+@inline
+pub fn Doc.is_nil(d: Doc, node: Node) -> bool {
+    let .Some(entry) = d.node(node) else { return false }
+    entry.tag() == TAG_NIL
+}
+
+/// Returns `bool` when `node` is a boolean.
+@inline
+pub fn Doc.as_bool(d: Doc, node: Node) -> Option<bool> {
+    let .Some(entry) = d.node(node) else { return .None }
+    match entry.tag() {
+        TAG_FALSE => .Some(false),
+        TAG_TRUE => .Some(true),
+        _ => .None,
+    }
+}
+
+/// Returns exact `u64` when `node` is a non-negative integer.
+@inline
+pub fn Doc.as_uint64(d: Doc, node: Node) -> Option<u64> {
+    let .Some(entry) = d.node(node) else { return .None }
+    if entry.tag() == TAG_UINT { .Some(entry.payload) } else { .None }
+}
+
+/// Returns exact `i64` when `node` is an integer fitting in `i64`.
+@inline
+pub fn Doc.as_int64(d: Doc, node: Node) -> Option<i64> {
+    let .Some(entry) = d.node(node) else { return .None }
+    let tag = entry.tag()
+    if tag == TAG_INT || (tag == TAG_UINT && entry.payload <= std.i64.MAX.to_u64()) {
+        .Some(entry.payload.to_i64())
+    } else {
+        .None
+    }
+}
+
+/// Returns `f32` when `node` is a `float 32`.
+@inline
+pub fn Doc.as_f32(d: Doc, node: Node) -> Option<f32> {
+    let .Some(entry) = d.node(node) else { return .None }
+    if entry.tag() == TAG_F32 { .Some(std.f32.from_bits(entry.payload.to_u32())) } else { .None }
+}
+
+/// Returns `f64` when `node` is a `float 64` or `float 32` (widened losslessly).
+@inline
+pub fn Doc.as_f64(d: Doc, node: Node) -> Option<f64> {
+    let .Some(entry) = d.node(node) else { return .None }
+    match entry.tag() {
+        TAG_F64 => .Some(std.f64.from_bits(entry.payload)),
+        TAG_F32 => .Some(std.f32.from_bits(entry.payload.to_u32()).to_f64()),
+        _ => .None,
+    }
+}
+
+/// Borrows the raw string bytes of `node` without copying or allocating. When decoded with
+/// `validate_utf8: false`, the returned slice may contain invalid UTF-8.
+@inline
+pub fn Doc.as_str_bytes(d: Doc, node: Node) -> Option<[u8]> {
+    d.tagged_bytes(node, TAG_STR)
+}
+
+/// Copies the string of `node` into an owned `str`, returning `.None` if `node` is not a `Str` or
+/// if its bytes are invalid UTF-8 (possible only when decoded with `validate_utf8: false`).
+pub fn Doc.as_str(d: Doc, node: Node) -> Option<str> {
+    let .Some(bytes) = d.as_str_bytes(node) else { return .None }
+    try {
+        .Some(decode_str_fast(bytes, 0)?)
+    } catch {
+        Error => .None,
+    }
+}
+
+/// Borrows the binary payload bytes of `node` without copying.
+@inline
+pub fn Doc.as_bin(d: Doc, node: Node) -> Option<[u8]> {
+    d.tagged_bytes(node, TAG_BIN)
+}
+
+/// Borrows the extension payload of `node` as an `ExtRef` without copying.
+@inline
+pub fn Doc.as_ext(d: Doc, node: Node) -> Option<ExtRef> {
+    let .Some(entry) = d.node(node) else { return .None }
+    if entry.tag() != TAG_EXT { return .None }
+    let .Some(data) = d.raw_span(entry.payload, entry.ext_len()) else { return .None }
+    .Some(ExtRef { kind: entry.ext_kind(), data })
+}
+
+/// Returns the validated `Timestamp` of `node`.
+@inline
+pub fn Doc.as_timestamp(d: Doc, node: Node) -> Option<Timestamp> {
+    let .Some(entry) = d.node(node) else { return .None }
+    if entry.tag() == TAG_TIMESTAMP { .Some(entry.timestamp()) } else { .None }
+}
+
+/// Element count for `Array`, pair count for `Map`, byte length for `Str`/`Bin`/`Ext`, else `0`.
+@inline
+pub fn Doc.len(d: Doc, node: Node) -> u64 {
+    let .Some(entry) = d.node(node) else { return 0 }
+    match entry.tag() {
+        TAG_ARRAY | TAG_MAP => entry.count(),
+        TAG_STR | TAG_BIN => entry.span_len(),
+        TAG_EXT => entry.ext_len(),
+        _ => 0,
+    }
+}
+
+/// Returns the first child node of an `Array` or first key node of a `Map`, or `.None` if empty
+/// or not a container.
+@inline
+pub fn Doc.first_child(d: Doc, container: Node) -> Option<Node> {
+    let .Some(entry) = d.node(container) else { return .None }
+    if !entry.is_container() || entry.count() == 0 { return .None }
+    .Some(Node { idx: (container.idx.to_u64() + 1).to_u32() })
+}
+
+/// Returns the next sibling after `child` within `container` in O(1), skipping nested subtrees.
+/// Checks containment by tape interval only, so callers must pass a direct child of `container`.
+/// Returns `.None` if `container` is not an `Array`/`Map` or `child` lies outside its interval.
+@inline
+pub fn Doc.next_sibling(d: Doc, container: Node, child: Node) -> Option<Node> {
+    let .Some(parent) = d.node(container) else { return .None }
+    if !parent.is_container() { return .None }
+    let end_index = parent.payload
+    let child_index = child.idx.to_u64()
+    if child_index <= container.idx.to_u64() || child_index >= end_index { return .None }
+    let .Some(entry) = d.node(child) else { return .None }
+    let next = entry.after(child_index)
+    if next < end_index { .Some(Node { idx: next.to_u32() }) } else { .None }
+}
+
+/// Returns the value node paired with a map's `key_node` in O(1).
+@inline
+pub fn Doc.entry_value(d: Doc, key_node: Node) -> Node {
+    let .Some(entry) = d.node(key_node) else {
+        return Node { idx: d.nodes.len().to_u32() }
+    }
+    Node { idx: entry.after(key_node.idx.to_u64()).to_u32() }
+}
+
+/// Zero-allocation, `Copy` forward cursor over an `Array` node's direct elements.
+@derive(Copy)
+pub struct ArrayIter {
+    priv nodes: [TapeNode]
+    priv cur: u64
+}
+
+/// Creates a forward cursor over `array_node`'s elements (empty if `array_node` is not an `Array`).
+@inline
+pub fn Doc.array_iter(d: Doc, array_node: Node) -> ArrayIter {
+    let (nodes, cur) = d.container_span(array_node, TAG_ARRAY)
+    ArrayIter { nodes, cur }
+}
+
+/// Advances `it` to the next direct array element in O(1), skipping nested subtrees.
+@inline
+pub fn ArrayIter.next(mut it: ArrayIter) -> Option<Node> {
+    let cur = it.cur
+    if cur >= it.nodes.len() { return .None }
+    it.cur = it.nodes[cur].after(cur)
+    .Some(Node { idx: cur.to_u32() })
+}
+
+/// Zero-allocation, `Copy` forward cursor over a `Map` node's direct `(key, value)` pairs.
+@derive(Copy)
+pub struct MapIter {
+    priv nodes: [TapeNode]
+    priv cur: u64
+}
+
+/// Creates a forward cursor over `map_node`'s `(key, value)` pairs (empty if not a `Map`).
+@inline
+pub fn Doc.map_iter(d: Doc, map_node: Node) -> MapIter {
+    let (nodes, cur) = d.container_span(map_node, TAG_MAP)
+    MapIter { nodes, cur }
+}
+
+/// Advances `it` to the next direct `(key, value)` pair in O(1), skipping nested subtrees.
+@inline
+pub fn MapIter.next(mut it: MapIter) -> Option<(Node, Node)> {
+    let cur = it.cur
+    let end = it.nodes.len()
+    if cur >= end { return .None }
+    let value_index = it.nodes[cur].after(cur)
+    if value_index >= end {
+        it.cur = end
+        return .None
+    }
+    it.cur = it.nodes[value_index].after(value_index)
+    .Some((Node { idx: cur.to_u32() }, Node { idx: value_index.to_u32() }))
+}
+
+/// Compares `raw[off..off + key.len()]` with `key`.
+@inline(always)
+priv fn key_eq(raw: [u8], off: u64, key: [u8]) -> bool
+    requires off <= raw.len()
+    requires raw.len() - off >= key.len()
+{
+    // Keep 1..=3-byte keys inline because `std.bytes.eq` sends them to an out-of-line fallback;
+    // `std.bytes.eq` already compares 4..=16 bytes inline with overlapping scalar loads.
+    let len = key.len()
+    if len == 0 { return true }
+    if len < 4 {
+        let mid = len >> 1
+        let last = len - 1
+        return raw[off] == key[0] && raw[off + mid] == key[mid] && raw[off + last] == key[last]
+    }
+    std.bytes.eq(raw[off..off + len], key)
+}
+
+/// Returns element `index` of an `Array` node (O(index) with O(1) nested-subtree skips).
+pub fn Doc.at(d: Doc, array_node: Node, index: u64) -> Option<Node> {
+    let (span, first) = d.container_span(array_node, TAG_ARRAY)
+    let end = span.len()
+    if first == 0 || first >= end { return .None }
+    let count = span[first - 1].count()
+    if index >= count { return .None }
+    let cur = first
+    let i = 0
+    while i < index && cur < end {
+        cur = span[cur].after(cur)
+        i += 1
+    }
+    if cur < end { .Some(Node { idx: cur.to_u32() }) } else { .None }
+}
+
+/// Looks up the first value matching string `key` in a `Map` node with zero heap allocations.
+pub fn Doc.get(d: Doc, map_node: Node, key: view str) -> Option<Node> {
+    let (span, first) = d.container_span(map_node, TAG_MAP)
+    let end = span.len()
+    if first >= end { return .None }
+    let key_bytes: [u8] = key
+    let key_len = key_bytes.len()
+    let want_meta = TapeNode.str_meta(key_len)
+    let raw = d.raw.view_of()
+    let raw_len = raw.len()
+    let cur = first
+    while cur < end {
+        let key_entry = span[cur]
+        let value_index = if key_entry.meta == want_meta {
+            let off = key_entry.payload
+            let next = cur + 1
+            if off <= raw_len && raw_len - off >= key_len && key_eq(raw, off, key_bytes) {
+                return .Some(Node { idx: next.to_u32() })
+            }
+            next
+        } else {
+            key_entry.after(cur)
+        }
+        if value_index >= end { return .None }
+        cur = span[value_index].after(value_index)
+    }
+    .None
+}
+
+/// One open container while materializing a pre-order tape subtree iteratively.
+priv enum ValueFrame {
+    Array { items: Vec<Value>, remaining: u64 }
+    Map { entries: Vec<Entry>, pending_key: Option<Value>, remaining_pairs: u64 }
+}
+
+@inline(always)
+priv fn ValueFrame.open(tag: u64, count: u64, available: u64) -> ValueFrame {
+    if tag == TAG_MAP {
+        let max_pairs = available >> 1
+        let cap = if count < max_pairs { count } else { max_pairs }
+        .Map { entries: Vec.with_capacity<Entry>(cap), pending_key: .None, remaining_pairs: count }
+    } else {
+        let cap = if count < available { count } else { available }
+        .Array { items: Vec.with_capacity<Value>(cap), remaining: count }
+    }
+}
+
+@inline
+priv fn Doc.scalar_value(d: Doc, entry: TapeNode) -> Value {
+    match entry.tag() {
+        TAG_NIL => .Nil,
+        TAG_FALSE => .Bool(false),
+        TAG_TRUE => .Bool(true),
+        TAG_INT => .Int(entry.payload.to_i64()),
+        TAG_UINT => .Uint(entry.payload),
+        TAG_F32 => .F32(std.f32.from_bits(entry.payload.to_u32())),
+        TAG_F64 => .F64(std.f64.from_bits(entry.payload)),
+        TAG_STR => {
+            let off = entry.payload
+            let .Some(slice) = d.raw_span(off, entry.span_len()) else { return .Nil }
+            let text = try {
+                decode_str_fast(slice, off)?
+            } catch {
+                Error => std.text.from_utf8_lossy(slice),
+            }
+            .Str(text)
+        },
+        TAG_BIN => {
+            let len = entry.span_len()
+            let .Some(slice) = d.raw_span(entry.payload, len) else { return .Nil }
+            let out = Vec.with_capacity<u8>(len)
+            if len > 0 {
+                out.push_bytes(slice)
+            }
+            .Bin(out)
+        },
+        TAG_EXT => {
+            let .Some(slice) = d.raw_span(entry.payload, entry.ext_len()) else { return .Nil }
+            .Ext(Ext.from_slice(entry.ext_kind(), slice))
+        },
+        TAG_TIMESTAMP => .Timestamp(entry.timestamp()),
+        _ => .Nil,
+    }
+}
+
+/// Materializes `node` (and its subtree) iteratively into an owned `Value`. When `d` was decoded
+/// with `Options { validate_utf8: false, .. }`, invalid UTF-8 bytes in `Str` nodes are replaced
+/// with `U+FFFD` (matching `std.text.from_utf8_lossy`); use `Doc.as_str` to reject invalid UTF-8 as
+/// `.None` or `Doc.as_str_bytes` to inspect the raw bytes.
+pub fn Doc.to_value(d: Doc, node: Node) -> Value {
+    let nodes = d.nodes.view_of()
+    let node_len = nodes.len()
+    let cur = node.idx.to_u64()
+    if cur >= node_len { return .Nil }
+    let frames: Vec<ValueFrame> = []
+
+    // Tape nodes sit in exact depth-first pre-order, so one forward cursor walks the whole subtree.
+    while cur < node_len {
+        let entry = nodes[cur]
+        cur += 1
+        let tag = entry.tag()
+        let val: Value = if tag < TAG_ARRAY {
+            d.scalar_value(entry)
+        } else {
+            let count = entry.count()
+            if count > 0 {
+                frames.push(ValueFrame.open(tag, count, node_len - cur))
+                continue
+            }
+            if tag == TAG_MAP { .Map([]) } else { .Array([]) }
+        }
+
+        // Fold the completed value upward until an enclosing container still awaits children.
+        while true {
+            let .Some(top) = frames.try_pop() else { return val }
+            match move top {
+                .Array { items, remaining } => {
+                    items.push(move val)
+                    if remaining > 1 {
+                        frames.push(.Array { items: move items, remaining: remaining - 1 })
+                        break
+                    }
+                    val = .Array(move items)
+                },
+                .Map { entries, pending_key, remaining_pairs } => {
+                    match move pending_key {
+                        .None => {
+                            frames.push(.Map {
+                                entries: move entries,
+                                pending_key: .Some(move val),
+                                remaining_pairs,
+                            })
+                            break
+                        },
+                        .Some(key) => {
+                            entries.push(Entry { key: move key, value: move val })
+                            if remaining_pairs > 1 {
+                                frames.push(.Map {
+                                    entries: move entries,
+                                    pending_key: .None,
+                                    remaining_pairs: remaining_pairs - 1,
+                                })
+                                break
+                            }
+                            val = .Map(move entries)
+                        },
+                    }
+                },
+            }
+        }
+    }
+    .Nil
+}

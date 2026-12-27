@@ -1,0 +1,815 @@
+/// Single-pass iterative YAML 1.2.2 block parser and stream framing.
+/// Tracks `pos` and `line_start` only on the hot path; line/column numbers are computed strictly
+/// on failure in [[offset_to_line_col]].
+namespace yaml
+
+priv fn open_block_map_key(
+    src: [u8], mut p: Parser, item_start: u64, key_start: u64, key_end: u64, empty_key: bool,
+    key_prop: PendingProp, start_col: i32, next_pos: u64,
+    mut need_val: bool, mut on_same_line: bool, mut can_compact: bool, mut at_line_start: bool,
+) fails { Error } {
+    let outer: PendingProp = take_outer_prop(mut p)
+    let map_idx: u32 = push_node(src, mut p, RawNode {
+        hdr: KIND_MAP,
+        aux: 0u32,
+        start: item_start.to_u32(),
+        len: 1u32,
+    }, item_start)?
+    if !prop_is_empty(outer) { attach_prop(src, mut p, map_idx, outer)? }
+    let kid: u32 = if empty_key {
+        push_empty_scalar(src, mut p, key_start)?
+    } else {
+        push_node(src, mut p, RawNode {
+            hdr: KIND_SCALAR | (STYLE_PLAIN << STYLE_SHIFT),
+            aux: 0u32,
+            start: key_start.to_u32(),
+            len: (key_end - key_start).to_u32(),
+        }, key_start)?
+    }
+    if !prop_is_empty(key_prop) { attach_prop(src, mut p, kid, key_prop)? }
+    push_frame(src, mut p, Frame {
+        node_idx: map_idx,
+        count: 1u32,
+        indent: start_col,
+        kind_flags: FK_BMAP_VAL,
+    }, item_start)?
+    p.pos = next_pos
+    need_val = true
+    on_same_line = true
+    can_compact = false
+    at_line_start = false
+}
+
+priv fn push_block_map_plain_key(
+    src: [u8], mut p: Parser, mut fr: Frame, top: u64, key_start: u64, raw_end: u64,
+    key_prop: PendingProp,
+    mut need_val: bool, mut on_same_line: bool, mut can_compact: bool, mut at_line_start: bool,
+) fails { Error } {
+    let key_end: u64 = trim_hws_end(src, key_start, raw_end)
+    let kid: u32 = push_node(src, mut p, RawNode {
+        hdr: KIND_SCALAR | (STYLE_PLAIN << STYLE_SHIFT),
+        aux: 0u32,
+        start: key_start.to_u32(),
+        len: (key_end - key_start).to_u32(),
+    }, key_start)?
+    if !prop_is_empty(key_prop) { attach_prop(src, mut p, kid, key_prop)? }
+    fr.count += 1u32
+    fr.kind_flags = FK_BMAP_VAL
+    p.frames.set(top, fr)
+    p.pos = raw_end + 1u64
+    need_val = true
+    on_same_line = true
+    can_compact = false
+    at_line_start = false
+}
+
+priv struct Parser {
+    priv nodes: buf<RawNode>,
+    priv arena: std.bytes.Bytes,
+    priv props: buf<NodeProps>,
+    priv docs: buf<NodeId>,
+    priv anchors: buf<AnchorEntry>,
+    priv frames: buf<Frame>,
+    priv tag_handles: buf<TagHandle>,
+    priv outer_props: buf<PendingProp>,
+    priv keys: KeyClasses,
+    priv anchor_tab: buf<u32>,
+    priv anchor_hashes: buf<u64>,
+    priv anchor_count: u64,
+    priv pos: u64,
+    priv line_start: u64,
+    priv next_json_only: u64,
+    priv doc_idx: u32,
+    priv seen_yaml_dir: bool,
+    priv has_directives: bool,
+    priv allow_multi: bool,
+    priv opts: Options,
+}
+
+/// Rejects any `nb-json`-only character before the quoted scalar spanning `open_off..=close_off`
+/// and advances `p.next_json_only` past `close_off`.
+@inline(always)
+priv fn consume_quoted_json_only(
+    src: [u8], mut p: Parser, open_off: u64, close_off: u64,
+) fails { Error } {
+    if p.next_json_only <= close_off {
+        if p.next_json_only <= open_off {
+            fail make_json_only_err(src, p.next_json_only)
+        }
+        p.next_json_only = find_next_json_only(src, close_off + 1)
+    }
+}
+
+/// Whether a block-context node with a preceding-line anchor already opened its implicit wrapper
+/// mapping before parsing the node itself.
+@derive(Copy, Eq)
+priv enum PreOpenMap {
+    Deferred,
+    Alias,
+    Flow(u64),
+}
+
+/// Returns whether the alias at `pos` is followed by a same-line block mapping colon.
+@inline
+priv fn alias_opens_block_map(src: [u8], pos: u64) -> bool {
+    let end: u64 = pos + 1u64
+    while end < src.len && is_anchor_char(src[end]) { end += 1u64 }
+    let after: u64 = skip_hws(src, end)
+    after < src.len && src[after] == ':'
+}
+
+/// Parses a double- or single-quoted scalar starting at `start` (where `c` is `"` or `'`).
+@inline
+priv fn parse_quoted_scalar(
+    src: [u8], mut p: Parser, start: u64, c: u8, indent: i32,
+) -> u32 fails { Error } {
+    let n: u64 = src.len
+    let cs: u64 = start + 1u64
+    let is_double: bool = c == '"'
+    let style: u32 = if is_double { STYLE_DOUBLE } else { STYLE_SINGLE }
+    let hit: u64 = if is_double { scan_double_fast(src, cs) } else { scan_single_fast(src, cs) }
+    let fast: bool = hit < n && src[hit] == c
+        && (is_double || hit + 1u64 >= n || src[hit + 1u64] != '\'')
+    let id: u32 = if fast {
+        p.pos = hit + 1u64
+        push_node(src, mut p, RawNode {
+            hdr: KIND_SCALAR | (style << STYLE_SHIFT),
+            aux: 0u32,
+            start: cs.to_u32(),
+            len: (hit - cs).to_u32(),
+        }, start)?
+    } else {
+        let (a_s, a_l): (u32, u32) = if is_double {
+            parse_double_cold(src, mut p, start, cs, hit, indent)?
+        } else {
+            parse_single_cold(src, mut p, start, cs, hit, indent)?
+        }
+        push_node(src, mut p, RawNode {
+            hdr: KIND_SCALAR | (style << STYLE_SHIFT) | FLAG_IN_ARENA,
+            aux: start.to_u32(),
+            start: a_s,
+            len: a_l,
+        }, start)?
+    }
+    consume_quoted_json_only(src, mut p, start, p.pos - 1u64)?
+    id
+}
+
+/// Parses a single-line or multiline block-context quoted scalar, flow collection, or alias.
+/// Returns `node_idx`.
+@inline
+priv fn parse_block_nonplain(
+    src: [u8], mut p: Parser, parent_ind: i32, inline_pp: PendingProp,
+) -> u32 fails { Error } {
+    let start: u64 = p.pos
+    let c: u8 = src[start]
+    if c == '"' || c == '\'' {
+        let id: u32 = parse_quoted_scalar(src, mut p, start, c, parent_ind)?
+        if !prop_is_empty(inline_pp) { attach_prop(src, mut p, id, inline_pp)? }
+        return id
+    }
+    if c == '[' || c == '{' {
+        return parse_flow(src, mut p, parent_ind, inline_pp)?
+    }
+    if c == '*' {
+        let id: u32 = parse_alias(src, mut p)?
+        if !prop_is_empty(inline_pp) { attach_prop(src, mut p, id, inline_pp)? }
+        return id
+    }
+    fail make_err(src, .Syntax, start, "unexpected token in YAML document")
+}
+
+/// Parses one YAML document body starting with `FK_DOC` pushed on `p.frames`.
+/// Returns `true` if terminated by an explicit `...` marker (which is consumed).
+@overflow(wrap)
+priv fn parse_doc_body(src: [u8], mut p: Parser, explicit_start: bool) -> bool fails { Error } {
+    let n: u64 = src.len
+    let need_val: bool = true
+    let on_same_line: bool = explicit_start
+    let can_compact: bool = false
+    let at_line_start: bool = !explicit_start
+    let doc_done: bool = false
+
+    while !doc_done {
+        if need_val {
+            let had_tab: bool = false
+            let tab_off: u64 = 0u64
+            if on_same_line {
+                let before_ws: u64 = p.pos
+                let i: u64 = before_ws
+                while i < n {
+                    let ch: u8 = src[i]
+                    if ch == ' ' {
+                        i += 1u64
+                    } else if ch == '\t' {
+                        if !had_tab { had_tab = true; tab_off = i }
+                        i += 1u64
+                    } else {
+                        break
+                    }
+                }
+                p.pos = i
+                if p.pos >= n || is_break(src[p.pos]) || (src[p.pos] == '#' && p.pos > before_ws) {
+                    if p.pos < n && src[p.pos] == '#' { p.pos = skip_to_eol(src, p.pos) }
+                    if p.pos < n {
+                        consume_line_end(src, mut p)
+                        at_line_start = true
+                    } else {
+                        at_line_start = false
+                    }
+                    on_same_line = false
+                    can_compact = false
+                    had_tab = false
+                }
+            }
+            if !on_same_line {
+                if at_line_start {
+                    skip_blank_and_comments(src, mut p)
+                }
+                if p.pos >= n || (p.pos == p.line_start && is_any_doc_marker(src, p.pos)) {
+                    close_all_frames(src, mut p, true)?
+                    doc_done = true
+                    break
+                }
+                let sp: u64 = count_spaces(src, p.pos)
+                let nw: u64 = p.pos + sp
+                let top: u64 = p.frames.len() - 1u64
+                let fr: Frame = p.frames.get(top)
+                let fk: u16 = fr.kind_flags & FK_MASK
+                let parent_ind: i32 = fr.indent
+                let col: i32 = sp.to_i32()
+                let min_seq: i32 = if fk == FK_BMAP_VAL || fk == FK_BMAP_EXP_KEY {
+                    parent_ind
+                } else {
+                    parent_ind + 1i32
+                }
+                let is_seq_dash: bool = nw < n && src[nw] == '-' && is_ws_or_eof_at(src, nw + 1u64)
+                if col <= parent_ind && !(is_seq_dash && col == min_seq) {
+                    let outer: PendingProp = take_outer_prop(mut p)
+                    let eid: u32 = push_empty_scalar(src, mut p, p.pos)?
+                    if !prop_is_empty(outer) { attach_prop(src, mut p, eid, outer)? }
+                    doc_done = finish_value(mut p)
+                    need_val = false
+                    at_line_start = true
+                    continue
+                }
+                if nw < n && src[nw] == '\t' {
+                    had_tab = true
+                    tab_off = nw
+                    p.pos = skip_hws(src, nw)
+                } else {
+                    p.pos = nw
+                }
+            }
+
+            let top: u64 = p.frames.len() - 1u64
+            let fr: Frame = p.frames.get(top)
+            let parent_ind: i32 = fr.indent
+            let item_start: u64 = p.pos
+            let item_line: u64 = p.line_start
+            let start_col: i32 = (item_start - item_line).to_i32()
+            let c: u8 = src[item_start]
+
+            // Ultra-fast path: unannotated plain scalar or plain mapping key.
+            if c != '&' && c != '!' && c != '-' && c != '?' && c != ':'
+                && c != '"' && c != '\'' && c != '[' && c != '{'
+                && c != '|' && c != '>' && c != '*' && c != '#'
+                && c != ',' && c != ']' && c != '}' && c != '%' && c != '@' && c != '`'
+            {
+                let raw_end: u64 = scan_plain_fast(src, item_start, false)
+                if raw_end < n && src[raw_end] == ':' && is_ws_or_eof_at(src, raw_end + 1u64) {
+                    if on_same_line && !can_compact {
+                        fail make_err(src, .Syntax, raw_end, "mapping values are not allowed in this context")
+                    }
+                    if had_tab {
+                        fail make_err(src, .InvalidTab, tab_off, "tab character cannot be used for indentation")
+                    }
+                    check_implicit_key_len(src, item_start, raw_end)?
+                    let key_end: u64 = trim_hws_end(src, item_start, raw_end)
+                    open_block_map_key(
+                        src, mut p, item_start, item_start, key_end, false, prop_empty(), start_col, raw_end + 1u64,
+                        mut need_val, mut on_same_line, mut can_compact, mut at_line_start,
+                    )?
+                    continue
+                }
+                let val_end: u64 = trim_hws_end(src, item_start, raw_end)
+                let fast_single: bool = true
+                let next_pos: u64 = raw_end
+                let next_at_ls: bool = false
+                if raw_end < n && is_break(src[raw_end]) {
+                    let nx: u64 = consume_break(src, raw_end)
+                    if nx >= n {
+                        next_pos = n
+                        p.line_start = n
+                        next_at_ls = true
+                    } else {
+                        let nsp: u64 = count_spaces(src, nx)
+                        let nnw: u64 = nx + nsp
+                        if nnw >= n {
+                            next_pos = n
+                            p.line_start = nx
+                            next_at_ls = true
+                        } else {
+                            let nc: u8 = src[nnw]
+                            if nc == '#' || (nsp == 0u64 && is_any_doc_marker(src, nx)) {
+                                next_pos = nx
+                                p.line_start = nx
+                                next_at_ls = true
+                            } else if !is_break(nc) && nsp.to_i32() <= parent_ind {
+                                next_pos = nx
+                                p.line_start = nx
+                                next_at_ls = true
+                            } else {
+                                fast_single = false
+                            }
+                        }
+                    }
+                }
+                let outer: PendingProp = take_outer_prop(mut p)
+                let sid: u32 = if fast_single {
+                    p.pos = next_pos
+                    at_line_start = next_at_ls
+                    push_node(src, mut p, RawNode {
+                        hdr: KIND_SCALAR | (STYLE_PLAIN << STYLE_SHIFT),
+                        aux: 0u32,
+                        start: item_start.to_u32(),
+                        len: (val_end - item_start).to_u32(),
+                    }, item_start)?
+                } else {
+                    let (su, lu, in_a): (u32, u32, bool) = parse_plain_multiline(
+                        src, mut p, item_start, val_end, raw_end, parent_ind, false,
+                    )?
+                    at_line_start = false
+                    push_node(src, mut p, RawNode {
+                        hdr: KIND_SCALAR | (STYLE_PLAIN << STYLE_SHIFT) | (if in_a { FLAG_IN_ARENA } else { 0u32 }),
+                        aux: if in_a { item_start.to_u32() } else { 0u32 },
+                        start: su,
+                        len: lu,
+                    }, item_start)?
+                }
+                if !prop_is_empty(outer) { attach_prop(src, mut p, sid, outer)? }
+                doc_done = finish_value(mut p)
+                need_val = false
+                continue
+            }
+
+            // Optional inline `&anchor` / `!tag` properties.
+            let inline_pp: PendingProp = prop_empty()
+            if c == '&' || c == '!' {
+                inline_pp = parse_inline_props(src, mut p)?
+                if p.pos < n && src[p.pos] == '#' { p.pos = skip_to_eol(src, p.pos) }
+                if p.pos >= n {
+                    let outer: PendingProp = take_outer_prop(mut p)
+                    let eid: u32 = push_empty_scalar(src, mut p, p.pos)?
+                    attach_prop(src, mut p, eid, inline_pp)?
+                    if !prop_is_empty(outer) { attach_prop(src, mut p, eid, outer)? }
+                    doc_done = finish_value(mut p)
+                    need_val = false
+                    at_line_start = false
+                    continue
+                }
+                if is_break(src[p.pos]) {
+                    consume_line_end(src, mut p)
+                    push_outer_prop(src, mut p, inline_pp)?
+                    on_same_line = false
+                    can_compact = false
+                    at_line_start = true
+                    continue
+                }
+                c = src[p.pos]
+            }
+
+            // Block sequence entry `- `.
+            if c == '-' && is_ws_or_eof_at(src, p.pos + 1u64) {
+                if !prop_is_empty(inline_pp) {
+                    fail make_err(src, .Syntax, p.pos, "properties cannot precede '-' on the same line")
+                }
+                if on_same_line && !can_compact {
+                    fail make_err(src, .Syntax, p.pos, "block sequence entries are not allowed on this line")
+                }
+                if had_tab {
+                    fail make_err(src, .InvalidTab, tab_off, "tab character cannot be used for indentation")
+                }
+                let outer: PendingProp = take_outer_prop(mut p)
+                let seq_idx: u32 = push_node(src, mut p, RawNode {
+                    hdr: KIND_SEQ,
+                    aux: 0u32,
+                    start: p.pos.to_u32(),
+                    len: 0u32,
+                }, p.pos)?
+                if !prop_is_empty(outer) { attach_prop(src, mut p, seq_idx, outer)? }
+                let seq_col: i32 = (p.pos - p.line_start).to_i32()
+                let indless: u16 = if seq_col == parent_ind { FF_INDENTLESS } else { 0u16 }
+                push_frame(src, mut p, Frame {
+                    node_idx: seq_idx,
+                    count: 0u32,
+                    indent: seq_col,
+                    kind_flags: FK_BSEQ_ITEM | indless,
+                }, p.pos)?
+                p.pos += 1u64
+                need_val = true
+                on_same_line = true
+                can_compact = true
+                at_line_start = false
+                continue
+            }
+
+            // Explicit block mapping key `? `.
+            if c == '?' && is_ws_or_eof_at(src, p.pos + 1u64) {
+                if !prop_is_empty(inline_pp) {
+                    fail make_err(src, .Syntax, p.pos, "properties cannot precede '?' on the same line")
+                }
+                if on_same_line && !can_compact {
+                    fail make_err(src, .Syntax, p.pos, "block mapping keys are not allowed on this line")
+                }
+                if had_tab {
+                    fail make_err(src, .InvalidTab, tab_off, "tab character cannot be used for indentation")
+                }
+                let outer: PendingProp = take_outer_prop(mut p)
+                let map_idx: u32 = push_node(src, mut p, RawNode {
+                    hdr: KIND_MAP,
+                    aux: 0u32,
+                    start: p.pos.to_u32(),
+                    len: 0u32,
+                }, p.pos)?
+                if !prop_is_empty(outer) { attach_prop(src, mut p, map_idx, outer)? }
+                push_frame(src, mut p, Frame {
+                    node_idx: map_idx,
+                    count: 0u32,
+                    indent: (p.pos - p.line_start).to_i32(),
+                    kind_flags: FK_BMAP_EXP_KEY,
+                }, p.pos)?
+                p.pos += 1u64
+                need_val = true
+                on_same_line = true
+                can_compact = true
+                at_line_start = false
+                continue
+            }
+
+            // Empty implicit block mapping key `: `.
+            if c == ':' && is_ws_or_eof_at(src, p.pos + 1u64) {
+                if on_same_line && !can_compact {
+                    fail make_err(src, .Syntax, p.pos, "mapping values are not allowed in this context")
+                }
+                if had_tab {
+                    fail make_err(src, .InvalidTab, tab_off, "tab character cannot be used for indentation")
+                }
+                let next_pos: u64 = p.pos + 1u64
+                open_block_map_key(
+                    src, mut p, item_start, p.pos, p.pos, true, inline_pp, start_col, next_pos,
+                    mut need_val, mut on_same_line, mut can_compact, mut at_line_start,
+                )?
+                continue
+            }
+
+            // Block scalar `|` or `>`.
+            if c == '|' || c == '>' {
+                let st: u32 = if c == '|' { STYLE_LITERAL } else { STYLE_FOLDED }
+                let sid: u32 = parse_block_scalar(src, mut p, st, parent_ind)?
+                let outer: PendingProp = take_outer_prop(mut p)
+                if !prop_is_empty(inline_pp) { attach_prop(src, mut p, sid, inline_pp)? }
+                if !prop_is_empty(outer) { attach_prop(src, mut p, sid, outer)? }
+                doc_done = finish_value(mut p)
+                need_val = false
+                at_line_start = p.pos == p.line_start
+                continue
+            }
+
+            // Quoted scalar, flow collection, or alias (may retroactively become a block map key).
+            if c == '"' || c == '\'' || c == '[' || c == '{' || c == '*' {
+                let outer: PendingProp = take_outer_prop(mut p)
+                let pass_pp: PendingProp = inline_pp
+                let outer_anc_attached: bool = false
+                let pre_open: PreOpenMap = if outer.has_anchor
+                    && c == '*'
+                    && alias_opens_block_map(src, p.pos)
+                {
+                    .Alias
+                } else if outer.has_anchor && (c == '[' || c == '{') && inline_pp.has_anchor {
+                    .Flow(outer.anchor_start.to_u64())
+                } else {
+                    .Deferred
+                }
+                if pre_open != .Deferred {
+                    // Open the implicit block mapping now so its preceding-line anchor shadows
+                    // older definitions while the alias or anchored flow key is parsed; neither an
+                    // alias nor an already-anchored flow node can hold the outer anchor itself.
+                    let map_idx: u32 = push_node(src, mut p, RawNode {
+                        hdr: KIND_MAP,
+                        aux: 0u32,
+                        start: item_start.to_u32(),
+                        len: 1u32,
+                    }, item_start)?
+                    attach_prop(src, mut p, map_idx, outer)?
+                    outer = prop_empty()
+                    push_frame(src, mut p, Frame {
+                        node_idx: map_idx,
+                        count: 1u32,
+                        indent: start_col,
+                        kind_flags: FK_BMAP_VAL,
+                    }, item_start)?
+                }
+                if (c == '[' || c == '{') && outer.has_anchor && !inline_pp.has_anchor {
+                    // Register a preceding-line anchor on the flow container before parsing its
+                    // body so aliases inside `[...]` / `{...}` resolve to it (and shadow any
+                    // earlier anchor of the same name). If `:` follows on the same line, the
+                    // anchor is transferred to the inserted implicit wrapper map.
+                    pass_pp.has_anchor = true
+                    pass_pp.anchor_start = outer.anchor_start
+                    pass_pp.anchor_len = outer.anchor_len
+                    outer.has_anchor = false
+                    outer.anchor_start = 0u32
+                    outer.anchor_len = 0u32
+                    outer_anc_attached = true
+                }
+                let nid: u32 = parse_block_nonplain(src, mut p, parent_ind, pass_pp)?
+                if p.line_start == item_line {
+                    let after: u64 = skip_hws(src, p.pos)
+                    if after < n && src[after] == ':' {
+                        if !is_ws_or_eof_at(src, after + 1u64) {
+                            fail make_err(src, .Syntax, after, "expected whitespace after ':' in block mapping")
+                        }
+                        if on_same_line && !can_compact {
+                            fail make_err(src, .Syntax, after, "mapping values are not allowed in this context")
+                        }
+                        if had_tab {
+                            fail make_err(src, .InvalidTab, tab_off, "tab character cannot be used for indentation")
+                        }
+                        check_implicit_key_len(src, item_start, after)?
+                        if pre_open == .Deferred {
+                            wrap_implicit_map(src, mut p, nid, item_start.to_u32(), start_col, outer, outer_anc_attached)?
+                        }
+                        p.pos = after + 1u64
+                        need_val = true
+                        on_same_line = true
+                        can_compact = false
+                        at_line_start = false
+                        continue
+                    }
+                }
+                match pre_open {
+                    .Deferred => {},
+                    .Flow(dup_off) => {
+                        fail make_err(src, .Syntax, dup_off, "duplicate anchor on node")
+                    },
+                    .Alias => fail make_err(
+                        src, .Syntax, item_start, "alias node cannot have anchor or tag",
+                    ),
+                }
+                if !prop_is_empty(outer) { attach_prop(src, mut p, nid, outer)? }
+                doc_done = finish_value(mut p)
+                need_val = false
+                at_line_start = false
+                continue
+            }
+
+            // Plain scalar starting with `-`/`?`/`:` (followed by non-ws) or preceded by inline prop.
+            if !block_is_plain_start(src, p.pos) {
+                if c == '%' && p.pos == p.line_start {
+                    fail make_err(src, .InvalidDirective, p.pos, "unexpected directive inside document")
+                }
+                fail make_err(src, .Syntax, p.pos, "unexpected indicator character")
+            }
+            let ps: u64 = p.pos
+            let raw_end: u64 = scan_plain_fast(src, ps, false)
+            if raw_end < n && src[raw_end] == ':' && is_ws_or_eof_at(src, raw_end + 1u64) {
+                if on_same_line && !can_compact {
+                    fail make_err(src, .Syntax, raw_end, "mapping values are not allowed in this context")
+                }
+                if had_tab {
+                    fail make_err(src, .InvalidTab, tab_off, "tab character cannot be used for indentation")
+                }
+                check_implicit_key_len(src, item_start, raw_end)?
+                let key_end: u64 = trim_hws_end(src, ps, raw_end)
+                open_block_map_key(
+                    src, mut p, item_start, ps, key_end, false, inline_pp, start_col, raw_end + 1u64,
+                    mut need_val, mut on_same_line, mut can_compact, mut at_line_start,
+                )?
+                continue
+            }
+            let val_end: u64 = trim_hws_end(src, ps, raw_end)
+            let outer: PendingProp = take_outer_prop(mut p)
+            let sid: u32 = if raw_end < n && is_break(src[raw_end]) {
+                let (su, lu, in_a): (u32, u32, bool) = parse_plain_multiline(
+                    src, mut p, ps, val_end, raw_end, parent_ind, false,
+                )?
+                at_line_start = false
+                push_node(src, mut p, RawNode {
+                    hdr: KIND_SCALAR | (STYLE_PLAIN << STYLE_SHIFT) | (if in_a { FLAG_IN_ARENA } else { 0u32 }),
+                    aux: if in_a { ps.to_u32() } else { 0u32 },
+                    start: su,
+                    len: lu,
+                }, ps)?
+            } else {
+                p.pos = raw_end
+                at_line_start = false
+                push_node(src, mut p, RawNode {
+                    hdr: KIND_SCALAR | (STYLE_PLAIN << STYLE_SHIFT),
+                    aux: 0u32,
+                    start: ps.to_u32(),
+                    len: (val_end - ps).to_u32(),
+                }, ps)?
+            }
+            if !prop_is_empty(inline_pp) { attach_prop(src, mut p, sid, inline_pp)? }
+            if !prop_is_empty(outer) { attach_prop(src, mut p, sid, outer)? }
+            doc_done = finish_value(mut p)
+            need_val = false
+            continue
+        }
+
+        // `need_val == false`: advance to next line and dispatch on top container frame.
+        if !at_line_start {
+            skip_rest_of_line_comments(src, mut p, "unexpected trailing content on line")?
+            at_line_start = true
+        } else {
+            skip_blank_and_comments(src, mut p)
+        }
+        if p.pos >= n || (p.pos == p.line_start && is_any_doc_marker(src, p.pos)) {
+            close_all_frames(src, mut p, false)?
+            doc_done = true
+            break
+        }
+        let sp: u64 = count_spaces(src, p.pos)
+        let nw: u64 = p.pos + sp
+        let col: i32 = sp.to_i32()
+        while p.frames.len() > 0u64 {
+            let top: u64 = p.frames.len() - 1u64
+            let fr: Frame = p.frames.get(top)
+            let fk: u16 = fr.kind_flags & FK_MASK
+            if fk == FK_BMAP_AFTER_EXP_KEY {
+                if col == fr.indent && nw < n && src[nw] == ':' && is_ws_or_eof_at(src, nw + 1u64) {
+                    p.pos = nw + 1u64
+                    fr.kind_flags = FK_BMAP_VAL
+                    p.frames.set(top, fr)
+                    need_val = true
+                    on_same_line = true
+                    can_compact = true
+                    at_line_start = false
+                    break
+                }
+                let _ = push_empty_scalar(src, mut p, p.pos)?
+                fr.count += 1u32
+                fr.kind_flags = FK_BMAP
+                p.frames.set(top, fr)
+                continue
+            }
+            if col < fr.indent {
+                close_container(src, mut p, fr.node_idx, fr.count)?
+                p.frames.truncate(top)
+                if finish_value(mut p) {
+                    doc_done = true
+                    break
+                }
+                continue
+            }
+            if col > fr.indent {
+                fail make_err(src, .InvalidIndent, nw, "unexpected indentation")
+            }
+            // col == fr.indent
+            if fk == FK_BSEQ {
+                if nw < n && src[nw] == '-' && is_ws_or_eof_at(src, nw + 1u64) {
+                    p.pos = nw + 1u64
+                    fr.kind_flags = FK_BSEQ_ITEM | (fr.kind_flags & FF_INDENTLESS)
+                    p.frames.set(top, fr)
+                    need_val = true
+                    on_same_line = true
+                    can_compact = true
+                    at_line_start = false
+                    break
+                }
+                if nw < n && src[nw] == '\t' {
+                    fail make_err(src, .InvalidTab, nw, "tab character cannot be used for indentation")
+                }
+                close_container(src, mut p, fr.node_idx, fr.count)?
+                p.frames.truncate(top)
+                if finish_value(mut p) {
+                    doc_done = true
+                    break
+                }
+                continue
+            }
+            // fk == FK_BMAP, col == fr.indent.
+            if nw < n && src[nw] == '\t' {
+                fail make_err(src, .InvalidTab, nw, "tab character cannot be used for indentation")
+            }
+            if nw >= n {
+                close_all_frames(src, mut p, false)?
+                doc_done = true
+                break
+            }
+            p.pos = nw
+            let kc: u8 = src[nw]
+            let key_line: u64 = p.line_start
+            // Fast path: plain key followed by `: `.
+            if kc != '&' && kc != '!' && kc != '-' && kc != '?' && kc != ':'
+                && kc != '"' && kc != '\'' && kc != '[' && kc != '{'
+                && kc != '|' && kc != '>' && kc != '*' && kc != '#'
+                && kc != ',' && kc != ']' && kc != '}' && kc != '%' && kc != '@' && kc != '`'
+            {
+                let raw_end: u64 = scan_plain_fast(src, nw, false)
+                if raw_end >= n || src[raw_end] != ':' || !is_ws_or_eof_at(src, raw_end + 1u64) {
+                    fail make_err(src, .Syntax, nw, "expected ':' after mapping key")
+                }
+                check_implicit_key_len(src, nw, raw_end)?
+                push_block_map_plain_key(
+                    src, mut p, mut fr, top, nw, raw_end, prop_empty(),
+                    mut need_val, mut on_same_line, mut can_compact, mut at_line_start,
+                )?
+                break
+            }
+            // Explicit `?` key inside existing block mapping.
+            if kc == '?' && is_ws_or_eof_at(src, nw + 1u64) {
+                p.pos = nw + 1u64
+                fr.kind_flags = FK_BMAP_EXP_KEY
+                p.frames.set(top, fr)
+                need_val = true
+                on_same_line = true
+                can_compact = true
+                at_line_start = false
+                break
+            }
+            // Optional inline property on mapping key.
+            let kpp: PendingProp = prop_empty()
+            if kc == '&' || kc == '!' {
+                kpp = parse_inline_props(src, mut p)?
+                if p.pos >= n || is_break(src[p.pos]) || src[p.pos] == '#' {
+                    fail make_err(src, .Syntax, p.pos, "expected ':' after property on mapping key")
+                }
+                kc = src[p.pos]
+            }
+            if kc == ':' && is_ws_or_eof_at(src, p.pos + 1u64) {
+                let kid: u32 = push_empty_scalar(src, mut p, p.pos)?
+                if !prop_is_empty(kpp) { attach_prop(src, mut p, kid, kpp)? }
+                fr.count += 1u32
+                fr.kind_flags = FK_BMAP_VAL
+                p.frames.set(top, fr)
+                p.pos += 1u64
+                need_val = true
+                on_same_line = true
+                can_compact = false
+                at_line_start = false
+                break
+            }
+            if kc == '"' || kc == '\'' || kc == '[' || kc == '{' || kc == '*' {
+                let _ = parse_block_nonplain(src, mut p, fr.indent, kpp)?
+                if p.line_start != key_line {
+                    fail make_err(src, .Syntax, p.pos, "implicit mapping key cannot span multiple lines")
+                }
+                let after: u64 = skip_hws(src, p.pos)
+                if after >= n || src[after] != ':' || !is_ws_or_eof_at(src, after + 1u64) {
+                    fail make_err(src, .Syntax, after, "expected ':' after mapping key")
+                }
+                check_implicit_key_len(src, nw, after)?
+                fr.count += 1u32
+                fr.kind_flags = FK_BMAP_VAL
+                p.frames.set(top, fr)
+                p.pos = after + 1u64
+                need_val = true
+                on_same_line = true
+                can_compact = false
+                at_line_start = false
+                break
+            }
+            if !block_is_plain_start(src, p.pos) {
+                if kc == '%' && p.pos == p.line_start {
+                    fail make_err(src, .InvalidDirective, p.pos, "directive must follow '...' document end marker")
+                }
+                fail make_err(src, .Syntax, p.pos, "unexpected token in block mapping key")
+            }
+            let ps: u64 = p.pos
+            let raw_end: u64 = scan_plain_fast(src, ps, false)
+            if raw_end >= n || src[raw_end] != ':' || !is_ws_or_eof_at(src, raw_end + 1u64) {
+                fail make_err(src, .Syntax, ps, "expected ':' after mapping key")
+            }
+            check_implicit_key_len(src, nw, raw_end)?
+            push_block_map_plain_key(
+                src, mut p, mut fr, top, ps, raw_end, kpp,
+                mut need_val, mut on_same_line, mut can_compact, mut at_line_start,
+            )?
+            break
+        }
+    }
+
+    // Consume trailing whitespace/comments up to `---`, `...`, or EOF.
+    if !at_line_start {
+        skip_rest_of_line_comments(src, mut p, "unexpected trailing content after document")?
+    } else {
+        skip_blank_and_comments(src, mut p)
+    }
+    if p.pos < n {
+        if is_doc_marker(src, p.pos, '.') {
+            p.pos += 3u64
+            skip_rest_of_line_comments(src, mut p, "unexpected content after '...'")?
+            return true
+        }
+        if is_doc_marker(src, p.pos, '-') {
+            return false
+        }
+        if src[p.pos] == '%' {
+            fail make_err(src, .InvalidDirective, p.pos, "directive must follow '...' document end marker")
+        }
+        fail make_err(src, .Syntax, p.pos, "expected end of document or '---'/'...'")
+    }
+    false
+}

@@ -1,0 +1,724 @@
+/// Shared schema resolution state: symbols, import graph and visibility, Blood name collision
+/// table, and scoped proto type-name resolution.
+namespace proto.gen
+
+@derive(Copy, Eq)
+priv enum SymKind { Message, Enum, Service }
+
+priv struct Symbol {
+    pub full_name: str
+    pub package: str
+    pub blood_name: str
+    pub kind: SymKind
+    pub file_idx: u64
+    pub span: Span
+}
+
+priv struct ImportEdge {
+    pub target: u64
+    pub public: bool
+    pub span: Span
+}
+
+priv struct CycleFrame {
+    priv node: u64
+    priv edge: u64
+}
+
+@derive(Copy, Eq)
+priv enum NameVisibility {
+    Public
+    Private
+}
+
+priv struct NameSeen {
+    pub key: str
+    pub file: str
+    pub span: Span
+    pub what: str
+    priv visibility: NameVisibility = .Public
+}
+
+@derive(Copy)
+priv struct EnumValueSite {
+    priv file_idx: u64
+    priv span: Span
+}
+
+priv struct Builder {
+    pub raw: Vec<RawFile>
+    pub paths: Vec<str>
+    pub symbols: Vec<Symbol>
+    pub diags: Vec<Diagnostic>
+    pub graph: Vec<Vec<ImportEdge>>
+    /// Flat bitset (`n * vis_words` words): bit `(i, j)` is set iff file `j` is visible from file `i`.
+    priv vis: buf<u64>
+    priv vis_words: u64
+    pub names: Vec<NameSeen>
+    priv path_index: Map<str, u64>
+    priv symbol_index: Map<str, u64>
+    priv enum_values: Map<str, EnumValueSite>
+    priv name_index: Map<str, u64>
+}
+
+priv fn new_builder(move raws: Vec<RawFile>) -> Builder {
+    raws.sort_by({ (a: RawFile, b: RawFile) -> std.Ordering => a.path.cmp(b.path) })
+    let n: u64 = raws.len()
+    let paths: Vec<str> = Vec.with_capacity<str>(n)
+    let path_index: Map<str, u64> = Map.with_capacity<str, u64>(n)
+    for i in 0..n {
+        if !path_index.contains_str(raws[i].path) {
+            path_index.insert(raws[i].path.clone(), i)
+        }
+        paths.push(raws[i].path.clone())
+    }
+    let b: Builder = Builder {
+        raw: move raws,
+        paths,
+        symbols: Vec.new<Symbol>(),
+        diags: Vec.new<Diagnostic>(),
+        graph: Vec.with_capacity<Vec<ImportEdge>>(n),
+        vis: std.buf.new<u64>(),
+        vis_words: 0u64,
+        names: Vec.new<NameSeen>(),
+        path_index,
+        symbol_index: Map.new<str, u64>(),
+        enum_values: Map.new<str, EnumValueSite>(),
+        name_index: Map.new<str, u64>(),
+    }
+    for i in 1..b.raw.len() {
+        if b.raw[i].path == b.raw[i - 1u64].path {
+            let dup_path: str = b.raw[i].path.clone()
+            let span: Span = b.raw[i].span
+            let prev: Span = b.raw[i - 1u64].span
+            add_related_diag(mut b, .BloodNameCollision, i, span,
+                "duplicate schema file path '${dup_path}'",
+                i - 1u64, prev, "first file with this path here")
+        }
+    }
+    b
+}
+
+/// Sets bit `col` in row `row` of a `rows * words` flat bitset. Returns `true` if newly set.
+@inline
+priv fn bitset_set(mut bits: buf<u64>, words: u64, row: u64, col: u64) -> bool {
+    let idx: u64 = row * words + (col >> 6u64)
+    let mask: u64 = 1u64 << (col & 63u64)
+    let cur: u64 = bits.get(idx)
+    if (cur & mask) != 0u64 { return false }
+    bits.set(idx, cur | mask)
+    true
+}
+
+priv fn vis_has(b: Builder, file_idx: u64, sym_file: u64) -> bool {
+    if b.vis_words == 0u64 { return false }
+    let n: u64 = b.raw.len()
+    if file_idx >= n || sym_file >= n { return false }
+    let idx: u64 = file_idx * b.vis_words + (sym_file >> 6u64)
+    if idx >= b.vis.len() { return false }
+    (b.vis.get(idx) & (1u64 << (sym_file & 63u64))) != 0u64
+}
+
+priv fn add_diag(mut b: Builder, code: Code, file_idx: u64, span: Span, message: str, related: Option<Related>) {
+    let file: str = b.paths[file_idx].clone()
+    b.diags.push(Diagnostic { code, file, span, message: message.clone(), related: related.clone() })
+}
+
+priv fn add_related_diag(mut b: Builder, code: Code, file_idx: u64, span: Span, message: str, rel_file_idx: u64, rel_span: Span, rel_message: str) {
+    let related: Related = Related { file: b.paths[rel_file_idx].clone(), span: rel_span, message: rel_message.clone() }
+    add_diag(mut b, code, file_idx, span, message, .Some(related))
+}
+
+priv fn note_blood_name(mut b: Builder, file_idx: u64, span: Span, key: str, what: str, visibility: NameVisibility = .Public) {
+    if b.name_index.lookup_str(key) is .Some(i) {
+        let rel_file: str = b.names[i].file.clone()
+        let rel_span: Span = b.names[i].span
+        let rel_what: str = b.names[i].what.clone()
+        let related: Related = Related { file: rel_file, span: rel_span, message: "${rel_what} already uses Blood name '${key}'" }
+        let file: str = b.paths[file_idx].clone()
+        b.diags.push(Diagnostic {
+            code: .BloodNameCollision, file, span,
+            message: "${what} maps to Blood name '${key}', which is already used",
+            related: .Some(related),
+        })
+        return
+    }
+    let idx: u64 = b.names.len()
+    b.name_index.insert(key.clone(), idx)
+    b.names.push(NameSeen { key: key.clone(), file: b.paths[file_idx].clone(), span, what: what.clone(), visibility })
+}
+
+priv fn blood_key(package: str, blood_name: str) -> str {
+    if package.len == 0 { blood_name.clone() } else { "${package}.${blood_name}" }
+}
+
+priv fn check_duplicate_symbol(mut b: Builder, file_idx: u64, full_name: str, span: Span) -> bool {
+    if b.symbol_index.lookup_str(full_name) is .Some(si) {
+        let sym_file: u64 = b.symbols[si].file_idx
+        let sym_span: Span = b.symbols[si].span
+        add_related_diag(mut b, .BloodNameCollision, file_idx, span,
+            "duplicate protobuf symbol '${full_name}'", sym_file, sym_span, "first declared here")
+        return true
+    }
+    false
+}
+
+// Enum values belong to their enclosing scope, but are never candidates for
+// type lookup. All type and service names have been collected before validation.
+priv fn check_enum_value_name(mut b: Builder, file_idx: u64, scope: str, value: RawEnumValue) {
+    let full = qualify_scope(scope, value.name)
+    if check_duplicate_symbol(mut b, file_idx, full, value.span) { return }
+    if b.enum_values.get_cloned(full) is .Some(prev) {
+        add_related_diag(mut b, .BloodNameCollision, file_idx, value.span,
+            "duplicate enum value name '${full}'", prev.file_idx, prev.span, "earlier value here")
+    } else {
+        b.enum_values.insert(full, EnumValueSite { file_idx, span: value.span })
+    }
+}
+
+priv fn register_symbol(mut b: Builder, file_idx: u64, package: str, blood_name: str, full_name: str, kind: SymKind, span: Span) {
+    if check_duplicate_symbol(mut b, file_idx, full_name, span) { return }
+    if is_reserved_blood_type_name(blood_name) {
+        add_diag(mut b, .BloodNameCollision, file_idx, span,
+            "type maps to reserved Blood name '${blood_name}'", .None)
+    } else {
+        note_blood_name(mut b, file_idx, span, blood_key(package, blood_name), "type")
+    }
+    let si: u64 = b.symbols.len()
+    b.symbol_index.insert(full_name.clone(), si)
+    b.symbols.push(Symbol { full_name: full_name.clone(), package: package.clone(), blood_name: blood_name.clone(), kind, file_idx, span })
+}
+
+priv struct ServiceMemberSeen {
+    priv name: str
+    priv span: Span
+    priv method_screaming: str
+}
+
+priv fn note_wrapper_name(mut b: Builder, file_idx: u64, mut seen: Map<str, ServiceMemberSeen>, name: str, span: Span, method_screaming: str, what: str) {
+    if seen.get_view_str(name) is .Some(prev) {
+        if !(prev.method_screaming.len() > 0 && prev.method_screaming == method_screaming) {
+            add_related_diag(mut b, .BloodNameCollision, file_idx, span,
+                "${what} '${name}' collides with another generated wrapper name",
+                file_idx, prev.span, "earlier generated wrapper name here")
+        }
+        return
+    }
+    seen.insert(name.clone(), ServiceMemberSeen { name: name.clone(), span, method_screaming: method_screaming.clone() })
+}
+
+priv fn register_service_symbol(mut b: Builder, file_idx: u64, package: str, svc: RawService, grpc: bool) {
+    let full: str = if package.len == 0 { svc.name.clone() } else { "${package}.${svc.name}" }
+    if check_duplicate_symbol(mut b, file_idx, full, svc.span) { return }
+    let si: u64 = b.symbols.len()
+    b.symbol_index.insert(full.clone(), si)
+    b.symbols.push(Symbol {
+        full_name: full, package: package.clone(), blood_name: svc.name.clone(),
+        kind: .Service, file_idx, span: svc.span,
+    })
+    let screaming: str = to_screaming_snake(svc.name)
+    note_blood_name(mut b, file_idx, svc.span,
+        blood_key(package, "${svc.name}MethodDesc"), "service descriptor")
+    note_blood_name(mut b, file_idx, svc.span,
+        blood_key(package, "${screaming}_SERVICE"), "service constant")
+    if grpc {
+        note_blood_name(mut b, file_idx, svc.span,
+            blood_key(package, "${svc.name}Client"), "typed gRPC client")
+        note_blood_name(mut b, file_idx, svc.span,
+            blood_key(package, "${svc.name}Server"), "typed gRPC server trait")
+        note_blood_name(mut b, file_idx, svc.span,
+            blood_key(package, "${svc.name}Dispatcher"), "typed gRPC dispatcher")
+        note_blood_name(mut b, file_idx, svc.span,
+            blood_key(package, "${svc.name}DispatchState"), "typed gRPC dispatch state", .Private)
+        note_blood_name(mut b, file_idx, svc.span,
+            blood_key(package, "${svc.name}DispatchEntry"), "typed gRPC dispatch entry", .Private)
+    }
+    let wrappers: Map<str, ServiceMemberSeen> = Map.new<str, ServiceMemberSeen>()
+    let state_variants: Map<str, ServiceMemberSeen> = Map.new<str, ServiceMemberSeen>()
+    if grpc {
+        note_wrapper_name(mut b, file_idx, mut wrappers, "new", svc.span, "", "typed gRPC client method")
+        note_wrapper_name(mut b, file_idx, mut wrappers, "close", svc.span, "", "typed gRPC client method")
+        note_wrapper_name(mut b, file_idx, mut wrappers, "into_channel", svc.span, "", "typed gRPC client method")
+    }
+    if svc.methods.len() > 0 {
+        note_blood_name(mut b, file_idx, svc.span,
+            blood_key(package, "${screaming}_METHODS"), "service method table")
+        for i in 0..svc.methods.len() {
+            let m = svc.methods[i]
+            let m_screaming: str = to_screaming_snake(m.name)
+            let cname: str = "${screaming}_${m_screaming}"
+            note_blood_name(mut b, file_idx, m.span,
+                blood_key(package, cname), "method constant")
+            if grpc {
+                let base: str = to_snake_case(m.name)
+                note_wrapper_name(mut b, file_idx, mut wrappers, base, m.span, m_screaming, "typed gRPC client method")
+                note_wrapper_name(mut b, file_idx, mut wrappers, "${base}_with", m.span, m_screaming, "typed gRPC client method")
+                if !m.client_streaming && !m.server_streaming {
+                    note_wrapper_name(mut b, file_idx, mut wrappers, "${base}_reply", m.span, m_screaming, "typed gRPC client method")
+                    note_wrapper_name(mut b, file_idx, mut wrappers, "${base}_reply_with", m.span, m_screaming, "typed gRPC client method")
+                }
+                let rpc_base: str = "rpc_${base}"
+                if !m.client_streaming && !m.server_streaming {
+                    note_wrapper_name(mut b, file_idx, mut wrappers, rpc_base, m.span, m_screaming, "typed gRPC server method")
+                    note_wrapper_name(mut b, file_idx, mut wrappers, "${rpc_base}_close", m.span, m_screaming, "typed gRPC server hook")
+                } else if !m.client_streaming && m.server_streaming {
+                    note_wrapper_name(mut b, file_idx, mut wrappers, rpc_base, m.span, m_screaming, "typed gRPC server method")
+                    note_wrapper_name(mut b, file_idx, mut wrappers, "${rpc_base}_close", m.span, m_screaming, "typed gRPC server hook")
+                } else {
+                    note_wrapper_name(mut b, file_idx, mut wrappers, "${rpc_base}_open", m.span, m_screaming, "typed gRPC server hook")
+                    note_wrapper_name(mut b, file_idx, mut wrappers, "${rpc_base}_message", m.span, m_screaming, "typed gRPC server hook")
+                    note_wrapper_name(mut b, file_idx, mut wrappers, "${rpc_base}_end", m.span, m_screaming, "typed gRPC server hook")
+                    note_wrapper_name(mut b, file_idx, mut wrappers, "${rpc_base}_close", m.span, m_screaming, "typed gRPC server hook")
+                }
+                let upper: str = to_upper_camel(m.name)
+                let variant: str = escape_ident(variant_name(m.name))
+                note_wrapper_name(mut b, file_idx, mut state_variants, variant, m.span, m_screaming, "typed gRPC dispatch state variant")
+                note_wrapper_name(mut b, file_idx, mut state_variants, "${variant}Pending", m.span, m_screaming, "typed gRPC dispatch state variant")
+                if m.client_streaming {
+                    note_blood_name(mut b, file_idx, m.span,
+                        blood_key(package, "${svc.name}${upper}Call"), "typed gRPC call handle")
+                } else if m.server_streaming {
+                    note_blood_name(mut b, file_idx, m.span,
+                        blood_key(package, "${svc.name}${upper}Stream"), "typed gRPC stream handle")
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_enum_symbol(mut b: Builder, file_idx: u64, package: str, parent_full: str, parent_blood: str, raw: RawEnum) {
+    let full: str = if parent_full.len == 0 { raw.name.clone() } else { "${parent_full}.${raw.name}" }
+    let blood: str = if parent_blood.len == 0 { raw.name.clone() } else { "${parent_blood}_${raw.name}" }
+    register_symbol(mut b, file_idx, package, blood, full, .Enum, raw.span)
+}
+
+priv fn collect_message_symbols(mut b: Builder, file_idx: u64, package: str, parent_full: str, parent_blood: str, raw: RawMessage) {
+    let full: str = if parent_full.len == 0 { raw.name.clone() } else { "${parent_full}.${raw.name}" }
+    let blood: str = if parent_blood.len == 0 { raw.name.clone() } else { "${parent_blood}_${raw.name}" }
+    register_symbol(mut b, file_idx, package, blood, full, .Message, raw.span)
+    // Oneof synthetic enums share the package type namespace in generated Blood.
+    for m in 0..raw.members.len() {
+        match raw.members[m] {
+            RawMember.Oneof { oneof } => {
+                let synthetic: str = "${blood}_${to_upper_camel(oneof.name)}"
+                note_blood_name(mut b, file_idx, oneof.span, blood_key(package, synthetic), "oneof")
+            },
+            RawMember.Field { field } => {
+                if field.is_map {
+                    let synthetic: str = "${blood}_${to_upper_camel(field.name)}Entry"
+                    let entry_key = blood_key(package, synthetic)
+                    let had_entry = b.name_index.lookup_str(entry_key) is .Some
+                    note_blood_name(mut b, file_idx, field.span, entry_key, "map entry")
+                    if !had_entry {
+                        note_blood_name(mut b, file_idx, field.span, blood_key(package, map_find_index_name(synthetic)), "map lookup helper", .Private)
+                    }
+                }
+            },
+        }
+    }
+    for e in 0..raw.nested_enums.len() {
+        collect_enum_symbol(mut b, file_idx, package, full, blood, raw.nested_enums[e])
+    }
+    for j in 0..raw.nested_messages.len() {
+        collect_message_symbols(mut b, file_idx, package, full, blood, raw.nested_messages[j])
+    }
+}
+
+priv fn collect_symbols(mut b: Builder, grpc: bool) {
+    let raw_files: Vec<RawFile> = std.mem.replace(mut b.raw, Vec.new<RawFile>())
+    defer { b.raw = move raw_files }
+    let n: u64 = raw_files.len()
+    for i in 0..n {
+        let rf = raw_files[i]
+        let package: str = rf.package
+        for m in 0..rf.messages.len() {
+            collect_message_symbols(mut b, i, package, package, "", rf.messages[m])
+        }
+        for e in 0..rf.enums.len() {
+            collect_enum_symbol(mut b, i, package, package, "", rf.enums[e])
+        }
+        for s in 0..rf.services.len() {
+            register_service_symbol(mut b, i, package, rf.services[s], grpc)
+        }
+    }
+}
+
+priv fn build_import_graph(mut b: Builder) {
+    let raw_files: Vec<RawFile> = std.mem.replace(mut b.raw, Vec.new<RawFile>())
+    let n: u64 = raw_files.len()
+    for i in 0..n {
+        let imports = raw_files[i].imports
+        let edges: Vec<ImportEdge> = Vec.with_capacity<ImportEdge>(imports.len())
+        for k in 0..imports.len() {
+            let im = imports[k]
+            match b.path_index.lookup_str(im.path) {
+                .Some(j) => edges.push(ImportEdge { target: j, public: im.public, span: im.span }),
+                .None => {
+                    add_diag(mut b, .InvalidImport, i, im.span, "import '${im.path}' was not found under --proto-path", .None)
+                },
+            }
+        }
+        b.graph.push(edges)
+    }
+    b.raw = move raw_files
+    let state: Vec<u8> = Vec.filled(n, 0u8)
+    let diags: Vec<Diagnostic> = Vec.new<Diagnostic>()
+    detect_cycles(b.graph, b.paths, mut state, mut diags)
+    b.diags.append_move(move diags)
+}
+
+priv fn detect_cycles(graph: Vec<Vec<ImportEdge>>, paths: Vec<str>, mut state: Vec<u8>, mut diags: Vec<Diagnostic>) {
+    let n: u64 = graph.len()
+    for root in 0..n {
+        if state[root] != 0u8 { continue }
+        state[root] = 1u8
+        let stack: Vec<CycleFrame> = Vec.new<CycleFrame>()
+        stack.push(CycleFrame { node: root, edge: 0 })
+        while stack.len() > 0 {
+            let top: u64 = stack.len() - 1u64
+            let node: u64 = stack[top].node
+            let edge_i: u64 = stack[top].edge
+            let edges = graph[node]
+            if edge_i >= edges.len() {
+                state[node] = 2u8
+                stack.truncate(top)
+                continue
+            }
+            stack[top].edge = edge_i + 1u64
+            let e = edges[edge_i]
+            let t: u8 = state[e.target]
+            if t == 1u8 {
+                let file: str = paths[node].clone()
+                diags.push(Diagnostic {
+                    code: .InvalidImport, file, span: e.span,
+                    message: "import cycle through '${paths[e.target]}'", related: .None,
+                })
+            } else if t == 0u8 {
+                state[e.target] = 1u8
+                stack.push(CycleFrame { node: e.target, edge: 0 })
+            }
+        }
+    }
+}
+
+priv fn compute_visibility(mut b: Builder) {
+    let n: u64 = b.raw.len()
+    if n == 0u64 {
+        b.vis = std.buf.new<u64>()
+        b.vis_words = 0u64
+        return
+    }
+    let words: u64 = (n + 63u64) / 64u64
+    // `exp` row `start` is the set of files reachable from `start` via zero or more `import public` edges.
+    let exp: buf<u64> = std.buf.filled<u64>(n * words, 0u64)
+    let queue: Vec<u64> = Vec.with_capacity<u64>(n)
+    for start in 0..n {
+        let _ = bitset_set(mut exp, words, start, start)
+        queue.clear()
+        queue.push(start)
+        let head: u64 = 0u64
+        while head < queue.len() {
+            let cur: u64 = queue[head]
+            head += 1u64
+            let edges = b.graph[cur]
+            for k in 0..edges.len() {
+                let e = edges[k]
+                if e.public && e.target < n && bitset_set(mut exp, words, start, e.target) {
+                    queue.push(e.target)
+                }
+            }
+        }
+    }
+    let vis: buf<u64> = std.buf.filled<u64>(n * words, 0u64)
+    for i in 0..n {
+        let row_i: u64 = i * words
+        let _ = bitset_set(mut vis, words, i, i)
+        let edges = b.graph[i]
+        for k in 0..edges.len() {
+            let target: u64 = edges[k].target
+            if target >= n { continue }
+            let row_t: u64 = target * words
+            for w in 0..words {
+                vis.set(row_i + w, vis.get(row_i + w) | exp.get(row_t + w))
+            }
+        }
+    }
+    b.vis = vis
+    b.vis_words = words
+}
+
+priv fn parent_scope(scope: str) -> str {
+    if scope.len == 0 { return "" }
+    let i: u64 = scope.len
+    while i > 0 {
+        if scope.byte(i - 1u64) == '.' {
+            return scope[0..i - 1u64].clone()
+        }
+        i -= 1
+    }
+    ""
+}
+
+priv fn use_symbol(mut b: Builder, file_idx: u64, si: u64, raw_name: str, span: Span) -> Option<TypeRef> {
+    let sym_file: u64 = b.symbols[si].file_idx
+    let sym_span: Span = b.symbols[si].span
+    let sym_kind: SymKind = b.symbols[si].kind
+    let sym_full: str = b.symbols[si].full_name.clone()
+    if !vis_has(b, file_idx, sym_file) {
+        add_related_diag(mut b, .InvalidImport, file_idx, span,
+            "type '${raw_name}' is defined in a file that is not publicly imported", sym_file, sym_span,
+            "defined here; import this file or re-export it with 'import public'")
+        return .None
+    }
+    match sym_kind {
+        .Message => .Some(TypeRef.Message { name: sym_full }),
+        .Enum => .Some(TypeRef.Enum { name: sym_full }),
+        .Service => {
+            add_diag(mut b, .IllegalTypeOrLabel, file_idx, span, "'${raw_name}' names a service, not a message or enum", .None)
+            .None
+        },
+    }
+}
+
+priv fn resolve_type_ref(mut b: Builder, file_idx: u64, scope: str, raw_name: str, span: Span) -> Option<TypeRef> {
+    if scalar_from_name(raw_name) is .Some(sc) {
+        return .Some(TypeRef.Scalar { scalar: sc })
+    }
+    if raw_name.len > 0 && raw_name.byte(0) == '.' {
+        match b.symbol_index.lookup_str(raw_name[1..raw_name.len]) {
+            .Some(si) => return use_symbol(mut b, file_idx, si, raw_name, span),
+            .None => {
+                add_diag(mut b, .IllegalTypeOrLabel, file_idx, span, "unknown type '${raw_name}'", .None)
+                return .None
+            },
+        }
+    }
+    let cur: str = scope.clone()
+    while true {
+        let hit: Option<u64> = if cur.len == 0 {
+            b.symbol_index.lookup_str(raw_name)
+        } else {
+            b.symbol_index.lookup_str("${cur}.${raw_name}")
+        }
+        if hit is .Some(si) {
+            return use_symbol(mut b, file_idx, si, raw_name, span)
+        }
+        if cur.len == 0 { break }
+        cur = parent_scope(cur)
+    }
+    add_diag(mut b, .IllegalTypeOrLabel, file_idx, span, "unknown type '${raw_name}'", .None)
+    .None
+}
+
+priv fn resolve_message_ref(mut b: Builder, file_idx: u64, scope: str, raw_name: str, span: Span, role: str) -> Option<str> {
+    match resolve_type_ref(mut b, file_idx, scope, raw_name, span) {
+        .Some(TypeRef.Message { name }) => .Some(name),
+        .Some(TypeRef.Enum { .. }) | .Some(TypeRef.Scalar { .. }) => {
+            add_diag(mut b, .IllegalTypeOrLabel, file_idx, span, "RPC ${role} type '${raw_name}' must be a message", .None)
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn decoder_marker_name(blood_name: str) -> str {
+    escape_ident("${blood_name}Decoder")
+}
+
+priv fn map_find_index_name(entry_name: str) -> str {
+    "find_index_${entry_name}"
+}
+
+priv fn file_declares_message(f: FileModel, full_name: str) -> bool {
+    for i in 0..f.messages.len() {
+        if f.messages[i].full_name == full_name { return true }
+    }
+    false
+}
+
+priv fn file_returns_message(f: FileModel, full_name: str) -> bool {
+    for s in 0..f.services.len() {
+        let svc = f.services[s]
+        for k in 0..svc.methods.len() {
+            if svc.methods[k].output == full_name { return true }
+        }
+    }
+    false
+}
+
+priv fn grpc_owner_matches(decl_owner: Map<str, str>, ret_owner: Map<str, str>, key: str, path: str) -> bool {
+    match decl_owner.get_view_str(key) {
+        .Some(owner) => owner == path,
+        .None => match ret_owner.get_view_str(key) {
+            .Some(owner) => owner == path,
+            .None => path.len == 0,
+        },
+    }
+}
+
+/// Canonical sidecar file that emits a decoder marker for a response type in one Blood namespace.
+/// A service file declaring the message owns it; otherwise the first referencing service file
+/// (by schema path) owns it so same-package service files never emit duplicate marker types.
+priv fn grpc_marker_owner_path(files: Vec<FileModel>, package: str, full_name: str) -> str {
+    for i in 0..files.len() {
+        let f = files[i]
+        if f.package != package || f.services.len() == 0 { continue }
+        if file_declares_message(f, full_name) { return f.path.clone() }
+    }
+    let owner: str = ""
+    for i in 0..files.len() {
+        let f = files[i]
+        if f.package != package || f.services.len() == 0 { continue }
+        if file_returns_message(f, full_name) {
+            if owner.len == 0 || f.path.cmp(owner) is std.Ordering.Less {
+                owner = f.path.clone()
+            }
+        }
+    }
+    owner
+}
+
+priv fn check_grpc_decoder_names(mut b: Builder, files: Vec<FileModel>) {
+    let has_service: bool = for i in 0..files.len() {
+        if files[i].services.len() > 0 { break true }
+    } else { false }
+    if !has_service { return }
+    let decl_owner: Map<str, str> = Map.new<str, str>()
+    let ret_owner: Map<str, str> = Map.new<str, str>()
+    let msg_blood: Map<str, str> = Map.new<str, str>()
+    for i in 0..files.len() {
+        let f = files[i]
+        let is_svc: bool = f.services.len() > 0
+        for m in 0..f.messages.len() {
+            let msg = f.messages[m]
+            if !msg_blood.contains_str(msg.full_name) {
+                msg_blood.insert(msg.full_name.clone(), msg.blood_name.clone())
+            }
+            if is_svc {
+                let dkey: str = "${f.package}:${msg.full_name}"
+                if !decl_owner.contains_str(dkey) {
+                    decl_owner.insert(move dkey, f.path.clone())
+                }
+            }
+        }
+        if is_svc {
+            for s in 0..f.services.len() {
+                let svc = f.services[s]
+                for k in 0..svc.methods.len() {
+                    let rkey: str = "${f.package}:${svc.methods[k].output}"
+                    let update: bool = match ret_owner.get_view_str(rkey) {
+                        .None => true,
+                        .Some(cur) => f.path.cmp(cur) is std.Ordering.Less,
+                    }
+                    if update {
+                        ret_owner.insert(move rkey, f.path.clone())
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..files.len() {
+        let f = files[i]
+        if f.services.len() == 0 { continue }
+        match b.path_index.lookup_str(f.path) {
+            .None => (),
+            .Some(idx) => {
+                let marked: Set<str> = Set.new<str>()
+                for m in 0..f.messages.len() {
+                    let msg = f.messages[m]
+                    if marked.contains_str(msg.full_name) { continue }
+                    if !grpc_owner_matches(decl_owner, ret_owner, "${f.package}:${msg.full_name}", f.path) { continue }
+                    let _ = marked.insert(msg.full_name.clone())
+                    note_blood_name(mut b, idx, msg.span, blood_key(f.package, decoder_marker_name(msg.blood_name)), "typed gRPC decoder marker")
+                }
+                for s in 0..f.services.len() {
+                    let svc = f.services[s]
+                    for k in 0..svc.methods.len() {
+                        let method = svc.methods[k]
+                        if marked.contains_str(method.output) { continue }
+                        if !grpc_owner_matches(decl_owner, ret_owner, "${f.package}:${method.output}", f.path) { continue }
+                        let _ = marked.insert(method.output.clone())
+                        let marker: str = match msg_blood.get_view_str(method.output) {
+                            .Some(bn) => decoder_marker_name(bn),
+                            .None => decoder_marker_name(method.output),
+                        }
+                        note_blood_name(mut b, idx, method.span, blood_key(f.package, marker), "typed gRPC decoder marker")
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Rejects a reference from a non-empty Blood namespace to a type in another namespace whose
+/// emitted Blood path matches a top-level item in `b.name_index` under the using namespace (any
+/// binding for bare package-less references, or a `pub` binding in a child namespace for packaged
+/// references; dotted `pub const`/`pub fn` companions are not indexed). Blood resolves non-`std`
+/// paths relative to the current namespace first and has no root-namespace qualifier syntax.
+priv fn check_root_type_ref(mut b: Builder, file_idx: u64, package: str, full_name: str, span: Span) {
+    let .Some(si) = b.symbol_index.lookup_str(full_name) else { return }
+    let symbol_package = b.symbols[si].package
+    if symbol_package == package { return }
+    if symbol_package == "std" || symbol_package.starts_with("std.") { return }
+    let emitted = blood_key(symbol_package, b.symbols[si].blood_name)
+    let key = blood_key(package, emitted)
+    let .Some(ni) = b.name_index.lookup_str(key) else { return }
+    if symbol_package.len() > 0 && b.names[ni].visibility is .Private { return }
+    let label = if symbol_package.len() == 0 { "package-less type" } else { "type" }
+    let related = Related {
+        file: b.names[ni].file.clone(),
+        span: b.names[ni].span,
+        message: "${b.names[ni].what} declares Blood name '${key}' here",
+    }
+    add_diag(mut b, .BloodNameCollision, file_idx, span,
+        "${label} '${full_name}' is shadowed by '${key}' in Blood namespace '${package}' and cannot be qualified",
+        .Some(related))
+}
+
+priv fn check_root_field_type(mut b: Builder, file_idx: u64, package: str, field: Field) {
+    let target = match field.typ {
+        .Plain { typ } => typ
+        .Map { value, .. } => value
+    }
+    match target {
+        .Message { name } | .Enum { name } => check_root_type_ref(mut b, file_idx, package, name, field.span)
+        .Scalar => ()
+    }
+}
+
+priv fn check_root_type_shadows(mut b: Builder, files: Vec<FileModel>) {
+    for i in 0..files.len() {
+        let f = files[i]
+        if f.package.len() == 0 { continue }
+        for m in 0..f.messages.len() {
+            let msg = f.messages[m]
+            for k in 0..msg.members.len() {
+                match msg.members[k] {
+                    .Field { field } => check_root_field_type(mut b, i, f.package, field)
+                    .Oneof { oneof } => {
+                        for j in 0..oneof.fields.len() {
+                            check_root_field_type(mut b, i, f.package, oneof.fields[j])
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_grpc_root_type_shadows(mut b: Builder, files: Vec<FileModel>) {
+    for i in 0..files.len() {
+        let f = files[i]
+        if f.package.len() == 0 { continue }
+        for s in 0..f.services.len() {
+            let svc = f.services[s]
+            for k in 0..svc.methods.len() {
+                let method = svc.methods[k]
+                check_root_type_ref(mut b, i, f.package, method.input, method.span)
+                if method.output != method.input {
+                    check_root_type_ref(mut b, i, f.package, method.output, method.span)
+                }
+            }
+        }
+    }
+}

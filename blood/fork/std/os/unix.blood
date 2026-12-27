@@ -1,0 +1,755 @@
+/// Unix-domain stream sockets and POSIX process credentials for macOS and Linux:
+/// `std.os.unix_listen`, `std.os.unix_listen_with_mode`, `std.os.unix_connect`,
+/// `std.os.unix_connect_nonblocking`, `std.os.unix_accept`, `std.os.unix_pair`,
+/// `std.os.unix_pair_nonblocking`, `std.os.unix_peer`, `std.os.current_euid` and
+/// `std.os.current_egid`. Every socket call uses the existing linear [[std.os.Fd]] ownership: a
+/// failed call closes the descriptors it opened, and the caller closes each returned descriptor and
+/// unlinks a listener's pathname explicitly. `unix_listen` and `unix_listen_with_mode` never unlink
+/// an existing path. On Windows and Wasm, socket calls fail `ENOSYS` and
+/// `current_euid`/`current_egid` return `None`.
+namespace std.os;
+
+/// `AF_UNIX` on macOS and Linux (`1`), matching `std.os.AF_INET`.
+pub const std.os.AF_UNIX: i32 = 1;
+
+/// Longest pathname a Unix-domain `sockaddr_un` carries with its trailing NUL: `107` on Linux
+/// (`sun_path[108]`) and `103` on macOS (`sun_path[104]`); `0` on unsupported targets.
+pub const std.os.UNIX_PATH_MAX: u64 = match std.os.target() { .Linux => 107, .MacOs => 103, .Windows | .Wasm => 0 };
+
+/// Linux `SO_PEERCRED` (`<sys/socket.h>`): the kernel's `struct ucred` peer credentials.
+priv const UNIX_SO_PEERCRED: i32 = 17;
+/// Linux `struct ucred`: `{ pid_t pid; uid_t uid; gid_t gid; }`, 12 bytes.
+priv const UNIX_UCRED_LEN: u32 = 12;
+/// Linux `SO_ACCEPTCONN` (`<sys/socket.h>`): `1` once `listen(2)` succeeded. Darwin raises
+/// `ENOPROTOOPT` for it, so only [`std.os.unix_peer`]'s Linux branch reads it.
+priv const UNIX_SO_ACCEPTCONN: i32 = 30;
+/// Permission bitmask for Unix-domain socket modes (`0o777`: owner, group, and other rwx bits).
+priv const UNIX_MODE_MASK: u32 = 0o777u32;
+/// Linux `O_PATH` (`<asm-generic/fcntl.h>`, shared by `x86_64` and `aarch64`): pins a directory
+/// descriptor without requiring read/exec permission (even mode `0o000` under `umask 0o777`).
+priv const UNIX_LINUX_O_PATH: i32 = 0x0020_0000i32;
+/// Darwin `O_SEARCH` (`<sys/fcntl.h>`): pins a searchable directory descriptor without requiring
+/// read permission (handles `0o300` directories under `umask 0o400`).
+priv const UNIX_DARWIN_O_SEARCH: i32 = 0x4010_0000i32;
+
+/// Peer identity of a connected Unix-domain socket: the PID (Linux `SO_PEERCRED`; `None` on
+/// Darwin, whose `getpeereid` does not report it) and effective uid and gid the kernel reports.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.os.UnixPeer {
+    priv pid: Option<i32>,
+    priv uid: u32,
+    priv gid: u32,
+}
+
+/// The peer's process ID on Linux (`SO_PEERCRED`), or `None` on Darwin (`getpeereid` does not
+/// report it).
+@inline
+pub fn std.os.UnixPeer.pid(peer: std.os.UnixPeer) -> Option<i32> {
+    peer.pid
+}
+
+/// The peer's effective user ID reported by the kernel.
+@inline
+pub fn std.os.UnixPeer.uid(peer: std.os.UnixPeer) -> u32 {
+    peer.uid
+}
+
+/// The peer's effective group ID reported by the kernel.
+@inline
+pub fn std.os.UnixPeer.gid(peer: std.os.UnixPeer) -> u32 {
+    peer.gid
+}
+
+/// One Unix-domain address as the kernel reads it: `sockaddr_un` bytes in a Linux-sized
+/// 110-byte buffer. Darwin fills its 106-byte `sun_len` + `sun_family` + `sun_path[104]` prefix
+/// and passes that shorter length; Linux fills `sun_family` at 0 and `sun_path` at 2. Passed by
+/// pointer to `bind`/`connect` with the exact address length.
+@derive(Copy)
+@repr(C)
+priv struct UnixAddress {
+    priv bytes: [u8; 110],
+}
+
+/// Output slot for POSIX `socketpair(2)` (`int sv[2]`). Both descriptors are bidirectional.
+@derive(Copy)
+@repr(C)
+priv struct UnixFdPair {
+    priv first: i32,
+    priv second: i32,
+}
+
+/// POSIX Unix-domain and credential C calls whose shapes differ from `std.os.Libc`:
+/// `bind_unix`/`connect_unix` take a [[UnixAddress]] pointer, `socketpair_unix` writes a
+/// [[UnixFdPair]], `fchmodat_unix` sets a staged socket's mode relative to an `O_NOFOLLOW`
+/// directory descriptor, `geteuid`/`getegid` report effective process identity, and Darwin's
+/// `getpeereid` reports the peer uid/gid. POSIX-only: every caller returns before touching the
+/// service on Windows and Wasm.
+@target(os: "linux", os: "macos")
+priv shareable extern service UnixSys {
+    fn bind_unix(fd: i32, addr: UnixAddress, len: u32) -> i32 fails { std.os.Errno } = "bind";
+    fn connect_unix(fd: i32, addr: UnixAddress, len: u32) -> i32 fails { std.os.Errno } = "connect";
+    fn socketpair_unix(domain: i32, kind: i32, protocol: i32, mut fds: UnixFdPair) -> i32 fails { std.os.Errno } = "socketpair";
+    fn fchmodat_unix(dirfd: i32, name: str, mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
+    fn geteuid() -> u32 = "geteuid";
+    fn getegid() -> u32 = "getegid";
+    @target(os: "macos")
+    fn getpeereid(fd: i32, mut uid: u32, mut gid: u32) -> i32 fails { std.os.Errno } = "getpeereid";
+}
+
+@cold
+priv fn unix_path_has_nul_long(b: [u8]) -> bool {
+    std.bytes.find_byte(b, 0u64, b.len, 0u8) < b.len
+}
+
+/// Rejects an empty path, an embedded NUL, and a path too long for this target's `sun_path`.
+priv fn unix_path_ok(path: str) fails { std.os.Errno } {
+    let n: u64 = path.len
+    if n == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    if n >= 24u64 {
+        let b: [u8] = path
+        if unix_path_has_nul_long(b) { fail std.os.Errno { code: std.os.EINVAL } }
+    } else {
+        for i in 0..n {
+            if path.byte(i) == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+        }
+    }
+    if n > std.os.UNIX_PATH_MAX { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+}
+
+/// The kernel address for `path`, already validated by [[unix_path_ok]].
+priv fn unix_address_of(path: str) -> UnixAddress {
+    let addr: UnixAddress = UnixAddress { bytes: [0; 110] }
+    if std.os.target() is .MacOs {
+        addr.bytes[0] = (3 + path.len).to_u8()
+        addr.bytes[1] = std.os.AF_UNIX.to_u8()
+    } else {
+        addr.bytes[0] = std.os.AF_UNIX.to_u8()
+        addr.bytes[1] = 0
+    }
+    if path.len > 0u64 {
+        let src: [u8] = path
+        let _ = std.slice.copy_bytes(mut addr.bytes[2u64..2u64 + path.len], src)
+    }
+    addr
+}
+
+/// Address length passed to `bind`/`connect`: two header bytes, the path, and its trailing NUL.
+priv fn unix_addr_len(path_len: u64) -> u32 {
+    (path_len + 3).to_u32()
+}
+
+/// An `AF_UNIX` `SOCK_STREAM` descriptor, non-inheritable (`SOCK_CLOEXEC` atomically on Linux,
+/// `FD_CLOEXEC` on Darwin) and `SO_NOSIGPIPE` on Darwin. The caller owns it.
+priv fn unix_socket() -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let ty: i32 = std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC
+    let raw: i32 = loop {
+        let got: std.os.Attempt<i32> = try {
+            .Done(std.os.Libc.socket(std.os.AF_UNIX, ty, 0)?)
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        if std.os.settle(got)? is .Some(value) { break value } else { continue }
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let setup_err: Option<i32> = try {
+        if std.os.target() is .MacOs {
+            set_cloexec(raw)?
+            std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)?
+        }
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+    if setup_err is .Some(code) {
+        std.os.close_quiet(move fd)
+        fail std.os.Errno { code }
+    }
+    fd
+}
+
+/// `bind(2)` on a Unix-domain socket, retrying `EINTR`.
+priv fn unix_bind_raw(raw: i32, addr: UnixAddress, len: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    loop {
+        let got: std.os.Attempt<()> = try {
+            let _ = provide { UnixSys } { UnixSys.bind_unix(raw, addr, len)? }
+            .Done(())
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        if std.os.settle(got)? is .Some(_) { break }
+    }
+}
+
+/// `fchmodat(2)` on `name` relative to `dirfd` with `flags`, retrying `EINTR`.
+priv fn unix_fchmodat_raw(dirfd: i32, name: str, mode: u32, flags: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    loop {
+        let got: std.os.Attempt<()> = try {
+            let _ = provide { UnixSys } { UnixSys.fchmodat_unix(dirfd, name, mode, flags)? }
+            .Done(())
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        if std.os.settle(got)? is .Some(_) { break }
+    }
+}
+
+/// Atomically publishes `from` under `from_dirfd` to `to` under `to_dirfd` without replacing an
+/// existing entry or following a trailing symlink (`syscall(SYS_renameat2, ..., RENAME_NOREPLACE)`
+/// on Linux to stay within the `GLIBC_2.27` floor and musl; `renameatx_np(..., RENAME_EXCL)` on
+/// macOS), retrying `EINTR`. Fails `EEXIST` if any entry already stands at `to`.
+priv fn unix_publish_noreplace(from_dirfd: i32, from: str, to_dirfd: i32, to: str) needs { std.os.Libc } fails { std.os.Errno } {
+    unix_rename_at_flags(from_dirfd, from, to_dirfd, to, std.os.RENAME_NOREPLACE, std.os.RENAME_EXCL)?
+}
+
+/// Directory open mode that pins a directory without requiring read permission (`O_PATH` on Linux,
+/// `O_SEARCH` on macOS).
+priv fn unix_dir_pin_flags() -> i32 {
+    if std.os.target() is .Linux {
+        UNIX_LINUX_O_PATH | std.os.o_directory()
+    } else {
+        UNIX_DARWIN_O_SEARCH | std.os.o_directory()
+    }
+}
+
+/// Verifies `st` is a real directory owned by `my_euid` with no group/other permission bits.
+priv fn unix_owned_private_dir(st: std.sys.CStat, my_euid: u32) -> bool {
+    let m: u16 = std.sys.stat_mode(st)
+    (m & 0o170000u16) == 0o040000u16 && std.sys.stat_uid(st) == my_euid && (m & 0o077u16) == 0u16
+}
+
+/// Verifies `st` is a Unix-domain socket (`S_ISSOCK`, not a symlink) owned by `my_euid`.
+priv fn unix_owned_socket(st: std.sys.CStat, my_euid: u32) -> bool {
+    let m: u16 = std.sys.stat_mode(st)
+    (m & 0o170000u16) == 0o140000u16 && std.sys.stat_uid(st) == my_euid
+}
+
+/// Formats `/proc/self/fd/<raw>` for inode-pinned Linux `O_PATH` mode repair under extreme umasks.
+priv fn unix_proc_self_fd(raw: i32) -> str {
+    "/proc/self/fd/${raw}"
+}
+
+priv fn unix_hex_digit(nibble: u32) -> u8 {
+    if nibble < 10u32 { (48u32 + nibble).to_u8() } else { (97u32 + (nibble - 10u32)).to_u8() }
+}
+
+priv fn unix_push_hex8(mut out: str, v: u32) {
+    let shift: u32 = 28u32
+    for _ in 0..8 {
+        out.push_byte(unix_hex_digit((v >> shift) & 15u32) & 127u8)
+        if shift >= 4u32 { shift = shift - 4u32 }
+    }
+}
+
+/// Validates that `path` ends with a real filename (not a trailing `/`, `.`, or `..`) and
+/// splits it into `(parent, leaf)` (`parent == ""` for a bare relative filename, `"/"` under root,
+/// else the parent directory without trailing slashes). For a trailing slash or `.`/`..` leaf,
+/// fails `EADDRINUSE` when the path already exists or propagates `lstat`'s `errno`.
+priv fn unix_stage_split(path: str) -> (str, str) needs { std.os.Libc } fails { std.os.Errno } {
+    let n: u64 = path.len
+    let last_slash: Option<u64> = .None
+    for i in 0..n {
+        if path.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    let leaf_start: u64 = match last_slash {
+        .Some(idx) => idx + 1u64,
+        .None => 0u64,
+    }
+    let leaf_len: u64 = n - leaf_start
+    let bad_leaf: bool = leaf_len == 0u64
+        || (leaf_len == 1u64 && path.byte(leaf_start) == '.')
+        || (leaf_len == 2u64 && path.byte(leaf_start) == '.' && path.byte(leaf_start + 1u64) == '.')
+    if bad_leaf {
+        let st: std.sys.CStat = std.sys.zero_stat()
+        let code: i32 = std.os.lstat_code(path, mut st)
+        if code == 0 {
+            fail std.os.Errno { code: std.os.EADDRINUSE }
+        }
+        fail std.os.Errno { code }
+    }
+    let pb: [u8] = path
+    let leaf: str = try {
+        std.text.from_utf8_slice(pb[leaf_start..n])?
+    } catch {
+        std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL },
+    }
+    let parent: str = match last_slash {
+        .None => "",
+        .Some(idx) => {
+            let end: u64 = idx
+            while end > 0u64 && path.byte(end - 1u64) == '/' {
+                end = end - 1u64
+            }
+            if end == 0u64 {
+                "/"
+            } else {
+                try {
+                    std.text.from_utf8_slice(pb[0u64..end])?
+                } catch {
+                    std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL },
+                }
+            }
+        },
+    }
+    (parent, leaf)
+}
+
+/// Byte length of `<parent>/.bs<8-hex>/s` for `parent` returned by [[unix_stage_split]].
+priv fn unix_stage_sock_len(parent: str) -> u64 {
+    if parent.len == 0u64 {
+        13u64
+    } else if parent == "/" {
+        14u64
+    } else {
+        parent.len + 14u64
+    }
+}
+
+/// Builds `(stage_name, stage_sock)` where `stage_name` is `".bs<8-hex>"` and `stage_sock` is
+/// `"<parent>/.bs<8-hex>/s"`.
+priv fn unix_stage_names(parent: str, tag: u32) -> (str, str) {
+    let stage_name: str = ".bs"
+    unix_push_hex8(mut stage_name, tag)
+    let sock: str = ""
+    if parent.len > 0u64 {
+        sock.push(parent)
+        if parent != "/" { sock.push("/") }
+    }
+    sock.push(stage_name)
+    sock.push("/s")
+    (stage_name, sock)
+}
+
+/// Opens `stage_name` under pinned `parent_fd` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` plus
+/// `O_PATH` (Linux) or `O_SEARCH` (macOS), verifying `fstat(dir_fd)` is a real directory owned by
+/// `my_euid` with no group/other bits and ensuring owner `wx` (`0o700`) even under extreme
+/// `umask` values such as `0o177`, `0o400`, or `0o777`.
+priv fn unix_open_verified_stage_dir(
+    parent_fd: std.os.BorrowedDirFd,
+    stage_name: str,
+    my_euid: u32,
+) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let flags: i32 = unix_dir_pin_flags() | std.os.o_nofollow()
+    let open_first: Result<std.os.Fd, std.os.Errno> = try parent_fd.open_at_bytes(stage_name, flags, 0u32)
+    let raw_dir_fd: std.os.Fd = match open_first {
+        .Ok(v) => move v,
+        .Err(e) => if std.os.target() is .MacOs && e.code == std.os.EACCES {
+            // Under Darwin umasks clearing owner +x (e.g. 0o177 or 0o777), verify the staged dir
+            // via AT_SYMLINK_NOFOLLOW, restore 0o700 without following symlinks, then open O_SEARCH.
+            let st0: std.sys.CStat = parent_fd.fstatat_bytes(stage_name, std.os.AT_SYMLINK_NOFOLLOW)?
+            if !unix_owned_private_dir(st0, my_euid) {
+                fail std.os.Errno { code: std.os.EACCES }
+            }
+            unix_fchmodat_raw(parent_fd.raw_fd(), stage_name, 0o700u32, std.os.AT_SYMLINK_NOFOLLOW)?
+            parent_fd.open_at_bytes(stage_name, flags, 0u32)?
+        } else {
+            fail e
+        },
+    }
+    let dir_fd: std.os.DirFd = std.os.DirFd.from_raw(std.os.into_raw(move raw_dir_fd))
+    let st_res: Result<std.sys.CStat, std.os.Errno> = try dir_fd.borrow_dir().as_fd().fstat()
+    let st: std.sys.CStat = match st_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.os.DirFd.close_quiet(move dir_fd)
+            fail e
+        },
+    }
+    if !unix_owned_private_dir(st, my_euid) {
+        // Never unlink a directory we do not own.
+        std.os.DirFd.close_quiet(move dir_fd)
+        fail std.os.Errno { code: std.os.EACCES }
+    }
+    let perm_bits: u16 = std.sys.stat_mode(st) & 0o777u16
+    if (perm_bits & 0o300u16) != 0o300u16 {
+        let fix_err: Option<i32> = try {
+            if std.os.target() is .Linux {
+                let proc_fd: str = unix_proc_self_fd(dir_fd.borrow_dir().raw_fd())
+                unix_fchmodat_raw(std.os.AT_FDCWD, proc_fd, 0o700u32, 0)?
+            } else {
+                std.os.fchmod(dir_fd.borrow_dir().raw_fd(), 0o700u32)?
+            }
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code),
+        }
+        if fix_err is .Some(code) {
+            std.os.DirFd.close_quiet(move dir_fd)
+            let _ = (try parent_fd.unlink_at(stage_name, std.os.AT_REMOVEDIR)).ok()
+            fail std.os.Errno { code }
+        }
+    }
+    dir_fd
+}
+
+/// Creates a private `0o700` sibling staging directory inside pinned `parent_fd` and returns
+/// `(stage_name, stage_sock, dir_fd)` verified via `fstat(dir_fd)` to be a real directory owned
+/// by `my_euid`. Retries up to 64 seeded names on `EEXIST`.
+priv fn unix_create_stage_dir(
+    parent_fd: std.os.BorrowedDirFd,
+    parent: str,
+    path: str,
+    my_euid: u32,
+) -> (str, str, std.os.DirFd) needs { std.os.Libc } fails { std.os.Errno } {
+    let pid: i32 = std.os.current_pid().to_i32()
+    let seed: u64 = std.rt.temp_nonce(pid, path)
+    for attempt in 0u64..64u64 {
+        let tag: u32 = std.u64.wrapping_add(seed, attempt).to_u32()
+        let (stage_name, stage_sock): (str, str) = unix_stage_names(parent, tag)
+        let made: bool = try {
+            parent_fd.mkdir_at_bytes(stage_name, 0o700u32)?
+            true
+        } catch {
+            std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail std.os.Errno { code } },
+        }
+        if !made { continue }
+        let opened: Result<std.os.DirFd, std.os.Errno> = try unix_open_verified_stage_dir(parent_fd, stage_name, my_euid)
+        let dir_fd: std.os.DirFd = match opened {
+            .Ok(v) => move v,
+            .Err(e) => {
+                // Only clean up if the entry under parent_fd is still our private directory.
+                if (try parent_fd.fstatat_bytes(stage_name, std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(st_chk)
+                    && unix_owned_private_dir(st_chk, my_euid)
+                {
+                    let _ = (try parent_fd.unlink_at(stage_name, std.os.AT_REMOVEDIR)).ok()
+                }
+                fail e
+            },
+        }
+        return (stage_name, stage_sock, move dir_fd)
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+/// `listen(2)` on a Unix-domain socket, retrying `EINTR`.
+priv fn unix_listen_raw(raw: i32, backlog: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    loop {
+        let got: std.os.Attempt<()> = try {
+            let _ = std.os.Libc.listen(raw, backlog)?
+            .Done(())
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        if std.os.settle(got)? is .Some(_) { break }
+    }
+}
+
+/// One `connect(2)` on a Unix-domain socket; `EISCONN` means an interrupted attempt already
+/// connected the socket.
+priv fn unix_connect_once(raw: i32, addr: UnixAddress, len: u32) fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    try { let _ = provide { UnixSys } { UnixSys.connect_unix(raw, addr, len)? } } catch {
+        std.os.Errno { code } => if code != std.os.EISCONN { fail std.os.Errno { code } },
+    }
+}
+
+/// [[unix_connect_once]], retrying `EINTR`.
+priv fn unix_connect_raw(raw: i32, addr: UnixAddress, len: u32) fails { std.os.Errno } {
+    loop {
+        match (try unix_connect_once(raw, addr, len)) {
+            .Ok(_) => break,
+            .Err(e) if e.code == std.os.EINTR => (),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// A listening Unix-domain stream socket bound to `path` with `backlog`. Fails `EINVAL` for an
+/// empty or NUL-containing path, `ENAMETOOLONG` past `std.os.UNIX_PATH_MAX`, and `ENOSYS` on
+/// Windows/Wasm. The returned linear `Fd` is non-inheritable; the descriptor closes on failure,
+/// and `path` is never unlinked (existing entries fail `EADDRINUSE`). The caller unlinks `path`
+/// when done.
+pub fn std.os.unix_listen(path: str, backlog: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    unix_path_ok(path)?
+    let addr: UnixAddress = unix_address_of(path)
+    let addr_len: u32 = unix_addr_len(path.len)
+    let fd: std.os.Fd = unix_socket()?
+    let raw: i32 = fd.borrow().raw_fd()
+    let setup_err: Option<i32> = try {
+        unix_bind_raw(raw, addr, addr_len)?
+        unix_listen_raw(raw, backlog)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+    if setup_err is .Some(code) {
+        std.os.close_quiet(move fd)
+        fail std.os.Errno { code }
+    }
+    fd
+}
+
+/// Like [[std.os.unix_listen]], but publishes the listening socket at `path` atomically with exact
+/// POSIX permission bits `mode & 0o777`, independent of the process `umask` and without any
+/// permissive window or path-re-resolution race on Linux or macOS.
+///
+/// The parent directory is pinned once with `O_PATH | O_DIRECTORY | O_CLOEXEC` (Linux) or
+/// `O_SEARCH | O_DIRECTORY | O_CLOEXEC` (macOS) across staging, atomic publish, and cleanup. A
+/// fresh `0o700` sibling staging directory (`.bsXXXXXXXX`) is created via `mkdirat`, opened
+/// with `O_NOFOLLOW` and verified via `fstat` to be a real private directory owned by `geteuid()`,
+/// and repaired to `0o700` if an extreme `umask` cleared owner `wx` bits. Inside it, `bind(2)`,
+/// `fstatat(..., AT_SYMLINK_NOFOLLOW)` verification (`S_ISSOCK` owned by `geteuid()`),
+/// `fchmodat(2)` (with `AT_SYMLINK_NOFOLLOW` on Darwin and pre-bind `fchmod(2)` on Linux), and
+/// `listen(2)` all complete privately before an atomic non-clobbering publish
+/// (`renameat2(dir_fd, "s", parent_fd, leaf, RENAME_NOREPLACE)` on Linux,
+/// `renameatx_np(dir_fd, "s", parent_fd, leaf, RENAME_EXCL)` on macOS). Bits above `0o777` are
+/// masked off. Existing entries (files, sockets, directories, or symlinks) fail `EADDRINUSE` and
+/// are never overwritten, chmodded, or unlinked; `path` itself is never unlinked on any error path,
+/// and the staging directory is removed via `unlinkat(parent_fd, stage_name, AT_REMOVEDIR)`. Fails
+/// `ENAMETOOLONG` if `path` or its staging path exceeds `std.os.UNIX_PATH_MAX`, and `ENOSYS` on
+/// Windows/Wasm.
+pub fn std.os.unix_listen_with_mode(path: str, backlog: i32, mode: u32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    unix_path_ok(path)?
+    let perm: u32 = mode & UNIX_MODE_MASK
+    let (parent, leaf): (str, str) = unix_stage_split(path)?
+    if unix_stage_sock_len(parent) > std.os.UNIX_PATH_MAX {
+        fail std.os.Errno { code: std.os.ENAMETOOLONG }
+    }
+    let my_euid: u32 = provide { UnixSys } { UnixSys.geteuid() }
+    let parent_open: str = if parent.len == 0u64 { "." } else { parent }
+    let raw_parent: std.os.Fd = std.os.open(parent_open, unix_dir_pin_flags(), 0u32)?
+    let parent_fd: std.os.DirFd = std.os.DirFd.from_raw(std.os.into_raw(move raw_parent))
+    defer std.os.DirFd.close_quiet(move parent_fd)
+    let parent_raw: i32 = parent_fd.borrow_dir().raw_fd()
+
+    let (stage_name, stage_sock, dir_fd): (str, str, std.os.DirFd) = unix_create_stage_dir(parent_fd.borrow_dir(), parent, path, my_euid)?
+    defer { let _ = (try parent_fd.unlink_at(stage_name, std.os.AT_REMOVEDIR)).ok() }
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let stage_dir_raw: i32 = dir_fd.borrow_dir().raw_fd()
+    let stage_addr: UnixAddress = unix_address_of(stage_sock)
+    let stage_addr_len: u32 = unix_addr_len(stage_sock.len)
+
+    let fd: std.os.Fd = unix_socket()?
+    let raw: i32 = fd.borrow().raw_fd()
+    let bound_in_stage: bool = false
+    let published: bool = false
+    let setup_err: Option<i32> = try {
+        if std.os.target() is .Linux {
+            std.os.fchmod(raw, perm)?
+        }
+        unix_bind_raw(raw, stage_addr, stage_addr_len)?
+        let sock_st: std.sys.CStat = dir_fd.fstatat_bytes("s", std.os.AT_SYMLINK_NOFOLLOW)?
+        if !unix_owned_socket(sock_st, my_euid) {
+            fail std.os.Errno { code: std.os.EACCES }
+        }
+        bound_in_stage = true
+        let chmod_flags: i32 = if std.os.target() is .MacOs { std.os.AT_SYMLINK_NOFOLLOW } else { 0 }
+        unix_fchmodat_raw(stage_dir_raw, "s", perm, chmod_flags)?
+        unix_listen_raw(raw, backlog)?
+        unix_publish_noreplace(stage_dir_raw, "s", parent_raw, leaf)?
+        published = true
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(if code == std.os.EEXIST { std.os.EADDRINUSE } else { code }),
+    }
+    if !published && bound_in_stage {
+        let _ = (try dir_fd.unlink_at("s", 0)).ok()
+    }
+    if setup_err is .Some(code) {
+        std.os.close_quiet(move fd)
+        fail std.os.Errno { code }
+    }
+    fd
+}
+
+/// How long a dial waits for room in the listener's backlog: until there is some, not at all, or at
+/// most `ns` (`0`: until there is some).
+@derive(Copy)
+priv enum UnixDial { Blocking, NonBlocking, Within(u64) }
+
+priv fn unix_connect_with(path: str, dial: UnixDial) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    unix_path_ok(path)?
+    let addr: UnixAddress = unix_address_of(path)
+    let addr_len: u32 = unix_addr_len(path.len)
+    let fd: std.os.Fd = unix_socket()?
+    let raw: i32 = fd.borrow().raw_fd()
+    let setup_err: Option<i32> = try {
+        match dial {
+            .Blocking => unix_connect_raw(raw, addr, addr_len)?,
+            .NonBlocking => {
+                std.os.fcntl_nonblocking(raw, true)?
+                unix_connect_raw(raw, addr, addr_len)?
+            },
+            // No `poll` tells when a full backlog has room, so the kernel waits and a send timeout ends it.
+            .Within(ns) => {
+                if ns != 0 { net_linux_set_send_timeout(raw, ns)? }
+                unix_connect_once(raw, addr, addr_len)?
+                if ns != 0 { net_linux_set_send_timeout(raw, 0)? }
+            },
+        }
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+    if setup_err is .Some(code) {
+        std.os.close_quiet(move fd)
+        fail std.os.Errno { code }
+    }
+    fd
+}
+
+/// Connects to the Unix-domain stream listener at `path`. Fails `EINVAL` for an empty or
+/// NUL-containing path, `ENAMETOOLONG` past `std.os.UNIX_PATH_MAX`, `ENOENT`/`ECONNREFUSED` for
+/// a missing or stale endpoint, and `ENOSYS` on Windows/Wasm. The returned linear `Fd` is
+/// non-inheritable; the descriptor closes on failure.
+pub fn std.os.unix_connect(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    unix_connect_with(path, .Blocking)?
+}
+
+/// [[std.os.unix_connect]] that fails `EAGAIN` once it has waited `ns` (`0`: without a limit) for room in
+/// the listener's backlog, or `EINTR` when a signal came first. Linux only: elsewhere a full backlog refuses the dial
+/// at once.
+priv fn std.unix_connect_within(path: str, ns: u64) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    unix_connect_with(path, .Within(ns))?
+}
+
+/// Non-blocking variant of [[std.os.unix_connect]]: sets `O_NONBLOCK` before calling `connect(2)`
+/// so a listener with a full backlog fails immediately with `EAGAIN` (or `EINPROGRESS`) instead of
+/// blocking, and closes the socket on any failure. To clear a stale socket file, try this first and
+/// unlink the file only on `ECONNREFUSED`: `EAGAIN` and `EINPROGRESS` come from a live listener.
+pub fn std.os.unix_connect_nonblocking(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    unix_connect_with(path, .NonBlocking)?
+}
+
+priv fn unix_pair_with(nonblocking: bool) -> (std.os.Fd, std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let nb_flag: i32 = if nonblocking { std.os.SOCK_NONBLOCK } else { 0 }
+    let ty: i32 = std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC | nb_flag
+    let raw: UnixFdPair = loop {
+        let pair: UnixFdPair = UnixFdPair { first: -1, second: -1 }
+        let got: std.os.Attempt<UnixFdPair> = try {
+            let _ = provide { UnixSys } {
+                UnixSys.socketpair_unix(std.os.AF_UNIX, ty, 0, mut pair)?
+            }
+            .Done(pair)
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        if std.os.settle(got)? is .Some(value) { break value } else { continue }
+    }
+    let a: std.os.Fd = std.os.from_raw(raw.first)
+    let b: std.os.Fd = std.os.from_raw(raw.second)
+    let setup_err: Option<i32> = try {
+        if std.os.target() is .MacOs {
+            set_cloexec(raw.first)?
+            set_cloexec(raw.second)?
+            std.os.set_option(a, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)?
+            std.os.set_option(b, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)?
+            if nonblocking {
+                std.os.fcntl_nonblocking(raw.first, true)?
+                std.os.fcntl_nonblocking(raw.second, true)?
+            }
+        }
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+    if setup_err is .Some(code) {
+        std.os.close_quiet(move a)
+        std.os.close_quiet(move b)
+        fail std.os.Errno { code }
+    }
+    (move a, move b)
+}
+
+/// An unnamed pair of connected `AF_UNIX` `SOCK_STREAM` descriptors (`socketpair(2)`), retrying
+/// `EINTR`. Both linear `Fd` ends are non-inheritable (`SOCK_CLOEXEC` atomically on Linux;
+/// `FD_CLOEXEC` plus `SO_NOSIGPIPE` on Darwin), and both close if setup fails. Fails `ENOSYS` on
+/// Windows and Wasm.
+pub fn std.os.unix_pair() -> (std.os.Fd, std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    unix_pair_with(false)?
+}
+
+/// Non-blocking variant of [[std.os.unix_pair]]: sets non-blocking mode on both ends
+/// (`SOCK_CLOEXEC | SOCK_NONBLOCK` atomically on Linux; `FD_CLOEXEC`, `SO_NOSIGPIPE` and
+/// `O_NONBLOCK` on Darwin) so reads or writes with nothing ready fail `EAGAIN` instead of
+/// waiting. Both ends close if setup fails. Fails `ENOSYS` on Windows and Wasm.
+pub fn std.os.unix_pair_nonblocking() -> (std.os.Fd, std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    unix_pair_with(true)?
+}
+
+/// Accepts the next connection on Unix-domain `listener`. The returned linear `Fd` is
+/// non-inheritable (`accept4(..., SOCK_CLOEXEC)` atomically on Linux, `FD_CLOEXEC` on Darwin)
+/// and `SO_NOSIGPIPE` on Darwin; the accepted descriptor closes if setup fails. Fails `ENOSYS`
+/// on Windows/Wasm.
+pub fn std.os.unix_accept(listener: std.os.Fd) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    std.os.accept(listener)?
+}
+
+/// The peer's PID, effective uid and gid on connected Unix-domain socket `fd`: an exact 12-byte
+/// `getsockopt(SO_PEERCRED)` `ucred` on Linux and `getpeereid(2)` on Darwin (where `pid` is
+/// `None`). Fails `ENOTCONN` for an unconnected or listening socket and `ENOSYS` on Windows/Wasm.
+pub fn std.os.unix_peer(fd: std.os.Fd) -> std.os.UnixPeer needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let raw: i32 = fd.borrow().raw_fd()
+    if std.os.target() is .Linux {
+        if std.os.get_option(fd, std.os.SOL_SOCKET, UNIX_SO_ACCEPTCONN)? != 0 {
+            fail std.os.Errno { code: std.os.ENOTCONN }
+        }
+        loop {
+            let got: std.os.Attempt<std.os.UnixPeer> = {
+                let value: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+                let len: std.os.SockLen = std.os.SockLen { len: UNIX_UCRED_LEN }
+                try {
+                    std.os.Libc.getsockopt(raw, std.os.SOL_SOCKET, UNIX_SO_PEERCRED, mut value, mut len)?
+                    if len.len != UNIX_UCRED_LEN {
+                        .Err(std.os.ENOTSUP)
+                    } else {
+                        let pid: i32 = std.os.SockValue.load_u32_le(value, 0).to_i32()
+                        let uid: u32 = std.os.SockValue.load_u32_le(value, 4)
+                        let gid: u32 = std.os.SockValue.load_u32_le(value, 8)
+                        if pid == 0 && uid == std.u32.MAX && gid == std.u32.MAX {
+                            .Err(std.os.ENOTCONN)
+                        } else {
+                            .Done(std.os.UnixPeer { pid: .Some(pid), uid, gid })
+                        }
+                    }
+                } catch {
+                    std.os.Errno { code } => std.os.interrupted(code),
+                }
+            }
+            if std.os.settle(got)? is .Some(value) { break value } else { continue }
+        }
+    } else {
+        loop {
+            let got: std.os.Attempt<std.os.UnixPeer> = try {
+                let uid: u32 = 0
+                let gid: u32 = 0
+                let _ = provide { UnixSys } { UnixSys.getpeereid(raw, mut uid, mut gid)? }
+                .Done(std.os.UnixPeer { pid: .None, uid, gid })
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            }
+            if std.os.settle(got)? is .Some(value) { break value } else { continue }
+        }
+    }
+}
+
+/// Returns the calling process's effective user ID on Linux and macOS (`geteuid(2)`, which POSIX
+/// specifies never fails), or `None` on Windows and Wasm. Returns `Option<u32>` instead of `0` on
+/// unsupported targets so callers cannot mistake Windows or Wasm for `root` (`uid 0`).
+pub fn std.os.current_euid() -> Option<u32> {
+    if std.os.target() is .Linux | .MacOs {
+        .Some(provide { UnixSys } { UnixSys.geteuid() })
+    } else {
+        .None
+    }
+}
+
+/// Returns the calling process's effective group ID on Linux and macOS (`getegid(2)`, which POSIX
+/// specifies never fails), or `None` on Windows and Wasm. Returns `Option<u32>` instead of `0` on
+/// unsupported targets so callers cannot mistake Windows or Wasm for `root` (`gid 0`).
+pub fn std.os.current_egid() -> Option<u32> {
+    if std.os.target() is .Linux | .MacOs {
+        .Some(provide { UnixSys } { UnixSys.getegid() })
+    } else {
+        .None
+    }
+}

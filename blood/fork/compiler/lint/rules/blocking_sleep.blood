@@ -1,0 +1,157 @@
+/// `blocking_sleep_in_task`: calling `std.time.sleep` inside `scope`, `race`, `race_ok`, `all`,
+/// `fork`, or `with_timeout` blocks the underlying OS thread and ignores structured-concurrency cancellation.
+/// Suggests `std.tasks.sleep`, which parks cooperatively and fails with `std.tasks.Cancelled`.
+namespace blood.lint;
+
+/// Whether `slot` in `subject.def` resolves directly to `std.time.sleep` (never an open dot-call
+/// slot, never a local `sleep`, never `std.tasks.sleep`, and never `std.sys.Clock.sleep`).
+/// Resolves `subject.def.slots[slot]` against `subject.env` by target identity (including lineage
+/// handles), falling back to `subject.presentation` only when `subject.env` has no matching row.
+priv fn slot_is_std_time_sleep(subject: LintSubject, slot: u16) -> bool {
+    let si = slot.to_u64()
+    if si < subject.def.slots.len() && subject.def.slots[si].target == blood.zero_hash() {
+        return false
+    }
+    if def_slot_env_row_in(subject.def, subject.env, slot) is Option.Some(row) {
+        return row < subject.env.names.len() && subject.env.names[row] == "std.time.sleep"
+    }
+    match subject.presentation {
+        Option.Some(pres) => si < pres.slots.len() && pres.slots[si] == "std.time.sleep"
+        Option.None => false
+    }
+}
+
+/// Whether `Call { callee, has_member, .. }` is a direct call to resolved `std.time.sleep`.
+/// `std.sys.Clock.sleep` and sealed dot calls carry `has_member == true` and are skipped.
+priv fn call_is_blocking_time_sleep(subject: LintSubject, callee: std.meta.Def, has_member: bool) -> bool {
+    if has_member || callee.id >= subject.def.refs.len() { return false }
+    match subject.def.refs[callee.id] {
+        blood.DefRef.External { slot } => slot_is_std_time_sleep(subject, slot)
+        blood.DefRef.SelfRef => subject.def_name == "std.time.sleep"
+        _ => false
+    }
+}
+
+@derive(Copy)
+priv struct SleepWalkFrame { priv id: u32, priv in_task: bool }
+
+/// Whether `node` starts a structured-concurrency task body (`scope`, `all`, `race`/`race_ok`,
+/// or `fork`). Uses `Race { .. }` so both `race` and `race_ok` match without naming extra fields.
+priv fn is_task_expr_node(node: std.meta.ExprNode) -> bool {
+    match node {
+        std.meta.ExprNode.Scope { .. }
+        | std.meta.ExprNode.All { .. }
+        | std.meta.ExprNode.Race { .. }
+        | std.meta.ExprNode.Fork { .. } => true
+        _ => false
+    }
+}
+
+/// Iterative O(body size) walk from `root`, flagging each `std.time.sleep` call reachable under a
+/// task construct at most once while skipping unexpanded `quote` templates via `push_expr_children`.
+priv fn walk_blocking_sleep_expr(
+    subject: LintSubject,
+    root: std.meta.Expr,
+    mut stack: Vec<SleepWalkFrame>,
+    mut children: Vec<u32>,
+    mut seen_out: Set<u32>,
+    mut seen_in: Set<u32>,
+    mut out: LintReport,
+) {
+    let en = subject.def.exprs.len()
+    if root.id >= en || root.id > std.u32.MAX.to_u64() { return }
+    stack.push(SleepWalkFrame { id: root.id.to_u32(), in_task: false })
+    loop {
+        let frame = stack.pop() ?? break ()
+        let cur = frame.id.to_u64()
+        if cur >= en { continue }
+        let fresh = if frame.in_task { seen_in.insert(frame.id) } else { seen_out.insert(frame.id) }
+        if !fresh { continue }
+        if frame.in_task {
+            if subject.def.exprs[cur] is std.meta.ExprNode.Call { callee, has_member, .. }
+                && call_is_blocking_time_sleep(subject, callee, has_member) {
+                flag_finding(
+                    mut out,
+                    RuleId.BlockingSleepInTask,
+                    subject.def_name,
+                    blood.Site.Expr { id: frame.id },
+                    "`std.time.sleep` blocks the worker thread and ignores cancellation inside a concurrent task",
+                    "use `std.tasks.sleep(d)` (takes `std.time.Duration`, `needs { std.tasks.Tasks } fails { std.tasks.Cancelled }`) with `?` or `try`/`catch`",
+                )
+            }
+        }
+        if subject.def.exprs[cur] is std.meta.ExprNode.WithTimeout { duration, body, .. } {
+            // `duration` evaluates before the child task is forked; only `body` runs inside it.
+            if body.id < en && body.id <= std.u32.MAX.to_u64() {
+                stack.push(SleepWalkFrame { id: body.id.to_u32(), in_task: true })
+            }
+            if duration.id < en && duration.id <= std.u32.MAX.to_u64() {
+                stack.push(SleepWalkFrame { id: duration.id.to_u32(), in_task: frame.in_task })
+            }
+            continue
+        }
+        let next_in_task = frame.in_task || is_task_expr_node(subject.def.exprs[cur])
+        children.clear()
+        blood.push_expr_children(mut children, subject.def.exprs[cur])
+        let cn = children.len()
+        for k: u64 in 0..cn {
+            stack.push(SleepWalkFrame { id: children[cn - 1u64 - k], in_task: next_in_task })
+        }
+    }
+}
+
+priv fn walk_blocking_sleep_fn(
+    subject: LintSubject,
+    func: blood.DefFn,
+    mut stack: Vec<SleepWalkFrame>,
+    mut children: Vec<u32>,
+    mut seen_out: Set<u32>,
+    mut seen_in: Set<u32>,
+    mut out: LintReport,
+) {
+    if func.intrinsic is Option.Some { return }
+    for pre in func.pre { walk_blocking_sleep_expr(subject, pre, mut stack, mut children, mut seen_out, mut seen_in, mut out) }
+    for post in func.post { walk_blocking_sleep_expr(subject, post, mut stack, mut children, mut seen_out, mut seen_in, mut out) }
+    walk_blocking_sleep_expr(subject, func.body, mut stack, mut children, mut seen_out, mut seen_in, mut out)
+}
+
+/// Rule `BlockingSleepInTask`: walk every body of `subject` once `run_flat_scan` confirms both a
+/// task construct and a resolved `std.time.sleep` call are present.
+priv fn check_blocking_sleep_in_task(subject: LintSubject, mut out: LintReport) {
+    let stack: Vec<SleepWalkFrame> = []
+    let children: Vec<u32> = []
+    let seen_out: Set<u32> = Set.new<u32>()
+    let seen_in: Set<u32> = Set.new<u32>()
+    match subject.def.kind {
+        blood.DefKind.Fn { func } => walk_blocking_sleep_fn(subject, func, mut stack, mut children, mut seen_out, mut seen_in, mut out)
+        blood.DefKind.Test { body, guard, .. } => {
+            walk_blocking_sleep_expr(subject, body, mut stack, mut children, mut seen_out, mut seen_in, mut out)
+            if guard is Option.Some(g) {
+                walk_blocking_sleep_expr(subject, g, mut stack, mut children, mut seen_out, mut seen_in, mut out)
+            }
+        }
+        blood.DefKind.Const { value, .. } => walk_blocking_sleep_expr(subject, value, mut stack, mut children, mut seen_out, mut seen_in, mut out)
+        blood.DefKind.Impl { ops, derive_site, .. } => {
+            if derive_site is Option.Some { return }
+            for op in ops { walk_blocking_sleep_fn(subject, op.func, mut stack, mut children, mut seen_out, mut seen_in, mut out) }
+        }
+        blood.DefKind.Layer { steps, ops, .. } => {
+            for step in steps {
+                match step {
+                    blood.LayerStep.Let { state } => walk_blocking_sleep_expr(subject, state.value, mut stack, mut children, mut seen_out, mut seen_in, mut out)
+                    blood.LayerStep.Cleanup { action, .. } => walk_blocking_sleep_expr(subject, action, mut stack, mut children, mut seen_out, mut seen_in, mut out)
+                }
+            }
+            for op in ops { walk_blocking_sleep_fn(subject, op.func, mut stack, mut children, mut seen_out, mut seen_in, mut out) }
+        }
+        blood.DefKind.Service { ops, defaults: Option.Some(methods), .. }
+        | blood.DefKind.Trait { ops, defaults: Option.Some(methods), .. } => {
+            for i in 0..ops.len() {
+                if methods.body(i) is Option.Some(body) {
+                    walk_blocking_sleep_expr(subject, body, mut stack, mut children, mut seen_out, mut seen_in, mut out)
+                }
+            }
+        }
+        _ => ()
+    }
+}

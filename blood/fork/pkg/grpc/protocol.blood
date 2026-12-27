@@ -1,0 +1,557 @@
+/// gRPC over HTTP/2 header, trailer and response protocol over `http.H2Field`.
+namespace grpc;
+
+pub const CONTENT_TYPE_GRPC: str = "application/grpc";
+pub const CONTENT_TYPE_PROTO: str = "application/grpc+proto";
+
+@derive(Copy, Eq, Show)
+pub enum ContentType {
+    Grpc,
+    GrpcProto,
+    Unsupported,
+}
+
+pub fn ContentType.is_grpc(c: ContentType) -> bool {
+    c is .Grpc || c is .GrpcProto
+}
+
+@inline
+priv fn proto_path_bytes_ok(path: [u8]) -> bool { http.h2.grpc_path_bytes_ok(path) }
+
+@inline(always)
+priv fn proto_visible_bytes_ok(value: [u8]) -> bool {
+    value.len > 0u64 && ascii_range_ok(value, 33u8, 93u8)
+}
+
+@inline
+priv fn proto_parse_http_status_bytes(v: [u8]) -> Option<u16> { http.h2.parse_status_bytes(v) }
+
+priv fn proto_content_type_value(raw: [u8]) -> ContentType {
+    match http.h2.grpc_content_type(raw, http.h2.GrpcContentTypeMode.StrictBaseSemi) {
+        .Grpc => .Grpc, .GrpcProto => .GrpcProto, .Unsupported => .Unsupported,
+    }
+}
+
+@inline
+priv fn proto_record_encoding(
+    raw: [u8],
+    mut enc_count: u64,
+    mut encoding: Compression,
+    mut enc_error: Option<Status>,
+) {
+    if enc_error is .None {
+        enc_count += 1u64
+        if enc_count > 1u64 {
+            enc_error = .Some(Status.internal("duplicate grpc-encoding"))
+        } else {
+            match Compression.from_wire(raw) {
+                .Some(c) => encoding = c,
+                .None => enc_error = .Some(Status.unimplemented("unsupported grpc-encoding")),
+            }
+        }
+    }
+}
+
+@inline
+priv fn proto_record_app_meta(
+    mut metadata: Metadata,
+    name: [u8],
+    value: [u8],
+    hint: u64,
+    mut metadata_error: Option<Status>,
+) {
+    if metadata_skip_name(name) || !(metadata_error is .None) { return }
+    try {
+        metadata_push_app_field(mut metadata, name, value, hint)?
+    } catch {
+        st => metadata_error = .Some(move st)
+    }
+}
+
+priv const PB_METHOD: Vec<u8> = b":method"; priv const PB_POST: Vec<u8> = b"POST";
+priv const PB_SCHEME: Vec<u8> = b":scheme"; priv const PB_HTTP: Vec<u8> = b"http"; priv const PB_HTTPS: Vec<u8> = b"https";
+priv const PB_AUTHORITY: Vec<u8> = b":authority"; priv const PB_PATH: Vec<u8> = b":path";
+priv const PB_STATUS: Vec<u8> = b":status"; priv const PB_200: Vec<u8> = b"200";
+priv const PB_TE: Vec<u8> = b"te"; priv const PB_TRAILERS: Vec<u8> = b"trailers";
+priv const PB_CT: Vec<u8> = b"content-type"; priv const PB_CT_PROTO: Vec<u8> = b"application/grpc+proto";
+priv const PB_ACCEPT_ENC: Vec<u8> = b"grpc-accept-encoding"; priv const PB_ID_GZIP: Vec<u8> = b"identity,gzip";
+priv const PB_TIMEOUT: Vec<u8> = b"grpc-timeout"; priv const PB_ENC: Vec<u8> = b"grpc-encoding"; priv const PB_GZIP: Vec<u8> = b"gzip";
+priv const PB_GRPC_STATUS: Vec<u8> = b"grpc-status"; priv const PB_GRPC_MSG: Vec<u8> = b"grpc-message";
+priv const PB_GRPC_DETAILS: Vec<u8> = b"grpc-status-details-bin";
+priv const PB_RESP_ID: Vec<http.H2Field> = [
+    http.H2Field { name: b":status", value: b"200" },
+    http.H2Field { name: b"content-type", value: b"application/grpc+proto" },
+    http.H2Field { name: b"grpc-accept-encoding", value: b"identity,gzip" },
+];
+priv const PB_RESP_GZ: Vec<http.H2Field> = [
+    http.H2Field { name: b":status", value: b"200" },
+    http.H2Field { name: b"content-type", value: b"application/grpc+proto" },
+    http.H2Field { name: b"grpc-accept-encoding", value: b"identity,gzip" },
+    http.H2Field { name: b"grpc-encoding", value: b"gzip" },
+];
+priv const PB_TR_OK: Vec<http.H2Field> = [http.H2Field { name: b"grpc-status", value: b"0" }];
+
+priv fn proto_append_status_fields(status: Status, mut fields: Vec<http.H2Field>) {
+    fields.push(http.H2Field { name: PB_GRPC_STATUS, value: status_wire_code_vec(status.code) })
+    if status.message.len > 0u64 {
+        fields.push(http.H2Field { name: PB_GRPC_MSG, value: encode_status_message_vec(status.message) })
+    }
+    if status.details_bin is .Some(details) {
+        fields.push(http.H2Field { name: PB_GRPC_DETAILS, value: base64_unpadded_vec(details.view_of()) })
+    }
+}
+
+/// Builds a complete HTTP/2 gRPC request header block: pseudo headers first, then
+/// `te: trailers`, content type, accept encoding, timeout/encoding and metadata.
+pub fn request_headers(method_path: str, scheme: str, authority: str, move options: CallOptions, now_unix_ns: u64) -> Vec<http.H2Field> fails { Status } {
+    if !proto_path_bytes_ok(method_path) { fail Status.invalid_argument("method path must be /service/method") }
+    let is_https: bool = std.bytes.eq(scheme, b"https")
+    let is_http: bool = !is_https && std.bytes.eq(scheme, b"http")
+    if (!is_https && !is_http && !proto_visible_bytes_ok(scheme)) || !proto_visible_bytes_ok(authority) {
+        fail Status.invalid_argument("scheme and authority are required")
+    }
+    let timeout_opt: Option<str> = options.timeout_wire(now_unix_ns)
+    let CallOptions { deadline: _, compression, metadata } = move options
+    let is_gzip: bool = compression is .Gzip
+    let extra: u64 = (if timeout_opt is .Some(_) { 1u64 } else { 0u64 }) + (if is_gzip { 1u64 } else { 0u64 })
+    let fields: Vec<http.H2Field> = Vec.with_capacity<http.H2Field>(7u64 + extra + metadata.len())
+    fields.push(http.H2Field { name: PB_METHOD, value: PB_POST })
+    if is_https {
+        fields.push(http.H2Field { name: PB_SCHEME, value: PB_HTTPS })
+    } else if is_http {
+        fields.push(http.H2Field { name: PB_SCHEME, value: PB_HTTP })
+    } else {
+        fields.push(http.H2Field { name: PB_SCHEME, value: metadata_vec_copy(scheme) })
+    }
+    fields.push(http.H2Field { name: PB_AUTHORITY, value: metadata_vec_copy(authority) })
+    fields.push(http.H2Field { name: PB_PATH, value: metadata_vec_copy(method_path) })
+    fields.push(http.H2Field { name: PB_TE, value: PB_TRAILERS })
+    fields.push(http.H2Field { name: PB_CT, value: PB_CT_PROTO })
+    fields.push(http.H2Field { name: PB_ACCEPT_ENC, value: PB_ID_GZIP })
+    if timeout_opt is .Some(timeout) {
+        fields.push(http.H2Field { name: PB_TIMEOUT, value: metadata_vec_copy(timeout) })
+    }
+    if is_gzip { fields.push(http.H2Field { name: PB_ENC, value: PB_GZIP }) }
+    metadata_into_fields(move metadata, mut fields)
+    fields
+}
+
+/// Builds server initial response headers (not Trailers-Only).
+pub fn response_headers(encoding: Compression, move metadata: Metadata) -> Vec<http.H2Field> {
+    let is_gzip: bool = encoding is .Gzip
+    if metadata.is_empty() { return if is_gzip { PB_RESP_GZ } else { PB_RESP_ID } }
+    let fields: Vec<http.H2Field> = Vec.with_capacity<http.H2Field>(3u64 + (if is_gzip { 1u64 } else { 0u64 }) + metadata.len())
+    fields.push(http.H2Field { name: PB_STATUS, value: PB_200 })
+    fields.push(http.H2Field { name: PB_CT, value: PB_CT_PROTO })
+    fields.push(http.H2Field { name: PB_ACCEPT_ENC, value: PB_ID_GZIP })
+    if is_gzip { fields.push(http.H2Field { name: PB_ENC, value: PB_GZIP }) }
+    metadata_into_fields(move metadata, mut fields)
+    fields
+}
+
+/// Builds trailing headers: `grpc-status`, optional percent-encoded `grpc-message`,
+/// optional `grpc-status-details-bin`, metadata.
+pub fn response_trailers(status: Status, move metadata: Metadata) -> Vec<http.H2Field> {
+    if status.code is .Ok && status.message.len == 0u64 && status.details_bin is .None && metadata.is_empty() {
+        return PB_TR_OK
+    }
+    let extra: u64 = 1u64
+        + (if status.message.len > 0u64 { 1u64 } else { 0u64 })
+        + (if status.details_bin is .Some(_) { 1u64 } else { 0u64 })
+    let fields: Vec<http.H2Field> = Vec.with_capacity<http.H2Field>(extra + metadata.len())
+    proto_append_status_fields(status, mut fields)
+    metadata_into_fields(move metadata, mut fields)
+    fields
+}
+
+/// Builds a single HEADERS(END_STREAM) Trailers-Only block carrying only an immediate status.
+pub fn trailers_only_headers(status: Status, move metadata: Metadata) -> Vec<http.H2Field> {
+    let extra: u64 = 3u64
+        + (if status.message.len > 0u64 { 1u64 } else { 0u64 })
+        + (if status.details_bin is .Some(_) { 1u64 } else { 0u64 })
+    let fields: Vec<http.H2Field> = Vec.with_capacity<http.H2Field>(extra + metadata.len())
+    fields.push(http.H2Field { name: PB_STATUS, value: PB_200 })
+    fields.push(http.H2Field { name: PB_CT, value: PB_CT_PROTO })
+    proto_append_status_fields(status, mut fields)
+    metadata_into_fields(move metadata, mut fields)
+    fields
+}
+
+/// Trailing metadata plus the optional `grpc-status` it declared. A missing status is
+/// represented as `.None` until HTTP fallback resolves it, which always yields a failure.
+pub struct Trailers {
+    pub status: Option<Status>,
+    pub metadata: Metadata,
+}
+
+@derive(Copy, Eq)
+priv enum TrailerBlockKind {
+    Trailing,
+    TrailersOnly,
+}
+
+priv fn proto_parse_trailers_core(
+    fields: Vec<http.H2Field>,
+    kind: TrailerBlockKind,
+    mut out_http_status: u16,
+    mut out_content_type: ContentType,
+) -> Trailers fails { Status } {
+    let is_trailers_only: bool = kind is .TrailersOnly
+    let total: u64 = fields.len()
+    let hs_count: u64 = 0u64
+    let hs_value: u16 = 0u16
+    let hs_bad: bool = false
+    let ct_count: u64 = 0u64
+    let ct_value: ContentType = .Unsupported
+    let enc_count: u64 = 0u64
+    let enc_value: Compression = .Identity
+    let enc_error: Option<Status> = .None
+    let pseudo_bad: bool = false
+    let gs_count: u64 = 0u64
+    let gs_idx: u64 = 0u64
+    let gm_count: u64 = 0u64
+    let gm_idx: u64 = 0u64
+    let gd_count: u64 = 0u64
+    let gd_idx: u64 = 0u64
+    let metadata: Metadata = Metadata.new()
+    let metadata_error: Option<Status> = .None
+    for i in 0..total {
+        let name: [u8] = fields[i].name.view_of()
+        let n: u64 = name.len
+        if n == 0u64 { continue }
+        let b0: u8 = name[0]
+        if b0 == ':' {
+            if n == 7u64 && std.bytes.eq(name, b":status") {
+                if !is_trailers_only { pseudo_bad = true }
+                if is_trailers_only {
+                    hs_count += 1u64
+                    if hs_count == 1u64 {
+                        match proto_parse_http_status_bytes(fields[i].value.view_of()) {
+                            .Some(v) => hs_value = v,
+                            .None => hs_bad = true,
+                        }
+                    }
+                }
+            } else {
+                pseudo_bad = true
+            }
+            continue
+        }
+        if b0 == 'g' && n >= 5u64 && std.bytes.starts_with(name, b"grpc-") {
+            if n == 11u64 && std.bytes.eq(name, b"grpc-status") {
+                gs_count += 1u64
+                if gs_count == 1u64 { gs_idx = i }
+            } else if n == 12u64 && std.bytes.eq(name, b"grpc-message") {
+                gm_count += 1u64
+                if gm_count == 1u64 { gm_idx = i }
+            } else if n == 23u64 && std.bytes.eq(name, b"grpc-status-details-bin") {
+                gd_count += 1u64
+                if gd_count == 1u64 { gd_idx = i }
+            } else if is_trailers_only && n == 13u64 && std.bytes.eq(name, b"grpc-encoding") {
+                proto_record_encoding(fields[i].value.view_of(), mut enc_count, mut enc_value, mut enc_error)
+            }
+            continue
+        }
+        if is_trailers_only && b0 == 'c' && n == 12u64 && std.bytes.eq(name, b"content-type") {
+            ct_count += 1u64
+            if ct_count == 1u64 { ct_value = proto_content_type_value(fields[i].value.view_of()) }
+            continue
+        }
+        proto_record_app_meta(mut metadata, name, fields[i].value.view_of(), total - i, mut metadata_error)
+    }
+    if is_trailers_only {
+        if hs_count != 1u64 { fail Status.internal("missing or duplicate :status") }
+        if hs_bad { fail Status.internal("malformed :status") }
+        if ct_count > 1u64 { fail Status.internal("duplicate content-type") }
+        if enc_error is .Some(st) { fail st }
+        out_http_status = hs_value
+        out_content_type = ct_value
+    }
+    if pseudo_bad {
+        if is_trailers_only { fail Status.internal("unexpected pseudo header") }
+        fail Status.internal("pseudo header in trailers")
+    }
+    if gs_count > 1u64 { fail Status.internal("duplicate grpc-status") }
+    if gm_count > 1u64 { fail Status.internal("duplicate grpc-message") }
+    if gd_count > 1u64 { fail Status.internal("duplicate grpc-status-details-bin") }
+    let status: Option<Status> = .None
+    if gs_count == 1u64 {
+        let code: Code = match Code.from_wire(fields[gs_idx].value.view_of()) {
+            .Some(c) => c,
+            .None => fail Status.internal("malformed grpc-status"),
+        }
+        let message: str = if gm_count == 1u64 { decode_status_message(fields[gm_idx].value.view_of()) } else { "" }
+        let base: Status = Status { code, message, details_bin: .None }
+        if gd_count == 1u64 {
+            let decoded: Vec<u8> = try {
+                base64_decode_flexible(fields[gd_idx].value.view_of())?
+            } catch {
+                std.Malformed { .. } => fail Status.internal("malformed grpc-status-details-bin")
+            }
+            status = .Some(status_with_details_vec(move base, move decoded)?)
+        } else {
+            status = .Some(base)
+        }
+    } else if gd_count == 1u64 {
+        fail Status.internal("grpc-status-details-bin without grpc-status")
+    }
+    if metadata_error is .Some(st) { fail st }
+    Trailers { status, metadata }
+}
+
+/// Parses trailers (or a Trailers-Only block): strict `grpc-status`, tolerant
+/// percent-decoded `grpc-message`, raw `grpc-status-details-bin`, and trailing
+/// application metadata. Pseudo headers are refused in ordinary trailers.
+pub fn parse_trailers(fields: Vec<http.H2Field>) -> Trailers fails { Status } {
+    let hs: u16 = 0u16
+    let ct: ContentType = .Unsupported
+    proto_parse_trailers_core(fields, .Trailing, mut hs, mut ct)?
+}
+
+/// Present status if any; otherwise the gRPC HTTP-to-status fallback table. A missing
+/// status never yields `Ok` (HTTP 200 maps to `Unknown`).
+pub fn Trailers.status_or_fallback(t: Trailers, http_status: u16) -> Status {
+    let status: Option<Status> = t.status.clone()
+    match status {
+        .Some(s) => s,
+        .None => Status.http_fallback(http_status),
+    }
+}
+
+/// Resolves the final status and fails for every non-Ok result, including a missing status.
+pub fn Trailers.require_status(t: Trailers, http_status: u16) -> Status fails { Status } {
+    let s: Status = t.status_or_fallback(http_status)
+    if s.code is .Ok { s } else { fail s }
+}
+
+@inline
+priv fn trailers_finish(trailers: Trailers, http_status: u16, content_type: ContentType) fails { Status } {
+    match trailers.status {
+        .Some(s) => if !(s.code is .Ok) { fail s.clone() },
+        .None => fail Status.http_fallback(http_status),
+    }
+    if !content_type.is_grpc() { fail Status.unimplemented("unsupported content-type") }
+}
+
+pub struct ResponseHead {
+    pub http_status: u16,
+    pub content_type: ContentType,
+    pub encoding: Compression,
+    pub metadata: Metadata,
+}
+
+/// Parses non-final response initial HEADERS. `grpc-status`, `grpc-message`,
+/// `grpc-status-details-bin` and non-`:status` pseudo headers here are protocol errors;
+/// use `parse_trailers_only` when the initial HEADERS also carried END_STREAM.
+pub fn parse_response_headers(fields: Vec<http.H2Field>) -> ResponseHead fails { Status } {
+    let total: u64 = fields.len()
+    let hs_count: u64 = 0u64
+    let http_status: u16 = 0u16
+    let hs_bad: bool = false
+    let pseudo_bad: bool = false
+    let has_status_field: bool = false
+    let ct_count: u64 = 0u64
+    let content_type: ContentType = .Unsupported
+    let enc_count: u64 = 0u64
+    let encoding: Compression = .Identity
+    let enc_error: Option<Status> = .None
+    let metadata: Metadata = Metadata.new()
+    let metadata_error: Option<Status> = .None
+    for i in 0..total {
+        let name: [u8] = fields[i].name.view_of()
+        let n: u64 = name.len
+        if n == 0u64 { continue }
+        let b0: u8 = name[0]
+        if b0 == ':' {
+            if n == 7u64 && std.bytes.eq(name, b":status") {
+                hs_count += 1u64
+                if hs_count == 1u64 {
+                    match proto_parse_http_status_bytes(fields[i].value.view_of()) {
+                        .Some(v) => http_status = v,
+                        .None => hs_bad = true,
+                    }
+                }
+            } else {
+                pseudo_bad = true
+            }
+            continue
+        }
+        if b0 == 'g' && n >= 5u64 && std.bytes.starts_with(name, b"grpc-") {
+            if (n == 11u64 && std.bytes.eq(name, b"grpc-status"))
+                || (n == 12u64 && std.bytes.eq(name, b"grpc-message"))
+                || (n == 23u64 && std.bytes.eq(name, b"grpc-status-details-bin")) {
+                has_status_field = true
+            } else if n == 13u64 && std.bytes.eq(name, b"grpc-encoding") {
+                proto_record_encoding(fields[i].value.view_of(), mut enc_count, mut encoding, mut enc_error)
+            }
+            continue
+        }
+        if b0 == 'c' && n == 12u64 && std.bytes.eq(name, b"content-type") {
+            ct_count += 1u64
+            if ct_count == 1u64 { content_type = proto_content_type_value(fields[i].value.view_of()) }
+            continue
+        }
+        proto_record_app_meta(mut metadata, name, fields[i].value.view_of(), total - i, mut metadata_error)
+    }
+    if hs_count != 1u64 { fail Status.internal("missing or duplicate :status") }
+    if hs_bad { fail Status.internal("malformed :status") }
+    if pseudo_bad { fail Status.internal("unexpected pseudo header") }
+    if has_status_field { fail Status.internal("status fields in initial headers without END_STREAM") }
+    if ct_count > 1u64 { fail Status.internal("duplicate content-type") }
+    if enc_error is .Some(st) { fail st }
+    if metadata_error is .Some(st) { fail st }
+    ResponseHead { http_status, content_type, encoding, metadata }
+}
+
+/// Resolves trailers against the response head: requires an Ok status and a supported
+/// `application/grpc` / `application/grpc+proto` content type.
+pub fn ResponseHead.finish(head: ResponseHead, trailers: Trailers) -> Status fails { Status } {
+    let s: Status = trailers.require_status(head.http_status)?
+    if !head.content_type.is_grpc() { fail Status.unimplemented("unsupported content-type") }
+    s
+}
+
+pub struct TrailersOnly {
+    pub http_status: u16,
+    pub content_type: ContentType,
+    pub trailers: Trailers,
+}
+
+/// Parses a single HEADERS(END_STREAM) Trailers-Only response (typically an immediate error).
+pub fn parse_trailers_only(fields: Vec<http.H2Field>) -> TrailersOnly fails { Status } {
+    let http_status: u16 = 0u16
+    let content_type: ContentType = .Unsupported
+    let trailers: Trailers = proto_parse_trailers_core(fields, .TrailersOnly, mut http_status, mut content_type)?
+    TrailersOnly { http_status, content_type, trailers }
+}
+
+/// Resolves a Trailers-Only response; missing status fails via HTTP fallback.
+pub fn TrailersOnly.finish(t: TrailersOnly) -> Status fails { Status } {
+    let s: Status = t.trailers.require_status(t.http_status)?
+    if !t.content_type.is_grpc() { fail Status.unimplemented("unsupported content-type") }
+    s
+}
+
+pub struct RequestHead {
+    pub path: str,
+    pub content_type: ContentType,
+    pub encoding: Compression,
+    pub timeout_ns: Option<u64>,
+    pub accepts_gzip: bool,
+    pub metadata: Metadata,
+}
+
+/// Parses a gRPC request header block for a server. Method must be exact POST, path a
+/// visible `/service/method`, content type gRPC (parameters allowed), only valid request
+/// pseudo headers, encoding supported and timeout well formed. One pass over `fields`.
+pub fn parse_request_headers(fields: Vec<http.H2Field>) -> RequestHead fails { Status } {
+    let total: u64 = fields.len()
+    let pseudo_bad: bool = false
+    let method_count: u64 = 0u64
+    let method_post: bool = true
+    let scheme_count: u64 = 0u64
+    let scheme_visible: bool = true
+    let authority_count: u64 = 0u64
+    let authority_visible: bool = true
+    let path_count: u64 = 0u64
+    let path_ok: bool = true
+    let path_value: str = ""
+    let ct_count: u64 = 0u64
+    let content_type: ContentType = .Unsupported
+    let enc_count: u64 = 0u64
+    let encoding: Compression = .Identity
+    let enc_error: Option<Status> = .None
+    let timeout_count: u64 = 0u64
+    let timeout_ns: Option<u64> = .None
+    let timeout_bad: bool = false
+    let accepts_gzip: bool = false
+    let metadata: Metadata = Metadata.new()
+    let metadata_error: Option<Status> = .None
+    for i in 0..total {
+        let name: [u8] = fields[i].name.view_of()
+        let n: u64 = name.len
+        if n == 0u64 { continue }
+        let b0: u8 = name[0]
+        if b0 == ':' {
+            let value: [u8] = fields[i].value.view_of()
+            match n {
+                5u64 => {
+                    if std.bytes.eq(name, b":path") {
+                        path_count += 1u64
+                        if path_ok && proto_path_bytes_ok(value) {
+                            if path_count == 1u64 { path_value = std.text.from_utf8_lossy(value) }
+                        } else {
+                            path_ok = false
+                        }
+                    } else {
+                        pseudo_bad = true
+                    }
+                },
+                7u64 => {
+                    if name[1] == 'm' && std.bytes.eq(name, b":method") {
+                        method_count += 1u64
+                        if !std.bytes.eq(value, b"POST") { method_post = false }
+                    } else if name[1] == 's' && std.bytes.eq(name, b":scheme") {
+                        scheme_count += 1u64
+                        if !proto_visible_bytes_ok(value) { scheme_visible = false }
+                    } else {
+                        pseudo_bad = true
+                    }
+                },
+                10u64 => {
+                    if std.bytes.eq(name, b":authority") {
+                        authority_count += 1u64
+                        if !proto_visible_bytes_ok(value) { authority_visible = false }
+                    } else {
+                        pseudo_bad = true
+                    }
+                },
+                _ => pseudo_bad = true,
+            }
+            continue
+        }
+        if b0 == 'g' && n >= 5u64 && std.bytes.starts_with(name, b"grpc-") {
+            if n == 12u64 && std.bytes.eq(name, b"grpc-timeout") {
+                timeout_count += 1u64
+                if timeout_count == 1u64 {
+                    match parse_timeout_wire_bytes(fields[i].value.view_of()) {
+                        .Some(ns) => timeout_ns = .Some(ns),
+                        .None => timeout_bad = true,
+                    }
+                }
+            } else if n == 13u64 && std.bytes.eq(name, b"grpc-encoding") {
+                proto_record_encoding(fields[i].value.view_of(), mut enc_count, mut encoding, mut enc_error)
+            } else if n == 20u64 && std.bytes.eq(name, b"grpc-accept-encoding") {
+                if !accepts_gzip && accepts_gzip_value(fields[i].value.view_of()) { accepts_gzip = true }
+            }
+            continue
+        }
+        if b0 == 'c' && n == 12u64 && std.bytes.eq(name, b"content-type") {
+            ct_count += 1u64
+            if ct_count == 1u64 { content_type = proto_content_type_value(fields[i].value.view_of()) }
+            continue
+        }
+        proto_record_app_meta(mut metadata, name, fields[i].value.view_of(), total - i, mut metadata_error)
+    }
+    if pseudo_bad { fail Status.internal("unexpected pseudo header") }
+    if method_count != 1u64 || !method_post { fail Status.unimplemented("gRPC requires POST") }
+    if scheme_count > 1u64 { fail Status.internal("duplicate request pseudo header") }
+    if scheme_count == 1u64 && !scheme_visible { fail Status.invalid_argument("malformed :scheme") }
+    if authority_count > 1u64 { fail Status.internal("duplicate request pseudo header") }
+    if authority_count == 1u64 && !authority_visible { fail Status.invalid_argument("malformed :authority") }
+    if path_count != 1u64 || !path_ok { fail Status.invalid_argument("missing or malformed :path") }
+    if ct_count > 1u64 { fail Status.internal("duplicate content-type") }
+    if ct_count == 0u64 || !content_type.is_grpc() { fail Status.unimplemented("unsupported content-type") }
+    if enc_error is .Some(st) { fail st }
+    let timeout_final: Option<u64> = if timeout_count == 0u64 {
+        .None
+    } else if timeout_count != 1u64 {
+        fail Status.invalid_argument("duplicate grpc-timeout")
+    } else if timeout_bad {
+        fail Status.invalid_argument("malformed grpc-timeout")
+    } else {
+        timeout_ns
+    }
+    if metadata_error is .Some(st) { fail st }
+    RequestHead { path: path_value, content_type, encoding, timeout_ns: timeout_final, accepts_gzip, metadata }
+}

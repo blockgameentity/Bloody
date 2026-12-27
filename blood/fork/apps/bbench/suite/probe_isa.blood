@@ -1,0 +1,673 @@
+/// Timed execution, RSS/parity capture, and ELF/binary ISA scanning.
+namespace bbench
+
+/// Expected binary identity revalidated immediately before each execution (outside the measured
+/// timing bracket) when `--check-isa` or `--forbid-avx512` is active.
+priv struct IsaRecheck {
+    priv isa_mode: IsaMode,
+    priv target: BinaryTarget,
+    priv display_path: str,
+    priv resolved_exec: Option<str>,
+    priv inspect_path: str,
+}
+
+/// Whether `note` marks an advisory binary already recorded as unverified (such as `> 256 MiB`,
+/// script, unknown format/arch, or empty disassembly), excluding verified `"not x86-64"` targets
+/// which remain eligible for pre-execution drift checks.
+priv fn is_unverified_isa_note(note: Option<str>) -> bool {
+    match note {
+        .Some(s) => s.starts_with("unverified:"),
+        .None => false,
+    }
+}
+
+priv fn build_isa_recheck(
+    isa_mode: IsaMode,
+    bin_meta: Option<BinaryMeta>,
+    bin_target: Option<BinaryTarget>,
+    is_unix_direct: bool,
+    exec_path: str,
+    inspect_path: str,
+) -> Option<IsaRecheck> {
+    if isa_mode is .Off {
+        return .None
+    }
+    let .Some(tgt) = bin_target else { return .None }
+    let display_path: str = match bin_meta {
+        .Some(bm) => {
+            if is_unverified_isa_note(bm.isa_note) {
+                return .None
+            }
+            bm.path.clone()
+        },
+        .None => tgt.scan_path.clone(),
+    }
+    .Some(IsaRecheck {
+        isa_mode,
+        target: BinaryTarget { scan_path: tgt.scan_path.clone(), ..tgt },
+        display_path,
+        resolved_exec: if is_unix_direct { .Some(exec_path.clone()) } else { .None },
+        inspect_path: inspect_path.clone(),
+    })
+}
+
+priv fn mark_isa_unverified_before_exec(
+    mut binaries: Vec<Option<BinaryMeta>>,
+    mut bin_targets: Vec<Option<BinaryTarget>>,
+    mut suite_notes: Vec<str>,
+    idx: u64,
+    reason: str,
+) {
+    if idx < binaries.len() {
+        if binaries[idx].clone() is .Some(bm) {
+            binaries[idx] = .Some(BinaryMeta {
+                zmm_insns: .None,
+                ymm_insns: .None,
+                disasm_lines: .None,
+                isa_note: .Some("unverified: binary changed before execution"),
+                ..bm
+            })
+        }
+    }
+    if idx < bin_targets.len() {
+        bin_targets[idx] = .None
+    }
+    suite_notes.push("$reason (unverified)")
+}
+
+priv fn check_checked_target(
+    spec: CommandSpec,
+    cwd: Option<str>,
+    envp: Vec<str>,
+    path_env: str,
+    shell: ShellMode,
+    recheck: Option<IsaRecheck>,
+    mut drifted_note: Option<str>,
+) -> Result<(), SuiteError> needs { std.sys.Fs, std.sys.Process, std.os.Libc, BenchWaitSys } {
+    let .Some(rc) = recheck else { return .Ok(()) }
+    if verify_checked_target(spec, cwd, rc) is .Err(isa_err) {
+        match rc.isa_mode {
+            .ForbidAvx512 => {
+                if spec.prepare.is_some() {
+                    let _ = run_cleanup(spec, cwd, envp, path_env, shell, false)
+                }
+                return .Err(isa_err)
+            },
+            .Check => {
+                drifted_note = .Some(isa_err.message())
+            },
+            .Off => (),
+        }
+    }
+    .Ok(())
+}
+
+priv fn run_timed_once(
+    spec: CommandSpec,
+    exec_path: str,
+    round: u64,
+    seq: u64,
+    stdin_path: str,
+    stdout_mode: StdoutMode,
+    cwd: Option<str>,
+    envp: Vec<str>,
+    path_env: str,
+    shell: ShellMode,
+    hw: std.perf.HwCounters,
+    measure_hw: bool,
+    recheck: Option<IsaRecheck>,
+    mut drifted_note: Option<str>,
+) -> Result<TimedRun, SuiteError> needs { std.sys.Fs, std.sys.Process, std.os.Libc, BenchWaitSys } {
+    if run_prepare(spec, cwd, envp, path_env, shell) is .Err(message) {
+        return .Err(SuiteError.Process { message })
+    }
+    if check_checked_target(spec, cwd, envp, path_env, shell, recheck, mut drifted_note) is .Err(e) {
+        return .Err(e)
+    }
+    let res: Result<TimedRun, SuiteError> = if std.os.target_os() == 2u8 {
+        match win_run_timed_once(spec, round, seq, stdin_path, stdout_mode, cwd, envp, path_env, shell) {
+            .Ok(sample) => .Ok(TimedRun { sample, rss_floor_bytes: 0u64 }),
+            .Err(message) => .Err(SuiteError.Process { message }),
+        }
+    } else {
+        match unix_run_timed_once(spec, exec_path, round, seq, stdin_path, stdout_mode, cwd, envp, shell, hw, measure_hw) {
+            .Ok(r) => .Ok(r),
+            .Err(message) => .Err(SuiteError.Process { message }),
+        }
+    }
+    if run_cleanup(spec, cwd, envp, path_env, shell, res.is_ok()) is .Err(message) {
+        return .Err(SuiteError.Process { message })
+    }
+    res
+}
+
+priv fn run_linux_rss_probe(
+    spec: CommandSpec,
+    exec_path: str,
+    stdin_path: str,
+    cwd: Option<str>,
+    envp: Vec<str>,
+    path_env: str,
+    shell: ShellMode,
+    recheck: Option<IsaRecheck>,
+    mut drifted_note: Option<str>,
+) -> Result<RssProbeResult, SuiteError> needs { std.sys.Fs, std.sys.Process, std.os.Libc, BenchWaitSys } {
+    if run_prepare(spec, cwd, envp, path_env, shell) is .Err(message) {
+        return .Err(SuiteError.Process { message })
+    }
+    if check_checked_target(spec, cwd, envp, path_env, shell, recheck, mut drifted_note) is .Err(e) {
+        return .Err(e)
+    }
+    let res: RssProbeResult = linux_probe_peak_rss(exec_path, spec.argv, envp, stdin_path, cwd)
+    if run_cleanup(spec, cwd, envp, path_env, shell, res is .Measured { .. }) is .Err(message) {
+        return .Err(SuiteError.Process { message })
+    }
+    .Ok(res)
+}
+
+priv fn fill_floored_rss(mut samples: Vec<Sample>, measured_bytes: u64) {
+    for sample in mut samples {
+        if sample.peak_rss_bytes == 0u64 {
+            sample.peak_rss_bytes = measured_bytes
+        }
+    }
+}
+
+/// Runs `spec` once untimed, streaming stdout through `ParityHasher` (`verify_hash`: BLAKE3 default or SHA-256; O(1) 64 KiB buffer in
+/// `VerifyOrder.Raw`, or line-sorted in `VerifyOrder.SortedLines`) and reaping exact exit status.
+priv fn run_parity_capture(
+    spec: CommandSpec,
+    exec_path: str,
+    verify_order: VerifyOrder,
+    verify_hash: ParityHash,
+    stdin_path: str,
+    cwd: Option<str>,
+    envp: Vec<str>,
+    path_env: str,
+    shell: ShellMode,
+    recheck: Option<IsaRecheck>,
+    mut drifted_note: Option<str>,
+) -> Result<RawParityCapture, SuiteError> needs { std.sys.Fs, std.sys.Process, std.os.Libc, BenchWaitSys } {
+    if run_prepare(spec, cwd, envp, path_env, shell) is .Err(message) {
+        return .Err(SuiteError.Process { message })
+    }
+    if check_checked_target(spec, cwd, envp, path_env, shell, recheck, mut drifted_note) is .Err(e) {
+        return .Err(e)
+    }
+    let res: Result<RawParityCapture, SuiteError> = if std.os.target_os() == 2u8 {
+        match win_run_parity_capture(spec, verify_order, verify_hash, stdin_path, cwd, envp, path_env, shell) {
+            .Ok(c) => .Ok(c),
+            .Err(message) => .Err(SuiteError.Process { message }),
+        }
+    } else {
+        match unix_run_parity_capture(spec, exec_path, verify_order, verify_hash, stdin_path, cwd, envp, shell) {
+            .Ok(c) => .Ok(c),
+            .Err(message) => .Err(SuiteError.Process { message }),
+        }
+    }
+    if run_cleanup(spec, cwd, envp, path_env, shell, res.is_ok()) is .Err(message) {
+        return .Err(SuiteError.Process { message })
+    }
+    res
+}
+
+priv fn parity_blake3_field(hash: ParityHash, hex: str) -> str {
+    match hash {
+        .Blake3 => hex.clone(),
+        .Sha256 => "",
+    }
+}
+
+/// Pure comparison of candidate parity capture against baseline capture using `hash`.
+priv fn judge_candidate_parity_with(base: RawParityCapture, cand: RawParityCapture, order: VerifyOrder, hash: ParityHash) -> ParityRecord {
+    let sorted: bool = order is .SortedLines
+    let cand_hex: str = std.enc.hex_32(cand.digest)
+    let base_hex: str = std.enc.hex_32(base.digest)
+    let algo_name: str = parity_hash_name(hash)
+    let exit_ok: bool = cand.exit_code == base.exit_code
+    let bytes_ok: bool = cand.stdout_bytes == base.stdout_bytes
+    let hash_ok: bool = cand_hex == base_hex
+    if exit_ok && bytes_ok && hash_ok {
+        return ParityRecord {
+            checked: true,
+            status: "PASS",
+            matches_baseline: true,
+            exit_code: cand.exit_code,
+            stdout_bytes: cand.stdout_bytes,
+            stdout_blake3: parity_blake3_field(hash, cand_hex),
+            sorted,
+            reason: "",
+            parity_hash: .Some(algo_name),
+            digest: .Some(cand_hex),
+        }
+    }
+    let reasons: Vec<str> = []
+    if !exit_ok {
+        reasons.push("exit ${fmt_exit_code(cand.exit_code)} != baseline ${fmt_exit_code(base.exit_code)}")
+    }
+    if !bytes_ok {
+        reasons.push("stdout ${cand.stdout_bytes} B != baseline ${base.stdout_bytes} B")
+    } else if !hash_ok {
+        let shown_cand: str = match hash {
+            .Sha256 => cand_hex.clone(),
+            .Blake3 => if cand_hex.len() >= 16u64 { cand_hex[0..16].clone() } else { cand_hex.clone() },
+        }
+        let shown_base: str = match hash {
+            .Sha256 => base_hex.clone(),
+            .Blake3 => if base_hex.len() >= 16u64 { base_hex[0..16].clone() } else { base_hex.clone() },
+        }
+        reasons.push("stdout ${parity_hash_label(hash)} $shown_cand != baseline $shown_base")
+    }
+    ParityRecord {
+        checked: true,
+        status: "DIFFER",
+        matches_baseline: false,
+        exit_code: cand.exit_code,
+        stdout_bytes: cand.stdout_bytes,
+        stdout_blake3: parity_blake3_field(hash, cand_hex),
+        sorted,
+        reason: std.text.join(reasons, "; "),
+        parity_hash: .Some(algo_name),
+        digest: .Some(cand_hex),
+    }
+}
+
+/// Pure comparison of candidate parity capture against baseline capture using the default BLAKE3 hash (see `judge_candidate_parity_with` for configurable BLAKE3/SHA-256).
+priv fn judge_candidate_parity(base: RawParityCapture, cand: RawParityCapture, sorted: bool) -> ParityRecord {
+    let order: VerifyOrder = if sorted { VerifyOrder.SortedLines } else { VerifyOrder.Raw }
+    judge_candidate_parity_with(base, cand, order, ParityHash.Blake3)
+}
+
+priv fn validate_paths_up_front(opts: BenchOptions) -> Result<(), str> needs { std.sys.Fs } {
+    if opts.cwd is .Some(dir) {
+        let ok: bool = try {
+            let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?
+            st.kind is std.sys.FileKind.Dir
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok {
+            return .Err("--cwd '$dir': directory does not exist or is not accessible")
+        }
+    }
+    if opts.stdin_file is .Some(sf) {
+        let ok: Result<bool, str> = try {
+            let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(sf))?
+            if st.kind is std.sys.FileKind.Dir {
+                .Err("--stdin '$sf': path is a directory")
+            } else {
+                .Ok(true)
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => .Err("--stdin '$sf': $kind"),
+        }
+        if ok is .Err(msg) {
+            return .Err(msg)
+        }
+    }
+    .Ok(())
+}
+
+priv fn choose_random_seed(opts: BenchOptions) -> Option<u64> {
+    if !(opts.order is .Random) {
+        return opts.seed
+    }
+    .Some(opts.seed ?? DEFAULT_RANDOM_SEED)
+}
+
+priv struct IsaCacheEntry {
+    priv target: BinaryTarget,
+    priv counts: IsaCounts,
+}
+
+priv fn verify_target_identity(display_path: str, tgt: BinaryTarget, when: str) -> Result<(), SuiteError> needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(tgt.scan_path))?
+    } catch {
+        std.sys.IoError { .. } => return .Err(SuiteError.IsaScanFailed {
+            message: "--check-isa: '$display_path' could not be stat'd $when",
+        }),
+    }
+    if !stat_matches_binary_target(st, tgt) {
+        return .Err(SuiteError.IsaScanFailed {
+            message: "--check-isa: '$display_path' changed $when",
+        })
+    }
+    .Ok(())
+}
+
+priv fn verify_scan_target(display_path: str, tgt: BinaryTarget, phase: str) -> Result<(), SuiteError> needs { std.sys.Fs } {
+    if tgt.file_len > MAX_BIN_INSPECT_BYTES {
+        return .Err(SuiteError.IsaScanFailed {
+            message: "--check-isa: '$display_path' exceeds 256 MiB inspection limit $phase disassembly",
+        })
+    }
+    verify_target_identity(display_path, tgt, "$phase disassembly")
+}
+
+/// Revalidates that a previously scanned target still resolves to the same canonical path (for
+/// direct execution including `--cwd`, symlinks, and bare-name `PATH`, shell commands, and `--bin`),
+/// does not resolve to a disallowed shell/wrapper target when invoked via `--shell` without `--bin`,
+/// and still matches its captured stat identity before execution.
+priv fn verify_checked_target(spec: CommandSpec, cwd: Option<str>, rc: IsaRecheck) -> Result<(), SuiteError> needs { std.sys.Fs, std.os.Libc } {
+    if (spec.bin_override is .None) && (rc.resolved_exec is .Some(orig_exec)) {
+        if spec.argv.len() > 0u64 {
+            let fresh: str = match resolve_unix_exec_path(spec.argv[0], rc.inspect_path) {
+                .Ok(p) => p,
+                .Err(e) => return .Err(SuiteError.IsaScanFailed {
+                    message: "--check-isa: '${rc.display_path}' failed resolution before execution: $e",
+                }),
+            }
+            if fresh != orig_exec {
+                return .Err(SuiteError.IsaScanFailed {
+                    message: "--check-isa: '${rc.display_path}' resolved to '$fresh' before execution (expected '$orig_exec')",
+                })
+            }
+        }
+    }
+    let is_shell_cmd: bool = (spec.bin_override is .None) && (rc.resolved_exec is .None) && is_shell_invoked_spec(spec)
+    match resolve_command_binary(spec, rc.resolved_exec, cwd, rc.inspect_path) {
+        .Ok(.Some((_, cur_scan_path))) => {
+            if is_shell_cmd && is_disallowed_shell_target(cur_scan_path) {
+                return .Err(SuiteError.IsaScanFailed {
+                    message: "--check-isa: '${rc.display_path}' resolved to disallowed shell target '$cur_scan_path' before execution",
+                })
+            }
+            if cur_scan_path != rc.target.scan_path {
+                return .Err(SuiteError.IsaScanFailed {
+                    message: "--check-isa: '${rc.display_path}' resolved to '$cur_scan_path' before execution (expected '${rc.target.scan_path}')",
+                })
+            }
+        },
+        .Ok(.None) => return .Err(SuiteError.IsaScanFailed {
+            message: "--check-isa: '${rc.display_path}' could not be resolved before execution",
+        }),
+        .Err(e) => return .Err(SuiteError.IsaScanFailed {
+            message: "--check-isa: '${rc.display_path}' failed resolution before execution: $e",
+        }),
+    }
+    verify_target_identity(rc.display_path, rc.target, "before execution")
+}
+
+/// Runs streaming disassembly ISA inspection on every resolved binary once outside the timed
+/// loop. Under `--forbid-avx512`, fails closed on unresolved binaries, scripts, oversized files
+/// (`> 256 MiB`), unrecognized formats/architectures, and empty disassembly (`disasm_lines == 0`),
+/// while skipping known non-x86-64 native binaries with `isa_note: "not x86-64"`. Under advisory
+/// `--check-isa`, records explicit unverified/skipped notes in `isa_note` and the returned
+/// `Vec<str>` without stamping verified zero counts.
+priv fn scan_cached_isa(
+    display_path: str,
+    tgt: BinaryTarget,
+    tool_path: str,
+    tool_kind: ObjdumpKind,
+    mut cache: Vec<IsaCacheEntry>,
+) -> Result<IsaCounts, SuiteError> needs { std.sys.Fs, std.sys.Process } {
+    for entry in cache {
+        if binary_targets_equal(entry.target, tgt) {
+            return .Ok(entry.counts)
+        }
+    }
+    match scan_binary_isa(tool_path, tool_kind, tgt.scan_path) {
+        .Ok(c) => {
+            if verify_scan_target(display_path, tgt, "during") is .Err(e) {
+                return .Err(e)
+            }
+            cache.push(IsaCacheEntry {
+                target: BinaryTarget { scan_path: tgt.scan_path.clone(), ..tgt },
+                counts: c,
+            })
+            .Ok(c)
+        },
+        .Err(message) => .Err(SuiteError.IsaScanFailed { message }),
+    }
+}
+
+priv fn scan_elf_dep_isa(
+    bm: BinaryMeta,
+    tgt: BinaryTarget,
+    isa_mode: IsaMode,
+    tool_path: str,
+    tool_kind: ObjdumpKind,
+    path_env: str,
+    child_cwd: Option<str>,
+    child_env: Option<Vec<str>>,
+    mut cache: Vec<IsaCacheEntry>,
+    mut notes: Vec<str>,
+) -> Result<(Option<u64>, Vec<str>), SuiteError> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let forbid: bool = isa_mode is .ForbidAvx512
+    let tool_name: str = objdump_kind_name(tool_kind)
+    let findings: Vec<str> = []
+    let deps: LddResult = match resolve_elf_deps(tgt.scan_path, bm.needed_libs.view_of(), path_env, child_cwd, child_env) {
+        .Ok(d) => d,
+        .Err(reason) => {
+            if forbid {
+                return .Err(SuiteError.IsaScanFailed {
+                    message: "--forbid-avx512: failed resolving DT_NEEDED libraries for '${bm.path}': $reason (pass --no-isa-deps to skip)",
+                })
+            }
+            notes.push("--check-isa: '${bm.path}' skipped DT_NEEDED scan ($reason; unverified)")
+            return .Ok((.None, findings))
+        },
+    }
+    let scanned: u64 = 0u64
+    for dep_path in deps.paths {
+        let base: str = basename_of(dep_path)
+        let st_res: Result<std.sys.Stat, str> = try {
+            .Ok(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dep_path))?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err("$kind"),
+        }
+        let st: std.sys.Stat = match st_res {
+            .Ok(s) if s.kind is std.sys.FileKind.File => s,
+            _ => {
+                findings.push("$base: unverified (unreadable)")
+                if forbid {
+                    return .Err(SuiteError.IsaScanFailed {
+                        message: "--forbid-avx512: cannot stat DT_NEEDED library '$dep_path' for '${bm.path}'",
+                    })
+                }
+                notes.push("--check-isa: '${bm.path}' dependency '$base' unreadable (unverified)")
+                continue
+            },
+        }
+        if st.len > MAX_BIN_INSPECT_BYTES {
+            findings.push("$base: unverified (> 256 MiB)")
+            if forbid {
+                return .Err(SuiteError.IsaScanFailed {
+                    message: "--forbid-avx512: DT_NEEDED library '$base' for '${bm.path}' exceeds 256 MiB limit (pass --no-isa-deps to skip)",
+                })
+            }
+            notes.push("--check-isa: '${bm.path}' dependency '$base' exceeds 256 MiB limit (unverified)")
+            continue
+        }
+        let dep_tgt: BinaryTarget = binary_target_from_stat(dep_path, st)
+        let dep_counts: IsaCounts = match scan_cached_isa(base, dep_tgt, tool_path, tool_kind, mut cache) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(e),
+        }
+        scanned += 1u64
+        if dep_counts.disasm_lines == 0u64 {
+            findings.push("$base: unverified (no instructions disassembled)")
+            if forbid {
+                return .Err(SuiteError.IsaScanFailed {
+                    message: "--forbid-avx512: DT_NEEDED library '$base' for '${bm.path}' produced no disassembled instructions",
+                })
+            }
+            notes.push("--check-isa: '${bm.path}' dependency '$base' produced no disassembled instructions (unverified)")
+            continue
+        }
+        if dep_counts.zmm_insns > 0u64 {
+            findings.push("$base: ${dep_counts.zmm_insns} %zmm (may include IFUNC/CPUID runtime dispatch)")
+            if forbid {
+                return .Err(SuiteError.IsaForbidden {
+                    message: "--forbid-avx512: '${bm.path}' dependency '$base' contains ${dep_counts.zmm_insns} %zmm instruction(s) (scanned with $tool_name; may include IFUNC/CPUID runtime dispatch; pass --no-isa-deps to skip)",
+                })
+            }
+            notes.push("--check-isa: '${bm.path}' dependency '$base' contains ${dep_counts.zmm_insns} %zmm instruction(s) (may include IFUNC/CPUID runtime dispatch)")
+        }
+    }
+    for miss in deps.unresolved {
+        findings.push("$miss: unverified (not found)")
+        if forbid {
+            return .Err(SuiteError.IsaScanFailed {
+                message: "--forbid-avx512: unresolved DT_NEEDED library '$miss' for '${bm.path}' (pass --no-isa-deps to skip)",
+            })
+        }
+        notes.push("--check-isa: '${bm.path}' dependency '$miss' not found (unverified)")
+    }
+    if deps.truncated {
+        findings.push("truncated at ${MAX_ISA_DEPS} unique DT_NEEDED libraries")
+        if forbid {
+            return .Err(SuiteError.IsaScanFailed {
+                message: "--forbid-avx512: '${bm.path}' exceeds ${MAX_ISA_DEPS} unique DT_NEEDED libraries (pass --no-isa-deps to skip)",
+            })
+        }
+        notes.push("--check-isa: '${bm.path}' DT_NEEDED scan truncated at ${MAX_ISA_DEPS} libraries (unverified)")
+    }
+    .Ok((.Some(scanned), findings))
+}
+
+priv fn apply_isa_scan(
+    mut binaries: Vec<Option<BinaryMeta>>,
+    targets: [Option<BinaryTarget>],
+    isa_mode: IsaMode,
+    isa_deps: bool,
+    path_env: str,
+    child_cwd: Option<str>,
+    child_env: Option<Vec<str>>,
+) -> Result<Vec<str>, SuiteError> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let notes: Vec<str> = []
+    if isa_mode is .Off {
+        return .Ok(notes)
+    }
+    let forbid: bool = isa_mode is .ForbidAvx512
+    let need_tool: bool = false
+    for i in 0..binaries.len() {
+        let .Some(bm) = binaries[i].clone() else {
+            if forbid {
+                return .Err(SuiteError.IsaScanFailed {
+                    message: "--forbid-avx512: command #${i + 1u64} has no resolved binary to scan (pass --bin <PATH>)",
+                })
+            }
+            notes.push("--check-isa: command #${i + 1u64} skipped (unresolved binary; unverified)")
+            continue
+        }
+        let known_fmt: bool = bm.format == "ELF64" || bm.format == "Mach-O 64" || bm.format == "PE32+"
+        if bm.format == "script" {
+            if forbid {
+                return .Err(SuiteError.IsaScanFailed {
+                    message: "--forbid-avx512: cannot verify script '${bm.path}' (pass --bin <PATH> for its native binary)",
+                })
+            }
+            notes.push("--check-isa: skipped script '${bm.path}' (unverified)")
+            binaries[i] = .Some(BinaryMeta { isa_note: .Some("unverified: script"), ..bm })
+            continue
+        }
+        if bm.format == "large-file" {
+            if forbid {
+                return .Err(SuiteError.IsaScanFailed {
+                    message: "--forbid-avx512: cannot verify '${bm.path}' (exceeds 256 MiB inspection limit)",
+                })
+            }
+            notes.push("--check-isa: skipped '${bm.path}' (exceeds 256 MiB inspection limit; unverified)")
+            binaries[i] = .Some(BinaryMeta { isa_note: .Some("unverified: > 256 MiB"), ..bm })
+            continue
+        }
+        if !known_fmt || bm.arch == "unknown" || bm.arch == "noarch" || bm.arch.len() == 0u64 {
+            if forbid {
+                return .Err(SuiteError.IsaScanFailed {
+                    message: "--forbid-avx512: cannot verify '${bm.path}' (unrecognized format '${bm.format}', arch '${bm.arch}')",
+                })
+            }
+            notes.push("--check-isa: skipped '${bm.path}' (unrecognized format '${bm.format}', arch '${bm.arch}'; unverified)")
+            binaries[i] = .Some(BinaryMeta { isa_note: .Some("unverified: unknown format/arch"), ..bm })
+            continue
+        }
+        if bm.arch == "x86_64" {
+            need_tool = true
+        }
+    }
+    let (tool_path, tool_kind): (str, ObjdumpKind) = if need_tool {
+        match find_objdump_tool(path_env) {
+            .Some(pair) => pair,
+            .None => return .Err(SuiteError.IsaScanFailed { message: "--check-isa: neither llvm-objdump nor objdump was found on PATH" }),
+        }
+    } else {
+        ("", ObjdumpKind.Objdump)
+    }
+    let tool_name: str = objdump_kind_name(tool_kind)
+    let cache: Vec<IsaCacheEntry> = []
+    for i in 0..binaries.len() {
+        let .Some(bm) = binaries[i].clone() else { continue }
+        let known_fmt: bool = bm.format == "ELF64" || bm.format == "Mach-O 64" || bm.format == "PE32+"
+        if !known_fmt || bm.arch == "unknown" || bm.arch == "noarch" || bm.arch.len() == 0u64 {
+            continue
+        }
+        if bm.arch != "x86_64" {
+            binaries[i] = .Some(BinaryMeta { isa_note: .Some("not x86-64"), ..bm })
+            continue
+        }
+        let tgt: BinaryTarget = if i < targets.len() && targets[i] is .Some(t) {
+            BinaryTarget { scan_path: t.scan_path.clone(), ..t }
+        } else {
+            let resolved: str = canonicalize_existing_path(bm.path)
+            let st_init: std.sys.Stat = try {
+                std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))?
+            } catch {
+                std.sys.IoError { .. } => return .Err(SuiteError.IsaScanFailed {
+                    message: "--check-isa: '${bm.path}' could not be stat'd before disassembly",
+                }),
+            }
+            binary_target_from_stat(resolved, st_init)
+        }
+        if verify_scan_target(bm.path, tgt, "before") is .Err(e) {
+            return .Err(e)
+        }
+        let counts: IsaCounts = match scan_cached_isa(bm.path, tgt, tool_path, tool_kind, mut cache) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(e),
+        }
+        if counts.disasm_lines == 0u64 {
+            if forbid {
+                return .Err(SuiteError.IsaScanFailed {
+                    message: "--forbid-avx512: '${bm.path}' produced no disassembled instructions (scanned with $tool_name)",
+                })
+            }
+            notes.push("--check-isa: '${bm.path}' produced no disassembled instructions via $tool_name (unverified)")
+            binaries[i] = .Some(BinaryMeta {
+                isa_tool: .Some(objdump_kind_name(tool_kind)),
+                isa_note: .Some("unverified: no instructions disassembled"),
+                ..bm
+            })
+            continue
+        }
+        if forbid && counts.zmm_insns > 0u64 {
+            return .Err(SuiteError.IsaForbidden {
+                message: "--forbid-avx512: '${bm.path}' contains ${counts.zmm_insns} %zmm instruction(s) (scanned with $tool_name)",
+            })
+        }
+        let scan_deps: bool = isa_deps && std.os.linux() && bm.format == "ELF64" && bm.arch == "x86_64" && (bm.linkage == "dynamic" || bm.needed_libs.len() > 0u64)
+        let (dep_scanned, dep_findings): (Option<u64>, Vec<str>) = if scan_deps {
+            let env_copy: Option<Vec<str>> = match child_env {
+                .Some(v) => .Some(v.clone()),
+                .None => .None,
+            }
+            match scan_elf_dep_isa(bm, tgt, isa_mode, tool_path, tool_kind, path_env, child_cwd, env_copy, mut cache, mut notes) {
+                .Ok(pair) => pair,
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            (.None, [])
+        }
+        binaries[i] = .Some(BinaryMeta {
+            isa_tool: .Some(objdump_kind_name(tool_kind)),
+            zmm_insns: .Some(counts.zmm_insns),
+            ymm_insns: .Some(counts.ymm_insns),
+            disasm_lines: .Some(counts.disasm_lines),
+            dep_isa_scanned: dep_scanned,
+            dep_isa_findings: dep_findings,
+            ..bm
+        })
+    }
+    .Ok(notes)
+}

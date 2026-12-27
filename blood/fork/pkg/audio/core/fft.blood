@@ -1,0 +1,375 @@
+// Kernel: fft_radix2_inplace tiles twiddles in 64-entry stack arrays with f32x4/f32x8 butterflies.
+// Reference: pkg/audio/tests/fft_tests.blood#reference_fft_radix2
+// Test: pkg/audio/tests/fft_tests.blood#core.fft: tiled SIMD FFT matches scalar reference
+/// Shared spectral primitives: the in-place radix-2 complex FFT behind the QA meters (`verify/qa.blood`),
+/// the silent critic (`verify/critic.blood`) and the phase vocoder (`dsp/vocoder.blood`), its scaled
+/// inverse, and the periodic Hann window the critic and vocoder share.
+namespace audio
+
+priv const FFT_PLAN_MAX_N: u64 = 1u64 << 30
+priv const FFT_SHAPE_ERR: str = "FFT length must be a power of two <= 2^62 within both buffer lengths"
+
+/// Whether `n` is a power of two no larger than `2^62` within both the `re_len` and `im_len` lengths.
+@inline
+pub fn fft_radix2_shape_ok(n: u64, re_len: u64, im_len: u64) -> bool {
+    n != 0 && (n & (n - 1)) == 0 && n <= (1u64 << 62) && re_len >= n && im_len >= n
+}
+
+@inline
+priv fn fft_next_bitrev(j_in: u64, n: u64) -> u64 {
+    let j = j_in
+    let bit = n >> 1
+    while (j & bit) != 0 {
+        j = j ^ bit
+        bit = bit >> 1
+    }
+    j ^ bit
+}
+
+@inline(always)
+priv fn fft_twiddle(k: u64, step_u: f32) -> (f32, f32) {
+    let u = k.to_f32() * step_u
+    (fast_sin01(wrap01(u + 0.25)), -fast_sin01(u))
+}
+
+@inline(always)
+priv fn fft_butterfly(r0: f32, m0: f32, r1: f32, m1: f32, wr: f32, wi: f32) -> (f32, f32, f32, f32) {
+    let tr = wr * r1 - wi * m1
+    let ti = wr * m1 + wi * r1
+    (r0 + tr, m0 + ti, r0 - tr, m0 - ti)
+}
+
+priv fn fft_conjugate_scale(mut re: Vec<f32>, mut im: Vec<f32>, n: u64) {
+    let inv = 1.0 / n.to_f32()
+    for i in 0..n {
+        re[i] = re[i] * inv
+        im[i] = -im[i] * inv
+    }
+}
+
+// Must match the [f32; 64] stack array lengths below and stay a multiple of 8 for f32x8.
+priv const FFT_TWIDDLE_TILE: u64 = 64
+
+@inline(always)
+priv fn fft_butterfly_x4(
+    mut re: [f32],
+    mut im: [f32],
+    i0: u64,
+    i1: u64,
+    wr: simd<f32, 4>,
+    wi: simd<f32, 4>,
+) {
+    let r0 = std.simd.f32x4.load_slice(re, i0)
+    let m0 = std.simd.f32x4.load_slice(im, i0)
+    let r1 = std.simd.f32x4.load_slice(re, i1)
+    let m1 = std.simd.f32x4.load_slice(im, i1)
+    let tr = wr * r1 - wi * m1
+    let ti = wr * m1 + wi * r1
+    std.simd.f32x4.store_slice(r0 + tr, mut re, i0)
+    std.simd.f32x4.store_slice(m0 + ti, mut im, i0)
+    std.simd.f32x4.store_slice(r0 - tr, mut re, i1)
+    std.simd.f32x4.store_slice(m0 - ti, mut im, i1)
+}
+
+@inline(always)
+priv fn fft_butterfly_x8(
+    mut re: [f32],
+    mut im: [f32],
+    i0: u64,
+    i1: u64,
+    wr: simd<f32, 8>,
+    wi: simd<f32, 8>,
+) {
+    let r0 = std.simd.f32x8.load_slice(re, i0)
+    let m0 = std.simd.f32x8.load_slice(im, i0)
+    let r1 = std.simd.f32x8.load_slice(re, i1)
+    let m1 = std.simd.f32x8.load_slice(im, i1)
+    let tr = wr * r1 - wi * m1
+    let ti = wr * m1 + wi * r1
+    std.simd.f32x8.store_slice(r0 + tr, mut re, i0)
+    std.simd.f32x8.store_slice(m0 + ti, mut im, i0)
+    std.simd.f32x8.store_slice(r0 - tr, mut re, i1)
+    std.simd.f32x8.store_slice(m0 - ti, mut im, i1)
+}
+
+/// Runs stages 2 through 16 in one pass per 16-point block when `n >= 64` is a power of two.
+@inline
+priv fn fft_stages_small_simd(
+    mut re: [f32],
+    mut im: [f32],
+    n: u64,
+    mut tw_r: [f32; 64],
+    mut tw_i: [f32; 64],
+) {
+    let (w2r, w2i) = fft_twiddle(0, 0.5)
+    let (w4r0, w4i0) = fft_twiddle(0, 0.25)
+    let (w4r1, w4i1) = fft_twiddle(1, 0.25)
+    for k in 0..4 {
+        let (wr, wi) = fft_twiddle(k, 0.125)
+        tw_r[k] = wr
+        tw_i[k] = wi
+    }
+    let w8r = std.simd.f32x4.load_slice(tw_r, 0)
+    let w8i = std.simd.f32x4.load_slice(tw_i, 0)
+    for k in 0..8 {
+        let (wr, wi) = fft_twiddle(k, 0.0625)
+        tw_r[k] = wr
+        tw_i[k] = wi
+    }
+    let w16r = std.simd.f32x8.load_slice(tw_r, 0)
+    let w16i = std.simd.f32x8.load_slice(tw_i, 0)
+    let block: u64 = 0
+    while block < n {
+        // Keep each independent 16-point block in L1 across stages 2, 4, 8, and 16.
+        let i = block
+        while i < block + 16 {
+            let (a0r, a0i, a1r, a1i) =
+                fft_butterfly(re[i], im[i], re[i + 1], im[i + 1], w2r, w2i)
+            let (a2r, a2i, a3r, a3i) =
+                fft_butterfly(re[i + 2], im[i + 2], re[i + 3], im[i + 3], w2r, w2i)
+            let (b0r, b0i, b2r, b2i) = fft_butterfly(a0r, a0i, a2r, a2i, w4r0, w4i0)
+            let (b1r, b1i, b3r, b3i) = fft_butterfly(a1r, a1i, a3r, a3i, w4r1, w4i1)
+            re[i] = b0r
+            im[i] = b0i
+            re[i + 1] = b1r
+            im[i + 1] = b1i
+            re[i + 2] = b2r
+            im[i + 2] = b2i
+            re[i + 3] = b3r
+            im[i + 3] = b3i
+            i += 4
+        }
+        fft_butterfly_x4(mut re, mut im, block, block + 4, w8r, w8i)
+        fft_butterfly_x4(mut re, mut im, block + 8, block + 12, w8r, w8i)
+        fft_butterfly_x8(mut re, mut im, block, block + 8, w16r, w16i)
+        block += 16
+    }
+}
+
+/// Runs one radix-2 stage in contiguous 64-twiddle tiles. Requires `half` to be a power of two
+/// `>= 16` with `2 * half <= n`, `n` a multiple of `2 * half`, and both buffers `>= n`.
+priv fn fft_stage_tiled_x8(
+    mut re: [f32],
+    mut im: [f32],
+    n: u64,
+    half: u64,
+    mut tw_r: [f32; 64],
+    mut tw_i: [f32; 64],
+) {
+    let len = half << 1
+    let step_u = 1.0 / len.to_f32()
+    let k0: u64 = 0
+    while k0 < half {
+        let rem = half - k0
+        let count = if rem > FFT_TWIDDLE_TILE { FFT_TWIDDLE_TILE } else { rem }
+        for t in 0..count {
+            let (wr, wi) = fft_twiddle(k0 + t, step_u)
+            tw_r[t] = wr
+            tw_i[t] = wi
+        }
+        let base: u64 = 0
+        while base < n {
+            let b0 = base + k0
+            let b1 = b0 + half
+            let t: u64 = 0
+            while t < count {
+                let wr = std.simd.f32x8.load_slice(tw_r, t)
+                let wi = std.simd.f32x8.load_slice(tw_i, t)
+                fft_butterfly_x8(mut re, mut im, b0 + t, b1 + t, wr, wi)
+                t += 8
+            }
+            base += len
+        }
+        k0 += count
+    }
+}
+
+@inline(never)
+priv fn fft_stages_simd(mut re: [f32], mut im: [f32], n: u64) {
+    // Re-state caller precondition locally so LLVM keeps bounds facts across @inline(never).
+    // @inline(never) also keeps the 512-byte stack tile out of the prologue for n < 64.
+    if n < 64 || !fft_radix2_shape_ok(n, re.len(), im.len()) { return }
+    let tw_r: [f32; 64] = [0.0; 64]
+    let tw_i: [f32; 64] = [0.0; 64]
+    fft_stages_small_simd(mut re, mut im, n, mut tw_r, mut tw_i)
+    let len: u64 = 32
+    while len <= n {
+        fft_stage_tiled_x8(mut re, mut im, n, len >> 1, mut tw_r, mut tw_i)
+        len = len << 1
+    }
+}
+
+/// In-place Radix-2 Cooley-Tukey complex FFT over `re[0, n)` and `im[0, n)`. Leaves both untouched
+/// unless `n` is a power of two (at most `2^62`) within both lengths.
+pub fn fft_radix2_inplace(mut re: Vec<f32>, mut im: Vec<f32>, n: u64) {
+    if n <= 1 || !fft_radix2_shape_ok(n, re.len(), im.len()) { return }
+    let j: u64 = 0
+    for i in 1..n {
+        j = fft_next_bitrev(j, n)
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+    }
+    if n >= 64 {
+        fft_stages_simd(mut re, mut im, n)
+        return
+    }
+    let len: u64 = 2
+    while len <= n {
+        let half = len >> 1
+        let step_u = 1.0 / len.to_f32()
+        for k in 0..half {
+            let (wr, wi) = fft_twiddle(k, step_u)
+            let base: u64 = 0
+            while base < n {
+                let i0 = base + k
+                let i1 = i0 + half
+                let (nr0, nm0, nr1, nm1) = fft_butterfly(re[i0], im[i0], re[i1], im[i1], wr, wi)
+                re[i0] = nr0; im[i0] = nm0; re[i1] = nr1; im[i1] = nm1
+                base += len
+            }
+        }
+        len = len << 1
+    }
+}
+
+/// In-place inverse of [[fft_radix2_inplace]], scaled by `1 / n` so a forward-inverse pair is the identity.
+/// Leaves `re` and `im` untouched for the same shapes the forward transform refuses.
+pub fn ifft_radix2_inplace(mut re: Vec<f32>, mut im: Vec<f32>, n: u64) {
+    if !fft_radix2_shape_ok(n, re.len(), im.len()) { return }
+    for i in 0..n { im[i] = -im[i] }
+    fft_radix2_inplace(mut re, mut im, n)
+    fft_conjugate_scale(mut re, mut im, n)
+}
+
+/// Checked in-place Radix-2 Cooley-Tukey complex FFT over `re[0, n)` and `im[0, n)`.
+/// Fails with [[Error]] and leaves both buffers untouched unless [[fft_radix2_shape_ok]] holds.
+pub fn fft_radix2_inplace_checked(mut re: Vec<f32>, mut im: Vec<f32>, n: u64) fails { Error } {
+    if !fft_radix2_shape_ok(n, re.len(), im.len()) {
+        fail Error { detail: FFT_SHAPE_ERR }
+    }
+    fft_radix2_inplace(mut re, mut im, n)
+}
+
+/// Checked in-place inverse of [[fft_radix2_inplace]], scaled by `1 / n`.
+/// Fails with [[Error]] and leaves both buffers untouched unless [[fft_radix2_shape_ok]] holds.
+pub fn ifft_radix2_inplace_checked(mut re: Vec<f32>, mut im: Vec<f32>, n: u64) fails { Error } {
+    if !fft_radix2_shape_ok(n, re.len(), im.len()) {
+        fail Error { detail: FFT_SHAPE_ERR }
+    }
+    ifft_radix2_inplace(mut re, mut im, n)
+}
+
+/// Precomputed bit-reversal swap pairs and stage twiddles for repeated radix-2 FFTs of length `n`.
+/// Uses the same `fft_twiddle` values as [[fft_radix2_inplace]] so callers can avoid rebuilding
+/// tables per frame while keeping `fft_radix2_inplace` strictly allocation-free.
+priv struct FftPlan {
+    priv n: u64
+    priv swap_a: Vec<u32>
+    priv swap_b: Vec<u32>
+    priv tw_r: Vec<f32>
+    priv tw_i: Vec<f32>
+}
+
+@inline
+priv fn fft_plan_valid(plan: FftPlan, re_len: u64, im_len: u64) -> bool {
+    let n = plan.n
+    n > 1
+        && n <= FFT_PLAN_MAX_N
+        && fft_radix2_shape_ok(n, re_len, im_len)
+        && plan.tw_r.len() >= n
+        && plan.tw_i.len() >= n
+        && plan.swap_b.len() >= plan.swap_a.len()
+}
+
+/// Builds a reusable [[FftPlan]] for a power-of-two `n` (`<= 2^30`). Returns an empty plan (`n = 0`)
+/// for `n <= 1` or unsupported sizes, matching [[fft_radix2_inplace]]'s no-op contract.
+priv fn fft_plan_new(n: u64) -> FftPlan {
+    if n <= 1 || (n & (n - 1)) != 0 || n > FFT_PLAN_MAX_N {
+        return FftPlan { n: 0, swap_a: [], swap_b: [], tw_r: [], tw_i: [] }
+    }
+    let swap_a: Vec<u32> = Vec.with_capacity(n / 2)
+    let swap_b: Vec<u32> = Vec.with_capacity(n / 2)
+    let j: u64 = 0
+    for i in 1..n {
+        j = fft_next_bitrev(j, n)
+        if i < j {
+            swap_a.push(i.to_u32())
+            swap_b.push(j.to_u32())
+        }
+    }
+    let tw_r: Vec<f32> = Vec.filled(n, 0.0)
+    let tw_i: Vec<f32> = Vec.filled(n, 0.0)
+    let len: u64 = 2
+    while len <= n {
+        let half = len >> 1
+        let step_u = 1.0 / len.to_f32()
+        for k in 0..half {
+            let (wr, wi) = fft_twiddle(k, step_u)
+            tw_r[half + k] = wr
+            tw_i[half + k] = wi
+        }
+        len = len << 1
+    }
+    FftPlan { n, swap_a, swap_b, tw_r, tw_i }
+}
+
+/// Zero-allocation forward radix-2 FFT using a precomputed [[FftPlan]]. Leaves `re` and `im`
+/// untouched when `plan` is invalid or either buffer is shorter than `plan.n`.
+priv fn fft_plan_forward(plan: FftPlan, mut re: Vec<f32>, mut im: Vec<f32>) {
+    let n = plan.n
+    if !fft_plan_valid(plan, re.len(), im.len()) || re.len() < n || im.len() < n || plan.tw_r.len() < n || plan.tw_i.len() < n || plan.swap_b.len() < plan.swap_a.len() { return }
+    for s in 0..plan.swap_a.len() {
+        let a = plan.swap_a[s].to_u64()
+        let b = plan.swap_b[s].to_u64()
+        let tr = re[a]; re[a] = re[b]; re[b] = tr
+        let ti = im[a]; im[a] = im[b]; im[b] = ti
+    }
+    // Stage len = 2 has unit twiddle (1, 0).
+    let b2: u64 = 0
+    while b2 < n {
+        let r0 = re[b2]; let r1 = re[b2 + 1]
+        let i0 = im[b2]; let i1 = im[b2 + 1]
+        re[b2] = r0 + r1; re[b2 + 1] = r0 - r1
+        im[b2] = i0 + i1; im[b2 + 1] = i0 - i1
+        b2 += 2
+    }
+    let len: u64 = 4
+    while len <= n {
+        let half = len >> 1
+        for k in 0..half {
+            let wr = plan.tw_r[half + k]
+            let wi = plan.tw_i[half + k]
+            let base: u64 = 0
+            while base < n {
+                let i0 = base + k
+                let i1 = i0 + half
+                let (nr0, nm0, nr1, nm1) = fft_butterfly(re[i0], im[i0], re[i1], im[i1], wr, wi)
+                re[i0] = nr0; im[i0] = nm0; re[i1] = nr1; im[i1] = nm1
+                base += len
+            }
+        }
+        len = len << 1
+    }
+}
+
+/// Zero-allocation inverse radix-2 FFT using a precomputed [[FftPlan]], scaled by `1 / n`.
+/// Validates `plan` and buffer lengths before mutating either buffer.
+priv fn fft_plan_inverse(plan: FftPlan, mut re: Vec<f32>, mut im: Vec<f32>) {
+    if !fft_plan_valid(plan, re.len(), im.len()) { return }
+    let n = plan.n
+    for i in 0..n { im[i] = -im[i] }
+    fft_plan_forward(plan, mut re, mut im)
+    fft_conjugate_scale(mut re, mut im, n)
+}
+
+/// Periodic Hann window `0.5 - 0.5 cos(2 pi i / n)`: copies `n / 4` apart sum to `2.0`, and their
+/// squares to `1.5`.
+pub fn hann_window(n: u64) -> Vec<f32> {
+    let win: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        win[i] = 0.5 - 0.5 * fast_sin01(wrap01(i.to_f32() / n.to_f32() + 0.25))
+    }
+    win
+}

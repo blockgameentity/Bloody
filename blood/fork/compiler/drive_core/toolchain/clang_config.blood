@@ -1,0 +1,994 @@
+/// Observation and zero-spawn revalidation of Clang default configuration files.
+namespace blood.drive_core
+
+/// Default configuration files as reported by one Clang `-v` probe.
+@derive(Eq, bind.Pack)
+pub enum ClangConfigState {
+    /// No default configuration file exists.
+    Absent,
+    /// Existing configuration files hashed in the exact order Clang listed them.
+    Hashed { digest: blood.Hash, files: Vec<str> },
+    /// A configuration file or probe result that cannot be trusted.
+    Unverified,
+}
+
+/// Why a Clang default-configuration probe or file check could not verify the configuration.
+@derive(Eq)
+pub enum ClangConfigIssue {
+    EnvChanged,
+    EmptyCompilerPath,
+    ProbeIo { kind: std.sys.IoKind },
+    ProbeExited { status: std.sys.Exit },
+    EmptyConfigLine,
+    Unreadable { path: str },
+    NotRegularFile { path: str },
+    TooLarge { path: str },
+    ChangedDuringRead { path: str },
+    ContainsNul { path: str },
+    InvalidUtf8 { path: str },
+    /// Include directive (`@file`, `--config`), unterminated quote, unescaped newline in quotes,
+    /// or line-spliced `#` comment.
+    UnsupportedDirective { path: str },
+}
+
+/// Concise reason text with quoted paths, without a trailing period or newline.
+pub fn ClangConfigIssue.message(issue: ClangConfigIssue) -> str {
+    match issue {
+        .EnvChanged => "CLANG_NO_DEFAULT_CONFIG changed during probe",
+        .EmptyCompilerPath => "empty compiler path",
+        .ProbeIo { kind } => if kind is .TimedOut {
+            "-v probe timed out"
+        } else {
+            "-v probe failed: ${kind.message()}"
+        },
+        .ProbeExited { status } => match status {
+            .Code { code } => "-v exited with status $code",
+            .Signal { number } => "-v terminated by signal $number",
+            .Unknown => "-v exited with unknown status",
+        },
+        .EmptyConfigLine => "empty Configuration file line in -v output",
+        .Unreadable { path } => "cannot read ${std.text.fmt_quoted(path)}",
+        .NotRegularFile { path } => "${std.text.fmt_quoted(path)} is not a regular file",
+        .TooLarge { path } => {
+            "${std.text.fmt_quoted(path)} exceeds ${CLANG_CONFIG_MAX_BYTES / 1024u64} KiB"
+        }
+        .ChangedDuringRead { path } => "${std.text.fmt_quoted(path)} changed while reading",
+        .ContainsNul { path } => "${std.text.fmt_quoted(path)} contains a NUL byte",
+        .InvalidUtf8 { path } => "${std.text.fmt_quoted(path)} is not valid UTF-8",
+        .UnsupportedDirective { path } => {
+            let quoted = std.text.fmt_quoted(path)
+            "$quoted contains an unsupported directive or quote/comment syntax"
+        }
+    }
+}
+
+impl std.Show for ClangConfigIssue {
+    fn show(x: Self, mut s: str) { s.push(x.message()) }
+}
+
+/// Followed file kind of one `.cfg` entry in a watched directory.
+@derive(Copy, Eq, bind.Pack)
+priv enum ClangConfigEntryKind {
+    Absent,
+    File,
+    Other,
+}
+
+/// One `.cfg` entry in a watched directory and its followed file kind.
+@derive(Eq, bind.Pack)
+priv struct ClangConfigEntry {
+    priv name: str,
+    priv kind: ClangConfigEntryKind,
+}
+
+/// Snapshot of one directory watching for configuration file changes.
+@derive(Eq, bind.Pack)
+priv struct ClangConfigDir {
+    priv path: str,
+    priv stat: Option<ProbeStat>,
+    priv settled: bool,
+    priv cfg_entries: Vec<ClangConfigEntry>,
+}
+
+/// Pre-spawn snapshot of one known driver directory and its `.cfg` file stamps.
+priv struct ClangConfigPreDir {
+    priv path: str,
+    priv stat: Option<ProbeStat>,
+    priv cfg_entries: Vec<ClangConfigEntry>,
+    priv file_stats: Vec<(str, ProbeStat)>,
+}
+
+/// Pre-spawn observation sampled before launching Clang for a default-config probe.
+priv struct ClangConfigPre {
+    priv cutoff: (i64, i64),
+    priv disabled: bool,
+    priv dirs: Vec<ClangConfigPreDir>,
+}
+
+/// Inputs that keep a parsed Clang configuration state valid without spawning.
+@derive(Eq, bind.Pack)
+pub struct ClangConfigGuard {
+    priv disabled: bool,
+    priv has_user_dir: bool,
+    priv cc_path: str,
+    priv resolved_cc: str,
+    priv home_env: Vec<u8>,
+    priv dirs: Vec<ClangConfigDir>,
+    priv files: Vec<str>,
+}
+
+/// Result of probing Clang's default configuration state and its optional guard.
+pub struct ClangConfigProbe {
+    /// Parsed configuration state.
+    pub state: ClangConfigState,
+    /// Guard that revalidates the state without spawning, when available.
+    pub guard: Option<ClangConfigGuard>,
+}
+
+/// Stability of one watched directory snapshot relative to a pre-spawn observation.
+@derive(Copy, Eq)
+priv enum ClangConfigDirStatus {
+    Stable,
+    NeedsPreSnapshot,
+    Unstable,
+}
+
+/// Outcome of evaluating one Clang `-v` output, plus any watched directories that need a
+/// pre-spawn snapshot before a guard can be built.
+priv struct ClangConfigEval {
+    priv probe: ClangConfigProbe,
+    priv retry_dirs: Vec<str>,
+}
+
+/// Maximum size of one Clang configuration file read for hashing and validation.
+priv const CLANG_CONFIG_MAX_BYTES: u64 = 262144u64
+
+/// Whether `CLANG_NO_DEFAULT_CONFIG` is set and non-empty, which disables Clang defaults.
+pub fn clang_default_config_disabled() -> bool needs { std.os.Libc } {
+    match env_bytes("CLANG_NO_DEFAULT_CONFIG") {
+        Option.Some { value: bytes } => bytes.len() > 0u64,
+        Option.None => false,
+    }
+}
+
+/// Sample the write-race cutoff, disabled flag, and known driver-directory snapshots before
+/// spawning Clang so [[clang_config_probe_from_output]] can detect mid-probe and same-tick writes.
+priv fn clang_config_pre_probe(cc_prog: str) -> ClangConfigPre needs { std.os.Libc } {
+    clang_config_pre_probe_dirs(cc_prog, [])
+}
+
+/// Sample the pre-spawn observation for `cc_prog` plus `extra_dirs` discovered by an earlier probe
+/// whose unselected `.cfg` files could not be proven settled by timestamp alone.
+priv fn clang_config_pre_probe_dirs(
+    cc_prog: str, extra_dirs: [str],
+) -> ClangConfigPre needs { std.os.Libc } {
+    let disabled = clang_default_config_disabled()
+    let cutoff = probe_cutoff()
+    if disabled || cc_prog == "" {
+        return ClangConfigPre { cutoff, disabled, dirs: [] }
+    }
+    let .Some((cc_path, resolved_cc)) = clang_config_resolve_cc(cc_prog) else {
+        return ClangConfigPre { cutoff, disabled, dirs: [] }
+    }
+    let style = host_path_style()
+    let candidates: Vec<str> = []
+    clang_config_push_unique_path(mut candidates, path_parent_dir(cc_path), style)
+    clang_config_push_unique_path(mut candidates, path_parent_dir(resolved_cc), style)
+    for d in extra_dirs {
+        clang_config_push_unique_path(mut candidates, d.clone(), style)
+    }
+    let dirs: Vec<ClangConfigPreDir> = []
+    for p in candidates {
+        let .Some(snap) = clang_config_snapshot_dir(p, cutoff) else { continue }
+        let file_stats: Vec<(str, ProbeStat)> = []
+        let ok = for e in snap.cfg_entries {
+            if !(e.kind is .File) { continue }
+            let .Some(fst) = clang_config_follow_file_stat(path_join_sep(p, e.name)) else {
+                break false
+            }
+            file_stats.push((e.name.clone(), fst))
+        } else { true }
+        if ok {
+            dirs.push(ClangConfigPreDir {
+                path: snap.path,
+                stat: snap.stat,
+                cfg_entries: snap.cfg_entries,
+                file_stats,
+            })
+        }
+    }
+    ClangConfigPre { cutoff, disabled, dirs }
+}
+
+/// Probe Clang default configuration files for `cc_prog` with an optional target flag.
+/// Re-probes at most once when a discovered non-driver directory holds an unsettled, unselected
+/// `.cfg` file so it can be verified against a pre-spawn snapshot. Returns `.Absent` or `.Hashed`
+/// (never `.Unverified` on success), or fails with [[ClangConfigIssue]] silently without writing
+/// to stderr.
+pub fn clang_config_probe(
+    cc_prog: str, target_flag: str,
+) -> ClangConfigProbe needs { std.os.Libc } fails { ClangConfigIssue } {
+    let first = clang_config_probe_once(
+        cc_prog, target_flag, CLANG_PROBE_TIMEOUT_NS, clang_config_pre_probe(cc_prog),
+    )?
+    if first.retry_dirs.len() == 0u64 { return first.probe }
+    let retry_pre = clang_config_pre_probe_dirs(cc_prog, first.retry_dirs.view_of())
+    clang_config_probe_once(cc_prog, target_flag, CLANG_PROBE_TIMEOUT_NS, retry_pre)?.probe
+}
+
+/// Probe Clang default configuration files with an explicit timeout and pre-spawn snapshot,
+/// writing one warning line to stderr and returning `.Unverified` when verification fails.
+priv fn clang_config_probe_with(
+    cc_prog: str, target_flag: str, timeout_ns: u64, pre: ClangConfigPre,
+) -> ClangConfigProbe needs { std.os.Libc } {
+    match (try clang_config_probe_once(cc_prog, target_flag, timeout_ns, pre)) {
+        .Ok(eval) => eval.probe,
+        .Err(issue) => {
+            clang_config_warn_unverified(cc_prog, issue.message(), "caching disabled")
+            ClangConfigProbe { state: .Unverified, guard: .None }
+        }
+    }
+}
+
+/// Run one Clang `-v` probe against `pre`, returning any watched directories that need a
+/// pre-spawn snapshot to establish a guard.
+priv fn clang_config_probe_once(
+    cc_prog: str, target_flag: str, timeout_ns: u64, pre: ClangConfigPre,
+) -> ClangConfigEval needs { std.os.Libc } fails { ClangConfigIssue } {
+    if pre.disabled {
+        if !clang_default_config_disabled() {
+            fail .EnvChanged
+        }
+        return ClangConfigEval {
+            probe: ClangConfigProbe {
+                state: .Absent,
+                guard: .Some(clang_config_disabled_guard()),
+            },
+            retry_dirs: [],
+        }
+    }
+    if cc_prog == "" {
+        fail .EmptyCompilerPath
+    }
+    let cmd = std.sys.command(cc_prog)
+    cmd.env = .Some(cc_scrubbed_env())
+    cmd.timeout_ns = timeout_ns
+    std.sys.arg(mut cmd, "-v")
+    if target_flag != "" { std.sys.arg(mut cmd, target_flag) }
+    let out: std.sys.Output = provide { std.sys.SystemProcess } {
+        try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail .ProbeIo { kind }
+        }
+    }
+    if exit_code(out.status) != 0u32 {
+        fail .ProbeExited { status: out.status }
+    }
+    let combined = "${out.stdout}\n${out.stderr}"
+    clang_config_eval_output(cc_prog, combined, pre)?
+}
+
+/// Wrap an unguarded probe state with no retry directories.
+priv fn clang_config_eval_unguarded(move state: ClangConfigState) -> ClangConfigEval {
+    ClangConfigEval { probe: ClangConfigProbe { state, guard: .None }, retry_dirs: [] }
+}
+
+/// Write one stderr warning line for an unverified Clang default-config probe.
+/// Quotes `cc_prog` with [[std.text.fmt_quoted]]; `reason` and `effect` are written verbatim,
+/// so callers must pass already-quoted, single-line text such as [[ClangConfigIssue.message]].
+pub fn clang_config_warn_unverified(
+    cc_prog: str, reason: str, effect: str,
+) needs { std.os.Libc } {
+    let quoted = std.text.fmt_quoted(cc_prog)
+    std.os.write_stderr(
+        "blood: cannot verify Clang default config for $quoted ($reason); $effect\n",
+    )
+}
+
+/// Revalidate this guard without spawning Clang. Returns `.None` when the guard is stale (caller
+/// should re-probe), `.Some(.Absent)` or `.Some(.Hashed)` (never `.Some(.Unverified)`), or fails
+/// with [[ClangConfigIssue]] silently without writing to stderr.
+pub fn ClangConfigGuard.revalidate(
+    guard: ClangConfigGuard,
+) -> Option<ClangConfigState> needs { std.os.Libc } fails { ClangConfigIssue } {
+    if clang_default_config_disabled() != guard.disabled { return .None }
+    if guard.disabled { return .Some(.Absent) }
+    if guard.has_user_dir {
+        let current = clang_config_home_env_bytes()
+        if !current.view_of().eq(guard.home_env.view_of()) { return .None }
+    }
+    if guard.cc_path == "" { return .None }
+    let resolved_opt: Option<str> = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.resolve(guard.cc_path)).ok()
+    }
+    let .Some(resolved) = resolved_opt else { return .None }
+    if resolved != guard.resolved_cc { return .None }
+    for d in guard.dirs {
+        let .Some(cur_opt) = clang_config_follow_dir_stat(d.path) else { return .None }
+        let (saved, cur) = match (d.stat, cur_opt) {
+            (.None, .None) => continue,
+            (.Some(s), .Some(c)) => (s, c),
+            _ => return .None,
+        }
+        if d.settled && cur == saved {
+            for e in d.cfg_entries {
+                let entry_path = path_join_sep(d.path, e.name)
+                let .Some(kind) = clang_config_entry_kind(entry_path) else { return .None }
+                if kind != e.kind { return .None }
+            }
+            continue
+        }
+        let .Some(collected) = clang_config_list_cfg_entries(d.path) else { return .None }
+        if collected != d.cfg_entries { return .None }
+    }
+    if guard.files.len() == 0u64 { return .Some(.Absent) }
+    .Some(clang_config_hash_files(guard.files.view_of())?)
+}
+
+/// Resolve `cc_prog` to its invoked regular-file path and canonical target path.
+priv fn clang_config_resolve_cc(cc_prog: str) -> Option<(str, str)> needs { std.os.Libc } {
+    if cc_prog == "" { return .None }
+    let style = host_path_style()
+    let cc_path: str = if path_has_sep_or_drive(cc_prog) {
+        cc_prog.clone()
+    } else {
+        let extra = if style is .Windows { windows_llvm_dirs() } else { [] }
+        link_resolve_cc_path_in(cc_prog, env_text("PATH"), extra, style) ?? return .None
+    }
+    if clang_config_follow_file_stat(cc_path) is .None { return .None }
+    let resolved_cc: str = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.resolve(cc_path)).ok()
+    } ?? return .None
+    .Some((cc_path, resolved_cc))
+}
+
+/// Probe default configuration state from `text` for `cc_prog`, building a guard when watchable
+/// against the pre-spawn snapshot `pre`. Writes one warning line to stderr and returns
+/// `.Unverified` when verification fails.
+priv fn clang_config_probe_from_output(
+    cc_prog: str, text: str, pre: ClangConfigPre,
+) -> ClangConfigProbe needs { std.os.Libc } {
+    match (try clang_config_eval_output(cc_prog, text, pre)) {
+        .Ok(eval) => eval.probe,
+        .Err(issue) => {
+            clang_config_warn_unverified(cc_prog, issue.message(), "caching disabled")
+            ClangConfigProbe { state: .Unverified, guard: .None }
+        }
+    }
+}
+
+/// Evaluate Clang `-v` output `text` against `pre`, collecting every watched directory that needs
+/// a pre-spawn snapshot so a single re-probe can cover them all.
+priv fn clang_config_eval_output(
+    cc_prog: str, text: str, pre: ClangConfigPre,
+) -> ClangConfigEval needs { std.os.Libc } fails { ClangConfigIssue } {
+    let .Some(files) = clang_config_parse_files(text) else {
+        fail .EmptyConfigLine
+    }
+    let disabled = clang_default_config_disabled()
+    if disabled && files.len() == 0u64 {
+        let guard: Option<ClangConfigGuard> = if pre.disabled {
+            .Some(clang_config_disabled_guard())
+        } else {
+            .None
+        }
+        return ClangConfigEval { probe: ClangConfigProbe { state: .Absent, guard }, retry_dirs: [] }
+    }
+    let state = clang_config_hash_files(files.view_of())?
+    if disabled || pre.disabled {
+        return clang_config_eval_unguarded(move state)
+    }
+    let ClangConfigDirs {
+        sys_dirs, user_dirs, installed_dirs, has_user_dir,
+    } = clang_config_parse_dirs(text)
+    let .Some((cc_path, resolved_cc)) = clang_config_resolve_cc(cc_prog) else {
+        return clang_config_eval_unguarded(move state)
+    }
+    let style = host_path_style()
+    let watched: Vec<str> = []
+    for d in move sys_dirs { clang_config_push_unique_path(mut watched, move d, style) }
+    for d in move user_dirs { clang_config_push_unique_path(mut watched, move d, style) }
+    for d in move installed_dirs { clang_config_push_unique_path(mut watched, move d, style) }
+    clang_config_push_unique_path(mut watched, path_parent_dir(cc_path), style)
+    clang_config_push_unique_path(mut watched, path_parent_dir(resolved_cc), style)
+    let dirs: Vec<ClangConfigDir> = []
+    let retry_dirs: Vec<str> = []
+    for path in watched {
+        let .Some(dir) = clang_config_snapshot_dir(path, pre.cutoff) else {
+            return clang_config_eval_unguarded(move state)
+        }
+        match clang_config_dir_stable(dir, files.view_of(), pre, style) {
+            .Stable => dirs.push(dir),
+            .NeedsPreSnapshot => retry_dirs.push(path.clone()),
+            .Unstable => return clang_config_eval_unguarded(move state),
+        }
+    }
+    if retry_dirs.len() > 0u64 {
+        return ClangConfigEval { probe: ClangConfigProbe { state, guard: .None }, retry_dirs }
+    }
+    let home_env: Vec<u8> = if has_user_dir { clang_config_home_env_bytes() } else { [] }
+    let guard = ClangConfigGuard {
+        disabled: false,
+        has_user_dir,
+        cc_path,
+        resolved_cc,
+        home_env,
+        dirs,
+        files,
+    }
+    ClangConfigEval { probe: ClangConfigProbe { state, guard: .Some(guard) }, retry_dirs: [] }
+}
+
+/// A guard for the disabled-default shortcut, which validates without reading the filesystem.
+priv fn clang_config_disabled_guard() -> ClangConfigGuard {
+    ClangConfigGuard {
+        disabled: true,
+        has_user_dir: false,
+        cc_path: "",
+        resolved_cc: "",
+        home_env: [],
+        dirs: [],
+        files: [],
+    }
+}
+
+/// Parse `Configuration file:` lines; `None` means a malformed empty path.
+priv fn clang_config_parse_files(text: str) -> Option<Vec<str>> {
+    let files: Vec<str> = []
+    let prefix = "Configuration file: "
+    for raw_line in text.split("\n") {
+        let line = clang_config_strip_cr(raw_line)
+        if line == "Configuration file:" { return Option.None }
+        if line.starts_with(prefix) {
+            let path = line[prefix.len()..line.len()]
+            if path == "" { return Option.None }
+            files.push(path.clone())
+        }
+    }
+    Option.Some { value: files }
+}
+
+/// Parsed system, user, and `InstalledDir` configuration directory lines from Clang `-v` output.
+priv struct ClangConfigDirs {
+    priv sys_dirs: Vec<str>,
+    priv user_dirs: Vec<str>,
+    priv installed_dirs: Vec<str>,
+    priv has_user_dir: bool,
+}
+
+/// Parse system, user, and `InstalledDir:` directory lines from `text`.
+priv fn clang_config_parse_dirs(text: str) -> ClangConfigDirs {
+    let sys_dirs: Vec<str> = []
+    let user_dirs: Vec<str> = []
+    let installed_dirs: Vec<str> = []
+    let has_user_dir: bool = false
+    let sys_prefix = "System configuration file directory: "
+    let user_prefix = "User configuration file directory: "
+    let installed_prefix = "InstalledDir: "
+    for raw_line in text.split("\n") {
+        let line = clang_config_strip_cr(raw_line)
+        if line.starts_with(sys_prefix) {
+            let dir = line[sys_prefix.len()..line.len()]
+            if dir != "" { sys_dirs.push(dir.clone()) }
+        } else if line.starts_with(user_prefix) {
+            let dir = line[user_prefix.len()..line.len()]
+            if dir != "" {
+                user_dirs.push(dir.clone())
+                has_user_dir = true
+            }
+        } else if line.starts_with(installed_prefix) {
+            let dir = line[installed_prefix.len()..line.len()]
+            if dir != "" { installed_dirs.push(dir.clone()) }
+        }
+    }
+    ClangConfigDirs { sys_dirs, user_dirs, installed_dirs, has_user_dir }
+}
+
+/// Strip one trailing carriage return from `line`.
+priv fn clang_config_strip_cr(line: str) -> str {
+    if line.len > 0u64 && line.byte(line.len - 1u64) == '\r' {
+        return line[0u64..line.len - 1u64].clone()
+    }
+    line.clone()
+}
+
+/// Validate and hash every configuration file in `files`, preserving order and duplicates.
+/// Fails with the first unreadable or rejected file's [[ClangConfigIssue]] without writing stderr.
+priv fn clang_config_hash_files(
+    files: [str],
+) -> ClangConfigState needs { std.os.Libc } fails { ClangConfigIssue } {
+    if files.len() == 0u64 { return .Absent }
+    let entries: Vec<(str, Vec<u8>)> = []
+    let listed: Vec<str> = []
+    for i in 0..files.len() {
+        let path = files[i]
+        let bytes = clang_config_read_file(path)?
+        listed.push(path.clone())
+        entries.push((path.clone(), bytes))
+    }
+    let digest = clang_config_digest(entries)
+    .Hashed { digest, files: listed }
+}
+
+/// Hash ordered configuration file paths and bytes through the shared input digest.
+priv fn clang_config_digest(entries: Vec<(str, Vec<u8>)>) -> blood.Hash {
+    let raw: Vec<u8> = []
+    bind.Pack.pack(entries, mut raw.items)
+    let d = blood_core.input_digest(raw.view_of())
+    blood.Hash { a: d.a, b: d.b, c: d.c, d: d.d }
+}
+
+/// Read, validate, and return one configuration file, following symlinks.
+priv fn clang_config_read_file(
+    path: str,
+) -> Vec<u8> needs { std.os.Libc } fails { ClangConfigIssue } {
+    let flags: i32 = if std.os.target() is .Windows {
+        std.os.O_RDONLY
+    } else {
+        std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    }
+    let fd: std.os.Fd = try {
+        std.os.open(path, flags, 0u32)?
+    } catch {
+        std.os.Errno { code } => if code == std.os.EISDIR {
+            fail .NotRegularFile { path: path.clone() }
+        } else {
+            fail .Unreadable { path: path.clone() }
+        }
+    }
+    defer { std.os.close_quiet(move fd) }
+    let before: std.sys.CStat = try {
+        fd.fstat()?
+    } catch {
+        std.os.Errno { .. } => fail .Unreadable { path: path.clone() }
+    }
+    let before_meta = std.sys.stat_meta(before)
+    if !(before_meta.kind is std.sys.FileKind.File) {
+        fail .NotRegularFile { path: path.clone() }
+    }
+    if std.sys.stat_size(before) < 0 { fail .Unreadable { path: path.clone() } }
+    if before_meta.len > CLANG_CONFIG_MAX_BYTES { fail .TooLarge { path: path.clone() } }
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let initial_cap: u64 = if before_meta.len < 4096u64 { before_meta.len } else { 4096u64 }
+    let collected: Vec<u8> = Vec.with_capacity<u8>(initial_cap)
+    let total: u64 = 0u64
+    loop {
+        let remaining: u64 = if total > CLANG_CONFIG_MAX_BYTES {
+            0u64
+        } else {
+            CLANG_CONFIG_MAX_BYTES - total
+        }
+        let want: u64 = if remaining >= 4096u64 { 4096u64 } else { remaining + 1u64 }
+        let n: u64 = {
+            let chunk = buf.slice_mut(0u64, want)
+            try {
+                fd.read(mut chunk)?
+            } catch {
+                std.os.Errno { .. } => fail .Unreadable { path: path.clone() }
+            }
+        }
+        if n == 0u64 { break }
+        if total > CLANG_CONFIG_MAX_BYTES || n > CLANG_CONFIG_MAX_BYTES - total {
+            fail .TooLarge { path: path.clone() }
+        }
+        total += n
+        collected.push_bytes(buf.view_of()[0u64..n])
+    }
+    let after: std.sys.CStat = try {
+        fd.fstat()?
+    } catch {
+        std.os.Errno { .. } => fail .Unreadable { path: path.clone() }
+    }
+    let after_meta = std.sys.stat_meta(after)
+    let same_stat = match (ProbeStat.from_cstat(before), ProbeStat.from_cstat(after)) {
+        (.Some(b), .Some(a)) => b == a
+        _ => false
+    }
+    if !(after_meta.kind is std.sys.FileKind.File)
+        || after_meta.len != total
+        || before_meta.len != total
+        || !same_stat
+    {
+        fail .ChangedDuringRead { path: path.clone() }
+    }
+    let bytes = collected.view_of()
+    for i in 0..bytes.len() {
+        if bytes[i] == 0u8 { fail .ContainsNul { path: path.clone() } }
+    }
+    try {
+        std.bytes.validate_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { path: path.clone() }
+    }
+    if clang_config_has_include_directive(bytes) {
+        fail .UnsupportedDirective { path: path.clone() }
+    }
+    collected
+}
+
+/// Whether configuration bytes contain `@` at a token or option-value start (immediately after
+/// `,`, `=`, or `:`, or after a leading `$` tail-option prefix), a `--config` token prefix outside
+/// comments, an unterminated quote or unescaped newline inside quotes, or a line-spliced `\r#` or
+/// inline `#` comment.
+priv fn clang_config_has_include_directive(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len
+    let start: u64 = if n >= 3u64
+        && bytes[0u64] == 0xEFu8
+        && bytes[1u64] == 0xBBu8
+        && bytes[2u64] == 0xBFu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+    let pat: [u8] = b"--config"
+    let quote: u8 = 0u8
+    // Skip `#` comments only after leading spaces or tabs; track any other unquoted token-start
+    // `#` in `in_hash` and fail closed on a backslash line splice, since LLVM may treat it as a
+    // comment to the next literal `\n` (ignoring quotes and trailing `\`).
+    let at_line_start: bool = true
+    let at_token_start: bool = true
+    let at_value_start: bool = false
+    let in_hash: bool = false
+    let cfg_match: u64 = 0u64
+    loop (i: u64 = start) {
+        if i >= n { break }
+        let b: u8 = bytes[i]
+        if quote == 0u8 && at_line_start && b == '#' {
+            let j: u64 = i + 1u64
+            while j < n && bytes[j] != '\n' { j += 1u64 }
+            at_line_start = true
+            at_token_start = true
+            at_value_start = false
+            in_hash = false
+            cfg_match = 0u64
+            let next_i: u64 = if j < n { j + 1u64 } else { n }
+            continue(next_i)
+        }
+        if quote == 0u8 && (b == '\'' || b == '"') {
+            quote = b
+            at_line_start = false
+            continue(i + 1u64)
+        }
+        if quote != 0u8 && b == quote {
+            quote = 0u8
+            at_line_start = false
+            continue(i + 1u64)
+        }
+        if quote != 0u8 && b == '\n' { return true }
+        let escaped: bool = false
+        let c: u8 = b
+        let next_i: u64 = i + 1u64
+        if b == '\\' {
+            if i + 1u64 < n && bytes[i + 1u64] == '\n' {
+                if in_hash { return true }
+                at_line_start = false
+                continue(i + 2u64)
+            }
+            if i + 2u64 < n && bytes[i + 1u64] == '\r' && bytes[i + 2u64] == '\n' {
+                if in_hash { return true }
+                at_line_start = false
+                continue(i + 3u64)
+            }
+            escaped = true
+            if i + 1u64 < n {
+                c = bytes[i + 1u64]
+                next_i = i + 2u64
+            } else {
+                c = '\\'
+            }
+        }
+        let whitespace: bool = c == ' ' || c == '\t' || c == '\r' || c == '\n'
+            || c == 11u8 || c == 12u8
+        if !escaped && quote == 0u8 && whitespace {
+            at_token_start = true
+            at_value_start = false
+            cfg_match = 0u64
+            if c == '\n' {
+                at_line_start = true
+                in_hash = false
+            } else if c != ' ' && c != '\t' {
+                at_line_start = false
+            }
+        } else {
+            if !escaped && quote == 0u8 && at_token_start && c == '#' { in_hash = true }
+            if c == '@' && (at_token_start || at_value_start) { return true }
+            if (at_token_start || cfg_match > 0u64) && c == pat[cfg_match] {
+                cfg_match += 1u64
+                if cfg_match == 8u64 { return true }
+            } else {
+                cfg_match = 0u64
+            }
+            // Clang 21+ strips a leading `$` to append tail options, so `$@file` and `$--config`
+            // still start a directive token.
+            at_token_start = at_token_start && c == '$'
+            at_value_start = c == ',' || c == '=' || c == ':'
+            at_line_start = false
+        }
+        continue(next_i)
+    }
+    quote != 0u8
+}
+
+/// Follow-stat `path`: `Ok(None)` when absent, `Err(errno)` on any other failure.
+priv fn clang_config_follow_stat(path: str) -> Result<Option<std.sys.CStat>, i32> needs { std.os.Libc } {
+    let raw = std.bytes.of_str(path)
+    let st: std.sys.CStat = try {
+        std.os.stat_bytes(raw.view_of())?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR {
+                return Result.Ok(Option<std.sys.CStat>.None)
+            }
+            return Result.Err(code)
+        }
+    }
+    Result.Ok(Option.Some { value: st })
+}
+
+/// Whether `st` is a POSIX stamp with a real inode strictly preceding `cutoff`.
+priv fn clang_config_stat_settled(st: ProbeStat, cutoff: (i64, i64)) -> bool {
+    !(std.os.target() is .Windows) && st.ino != 0u64 && probe_stat_safe(st, cutoff)
+}
+
+/// Whether every file in `files` is a non-symlink regular file settled before `cutoff`.
+priv fn clang_config_files_settled(files: [str], cutoff: (i64, i64)) -> bool needs { std.os.Libc } {
+    for f in files {
+        let .Some(st) = clang_config_follow_file_stat(f) else { return false }
+        if probe_stat(f) != .Some(st) || !clang_config_stat_settled(st, cutoff) { return false }
+    }
+    true
+}
+
+/// Follow-stat a regular file as a [[ProbeStat]], returning `None` if absent, non-file, or invalid.
+priv fn clang_config_follow_file_stat(path: str) -> Option<ProbeStat> needs { std.os.Libc } {
+    let .Ok(.Some(st)) = clang_config_follow_stat(path) else { return .None }
+    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.File) {
+        return .None
+    }
+    ProbeStat.from_cstat(st)
+}
+
+/// Follow-stat a watched directory: `Some(None)` when absent, `Some(Some(st))` when a directory,
+/// and `None` on errors, non-directories, or negative sizes.
+priv fn clang_config_follow_dir_stat(path: str) -> Option<Option<ProbeStat>> needs { std.os.Libc } {
+    match clang_config_follow_stat(path) {
+        .Ok(.None) => .Some(.None),
+        .Ok(.Some(st)) => {
+            if !(std.sys.stat_meta(st).kind is std.sys.FileKind.Dir) {
+                return .None
+            }
+            match ProbeStat.from_cstat(st) { .Some(ps) => .Some(.Some(ps)), .None => .None }
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Followed file kind of one `.cfg` entry, or `None` when `stat` fails.
+priv fn clang_config_entry_kind(path: str) -> Option<ClangConfigEntryKind> needs { std.os.Libc } {
+    match clang_config_follow_stat(path) {
+        .Ok(.None) => .Some(.Absent),
+        .Ok(.Some(st)) => {
+            if std.sys.stat_meta(st).kind is std.sys.FileKind.File { .Some(.File) } else { .Some(.Other) }
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Whether `probe` (from an independent zero-exit `clang -v` after a failing `clang -### -v`)
+/// proves the default-config state stayed unchanged since `pre` was sampled, including watched
+/// directories (`sys_dirs`, `user_dirs`, `installed_dirs`) absent from `pre.dirs`.
+priv fn clang_config_confirmed_since(
+    probe: ClangConfigProbe, pre: ClangConfigPre,
+) -> bool needs { std.os.Libc } {
+    if probe.state is .Unverified { return false }
+    let .Some(guard) = probe.guard else { return false }
+    if guard.disabled { return pre.disabled && clang_default_config_disabled() }
+    if probe.state is .Hashed { files, .. }
+        && !clang_config_files_settled(files.view_of(), pre.cutoff)
+    {
+        return false
+    }
+    let style = host_path_style()
+    for d in guard.dirs {
+        let pre_idx = clang_config_find_pre_dir(pre, d.path, style)
+        if pre_idx is .Some(idx) {
+            // `clang_config_dir_stable` already matched presence and `.cfg` entries (allowing
+            // sibling non-`.cfg` writes); also verify each `.File` kept its pre-spawn followed
+            // stamp so a symlink swap to an older-mtime file cannot slip through.
+            for (name, pst) in pre.dirs[idx].file_stats {
+                if clang_config_follow_file_stat(path_join_sep(d.path, name)) != .Some(pst) {
+                    return false
+                }
+            }
+            continue
+        }
+        if d.stat is .Some(_) {
+            if !d.settled { return false }
+            // Check the directory entry's own `lstat` (catches retargeting a symlinked config dir
+            // to an older settled dir) and reject non-file `.cfg` entries (such as a newly
+            // dangling symlink whose target was unlinked without modifying `d`).
+            let .Some(lst) = probe_stat(d.path) else { return false }
+            if !clang_config_stat_settled(lst, pre.cutoff) { return false }
+            for e in d.cfg_entries {
+                if !(e.kind is .File) { return false }
+            }
+        } else {
+            // Absent non-pre dir: require its nearest existing ancestor to predate `pre.cutoff`
+            // so a directory removed via `rmdir` between the two spawns cannot latch `.Absent`.
+            let cur = d.path.clone()
+            let ancestor_ok = false
+            loop {
+                let parent = path_parent_dir(cur)
+                if parent == "" || parent == cur { break }
+                match clang_config_follow_dir_stat(parent) {
+                    .Some(.Some(ast)) => {
+                        ancestor_ok = clang_config_stat_settled(ast, pre.cutoff)
+                        break
+                    }
+                    .Some(.None) => { cur = parent }
+                    .None => break,
+                }
+            }
+            if !ancestor_ok { return false }
+        }
+    }
+    true
+}
+
+/// Whether two file or directory entry names match under `style`.
+priv fn clang_config_name_eq(a: str, b: str, style: PathStyle) -> bool {
+    if style is .Posix { a == b } else { std.text.eq_ignore_ascii_case(a, b) }
+}
+
+/// Index of `path` in `pre.dirs` under `style`, or `None` when not pre-snapshotted.
+priv fn clang_config_find_pre_dir(
+    pre: ClangConfigPre, path: str, style: PathStyle,
+) -> Option<u64> {
+    for i in 0..pre.dirs.len() {
+        if host_path_eq(pre.dirs[i].path, path, style) { return .Some(i) }
+    }
+    .None
+}
+
+/// Append `path` to `out` when non-empty and absent under `style`.
+priv fn clang_config_push_unique_path(mut out: Vec<str>, move path: str, style: PathStyle) {
+    if path == "" { return }
+    for existing in out {
+        if host_path_eq(existing, path, style) { return }
+    }
+    out.push(move path)
+}
+
+/// Whether `child` matches one of Clang's selected `files` by spelling or by canonical parent
+/// directory plus leaf name under `style` (without resolving a leaf symlink, so an alias pointing
+/// at a selected file stays classified as unselected).
+priv fn clang_config_file_selected(
+    child: str, files: [str], style: PathStyle,
+) -> bool needs { std.os.Libc } {
+    for f in files {
+        if host_path_eq(f, child, style) { return true }
+    }
+    let child_leaf = path_basename(child)
+    if child_leaf == "" { return false }
+    let .Some(cp) = host_path_try_canonicalize(path_parent_dir(child)) else { return false }
+    for f in files {
+        if !clang_config_name_eq(path_basename(f), child_leaf, style) { continue }
+        if host_path_try_canonicalize(path_parent_dir(f)) is .Some(fp)
+            && host_path_eq(fp, cp, style)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Classify whether `dir` stayed free of mid-probe `.cfg` drift relative to `pre` under `style`.
+/// Any unselected regular `.cfg` file must either be settled before `pre.cutoff` (in a settled
+/// directory) or match an unchanged pre-spawn directory and file stamp, so a `.cfg` created during
+/// `clang -v` is never captured as absent. Returns `.NeedsPreSnapshot` when `dir` is absent from
+/// `pre.dirs` and holds an unsettled, unselected `.cfg` file with no stat error.
+priv fn clang_config_dir_stable(
+    dir: ClangConfigDir, files: [str], pre: ClangConfigPre, style: PathStyle,
+) -> ClangConfigDirStatus needs { std.os.Libc } {
+    let pre_idx = clang_config_find_pre_dir(pre, dir.path, style)
+    if pre_idx is .Some(idx) {
+        let pd = pre.dirs[idx]
+        if (pd.stat is .Some) != (dir.stat is .Some) || pd.cfg_entries != dir.cfg_entries {
+            return .Unstable
+        }
+    }
+    let needs_pre = false
+    for e in dir.cfg_entries {
+        if !(e.kind is .File) { continue }
+        let child = path_join_sep(dir.path, e.name)
+        if clang_config_file_selected(child, files, style) { continue }
+        let .Some(fst) = clang_config_follow_file_stat(child) else { return .Unstable }
+        if dir.settled && clang_config_stat_settled(fst, pre.cutoff) { continue }
+        if pre_idx is .Some(idx) {
+            let pd = pre.dirs[idx]
+            if pd.stat == dir.stat {
+                let seen = for (name, pst) in pd.file_stats {
+                    if name == e.name && pst == fst { break true }
+                } else { false }
+                if seen { continue }
+            }
+            return .Unstable
+        }
+        needs_pre = true
+    }
+    if needs_pre { .NeedsPreSnapshot } else { .Stable }
+}
+
+/// Snapshot one watched directory with matching pre- and post-list stats, marking it `settled`
+/// only when its stamp strictly precedes the pre-spawn `cutoff`.
+priv fn clang_config_snapshot_dir(path: str, cutoff: (i64, i64)) -> Option<ClangConfigDir> needs { std.os.Libc } {
+    let .Some(before_opt) = clang_config_follow_dir_stat(path) else { return .None }
+    let .Some(before) = before_opt else {
+        return .Some(ClangConfigDir {
+            path: path.clone(),
+            stat: .None,
+            settled: false,
+            cfg_entries: [],
+        })
+    }
+    let .Some(cfg_entries) = clang_config_list_cfg_entries(path) else { return .None }
+    let .Some(.Some(after)) = clang_config_follow_dir_stat(path) else { return .None }
+    if after != before { return .None }
+    .Some(ClangConfigDir {
+        path: path.clone(),
+        stat: .Some(before),
+        settled: clang_config_stat_settled(before, cutoff),
+        cfg_entries,
+    })
+}
+
+/// List a directory's sorted `.cfg` entries and their followed file kinds; `None` on failure.
+priv fn clang_config_list_cfg_entries(path: str) -> Option<Vec<ClangConfigEntry>> needs { std.os.Libc } {
+    let listing_opt: Option<std.os.DirListing> = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.list_lossless(path)).ok()
+    }
+    let .Some(listing) = listing_opt else { return .None }
+    for raw in listing.invalid {
+        if clang_config_bytes_end_with_cfg(raw.view_of()) { return .None }
+    }
+    let out: Vec<ClangConfigEntry> = []
+    for entry in listing.entries {
+        if !ascii_ends_with_ignore_case(entry.name, ".cfg") { continue }
+        let child = path_join_sep(path, entry.name)
+        let .Some(kind) = clang_config_entry_kind(child) else { return .None }
+        out.push(ClangConfigEntry { name: entry.name.clone(), kind })
+    }
+    out.sort_by(|a: ClangConfigEntry, b: ClangConfigEntry| -> std.Ordering { a.name.cmp(b.name) })
+    .Some(out)
+}
+
+/// Whether raw directory entry bytes end with `.cfg` under ASCII case-insensitive comparison.
+priv fn clang_config_bytes_end_with_cfg(raw: [u8]) -> bool {
+    if raw.len() < 4u64 { return false }
+    let n: u64 = raw.len()
+    raw[n - 4u64] == '.'
+        && std.text.ascii_lower(raw[n - 3u64]) == 'c'
+        && std.text.ascii_lower(raw[n - 2u64]) == 'f'
+        && std.text.ascii_lower(raw[n - 1u64]) == 'g'
+}
+
+/// Pack raw bytes of the user configuration environment variables for exact comparison.
+priv fn clang_config_home_env_bytes() -> Vec<u8> needs { std.os.Libc } {
+    let values: Vec<Option<Vec<u8>>> = []
+    for name in ["HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"] {
+        let value: Option<Vec<u8>> = match env_bytes(name) {
+            Option.Some { value: bytes } => {
+                let copied: Vec<u8> = []
+                copied.push_bytes(bytes.view_of())
+                Option.Some { value: copied }
+            }
+            Option.None => Option<Vec<u8>>.None,
+        }
+        values.push(value)
+    }
+    let raw: Vec<u8> = []
+    bind.Pack.pack(values, mut raw.items)
+    raw
+}

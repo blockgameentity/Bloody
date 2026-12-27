@@ -1,0 +1,495 @@
+namespace blood.check;
+
+pub fn expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let top = s.elab.depth == 0 && !s.elab.managed
+    s.elab.depth = s.elab.depth + 1
+    let out = try { expr_enter(env, mut s, r)? } catch {
+        // The depth is restored before the refusal leaves, so the caller's counter is where it
+        // found it. The outermost call also hands over what recovery collected: a body that kept
+        // checking past mistakes never ends with only the last one.
+        blood.Rejected { diags } => {
+            s.elab.depth = s.elab.depth - 1
+            fail if top { reject_recovered(mut s, diags) } else { blood.Rejected { diags } }
+        }
+        blood.Unsupported { feature, site: blame, rule } => { s.elab.depth = s.elab.depth - 1; fail blood.Unsupported { feature, site: blame, rule } }
+    }
+    s.elab.depth = s.elab.depth - 1
+    if top {
+        try { elab_finalize(env, mut s)? } catch {
+            blood.Rejected { diags } => fail reject_recovered(mut s, diags)
+            _ => ?
+        }
+    }
+    try { check_view_diags(mut s)? } catch {
+        blood.Rejected { diags } => fail if top { reject_recovered(mut s, diags) } else { blood.Rejected { diags } }
+    }
+    // Only the outermost call reports them: a nested one is where the recovery happened, and
+    // failing there would end the block before its later statements checked.
+    if top {
+        if s.recovered_diags.len() != 0 { fail reject_recovered(mut s, []) }
+        s.elab.lit_blames = []
+    }
+    out
+}
+
+/// One expression while `s.elab.depth` counts it: the part `expr` restores the depth around, so a
+/// refusal leaves the counter where the call found it.
+priv fn expr_enter(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let rec_from = s.recovered_diags.len()
+    let out = try { expr_step(env, mut s, r)? } catch {
+        blood.Rejected { diags } => fail blood.Rejected { diags: expr_downgrade_untyped(env, mut s, r, rec_from, move diags) }
+        _ => ?
+    }
+    if s.recovered_diags.len() > rec_from {
+        let _ = expr_downgrade_untyped(env, mut s, r, rec_from, [])
+    }
+    expr_finish_step(env, mut s, r.ctx.elab, r.expr, out)?
+}
+
+/// Classify an open type `t` in one `elab_head` pass: `.Some(empty)` when `t` cannot resolve to an
+/// outer `view` (a concrete non-`view` head, or a literal/empty-constrained unbound root via
+/// `infer_unbound_value_empty`, carrying its `InferEmpty`), or `.None` when `t` may still be a
+/// `view` (leaving deferred dot calls and bare generic `T` returns unpeeled).
+priv fn expr_open_non_view_empty(mut s: State, t: blood.TyId) -> Option<InferEmpty> {
+    let head = elab_head(mut s, t)
+    let hi = blood.Ordinal.index(head)
+    if hi >= s.b.g.types.nodes.len() { return .None }
+    match s.b.g.types.nodes[hi] {
+        .View { .. } => .None
+        .Infer { var } => infer_unbound_value_empty(mut s.elab.inf, var)
+        .Unit | .Never | .Bool | .Int | .Float | .Str | .Named | .Param | .Slice | .Array | .Tuple
+        | .Simd | .Buf | .Fn | .Closure | .Mut | .Variant => .Some(.Free)
+    }
+}
+
+/// Settles one expression's value and, unless it is a parameter, coerces it to a checked view.
+/// An open value proven non-`view` unifies transactionally with a closed single-layer `view T`'s
+/// element before borrowing so `T -> view T` matches call sites and never binds an untyped literal
+/// local to `view T`. Structural mismatches roll back for the caller's diagnostic; `IntLit` and
+/// `FloatLit` variables still defer concrete target-kind checking to finalization.
+/// Shared by `expr_enter` and each iterated `flow_let` frame.
+priv fn expr_finish_step(env: Env, mut s: State, elab: Mode, origin: std.meta.Expr, out: u32) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let out_ty = node_ty(mut s, out)?
+    let .Check { expected, origin: want_origin } = elab else { return out }
+    if want_origin is .Param { .. } { return out }
+    let open = ty_open(mut s, out_ty)
+    let open_empty = InferEmpty.Free
+    if open {
+        let head = elab_head(mut s, expected)
+        if v_view_elem(s, head) is .None { return out }
+        let .Some(empty) = expr_open_non_view_empty(mut s, out_ty) else { return out }
+        open_empty = empty
+    }
+    let .Some(want) = Mode.closed(mut s, elab)? else { return out }
+    if open {
+        let .Some(elem) = v_view_elem(s, want) else { return out }
+        if v_view_elem(s, elem) is .Some { return out }
+        if !(open_empty is .Free) && !elab_empty_accepts(env, mut s, open_empty, elem, site(origin))? {
+            return out
+        }
+        if (try elab_unify(env, mut s, elem, out_ty, .Exact)).ok() is .None { return out }
+        elab_settle_place_ty(mut s, out)?
+    }
+    coerce_view(env, mut s, out, want, blood.Binder.View, origin)?
+}
+
+/// `All`/`Race`/`Fork` invoke `c_isolated`, which clears `s.loops` before `c_bind_context`;
+/// save `s.loops` only when non-empty so a failure there still leaves enclosing loops intact
+/// for `recover_after_reject` without cloning `s.loops` on every ordinary statement.
+priv fn conc_expr_guarded(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    if s.loops.len() == 0 { return conc_expr(env, mut s, r)? }
+    let saved = s.loops.clone()
+    errdefer { s.loops = move saved }
+    conc_expr(env, mut s, r)?
+}
+
+/// The diagnostics recovery collected, with `diags` after them and both cleared: every independent
+/// error an earlier statement left behind arrives with the one that ends the body.
+/// Record diagnostics recovered from a statement or initializer. Under `suppress_patches > 0`
+/// (re-elaborating a specialized `catch` arm for another failure variant), deduplicate instead of
+/// dropping so a rejection unique to a later specialization is never silently accepted.
+priv fn diag_site_eq(a: blood.Site, b: blood.Site) -> bool {
+    match (a, b) {
+        (blood.Site.Expr { id: x }, blood.Site.Expr { id: y }) => x == y
+        (blood.Site.Text { lo: x0, hi: x1 }, blood.Site.Text { lo: y0, hi: y1 }) => x0 == y0 && x1 == y1
+        (blood.Site.Whole, blood.Site.Whole) => true
+        (blood.Site.Decl { part: x }, blood.Site.Decl { part: y }) => x == y
+        _ => false
+    }
+}
+
+priv fn has_untyped_at(out: [blood.Diag], site: blood.Site) -> bool {
+    for prev in out {
+        if prev.code is blood.Code.UntypedLiteral && diag_site_eq(prev.site, site) { break true }
+    } else { false }
+}
+
+priv fn push_recovered_diags(mut s: State, move diags: Vec<blood.Diag>) {
+    if diags.len() == 0 { return }
+    if s.elab.suppress_patches == 0 {
+        s.recovered_diags.append_move(move diags)
+        return
+    }
+    for d in move diags {
+        let cname = blood.code_name(d.code)
+        let dup = for prev in s.recovered_diags {
+            if blood.code_name(prev.code) == cname && diag_site_eq(prev.site, d.site) { break true }
+        } else { false }
+        if !dup { s.recovered_diags.push(move d) }
+    }
+}
+
+priv fn push_resolved_diag(mut s: State, blames: [PendingLitBlame], mut out: Vec<blood.Diag>, move d: blood.Diag) {
+    let resolved = if blames.len() == 0 { d } else { elab_rewrite_open_lit_diag(mut s, blames, move d) }
+    if resolved.code is blood.Code.UntypedLiteral && has_untyped_at(out.view_of(), resolved.site) { return }
+    out.push(move resolved)
+}
+
+pub fn reject_recovered(mut s: State, diags: Vec<blood.Diag>) -> blood.Rejected {
+    let blames = std.mem.take(mut s.elab.lit_blames)
+    let prev: Vec<blood.Diag> = std.mem.take(mut s.recovered_diags)
+    if blames.len() == 0 && diags.len() == 0 {
+        return blood.Rejected { diags: prev }
+    }
+    let out: Vec<blood.Diag> = Vec.with_capacity(prev.len() + diags.len())
+    for d in move prev { push_resolved_diag(mut s, blames.view_of(), mut out, move d) }
+    for d in diags { push_resolved_diag(mut s, blames.view_of(), mut out, move d.clone()) }
+    blood.Rejected { diags: out }
+}
+
+/// Reject with any view-to-owned coercion mismatch recorded while materializing values.
+pub fn check_view_diags(mut s: State) fails { blood.Rejected } {
+    if s.view_diags.len() != 0 {
+        let diags = std.mem.take(mut s.view_diags)
+        fail blood.Rejected { diags }
+    }
+}
+
+priv fn expr_step(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    visit_expr(mut s, r.expr)?
+    match env.d.exprs[r.expr.id] {
+        std.meta.ExprNode.Lit { .. } | std.meta.ExprNode.Local { .. } | std.meta.ExprNode.Param { .. }
+        | std.meta.ExprNode.Unary { .. } | std.meta.ExprNode.Binary { .. } | std.meta.ExprNode.Hole { .. }
+        | std.meta.ExprNode.Unit | std.meta.ExprNode.Bool { .. } | std.meta.ExprNode.Str { .. }
+        | std.meta.ExprNode.Int { .. } | std.meta.ExprNode.Uint { .. }
+        | std.meta.ExprNode.LitU64 { .. } | std.meta.ExprNode.LitI64 { .. } => scalar(env, mut s, r)?
+        std.meta.ExprNode.Let { .. } | std.meta.ExprNode.Block { .. } | std.meta.ExprNode.If { .. } => flow(env, mut s, r)?
+        std.meta.ExprNode.Return { value } => return_expr(env, mut s, r, value)?
+        std.meta.ExprNode.Defer { action, body } => flow_defer(env, mut s, r, blood.DeferKind.Always, action, body)?
+        std.meta.ExprNode.TailLoop { .. } | std.meta.ExprNode.Recur { .. } | std.meta.ExprNode.Break { .. } => loops(env, mut s, r)?
+        std.meta.ExprNode.Def { .. } => call(env, mut s, r)?
+        std.meta.ExprNode.Call { .. } => match try_result_ok(env, mut s, r)? {
+            Option.Some(value) => value
+            Option.None => call(env, mut s, r)?
+        }
+        std.meta.ExprNode.Fail { .. } | std.meta.ExprNode.Propagate { .. } | std.meta.ExprNode.Try { .. } => fails(env, mut s, r)?
+        std.meta.ExprNode.StructInit { .. } | std.meta.ExprNode.EnumInit { .. } | std.meta.ExprNode.StructUpdate { .. }
+        | std.meta.ExprNode.Field { .. } | std.meta.ExprNode.Index { .. } | std.meta.ExprNode.Tuple { .. } => aggregate(env, mut s, r)?
+        std.meta.ExprNode.Match { .. } => match_expr(env, mut s, r)?
+        std.meta.ExprNode.Region { body } => r#region(env, mut s, r, body)?
+        std.meta.ExprNode.Scope { .. } => conc_expr(env, mut s, r)?
+        std.meta.ExprNode.All { .. } | std.meta.ExprNode.Race { .. } | std.meta.ExprNode.Fork { .. } | std.meta.ExprNode.WithTimeout { .. } => conc_expr_guarded(env, mut s, r)?
+        std.meta.ExprNode.Closure { closure } => match expected_fn_ty(mut s, r.ctx.elab)? {
+            Option.Some(fn_ty) => call_closure_stored(env, mut s, r, closure, fn_ty)?
+            Option.None => fail gap(site(r.expr), blood.Feature.Closure)
+        }
+        std.meta.ExprNode.CallClosure { closure, args } => callback_invoke(env, mut s, r, closure, args)?
+        std.meta.ExprNode.ProvideItems { items, body } => provide_items(env, mut s, r, items, body)?
+        std.meta.ExprNode.Provide { .. } => fail missing(site(r.expr), blood.Construct.Provide)
+        std.meta.ExprNode.For { each } => for_loop(env, mut s, r, each)?
+        std.meta.ExprNode.Assign { place, value } => assign(env, mut s, r, place, value)?
+        std.meta.ExprNode.ByteSlice { base, start, end } => byte_slice_checked(env, mut s, r, base, start, end)?
+        std.meta.ExprNode.Is { base, pattern } => is_test(env, mut s, r, base, pattern)?
+        std.meta.ExprNode.Destructure { ty, value, else_body, pattern, body } => destructure(env, mut s, r, ty, value, else_body, pattern, body)?
+        std.meta.ExprNode.Assert { service, cond } => assert_check(env, mut s, r, service, cond)?
+        std.meta.ExprNode.List { items, clause } => list_literal(env, mut s, r, items, clause)?
+        std.meta.ExprNode.ArrayRepeat { len, value } => array_repeat(env, mut s, r, len, value)?
+        std.meta.ExprNode.FailValue { value, on_fail } => fail_value(env, mut s, r, value, on_fail)?
+        std.meta.ExprNode.Quote { quote: q } => r#quote(env, mut s, r, q)?
+        std.meta.ExprNode.Errdefer { action, body } => flow_defer(env, mut s, r, blood.DeferKind.OnFail, action, body)?
+        std.meta.ExprNode.Move { value } => move_expr(env, mut s, r, value)?
+        _ => fail missing(site(r.expr), blood.Construct.Malformed)
+    }
+}
+
+/// Prefix `move e`: `e`'s value taken out of the place it names. A value already in hand (a
+/// call's result, a literal) is the reader's to keep, so the word changes nothing there, and an
+/// element stays in its buffer (`MoveFromIndex`, Pain #128: copy it, or `remove`/`swap` it out) —
+/// whether it is written `v[i]` or named by a `for x in mut xs` binder, which is that same place.
+/// Whether the place is the body's to empty is the ownership pass's answer, as for `f(move x)`.
+priv fn move_expr(env: Env, mut s: State, r: Request, value: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let n = expr(env, mut s, child_mode(r, value, r.ctx.elab))?
+    if call_indexed(env, value)? || v_element_alias(s, n) {
+        let t = known_ty(mut s, n, site(value))?
+        if !call_type_ok(env, mut s, t, .PlainBits, site(value))? { fail reject(site(value), .MoveFromIndex, []) }
+    }
+    match s.vals[n.to_u64()].shape {
+        VShape.Use { place, access: blood.Binder.View, copy: false } => {
+            s.vals[n.to_u64()].shape = VShape.Use { place, access: blood.Binder.Move, copy: false }
+            n
+        }
+        VShape.Place => v_like(mut s, VShape.Use { place: n, access: blood.Binder.Move, copy: false }, n, r.expr)
+        _ => n
+    }
+}
+
+/// Builder and elaboration state saved before a statement or `let` initializer so a refused
+/// sub-expression can unwind cleanly without stranding detached closure bodies, defer templates,
+/// open try handlers, control-flow frames, or half-built pending elaboration items.
+@derive(Copy)
+priv struct RejectCheckpoint {
+    cur: u32
+    bodies: u64
+    at: Option<blood.cfg.BlockId>
+    held: u64
+    unwinds: u64
+    handlers: u64
+    prev_min_unwinds: u64
+    prev_min_handlers: u64
+    template: Option<DeferId>
+    loops: u64
+    top_loop_exit: Option<blood.TyId>
+    top_loop_breaks: u64
+    top_loop_brks: u64
+    tries: u64
+    top_try_raised: u64
+    priv top_try_raises: u64
+    open_arms: u64
+    open_top: Option<u32>
+    open_top_arms: u64
+    returns: u64
+    priv raises: u64
+    scopes: u64
+    caught: u64
+    passed: u64
+    pat_guards: u64
+    priv guard_aliases: u64
+    match_copy_checks: u64
+    match_pat_binds: u64
+    ret: blood.TyId
+    in_open_let: u32
+    in_defer: bool
+    in_errdefer: bool
+    priv in_guard: bool
+    in_conc_arm: bool
+    obs: u64
+    open_vals: u64
+    open_locals: u64
+    pending_ops: u64
+    pending_coerces: u64
+    pending_unit_defaults: u64
+    lits: u64
+    empties: u64
+    inits: u64
+    calls: u64
+    dots: u64
+    patches: u64
+    reach_blocks: u64
+    blocked: u64
+    assert_evidence: u64
+    provides: u64
+    covered: u64
+    cb_fail_slots: u64
+}
+
+priv fn reject_checkpoint(mut s: State) -> RejectCheckpoint {
+    let (prev_min_unwinds, prev_min_handlers) = s.b.begin_checkpoint()
+    let ln = s.loops.len()
+    let (top_loop_exit, top_loop_breaks, top_loop_brks) = if ln != 0 {
+        (s.loops[ln - 1].exit, s.loops[ln - 1].breaks.len(), s.loops[ln - 1].brks.len())
+    } else {
+        (Option<blood.TyId>.None, 0u64, 0u64)
+    }
+    let tn = s.tries.len()
+    let top_try_raised = if tn != 0 { s.tries[tn - 1].raised.len() } else { 0 }
+    let top_try_raises = if tn != 0 { s.tries[tn - 1].raises } else { 0 }
+    // Track only the innermost open handler (matching top_loop_* / top_try_raised): safe because
+    // s.elab.depth >= 1 defers elab_finalize / pre-checkpoint gap resumes, and expressions keep
+    // open_handler/pop_handler and inline resume_gap paired above the checkpoint watermark.
+    let open_top: Option<u32> = for k in 0..s.b.handlers.len() {
+        let hi = s.b.handlers.len() - 1 - k
+        if s.b.handlers[hi].open is Option.Some(id) { break Option.Some(id) }
+    } else { Option.None }
+    let open_top_arms = match open_top {
+        Option.Some(id) => if id.to_u64() < s.b.open_arms.len() { s.b.open_arms[id.to_u64()].len() } else { 0u64 }
+        Option.None => 0u64
+    }
+    RejectCheckpoint {
+        cur: s.cur,
+        bodies: s.bodies.len(),
+        at: s.b.at,
+        held: s.b.held_scopes.len(),
+        unwinds: s.b.unwinds.len(),
+        handlers: s.b.handlers.len(),
+        prev_min_unwinds,
+        prev_min_handlers,
+        template: s.b.template,
+        loops: ln,
+        top_loop_exit,
+        top_loop_breaks,
+        top_loop_brks,
+        tries: tn,
+        top_try_raised,
+        top_try_raises,
+        open_arms: s.b.open_arms.len(),
+        open_top,
+        open_top_arms,
+        returns: s.returns,
+        raises: s.raises,
+        scopes: s.scopes.len(),
+        caught: s.caught.len(),
+        passed: s.passed.len(),
+        pat_guards: s.pat_guards.len(),
+        guard_aliases: s.guard_aliases.len(),
+        match_copy_checks: s.match_copy_checks.len(),
+        match_pat_binds: s.match_pat_binds.len(),
+        ret: s.ret,
+        in_open_let: s.elab.in_open_let,
+        in_defer: s.in_defer,
+        in_errdefer: s.in_errdefer,
+        in_guard: s.in_guard,
+        in_conc_arm: s.in_conc_arm,
+        obs: s.elab.obs.items.len(),
+        open_vals: s.elab.open_vals.len(),
+        open_locals: s.elab.open_locals.len(),
+        pending_ops: s.elab.pending_ops.len(),
+        pending_coerces: s.elab.pending_coerces.len(),
+        pending_unit_defaults: s.elab.pending_unit_defaults.len(),
+        lits: s.elab.lits.len(),
+        empties: s.elab.empties.len(),
+        inits: s.elab.inits.len(),
+        calls: s.elab.calls.len(),
+        dots: s.elab.dots.len(),
+        patches: s.elab.patches.len(),
+        reach_blocks: s.elab.reach_blocks.len(),
+        blocked: s.elab.blocked.len(),
+        assert_evidence: s.elab.assert_evidence.len(),
+        provides: s.provides.len(),
+        covered: s.covered,
+        cb_fail_slots: s.cb_fail_slots.len(),
+    }
+}
+
+/// Close a `RejectCheckpoint` without rolling back, updating `cp.cur`'s builder even if parked.
+priv fn commit_checkpoint(mut s: State, cp: RejectCheckpoint) {
+    if s.cur == cp.cur {
+        s.b.commit_checkpoint(cp.prev_min_unwinds, cp.prev_min_handlers)
+    } else if cp.cur.to_u64() < s.bodies.len() {
+        let parked = std.mem.replace<Option<CfgBuilder>>(mut s.bodies[cp.cur.to_u64()].b, Option.None)
+        if parked is Option.Some(builder) {
+            builder.commit_checkpoint(cp.prev_min_unwinds, cp.prev_min_handlers)
+            s.bodies[cp.cur.to_u64()].b = Option.Some(builder)
+        }
+    }
+}
+
+/// One statement of a block: whether it diverges, and the diagnostics when it was refused.
+/// A refused statement is collected and the block goes on, so every independent statement's error
+/// is reported in one compile; the builder and elaboration queues are restored before continuing.
+priv fn block_stmt(env: Env, mut s: State, r: Request) -> (bool, Vec<blood.Diag>) fails { blood.Unsupported } {
+    let cp = reject_checkpoint(mut s)
+    let held = cp.held
+    try {
+        let n = expr(env, mut s, r)?
+        let dead = false
+        // A statement's value is read where it stands, then dropped (including open places for seal CFG parity).
+        let n_ty = node_ty(mut s, n)?
+        if ty_open(mut s, n_ty) && !(s.vals[n.to_u64()].shape is VShape.Temp | VShape.Dead) { s.elab.open_vals.push(n) }
+        if v_value(env, mut s, n)? is Option.None { dead = true }
+        if flow_dead(s, n) { dead = true }
+        s.b.settle_scopes(held)?
+        commit_checkpoint(mut s, cp)
+        let none: Vec<blood.Diag> = []
+        (dead, none)
+    } catch {
+        blood.Rejected { diags } => { recover_after_reject(mut s, cp)?; (false, diags) }
+        blood.Unsupported { feature, site: blame, rule } => {
+            commit_checkpoint(mut s, cp)
+            fail blood.Unsupported { feature, site: blame, rule }
+        }
+    }
+}
+
+/// Restore the active body, builder stacks, defer template, control-flow frames, and pending
+/// elaboration queues after a refused statement or initializer, and ensure the cursor points at an
+/// open block before going on.
+priv fn recover_after_reject(mut s: State, cp: RejectCheckpoint) fails { blood.Unsupported } {
+    s.refine_cache = .None
+    if s.cur != cp.cur { v_switch(mut s, cp.cur)? }
+    if s.bodies.len() > cp.bodies { s.bodies.truncate(cp.bodies) }
+    if s.b.held_scopes.len() > cp.held { s.b.held_scopes.truncate(cp.held) }
+    s.b.rollback_checkpoint(cp.unwinds, cp.handlers, cp.prev_min_unwinds, cp.prev_min_handlers)
+    if s.b.open_arms.len() > cp.open_arms { s.b.open_arms.truncate(cp.open_arms) }
+    if cp.open_top is Option.Some(id) {
+        let oi = id.to_u64()
+        if oi < s.b.open_arms.len() && s.b.open_arms[oi].len() > cp.open_top_arms {
+            s.b.open_arms[oi].truncate(cp.open_top_arms)
+        }
+    }
+    s.returns = cp.returns
+    s.raises = cp.raises
+    s.b.template = cp.template
+    s.b.at = cp.at
+    if s.loops.len() > cp.loops { s.loops.truncate(cp.loops) }
+    if cp.loops != 0 && s.loops.len() == cp.loops {
+        let k = cp.loops - 1
+        s.loops[k].exit = cp.top_loop_exit
+        if s.loops[k].breaks.len() > cp.top_loop_breaks { s.loops[k].breaks.truncate(cp.top_loop_breaks) }
+        if s.loops[k].brks.len() > cp.top_loop_brks { s.loops[k].brks.truncate(cp.top_loop_brks) }
+    }
+    if s.tries.len() > cp.tries { s.tries.truncate(cp.tries) }
+    if cp.tries != 0 && s.tries.len() == cp.tries {
+        let k = cp.tries - 1
+        if s.tries[k].raised.len() > cp.top_try_raised { s.tries[k].raised.truncate(cp.top_try_raised) }
+        s.tries[k].raises = cp.top_try_raises
+    }
+    if s.scopes.len() > cp.scopes { s.scopes.truncate(cp.scopes) }
+    if s.caught.len() > cp.caught { s.caught.truncate(cp.caught) }
+    if s.passed.len() > cp.passed { s.passed.truncate(cp.passed) }
+    if s.pat_guards.len() > cp.pat_guards { s.pat_guards.truncate(cp.pat_guards) }
+    if s.guard_aliases.len() > cp.guard_aliases { s.guard_aliases.truncate(cp.guard_aliases) }
+    if s.match_copy_checks.len() > cp.match_copy_checks { s.match_copy_checks.truncate(cp.match_copy_checks) }
+    if s.match_pat_binds.len() > cp.match_pat_binds { s.match_pat_binds.truncate(cp.match_pat_binds) }
+    s.ret = cp.ret
+    s.elab.in_open_let = cp.in_open_let
+    s.in_defer = cp.in_defer
+    s.in_errdefer = cp.in_errdefer
+    s.in_guard = cp.in_guard
+    s.in_conc_arm = cp.in_conc_arm
+    s.covered = cp.covered
+    if s.elab.obs.items.len() > cp.obs {
+        s.elab.obs.items.truncate(cp.obs)
+        s.elab.obs.status.truncate(cp.obs)
+    }
+    if s.elab.open_vals.len() > cp.open_vals { s.elab.open_vals.truncate(cp.open_vals) }
+    if s.elab.open_locals.len() > cp.open_locals { s.elab.open_locals.truncate(cp.open_locals) }
+    if s.elab.pending_ops.len() > cp.pending_ops { s.elab.pending_ops.truncate(cp.pending_ops) }
+    if s.elab.pending_coerces.len() > cp.pending_coerces { s.elab.pending_coerces.truncate(cp.pending_coerces) }
+    if s.elab.pending_unit_defaults.len() > cp.pending_unit_defaults { s.elab.pending_unit_defaults.truncate(cp.pending_unit_defaults) }
+    if s.elab.lits.len() > cp.lits { s.elab.lits.truncate(cp.lits) }
+    // Keep `s.elab.lit_blames` across recovery: callers invoke `recover_after_reject` before
+    // forwarding the caught diagnostic to `push_recovered_diags`, and `reject_recovered` drains it.
+    if s.elab.empties.len() > cp.empties { s.elab.empties.truncate(cp.empties) }
+    if s.elab.inits.len() > cp.inits { s.elab.inits.truncate(cp.inits) }
+    if s.elab.calls.len() > cp.calls { s.elab.calls.truncate(cp.calls) }
+    if s.elab.dots.len() > cp.dots { s.elab.dots.truncate(cp.dots) }
+    if s.elab.patches.len() > cp.patches { s.elab.patches.truncate(cp.patches) }
+    if s.elab.reach_blocks.len() > cp.reach_blocks { s.elab.reach_blocks.truncate(cp.reach_blocks) }
+    if s.elab.blocked.len() > cp.blocked { s.elab.blocked.truncate(cp.blocked) }
+    if s.elab.assert_evidence.len() > cp.assert_evidence { s.elab.assert_evidence.truncate(cp.assert_evidence) }
+    if s.provides.len() > cp.provides { s.provides.truncate(cp.provides) }
+    if s.cb_fail_slots.len() > cp.cb_fail_slots { s.cb_fail_slots.truncate(cp.cb_fail_slots) }
+    if s.view_diags.len() != 0 {
+        let view_diags = std.mem.take(mut s.view_diags)
+        push_recovered_diags(mut s, move view_diags)
+    }
+    let open = match s.b.at {
+        Option.Some(bb) => blood.Ordinal.index(bb) < s.b.blocks.len() && s.b.blocks[blood.Ordinal.index(bb)].term is blood.cfg.Term.Open,
+        Option.None => false
+    }
+    if !open {
+        let bb = s.b.new_block()
+        s.b.at = Option.Some(bb)
+    }
+}
+

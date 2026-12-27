@@ -1,0 +1,708 @@
+/// An insertion-ordered open-addressed hash map. Entries iterate in exact first-insertion order,
+/// storing a key that already exists keeps its place, and `remove` costs O(1) amortized by
+/// tombstoning the entry's order position and compacting that one row once its holes reach half.
+///
+/// Every row is dense and every accessor a direct projection, so `get_view` borrows a cell in
+/// place without projecting `view V` out of a `match` payload.
+///
+/// - `map` is an embedded `std.Map<K, V>` holding the dense `keys`, `values`, and `hash_lo` rows
+///   plus the 16-way SIMD SwissTable (`ctrl`, `idx`, and `growth_left` with [[TOMB_BIT]] in bit
+///   63); removals swap-remove the last cell into the hole with no placeholder or clone, while
+///   `OrderedMap` keeps its own 75% max load, 2x growth, monotonic erase, and shrink policy;
+/// - `order` and `seat` are lazy: while empty, insertion order is the identity `0..map.len()`. On
+///   the first non-tail removal leaving two or more cells, both materialize (`order[p]` is the cell
+///   at position `p` or [[OM_HOLE]], `seat[i]` is cell `i`'s position in `order`);
+/// - `rank` is a 1-indexed Fenwick tree over `order` built lazily when the first hole appears and
+///   dropped on compaction/clear, keeping indexed `*_at` reads O(1) hole-free and O(log N) with
+///   holes.
+///
+/// Backed by a fast deterministic unseeded hash (`std.Hash` + `swar_mix`), well suited to trusted
+/// compiler/CLI keys and `const` VM evaluation. Do not feed untrusted internet keys into
+/// `std.OrderedMap`; use `std.SecureMap`.
+namespace std;
+
+/// An `order` position whose cell was removed, distinct from every valid `u32` cell index.
+priv const OM_HOLE: u32 = 0xffff_fffe;
+/// Entry cap so `u32` cell indices never overflow and `om_max_load` keeps headroom at 2^32 slots.
+priv const OM_MAX_ENTRIES: u64 = 0x7fff_fff0;
+/// Smallest allocated slot table (one aligned 16-slot SIMD group).
+priv const OM_MIN_CAP: u64 = 16;
+/// A map of keys and values that iterates in insertion order, updates in place and removes in O(1)
+/// amortized time: lazy `order`/`seat`/`rank` track insertion order and a 16-way SIMD SwissTable
+/// (`ctrl` + `idx`) backs lookups at 75% max load.
+/// Backed by a fast deterministic unseeded hash (`std.Hash` + `swar_mix`). Do not feed untrusted
+/// internet keys into `std.OrderedMap`; use `std.SecureMap`.
+pub struct std.OrderedMap<K, V> {
+    /// Reuses `std.Map`'s dense rows and SwissTable storage/probes while `OrderedMap` owns its
+    /// 75% `om_max_load`, 2x `om_cap_for`, monotonic `om_erase_slot`, and `om_after_remove` shrink
+    /// policy. Do not call `m.map.{insert,replace,remove,reserve}`, and restore `om_max_load`
+    /// after `m.map.clear()` because `std.Map` switches to 87.5% at 262,144 slots and above.
+    priv map: std.Map<K, V>,
+    priv seat: buf<u32>,
+    priv order: buf<u32>,
+    priv rank: buf<u32>,
+}
+
+/// Maximum live+consumed entries for `cap` slots at 75% load, capped strictly below [[OM_MAX_ENTRIES]].
+@inline @overflow(wrap)
+priv fn om_max_load(cap: u64) -> u64 {
+    if cap >= 0x1_0000_0000u64 { OM_MAX_ENTRIES - 1 } else { cap - (cap >> 2) }
+}
+
+/// First live `order` position at or after `from`, or [[NO_ENTRY]].
+@overflow(wrap)
+priv fn om_next_live(order: buf<u32>, from: u64, len: u64) -> u64 {
+    let os: [u32] = order.view_of()
+    if os.len == 0 { return if from < len { from } else { NO_ENTRY } }
+    for p in from..os.len { if os[p] != OM_HOLE { return p } }
+    NO_ENTRY
+}
+
+/// The low bit of 1-based Fenwick index `i > 0`.
+@inline @overflow(wrap)
+priv fn om_lowbit(i: u64) -> u64 { i & (i ^ (i - 1u64)) }
+
+/// Fills a 1-indexed Fenwick tree of `n` live ones (`rank[i] = lowbit(i)`). Called only when
+/// `order` currently holds zero holes, just before writing the first hole.
+@cold @overflow(wrap)
+priv fn om_rank_build_ones(mut rank: buf<u32>, n: u64) {
+    let fresh: buf<u32> = std.buf.filled<u32>(n + 1, 0u32)
+    let rs: [u32] = std.buf.slice_mut<u32>(mut fresh, 0, n + 1)
+    for i in 1..(n + 1) { rs[i] = om_lowbit(i).to_u32() }
+    rank = fresh
+}
+
+/// Appends 1-based position `j` as live in O(1) amortized by summing `(j - lowbit(j), j - 1]`.
+@overflow(wrap)
+priv fn om_rank_append(mut rank: buf<u32>, j: u64) {
+    let stop: u64 = j - om_lowbit(j)
+    let sum: u32 = 1u32
+    let k: u64 = j - 1
+    while k > stop {
+        sum += rank.get(k)
+        k = k & (k - 1u64)
+    }
+    rank.push(sum)
+}
+
+/// Drops 0-based `order` position `pos` from the active Fenwick row in O(log N).
+@overflow(wrap)
+priv fn om_rank_drop(mut rank: buf<u32>, pos: u64) {
+    let rlen: u64 = rank.len()
+    assert rlen > pos + 1
+    let rs: [u32] = std.buf.slice_mut<u32>(mut rank, 0, rlen)
+    let i: u64 = pos + 1
+    while i < rlen {
+        rs[i] = rs[i] - 1u32
+        i += om_lowbit(i)
+    }
+}
+
+/// Materializes `seat`, `order` and `rank` from an identity-ordered `n`-cell map after removing
+/// `entry < last = n - 1` and swapping cell `last` into `entry`.
+@cold @overflow(wrap)
+priv fn om_materialize_drop(mut seat: buf<u32>, mut order: buf<u32>, mut rank: buf<u32>, n: u64, entry: u64, last: u64) {
+    let fs: buf<u32> = std.buf.filled<u32>(last, 0u32)
+    let fo: buf<u32> = std.buf.filled<u32>(n, 0u32)
+    let fr: buf<u32> = std.buf.filled<u32>(n + 1, 0u32)
+    let ss: [u32] = std.buf.slice_mut<u32>(mut fs, 0, last)
+    let os: [u32] = std.buf.slice_mut<u32>(mut fo, 0, n)
+    let rs: [u32] = std.buf.slice_mut<u32>(mut fr, 0, n + 1)
+    for i in 0..last {
+        let v: u32 = i.to_u32()
+        ss[i] = v
+        os[i] = v
+        rs[i + 1] = om_lowbit(i + 1).to_u32()
+    }
+    rs[n] = om_lowbit(n).to_u32()
+    ss[entry] = last.to_u32()
+    os[entry] = OM_HOLE
+    os[last] = entry.to_u32()
+    seat = fs; order = fo; rank = fr
+    om_rank_drop(mut rank, entry)
+}
+
+/// Appends cell `id` to materialized `order`/`seat` (and `rank` if active).
+@cold @overflow(wrap)
+priv fn om_push_order(mut seat: buf<u32>, mut order: buf<u32>, mut rank: buf<u32>, id: u32) {
+    let pos: u64 = order.len()
+    seat.push(pos.to_u32())
+    order.push(id)
+    if rank.len() > 0 { om_rank_append(mut rank, pos + 1) }
+}
+
+/// Updates `seat`, `order` and `rank` after removing `entry` (and swapping `last` into `entry` when
+/// `entry != last`) from a map that had `n` live entries.
+@overflow(wrap)
+priv fn om_unlink_order(mut seat: buf<u32>, mut order: buf<u32>, mut rank: buf<u32>, n: u64, entry: u64, last: u64) {
+    if n <= 2 {
+        if order.len() > 0 { order.truncate(0); seat.truncate(0); rank.truncate(0) }
+        return
+    }
+    let moving: bool = entry != last
+    if order.len() == 0 {
+        if moving { om_materialize_drop(mut seat, mut order, mut rank, n, entry, last) }
+        return
+    }
+    let removed_pos: u64 = seat.get(entry).to_u64()
+    if moving {
+        let moved_seat: u32 = seat.get(last)
+        seat.set(entry, moved_seat)
+        order.set(moved_seat.to_u64(), entry.to_u32())
+    }
+    let _ = seat.pop()
+    let olen: u64 = order.len()
+    if removed_pos + 1 == olen {
+        let _ = order.pop()
+        if rank.len() > 0 { let _ = rank.pop() }
+    } else {
+        if rank.len() == 0 { om_rank_build_ones(mut rank, olen) }
+        om_rank_drop(mut rank, removed_pos)
+        order.set(removed_pos, OM_HOLE)
+    }
+}
+
+/// 0-based `order` position of live rank `k` via Fenwick binary lifting in O(log N).
+@overflow(wrap)
+priv fn om_rank_select(rank: buf<u32>, n: u64, k: u64) -> u64 {
+    let rs: [u32] = rank.view_of()
+    let target: u64 = k + 1
+    let idx: u64 = 0
+    let acc: u64 = 0
+    let step: u64 = 1
+    while (step << 1) <= n { step = step << 1 }
+    while step > 0 {
+        let next: u64 = idx + step
+        if next <= n && next < rs.len {
+            let sum: u64 = acc + rs[next].to_u64()
+            if sum < target { idx = next; acc = sum }
+        }
+        step = step >> 1
+    }
+    idx
+}
+
+/// Cell index at live position `i`, or [[NO_ENTRY]]: O(1) when identity or hole-free, else
+/// O(log N).
+@inline @overflow(wrap)
+priv fn om_live_at<K, V>(m: std.OrderedMap<K, V>, i: u64) -> u64 {
+    let len: u64 = m.map.keys.len()
+    if i >= len { return NO_ENTRY }
+    let olen: u64 = m.order.len()
+    if olen == 0 { return i }
+    if olen == len { return m.order.get(i).to_u64() }
+    assert m.rank.len() == olen + 1
+    let p: u64 = om_rank_select(m.rank, olen, i)
+    assert p < olen
+    let id: u32 = m.order.get(p)
+    assert id != OM_HOLE
+    id.to_u64()
+}
+
+/// Clears slot `s` to `0x80` when its 16-slot group already holds an empty byte, or `0xFE` with
+/// [[TOMB_BIT]] set otherwise. Keeps `growth_left` monotonic so `used` tracks churn until rebuild.
+@inline @overflow(wrap)
+priv fn om_erase_slot(mut ctrl: buf<u64>, mut growth_left: u64, s: u64, has_empty: bool) {
+    let tag: u64 = if has_empty { 0x80 } else { growth_left = growth_left | TOMB_BIT; 0xFE }
+    let wi: u64 = s >> 3
+    let sh: u64 = (s & 7) << 3
+    ctrl.set(wi, (ctrl.get(wi) & ~(0xFFu64 << sh)) | (tag << sh))
+}
+
+/// Smallest power-of-two slot count holding `n` entries at <= 75% load, never below [[OM_MIN_CAP]].
+@overflow(trap)
+priv fn om_cap_for(n: u64) -> u64 requires n < OM_MAX_ENTRIES {
+    let cap: u64 = OM_MIN_CAP
+    while cap - (cap >> 2) < n { cap = cap << 1 }
+    cap
+}
+
+/// Drops holes from `order` in place, returning to identity mode when survivors are `0..write`.
+@cold @overflow(wrap)
+priv fn om_compact_order(mut seat: buf<u32>, mut order: buf<u32>, mut rank: buf<u32>) {
+    let n: u64 = order.len()
+    let slen: u64 = seat.len()
+    let os: [u32] = std.buf.slice_mut<u32>(mut order, 0, n)
+    let ss: [u32] = std.buf.slice_mut<u32>(mut seat, 0, slen)
+    let write: u64 = 0
+    let is_id: bool = true
+    for read in 0..n {
+        let id: u32 = os[read]
+        if id != OM_HOLE {
+            if write != read { os[write] = id }
+            let e: u64 = id.to_u64()
+            if e != write { is_id = false }
+            if e < slen { ss[e] = write.to_u32() }
+            write += 1
+        }
+    }
+    if is_id { order.truncate(0); seat.truncate(0) } else { order.truncate(write) }
+    rank.truncate(0)
+}
+
+/// Places `(k, v)` into vacant `slot` (whose `slot >> 3` control word is `group`), rebuilding or
+/// doubling when `growth_left` runs out on an empty slot.
+@overflow(wrap)
+priv fn om_insert_vacant<K, V>(
+    mut m: std.OrderedMap<K, V>, slot: u64, group: u64, mixed_lo: u32, move k: K, move v: V,
+) {
+    let live: u64 = m.map.keys.len()
+    let room: u64 = live + 1
+    if room >= OM_MAX_ENTRIES { let _ = om_cap_for(room) }
+    let nw: u64 = m.map.ctrl.len()
+    if nw < 2 { map_init_first<K, V>(mut m.map, move k, move v, mixed_lo.to_u64()); return }
+    let sh: u64 = (slot & 7) << 3
+    let slot_is_empty: bool = ((group >> sh) & 0xffu64) == 0x80u64
+    let rebuild: bool = (m.map.growth_left & GROWTH_MASK) == 0 && slot_is_empty
+    let cap: u64 = nw << 3
+    let target: u64 = if !rebuild || live <= (cap >> 1) {
+        cap
+    } else if cap < 0x1_0000_0000u64 {
+        cap << 1
+    } else {
+        cap
+    }
+    if target > cap {
+        let extra: u64 = om_max_load(target) + 1 - live
+        m.map.keys.reserve(extra)
+        m.map.values.reserve(extra)
+        m.map.hash_lo.reserve(extra)
+        if m.order.len() > 0 { m.seat.reserve(extra) }
+    }
+    m.map.keys.push(move k)
+    m.map.values.push(move v)
+    m.map.hash_lo.push(mixed_lo)
+    if m.order.len() > 0 { om_push_order(mut m.seat, mut m.order, mut m.rank, live.to_u32()) }
+    if rebuild {
+        reindex_index(
+            mut m.map.ctrl, mut m.map.idx, mut m.map.growth_left,
+            m.map.hash_lo, target, om_max_load(target),
+        )
+    } else {
+        let h2: u64 = swar_h2(mixed_lo.to_u64())
+        m.map.ctrl.set(slot >> 3, (group & ~(0xffu64 << sh)) | (h2 << sh))
+        m.map.idx.set(slot, live.to_u32())
+        if slot_is_empty { m.map.growth_left = m.map.growth_left - 1 }
+    }
+}
+
+@cold @overflow(wrap)
+priv fn om_insert_slow<K: std.Eq + std.Hash, V>(
+    mut m: std.OrderedMap<K, V>, move k: K, move v: V, mixed: u64,
+) {
+    if m.map.ctrl.len() < 2 { map_init_first<K, V>(mut m.map, move k, move v, mixed); return }
+    match map_probe_hashed<K, V>(m.map, k, mixed) {
+        .Occupied { index, .. } => m.map.values.set(index.to_u64(), move v),
+        .Vacant { slot, tag, group, .. } => {
+            om_insert_vacant<K, V>(mut m, slot.to_u64(), group, tag, move k, move v)
+        },
+    }
+}
+
+/// Resets `growth_left` in O(1) when emptied tombstone-free (or wipes `ctrl` once half consumed),
+/// compacts `order` at half holes, and shrinks the slot table once mostly tombstones.
+@overflow(wrap)
+priv fn om_after_remove<K, V>(mut m: std.OrderedMap<K, V>) {
+    let live: u64 = m.map.keys.len()
+    let nw: u64 = m.map.ctrl.len()
+    let cap: u64 = nw << 3
+    let max_load: u64 = om_max_load(cap)
+    let gl: u64 = m.map.growth_left
+    let rem: u64 = gl & GROWTH_MASK
+    let used: u64 = if max_load > rem { max_load - rem } else { 0 }
+    if live == 0 {
+        if (gl & TOMB_BIT) == 0 {
+            if nw >= 2 { m.map.growth_left = max_load }
+        } else if cap <= 4 * OM_MIN_CAP || used >= (cap >> 1) {
+            let cw: [u64] = std.buf.slice_mut<u64>(mut m.map.ctrl, 0, nw)
+            for item in mut cw { item = SWAR_HI }
+            m.map.growth_left = max_load
+        }
+        return
+    }
+    let places: u64 = m.order.len()
+    if places >= OM_MIN_CAP && (places - live) * 2 >= places {
+        om_compact_order(mut m.seat, mut m.order, mut m.rank)
+    }
+    if used >= 2 * OM_MIN_CAP && used > live && (used - live) * 2 >= used {
+        let need: u64 = om_cap_for(live)
+        if cap > need {
+            reindex_index(
+                mut m.map.ctrl, mut m.map.idx, mut m.map.growth_left,
+                m.map.hash_lo, need, om_max_load(need),
+            )
+        }
+    }
+}
+
+/// The empty map: no rows and no slot table, so it allocates nothing until the first insert.
+pub fn std.OrderedMap.new<K, V>() -> std.OrderedMap<K, V> {
+    std.OrderedMap<K, V> {
+        map: std.Map.new<K, V>(),
+        seat: std.buf.new<u32>(), order: std.buf.new<u32>(), rank: std.buf.new<u32>(),
+    }
+}
+
+/// A map with slot room for `n` entries (`n < OM_MAX_ENTRIES`, trapping on overflow before
+/// allocating), so `n` inserts rebuild no table and grow no row; a `replace` hit hands its old
+/// value back through one spare `values` cell.
+pub fn std.OrderedMap.with_capacity<K, V>(n: u64) -> std.OrderedMap<K, V> {
+    let m: std.OrderedMap<K, V> = std.OrderedMap.new<K, V>()
+    if n > 0 {
+        let cap: u64 = om_cap_for(n)
+        m.map.ctrl = std.buf.filled<u64>(cap >> 3, SWAR_HI)
+        m.map.idx = std.buf.filled<u32>(cap, 0u32)
+        m.map.growth_left = om_max_load(cap)
+        m.map.keys.reserve(n); m.map.values.reserve(n + 1); m.map.hash_lo.reserve(n)
+    }
+    m
+}
+
+/// The slots the table holds, so a caller can tell a pre-sized map from a grown one.
+@inline
+pub fn std.OrderedMap.capacity<K, V>(m: std.OrderedMap<K, V>) -> u64 { m.map.capacity() }
+
+/// The number of live entries: what `entries` holds in order.
+@inline
+pub fn std.OrderedMap.len<K, V>(m: std.OrderedMap<K, V>) -> u64 { m.map.len() }
+
+@inline
+pub fn std.OrderedMap.is_empty<K, V>(m: std.OrderedMap<K, V>) -> bool { m.map.is_empty() }
+
+/// Removes every entry while keeping the allocated rows and slot table, so a map cleared and
+/// refilled across rounds allocates once.
+@overflow(wrap)
+pub fn std.OrderedMap.clear<K, V>(mut m: std.OrderedMap<K, V>) {
+    if m.map.keys.len() == 0 && (m.map.growth_left & TOMB_BIT) == 0 { return }
+    m.map.clear()
+    let nw: u64 = m.map.ctrl.len()
+    if nw >= 2 { m.map.growth_left = om_max_load(nw << 3) }
+    if m.order.len() > 0 {
+        m.seat.truncate(0); m.order.truncate(0)
+        if m.rank.len() > 0 { m.rank.truncate(0) }
+    }
+}
+
+@inline
+pub fn std.OrderedMap.contains<K: std.Eq + std.Hash, V>(m: std.OrderedMap<K, V>, k: K) -> bool {
+    m.map.contains(k)
+}
+
+/// The value at `k`, or `NotFound` when the map does not hold it.
+@inline
+pub fn std.OrderedMap.get<K: std.Eq + std.Hash, V: std.Clone>(m: std.OrderedMap<K, V>, k: K) -> V fails { NotFound } {
+    m.map.get(k)?
+}
+
+/// An owned clone of the value at `k`, or `None` when the map does not hold it. The clone is
+/// explicit and names its cost; [[std.OrderedMap.get_view]] borrows the value instead and copies
+/// nothing.
+@inline
+pub fn std.OrderedMap.get_cloned<K: std.Eq + std.Hash, V: std.Clone>(m: std.OrderedMap<K, V>, k: K) -> Option<V> {
+    m.map.get_cloned(k)
+}
+
+/// Borrows the value at `k` in place as `view V` without copying, or `None` when it is absent.
+@inline
+pub fn std.OrderedMap.get_view<K: std.Eq + std.Hash, V>(m: std.OrderedMap<K, V>, k: K) -> Option<view V> {
+    m.map.get_view(k)
+}
+
+/// Sets the value at `k`: a new key goes last, an existing one keeps its place and overwrites its
+/// value in place. Neither key nor value is cloned, and the stored key stays the owned instance.
+@inline @overflow(wrap)
+pub fn std.OrderedMap.insert<K: std.Eq + std.Hash, V>(mut m: std.OrderedMap<K, V>, move k: K, move v: V) {
+    let mixed: u64 = swar_mix(std.Hash.hash(k))
+    let nw: u64 = m.map.ctrl.len()
+    if nw >= 2 {
+        let g2: u64 = mixed & (nw - 2)
+        let h2: u64 = swar_h2(mixed)
+        let v0: simd<u8, 16> = ctrl_load16(m.map.ctrl, g2)
+        let ms: u32 = ctrl_match16(v0, h2.to_u8())
+        if ms == 0u32 {
+            let gl: u64 = m.map.growth_left
+            if (gl & GROWTH_MASK) > 0 {
+                let empty: u32 = ctrl_empty16(v0)
+                if empty != 0u32 {
+                    let s: u64 = (g2 << 3) + empty.trailing_zeros().to_u64()
+                    let wi: u64 = s >> 3
+                    let n: u64 = m.map.keys.len()
+                    m.map.growth_left = gl - 1
+                    m.map.ctrl.set(wi, m.map.ctrl.get(wi) ^ ((0x80u64 | h2) << ((s & 7) << 3)))
+                    m.map.idx.set(s, n.to_u32())
+                    m.map.hash_lo.push(mixed.to_u32())
+                    m.map.keys.push(move k)
+                    m.map.values.push(move v)
+                    if m.order.len() > 0 { om_push_order(mut m.seat, mut m.order, mut m.rank, n.to_u32()) }
+                    return
+                }
+            }
+        } else if (ms & (ms - 1u32)) == 0u32 {
+            let e0: u64 = m.map.idx.get((g2 << 3) + ms.trailing_zeros().to_u64()).to_u64()
+            if std.Eq.eq(m.map.keys.get(e0), k) {
+                m.map.values.set(e0, move v)
+                return
+            }
+        }
+    }
+    om_insert_slow<K, V>(mut m, move k, move v, mixed)
+}
+
+/// Replaces the value at `k` in place in a single probe (inserting when absent) and returns the
+/// uniquely owned previous value, preserving insertion order with zero rehash or value copy on hit.
+@overflow(wrap)
+pub fn std.OrderedMap.replace<K: std.Eq + std.Hash, V>(mut m: std.OrderedMap<K, V>, move k: K, move v: V) -> Option<V> {
+    let mixed: u64 = swar_mix(std.Hash.hash(k))
+    match map_probe_hashed<K, V>(m.map, k, mixed) {
+        .Occupied { index, .. } => {
+            Option<V>.Some(swap_out_val<V>(mut m.map.values, index.to_u64(), move v))
+        },
+        .Vacant { slot, tag, group, .. } => {
+            om_insert_vacant<K, V>(mut m, slot.to_u64(), group, tag, move k, move v)
+            Option<V>.None
+        },
+    }
+}
+
+/// Removes the entry at `k` and returns its value, or `None` when absent. The slot becomes empty
+/// (or a tombstone if its 16-slot group is full) and the order position becomes a hole in O(1),
+/// the last cell moves into the hole, and the rows compact once holes reach half.
+@overflow(wrap)
+pub fn std.OrderedMap.remove<K: std.Eq + std.Hash, V>(mut m: std.OrderedMap<K, V>, k: K) -> Option<V> {
+    let nw: u64 = m.map.ctrl.len()
+    if nw < 2 { return Option<V>.None }
+    let mixed: u64 = swar_mix(std.Hash.hash(k))
+    let g2: u64 = mixed & (nw - 2)
+    let v0: simd<u8, 16> = ctrl_load16(m.map.ctrl, g2)
+    let ms: u32 = ctrl_match16(v0, swar_h2(mixed).to_u8())
+    let slot: u64 = NO_ENTRY
+    let entry: u64 = NO_ENTRY
+    let has_empty: bool = false
+    if ms != 0u32 && (ms & (ms - 1u32)) == 0u32 {
+        let s0: u64 = (g2 << 3) + ms.trailing_zeros().to_u64()
+        let e0: u64 = m.map.idx.get(s0).to_u64()
+        if std.Eq.eq(m.map.keys.get(e0), k) {
+            slot = s0; entry = e0; has_empty = ctrl_empty16(v0) != 0u32
+        }
+    } else if ms == 0u32 && ctrl_empty16(v0) != 0u32 {
+        return Option<V>.None
+    }
+    if entry == NO_ENTRY {
+        match map_probe_hashed<K, V>(m.map, k, mixed) {
+            .Vacant { .. } => return Option<V>.None,
+            .Occupied { slot: s, index } => {
+                slot = s.to_u64(); entry = index.to_u64()
+                has_empty = ctrl_empty16(ctrl_load16(m.map.ctrl, (slot >> 4) << 1)) != 0u32
+            },
+        }
+    }
+    let n: u64 = m.map.keys.len()
+    let last: u64 = n - 1
+    let moving: bool = entry != last
+    om_erase_slot(mut m.map.ctrl, mut m.map.growth_left, slot, has_empty)
+    if moving {
+        let last_lo: u32 = m.map.hash_lo.get(last)
+        reseat<K, V>(mut m.map, last_lo, last.to_u32(), entry.to_u32())
+        m.map.keys.swap(entry, last)
+        m.map.values.swap(entry, last)
+        m.map.hash_lo.set(entry, last_lo)
+    }
+    let _ = m.map.hash_lo.pop()
+    let _ = m.map.keys.pop()
+    let out: V = m.map.values.pop()
+    om_unlink_order(mut m.seat, mut m.order, mut m.rank, n, entry, last)
+    om_after_remove<K, V>(mut m)
+    Option<V>.Some(out)
+}
+
+/// An owned copy of the keys in insertion order, for a caller that keeps them.
+pub fn std.OrderedMap.keys<K: std.Clone, V>(m: std.OrderedMap<K, V>) -> Vec<K> {
+    if m.order.len() == 0 { return m.map.keys() }
+    let out: Vec<K> = Vec.with_capacity(m.map.keys.len())
+    let os: [u32] = m.order.view_of()
+    for p in 0..os.len {
+        let id: u32 = os[p]
+        if id != OM_HOLE { out.push(m.map.keys.get(id.to_u64()).clone()) }
+    }
+    out
+}
+
+/// An owned copy of the values in insertion order; [[get_view]] borrows one instead.
+pub fn std.OrderedMap.values<K, V: std.Clone>(m: std.OrderedMap<K, V>) -> Vec<V> {
+    if m.order.len() == 0 { return m.map.values() }
+    let out: Vec<V> = Vec.with_capacity(m.map.values.len())
+    let os: [u32] = m.order.view_of()
+    for p in 0..os.len {
+        let id: u32 = os[p]
+        if id != OM_HOLE { out.push(m.map.values.get(id.to_u64()).clone()) }
+    }
+    out
+}
+
+/// An owned copy of every `(key, value)` pair in insertion order: the shape a map literal has.
+pub fn std.OrderedMap.entries<K: std.Clone, V: std.Clone>(m: std.OrderedMap<K, V>) -> Vec<(K, V)> {
+    if m.order.len() == 0 { return m.map.entries() }
+    let out: Vec<(K, V)> = Vec.with_capacity(m.map.keys.len())
+    let os: [u32] = m.order.view_of()
+    for p in 0..os.len {
+        let id: u32 = os[p]
+        if id != OM_HOLE {
+            let e: u64 = id.to_u64()
+            out.push((m.map.keys.get(e).clone(), m.map.values.get(e).clone()))
+        }
+    }
+    out
+}
+
+/// Consumes `m` and moves every `(key, value)` pair out in insertion order without `Clone`.
+pub fn std.OrderedMap.into_entries<K, V>(move m: std.OrderedMap<K, V>) -> Vec<(K, V)> {
+    let n: u64 = m.map.keys.len()
+    let out: Vec<(K, V)> = Vec.with_capacity(n)
+    if n == 0 { return out }
+    if m.order.len() > n { om_compact_order(mut m.seat, mut m.order, mut m.rank) }
+    let p: u64 = n
+    if m.order.len() == 0 {
+        while m.map.keys.len() > 0 { out.push((m.map.keys.pop(), m.map.values.pop())) }
+    } else {
+        while p > 0 {
+            p -= 1
+            let e: u64 = m.order.get(p).to_u64()
+            let last: u64 = m.map.keys.len() - 1
+            if e != last {
+                let moved_seat: u32 = m.seat.get(last)
+                m.map.keys.swap(e, last); m.map.values.swap(e, last)
+                m.seat.set(e, moved_seat); m.order.set(moved_seat.to_u64(), e.to_u32())
+            }
+            let _ = m.seat.pop()
+            out.push((m.map.keys.pop(), m.map.values.pop()))
+        }
+    }
+    out.reverse()
+    out
+}
+
+/// Runs `f` on every `(key, value)` pair in insertion order, borrowing each without copying.
+@inline
+pub fn std.OrderedMap.for_each<K, V>(m: std.OrderedMap<K, V>, f: |K, V| -> () fails E) fails E {
+    let olen: u64 = m.order.len()
+    let len: u64 = m.map.keys.len()
+    let identity: bool = olen == 0
+    let dense: bool = olen == len
+    let n: u64 = if identity { len } else { olen }
+    for p in 0..n {
+        let id: u32 = if identity { p.to_u32() } else { m.order.get(p) }
+        if identity || dense || id != OM_HOLE {
+            let e: u64 = id.to_u64()
+            f(m.map.keys.get(e), m.map.values.get(e))?
+        }
+    }
+}
+
+/// Runs `f` on every `(key, mut value)` pair in insertion order, lending each value in place.
+pub fn std.OrderedMap.for_each_mut<K, V>(mut m: std.OrderedMap<K, V>, f: |K, mut V| -> () fails E) fails E {
+    om_for_each_mut_buf<K, V>(m.order, m.map.keys, mut m.map.values, f)?
+}
+
+/// Passes disjoint buffers so `keys.get(e)` stays an in-place borrow across `f`.
+priv fn om_for_each_mut_buf<K, V>(order: buf<u32>, keys: buf<K>, mut values: buf<V>, f: |K, mut V| -> () fails E) fails E {
+    if order.len() == 0 {
+        for i in 0..keys.len() { f(keys.get(i), mut values[i])? }
+        return
+    }
+    let os: [u32] = order.view_of()
+    for p in 0..os.len {
+        let id: u32 = os[p]
+        if id != OM_HOLE { let e: u64 = id.to_u64(); f(keys.get(e), mut values[e])? }
+    }
+}
+
+/// The `(key, value)` pair at insertion position `i`, or `NotFound` past the last.
+pub fn std.OrderedMap.at_index<K: std.Clone, V: std.Clone>(m: std.OrderedMap<K, V>, i: u64) -> (K, V) fails { NotFound } {
+    let at: u64 = om_live_at<K, V>(m, i)
+    if at == NO_ENTRY { fail NotFound {} };
+    (m.map.keys.get(at).clone(), m.map.values.get(at).clone())
+}
+
+/// The key at insertion position `i`, or `NotFound` past the last.
+pub fn std.OrderedMap.key_at<K: std.Clone, V>(m: std.OrderedMap<K, V>, i: u64) -> K fails { NotFound } {
+    let at: u64 = om_live_at<K, V>(m, i)
+    if at == NO_ENTRY { fail NotFound {} }
+    m.map.keys.get(at).clone()
+}
+
+/// The value at insertion position `i`, or `NotFound` past the last.
+pub fn std.OrderedMap.value_at<K, V: std.Clone>(m: std.OrderedMap<K, V>, i: u64) -> V fails { NotFound } {
+    let at: u64 = om_live_at<K, V>(m, i)
+    if at == NO_ENTRY { fail NotFound {} }
+    m.map.values.get(at).clone()
+}
+
+/// Borrows the key at insertion position `i` as `view K`, or `None` past the last.
+pub fn std.OrderedMap.key_view_at<K, V>(m: std.OrderedMap<K, V>, i: u64) -> Option<view K> {
+    let at: u64 = om_live_at<K, V>(m, i)
+    if at == NO_ENTRY { return Option<view K>.None }
+    Option<view K>.Some(m.map.keys.get(at))
+}
+
+/// Borrows the value at insertion position `i` as `view V`, or `None` past the last.
+pub fn std.OrderedMap.value_view_at<K, V>(m: std.OrderedMap<K, V>, i: u64) -> Option<view V> {
+    let at: u64 = om_live_at<K, V>(m, i)
+    if at == NO_ENTRY { return Option<view V>.None }
+    Option<view V>.Some(m.map.values.get(at))
+}
+
+impl<K, V> std.Default for std.OrderedMap<K, V> {
+    fn default() -> Self { std.OrderedMap.new<K, V>() }
+}
+
+/// Order-sensitive equality in zero heap allocations and without hashing keys.
+impl<K: std.Eq, V: std.Eq> std.Eq for std.OrderedMap<K, V> {
+    fn eq(a: Self, b: Self) -> bool {
+        let n: u64 = a.map.keys.len()
+        if n != b.map.keys.len() { return false }
+        let pa: u64 = om_next_live(a.order, 0, n)
+        let pb: u64 = om_next_live(b.order, 0, n)
+        let aid: bool = a.order.len() == 0
+        let bid: bool = b.order.len() == 0
+        while pa != NO_ENTRY && pb != NO_ENTRY {
+            let ea: u64 = if aid { pa } else { a.order.get(pa).to_u64() }
+            let eb: u64 = if bid { pb } else { b.order.get(pb).to_u64() }
+            if !std.Eq.eq(a.map.keys.get(ea), b.map.keys.get(eb)) { return false }
+            if !std.Eq.eq(a.map.values.get(ea), b.map.values.get(eb)) { return false }
+            pa = if aid {
+                if pa + 1 < n { pa + 1 } else { NO_ENTRY }
+            } else {
+                om_next_live(a.order, pa + 1, n)
+            }
+            pb = if bid {
+                if pb + 1 < n { pb + 1 } else { NO_ENTRY }
+            } else {
+                om_next_live(b.order, pb + 1, n)
+            }
+        }
+        pa == NO_ENTRY && pb == NO_ENTRY
+    }
+}
+
+/// Prints entries in insertion order as a map literal (`[k: v, ...]`, or `[]` when empty).
+impl<K: std.Show, V: std.Show> std.Show for std.OrderedMap<K, V> {
+    fn show(m: Self, mut s: str) {
+        s.push("[")
+        let first: bool = true
+        let olen: u64 = m.order.len()
+        let identity: bool = olen == 0
+        let n: u64 = if identity { m.map.keys.len() } else { olen }
+        for p in 0..n {
+            let id: u32 = if identity { p.to_u32() } else { m.order.get(p) }
+            if identity || id != OM_HOLE {
+                let e: u64 = id.to_u64()
+                if !first { s.push(", ") }
+                first = false
+                std.Show.show(m.map.keys.get(e), mut s)
+                s.push(": ")
+                std.Show.show(m.map.values.get(e), mut s)
+            }
+        }
+        s.push("]")
+    }
+}

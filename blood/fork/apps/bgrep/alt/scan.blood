@@ -1,0 +1,834 @@
+/// Runtime candidate scanners and SIMD pair/triple/quad matchers for `AltPlan`.
+namespace bgrep
+
+@inline
+priv fn alt_holds(data: [u8], at: u64, h: [u8], fold: bool) -> bool {
+    at + h.len <= data.len && (if fold { fold_holds(data, at, h) } else { lit_holds(data, at, h) })
+}
+
+@inline
+priv fn alt_at(data: [u8], at: u64, plan: AltPlan, slot: [u8], word: bool) -> Option<Submatch> {
+    if word && !word_left_ok(data, at) { return Option.None }
+    let b: u8 = data[at]
+    let tag: u64 = slot[b.to_u64()].to_u64()
+    if tag == 0 { return Option.None }
+    if tag < 255 {
+        let h: [u8] = plan.needles[tag - 1].view_of()
+        let end: u64 = at + h.len
+        return if alt_holds(data, at, h, plan.fold) && (!word || word_right_ok(data, end)) {
+            Option.Some { value: Submatch { start: at, end } }
+        } else { Option.None }
+    }
+    let bu: u64 = b.to_u64()
+    let lo: u64 = plan.by_first_off[bu].to_u64()
+    let hi: u64 = plan.by_first_off[bu + 1].to_u64()
+    for p in lo..hi {
+        let h: [u8] = plan.needles[plan.by_first_idx[p].to_u64()].view_of()
+        if alt_holds(data, at, h, plan.fold) {
+            let end: u64 = at + h.len
+            if !word || word_right_ok(data, end) {
+                return Option.Some { value: Submatch { start: at, end } }
+            }
+        }
+    }
+    Option.None
+}
+
+@inline
+priv fn alt_drain_swar(data: [u8], base: u64, last: u64, mask: u64, plan: AltPlan, slot: [u8], word: bool) -> Option<Submatch> {
+    let hit: u64 = mask
+    while hit != 0 {
+        let pos: u64 = base + (hit.trailing_zeros() >> 3)
+        if pos > last { return Option.None }
+        if slot[data[pos].to_u64()] != 0 {
+            if alt_at(data, pos, plan, slot, word) is .Some(sm) { return Option.Some(sm) }
+        }
+        hit = hit & (hit - 1)
+    }
+    Option.None
+}
+
+@inline
+priv fn alt_scan_scalar(data: [u8], from: u64, stop: u64, plan: AltPlan, slot: [u8], word: bool) -> Option<Submatch> {
+    for at in from..stop {
+        if slot[data[at].to_u64()] != 0 {
+            if alt_at(data, at, plan, slot, word) is .Some(sm) { return Option.Some(sm) }
+        }
+    }
+    Option.None
+}
+
+@overflow(wrap)
+@inline
+priv fn drain_alt_mask(data: [u8], base: u64, mask: u64, plan: AltPlan, slot: [u8], word: bool) -> Option<Submatch> {
+    let m: u64 = mask
+    while m != 0 {
+        let pos: u64 = base + m.trailing_zeros()
+        if slot[data[pos].to_u64()] != 0 {
+            if alt_at(data, pos, plan, slot, word) is .Some(sm) { return Option.Some(sm) }
+        }
+        m = m & (m - 1)
+    }
+    Option.None
+}
+
+/// Leftmost-first next hit from the wide Aho–Corasick automaton. `-w` edges are checked the
+/// way the Teddy path checks them: a right-edge rejection re-asks the other arms at the same
+/// start (`foo|foobar`), and a left-edge rejection skips every arm that starts there.
+priv fn alt_next_wide(data: [u8], from: u64, plan: AltPlan, word: bool) -> Option<Submatch> {
+    let slot: [u8] = plan.slot.view_of()
+    let at: u64 = from
+    if plan.wide is Option.Some(ac) {
+        while at < data.len {
+            match ac.find_bytes_at(data, at) {
+                Option.None => return Option.None,
+                Option.Some(sp) => {
+                    let lo: u64 = sp.lo
+                    let hi: u64 = sp.hi
+                    if !word { return Option.Some { value: Submatch { start: lo, end: hi } } }
+                    if word_left_ok(data, lo) {
+                        if word_right_ok(data, hi) { return Option.Some { value: Submatch { start: lo, end: hi } } }
+                        if alt_at(data, lo, plan, slot, true) is Option.Some(sm) {
+                            return Option.Some(sm)
+                        }
+                    }
+                    at = lo + 1
+                },
+            }
+        }
+        return Option.None
+    }
+    alt_next(data, from, plan, word)
+}
+
+priv fn alt_next_teddy_word(data: [u8], from: u64, td: regex.Teddy, plan: AltPlan) -> Option<Submatch> {
+    let slot: [u8] = plan.slot.view_of()
+    let at: u64 = from
+    while at < data.len {
+        match td.find_at(data, at) {
+            Option.None => return Option.None,
+            Option.Some(mm) => {
+                if word_left_ok(data, mm.lo) {
+                    if word_right_ok(data, mm.hi) {
+                        return Option.Some { value: Submatch { start: mm.lo, end: mm.hi } }
+                    }
+                    // Left edge is bounded; a later branch starting at `mm.lo` (e.g. `foo|foobar`
+                    // or `foo-|foo`) may still satisfy the right word boundary.
+                    if alt_at(data, mm.lo, plan, slot, true) is Option.Some(sm) {
+                        return Option.Some(sm)
+                    }
+                }
+                at = mm.lo + 1
+            },
+        }
+    }
+    Option.None
+}
+
+@inline
+priv fn alt_next_teddy(data: [u8], from: u64, td: regex.Teddy, plan: AltPlan, word: bool) -> Option<Submatch> {
+    if !word {
+        return match td.find_at(data, from) {
+            Option.Some(mm) => Option.Some { value: Submatch { start: mm.lo, end: mm.hi } },
+            Option.None => Option.None,
+        }
+    }
+    alt_next_teddy_word(data, from, td, plan)
+}
+
+priv fn alt_next(data: [u8], from: u64, plan: AltPlan, word: bool) -> Option<Submatch> {
+    let set: [u8] = plan.set.view_of()
+    let slot: [u8] = plan.slot.view_of()
+    let at: u64 = from
+    while at + 64 <= data.len {
+        let m: u64 = mask64_set(data, at, set)
+        while m != 0 {
+            match alt_at(data, at + m.trailing_zeros(), plan, slot, word) {
+                Option.Some(sm) => return Option.Some(sm),
+                Option.None => m = m & (m - 1),
+            }
+        }
+        at = at + 64
+    }
+    alt_scan_scalar(data, at, data.len, plan, slot, word)
+}
+
+@overflow(wrap)
+priv fn alt_next_range_one(data: [u8], from: u64, r0: AltSpan, plan: AltPlan, word: bool) -> Option<Submatch> {
+    if from >= data.len { return Option.None }
+    let sr: SwarRange = swar_range(r0.lo, r0.span, r0.fold_mask)
+    let sr_exact: SwarRange = SwarRange { below: sr.below, above: sr.above, fm: 0u64 }
+    let slot: [u8] = plan.slot.view_of()
+    let last: u64 = data.len - 1
+    let at: u64 = from
+    if r0.fold_mask == 0u8 {
+        while at + 256 <= data.len {
+            if block_range_one(data[at..at + 256], r0.lo, r0.span) {
+                let r: u64 = at
+                while r < at + 256 {
+                    let hit: u64 = swar_in_range(std.bytes.load_u64_le(data, r), sr_exact)
+                    if alt_drain_swar(data, r, last, hit, plan, slot, word) is .Some(sm) { return Option.Some(sm) }
+                    r = r + 8
+                }
+            }
+            at = at + 256
+        }
+    }
+    while at + 8 <= data.len {
+        let hit: u64 = swar_in_range(std.bytes.load_u64_le(data, at), sr)
+        if alt_drain_swar(data, at, last, hit, plan, slot, word) is .Some(sm) { return Option.Some(sm) }
+        at = at + 8
+    }
+    alt_scan_scalar(data, at, data.len, plan, slot, word)
+}
+
+@overflow(wrap)
+priv fn alt_next_range_pair(data: [u8], from: u64, r0: AltSpan, r1: AltSpan, col1: u64, plan: AltPlan, word: bool) -> Option<Submatch> {
+    if data.len < plan.min_len || from > data.len - plan.min_len { return Option.None }
+    let last: u64 = data.len - plan.min_len
+    let sr0: SwarRange = swar_range(r0.lo, r0.span, r0.fold_mask)
+    let sr1: SwarRange = swar_range(r1.lo, r1.span, r1.fold_mask)
+    let slot: [u8] = plan.slot.view_of()
+    let at: u64 = from
+    let sparse_skip: bool = true
+    while at <= last && at + 256 + col1 <= data.len {
+        if sparse_skip {
+            let any: bool = if r0.fold_mask == 0u8 && r1.fold_mask == 0u8 {
+                block_range_pair(data[at..at + 256], data[at + col1..at + col1 + 256], r0.lo, r0.span, r1.lo, r1.span)
+            } else {
+                block_range_pair_fold(data[at..at + 256], data[at + col1..at + col1 + 256], r0.lo, r0.span, r0.fold_mask, r1.lo, r1.span, r1.fold_mask)
+            }
+            if !any { at = at + 256; continue }
+        }
+        let r: u64 = at
+        let had_hit: bool = false
+        while r < at + 256 {
+            let hit: u64 = swar_in_range(std.bytes.load_u64_le(data, r), sr0)
+                & swar_in_range(std.bytes.load_u64_le(data, r + col1), sr1)
+            if hit != 0 {
+                had_hit = true
+                if alt_drain_swar(data, r, last, hit, plan, slot, word) is .Some(sm) { return Option.Some(sm) }
+            }
+            r = r + 8
+        }
+        sparse_skip = !had_hit
+        at = at + 256
+    }
+    while at <= last && at + 8 + col1 <= data.len {
+        let hit: u64 = swar_in_range(std.bytes.load_u64_le(data, at), sr0)
+            & swar_in_range(std.bytes.load_u64_le(data, at + col1), sr1)
+        if alt_drain_swar(data, at, last, hit, plan, slot, word) is .Some(sm) { return Option.Some(sm) }
+        at = at + 8
+    }
+    alt_scan_scalar(data, at, last + 1, plan, slot, word)
+}
+
+@inline
+@overflow(wrap)
+priv fn alt_drain_block(data: [u8], at: u64, stop: u64, use_swar: bool, sr0: SwarRange, plan: AltPlan, slot: [u8], word: bool) -> Option<Submatch> {
+    let r: u64 = at
+    if use_swar {
+        while r + 8 <= stop {
+            let hit: u64 = swar_in_range(std.bytes.load_u64_le(data, r), sr0)
+            if alt_drain_swar(data, r, stop - 1, hit, plan, slot, word) is .Some(sm) { return Option.Some(sm) }
+            r = r + 8
+        }
+    }
+    alt_scan_scalar(data, r, stop, plan, slot, word)
+}
+
+@inline
+priv fn plan_swar0(plan: AltPlan, mut sr0: SwarRange) -> bool {
+    match plan.range0 {
+        Option.Some(r0) => { sr0 = swar_range(r0.lo, r0.span, r0.fold_mask); true },
+        Option.None => false,
+    }
+}
+
+/// Adaptive 256-byte AVX2 block skip; promotes `mode` `0 -> 1 -> 2` after consecutive false hits.
+@overflow(wrap)
+priv fn alt_next_set_range(data: [u8], from: u64, sr: SetRange, plan: AltPlan, word: bool, mut mode: u8, has_alt: bool, mut fp_streak: u64) -> Option<Submatch> {
+    if data.len < plan.min_len || from > data.len - plan.min_len { return Option.None }
+    let last: u64 = data.len - plan.min_len; let slot: [u8] = plan.slot.view_of(); let at: u64 = from
+    let sr0: SwarRange = SwarRange { below: 0, above: 0, fm: 0 }; let use_swar: bool = plan_swar0(plan, mut sr0)
+    while at <= last && at + 256 + sr.max_col <= data.len {
+        let blk_hit: bool = if sr.has_rng2 {
+            block_set5_range2(data[at + sr.set_col..at + sr.set_col + 256], data[at + sr.rng_col..at + sr.rng_col + 256], data[at + sr.rng2_col..at + sr.rng2_col + 256], sr.sa, sr.lo, sr.span, sr.lo2, sr.span2)
+        } else {
+            block_set5_range(data[at + sr.set_col..at + sr.set_col + 256], data[at + sr.rng_col..at + sr.rng_col + 256], sr.sa, sr.lo, sr.span)
+        }
+        if blk_hit {
+            let stop: u64 = if at + 256 <= last { at + 256 } else { last + 1 }
+            if alt_drain_block(data, at, stop, use_swar, sr0, plan, slot, word) is .Some(sm) { fp_streak = 0; return Option.Some(sm) }
+            fp_streak = fp_streak + 2
+            if fp_streak >= 8 { fp_streak = 0; mode = if mode == 0u8 && has_alt { 1u8 } else { 2u8 }; return alt_next_dispatch(data, at + 256, plan, word, mut mode, mut fp_streak) }
+        } else if fp_streak > 0 { fp_streak = fp_streak - 1 }
+        at = at + 256
+    }
+    alt_scan_scalar(data, at, last + 1, plan, slot, word)
+}
+
+@overflow(wrap)
+priv fn alt_next_pair_set(data: [u8], from: u64, ps: PairSet, plan: AltPlan, word: bool, mut mode: u8, mut fp_streak: u64) -> Option<Submatch> {
+    if data.len < plan.min_len || from > data.len - plan.min_len { return Option.None }
+    let last: u64 = data.len - plan.min_len; let slot: [u8] = plan.slot.view_of(); let at: u64 = from
+    let sr0: SwarRange = SwarRange { below: 0, above: 0, fm: 0 }; let use_swar: bool = plan_swar0(plan, mut sr0)
+    let six: bool = ps.n_set <= 6u8; let exact: bool = ps.fm0 == 0u8 && ps.fm1 == 0u8
+    let alt_t: bool = false; let t_fp: u64 = 0
+    while at <= last && at + 256 + ps.max_col <= data.len {
+        let sa_sl: [u8] = data[at + ps.c0..at + ps.c0 + 256]; let sb_sl: [u8] = data[at + ps.c1..at + ps.c1 + 256]
+        let blk_hit: bool = !ps.has_fast || (if six { block_set_range_ex(sa_sl, sb_sl, ps.sa, ps.lo, ps.span, true) } else { block_set_range_ex(sa_sl, sb_sl, ps.sa, ps.lo, ps.span, false) })
+        if blk_hit && ps.has_trip {
+            let sc_sl: [u8] = data[at + ps.c2..at + ps.c2 + 256]; let sd_sl: [u8] = data[at + ps.c3..at + ps.c3 + 256]
+            let s1: bool = block_trip8(if alt_t { sd_sl } else { sa_sl }, sb_sl, sc_sl, if alt_t { ps.pd } else { ps.pa }, ps.pb, ps.pc, ps.fm0)
+            blk_hit = s1 && (ps.c3 == ps.c2 || block_trip8(if alt_t { sa_sl } else { sd_sl }, sb_sl, sc_sl, if alt_t { ps.pa } else { ps.pd }, ps.pb, ps.pc, ps.fm0))
+            if s1 && !blk_hit { t_fp = t_fp + 2; if t_fp >= 8 { alt_t = !alt_t; t_fp = 0 } } else if t_fp > 0 { t_fp = t_fp - 1 }
+        } else if blk_hit && ps.has_pair {
+            blk_hit = if exact { block_pair8(sa_sl, sb_sl, ps.pa, ps.pb, 0u8, 0u8, false) } else { block_pair8(sa_sl, sb_sl, ps.pa, ps.pb, ps.fm0, ps.fm1, true) }
+        }
+        if blk_hit {
+            let stop: u64 = if at + 256 <= last { at + 256 } else { last + 1 }
+            if alt_drain_block(data, at, stop, use_swar, sr0, plan, slot, word) is .Some(sm) { fp_streak = 0; return Option.Some(sm) }
+            fp_streak = fp_streak + 2
+            if fp_streak >= 8 && ((plan.range0 is Option.Some) || plan.set.len() <= 6) { fp_streak = 0; mode = 2u8; return alt_next_dispatch(data, at + 256, plan, word, mut mode, mut fp_streak) }
+        } else if fp_streak > 0 { fp_streak = fp_streak - 1 }
+        at = at + 256
+    }
+    alt_scan_scalar(data, at, last + 1, plan, slot, word)
+}
+
+@derive(Copy)
+priv struct AltPairLaneSpec {
+    a0: u8, b0: u8, a1: u8, b1: u8, a2: u8, b2: u8, a3: u8, b3: u8,
+    fm0: u8, fm1: u8, nbranch: u8,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn alt_pair_mask32(a: [u8], b: [u8], at: u64, sp: AltPairLaneSpec) -> simd<bool, 32> {
+    let raw_x: simd<u8, 32> = std.simd.u8x32.load(a, at)
+    let raw_y: simd<u8, 32> = std.simd.u8x32.load(b, at)
+    let x: simd<u8, 32> = if sp.fm0 != 0u8 { raw_x | std.simd.u8x32.splat(sp.fm0) } else { raw_x }
+    let y: simd<u8, 32> = if sp.fm1 != 0u8 { raw_y | std.simd.u8x32.splat(sp.fm1) } else { raw_y }
+    let m: simd<bool, 32> = ((x == std.simd.u8x32.splat(sp.a0)) & (y == std.simd.u8x32.splat(sp.b0)))
+        | ((x == std.simd.u8x32.splat(sp.a1)) & (y == std.simd.u8x32.splat(sp.b1)))
+    if sp.nbranch == 3u8 {
+        m | ((x == std.simd.u8x32.splat(sp.a2)) & (y == std.simd.u8x32.splat(sp.b2)))
+    } else if sp.nbranch == 4u8 {
+        m | (((x == std.simd.u8x32.splat(sp.a2)) & (y == std.simd.u8x32.splat(sp.b2)))
+            | ((x == std.simd.u8x32.splat(sp.a3)) & (y == std.simd.u8x32.splat(sp.b3))))
+    } else {
+        m
+    }
+}
+
+/// Call-free inner skip across 64-byte (`2x u8x32`) then 32-byte (`1x u8x32`) chunks, advancing
+/// `at` to the first non-zero candidate mask (or tail start when returning `0`) and setting `step`.
+@inline(always)
+@overflow(wrap)
+priv fn alt_next_pair_hit(a: [u8], b: [u8], mut at: u64, mut step: u64, sp: AltPairLaneSpec) -> u64 {
+    let n: u64 = a.len()
+    if b.len() != n || at >= n { return 0u64 }
+    if n >= 64u64 && at <= n - 64u64 {
+        let limit64: u64 = n - 64u64
+        while at <= limit64 {
+            let ma: simd<bool, 32> = alt_pair_mask32(a, b, at, sp)
+            let mb: simd<bool, 32> = alt_pair_mask32(a, b, at + 32u64, sp)
+            if (ma | mb).bitmask() != 0u32 {
+                step = 64u64
+                return ma.bitmask().to_u64() | (mb.bitmask().to_u64() << 32u64)
+            }
+            at += 64u64
+        }
+    }
+    while n - at >= 32u64 {
+        let pm: u64 = alt_pair_mask32(a, b, at, sp).bitmask().to_u64()
+        if pm != 0u64 { step = 32u64; return pm }
+        at += 32u64
+    }
+    0u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn alt_next_pair(data: [u8], from: u64, sp: SmallPair, plan: AltPlan, word: bool, ls: AltPairLaneSpec) -> Option<Submatch> {
+    if data.len < plan.min_len || from > data.len - plan.min_len { return .None }
+    let starts: u64 = data.len - from - plan.min_len + 1
+    let slot: [u8] = plan.slot.view_of()
+    let a: [u8] = data[from + sp.c0..from + sp.c0 + starts]
+    let b: [u8] = data[from + sp.c1..from + sp.c1 + starts]
+    let at: u64 = 0u64
+    let step: u64 = 0u64
+    loop {
+        let mask: u64 = alt_next_pair_hit(a, b, mut at, mut step, ls)
+        if mask == 0u64 { break }
+        if drain_alt_mask(data, from + at, mask, plan, slot, word) is .Some(sm) { return .Some(sm) }
+        at += step
+    }
+    alt_scan_scalar(data, from + at, from + starts, plan, slot, word)
+}
+
+@overflow(wrap)
+priv fn alt_next_pair2_exact(data: [u8], from: u64, sp: SmallPair, plan: AltPlan, word: bool) -> Option<Submatch> {
+    alt_next_pair(data, from, sp, plan, word, AltPairLaneSpec { a0: sp.a0, b0: sp.b0, a1: sp.a1, b1: sp.b1, a2: 0u8, b2: 0u8, a3: 0u8, b3: 0u8, fm0: 0u8, fm1: 0u8, nbranch: 2u8 })
+}
+
+/// Inline scalar 3rd-column verifier for [[next_trip3_hit64]]. Returns the first lane in `0..64`
+/// whose bit is set in `mask` and matches all three columns of one branch in `sp`, or `64` if none.
+@inline
+@overflow(wrap)
+priv fn trip3_c2_first_bit(a: [u8], b: [u8], d: [u8], at: u64, mask: u64, sp: SmallPair) -> u64 {
+    let n: u64 = a.len()
+    if mask == 0u64 || b.len() != n || d.len() != n || at >= n { return 64u64 }
+    let m: u64 = mask
+    while m != 0u64 {
+        let bit: u64 = m.trailing_zeros()
+        if bit < n - at {
+            let p: u64 = at + bit
+            let xa: u8 = a[p]
+            let xb: u8 = b[p]
+            let xd: u8 = d[p]
+            if (xa == sp.a0 && xb == sp.b0 && xd == sp.d0)
+                || (xa == sp.a1 && xb == sp.b1 && xd == sp.d1)
+                || (xa == sp.a2 && xb == sp.b2 && xd == sp.d2)
+            {
+                return bit
+            }
+        }
+        m = m & (m - 1u64)
+    }
+    64u64
+}
+
+/// Call-free 64-byte/iter (`2x u8x32`) 3-branch, 2-column-first exact candidate finder with lazy
+/// inline scalar 3rd-column filtering ([[trip3_c2_first_bit]]). Keeps only 6 splat vectors live in
+/// the 64B loop and loads column `d` only when `(ma | mb)` is non-zero.
+@overflow(wrap)
+priv fn next_trip3_hit64(a: [u8], b: [u8], d: [u8], from: u64, sp: SmallPair) -> u64 {
+    let n: u64 = a.len()
+    if b.len() != n || d.len() != n || from >= n { return n }
+    let ls = AltPairLaneSpec { a0: sp.a0, b0: sp.b0, a1: sp.a1, b1: sp.b1, a2: sp.a2, b2: sp.b2, a3: 0u8, b3: 0u8, fm0: 0u8, fm1: 0u8, nbranch: 3u8 }
+    let at: u64 = from
+    let step: u64 = 0u64
+    loop {
+        let mask: u64 = alt_next_pair_hit(a, b, mut at, mut step, ls)
+        if mask == 0u64 { return at }
+        let off: u64 = trip3_c2_first_bit(a, b, d, at, mask, sp)
+        if off < 64u64 { return at + off }
+        at += step
+    }
+}
+
+/// Call-free 128-byte/iter (`4x u8x32`) 1-column rare-byte finder for 4 exact branches.
+/// Returns the first candidate offset in `from..a.len()`, or the start of the `< 32`-byte tail.
+@overflow(wrap)
+priv fn next_quad1_hit128(a: [u8], from: u64, sq: SmallQuad) -> u64 {
+    let n: u64 = a.len()
+    if from >= n { return n }
+    let va0: simd<u8, 32> = std.simd.u8x32.splat(sq.a0)
+    let va1: simd<u8, 32> = std.simd.u8x32.splat(sq.a1)
+    let va2: simd<u8, 32> = std.simd.u8x32.splat(sq.a2)
+    let va3: simd<u8, 32> = std.simd.u8x32.splat(sq.a3)
+    let at: u64 = from
+    if n >= 128u64 && at <= n - 128u64 {
+        let limit128: u64 = n - 128u64
+        while at <= limit128 {
+            let x0: simd<u8, 32> = std.simd.u8x32.load(a, at)
+            let m0: simd<bool, 32> = ((x0 == va0) | (x0 == va1)) | ((x0 == va2) | (x0 == va3))
+            let x1: simd<u8, 32> = std.simd.u8x32.load(a, at + 32u64)
+            let m1: simd<bool, 32> = ((x1 == va0) | (x1 == va1)) | ((x1 == va2) | (x1 == va3))
+            let x2: simd<u8, 32> = std.simd.u8x32.load(a, at + 64u64)
+            let m2: simd<bool, 32> = ((x2 == va0) | (x2 == va1)) | ((x2 == va2) | (x2 == va3))
+            let x3: simd<u8, 32> = std.simd.u8x32.load(a, at + 96u64)
+            let m3: simd<bool, 32> = ((x3 == va0) | (x3 == va1)) | ((x3 == va2) | (x3 == va3))
+            if ((m0 | m1) | (m2 | m3)).bitmask() != 0u32 {
+                let lo: u64 = m0.bitmask().to_u64() | (m1.bitmask().to_u64() << 32u64)
+                if lo != 0u64 { return at + lo.trailing_zeros() }
+                let hi: u64 = m2.bitmask().to_u64() | (m3.bitmask().to_u64() << 32u64)
+                return at + 64u64 + hi.trailing_zeros()
+            }
+            at += 128u64
+        }
+    }
+    while n - at >= 32u64 {
+        let x: simd<u8, 32> = std.simd.u8x32.load(a, at)
+        let pm: u32 = (((x == va0) | (x == va1)) | ((x == va2) | (x == va3))).bitmask()
+        if pm != 0u32 { return at + pm.to_u64().trailing_zeros() }
+        at += 32u64
+    }
+    at
+}
+
+/// Inline scalar 3rd-column verifier for [[next_quad2_hit64]]. Returns the first lane in `0..64`
+/// whose bit is set in `mask` and matches all three columns of one branch in `sq`, or `64` if none.
+/// Uses scalar GPR loads only to avoid adding vector register pressure on the miss path.
+@inline
+@overflow(wrap)
+priv fn quad_c2_first_bit(a: [u8], b: [u8], d: [u8], at: u64, mask: u64, sq: SmallQuad) -> u64 {
+    let n: u64 = a.len()
+    if mask == 0u64 || !sq.has_c2 || b.len() != n || d.len() != n || at >= n { return 64u64 }
+    let m: u64 = mask
+    while m != 0u64 {
+        let bit: u64 = m.trailing_zeros()
+        if bit < n - at {
+            let p: u64 = at + bit
+            let xa: u8 = a[p]
+            let xb: u8 = b[p]
+            let xd: u8 = d[p]
+            if (xa == sq.a0 && xb == sq.b0 && xd == sq.d0)
+                || (xa == sq.a1 && xb == sq.b1 && xd == sq.d1)
+                || (xa == sq.a2 && xb == sq.b2 && xd == sq.d2)
+                || (xa == sq.a3 && xb == sq.b3 && xd == sq.d3)
+            {
+                return bit
+            }
+        }
+        m = m & (m - 1u64)
+    }
+    64u64
+}
+
+/// Call-free-on-miss 64-byte/iter (`2x u8x32`) 2-column-first exact finder for 4 branches with
+/// lazy cold 3rd-column filtering ([[quad_c2_first_bit]]). Keeps only 8 splat vectors live in the
+/// 64B loop to limit YMM register pressure on the miss path.
+@overflow(wrap)
+priv fn next_quad2_hit64(a: [u8], b: [u8], d: [u8], from: u64, sq: SmallQuad) -> u64 {
+    let n: u64 = a.len()
+    if b.len() != n || (sq.has_c2 && d.len() != n) || from >= n { return n }
+    let ls = AltPairLaneSpec { a0: sq.a0, b0: sq.b0, a1: sq.a1, b1: sq.b1, a2: sq.a2, b2: sq.b2, a3: sq.a3, b3: sq.b3, fm0: 0u8, fm1: 0u8, nbranch: 4u8 }
+    let at: u64 = from
+    let step: u64 = 0u64
+    loop {
+        let mask: u64 = alt_next_pair_hit(a, b, mut at, mut step, ls)
+        if mask == 0u64 { return at }
+        if step == 32u64 || !sq.has_c2 { return at + mask.trailing_zeros() }
+        let off: u64 = quad_c2_first_bit(a, b, d, at, mask, sq)
+        if off < 64u64 { return at + off }
+        at += step
+    }
+}
+
+@inline
+priv fn quad_teddy_add(mut lo: [u8; 32], mut hi: [u8; 32], b: u8, bit: u8) {
+    let l: u64 = (b & 15u8).to_u64(); let h: u64 = (b >> 4u8).to_u64()
+    lo[l] = lo[l] | bit; lo[l + 16u64] = lo[l + 16u64] | bit
+    hi[h] = hi[h] | bit; hi[h + 16u64] = hi[h + 16u64] | bit
+}
+
+/// Call-free single-load 64-byte/iter 3-byte SlimTeddy scanner (`u8x32.swizzle` + `alignr`) for
+/// four exact needles (one dedicated bucket bit per needle, zero nibble collisions).
+/// Returns the first candidate start `s >= from` in `s_buf` matching a 3-byte window, or the
+/// first unchecked start when fewer than 34 bytes remain.
+@overflow(wrap)
+priv fn next_quad_teddy3_hit64(
+    s_buf: [u8], from: u64,
+    lo0: simd<u8, 32>, hi0: simd<u8, 32>,
+    lo1: simd<u8, 32>, hi1: simd<u8, 32>,
+    lo2: simd<u8, 32>, hi2: simd<u8, 32>,
+) -> u64 {
+    let n: u64 = s_buf.len()
+    if n < 32u64 || from > n - 32u64 { return from }
+    let m0f: simd<u8, 32> = std.simd.u8x32.splat(15u8); let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8)
+    let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8); let prev0: simd<u8, 32> = zero; let prev1: simd<u8, 32> = zero
+    let pos: u64 = from
+    if n >= 64u64 && pos <= n - 64u64 {
+        let limit64: u64 = n - 64u64
+        while pos <= limit64 {
+            let va: simd<u8, 32> = std.simd.u8x32.load(s_buf, pos)
+            let la: simd<u8, 32> = va & m0f; let ha: simd<u8, 32> = va >> sh4
+            let r0a: simd<u8, 32> = lo0.swizzle(la) & hi0.swizzle(ha)
+            let r1a: simd<u8, 32> = lo1.swizzle(la) & hi1.swizzle(ha)
+            let r2a: simd<u8, 32> = lo2.swizzle(la) & hi2.swizzle(ha)
+            let ca: simd<u8, 32> = r2a & std.simd.u8x32.alignr(prev1, r1a, 31u32) & std.simd.u8x32.alignr(prev0, r0a, 30u32)
+            let vb: simd<u8, 32> = std.simd.u8x32.load(s_buf, pos + 32u64)
+            let lb: simd<u8, 32> = vb & m0f; let hb: simd<u8, 32> = vb >> sh4
+            let r0b: simd<u8, 32> = lo0.swizzle(lb) & hi0.swizzle(hb)
+            let r1b: simd<u8, 32> = lo1.swizzle(lb) & hi1.swizzle(hb)
+            let r2b: simd<u8, 32> = lo2.swizzle(lb) & hi2.swizzle(hb)
+            let cb: simd<u8, 32> = r2b & std.simd.u8x32.alignr(r1a, r1b, 31u32) & std.simd.u8x32.alignr(r0a, r0b, 30u32)
+            if ((ca | cb) != zero).bitmask() != 0u32 {
+                let ma: u32 = (ca != zero).bitmask()
+                if ma != 0u32 { return pos + ma.to_u64().trailing_zeros() - 2u64 }
+                return pos + 32u64 + (cb != zero).bitmask().to_u64().trailing_zeros() - 2u64
+            }
+            prev0 = r0b; prev1 = r1b; pos += 64u64
+        }
+    }
+    if n - pos >= 32u64 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(s_buf, pos)
+        let l: simd<u8, 32> = v & m0f; let h: simd<u8, 32> = v >> sh4
+        let r0: simd<u8, 32> = lo0.swizzle(l) & hi0.swizzle(h)
+        let r1: simd<u8, 32> = lo1.swizzle(l) & hi1.swizzle(h)
+        let r2: simd<u8, 32> = lo2.swizzle(l) & hi2.swizzle(h)
+        let cc: simd<u8, 32> = r2 & std.simd.u8x32.alignr(prev1, r1, 31u32) & std.simd.u8x32.alignr(prev0, r0, 30u32)
+        let mc: u32 = (cc != zero).bitmask()
+        if mc != 0u32 { return pos + mc.to_u64().trailing_zeros() - 2u64 }
+        pos += 32u64
+    }
+    if pos > from { pos - 2u64 } else { from }
+}
+
+@overflow(wrap)
+priv fn drive_quad_teddy3<S: MatchSink>(data: [u8], plan: AltPlan, flags: MatchFlags, limit: Option<u64>, mut sink: S) -> bool {
+    let idx: [u64; 4] = [0u64; 4]; let k: u64 = 0u64
+    for i in 0u64..plan.needles.len() {
+        if plan.needles[i].len() > 0u64 { if k >= 4u64 { return false }; idx[k] = i; k += 1u64 }
+    }
+    if k != 4u64 || plan.min_len < 3u64 { return false }
+    if data.len() < plan.min_len { return true }
+    let h0: [u8] = plan.needles[idx[0]].view_of(); let h1: [u8] = plan.needles[idx[1]].view_of()
+    let h2: [u8] = plan.needles[idx[2]].view_of(); let h3: [u8] = plan.needles[idx[3]].view_of()
+    if h0.len() < plan.min_len || h1.len() < plan.min_len || h2.len() < plan.min_len || h3.len() < plan.min_len { return false }
+    let c: u64 = best_quad_trigram_col(h0, h1, h2, h3, plan.min_len)
+    let lo0a: [u8; 32] = [0u8; 32]; let hi0a: [u8; 32] = [0u8; 32]
+    let lo1a: [u8; 32] = [0u8; 32]; let hi1a: [u8; 32] = [0u8; 32]
+    let lo2a: [u8; 32] = [0u8; 32]; let hi2a: [u8; 32] = [0u8; 32]
+    for j in 0u64..4u64 {
+        let hj: [u8] = plan.needles[idx[j]].view_of(); let bit: u8 = (1u64 << j).to_u8()
+        quad_teddy_add(mut lo0a, mut hi0a, hj[c], bit)
+        quad_teddy_add(mut lo1a, mut hi1a, hj[c + 1u64], bit)
+        quad_teddy_add(mut lo2a, mut hi2a, hj[c + 2u64], bit)
+    }
+    let lo0: simd<u8, 32> = std.simd.u8x32.from_array(lo0a); let hi0: simd<u8, 32> = std.simd.u8x32.from_array(hi0a)
+    let lo1: simd<u8, 32> = std.simd.u8x32.from_array(lo1a); let hi1: simd<u8, 32> = std.simd.u8x32.from_array(hi1a)
+    let lo2: simd<u8, 32> = std.simd.u8x32.from_array(lo2a); let hi2: simd<u8, 32> = std.simd.u8x32.from_array(hi2a)
+    let starts: u64 = data.len() - plan.min_len + 1u64
+    let s_buf: [u8] = data[c..c + starts + 2u64]
+    let slot: [u8] = plan.slot.view_of()
+    if slot.len() < 256u64 { return true }
+    let p: u64 = 0u64
+    while p < starts {
+        let hit: u64 = if s_buf.len() - p >= 32u64 { next_quad_teddy3_hit64(s_buf, p, lo0, hi0, lo1, hi1, lo2, hi2) } else { p }
+        if hit >= starts { return true }
+        if s_buf.len() - hit < 34u64 {
+            match alt_scan_scalar(data, hit, starts, plan, slot, flags.word) {
+                .None => return true,
+                .Some(sm) => { p = sink.on_span(data, sm.start, sm.end, flags.spans, limit); continue },
+            }
+        }
+        if slot[data[hit].to_u64()] != 0u8 && (alt_at(data, hit, plan, slot, flags.word) is .Some(sm)) {
+            p = sink.on_span(data, sm.start, sm.end, flags.spans, limit)
+        } else { p = hit + 1u64 }
+    }
+    true
+}
+
+/// Word-boundary mode for [[SmallQuad]] shared-pair scanning.
+@derive(Copy)
+priv enum SmallQuad.WordMode { Any, Whole }
+
+/// Whether all four branches of `sq` share the same `(c0, c1)` byte pair.
+@inline(always)
+priv fn SmallQuad.same_pair(sq: SmallQuad) -> bool {
+    sq.a0 == sq.a1 && sq.a0 == sq.a2 && sq.a0 == sq.a3
+        && sq.b0 == sq.b1 && sq.b0 == sq.b2 && sq.b0 == sq.b3
+}
+
+/// Shared-pair fast path for [[alt_next_quad_exact]] when all four branches share `(c0, c1)`
+/// (such as `500|501|502|503`): reuses the 64-byte/iter [[next_pair_hit128]] scanner and checks
+/// the optional 3rd column before calling [[alt_at]], staying out of line so the 4-pair scanner is
+/// untouched.
+@inline(never)
+@overflow(wrap)
+priv fn alt_next_quad_same_pair(
+    data: [u8], from: u64, a: [u8], b: [u8], d: [u8], starts: u64,
+    sq: SmallQuad, plan: AltPlan, slot: [u8], word: SmallQuad.WordMode,
+) -> Option<Submatch> {
+    let check_word: bool = word is .Whole
+    let at: u64 = 0u64
+    while at < starts {
+        let hit: u64 = next_pair_hit128(a, b, at, sq.a0, sq.b0)
+        if hit >= starts { return .None }
+        if !sq.has_c2 || d[hit] == sq.d0 || d[hit] == sq.d1 || d[hit] == sq.d2 || d[hit] == sq.d3 {
+            if slot[data[from + hit].to_u64()] != 0u8 {
+                if alt_at(data, from + hit, plan, slot, check_word) is .Some(sm) { return .Some(sm) }
+            }
+        }
+        at = hit + 1u64
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn alt_next_quad_exact(data: [u8], from: u64, sq: SmallQuad, plan: AltPlan, word: bool) -> Option<Submatch> {
+    if plan.min_len < 2u64 || data.len() < plan.min_len || from > data.len() - plan.min_len { return .None }
+    if sq.c0 >= plan.min_len || sq.c1 >= plan.min_len || (sq.has_c2 && sq.c2 >= plan.min_len) { return .None }
+    let starts: u64 = data.len() - from - plan.min_len + 1u64
+    let slot: [u8] = plan.slot.view_of()
+    if slot.len() < 256u64 { return .None }
+    if !sq.rare_c0 && (plan.teddy is .Some(td)) {
+        return alt_next_teddy(data, from, td, plan, word)
+    }
+    let a: [u8] = data[from + sq.c0..from + sq.c0 + starts]
+    let b: [u8] = data[from + sq.c1..from + sq.c1 + starts]
+    let d: [u8] = if sq.has_c2 { data[from + sq.c2..from + sq.c2 + starts] } else { a }
+    if a.len() != starts || b.len() != starts || d.len() != starts { return .None }
+    if sq.same_pair() {
+        let wm: SmallQuad.WordMode = if word { .Whole } else { .Any }
+        return alt_next_quad_same_pair(data, from, a, b, d, starts, sq, plan, slot, wm)
+    }
+    let at: u64 = 0u64
+    let use_one: bool = sq.rare_c0 && starts >= 128u64
+    let fp: u64 = 0u64
+    while starts - at >= 32u64 {
+        let hit: u64 = if use_one {
+            next_quad1_hit128(a, at, sq)
+        } else {
+            next_quad2_hit64(a, b, d, at, sq)
+        }
+        if hit >= starts { return .None }
+        if starts - hit < 32u64 { return alt_scan_scalar(data, from + hit, from + starts, plan, slot, word) }
+        if slot[data[from + hit].to_u64()] != 0u8 {
+            if alt_at(data, from + hit, plan, slot, word) is .Some(sm) { return .Some(sm) }
+        }
+        if use_one {
+            fp += 1u64
+            if fp >= 4u64 && (hit >> 10u64) < fp { use_one = false }
+        }
+        at = hit + 1u64
+    }
+    alt_scan_scalar(data, from + at, from + starts, plan, slot, word)
+}
+
+@overflow(wrap)
+priv fn drive_small_quad<S: MatchSink>(data: [u8], sq: SmallQuad, plan: AltPlan, flags: MatchFlags, limit: Option<u64>, mut sink: S) {
+    if plan.min_len < 2u64 || flags.fold || budget_spent(limit) { return }
+    if !sq.rare_c0 {
+        if plan.min_len >= 3u64 && data.len() >= plan.min_len + 32u64 && drive_quad_teddy3(data, plan, flags, limit, mut sink) {
+            return
+        }
+        if plan.teddy is .Some(td) {
+            let p: u64 = 0u64
+            while p < data.len() {
+                match alt_next_teddy(data, p, td, plan, flags.word) {
+                    .None => return,
+                    .Some(sm) => p = sink.on_span(data, sm.start, sm.end, flags.spans, limit),
+                }
+            }
+            return
+        }
+    }
+    let p: u64 = 0u64
+    while p < data.len() {
+        match alt_next_quad_exact(data, p, sq, plan, flags.word) {
+            Option.None => return,
+            Option.Some(sm) => p = sink.on_span(data, sm.start, sm.end, flags.spans, limit),
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn alt_next_trip3_exact(data: [u8], from: u64, sp: SmallPair, plan: AltPlan, word: bool) -> Option<Submatch> {
+    if data.len < plan.min_len || from > data.len - plan.min_len { return .None }
+    let starts: u64 = data.len - from - plan.min_len + 1
+    let slot: [u8] = plan.slot.view_of()
+    let a: [u8] = data[from + sp.c0..from + sp.c0 + starts]
+    let b: [u8] = data[from + sp.c1..from + sp.c1 + starts]
+    let d: [u8] = data[from + sp.c2..from + sp.c2 + starts]
+    let at: u64 = 0
+    while starts - at >= 32 {
+        let hit: u64 = next_trip3_hit64(a, b, d, at, sp)
+        if hit >= starts { return .None }
+        if starts - hit < 32 { return alt_scan_scalar(data, from + hit, from + starts, plan, slot, word) }
+        if slot[data[from + hit].to_u64()] != 0 {
+            if alt_at(data, from + hit, plan, slot, word) is .Some(sm) { return .Some(sm) }
+        }
+        at = hit + 1
+    }
+    alt_scan_scalar(data, from + at, from + starts, plan, slot, word)
+}
+
+@overflow(wrap)
+priv fn alt_next_pair23(data: [u8], from: u64, sp: SmallPair, plan: AltPlan, word: bool) -> Option<Submatch> {
+    alt_next_pair(data, from, sp, plan, word, AltPairLaneSpec { a0: sp.a0, b0: sp.b0, a1: sp.a1, b1: sp.b1, a2: sp.a2, b2: sp.b2, a3: 0u8, b3: 0u8, fm0: sp.fm0, fm1: sp.fm1, nbranch: 3u8 })
+}
+
+@inline
+priv fn alt_next_small_pair(data: [u8], from: u64, sp: SmallPair, plan: AltPlan, word: bool) -> Option<Submatch> {
+    let folded: bool = sp.fm0 != 0u8 || sp.fm1 != 0u8
+    if !folded && sp.two {
+        alt_next_pair2_exact(data, from, sp, plan, word)
+    } else if !folded && sp.has_c2 {
+        alt_next_trip3_exact(data, from, sp, plan, word)
+    } else {
+        alt_next_pair23(data, from, sp, plan, word)
+    }
+}
+
+/// Scans from `at` for the next `common_pair` match in `data[from..]`, switching from
+/// 256B/iter rare-byte scanning to 64B/iter pair scanning once false positives exceed 1 per 2 KiB.
+@inline
+@overflow(wrap)
+priv fn common_pair_next(
+    data: [u8], from: u64, a: [u8], b: [u8], starts: u64, cp: AltCommonPair,
+    plan: AltPlan, slot: [u8], word: bool, mut at: u64, mut rare: bool, mut fp: u64, mut bailed: bool,
+) -> Option<Submatch> {
+    bailed = false
+    if rare {
+        while at < starts {
+            let hit: u64 = next_byte_hit256(a, at, cp.c1)
+            if hit >= starts { at = starts; return .None }
+            if b[hit] == cp.c2 {
+                if alt_at(data, from + hit, plan, slot, word) is .Some(sm) { return .Some(sm) }
+            }
+            fp += 1
+            at = hit + 1
+            if at < fp * 2048 { rare = false; break }
+        }
+    }
+    while at < starts {
+        let hit: u64 = next_pair_hit128(a, b, at, cp.c1, cp.c2)
+        if hit >= starts { at = starts; return .None }
+        if alt_at(data, from + hit, plan, slot, word) is .Some(sm) { return .Some(sm) }
+        fp += 1
+        at = hit + 1
+        if fp >= 32 && at < starts && at < fp * 1024 && ((plan.small_pair is .Some) || (plan.teddy is .Some)) {
+            bailed = true
+            return .None
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn alt_next_common_pair(data: [u8], from: u64, cp: AltCommonPair, plan: AltPlan, word: bool, mut mode: u8, mut fp: u64) -> Option<Submatch> {
+    if plan.min_len == 0 || data.len < plan.min_len || from > data.len - plan.min_len { return .None }
+    let starts: u64 = data.len - from - plan.min_len + 1
+    let slot: [u8] = plan.slot.view_of()
+    let a: [u8] = data[from + cp.k1..from + cp.k1 + starts]
+    let b: [u8] = data[from + cp.k2..from + cp.k2 + starts]
+    let at: u64 = 0
+    let rare: bool = cp.c1_rare && starts >= 256
+    let bailed: bool = false
+    let res: Option<Submatch> = common_pair_next(data, from, a, b, starts, cp, plan, slot, word, mut at, mut rare, mut fp, mut bailed)
+    if (res is .None) && bailed {
+        mode = 3u8; let m2: u8 = 3u8; let fp2: u64 = 0u64
+        return alt_next_dispatch(data, from + at, plan, word, mut m2, mut fp2)
+    }
+    res
+}
+
+@overflow(wrap)
+priv fn drive_common_pair<S: MatchSink>(data: [u8], cp: AltCommonPair, plan: AltPlan, flags: MatchFlags, limit: Option<u64>, mut sink: S) {
+    if plan.min_len == 0 || data.len < plan.min_len { return }
+    let starts: u64 = data.len - plan.min_len + 1; let slot: [u8] = plan.slot.view_of()
+    let a: [u8] = data[cp.k1..cp.k1 + starts]; let b: [u8] = data[cp.k2..cp.k2 + starts]
+    let at: u64 = 0; let rare: bool = cp.c1_rare && starts >= 256; let fp: u64 = 0; let bailed: bool = false
+    while at < starts {
+        match common_pair_next(data, 0, a, b, starts, cp, plan, slot, flags.word, mut at, mut rare, mut fp, mut bailed) {
+            .None => {
+                if bailed {
+                    let mode: u8 = 3u8; let fp2: u64 = 0u64
+                    while at < data.len {
+                        match alt_next_dispatch(data, at, plan, flags.word, mut mode, mut fp2) {
+                            .None => return,
+                            .Some(sm) => at = sink.on_span(data, sm.start, sm.end, flags.spans, limit),
+                        }
+                    }
+                }
+                return
+            },
+            .Some(sm) => at = sink.on_span(data, sm.start, sm.end, flags.spans, limit),
+        }
+    }
+}

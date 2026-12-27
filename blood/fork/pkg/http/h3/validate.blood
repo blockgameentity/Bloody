@@ -1,0 +1,482 @@
+/// RFC 9114 §4.1–§4.3 & RFC 9110 §5.5 HTTP/3 header and message semantics validation.
+namespace http.h3
+
+/// Validated metadata extracted from a request or response header section.
+@derive(Copy, Eq, Show)
+pub struct ValidatedHead {
+    /// HTTP status code for responses (`0` for requests/trailers).
+    pub status: u16 = 0u16,
+    /// Parsed `content-length` value when present.
+    pub content_length: Option<u64> = .None,
+    /// True when the response is an informational `1xx` status (not final).
+    pub is_informational: bool = false,
+}
+
+/// Which header section a regular field is being validated in.
+@derive(Copy, Eq, Show)
+priv enum FieldContext { Request, Response, Trailer }
+
+/// Returns `true` if `b` is a valid lowercase HTTP/3 header name character (tchar minus A-Z).
+@inline
+priv fn is_valid_h3_name_byte(b: u8) -> bool {
+    http.is_tchar(b) && !(b >= 65u8 && b <= 90u8)
+}
+
+/// Validates a regular HTTP/3 header field name (non-empty lowercase `tchar`).
+pub fn is_valid_header_name(name: [u8]) -> bool {
+    if name.len() == 0u64 { return false }
+    for b in name {
+        if !is_valid_h3_name_byte(b) { return false }
+    }
+    true
+}
+
+/// Validates an HTTP/3 header field value (RFC 9110 §5.5: no NUL/CR/LF, no leading/trailing OWS).
+pub fn is_valid_header_value(value: [u8]) -> bool {
+    let n = value.len()
+    if n == 0u64 { return true }
+    let first = value[0u64]
+    let last = value[n - 1u64]
+    if first == 32u8 || first == 9u8 || last == 32u8 || last == 9u8 {
+        return false
+    }
+    for b in value {
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return false
+        }
+        if b < 32u8 && b != 9u8 {
+            return false
+        }
+        if b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a 3-digit HTTP status code (`100..=599`, rejecting `101`).
+pub fn parse_status_code(value: [u8]) -> Option<u16> {
+    let .Some(code) = http.h2.parse_status_bytes(value) else { return .None }
+    if code == 101u16 { .None } else { .Some(code) }
+}
+
+/// Parses an ASCII decimal `content-length` value, failing on non-digits or overflow.
+priv fn parse_content_length(value: [u8]) -> u64 fails { Error } {
+    if value.len() == 0u64 {
+        fail Error.MessageError { detail: "empty content-length header" }
+    }
+    let acc: u64 = 0u64
+    for b in value {
+        if b < 48u8 || b > 57u8 {
+            fail Error.MessageError { detail: "invalid digit in content-length" }
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > (quic.MAX_VARINT - d) / 10u64 {
+            fail Error.MessageError { detail: "content-length overflow" }
+        }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+/// RFC 9110 §5.6.2 token: non-empty, every byte is a `tchar`.
+priv fn is_valid_method(value: str) -> bool {
+    let bytes: [u8] = value
+    let n = bytes.len()
+    n > 0u64 && http.token_end(bytes, 0u64, n) == n
+}
+
+/// RFC 3986 §3.1 scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+priv fn is_valid_scheme(value: str) -> bool {
+    let bytes: [u8] = value
+    if bytes.len() == 0u64 { return false }
+    let first = bytes[0u64]
+    if !((first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)) {
+        return false
+    }
+    for i in 1u64..bytes.len() {
+        let b = bytes[i]
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8 {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+/// RFC 9110 §5.5 visible ASCII (`0x21..=0x7e`) only.
+priv fn is_visible_ascii(value: str) -> bool {
+    let bytes: [u8] = value
+    for b in bytes {
+        if b < 33u8 || b > 126u8 { return false }
+    }
+    true
+}
+
+@inline
+priv fn is_http_scheme_value(scheme: str) -> bool {
+    std.text.eq_ignore_ascii_case(scheme, "http")
+        || std.text.eq_ignore_ascii_case(scheme, "https")
+}
+
+/// RFC 9114 §4.3.1 :path: visible ASCII, and for http/https non-empty starting with `/`
+/// or `*` only on OPTIONS.
+priv fn validate_path_value(path: str, is_http: bool, is_options: bool) fails { Error } {
+    if !is_visible_ascii(path) {
+        fail Error.MessageError { detail: "invalid :path value" }
+    }
+    let bytes: [u8] = path
+    if bytes.len() == 0u64 {
+        if is_http {
+            fail Error.MessageError { detail: "empty :path on http/https request" }
+        }
+        return
+    }
+    if bytes.len() == 1u64 && bytes[0u64] == 42u8 {
+        if is_http && !is_options {
+            fail Error.MessageError { detail: ":path '*' is only valid on OPTIONS" }
+        }
+        return
+    }
+    if is_http && bytes[0u64] != 47u8 {
+        fail Error.MessageError { detail: ":path must start with '/'" }
+    }
+}
+
+/// Validates an authority value as `host [ ":" port ]` (RFC 9110 §7.2) via `http.is_valid_host`.
+/// Non-http `:authority` on non-CONNECT requests may include RFC 3986 §3.2.1 userinfo
+/// validated via `http.is_valid_userinfo` (excluding `,` to match `http.is_valid_host`),
+/// while its host and optional port remain validated.
+priv fn validate_authority_value(value: str, strict_host: bool, require_port: bool, is_host_header: bool) fails { Error } {
+    let bytes: [u8] = value
+    let n: u64 = bytes.len()
+    if n == 0u64 { return }
+    if !strict_host {
+        let at_pos: u64 = std.bytes.find_byte(bytes, 0u64, n, 64u8)
+        let host_start: u64 = if at_pos < n {
+            if !http.is_valid_userinfo(bytes[0u64..at_pos]) {
+                fail .MessageError { detail: "invalid userinfo in :authority" }
+            }
+            let next: u64 = at_pos + 1u64
+            if next >= n {
+                fail .MessageError { detail: "invalid :authority value" }
+            }
+            if std.bytes.find_byte(bytes, next, n, 64u8) < n {
+                fail .MessageError { detail: "invalid userinfo in :authority" }
+            }
+            next
+        } else {
+            0u64
+        }
+        validate_host_port(bytes[host_start..n], false, false)?
+        return
+    }
+    if std.bytes.find_byte(bytes, 0u64, n, 64u8) < n {
+        if is_host_header {
+            fail .MessageError { detail: "deprecated userinfo ('@') forbidden in host header" }
+        }
+        fail .MessageError { detail: "deprecated userinfo ('@') forbidden in :authority" }
+    }
+    validate_host_port(bytes, require_port, is_host_header)?
+}
+
+/// Validates a non-empty `host [ ":" port ]` (RFC 9110 §7.2): a strict bracketed IPv6 literal or
+/// RFC 3986 `reg-name` (excluding `,`), optionally followed by `:port` in `1..=65535`.
+priv fn validate_host_port(bytes: [u8], require_port: bool, is_host_header: bool) fails { Error } {
+    if !http.is_valid_host(bytes) {
+        if is_host_header {
+            fail Error.MessageError { detail: "invalid host header value" }
+        }
+        fail Error.MessageError { detail: "invalid :authority value" }
+    }
+    if require_port {
+        let n: u64 = bytes.len()
+        let after_host: u64 = if bytes[0u64] == 91u8 {
+            std.bytes.find_byte(bytes, 1u64, n, 93u8) + 1u64
+        } else {
+            std.bytes.find_byte(bytes, 0u64, n, 58u8)
+        }
+        if after_host >= n || bytes[after_host] != 58u8 {
+            fail Error.MessageError { detail: "CONNECT :authority requires explicit :port" }
+        }
+    }
+}
+
+/// Checks connection-specific headers forbidden in HTTP/3 (RFC 9114 §4.2).
+priv fn validate_regular_header(name: str, value: str, ctx: FieldContext, mut cl: Option<u64>) fails { Error } {
+    if !is_valid_header_name(name) {
+        fail Error.MessageError { detail: "invalid HTTP/3 header name" }
+    }
+    if !is_valid_header_value(value) {
+        fail Error.MessageError { detail: "invalid HTTP/3 header value" }
+    }
+    let nlen = name.len()
+    let is_te = nlen == 2u64 && std.bytes.eq(name, "te")
+    let is_host = nlen == 4u64 && std.bytes.eq(name, "host")
+    let is_cl = nlen == 14u64 && std.bytes.eq(name, "content-length")
+    if ctx is .Trailer {
+        if http.is_forbidden_trailer(name) {
+            fail Error.MessageError { detail: "forbidden header in trailers" }
+        }
+    }
+    if is_te {
+        if ctx is .Response {
+            fail Error.MessageError { detail: "HTTP/3 'te' header forbidden in responses" }
+        }
+        if !std.text.eq_ignore_ascii_case(value, "trailers") {
+            fail Error.MessageError { detail: "HTTP/3 'te' header may only have value 'trailers'" }
+        }
+        return
+    }
+    if is_host && !is_visible_ascii(value) {
+        fail Error.MessageError { detail: "invalid host header value" }
+    }
+    if (nlen == 10u64 && std.bytes.eq(name, "connection"))
+        || (nlen == 10u64 && std.bytes.eq(name, "keep-alive"))
+        || (nlen == 16u64 && std.bytes.eq(name, "proxy-connection"))
+        || (nlen == 17u64 && std.bytes.eq(name, "transfer-encoding"))
+        || (nlen == 7u64 && std.bytes.eq(name, "upgrade"))
+    {
+        fail Error.MessageError { detail: "connection-specific header forbidden in HTTP/3" }
+    }
+    if is_cl {
+        let parsed = parse_content_length(value)?
+        if cl is .Some(prev) && prev != parsed {
+            fail Error.MessageError { detail: "conflicting duplicate content-length headers" }
+        }
+        cl = .Some(parsed)
+    }
+}
+
+/// Validates an HTTP/3 request header section per RFC 9114 §4.3.1.
+pub fn validate_request_headers(headers: Vec<Header>, allow_extended_connect: bool) -> ValidatedHead fails { Error } {
+    let seen_regular = false
+    let has_method = false
+    let is_connect = false
+    let is_options = false
+    let has_scheme = false
+    let is_http_scheme = false
+    let has_authority = false
+    let authority_val = ""
+    let has_host = false
+    let host_val = ""
+    let has_path = false
+    let path_val = ""
+    let has_protocol = false
+    let cl: Option<u64> = .None
+
+    for h in headers {
+        let nb = h.name
+        let vb = h.value
+        if nb.len() > 0u64 && nb.byte(0u64) == 58u8 {
+            if seen_regular {
+                fail Error.MessageError { detail: "pseudo-header appears after regular header" }
+            }
+            if !is_valid_header_value(vb) {
+                fail Error.MessageError { detail: "invalid pseudo-header value" }
+            }
+            if std.bytes.eq(nb, ":method") {
+                if has_method || !is_valid_method(vb) {
+                    fail Error.MessageError { detail: "duplicate or invalid :method pseudo-header" }
+                }
+                has_method = true
+                is_connect = std.bytes.eq(vb, "CONNECT")
+                is_options = std.bytes.eq(vb, "OPTIONS")
+            } else if std.bytes.eq(nb, ":scheme") {
+                if has_scheme || !is_valid_scheme(vb) {
+                    fail Error.MessageError { detail: "duplicate or invalid :scheme pseudo-header" }
+                }
+                has_scheme = true
+                is_http_scheme = is_http_scheme_value(vb)
+            } else if std.bytes.eq(nb, ":authority") {
+                if has_authority {
+                    fail Error.MessageError { detail: "duplicate :authority pseudo-header" }
+                }
+                has_authority = true
+                authority_val = vb.clone()
+            } else if std.bytes.eq(nb, ":path") {
+                if has_path {
+                    fail Error.MessageError { detail: "duplicate :path pseudo-header" }
+                }
+                has_path = true
+                path_val = vb.clone()
+            } else if std.bytes.eq(nb, ":protocol") {
+                if !allow_extended_connect || has_protocol || !is_valid_method(vb) {
+                    fail Error.MessageError { detail: "invalid or unsupported :protocol pseudo-header" }
+                }
+                has_protocol = true
+            } else {
+                fail Error.MessageError { detail: "unknown request pseudo-header" }
+            }
+        } else {
+            seen_regular = true
+            validate_regular_header(nb, vb, FieldContext.Request, mut cl)?
+            if nb.len() == 4u64 && std.bytes.eq(nb, "host") {
+                if has_host {
+                    fail Error.MessageError { detail: "duplicate host header" }
+                }
+                has_host = true
+                host_val = vb.clone()
+            }
+        }
+    }
+
+    if !has_method {
+        fail Error.MessageError { detail: "missing :method pseudo-header" }
+    }
+    if has_authority {
+        if is_http_scheme && authority_val.len() == 0u64 {
+            fail Error.MessageError { detail: "empty :authority on http/https request" }
+        }
+        validate_authority_value(authority_val, is_http_scheme || is_connect, is_connect && !has_protocol, false)?
+    }
+    if has_host {
+        if is_http_scheme && host_val.len() == 0u64 {
+            fail Error.MessageError { detail: "empty host header on http/https request" }
+        }
+        validate_authority_value(host_val, true, false, true)?
+    }
+    if is_http_scheme && !has_authority && !has_host {
+        fail Error.MessageError { detail: "http/https request requires :authority or host header" }
+    }
+    if has_authority && has_host && !std.text.eq_ignore_ascii_case(authority_val, host_val) {
+        fail Error.MessageError { detail: "conflicting :authority and host headers" }
+    }
+    if is_connect && (!has_authority || authority_val.len() == 0u64) {
+        fail Error.MessageError { detail: "CONNECT requires non-empty :authority" }
+    }
+    if is_connect && !has_protocol {
+        if has_scheme || has_path {
+            fail Error.MessageError { detail: "CONNECT request must include :authority and omit :scheme and :path" }
+        }
+    } else {
+        if has_protocol && !is_connect {
+            fail Error.MessageError { detail: ":protocol is only valid on CONNECT requests" }
+        }
+        if !has_scheme || !has_path {
+            fail Error.MessageError { detail: "request missing required :scheme or :path pseudo-header" }
+        }
+        validate_path_value(path_val, is_http_scheme, is_options)?
+    }
+    ValidatedHead { status: 0u16, content_length: cl, is_informational: false }
+}
+
+/// RFC 9110 §8.6 content-length rules for informational, 204, and 205 responses.
+priv fn validate_response_content_length(status: u16, cl: Option<u64>) fails { Error } {
+    if status < 200u16 || status == 204u16 {
+        if cl is .Some { .. } {
+            fail Error.MessageError { detail: "content-length forbidden for 1xx and 204 responses" }
+        }
+    } else if status == 205u16 {
+        if cl is .Some(n) && n != 0u64 {
+            fail Error.MessageError { detail: "non-zero content-length forbidden for 205 response" }
+        }
+    }
+}
+
+/// Validates an HTTP/3 response header section per RFC 9114 §4.3.2.
+pub fn validate_response_headers(headers: Vec<Header>) -> ValidatedHead fails { Error } {
+    let seen_regular = false
+    let status: u16 = 0u16
+    let cl: Option<u64> = .None
+
+    for h in headers {
+        let nb = h.name
+        let vb = h.value
+        if nb.len() > 0u64 && nb.byte(0u64) == 58u8 {
+            if seen_regular {
+                fail Error.MessageError { detail: "pseudo-header appears after regular header in response" }
+            }
+            if !std.bytes.eq(nb, ":status") || status != 0u16 {
+                fail Error.MessageError { detail: "invalid or duplicate response pseudo-header" }
+            }
+            let .Some(code) = parse_status_code(vb) else {
+                fail Error.MessageError { detail: "invalid :status code" }
+            }
+            status = code
+        } else {
+            seen_regular = true
+            validate_regular_header(nb, vb, FieldContext.Response, mut cl)?
+        }
+    }
+
+    if status == 0u16 {
+        fail Error.MessageError { detail: "missing :status pseudo-header in response" }
+    }
+    validate_response_content_length(status, cl)?
+    let is_info = status >= 100u16 && status < 200u16
+    ValidatedHead { status, content_length: cl, is_informational: is_info }
+}
+
+/// Validates request parts directly without allocating a temporary `Vec<Header>`.
+priv fn validate_request_parts(target: RequestTarget, extra: Vec<Header>) fails { Error } {
+    if !is_valid_method(target.method) {
+        fail Error.MessageError { detail: "invalid or empty :method" }
+    }
+    let is_connect = std.bytes.eq(target.method, "CONNECT")
+    let is_options = std.bytes.eq(target.method, "OPTIONS")
+    let is_http = false
+    if is_connect {
+        if target.authority.len() == 0u64 {
+            fail Error.MessageError { detail: "CONNECT requires non-empty :authority" }
+        }
+        validate_authority_value(target.authority, true, true, false)?
+    } else {
+        if !is_valid_scheme(target.scheme) {
+            fail Error.MessageError { detail: "invalid or empty :scheme" }
+        }
+        is_http = is_http_scheme_value(target.scheme)
+        validate_path_value(target.path, is_http, is_options)?
+        validate_authority_value(target.authority, is_http, false, false)?
+    }
+    let cl: Option<u64> = .None
+    let has_host = false
+    let host_val = ""
+    for h in extra {
+        validate_regular_header(h.name, h.value, FieldContext.Request, mut cl)?
+        if h.name.len() == 4u64 && std.bytes.eq(h.name, "host") {
+            if has_host {
+                fail Error.MessageError { detail: "duplicate host header" }
+            }
+            if is_http && h.value.len() == 0u64 {
+                fail Error.MessageError { detail: "empty host header on http/https request" }
+            }
+            validate_authority_value(h.value, true, false, true)?
+            has_host = true
+            host_val = h.value.clone()
+        }
+    }
+    if is_http && target.authority.len() == 0u64 && !has_host {
+        fail Error.MessageError { detail: "http/https request requires :authority or host header" }
+    }
+    if has_host && target.authority.len() > 0u64
+        && !std.text.eq_ignore_ascii_case(target.authority, host_val) {
+        fail Error.MessageError { detail: "conflicting :authority and host headers" }
+    }
+}
+
+/// Validates response parts directly without allocating a temporary `Vec<Header>`.
+priv fn validate_response_parts(status: u16, extra: Vec<Header>) fails { Error } {
+    if status < 100u16 || status > 599u16 || status == 101u16 {
+        fail Error.MessageError { detail: "invalid HTTP/3 :status code" }
+    }
+    let cl: Option<u64> = .None
+    for h in extra {
+        validate_regular_header(h.name, h.value, FieldContext.Response, mut cl)?
+    }
+    validate_response_content_length(status, cl)?
+}
+
+/// Validates an HTTP/3 trailer section (no pseudo-headers allowed, RFC 9114 §4.1).
+pub fn validate_trailers(headers: Vec<Header>) fails { Error } {
+    let cl: Option<u64> = .None
+    for h in headers {
+        let nb = h.name
+        let vb = h.value
+        if nb.len() > 0u64 && nb.byte(0u64) == 58u8 {
+            fail Error.MessageError { detail: "pseudo-header forbidden in trailers" }
+        }
+        validate_regular_header(nb, vb, FieldContext.Trailer, mut cl)?
+    }
+}

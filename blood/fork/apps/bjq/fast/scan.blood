@@ -1,0 +1,999 @@
+namespace bjq;
+
+/// How deep bjq's byte-level fast paths follow containers before handing the document to the
+/// general parser. Those paths scan recursively, so they stop where they always have; a document
+/// nested past this still parses, through the general reader up to `MAX_DOCUMENT_DEPTH`.
+pub const MAX_FAST_DEPTH: u64 = 128u64;
+
+/// Register-only state threaded through a single validating object walk (zero heap allocations).
+@derive(Copy)
+priv struct WalkState {
+    present: u64,
+    plain: u64,
+    clean: bool,
+    dup_ok: bool,
+}
+
+priv const DUP_SMALL_CAP: u64 = 32u64;
+priv const DUP_STRIDE: u64 = 128u64;
+priv const DUP_INIT_LEVELS: u64 = 8u64;
+priv const DUP_ESC_BIT: u64 = 0x8000_0000_0000_0000u64;
+priv const DUP_END_MASK: u64 = 0x7fff_ffff_ffff_ffffu64;
+
+@inline(always)
+@overflow(wrap)
+priv fn stop_at_32(bytes: [u8], from: u64) -> u64 {
+    let n: u64 = bytes.len
+    if n >= 32u64 && from <= n - 32u64 {
+        let x: simd<u8, 32> = std.simd.u8x32.load(bytes, from)
+        let m: u32 = ((std.simd.u8x32.wrapping_sub(x, std.simd.u8x32.splat(32u8)) >= std.simd.u8x32.splat(96u8))
+            | (x == std.simd.u8x32.splat(34u8)) | (x == std.simd.u8x32.splat(92u8))).bitmask()
+        if m != 0u32 { return from + m.trailing_zeros().to_u64() }
+        return std.json.stop_at(bytes, from + 32u64)
+    }
+    std.json.stop_at(bytes, from)
+}
+
+@overflow(wrap)
+priv fn count_nl_fast(data: [u8]) -> u64 {
+    let n: u64 = data.len; let i: u64 = 0u64; let total: u64 = 0u64
+    let nl: simd<u8, 32> = std.simd.u8x32.splat('\n')
+    while i + 32u64 <= n {
+        total += (std.simd.u8x32.load(data, i) == nl).bitmask().popcount().to_u64(); i += 32u64
+    }
+    while i < n { if data[i] == '\n' { total += 1u64 }; i += 1u64 }
+    total
+}
+
+@inline @overflow(wrap)
+priv fn spare_push_i64(mut w: std.bytes.SpareWriter, v: i64) {
+    let tmp: [u8; 24] = [0u8; 24]; let p: u64 = 24u64; let neg: bool = v < 0i64
+    let u: u64 = if neg { 0u64 - v.to_u64() } else { v.to_u64() }
+    while u >= 100u64 { let r: u64 = u % 100u64; u = u / 100u64; p -= 2u64; tmp[p] = '0' + (r / 10u64).to_u8(); tmp[p + 1u64] = '0' + (r % 10u64).to_u8() }
+    if u >= 10u64 { p -= 2u64; tmp[p] = '0' + (u / 10u64).to_u8(); tmp[p + 1u64] = '0' + (u % 10u64).to_u8() } else { p -= 1u64; tmp[p] = '0' + u.to_u8() }
+    if neg { p -= 1u64; tmp[p] = '-' }; w.push_bytes(tmp[p..24u64])
+}
+
+@overflow(wrap)
+priv fn push_json_quoted_canonical(mut out: std.bytes.Bytes, data: [u8], start: u64, end: u64) {
+    out.reserve(end - start + 8u64); out.push_byte('"'); let i: u64 = start
+    while i < end {
+        let hit: u64 = std.bytes.find_byte2(data, i, end, '"', '\\')
+        if hit > i { out.push_bytes(data[i..hit]) }; if hit >= end { break }
+        out.push_byte('\\'); out.push_byte(data[hit]); i = hit + 1u64
+    }
+    out.push_byte('"')
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn skip_ws_fast(data: [u8], i: u64) -> u64 {
+    if i < data.len && data[i] > 32u8 { i } else { skip_json_space(data, i) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn skip_str_fast(data: [u8], at: u64, mut has_esc: bool) -> Option<u64> {
+    let stop: u64 = stop_at_32(data, at + 1u64)
+    if stop < data.len && data[stop] == '"' { return .Some(stop + 1u64) }
+    skip_str_info(data, at, mut has_esc)
+}
+
+@inline(always)
+priv fn push_str_span(mut out: std.bytes.Bytes, data: [u8], start: u64, end: u64, esc: bool, raw: bool) {
+    if raw {
+        if !esc { out.push_bytes(data[start + 1u64..end - 1u64]) } else { push_unescaped_json_str_span(mut out, data, start, end) }
+    } else if !esc || json_str_span_canonical(data, start, end) {
+        out.push_bytes(data[start..end])
+    } else {
+        push_canonical_json_str_span(mut out, data, start, end)
+    }
+}
+
+/// Reusable duplicate-key checker for zero-DOM JSON walks: zero allocation and zero `Vec.push`
+/// growth checks per object for `<= 16` keys via a single per-depth flat table (`DUP_STRIDE`
+/// `u64`s per depth: `[count, bloom, h[0..16], ks[0..16], ke_esc[0..16], ...]`, so each insert
+/// performs one `slice_mut` COW check instead of five), and an epoch-stamped open-addressing hash
+/// table for wide objects. Returns `false` on any duplicate or simultaneous nested `> 16`-key
+/// objects so callers fall back cleanly.
+priv struct DupScratch {
+    small: Vec<u64>,
+    hashes: Vec<u64>,
+    starts: Vec<u64>,
+    ends: Vec<u64>,
+    escaped: Vec<bool>,
+    ht_base: u64,
+    ht_depth: Option<u64>,
+    ht_epoch: u64,
+    /// Packed `(epoch << 32) | key_idx` open-addressing table (1 cache line read per probe).
+    ht: Vec<u64>,
+}
+
+priv fn make_dup_scratch() -> DupScratch {
+    DupScratch {
+        small: Vec.new(),
+        hashes: Vec.new(),
+        starts: Vec.new(),
+        ends: Vec.new(),
+        escaped: Vec.new(),
+        ht_base: 0u64,
+        ht_depth: .None,
+        ht_epoch: 0u64,
+        ht: Vec.new(),
+    }
+}
+
+@cold
+priv fn dup_clear_wide(mut d: DupScratch) {
+    d.hashes.truncate(0u64)
+    d.starts.truncate(0u64)
+    d.ends.truncate(0u64)
+    d.escaped.truncate(0u64)
+}
+
+@inline(always)
+priv fn dup_reset(mut d: DupScratch) {
+    if d.hashes.len() != 0u64 { dup_clear_wide(mut d) }
+    d.ht_depth = .None
+}
+
+@cold
+priv fn dup_ensure_level(mut d: DupScratch, depth: u64) {
+    let old_cap: u64 = d.small.len() >> 7u64
+    let new_cap: u64 = if old_cap == 0u64 { DUP_INIT_LEVELS } else if old_cap < 32u64 { 32u64 } else { MAX_FAST_DEPTH + 1u64 }
+    if new_cap <= depth { new_cap = MAX_FAST_DEPTH + 1u64 }
+    let add_words: u64 = (new_cap - old_cap) * DUP_STRIDE
+    d.small.reserve(add_words)
+    for _ in 0u64..add_words {
+        d.small.push(0u64)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dup_push_obj(mut d: DupScratch, depth: u64) {
+    let row: u64 = depth << 7u64
+    if row + DUP_STRIDE > d.small.len() { dup_ensure_level(mut d, depth) }
+    let sm: [u64] = std.buf.slice_mut<u64>(mut d.small.items, row, row + 3u64)
+    sm[0u64] = 0u64
+    sm[1u64] = 0u64
+    sm[2u64] = 0u64
+}
+
+@cold
+priv fn dup_pop_ht(mut d: DupScratch) {
+    let base: u64 = d.ht_base
+    d.hashes.truncate(base)
+    d.starts.truncate(base)
+    d.ends.truncate(base)
+    d.escaped.truncate(base)
+    d.ht_depth = .None
+}
+
+@inline(always)
+priv fn dup_pop_obj(mut d: DupScratch, depth: u64) {
+    if d.ht_depth == .Some(depth) { dup_pop_ht(mut d) }
+}
+
+@inline(always)
+priv fn dup_depth0_count(d: DupScratch) -> u64 {
+    if d.ht_depth == .Some(0u64) { d.starts.len() } else { d.small[0u64] }
+}
+
+@inline(always)
+priv fn dup_depth0_start(d: DupScratch, idx: u64) -> u64 {
+    if d.ht_depth == .Some(0u64) { d.starts[idx] } else { d.small[35u64 + idx] }
+}
+
+@inline(always)
+priv fn dup_depth0_end(d: DupScratch, idx: u64) -> u64 {
+    if d.ht_depth == .Some(0u64) { d.ends[idx] } else { d.small[67u64 + idx] & DUP_END_MASK }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dup_bloom_mask(h: u64) -> u64 {
+    (1u64 << (h & 63u64)) | (1u64 << ((h >> 6u64) & 63u64))
+}
+
+@cold
+@overflow(wrap)
+priv fn hash_key_long(data: [u8], ks: u64, ke: u64) -> u64 {
+    let klen: u64 = ke - ks
+    if klen == 0u64 { return 0x517cc1b7_27220a95u64 }
+    let seed: u64 = klen * 0x9e3779b9_7f4a7c15u64
+    if klen <= 8u64 {
+        let w: u64 = 0u64
+        for k in 0..klen {
+            w = w | (data[ks + k].to_u64() << (k << 3u64))
+        }
+        let h: u64 = (w ^ seed) * 0xbf58476d_1ce4e5b9u64
+        return h ^ (h >> 27u64)
+    }
+    if klen <= 16u64 {
+        let w0: u64 = std.bytes.load_u64_le(data, ks)
+        let w1: u64 = std.bytes.load_u64_le(data, ke - 8u64)
+        let h: u64 = ((w0 ^ seed) * 0xbf58476d_1ce4e5b9u64) ^ (w1 * 0x94d049bb_133111ebu64)
+        return h ^ (h >> 27u64)
+    }
+    let h: u64 = seed ^ 0x94d049bb_133111ebu64
+    let i: u64 = ks
+    while i + 8u64 <= ke {
+        h = (h ^ std.bytes.load_u64_le(data, i)) * 0xbf58476d_1ce4e5b9u64
+        i += 8u64
+    }
+    while i < ke {
+        h = (h ^ data[i].to_u64()) * 0x94d049bb_133111ebu64
+        i += 1u64
+    }
+    h ^ (h >> 27u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_key_bytes(data: [u8], ks: u64, ke: u64) -> u64 {
+    let klen: u64 = ke - ks
+    if klen > 0u64 && klen <= 8u64 && data.len >= 8u64 && ks <= data.len - 8u64 {
+        let mask: u64 = 0xffff_ffff_ffff_ffffu64 >> ((8u64 - klen) << 3u64)
+        let w: u64 = std.bytes.load_u64_le(data, ks) & mask
+        let h: u64 = (w ^ (klen * 0x9e3779b9_7f4a7c15u64)) * 0xbf58476d_1ce4e5b9u64
+        return h ^ (h >> 27u64)
+    }
+    hash_key_long(data, ks, ke)
+}
+
+@inline
+@overflow(wrap)
+priv fn slice_eq(data: [u8], a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    let n: u64 = a1 - a0
+    if n != b1 - b0 { return false }
+    if n <= 8u64 && data.len >= 8u64 && a0 <= data.len - 8u64 && b0 <= data.len - 8u64 {
+        let mask: u64 = if n == 8u64 { 0xffff_ffff_ffff_ffffu64 } else if n == 0u64 { 0u64 } else { (1u64 << (n << 3u64)) - 1u64 }
+        return ((std.bytes.load_u64_le(data, a0) ^ std.bytes.load_u64_le(data, b0)) & mask) == 0u64
+    }
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        if std.bytes.load_u64_le(data, a0 + i) != std.bytes.load_u64_le(data, b0 + i) { return false }
+        i += 8u64
+    }
+    while i < n {
+        if data[a0 + i] != data[b0 + i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn cmp_raw_slices(data: [u8], a0: u64, a1: u64, b0: u64, b1: u64) -> std.Ordering {
+    let la: u64 = a1 - a0
+    let lb: u64 = b1 - b0
+    let n: u64 = if la < lb { la } else { lb }
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let wa: u64 = std.bytes.load_u64_le(data, a0 + i)
+        let wb: u64 = std.bytes.load_u64_le(data, b0 + i)
+        if wa != wb {
+            let diff: u64 = (wa ^ wb).trailing_zeros() >> 3u64
+            let ca: u8 = data[a0 + i + diff]
+            let cb: u8 = data[b0 + i + diff]
+            return if ca < cb { std.Ordering.Less } else { std.Ordering.Greater }
+        }
+        i += 8u64
+    }
+    while i < n {
+        let ca: u8 = data[a0 + i]
+        let cb: u8 = data[b0 + i]
+        if ca != cb { return if ca < cb { std.Ordering.Less } else { std.Ordering.Greater } }
+        i += 1u64
+    }
+    la.cmp(lb)
+}
+
+@overflow(wrap)
+priv fn dup_ht_rehash(mut d: DupScratch, base: u64, end_idx: u64, new_cap: u64) -> bool {
+    if d.ht_epoch >= 0xffff_fffeu64 { return false }
+    let old_cap: u64 = d.ht.len()
+    if new_cap > old_cap {
+        d.ht.reserve(new_cap - old_cap)
+        for _ in old_cap..new_cap { d.ht.push(0u64) }
+    }
+    let mask: u64 = d.ht.len() - 1u64
+    d.ht_epoch += 1u64
+    let ep_hi: u64 = d.ht_epoch << 32u64
+    let idx: u64 = base
+    while idx < end_idx {
+        let slot: u64 = d.hashes[idx] & mask
+        while (d.ht[slot] & 0xffff_ffff_0000_0000u64) == ep_hi { slot = (slot + 1u64) & mask }
+        d.ht.items.set(slot, ep_hi | idx)
+        idx += 1u64
+    }
+    true
+}
+
+@cold
+@overflow(wrap)
+priv fn dup_small_check_plain(data: [u8], d: DupScratch, row: u64, count: u64, h: u64, ks: u64, ke: u64) -> bool {
+    let j: u64 = 0u64
+    while j < count {
+        if d.small[row + 3u64 + j] == h {
+            let s0: u64 = d.small[row + 35u64 + j]
+            let raw_e: u64 = d.small[row + 67u64 + j]
+            let s1: u64 = raw_e & DUP_END_MASK
+            let eq: bool = if (raw_e & DUP_ESC_BIT) == 0u64 {
+                slice_eq(data, s0, s1, ks, ke)
+            } else {
+                escaped_body_eq_raw(data, s0, s1, ks, ke)
+            }
+            if eq { return false }
+        }
+        j += 1u64
+    }
+    true
+}
+
+@cold
+@overflow(wrap)
+priv fn dup_promote_ht(mut d: DupScratch, depth: u64) -> Option<u64> {
+    if d.ht_depth is .Some { return .None }
+    let base: u64 = d.hashes.len()
+    if base + DUP_SMALL_CAP >= 0xffff_ffffu64 { return .None }
+    let row: u64 = depth << 7u64
+    d.ht_base = base
+    d.hashes.reserve(DUP_SMALL_CAP)
+    d.starts.reserve(DUP_SMALL_CAP)
+    d.ends.reserve(DUP_SMALL_CAP)
+    d.escaped.reserve(DUP_SMALL_CAP)
+    for j in 0u64..DUP_SMALL_CAP {
+        let raw_e: u64 = d.small[row + 67u64 + j]
+        d.hashes.push(d.small[row + 3u64 + j])
+        d.starts.push(d.small[row + 35u64 + j])
+        d.ends.push(raw_e & DUP_END_MASK)
+        d.escaped.push((raw_e & DUP_ESC_BIT) != 0u64)
+    }
+    d.ht_depth = .Some(depth)
+    let cap: u64 = if d.ht.len() >= 256u64 { d.ht.len() } else { 256u64 }
+    if !dup_ht_rehash(mut d, base, base + DUP_SMALL_CAP, cap) { return .None }
+    .Some(base)
+}
+
+@cold
+@overflow(wrap)
+priv fn dup_add_ht(mut d: DupScratch, depth: u64, data: [u8], ks: u64, ke: u64, h: u64, escaped: bool, buf: [u8], dlen: u64) -> bool {
+    let base: u64 = if d.ht_depth == .Some(depth) {
+        d.ht_base
+    } else {
+        match dup_promote_ht(mut d, depth) {
+            .Some(b) => b,
+            .None => return false,
+        }
+    }
+    let cur: u64 = d.hashes.len()
+    if cur >= 0xffff_ffffu64 { return false }
+    let count: u64 = cur - base
+    let ht_len: u64 = d.ht.len()
+    if (count + 1u64) * 2u64 > ht_len {
+        let grow: u64 = if ht_len < 65536u64 { ht_len * 4u64 } else { ht_len * 2u64 }
+        if !dup_ht_rehash(mut d, base, cur, grow) { return false }
+    }
+    let mask: u64 = d.ht.len() - 1u64
+    let ep_hi: u64 = d.ht_epoch << 32u64
+    let slot: u64 = h & mask
+    loop {
+        let entry: u64 = d.ht[slot]
+        if (entry & 0xffff_ffff_0000_0000u64) != ep_hi { break }
+        let idx: u64 = entry & 0xffff_ffffu64
+        if d.hashes[idx] == h && (if escaped { dup_existing_eq_buf(data, d, idx, buf, dlen) } else { dup_existing_eq_plain(data, d, idx, ks, ke) }) {
+            return false
+        }
+        slot = (slot + 1u64) & mask
+    }
+    d.ht.items.set(slot, ep_hi | cur)
+    d.hashes.push(h)
+    d.starts.push(ks)
+    d.ends.push(ke)
+    d.escaped.push(escaped)
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dup_add(mut d: DupScratch, depth: u64, data: [u8], ks: u64, ke: u64) -> bool {
+    let row: u64 = depth << 7u64
+    let count: u64 = d.small[row]
+    let h: u64 = hash_key_bytes(data, ks, ke)
+    if count < DUP_SMALL_CAP {
+        let b0: u64 = d.small[row + 1u64]
+        let b1: u64 = d.small[row + 2u64]
+        let m0: u64 = dup_bloom_mask(h)
+        let m1: u64 = dup_bloom_mask(h >> 12u64)
+        if (b0 & m0) == m0 && (b1 & m1) == m1 {
+            if !dup_small_check_plain(data, d, row, count, h, ks, ke) { return false }
+        }
+        let sm: [u64] = std.buf.slice_mut<u64>(mut d.small.items, row, row + 99u64)
+        sm[0u64] = count + 1u64
+        sm[1u64] = b0 | m0
+        sm[2u64] = b1 | m1
+        sm[3u64 + count] = h
+        sm[35u64 + count] = ks
+        sm[67u64 + count] = ke
+        return true
+    }
+    dup_add_ht(mut d, depth, data, ks, ke, h, false, [], 0u64)
+}
+
+/// Hash/compare helpers for escaped object keys stored by the identity fast paths.
+priv fn dup_existing_eq_plain(data: [u8], d: DupScratch, idx: u64, ks: u64, ke: u64) -> bool {
+    if !d.escaped[idx] { return slice_eq(data, d.starts[idx], d.ends[idx], ks, ke) }
+    escaped_body_eq_raw(data, d.starts[idx], d.ends[idx], ks, ke)
+}
+
+priv fn decode_body_into_buf(data: [u8], start: u64, end: u64, mut dst: [u8], cap: u64) -> Option<u64> {
+    let n: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let c: u8 = data[i]
+        if c == '\\' {
+            let .Some(esc) = std.json.decode_escape_at(data[0..end], i, .Reject) else { return .None }
+            let tmp: [u8; 4] = [0u8; 4]
+            let len: u64 = std.bytes.encode_utf8_at(mut tmp, 0u64, esc.cp) ?? 0u64
+            if n + len > cap { return .None }
+            for k in 0..len { dst[n + k] = tmp[k] }
+            n = n + len
+            i = esc.next
+        } else {
+            if n >= cap { return .None }
+            dst[n] = c
+            n += 1u64
+            i += 1u64
+        }
+    }
+    Option.Some(n)
+}
+
+priv fn dup_span_eq_buf(data: [u8], s0: u64, s1: u64, is_esc: bool, buf: [u8], dlen: u64) -> bool {
+    if !is_esc {
+        if s1 - s0 != dlen { return false }
+        let i: u64 = 0u64
+        while i < dlen {
+            if data[s0 + i] != buf[i] { return false }
+            i += 1u64
+        }
+        return true
+    }
+    let other: [u8; 256] = [0u8; 256]
+    let .Some(olen) = decode_body_into_buf(data, s0, s1, mut other, 256u64) else { return true }
+    if olen != dlen { return false }
+    for k in 0..dlen { if other[k] != buf[k] { return false } }
+    true
+}
+
+priv fn dup_existing_eq_buf(data: [u8], d: DupScratch, idx: u64, buf: [u8], dlen: u64) -> bool {
+    dup_span_eq_buf(data, d.starts[idx], d.ends[idx], d.escaped[idx], buf, dlen)
+}
+
+@cold
+@overflow(wrap)
+priv fn dup_add_escaped(mut d: DupScratch, depth: u64, data: [u8], ks: u64, ke: u64) -> bool {
+    if ke >= DUP_ESC_BIT { return false }
+    let buf: [u8; 256] = [0u8; 256]
+    let .Some(dlen) = decode_body_into_buf(data, ks, ke, mut buf, 256u64) else { return false }
+    let h: u64 = hash_key_bytes(buf, 0u64, dlen)
+    let row: u64 = depth << 7u64
+    let small_cnt: u64 = d.small[row]
+    if small_cnt < DUP_SMALL_CAP {
+        let b0: u64 = d.small[row + 1u64]
+        let b1: u64 = d.small[row + 2u64]
+        let m0: u64 = dup_bloom_mask(h)
+        let m1: u64 = dup_bloom_mask(h >> 12u64)
+        if (b0 & m0) == m0 && (b1 & m1) == m1 {
+            let j: u64 = 0u64
+            while j < small_cnt {
+                if d.small[row + 3u64 + j] == h {
+                    let raw_e: u64 = d.small[row + 67u64 + j]
+                    if dup_span_eq_buf(data, d.small[row + 35u64 + j], raw_e & DUP_END_MASK, (raw_e & DUP_ESC_BIT) != 0u64, buf, dlen) {
+                        return false
+                    }
+                }
+                j += 1u64
+            }
+        }
+        let sm: [u64] = std.buf.slice_mut<u64>(mut d.small.items, row, row + 99u64)
+        sm[0u64] = small_cnt + 1u64
+        sm[1u64] = b0 | m0
+        sm[2u64] = b1 | m1
+        sm[3u64 + small_cnt] = h
+        sm[35u64 + small_cnt] = ks
+        sm[67u64 + small_cnt] = ke | DUP_ESC_BIT
+        return true
+    }
+    dup_add_ht(mut d, depth, data, ks, ke, h, true, buf, dlen)
+}
+
+@inline
+@overflow(wrap)
+priv fn lower_hex4(data: [u8], at: u64) -> bool {
+    for k in 0..4u64 {
+        let b: u8 = data[at + k]
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// Zero-allocation validator for one JSON string opening at at, rejecting unpaired surrogate
+/// escapes so the fast path hands them to the general jq evaluator.
+@inline
+@overflow(wrap)
+priv fn scan_json_str_span(data: [u8], at: u64) -> Option<(u64, bool)> {
+    match std.json.scan_string_span(data, at, .Reject) {
+        .Some(sp) => .Some((sp.end, sp.has_escape)),
+        .None => .None,
+    }
+}
+
+/// Skips one JSON string opening at at without allocating, setting has_esc when it holds a backslash.
+@inline
+@overflow(wrap)
+priv fn skip_str_info(data: [u8], at: u64, mut has_esc: bool) -> Option<u64> {
+    let .Some(sp) = std.json.scan_string_span(data, at, .Reject) else { return .None }
+    has_esc = sp.has_escape;
+    .Some(sp.end)
+}
+
+/// Skips a JSON object key opening at at and rejects any key containing a backslash (so escaped
+/// keys fall back to decoded lookup in the general evaluator), avoiding a second scan on plain ASCII.
+@inline
+@overflow(wrap)
+priv fn skip_plain_key(data: [u8], at: u64) -> Option<u64> {
+    let .Some(sp) = std.json.scan_string_span(data, at, .Reject) else { return .None }
+    if sp.has_escape { .None } else { .Some(sp.end) }
+}
+
+/// Whether raw string span data[start..end] (including quotes, already validated) already has
+/// jq's canonical compact JSON encoding, so it can be copied verbatim without decoding.
+@overflow(wrap)
+priv fn json_str_span_canonical(data: [u8], start: u64, end: u64) -> bool {
+    if end < start + 2u64 { return false }
+    let stop: u64 = end - 1u64
+    let i: u64 = start + 1u64
+    while i < stop {
+        i = std.bytes.find_byte2(data, i, stop, '\\', 127u8)
+        if i >= stop { break }
+        if data[i] == 127u8 || i + 1u64 >= stop { return false }
+        let e: u8 = data[i + 1u64]
+        if e == 34u8 || e == 92u8 || e == 98u8 || e == 102u8 || e == 110u8 || e == 114u8 || e == 116u8 {
+            i += 2u64
+            continue
+        }
+        if e != 117u8 || i + 6u64 > stop || !lower_hex4(data, i + 2u64) { return false }
+        let .Some(hi) = std.json.decode_hex4(data[0..stop], i + 2u64) else { return false }
+        if !((hi < 32u32 && hi != 8u32 && hi != 9u32 && hi != 10u32 && hi != 12u32 && hi != 13u32) || hi == 127u32) {
+            return false
+        }
+        i += 6u64
+    }
+    true
+}
+
+/// Appends the canonical jq JSON encoding of a validated JSON string span (quotes included)
+/// without decoding into a heap str.
+@overflow(wrap)
+priv fn push_canonical_json_str_span(mut out: std.bytes.Bytes, data: [u8], start: u64, end: u64) {
+    out.reserve(end - start)
+    out.push_byte('"')
+    let stop: u64 = end - 1u64
+    let body: [u8] = data[0..stop]
+    let i: u64 = start + 1u64
+    while i < stop {
+        let hit: u64 = std.bytes.find_byte2(data, i, stop, '\\', 127u8)
+        if hit > i { out.push_bytes(data[i..hit]) }
+        if hit >= stop { break }
+        if data[hit] == 127u8 {
+            out.push_str("\\u007f")
+            i = hit + 1u64
+        } else {
+            let e: u8 = if hit + 1u64 < stop { data[hit + 1u64] } else { 0u8 }
+            if e == 34u8 || e == 92u8 || e == 98u8 || e == 102u8 || e == 110u8 || e == 114u8 || e == 116u8 {
+                out.push_bytes(data[hit..hit + 2u64])
+                i = hit + 2u64
+            } else if e == '/' {
+                out.push_byte('/')
+                i = hit + 2u64
+            } else if std.json.decode_escape_at(body, hit, .Reject) is .Some(esc) {
+                if esc.cp < 128u32 { std.json.push_escape_byte_with(mut out, esc.cp.to_u8(), true) }
+                else { let _ = out.push_scalar(esc.cp) }
+                i = esc.next
+            } else { out.push_byte('\\'); i = hit + 1u64 }
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Decodes a validated JSON string span (quotes included) into its raw UTF-8 bytes in out.
+priv fn push_unescaped_json_str_span(mut out: std.bytes.Bytes, data: [u8], start: u64, end: u64) {
+    let stop: u64 = end - 1u64
+    let s0: u64 = start + 1u64
+    if s0 >= stop { return }
+    let body: [u8] = data[0..stop]
+    let _ = out.write_spare(stop - s0, |mut w: std.bytes.SpareWriter| -> () {
+        let i: u64 = s0
+        while i < stop {
+            let bs: u64 = std.bytes.find_byte(data, i, stop, '\\')
+            if bs > i { w.push_bytes(data[i..bs]) }
+            if bs >= stop { break }
+            let e: u8 = data[bs + 1u64]
+            if e == 'n' { w.push('\n'); i = bs + 2u64 }
+            else if e == 't' { w.push('\t'); i = bs + 2u64 }
+            else if e == '"' { w.push('"'); i = bs + 2u64 }
+            else if e == '\\' { w.push('\\'); i = bs + 2u64 }
+            else if e == 'r' { w.push('\r'); i = bs + 2u64 }
+            else if e == '/' { w.push('/'); i = bs + 2u64 }
+            else if e == 'b' { w.push(8u8); i = bs + 2u64 }
+            else if e == 'f' { w.push(12u8); i = bs + 2u64 }
+            else if std.json.decode_escape_at(body, bs, .Reject) is .Some(esc) {
+                let tmp: [u8; 4] = [0u8; 4]
+                let n: u64 = std.bytes.encode_utf8_at(mut tmp, 0u64, esc.cp) ?? 0u64
+                if n > 0u64 { w.push_bytes(tmp[0u64..n]) }
+                i = esc.next
+            } else { i = bs + 1u64 }
+        }
+    })
+}
+
+/// Whether the decoded body of an escaped JSON string [start..end) equals `want`, without allocating.
+priv fn escaped_body_eq_bytes(data: [u8], start: u64, end: u64, want: [u8]) -> bool {
+    let rlen: u64 = want.len
+    let body: [u8] = data[0..end]
+    let tmp: [u8; 4] = [0u8; 4]
+    let i: u64 = start
+    let wi: u64 = 0u64
+    while i < end {
+        let c: u8 = data[i]
+        if c == '\\' {
+            let .Some(esc) = std.json.decode_escape_at(body, i, .Reject) else { return false }
+            let n: u64 = std.bytes.encode_utf8_at(mut tmp, 0u64, esc.cp) ?? 0u64
+            if wi + n > rlen { return false }
+            for k in 0..n {
+                if want[wi + k] != tmp[k] { return false }
+            }
+            wi = wi + n
+            i = esc.next
+        } else {
+            if wi >= rlen || want[wi] != c { return false }
+            wi += 1u64
+            i += 1u64
+        }
+    }
+    wi == rlen
+}
+
+/// Whether the decoded body of an escaped JSON string [start..end) equals want, without allocating.
+@inline
+priv fn escaped_body_eq_str(data: [u8], start: u64, end: u64, want: str) -> bool {
+    escaped_body_eq_bytes(data, start, end, want)
+}
+
+/// Whether the decoded body of an escaped JSON string [start..end) equals raw bytes [raw_start..raw_end).
+@inline
+priv fn escaped_body_eq_raw(data: [u8], start: u64, end: u64, raw_start: u64, raw_end: u64) -> bool {
+    escaped_body_eq_bytes(data, start, end, data[raw_start..raw_end])
+}
+
+/// Lexicographic comparison of the decoded body of an escaped JSON string [start..end) to rhs.
+priv fn cmp_escaped_body_str(data: [u8], start: u64, end: u64, rhs: str) -> std.Ordering {
+    let body: [u8] = data[0..end]
+    let tmp: [u8; 4] = [0u8; 4]
+    let i: u64 = start
+    let ri: u64 = 0u64
+    while i < end {
+        let c: u8 = data[i]
+        if c == '\\' {
+            let .Some(esc) = std.json.decode_escape_at(body, i, .Reject) else { return std.Ordering.Equal }
+            let n: u64 = std.bytes.encode_utf8_at(mut tmp, 0u64, esc.cp) ?? 0u64
+            for k in 0..n {
+                let b: u8 = tmp[k]
+                if ri >= rhs.len { return std.Ordering.Greater }
+                let rb: u8 = rhs.byte(ri)
+                if b != rb { return if b < rb { std.Ordering.Less } else { std.Ordering.Greater } }
+                ri += 1u64
+            }
+            i = esc.next
+        } else {
+            if ri >= rhs.len { return std.Ordering.Greater }
+            let rb: u8 = rhs.byte(ri)
+            if c != rb { return if c < rb { std.Ordering.Less } else { std.Ordering.Greater } }
+            ri += 1u64
+            i += 1u64
+        }
+    }
+    if ri < rhs.len { std.Ordering.Less } else { std.Ordering.Equal }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn skip_ws_track(data: [u8], at: u64, mut clean: bool) -> u64 {
+    if at < data.len && data[at] > 32u8 { return at }
+    let next: u64 = skip_json_space(data, at)
+    if next != at { clean = false }
+    next
+}
+
+/// A scalar immediately followed by `{`, `[` or `"` starts a concatenated stream.
+/// Only retry a lexer miss: next_doc uses the same grammar with top-level boundaries.
+priv fn adjacent_scalar_end(data: [u8], at: u64) -> Option<u64> {
+    let docs = std.json.Cursor.new(data[at..data.len()])
+    try {
+        let _ = docs.next_doc()?
+        .Some(at + docs.offset())
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+@inline(always)
+priv fn is_scalar_delim(d: u8) -> bool {
+    d == ',' || d == '}' || d == ']' || d == ' ' || d == '\n' || d == '\r' || d == '\t'
+}
+
+@cold
+priv fn skip_scalar_slow(data: [u8], at: u64, track: CleanTrack, allow_eof: bool, mut clean: bool) -> Option<u64> {
+    let c = data[at]
+    let number = c == '-' || is_digit(c)
+    if !number && c != 't' && c != 'f' && c != 'n' { return .None }
+
+    let end = at
+    match std.json.lex(data, mut end) {
+        .Number | .True | .False | .Null => (),
+        .Other => end = adjacent_scalar_end(data, at)?,
+        _ => return .None,
+    }
+    if clean && number && track is .Track && needs_dec_reformat(data, at, end) { clean = false }
+    if end == data.len() && !allow_eof { return .None }
+    .Some(end)
+}
+
+/// The caller has already skipped whitespace. At the end of a partial chunk a scalar
+/// can still grow or fuse with the next token, so wait for a delimiter or confirmed EOF.
+@inline(always)
+@overflow(wrap)
+priv fn skip_scalar_fast(data: [u8], at: u64, track: CleanTrack, allow_eof: bool, mut clean: bool) -> Option<u64> {
+    let n: u64 = data.len
+    if at >= n { return .None }
+    let c: u8 = data[at]
+    let d0: u64 = if c == '-' { at + 1u64 } else { at }
+    if d0 < n && data[d0] >= '1' && data[d0] <= '9' {
+        let p: u64 = d0 + 1u64
+        while p < n && data[p] >= '0' && data[p] <= '9' { p += 1u64 }
+        if p < n {
+            let d: u8 = data[p]
+            if is_scalar_delim(d) { return .Some(p) }
+            if d == '.' && p + 1u64 < n && data[p + 1u64] >= '0' && data[p + 1u64] <= '9' {
+                p += 2u64
+                while p < n && data[p] >= '0' && data[p] <= '9' { p += 1u64 }
+                if p < n && is_scalar_delim(data[p]) { return .Some(p) }
+            }
+        } else if allow_eof {
+            return .Some(p)
+        }
+        return skip_scalar_slow(data, at, track, allow_eof, mut clean)
+    }
+    if d0 < n && data[d0] == '0' && d0 + 1u64 < n && is_scalar_delim(data[d0 + 1u64]) {
+        return .Some(d0 + 1u64)
+    } else if c == 't' && at + 4u64 < n && std.bytes.load_u32_le(data, at) == 0x65757274u32 && is_scalar_delim(data[at + 4u64]) {
+        return .Some(at + 4u64)
+    } else if c == 'f' && at + 5u64 < n && std.bytes.load_u32_le(data, at) == 0x736c6166u32 && data[at + 4u64] == 'e' && is_scalar_delim(data[at + 5u64]) {
+        return .Some(at + 5u64)
+    } else if c == 'n' && at + 4u64 < n && std.bytes.load_u32_le(data, at) == 0x6c6c756eu32 && is_scalar_delim(data[at + 4u64]) {
+        return .Some(at + 4u64)
+    }
+    skip_scalar_slow(data, at, track, allow_eof, mut clean)
+}
+
+@overflow(wrap)
+priv fn skip_val(data: [u8], at: u64, depth: u64, track: CleanTrack, mut st: WalkState, mut dup: DupScratch) -> Option<u64> {
+    if at >= data.len { return .None }
+    let c: u8 = data[at]
+    if c == '"' {
+        let esc: bool = false
+        let r = skip_str_fast(data, at, mut esc)
+        if esc { st.clean = false }
+        return r
+    }
+    if c == '{' { return skip_object_val(data, at, depth, track, mut st, mut dup) }
+    if c == '[' { return skip_array_val(data, at, depth, track, mut st, mut dup) }
+    let clean: bool = st.clean
+    let res: Option<u64> = skip_scalar_fast(data, at, track, false, mut clean)
+    st.clean = clean
+    res
+}
+
+@overflow(wrap)
+priv fn skip_object_val(data: [u8], at: u64, depth: u64, track: CleanTrack, mut st: WalkState, mut dup: DupScratch) -> Option<u64> {
+    if depth >= MAX_FAST_DEPTH { return .None }
+    let clean: bool = st.clean
+    let i: u64 = skip_ws_track(data, at + 1u64, mut clean)
+    if i >= data.len { return .None }
+    if data[i] == 125u8 { st.clean = clean; return .Some(i + 1u64) }
+    let check_dup: bool = !(track is CleanTrack.Ignore) && st.dup_ok
+    if check_dup { dup_push_obj(mut dup, depth) }
+    loop {
+        if data[i] != 34u8 {
+            if check_dup { dup_pop_obj(mut dup, depth) }
+            return .None
+        }
+        let ks: u64 = i + 1u64
+        let stop: u64 = stop_at_32(data, ks)
+        if stop < data.len && data[stop] == 34u8 {
+            if check_dup && st.dup_ok && !dup_add(mut dup, depth, data, ks, stop) {
+                st.dup_ok = false
+                clean = false
+            }
+            i = stop + 1u64
+        } else {
+            let esc: bool = false
+            i = match skip_str_info(data, i, mut esc) {
+                .Some(value) => value,
+                .None => {
+                    if check_dup { dup_pop_obj(mut dup, depth) }
+                    return .None
+                },
+            }
+            if esc {
+                clean = false
+                if check_dup && st.dup_ok {
+                    if !(track is CleanTrack.DupOnly) || !dup_add_escaped(mut dup, depth, data, ks, i - 1u64) {
+                        st.dup_ok = false
+                    }
+                }
+            } else if check_dup && st.dup_ok {
+                if !dup_add(mut dup, depth, data, ks, i - 1u64) {
+                    st.dup_ok = false
+                    clean = false
+                }
+            }
+        }
+        i = skip_ws_track(data, i, mut clean)
+        if i >= data.len || data[i] != 58u8 {
+            if check_dup { dup_pop_obj(mut dup, depth) }
+            return .None
+        }
+        i = skip_ws_track(data, i + 1u64, mut clean)
+        if i >= data.len {
+            if check_dup { dup_pop_obj(mut dup, depth) }
+            return .None
+        }
+        let vc: u8 = data[i]
+        if vc == 34u8 {
+            let vs: u64 = stop_at_32(data, i + 1u64)
+            if vs < data.len && data[vs] == 34u8 { i = vs + 1u64 }
+            else {
+                let esc: bool = false
+                let .Some(se) = skip_str_info(data, i, mut esc) else { if check_dup { dup_pop_obj(mut dup, depth) }; return .None }
+                if esc { clean = false }
+                i = se
+            }
+        } else if vc != 123u8 && vc != 91u8 {
+            let .Some(se) = skip_scalar_fast(data, i, track, false, mut clean) else { if check_dup { dup_pop_obj(mut dup, depth) }; return .None }
+            i = se
+        } else {
+            st.clean = clean
+            let r = if vc == 123u8 { skip_object_val(data, i, depth + 1u64, track, mut st, mut dup) }
+                else { skip_array_val(data, i, depth + 1u64, track, mut st, mut dup) }
+            let .Some(se) = r else { if check_dup { dup_pop_obj(mut dup, depth) }; return .None }
+            clean = st.clean; i = se
+        }
+        i = skip_ws_track(data, i, mut clean)
+        if i >= data.len {
+            if check_dup { dup_pop_obj(mut dup, depth) }
+            return .None
+        }
+        if data[i] == 125u8 {
+            if check_dup { dup_pop_obj(mut dup, depth) }
+            st.clean = clean
+            return .Some(i + 1u64)
+        }
+        if data[i] != 44u8 {
+            if check_dup { dup_pop_obj(mut dup, depth) }
+            return .None
+        }
+        i = skip_ws_track(data, i + 1u64, mut clean)
+        if i >= data.len {
+            if check_dup { dup_pop_obj(mut dup, depth) }
+            return .None
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn skip_array_val(data: [u8], at: u64, depth: u64, track: CleanTrack, mut st: WalkState, mut dup: DupScratch) -> Option<u64> {
+    if depth >= MAX_FAST_DEPTH { return .None }
+    let clean: bool = st.clean
+    let i: u64 = skip_ws_track(data, at + 1u64, mut clean)
+    if i >= data.len { return .None }
+    if data[i] == 93u8 { st.clean = clean; return .Some(i + 1u64) }
+    loop {
+        if data[i] == '"' {
+            let vs: u64 = stop_at_32(data, i + 1u64)
+            if vs < data.len && data[vs] == '"' { i = vs + 1u64 }
+            else {
+                let esc: bool = false
+                let .Some(se) = skip_str_info(data, i, mut esc) else { return .None }
+                if esc { clean = false }
+                i = se
+            }
+        } else {
+            st.clean = clean
+            let .Some(se) = skip_val(data, i, depth + 1u64, track, mut st, mut dup) else { return .None }
+            clean = st.clean
+            i = se
+        }
+        i = skip_ws_track(data, i, mut clean)
+        if i >= data.len { return .None }
+        if data[i] == 93u8 { st.clean = clean; return .Some(i + 1u64) }
+        if data[i] != 44u8 { return .None }
+        i = skip_ws_track(data, i + 1u64, mut clean)
+        if i >= data.len { return .None }
+    }
+}
+
+@inline
+priv fn key_matches(data: [u8], from: u64, to: u64, key: str) -> bool {
+    if to - from != key.len { return false }
+    let i: u64 = 0u64
+    while i < key.len {
+        if data[from + i] != key.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@cold
+priv fn find_trie_edge_slow(data: [u8], kstart: u64, kend: u64, klen: u64, plan: FastPlan, node: TrieNode) -> Option<EdgeMeta> {
+    let ei: u64 = node.lo
+    while ei < node.hi {
+        if plan.edge_meta[ei].key_len == klen && key_matches(data, kstart, kend, plan.edge_keys[ei]) {
+            return .Some(plan.edge_meta[ei])
+        }
+        ei = ei + 1u64
+    }
+    .None
+}
+
+/// Finds the edge matching `data[kstart..kend]` inside `node`, rejecting unreferenced keys via
+/// length and first-byte bitmasks and comparing 1..=8 byte keys with a single `u64` equality.
+@inline
+@overflow(wrap)
+priv fn find_trie_edge(data: [u8], kstart: u64, kend: u64, plan: FastPlan, node: TrieNode) -> Option<EdgeMeta> {
+    let klen: u64 = kend - kstart
+    if klen < 64u64 {
+        if (node.len_mask & (1u64 << klen)) == 0u64 { return .None }
+    } else if !node.has_long {
+        return .None
+    }
+    let b0: u8 = if klen > 0u64 { data[kstart] } else { 0u8 }
+    if (node.first_mask & (1u64 << (b0 & 63u8).to_u64())) == 0u64 { return .None }
+    if klen > 0u64 && klen <= 8u64 && data.len >= 8u64 && kstart <= data.len - 8u64 {
+        let mask: u64 = 0xffff_ffff_ffff_ffffu64 >> ((8u64 - klen) << 3u64)
+        let word: u64 = std.bytes.load_u64_le(data, kstart) & mask
+        let ei: u64 = node.lo
+        while ei < node.hi {
+            let em: EdgeMeta = plan.edge_meta[ei]
+            if em.key_len == klen && em.key_u64 == word { return .Some(em) }
+            ei = ei + 1u64
+        }
+        return .None
+    }
+    find_trie_edge_slow(data, kstart, kend, klen, plan, node)
+}
+
+@inline
+priv fn record_slot(mut slots: Vec<Span>, mut st: WalkState, slot: SlotId, start: u64, end: u64, plain: bool) {
+    slots[slot.index()] = Span { start, end }
+    let bit: u64 = slot.bit()
+    st.present = st.present | bit
+    if plain {
+        st.plain = st.plain | bit
+    } else {
+        st.plain = st.plain & ~bit
+    }
+}

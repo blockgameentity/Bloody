@@ -1,0 +1,1031 @@
+/// Single-direction read/apply pass over `blood.Def`: decodes a presentation-name blob and
+/// restores source binder names, local references, holes, and quote trees in place.
+namespace blood.eval;
+
+priv struct NamesReader {
+    at: u64 = 0,
+    extra: Vec<u8> = [],
+    scope: Vec<str> = [],
+    params: Vec<Vec<str>> = [],
+    depth: u64 = 0,
+    visits: u64 = 0u64,
+    text_bytes: u64 = 0,
+    int_lits: u64 = 0,
+    rewritten_exprs: Set<u64> = Set.new<u64>(),
+    rewritten_pats: Set<u64> = Set.new<u64>(),
+    inits: Vec<NamesInit> = [],
+    init_orders: Option<blood.InitOrderIndex> = Option.None,
+}
+
+@derive(Copy)
+priv enum ApplyTask {
+    Expr { e: std.meta.Expr, keep: bool },
+    Pat { p: std.meta.Pat, rebind: bool },
+    Outlives { e: std.meta.Expr, in_or: bool },
+    ExportPat { p: std.meta.Pat },
+    QuoteTree,
+    SaveScope,
+    RestoreScope,
+    DecDepth,
+    FinishExpr { expr_id: u64 },
+    BindLet { ty: std.meta.Ty, value: std.meta.Expr, body: std.meta.Expr },
+    BindLoopInits { expr_id: u64 },
+    BindListClause,
+    BindSliceRest { pat_id: u64, rebind: bool },
+    FinishSlice { pat_id: u64 },
+    ExportSliceRest { pat_id: u64 },
+    FinishList { expr_id: u64 },
+    InitNext { expr_id: u64 },
+    FinishInit { expr_id: u64 },
+    BindQLet,
+    RestoreQScope,
+    PopQScope,
+    FinishQFrame,
+    StepExprSeq { expr_id: u64, idx: u64 },
+    StepArgs { expr_id: u64, idx: u64 },
+    StepLoopInit { expr_id: u64, idx: u64 },
+    StepListItem { expr_id: u64, idx: u64 },
+    StepProvider { expr_id: u64, idx: u64 },
+    StepArm { expr_id: u64, idx: u64 },
+    StepPatSeq { pat_id: u64, idx: u64, rebind: bool, phase: u8 },
+    StepExportPatSeq { pat_id: u64, idx: u64, phase: u8 },
+    StepClosureParams { idx: u64 }
+}
+
+priv enum ApplyFinish {
+    Let { ty: std.meta.Ty, value: std.meta.Expr, body: std.meta.Expr, name: str },
+    CallClosure { closure: str },
+    TailLoop { names: Vec<str> },
+    Closure { closure: std.meta.Closure },
+    Quote { builder: str }
+}
+
+priv enum ApplyQFrame {
+    Splice { expr: std.meta.Expr },
+    Block { stmts: std.meta.Expr },
+    Call { callee: std.meta.Expr, args: std.meta.Expr },
+    Record { ty: std.meta.Expr, fields: std.meta.Expr },
+    Binary { op: std.meta.BinOp },
+    Field { field: std.meta.QuoteName },
+    Method { member: std.meta.QuoteName, args: std.meta.Expr },
+    Match { arms: std.meta.Expr },
+    Let { ty: std.meta.Expr }
+}
+
+priv struct ApplyInitState {
+    count: u64,
+    order_slot: Option<u64>,
+    saved_row: Option<u64>,
+    seen: Set<u64>,
+    ordinals: Vec<u64>,
+    next: u64,
+}
+
+priv struct ApplyWork {
+    tasks: Vec<ApplyTask> = [],
+    scope_marks: Vec<u64> = [],
+    qscopes: Vec<Vec<str>> = [],
+    qscope: Vec<str> = [],
+    qscope_marks: Vec<u64> = [],
+    qtrees: Vec<std.meta.QuoteTree> = [],
+    qresults: Vec<std.meta.QuoteTree> = [],
+    qframes: Vec<ApplyQFrame> = [],
+    qnames: Vec<str> = [],
+    finishes: Vec<ApplyFinish> = [],
+    clauses: Vec<std.meta.ListClause> = [],
+    slice_names: Vec<str> = [],
+    init_states: Vec<ApplyInitState> = [],
+    closures: Vec<std.meta.Closure> = [],
+    init_cache: NamesInitOrderCache = NamesInitOrderCache {},
+}
+
+priv fn apply_text(blob: [u8], mut r: NamesReader) -> str fails { Gap } {
+    names_read_text(blob, mut r.at, mut r.text_bytes)?
+}
+
+priv fn apply_extra_text(blob: [u8], mut r: NamesReader) -> str fails { Gap } {
+    if r.at >= blob.len() { fail Gap { what: "names: missing metadata text" } }
+    names_copy_extra_text(blob, mut r.at, mut r.text_bytes, mut r.extra)?
+}
+
+priv fn apply_ordinal(blob: [u8], mut r: NamesReader) -> u64 fails { Gap } {
+    if r.at >= blob.len() { fail Gap { what: "names: missing permutation" } }
+    let cur = r.at
+    let n = names_read_u(blob, mut cur, 4)?
+    names_charge_bytes(mut r.text_bytes, 4)?
+    r.at = cur
+    blood.codec.put_le(mut r.extra, n, 4)
+    n
+}
+
+priv fn apply_refs(blob: [u8], mut r: NamesReader, n: u64) fails { Gap } {
+    let next_visits = r.visits
+    names_charge_n(mut next_visits, n)?
+    let next_bytes = r.text_bytes
+    names_charge_ordinals_from(blob, r.at, mut next_bytes, n)?
+    r.visits = next_visits
+    r.text_bytes = next_bytes
+    names_copy_permutation_precharged(blob, mut r.at, mut r.extra, n)?
+}
+
+priv fn apply_bind(blob: [u8], mut r: NamesReader) -> str fails { Gap } {
+    let name = names_read_text_copies(blob, mut r.at, mut r.text_bytes, 0)?
+    r.scope.push(name.clone())
+    name
+}
+
+priv fn apply_scoped_local(scope: Vec<str>, name: str, prefix: u8, kind: str, mut text_bytes: u64) -> str fails { Gap } {
+    if name.len() == 0 || name.byte(0) != prefix { fail Gap { what: "names: noncanonical $kind $name" } }
+    let .Some(idx) = blood.codec.local_level(name, prefix) else { fail Gap { what: "names: $kind index $name" } }
+    if idx >= scope.len() { fail Gap { what: "names: $kind $name outside scope" } }
+    names_charge_bytes(mut text_bytes, scope[idx].len())?
+    scope[idx].clone()
+}
+
+priv fn apply_local(mut r: NamesReader, name: str) -> str fails { Gap } {
+    apply_scoped_local(r.scope, name, 'v', "local", mut r.text_bytes)?
+}
+
+priv fn apply_mark_expr(mut r: NamesReader, id: u64) fails { Gap } {
+    if !r.rewritten_exprs.insert(id) { fail Gap { what: "names: aliased expression ${id}" } }
+}
+
+priv fn apply_mark_pat(mut r: NamesReader, id: u64) fails { Gap } {
+    if !r.rewritten_pats.insert(id) { fail Gap { what: "names: aliased pattern ${id}" } }
+}
+
+priv fn apply_type_params(blob: [u8], mut r: NamesReader, params: Vec<blood.TypeParam>) fails { Gap } {
+    for tp in params {
+        names_charge(mut r.visits)?
+        let _ = apply_extra_text(blob, mut r)?
+        apply_refs(blob, mut r, tp.bounds.len())?
+    }
+}
+
+priv fn apply_params(blob: [u8], mut r: NamesReader, count: u64) fails { Gap } {
+    names_charge_n(mut r.visits, count)?
+    let labels: Vec<str> = []
+    for _ in 0..count {
+        labels.push(apply_bind(blob, mut r)?)
+    }
+    r.params.push(labels)
+}
+
+priv fn apply_definition(mut d: blood.Def, blob: [u8], mut r: NamesReader) fails { Gap } {
+    r.init_orders = Option.None
+    r.rewritten_exprs = Set.new<u64>()
+    r.rewritten_pats = Set.new<u64>()
+    match d.kind {
+        blood.DefKind.Fn { func } => apply_function(mut d, func, blob, mut r)?
+        blood.DefKind.Test { params, body, guard, .. } => { apply_params(blob, mut r, params.len())?; apply_expr(mut d, body, blob, mut r, false)?; apply_optional(mut d, guard, blob, mut r)? }
+        blood.DefKind.Const { value, .. } => apply_expr(mut d, value, blob, mut r, false)?
+        blood.DefKind.Struct { type_params, fields, .. } => {
+            apply_type_params(blob, mut r, type_params)?
+            for f in fields { names_charge(mut r.visits)?; apply_optional(mut d, f.default, blob, mut r)? }
+        }
+        blood.DefKind.Enum { type_params, variants, .. } => {
+            apply_type_params(blob, mut r, type_params)?
+            for v in variants { names_charge(mut r.visits)?; for f in v.fields { names_charge(mut r.visits)?; apply_optional(mut d, f.default, blob, mut r)? } }
+        }
+        blood.DefKind.Refined { rule, .. } => {
+            let nm = apply_extra_text(blob, mut r)?
+            r.scope.push(nm)
+            apply_expr(mut d, rule, blob, mut r, false)?
+        }
+        blood.DefKind.Service { ops, .. } => apply_sigs(blob, mut r, ops)?
+        blood.DefKind.Trait { type_params, ops, .. } => { apply_type_params(blob, mut r, type_params)?; apply_sigs(blob, mut r, ops)? }
+        blood.DefKind.Impl { type_params, ops, .. } => { apply_type_params(blob, mut r, type_params)?; apply_ops(mut d, ops, blob, mut r)? }
+        blood.DefKind.Layer { params, steps, services, ops, fails, .. } => {
+            apply_params(blob, mut r, params.len())?
+            for step in steps {
+                names_charge(mut r.visits)?
+                match step {
+                    blood.LayerStep.Let { state: item } => {
+                        apply_expr(mut d, item.value, blob, mut r, false)?
+                        let nm = apply_extra_text(blob, mut r)?
+                        r.scope.push(nm)
+                    }
+                    blood.LayerStep.Cleanup { action, .. } => apply_expr(mut d, action, blob, mut r, false)?
+                }
+            }
+            apply_refs(blob, mut r, services.len())?
+            if fails.len() != 0 { apply_refs(blob, mut r, fails.len())? }
+            apply_ops(mut d, ops, blob, mut r)?
+        }
+        blood.DefKind.Bundle { items } => {
+            for item in items { names_charge(mut r.visits)?; ae(mut d, names_provider_expr(item), blob, mut r)? }
+        }
+        blood.DefKind.Unsupported { what } => fail Gap { what: "names: $what" }
+    }
+}
+
+priv fn apply_sigs(blob: [u8], mut r: NamesReader, ops: Vec<blood.DefOpSig>) fails { Gap } {
+    for op in ops {
+        names_charge(mut r.visits)?
+        let base = r.scope.len()
+        apply_params(blob, mut r, op.params.len())?
+        apply_refs(blob, mut r, op.errors.len())?
+        r.scope.truncate(base)
+    }
+}
+
+priv fn apply_ops(mut d: blood.Def, ops: Vec<blood.DefOp>, blob: [u8], mut r: NamesReader) fails { Gap } {
+    for i in 1..ops.len() {
+        names_charge(mut r.visits)?
+        if !(ops[i - 1].name.cmp(ops[i].name) is Ordering.Less) { fail Gap { what: "names: ops not strictly sorted by name" } }
+    }
+    for op in ops {
+        names_charge(mut r.visits)?
+        apply_function(mut d, op.func, blob, mut r)?
+    }
+}
+
+priv fn apply_function(mut d: blood.Def, f: blood.DefFn, blob: [u8], mut r: NamesReader) fails { Gap } {
+    let base = r.scope.len()
+    apply_type_params(blob, mut r, f.type_params)?
+    apply_params(blob, mut r, f.params.len())?
+    apply_refs(blob, mut r, f.errors.len())?
+    apply_refs(blob, mut r, f.services.len())?
+    for pre in f.pre { names_charge(mut r.visits)?; apply_expr(mut d, pre, blob, mut r, false)? }
+    let post_base = r.scope.len()
+    for post in f.post {
+        names_charge(mut r.visits)?
+        let nm = apply_extra_text(blob, mut r)?
+        r.scope.push(nm)
+        apply_expr(mut d, post, blob, mut r, false)?
+        r.scope.truncate(post_base)
+    }
+    apply_expr(mut d, f.body, blob, mut r, false)?
+    r.scope.truncate(base)
+}
+
+priv fn apply_optional(mut d: blood.Def, value: Option<std.meta.Expr>, blob: [u8], mut r: NamesReader) fails { Gap } {
+    if value is Option.Some(e) { ae(mut d, e, blob, mut r)? }
+}
+
+priv fn ae(mut d: blood.Def, e: std.meta.Expr, blob: [u8], mut r: NamesReader) fails { Gap } {
+    apply_expr(mut d, e, blob, mut r, false)?
+}
+
+priv fn apply_expr(mut d: blood.Def, e: std.meta.Expr, blob: [u8], mut r: NamesReader, keep: bool) fails { Gap } {
+    let saved_d = r.depth
+    defer { r.depth = saved_d }
+    let wk = ApplyWork {}
+    wk.tasks.push(ApplyTask.Expr { e: e, keep: keep })
+    apply_run(mut d, blob, mut r, mut wk)?
+}
+
+priv fn apply_push_expr(mut wk: ApplyWork, e: std.meta.Expr, keep: bool) {
+    wk.tasks.push(ApplyTask.Expr { e: e, keep: keep })
+}
+
+priv fn apply_push_pat(mut wk: ApplyWork, p: std.meta.Pat, rebind: bool) {
+    wk.tasks.push(ApplyTask.Pat { p: p, rebind: rebind })
+}
+
+priv fn apply_push_list_item(mut wk: ApplyWork, item: std.meta.ListItem) {
+    match item {
+        std.meta.ListItem.Value { expr } => apply_push_expr(mut wk, expr, false)
+        std.meta.ListItem.Keyed { key, value } => {
+            apply_push_expr(mut wk, value, false)
+            apply_push_expr(mut wk, key, false)
+        }
+    }
+}
+
+priv fn apply_push_source(mut wk: ApplyWork, source: std.meta.ForSource) {
+    match source {
+        std.meta.ForSource.Range { start, end } => {
+            apply_push_expr(mut wk, end, false)
+            apply_push_expr(mut wk, start, false)
+        }
+        std.meta.ForSource.Seq { seq, .. } => apply_push_expr(mut wk, seq, false)
+    }
+}
+
+priv fn apply_step_expr_seq(d: blood.Def, mut r: NamesReader, mut wk: ApplyWork, expr_id: u64, idx: u64) fails { Gap } {
+    names_charge(mut r.visits)?
+    let (child, more) = names_step_expr_seq(d, expr_id, idx)?
+    if more { wk.tasks.push(ApplyTask.StepExprSeq { expr_id: expr_id, idx: idx + 1 }) }
+    apply_push_expr(mut wk, child, false)
+}
+
+priv fn apply_step_args(d: blood.Def, mut r: NamesReader, mut wk: ApplyWork, expr_id: u64, idx: u64) fails { Gap } {
+    names_charge(mut r.visits)?
+    let (child, more) = names_step_args(d, expr_id, idx)?
+    if more { wk.tasks.push(ApplyTask.StepArgs { expr_id: expr_id, idx: idx + 1 }) }
+    apply_push_expr(mut wk, child, false)
+}
+
+priv fn apply_step_loop_init(d: blood.Def, mut r: NamesReader, mut wk: ApplyWork, expr_id: u64, idx: u64) fails { Gap } {
+    names_charge(mut r.visits)?
+    let (child, more) = names_step_loop_init(d, expr_id, idx)?
+    if more { wk.tasks.push(ApplyTask.StepLoopInit { expr_id: expr_id, idx: idx + 1 }) }
+    apply_push_expr(mut wk, child, false)
+}
+
+priv fn apply_step_list_item(d: blood.Def, mut r: NamesReader, mut wk: ApplyWork, expr_id: u64, idx: u64) fails { Gap } {
+    names_charge(mut r.visits)?
+    let (item, more) = names_step_list_item(d, expr_id, idx)?
+    if more { wk.tasks.push(ApplyTask.StepListItem { expr_id: expr_id, idx: idx + 1 }) }
+    apply_push_list_item(mut wk, item)
+}
+
+priv fn apply_step_provider(d: blood.Def, mut r: NamesReader, mut wk: ApplyWork, expr_id: u64, idx: u64) fails { Gap } {
+    names_charge(mut r.visits)?
+    let (child, more) = names_step_provider(d, expr_id, idx)?
+    if more { wk.tasks.push(ApplyTask.StepProvider { expr_id: expr_id, idx: idx + 1 }) }
+    apply_push_expr(mut wk, child, false)
+}
+
+priv fn apply_step_arm(d: blood.Def, mut r: NamesReader, mut wk: ApplyWork, expr_id: u64, idx: u64) fails { Gap } {
+    names_charge(mut r.visits)?
+    let (arm, more) = names_step_arm(d, expr_id, idx)?
+    if more { wk.tasks.push(ApplyTask.StepArm { expr_id: expr_id, idx: idx + 1 }) }
+    wk.tasks.push(ApplyTask.RestoreScope)
+    apply_push_expr(mut wk, arm.body, false)
+    if arm.has_guard { apply_push_expr(mut wk, arm.guard, false) }
+    apply_push_pat(mut wk, arm.pat, false)
+    wk.tasks.push(ApplyTask.SaveScope)
+}
+
+priv fn apply_step_pat_seq(d: blood.Def, mut r: NamesReader, mut wk: ApplyWork, pat_id: u64, idx: u64, rebind: bool, phase: u8) fails { Gap } {
+    names_charge(mut r.visits)?
+    let (child, more, is_or) = names_step_pat_seq(d, pat_id, idx, phase)?
+    let child_rebind = rebind || (is_or && idx > 0)
+    if more { wk.tasks.push(ApplyTask.StepPatSeq { pat_id: pat_id, idx: idx + 1, rebind: rebind, phase: phase }) }
+    apply_push_pat(mut wk, child, child_rebind)
+}
+
+priv fn apply_step_export_pat_seq(d: blood.Def, mut r: NamesReader, mut wk: ApplyWork, pat_id: u64, idx: u64, phase: u8) fails { Gap } {
+    names_charge(mut r.visits)?
+    let (child, more) = names_step_export_pat_seq(d, pat_id, idx, phase)?
+    if more { wk.tasks.push(ApplyTask.StepExportPatSeq { pat_id: pat_id, idx: idx + 1, phase: phase }) }
+    wk.tasks.push(ApplyTask.ExportPat { p: child })
+}
+
+priv fn apply_begin_inits(d: blood.Def, mut r: NamesReader, mut wk: ApplyWork, expr_id: u64, n: u64) fails { Gap } {
+    if n > 1u64 { apply_mark_expr(mut r, expr_id)? }
+    let row = names_init_order_row(d, mut r.init_orders, mut r.visits, mut r.text_bytes, expr_id)?
+    let saved_row: Option<u64> = match row {
+        .Some(row_idx) => if d.init_orders[row_idx].positions.len() != 0 {
+            if d.init_orders[row_idx].positions.len() != n { fail Gap { what: "names: initializer ordinal count" } }
+            .Some(row_idx)
+        } else { .None },
+        .None => .None,
+    }
+    if n > 0 {
+        let order_slot = names_init_order_slot(d, mut wk.init_cache, mut r.visits, mut r.text_bytes, expr_id, n)?
+        wk.init_states.push(ApplyInitState { count: n, order_slot: order_slot, saved_row: saved_row, seen: Set.new<u64>(), ordinals: [], next: 0 })
+        wk.tasks.push(ApplyTask.InitNext { expr_id: expr_id })
+    }
+}
+
+priv fn apply_step_init(d: blood.Def, blob: [u8], mut r: NamesReader, mut wk: ApplyWork, expr_id: u64) fails { Gap } {
+    names_charge(mut r.visits)?
+    let st = wk.init_states.pop() ?? fail Gap { what: "names: initializer stack underflow" }
+    let i = st.next
+    let fields_len = st.count
+    let field_index = names_init_field_idx(wk.init_cache, st.order_slot, i)
+    let value = names_init_field_value(d, expr_id, field_index)?
+    let ord = apply_ordinal(blob, mut r)?
+    if st.saved_row is Option.Some(row) && ord != d.init_orders[row].positions[i] { fail Gap { what: "names: conflicting initializer orders" } }
+    if ord >= fields_len || !st.seen.insert(ord) { fail Gap { what: "names: initializer field order" } }
+    st.ordinals.push(ord)
+    let next = i + 1
+    st.next = next
+    wk.init_states.push(st)
+    if next < fields_len {
+        wk.tasks.push(ApplyTask.InitNext { expr_id: expr_id })
+    } else {
+        wk.tasks.push(ApplyTask.FinishInit { expr_id: expr_id })
+    }
+    apply_push_expr(mut wk, value, false)
+}
+
+priv fn apply_step_closure_params(blob: [u8], mut r: NamesReader, mut wk: ApplyWork, idx: u64) fails { Gap } {
+    names_charge(mut r.visits)?
+    let c = wk.closures.pop() ?? fail Gap { what: "names: closure stack underflow" }
+    c.params[idx].name = apply_bind(blob, mut r)?
+    let next = idx + 1
+    if next < c.params.len() {
+        wk.closures.push(c)
+        wk.tasks.push(ApplyTask.StepClosureParams { idx: next })
+    } else {
+        apply_refs(blob, mut r, c.fails.len())?
+        wk.finishes.push(ApplyFinish.Closure { closure: c })
+    }
+}
+
+priv fn apply_step_quote_expr(mut d: blood.Def, mut r: NamesReader, mut wk: ApplyWork, e: std.meta.Expr) fails { Gap } {
+    if r.depth >= EVAL_TREE_STACK_LIMIT { fail Gap { what: "names: quote depth" } }
+    apply_mark_expr(mut r, e.id)?
+    let builder: str = match d.exprs[e.id] {
+        .Quote { quote } => apply_local(mut r, quote.builder)?,
+        _ => fail Gap { what: "names: quote node" },
+    }
+    let old = std.mem.replace<std.meta.ExprNode>(mut d.exprs[e.id], .Unit)
+    let tree = match move old {
+        .Quote { quote } => {
+            let std.meta.Quote { builder: orig_builder, builders, tree } = move quote
+            d.exprs[e.id] = std.meta.ExprNode.Quote {
+                quote: std.meta.Quote { builder: orig_builder, builders: builders, tree: std.meta.QuoteTree.Splice { expr: e } }
+            }
+            tree
+        }
+        _ => fail Gap { what: "names: quote node" },
+    }
+    let saved = std.mem.replace(mut wk.qscope, Vec.new<str>())
+    wk.qscopes.push(saved)
+    wk.finishes.push(ApplyFinish.Quote { builder: builder })
+    wk.tasks.push(ApplyTask.PopQScope)
+    wk.tasks.push(ApplyTask.FinishExpr { expr_id: e.id })
+    wk.qtrees.push(tree)
+    wk.tasks.push(ApplyTask.QuoteTree)
+}
+
+priv fn apply_step_expr(mut d: blood.Def, blob: [u8], mut r: NamesReader, mut wk: ApplyWork, e: std.meta.Expr, keep: bool) fails { Gap } {
+    names_charge(mut r.visits)?
+    if e.id >= d.exprs.len() || r.depth >= EVAL_TREE_STACK_LIMIT { fail Gap { what: "names: expression depth or index" } }
+    let base = r.scope.len()
+    r.depth = r.depth + 1
+    wk.tasks.push(ApplyTask.DecDepth)
+    if keep { wk.tasks.push(ApplyTask.Outlives { e: e, in_or: false }) }
+    wk.scope_marks.push(base)
+    wk.tasks.push(ApplyTask.RestoreScope)
+    if d.exprs[e.id] is .Quote { .. } {
+        apply_step_quote_expr(mut d, mut r, mut wk, e)?
+        return
+    }
+    if d.exprs[e.id] is .Closure { .. } {
+        apply_mark_expr(mut r, e.id)?
+        // Unlike `.Unit` placeholders elsewhere, an inline zero-alloc `.Local { name: "" }` keeps `e.id` in the `special` branch while `c.body` runs so a cyclic back-edge still hits `apply_mark_expr` and fails with "names: aliased expression" rather than silently succeeding as `.Unit`.
+        let old = std.mem.replace<std.meta.ExprNode>(mut d.exprs[e.id], .Local { name: "" })
+        let c = match move old {
+            .Closure { closure: c } => c,
+            _ => fail Gap { what: "names: closure node" },
+        }
+        wk.tasks.push(.FinishExpr { expr_id: e.id })
+        apply_push_expr(mut wk, c.body, false)
+        if c.params.len() > 0 {
+            wk.closures.push(c)
+            wk.tasks.push(.StepClosureParams { idx: 0 })
+        } else {
+            apply_refs(blob, mut r, c.fails.len())?
+            wk.finishes.push(.Closure { closure: c })
+        }
+        return
+    }
+    let special = match d.exprs[e.id] {
+        .Local { .. }
+        | .Let { .. }
+        | .Hole { .. } => true,
+        _ => false
+    }
+    if special {
+        apply_mark_expr(mut r, e.id)?
+        let node = d.exprs[e.id].clone()
+        match move node {
+            .Local { name } => {
+                d.exprs[e.id] = .Local { name: apply_local(mut r, name)? }
+            }
+            .Let { ty, value, body, .. } => {
+                wk.tasks.push(ApplyTask.FinishExpr { expr_id: e.id })
+                apply_push_expr(mut wk, body, false)
+                wk.tasks.push(ApplyTask.BindLet { ty: ty, value: value, body: body })
+                apply_push_expr(mut wk, value, false)
+            }
+            .Hole { expected_type, .. } => {
+                d.exprs[e.id] = .Hole { name: apply_text(blob, mut r)?, expected_type: expected_type }
+            }
+            _ => ()
+        }
+    } else {
+        let handled = match d.exprs[e.id] {
+            std.meta.ExprNode.CallClosure { closure, args } => {
+                apply_mark_expr(mut r, e.id)?
+                let label = apply_local(mut r, closure)?
+                wk.tasks.push(ApplyTask.FinishExpr { expr_id: e.id })
+                if args.len() > 0 { wk.tasks.push(ApplyTask.StepArgs { expr_id: e.id, idx: 0 }) }
+                wk.finishes.push(ApplyFinish.CallClosure { closure: label })
+                true
+            }
+            std.meta.ExprNode.TailLoop { inits, body } => {
+                let n = inits.len()
+                if n > 0 {
+                    apply_mark_expr(mut r, e.id)?
+                    wk.tasks.push(ApplyTask.FinishExpr { expr_id: e.id })
+                    apply_push_expr(mut wk, body, false)
+                    wk.tasks.push(ApplyTask.BindLoopInits { expr_id: e.id })
+                    wk.tasks.push(ApplyTask.StepLoopInit { expr_id: e.id, idx: 0 })
+                } else {
+                    apply_push_expr(mut wk, body, false)
+                }
+                true
+            }
+            std.meta.ExprNode.List { items, clause } => {
+                let n = items.len()
+                if clause is Option.Some { value: c } {
+                    apply_mark_expr(mut r, e.id)?
+                    wk.tasks.push(ApplyTask.FinishList { expr_id: e.id })
+                    wk.clauses.push(c.clone())
+                    apply_push_list_item(mut wk, c.body)
+                    if c.filter is Option.Some(fe) { apply_push_expr(mut wk, fe, false) }
+                    wk.tasks.push(ApplyTask.BindListClause)
+                    apply_push_source(mut wk, c.source)
+                }
+                if n > 0 { wk.tasks.push(ApplyTask.StepListItem { expr_id: e.id, idx: 0 }) }
+                true
+            }
+            _ => false
+        }
+        if !handled {
+            apply_step_children(d, mut r, mut wk, e.id)?
+        }
+    }
+}
+
+priv fn apply_step_children(d: blood.Def, mut r: NamesReader, mut wk: ApplyWork, expr_id: u64) fails { Gap } {
+    match d.exprs[expr_id] {
+        std.meta.ExprNode.Unit | std.meta.ExprNode.Param { .. } | std.meta.ExprNode.Def { .. } => ()
+        std.meta.ExprNode.Lit { lit } => if lit is std.meta.Literal.Int { r.int_lits = r.int_lits + 1 }
+        std.meta.ExprNode.Unary { operand: a, .. }
+        | std.meta.ExprNode.Break { value: a }
+        | std.meta.ExprNode.Return { value: a }
+        | std.meta.ExprNode.Fail { value: a }
+        | std.meta.ExprNode.Propagate { value: a }
+        | std.meta.ExprNode.ArrayRepeat { value: a, .. }
+        | std.meta.ExprNode.Region { body: a }
+        | std.meta.ExprNode.Scope { body: a, .. }
+        | std.meta.ExprNode.Fork { body: a }
+        | std.meta.ExprNode.Field { base: a, .. }
+        | std.meta.ExprNode.Assert { cond: a, .. }
+        | std.meta.ExprNode.Move { value: a } => apply_push_expr(mut wk, a, false)
+        std.meta.ExprNode.Binary { op, lhs, rhs } => {
+            apply_push_expr(mut wk, rhs, false)
+            if op is std.meta.BinOp.Or { wk.tasks.push(ApplyTask.Outlives { e: lhs, in_or: true }) }
+            apply_push_expr(mut wk, lhs, !(op is std.meta.BinOp.Or))
+        }
+        std.meta.ExprNode.Assign { place: a, value: b }
+        | std.meta.ExprNode.Index { base: a, index: b }
+        | std.meta.ExprNode.Defer { action: a, body: b }
+        | std.meta.ExprNode.Errdefer { action: a, body: b }
+        | std.meta.ExprNode.WithTimeout { duration: a, body: b, .. } => {
+            apply_push_expr(mut wk, b, false)
+            apply_push_expr(mut wk, a, false)
+        }
+        std.meta.ExprNode.ByteSlice { base, start, end } => {
+            apply_push_expr(mut wk, end, false)
+            apply_push_expr(mut wk, start, false)
+            apply_push_expr(mut wk, base, false)
+        }
+        std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+            if has_tail { apply_push_expr(mut wk, tail, false) }
+            if stmts.len() > 0 { wk.tasks.push(ApplyTask.StepExprSeq { expr_id: expr_id, idx: 0 }) }
+        }
+        std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+            apply_push_expr(mut wk, else_branch, false)
+            apply_push_expr(mut wk, then_branch, false)
+            apply_push_expr(mut wk, cond, true)
+        }
+        std.meta.ExprNode.Match { scrutinee: b, arms } | std.meta.ExprNode.Try { body: b, arms, .. } => {
+            if arms.len() > 0 { wk.tasks.push(ApplyTask.StepArm { expr_id: expr_id, idx: 0 }) }
+            apply_push_expr(mut wk, b, false)
+        }
+        std.meta.ExprNode.Recur { args } | std.meta.ExprNode.Tuple { items: args } | std.meta.ExprNode.All { arms: args } | std.meta.ExprNode.Race { arms: args } => {
+            if args.len() > 0 { wk.tasks.push(ApplyTask.StepExprSeq { expr_id: expr_id, idx: 0 }) }
+        }
+        std.meta.ExprNode.Call { args, .. } => {
+            if args.len() > 0 { wk.tasks.push(ApplyTask.StepArgs { expr_id: expr_id, idx: 0 }) }
+        }
+        std.meta.ExprNode.StructInit { fields, .. } | std.meta.ExprNode.EnumInit { fields, .. } => apply_begin_inits(d, mut r, mut wk, expr_id, fields.len())?
+        std.meta.ExprNode.StructUpdate { fields, base, .. } => {
+            apply_push_expr(mut wk, base, false)
+            apply_begin_inits(d, mut r, mut wk, expr_id, fields.len())?
+        }
+        std.meta.ExprNode.ProvideItems { items, body } => {
+            apply_push_expr(mut wk, body, false)
+            if items.len() > 0 { wk.tasks.push(ApplyTask.StepProvider { expr_id: expr_id, idx: 0 }) }
+        }
+        std.meta.ExprNode.Is { base, pattern } => {
+            apply_push_pat(mut wk, pattern, false)
+            apply_push_expr(mut wk, base, false)
+        }
+        std.meta.ExprNode.Destructure { value, else_body, pattern, body, .. } => {
+            apply_push_expr(mut wk, body, false)
+            apply_push_pat(mut wk, pattern, false)
+            if else_body is Option.Some(eb) { apply_push_expr(mut wk, eb, false) }
+            apply_push_expr(mut wk, value, false)
+        }
+        std.meta.ExprNode.For { each } => {
+            apply_push_expr(mut wk, each.body, false)
+            apply_push_pat(mut wk, each.binder, false)
+            if each.else_body is Option.Some(eb) { apply_push_expr(mut wk, eb, false) }
+            apply_push_source(mut wk, each.source)
+        }
+        std.meta.ExprNode.FailValue { value, on_fail } => {
+            if on_fail is std.meta.OnFail.Default { fallback } { apply_push_expr(mut wk, fallback, false) }
+            apply_push_expr(mut wk, value, false)
+        }
+        std.meta.ExprNode.Local { .. }
+        | std.meta.ExprNode.Let { .. }
+        | std.meta.ExprNode.Hole { .. }
+        | std.meta.ExprNode.CallClosure { .. }
+        | std.meta.ExprNode.TailLoop { .. }
+        | std.meta.ExprNode.Closure { .. }
+        | std.meta.ExprNode.List { .. }
+        | std.meta.ExprNode.Quote { .. }
+        | std.meta.ExprNode.Quoted { .. }
+        | std.meta.ExprNode.QuoteRead { .. }
+        | std.meta.ExprNode.QuoteLet { .. }
+        | std.meta.ExprNode.Bool { .. }
+        | std.meta.ExprNode.Int { .. }
+        | std.meta.ExprNode.Uint { .. }
+        | std.meta.ExprNode.LitU64 { .. }
+        | std.meta.ExprNode.LitI64 { .. }
+        | std.meta.ExprNode.Str { .. }
+        | std.meta.ExprNode.Buffer { .. }
+        | std.meta.ExprNode.Provide { .. } => fail Gap { what: "names: expression not in canonical codec" }
+    }
+}
+
+priv fn apply_step_pat(mut d: blood.Def, blob: [u8], mut r: NamesReader, mut wk: ApplyWork, p: std.meta.Pat, rebind: bool) fails { Gap } {
+    names_charge(mut r.visits)?
+    if p.id >= d.pats.len() || r.depth >= EVAL_TREE_STACK_LIMIT { fail Gap { what: "names: pattern depth or index" } }
+    r.depth = r.depth + 1
+    wk.tasks.push(ApplyTask.DecDepth)
+    let owned = match d.pats[p.id] {
+        .Bind { .. } => true,
+        _ => false
+    }
+    if owned {
+        apply_mark_pat(mut r, p.id)?
+        let node = d.pats[p.id].clone()
+        match move node {
+            .Bind { name } => {
+                d.pats[p.id] = .Bind { name: if rebind { apply_local(mut r, name)? } else { apply_bind(blob, mut r)? } }
+            }
+            _ => ()
+        }
+    } else {
+        match d.pats[p.id] {
+            std.meta.PatNode.Slice { prefix, rest, suffix } => {
+                let np = prefix.len()
+                let ns = suffix.len()
+                let has_bind = rest is Option.Some(std.meta.SliceRest.Bind { .. })
+                if has_bind { apply_mark_pat(mut r, p.id)?; wk.tasks.push(ApplyTask.FinishSlice { pat_id: p.id }) }
+                if ns > 0 { wk.tasks.push(ApplyTask.StepPatSeq { pat_id: p.id, idx: 0, rebind: rebind, phase: 1 }) }
+                if has_bind { wk.tasks.push(ApplyTask.BindSliceRest { pat_id: p.id, rebind: rebind }) }
+                if np > 0 { wk.tasks.push(ApplyTask.StepPatSeq { pat_id: p.id, idx: 0, rebind: rebind, phase: 0 }) }
+            }
+            std.meta.PatNode.Tuple { items } => if items.len() > 0 { wk.tasks.push(ApplyTask.StepPatSeq { pat_id: p.id, idx: 0, rebind: rebind, phase: 0 }) }
+            std.meta.PatNode.Variant { fields, .. } | std.meta.PatNode.Struct { fields, .. } => if fields.len() > 0 { wk.tasks.push(ApplyTask.StepPatSeq { pat_id: p.id, idx: 0, rebind: rebind, phase: 0 }) }
+            std.meta.PatNode.Or { alts } => if alts.len() > 0 { wk.tasks.push(ApplyTask.StepPatSeq { pat_id: p.id, idx: 0, rebind: rebind, phase: 0 }) }
+            std.meta.PatNode.Wildcard | std.meta.PatNode.Bare { .. } | std.meta.PatNode.Const { .. } | std.meta.PatNode.Range { .. } | std.meta.PatNode.Bind { .. } => ()
+            std.meta.PatNode.Lit { lit } => if lit is std.meta.Literal.Int { r.int_lits = r.int_lits + 1 }
+            std.meta.PatNode.Bool { .. } | std.meta.PatNode.U64 { .. } | std.meta.PatNode.I64 { .. } | std.meta.PatNode.Str { .. } => fail Gap { what: "names: pattern not in canonical codec" }
+        }
+    }
+}
+
+priv fn apply_step_outlives(d: blood.Def, mut r: NamesReader, mut wk: ApplyWork, e: std.meta.Expr, in_or: bool) fails { Gap } {
+    names_charge(mut r.visits)?
+    if r.depth >= EVAL_TREE_STACK_LIMIT { fail Gap { what: "names: exported expression depth or index" } }
+    let step = names_step_outlives(d, e, in_or)?
+    r.depth = r.depth + 1
+    wk.tasks.push(ApplyTask.DecDepth)
+    match step {
+        NamesOutlivesStep.None => ()
+        NamesOutlivesStep.ExportPat { pat } => wk.tasks.push(ApplyTask.ExportPat { p: pat })
+        NamesOutlivesStep.OutlivesPair { lhs, rhs } => {
+            wk.tasks.push(ApplyTask.Outlives { e: rhs, in_or: false })
+            wk.tasks.push(ApplyTask.Outlives { e: lhs, in_or: false })
+        }
+        NamesOutlivesStep.OutlivesOrPair { lhs, rhs } => {
+            wk.tasks.push(ApplyTask.Outlives { e: rhs, in_or: true })
+            wk.tasks.push(ApplyTask.Outlives { e: lhs, in_or: true })
+        }
+        NamesOutlivesStep.Fallback { e: fallback } => wk.tasks.push(ApplyTask.Outlives { e: fallback, in_or: false })
+    }
+}
+
+priv fn apply_step_export_pat(d: blood.Def, blob: [u8], mut r: NamesReader, mut wk: ApplyWork, p: std.meta.Pat) fails { Gap } {
+    names_charge(mut r.visits)?
+    if p.id >= d.pats.len() || r.depth >= EVAL_TREE_STACK_LIMIT { fail Gap { what: "names: exported pattern depth or index" } }
+    r.depth = r.depth + 1
+    wk.tasks.push(ApplyTask.DecDepth)
+    match d.pats[p.id] {
+        std.meta.PatNode.Bind { name } => if apply_bind(blob, mut r)? != name { fail Gap { what: "names: exported is binder mismatch" } }
+        std.meta.PatNode.Tuple { items } => {
+            if items.len() > 0 { wk.tasks.push(ApplyTask.StepExportPatSeq { pat_id: p.id, idx: 0, phase: 0 }) }
+        }
+        std.meta.PatNode.Variant { fields, .. } | std.meta.PatNode.Struct { fields, .. } => {
+            if fields.len() > 0 { wk.tasks.push(ApplyTask.StepExportPatSeq { pat_id: p.id, idx: 0, phase: 0 }) }
+        }
+        std.meta.PatNode.Or { alts } => if alts.len() > 0 { wk.tasks.push(ApplyTask.ExportPat { p: alts[0] }) }
+        std.meta.PatNode.Slice { prefix, rest, suffix } => {
+            if suffix.len() > 0 { wk.tasks.push(ApplyTask.StepExportPatSeq { pat_id: p.id, idx: 0, phase: 1 }) }
+            if rest is Option.Some(std.meta.SliceRest.Bind { .. }) { wk.tasks.push(ApplyTask.ExportSliceRest { pat_id: p.id }) }
+            if prefix.len() > 0 { wk.tasks.push(ApplyTask.StepExportPatSeq { pat_id: p.id, idx: 0, phase: 0 }) }
+        }
+        std.meta.PatNode.Wildcard | std.meta.PatNode.Lit { .. } | std.meta.PatNode.Bare { .. } | std.meta.PatNode.Const { .. } | std.meta.PatNode.Range { .. } => ()
+        std.meta.PatNode.Bool { .. } | std.meta.PatNode.U64 { .. } | std.meta.PatNode.I64 { .. } | std.meta.PatNode.Str { .. } => fail Gap { what: "names: exported pattern not in canonical codec" }
+    }
+}
+
+priv fn apply_step_quote(mut r: NamesReader, mut wk: ApplyWork) fails { Gap } {
+    names_charge(mut r.visits)?
+    if r.depth >= EVAL_TREE_STACK_LIMIT { fail Gap { what: "names: quote depth" } }
+    let tree = wk.qtrees.pop() ?? fail Gap { what: "names: quote stack underflow" }
+    r.depth = r.depth + 1
+    wk.tasks.push(ApplyTask.DecDepth)
+    match move tree {
+        std.meta.QuoteTree.Splice { expr } => {
+            wk.qframes.push(ApplyQFrame.Splice { expr: expr })
+            wk.tasks.push(ApplyTask.FinishQFrame)
+            apply_push_expr(mut wk, expr, false)
+        }
+        std.meta.QuoteTree.Block { stmts } => {
+            wk.qframes.push(ApplyQFrame.Block { stmts: stmts })
+            wk.tasks.push(ApplyTask.FinishQFrame)
+            apply_push_expr(mut wk, stmts, false)
+        }
+        std.meta.QuoteTree.Lit { literal } => {
+            if literal is std.meta.Literal.Int { r.int_lits = r.int_lits + 1 }
+            wk.qresults.push(std.meta.QuoteTree.Lit { literal: literal })
+        }
+        std.meta.QuoteTree.Binary { op, lhs, rhs } => {
+            wk.qframes.push(ApplyQFrame.Binary { op: op })
+            wk.tasks.push(ApplyTask.FinishQFrame)
+            wk.qtrees.push(rhs)
+            wk.tasks.push(ApplyTask.QuoteTree)
+            wk.qtrees.push(lhs)
+            wk.tasks.push(ApplyTask.QuoteTree)
+        }
+        std.meta.QuoteTree.Field { base, field } => {
+            let child: Option<std.meta.Expr> = if field is std.meta.QuoteName.Splice { expr } { Option.Some(expr) } else { Option.None }
+            wk.qframes.push(ApplyQFrame.Field { field: field })
+            wk.tasks.push(ApplyTask.FinishQFrame)
+            if child is Option.Some(expr) { apply_push_expr(mut wk, expr, false) }
+            wk.qtrees.push(base)
+            wk.tasks.push(ApplyTask.QuoteTree)
+        }
+        std.meta.QuoteTree.Method { base, member, args } => {
+            let child: Option<std.meta.Expr> = if member is std.meta.QuoteName.Splice { expr } { Option.Some(expr) } else { Option.None }
+            wk.qframes.push(ApplyQFrame.Method { member: member, args: args })
+            wk.tasks.push(ApplyTask.FinishQFrame)
+            apply_push_expr(mut wk, args, false)
+            if child is Option.Some(expr) { apply_push_expr(mut wk, expr, false) }
+            wk.qtrees.push(base)
+            wk.tasks.push(ApplyTask.QuoteTree)
+        }
+        std.meta.QuoteTree.Call { callee: a, args: b } => {
+            wk.qframes.push(ApplyQFrame.Call { callee: a, args: b })
+            wk.tasks.push(ApplyTask.FinishQFrame)
+            apply_push_expr(mut wk, b, false)
+            apply_push_expr(mut wk, a, false)
+        }
+        std.meta.QuoteTree.Record { ty: a, fields: b } => {
+            wk.qframes.push(ApplyQFrame.Record { ty: a, fields: b })
+            wk.tasks.push(ApplyTask.FinishQFrame)
+            apply_push_expr(mut wk, b, false)
+            apply_push_expr(mut wk, a, false)
+        }
+        std.meta.QuoteTree.Match { scrutinee, arms } => {
+            wk.qframes.push(ApplyQFrame.Match { arms: arms })
+            wk.tasks.push(ApplyTask.FinishQFrame)
+            apply_push_expr(mut wk, arms, false)
+            wk.qtrees.push(scrutinee)
+            wk.tasks.push(ApplyTask.QuoteTree)
+        }
+        std.meta.QuoteTree.Let { ty, value, body, .. } => {
+            wk.qframes.push(ApplyQFrame.Let { ty: ty })
+            wk.tasks.push(ApplyTask.FinishQFrame)
+            wk.tasks.push(ApplyTask.RestoreQScope)
+            wk.qtrees.push(body)
+            wk.tasks.push(ApplyTask.QuoteTree)
+            wk.tasks.push(ApplyTask.BindQLet)
+            wk.qtrees.push(value)
+            wk.tasks.push(ApplyTask.QuoteTree)
+            apply_push_expr(mut wk, ty, false)
+        }
+        std.meta.QuoteTree.Local { name } => {
+            let resolved = apply_scoped_local(wk.qscope, name, 'q', "quoted local", mut r.text_bytes)?
+            wk.qresults.push(std.meta.QuoteTree.Local { name: resolved })
+        }
+    }
+}
+
+priv fn apply_step_finish_qframe(mut wk: ApplyWork) fails { Gap } {
+    let frame = wk.qframes.pop() ?? fail Gap { what: "names: quote frame stack underflow" }
+    match move frame {
+        ApplyQFrame.Splice { expr } => wk.qresults.push(std.meta.QuoteTree.Splice { expr: expr })
+        ApplyQFrame.Block { stmts } => wk.qresults.push(std.meta.QuoteTree.Block { stmts: stmts })
+        ApplyQFrame.Call { callee, args } => wk.qresults.push(std.meta.QuoteTree.Call { callee: callee, args: args })
+        ApplyQFrame.Record { ty, fields } => wk.qresults.push(std.meta.QuoteTree.Record { ty: ty, fields: fields })
+        ApplyQFrame.Binary { op } => {
+            let rhs = wk.qresults.pop() ?? fail Gap { what: "names: quote result stack underflow" }
+            let lhs = wk.qresults.pop() ?? fail Gap { what: "names: quote result stack underflow" }
+            wk.qresults.push(std.meta.QuoteTree.Binary { op: op, lhs: lhs, rhs: rhs })
+        }
+        ApplyQFrame.Field { field } => {
+            let base = wk.qresults.pop() ?? fail Gap { what: "names: quote result stack underflow" }
+            wk.qresults.push(std.meta.QuoteTree.Field { base: base, field: field })
+        }
+        ApplyQFrame.Method { member, args } => {
+            let base = wk.qresults.pop() ?? fail Gap { what: "names: quote result stack underflow" }
+            wk.qresults.push(std.meta.QuoteTree.Method { base: base, member: member, args: args })
+        }
+        ApplyQFrame.Match { arms } => {
+            let scrutinee = wk.qresults.pop() ?? fail Gap { what: "names: quote result stack underflow" }
+            wk.qresults.push(std.meta.QuoteTree.Match { scrutinee: scrutinee, arms: arms })
+        }
+        ApplyQFrame.Let { ty } => {
+            let body = wk.qresults.pop() ?? fail Gap { what: "names: quote result stack underflow" }
+            let value = wk.qresults.pop() ?? fail Gap { what: "names: quote result stack underflow" }
+            let name = wk.qnames.pop() ?? fail Gap { what: "names: quote name stack underflow" }
+            wk.qresults.push(std.meta.QuoteTree.Let { name: name, ty: ty, value: value, body: body })
+        }
+    }
+}
+
+priv fn apply_step_finish_expr(mut d: blood.Def, mut wk: ApplyWork, expr_id: u64) fails { Gap } {
+    let fin = wk.finishes.pop() ?? fail Gap { what: "names: finish stack underflow" }
+    match move fin {
+        ApplyFinish.Let { ty, value, body, name } => {
+            d.exprs[expr_id] = std.meta.ExprNode.Let { ty: ty, value: value, name: name, body: body }
+        }
+        ApplyFinish.CallClosure { closure } => {
+            let old = std.mem.replace<std.meta.ExprNode>(mut d.exprs[expr_id], std.meta.ExprNode.Unit)
+            match move old {
+                std.meta.ExprNode.CallClosure { args, .. } => {
+                    d.exprs[expr_id] = std.meta.ExprNode.CallClosure { closure: closure, args: args }
+                }
+                _ => fail Gap { what: "names: call closure finish node" }
+            }
+        }
+        ApplyFinish.TailLoop { names } => {
+            let old = std.mem.replace<std.meta.ExprNode>(mut d.exprs[expr_id], std.meta.ExprNode.Unit)
+            match move old {
+                std.meta.ExprNode.TailLoop { inits, body } => {
+                    if inits.len() != names.len() { fail Gap { what: "names: loop initializer count" } }
+                    for k in 0..names.len() {
+                        let ty = inits[k].ty
+                        let value = inits[k].value
+                        let name = std.mem.replace<str>(mut names[k], "")
+                        inits[k] = std.meta.LoopInit { name: name, ty: ty, value: value }
+                    }
+                    d.exprs[expr_id] = std.meta.ExprNode.TailLoop { inits: inits, body: body }
+                }
+                _ => fail Gap { what: "names: loop finish node" }
+            }
+        }
+        ApplyFinish.Closure { closure } => {
+            d.exprs[expr_id] = std.meta.ExprNode.Closure { closure: closure }
+        }
+        ApplyFinish.Quote { builder } => {
+            let tree = wk.qresults.pop() ?? fail Gap { what: "names: quote result stack underflow" }
+            let old = std.mem.replace<std.meta.ExprNode>(mut d.exprs[expr_id], std.meta.ExprNode.Unit)
+            let builders = match move old {
+                std.meta.ExprNode.Quote { quote } => {
+                    let std.meta.Quote { builders, .. } = move quote
+                    builders
+                }
+                _ => fail Gap { what: "names: quote finish node" },
+            }
+            d.exprs[expr_id] = std.meta.ExprNode.Quote { quote: std.meta.Quote { builder: builder, builders: builders, tree: tree } }
+        }
+    }
+}
+
+priv fn apply_run(mut d: blood.Def, blob: [u8], mut r: NamesReader, mut wk: ApplyWork) fails { Gap } {
+    loop {
+        let task = wk.tasks.pop() ?? break
+        match task {
+            ApplyTask.Expr { e, keep } => apply_step_expr(mut d, blob, mut r, mut wk, e, keep)?
+            ApplyTask.Pat { p, rebind } => apply_step_pat(mut d, blob, mut r, mut wk, p, rebind)?
+            ApplyTask.Outlives { e, in_or } => apply_step_outlives(d, mut r, mut wk, e, in_or)?
+            ApplyTask.ExportPat { p } => apply_step_export_pat(d, blob, mut r, mut wk, p)?
+            ApplyTask.QuoteTree => apply_step_quote(mut r, mut wk)?
+            ApplyTask.SaveScope => {
+                names_charge(mut r.visits)?
+                wk.scope_marks.push(r.scope.len())
+            }
+            ApplyTask.RestoreScope => {
+                names_charge(mut r.visits)?
+                let mark = wk.scope_marks.pop() ?? fail Gap { what: "names: scope mark stack underflow" }
+                r.scope.truncate(mark)
+            }
+            ApplyTask.DecDepth => {
+                names_charge(mut r.visits)?
+                r.depth = r.depth - 1
+            }
+            ApplyTask.FinishExpr { expr_id } => apply_step_finish_expr(mut d, mut wk, expr_id)?
+            ApplyTask.BindLet { ty, value, body } => {
+                names_charge(mut r.visits)?
+                let label = apply_bind(blob, mut r)?
+                wk.finishes.push(ApplyFinish.Let { ty: ty, value: value, body: body, name: label })
+            }
+            ApplyTask.BindLoopInits { expr_id } => {
+                let n: u64 = match d.exprs[expr_id] {
+                    std.meta.ExprNode.TailLoop { inits, .. } => inits.len(),
+                    _ => fail Gap { what: "names: loop initializer node" }
+                }
+                names_charge_n(mut r.visits, n)?
+                let names: Vec<str> = []
+                for _ in 0..n {
+                    names.push(apply_bind(blob, mut r)?)
+                }
+                wk.finishes.push(ApplyFinish.TailLoop { names: names })
+            }
+            ApplyTask.BindListClause => {
+                names_charge(mut r.visits)?
+                let c = wk.clauses.pop() ?? fail Gap { what: "names: list clause stack underflow" }
+                let binder = apply_bind(blob, mut r)?
+                wk.clauses.push(std.meta.ListClause { ty: c.ty, source: c.source, binder: binder, filter: c.filter, body: c.body })
+            }
+            ApplyTask.BindSliceRest { pat_id, rebind } => {
+                if !rebind { names_charge(mut r.visits)? }
+                let label: str = match d.pats[pat_id] {
+                    std.meta.PatNode.Slice { rest, .. } => if rest is Option.Some(std.meta.SliceRest.Bind { name }) {
+                        if rebind { apply_local(mut r, name)? } else { apply_bind(blob, mut r)? }
+                    } else {
+                        fail Gap { what: "names: slice rest binder node" }
+                    }
+                    _ => fail Gap { what: "names: slice rest binder node" }
+                }
+                wk.slice_names.push(label)
+            }
+            ApplyTask.FinishSlice { pat_id } => {
+                let label = wk.slice_names.pop() ?? fail Gap { what: "names: slice name stack underflow" }
+                let old = std.mem.replace<std.meta.PatNode>(mut d.pats[pat_id], std.meta.PatNode.Wildcard)
+                match move old {
+                    std.meta.PatNode.Slice { prefix, suffix, .. } => {
+                        d.pats[pat_id] = std.meta.PatNode.Slice { prefix: prefix, rest: Option.Some { value: std.meta.SliceRest.Bind { name: label } }, suffix: suffix }
+                    }
+                    _ => fail Gap { what: "names: slice finish node" }
+                }
+            }
+            ApplyTask.ExportSliceRest { pat_id } => {
+                names_charge(mut r.visits)?
+                match d.pats[pat_id] {
+                    std.meta.PatNode.Slice { rest, .. } => {
+                        if rest is Option.Some(std.meta.SliceRest.Bind { name }) {
+                            if apply_bind(blob, mut r)? != name { fail Gap { what: "names: exported is binder mismatch" } }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            ApplyTask.FinishList { expr_id } => {
+                let updated_clause = wk.clauses.pop() ?? fail Gap { what: "names: list clause stack underflow" }
+                let old = std.mem.replace<std.meta.ExprNode>(mut d.exprs[expr_id], std.meta.ExprNode.Unit)
+                match move old {
+                    std.meta.ExprNode.List { items, .. } => {
+                        d.exprs[expr_id] = std.meta.ExprNode.List { items: items, clause: Option.Some { value: updated_clause } }
+                    }
+                    _ => fail Gap { what: "names: list finish node" }
+                }
+            }
+            ApplyTask.InitNext { expr_id } => apply_step_init(d, blob, mut r, mut wk, expr_id)?
+            ApplyTask.FinishInit { expr_id } => {
+                let st = wk.init_states.pop() ?? fail Gap { what: "names: initializer stack underflow" }
+                let ApplyInitState { count, ordinals, .. } = move st
+                if count > 1 { r.inits.push(NamesInit { expr: expr_id, ordinals: ordinals }) }
+            }
+            ApplyTask.BindQLet => {
+                let label = names_read_text_copies(blob, mut r.at, mut r.text_bytes, 0)?
+                wk.qscope_marks.push(wk.qscope.len())
+                wk.qscope.push(label.clone())
+                wk.qnames.push(label)
+            }
+            ApplyTask.RestoreQScope => {
+                let mark = wk.qscope_marks.pop() ?? fail Gap { what: "names: quote scope mark stack underflow" }
+                wk.qscope.truncate(mark)
+            }
+            ApplyTask.PopQScope => {
+                let saved = wk.qscopes.pop() ?? fail Gap { what: "names: quote scope stack underflow" }
+                wk.qscope = saved
+            }
+            ApplyTask.FinishQFrame => apply_step_finish_qframe(mut wk)?
+            ApplyTask.StepExprSeq { expr_id, idx } => apply_step_expr_seq(d, mut r, mut wk, expr_id, idx)?
+            ApplyTask.StepArgs { expr_id, idx } => apply_step_args(d, mut r, mut wk, expr_id, idx)?
+            ApplyTask.StepLoopInit { expr_id, idx } => apply_step_loop_init(d, mut r, mut wk, expr_id, idx)?
+            ApplyTask.StepListItem { expr_id, idx } => apply_step_list_item(d, mut r, mut wk, expr_id, idx)?
+            ApplyTask.StepProvider { expr_id, idx } => apply_step_provider(d, mut r, mut wk, expr_id, idx)?
+            ApplyTask.StepArm { expr_id, idx } => apply_step_arm(d, mut r, mut wk, expr_id, idx)?
+            ApplyTask.StepPatSeq { pat_id, idx, rebind, phase } => apply_step_pat_seq(d, mut r, mut wk, pat_id, idx, rebind, phase)?
+            ApplyTask.StepExportPatSeq { pat_id, idx, phase } => apply_step_export_pat_seq(d, mut r, mut wk, pat_id, idx, phase)?
+            ApplyTask.StepClosureParams { idx } => apply_step_closure_params(blob, mut r, mut wk, idx)?
+        }
+    }
+}
+
+priv fn apply_suffix(blob: [u8], mut r: NamesReader) fails { Gap } {
+    if r.at < blob.len() {
+        let next_at = names_check_char_ords(blob, r.at, r.int_lits, mut r.visits, mut r.text_bytes, mut r.extra)?
+        r.at = next_at
+    }
+    if r.at != blob.len() { fail Gap { what: "names: trailing bytes" } }
+    names_charge(mut r.visits)?
+}

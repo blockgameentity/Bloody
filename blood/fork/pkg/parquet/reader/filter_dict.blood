@@ -1,0 +1,372 @@
+/// Selection-bitset word helpers and dictionary predicate evaluation.
+namespace parquet
+
+/// Extract the 64-bit slice of `sel` starting at bit `bit_off` (up to `max_bits`, `<= 64`).
+@inline(always)
+@overflow(wrap)
+priv fn bitset_load_word(sel: [u64], bit_off: u64, max_bits: u64) -> u64 {
+    if max_bits == 0 {
+        return 0
+    }
+    let wi: u64 = bit_off >> 6
+    let sh: u64 = bit_off & 63
+    let raw: u64 = if sh == 0 {
+        sel[wi]
+    } else {
+        let lo: u64 = sel[wi] >> sh
+        let hi: u64 = if wi + 1 < sel.len() && (64 - sh) < max_bits {
+            sel[wi + 1] << (64 - sh)
+        } else {
+            0
+        }
+        lo | hi
+    }
+    if max_bits >= 64 { raw } else { raw & ((1u64 << max_bits) - 1) }
+}
+
+/// Apply `sel &= mask` over `n_bits` (`<= 64`) starting at bit `bit_off` in `sel`.
+@inline(always)
+@overflow(wrap)
+priv fn bitset_and_word(mut sel: [u64], bit_off: u64, n_bits: u64, mask_in: u64) {
+    if n_bits == 0 {
+        return
+    }
+    let keep_outside: u64 = if n_bits >= 64 { 0 } else { ((1u64 << n_bits) - 1) ^ std.u64.MAX }
+    let mask: u64 = mask_in | keep_outside
+    let wi: u64 = bit_off >> 6
+    let sh: u64 = bit_off & 63
+    if sh == 0 {
+        sel[wi] = sel[wi] & mask
+    } else {
+        let lo_mask: u64 = (mask << sh) | ((1u64 << sh) - 1)
+        sel[wi] = sel[wi] & lo_mask
+        if wi + 1 < sel.len() && sh + n_bits > 64 {
+            let hi_mask: u64 = (mask >> (64 - sh)) | (std.u64.MAX << sh)
+            sel[wi + 1] = sel[wi + 1] & hi_mask
+        }
+    }
+}
+
+/// Validate that `value` matches physical column type `pt`, mirroring `apply_pred_plain`.
+priv fn check_predicate_type(pt: PhysicalType, value: PredValue) fails { Error } {
+    if pt == .Int64 {
+        if !(value is .Int { .. }) { fail .InvalidQuery { msg: "INT64 predicate requires integer literal" } }
+    } else if pt == .Int32 {
+        if !(value is .Int { .. }) { fail .InvalidQuery { msg: "INT32 predicate requires integer literal" } }
+    } else if pt == .Double {
+        if value is .Bytes { .. } { fail .InvalidQuery { msg: "DOUBLE predicate requires numeric literal" } }
+    } else if pt == .ByteArray {
+        if !(value is .Bytes { .. }) { fail .InvalidQuery { msg: "BYTE_ARRAY predicate requires string literal" } }
+    } else {
+        fail .UnsupportedType { code: physical_type_code(pt) }
+    }
+}
+
+/// Evaluate `pred` on one column chunk and AND matching rows into `sc.sel_bits`.
+priv fn apply_predicate_chunk(
+    chunk: [u8],
+    codec: CompressionCodec,
+    pt: PhysicalType,
+    is_optional: bool,
+    rg_rows: u64,
+    pred: Predicate,
+    mut sc: QueryScratch,
+) fails { Error } {
+    check_predicate_type(pt, pred.value)?
+    let pos: u64 = 0
+    let row_pos: u64 = 0
+    let has_dict: bool = false
+    let dict_len: u64 = 0
+    let dict_eq_code: Option<u32> = .None
+    let dict_eq_ready: bool = false
+    let dict_eq_impossible: bool = false
+    let dict_match: Vec<u64> = []
+    let dict_match_built: bool = false
+    let dict_match_all: bool = false
+    let dict_match_none: bool = false
+    while row_pos < rg_rows {
+        let (hdr, body_off) = parse_page_header(chunk, pos)?
+        let comp_len: u64 = hdr.compressed_page_size.to_u64()
+        let body: [u8] = chunk[body_off..body_off + comp_len]
+        pos = body_off + comp_len
+        if hdr.page_type == .DictionaryPage {
+            dict_len = load_dictionary_page(hdr, body, codec, pt, mut sc)?
+            has_dict = true
+            dict_eq_code = .None
+            dict_eq_ready = false
+            dict_eq_impossible = false
+            dict_match_built = false
+            dict_match_all = false
+            dict_match_none = false
+            // Dictionary pushdown for equality: count matches across the entire dictionary.
+            // Use the single-code fast path only when strictly one entry matches (and not float),
+            // so duplicate dictionary entries and `-0.0`/`+0.0` fall back to the general path.
+            if pred.op == .Eq {
+                dict_eq_ready = true
+                let match_count: u64 = 0
+                let first_code: u32 = 0
+                for di in 0..dict_len {
+                    if eval_dict_pred(sc.dict_i32, sc.dict_i64, sc.dict_f64, sc.dict_str_data, sc.dict_str_off, pt, pred, di) {
+                        if match_count == 0 { first_code = di.to_u32() }
+                        match_count += 1
+                        if match_count > 1 { break }
+                    }
+                }
+                if match_count == 0 {
+                    dict_eq_impossible = true
+                } else if match_count == 1 && pt != .Double && pt != .Float {
+                    dict_eq_code = .Some(first_code)
+                }
+            }
+            continue
+        }
+        if hdr.page_type == .IndexPage {
+            continue
+        }
+        let page_nv: u64 = data_page_num_values(hdr)?
+        if page_nv > rg_rows - row_pos {
+            fail .InvalidPage
+        }
+        // Skip decompressing pages that have zero surviving rows.
+        if !bitset_any_in_range(sc.sel_bits, row_pos, page_nv) {
+            row_pos += page_nv
+            continue
+        }
+        let pp = prepare_data_page(hdr, body, codec, is_optional, mut sc)?
+        let is_dict: bool = pp.encoding == .PlainDictionary || pp.encoding == .RleDictionary
+        // Fast path: all-null page, or dictionary equality where the target is absent from the dictionary.
+        if pp.non_null == 0 || (is_dict && dict_eq_ready && dict_eq_impossible) {
+            let sel_s: [u64] = sc.sel_bits.view_of_mut()
+            bitset_clear_range(mut sel_s, row_pos, page_nv)
+            row_pos += page_nv
+            continue
+        }
+        let pay: [u8] = page_payload(pp, body, sc.page_buf.view_of())
+        // Fast path: dense RLE_DICTIONARY / PLAIN_DICTIONARY equality with direct SWAR bitset scan.
+        if is_dict && pp.all_valid && dict_eq_code is .Some(tcode) {
+            if pay.len() == 0 { fail .Truncated }
+            let sel_s: [u64] = sc.sel_bits.view_of_mut()
+            filter_and_rle_eq_dense(pay[1..pay.len()], pay[0].to_u64(), pp.non_null, tcode, dict_len, row_pos, mut sel_s)?
+            row_pos += page_nv
+            continue
+        }
+        // General dictionary path (nullable or non-Eq predicate).
+        if is_dict {
+            if !has_dict { fail .InvalidDictionary }
+            let sel_s: [u64] = sc.sel_bits.view_of_mut()
+            let use_bits: bool = dict_match_built
+            if !use_bits {
+                if bitset_count_range(sel_s, row_pos, page_nv) >= dict_len {
+                    bitset_reset(mut dict_match, dict_len, false)?
+                    let dm_mut: [u64] = dict_match.view_of_mut()
+                    let mc: u64 = 0
+                    let only_code: u32 = 0
+                    for di in 0..dict_len {
+                        if eval_dict_pred(sc.dict_i32, sc.dict_i64, sc.dict_f64, sc.dict_str_data, sc.dict_str_off, pt, pred, di) {
+                            bitset_set(mut dm_mut, di)
+                            if mc == 0 { only_code = di.to_u32() }
+                            mc += 1
+                        }
+                    }
+                    dict_match_built = true
+                    dict_match_all = mc == dict_len
+                    dict_match_none = mc == 0
+                    if mc == 1 && !dict_match_all {
+                        dict_eq_code = .Some(only_code)
+                    }
+                    use_bits = true
+                }
+            }
+            if pp.all_valid && use_bits {
+                if dict_eq_code is .Some(tcode) {
+                    if pay.len() == 0 { fail .Truncated }
+                    filter_and_rle_eq_dense(pay[1..pay.len()], pay[0].to_u64(), pp.non_null, tcode, dict_len, row_pos, mut sel_s)?
+                } else {
+                    filter_and_rle_bitset_dense(pay, pp.non_null, dict_len, dict_match.view_of(), dict_match_all, dict_match_none, row_pos, mut sel_s)?
+                }
+                row_pos += page_nv
+                continue
+            }
+            decode_dict_codes(pay, pp.non_null, mut sc.codes)?
+            let codes_s: [u32] = sc.codes.view_of()
+            if dict_len <= 0xffff_ffffu64 {
+                let vlim = std.simd.u32x8.splat(dict_len.to_u32())
+                let ci: u64 = 0u64
+                while pp.non_null - ci >= 8u64 {
+                    if (std.simd.u32x8.load_slice(codes_s, ci) >= vlim).bitmask() != 0u32 { fail .InvalidDictionary }
+                    ci += 8u64
+                }
+                while ci < pp.non_null {
+                    if codes_s[ci].to_u64() >= dict_len { fail .InvalidDictionary }
+                    ci += 1u64
+                }
+            }
+            if use_bits {
+                if dict_match_none {
+                    bitset_clear_range(mut sel_s, row_pos, page_nv)
+                } else {
+                    apply_pred_dict_bits(codes_s, pp.num_values, sc.def_bits, dict_match.view_of(), dict_match_all, row_pos, mut sel_s)
+                }
+            } else {
+                apply_pred_dict_direct(codes_s, pp, sc.def_bits, sc.dict_i32, sc.dict_i64, sc.dict_f64, sc.dict_str_data, sc.dict_str_off, pt, pred, row_pos, mut sel_s)
+            }
+            row_pos += page_nv
+            continue
+        }
+        // PLAIN encoding path.
+        if pp.encoding == .Plain {
+            let sel_s: [u64] = sc.sel_bits.view_of_mut()
+            apply_pred_plain(pay, pp, pt, pred, sc.def_bits, row_pos, mut sel_s)?
+            row_pos += page_nv
+            continue
+        }
+        // DELTA_BINARY_PACKED encoding path.
+        if pp.encoding == .DeltaBinaryPacked && (pt == .Int32 || pt == .Int64) {
+            decode_delta_binary_packed_i64(pay, pp.non_null, pt == .Int32, mut sc.delta_vals)?
+            let target_i: i64 = match pred.value {
+                .Int { v } => v,
+                _ => fail .InvalidQuery { msg: "integer predicate expected" },
+            }
+            let sel_s: [u64] = sc.sel_bits.view_of_mut()
+            apply_pred_delta_vals(sc.delta_vals.view_of(), pp, pred.op, target_i, sc.def_bits, row_pos, mut sel_s)
+            row_pos += page_nv
+            continue
+        }
+        fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
+    }
+}
+
+@inline(always)
+priv fn eval_dict_pred(
+    dict_i32: [i32],
+    dict_i64: [i64],
+    dict_f64: [f64],
+    dict_str_data: [u8],
+    dict_str_off: [u64],
+    pt: PhysicalType,
+    pred: Predicate,
+    code: u64,
+) -> bool {
+    match pred.value {
+        .Int { v } => {
+            if pt == .Double {
+                eval_cmp_f64_i64(dict_f64[code], pred.op, v)
+            } else {
+                let xv: i64 = if pt == .Int32 { dict_i32[code].to_i64() } else { dict_i64[code] }
+                eval_cmp_i64(xv, pred.op, v)
+            }
+        },
+        .Float { v } => eval_cmp_f64(dict_f64[code], pred.op, v),
+        .Bytes { v } => {
+            let s0: u64 = dict_str_off[code]
+            let s1: u64 = dict_str_off[code + 1]
+            eval_cmp_bytes(dict_str_data[s0..s1], pred.op, v)
+        },
+    }
+}
+
+/// Apply a precomputed dictionary match bitset to a nullable page (caller handles `all_valid`).
+@overflow(wrap)
+priv fn apply_pred_dict_bits(
+    codes: [u32],
+    num_values: u64,
+    def_bits: [u64],
+    dict_match: [u64],
+    match_all: bool,
+    row_pos: u64,
+    mut sel: [u64],
+) {
+    let pw_cnt: u64 = bitset_words(num_values)
+    let vi: u64 = 0
+    for pw in 0..pw_cnt {
+        let base: u64 = pw * 64
+        let nb: u64 = if num_values - base < 64 { num_values - base } else { 64 }
+        let dm: u64 = def_bits[pw]
+        let sm: u64 = bitset_load_word(sel, row_pos + base, nb)
+        if sm != 0 {
+            let hit: u64 = dm & sm
+            if match_all {
+                bitset_and_word(mut sel, row_pos + base, nb, hit)
+            } else {
+                let keep: u64 = 0
+                let w: u64 = hit
+                if hit == dm {
+                    let r: u64 = vi
+                    while w != 0 {
+                        let tz: u64 = w.trailing_zeros()
+                        w &= w - 1
+                        keep |= (if bitset_test(dict_match, codes[r].to_u64()) { 1 } else { 0 }) << tz
+                        r += 1
+                    }
+                } else {
+                    while w != 0 {
+                        let tz: u64 = w.trailing_zeros()
+                        w &= w - 1
+                        let rank: u64 = if dm == std.u64.MAX { tz } else { popcount64(dm & ((1 << tz) - 1)) }
+                        keep |= (if bitset_test(dict_match, codes[vi + rank].to_u64()) { 1 } else { 0 }) << tz
+                    }
+                }
+                bitset_and_word(mut sel, row_pos + base, nb, keep)
+            }
+        }
+        vi += popcount64(dm)
+    }
+}
+
+@overflow(wrap)
+priv fn apply_pred_dict_direct(
+    codes: [u32],
+    pp: PreparedPage,
+    def_bits: [u64],
+    dict_i32: [i32],
+    dict_i64: [i64],
+    dict_f64: [f64],
+    dict_str_data: [u8],
+    dict_str_off: [u64],
+    pt: PhysicalType,
+    pred: Predicate,
+    row_pos: u64,
+    mut sel: [u64],
+) {
+    let pw_cnt: u64 = bitset_words(pp.num_values)
+    if pp.all_valid {
+        for pw in 0..pw_cnt {
+            let base: u64 = pw * 64
+            let nb: u64 = if pp.num_values - base < 64 { pp.num_values - base } else { 64 }
+            let sm: u64 = bitset_load_word(sel, row_pos + base, nb)
+            if sm == 0 { continue }
+            let keep: u64 = 0
+            let w: u64 = sm
+            while w != 0 {
+                let tz: u64 = w.trailing_zeros()
+                w &= w - 1
+                if eval_dict_pred(dict_i32, dict_i64, dict_f64, dict_str_data, dict_str_off, pt, pred, codes[base + tz].to_u64()) {
+                    keep |= 1u64 << tz
+                }
+            }
+            bitset_and_word(mut sel, row_pos + base, nb, keep)
+        }
+    } else {
+        let vi: u64 = 0
+        for pw in 0..pw_cnt {
+            let base: u64 = pw * 64
+            let nb: u64 = if pp.num_values - base < 64 { pp.num_values - base } else { 64 }
+            let dm: u64 = def_bits[pw]
+            let sm: u64 = bitset_load_word(sel, row_pos + base, nb)
+            if sm != 0 {
+                let keep: u64 = 0
+                let w: u64 = dm & sm
+                while w != 0 {
+                    let tz: u64 = w.trailing_zeros()
+                    w &= w - 1
+                    let rank: u64 = popcount64(dm & ((1u64 << tz) - 1))
+                    if eval_dict_pred(dict_i32, dict_i64, dict_f64, dict_str_data, dict_str_off, pt, pred, codes[vi + rank].to_u64()) {
+                        keep |= 1u64 << tz
+                    }
+                }
+                bitset_and_word(mut sel, row_pos + base, nb, keep)
+            }
+            vi += popcount64(dm)
+        }
+    }
+}

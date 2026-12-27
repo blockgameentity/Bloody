@@ -1,0 +1,507 @@
+/// Witness-plan reconstruction (`il_plan_from_witnesses`) and independent per-wave inline
+/// rewrite validation (`cbr_check_inline_wave`, `cbr_check_inline_vm`) for `inline_opt.blood`.
+namespace blood.emit;
+
+/// Borrowed witness slice, leaf catalog, and growth budget for independent inline-wave checks.
+@derive(Copy)
+priv struct CbrInlineWaveCtx {
+    priv witnesses: view Vec<RewriteWitness>
+    priv pos: u64
+    priv end: u64
+    priv leaves: view Vec<compiler.UnitLeaf>
+    priv remaining_growth: u64
+}
+
+priv fn il_plan_from_witnesses(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    before: compiler.BirFunction,
+    bo: compiler.FnOwnership,
+    wave: CbrInlineWaveCtx,
+    mut idx: IlLeafIndex,
+    mut loc: compiler.LocalOperands,
+) -> Option<IlWaveLayout> {
+    let nb = before.blocks.len()
+    if nb > INLINE_MAX_CALLER_BLOCKS || wave.pos >= wave.end { return .None }
+    let reached = cbr_reachable_blocks(before)
+    let cur_ns = before.slots.len()
+    let cur_nr = before.reg_types.len()
+    let cur_nb = nb
+    let added: u64 = 0u64
+    let plans: Vec<IlSitePlan> = Vec.with_capacity(wave.end - wave.pos)
+    let prev_bi: u64 = 0u64
+    let prev_ii: u64 = 0u64
+    let has_prev = false
+    let cur_st_bi: u64 = std.u64.MAX
+    let cur_st_ii: u64 = 0u64
+    let cur_st: Vec<compiler.SlotState> = []
+
+    for wi in wave.pos..wave.end {
+        let .Inline(w) = wave.witnesses[wi] else { return .None }
+        let bi = w.call_block.to_u64()
+        let ii = w.call_inst.to_u64()
+        if bi >= nb || !reached[bi] || ii >= before.blocks[bi].insts.len() { return .None }
+        if has_prev && (bi < prev_bi || (bi == prev_bi && ii <= prev_ii)) { return .None }
+        has_prev = true
+        prev_bi = bi
+        prev_ii = ii
+        if cur_st_bi != bi {
+            cur_st_bi = bi
+            cur_st_ii = 0u64
+            cur_st = bo.blocks[bi].entry.clone()
+        }
+        while cur_st_ii < ii {
+            il_apply_caller_changes(bo.blocks[bi].insts, cur_st_ii, mut cur_st)
+            cur_st_ii += 1u64
+        }
+        let .Some(li) = idx.by_def.lookup(w.callee_def) else { return .None }
+        if li != w.leaf_idx.to_u64() { return .None }
+        let callee = wave.leaves[li].function
+        if cur_nb + callee.blocks.len() + 1u64 > INLINE_MAX_CALLER_BLOCKS { return .None }
+        let .Some(info) = il_get_leaf_info(mut idx, m, mut vm, before.def, before.target_mask, li, callee, mut loc) else {
+            return .None
+        }
+        let cost = il_leaf_cost(info.total_insts)
+        if added + cost > wave.remaining_growth { return .None }
+        let site = IlSiteTarget { caller: before, bo, bi, ii, li, callee, info }
+        let .Some((plan, nns, nnr, nnb)) = il_build_site_plan(
+            mut vm, site, move cur_st.clone(), cur_ns, cur_nr, cur_nb,
+        ) else { return .None }
+        let ew = plan.witness
+        if w.entry_block != ew.entry_block || w.cont_block != ew.cont_block
+            || w.slot_base != ew.slot_base || w.reg_base != ew.reg_base
+            || w.res_slot != ew.res_slot
+        {
+            return .None
+        }
+        plans.push(plan)
+        cur_ns = nns
+        cur_nr = nnr
+        cur_nb = nnb
+        added += cost
+    }
+    .Some(IlWaveLayout { plans, end_ns: cur_ns, end_nr: cur_nr, end_nb: cur_nb, added })
+}
+
+priv fn il_check_wave_tables(
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    bo: compiler.FnOwnership,
+    ao: compiler.FnOwnership,
+    layout: IlWaveLayout,
+    leaves: Vec<compiler.UnitLeaf>,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    let old_ns = before.slots.len()
+    let old_nr = before.reg_types.len()
+    if after.slots.len() != layout.end_ns { return .Some(.SlotMismatch) }
+    if after.reg_types.len() != layout.end_nr { return .Some(.SlotMismatch) }
+    if after.blocks.len() != layout.end_nb { return .Some(.BlockCountMismatch) }
+    for s in 0..old_ns {
+        if before.slots[s].id.to_u64() != s || !cbr_pack_eq(before.slots[s], after.slots[s], mut sc) {
+            return .Some(.SlotMismatch)
+        }
+        if !cbr_rc_eq(bo.slots[s], ao.slots[s]) { return .Some(.OwnershipMismatch) }
+    }
+    for r in 0..old_nr {
+        if before.reg_types[r] != after.reg_types[r] { return .Some(.SignatureMismatch) }
+        if !cbr_rc_eq(bo.regs[r], ao.regs[r]) { return .Some(.OwnershipMismatch) }
+    }
+    let sn = old_ns
+    let rn = old_nr
+    let prc = il_plain_rc()
+    for plan in layout.plans {
+        let callee = leaves[plan.witness.leaf_idx.to_u64()].function
+        for si in 0..callee.slots.len() {
+            if plan.is_inout_slot[si] { continue }
+            let want = compiler.BirSlot {
+                id: sn.to_u32(),
+                name: "",
+                ty: callee.slots[si].ty,
+                kind: il_remap_slot_kind(callee.slots[si].kind),
+                ownership: .Ordinary,
+                guarded: false,
+            }
+            if !cbr_pack_eq(want, after.slots[sn], mut sc) { return .Some(.SlotMismatch) }
+            if !cbr_rc_eq(prc, ao.slots[sn]) { return .Some(.OwnershipMismatch) }
+            sn += 1u64
+        }
+        if plan.witness.res_slot is .Some(rs) {
+            let want = compiler.BirSlot {
+                id: rs,
+                name: "",
+                ty: callee.return_type,
+                kind: .Temp,
+                ownership: .Ordinary,
+                guarded: false,
+            }
+            if !cbr_pack_eq(want, after.slots[sn], mut sc) { return .Some(.SlotMismatch) }
+            if !cbr_rc_eq(prc, ao.slots[sn]) { return .Some(.OwnershipMismatch) }
+            sn += 1u64
+        }
+        for rt in callee.reg_types {
+            if after.reg_types[rn] != rt { return .Some(.SlotMismatch) }
+            if !cbr_rc_eq(prc, ao.regs[rn]) { return .Some(.OwnershipMismatch) }
+            rn += 1u64
+        }
+    }
+    if sn != layout.end_ns || rn != layout.end_nr { return .Some(.SlotMismatch) }
+    .None
+}
+
+priv fn il_check_caller_entry_prefix(
+    want: Vec<compiler.SlotState>,
+    got: Vec<compiler.SlotState>,
+    old_ns: u64,
+    is_tf: bool,
+) -> Option<RewriteRefusal> {
+    for s in 0..old_ns {
+        let ok = if is_tf { got[s] is .Maybe } else { cbr_slot_state_eq(want[s], got[s]) }
+        if !ok { return .Some(.OwnershipMismatch) }
+    }
+    .None
+}
+
+priv fn il_check_io_liveness_eq(
+    a: compiler.InstOwnership,
+    b: compiler.InstOwnership,
+) -> bool {
+    cbr_u32_vec_eq(a.dead_uses, b.dead_uses)
+        && cbr_u32_vec_eq(a.single_use_dead, b.single_use_dead)
+        && a.unused_def == b.unused_def
+}
+
+priv fn il_check_caller_seg(
+    bblk: compiler.BirBlock,
+    bob: compiler.BlockOwnership,
+    ablk: compiler.BirBlock,
+    aob: compiler.BlockOwnership,
+    seg_start: u64,
+    seg_end: u64,
+    lead_plan: Option<IlSitePlan>,
+    tail_plan: Option<IlSitePlan>,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    let ai: u64 = 0u64
+    if lead_plan is .Some(lp) {
+        if lp.witness.res_slot is .Some(rs) {
+            if ai >= ablk.insts.len() { return .Some(.SideEffectMismatch) }
+            let want = il_res_load_inst(lp, rs, bblk.insts[lp.witness.call_inst.to_u64()])
+            if !cbr_pack_eq(want, ablk.insts[ai], mut sc) { return .Some(.SideEffectMismatch) }
+            if !cbr_pack_eq(qo_empty_io(), aob.insts[ai], mut sc) { return .Some(.OwnershipMismatch) }
+            ai += 1u64
+        }
+    }
+    for ii in seg_start..seg_end {
+        if ai >= ablk.insts.len() || !cbr_pack_eq(bblk.insts[ii], ablk.insts[ai], mut sc) {
+            return .Some(.SideEffectMismatch)
+        }
+        if !cbr_pack_eq(bob.insts[ii], aob.insts[ai], mut sc) { return .Some(.OwnershipMismatch) }
+        ai += 1u64
+    }
+    match tail_plan {
+        .Some(tp) => {
+            let tcall = bblk.insts[tp.witness.call_inst.to_u64()]
+            for k in 0..tp.arg_regs.len() {
+                if ai >= ablk.insts.len() { return .Some(.SideEffectMismatch) }
+                let want = il_arg_store_inst(tp.arg_slots[k], tp.arg_regs[k], tcall)
+                if !cbr_pack_eq(want, ablk.insts[ai], mut sc) { return .Some(.SideEffectMismatch) }
+                if !il_check_io_liveness_eq(qo_empty_io(), aob.insts[ai]) { return .Some(.OwnershipMismatch) }
+                ai += 1u64
+            }
+            if ai != ablk.insts.len() { return .Some(.SideEffectMismatch) }
+            if !(ablk.term is .Jump { target } && target == tp.witness.entry_block) {
+                return .Some(.TerminatorMismatch)
+            }
+        }
+        .None => {
+            if ai != ablk.insts.len() { return .Some(.SideEffectMismatch) }
+            if !cbr_pack_eq(bblk.term, ablk.term, mut sc) { return .Some(.TerminatorMismatch) }
+        }
+    }
+    .None
+}
+
+priv fn il_check_callee_blocks(
+    bblk: compiler.BirBlock,
+    after: compiler.BirFunction,
+    ao: compiler.FnOwnership,
+    plan: IlSitePlan,
+    callee: compiler.BirFunction,
+    old_ns: u64,
+    mut trap_fillers: Vec<bool>,
+    mut is_spliced_block: Vec<bool>,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    let .Some(cown) = callee.counted else { return .Some(.InvalidWitness) }
+    let w = plan.witness
+    let call_inst = bblk.insts[w.call_inst.to_u64()]
+    let maps = compiler.BirIdMap { regs: plan.reg_map.clone(), slots: plan.slot_map.clone(), types: [], defs: [] }
+    for cbi in 0..callee.blocks.len() {
+        let cblk = callee.blocks[cbi]
+        let cob = cown.blocks[cbi]
+        let dst_id = w.entry_block + cbi.to_u32()
+        let di = dst_id.to_u64()
+        let ablk = after.blocks[di]
+        let aob = ao.blocks[di]
+        if ablk.id != dst_id || ablk.label != "" || ablk.loop_origin != .None {
+            return .Some(.TerminatorMismatch)
+        }
+        let ctf = qo_is_trap_filler(cblk, cob.entry)
+        trap_fillers[di] = ctf
+        is_spliced_block[di] = true
+        if il_check_caller_entry_prefix(plan.st_at_call, aob.entry, old_ns, ctf) is .Some(r) {
+            return .Some(r)
+        }
+        let want_doe: Vec<u32> = [plan.reg_map[r.to_u64()] for r in cob.dead_on_entry]
+        if !cbr_u32_vec_eq(want_doe, aob.dead_on_entry) { return .Some(.OwnershipMismatch) }
+        let cni = cblk.insts.len()
+        let is_ret = cblk.term is .Return
+        let want_ni = cni + if is_ret { 1u64 } else { 0u64 }
+        if ablk.insts.len() != want_ni { return .Some(.SideEffectMismatch) }
+        for cii in 0..cni {
+            let ci_inst = cblk.insts[cii]
+            let want_inst = compiler.BirInst {
+                ownership: compiler.BirIds.map_ids(ci_inst.ownership, maps),
+                origin: ci_inst.origin,
+                op: compiler.BirIds.map_ids(ci_inst.op, maps),
+                body_start: ci_inst.body_start,
+                body_len: ci_inst.body_len,
+            }
+            if !cbr_pack_eq(want_inst, ablk.insts[cii], mut sc) { return .Some(.SideEffectMismatch) }
+            let want_io = il_remap_callee_io(cob.insts[cii], plan.reg_map)
+            if !il_check_io_liveness_eq(want_io, aob.insts[cii]) { return .Some(.OwnershipMismatch) }
+        }
+        match cblk.term {
+            .Return { value, .. } => {
+                let want_ret = il_ret_inst(plan, plan.reg_map[value.to_u64()], call_inst)
+                if !cbr_pack_eq(want_ret, ablk.insts[cni], mut sc) { return .Some(.SideEffectMismatch) }
+                if !il_check_io_liveness_eq(qo_empty_io(), aob.insts[cni]) { return .Some(.OwnershipMismatch) }
+                if !(ablk.term is .Jump { target } && target == w.cont_block) {
+                    return .Some(.TerminatorMismatch)
+                }
+            }
+            _ => {
+                let want_term = il_remap_term(cblk.term, maps, w.entry_block)
+                if !cbr_pack_eq(want_term, ablk.term, mut sc) { return .Some(.TerminatorMismatch) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn il_check_new_slot_states(
+    after: compiler.BirFunction,
+    ao: compiler.FnOwnership,
+    trap_fillers: Vec<bool>,
+    is_spliced_block: Vec<bool>,
+    old_ns: u64,
+    new_count: u64,
+) -> Option<RewriteRefusal> {
+    if new_count == 0u64 {
+        for bi in 0..after.blocks.len() {
+            if !is_spliced_block[bi] { continue }
+            for io in ao.blocks[bi].insts {
+                if io.changes.len() != 0u64 { return .Some(.OwnershipMismatch) }
+            }
+        }
+        return .None
+    }
+    let (reached, entry_st) = il_compute_new_entries(after, old_ns, new_count)
+    let nb = after.blocks.len()
+    let cur: Vec<u8> = Vec.filled(new_count, QO_ST_UNINIT)
+    for bi in 0..nb {
+        let aob = ao.blocks[bi]
+        if trap_fillers[bi] {
+            for k in 0..new_count {
+                if !(aob.entry[old_ns + k] is .Maybe) { return .Some(.OwnershipMismatch) }
+            }
+            continue
+        }
+        let base = bi * new_count
+        for k in 0..new_count {
+            let want = if reached[bi] { entry_st[base + k] } else { QO_ST_UNINIT }
+            if qo_state_to_u8(aob.entry[old_ns + k]) != want { return .Some(.OwnershipMismatch) }
+            cur[k] = want
+        }
+        let insts = after.blocks[bi].insts
+        for ii in 0..insts.len() {
+            let (es, est) = il_inst_slot_effect(insts[ii], old_ns)
+            let chs = aob.insts[ii].changes
+            if es != std.u32.MAX {
+                let k = es.to_u64() - old_ns
+                if cur[k] != est {
+                    cur[k] = est
+                    if chs.len() != 1u64 || chs[0].slot != es || qo_state_to_u8(chs[0].state) != est {
+                        return .Some(.OwnershipMismatch)
+                    }
+                } else if chs.len() != 0u64 {
+                    return .Some(.OwnershipMismatch)
+                }
+            } else if is_spliced_block[bi] && chs.len() != 0u64 {
+                return .Some(.OwnershipMismatch)
+            }
+        }
+    }
+    .None
+}
+
+priv fn cbr_check_inline_wave(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    wave: CbrInlineWaveCtx,
+    mut idx: IlLeafIndex,
+    mut loc: compiler.LocalOperands,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    let .Some(bo) = before.counted else { return .Some(.VerifierFailed) }
+    let .Some(ao) = after.counted else { return .Some(.OwnershipMismatch) }
+    let .Some(layout) = il_plan_from_witnesses(m, mut vm, before, bo, wave, mut idx, mut loc) else {
+        return .Some(.InvalidWitness)
+    }
+    if il_check_wave_tables(before, after, bo, ao, layout, wave.leaves, mut sc) is .Some(r) {
+        return .Some(r)
+    }
+    let old_ns = before.slots.len()
+    let old_nb = before.blocks.len()
+    let new_nb = after.blocks.len()
+    let trap_fillers: Vec<bool> = Vec.filled(new_nb, false)
+    let is_spliced_block: Vec<bool> = Vec.filled(new_nb, false)
+    let np = layout.plans.len()
+    let pi: u64 = 0u64
+    for bi in 0..old_nb {
+        let bblk = before.blocks[bi]
+        if bblk.id.to_u64() != bi { return .Some(.TerminatorMismatch) }
+        let bob = bo.blocks[bi]
+        let ablk = after.blocks[bi]
+        let aob = ao.blocks[bi]
+        if ablk.id != bblk.id || ablk.label != bblk.label || ablk.loop_origin != bblk.loop_origin {
+            return .Some(.TerminatorMismatch)
+        }
+        let tf = qo_is_trap_filler(bblk, bob.entry)
+        trap_fillers[bi] = tf
+        if !cbr_u32_vec_eq(bob.dead_on_entry, aob.dead_on_entry) { return .Some(.OwnershipMismatch) }
+        if il_check_caller_entry_prefix(bob.entry, aob.entry, old_ns, tf) is .Some(r) {
+            return .Some(r)
+        }
+        if pi >= np || layout.plans[pi].witness.call_block.to_u64() != bi {
+            if il_check_caller_seg(bblk, bob, ablk, aob, 0u64, bblk.insts.len(), .None, .None, mut sc) is .Some(r) {
+                return .Some(r)
+            }
+            continue
+        }
+        let pe = pi + 1u64
+        while pe < np && layout.plans[pe].witness.call_block.to_u64() == bi { pe += 1u64 }
+        let p0 = layout.plans[pi]
+        if il_check_caller_seg(bblk, bob, ablk, aob, 0u64, p0.witness.call_inst.to_u64(), .None, .Some(p0.clone()), mut sc) is .Some(r) {
+            return .Some(r)
+        }
+        for j in pi..pe {
+            let plan = layout.plans[j]
+            let w = plan.witness
+            let callee = wave.leaves[w.leaf_idx.to_u64()].function
+            if il_check_callee_blocks(bblk, after, ao, plan, callee, old_ns, mut trap_fillers, mut is_spliced_block, mut sc) is .Some(r) {
+                return .Some(r)
+            }
+            let cdi = w.cont_block.to_u64()
+            let cblk = after.blocks[cdi]
+            let cob = ao.blocks[cdi]
+            if cblk.id != w.cont_block || cblk.label != "" || cblk.loop_origin != .None {
+                return .Some(.TerminatorMismatch)
+            }
+            if cob.dead_on_entry.len() != 0u64 { return .Some(.OwnershipMismatch) }
+            if il_check_caller_entry_prefix(plan.st_at_call, cob.entry, old_ns, false) is .Some(r) {
+                return .Some(r)
+            }
+            let has_next = j + 1u64 < pe
+            let seg_end = if has_next { layout.plans[j + 1u64].witness.call_inst.to_u64() } else { bblk.insts.len() }
+            let tail: Option<IlSitePlan> = if has_next { .Some(layout.plans[j + 1u64].clone()) } else { .None }
+            if il_check_caller_seg(bblk, bob, cblk, cob, w.call_inst.to_u64() + 1u64, seg_end, .Some(plan.clone()), tail, mut sc) is .Some(r) {
+                return .Some(r)
+            }
+        }
+        pi = pe
+    }
+    il_check_new_slot_states(after, ao, trap_fillers, is_spliced_block, old_ns, after.slots.len() - old_ns)
+}
+
+/// Independently validate an `Inline`-only rewrite pair `(before, after)` against `witnesses`,
+/// `callees`, and `leaves`, supporting up to [[INLINE_MAX_DEPTH]] sequential waves, followed by
+/// full [[blood.prove.VerifiedModule.check_unit]].
+priv fn cbr_check_inline_vm(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    witnesses: Vec<RewriteWitness>,
+    callees: Vec<compiler.UnitCallee>,
+    leaves: Vec<compiler.UnitLeaf>,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    if !(before.counted is .Some) { return .Some(.VerifierFailed) }
+    if !(after.counted is .Some) { return .Some(.OwnershipMismatch) }
+    let loc = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    let idx = il_build_leaf_index(callees, leaves)
+    let nw = witnesses.len()
+    let first_nb = before.blocks.len()
+    for bi in 0..first_nb {
+        if before.blocks[bi].id.to_u64() != bi { return .Some(.TerminatorMismatch) }
+    }
+    for si in 0..before.slots.len() {
+        if before.slots[si].id.to_u64() != si { return .Some(.SlotMismatch) }
+    }
+    let first_end = for wi in 0..nw {
+        let .Inline(w) = witnesses[wi] else { return .Some(.InvalidWitness) }
+        if w.call_block.to_u64() >= first_nb { break wi }
+    } else { nw }
+    if first_end == nw {
+        let wave_ctx = CbrInlineWaveCtx {
+            witnesses, pos: 0u64, end: nw, leaves, remaining_growth: INLINE_MAX_GROWTH,
+        }
+        if cbr_check_inline_wave(m, mut vm, before, after, wave_ctx, mut idx, mut loc, mut sc) is .Some(r) {
+            return .Some(r)
+        }
+    } else {
+        if first_end == 0u64 { return .Some(.InvalidWitness) }
+        let cur = before.clone()
+        let pos: u64 = 0u64
+        let wave: u64 = 0u64
+        let remaining = INLINE_MAX_GROWTH
+        while pos < nw {
+            wave += 1u64
+            if wave > INLINE_MAX_DEPTH { return .Some(.InvalidWitness) }
+            let cnb = cur.blocks.len()
+            let end = for wi in pos..nw {
+                let .Inline(w) = witnesses[wi] else { return .Some(.InvalidWitness) }
+                if w.call_block.to_u64() >= cnb { break wi }
+            } else { nw }
+            if end == pos { return .Some(.InvalidWitness) }
+            let wave_ctx = CbrInlineWaveCtx {
+                witnesses, pos, end, leaves, remaining_growth: remaining,
+            }
+            if end == nw {
+                if cbr_check_inline_wave(m, mut vm, cur, after, wave_ctx, mut idx, mut loc, mut sc) is .Some(r) {
+                    return .Some(r)
+                }
+                break
+            }
+            let .Some(cbo) = cur.counted else { return .Some(.VerifierFailed) }
+            let .Some(layout) = il_plan_from_witnesses(m, mut vm, cur, cbo, wave_ctx, mut idx, mut loc) else {
+                return .Some(.InvalidWitness)
+            }
+            let added = layout.added
+            let .Some(next_fn) = il_apply_wave(cur, cbo, layout, leaves) else { return .Some(.InvalidWitness) }
+            remaining -= added
+            cur = next_fn
+            pos = end
+        }
+    }
+    try {
+        vm.check_unit(after)?
+    } catch {
+        blood.prove.BirFault { .. } => return .Some(.VerifierFailed)
+    }
+    .None
+}

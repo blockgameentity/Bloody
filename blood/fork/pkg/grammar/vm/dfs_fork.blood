@@ -1,0 +1,563 @@
+/// Fork-mode trie DFS, visited set, and `PatSeg` exit cache.
+namespace grammar;
+
+priv struct PatSegExitCache {
+    priv valid: [u8; 4],
+    priv skip_st: [MachineState; 4],
+    priv tested: Vec<u64>,
+    priv has_exit: Vec<u64>,
+    priv off: Vec<u32>,
+    priv len: Vec<u16>,
+    priv pool: Vec<MachineState>,
+}
+
+priv fn new_patseg_exit_cache(init: MachineState, move pool: Vec<MachineState>) -> PatSegExitCache {
+    pool.clear();
+    PatSegExitCache { valid: [0u8; 4], skip_st: [init; 4], tested: [], has_exit: [], off: [], len: [], pool: move pool }
+}
+
+priv fn patseg_ec_select(mut ec: PatSegExitCache, frames: [StackFrame], skip_st: MachineState) -> u64 {
+    let slot: u64 = state_memo_hash(frames, skip_st) & (PATSEG_EC_SLOTS - 1u64);
+    if ec.valid[slot] != 0u8 && states_exact_eq(frames, ec.skip_st[slot], skip_st) {
+        return slot
+    };
+    if ec.tested.len() == 0u64 {
+        ec.tested = Vec.filled<u64>(PATSEG_EC_SLOTS * 4u64, 0u64);
+        ec.has_exit = Vec.filled<u64>(PATSEG_EC_SLOTS * 4u64, 0u64);
+        ec.off = Vec.filled<u32>(PATSEG_EC_SLOTS * 256u64, 0u32);
+        ec.len = Vec.filled<u16>(PATSEG_EC_SLOTS * 256u64, 0u16);
+    };
+    if ec.pool.len() >= MAX_PATSEG_EC_POOL {
+        for s in 0..PATSEG_EC_SLOTS { ec.valid[s] = 0u8; };
+        ec.pool.clear();
+    };
+    let tb: u64 = slot * 4u64;
+    for wi in 0..4u64 {
+        ec.tested[tb + wi] = 0u64;
+        ec.has_exit[tb + wi] = 0u64;
+    };
+    ec.skip_st[slot] = skip_st;
+    ec.valid[slot] = 1u8;
+    slot
+}
+
+/// Inner trie DFS for an unbounded `Inst.PatSeg` (`eff_min == 0, eff_max == NO_BOUND`) in fork
+/// mode. Returns `0` when no exit exists, `1` when cached in `ec.pool`, or `2` when storing
+/// `step_out` would exceed `MAX_PATSEG_EC_POOL` (leaving the exit states in `step_out`).
+priv fn patseg_ec_probe(g: CompiledGrammar, skip_st: MachineState, cb: u64, cu_b: u64, mut ec: PatSegExitCache, mut ar: VmArena, mut step_out: Vec<MachineState>) -> u8 {
+    let fm_e: u64 = ar.frames.len();
+    step_out.clear();
+    ar.dedup_len = DEDUP_INACTIVE;
+    step_byte_multi(g, mut ar, skip_st, cu_b.to_u8(), mut step_out);
+    if ar.limit_hit { return 0u8 };
+    let sn: u64 = step_out.len();
+    if sn == 0u64 { truncate_frames(mut ar, fm_e); return 0u8 };
+    if ec.pool.len() >= MAX_PATSEG_EC_POOL || sn > MAX_PATSEG_EC_POOL - ec.pool.len() {
+        return 2u8
+    };
+    ec.off[cb + cu_b] = ec.pool.len().to_u32();
+    ec.len[cb + cu_b] = sn.to_u16();
+    for si in 0..sn { ec.pool.push(step_out[si]); };
+    1u8
+}
+
+priv const FORK_DEDUP_THRESHOLD: u64 = 65536u64;
+priv const MAX_FORK_VIS_ENTRIES: u64 = 262144u64;
+priv const MAX_FORK_DFS_VISITS: u64 = 4194304u64;
+priv const FORK_DFS_YIELD_CONT: u64 = 16384u64;
+
+priv struct ForkVisited { priv visits: u64, priv thr: u64, priv fallback: bool, priv ht: Vec<u32>, priv u: Vec<u32>, priv st: Vec<MachineState> }
+
+@inline priv fn fork_vis_hash(fv: [StackFrame], node: u32, st: MachineState) -> u64 {
+    let h: u64 = state_memo_hash(fv, st) ^ std.u64.wrapping_mul(node.to_u64(), 0x9e37_79b9_7f4a_7c15u64);
+    h ^ (h >> 32u64)
+}
+
+/// Slow path for `vis.visits > vis.thr`: requests plain fallback over budget and deduplicates `(node, state)`.
+priv fn fork_vis_mark(g: CompiledGrammar, node: u32, st: MachineState, mut vis: ForkVisited, fv: [StackFrame]) -> bool {
+    if vis.visits > MAX_FORK_DFS_VISITS { vis.fallback = true; return false };
+    let key: MachineState = st;
+    if key.sub == 0u32 && g.insts[key.pc.to_u64()] is .PatSeg { min_len: 0u32, max_len, .. } && max_len == NO_BOUND {
+        key.sub = 1u32; key.min_rem = 0u32; key.max_rem = NO_BOUND;
+    };
+    let h: u64 = fork_vis_hash(fv, node, key);
+    let cap: u64 = vis.ht.len(); let n: u64 = vis.u.len(); let slot: u64 = 0u64;
+    if cap > 0u64 {
+        let mask: u64 = cap - 1u64; slot = h & mask;
+        while vis.ht[slot] != 0u32 {
+            let idx: u64 = (vis.ht[slot] - 1u32).to_u64();
+            if vis.u[idx] == node && states_exact_eq(fv, vis.st[idx], key) { return false };
+            slot = (slot + 1u64) & mask;
+        };
+    };
+    if n == 8192u64 && vis.visits - vis.thr < n + 64u64 { vis.thr = MAX_FORK_DFS_VISITS; vis.ht.clear(); vis.u.clear(); vis.st.clear(); return true };
+    if n >= MAX_FORK_VIS_ENTRIES { return true };
+    if (n + 1u64) * 2u64 > cap {
+        cap = if cap == 0u64 { 1024u64 } else { cap * 2u64 };
+        let nht: Vec<u32> = Vec.filled<u32>(cap, 0u32); let nmask: u64 = cap - 1u64;
+        for i in 0..n {
+            let rs: u64 = fork_vis_hash(fv, vis.u[i], vis.st[i]) & nmask;
+            while nht[rs] != 0u32 { rs = (rs + 1u64) & nmask; };
+            nht[rs] = (i + 1u64).to_u32();
+        };
+        vis.ht = move nht; slot = h & nmask;
+        while vis.ht[slot] != 0u32 { slot = (slot + 1u64) & nmask; };
+    };
+    vis.ht[slot] = (n + 1u64).to_u32(); vis.u.push(node); vis.st.push(key);
+    true
+}
+
+priv fn patseg_ec_ensure(g: CompiledGrammar, skip_st: MachineState, cu_b: u64, mut ec: PatSegExitCache, mut ar: VmArena, mut step_out: Vec<MachineState>) -> (u64, u8) {
+    let slot: u64 = patseg_ec_select(mut ec, ar.frames.view_of(), skip_st);
+    let tb: u64 = slot * 4u64; let cb: u64 = slot * 256u64;
+    let wi: u64 = cu_b >> 6u64; let bbit: u64 = 1u64 << (cu_b & 63u64);
+    if (ec.tested[tb + wi] & bbit) == 0u64 {
+        let pr: u8 = patseg_ec_probe(g, skip_st, cb, cu_b, mut ec, mut ar, mut step_out);
+        if ar.limit_hit { return (cb, 0u8) };
+        if pr == 2u8 { return (cb, 2u8) };
+        ec.tested[tb + wi] = ec.tested[tb + wi] | bbit;
+        if pr == 1u8 { ec.has_exit[tb + wi] = ec.has_exit[tb + wi] | bbit; };
+        return (cb, pr)
+    };
+    (cb, if (ec.has_exit[tb + wi] & bbit) != 0u64 { 1u8 } else { 0u8 })
+}
+
+priv fn dfs_run_fork_patseg(v: VocabIndex, g: CompiledGrammar, bitmap: [u64; 4], stay_st: MachineState, skip_st: MachineState, start_u: u32, mut ec: PatSegExitCache, mut ar: VmArena, mut step_out: Vec<MachineState>, mut vis: ForkVisited, mut m: Matcher, mut out: [u32]) {
+    let slot: u64 = patseg_ec_select(mut ec, ar.frames.view_of(), skip_st);
+    let tb: u64 = slot * 4u64;
+    let cb: u64 = slot * 256u64;
+    let t_bm: [u64; 4] = [ec.tested[tb], ec.tested[tb + 1u64], ec.tested[tb + 2u64], ec.tested[tb + 3u64]];
+    let h_bm: [u64; 4] = [ec.has_exit[tb], ec.has_exit[tb + 1u64], ec.has_exit[tb + 2u64], ec.has_exit[tb + 3u64]];
+    let stay_ok: [u64; 4] = [0u64; 4];
+    let e_off: [u32] = v.node_edge_off.view_of();
+    let e_len: [u16] = v.node_edge_len.view_of();
+    let e_byte: [u8] = v.edge_byte.view_of();
+    let e_child: [u32] = v.edge_child.view_of();
+    let ntok: [i32] = v.node_tok.view_of();
+    let ndlen: [u32] = v.node_dup_len.view_of();
+    let has_ov: bool = m.has_override_stops;
+    let mw: u64 = v.mask_words.to_u64();
+    let outer_mark: u64 = m.dfs_u.len();
+
+    let inner_u: Vec<u32> = m.dfs_dfa_u;
+    m.dfs_dfa_u = [];
+    inner_u.clear();
+    inner_u.push(start_u);
+
+    while !ar.limit_hit && !vis.fallback {
+        let .Some(raw_u) = inner_u.try_pop() else { break }
+        let uu = raw_u.to_u64()
+        if uu != start_u.to_u64() { vis.visits += 1u64; if vis.visits > vis.thr && !fork_vis_mark(g, uu.to_u32(), stay_st, mut vis, ar.frames.view_of()) { continue }; };
+        let eo: u64 = e_off[uu].to_u64();
+        let el: u64 = e_len[uu].to_u64();
+        let k: u64 = 0u64;
+        while k < el {
+            let ch: u8 = e_byte[eo + k];
+            let cu_b: u64 = ch.to_u64();
+            let bi: u64 = cu_b >> 6u64;
+            let bbit: u64 = 1u64 << (cu_b & 63u64);
+            let in_bm: bool = (bitmap[bi] & bbit) != 0u64;
+            let uncached_ex: bool = false;
+            if (t_bm[bi] & bbit) == 0u64 {
+                let pr: u8 = patseg_ec_probe(g, skip_st, cb, cu_b, mut ec, mut ar, mut step_out);
+                if ar.limit_hit { break };
+                if pr == 2u8 {
+                    uncached_ex = true;
+                } else {
+                    t_bm[bi] = t_bm[bi] | bbit;
+                    if pr == 1u8 { h_bm[bi] = h_bm[bi] | bbit; };
+                };
+            };
+            let has_ex: bool = uncached_ex || (h_bm[bi] & bbit) != 0u64;
+            if in_bm && has_ex && (stay_ok[bi] & bbit) == 0u64 {
+                let plen_c: u64 = if uncached_ex { step_out.len() } else { ec.len[cb + cu_b].to_u64() };
+                if plen_c >= MAX_MULTI_STATES {
+                    let poff_c: u64 = if uncached_ex { 0u64 } else { ec.off[cb + cu_b].to_u64() };
+                    let fv_c: [StackFrame] = ar.frames.view_of();
+                    let found: bool = for si in 0..plen_c {
+                        let cand_c: MachineState = if uncached_ex { step_out[si] } else { ec.pool[poff_c + si] };
+                        if states_exact_eq(fv_c, cand_c, stay_st) { break true };
+                    } else { false };
+                    if !found || plen_c > MAX_MULTI_STATES { ar.limit_hit = true; break };
+                };
+                stay_ok[bi] = stay_ok[bi] | bbit;
+            };
+            if in_bm || has_ex {
+                let child: u32 = e_child[eo + k];
+                let cu: u64 = child.to_u64();
+                dfs_mark_node_fast(v, m, ntok, ndlen, has_ov, mw, cu, mut out);
+                if e_len[cu] > 0u16 {
+                    if has_ex {
+                        let poff: u64 = if uncached_ex { 0u64 } else { ec.off[cb + cu_b].to_u64() };
+                        let plen: u64 = if uncached_ex { step_out.len() } else { ec.len[cb + cu_b].to_u64() };
+                        let fv: [StackFrame] = ar.frames.view_of();
+                        for si in 0..plen {
+                            let es: MachineState = if uncached_ex { step_out[si] } else { ec.pool[poff + si] };
+                            if !(in_bm && states_exact_eq(fv, es, stay_st)) {
+                                if m.dfs_u.len() + inner_u.len() >= MAX_DFS_STACK {
+                                    ar.limit_hit = true;
+                                    break
+                                };
+                                m.dfs_u.push(child);
+                                m.dfs_st.push(es);
+                            };
+                        };
+                        if ar.limit_hit { break };
+                    };
+                    if in_bm {
+                        if m.dfs_u.len() + inner_u.len() >= MAX_DFS_STACK {
+                            ar.limit_hit = true;
+                            break
+                        };
+                        inner_u.push(child);
+                    };
+                };
+            };
+            k += 1u64;
+        };
+        let cur_outer: u64 = m.dfs_u.len(); let inner_rem: u64 = inner_u.len();
+        if !ar.limit_hit && cur_outer > outer_mark && inner_rem > 0u64 {
+            let tight: bool = cur_outer >= MAX_DFS_STACK || inner_rem >= MAX_DFS_STACK - cur_outer || (MAX_DFS_STACK - cur_outer - inner_rem) < FORK_DFS_YIELD_CONT;
+            if cur_outer - outer_mark >= FORK_DFS_YIELD_CONT || tight {
+                if !dfs_yield_plain_str(mut m, outer_mark, inner_u.view_of(), stay_st) { ar.limit_hit = true; };
+                break
+            };
+        };
+    };
+
+    for wi in 0..4u64 {
+        ec.tested[tb + wi] = t_bm[wi];
+        ec.has_exit[tb + wi] = h_bm[wi];
+    };
+    inner_u.clear();
+    m.dfs_dfa_u = move inner_u;
+}
+
+priv const MAX_PATSEG_CACHE: u64 = 8u64;
+priv const MAX_PATSEG_EXIT_EDGES: u64 = 65536u64;
+
+@inline priv fn bm4_eq(a: [u64; 4], b: [u64; 4]) -> bool { a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] }
+
+priv fn patseg_cache_build(v: VocabIndex, include_root: bool, first_bm: [u64; 4], rest_bm: [u64; 4]) -> PatSegRootEntry {
+    let mw: u64 = v.mask_words.to_u64();
+    let mask: Vec<u32> = Vec.filled<u32>(mw, 0u32);
+    let e_off: [u32] = v.node_edge_off.view_of();
+    let e_len: [u16] = v.node_edge_len.view_of();
+    let e_byte: [u8] = v.edge_byte.view_of();
+    let e_child: [u32] = v.edge_child.view_of();
+    let ntok: [i32] = v.node_tok.view_of();
+    let ndlen: [u32] = v.node_dup_len.view_of();
+    let ndoff: [u32] = v.node_dup_off.view_of();
+    let dups: [u32] = v.dup_toks.view_of();
+    let stk: Vec<u32> = Vec.with_capacity<u32>(256u64);
+    let seen: [u64; 4] = [0u64; 4];
+    let counts: [u32; 256] = [0u32; 256];
+    let raw_b: Vec<u8> = [];
+    let raw_c: Vec<u32> = [];
+    let ov: bool = false;
+
+    stk.push(0u32);
+    while !ov {
+        let .Some(raw_u) = stk.try_pop() else { break }
+        let uu = raw_u.to_u64()
+        let is_root: bool = uu == 0u64;
+        let eo: u64 = e_off[uu].to_u64();
+        let el: u64 = e_len[uu].to_u64();
+        for k in 0..el {
+            let ch: u8 = e_byte[eo + k];
+            let cu_b: u64 = ch.to_u64();
+            let bi: u64 = cu_b >> 6u64;
+            let bbit: u64 = 1u64 << (cu_b & 63u64);
+            let want: u64 = if is_root { first_bm[bi] } else { rest_bm[bi] };
+            let child: u32 = e_child[eo + k];
+            if !is_root || include_root { seen[bi] = seen[bi] | bbit; };
+            if (want & bbit) != 0u64 {
+                let cu: u64 = child.to_u64();
+                let tid_i: i32 = ntok[cu];
+                if tid_i >= 0i32 {
+                    let t: u32 = tid_i.to_u32();
+                    mask[(t >> 5u32).to_u64()] = mask[(t >> 5u32).to_u64()] | (1u32 << (t & 31u32));
+                    for di in 0..ndlen[cu].to_u64() {
+                        let dt: u32 = dups[ndoff[cu].to_u64() + di];
+                        mask[(dt >> 5u32).to_u64()] = mask[(dt >> 5u32).to_u64()] | (1u32 << (dt & 31u32));
+                    };
+                };
+                if e_len[cu] > 0u16 { stk.push(child); };
+            } else if !is_root || include_root {
+                if raw_b.len() < MAX_PATSEG_EXIT_EDGES { raw_b.push(ch); raw_c.push(child); counts[cu_b] += 1u32; } else { ov = true; break };
+            };
+        };
+    };
+    if ov {
+        return PatSegRootEntry { include_root, overflow: true, first_bm, rest_bm, seen_edges: seen, mask: [], exit_off: [], exit_child: [] }
+    };
+    let exit_off: Vec<u32> = Vec.filled<u32>(257u64, 0u32);
+    let cur: u32 = 0u32;
+    for b in 0..256u64 { exit_off[b] = cur; cur += counts[b]; counts[b] = exit_off[b]; };
+    exit_off[256] = cur;
+    let exit_child: Vec<u32> = Vec.filled<u32>(cur.to_u64(), 0u32);
+    for i in 0..raw_b.len() {
+        let bu: u64 = raw_b[i].to_u64();
+        let pos: u32 = counts[bu];
+        exit_child[pos.to_u64()] = raw_c[i];
+        counts[bu] = pos + 1u32;
+    };
+    PatSegRootEntry { include_root, overflow: false, first_bm, rest_bm, seen_edges: seen, mask, exit_off, exit_child }
+}
+
+/// Reuse cached root `first_bm . rest_bm*` interior mask and boundary edges whenever `skip_st`
+/// has no exit bytes overlapping `rest_bm`. Returns `true` if handled (or on `ar.limit_hit` / `vis.fallback`).
+priv fn try_fork_patseg_root_cached(v: VocabIndex, g: CompiledGrammar, include_root: bool, first_bm: [u64; 4], rest_bm: [u64; 4], skip_st: MachineState, mut ec: PatSegExitCache, mut ar: VmArena, mut step_out: Vec<MachineState>, mut vis: ForkVisited, mut m: Matcher, mut out: [u32]) -> bool {
+    if m.has_override_stops || m.spec_depth != 0u32 { return false };
+    let idx: u64 = m.patseg_cache.len();
+    for i in 0..m.patseg_cache.len() {
+        if m.patseg_cache[i].include_root == include_root
+            && bm4_eq(m.patseg_cache[i].first_bm, first_bm)
+            && bm4_eq(m.patseg_cache[i].rest_bm, rest_bm) {
+            idx = i; break
+        };
+    };
+    if idx == m.patseg_cache.len() {
+        if idx >= MAX_PATSEG_CACHE { return false };
+        m.patseg_cache.push(patseg_cache_build(v, include_root, first_bm, rest_bm));
+    };
+    if m.patseg_cache[idx].overflow { return false };
+    let seen: [u64; 4] = m.patseg_cache[idx].seen_edges;
+    let cb: u64 = patseg_ec_select(mut ec, ar.frames.view_of(), skip_st) * 256u64;
+    let root_exit: [u64; 4] = [0u64; 4];
+    let any_uncached: bool = false;
+    // Probe `seen` bytes; bail to full DFS if any exit byte overlaps `rest_bm`.
+    for wi in 0..4u64 {
+        let bits: u64 = seen[wi];
+        while bits != 0u64 {
+            let tz: u64 = bits.trailing_zeros();
+            bits = bits & (bits - 1u64);
+            let bbit: u64 = 1u64 << tz;
+            let fm0: u64 = ar.frames.len();
+            let (cb0, st0): (u64, u8) = patseg_ec_ensure(g, skip_st, (wi << 6u64) | tz, mut ec, mut ar, mut step_out);
+            cb = cb0;
+            if ar.limit_hit { return true };
+            if st0 == 2u8 {
+                truncate_frames(mut ar, fm0);
+                any_uncached = true;
+            };
+            if st0 != 0u8 {
+                root_exit[wi] = root_exit[wi] | bbit;
+                if (rest_bm[wi] & bbit) != 0u64 { return false };
+            };
+        };
+    };
+    let drained: bool = false;
+    let mw: u64 = v.mask_words.to_u64();
+    copy_words_fast(m.patseg_cache[idx].mask.view_of()[0..mw], mut out, mw);
+    let e_len: [u16] = v.node_edge_len.view_of();
+    for wi in 0..4u64 {
+        let bits: u64 = root_exit[wi];
+        while bits != 0u64 {
+            let tz: u64 = bits.trailing_zeros();
+            bits = bits & (bits - 1u64);
+            let cu_b: u64 = (wi << 6u64) | tz;
+            let es: u64 = m.patseg_cache[idx].exit_off[cu_b].to_u64();
+            let ee: u64 = m.patseg_cache[idx].exit_off[cu_b + 1u64].to_u64();
+            let use_step: bool = false;
+            if drained || any_uncached {
+                let (cb1, st1): (u64, u8) = patseg_ec_ensure(g, skip_st, cu_b, mut ec, mut ar, mut step_out);
+                if ar.limit_hit { return true };
+                cb = cb1;
+                if st1 == 0u8 { continue };
+                use_step = st1 == 2u8;
+            };
+            let poff: u64 = if use_step { 0u64 } else { ec.off[cb + cu_b].to_u64() };
+            let plen: u64 = if use_step { step_out.len() } else { ec.len[cb + cu_b].to_u64() };
+            for ei in es..ee {
+                let child: u32 = m.patseg_cache[idx].exit_child[ei];
+                let cu: u64 = child.to_u64();
+                set_node_tokens(v, m, cu, mut out);
+                if e_len[cu] > 0u16 {
+                    if m.dfs_u.len() > 0u64 && (m.dfs_u.len() >= FORK_DFS_YIELD_CONT || plen > FORK_DFS_YIELD_CONT - m.dfs_u.len()) {
+                        fork_dfs_drain(v, g, mut m, mut ar, mut ec, mut step_out, mut vis, mut out);
+                        if ar.limit_hit || vis.fallback { return true };
+                        drained = true;
+                        let (cb2, st2): (u64, u8) = patseg_ec_ensure(g, skip_st, cu_b, mut ec, mut ar, mut step_out);
+                        if ar.limit_hit { return true };
+                        cb = cb2;
+                        if st2 == 0u8 { break };
+                        use_step = st2 == 2u8;
+                        poff = if use_step { 0u64 } else { ec.off[cb + cu_b].to_u64() };
+                        plen = if use_step { step_out.len() } else { ec.len[cb + cu_b].to_u64() };
+                    };
+                    for si in 0..plen {
+                        let es_st: MachineState = if use_step { step_out[si] } else { ec.pool[poff + si] };
+                        dfs_push(mut ar, mut m, child, es_st);
+                        if ar.limit_hit { return true };
+                    };
+                };
+            };
+        };
+    };
+    true
+}
+
+@inline(always)
+priv fn fork_dfs_emit_step_out(
+    v: VocabIndex, child: u32, step_out: [MachineState], mut ar: VmArena, mut m: Matcher, mut out: [u32], mut kept: bool,
+) {
+    if step_out.len() == 0u64 { return };
+    set_node_tokens(v, m, child.to_u64(), mut out);
+    if v.node_edge_len[child.to_u64()] > 0u16 {
+        for si in 0..step_out.len() {
+            dfs_push(mut ar, mut m, child, step_out[si]);
+            if ar.limit_hit { break };
+        };
+        kept = true;
+    };
+}
+
+@inline(always)
+priv fn fork_dfs_step_lit(
+    v: VocabIndex, g: CompiledGrammar, cur_st: MachineState, off: u32, eoff: u64, elen: u64, trunc: bool,
+    mut ar: VmArena, mut step_out: Vec<MachineState>, mut m: Matcher, mut out: [u32],
+) {
+    let want: u8 = g.lits[off.to_u64() + cur_st.sub.to_u64()];
+    for k in 0..elen {
+        if v.edge_byte[eoff + k] == want {
+            fork_dfs_step_edges(v, g, cur_st, eoff + k, 1u64, trunc, mut ar, mut step_out, mut m, mut out);
+            break
+        };
+    };
+}
+
+@inline priv fn fork_dfs_step_edges(v: VocabIndex, g: CompiledGrammar, cur_st: MachineState, eoff: u64, elen: u64, trunc: bool, mut ar: VmArena, mut step_out: Vec<MachineState>, mut m: Matcher, mut out: [u32]) {
+    for k in 0..elen {
+        let ch: u8 = v.edge_byte[eoff + k];
+        let fm_c: u64 = ar.frames.len();
+        step_out.clear();
+        ar.dedup_len = DEDUP_INACTIVE;
+        step_byte_multi(g, mut ar, cur_st, ch, mut step_out);
+        let kept: bool = false;
+        fork_dfs_emit_step_out(v, v.edge_child[eoff + k], step_out.view_of(), mut ar, mut m, mut out, mut kept);
+        if trunc && !kept { truncate_frames(mut ar, fm_c); };
+        if ar.limit_hit { break };
+    };
+}
+
+/// Uncached, frame-accumulating fork DFS fallback matching base (`MAX_STACK_FRAMES` / `MAX_DFS_STACK`).
+@cold priv fn run_fork_trie_dfs_plain(v: VocabIndex, g: CompiledGrammar, mut m: Matcher, mut ar: VmArena, st: MachineState, mut step_out: Vec<MachineState>, mut out: [u32]) {
+    m.dfs_u.push(0u32); m.dfs_st.push(st);
+    while !ar.limit_hit {
+        let .Some(raw_u) = m.dfs_u.try_pop() else { break }
+        let u = raw_u.to_u64()
+        let .Some(cur_st) = m.dfs_st.try_pop() else { break }
+        let eoff: u64 = v.node_edge_off[u].to_u64(); let elen: u64 = v.node_edge_len[u].to_u64();
+        if g.insts[cur_st.pc.to_u64()] is .Lit { off, .. } {
+            fork_dfs_step_lit(v, g, cur_st, off, eoff, elen, false, mut ar, mut step_out, mut m, mut out);
+        } else { fork_dfs_step_edges(v, g, cur_st, eoff, elen, false, mut ar, mut step_out, mut m, mut out); };
+    };
+}
+
+priv fn run_fork_trie_dfs(v: VocabIndex, g: CompiledGrammar, mut m: Matcher, mut ar: VmArena, st: MachineState, mut out: [u32]) {
+    if st.terminated || ar.limit_hit { return };
+    let ar_frames_start: u64 = ar.frames.len();
+    m.dfs_u.clear(); m.dfs_st.clear();
+    let step_out: Vec<MachineState> = std.mem.take<Vec<MachineState>>(mut m.cur_scratch);
+    let ec_pool: Vec<MachineState> = std.mem.take<Vec<MachineState>>(mut m.nxt_scratch);
+    let ec: PatSegExitCache = new_patseg_exit_cache(st, move ec_pool);
+    let vis: ForkVisited = ForkVisited { visits: 0u64, thr: FORK_DEDUP_THRESHOLD, fallback: false, ht: [], u: [], st: [] };
+    let hit_root: bool = false;
+    if g.insts[st.pc.to_u64()] is .PatSeg { bitmap, min_len, max_len, next } {
+        let emin: u32 = if st.sub == 0u32 { min_len } else { st.min_rem };
+        let emax: u32 = if st.sub == 0u32 { max_len } else { st.max_rem };
+        let skip0: MachineState = st;
+        skip0.sub = 0u32; skip0.min_rem = 0u32; skip0.max_rem = 0u32;
+        hit_root = if (emin == 0u32 || emin == 1u32) && emax == NO_BOUND {
+            skip0.pc = next;
+            try_fork_patseg_root_cached(v, g, emin == 0u32, bitmap, bitmap, skip0, mut ec, mut ar, mut step_out, mut vis, mut m, mut out)
+        } else if emin == 1u32 && emax == 1u32 && g.insts[next.to_u64()] is .PatSeg { bitmap: bm2, min_len: 0u32, max_len: NO_BOUND, next: next2 } {
+            skip0.pc = next2;
+            try_fork_patseg_root_cached(v, g, false, bitmap, bm2, skip0, mut ec, mut ar, mut step_out, mut vis, mut m, mut out)
+        } else {
+            false
+        };
+    };
+    if !hit_root && !ar.limit_hit && !vis.fallback { m.dfs_u.push(0u32); m.dfs_st.push(st); };
+    fork_dfs_drain(v, g, mut m, mut ar, mut ec, mut step_out, mut vis, mut out);
+    if vis.fallback && !ar.limit_hit {
+        m.dfs_u.clear(); m.dfs_st.clear(); step_out.clear();
+        truncate_frames(mut ar, ar_frames_start); ar.dedup_len = DEDUP_INACTIVE;
+        splat_words_fast(0u32, mut out, v.mask_words.to_u64());
+        run_fork_trie_dfs_plain(v, g, mut m, mut ar, st, mut step_out, mut out);
+    };
+    if ar.limit_hit { m.dfs_u.clear(); m.dfs_st.clear(); };
+    step_out.clear(); m.cur_scratch = move step_out;
+    ec.pool.clear();
+    m.nxt_scratch = if ec.pool.cap() <= MAX_PATSEG_EC_POOL { move ec.pool } else { [] };
+}
+
+priv fn fork_dfs_drain(v: VocabIndex, g: CompiledGrammar, mut m: Matcher, mut ar: VmArena, mut ec: PatSegExitCache, mut step_out: Vec<MachineState>, mut vis: ForkVisited, mut out: [u32]) {
+    while !ar.limit_hit && !vis.fallback {
+        let .Some(raw_u) = m.dfs_u.try_pop() else { break }
+        let u = raw_u.to_u64()
+        let .Some(cur_st) = m.dfs_st.try_pop() else { break }
+        let eoff: u64 = v.node_edge_off[u].to_u64();
+        let elen: u64 = v.node_edge_len[u].to_u64();
+        if elen == 0u64 { continue };
+        vis.visits += 1u64; if vis.visits > vis.thr && !fork_vis_mark(g, u.to_u32(), cur_st, mut vis, ar.frames.view_of()) { continue };
+        let cur_inst: Inst = g.insts[cur_st.pc.to_u64()];
+        if cur_inst is .Lit { off, .. } {
+            fork_dfs_step_lit(v, g, cur_st, off, eoff, elen, true, mut ar, mut step_out, mut m, mut out);
+        } else if cur_inst is .PatSeg { bitmap, min_len, max_len, next } {
+            let eff_min: u32 = if cur_st.sub == 0u32 { min_len } else { cur_st.min_rem };
+            let eff_max: u32 = if cur_st.sub == 0u32 { max_len } else { cur_st.max_rem };
+            if eff_min == 0u32 && eff_max == NO_BOUND {
+                let stay_st: MachineState = cur_st;
+                stay_st.sub = 1u32; stay_st.min_rem = 0u32; stay_st.max_rem = NO_BOUND;
+                let skip_st: MachineState = cur_st;
+                skip_st.pc = next; skip_st.sub = 0u32; skip_st.min_rem = 0u32; skip_st.max_rem = 0u32;
+                dfs_run_fork_patseg(v, g, bitmap, stay_st, skip_st, u.to_u32(), mut ec, mut ar, mut step_out, mut vis, mut m, mut out);
+            } else if eff_min > 0u32 && eff_max > 0u32 {
+                if eff_max == 1u32 {
+                    let expanded: bool = false;
+                    let next_kept: bool = false;
+                    let fm_p: u64 = ar.frames.len();
+                    for k in 0..elen {
+                        let ch: u8 = v.edge_byte[eoff + k];
+                        if char_in_bitmap(bitmap, ch) {
+                            if !expanded {
+                                expanded = true;
+                                step_out.clear();
+                                ar.dedup_len = DEDUP_INACTIVE;
+                                let take_st: MachineState = cur_st;
+                                take_st.pc = next; take_st.sub = 0u32; take_st.min_rem = 0u32; take_st.max_rem = 0u32;
+                                expand_eps_into(g, mut ar, take_st, mut step_out);
+                                if ar.limit_hit { break };
+                            };
+                            fork_dfs_emit_step_out(v, v.edge_child[eoff + k], step_out.view_of(), mut ar, mut m, mut out, mut next_kept);
+                        };
+                        if ar.limit_hit { break };
+                    };
+                    if expanded && !next_kept { truncate_frames(mut ar, fm_p); };
+                } else {
+                    let take_st: MachineState = cur_st;
+                    take_st.sub = 1u32;
+                    take_st.min_rem = eff_min - 1u32;
+                    take_st.max_rem = if eff_max < NO_BOUND { eff_max - 1u32 } else { NO_BOUND };
+                    for k in 0..elen {
+                        let ch: u8 = v.edge_byte[eoff + k];
+                        if char_in_bitmap(bitmap, ch) {
+                            let child: u32 = v.edge_child[eoff + k];
+                            set_node_tokens(v, m, child.to_u64(), mut out);
+                            if v.node_edge_len[child.to_u64()] > 0u16 {
+                                dfs_push(mut ar, mut m, child, take_st);
+                                if ar.limit_hit { break };
+                            };
+                        };
+                    };
+                };
+            } else {
+                fork_dfs_step_edges(v, g, cur_st, eoff, elen, true, mut ar, mut step_out, mut m, mut out);
+            };
+        } else {
+            fork_dfs_step_edges(v, g, cur_st, eoff, elen, true, mut ar, mut step_out, mut m, mut out);
+        };
+    };
+}

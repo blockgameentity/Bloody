@@ -1,0 +1,381 @@
+/// std.rt: native Win32/UCRT runtime adapter for Windows (`std.os.target_os() == 2u8`).
+///
+/// Every Win32/UCRT symbol the runtime calls is declared here once on `@target(os = "windows")
+/// std.rt.WinRtSys` with infallible signatures (Win32 reports errors via return codes and
+/// `GetLastError`, never POSIX `errno`). Every caller branches directly on
+/// `std.os.target_os() == 2u8` so `prune_target_blocks` emits zero Win32 symbols on
+/// Linux/macOS/WASM and zero POSIX symbols on Windows.
+namespace std.rt;
+
+/// Win32 `FILETIME` (8 bytes, 4-byte aligned): 100-nanosecond intervals since 1601-01-01 UTC.
+@derive(Copy)
+@repr(C)
+pub struct WinFileTime {
+    lo: u32,
+    hi: u32,
+}
+
+/// Win64 `SYSTEM_INFO` (48 bytes, 8-byte aligned): filled by `GetSystemInfo` to query `page_size`.
+@derive(Copy)
+@repr(C)
+pub struct WinSystemInfo {
+    oem_id: u32,
+    page_size: u32,
+    min_app_addr: u64,
+    max_app_addr: u64,
+    active_proc_mask: u64,
+    num_processors: u32,
+    processor_type: u32,
+    alloc_granularity: u32,
+    processor_level: u16,
+    processor_revision: u16,
+}
+
+/// Virtual memory allocation/free type flags (`VirtualAlloc` / `VirtualFree`).
+pub const WIN_MEM_COMMIT: u32 = 0x0000_1000u32;
+pub const WIN_MEM_RESERVE: u32 = 0x0000_2000u32;
+pub const WIN_MEM_DECOMMIT: u32 = 0x0000_4000u32;
+pub const WIN_MEM_RELEASE: u32 = 0x0000_8000u32;
+pub const WIN_MEM_RESET: u32 = 0x0008_0000u32;
+
+/// Page protection constants (`VirtualAlloc` / `VirtualProtect`).
+pub const WIN_PAGE_NOACCESS: u32 = 0x01u32;
+pub const WIN_PAGE_READWRITE: u32 = 0x04u32;
+
+/// `CreateThread` flag treating `stack_size` as reserved address space rather than initial commit.
+pub const WIN_STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000u32;
+
+/// `GetActiveProcessorCount` group selector spanning every processor group (`ALL_PROCESSOR_GROUPS`).
+pub const WIN_ALL_PROCESSOR_GROUPS: u16 = 0xFFFFu16;
+
+/// Win32 `SYSTEM_INFO.wProcessorArchitecture` values (`<winnt.h>`).
+pub const WIN_PROCESSOR_ARCH_AMD64: u16 = 9u16;
+pub const WIN_PROCESSOR_ARCH_ARM64: u16 = 12u16;
+
+/// Maps Win32 `SYSTEM_INFO.wProcessorArchitecture` (`9` AMD64, `12` ARM64) to
+/// `std.rt.host_cpu_word`'s encoding (`1` X86_64, `2` Aarch64, `0` unknown).
+pub fn std.rt.win_proc_arch_word(w_arch: u16) -> u64 {
+    if w_arch == WIN_PROCESSOR_ARCH_ARM64 {
+        2u64
+    } else if w_arch == WIN_PROCESSOR_ARCH_AMD64 {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+/// 100-ns ticks between Windows epoch (1601-01-01 UTC) and Unix epoch (1970-01-01 UTC).
+pub const WIN_FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000u64;
+
+/// 32 KiB stack-overflow recovery guarantee requested on Windows worker threads.
+pub const WIN_STACK_GUARANTEE_BYTES: u32 = 32768u32;
+
+/// Maximum millisecond slice passed to `WaitOnAddress` (`0x7FFF_FFFF`, never `0` or `INFINITE`).
+pub const WIN_WAIT_MAX_MS: u32 = 0x7FFF_FFFFu32;
+pub const WIN_WAIT_MAX_NS: u64 = 2_147_483_647_000_000u64;
+
+/// Per-thread/fiber Windows FLS cell layout (`16` bytes, 16-byte aligned via `_aligned_malloc`):
+/// - offset `0`: `timer_handle: u64` (`0` uninit, `WIN_FLS_HANDLE_FAILED` permanent failure, else `HANDLE`)
+/// - offset `8`: `io_event_handle: u64` (`0` uninit, else manual-reset `HANDLE`)
+priv const WIN_FLS_CELL_BYTES: u64 = 16u64;
+priv const WIN_FLS_CELL_ALIGN: u64 = 16u64;
+priv const WIN_FLS_OFF_TIMER: u64 = 0u64;
+priv const WIN_FLS_OFF_IO_EVENT: u64 = 8u64;
+priv const WIN_FLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFFu32;
+priv const WIN_FLS_HANDLE_FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+
+/// `CreateWaitableTimerExW` constants (`<synchapi.h>`).
+pub const std.rt.WIN_CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002u32;
+pub const std.rt.WIN_TIMER_ALL_ACCESS: u32 = 0x001F_0003u32;
+priv const WIN_ERROR_NOT_SUPPORTED: u32 = 50u32;
+priv const WIN_ERROR_INVALID_PARAMETER: u32 = 87u32;
+priv const WIN_ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32;
+
+/// Link-time address of [[win_fls_dtor]] for `FlsAlloc`.
+@target(os: "windows")
+priv shareable extern service WinFlsSym {
+    @c_symbol("blood_win_fls_dtor")
+    fn dtor() -> std.ffi.CFn<u64>;
+}
+
+/// Win32 process-affinity queries for [[affinity_cpus]] (`kernel32.dll`, Windows 7+).
+@target(os: "windows")
+priv shareable extern service WinAffinitySys {
+    /// Reads the processor groups assigned to `process` (`GetProcessGroupAffinity`).
+    priv fn get_process_group_affinity(
+        process: Option<WinPtr>,
+        mut group_count: u16,
+        mut group_array: u16,
+    ) -> i32 = "GetProcessGroupAffinity"
+    /// Reads the process and system affinity masks for `process` (`GetProcessAffinityMask`).
+    priv fn get_process_affinity_mask(
+        process: Option<WinPtr>,
+        mut proc_mask: u64,
+        mut sys_mask: u64,
+    ) -> i32 = "GetProcessAffinityMask"
+}
+
+/// Direct Win32/UCRT runtime calls, MT-Safe and infallible (no `fails { ... }`).
+/// Shared kernel32 primitives (`CloseHandle`, `GetLastError`, `CreateEventW`,
+/// `CreateWaitableTimerExW`, `FlsAlloc`/`FlsGetValue`/`FlsSetValue`) live in `std.rt.WinKernelSys`.
+@target(os: "windows")
+pub shareable extern service std.rt.WinRtSys {
+    fn virtual_alloc(addr: Option<WinPtr>, size: u64, alloc_type: u32, protect: u32) -> Option<WinPtr> = "VirtualAlloc";
+    fn virtual_free(addr: Option<WinPtr>, size: u64, free_type: u32) -> i32 = "VirtualFree";
+    fn virtual_protect(addr: Option<WinPtr>, size: u64, new_prot: u32, mut old_prot: u32) -> i32 = "VirtualProtect";
+    fn aligned_malloc(size: u64, align: u64) -> Option<WinPtr> = "_aligned_malloc";
+    fn aligned_free(ptr: Option<WinPtr>) = "_aligned_free";
+    fn query_performance_counter(mut count: i64) -> i32 = "QueryPerformanceCounter";
+    fn query_performance_frequency(mut freq: i64) -> i32 = "QueryPerformanceFrequency";
+    fn get_system_time_precise_as_file_time(mut ft: WinFileTime) = "GetSystemTimePreciseAsFileTime";
+    fn create_thread(sec: Option<WinPtr>, stack_size: u64, start_addr: Option<WinPtr>, param: Option<WinPtr>, flags: u32, tid_out: Option<WinPtr>) -> u64 = "CreateThread";
+    fn switch_to_thread() -> i32 = "SwitchToThread";
+    fn get_active_processor_count(group: u16) -> u32 = "GetActiveProcessorCount";
+    fn set_thread_stack_guarantee(mut bytes: u32) -> i32 = "SetThreadStackGuarantee";
+    fn wait_on_address(addr: WinPtr, mut compare: u32, addr_size: u64, timeout_ms: u32) -> i32 = "WaitOnAddress";
+    fn heap_compact(heap: u64, flags: u32) -> u64 = "HeapCompact";
+    fn get_process_heap() -> u64 = "GetProcessHeap";
+    fn get_system_info(mut info: WinSystemInfo) = "GetSystemInfo";
+    fn get_native_system_info(mut info: WinSystemInfo) = "GetNativeSystemInfo";
+    fn p___argv() -> Option<WinPtr> = "__p___argv";
+}
+
+/// Windows FLS callback invoked by `LdrShutdownThread` / fiber teardown when any thread or fiber
+/// that allocated a 16-byte FLS cell exits (including foreign `CreateThread` threads).
+///
+/// SAFETY CONTRACT: touches ZERO `RtTls`, ZERO Blood heap, and ZERO arena memory — reads the
+/// two cached handles directly from `cell`, closes any valid handle via `WinKernelSys.close_handle`,
+/// and frees `cell` with `_aligned_free`.
+@c_fn("blood_win_fls_dtor")
+@overflow(wrap)
+priv fn win_fls_dtor(cell: u64) {
+    if std.os.target_os() != 2u8 {
+        return
+    }
+    if cell == 0u64 {
+        return
+    }
+    let timer_h: u64 = rt_load_u64(cell, WIN_FLS_OFF_TIMER)
+    if timer_h != 0u64 && timer_h != WIN_FLS_HANDLE_FAILED {
+        let _ = provide { WinKernelSys } { WinKernelSys.close_handle(timer_h) }
+    }
+    let event_h: u64 = rt_load_u64(cell, WIN_FLS_OFF_IO_EVENT)
+    if event_h != 0u64 && event_h != WIN_FLS_HANDLE_FAILED {
+        let _ = provide { WinKernelSys } { WinKernelSys.close_handle(event_h) }
+    }
+    provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_free(win_opt_ptr(cell)) }
+}
+
+/// Lazily allocates the process-wide Windows FLS index once in `RtRoot[ROOT_WIN_FLS_IDX]`,
+/// packing the once-init state (`0` uninit, `1` busy, `2` ready, `3` failed) in the low `u32`
+/// and the raw FLS index (which may legitimately be `0`) in the high `u32`.
+///
+/// CDYLIB LIFETIME INVARIANT: the registered `blood_win_fls_dtor` callback lives for process
+/// lifetime. Blood `--cdylib` images stay pinned for the process (never `FreeLibrary`-unloaded
+/// while threads may still exit); future unloadable-DLL support must either pin the module via
+/// `GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, ...)` on DLL init or call `FlsFree(idx)`
+/// on `DLL_PROCESS_DETACH`.
+@overflow(trap)
+priv fn win_fls_ensure_index() -> u32 {
+    if std.os.target_os() != 2u8 {
+        return WIN_FLS_OUT_OF_INDEXES
+    }
+    // Keep the `@c_fn` symbol reachable for `@c_symbol("blood_win_fls_dtor")`.
+    if false {
+        win_fls_dtor(0u64)
+    }
+    let state_at: u64 = root_at(ROOT_WIN_FLS_IDX)
+    let idx_at: u64 = state_at + 4u64
+    let st0: u32 = std.rt.atomic_load_at<u32>(state_at, std.sync.Ordering.Acquire)
+    if st0 == 2u32 {
+        return std.rt.atomic_load_at<u32>(idx_at, std.sync.Ordering.Acquire)
+    }
+    if st0 == 3u32 {
+        return WIN_FLS_OUT_OF_INDEXES
+    }
+    loop (spins: u64 = 0u64) {
+        let st: u32 = std.rt.atomic_load_at<u32>(state_at, std.sync.Ordering.Acquire)
+        if st == 2u32 {
+            break std.rt.atomic_load_at<u32>(idx_at, std.sync.Ordering.Acquire)
+        } else if st == 3u32 {
+            break WIN_FLS_OUT_OF_INDEXES
+        } else if st == 0u32 {
+            let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+                state_at,
+                0u32,
+                1u32,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire,
+            )
+            if won {
+                let dtor: u64 = std.ffi.CFn.raw(provide { WinFlsSym } { WinFlsSym.dtor() })
+                let idx: u32 = provide { WinKernelSys } { WinKernelSys.fls_alloc(win_opt_ptr(dtor)) }
+                if idx == WIN_FLS_OUT_OF_INDEXES {
+                    std.rt.atomic_store_at<u32>(state_at, 3u32, std.sync.Ordering.Release)
+                    std.rt.wake_all_u32(state_at)
+                    break WIN_FLS_OUT_OF_INDEXES
+                }
+                std.rt.atomic_store_at<u32>(idx_at, idx, std.sync.Ordering.Release)
+                std.rt.atomic_store_at<u32>(state_at, 2u32, std.sync.Ordering.Release)
+                std.rt.wake_all_u32(state_at)
+                break idx
+            }
+            continue(spins)
+        } else {
+            continue(once_spin_or_park(state_at, 1u32, spins))
+        }
+    }
+}
+
+/// Returns this thread's 16-byte FLS cell if already allocated, else `0` without allocating.
+@overflow(trap)
+priv fn win_fls_cell_peek() -> u64 {
+    if std.os.target_os() != 2u8 {
+        return 0u64
+    }
+    let state_at: u64 = root_at(ROOT_WIN_FLS_IDX)
+    if std.rt.atomic_load_at<u32>(state_at, std.sync.Ordering.Acquire) != 2u32 {
+        return 0u64
+    }
+    let idx: u32 = std.rt.atomic_load_at<u32>(state_at + 4u64, std.sync.Ordering.Acquire)
+    win_opt_ptr_raw(provide { WinKernelSys } { WinKernelSys.fls_get_value(idx) })
+}
+
+/// Returns this thread's 16-byte FLS cell, lazily allocating and registering it with `FlsSetValue`.
+@overflow(trap)
+priv fn win_fls_cell_get_or_init() -> u64 {
+    if std.os.target_os() != 2u8 {
+        return 0u64
+    }
+    let idx: u32 = win_fls_ensure_index()
+    if idx == WIN_FLS_OUT_OF_INDEXES {
+        return 0u64
+    }
+    let cur: u64 = win_opt_ptr_raw(provide { WinKernelSys } { WinKernelSys.fls_get_value(idx) })
+    if cur != 0u64 {
+        return cur
+    }
+    let cell: u64 = win_opt_ptr_raw(provide { std.rt.WinRtSys } {
+        std.rt.WinRtSys.aligned_malloc(WIN_FLS_CELL_BYTES, WIN_FLS_CELL_ALIGN)
+    })
+    if cell == 0u64 {
+        return 0u64
+    }
+    rt_store_u64(cell, WIN_FLS_OFF_TIMER, 0u64)
+    rt_store_u64(cell, WIN_FLS_OFF_IO_EVENT, 0u64)
+    let ok: i32 = provide { WinKernelSys } { WinKernelSys.fls_set_value(idx, win_opt_ptr(cell)) }
+    if ok == 0i32 {
+        provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_free(win_opt_ptr(cell)) }
+        return 0u64
+    }
+    cell
+}
+
+/// Returns the calling thread's cached manual-reset Win32 `HANDLE` for overlapped
+/// `ReadFile` / `GetOverlappedResult` I/O (or `0` on failure / non-Windows).
+///
+/// Windows `ReadFile` automatically resets `ov.hEvent` to nonsignaled when initiating overlapped
+/// I/O, so no redundant `ResetEvent` syscall is needed before each `ReadFile`.
+@overflow(trap)
+pub fn std.rt.win_fls_io_event() -> u64 {
+    if std.os.target_os() != 2u8 {
+        return 0u64
+    }
+    let cell: u64 = win_fls_cell_get_or_init()
+    if cell == 0u64 {
+        return 0u64
+    }
+    let cur: u64 = rt_load_u64(cell, WIN_FLS_OFF_IO_EVENT)
+    if cur != 0u64 && cur != WIN_FLS_HANDLE_FAILED {
+        return cur
+    }
+    let h: u64 = provide { WinKernelSys } {
+        WinKernelSys.create_event_w(Option.None, 1i32, 0i32, Option.None)
+    }
+    if h == 0u64 {
+        return 0u64
+    }
+    rt_store_u64(cell, WIN_FLS_OFF_IO_EVENT, h)
+    h
+}
+
+/// Returns the calling thread's cached high-resolution Win32 waitable timer `HANDLE`
+/// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, falling back to `flags = 0` on
+/// `ERROR_INVALID_PARAMETER (87)`), or `0` on failure / non-Windows. Latches
+/// `WIN_FLS_HANDLE_FAILED` in the FLS cell only for permanent OS capability errors
+/// (`ERROR_INVALID_PARAMETER`, `ERROR_NOT_SUPPORTED`, `ERROR_CALL_NOT_IMPLEMENTED`), never for
+/// transient handle/memory exhaustion.
+@overflow(trap)
+pub fn std.rt.win_fls_waitable_timer() -> u64 {
+    if std.os.target_os() != 2u8 {
+        return 0u64
+    }
+    let cell: u64 = win_fls_cell_get_or_init()
+    if cell == 0u64 {
+        return 0u64
+    }
+    let cur: u64 = rt_load_u64(cell, WIN_FLS_OFF_TIMER)
+    if cur == WIN_FLS_HANDLE_FAILED {
+        return 0u64
+    }
+    if cur != 0u64 {
+        return cur
+    }
+    let h: u64 = provide { WinKernelSys } {
+        WinKernelSys.create_waitable_timer_ex_w(
+            Option.None,
+            Option.None,
+            WIN_CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            WIN_TIMER_ALL_ACCESS,
+        )
+    }
+    let gle: u32 = 0u32
+    if h == 0u64 {
+        gle = provide { WinKernelSys } { WinKernelSys.get_last_error() }
+        if gle == WIN_ERROR_INVALID_PARAMETER {
+            h = provide { WinKernelSys } {
+                WinKernelSys.create_waitable_timer_ex_w(
+                    Option.None,
+                    Option.None,
+                    0u32,
+                    WIN_TIMER_ALL_ACCESS,
+                )
+            }
+            if h == 0u64 {
+                gle = provide { WinKernelSys } { WinKernelSys.get_last_error() }
+            }
+        }
+    }
+    if h == 0u64 {
+        if gle == WIN_ERROR_INVALID_PARAMETER
+            || gle == WIN_ERROR_NOT_SUPPORTED
+            || gle == WIN_ERROR_CALL_NOT_IMPLEMENTED
+        {
+            rt_store_u64(cell, WIN_FLS_OFF_TIMER, WIN_FLS_HANDLE_FAILED)
+        }
+        return 0u64
+    }
+    rt_store_u64(cell, WIN_FLS_OFF_TIMER, h)
+    h
+}
+
+/// Discards and closes the calling thread's cached waitable timer handle after `SetWaitableTimer`
+/// or `WaitForSingleObject` returns `WAIT_FAILED`, allowing the next sleep to allocate a fresh
+/// timer without leaking the failed handle.
+@overflow(trap)
+pub fn std.rt.win_fls_discard_timer() {
+    if std.os.target_os() != 2u8 {
+        return
+    }
+    let cell: u64 = win_fls_cell_peek()
+    if cell == 0u64 {
+        return
+    }
+    let cur: u64 = rt_load_u64(cell, WIN_FLS_OFF_TIMER)
+    if cur != 0u64 && cur != WIN_FLS_HANDLE_FAILED {
+        rt_store_u64(cell, WIN_FLS_OFF_TIMER, 0u64)
+        let _ = provide { WinKernelSys } { WinKernelSys.close_handle(cur) }
+    }
+}
+
+namespace std;

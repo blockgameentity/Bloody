@@ -1,0 +1,383 @@
+/// Inline, zero-allocation counting and weighted semaphore (`Portable + Shareable`, 0 FDs).
+///
+/// Built solely on private `Atomic` cells (`std.sync.Atomic`), so `Semaphore` is non-`Copy`,
+/// affine (dropped at scope exit and compatible with `Shared.new` / `Shared.release`), and
+/// directly borrowable across `fork` under `PoolTasks` and VM fibers.
+///
+/// Lock-free progress, wake-counter ABA, and trap-unwind invariants:
+/// - `try_acquire`, `try_acquire_one`, `try_with_permit`, `acquire_timeout(..., <= 0)`, and
+///   `release` operate purely via lock-free atomic CAS on `permits` (no internal mutex), so a
+///   descheduled peer can never park a non-blocking caller or stall a bounded timeout.
+/// - `seq` (`u32`) is updated solely via `fetch_add(1)` (never a plain `store`), so an
+///   `@__blood_mutex_unwind` bump can never be overwritten. Natively (`!fibers_active()`), each
+///   individual `park_point` call is bounded to [[SEM_WRAP_SLICE_NS]] (50 ms), and
+///   `acquire_timeout` captures its monotonic baseline before the first attempt, tracks remaining
+///   time with `WaitBudget` (debiting completed slices and bounding stalled-clock wake storms), and
+///   caps each park to `min(rem, SEM_WRAP_SLICE_NS)`. Normal releases and trap-unwind poisons still
+///   wake immediately via `wake_all_u32`; the bounded slice prevents indefinite sleep if a thread
+///   is suspended between reading `seq` and entering `park_point` across an exact `2^32` wrap (or
+///   if a poison `fetch_add(1)` collides with a wrapped `expected` value).
+/// - Under VM fibers (`fibers_active()`), unbounded `acquire` calls `park_point` with `.None`
+///   without arming recurring synthetic timers, and `acquire_timeout` arms a single
+///   [[std.rt.vm_wait_arm]] timer fiber for the full `timeout_ns` (never chunked into 50 ms
+///   slices), matching `channel.blood` and `wait_flag.blood`. In cooperative VM execution, `2^32`
+///   releases cannot occur between reading `seq` and calling `park_point` within finite step
+///   budgets (and `@export` trap unwind is inactive under VM fibers), so avoiding recurring timers
+///   preserves VM deadlock detection and O(1) memory.
+/// - Under an `@export` boundary (`mutex_unwind_depth() != 0`), [[Semaphore.with_permit]] and
+///   [[Semaphore.try_with_permit]] link a caller-frame [[MutexUnwindNode]] naming `(poison,
+///   poison_owner, seq, 0)` right before the acquisition CAS, unlink it on CAS loss or poison, and
+///   keep it linked across `body` and the deferred `release(n)` (unlinking only after `release`
+///   finishes `wake_all_u32`). `release(n)` checks `u64` overflow before linking its own LIFO
+///   unwind node around the `permits` CAS and `sem_wake`, so an overflowing standalone `release`
+///   traps without poisoning while any trap after updating `permits` (or inside `body`) poisons
+///   `poison` and bumps/wakes `seq` via `@__blood_mutex_unwind` before `@__blood_scope_unwind`
+///   joins siblings. Normal returns, early returns, and `fail` release permits cleanly via `defer`
+///   without poisoning. Raw `acquire` / `try_acquire` / `acquire_timeout` cannot attach a guard
+///   across arbitrary caller code; prefer `with_permit` or `try_with_permit` inside
+///   trap-recoverable boundaries.
+///
+/// Blocking waits go through [[std.rt.park_point]] so `PoolTasks` hands off its runnable token
+/// instead of starving the worker pool, and timed waits on the BIR VM race against a
+/// virtual-clock timer fiber via [[std.rt.vm_wait_arm]]. Under native `Tasks.Deterministic`,
+/// `fork` runs inline on the calling thread; fixed cooperating sets should use `PoolTasks` natively
+/// (which keeps forks off-thread and releases its runnable token on `park_point`, subject to the
+/// dynamic overflow carrier cap bounded by `POOL_MAX_SLOTS` and the shared OS-thread budget and
+/// inline fallback) or `Tasks.Deterministic` on the BIR VM.
+namespace std.sync;
+
+/// Maximum duration of a single native park call on the 32-bit `seq` word so a thread suspended
+/// across an exact `2^32` wrap re-checks `permits` and `poison` instead of sleeping forever.
+priv const SEM_WRAP_SLICE_NS: u64 = 50_000_000u64;
+
+/// Unfair counting and weighted semaphore tracking available `u64` permits inline.
+pub struct Semaphore {
+    priv permits: Atomic<u64>,
+    priv seq: Atomic<u32>,
+    priv waiters: Atomic<u64>,
+    priv poison: Atomic<u32>,
+    priv poison_owner: Atomic<u64>,
+}
+
+priv fn sem_check_no_overflow(ok: bool) requires ok {}
+
+@inline
+priv fn sem_check_unpoisoned(s: Semaphore) {
+    mutex_trap_unrecoverable(mutex_is_poisoned_state(s.poison.load(Ordering.Acquire)));
+}
+
+/// Creates a `Semaphore` holding `permits` initially available permits (zero heap allocations).
+pub fn Semaphore.new(permits: u64) -> Semaphore {
+    Semaphore {
+        permits: Atomic.new<u64>(permits),
+        seq: Atomic.new<u32>(0u32),
+        waiters: Atomic.new<u64>(0u64),
+        poison: Atomic.new<u32>(MUTEX_UNLOCKED),
+        poison_owner: Atomic.new<u64>(0u64),
+    }
+}
+
+/// Returns the number of currently available permits (`Acquire` ordering). Traps if poisoned.
+@inline
+pub fn Semaphore.available_permits(s: Semaphore) -> u64 {
+    sem_check_unpoisoned(s);
+    let n: u64 = s.permits.load(Ordering.Acquire);
+    sem_check_unpoisoned(s);
+    n
+}
+
+/// Lock-free attempt to take `n` permits (`n > 0`). When `node_a != 0`, links the caller's blank
+/// [[MutexUnwindNode]] immediately before each CAS so a trap right after taking permits cannot
+/// leak them; on success, returns `(true, tok)` with the node still linked until the caller
+/// finishes releasing `n` and passes `tok` to [[std.rt.mutex_unwind_leave]].
+priv fn sem_try_acquire_guarded(s: Semaphore, n: u64, node_a: u64, depth: u64) -> (bool, u64) {
+    loop (cur: u64 = s.permits.load(Ordering.Acquire)) {
+        sem_check_unpoisoned(s);
+        if cur < n { return (false, MUTEX_UNWIND_SKIP) }
+        let tok: u64 = if node_a != 0u64 {
+            sync_unwind_link_waking(
+                node_a,
+                atomic_addr_of(s.poison),
+                atomic_addr_of(s.poison_owner),
+                atomic_addr_of(s.seq),
+                depth,
+            )
+        } else {
+            MUTEX_UNWIND_SKIP
+        };
+        let (prev, won) = s.permits.compare_exchange(cur, cur - n, Ordering.AcqRel, Ordering.Acquire);
+        if won {
+            if mutex_is_poisoned_state(s.poison.load(Ordering.Acquire)) {
+                std.rt.mutex_unwind_leave(tok);
+                mutex_trap_unrecoverable(true);
+            }
+            return (true, tok)
+        }
+        std.rt.mutex_unwind_leave(tok);
+        continue(prev)
+    }
+}
+
+/// Attempts to acquire `n` permits without blocking. Returns `true` if acquired (always `true`
+/// when `n == 0`), or `false` if fewer than `n` permits are available. Traps if poisoned.
+///
+/// Purely lock-free: never parks even if another thread is descheduled mid-`release` or
+/// mid-`acquire`. Raw acquisitions are not guarded across caller traps; use
+/// [[Semaphore.try_with_permit]] inside trap-recoverable `@export` boundaries.
+pub fn Semaphore.try_acquire(s: Semaphore, n: u64) -> bool {
+    sem_check_unpoisoned(s);
+    if n == 0u64 { return true }
+    let (got, _) = sem_try_acquire_guarded(s, n, 0u64, 0u64);
+    got
+}
+
+/// Attempts to acquire a single permit without blocking.
+@inline
+pub fn Semaphore.try_acquire_one(s: Semaphore) -> bool {
+    s.try_acquire(1u64)
+}
+
+// Callers issue a `SeqCst` fence after updating `permits` (pairing with each waiter's `SeqCst`
+// `waiters` increment and `SeqCst` fence before reading `permits`) so `waiters == 0` cannot be
+// observed by a releaser while a waiter misses the new permits. Always bumps `seq` via `fetch_add`
+// (never a plain `store`, so `@__blood_mutex_unwind`'s bump cannot be overwritten) and wakes all
+// waiters so a concurrently arriving weighted waiter cannot steal a single-waiter wake and strand
+// smaller ones.
+priv fn sem_wake(s: Semaphore) {
+    if s.waiters.load(Ordering.Acquire) == 0u64 { return }
+    let seq_addr: u64 = atomic_addr_of(s.seq);
+    let _ = s.seq.fetch_add(1u32, Ordering.SeqCst);
+    std.rt.wake_all_u32(seq_addr);
+}
+
+/// Parks once on `seq_addr` while `*seq_addr == expected`. Under VM fibers (`fibers == true`),
+/// parks directly with `.None` instead of arming recurring synthetic timers (preserving VM
+/// deadlock detection and O(1) memory, matching `channel.blood` and `wait_flag.blood`). Natively,
+/// bounds each park to [[SEM_WRAP_SLICE_NS]] (50 ms) so a thread suspended across an exact `2^32`
+/// wrap of `seq` re-checks `permits` and `poison` instead of sleeping forever.
+priv fn sem_park_once(seq_addr: u64, expected: u32, fibers: bool) {
+    if fibers || std.perf.steps() != 0 {
+        // Matches park_point's .None VM path; keeps the park_point edge native-only for vm_safe.
+        std.rt.park_u32(seq_addr, expected)
+        return
+    }
+    std.rt.park_point(seq_addr, expected, .Some(SEM_WRAP_SLICE_NS));
+}
+
+@cold
+priv fn sem_acquire_slow(s: Semaphore, n: u64, node_a: u64, depth: u64) -> u64 {
+    let seq_addr: u64 = atomic_addr_of(s.seq);
+    let fibers: bool = std.rt.fibers_active();
+    let _ = s.waiters.fetch_add(1u64, Ordering.SeqCst);
+    defer {
+        let _ = s.waiters.fetch_sub(1u64, Ordering.SeqCst);
+    }
+    loop {
+        let seq: u32 = s.seq.load(Ordering.Acquire);
+        fence(Ordering.SeqCst);
+        let (got, tok) = sem_try_acquire_guarded(s, n, node_a, depth);
+        if got { break tok }
+        sem_park_once(seq_addr, seq, fibers);
+    }
+}
+
+priv fn sem_acquire_inner(s: Semaphore, n: u64, node_a: u64, depth: u64) -> u64 {
+    sem_check_unpoisoned(s);
+    if n == 0u64 { return MUTEX_UNWIND_SKIP }
+    let (got, tok) = sem_try_acquire_guarded(s, n, node_a, depth);
+    if got { return tok }
+    sem_acquire_slow(s, n, node_a, depth)
+}
+
+@cold
+priv fn sem_wait_timed_vm(s: Semaphore, n: u64, timeout_ns: u64) -> bool {
+    let seq_addr: u64 = atomic_addr_of(s.seq);
+    let _ = s.waiters.fetch_add(1u64, Ordering.SeqCst);
+    defer {
+        let _ = s.waiters.fetch_sub(1u64, Ordering.SeqCst);
+    }
+    // Arm a single virtual-clock timer fiber for the full `timeout_ns` (never chunked into 50 ms
+    // slices), matching `channel.blood` and `wait_flag.blood`.
+    let timer: u64 = std.rt.vm_wait_arm(seq_addr, timeout_ns);
+    defer std.rt.vm_wait_disarm(timer);
+    loop {
+        let seq: u32 = s.seq.load(Ordering.Acquire);
+        fence(Ordering.SeqCst);
+        if s.try_acquire(n) { break true }
+        if !std.rt.vm_wait_park(timer, seq_addr, seq) { break s.try_acquire(n) }
+    }
+}
+
+/// Advances a native `Semaphore.acquire_timeout` budget after a step that served `slept_ns` and
+/// returns `(next_budget, next_step, nap_ns)`, clamping `next_step` to [[SEM_WRAP_SLICE_NS]].
+/// `next_step == 0` means the budget is exhausted; a non-zero `nap_ns` asks the caller to take a
+/// bounded backoff nap after repeated zero-sleep returns on a stalled clock.
+@overflow(trap)
+priv fn sem_wait_next_step(budget: WaitBudget, now: u64, slept_ns: u64) -> (WaitBudget, u64, u64) {
+    let next = wait_budget_charge(budget, now, slept_ns)
+    let rem = wait_budget_rem(next)
+    if rem == 0 { return (next, 0, 0) }
+    let nap = wait_stalled_nap_ns(next)
+    let step = std.num.min(rem, SEM_WRAP_SLICE_NS)
+    (next, step, nap)
+}
+
+@cold
+priv fn sem_wait_timed_native(s: Semaphore, n: u64, timeout_ns: u64, start: u64) -> bool {
+    let seq_addr = atomic_addr_of(s.seq)
+    let _ = s.waiters.fetch_add(1, .SeqCst)
+    defer {
+        let _ = s.waiters.fetch_sub(1, .SeqCst)
+    }
+    loop (budget = wait_budget_start(timeout_ns, start), slept: u64 = 0, waited = false) {
+        let seq = s.seq.load(.Acquire)
+        fence(.SeqCst)
+        if s.try_acquire(n) { break true }
+        let now = std.rt.monotonic_ns()
+        // Before the first park, debit only real forward clock progress from the initial attempt so
+        // an unchanged reading does not count as a stalled zero-sleep return.
+        let (next, step, nap) = if waited || (start != 0 && now > start) {
+            sem_wait_next_step(budget, now, slept)
+        } else {
+            (budget, std.num.min(wait_budget_rem(budget), SEM_WRAP_SLICE_NS), 0u64)
+        }
+        if step == 0 { break false }
+        if nap != 0 {
+            // Park on a private, never-woken word via `park_point` so `PoolTasks` hands off its
+            // runnable token and the call stays behind the VM-fiber and capability boundary.
+            let nap_word = Atomic.new<u32>(0)
+            std.rt.park_point(atomic_addr_of(nap_word), 0, .Some(nap))
+            continue(next, nap, true)
+        }
+        std.rt.park_point(seq_addr, seq, .Some(step))
+        // `park_point` returns with `seq` unchanged after serving `step` or observing a clock
+        // advance (which `WaitBudget` charges instead), modulo an exact `2^32` wrap of `seq` or a
+        // catch-up jump after a prior stall. A changed `seq` may have woken immediately, so charge
+        // 0 and let `WaitBudget` bound a stalled-clock storm.
+        let served = if s.seq.load(.Acquire) == seq { step } else { 0 }
+        continue(next, served, true)
+    }
+}
+
+/// Blocks until `n` permits are available and acquires them (`n == 0` returns immediately). Traps
+/// if the semaphore is or becomes poisoned.
+///
+/// Parks via [[std.rt.park_point]] on contention so `PoolTasks` releases its runnable token.
+/// Under native `Tasks.Deterministic`, `fork` runs inline; use `PoolTasks` or `Tasks.Deterministic`
+/// on the BIR VM for cooperating callers. Raw acquisitions are not
+/// guarded across caller traps; use [[Semaphore.with_permit]] inside trap-recoverable `@export`
+/// boundaries.
+@inline
+pub fn Semaphore.acquire(s: Semaphore, n: u64) {
+    if s.try_acquire(n) { return }
+    let _ = sem_acquire_slow(s, n, 0u64, 0u64);
+}
+
+/// Blocks up to `timeout` until `n` permits are available and acquires them, returning `true` on
+/// acquisition or `false` on timeout. If `n` permits are already available (or `n == 0`),
+/// returns `true` immediately even for a zero or negative `timeout`. A zero or negative `timeout`
+/// is purely lock-free and never parks or arms a VM timer. Traps if poisoned.
+///
+/// Because `release` always wakes all waiters, a timed-out caller never consumes another waiter's
+/// wakeup and does not need to emit a synthetic wake on timeout. Raw acquisitions are not guarded
+/// across caller traps; use [[Semaphore.with_permit]] or [[Semaphore.try_with_permit]] inside
+/// trap-recoverable `@export` boundaries.
+pub fn Semaphore.acquire_timeout(s: Semaphore, n: u64, timeout: std.time.Duration) -> bool {
+    if timeout.ns <= 0 { return s.try_acquire(n) }
+    let timeout_ns: u64 = timeout.ns.to_u64();
+    // On native targets, capture the monotonic baseline before the first lock-free attempt so
+    // preemption or CAS contention during that attempt counts against the caller's budget.
+    if std.perf.steps() == 0u64 && std.os.target_os() != 3u8 {
+        let start = std.rt.monotonic_ns()
+        if s.try_acquire(n) { return true }
+        return sem_wait_timed_native(s, n, timeout_ns, start)
+    }
+    if s.try_acquire(n) { return true }
+    if std.rt.fibers_active() {
+        return sem_wait_timed_vm(s, n, timeout_ns)
+    }
+    // On WASM, `park_u32_timeout` returns immediately and `monotonic_ns` stays 0.
+    if std.os.target_os() == 3u8 { return false }
+    sem_wait_timed_native(s, n, timeout_ns, std.rt.monotonic_ns())
+}
+
+/// Releases `n` permits back to `s` (`n == 0` is a no-op) and wakes all waiting callers when at
+/// least one waiter is parked. Traps if the semaphore is poisoned.
+///
+/// Traps if adding `n` would overflow `u64`, leaving the permit count unchanged and without
+/// poisoning the semaphore on a standalone call. Always wakes all parked waiters on contention
+/// (skipping the syscall when no waiter is registered) so a concurrently arriving weighted waiter
+/// (`n > 1`) cannot steal a single-waiter wake and strand smaller waiters with permits available.
+pub fn Semaphore.release(s: Semaphore, n: u64) {
+    sem_check_unpoisoned(s);
+    if n == 0u64 { return }
+    let node = mutex_unwind_blank();
+    let depth: u64 = mutex_unwind_depth();
+    let node_a: u64 = if depth != 0u64 { mutex_unwind_node_addr(node) } else { 0u64 };
+    let pa: u64 = atomic_addr_of(s.poison);
+    let oa: u64 = atomic_addr_of(s.poison_owner);
+    let sa: u64 = atomic_addr_of(s.seq);
+    loop (cur: u64 = s.permits.load(Ordering.Acquire)) {
+        sem_check_unpoisoned(s);
+        // Check overflow before linking so a standalone overflowing `release` leaves `s` unpoisoned.
+        sem_check_no_overflow(n <= std.u64.MAX - cur);
+        let tok: u64 = if node_a != 0u64 {
+            sync_unwind_link_waking(node_a, pa, oa, sa, depth)
+        } else {
+            MUTEX_UNWIND_SKIP
+        };
+        let (prev, won) = s.permits.compare_exchange(cur, cur + n, Ordering.AcqRel, Ordering.Acquire);
+        if won {
+            fence(Ordering.SeqCst);
+            sem_wake(s);
+            std.rt.mutex_unwind_leave(tok);
+            sem_check_unpoisoned(s);
+            return
+        }
+        std.rt.mutex_unwind_leave(tok);
+        continue(prev)
+    }
+}
+
+/// Acquires `n` permits, runs `body` inline (preserving caller `needs` and forwarding `fails`),
+/// and releases `n` permits via `defer` on every normal exit. Inside a trap-recoverable `@export`
+/// boundary, a trap unwinding past `body` (or between acquisition and wake completion) poisons the
+/// semaphore and wakes all parked waiters so no sibling blocks forever on a leaked permit.
+@inline
+pub fn Semaphore.with_permit<R: ?Discard>(s: view Semaphore, n: u64, body: || -> R from { body } fails E) -> R fails E {
+    let node = mutex_unwind_blank();
+    let depth: u64 = if n != 0u64 { mutex_unwind_depth() } else { 0u64 };
+    let node_a: u64 = if depth != 0u64 { mutex_unwind_node_addr(node) } else { 0u64 };
+    let tok: u64 = sem_acquire_inner(s, n, node_a, depth);
+    defer sem_release_linked(s, n, tok)
+    body()?
+}
+
+/// Releases `n` permits and unlinks `tok` inside one uncounted unit (releasing first so an
+/// overflow trap in `release` keeps `tok` linked).
+@inline
+priv fn sem_release_linked(s: Semaphore, n: u64, tok: u64) {
+    s.release(n)
+    std.rt.mutex_unwind_leave(tok)
+}
+
+priv fn sem_try_acquire_inner(s: Semaphore, n: u64, node_a: u64, depth: u64) -> (bool, u64) {
+    sem_check_unpoisoned(s);
+    if n == 0u64 { return (true, MUTEX_UNWIND_SKIP) }
+    sem_try_acquire_guarded(s, n, node_a, depth)
+}
+
+/// Non-blocking variant of [[Semaphore.with_permit]]: returns `.None` if `n` permits are not
+/// immediately available, otherwise runs `body` inline and releases `n` permits on every normal
+/// exit (or poisons the semaphore and wakes parked waiters if a trap unwinds past `body` across
+/// an `@export` boundary).
+@inline
+pub fn Semaphore.try_with_permit<R: ?Discard>(s: view Semaphore, n: u64, body: || -> R from { body } fails E) -> Option<R> fails E {
+    let node = mutex_unwind_blank();
+    let depth: u64 = if n != 0u64 { mutex_unwind_depth() } else { 0u64 };
+    let node_a: u64 = if depth != 0u64 { mutex_unwind_node_addr(node) } else { 0u64 };
+    let (got, tok) = sem_try_acquire_inner(s, n, node_a, depth);
+    if !got { return Option<R>.None }
+    defer sem_release_linked(s, n, tok)
+    Option<R>.Some(body()?)
+}

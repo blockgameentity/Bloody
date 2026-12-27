@@ -1,0 +1,707 @@
+/// Core bytecode memory, local-variable, array, match, and substitution interpreter operations.
+namespace bawk2;
+
+priv fn vm_op_ldl(mut vm: Vm, d_abs: u64, abs: u64, flags: u8) -> bool {
+    match vm.local_slots[abs] {
+        .OwnedArr { .. } | .AliasArr { .. } => vm_fail_msg_bool(mut vm, "attempt to use array in a scalar context"),
+        .Uninit => {
+            vm.local_slots[abs] = LocalSlot.Scalar
+            vm_set_vreg(mut vm, d_abs, Val.uninit())
+            true
+        },
+        .Scalar => {
+            let v = if (flags & LOAD_TAKE) != 0u8 {
+                move_slot(mut vm.local_vals[abs])
+            } else {
+                copy_slot(mut vm.str_pool, vm.local_vals[abs])
+            }
+            vm_set_vreg(mut vm, d_abs, v)
+            true
+        },
+        .UnresolvedArg { root } => {
+            if vm_local_root_is_arr(vm, root) {
+                return vm_fail_msg_bool(mut vm, "attempt to use array in a scalar context")
+            }
+            vm.local_slots[abs] = LocalSlot.Scalar
+            let v = if (flags & LOAD_TAKE) != 0u8 {
+                move_slot(mut vm.local_vals[abs])
+            } else {
+                copy_slot(mut vm.str_pool, vm.local_vals[abs])
+            }
+            vm_set_vreg(mut vm, d_abs, v)
+            true
+        },
+    }
+}
+
+/// Reads a local slot's current scalar value without committing `Uninit` / `UnresolvedArg`
+/// or trapping on arrays; paired with `ARG_KIND_LOCAL` snapshot binding in `vm_op_call`.
+@cold
+priv fn vm_op_ldl_peek(mut vm: Vm, d_abs: u64, abs: u64) {
+    match vm.local_slots[abs] {
+        .Scalar => {
+            let v: Val = copy_slot(mut vm.str_pool, vm.local_vals[abs])
+            vm_set_vreg(mut vm, d_abs, v)
+        },
+        .UnresolvedArg { root } => {
+            let v: Val = if vm_local_root_is_arr(vm, root) {
+                Val.uninit()
+            } else {
+                copy_slot(mut vm.str_pool, vm.local_vals[abs])
+            }
+            vm_set_vreg(mut vm, d_abs, v)
+        },
+        .Uninit | .OwnedArr { .. } | .AliasArr { .. } => {
+            vm_set_vreg(mut vm, d_abs, Val.uninit())
+        },
+    }
+}
+
+priv fn vm_op_stl(mut vm: Vm, abs: u64, a_abs: u64, flags: u8) -> bool {
+    match vm.local_slots[abs] {
+        .Scalar | .Uninit => (),
+        .OwnedArr { .. } | .AliasArr { .. } => return vm_fail_msg_bool(mut vm, "attempt to use array in a scalar context"),
+        .UnresolvedArg { root } => if vm_local_root_is_arr(vm, root) {
+            return vm_fail_msg_bool(mut vm, "attempt to use array in a scalar context")
+        },
+    }
+    if vm.v_regs[a_abs].is_rec_span() && !vm_op_pin_vreg(mut vm, a_abs) { return false }
+    let v: Val = if (flags & 0x10u8) != 0u8 {
+        vm_take_vreg(mut vm, a_abs)
+    } else {
+        copy_slot(mut vm.str_pool, vm.v_regs[a_abs])
+    }
+    vm.local_slots[abs] = LocalSlot.Scalar
+    replace_slot(mut vm.str_pool, mut vm.local_vals[abs], v)
+    true
+}
+
+@cold
+priv fn vm_op_ldspec(mut vm: Vm, d: u64, a: u32, flags: u8, i_base: u64, v_base: u64) -> bool {
+    try {
+        let sv: SpecialVar = match SpecialVar.from_u8_tag(a.to_u8()) {
+            .Some(s) => s,
+            .None => fail RuntimeError { msg: "invalid special variable tag" },
+        }
+        if (flags & 0x10u8) != 0u8 {
+            vm.i_regs[i_base + d] = vm_get_special_i64(mut vm, sv)?
+        } else {
+            let v: Val = vm_get_special_val(mut vm, sv)?
+            vm_set_vreg(mut vm, v_base + d, v)
+        }
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+}
+
+priv fn vm_op_stspec(mut vm: Vm, d: u32, a_abs: u64) -> bool {
+    try {
+        let sv: SpecialVar = match SpecialVar.from_u8_tag(d.to_u8()) {
+            .Some(s) => s,
+            .None => fail RuntimeError { msg: "invalid special variable tag" },
+        }
+        vm_pin_vreg(mut vm, a_abs)?
+        let v: Val = vm.v_regs[a_abs]
+        vm_set_special_val(mut vm, sv, v)?
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+}
+
+priv fn vm_op_stfld(mut vm: Vm, d: u32, a_abs: u64, flags: u8, i_base: u64) -> bool {
+    try {
+        let k: u32 = if (flags & 1u8) != 0u8 { d } else { vm_check_field_idx(vm.i_regs[i_base + d.to_u64()])? }
+        vm.before_record_clobber(false)?
+        let v: Val = vm.v_regs[a_abs]
+        vm_set_field(mut vm, k, v)?
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+}
+
+priv fn vm_op_incfld(mut vm: Vm, d_abs: u64, a: u32, flags: u8, i_base: u64) -> bool {
+    try {
+        let k: u32 = if (flags & 0x10u8) != 0u8 { a } else { vm_check_field_idx(vm.i_regs[i_base + a.to_u64()])? }
+        let ik: IncrKind = match IncrKind.from_u8_tag(flags & 0x0fu8) { .Some(x) => x, .None => IncrKind.PreInc }
+        vm.before_record_clobber(false)?
+        let cur: f64 = vm_field_to_num(mut vm, k)
+        let is_inc: bool = (ik is IncrKind.PreInc) || (ik is IncrKind.PostInc)
+        let is_post: bool = (ik is IncrKind.PostInc) || (ik is IncrKind.PostDec)
+        let next: f64 = if is_inc { cur + 1.0 } else { cur - 1.0 }
+        vm_set_field(mut vm, k, Val.num(next))?
+        vm.f_regs[d_abs] = if is_post { cur } else { next }
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+}
+
+@overflow(wrap)
+priv fn vm_garr_ensure_fast(mut vm: Vm, id: u64, kv: Val) -> u64 {
+    if kv.is_int() {
+        let iv: i64 = kv.as_i64()
+        if iv >= 1 && vm.globals_arr[id].split_keys && (iv - 1).to_u64() < vm.globals_arr[id].entry_count { return (iv - 1).to_u64() }
+        let ibuf: [u8; 24] = [0u8; 24]
+        let st: u64 = fmt_i64_stack(iv, mut ibuf)
+        return vm.globals_arr[id].ensure_entry_h(ibuf[st..24], 0u64, vm.sip_key)
+    }
+    if kv.has_str_id() {
+        let sid: StrId = kv.str_id()
+        if sid.is_const() { return vm.globals_arr[id].ensure_entry_h(const_str_slice(vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of(), sid), 0u64, vm.sip_key) }
+        let pre_h: u64 = if vm.globals_arr[id].split_keys { 0u64 } else { vm.str_pool.hash_dyn(sid, vm.sip_key, vm.sip_tag) }
+        return vm.globals_arr[id].ensure_entry_h(vm.str_pool.dyn_slice(sid), pre_h, vm.sip_key)
+    }
+    vm_arr_key_ensure(mut vm, 0u8, id, kv)
+}
+
+@overflow(wrap)
+priv fn vm_garr_ld(mut vm: Vm, d_abs: u64, id: u64, k_abs: u64, drop_k: bool) {
+    let kv: Val = vm.v_regs[k_abs]
+    let eidx: u64 = vm_garr_ensure_fast(mut vm, id, kv)
+    let v: Val = copy_slot(mut vm.str_pool, vm.globals_arr[id].read_entry_at(eidx))
+    vm_set_vreg_non_rec(mut vm, d_abs, v)
+    if drop_k && d_abs != k_abs && kv.has_str_id() && kv.str_id().is_dyn() { vm_drop_dyn_vreg_slow(mut vm, k_abs, kv.str_id()) }
+}
+
+@overflow(wrap)
+priv fn vm_garr_st(mut vm: Vm, id: u64, k_abs: u64, copied: Val, drop_k: bool) {
+    let kv: Val = vm.v_regs[k_abs]
+    let eidx: u64 = vm_garr_ensure_fast(mut vm, id, kv)
+    vm.globals_arr[id].write_entry_at(mut vm.str_pool, eidx, copied)
+    if drop_k && kv.has_str_id() && kv.str_id().is_dyn() { vm_drop_dyn_vreg_slow(mut vm, k_abs, kv.str_id()) }
+}
+
+@overflow(wrap)
+priv fn vm_garr_add(mut vm: Vm, id: u64, k_abs: u64, delta: f64, drop_k: bool) {
+    let kv: Val = vm.v_regs[k_abs]
+    if kv.is_int() && vm.globals_arr[id].split_keys {
+        let iv: i64 = kv.as_i64()
+        if iv >= 1 && (iv - 1).to_u64() < vm.globals_arr[id].entry_count {
+            let _ = vm.globals_arr[id].add_num_at(mut vm.str_pool, (iv - 1).to_u64(), delta, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
+            return
+        }
+    }
+    if kv.is_int() || kv.has_str_id() {
+        let eidx: u64 = vm_garr_ensure_fast(mut vm, id, kv)
+        let _ = vm.globals_arr[id].add_num_at(mut vm.str_pool, eidx, delta, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
+        if drop_k && kv.has_str_id() && kv.str_id().is_dyn() { vm_drop_dyn_vreg_slow(mut vm, k_abs, kv.str_id()) }
+        return
+    }
+    if kv.is_rec_span() && kv.id > 0u32 && !vm.rec.is_owned {
+        let fk: u32 = kv.id
+        let rbuf: [u8] = vm.reader.buf.view_of()
+        if !vm.rec.split_done && vm.rec.fields.len() < fk.to_u64() {
+            vm.rec.ensure_field(fk, rbuf, mut vm.re_cache, vm.enc)
+        }
+        let fidx: u64 = (fk - 1u32).to_u64()
+        if fidx < vm.rec.fields.len() {
+            let fr: FieldRef = vm.rec.fields[fidx]
+            if !fr.is_modified() {
+                let r0: [u8] = rbuf[vm.rec.borrow_lo..vm.rec.borrow_hi]
+                let lo: u64 = fr.lo
+                let hi: u64 = fr.hi()
+                let sl: [u8] = if lo < hi && hi <= r0.len { r0[lo..hi] } else { "" }
+                let pre_h: u64 = if vm.rec.last_hash_val != 0u64 && vm.rec.last_hash_fk == fk { vm.rec.last_hash_val } else { 0u64 }
+                let new_h: u64 = vm.globals_arr[id].ensure_add_num_h(mut vm.str_pool, sl, pre_h, vm.sip_key, delta, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
+                if new_h != 0u64 {
+                    vm.rec.last_hash_fk = fk
+                    vm.rec.last_hash_val = new_h
+                }
+                return
+            }
+        }
+    }
+    let eidx: u64 = vm_arr_key_ensure(mut vm, 0u8, id, kv)
+    let _ = vm.globals_arr[id].add_num_at(mut vm.str_pool, eidx, delta, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
+    if drop_k && kv.has_str_id() && kv.str_id().is_dyn() {
+        vm_drop_dyn_vreg_slow(mut vm, k_abs, kv.str_id())
+    }
+}
+
+priv fn vm_garr_in(mut vm: Vm, d_abs: u64, id: u64, k_abs: u64, drop_k: bool) {
+    let kv: Val = vm.v_regs[k_abs]
+    let has: bool = vm_arr_key_contains(mut vm, 0u8, id, kv)
+    vm.i_regs[d_abs] = if has { 1 } else { 0 }
+    if drop_k && kv.has_str_id() && kv.str_id().is_dyn() {
+        vm_drop_dyn_vreg_slow(mut vm, k_abs, kv.str_id())
+    }
+}
+
+priv fn vm_garr_del(mut vm: Vm, id: u64, k_abs: u64, drop_k: bool) {
+    let kv: Val = vm.v_regs[k_abs]
+    if vm_arr_key_unlink(mut vm, 0u8, id, kv) is .Some(v) {
+        let slot: Val = v
+        drop_slot(mut vm.str_pool, mut slot)
+        if vm.globals_arr[id].live_count == 0 && vm.globals_arr[id].active_iters == 0u32 { vm.globals_arr[id].clear(mut vm.str_pool) }
+    }
+    if drop_k && kv.has_str_id() && kv.str_id().is_dyn() {
+        vm_drop_dyn_vreg_slow(mut vm, k_abs, kv.str_id())
+    }
+}
+priv fn vm_op_arr_ld_slow(mut vm: Vm, ak: u8, d_abs: u64, a: u32, kv: Val, slot_base: u64) -> bool needs { std.sys.Env } {
+    try {
+        let root: VarRoot = vm_resolve_arr_root(mut vm, ak, a, slot_base)?
+        let (tag, id) = vm_root_to_storage(vm, root)?
+        let v: Val = if tag == 0u8 {
+            let eidx: u64 = vm_arr_key_ensure(mut vm, 0u8, id, kv)
+            copy_slot(mut vm.str_pool, vm.globals_arr[id].read_entry_at(eidx))
+        } else if tag == 1u8 {
+            let eidx: u64 = vm_arr_key_ensure(mut vm, 1u8, id, kv)
+            copy_slot(mut vm.str_pool, vm.array_pool.arrays[id].read_entry_at(eidx))
+        } else if tag == 2u8 {
+            let eidx: u64 = vm_arr_key_ensure(mut vm, 2u8, 0u64, kv)
+            copy_slot(mut vm.str_pool, vm.argv_arr.read_entry_at(eidx))
+        } else {
+            let kb: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
+            vm_val_to_bytes_into(mut vm, kv, mut kb)
+            let rv: Val = vm_arr_get_vivify(mut vm, tag, id, kb.view_of())
+            let _ = std.mem.replace(mut vm.scratch_a, move kb)
+            rv
+        }
+        vm_set_vreg(mut vm, d_abs, v)
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+}
+
+priv fn vm_op_arr_st_slow(mut vm: Vm, ak: u8, d: u32, kv: Val, copied: Val, slot_base: u64) -> bool {
+    let r: Result<(), RuntimeError> = try {
+        let root: VarRoot = vm_resolve_arr_root(mut vm, ak, d, slot_base)?
+        let (tag, id) = vm_root_to_storage(vm, root)?
+        if tag == 0u8 {
+            let eidx: u64 = vm_arr_key_ensure(mut vm, 0u8, id, kv)
+            vm.globals_arr[id].write_entry_at(mut vm.str_pool, eidx, copied)
+        } else if tag == 1u8 {
+            let eidx: u64 = vm_arr_key_ensure(mut vm, 1u8, id, kv)
+            vm.array_pool.arrays[id].write_entry_at(mut vm.str_pool, eidx, copied)
+        } else if tag == 2u8 {
+            let eidx: u64 = vm_arr_key_ensure(mut vm, 2u8, 0u64, kv)
+            vm.argv_arr.write_entry_at(mut vm.str_pool, eidx, copied)
+        } else {
+            let kb: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
+            vm_val_to_bytes_into(mut vm, kv, mut kb)
+            vm_arr_set(mut vm, tag, id, kb.view_of(), copied)
+            let _ = std.mem.replace(mut vm.scratch_a, move kb)
+        }
+        .Ok(())
+    } catch { e => { vm_clear_val_slot(mut vm.str_pool, copied); .Err(move e) } }
+    match move r { .Ok(_) => true, .Err(e) => vm_set_err(mut vm, move e) }
+}
+
+priv fn vm_op_arr_add_slow(mut vm: Vm, ak: u8, d: u32, kv: Val, delta: f64, slot_base: u64) -> bool needs { std.sys.Env } {
+    try {
+        let root: VarRoot = vm_resolve_arr_root(mut vm, ak, d, slot_base)?
+        let (tag, id) = vm_root_to_storage(vm, root)?
+        if tag == 0u8 {
+            let eidx: u64 = vm_arr_key_ensure(mut vm, 0u8, id, kv)
+            let _ = vm.globals_arr[id].add_num_at(mut vm.str_pool, eidx, delta, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
+        } else if tag == 1u8 {
+            let eidx: u64 = vm_arr_key_ensure(mut vm, 1u8, id, kv)
+            let _ = vm.array_pool.arrays[id].add_num_at(mut vm.str_pool, eidx, delta, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
+        } else if tag == 2u8 {
+            let eidx: u64 = vm_arr_key_ensure(mut vm, 2u8, 0u64, kv)
+            let _ = vm.argv_arr.add_num_at(mut vm.str_pool, eidx, delta, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
+        } else {
+            let kb: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
+            vm_val_to_bytes_into(mut vm, kv, mut kb)
+            vm_arr_add(mut vm, tag, id, kb.view_of(), delta)
+            let _ = std.mem.replace(mut vm.scratch_a, move kb)
+        }
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+}
+
+priv fn vm_op_arr_in_slow(mut vm: Vm, ak: u8, d_abs: u64, a: u32, kv: Val, slot_base: u64) -> bool needs { std.sys.Env } {
+    try {
+        let root: VarRoot = vm_resolve_arr_root(mut vm, ak, a, slot_base)?
+        let (tag, id) = vm_root_to_storage(vm, root)?
+        let has: bool = if tag == 0u8 {
+            vm_arr_key_contains(mut vm, 0u8, id, kv)
+        } else if tag == 1u8 {
+            vm_arr_key_contains(mut vm, 1u8, id, kv)
+        } else if tag == 2u8 {
+            vm_arr_key_contains(mut vm, 2u8, 0u64, kv)
+        } else {
+            let kb: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
+            vm_val_to_bytes_into(mut vm, kv, mut kb)
+            let h: bool = vm_arr_contains(mut vm, tag, id, kb.view_of())
+            let _ = std.mem.replace(mut vm.scratch_a, move kb)
+            h
+        }
+        vm.i_regs[d_abs] = if has { 1 } else { 0 }
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+}
+
+priv fn vm_op_arr_del_slow(mut vm: Vm, ak: u8, d: u32, kv: Val, slot_base: u64) -> bool {
+    try {
+        let root: VarRoot = vm_resolve_arr_root(mut vm, ak, d, slot_base)?
+        let (tag, id) = vm_root_to_storage(vm, root)?
+        if tag == 0u8 {
+            if vm_arr_key_unlink(mut vm, 0u8, id, kv) is .Some(v) {
+                let slot: Val = v
+                drop_slot(mut vm.str_pool, mut slot)
+                if vm.globals_arr[id].live_count == 0 && vm.globals_arr[id].active_iters == 0u32 { vm.globals_arr[id].clear(mut vm.str_pool) }
+            }
+        } else if tag == 1u8 {
+            if vm_arr_key_unlink(mut vm, 1u8, id, kv) is .Some(v) {
+                let slot: Val = v
+                drop_slot(mut vm.str_pool, mut slot)
+                if vm.array_pool.arrays[id].live_count == 0 && vm.array_pool.arrays[id].active_iters == 0u32 { vm.array_pool.arrays[id].clear(mut vm.str_pool) }
+            }
+        } else if tag == 2u8 {
+            if vm_arr_key_unlink(mut vm, 2u8, 0u64, kv) is .Some(v) {
+                let slot: Val = v
+                drop_slot(mut vm.str_pool, mut slot)
+                if vm.argv_arr.live_count == 0 && vm.argv_arr.active_iters == 0u32 { vm.argv_arr.clear(mut vm.str_pool) }
+            }
+        } else {
+            let kb: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
+            vm_val_to_bytes_into(mut vm, kv, mut kb)
+            vm_arr_delete(mut vm, tag, id, kb.view_of())
+            let _ = std.mem.replace(mut vm.scratch_a, move kb)
+        }
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+}
+
+priv fn vm_op_arr_del_all(mut vm: Vm, ak: u8, d: u32, slot_base: u64) -> bool {
+    try {
+        let root: VarRoot = vm_resolve_arr_root(mut vm, ak, d, slot_base)?
+        let (tag, id) = vm_root_to_storage(vm, root)?
+        vm_arr_clear(mut vm, tag, id)
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+}
+
+priv fn vm_op_arr_len(mut vm: Vm, ak: u8, flags: u8, d_abs: u64, a: u32, slot_base: u64) -> bool needs { std.sys.Env } {
+    try {
+        let len: u64 = if (flags & 4u8) != 0u8 {
+            vm_uncertain_len(mut vm, ak, a, slot_base)?
+        } else {
+            let root: VarRoot = vm_resolve_arr_root(mut vm, ak, a, slot_base)?
+            let (tag, id) = vm_root_to_storage(vm, root)?
+            vm_arr_len(mut vm, tag, id)
+        }
+        vm.i_regs[d_abs] = len.to_i64()
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+}
+
+priv fn vm_op_forin_beg(mut vm: Vm, ak: u8, a: u32, slot_base: u64) -> bool needs { std.sys.Env } {
+    try {
+        let root: VarRoot = vm_resolve_arr_root(mut vm, ak, a, slot_base)?
+        let (tag, id) = vm_root_to_storage(vm, root)?
+        if tag == 3u8 { vm_ensure_environ_loaded(mut vm) }
+        let (limit, clear_epoch) = if tag == 0u8 { vm.globals_arr[id].iter_begin() }
+            else if tag == 1u8 { vm.array_pool.arrays[id].iter_begin() }
+            else if tag == 2u8 { vm.argv_arr.iter_begin() }
+            else { vm.environ_arr.iter_begin() }
+        vm.iters.push(ForInIter { arr: root, cursor: 0, limit, clear_epoch })
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+}
+
+priv fn vm_op_forin_next(mut vm: Vm, d_abs: u64, a_abs: u64) -> bool {
+    try {
+        let top: u64 = vm.iters.len() - 1
+        let it: ForInIter = vm.iters[top]
+        let (tag, id) = vm_root_to_storage(vm, it.arr)?
+        let cur: u64 = it.cursor
+        let next_idx: Option<u64> = if tag == 0u8 { vm.globals_arr[id].iter_next_idx(mut cur, it.limit, it.clear_epoch) }
+            else if tag == 1u8 { vm.array_pool.arrays[id].iter_next_idx(mut cur, it.limit, it.clear_epoch) }
+            else if tag == 2u8 { vm.argv_arr.iter_next_idx(mut cur, it.limit, it.clear_epoch) }
+            else { vm.environ_arr.iter_next_idx(mut cur, it.limit, it.clear_epoch) }
+        vm.iters[top].cursor = cur
+        match next_idx {
+            .Some(eidx) => {
+                let kid: StrId = if tag == 0u8 {
+                    vm.globals_arr[id].set_last_idx(eidx)
+                    vm.globals_arr[id].alloc_key_str(eidx, mut vm.str_pool)?
+                } else if tag == 1u8 {
+                    vm.array_pool.arrays[id].set_last_idx(eidx)
+                    vm.array_pool.arrays[id].alloc_key_str(eidx, mut vm.str_pool)?
+                } else if tag == 2u8 {
+                    vm.argv_arr.set_last_idx(eidx)
+                    vm.argv_arr.alloc_key_str(eidx, mut vm.str_pool)?
+                } else {
+                    vm.environ_arr.set_last_idx(eidx)
+                    vm.environ_arr.alloc_key_str(eidx, mut vm.str_pool)?
+                }
+                vm_set_vreg(mut vm, a_abs, Val.str_val(kid))
+                vm.i_regs[d_abs] = 1
+            },
+            .None => { vm.i_regs[d_abs] = 0 },
+        }
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+}
+
+priv fn vm_match_handle(mut vm: Vm, d_abs: u64, hv: Val, h: RegexHandle, neg: bool) {
+    let hit: bool = if vm_unmod_rec_range(mut vm, hv, true) is .Some((lo, hi)) {
+        vm.re_cache.is_match(h, vm.reader.buf.view_range(lo, hi))
+    } else if hv.is_rec_span() && hv.id == 0u32 && hv.rec_gen() == vm.rec.gen && (vm.rec.rec0_val is .None) {
+        if vm.rec.rec0_dirty { vm_ensure_rec0_ready(mut vm) }
+        vm.re_cache.is_match(h, vm_rec0_slice(vm.rec, vm.reader.buf.view_of()))
+    } else if hv.has_str_id() {
+        let sid: StrId = hv.str_id()
+        if sid.is_const() {
+            vm.re_cache.is_match(h, const_str_slice(vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of(), sid))
+        } else {
+            vm.re_cache.is_match(h, vm.str_pool.dyn_slice(sid))
+        }
+    } else {
+        let sa: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
+        vm_val_to_bytes_into(mut vm, hv, mut sa)
+        let r: bool = vm.re_cache.is_match(h, sa.view_of())
+        let _ = std.mem.replace(mut vm.scratch_a, move sa)
+        r
+    }
+    vm.i_regs[d_abs] = if hit != neg { 1 } else { 0 }
+}
+
+priv fn vm_op_match_const_slow(mut vm: Vm, d_abs: u64, hv: Val, b: u64, neg: bool) {
+    let h: RegexHandle = vm.prog.regex_handles[b]
+    vm_match_handle(mut vm, d_abs, hv, h, neg)
+}
+
+@inline
+priv fn vm_compile_dyn_pat(mut vm: Vm, pv: Val) -> RegexHandle fails { RegexError } {
+    let enc: Encoding = vm.enc
+    let posix: bool = vm.posix_mode
+    if pv.has_str_id() {
+        let sid: StrId = pv.str_id()
+        if sid.is_const() {
+            let pat: [u8] = const_str_slice(vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of(), sid)
+            return vm.re_cache.get_or_compile(pat, enc, posix, false)?
+        }
+        return vm.re_cache.get_or_compile(vm.str_pool.dyn_slice(sid), enc, posix, false)?
+    }
+    if pv.is_uninit() {
+        return vm.re_cache.get_or_compile("", enc, posix, false)?
+    }
+    if vm_unmod_rec_range(mut vm, pv, true) is .Some((lo, hi)) {
+        return vm.re_cache.get_or_compile(vm.reader.buf.view_range(lo, hi), enc, posix, false)?
+    }
+    let sb: std.bytes.Bytes = std.mem.replace(mut vm.scratch_b, std.bytes.Bytes.new())
+    vm_val_to_bytes_into(mut vm, pv, mut sb)
+    let hr: Result<RegexHandle, RegexError> = try vm.re_cache.get_or_compile(sb.view_of(), enc, posix, false)
+    let _ = std.mem.replace(mut vm.scratch_b, move sb)
+    match move hr {
+        .Ok(h) => h,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn vm_op_match_dyn(mut vm: Vm, d_abs: u64, a_abs: u64, b_abs: u64, neg: bool) -> bool {
+    let hr: Result<RegexHandle, RegexError> = try vm_compile_dyn_pat(mut vm, vm.v_regs[b_abs])
+    let h: RegexHandle = match move hr {
+        .Ok(x) => x,
+        .Err(e) => return vm_set_err(mut vm, vm_regex_err(e)),
+    }
+    vm_match_handle(mut vm, d_abs, vm.v_regs[a_abs], h, neg)
+    true
+}
+
+priv fn vm_sub_commit_rec0(mut vm: Vm) -> bool {
+    try {
+        if vm.scratch_d.len() > MAX_STR_BYTES {
+            fail RuntimeError { msg: "string length limit exceeded" }
+        }
+        vm.before_record_clobber(false)?
+        vm_sync_fs_snap(mut vm)?
+        let old_fs: FsSnap = vm.rec.saved_fs
+        vm.rec.reset(mut vm.str_pool)
+        let new_rec: std.bytes.Bytes = std.mem.replace(mut vm.scratch_d, std.bytes.Bytes.new())
+        let new_len: u64 = new_rec.len()
+        let old_rec: std.bytes.Bytes = std.mem.replace(mut vm.rec.owned_rec, move new_rec)
+        if old_rec.cap() <= STR_POOL_MAX_REUSE_CAP {
+            let _ = std.mem.replace(mut vm.scratch_d, move old_rec)
+        }
+        vm_finish_owned_rec(mut vm, old_fs, new_len == 0, false)
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+}
+
+priv fn vm_op_sub_op_slow(mut vm: Vm, d_abs: u64, aux_off: u64, arr_kind: u8, flags: u8, i_base: u64, v_base: u64, slot_base: u64) -> bool needs { std.sys.Env } {
+    try {
+        let mode: SubMode = if flags == 1u8 { SubMode.Gsub } else { SubMode.Sub }
+        vm.i_regs[d_abs] = vm_exec_sub_op(mut vm, mode, aux_off, arr_kind, i_base, v_base, slot_base)?
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+}
+
+@derive(Copy)
+priv enum Vm.SubFieldOutcome {
+    Done,
+    Failed,
+    Fallback,
+}
+
+@cold
+priv fn Vm.drop_scratch_d(mut vm: Vm) {
+    let _ = std.mem.replace(mut vm.scratch_d, std.bytes.Bytes.new())
+}
+
+@inline
+priv fn Vm.reset_scratch_d(mut vm: Vm) {
+    vm.scratch_d.clear()
+    if vm.scratch_d.cap() > STR_POOL_MAX_REUSE_CAP {
+        vm.drop_scratch_d()
+    }
+}
+
+@cold
+priv fn Vm.commit_sub_field_slow(mut vm: Vm, k: u32) -> bool {
+    let ok: bool = try {
+        let nid: StrId = vm.str_pool.alloc_bytes(vm.scratch_d.view_of())?
+        commit_field_owned(mut vm, k, Val.str_val(nid))?
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+    vm.reset_scratch_d()
+    ok
+}
+
+/// Zero-copy `sub`/`gsub` fast path for a constant regex and constant field `$k` (`k > 0`)
+/// when the replacement is `Str`/`Strnum`/`Uninit` and `$k` is unmodified, absent, or a
+/// modified `Str`/`Strnum`/`Uninit`.
+@overflow(wrap)
+priv fn Vm.sub_field(mut vm: Vm, d_abs: u64, h: RegexHandle, mode: SubMode, repl_v: Val, k: u32) -> Vm.SubFieldOutcome {
+    let fidx: u64 = (k - 1).to_u64()
+    let rbuf: [u8] = vm.reader.buf.view_of()
+    vm.rec.ensure_field(k, rbuf, mut vm.re_cache, vm.enc)
+    let consts: [u8] = vm.prog.str_blob.view_of()
+    let spans: [ByteSpan] = vm.prog.str_spans.view_of()
+    let in_bounds: bool = fidx < vm.rec.fields.len()
+    let is_mod: bool = false
+    let midx: u64 = 0
+    let src_s: [u8] = ""
+    if in_bounds {
+        let fr: FieldRef = vm.rec.fields[fidx]
+        if fr.is_modified() {
+            is_mod = true
+            midx = fr.mod_idx().to_u64()
+            let mv: Val = vm.rec.mod_fields[midx]
+            if !mv.has_str_id() && !mv.is_uninit() { return .Fallback }
+            src_s = if mv.is_uninit() { "" } else { val_str_slice(mv, vm.str_pool, consts, spans) }
+        } else {
+            let lo: u64 = fr.lo
+            let hi: u64 = fr.hi()
+            let r0: [u8] = vm_rec0_slice(vm.rec, rbuf)
+            if lo < hi && hi <= r0.len() { src_s = r0[lo..hi] }
+        }
+    }
+    let repl_s: [u8] = if repl_v.is_uninit() { "" } else { val_str_slice(repl_v, vm.str_pool, consts, spans) }
+    let count: u64 = try {
+        ere_subst_into(mut vm.re_cache, h, mode, repl_s, src_s, mut vm.scratch_d, MAX_STR_BYTES)?
+    } catch {
+        e => {
+            vm.reset_scratch_d()
+            let _ = vm_set_err(mut vm, move e)
+            return .Failed
+        },
+    }
+    if count == 0 {
+        vm.i_regs[d_abs] = 0
+        return .Done
+    }
+    let out_len: u64 = vm.scratch_d.len()
+    if in_bounds && field_clobber_ready(vm) && (vm.ov_mask & 4) == 0 {
+        if out_len == 0 {
+            vm.reset_scratch_d()
+            store_field_owned(mut vm, fidx, Val.str_val(STR_EMPTY))
+            vm.i_regs[d_abs] = count.to_i64()
+            return .Done
+        }
+        if !str_buffer_is_oversized(vm.scratch_d.cap(), out_len) {
+            if is_mod {
+                let mv: Val = vm.rec.mod_fields[midx]
+                if mv.has_str_id() && mv.str_id().is_dyn() {
+                    let oid: StrId = mv.str_id()
+                    let oidx: u64 = oid.index()
+                    if vm.str_pool.refs[oidx] == 1 {
+                        std.mem.swap(mut vm.str_pool.bufs[oidx].bytes, mut vm.scratch_d)
+                        vm.reset_scratch_d()
+                        vm.str_pool.hashes[oidx] = 0
+                        let _ = move_slot(mut vm.rec.mod_fields[midx])
+                        store_field_owned(mut vm, fidx, Val.str_val(oid))
+                        vm.i_regs[d_abs] = count.to_i64()
+                        return .Done
+                    }
+                }
+            }
+            if vm.str_pool.try_alloc_swap(mut vm.scratch_d) is .Some(nid) {
+                store_field_owned(mut vm, fidx, Val.str_val(nid))
+                vm.i_regs[d_abs] = count.to_i64()
+                return .Done
+            }
+        }
+    }
+    if !vm.commit_sub_field_slow(k) { return .Failed }
+    vm.i_regs[d_abs] = count.to_i64()
+    .Done
+}
+
+priv fn vm_op_sub_op(mut vm: Vm, d_abs: u64, aux_off: u64, arr_kind: u8, flags: u8, i_base: u64, v_base: u64, slot_base: u64) -> bool needs { std.sys.Env } {
+    if vm.prog.aux[aux_off] == 0 && vm.prog.aux[aux_off + 3] == VM_TGT_FLD_CONST {
+        let fk: u32 = vm.prog.aux[aux_off + 4]
+        let repl_v: Val = vm.v_regs[v_base + vm.prog.aux[aux_off + 2].to_u64()]
+        if (repl_v.has_str_id() || repl_v.is_uninit()) && (fk > 0 || (!vm.rec.rec0_dirty && (vm.rec.rec0_val is .None))) {
+            let h: RegexHandle = vm.prog.regex_handles[vm.prog.aux[aux_off + 1].to_u64()]
+            let mode: SubMode = if flags == 1 { .Gsub } else { .Sub }
+            if fk > 0 {
+                return match vm.sub_field(d_abs, h, mode, repl_v, fk) {
+                    .Done => true,
+                    .Failed => false,
+                    .Fallback => vm_op_sub_op_slow(mut vm, d_abs, aux_off, arr_kind, flags, i_base, v_base, slot_base),
+                }
+            }
+            let repl_s: [u8] = if repl_v.is_uninit() {
+                ""
+            } else {
+                val_str_slice(repl_v, vm.str_pool, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
+            }
+            if !vm.rec.is_owned && vm.live_rec_spans == 0 && vm.rec.fields.len() == 0
+                && vm.rec.mod_fields.len() == 0 && !vm.fs_dirty && (vm.ov_mask & 4u8) == 0u8
+                && vm_fs_snap_eq(vm.rec.saved_fs, vm.fs_snap)
+            {
+                let src_s: [u8] = vm.reader.buf.view_of()[vm.rec.borrow_lo..vm.rec.borrow_hi]
+                let count: u64 = try {
+                    ere_subst_into(mut vm.re_cache, h, mode, repl_s, src_s, mut vm.rec.owned_rec, MAX_STR_BYTES)?
+                } catch {
+                    e => {
+                        vm.rec.owned_rec.clear()
+                        return vm_set_err(mut vm, move e)
+                    },
+                }
+                if count == 0 {
+                    vm.i_regs[d_abs] = 0
+                    return true
+                }
+                if vm.streams.stdout.pending_len > 0 {
+                    vm.streams.stdout.flush_pending_borrow(vm.reader.buf.view_of())
+                }
+                vm.rec.is_owned = true
+                vm.rec.split_cursor = 0
+                vm.rec.split_done = vm.rec.owned_rec.is_empty()
+                vm.rec.rec0_dirty = false
+                vm.rec.rec0_strnum = false
+                vm.rec.rec0_val = Option.None
+                vm.rec.last_hash_val = 0u64
+                vm.rec.gen += 1
+                vm.i_regs[d_abs] = count.to_i64()
+                return true
+            }
+            let src_s: [u8] = vm_rec0_slice(vm.rec, vm.reader.buf.view_of())
+            let count: u64 = try {
+                ere_subst_into(mut vm.re_cache, h, mode, repl_s, src_s, mut vm.scratch_d, MAX_STR_BYTES)?
+            } catch {
+                e => {
+                    vm.reset_scratch_d()
+                    return vm_set_err(mut vm, move e)
+                },
+            }
+            if count == 0 {
+                vm.i_regs[d_abs] = 0
+                return true
+            }
+            vm.i_regs[d_abs] = count.to_i64()
+            return vm_sub_commit_rec0(mut vm)
+        }
+    }
+    vm_op_sub_op_slow(mut vm, d_abs, aux_off, arr_kind, flags, i_base, v_base, slot_base)
+}

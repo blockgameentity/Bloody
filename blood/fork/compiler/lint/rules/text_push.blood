@@ -1,0 +1,2103 @@
+/// Anti-crash guard for `std.text.push_byte`, the only `str` appender whose argument must be an
+/// ASCII byte (`requires b < 128`). A UTF-8 lead or continuation byte handed to it traps at run
+/// time (exit 101 on a Unicode path, identifier or regex), and the trap is a property of the
+/// argument, not of the input: `s.byte(i)` of any string can be `>= 128`.
+///
+/// This rule proves a call's byte argument is `< 128` from what the source says — an ASCII
+/// literal, a `const`, `(x & 127)`, an `if b < 128` / `if b >= 'A' && b <= 'Z'` / `if b == '+' ||
+/// b == 'h'` or `if std.text.is_ascii_*(b)` branch, an ASCII literal (or `|`) pattern in `match`,
+/// `is`, or `let ... else`, a `match`
+/// whose arms are all ASCII, a `requires b < 128` parameter, a `std.text.Ascii` parameter — with a
+/// small range analysis over `u8` values (arithmetic, `&`, `|`, `%`, `>>`, widenings, `to_u8`,
+/// ASCII case folding), and flags every call that is not proven. UTF-8 slice runs copied with
+/// `push` or `replace_ascii_byte`, raw bytes collected in `std.bytes.Bytes`, and decoded scalars
+/// appended with `push_char` never reach this check.
+namespace blood.lint;
+
+/// One lexical fact about a local: its proven `u8` range (`[lo, hi]`, both `<= 255`) and whether
+/// it names a `str`. A plain struct of bits plus one borrowed name: facts are pushed and popped
+/// with the scope they are learned in.
+priv struct ByteFact {
+    param: bool
+    index: u32
+    name: str
+    lo_known: bool = false
+    hi_known: bool = false
+    lo: u32
+    hi: u32
+    unsigned: bool = false
+    byte_sized: bool = false
+    text: bool
+    priv cond_binder: bool = false
+}
+
+@derive(Copy)
+priv struct ByteFactView {
+    found: bool = false
+    lo_known: bool = false
+    hi_known: bool = false
+    lo: u32 = 0u32
+    hi: u32 = 255u32
+    unsigned: bool = false
+    byte_sized: bool = false
+    text: bool = false
+}
+
+@derive(Copy)
+priv struct ByteBound { lo: u32, hi: u32 }
+
+/// An inclusive `u8` range, or `None` when it would run past 255 (a wider integer) or invert.
+@inline
+priv fn push_bound(lo: u32, hi: u32) -> Option<ByteBound> {
+    if lo <= hi && hi <= 255u32 { Option<ByteBound>.Some(ByteBound { lo, hi }) } else { Option<ByteBound>.None }
+}
+
+priv fn push_bound_union(a: Option<ByteBound>, b: Option<ByteBound>) -> Option<ByteBound> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => {
+            let lo: u32 = if x.lo < y.lo { x.lo } else { y.lo }
+            let hi: u32 = if x.hi > y.hi { x.hi } else { y.hi }
+            push_bound(lo, hi)
+        }
+        _ => Option<ByteBound>.None,
+    }
+}
+
+@inline
+priv fn push_bound_is_ascii(b: ByteBound) -> bool { b.hi <= 127u32 }
+
+/// The fact for `param`/`name` in scope as plain `Copy` bits so no caller copies a name.
+priv fn fact_of(mut facts: Vec<ByteFact>, param: bool, index: u32, name: str) -> ByteFactView {
+    let i: u64 = facts.len()
+    while i > 0 {
+        i = i - 1
+        let hit: bool = if param { facts[i].param && facts[i].index == index } else { !facts[i].param && facts[i].name == name }
+        if hit {
+            let f = facts[i]
+            return ByteFactView { found: true, lo_known: f.lo_known, hi_known: f.hi_known, lo: f.lo, hi: f.hi, unsigned: f.unsigned, byte_sized: f.byte_sized, text: f.text }
+        }
+    }
+    ByteFactView {}
+}
+
+/// Narrow the fact for `param`/`name` by intersecting any supplied lower/upper bound with the
+/// innermost fact in scope. Pushing — never mutating an enclosing fact — lets `push_facts_shrink`
+/// pop a guard's refinement cleanly.
+priv fn push_fact_narrow(mut facts: Vec<ByteFact>, param: bool, index: u32, name: str, add_lo: bool, lo: u32, add_hi: bool, hi: u32) {
+    let cur = fact_of(mut facts, param, index, name)
+    let eff_hi: bool = add_hi && hi <= 255u32
+    let eff_lo_0: bool = !cur.lo_known && !add_lo && cur.unsigned
+    let eff_hi_255: bool = !cur.hi_known && !eff_hi && cur.byte_sized
+    let lk: bool = cur.lo_known || add_lo || eff_lo_0
+    let hk: bool = cur.hi_known || eff_hi || eff_hi_255
+    if !lk && !hk { return }
+    let l: u32 = if cur.lo_known && add_lo { if cur.lo > lo { cur.lo } else { lo } } else if add_lo { lo } else if cur.lo_known { cur.lo } else { 0u32 }
+    let h: u32 = if cur.hi_known && eff_hi { if cur.hi < hi { cur.hi } else { hi } } else if eff_hi { hi } else if cur.hi_known { cur.hi } else { 255u32 }
+    if lk && hk && l > h { return }
+    facts.push(ByteFact { param, index, name: name.clone(), lo_known: lk, hi_known: hk, lo: if lk { l } else { 0u32 }, hi: if hk { h } else { 255u32 }, unsigned: cur.unsigned, byte_sized: cur.byte_sized, text: cur.text })
+}
+
+priv fn push_fact_range(mut facts: Vec<ByteFact>, param: bool, index: u32, name: str, lo: u32, hi: u32) {
+    if lo > hi || hi > 255u32 { return }
+    push_fact_narrow(mut facts, param, index, name, true, lo, true, hi)
+}
+
+/// A binding with no value-specific range: preserves only its declared integer shape (`unsigned` /
+/// `byte_sized`) and `str` flag.
+priv fn push_fact_unknown_shaped(mut facts: Vec<ByteFact>, param: bool, index: u32, name: str, unsigned: bool, byte_sized: bool, text: bool) {
+    facts.push(ByteFact { param, index, name: name.clone(), lo_known: false, hi_known: false, lo: 0u32, hi: 255u32, unsigned, byte_sized, text })
+}
+
+priv fn push_fact_unknown(mut facts: Vec<ByteFact>, param: bool, index: u32, name: str, text: bool) {
+    push_fact_unknown_shaped(mut facts, param, index, name, false, false, text)
+}
+
+priv fn push_facts_shrink(mut facts: Vec<ByteFact>, n: u64) {
+    if n < facts.len() { facts.truncate(n) }
+}
+
+/// Remove every local fact pushed at or after `mark` that belongs to a condition-local `is` binder
+/// introduced at or after `mark` (and at or before that fact), keeping enclosing-scope refinements
+/// and invalidations in order with no leftover tombstone.
+priv fn push_drop_cond_locals(mut facts: Vec<ByteFact>, mark: u64) {
+    let n = facts.len()
+    let has_binder = for i in mark..n {
+        if facts[i].cond_binder { break true }
+    } else { false }
+    if !has_binder { return }
+    let bound: Vec<str> = []
+    let w = mark
+    for i in mark..n {
+        if facts[i].cond_binder {
+            bound.push(facts[i].name.clone())
+            continue
+        }
+        let shadowed = !facts[i].param && (for nm in bound {
+            if nm == facts[i].name { break true }
+        } else { false })
+        if !shadowed {
+            if w != i { facts.swap(w, i) }
+            w += 1
+        }
+    }
+    facts.truncate(w)
+}
+
+priv const PUSH_MUT_SPILL: u64 = 8u64
+priv const PUSH_MUT_CACHE_BUDGET: u64 = 16384u64
+
+/// The deduplicated locals a body reassigns, the params it borrows `mut`, and whether it `recur`s:
+/// what must lose its proven range in the scope that encloses a branch, a block or a loop.
+priv struct PushMutations {
+    names: Vec<str> = []
+    params: Vec<u32> = []
+    name_spilled: bool = false
+    name_set: Set<str> = Set.new<str>()
+    param_spilled: bool = false
+    param_set: Set<u32> = Set.new<u32>()
+    recurs: bool = false
+    exhausted: bool = false
+}
+
+priv fn push_mut_add_name(mut m: PushMutations, name: str) {
+    if !m.name_spilled {
+        for n in m.names { if n == name { return } }
+        let owned = name.clone()
+        m.names.push(owned)
+        if m.names.len() > PUSH_MUT_SPILL {
+            let s: Set<str> = Set.with_capacity(m.names.len())
+            for n in m.names { let _ = s.insert(n.clone()) }
+            m.name_set = s
+            m.name_spilled = true
+        }
+        return
+    }
+    if !m.name_set.contains(name) {
+        let owned = name.clone()
+        let _ = m.name_set.insert(owned.clone())
+        m.names.push(owned)
+    }
+}
+
+priv fn push_mut_add_param(mut m: PushMutations, index: u32) {
+    if !m.param_spilled {
+        for p in m.params { if p == index { return } }
+        m.params.push(index)
+        if m.params.len() > PUSH_MUT_SPILL {
+            let s: Set<u32> = Set.with_capacity(m.params.len())
+            for p in m.params { let _ = s.insert(p) }
+            m.param_set = s
+            m.param_spilled = true
+        }
+        return
+    }
+    if m.param_set.insert(index) { m.params.push(index) }
+}
+
+/// Whether `name` is assigned somewhere in `m` (or the scan exhausted its fuel).
+priv fn push_mutations_has(m: PushMutations, name: str) -> bool {
+    if m.exhausted { return true }
+    if m.name_spilled { return m.name_set.contains(name) }
+    for n in m.names { if n == name { return true } }
+    false
+}
+
+/// Whether the local or parameter `e` names is written in `m` (or the scan exhausted its fuel).
+priv fn push_mutations_has_key(subject: LintSubject, m: PushMutations, e: std.meta.Expr) -> bool {
+    if m.exhausted || e.id >= subject.def.exprs.len() { return true }
+    match subject.def.exprs[e.id] {
+        .Local { name } => push_mutations_has(m, name)
+        .Param { index } => {
+            if m.param_spilled { return m.param_set.contains(index) }
+            for p in m.params { if p == index { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Record the variable `e` names, when it names one.
+priv fn push_collect_place(subject: LintSubject, mut m: PushMutations, e: std.meta.Expr) {
+    if e.id >= subject.def.exprs.len() { return }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Local { name } => push_mut_add_name(mut m, name),
+        std.meta.ExprNode.Param { index } => push_mut_add_param(mut m, index),
+        _ => (),
+    }
+}
+
+/// Memoized subtree summary for `push_collect_mutations_cached`.
+priv enum PushMutEntry {
+    /// Complete deduplicated mutation set for any `fuel >= min_fuel`; `fuel < min_fuel` exhausts.
+    Exact { min_fuel: u32, recurs: bool, names: Vec<str>, params: Vec<u32> }
+    /// Hit `fuel == 0` or an out-of-bounds expression id at `max_fuel`; any `fuel <= max_fuel` exhausts.
+    Exhausted { max_fuel: u32 }
+}
+
+priv fn push_mut_store(mut idx: PushIndex, eid: u64, move entry: PushMutEntry) {
+    match idx.mut_slots.get_cloned(eid) {
+        Option.Some(slot) => idx.mut_entries[slot] = move entry
+        Option.None => {
+            idx.mut_slots.insert(eid, idx.mut_entries.len())
+            idx.mut_entries.push(move entry)
+        }
+    }
+}
+
+priv fn push_collect_child(subject: LintSubject, mut idx: PushIndex, mut sub: PushMutations, e: std.meta.Expr, fuel: u32, mut max_child: u32) -> bool {
+    match push_collect_node(subject, mut idx, mut sub, e, fuel) {
+        Option.Some(need) => { if need > max_child { max_child = need }; true }
+        Option.None => false
+    }
+}
+
+priv fn push_collect_node(subject: LintSubject, mut idx: PushIndex, mut out: PushMutations, e: std.meta.Expr, fuel: u32) -> Option<u32> {
+    if out.exhausted { return Option.None }
+    if fuel == 0u32 || e.id >= subject.def.exprs.len() { out.exhausted = true; return Option.None }
+    if idx.mut_slots.get_cloned(e.id) is Option.Some(slot) {
+        match idx.mut_entries[slot] {
+            PushMutEntry.Exact { min_fuel, recurs, names, params } => {
+                if fuel < min_fuel { out.exhausted = true; return Option.None }
+                if recurs { out.recurs = true }
+                for nm in names { push_mut_add_name(mut out, nm) }
+                for pi in params { push_mut_add_param(mut out, pi) }
+                return Option.Some(min_fuel)
+            }
+            PushMutEntry.Exhausted { max_fuel } => {
+                if fuel <= max_fuel { out.exhausted = true; return Option.None }
+            }
+        }
+    }
+    let next: u32 = fuel - 1u32
+    let sub: PushMutations = PushMutations {}
+    let max_child: u32 = 0u32
+    let ok: bool = match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Assign { place, value } => {
+            push_collect_place(subject, mut sub, place)
+            push_collect_child(subject, mut idx, mut sub, place, next, mut max_child)
+                && push_collect_child(subject, mut idx, mut sub, value, next, mut max_child)
+        }
+        std.meta.ExprNode.Recur { args } => {
+            sub.recurs = true
+            let all_ok = for a in args {
+                if !push_collect_child(subject, mut idx, mut sub, a, next, mut max_child) { break false }
+            } else { true }
+            all_ok
+        }
+        std.meta.ExprNode.Call { has_member, member, args, .. } => {
+            let all_ok = for ai in 0u64..args.len() {
+                if push_arg_may_mutate(subject, mut idx, e.id, has_member, member, ai, args[ai].convention) {
+                    push_collect_place(subject, mut sub, args[ai].value)
+                }
+                if !push_collect_child(subject, mut idx, mut sub, args[ai].value, next, mut max_child) { break false }
+            } else { true }
+            all_ok
+        }
+        std.meta.ExprNode.CallClosure { args, .. } => {
+            let all_ok = for a in args {
+                if a.convention is std.meta.Convention.Inout | std.meta.Convention.Move { push_collect_place(subject, mut sub, a.value) }
+                if !push_collect_child(subject, mut idx, mut sub, a.value, next, mut max_child) { break false }
+            } else { true }
+            all_ok
+        }
+        std.meta.ExprNode.Quote { .. } => false,
+        node => {
+            let base = idx.mut_kids.len()
+            let kids_ok = blood.push_expr_children_checked(mut idx.mut_kids, node)
+            let end = idx.mut_kids.len()
+            let all_ok = kids_ok && (for ki in base..end {
+                let kid = std.meta.Expr { id: idx.mut_kids[ki].to_u64() }
+                if !push_collect_child(subject, mut idx, mut sub, kid, next, mut max_child) { break false }
+            } else { true })
+            idx.mut_kids.truncate(base)
+            all_ok
+        }
+    }
+    if !ok {
+        let ex = PushMutEntry.Exhausted { max_fuel: fuel }
+        push_mut_store(mut idx, e.id, move ex)
+        out.exhausted = true
+        return Option.None
+    }
+    let min_fuel: u32 = 1u32 + max_child
+    if sub.recurs { out.recurs = true }
+    for nm in sub.names { push_mut_add_name(mut out, nm) }
+    for pi in sub.params { push_mut_add_param(mut out, pi) }
+    let cost = sub.names.len() + sub.params.len()
+    if idx.mut_cached_items + cost <= PUSH_MUT_CACHE_BUDGET {
+        idx.mut_cached_items = idx.mut_cached_items + cost
+        let ex = PushMutEntry.Exact { min_fuel, recurs: sub.recurs, names: move sub.names, params: move sub.params }
+        push_mut_store(mut idx, e.id, move ex)
+    }
+    Option.Some(min_fuel)
+}
+
+/// Collect every assignment, `mut` borrow and `recur` inside `e`, nested scopes included, reusing
+/// `idx`'s fuel-exact subtree cache and scratch child stack so right-deep `let`/`if`/`match` chains
+/// avoid re-walking suffixes (exact caching stops adding new entries once `PUSH_MUT_CACHE_BUDGET`
+/// cached names/params are stored, while exhausted/empty entries are still recorded per expression).
+priv fn push_collect_mutations_cached(subject: LintSubject, mut idx: PushIndex, mut m: PushMutations, e: std.meta.Expr, fuel: u32) {
+    let _ = push_collect_node(subject, mut idx, mut m, e, fuel)
+}
+
+
+/// The mutations of a block's statements and tail.
+priv fn push_collect_block_mutations(subject: LintSubject, mut idx: PushIndex, mut m: PushMutations, stmts: Vec<std.meta.Expr>, has_tail: bool, tail: std.meta.Expr, fuel: u32) {
+    for st in stmts {
+        if m.exhausted { return }
+        push_collect_mutations_cached(subject, mut idx, mut m, st, fuel)
+    }
+    if has_tail && !m.exhausted { push_collect_mutations_cached(subject, mut idx, mut m, tail, fuel) }
+}
+
+/// Drop a local's proven range, keeping the fact only as "this is a `str`" when it was.
+priv fn push_invalidate_local(mut facts: Vec<ByteFact>, name: str) {
+    let cur = fact_of(mut facts, false, 0u32, name)
+    if !cur.lo_known && !cur.hi_known { return }
+    push_fact_unknown_shaped(mut facts, false, 0u32, name, cur.unsigned, cur.byte_sized, cur.text)
+}
+
+/// Drop a parameter's proven range, keeping its `str` and integer-shape facts.
+priv fn push_invalidate_param(mut facts: Vec<ByteFact>, index: u32) {
+    let cur = fact_of(mut facts, true, index, "")
+    if !cur.lo_known && !cur.hi_known { return }
+    push_fact_unknown_shaped(mut facts, true, index, "", cur.unsigned, cur.byte_sized, cur.text)
+}
+
+/// Drop every proven range in `facts` in place, keeping each binding's `str` and integer-shape
+/// metadata. Reserved for possibly-missed mutations (never guard or pattern-binder budget
+/// exhaustion, which use `push_mask_known_locals` so enclosing scopes survive `push_facts_shrink`).
+priv fn push_invalidate_all(mut facts: Vec<ByteFact>) {
+    for fact in mut facts {
+        fact.lo_known = false
+        fact.hi_known = false
+        fact.lo = 0
+        fact.hi = 255
+    }
+}
+
+/// Push scoped unknown entries (`cond_binder: false`) for every local whose innermost fact
+/// currently carries a proven bound or unsigned/byte-sized shape, preserving `text` so `str`
+/// receivers are still checked. Leaves `Param` facts and all existing entries intact so
+/// `push_facts_shrink` restores enclosing scopes cleanly.
+priv fn push_mask_known_locals(mut facts: Vec<ByteFact>) {
+    let seen: Set<str> = Set.new<str>()
+    let i = facts.len()
+    while i > 0 {
+        i -= 1
+        if facts[i].param || seen.contains(facts[i].name) { continue }
+        let name = facts[i].name.clone()
+        let mask = facts[i].lo_known || facts[i].hi_known || facts[i].unsigned || facts[i].byte_sized
+        if mask {
+            let text = facts[i].text
+            push_fact_unknown(mut facts, false, 0, name, text)
+        }
+        let _ = seen.insert(name)
+    }
+}
+
+/// Push `[0, 255]` for every variable `m` says a branch, block or loop may have written: after a
+/// `push_facts_shrink`, so the unknown fact lands in the enclosing scope and outlives the branch's
+/// own facts, exactly where the stale proof would otherwise be read.
+priv fn push_invalidate_mutations(mut facts: Vec<ByteFact>, m: PushMutations) {
+    if m.exhausted {
+        push_invalidate_all(mut facts)
+        return
+    }
+    for name in m.names { push_invalidate_local(mut facts, name) }
+    for index in m.params { push_invalidate_param(mut facts, index) }
+}
+
+priv fn push_invalidate_inout(subject: LintSubject, mut idx: PushIndex, mut facts: Vec<ByteFact>, eid: u64, has_member: bool, member: str, args: Vec<std.meta.CallArg>) {
+    let m: PushMutations = PushMutations {}
+    for ai in 0u64..args.len() {
+        if push_arg_may_mutate(subject, mut idx, eid, has_member, member, ai, args[ai].convention) {
+            push_collect_place(subject, mut m, args[ai].value)
+        }
+    }
+    push_invalidate_mutations(mut facts, m)
+}
+
+/// Whether call argument `ai` at `eid` may mutate or move its place. Draft open dot calls leave
+/// an implicit `mut` receiver as `Convention.Read` until lowering, so consult `subject.checked`
+/// when available. `lint_checked_parts` passes an unsealed draft `Def` whose unresolved callees are
+/// `DefRef.Open`, so its `Call` node is trusted only when `callee` is not `DefRef.Open`; otherwise
+/// `idx.call_recv_read` (indexed from `checked.cfg`, `ops` and `step_cfg`) must positively confirm
+/// `Binder.View` on every tracked op at `eid` (untracked ops are ignored), failing closed to
+/// `true` when absent (unresolved, or past the closure depth limit).
+priv fn push_arg_may_mutate(
+    subject: LintSubject,
+    mut idx: PushIndex,
+    eid: u64,
+    has_member: bool,
+    member: str,
+    ai: u64,
+    conv: std.meta.Convention,
+) -> bool {
+    if conv is std.meta.Convention.Inout | std.meta.Convention.Move { return true }
+    if ai == 0u64 && eid > std.u32.MAX.to_u64() { return true }
+    if ai == 0u64 && eid <= std.u32.MAX.to_u64() {
+        let is_dot: bool = has_member || member.len != 0 || push_open_member(subject, mut idx, eid.to_u32()).len != 0
+        if is_dot {
+            if subject.checked is Option.Some(c) && eid < c.def.exprs.len() {
+                if c.def.exprs[eid] is std.meta.ExprNode.Call { callee, args: sargs, .. }
+                    && callee.id < c.def.refs.len()
+                    && !(c.def.refs[callee.id] is blood.DefRef.Open)
+                    && sargs.len() > 0u64
+                {
+                    return sargs[0].convention is std.meta.Convention.Inout | std.meta.Convention.Move
+                }
+            }
+            push_ensure_cfg(subject, mut idx)
+            return !(idx.call_recv_read.get_cloned(eid.to_u32()) is Option.Some(true))
+        }
+    }
+    false
+}
+
+@inline
+priv fn push_ty_peel(types: Vec<std.meta.TyNode>, id: std.meta.Ty) -> Option<u64> {
+    let cur = id
+    loop (steps: u64 = 0) {
+        if steps >= 16u64 || cur.id >= types.len() { break Option<u64>.None }
+        match types[cur.id] {
+            std.meta.TyNode.View { elem } | std.meta.TyNode.Mut { elem } => { cur = elem; continue(steps + 1u64) }
+            _ => break Option<u64>.Some(cur.id)
+        }
+    }
+}
+
+priv fn push_ty_is_str(subject: LintSubject, ty: std.meta.Ty) -> bool {
+    let .Some(at) = push_ty_peel(subject.def.types, ty) else { return false }
+    subject.def.types[at] is std.meta.TyNode.Str
+}
+
+/// `std.text.Ascii` is `u8 where self < 128`, so a parameter of that type arrives proven.
+priv fn push_ty_is_ascii(subject: LintSubject, ty: std.meta.Ty) -> bool {
+    let .Some(at) = push_ty_peel(subject.def.types, ty) else { return false }
+    match subject.def.types[at] {
+        std.meta.TyNode.Named { def, .. } => lm_slot_name(subject, def) == "std.text.Ascii",
+        _ => false,
+    }
+}
+
+/// Integer shape `(unsigned, byte_sized)` when `ty` peels to an unsigned scalar.
+priv fn push_ty_int_shape(types: Vec<std.meta.TyNode>, ty: std.meta.Ty) -> (bool, bool) {
+    let .Some(at) = push_ty_peel(types, ty) else { return (false, false) }
+    match types[at] {
+        std.meta.TyNode.Scalar { kind } => match kind {
+            std.meta.Scalar.U8 => (true, true),
+            std.meta.Scalar.U16 | std.meta.Scalar.U32 | std.meta.Scalar.U64 => (true, false),
+            _ => (false, false),
+        },
+        _ => (false, false),
+    }
+}
+
+priv fn push_ty_is_unsigned(types: Vec<std.meta.TyNode>, ty: std.meta.Ty) -> bool {
+    let (uns, _) = push_ty_int_shape(types, ty)
+    uns
+}
+
+priv fn push_let_int_shape(subject: LintSubject, let_id: u64, ty: std.meta.Ty) -> (bool, bool) {
+    let (u, b) = push_ty_int_shape(subject.def.types, ty)
+    if u { return (u, b) }
+    let .Some(checked) = subject.checked else { return (false, false) }
+    if let_id >= checked.def.exprs.len() { return (false, false) }
+    match checked.def.exprs[let_id] {
+        std.meta.ExprNode.Let { ty: cty, .. } => push_ty_int_shape(checked.def.types, cty),
+        _ => (false, false),
+    }
+}
+
+/// Whether a `for` loop's counter is an unsigned integer scalar, checking the written type first
+/// and the sealed definition's filled type when the draft left the binder type open.
+priv fn push_for_counter_is_unsigned(subject: LintSubject, for_id: u64, ty: std.meta.Ty) -> bool {
+    if push_ty_is_unsigned(subject.def.types, ty) { return true }
+    let .Some(checked) = subject.checked else { return false }
+    if for_id >= checked.def.exprs.len() { return false }
+    match checked.def.exprs[for_id] {
+        std.meta.ExprNode.For { each } => push_ty_is_unsigned(checked.def.types, each.ty),
+        _ => false,
+    }
+}
+
+/// Whether a range `for` loop's start is guaranteed non-negative: either a constant non-negative
+/// integer or an unsigned integer counter.
+priv fn push_range_start_nonneg(subject: LintSubject, for_id: u64, ty: std.meta.Ty, start: std.meta.Expr) -> bool {
+    perf_const_uint(subject, start, 0u64) is Option.Some || push_for_counter_is_unsigned(subject, for_id, ty)
+}
+
+/// Whether a checked graph's type table peels `ty` to `str`.
+priv fn push_cfg_ty_is_str(types: blood.Types, ty: blood.TyId) -> bool {
+    peel_sig_ty_idx(types, ty) is .Some(idx) && types.nodes[idx] is blood.TyNode.Str
+}
+
+/// Lazy per-definition index for `check_unsafe_text_push_byte`: caches open dot-call member names
+/// (`subject.open`), `str`-typed call receivers (`text_recv`), monotone read-only receiver evidence
+/// (`call_recv_read`), and binary operand shapes (`bin_shapes`) across `checked.cfg`, `checked.ops`,
+/// and `checked.step_cfg` (plus nested closures up to depth 4) so each lookup is `O(1)`.
+priv struct PushIndex {
+    open_ready: bool = false
+    open_dot: Map<u32, str> = Map.new<u32, str>()
+    cfg_ready: bool = false
+    text_recv: Set<u32> = Set.new<u32>()
+    call_recv_read: Map<u32, bool> = Map.new<u32, bool>()
+    bin_shapes: Map<u64, u8> = Map.new<u64, u8>()
+    mut_slots: Map<u64, u64> = Map.new<u64, u64>()
+    mut_entries: Vec<PushMutEntry> = []
+    mut_cached_items: u64 = 0u64
+    mut_kids: Vec<u32> = []
+    priv init_orders: Option<blood.InitOrderIndex> = .None
+}
+
+priv fn push_cfg_ty_int_shape(types: blood.Types, ty: blood.TyId) -> (bool, bool) {
+    let .Some(idx) = peel_sig_ty_idx(types, ty) else { return (false, false) }
+    match types.nodes[idx] {
+        blood.TyNode.Int { signed: false, bits } => (true, bits == 8u8),
+        _ => (false, false),
+    }
+}
+
+priv fn push_cfg_arg_is_read(g: blood.cfg.Cfg, arg: blood.cfg.Arg) -> bool {
+    match arg {
+        blood.cfg.Arg.Temp { .. } => true,
+        blood.cfg.Arg.Site { site } => {
+            let si = blood.Ordinal.index(site)
+            si < g.uses.rows.len() && blood.cfg.Use.binder(g.uses.rows[si].how) is blood.Binder.View
+        }
+    }
+}
+
+priv fn push_cfg_arg_shape(g: blood.cfg.Cfg, arg: blood.cfg.Arg) -> (bool, bool) {
+    match g.arg_ty(arg) {
+        .Some(ty) => push_cfg_ty_int_shape(g.types, ty),
+        .None => (false, false),
+    }
+}
+
+priv fn push_op_bin_kind(op: std.meta.BinOp) -> u64 {
+    match op {
+        std.meta.BinOp.Lt | std.meta.BinOp.Le | std.meta.BinOp.Gt
+        | std.meta.BinOp.Ge | std.meta.BinOp.Eq | std.meta.BinOp.Ne => 0u64,
+        std.meta.BinOp.Rem => 1u64,
+        std.meta.BinOp.Add => 2u64,
+        std.meta.BinOp.Mul => 3u64,
+        _ => 4u64,
+    }
+}
+
+priv fn push_query_bin_kind(want_cmp: bool, want_op: std.meta.BinOp) -> u64 {
+    if want_cmp {
+        0u64
+    } else {
+        let k = push_op_bin_kind(want_op)
+        if k == 0u64 { 4u64 } else { k }
+    }
+}
+
+/// Record that the op at `span` takes its receiver as `View` (`true`) or mutates/moves it
+/// (`false`). Monotone lattice: `false` always wins, and no entry means absent (fail closed).
+priv fn push_mark_recv_read(mut call_recv_read: Map<u32, bool>, span: u32, is_read: bool) {
+    if !is_read {
+        call_recv_read.insert(span, false)
+    } else if call_recv_read.get_cloned(span) is Option.None {
+        call_recv_read.insert(span, true)
+    }
+}
+
+priv fn push_collect_cfg_in(g: blood.cfg.Cfg, fuel: u32, mut cfg_stamp: u64, mut call_seen: Map<u32, u64>, mut text_recv: Set<u32>, mut bin_shapes: Map<u64, u8>, mut call_recv_read: Map<u32, bool>) {
+    let stamp = cfg_stamp
+    cfg_stamp = cfg_stamp + 1u64
+    let n_ops = g.ops.rows.len()
+    let n_spans = g.spans.rows.len()
+    let lim = if n_ops < n_spans { n_ops } else { n_spans }
+    for oi in 0..lim {
+        let .Some(span) = g.spans.rows[oi] else { continue }
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Call { args, conventions, .. } => {
+                // Only the first call op per span inside a given CFG decides that CFG's receiver type,
+                // while later CFGs (closures / checked ops) are still consulted unless already matched.
+                if !text_recv.contains(span) && !(call_seen.get_cloned(span) is .Some(s) && s == stamp) {
+                    call_seen.insert(span, stamp)
+                    if args.len() != 0u64 && g.arg_ty(args[0]) is .Some(ty) && push_cfg_ty_is_str(g.types, ty) {
+                        let _ = text_recv.insert(span)
+                    }
+                }
+                let conv_read: bool = args.len() > 0u64 && conventions.len() == args.len() && conventions[0] is blood.Binder.View
+                let arg_read: bool = args.len() > 0u64 && push_cfg_arg_is_read(g, args[0])
+                push_mark_recv_read(mut call_recv_read, span, conv_read && arg_read)
+            }
+            blood.cfg.Op.Intrinsic { row, args, .. } => {
+                let n = args.len()
+                let is_read: bool = if n > 0u64
+                    && blood.intrinsics.accepts_id(row, n)
+                    && push_cfg_arg_is_read(g, args[0])
+                    && blood.intrinsics.binder_at(row, n, 0u64) is blood.Binder.View {
+                    let info = blood.intrinsics.row_at(row)
+                    !blood.intrinsics.writes_elements_at(info, blood.intrinsics.operand_at(info, n, 0u64))
+                } else { false }
+                push_mark_recv_read(mut call_recv_read, span, is_read)
+            }
+            blood.cfg.Op.Pure { scalar, args, .. } => {
+                if scalar is blood.cfg.Scalar.Binary { op } && args.len() >= 2u64 {
+                    let kind = push_op_bin_kind(op)
+                    if kind < 4u64 {
+                        let key = (span.to_u64() << 2u64) | kind
+                        if !bin_shapes.contains(key) {
+                            let (u0, b0) = push_cfg_arg_shape(g, args[0])
+                            let (u1, b1) = push_cfg_arg_shape(g, args[1])
+                            let bits: u8 = (if u0 && u1 { 2u8 } else { 0u8 }) | (if b0 && b1 { 1u8 } else { 0u8 })
+                            bin_shapes.insert(key, bits)
+                        }
+                    }
+                }
+                if args.len() > 0u64 { push_mark_recv_read(mut call_recv_read, span, push_cfg_arg_is_read(g, args[0])) }
+            }
+            blood.cfg.Op.Read { site, .. } | blood.cfg.Op.Bind { site, .. } => {
+                let si = blood.Ordinal.index(site)
+                if si >= g.uses.rows.len() || (g.uses.rows[si].how is blood.cfg.Use.Mut | blood.cfg.Use.Move) {
+                    push_mark_recv_read(mut call_recv_read, span, false)
+                }
+            }
+            blood.cfg.Op.Closure { captures, .. } => {
+                for ci in 0..captures.len() {
+                    let si = blood.Ordinal.index(captures[ci])
+                    if si >= g.uses.rows.len() || (g.uses.rows[si].how is blood.cfg.Use.Mut | blood.cfg.Use.Move) {
+                        push_mark_recv_read(mut call_recv_read, span, false)
+                    }
+                }
+            }
+            blood.cfg.Op.Fill { .. } | blood.cfg.Op.SpliceMut { .. } => push_mark_recv_read(mut call_recv_read, span, false),
+            _ => (),
+        }
+    }
+    if fuel == 0u32 { return }
+    for ci in 0..g.closures.rows.len() {
+        push_collect_cfg_in(g.closures.rows[ci].body, fuel - 1u32, mut cfg_stamp, mut call_seen, mut text_recv, mut bin_shapes, mut call_recv_read)
+    }
+}
+
+priv fn push_ensure_cfg(subject: LintSubject, mut idx: PushIndex) {
+    if idx.cfg_ready { return }
+    idx.cfg_ready = true
+    let .Some(checked) = subject.checked else { return }
+    let cfg_stamp: u64 = 1u64
+    let call_seen = Map.new<u32, u64>()
+    let text_recv = Set.new<u32>()
+    let bin_shapes = Map.new<u64, u8>()
+    let call_recv_read = Map.new<u32, bool>()
+    each_checked_cfg(checked, { g =>
+        push_collect_cfg_in(g, 4u32, mut cfg_stamp, mut call_seen, mut text_recv, mut bin_shapes, mut call_recv_read)
+    })
+    idx.text_recv = text_recv
+    idx.bin_shapes = bin_shapes
+    idx.call_recv_read = call_recv_read
+}
+
+priv fn push_subject_bin_shape(subject: LintSubject, mut idx: PushIndex, id: u32, want_cmp: bool, want_op: std.meta.BinOp) -> Option<(bool, bool)> {
+    let kind = push_query_bin_kind(want_cmp, want_op)
+    if kind >= 4u64 { return Option.None }
+    push_ensure_cfg(subject, mut idx)
+    let key = (id.to_u64() << 2u64) | kind
+    match idx.bin_shapes.get_cloned(key) {
+        .Some(bits) => Option.Some(((bits & 2u8) != 0u8, (bits & 1u8) != 0u8)),
+        .None => Option.None,
+    }
+}
+
+priv fn push_subject_cmp_shape(subject: LintSubject, mut idx: PushIndex, id: u32) -> (bool, bool) {
+    match push_subject_bin_shape(subject, mut idx, id, true, std.meta.BinOp.Eq) {
+        .Some(s) => s,
+        .None => (false, false),
+    }
+}
+
+/// Whether `e` is an explicitly typed unsigned literal (never context-typed `Uint` or `Char`).
+/// Does not report `byte_sized`: comparisons widen `u8` literals to the other operand's width.
+priv fn push_const_is_unsigned(subject: LintSubject, e: std.meta.Expr) -> bool {
+    if e.id >= subject.def.exprs.len() { return false }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.LitU64 { .. } => true,
+        std.meta.ExprNode.Lit { lit } => lit is std.meta.Literal.U8 | std.meta.Literal.U16 | std.meta.Literal.U32 | std.meta.Literal.U64,
+        _ => false,
+    }
+}
+
+/// Whether the checked graph types the receiver of the call at `id` as `str`, so a dot call such as
+/// `self.buf.push_byte(b)` on a `str` field is this call even though no local binding names it —
+/// wherever it sits, a function body or a closure body in it.
+priv fn push_subject_receiver_is_text(subject: LintSubject, mut idx: PushIndex, id: u32) -> bool {
+    push_ensure_cfg(subject, mut idx)
+    idx.text_recv.contains(id)
+}
+
+priv fn push_lit_bound(lit: std.meta.Literal) -> Option<ByteBound> {
+    if lit is .Char { code } {
+        return if code <= 255 { push_bound(code, code) } else { .None }
+    }
+    let .Some((high, low)) = id_literal_int(lit) else { return .None }
+    if high == 0 && low <= 255 { push_bound(low.to_u32(), low.to_u32()) } else { .None }
+}
+
+/// The one bound a guard's other side can have when it is constant, without walking the tree.
+priv fn push_const_bound(subject: LintSubject, e: std.meta.Expr) -> Option<ByteBound> {
+    if e.id >= subject.def.exprs.len() { return Option<ByteBound>.None }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Lit { lit } => push_lit_bound(lit),
+        std.meta.ExprNode.Uint { value } | std.meta.ExprNode.LitU64 { value } => if value <= 255u64 { push_bound(value.to_u32(), value.to_u32()) } else { Option<ByteBound>.None },
+        std.meta.ExprNode.Int { value } | std.meta.ExprNode.LitI64 { value } => if value >= 0i64 && value <= 255i64 { push_bound(value.to_u32(), value.to_u32()) } else { Option<ByteBound>.None },
+        _ => Option<ByteBound>.None,
+    }
+}
+
+priv fn push_operand_is_unsigned(subject: LintSubject, mut facts: Vec<ByteFact>, e: std.meta.Expr) -> bool {
+    if push_const_is_unsigned(subject, e) { return true }
+    if e.id >= subject.def.exprs.len() { return false }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Param { index } => fact_of(mut facts, true, index, "").unsigned,
+        std.meta.ExprNode.Local { name } => fact_of(mut facts, false, 0u32, name).unsigned,
+        _ => false,
+    }
+}
+
+priv fn push_bin_is_unsigned(subject: LintSubject, mut facts: Vec<ByteFact>, mut idx: PushIndex, id: u32, op: std.meta.BinOp, lhs: std.meta.Expr, rhs: std.meta.Expr) -> bool {
+    if push_subject_bin_shape(subject, mut idx, id, false, op) is .Some(s) { return s.0 }
+    push_operand_is_unsigned(subject, mut facts, lhs) || push_operand_is_unsigned(subject, mut facts, rhs)
+}
+
+/// Whether the left operand of `lhs % rhs` is proven non-negative, so truncating remainder stays
+/// in `[0, rhs.hi - 1]` instead of going negative (in Blood, signed `%` keeps the LHS sign, so
+/// `-1i64 % 2i64 == -1i64` and `.to_u8()` wraps to `255`). Under `@overflow(wrap)`, a `ByteBound`
+/// above `127` cannot be trusted on a potentially signed operand because `i8` wraps negative at
+/// `128`, so it falls through to the explicit unsigned checks.
+priv fn push_rem_lhs_nonneg(subject: LintSubject, mut facts: Vec<ByteFact>, mut idx: PushIndex, rem_id: u32, lhs: std.meta.Expr, rhs: std.meta.Expr, a: Option<ByteBound>, wrapping: bool) -> bool {
+    if a is .Some(x) && (!wrapping || x.hi <= 127u32) { return true }
+    if perf_const_uint(subject, lhs, 0u64) is Option.Some { return true }
+    if push_bin_is_unsigned(subject, mut facts, mut idx, rem_id, std.meta.BinOp.Rem, lhs, rhs) { return true }
+    if lhs.id < subject.def.exprs.len() {
+        match subject.def.exprs[lhs.id] {
+            std.meta.ExprNode.Param { index } => fact_of(mut facts, true, index, "").lo_known,
+            std.meta.ExprNode.Local { name } => fact_of(mut facts, false, 0u32, name).lo_known,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// The range a binary operation keeps: `x & 127` is `[0, 127]`, `x % 26` is `[0, 25]` when the
+/// left operand is proven non-negative (`lhs_nonneg` is set), and sums, differences, products,
+/// quotients and shifts only stay proven while they stay under 256.
+priv fn push_binary_bound(op: std.meta.BinOp, a: Option<ByteBound>, b: Option<ByteBound>, lhs_nonneg: bool) -> Option<ByteBound> {
+    match op {
+        std.meta.BinOp.BitAnd => match (a, b) {
+            (.Some(x), .Some(y)) => push_bound(0u32, if x.hi < y.hi { x.hi } else { y.hi }),
+            (.Some(x), .None) => push_bound(0u32, x.hi),
+            (.None, .Some(y)) => push_bound(0u32, y.hi),
+            _ => Option<ByteBound>.None,
+        },
+        std.meta.BinOp.Rem => match b {
+            .Some(y) => if !lhs_nonneg || y.lo > y.hi || y.hi == 0u32 { Option<ByteBound>.None } else { push_bound(0u32, y.hi - 1u32) },
+            .None => Option<ByteBound>.None,
+        },
+        std.meta.BinOp.Add => match (a, b) {
+            (.Some(x), .Some(y)) => push_bound(x.lo + y.lo, x.hi + y.hi),
+            _ => Option<ByteBound>.None,
+        },
+        std.meta.BinOp.Sub => match (a, b) {
+            (.Some(x), .Some(y)) => {
+                // Underflow wraps to a full-width value (e.g. 65535 for `u16`, not 255), so fail closed.
+                if x.lo >= y.hi { push_bound(x.lo - y.hi, x.hi - y.lo) } else { Option<ByteBound>.None }
+            }
+            _ => Option<ByteBound>.None,
+        },
+        std.meta.BinOp.Mul => match (a, b) {
+            (.Some(x), .Some(y)) => push_bound(x.lo * y.lo, x.hi * y.hi),
+            _ => Option<ByteBound>.None,
+        },
+        std.meta.BinOp.Shr => match (a, b) {
+            (.Some(x), .Some(y)) => {
+                // Without the operand's exact bit width, a count >= 8 may wrap via `u8` shift masking.
+                if y.hi >= 8u32 { Option<ByteBound>.None } else { push_bound(x.lo >> y.hi, x.hi >> y.lo) }
+            }
+            _ => Option<ByteBound>.None,
+        },
+        std.meta.BinOp.BitOr | std.meta.BinOp.BitXor => match (a, b) {
+            (.Some(x), .Some(y)) => {
+                if x.hi <= 127u32 && y.hi <= 127u32 { push_bound(0u32, 127u32) } else { push_bound(0u32, 255u32) }
+            }
+            _ => Option<ByteBound>.None,
+        },
+        std.meta.BinOp.Div => match (a, b) {
+            (.Some(x), .Some(y)) => {
+                if y.lo == 0u32 { Option<ByteBound>.None } else { push_bound(x.lo / y.hi, x.hi / y.lo) }
+            }
+            _ => Option<ByteBound>.None,
+        },
+        _ => Option<ByteBound>.None,
+    }
+}
+
+@inline
+priv fn push_expr_is_key(subject: LintSubject, e: std.meta.Expr) -> bool {
+    if e.id >= subject.def.exprs.len() { return false }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Param { .. } | std.meta.ExprNode.Local { .. } => true,
+        _ => false,
+    }
+}
+
+/// Narrow the fact `e` names with optional lower/upper bounds.
+priv fn push_refine(mut facts: Vec<ByteFact>, subject: LintSubject, e: std.meta.Expr, add_lo: bool, lo: u32, add_hi: bool, hi: u32) {
+    if e.id >= subject.def.exprs.len() { return }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Param { index } => push_fact_narrow(mut facts, true, index, "", add_lo, lo, add_hi, hi),
+        std.meta.ExprNode.Local { name } => push_fact_narrow(mut facts, false, 0u32, name, add_lo, lo, add_hi, hi),
+        _ => (),
+    }
+}
+
+/// The inclusive `u8` range a literal or or-of-literals pattern proves, or `.None` when any
+/// alternative is unbounded, outside `0..=255`, empty, or exceeds `fuel`/`budget`.
+priv fn push_pat_bound(
+    subject: LintSubject,
+    pat: std.meta.Pat,
+    fuel: u32,
+    mut budget: u32,
+) -> Option<ByteBound> {
+    if fuel == 0 || budget == 0 || pat.id >= subject.def.pats.len() { return .None }
+    budget -= 1
+    let next = fuel - 1
+    match subject.def.pats[pat.id] {
+        .Lit { lit } => push_lit_bound(lit)
+        .U64 { value } => push_lit_bound(.U64 { value })
+        .I64 { value } => push_lit_bound(.I64 { value })
+        .Or { alts } => {
+            if alts.is_empty() { return .None }
+            let acc = push_pat_bound(subject, alts[0], next, mut budget) ?? return .None
+            for i in 1..alts.len() {
+                let cur = push_pat_bound(subject, alts[i], next, mut budget) ?? return .None
+                acc = push_bound_union(.Some(acc), .Some(cur)) ?? return .None
+            }
+            .Some(acc)
+        }
+        // `Range` and `Slice` are rejected by both parser and checker; `Const` is not folded by
+        // `push_const_bound` either, so every remaining pattern form fails closed.
+        .Wildcard | .Bind | .Variant | .Tuple | .Slice | .Bool | .Str | .Bare | .Struct | .Const | .Range => .None
+    }
+}
+
+/// Narrow `target` (when it names a local or parameter) with the range `pat` proves, charging
+/// visited pattern nodes against the caller's `budget`. Returns `true` only when `pat` was fully
+/// proven to be a binder-free literal or or-of-literals pattern and applied to `target`.
+priv fn push_refine_pat_budget(
+    subject: LintSubject,
+    mut facts: Vec<ByteFact>,
+    target: std.meta.Expr,
+    pat: std.meta.Pat,
+    fuel: u32,
+    mut budget: u32,
+) -> bool {
+    if !push_expr_is_key(subject, target) { return false }
+    let .Some(b) = push_pat_bound(subject, pat, fuel, mut budget) else { return false }
+    push_refine(mut facts, subject, target, true, b.lo, true, b.hi)
+    true
+}
+
+priv fn push_refine_pat(
+    subject: LintSubject,
+    mut facts: Vec<ByteFact>,
+    target: std.meta.Expr,
+    pat: std.meta.Pat,
+    fuel: u32,
+) -> bool {
+    let budget = PUSH_GUARD_BUDGET
+    push_refine_pat_budget(subject, mut facts, target, pat, fuel, mut budget)
+}
+
+/// `key <op> c` holding (or failing) narrows `key`. Only supplies a lower bound of `0` when the
+/// operand is proven unsigned (and an upper bound of `255` when proven `u8`), so signed checks
+/// like `n < 128` require a separate non-negativity proof such as `n >= 0`.
+priv fn push_apply_compare(mut facts: Vec<ByteFact>, subject: LintSubject, mut idx: PushIndex, cmp_id: u32, key: std.meta.Expr, op: std.meta.BinOp, c: ByteBound, truth: bool, other: std.meta.Expr) {
+    let add_lo: bool = false
+    let add_hi: bool = false
+    let lo: u32 = 0u32
+    let hi: u32 = 255u32
+    match op {
+        std.meta.BinOp.Lt => {
+            if truth {
+                if c.hi == 0u32 { return }
+                add_hi = true; hi = c.hi - 1u32
+            } else { add_lo = true; lo = c.lo }
+        }
+        std.meta.BinOp.Le => {
+            if truth { add_hi = true; hi = c.hi } else {
+                if c.lo == std.u32.MAX { return }
+                add_lo = true; lo = c.lo + 1u32
+            }
+        }
+        std.meta.BinOp.Gt => {
+            if truth {
+                if c.lo == std.u32.MAX { return }
+                add_lo = true; lo = c.lo + 1u32
+            } else { add_hi = true; hi = c.hi }
+        }
+        std.meta.BinOp.Ge => {
+            if truth { add_lo = true; lo = c.lo } else {
+                if c.hi == 0u32 { return }
+                add_hi = true; hi = c.hi - 1u32
+            }
+        }
+        std.meta.BinOp.Eq => {
+            if truth { add_lo = true; lo = c.lo; add_hi = true; hi = c.hi }
+        }
+        std.meta.BinOp.Ne => {
+            if !truth { add_lo = true; lo = c.lo; add_hi = true; hi = c.hi }
+        }
+        _ => (),
+    }
+    if !add_lo && !add_hi { return }
+    let lit_u = push_const_is_unsigned(subject, other)
+    let (cfg_u, cfg_b) = push_subject_cmp_shape(subject, mut idx, cmp_id)
+    if (lit_u || cfg_u) && !add_lo { add_lo = true; lo = 0u32 }
+    if cfg_b && !add_hi { add_hi = true; hi = 255u32 }
+    push_refine(mut facts, subject, key, add_lo, lo, add_hi, hi)
+}
+
+priv const PUSH_DISJ_MAX_ARMS: u64 = 64u64
+priv const PUSH_GUARD_BUDGET: u32 = 256u32
+
+priv fn push_fact_clone(f: ByteFact) -> ByteFact {
+    ByteFact {
+        param: f.param,
+        index: f.index,
+        name: f.name.clone(),
+        lo_known: f.lo_known,
+        hi_known: f.hi_known,
+        lo: f.lo,
+        hi: f.hi,
+        unsigned: f.unsigned,
+        byte_sized: f.byte_sized,
+        text: f.text,
+        cond_binder: f.cond_binder,
+    }
+}
+
+priv fn push_facts_clone(facts: Vec<ByteFact>) -> Vec<ByteFact> {
+    [push_fact_clone(f) for f in facts]
+}
+
+priv fn push_fact_same_key(a: ByteFact, b: ByteFact) -> bool {
+    if a.param { b.param && a.index == b.index } else { !b.param && a.name == b.name }
+}
+
+priv fn push_same_logic_op(a: std.meta.BinOp, b: std.meta.BinOp) -> bool {
+    match (a, b) {
+        (std.meta.BinOp.And, std.meta.BinOp.And) => true,
+        (std.meta.BinOp.Or, std.meta.BinOp.Or) => true,
+        _ => false,
+    }
+}
+
+/// Flatten the same-operator chain rooted at `e` into `arms`, failing closed past `PUSH_DISJ_MAX_ARMS`
+/// levels or arms so a truncated guard never narrows.
+priv fn push_collect_disj_arms(subject: LintSubject, op: std.meta.BinOp, e: std.meta.Expr, depth: u64, mut arms: Vec<std.meta.Expr>) -> bool {
+    if depth == 0u64 || e.id >= subject.def.exprs.len() { return false }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Binary { op: sub_op, lhs, rhs } => {
+            if push_same_logic_op(sub_op, op) {
+                return push_collect_disj_arms(subject, op, lhs, depth - 1u64, mut arms)
+                    && push_collect_disj_arms(subject, op, rhs, depth - 1u64, mut arms)
+            }
+        },
+        _ => (),
+    }
+    if arms.len() >= PUSH_DISJ_MAX_ARMS { return false }
+    arms.push(e)
+    true
+}
+
+/// The distinct keys `arm` narrowed since `arm_mark`, each with its innermost proven range.
+priv fn push_collect_arm_candidates(mut arm: Vec<ByteFact>, arm_mark: u64) -> Vec<ByteFact> {
+    let cands: Vec<ByteFact> = []
+    let seen: Vec<ByteFact> = []
+    for i in arm_mark..arm.len() {
+        let f = push_fact_clone(arm[i])
+        let dup: bool = false
+        for s in seen { if push_fact_same_key(s, f) { dup = true; break } }
+        if dup { continue }
+        seen.push(push_fact_clone(f))
+        let v = fact_of(mut arm, f.param, f.index, f.name)
+        if v.lo_known || v.hi_known {
+            cands.push(ByteFact {
+                param: f.param,
+                index: f.index,
+                name: f.name.clone(),
+                lo_known: v.lo_known,
+                hi_known: v.hi_known,
+                lo: v.lo,
+                hi: v.hi,
+                unsigned: v.unsigned,
+                byte_sized: v.byte_sized,
+                text: v.text,
+            })
+        }
+    }
+    cands
+}
+
+/// Narrow `facts` by a disjunction of arms: every arm's writes invalidate facts before it is refined,
+/// while the joined arm ranges narrow the key only if every arm proves it. Exhausting `budget`
+/// inside arm `k` stops narrowing the unvisited remainder of arm `k` (keeping its already-visited
+/// prefix, a sound over-approximation of `fallthrough && arm[k]`), and `budget == 0` before
+/// entering arm `k >= 1` clears `cands` while still invalidating subsequent arms' mutations.
+priv fn push_apply_disjunction(subject: LintSubject, mut facts: Vec<ByteFact>, mut idx: PushIndex, op: std.meta.BinOp, e: std.meta.Expr, truth: bool, next: u32, mut budget: u32) {
+    let arms: Vec<std.meta.Expr> = []
+    let complete: bool = push_collect_disj_arms(subject, op, e, PUSH_DISJ_MAX_ARMS, mut arms)
+    if !complete || arms.len() == 0u64 {
+        let m_all: PushMutations = PushMutations {}
+        push_collect_mutations_cached(subject, mut idx, mut m_all, e, next)
+        push_invalidate_mutations(mut facts, m_all)
+        return
+    }
+    let fallthrough = push_facts_clone(facts)
+    let ft_mark = fallthrough.len()
+    let m0: PushMutations = PushMutations {}
+    push_collect_mutations_cached(subject, mut idx, mut m0, arms[0u64], next)
+    push_invalidate_mutations(mut fallthrough, m0)
+    push_invalidate_mutations(mut facts, m0)
+    if m0.exhausted { return }
+    let cands: Vec<ByteFact> = []
+    if budget > 0u32 {
+        let arm0 = push_facts_clone(fallthrough)
+        let arm0_mark = arm0.len()
+        let _ = push_apply_guard_budget(subject, mut arm0, mut idx, arms[0], truth, next, mut budget)
+        push_drop_cond_locals(mut arm0, arm0_mark)
+        cands = push_collect_arm_candidates(mut arm0, arm0_mark)
+    }
+    if cands.len() > 0u64 && budget > 0u32 {
+        let _ = push_apply_guard_budget(subject, mut fallthrough, mut idx, arms[0], !truth, next, mut budget)
+    }
+    for k in 1u64..arms.len() {
+        let mk: PushMutations = PushMutations {}
+        push_collect_mutations_cached(subject, mut idx, mut mk, arms[k], next)
+        push_invalidate_mutations(mut fallthrough, mk)
+        push_invalidate_mutations(mut facts, mk)
+        if mk.exhausted { return }
+        if cands.len() == 0u64 { continue }
+        if budget == 0u32 { cands.clear(); continue }
+        let arm = push_facts_clone(fallthrough)
+        let _ = push_apply_guard_budget(subject, mut arm, mut idx, arms[k], truth, next, mut budget)
+        push_drop_cond_locals(mut arm, ft_mark)
+        let next_cands: Vec<ByteFact> = []
+        for i in 0..cands.len() {
+            let cand = cands[i]
+            let v = fact_of(mut arm, cand.param, cand.index, cand.name)
+            let lk: bool = cand.lo_known && v.lo_known
+            let hk: bool = cand.hi_known && v.hi_known
+            if !lk && !hk { continue }
+            let lo: u32 = if lk { if cand.lo < v.lo { cand.lo } else { v.lo } } else { 0u32 }
+            let hi: u32 = if hk { if cand.hi > v.hi { cand.hi } else { v.hi } } else { 255u32 }
+            next_cands.push(ByteFact { param: cand.param, index: cand.index, name: cand.name.clone(), lo_known: lk, hi_known: hk, lo, hi, unsigned: cand.unsigned, byte_sized: cand.byte_sized, text: cand.text })
+        }
+        cands = move next_cands
+        if k + 1u64 < arms.len() && cands.len() > 0u64 && budget > 0u32 {
+            let _ = push_apply_guard_budget(subject, mut fallthrough, mut idx, arms[k], !truth, next, mut budget)
+        }
+    }
+    for i in 0..cands.len() {
+        let cand = cands[i]
+        let base = fact_of(mut facts, cand.param, cand.index, cand.name)
+        if base.lo_known == cand.lo_known && base.hi_known == cand.hi_known && base.lo == cand.lo && base.hi == cand.hi { continue }
+        push_fact_narrow(mut facts, cand.param, cand.index, cand.name, cand.lo_known, cand.lo, cand.hi_known, cand.hi)
+    }
+}
+
+/// Whether `name` is one of `std.text`'s seven `u8 -> bool` ASCII predicates in
+/// `std/text/case.blood`. Excludes `std.text.is_ascii`, which inspects a `str`.
+pub fn is_std_ascii_pred_name(name: str) -> bool {
+    name == "std.text.is_ascii_space"
+        || name == "std.text.is_ascii_digit"
+        || name == "std.text.is_ascii_upper"
+        || name == "std.text.is_ascii_lower"
+        || name == "std.text.is_ascii_alpha"
+        || name == "std.text.is_ascii_alnum"
+        || name == "std.text.is_ascii_hexdigit"
+}
+
+priv fn push_env_row_trusted_ascii_pred(subject: LintSubject, row: u64) -> bool {
+    for r in subject.env_trusted_ascii_preds {
+        if r == row { return true }
+    }
+    false
+}
+
+/// Whether a non-member call at `eid` resolves through `subject.env` to a trusted public
+/// `std.text` ASCII byte predicate with a non-generic `(u8) -> bool` view-parameter signature.
+/// Fails closed on open dot calls, missing `env` rows, rows absent from `env_trusted_ascii_preds`
+/// (such as private or user-package bindings with the same name), missing signatures, and
+/// non-matching `env.names` entries (never falls back to `presentation.slots`).
+priv fn push_call_is_std_ascii_pred(
+    subject: LintSubject,
+    mut idx: PushIndex,
+    eid: u32,
+    callee: std.meta.Def,
+) -> bool {
+    if subject.env_trusted_ascii_preds.is_empty() { return false }
+    if push_open_member(subject, mut idx, eid).len() != 0 { return false }
+    if callee.id >= subject.def.refs.len() { return false }
+    let .External { slot } = subject.def.refs[callee.id] else { return false }
+    let .Some(row) = def_slot_env_row_in(subject.def, subject.env, slot) else { return false }
+    if !push_env_row_trusted_ascii_pred(subject, row) { return false }
+    if row >= subject.env.names.len() || !is_std_ascii_pred_name(subject.env.names[row]) {
+        return false
+    }
+    if row >= subject.env.sig_count() { return false }
+    let sig = subject.env.sig_view(row)
+    if !sig.generics.is_empty() { return false }
+    let .Fn { params, ret, .. } = sig.node else { return false }
+    if params.len() != 1 || !(params[0].binder is .View) { return false }
+    let p_idx = blood.Ordinal.index(params[0].ty)
+    let r_idx = blood.Ordinal.index(ret)
+    let nodes = sig.types.nodes
+    if p_idx >= nodes.len() || r_idx >= nodes.len() { return false }
+    nodes[p_idx] is .Int { signed: false, bits: 8 } && nodes[r_idx] is .Bool
+}
+
+/// Refine `facts` assuming `e` evaluates to `truth`. Callers (`push_scan_expr`,
+/// `push_scan_arms`, and `push_seed_pre`) must already have invalidated any pre-existing facts for
+/// bindings mutated while evaluating `e`; `push_apply_disjunction` also invalidates each arm's
+/// mutations before refining it.
+priv fn push_apply_guard(subject: LintSubject, mut facts: Vec<ByteFact>, mut idx: PushIndex, e: std.meta.Expr, truth: bool, fuel: u32) {
+    let budget: u32 = PUSH_GUARD_BUDGET
+    let _ = push_apply_guard_budget(subject, mut facts, mut idx, e, truth, fuel, mut budget)
+}
+
+/// Apply `e` assuming `truth` for a scope that receives `e`'s exported `is` binders (`if` `then`
+/// branch and `&&`/`||` RHS). When a binder-exporting position could not be completely walked
+/// (attempted visit with zero budget, failed binder walk, zero fuel, or invalid ID), push scoped
+/// unknown entries for currently-known locals so a possibly-missed binder cannot inherit a stale
+/// range while `Param` facts and enclosing entries before the caller's `mark` stay intact.
+priv fn push_apply_guard_binding(
+    subject: LintSubject,
+    mut facts: Vec<ByteFact>,
+    mut idx: PushIndex,
+    e: std.meta.Expr,
+    truth: bool,
+    fuel: u32,
+) {
+    let budget = PUSH_GUARD_BUDGET
+    if !push_apply_guard_budget(subject, mut facts, mut idx, e, truth, fuel, mut budget) {
+        push_mask_known_locals(mut facts)
+    }
+}
+
+/// Returns `true` iff every binder-exporting position in `e` was completely visited (including
+/// exact-fit walks that consume the final unit of `budget`).
+priv fn push_apply_guard_budget(
+    subject: LintSubject,
+    mut facts: Vec<ByteFact>,
+    mut idx: PushIndex,
+    e: std.meta.Expr,
+    truth: bool,
+    fuel: u32,
+    mut budget: u32,
+) -> bool {
+    // Stop further narrowing once fuel runs out or an id is invalid so a later sibling cannot
+    // refine an `is` binder whose LHS pattern was skipped.
+    if fuel == 0 || e.id >= subject.def.exprs.len() { budget = 0; return false }
+    if budget == 0 { return false }
+    budget = budget - 1u32
+    let next: u32 = fuel - 1u32
+    match subject.def.exprs[e.id] {
+        .Unary { op: .Not, operand } => {
+            let u_mark = facts.len()
+            let ok = push_apply_guard_budget(subject, mut facts, mut idx, operand, !truth, next, mut budget)
+            // Only a directly negated `is` on its false edge exports binders (to a `||` RHS).
+            let in_bounds = operand.id < subject.def.exprs.len()
+            let keep_is = !truth && in_bounds && subject.def.exprs[operand.id] is .Is
+            if !keep_is { push_drop_cond_locals(mut facts, u_mark) }
+            ok || (!keep_is && in_bounds)
+        }
+        std.meta.ExprNode.Binary { op, lhs, rhs } => {
+            match op {
+                std.meta.BinOp.And => if truth {
+                    let lhs_ok = push_apply_guard_budget(subject, mut facts, mut idx, lhs, true, next, mut budget)
+                    // `rhs` runs after `lhs`, so writes or `mut` borrows in `rhs` drop `lhs` facts.
+                    let m: PushMutations = PushMutations {}
+                    push_collect_mutations_cached(subject, mut idx, mut m, rhs, next)
+                    push_invalidate_mutations(mut facts, m)
+                    let rhs_ok = push_apply_guard_budget(subject, mut facts, mut idx, rhs, true, next, mut budget)
+                    lhs_ok && rhs_ok
+                } else {
+                    push_apply_disjunction(subject, mut facts, mut idx, op, e, false, next, mut budget)
+                    true
+                },
+                std.meta.BinOp.Or => if !truth {
+                    let lhs_ok = push_apply_guard_budget(subject, mut facts, mut idx, lhs, false, next, mut budget)
+                    let m: PushMutations = PushMutations {}
+                    push_collect_mutations_cached(subject, mut idx, mut m, rhs, next)
+                    push_invalidate_mutations(mut facts, m)
+                    let rhs_ok = push_apply_guard_budget(subject, mut facts, mut idx, rhs, false, next, mut budget)
+                    lhs_ok && rhs_ok
+                } else {
+                    push_apply_disjunction(subject, mut facts, mut idx, op, e, true, next, mut budget)
+                    true
+                },
+                std.meta.BinOp.Lt | std.meta.BinOp.Le | std.meta.BinOp.Gt | std.meta.BinOp.Ge
+                | std.meta.BinOp.Eq | std.meta.BinOp.Ne => {
+                    let .Some(c) = push_const_bound(subject, rhs) else {
+                        let .Some(d) = push_const_bound(subject, lhs) else { return true }
+                        push_compare_swapped(mut facts, subject, mut idx, e.id.to_u32(), rhs, op, d, truth, lhs)
+                        return true
+                    }
+                    if push_expr_is_key(subject, lhs) { push_apply_compare(mut facts, subject, mut idx, e.id.to_u32(), lhs, op, c, truth, rhs) }
+                    true
+                },
+                _ => true,
+            }
+        },
+        std.meta.ExprNode.Call { callee, type_args, has_member, member, args } => {
+            if truth
+                && !has_member
+                && member.len() == 0
+                && type_args.is_empty()
+                && args.len() == 1
+                && args[0].convention is .Read
+                && e.id <= std.u32.MAX.to_u64()
+                && push_expr_is_key(subject, args[0].value)
+                && push_call_is_std_ascii_pred(subject, mut idx, e.id.to_u32(), callee)
+            {
+                push_refine(mut facts, subject, args[0].value, true, 0, true, 127)
+            }
+            true
+        },
+        .Is { base, pattern } => {
+            if !truth { return true }
+            // Commit the refine walk's budget only on success so a failing refine does not
+            // double-charge the fallback binder walk over the same pattern.
+            let refine_budget = budget
+            if push_refine_pat_budget(subject, mut facts, base, pattern, next, mut refine_budget) {
+                budget = refine_budget
+                true
+            } else if push_bind_pat_unknown_budget(subject, mut facts, pattern, .Cond, next, mut budget) {
+                true
+            } else {
+                budget = 0
+                false
+            }
+        }
+        _ => true,
+    }
+}
+
+/// `c <op> key` is `key <flipped op> c`.
+priv fn push_compare_swapped(mut facts: Vec<ByteFact>, subject: LintSubject, mut idx: PushIndex, cmp_id: u32, key: std.meta.Expr, op: std.meta.BinOp, c: ByteBound, truth: bool, other: std.meta.Expr) {
+    if !push_expr_is_key(subject, key) { return }
+    let flip = match op {
+        std.meta.BinOp.Lt => std.meta.BinOp.Gt,
+        std.meta.BinOp.Le => std.meta.BinOp.Ge,
+        std.meta.BinOp.Gt => std.meta.BinOp.Lt,
+        std.meta.BinOp.Ge => std.meta.BinOp.Le,
+        other_op => other_op,
+    }
+    push_apply_compare(mut facts, subject, mut idx, cmp_id, key, flip, c, truth, other)
+}
+
+/// Whether `e` evaluates to a `str`: a text local, a literal, `with_capacity`, a text builder
+/// returning a new string, or `.clone()`/`.to_owned()` of one. A false negative only means a
+/// method-form `push_byte` on an unrecognised `str` expression is not flagged.
+priv fn push_expr_is_text(subject: LintSubject, mut facts: Vec<ByteFact>, e: std.meta.Expr, fuel: u32) -> bool {
+    if fuel == 0u32 || e.id >= subject.def.exprs.len() { return false }
+    let next: u32 = fuel - 1u32
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Str { .. } => true,
+        std.meta.ExprNode.Local { name } => {
+            fact_of(mut facts, false, 0u32, name).text
+        }
+        std.meta.ExprNode.Param { index } => {
+            fact_of(mut facts, true, index, "").text
+        }
+        std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
+            if has_member {
+                if (member == "clone" || member == "to_owned") && args.len() >= 1u64 {
+                    return push_expr_is_text(subject, mut facts, args[0].value, next)
+                }
+                push_text_member(member)
+            } else {
+                let name = lm_slot_name(subject, callee)
+                name.starts_with("std.text.") && push_text_leaf(lm_leaf(name))
+            }
+        }
+        _ => false,
+    }
+}
+
+priv fn push_text_member(member: str) -> bool {
+    member == "lower" || member == "upper" || member == "trim" || member == "repeat"
+        || member == "replace" || member == "concat" || member == "camel_case"
+}
+
+priv fn push_text_leaf(leaf: str) -> bool {
+    leaf == "with_capacity" || leaf == "from_utf8_lossy" || leaf == "lower" || leaf == "upper"
+        || leaf == "trim" || leaf == "repeat" || leaf == "replace" || leaf == "concat"
+        || leaf == "join" || leaf == "camel_case" || leaf == "from_scalar"
+        || leaf == "ascii_lower_str" || leaf == "replace_ascii_byte"
+}
+
+/// The range a unary call (`args.len() == 1`, receiver-only for dot calls) returns: `to_u8`
+/// (truncated to `[0, 255]` when wider), wider unsigned casts (`to_u16`/`to_u32`/`to_u64`,
+/// preserved only while within `u8`), and ASCII case folding (ASCII in, ASCII out).
+priv fn push_call_bound(subject: LintSubject, callee: std.meta.Def, has_member: bool, member: str, a0: Option<ByteBound>) -> Option<ByteBound> {
+    let leaf: str = if has_member && member.len != 0 { member } else { lm_leaf(lm_slot_name(subject, callee)) }
+    match a0 {
+        .Some(b) => {
+            if leaf == "to_u8" {
+                if b.lo > b.hi { Option<ByteBound>.None }
+                else if b.hi <= 255u32 { push_bound(b.lo, b.hi) }
+                else { push_bound(0u32, 255u32) }
+            } else if leaf == "to_u16" || leaf == "to_u32" || leaf == "to_u64" {
+                push_bound(b.lo, b.hi)
+            } else if leaf == "ascii_lower" || leaf == "ascii_upper" {
+                if push_bound_is_ascii(b) { push_bound(0u32, 127u32) } else { Option<ByteBound>.None }
+            } else {
+                Option<ByteBound>.None
+            }
+        }
+        .None => Option<ByteBound>.None,
+    }
+}
+
+/// The member word of an open dot call at `id` (`expr.to_u8()` keeps it in `LintSubject.open`
+/// rather than on the node), or `""` when this call is not a dot call.
+priv fn push_open_member(subject: LintSubject, mut idx: PushIndex, id: u32) -> str {
+    if !idx.open_ready {
+        idx.open_dot = perf_build_open_dot(subject.open)
+        idx.open_ready = true
+    }
+    idx.open_dot.get_cloned(id) ?? ""
+}
+
+/// Whether this call is `std.text.push_byte`: the explicit `std.text.push_byte(out, b)` (its callee
+/// names the definition) or `out.push_byte(b)` where `out` is a proven `str`, the checked graph
+/// types the receiver `str` (a struct field such as `self.out`), or the receiver's owner is
+/// `str`/the `text` module. `std.bytes.Bytes.push_byte` takes a raw byte and is never this call.
+priv fn push_is_text_push(subject: LintSubject, mut facts: Vec<ByteFact>, mut idx: PushIndex, callee: std.meta.Def, has_member: bool, member: str, args: Vec<std.meta.CallArg>, call_id: u32) -> bool {
+    if args.len() < 2u64 { return false }
+    if has_member {
+        if member != "push_byte" { return false }
+        let receiver: std.meta.Expr = args[0].value
+        if push_expr_is_text(subject, mut facts, receiver, 16u32) { return true }
+        if push_subject_receiver_is_text(subject, mut idx, call_id) { return true }
+        let owner = lm_leaf(lm_slot_name(subject, callee))
+        owner == "str" || owner == "text"
+    } else {
+        lm_slot_name(subject, callee) == "std.text.push_byte"
+    }
+}
+
+@derive(Copy)
+priv enum PatBindScope { Block, Cond }
+
+/// Visit-bounded binder walk delegating to `lint_collect_pat_names`: pushes an unknown fact for
+/// every local binder in `pat` (never `PatNode.Bare`, which is a variant test), marking `.Cond`
+/// entries so `push_drop_cond_locals` can drop them at condition scope boundaries. Returns `false`
+/// (leaving `facts` unchanged) on `fuel`/`MAX_LINT_DEPTH`, `budget`, or bounds exhaustion.
+priv fn push_bind_pat_unknown_budget(
+    subject: LintSubject,
+    mut facts: Vec<ByteFact>,
+    pat: std.meta.Pat,
+    scope: PatBindScope,
+    fuel: u32,
+    mut budget: u32,
+) -> bool {
+    let fuel_u64 = fuel.to_u64()
+    let depth = if fuel_u64 >= MAX_LINT_DEPTH { 0 } else { MAX_LINT_DEPTH - fuel_u64 }
+    let rem = budget.to_u64()
+    let names: Vec<str> = []
+    let ok = lint_collect_pat_names(subject.def.pats, pat, depth, mut rem, mut names)
+    budget = rem.to_u32()
+    if !ok { return false }
+    let cond_binder = scope is .Cond
+    for name in move names {
+        facts.push(ByteFact { param: false, index: 0, name, lo: 0, hi: 255, text: false, cond_binder })
+    }
+    true
+}
+
+/// Bind every name a pattern binds with no proven range, so a stale fact cannot outlive a pattern
+/// that shadows it; on exhaustion, masks currently-known locals within the caller's scope only.
+priv fn push_bind_pat_unknown(subject: LintSubject, mut facts: Vec<ByteFact>, pat: std.meta.Pat, fuel: u32) {
+    let budget = PUSH_GUARD_BUDGET
+    if !push_bind_pat_unknown_budget(subject, mut facts, pat, .Block, fuel, mut budget) {
+        push_mask_known_locals(mut facts)
+    }
+}
+
+/// The name and range a `for` binder starts with: `for i in 0..70` is `[0, 69]`, `for i in 0..=70`
+/// is `[0, 70]` when the start is a non-negative constant or the counter is unsigned, anything else
+/// is unknown. Only a `Bind` pattern carries one name; a tuple binder leaves every name unknown.
+priv fn push_seed_binder(mut facts: Vec<ByteFact>, subject: LintSubject, binder: std.meta.Pat, known: bool, hi: u32) {
+    if binder.id >= subject.def.pats.len() { return }
+    match subject.def.pats[binder.id] {
+        std.meta.PatNode.Bind { name } => {
+            if known && hi <= 255u32 { push_fact_range(mut facts, false, 0u32, name, 0u32, hi) }
+            else { push_fact_unknown(mut facts, false, 0u32, name, false) }
+        }
+        _ => push_bind_pat_unknown(subject, mut facts, binder, 16u32),
+    }
+}
+
+/// Whether `e` definitely leaves the block (a `fail`, `return`, `break` or `recur`), so the code
+/// after an `if e { ... }` statement can take the condition's negation as a fact. `?` is not one:
+/// it leaves only when the callee fails and otherwise yields the value it wraps.
+/// Uses a shared visit budget so shared `If` DAGs and cyclic arenas stay bounded.
+priv fn push_expr_diverges(subject: LintSubject, e: std.meta.Expr, fuel: u32) -> bool {
+    let budget: u64 = 256
+    diverges_within_budget(subject, e, fuel, mut budget)
+}
+
+priv fn diverges_within_budget(subject: LintSubject, e: std.meta.Expr, fuel: u32, mut budget: u64) -> bool {
+    if fuel == 0 || budget == 0 || e.id >= subject.def.exprs.len() { return false }
+    budget -= 1
+    let next = fuel - 1
+    match subject.def.exprs[e.id] {
+        .Fail | .Return | .Break | .Recur => true
+        .Block { stmts, has_tail, tail } => {
+            if has_tail { diverges_within_budget(subject, tail, next, mut budget) }
+            else if stmts.len() == 0 { false }
+            else { diverges_within_budget(subject, stmts[stmts.len() - 1], next, mut budget) }
+        }
+        .If { then_branch, else_branch, .. } => {
+            if !diverges_within_budget(subject, then_branch, next, mut budget) { return false }
+            diverges_within_budget(subject, else_branch, next, mut budget)
+        }
+        _ => false
+    }
+}
+
+/// Scan `e` without letting refinements minted inside it escape (e.g. a short-circuited RHS or
+/// fallback that may not run), while still invalidating any binding `e` may mutate.
+priv fn push_scan_isolated(subject: LintSubject, mut out: LintReport, mut facts: Vec<ByteFact>, mut idx: PushIndex, e: std.meta.Expr, wrapping: bool, fuel: u32) {
+    let mark: u64 = facts.len()
+    let _ = push_scan_expr(subject, mut out, mut facts, mut idx, e, wrapping, fuel)
+    push_facts_shrink(mut facts, mark)
+    let m: PushMutations = PushMutations {}
+    push_collect_mutations_cached(subject, mut idx, mut m, e, fuel)
+    push_invalidate_mutations(mut facts, m)
+}
+
+/// Walk an expression, flagging every `std.text.push_byte` whose byte is not proven `< 128` and
+/// returning the range the expression itself evaluates to.
+priv fn push_scan_expr(subject: LintSubject, mut out: LintReport, mut facts: Vec<ByteFact>, mut idx: PushIndex, e: std.meta.Expr, wrapping: bool, fuel: u32) -> Option<ByteBound> {
+    if fuel == 0 || e.id >= subject.def.exprs.len() {
+        push_invalidate_all(mut facts)
+        return .None
+    }
+    let next: u32 = fuel - 1u32
+
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Lit { .. } | std.meta.ExprNode.Uint { .. } | std.meta.ExprNode.Int { .. }
+        | std.meta.ExprNode.LitU64 { .. } | std.meta.ExprNode.LitI64 { .. } => push_const_bound(subject, e),
+        std.meta.ExprNode.Param { index } => {
+            let f = fact_of(mut facts, true, index, "")
+            if f.lo_known && f.hi_known { push_bound(f.lo, f.hi) } else { Option<ByteBound>.None }
+        }
+        std.meta.ExprNode.Local { name } => {
+            let f = fact_of(mut facts, false, 0u32, name)
+            if f.lo_known && f.hi_known { push_bound(f.lo, f.hi) } else { Option<ByteBound>.None }
+        }
+        std.meta.ExprNode.Let { ty, value, name, body } => {
+            let r = push_scan_expr(subject, mut out, mut facts, mut idx, value, wrapping, next)
+            let (unsigned, byte_sized) = push_let_int_shape(subject, e.id, ty)
+            let (lo_known, hi_known, lo, hi): (bool, bool, u32, u32) = match r {
+                .Some(b) => (true, true, b.lo, b.hi)
+                .None => (false, false, 0u32, 255u32)
+            }
+            let text: bool = push_ty_is_str(subject, ty) || push_expr_is_text(subject, mut facts, value, next)
+            let m: PushMutations = PushMutations {}
+            push_collect_mutations_cached(subject, mut idx, mut m, body, next)
+            let mark: u64 = facts.len()
+            facts.push(ByteFact { param: false, index: 0u32, name: name.clone(), lo_known, hi_known, lo, hi, unsigned, byte_sized, text })
+            let res = push_scan_expr(subject, mut out, mut facts, mut idx, body, wrapping, next)
+            push_facts_shrink(mut facts, mark)
+            push_invalidate_mutations(mut facts, m)
+            res
+        }
+        std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+            let mark: u64 = facts.len()
+            for st in stmts {
+                let _ = push_scan_expr(subject, mut out, mut facts, mut idx, st, wrapping, next)
+            }
+            let m: PushMutations = PushMutations {}
+            push_collect_block_mutations(subject, mut idx, mut m, stmts, has_tail, tail, next)
+            let res = if has_tail { push_scan_expr(subject, mut out, mut facts, mut idx, tail, wrapping, next) } else { Option<ByteBound>.None }
+            push_facts_shrink(mut facts, mark)
+            push_invalidate_mutations(mut facts, m)
+            res
+        }
+        std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, cond, wrapping, next)
+            let td: bool = push_expr_diverges(subject, then_branch, next)
+            let ed: bool = push_expr_diverges(subject, else_branch, next)
+            // Only a branch that can reach the code after the `if` changed anything there.
+            let mt: PushMutations = PushMutations {}
+            if !td { push_collect_mutations_cached(subject, mut idx, mut mt, then_branch, next) }
+            let me: PushMutations = PushMutations {}
+            if !ed { push_collect_mutations_cached(subject, mut idx, mut me, else_branch, next) }
+            let mark: u64 = facts.len()
+            push_apply_guard_binding(subject, mut facts, mut idx, cond, true, next)
+            let a = push_scan_expr(subject, mut out, mut facts, mut idx, then_branch, wrapping, next)
+            push_facts_shrink(mut facts, mark)
+            push_apply_guard(subject, mut facts, mut idx, cond, false, next)
+            push_drop_cond_locals(mut facts, mark)
+            let b = push_scan_expr(subject, mut out, mut facts, mut idx, else_branch, wrapping, next)
+            push_facts_shrink(mut facts, mark)
+            // One diverging branch leaves the surviving branch's entry guard as a fact after the
+            // statement; drop condition-local `is` binders (sibling statements reuse `v<depth>`
+            // names) and apply before invalidating that branch's writes so they override it.
+            if td && !ed {
+                push_apply_guard(subject, mut facts, mut idx, cond, false, next)
+                push_drop_cond_locals(mut facts, mark)
+            } else if ed && !td {
+                push_apply_guard(subject, mut facts, mut idx, cond, true, next)
+                push_drop_cond_locals(mut facts, mark)
+            }
+            push_invalidate_mutations(mut facts, mt)
+            push_invalidate_mutations(mut facts, me)
+            push_bound_union(a, b)
+        }
+        std.meta.ExprNode.Match { scrutinee, arms } => {
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, scrutinee, wrapping, next)
+            push_scan_arms(subject, mut out, mut facts, mut idx, .Some(scrutinee), arms, wrapping, next)
+        }
+        std.meta.ExprNode.Try { body, arms, .. } => {
+            push_scan_isolated(subject, mut out, mut facts, mut idx, body, wrapping, next)
+            let _ = push_scan_arms(subject, mut out, mut facts, mut idx, .None, arms, wrapping, next)
+            Option<ByteBound>.None
+        }
+        std.meta.ExprNode.Assign { place, value } => {
+            // Scan `place` before `value` so mutations in index/base subexpressions take effect in evaluation order.
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, place, wrapping, next)
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, value, wrapping, next)
+            if place.id < subject.def.exprs.len() {
+                match subject.def.exprs[place.id] {
+                    std.meta.ExprNode.Local { name } => push_invalidate_local(mut facts, name),
+                    std.meta.ExprNode.Param { index } => push_invalidate_param(mut facts, index),
+                    _ => (),
+                }
+            }
+            Option<ByteBound>.None
+        }
+        std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
+            let member_word: str = if member.len != 0 { member.clone() } else { push_open_member(subject, mut idx, e.id.to_u32()) }
+            let is_member: bool = has_member || member_word.len != 0
+            let n: u64 = args.len()
+            let a0: Option<ByteBound> = Option<ByteBound>.None
+            let a1: Option<ByteBound> = Option<ByteBound>.None
+            let i: u64 = 0
+            while i < n {
+                let r = push_scan_expr(subject, mut out, mut facts, mut idx, args[i].value, wrapping, next)
+                if i == 0u64 { a0 = r } else if i == 1u64 { a1 = r }
+                i = i + 1
+            }
+            if push_is_text_push(subject, mut facts, mut idx, callee, is_member, member_word, args, e.id.to_u32()) {
+                let bad: bool = match a1 {
+                    .Some(b) => b.hi > 127u32,
+                    .None => true,
+                }
+                if bad {
+                    flag_finding(mut out, RuleId.UnsafeTextPushByte, subject.def_name, blood.Site.Expr { id: e.id.to_u32() },
+                        "`std.text.push_byte` gets a byte not proven ASCII; a byte at or past 128 is one byte of a multi-byte UTF-8 scalar and traps its `requires b < 128` check",
+                        "prove the byte `< 128` (a literal, `x & 127`, an `if b < 128` / `if b >= 'A' && b <= 'Z'` branch, `std.text.Ascii`), copy UTF-8 slice runs with `std.text.push` / `std.text.replace_ascii_byte`, collect raw bytes in `std.bytes.Bytes` and call `to_str()?`, or iterate `s.chars()` to pass a decoded scalar (not a raw UTF-8 byte) to `std.text.push_char`")
+                }
+            }
+            // A `mut` borrow may replace what the local holds, so no range survives the call.
+            push_invalidate_inout(subject, mut idx, mut facts, e.id, has_member, member, args)
+            if n == 1u64 { push_call_bound(subject, callee, is_member, member_word, a0) } else { Option<ByteBound>.None }
+        }
+        std.meta.ExprNode.CallClosure { args, .. } => {
+            for a in args { let _ = push_scan_expr(subject, mut out, mut facts, mut idx, a.value, wrapping, next) }
+            let m: PushMutations = PushMutations {}
+            for a in args {
+                if a.convention is std.meta.Convention.Inout | std.meta.Convention.Move { push_collect_place(subject, mut m, a.value) }
+            }
+            push_invalidate_mutations(mut facts, m)
+            Option<ByteBound>.None
+        }
+        std.meta.ExprNode.For { each } => {
+            let known: bool = false
+            let hi: u32 = 255u32
+            match each.source {
+                std.meta.ForSource.Range { start, end } => {
+                    let _ = push_scan_expr(subject, mut out, mut facts, mut idx, start, wrapping, next)
+                    let (limit, inclusive) = ft_unwrap_inclusive(subject, end)
+                    let r = push_scan_expr(subject, mut out, mut facts, mut idx, limit, wrapping, next)
+                    match r {
+                        .Some(b) => {
+                            if push_range_start_nonneg(subject, e.id, each.ty, start) {
+                                if inclusive { hi = b.hi; known = true }
+                                else if b.hi >= 1u32 { hi = b.hi - 1u32; known = true }
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+                std.meta.ForSource.Seq { seq, .. } => { let _ = push_scan_expr(subject, mut out, mut facts, mut idx, seq, wrapping, next) }
+            }
+            let m: PushMutations = PushMutations {}
+            push_collect_mutations_cached(subject, mut idx, mut m, each.body, next)
+            let mark: u64 = facts.len()
+            push_seed_binder(mut facts, subject, each.binder, known, hi)
+            // A later iteration starts from what the body wrote, so no earlier fact survives it.
+            push_invalidate_mutations(mut facts, m)
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, each.body, wrapping, next)
+            push_facts_shrink(mut facts, mark)
+            push_invalidate_mutations(mut facts, m)
+            // `else` runs on exhaustion after the iterations, never before them; also isolate its
+            // refinements because an early `break` skips it.
+            if each.else_body is .Some(ebody) {
+                let em: PushMutations = PushMutations {}
+                push_collect_mutations_cached(subject, mut idx, mut em, ebody, next)
+                let emark: u64 = facts.len()
+                let _ = push_scan_expr(subject, mut out, mut facts, mut idx, ebody, wrapping, next)
+                push_facts_shrink(mut facts, emark)
+                push_invalidate_mutations(mut facts, em)
+            }
+            Option<ByteBound>.None
+        }
+        std.meta.ExprNode.TailLoop { inits, body } => {
+            let mark: u64 = facts.len()
+            let init_m: PushMutations = PushMutations {}
+            // Every initializer resolves in the enclosing scope, so stage seed facts until all
+            // initializers finish scanning; otherwise a later initializer's binder at the same
+            // `v<depth>` would read an earlier seed's range.
+            let staged: Vec<ByteFact> = []
+            for init in inits {
+                let r = push_scan_expr(subject, mut out, mut facts, mut idx, init.value, wrapping, next)
+                push_collect_mutations_cached(subject, mut idx, mut init_m, init.value, next)
+                let (lo, hi, known) = match r {
+                    .Some(b) => (b.lo, b.hi, true),
+                    .None => (0u32, 255u32, false),
+                }
+                staged.push(ByteFact { param: false, index: 0, name: init.name.clone(), lo_known: known, hi_known: known, lo, hi, text: false })
+            }
+            facts.append_move(move staged)
+            let m: PushMutations = PushMutations {}
+            push_collect_mutations_cached(subject, mut idx, mut m, body, next)
+            // A `recur` hands every seed a new value, and a body that assigns a seed replaces it
+            // for the next iteration: neither the seed's range survives into the body.
+            for init in inits {
+                if m.recurs || push_mutations_has(m, init.name) { push_invalidate_local(mut facts, init.name) }
+            }
+            // A `while` lowers to `TailLoop { inits: [], body }`, so a variable the body writes must
+            // lose its range before the body as well: the second iteration reads what it wrote.
+            push_invalidate_mutations(mut facts, m)
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, body, wrapping, next)
+            push_facts_shrink(mut facts, mark)
+            // Keep `init_m` separate from `m` so a `recur` inside `init.value` cannot poison
+            // `m.recurs`, while writes during `inits` still outlive shrinking past `mark`.
+            push_invalidate_mutations(mut facts, init_m)
+            push_invalidate_mutations(mut facts, m)
+            Option<ByteBound>.None
+        }
+        std.meta.ExprNode.Destructure { value, else_body, pattern, body, .. } => {
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, value, wrapping, next)
+            if else_body is .Some(eb) { push_scan_isolated(subject, mut out, mut facts, mut idx, eb, wrapping, next) }
+            let m: PushMutations = PushMutations {}
+            push_collect_mutations_cached(subject, mut idx, mut m, body, next)
+            let mark: u64 = facts.len()
+            let refined = else_body is .Some(eb)
+                && push_expr_diverges(subject, eb, next)
+                && push_refine_pat(subject, mut facts, value, pattern, next)
+            if !refined { push_bind_pat_unknown(subject, mut facts, pattern, next) }
+            let res = push_scan_expr(subject, mut out, mut facts, mut idx, body, wrapping, next)
+            push_facts_shrink(mut facts, mark)
+            push_invalidate_mutations(mut facts, m)
+            res
+        }
+        std.meta.ExprNode.Closure { closure } => {
+            let mark: u64 = facts.len()
+            for p in closure.params {
+                match p.binder {
+                    std.meta.Binder.View { ty } | std.meta.Binder.Mut { ty } | std.meta.Binder.Move { ty } => {
+                        if push_ty_is_str(subject, ty) { push_fact_unknown(mut facts, false, 0u32, p.name, true) }
+                        else if push_ty_is_ascii(subject, ty) { push_fact_unknown_shaped(mut facts, false, 0u32, p.name, true, true, false); push_fact_range(mut facts, false, 0u32, p.name, 0u32, 127u32) }
+                        else { let (u, b) = push_ty_int_shape(subject.def.types, ty); push_fact_unknown_shaped(mut facts, false, 0u32, p.name, u, b, false) }
+                    }
+                }
+            }
+            let m: PushMutations = PushMutations {}
+            push_collect_mutations_cached(subject, mut idx, mut m, closure.body, next)
+            // A closure body runs whenever it is called, so a capture it writes has no range in it.
+            push_invalidate_mutations(mut facts, m)
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, closure.body, wrapping, next)
+            push_facts_shrink(mut facts, mark)
+            push_invalidate_mutations(mut facts, m)
+            Option<ByteBound>.None
+        }
+        std.meta.ExprNode.Binary { op, lhs, rhs } => {
+            if op is std.meta.BinOp.And | std.meta.BinOp.Or {
+                let _ = push_scan_expr(subject, mut out, mut facts, mut idx, lhs, wrapping, next)
+                // Install the LHS's taken-edge facts and exported `is` binder masks while scanning
+                // the short-circuited RHS; mask known locals in-scope if the walk exhausts budget.
+                let r_mark = facts.len()
+                push_apply_guard_binding(subject, mut facts, mut idx, lhs, op is .And, next)
+                let _ = push_scan_expr(subject, mut out, mut facts, mut idx, rhs, wrapping, next)
+                push_facts_shrink(mut facts, r_mark)
+                let rm = PushMutations {}
+                push_collect_mutations_cached(subject, mut idx, mut rm, rhs, next)
+                push_invalidate_mutations(mut facts, rm)
+                Option<ByteBound>.None
+            } else {
+                let a = push_scan_expr(subject, mut out, mut facts, mut idx, lhs, wrapping, next)
+                let b = push_scan_expr(subject, mut out, mut facts, mut idx, rhs, wrapping, next)
+                let rem_ok: bool = op is std.meta.BinOp.Rem && b is .Some
+                    && push_rem_lhs_nonneg(subject, mut facts, mut idx, e.id.to_u32(), lhs, rhs, a, wrapping)
+                let res = push_binary_bound(op, a, b, rem_ok)
+                if wrapping && (op is std.meta.BinOp.Add || op is std.meta.BinOp.Mul) {
+                    // Under `@overflow(wrap)`, signed `i8` wraps negative at 128; fail closed unless unsigned.
+                    match res {
+                        .Some(r) => if r.hi > 127u32 && !push_bin_is_unsigned(subject, mut facts, mut idx, e.id.to_u32(), op, lhs, rhs) { Option<ByteBound>.None } else { res },
+                        .None => res,
+                    }
+                } else {
+                    res
+                }
+            }
+        }
+        std.meta.ExprNode.Unary { op, operand } => {
+            // `~0u8 == 255`, `-1u8 == 255` and `!b` are not the operand's range; no unary op is.
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, operand, wrapping, next)
+            Option<ByteBound>.None
+        }
+        std.meta.ExprNode.FailValue { value, on_fail } => {
+            match on_fail {
+                std.meta.OnFail.Default { fallback } => {
+                    let _ = push_scan_expr(subject, mut out, mut facts, mut idx, value, wrapping, next)
+                    push_scan_isolated(subject, mut out, mut facts, mut idx, fallback, wrapping, next)
+                },
+                std.meta.OnFail.Result { .. } => {
+                    push_scan_isolated(subject, mut out, mut facts, mut idx, value, wrapping, next)
+                },
+            }
+            Option<ByteBound>.None
+        }
+        std.meta.ExprNode.Defer { action, body } | std.meta.ExprNode.Errdefer { action, body } => {
+            // defer/errdefer can run on any early exit of `body`, where `body`'s refinements do not hold;
+            // so `action` starts from `entry_facts` minus `body`'s mutations, while normal exit keeps `after_body` minus `action`'s.
+            let entry_facts: Vec<ByteFact> = push_facts_clone(facts)
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, body, wrapping, next)
+            let after_body: Vec<ByteFact> = push_facts_clone(facts)
+            let mb: PushMutations = PushMutations {}
+            push_collect_mutations_cached(subject, mut idx, mut mb, body, next)
+            facts = entry_facts
+            push_invalidate_mutations(mut facts, mb)
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, action, wrapping, next)
+            facts = after_body
+            let ma: PushMutations = PushMutations {}
+            push_collect_mutations_cached(subject, mut idx, mut ma, action, next)
+            push_invalidate_mutations(mut facts, ma)
+            Option<ByteBound>.None
+        }
+        std.meta.ExprNode.List { items, clause } => {
+            for item in items {
+                match item {
+                    std.meta.ListItem.Value { expr } => { let _ = push_scan_expr(subject, mut out, mut facts, mut idx, expr, wrapping, next) }
+                    std.meta.ListItem.Keyed { key, value } => {
+                        let _ = push_scan_expr(subject, mut out, mut facts, mut idx, key, wrapping, next)
+                        let _ = push_scan_expr(subject, mut out, mut facts, mut idx, value, wrapping, next)
+                    }
+                }
+            }
+            if clause is Option.Some(cl) {
+                match cl.source {
+                    std.meta.ForSource.Range { start, end } => {
+                        let _ = push_scan_expr(subject, mut out, mut facts, mut idx, start, wrapping, next)
+                        let _ = push_scan_expr(subject, mut out, mut facts, mut idx, end, wrapping, next)
+                    }
+                    std.meta.ForSource.Seq { seq, .. } => { let _ = push_scan_expr(subject, mut out, mut facts, mut idx, seq, wrapping, next) }
+                }
+                let cm: PushMutations = PushMutations {}
+                if cl.filter is Option.Some(flt) { push_collect_mutations_cached(subject, mut idx, mut cm, flt, next) }
+                match cl.body {
+                    std.meta.ListItem.Value { expr } => push_collect_mutations_cached(subject, mut idx, mut cm, expr, next),
+                    std.meta.ListItem.Keyed { key, value } => {
+                        push_collect_mutations_cached(subject, mut idx, mut cm, key, next)
+                        push_collect_mutations_cached(subject, mut idx, mut cm, value, next)
+                    }
+                }
+                let mark: u64 = facts.len()
+                push_fact_unknown(mut facts, false, 0u32, cl.binder, false)
+                // A comprehension runs zero or more times, like `for`, so clause writes invalidate
+                // before scanning, and the binder and body cannot refine the outer scope.
+                push_invalidate_mutations(mut facts, cm)
+                if cl.filter is Option.Some(flt) {
+                    push_scan_isolated(subject, mut out, mut facts, mut idx, flt, wrapping, next)
+                }
+                match cl.body {
+                    std.meta.ListItem.Value { expr } => push_scan_isolated(subject, mut out, mut facts, mut idx, expr, wrapping, next),
+                    std.meta.ListItem.Keyed { key, value } => {
+                        push_scan_isolated(subject, mut out, mut facts, mut idx, key, wrapping, next)
+                        push_scan_isolated(subject, mut out, mut facts, mut idx, value, wrapping, next)
+                    }
+                }
+                push_facts_shrink(mut facts, mark)
+                push_invalidate_mutations(mut facts, cm)
+            }
+            Option<ByteBound>.None
+        }
+        std.meta.ExprNode.ArrayRepeat { value, .. } => {
+            push_scan_isolated(subject, mut out, mut facts, mut idx, value, wrapping, next)
+            Option<ByteBound>.None
+        }
+        std.meta.ExprNode.Fork { body } => {
+            push_scan_isolated(subject, mut out, mut facts, mut idx, body, wrapping, next)
+            Option<ByteBound>.None
+        }
+        std.meta.ExprNode.All { arms } | std.meta.ExprNode.Race { arms, .. } => {
+            for arm in arms { push_scan_isolated(subject, mut out, mut facts, mut idx, arm, wrapping, next) }
+            Option<ByteBound>.None
+        }
+        std.meta.ExprNode.Quote { quote } => {
+            // Host splices inside `quote` execute at runtime, while `push_quote_tree_exprs` is
+            // fuel-bounded and drops `> u32::MAX` IDs; wipe facts around isolated splice scans so
+            // unreachable/out-of-order writes fail closed without missing `push_byte` inside splices.
+            let qm: PushMutations = PushMutations {}
+            qm.exhausted = true
+            push_invalidate_mutations(mut facts, qm)
+            let qkids: Vec<u32> = []
+            blood.push_quote_tree_exprs(mut qkids, quote.tree, 512u64)
+            for k in qkids {
+                push_scan_isolated(subject, mut out, mut facts, mut idx, std.meta.Expr { id: k.to_u64() }, wrapping, next)
+            }
+            push_invalidate_mutations(mut facts, qm)
+            Option<ByteBound>.None
+        }
+        .StructInit { fields, .. } | .EnumInit { fields, .. } => {
+            push_scan_init_fields(subject, mut out, mut facts, mut idx, e, fields, wrapping, next)
+            .None
+        }
+        .StructUpdate { fields, base, .. } => {
+            push_scan_init_fields(subject, mut out, mut facts, mut idx, e, fields, wrapping, next)
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, base, wrapping, next)
+            .None
+        }
+        node => {
+            let kids: Vec<u32> = []
+            let kids_ok = blood.push_expr_children_checked(mut kids, node)
+            if !kids_ok { push_invalidate_all(mut facts) }
+            for k in kids {
+                let kid = std.meta.Expr { id: k.to_u64() }
+                if kids_ok {
+                    let _ = push_scan_expr(subject, mut out, mut facts, mut idx, kid, wrapping, next)
+                } else {
+                    push_scan_isolated(subject, mut out, mut facts, mut idx, kid, wrapping, next)
+                }
+            }
+            if !kids_ok { push_invalidate_all(mut facts) }
+            Option<ByteBound>.None
+        }
+    }
+}
+
+/// Scan aggregate initializer fields in written evaluation order (callers scan a `StructUpdate`
+/// base afterward, since it runs after every written field). A malformed `init_orders` row clears
+/// all ranges around isolated stored-order scans so nested `push_byte` calls still fail closed.
+priv fn push_scan_init_fields(
+    subject: LintSubject,
+    mut out: LintReport,
+    mut facts: Vec<ByteFact>,
+    mut idx: PushIndex,
+    e: std.meta.Expr,
+    fields: Vec<std.meta.FieldInit>,
+    wrapping: bool,
+    fuel: u32,
+) {
+    match lint_init_field_order(subject.def, mut idx.init_orders, e, fields.len()) {
+        .Some(seq) if !seq.is_empty() => {
+            for k in seq {
+                let _ = push_scan_expr(subject, mut out, mut facts, mut idx, fields[k].value, wrapping, fuel)
+            }
+        }
+        .Some => {
+            for f in fields {
+                let _ = push_scan_expr(subject, mut out, mut facts, mut idx, f.value, wrapping, fuel)
+            }
+        }
+        .None => {
+            push_invalidate_all(mut facts)
+            for f in fields {
+                push_scan_isolated(subject, mut out, mut facts, mut idx, f.value, wrapping, fuel)
+            }
+            push_invalidate_all(mut facts)
+        }
+    }
+}
+
+priv fn push_scan_arms(
+    subject: LintSubject,
+    mut out: LintReport,
+    mut facts: Vec<ByteFact>,
+    mut idx: PushIndex,
+    scrutinee: Option<std.meta.Expr>,
+    arms: Vec<std.meta.MatchArm>,
+    wrapping: bool,
+    fuel: u32,
+) -> Option<ByteBound> {
+    let acc: Option<ByteBound> = Option<ByteBound>.None
+    let first: bool = true
+    let m: PushMutations = PushMutations {}
+    let live_scrutinee: Option<std.meta.Expr> =
+        if scrutinee is .Some(s) && push_expr_is_key(subject, s) { .Some(s) } else { .None }
+    for arm in arms {
+        let mark: u64 = facts.len()
+        let refined = live_scrutinee is .Some(scrut)
+            && push_refine_pat(subject, mut facts, scrut, arm.pat, fuel)
+        if !refined { push_bind_pat_unknown(subject, mut facts, arm.pat, fuel) }
+        if arm.has_guard {
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, arm.guard, wrapping, fuel)
+            let g_mark = facts.len()
+            push_apply_guard(subject, mut facts, mut idx, arm.guard, true, fuel)
+            push_drop_cond_locals(mut facts, g_mark)
+        }
+        let r = push_scan_expr(subject, mut out, mut facts, mut idx, arm.body, wrapping, fuel)
+        push_facts_shrink(mut facts, mark)
+        // A false non-diverging guard still runs before falling through to later arms or past the
+        // match, even if this arm's body diverges. If it may write the scrutinee, later arms still
+        // test the staged entry value rather than the binding's new value, so stop refining it.
+        if arm.has_guard && !push_expr_diverges(subject, arm.guard, fuel) {
+            let gm: PushMutations = PushMutations {}
+            push_collect_mutations_cached(subject, mut idx, mut gm, arm.guard, fuel)
+            push_invalidate_mutations(mut facts, gm)
+            if live_scrutinee is .Some(scrut) && push_mutations_has_key(subject, gm, scrut) {
+                live_scrutinee = .None
+            }
+        }
+        // Only an arm that can reach the code after the match changed anything there.
+        if !push_expr_diverges(subject, arm.body, fuel) { push_collect_mutations_cached(subject, mut idx, mut m, arm.body, fuel) }
+        acc = if first { r } else { push_bound_union(acc, r) }
+        first = false
+    }
+    push_invalidate_mutations(mut facts, m)
+    acc
+}
+
+/// Seed a definition's parameters: a `str` parameter is text, a `std.text.Ascii` parameter is
+/// already ASCII, and every `requires` condition is a fact the body holds.
+priv fn push_seed_params(subject: LintSubject, mut facts: Vec<ByteFact>, params: Vec<blood.Param>) {
+    for i in 0..params.len() {
+        match params[i].binder {
+            std.meta.Binder.View { ty } | std.meta.Binder.Mut { ty } | std.meta.Binder.Move { ty } => {
+                if push_ty_is_str(subject, ty) {
+                    push_fact_unknown(mut facts, true, i.to_u32(), "", true)
+                } else if push_ty_is_ascii(subject, ty) {
+                    push_fact_unknown_shaped(mut facts, true, i.to_u32(), "", true, true, false)
+                    push_fact_range(mut facts, true, i.to_u32(), "", 0u32, 127u32)
+                } else {
+                    let (u, b) = push_ty_int_shape(subject.def.types, ty)
+                    push_fact_unknown_shaped(mut facts, true, i.to_u32(), "", u, b, false)
+                }
+            }
+        }
+    }
+}
+
+priv fn push_seed_pre(subject: LintSubject, mut facts: Vec<ByteFact>, mut idx: PushIndex, pre: Vec<std.meta.Expr>) {
+    for cond in pre {
+        let m = PushMutations {}
+        push_collect_mutations_cached(subject, mut idx, mut m, cond, 64)
+        push_invalidate_mutations(mut facts, m)
+        let mark = facts.len()
+        push_apply_guard(subject, mut facts, mut idx, cond, true, 64)
+        push_drop_cond_locals(mut facts, mark)
+    }
+}
+
+priv fn push_checked_root_wrapping(subject: LintSubject) -> bool {
+    subject.checked is .Some(c) && c.cfg.header.overflow is std.meta.OverflowMode.Wrap
+}
+
+priv fn push_checked_op_wrapping(subject: LintSubject, op_idx: u64) -> bool {
+    subject.checked is .Some(c) && op_idx < c.ops.len() && c.ops[op_idx].header.overflow is std.meta.OverflowMode.Wrap
+}
+
+priv fn push_scan_fn(subject: LintSubject, mut out: LintReport, mut idx: PushIndex, func: blood.DefFn, wrapping: bool) {
+    let facts: Vec<ByteFact> = []
+    push_seed_params(subject, mut facts, func.params)
+    push_seed_pre(subject, mut facts, mut idx, func.pre)
+    let _ = push_scan_expr(subject, mut out, mut facts, mut idx, func.body, wrapping, 512u32)
+}
+
+/// Whether this definition's body mentions `push_byte` at all. The rule's second tree walk is
+/// skipped for the ~99% of definitions that never call it, so `blood lint` pays nothing for the
+/// guard unless the class is in reach.
+priv fn push_body_mentions_byte(subject: LintSubject) -> bool {
+    if subject.open.len() != 0 {
+        for o in subject.open {
+            if o is blood.Open.DotCall { member, .. } && member == "push_byte" { return true }
+        }
+    }
+    for n in subject.def.exprs {
+        match n {
+            std.meta.ExprNode.Call { callee, has_member, member, .. } => {
+                if member == "push_byte" { return true }
+                if !has_member && leaf_ends_with(lm_slot_name(subject, callee), "push_byte") { return true }
+            }
+            _ => (),
+        }
+    }
+    false
+}
+
+/// The rule's entry point: scan every body `subject` owns for an unproven `std.text.push_byte`.
+pub fn check_unsafe_text_push_byte(subject: LintSubject, mut out: LintReport) {
+    if !push_body_mentions_byte(subject) { return }
+    let idx = PushIndex {}
+    let root_wrap: bool = push_checked_root_wrapping(subject)
+    match subject.def.kind {
+        blood.DefKind.Fn { func } => push_scan_fn(subject, mut out, mut idx, func, root_wrap || func.overflow is std.meta.OverflowMode.Wrap),
+        blood.DefKind.Test { params, body, guard, .. } => {
+            let facts: Vec<ByteFact> = []
+            push_seed_params(subject, mut facts, params)
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, body, root_wrap, 512u32)
+            if guard is Option.Some(g) {
+                let g_facts: Vec<ByteFact> = []
+                push_seed_params(subject, mut g_facts, params)
+                let _ = push_scan_expr(subject, mut out, mut g_facts, mut idx, g, root_wrap, 512u32)
+            }
+        }
+        blood.DefKind.Const { value, .. } => {
+            let facts: Vec<ByteFact> = []
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, value, root_wrap, 512u32)
+        }
+        blood.DefKind.Impl { ops, .. } => {
+            for op in ops { push_scan_fn(subject, mut out, mut idx, op.func, op.func.overflow is std.meta.OverflowMode.Wrap) }
+        }
+        blood.DefKind.Layer { params, steps, ops, .. } => {
+            let facts: Vec<ByteFact> = []
+            push_seed_params(subject, mut facts, params)
+            for step in steps {
+                match step {
+                    blood.LayerStep.Let { state } => { let _ = push_scan_expr(subject, mut out, mut facts, mut idx, state.value, root_wrap, 512u32) }
+                    blood.LayerStep.Cleanup { action, .. } => { let _ = push_scan_expr(subject, mut out, mut facts, mut idx, action, root_wrap, 512u32) }
+                }
+            }
+            for op in ops { push_scan_fn(subject, mut out, mut idx, op.func, op.func.overflow is std.meta.OverflowMode.Wrap) }
+        }
+        blood.DefKind.Service { ops, defaults: Option.Some(methods), .. }
+        | blood.DefKind.Trait { ops, defaults: Option.Some(methods), .. } => {
+            let body_idx: u64 = 0u64
+            for i in 0..ops.len() {
+                if methods.body(i) is .Some(body) {
+                    let facts: Vec<ByteFact> = []
+                    push_seed_params(subject, mut facts, ops[i].params)
+                    let _ = push_scan_expr(subject, mut out, mut facts, mut idx, body, push_checked_op_wrapping(subject, body_idx), 512u32)
+                    body_idx += 1u64
+                }
+            }
+        }
+        _ => (),
+    }
+}

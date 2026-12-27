@@ -1,0 +1,562 @@
+/// Forward/reverse bit readers, output buffer sizing, and FSE sequence table decoding.
+namespace std.compress.zstd
+
+priv fn take(input: [u8], mut at: u64, count: u64) -> u64 fails { Error } {
+    if count > 8 || at > input.len || count > input.len - at { fail Error.Truncated }
+    let value: u64 = if count == 8 { std.bytes.load_u64_le(input, at) }
+        else if count == 4 { std.bytes.load_u32_le(input, at).to_u64() }
+        else if count == 1 { input[at].to_u64() }
+        else {
+            let v: u64 = 0
+            for i in 0..count { v = v | (input[at + i].to_u64() << (i * 8)) }
+            v
+        }
+    at = at + count
+    value
+}
+
+/// Forward bitstream reader used for FSE headers (64-bit LE fast path with short-tail fallback).
+@inline
+@overflow(wrap)
+priv fn forward(input: [u8], mut bit: u64, n: u64) -> u64 fails { Error } {
+    let total_bits: u64 = input.len << 3u64
+    if n > 32u64 || bit > total_bits || n > total_bits - bit { fail Error.Truncated }
+    if n == 0u64 { return 0u64 }
+    let byte_at: u64 = bit >> 3u64
+    let bit_off: u64 = bit & 7u64
+    bit = bit + n
+    if input.len >= 8u64 && byte_at <= input.len - 8u64 {
+        let word: u64 = std.bytes.load_u64_le(input, byte_at)
+        return (word >> bit_off) & ((1u64 << n) - 1u64)
+    }
+    let value: u64 = 0u64
+    let start_bit: u64 = bit - n
+    for i in 0..n {
+        let pos: u64 = start_bit + i
+        value = value | (((input[pos >> 3u64].to_u64() >> (pos & 7u64)) & 1u64) << i)
+    }
+    value
+}
+
+/// 64-bit backward bitstream reader (RFC 8878 §4.2.1): `bits` holds `stream[ptr..ptr+8]`
+/// (or zero-padded low bytes when `stream.len < 8`), and `bc` counts bits consumed from the MSB
+/// (`0..=64`). Remaining bits equal `(ptr << 3) + (64 - bc)`.
+@derive(Copy)
+priv struct RevBits { priv bits: u64, priv ptr: u64, priv bc: u64 }
+
+priv fn rev_init(stream: [u8]) -> RevBits fails { Error } {
+    let n: u64 = stream.len
+    if n == 0 { fail Error.Truncated }
+    let last: u64 = stream[n - 1].to_u64()
+    if last == 0 { fail Error.Corrupt }
+    let pad: u64 = last.leading_zeros() - 55u64
+    if n >= 8 {
+        let p: u64 = n - 8
+        RevBits { bits: std.bytes.load_u64_le(stream, p), ptr: p, bc: pad }
+    } else {
+        let w: u64 = 0
+        for i in 0..n { w = w | (stream[i].to_u64() << (i * 8)) }
+        RevBits { bits: w, ptr: 0, bc: (8u64 - n) * 8u64 + pad }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn rev_peek(bits: u64, bc: u64, n: u64) -> u64 {
+    ((bits << (bc & 63u64)) >> 1u64) >> ((63u64 - n) & 63u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn rev_reload_safe(stream: [u8], mut br: RevBits) {
+    let skip: u64 = br.bc >> 3
+    if br.ptr >= skip {
+        br.ptr = br.ptr - skip
+        br.bc = br.bc & 7u64
+        br.bits = std.bytes.load_u64_le(stream, br.ptr)
+    } else if br.ptr > 0 {
+        br.bc = br.bc - (br.ptr << 3)
+        br.ptr = 0
+        br.bits = std.bytes.load_u64_le(stream, 0)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn rev_read_checked(stream: [u8], mut br: RevBits, n: u64) -> u64 fails { Error } {
+    if br.bc > 64u64 || 64u64 - br.bc < n {
+        rev_reload_safe(stream, mut br)
+        if br.bc > 64u64 || n > 64u64 - br.bc { fail Error.Corrupt }
+    }
+    let val: u64 = rev_peek(br.bits, br.bc, n)
+    br.bc = br.bc + n
+    val
+}
+
+/// Fills `out[at..at+count]` with `byte` using 8-byte word stores and doubling `copy_within`.
+@overflow(wrap)
+priv fn fill_buf_fast(mut out: buf<u8>, at: u64, count: u64, byte: u8) {
+    if count >= 8u64 {
+        let w: u64 = byte.to_u64() * 0x0101_0101_0101_0101u64
+        let seed: u64 = min_u64(count, 64u64)
+        let i: u64 = 0
+        let tail: u64 = seed - 8u64
+        while i <= tail { std.bytes.store_u64_le(mut out, at + i, w); i = i + 8u64 }
+        if i < seed { std.bytes.store_u64_le(mut out, at + tail, w) }
+        let filled: u64 = seed
+        while filled < count {
+            let chunk: u64 = min_u64(min_u64(filled, 16384u64), count - filled)
+            out.copy_within(at + filled, at, chunk)
+            filled = filled + chunk
+        }
+    } else if count >= 4u64 {
+        let w: u32 = (byte.to_u64() * 0x0101_0101u64).to_u32()
+        std.bytes.store_u32_le(mut out, at, w)
+        std.bytes.store_u32_le(mut out, at + count - 4u64, w)
+    } else {
+        for k in 0..count { out.set(at + k, byte) }
+    }
+}
+
+/// Copies an overlapping LZ77 match (`1 <= distance < ml`) by doubling non-overlapping spans via
+/// `copy_within` (strictly `src + chunk <= dst` on every call).
+@overflow(wrap)
+priv fn copy_match_overlap(mut out: buf<u8>, pos: u64, distance: u64, ml: u64) {
+    if distance == 1u64 {
+        fill_buf_fast(mut out, pos, ml, out.get(pos - 1u64))
+        return
+    }
+    let end: u64 = pos + ml
+    let src0: u64 = pos - distance
+    let d: u64 = pos
+    let span: u64 = distance
+    if span < 8u64 && end <= out.len() && distance <= pos {
+        let dst: [u8] = out.slice_u8_mut(0, end)
+        while span < 8u64 && d < end {
+            let chunk: u64 = min_u64(span, end - d)
+            for k in 0..chunk { dst[d + k] = dst[src0 + k] }
+            d = d + chunk
+            span = span * 2u64
+        }
+    }
+    while d < end {
+        let chunk: u64 = min_u64(span, end - d)
+        out.copy_within(d, src0, chunk)
+        d = d + chunk
+        if span <= 8192u64 { span = span * 2u64 }
+    }
+}
+
+/// Writable margin the fast copy loop relies on. `run_seqs_fast` keeps its write cursor at least
+/// 48 bytes below the logical block bound (64 bytes in the wrapping loop) and stores up to 48 bytes per sequence, so the
+/// allocation carries that much room past the logical output end (and any wrap boundary) and no
+/// more. The cap stays the caller cap: the margin is `min(OUT_SLACK, limit)`, so `max_out == 0`
+/// still allocates nothing and an RLE bomb capped at 1 MiB stays under 1 MiB + OUT_SLACK.
+/// [[decompress]] truncates the margin back off.
+priv const OUT_SLACK: u64 = 128u64
+
+/// Growth target for a logical output of `want`: the wanted bytes plus at most one copy margin,
+/// never past `limit + min(OUT_SLACK, limit)`. Saturates instead of wrapping at the top of `u64`.
+priv fn grow_target(want: u64, limit: u64) -> u64 {
+    let margin: u64 = min_u64(OUT_SLACK, limit)
+    if want > std.i64.MAX.to_u64() - margin { want } else { want + margin }
+}
+
+/// Cold buffer growth helper (kept out of line from the hot sequence loop).
+/// `limit` enforces the logical output bound for the current step/block, while `alloc_cap`
+/// allows geometric growth up to the bounded frame/window ceiling so streaming decode
+/// grows `d.win` in O(log W) steps instead of O(W / block) linear reallocations. When
+/// `exact_cap` is false (one-shot output), growth goes straight through `zstd_grow_u8` so a
+/// reused caller buffer with hidden capacity stays in place; when true (streaming window),
+/// `doubled` starts at 256, jumps directly to `max_goal` when `cur >= 131_072` and
+/// `max_goal <= 17_039_360`, stays at `target` when `cur > std.i64.MAX`, grows 4x when
+/// `262_144 <= cur <= 2_305_843_009_213_693_951`, and doubles otherwise (snapping `new_cap`
+/// to `max_goal` when `target < max_goal <= target * 2`, else `min(grown, max_goal)`). When
+/// `cur > 0` and `cur > max_goal / 4`, it allocates a fresh exact-sized buffer of `new_cap`
+/// bytes and copies `keep_bytes` so `BufGrowU8`'s >=2x growth step cannot overshoot `max_goal`.
+priv fn ensure_out(mut out: buf<u8>, used: u64, add: u64, limit: u64, alloc_cap: u64, exact_cap: bool) fails { Error } {
+    if add > limit - used { fail Error.OutputTooLarge }
+    let cap_lim: u64 = if alloc_cap > limit { alloc_cap } else { limit }
+    let want: u64 = used + add
+    let target: u64 = grow_target(want, cap_lim)
+    let cur: u64 = out.len()
+    if target > cur {
+        let max_goal: u64 = grow_target(cap_lim, cap_lim)
+        if !exact_cap {
+            // Let BufGrowU8 extend `len` in place when the caller's backing capacity already
+            // covers `target` (for example a reused `Vec` after `truncate(0)`), and otherwise
+            // grow in place via geometric `realloc` instead of discarding the caller's buffer.
+            let hint: u64 = if cur == 0u64 { min_u64(max_u64(target, 256u64), max_goal) } else { target }
+            zstd_grow_u8(mut out, used, hint)
+            return
+        }
+        let doubled: u64 = if cur == 0 { 256u64 }
+            else if cur >= 131_072u64 && max_goal <= 17_039_360u64 { max_goal }
+            else if cur > std.i64.MAX.to_u64() { target }
+            else if cur >= 262_144u64 && cur <= 2_305_843_009_213_693_951u64 { cur * 4u64 }
+            else { cur * 2u64 }
+        let grown: u64 = if doubled > target { doubled } else { target }
+        // A near-ceiling cap must not let BufGrowU8's >=2x growth step overshoot max_goal.
+        let twice_target: u64 = if target > std.u64.MAX / 2u64 { std.u64.MAX } else { target * 2u64 }
+        let new_cap: u64 = if max_goal > target && max_goal <= twice_target { max_goal } else { min_u64(grown, max_goal) }
+        let keep_bytes: u64 = max_u64(used, min_u64(cur, new_cap))
+        if cur > 0u64 && cur > max_goal / 4u64 {
+            // BufGrowU8 multiplies by 2 whenever old_cap > 0, which would pass max_goal here
+            // (e.g. 240,256 -> 393,344 requested but 480,512 allocated). Start from an empty
+            // buffer so BufGrowU8 allocates exactly new_cap; > BUF_CACHE_CLASS_MAX (4096) sizes
+            // take buf_class_span's uncached exact path. Copy full cur keeps wrapped ring tails.
+            let next: buf<u8> = std.buf.new<u8>()
+            zstd_grow_u8(mut next, 0u64, new_cap)
+            if keep_bytes > 0u64 {
+                let old: [u8] = out.slice_u8(0u64, keep_bytes)
+                next.copy_from_slice(0u64, old, 0u64, keep_bytes)
+            }
+            out = move next
+        } else {
+            zstd_grow_u8(mut out, keep_bytes, new_cap)
+        }
+    }
+}
+
+@derive(Copy)
+priv enum SeqTableState { Empty, Predef, Rle, Custom }
+
+@derive(Copy)
+priv struct SeqTableMeta { priv state: SeqTableState, priv log: u64 }
+
+priv const SEQ_LL_OFF: u64 = 0u64
+priv const SEQ_OF_OFF: u64 = 512u64
+priv const SEQ_ML_OFF: u64 = 768u64
+priv const SEQ_TABLES_LEN: u64 = 1280u64
+
+@inline
+priv fn seq_meta_new() -> SeqTableMeta {
+    SeqTableMeta { state: SeqTableState.Empty, log: 0 }
+}
+
+priv const ZERO_U64_64: [u64; 64] = [0u64; 64]
+priv const ZERO_U16_128: [u16; 128] = [0u16; 128]
+priv const ZERO_U32_64: [u32; 64] = [0u32; 64]
+
+priv fn ensure_seq_tables(mut rows: buf<u64>) {
+    let cur: u64 = rows.len()
+    if cur >= SEQ_TABLES_LEN { return }
+    rows.reserve(SEQ_TABLES_LEN - cur)
+    let pos: u64 = cur
+    while pos < SEQ_TABLES_LEN {
+        let rem: u64 = SEQ_TABLES_LEN - pos
+        let chunk: u64 = if rem > 64u64 { 64u64 } else { rem }
+        std.buf.copy_from_slice<u64>(mut rows, pos, ZERO_U64_64, 0u64, chunk)
+        pos += chunk
+    }
+}
+
+@overflow(wrap)
+priv fn sequence_table(
+    input: [u8], mut at: u64, mode: u64, kind: u64,
+    mut meta: SeqTableMeta, mut rows: buf<u64>,
+) fails { Error } {
+    let max_symbol: u64 = if kind == 0 { 35 } else if kind == 1 { 31 } else { 52 }
+    let base_off: u64 = if kind == 0 { SEQ_LL_OFF } else if kind == 1 { SEQ_OF_OFF } else { SEQ_ML_OFF }
+    if mode == 0 {
+        if !(meta.state is SeqTableState.Predef) {
+            if rows.len() < SEQ_TABLES_LEN { grow_seq_tables(mut rows) }
+            let r: [u64] = rows.slice_mut(0, SEQ_TABLES_LEN)
+            if base_off + 64u64 <= r.len {
+                if kind == 0 { for i in 0..64 { r[base_off + i] = PREDEF_LL[i] } }
+                else if kind == 1 { for i in 0..32 { r[base_off + i] = PREDEF_OF[i] } }
+                else { for i in 0..64 { r[base_off + i] = PREDEF_ML[i] } }
+            }
+            meta.log = if kind == 1 { 5 } else { 6 }
+            meta.state = SeqTableState.Predef
+        }
+    } else if mode == 1 {
+        let symbol: u64 = take(input, mut at, 1)?
+        if symbol > max_symbol { fail Error.Corrupt }
+        meta.log = 0
+        if rows.len() < SEQ_TABLES_LEN { grow_seq_tables(mut rows) }
+        rows.set(base_off, pack_seq_entry(kind, symbol, 0, 0))
+        meta.state = SeqTableState.Rle
+    } else if mode == 2 {
+        let max_log: u64 = if kind == 1 { 8 } else { 9 }
+        let counts: [i16; 64] = [0i16; 64]
+        let (acc, count_len): (u64, u64) = fse_read_counts_i16(input, mut at, max_symbol, max_log, mut counts)?
+        seq_table_from_i16(kind, counts, count_len, acc, mut rows, mut meta)?
+    } else if meta.state is SeqTableState.Empty {
+        fail Error.Corrupt
+    }
+}
+
+/// Compact 64-entry FSE count reader into `[i16; 64]` with a cached 64-bit forward window.
+/// Caller must pass a zero-initialized `counts` array.
+@overflow(wrap)
+priv fn fse_read_counts_i16(
+    input: [u8], mut at: u64,
+    max_symbol: u64, max_log: u64, mut counts: [i16; 64],
+) -> (u64, u64) fails { Error } {
+    if max_symbol > 63u64 { fail Error.Corrupt }
+    let bit: u64 = at << 3u64
+    let ilen: u64 = input.len()
+    let accuracy: u64 = if ilen >= 8u64 && at <= ilen - 8u64 {
+        bit = bit + 4u64
+        (std.bytes.load_u64_le(input, at) & 15u64) + 5u64
+    } else {
+        forward(input, mut bit, 4u64)? + 5u64
+    }
+    if accuracy > max_log { fail Error.Corrupt }
+    let remaining: u64 = (1u64 << accuracy) + 1u64
+    let len: u64 = 0u64
+    if ilen >= 8u64 && max_log <= 13u64 {
+        let fast_lim: u64 = ilen - 8u64
+        if at <= fast_lim {
+            let buf_b: u64 = at
+            let bc: u64 = 4u64
+            let word: u64 = std.bytes.load_u64_le(input, at) >> 4u64
+            let synced: bool = false
+            while remaining > 1u64 {
+                if len > max_symbol { fail Error.Corrupt }
+                if bc > 48u64 {
+                    let nb_byte: u64 = buf_b + (bc >> 3u64)
+                    if nb_byte > fast_lim { break }
+                    buf_b = nb_byte
+                    bc = bc & 7u64
+                    word = std.bytes.load_u64_le(input, buf_b) >> bc
+                }
+                let n: u64 = 64u64 - remaining.leading_zeros()
+                let nm1: u64 = n - 1u64
+                let thresh: u64 = 1u64 << nm1
+                let cutoff: u64 = (thresh << 1u64) - 1u64 - remaining
+                let v0: u64 = word & (thresh - 1u64)
+                let is_small: bool = v0 < cutoff
+                let v1: u64 = word & ((thresh << 1u64) - 1u64)
+                let v_hi: u64 = if v1 >= thresh { v1 - cutoff } else { v1 }
+                let step_b: u64 = if is_small { nm1 } else { n }
+                word = word >> step_b
+                bc = bc + step_b
+                let value: u64 = if is_small { v0 } else { v_hi }
+                let count: i64 = value.to_i64() - 1i64
+                let used: u64 = if count == -1i64 { 1u64 } else { count.to_u64() }
+                if used >= remaining { fail Error.Corrupt }
+                remaining = remaining - used
+                counts[len & 63u64] = count.to_i16()
+                len = len + 1u64
+                if count == 0i64 {
+                    let repeat: u64 = word & 3u64
+                    word = word >> 2u64
+                    bc = bc + 2u64
+                    if len + repeat > max_symbol + 1u64 { fail Error.Corrupt }
+                    len = len + repeat
+                    while repeat == 3u64 {
+                        if synced {
+                            repeat = forward(input, mut bit, 2u64)?
+                        } else if bc > 60u64 {
+                            let rb: u64 = buf_b + (bc >> 3u64)
+                            if rb > fast_lim {
+                                bit = (buf_b << 3u64) + bc
+                                synced = true
+                                repeat = forward(input, mut bit, 2u64)?
+                            } else {
+                                buf_b = rb
+                                bc = bc & 7u64
+                                word = std.bytes.load_u64_le(input, buf_b) >> bc
+                                repeat = word & 3u64
+                                word = word >> 2u64
+                                bc = bc + 2u64
+                            }
+                        } else {
+                            repeat = word & 3u64
+                            word = word >> 2u64
+                            bc = bc + 2u64
+                        }
+                        if len + repeat > max_symbol + 1u64 { fail Error.Corrupt }
+                        len = len + repeat
+                    }
+                    if synced { break }
+                }
+            }
+            if !synced { bit = (buf_b << 3u64) + bc }
+        }
+    }
+    while remaining > 1u64 {
+        if len > max_symbol { fail Error.Corrupt }
+        let n: u64 = 64u64 - remaining.leading_zeros()
+        let nm1: u64 = n - 1u64
+        let cutoff: u64 = (1u64 << n) - 1u64 - remaining
+        let v0: u64 = forward(input, mut bit, nm1)?
+        let value: u64 = if v0 >= cutoff {
+            let extra: u64 = forward(input, mut bit, 1u64)?
+            let v1: u64 = v0 + (extra << nm1)
+            if v1 >= (1u64 << nm1) { v1 - cutoff } else { v1 }
+        } else {
+            v0
+        }
+        let count: i64 = value.to_i64() - 1i64
+        let used: u64 = if count == -1i64 { 1u64 } else { count.to_u64() }
+        if used >= remaining { fail Error.Corrupt }
+        remaining = remaining - used
+        counts[len & 63u64] = count.to_i16()
+        len = len + 1u64
+        if count == 0i64 {
+            let repeat: u64 = 3u64
+            while repeat == 3u64 {
+                repeat = forward(input, mut bit, 2u64)?
+                if len + repeat > max_symbol + 1u64 { fail Error.Corrupt }
+                len = len + repeat
+            }
+        }
+    }
+    at = (bit + 7u64) >> 3u64
+    (accuracy, len)
+}
+
+@cold
+priv fn grow_seq_tables(mut rows: buf<u64>) {
+    ensure_seq_tables(mut rows)
+}
+
+/// Fused FSE spread and packed sequence table build using compact `[i16; 64]` counts and `[u16; 64]` next-state counters.
+priv const FSE_PACK_LUT64: [u64; 2048] = {
+    let lut: [u64; 2048] = [0u64; 2048]
+    let acc: u64 = 5u64
+    while acc <= 9u64 {
+        let size: u64 = 1u64 << acc
+        let lim: u64 = size << 1u64
+        for n in 1u64..lim {
+            let bits: u64 = if n >= size { 0u64 } else { acc - (63u64 - n.leading_zeros()) }
+            let base_v: u64 = (n << bits) - size
+            lut[lim + n] = (bits << 40u64) | (base_v << 48u64)
+        }
+        acc = acc + 1u64
+    }
+    lut
+}
+priv const FSE_INV_STEP: [u64; 10] = [0u64, 0u64, 0u64, 0u64, 0u64, 7u64, 3u64, 91u64, 11u64, 363u64]
+
+@inline
+@overflow(wrap)
+priv fn seq_table_from_i16(
+    kind: u64, counts: [i16; 64], count_len: u64, acc: u64,
+    mut rows: buf<u64>, mut meta: SeqTableMeta,
+) fails { Error } {
+    let max_log: u64 = if kind == 1u64 { 8u64 } else { 9u64 }
+    if acc < 5u64 || acc > max_log || count_len > 64u64 { fail Error.Corrupt }
+    let size: u64 = 1u64 << (acc & 15u64)
+    let size_i: i64 = size.to_i64()
+    let low_syms: [u8; 64] = [0u8; 64]
+    let next: [u16; 64] = [0u16; 64]
+    let spread: [u8; 520] = [0u8; 520]
+    let sum: u64 = 0u64
+    let active: u64 = 0u64
+    let low_n: u64 = 0u64
+    let sp_pos: u64 = 0u64
+    let sv: u64 = 0u64
+    let lim2: u64 = size << 1u64
+    for s in 0..count_len {
+        let c: i64 = counts[s & 63u64].to_i64()
+        if c < -1i64 || c > size_i { fail Error.Corrupt }
+        if c == -1i64 {
+            low_syms[low_n & 63u64] = s.to_u8()
+            low_n = low_n + 1u64
+            next[s & 63u64] = (lim2 + 1u64).to_u16()
+            active = active + 1u64
+            sum = sum + 1u64
+        } else {
+            let c_u: u64 = c.to_u64()
+            next[s & 63u64] = (lim2 + c_u).to_u16()
+            active = active + (if c_u > 0u64 { 1u64 } else { 0u64 })
+            sum = sum + c_u
+            if sp_pos <= 512u64 {
+                std.bytes.store_u64_le_slice(mut spread, sp_pos, sv)
+                let k: u64 = 8u64
+                while k < c_u && sp_pos + k <= 512u64 {
+                    std.bytes.store_u64_le_slice(mut spread, sp_pos + k, sv)
+                    k = k + 8u64
+                }
+            }
+            sp_pos = sp_pos + c_u
+        }
+        sv = sv + 0x0101_0101_0101_0101u64
+    }
+    if sum != size || active < 2u64 || low_n > size { fail Error.Corrupt }
+    let mask: u64 = size - 1u64
+    let base_off: u64 = if kind == 0u64 { SEQ_LL_OFF } else if kind == 1u64 { SEQ_OF_OFF } else { SEQ_ML_OFF }
+    if rows.len() < SEQ_TABLES_LEN { grow_seq_tables(mut rows) }
+    if rows.len() < SEQ_TABLES_LEN { fail Error.Corrupt }
+    let r: [u64] = rows.slice_mut(0, SEQ_TABLES_LEN)
+    if base_off + size <= r.len() && size <= 512u64 {
+        let pack: [u64] = if kind == 0u64 { LL_PACK } else if kind == 1u64 { OF_PACK } else { ML_PACK }
+        if low_n == 0u64 {
+            let inv: u64 = FSE_INV_STEP[acc]
+            let src_pos: u64 = 0u64
+            for i in 0..size {
+                let sym: u64 = spread[src_pos].to_u64() & 63u64
+                src_pos = (src_pos + inv) & mask
+                let n: u64 = next[sym].to_u64()
+                next[sym] = (n + 1u64).to_u16()
+                r[base_off + i] = pack[sym] | FSE_PACK_LUT64[n & 2047u64]
+            }
+        } else {
+            let syms: [u8; 512] = [0u8; 512]
+            let high: u64 = size - low_n
+            let step: u64 = (size >> 1u64) + (size >> 3u64) + 3u64
+            let pos: u64 = 0u64
+            for s2 in 0..high {
+                syms[pos] = spread[s2]
+                pos = (pos + step) & mask
+                while pos >= high { pos = (pos + step) & mask }
+            }
+            if pos != 0u64 { fail Error.Corrupt }
+            let low_meta: u64 = acc << 40u64
+            for k in 0..low_n {
+                let ls: u64 = low_syms[k & 63u64].to_u64() & 63u64
+                r[base_off + (size - 1u64 - k)] = pack[ls] | low_meta
+            }
+            for i in 0..high {
+                let sym: u64 = syms[i].to_u64() & 63u64
+                let n: u64 = next[sym].to_u64()
+                next[sym] = (n + 1u64).to_u16()
+                r[base_off + i] = pack[sym] | FSE_PACK_LUT64[n & 2047u64]
+            }
+        }
+    }
+    meta.log = acc
+    meta.state = SeqTableState.Custom
+}
+
+priv fn ensure_u16_zeros(mut rows: buf<u16>, target: u64) {
+    if target > 65_536u64 { return }
+    let cur: u64 = rows.len()
+    if cur >= target { return }
+    rows.reserve(target - cur)
+    let pos: u64 = cur
+    while pos < target {
+        let rem: u64 = target - pos
+        let chunk: u64 = if rem > 128u64 { 128u64 } else { rem }
+        std.buf.copy_from_slice<u16>(mut rows, pos, ZERO_U16_128, 0u64, chunk)
+        pos += chunk
+    }
+}
+
+priv fn ensure_u32_zeros(mut rows: buf<u32>, target: u64) {
+    if target > 65_536u64 { return }
+    let cur: u64 = rows.len()
+    if cur >= target { return }
+    rows.reserve(target - cur)
+    let pos: u64 = cur
+    while pos < target {
+        let rem: u64 = target - pos
+        let chunk: u64 = if rem > 64u64 { 64u64 } else { rem }
+        std.buf.copy_from_slice<u32>(mut rows, pos, ZERO_U32_64, 0u64, chunk)
+        pos += chunk
+    }
+}
+
+@cold
+priv fn huff_grow_rows(mut table: Huff) {
+    ensure_u16_zeros(mut table.rows, 2048u64)
+}
+
+@cold
+priv fn huff_grow_rows2(mut table: Huff) {
+    ensure_u32_zeros(mut table.rows2, 4096u64)
+}

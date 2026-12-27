@@ -1,0 +1,1039 @@
+/// `bbat`: the entry point and the per-file pipeline. Terminal, color, decoration and theme
+/// decisions are made once; the paging policy picks the sink; then each input either streams raw
+/// bytes straight to that sink (no decoration, ranges or highlight lines to apply) or is mapped
+/// read-only when large, has its language detected, its `git diff` changes folded into the
+/// gutter (and, under `--diff`, into effective line ranges), and goes to `render_bytes`.
+namespace bbat
+
+/// Regular files at least this large are mapped read-only instead of copied into `in_buf`.
+pub const MMAP_MIN_LEN: u64 = 65_536
+
+/// One write per slice when a pass-through runs off a mapping, so no chunk of the file is ever
+/// copied into user space.
+pub const MMAP_CHUNK: u64 = 1_048_576
+
+/// What one input did: finished, hit a closed reader, or could not be opened or read.
+@derive(Copy)
+priv enum FileOutcome {
+    Done,
+    Printed,
+    BrokenPipe,
+    SinkFailed,
+    Failed,
+    PagerExited,
+}
+
+@derive(Copy)
+priv enum InputWait {
+    Direct,
+    PollPager,
+}
+
+/// POSIX `S_IFMT` and `S_IFCHR` mode bits, used to probe only character devices with `isatty`.
+priv const POSIX_S_IFMT: u16 = 0xF000u16
+priv const POSIX_S_IFCHR: u16 = 0x2000u16
+/// POSIX `F_GETFD` (`1` on both Linux and Darwin).
+priv const POSIX_F_GETFD: i32 = 1i32
+
+priv fn posix_o_noctty() -> i32 {
+    if std.os.linux() { 0x100i32 } else { 0x20000i32 }
+}
+
+priv fn fd_is_closed(fd: i32) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return false }
+    loop {
+        match (try std.os.Libc.fcntl(fd, POSIX_F_GETFD, 0i32)) {
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+            .Err(std.os.Errno { code }) => return code == std.os.EBADF,
+            .Ok(_) => return false,
+        }
+    }
+}
+
+/// Defers spawning the pager (and guarding `SIGINT`) until `bbat` actually has output to write, so
+/// waiting on bare/idle stdin or an unopened FIFO keeps default Ctrl-C termination. Holds at most
+/// one lazily started `PagerWatchGuard` reused across all subsequent guarded `open`/`read` calls.
+priv struct LazySink {
+    want_pager: bool,
+    opened: bool,
+    pager_failed: bool,
+    watch_failed: bool,
+    sigchld: SigchldGuard,
+    watch: Option<PagerWatchGuard>,
+    pager_cmd: Option<str>,
+    sink: OutSink,
+}
+
+priv fn lazy_sink_ensure(mut ls: LazySink) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.ProcSys, PagerSigSym, std.sys.Fs } {
+    if ls.opened || !ls.want_pager { return }
+    ls.opened = true
+    // Fall back to stdout if querying/resetting SIGCHLD failed (SIG_IGN/SA_NOCLDWAIT may remain).
+    let .Some(sc) = sigchld_reset_if_ignored() else { return }
+    let opened: OutSink = sink_open_pager(ls.pager_cmd)
+    if opened.target is OutTarget.Pager {
+        ls.sigchld = sc
+    } else {
+        sigchld_restore(sc)
+    }
+    let prev: OutSink = std.mem.replace(mut ls.sink, move opened)
+    let _ = sink_close(move prev)
+}
+
+/// Checks both the watcher's error pipe and `waitid` status, latching `ls.watch_failed` once a
+/// watcher error is observed so callers never re-enter an unguarded blocking syscall.
+priv fn lazy_sink_watch_check(mut ls: LazySink) -> WatchCheck needs { std.sys.ProcSys, std.os.Libc } {
+    if ls.watch_failed { return WatchCheck.WatcherFailed }
+    let (pid, err_rd) = match ls.watch {
+        .Some(w) => (w.pid, w.err_rd),
+        .None => return WatchCheck.WatcherFailed,
+    }
+    if watch_err_signaled(err_rd) {
+        ls.watch_failed = true
+        return WatchCheck.WatcherFailed
+    }
+    let st: WatchCheck = sink_pid_status(pid)
+    if st is WatchCheck.WatcherFailed { ls.watch_failed = true }
+    st
+}
+
+/// Ensures `ls.watch` is running for `ls.sink`'s pager child. Returns `Ok(Some(pid))` for guarded
+/// blocking `open`/`read`, `Ok(None)` when no real child pid exists, `Err(true)` if the pager
+/// already exited, or `Err(false)` if starting/running the watcher failed (caller must fail closed).
+priv fn lazy_sink_ensure_watch(mut ls: LazySink) -> Result<Option<i32>, bool>
+    needs { std.sys.ProcSys, std.os.Libc, PagerSigSym } {
+    if ls.watch_failed { return .Err(false) }
+    let existing: Option<i32> = match ls.watch {
+        .Some(w) => .Some(w.pid),
+        .None => .None,
+    }
+    if existing is .Some(pid) {
+        return match lazy_sink_watch_check(mut ls) {
+            .Alive => .Ok(.Some(pid)),
+            .PagerExited => .Err(true),
+            .WatcherFailed => .Err(false),
+        }
+    }
+    let .Some(pid) = sink_pager_pid(ls.sink) else { return .Err(true) }
+    if pid <= 0i32 { return .Ok(.None) }
+    match sink_pid_status(pid) {
+        .PagerExited => return .Err(true),
+        .WatcherFailed => {
+            ls.watch_failed = true
+            return .Err(false)
+        },
+        .Alive => (),
+    }
+    match pager_watch_start(pid) {
+        .Some(w) => {
+            let prev: Option<PagerWatchGuard> = std.mem.replace(mut ls.watch, Option.Some(move w))
+            pager_watch_stop_opt(move prev)
+            .Ok(.Some(pid))
+        },
+        .None => .Err(sink_pid_exited(pid)),
+    }
+}
+
+/// Disables paging and closes/reaps any live pager before reading a TTY-backed descriptor (for the
+/// TOCTOU case where a path turns into a TTY after startup probing), recording a non-zero exit.
+priv fn lazy_sink_disable_pager(mut ls: LazySink) needs { std.sys.Process, std.sys.Signals, std.sys.ProcSys, std.os.Libc, PagerSigSym } {
+    ls.want_pager = false
+    let held_watch: Option<PagerWatchGuard> = std.mem.replace(mut ls.watch, Option.None)
+    pager_watch_stop_opt(move held_watch)
+    ls.watch_failed = false
+    if ls.sink.target is OutTarget.Pager {
+        let prev: OutSink = std.mem.replace(mut ls.sink, sink_stdout())
+        if !sink_close(move prev) { ls.pager_failed = true }
+        sigchld_restore(ls.sigchld)
+        ls.sigchld = SigchldGuard.None
+        ls.opened = false
+    }
+}
+
+@derive(Copy)
+priv enum OpenInput {
+    Opened { raw_fd: i32 },
+    PagerExited,
+    Failed,
+}
+
+@derive(Copy)
+priv enum ReadStep {
+    Bytes,
+    Eof,
+    PagerExited,
+    Failed,
+}
+
+priv fn open_cstr_cloexec_raw(cpath: std.ffi.CStr) -> Result<i32, std.os.Errno> needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return .Err(std.os.Errno { code: std.os.ENOSYS }) }
+    try { std.os.Libc.open_cstr(cpath, std.os.O_RDONLY | posix_o_noctty() | std.os.O_CLOEXEC, 0u32)? }
+}
+
+/// Opens `os_path` using a single blocking `O_RDONLY | O_NOCTTY | O_CLOEXEC` call (preserving the
+/// FIFO writer handshake even across a regular-to-FIFO TOCTOU swap). While a pager is active under
+/// `PollPager`, ensures `ls.watch` is running so pager exit interrupts `open(2)` with `EINTR`
+/// without a lost-wakeup window. Fails closed if the watcher cannot be installed.
+priv fn open_input_fd(name: str, os_path: std.path.OsPath, mut ls: LazySink, wait_mode: InputWait) -> OpenInput
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, PagerSigSym } {
+    if (ls.sink.target is OutTarget.Pager) && (wait_mode is .PollPager) && !(std.os.target() is .Windows | .Wasm) {
+        if sink_pager_exited(ls.sink) { return OpenInput.PagerExited }
+        provide { std.mem.Arena } {
+            let cpath: std.ffi.CStr = try { std.ffi.CStr.from_bytes(os_path.view_of())? } catch {
+                std.Malformed { .. } => {
+                    let err: std.sys.IoError = std.sys.io_of(std.os.EINVAL, name)
+                    report_error("'$name': ${err.kind}")
+                    return OpenInput.Failed
+                },
+            }
+            match lazy_sink_ensure_watch(mut ls) {
+                .Err(true) => return OpenInput.PagerExited,
+                .Err(false) => {
+                    report_error("'$name': cannot watch pager while opening input")
+                    return OpenInput.Failed
+                },
+                .Ok(.None) => (),
+                .Ok(.Some(_)) => {
+                    loop {
+                        match lazy_sink_watch_check(mut ls) {
+                            .Alive => (),
+                            .PagerExited => return OpenInput.PagerExited,
+                            .WatcherFailed => {
+                                report_error("'$name': cannot watch pager while opening input")
+                                return OpenInput.Failed
+                            },
+                        }
+                        match open_cstr_cloexec_raw(cpath) {
+                            .Ok(raw_fd) => {
+                                if fd_matches_watch_pipes(raw_fd, ls.watch) {
+                                    close_raw_fd(raw_fd)
+                                    let err: std.sys.IoError = std.sys.io_of(std.os.EBADF, name)
+                                    report_error("'$name': ${err.kind}")
+                                    return OpenInput.Failed
+                                }
+                                return OpenInput.Opened { raw_fd }
+                            },
+                            .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+                            .Err(std.os.Errno { code }) => {
+                                let err: std.sys.IoError = std.sys.io_of(code, name)
+                                report_error("'$name': ${err.kind}")
+                                return OpenInput.Failed
+                            },
+                        }
+                    }
+                },
+            }
+        }
+    }
+    let fd: std.os.Fd = try { std.sys.Fs.open_os(os_path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { kind, .. } => {
+            report_error("'$name': $kind")
+            return OpenInput.Failed
+        },
+    }
+    OpenInput.Opened { raw_fd: std.os.into_raw(move fd) }
+}
+
+/// Whether `raw_fd` currently has `O_NONBLOCK` set (so `SO_RCVTIMEO` timeouts on blocking sockets,
+/// which also report `EAGAIN`, are preserved as read errors instead of being retried forever).
+priv fn fd_is_nonblocking(raw_fd: i32) -> bool needs { std.os.Libc } {
+    if raw_fd < 0i32 || (std.os.target() is .Windows | .Wasm) { return false }
+    loop {
+        match (try std.os.Libc.fcntl(raw_fd, std.os.F_GETFL, 0i32)) {
+            .Ok(flags) => return (flags & std.os.O_NONBLOCK) != 0i32,
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+            .Err(_) => return false,
+        }
+    }
+}
+
+priv fn report_read_errno(name: str, is_stdin: bool, code: i32) needs { std.sys.Stdio } {
+    let err: std.sys.IoError = std.sys.io_of(code, name)
+    if is_stdin {
+        report_error("<stdin>: ${err.kind}")
+    } else {
+        report_error("'$name': ${err.kind}")
+    }
+}
+
+/// Polls `raw_fd` for readability up to `PAGER_WAIT_SLICE_MS`. Returns `false` on `EINTR` so
+/// callers re-check their watcher before retrying; returns `true` immediately on readiness,
+/// `POLLHUP`, `POLLNVAL`, or slice timeout, and after sleeping `PAGER_POKE_MS` on non-`EINTR`
+/// errors or `POLLERR` without `POLLIN`.
+priv fn poll_fd_in_slice(raw_fd: i32) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return true }
+    let nfds: std.ffi.CNfds = std.ffi.CNfds.from_u64(1u64)
+    let batch: std.os.PollBatch = std.os.poll_batch(raw_fd, std.os.POLLIN)
+    match (try std.os.Libc.poll(mut batch, nfds, PAGER_WAIT_SLICE_MS)) {
+        .Err(std.os.Errno { code }) if code == std.os.EINTR => return false,
+        .Err(_) => {
+            provide { std.sys.SleepSys } { watch_sleep_ms(PAGER_POKE_MS) }
+            return true
+        },
+        .Ok(n) if n > 0i32 && (batch.items[0].revents & std.os.POLLERR) != 0i16 && (batch.items[0].revents & std.os.POLLIN) == 0i16 => {
+            provide { std.sys.SleepSys } { watch_sleep_ms(PAGER_POKE_MS) }
+            return true
+        },
+        .Ok(_) => return true,
+    }
+}
+
+/// Waits up to `PAGER_WAIT_SLICE_MS` for a nonblocking `raw_fd` to become readable, returning so
+/// the caller re-checks `lazy_sink_watch_check` and retries `read(2)` (also letting a macOS
+/// nonblocking FIFO whose writer closed without writing reach EOF on timeout).
+priv fn wait_nonblock_slice(raw_fd: i32, mut ls: LazySink) -> WatchCheck needs { std.sys.ProcSys, std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return WatchCheck.Alive }
+    loop {
+        match lazy_sink_watch_check(mut ls) {
+            .Alive => (),
+            other => return other,
+        }
+        if !poll_fd_in_slice(raw_fd) { continue }
+        return lazy_sink_watch_check(mut ls)
+    }
+}
+
+/// One raw `read(2)` guarded by `ls.watch`. Interrupting blocking `read(2)` directly covers FIFOs,
+/// pipes, sockets, high descriptors (`>= 1024`), and blocking `S_IFREG` virtual files (such as
+/// Linux `trace_pipe`), while avoiding Darwin `kqueue`/`poll` FIFO `EV_EOF` quirks, poll-to-read
+/// races with concurrent readers, and per-chunk watcher setup. For inherited nonblocking
+/// descriptors, `EAGAIN` (identical to `EWOULDBLOCK` on Linux and macOS) waits via `poll` in
+/// bounded slices and retries. Reuses `raw_tmp`.
+priv fn read_fd_guarded_once(name: str, is_stdin: bool, raw_fd: i32, mut buf: std.bytes.Bytes, mut raw_tmp: std.bytes.Bytes, mut ls: LazySink) -> ReadStep
+    needs { std.sys.Stdio, std.sys.ProcSys, std.os.Libc } {
+    if raw_tmp.len() < IO_BUF_CAP {
+        raw_tmp = std.bytes.Bytes.zeroed(IO_BUF_CAP)
+    }
+    loop {
+        match lazy_sink_watch_check(mut ls) {
+            .Alive => (),
+            .PagerExited => return ReadStep.PagerExited,
+            .WatcherFailed => {
+                if is_stdin {
+                    report_error("<stdin>: cannot watch pager while reading input")
+                } else {
+                    report_error("'$name': cannot watch pager while reading input")
+                }
+                return ReadStep.Failed
+            },
+        }
+        match (try std.os.Libc.read(raw_fd, mut raw_tmp.slice_mut(0u64, IO_BUF_CAP))) {
+            .Ok(0i64) => return ReadStep.Eof,
+            .Ok(n) => {
+                buf.push_bytes(raw_tmp.view_of()[0..n.to_u64()])
+                return ReadStep.Bytes
+            },
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+            .Err(std.os.Errno { code }) if code == std.os.EAGAIN => {
+                if !fd_is_nonblocking(raw_fd) {
+                    report_read_errno(name, is_stdin, code)
+                    return ReadStep.Failed
+                }
+                match wait_nonblock_slice(raw_fd, mut ls) {
+                    .Alive => (),
+                    .PagerExited => return ReadStep.PagerExited,
+                    .WatcherFailed => {
+                        if is_stdin {
+                            report_error("<stdin>: cannot watch pager while reading input")
+                        } else {
+                            report_error("'$name': cannot watch pager while reading input")
+                        }
+                        return ReadStep.Failed
+                    },
+                }
+            },
+            .Err(std.os.Errno { code }) => {
+                report_read_errno(name, is_stdin, code)
+                return ReadStep.Failed
+            },
+        }
+    }
+}
+
+priv fn read_fd_step(name: str, is_stdin: bool, raw_fd: i32, mut buf: std.bytes.Bytes, mut raw_tmp: std.bytes.Bytes, mut ls: LazySink, wait_mode: InputWait) -> ReadStep
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, PagerSigSym } {
+    if (wait_mode is .PollPager) && (ls.sink.target is OutTarget.Pager) && !(std.os.target() is .Windows | .Wasm) {
+        match lazy_sink_ensure_watch(mut ls) {
+            .Ok(.Some(_)) => return read_fd_guarded_once(name, is_stdin, raw_fd, mut buf, mut raw_tmp, mut ls),
+            .Ok(.None) => (),
+            .Err(true) => return ReadStep.PagerExited,
+            .Err(false) => {
+                if is_stdin {
+                    report_error("<stdin>: cannot watch pager while reading input")
+                } else {
+                    report_error("'$name': cannot watch pager while reading input")
+                }
+                return ReadStep.Failed
+            },
+        }
+    }
+    loop {
+        let res: Result<u64, std.sys.IoError> = if is_stdin {
+            try { std.sys.Stdio.read_in(mut buf)? }
+        } else {
+            let borrowed: std.os.Fd = std.os.from_raw(raw_fd)
+            let r: Result<u64, std.sys.IoError> = try { std.sys.Fs.read_some(borrowed, mut buf)? }
+            let _ = std.os.into_raw(move borrowed)
+            r
+        }
+        match res {
+            .Ok(0u64) => return ReadStep.Eof,
+            .Ok(_) => return ReadStep.Bytes,
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is std.sys.IoKind.WouldBlock {
+                    let poll_fd: i32 = if is_stdin { 0i32 } else { raw_fd }
+                    if !(std.os.target() is .Windows | .Wasm) && (wait_mode is .PollPager) && ls.want_pager && !(ls.sink.target is OutTarget.Pager) && fd_is_nonblocking(poll_fd) {
+                        let _ = poll_fd_in_slice(poll_fd)
+                        continue
+                    }
+                }
+                if is_stdin {
+                    report_error("<stdin>: $kind")
+                } else {
+                    report_error("'$name': $kind")
+                }
+                return ReadStep.Failed
+            },
+        }
+    }
+}
+
+/// Strict ASCII digits of an fd number: rejects signs, spaces, and values above `i32.MAX`.
+priv fn parse_fd_digits(digits: view str) -> Option<i32> {
+    if digits.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < digits.len() {
+        let b: u8 = digits.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (std.i32.MAX.to_u64() - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc.to_i32())
+}
+
+/// Parses POSIX per-process fd alias paths, normalizing redundant `/` and `.` segments.
+/// `/proc/<pid>/fd/N` needs the caller's PID and is intentionally left to the caller.
+priv fn parse_fd_alias_path(path: str) -> Option<i32> {
+    if path.len() == 0u64 || path.byte(0u64) != 47u8 { return .None }
+    if path.byte(path.len() - 1u64) == 47u8 { return .None }
+    let ends_dot: bool = false
+    let s1: view str = ""
+    let s2: view str = ""
+    let s3: view str = ""
+    let s4: view str = ""
+    let count: u64 = 0u64
+    let i: u64 = 1u64
+    let start: u64 = 1u64
+    while i <= path.len() {
+        let at_end: bool = i == path.len()
+        if at_end || path.byte(i) == 47u8 {
+            if i > start {
+                let seg: view str = path[start..i]
+                ends_dot = (seg == ".")
+                if seg != "." {
+                    count += 1u64
+                    if count == 1u64 {
+                        s1 = seg
+                    } else if count == 2u64 {
+                        s2 = seg
+                    } else if count == 3u64 {
+                        s3 = seg
+                    } else if count == 4u64 {
+                        s4 = seg
+                    } else {
+                        return .None
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if ends_dot { return .None }
+    if count == 2u64 && s1 == "dev" {
+        if s2 == "stdin" { return .Some(0i32) }
+        if s2 == "stdout" { return .Some(1i32) }
+        if s2 == "stderr" { return .Some(2i32) }
+    }
+    if count == 3u64 && s1 == "dev" && s2 == "fd" { return parse_fd_digits(s3) }
+    if count == 4u64 && s1 == "proc" && s3 == "fd" && (s2 == "self" || s2 == "thread-self") {
+        return parse_fd_digits(s4)
+    }
+    .None
+}
+
+priv fn is_stdin_alias_path(path: str) -> bool {
+    parse_fd_alias_path(path) == .Some(0i32)
+}
+
+priv fn is_tty_path_operand(os_path: std.path.OsPath) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return false }
+    let .Some(st) = (try std.sys.Fs.stat_follow_os(os_path)).ok() else { return false }
+    if !(st.kind is std.sys.FileKind.Other) { return false }
+    if (st.mode & POSIX_S_IFMT) != POSIX_S_IFCHR { return false }
+    let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | posix_o_noctty() | std.os.O_CLOEXEC
+    provide { std.mem.Arena } {
+        let .Some(cpath) = (try std.ffi.CStr.from_bytes(os_path.view_of())).ok() else { return false }
+        let raw_fd: i32 = loop {
+            match (try std.os.Libc.open_cstr(cpath, flags, 0u32)) {
+                .Ok(fd) => break fd,
+                .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+                .Err(_) => return false,
+            }
+        }
+        let is_t: bool = std.sys.Stdio.is_tty(raw_fd)
+        close_raw_fd(raw_fd)
+        is_t
+    }
+}
+
+priv fn has_tty_path_input(cfg: Config) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return false }
+    for inp in cfg.inputs {
+        if !inp.is_stdin && is_tty_path_operand(inp.os_path) { return true }
+    }
+    false
+}
+
+priv fn should_page_inputs(cfg: Config, env: TermEnv, stdin_tty: bool) -> bool {
+    if !should_page(cfg, env) { return false }
+    if stdin_tty {
+        for inp in cfg.inputs {
+            if inp.is_stdin || is_stdin_alias_path(inp.path) { return false }
+        }
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.ProcSys, PagerSigSym, std.sys.Tty.Live, std.os.Libc } {
+        let sigpipe: Option<std.sys.SigpipeGuard> = try {
+            .Some(std.sys.ignore_sigpipe_scoped()?)
+        } catch {
+            std.os.Errno { .. } => .None,
+        }
+        let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        let code: u8 = exec_raw_words_in(raw_args, InputWait.PollPager)
+        match move sigpipe {
+            .Some(g) => g.restore(),
+            .None => (),
+        }
+        code
+    }
+}
+
+priv fn exec_raw_words(raw_words: Vec<std.bytes.Bytes>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.ProcSys, PagerSigSym, std.sys.Tty, std.os.Libc } {
+    exec_raw_words_in(raw_words, InputWait.Direct)
+}
+
+priv fn exec_raw_words_in(raw_words: Vec<std.bytes.Bytes>, wait_mode: InputWait) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.ProcSys, PagerSigSym, std.sys.Tty, std.os.Libc } {
+    let action: CliAction = try { parse_cli_args(raw_words)? } catch {
+        Fault.Usage { msg } => {
+            report_error("$msg")
+            return 2u8
+        },
+        Fault.UnknownTheme { name } => {
+            report_error("unknown theme '$name'")
+            return 1u8
+        },
+        Fault.UnknownLang { name } => {
+            report_error("unknown language '$name'")
+            return 1u8
+        },
+    }
+    match action {
+        CliAction.Help(text) => write_stdout_text(text),
+        CliAction.Version => write_stdout_text("$VERSION\n"),
+        CliAction.ListLanguages => write_stdout_text(format_language_list()),
+        CliAction.ListThemes => write_stdout_text("${format_theme_list()}\n"),
+        CliAction.Run { cfg: c } => run_config(c, wait_mode),
+    }
+}
+
+/// Writes `text` to standard output: `0` on success and on a closed pipe, `1` on any other failure.
+priv fn write_stdout_text(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _wrote: bool = std.sys.Stdio.write_out_or_broken_pipe(text)?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("[bbat error]: <stdout>: $kind")
+            1u8
+        },
+    }
+}
+
+priv fn report_error(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[bbat error]: $msg")
+}
+
+/// Resolves `--language` / `BAT_LANGUAGE` once, so every input shares one forced language.
+priv fn resolve_forced_lang(language: Option<str>) -> Option<Lang> fails { Fault } {
+    let .Some(raw) = language else { return .None }
+    .Some(parse_lang_name(raw)?)
+}
+
+/// Whether decorations are written. `--decorations=always` and `--decorations=never` decide
+/// outright; on `auto` a plain run stays undecorated even on a terminal, so `-p`/`-pp` output
+/// keeps its raw bytes (no auto-wrap, `can_passthrough` and `render_can_fast_plain` intact).
+/// Otherwise decorations follow the terminal, except that `-n`/`--number` (the `cat -n` alias)
+/// also numbers a pipe. An explicit `--style` does not: `bat file | cat` and
+/// `bat --style=full file | cat` both print raw bytes, so only the number alias decorates a pipe.
+pub fn resolve_deco_enabled(cfg: Config, env: TermEnv) -> bool {
+    match cfg.decorations {
+        DecoWhen.Always => true,
+        DecoWhen.Never => false,
+        DecoWhen.Auto => if cfg.plain_count > 0u8 { false } else { env.stdout_tty || cfg.number_from_cli },
+    }
+}
+
+/// The whole run: one sink, one set of buffers, one `RenderOpts` per input, and the two paths an
+/// input can take (raw pass-through, or read and render).
+priv fn run_config(cfg: Config, wait_mode: InputWait) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.ProcSys, PagerSigSym, std.sys.Tty, std.os.Libc } {
+    let env: TermEnv = detect_term_env()
+    let width: u64 = resolve_width(env, cfg)
+    let color_enabled = cfg.color.is_enabled(1)
+    let deco_enabled: bool = resolve_deco_enabled(cfg, env)
+    let palette: ThemePalette = try { resolve_theme(cfg.theme)? } catch {
+        Fault.UnknownTheme { name } => {
+            report_error("unknown theme '$name'")
+            return 1u8
+        },
+        _ => {
+            report_error("cannot resolve the theme")
+            return 1u8
+        },
+    }
+    let forced_lang: Option<Lang> = try { resolve_forced_lang(cfg.language)? } catch {
+        Fault.UnknownLang { name } => {
+            report_error("unknown language '$name'")
+            return 1u8
+        },
+        _ => {
+            report_error("cannot resolve the language")
+            return 1u8
+        },
+    }
+    let check_closed_fds: bool = (wait_mode is .PollPager) && !(std.os.target() is .Windows | .Wasm)
+    let stdin_closed: bool = check_closed_fds && fd_is_closed(0i32)
+    // Snapshot closed stdin and numeric fd-alias operands before any internal descriptor (pager
+    // pipe, signalfd, wakeup pipe) can reuse their numbers.
+    let closed_inputs: Vec<bool> = Vec.with_capacity<bool>(cfg.inputs.len())
+    for inp in cfg.inputs {
+        let is_closed: bool = if !check_closed_fds {
+            false
+        } else if inp.is_stdin {
+            stdin_closed
+        } else {
+            match parse_fd_alias_path(inp.path) {
+                .Some(fd) => fd_is_closed(fd),
+                .None => false,
+            }
+        }
+        closed_inputs.push(is_closed)
+    }
+    let stdin_tty: bool = !stdin_closed && std.sys.Stdio.is_tty(0)
+    let base_page: bool = should_page_inputs(cfg, env, stdin_tty)
+    let want_pager: bool = base_page && !has_tty_path_input(cfg)
+    let ls: LazySink = LazySink {
+        want_pager,
+        opened: false,
+        pager_failed: false,
+        watch_failed: false,
+        sigchld: SigchldGuard.None,
+        watch: Option.None,
+        pager_cmd: cfg.pager.clone(),
+        sink: sink_stdout(),
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(IO_BUF_CAP + 8192u64)
+    let in_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(IO_BUF_CAP)
+    let raw_tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch: std.bytes.Bytes = if color_enabled || deco_enabled { std.bytes.Bytes.zeroed(SCRATCH_CAP) } else { std.bytes.Bytes.new() }
+    let sgr: ThemeSgr = if color_enabled { bake_theme_sgr(palette, env.color_depth) } else { ThemeSgr {} }
+    let spans: Vec<TokenSpan> = Vec.with_capacity<TokenSpan>(256u64)
+    let n_inputs: u64 = cfg.inputs.len()
+    let had_error: bool = false
+
+    let idx: u64 = 0u64
+    let printed_files: u64 = 0
+    while idx < n_inputs {
+        out.clear()
+        let inp: InputSpec = cfg.inputs[idx]
+        if closed_inputs[idx] {
+            let label: str = if inp.is_stdin { "<stdin>" } else { inp.path }
+            let err: std.sys.IoError = std.sys.io_of(std.os.EBADF, label)
+            if inp.is_stdin {
+                report_error("<stdin>: ${err.kind}")
+            } else {
+                report_error("'${inp.path}': ${err.kind}")
+            }
+            had_error = true
+            idx += 1u64
+            continue
+        }
+        let display_name: str = if idx < cfg.file_names.len() {
+            cfg.file_names[idx]
+        } else if inp.is_stdin {
+            "STDIN"
+        } else {
+            inp.path
+        }
+        let opts: RenderOpts = RenderOpts {
+            lang: Lang.Plaintext,
+            color_enabled: color_enabled,
+            color_depth: env.color_depth,
+            deco_enabled: deco_enabled,
+            style: cfg.style,
+            palette: palette,
+            term_width: width,
+            show_all: cfg.show_all,
+            show_all_notation: cfg.show_all_notation,
+            tabs: cfg.tabs,
+            wrap: cfg.wrap,
+            squeeze_blank: cfg.squeeze_blank,
+            squeeze_limit: cfg.squeeze_limit,
+            strip_ansi: cfg.strip_ansi,
+            diff_only: cfg.diff_only,
+            is_tty: env.stdout_tty,
+            diff_context: cfg.diff_context,
+            file_index: printed_files,
+            file_size: .None,
+        }
+        // Raw pipes bypass language detection. Auto stripping applies only once a grammar
+        // has been selected for rendering; --strip-ansi=always forces that path.
+        let plain: bool = can_passthrough(opts, cfg.ranges.view_of(), cfg.highlight_lines.view_of())
+        let outcome: FileOutcome = if plain {
+            passthrough_file(inp, mut in_buf, mut raw_tmp, mut ls, wait_mode)
+        } else {
+            render_file(inp, display_name, mut opts, forced_lang, cfg, sgr, mut in_buf, mut raw_tmp, mut out, mut scratch, mut spans, mut ls, wait_mode)
+        }
+        if outcome is FileOutcome.SinkFailed {
+            had_error = true
+            break
+        }
+        if outcome is FileOutcome.BrokenPipe { break }
+        if outcome is FileOutcome.PagerExited {
+            break
+        }
+        if outcome is FileOutcome.Failed { had_error = true }
+        if outcome is FileOutcome.Printed { printed_files += 1 }
+        idx += 1u64
+    }
+    let LazySink { sink, sigchld, watch, pager_failed, .. } = move ls
+    pager_watch_stop_opt(move watch)
+    let closed: bool = sink_close(move sink)
+    sigchld_restore(sigchld)
+    if had_error || pager_failed || !closed { 1u8 } else { 0u8 }
+}
+
+/// The stat of a file operand named `name`, or `None` after reporting it: an unreadable path
+/// and a directory fail the same way in the pass-through and render paths.
+priv fn stat_input(name: str, os_path: std.path.OsPath) -> Option<std.sys.Stat>
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat_os(os_path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            report_error("'$name': $kind")
+            return .None
+        },
+    }
+    if st.kind is std.sys.FileKind.Dir {
+        report_error("'$name' is a directory")
+        return .None
+    }
+    .Some(st)
+}
+
+/// The read-only mapping of a large regular file, or `None` when the file is short, is not a
+/// regular file at all (a device or a pipe must be read, never mapped) or the host refuses the
+/// mapping. The caller owns the mapping and closes it.
+priv fn map_regular(os_path: std.path.OsPath, st: std.sys.Stat) -> Option<std.ReadMap>
+    needs { std.sys.Fs } {
+    if !(st.kind is std.sys.FileKind.File) || st.len < MMAP_MIN_LEN { return .None }
+    try {
+        .Some(std.sys.Fs.mmap_ro_os(os_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Streams one input that needs no decoration straight to the sink: a large regular file goes out
+/// of its read-only mapping, anything else through `in_buf`, so a 100 MB file crosses at
+/// file-copy speed with no full-file buffering and no highlighting.
+priv fn passthrough_file(inp: InputSpec, mut in_buf: std.bytes.Bytes, mut raw_tmp: std.bytes.Bytes, mut ls: LazySink, wait_mode: InputWait) -> FileOutcome
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.ProcSys, PagerSigSym, std.os.Libc } {
+    if inp.is_stdin {
+        loop {
+            in_buf.clear()
+            match read_fd_step("<stdin>", true, 0i32, mut in_buf, mut raw_tmp, mut ls, wait_mode) {
+                .Bytes => (),
+                .Eof => return FileOutcome.Done,
+                .PagerExited => return FileOutcome.PagerExited,
+                .Failed => return FileOutcome.Failed,
+            }
+            lazy_sink_ensure(mut ls)
+            let wrote: Result<(), SinkErr> = try { sink_write(mut ls.sink, in_buf.view_of())? }
+            match wrote {
+                .Ok(_) => (),
+                .Err(SinkErr.BrokenPipe) => return FileOutcome.BrokenPipe,
+                .Err(SinkErr.Io | SinkErr.ProbeOverflow) => {
+                    report_error("<stdin>: cannot write the output")
+                    return FileOutcome.SinkFailed
+                },
+            }
+        }
+    }
+    let os_path: std.path.OsPath = inp.os_path.clone()
+    let st: std.sys.Stat = match stat_input(inp.path, os_path) {
+        .Some(s) => s,
+        .None => return FileOutcome.Failed,
+    }
+    // A large regular file streams straight out of the read-only mapping: the page cache is the
+    // only copy, so the kernel never fills a user buffer. Pseudo-files, pipes and short reads keep
+    // the `read` loop below.
+    let map_res: Option<std.ReadMap> = map_regular(os_path, st)
+    match move map_res {
+        .Some(m) => {
+            let mapped: std.ReadMap = move m
+            let data: [u8] = mapped.view_of()
+            if data.len() > 0u64 { lazy_sink_ensure(mut ls) }
+            let mapped_outcome: FileOutcome = try {
+                stream_mapped(data, mut ls.sink)?
+                FileOutcome.Done
+            } catch {
+                SinkErr.BrokenPipe => FileOutcome.BrokenPipe,
+                SinkErr.Io | SinkErr.ProbeOverflow => {
+                    report_error("'${inp.path}': cannot write the output")
+                    FileOutcome.SinkFailed
+                },
+            }
+            close_map(move mapped)
+            return mapped_outcome
+        },
+        .None => (),
+    }
+    let raw_fd: i32 = match open_input_fd(inp.path, os_path, mut ls, wait_mode) {
+        .Opened { raw_fd: r } => r,
+        .PagerExited => return FileOutcome.PagerExited,
+        .Failed => return FileOutcome.Failed,
+    }
+    if (ls.want_pager || (ls.sink.target is OutTarget.Pager)) && std.sys.Stdio.is_tty(raw_fd) {
+        lazy_sink_disable_pager(mut ls)
+    }
+    let outcome: FileOutcome = loop {
+        in_buf.clear()
+        match read_fd_step(inp.path, false, raw_fd, mut in_buf, mut raw_tmp, mut ls, wait_mode) {
+            .Bytes => (),
+            .Eof => break FileOutcome.Done,
+            .PagerExited => break FileOutcome.PagerExited,
+            .Failed => break FileOutcome.Failed,
+        }
+        lazy_sink_ensure(mut ls)
+        let wrote: Result<(), SinkErr> = try { sink_write(mut ls.sink, in_buf.view_of())? }
+        match wrote {
+            .Ok(_) => (),
+            .Err(SinkErr.BrokenPipe) => break FileOutcome.BrokenPipe,
+            .Err(SinkErr.Io | SinkErr.ProbeOverflow) => {
+                report_error("'${inp.path}': cannot write the output")
+                break FileOutcome.SinkFailed
+            },
+        }
+    }
+    std.sys.close_quiet(std.os.from_raw(raw_fd))
+    outcome
+}
+
+/// Writes a read-only mapping to `sink` in `MMAP_CHUNK` slices: the page cache is the only copy,
+/// so a pass-through never fills a user buffer, and a closed reader only stops the stream.
+priv fn stream_mapped(data: [u8], mut sink: OutSink) needs { std.sys.Stdio, std.sys.Process } fails { SinkErr } {
+    let at: u64 = 0
+    while at < data.len() {
+        let take: u64 = if data.len() - at > MMAP_CHUNK { MMAP_CHUNK } else { data.len() - at }
+        sink_write(mut sink, data[at..at + take])?
+        at += take
+    }
+}
+
+/// Reads one input that needs highlighting, decoration or transformation, then renders it. Large
+/// regular files are mapped read-only (the page cache is the buffer) and fall back to a `read`
+/// when the host refuses the mapping.
+priv fn render_file(inp: InputSpec, display_name: str, mut opts: RenderOpts, forced_lang: Option<Lang>, cfg: Config, sgr: ThemeSgr, mut in_buf: std.bytes.Bytes, mut raw_tmp: std.bytes.Bytes, mut out: std.bytes.Bytes, mut scratch: std.bytes.Bytes, mut spans: Vec<TokenSpan>, mut ls: LazySink, wait_mode: InputWait) -> FileOutcome
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.ProcSys, PagerSigSym, std.os.Libc } {
+    if inp.is_stdin {
+        in_buf.clear()
+        loop {
+            match read_fd_step("<stdin>", true, 0i32, mut in_buf, mut raw_tmp, mut ls, wait_mode) {
+                .Bytes => (),
+                .Eof => break,
+                .PagerExited => return FileOutcome.PagerExited,
+                .Failed => return FileOutcome.Failed,
+            }
+        }
+        opts.file_size = .None
+        return render_loaded(in_buf.view_of(), display_name, mut opts, inp, forced_lang, cfg, sgr, mut out, mut scratch, mut spans, mut ls)
+    }
+    let os_path: std.path.OsPath = inp.os_path.clone()
+    let st: std.sys.Stat = match stat_input(inp.path, os_path) {
+        .Some(s) => s,
+        .None => return FileOutcome.Failed,
+    }
+    opts.file_size = .Some(st.len)
+    let map_res: Option<std.ReadMap> = map_regular(os_path, st)
+    match move map_res {
+        .Some(m) => {
+            let mapped: std.ReadMap = move m
+            let data: [u8] = mapped.view_of()
+            let outcome: FileOutcome = render_loaded(data, display_name, mut opts, inp, forced_lang, cfg, sgr, mut out, mut scratch, mut spans, mut ls)
+            close_map(move mapped)
+            return outcome
+        },
+        .None => (),
+    }
+    let raw_fd: i32 = match open_input_fd(inp.path, os_path, mut ls, wait_mode) {
+        .Opened { raw_fd: r } => r,
+        .PagerExited => return FileOutcome.PagerExited,
+        .Failed => return FileOutcome.Failed,
+    }
+    let is_tty_fd: bool = (ls.want_pager || (ls.sink.target is OutTarget.Pager)) && std.sys.Stdio.is_tty(raw_fd)
+    if is_tty_fd { lazy_sink_disable_pager(mut ls) }
+    in_buf.clear()
+    if (st.kind is std.sys.FileKind.File) && !is_tty_fd && st.len > 0u64 && st.len < std.u64.MAX - READ_HEADROOM {
+        in_buf.reserve(st.len + READ_HEADROOM)
+    }
+    let read_outcome: Option<FileOutcome> = loop {
+        match read_fd_step(inp.path, false, raw_fd, mut in_buf, mut raw_tmp, mut ls, wait_mode) {
+            .Bytes => (),
+            .Eof => break .None,
+            .PagerExited => break .Some(FileOutcome.PagerExited),
+            .Failed => break .Some(FileOutcome.Failed),
+        }
+    }
+    std.sys.close_quiet(std.os.from_raw(raw_fd))
+    if read_outcome is .Some(early) { return early }
+    render_loaded(in_buf.view_of(), display_name, mut opts, inp, forced_lang, cfg, sgr, mut out, mut scratch, mut spans, mut ls)
+}
+
+/// Releases a read-only mapping once its bytes have been rendered; a failed unmap changes no output.
+priv fn close_map(move mapped: std.ReadMap) needs { std.os.Libc } {
+    let _ok: bool = try {
+        std.ReadMap.close(move mapped)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+/// Detects the language, folds `git diff` changes into the gutter (or into `--diff` ranges), and
+/// renders the bytes already in hand.
+priv fn render_loaded(data: [u8], display_name: str, mut opts: RenderOpts, inp: InputSpec, forced_lang: Option<Lang>, cfg: Config, sgr: ThemeSgr, mut out: std.bytes.Bytes, mut scratch: std.bytes.Bytes, mut spans: Vec<TokenSpan>, mut ls: LazySink) -> FileOutcome
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.ProcSys, PagerSigSym, std.os.Libc } {
+    opts.lang = match forced_lang {
+        .Some(l) => l,
+        .None => match detect_lang_by_name(display_name) {
+            .Some(l) => l,
+            .None => {
+                let eol: u64 = std.bytes.find_byte(data, 0u64, data.len(), '\n')
+                detect_lang(display_name, if eol < data.len() { data[0..eol] } else { data })
+            }
+        },
+    }
+    let want_changes: bool = !inp.is_stdin && ((opts.deco_enabled && opts.style.changes) || opts.diff_only)
+    if want_changes && sink_pager_exited(ls.sink) { return FileOutcome.PagerExited }
+    let changes: Vec<ChangeKind> = if want_changes {
+        match (try inp.os_path.to_str()).ok() {
+            .Some(utf8_path) => compute_git_changes(utf8_path),
+            .None => [],
+        }
+    } else {
+        []
+    }
+    if ls.want_pager && !ls.opened {
+        let probe: OutSink = sink_probe()
+        let probe_res: Result<bool, SinkErr> = try {
+            render_bytes(data, display_name, opts, sgr, cfg.ranges.view_of(), cfg.highlight_lines.view_of(), changes.view_of(), mut out, mut scratch, mut spans, mut probe)?
+        }
+        let buffered: std.bytes.Bytes = sink_into_probe(move probe)
+        match probe_res {
+            .Ok(_) => {
+                if buffered.len() == 0u64 { return FileOutcome.Done }
+                lazy_sink_ensure(mut ls)
+                return try {
+                    sink_write(mut ls.sink, buffered.view_of())?
+                    FileOutcome.Printed
+                } catch {
+                    SinkErr.BrokenPipe => FileOutcome.BrokenPipe,
+                    SinkErr.Io | SinkErr.ProbeOverflow => {
+                        report_error("cannot write the output")
+                        FileOutcome.SinkFailed
+                    },
+                }
+            },
+            .Err(SinkErr.ProbeOverflow) => {
+                out.clear()
+                spans.clear()
+                lazy_sink_ensure(mut ls)
+            },
+            .Err(SinkErr.BrokenPipe) => return FileOutcome.BrokenPipe,
+            .Err(SinkErr.Io) => {
+                report_error("cannot write the output")
+                return FileOutcome.SinkFailed
+            },
+        }
+    }
+    try {
+        let printed = render_bytes(data, display_name, opts, sgr, cfg.ranges.view_of(), cfg.highlight_lines.view_of(), changes.view_of(), mut out, mut scratch, mut spans, mut ls.sink)?
+        if printed { FileOutcome.Printed } else { FileOutcome.Done }
+    } catch {
+        SinkErr.BrokenPipe => FileOutcome.BrokenPipe,
+        SinkErr.Io | SinkErr.ProbeOverflow => {
+            report_error("cannot write the output")
+            FileOutcome.SinkFailed
+        },
+    }
+}
+
+/// `--diff`'s effective ranges: each changed line widened by `context` on both sides and merged
+/// with any range it touches, clamped to the file's `lines`.
+pub fn diff_ranges(changes: [ChangeKind], context: u64, lines: u64) -> Vec<LineRange> {
+    let ranges: Vec<LineRange> = []
+    if lines == 0u64 { return ranges }
+    let n: u64 = changes.len()
+    let start: u64 = 0u64
+    let end: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if changes[i] is ChangeKind.None {
+            i += 1u64
+        } else {
+            // The change table is 1-based: `changes[line]` is the kind of 1-based line `line`.
+            let line: u64 = i
+            i += 1u64
+            if line <= lines {
+                let lo: u64 = if line > context { line - context } else { 1u64 }
+                let hi: u64 = if context > lines - line { lines } else { line + context }
+                if start == 0u64 {
+                    start = lo
+                    end = hi
+                } else if end == std.u64.MAX || lo <= end + 1u64 {
+                    if hi > end { end = hi }
+                } else {
+                    ranges.push(LineRange { start: start, end: clamp_line(end, lines) })
+                    start = lo
+                    end = hi
+                }
+            }
+        }
+    }
+    if start > 0u64 {
+        ranges.push(LineRange { start: start, end: clamp_line(end, lines) })
+    }
+    ranges
+}
+
+priv fn clamp_line(n: u64, lines: u64) -> u64 {
+    if n > lines { lines } else { n }
+}

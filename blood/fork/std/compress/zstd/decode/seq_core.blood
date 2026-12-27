@@ -1,0 +1,856 @@
+/// Sequence offset resolution, match copying, checked tail loop, and block driver.
+namespace std.compress.zstd
+
+@derive(Copy)
+priv struct SeqResult { priv cursor: u64, priv pos: u64, priv r0: u64, priv r1: u64, priv r2: u64 }
+@derive(Copy)
+priv struct SeqCtx {
+    priv block_start: u64
+    priv block_limit: u64
+    priv frame_start: u64
+    priv window: u64
+    priv wrap_end: u64
+    priv lit_len: u64
+    priv limit: u64
+    priv alloc_cap: u64
+    priv dict: [u8]
+    priv dict_len: u64
+    priv frame_before: u64
+}
+
+/// Pure `cmov` branchless RFC 8878 §3.1.1.5 repeat-offset resolver (zero `jcc` jumps).
+/// Returns `0` only on the corrupt `off_value == 3 && ll == 0 && r0 == 1` edge case, which
+/// the caller catches in its single `(distance - 1) >= max_d` bound check.
+@inline
+@overflow(wrap)
+priv fn resolve_offset_branchless(off_value: u64, ll: u64, mut r0: u64, mut r1: u64, mut r2: u64) -> u64 {
+    let is_rep: bool = off_value <= 3u64
+    let ll_z: u64 = if ll == 0u64 { 1u64 } else { 0u64 }
+    let raw_c: u64 = off_value + ll_z
+    let code: u64 = if is_rep { raw_c } else { 5u64 }
+    let r0_m1: u64 = r0 - 1u64
+    let exp_d: u64 = off_value - 3u64
+    let d12: u64 = if code == 1u64 { r0 } else { r1 }
+    let d34: u64 = if code == 3u64 { r2 } else { r0_m1 }
+    let le2: bool = code <= 2u64
+    let rep_d: u64 = if le2 { d12 } else { d34 }
+    let distance: u64 = if is_rep { rep_d } else { exp_d }
+    let nr2: u64 = if le2 { r2 } else { r1 }
+    let nr1: u64 = if code == 1u64 { r1 } else { r0 }
+    r2 = nr2
+    r1 = nr1
+    r0 = distance
+    distance
+}
+
+@inline
+@overflow(wrap)
+priv fn resolve_rep_cmov(off_value: u64, ll: u64, mut r0: u64, mut r1: u64, mut r2: u64) -> u64 {
+    let ll_z: u64 = if ll == 0u64 { 1u64 } else { 0u64 }
+    let code: u64 = off_value + ll_z
+    let r0_m1: u64 = r0 - 1u64
+    let d12: u64 = if code == 1u64 { r0 } else if code == 2u64 { r1 } else { 0u64 }
+    let d34: u64 = if code == 3u64 { r2 } else { r0_m1 }
+    let le2: bool = code <= 2u64
+    let distance: u64 = if le2 { d12 } else { d34 }
+    let nr2: u64 = if le2 { r2 } else { r1 }
+    let nr1: u64 = if code == 1u64 { r1 } else { r0 }
+    r2 = nr2
+    r1 = nr1
+    r0 = distance
+    distance
+}
+
+@inline
+@overflow(wrap)
+priv fn copy_within_bytes(mut dst: [u8], pos: u64, from: u64, len: u64) {
+    if pos > dst.len() || len > dst.len() - pos || from > dst.len() || len > dst.len() - from { return }
+    let k: u64 = 0
+    if pos > from && pos - from >= 8 && len >= 8 {
+        let lim = len - 8
+        while k <= lim {
+            let word = std.bytes.load_u64_le(dst, from + k)
+            std.bytes.store_u64_le_slice(mut dst, pos + k, word)
+            k += 8
+        }
+    }
+    while k < len {
+        dst[pos + k] = dst[from + k]
+        k += 1
+    }
+}
+
+/// Validates and executes a single sequence on the cold path (tail of stream, ring wrap edge, or buffer growth).
+@overflow(wrap)
+priv fn exec_seq_checked(
+    lits: [u8], ll: u64, ml: u64, off_value: u64, ctx: SeqCtx, exact_cap: bool,
+    cursor0: u64, pos0: u64, r0_in: u64, r1_in: u64, r2_in: u64,
+    mut out: buf<u8>,
+) -> SeqResult fails { Error } {
+    let cursor: u64 = cursor0; let pos: u64 = pos0
+    let r0: u64 = r0_in; let r1: u64 = r1_in; let r2: u64 = r2_in
+    let seq_out: u64 = ll + ml
+    if seq_out > ctx.block_limit - (pos - ctx.block_start) { fail Error.Corrupt }
+    if ll > ctx.lit_len - cursor || cursor + ll > lits.len { fail Error.Corrupt }
+    if ll > ctx.limit - pos { fail Error.OutputTooLarge }
+    let distance: u64 = resolve_offset_branchless(off_value, ll, mut r0, mut r1, mut r2)
+    let match_pos: u64 = pos + ll
+    if distance == 0u64 { fail Error.Corrupt }
+    let frame_pos: u64 = ctx.frame_before + (match_pos - ctx.block_start)
+    if distance > frame_pos {
+        // Zstandard format 0.4.6 clarifies RFC 8878 §5: dictionary offsets may exceed
+        // Window_Size, but the dictionary expires as soon as output reaches Window_Size.
+        if ctx.dict_len == 0u64 || frame_pos >= ctx.window { fail Error.Corrupt }
+        let dict_cross: u64 = distance - frame_pos
+        if dict_cross > ctx.dict_len { fail Error.Corrupt }
+        if ml > ctx.limit - match_pos { fail Error.OutputTooLarge }
+        if seq_out > out.len() - pos { ensure_out(mut out, pos, seq_out, ctx.limit, ctx.alloc_cap, exact_cap)? }
+        if ll > 0u64 {
+            out.copy_from_slice(pos, lits, cursor, ll)
+            cursor = cursor + ll; pos = match_pos
+        }
+        let from_dict: u64 = min_u64(ml, dict_cross)
+        if from_dict > 0u64 {
+            let src_off: u64 = ctx.dict_len - dict_cross
+            out.copy_from_slice(match_pos, ctx.dict, src_off, from_dict)
+        }
+        if ml > from_dict {
+            copy_match_overlap(mut out, match_pos + from_dict, distance, ml - from_dict)
+        }
+        return SeqResult { cursor: cursor, pos: match_pos + ml, r0: r0, r1: r1, r2: r2 }
+    }
+    if distance > ctx.window { fail Error.Corrupt }
+    let is_wrapped: bool = distance > match_pos - ctx.frame_start
+    if is_wrapped && (ctx.wrap_end == 0u64 || ctx.wrap_end <= ctx.window) { fail Error.Corrupt }
+    if ml > ctx.limit - match_pos { fail Error.OutputTooLarge }
+    if seq_out > out.len() - pos { ensure_out(mut out, pos, seq_out, ctx.limit, ctx.alloc_cap, exact_cap)? }
+    if !is_wrapped {
+        if ctx.wrap_end == 0u64 && ll <= 16u64 && ml <= 32u64 && distance >= 32u64
+            && out.len() >= match_pos && out.len() - match_pos >= 32u64
+            && lits.len() >= cursor && lits.len() - cursor >= 16u64 {
+            let dst: [u8] = out.slice_u8_mut(0u64, match_pos + 32u64)
+            let s0: u64 = match_pos - distance
+            if dst.len() >= 32u64 && pos <= dst.len() - 16u64 && match_pos <= dst.len() - 32u64 && s0 <= dst.len() - 32u64 {
+                std.simd.u8x16.store(std.simd.u8x16.load(lits, cursor), mut dst, pos)
+                std.simd.u8x32.store(std.simd.u8x32.load(dst, s0), mut dst, match_pos)
+            }
+            cursor = cursor + ll; pos = match_pos
+        } else if ll <= 32u64 && ml <= 32u64 && distance >= ml {
+            let dst: [u8] = out.slice_u8_mut(0u64, pos + seq_out)
+            if ll > 0u64 { copy_slice_bytes(mut dst, pos, lits, cursor, ll) }
+            if ml > 0u64 { copy_within_bytes(mut dst, match_pos, match_pos - distance, ml) }
+            cursor = cursor + ll; pos = match_pos
+        } else {
+            if ll > 0u64 {
+                if ll <= 32u64 { let dst: [u8] = out.slice_u8_mut(0u64, match_pos); copy_slice_bytes(mut dst, pos, lits, cursor, ll) }
+                else { out.copy_from_slice(pos, lits, cursor, ll) }
+                cursor = cursor + ll; pos = match_pos
+            }
+            if distance >= ml {
+                if ml <= 32u64 { let dst: [u8] = out.slice_u8_mut(0u64, pos + ml); copy_within_bytes(mut dst, pos, pos - distance, ml) }
+                else { out.copy_within(pos, pos - distance, ml) }
+            } else { copy_match_overlap(mut out, pos, distance, ml) }
+        }
+    } else {
+        if ll > 0u64 { out.copy_from_slice(pos, lits, cursor, ll); cursor = cursor + ll; pos = match_pos }
+        let s0_wrap: u64 = ctx.wrap_end + pos - distance
+        let tail_avail: u64 = ctx.wrap_end - s0_wrap
+        if ml <= tail_avail {
+            out.copy_within(pos, s0_wrap, ml)
+        } else {
+            out.copy_within(pos, s0_wrap, tail_avail)
+            let rem: u64 = ml - tail_avail
+            let dst_rem: u64 = pos + tail_avail
+            if distance >= ml {
+                out.copy_within(dst_rem, 0u64, rem)
+            } else {
+                let s: [u8] = out.slice_u8_mut(0u64, dst_rem + rem)
+                for k in 0u64..rem {
+                    s[dst_rem + k] = s[k]
+                }
+            }
+        }
+    }
+    SeqResult { cursor: cursor, pos: pos + ml, r0: r0, r1: r1, r2: r2 }
+}
+
+@derive(Copy)
+priv struct FastRunState {
+    priv i: u64
+    priv ls: u64
+    priv os: u64
+    priv ms: u64
+    priv ptr: u64
+    priv bc: u64
+    priv cursor: u64
+    priv pos: u64
+    priv r0: u64
+    priv r1: u64
+    priv r2: u64
+}
+
+/// Out-of-line helper for the `<= 60` per-60-MiB-file sequences whose match straddles `wrap_end`,
+/// keeping the 4 vectorized/scalar straddle loops completely out of `run_seqs_fast`'s register allocator.
+@overflow(wrap)
+priv fn run_seq_straddle_one(
+    stream: [u8], lits: [u8], tables: [u64],
+    count: u64, ctx: SeqCtx, exact_cap: bool,
+    mut st: FastRunState, mut out: buf<u8>,
+) -> bool fails { Error } {
+    if st.i >= count - 1u64 || tables.len < SEQ_TABLES_LEN || stream.len < 8u64 || st.ptr > stream.len - 8u64 {
+        return false
+    }
+    let br: RevBits = RevBits { bits: std.bytes.load_u64_le(stream, st.ptr), ptr: st.ptr, bc: st.bc }
+    let le: u64 = tables[st.ls & 511u64]
+    let oe: u64 = tables[SEQ_OF_OFF + (st.os & 255u64)]
+    let me: u64 = tables[SEQ_ML_OFF + (st.ms & 511u64)]
+    let o_eb: u64 = (oe >> 32u64) & 31u64
+    let off_value: u64 = (oe & 0xffff_ffffu64) + (if o_eb >= 2u64 { 3u64 } else { 0u64 }) + rev_read_checked(stream, mut br, o_eb)?
+    let ml: u64 = (me & 0xffff_ffffu64) + rev_read_checked(stream, mut br, (me >> 32u64) & 31u64)?
+    let ll: u64 = (le & 0xffff_ffffu64) + rev_read_checked(stream, mut br, (le >> 32u64) & 31u64)?
+    let sr: SeqResult = exec_seq_checked(
+        lits, ll, ml, off_value, ctx, exact_cap, st.cursor, st.pos, st.r0, st.r1, st.r2, mut out,
+    )?
+    st.cursor = sr.cursor; st.pos = sr.pos
+    st.r0 = sr.r0; st.r1 = sr.r1; st.r2 = sr.r2
+    st.ls = ((le >> 48u64) & 511u64) + rev_read_checked(stream, mut br, (le >> 40u64) & 15u64)?
+    st.ms = ((me >> 48u64) & 511u64) + rev_read_checked(stream, mut br, (me >> 40u64) & 15u64)?
+    st.os = ((oe >> 48u64) & 255u64) + rev_read_checked(stream, mut br, (oe >> 40u64) & 15u64)?
+    st.ptr = br.ptr; st.bc = br.bc
+    st.i = st.i + 1u64
+    true
+}
+
+/// The first vector may write past the literals into the match's slot.
+/// Reborrowing `dst[0..dlen]` in the fast loops keeps the checked slice
+/// length visible through the inline copies.
+@inline
+@overflow(wrap)
+priv fn copy_fast_literals(lits: [u8], cursor: u64, ll: u64, mut dst: [u8], pos: u64)
+    requires lits.len() >= 47 && cursor <= lits.len() - 47 &&
+             dst.len() >= 16 && pos <= dst.len() - 16 {
+    let llim = lits.len() - 47
+    let dcap16 = dst.len() - 16
+    std.simd.u8x16.store(std.simd.u8x16.load(lits, cursor), mut dst, pos)
+    let lc: u64 = 16
+    while lc < ll {
+        let clc = cursor + lc
+        let plc = pos + lc
+        if clc > llim || plc > dcap16 { break }
+        std.simd.u8x16.store(std.simd.u8x16.load(lits, clc), mut dst, plc)
+        lc += 16
+    }
+}
+
+/// At distances 1..15 the first vector repeats the match seed.
+/// The short path unrolls at most three stores; longer matches advance in a loop.
+@inline
+priv fn repeat_match_seed(seed: simd<u8, 16>, row: u64) -> simd<u8, 16> {
+    std.simd.u8x16.swizzle(seed, std.simd.u8x16.load(OVERLAP_IDX0, row))
+}
+
+/// No length extra bits: ML <= 34. Both positions have 48 bytes of slack.
+@inline
+@overflow(wrap)
+priv fn copy_short_match(mut dst: [u8], match_pos: u64, s0: u64, distance: u64, ml: u64)
+    requires dst.len() >= 48 && match_pos <= dst.len() - 48 && s0 <= dst.len() - 48 {
+    if distance >= 32u64 {
+        std.simd.u8x32.store(std.simd.u8x32.load(dst, s0), mut dst, match_pos)
+        if ml > 32u64 {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, s0 + 32u64), mut dst, match_pos + 32u64)
+        }
+    } else if distance >= 16u64 {
+        std.simd.u8x16.store(std.simd.u8x16.load(dst, s0), mut dst, match_pos)
+        std.simd.u8x16.store(std.simd.u8x16.load(dst, s0 + 16u64), mut dst, match_pos + 16u64)
+        if ml > 32u64 {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, s0 + 32u64), mut dst, match_pos + 32u64)
+        }
+    } else {
+        let row = (distance & 15) << 4
+        let v0 = repeat_match_seed(std.simd.u8x16.load(dst, s0), row)
+        std.simd.u8x16.store(v0, mut dst, match_pos)
+        if ml > 16u64 {
+            let step: simd<u8, 16> = std.simd.u8x16.load(OVERLAP_STEP16, row)
+            let v1: simd<u8, 16> = std.simd.u8x16.swizzle(v0, step)
+            std.simd.u8x16.store(v1, mut dst, match_pos + 16u64)
+            if ml > 32u64 {
+                let v2: simd<u8, 16> = std.simd.u8x16.swizzle(v1, step)
+                std.simd.u8x16.store(v2, mut dst, match_pos + 32u64)
+            }
+        }
+    }
+}
+
+/// The general path can extend a match past the first 64 bytes. A 16-byte
+/// stride keeps each load behind the preceding store for distances 16..31.
+@inline
+@overflow(wrap)
+priv fn copy_variable_match(mut dst: [u8], match_pos: u64, s0: u64, distance: u64, ml: u64)
+    requires dst.len() >= 64 && match_pos <= dst.len() - 64 && s0 <= dst.len() - 64 {
+    let dcap16 = dst.len() - 16
+    let dcap32 = dst.len() - 32
+    if distance >= 16u64 {
+        std.simd.u8x16.store(std.simd.u8x16.load(dst, s0), mut dst, match_pos)
+        std.simd.u8x16.store(std.simd.u8x16.load(dst, s0 + 16u64), mut dst, match_pos + 16u64)
+        if ml > 32u64 {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, s0 + 32u64), mut dst, match_pos + 32u64)
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, s0 + 48u64), mut dst, match_pos + 48u64)
+            if ml > 64u64 {
+                let mc: u64 = 64u64
+                while mc < ml {
+                    let sm0: u64 = s0 + mc
+                    let dm0: u64 = match_pos + mc
+                    if sm0 > dcap32 || dm0 > dcap32 { break }
+                    std.simd.u8x16.store(std.simd.u8x16.load(dst, sm0), mut dst, dm0)
+                    std.simd.u8x16.store(std.simd.u8x16.load(dst, sm0 + 16u64), mut dst, dm0 + 16u64)
+                    mc = mc + 32u64
+                }
+            }
+        }
+    } else {
+        let row = (distance & 15) << 4
+        let v = repeat_match_seed(std.simd.u8x16.load(dst, s0), row)
+        std.simd.u8x16.store(v, mut dst, match_pos)
+        if ml > 16u64 {
+            let step: simd<u8, 16> = std.simd.u8x16.load(OVERLAP_STEP16, row)
+            let mc: u64 = 16u64
+            while mc < ml {
+                let dmc: u64 = match_pos + mc
+                if dmc > dcap16 { break }
+                v = std.simd.u8x16.swizzle(v, step)
+                std.simd.u8x16.store(v, mut dst, dmc)
+                mc = mc + 16u64
+            }
+        }
+    }
+}
+
+/// Find the contiguous match source before committing the sequence. Dictionary
+/// references and matches crossing the ring boundary need the checked path.
+@inline
+@overflow(wrap)
+priv fn match_source(
+    ctx: SeqCtx, dict_active: bool, match_pos: u64, distance: u64, ml: u64,
+) -> Option<u64> fails { Error } {
+    if distance == 0 { fail .Corrupt }
+    let contiguous = match_pos - ctx.frame_start
+    if distance <= ctx.window && distance <= contiguous { return .Some(match_pos - distance) }
+    if dict_active { return .None }
+    if distance > ctx.window || ctx.wrap_end <= ctx.window { fail .Corrupt }
+    let src = ctx.wrap_end + contiguous - distance
+    if ml > ctx.wrap_end - src { return .None }
+    .Some(src)
+}
+
+/// Consume FSE state transitions in LL, ML, OF order after the extra bits.
+/// Mask off bit 63, which marks entries that need the slow path.
+@inline
+@overflow(wrap)
+priv fn advance_seq_states(
+    le: u64, me: u64, oe: u64, bits: u64, consumed: u64,
+    mut ls: u64, mut ms: u64, mut os: u64,
+) -> u64 {
+    let l_nb = (le >> 40) & 15
+    let m_nb = (me >> 40) & 15
+    let o_nb = (oe >> 40) & 15
+    let bc4 = consumed + l_nb
+    let bc5 = bc4 + m_nb
+    let bc6 = bc5 + o_nb
+    ls = ((le >> 48) & 511) + ((bits >> ((64 - bc4) & 63)) & ((1u64 << l_nb) - 1))
+    ms = ((me >> 48) & 511) + ((bits >> ((64 - bc5) & 63)) & ((1u64 << m_nb) - 1))
+    os = ((oe >> 48) & 255) + ((bits >> ((64 - bc6) & 63)) & ((1u64 << o_nb) - 1))
+    bc6
+}
+
+/// Out-of-line literal copy for `ll > 64` inside the non-wrapping long branch.
+@cold
+@overflow(wrap)
+priv fn copy_lits_cold(lits: [u8], cursor: u64, ll: u64, mut dst: [u8], pos: u64) {
+    let llen: u64 = lits.len
+    let dlen: u64 = dst.len
+    if llen < 47u64 || cursor > llen - 47u64 || dlen < 32u64 || pos > dlen - 32u64 { return }
+    let llim32: u64 = llen - 47u64
+    let dcap32: u64 = dlen - 32u64
+    let dcap16: u64 = dlen - 16u64
+    let lc: u64 = 0u64
+    while lc < ll {
+        let clc: u64 = cursor + lc
+        let plc: u64 = pos + lc
+        if clc > llim32 || plc > dcap32 { break }
+        std.simd.u8x32.store(std.simd.u8x32.load(lits, clc), mut dst, plc)
+        lc = lc + 32u64
+    }
+    while lc < ll {
+        let clc: u64 = cursor + lc
+        let plc: u64 = pos + lc
+        if clc > llen - 16u64 || plc > dcap16 { break }
+        std.simd.u8x16.store(std.simd.u8x16.load(lits, clc), mut dst, plc)
+        lc = lc + 16u64
+    }
+}
+/// Out-of-line match copy for `ml > 64` or `distance < 16` inside the non-wrapping long branch.
+/// Preconditions (enforced as no-op returns for standalone callers): `dst.len >= 128`,
+/// `s0 < match_pos`, `match_pos - s0 == distance`, and `end_d = match_pos + ml <= dst.len - 16`.
+@cold
+@overflow(wrap)
+priv fn copy_match_cold(mut dst: [u8], match_pos: u64, s0: u64, distance: u64, ml: u64) {
+    let dlen: u64 = dst.len
+    if dlen < 128u64 || match_pos > dlen - 64u64 || s0 >= match_pos || distance == 0u64
+        || match_pos - s0 != distance || ml == 0u64 { return }
+    let dcap128: u64 = dlen - 128u64
+    let dcap64: u64 = dlen - 64u64
+    let dcap32: u64 = dlen - 32u64
+    let dcap16: u64 = dlen - 16u64
+    let sm: u64 = s0
+    let dm: u64 = match_pos
+    let end_d: u64 = match_pos + ml
+    if end_d < match_pos || end_d > dlen - 16u64 { return }
+    if distance >= 128u64 {
+        while dm < end_d && dm <= dcap128 && sm <= dcap128 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(dst, sm)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(dst, sm + 32u64)
+            let v2: simd<u8, 32> = std.simd.u8x32.load(dst, sm + 64u64)
+            let v3: simd<u8, 32> = std.simd.u8x32.load(dst, sm + 96u64)
+            std.simd.u8x32.store(v0, mut dst, dm)
+            std.simd.u8x32.store(v1, mut dst, dm + 32u64)
+            std.simd.u8x32.store(v2, mut dst, dm + 64u64)
+            std.simd.u8x32.store(v3, mut dst, dm + 96u64)
+            sm = sm + 128u64
+            dm = dm + 128u64
+        }
+        while dm < end_d && dm <= dcap32 && sm <= dcap32 {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, sm), mut dst, dm)
+            sm = sm + 32u64
+            dm = dm + 32u64
+        }
+        if dm < end_d && dm <= dcap16 && sm <= dcap16 {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, sm), mut dst, dm)
+        }
+    } else if distance >= 64u64 {
+        while dm < end_d && dm <= dcap64 && sm <= dcap64 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(dst, sm)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(dst, sm + 32u64)
+            std.simd.u8x32.store(v0, mut dst, dm)
+            std.simd.u8x32.store(v1, mut dst, dm + 32u64)
+            sm = sm + 64u64
+            dm = dm + 64u64
+        }
+        while dm < end_d && dm <= dcap32 && sm <= dcap32 {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, sm), mut dst, dm)
+            sm = sm + 32u64
+            dm = dm + 32u64
+        }
+        if dm < end_d && dm <= dcap16 && sm <= dcap16 {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, sm), mut dst, dm)
+        }
+    } else if distance >= 32u64 {
+        while dm < end_d && dm <= dcap32 && sm <= dcap32 {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, sm), mut dst, dm)
+            sm = sm + 32u64
+            dm = dm + 32u64
+        }
+        if dm < end_d && dm <= dcap16 && sm <= dcap16 {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, sm), mut dst, dm)
+        }
+    } else if distance >= 16u64 {
+        while dm < end_d && dm <= dcap16 && sm <= dcap16 {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, sm), mut dst, dm)
+            sm = sm + 16u64
+            dm = dm + 16u64
+        }
+    } else if distance == 1u64 {
+        let v32: simd<u8, 32> = std.simd.u8x32.splat(dst[s0])
+        while dm < end_d && dm <= dcap32 {
+            std.simd.u8x32.store(v32, mut dst, dm)
+            dm = dm + 32u64
+        }
+        if dm < end_d && dm <= dcap16 {
+            std.simd.u8x16.store(std.simd.u8x16.splat(dst[s0]), mut dst, dm)
+        }
+    } else {
+        let row: u64 = (distance & 15u64) << 4u64
+        let v: simd<u8, 16> = std.simd.u8x16.swizzle(std.simd.u8x16.load(dst, s0), std.simd.u8x16.load(OVERLAP_IDX0, row))
+        std.simd.u8x16.store(v, mut dst, dm)
+        dm = dm + 16u64
+        if dm < end_d {
+            if distance == 2u64 || distance == 4u64 || distance == 8u64 {
+                while dm < end_d && dm <= dcap32 {
+                    std.simd.u8x16.store(v, mut dst, dm)
+                    std.simd.u8x16.store(v, mut dst, dm + 16u64)
+                    dm = dm + 32u64
+                }
+                if dm < end_d && dm <= dcap16 { std.simd.u8x16.store(v, mut dst, dm) }
+            } else {
+                let step: simd<u8, 16> = std.simd.u8x16.load(OVERLAP_STEP16, row)
+                while dm < end_d && dm <= dcap16 {
+                    v = std.simd.u8x16.swizzle(v, step)
+                    std.simd.u8x16.store(v, mut dst, dm)
+                    dm = dm + 16u64
+                }
+            }
+        }
+    }
+}
+
+/// Out-of-range `FastRunState.bc` sentinel (`> 64`) used by `run_seqs_nowrap_past` to report
+/// `Error.Corrupt` without dedicating a return register across the hot inner loop.
+priv const SEQ_CORRUPT_BC: u64 = 255u64
+
+/// Checked tail sequence loop (final sequence, short streams, and sequences within 48 B of block end).
+@overflow(wrap)
+priv fn run_seqs_tail(
+    stream: [u8], lits: [u8],
+    tables: [u64],
+    i0: u64, count: u64, ctx: SeqCtx, exact_cap: bool,
+    ls0: u64, os0: u64, ms0: u64, r0_in: u64, r1_in: u64, r2_in: u64,
+    br0: RevBits, cursor0: u64, pos0: u64,
+    mut out: buf<u8>,
+) -> SeqResult fails { Error } {
+    if tables.len() < SEQ_TABLES_LEN { fail Error.Corrupt }
+    let i: u64 = i0
+    let ls: u64 = ls0; let os: u64 = os0; let ms: u64 = ms0
+    let r0: u64 = r0_in; let r1: u64 = r1_in; let r2: u64 = r2_in
+    let br: RevBits = br0
+    let cursor: u64 = cursor0; let pos: u64 = pos0
+    let slen: u64 = stream.len()
+    let llen: u64 = lits.len()
+    let can_fast: bool = ctx.wrap_end == 0u64 && ctx.dict_len == 0u64
+        && pos >= ctx.block_start && pos >= ctx.frame_start
+        && ctx.frame_before + (pos - ctx.block_start) == pos - ctx.frame_start
+        && slen >= 8u64 && llen >= ctx.lit_len && llen - ctx.lit_len >= 16u64
+    while i < count {
+        if can_fast && br.bc <= 64u64 && slen >= 8u64 && llen >= 16u64 {
+            let out_len_cur: u64 = out.len()
+            if out_len_cur >= 48u64 && pos <= ctx.limit && pos >= ctx.block_start && pos - ctx.block_start <= ctx.block_limit {
+                let room_b: u64 = ctx.block_limit - (pos - ctx.block_start)
+                let room_l: u64 = ctx.limit - pos
+                let max_room: u64 = if room_b < room_l { room_b } else { room_l }
+                if pos <= out_len_cur - 48u64 && max_room <= out_len_cur - 48u64 - pos {
+                    let slim: u64 = slen - 8u64
+                    let lcap16: u64 = llen - 16u64
+                    let max_pos: u64 = pos + max_room
+                    let fstart: u64 = ctx.frame_start
+                    let win: u64 = ctx.window
+                    let lit_lim: u64 = ctx.lit_len
+                    let dst: [u8] = out.slice_u8_mut(0u64, out_len_cur)
+                    let dlen: u64 = dst.len()
+                    let dcap32: u64 = dlen - 32u64
+                    let dcap16: u64 = dlen - 16u64
+                    let bits: u64 = br.bits
+                    let ptr: u64 = br.ptr
+                    let bc: u64 = br.bc
+                    let last_i: u64 = count - 1u64
+                    while i < last_i {
+                        if ptr > 0u64 {
+                            let skip: u64 = bc >> 3u64
+                            if ptr >= skip {
+                                let np: u64 = ptr - skip
+                                if np > slim { break }
+                                ptr = np
+                                bc = bc & 7u64
+                                bits = std.bytes.load_u64_le(stream, ptr)
+                            } else {
+                                bc = bc - (ptr << 3u64)
+                                ptr = 0u64
+                                bits = std.bytes.load_u64_le(stream, 0u64)
+                            }
+                        }
+                        let le: u64 = tables[ls & 511u64]
+                        let me: u64 = tables[SEQ_ML_OFF + (ms & 511u64)]
+                        let oe: u64 = tables[SEQ_OF_OFF + (os & 255u64)]
+                        if (le | me).to_i64() < 0i64 { break }
+                        let o_eb: u64 = (oe >> 32u64) & 31u64
+                        let l_nb: u64 = (le >> 40u64) & 15u64
+                        let m_nb: u64 = (me >> 40u64) & 15u64
+                        let o_nb: u64 = (oe >> 40u64) & 15u64
+                        let bc1: u64 = bc + o_eb
+                        let bc6: u64 = bc1 + l_nb + m_nb + o_nb
+                        let ll: u64 = le & 15u64
+                        let ml: u64 = me & 63u64
+                        if bc6 > 64u64 || cursor > lit_lim || ll > lit_lim - cursor || ll + ml > max_pos - pos { break }
+                        let rb1: u64 = 64u64 - bc1
+                        let off_v: u64 = (oe & 0xffff_ffffu64) + ((bits >> (rb1 & 63u64)) & ((1u64 << o_eb) - 1u64))
+                        let match_pos: u64 = pos + ll
+                        let distance: u64 = if oe.to_i64() >= 0i64 {
+                            r2 = r1; r1 = r0; r0 = off_v; off_v
+                        } else if o_eb == 0u64 {
+                            if ll == 0u64 { let d: u64 = r1; r1 = r0; r0 = d; d } else { r0 }
+                        } else {
+                            let c: u64 = off_v + (if ll == 0u64 { 1u64 } else { 0u64 })
+                            let d: u64 = if c == 2u64 { r1 } else if c == 3u64 { r2 } else { r0 - 1u64 }
+                            if c >= 3u64 { r2 = r1 }
+                            r1 = r0; r0 = d
+                            d
+                        }
+                        let avail: u64 = match_pos - fstart
+                        let max_d: u64 = if avail < win { avail } else { win }
+                        if distance - 1u64 >= max_d { fail Error.Corrupt }
+                        let s0: u64 = match_pos - distance
+                        if cursor > lcap16 || pos > dcap16 || match_pos > dcap32 || s0 > dcap32 { fail Error.Corrupt }
+                        std.simd.u8x16.store(std.simd.u8x16.load(lits, cursor), mut dst, pos)
+                        if distance >= 32u64 {
+                            std.simd.u8x32.store(std.simd.u8x32.load(dst, s0), mut dst, match_pos)
+                        } else if distance >= 16u64 {
+                            std.simd.u8x16.store(std.simd.u8x16.load(dst, s0), mut dst, match_pos)
+                            std.simd.u8x16.store(std.simd.u8x16.load(dst, s0 + 16u64), mut dst, match_pos + 16u64)
+                        } else {
+                            let row: u64 = (distance & 15u64) << 4u64
+                            let v0: simd<u8, 16> = std.simd.u8x16.swizzle(std.simd.u8x16.load(dst, s0), std.simd.u8x16.load(OVERLAP_IDX0, row))
+                            std.simd.u8x16.store(v0, mut dst, match_pos)
+                            if ml > 16u64 {
+                                std.simd.u8x16.store(std.simd.u8x16.swizzle(v0, std.simd.u8x16.load(OVERLAP_STEP16, row)), mut dst, match_pos + 16u64)
+                            }
+                        }
+                        cursor = cursor + ll; pos = match_pos + ml
+                        bc = bc6
+                        i = i + 1u64
+                        let rb4: u64 = rb1 - l_nb
+                        let rb5: u64 = rb4 - m_nb
+                        let rb6: u64 = rb5 - o_nb
+                        ls = (le >> 48u64) + ((bits >> (rb4 & 63u64)) & ((1u64 << l_nb) - 1u64))
+                        ms = (me >> 48u64) + ((bits >> (rb5 & 63u64)) & ((1u64 << m_nb) - 1u64))
+                        os = (oe >> 48u64) + ((bits >> (rb6 & 63u64)) & ((1u64 << o_nb) - 1u64))
+                    }
+                    if i == last_i && ptr == 0u64 {
+                        let le: u64 = tables[ls & 511u64]
+                        let me: u64 = tables[SEQ_ML_OFF + (ms & 511u64)]
+                        let oe: u64 = tables[SEQ_OF_OFF + (os & 255u64)]
+                        if (le | me).to_i64() >= 0i64 {
+                            let o_eb: u64 = (oe >> 32u64) & 31u64
+                            let bc1: u64 = bc + o_eb
+                            let ll: u64 = le & 15u64
+                            let ml: u64 = me & 63u64
+                            if bc1 == 64u64 && cursor <= lit_lim && ll <= lit_lim - cursor && ll + ml <= max_pos - pos {
+                                let off_v: u64 = (oe & 0xffff_ffffu64) + (bits & ((1u64 << o_eb) - 1u64))
+                                let match_pos: u64 = pos + ll
+                                let distance: u64 = if oe.to_i64() >= 0i64 {
+                                    r2 = r1; r1 = r0; r0 = off_v; off_v
+                                } else if o_eb == 0u64 {
+                                    if ll == 0u64 { let d: u64 = r1; r1 = r0; r0 = d; d } else { r0 }
+                                } else {
+                                    let c: u64 = off_v + (if ll == 0u64 { 1u64 } else { 0u64 })
+                                    let d: u64 = if c == 2u64 { r1 } else if c == 3u64 { r2 } else { r0 - 1u64 }
+                                    if c >= 3u64 { r2 = r1 }
+                                    r1 = r0; r0 = d; d
+                                }
+                                let avail: u64 = match_pos - fstart
+                                let max_d: u64 = if avail < win { avail } else { win }
+                                if distance - 1u64 >= max_d { fail Error.Corrupt }
+                                let s0: u64 = match_pos - distance
+                                if cursor > lcap16 || pos > dcap16 || match_pos > dcap32 || s0 > dcap32 { fail Error.Corrupt }
+                                std.simd.u8x16.store(std.simd.u8x16.load(lits, cursor), mut dst, pos)
+                                if distance >= 32u64 {
+                                    std.simd.u8x32.store(std.simd.u8x32.load(dst, s0), mut dst, match_pos)
+                                } else if distance >= 16u64 {
+                                    std.simd.u8x16.store(std.simd.u8x16.load(dst, s0), mut dst, match_pos)
+                                    std.simd.u8x16.store(std.simd.u8x16.load(dst, s0 + 16u64), mut dst, match_pos + 16u64)
+                                } else {
+                                    let row: u64 = (distance & 15u64) << 4u64
+                                    let v0: simd<u8, 16> = std.simd.u8x16.swizzle(std.simd.u8x16.load(dst, s0), std.simd.u8x16.load(OVERLAP_IDX0, row))
+                                    std.simd.u8x16.store(v0, mut dst, match_pos)
+                                    if ml > 16u64 {
+                                        std.simd.u8x16.store(std.simd.u8x16.swizzle(v0, std.simd.u8x16.load(OVERLAP_STEP16, row)), mut dst, match_pos + 16u64)
+                                    }
+                                }
+                                return SeqResult { cursor: cursor + ll, pos: match_pos + ml, r0: r0, r1: r1, r2: r2 }
+                            }
+                        }
+                    }
+                    os = os & 255u64; br.bits = bits; br.ptr = ptr; br.bc = bc
+                    if i >= count { break }
+                }
+            }
+        } else if ctx.dict_len >= 32u64 && ctx.wrap_end == 0u64 && slen >= 8u64 && br.ptr <= slen - 8u64 {
+            let st: FastRunState = FastRunState {
+                i: i, ls: ls, os: os, ms: ms, ptr: br.ptr, bc: br.bc,
+                cursor: cursor, pos: pos, r0: r0, r1: r1, r2: r2,
+            }
+            run_seqs_tail_dict_fast(stream, lits, tables, count, ctx, mut st, mut out)?
+            if st.i != i || st.ptr != br.ptr || st.bc != br.bc {
+                i = st.i; ls = st.ls; os = st.os; ms = st.ms
+                cursor = st.cursor; pos = st.pos
+                r0 = st.r0; r1 = st.r1; r2 = st.r2
+                if st.ptr <= slen - 8u64 { br = RevBits { bits: std.bytes.load_u64_le(stream, st.ptr), ptr: st.ptr, bc: st.bc } }
+                if i >= count { break }
+            }
+        }
+        let le: u64 = tables[ls & 511u64]
+        let oe: u64 = tables[SEQ_OF_OFF + (os & 255u64)]
+        let me: u64 = tables[SEQ_ML_OFF + (ms & 511u64)]
+        let o_eb: u64 = (oe >> 32u64) & 31u64
+        let off_value: u64 = (oe & 0xffff_ffffu64) + (if o_eb >= 2u64 { 3u64 } else { 0u64 }) + rev_read_checked(stream, mut br, o_eb)?
+        let ml: u64 = (me & 0xffff_ffffu64) + rev_read_checked(stream, mut br, (me >> 32u64) & 31u64)?
+        let ll: u64 = (le & 0xffff_ffffu64) + rev_read_checked(stream, mut br, (le >> 32u64) & 31u64)?
+        let sr = exec_seq_checked(lits, ll, ml, off_value, ctx, exact_cap, cursor, pos, r0, r1, r2, mut out)?
+        cursor = sr.cursor; pos = sr.pos; r0 = sr.r0; r1 = sr.r1; r2 = sr.r2
+        i = i + 1u64
+        if i < count {
+            ls = ((le >> 48u64) & 511u64) + rev_read_checked(stream, mut br, (le >> 40u64) & 15u64)?
+            ms = ((me >> 48u64) & 511u64) + rev_read_checked(stream, mut br, (me >> 40u64) & 15u64)?
+            os = ((oe >> 48u64) & 255u64) + rev_read_checked(stream, mut br, (oe >> 40u64) & 15u64)?
+        }
+    }
+    if br.ptr != 0 || br.bc != 64u64 { fail Error.Corrupt }
+    SeqResult { cursor: cursor, pos: pos, r0: r0, r1: r1, r2: r2 }
+}
+
+@derive(Copy)
+priv struct CompressedBlockHdr {
+    priv lit_span: LitSpan
+    priv at: u64
+    priv count: u64
+    priv use_dict_seq: bool
+}
+
+/// Decodes a compressed block's literals into `frame.lits` (or returns a raw span) and updates
+/// sequence tables under `lit_limit`, without touching the decoded output buffer.
+@inline
+priv fn parse_compressed_block_hdr(
+    input: [u8], block_limit: u64, lit_limit: u64,
+    dict_huff: [u16], dict_seq: [u64],
+    mut frame: FrameState,
+) -> CompressedBlockHdr fails { Error } {
+    let at: u64 = 0
+    let lit_span: LitSpan = if (frame.dict_mask & 1u8) != 0u8 && input.len() > 0u64 && (input[0u64] & 3u8) == 3u8 {
+        literals_repeat_dict(input, mut at, block_limit, lit_limit, dict_huff, mut frame.huff, mut frame.lits, mut frame.dict_mask)?
+    } else {
+        if (frame.dict_mask & 1u8) != 0u8 && input.len() > 0u64 && (input[0u64] & 3u8) == 2u8 {
+            frame.dict_mask = frame.dict_mask & 14u8
+        }
+        literals(input, mut at, block_limit, lit_limit, mut frame.huff, mut frame.lits)?
+    }
+    let first: u64 = take(input, mut at, 1)?
+    let count: u64 = first
+    if first >= 128 && first < 255 {
+        count = ((first - 128) << 8) + take(input, mut at, 1)?
+    }
+    if first == 255 { count = take(input, mut at, 2)? + 0x7f00 }
+    let use_dict_seq: bool = false
+    if count > 0 {
+        let modes: u64 = take(input, mut at, 1)?
+        if (modes & 3) != 0 { fail Error.Corrupt }
+        let dm_seq: u8 = frame.dict_mask & 14u8
+        if dm_seq == 14u8 && modes == 252u64 {
+            if (frame.ll.state is SeqTableState.Empty) || (frame.of.state is SeqTableState.Empty) || (frame.ml.state is SeqTableState.Empty) {
+                fail Error.Corrupt
+            }
+            use_dict_seq = true
+        } else {
+            let ll_m: u64 = modes >> 6u64
+            let of_m: u64 = (modes >> 4u64) & 3u64
+            let ml_m: u64 = (modes >> 2u64) & 3u64
+            if dm_seq != 0u8 {
+                materialize_dict_seq_tables(
+                    ll_m, of_m, ml_m, frame.ll.log, frame.of.log, frame.ml.log,
+                    dict_seq, mut frame.seq_rows, mut frame.dict_mask,
+                )?
+            }
+            sequence_table(input, mut at, ll_m, 0u64, mut frame.ll, mut frame.seq_rows)?
+            sequence_table(input, mut at, of_m, 1u64, mut frame.of, mut frame.seq_rows)?
+            sequence_table(input, mut at, ml_m, 2u64, mut frame.ml, mut frame.seq_rows)?
+        }
+    }
+    CompressedBlockHdr { lit_span: lit_span, at: at, count: count, use_dict_seq: use_dict_seq }
+}
+
+/// Executes sequences and tail literals for a parsed compressed block using only `out[out_len..]`
+/// and `frame.r0`/`r1`/`r2` (plus idempotent padding in `frame.lits`).
+@inline
+priv fn run_compressed_block_body(
+    input: [u8], hdr: CompressedBlockHdr, block_limit: u64, limit: u64, alloc_cap: u64,
+    dict: [u8], dict_seq: [u64], frame_before: u64, exact_cap: bool,
+    mut frame: FrameState, mut out: buf<u8>, mut out_len: u64,
+) fails { Error } {
+    let block_start: u64 = out_len
+    let lit_span: LitSpan = hdr.lit_span
+    let at: u64 = hdr.at
+    let count: u64 = hdr.count
+    let use_dict_seq: bool = hdr.use_dict_seq
+    let cursor: u64 = 0
+    if count > 0 {
+        let stream: [u8] = input[at..input.len]
+        let br: RevBits = rev_init(stream)?
+        let ls: u64 = rev_read_checked(stream, mut br, frame.ll.log)?
+        let os: u64 = rev_read_checked(stream, mut br, frame.of.log)?
+        let ms: u64 = rev_read_checked(stream, mut br, frame.ml.log)?
+        let lits: [u8] = if lit_span.is_raw {
+            if lit_span.start + lit_span.len + 32u64 <= input.len {
+                input[lit_span.start..(lit_span.start + lit_span.len + 32u64)]
+            } else {
+                ensure_lits(mut frame.lits, lit_span.len)
+                if lit_span.len > 0u64 {
+                    frame.lits.copy_from_slice(0u64, input, lit_span.start, lit_span.len)
+                }
+                frame.lits.slice_u8(0, lit_span.len + 32u64)
+            }
+        } else {
+            ensure_lits(mut frame.lits, lit_span.len)
+            frame.lits.slice_u8(0, lit_span.len + 32u64)
+        }
+        let tables: [u64] = if use_dict_seq { dict_seq } else { frame.seq_rows.slice(0u64, frame.seq_rows.len()) }
+        if tables.len < SEQ_TABLES_LEN { fail Error.Corrupt }
+        let cap_lim: u64 = max_u64(if alloc_cap > limit { alloc_cap } else { limit }, frame.wrap_end)
+        let ctx: SeqCtx = SeqCtx {
+            block_start: block_start, block_limit: block_limit, frame_start: frame.start,
+            window: frame.window, wrap_end: frame.wrap_end, lit_len: lit_span.len,
+            limit: limit, alloc_cap: cap_lim,
+            dict: dict, dict_len: dict.len, frame_before: frame_before,
+        }
+        let i: u64 = 0u64
+        if stream.len() >= 16u64 && count > 1u64 && br.ptr >= 9u64 {
+            if count >= 16u64 && input.len >= 64u64 {
+                let block_room: u64 = min_u64(block_limit, limit - out_len)
+                if out.len() < max_u64(out_len + block_room, frame.wrap_end) + min_u64(OUT_SLACK, cap_lim) {
+                    ensure_out(mut out, out_len, block_room, limit, cap_lim, exact_cap)?
+                }
+            }
+            let st: FastRunState = FastRunState {
+                i: 0u64, ls: ls, os: os, ms: ms, ptr: br.ptr, bc: br.bc,
+                cursor: 0u64, pos: out_len, r0: frame.r0, r1: frame.r1, r2: frame.r2,
+            }
+            run_seqs_fast(stream, lits, tables, count, ctx, exact_cap, mut st, mut out)?
+            i = st.i; ls = st.ls; os = st.os; ms = st.ms
+            frame.r0 = st.r0; frame.r1 = st.r1; frame.r2 = st.r2
+            cursor = st.cursor; out_len = st.pos
+            if st.i > 0u64 {
+                if st.ptr > stream.len - 8u64 { fail Error.Corrupt }
+                br = RevBits { bits: std.bytes.load_u64_le(stream, st.ptr), ptr: st.ptr, bc: st.bc }
+            }
+        }
+        let res: SeqResult = run_seqs_tail(
+            stream, lits, tables, i, count, ctx, exact_cap,
+            ls, os, ms, frame.r0, frame.r1, frame.r2,
+            br, cursor, out_len, mut out,
+        )?
+        frame.r0 = res.r0; frame.r1 = res.r1; frame.r2 = res.r2
+        cursor = res.cursor; out_len = res.pos
+    } else if at != input.len {
+        fail Error.Corrupt
+    }
+    let tail_lits: u64 = lit_span.len - cursor
+    if tail_lits > block_limit - (out_len - block_start) { fail Error.Corrupt }
+    if tail_lits > 0 {
+        ensure_out(mut out, out_len, tail_lits, limit, max_u64(alloc_cap, frame.wrap_end), exact_cap)?
+        let lits: [u8] = if lit_span.is_raw {
+            input[lit_span.start..(lit_span.start + lit_span.len)]
+        } else {
+            frame.lits.slice_u8(0, lit_span.len)
+        }
+        out.copy_from_slice(out_len, lits, cursor, tail_lits)
+        out_len = out_len + tail_lits
+    }
+}
+
+priv fn compressed_block(
+    input: [u8], block_limit: u64, limit: u64, alloc_cap: u64,
+    dict: [u8], dict_huff: [u16], dict_seq: [u64], frame_before: u64, exact_cap: bool,
+    mut frame: FrameState, mut out: buf<u8>, mut out_len: u64,
+) fails { Error } {
+    let hdr: CompressedBlockHdr = parse_compressed_block_hdr(
+        input, block_limit, limit - out_len, dict_huff, dict_seq, mut frame,
+    )?
+    run_compressed_block_body(
+        input, hdr, block_limit, limit, alloc_cap,
+        dict, dict_seq, frame_before, exact_cap, mut frame, mut out, mut out_len,
+    )?
+}

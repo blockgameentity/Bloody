@@ -1,0 +1,650 @@
+/// Executes generated Blood packages across backends and normalizes test outcomes.
+namespace diff_fuzz;
+
+pub struct Problem { message: str }
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Vm,
+    LlvmDev,
+    LlvmRel,
+    X64,
+    Guarded,
+}
+
+pub fn mode_name(m: Mode) -> str {
+    match m {
+        .Vm => "vm"
+        .LlvmDev => "llvm-dev"
+        .LlvmRel => "llvm-rel"
+        .X64 => "x64"
+        .Guarded => "guarded"
+    }
+}
+
+/// Effective engine name reported in `blood --json test` observations and repro reports
+/// (not the CLI `--engine` flag value; `mode_test_cmd` emits `--release`/`--guard` instead).
+pub fn mode_engine(m: Mode) -> str {
+    match m {
+        .Vm => "vm"
+        .LlvmDev => "native"
+        .LlvmRel => "release"
+        .X64 => "native"
+        .Guarded => "guarded"
+    }
+}
+
+pub fn parse_modes(spec: str) -> Vec<Mode> fails { Problem } {
+    let out: Vec<Mode> = Vec.new()
+    for raw in spec.split(",") {
+        let name = raw.trim()
+        if name.len() == 0u64 { continue }
+        let m: Mode = if name == "vm" { .Vm }
+            else if name == "llvm-dev" { .LlvmDev }
+            else if name == "llvm-rel" { .LlvmRel }
+            else if name == "x64" { .X64 }
+            else if name == "guarded" { .Guarded }
+            else { fail Problem { message: "unknown mode '$name' (expected vm, llvm-dev, llvm-rel, x64, or guarded)" } }
+        if !out.contains(m) { out.push(m) }
+    }
+    if out.len() < 2u64 {
+        fail Problem { message: "need at least two distinct --modes to compare differentially" }
+    }
+    out
+}
+
+@derive(std.Json, Eq)
+pub enum Outcome {
+    Value { value: str },
+    Trap { kind: str },
+    Failed { detail: str },
+    Timeout,
+    Crash { detail: str },
+    Gap { detail: str },
+    Refused { reason: str },
+    Missing,
+}
+
+/// Whether an outcome is an actual execution verdict (as opposed to an infra/runner non-verdict).
+pub fn outcome_is_verdict(o: Outcome) -> bool {
+    o is .Value { .. } | .Trap { .. } | .Failed { .. }
+}
+
+pub fn outcome_tag(o: Outcome) -> str {
+    match o {
+        .Value { .. } => "value"
+        .Trap { .. } => "trap"
+        .Failed { .. } => "failed"
+        .Timeout => "timeout"
+        .Crash { .. } => "crash"
+        .Gap { .. } => "gap"
+        .Refused { .. } => "refused"
+        .Missing => "missing"
+    }
+}
+
+pub fn outcome_summary(o: Outcome) -> str {
+    match o {
+        .Value { value } => "value($value)"
+        .Trap { kind } => "trap($kind)"
+        .Failed { detail } => "failed(${first_line_trim(detail)})"
+        .Timeout => "timeout"
+        .Crash { detail } => "crash(${first_line_trim(detail)})"
+        .Gap { detail } => "gap(${first_line_trim(detail)})"
+        .Refused { reason } => "refused(${first_line_trim(reason)})"
+        .Missing => "missing"
+    }
+}
+
+priv fn first_line_trim(s: str) -> str {
+    let lines = std.text.lines(s)
+    if lines.len() == 0u64 { return "" }
+    lines[0u64].trim().clone()
+}
+
+priv fn is_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn has_alpha(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' { return true }
+    }
+    false
+}
+
+priv fn leading_trap_token(s: str) -> str {
+    let end: u64 = 0u64
+    while end < s.len() {
+        let c = s.byte(end)
+        let ok = c == '_' || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !ok { break }
+        end = end + 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn is_known_trap_kind(s: str) -> bool {
+    for name in [
+        "integer_overflow",
+        "division_by_zero",
+        "shift_out_of_bounds",
+        "bounds_check",
+        "requires_violation",
+        "ensures_violation",
+        "arena_out_of_memory",
+        "step_budget_exceeded",
+        "utf8_boundary",
+        "heap_budget_exceeded",
+        "callback_off_thread",
+        "host_memory_limit",
+        "host_depth_limit",
+        "buffer_copy_budget_exceeded",
+        "host_step_limit",
+        "empty_read",
+        "use_after_free",
+        "double_free",
+        "change_under_view",
+        "deadlock",
+    ] {
+        if s == name { return true }
+    }
+    false
+}
+
+priv fn split_pair(s: str, sep: str) -> Option<(str, str)> {
+    let res = try { std.text.split_once(s, sep)? }
+    match res {
+        .Ok(parts) => .Some((parts.before.clone(), parts.after.clone()))
+        .Err(_) => .None
+    }
+}
+
+priv fn clone_outcome(o: Outcome) -> Outcome {
+    match o {
+        .Value { value } => .Value { value: value.clone() }
+        .Trap { kind } => .Trap { kind: kind.clone() }
+        .Failed { detail } => .Failed { detail: detail.clone() }
+        .Timeout => .Timeout
+        .Crash { detail } => .Crash { detail: detail.clone() }
+        .Gap { detail } => .Gap { detail: detail.clone() }
+        .Refused { reason } => .Refused { reason: reason.clone() }
+        .Missing => .Missing
+    }
+}
+
+priv fn extract_assert_lhs(detail: str) -> Option<str> {
+    let .Some((before_raw, _)) = split_pair(detail, " != 0") else { return .None }
+    let before = before_raw.trim()
+    let lines = std.text.lines(before)
+    if lines.len() == 0u64 { return .None }
+    let tail = lines[lines.len() - 1u64].trim()
+    let token = if split_pair(tail, "assertion_failed:") is .Some((_, after)) {
+        after.trim().clone()
+    } else {
+        tail.clone()
+    }
+    if is_digits(token) { .Some(token) } else { .None }
+}
+
+priv fn extract_trap_kind(detail: str) -> Option<str> {
+    let trimmed = detail.trim()
+    if split_pair(trimmed, "blood trap:") is .Some((_, rest_raw)) {
+        let rest = first_line_trim(rest_raw)
+        let word = leading_trap_token(rest)
+        if word.len() > 0u64 && has_alpha(word) && word != "assertion_failed" {
+            return .Some(word)
+        }
+    }
+    let first = first_line_trim(trimmed)
+    if is_known_trap_kind(first) {
+        return .Some(first)
+    }
+    .None
+}
+
+pub fn normalize_observation(stop: str, detail: str, refusal: str, expected_engine: str, actual_engine: str, cutover: str) -> Outcome {
+    if refusal.len() > 0u64 {
+        return .Refused { reason: refusal.clone() }
+    }
+    if cutover.len() > 0u64 {
+        return .Gap { detail: "$expected_engine cutover: $cutover" }
+    }
+    if actual_engine.len() == 0u64 || actual_engine != expected_engine {
+        return .Gap { detail: "engine mismatch: expected $expected_engine, got $actual_engine" }
+    }
+    if stop == "Complete" {
+        return .Value { value: "0" }
+    }
+    if stop == "Timeout" {
+        return .Timeout
+    }
+    if stop == "Crash" {
+        return .Crash { detail: detail.clone() }
+    }
+    if stop == "Gap" {
+        return .Gap { detail: detail.clone() }
+    }
+    if stop == "Failed" {
+        if extract_assert_lhs(detail) is .Some(v) {
+            return .Value { value: v }
+        }
+        if extract_trap_kind(detail) is .Some(k) {
+            return .Trap { kind: k }
+        }
+        return .Failed { detail: detail.clone() }
+    }
+    .Failed { detail: "stop=$stop $detail" }
+}
+
+@derive(std.Json)
+priv struct DiagObjJson {
+    priv message: str = "",
+    priv code: str = "",
+    priv symbol: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct CheckObjJson {
+    priv ok: bool,
+    priv diagnostics: Vec<DiagObjJson> = [],
+    priv message: str = "",
+    priv why: str = "",
+    priv error: str = "",
+}
+
+@derive(std.Json)
+priv struct CheckStrJson {
+    priv ok: bool,
+    priv diagnostics: Vec<str> = [],
+    priv message: str = "",
+    priv why: str = "",
+    priv error: str = "",
+}
+
+@derive(std.Json)
+priv struct ObsJson {
+    priv engine: str,
+    priv stop: str,
+    priv detail: str,
+    priv cutover: str,
+}
+
+@derive(std.Json)
+priv struct ChoiceJson {
+    priv name: str,
+    priv engine: str,
+    priv refusal: str,
+    priv observation: Option<ObsJson>,
+}
+
+@derive(std.Json)
+priv struct RefusalJson {
+    priv name: str,
+    priv why: str,
+}
+
+@derive(std.Json)
+priv struct TestJson {
+    priv choices: Vec<ChoiceJson>,
+    priv refusals: Vec<RefusalJson>,
+}
+
+pub struct ModeRun {
+    mode: Mode,
+    exit_status: str,
+    timed_out: bool,
+    parse_error: str,
+    stdout: str,
+    stderr: str,
+    outcomes: Vec<Outcome>,
+    raw_details: Vec<str>,
+}
+
+pub struct CheckVerdict {
+    ok: bool,
+    message: str,
+}
+
+pub struct Runner {
+    driver: str,
+    env_bin: str,
+    timeout_sec: u64,
+}
+
+pub fn runner_new(compiler: str, timeout_sec: u64) -> Runner needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let exe = std.sys.which(compiler, .BinaryOnly) ?? fail Problem { message: "cannot find compiler: $compiler" }
+    let driver = std.path.resolve(exe)?
+    let env_bin = std.sys.which("env", .BinaryOnly) ?? "/usr/bin/env"
+    Runner { driver, env_bin, timeout_sec }
+}
+
+priv fn exit_label(st: std.sys.Exit) -> str {
+    let s = ""
+    std.sys.Exit.show(st, mut s)
+    s
+}
+
+pub const MAX_WALL_SEC: u64 = 3600u64
+
+pub fn clamp_wall_sec(sec: u64) -> u64 {
+    if sec == 0u64 { 1u64 } else if sec > MAX_WALL_SEC { MAX_WALL_SEC } else { sec }
+}
+
+pub fn batch_wall_sec(timeout_sec: u64, slot_count: u64) -> u64 {
+    let per = if timeout_sec > MAX_WALL_SEC { MAX_WALL_SEC } else { timeout_sec }
+    let slots = if slot_count > MAX_WALL_SEC { MAX_WALL_SEC } else { slot_count }
+    let prod = per * slots
+    let total = if prod >= MAX_WALL_SEC { MAX_WALL_SEC } else { prod + 30u64 }
+    clamp_wall_sec(total)
+}
+
+pub fn base_blood_cmd(r: Runner, workdir: str, db: str, extra_env: [str], wall_sec: u64) -> std.sys.Command {
+    let cmd = std.sys.command(r.env_bin)
+    std.sys.in_dir(mut cmd, workdir)
+    for key in [
+        "BLOOD_DEV_BACKEND",
+        "BLOOD_DEV_STRICT",
+        "BLOOD_DEV_FRESH",
+        "BLOOD_DEV_JIT",
+        "BLOOD_DEV_STATS",
+        "BLOOD_DEV_CAPTURE",
+        "BLOOD_TEST_VM",
+        "BLOOD_DB",
+        "BLOOD_BRANCH",
+    ] {
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, key)
+    }
+    std.sys.arg(mut cmd, "LC_ALL=C.UTF-8")
+    std.sys.arg(mut cmd, "BLOOD_NO_VERDICT_CACHE=1")
+    std.sys.arg(mut cmd, "BLOOD_BACKTRACE=0")
+    for kv in extra_env {
+        std.sys.arg(mut cmd, kv)
+    }
+    std.sys.arg(mut cmd, r.driver)
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, db)
+    std.sys.arg(mut cmd, "--json")
+    let clamped = clamp_wall_sec(wall_sec)
+    std.sys.timeout(mut cmd, clamped * 1_000_000_000u64)
+    cmd
+}
+
+pub fn write_package(dir: str, source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src_dir = std.path.join(dir, "src")
+    std.sys.Fs.make_dir_all(src_dir)?
+    let manifest = std.path.join(dir, "package.blood")
+    std.sys.write_text(manifest, "Package { name: \"fuzz\" }\n")?
+    let main_path = std.path.join(src_dir, "main.blood")
+    std.sys.write_text(main_path, source)?
+}
+
+priv fn pick_line(a: str, b: str, c: str, d: str, e: str, fallback: str) -> str {
+    let t = first_line_trim(a)
+    if t.len() > 0u64 { return t }
+    t = first_line_trim(b)
+    if t.len() > 0u64 { return t }
+    t = first_line_trim(c)
+    if t.len() > 0u64 { return t }
+    t = first_line_trim(d)
+    if t.len() > 0u64 { return t }
+    t = first_line_trim(e)
+    if t.len() > 0u64 { return t }
+    fallback.clone()
+}
+
+/// Decodes `CheckReportJson` (`diagnostics: [{ message, .. }]`), `V2Report` (`diagnostics: [str]`),
+/// and `ErrorJson` / `LoadGateJson` / `PutFaultJson` payloads (where `diagnostics` may be omitted).
+pub fn parse_check_json(exit_ok: bool, exit_str: str, stdout: str, stderr: str) -> CheckVerdict {
+    if (try std.json.decode<CheckObjJson>(stdout)) is .Ok(parsed) {
+        if parsed.ok && exit_ok {
+            return CheckVerdict { ok: true, message: "" }
+        }
+        let diag_msg = if parsed.diagnostics.len() > 0u64 {
+            pick_line(parsed.diagnostics[0u64].message, parsed.diagnostics[0u64].code, "", "", "", "")
+        } else {
+            ""
+        }
+        let msg = pick_line(diag_msg, parsed.message, parsed.why, parsed.error, stderr, "check rejected")
+        return CheckVerdict { ok: false, message: msg }
+    }
+    if (try std.json.decode<CheckStrJson>(stdout)) is .Ok(parsed) {
+        if parsed.ok && exit_ok {
+            return CheckVerdict { ok: true, message: "" }
+        }
+        let diag_msg = if parsed.diagnostics.len() > 0u64 { parsed.diagnostics[0u64].clone() } else { "" }
+        let msg = pick_line(diag_msg, parsed.message, parsed.why, parsed.error, stderr, "check rejected")
+        return CheckVerdict { ok: false, message: msg }
+    }
+    let msg = pick_line(stderr, stdout, "", "", "", "")
+    CheckVerdict { ok: false, message: "non-json check (${exit_str}): $msg" }
+}
+
+pub fn run_check(r: Runner, workdir: str, db: str) -> CheckVerdict needs { std.sys.Process } fails { std.sys.IoError } {
+    let empty: Vec<str> = Vec.new()
+    let wall = batch_wall_sec(r.timeout_sec, 1u64)
+    let cmd = base_blood_cmd(r, workdir, db, empty.view_of(), wall)
+    std.sys.arg(mut cmd, "check")
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut {
+                return CheckVerdict { ok: false, message: "blood check timed out" }
+            }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if out.timed_out {
+        return CheckVerdict { ok: false, message: "blood check timed out" }
+    }
+    let exit_ok = out.status is .Code { code: 0u8 }
+    parse_check_json(exit_ok, exit_label(out.status), out.stdout, out.stderr)
+}
+
+priv fn slot_from_test_name(name: str) -> Option<u64> {
+    let .Some((_, after)) = split_pair(name, ".t_") else { return .None }
+    let res: Option<u64> = try { std.num.parse_u64(after.trim())? }
+    res
+}
+
+priv fn fill_outcomes(slot_count: u64, value: Outcome) -> Vec<Outcome> {
+    let v: Vec<Outcome> = Vec.with_capacity(slot_count)
+    for _i in 0u64..slot_count {
+        v.push(clone_outcome(value))
+    }
+    v
+}
+
+priv fn fill_empty_details(slot_count: u64) -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity(slot_count)
+    for _i in 0u64..slot_count {
+        v.push("")
+    }
+    v
+}
+
+/// Builds the `blood test` command for `mode` using the CLI flags it accepts.
+pub fn mode_test_cmd(r: Runner, workdir: str, db: str, mode: Mode, slot_count: u64, cold_x64: bool) -> std.sys.Command {
+    let extra: Vec<str> = Vec.new()
+    match mode {
+        .Vm => { () }
+        .LlvmDev => { extra.push("BLOOD_DEV_BACKEND=llvm") }
+        .LlvmRel => { () }
+        .X64 => {
+            extra.push("BLOOD_DEV_BACKEND=x64")
+            extra.push("BLOOD_DEV_STRICT=1")
+            extra.push(if cold_x64 { "BLOOD_DEV_FRESH=1" } else { "BLOOD_DEV_FRESH=0" })
+        }
+        .Guarded => { () }
+    }
+    let wall = batch_wall_sec(r.timeout_sec, slot_count)
+    let cmd = base_blood_cmd(r, workdir, db, extra.view_of(), wall)
+    std.sys.arg(mut cmd, "test")
+    match mode {
+        .Vm => {
+            std.sys.arg(mut cmd, "--engine")
+            std.sys.arg(mut cmd, "vm")
+        }
+        .LlvmDev | .X64 => {
+            std.sys.arg(mut cmd, "--engine")
+            std.sys.arg(mut cmd, "native")
+        }
+        .LlvmRel => {
+            std.sys.arg(mut cmd, "--engine")
+            std.sys.arg(mut cmd, "native")
+            std.sys.arg(mut cmd, "--release")
+        }
+        .Guarded => {
+            std.sys.arg(mut cmd, "--engine")
+            std.sys.arg(mut cmd, "native")
+            std.sys.arg(mut cmd, "--guard")
+        }
+    }
+    std.sys.arg(mut cmd, "--timeout")
+    std.sys.arg(mut cmd, "${clamp_wall_sec(r.timeout_sec)}")
+    cmd
+}
+
+pub fn run_mode(r: Runner, workdir: str, db: str, mode: Mode, slot_count: u64, cold_x64: bool) -> ModeRun needs { std.sys.Process } fails { std.sys.IoError } {
+    let wall = batch_wall_sec(r.timeout_sec, slot_count)
+    let cmd = mode_test_cmd(r, workdir, db, mode, slot_count, cold_x64)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut {
+                return ModeRun {
+                    mode,
+                    exit_status: "timeout",
+                    timed_out: true,
+                    parse_error: "",
+                    stdout: "",
+                    stderr: "process timed out after ${wall}s",
+                    outcomes: fill_outcomes(slot_count, .Timeout),
+                    raw_details: fill_empty_details(slot_count),
+                }
+            }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let st_str = exit_label(out.status)
+    if out.timed_out {
+        return ModeRun {
+            mode,
+            exit_status: "timeout",
+            timed_out: true,
+            parse_error: "",
+            stdout: out.stdout,
+            stderr: out.stderr,
+            outcomes: fill_outcomes(slot_count, .Timeout),
+            raw_details: fill_empty_details(slot_count),
+        }
+    }
+    parse_test_json(mode, st_str, out.stdout, out.stderr, slot_count)
+}
+
+pub fn parse_test_json(mode: Mode, st_str: str, stdout: str, stderr: str, slot_count: u64) -> ModeRun {
+    let .Ok(parsed) = (try std.json.decode<TestJson>(stdout)) else {
+        let err_msg = "failed to decode JSON (${st_str}): ${first_line_trim(stderr)}"
+        return ModeRun {
+            mode,
+            exit_status: st_str.clone(),
+            timed_out: false,
+            parse_error: err_msg.clone(),
+            stdout: stdout.clone(),
+            stderr: stderr.clone(),
+            outcomes: fill_outcomes(slot_count, .Crash { detail: err_msg }),
+            raw_details: fill_empty_details(slot_count),
+        }
+    }
+    let outcomes = fill_outcomes(slot_count, .Missing)
+    let raw_details = fill_empty_details(slot_count)
+    let req_refusal = ""
+    for rf in parsed.refusals {
+        if rf.name == "request" || rf.name == "selection" || rf.name == "execution" {
+            req_refusal = rf.why.clone()
+        } else if slot_from_test_name(rf.name) is .Some(slot) {
+            if slot < slot_count {
+                outcomes[slot] = .Refused { reason: rf.why.clone() }
+                raw_details[slot] = rf.why.clone()
+            }
+        }
+    }
+    let exp_engine = mode_engine(mode)
+    for ch in parsed.choices {
+        if slot_from_test_name(ch.name) is .Some(slot) {
+            if slot >= slot_count { continue }
+            match ch.observation {
+                .Some(obs) => {
+                    outcomes[slot] = normalize_observation(obs.stop, obs.detail, ch.refusal, exp_engine, obs.engine, obs.cutover)
+                    raw_details[slot] = obs.detail.clone()
+                }
+                .None => {
+                    let why = if ch.refusal.len() > 0u64 { ch.refusal.clone() } else { "missing observation" }
+                    outcomes[slot] = .Refused { reason: why.clone() }
+                    raw_details[slot] = why
+                }
+            }
+        }
+    }
+    if req_refusal.len() > 0u64 {
+        for i in 0u64..slot_count {
+            if outcomes[i] is .Missing {
+                outcomes[i] = .Refused { reason: req_refusal.clone() }
+                raw_details[i] = req_refusal.clone()
+            }
+        }
+    }
+    ModeRun {
+        mode,
+        exit_status: st_str.clone(),
+        timed_out: false,
+        parse_error: "",
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        outcomes,
+        raw_details,
+    }
+}
+
+pub fn run_all_modes(r: Runner, workdir: str, db: str, modes: [Mode], slot_count: u64, cold_x64: bool) -> Vec<ModeRun> needs { std.sys.Process } fails { std.sys.IoError } {
+    let runs: Vec<ModeRun> = Vec.with_capacity(modes.len())
+    for m in modes {
+        runs.push(run_mode(r, workdir, db, m, slot_count, cold_x64)?)
+    }
+    runs
+}
+
+/// Returns a deterministic mismatch kind tag (e.g. "value_vs_value", "value_vs_trap"),
+/// or `""` when every backend agrees for `slot`.
+pub fn slot_mismatch_kind(runs: [ModeRun], slot: u64) -> str {
+    if runs.len() < 2u64 { return "" }
+    let first = runs[0u64].outcomes[slot]
+    for i in 1u64..runs.len() {
+        let cur = runs[i].outcomes[slot]
+        if cur != first {
+            return "${outcome_tag(first)}_vs_${outcome_tag(cur)}"
+        }
+    }
+    ""
+}
+
+pub fn slot_is_verdict(runs: [ModeRun], slot: u64) -> bool {
+    if runs.len() == 0u64 { return false }
+    outcome_is_verdict(runs[0u64].outcomes[slot])
+}
+
+pub fn slot_any_timeout(runs: [ModeRun], slot: u64) -> bool {
+    for run in runs {
+        if run.outcomes[slot] is .Timeout { return true }
+    }
+    false
+}

@@ -1,0 +1,471 @@
+/// Test discovery/batching (`run_verify`) and interleaved ABBA strobe execution (`run_strobe`).
+namespace bdev;
+
+/// Matches the driver's test-file policy on a slash-normalized source path.
+priv fn is_blood_test_file(path: str) -> bool {
+    path.ends_with("_tests.blood")
+        || path.ends_with("_spec.blood")
+        || path.ends_with("_test.blood")
+        || path.ends_with("/tests.blood")
+        || path.contains("/tests/")
+        || path.starts_with("tests/")
+}
+
+/// Replaces any Windows `\` separator in `path` with `/` so discovered test paths match
+/// Blood's canonical forward-slash store keys on all platforms.
+pub fn normalize_slash_path(path: str) -> str {
+    if !path.contains("\\") { return path.clone() }
+    let b: [u8] = path
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        out.push_byte(if c == '\\' { '/' } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Splits `files` into non-empty batches whose rendered `<blood_bin> test <files...>` command line
+/// stays within `max_bytes` (always placing at least one file per batch). Charges `f.len + 3`
+/// bytes per file for Windows `"..."` quoting plus separator space.
+pub fn chunk_test_batches(blood_bin: str, files: [str], max_bytes: u64) -> Vec<Vec<str>> {
+    let batches: Vec<Vec<str>> = []
+    if files.len == 0u64 { return batches }
+    let base_len: u64 = blood_bin.len + 8u64
+    let cur: Vec<str> = []
+    let cur_len: u64 = base_len
+    for f in files {
+        let arg_cost: u64 = f.len + 3u64
+        if cur.len() > 0u64 && cur_len + arg_cost > max_bytes {
+            batches.push(move cur)
+            cur = []
+            cur_len = base_len
+        }
+        cur.push(f.clone())
+        cur_len += arg_cost
+    }
+    if cur.len() > 0u64 {
+        batches.push(move cur)
+    }
+    batches
+}
+
+/// Hard safety cap on nested directory depth during test discovery so cyclic or pathological
+/// filesystems fail closed instead of looping or silently dropping deep subtrees.
+priv const VERIFY_MAX_DISCOVER_DEPTH: u64 = 128u64
+
+/// Iteratively collects `.blood` test files beneath `dir` (skipping dot-dirs, `target/`, and
+/// non-file/non-directory entries such as symlinks), normalizing separators to `/`. Propagates
+/// any `Fs.list` `IoError` and fails closed with `IoKind.Invalid` if nesting reaches
+/// `VERIFY_MAX_DISCOVER_DEPTH` instead of silently truncating deep subtrees.
+priv fn collect_test_files_rec(
+    dir: str,
+    depth: u64,
+    mut out: Vec<str>,
+) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let stack: Vec<(str, u64)> = [(dir.clone(), depth)]
+    while stack.len() > 0u64 {
+        let (cur_dir, cur_depth) = stack.pop() ?? break
+        if cur_depth >= VERIFY_MAX_DISCOVER_DEPTH {
+            return .Err(std.sys.IoError { kind: std.sys.IoKind.Invalid, path: cur_dir })
+        }
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur_dir)? } catch {
+            std.sys.IoError { kind, path } => return .Err(std.sys.IoError { kind, path }),
+        }
+        for e in entries {
+            if e.name.starts_with(".") || e.name == "target" { continue }
+            let full: str = std.path.join_in(flavor, cur_dir, e.name)
+            match e.kind {
+                std.sys.FileKind.File => if e.name.ends_with(".blood") {
+                    let path = normalize_slash_path(full)
+                    if is_blood_test_file(path) { out.push(move path) }
+                },
+                std.sys.FileKind.Dir => stack.push((full, cur_depth + 1u64)),
+                _ => (),
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Resolves a verify target into explicit forward-slash test file arguments for `blood test`: if
+/// `target` is a directory, discovers sorted test files beneath it (skipping dot-dirs and
+/// `target/`); missing (`NotFound`) targets and non-directories pass through as
+/// `[normalize_slash_path(target)]`. Any other `stat` or `list` `IoError`, or directory nesting
+/// at or beyond `VERIFY_MAX_DISCOVER_DEPTH`, is returned so `bdev verify` fails closed.
+pub fn discover_test_targets(target: str) -> Result<Vec<str>, std.sys.IoError> needs { std.sys.Fs } {
+    let is_dir: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(target)?
+        st.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { kind, path } => if kind is std.sys.IoKind.NotFound {
+            false
+        } else {
+            return .Err(std.sys.IoError { kind, path })
+        },
+    }
+    if !is_dir {
+        return .Ok([normalize_slash_path(target)])
+    }
+    let found: Vec<str> = []
+    if collect_test_files_rec(target, 0u64, mut found) is .Err(err) {
+        return .Err(err)
+    }
+    found.sort_by(|a: str, b: str| -> std.Ordering {
+        if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    .Ok(found)
+}
+
+/// Executes one `blood <args...>` step for `bdev verify`.
+priv fn run_verify_args(
+    blood: str,
+    target_label: str,
+    stage_label: str,
+    args: [str],
+    env: [str],
+) -> VerifyStage needs { std.sys.Process, std.sys.Clock } {
+    let sr: StageRun = run_timed_stage(stage_label, blood, args, "", .Some(env))
+    let StageRun { name: stage, ok, exit_code, elapsed_ms, detail: summary } = move sr
+    VerifyStage { target: target_label.clone(), stage, ok, exit_code, elapsed_ms, summary }
+}
+
+priv const VERIFY_DIR_VERBS: [str; 2] = ["check", "lint"]
+
+priv fn run_verify_dir_verb(blood: str, dir: str, verb: str, plain: [str]) -> VerifyStage needs { std.sys.Process, std.sys.Clock } {
+    run_verify_args(blood, dir, verb, [verb.clone(), dir.clone()], plain)
+}
+
+/// In `Full` scope, run the directory checks before discovery; then finish each batch (including
+/// its optional scrub rerun) before starting the next. A failed stage is still part of the receipt.
+priv fn verify_directory(
+    blood: str,
+    dir: str,
+    plain: [str],
+    scrub: Option<Vec<str>>,
+    scope: VerifyScope,
+    mut stages: Vec<VerifyStage>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if scope is VerifyScope.Full {
+        for verb in VERIFY_DIR_VERBS {
+            stages.push(run_verify_dir_verb(blood, dir, verb, plain))
+        }
+    }
+    let files: Vec<str> = match discover_test_targets(dir) {
+        .Ok(found) => found,
+        .Err(std.sys.IoError { kind, path }) => {
+            stages.push(VerifyStage {
+                target: dir.clone(),
+                stage: "discover",
+                ok: false,
+                exit_code: 1u8,
+                elapsed_ms: 0u64,
+                summary: "failed discovering test files in '$path': $kind",
+            })
+            return
+        },
+    }
+    if scope is VerifyScope.TestsOnly && files.len() == 0u64 {
+        stages.push(VerifyStage {
+            target: dir.clone(),
+            stage: "discover",
+            ok: false,
+            exit_code: 1u8,
+            elapsed_ms: 0u64,
+            summary: "no test files found in '$dir'",
+        })
+        return
+    }
+    let batches = chunk_test_batches(blood, files.view_of(), VERIFY_CMDLINE_MAX_BYTES)
+    let count = batches.len()
+    for i in 0..count {
+        let label: str = if count == 1 { "$dir" } else { "$dir [${i + 1}/$count]" }
+        let args: Vec<str> = Vec.with_capacity(batches[i].len() + 1)
+        args.push("test")
+        for file in batches[i] { args.push(file.clone()) }
+
+        stages.push(run_verify_args(blood, label, "test", args.view_of(), plain))
+        if scrub is .Some(env) {
+            stages.push(run_verify_args(blood, label, "test-scrub", args.view_of(), env.view_of()))
+        }
+    }
+}
+
+/// Executes `bdev verify [--blood <BIN>] [--scrub] [--tests-only] [--dirs <LIST>] [--json]`.
+priv fn run_verify(
+    blood_opt: Option<str>,
+    mode: VerifyMode,
+    scope: VerifyScope,
+    dirs_opt: Option<str>,
+    fmt: OutputFormat,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
+    let t0: u64 = std.sys.Clock.now()
+    let blood: str = match blood_opt {
+        .Some(b) => if b.len > 0u64 { b.clone() } else { default_blood_bin() },
+        .None => default_blood_bin(),
+    }
+    let dirs: Vec<str> = parse_dir_list(dirs_opt)
+    let stages: Vec<VerifyStage> = []
+    let plain = blood_env(BloodEnvKind.Plain)
+    let scrub: Option<Vec<str>> = match mode {
+        .Normal => .None,
+        .WithScrub => .Some(blood_env(BloodEnvKind.Scrub)),
+    }
+    for dir in dirs {
+        verify_directory(blood, dir, plain.view_of(), scrub, scope, mut stages)
+    }
+    let passed: u64 = 0
+    for stage in stages {
+        if stage.ok { passed += 1 }
+    }
+    let failed = stages.len() - passed
+
+    let receipt: VerifyReceipt = VerifyReceipt {
+        blood,
+        mode,
+        passed,
+        failed,
+        total_ms: elapsed_ms_between(t0, std.sys.Clock.now()),
+        stages,
+    }
+    let rendered: str = match fmt {
+        OutputFormat.Json => "${std.json.encode_pretty(receipt)}\n",
+        OutputFormat.Human => render_verify_human(receipt),
+    }
+    write_stdout_or_err(rendered, if failed == 0u64 { 0u8 } else { 1u8 })
+}
+
+/// Which command of one strobe pair is being timed: the candidate (`A`) or the baseline (`B`).
+@derive(std.Eq, std.Show, Copy)
+pub enum StrobeArm {
+    A,
+    B,
+}
+
+/// Timed order of one interleaved pair: `Ab` runs A then B, `Ba` runs B then A.
+@derive(std.Eq, std.Show, Copy)
+pub enum ArmOrder {
+    Ab,
+    Ba,
+}
+
+/// The two arms of `order` in execution sequence.
+pub fn ArmOrder.legs(order: ArmOrder) -> (StrobeArm, StrobeArm) {
+    match order {
+        ArmOrder.Ab => (StrobeArm.A, StrobeArm.B),
+        ArmOrder.Ba => (StrobeArm.B, StrobeArm.A),
+    }
+}
+
+/// Interleaved schedule for pair `k`: even pairs run A then B, odd pairs run B then A so neither
+/// command always inherits the warmer host.
+pub fn arm_order_for_pair(k: u64) -> ArmOrder {
+    if (k & 1u64) == 0u64 { ArmOrder.Ab } else { ArmOrder.Ba }
+}
+
+/// Times both legs of one pair in `order` and returns `(candidate_ns, baseline_ns)`. `.Err` is the
+/// one report line `"<label> (<arm>): <cause>"`, so AB and BA share a single timing path.
+pub fn time_strobe_pair(
+    label: str,
+    order: ArmOrder,
+    toks_a: [str],
+    toks_b: [str],
+) -> Result<(u64, u64), str> needs { std.sys.Process, std.sys.Clock } {
+    let a_ns: u64 = 0u64
+    let b_ns: u64 = 0u64
+    let (first, second): (StrobeArm, StrobeArm) = order.legs()
+    let arms: [StrobeArm; 2] = [first, second]
+    for arm in arms {
+        let tokens: [str] = if arm is StrobeArm.A { toks_a } else { toks_b }
+        let ns: u64 = match time_direct_run(tokens) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("$label (${StrobeArm.label(arm)}): $e"),
+        }
+        if arm is StrobeArm.A {
+            a_ns = ns
+        } else {
+            b_ns = ns
+        }
+    }
+    .Ok((a_ns, b_ns))
+}
+
+/// Runs one tokenized command directly and returns its monotonic elapsed nanoseconds.
+priv fn time_direct_run(tokens: [str]) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock } {
+    if tokens.len == 0u64 { return .Err("empty command") }
+    let cmd: std.sys.Command = std.sys.command(tokens[0])
+    for i in 1u64..tokens.len {
+        std.sys.arg(mut cmd, tokens[i])
+    }
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Capture
+    let t0: u64 = std.sys.Clock.now()
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("spawn failed ($path): $kind"),
+    }
+    let t1: u64 = std.sys.Clock.now()
+    if !is_exit_zero(out.status) {
+        let code: u8 = exit_code_of(out.status)
+        let msg: str = excerpt_line(out.stderr, "")
+        return .Err("command '${tokens[0]}' exited $code: $msg")
+    }
+    let dt: u64 = if t1 > t0 { t1 - t0 } else { 1u64 }
+    .Ok(dt)
+}
+
+/// Delegates once to `<strobe_bin> run --base <cmd_b> --head <cmd_a> --pairs <runs> --json`,
+/// capturing and forwarding its structured verdict instead of timing Strobe startup overhead.
+priv fn run_strobe_delegated(
+    strobe_bin: str,
+    cmd_a: str,
+    cmd_b: str,
+    runs: u64,
+    fmt: OutputFormat,
+) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let cmd: std.sys.Command = std.sys.command(strobe_bin)
+    for tok in ["run", "--base", cmd_b.clone(), "--head", cmd_a.clone(), "--pairs", "$runs", "--json"] {
+        std.sys.arg(mut cmd, tok)
+    }
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("blood-dev strobe: failed launching '$path': $kind")
+            return 1u8
+        },
+    }
+    let code: u8 = exit_code_of(out.status)
+    let trimmed_out: str = out.stdout.trim()
+    let parsed: StrobeJsonSummary = if trimmed_out.len > 0u64 {
+        parse_strobe_json_verdict(trimmed_out)
+    } else {
+        StrobeJsonSummary { verdict_kind: "unknown", text: "" }
+    }
+    let summary_text: str = if parsed.text.len > 0u64 {
+        parsed.text.clone()
+    } else {
+        excerpt_line(out.stderr, out.stdout)
+    }
+    let receipt: StrobeDelegatedReceipt = StrobeDelegatedReceipt {
+        mode: StrobeMode.StrobeDelegated,
+        strobe_bin: strobe_bin.clone(),
+        cmd_a: cmd_a.clone(),
+        cmd_b: cmd_b.clone(),
+        runs,
+        exit_code: code,
+        verdict_kind: parsed.verdict_kind.clone(),
+        summary: summary_text.clone(),
+        strobe_json: trimmed_out,
+    }
+    let rendered: str = match fmt {
+        OutputFormat.Json => "${std.json.encode_pretty(receipt)}\n",
+        OutputFormat.Human => render_strobe_delegated_human(receipt),
+    }
+    write_stdout_or_err(rendered, code)
+}
+
+priv const STROBE_WARMUP_PAIRS: u64 = 1
+
+/// The discarded warmup and pair 0 both run AB. Only recorded pairs advance the ABBA schedule.
+priv fn measure_strobe_pairs(
+    runs: u64,
+    toks_a: [str],
+    toks_b: [str],
+) -> Result<Vec<PairedSampleJson>, str> needs { std.sys.Process, std.sys.Clock } {
+    let samples: Vec<PairedSampleJson> = Vec.with_capacity(runs)
+    let attempts = runs + STROBE_WARMUP_PAIRS
+    for attempt in 0..attempts {
+        let k = samples.len()
+        let order = arm_order_for_pair(k)
+        let warmup = attempt < STROBE_WARMUP_PAIRS
+        let label = if warmup { "warmup" } else { "pair $k" }
+        let (a_ns, b_ns): (u64, u64) = match time_strobe_pair(label, order, toks_a, toks_b) {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err(e),
+        }
+        if warmup { continue }
+        samples.push(PairedSampleJson {
+            pair: k,
+            order: ArmOrder.label(order),
+            candidate_ns: a_ns,
+            baseline_ns: b_ns,
+        })
+    }
+    .Ok(samples)
+}
+
+/// Executes `bdev strobe --cmd-a <CMD> --cmd-b <CMD> [--runs <N>] [--strobe <PATH>] [--use-strobe] [--json]`.
+priv fn run_strobe(
+    cmd_a: str,
+    cmd_b: str,
+    runs: u64,
+    strobe_opt: Option<str>,
+    delegate_strobe: StrobeMode,
+    fmt: OutputFormat,
+) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if runs == 0u64 || runs > MAX_STROBE_RUNS {
+        std.sys.Stdio.eprintln("blood-dev strobe: --runs must be in 1..=$MAX_STROBE_RUNS (got $runs)")
+        return 2u8
+    }
+    let strobe_bin: str = resolve_strobe_bin(strobe_opt)
+    if delegate_strobe is StrobeMode.StrobeDelegated {
+        return run_strobe_delegated(strobe_bin, cmd_a, cmd_b, runs, fmt)
+    }
+
+    let toks_a: Vec<str> = match split_command_line(cmd_a) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-dev strobe: --cmd-a: $e")
+            return 2u8
+        },
+    }
+    let toks_b: Vec<str> = match split_command_line(cmd_b) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-dev strobe: --cmd-b: $e")
+            return 2u8
+        },
+    }
+
+    let pairs = match measure_strobe_pairs(runs, toks_a.view_of(), toks_b.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-dev strobe: $e")
+            return 1u8
+        },
+    }
+    let samples: Vec<std.perf.stats.Sample> = Vec.with_capacity(runs)
+    let a_ns_list: Vec<u64> = Vec.with_capacity(runs)
+    let b_ns_list: Vec<u64> = Vec.with_capacity(runs)
+    for pair in pairs {
+        a_ns_list.push(pair.candidate_ns)
+        b_ns_list.push(pair.baseline_ns)
+        samples.push(std.perf.stats.Sample { candidate_ns: pair.candidate_ns, baseline_ns: pair.baseline_ns })
+    }
+
+    let verdict: std.perf.stats.PerfVerdict = std.perf.stats.analyze(
+        samples.view_of(),
+        std.perf.stats.VerdictConfig.default(),
+    )
+    let verdict_summary: str = format_perf_verdict(verdict)
+    let receipt: StrobeReceipt = StrobeReceipt {
+        mode: StrobeMode.DirectAbba,
+        strobe_bin,
+        cmd_a: cmd_a.clone(),
+        cmd_b: cmd_b.clone(),
+        runs,
+        warmup_pairs: STROBE_WARMUP_PAIRS,
+        median_a_ms: median_u64_ms(a_ns_list.view_of()),
+        median_b_ms: median_u64_ms(b_ns_list.view_of()),
+        verdict,
+        verdict_summary,
+        samples: pairs,
+    }
+    let rendered: str = match fmt {
+        OutputFormat.Json => "${std.json.encode_pretty(receipt)}\n",
+        OutputFormat.Human => render_strobe_human(receipt),
+    }
+    write_stdout_or_err(rendered, 0u8)
+}

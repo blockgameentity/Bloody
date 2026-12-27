@@ -1,0 +1,519 @@
+/// H5 `InlinePlace` bounce-alloca elimination for disjoint non-owning `Copy` `LoadPlace` -> `StorePlace`.
+namespace compiler;
+
+priv fn inline_store_home(m: BirModule, f: BirFunction, own: FnOwnership) -> FrameHomes {
+    h5e_home(m, f, own.clone(), body_ops(f))
+}
+
+priv fn inline_store_emit(m: BirModule, f: BirFunction) -> str fails { Malformed, BodyGap } {
+    let mw = m.clone()
+    let fns: Vec<BirFunctionEntry> = [BirFunctionEntry { def: f.def, function: f.clone() }]
+    for entry in m.functions {
+        if entry.def != f.def { fns.push(entry.clone()) }
+    }
+    mw.functions = fns
+    let wire = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: .Program, arena_capacity_bytes: 65536u64, unchecked_bounds: false, module: mw, library: .None }
+    emit_fn_unit(fixture_unit_input(wire, f.def, .Off, false)?)?
+}
+
+/// Shared module for H5 disjoint copy-store tests.
+/// Types: 0=u64, 1=Pair{a,b:u64}(16B Copy), 2=[Pair], 3=Wrap{inner:Pair}(Copy),
+/// 4=[Pair; 2], 5=view Wrap, 6=buf<Pair>, 7=WrapBuf{items:buf<Pair>},
+/// 8=WrapSlice{items:[Pair]}, 9=str, 10=Holder{text:str}, 11=Empty{}(Copy),
+/// 12=UnionWrap{u:Pair}(Copy union-like via UnionField proj).
+priv fn inline_store_module() -> BirModule {
+    let m = empty_module()
+    m.types = [
+        ty_scalar(.U64),
+        .Struct { def: 2u32 },
+        .Slice { elem: 1u32 },
+        .Struct { def: 3u32 },
+        .Array { elem: 1u32, len: 2u32 },
+        .View { elem: 3u32 },
+        .Buf { elem: 1u32 },
+        .Struct { def: 4u32 },
+        .Struct { def: 5u32 },
+        .Str,
+        .Struct { def: 6u32 },
+        .Struct { def: 7u32 },
+        .Struct { def: 8u32 },
+    ]
+    m.refs = [
+        tcallee(0xE500u64), tcallee(0xE501u64),
+        tlayout(0xE502u64), tlayout(0xE503u64), tlayout(0xE504u64), tlayout(0xE505u64),
+        tlayout(0xE506u64), tlayout(0xE507u64), tlayout(0xE508u64),
+    ]
+    m.structs = [
+        BirStructDef { def: 2u32, fields: fields([("a", 0u32), ("b", 0u32)]), field_ranges: [.None, .None], copy: true },
+        BirStructDef { def: 3u32, fields: fields([("inner", 1u32)]), field_ranges: [.None], copy: true },
+        BirStructDef { def: 4u32, fields: fields([("items", 6u32)]), field_ranges: [.None] },
+        BirStructDef { def: 5u32, fields: fields([("items", 2u32)]), field_ranges: [.None], copy: true },
+        BirStructDef { def: 6u32, fields: fields([("text", 9u32)]), field_ranges: [.None] },
+        BirStructDef { def: 7u32, fields: [], field_ranges: [], copy: true },
+        BirStructDef { def: 8u32, fields: fields([("u", 1u32)]), field_ranges: [.None], copy: true },
+    ]
+    m.struct_order = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32]
+    let sink_own = FnOwnership { slots: [plain()], regs: [plain()], blocks: [own_block([.Init], 1u64)] }
+    let sink = BirFunction {
+        def: 1u32, always_inline: false, budget: .None, overflow: .None,
+        params: [BirParam { name: "x", slot: 0u32, ty: 0u32, convention: .Read }],
+        return_type: 0u32,
+        slots: [BirSlot { id: 0u32, name: "x", ty: 0u32, kind: .ParamValue }],
+        reg_types: [0u32],
+        blocks: [hblock(0u32, [hinst(.Const { dst: 0u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None)], .Return { value: 0u32, origin: .None })],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+        counted: .Some(sink_own),
+    }
+    m.functions = [BirFunctionEntry { def: 1u32, function: sink }]
+    m
+}
+
+priv fn inline_store_fn(move params: Vec<BirParam>, move slots: Vec<BirSlot>, move reg_types: Vec<u32>, move blocks: Vec<BirBlock>, ret: u32, move own: FnOwnership) -> BirFunction {
+    BirFunction {
+        def: 0u32, always_inline: false, budget: .None, overflow: .None,
+        params, return_type: ret, slots, reg_types, blocks,
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+        counted: .Some(own),
+    }
+}
+
+test "H5: disjoint Copy LoadPlace into StorePlace emits NoAlias InlinePlace and single memcpy without bounce alloca" {
+    provide { Arena, std.os.Libc } {
+        let m = inline_store_module()
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        // 1. Read-only unpacked slice ParamBorrow `ds[i] = src[i]` (matches `arena_copy_slice`).
+        let p_src = BirPlace { root: 0u32, projections: [.Index { index: 0u32, elem_ty: 1u32, bounds: .Proved }] }
+        let p_dst = BirPlace { root: 1u32, projections: [.Index { index: 0u32, elem_ty: 1u32, bounds: .Proved }] }
+        let own1 = FnOwnership {
+            slots: [plain(), plain()],
+            regs: [plain(), plain()],
+            blocks: [own_block([.Init, .Init], 3u64)],
+        }
+        let f_slice = inline_store_fn(
+            [
+                BirParam { name: "src", slot: 0u32, ty: 2u32, convention: .Read },
+                BirParam { name: "dst", slot: 1u32, ty: 4u32, convention: .Inout },
+            ],
+            [
+                BirSlot { id: 0u32, name: "src", ty: 2u32, kind: .ParamBorrow },
+                BirSlot { id: 1u32, name: "dst", ty: 4u32, kind: .ParamInout },
+            ],
+            [0u32, 1u32],
+            [hblock(0u32, [
+                hinst(.Const { dst: 0u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+                hown(.LoadPlace { dst: 1u32, place: p_src.clone() }, .Copy { dst: 1u32, access: .Root { at: p_src.clone() } }),
+                hinst(.StorePlace { place: p_dst, src: 1u32 }, .None),
+            ], .Return { value: 0u32, origin: .None })],
+            0u32,
+            own1.clone(),
+        )
+        let h_slice = inline_store_home(m, f_slice, own1)
+        assert h_slice.regs[1] is .InlinePlace { alias: .NoAlias }
+        let ir_slice = inline_store_emit(m, f_slice)?
+        assert !ir_slice.contains("%areg_1 = alloca")
+        assert ir_slice.contains("%areg_1 = getelementptr inbounds i8, ptr %")
+        assert tp_count_substr(ir_slice, "call void @llvm.memcpy.p0.p0.i64(") == 1u64
+        assert !ir_slice.contains("call void @llvm.memmove.")
+        ir_judge(cc, "h5_inline_store_slice", ir_slice)?
+
+        // 2. Read-only RefPtr ParamBorrow struct field `dst.inner = src.inner`.
+        let p_sf = BirPlace { root: 0u32, projections: [.Field { field_idx: 0u64, field_ty: 1u32 }] }
+        let p_df = BirPlace { root: 1u32, projections: [.Field { field_idx: 0u64, field_ty: 1u32 }] }
+        let own2 = FnOwnership {
+            slots: [plain(), plain()],
+            regs: [plain(), plain()],
+            blocks: [own_block([.Init, .Init], 3u64)],
+        }
+        let f_ref = inline_store_fn(
+            [
+                BirParam { name: "src", slot: 0u32, ty: 3u32, convention: .Read },
+                BirParam { name: "dst", slot: 1u32, ty: 3u32, convention: .Inout },
+            ],
+            [
+                BirSlot { id: 0u32, name: "src", ty: 3u32, kind: .ParamBorrow },
+                BirSlot { id: 1u32, name: "dst", ty: 3u32, kind: .ParamInout },
+            ],
+            [1u32, 0u32],
+            [hblock(0u32, [
+                hown(.LoadPlace { dst: 0u32, place: p_sf.clone() }, .Copy { dst: 0u32, access: .Root { at: p_sf.clone() } }),
+                hinst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 7u64 } }, .None),
+                hinst(.StorePlace { place: p_df, src: 0u32 }, .None),
+            ], .Return { value: 1u32, origin: .None })],
+            0u32,
+            own2.clone(),
+        )
+        assert inline_store_home(m, f_ref, own2).regs[0] is .InlinePlace { alias: .NoAlias }
+        let ir_ref = inline_store_emit(m, f_ref)?
+        assert !ir_ref.contains("%areg_0 = alloca")
+        assert tp_count_substr(ir_ref, "call void @llvm.memcpy.p0.p0.i64(") == 1u64
+        assert !ir_ref.contains("call void @llvm.memmove.")
+        ir_judge(cc, "h5_inline_store_ref", ir_ref)?
+
+        // 3. Distinct non-escaped local slot `b.inner = a.inner` with a pure read between them.
+        let p_a0 = BirPlace { root: 0u32, projections: [.Field { field_idx: 0u64, field_ty: 1u32 }] }
+        let p_b0 = BirPlace { root: 1u32, projections: [.Field { field_idx: 0u64, field_ty: 1u32 }] }
+        let own3 = FnOwnership {
+            slots: [plain(), plain()],
+            regs: [plain(), plain()],
+            blocks: [own_block([.Init, .Init], 3u64)],
+        }
+        let f_loc = inline_store_fn(
+            [],
+            [
+                BirSlot { id: 0u32, name: "a", ty: 3u32, kind: .Local },
+                BirSlot { id: 1u32, name: "b", ty: 3u32, kind: .Local },
+            ],
+            [1u32, 0u32],
+            [hblock(0u32, [
+                hown(.LoadPlace { dst: 0u32, place: p_a0.clone() }, .Copy { dst: 0u32, access: .Root { at: p_a0 } }),
+                hinst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 1u64 } }, .None),
+                hinst(.StorePlace { place: p_b0.clone(), src: 0u32 }, .None),
+            ], .Return { value: 1u32, origin: .None })],
+            0u32,
+            own3.clone(),
+        )
+        assert inline_store_home(m, f_loc, own3).regs[0] is .InlinePlace { alias: .NoAlias }
+
+        // 4. Whole-slot distinct local `dst.inner = a` when `a` is written again later in the block.
+        let p_aw = hwhole(0u32)
+        let own4 = FnOwnership {
+            slots: [plain(), plain()],
+            regs: [plain(), plain(), plain()],
+            blocks: [own_block([.Init, .Init], 5u64)],
+        }
+        let f_whole = inline_store_fn(
+            [BirParam { name: "dst", slot: 1u32, ty: 3u32, convention: .Inout }],
+            [
+                BirSlot { id: 0u32, name: "a", ty: 1u32, kind: .Local },
+                BirSlot { id: 1u32, name: "dst", ty: 3u32, kind: .ParamInout },
+            ],
+            [1u32, 0u32, 1u32],
+            [hblock(0u32, [
+                hown(.LoadPlace { dst: 0u32, place: p_aw.clone() }, .Copy { dst: 0u32, access: .Root { at: p_aw.clone() } }),
+                hinst(.StorePlace { place: p_b0, src: 0u32 }, .None),
+                hinst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+                hinst(.MakeStruct { dst: 2u32, struct_hash: 2u32, fields: [1u32, 1u32] }, .None),
+                hinst(.StorePlace { place: p_aw, src: 2u32 }, .None),
+            ], .Return { value: 1u32, origin: .None })],
+            0u32,
+            own4.clone(),
+        )
+        assert inline_store_home(m, f_whole, own4).regs[0] is .InlinePlace { alias: .NoAlias }
+
+        // 5. Default `InlinePlace { alias: PtrAlias.Shared }` keeps `memmove`; `NoAlias` emits `memcpy`.
+        let memo_s = emit_memo(m)
+        let c_s = FnCtx { f: f_ref.clone(), target: .X86_64Linux, abi: for_function(m, mut memo_s.abi, f_ref), ownership: FnOwnership { slots: [plain(), plain()], regs: [plain(), plain()], blocks: [] }, strings: static_strings() }
+        let fe_shared = FnEmitter { frame: ValueFrame { slots: [], regs: ["", ""], next: 0u64, homes: [.InlinePlace {}] }, key: tsym(1u64), traps: trap_table(), glue: [], states: [], moved: [], at: .None }
+        let out_shared = ""
+        push_store_aligned(mut out_shared, mut fe_shared, c_s, m, mut memo_s, 0u32, "%dst", 8u64)?
+        assert out_shared.contains("llvm.memmove.")
+        let fe_noalias = FnEmitter { frame: ValueFrame { slots: [], regs: ["", ""], next: 0u64, homes: [.InlinePlace { alias: .NoAlias }] }, key: tsym(1u64), traps: trap_table(), glue: [], states: [], moved: [], at: .None }
+        let out_noalias = ""
+        push_store_aligned(mut out_noalias, mut fe_noalias, c_s, m, mut memo_s, 0u32, "%dst", 8u64)?
+        assert out_noalias.contains("llvm.memcpy.")
+    }
+}
+
+test "H5: disjoint copy-store refuses aliasing, non-inline projections, mutable/escaped/owning/impure/multi-use/zero-size cases" {
+    provide { Arena, std.os.Libc } {
+        let m = inline_store_module()
+        let p_sf = BirPlace { root: 0u32, projections: [.Field { field_idx: 0u64, field_ty: 1u32 }] }
+        let p_df = BirPlace { root: 1u32, projections: [.Field { field_idx: 0u64, field_ty: 1u32 }] }
+
+        // 1. Mutable `ParamInout` source is refused.
+        let own_base = FnOwnership { slots: [plain(), plain()], regs: [plain(), plain()], blocks: [own_block([.Init, .Init], 3u64)] }
+        let f_mut = inline_store_fn(
+            [
+                BirParam { name: "src", slot: 0u32, ty: 3u32, convention: .Inout },
+                BirParam { name: "dst", slot: 1u32, ty: 3u32, convention: .Inout },
+            ],
+            [
+                BirSlot { id: 0u32, name: "src", ty: 3u32, kind: .ParamInout },
+                BirSlot { id: 1u32, name: "dst", ty: 3u32, kind: .ParamInout },
+            ],
+            [1u32, 0u32],
+            [hblock(0u32, [
+                hown(.LoadPlace { dst: 0u32, place: p_sf.clone() }, .Copy { dst: 0u32, access: .Root { at: p_sf.clone() } }),
+                hinst(.StorePlace { place: p_df.clone(), src: 0u32 }, .None),
+                hinst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+            ], .Return { value: 1u32, origin: .None })],
+            0u32,
+            own_base.clone(),
+        )
+        assert inline_store_home(m, f_mut, own_base).regs[0] is .ScratchAlloca
+
+        // 2. Same-slot copy `a[1] = a[0]` on a local `[Pair; 2]` is refused.
+        let p_a0 = BirPlace { root: 0u32, projections: [.Index { index: 0u32, elem_ty: 1u32, bounds: .Proved }] }
+        let p_a1 = BirPlace { root: 0u32, projections: [.Index { index: 1u32, elem_ty: 1u32, bounds: .Proved }] }
+        let own_same = FnOwnership { slots: [plain()], regs: [plain(), plain(), plain()], blocks: [own_block([.Init], 4u64)] }
+        let f_same = inline_store_fn(
+            [],
+            [BirSlot { id: 0u32, name: "a", ty: 4u32, kind: .Local }],
+            [0u32, 0u32, 1u32],
+            [hblock(0u32, [
+                hinst(.Const { dst: 0u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+                hinst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 1u64 } }, .None),
+                hown(.LoadPlace { dst: 2u32, place: p_a0.clone() }, .Copy { dst: 2u32, access: .Root { at: p_a0 } }),
+                hinst(.StorePlace { place: p_a1, src: 2u32 }, .None),
+            ], .Return { value: 0u32, origin: .None })],
+            0u32,
+            own_same.clone(),
+        )
+        assert inline_store_home(m, f_same, own_same).regs[2] is .ScratchAlloca
+
+        // 3. Projection through `Buf` field, nested `Slice` field, `UnionField`, and thin `view` `Deref` are refused.
+        let p_buf_idx = BirPlace { root: 0u32, projections: [.Field { field_idx: 0u64, field_ty: 6u32 }, .Index { index: 0u32, elem_ty: 1u32, bounds: .Proved }] }
+        let p_sl_idx = BirPlace { root: 0u32, projections: [.Field { field_idx: 0u64, field_ty: 2u32 }, .Index { index: 0u32, elem_ty: 1u32, bounds: .Proved }] }
+        let p_union = BirPlace { root: 0u32, projections: [.UnionField { field_idx: 0u64, field_ty: 1u32 }] }
+        let p_deref = BirPlace { root: 0u32, projections: [.Deref { elem_ty: 3u32, mutable: false }, .Field { field_idx: 0u64, field_ty: 1u32 }] }
+        let cases: Vec<(u32, BirPlace)> = [(7u32, p_buf_idx), (8u32, p_sl_idx), (12u32, p_union), (5u32, p_deref)]
+        for (sty, spl) in cases {
+            let own_c = FnOwnership { slots: [plain(), plain()], regs: [plain(), plain()], blocks: [own_block([.Init, .Init], 3u64)] }
+            let fc = inline_store_fn(
+                [
+                    BirParam { name: "src", slot: 0u32, ty: sty, convention: .Read },
+                    BirParam { name: "dst", slot: 1u32, ty: 3u32, convention: .Inout },
+                ],
+                [
+                    BirSlot { id: 0u32, name: "src", ty: sty, kind: .ParamBorrow },
+                    BirSlot { id: 1u32, name: "dst", ty: 3u32, kind: .ParamInout },
+                ],
+                [0u32, 1u32],
+                [hblock(0u32, [
+                    hinst(.Const { dst: 0u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+                    hown(.LoadPlace { dst: 1u32, place: spl.clone() }, .Copy { dst: 1u32, access: .Root { at: spl.clone() } }),
+                    hinst(.StorePlace { place: p_df.clone(), src: 1u32 }, .None),
+                ], .Return { value: 0u32, origin: .None })],
+                0u32,
+                own_c.clone(),
+            )
+            assert inline_store_home(m, fc, own_c).regs[1] is .ScratchAlloca
+        }
+
+        // 4. Escaped local source (`LendPlace`) and `view_escaped` local array (`BufSlice`) are refused.
+        let own_esc = FnOwnership { slots: [plain(), plain()], regs: [plain(), plain(), plain()], blocks: [own_block([.Init, .Init], 4u64)] }
+        let f_esc = inline_store_fn(
+            [],
+            [
+                BirSlot { id: 0u32, name: "a", ty: 3u32, kind: .Local },
+                BirSlot { id: 1u32, name: "b", ty: 3u32, kind: .Local },
+            ],
+            [5u32, 1u32, 0u32],
+            [hblock(0u32, [
+                hinst(.LendPlace { dst: 0u32, place: hwhole(0u32) }, .None),
+                hown(.LoadPlace { dst: 1u32, place: p_sf.clone() }, .Copy { dst: 1u32, access: .Root { at: p_sf.clone() } }),
+                hinst(.StorePlace { place: p_df.clone(), src: 1u32 }, .None),
+                hinst(.Const { dst: 2u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+            ], .Return { value: 2u32, origin: .None })],
+            0u32,
+            own_esc.clone(),
+        )
+        assert inline_store_home(m, f_esc, own_esc).regs[1] is .ScratchAlloca
+
+        let p_ai = BirPlace { root: 0u32, projections: [.Index { index: 0u32, elem_ty: 1u32, bounds: .Proved }] }
+        let p_bi = BirPlace { root: 1u32, projections: [.Index { index: 0u32, elem_ty: 1u32, bounds: .Proved }] }
+        let own_ve = FnOwnership { slots: [plain(), plain()], regs: [plain(), plain(), plain()], blocks: [own_block([.Init, .Init], 4u64)] }
+        let f_ve = inline_store_fn(
+            [],
+            [
+                BirSlot { id: 0u32, name: "a", ty: 4u32, kind: .Local },
+                BirSlot { id: 1u32, name: "b", ty: 4u32, kind: .Local },
+            ],
+            [0u32, 2u32, 1u32],
+            [hblock(0u32, [
+                hinst(.Const { dst: 0u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+                hinst(.BufSlice { dst: 1u32, place: hwhole(0u32), start: 0u32, end: 0u32, elem_ty: 1u32, writable: false, bounds: .Proved }, .None),
+                hown(.LoadPlace { dst: 2u32, place: p_ai.clone() }, .Copy { dst: 2u32, access: .Root { at: p_ai } }),
+                hinst(.StorePlace { place: p_bi, src: 2u32 }, .None),
+            ], .Return { value: 0u32, origin: .None })],
+            0u32,
+            own_ve.clone(),
+        )
+        assert inline_store_home(m, f_ve, own_ve).regs[2] is .ScratchAlloca
+
+        // 5. `Take`, owning `str` field, `needs_zero`, `unused_def`, non-`None` store ownership,
+        // intervening `Call`, multi-use, cross-block use, and zero-size struct are refused.
+        let base_ref = inline_store_fn(
+            [
+                BirParam { name: "src", slot: 0u32, ty: 3u32, convention: .Read },
+                BirParam { name: "dst", slot: 1u32, ty: 3u32, convention: .Inout },
+            ],
+            [
+                BirSlot { id: 0u32, name: "src", ty: 3u32, kind: .ParamBorrow },
+                BirSlot { id: 1u32, name: "dst", ty: 3u32, kind: .ParamInout },
+            ],
+            [1u32, 0u32],
+            [hblock(0u32, [
+                hown(.LoadPlace { dst: 0u32, place: p_sf.clone() }, .Take { dst: 0u32, access: .Root { at: p_sf.clone() } }),
+                hinst(.StorePlace { place: p_df.clone(), src: 0u32 }, .None),
+                hinst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+            ], .Return { value: 1u32, origin: .None })],
+            0u32,
+            own_base.clone(),
+        )
+        assert inline_store_home(m, base_ref, own_base).regs[0] is .ScratchAlloca
+
+        let p_hf = BirPlace { root: 0u32, projections: [.Field { field_idx: 0u64, field_ty: 9u32 }] }
+        let p_hd = BirPlace { root: 1u32, projections: [.Field { field_idx: 0u64, field_ty: 9u32 }] }
+        let f_own = inline_store_fn(
+            [
+                BirParam { name: "src", slot: 0u32, ty: 10u32, convention: .Read },
+                BirParam { name: "dst", slot: 1u32, ty: 10u32, convention: .Inout },
+            ],
+            [
+                BirSlot { id: 0u32, name: "src", ty: 10u32, kind: .ParamBorrow },
+                BirSlot { id: 1u32, name: "dst", ty: 10u32, kind: .ParamInout },
+            ],
+            [9u32, 0u32],
+            [hblock(0u32, [
+                hown(.LoadPlace { dst: 0u32, place: p_hf.clone() }, .Copy { dst: 0u32, access: .Root { at: p_hf } }),
+                hinst(.StorePlace { place: p_hd, src: 0u32 }, .None),
+                hinst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+            ], .Return { value: 1u32, origin: .None })],
+            0u32,
+            own_base.clone(),
+        )
+        assert inline_store_home(m, f_own, own_base).regs[0] is .ScratchAlloca
+
+        let f_ok_copy = base_ref.clone()
+        f_ok_copy.blocks[0].insts[0] = hown(.LoadPlace { dst: 0u32, place: p_sf.clone() }, .Copy { dst: 0u32, access: .Root { at: p_sf.clone() } })
+        let own_nz = own_base.clone()
+        own_nz.regs[0] = RcFlags { needs_zero: true, borrowed: false }
+        assert inline_store_home(m, f_ok_copy, own_nz).regs[0] is .ScratchAlloca
+
+        let own_ud = own_base.clone()
+        own_ud.blocks[0].insts[0].unused_def = .Some(0u32)
+        assert inline_store_home(m, f_ok_copy, own_ud).regs[0] is .ScratchAlloca
+
+        let own_drop = own_base.clone()
+        own_drop.blocks[0].insts[0].dead_uses = [1u32]
+        let f_drop = f_ok_copy.clone()
+        f_drop.reg_types = [1u32, 9u32, 0u32]
+        f_drop.blocks[0].insts[2] = hinst(.Const { dst: 2u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None)
+        f_drop.blocks[0].term = .Return { value: 2u32, origin: .None }
+        own_drop.regs = [plain(), plain(), plain()]
+        assert inline_store_home(m, f_drop, own_drop).regs[0] is .ScratchAlloca
+
+        // Mismatched `LoadPlace.place` projecting through a non-inline `Buf` index is refused even when `at` is inline.
+        let p_buf_bad = BirPlace { root: 0u32, projections: [.Field { field_idx: 0u64, field_ty: 6u32 }, .Index { index: 0u32, elem_ty: 1u32, bounds: .Proved }] }
+        let own_mm = FnOwnership { slots: [plain(), plain()], regs: [plain(), plain()], blocks: [own_block([.Init, .Init], 3u64)] }
+        let f_mm = inline_store_fn(
+            [
+                BirParam { name: "src", slot: 0u32, ty: 7u32, convention: .Read },
+                BirParam { name: "dst", slot: 1u32, ty: 3u32, convention: .Inout },
+            ],
+            [
+                BirSlot { id: 0u32, name: "src", ty: 7u32, kind: .ParamBorrow },
+                BirSlot { id: 1u32, name: "dst", ty: 3u32, kind: .ParamInout },
+            ],
+            [0u32, 1u32],
+            [hblock(0u32, [
+                hinst(.Const { dst: 0u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+                hown(.LoadPlace { dst: 1u32, place: p_buf_bad }, .Copy { dst: 1u32, access: .Root { at: p_sf.clone() } }),
+                hinst(.StorePlace { place: p_df.clone(), src: 1u32 }, .None),
+            ], .Return { value: 0u32, origin: .None })],
+            0u32,
+            own_mm.clone(),
+        )
+        assert inline_store_home(m, f_mm, own_mm).regs[1] is .ScratchAlloca
+
+        // Non-dense local slot id (`slot.id != index`) is refused.
+        let own_nd = FnOwnership { slots: [plain(), plain()], regs: [plain(), plain()], blocks: [own_block([.Init, .Init], 3u64)] }
+        let f_nd = inline_store_fn(
+            [],
+            [
+                BirSlot { id: 9u32, name: "a", ty: 3u32, kind: .Local },
+                BirSlot { id: 1u32, name: "b", ty: 3u32, kind: .Local },
+            ],
+            [1u32, 0u32],
+            [hblock(0u32, [
+                hown(.LoadPlace { dst: 0u32, place: p_sf.clone() }, .Copy { dst: 0u32, access: .Root { at: p_sf.clone() } }),
+                hinst(.StorePlace { place: p_df.clone(), src: 0u32 }, .None),
+                hinst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+            ], .Return { value: 1u32, origin: .None })],
+            0u32,
+            own_nd.clone(),
+        )
+        assert inline_store_home(m, f_nd, own_nd).regs[0] is .ScratchAlloca
+
+        let f_fill = f_ok_copy.clone()
+        f_fill.blocks[0].insts[1] = hown(
+            .StorePlace { place: p_df.clone(), src: 0u32 },
+            .Fill { access: .Root { at: p_df.clone() }, src: .Consume { reg: 0u32 } },
+        )
+        assert inline_store_home(m, f_fill, own_base).regs[0] is .ScratchAlloca
+
+        let own_call = FnOwnership { slots: [plain(), plain()], regs: [plain(), plain(), plain()], blocks: [own_block([.Init, .Init], 4u64)] }
+        let f_call = inline_store_fn(
+            f_ok_copy.params.clone(), f_ok_copy.slots.clone(), [1u32, 0u32, 0u32],
+            [hblock(0u32, [
+                hinst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+                hown(.LoadPlace { dst: 0u32, place: p_sf.clone() }, .Copy { dst: 0u32, access: .Root { at: p_sf.clone() } }),
+                hinst(.Call { dst: 2u32, callee: 1u32, args: [.ByValue { reg: 1u32, convention: .Read }] }, .None),
+                hinst(.StorePlace { place: p_df.clone(), src: 0u32 }, .None),
+            ], .Return { value: 2u32, origin: .None })],
+            0u32,
+            own_call.clone(),
+        )
+        assert inline_store_home(m, f_call, own_call).regs[0] is .ScratchAlloca
+
+        let own_multi = FnOwnership { slots: [plain(), plain()], regs: [plain(), plain()], blocks: [own_block([.Init, .Init], 4u64)] }
+        let f_multi = inline_store_fn(
+            f_ok_copy.params.clone(), f_ok_copy.slots.clone(), [1u32, 0u32],
+            [hblock(0u32, [
+                hown(.LoadPlace { dst: 0u32, place: p_sf.clone() }, .Copy { dst: 0u32, access: .Root { at: p_sf.clone() } }),
+                hinst(.StorePlace { place: p_df.clone(), src: 0u32 }, .None),
+                hinst(.StorePlace { place: p_df.clone(), src: 0u32 }, .None),
+                hinst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+            ], .Return { value: 1u32, origin: .None })],
+            0u32,
+            own_multi.clone(),
+        )
+        assert inline_store_home(m, f_multi, own_multi).regs[0] is .ScratchAlloca
+
+        let own_xb = FnOwnership {
+            slots: [plain(), plain()], regs: [plain(), plain()],
+            blocks: [own_block([.Init, .Init], 1u64), own_block([.Init, .Init], 2u64)],
+        }
+        let f_xb = inline_store_fn(
+            f_ok_copy.params.clone(), f_ok_copy.slots.clone(), [1u32, 0u32],
+            [
+                hblock(0u32, [
+                    hown(.LoadPlace { dst: 0u32, place: p_sf.clone() }, .Copy { dst: 0u32, access: .Root { at: p_sf } }),
+                ], .Jump { target: 1u32 }),
+                hblock(1u32, [
+                    hinst(.StorePlace { place: p_df, src: 0u32 }, .None),
+                    hinst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+                ], .Return { value: 1u32, origin: .None }),
+            ],
+            0u32,
+            own_xb.clone(),
+        )
+        assert inline_store_home(m, f_xb, own_xb).regs[0] is .ScratchAlloca
+
+        // Zero-size struct (size == 0) with later write so H1 skips it.
+        let p_z0 = hwhole(0u32)
+        let p_z1 = hwhole(1u32)
+        let own_z = FnOwnership { slots: [plain(), plain()], regs: [plain(), plain(), plain()], blocks: [own_block([.Init, .Init], 5u64)] }
+        let f_z = inline_store_fn(
+            [BirParam { name: "dst", slot: 1u32, ty: 11u32, convention: .Inout }],
+            [
+                BirSlot { id: 0u32, name: "a", ty: 11u32, kind: .Local },
+                BirSlot { id: 1u32, name: "dst", ty: 11u32, kind: .ParamInout },
+            ],
+            [11u32, 0u32, 11u32],
+            [hblock(0u32, [
+                hown(.LoadPlace { dst: 0u32, place: p_z0.clone() }, .Copy { dst: 0u32, access: .Root { at: p_z0.clone() } }),
+                hinst(.StorePlace { place: p_z1, src: 0u32 }, .None),
+                hinst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+                hinst(.MakeStruct { dst: 2u32, struct_hash: 7u32, fields: [] }, .None),
+                hinst(.StorePlace { place: p_z0, src: 2u32 }, .None),
+            ], .Return { value: 1u32, origin: .None })],
+            0u32,
+            own_z.clone(),
+        )
+        assert !(inline_store_home(m, f_z, own_z).regs[0] is .InlinePlace { .. })
+    }
+}

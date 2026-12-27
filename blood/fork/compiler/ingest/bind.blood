@@ -1,0 +1,1798 @@
+/// O(1) direct slot binding against a frozen `NameIndex`:
+/// - Builds one O(D) `DotIndex` once instead of scanning all 30k names per file.
+/// - Extracts per-file `SurfaceRefs` in one O(|file|) scan and projects a tiny ~20–60 entry
+///   local `blood.Names` populated with lossless `slot_target_handle` lineage handles.
+/// - Calls `blood.resolve.resolve_unsealed` once per item (zero `group_discovery`, zero per-file
+///   `group_finish`, zero `seal_def_hashed`, zero `placeholder_hash`, zero `remap_entry_hashes`).
+/// - Seals closed `PureSlot` definitions directly into `DirectSealed` (`SlotForm` + v2 `Form`).
+namespace blood.ingest;
+
+/// One pre-resolved companion entry in `DotIndex.resolved`: stores the candidate's qualified
+/// spelling, its public lineage, and its owner prefix's length and public lineage (when present).
+pub struct DotResolved {
+    name: str
+    lineage: Option<Lineage>
+    owner_len: u32
+    owner_lineage: Option<Lineage>
+}
+
+/// R1 reverse index of public companion methods by short member name (`member -> [qualified]`),
+/// built once in O(D) so M2 dot-call lookup never scans the global name table.
+pub struct DotIndex {
+    by_member: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    /// Parallel to `by_member.values` when populated by `build_dot_index` or `finalize_dot_index`
+    /// (and kept sorted by `add_frozen_dots` when already aligned with `pre_sorted`; cleared
+    /// otherwise), so per-file projection skips global name-table probes for dot-call candidates
+    /// and their owners.
+    resolved: Vec<Vec<DotResolved>> = []
+    /// True when every bucket in `by_member` is already sorted, deduplicated, and owner-verified.
+    pre_sorted: bool = false
+}
+
+/// Portable M1 summary of every name, namespace, and dot-call member referenced by one `Surface`.
+@derive(bind.Pack)
+pub struct SurfaceRefs {
+    paths: Vec<str> = []
+    namespaces: Vec<str> = []
+    dot_members: Vec<str> = []
+    has_quote: bool = false
+    /// Set when a dotted expression chain hit the 16-node walk cap, the file carries a `@deriver`
+    /// attribute (whose string-encoded output trait paths are parsed during resolve), an `impl` is
+    /// paired with a `Self` / `Self.*` pattern (for `pat_self_head`), an absolute dotted
+    /// `service` / `trait` (with a `Fn` member) or `@derive` item has
+    /// `declared_join(bns, short) != declared_join(lex, it.name)`, or a dotted non-test `priv`
+    /// item is paired with a public `struct` / `enum` / `trait` default generic type argument
+    /// (so `item_private_target_label`, which substitutes `c.ns` for an empty `it.ns`, sees
+    /// the exact full bindings), forcing full dot projection.
+    needs_full_dots: bool = false
+}
+
+/// Qualified store binding or unqualified `(ns, short)` local/sibling-private binding.
+@derive(Eq, std.Hash, bind.Pack)
+pub enum ProjectedKey { Qualified { name: str }, Unqual { key: blood.resolve.UnqualKey } }
+
+/// One projected `(key, lineage)` pair handed to an M2 worker (100% `Portable` + `Pack`).
+@derive(bind.Pack)
+pub struct ProjectedName { key: ProjectedKey, lineage: Lineage }
+
+/// Canonical `(display_name, store_name)` for one `SurfaceItem`, matching `blood.drive.ingest_files`
+/// (including `blood.resolve.impl_marker` for unnamed `impl` / `@derive impl` items).
+pub fn item_store_names(s: blood.Surface, path: str, it: blood.SurfaceItem) -> (str, str) fails { blood.Rejected } {
+    let space: str = if it.ns != "" { it.ns } else { s.ns }
+    let full: str = if it.name != "" {
+        blood.declared_full(it, space, it.name)
+    } else {
+        let short: str = match it.kind {
+            blood.SurfaceItemKind.Impl { generics, trait_ty, for_ty, .. }
+            | blood.SurfaceItemKind.DerivedImpl { generics, trait_ty, for_ty } => {
+                match blood.resolve.impl_marker(s, trait_ty, for_ty, generics) {
+                    .Ok(marker) => marker
+                    .Err(error) => fail blood.Rejected {
+                        diags: [blood.resolve.impl_marker_diag(error, it.span)],
+                    }
+                }
+            }
+            _ => ""
+        }
+        if short == "" { "" } else { blood.declared_join(space, short) }
+    }
+    if full == "" { return ("", "") }
+    if !it.private_item && vis_is_private(full) {
+        fail blood.Rejected { diags: [reserved_priv_prefix_diag(it.span)] }
+    }
+    let store_name: str = if it.private_item { vis_private_key(path, full) } else { full.clone() }
+    (full, store_name)
+}
+
+/// True when `stored` carries the reserved private-key prefix while `key` is not `Private`.
+priv fn is_spoofed_private_key(key: BindKey, stored: str) -> bool {
+    vis_is_private(stored) && !(key is BindKey.Item { scope: VisScope.Private { .. }, .. })
+}
+
+/// Diagnostic refusing a non-private declaration whose store name starts with `PRIV_BINDING_PREFIX`.
+priv fn reserved_priv_prefix_diag(span: blood.TextSpan) -> blood.Diag {
+    blood.Diag {
+        code: blood.Code.Syntax,
+        site: blood.Site.Text { lo: span.lo, hi: span.hi },
+        args: [blood.DiagArg.Word { text: "public item name cannot start with '${PRIV_BINDING_PREFIX}'" }],
+    }
+}
+
+/// True when any package table entry is marked external (fetched dependency).
+priv fn pkgs_any_external(pkgs: view Vec<blood.PkgMeta>) -> bool {
+    for i in 0..pkgs.len() {
+        if pkgs[i].is_external { return true }
+    }
+    false
+}
+
+/// Declared `PkgMeta.name` of the external package holding `file`, or `None` when `file` is
+/// not owned by an external package.
+priv fn external_pkg_name(pkgs: view Vec<blood.PkgMeta>, file: str) -> Option<str> {
+    let slot = dir_pkg_slot(pkgs, file)
+    if slot == 0 || !pkgs[slot - 1].is_external { return Option<str>.None }
+    Option<str>.Some(pkgs[slot - 1].name.clone())
+}
+
+/// Whether `ns` lies inside the namespace owned by `pkg_name` (exact name or `pkg_name.*`).
+/// A blank package name owns nothing (fail closed).
+priv fn pkg_ns_owns(pkg_name: str, ns: str) -> bool {
+    pkg_name.len != 0 && ns.len >= pkg_name.len && ns.starts_with(pkg_name)
+        && (ns.len == pkg_name.len || ns.byte(pkg_name.len) == '.')
+}
+
+priv const EXT_FOREIGN_NS_PREFIX: str = "external package "
+priv const EXT_FOREIGN_NS_INFIX: str = " cannot declare anything in "
+
+priv fn external_foreign_ns_build_diag(pkg_name: str, ns: str, span: blood.TextSpan) -> Option<blood.Diag> {
+    if pkg_ns_owns(pkg_name, ns) { return Option<blood.Diag>.None }
+    let where_ns = if ns == "" { "the root namespace" } else { "namespace '$ns'" }
+    let text = if pkg_name == "" {
+        "${EXT_FOREIGN_NS_PREFIX}without a declared name${EXT_FOREIGN_NS_INFIX}$where_ns"
+    } else {
+        let hint = if ns == "" {
+            "add `namespace $pkg_name`"
+        } else {
+            "must be '$pkg_name' or '$pkg_name.*'"
+        }
+        "${EXT_FOREIGN_NS_PREFIX}'$pkg_name'${EXT_FOREIGN_NS_INFIX}$where_ns ($hint)"
+    }
+    Option<blood.Diag>.Some(blood.Diag {
+        code: blood.Code.Syntax,
+        site: blood.Site.Text { lo: span.lo, hi: span.hi },
+        args: [blood.DiagArg.Word { text }],
+    })
+}
+
+/// Fault refusing any declaration from external package `pkg_name` whose namespace lies
+/// outside the package's declared name. An `Impl` with an empty `stored` name fails closed
+/// against the root namespace.
+priv fn external_foreign_ns_diag(
+    pkg_name: str, key: BindKey, stored: str, span: blood.TextSpan,
+) -> Option<blood.Diag> {
+    match key {
+        BindKey.Item { ns, .. } => external_foreign_ns_build_diag(pkg_name, ns, span)
+        BindKey.Impl { .. } => {
+            external_foreign_ns_build_diag(pkg_name, ing_split_qualified(stored).0, span)
+        }
+    }
+}
+
+/// Predicate form of `external_foreign_ns_diag` for checkout and retain paths.
+priv fn is_external_foreign_decl(pkg_name: str, key: BindKey, stored: str) -> bool {
+    match key {
+        BindKey.Item { ns, .. } => !pkg_ns_owns(pkg_name, ns)
+        BindKey.Impl { .. } => !pkg_ns_owns(pkg_name, ing_split_qualified(stored).0)
+    }
+}
+
+priv const EXT_TAKEN_NS_INFIX: str = " overlaps namespace "
+
+/// Index of the lexicographically smallest external package name in `pkgs` that overlaps `ns`
+/// (either covering `ns` or sitting strictly under `ns`), or `None`.
+priv fn local_taken_ns_match(pkgs: view Vec<blood.PkgMeta>, ns: str) -> Option<u64> {
+    if ns == "" { return Option.None }
+    let best: Option<u64> = Option.None
+    for i in 0..pkgs.len() {
+        if !pkgs[i].is_external { continue }
+        let pname = pkgs[i].name
+        if !pkg_ns_owns(pname, ns) && !pkg_ns_owns(ns, pname) { continue }
+        let take = match best {
+            Option.None => true
+            Option.Some(bi) => pname.cmp(pkgs[bi].name) is Ordering.Less
+        }
+        if take { best = Option.Some(i) }
+    }
+    best
+}
+
+priv fn local_taken_ns_build_diag(pkgs: view Vec<blood.PkgMeta>, ns: str, span: blood.TextSpan) -> Option<blood.Diag> {
+    let Option.Some(idx) = local_taken_ns_match(pkgs, ns) else { return Option<blood.Diag>.None }
+    let pkg_name = pkgs[idx].name
+    Option<blood.Diag>.Some(blood.Diag {
+        code: blood.Code.Syntax,
+        site: blood.Site.Text { lo: span.lo, hi: span.hi },
+        args: [blood.DiagArg.Word { text: "${EXT_FOREIGN_NS_PREFIX}'${pkg_name}'${EXT_TAKEN_NS_INFIX}'$ns'; rename this file's namespace, or drop the package" }],
+    })
+}
+
+/// Fault refusing a non-external declaration whose namespace overlaps a fetched package's name.
+priv fn local_taken_ns_diag(pkgs: view Vec<blood.PkgMeta>, key: BindKey, stored: str, span: blood.TextSpan) -> Option<blood.Diag> {
+    match key {
+        BindKey.Item { ns, .. } => local_taken_ns_build_diag(pkgs, ns, span)
+        BindKey.Impl { .. } => if stored == "" { Option<blood.Diag>.None } else { local_taken_ns_build_diag(pkgs, ing_split_qualified(stored).0, span) }
+    }
+}
+
+/// Predicate form of `local_taken_ns_diag` for checkout fast-path bailouts.
+priv fn is_local_taken_ns(pkgs: view Vec<blood.PkgMeta>, key: BindKey, stored: str) -> bool {
+    match key {
+        BindKey.Item { ns, .. } => local_taken_ns_match(pkgs, ns) is Option.Some
+        BindKey.Impl { .. } => stored != "" && local_taken_ns_match(pkgs, ing_split_qualified(stored).0) is Option.Some
+    }
+}
+
+priv const EXT_HEAD_CLASH_INFIX: str = " collides with item "
+
+/// Whether the first dot-separated segment of `name` equals `head` (`"ui.app"` has head `"ui"`).
+priv fn pkg_name_has_head(name: str, head: str) -> bool {
+    let dot = bd_next_dot(name, 0)
+    dot == head.len && name.starts_with(head)
+}
+
+/// Index of the lexicographically smallest external package in `pkgs` (other than `file_slot`)
+/// whose first dot-separated segment equals `leaf`, or `None`.
+priv fn external_head_clash_match(pkgs: view Vec<blood.PkgMeta>, file_slot: u64, leaf: str) -> Option<u64> {
+    if leaf == "" { return Option.None }
+    let best: Option<u64> = Option.None
+    for i in 0..pkgs.len() {
+        if !pkgs[i].is_external || file_slot == i + 1 { continue }
+        if !pkg_name_has_head(pkgs[i].name, leaf) { continue }
+        let take = match best {
+            Option.None => true
+            Option.Some(bi) => pkgs[i].name.cmp(pkgs[bi].name) is Ordering.Less
+        }
+        if take { best = Option.Some(i) }
+    }
+    best
+}
+
+/// Fault refusing a non-function declaration whose bare name equals the first segment of a
+/// fetched package from another package.
+priv fn external_head_clash_diag(pkgs: view Vec<blood.PkgMeta>, file_slot: u64, key: BindKey, span: blood.TextSpan) -> Option<blood.Diag> {
+    let BindKey.Item { ns, name, .. } = key else { return Option<blood.Diag>.None }
+    let Option.Some(idx) = external_head_clash_match(pkgs, file_slot, name) else { return Option<blood.Diag>.None }
+    let pkg_name = pkgs[idx].name
+    let label = if ns == "" { name.clone() } else { "$ns.$name" }
+    Option<blood.Diag>.Some(blood.Diag {
+        code: blood.Code.Syntax,
+        site: blood.Site.Text { lo: span.lo, hi: span.hi },
+        args: [blood.DiagArg.Word { text: "${EXT_FOREIGN_NS_PREFIX}'${pkg_name}'${EXT_HEAD_CLASH_INFIX}'$label'; rename the item, or drop the package" }],
+    })
+}
+
+/// Predicate form of `external_head_clash_diag` for checkout fast-path bailouts.
+priv fn is_external_head_clash(pkgs: view Vec<blood.PkgMeta>, file_slot: u64, key: BindKey) -> bool {
+    let BindKey.Item { name, .. } = key else { return false }
+    external_head_clash_match(pkgs, file_slot, name) is Option.Some
+}
+
+/// True when any fault in `faults` records an external-package namespace refusal.
+priv fn has_external_foreign_ns_fault(faults: Vec<LocatedFault>) -> bool {
+    for f in faults {
+        if f.diags.len() == 1 && f.diags[0].code is blood.Code.Syntax && f.diags[0].args.len() == 1 {
+            if f.diags[0].args[0] is blood.DiagArg.Word { text } && text.starts_with(EXT_FOREIGN_NS_PREFIX) && (text.contains(EXT_FOREIGN_NS_INFIX) || text.contains(EXT_TAKEN_NS_INFIX) || text.contains(EXT_HEAD_CLASH_INFIX)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether `ns` can own a public dot-call companion in `ix`: a builtin owner namespace or a
+/// bound public item. Unbound namespaces (such as `tmp` in `tmp.get`) never answer `.get()`.
+priv fn bd_is_dot_owner<N: NameLookup>(ix: N, ns: str) -> bool {
+    match blood.resolve.dot_owner_class(ns) {
+        blood.resolve.DotOwnerClass.Builtin { .. } => true
+        blood.resolve.DotOwnerClass.Excluded => false
+        blood.resolve.DotOwnerClass.NominalCandidate => NameLookup.hit_public(ix, ns) is ProbeHit.Hit
+    }
+}
+
+@inline
+priv fn bd_hit_public_opt<N: NameLookup>(ix: N, name: str) -> Option<Lineage> {
+    match NameLookup.hit_public(ix, name) {
+        ProbeHit.Hit { lineage } => Option.Some(lineage)
+        ProbeHit.Missing => Option.None
+    }
+}
+
+priv fn bd_dot_owner_info<N: NameLookup>(ix: N, ns: str) -> (bool, Option<Lineage>) {
+    match blood.resolve.dot_owner_class(ns) {
+        blood.resolve.DotOwnerClass.Builtin { .. } => (true, if ns == "" { Option.None } else { bd_hit_public_opt(ix, ns) })
+        blood.resolve.DotOwnerClass.Excluded => (false, Option.None)
+        blood.resolve.DotOwnerClass.NominalCandidate => match bd_hit_public_opt(ix, ns) {
+            Option.Some(lineage) => (true, Option.Some(lineage))
+            Option.None => (false, Option.None)
+        }
+    }
+}
+
+priv fn bd_sort_dedup_resolved(move entries: Vec<DotResolved>) -> Vec<DotResolved> {
+    entries.sort_unstable_by(|a: DotResolved, b: DotResolved| -> Ordering { a.name.cmp(b.name) })
+    let out: Vec<DotResolved> = Vec.with_capacity<DotResolved>(entries.len())
+    for e in move entries {
+        if out.len() > 0u64 && out[out.len() - 1u64].name == e.name { continue }
+        out.push(move e)
+    }
+    out
+}
+
+priv fn bd_sort_resolved_bucket(mut by_member: Map<str, Vec<str>>, mut resolved: Vec<Vec<DotResolved>>, i: u64) {
+    if resolved[i].len() > 1u64 {
+        resolved[i] = bd_sort_dedup_resolved(std.mem.take(mut resolved[i]))
+        by_member.with_value_mut(i, |mut xs| { xs.sort(); xs.dedup() })
+    }
+}
+
+/// Build the O(D) `DotIndex` once from a finalized `NameIndex`, keeping only public items whose
+/// prefix `ns` can actually own a dot call (`bd_is_dot_owner`): caches owner checks and resolved
+/// lineages per bucket once so per-file projection borrows buckets directly without global probes.
+priv fn build_dot_index(ix: NameIndex) -> DotIndex {
+    let keys = ix.entries.keys_view()
+    let vals = ix.entries.values_view()
+    let n = keys.len
+    let by_member: Map<str, Vec<str>> = Map.with_capacity<str, Vec<str>>(n / 8 + 16)
+    let resolved: Vec<Vec<DotResolved>> = Vec.with_capacity<Vec<DotResolved>>(n / 8 + 16)
+    let owner_info: Map<str, (bool, Option<Lineage>)> = Map.with_capacity<str, (bool, Option<Lineage>)>(n / 16 + 16)
+    let prev_ns: str = ""
+    let prev_ok: bool = false
+    let prev_olin: Option<Lineage> = Option.None
+    let has_prev: bool = false
+    for i in 0..n {
+        if keys[i] is BindKey.Item { scope: VisScope.Public, ns, name } {
+            let (ok, olin): (bool, Option<Lineage>) = if has_prev && ns == prev_ns { (prev_ok, prev_olin) } else {
+                let v: (bool, Option<Lineage>) = match owner_info.index_of_str_opt(ns) {
+                    Option.Some(oi) => owner_info.values_view()[oi]
+                    Option.None => {
+                        let computed = bd_dot_owner_info(ix, ns)
+                        owner_info.insert_str_view(ns, computed)
+                        computed
+                    }
+                }
+                prev_ns = ns.clone()
+                prev_ok = v.0
+                prev_olin = v.1
+                has_prev = true
+                v
+            }
+            if ok {
+                let full = blood.declared_join(ns, name)
+                let (cand_lin, owner_len, owner_lineage): (Option<Lineage>, u32, Option<Lineage>) =
+                    if ing_last_dot(name) >= name.len {
+                        (Option.Some(vals[i].lineage), ns.len.to_u32(), olin)
+                    } else {
+                        let d = ing_last_dot(full)
+                        let ol = if d < full.len { d.to_u32() } else { 0u32 }
+                        let ol_lin = if ol > 0u32 { bd_hit_public_opt(ix, full[0u64..d]) } else { Option<Lineage>.None }
+                        (bd_hit_public_opt(ix, full), ol, ol_lin)
+                    }
+                let bi = by_member.ensure_str<Vec<str>>(name, Vec.new<str>())
+                if bi == resolved.len() { resolved.push([]) }
+                resolved[bi].push(DotResolved { name: full.clone(), lineage: cand_lin, owner_len, owner_lineage })
+                by_member.push_at<str, str>(bi, move full)
+            }
+        }
+    }
+    for i in 0..resolved.len() {
+        bd_sort_resolved_bucket(mut by_member, mut resolved, i)
+    }
+    DotIndex { by_member, resolved, pre_sorted: true }
+}
+
+/// Sort, deduplicate, and owner-filter each populated dot bucket once so repeated
+/// per-file projections borrow canonical buckets directly with pre-resolved lineages.
+priv fn finalize_dot_index<N: NameLookup>(ix: N, mut dots: DotIndex) {
+    if dots.pre_sorted { return }
+    let prev_owner: str = ""
+    let prev_ok: bool = false
+    let prev_olin: Option<Lineage> = Option.None
+    let has_prev: bool = false
+    let nb = dots.by_member.len()
+    let new_map: Map<str, Vec<str>> = Map.with_capacity<str, Vec<str>>(nb)
+    let new_resolved: Vec<Vec<DotResolved>> = Vec.with_capacity<Vec<DotResolved>>(nb)
+    let entries = std.mem.take(mut dots.by_member).into_entries()
+    for pair in move entries {
+        let (key, xs) = move pair
+        if xs.len() > 1 {
+            xs.sort()
+            xs.dedup()
+        }
+        let kept: Vec<str> = Vec.with_capacity(xs.len())
+        let kept_res: Vec<DotResolved> = Vec.with_capacity(xs.len())
+        for cand in move xs {
+            let d = ing_last_dot(cand)
+            let owner_slice = if d >= cand.len { "" } else { cand[0u64..d] }
+            let (ok, olin) = if has_prev && owner_slice == prev_owner { (prev_ok, prev_olin) } else {
+                let v = bd_dot_owner_info(ix, owner_slice)
+                prev_owner = owner_slice.clone()
+                prev_ok = v.0
+                prev_olin = v.1
+                has_prev = true
+                v
+            }
+            if ok {
+                let cand_lin = if cand == "" { Option<Lineage>.None } else { bd_hit_public_opt(ix, cand) }
+                let owner_len = if d < cand.len { d.to_u32() } else { 0u32 }
+                kept_res.push(DotResolved { name: cand.clone(), lineage: cand_lin, owner_len, owner_lineage: olin })
+                kept.push(move cand)
+            }
+        }
+        new_map.insert(move key, move kept)
+        new_resolved.push(move kept_res)
+    }
+    dots.by_member = move new_map
+    dots.resolved = move new_resolved
+    dots.pre_sorted = true
+}
+
+@inline
+priv fn bd_push_unique_str(mut seen: Map<str, ()>, mut out: Vec<str>, s: str) {
+    if seen.index_of_str_opt(s) is Option.None {
+        seen.insert_str_view(s, ())
+        out.push(s.clone())
+    }
+}
+
+@inline
+priv fn bd_push_unique_owned(mut seen: Map<str, ()>, mut out: Vec<str>, move s: str) {
+    if seen.index_of_str_opt(s) is Option.None {
+        seen.insert_str_view(s, ())
+        out.push(move s)
+    }
+}
+
+priv fn bd_expr_dotted_path_buf(s: blood.Surface, eid: blood.SurfaceExprId, mut segs: Vec<str>, mut truncated: bool) -> Option<str> {
+    segs.clear()
+    let cur = eid
+    let ok: bool = loop (depth: u64 = 0) {
+        if depth >= 16 { truncated = true; break false }
+        if cur.index() >= s.exprs.len() { break false }
+        match s.exprs[cur.index()].kind {
+            blood.SurfaceExprKind.Path { name } | blood.SurfaceExprKind.Pinned { name, .. } => { segs.push(name.clone()); break true }
+            blood.SurfaceExprKind.Applied { base, .. } => { cur = base; continue(depth + 1) }
+            blood.SurfaceExprKind.Field { base, name } => { segs.push(name.clone()); cur = base; continue(depth + 1) }
+            _ => break false
+        }
+    }
+    let m = segs.len()
+    if !ok || m == 0 { return Option<str>.None }
+    let out = segs[m - 1].clone()
+    for k in 1..m { out.push("."); out.push(segs[m - 1 - k]) }
+    Option<str>.Some(out)
+}
+
+/// Every namespace visible inside `s`, first occurrence first (shared between M1 lazy seeding and M2 refs).
+priv fn surface_namespaces(s: blood.Surface) -> Vec<str> {
+    let seen_ns: Map<str, ()> = Map.with_capacity<str, ()>(s.scopes.len() + 4)
+    let namespaces: Vec<str> = Vec.with_capacity<str>(s.scopes.len() + 4)
+    bd_push_unique_str(mut seen_ns, mut namespaces, s.ns)
+    for sc in s.scopes { bd_push_unique_str(mut seen_ns, mut namespaces, sc.ns) }
+    for it in s.items {
+        if it.ns != "" { bd_push_unique_str(mut seen_ns, mut namespaces, it.ns) }
+        if it.name != "" {
+            let (bns, _) = blood.declared_binding(it, if it.ns != "" { it.ns } else { s.ns }, it.name)
+            bd_push_unique_owned(mut seen_ns, mut namespaces, move bns)
+        }
+    }
+    namespaces
+}
+
+priv fn bd_generics_have_default(gs: [blood.SurfaceGeneric]) -> bool {
+    for g in gs {
+        if g.default is Option.Some { break true }
+    } else { false }
+}
+
+priv fn bd_item_has_generic_default(it: blood.SurfaceItem) -> bool {
+    if bd_generics_have_default(it.generics.view_of()) { return true }
+    match it.kind {
+        blood.SurfaceItemKind.Trait { generics, .. } => bd_generics_have_default(generics.view_of())
+        _ => false
+    }
+}
+
+/// Extract all referenced paths, namespaces, dot members, and quote flags from `s` in one O(|s|) pass.
+pub fn collect_surface_refs(s: blood.Surface) -> SurfaceRefs {
+    let est = s.types.len() / 2 + s.exprs.len() / 4 + 16
+    let seen_p: Map<str, ()> = Map.with_capacity<str, ()>(est)
+    let paths: Vec<str> = Vec.with_capacity<str>(est)
+    let seen_d: Map<str, ()> = Map.with_capacity<str, ()>(16)
+    let dot_members: Vec<str> = Vec.with_capacity<str>(16)
+    let segs: Vec<str> = Vec.with_capacity<str>(8)
+    let has_quote = false
+    let needs_full_dots = false
+    let has_self_pat = false
+    for t in s.types {
+        if t.kind is blood.SurfaceTypeKind.Path { name, .. } { bd_push_unique_str(mut seen_p, mut paths, name) }
+    }
+    for p in s.pats {
+        match p.kind {
+            blood.SurfacePatKind.Name { path } | blood.SurfacePatKind.Variant { path, .. } => {
+                bd_push_unique_str(mut seen_p, mut paths, path)
+                if blood.pat_has_self_head(path) { has_self_pat = true }
+            }
+            _ => ()
+        }
+    }
+    for i in 0..s.exprs.len() {
+        let eid = blood.Ordinal.of<blood.SurfaceExprId>(i)
+        match s.exprs[i].kind {
+            blood.SurfaceExprKind.Path { name } | blood.SurfaceExprKind.Pinned { name, .. } => {
+                bd_push_unique_str(mut seen_p, mut paths, name)
+            }
+            blood.SurfaceExprKind.Field { .. } => {
+                if bd_expr_dotted_path_buf(s, eid, mut segs, mut needs_full_dots) is Option.Some(value) {
+                    bd_push_unique_owned(mut seen_p, mut paths, move value)
+                }
+            }
+            blood.SurfaceExprKind.DotCall { recv, member, .. } => {
+                bd_push_unique_str(mut seen_p, mut paths, member)
+                bd_push_unique_str(mut seen_d, mut dot_members, member)
+                if bd_expr_dotted_path_buf(s, recv, mut segs, mut needs_full_dots) is Option.Some(value) {
+                    let full = "$value.$member"
+                    bd_push_unique_owned(mut seen_p, mut paths, move full)
+                }
+            }
+            blood.SurfaceExprKind.Format { .. } => bd_push_unique_str(mut seen_d, mut dot_members, "push")
+            blood.SurfaceExprKind.TaggedFormat { tag, .. } => {
+                bd_push_unique_str(mut seen_p, mut paths, "begin")
+                bd_push_unique_str(mut seen_d, mut dot_members, "begin")
+                bd_push_unique_str(mut seen_d, mut dot_members, "lit")
+                bd_push_unique_str(mut seen_d, mut dot_members, "val")
+                bd_push_unique_str(mut seen_d, mut dot_members, "finish")
+                if bd_expr_dotted_path_buf(s, tag, mut segs, mut needs_full_dots) is Option.Some(value) {
+                    bd_push_unique_str(mut seen_p, mut paths, value)
+                    let full = "$value.begin"
+                    bd_push_unique_owned(mut seen_p, mut paths, move full)
+                }
+            }
+            blood.SurfaceExprKind.Quote { .. } => { has_quote = true }
+            _ => ()
+        }
+    }
+    if has_quote {
+        bd_push_unique_str(mut seen_d, mut dot_members, "push")
+        bd_push_unique_str(mut seen_d, mut dot_members, "append_cloned")
+    }
+    let has_impl = false
+    let has_priv_dotted = false
+    let has_pub_generic_default = false
+    for it in s.items {
+        if it.private_item && it.name.contains(".") && !(it.kind is blood.SurfaceItemKind.Test) { has_priv_dotted = true }
+        if !it.private_item && bd_item_has_generic_default(it) { has_pub_generic_default = true }
+        if it.kind is blood.SurfaceItemKind.Impl { has_impl = true }
+        if !needs_full_dots && it.name.contains(".") && !(it.kind is blood.SurfaceItemKind.Test) {
+            let lex: str = if it.ns != "" { it.ns } else { s.ns }
+            if lex != "" {
+                let gen_members = match it.kind {
+                    blood.SurfaceItemKind.Service { members, .. } | blood.SurfaceItemKind.Trait { members, .. } => {
+                        let found = false
+                        for mid in members {
+                            if mid.index() < s.members.len() && s.members[mid.index()].kind is blood.SurfaceItemKind.Fn {
+                                found = true
+                            }
+                        }
+                        found
+                    }
+                    _ => false
+                }
+                let has_derive = for a in it.attrs {
+                    if a.path == "derive" || a.path.ends_with(".derive") { break true }
+                } else { false }
+                if gen_members || has_derive {
+                    let (bns, short) = blood.declared_binding(it, lex, it.name)
+                    if blood.declared_join(bns, short) != blood.declared_join(lex, it.name) {
+                        needs_full_dots = true
+                    }
+                }
+            }
+        }
+        surface_attr_refs(it, mut seen_p, mut paths, mut needs_full_dots)
+    }
+    for it in s.members {
+        if !it.private_item && bd_item_has_generic_default(it) { has_pub_generic_default = true }
+        if it.kind is blood.SurfaceItemKind.Impl { has_impl = true }
+        surface_attr_refs(it, mut seen_p, mut paths, mut needs_full_dots)
+    }
+    if (has_impl && has_self_pat) || (has_priv_dotted && has_pub_generic_default) { needs_full_dots = true }
+    SurfaceRefs { paths, namespaces: surface_namespaces(s), dot_members, has_quote, needs_full_dots }
+}
+
+/// Add the path of every attribute `it` writes — on the item, its parameters, its struct fields,
+/// and its enum variants and their fields — to the surface refs, first occurrence only: an
+/// attribute below the item (`@derive` on a field, a variant's tag) names a path the binder
+/// resolves too, so leaving it out left that path unresolved.
+priv fn surface_attr_list(attrs: Vec<blood.SurfaceAttr>, mut seen: Map<str, ()>, mut paths: Vec<str>, mut needs_full_dots: bool) {
+    for a in attrs {
+        bd_push_unique_str(mut seen, mut paths, a.path)
+        if a.path == "deriver" || a.path.ends_with(".deriver") { needs_full_dots = true }
+    }
+}
+
+priv fn surface_attr_refs(it: blood.SurfaceItem, mut seen: Map<str, ()>, mut paths: Vec<str>, mut needs_full_dots: bool) {
+    surface_attr_list(it.attrs, mut seen, mut paths, mut needs_full_dots)
+    match it.kind {
+        blood.SurfaceItemKind.Fn { params, .. } | blood.SurfaceItemKind.Sig { params, .. }
+        | blood.SurfaceItemKind.Test { params, .. } | blood.SurfaceItemKind.Layer { params, .. } => for p in params { surface_attr_list(p.attrs, mut seen, mut paths, mut needs_full_dots) }
+        blood.SurfaceItemKind.Struct { fields } => for f in fields { surface_attr_list(f.attrs, mut seen, mut paths, mut needs_full_dots) }
+        blood.SurfaceItemKind.Enum { variants } => for v in variants {
+            surface_attr_list(v.attrs, mut seen, mut paths, mut needs_full_dots)
+            for f in v.fields { surface_attr_list(f.attrs, mut seen, mut paths, mut needs_full_dots) }
+        }
+        _ => ()
+    }
+}
+
+/// Pre-resolved global implicit stdlib bindings (probed once per batch in R1 instead of per file).
+pub struct BatchImplicitNames {
+    prelude: Map<str, str>
+    implicit: Vec<ProjectedName> = []
+    implicit_map: Map<str, ()> = Map.new<str, ()>()
+    /// True when any key in `implicit_map` is absent from `implicit` (defaults safe for literals).
+    priv implicit_has_missing: bool = true
+    /// True when [[populate_batch_dots]] indexed at least one non-special public companion bucket
+    /// so M2 can project with `include_dots = false` and sync side-effect owners and overrides.
+    priv batch_dots_ready: bool = false
+    /// Owner prefix `O = e.name[0..e.owner_len]` -> ascending `(dot_ix bucket index, first lineage)`
+    /// pairs emitted by `bd_emit_dot_resolved_names`, used when `include_dots = false` to materialize
+    /// the exact side-effect owners needed by existing dotted bindings, nested owners, and `own_qual_over`.
+    priv batch_dot_owners: Map<str, Vec<(u32, Lineage)>> = Map.new<str, Vec<(u32, Lineage)>>()
+    /// Parent prefix `A` -> owner names `A.B` in `batch_dot_owners`, so a bound `A` also pulls in
+    /// any dot-injected child owner `A.B` emitted by `refs.dot_members`.
+    priv batch_dot_children: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    /// Maps each non-special emitting `dot_ix` bucket index to deduplicated eager names, so a
+    /// per-file sync (`bd_sync_batch_dot_bindings`) visits only buckets in `refs.dot_members`.
+    priv batch_dot_eager_by_di: Map<u32, Vec<str>> = Map.new<u32, Vec<str>>()
+    /// `dot_ix` bucket indices with entries that `populate_batch_dots` could not represent cleanly;
+    /// if a file's `refs.dot_members` hits one, `include_dots = false` emits full dot bindings.
+    priv batch_dot_special: Set<u64> = Set.new<u64>()
+    /// Exact subset of `implicit_map` absent from `implicit` (empty when `!implicit_has_missing`).
+    priv implicit_missing: Set<str> = Set.new<str>()
+}
+
+/// Probe `blood.resolve.implicit_std_names()` once against `ix` so per-file projection skips repeated work.
+priv fn batch_implicit_names<N: NameLookup>(ix: N) -> BatchImplicitNames {
+    let prelude = blood.resolve.std_prelude()
+    let raw = blood.resolve.implicit_std_names()
+    let implicit: Vec<ProjectedName> = Vec.with_capacity<ProjectedName>(raw.len())
+    let implicit_map: Map<str, ()> = Map.with_capacity<str, ()>(raw.len())
+    let has_missing = false
+    let implicit_missing: Set<str> = Set.new<str>()
+    for std_nm in move raw {
+        implicit_map.insert_str_view(std_nm, ())
+        if NameLookup.hit_public(ix, std_nm) is ProbeHit.Hit { lineage } {
+            implicit.push(ProjectedName { key: ProjectedKey.Qualified { name: move std_nm }, lineage })
+        } else {
+            has_missing = true
+            let _ = implicit_missing.insert_str_view(std_nm)
+        }
+    }
+    BatchImplicitNames { prelude, implicit, implicit_map, implicit_has_missing: has_missing, implicit_missing }
+}
+
+/// Whether `k` is an eager dot name: `std`, `std.test.expect`, namespace-relative `std.*`
+/// shadows, or `self`/`*.self` prefixes that affect `namespace_prefix_exists` for
+/// `self.foo()` / `self<T>.foo()`.
+priv fn bd_is_eager_dot_name(k: str) -> bool {
+    k == "std" || k == "std.test.expect" || k == "std.test.fail_msg" || k == "std.test.assert_msg"
+        || k.ends_with(".std") || k.contains(".std.")
+        || k == "self" || k.starts_with("self.") || k.ends_with(".self") || k.contains(".self.")
+}
+
+/// Populate the shared batch-dot owner/side-effect and special-bucket indices once from a
+/// pre-sorted `DotIndex` with populated `resolved` rows. Public dot candidates themselves are not
+/// materialized because M2 emits only file-local private `SlotForm.dots`.
+///
+/// Precondition: `dot_ix` comes from a single `NameIndex`, so every public key maps to one
+/// lineage across buckets and between an entry's `lineage` and `owner_lineage`; a bucket that
+/// violates this or cannot be represented cleanly is routed to `batch_dot_special`.
+priv fn populate_batch_dots(dot_ix: DotIndex, mut imp: BatchImplicitNames) {
+    if !dot_ix.pre_sorted || dot_ix.resolved.len() != dot_ix.by_member.len() || dot_ix.by_member.len() == 0u64 {
+        return
+    }
+    let check_missing = imp.implicit_has_missing && imp.implicit_missing.len() > 0u64
+    let mkeys = dot_ix.by_member.keys_view()
+    imp.batch_dots_ready = false
+    let eager_seen: Set<str> = Set.new<str>()
+    let eager_names: Vec<str> = []
+    for mi in 0..mkeys.len {
+        let member = mkeys[mi]
+        let entries = dot_ix.resolved[mi]
+        if entries.len() == 0u64 { continue }
+        let bad_member = member.len == 0u64 || member.contains(".") || member.contains("\n")
+        if mi > std.u32.MAX.to_u64() || bad_member {
+            let _ = imp.batch_dot_special.insert(mi)
+            continue
+        }
+        let mi_u32 = mi.to_u32()
+        let has_row = false
+        let is_special = false
+        for ei in 0..entries.len() {
+            let e = entries[ei]
+            let ol = e.owner_len.to_u64()
+            if ol > e.name.len || !std.text.is_char_boundary(e.name, ol) || e.name.contains("\n") || vis_is_private(e.name) {
+                is_special = true
+                continue
+            }
+            if e.owner_lineage is Option.Some(olin) && ol > 0u64 {
+                let ow_raw = e.name[0u64..ol]
+                if !(check_missing && imp.implicit_map.contains_str(ow_raw)) {
+                    let prev_len = imp.batch_dot_owners.len()
+                    let oi = imp.batch_dot_owners.ensure_str<Vec<(u32, Lineage)>>(ow_raw, Vec.new<(u32, Lineage)>())
+                    let need_push = {
+                        let lst = imp.batch_dot_owners.values_view()[oi]
+                        lst.len() == 0u64 || lst[lst.len() - 1u64].0 != mi_u32
+                    }
+                    if need_push {
+                        imp.batch_dot_owners.push_at<str, (u32, Lineage)>(oi, (mi_u32, olin))
+                    } else {
+                        let lst = imp.batch_dot_owners.values_view()[oi]
+                        if lst[lst.len() - 1u64].1 != olin { is_special = true }
+                    }
+                    if oi == prev_len {
+                        let pd = ing_last_dot(ow_raw)
+                        if pd > 0u64 && pd < ow_raw.len {
+                            let parent = ow_raw[0u64..pd]
+                            if blood.resolve.dot_owner_class(parent) is blood.resolve.DotOwnerClass.Builtin { .. } || bd_is_eager_dot_name(ow_raw) {
+                                if eager_seen.insert_str_view(ow_raw) { eager_names.push(ow_raw.clone()) }
+                            } else {
+                                let ci = imp.batch_dot_children.ensure_str<Vec<str>>(parent, Vec.new<str>())
+                                imp.batch_dot_children.push_at<str, str>(ci, ow_raw.clone())
+                            }
+                        } else if bd_is_eager_dot_name(ow_raw) {
+                            if eager_seen.insert_str_view(ow_raw) { eager_names.push(ow_raw.clone()) }
+                        }
+                    }
+                }
+            }
+            if e.lineage is Option.None { continue }
+            if ol == 0u64 || ol >= e.name.len || e.name.byte(ol) != '.' {
+                is_special = true
+                continue
+            }
+            if e.name[ol + 1u64..e.name.len] != member {
+                is_special = true
+                continue
+            }
+            if check_missing && imp.implicit_map.contains_str(e.name) { continue }
+            if bd_is_eager_dot_name(e.name) && eager_seen.insert_str_view(e.name) {
+                eager_names.push(e.name.clone())
+            }
+            let ow = e.name[0u64..ol]
+            match blood.resolve.dot_owner_class(ow) {
+                blood.resolve.DotOwnerClass.Builtin { .. } => ()
+                blood.resolve.DotOwnerClass.NominalCandidate => {
+                    if check_missing && imp.implicit_missing.contains_str(ow) { continue }
+                    if e.owner_lineage is Option.None { is_special = true; continue }
+                }
+                blood.resolve.DotOwnerClass.Excluded => { is_special = true; continue }
+            }
+            has_row = true
+        }
+        if is_special { let _ = imp.batch_dot_special.insert(mi); continue }
+        if has_row { imp.batch_dots_ready = true }
+    }
+    let bad_dis: Vec<u64> = {
+        let out: Vec<u64> = []
+        let ok_keys = imp.batch_dot_owners.keys_view()
+        let ok_vals = imp.batch_dot_owners.values_view()
+        for oi in 0u64..ok_keys.len {
+            let ow = ok_keys[oi]
+            let pairs = ok_vals[oi].view_of()
+            if pairs.len == 0u64 { continue }
+            let want = pairs[0].1
+            let mismatch = false
+            for pi in 1u64..pairs.len {
+                if pairs[pi].1 != want { mismatch = true }
+            }
+            let di_bad: Option<u64> = Option.None
+            let pd = ing_last_dot(ow)
+            if pd > 0u64 && pd + 1u64 < ow.len && !ow.contains("\n") {
+                if dot_ix.by_member.index_of_str_opt(ow[pd + 1u64..ow.len]) is Option.Some(di_m) {
+                    if bd_resolved_find_name(dot_ix.resolved[di_m], ow) is Option.Some(elin) {
+                        if elin != want {
+                            mismatch = true
+                            di_bad = Option.Some(di_m)
+                        }
+                    }
+                }
+            }
+            if mismatch {
+                for pi in 0u64..pairs.len { out.push(pairs[pi].0.to_u64()) }
+                if di_bad is Option.Some(di_m) { out.push(di_m) }
+            }
+        }
+        out
+    }
+    for di in bad_dis { let _ = imp.batch_dot_special.insert(di) }
+    if imp.batch_dot_children.len() > 0u64 {
+        let extra_nested: Vec<str> = []
+        let ckeys = imp.batch_dot_children.keys_view()
+        let cvals = imp.batch_dot_children.values_view()
+        for ci in 0u64..ckeys.len {
+            let parent = ckeys[ci]
+            let promoted = imp.batch_dot_owners.contains_str(parent)
+            if !promoted && !(check_missing && imp.implicit_map.contains_str(parent)) {
+                let pd = ing_last_dot(parent)
+                if pd > 0u64 && pd + 1u64 < parent.len && !parent.contains("\n") {
+                    if dot_ix.by_member.index_of_str_opt(parent[pd + 1u64..parent.len]) is Option.Some(di_p) {
+                        promoted = bd_resolved_find_name(dot_ix.resolved[di_p], parent) is Option.Some
+                    }
+                }
+            }
+            if promoted {
+                for ch in cvals[ci].view_of() { extra_nested.push(ch.clone()) }
+            }
+        }
+        for ch in move extra_nested {
+            if eager_seen.insert_str_view(ch) { eager_names.push(move ch) }
+        }
+    }
+    if eager_names.len() > 0u64 {
+        for ow in eager_names.view_of() {
+            let name_di: u64 = std.u64.MAX
+            let pd = ing_last_dot(ow)
+            if pd > 0u64 && pd + 1u64 < ow.len && !ow.contains("\n") {
+                if dot_ix.by_member.index_of_str_opt(ow[pd + 1u64..ow.len]) is Option.Some(di_m) {
+                    if di_m <= std.u32.MAX.to_u64() && bd_resolved_find_name(dot_ix.resolved[di_m], ow) is Option.Some {
+                        name_di = di_m
+                        if !imp.batch_dot_special.contains(di_m) {
+                            let ei = imp.batch_dot_eager_by_di.ensure(di_m.to_u32(), Vec.new<str>())
+                            imp.batch_dot_eager_by_di.push_at<u32, str>(ei, ow.clone())
+                        }
+                    }
+                }
+            }
+            let owner_pairs: Vec<(u32, Lineage)> = match imp.batch_dot_owners.index_of_str_opt(ow) {
+                Option.Some(oi) => [p for p in imp.batch_dot_owners.values_view()[oi].view_of()],
+                Option.None => [],
+            }
+            for pair in owner_pairs.view_of() {
+                if pair.0.to_u64() != name_di && !imp.batch_dot_special.contains(pair.0.to_u64()) {
+                    let ei = imp.batch_dot_eager_by_di.ensure(pair.0, Vec.new<str>())
+                    imp.batch_dot_eager_by_di.push_at<u32, str>(ei, ow.clone())
+                }
+            }
+        }
+    }
+}
+
+/// Like [[batch_implicit_names]], also populating batch-dot side-effect indices via [[populate_batch_dots]].
+priv fn batch_implicit_names_with_dots<N: NameLookup>(ix: N, dot_ix: DotIndex) -> BatchImplicitNames {
+    let imp = batch_implicit_names(ix)
+    populate_batch_dots(dot_ix, mut imp)
+    imp
+}
+
+priv fn bd_owner_list_find(entries: [(u32, Lineage)], target: u64) -> Option<Lineage> {
+    if target > std.u32.MAX.to_u64() { return Option.None }
+    let t = target.to_u32()
+    let n = entries.len
+    if n <= 8u64 {
+        for i in 0u64..n { if entries[i].0 == t { return Option.Some(entries[i].1) } }
+        return Option.None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if entries[mid].0 < t { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < n && entries[lo].0 == t { Option.Some(entries[lo].1) } else { Option.None }
+}
+
+/// Binary-search a `bd_sort_dedup_resolved`-ordered bucket for `e.name == name`.
+priv fn bd_resolved_find_name(entries: view Vec<DotResolved>, name: str) -> Option<Lineage> {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match entries[mid].name.cmp(name) {
+            Ordering.Less => { lo = mid + 1u64 }
+            Ordering.Greater => { hi = mid }
+            Ordering.Equal => return entries[mid].lineage
+        }
+    }
+    Option.None
+}
+
+priv fn bd_di_pos(dot_dis: [u64], dot_di_set: Set<u64>, di: u64, need_pos: bool) -> Option<u64> {
+    if dot_di_set.len() > 0u64 {
+        if !dot_di_set.contains(di) { return Option.None }
+        if !need_pos { return Option.Some(0u64) }
+    }
+    for pos in 0u64..dot_dis.len {
+        if dot_dis[pos] == di { return Option.Some(pos) }
+    }
+    Option.None
+}
+
+/// Earliest `(pos, lineage)` in `dot_dis` order whose bucket emits owner `ow`.
+priv fn bd_owner_hit(
+    owners: Map<str, Vec<(u32, Lineage)>>,
+    ow: str,
+    dot_dis: [u64],
+    dot_di_set: Set<u64>,
+    need_pos: bool,
+) -> Option<(u64, Lineage)> {
+    let Option.Some(oi) = owners.index_of_str_opt(ow) else { return Option.None }
+    let entries = owners.values_view()[oi].view_of()
+    if entries.len == 0u64 { return Option.None }
+    if entries.len == 1u64 {
+        return match bd_di_pos(dot_dis, dot_di_set, entries[0].0.to_u64(), need_pos) {
+            Option.Some(pos) => Option.Some((pos, entries[0].1))
+            Option.None => Option.None
+        }
+    }
+    if dot_di_set.len() > 0u64 && entries.len < dot_dis.len {
+        let hits: u64 = 0u64
+        let only_di: u64 = 0u64
+        let only_lin = entries[0].1
+        for i in 0u64..entries.len {
+            let di = entries[i].0.to_u64()
+            if dot_di_set.contains(di) {
+                hits += 1u64
+                only_di = di
+                only_lin = entries[i].1
+                if hits > 1u64 { break }
+            }
+        }
+        if hits == 0u64 { return Option.None }
+        if hits == 1u64 {
+            if !need_pos { return Option.Some((0u64, only_lin)) }
+            for pos in 0u64..dot_dis.len {
+                if dot_dis[pos] == only_di { return Option.Some((pos, only_lin)) }
+            }
+            return Option.None
+        }
+    }
+    for pos in 0u64..dot_dis.len {
+        if bd_owner_list_find(entries, dot_dis[pos]) is Option.Some(lin) {
+            return Option.Some((pos, lin))
+        }
+    }
+    Option.None
+}
+
+/// Earliest `(pos, lineage)` in `dot_dis` order whose bucket emits `key` as either an owner
+/// prefix (`batch_dot_owners`) or a full entry name (`dot_ix.resolved[di(last_seg)]`).
+priv fn bd_key_hit(
+    imp: BatchImplicitNames,
+    dot_ix: DotIndex,
+    key: str,
+    dot_dis: [u64],
+    dot_di_set: Set<u64>,
+    need_pos: bool,
+) -> Option<(u64, Lineage)> {
+    let name_entry: Option<(u64, Lineage)> = Option.None
+    let d = ing_last_dot(key)
+    if d > 0u64 && d + 1u64 < key.len && !key.contains("\n") {
+        if dot_ix.by_member.index_of_str_opt(key[d + 1u64..key.len]) is Option.Some(di_m) {
+            if bd_di_pos(dot_dis, dot_di_set, di_m, false) is Option.Some(_) {
+                if bd_resolved_find_name(dot_ix.resolved[di_m], key) is Option.Some(elin) {
+                    name_entry = Option.Some((di_m, elin))
+                }
+            }
+        }
+    }
+    let Option.Some((di_m, elin)) = name_entry else {
+        return bd_owner_hit(imp.batch_dot_owners, key, dot_dis, dot_di_set, need_pos)
+    }
+    let Option.Some((opos, olin)) = bd_owner_hit(imp.batch_dot_owners, key, dot_dis, dot_di_set, true) else {
+        return match bd_di_pos(dot_dis, dot_di_set, di_m, need_pos) {
+            Option.Some(mpos) => Option.Some((mpos, elin))
+            Option.None => Option.None
+        }
+    }
+    let Option.Some(mpos) = bd_di_pos(dot_dis, dot_di_set, di_m, true) else {
+        return Option.Some((opos, olin))
+    }
+    // Within the same `dot_dis` bucket, entries are sorted by `name` and `key < key.x`, so the
+    // name-role entry `e.name == key` precedes any owner-role entry `key.x`.
+    if mpos <= opos {
+        Option.Some((mpos, elin))
+    } else {
+        Option.Some((opos, olin))
+    }
+}
+
+priv fn bd_hits_special_dot(refs: SurfaceRefs, dot_ix: DotIndex, imp: BatchImplicitNames) -> bool {
+    if imp.batch_dot_special.len() == 0u64 { return false }
+    for m in refs.dot_members {
+        if dot_ix.by_member.index_of_str_opt(m) is Option.Some(di) && imp.batch_dot_special.contains(di) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bd_sync_batch_dot_bindings(
+    refs: SurfaceRefs,
+    dot_ix: DotIndex,
+    imp: BatchImplicitNames,
+    base: Map<str, ()>,
+    mut head: str,
+    mut st: BdNamesState,
+) {
+    if !dot_ix.pre_sorted || dot_ix.resolved.len() != dot_ix.by_member.len() || (!imp.batch_dots_ready && imp.batch_dot_special.len() == 0u64) {
+        return
+    }
+    let dot_dis: Vec<u64> = Vec.with_capacity<u64>(refs.dot_members.len())
+    let hit_special = false
+    for m in refs.dot_members {
+        if dot_ix.by_member.index_of_str_opt(m) is Option.Some(di) {
+            dot_dis.push(di)
+            if imp.batch_dot_special.len() > 0u64 && imp.batch_dot_special.contains(di) {
+                hit_special = true
+            }
+        }
+    }
+    if dot_dis.len() == 0u64 { return }
+    if hit_special {
+        for di in dot_dis.view_of() {
+            bd_emit_dot_resolved_names(dot_ix.resolved[di], base, mut st)
+        }
+        return
+    }
+    let dis = dot_dis.view_of()
+    let dot_di_set: Set<u64> = Set.new<u64>()
+    if dis.len > 16u64 {
+        dot_di_set.reserve(dis.len)
+        for di in dis { let _ = dot_di_set.insert(di) }
+    }
+    if st.has_own_qual {
+        let oq_keys: Vec<str> = [k.clone() for k in st.own_qual_over.keys_view()]
+        for k in oq_keys.view_of() {
+            if bd_key_hit(imp, dot_ix, k, dis, dot_di_set, true) is Option.Some((_, lin)) {
+                bd_put_public_name(k, lin, base, mut st)
+            }
+        }
+    }
+    if imp.batch_dot_eager_by_di.len() > 0u64 {
+        for di in dis {
+            if di <= std.u32.MAX.to_u64() {
+                if imp.batch_dot_eager_by_di.index_of_opt(di.to_u32()) is Option.Some(ei) {
+                    for ow in imp.batch_dot_eager_by_di.values_view()[ei].view_of() {
+                        if !st.bindings.contains_str(ow) {
+                            if bd_key_hit(imp, dot_ix, ow, dis, dot_di_set, false) is Option.Some((_, olin)) {
+                                bd_put_public_name(ow, olin, base, mut st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let missed_ow: Set<str> = Set.new<str>()
+    let scan: u64 = 0u64
+    while scan < st.bindings.len() {
+        let k = st.bindings.keys_view()[scan]
+        scan += 1u64
+        if k.contains("\n") { continue }
+        let d = ing_last_dot(k)
+        let pending_ow: Option<Lineage> = Option.None
+        if d > 0u64 && d < k.len {
+            let ow = k[0u64..d]
+            if !st.bindings.contains_str(ow) && !(missed_ow.len() > 0u64 && missed_ow.contains_str(ow)) {
+                if bd_key_hit(imp, dot_ix, ow, dis, dot_di_set, false) is Option.Some((_, olin)) {
+                    std.text.clear(mut head)
+                    head.push(ow)
+                    pending_ow = Option.Some(olin)
+                } else if imp.batch_dot_owners.contains_str(ow) {
+                    let _ = missed_ow.insert_str_view(ow)
+                } else {
+                    let od = ing_last_dot(ow)
+                    if od > 0u64 && od + 1u64 < ow.len {
+                        if dot_ix.by_member.index_of_str_opt(ow[od + 1u64..ow.len]) is Option.Some(di_m) && bd_di_pos(dis, dot_di_set, di_m, false) is Option.Some(_) {
+                            let _ = missed_ow.insert_str_view(ow)
+                        }
+                    }
+                }
+            }
+        }
+        if pending_ow is Option.Some(olin) {
+            bd_put_public_name(head, olin, base, mut st)
+        }
+        let child_ci = imp.batch_dot_children.index_of_str_opt(st.bindings.keys_view()[scan - 1u64])
+        if child_ci is Option.Some(ci) {
+            for ch in imp.batch_dot_children.values_view()[ci].view_of() {
+                if !st.bindings.contains_str(ch) {
+                    if bd_key_hit(imp, dot_ix, ch, dis, dot_di_set, false) is Option.Some((_, olin)) {
+                        bd_put_public_name(ch, olin, base, mut st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// True when any qualified own pin matches `imp.implicit_missing` (so the caller falls back to full
+/// dot projection to preserve exact shadowing against synthetic missing-implicit fixtures).
+priv fn bd_own_hits_missing_implicit(own_unquals: Vec<ProjectedName>, imp: BatchImplicitNames) -> bool {
+    if !imp.implicit_has_missing || imp.implicit_missing.len() == 0u64 { return false }
+    for own in own_unquals {
+        if own.key is ProjectedKey.Qualified { name } && imp.implicit_missing.contains_str(name) { break true }
+    } else { false }
+}
+
+@inline
+priv fn bd_emit_resolved(name: str, lineage: Lineage, base: Map<str, ()>, mut probed: Map<str, ()>, mut packed: Vec<ProjectedName>) {
+    if name == "" || base.index_of_str_opt(name) is Option.Some { return }
+    let before = probed.len()
+    probed.insert_str_view(name, ())
+    if probed.len() > before {
+        packed.push(ProjectedName { key: ProjectedKey.Qualified { name: name.clone() }, lineage })
+    }
+}
+
+priv fn bd_emit_dot_resolved(entries: Vec<DotResolved>, base: Map<str, ()>, mut probed: Map<str, ()>, mut packed: Vec<ProjectedName>) {
+    for e in entries {
+        if e.lineage is Option.Some(lin) {
+            bd_emit_resolved(e.name, lin, base, mut probed, mut packed)
+        }
+        if e.owner_lineage is Option.Some(olin) && e.owner_len > 0u32 {
+            let ow = e.name[0u64..e.owner_len.to_u64()]
+            if base.index_of_str_opt(ow) is Option.None {
+                let before = probed.len()
+                probed.insert_str_view(ow, ())
+                if probed.len() > before {
+                    packed.push(ProjectedName { key: ProjectedKey.Qualified { name: ow.clone() }, lineage: olin })
+                }
+            }
+        }
+    }
+}
+
+/// Whether `name` was already probed: in the batch's shared `base` (its implicit names) or in
+/// this file's own `probed` additions, so no file copies `base`.
+@inline
+priv fn bd_probed(base: Map<str, ()>, probed: Map<str, ()>, name: str) -> bool {
+    base.index_of_str_opt(name) is Option.Some || probed.index_of_str_opt(name) is Option.Some
+}
+
+@inline
+priv fn bd_probe_packed_public<N: NameLookup>(
+    ix: N,
+    cand: str,
+    base: Map<str, ()>,
+    mut probed: Map<str, ()>,
+    mut packed: Vec<ProjectedName>,
+) {
+    if cand == "" { return }
+    if NameLookup.fast_miss(ix) {
+        if NameLookup.hit_public(ix, cand) is ProbeHit.Hit { lineage } {
+            if !bd_probed(base, probed, cand) {
+                probed.insert_str_view(cand, ())
+                packed.push(ProjectedName { key: ProjectedKey.Qualified { name: cand.clone() }, lineage })
+            }
+        }
+        return
+    }
+    if bd_probed(base, probed, cand) { return }
+    probed.insert_str_view(cand, ())
+    if NameLookup.hit_public(ix, cand) is ProbeHit.Hit { lineage } {
+        packed.push(ProjectedName { key: ProjectedKey.Qualified { name: cand.clone() }, lineage })
+    }
+}
+
+@inline
+priv fn bd_probe_public_ns_short<N: NameLookup>(
+    ix: N,
+    ns: str,
+    short: str,
+    base: Map<str, ()>,
+    mut probed: Map<str, ()>,
+    mut packed: Vec<ProjectedName>,
+) {
+    if short == "" { return }
+    if NameLookup.fast_miss(ix) {
+        if NameLookup.hit_public_parts(ix, ns, short) is ProbeHit.Hit { lineage } {
+            let cand: str = if ns == "" { short.clone() } else { "$ns.$short" }
+            if !bd_probed(base, probed, cand) {
+                probed.insert_str_view(cand, ())
+                packed.push(ProjectedName { key: ProjectedKey.Qualified { name: move cand }, lineage })
+            }
+        }
+        return
+    }
+    if ns == "" { bd_probe_packed_public(ix, short, base, mut probed, mut packed) }
+    else { bd_probe_packed_public(ix, "$ns.$short", base, mut probed, mut packed) }
+}
+
+@inline
+@overflow(wrap)
+priv fn bd_next_dot(s: str, from: u64) -> u64 {
+    let n = s.len
+    loop (i: u64 = from) {
+        if i >= n { break n }
+        if s.byte(i) == '.' { break i }
+        continue(i + 1)
+    }
+}
+
+priv fn bd_probe_priv_one<N: NameLookup>(
+    ix: N,
+    path: str,
+    file_pkg: blood.PackageId,
+    ns: str,
+    head: str,
+    trust: Option<blood.PackageTrust>,
+    single_ns: bool,
+    mut scratch: std.bytes.Bytes,
+    mut probed_priv_one: Map<str, ()>,
+    mut probed_priv: Set<str>,
+    mut packed: Vec<ProjectedName>,
+) {
+    let fast = NameLookup.fast_miss(ix)
+    if single_ns {
+        if probed_priv_one.contains_str(head) { return }
+        if !fast { probed_priv_one.insert_str_view(head, ()) }
+        match NameLookup.lookup_priv_pkg(ix, path, file_pkg, ns, head, trust) {
+            ProbeHit.Hit { lineage } => {
+                if fast { probed_priv_one.insert_str_view(head, ()) }
+                packed.push(ProjectedName {
+                    key: ProjectedKey.Unqual { key: blood.resolve.UnqualKey { ns: ns.clone(), short: head.clone() } },
+                    lineage,
+                })
+            }
+            ProbeHit.Missing => ()
+        }
+        return
+    }
+    batch_key_write_ns_short(mut scratch, ns, head)
+    if probed_priv.contains_bytes(scratch.view_of()) { return }
+    if !fast { let _ = probed_priv.insert(batch_ns_short_key(ns, head)) }
+    match NameLookup.lookup_priv_pkg(ix, path, file_pkg, ns, head, trust) {
+        ProbeHit.Hit { lineage } => {
+            if fast { let _ = probed_priv.insert(batch_ns_short_key(ns, head)) }
+            packed.push(ProjectedName {
+                key: ProjectedKey.Unqual { key: blood.resolve.UnqualKey { ns: ns.clone(), short: head.clone() } },
+                lineage,
+            })
+        }
+        ProbeHit.Missing => ()
+    }
+}
+
+/// Reusable state for projecting a file's visible bindings directly into `blood.Names.bindings`
+/// without intermediate `probed` or `Vec<ProjectedName>` allocations.
+priv struct BdNamesState {
+    priv bindings: Map<str, blood.Hash>
+    /// Qualified own-pin keys inserted before public projection; the first matching `imp.implicit`
+    /// or public hit overwrites the entry in place and removes the key from this set.
+    priv own_qual_over: Map<str, ()>
+    priv scratch: std.bytes.Bytes
+    priv str_buf: str
+    priv has_own_qual: bool
+    priv base_has_missing: bool
+}
+
+/// Cap on `dot_est` in `project_file_names_batch` so initial capacity arithmetic never wraps.
+priv const BD_NAMES_EST_CAP: u64 = 1u64 << 24u64
+
+@inline
+priv fn bd_write_unqual(mut out: str, ns: str, short: str) {
+    std.text.clear(mut out)
+    out.push(ns)
+    out.push("\n")
+    out.push(short)
+}
+
+@inline
+priv fn bd_clear_own_qual(mut st: BdNamesState, name: str) {
+    let _ = st.own_qual_over.remove(name)
+    if st.own_qual_over.len() == 0u64 { st.has_own_qual = false }
+}
+
+@inline
+priv fn bd_put_public_name(name: str, lineage: Lineage, base: Map<str, ()>, mut st: BdNamesState) {
+    if name == "" || (st.base_has_missing && base.contains_str(name)) { return }
+    let h = slot_target_handle(Target.Follow { lineage })
+    let prev = st.bindings.len()
+    let idx = st.bindings.ensure_str<blood.Hash>(name, h)
+    if idx < prev && st.has_own_qual && st.own_qual_over.contains_str(name) {
+        bd_clear_own_qual(mut st, name)
+        st.bindings.with_value_mut<str, blood.Hash>(idx, |mut slot: blood.Hash| -> () { slot = h })
+    }
+}
+
+priv fn bd_emit_dot_resolved_names(entries: view Vec<DotResolved>, base: Map<str, ()>, mut st: BdNamesState) {
+    for ei in 0..entries.len() {
+        let e = entries[ei]
+        if e.lineage is Option.Some(lin) {
+            bd_put_public_name(e.name, lin, base, mut st)
+        }
+        if e.owner_lineage is Option.Some(olin) && e.owner_len > 0u32 {
+            bd_put_public_name(e.name[0u64..e.owner_len.to_u64()], olin, base, mut st)
+        }
+    }
+}
+
+@inline
+priv fn bd_probe_public_name_batch(
+    lookup: BatchNameLookup,
+    cand: str,
+    base: Map<str, ()>,
+    mut st: BdNamesState,
+) {
+    if cand == "" { return }
+    if batch_table_hit_public(lookup.tbl, lookup.ix, cand) is ProbeHit.Hit { lineage } {
+        bd_put_public_name(cand, lineage, base, mut st)
+    }
+}
+
+@inline
+priv fn bd_probe_public_join_name_batch(
+    lookup: BatchNameLookup,
+    ns: str,
+    tail: str,
+    base: Map<str, ()>,
+    mut st: BdNamesState,
+) {
+    if tail == "" { return }
+    if ns == "" {
+        bd_probe_public_name_batch(lookup, tail, base, mut st)
+        return
+    }
+    let hit = batch_table_hit_public_join(lookup.tbl, lookup.ix, ns, tail, mut st.str_buf)
+    if hit is Option.Some(lineage) {
+        if st.base_has_missing && base.contains_str(st.str_buf) { return }
+        if !st.bindings.contains_str(st.str_buf)
+            || (st.has_own_qual && st.own_qual_over.contains_str(st.str_buf))
+        {
+            let h = slot_target_handle(Target.Follow { lineage })
+            let prev = st.bindings.len()
+            let idx = st.bindings.ensure_str<blood.Hash>(st.str_buf, h)
+            if idx < prev {
+                let _ = st.own_qual_over.remove(st.str_buf)
+                if st.own_qual_over.len() == 0u64 { st.has_own_qual = false }
+                st.bindings.with_value_mut<str, blood.Hash>(idx, |mut slot: blood.Hash| -> () { slot = h })
+            }
+        }
+    }
+}
+
+priv fn bd_probe_priv_name_batch(
+    tbl: BatchNameTable,
+    ix: NameIndex,
+    path: str,
+    file_pkg: blood.PackageId,
+    ns: str,
+    head: str,
+    trust: Option<blood.PackageTrust>,
+    mut st: BdNamesState,
+) {
+    bd_write_unqual(mut st.str_buf, ns, head)
+    if st.bindings.contains_str(st.str_buf) { return }
+    match batch_table_lookup_priv(tbl, ix, path, file_pkg, true, ns, head, trust, mut st.scratch) {
+        ProbeHit.Hit { lineage } => {
+            st.bindings.insert_str_view(st.str_buf, slot_target_handle(Target.Follow { lineage }))
+        }
+        ProbeHit.Missing => ()
+    }
+}
+
+priv struct BdProjectState {
+    priv packed: Vec<ProjectedName>
+    priv probed: Map<str, ()>
+    priv probed_priv_one: Map<str, ()>
+    priv probed_priv: Set<str>
+    priv scratch: std.bytes.Bytes
+    priv has_own_qual: bool
+}
+
+priv fn bd_init_project_state(
+    refs: SurfaceRefs,
+    own_unquals: Vec<ProjectedName>,
+    imp: BatchImplicitNames,
+    single_ns: bool,
+    only_ns: str,
+    fast_miss: bool,
+) -> BdProjectState {
+    // Emit this file's own pins before any public projection (`imp.implicit`, companion-owner
+    // probes, `refs.paths`, and `refs.dot_members`) and keep `own_qual_seen` separate from
+    // `probed`. `names_from_projected` is last-write-wins for qualified keys, so a cross-package
+    // `pub p.helper` always beats a same-file `priv p.helper` regardless of declaration order or
+    // `implicit_std_names()` membership (`docs/style.md`), while bare `helper()` stays
+    // pinned under `ProjectedKey.Unqual`.
+    let packed: Vec<ProjectedName> = Vec.with_capacity<ProjectedName>(own_unquals.len() + imp.implicit.len())
+    let probed_cap = if fast_miss { own_unquals.len() + 16u64 } else { refs.paths.len() + own_unquals.len() }
+    let priv_cap = if fast_miss { own_unquals.len() } else { refs.paths.len() + own_unquals.len() }
+    let probed: Map<str, ()> = Map.with_capacity<str, ()>(probed_cap)
+    let probed_priv_one: Map<str, ()> = if single_ns { Map.with_capacity<str, ()>(priv_cap) } else { Map.new<str, ()>() }
+    let probed_priv: Set<str> = if single_ns { Set.new<str>() } else { Set.with_capacity<str>(priv_cap) }
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let own_qual_seen: Map<str, ()> = Map.new<str, ()>()
+    let has_own_qual = false
+    for own in own_unquals {
+        match own.key {
+            ProjectedKey.Unqual { key } if single_ns && key.ns == only_ns => {
+                if probed_priv_one.index_of_str_opt(key.short) is Option.None {
+                    probed_priv_one.insert_str_view(key.short, ())
+                    packed.push(own.clone())
+                }
+            }
+            ProjectedKey.Qualified { name } => {
+                if own_qual_seen.index_of_str_opt(name) is Option.None {
+                    own_qual_seen.insert_str_view(name, ())
+                    packed.push(own.clone())
+                    has_own_qual = true
+                }
+            }
+            ProjectedKey.Unqual { key } => {
+                batch_key_write_ns_short(mut scratch, key.ns, key.short)
+                if !probed_priv.contains_bytes(scratch.view_of()) {
+                    let _ = probed_priv.insert(batch_ns_short_key(key.ns, key.short))
+                    packed.push(own.clone())
+                }
+            }
+        }
+    }
+    packed.append_cloned(imp.implicit)
+    BdProjectState {
+        packed: move packed,
+        probed: move probed,
+        probed_priv_one: move probed_priv_one,
+        probed_priv: move probed_priv,
+        scratch: move scratch,
+        has_own_qual,
+    }
+}
+
+/// Project this file's own pins and visible names from the one-owner R1 index.
+priv fn project_file_packed<N: NameLookup>(
+    refs: SurfaceRefs,
+    path: str,
+    own_unquals: Vec<ProjectedName>,
+    ix: N,
+    dot_ix: DotIndex,
+    imp: BatchImplicitNames,
+    trust: Option<blood.PackageTrust>,
+) -> Vec<ProjectedName> {
+    let single_ns = refs.namespaces.len() == 1
+    let only_ns: str = if single_ns { refs.namespaces[0] } else { "" }
+    let st = bd_init_project_state(refs, own_unquals, imp, single_ns, only_ns, NameLookup.fast_miss(ix))
+    let BdProjectState { packed, probed, probed_priv_one, probed_priv, scratch, has_own_qual } = move st
+    let file_pkg = NameLookup.pkg_id(ix, path)
+    if has_own_qual {
+        for own in own_unquals {
+            if own.key is ProjectedKey.Qualified { name } {
+                let d = ing_last_dot(name)
+                if d < name.len && d > 0 {
+                    if !bd_probed(imp.implicit_map, probed, name[0u64..d]) {
+                        bd_probe_packed_public(ix, name[0u64..d].clone(), imp.implicit_map, mut probed, mut packed)
+                    }
+                }
+            }
+        }
+    }
+    if refs.has_quote {
+        for qnm in blood.resolve.quote_std_names() {
+            bd_probe_packed_public(ix, qnm, imp.implicit_map, mut probed, mut packed)
+        }
+    }
+    for raw_p in refs.paths {
+        let first_dot = bd_next_dot(raw_p, 0)
+        if first_dot == raw_p.len {
+            // Fast path: undotted identifier (~85% of paths) — zero slice/split/Vec allocs.
+            bd_probe_public_ns_short(ix, "", raw_p, imp.implicit_map, mut probed, mut packed)
+            if imp.prelude.index_of_str_opt(raw_p) is Option.Some(pi) {
+                bd_probe_packed_public(ix, imp.prelude.values.get(pi), imp.implicit_map, mut probed, mut packed)
+            }
+            for ns in refs.namespaces {
+                if ns != "" { bd_probe_public_ns_short(ix, ns, raw_p, imp.implicit_map, mut probed, mut packed) }
+                bd_probe_priv_one(ix, path, file_pkg, ns, raw_p, trust, single_ns, mut scratch, mut probed_priv_one, mut probed_priv, mut packed)
+            }
+            continue
+        }
+        let seg0: str = raw_p[0u64..first_dot].clone()
+        let pref: str = match imp.prelude.index_of_str_opt(seg0) {
+            Option.Some(pi) => imp.prelude.values.get(pi).clone()
+            Option.None => ""
+        }
+        // A prelude type name's companions live under its own namespace (`u64.MAX` in `std.u64`,
+        // `str.from_utf8` in `std.text`), so a file that writes one projects that binding too:
+        // the resolver's own fallback rule cannot see a name the projection never carried.
+        let comp: str = match blood.resolve.prelude_companion_ns(seg0) {
+            Option.Some(cn) => { let c: str = "std."; c.push(cn); c }
+            Option.None => ""
+        }
+        bd_probe_public_ns_short(ix, "", seg0, imp.implicit_map, mut probed, mut packed)
+        if pref != "" { bd_probe_packed_public(ix, pref, imp.implicit_map, mut probed, mut packed) }
+        for ns in refs.namespaces {
+            if ns != "" { bd_probe_public_ns_short(ix, ns, seg0, imp.implicit_map, mut probed, mut packed) }
+            bd_probe_priv_one(ix, path, file_pkg, ns, seg0, trust, single_ns, mut scratch, mut probed_priv_one, mut probed_priv, mut packed)
+        }
+        let head: str = seg0
+        let pos = first_dot
+        while pos < raw_p.len {
+            let next_start = pos + 1
+            let next_dot = bd_next_dot(raw_p, next_start)
+            head.push(".")
+            head.push(raw_p[next_start..next_dot])
+            if pref != "" { pref.push("."); pref.push(raw_p[next_start..next_dot]) }
+            if comp != "" { comp.push("."); comp.push(raw_p[next_start..next_dot]) }
+            bd_probe_packed_public(ix, head, imp.implicit_map, mut probed, mut packed)
+            if pref != "" { bd_probe_packed_public(ix, pref, imp.implicit_map, mut probed, mut packed) }
+            if comp != "" { bd_probe_packed_public(ix, comp, imp.implicit_map, mut probed, mut packed) }
+            for ns in refs.namespaces {
+                if ns != "" { bd_probe_packed_public(ix, "$ns.$head", imp.implicit_map, mut probed, mut packed) }
+            }
+            pos = next_dot
+        }
+    }
+    for m in refs.dot_members {
+        if dot_ix.by_member.index_of_str_opt(m) is Option.Some(di) {
+            if dot_ix.pre_sorted && dot_ix.resolved.len() == dot_ix.by_member.len() {
+                bd_emit_dot_resolved(dot_ix.resolved[di], imp.implicit_map, mut probed, mut packed)
+            } else if dot_ix.pre_sorted {
+                let cands = dot_ix.by_member.values_view()[di]
+                for ci in 0..cands.len() {
+                    let cand = cands[ci]
+                    let d = ing_last_dot(cand)
+                    bd_probe_packed_public(ix, cand, imp.implicit_map, mut probed, mut packed)
+                    if d < cand.len && d > 0 {
+                        let ow = cand[0u64..d]
+                        if !bd_probed(imp.implicit_map, probed, ow) {
+                            bd_probe_packed_public(ix, ow.clone(), imp.implicit_map, mut probed, mut packed)
+                        }
+                    }
+                }
+            } else {
+                let candidates = dot_ix.by_member.values.get(di).clone()
+                candidates.sort()
+                candidates.dedup()
+                for ci in 0..candidates.len() {
+                    let cand = candidates[ci]
+                    let d = ing_last_dot(cand)
+                    if d >= cand.len {
+                        if !bd_is_dot_owner(ix, "") { continue }
+                        bd_probe_packed_public(ix, cand, imp.implicit_map, mut probed, mut packed)
+                    } else {
+                        let owner = cand[0u64..d].clone()
+                        if !bd_is_dot_owner(ix, owner) { continue }
+                        bd_probe_packed_public(ix, cand, imp.implicit_map, mut probed, mut packed)
+                        if d > 0 { bd_probe_packed_public(ix, owner, imp.implicit_map, mut probed, mut packed) }
+                    }
+                }
+            }
+        }
+    }
+    packed
+}
+
+/// Project this file's own pins and visible names directly into a minimal `blood.Names` (leaving
+/// `by_hash` empty; see [[names_from_projected]]) against a batch-wide flat `BatchNameTable`.
+/// When `include_dots` is true, matches the exact `bindings` key/value set and insertion order of
+/// `names_from_projected(project_file_packed(...))` (for `\n`-free namespaces, short names, and
+/// qualified keys, matching `blood.resolve.unqual_key`). When `include_dots` is false, omits
+/// general `refs.dot_members` rows and materializes only side-effect owners and `own_qual_over`
+/// overrides via [[bd_sync_batch_dot_bindings]] (falling back to full dot emission on special buckets).
+priv fn project_file_names_batch(
+    refs: SurfaceRefs,
+    path: str,
+    own_unquals: Vec<ProjectedName>,
+    ix: NameIndex,
+    tbl: BatchNameTable,
+    dot_ix: DotIndex,
+    imp: BatchImplicitNames,
+    trust: Option<blood.PackageTrust>,
+    include_dots: bool,
+) -> blood.Names {
+    let use_resolved = include_dots && dot_ix.pre_sorted && dot_ix.resolved.len() == dot_ix.by_member.len()
+    let dot_dis: Vec<u64> = if use_resolved { Vec.with_capacity<u64>(refs.dot_members.len()) } else { [] }
+    let dot_est: u64 = 0u64
+    if use_resolved {
+        for m in refs.dot_members {
+            if dot_ix.by_member.index_of_str_opt(m) is Option.Some(di) {
+                dot_dis.push(di)
+                let add = dot_ix.resolved[di].len()
+                dot_est = if add >= BD_NAMES_EST_CAP - dot_est { BD_NAMES_EST_CAP } else { dot_est + add }
+            }
+        }
+    }
+    let init_cap: u64 = if include_dots {
+        own_unquals.len() + imp.implicit.len() + dot_est + dot_est / 4u64 + 16u64
+    } else {
+        own_unquals.len() + imp.implicit.len() + 32u64
+    }
+    let st = BdNamesState {
+        bindings: Map.with_capacity<str, blood.Hash>(init_cap),
+        own_qual_over: Map.new<str, ()>(),
+        scratch: std.bytes.Bytes.with_capacity(128u64),
+        str_buf: std.text.with_capacity(64u64),
+        has_own_qual: false,
+        base_has_missing: imp.implicit_has_missing,
+    }
+    let had_own_qual = false
+    for own in own_unquals {
+        let h = slot_target_handle(Target.Follow { lineage: own.lineage })
+        match own.key {
+            ProjectedKey.Unqual { key } => {
+                bd_write_unqual(mut st.str_buf, key.ns, key.short)
+                let _ = st.bindings.ensure_str<blood.Hash>(st.str_buf, h)
+            }
+            ProjectedKey.Qualified { name } => {
+                let prev = st.bindings.len()
+                let idx = st.bindings.ensure_str<blood.Hash>(name, h)
+                if idx == prev {
+                    st.own_qual_over.insert_str_view(name, ())
+                    st.has_own_qual = true
+                    had_own_qual = true
+                }
+            }
+        }
+    }
+    for pn in imp.implicit {
+        let h = slot_target_handle(Target.Follow { lineage: pn.lineage })
+        match pn.key {
+            ProjectedKey.Unqual { key } => {
+                bd_write_unqual(mut st.str_buf, key.ns, key.short)
+                st.bindings.insert_str_view(st.str_buf, h)
+            }
+            ProjectedKey.Qualified { name } => {
+                let prev = st.bindings.len()
+                let idx = st.bindings.ensure_str<blood.Hash>(name, h)
+                if idx < prev {
+                    if st.has_own_qual && st.own_qual_over.contains_str(name) {
+                        bd_clear_own_qual(mut st, name)
+                    }
+                    st.bindings.with_value_mut<str, blood.Hash>(idx, |mut slot: blood.Hash| -> () { slot = h })
+                }
+            }
+        }
+    }
+    let base = imp.implicit_map
+    let file_pkg = pkg_id_of_path(ix.pkgs, path)
+    let lookup = BatchNameLookup { ix, tbl }
+    let has_privs = batch_table_has_privs(tbl, ix)
+    let head: str = std.text.with_capacity(64u64)
+    let pref: str = std.text.with_capacity(64u64)
+    let comp: str = std.text.with_capacity(64u64)
+    if had_own_qual {
+        for own in own_unquals {
+            if own.key is ProjectedKey.Qualified { name } {
+                let d = ing_last_dot(name)
+                if d < name.len && d > 0 {
+                    std.text.clear(mut head)
+                    head.push(name[0u64..d])
+                    if !st.bindings.contains_str(head) || (st.has_own_qual && st.own_qual_over.contains_str(head)) {
+                        bd_probe_public_name_batch(lookup, head, base, mut st)
+                    }
+                }
+            }
+        }
+    }
+    if refs.has_quote {
+        for qnm in blood.resolve.quote_std_names() {
+            bd_probe_public_name_batch(lookup, qnm, base, mut st)
+        }
+    }
+    for raw_p in refs.paths {
+        let first_dot = bd_next_dot(raw_p, 0)
+        if first_dot == raw_p.len {
+            bd_probe_public_name_batch(lookup, raw_p, base, mut st)
+            if imp.prelude.index_of_str_opt(raw_p) is Option.Some(pi) {
+                bd_probe_public_name_batch(lookup, imp.prelude.values_view()[pi], base, mut st)
+            }
+            for ns in refs.namespaces {
+                if ns != "" { bd_probe_public_join_name_batch(lookup, ns, raw_p, base, mut st) }
+                if has_privs { bd_probe_priv_name_batch(tbl, ix, path, file_pkg, ns, raw_p, trust, mut st) }
+            }
+            continue
+        }
+        std.text.clear(mut head)
+        head.push(raw_p[0u64..first_dot])
+        let has_pref = false
+        if imp.prelude.index_of_str_opt(head) is Option.Some(pi) {
+            std.text.clear(mut pref)
+            pref.push(imp.prelude.values_view()[pi])
+            has_pref = pref.len > 0u64
+        }
+        let has_comp = false
+        if blood.resolve.prelude_companion_ns(head) is Option.Some(cn) {
+            std.text.clear(mut comp)
+            comp.push("std.")
+            comp.push(cn)
+            has_comp = true
+        }
+        bd_probe_public_name_batch(lookup, head, base, mut st)
+        if has_pref { bd_probe_public_name_batch(lookup, pref, base, mut st) }
+        for ns in refs.namespaces {
+            if ns != "" { bd_probe_public_join_name_batch(lookup, ns, head, base, mut st) }
+            if has_privs { bd_probe_priv_name_batch(tbl, ix, path, file_pkg, ns, head, trust, mut st) }
+        }
+        let pos = first_dot
+        while pos < raw_p.len {
+            let next_start = pos + 1
+            let next_dot = bd_next_dot(raw_p, next_start)
+            let seg = raw_p[next_start..next_dot]
+            head.push(".")
+            head.push(seg)
+            if has_pref { pref.push("."); pref.push(seg) }
+            if has_comp { comp.push("."); comp.push(seg) }
+            bd_probe_public_name_batch(lookup, head, base, mut st)
+            if has_pref { bd_probe_public_name_batch(lookup, pref, base, mut st) }
+            if has_comp { bd_probe_public_name_batch(lookup, comp, base, mut st) }
+            for ns in refs.namespaces {
+                if ns != "" { bd_probe_public_join_name_batch(lookup, ns, head, base, mut st) }
+            }
+            pos = next_dot
+        }
+    }
+    if !include_dots {
+        bd_sync_batch_dot_bindings(refs, dot_ix, imp, base, mut head, mut st)
+        return blood.Names {
+            bindings: move st.bindings,
+            by_hash: Map.new<blood.Hash, Vec<str>>(),
+            prelude: imp.prelude.clone(),
+        }
+    }
+    if use_resolved {
+        for di in dot_dis {
+            bd_emit_dot_resolved_names(dot_ix.resolved[di], base, mut st)
+        }
+    } else {
+        for m in refs.dot_members {
+            if dot_ix.by_member.index_of_str_opt(m) is Option.Some(di) {
+                if dot_ix.pre_sorted {
+                    let cands = dot_ix.by_member.values_view()[di]
+                    for ci in 0..cands.len() {
+                        let cand = cands[ci]
+                        let d = ing_last_dot(cand)
+                        bd_probe_public_name_batch(lookup, cand, base, mut st)
+                        if d < cand.len && d > 0 {
+                            std.text.clear(mut head)
+                            head.push(cand[0u64..d])
+                            if !st.bindings.contains_str(head) || (st.has_own_qual && st.own_qual_over.contains_str(head)) {
+                                bd_probe_public_name_batch(lookup, head, base, mut st)
+                            }
+                        }
+                    }
+                } else {
+                    let candidates = dot_ix.by_member.values.get(di).clone()
+                    candidates.sort()
+                    candidates.dedup()
+                    for ci in 0..candidates.len() {
+                        let cand = candidates[ci]
+                        let d = ing_last_dot(cand)
+                        if d >= cand.len {
+                            if !bd_is_dot_owner(lookup, "") { continue }
+                            bd_probe_public_name_batch(lookup, cand, base, mut st)
+                        } else {
+                            std.text.clear(mut head)
+                            head.push(cand[0u64..d])
+                            if !bd_is_dot_owner(lookup, head) { continue }
+                            bd_probe_public_name_batch(lookup, cand, base, mut st)
+                            if d > 0 { bd_probe_public_name_batch(lookup, head, base, mut st) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    blood.Names {
+        bindings: move st.bindings,
+        by_hash: Map.new<blood.Hash, Vec<str>>(),
+        prelude: imp.prelude.clone(),
+    }
+}
+
+/// Reconstruct a minimal `blood.Names` from a portable `Vec<ProjectedName>` inside an M2 worker.
+/// Deliberately omits `blood.testing_alias` on both unique and repeat qualified keys (matching
+/// `names_bind_one`, since projection already probes the written spelling) and leaves `by_hash`
+/// empty: M2's `resolve_session_item` skips `slot_names`, and the cold reverse-lookup readers in
+/// `blood.resolve` (`AmbiguousProvider`, `item_private_target_label`, and `slot_names`) fall back
+/// to scanning `bindings` (skipping `\n`-delimited unqualified keys) when `by_hash` is empty.
+priv fn names_from_projected(packed: Vec<ProjectedName>) -> blood.Names {
+    let names = blood.Names {
+        bindings: Map.with_capacity<str, blood.Hash>(packed.len()),
+        by_hash: Map.new<blood.Hash, Vec<str>>(),
+        prelude: blood.resolve.std_prelude(),
+    }
+    for pn in packed {
+        let h = slot_target_handle(Target.Follow { lineage: pn.lineage })
+        match pn.key {
+            ProjectedKey.Unqual { key } => names.bindings.insert(blood.resolve.unqual_key(key.ns, key.short), h)
+            ProjectedKey.Qualified { name } => {
+                let prev = names.bindings.len()
+                let idx = names.bindings.ensure_str<blood.Hash>(name, h)
+                if idx < prev {
+                    names.bindings.with_value_mut<str, blood.Hash>(idx, |mut slot: blood.Hash| -> () { slot = h })
+                }
+            }
+        }
+    }
+    names
+}

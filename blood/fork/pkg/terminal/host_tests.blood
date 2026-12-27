@@ -1,0 +1,943 @@
+/// `Host.read`'s one read, as the loop decides it: a signal that interrupts the read before a byte
+/// (`EINTR`, a resize handler without `SA_RESTART`, a `kill`) runs it again, and only a real error
+/// stops the host. Reading `-1` there tore the terminal's mode down on a window resize.
+namespace terminal;
+
+priv fn host_from_fds(in_fd: i32, out_fd: i32) -> Host { Host.from_fds(in_fd, out_fd) }
+
+test "an interrupted host read is retried, not read as the terminal closing" {
+    assert host_read_meaning(Result.Err(std.os.EINTR)) is HostRead.Retry
+    assert host_read_meaning(Result.Err(std.os.EIO)) is HostRead.Failed { code } && code == std.os.EIO
+    assert host_read_meaning(Result.Err(std.os.EAGAIN)) is HostRead.Failed { code } && code == std.os.EAGAIN
+    assert host_read_meaning(Result.Err(0i32)) is HostRead.Failed { code } && code == 1i32
+    assert host_read_meaning(Result.Ok(0i64)) is HostRead.End
+    assert host_read_meaning(Result.Ok(-1i64)) is HostRead.Failed { code } && code == 1i32
+    assert host_read_meaning(Result.Ok(3i64)) is HostRead.Bytes { n } && n == 3u64
+}
+
+priv fn ht_bytes_eq(b: std.bytes.Bytes, want: str) -> bool {
+    b.len() == want.len && for i in 0..want.len { if b.byte(i) != want.byte(i) { break false } } else { true }
+}
+
+test "inline reservation clamps both enter and exit cursor moves to terminal height" {
+    // Requested 10 rows on a 4-row terminal -> clamped n = 4 (3 LFs, CSI 3 A, CSI 3 B).
+    let (on_clamp, off_clamp) = host_inline_seqs(10u16, 4u16)
+    assert ht_bytes_eq(on_clamp, "\r\u{1b}[J\n\n\n\u{1b}[3A\u{1b}7")
+    assert ht_bytes_eq(off_clamp, "\u{1b}8\u{1b}[0m\r\u{1b}[3B\n")
+
+    // Requested 5 rows on a 1-row terminal -> n = 1, no CSI ... B move at all.
+    let (on_one, off_one) = host_inline_seqs(5u16, 1u16)
+    assert ht_bytes_eq(on_one, "\r\u{1b}[J\u{1b}7")
+    assert ht_bytes_eq(off_one, "\u{1b}8\u{1b}[0m\r\n")
+
+    // Requested 3 rows on a 24-row terminal -> n = 3 (CSI 2 A / CSI 2 B).
+    let (on_fit, off_fit) = host_inline_seqs(3u16, 24u16)
+    assert ht_bytes_eq(on_fit, "\r\u{1b}[J\n\n\u{1b}[2A\u{1b}7")
+    assert ht_bytes_eq(off_fit, "\u{1b}8\u{1b}[0m\r\u{1b}[2B\n")
+}
+
+test "host_inline_reserve stops host and reports real errno when set_prop_for fails" {
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        // Without entry or cleanup ownership, host_inline_apply fails with EINVAL (not EIO).
+        let h = Host { guard: HostGuard {}, in_fd: -1, out_fd: -1, active: true, status: 0, opts: HostOptions { inline: 10 } }
+        host_inline_reserve(mut h, 4u16)
+        assert !h.is_tty()
+        assert h.status() == std.os.EINVAL
+        let rc = Host.close(move h)
+        assert rc == std.os.EINVAL
+    }
+}
+
+test "run_options resolves BLOOD_TERM_CLOCK at the shell edge" {
+    provide { std.sys.Env.Test } {
+        assert !step_clock_wanted(run_options())
+        std.sys.Env.Test.set("BLOOD_TERM_CLOCK", "step")
+        assert step_clock_wanted(run_options())
+    }
+}
+
+test "host read_from caps infinite wait to pending lone Esc and preserves split CSI on a real pipe" {
+    let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let made: bool = try { let _ = std.sys.ProcSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false }
+        if !made { false } else {
+            let h = host_from_fds(-1, -1)
+            let s = input_stream()
+            let rx = std.bytes.Bytes.with_capacity(64)
+
+            // 1. Lone Esc: writer stays open with no follow-up bytes; poll wait caps to 25 ms and flushes KEY_ESCAPE.
+            let w1: bool = provide { std.mem.Arena } {
+                let b: [u8] = std.slice.new<u8>(1, 27u8)
+                try { std.os.Libc.write(fds.write, b)? == 1 } catch { std.os.Errno { .. } => false }
+            }
+            let n1: i64 = provide { std.mem.Arena } {
+                let buf: [u8] = std.slice.new<u8>(64, 0u8)
+                let n: i64 = h.read_from(fds.read, s.wait_deadline(0), mut buf)
+                if n > 0 { rx.push_bytes(buf[0..n.to_u64()]) }
+                n
+            }
+            let e1: Event = decode(mut s, rx.view_of(), std.perf.now_ns())
+            let dl1: u64 = s.wait_deadline(0)
+            let t_wait: u64 = std.perf.now_ns()
+            let n2: i64 = provide { std.mem.Arena } {
+                let buf: [u8] = std.slice.new<u8>(64, 0u8)
+                let n: i64 = h.read_from(fds.read, dl1, mut buf)
+                if n > 0 { rx.push_bytes(buf[0..n.to_u64()]) }
+                n
+            }
+            let t_done: u64 = std.perf.now_ns()
+            let e2: Event = decode(mut s, rx.view_of(), t_done)
+            compact_input(mut s, mut rx)
+
+            // 2. Split CSI on the same pipe: ESC arrives first, then "[A" arrives before the 25 ms deadline.
+            let w2: bool = provide { std.mem.Arena } {
+                let b: [u8] = std.slice.new<u8>(1, 27u8)
+                try { std.os.Libc.write(fds.write, b)? == 1 } catch { std.os.Errno { .. } => false }
+            }
+            let n3: i64 = provide { std.mem.Arena } {
+                let buf: [u8] = std.slice.new<u8>(64, 0u8)
+                let n: i64 = h.read_from(fds.read, s.wait_deadline(0), mut buf)
+                if n > 0 { rx.push_bytes(buf[0..n.to_u64()]) }
+                n
+            }
+            let e3: Event = decode(mut s, rx.view_of(), std.perf.now_ns())
+            let w3: bool = provide { std.mem.Arena } {
+                let b: [u8] = std.slice.new<u8>(2, 0u8)
+                b[0] = '['
+                b[1] = 'A'
+                try { std.os.Libc.write(fds.write, b)? == 2 } catch { std.os.Errno { .. } => false }
+            }
+            let n4: i64 = provide { std.mem.Arena } {
+                let buf: [u8] = std.slice.new<u8>(64, 0u8)
+                let n: i64 = h.read_from(fds.read, s.wait_deadline(0), mut buf)
+                if n > 0 { rx.push_bytes(buf[0..n.to_u64()]) }
+                n
+            }
+            let e4: Event = decode(mut s, rx.view_of(), std.perf.now_ns())
+            let esc_dl_cleared: bool = s.deadline == 0
+
+            h.active = false
+            let _ = Host.close(move h)
+            let _ = try { std.os.close(move std.os.from_raw(fds.read))?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+            let _ = try { std.os.close(move std.os.from_raw(fds.write))?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+
+            let waited: u64 = t_done - t_wait
+            let esc_ok: bool = w1 && n1 == 1 && (e1 is Event.None) && dl1 != 0 && n2 == 0
+                && e2 == Event.Key { code: KEY_ESCAPE, mods: 0, kind: KEY_PRESS, key: KEY_ESCAPE, us_key: Option<u32>.None }
+                && waited >= 20_000_000 && waited < 500_000_000
+            let csi_ok: bool = w2 && n3 == 1 && (e3 is Event.None) && w3 && n4 == 2
+                && e4 == Event.Key { code: KEY_UP, mods: 0, kind: KEY_PRESS, key: KEY_UP, us_key: Option<u32>.None }
+                && esc_dl_cleared
+            esc_ok && csi_ok
+        }
+    }
+    assert ok
+}
+
+test "r1 paste split at cap, pixel mode order, host policy filter, short buf and paste resize deferral" {
+    let term_end: [u8; 6] = [27u8, 91u8, 50u8, 48u8, 49u8, 126u8]
+    for sp in 1..6 {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6 + PASTE_MAX_BYTES + 6)
+        buf.push_bytes(b"\x1b[200~")
+        buf.resize(6 + PASTE_MAX_BYTES, 'a')
+        buf.push_bytes(term_end[0..sp])
+        let d: Decoder = decoder()
+        assert next_event(buf.view_of(), mut d, false) is Event.None && !d.overflow
+        buf.push_bytes(term_end[sp..6])
+        let ev: Event = next_event(buf.view_of(), mut d, false)
+        assert ev is Event.Paste { span } && span.len.to_u64() == PASTE_MAX_BYTES
+    }
+    let over: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6 + PASTE_MAX_BYTES + 7)
+    over.push_bytes(b"\x1b[200~")
+    over.resize(6 + PASTE_MAX_BYTES + 1, 'a')
+    over.push_byte(27u8)
+    let dov: Decoder = decoder()
+    assert next_event(over.view_of(), mut dov, false) is Event.None && dov.overflow
+
+    let mp: Modes = Modes {}
+    mp.hear(Event.Mode { mode: 1016, value: 2 }, InputForm {})
+    assert mp.want == 0
+    mp.hear(Event.Resize { cols: 80, rows: 24, width: 800, height: 480, inband: true }, InputForm { w: 10, h: 20 })
+    assert mp.want == MODE_PIXELS
+    let mp_off: Modes = Modes { mouse: false }
+    mp_off.hear(Event.Mode { mode: 1016, value: 2 }, InputForm {})
+    mp_off.hear(Event.Resize { cols: 80, rows: 24, width: 800, height: 480, inband: true }, InputForm { w: 10, h: 20 })
+    assert mp_off.want == 0
+
+    let want_all: Modes = Modes { want: MODE_KITTY | MODE_PIXELS | MODE_THEME | MODE_UNICODE | ASK_GROUND }
+    assert host_allowed_modes(HostOptions { mouse: false, kitty: false, probes: false }, want_all) == 0
+    assert (host_allowed_modes(HostOptions { inline: 4 }, want_all) & MODE_PIXELS) == 0
+    assert (host_allowed_modes(HostOptions { mouse: false }, want_all) & MODE_PIXELS) == 0
+    assert host_allowed_modes(HostOptions {}, want_all) == (MODE_KITTY | MODE_PIXELS | MODE_THEME | MODE_UNICODE | ASK_GROUND)
+
+    let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let h: Host = host_from_fds(-1, -1)
+        h.pending_resize = true
+        let small: [u8; 16] = [0; 16]
+        let rc_short: i64 = h.read_from(-1, 0, mut small)
+        let still_active: bool = h.is_tty() && h.pending_resize
+        let big: [u8; 64] = [0; 64]
+        let rc_full: i64 = h.read_from(-1, 0, mut big)
+        let got_resize: bool = rc_full > 0 && std.bytes.eq(big[0..4], b"\x1b[=4")
+        let cleared: bool = !h.pending_resize
+        host_note_input_bytes(mut h, b"\x1b[200~abc\x1b[=48;1;2;0;0t")
+        let in_p1: bool = host_in_paste(h)
+        host_note_input_bytes(mut h, b"def\x1b[201~")
+        let in_p2: bool = !host_in_paste(h)
+        host_note_input_bytes(mut h, b"\x1b[200~xy")
+        host_note_input_bytes(mut h, b"\x03")
+        let in_p3_stay: bool = host_in_paste(h)
+        host_note_input_bytes(mut h, b"tail\x1b[201~")
+        let in_p3: bool = in_p3_stay && !host_in_paste(h)
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+        rc_short == HOST_READ_SHORT_BUF && still_active && got_resize && cleared && in_p1 && in_p2 && in_p3
+    }
+    assert ok
+}
+
+priv fn ht_close_fd(fd: i32) needs { std.os.Libc } {
+    if fd >= 0i32 {
+        let _ = try { std.os.close(move std.os.from_raw(fd))?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+    }
+}
+
+test "r4 Host.from_fds isolates mismatched ExitCleanup slot and normalizes Host status sign" {
+    assert host_norm_errno(0i32) == 0i32
+    assert host_norm_errno(std.os.EBADF) == std.os.EBADF
+    assert host_norm_errno(-std.os.EIO) == std.os.EIO
+    assert host_norm_errno(-2147483647i32 - 1i32) == std.os.EIO
+    let neg_stopped: i32 = provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let hs = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: -1i32, active: true, status: 0i32 }
+        host_stop(mut hs, -std.os.EIO)
+        let st: i32 = hs.status()
+        let rc: i32 = Host.close(move hs)
+        if st == std.os.EIO && rc == std.os.EIO { st } else { -1i32 }
+    }
+    assert neg_stopped == std.os.EIO
+
+    if std.os.target_os() >= 2u8 {
+        let hw: Host = Host.from_fds(0i32, 1i32)
+        assert !hw.is_tty() && hw.status() == std.os.ENOSYS
+        let rcw: i32 = provide { HostSys, std.os.Libc, std.os.ExitCleanup } { Host.close(move hw) }
+        assert rcw == std.os.ENOSYS
+    } else {
+        let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.sys.Env.Empty, std.mem.Arena } {
+            let pa: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            let pb: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            let p_ok: bool = (try { let _ = std.sys.ProcSys.pipe(mut pa)?; true } catch { std.os.Errno { .. } => false })
+                && (try { let _ = std.sys.ProcSys.pipe(mut pb)?; true } catch { std.os.Errno { .. } => false })
+            let reg_ok: bool = p_ok && (try { let _ = std.os.ExitCleanup.register(pa.write, b"INV-A", -1i32, 0i32)?; true } catch { std.os.Errno { .. } => false })
+            let res: bool = if !reg_ok {
+                false
+            } else {
+                // Borrowed host on pipe B must not emit or clear pipe A's ExitCleanup registration.
+                let hb: Host = Host.from_fds(pb.read, pb.write)
+                let e: Encoder = new_encoder(false)
+                let _ = tpt_define(mut e, [0x112233u32])
+                let wrote_b: bool = hb.write(b"OK-B")
+                let shape_refused: bool = !hb.set_cursor_shape(CursorShape.Bar)
+                let color_refused: bool = !hb.set_cursor_color(1u8, 2u8, 3u8)
+                let pal_refused: bool = !hb.set_palette(mut e)
+                let step_refused: bool = (try host_step(mut hb, b"ON-B", b"OFF-B")) is .Err { .. }
+                let rc_b: i32 = Host.close(move hb)
+                let got_b: str = ot_read_avail(pb.read)
+                let a_still_empty: bool = ot_read_avail(pa.read) == ""
+
+                // Borrowed host on pipe A without any mode/prop step also leaves caller's cleanup intact.
+                let ha_idle: Host = Host.from_fds(-1i32, pa.write)
+                let rc_ai: i32 = Host.close(move ha_idle)
+                let a_still_empty2: bool = ot_read_avail(pa.read) == ""
+
+                // Pipe A's registration is still intact and flushes only when finished.
+                let fin_rc: i32 = std.os.ExitCleanup.finish()
+                let got_a: str = ot_read_avail(pa.read)
+
+                // Failed entry on a pipe returns positive ENOTTY.
+                let rejected: Host = host_open_fds(pa.read, pa.write, HostOptions {})
+                let rej_ok: bool = !rejected.is_tty() && rejected.status() == ENOTTY
+                let rej_rc: i32 = Host.close(move rejected)
+
+                wrote_b && shape_refused && color_refused && pal_refused && step_refused
+                    && rc_b == 0i32 && got_b == "OK-B" && a_still_empty
+                    && rc_ai == 0i32 && a_still_empty2
+                    && fin_rc == 0i32 && got_a == "INV-A"
+                    && rej_ok && rej_rc == ENOTTY
+            }
+            if !res && reg_ok { let _ = std.os.ExitCleanup.clear(); }
+            ht_close_fd(pa.read)
+            ht_close_fd(pa.write)
+            ht_close_fd(pb.read)
+            ht_close_fd(pb.write)
+            res
+        }
+        assert ok
+    }
+}
+
+test "r5 paste timeout expiry delivers deferred resize and synthetic reports keep paste_match" {
+    let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        let hp: Host = host_from_fds(-1i32, -1i32)
+        host_note_input_bytes_at(mut hp, b"\x1b[200~", 100u64, false)
+        let p1: bool = host_in_paste(hp) && host_frame_deadline(hp) == 100u64 + PASTE_TIMEOUT_NS
+        host_expire_framing_at(mut hp, 100u64 + PASTE_TIMEOUT_NS - 1u64)
+        let p2: bool = host_in_paste(hp)
+        host_expire_framing_at(mut hp, 100u64 + PASTE_TIMEOUT_NS)
+        let p3: bool = !host_in_paste(hp) && host_frame_deadline(hp) == 0u64
+        // Synthetic resize report interleaved inside a split ESC[200~ must not reset the pending prefix.
+        host_note_read_bytes(mut hp, b"\x1b[2", false)
+        host_note_read_bytes(mut hp, b"\x1b[=48;24;80;0;0t", true)
+        let p4: bool = !host_in_paste(hp) && host_defer_report(hp) && hp.frame_buf.len() - hp.frame_stream.cursor.at == 3u64
+        host_note_read_bytes(mut hp, b"00~", false)
+        let p5: bool = host_in_paste(hp)
+        host_disarm(mut hp)
+        let _ = Host.close(move hp)
+
+        if std.os.target_os() >= 2u8 {
+            p1 && p2 && p3 && p4 && p5
+        } else {
+            let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            let made: bool = try { let _ = std.sys.ProcSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false }
+            let res: bool = if !made { false } else {
+                let h: Host = host_from_fds(fds.read, -1i32)
+                let t0: u64 = h.now()
+                let w_ok: bool = try { std.os.Libc.write(fds.write, b"\x1b[200~")? == 6i64 } catch { std.os.Errno { .. } => false }
+                let buf: [u8; 64] = [0u8; 64]
+                let n1: i64 = h.read(h.now() + 1_000_000_000u64, mut buf)
+                let opened: bool = w_ok && n1 == 6i64 && host_in_paste(h) && host_frame_deadline(h) >= t0 + PASTE_TIMEOUT_NS
+                h.pending_resize = true
+                let n_def: i64 = h.read(h.now() + 2_000_000u64, mut buf)
+                let deferred: bool = n_def == 0i64 && host_in_paste(h) && h.pending_resize
+                let hd: Decoder = h.frame_stream.cursor
+                hd.mode = InputMode.Paste { body: hd.at, deadline: 1u64, seen: 0u64 }
+                h.frame_stream.cursor = hd
+                h.frame_stream.deadline = 1u64
+                let n2: i64 = h.read(h.now() + 1_000_000_000u64, mut buf)
+                let delivered: bool = n2 > 0i64 && std.bytes.eq(buf[0..6], b"\x1b[=48;") && !host_in_paste(h) && !h.pending_resize
+                host_disarm(mut h)
+                let _ = Host.close(move h)
+                opened && deferred && delivered
+            }
+            ht_close_fd(fds.read)
+            ht_close_fd(fds.write)
+            p1 && p2 && p3 && p4 && p5 && res
+        }
+    }
+    assert ok
+}
+
+test "r5 Host.read_from returns waiting input for short buffer while keeping pending_resize" {
+    if std.os.target_os() >= 2u8 {
+        assert std.os.target_os() >= 2u8
+    } else {
+        let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+            let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            let made: bool = try { let _ = std.sys.ProcSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false }
+            let res: bool = if !made { false } else {
+                let h: Host = host_from_fds(fds.read, -1i32)
+                h.pending_resize = true
+                let small: [u8; 16] = [0u8; 16]
+                let r1: i64 = h.read_from(fds.read, 0u64, mut small)
+                let s1: bool = r1 == HOST_READ_SHORT_BUF && h.is_tty() && h.pending_resize
+                let w_ok: bool = try { std.os.Libc.write(fds.write, b"abc")? == 3i64 } catch { std.os.Errno { .. } => false }
+                let r2: i64 = h.read_from(fds.read, 0u64, mut small)
+                let s2: bool = w_ok && r2 == 3i64 && std.bytes.eq(small[0..3], b"abc") && h.pending_resize
+                let r3: i64 = h.read_from(fds.read, 0u64, mut small)
+                let s3: bool = r3 == HOST_READ_SHORT_BUF && h.pending_resize
+                let big: [u8; 64] = [0u8; 64]
+                let r4: i64 = h.read_from(fds.read, 0u64, mut big)
+                let s4: bool = r4 > 0i64 && std.bytes.eq(big[0..6], b"\x1b[=48;") && !h.pending_resize
+                host_disarm(mut h)
+                let _ = Host.close(move h)
+                s1 && s2 && s3 && s4
+            }
+            ht_close_fd(fds.read)
+            ht_close_fd(fds.write)
+            res
+        }
+        assert ok
+    }
+}
+
+test "r5 Host.apply tracks only successful mode writes and Modes.hear preserves preexisting modes" {
+    if std.os.target_os() >= 2u8 {
+        assert std.os.target_os() >= 2u8
+    } else {
+        let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.mem.Arena } {
+            let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            let made: bool = try { let _ = std.sys.ProcSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false }
+            let res: bool = if !made { false } else {
+                let cell: InputForm = InputForm { w: 10u32, h: 20u32 }
+                // 1. Failed apply (no cleanup slot -> EINVAL) must not mark MODE_THEME in on.
+                let hf: Host = Host.from_fds(fds.read, fds.write)
+                let mf: Modes = Modes {}
+                mf.hear(Event.Mode { mode: 2031u32, value: 2u8 }, cell)
+                let apply_fail: bool = !hf.apply(mut mf)
+                let fail_state: bool = mf.on == 0u8 && (mf.tried & MODE_THEME) != 0u8 && mf.want == 0u8
+                mf.hear(Event.Mode { mode: 2031u32, value: 2u8 }, cell)
+                let no_retry: bool = mf.want == 0u8
+                mf.hear(Event.Background { light: true, rgb: Option<u32>.None }, cell)
+                let no_ground: bool = mf.want == 0u8
+                let _ = Host.close(move hf)
+
+                // 2. Pre-existing 2031;1 and 1016;1 install no resets on close, while keeping ASK_GROUND for 2031.
+                let reg_ok: bool = try { let _ = std.os.ExitCleanup.register(fds.write, b"", -1i32, 0i32)?; true } catch { std.os.Errno { .. } => false }
+                let pre_ok: bool = if !reg_ok { false } else {
+                    let hp: Host = Host { guard: HostGuard {}, in_fd: fds.read, out_fd: fds.write, active: true, status: 0i32, owns_cleanup: true }
+                    let mp: Modes = Modes {}
+                    mp.hear(Event.Mode { mode: 2031u32, value: 1u8 }, cell)
+                    mp.hear(Event.Mode { mode: 1016u32, value: 1u8 }, cell)
+                    let pre_bits: bool = mp.want == 0u8 && mp.on == 0u8
+                        && (mp.preexisting & MODE_THEME) != 0u8
+                        && (mp.preexisting & MODE_PIXELS) != 0u8
+                    let a1: bool = hp.apply(mut mp) && ot_read_avail(fds.read) == ""
+                    mp.hear(Event.Background { light: false, rgb: Option<u32>.None }, cell)
+                    let asks_bg: bool = mp.want == ASK_GROUND
+                    let a2: bool = hp.apply(mut mp) && ot_read_avail(fds.read) == "\u{1b}]11;?\u{1b}\\" && mp.on == 0u8 && mp.tried == 0u8
+                    let _ = Host.close(move hp)
+                    let teardown: str = ot_read_avail(fds.read)
+                    pre_bits && a1 && asks_bg && a2 && !teardown.contains("2031l") && !teardown.contains("1016l")
+                }
+                apply_fail && fail_state && no_retry && no_ground && pre_ok
+            }
+            ht_close_fd(fds.read)
+            ht_close_fd(fds.write)
+            res
+        }
+        assert ok
+    }
+}
+
+test "r5 term_exit rejects reused fd number after close and dup onto same slot" {
+    if std.os.target_os() >= 2u8 {
+        assert std.os.target_os() >= 2u8
+    } else {
+        let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.mem.Arena } {
+            let pa: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            let pb: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            let p_ok: bool = (try { let _ = std.sys.ProcSys.pipe(mut pa)?; true } catch { std.os.Errno { .. } => false })
+                && (try { let _ = std.sys.ProcSys.pipe(mut pb)?; true } catch { std.os.Errno { .. } => false })
+            let reg_ok: bool = p_ok && (try { let _ = std.os.ExitCleanup.register(pa.write, b"INV-A", -1i32, 0i32)?; true } catch { std.os.Errno { .. } => false })
+            let dup_fd: i32 = -1i32
+            let res: bool = if !reg_ok { false } else {
+                let n_fd: i32 = pa.write
+                ht_close_fd(pa.write)
+                pa.write = -1i32
+                let f_dupfd_cloexec: i32 = if std.os.linux() { 1030i32 } else { 67i32 }
+                dup_fd = try { std.os.Libc.fcntl(pb.write, f_dupfd_cloexec, n_fd)? } catch { std.os.Errno { .. } => -1i32 }
+                if dup_fd != n_fd {
+                    false
+                } else {
+                    let e: Encoder = new_encoder(false)
+                    let _ = tpt_define(mut e, [0x112233u32])
+                    let hb: Host = Host.from_fds(-1i32, n_fd)
+                    let b_refused: bool = !hb.set_cursor_shape(CursorShape.Bar)
+                        && !hb.set_cursor_color(1u8, 2u8, 3u8)
+                        && !hb.set_palette(mut e)
+                        && (try host_step(mut hb, b"ON-B", b"OFF-B")) is .Err { .. }
+                    let rc_b: i32 = Host.close(move hb)
+                    let a_empty1: bool = ot_read_avail(pa.read) == ""
+
+                    let ho: Host = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: n_fd, active: true, status: 0i32, owns_cleanup: true }
+                    let o_refused: bool = !ho.set_cursor_shape(CursorShape.Bar)
+                    let rc_o: i32 = Host.close(move ho)
+                    let a_empty2: bool = ot_read_avail(pa.read) == ""
+
+                    let fin_rc: i32 = std.os.ExitCleanup.finish()
+                    let got_a: str = ot_read_avail(pa.read)
+                    let b_empty: bool = ot_read_avail(pb.read) == ""
+                    b_refused && rc_b == 0i32 && a_empty1 && o_refused && rc_o == 0i32 && a_empty2 && fin_rc == 0i32 && got_a == "INV-A" && b_empty
+                }
+            }
+            if !res && reg_ok { let _ = std.os.ExitCleanup.clear(); }
+            ht_close_fd(dup_fd)
+            ht_close_fd(pa.read)
+            ht_close_fd(pa.write)
+            ht_close_fd(pb.read)
+            ht_close_fd(pb.write)
+            res
+        }
+        assert ok
+    }
+}
+
+priv fn ht_fmt_str(code: u8, cols: u16, rows: u16, packed_pixels: u32) -> str {
+    let buf: [u8; 64] = [0u8; 64]
+    let n: i64 = host_format_size_report(code, host_normalize_cells(cols, rows), packed_pixels, mut buf)
+    if n < 0i64 { "" } else { std.text.from_utf8_lossy(buf[0..n.to_u64()]) }
+}
+
+priv fn ht_pty_partial_resize() -> bool needs { HostSys, std.os.Libc, std.os.ExitCleanup } fails { std.os.Errno } {
+    let (master, peer) = tty_open_pty_master_and_path()?
+    defer { ht_close_fd(master) }
+    let fd: i32 = std.os.Libc.open(peer, std.os.O_RDWR | tty_o_noctty(), 0)?
+    defer { ht_close_fd(fd) }
+    let ws: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+    // ws_row = 0, ws_col = 120, ws_xpixel = 960, ws_ypixel = 480.
+    std.os.SockValue.put_u32_le(mut ws, 0, (120u32 << 16) | 0u32)
+    std.os.SockValue.put_u32_le(mut ws, 4, (480u32 << 16) | 960u32)
+    let _ = std.os.Libc.ioctl(master, tty_tiocswinsz(), mut ws)?
+    let h: Host = Host.from_fds(fd, fd)
+    let sz: Winsize = h.size()
+    h.pending_resize = true
+    let buf: [u8; 64] = [0u8; 64]
+    let n: i64 = h.read(0u64, mut buf)
+    host_disarm(mut h)
+    let _ = Host.close(move h)
+    sz == Winsize { ws_row: 24u16, ws_col: 120u16, ws_xpixel: 960u16, ws_ypixel: 480u16 }
+        && n > 0i64
+        && std.bytes.eq(buf[0..n.to_u64()], b"\x1b[=48;24;120;480;960t")
+}
+
+test "r6 Host.size and host_size_report_code normalize partial cell dimensions identically while keeping pixels" {
+    let px: u32 = (960u32 << 16) | 480u32
+    assert host_normalize_cells(120u16, 0u16) == winsize_cells(120u16, 24u16)
+    assert host_normalize_cells(0u16, 40u16) == winsize_cells(80u16, 40u16)
+    assert host_normalize_cells(0u16, 0u16) == winsize_cells(80u16, 24u16)
+    assert host_normalize_cells(132u16, 43u16) == winsize_cells(132u16, 43u16)
+    assert ht_fmt_str(56u8, 120u16, 0u16, px) == "\u{1b}[=48;24;120;480;960t"
+    assert ht_fmt_str(56u8, 0u16, 40u16, 0u32) == "\u{1b}[=48;40;80;0;0t"
+    assert ht_fmt_str(56u8, 0u16, 0u16, 0u32) == "\u{1b}[=48;24;80;0;0t"
+    assert ht_fmt_str(57u8, 120u16, 0u16, 0u32) == "\u{1b}[=49;24;120;0;0t"
+    assert ht_fmt_str(57u8, 0u16, 0u16, 0u32) == "\u{1b}[=49;24;80;0;0t"
+    let short: [u8; 8] = [0u8; 8]
+    assert host_format_size_report(56u8, winsize_cells(120u16, 24u16), px, mut short) == HOST_READ_SHORT_BUF
+
+    // Screen starting at 80x24 applies the normalized 120x24 report, and a direct zero-size
+    // resume report (`CSI =49;0;0;0;0t`) still forces a redraw without resizing away.
+    let u: Screen = Screen.new(Look { theme: ui.tokens.Theme.Dark, depth: ColorDepth.C256 }, 80u16, 24u16)
+    let _ = put_str(mut u.grid, 0u64, 0u64, "hi", default_style())
+    assert u.present(1u64) > 0u64 && u.present(1u64) == 0u64
+    u.keys_from_start()
+    u.fresh_report = true
+    let ev1: Event = u.read_event_at(b"\x1b[=48;24;120;0;0t", 10u64)
+    assert ev1 == Event.Resize { cols: 120u32, rows: 24u32, width: 0u32, height: 0u32, inband: false }
+    assert u.cols == 120u16 && u.rows == 24u16
+    assert u.present(1u64) > 0u64 && u.present(1u64) == 0u64
+    u.keys_from_start()
+    u.fresh_report = true
+    let ev2: Event = u.read_event_at(b"\x1b[=49;0;0;0;0t", 20u64)
+    assert ev2 == Event.Resize { cols: 0u32, rows: 0u32, width: 0u32, height: 0u32, inband: false }
+    assert u.cols == 120u16 && u.rows == 24u16 && u.stale(1u64) && u.present(1u64) > 0u64
+
+    let host_ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let fallback_ok: bool = if std.os.target_os() >= 2u8 {
+            true
+        } else {
+            let h: Host = Host.from_fds(-1i32, -1i32)
+            let buf48: [u8; 64] = [0u8; 64]
+            let n48: i64 = host_size_report_code(h, 56u8, mut buf48)
+            let buf49: [u8; 64] = [0u8; 64]
+            let n49: i64 = host_size_report_code(h, 57u8, mut buf49)
+            let sz: Winsize = h.size()
+            host_disarm(mut h)
+            let _ = Host.close(move h)
+            sz == winsize_cells(80u16, 24u16)
+                && n48 > 0i64 && std.bytes.eq(buf48[0..n48.to_u64()], b"\x1b[=48;24;80;0;0t")
+                && n49 > 0i64 && std.bytes.eq(buf49[0..n49.to_u64()], b"\x1b[=49;24;80;0;0t")
+        }
+        let pty_ok: bool = if std.os.target_os() < 2u8 {
+            try { ht_pty_partial_resize()? } catch { std.os.Errno { .. } => false }
+        } else {
+            true
+        }
+        fallback_ok && pty_ok
+    }
+    assert host_ok
+}
+
+test "r6 Modes.hear cancels queued enable on later preexisting or unavailable DECRPM and Host.apply excludes preexisting" {
+    let cell: InputForm = InputForm { w: 10u32, h: 20u32 }
+
+    // 1. Preexisting (1) cancels queued enable (2) for 2031, 2027, and 1016; permanent set (3) too.
+    let m: Modes = Modes {}
+    m.hear(Event.Mode { mode: 2031u32, value: 2u8 }, cell)
+    m.hear(Event.Mode { mode: 2027u32, value: 2u8 }, cell)
+    m.hear(Event.Mode { mode: 1016u32, value: 2u8 }, cell)
+    assert m.want == (MODE_THEME | MODE_UNICODE | MODE_PIXELS)
+    m.hear(Event.Mode { mode: 2031u32, value: 1u8 }, cell)
+    m.hear(Event.Mode { mode: 2027u32, value: 1u8 }, cell)
+    m.hear(Event.Mode { mode: 1016u32, value: 1u8 }, cell)
+    assert m.want == 0u8 && !m.pixels_ok && m.preexisting == (MODE_THEME | MODE_UNICODE | MODE_PIXELS)
+    // A subsequent resize must not re-queue 1016 after it became preexisting.
+    m.hear(Event.Resize { cols: 80u32, rows: 24u32, width: 800u32, height: 480u32, inband: true }, cell)
+    assert m.want == 0u8
+
+    let m3: Modes = Modes {}
+    m3.hear(Event.Mode { mode: 2031u32, value: 2u8 }, cell)
+    m3.hear(Event.Mode { mode: 2027u32, value: 2u8 }, cell)
+    m3.hear(Event.Mode { mode: 1016u32, value: 2u8 }, cell)
+    m3.hear(Event.Mode { mode: 2031u32, value: 3u8 }, cell)
+    m3.hear(Event.Mode { mode: 2027u32, value: 3u8 }, cell)
+    m3.hear(Event.Mode { mode: 1016u32, value: 3u8 }, cell)
+    assert m3.want == 0u8 && !m3.pixels_ok && m3.preexisting == (MODE_THEME | MODE_UNICODE | MODE_PIXELS)
+
+    // 2. Unavailable (0 or 4) cancels queued enable (2) and clears preexisting.
+    let mu: Modes = Modes {}
+    mu.hear(Event.Mode { mode: 2031u32, value: 2u8 }, cell)
+    mu.hear(Event.Mode { mode: 2027u32, value: 2u8 }, cell)
+    mu.hear(Event.Mode { mode: 1016u32, value: 2u8 }, cell)
+    mu.hear(Event.Mode { mode: 2031u32, value: 0u8 }, cell)
+    mu.hear(Event.Mode { mode: 2027u32, value: 4u8 }, cell)
+    mu.hear(Event.Mode { mode: 1016u32, value: 4u8 }, cell)
+    assert mu.want == 0u8 && mu.preexisting == 0u8 && !mu.pixels_ok
+
+    // 3. Clearing cell dimensions cancels a queued 1016 enable while keeping pixels_ok for later.
+    let mr: Modes = Modes {}
+    mr.hear(Event.Mode { mode: 1016u32, value: 2u8 }, cell)
+    assert mr.want == MODE_PIXELS
+    mr.hear(Event.Resize { cols: 80u32, rows: 24u32, width: 0u32, height: 0u32, inband: true }, InputForm {})
+    assert mr.want == 0u8 && mr.pixels_ok
+    mr.hear(Event.Resize { cols: 80u32, rows: 24u32, width: 800u32, height: 480u32, inband: true }, cell)
+    assert mr.want == MODE_PIXELS
+
+    // 4. Host.apply emits nothing and registers no resets after 2 -> 1 or when preexisting bits are set directly.
+    let apply_ok: bool = if std.os.target_os() >= 2u8 {
+        true
+    } else {
+        provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.mem.Arena } {
+            let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            let made: bool = try { let _ = std.sys.ProcSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false }
+            let reg_ok: bool = made && (try { let _ = std.os.ExitCleanup.register(fds.write, b"", -1i32, 0i32)?; true } catch { std.os.Errno { .. } => false })
+            let res: bool = if !reg_ok { false } else {
+                let h: Host = Host { guard: HostGuard {}, in_fd: fds.read, out_fd: fds.write, active: true, status: 0i32, owns_cleanup: true }
+                let a1: bool = h.apply(mut m) && ot_read_avail(fds.read) == "" && m.on == 0u8 && m.tried == 0u8
+                let direct: Modes = Modes {
+                    want: MODE_THEME | MODE_UNICODE | MODE_PIXELS | ASK_GROUND,
+                    preexisting: MODE_THEME | MODE_UNICODE | MODE_PIXELS,
+                }
+                let a2: bool = h.apply(mut direct)
+                    && ot_read_avail(fds.read) == "\u{1b}]11;?\u{1b}\\"
+                    && direct.want == 0u8
+                    && direct.on == 0u8
+                    && direct.tried == 0u8
+                let _ = Host.close(move h)
+                let teardown: str = ot_read_avail(fds.read)
+                a1 && a2 && !teardown.contains("2031l") && !teardown.contains("2027l") && !teardown.contains("1016l")
+            }
+            if !res && reg_ok { let _ = std.os.ExitCleanup.clear(); }
+            ht_close_fd(fds.read)
+            ht_close_fd(fds.write)
+            res
+        }
+    }
+    assert apply_ok
+}
+
+test "win_host_set_inline replaces existing inline teardown slot in place" {
+    provide { HostSys, std.os.Libc } {
+        let st = win_console_empty()
+        let first = host_inline_off(4u64)
+        st.undo.push(move first)
+        let later = std.bytes.Bytes.with_capacity(8u64)
+        later.push_str("\u{1b}[<u")
+        st.undo.push(move later)
+        st.inline_undo_idx = Option.Some(0u64)
+        let grown = host_inline_off(10u64)
+        assert win_host_set_inline(mut st, b"", grown.view_of())
+        assert st.undo.len() == 2u64
+        assert std.bytes.eq(st.undo[0].view_of(), b"\x1b8\x1b[0m\r\x1b[9B\n")
+        assert std.bytes.eq(st.undo[1].view_of(), b"\x1b[<u")
+        // Non-empty `on` on an already-registered inline slot is rejected.
+        assert !win_host_set_inline(mut st, b"x", grown.view_of())
+        // Empty `off` is rejected.
+        assert !win_host_set_inline(mut st, b"", b"")
+    }
+}
+
+test "Host.read_from and Host.write propagate real errno into host_stop" {
+    assert host_fail_errno(0i32) == 1i32
+    assert host_fail_errno(std.os.EIO) == std.os.EIO
+    assert host_fail_errno(-std.os.EBADF) == std.os.EBADF
+    assert host_fail_errno(-2147483647i32 - 1i32) == std.os.EIO
+    assert host_fail_errno_i64(0i64) == 1i32
+    assert host_fail_errno_i64(-std.os.EPIPE.to_i64()) == std.os.EPIPE
+    assert host_fail_errno_i64(-std.os.EIO.to_i64()) == std.os.EIO
+    assert host_fail_errno_i64(-2147483648i64) == std.os.EIO
+    assert host_fail_errno_i64(2147483648i64) == std.os.EIO
+
+    assert host_write_loop(b"hi", { chunk => chunk.len.to_i64() }, { => 1i32 }) == 0i32
+    assert host_write_loop(b"hi", { _ => -std.os.EPIPE.to_i64() }, { => 1i32 }) == std.os.EPIPE
+    assert host_write_loop(b"hi", { _ => -std.os.EIO.to_i64() }, { => 1i32 }) == std.os.EIO
+    assert host_write_loop(b"hi", { _ => 0i64 }, { => 1i32 }) == 1i32
+    assert host_write_loop(b"hi", { _ => 99i64 }, { => 1i32 }) == std.os.EIO
+    assert host_write_loop(b"hi", { _ => -std.os.EAGAIN.to_i64() }, { => -std.os.EBADF }) == std.os.EBADF
+
+    match std.os.target() {
+        .Linux | .MacOs => {
+            let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.mem.Arena } {
+                let empty: [u8] = std.slice.new<u8>(0u64, 0u8)
+                let buf: [u8; 64] = [0u8; 64]
+
+                // 1. Empty destination buffer stops the host with EINVAL (not hardcoded 1).
+                let h_empty: Host = host_from_fds(-1i32, -1i32)
+                let r_empty: i64 = h_empty.read_from(-1i32, 0u64, mut empty)
+                let st_empty: i32 = h_empty.status()
+                let rc_empty: i32 = Host.close(move h_empty)
+
+                // 2. read_from on invalid fd (-1) fails in wait with EBADF (relies on
+                // HostSys.wait(-1, ...) returning -EBADF directly).
+                let h_neg: Host = host_from_fds(-1i32, -1i32)
+                let r_neg: i64 = h_neg.read_from(-1i32, 0u64, mut buf)
+                let st_neg: i32 = h_neg.status()
+                let rc_neg: i32 = Host.close(move h_neg)
+
+                // 3. read_from on a just-closed pipe read end fails read with EBADF (bounded 100 ms deadline).
+                let closed_fd: i32 = -1i32
+                let p_closed = std.sys.PipePair { read: -1i32, write: -1i32 }
+                let closed_made: bool = try { let _ = std.sys.ProcSys.pipe(mut p_closed)?; true } catch { std.os.Errno { .. } => false }
+                let badf_ok: bool = if !closed_made { false } else {
+                    closed_fd = p_closed.read
+                    ht_close_fd(p_closed.read)
+                    ht_close_fd(p_closed.write)
+                    let h_bad: Host = host_from_fds(closed_fd, -1i32)
+                    let r_bad: i64 = h_bad.read_from(closed_fd, h_bad.now() + 100_000_000u64, mut buf)
+                    let st_bad: i32 = h_bad.status()
+                    let rc_bad: i32 = Host.close(move h_bad)
+                    r_bad == -1i64 && st_bad == std.os.EBADF && rc_bad == std.os.EBADF
+                }
+
+                // 4. read_from on a directory fd fails read with EISDIR (distinct from EBADF).
+                let dir_fd: i32 = try { std.os.Libc.open("/", std.os.O_RDONLY, 0u32)? } catch { std.os.Errno { .. } => -1i32 }
+                let isdir_ok: bool = if dir_fd < 0i32 { false } else {
+                    let h_dir: Host = host_from_fds(dir_fd, -1i32)
+                    let r_dir: i64 = h_dir.read_from(dir_fd, 0u64, mut buf)
+                    let st_dir: i32 = h_dir.status()
+                    let rc_dir: i32 = Host.close(move h_dir)
+                    ht_close_fd(dir_fd)
+                    r_dir == -1i64 && st_dir == std.os.EISDIR && rc_dir == std.os.EISDIR
+                }
+
+                // 5. Clean EOF on a pipe still stops with status 0.
+                let p_eof = std.sys.PipePair { read: -1i32, write: -1i32 }
+                let eof_made: bool = try { let _ = std.sys.ProcSys.pipe(mut p_eof)?; true } catch { std.os.Errno { .. } => false }
+                let eof_ok: bool = if !eof_made { false } else {
+                    ht_close_fd(p_eof.write)
+                    let h_eof: Host = host_from_fds(p_eof.read, -1i32)
+                    let r_eof: i64 = h_eof.read_from(p_eof.read, 0u64, mut buf)
+                    let st_eof: i32 = h_eof.status()
+                    let rc_eof: i32 = Host.close(move h_eof)
+                    ht_close_fd(p_eof.read)
+                    r_eof == -1i64 && st_eof == 0i32 && rc_eof == 0i32
+                }
+
+                // 6. write to a pipe with a closed reader stops with EPIPE.
+                let p_pipe = std.sys.PipePair { read: -1i32, write: -1i32 }
+                let pipe_made: bool = try { let _ = std.sys.ProcSys.pipe(mut p_pipe)?; true } catch { std.os.Errno { .. } => false }
+                let epipe_ok: bool = if !pipe_made { false } else {
+                    ht_close_fd(p_pipe.read)
+                    let h_ep: Host = host_from_fds(-1i32, p_pipe.write)
+                    let w_ep: bool = h_ep.write(b"ping")
+                    let st_ep: i32 = h_ep.status()
+                    let rc_ep: i32 = Host.close(move h_ep)
+                    ht_close_fd(p_pipe.write)
+                    !w_ep && st_ep == std.os.EPIPE && rc_ep == std.os.EPIPE
+                }
+
+                // 7. write to an invalid fd (-1) stops with EBADF.
+                let h_wbad: Host = host_from_fds(-1i32, -1i32)
+                let w_bad: bool = h_wbad.write(b"ping")
+                let st_wbad: i32 = h_wbad.status()
+                let rc_wbad: i32 = Host.close(move h_wbad)
+
+                r_empty == -1i64 && st_empty == std.os.EINVAL && rc_empty == std.os.EINVAL
+                    && r_neg == -1i64 && st_neg == std.os.EBADF && rc_neg == std.os.EBADF
+                    && badf_ok && isdir_ok && eof_ok && epipe_ok
+                    && !w_bad && st_wbad == std.os.EBADF && rc_wbad == std.os.EBADF
+            }
+            assert ok
+        },
+        .Windows | .Wasm => {},
+    }
+}
+
+test "r10 host_inline_reserve records real errno and rolls back via bounded abort_enter" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.sys.Env.Empty } {
+        // 1. Closed pipe read end -> set_prop_for fails with EPIPE (not EIO).
+        let pc = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let made_c: bool = (try std.sys.ProcSys.pipe(mut pc)).is_ok()
+        let epipe_ok: bool = if !made_c { false } else {
+            let reg_c: bool = (try std.os.ExitCleanup.register(pc.write, b"INV", -1i32, 0i32)).is_ok()
+            ht_close_fd(pc.read)
+            if !reg_c { false } else {
+                let h_ep = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: pc.write, active: true, status: 0i32, opts: HostOptions { inline: 4u16 }, entered: true, owns_cleanup: true }
+                host_inline_reserve(mut h_ep, 4u16)
+                let st: i32 = h_ep.status()
+                let inactive: bool = !h_ep.is_tty()
+                let rc: i32 = Host.close(move h_ep)
+                inactive && st == std.os.EPIPE && rc == std.os.EPIPE
+            }
+        }
+        let _ = std.os.ExitCleanup.clear()
+        ht_close_fd(pc.write)
+
+        // 2. Full pipe -> failed host_inline_reserve uses bounded abort_enter (not unbounded finish_for),
+        //    and host_ask times out with ETIMEDOUT instead of hanging on poll(-1).
+        let pf = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let made_f: bool = (try std.sys.ProcSys.pipe(mut pf)).is_ok()
+        let nb_ok: bool = made_f && (try std.os.Libc.fcntl(pf.write, std.os.F_SETFL, std.os.O_NONBLOCK)).is_ok()
+        let full_ok: bool = if !nb_ok { false } else {
+            let chunk: [u8; 4096] = [65u8; 4096]
+            let one: [u8; 1] = [65u8; 1]
+            for _i in 0u64..512u64 {
+                if (try std.os.Libc.write(pf.write, chunk)) is .Err { .. } { break }
+            }
+            for _j in 0u64..8192u64 {
+                if (try std.os.Libc.write(pf.write, one)) is .Err { .. } { break }
+            }
+            let is_full: bool = std.os.term_poll(pf.write, std.os.POLLOUT, 0i32) == 0i32
+            let reg_f: bool = is_full && (try std.os.ExitCleanup.register(pf.write, b"INV", -1i32, 0i32)).is_ok()
+            let abort_ok: bool = if !reg_f { false } else {
+                let h_full = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: -1i32, active: true, status: 0i32, opts: HostOptions { inline: 4u16 }, entered: true, owns_cleanup: true }
+                let t0: u64 = std.perf.now_ns()
+                host_inline_reserve(mut h_full, 4u16)
+                let dt: u64 = std.perf.now_ns() - t0
+                let cleared: bool = std.os.ExitCleanup.step(b"", b"") == std.os.EINVAL
+                let st: i32 = h_full.status()
+                let inactive: bool = !h_full.is_tty()
+                let rc: i32 = Host.close(move h_full)
+                inactive && st == std.os.EINVAL && rc == std.os.EINVAL && cleared && dt < 2_000_000_000u64
+            }
+            // Clear O_NONBLOCK so the pipe is strictly blocking when host_ask runs, proving
+            // write_until avoids any poll-then-write TOCTOU and restores blocking flags afterward.
+            let blk_ok: bool = (try std.os.Libc.fcntl(pf.write, std.os.F_SETFL, 0i32)).is_ok()
+            let h_ask = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: pf.write, active: true, status: 0i32, opts: HostOptions { probes: true } }
+            let t1: u64 = std.perf.now_ns()
+            host_ask(mut h_ask)
+            let dt_ask: u64 = std.perf.now_ns() - t1
+            let flags_after: i32 = match (try std.os.Libc.fcntl(pf.write, std.os.F_GETFL, 0i32)) { .Ok(v) => v, .Err { .. } => -1i32 }
+            let still_blocking: bool = flags_after >= 0i32 && (flags_after & std.os.O_NONBLOCK) == 0i32
+            let ask_inactive: bool = !h_ask.is_tty()
+            let ask_st: i32 = h_ask.status()
+            let ask_rc: i32 = Host.close(move h_ask)
+            let ask_ok: bool = blk_ok && still_blocking && ask_inactive && ask_st == std.os.ETIMEDOUT && ask_rc == std.os.ETIMEDOUT && dt_ask < 2_000_000_000u64
+            is_full && abort_ok && ask_ok
+        }
+        let _ = std.os.ExitCleanup.clear()
+        ht_close_fd(pf.read)
+        ht_close_fd(pf.write)
+        epipe_ok && full_ok
+    }
+    assert ok
+}
+
+test "r11 note_host_resize syncs synthetic pixel geometry, clamps tall rows, and respects in-band source" {
+    let s: InputStream = input_stream()
+    let ws: Winsize = Winsize { ws_row: 24u16, ws_col: 80u16, ws_xpixel: 800u16, ws_ypixel: 480u16 }
+    let ev: Event = note_host_resize(mut s, ws)
+    assert ev == Event.Resize { cols: 80u32, rows: 24u32, width: 800u32, height: 480u32, inband: false }
+    assert s.cursor.form.w == 10u32 && s.cursor.form.h == 20u32 && s.cursor.pixels_source == 1u8
+
+    // Rows above MAX_TERM_ROWS clamp the reported rows while preserving exact pixels per cell.
+    let tall_rows: u32 = MAX_TERM_ROWS + 100u32
+    let ws_tall: Winsize = Winsize {
+        ws_row: tall_rows.to_u16(),
+        ws_col: 10u16,
+        ws_xpixel: 100u16,
+        ws_ypixel: (tall_rows * 20u32).to_u16(),
+    }
+    let ev_tall: Event = note_host_resize(mut s, ws_tall)
+    assert ev_tall == Event.Resize { cols: 10u32, rows: MAX_TERM_ROWS, width: 100u32, height: MAX_TERM_ROWS * 20u32, inband: false }
+    assert s.cursor.form.w == 10u32 && s.cursor.form.h == 20u32 && s.cursor.pixels_source == 1u8
+
+    // A later synthetic report with no pixels clears a synthetic host-pixel cache.
+    let ws_zero: Winsize = Winsize { ws_row: tall_rows.to_u16(), ws_col: 10u16, ws_xpixel: 0u16, ws_ypixel: 0u16 }
+    let _ = note_host_resize(mut s, ws_zero)
+    assert s.cursor.form.w == 0u32 && s.cursor.form.h == 0u32 && s.cursor.pixels_source == 0u8
+
+    // In-band cell geometry is authoritative: a host report without pixels keeps it.
+    let s2: InputStream = input_stream()
+    let ev_in: Event = decode(mut s2, b"\x1b[48;24;80;480;800t", 0u64)
+    assert ev_in == Event.Resize { cols: 80u32, rows: 24u32, width: 800u32, height: 480u32, inband: true }
+    assert s2.cursor.form.w == 10u32 && s2.cursor.form.h == 20u32 && s2.cursor.pixels_source == 2u8
+    let ws_in_zero: Winsize = Winsize { ws_row: 24u16, ws_col: 80u16, ws_xpixel: 0u16, ws_ypixel: 0u16 }
+    let _ = note_host_resize(mut s2, ws_in_zero)
+    assert s2.cursor.form.w == 10u32 && s2.cursor.form.h == 20u32 && s2.cursor.pixels_source == 2u8
+
+    // Zero cell axes are not a size report and leave cached geometry untouched.
+    let s3: InputStream = input_stream()
+    let _ = note_host_resize(mut s3, ws)
+    let ws_no_col: Winsize = Winsize { ws_row: 24u16, ws_col: 0u16, ws_xpixel: 800u16, ws_ypixel: 480u16 }
+    let ws_no_row: Winsize = Winsize { ws_row: 0u16, ws_col: 80u16, ws_xpixel: 800u16, ws_ypixel: 480u16 }
+    let ws_no_col_zero: Winsize = Winsize { ws_row: 24u16, ws_col: 0u16, ws_xpixel: 0u16, ws_ypixel: 0u16 }
+    let ws_no_row_zero: Winsize = Winsize { ws_row: 0u16, ws_col: 80u16, ws_xpixel: 0u16, ws_ypixel: 0u16 }
+    let _ = note_host_resize(mut s3, ws_no_col)
+    let _ = note_host_resize(mut s3, ws_no_row)
+    let _ = note_host_resize(mut s3, ws_no_col_zero)
+    let _ = note_host_resize(mut s3, ws_no_row_zero)
+    assert s3.cursor.form.w == 10u32 && s3.cursor.form.h == 20u32 && s3.cursor.pixels_source == 1u8
+}
+
+priv struct ScreenProbeCase {
+    priv term_name: str,
+    priv sty: Option<str> = .None,
+    priv tmux: Option<str> = .None,
+    priv zellij: Option<str> = .None,
+    priv program: Option<str> = .None,
+    priv remote: bool = false,
+    priv force_truecolor: bool = false,
+    priv options: HostOptions = HostOptions {},
+    priv expect_dcs: bool,
+}
+
+test "host_ask omits XTGETTCAP RGB DCS probe inside GNU screen and keeps it elsewhere" {
+    if std.os.target_os() >= 2 { return }
+    let cases: [ScreenProbeCase; 16] = [
+        ScreenProbeCase { term_name: "screen", expect_dcs: false },
+        ScreenProbeCase { term_name: "screen-256color", expect_dcs: false },
+        ScreenProbeCase { term_name: "screen.xterm-256color", expect_dcs: false },
+        ScreenProbeCase { term_name: "screen", remote: true, expect_dcs: false },
+        ScreenProbeCase { term_name: "xterm-256color", sty: .Some("1234.pts-0.host"), expect_dcs: false },
+        ScreenProbeCase { term_name: "xterm-256color", sty: .Some(""), expect_dcs: false },
+        ScreenProbeCase { term_name: "screen-256color", sty: .Some("1234.pts-0.host"), force_truecolor: true, expect_dcs: false },
+        ScreenProbeCase { term_name: "screen-256color", sty: .Some("1234.pts-0.host"), tmux: .Some("/tmp/tmux-1/default,1,0"), expect_dcs: false },
+        ScreenProbeCase { term_name: "xterm-256color", program: .Some("screen"), expect_dcs: false },
+        ScreenProbeCase { term_name: "screen", options: HostOptions { mouse: false, kitty: false, probes: true }, expect_dcs: false },
+        ScreenProbeCase { term_name: "screen", options: HostOptions { mouse: true, kitty: true, probes: false }, expect_dcs: false },
+        ScreenProbeCase { term_name: "xterm-256color", expect_dcs: true },
+        ScreenProbeCase { term_name: "screen-256color", tmux: .Some("/tmp/tmux-1/default,1,0"), expect_dcs: true },
+        ScreenProbeCase { term_name: "screen-256color", zellij: .Some("0"), expect_dcs: true },
+        ScreenProbeCase { term_name: "tmux-256color", program: .Some("screen"), expect_dcs: true },
+        ScreenProbeCase { term_name: "xterm-256color", program: .Some("screen"), remote: true, expect_dcs: true },
+    ]
+    let tail_full = "\u{1b}[>q\u{1b}]11;?\u{1b}\\\u{1b}[?2031$$p\u{1b}[?2027$$p\u{1b}[?1016$$p\u{1b}[?2026$$p\u{1b}[?u\u{1b}[c"
+    let tail_plain = "\u{1b}[>q\u{1b}]11;?\u{1b}\\\u{1b}[?2031$$p\u{1b}[?2027$$p\u{1b}[?2026$$p\u{1b}[c"
+    let with_dcs = "\u{1b}P+q524742\u{1b}\\$tail_full"
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.mem.Arena } {
+        let pipe = std.sys.PipePair { read: -1, write: -1 }
+        assert (try std.sys.ProcSys.pipe(mut pipe)).is_ok()
+        defer {
+            ht_close_fd(pipe.read)
+            ht_close_fd(pipe.write)
+        }
+        for row in cases {
+            let (still_active, rc, got) = provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("TERM", row.term_name)
+                if row.sty is .Some(v) { std.sys.Env.Test.set("STY", v) }
+                if row.tmux is .Some(v) { std.sys.Env.Test.set("TMUX", v) }
+                if row.zellij is .Some(v) { std.sys.Env.Test.set("ZELLIJ", v) }
+                if row.program is .Some(v) { std.sys.Env.Test.set("TERM_PROGRAM", v) }
+                if row.remote { std.sys.Env.Test.set("SSH_CONNECTION", "1") }
+                if row.force_truecolor { std.sys.Env.Test.set("BLOOD_TERM_TRUECOLOR", "1") }
+                let h = Host { guard: HostGuard {}, in_fd: -1, out_fd: pipe.write, active: true, status: 0, opts: row.options }
+                host_ask(mut h)
+                let active = h.is_tty()
+                let code = Host.close(move h)
+                (active, code, ot_read_avail(pipe.read))
+            }
+            assert still_active
+            assert rc == 0
+            assert got.contains("\u{1b}P+q") == row.expect_dcs
+            if !row.options.probes {
+                assert got == "\u{1b}[?u\u{1b}[c"
+            } else if !row.options.mouse {
+                assert got == tail_plain
+            } else if row.expect_dcs {
+                assert got == with_dcs
+            } else {
+                assert got == tail_full
+            }
+        }
+    }
+}

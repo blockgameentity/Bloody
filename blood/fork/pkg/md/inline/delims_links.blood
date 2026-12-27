@@ -1,0 +1,838 @@
+/// Inline scanning helpers, `DelimBuckets`/`DStack`, `TextRun`, link targets, and delimiter resolution.
+namespace md
+
+@inline(always) @overflow(wrap)
+priv fn inl_punct(b: u8) -> bool {
+    (b - 33u8) <= 14u8 || (b - 58u8) <= 6u8 || (b - 91u8) <= 5u8 || (b - 123u8) <= 3u8
+}
+
+/// ASCII whitespace exactly as cmark's `cmark_isspace` classes it (vertical tab included).
+@inline(always)
+priv fn ascii_whitespace(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+/// Unescapes backslash-escaped ASCII punctuation and resolves character references in
+/// `bs[from..to]` into `dst`: the one rule a destination, title or fenced info string follows
+/// (CommonMark §2.5, where entities are recognized in every context but code).
+@overflow(wrap)
+priv fn inl_unescape_into(mut dst: Out, bs: [u8], from: u64, to: u64) {
+    let seg: u64 = from
+    let i: u64 = from
+    while i < to {
+        let hit: u64 = std.bytes.find_byte2(bs, i, to, 92u8, 38u8)
+        if hit >= to { break }
+        if hit > seg { out_bytes(mut dst, bs[seg..hit]) }
+        if bs[hit] == '\\' && hit + 1u64 < to && inl_punct(bs[hit + 1u64]) {
+            out_byte(mut dst, bs[hit + 1u64])
+            i = hit + 2u64
+        } else if bs[hit] == 38u8 {
+            let (next, e) = entity_lookup(bs, hit)
+            if next != 0u64 {
+                entity_push(mut dst, e)
+                i = next
+            } else {
+                out_byte(mut dst, 38u8)
+                i = hit + 1u64
+            }
+        } else {
+            out_byte(mut dst, bs[hit])
+            i = hit + 1u64
+        }
+        seg = i
+    }
+    if seg < to { out_bytes(mut dst, bs[seg..to]) }
+}
+
+/// First inline-special byte in `bs[from..to]`, or `to`: one 64-byte `simd_swizzle` nibble mask a
+/// step (`md.escape_at`).
+@inline(always) @overflow(wrap)
+priv fn inl_special_at_b(bs: [u8], from: u64, to: u64) -> u64 {
+    let lim: u64 = if to <= bs.len { to } else { bs.len }
+    if from >= lim { return lim }
+    if INLINE_LUT[bs[from].to_u64()] != 0u8 { return from }
+    if from + 1u64 >= lim { return lim }
+    inline_special_at(bs, from + 1u64, lim)
+}
+
+@inline @overflow(wrap)
+priv fn inl_ci_prefix_b(s: [u8], lit: [u8]) -> bool {
+    if s.len < lit.len { return false }
+    for i in 0..lit.len { if std.text.ascii_lower(s[i]) != lit[i] { return false } }
+    true
+}
+
+@inline @overflow(wrap)
+priv fn inl_next_special(bs: [u8], from: u64, stop: u64, mut mbase: u64, mut mmask: u64) -> u64 {
+    let lim: u64 = if stop <= bs.len { stop } else { bs.len }
+    if from >= lim { return lim }
+    let i: u64 = from
+    if mmask != 0u64 && i - mbase < 32u64 {
+        let sh: u64 = mmask >> (i - mbase)
+        if sh != 0u64 { let c: u64 = i + sh.trailing_zeros(); return if c < lim { c } else { lim } }
+        mmask = 0u64; i = mbase + 32u64
+        if i >= lim { return lim }
+    }
+    if INLINE_LUT[bs[i].to_u64()] != 0u8 { return i }
+    inline_special_at_cur(bs, i + 1u64, lim, mut mbase, mut mmask)
+}
+
+/// Direct forward search for a backtick run of exact length `want` starting at `from`.
+@inline @overflow(wrap)
+priv fn find_tick_run_b(bs: [u8], from: u64, want: u64) -> Option<u64> {
+    let n: u64 = bs.len
+    let j: u64 = from
+    let tv = std.simd.u8x32.splat(96u8)
+    while j + 32u64 <= n {
+        let m: u64 = (std.simd.u8x32.load(bs, j) == tv).bitmask().to_u64()
+        while m != 0u64 {
+            let hit: u64 = j + m.trailing_zeros()
+            let r: u64 = run_len_b(bs, hit, n, 96u8)
+            if r == want { return .Some(hit) }
+            let adv: u64 = (hit - j) + r
+            if adv >= 32u64 { j = hit + r; break }
+            m = m >> adv << adv
+        }
+        if m == 0u64 { j += 32u64 }
+    }
+    while j < n {
+        let hit: u64 = std.bytes.find_byte(bs, j, n, 96u8)
+        if hit >= n { return .None }
+        let r: u64 = run_len_b(bs, hit, n, 96u8)
+        if r == want { return .Some(hit) }
+        j = hit + r
+    }
+    Option.None
+}
+
+/// Computes CommonMark flanking flags `(can_open, can_close)` for a run of `ch`.
+@inline(always)
+priv fn delim_flank(ch: u8, prev: u8, next: u8) -> (bool, bool) {
+    let left: bool = !md_is_ascii_space(next) && (!inl_punct(next) || md_is_ascii_space(prev) || inl_punct(prev))
+    let right: bool = !md_is_ascii_space(prev) && (!inl_punct(prev) || md_is_ascii_space(next) || inl_punct(next))
+    if ch == '_' {
+        (left && (!right || inl_punct(prev)), right && (!left || inl_punct(next)))
+    } else {
+        (left, right)
+    }
+}
+
+@inline(always)
+priv fn run_flanks(s: [u8], i: u64, n: u64, ch: u8) -> (bool, bool) {
+    let prev: u8 = if i > 0 { flank_byte(s, i - 1) } else { 32 }
+    let next: u8 = if i + n < s.len { flank_byte(s, i + n) } else { 32 }
+    delim_flank(ch, prev, next)
+}
+
+/// Returns `(st, en)` bounds inside a raw code span after stripping one leading and trailing
+/// space/newline when both ends are space/newline and the span contains at least one other byte.
+@inline @overflow(wrap)
+priv fn code_span_bounds(raw: [u8]) -> (u64, u64) {
+    let n: u64 = raw.len
+    if n < 2u64 { return (0u64, n) }
+    if (raw[0u64] == ' ' || raw[0u64] == '\n') && (raw[n - 1u64] == ' ' || raw[n - 1u64] == '\n') {
+        for i in 0..n {
+            if raw[i] != ' ' && raw[i] != '\n' { return (1u64, n - 1u64) }
+        }
+    }
+    (0u64, n)
+}
+
+/// Inline single-tag sentinels stored directly in `Delim.opens_head` / `Delim.closes_head` so a
+/// delimiter paired once never allocates or appends to `InlScratch.tags`.
+priv const TAG_INLINE_EM: u64 = 0xffff_ffff_ffff_fffcu64
+priv const TAG_INLINE_STRONG: u64 = 0xffff_ffff_ffff_fffdu64
+priv const TAG_INLINE_DEL: u64 = 0xffff_ffff_ffff_fffeu64
+
+@inline(always)
+priv fn tag_to_inline(t: Tag) -> u64 {
+    match t {
+        Tag.Em => TAG_INLINE_EM,
+        Tag.Strong => TAG_INLINE_STRONG,
+        Tag.Del => TAG_INLINE_DEL,
+    }
+}
+
+@inline(always)
+priv fn inline_to_tag(v: u64) -> Tag {
+    if v == TAG_INLINE_STRONG { Tag.Strong }
+    else if v == TAG_INLINE_DEL { Tag.Del }
+    else { Tag.Em }
+}
+
+/// Five opener stacks indexed by `(orig_len % 3, can_close)` for O(1) CommonMark §6.2 Rule-of-3
+/// matching: `orig_len % 3 == 0` is never blocked, and `(1, 2)` / `(2, 1)` pairs are skipped
+/// whenever either side can both open and close.
+priv struct DelimBuckets { priv m0: Vec<u64>, priv m1o: Vec<u64>, priv m1b: Vec<u64>, priv m2o: Vec<u64>, priv m2b: Vec<u64> }
+
+priv fn delim_buckets_new() -> DelimBuckets {
+    DelimBuckets { m0: Vec.new(), m1o: Vec.new(), m1b: Vec.new(), m2o: Vec.new(), m2b: Vec.new() }
+}
+
+@inline(always)
+priv fn clear_if_set(mut v: Vec<u64>, mask: u64, bit: u64) {
+    if (mask & bit) != 0u64 { v.clear() }
+}
+
+@inline(always)
+priv fn buckets_clear(mut b: DelimBuckets, mask: u64, shift: u64) {
+    let m: u64 = (mask >> shift) & 31u64
+    if m == 0u64 { return }
+    clear_if_set(mut b.m0, m, 1u64)
+    clear_if_set(mut b.m1o, m, 2u64)
+    clear_if_set(mut b.m1b, m, 4u64)
+    clear_if_set(mut b.m2o, m, 8u64)
+    clear_if_set(mut b.m2b, m, 16u64)
+}
+
+@inline @overflow(wrap)
+priv fn buckets_push(mut b: DelimBuckets, orig: u64, can_close: bool, at: u64, shift: u64) -> u64 {
+    let rem: u64 = orig % 3u64
+    if rem == 0u64 { b.m0.push(at); 1u64 << shift }
+    else if rem == 1u64 {
+        if can_close { b.m1b.push(at); 4u64 << shift } else { b.m1o.push(at); 2u64 << shift }
+    } else {
+        if can_close { b.m2b.push(at); 16u64 << shift } else { b.m2o.push(at); 8u64 << shift }
+    }
+}
+
+@inline(always)
+priv fn max_stack_top(best: u64, v: [u64]) -> u64 {
+    if v.len == 0u64 { return best }
+    let top: u64 = v[v.len - 1u64]
+    if best == INL_NONE || top > best { top } else { best }
+}
+
+@inline @overflow(wrap)
+priv fn buckets_top(b: DelimBuckets, orig: u64, can_open: bool, mask: u64, shift: u64) -> u64 {
+    let m: u64 = (mask >> shift) & 31u64
+    if m == 0u64 { return INL_NONE }
+    let rem: u64 = orig % 3u64
+    let best: u64 = if (m & 1u64) != 0u64 { max_stack_top(INL_NONE, b.m0.view_of()) } else { INL_NONE }
+    if rem != 2u64 {
+        if (m & 4u64) != 0u64 { best = max_stack_top(best, b.m1b.view_of()) }
+        if (m & 2u64) != 0u64 { best = max_stack_top(best, b.m1o.view_of()) }
+    } else if !can_open && (m & 2u64) != 0u64 {
+        best = max_stack_top(best, b.m1o.view_of())
+    }
+    if rem != 1u64 {
+        if (m & 16u64) != 0u64 { best = max_stack_top(best, b.m2b.view_of()) }
+        if (m & 8u64) != 0u64 { best = max_stack_top(best, b.m2o.view_of()) }
+    } else if !can_open && (m & 8u64) != 0u64 {
+        best = max_stack_top(best, b.m2o.view_of())
+    }
+    best
+}
+
+@inline @overflow(wrap)
+priv fn trim_kind(mut v: Vec<u64>, len: u64) -> bool {
+    let keep: u64 = v.len()
+    while keep > 0u64 && v[keep - 1u64] >= len { keep = keep - 1u64 }
+    if keep != v.len() { v.truncate(keep) }
+    keep != 0u64
+}
+
+@overflow(wrap)
+priv fn buckets_trim(mut b: DelimBuckets, len: u64, mut mask: u64, shift: u64) -> u64 {
+    let m: u64 = (mask >> shift) & 31u64
+    if m == 0u64 { return mask }
+    if (m & 1u64) != 0u64 && !trim_kind(mut b.m0, len) { mask = mask & ~(1u64 << shift) }
+    if (m & 2u64) != 0u64 && !trim_kind(mut b.m1o, len) { mask = mask & ~(2u64 << shift) }
+    if (m & 4u64) != 0u64 && !trim_kind(mut b.m1b, len) { mask = mask & ~(4u64 << shift) }
+    if (m & 8u64) != 0u64 && !trim_kind(mut b.m2o, len) { mask = mask & ~(8u64 << shift) }
+    if (m & 16u64) != 0u64 && !trim_kind(mut b.m2b, len) { mask = mask & ~(16u64 << shift) }
+    mask
+}
+
+/// The openers still available to a closer: one global order plus per-character opener stacks,
+/// bucketed by Rule-of-3 class for `*` and `_` so every closer lookup is strictly O(1).
+/// `nonempty` tracks which of the 12 bucket stacks hold at least one entry.
+priv struct DStack {
+    priv all: Vec<u64>
+    priv floors: Vec<u64>
+    priv star: DelimBuckets
+    priv under: DelimBuckets
+    priv single: Vec<u64>
+    priv double: Vec<u64>
+    priv nonempty: u64 = 0u64
+}
+
+priv fn dstack_new() -> DStack {
+    DStack { all: [], floors: [], star: delim_buckets_new(), under: delim_buckets_new(), single: [], double: [] }
+}
+
+@cold
+priv fn dstack_clear(mut s: DStack) {
+    let m: u64 = s.nonempty
+    if s.all.len() != 0u64 { s.all.clear() }
+    if s.floors.len() != 0u64 { s.floors.clear() }
+    buckets_clear(mut s.star, m, 0u64)
+    buckets_clear(mut s.under, m, 5u64)
+    clear_if_set(mut s.single, m, 1024u64)
+    clear_if_set(mut s.double, m, 2048u64)
+    s.nonempty = 0u64
+}
+
+@inline @overflow(wrap)
+priv fn dstack_push_at(mut s: DStack, ch: u8, orig: u64, can_close: bool, slot: u64) {
+    let at: u64 = s.all.len()
+    s.all.push(slot)
+    if ch == 42u8 { s.nonempty = s.nonempty | buckets_push(mut s.star, orig, can_close, at, 0u64) }
+    else if ch == '_' { s.nonempty = s.nonempty | buckets_push(mut s.under, orig, can_close, at, 5u64) }
+    else if orig == 1 { s.single.push(at); s.nonempty = s.nonempty | 1024u64 }
+    else { s.double.push(at); s.nonempty = s.nonempty | 2048u64 }
+}
+
+@inline @overflow(wrap)
+priv fn dstack_find_opener(s: DStack, ch: u8, orig: u64, can_open: bool) -> u64 {
+    let m: u64 = s.nonempty
+    if ch == 42u8 { buckets_top(s.star, orig, can_open, m, 0u64) }
+    else if ch == '_' { buckets_top(s.under, orig, can_open, m, 5u64) }
+    else if orig == 1 { if (m & 1024u64) != 0u64 { max_stack_top(INL_NONE, s.single.view_of()) } else { INL_NONE } }
+    else { if (m & 2048u64) != 0u64 { max_stack_top(INL_NONE, s.double.view_of()) } else { INL_NONE } }
+}
+
+@inline(always)
+priv fn dstack_cut(mut s: DStack, len: u64) {
+    if s.all.len() <= len { return }
+    dstack_cut_slow(mut s, len)
+}
+
+@overflow(wrap)
+priv fn dstack_cut_slow(mut s: DStack, len: u64) {
+    s.all.truncate(len)
+    if len == 0u64 {
+        let m: u64 = s.nonempty
+        buckets_clear(mut s.star, m, 0u64)
+        buckets_clear(mut s.under, m, 5u64)
+        clear_if_set(mut s.single, m, 1024u64)
+        clear_if_set(mut s.double, m, 2048u64)
+        s.nonempty = 0u64
+        return
+    }
+    let m: u64 = s.nonempty
+    m = buckets_trim(mut s.star, len, mut m, 0u64)
+    m = buckets_trim(mut s.under, len, mut m, 5u64)
+    if (m & 1024u64) != 0u64 && !trim_kind(mut s.single, len) { m = m & ~1024u64 }
+    if (m & 2048u64) != 0u64 && !trim_kind(mut s.double, len) { m = m & ~2048u64 }
+    s.nonempty = m
+}
+
+@overflow(wrap)
+priv fn tr_push_src_pool(mut tr: TextRun, mut pool: Out, sb: [u8], st: u64, en: u64) {
+    match tr {
+        TextRun.Src { st: s0, en: e0 } => {
+            let pst: u64 = out_len(pool)
+            out_bytes(mut pool, sb[s0..e0])
+            out_bytes(mut pool, sb[st..en])
+            tr = TextRun.Pool { st: pst, en: out_len(pool) }
+        }
+        TextRun.Pool { st: pst, en: _ } => {
+            out_bytes(mut pool, sb[st..en])
+            tr = TextRun.Pool { st: pst, en: out_len(pool) }
+        }
+        TextRun.Empty => { tr = TextRun.Src { st, en } }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn tr_push_src(mut tr: TextRun, mut pool: Out, sb: [u8], st: u64, en: u64) {
+    if st >= en { return }
+    if tr is TextRun.Empty {
+        tr = TextRun.Src { st, en }
+        return
+    }
+    if tr is TextRun.Src { st: s0, en: e0 } && e0 == st {
+        tr = TextRun.Src { st: s0, en }
+        return
+    }
+    tr_push_src_pool(mut tr, mut pool, sb, st, en)
+}
+
+@inline @overflow(wrap)
+priv fn tr_push_byte(mut tr: TextRun, mut pool: Out, sb: [u8], b: u8) {
+    let pst: u64 = match tr {
+        TextRun.Empty => out_len(pool),
+        TextRun.Src { st: s0, en: e0 } => { let p: u64 = out_len(pool); out_bytes(mut pool, sb[s0..e0]); p }
+        TextRun.Pool { st: p, en: _ } => p,
+    }
+    out_byte(mut pool, b)
+    tr = TextRun.Pool { st: pst, en: out_len(pool) }
+}
+
+/// Flushes a pending `Src` run into `pool` and returns the offset that run now starts at, so
+/// bytes decoded from a character reference can join the same text run.
+@inline @overflow(wrap)
+priv fn tr_open_pool(mut tr: TextRun, mut pool: Out, sb: [u8]) -> u64 {
+    match tr {
+        TextRun.Empty => out_len(pool),
+        TextRun.Src { st, en } => { let p: u64 = out_len(pool); out_bytes(mut pool, sb[st..en]); p }
+        TextRun.Pool { st, en: _ } => st,
+    }
+}
+
+/// Only literal spaces in the source can turn a line ending into a hard
+/// break. Trimming decoded text instead would eat `&#32;` and `&#9;`.
+@inline
+priv fn line_break(mut tr: TextRun, s: [u8], at: u64) -> BreakKind {
+    let i = at
+    while i > 0 && s[i - 1] != '\n' && ascii_whitespace(s[i - 1]) { i -= 1 }
+    let n = at - i
+    if n > 0 {
+        match tr {
+            .Empty => (),
+            .Src { st, en } => tr = .Src { st, en: en - n },
+            .Pool { st, en } => tr = .Pool { st, en: en - n },
+        }
+    }
+    if n >= 2 && s[at - 1] == ' ' && s[at - 2] == ' ' { .Hard } else { .Soft }
+}
+
+priv fn tr_flush_nonempty(tr: TextRun, mut toks: Vec<Tok>) {
+    match tr {
+        TextRun.Src { st, en } => if en > st { toks.push(Tok.TextSrc { st, en }) },
+        TextRun.Pool { st, en } => if en > st { toks.push(Tok.TextPool { st, en }) },
+        TextRun.Empty => (),
+    }
+}
+
+@inline(always)
+priv fn tr_flush(mut tr: TextRun, mut toks: Vec<Tok>) {
+    if tr is TextRun.Empty { return }
+    tr_flush_nonempty(tr, mut toks)
+    tr = TextRun.Empty
+}
+
+/// A refused reference can be used thousands of times without emitting its
+/// destination. Pay to classify it just once, when the definition is stored.
+priv fn store_target(s: [u8], dest: Span, title: Option<Span>, origin: Origin, mut pool: Out) -> Target {
+    let start = out_len(pool)
+    inl_unescape_into(mut pool, s, dest.start, dest.end)
+    let end = out_len(pool)
+    let saved: Option<Span> = .None
+    if title is .Some(t) {
+        inl_unescape_into(mut pool, s, t.start, t.end)
+        saved = .Some(Span { start: end, end: out_len(pool) })
+    }
+    let dv = out_view_range(pool, start, end)
+    Target { origin, dest: Span { start, end }, title: saved, safe: safe_url_bytes(dv), url_safe: url_unsafe_at(dv, 0u64) == dv.len }
+}
+
+/// Closing `>` of a CommonMark §6.3 `<...>` destination starting at `lt` (`sb[lt] == '<'`) within
+/// `sb[lt..lim]`, honoring backslash-escaped ASCII punctuation and rejecting unescaped `<` or `\n`.
+@inline @overflow(wrap)
+priv fn angle_dest_end(sb: [u8], lt: u64, lim: u64) -> Option<u64> {
+    let k: u64 = lt + 1u64
+    while k < lim {
+        let b: u8 = sb[k]
+        if b == '\\' {
+            k = if k + 1u64 < lim && inl_punct(sb[k + 1u64]) { k + 2u64 } else { k + 1u64 }
+            continue
+        }
+        if b == 62u8 { return .Some(k) }
+        if b == 60u8 || b == '\n' { return .None }
+        k = k + 1u64
+    }
+    Option.None
+}
+
+@inline @overflow(wrap)
+priv fn find_unesc_title_end(sb: [u8], from: u64, to: u64, close_ch: u8) -> u64 {
+    let k: u64 = from
+    while k < to {
+        let b: u8 = sb[k]
+        if b == '\\' {
+            k = if k + 1u64 < to && inl_punct(sb[k + 1u64]) { k + 2u64 } else { k + 1u64 }
+            continue
+        }
+        if close_ch == 41u8 {
+            if b == 40u8 || b == 41u8 { return k }
+        } else if b == close_ch {
+            return k
+        }
+        k = k + 1u64
+    }
+    to
+}
+
+/// A single reverse pass finds the next run of each length. A backslash
+/// can consume the first tick of an opener, leaving a shorter run. A closer
+/// is always the entire run: backslashes inside code have no special meaning.
+@cold
+priv fn build_ticks_vec(sb: [u8]) -> Vec<u64> {
+    let next = Vec.filled(sb.len, INL_NONE)
+    let last: Map<u64, u64> = Map.new()
+    let i = sb.len
+    while i > 0 {
+        if sb[i - 1] != '`' { i -= 1; continue }
+        let end = i
+        while i > 0 && sb[i - 1] == '`' { i -= 1 }
+        let len = end - i
+        if last.get_cloned(len) is .Some(found) { next[i] = found }
+        if len > 1 && i > 0 && sb[i - 1] == '\\' {
+            if last.get_cloned(len - 1) is .Some(found) { next[i + 1] = found }
+        }
+        last.insert(len, i)
+    }
+    next
+}
+
+@inline
+priv fn table_opt_at(table: [u64], at: u64) -> Option<u64> {
+    if at >= table.len { return .None }
+    let v: u64 = table[at]
+    if v == INL_NONE { Option.None } else { Option.Some(v) }
+}
+
+/// Looks up the closing backtick run matching `nticks` at `at` inside `sb`. Scans directly until
+/// the first unmatched run trips `ticks`, then builds and reuses an O(N) lookup table.
+@inline @overflow(wrap)
+priv fn lazy_find_tick_in(mut ticks: LazyVec, sb: [u8], at: u64, nticks: u64) -> Option<u64> {
+    match ticks {
+        LazyVec.Built { table } => table_opt_at(table.view_of(), at),
+        LazyVec.Tripped => {
+            let table: Vec<u64> = build_ticks_vec(sb)
+            let res: Option<u64> = table_opt_at(table.view_of(), at)
+            ticks = LazyVec.Built { table }
+            res
+        }
+        LazyVec.Direct => {
+            let found: Option<u64> = find_tick_run_b(sb, at + nticks, nticks)
+            if found is .None { ticks = LazyVec.Tripped }
+            found
+        }
+    }
+}
+
+@inline(always)
+priv fn link_gap(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len && md_is_ascii_space(s[i]) { i += 1 }
+    i
+}
+
+/// CommonMark §6.3 permits a parenthesis limit (at least three). Limiting
+/// *destination* nesting bounds overlap of failed scans like `[a]([a](`.
+/// Bracket and image nesting itself has no limit.
+priv const DEST_PARENS: u64 = 32
+
+@inline @overflow(wrap)
+priv fn bare_dest_end(s: [u8], from: u64) -> Option<u64> {
+    let i: u64 = from
+    let n: u64 = s.len
+    let depth: u64 = 0u64
+    if n >= 16u64 {
+        let lim16: u64 = n - 16u64
+        while i <= lim16 {
+            let v = std.simd.u8x16.load(s, i)
+            let m: u64 = ((v <= 41u8) | (v == 92u8) | (v == 127u8)).bitmask().to_u64()
+            if m != 0u64 { i += m.trailing_zeros(); break }
+            i += 16u64
+        }
+    }
+    while i < n {
+        let b = s[i]
+        if b > 41u8 && b != 92u8 && b != 127u8 {
+            i += 1
+            continue
+        }
+        if b == '\\' && i + 1 < n && inl_punct(s[i + 1]) {
+            i += 2
+            continue
+        }
+        if b == '(' {
+            if depth == DEST_PARENS { return .None }
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        } else if (b != 0 && b <= ' ') || b == 127 { break }
+        i += 1
+    }
+    if depth == 0 { .Some(i) } else { .None }
+}
+
+/// Shared by inline destinations and reference definitions. Return both
+/// the payload and the cursor after the optional angle brackets.
+priv fn destination(s: [u8], at: u64) -> Option<(Span, u64)> {
+    if at >= s.len { return .None }
+    if s[at] == '<' {
+        let .Some(gt) = angle_dest_end(s, at, s.len) else { return .None }
+        return .Some((Span { start: at + 1, end: gt }, gt + 1))
+    }
+    let .Some(stop) = bare_dest_end(s, at) else { return .None }
+    .Some((Span { start: at, end: stop }, stop))
+}
+
+priv fn title_span(s: [u8], at: u64) -> Option<Span> {
+    if at >= s.len || (s[at] != '"' && s[at] != '\'' && s[at] != '(') { return .None }
+    let closer: u8 = if s[at] == '(' { ')' } else { s[at] }
+    let end = find_unesc_title_end(s, at + 1, s.len, closer)
+    if end == s.len || s[end] != closer { return .None }
+    .Some(Span { start: at + 1, end })
+}
+
+/// Parse the destination, optional title, and closing ')' index of an inline target starting at
+/// `s[at] == '('` without decoding escapes or entities.
+@inline
+priv fn inline_target_spans(s: [u8], at: u64) -> Option<(Span, Option<Span>, u64)> {
+    let .Some(dst) = destination(s, link_gap(s, at + 1)) else { return .None }
+    let (dest, after) = dst
+    let i = link_gap(s, after)
+    let title: Option<Span> = .None
+    if i > after && title_span(s, i) is .Some(span) {
+        title = .Some(span)
+        i = link_gap(s, span.end + 1)
+    }
+    if i >= s.len || s[i] != ')' { return .None }
+    .Some((dest, title, i))
+}
+
+/// Only decode a target once the final ')' has committed it. Simple links
+/// keep spans into the source; only escapes and entities need the local pool.
+priv fn inline_target(s: [u8], at: u64, mut pool: Out) -> Option<(Target, u64)> {
+    let .Some(found) = inline_target_spans(s, at) else { return .None }
+    let (dest, title, i) = found
+    let target = if std.bytes.find_byte2(s, dest.start, i, '\\', '&') == i {
+        Target { origin: .Source, dest, title, safe: safe_url_bytes(s[dest.start..dest.end]) }
+    } else {
+        store_target(s, dest, title, .Paragraph, mut pool)
+    }
+    .Some((target, i + 1))
+}
+
+priv fn resolve_target(s: [u8], open: u64, close: u64, mut sc: InlScratch) -> Option<(Target, u64)> {
+    if close + 1 < s.len && s[close + 1] == '(' {
+        if inline_target(s, close + 1, mut sc.pool) is .Some(found) { return .Some(found) }
+    }
+    ref_resolve(sc.refs, s, open, close)
+}
+
+/// Group adjacent openers in one frame. Keep a literal token for each:
+/// an unsuccessful close requires no rollback even in a mixed label.
+@overflow(wrap)
+priv fn push_brackets(mut sc: InlScratch, s: [u8], from: u64, prior_link: u64) -> u64 {
+    let first_b: u8 = s[from]
+    if first_b == '[' && (from + 1u64 >= s.len || s[from + 1u64] != '[') {
+        let token: u64 = sc.toks.len()
+        sc.toks.push(.TextSrc { st: from, en: from + 1u64 })
+        sc.brackets.push(Bracket { at: from, token, first: token, kind: .Link, prior_link })
+        return from + 1u64
+    }
+    let kind: BracketKind = if first_b == '!' { .Image } else { .Link }
+    let step: u64 = if kind is .Image { 2u64 } else { 1u64 }
+    let end: u64 = from + step
+    while end + step <= s.len && s[end] == first_b && s[end + step - 1u64] == '[' { end += step }
+    let token = sc.toks.len()
+    // Allow for label text, the close, and trailing text as well as the openers.
+    if end > from + step { sc.toks.reserve((end - from) / step + 3) }
+    let i = from
+    while i < end {
+        sc.toks.push(.TextSrc { st: i, en: i + step })
+        i += step
+    }
+    sc.brackets.push(Bracket { at: end - 1, token: sc.toks.len() - 1, first: token, kind, prior_link })
+    end
+}
+
+/// A completed link deactivates every older link opener in O(1). The
+/// document flavor isolates links in an image description from outer links.
+/// Arithmetic stays within `0..=s.len` and `sc.brackets.len() >= 1` (guarded by caller).
+@overflow(wrap)
+priv fn close_bracket(s: [u8], at: u64, mut last_link: u64, mut tr: TextRun, mut sc: InlScratch) -> Option<u64> {
+    let top = sc.brackets.len() - 1
+    let b = sc.brackets[top]
+    if b.token == b.first { sc.brackets.truncate(top) }
+    else {
+        sc.brackets[top].at -= if b.kind is .Image { 2 } else { 1 }
+        sc.brackets[top].token -= 1
+    }
+    if b.kind is .Link && b.at < last_link { return .None }
+    let n: u64 = s.len
+    if b.kind is .Link && at + 2u64 < n && s[at + 1u64] == '(' && s[at + 2u64] != '<' {
+        let d0: u64 = at + 2u64
+        let j: u64 = d0
+        let usafe: bool = true
+        let u_lo = std.simd.u8x32.from_array(URL_BAD_LOW32)
+        let u_hi = std.simd.u8x32.from_array(URL_BAD_HIGH32)
+        // Stop set mirrors bare_dest_end / link_gap above so titles, escapes, entities, and balanced parens fall back.
+        while n - j >= 32u64 {
+            let v = std.simd.u8x32.load(s, j)
+            let stop_m: u64 = ((v <= 32u8) | (v == 38u8) | (v == 40u8) | (v == 41u8) | (v == 92u8) | (v >= 127u8)).bitmask().to_u64()
+            let bad_u: u64 = (plain_nibble_vec32(v, u_lo, u_hi) != 0u8).bitmask().to_u64()
+            if stop_m != 0u64 {
+                let tz: u64 = stop_m.trailing_zeros()
+                if (bad_u & std.u64.mask_below(tz)) != 0u64 { usafe = false }
+                j += tz
+                break
+            }
+            if bad_u != 0u64 { usafe = false }
+            j += 32u64
+        }
+        while j < n {
+            let c: u8 = s[j]
+            if c <= 32u8 || c == 38u8 || c == 40u8 || c == 41u8 || c == 92u8 || c >= 127u8 { break }
+            if URL_SAFE[c.to_u64()] == 0u8 { usafe = false }
+            j += 1u64
+        }
+        if j < n && s[j] == ')' {
+            tr_flush(mut tr, mut sc.toks)
+            last_link = at
+            let slot: u64 = sc.links.len()
+            let dest = Span { start: d0, end: j }
+            sc.links.push(Link { kind: .Link, target: Target { origin: .Source, dest, title: .None, safe: safe_url_bytes(s[d0..j]), url_safe: usafe } })
+            sc.toks[b.token] = .Open { slot }
+            sc.toks.push(.Close { slot })
+            return .Some(j + 1u64)
+        }
+    }
+    let .Some(found) = resolve_target(s, b.at, at, mut sc) else { return .None }
+    let (target, end) = found
+    tr_flush(mut tr, mut sc.toks)
+    if b.kind is .Link { last_link = at }
+    else {
+        if sc.flavor is .Document { last_link = b.prior_link }
+        // An image whose entire label is another image shares its alt
+        // text. Only the outer target is observable in either renderer.
+        if b.token + 1 < sc.toks.len() && sc.toks[b.token + 1] is .Open { slot } &&
+            sc.links[slot].kind is .Image && sc.toks[sc.toks.len() - 1] is .Close { slot: last } && last == slot {
+            sc.links[slot].target = target
+            sc.toks[b.token] = .Open { slot }
+            sc.toks[b.token + 1] = .TextSrc { st: 0, en: 0 }
+            return .Some(end)
+        }
+    }
+    let slot = sc.links.len()
+    sc.links.push(Link { kind: b.kind, target })
+    sc.toks[b.token] = .Open { slot }
+    sc.toks.push(.Close { slot })
+    .Some(end)
+}
+
+@cold
+priv fn pair_tags_spill_open(mut delims: Vec<Delim>, mut tags: Vec<TagNode>, oi: u64, old: u64, tag: Tag) {
+    let next_idx: u64 = if old >= TAG_INLINE_EM {
+        let spilled: u64 = tags.len()
+        tags.push(TagNode { tag: inline_to_tag(old), next: INL_NONE })
+        spilled
+    } else { old }
+    let o_idx: u64 = tags.len()
+    tags.push(TagNode { tag, next: next_idx })
+    delims[oi].opens_head = o_idx
+}
+
+@cold
+priv fn pair_tags_spill_close(mut delims: Vec<Delim>, mut tags: Vec<TagNode>, slot: u64, old: u64, tag: Tag) {
+    if old >= TAG_INLINE_EM {
+        let spilled: u64 = tags.len()
+        tags.push(TagNode { tag: inline_to_tag(old), next: spilled + 1u64 })
+        tags.push(TagNode { tag, next: INL_NONE })
+        delims[slot].closes_head = spilled
+        delims[slot].closes_tail = spilled + 1u64
+    } else {
+        let c_idx: u64 = tags.len()
+        tags.push(TagNode { tag, next: INL_NONE })
+        tags[delims[slot].closes_tail].next = c_idx
+        delims[slot].closes_tail = c_idx
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn pair_tags(mut delims: Vec<Delim>, mut tags: Vec<TagNode>, oi: u64, slot: u64, use_n: u64) {
+    delims[oi].literal -= use_n
+    delims[slot].literal -= use_n
+    let tag: Tag = if delims[slot].ch == '~' { .Del } else if use_n == 2 { .Strong } else { .Em }
+    let encoded: u64 = tag_to_inline(tag)
+    let oh: u64 = delims[oi].opens_head
+    if oh == INL_NONE {
+        delims[oi].opens_head = encoded
+    } else {
+        pair_tags_spill_open(mut delims, mut tags, oi, oh, tag)
+    }
+    let ch: u64 = delims[slot].closes_head
+    if ch == INL_NONE {
+        delims[slot].closes_head = encoded
+    } else {
+        pair_tags_spill_close(mut delims, mut tags, slot, ch, tag)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn resolve_one_delim(mut delims: Vec<Delim>, mut tags: Vec<TagNode>, mut st: DStack, slot: u64, floor: u64, mut pending: u64) {
+    let dch: u8 = delims[slot].ch
+    let dorig: u64 = delims[slot].orig_len
+    let dopen: bool = delims[slot].can_open
+    let dclose: bool = delims[slot].can_close
+    if pending != INL_NONE {
+        let oi: u64 = pending
+        pending = INL_NONE
+        if dclose && delims[oi].ch == dch && delims[oi].orig_len == dorig {
+            pair_tags(mut delims, mut tags, oi, slot, dorig)
+            return
+        }
+        dstack_push_at(mut st, delims[oi].ch, delims[oi].orig_len, delims[oi].can_close, oi)
+    }
+    let min_use: u64 = if dch == '~' && dorig > 1u64 { 2u64 } else { 1u64 }
+    if dclose && st.all.len() > floor {
+        loop {
+            let dc: u64 = delims[slot].literal
+            if dc < min_use { break }
+            let found: u64 = dstack_find_opener(st, dch, dorig, dopen)
+            if found == INL_NONE || found < floor { break }
+            let oi: u64 = st.all[found]
+            let oc: u64 = delims[oi].literal
+            if oc < min_use { break }
+            let use_n: u64 = if oc >= 2u64 && dc >= 2u64 { 2u64 } else { 1u64 }
+            pair_tags(mut delims, mut tags, oi, slot, use_n)
+            dstack_cut(mut st, if delims[oi].literal >= min_use { found + 1u64 } else { found })
+        }
+    }
+    if dopen && delims[slot].literal >= min_use {
+        if dorig <= 2u64 && delims[slot].literal == dorig { pending = slot }
+        else { dstack_push_at(mut st, dch, dorig, dclose, slot) }
+    }
+}
+
+/// Fast path when no link or image completed in the paragraph: `delims` is already in token order.
+@overflow(wrap)
+priv fn inl_resolve_delims_flat(mut delims: Vec<Delim>, mut tags: Vec<TagNode>, mut st: DStack) {
+    if st.all.len() != 0u64 || st.floors.len() != 0u64 { dstack_clear(mut st) }
+    let pending: u64 = INL_NONE
+    let n: u64 = delims.len()
+    let slot: u64 = 0u64
+    while slot < n {
+        resolve_one_delim(mut delims, mut tags, mut st, slot, 0u64, mut pending)
+        slot += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn inl_resolve_delims(toks: [Tok], mut delims: Vec<Delim>, mut tags: Vec<TagNode>, mut st: DStack) {
+    if st.all.len() != 0u64 || st.floors.len() != 0u64 { dstack_clear(mut st) }
+    let pending: u64 = INL_NONE
+    let floor: u64 = 0u64
+    for i in 0..toks.len {
+        match toks[i] {
+            .Delim { slot } => resolve_one_delim(mut delims, mut tags, mut st, slot, floor, mut pending),
+            .Open { .. } => {
+                if pending != INL_NONE {
+                    let oi: u64 = pending
+                    pending = INL_NONE
+                    dstack_push_at(mut st, delims[oi].ch, delims[oi].orig_len, delims[oi].can_close, oi)
+                }
+                st.floors.push(floor)
+                floor = st.all.len()
+            }
+            .Close { .. } => {
+                if pending != INL_NONE {
+                    let oi: u64 = pending
+                    pending = INL_NONE
+                    dstack_push_at(mut st, delims[oi].ch, delims[oi].orig_len, delims[oi].can_close, oi)
+                }
+                if st.all.len() != floor { dstack_cut(mut st, floor) }
+                floor = st.floors.pop() ?? 0u64
+            }
+            _ => (),
+        }
+    }
+}

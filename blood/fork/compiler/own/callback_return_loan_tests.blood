@@ -1,0 +1,1354 @@
+/// Regression tests for #4176: moving a value of an open generic type (`Release.Take`) preserves
+/// `view`, callable-capture, and foreign-parameter root entry loans, while leaving borrow-free and
+/// `std.Storable`-bounded values (and `std.Storable` callers of unbounded generic summaries)
+/// unborrowed.
+namespace blood.own
+
+priv const CALLBACK_LOAN_MEM: str = """
+pub struct Lease { pub id: u64 }
+pub linear struct Owner { priv p: u64, priv lease: Lease, priv parent: view Lease }
+pub linear struct PlainOwner { priv p: u64, priv lease: Lease }
+@derive(Copy) pub struct Handle { priv p: u64, priv at: view Lease }
+pub enum Res<T, E> { Ok { value: T }, Err { error: E } }
+pub struct Box2<X, Y> { pub x: X, pub y: Y }
+pub struct RefHolder<T> { pub x: T, pub r: view Lease }
+pub fn use_vstr(s: view str) -> u64 {
+    let _ = s
+    1
+}
+pub fn use_slice(s: [u8]) -> u64 {
+    let _ = s
+    1
+}
+pub service Mem {
+    fn open(parent: Owner, v: u64) -> Owner from { parent }
+    fn open_plain(v: u64) -> PlainOwner
+    fn handle(o: Owner) -> Handle from { o }
+    fn handle_plain(o: PlainOwner) -> Handle from { o }
+    fn read(h: Handle) -> u64
+    fn close(move o: Owner)
+    fn close_plain(move o: PlainOwner)
+}
+"""
+
+/// Compiles `src` (with `STRICT_STD`, `P0_STD`, and `CALLBACK_LOAN_MEM`) and returns `want`'s
+/// `ProbeBody`.
+priv fn callback_loan_probe(
+    src: str,
+    want: str,
+) -> ProbeBody fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    compile_probe_closed("${STRICT_STD}${P0_STD}namespace p\n${CALLBACK_LOAN_MEM}${src}", want)?
+}
+
+/// Checks `src` and returns `want`'s ownership verdict.
+priv fn callback_loan_verdict(
+    src: str,
+    want: str,
+) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    callback_loan_probe(src, want)?.verdict
+}
+
+/// Checks `src` with `@inline` expansion enabled and returns `want`'s verdict.
+priv fn callback_loan_expanded_verdict(
+    src: str,
+    want: str,
+) -> str fails { std.Malformed, NotFound, blood.Rejected } {
+    try {
+        let full = "${STRICT_STD}${P0_STD}namespace p\n${CALLBACK_LOAN_MEM}${src}"
+        compile_probe_expanded(full, want)?.verdict
+    } catch {
+        blood.Unsupported { feature, .. } => "expand_unsupported:${blood.feature_name(feature)}"
+        _ => ?
+    }
+}
+
+/// Solves `want` in `src` (including self-recursion via `solve_scc_sigs`) and returns its summary.
+priv fn callback_loan_sig(
+    src: str,
+    want: str,
+) -> blood.FactsSig fails {
+    std.Malformed, NotFound, blood.Rejected, blood.Unsupported, SccRejected, SccGap
+} {
+    let p = callback_loan_probe(src, want)?
+    let solved = solve_scc_sigs([SccMemberInput {
+        cfg: p.cfg,
+        env: p.env,
+        base_callees: p.callees,
+        slot_to_member: [],
+        self_row: Option<u32>.None,
+    }])?
+    solved[0].facts.sig.clone()
+}
+
+/// Checks `caller` in `src` after supplying `sig` for its first unresolved `Callee.Slot` call.
+priv fn callback_loan_verdict_with_sig(
+    src: str,
+    sig: blood.FactsSig,
+    caller: str,
+) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let pc = callback_loan_probe(src, caller)?
+    if pc.cfg.blocks.rows.len() == 0 { return pc.verdict }
+    let callees = pc.callees.clone()
+    let target: Option<u64> = for oi in 0..pc.cfg.ops.rows.len() {
+        let blood.cfg.Op.Call { callee: blood.Callee.Slot { slot }, .. } = pc.cfg.ops.rows[oi]
+            else { continue }
+        let si = slot.to_u64()
+        if si < callees.len() && callees[si] is .None { break .Some(si) }
+    } else { .None }
+    if target is .Some(si) { callees[si] = .Some(sig.clone()) }
+    try {
+        let _ = solve_scc_sigs([SccMemberInput {
+            cfg: pc.cfg,
+            env: pc.env,
+            base_callees: callees,
+            slot_to_member: [],
+            self_row: Option<u32>.None,
+        }])?
+        "accepted"
+    } catch {
+        SccRejected { diags, .. } => {
+            if diags.len() > 0 { blood.code_name(diags[0].code) } else { "rejected" }
+        }
+        SccGap { gap, .. } => "unsupported:${blood.feature_name(gap.feature)}"
+        blood.Unsupported { feature, .. } => "unsupported:${blood.feature_name(feature)}"
+    }
+}
+
+/// Whether `srcs` contains `OriginSource.Held` naming parameter `input`.
+priv fn callback_loan_has_held(srcs: Vec<blood.OriginSource>, input: u32) -> bool {
+    for s in srcs {
+        if s is blood.OriginSource.Held { input: at, .. } && at == input { return true }
+    }
+    false
+}
+
+/// Whether `exit` of `sig` carries a `Held` origin on parameter `input`.
+priv fn callback_loan_exit_holds(sig: blood.FactsSig, exit: u64, input: u32) -> bool {
+    if exit >= sig.result_origins.len() { return false }
+    for row in sig.result_origins[exit] {
+        if callback_loan_has_held(row.sources, input) { return true }
+    }
+    false
+}
+
+/// Whether exit 0 of `sig` carries a `Held` origin on parameter `input`.
+priv fn callback_loan_result_holds(sig: blood.FactsSig, input: u32) -> bool {
+    callback_loan_exit_holds(sig, 0, input)
+}
+
+/// Whether exit 0 of `sig` carries a `Held` origin on `input` at exact `out_steps`.
+priv fn callback_loan_result_holds_at(
+    sig: blood.FactsSig,
+    steps: Vec<blood.PathStep>,
+    input: u32,
+) -> bool {
+    if sig.result_origins.len() == 0 { return false }
+    for row in sig.result_origins[0] {
+        if row.out_steps == steps && callback_loan_has_held(row.sources, input) { return true }
+    }
+    false
+}
+
+/// Whether `sig.escapes` records a `Held` origin from `src` into `into` at exact `into_steps`.
+priv fn callback_loan_escape_holds_at(
+    sig: blood.FactsSig,
+    into: u32,
+    steps: Vec<blood.PathStep>,
+    src: u32,
+) -> bool {
+    for row in sig.escapes {
+        if row.into_param == into && row.into_steps == steps
+            && callback_loan_has_held(row.sources, src) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `sig.escapes` records a `Held` origin from `src` into `into`.
+priv fn callback_loan_escape_holds(sig: blood.FactsSig, into: u32, src: u32) -> bool {
+    for row in sig.escapes {
+        if row.into_param == into && callback_loan_has_held(row.sources, src) { return true }
+    }
+    false
+}
+
+/// Finds the first trait or service operation named `name` in `env`.
+priv fn callback_loan_op(env: blood.Sigs, name: str) -> Option<(u32, blood.SigOp)> {
+    for r in 0..env.sig_count() {
+        match env.sig_view(r).node {
+            blood.SigNode.Trait { ops, .. } | blood.SigNode.Service { ops, .. } => {
+                for o in ops {
+                    if o.name == name { return .Some((r.to_u32(), o.clone())) }
+                }
+            }
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// Finds the first whole-root `PlaceId` for `local` index `idx` in `g`.
+priv fn callback_loan_local_place(g: blood.cfg.Cfg, idx: u64) -> Option<blood.cfg.PlaceId> {
+    for pi in 0..g.places.rows.len() {
+        let pr = g.places.rows[pi]
+        if pr.steps.len() == 0 && pr.root is .Local { local } && blood.Ordinal.index(local) == idx {
+            return .Some(blood.Ordinal.of(pi))
+        }
+    }
+    .None
+}
+
+test "own #4176: generic pick keeps captured view loan across join and refuses at close" {
+    let pick = """
+    fn pick<T>(c: bool, f: () -> T from { f }, move other: T) -> T {
+        if c { f() } else { other }
+    }
+    """
+    assert callback_loan_verdict(pick, ".pick")? == "accepted"
+    assert callback_loan_result_holds_at(callback_loan_sig(pick, ".pick")?, [], 1)
+
+    let bad = """
+    ${pick}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let u = pick(true, { => t }, Mem.handle(long))
+        Mem.close(move short)
+        Mem.read(u)
+    }
+    """
+    let p_bad = callback_loan_probe(bad, ".body")?
+    assert p_bad.verdict == "live_view"
+    assert p_bad.diags.len() > 0
+    assert p_bad.diags[0].code is blood.Code.LiveView
+    // Confirm the diagnostic points at `Mem.close(move short)` (the sole 1-arg `move` service op)
+    // or its `move short` operand read, not an earlier statement or `Site.Whole`.
+    let close_sites: Vec<blood.Site> = []
+    for oi in 0..p_bad.cfg.ops.rows.len() {
+        if p_bad.cfg.ops.rows[oi] is .Call { callee: .Op, args, conventions, .. }
+            && conventions.len() == 1 && conventions[0] is .Move && args.len() == 1 {
+            close_sites.push(p_bad.cfg.op_site(blood.Ordinal.of(oi)))
+            match args[0] {
+                .Site { site } => close_sites.push(p_bad.cfg.op_site(p_bad.cfg.use_site(site).op))
+                .Temp { temp } => {
+                    for ri in 0..p_bad.cfg.ops.rows.len() {
+                        if p_bad.cfg.ops.rows[ri].defined_temp() is .Some(dt) && dt == temp {
+                            close_sites.push(p_bad.cfg.op_site(blood.Ordinal.of(ri)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert close_sites.len() > 0
+    assert !(p_bad.diags[0].site is blood.Site.Whole)
+    assert close_sites.contains(p_bad.diags[0].site)
+
+    let bad_plain = """
+    ${pick}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open_plain(2)
+        let t = Mem.handle_plain(short)
+        let u = pick(true, { => t }, Mem.handle(long))
+        Mem.close_plain(move short)
+        Mem.read(u)
+    }
+    """
+    assert callback_loan_verdict(bad_plain, ".body")? == "live_view"
+
+    let bad_cap_owner = """
+    ${pick}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let u = pick(true, { => Mem.handle(short) }, Mem.handle(long))
+        Mem.close(move short)
+        Mem.read(u)
+    }
+    """
+    assert callback_loan_verdict(bad_cap_owner, ".body")? == "live_view"
+
+    let ok_before_close = """
+    ${pick}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let u = pick(true, { => t }, Mem.handle(long))
+        let n = Mem.read(u)
+        Mem.close(move short)
+        n
+    }
+    """
+    assert callback_loan_verdict(ok_before_close, ".body")? == "accepted"
+
+    let ok_long = """
+    ${pick}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let lh = Mem.handle(long)
+        let u = pick(true, { => lh }, Mem.handle(long))
+        Mem.close(move short)
+        Mem.read(u)
+    }
+    """
+    assert callback_loan_verdict(ok_long, ".body")? == "accepted"
+}
+
+test "own #4176: local-stored, Copy, Clone, wrapped, and field-precise results keep loan" {
+    let helpers = """
+    fn pick_direct<T>(f: () -> T from { f }) -> T { f() }
+    fn pick_let<T>(f: () -> T from { f }) -> T {
+        let x = f()
+        x
+    }
+    fn pick_unannot<T>(f: () -> T) -> T {
+        let x = f()
+        x
+    }
+    fn pick_copy_move<T: std.Copy>(f: () -> T from { f }) -> T {
+        let x = f()
+        move x
+    }
+    fn pick_copy_val<T: std.Copy>(f: () -> T from { f }) -> T {
+        let x = f()
+        x
+    }
+    fn pick_clone_let<T: std.Clone>(f: () -> T from { f }) -> T {
+        let x = f()
+        let y = x
+        y.clone()
+    }
+    fn pick_opt<T>(f: () -> T from { f }) -> std.Option<T> {
+        let x = f()
+        std.Option<T>.Some { value: x }
+    }
+    fn pick_opt_ret<T>(f: () -> std.Option<T> from { f }) -> std.Option<T> {
+        let x = f()
+        x
+    }
+    fn pick_res_ok<T>(f: () -> T from { f }) -> Res<T, u64> {
+        let x = f()
+        Res<T, u64>.Ok { value: x }
+    }
+    fn pick_res_err<E>(f: () -> E from { f }) -> Res<u64, E> {
+        let e = f()
+        Res<u64, E>.Err { error: e }
+    }
+    fn pick_tup<T>(f: () -> T from { f }) -> (T, u64) {
+        let x = f()
+        (x, 1)
+    }
+    fn pick_pair<T>(f: () -> T from { f }, move other: T) -> (T, T) {
+        let x = f()
+        (x, other)
+    }
+    fn pick_wrap<T>(f: () -> T from { f }) -> Wrap<T> {
+        let x = f()
+        Wrap<T> { v: x }
+    }
+    fn pick_field_move<T>(f: () -> T from { f }) -> T {
+        let w = Wrap<T> { v: f() }
+        move w.v
+    }
+    fn pick_vec<T>(f: () -> T from { f }) -> std.Vec<T> {
+        let x = f()
+        let v = std.Vec.new<T>()
+        v.push(move x)
+        v
+    }
+    """
+    let pair_sig = callback_loan_sig(helpers, ".pick_pair")?
+    assert callback_loan_result_holds_at(pair_sig, [.Field { index: 0 }], 0)
+    assert !callback_loan_result_holds_at(pair_sig, [.Field { index: 1 }], 0)
+
+    let direct_calls = [
+        ("pick_direct({ => t })", "Mem.read(u)"),
+        ("pick_let({ => t })", "Mem.read(u)"),
+        ("pick_unannot({ => t })", "Mem.read(u)"),
+        ("pick_copy_move({ => t })", "Mem.read(u)"),
+        ("pick_copy_val({ => t })", "Mem.read(u)"),
+        ("pick_clone_let({ => t })", "Mem.read(u)"),
+        ("pick_opt({ => t })", "match u { .Some { value } => Mem.read(value), .None => 0 }"),
+        (
+            "pick_opt_ret({ => std.Option<Handle>.Some { value: t } })",
+            "match u { .Some { value } => Mem.read(value), .None => 0 }",
+        ),
+        ("pick_res_ok({ => t })", "match u { .Ok { value } => Mem.read(value), .Err { .. } => 0 }"),
+        (
+            "pick_res_err({ => t })",
+            "match u { .Err { error } => Mem.read(error), .Ok { .. } => 0 }",
+        ),
+        ("pick_tup({ => t })", "Mem.read(u.0)"),
+        ("pick_pair({ => t }, Mem.handle(long))", "Mem.read(u.0)"),
+        ("pick_wrap({ => t })", "Mem.read(u.v)"),
+        ("pick_field_move({ => t })", "Mem.read(u)"),
+        ("pick_vec({ => t })", "Mem.read(std.buf_get<Handle>(u.items, 0))"),
+    ]
+    for (call, use_u) in direct_calls {
+        let src = """
+        ${helpers}
+        fn body(long: Owner) -> u64 needs { Mem } {
+            let short = Mem.open(long, 2)
+            let t = Mem.handle(short)
+            let u = ${call}
+            Mem.close(move short)
+            ${use_u}
+        }
+        """
+        assert callback_loan_verdict(src, ".body")? == "live_view"
+    }
+
+    let pair_ok = """
+    ${helpers}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let u = pick_pair({ => t }, Mem.handle(long))
+        Mem.close(move short)
+        Mem.read(u.1)
+    }
+    """
+    assert callback_loan_verdict(pair_ok, ".body")? == "accepted"
+}
+
+test "own #4176: mut out-param and callback-filled mut extraction keep callback loan" {
+    let helpers = """
+    fn pick_out<T>(mut out: T, f: () -> T from { f }) {
+        let x = f()
+        out = move x
+    }
+    fn pick_out_first<T>(mut out: Box2<T, T>, f: () -> T from { f }) {
+        let x = f()
+        out.x = move x
+    }
+    fn pick_via_mut<T>(mut x: T, f: (mut T) -> () from { f }, move init: T) -> T {
+        f(mut x)
+        let old = move x
+        x = move init
+        old
+    }
+    fn pick_overwrite_mut<T>(mut x: T, f: () -> T from { f }, move init: T) -> T {
+        x = f()
+        let old = move x
+        x = move init
+        old
+    }
+    """
+    assert callback_loan_escape_holds_at(callback_loan_sig(helpers, ".pick_out")?, 0, [], 1)
+    let first_sig = callback_loan_sig(helpers, ".pick_out_first")?
+    assert callback_loan_escape_holds_at(first_sig, 0, [.Field { index: 0 }], 1)
+    assert !callback_loan_escape_holds_at(first_sig, 0, [.Field { index: 1 }], 1)
+    assert callback_loan_result_holds_at(callback_loan_sig(helpers, ".pick_via_mut")?, [], 1)
+    assert callback_loan_result_holds_at(callback_loan_sig(helpers, ".pick_overwrite_mut")?, [], 1)
+
+    let out_src = """
+    ${helpers}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let u = Mem.handle(long)
+        pick_out(mut u, { => t })
+        Mem.close(move short)
+        Mem.read(u)
+    }
+    """
+    assert callback_loan_verdict(out_src, ".body")? == "live_view"
+
+    let out_first_bad = """
+    ${helpers}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let b = Box2<Handle, Handle> { x: Mem.handle(long), y: Mem.handle(long) }
+        pick_out_first(mut b, { => t })
+        Mem.close(move short)
+        Mem.read(b.x)
+    }
+    """
+    assert callback_loan_verdict(out_first_bad, ".body")? == "live_view"
+
+    let out_first_ok = """
+    ${helpers}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let b = Box2<Handle, Handle> { x: Mem.handle(long), y: Mem.handle(long) }
+        pick_out_first(mut b, { => t })
+        Mem.close(move short)
+        Mem.read(b.y)
+    }
+    """
+    assert callback_loan_verdict(out_first_ok, ".body")? == "accepted"
+
+    let via_mut_src = """
+    ${helpers}
+    fn body() -> u64 {
+        let s = std.text.concat("aaaaaaaaaaaaaaaaaaaaaaaa", "b")
+        let v: view str = s
+        let slot: view str = "lit"
+        let init: view str = "lit"
+        let u = pick_via_mut<view str>(mut slot, { mut dst: view str => dst = v }, init)
+        s = std.text.concat("cccccccccccccccccccccccc", "d")
+        use_vstr(u)
+    }
+    """
+    assert callback_loan_verdict(via_mut_src, ".body")? == "live_view"
+
+    let ow_mut_src = """
+    ${helpers}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let slot = Mem.handle(long)
+        let u = pick_overwrite_mut(mut slot, { => t }, Mem.handle(long))
+        Mem.close(move short)
+        Mem.read(u)
+    }
+    """
+    assert callback_loan_verdict(ow_mut_src, ".body")? == "live_view"
+}
+
+test "own #4176: fold, map-upsert, Option/Result, inline, nested, and recursive shapes" {
+    let std_shapes = """
+    struct Table<V> { values: buf<V> }
+    fn fold_buf<T, U>(xs: buf<T>, move init: U, f: (U, T) -> U from { f }) -> U {
+        let acc: U = init
+        let i: u64 = 0
+        while i < std.buf_len<T>(xs) {
+            acc = f(acc, std.buf_get<T>(xs, i))
+            i = i + 1
+        }
+        acc
+    }
+    fn get_or_insert_with<V: std.Clone>(mut m: Table<V>, hit: bool, make: () -> V) -> V {
+        if hit {
+            std.buf_get<V>(m.values, 0).clone()
+        } else {
+            let v: V = make()
+            std.buf_push<V>(mut m.values, v.clone())
+            v
+        }
+    }
+    fn update_or_insert<V>(mut m: Table<V>, hit: bool, make: () -> V from { make }) {
+        if !hit {
+            let v: V = make()
+            std.buf_push<V>(mut m.values, move v)
+        }
+    }
+    fn opt_unwrap_or_else<T>(move o: std.Option<T>, f: () -> T) -> T {
+        match o {
+            .Some { value } => value
+            .None => f()
+        }
+    }
+    fn opt_map<T, U>(move o: std.Option<T>, f: (move T) -> U) -> std.Option<U> {
+        match o {
+            .Some { value } => {
+                let r = f(move value)
+                std.Option<U>.Some { value: r }
+            }
+            .None => std.Option<U>.None
+        }
+    }
+    fn res_map<T, E, U>(move r: Res<T, E>, f: (move T) -> U) -> Res<U, E> {
+        match r {
+            .Ok { value } => {
+                let out = f(move value)
+                Res<U, E>.Ok { value: out }
+            }
+            .Err { error } => Res<U, E>.Err { error }
+        }
+    }
+    fn pick_plain<T>(c: bool, f: () -> T from { f }, move other: T) -> T {
+        if c { f() } else { other }
+    }
+    @inline fn pick_inline<T>(c: bool, f: () -> T from { f }, move other: T) -> T {
+        if c { f() } else { other }
+    }
+    fn pick_nested<T>(f: () -> T from { f }, move other: T) -> T {
+        let r = pick_plain(true, { => f() }, move other)
+        r
+    }
+    fn pick_nested_inline<T>(f: () -> T from { f }, move other: T) -> T {
+        let r = pick_inline(true, { => f() }, move other)
+        r
+    }
+    """
+    assert callback_loan_result_holds_at(callback_loan_sig(std_shapes, ".fold_buf")?, [], 2)
+    assert callback_loan_result_holds_at(
+        callback_loan_sig(std_shapes, ".get_or_insert_with")?, [], 2,
+    )
+    assert callback_loan_escape_holds(callback_loan_sig(std_shapes, ".update_or_insert")?, 0, 2)
+    assert callback_loan_result_holds_at(
+        callback_loan_sig(std_shapes, ".opt_unwrap_or_else")?, [], 1,
+    )
+    assert callback_loan_result_holds(callback_loan_sig(std_shapes, ".opt_map")?, 1)
+    assert callback_loan_result_holds(callback_loan_sig(std_shapes, ".res_map")?, 1)
+    assert callback_loan_result_holds_at(callback_loan_sig(std_shapes, ".pick_inline")?, [], 1)
+    assert callback_loan_result_holds_at(callback_loan_sig(std_shapes, ".pick_nested")?, [], 0)
+    assert callback_loan_result_holds_at(
+        callback_loan_sig(std_shapes, ".pick_nested_inline")?, [], 0,
+    )
+    let rec_src = """
+    fn pick_rec<T>(n: u64, f: () -> T from { f }) -> T {
+        if n == 0 { f() } else { pick_rec<T>(n - 1, f) }
+    }
+    """
+    let rec_sig = callback_loan_sig(rec_src, ".pick_rec")?
+    assert callback_loan_result_holds_at(rec_sig, [], 1)
+
+    let fold_bad = """
+    ${std_shapes}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let xs = std.buf_new<u64>()
+        std.buf_push<u64>(mut xs, 1)
+        let u = fold_buf(xs, Mem.handle(long), { _acc, _x => t })
+        Mem.close(move short)
+        Mem.read(u)
+    }
+    """
+    assert callback_loan_verdict(fold_bad, ".body")? == "live_view"
+
+    let goiw_bad = """
+    ${std_shapes}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let m = Table<Handle> { values: std.buf_new<Handle>() }
+        let u = get_or_insert_with(mut m, false, { => t })
+        Mem.close(move short)
+        Mem.read(u)
+    }
+    """
+    assert callback_loan_verdict(goiw_bad, ".body")? == "live_view"
+
+    let uoi_bad = """
+    ${std_shapes}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let m = Table<Handle> { values: std.buf_new<Handle>() }
+        update_or_insert(mut m, false, { => t })
+        Mem.close(move short)
+        Mem.read(std.buf_get<Handle>(m.values, 0))
+    }
+    """
+    assert callback_loan_verdict(uoi_bad, ".body")? == "live_view"
+
+    let inline_bad = """
+    ${std_shapes}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let u = pick_inline(true, { => t }, Mem.handle(long))
+        Mem.close(move short)
+        Mem.read(u)
+    }
+    """
+    assert callback_loan_verdict(inline_bad, ".body")? == "live_view"
+
+    // Unannotated `@inline` callback (eligible for CFG splicing without `XKept.CallbackCeiling`).
+    let splice_bad = """
+    @inline fn pick_splice<T>(c: bool, move other: T, f: () -> T) -> T {
+        if c { f() } else { other }
+    }
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let lh = Mem.handle(long)
+        let u = pick_splice(true, move lh) { t }
+        Mem.close(move short)
+        Mem.read(u)
+    }
+    """
+    assert callback_loan_verdict(splice_bad, ".body")? == "live_view"
+    assert callback_loan_expanded_verdict(splice_bad, ".body")? == "live_view"
+
+    let nested_bad = """
+    ${std_shapes}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let u = pick_nested({ => t }, Mem.handle(long))
+        Mem.close(move short)
+        Mem.read(u)
+    }
+    """
+    assert callback_loan_verdict(nested_bad, ".body")? == "live_view"
+
+    let nested_inline_bad = """
+    ${std_shapes}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let u = pick_nested_inline({ => t }, Mem.handle(long))
+        Mem.close(move short)
+        Mem.read(u)
+    }
+    """
+    assert callback_loan_verdict(nested_inline_bad, ".body")? == "live_view"
+
+    let rec_bad = """
+    ${rec_src}
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let u = pick_rec(1, { => t })
+        Mem.close(move short)
+        Mem.read(u)
+    }
+    """
+    assert callback_loan_verdict_with_sig(rec_bad, rec_sig, ".body")? == "live_view"
+}
+
+test "own #4176: view str, slices, view S, BorrowedFd, capture sources, and open reads" {
+    let pick = """
+    fn pick<T>(c: bool, f: () -> T from { f }, move other: T) -> T {
+        if c { f() } else { other }
+    }
+    fn id_clone_let<T: std.Clone>(x: T) -> T {
+        let y = x.clone()
+        y
+    }
+    fn id_copy_move<T: std.Copy>(x: T) -> T {
+        let y = x
+        move y
+    }
+    fn fwd_view<T: std.Clone>(x: view T) -> T {
+        let y = x.to_owned()
+        y
+    }
+    fn copy_out<T: std.Clone>(mut out: T, x: view T) {
+        let y = x.to_owned()
+        out = move y
+    }
+    fn box_copy<T: std.Clone>(x: view T) -> Wrap<T> {
+        let y = x.to_owned()
+        Wrap<T> { v: move y }
+    }
+    """
+    let vstr_live = """
+    ${pick}
+    fn body(move alt: view str) -> u64 {
+        let s = std.text.concat("aaaaaaaaaaaaaaaaaaaaaaaa", "b")
+        let v: view str = s
+        let u = pick<view str>(true, { => v }, move alt)
+        s = std.text.concat("cccccccccccccccccccccccc", "d")
+        use_vstr(u)
+    }
+    """
+    assert callback_loan_verdict(vstr_live, ".body")? == "live_view"
+
+    let vstr_esc = """
+    ${pick}
+    fn body(move alt: view str) -> view str {
+        let s = std.text.concat("aaaaaaaaaaaaaaaaaaaaaaaa", "b")
+        let v: view str = s
+        pick<view str>(true, { => v }, move alt)
+    }
+    """
+    assert callback_loan_verdict(vstr_esc, ".body")? == "view_escapes"
+
+    let slice_live = """
+    ${pick}
+    fn body(move alt: [u8]) -> u64 {
+        let b = std.buf_new<u8>()
+        std.buf_push<u8>(mut b, 1)
+        let s: [u8] = std.buf.slice<u8>(b, 0, 1)
+        let u = pick<[u8]>(true, { => s }, move alt)
+        std.buf_push<u8>(mut b, 2)
+        use_slice(u)
+    }
+    """
+    assert callback_loan_verdict(slice_live, ".body")? == "live_view"
+
+    let view_s_esc = """
+    ${pick}
+    fn body(move alt: view Lease) -> view Lease {
+        let l = Lease { id: 7 }
+        let v: view Lease = l
+        pick<view Lease>(true, { => v }, move alt)
+    }
+    """
+    assert callback_loan_verdict(view_s_esc, ".body")? == "view_escapes"
+
+    let cap_read_ok = """
+    ${pick}
+    fn body(a: view Lease, move b: view Lease) -> view Lease {
+        pick<view Lease>(true, { => a }, move b)
+    }
+    """
+    assert callback_loan_verdict(cap_read_ok, ".body")? == "accepted"
+    assert callback_loan_result_holds(callback_loan_sig(cap_read_ok, ".body")?, 0)
+
+    let cap_mut_live = """
+    ${pick}
+    fn body(mut a: Lease, move alt: view Lease) -> u64 {
+        let v: view Lease = a
+        let u = pick<view Lease>(true, { => v }, move alt)
+        a = Lease { id: 9 }
+        u.id
+    }
+    """
+    assert callback_loan_verdict(cap_mut_live, ".body")? == "live_view"
+
+    let cap_elem_live = """
+    ${pick}
+    fn body(move alt: view Lease) -> u64 {
+        let xs = std.Vec.new<Lease>()
+        xs.push(Lease { id: 1 })
+        let v: view Lease = xs.items[0]
+        let u = pick<view Lease>(true, { => v }, move alt)
+        xs.push(Lease { id: 2 })
+        u.id
+    }
+    """
+    assert callback_loan_verdict(cap_elem_live, ".body")? == "live_view"
+
+    // Scope-bound `std.os.BorrowedFd` keeps its `Fd` loan across `pick<T>`.
+    let bfd_src = """
+    namespace std.os
+    linear struct Fd { priv raw: i32 }
+    @derive(Copy) struct BorrowedFd { priv raw: i32 }
+    fn wrap_bfd(raw: i32) -> BorrowedFd { BorrowedFd { raw } }
+    fn Fd.borrow(f: view Fd) -> BorrowedFd from { f } { wrap_bfd(f.raw) }
+    fn BorrowedFd.raw_fd(fd: BorrowedFd) -> i32 { fd.raw }
+    fn close(move f: Fd) { let Fd { raw: _ } = move f }
+    namespace app
+    fn pick<T>(c: bool, f: () -> T from { f }, move other: T) -> T {
+        if c { f() } else { other }
+    }
+    fn bad(move f: std.os.Fd, move alt: std.os.BorrowedFd) -> i32 {
+        let b = f.borrow()
+        let u = pick(true, { => b }, move alt)
+        std.os.close(move f)
+        u.raw_fd()
+    }
+    """
+    assert compile_probe_closed("${STRICT_STD}${bfd_src}", ".bad")?.verdict == "live_view"
+
+    // Open read-param clones, explicit moves of Copy params, and `view T` `to_owned` sinks.
+    assert callback_loan_result_holds_at(callback_loan_sig(pick, ".id_clone_let")?, [], 0)
+    assert callback_loan_result_holds_at(callback_loan_sig(pick, ".id_copy_move")?, [], 0)
+    assert callback_loan_verdict(pick, ".copy_out")? == "accepted"
+    assert callback_loan_escape_holds(callback_loan_sig(pick, ".copy_out")?, 0, 1)
+    assert callback_loan_verdict(pick, ".box_copy")? == "accepted"
+    assert callback_loan_result_holds(callback_loan_sig(pick, ".box_copy")?, 0)
+
+    let open_calls = [
+        ("let u = id_clone_let(t)", "Mem.read(u)"),
+        ("let u = id_copy_move(t)", "Mem.read(u)"),
+        ("let vt: view Handle = t\nlet u = fwd_view(vt)", "Mem.read(u)"),
+        ("let vt: view Handle = t\nlet u = box_copy(vt)", "Mem.read(u.v)"),
+    ]
+    for (bind, use_u) in open_calls {
+        let src = """
+        ${pick}
+        fn body(long: Owner) -> u64 needs { Mem } {
+            let short = Mem.open(long, 2)
+            let t = Mem.handle(short)
+            ${bind}
+            Mem.close(move short)
+            ${use_u}
+        }
+        """
+        assert callback_loan_verdict(src, ".body")? == "live_view"
+    }
+}
+
+test "own #4176: declared ceilings, trait/service ops, and fallible error exits" {
+    let omit_from = """
+    fn bad<T>(f: () -> T from { f }, move other: T) -> T from { other } {
+        let x = f()
+        x
+    }
+    """
+    assert callback_loan_verdict(omit_from, ".bad")? == "view_escapes"
+
+    // Generic trait op without `from { f }` cannot return a local-stored `f()`.
+    let tr_src = """
+    trait Runner<T> { fn run(r: Self, f: () -> T) -> T }
+    impl<T> Runner<T> for Wrap<T> {
+        fn run(r: Self, f: () -> T) -> T {
+            let _ = r
+            let x = f()
+            x
+        }
+    }
+    """
+    let p_tr = callback_loan_probe(tr_src, "")?
+    assert p_tr.verdict == "accepted"
+    assert p_tr.cfg.header.param_count == 2
+    let c_tr = check_body_full(p_tr.cfg, p_tr.env, p_tr.callees, Option<u32>.None)?
+    let .Some((tr_row, tr_op)) = callback_loan_op(p_tr.env, "run") else { fail NotFound {} }
+    let EffectiveFrom.Rows { rows: tr_rows } = effective_op_from(p_tr.env, tr_row, tr_op)
+        else { fail NotFound {} }
+    let tr_leak = impl_op_unlisted_borrow_rows(tr_rows, c_tr.facts.sig)
+    assert tr_leak is .Some(SigLeak.Param { param: 1 })
+
+    // Service op without `from { f }` rejects a local-stored `f()`.
+    let svc_src = """
+    service Run { fn run(f: () -> Handle) -> Handle }
+    layer RunLive: Run {
+        fn run(f: () -> Handle) -> Handle {
+            let x = f()
+            x
+        }
+    }
+    """
+    let p_svc = callback_loan_probe(svc_src, "")?
+    assert p_svc.verdict == "accepted"
+    assert p_svc.cfg.header.param_count == 1
+    let c_svc = check_body_full(p_svc.cfg, p_svc.env, p_svc.callees, Option<u32>.None)?
+    let .Some((row, op)) = callback_loan_op(p_svc.env, "run") else { fail NotFound {} }
+    let EffectiveFrom.Rows { rows } = effective_op_from(p_svc.env, row, op)
+        else { fail NotFound {} }
+    let svc_leak = impl_op_unlisted_borrow_rows(rows, c_svc.facts.sig)
+    assert svc_leak is .Some(SigLeak.Param { param: 0 })
+
+    // Service op with `from { f }` binds callers and still permits reads before close.
+    let svc_hdr = "service RunFrom { fn run_from(f: () -> Handle) -> Handle from { f } }\n"
+    let svc_call_bad = """
+    ${svc_hdr}
+    fn body(long: Owner) -> u64 needs { Mem, RunFrom } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let u = RunFrom.run_from({ => t })
+        Mem.close(move short)
+        Mem.read(u)
+    }
+    """
+    assert callback_loan_verdict(svc_call_bad, ".body")? == "live_view"
+
+    let svc_call_ok = """
+    ${svc_hdr}
+    fn body(long: Owner) -> u64 needs { Mem, RunFrom } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let u = RunFrom.run_from({ => t })
+        let n = Mem.read(u)
+        Mem.close(move short)
+        n
+    }
+    """
+    assert callback_loan_verdict(svc_call_ok, ".body")? == "accepted"
+
+    // Source-level fallible callback storing its generic result in a local before returning.
+    let fwd_fail = """
+    fn fwd_fail<T>(f: () -> T from { f } fails E) -> T fails E {
+        let x = f()?
+        x
+    }
+    """
+    assert callback_loan_verdict(fwd_fail, ".fwd_fail")? == "accepted"
+    assert callback_loan_result_holds_at(callback_loan_sig(fwd_fail, ".fwd_fail")?, [], 0)
+
+    // CFG-level `Term.Fallible` -> `Fill(local, err)` -> `Read(Move)` -> `Term.Raise` on a generic
+    // error type `T` keeps the callback formal's capture loan on exit 1 (`result_origins[1]`).
+    let ty_t: blood.TyId = blood.Ordinal.of(0)
+    let ty_cb: blood.TyId = blood.Ordinal.of(1)
+    let types: Vec<blood.TyNode> = [
+        .Param { index: 0 },
+        .Closure { params: [], ret: ty_t, forwards_fails: true },
+    ]
+    let boom_src = "struct Boom {}\nfn mk() fails { Boom } { fail Boom {} }"
+    let p_boom = callback_loan_probe(boom_src, ".mk")?
+    assert p_boom.cfg.header.fails.len() == 1
+    let boom_slot = p_boom.cfg.header.fails[0].clone()
+    let g = blood.cfg.Cfg { types: blood.Types { nodes: types }, entry: blood.Ordinal.of(0) }
+    g.header.param_count = 1
+    g.header.ret = ty_t
+    g.header.fails = [boom_slot.clone()]
+    let t_ok = blood.push_id(mut g.temps, ty_t)
+    let t_err = blood.push_id(mut g.temps, ty_t)
+    let t_moved = blood.push_id(mut g.temps, ty_t)
+    let _ = blood.push_id(mut g.locals, blood.cfg.CfgLocal { ty: ty_cb, binder: .View })
+    let l_err = blood.push_id(mut g.locals, blood.cfg.CfgLocal { ty: ty_t, binder: .Move })
+    let root_err = blood.cfg.Root.Local { local: l_err }
+    let path_err = blood.push_id(mut g.paths, blood.cfg.Path {
+        root: root_err,
+        steps: [],
+        up: .None,
+    })
+    let place_err = blood.push_id(mut g.places, blood.cfg.Place {
+        root: root_err,
+        steps: [],
+        ty: ty_t,
+        path: path_err,
+        up: .None,
+    })
+    let op_call = blood.push_id(mut g.ops, blood.cfg.Op.Call {
+        dst: t_ok,
+        callee: .Local { local: 0 },
+        args: [],
+        type_args: [],
+        evidence: [],
+        conventions: [],
+    })
+    let op_fill = blood.push_id(mut g.ops, blood.cfg.Op.Fill { dst: place_err, src: t_err })
+    let read_id: blood.cfg.OpId = blood.Ordinal.of(2)
+    let u_move = blood.push_id(mut g.uses, blood.cfg.UseSite {
+        place: place_err,
+        how: .Move,
+        op: read_id,
+    })
+    let op_read = blood.push_id(mut g.ops, blood.cfg.Op.Read { dst: t_moved, site: u_move })
+    assert op_read == read_id
+    let catch_row = blood.cfg.Catch {
+        row: blood.Ordinal.of(1),
+        def: boom_slot,
+        to: blood.Ordinal.of(2),
+        error: t_err,
+    }
+    blood.Column.append(mut g.blocks, blood.cfg.Block {
+        ops: [op_call],
+        term: .Fallible { ok: blood.Ordinal.of(1), failures: [catch_row] },
+        loop_head: .None,
+    })
+    blood.Column.append(mut g.blocks, blood.cfg.Block {
+        ops: [],
+        term: .Return { value: t_ok },
+        loop_head: .None,
+    })
+    blood.Column.append(mut g.blocks, blood.cfg.Block {
+        ops: [op_fill, op_read],
+        term: .Raise { row: blood.Ordinal.of(1), value: t_moved, trace: .New },
+        loop_head: .None,
+    })
+    let f_env = p_boom.env
+    let d_f = build_body_domains(g, f_env)?
+    let o_f = build_callee_oracle(g, f_env, mut d_f, [], .None, [])?
+    let m_f = build_mode_with(g, f_env, d_f, o_f)?
+    let fl_f = solve_flow(g, f_env, d_f, m_f, o_f)?
+    let sig_f = summarize_body(g, f_env, d_f, m_f, fl_f, o_f, [])?
+    assert callback_loan_exit_holds(sig_f, 1, 0)
+}
+
+test "own #4176: Storable producers/consumers, u64, owned str, and trait-bounded generics" {
+    let src = """
+    trait Same { fn same(a: Self, b: Self) -> bool }
+    impl Same for u64 { fn same(a: Self, b: Self) -> bool { a == b } }
+    impl Same for str { fn same(a: Self, b: Self) -> bool { use_vstr(a) == use_vstr(b) } }
+    impl Same for Handle { fn same(a: Self, b: Self) -> bool { let _ = a
+        let _ = b
+        true } }
+    fn pick<T>(c: bool, f: () -> T from { f }, move other: T) -> T {
+        if c { f() } else { other }
+    }
+    fn inner<T>(f: () -> T from { f }) -> T {
+        let x = f()
+        x
+    }
+    fn put<T>(mut out: T, f: () -> T from { f }) {
+        let x = f()
+        out = move x
+    }
+    fn pick_same<T: Same>(c: bool, f: () -> T from { f }, move other: T) -> T {
+        let x = f()
+        if c && Same.same(x, other) { x } else { other }
+    }
+    fn pick_st<T: std.Storable>(f: () -> T from { f }) -> T from {} {
+        let x = f()
+        x
+    }
+    fn pick_st_inferred<T: std.Storable>(f: () -> T from { f }) -> T {
+        let x = f()
+        x
+    }
+    fn pick_st_wrap<T: std.Storable>(f: () -> T from { f }) -> std.Option<T> {
+        let x = f()
+        std.Option<T>.Some { value: x }
+    }
+    fn outer_st<T: std.Storable>(f: () -> T from { f }) -> T from {} {
+        inner(f)
+    }
+    fn caller_st<T: std.Storable + std.Copy>(seed: T) -> T {
+        let s = std.text.concat("aaaaaaaaaaaaaaaaaaaaaaaa", "b")
+        let v: view str = s
+        let r = inner({ => if use_vstr(v) > 0 { seed } else { seed } })
+        s = std.text.concat("cccccccccccccccccccccccc", "d")
+        r
+    }
+    fn forward_put_st<T: std.Storable>(mut out: T, f: () -> T from { f }) {
+        put(mut out, f)
+    }
+    fn caller_put_st<T: std.Storable + std.Copy>(mut out: T, seed: T) {
+        let l = Lease { id: 7 }
+        let v: view Lease = l
+        put(mut out, { => if v.id == 7 { seed } else { seed } })
+    }
+    fn pick_st_mix<X: std.Storable, Y>(f: () -> Box2<X, Y> from { f }) -> Box2<X, Y> {
+        let x = f()
+        x
+    }
+    fn pick_st_ref<T: std.Storable>(f: () -> RefHolder<T> from { f }) -> RefHolder<T> {
+        let x = f()
+        x
+    }
+    fn pick_str(f: () -> str from { f }) -> str from {} {
+        let x = f()
+        x
+    }
+    fn repl_st<T: std.Storable>(mut place: T, move value: T) -> T {
+        let old = move place
+        place = move value
+        old
+    }
+    fn pop_st<T: std.Storable>(mut b: buf<T>) -> T {
+        std.buf_pop<T>(mut b)
+    }
+    fn pop_open<T>(mut b: buf<T>) -> T {
+        std.buf_pop<T>(mut b)
+    }
+    fn ok_u64() -> u64 {
+        let s = std.text.concat("aaaaaaaaaaaaaaaaaaaaaaaa", "b")
+        let v: view str = s
+        let n = pick_same(true, { => use_vstr(v) }, 0)
+        s = std.text.concat("c", "d")
+        n
+    }
+    fn ok_str() -> str {
+        let s = std.text.concat("aaaaaaaaaaaaaaaaaaaaaaaa", "b")
+        let v: view str = s
+        let out = pick_same(true, { => std.text.concat("x", "y") }, std.text.concat("z", "w"))
+        let alt = std.text.concat("z", "w")
+        let out2 = pick(true, { => if use_vstr(v) > 0 { out.clone() } else { out.clone() } }, alt)
+        s = std.text.concat("c", "d")
+        out2
+    }
+    fn bad_same_handle(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let u = pick_same(true, { => t }, Mem.handle(long))
+        Mem.close(move short)
+        Mem.read(u)
+    }
+    fn bad_st_mix(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let b = pick_st_mix<u64, Handle>({ => Box2<u64, Handle> { x: 1, y: t } })
+        Mem.close(move short)
+        Mem.read(b.y)
+    }
+    """
+    assert callback_loan_verdict(src, ".pick_st")? == "accepted"
+    assert callback_loan_sig(src, ".pick_st")?.result_origins[0].len() == 0
+    assert callback_loan_sig(src, ".pick_st_inferred")?.result_origins[0].len() == 0
+    assert callback_loan_sig(src, ".pick_st_wrap")?.result_origins[0].len() == 0
+    assert callback_loan_verdict(src, ".outer_st")? == "accepted"
+    assert callback_loan_sig(src, ".outer_st")?.result_origins[0].len() == 0
+    assert callback_loan_verdict(src, ".caller_st")? == "accepted"
+    assert callback_loan_verdict(src, ".forward_put_st")? == "accepted"
+    assert callback_loan_sig(src, ".forward_put_st")?.escapes.len() == 0
+    assert callback_loan_verdict(src, ".caller_put_st")? == "accepted"
+    assert callback_loan_result_holds(callback_loan_sig(src, ".pick_st_mix")?, 0)
+    assert callback_loan_verdict(src, ".bad_st_mix")? == "live_view"
+    assert callback_loan_result_holds(callback_loan_sig(src, ".pick_st_ref")?, 0)
+    assert callback_loan_verdict(src, ".pick_str")? == "accepted"
+    assert callback_loan_verdict(src, ".repl_st")? == "accepted"
+    assert callback_loan_sig(src, ".repl_st")?.result_origins[0].len() == 0
+    assert callback_loan_sig(src, ".pop_st")?.result_origins[0].len() == 0
+    assert callback_loan_result_holds(callback_loan_sig(src, ".pop_open")?, 0)
+    assert callback_loan_verdict(src, ".ok_u64")? == "accepted"
+    assert callback_loan_verdict(src, ".ok_str")? == "accepted"
+    assert callback_loan_verdict(src, ".bad_same_handle")? == "live_view"
+}
+
+test "own #4176: cut generic aggregate and flow_take_strip helper invariants" {
+    // 4^4 = 256 leaves in `p` plus `tail` pushes `Big<T>` past `MAX_VIEW_PATHS` (256), so `tail`
+    // folds onto the root catch-all slot `[]` and must keep `f`'s capture loan across `let b; b`.
+    let big_src = """
+    @derive(Copy) struct P4<T> { a: T, b: T, c: T, d: T }
+    struct Big<T> { p: P4<P4<P4<P4<T>>>>, tail: T }
+    fn pick_big<T>(f: () -> Big<T> from { f }) -> Big<T> {
+        let b = f()
+        b
+    }
+    fn mk_big(h: Handle, tail: Handle) -> Big<Handle> {
+        let p1 = P4 { a: h, b: h, c: h, d: h }
+        let p2 = P4 { a: p1, b: p1, c: p1, d: p1 }
+        let p3 = P4 { a: p2, b: p2, c: p2, d: p2 }
+        let p4 = P4 { a: p3, b: p3, c: p3, d: p3 }
+        Big { p: p4, tail }
+    }
+    fn body(long: Owner) -> u64 needs { Mem } {
+        let short = Mem.open(long, 2)
+        let t = Mem.handle(short)
+        let lh = Mem.handle(long)
+        let b = pick_big({ => mk_big(lh, t) })
+        Mem.close(move short)
+        Mem.read(b.tail)
+    }
+    """
+    let p_big = callback_loan_probe(big_src, ".pick_big")?
+    let c_big = check_body_full(p_big.cfg, p_big.env, p_big.callees, Option<u32>.None)?
+    assert c_big.domains.catch_all_roots.len() > 0
+    assert callback_loan_result_holds_at(c_big.facts.sig, [], 0)
+    assert callback_loan_verdict(big_src, ".body")? == "live_view"
+
+    // Helper-level unit checks on `flow_take_strip` and `flow_take_strips_entry_loan` (note
+    // `flow_step_read` itself assumes validated CFG place/temp indices before calling them).
+    let repl_src = """
+    fn repl_st<T: std.Storable>(mut place: T, move value: T) -> T {
+        let old = move place
+        place = move value
+        old
+    }
+    fn repl_open<T>(mut place: T, move value: T) -> T {
+        let old = move place
+        place = move value
+        old
+    }
+    """
+    let p_st = callback_loan_probe(repl_src, ".repl_st")?
+    let c_st = check_body_full(p_st.cfg, p_st.env, p_st.callees, Option<u32>.None)?
+    let .Some(st_lid) = c_st.flow.loans.entry_param_loans[0] else { fail NotFound {} }
+    let st_li = blood.Ordinal.index(st_lid)
+    let st_ty = c_st.cfg.locals.rows[0].ty
+    let .Some(st_path) = flow_root(c_st.domains, .Local { local: blood.Ordinal.of(0) })
+        else { fail NotFound {} }
+    let .Some(st_place) = callback_loan_local_place(c_st.cfg, 0) else { fail NotFound {} }
+    let st_ctx = FlowStepCtx { g: c_st.cfg, d: c_st.domains, m: c_st.mode, loans: c_st.flow.loans }
+    let st_strip = flow_take_strip(st_ctx, st_place, st_path, st_ty)
+    assert st_strip is .AllNonMove
+    assert flow_take_strips_entry_loan(st_ctx, st_strip, st_li)
+    assert flow_take_strip(st_ctx, blood.Ordinal.of(99999), st_path, st_ty) is .KeepAll
+
+    // Spliced inline capture slots are never stripped even under `AllNonMove`.
+    let l_spl = c_st.flow.loans.clone()
+    l_spl.spliced_captures = 1
+    let spl_ctx = FlowStepCtx { g: c_st.cfg, d: c_st.domains, m: c_st.mode, loans: l_spl }
+    assert !flow_take_strips_entry_loan(spl_ctx, .AllNonMove, st_li)
+
+    // Refused `TypeOwn` fails closed to `KeepAll`.
+    let d_ref = c_st.domains.clone()
+    d_ref.type_own[blood.Ordinal.index(st_ty)].kind_refused = .Some(blood.Feature.Budget)
+    let ref_ctx = FlowStepCtx { g: c_st.cfg, d: d_ref, m: c_st.mode, loans: c_st.flow.loans }
+    let ref_strip = flow_take_strip(ref_ctx, st_place, st_path, st_ty)
+    assert ref_strip is .KeepAll
+    assert !flow_take_strips_entry_loan(ref_ctx, ref_strip, st_li)
+
+    // Unbounded `mut T`: `OwnMutRoot` when uncut, `KeepAll` once marked in `catch_all_roots`,
+    // `unslotted_cut_roots`, or `cut_slots`.
+    let p_op = callback_loan_probe(repl_src, ".repl_open")?
+    let c_op = check_body_full(p_op.cfg, p_op.env, p_op.callees, Option<u32>.None)?
+    let .Some(op_lid) = c_op.flow.loans.entry_param_loans[0] else { fail NotFound {} }
+    let op_li = blood.Ordinal.index(op_lid)
+    let op_ty = c_op.cfg.locals.rows[0].ty
+    let .Some(op_path) = flow_root(c_op.domains, .Local { local: blood.Ordinal.of(0) })
+        else { fail NotFound {} }
+    let .Some(op_place) = callback_loan_local_place(c_op.cfg, 0) else { fail NotFound {} }
+    let op_ctx = FlowStepCtx { g: c_op.cfg, d: c_op.domains, m: c_op.mode, loans: c_op.flow.loans }
+    assert flow_take_strip(op_ctx, op_place, op_path, op_ty) is .OwnMutRoot { input: 0, action: .ReplaceHeld(_) }
+    let d_cut = c_op.domains.clone()
+    d_cut.catch_all_roots.push(op_path)
+    let cut_ctx = FlowStepCtx { g: c_op.cfg, d: d_cut, m: c_op.mode, loans: c_op.flow.loans }
+    let cut_strip = flow_take_strip(cut_ctx, op_place, op_path, op_ty)
+    assert cut_strip is .KeepAll
+    assert !flow_take_strips_entry_loan(cut_ctx, cut_strip, op_li)
+
+    let d_unslotted = c_op.domains.clone()
+    d_unslotted.unslotted_cut_roots.push(op_path)
+    let unslotted_ctx = FlowStepCtx {
+        g: c_op.cfg, d: d_unslotted, m: c_op.mode, loans: c_op.flow.loans,
+    }
+    let unslotted_strip = flow_take_strip(unslotted_ctx, op_place, op_path, op_ty)
+    assert unslotted_strip is .KeepAll
+    assert !flow_take_strips_entry_loan(unslotted_ctx, unslotted_strip, op_li)
+
+    let d_slot = c_op.domains.clone()
+    d_slot.cut_slots.push(op_path)
+    let slot_ctx = FlowStepCtx { g: c_op.cfg, d: d_slot, m: c_op.mode, loans: c_op.flow.loans }
+    let slot_strip = flow_take_strip(slot_ctx, op_place, op_path, op_ty)
+    assert slot_strip is .KeepAll
+    assert !flow_take_strips_entry_loan(slot_ctx, slot_strip, op_li)
+}
+
+/// Replaces the first `Callee.Slot` entry in `p.callees` with `sig` and returns the updated list.
+priv fn callback_loan_override_first_slot(
+    p: ProbeBody,
+    sig: blood.FactsSig,
+) -> Vec<Option<blood.FactsSig>> fails { NotFound } {
+    let callees = p.callees.clone()
+    let target: Option<u64> = for op in p.cfg.ops.rows {
+        let .Call { callee: .Slot { slot }, .. } = op else { continue }
+        let si = slot.to_u64()
+        if si < callees.len() { break .Some(si) }
+    } else { .None }
+    let .Some(si) = target else { fail NotFound {} }
+    callees[si] = .Some(sig.clone())
+    callees
+}
+
+test "own #4176: std.Storable discharges CopiedReadOnly-only result and escape rows" {
+    let src = """
+    fn mk_ro<T: std.Copy>(x: T) -> T {
+        let y = x
+        move y
+    }
+    fn put_ro<T: std.Copy>(mut out: T) { let _ = out }
+    fn call_ro_st<T: std.Copy + std.Storable>(x: T) -> T { mk_ro(x) }
+    fn call_ro_open<T: std.Copy>(x: T) -> T { mk_ro(x) }
+    fn call_put_ro_st<T: std.Copy + std.Storable>(mut out: T) { put_ro(mut out) }
+    fn call_put_ro_open<T: std.Copy>(mut out: T) { put_ro(mut out) }
+    """
+    assert callback_loan_verdict(src, ".mk_ro")? == "accepted"
+    assert callback_loan_verdict(src, ".put_ro")? == "accepted"
+    let empty_ret = callback_loan_sig(src, ".mk_ro")?
+    empty_ret.result_origins = [[]]
+    empty_ret.escapes = []
+    let ro_ret = empty_ret.clone()
+    ro_ret.result_origins = [[blood.ResultOrigin {
+        out_steps: [], kind: .View, sources: [.CopiedReadOnly],
+    }]]
+
+    // Confirm no unrelated op in `call_ro_st` populates `type_borrow_free` on its own.
+    let p_ret_empty = callback_loan_probe(src, ".call_ro_st")?
+    let cal_ret_empty = callback_loan_override_first_slot(p_ret_empty, empty_ret)?
+    let c_ret_empty = check_body_full(p_ret_empty.cfg, p_ret_empty.env, cal_ret_empty, .None)?
+    assert c_ret_empty.flow.loans.type_borrow_free.len() == 0
+
+    let p_ret_st = callback_loan_probe(src, ".call_ro_st")?
+    let cal_ret_st = callback_loan_override_first_slot(p_ret_st, ro_ret)?
+    let c_ret_st = check_body_full(p_ret_st.cfg, p_ret_st.env, cal_ret_st, .None)?
+    let ret_ty = c_ret_st.cfg.locals.rows[0].ty
+    assert !flow_ty_may_borrow(c_ret_st.domains, c_ret_st.flow.loans, ret_ty)
+    assert c_ret_st.facts.sig.result_origins[0].len() == 0
+
+    let p_ret_open = callback_loan_probe(src, ".call_ro_open")?
+    let cal_ret_open = callback_loan_override_first_slot(p_ret_open, ro_ret)?
+    let c_ret_open = check_body_full(p_ret_open.cfg, p_ret_open.env, cal_ret_open, .None)?
+    assert c_ret_open.flow.loans.type_borrow_free.len() == 0
+    assert c_ret_open.facts.sig.result_origins[0].any({ r => r.sources == [.CopiedReadOnly] })
+
+    let empty_esc = callback_loan_sig(src, ".put_ro")?
+    empty_esc.result_origins = [[]]
+    empty_esc.escapes = []
+    let ro_esc = empty_esc.clone()
+    ro_esc.escapes = [blood.EscapeRow {
+        into_param: 0, into_steps: [], kind: .View, sources: [.CopiedReadOnly],
+    }]
+
+    // Confirm no unrelated op in `call_put_ro_st` populates `type_borrow_free` on its own.
+    let p_esc_empty = callback_loan_probe(src, ".call_put_ro_st")?
+    let cal_esc_empty = callback_loan_override_first_slot(p_esc_empty, empty_esc)?
+    let c_esc_empty = check_body_full(p_esc_empty.cfg, p_esc_empty.env, cal_esc_empty, .None)?
+    assert c_esc_empty.flow.loans.type_borrow_free.len() == 0
+
+    let p_esc_st = callback_loan_probe(src, ".call_put_ro_st")?
+    let cal_esc_st = callback_loan_override_first_slot(p_esc_st, ro_esc)?
+    let c_esc_st = check_body_full(p_esc_st.cfg, p_esc_st.env, cal_esc_st, .None)?
+    let out_ty = c_esc_st.cfg.locals.rows[0].ty
+    assert !flow_ty_may_borrow(c_esc_st.domains, c_esc_st.flow.loans, out_ty)
+    assert c_esc_st.facts.sig.escapes.len() == 0
+
+    let p_esc_open = callback_loan_probe(src, ".call_put_ro_open")?
+    let cal_esc_open = callback_loan_override_first_slot(p_esc_open, ro_esc)?
+    let c_esc_open = check_body_full(p_esc_open.cfg, p_esc_open.env, cal_esc_open, .None)?
+    assert c_esc_open.flow.loans.type_borrow_free.len() == 0
+    assert c_esc_open.facts.sig.escapes.any({ r =>
+        r.into_param == 0 && r.sources == [.CopiedReadOnly]
+    })
+}

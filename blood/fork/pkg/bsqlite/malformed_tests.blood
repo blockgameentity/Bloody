@@ -1,0 +1,252 @@
+namespace bsqlite;
+
+// ---- malformed files: cycles, oversized cells, bad headers, WAL edges -----
+// Every test here pins a fail-first fix: before the hardening these inputs hung,
+// recursed without end, allocated from an untrusted size, or read out of bounds.
+
+priv fn h_fixture(b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_bytes(b)
+    v
+}
+
+priv fn h_is_corrupt(e: Error) -> bool {
+    match e {
+        .Corrupt => true
+        _ => false
+    }
+}
+
+priv fn h_is_invalid_header(e: Error) -> bool {
+    match e {
+        .InvalidHeader => true
+        _ => false
+    }
+}
+
+priv fn h_put_be16(mut v: Vec<u8>, at: u64, n: u16) {
+    v[at] = (n >> 8).to_u8()
+    v[at + 1] = n.to_u8()
+}
+
+priv fn h_put_be32(mut v: Vec<u8>, at: u64, n: u32) {
+    v[at] = (n >> 24).to_u8()
+    v[at + 1] = (n >> 16).to_u8()
+    v[at + 2] = (n >> 8).to_u8()
+    v[at + 3] = n.to_u8()
+}
+
+priv fn h_push_be32(mut v: Vec<u8>, n: u32) {
+    v.push((n >> 24).to_u8())
+    v.push((n >> 16).to_u8())
+    v.push((n >> 8).to_u8())
+    v.push(n.to_u8())
+}
+
+priv fn h_run(db: str, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let p: Pager = Pager.open(db)?
+    let s: Schema = load_schema(mut p)?
+    let q: Query = parse_select(sql)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    let _ = execute(mut p, mut q, s, mut out)?
+    Pager.close(move p)
+    out.to_str() ?? "<bad>"
+}
+
+priv fn h_zero_page(n: u64, tag: u8) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        v.push(if i == 0 { tag } else { 0 })
+        i += 1
+    }
+    v
+}
+
+/// Appends one checksum-chained frame; returns the running checksum.
+priv fn h_wal_frame(mut w: Vec<u8>, pgno: u32, dbsize: u32, page: [u8], salt1: u32, salt2: u32, c1: u32, c2: u32) -> (u32, u32) {
+    let fh: Vec<u8> = []
+    h_push_be32(mut fh, pgno)
+    h_push_be32(mut fh, dbsize)
+    h_push_be32(mut fh, salt1)
+    h_push_be32(mut fh, salt2)
+    h_push_be32(mut fh, 0)
+    h_push_be32(mut fh, 0)
+    let fhv: [u8] = fh.view_of()
+    let start: u64 = w.len()
+    w.push_bytes(fhv)
+    let (n1, n2) = wal_cksum(fhv[0..8], c1, c2, false)
+    let (f1, f2) = wal_cksum(page, n1, n2, false)
+    h_put_be32(mut w, start + 16, f1)
+    h_put_be32(mut w, start + 20, f2)
+    w.push_bytes(page)
+    (f1, f2)
+}
+
+test "a b-tree page that points at itself fails Corrupt, not hang" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/loop.db", h_fixture(FIXTURE_BASIC))?
+        let p: Pager = Pager.open("/loop.db")?
+        let s: Schema = load_schema(mut p)?
+        let ti: u64 = match s.table_index("t") { .Some(v) => v, .None => fail Error.NotFound }
+        let root: u32 = s.tables[ti].root
+        Pager.close(move p)
+        let v: Vec<u8> = h_fixture(FIXTURE_BASIC)
+        let base: u64 = (root.to_u64() - 1) * 512
+        // interior table page whose only child is itself
+        v[base] = PAGE_INTERIOR_TABLE
+        h_put_be16(mut v, base + 3, 1)
+        h_put_be32(mut v, base + 8, root)
+        h_put_be16(mut v, base + 12, 20)
+        h_put_be32(mut v, base + 20, root)
+        v[base + 24] = 0
+        std.sys.Fs.write("/loop.db", v)?
+        let scan: bool = try { let _ = h_run("/loop.db", "SELECT a FROM t")?; false } catch { e => h_is_corrupt(e) }
+        assert scan
+        let count: bool = try { let _ = h_run("/loop.db", "SELECT count(*) FROM t")?; false } catch { e => h_is_corrupt(e) }
+        assert count
+    }
+}
+
+test "a leaf cell claiming an 8 KiB payload is refused, not allocated" {
+    provide { std.sys.MemFs } {
+        let probe: Vec<u8> = h_fixture(FIXTURE_BASIC)
+        let pv: [u8] = probe.view_of()
+        let off: u64 = be16(pv, 512 + 8)?.to_u64()
+        let v: Vec<u8> = h_fixture(FIXTURE_BASIC)
+        // a 2-byte varint of 8191 as the payload length: more than every page holds
+        v[512 + off] = 0xbf
+        v[512 + off + 1] = 0x7f
+        std.sys.Fs.write("/huge.db", v)?
+        let hit: bool = try { let _ = h_run("/huge.db", "SELECT a FROM t")?; false } catch { e => h_is_corrupt(e) }
+        assert hit
+    }
+}
+
+test "a header with fewer than 480 usable bytes is refused" {
+    let v: Vec<u8> = h_fixture(FIXTURE_BASIC)
+    v.truncate(512)
+    v[20] = 200
+    let bad: bool = try { let _ = parse_header(v.view_of())?; false } catch { e => h_is_invalid_header(e) }
+    assert bad
+}
+
+test "a trusted size past EOF fails; a stale page count falls back to file size" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/big.db", h_fixture(FIXTURE_BASIC))?
+        // a valid WAL header: the old pager sized its frame map from this page count
+        let w: Vec<u8> = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 512, 0x1234_5678, 0x0bad_f00d)
+        std.sys.Fs.write("/big.db-wal", w)?
+        let raw: Vec<u8> = h_fixture(FIXTURE_BASIC)
+        h_put_be32(mut raw, 28, 0x7fff_ffff)
+        std.sys.Fs.write("/big.db", raw)?
+        let bad: bool = try {
+            let p: Pager = Pager.open("/big.db")?
+            Pager.close(move p)
+            false
+        } catch { e => e is .Truncated }
+        assert bad
+        raw[92] = raw[92] ^ 1
+        std.sys.Fs.write("/big.db", raw)?
+        let p: Pager = Pager.open("/big.db")?
+        assert page_count(p) == 13
+        assert wal_pages(p) == 0
+        Pager.close(move p)
+        assert h_run("/big.db", "SELECT count(*) FROM t")? == "8\n"
+    }
+}
+
+test "a WAL whose page size differs from the database is refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/m.db", h_fixture(FIXTURE_WAL_DB))?
+        let page: Vec<u8> = h_zero_page(512, 0)
+        let w: Vec<u8> = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 512, 7, 9)
+        let _ = h_wal_frame(mut w, 1, 2, page.view_of(), 7, 9, be32(w.view_of(), 24)?, be32(w.view_of(), 28)?)
+        std.sys.Fs.write("/m.db-wal", w)?
+        let hit: bool = try { let _ = Pager.open("/m.db")?; false } catch { e => h_is_corrupt(e) }
+        assert hit
+    }
+}
+
+test "a WAL that grows the database by two pages reads them cleanly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/g.db", h_fixture(FIXTURE_WAL_DB))?
+        let ps: u64 = 4096
+        let salt1: u32 = 0x00c0_ffee
+        let salt2: u32 = 0x0000_5eed
+        let w: Vec<u8> = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, ps.to_u32(), salt1, salt2)
+        let seed1: u32 = be32(w.view_of(), 24)?
+        let seed2: u32 = be32(w.view_of(), 28)?
+        let p3: Vec<u8> = h_zero_page(ps, 0x33)
+        let p4: Vec<u8> = h_zero_page(ps, 0x34)
+        let (c1, c2) = h_wal_frame(mut w, 3, 0, p3.view_of(), salt1, salt2, seed1, seed2)
+        let _ = h_wal_frame(mut w, 4, 4, p4.view_of(), salt1, salt2, c1, c2)
+        std.sys.Fs.write("/g.db-wal", w)?
+        // The fixture has a trusted count of two. Installing four pages
+        // without changing that header would make pages 3 and 4 disappear.
+        assert try { let p = Pager.open("/g.db")?; Pager.close(move p); false } catch { e => e is .Truncated }
+        // An outdated counter instead defers to the committed size.
+        let main = h_fixture(FIXTURE_WAL_DB)
+        main[92] = main[92] ^ 1
+        std.sys.Fs.write("/g.db", main)?
+        let p: Pager = Pager.open("/g.db")?
+        assert wal_pages(p) == 2
+        assert page_count(p) == 4
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ps)
+        let _n3: u64 = page_into(mut p, 3, mut buf)?
+        assert buf.byte(0) == 0x33
+        let _n4: u64 = page_into(mut p, 4, mut buf)?
+        assert buf.byte(0) == 0x34
+        let s: Schema = load_schema(mut p)?
+        let q: Query = parse_select("SELECT count(*) FROM w")?
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+        let _ = execute(mut p, mut q, s, mut out)?
+        assert (out.to_str() ?? "") == "2\n"
+        Pager.close(move p)
+    }
+}
+
+// ---- SQL edges: grouping, HAVING aggregates, LIMIT, ties, "virtual" -------
+
+priv fn h_sql(q: str) -> str fails { Error, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/s.db", h_fixture(FIXTURE_SQL))?
+        let got: str = h_run("/s.db", q)?
+        got
+    }
+}
+
+test "GROUP BY projects the real rowid of an INTEGER PRIMARY KEY" {
+    assert h_sql("SELECT id, count(*) FROM p GROUP BY id ORDER BY id")? == "1\t1\n2\t1\n3\t1\n4\t1\n"
+}
+
+test "HAVING compares a MIN aggregate, never NULL" {
+    assert h_sql("SELECT k, min(v) FROM t GROUP BY k HAVING min(v) > 0 ORDER BY k")? == "\t7\n1\t20\n"
+}
+
+test "HAVING compares a MAX aggregate, never NULL" {
+    assert h_sql("SELECT k, max(v) FROM t GROUP BY k HAVING max(v) < 25 ORDER BY k")? == "\t7\n2\t10\n3\t0\n"
+}
+
+test "LIMIT 0 emits zero rows, not every row" {
+    assert h_sql("SELECT k FROM t ORDER BY k LIMIT 0")? == ""
+    assert h_sql("SELECT count(*) FROM t LIMIT 0")? == ""
+}
+
+test "a wrapped count is not the cell-counting fast path" {
+    assert h_sql("SELECT count(*) + 1 FROM t")? == "7\n"
+}
+
+test "ORDER BY DESC keeps rowid order across equal keys" {
+    assert h_sql("SELECT k, v FROM t ORDER BY k DESC")? == "3\t0\n2\t10\n2\t-5\n1\t20\n1\t30\n\t7\n"
+}
+
+test "a column named virtual_flag does not hide its table" {
+    assert h_sql("SELECT count(*) FROM t")? == "6\n"
+    assert h_sql("SELECT virtual_flag FROM t ORDER BY rowid")? == "a\n\nb\nc\nd\ne\n"
+    assert h_sql("SELECT count(*) FROM c")? == "0\n"
+}
+
+test "a column list groups NULLs like SQLite" {
+    assert h_sql("SELECT k, count(*) FROM t GROUP BY k ORDER BY k")? == "\t1\n1\t2\n2\t2\n3\t1\n"
+}

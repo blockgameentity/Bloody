@@ -1,0 +1,139 @@
+/// Program-wide emission context (`EmitFrozenTable`): the nominal layouts, callee ABIs, const
+/// slices and runtime bindings that shard digests read and `DirectWorkerCtx` is built from.
+namespace blood.emit;
+
+@derive(bind.Pack)
+pub struct FrozenCalleeEntry { id: blood.link.UnitId, abi: blood.link.CalleeAbi, failure: Option<blood.link.FailureSet>, switch_arm_inline: bool = false }
+
+@derive(bind.Pack)
+pub struct FrozenConstEntry { id: blood.link.UnitId, slice: blood.link.UnitConstSlice }
+
+@derive(bind.Pack)
+pub struct FrozenRtNameEntry { name: str, id: blood.link.UnitId }
+
+/// Complete program-wide emission context, built once per emit on the coordinating thread.
+/// Digest and leaf-selection workers borrow it; lowering lanes borrow the `DirectWorkerCtx`
+/// that `emit_direct_worker_ctx_from_table` builds from it. Entry rows derive `bind.Pack` for
+/// dependency digests.
+pub struct EmitFrozenTable {
+    target: str
+    rt_mode: compiler.RtMode = compiler.RtMode.Program
+    emitter: compiler.UnitEmitterId
+    unchecked_bounds: bool
+    recoverable_handles: bool
+    rt_bindings: Vec<blood.link.UnitRtBinding>
+    rt_callees: Vec<blood.link.CalleeAbi>
+    rt_failures: Vec<blood.link.CalleeFailure>
+    rt_by_name: Vec<FrozenRtNameEntry>
+    callees: Vec<FrozenCalleeEntry>
+    consts: Vec<FrozenConstEntry>
+    nominals: Vec<blood.link.NominalLayout>
+    labels: Vec<(blood.link.UnitId, str)> = []
+    /// Shared blame-symbol hashes for units whose [[compiler.symbol_blame_hash]] differs from their
+    /// own link hash.
+    pub blame_hashes: Vec<(blood.link.UnitId, compiler.SymbolHash)> = []
+    /// Canonical sanitized nominal labels keyed by nominal lookup id (lex-first per structural layout).
+    nominal_labels: Vec<(blood.link.LayoutId, str)> = []
+    debug_labels: Vec<(blood.link.LayoutId, str)> = []
+    /// The program links an Objective-C unwinder (a signature or live unit call binding Objective-C).
+    apple_objc: bool = false
+    simd_isa: compiler.SimdIsa = compiler.SimdIsa.Generic
+    target_attrs: compiler.TargetCpuAttrs = compiler.TargetCpuAttrs {}
+}
+
+/// Build deterministic `(UnitId, label)` pairs for every named unit in `prog.units`, resolving
+/// lifted closures against their parent unit's label when present. Each non-lifted label and its
+/// symbol hash are worked out once, across at most `workers` `PoolTasks` spans
+/// (`emit_label_slots`): `base` maps a symbol hash to the last unit that labels it, and
+/// `cached[i]` holds unit `i`'s label, moved out unless a lifted closure still reads it as its parent.
+priv fn emit_program_labels(prog: blood.query.ClosedBundle, workers: u64) -> Vec<(blood.link.UnitId, str)> {
+    let n = prog.units.len()
+    let slots = emit_label_slots(prog.units, workers)
+    let base = Map.with_capacity<compiler.SymbolHash, u64>(n)
+    let cached: Vec<Option<str>> = Vec.with_capacity(n)
+    let has_lifted = false
+    let i: u64 = 0
+    for (sh, lbl) in move slots {
+        if lbl.len > 0 {
+            base.insert(sh, i)
+            cached.push(Option.Some(move lbl))
+        } else {
+            if prog.units[i].unit.symbol is Option.Some(compiler.SymbolName.Lifted { .. }) { has_lifted = true }
+            cached.push(Option<str>.None)
+        }
+        i += 1
+    }
+    let parent_refs: Vec<u64> = Vec.filled(if has_lifted { n } else { 0 }, 0u64)
+    if has_lifted {
+        for i in 0..n {
+            if prog.units[i].unit.symbol is Option.Some(sym) {
+                if sym is compiler.SymbolName.Lifted { parent, .. } {
+                    if base.get_cloned(parent) is Option.Some(pi) { parent_refs[pi] = parent_refs[pi] + 1u64 }
+                }
+            }
+        }
+    }
+    let out: Vec<(blood.link.UnitId, str)> = Vec.with_capacity(n)
+    for i in 0..n {
+        if prog.units[i].unit.symbol is Option.Some(sym) {
+            let lbl: str = match sym {
+                compiler.SymbolName.Lifted { parent, .. } => {
+                    let parent_lbl: Option<str> = match base.get_cloned(parent) {
+                        Option.Some(pi) => match cached[pi] {
+                            Option.Some(v) => Option.Some(v.clone())
+                            Option.None => Option<str>.None
+                        }
+                        Option.None => Option<str>.None
+                    }
+                    compiler.symbol_fn_label_with_parent(sym, parent_lbl)
+                }
+                _ => {
+                    if !has_lifted || parent_refs[i] == 0u64 {
+                        std.mem.replace(mut cached[i], Option<str>.None) ?? ""
+                    } else {
+                        match cached[i] {
+                            Option.Some(v) => v.clone()
+                            Option.None => ""
+                        }
+                    }
+                }
+            }
+            if lbl.len > 0 { out.push((prog.units[i].id, lbl)) }
+        }
+    }
+    out
+}
+
+/// Unit `cu`'s non-lifted label and symbol hash, or an empty label for a lifted, unnamed or
+/// unlabeled unit (whose hash is never read).
+priv fn emit_label_slot(cu: blood.query.FinalUnit) -> (compiler.SymbolHash, str) {
+    if cu.unit.symbol is Option.Some(sym) && !(sym is compiler.SymbolName.Lifted) {
+        let lbl = compiler.symbol_fn_label(sym)
+        if lbl.len > 0 { return (compiler.symbol_hash(sym), lbl) }
+    }
+    (compiler.SymbolHash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 }, "")
+}
+
+/// `emit_label_slot` of every unit, in unit order: across at most `workers` contiguous
+/// `PoolTasks` spans past `emit_buf_worker_count`'s floor, so the slots never depend on width.
+priv fn emit_label_slots(units: Vec<blood.query.FinalUnit>, workers: u64) -> Vec<(compiler.SymbolHash, str)> {
+    let n = units.len()
+    let w_n = emit_buf_worker_count(n, workers)
+    if w_n <= 1u64 { return [emit_label_slot(cu) for cu in units] }
+    let spans = partition_chunks(n, w_n)
+    let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<(compiler.SymbolHash, str)> {
+            [emit_label_slot(units[i]) for i in span.start.to_u64()..span.end.to_u64()]
+        })
+    }
+    let out: Vec<(compiler.SymbolHash, str)> = Vec.with_capacity(n)
+    for part in move parts { for x in move part { out.push(move x) } }
+    out
+}
+
+priv fn emit_program_label_map(prog: blood.query.ClosedBundle) -> Map<blood.link.UnitId, str> {
+    let labels = emit_program_labels(prog, 1u64)
+    let out = Map.with_capacity<blood.link.UnitId, str>(labels.len())
+    for (uid, lbl) in move labels { out.insert(uid, move lbl) }
+    out
+}

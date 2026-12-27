@@ -1,0 +1,216 @@
+namespace blood.query
+
+priv const TO_VEC_STD: str = """
+pub trait Discard {} pub trait Clone {} pub trait Copy {} pub trait Storable {}
+pub fn std.buf.new<T: ?Discard>() -> buf<T> = @intrinsic("buf_new")
+pub fn std.buf.slice<T: ?Discard>(b: buf<T>, start: u64, end: u64) -> [T] = @intrinsic("buf_slice")
+pub struct Vec<T> { pub items: buf<T> }
+pub fn std.slice.to_vec<T: std.Clone>(_xs: [T]) -> Vec<T> { Vec { items: std.buf.new<T>() } }
+"""
+
+priv fn to_vec_assert_bir(
+    f: compiler.BirFunction, want_lowered: bool, want_trunc: bool,
+) needs { std.r#test.Asserts } {
+    let (slice_len, buf_new, grow, copy, trunc, calls) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst.op is .SliceLen { slice_len += 1 }
+            else if inst.op is .BufNew { buf_new += 1 }
+            else if inst.op is .BufGrowU8 { grow += 1 }
+            else if inst.op is .BufCopyBytes { copy += 1 }
+            else if inst.op is .BufTruncate { trunc += 1 }
+            else if inst.op is .Call { calls += 1 }
+        }
+    }
+    let want: u32 = if want_lowered { 1 } else { 0 }
+    assert inst_fn_tier(f) is .Pure
+    assert grow == want
+    assert copy == want
+    assert trunc == (if want_trunc { 1 } else { 0 })
+    if !want_lowered { return }
+    let weight = compiler.leaf_weight(f)
+    assert f.blocks.len() == 1
+    assert slice_len == 1
+    assert buf_new == 1
+    assert calls == 0
+    assert weight <= compiler.LEAF_TIER0_MAX_WOPS
+    assert compiler.leaf_is_tier0(f, weight)
+}
+
+priv fn to_vec_template(
+    mut cs: QuerySession, id: blood_core.DefId,
+) -> (blood.cfg.Cfg, Vec<Option<blood.ingest.Lineage>>, bool)
+    needs { std.sys.Fs } fails { QueryFault, blood_core.ReadFault, std.NotFound }
+{
+    let raw = cs.output(member_product(id, .Access), .CheckedUnit)? ?? fail std.NotFound {}
+    let .Solved(member) = decode_answer<AccessUnit>(raw.view_of())? else { fail std.NotFound {} }
+    let .Template { cfg, slot_lineages, has_contract_bounds } = move member.kind
+        else { fail std.NotFound {} }
+    (cfg, slot_lineages, has_contract_bounds)
+}
+
+priv fn to_vec_assert_case(
+    mut cs: QuerySession, tid: blood_core.DefId, def_id: blood_core.DefId,
+    want_lowered: bool, want_trunc: bool,
+) -> Option<blood.link.CanonInstKey> needs { std.sys.Fs, std.r#test.Asserts }
+    fails { QueryFault, blood_core.ReadFault, blood.Unsupported, std.Malformed, std.NotFound }
+{
+    let link = cs.selected_link(member_product(tid, .Test))?
+    assert link.cones.len() == 1
+    assert link.cones[0].tier == TestTier.Pure
+    let (seen, found): (u64, Option<blood.link.CanonInstKey>) = (0, .None)
+    for row in link.units {
+        if row.key.id != def_id || !(row.key.specialization is .Some(_)) { continue }
+        seen += 1
+        let inst = row.key.instance()
+        let raw_unit = cs.output(inst, .CheckedUnit)? ?? fail std.NotFound {}
+        let ib = decode_instance_body(raw_unit.view_of())?
+        let f = blood.link.decode_unit_parts(ib.id, ib.unit, ib.refs, ib.unit.body)?
+        let raw_body = cs.output(inst, .Body)? ?? fail std.NotFound {}
+        let bits = decode_answer<UnitBody>(raw_body.view_of())?.flags.bits
+        assert (bits & UNIT_FLAG_PROCESS) == 0u8
+        assert (bits & UNIT_FLAG_RUN_DEPENDENT) == 0u8
+        assert (bits & UNIT_FLAG_CCALL) == 0u8
+        to_vec_assert_bir(f, want_lowered, want_trunc)
+        if ib.origin is .Instance { key } { found = .Some(key.clone()) }
+    }
+    assert seen == 1
+    found
+}
+
+priv fn to_vec_assert_gates(
+    mut cs: QuerySession, ids: Map<str, blood_core.DefId>,
+    self_id: blood_core.DefId, key: blood.link.CanonInstKey,
+) needs { std.sys.Fs, std.r#test.Asserts }
+    fails { QueryFault, blood_core.ReadFault, ConductFault, std.NotFound }
+{
+    let self_prod = member_product(self_id, .Contract)
+    let raw_sig = cs.output(self_prod, .Signature)? ?? fail std.NotFound {}
+    let base_shell = decode_answer<SigShellRow>(raw_sig.view_of())?
+    let (cfg, slots, bounds) = to_vec_template(mut cs, self_id)?
+    let snap = blood_core.SnapshotId { root: blood_core.digest("si.to_vec.gates", b"0") }
+    let priv_label = blood.ingest.vis_private_key("std/slice.blood", "to_vec")
+    let gates: Vec<(str, str, Option<blood.PackageTrust>, bool, bool)> = [
+        ("std", "to_vec", .Some(.Std), false, true), ("std", "to_vec", .Some(.User), false, false),
+        ("std", "to_vec", .Some(.Compiler), false, false), ("std", "to_vec", .None, false, false),
+        ("app", "to_vec", .Some(.Std), false, false), ("std", "to_vec", .Some(.Std), true, false),
+        ("std", priv_label, .Some(.Std), false, false),
+    ]
+    for (pkg, label, trust, is_private, want_low) in move gates {
+        let rec = WaveRecorder.new(snap, member_product(self_id, .Instance))
+        for (name, did) in ids.entries() {
+            if !name.starts_with("std:") || did == self_id { continue }
+            let prod = member_product(did, .Contract)
+            for facet in [blood_core.Facet.Signature, .Fields] {
+                if cs.output(prod, facet)? is .Some(b) {
+                    rec.outputs.insert(output_key(prod, facet), .Some(.Ready(b)))
+                }
+            }
+        }
+        let bind = blood_core.DefName { pkg, ns: "std.slice", label }
+        let bbytes = Option.Some(blood_core.packed(bind))
+        let bval = blood.store_v2.InputValue { bytes: bbytes, stability: .Sealed }
+        rec.inputs.insert(blood.store_v2.member(self_id, .Binding), bval)
+        let shell = blood_core.packed(SigShellRow { is_private, ..base_shell.clone() })
+        rec.outputs.insert(output_key(self_prod, .Signature), .Some(.Ready(shell)))
+        if trust is .Some(t) {
+            rec.pinned.insert(pkg_meta_key("std"), blood_core.packed(cct_pkg("std", false, t, "")))
+        } else {
+            let absent = blood.store_v2.InputValue { bytes: .None, stability: .Sealed }
+            rec.inputs.insert(pkg_meta_key("std"), absent)
+        }
+        let solved = inst_specialize(
+            mut rec, self_id, key, cfg.clone(), slots, bounds, .None, false,
+        )?
+        to_vec_assert_bir(solved.function ?? fail std.NotFound {}, want_low, want_low)
+        assert solved.host_reach == 0u32
+        assert solved.deterministic
+    }
+}
+
+test "stage_inst lowers trusted std.slice.to_vec and gates trust and visibility" {
+    let app_src = """
+namespace app
+pub type Small = u8 where self <= 3u8
+pub type Tiny = Small where self <= 1u8
+@repr(transparent) @derive(Copy) pub struct Byte { pub x: u8 }
+pub fn via_clone<T: std.Clone>(xs: [T]) -> std.Vec<T> { xs.to_vec() }
+pub fn via_copy<T: std.Copy>(xs: [T]) -> std.Vec<T> { xs.to_vec() }
+pub fn via_cs<T: std.Copy + std.Storable>(xs: [T]) -> std.Vec<T> { xs.to_vec() }
+pub fn to_vec<T: std.Clone>(_xs: [T]) -> std.Vec<T> { std.Vec { items: std.buf.new<T>() } }
+priv fn m<T: std.Clone>() { let b = std.buf.new<T>(); let _ = std.buf.slice<T>(b, 0, 0).to_vec() }
+priv fn c<T: std.Clone>() { let b = std.buf.new<T>(); let _ = via_clone(std.buf.slice<T>(b, 0, 0)) }
+priv fn p<T: std.Copy>() { let b = std.buf.new<T>(); let _ = via_copy(std.buf.slice<T>(b, 0, 0)) }
+test "t_u8_method" { let b = std.buf.new<u8>(); let _ = std.buf.slice<u8>(b, 0, 0).to_vec() }
+test "t_u8_qual" { let b = std.buf.new<u8>(); let _ = std.slice.to_vec(std.buf.slice<u8>(b, 0, 0)) }
+test "t_ref_u8" { m<Small>() }
+test "t_ref_u8_trans" { m<Tiny>() }
+test "t_u64" { m<u64>() }
+test "t_byte" { m<Byte>() }
+test "t_fn_ptr" { m<fn() -> u64>() }
+test "t_gen_clone_u8" { c<u8>() }
+test "t_gen_clone_u64" { c<u64>() }
+test "t_gen_clone_str" { c<str>() }
+test "t_gen_copy_u8" { p<u8>() }
+test "t_gen_copy_view" { p<view u64>() }
+test "t_gen_cs_u8" { let b = std.buf.new<u8>(); let _ = via_cs(std.buf.slice<u8>(b, 0, 0)) }
+test "t_str" { m<str>() }
+test "t_view" { m<view u64>() }
+test "t_user_to_vec" { let b = std.buf.new<u8>(); let _ = app.to_vec(std.buf.slice<u8>(b, 0, 0)) }
+"""
+    let cases = [
+        ("t_u8_method", true, true), ("t_u8_qual", true, true), ("t_ref_u8", true, true),
+        ("t_ref_u8_trans", true, true), ("t_u64", true, false), ("t_byte", true, false),
+        ("t_fn_ptr", true, false), ("t_gen_clone_u8", true, true), ("t_gen_clone_u64", true, false),
+        ("t_gen_clone_str", false, false), ("t_gen_copy_u8", true, true),
+        ("t_gen_copy_view", false, false), ("t_gen_cs_u8", true, true),
+        ("t_str", false, false), ("t_view", false, false), ("t_user_to_vec", false, false),
+    ]
+    let callers = ["app:app.via_clone", "app:app.via_copy", "app:app.via_cs"]
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            cct_init_store("/store")?
+            let pkgs: Vec<(str, blood.PkgMeta)> = [
+                ("std", cct_pkg("std", false, .Std, "")), ("app", cct_pkg("app", true, .User, "")),
+            ]
+            let units: Vec<(str, str, str)> = [
+                ("std/slice.blood", "std", "${CCT_STD_ASSERTS}${TO_VEC_STD}"),
+                ("app/main.blood", "app", app_src),
+            ]
+            let (owner, ids) = cct_prepare("/store", pkgs, units)?
+            let to_vec_id = ids.get_cloned("std:std.slice.to_vec") ?? fail std.NotFound {}
+            let user_id = ids.get_cloned("app:app.to_vec") ?? fail std.NotFound {}
+            let roots: Vec<blood_core.Product> = [member_product(to_vec_id, .Access)]
+            for (n, _, _) in cases {
+                let tid = ids.get_cloned("app:app.${n}") ?? fail std.NotFound {}
+                roots.push(member_product(tid, .Test))
+            }
+            for an in callers {
+                roots.push(member_product(ids.get_cloned(an) ?? fail std.NotFound {}, .Access))
+            }
+            let req = cct_req(.Roots(roots), pkgs, "/cache", .Incremental, 1)
+            req.index = .Selection
+            let cs = QuerySession.check(move owner, req)?
+            defer cs.close()
+            assert cs.is_clean()
+            let u8_key: Option<blood.link.CanonInstKey> = .None
+            for (name, want_low, want_trunc) in cases {
+                let tid = ids.get_cloned("app:app.${name}") ?? fail std.NotFound {}
+                let target = if name == "t_user_to_vec" { user_id } else { to_vec_id }
+                let k = to_vec_assert_case(mut cs, tid, target, want_low, want_trunc)?
+                if name == "t_u8_method" { u8_key = k }
+            }
+            // Generic callers keep an ordinary `Op.Call` before instantiation.
+            for an in callers {
+                let aid = ids.get_cloned(an) ?? fail std.NotFound {}
+                let (cfg, _, _) = to_vec_template(mut cs, aid)?
+                assert !cfg.ops.rows.any({ op => op is .Intrinsic { row: .BufCopyBytes, .. } })
+                let calls: u64 = 0
+                for op in cfg.ops.rows { if op is .Call { calls += 1 } }
+                assert calls == 1
+            }
+            to_vec_assert_gates(mut cs, ids, to_vec_id, u8_key ?? fail std.NotFound {})?
+        }
+    }
+}

@@ -1,0 +1,123 @@
+/// Temporary env-gated Step-0 dry-run audit for static zero-alloc checking (`b1422`, deleted in
+/// PR 5; tracked in `docs/blood-debt.md` row 46). When `BLOOD_BUDGET_AUDIT` is set to a non-empty
+/// file path, appends one TSV row per heap-budgeted unit in the closed bundle with its shortest-hop
+/// witness chain and offending cause. Does nothing when unset.
+namespace blood.emit;
+
+priv fn audit_has_make_stack_fn(f: compiler.BirFunction) -> bool {
+    for block in f.blocks {
+        for inst in block.insts {
+            if inst.op is compiler.BirOp.MakeStackFn { return true }
+        }
+    }
+    false
+}
+
+priv fn audit_unit_label(labels: Map<blood.link.UnitId, str>, id: blood.link.UnitId) -> str {
+    match labels.get_cloned(id) {
+        Option.Some(s) if s.len > 0u64 => s
+        _ => emit_unit_file_name(id)
+    }
+}
+
+priv fn emit_maybe_budget_audit(
+    prog: blood.query.ClosedBundle,
+    all_refs: Vec<Vec<Option<blood.link.DefRef>>>,
+    flags: EmitFlags,
+    collect_leaves: bool,
+    workers: u64,
+) needs { std.os.Libc } {
+    let out_path = blood.drive_core.env_text("BLOOD_BUDGET_AUDIT")
+    if out_path.len == 0u64 { return }
+    let n = prog.units.len()
+    if n == 0u64 || flags.heap_budget_units.len() == 0u64 { return }
+    let key_deps = emit_scan_key_deps(prog)
+    let edges = Map.with_capacity<blood.link.UnitId, blood.link.UnitEdges>(n)
+    let local_alloc = Map.with_capacity<blood.link.UnitId, bool>(n)
+    let local_detail = Map.new<blood.link.UnitId, (str, str)>()
+    let has_stack_fn = Set.new<blood.link.UnitId>()
+    let has_call_fn = Set.new<blood.link.UnitId>()
+    let limits = Map.new<blood.link.UnitId, u64>()
+    for i in 0..n {
+        if i >= all_refs.len() { break }
+        let cu = prog.units[i]
+        let refs = all_refs[i]
+        let rview = refs.view_of()
+        let const_u8: Vec<(u32, u8)> = if key_deps.const_u8.len() > 0u64 {
+            blood.link.rt_refs_const_u8_map(rview, key_deps.const_u8)
+        } else { [] }
+        let alloc_tags = blood.link.unit_refs_alloc_tags(rview, key_deps.nom_reach, key_deps.nom_im, key_deps.static_text)
+        let Result.Ok(dec) = (try emit_decode_fn_unit_consts(cu.unit.id, cu.unit.unit, cu.unit.refs, refs.clone(), prog.rt_by_name, const_u8.view_of())) else { continue }
+        let Result.Ok(ue) = (try emit_unit_edges(cu.id, dec.function, dec.refs)) else { continue }
+        if dec.function.budget is Option.Some(b) && b.max_heap_allocs is Option.Some(lim) {
+            limits.insert(cu.id, lim)
+        }
+        if ue.indirect_calls is blood.link.IndirectCallUse.CallsClosures { let _ = has_call_fn.insert(cu.id) }
+        if ue.make_fn_targets.len() > 0u64 && audit_has_make_stack_fn(dec.function) { let _ = has_stack_fn.insert(cu.id) }
+        let cause = blood.link.unit_local_alloc_cause(dec.function, dec.types.view_of(), dec.refs.view_of(), alloc_tags.view_of())
+        let dirty = cause is Option.Some
+        if cause is Option.Some(c) {
+            let rname = compiler.alloc_reason_name(c.reason)
+            let op_name = if c.block.to_u64() < dec.function.blocks.len() && c.inst.to_u64() < dec.function.blocks[c.block.to_u64()].insts.len() {
+                compiler.bir_op_name(dec.function.blocks[c.block.to_u64()].insts[c.inst.to_u64()].op)
+            } else { "Oob" }
+            local_detail.insert(cu.id, (rname, op_name))
+        }
+        let prev = local_alloc.get_cloned(cu.id) ?? false
+        local_alloc.insert(cu.id, dirty || prev)
+        edges.insert(cu.id, ue)
+    }
+    let witness = blood.link.propagate_alloc_witness(edges, local_alloc)
+    let labels = emit_label_map_from_pairs(emit_program_labels(prog, workers).view_of())
+    let mode = if collect_leaves { "release" } else { "dev" }
+    let lines: Vec<str> = []
+    let clean_n: u64 = 0u64
+    let dirty_n: u64 = 0u64
+    let sfn_n: u64 = 0u64
+    for cu in prog.units {
+        if !flags.heap_budget_units.contains(cu.id) { continue }
+        let lim = limits.get_cloned(cu.id) ?? 0u64
+        let lbl = audit_unit_label(labels, cu.id)
+        let sfn = if has_stack_fn.contains(cu.id) { sfn_n += 1u64; "1" } else { "0" }
+        if !witness.alloc_cone.contains(cu.id) {
+            clean_n += 1u64
+            lines.push("${mode}\t${lim}\tclean\t0\t-\t-\t${sfn}\t${lbl}\t-\n")
+        } else {
+            dirty_n += 1u64
+            let cur = cu.id
+            let hops: u64 = 0u64
+            let seen = Set.new<blood.link.UnitId>()
+            let _ = seen.insert(cur)
+            let chain: Vec<str> = [lbl.clone()]
+            let truncated = false
+            while witness.witness_callee.get_cloned(cur) is Option.Some(nxt) {
+                if !seen.insert(nxt) { truncated = true; break }
+                hops += 1u64
+                if chain.len() < 32u64 { chain.push(audit_unit_label(labels, nxt)) }
+                cur = nxt
+            }
+            if hops >= 32u64 { chain.push("...(${hops} hops)") }
+            let (reason, detail): (str, str) = if truncated {
+                ("witness_cycle", "-")
+            } else {
+                match local_detail.get_cloned(cur) {
+                    Option.Some(pair) => pair
+                    Option.None => if has_call_fn.contains(cur) { ("indirect_or_foreign", "CallFn") } else { ("missing_callee", "-") }
+                }
+            }
+            let chain_s = ""
+            for ci in 0..chain.len() {
+                if ci > 0u64 { chain_s.push(" -> ") }
+                chain_s.push(chain[ci])
+            }
+            lines.push("${mode}\t${lim}\tdirty\t${hops}\t${reason}\t${detail}\t${sfn}\t${lbl}\t${chain_s}\n")
+        }
+    }
+    lines.push("SUMMARY\t${mode}\ttarget=${prog.target}\ttotal=${clean_n + dirty_n}\tclean=${clean_n}\tdirty=${dirty_n}\tmake_stack_fn=${sfn_n}\tunits=${n}\n")
+    let Result.Ok(fd) = (try std.os.open(out_path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND, 420u32)) else { return }
+    for line in lines {
+        let ok = try { std.os.write_all(fd, line)?; true } catch { std.os.Errno { .. } => false }
+        if !ok { break }
+    }
+    std.os.close_quiet(move fd)
+}

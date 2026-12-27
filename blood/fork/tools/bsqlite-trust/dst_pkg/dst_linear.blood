@@ -1,0 +1,1196 @@
+namespace bsqlite_dst;
+
+// DST-3: multi-connection deterministic concurrency DST over a shared SimDisk
+// (OFD byte-range locks), verified against verify.linearizable.
+
+priv const LIN_MAX_CONNS: u64 = 6u64
+priv const LIN_KEYS: u64 = 4u64
+priv const LIN_MAX_TX_OPS: u8 = 4u8
+
+@derive(std.Eq, std.Ord, std.Hash, Copy)
+pub enum SubOp {
+    Empty,
+    Read { k: u8, got: u16 },
+    InsertOk { k: u8, v: u16 },
+    InsertDup { k: u8 },
+    Replace { k: u8, v: u16 },
+    Update { k: u8, v: u16, changed: bool },
+    Del { k: u8, changed: bool },
+}
+
+@derive(std.Eq, std.Ord, std.Hash, Copy)
+pub struct TxOp {
+    pub len: u8,
+    pub is_write: bool,
+    pub rolled_back: bool,
+    pub a0: SubOp,
+    pub a1: SubOp,
+    pub a2: SubOp,
+    pub a3: SubOp,
+}
+
+priv fn tx_op_empty() -> TxOp {
+    TxOp { len: 0u8, is_write: false, rolled_back: false, a0: .Empty, a1: .Empty, a2: .Empty, a3: .Empty }
+}
+
+priv fn tx_op_single(op: SubOp, is_write: bool) -> TxOp {
+    TxOp { len: 1u8, is_write, rolled_back: false, a0: op, a1: .Empty, a2: .Empty, a3: .Empty }
+}
+
+priv fn tx_op_as_rolled_back(tx: TxOp) -> TxOp {
+    TxOp {
+        len: tx.len,
+        is_write: tx.is_write,
+        rolled_back: true,
+        a0: tx.a0,
+        a1: tx.a1,
+        a2: tx.a2,
+        a3: tx.a3,
+    }
+}
+
+priv fn tx_op_push(mut tx: TxOp, op: SubOp, is_write: bool) {
+    if is_write { tx.is_write = true }
+    if tx.len == 0u8 { tx.a0 = op; tx.len = 1u8 }
+    else if tx.len == 1u8 { tx.a1 = op; tx.len = 2u8 }
+    else if tx.len == 2u8 { tx.a2 = op; tx.len = 3u8 }
+    else if tx.len == 3u8 { tx.a3 = op; tx.len = 4u8 }
+}
+
+priv fn tx_op_at(tx: TxOp, i: u8) -> SubOp {
+    if i == 0u8 { tx.a0 }
+    else if i == 1u8 { tx.a1 }
+    else if i == 2u8 { tx.a2 }
+    else { tx.a3 }
+}
+
+priv fn kv_get(s: u64, k: u8) -> u16 {
+    let shift = (k.to_u64() - 1u64) * 16u64
+    ((s >> shift) & 0xffffu64).to_u16()
+}
+
+priv fn kv_set(s: u64, k: u8, v: u16) -> u64 {
+    let shift = (k.to_u64() - 1u64) * 16u64
+    let mask = std.u64.MAX ^ (0xffffu64 << shift)
+    (s & mask) | (v.to_u64() << shift)
+}
+
+priv fn apply_sub(s: u64, op: SubOp) -> Option<u64> {
+    match op {
+        .Empty => .Some(s)
+        .Read { k, got } => if kv_get(s, k) == got { .Some(s) } else { .None }
+        .InsertOk { k, v } => if kv_get(s, k) == 0u16 { .Some(kv_set(s, k, v)) } else { .None }
+        .InsertDup { k } => if kv_get(s, k) != 0u16 { .Some(s) } else { .None }
+        .Replace { k, v } => .Some(kv_set(s, k, v))
+        .Update { k, v, changed } => {
+            let cur = kv_get(s, k)
+            if changed {
+                if cur != 0u16 { .Some(kv_set(s, k, v)) } else { .None }
+            } else {
+                if cur == 0u16 { .Some(s) } else { .None }
+            }
+        }
+        .Del { k, changed } => {
+            let cur = kv_get(s, k)
+            if changed {
+                if cur != 0u16 { .Some(kv_set(s, k, 0u16)) } else { .None }
+            } else {
+                if cur == 0u16 { .Some(s) } else { .None }
+            }
+        }
+    }
+}
+
+priv fn sub_name(op: SubOp) -> str {
+    match op {
+        .Empty => ""
+        .Read { k, got } => "R(${k})=${got}"
+        .InsertOk { k, v } => "I(${k},${v})"
+        .InsertDup { k } => "Idup(${k})"
+        .Replace { k, v } => "P(${k},${v})"
+        .Update { k, v, changed } => if changed { "U(${k},${v})" } else { "U0(${k})" }
+        .Del { k, changed } => if changed { "D(${k})" } else { "D0(${k})" }
+    }
+}
+
+@derive(Copy)
+pub struct KvModel {}
+
+impl verify.Model<u64, TxOp> for KvModel {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0u64) }
+    fn actions(_m: Self, _s: u64, mut _out: Vec<TxOp>) {}
+    fn step(_m: Self, s: u64, a: TxOp) -> Option<u64> {
+        let cur = s
+        for i: u8 in 0u8..a.len {
+            match apply_sub(cur, tx_op_at(a, i)) {
+                .Some(ns) => { cur = ns }
+                .None => return .None
+            }
+        }
+        if a.rolled_back { .Some(s) } else { .Some(cur) }
+    }
+    fn check(_m: Self, _s: u64, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Named<TxOp> for KvModel {
+    fn action_name(_m: Self, a: TxOp) -> str {
+        let out = if a.rolled_back { "RB(" } else { "" }
+        for i: u8 in 0u8..a.len {
+            if i > 0u8 { out.push(";") }
+            out.push(sub_name(tx_op_at(a, i)))
+        }
+        if a.rolled_back { out.push(")") }
+        out
+    }
+}
+
+priv linear struct ConnPool {
+    priv c0: Option<bsqlite.Database>,
+    priv c1: Option<bsqlite.Database>,
+    priv c2: Option<bsqlite.Database>,
+    priv c3: Option<bsqlite.Database>,
+    priv c4: Option<bsqlite.Database>,
+    priv c5: Option<bsqlite.Database>,
+}
+
+priv fn pool_empty() -> ConnPool {
+    ConnPool { c0: .None, c1: .None, c2: .None, c3: .None, c4: .None, c5: .None }
+}
+
+priv fn pool_take(move p: ConnPool, idx: u64) -> (ConnPool, Option<bsqlite.Database>) {
+    let ConnPool { c0, c1, c2, c3, c4, c5 } = move p
+    if idx == 0u64 { (ConnPool { c0: .None, c1, c2, c3, c4, c5 }, c0) }
+    else if idx == 1u64 { (ConnPool { c0, c1: .None, c2, c3, c4, c5 }, c1) }
+    else if idx == 2u64 { (ConnPool { c0, c1, c2: .None, c3, c4, c5 }, c2) }
+    else if idx == 3u64 { (ConnPool { c0, c1, c2, c3: .None, c4, c5 }, c3) }
+    else if idx == 4u64 { (ConnPool { c0, c1, c2, c3, c4: .None, c5 }, c4) }
+    else { (ConnPool { c0, c1, c2, c3, c4, c5: .None }, c5) }
+}
+
+priv fn pool_put(move p: ConnPool, idx: u64, move db: Option<bsqlite.Database>) -> ConnPool needs { std.sys.Fs } {
+    let ConnPool { c0, c1, c2, c3, c4, c5 } = move p
+    if idx == 0u64 { close_db_opt(move c0, false); ConnPool { c0: move db, c1, c2, c3, c4, c5 } }
+    else if idx == 1u64 { close_db_opt(move c1, false); ConnPool { c0, c1: move db, c2, c3, c4, c5 } }
+    else if idx == 2u64 { close_db_opt(move c2, false); ConnPool { c0, c1, c2: move db, c3, c4, c5 } }
+    else if idx == 3u64 { close_db_opt(move c3, false); ConnPool { c0, c1, c2, c3: move db, c4, c5 } }
+    else if idx == 4u64 { close_db_opt(move c4, false); ConnPool { c0, c1, c2, c3, c4: move db, c5 } }
+    else { close_db_opt(move c5, false); ConnPool { c0, c1, c2, c3, c4, c5: move db } }
+}
+
+priv fn pool_close_all(move p: ConnPool, crashed: bool) needs { std.sys.Fs } {
+    let ConnPool { c0, c1, c2, c3, c4, c5 } = move p
+    close_db_opt(move c0, crashed)
+    close_db_opt(move c1, crashed)
+    close_db_opt(move c2, crashed)
+    close_db_opt(move c3, crashed)
+    close_db_opt(move c4, crashed)
+    close_db_opt(move c5, crashed)
+}
+
+@derive(Copy)
+priv struct ConnMeta {
+    priv open: bool,
+    priv is_writer: bool,
+    priv client_id: u16,
+    priv in_tx: bool,
+    priv tx_kind: u8,
+    priv tx_invoke_t: u64,
+    priv tx_last_ret_t: u64,
+    priv tx_op: TxOp,
+    priv snap_gen: u64,
+    priv committed_writes: u64,
+}
+
+priv fn meta_empty() -> ConnMeta {
+    ConnMeta {
+        open: false,
+        is_writer: false,
+        client_id: 0u16,
+        in_tx: false,
+        tx_kind: 0u8,
+        tx_invoke_t: 0u64,
+        tx_last_ret_t: 0u64,
+        tx_op: tx_op_empty(),
+        snap_gen: 0u64,
+        committed_writes: 0u64,
+    }
+}
+
+priv fn meta_clear_tx(mut cm: ConnMeta) {
+    cm.in_tx = false
+    cm.tx_kind = 0u8
+    cm.tx_invoke_t = 0u64
+    cm.tx_last_ret_t = 0u64
+    cm.tx_op = tx_op_empty()
+    cm.snap_gen = 0u64
+}
+
+@derive(Copy)
+priv struct IndetWrite {
+    priv client: u16,
+    priv invoke_t: u64,
+    priv commit_t: u64,
+    priv crash_t: u64,
+    priv op: TxOp,
+}
+
+priv fn count_active_readers(metas: Vec<ConnMeta>, n: u64) -> (u64, u64) {
+    let cnt: u64 = 0u64
+    let pos_gens: Vec<u64> = []
+    for i in 0u64..n {
+        // Only BEGIN DEFERRED (tx_kind == 0) holds a WAL read mark; IMMEDIATE/EXCLUSIVE drop it.
+        if metas[i].open && metas[i].in_tx && metas[i].tx_kind == 0u8 && !metas[i].tx_op.is_write {
+            cnt = cnt + 1u64
+            let g = metas[i].snap_gen
+            if g > 0u64 && !pos_gens.contains(g) {
+                pos_gens.push(g)
+            }
+        }
+    }
+    (cnt, pos_gens.len())
+}
+
+priv fn record_reader_reach(metas: Vec<ConnMeta>, n: u64, mut rt: verify.ReachTracker) {
+    let (cnt, distinct_pos) = count_active_readers(metas, n)
+    if cnt >= 5u64 {
+        let _ = rt.sometimes("readers_5plus", true)
+        // WAL has 4 positive read-mark slots (1..4); >= 5 distinct positive frames forces sharing.
+        if distinct_pos >= 5u64 {
+            let _ = rt.sometimes("read_mark_slot_share", true)
+        }
+    }
+}
+
+priv fn flush_readonly_tx(cm: ConnMeta, mut calls: Vec<verify.Call<TxOp>>) {
+    if cm.in_tx && cm.tx_op.len > 0u8 {
+        let op = if cm.tx_op.is_write { tx_op_as_rolled_back(cm.tx_op) } else { cm.tx_op }
+        calls.push(verify.Call.completed<TxOp>(cm.client_id, cm.tx_invoke_t, cm.tx_last_ret_t, 0u64, op))
+    }
+}
+
+priv fn select_key(mut db: bsqlite.Database, k: u8) -> u16 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT v FROM t WHERE k=${k}")?
+    if rs.rows.len() == 0u64 { return 0u16 }
+    if rs.rows.len() != 1u64 { fail bsqlite.Error.Corrupt }
+    if rs.rows[0].vals.len() != 1u64 { fail bsqlite.Error.Corrupt }
+    match rs.rows[0].vals[0] {
+        .Int(n) => {
+            // next_val starts at 1; v == 0 is reserved for absent keys in KvModel.
+            if n < 1i64 || n > 65535i64 { fail bsqlite.Error.Corrupt }
+            n.to_u16()
+        }
+        _ => fail bsqlite.Error.Corrupt
+    }
+}
+
+priv fn read_all_final(mut db: bsqlite.Database) -> Result<TxOp, str> needs { std.sys.Fs } {
+    let rs = match (try db.query("SELECT k, v FROM t ORDER BY k")) {
+        .Ok(r) => r
+        .Err(e) => return .Err("final SELECT k, v failed: ${bsqlite.error_text(e)}")
+    }
+    let vals: Vec<u16> = [0u16, 0u16, 0u16, 0u16]
+    let prev_k: u64 = 0u64
+    for r in 0u64..rs.rows.len() {
+        let cols = rs.rows[r].vals
+        if cols.len() != 2u64 { return .Err("final scan row ${r} has ${cols.len()} columns") }
+        let ki = match cols[0] { .Int(n) => n, _ => return .Err("final scan row ${r} non-int k") }
+        let vi = match cols[1] { .Int(n) => n, _ => return .Err("final scan row ${r} non-int v") }
+        if ki < 1i64 || ki.to_u64() > LIN_KEYS { return .Err("final scan row ${r} stray key k=${ki}") }
+        let k = ki.to_u64()
+        if k <= prev_k { return .Err("final scan row ${r} duplicate/unsorted k=${k}") }
+        prev_k = k
+        if vi < 1i64 || vi > 65535i64 { return .Err("final scan row ${r} invalid v=${vi} for k=${k}") }
+        vals[k - 1u64] = vi.to_u16()
+    }
+    let tx = tx_op_empty()
+    for fk in 1u64..(LIN_KEYS + 1u64) {
+        tx_op_push(mut tx, .Read { k: fk.to_u8(), got: vals[fk - 1u64] }, false)
+    }
+    .Ok(tx)
+}
+
+@derive(std.Eq, Copy)
+pub struct Dst3Cfg {
+    pub epochs: u64,
+    pub steps: u64,
+    pub seed: u64,
+    pub dump_every: u64,
+    pub want_dumps: bool,
+    pub check_reach: bool,
+    pub max_failures: u64 = 1u64,
+    pub only_epoch: Option<u64> = .None,
+}
+
+pub struct Dst3Summary {
+    pub failed: bool,
+    pub epochs: u64,
+    pub steps: u64,
+    pub calls: u64,
+    pub crashes: u64,
+    pub unknowns: u64,
+    pub digest: u64,
+    pub reach_passed: u64,
+    pub reach_total: u64,
+    pub reach_report: str,
+    pub fail_seed: u64,
+    pub fail_epoch: u64,
+    pub fail_detail: str,
+    pub fail_count: u64,
+    pub fail_notes: Vec<str>,
+    pub dumps: Vec<DiskDump>,
+}
+
+priv struct LinEpochRes {
+    priv failed: bool,
+    priv unknown: bool,
+    priv steps_run: u64,
+    priv calls_n: u64,
+    priv crashes: u64,
+    priv crash_counter: u64,
+    priv digest: u64,
+    priv detail: str,
+    priv dumps: Vec<DiskDump>,
+}
+
+priv fn init_dst3_reach(mut rt: verify.ReachTracker) {
+    rt.expect(.Sometimes, "readers_5plus")
+    rt.expect(.Sometimes, "read_mark_slot_share")
+    rt.expect(.Sometimes, "busy_contention")
+    rt.expect(.Sometimes, "multi_writer")
+    rt.expect(.Sometimes, "checkpoint_ok")
+    rt.expect(.Sometimes, "checkpoint_with_readers")
+    rt.expect(.Sometimes, "deferred_tx_ok")
+    rt.expect(.Sometimes, "immediate_tx_ok")
+    rt.expect(.Sometimes, "exclusive_tx_ok")
+    rt.expect(.Sometimes, "rollback_tx_ok")
+    rt.expect(.Sometimes, "conn_close_reopen")
+    rt.expect(.Sometimes, "writer_crash")
+    rt.expect(.Sometimes, "indeterminate_commit")
+}
+
+priv fn open_slot(is_writer: bool, auto_ckpt_pages: u64) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    if is_writer {
+        let db = bsqlite.Database.open_writer("/db", "/")?
+        let setup = try db.exec("PRAGMA busy_timeout=0; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=${auto_ckpt_pages}")
+        if setup is .Err(e) {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+        db
+    } else {
+        bsqlite.Database.open("/db")?
+    }
+}
+
+priv fn reopen_all_after_crash(
+    move pool: ConnPool,
+    mut metas: Vec<ConnMeta>,
+    n_conns: u64,
+    auto_ckpt_pages: u64,
+    mut next_cid: u16,
+    mut calls: Vec<verify.Call<TxOp>>,
+) -> Result<ConnPool, str> needs { std.sim.Disk, std.sys.Fs } {
+    for i in 0u64..n_conns {
+        flush_readonly_tx(metas[i], mut calls)
+        let cm = metas[i]
+        meta_clear_tx(mut cm)
+        cm.open = false
+        metas[i] = cm
+    }
+    pool_close_all(move pool, true)
+    clear_cut()
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+
+    let np = pool_empty()
+    let checked = false
+    for i in 0u64..n_conns {
+        let want_w = metas[i].is_writer
+        match (try open_slot(want_w, auto_ckpt_pages)) {
+            .Ok(db) => {
+                if !checked && want_w {
+                    if check_integrity(mut db) is .Err(msg) {
+                        bsqlite.Database.close(move db)
+                        pool_close_all(move np, false)
+                        return .Err("post-crash integrity: ${msg}")
+                    }
+                    checked = true
+                }
+                np = pool_put(move np, i, .Some(db))
+                let cm = metas[i]
+                cm.open = true
+                cm.client_id = next_cid
+                next_cid = next_cid + 1u16
+                metas[i] = cm
+            }
+            .Err(e) => {
+                pool_close_all(move np, false)
+                return .Err("post-crash reopen slot ${i} failed: ${bsqlite.error_text(e)}")
+            }
+        }
+    }
+    if !checked {
+        match (try bsqlite.Database.open_writer("/db", "/")) {
+            .Ok(db) => {
+                let ir = check_integrity(mut db)
+                bsqlite.Database.close(move db)
+                if ir is .Err(msg) {
+                    pool_close_all(move np, false)
+                    return .Err("post-crash integrity: ${msg}")
+                }
+            }
+            .Err(e) => {
+                pool_close_all(move np, false)
+                return .Err("post-crash open_writer failed: ${bsqlite.error_text(e)}")
+            }
+        }
+    }
+    .Ok(np)
+}
+
+priv fn note_busy(e: bsqlite.Error, mut rt: verify.ReachTracker) -> bool {
+    if e is .Busy {
+        let _ = rt.sometimes("busy_contention", true)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn abort_epoch(
+    move res: LinEpochRes,
+    move pool: ConnPool,
+    move db: Option<bsqlite.Database>,
+    detail: str,
+) -> LinEpochRes needs { std.sys.Fs } {
+    close_db_opt(move db, false)
+    pool_close_all(move pool, false)
+    res.failed = true
+    res.detail = detail.clone()
+    res
+}
+
+priv fn run_dst3_epoch(
+    epoch_id: u64,
+    epoch_seed: u64,
+    cfg: Dst3Cfg,
+    mut rt: verify.ReachTracker,
+    crash_counter: u64,
+) -> LinEpochRes needs { std.sim.Disk, std.sys.Fs } {
+    let t = std.tape.fresh(epoch_seed)
+    let _ = try std.sim.Disk.run(std.sim.SimOp.Reset)
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+
+    let res = LinEpochRes {
+        failed: false,
+        unknown: false,
+        steps_run: 0u64,
+        calls_n: 0u64,
+        crashes: 0u64,
+        crash_counter,
+        digest: mix_digest(0x7f4a7c159e3779b9u64, epoch_seed),
+        detail: "",
+        dumps: [],
+    }
+
+    // Choose 2..=6 connections; every 3rd epoch forces 6 connections (5 readers + 1 writer)
+    // to reliably saturate WAL read-mark slots 1..4.
+    let reader_stress = (epoch_id % 3u64 == 0u64) || (t.pick(3u64) == 0u64)
+    let n_conns: u64 = if reader_stress { 6u64 } else { 2u64 + t.pick(LIN_MAX_CONNS - 1u64) }
+    let n_writers: u64 = if reader_stress { 1u64 } else { 1u64 + t.pick(std.num.min(3u64, n_conns)) }
+    let auto_ckpt = t.pick(2u64) == 0u64
+    let auto_ckpt_pages: u64 = if auto_ckpt { 3u64 } else { 0u64 }
+    let step_cap = std.num.min(cfg.steps, 64u64)
+
+    // Bootstrap database in WAL mode with faults off.
+    let init_db = match (try bsqlite.Database.open_writer("/db", "/")) {
+        .Ok(d) => d
+        .Err(e) => {
+            res.failed = true
+            res.detail = "epoch ${epoch_id}: setup open failed: ${bsqlite.error_text(e)}"
+            return res
+        }
+    }
+    let boot_sql = if auto_ckpt {
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=3; CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER)"
+    } else {
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER)"
+    }
+    if (try init_db.exec(boot_sql)) is .Err(e) {
+        bsqlite.Database.close(move init_db)
+        res.failed = true
+        res.detail = "epoch ${epoch_id}: setup sql failed: ${bsqlite.error_text(e)}"
+        return res
+    }
+    bsqlite.Database.close(move init_db)
+
+    let pool = pool_empty()
+    let metas: Vec<ConnMeta> = []
+    let next_cid: u16 = 1u16
+    for i in 0u64..LIN_MAX_CONNS {
+        let cm = meta_empty()
+        cm.is_writer = i < n_writers
+        metas.push(cm)
+    }
+    for i in 0u64..n_conns {
+        match (try open_slot(metas[i].is_writer, auto_ckpt_pages)) {
+            .Ok(db) => {
+                pool = pool_put(move pool, i, .Some(db))
+                let cm = metas[i]
+                cm.open = true
+                cm.client_id = next_cid
+                next_cid = next_cid + 1u16
+                metas[i] = cm
+            }
+            .Err(e) => if !note_busy(e, mut rt) {
+                return abort_epoch(move res, move pool, .None, "epoch ${epoch_id}: open slot ${i} failed: ${bsqlite.error_text(e)}")
+            }
+        }
+    }
+
+    let calls: Vec<verify.Call<TxOp>> = []
+    let indets: Vec<IndetWrite> = []
+    let trace: Vec<str> = []
+    let tick: u64 = 1u64
+    let next_val: u16 = 1u16
+    let commit_gen: u64 = 0u64
+
+    // On reader_stress epochs, commit a distinct WAL frame before each of the 5 readers
+    // (5 distinct positive commit_gens) to saturate positive read-mark slots 1..4.
+    if reader_stress {
+        for r_i in 1u64..6u64 {
+            let (p_w0, w0_opt) = pool_take(move pool, 0u64)
+            pool = move p_w0
+            if move w0_opt is .Some(wdb) {
+                let kv = next_val
+                next_val = next_val + 1u16
+                let k = (1u64 + (r_i % LIN_KEYS)).to_u8()
+                let inv = tick
+                tick = tick + 1u64
+                let wres = try wdb.exec("INSERT OR REPLACE INTO t VALUES(${k}, ${kv})")
+                let ret = tick
+                tick = tick + 1u64
+                pool = pool_put(move pool, 0u64, .Some(wdb))
+                match wres {
+                    .Ok(_) => {
+                        commit_gen = commit_gen + 1u64
+                        let cm0 = metas[0u64]
+                        cm0.committed_writes = cm0.committed_writes + 1u64
+                        metas[0u64] = cm0
+                        calls.push(verify.Call.completed<TxOp>(cm0.client_id, inv, ret, 0u64, tx_op_single(.Replace { k, v: kv }, true)))
+                    }
+                    .Err(e) => if !note_busy(e, mut rt) {
+                        return abort_epoch(move res, move pool, .None, "epoch ${epoch_id}: reader_stress write ${r_i} failed: ${bsqlite.error_text(e)}")
+                    }
+                }
+            }
+            let (p_ri, ri_opt) = pool_take(move pool, r_i)
+            pool = move p_ri
+            if move ri_opt is .Some(rdb) {
+                let k = (1u64 + (r_i % LIN_KEYS)).to_u8()
+                let inv = tick
+                tick = tick + 1u64
+                match (try rdb.exec("BEGIN DEFERRED")) {
+                    .Ok(_) => {
+                        let sres = try select_key(mut rdb, k)
+                        let ret = tick
+                        tick = tick + 1u64
+                        match sres {
+                            .Ok(got) => {
+                                let cm = metas[r_i]
+                                cm.in_tx = true
+                                cm.tx_kind = 0u8
+                                cm.tx_invoke_t = inv
+                                cm.tx_last_ret_t = ret
+                                cm.snap_gen = commit_gen
+                                cm.tx_op = tx_op_single(.Read { k, got }, false)
+                                metas[r_i] = cm
+                            }
+                            .Err(e) => return abort_epoch(move res, move pool, .Some(rdb), "epoch ${epoch_id}: reader_stress select ${r_i} failed: ${bsqlite.error_text(e)}")
+                        }
+                    }
+                    .Err(e) => if !note_busy(e, mut rt) {
+                        return abort_epoch(move res, move pool, .Some(rdb), "epoch ${epoch_id}: reader_stress begin ${r_i} failed: ${bsqlite.error_text(e)}")
+                    }
+                }
+                pool = pool_put(move pool, r_i, .Some(rdb))
+            }
+        }
+        record_reader_reach(metas, n_conns, mut rt)
+    }
+
+    for step in 0u64..step_cap {
+        if next_val >= 65000u16 { break }
+        res.steps_run = res.steps_run + 1u64
+        let slot = t.pick(n_conns)
+        let raw_op = t.pick(12u64)
+        let k = (1u64 + t.pick(LIN_KEYS)).to_u8()
+        let sub = t.pick(6u64)
+        let cut_at_draw = 1u64 + t.pick(4u64)
+        let cut_before_draw = t.pick(2u64) == 0u64
+        let crash_seed = std.hash.mix64(t.pick(1_000_000u64) ^ (step << 18u64) ^ epoch_id)
+        let cm = metas[slot]
+
+        // Force close-out of tx when it has already recorded LIN_MAX_TX_OPS sub-ops.
+        let op = if cm.in_tx && cm.tx_op.len >= LIN_MAX_TX_OPS {
+            if sub % 4u64 == 0u64 { 6u64 } else { 5u64 }
+        } else {
+            raw_op
+        }
+
+        if op == 10u64 {
+            // Close and optionally reopen slot
+            if cm.open {
+                flush_readonly_tx(cm, mut calls)
+                let (p_tmp, old) = pool_take(move pool, slot)
+                pool = move p_tmp
+                close_db_opt(move old, false)
+                meta_clear_tx(mut cm)
+                cm.open = false
+                metas[slot] = cm
+            } else {
+                match (try open_slot(cm.is_writer, auto_ckpt_pages)) {
+                    .Ok(db) => {
+                        pool = pool_put(move pool, slot, .Some(db))
+                        cm.open = true
+                        cm.client_id = next_cid
+                        next_cid = next_cid + 1u16
+                        metas[slot] = cm
+                        let _ = rt.sometimes("conn_close_reopen", true)
+                    }
+                    .Err(e) => if !note_busy(e, mut rt) {
+                        return abort_epoch(move res, move pool, .None, "epoch ${epoch_id} step ${step}: reopen slot ${slot} failed: ${bsqlite.error_text(e)}")
+                    }
+                }
+            }
+            continue
+        }
+
+        if !cm.open {
+            match (try open_slot(cm.is_writer, auto_ckpt_pages)) {
+                .Ok(db) => {
+                    pool = pool_put(move pool, slot, .Some(db))
+                    cm.open = true
+                    cm.client_id = next_cid
+                    next_cid = next_cid + 1u16
+                    metas[slot] = cm
+                    let _ = rt.sometimes("conn_close_reopen", true)
+                }
+                .Err(e) => {
+                    if note_busy(e, mut rt) { continue }
+                    return abort_epoch(move res, move pool, .None, "epoch ${epoch_id} step ${step}: open slot ${slot} failed: ${bsqlite.error_text(e)}")
+                }
+            }
+        }
+
+        if op == 11u64 && res.crashes < 2u64 {
+            // Writer crash: either abrupt crash now or mid-commit crash via SimOp.Cut.
+            // Indeterminate writes are bounded at crash_t (not NEVER) so they cannot
+            // linearize past the crash barrier and mask later committed writes.
+            if cm.is_writer && cm.in_tx && cm.tx_op.is_write {
+                let (p_ws, ws_opt) = pool_take(move pool, slot)
+                pool = move p_ws
+                if move ws_opt is .Some(wdb) {
+                    let commit_inv = tick
+                    tick = tick + 1u64
+                    arm_cut(cut_at_draw, cut_before_draw)
+                    let cres = try wdb.exec("COMMIT")
+                    let hit = cut_was_hit()
+                    clear_cut()
+                    let ret = tick
+                    tick = tick + 1u64
+                    pool = pool_put(move pool, slot, .Some(wdb))
+                    match cres {
+                        .Ok(_) => {
+                            commit_gen = commit_gen + 1u64
+                            cm.committed_writes = cm.committed_writes + 1u64
+                            calls.push(verify.Call.completed<TxOp>(cm.client_id, commit_inv, ret, 0u64, cm.tx_op))
+                            meta_clear_tx(mut cm)
+                            metas[slot] = cm
+                        }
+                        .Err(e) => {
+                            if hit {
+                                indets.push(IndetWrite { client: cm.client_id, invoke_t: cm.tx_invoke_t, commit_t: commit_inv, crash_t: ret, op: cm.tx_op })
+                                meta_clear_tx(mut cm)
+                                metas[slot] = cm
+                                let _ = rt.sometimes("indeterminate_commit", true)
+                            } else if !note_busy(e, mut rt) {
+                                return abort_epoch(move res, move pool, .None, "epoch ${epoch_id} step ${step} slot ${slot}: crash COMMIT failed without cut: ${bsqlite.error_text(e)}")
+                            }
+                        }
+                    }
+                }
+            } else if cm.is_writer && !cm.in_tx {
+                // Mid-autocommit-write cut to exercise indeterminate_commit.
+                let (p_ws, ws_opt) = pool_take(move pool, slot)
+                pool = move p_ws
+                if move ws_opt is .Some(wdb) {
+                    let kv = next_val
+                    next_val = next_val + 1u16
+                    let inv = tick
+                    tick = tick + 1u64
+                    arm_cut(cut_at_draw, cut_before_draw)
+                    let wres = try wdb.exec("INSERT OR REPLACE INTO t VALUES(${k}, ${kv})")
+                    let hit = cut_was_hit()
+                    clear_cut()
+                    let ret = tick
+                    tick = tick + 1u64
+                    pool = pool_put(move pool, slot, .Some(wdb))
+                    match wres {
+                        .Ok(_) => {
+                            commit_gen = commit_gen + 1u64
+                            cm.committed_writes = cm.committed_writes + 1u64
+                            metas[slot] = cm
+                            calls.push(verify.Call.completed<TxOp>(cm.client_id, inv, ret, 0u64, tx_op_single(.Replace { k, v: kv }, true)))
+                        }
+                        .Err(e) => {
+                            if hit {
+                                indets.push(IndetWrite { client: cm.client_id, invoke_t: inv, commit_t: inv, crash_t: ret, op: tx_op_single(.Replace { k, v: kv }, true) })
+                                let _ = rt.sometimes("indeterminate_commit", true)
+                            } else if !note_busy(e, mut rt) {
+                                return abort_epoch(move res, move pool, .None, "epoch ${epoch_id} step ${step} slot ${slot}: crash write failed without cut: ${bsqlite.error_text(e)}")
+                            }
+                        }
+                    }
+                }
+            }
+            let crash_tick = tick
+            tick = tick + 1u64
+            std.sim.Disk.crash(crash_seed)
+            res.crashes = res.crashes + 1u64
+            res.crash_counter = res.crash_counter + 1u64
+            let _ = rt.sometimes("writer_crash", true)
+            trace.push("CRASH at tick=${crash_tick} seed=${crash_seed}")
+            if cfg.want_dumps && cfg.dump_every > 0u64 && (res.crash_counter % cfg.dump_every == 0u64) {
+                res.dumps.push(DiskDump {
+                    name: "dst3_e${epoch_id}_c${res.crash_counter}",
+                    files: dump_disk(),
+                })
+            }
+            match reopen_all_after_crash(move pool, mut metas, n_conns, auto_ckpt_pages, mut next_cid, mut calls) {
+                .Ok(np) => { pool = move np }
+                .Err(msg) => {
+                    res.failed = true
+                    res.detail = "epoch ${epoch_id} step ${step}: ${msg}"
+                    return res
+                }
+            }
+            continue
+        }
+
+        let (p_s, s_opt) = pool_take(move pool, slot)
+        pool = move p_s
+        let db = match move s_opt { .Some(d) => d, .None => continue }
+
+        if op <= 2u64 {
+            // SELECT (in tx or autocommit)
+            let inv = tick
+            tick = tick + 1u64
+            let sres = try select_key(mut db, k)
+            let ret = tick
+            tick = tick + 1u64
+            match sres {
+                .Ok(got) => {
+                    res.digest = mix_digest(res.digest, got.to_u64() ^ (k.to_u64() << 16u64))
+                    if cm.in_tx {
+                        cm.tx_last_ret_t = ret
+                        let txo = cm.tx_op
+                        tx_op_push(mut txo, .Read { k, got }, false)
+                        cm.tx_op = txo
+                        metas[slot] = cm
+                        record_reader_reach(metas, n_conns, mut rt)
+                    } else {
+                        calls.push(verify.Call.completed<TxOp>(cm.client_id, inv, ret, 0u64, tx_op_single(.Read { k, got }, false)))
+                    }
+                }
+                .Err(e) => if !note_busy(e, mut rt) {
+                    return abort_epoch(move res, move pool, .Some(db), "epoch ${epoch_id} step ${step} slot ${slot}: SELECT failed: ${bsqlite.error_text(e)}")
+                }
+            }
+        } else if op <= 4u64 && cm.is_writer {
+            // DML: INSERT / INSERT OR REPLACE / UPDATE / DELETE
+            let kind = sub % 4u64
+            let kv = next_val
+            next_val = next_val + 1u16
+            let sql = match kind {
+                0u64 => "INSERT INTO t VALUES(${k}, ${kv})"
+                1u64 => "INSERT OR REPLACE INTO t VALUES(${k}, ${kv})"
+                2u64 => "UPDATE t SET v=${kv} WHERE k=${k}"
+                _ => "DELETE FROM t WHERE k=${k}"
+            }
+            let inv = tick
+            tick = tick + 1u64
+            let wres = try db.exec(sql)
+            let ret = tick
+            tick = tick + 1u64
+            match wres {
+                .Ok(out) => {
+                    let changed = out.changes > 0i64
+                    let sop: SubOp = match kind {
+                        0u64 => .InsertOk { k, v: kv }
+                        1u64 => .Replace { k, v: kv }
+                        2u64 => .Update { k, v: kv, changed }
+                        _ => .Del { k, changed }
+                    }
+                    let writes = kind <= 1u64 || changed
+                    if cm.in_tx {
+                        cm.tx_last_ret_t = ret
+                        let txo = cm.tx_op
+                        tx_op_push(mut txo, sop, writes)
+                        cm.tx_op = txo
+                        metas[slot] = cm
+                    } else {
+                        if writes {
+                            commit_gen = commit_gen + 1u64
+                            cm.committed_writes = cm.committed_writes + 1u64
+                            metas[slot] = cm
+                        }
+                        calls.push(verify.Call.completed<TxOp>(cm.client_id, inv, ret, 0u64, tx_op_single(sop, writes)))
+                    }
+                }
+                .Err(e) => {
+                    match e {
+                        .Busy => { let _ = rt.sometimes("busy_contention", true) }
+                        .Constraint => {
+                            if kind != 0u64 {
+                                return abort_epoch(move res, move pool, .Some(db), "epoch ${epoch_id} step ${step} slot ${slot}: unexpected Constraint on DML kind=${kind}")
+                            }
+                            let sop = SubOp.InsertDup { k }
+                            if cm.in_tx {
+                                cm.tx_last_ret_t = ret
+                                let txo = cm.tx_op
+                                tx_op_push(mut txo, sop, false)
+                                cm.tx_op = txo
+                                metas[slot] = cm
+                            } else {
+                                calls.push(verify.Call.completed<TxOp>(cm.client_id, inv, ret, 0u64, tx_op_single(sop, false)))
+                            }
+                        }
+                        _ => return abort_epoch(move res, move pool, .Some(db), "epoch ${epoch_id} step ${step} slot ${slot}: DML failed: ${bsqlite.error_text(e)}")
+                    }
+                }
+            }
+        } else if op == 5u64 && cm.in_tx {
+            // COMMIT
+            let commit_inv = tick
+            tick = tick + 1u64
+            let cres = try db.exec("COMMIT")
+            let ret = tick
+            tick = tick + 1u64
+            match cres {
+                .Ok(_) => {
+                    if cm.tx_kind == 0u8 { let _ = rt.sometimes("deferred_tx_ok", true) }
+                    else if cm.tx_kind == 1u8 { let _ = rt.sometimes("immediate_tx_ok", true) }
+                    else { let _ = rt.sometimes("exclusive_tx_ok", true) }
+                    if cm.tx_op.len > 0u8 {
+                        if cm.tx_op.is_write {
+                            commit_gen = commit_gen + 1u64
+                            cm.committed_writes = cm.committed_writes + 1u64
+                            // bsqlite holds the single-writer lock across all writes and validates
+                            // the snapshot on upgrade, so [commit_inv, ret] is sound and tighter.
+                            calls.push(verify.Call.completed<TxOp>(cm.client_id, commit_inv, ret, 0u64, cm.tx_op))
+                        } else {
+                            calls.push(verify.Call.completed<TxOp>(cm.client_id, cm.tx_invoke_t, cm.tx_last_ret_t, 0u64, cm.tx_op))
+                        }
+                    }
+                    meta_clear_tx(mut cm)
+                    metas[slot] = cm
+                }
+                .Err(e) => if !note_busy(e, mut rt) {
+                    return abort_epoch(move res, move pool, .Some(db), "epoch ${epoch_id} step ${step} slot ${slot}: COMMIT failed: ${bsqlite.error_text(e)}")
+                }
+            }
+        } else if op == 6u64 && cm.in_tx {
+            // ROLLBACK
+            match (try db.exec("ROLLBACK")) {
+                .Ok(_) => {
+                    let _ = rt.sometimes("rollback_tx_ok", true)
+                    flush_readonly_tx(cm, mut calls)
+                    meta_clear_tx(mut cm)
+                    metas[slot] = cm
+                }
+                .Err(e) => return abort_epoch(move res, move pool, .Some(db), "epoch ${epoch_id} step ${step} slot ${slot}: ROLLBACK failed: ${bsqlite.error_text(e)}")
+            }
+        } else if (op == 7u64 || op == 8u64) && !cm.in_tx {
+            // BEGIN DEFERRED / IMMEDIATE / EXCLUSIVE
+            let bkind: u8 = if !cm.is_writer { 0u8 } else { (sub % 3u64).to_u8() }
+            let bsql = if bkind == 0u8 { "BEGIN DEFERRED" }
+                else if bkind == 1u8 { "BEGIN IMMEDIATE" }
+                else { "BEGIN EXCLUSIVE" }
+            let inv = tick
+            tick = tick + 1u64
+            let bres = try db.exec(bsql)
+            let _ret = tick
+            tick = tick + 1u64
+            match bres {
+                .Ok(_) => {
+                    cm.in_tx = true
+                    cm.tx_kind = bkind
+                    cm.tx_invoke_t = inv
+                    cm.snap_gen = commit_gen
+                    cm.tx_op = tx_op_empty()
+                    metas[slot] = cm
+                }
+                .Err(e) => if !note_busy(e, mut rt) {
+                    return abort_epoch(move res, move pool, .Some(db), "epoch ${epoch_id} step ${step} slot ${slot}: ${bsql} failed: ${bsqlite.error_text(e)}")
+                }
+            }
+        } else if op == 9u64 && cm.is_writer && !cm.in_tx {
+            // PRAGMA wal_checkpoint(PASSIVE|RESTART|TRUNCATE)
+            let csql = match sub % 3u64 {
+                0u64 => "PRAGMA wal_checkpoint(PASSIVE)"
+                1u64 => "PRAGMA wal_checkpoint(RESTART)"
+                _ => "PRAGMA wal_checkpoint(TRUNCATE)"
+            }
+            let (rcnt, _) = count_active_readers(metas, n_conns)
+            match query_checkpoint(mut db, csql) {
+                .Ok(triple) => {
+                    let _ = rt.sometimes("checkpoint_ok", true)
+                    if rcnt > 0u64 {
+                        let _ = rt.sometimes("checkpoint_with_readers", true)
+                    } else if (sub % 3u64) != 0u64 && triple.0 == 0i64 && triple.1 == triple.2 {
+                        commit_gen = 0u64
+                    }
+                }
+                .Err(e) => if !note_busy(e, mut rt) {
+                    return abort_epoch(move res, move pool, .Some(db), "epoch ${epoch_id} step ${step} slot ${slot}: ${csql} failed: ${bsqlite.error_text(e)}")
+                }
+            }
+        }
+
+        pool = pool_put(move pool, slot, .Some(db))
+    }
+
+    // Track multi-writer commits within this epoch.
+    let active_writers: u64 = 0u64
+    for i in 0u64..n_conns {
+        if metas[i].is_writer && metas[i].committed_writes > 0u64 {
+            active_writers = active_writers + 1u64
+        }
+    }
+    if active_writers >= 2u64 {
+        let _ = rt.sometimes("multi_writer", true)
+    }
+
+    // Flush remaining open read-only transactions (re-read once to confirm snapshot survived to end).
+    for i in 0u64..n_conns {
+        let cm = metas[i]
+        if cm.open && cm.in_tx && !cm.tx_op.is_write && cm.tx_op.len > 0u8 && cm.tx_op.len < LIN_MAX_TX_OPS {
+            let (p_end, end_opt) = pool_take(move pool, i)
+            pool = move p_end
+            if move end_opt is .Some(rdb) {
+                let first_k = match cm.tx_op.a0 {
+                    .Read { k, .. } => k
+                    _ => 1u8
+                }
+                let sres = try select_key(mut rdb, first_k)
+                let ret = tick
+                tick = tick + 1u64
+                match sres {
+                    .Ok(got) => {
+                        let txo = cm.tx_op
+                        tx_op_push(mut txo, .Read { k: first_k, got }, false)
+                        cm.tx_op = txo
+                        cm.tx_last_ret_t = ret
+                        metas[i] = cm
+                    }
+                    .Err(e) => return abort_epoch(move res, move pool, .Some(rdb), "epoch ${epoch_id}: end-of-epoch snapshot re-read slot ${i} failed: ${bsqlite.error_text(e)}")
+                }
+                pool = pool_put(move pool, i, .Some(rdb))
+            }
+        }
+        flush_readonly_tx(metas[i], mut calls)
+    }
+    pool_close_all(move pool, false)
+
+    // Final integrity check plus full 4-key read appended to calls so late-epoch
+    // lost writes or crashes cannot go unobserved.
+    match (try bsqlite.Database.open_writer("/db", "/")) {
+        .Ok(cdb) => {
+            let ir = check_integrity(mut cdb)
+            if ir is .Err(msg) {
+                bsqlite.Database.close(move cdb)
+                res.failed = true
+                res.detail = "epoch ${epoch_id}: final ${msg}"
+                return res
+            }
+            let fin_inv = tick
+            tick = tick + 1u64
+            let fin_tx = match read_all_final(mut cdb) {
+                .Ok(tx) => tx
+                .Err(msg) => {
+                    bsqlite.Database.close(move cdb)
+                    res.failed = true
+                    res.detail = "epoch ${epoch_id}: ${msg}"
+                    return res
+                }
+            }
+            let fin_ret = tick
+            tick = tick + 1u64
+            bsqlite.Database.close(move cdb)
+            calls.push(verify.Call.completed<TxOp>(next_cid, fin_inv, fin_ret, 0u64, fin_tx))
+            next_cid = next_cid + 1u16
+        }
+        .Err(e) => {
+            res.failed = true
+            res.detail = "epoch ${epoch_id}: final open_writer failed: ${bsqlite.error_text(e)}"
+            return res
+        }
+    }
+
+    res.calls_n = calls.len() + indets.len()
+    res.digest = mix_digest(res.digest, res.calls_n)
+
+    // B4: Check all 2^indets.len() (<= 4) crash-bounded assignments where each
+    // crashed write is either omitted or completed in [invoke_t, crash_t].
+    let lin_options = verify.LinearOptions { max_configs: 1_500_000u64, shrink_replays: 256u64, name: "dst3_e${epoch_id}" }
+    let n_masks: u64 = 1u64 << indets.len()
+    let proved = false
+    let saw_unknown = false
+    let unknown_msg = ""
+    let first_viol = ""
+    for mask in 0u64..n_masks {
+        let proof = check_lin_mask(calls, indets, mask, lin_options)
+        match proof {
+            verify.Proof.Proved { stats } => {
+                let (stat_a, stat_b): (u64, u64) = match stats {
+                    verify.ProofStats.Linear { calls: n_calls, configs, .. } => (n_calls, configs),
+                    verify.ProofStats.Graph { states, edges, .. } => (states, edges),
+                }
+                proved = true
+                res.digest = mix_digest(res.digest, (mask << 48u64) ^ stat_a ^ (stat_b << 1u64))
+                break
+            }
+            verify.Proof.Violated { detail, .. } => {
+                if first_viol.len == 0u64 { first_viol = detail }
+            }
+            verify.Proof.Unknown { detail, .. } => {
+                saw_unknown = true
+                if unknown_msg.len == 0u64 { unknown_msg = detail }
+            }
+            verify.Proof.Bounded { .. } => {
+                saw_unknown = true
+                if unknown_msg.len == 0u64 { unknown_msg = "search hit bound" }
+            }
+            verify.Proof.Sampled { .. } => ()
+        }
+    }
+    if !proved {
+        res.failed = true
+        if saw_unknown {
+            res.unknown = true
+            res.detail = "epoch ${epoch_id}: linearizability inconclusive across ${n_masks} crash mask(s): ${unknown_msg}"
+        } else {
+            let out = first_viol
+            out.push("\nindeterminate crash writes (n=${indets.len()}, all ${n_masks} masks violated):")
+            for j in 0u64..indets.len() {
+                let iw = indets[j]
+                let nm = verify.Named.action_name(KvModel {}, iw.op)
+                out.push("\n  [ind ${j}] c${iw.client} [${iw.invoke_t},${iw.crash_t}] ${nm}")
+            }
+            out.push("\ncalls (n=${calls.len()}):")
+            for ci in 0u64..calls.len() {
+                let c = calls[ci]
+                let nm = verify.Named.action_name(KvModel {}, c.op)
+                let ret_s: str = match c.return_t { Option.Some(rt) => "${rt}", Option.None => "info" }
+                out.push("\n  [${ci}] c${c.client} [${c.invoke_t},${ret_s}] ${nm}")
+            }
+            out.push("\ncrashes:")
+            for tl in trace { out.push("\n  ${tl}") }
+            res.detail = out
+        }
+    }
+    res
+}
+
+priv fn check_lin_mask(
+    base_calls: Vec<verify.Call<TxOp>>,
+    indets: Vec<IndetWrite>,
+    mask: u64,
+    options: verify.LinearOptions,
+) -> verify.Proof<verify.Call<TxOp>> {
+    let cand_calls = base_calls.clone()
+    for j in 0u64..indets.len() {
+        let iw = indets[j]
+        if ((mask >> j) & 1u64) != 0u64 {
+            cand_calls.push(verify.Call.completed<TxOp>(iw.client, iw.commit_t, iw.crash_t, 0u64, iw.op))
+        } else {
+            cand_calls.push(verify.Call.completed<TxOp>(iw.client, iw.invoke_t, iw.crash_t, 0u64, tx_op_as_rolled_back(iw.op)))
+        }
+    }
+    verify.spec<KvModel, u64, TxOp>(KvModel {}).try_linearizable(move cand_calls, options)
+}
+
+pub fn run_dst3(cfg: Dst3Cfg) -> Dst3Summary {
+    let rt = verify.ReachTracker.new()
+    init_dst3_reach(mut rt)
+    let total_steps: u64 = 0u64
+    let total_calls: u64 = 0u64
+    let total_crashes: u64 = 0u64
+    let total_unknowns: u64 = 0u64
+    let crash_counter: u64 = 0u64
+    let digest: u64 = mix_digest(0xbf58476d1ce4e5b9u64, cfg.seed)
+    let all_dumps: Vec<DiskDump> = []
+    let max_f: u64 = if cfg.max_failures == 0u64 { 1u64 } else { cfg.max_failures }
+    let fail_count: u64 = 0u64
+    let fail_notes: Vec<str> = []
+    let first_seed: u64 = 0u64
+    let first_epoch: u64 = 0u64
+    let first_detail: str = ""
+    let epochs_done: u64 = 0u64
+
+    for e in 0u64..cfg.epochs {
+        if cfg.only_epoch is .Some(want_e) && e != want_e { continue }
+        epochs_done = epochs_done + 1u64
+        let epoch_seed = std.hash.mix64(cfg.seed ^ 0xa0761d6478bd642fu64 ^ e.wrapping_mul(0xe7037ed1a0b428dbu64))
+        let er = provide { DstDisk, std.sys.SimFs } {
+            run_dst3_epoch(e, epoch_seed, cfg, mut rt, crash_counter)
+        }
+        total_steps = total_steps + er.steps_run
+        total_calls = total_calls + er.calls_n
+        total_crashes = total_crashes + er.crashes
+        if er.unknown { total_unknowns = total_unknowns + 1u64 }
+        crash_counter = er.crash_counter
+        digest = mix_digest(digest, er.digest)
+        append_dumps(mut all_dumps, er.dumps)
+        if er.failed {
+            fail_count = fail_count + 1u64
+            fail_notes.push("epoch=${e} seed=${epoch_seed} ${er.detail}")
+            if fail_count == 1u64 {
+                first_seed = epoch_seed
+                first_epoch = e
+                first_detail = er.detail
+            }
+            if fail_count >= max_f { break }
+        }
+    }
+
+    let r_fails = rt.check_all()
+    let r_total = rt.sites_len()
+    let r_passed = if r_total >= r_fails.len() { r_total - r_fails.len() } else { 0u64 }
+    let reach_bad = fail_count == 0u64 && cfg.check_reach && cfg.only_epoch.is_none() && epochs_done >= 20u64 && r_fails.len() > 0u64
+    let r_detail = ""
+    if reach_bad {
+        for rf in r_fails {
+            if r_detail.len > 0u64 { r_detail.push("; ") }
+            r_detail.push(rf.detail())
+        }
+    }
+    Dst3Summary {
+        failed: fail_count > 0u64 || reach_bad,
+        epochs: epochs_done,
+        steps: total_steps,
+        calls: total_calls,
+        crashes: total_crashes,
+        unknowns: total_unknowns,
+        digest,
+        reach_passed: r_passed,
+        reach_total: r_total,
+        reach_report: rt.summary(),
+        fail_seed: first_seed,
+        fail_epoch: first_epoch,
+        fail_detail: if reach_bad { r_detail } else { first_detail },
+        fail_count,
+        fail_notes,
+        dumps: all_dumps,
+    }
+}

@@ -1,0 +1,1042 @@
+/// `bproto`: generate deterministic `.pb.blood` message codecs and service method descriptions
+/// from `.proto` files or a `FileDescriptorSet`, and check generated trees against their manifest.
+namespace bproto;
+
+/// Release version of `bproto` (single source of truth for `--version` and release tooling).
+pub const VERSION_TRIPLE: str = "0.1.0"
+
+/// The `--version` line, derived from [[VERSION_TRIPLE]].
+pub const VERSION: str = "bproto ${VERSION_TRIPLE}"
+
+priv const USAGE: str = "usage: bproto generate --out DIR [--proto-path DIR] [--grpc] [--prune] <files...>\n       bproto check --out DIR [--proto-path DIR] [--grpc] <files...>\n       bproto generate --out DIR [--grpc] [--prune] --descriptor-set FILE\n       bproto check --out DIR [--grpc] --descriptor-set FILE\n       bproto export --out DIR [--proto-path DIR] [--edition proto3|2024] [--descriptor-out FILE] [--check] (<files...> | --descriptor-set FILE)\n       bproto lock (--init|--update) [--lock FILE] [--proto-path DIR] [--grpc] [--edition proto3|2024] (<files...> | --descriptor-set FILE)\n       bproto check --against FILE [--rules WIRE_JSON|WIRE|PACKAGE|FILE] [--proto-path DIR] [--grpc] [--edition proto3|2024] (<files...> | --descriptor-set FILE)\n       bproto --help | --version"
+
+@derive(Copy, Eq)
+priv enum Command { Generate, Check, Lock, Export }
+
+priv struct Config {
+    priv command: Command
+    priv proto_path: str = "."
+    priv out_dir: str = ""
+    priv lock_file: str = proto.gen.LOCK_FILE
+    priv lock_init: bool = false
+    priv against: Option<str> = .None
+    priv rules: proto.gen.RuleSet = .WireJson
+    priv emit_options: proto.gen.EmitProtoOptions = proto.gen.EmitProtoOptions {}
+    priv descriptor_set: Option<str> = .None
+    priv grpc: bool = false
+    priv descriptor_out: Option<str> = .None
+    priv export_check: bool = false
+    priv prune: bool = false
+    priv inputs: Vec<str> = []
+}
+
+priv struct ManifestRow {
+    priv source: str
+    priv output: str
+    priv source_sha256: str = ""
+    priv output_sha256: Option<str> = .None
+}
+
+pub struct Outcome {
+    pub code: u8
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+priv enum OpError {
+    Usage { message: str }
+    Message { message: str }
+    Schema { diagnostics: Vec<proto.gen.Diagnostic> }
+    CheckFailed { lines: Vec<str> }
+}
+
+priv fn usage(message: str) -> OpError {
+    OpError.Usage { message: message.clone() }
+}
+
+priv fn fail_msg(message: str) -> OpError {
+    OpError.Message { message: message.clone() }
+}
+
+priv fn path_has_control_byte(path: str) -> bool {
+    for i in 0..path.len {
+        let b: u8 = path.byte(i)
+        if b < ' ' || b == 127u8 { return true }
+    }
+    false
+}
+
+/// True for Windows NT object-namespace paths (`\??\...`, `/??/...`, mixed or repeated leading
+/// separators, or bare `\??` / `/??`), which Win32 wide-path encoding rewrites to `\??\...`.
+priv fn is_win_nt_namespace(path: str) -> bool {
+    let n: u64 = path.len()
+    let i: u64 = 0
+    while i < n && std.path.is_sep_in(.Windows, path.byte(i)) {
+        i += 1
+    }
+    i > 0
+        && n - i >= 2
+        && path.byte(i) == '?'
+        && path.byte(i + 1) == '?'
+        && (n - i == 2 || std.path.is_sep_in(.Windows, path.byte(i + 2)))
+}
+
+/// Rejects unsafe or ambiguous Windows host path forms: NT namespace (`\??\`, `/??/`),
+/// incomplete or multi-separator rooted prefixes (`\\`, `//`, `\\\...`, `\\server`, `\\?\C:`),
+/// drive-relative paths (`C:`, `C:foo`), device or non-drive verbatim namespaces (`\\.\...`,
+/// `\\?\Volume{...}`), UNC paths (`\\server\share`, `//server/share`, `\\?\UNC\...`), and `:`
+/// (alternate data streams) past the drive prefix.
+priv fn validate_win_host_path(path: str, what: str) fails { OpError } {
+    if is_win_nt_namespace(path) {
+        fail usage("bproto: ${what} must not use a Windows NT namespace path")
+    }
+    let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
+    if !std.path.win_prefix_is_complete(path, wp) {
+        fail usage("bproto: ${what} has an incomplete Windows path prefix")
+    }
+    match wp.kind {
+        .DriveRel => fail usage("bproto: ${what} must not be a drive-relative path"),
+        .Device | .Verbatim => fail usage("bproto: ${what} must not use a Windows device namespace path"),
+        .Unc | .VerbatimUnc => fail usage("bproto: ${what} must not be a UNC path"),
+        .Rooted => if path.len() >= 2 && std.path.is_sep_in(.Windows, path.byte(1)) {
+            fail usage("bproto: ${what} has an ambiguous leading Windows path separator")
+        },
+        .Relative | .DriveAbs | .VerbatimDrive => (),
+    }
+    if std.text.find_byte_in(path, wp.prefix_end, path.len(), ':') < path.len() {
+        fail usage("bproto: ${what} must not contain ':' (alternate data stream)")
+    }
+    // Non-verbatim Win32 strips trailing dots and spaces from components, which would let
+    // `a.proto.` or `.. ` alias `a.proto` or `..` past collision and traversal checks.
+    if !std.path.win_kind_seps_literal(wp.kind) {
+        let n: u64 = path.len()
+        let i: u64 = wp.root_end
+        while i < n {
+            while i < n && std.path.is_sep_in(.Windows, path.byte(i)) { i += 1 }
+            let start: u64 = i
+            while i < n && !std.path.is_sep_in(.Windows, path.byte(i)) { i += 1 }
+            if i > start {
+                let seg: str = path[start..i]
+                let last: u8 = path.byte(i - 1)
+                if seg != "." && seg != ".." && (last == '.' || last == ' ') {
+                    fail usage("bproto: ${what} must not have a component ending in '.' or space")
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_path_arg_in(flavor: std.path.PathFlavor, path: str, what: str) fails { OpError } {
+    if path.len() == 0 { fail usage("bproto: ${what} must not be empty") }
+    if path_has_control_byte(path) {
+        fail usage("bproto: ${what} contains a NUL or control byte")
+    }
+    if flavor is .Windows {
+        validate_win_host_path(path, what)?
+    }
+}
+
+priv fn validate_path_arg(path: str, what: str) fails { OpError } {
+    validate_path_arg_in(std.path.host_flavor(), path, what)?
+}
+
+/// Returns the byte offset past leading `./` (and `.\` on Windows) components, consuming repeated
+/// separators after each `.` so a relative path like `.//schemas` cannot turn into an absolute path.
+priv fn leading_dot_slash_end_in(flavor: std.path.PathFlavor, path: str) -> u64 {
+    let n: u64 = path.len()
+    let i: u64 = 0
+    while n - i >= 2 && path.byte(i) == '.' && std.path.is_sep_in(flavor, path.byte(i + 1)) {
+        i += 2
+        while i < n && std.path.is_sep_in(flavor, path.byte(i)) {
+            i += 1
+        }
+    }
+    // Never let stripping `./` or `.\` expose a Windows drive or volume prefix such as `.\C:\foo`.
+    if i > 0 && flavor is .Windows && std.path.has_win_prefix(path[i..n]) {
+        return 0
+    }
+    i
+}
+
+priv fn normalize_proto_path_in(flavor: std.path.PathFlavor, path: str) -> str {
+    let start: u64 = leading_dot_slash_end_in(flavor, path)
+    if start == path.len() { return "." }
+    let rest: str = path[start..path.len()].clone()
+    std.path.trim_dir_in(flavor, rest)
+}
+
+priv fn normalize_proto_path(path: str) -> str {
+    normalize_proto_path_in(std.path.host_flavor(), path)
+}
+
+priv fn next_opt_arg(args: Vec<str>, mut i: u64, flag: str, what: str) -> str fails { OpError } {
+    if i + 1 >= args.len() { fail usage("bproto: ${flag} needs a ${what}") }
+    let val: str = args[i + 1].clone()
+    i += 2u64
+    val
+}
+
+priv fn next_path_arg(args: Vec<str>, mut i: u64, flag: str, what: str, empty_msg: str) -> str fails { OpError } {
+    let raw: str = next_opt_arg(args, mut i, flag, what)?
+    if empty_msg.len > 0 && raw.len == 0 { fail usage(empty_msg) }
+    validate_path_arg(raw, flag)?
+    raw
+}
+
+priv fn parse_args(args: Vec<str>) -> Config fails { OpError } {
+    if args.len() == 0 {
+        fail usage("bproto: missing command\n${USAGE}")
+    }
+    let command: Command = if args[0] == "generate" { .Generate }
+    else if args[0] == "check" { .Check }
+    else if args[0] == "lock" { .Lock }
+    else if args[0] == "export" { .Export }
+    else { fail usage("bproto: unknown command '${args[0]}'\n${USAGE}") }
+    let proto_path: str = "."
+    let out_dir: str = ""
+    let lock_file: str = proto.gen.LOCK_FILE
+    let has_lock_flag: bool = false
+    let lock_init: bool = false
+    let lock_update: bool = false
+    let against: Option<str> = .None
+    let rules: proto.gen.RuleSet = .WireJson
+    let has_rules: bool = false
+    let has_edition: bool = false
+    let emit_options: proto.gen.EmitProtoOptions = proto.gen.EmitProtoOptions {}
+    let descriptor_set: Option<str> = .None
+    let grpc: bool = false
+    let descriptor_out: Option<str> = .None
+    let export_check: bool = false
+    let prune: bool = false
+    let inputs: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--proto-path" {
+            proto_path = normalize_proto_path(next_path_arg(args, mut i, "--proto-path", "directory", "")?)
+        } else if a == "--out" {
+            out_dir = next_path_arg(args, mut i, "--out", "directory", "bproto: --out DIR is required")?
+        } else if a == "--descriptor-set" {
+            descriptor_set = .Some(next_path_arg(args, mut i, "--descriptor-set", "file", "")?)
+        } else if a == "--lock" {
+            lock_file = next_path_arg(args, mut i, "--lock", "file", "bproto: --lock FILE must not be empty")?
+            has_lock_flag = true
+        } else if a == "--init" {
+            lock_init = true; i += 1
+        } else if a == "--update" {
+            lock_update = true; i += 1
+        } else if a == "--against" {
+            against = .Some(next_path_arg(args, mut i, "--against", "file", "bproto: --against FILE must not be empty")?)
+        } else if a == "--rules" {
+            let raw_r: str = next_opt_arg(args, mut i, "--rules", "value")?
+            let .Some(parsed_r) = proto.gen.RuleSet.parse(raw_r) else {
+                fail usage("bproto: unknown --rules '${raw_r}' (expected WIRE_JSON, WIRE, PACKAGE, or FILE)")
+            }
+            rules = parsed_r; has_rules = true
+        } else if a == "--edition" {
+            let raw_e: str = next_opt_arg(args, mut i, "--edition", "value")?
+            if raw_e == "2024" { emit_options = proto.gen.EmitProtoOptions { syntax: .Edition2024 } }
+            else if raw_e == "proto3" { emit_options = proto.gen.EmitProtoOptions { syntax: .Proto3 } }
+            else { fail usage("bproto: unknown --edition '${raw_e}' (expected proto3 or 2024)") }
+            has_edition = true
+        } else if a == "--descriptor-out" {
+            descriptor_out = .Some(next_path_arg(args, mut i, "--descriptor-out", "file", "bproto: --descriptor-out FILE must not be empty")?)
+        } else if a == "--check" {
+            export_check = true; i += 1
+        } else if a == "--prune" {
+            prune = true; i += 1
+        } else if a == "--grpc" {
+            grpc = true
+            i += 1u64
+        } else if a.starts_with("--") {
+            fail usage("bproto: unknown option '${a}'")
+        } else {
+            if path_has_control_byte(a) {
+                fail usage("bproto: input path contains a NUL or control byte")
+            }
+            inputs.push(a)
+            i += 1u64
+        }
+    }
+    match command {
+        .Lock => {
+            if lock_init == lock_update {
+                fail usage("bproto: lock requires exactly one of --init or --update")
+            }
+            if out_dir.len > 0 || against is .Some(_) || has_rules || descriptor_out is .Some(_) || export_check || prune {
+                fail usage("bproto: lock does not accept --out, --against, --rules, --descriptor-out, --check, or --prune")
+            }
+        },
+        .Generate => {
+            if lock_init || lock_update || has_lock_flag || against is .Some(_) || has_rules || has_edition || descriptor_out is .Some(_) || export_check {
+                fail usage("bproto: generate does not accept --init, --update, --lock, --against, --rules, --edition, --descriptor-out, or --check")
+            }
+            if out_dir.len == 0 { fail usage("bproto: --out DIR is required") }
+        },
+        .Check => {
+            if lock_init || lock_update || has_lock_flag || descriptor_out is .Some(_) || export_check || prune {
+                fail usage("bproto: check does not accept --init, --update, --lock, --descriptor-out, --check, or --prune")
+            }
+            match against {
+                .Some(_) => if out_dir.len > 0 { fail usage("bproto: check --against cannot be combined with --out") },
+                .None => {
+                    if has_rules { fail usage("bproto: --rules requires --against FILE") }
+                    if has_edition { fail usage("bproto: --edition requires --against FILE") }
+                    if out_dir.len == 0 { fail usage("bproto: --out DIR (or --against FILE) is required") }
+                },
+            }
+        },
+        .Export => {
+            if lock_init || lock_update || has_lock_flag || against is .Some(_) || has_rules || grpc || prune {
+                fail usage("bproto: export does not accept --init, --update, --lock, --against, --rules, --grpc, or --prune")
+            }
+            if out_dir.len == 0 { fail usage("bproto: --out DIR is required") }
+        },
+    }
+    match descriptor_set {
+        .Some(_) => if inputs.len() > 0 {
+            fail usage("bproto: --descriptor-set does not accept .proto file operands")
+        },
+        .None => if inputs.len() == 0 {
+            fail usage("bproto: provide at least one .proto file or --descriptor-set")
+        },
+    }
+    Config { command, proto_path, out_dir, lock_file, lock_init, against, rules, emit_options, descriptor_set, grpc, descriptor_out, export_check, prune, inputs }
+}
+
+/// Whether `b` names a reserved Windows DOS device (`CON`, `PRN`, `AUX`, `NUL`, `COM0`..`COM9`,
+/// `LPT0`..`LPT9`, ASCII case-insensitive), either bare or before the first `.` or space.
+priv fn is_win_reserved_device_name(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    let stem_end: u64 = 0
+    while stem_end < n && b[stem_end] != '.' && b[stem_end] != ' ' {
+        stem_end += 1
+    }
+    if stem_end == 3 {
+        std.bytes.eq_ignore_ascii_case(b, 0, 3, "con")
+            || std.bytes.eq_ignore_ascii_case(b, 0, 3, "prn")
+            || std.bytes.eq_ignore_ascii_case(b, 0, 3, "aux")
+            || std.bytes.eq_ignore_ascii_case(b, 0, 3, "nul")
+    } else if stem_end == 4 {
+        let d: u8 = b[3]
+        d >= '0' && d <= '9'
+            && (std.bytes.eq_ignore_ascii_case(b, 0, 3, "com")
+                || std.bytes.eq_ignore_ascii_case(b, 0, 3, "lpt"))
+    } else {
+        false
+    }
+}
+
+priv fn is_win_forbidden_rel_byte(b: u8) -> bool {
+    b == ':' || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*'
+}
+
+priv fn safe_rel_path_in(flavor: std.path.PathFlavor, path: str) -> bool {
+    let n: u64 = path.len()
+    if n == 0 || path.byte(0) == '/' || std.path.has_win_prefix(path) { return false }
+    let is_win: bool = flavor is .Windows
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i < n {
+            let b: u8 = path.byte(i)
+            if b < ' ' || b == 127u8 || b == '\\' { return false }
+            if is_win && is_win_forbidden_rel_byte(b) { return false }
+        }
+        if i == n || path.byte(i) == '/' {
+            if i == start { return false }
+            let seg: str = path[start..i]
+            if seg == ".." || seg == "." { return false }
+            if is_win {
+                let last: u8 = path.byte(i - 1)
+                if last == '.' || last == ' ' { return false }
+                if is_win_reserved_device_name(seg) { return false }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn safe_rel_path(path: str) -> bool {
+    safe_rel_path_in(std.path.host_flavor(), path)
+}
+
+priv fn strip_leading_dot_slash_in(flavor: std.path.PathFlavor, path: str) -> str {
+    let start: u64 = leading_dot_slash_end_in(flavor, path)
+    path[start..path.len()].clone()
+}
+
+priv fn strip_leading_dot_slash(path: str) -> str {
+    strip_leading_dot_slash_in(std.path.host_flavor(), path)
+}
+
+priv fn strip_win_proto_prefix(proto_path: str, raw: str) -> str {
+    if proto_path.len() == 0 || proto_path == "." { return raw.clone() }
+    let pp: std.path.WinPrefix = std.path.parse_win_prefix(proto_path)
+    let rp: std.path.WinPrefix = std.path.parse_win_prefix(raw)
+    let dlen: u64 = std.path.win_trim_end(proto_path, pp)
+    if pp.kind is .Rooted && dlen == 1 {
+        if rp.kind is .Rooted && raw.len() > 1 && !std.path.is_sep_in(.Windows, raw.byte(1)) && !is_win_nt_namespace(raw) {
+            return raw[1..raw.len()].clone()
+        }
+        return raw.clone()
+    }
+    if !std.path.is_under_in(.Windows, raw, proto_path) {
+        return raw.clone()
+    }
+    let verb: bool = std.path.win_kind_seps_literal(pp.kind)
+    let last: u8 = proto_path.byte(dlen - 1)
+    let ends_sep: bool = if verb { last == '\\' } else { std.path.is_sep_in(.Windows, last) }
+    let cut: u64 = if ends_sep { dlen } else { dlen + 1 }
+    if cut <= raw.len() { raw[cut..raw.len()].clone() } else { raw.clone() }
+}
+
+/// Strips a leading `./` (or `.\` on Windows) and matching `proto_path` prefix from a CLI schema
+/// operand. On Windows, converts host `\` separators in the resulting operand to canonical `/`;
+/// imports, descriptor names, and manifest rows never call this and always forbid `\`.
+priv fn normalize_input_in(flavor: std.path.PathFlavor, proto_path: str, input: str) -> str {
+    let raw: str = strip_leading_dot_slash_in(flavor, input)
+    match flavor {
+        .Posix => {
+            let prefix: str = if proto_path == "." { "" } else if proto_path == "/" { "/" } else if proto_path.len() > 0 { "${proto_path}/" } else { "" }
+            if prefix.len() > 0 && raw.starts_with(prefix) {
+                raw[prefix.len()..raw.len()].clone()
+            } else {
+                raw
+            }
+        },
+        .Windows => {
+            let stripped: str = strip_win_proto_prefix(proto_path, raw)
+            if stripped.contains("\\") { stripped.replace("\\", "/") } else { stripped }
+        },
+    }
+}
+
+priv fn normalize_input(proto_path: str, input: str) -> str {
+    normalize_input_in(std.path.host_flavor(), proto_path, input)
+}
+
+priv fn rel_has_bad_bytes(path: str) -> bool {
+    if path.len() == 0 { return true }
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b < ' ' || b == 127u8 || b == '\\' { return true }
+    }
+    false
+}
+
+priv fn normalize_inputs_in(flavor: std.path.PathFlavor, proto_path: str, inputs: Vec<str>) -> Vec<str> fails { OpError } {
+    let out: Vec<str> = Vec.with_capacity<str>(inputs.len())
+    let seen: Set<str> = Set.with_capacity<str>(inputs.len())
+    for i in 0..inputs.len() {
+        if flavor is .Windows && inputs[i].len() > 0 {
+            validate_win_host_path(inputs[i], "input path")?
+        }
+        let rel: str = normalize_input_in(flavor, proto_path, inputs[i])
+        if rel_has_bad_bytes(rel) {
+            fail usage("bproto: malformed input path '${inputs[i]}'")
+        }
+        if !safe_rel_path_in(flavor, rel) {
+            fail usage("bproto: input path escapes --proto-path: '${inputs[i]}'")
+        }
+        if seen.insert_str_view(rel) {
+            out.push(rel)
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn normalize_inputs(proto_path: str, inputs: Vec<str>) -> Vec<str> fails { OpError } {
+    normalize_inputs_in(std.path.host_flavor(), proto_path, inputs)?
+}
+
+priv fn fs_join_in(flavor: std.path.PathFlavor, base: str, child: str) -> str {
+    let rel: str = if flavor is .Windows && child.contains("/") { child.replace("/", "\\") } else { child.clone() }
+    if base.len() == 0 || base == "." { rel } else { std.path.join_in(flavor, base, rel) }
+}
+
+priv fn fs_join(base: str, child: str) -> str {
+    fs_join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn append_path_seg(prefix: str, move seg: str) -> str {
+    if prefix.len() == 0 { move seg }
+    else if prefix == "/" { "/${seg}" }
+    else { "${prefix}/${seg}" }
+}
+
+priv struct PathStep {
+    priv prefix: str
+    priv is_parent: bool
+}
+
+priv fn check_component_stat(st: std.sys.Stat, what: str, path: str, comp: str, need_dir: bool) fails { OpError } {
+    if st.kind is std.sys.FileKind.Symlink {
+        fail fail_msg("bproto: ${what} path '${path}' contains a symbolic link component '${comp}'")
+    }
+    if need_dir && !(st.kind is std.sys.FileKind.Dir) {
+        fail fail_msg("bproto: ${what} path '${path}' traverses non-directory '${comp}'")
+    }
+}
+
+priv fn fs_make_dir_all(path: str) needs { std.sys.Fs } fails { OpError } {
+    let (root, steps): (str, Vec<PathStep>) = path_steps_in(std.path.host_flavor(), path, "output")?
+    let created: bool = false
+    if root.len() > 0 {
+        if lstat_optional(root)? is .Some(st) { check_component_stat(st, "output", path, root, true)? }
+    }
+    for i in 0..steps.len() {
+        let step = steps[i]
+        if step.is_parent && created {
+            fail fail_msg("bproto: output path '${path}' contains '..' after missing component")
+        }
+        match lstat_optional(step.prefix)? {
+            .Some(st) => check_component_stat(st, "output", path, step.prefix, true)?,
+            .None => {
+                try {
+                    std.sys.Fs.create_dir(step.prefix)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if !(kind is std.sys.IoKind.Exists) {
+                            fail fail_msg("bproto: cannot create directory ${path}: ${kind}")
+                        }
+                        let .Some(st) = lstat_optional(step.prefix)? else {
+                            fail fail_msg("bproto: cannot create directory ${path}: ${kind}")
+                        }
+                        check_component_stat(st, "output", path, step.prefix, true)?
+                    },
+                }
+                created = true
+            },
+        }
+    }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { OpError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail fail_msg("bproto: cannot check ${path}: ${e}"),
+    }
+}
+
+priv fn fs_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { OpError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail fail_msg("bproto: cannot read ${path}: ${e}"),
+    }
+}
+
+priv fn fs_write_atomic(path: str, content: str) needs { std.sys.Fs } fails { OpError } {
+    let bytes: [u8] = content
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        e => fail fail_msg("bproto: cannot write ${path}: ${e}"),
+    }
+}
+
+/// Publishes a brand-new file at `path` without exposing partial contents or clobbering an existing
+/// entry: stages, syncs, and closes the full payload in an exclusive sibling temp file via
+/// [[std.sys.AtomicFile]], then hard-links it to `path` via [[std.sys.Fs.link_os]] (which fails
+/// `Exists` if any file, directory, or symlink stands at `path`) and unlinks only the temp file on
+/// exit. Never unlinks `path`, so a failure cannot delete a baseline written by a concurrent call.
+priv fn fs_write_exclusive(path: str, content: str) needs { std.sys.Fs } fails { OpError } {
+    let staged: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(path, 420u32)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail fail_msg("bproto: cannot stage ${path}: ${kind}"),
+    }
+    let (tmp, fd): (std.path.OsPath, std.os.Fd) = std.sys.AtomicFile.into_parts(move staged)
+    defer {
+        let _ = try std.sys.Fs.remove_os(tmp)
+    }
+    let bytes: [u8] = content
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        try {
+            std.sys.Fs.write_all(fd, bytes)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail fail_msg("bproto: cannot write ${path}: ${kind}"),
+        }
+        try {
+            std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail fail_msg("bproto: cannot sync ${path}: ${kind}"),
+        }
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail fail_msg("bproto: cannot close ${path}: ${kind}"),
+    }
+    let target: std.path.OsPath = std.path.OsPath.from_str(path)
+    try {
+        std.sys.Fs.link_os(tmp, target)?
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.Exists {
+            fail fail_msg("bproto: lock file '${path}' already exists; pass --update to overwrite")
+        } else {
+            fail fail_msg("bproto: cannot write ${path}: ${kind}")
+        },
+    }
+}
+
+priv fn fs_list(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { OpError } {
+    try {
+        std.sys.Fs.list(path)?
+    } catch {
+        e => fail fail_msg("bproto: cannot list ${path}: ${e}"),
+    }
+}
+
+priv fn lstat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { OpError } {
+    try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound {
+            .None
+        } else {
+            fail fail_msg("bproto: cannot check ${path}: ${kind}")
+        },
+    }
+}
+
+/// Splits `path` into its immutable root prefix (`""`, `"/"`, `"C:\"`, `"\\?\C:\"`, ...) and
+/// one `PathStep` per component past the root so `lstat` and `create_dir` never skip backslash
+/// ancestors or treat a Windows drive prefix `C:` as a drive-relative segment. Non-verbatim
+/// Windows steps collapse repeated separators to a single separator so `>= 248`-unit prefixes
+/// never trigger `\\?\` with embedded `\\` (which Win32 rejects as `ERROR_INVALID_NAME`).
+priv fn path_steps_in(flavor: std.path.PathFlavor, path: str, what: str) -> (str, Vec<PathStep>) fails { OpError } {
+    match flavor {
+        .Posix => {
+            let root: str = if path.starts_with("/") { "/" } else { "" }
+            let prefix: str = root.clone()
+            let steps: Vec<PathStep> = []
+            let n: u64 = path.len()
+            let i: u64 = 0
+            while i < n {
+                while i < n && path.byte(i) == '/' { i += 1 }
+                let start: u64 = i
+                while i < n && path.byte(i) != '/' { i += 1 }
+                if i > start {
+                    let seg: str = path[start..i].clone()
+                    let is_parent: bool = seg == ".."
+                    prefix = append_path_seg(prefix, move seg)
+                    steps.push(PathStep { prefix: prefix.clone(), is_parent })
+                }
+            }
+            (root, steps)
+        },
+        .Windows => {
+            validate_win_host_path(path, "${what} path")?
+            let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
+            let .Some(ends) = std.path.win_mkdir_ends(path) else {
+                fail fail_msg("bproto: ${what} path '${path}' has an invalid Windows path prefix")
+            }
+            let verbatim: bool = std.path.win_kind_seps_literal(wp.kind)
+            let root: str = if wp.root_end > 0 { path[0..wp.root_end].clone() } else { "" }
+            let prefix: str = root.clone()
+            let steps: Vec<PathStep> = Vec.with_capacity<PathStep>(ends.len())
+            let prev: u64 = wp.root_end
+            for i in 0..ends.len() {
+                let step_end: u64 = ends[i]
+                if verbatim {
+                    steps.push(PathStep { prefix: path[0..step_end].clone(), is_parent: false })
+                } else {
+                    let start: u64 = prev
+                    while start < step_end && std.path.is_sep_in(.Windows, path.byte(start)) {
+                        start += 1
+                    }
+                    let is_parent: bool = step_end - start == 2
+                        && path.byte(start) == '.'
+                        && path.byte(start + 1) == '.'
+                    if prefix.len() > 0 && !std.path.is_sep_in(.Windows, prefix.byte(prefix.len() - 1)) {
+                        let sep: str = if start > 0 && path.byte(start - 1) == '/' { "/" } else { "\\" }
+                        prefix.push(sep)
+                    }
+                    prefix.push(path[start..step_end])
+                    steps.push(PathStep { prefix: prefix.clone(), is_parent })
+                }
+                prev = step_end
+            }
+            (root, steps)
+        },
+    }
+}
+
+/// Walks every component with lstat, rejecting symlink components and non-directory ancestors.
+priv fn check_path_components(path: str, what: str) needs { std.sys.Fs } fails { OpError } {
+    let (root, steps): (str, Vec<PathStep>) = path_steps_in(std.path.host_flavor(), path, what)?
+    let seen_missing: bool = false
+    if root.len() > 0 {
+        match lstat_optional(root)? {
+            .Some(st) => check_component_stat(st, what, path, root, false)?,
+            .None => { seen_missing = true },
+        }
+    }
+    for i in 0..steps.len() {
+        let step = steps[i]
+        if seen_missing {
+            if step.is_parent {
+                fail fail_msg("bproto: ${what} path '${path}' contains '..' after missing component")
+            }
+            continue
+        }
+        match lstat_optional(step.prefix)? {
+            .None => { seen_missing = true },
+            .Some(st) => check_component_stat(st, what, path, step.prefix, i + 1 < steps.len())?,
+        }
+    }
+}
+
+priv fn guard_input_path(path: str) needs { std.sys.Fs } fails { OpError } {
+    check_path_components(path, "input")?
+    if lstat_optional(path)? is .Some(st) && !(st.kind is std.sys.FileKind.File) {
+        fail fail_msg("bproto: input path '${path}' is not a regular file")
+    }
+}
+
+priv fn guard_output_root(out_dir: str) needs { std.sys.Fs } fails { OpError } {
+    check_path_components(out_dir, "output")?
+    if lstat_optional(out_dir)? is .Some(st) && !(st.kind is std.sys.FileKind.Dir) {
+        fail fail_msg("bproto: output target '${out_dir}' is not a directory")
+    }
+}
+
+priv fn guard_output_file(path: str) needs { std.sys.Fs } fails { OpError } {
+    check_path_components(path, "output")?
+    if lstat_optional(path)? is .Some(st) && !(st.kind is std.sys.FileKind.File) {
+        fail fail_msg("bproto: output target '${path}' is not a regular file")
+    }
+}
+
+priv fn read_optional_text(fs_path: str) -> Option<str> needs { std.sys.Fs } fails { OpError } {
+    try {
+        let text: str = std.sys.Fs.read_text(fs_path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail fail_msg("bproto: cannot read ${fs_path}: ${kind}")
+            }
+        },
+        std.Malformed { .. } => fail fail_msg("bproto: ${fs_path} is not valid UTF-8"),
+    }
+}
+
+priv fn read_required_text(fs_path: str, shown: str) -> str needs { std.sys.Fs } fails { OpError } {
+    match read_optional_text(fs_path)? {
+        .Some(t) => t,
+        .None => fail fail_msg("bproto: file not found: ${shown}"),
+    }
+}
+
+priv fn schema_file_limit_error(file: str, max_files: u64) -> OpError {
+    let diag: proto.gen.Diagnostic = proto.gen.Diagnostic {
+        code: .Syntax,
+        file: file.clone(),
+        span: proto.gen.Span {},
+        message: "schema exceeds ${max_files} files",
+    }
+    OpError.Schema { diagnostics: [diag] }
+}
+
+priv fn collect_imports(rel: str, source: str, max_files: u64, mut queue: Vec<str>, mut seen: Set<str>) fails { OpError } {
+    let parsed: proto.gen.RawParse = proto.gen.parse_proto(rel, source)
+    if parsed.raw is .Some(raw) {
+        for i in 0..raw.imports.len() {
+            if !seen.contains_str(raw.imports[i].path) {
+                if seen.len() >= max_files {
+                    fail schema_file_limit_error(raw.imports[i].path, max_files)
+                }
+                let _ = seen.insert_str_view(raw.imports[i].path)
+                queue.push(raw.imports[i].path.clone())
+            }
+        }
+    }
+}
+
+/// Loads `requested` and its transitive imports while capping total distinct discovered paths
+/// (requested plus imported, including unresolved imports) at `max_files` before pre-allocating
+/// or opening files past the limit.
+priv fn load_sources_with_limit(proto_path: str, requested: Vec<str>, max_files: u64) -> Vec<proto.gen.SourceFile> needs { std.sys.Fs } fails { OpError } {
+    let cap: u64 = if requested.len() > max_files { max_files } else { requested.len() }
+    let seen: Set<str> = Set.with_capacity<str>(cap)
+    let queue: Vec<str> = Vec.with_capacity<str>(cap)
+    for i in 0..requested.len() {
+        if !seen.contains_str(requested[i]) {
+            if seen.len() >= max_files {
+                fail schema_file_limit_error(requested[i], max_files)
+            }
+            let _ = seen.insert_str_view(requested[i])
+            queue.push(requested[i].clone())
+        }
+    }
+    let req_count: u64 = queue.len()
+    let sources: Vec<proto.gen.SourceFile> = Vec.with_capacity<proto.gen.SourceFile>(req_count)
+    for i in 0..req_count {
+        let rel: str = queue[i].clone()
+        let fs_path: str = fs_join(proto_path, rel)
+        guard_input_path(fs_path)?
+        let text: str = read_required_text(fs_path, rel)?
+        collect_imports(rel, text, max_files, mut queue, mut seen)?
+        sources.push(proto.gen.SourceFile { path: rel, source: text })
+    }
+    let head: u64 = req_count
+    while head < queue.len() {
+        let rel: str = queue[head].clone()
+        head += 1u64
+        if !safe_rel_path(rel) {
+            fail fail_msg("bproto: import path escapes --proto-path: '${rel}'")
+        }
+        let fs_path: str = fs_join(proto_path, rel)
+        guard_input_path(fs_path)?
+        let maybe_text: Option<str> = read_optional_text(fs_path)?
+        if maybe_text is .Some(text) {
+            collect_imports(rel, text, max_files, mut queue, mut seen)?
+            sources.push(proto.gen.SourceFile { path: rel, source: text })
+        }
+    }
+    sources
+}
+
+priv fn load_sources(proto_path: str, requested: Vec<str>) -> Vec<proto.gen.SourceFile> needs { std.sys.Fs } fails { OpError } {
+    load_sources_with_limit(proto_path, requested, proto.gen.MAX_SCHEMA_FILES)?
+}
+
+priv fn ensure_parent(path: str) needs { std.sys.Fs } fails { OpError } {
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(parent) && parent.len > 0 && parent != "." {
+        if !fs_exists(parent)? {
+            fs_make_dir_all(parent)?
+        }
+    }
+}
+
+priv fn output_path_safe(path: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(path)
+    safe_rel_path(path)
+        && lower != proto.gen.MANIFEST_FILE
+        && !lower.starts_with("${proto.gen.MANIFEST_FILE}/")
+}
+
+priv fn is_generated_name(name: str) -> bool {
+    name.ends_with(".pb.blood") || name.ends_with(".grpc.blood")
+}
+
+priv fn has_generated_parent(path: str) -> bool {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            if is_generated_name(path[start..i]) { return true }
+            start = i + 1
+        }
+    }
+    false
+}
+
+priv fn validate_generated(generated: Vec<proto.gen.GeneratedFile>) fails { OpError } {
+    let seen: Set<str> = Set.with_capacity<str>(generated.len())
+    let prefixes: Map<str, u64> = Map.with_capacity<str, u64>(generated.len())
+    for i in 0..generated.len() {
+        let g = generated[i]
+        if !safe_rel_path(g.source_path) {
+            fail fail_msg("bproto: unsafe schema path '${g.source_path}'")
+        }
+        if !output_path_safe(g.output_path) {
+            fail fail_msg("bproto: unsafe generated output path '${g.output_path}'")
+        }
+        let lower_out: str = std.text.ascii_lower_str(g.output_path)
+        if seen.contains_str(lower_out) {
+            fail fail_msg("bproto: multiple schemas map to the same generated output '${g.output_path}'")
+        }
+        for j in 0..lower_out.len {
+            if lower_out.byte(j) == '/' {
+                let prefix: str = lower_out[0..j]
+                if seen.contains_str(prefix) {
+                    fail fail_msg("bproto: generated output paths collide: '${g.output_path[0..j]}' and '${g.output_path}'")
+                }
+            }
+        }
+        if prefixes.get_view_str(lower_out) is .Some(child_index) {
+            let child_idx: u64 = child_index.to_owned()
+            fail fail_msg("bproto: generated output paths collide: '${generated[child_idx].output_path}' and '${g.output_path}'")
+        }
+        let inserted: bool = seen.insert_str_view(lower_out)
+        assert inserted
+        for j in 0..lower_out.len {
+            if lower_out.byte(j) == '/' {
+                let prefix: str = lower_out[0..j]
+                if !prefixes.contains_str(prefix) {
+                    prefixes.insert_str_view(prefix, i)
+                }
+            }
+        }
+    }
+    for i in 0..generated.len() {
+        let g = generated[i]
+        if has_generated_parent(g.output_path) {
+            fail fail_msg("bproto: unsafe generated output path '${g.output_path}': parent directory cannot end with .pb.blood or .grpc.blood")
+        }
+    }
+}
+
+priv fn find_tab(s: str, from: u64) -> Option<u64> {
+    let hit: u64 = std.text.find_byte_in(s, from, s.len, '\t')
+    if hit < s.len { .Some(hit) } else { .None }
+}
+
+priv fn is_sha256_hex(s: str) -> bool {
+    if s.len != 64 { return false }
+    for i in 0..s.len {
+        if std.enc.HEX_VALUES[s.byte(i).to_u64()] > 15u8 { return false }
+    }
+    true
+}
+
+priv fn malformed_manifest() -> OpError {
+    fail_msg("bproto: existing bproto.manifest is malformed; refusing to overwrite it")
+}
+
+priv fn parse_manifest(text: str) -> Vec<ManifestRow> fails { OpError } {
+    let rows: Vec<ManifestRow> = []
+    let output_set: Set<str> = Set.new<str>()
+    let dir_set: Set<str> = Set.new<str>()
+    let start: u64 = 0
+    let line_no: u64 = 0
+    let descriptor = false
+    let sources = Map.new<str, str>()
+    while start < text.len {
+        let i: u64 = start
+        while i < text.len && text.byte(i) != '\n' { i += 1u64 }
+        if line_no == 0 {
+            descriptor = text[start..i] == proto.gen.DESCRIPTOR_MANIFEST_HEADER
+            if !descriptor && text[start..i] != proto.gen.MANIFEST_HEADER { fail malformed_manifest() }
+        } else {
+            let output_sha256: Option<str> = .None
+            if descriptor {
+                let .Some(tab) = find_tab(text[start..i], 0) else { fail malformed_manifest() }
+                let sha = text[start..start + tab].clone()
+                if !is_sha256_hex(sha) { fail malformed_manifest() }
+                output_sha256 = .Some(sha)
+                start += tab + 1
+            }
+            let line: str = text[start..i].clone()
+            let t1: u64 = match find_tab(line, 0) {
+                .Some(v) => v,
+                .None => fail malformed_manifest(),
+            }
+            let t2: u64 = match find_tab(line, t1 + 1u64) {
+                .Some(v) => v,
+                .None => fail malformed_manifest(),
+            }
+            if find_tab(line, t2 + 1u64) is .Some(_) { fail malformed_manifest() }
+            let source: str = line[t1 + 1u64..t2].clone()
+            let output: str = line[t2 + 1u64..line.len].clone()
+            let digest: str = line[0..t1].clone()
+            if !is_sha256_hex(digest) || !safe_rel_path(source)
+                || !output_path_safe(output) {
+                fail malformed_manifest()
+            }
+            if descriptor {
+                if output != proto.gen.blood_output_path(source) && output != proto.gen.blood_grpc_output_path(source) {
+                    fail malformed_manifest()
+                }
+                if sources.get_cloned_str(source) is .Some(prev) {
+                    if prev != digest { fail malformed_manifest() }
+                } else {
+                    if sources.len() >= proto.gen.MAX_SCHEMA_FILES { fail malformed_manifest() }
+                    sources.insert(source.clone(), digest.clone())
+                }
+            }
+            if output_set.contains_str(output) || dir_set.contains_str(output) {
+                fail malformed_manifest()
+            }
+            for j in 0..output.len {
+                if output.byte(j) == '/' && output_set.contains_str(output[0..j]) {
+                    fail malformed_manifest()
+                }
+            }
+            let _ = output_set.insert_str_view(output)
+            for j in 0..output.len {
+                if output.byte(j) == '/' {
+                    let _ = dir_set.insert_str_view(output[0..j])
+                }
+            }
+            rows.push(ManifestRow { source, output, source_sha256: digest, output_sha256 })
+        }
+        line_no += 1u64
+        start = i + 1u64
+    }
+    if line_no == 0 { fail malformed_manifest() }
+    rows
+}
+
+priv fn manifest_covers(rows: Vec<ManifestRow>, generated: Vec<proto.gen.GeneratedFile>) -> bool {
+    if rows.len() != generated.len() { return false }
+    // Length-prefixed encoding "<out_len>:<out>:<src>" is injective for arbitrary strings.
+    let generated_pairs: Set<str> = Set.with_capacity<str>(generated.len())
+    for i in 0..generated.len() {
+        let g = generated[i]
+        let _: bool = generated_pairs.insert("${g.output_path.len()}:${g.output_path}:${g.source_path}")
+    }
+    let row_pairs: Set<str> = Set.with_capacity<str>(rows.len())
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let _: bool = row_pairs.insert("${row.output.len()}:${row.output}:${row.source}")
+    }
+    if row_pairs.len() != generated_pairs.len() { return false }
+    let probe: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..rows.len() {
+        let row = rows[i]
+        probe.clear()
+        probe.push_u64(row.output.len())
+        probe.push_byte(':')
+        probe.push_str(row.output)
+        probe.push_byte(':')
+        probe.push_str(row.source)
+        if !generated_pairs.contains_bytes(probe.view_of()) { return false }
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let raw: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        let args: Vec<str> = Vec.with_capacity<str>(raw.len())
+        for i in 0..raw.len() {
+            let view: str = try {
+                std.bytes.to_str(raw[i].view_of())?
+            } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("bproto: argument ${i + 1u64} is not valid UTF-8")
+                    return 2
+                },
+            }
+            args.push(view)
+        }
+        let out: Outcome = run_op(args)
+        let write_failed: bool = false
+        if out.stdout.len > 0 {
+            let bytes: [u8] = out.stdout
+            try {
+                std.sys.Stdio.write_out(bytes)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("bproto: stdout write failed: ${err.kind.message()}")
+                    write_failed = true
+                },
+            }
+        }
+        if out.stderr.len > 0 {
+            std.sys.Stdio.eprintln(out.stderr)
+        }
+        if write_failed && out.code == 0 { 1 } else { out.code }
+    }
+}

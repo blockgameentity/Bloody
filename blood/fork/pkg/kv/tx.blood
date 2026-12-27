@@ -1,0 +1,172 @@
+/// Linear `WriteTx` with zero-copy linear-probing read-your-writes offset overlay.
+/// Must exit through `commit(move tx)` or `rollback(move tx)` so `KvDb` can never leak.
+namespace kv
+
+pub enum TxOutcome {
+    Committed { db: KvDb },
+    RolledBack { db: KvDb, fault: Error },
+    Failed { db: KvDb, fault: Error },
+}
+
+/// Compile-time linear write transaction: owns linear `KvDb`, so dropping without `commit` or
+/// `rollback` is rejected at compile time.
+pub struct WriteTx {
+    priv db: KvDb,
+    priv batch: WriteBatch,
+    priv index: Vec<u64>,
+    priv index_used: u64,
+}
+
+@inline
+priv fn overlay_key(body: [u8], op_at: u64) -> [u8] {
+    let klen: u64 = std.bytes.load_u32_le(body, op_at + 1u64).to_u64()
+    body[op_at + WAL_OP_HDR_LEN..op_at + WAL_OP_HDR_LEN + klen]
+}
+
+@overflow(wrap)
+priv fn overlay_probe(index: [u64], body: [u8], key: [u8]) -> u64 {
+    let mask: u64 = index.len - 1u64
+    let slot: u64 = std.hash.wyhash(key, 0x517c_c1b7_2722_0a95u64) & mask
+    loop {
+        let entry: u64 = index[slot]
+        if entry == 0u64 { return slot }
+        let at: u64 = entry - 1u64
+        let klen: u64 = std.bytes.load_u32_le(body, at + 1u64).to_u64()
+        if klen == key.len && std.bytes.eq(body[at + WAL_OP_HDR_LEN..at + WAL_OP_HDR_LEN + klen], key) {
+            return slot
+        }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+priv fn overlay_set(mut index: Vec<u64>, mut used: u64, body: [u8], key: [u8], op_at: u64) {
+    let cap: u64 = index.len()
+    if cap == 0u64 || (used + 1u64) * 2u64 > cap {
+        let next_cap: u64 = if cap == 0u64 { 16u64 } else { cap * 2u64 }
+        let grown: Vec<u64> = Vec { items: std.buf.filled<u64>(next_cap, 0u64) }
+        for i in 0u64..index.len() {
+            let entry: u64 = index[i]
+            if entry != 0u64 {
+                let s: u64 = overlay_probe(grown.view_of(), body, overlay_key(body, entry - 1u64))
+                grown[s] = entry
+            }
+        }
+        index = grown
+    }
+    let slot: u64 = overlay_probe(index.view_of(), body, key)
+    if index[slot] == 0u64 { used = used + 1u64 }
+    index[slot] = op_at + 1u64
+}
+
+pub fn WriteTx.new(move db: KvDb) -> WriteTx {
+    WriteTx { db, batch: WriteBatch.new(), index: Vec.new<u64>(), index_used: 0u64 }
+}
+
+/// Starts a linear write transaction owning `db` until `commit` or `rollback`.
+pub fn KvDb.begin(move db: KvDb) -> WriteTx { WriteTx.new(move db) }
+
+/// Number of staged operations in `tx`.
+pub fn WriteTx.op_count(tx: WriteTx) -> u32 { tx.batch.len() }
+
+/// Read-your-writes lookup: inspects staged ops in `O(1)`, falling back to `db.get`.
+pub fn WriteTx.get(mut tx: WriteTx, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    if tx.index.len() > 0u64 {
+        let found: Option<Option<Vec<u8>>> = {
+            let body: [u8] = tx.batch.view_of()
+            let entry: u64 = tx.index[overlay_probe(tx.index.view_of(), body, key)]
+            if entry == 0u64 {
+                Option<Option<Vec<u8>>>.None
+            } else {
+                let at: u64 = entry - 1u64
+                if body[at] == value_kind_to_byte(ValueKind.Put) {
+                    let klen: u64 = std.bytes.load_u32_le(body, at + 1u64).to_u64()
+                    let vlen: u64 = std.bytes.load_u32_le(body, at + 5u64).to_u64()
+                    let voff: u64 = at + WAL_OP_HDR_LEN + klen
+                    Option<Option<Vec<u8>>>.Some { value: Option<Vec<u8>>.Some { value: owned_vec(body[voff..voff + vlen]) } }
+                } else {
+                    Option<Option<Vec<u8>>>.Some { value: Option<Vec<u8>>.None }
+                }
+            }
+        }
+        if found is .Some(value) { return value }
+    }
+    tx.db.get(key)?
+}
+
+/// Stages an upsert and makes it immediately visible to `tx.get`.
+pub fn WriteTx.put(mut tx: WriteTx, key: [u8], val: [u8]) fails { Error } {
+    if key.len > MAX_KEY_LEN { fail Error.KeyTooLarge }
+    if val.len > MAX_VAL_LEN { fail Error.InvalidOption }
+    if tx.batch.len() == 0xffff_ffffu32 { fail Error.Exhausted }
+    let op_at: u64 = tx.batch.byte_len()
+    WriteBatch.put(mut tx.batch, key, val)
+    overlay_set(mut tx.index, mut tx.index_used, tx.batch.view_of(), key, op_at)
+}
+
+/// Stages a delete and makes it immediately visible to `tx.get`.
+pub fn WriteTx.delete(mut tx: WriteTx, key: [u8]) fails { Error } {
+    if key.len > MAX_KEY_LEN { fail Error.KeyTooLarge }
+    if tx.batch.len() == 0xffff_ffffu32 { fail Error.Exhausted }
+    let op_at: u64 = tx.batch.byte_len()
+    WriteBatch.delete(mut tx.batch, key)
+    overlay_set(mut tx.index, mut tx.index_used, tx.batch.view_of(), key, op_at)
+}
+
+/// Discards all staged writes and returns `db` untouched.
+pub fn WriteTx.rollback(move tx: WriteTx) -> KvDb {
+    match tx { WriteTx { db, .. } => db }
+}
+
+/// Atomically commits all staged writes in one WAL frame and returns `db` in `TxOutcome`.
+/// On commit error, `TxOutcome.Failed` carries `Error.Io` when WAL rollback succeeded and
+/// `Error.CommitUnknown` when rollback truncation or its `Stable` sync failed (reopen to reconcile).
+pub fn WriteTx.commit(move tx: WriteTx) -> TxOutcome needs { std.sys.Fs } {
+    match tx {
+        WriteTx { db, batch, .. } => {
+            let store: KvDb = db
+            let res: Option<Error> = try {
+                store.write_batch(batch)?
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            match res {
+                .None => TxOutcome.Committed { db: store }
+                .Some(fault) => TxOutcome.Failed { db: store, fault }
+            }
+        }
+    }
+}
+
+/// Runs `body` inside a linear `WriteTx`, committing on `Ok` or rolling back on `Err`.
+pub fn KvDb.write_tx(move db: KvDb, body: (mut WriteTx) -> Result<(), Error>) -> TxOutcome needs { std.sys.Fs } {
+    let tx: WriteTx = WriteTx.new(move db)
+    match body(mut tx) {
+        .Ok(_) => tx.commit()
+        .Err(fault) => TxOutcome.RolledBack { db: tx.rollback(), fault }
+    }
+}
+
+/// Runs `body` on a fresh `WriteTx` and commits it on `Ok`, handing `db` back to the caller: `db` is
+/// borrowed, so a caller keeps owning it and can `defer KvDb.close_quiet(move db)`. `body` reports
+/// its work as a `std.Result<(), Error>` because a linear `WriteTx` cannot be observed failing,
+/// and a value returned from the callback would borrow the transaction it must then commit;
+/// a body error rolls back, and a commit error hands back the poisoned `db` (failing with
+/// `Error.Io` on confirmed rollback or `Error.CommitUnknown` when rollback truncation or its
+/// `Stable` sync failed). Either way `db` is restored before this function fails, so the caller's
+/// own cleanup always has a database.
+pub fn KvDb.with_tx(mut db: KvDb, body: |mut WriteTx| -> Result<(), Error>) -> () needs { std.sys.Fs } fails { Error } {
+    let tx: WriteTx = WriteTx.new(move db)
+    let ran: Result<(), Error> = body(mut tx)
+    match ran {
+        .Err(error) => {
+            db = tx.rollback()
+            fail error
+        }
+        .Ok(_) => {
+            match tx.commit() {
+                TxOutcome.Committed { db: back } => { db = back }
+                TxOutcome.RolledBack { db: back, fault } => { db = back; fail fault }
+                TxOutcome.Failed { db: back, fault } => { db = back; fail fault }
+            }
+        }
+    }
+}

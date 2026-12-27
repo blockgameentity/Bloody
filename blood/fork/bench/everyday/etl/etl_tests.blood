@@ -1,0 +1,259 @@
+/// Offline unit tests for `bench/everyday/etl` using MemFs, open_memory, Client.Stub, and virtual clock.
+namespace bench.everyday.etl
+
+priv struct ClockState {
+    priv now_ns: u64,
+    priv sleeps: Vec<u64>,
+}
+
+priv shareable service TestClockCtl {
+    fn now() -> u64;
+    fn record_sleep(ns: u64);
+    fn sleeps() -> Vec<u64>;
+}
+
+priv fn clock_store_new(start_ns: u64) -> std.sync.Shared<std.sync.Mutex<ClockState>> {
+    std.sync.Shared.new_mutex<ClockState>(ClockState { now_ns: start_ns, sleeps: [] })
+}
+
+priv layer TestClockCtlMem(start_ns: u64): TestClockCtl {
+    let state: std.sync.Shared<std.sync.Mutex<ClockState>> = clock_store_new(start_ns)
+
+    fn now() -> u64 {
+        state.with_mutex(|mut st: ClockState| -> u64 { st.now_ns })
+    }
+
+    fn record_sleep(ns: u64) {
+        state.with_mutex(|mut st: ClockState| {
+            st.sleeps.push(ns)
+            st.now_ns += ns
+        })
+    }
+
+    fn sleeps() -> Vec<u64> {
+        state.with_mutex(|mut st: ClockState| -> Vec<u64> { st.sleeps.clone() })
+    }
+}
+
+priv layer TestClock: std.sys.Clock needs { TestClockCtl } {
+    fn now() -> u64 { TestClockCtl.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: TestClockCtl.now().to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        if d.ns > 0 { TestClockCtl.record_sleep(d.ns.to_u64()) }
+    }
+}
+
+priv struct SeqState {
+    priv replies: Vec<http.StubReply>,
+    priv cursor: u64,
+}
+
+priv shareable service SeqCtl {
+    fn push(reply: http.StubReply);
+    fn next() -> Option<http.StubReply>;
+}
+
+priv fn clone_reply(r: http.StubReply) -> http.StubReply {
+    match r {
+        .Ok { status, headers, body } => .Ok { status, headers: headers.clone(), body: body.clone() },
+        .Err { kind } => .Err { kind: kind.clone() },
+        .BodyErr { status, headers, prefix, kind } => .BodyErr { status, headers: headers.clone(), prefix: prefix.clone(), kind: kind.clone() },
+    }
+}
+
+priv fn seq_store_new() -> std.sync.Shared<std.sync.Mutex<SeqState>> {
+    std.sync.Shared.new_mutex<SeqState>(SeqState { replies: [], cursor: 0 })
+}
+
+priv layer SeqCtlMem: SeqCtl {
+    let state: std.sync.Shared<std.sync.Mutex<SeqState>> = seq_store_new()
+
+    fn push(reply: http.StubReply) {
+        state.with_mutex(|mut st: SeqState| { st.replies.push(clone_reply(reply)) })
+    }
+
+    fn next() -> Option<http.StubReply> {
+        let out: Option<http.StubReply> = .None
+        state.with_mutex(|mut st: SeqState| {
+            if st.cursor < st.replies.len() {
+                let idx: u64 = st.cursor
+                st.cursor += 1
+                out = .Some(clone_reply(st.replies[idx]))
+            }
+        })
+        out
+    }
+}
+
+priv layer SeqClient: http.Client needs { http.Client, http.ClientStubCtrl, SeqCtl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if SeqCtl.next() is .Some(reply) {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.set_default_reply(.Some(reply))
+        }
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            if SeqCtl.next() is .Some(reply) {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.set_default_reply(.Some(reply))
+            }
+            let res: Result<http.ClientResponse, http.ClientError> = try {
+                .Ok(http.Client.execute(req)?)
+            } catch {
+                err => .Err(err)
+            }
+            out.push(res)
+        }
+        out
+    }
+}
+
+priv fn json_reply(status: u16, body: str) -> http.StubReply {
+    http.StubReply.Ok { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) }
+}
+
+test "fetches paginated API with bearer token and retries 429 honoring Retry-After" {
+    provide { TestClockCtlMem(1_000_000_000), TestClock, http.Client.Stub(http.ClientStubConfig.empty()), SeqCtlMem } {
+        provide { SeqClient } {
+            let h429: http.ClientHeaders = http.ClientHeaders.new()
+            h429.set("Retry-After", "2")?
+            SeqCtl.push(http.StubReply.Ok { status: 429, headers: h429, body: [] })
+            SeqCtl.push(json_reply(200, r#"{"data":[{"id":1,"email":"Alice@Example.com","plan":"PRO","created_at":"2026-01-01T00:00:00Z"}],"next_cursor":"a/b+c&d=1"}"#))
+            SeqCtl.push(json_reply(200, r#"{"data":[{"id":2,"email":"bob@example.com","plan":"free","created_at":"2026-01-02T00:00:00Z"}],"next_cursor":null}"#))
+
+            let (users, pages) = fetch_paginated("https://api.example.test/", "secret-tok", 3)?
+            assert pages == 2
+            assert users.len() == 2
+            assert users[0].email == "Alice@Example.com"
+            assert users[1].id == 2
+        }
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3
+        assert reqs[0].url == "https://api.example.test/users?limit=100"
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer secret-tok")
+        assert reqs[2].url == "https://api.example.test/users?limit=100&cursor=a%2Fb%2Bc%26d%3D1"
+        assert http.ClientStubCtrl.open_body_count() == 0
+        let sleeps: Vec<u64> = TestClockCtl.sleeps()
+        assert sleeps.len() == 1
+        assert sleeps[0] == 2_000_000_000
+    }
+}
+
+test "streams CSV across tiny chunks including unterminated final row and reports row and line on error" {
+    let good: str = "email,spend_cents,last_seen,segment\n  ALICE@example.com , 4200 , 2026-05-01T12:00:00Z,\"  Enterprise  \"\nbob@example.com,0,2026-05-02T00:00:00Z,smb"
+    let rows: Vec<CsvAccount> = parse_accounts_csv_bytes(good, 7)?
+    assert rows.len() == 2
+    assert rows[0].email == "alice@example.com"
+    assert rows[0].spend_cents == 4200
+    assert rows[0].segment == "enterprise"
+    assert rows[1].email == "bob@example.com"
+
+    let bad: str = "email,spend_cents,last_seen,segment\nalice@example.com,100,2026-05-01T00:00:00Z,pro\nnot-an-email,50,2026-05-01T00:00:00Z,smb\n"
+    let err: Option<EtlError> = try {
+        let _ = parse_accounts_csv_bytes(bad, 11)?
+        .None
+    } catch { e => .Some(e) }
+    assert err is .Some(.CsvRow { row: 3, line: 3, .. })
+
+    let bad_ts: str = "email,spend_cents,last_seen,segment\nalice@example.com,100,nope,pro\n"
+    let err_ts: Option<EtlError> = try {
+        let _ = parse_accounts_csv_bytes(bad_ts, 64)?
+        .None
+    } catch { e => .Some(e) }
+    assert err_ts is .Some(.CsvRow { row: 2, line: 2, .. })
+
+    let max_ok: str = "email,spend_cents,last_seen,segment\na@example.com,9223372036854775807,2026-05-01T00:00:00Z,pro\n"
+    let max_rows: Vec<CsvAccount> = parse_accounts_csv_bytes(max_ok, 64)?
+    assert max_rows.len() == 1 && max_rows[0].spend_cents == 9_223_372_036_854_775_807
+
+    let over_max: str = "email,spend_cents,last_seen,segment\na@example.com,9223372036854775808,2026-05-01T00:00:00Z,pro\n"
+    let err_over: Option<EtlError> = try {
+        let _ = parse_accounts_csv_bytes(over_max, 64)?
+        .None
+    } catch { e => .Some(e) }
+    assert err_over is .Some(.CsvRow { row: 2, line: 2, .. })
+}
+
+test "joins and dedupes API users and CSV accounts with Map and sorts output by email" {
+    let api: Vec<ApiUser> = [
+        ApiUser { id: 0, email: "zero@example.com", plan: "free", created_at: "2026-01-01T00:00:00Z" },
+        ApiUser { id: 1, email: " Bob@Example.com ", plan: "TEAM", created_at: "2026-01-01T00:00:00Z" },
+        ApiUser { id: 2, email: "bob@example.com", plan: "IGNORED_DUP", created_at: "2026-01-02T00:00:00Z" },
+        ApiUser { id: 3, email: "alice@example.com", plan: "pro", created_at: "2026-01-03T00:00:00Z" },
+        ApiUser { id: 4, email: "only-api@example.com", plan: "pro", created_at: "2026-01-04T00:00:00Z" },
+    ]
+    let accounts: Vec<CsvAccount> = [
+        CsvAccount { email: "bob@example.com", spend_cents: 500, last_seen: "2026-05-01T00:00:00Z", segment: "mid" },
+        CsvAccount { email: "bob@example.com", spend_cents: 999, last_seen: "2026-05-02T00:00:00Z", segment: "dup" },
+        CsvAccount { email: "alice@example.com", spend_cents: 1200, last_seen: "2026-05-03T00:00:00Z", segment: "ent" },
+        CsvAccount { email: "only-csv@example.com", spend_cents: 100, last_seen: "2026-05-04T00:00:00Z", segment: "smb" },
+    ]
+    let (joined, unique_api, unique_csv) = join_and_dedupe(api, accounts)
+    assert unique_api == 3
+    assert unique_csv == 3
+    assert joined.len() == 2
+    assert joined[0].email == "alice@example.com" && joined[0].plan == "pro"
+    assert joined[1].email == "bob@example.com" && joined[1].plan == "team" && joined[1].spend_cents == 500
+}
+
+test "persists rows in one transaction and rolls back on duplicate primary key" {
+    provide { std.sys.MemFs } {
+        let db: bsqlite.Database = bsqlite.Database.open_memory([], .Exclusive)?
+        defer bsqlite.Database.close(move db)
+        let bad_batch: Vec<JoinedRow> = [
+            JoinedRow { email: "a@example.com", plan: "pro", spend_cents: 10, last_seen: "2026-01-01T00:00:00Z", segment: "s" },
+            JoinedRow { email: "a@example.com", plan: "dup", spend_cents: 20, last_seen: "2026-01-01T00:00:00Z", segment: "s" },
+        ]
+        let err: Option<EtlError> = try {
+            let _ = persist_rows(mut db, bad_batch)?
+            .None
+        } catch { e => .Some(e) }
+        assert err is .Some(.Store { .. })
+        assert !db.is_in_transaction()
+        let rs: bsqlite.RowSet = db.query("SELECT count(*) FROM accounts")?
+        assert rs.cell(0, 0) is .Some(v) && v.as_i64() == .Some(0)
+    }
+}
+
+test "runs ETL end to end against MemFs and in-memory SQLite" {
+    provide { std.sys.MemFs, TestClockCtlMem(0), TestClock, http.Client.Stub(http.ClientStubConfig.empty()), SeqCtlMem } {
+        std.sys.Fs.write("/accounts.csv", std.bytes.of_str("email,spend_cents,last_seen,segment\nalice@example.com,2500,2026-06-01T00:00:00Z,\"east,us\"\n"))?
+        let db: bsqlite.Database = bsqlite.Database.open_memory([], .Exclusive)?
+        defer bsqlite.Database.close(move db)
+        let cfg: EtlConfig = EtlConfig {
+            base_url: "https://api.example.test",
+            token: "tok",
+            csv_path: "/accounts.csv",
+            db_path: ":memory:",
+            out_csv: "/out.csv",
+            out_json: "/summary.json",
+            chunk_bytes: 16,
+            max_retries: 1,
+        }
+        provide { SeqClient } {
+            SeqCtl.push(json_reply(200, r#"{"data":[{"id":7,"email":"alice@example.com","plan":"Pro","created_at":"2026-01-01T00:00:00Z"}]}"#))
+            let report: EtlReport = run_etl_with_db(cfg, mut db)?
+            assert report.summary.joined == 1
+            assert report.summary.inserted == 1
+            assert report.markdown.contains("| alice@example.com | pro | 2500 | east,us |")
+        }
+        let out_csv: str = std.sys.Fs.read_text("/out.csv")?
+        assert out_csv.contains(r#""east,us""#)
+        let out_json: str = std.sys.Fs.read_text("/summary.json")?
+        assert out_json.contains(r#""inserted":1"#)
+        let rows: bsqlite.RowSet = db.query("SELECT email, plan, spend_cents FROM accounts")?
+        assert rows.len() == 1
+        assert rows.cell(0, 0) is .Some(v) && v.as_str() == .Some("alice@example.com")
+    }
+}

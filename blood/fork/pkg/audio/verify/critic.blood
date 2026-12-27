@@ -1,0 +1,289 @@
+/// Silent critic: loop metrics an agent reads without ears, built on the QA meters in `verify/qa.blood`.
+/// - `sub_spread_db`: max minus min of the per-bar 20–50 Hz level (a sub that drops out or swells)
+/// - `bar_env_corr`: Pearson correlation of the 24-band spectral envelope with itself one bar later
+///   (`~1` for a loop that repeats each bar, `~0` for one that never does)
+/// - `sharp_transients`: attacks whose 1 ms level jumps more than 15 dB over the preceding 10 ms
+/// - `attack_loss_db`: how much of a hit's first-20 ms attack a processed copy lost against its body
+namespace audio
+
+priv const CRITIC_ENV_N: u64 = 2048
+priv const CRITIC_ENV_HOP: u64 = 1024
+priv const CRITIC_BANDS: u64 = 24
+priv const CRITIC_BAND_LO_HZ: f64 = 40.0
+priv const CRITIC_BAND_HI_HZ: f64 = 16000.0
+/// An envelope moving less than 0.5 dB RMS is static: two static bars repeat (`bar_env_corr == 1`) when
+/// their spectra also match within 0.5 dB RMS, and do not (`0`) when they differ.
+priv const CRITIC_STATIC_VAR_DB2: f64 = 0.25
+priv const CRITIC_JUMP_DB: f32 = 15.0
+priv const CRITIC_HISTORY_MS: u64 = 10
+priv const CRITIC_REFRACTORY_MS: u64 = 50
+priv const CRITIC_GATE_DBFS: f32 = -60.0
+priv const CRITIC_ATTACK_MS: u64 = 20
+priv const CRITIC_BODY_MS: u64 = 200
+
+@derive(Copy, Show, Eq, std.Json)
+pub struct CriticReport {
+    /// Whole bars measured.
+    bars: u64
+    /// `NaN` for a buffer with a non-finite sample.
+    sub_spread_db: f32
+    /// `.None` with fewer than two bars and a frame to compare, or a non-finite sample.
+    bar_env_corr: Option<f32>
+    sharp_transients: u64
+}
+
+/// Mean 20–50 Hz power of mid `(L + R) / 2` over `[from, to)`: 8192-point Hann Welch windows at
+/// 50% hop, or one zero-padded window with a centered Hann over the available span normalized by
+/// its actual window energy when shorter than one (matching `verify/qa.blood`).
+priv fn critic_sub_power(buf: Buffer, from: u64, to: u64, win: [f32], plan: FftPlan, mut re: Vec<f32>, mut im: Vec<f32>) -> f64 {
+    if to <= from { return 0.0 }
+    let sr = if buf.sample_rate == 0u32 { SR } else { buf.sample_rate }
+    let bin_hz = sr.to_f64() / QA_FFT_N.to_f64()
+    let len = to - from
+    let short = len < QA_FFT_N
+    let width = if short { len } else { QA_FFT_N }
+    let psd_scale = 2.0 / (QA_FFT_N.to_f64() * QA_FFT_N.to_f64() * 0.375)
+    let e: f64 = 0.0
+    let n_win: u64 = 0
+    let start = from
+    while n_win == 0 || start + QA_FFT_N <= to {
+        let win_power: f64 = 0.0
+        for i in 0..width {
+            let fi = start + i
+            let w = if short {
+                let cw = 0.5 - 0.5 * fast_sin01(wrap01((i.to_f32() + 0.5) / width.to_f32() + 0.25))
+                win_power += cw.to_f64() * cw.to_f64()
+                cw
+            } else {
+                win[i]
+            }
+            re[i] = 0.5 * (buf.samples[fi * 2] + buf.samples[fi * 2 + 1]) * w
+            im[i] = 0.0
+        }
+        for i in width..QA_FFT_N { re[i] = 0.0; im[i] = 0.0 }
+        let scale = if short { 2.0 / (QA_FFT_N.to_f64() * win_power) } else { psd_scale }
+        fft_plan_forward(plan, mut re, mut im)
+        for b in 1..QA_FFT_HALF {
+            let hz = b.to_f64() * bin_hz
+            if hz >= 20.0 && hz < 50.0 {
+                e += (re[b].to_f64() * re[b].to_f64() + im[b].to_f64() * im[b].to_f64()) * scale
+            }
+        }
+        n_win += 1
+        start += QA_FFT_HALF
+    }
+    e / n_win.to_f64()
+}
+
+/// Spread (max - min, dB) of the 20–50 Hz level across the first `bars` bars of `bar_frames`.
+priv fn critic_sub_spread_db(buf: Buffer, bar_frames: u64, bars: u64) -> f32 {
+    if bars < 2 { return 0.0 }
+    let win = hann_window(QA_FFT_N)
+    let plan = fft_plan_new(QA_FFT_N)
+    let re: Vec<f32> = Vec.filled(QA_FFT_N, 0.0)
+    let im: Vec<f32> = Vec.filled(QA_FFT_N, 0.0)
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    for b in 0..bars {
+        let p = critic_sub_power(buf, b * bar_frames, (b + 1) * bar_frames, win.view_of(), plan, mut re, mut im)
+        let db = lin_to_db(std.f64.sqrt(p))
+        if b == 0 || db < lo { lo = db }
+        if b == 0 || db > hi { hi = db }
+    }
+    hi - lo
+}
+
+/// Precomputes the `[lo, hi)` FFT bin ranges for the 24 log-spaced envelope bands (40 Hz–16 kHz).
+priv fn critic_band_bins(sr: u32) -> (Vec<u64>, Vec<u64>) {
+    let bin_hz = sr.to_f64() / CRITIC_ENV_N.to_f64()
+    let span = CRITIC_BAND_HI_HZ / CRITIC_BAND_LO_HZ
+    let lo_bins: Vec<u64> = Vec.with_capacity(CRITIC_BANDS)
+    let hi_bins: Vec<u64> = Vec.with_capacity(CRITIC_BANDS)
+    for band in 0..CRITIC_BANDS {
+        let lo_hz = CRITIC_BAND_LO_HZ * std.f64.pow(span, band.to_f64() / CRITIC_BANDS.to_f64())
+        let hi_hz = CRITIC_BAND_LO_HZ * std.f64.pow(span, (band + 1).to_f64() / CRITIC_BANDS.to_f64())
+        let lo_b = std.num.max(1u64, std.f64.floor(lo_hz / bin_hz).to_u64())
+        let hi_b = std.num.min(CRITIC_ENV_N / 2, std.num.max(lo_b + 1, std.f64.ceil(hi_hz / bin_hz).to_u64()))
+        lo_bins.push(lo_b)
+        hi_bins.push(hi_b)
+    }
+    (lo_bins, hi_bins)
+}
+
+/// Writes the 24 log-spaced band levels (dB, 40 Hz–16 kHz) of the mid frame at `start` into `out[at..]`.
+priv fn critic_band_env(buf: Buffer, start: u64, win: [f32], plan: FftPlan, lo_bins: [u64], hi_bins: [u64], mut re: Vec<f32>, mut im: Vec<f32>, mut out: Vec<f32>, at: u64) {
+    for i in 0..CRITIC_ENV_N {
+        let fi = start + i
+        re[i] = 0.5 * (buf.samples[fi * 2] + buf.samples[fi * 2 + 1]) * win[i]
+        im[i] = 0.0
+    }
+    fft_plan_forward(plan, mut re, mut im)
+    for band in 0..CRITIC_BANDS {
+        let p: f64 = 0.0
+        for k in lo_bins[band]..hi_bins[band] {
+            p += re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()
+        }
+        out[at + band] = (10.0 * std.f64.log10(p + 1.0e-12)).to_f32()
+    }
+}
+
+/// Pearson correlation of the band envelope at frame `s` with the one at `s + bar_frames`, each band's
+/// time mean removed so only movement counts. `.None` below two whole bars or two envelope frames.
+priv fn critic_bar_env_corr(buf: Buffer, bar_frames: u64) -> Option<f32> {
+    let frames = buf.frames()
+    if bar_frames == 0 || frames / bar_frames < 2 || frames - bar_frames < CRITIC_ENV_N { return .None }
+    let pairs = (frames - bar_frames - CRITIC_ENV_N) / CRITIC_ENV_HOP + 1
+    if pairs < 2 { return .None }
+    let sr = if buf.sample_rate == 0u32 { SR } else { buf.sample_rate }
+    let win = hann_window(CRITIC_ENV_N)
+    let plan = fft_plan_new(CRITIC_ENV_N)
+    let (lo_bins, hi_bins) = critic_band_bins(sr)
+    let re: Vec<f32> = Vec.filled(CRITIC_ENV_N, 0.0)
+    let im: Vec<f32> = Vec.filled(CRITIC_ENV_N, 0.0)
+    let env_a: Vec<f32> = Vec.filled(pairs * CRITIC_BANDS, 0.0)
+    let env_b: Vec<f32> = Vec.filled(pairs * CRITIC_BANDS, 0.0)
+    for p in 0..pairs {
+        let s = p * CRITIC_ENV_HOP
+        critic_band_env(buf, s, win.view_of(), plan, lo_bins.view_of(), hi_bins.view_of(), mut re, mut im, mut env_a, p * CRITIC_BANDS)
+        critic_band_env(buf, s + bar_frames, win.view_of(), plan, lo_bins.view_of(), hi_bins.view_of(), mut re, mut im, mut env_b, p * CRITIC_BANDS)
+    }
+    let cov: f64 = 0.0
+    let var_a: f64 = 0.0
+    let var_b: f64 = 0.0
+    let diff_sq: f64 = 0.0
+    for band in 0..CRITIC_BANDS {
+        let mean_a: f64 = 0.0
+        let mean_b: f64 = 0.0
+        for p in 0..pairs {
+            mean_a += env_a[p * CRITIC_BANDS + band].to_f64()
+            mean_b += env_b[p * CRITIC_BANDS + band].to_f64()
+        }
+        mean_a = mean_a / pairs.to_f64()
+        mean_b = mean_b / pairs.to_f64()
+        for p in 0..pairs {
+            let da = env_a[p * CRITIC_BANDS + band].to_f64() - mean_a
+            let db = env_b[p * CRITIC_BANDS + band].to_f64() - mean_b
+            cov += da * db
+            var_a += da * da
+            var_b += db * db
+            let d = env_a[p * CRITIC_BANDS + band].to_f64() - env_b[p * CRITIC_BANDS + band].to_f64()
+            diff_sq += d * d
+        }
+    }
+    let count = (pairs * CRITIC_BANDS).to_f64()
+    if var_a / count < CRITIC_STATIC_VAR_DB2 && var_b / count < CRITIC_STATIC_VAR_DB2 {
+        return .Some(if diff_sq / count < CRITIC_STATIC_VAR_DB2 { 1.0 } else { 0.0 })
+    }
+    let denom = std.f64.sqrt(var_a * var_b)
+    if denom <= 1.0e-12 { return .Some(0.0) }
+    .Some(clamp_f64(cov / denom, -1.0, 1.0).to_f32())
+}
+
+/// Counts attacks whose 1 ms RMS rises more than 15 dB over the mean power of the preceding 10 ms,
+/// above -60 dBFS, at least 50 ms apart. The history wraps, so a hit on frame 0 of a loop counts.
+/// `0` for a buffer with a non-finite sample.
+pub fn Buffer.sharp_transients(buf: Buffer) -> u64 {
+    let frames = buf.frames()
+    if frames == 0 || !buf.all_finite() { return 0 }
+    let sr = if buf.sample_rate == 0u32 { SR } else { buf.sample_rate }
+    let block = std.num.max(1u64, sr.to_u64() / 1000)
+    let blocks = frames / block
+    if blocks <= CRITIC_HISTORY_MS { return 0 }
+    let power: Vec<f64> = Vec.filled(blocks, 0.0)
+    for b in 0..blocks {
+        let sum: f64 = 0.0
+        for fi in (b * block)..((b + 1) * block) {
+            let l = buf.samples[fi * 2].to_f64()
+            let r = buf.samples[fi * 2 + 1].to_f64()
+            sum += 0.5 * (l * l + r * r)
+        }
+        power[b] = sum / block.to_f64()
+    }
+    let count: u64 = 0
+    let quiet_until: u64 = 0
+    let first_hit: Option<u64> = .None
+    for b in 0..blocks {
+        if first_hit is .Some(f) && b + CRITIC_REFRACTORY_MS > blocks + f { break }
+        if b < quiet_until { continue }
+        let hist: f64 = 0.0
+        for k in 1..(CRITIC_HISTORY_MS + 1) {
+            let idx: u64 = if b >= k { b - k } else { blocks + b - k }
+            hist += power[idx]
+        }
+        let level = lin_to_db(std.f64.sqrt(power[b]))
+        let before = lin_to_db(std.f64.sqrt(hist / CRITIC_HISTORY_MS.to_f64()))
+        if level > CRITIC_GATE_DBFS && level - before > CRITIC_JUMP_DB {
+            if first_hit is .None { first_hit = .Some(b) }
+            count += 1
+            quiet_until = b + CRITIC_REFRACTORY_MS
+        }
+    }
+    count
+}
+
+/// Mean mid power `(L^2 + R^2) / 2` over frames `[from, to)`.
+priv fn critic_power(buf: Buffer, from: u64, to: u64) -> f64 {
+    let sum: f64 = 0.0
+    for fi in from..to {
+        let l = buf.samples[fi * 2].to_f64()
+        let r = buf.samples[fi * 2 + 1].to_f64()
+        sum += 0.5 * (l * l + r * r)
+    }
+    sum / (to - from).to_f64()
+}
+
+/// Level of the first 20 ms after the loudest transient's onset over the following 20–200 ms body, in
+/// dB. Gain-invariant. `.None` for a silent or non-finite hit (no [[Buffer.sync_frame]]) or one with
+/// no body after its attack.
+pub fn Buffer.attack_contrast_db(hit: Buffer) -> Option<f32> {
+    let onset = hit.sync_frame(SyncAnchor.Onset)?
+    let sr = if hit.sample_rate == 0u32 { SR } else { hit.sample_rate }
+    let ms = sr.to_u64() / 1000
+    let attack_end = onset + CRITIC_ATTACK_MS * ms
+    let body_end = std.num.min(hit.frames(), onset + CRITIC_BODY_MS * ms)
+    if attack_end >= body_end { return .None }
+    let attack = critic_power(hit, onset, attack_end)
+    let body = critic_power(hit, attack_end, body_end)
+    if !(body > 1.0e-12) { return .None }
+    .Some((10.0 * std.f64.log10(attack / body)).to_f32())
+}
+
+/// Attack contrast `dry` keeps and `wet` (the same hit after saturation, clipping or limiting) lost,
+/// in dB: `0` when processing left the attack alone, positive when it flattened it.
+pub fn attack_loss_db(dry: Buffer, wet: Buffer) -> Option<f32> {
+    .Some(dry.attack_contrast_db()? - wet.attack_contrast_db()?)
+}
+
+/// Measures the silent-critic loop metrics over whole bars of `bar_frames`. A non-finite sample leaves
+/// every metric unmeasured (`NaN`, `.None`, `0`).
+pub fn analyze_critic(buf: Buffer, bar_frames: u64) -> CriticReport {
+    let bars = if bar_frames == 0 { 0 } else { buf.frames() / bar_frames }
+    if !buf.all_finite() {
+        return CriticReport { bars, sub_spread_db: std.f32.from_bits(0x7FC0_0000), bar_env_corr: .None, sharp_transients: 0 }
+    }
+    CriticReport {
+        bars
+        sub_spread_db: critic_sub_spread_db(buf, bar_frames, bars)
+        bar_env_corr: critic_bar_env_corr(buf, bar_frames)
+        sharp_transients: buf.sharp_transients()
+    }
+}
+
+@derive(std.Json)
+priv struct CriticReportJson {
+    priv bars: u64
+    @std.Json(raw: true) sub_spread_db: str
+    @std.Json(raw: true) bar_env_corr: str
+    priv sharp_transients: u64
+}
+
+/// Formats `rep` as JSON with the QA report's number rules (`null` for missing or non-finite values).
+pub fn CriticReport.to_json(rep: CriticReport) -> str {
+    let wire = CriticReportJson {
+        bars: rep.bars
+        sub_spread_db: json_num(rep.sub_spread_db, 2)
+        bar_env_corr: if rep.bar_env_corr is .Some(c) { json_num(c, 4) } else { "null" }
+        sharp_transients: rep.sharp_transients
+    }
+    std.json.encode_pretty(wire)
+}

@@ -1,0 +1,126 @@
+/// Every compiler invocation sees the same disposable checkout and store.
+namespace blood_suggest;
+
+priv struct Project { priv driver: str, priv dir: str, priv file: str, priv db: str }
+
+pub fn target(path: str) -> str fails { Problem } {
+    let file = std.path.normalize(path)
+    if !file.ends_with(".blood") || file.starts_with("-") || std.path.is_abs(file) ||
+       std.path.has_win_prefix(file) || file.starts_with("../") || file.contains("\\") {
+        fail Problem { message: "pass a .blood file relative to the current directory" }
+    }
+    file
+}
+
+/// Like `blood check`, prefer the enclosing workspace to a member's package.
+/// Otherwise tests in sibling packages disappear from the candidate's callers.
+pub fn project_root(start: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let dir = start.clone()
+    let package: Option<str> = .None
+    loop {
+        if std.sys.Fs.exists(std.path.join(dir, "workspace.blood"))? { return dir }
+        if package is .None && std.sys.Fs.exists(std.path.join(dir, "package.blood"))? {
+            package = .Some(dir.clone())
+        }
+        dir = std.path.parent(dir) ?? break
+    }
+    package ?? fail Problem { message: "no enclosing Blood workspace or package" }
+}
+
+/// A relative argument can descend into a different project. Discover it from the file,
+/// then use its project-relative path for the compiler and diagnostic byte span.
+pub fn project_file(cwd: str, path: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let original = std.path.join(cwd, target(path)?)
+    if std.path.resolve(original)? != original {
+        fail Problem { message: "cannot follow a link to $original" }
+    }
+    let root = project_root(std.path.parent(original) ?? cwd)?
+    (root, target(std.path.relative(root, original))?)
+}
+
+/// Include uncommitted files and test fixtures. A link could point back into the original tree.
+pub fn snapshot(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    std.sys.Fs.create_dir(dst)?
+    for e in std.sys.Fs.list(src)? {
+        if e.name == ".git" || e.name == ".blood" { continue }
+        let from_path = std.path.join(src, e.name)
+        let to = std.path.join(dst, e.name)
+        match e.kind {
+            .Dir => snapshot(from_path, to)?,
+            .File => { let _ = std.sys.Fs.copy_file(from_path, to)? },
+            _ => fail Problem { message: "cannot copy a link or special file: $from_path" },
+        }
+    }
+}
+
+priv fn command(p: Project) -> std.sys.Command {
+    let cmd = std.sys.command(p.driver)
+    std.sys.in_dir(mut cmd, p.dir)
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, p.db)
+    std.sys.arg(mut cmd, "--json")
+    cmd
+}
+
+priv fn check_file(p: Project) -> Check needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let cmd = command(p)
+    std.sys.arg(mut cmd, "check")
+    std.sys.arg(mut cmd, p.file)
+    let out = std.sys.Process.run_status(cmd)?
+    let c = std.json.decode<Check>(out.stdout) ?? fail Problem { message: "expected a JSON check verdict for ${p.file}: ${out.stderr}" }
+    if c.ok && c.checked > 0 && c.failed == 0 && c.root_count == 0 && c.diagnostics.len() == 0 && out.status is .Code { code: 0u8 } { return c }
+    if !c.ok && c.failed > 0 && c.root_count > 0 && c.diagnostics.len() > 0 && out.status is .Code { code: 1u8 } { return c }
+    fail Problem { message: "inconsistent check verdict for ${p.file}" }
+}
+
+priv fn evaluate(p: Project, symbol: str) -> Evidence needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let result = check_file(p)?
+    if !result.ok { return .Rejected { code: result.diagnostics[0].code.clone() } }
+    let cmd = command(p)
+    std.sys.arg(mut cmd, "test")
+    std.sys.arg(mut cmd, "--all-reaching")
+    std.sys.arg(mut cmd, symbol)
+    let out = std.sys.Process.run_status(cmd)?
+    test_evidence(out.status, out.stdout, symbol)?
+}
+
+@derive(std.Json)
+pub struct Report {
+    symbol: str,
+    span: HoleSpan,
+    attempts: Vec<Attempt>,
+    decision: Decision,
+}
+
+pub fn suggest(binary: str, path: str) -> Report
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Problem }
+{
+    let (root, file) = project_file(std.path.resolve(".")?, path)?
+    let original = std.path.join(root, file)
+    let exe = std.sys.which(binary, .BinaryOnly) ?? fail Problem { message: "cannot find compiler: $binary" }
+    let driver = std.path.resolve(exe)?
+    let tmp = std.r#test.TempDir.with_prefix("blood-suggest")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let scratch = tmp.path()
+    if std.path.is_under_in(std.path.host_flavor(), scratch, root) {
+        fail Problem { message: "use a temporary directory outside the workspace" }
+    }
+    let p = Project { driver, dir: std.path.join(scratch, "work"), file, db: std.path.join(scratch, "db") }
+    snapshot(root, p.dir)?
+    let copy = std.path.join(p.dir, p.file)
+    let source = std.sys.Fs.read_text(copy)?
+    let hole = locate(check_file(p)?, p.file, source)?
+    let names = locals(hole)?
+    let attempts: Vec<Attempt> = Vec.new()
+    for name in names {
+        if attempts.len() == LIMIT { break }
+        let edited = replace(source, hole.span, name)
+        std.sys.write_text(copy, edited)?
+        let evidence = evaluate(p, hole.symbol)?
+        attempts.push(Attempt { name: name.clone(), evidence })
+    }
+    if std.sys.Fs.read_text(original)? != source { fail Problem { message: "${p.file} changed during the trial" } }
+    let decision = decide(attempts, names.len())
+    Report { symbol: hole.symbol, span: hole.span, attempts, decision }
+}

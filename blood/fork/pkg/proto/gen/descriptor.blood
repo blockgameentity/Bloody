@@ -1,0 +1,789 @@
+/// Decoder for google.protobuf.FileDescriptorSet wire bytes. It converts the descriptor model
+/// into the same RawFile AST the native .proto parser produces, so validation and generation are
+/// shared byte-for-byte between native source and descriptor-set workflows.
+namespace proto.gen
+
+priv struct DescFault {
+    priv offset: u64
+    priv message: str
+}
+
+priv struct DescriptorParse {
+    pub files: Vec<RawFile>
+    pub diagnostics: Vec<Diagnostic>
+}
+
+priv fn span_at(offset: u64) -> Span {
+    Span { line: 1, col: offset + 1, offset }
+}
+
+priv fn dfault(offset: u64, msg: str) -> DescFault {
+    DescFault { offset, message: msg.clone() }
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn is_ident_rest(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn valid_ident(s: str) -> bool {
+    if s.len == 0 { return false }
+    if !is_ident_start(s.byte(0)) { return false }
+    for i in 1..s.len {
+        if !is_ident_rest(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn check_ident(s: str, what: str, offset: u64) fails { DescFault } {
+    if !valid_ident(s) {
+        fail dfault(offset, "descriptor ${what} '${s}' is not a valid proto identifier")
+    }
+}
+
+priv fn check_package(s: str, offset: u64) fails { DescFault } {
+    if s.len == 0 { return }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= s.len {
+        if i == s.len || s.byte(i) == '.' {
+            if i == start || !valid_ident(s[start..i]) {
+                fail dfault(offset, "descriptor package '${s}' is not a valid proto package")
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn desc_fault(e: proto.Error) -> DescFault {
+    let msg: str = match e.fault {
+        .TruncatedVarint => "truncated varint in descriptor set",
+        .VarintOverflow => "varint overflow in descriptor set",
+        .InvalidKey { .. } => "descriptor tag key exceeds 32 bits",
+        .InvalidFieldNumber { .. } => "descriptor field number 0 is invalid",
+        .InvalidWireType { .. } | .UnexpectedEndGroup { .. } | .MismatchedEndGroup { .. } | .UnterminatedGroup { .. } => "unsupported protobuf wire type in descriptor",
+        .TruncatedFixed { needed, .. } => if needed == 4u64 { "fixed32 field exceeds descriptor" } else { "fixed64 field exceeds descriptor" },
+        .LengthOutOfBounds { .. } => "length-delimited field exceeds enclosing descriptor message",
+        .InvalidUtf8 => "descriptor string is not valid UTF-8",
+        .DepthLimit { .. } => "descriptor message nesting exceeds ${MAX_NESTING_DEPTH} levels",
+        _ => "invalid descriptor wire encoding",
+    }
+    DescFault { offset: e.at, message: msg }
+}
+
+priv fn desc_next(mut r: proto.Reader, data: [u8]) -> Option<proto.Field> fails { DescFault } {
+    let opt = r.next(data) catch { e => fail desc_fault(e) }
+    if opt is .Some(f) {
+        if f.wire() is .StartGroup | .EndGroup {
+            fail dfault(desc_after_tag(data, f), "unsupported protobuf wire type in descriptor")
+        }
+        return .Some(f)
+    }
+    .None
+}
+
+priv fn desc_str(r: proto.Reader, data: [u8], f: proto.Field) -> str fails { DescFault } {
+    r.string(data, f) catch { e => fail desc_fault(e) }
+}
+
+priv fn desc_i32(r: proto.Reader, data: [u8], f: proto.Field) -> i64 fails { DescFault } {
+    (r.int32(data, f) catch { e => fail desc_fault(e) }).to_i64()
+}
+
+priv fn desc_bool(r: proto.Reader, data: [u8], f: proto.Field) -> bool fails { DescFault } {
+    r.bool(data, f) catch { e => fail desc_fault(e) }
+}
+
+priv fn desc_child(r: proto.Reader, data: [u8], f: proto.Field) -> proto.Reader fails { DescFault } {
+    r.child(data, f) catch { e => fail desc_fault(e) }
+}
+
+priv fn desc_reader(bytes: [u8]) -> proto.Reader fails { DescFault } {
+    let max_bytes: u64 = if bytes.len > 4_194_304u64 { bytes.len } else { 4_194_304u64 }
+    let opts = proto.Options { max_message_bytes: max_bytes, max_depth: MAX_NESTING_DEPTH + 4u64, max_fields: max_bytes }
+    proto.Reader.new(bytes, opts) catch { e => fail desc_fault(e) }
+}
+
+priv fn desc_after_tag(data: [u8], f: proto.Field) -> u64 {
+    let s: u64 = f.start()
+    while s < data.len && (data[s] & 0x80u8) != 0u8 { s += 1u64 }
+    if s < data.len { s + 1u64 } else { s }
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor records
+// ---------------------------------------------------------------------------
+
+priv struct DField {
+    priv name: str
+    priv number: i64
+    priv label: i64
+    priv typ: i64
+    priv type_name: str
+    priv oneof_index: Option<i64>
+    priv proto3_optional: bool
+    priv packed: Option<bool>
+    priv json_name: Option<str>
+    priv deprecated: bool
+    priv span: Span
+}
+
+priv struct DOneof {
+    priv name: str
+    priv span: Span
+}
+
+priv struct DMessage {
+    priv name: str
+    priv fields: Vec<DField>
+    priv nested: Vec<DMessage>
+    priv enums: Vec<RawEnum>
+    priv oneofs: Vec<DOneof>
+    priv reserved_ranges: Vec<ReservedRange>
+    priv reserved_names: Vec<ReservedName>
+    priv map_entry: bool
+    priv deprecated: bool
+    priv span: Span
+}
+
+priv fn decode_bool_option(data: [u8], mut r: proto.Reader, target: u32) -> Option<bool> fails { DescFault } {
+    let out: Option<bool> = .None
+    while desc_next(mut r, data)? is .Some(f) {
+        if f.number() == target && f.wire() is .Varint { out = .Some(desc_bool(r, data, f)?) }
+    }
+    out
+}
+
+priv fn decode_field(data: [u8], mut r: proto.Reader) -> DField fails { DescFault } {
+    let start: u64 = r.at()
+    let name: str = ""; let number: i64 = 0; let label: i64 = 0; let typ: i64 = 0
+    let type_name: str = ""; let oneof_index: Option<i64> = .None
+    let deprecated: bool = false
+    let proto3_optional: bool = false; let packed: Option<bool> = .None; let json_name: Option<str> = .None
+    while desc_next(mut r, data)? is .Some(f) {
+        match (f.number(), f.wire()) {
+            (1u32, .LengthDelimited) => { name = desc_str(r, data, f)? },
+            (3u32, .Varint) => { number = desc_i32(r, data, f)? },
+            (4u32, .Varint) => { label = desc_i32(r, data, f)? },
+            (5u32, .Varint) => { typ = desc_i32(r, data, f)? },
+            (6u32, .LengthDelimited) => { type_name = desc_str(r, data, f)? },
+            (7u32, .LengthDelimited) => fail dfault(f.start(), "explicit default values are not allowed in proto3"),
+            (8u32, .LengthDelimited) => {
+                let cr = desc_child(r, data, f)?
+                while desc_next(mut cr, data)? is .Some(opt) {
+                    match (opt.number(), opt.wire()) {
+                        (2u32, .Varint) => packed = .Some(desc_bool(cr, data, opt)?),
+                        (3u32, .Varint) => deprecated = desc_bool(cr, data, opt)?,
+                        _ => (),
+                    }
+                }
+            },
+            (9u32, .Varint) => { oneof_index = .Some(desc_i32(r, data, f)?) },
+            (10u32, .LengthDelimited) => { json_name = .Some(desc_str(r, data, f)?) },
+            (17u32, .Varint) => { proto3_optional = desc_bool(r, data, f)? },
+            _ => (),
+        }
+    }
+    check_ident(name, "field name", start)?
+    DField { name, number, label, typ, type_name, oneof_index, proto3_optional, packed, json_name, deprecated, span: span_at(start) }
+}
+
+priv fn decode_reserved_range(data: [u8], mut r: proto.Reader, end_exclusive: bool) -> ReservedRange fails { DescFault } {
+    let start: u64 = r.at()
+    let lo: i64 = 0; let hi: i64 = 0
+    while desc_next(mut r, data)? is .Some(f) {
+        match (f.number(), f.wire()) {
+            (1u32, .Varint) => { lo = desc_i32(r, data, f)? },
+            (2u32, .Varint) => { hi = desc_i32(r, data, f)? },
+            _ => (),
+        }
+    }
+    ReservedRange { start: lo, end: if end_exclusive { hi - 1i64 } else { hi }, span: span_at(start) }
+}
+
+priv fn decode_enum(data: [u8], mut r: proto.Reader) -> RawEnum fails { DescFault } {
+    let start: u64 = r.at()
+    let name: str = ""; let values: Vec<RawEnumValue> = []
+    let deprecated: bool = false
+    let allow_alias: bool = false; let ranges: Vec<ReservedRange> = []; let names: Vec<ReservedName> = []
+    while desc_next(mut r, data)? is .Some(f) {
+        match (f.number(), f.wire()) {
+            (1u32, .LengthDelimited) => { name = desc_str(r, data, f)? },
+            (2u32, .LengthDelimited) => {
+                let vr = desc_child(r, data, f)?
+                let s: u64 = vr.at(); let vname: str = ""; let vnum: i64 = 0
+                let value_deprecated: bool = false
+                while desc_next(mut vr, data)? is .Some(vf) {
+                    match (vf.number(), vf.wire()) {
+                        (1u32, .LengthDelimited) => { vname = desc_str(vr, data, vf)? },
+                        (2u32, .Varint) => { vnum = desc_i32(vr, data, vf)? },
+                        (3u32, .LengthDelimited) => {
+                            let cr = desc_child(vr, data, vf)?
+                            if decode_bool_option(data, mut cr, 1)? is .Some(v) { value_deprecated = v }
+                        },
+                        _ => (),
+                    }
+                }
+                check_ident(vname, "enum value name", s)?
+                values.push(RawEnumValue { name: vname, number: vnum, deprecated: value_deprecated, span: span_at(s) })
+            },
+            (3u32, .LengthDelimited) => {
+                let cr = desc_child(r, data, f)?
+                while desc_next(mut cr, data)? is .Some(opt) {
+                    match (opt.number(), opt.wire()) {
+                        (2u32, .Varint) => allow_alias = desc_bool(cr, data, opt)?,
+                        (3u32, .Varint) => deprecated = desc_bool(cr, data, opt)?,
+                        _ => (),
+                    }
+                }
+            },
+            (4u32, .LengthDelimited) => { let cr = desc_child(r, data, f)?; ranges.push(decode_reserved_range(data, mut cr, false)?) },
+            (5u32, .LengthDelimited) => { names.push(ReservedName { name: desc_str(r, data, f)?, span: span_at(desc_after_tag(data, f)) }) },
+            _ => (),
+        }
+    }
+    check_ident(name, "enum name", start)?
+    RawEnum { name, values, allow_alias, deprecated, reserved_ranges: ranges, reserved_names: names, span: span_at(start) }
+}
+
+priv fn decode_oneof(data: [u8], mut r: proto.Reader) -> DOneof fails { DescFault } {
+    let start: u64 = r.at(); let name: str = ""
+    while desc_next(mut r, data)? is .Some(f) {
+        if f.number() == 1u32 && f.wire() is .LengthDelimited { name = desc_str(r, data, f)? }
+    }
+    check_ident(name, "oneof name", start)?
+    DOneof { name, span: span_at(start) }
+}
+
+priv fn decode_message(data: [u8], mut r: proto.Reader, depth: u64) -> DMessage fails { DescFault } {
+    let start: u64 = r.at()
+    if depth >= MAX_NESTING_DEPTH {
+        fail dfault(start, "descriptor message nesting exceeds ${MAX_NESTING_DEPTH} levels")
+    }
+    let name: str = ""; let fields: Vec<DField> = []; let nested: Vec<DMessage> = []
+    let enums: Vec<RawEnum> = []; let oneofs: Vec<DOneof> = []
+    let deprecated: bool = false
+    let ranges: Vec<ReservedRange> = []; let names: Vec<ReservedName> = []; let map_entry: bool = false
+    while desc_next(mut r, data)? is .Some(f) {
+        match (f.number(), f.wire()) {
+            (1u32, .LengthDelimited) => { name = desc_str(r, data, f)? },
+            (2u32, .LengthDelimited) => { let cr = desc_child(r, data, f)?; fields.push(decode_field(data, mut cr)?) },
+            (3u32, .LengthDelimited) => { let cr = desc_child(r, data, f)?; nested.push(decode_message(data, mut cr, depth + 1u64)?) },
+            (4u32, .LengthDelimited) => { let cr = desc_child(r, data, f)?; enums.push(decode_enum(data, mut cr)?) },
+            (7u32, .LengthDelimited) => {
+                let cr = desc_child(r, data, f)?
+                while desc_next(mut cr, data)? is .Some(opt) {
+                    match (opt.number(), opt.wire()) {
+                        (7u32, .Varint) => map_entry = desc_bool(cr, data, opt)?,
+                        (3u32, .Varint) => deprecated = desc_bool(cr, data, opt)?,
+                        _ => (),
+                    }
+                }
+            },
+            (8u32, .LengthDelimited) => { let cr = desc_child(r, data, f)?; oneofs.push(decode_oneof(data, mut cr)?) },
+            (9u32, .LengthDelimited) => { let cr = desc_child(r, data, f)?; ranges.push(decode_reserved_range(data, mut cr, true)?) },
+            (10u32, .LengthDelimited) => { names.push(ReservedName { name: desc_str(r, data, f)?, span: span_at(desc_after_tag(data, f)) }) },
+            _ => (),
+        }
+    }
+    check_ident(name, "message name", start)?
+    DMessage {
+        name, fields, nested, enums, oneofs,
+        reserved_ranges: ranges, reserved_names: names, map_entry, deprecated, span: span_at(start),
+    }
+}
+
+priv fn decode_method(data: [u8], mut r: proto.Reader) -> RawMethod fails { DescFault } {
+    let start: u64 = r.at(); let name: str = ""; let input: str = ""; let output: str = ""
+    let deprecated: bool = false
+    let client_streaming: bool = false; let server_streaming: bool = false
+    while desc_next(mut r, data)? is .Some(f) {
+        match (f.number(), f.wire()) {
+            (1u32, .LengthDelimited) => { name = desc_str(r, data, f)? },
+            (2u32, .LengthDelimited) => { input = desc_str(r, data, f)? },
+            (3u32, .LengthDelimited) => { output = desc_str(r, data, f)? },
+            (4u32, .LengthDelimited) => {
+                let cr = desc_child(r, data, f)?
+                if decode_bool_option(data, mut cr, 33)? is .Some(v) { deprecated = v }
+            },
+            (5u32, .Varint) => { client_streaming = desc_bool(r, data, f)? },
+            (6u32, .Varint) => { server_streaming = desc_bool(r, data, f)? },
+            _ => (),
+        }
+    }
+    check_ident(name, "method name", start)?
+    RawMethod { name, input, output, client_streaming, server_streaming, deprecated, span: span_at(start) }
+}
+
+priv fn decode_service(data: [u8], mut r: proto.Reader) -> RawService fails { DescFault } {
+    let deprecated: bool = false
+    let start: u64 = r.at(); let name: str = ""; let methods: Vec<RawMethod> = []
+    while desc_next(mut r, data)? is .Some(f) {
+        match (f.number(), f.wire()) {
+            (1u32, .LengthDelimited) => { name = desc_str(r, data, f)? },
+            (2u32, .LengthDelimited) => { let cr = desc_child(r, data, f)?; methods.push(decode_method(data, mut cr)?) },
+            (3u32, .LengthDelimited) => {
+                let cr = desc_child(r, data, f)?
+                if decode_bool_option(data, mut cr, 33)? is .Some(v) { deprecated = v }
+            },
+            _ => (),
+        }
+    }
+    check_ident(name, "service name", start)?
+    RawService { name, methods, deprecated, span: span_at(start) }
+}
+
+// ---------------------------------------------------------------------------
+// Convert descriptor records to the shared RawFile AST
+// ---------------------------------------------------------------------------
+
+priv fn scalar_type_name(code: i64) -> str {
+    match code {
+        1 => "double",
+        2 => "float",
+        3 => "int64",
+        4 => "uint64",
+        5 => "int32",
+        6 => "fixed64",
+        7 => "fixed32",
+        8 => "bool",
+        9 => "string",
+        12 => "bytes",
+        13 => "uint32",
+        15 => "sfixed32",
+        16 => "sfixed64",
+        17 => "sint32",
+        18 => "sint64",
+        _ => "",
+    }
+}
+
+priv fn raw_type_from_code(code: i64, type_name: str) -> Option<str> {
+    if code == 11i64 { return .Some(type_name.clone()) }
+    if code == 14i64 { return .Some(type_name.clone()) }
+    if code == 10i64 { return .Some("group") }
+    let s: str = scalar_type_name(code)
+    if s.len == 0 { .None } else { .Some(s) }
+}
+
+priv fn qualify_scope(parent: str, name: str) -> str {
+    if parent.len == 0 { name.clone() } else { "${parent}.${name}" }
+}
+
+priv fn has_scope_prefix(name: str, scope: str) -> bool {
+    scope.len > 0 && name.len > scope.len && name.byte(scope.len) == '.' && name.starts_with(scope)
+}
+
+priv fn collect_non_map_types(messages: Vec<DMessage>, enums: Vec<RawEnum>, scope: str, mut out: Set<str>) {
+    for i in 0..enums.len() {
+        let q: str = qualify_scope(scope, enums[i].name)
+        let _ = out.insert(move q)
+    }
+    for i in 0..messages.len() {
+        if messages[i].map_entry { continue }
+        let q: str = qualify_scope(scope, messages[i].name)
+        collect_non_map_types(messages[i].nested, messages[i].enums, q, mut out)
+        let _ = out.insert(move q)
+    }
+}
+
+priv fn messages_have_map_entry(messages: Vec<DMessage>) -> bool {
+    for i in 0..messages.len() {
+        if messages[i].map_entry || messages_have_map_entry(messages[i].nested) { return true }
+    }
+    false
+}
+
+priv fn find_map_entry_index(map_entries: Map<str, u64>, non_map_types: Set<str>, scope: str, type_name: str) -> Option<u64> {
+    if type_name.len == 0 { return .None }
+    if type_name.byte(0) == '.' {
+        let abs: str = type_name[1..type_name.len]
+        if !has_scope_prefix(abs, scope) { return .None }
+        return map_entries.lookup_str(abs[scope.len + 1u64..abs.len])
+    }
+    let first_dot: u64 = 0
+    while first_dot < type_name.len && type_name.byte(first_dot) != '.' { first_dot += 1u64 }
+    if first_dot == type_name.len {
+        return map_entries.lookup_str(type_name)
+    }
+    let lead: str = type_name[0..first_dot]
+    let lead_owned: str = lead.clone()
+    // Walk enclosing prefixes from innermost (`scope`) outward to `""`, matching protobuf's
+    // innermost-first lookup on the leading component so nearer non-map-entry types shadow it.
+    let end: u64 = scope.len
+    loop {
+        let pref: str = scope[0..end]
+        let tail: str = if end == scope.len { "" } else if end == 0u64 { scope } else { scope[end + 1u64..scope.len] }
+        let matches_scope: bool = tail.len > 0 && has_scope_prefix(type_name, tail)
+        let found_lead: bool = if pref.len == 0 {
+            non_map_types.contains(lead_owned)
+        } else {
+            non_map_types.contains("${pref}.${lead}")
+        }
+        // Stop at the first enclosing scope where the leading component resolves (including ancestors),
+        // matching protobuf's innermost-first lookup (e.g. `a.b.a.Outer.FooEntry` inside `a.b.a.Outer`
+        // stops at `a.b.a` instead of continuing outward to root `a`).
+        if matches_scope {
+            return map_entries.lookup_str(type_name[tail.len + 1u64..type_name.len])
+        }
+        if found_lead { return .None }
+        if end == 0u64 { break }
+        let prev: u64 = end
+        while prev > 0u64 && scope.byte(prev - 1u64) != '.' { prev -= 1u64 }
+        end = if prev > 0u64 { prev - 1u64 } else { 0u64 }
+    }
+    .None
+}
+
+priv fn find_entry_field(fields: Vec<DField>, number: i64) -> Option<DField> {
+    for i in 0..fields.len() {
+        if fields[i].number == number { return .Some(fields[i].clone()) }
+    }
+    .None
+}
+
+priv fn label_from_code(code: i64, proto3_optional: bool, offset: u64) -> RawLabel fails { DescFault } {
+    if proto3_optional {
+        if code != 1i64 {
+            fail DescFault { offset, message: "proto3_optional field must have optional label" }
+        }
+        return .Optional
+    }
+    if code == 1i64 { return .Singular }
+    if code == 2i64 { return .Required }
+    if code == 3i64 { return .Repeated }
+    fail DescFault { offset, message: "descriptor field has unknown label code" }
+}
+
+priv fn convert_plain_field(df: DField, force_singular_label: bool) -> RawField fails { DescFault } {
+    let raw_type: Option<str> = raw_type_from_code(df.typ, df.type_name)
+    let type_name: str = match raw_type {
+        .Some(t) => t,
+        .None => fail DescFault { offset: df.span.offset, message: "descriptor field has unknown type code" },
+    }
+    let label: RawLabel = if force_singular_label {
+        if df.label == 3i64 { .Repeated }
+        else if df.label == 2i64 { .Required }
+        else { .Singular }
+    } else {
+        label_from_code(df.label, df.proto3_optional, df.span.offset)?
+    }
+    RawField {
+        name: df.name.clone(), number: df.number, label,
+        type_name, is_map: false, map_key: "", map_value: "",
+        packed: df.packed, json_name: df.json_name.clone(), deprecated: df.deprecated, span: df.span,
+    }
+}
+
+priv fn convert_map_field(df: DField, entry: DMessage) -> RawField fails { DescFault } {
+    let key_opt: Option<DField> = find_entry_field(entry.fields, 1i64)
+    let val_opt: Option<DField> = find_entry_field(entry.fields, 2i64)
+    let key_f: DField = match key_opt {
+        .Some(f) => f,
+        .None => fail DescFault { offset: df.span.offset, message: "map entry is missing key field 1" },
+    }
+    let val_f: DField = match val_opt {
+        .Some(f) => f,
+        .None => fail DescFault { offset: df.span.offset, message: "map entry is missing value field 2" },
+    }
+    if key_f.label != 1i64 {
+        fail DescFault { offset: key_f.span.offset, message: "map entry key field must have optional label" }
+    }
+    if val_f.label != 1i64 {
+        fail DescFault { offset: val_f.span.offset, message: "map entry value field must have optional label" }
+    }
+    let key_name: str = match raw_type_from_code(key_f.typ, key_f.type_name) {
+        .Some(t) => t,
+        .None => fail DescFault { offset: key_f.span.offset, message: "map entry key has unknown type code" },
+    }
+    let val_name: str = match raw_type_from_code(val_f.typ, val_f.type_name) {
+        .Some(t) => t,
+        .None => fail DescFault { offset: val_f.span.offset, message: "map entry value has unknown type code" },
+    }
+    RawField {
+        name: df.name.clone(), number: df.number, label: .Singular,
+        type_name: "", is_map: true, map_key: key_name, map_value: val_name,
+        packed: df.packed, json_name: df.json_name.clone(), deprecated: df.deprecated, span: df.span,
+    }
+}
+
+priv fn convert_message(dm: DMessage, scope: str, non_map_types: Set<str>) -> RawMessage fails { DescFault } {
+    let members: Vec<RawMember> = Vec.with_capacity<RawMember>(dm.fields.len())
+    let oneof_count: u64 = dm.oneofs.len()
+    let oneof_groups: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(oneof_count)
+    let oneof_used: Vec<bool> = Vec.filled(oneof_count, false)
+    let map_entry_count: u64 = 0
+    for i in 0..dm.nested.len() {
+        if dm.nested[i].map_entry { map_entry_count += 1u64 }
+    }
+    let map_entries: Map<str, u64> = Map.new<str, u64>()
+    if map_entry_count > 0 {
+        map_entries.reserve(map_entry_count)
+        for i in 0..dm.nested.len() {
+            if dm.nested[i].map_entry && !map_entries.contains_str(dm.nested[i].name) {
+                map_entries.insert_str_view(dm.nested[i].name, i)
+            }
+        }
+    }
+    if oneof_count > 0 {
+        for _ in 0..oneof_count { oneof_groups.push([]) }
+        for k in 0..dm.fields.len() {
+            if !dm.fields[k].proto3_optional {
+                if dm.fields[k].oneof_index is .Some(oidx) {
+                    if oidx >= 0i64 && oidx.to_u64() < oneof_count {
+                        oneof_groups[oidx.to_u64()].push(k)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..dm.fields.len() {
+        let df = dm.fields[i]
+        let in_oneof: Option<u64> = match df.oneof_index {
+            .Some(idx) => {
+                if idx < 0i64 || idx.to_u64() >= oneof_count {
+                    fail DescFault { offset: df.span.offset, message: "descriptor field oneof index is out of range" }
+                }
+                if df.proto3_optional { .None } else { .Some(idx.to_u64()) }
+            },
+            .None => .None,
+        }
+        match in_oneof {
+            .Some(oi) => {
+                if oneof_used[oi] { continue }
+                oneof_used[oi] = true
+                let group = oneof_groups[oi]
+                let ofields: Vec<RawField> = Vec.with_capacity<RawField>(group.len())
+                for k in 0..group.len() {
+                    let other = dm.fields[group[k]]
+                    if other.label == 3i64 {
+                        fail DescFault { offset: other.span.offset, message: "oneof field cannot be repeated" }
+                    }
+                    ofields.push(convert_plain_field(other, true)?)
+                }
+                let oh_name: str = dm.oneofs[oi].name.clone()
+                let oh_span: Span = dm.oneofs[oi].span
+                members.push(RawMember.Oneof { oneof: RawOneof { name: oh_name, fields: ofields, span: oh_span } })
+            },
+            .None => {
+                let is_map_candidate: bool = map_entry_count > 0 && df.label == 3i64 && df.typ == 11i64 && !df.proto3_optional
+                let map_handled: bool = false
+                if is_map_candidate {
+                    if find_map_entry_index(map_entries, non_map_types, scope, df.type_name) is .Some(ei) {
+                        members.push(RawMember.Field { field: convert_map_field(df, dm.nested[ei])? })
+                        map_handled = true
+                    }
+                }
+                if !map_handled {
+                    members.push(RawMember.Field { field: convert_plain_field(df, false)? })
+                }
+            },
+        }
+    }
+    let nested_msgs: Vec<RawMessage> = Vec.new<RawMessage>()
+    for i in 0..dm.nested.len() {
+        if !dm.nested[i].map_entry {
+            nested_msgs.push(convert_message(dm.nested[i], qualify_scope(scope, dm.nested[i].name), non_map_types)?)
+        }
+    }
+    RawMessage {
+        name: dm.name.clone(), members,
+        nested_enums: dm.enums.clone(), nested_messages: nested_msgs,
+        reserved_ranges: dm.reserved_ranges.clone(),
+        reserved_names: dm.reserved_names.clone(),
+        deprecated: dm.deprecated, span: dm.span,
+    }
+}
+
+priv struct DecodedFile {
+    priv path: str,
+    priv syntax: str,
+    priv has_syntax: bool,
+    priv deprecated: bool,
+    priv package: str,
+    priv imports: Vec<RawImport>,
+    priv enums: Vec<RawEnum>,
+    priv messages: Vec<DMessage>,
+    priv services: Vec<RawService>,
+    priv span: Span,
+    priv digest: str,
+}
+
+priv fn decode_file(data: [u8], mut r: proto.Reader, digest: str) -> DecodedFile fails { DescFault } {
+    let start: u64 = r.at()
+    let name: str = ""; let package: str = ""; let deps: Vec<str> = []
+    let public_deps: Vec<i64> = []; let messages: Vec<DMessage> = []
+    let enums: Vec<RawEnum> = []; let services: Vec<RawService> = []
+    let syntax: str = ""; let has_syntax: bool = false
+    let deprecated: bool = false
+    while desc_next(mut r, data)? is .Some(f) {
+        match (f.number(), f.wire()) {
+            (1u32, .LengthDelimited) => { name = desc_str(r, data, f)? },
+            (2u32, .LengthDelimited) => { package = desc_str(r, data, f)? },
+            (3u32, .LengthDelimited) => { deps.push(desc_str(r, data, f)?) },
+            (4u32, .LengthDelimited) => { let cr = desc_child(r, data, f)?; messages.push(decode_message(data, mut cr, 0u64)?) },
+            (5u32, .LengthDelimited) => { let cr = desc_child(r, data, f)?; enums.push(decode_enum(data, mut cr)?) },
+            (6u32, .LengthDelimited) => { let cr = desc_child(r, data, f)?; services.push(decode_service(data, mut cr)?) },
+            (8u32, .LengthDelimited) => {
+                let cr = desc_child(r, data, f)?
+                if decode_bool_option(data, mut cr, 23)? is .Some(v) { deprecated = v }
+            },
+            (10u32, .Varint) => { public_deps.push(desc_i32(r, data, f)?) },
+            (10u32, .LengthDelimited) => {
+                let tmp: Vec<i32> = []
+                r.read_repeated_int32(data, f, mut tmp) catch { e => fail desc_fault(e) }
+                for v in tmp { public_deps.push(v.to_i64()) }
+            },
+            (12u32, .LengthDelimited) => { syntax = desc_str(r, data, f)?; has_syntax = true },
+            _ => (),
+        }
+    }
+    if name.len == 0 {
+        fail dfault(start, "FileDescriptorProto is missing its name")
+    }
+    check_package(package, start)?
+    let dep_count: u64 = deps.len()
+    let is_pub: Vec<bool> = Vec.filled(dep_count, false)
+    for k in 0..public_deps.len() {
+        let idx: i64 = public_deps[k]
+        if idx < 0i64 || idx.to_u64() >= dep_count {
+            fail dfault(start, "FileDescriptorProto public_dependency index is out of range")
+        }
+        is_pub[idx.to_u64()] = true
+    }
+    let imports: Vec<RawImport> = Vec.with_capacity<RawImport>(dep_count)
+    for i in 0..dep_count {
+        imports.push(RawImport { path: deps[i].clone(), public: is_pub[i], span: span_at(start) })
+    }
+    DecodedFile {
+        path: name, syntax, has_syntax, deprecated, package,
+        imports, enums, messages, services,
+        span: span_at(start), digest: digest.clone(),
+    }
+}
+
+priv fn collect_pkg_prefixes(pkg: str, mut out: Set<str>) {
+    let i: u64 = 0u64
+    while i < pkg.len {
+        while i < pkg.len && pkg.byte(i) != '.' { i += 1u64 }
+        if i > 0u64 { let _ = out.insert(pkg[0..i].clone()) }
+        i += 1u64
+    }
+}
+
+/// `seen` is scratch shared by every start file: `seen[i] == start_idx + 1` marks file `i` visited.
+priv fn collect_visible_non_map_types(decoded: Vec<DecodedFile>, by_path: Map<str, u64>, start_idx: u64, mut seen: Vec<u64>, mut out: Set<str>) {
+    let mark: u64 = start_idx + 1u64
+    let work: Vec<u64> = []
+    seen[start_idx] = mark
+    collect_pkg_prefixes(decoded[start_idx].package, mut out)
+    collect_non_map_types(decoded[start_idx].messages, decoded[start_idx].enums, decoded[start_idx].package, mut out)
+    for i in 0..decoded[start_idx].imports.len() {
+        if by_path.lookup_str(decoded[start_idx].imports[i].path) is .Some(di) {
+            if seen[di] != mark { seen[di] = mark; work.push(di) }
+        }
+    }
+    while work.len() > 0u64 {
+        let fi: u64 = work.pop() ?? break
+        collect_pkg_prefixes(decoded[fi].package, mut out)
+        collect_non_map_types(decoded[fi].messages, decoded[fi].enums, decoded[fi].package, mut out)
+        for i in 0..decoded[fi].imports.len() {
+            if !decoded[fi].imports[i].public { continue }
+            if by_path.lookup_str(decoded[fi].imports[i].path) is .Some(di) {
+                if seen[di] != mark { seen[di] = mark; work.push(di) }
+            }
+        }
+    }
+}
+
+/// Counts `FileDescriptorProto` entries without decoding them, so an oversized set fails before
+/// any per-file allocation.
+priv fn count_descriptor_files(bytes: [u8]) -> u64 fails { DescFault } {
+    let r = desc_reader(bytes)?
+    let n: u64 = 0
+    while desc_next(mut r, bytes)? is .Some(f) {
+        if f.number() == 1u32 && f.wire() is .LengthDelimited {
+            if n >= MAX_SCHEMA_FILES {
+                fail dfault(f.start(), "descriptor set exceeds ${MAX_SCHEMA_FILES} files")
+            }
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn parse_descriptor_set(bytes: [u8]) -> DescriptorParse {
+    let files: Vec<RawFile> = Vec.new<RawFile>()
+    let run = try {
+        let decoded: Vec<DecodedFile> = Vec.with_capacity<DecodedFile>(count_descriptor_files(bytes)?)
+        let r = desc_reader(bytes)?
+        while desc_next(mut r, bytes)? is .Some(f) {
+            if f.number() == 1u32 && f.wire() is .LengthDelimited {
+                let digest: str = std.enc.hex_32(std.crypto.sha256(f.payload(bytes)))
+                let cr = desc_child(r, bytes, f)?
+                decoded.push(decode_file(bytes, mut cr, digest)?)
+            }
+        }
+        let by_path: Map<str, u64> = Map.new<str, u64>()
+        by_path.reserve(decoded.len())
+        for i in 0..decoded.len() {
+            if !by_path.contains_str(decoded[i].path) {
+                by_path.insert_str_view(decoded[i].path, i)
+            }
+        }
+        let empty_types: Set<str> = Set.new<str>()
+        let seen: Vec<u64> = Vec.filled(decoded.len(), 0u64)
+        for i in 0..decoded.len() {
+            let df_file = decoded[i]
+            let raw_messages: Vec<RawMessage> = Vec.with_capacity<RawMessage>(df_file.messages.len())
+            if messages_have_map_entry(df_file.messages) {
+                let visible: Set<str> = Set.new<str>()
+                collect_visible_non_map_types(decoded, by_path, i, mut seen, mut visible)
+                for mi in 0..df_file.messages.len() {
+                    raw_messages.push(convert_message(df_file.messages[mi], qualify_scope(df_file.package, df_file.messages[mi].name), visible)?)
+                }
+            } else {
+                for mi in 0..df_file.messages.len() {
+                    raw_messages.push(convert_message(df_file.messages[mi], qualify_scope(df_file.package, df_file.messages[mi].name), empty_types)?)
+                }
+            }
+            files.push(RawFile {
+                path: df_file.path.clone(), syntax: df_file.syntax.clone(), has_syntax: df_file.has_syntax,
+                package: df_file.package.clone(), imports: df_file.imports.clone(), enums: df_file.enums.clone(),
+                messages: raw_messages, services: df_file.services.clone(), deprecated: df_file.deprecated,
+                span: df_file.span, source_sha256: df_file.digest.clone(), from_descriptor: true,
+            })
+        }
+        true
+    } catch {
+        f => {
+            let diag: Diagnostic = Diagnostic {
+                code: .InvalidDescriptor, file: "<descriptor-set>",
+                span: span_at(f.offset), message: f.message.clone(), related: .None,
+            }
+            return DescriptorParse { files: Vec.new<RawFile>(), diagnostics: [diag] }
+        },
+    }
+    let _ = run
+    DescriptorParse { files, diagnostics: Vec.new<Diagnostic>() }
+}
+
+priv fn build_schema_from_descriptor_mode(bytes: [u8], grpc: bool) -> SchemaResult {
+    let parsed: DescriptorParse = parse_descriptor_set(bytes)
+    if parsed.diagnostics.len() > 0 {
+        return SchemaResult { schema: .None, diagnostics: parsed.diagnostics.clone() }
+    }
+    build_from_raw(move parsed.files, grpc)
+}
+
+pub fn build_schema_from_descriptor(bytes: [u8]) -> SchemaResult {
+    build_schema_from_descriptor_mode(bytes, false)
+}
+
+pub fn build_schema_from_descriptor_grpc(bytes: [u8]) -> SchemaResult {
+    build_schema_from_descriptor_mode(bytes, true)
+}

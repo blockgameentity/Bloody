@@ -1,0 +1,2872 @@
+namespace compiler;
+
+/// Substantially more than 32 KiB of logical values, but never more than
+/// three words in flight. Both actual dev entries must accept the body.
+test "native homes: a chain of 6001 temporaries needs three words on both targets" {
+    let m = xt_base()
+    let rows: Vec<BirInst> = [xt_const(0, .U64, 1)]
+    for i in 0..3000 {
+        let a = (2 * i).to_u32()
+        rows.push(xt_const(a + 1, .U64, i))
+        rows.push(xt_bin(a + 2, 1, .IntAddWrap, a, a + 1))
+    }
+    let f = xt_fn(0, .None, [], 1, [], Vec.filled(6001, 1u32), [xt_res(move rows, 6000)])
+    let memo = abi_memo(m)
+    let homes = native_homes(m, mut memo, f, [], .None)?
+    assert homes.used == 24
+    let sites = NativeProgram { owner: "chain" }
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    assert lower_dev_arm64(m, 0, [], sites.clone())?.text.len() > 6000
+    assert lower_dev_x64(move m, 0, [], move sites, .X86_64Linux)?.text.len() > 6000
+}
+
+test "native homes: a back edge keeps both a temporary and the contents of a local alive" {
+    let m = xt_base()
+    let memo = abi_memo(m)
+    let entry = xt_block(0, [xt_const(0, .U64, 3), xt_const(1, .U64, 5), xt_store(0, 1)], .Jump { target: 1 })
+    let head = xt_block(1, [xt_load(2, 0), xt_bin(3, 1, .Eq, 2, 0)], .Branch { cond: 3, then_bb: 2, else_bb: 3, weights: .None })
+    let body = xt_block(2, [xt_const(4, .U64, 7), xt_store(1, 4)], .Jump { target: 1 })
+    let exit = xt_block(3, [xt_const(5, .U64, 9)], .Return { value: 5, origin: .None })
+    let slots: Vec<BirSlot> = [xt_slot(0, "carried", 1, .Local), xt_slot(1, "scratch", 1, .Temp)]
+    let f = xt_fn(0, .None, [], 1, move slots, [1, 1, 1, 2, 1, 1], [entry, head, body, exit])
+    let h = native_homes(m, mut memo, f, [false, false], .None)?.cells
+    for j in [4u64, 7] { assert h[0].depth != h[j].depth && h[6].depth != h[j].depth }
+    assert h[4].depth != h[7].depth
+    assert h[0].depth == h[5].depth
+}
+
+test "native homes: deferred check operands and an erased DropValue survive past their ordinary use" {
+    let m = xt_base()
+    let memo = abi_memo(m)
+    let drop = xt_inst(.ContractEnd)
+    drop.ownership = .Some(.DropValue { src: .Consume(3) })
+    let block = xt_res([
+        xt_const(0, .U64, 1), xt_const(1, .U64, 2), xt_bin(2, 1, .Eq, 0, 1),
+        xt_const(3, .U64, 3), xt_const(4, .U64, 4), xt_inst(.TestCheck { site: 4, ok: 2 }), drop,
+    ], 4)
+    let f = xt_fn(0, .None, [], 1, [], [1, 1, 2, 1, 1], [block])
+    let s = NativeProgram { owner: "check" }
+    s.checks.state.insert(CheckKey { block: 0, index: 5 }, .Full { arm: CheckFull { site: 4, ty: 1, l: 0, r: 1, op: .Eq } })
+    let h = native_homes(m, mut memo, f, [], .Some(s))?
+    assert h.used == 40
+}
+
+test "native homes: a stack closure and a lend outlive their source operands" {
+    let m = xt_base()
+    m.types.push(.View { elem: 1 })
+    m.types.push(.Closure { params: [], ret: 1 })
+    let memo = abi_memo(m)
+    let block = xt_res([
+        xt_const(0, .U64, 4), xt_store(0, 0),
+        xt_inst(.MakeStackFn { dst: 1, code: 1, captures: [xt_byval(0)] }),
+        xt_inst(.LendPlace { dst: 2, place: BirPlace { root: 0, projections: [] } }),
+        xt_const(3, .U64, 42),
+    ], 3)
+    let f = xt_fn(0, .None, [], 1, [xt_slot(0, "lender", 1, .Local)], [1, 4, 3, 1], [block])
+    let h = native_homes(m, mut memo, f, [false], .None)?.cells
+    for i in 1..4 { assert h[0].depth != h[i].depth && h[4].depth != h[i].depth }
+}
+
+test "native homes: counted holes take no space or entry writes, but an implicit drop still reads a home" {
+    let m = xt_base()
+    let memo = abi_memo(m)
+    let f = xt_fn(0, .None, [], 1, [], Vec.filled(5000, 1u32), [xt_res([xt_const(0, .U64, 42)], 0)])
+    f.blocks[0].term = .Jump { target: 1 }
+    f.blocks.push(xt_block(1, [], .Return { value: 0, origin: .None }))
+    let own = xt_counts(f)
+    own.regs[3].needs_zero = true
+    own.regs[4].needs_zero = true
+    own.blocks.push(BlockOwnership { dead_on_entry: [4], entry: [], insts: [] })
+    f.counted = .Some(own)
+    let h = native_homes(m, mut memo, f, [], .None)?
+    assert h.used == 16 && h.cells[3].depth == 0 && h.cells[4].depth != 0
+    assert h.cells[0].depth != h.cells[4].depth
+}
+
+test "native homes: a cleared aggregate can reuse two expired words and split again" {
+    let m = xt_base()
+    m.types.push(.Array { elem: 1, len: 2 })
+    let memo = abi_memo(m)
+    let b = xt_res([
+        xt_const(0, .U64, 4), xt_const(1, .U64, 5), xt_bin(2, 1, .IntAddWrap, 0, 1),
+        xt_inst(.MakeArrayRepeat { dst: 3, elem_ty: 1, len: 2, elem: 2 }),
+        xt_const(4, .U64, 8), xt_const(5, .U64, 9), xt_bin(6, 1, .IntAddWrap, 4, 5),
+    ], 6)
+    let f = xt_fn(0, .None, [], 1, [], [1, 1, 1, 3, 1, 1, 1], [b])
+    let own = xt_counts(f)
+    own.regs[3].needs_zero = true
+    own.blocks[0].insts[3].unused_def = .Some(3)
+    f.counted = .Some(own)
+    let h = native_homes(m, mut memo, f, [], .None)?
+    assert h.used == 24 && h.cells[3].depth == 16 && h.cells[2].depth == 24
+}
+
+test "native homes: the scratch limit counts active bytes, not the number of names" {
+    let m = xt_base()
+    m.types.push(.Array { elem: 1, len: 1024 })
+    let memo = abi_memo(m)
+    let rows: Vec<BirInst> = [xt_const(0, .U64, 16)]
+    for dst: u32 in 1..9 { rows.push(xt_inst(.MakeArrayRepeat { dst, elem_ty: 1, len: 1024, elem: 0 })) }
+    for src: u32 in 1..9 { rows.push(xt_inst(.Copy { dst: src + 8, src })) }
+    let f = xt_fn(0, .None, [], 1, [], [1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [xt_res(move rows, 0)])
+    let h = native_homes(m, mut memo, f, [], .None)?
+    assert h.peak == 9 * 8192 + 8 && h.used == h.peak
+    assert h.limit() == h.peak + 32768
+}
+
+/// Both selectors must actually emit the edges: a route classification or
+/// a frame-level refusal would not prove the budgeted owner path works.
+test "native code: a budgeted arena links initialized owners and restores both limits" {
+    let m = xt_base()
+    m.types.push(.Slice { elem: 1 })
+    let block = xt_res([
+        xt_inst(.ArenaSave { dst: 0 }), xt_const(1, .U64, 3), xt_const(2, .U64, 42),
+        xt_inst(.ArenaAllocSlice { dst: 3, elem_ty: 1, len: 1, init: 2 }),
+        xt_inst(.ArenaRestore { watermark: 0 }),
+    ], 2)
+    let f = xt_fn(0, .None, [], 1, [], [1, 1, 1, 3], [block])
+    f.uses_arena = true
+    f.budget = .Some(BirBudget { max_heap_allocs: .Some(0), max_buffer_copies: .Some(1), max_steps: .Some(6) })
+    f.counted = .Some(xt_counts(f))
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let sites = NativeProgram { owner: "budget", steps: .Own(6) }
+    sites.glue.insert(1, "probe")
+    let arm = lower_dev_arm64(m, 0, [], sites.clone())?
+    let x = lower_dev_x64(move m, 0, [], move sites, .X86_64Linux)?
+    for image in [move arm, move x] {
+        let calls = [r.symbol.clone() for r in image.relocs]
+        let prefix = if image.target is .Aarch64 { "_" } else { "" }
+        for (count, name) in [(1u64, "steps_left_address"), (2, "heap_deadline_address"), (2, "copy_deadline_address"),
+                              (3, "arena_wm_address"), (2, "arena_alloc"), (1, "arena_link_drop"), (1, "arena_restore")] {
+            let hits = 0u64
+            for callee in calls { if callee == "${prefix}blood_dev_$name" { hits += 1 } }
+            assert hits == count
+        }
+        assert calls.contains("${prefix}__blood_retain_probe")
+        let checks = 0u64
+        for callee in calls { if callee.ends_with("trap_step_budget_exceeded") { checks += 1 } }
+        assert checks == 6
+    }
+}
+
+/// With no homes, even touching the prototype before refusing the
+/// oversized stride would abort this test. Exercise both the fill and
+/// destruction paths independently of the enclosing frame-size gate.
+fn NativeCode.try_cursor(mut c: NativeCode, m: BirModule, f: BirFunction, elem: u32, buffer: u32, fill: bool) fails { NativeGap } {
+    let sites = NativeProgram { owner: "cursor" }
+    sites.glue.insert(elem, "element")
+    sites.glue.insert(buffer, "buffer")
+    let frame = NativeFrame { homes: NativeHomes {}, indirect: [], saved: -64 }
+    let syms: Vec<AsmSymbol> = []
+    let entries: Vec<Label> = []
+    let defs: Vec<u32> = []
+    let b = NativeBody { m, f, sites, frame, syms, entries, defs, dev: true }
+    if fill { c.instruction(b, .BufFilled { dst: 1, count: 0, elem_ty: elem, elem: 2 })? }
+    else { c.instruction(b, .BufTruncate { place: BirPlace { root: 0, projections: [] }, len: 0 })? }
+}
+
+/// The same BIR goes to both ELF writers. An outside judge may link these
+/// against its own C side via BIR_NATIVE_DUMP, even on a cross host.
+fn native_judge(m: BirModule, name: str, imports: Vec<str>) needs { std.test.Asserts } fails { NativeGap, ObjError, std.sys.IoError } {
+    let def = m.functions[0].def
+    let symbols: Vec<AsmSymbol> = [AsmSymbol { def, symbol: name.clone() }]
+    for on in [LlvmTarget.X86_64Linux, .Aarch64Linux] {
+        let image = native_image(m, [def], symbols, on, .None)?
+        for symbol in imports {
+            assert (for r in image.relocs { if r.symbol == symbol { break true } } else { false })
+        }
+        let bytes = elf64_object(image)?
+        assert bytes.view_of()[0..4].eq(b"\x7fELF")
+        provide { std.sys.SystemFs, std.os.Libc } {
+            let dir = provide { std.sys.SystemEnv } { std.sys.Env.var("BIR_NATIVE_DUMP") } ?? ""
+            let arch = if on is .X86_64Linux { "x64" } else { "arm64" }
+            if dir != "" { std.sys.Fs.write("$dir/${name}_$arch.o", bytes)? }
+        }
+    }
+}
+
+test "native judge: argv table, nullable handle word and tag cross the same C call" {
+    let m = xt_base()
+    m.types.push(.Str)
+    m.types.push(.Slice { elem: 3 })
+    let handle = xt_record(mut m, [1], .Transparent)
+    m.structs[m.structs.len() - 1].fields[0].private = true
+    m.refs.push(.Layout { id: LayoutHash { a: 2, b: 0, c: 0, d: 0 } })
+    m.types.push(.Enum { def: 1 })
+    m.enums.push(BirEnumDef { def: 1, group: [], variants: [
+        BirVariantDef { name: "None", fields: [], field_ranges: [] },
+        BirVariantDef { name: "Some", fields: [BirField { name: "value", ty: 5 }], field_ranges: [.None] },
+    ] })
+    m.enum_order.push(1)
+    let sig = CSignature { symbol: "exchange", kind: .Plain, params: [.Argv, .HandlePtr { nullable: true }],
+        ret: .Int(.I64), errno: true, variadic_from: .None, callbacks: [] }
+    let args: Vec<BirCallArg> = [.ByPlace { place: jp(0), convention: .Read }, .ByPlace { place: jp(1), convention: .Inout }]
+    let slots: Vec<BirSlot> = [jslot(0, "items", 4), jslot(1, "out", 6)]
+    m.types.push(.Scalar(.I32))
+    m.types.push(.Scalar(.I64))
+    let code: Vec<BirInst> = [xt_const(0, .U64, 97), xt_inst(.MakeStruct { dst: 1, struct_hash: handle, fields: [0] }),
+        xt_inst(.MakeEnum { dst: 2, enum_hash: 1, variant_idx: 1, fields: [1] }), xt_store(1, 2),
+        xt_inst(.CCall { dst: 3, errno: .Some(4), sig, args }), xt_load(5, 1),
+        xt_inst(.ExtractEnumTag { dst: 6, enum_hash: 1, src: 5 }),
+        xt_inst(.Cast { dst: 7, src_ty: 8, dst_ty: 1, kind: .Bitcast, src: 3 }),
+        xt_bin(8, 1, .IntAddWrap, 7, 6)]
+    let function = xt_fn(2, .None, [jparam("items", 0, 4, .Read)], 1, move slots, [1, 5, 6, 8, 7, 6, 1, 1, 1], [xt_res(move code, 8)])
+    m.functions.push(BirFunctionEntry { def: 2, function })
+    native_judge(m, "argv_probe", ["exchange", "memchr", "memcpy", "malloc", "free"])?
+}
+
+/// `@ptr` on the direct backend: a read and a written `[u8]` stage only their data pointer, and an
+/// `Option<[u8]>` stages its slice's data pointer or, for `None`, its zero tag as `NULL`; one
+/// register each, on both targets, matching the LLVM lane's `CParam.SlicePtr`.
+test "native judge: an @ptr slice crosses as one pointer, read, written, or NULL for None" {
+    let m = xt_base()
+    m.types.push(.Scalar(.U8))
+    m.types.push(.Slice { elem: 3 })
+    m.refs.push(.Layout { id: LayoutHash { a: 1, b: 0, c: 0, d: 0 } })
+    m.types.push(.Enum { def: 0 })
+    m.enums.push(BirEnumDef { def: 0, group: [], variants: [
+        BirVariantDef { name: "None", fields: [], field_ranges: [] },
+        BirVariantDef { name: "Some", fields: [BirField { name: "value", ty: 4 }], field_ranges: [.None] },
+    ] })
+    m.enum_order.push(0)
+    let sig_r = CSignature { symbol: "pr", kind: .Plain, params: [.SlicePtr { writable: false, nullable: false }], ret: .Int(.U64), errno: false, variadic_from: .None, callbacks: [] }
+    let sig_w = CSignature { symbol: "pw", kind: .Plain, params: [.SlicePtr { writable: true, nullable: false }], ret: .Int(.U64), errno: false, variadic_from: .None, callbacks: [] }
+    let sig_n = CSignature { symbol: "pn", kind: .Plain, params: [.SlicePtr { writable: true, nullable: true }], ret: .Int(.U64), errno: false, variadic_from: .None, callbacks: [] }
+    let slots: Vec<BirSlot> = [jslot(0, "r", 4), jslot(1, "w", 4), jslot(2, "o", 5)]
+    let code: Vec<BirInst> = [
+        xt_inst(.CCall { dst: 0, errno: .None, sig: sig_r, args: [.ByPlace { place: jp(0), convention: .Read }] }),
+        xt_inst(.CCall { dst: 1, errno: .None, sig: sig_w, args: [.ByPlace { place: jp(1), convention: .Inout }] }),
+        xt_inst(.CCall { dst: 2, errno: .None, sig: sig_n, args: [.ByPlace { place: jp(2), convention: .Inout }] }),
+        xt_bin(3, 1, .IntAddWrap, 0, 1), xt_bin(4, 1, .IntAddWrap, 3, 2)]
+    let params: Vec<BirParam> = [jparam("r", 0, 4, .Read), jparam("w", 1, 4, .Inout), jparam("o", 2, 5, .Inout)]
+    let function = xt_fn(1, .None, move params, 1, move slots, [1, 1, 1, 1, 1], [xt_res(move code, 4)])
+    m.functions.push(BirFunctionEntry { def: 1, function })
+    native_judge(m, "slice_ptr_probe", ["pr", "pw", "pn"])?
+}
+
+test "native judge: binary16 conversion and addition need no host half instructions" {
+    let m = xt_base()
+    for s in [BirScalar.U16, .F16, .F64] { m.types.push(.Scalar(s)) }
+    for name in ["half_up", "half_down", "half_add"] {
+        let down = name == "half_down"
+        let from = if down { 5u32 } else { 3u32 }
+        let to = if name == "half_up" { 5u32 } else { 3u32 }
+        let ps: Vec<BirParam> = [jparam("x", 0, from, .Read)]
+        let slots: Vec<BirSlot> = [jslot(0, "x", from)]
+        let ops: Vec<BirInst> = [xt_load(0, 0), xt_inst(.Cast { dst: 1, src_ty: from, dst_ty: 4, kind: if down { .FloatTrunc } else { .Bitcast }, src: 0 })]
+        let src = 1u32
+        if name == "half_add" {
+            ps.push(jparam("y", 1, 3, .Read))
+            slots.push(jslot(1, "y", 3))
+            ops.push(xt_load(2, 1))
+            ops.push(xt_inst(.Cast { dst: 3, src_ty: 3, dst_ty: 4, kind: .Bitcast, src: 2 }))
+            ops.push(xt_bin(4, 4, .FloatAdd, 1, 3))
+            src = 4
+        }
+        ops.push(xt_inst(.Cast { dst: 5, src_ty: 4, dst_ty: to, kind: if to == 5 { .FloatExtend } else { .Bitcast }, src }))
+        let function = xt_fn(0, .None, move ps, to, move slots, [from, 4, 3, 4, 4, to], [xt_res(move ops, 5)])
+        m.functions = [BirFunctionEntry { def: 0, function }]
+        native_judge(m, name, [])?
+    }
+}
+
+test "native code: PerfCounter.Steps lowers in non-dev images while dev-only counters decline" {
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "perf_steps_probe" }]
+    let steps_m = xt_base()
+    let steps_fn = xt_fn(0, .None, [], 1, [], [1], [xt_res([xt_inst(.PerfCounter { dst: 0, counter: .Steps })], 0)])
+    steps_m.functions.push(BirFunctionEntry { def: 0, function: steps_fn })
+    for on in [LlvmTarget.X86_64Linux, .Aarch64Linux] {
+        let image = native_image(steps_m, [0], syms, on, .None)?
+        assert image.relocs.len() == 0 && image.text.len() > 0
+        let bytes = elf64_object(image)?
+        assert bytes.view_of()[0..4].eq(b"\x7fELF")
+    }
+    let mac = native_image(steps_m, [0], syms, .Aarch64MacOs, .None)?
+    assert mac.relocs.len() == 0 && mac.text.len() > 0
+    for counter in [PerfCounter.NowNs, .HeapAllocs, .HeapBytes, .BufferCopies] {
+        let m = xt_base()
+        let f = xt_fn(0, .None, [], 1, [], [1], [xt_res([xt_inst(.PerfCounter { dst: 0, counter })], 0)])
+        m.functions.push(BirFunctionEntry { def: 0, function: f })
+        for on in [LlvmTarget.X86_64Linux, .Aarch64Linux, .Aarch64MacOs] {
+            let declined = try {
+                let _ = native_image(m, [0], syms, on, .None)?
+                false
+            } catch {
+                NativeGap.Op(.PerfCounter) => true,
+                other => fail other,
+            }
+            assert declined
+        }
+    }
+}
+
+test "native trap: every BirTrapKind maps to trap_name and BoundsWithIndex stays distinct" {
+    let seen = 0u64
+    for row in TRAPS {
+        if row.kind is .Some(kind) {
+            let trap = NativeTrap.Kind(kind)
+            assert trap.symbol() == trap_name(kind)
+            assert trap.symbol() == row.name
+            assert !trap.loads_bounds_args()
+            assert trap != .BoundsWithIndex
+            seen += 1
+        }
+    }
+    assert seen == 15
+    assert NativeTrap.Kind(.BoundsCheck).symbol() == "bounds_check"
+    assert NativeTrap.BoundsWithIndex.symbol() == "bounds"
+    assert NativeTrap.BoundsWithIndex.loads_bounds_args()
+    assert NativeTrap.BoundsWithIndex.symbol() != NativeTrap.Kind(.BoundsCheck).symbol()
+}
+
+priv fn native_find_bytes(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len == 0 || needle.len > hay.len { return Option<u64>.None }
+    for i in 0..=(hay.len - needle.len) {
+        if hay[i..i + needle.len].eq(needle) { return Option<u64>.Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn native_le_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+test "native from_parts: RtSliceFromParts guards CAP_LIMIT with cmp and unsigned jae/b.hs to trap" {
+    assert CAP_LIMIT == 1u64 << 48
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "rsl_cap_probe" }]
+    for zst in [false, true] {
+        let m = xt_base()
+        m.types.push(if zst { BirTypeNode.Array { elem: 1, len: 0 } } else { BirTypeNode.Scalar { scalar: BirScalar.U8 } })
+        m.types.push(BirTypeNode.Slice { elem: 3 })
+        let code: Vec<BirInst> = [
+            xt_const(0, .U64, 0x1000),
+            xt_const(1, .U64, 1),
+            xt_inst(.RtSliceFromParts { dst: 2, elem_ty: 3, place: jp(0), data: 0, len: 1 }),
+            xt_store(0, 2),
+            xt_inst(.SliceLen { dst: 3, place: jp(0) }),
+        ]
+        let f = xt_fn(0, .None, [], 1, [xt_slot(0, "s", 4, .Local)], [1, 1, 4, 1], [xt_res(move code, 3)])
+        m.functions.push(BirFunctionEntry { def: 0, function: f })
+        let x64 = native_image(m, [0], syms, .X86_64Linux, .None)?
+        let xtext = x64.text.view_of()
+        // movabs r10, CAP_LIMIT (0x0001_0000_0000_0000); cmp rdx, r10; jae rel32
+        let xguard: [u8; 15] = [
+            0x49u8, 0xBAu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8,
+            0x4Cu8, 0x39u8, 0xD2u8,
+            0x0Fu8, 0x83u8,
+        ]
+        let Option.Some(xat) = native_find_bytes(xtext, xguard) else { assert false; return }
+        assert xat >= 9 && xat + 19 <= xtext.len
+        // Immediately preceded by `test rax, rax; je rel32` to the shared trap label.
+        assert xtext[xat - 9] == 0x48u8 && xtext[xat - 8] == 0x85u8 && xtext[xat - 7] == 0xC0u8
+        assert xtext[xat - 6] == 0x0Fu8 && xtext[xat - 5] == 0x84u8
+        let x_je_rel: i64 = native_le_u32(xtext, xat - 4).to_i32().to_i64()
+        let x_jae_rel: i64 = native_le_u32(xtext, xat + 15).to_i32().to_i64()
+        let x_je_tgt: i64 = xat.to_i64() + x_je_rel
+        let x_jae_tgt: i64 = (xat + 19).to_i64() + x_jae_rel
+        assert x_jae_rel > 0 && x_jae_tgt == x_je_tgt && x_jae_tgt < xtext.len.to_i64()
+        for on in [LlvmTarget.Aarch64Linux, .Aarch64MacOs] {
+            let arm = native_image(m, [0], syms, on, .None)?
+            let atext = arm.text.view_of()
+            // movz x10, #1, lsl #48 (0xD2E0_002A); subs xzr, x2, x10 (0xEB0A_005F)
+            let aguard: [u8; 8] = [0x2Au8, 0x00u8, 0xE0u8, 0xD2u8, 0x5Fu8, 0x00u8, 0x0Au8, 0xEBu8]
+            let Option.Some(aat) = native_find_bytes(atext, aguard) else { assert false; return }
+            assert aat % 4 == 0 && aat >= 8 && aat + 12 <= atext.len
+            let a_cmp0 = native_le_u32(atext, aat - 8)
+            let a_beq = native_le_u32(atext, aat - 4)
+            let a_bhs = native_le_u32(atext, aat + 8)
+            // Immediately preceded by `subs xzr, x9, #0` (0xF100_013F); `b.eq` (0x54..0), followed by `b.hs` (0x54..2).
+            assert a_cmp0 == 0xF100_013Fu32
+            assert (a_beq & 0xFF00_001Fu32) == 0x5400_0000u32
+            assert (a_bhs & 0xFF00_001Fu32) == 0x5400_0002u32
+            let a_beq_imm: i64 = ((((a_beq >> 5) & 0x7_FFFFu32) << 13).to_i32() >> 13).to_i64()
+            let a_bhs_imm: i64 = ((((a_bhs >> 5) & 0x7_FFFFu32) << 13).to_i32() >> 13).to_i64()
+            let a_beq_tgt: i64 = (aat - 4).to_i64() + a_beq_imm * 4
+            let a_bhs_tgt: i64 = (aat + 8).to_i64() + a_bhs_imm * 4
+            assert a_bhs_imm > 0 && a_bhs_tgt == a_beq_tgt && a_bhs_tgt < atext.len.to_i64()
+        }
+    }
+}
+
+test "native buffer allocation boundary checks precede filled and raw-parts header stores" {
+    for elem in [0u32, 1u32] {
+        let m = xt_base()
+        m.types.push(.Buf { elem })
+        let f = xt_fn(0, .None, [], 1, [], [1, 1, 1, 3], [])
+        let sites = NativeProgram { owner: "buffer_header" }
+        let frame = NativeFrame { homes: NativeHomes { cells: [
+            NativeHome { depth: 8, size: 8, align: 8 }, NativeHome { depth: 16, size: 8, align: 8 },
+            NativeHome { depth: 24, size: 8, align: 8 }, NativeHome { depth: 48, size: 24, align: 8 },
+        ] }, indirect: [], saved: -80 }
+        let syms: Vec<AsmSymbol> = []
+        let entries: Vec<Label> = []
+        let defs: Vec<u32> = []
+        let b = NativeBody { m, f, sites, frame, syms, entries, defs, dev: true }
+        for on in [LlvmTarget.X86_64Linux, .Aarch64MacOs] {
+            let raw = NativeCode { on, memo: abi_memo(m) }
+            raw.trap = raw.label()
+            raw.from_parts(b, 3, elem, 0, 1, .Some(2))?
+            let guard = NativeCode { on, memo: abi_memo(m) }
+            guard.imm(.Tmp, CAP_LIMIT)
+            guard.cmp(.A2, .Tmp)
+            let cap_store = NativeCode { on, memo: abi_memo(m) }
+            cap_store.st(.Fp, -32, .A2)
+            let raw_text = if raw.x86() { raw.x.bytes.into_vec() } else { raw.a.bytes.into_vec() }
+            let guard_text = if guard.x86() { guard.x.bytes.into_vec() } else { guard.a.bytes.into_vec() }
+            let store_text = if cap_store.x86() { cap_store.x.bytes.into_vec() } else { cap_store.a.bytes.into_vec() }
+            let .Some(guard_at) = native_find_bytes(raw_text.view_of(), guard_text.view_of()) else { return assert false }
+            let .Some(store_at) = native_find_bytes(raw_text.view_of(), store_text.view_of()) else { return assert false }
+            assert guard_at + guard_text.len() < store_at
+
+            let fill = NativeCode { on, memo: abi_memo(m) }
+            let l = b.layout(mut fill.memo, elem)?
+            fill.fill(b, SliceFillSpec { arena: false, saved: -80, dst: -48, count: -8, init: -16, ty: elem, size: l.size, align: l.align })
+            let relocs = if fill.x86() { fill.x.relocs } else { fill.a.relocs }
+            let call = for r in relocs {
+                if r.symbol.ends_with("blood_dev_buf_alloc_exact_buf_aligned") { break Option<u64>.Some(r.at) }
+            } else { Option<u64>.None }
+            let .Some(call_at) = call else { return assert false }
+            let header = NativeCode { on, memo: abi_memo(m) }
+            let ret = header.result()
+            header.st(.Fp, -48, ret)
+            header.ld(.Tmp, .Fp, -8)
+            header.st(.Fp, -40, .Tmp)
+            header.st(.Fp, -32, .Tmp)
+            let fill_text = if fill.x86() { fill.x.bytes.into_vec() } else { fill.a.bytes.into_vec() }
+            let header_text = if header.x86() { header.x.bytes.into_vec() } else { header.a.bytes.into_vec() }
+            let .Some(header_at) = native_find_bytes(fill_text.view_of(), header_text.view_of()) else { return assert false }
+            assert call_at < header_at
+        }
+    }
+}
+
+test "native arena_space: ArenaAllocSlice guards CAP_LIMIT to arena_out_of_memory and skips ZST fill loop" {
+    assert CAP_LIMIT == 1u64 << 48
+    let zst_x_len: u64 = 0
+    let sized_x_len: u64 = 0
+    let zst_a_len: u64 = 0
+    let sized_a_len: u64 = 0
+    for zst in [false, true] {
+        let m = xt_base()
+        m.types.push(if zst { BirTypeNode.Array { elem: 1, len: 0 } } else { BirTypeNode.Scalar { scalar: BirScalar.U8 } })
+        m.types.push(BirTypeNode.Slice { elem: 3 })
+        let init_inst: BirInst = if zst {
+            xt_inst(.MakeArrayRepeat { dst: 1, elem_ty: 1, len: 0, elem: 0 })
+        } else {
+            xt_const(1, .U8, 7)
+        }
+        let code: Vec<BirInst> = [
+            xt_const(0, .U64, 3),
+            move init_inst,
+            xt_inst(.ArenaAllocSlice { dst: 2, elem_ty: 3, len: 0, init: 1 }),
+        ]
+        let f = xt_fn(0, .None, [], 1, [], [1, 3, 4], [xt_res(move code, 0)])
+        f.uses_arena = true
+        let own = xt_counts(f)
+        own.regs.set(1, RcFlags { borrowed: true, needs_zero: false }) ?? ()
+        f.counted = .Some(move own)
+        m.functions.push(BirFunctionEntry { def: 0, function: f })
+        let sites = NativeProgram { owner: "arena_cap" }
+        // Register glue even on the ZST to verify `NativeCode.fill` skips drop-node and retain work for size 0.
+        if zst { sites.glue.insert(3, "probe") }
+        let arm = lower_dev_arm64(m, 0, [], sites.clone())?
+        let x64 = lower_dev_x64(move m, 0, [], move sites, .X86_64Linux)?
+        if zst {
+            zst_x_len = x64.text.len()
+            zst_a_len = arm.text.len()
+            let a_allocs: u64 = 0
+            for r in arm.relocs {
+                if r.symbol == "_blood_dev_arena_alloc" { a_allocs += 1 }
+                assert r.symbol != "_blood_dev_arena_link_drop"
+                assert r.symbol != "___blood_retain_probe" && r.symbol != "_blood_retain_probe" && r.symbol != "__blood_retain_probe"
+            }
+            assert a_allocs == 1
+            let x_allocs: u64 = 0
+            for r in x64.relocs {
+                if r.symbol == "blood_dev_arena_alloc" { x_allocs += 1 }
+                assert r.symbol != "blood_dev_arena_link_drop"
+                assert r.symbol != "__blood_retain_probe"
+            }
+            assert x_allocs == 1
+        } else {
+            sized_x_len = x64.text.len()
+            sized_a_len = arm.text.len()
+        }
+        let xtext = x64.text.view_of()
+        // movabs r10, CAP_LIMIT (0x0001_0000_0000_0000); cmp rax, r10; jae rel32
+        let xguard: [u8; 15] = [
+            0x49u8, 0xBAu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8,
+            0x4Cu8, 0x39u8, 0xD0u8,
+            0x0Fu8, 0x83u8,
+        ]
+        let Option.Some(xat) = native_find_bytes(xtext, xguard) else { assert false; return }
+        assert xat + 19 <= xtext.len
+        let x_jae_rel: i64 = native_le_u32(xtext, xat + 15).to_i32().to_i64()
+        let x_jae_tgt: i64 = (xat + 19).to_i64() + x_jae_rel
+        assert x_jae_rel > 0 && x_jae_tgt < xtext.len.to_i64()
+        let x_oom = for r in x64.relocs {
+            if r.section is .Text && r.symbol == "__blood_trap_arena_out_of_memory" && r.at >= x_jae_tgt.to_u64() && r.at < x_jae_tgt.to_u64() + 16 { break true }
+        } else { false }
+        assert x_oom
+        let atext = arm.text.view_of()
+        // movz x10, #1, lsl #48 (0xD2E0_002A); subs xzr, x9, x10 (0xEB0A_013F)
+        let aguard: [u8; 8] = [0x2Au8, 0x00u8, 0xE0u8, 0xD2u8, 0x3Fu8, 0x01u8, 0x0Au8, 0xEBu8]
+        let Option.Some(aat) = native_find_bytes(atext, aguard) else { assert false; return }
+        assert aat % 4 == 0 && aat + 12 <= atext.len
+        let a_bhs = native_le_u32(atext, aat + 8)
+        assert (a_bhs & 0xFF00_001Fu32) == 0x5400_0002u32
+        let a_bhs_imm: i64 = ((((a_bhs >> 5) & 0x7_FFFFu32) << 13).to_i32() >> 13).to_i64()
+        let a_bhs_tgt: i64 = (aat + 8).to_i64() + a_bhs_imm * 4
+        assert a_bhs_imm > 0 && a_bhs_tgt < atext.len.to_i64()
+        let a_oom = for r in arm.relocs {
+            if r.section is .Text && r.symbol == "_blood_dev_trap_arena_out_of_memory" && r.at >= a_bhs_tgt.to_u64() && r.at < a_bhs_tgt.to_u64() + 64 { break true }
+        } else { false }
+        assert a_oom
+    }
+    assert zst_x_len < sized_x_len && zst_a_len < sized_a_len
+}
+
+/// AAPCS64 spills a member-aligned `{ f64 @align(16), f64 }` HFA at 16-byte alignment off Darwin,
+/// which `NativeSig.place` cannot emit. Linux marks it `wide` so `native_image` rejects it with
+/// `Align16CRecordArg` (falling back to LLVM); Darwin keeps `wide = false` and emits natively.
+test "native ffi: a member-aligned HFA spilled after nine doubles is left to LLVM on Linux only" {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .F64 })
+    let def = m.refs.len().to_u32()
+    m.refs.push(.Layout { id: LayoutHash { a: def.to_u64() + 1, b: 0, c: 0, d: 0 } })
+    let ty = m.types.len().to_u32()
+    m.types.push(.Struct { def })
+    m.structs.push(BirStructDef { def, repr: .C { nopad: false },
+        fields: [BirField { name: "a", ty: 3, align: 16 }, BirField { name: "b", ty: 3 }], field_ranges: [.None, .None] })
+    m.struct_order.push(def)
+    let memo = abi_memo(m)
+    for on in [LlvmTarget.Aarch64Linux, .Aarch64MacOs] {
+        match (try arm_record(m, mut memo, ty, on)) {
+            .Ok(s) => assert s.n == 2 && s.size == 16 && s.width == 8 && s.fp == 15 && s.wide == (on is .Aarch64Linux)
+            .Err(_) => assert false
+        }
+    }
+    let d = CParam.Float { scalar: .F64 }
+    let insts: Vec<BirInst> = [
+        xt_const(0, .F64, 0x4026_0000_0000_0000), xt_const(1, .F64, 0x4036_0000_0000_0000),
+        xt_inst(.MakeStruct { dst: 2, struct_hash: def, fields: [0, 1] }),
+        xt_c(3, "take_hfa", [d, d, d, d, d, d, d, d, d, .StructVal { def }], .Int { scalar: .U64 }, [0, 0, 0, 0, 0, 0, 0, 0, 0, 2], .None),
+    ]
+    m.functions.push(BirFunctionEntry { def: 0, function: xt_fn(0, .None, [], 1, [], [3, 3, ty, 1], [xt_res(move insts, 3)]) })
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "hfa_spill_probe" }]
+    assert (try native_image(m, [0], syms, .Aarch64Linux, .None)) is .Err(.Call(.Align16CRecordArg))
+    let _ = native_image(m, [0], syms, .Aarch64MacOs, .None)?
+}
+
+test "native gap: one typed renderer formats numeric, reason, dynamic, and target gaps" {
+    assert NativeGap.text(NativeGap.Layout(7u32), .X86_64Linux) == "x64: type 7 has no native layout"
+    assert NativeGap.text(NativeGap.Local(3u32), .Aarch64MacOs) == "arm64: operand 3 out of range"
+    assert NativeGap.text(NativeGap.Extent(40016u64), .Aarch64Linux) == "arm64: frame needs 40016 bytes"
+    assert NativeGap.text(NativeGap.Target(.LinuxX64Only), .Aarch64MacOs) == "arm64: this lowerer emits Linux x86-64 SysV only"
+    assert NativeGap.text(NativeGap.Inst(.Elf64WriteRefused), .X86_64Linux) == "x64: the ELF64 writer refused the image"
+    assert NativeGap.text(NativeGap.Call(.Align16CRecordArg), .Aarch64MacOs) == "arm64: align >= 16 C record argument"
+    assert NativeGap.text(NativeGap.Call(.MarshalledCArg("cb")), .X86_64Linux) == "x64: marshalled C argument cb"
+    assert NativeGap.text(NativeGap.Call(.TargetWidthCOutWordFor("sz")), .Aarch64Linux) == "arm64: target-width C out-word sz"
+    assert NativeGap.text(NativeGap.Call(.SpecialCDispatch("objc")), .Aarch64MacOs) == "arm64: special C dispatch objc"
+    assert NativeGap.text(NativeGap.Call(.ExportGate("bad export")), .Aarch64Linux) == "arm64: bad export"
+    assert NativeGap.Op(.MonotonicNs).text(.X86_64Linux) == "x64: MonotonicNs"
+    assert NativeGap.Op(.WallNs).text(.Aarch64MacOs) == "arm64: WallNs"
+    assert NativeGap.Op(.HostIo).text(.X86_64Linux) == "x64: HostIo"
+    assert NativeGap.Frame(.BufferElementStride) == NativeGap.Frame(.BufferElementStride)
+    assert NativeGap.Op(.FloatSwitch) != NativeGap.Op(.PerfCounter)
+}
+
+test "the arm64 export gate leaves a signal_safe @c_fn to LLVM" {
+    let m = xt_base()
+    let memo = abi_memo(m)
+    let f = xt_fn(0, .Some("demo_sig"), [], 1, [], [1], [xt_res([xt_const(0, .U64, 1)], 0)])
+    a64l_export_gate(m, mut memo, f, "demo_sig", .Aapcs64)?
+    f.signal_safe = true
+    assert try { a64l_export_gate(m, mut memo, f, "demo_sig", .Aapcs64)?; false } catch { NativeGap.Call(.ExportGate(why)) => why.contains("signal_safe"), other => fail other }
+}
+
+priv fn linear_ext_sym_lookup(defs: Vec<u32>, syms: Vec<AsmSymbol>, target: Arm64Target, def: u32) -> Option<str> {
+    if defs.contains(def) { return .None }
+    match asm_symbol_lookup(syms, def) {
+        .Some(name) => .Some(arm64_symbol(target, name))
+        .None => .None
+    }
+}
+
+priv fn native_test_const_def(def: u32, ty: u32, move baked: Option<BirConstValue>) -> BirConstDef {
+    BirConstDef {
+        def
+        ty
+        init_fn: xt_fn(def, .None, [], ty, [], [], [])
+        value: .None
+        blob: .None
+        baked
+    }
+}
+
+priv fn native_test_lit_eq(a: Option<BirLiteral>, b: Option<BirLiteral>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(.Unit), .Some(.Unit)) => true
+        (.Some(.Bool { value: x }), .Some(.Bool { value: y })) => x == y
+        (.Some(.Scalar { scalar: sx, bits: bx }), .Some(.Scalar { scalar: sy, bits: by })) => sx == sy && bx == by
+        _ => false
+    }
+}
+
+test "native symbol index and arm64 ext_syms match linear first-match scan" {
+    let empty_syms: Vec<AsmSymbol> = []
+    let empty_defs: Vec<u32> = []
+    let c_empty = NativeCode { on: .X86_64Linux, memo: abi_memo(empty_module()) }
+    assert native_lookup_sym(mut c_empty, empty_syms, 0) is .None
+    assert c_empty.sym_index is .None
+    assert native_ext_syms(empty_defs, empty_syms, .AppleArm64).len() == 0
+
+    let syms: Vec<AsmSymbol> = [
+        AsmSymbol { def: 1, symbol: "local_first" }
+        AsmSymbol { def: 2, symbol: "ext_first" }
+        AsmSymbol { def: 2, symbol: "ext_shadowed" }
+        AsmSymbol { def: 3, symbol: "local_three" }
+        AsmSymbol { def: 1, symbol: "local_shadowed" }
+        AsmSymbol { def: 4, symbol: "ext_four" }
+        AsmSymbol { def: 0xFFFF_FFFEu32, symbol: "sparse_hi" }
+        AsmSymbol { def: 0xFFFF_FFFEu32, symbol: "sparse_shadowed" }
+    ]
+    for i in 100u32..260u32 {
+        syms.push(AsmSymbol { def: i, symbol: "sym_$i" })
+    }
+    syms.push(AsmSymbol { def: 150u32, symbol: "sym_150_dup" })
+
+    // Verify native_lookup_sym matches asm_symbol_lookup across duplicates, missing keys, and rehash.
+    let c = NativeCode { on: .X86_64Linux, memo: abi_memo(empty_module()) }
+    for probe in [0u32, 1, 2, 3, 4, 5, 100, 150, 259, 260, 0xFFFF_FFFEu32, 0xFFFF_FFFFu32] {
+        assert native_lookup_sym(mut c, syms, probe) == asm_symbol_lookup(syms, probe)
+    }
+    assert c.sym_index is .Some
+
+    // Verify native_ext_syms for 0, 1 (fast path), and multiple (Set path, including duplicate) local defs.
+    for defs in [empty_defs, [1u32], [1u32, 3u32, 1u32]] {
+        for target in [Arm64Target.AppleArm64, .Aapcs64] {
+            let ext_a = native_ext_syms(defs, syms, target)
+            let ext_b = native_ext_syms(defs, syms, target)
+            assert ext_a.len() == ext_b.len()
+            for probe in [0u32, 1, 2, 3, 4, 5, 100, 150, 259, 260, 0xFFFF_FFFEu32, 0xFFFF_FFFFu32] {
+                let want = linear_ext_sym_lookup(defs, syms, target, probe)
+                assert ext_a.get_cloned(probe) == want
+                assert ext_b.get_cloned(probe) == want
+            }
+        }
+    }
+
+    // End-to-end: duplicate syms preserve first-match names for defined symbols and external calls.
+    let m = xt_base()
+    let f0 = xt_fn(0, .None, [], 1, [], [1], [xt_res([xt_const(0, .U64, 7)], 0)])
+    let f1 = xt_fn(1, .None, [], 1, [], [1, 1], [xt_res([
+        xt_inst(.Call { dst: 0, callee: 0, args: [] })
+        xt_inst(.Call { dst: 1, callee: 2, args: [] })
+    ], 1)])
+    let f2 = xt_fn(2, .None, [], 1, [], [], [])
+    m.functions.push(BirFunctionEntry { def: 0, function: f0 })
+    m.functions.push(BirFunctionEntry { def: 1, function: f1 })
+    m.functions.push(BirFunctionEntry { def: 2, function: f2 })
+    let call_syms: Vec<AsmSymbol> = [
+        AsmSymbol { def: 1, symbol: "caller_one" }
+        AsmSymbol { def: 0, symbol: "callee_zero" }
+        AsmSymbol { def: 2, symbol: "ext_two" }
+        AsmSymbol { def: 1, symbol: "caller_dup" }
+        AsmSymbol { def: 0, symbol: "callee_dup" }
+        AsmSymbol { def: 2, symbol: "ext_dup" }
+    ]
+    for on in [LlvmTarget.X86_64Linux, .Aarch64Linux, .Aarch64MacOs] {
+        let prefix = if on is .Aarch64MacOs { "_" } else { "" }
+        let img = native_image(m, [1u32, 0u32], call_syms, on, .None)?
+        assert img.symbols[0].name == "${prefix}caller_one"
+        assert img.symbols[1].name == "${prefix}callee_zero"
+        let has_ext = for r in img.relocs {
+            assert r.symbol != "${prefix}ext_dup" && r.symbol != "${prefix}callee_dup" && r.symbol != "${prefix}caller_dup"
+            if r.symbol == "${prefix}ext_two" { break true }
+        } else { false }
+        assert has_ext
+    }
+}
+
+test "native constant lowering caches ConstIndex with duplicate, sparse, and trap parity" {
+    let m = xt_base()
+    m.types.push(BirTypeNode.Str) // type 3
+    for i in 0u32..40u32 {
+        m.refs.push(BirRef.Callee { sym: SymbolHash { a: i.to_u64(), b: 0, c: 0, d: 0 } })
+        m.baked.push(BirConstNode.Scalar { scalar: .U64, bits: i.to_u64() })
+        m.consts.push(native_test_const_def(i + 10, 1, .Some(.Value { value: i })))
+        m.const_order.push(i + 10)
+    }
+    let idx_str_a = m.baked.len().to_u32()
+    m.baked.push(BirConstNode.Str { value: "first_text_value_past_sso_limit" })
+    let idx_str_b = m.baked.len().to_u32()
+    m.baked.push(BirConstNode.Str { value: "shadowed_text_value_past_sso_limit" })
+    let idx_u64_a = m.baked.len().to_u32()
+    m.baked.push(BirConstNode.Scalar { scalar: .U64, bits: 0x1234_5678u64 })
+    let idx_u64_b = m.baked.len().to_u32()
+    m.baked.push(BirConstNode.Scalar { scalar: .U64, bits: 0x9999_9999u64 })
+    let idx_sparse = m.baked.len().to_u32()
+    m.baked.push(BirConstNode.Scalar { scalar: .U64, bits: 0xCAFEu64 })
+    // Dense duplicate str (def 2), duplicate u64 (def 5), duplicate u64 with a shadowed trap (def 3), and sparse u64 (def 999).
+    let trap = BirConstTrap { kind: .DivisionByZero, def: 3, expr_id: .None }
+    m.consts.push(native_test_const_def(2, 3, .Some(.Value { value: idx_str_a })))
+    m.consts.push(native_test_const_def(2, 3, .Some(.Value { value: idx_str_b })))
+    m.consts.push(native_test_const_def(3, 1, .Some(.Value { value: idx_u64_a })))
+    m.consts.push(native_test_const_def(3, 1, .Some(.Trap { trap })))
+    m.consts.push(native_test_const_def(5, 1, .Some(.Value { value: idx_u64_a })))
+    m.consts.push(native_test_const_def(5, 1, .Some(.Value { value: idx_u64_b })))
+    m.consts.push(native_test_const_def(999, 1, .Some(.Value { value: idx_sparse })))
+    m.const_order.push(2)
+    m.const_order.push(3)
+    m.const_order.push(5)
+    m.const_order.push(999)
+
+    let idx = const_index(m)
+    for probe in [0u32, 2, 3, 5, 15, 999, 1234] {
+        assert static_const_text_in(m, idx, probe) == static_const_text(m, probe)
+        assert native_test_lit_eq(baked_const_literal_in(m, idx, probe, 1), baked_const_literal(m, probe, 1))
+    }
+
+    // Inline lowering via cached ConstIndex must match direct StrConst/Const literals byte-for-byte.
+    let f_load = xt_fn(0, .None, [], 1, [], [3, 1, 1, 1], [xt_res([
+        xt_inst(.LoadConstDef { dst: 0, def_hash: 2 })
+        xt_inst(.LoadConstDef { dst: 1, def_hash: 3 })
+        xt_inst(.LoadConstDef { dst: 2, def_hash: 5 })
+        xt_inst(.LoadConstDef { dst: 3, def_hash: 999 })
+    ], 3)])
+    let f_lit = xt_fn(0, .None, [], 1, [], [3, 1, 1, 1], [xt_res([
+        xt_inst(.StrConst { dst: 0, value: "first_text_value_past_sso_limit" })
+        xt_const(1, .U64, 0x1234_5678u64)
+        xt_const(2, .U64, 0x1234_5678u64)
+        xt_const(3, .U64, 0xCAFEu64)
+    ], 3)])
+    let m_load = m.clone()
+    m_load.functions.push(BirFunctionEntry { def: 0, function: f_load })
+    let m_lit = m.clone()
+    m_lit.functions.push(BirFunctionEntry { def: 0, function: f_lit })
+    let syms: Vec<AsmSymbol> = [
+        AsmSymbol { def: 0, symbol: "probe" }
+        AsmSymbol { def: 2, symbol: "g_str" }
+        AsmSymbol { def: 2, symbol: "g_str_dup" }
+        AsmSymbol { def: 3, symbol: "g_u64" }
+        AsmSymbol { def: 5, symbol: "g_u64_dup_def" }
+        AsmSymbol { def: 999, symbol: "g_sparse" }
+    ]
+    for on in [LlvmTarget.X86_64Linux, .Aarch64Linux] {
+        let a = native_image(m_load, [0u32], syms, on, .None)?
+        let b = native_image(m_lit, [0u32], syms, on, .None)?
+        assert a.text == b.text && a.rodata == b.rodata && a.relocs.len() == b.relocs.len()
+    }
+
+    // Adding an active (non-shadowed) trap disables inlining and falls back to the first-match symbol.
+    let m_trap = m_load.clone()
+    let live_trap = BirConstTrap { kind: .DivisionByZero, def: 4, expr_id: .None }
+    m_trap.consts.push(native_test_const_def(4, 1, .Some(.Trap { trap: live_trap })))
+    m_trap.const_order.push(4)
+    let trap_idx = const_index(m_trap)
+    assert static_const_text_in(m_trap, trap_idx, 2) is .None && static_const_text(m_trap, 2) is .None
+    assert baked_const_literal_in(m_trap, trap_idx, 3, 1) is .None && baked_const_literal(m_trap, 3, 1) is .None
+    for on in [LlvmTarget.X86_64Linux, .Aarch64Linux] {
+        let img = native_image(m_trap, [0u32], syms, on, .None)?
+        let saw_str = for r in img.relocs {
+            assert r.symbol != "g_str_dup"
+            if r.symbol == "g_str" { break true }
+        } else { false }
+        let saw_u64 = for r in img.relocs { if r.symbol == "g_u64" { break true } } else { false }
+        let saw_sparse = for r in img.relocs { if r.symbol == "g_sparse" { break true } } else { false }
+        assert saw_str && saw_u64 && saw_sparse
+    }
+}
+
+test "native constant buffer lowering reuses ConstIndex and field_ty_at_in" {
+    let m = xt_base()
+    m.types.push(BirTypeNode.Buf { elem: 1u32 })      // 3
+    m.types.push(BirTypeNode.Struct { def: 60u32 })   // 4: Inner (align 32 items)
+    m.types.push(BirTypeNode.Struct { def: 61u32 })   // 5: Outer
+    for i in 0u32..40u32 {
+        m.refs.push(BirRef.Callee { sym: SymbolHash { a: i.to_u64(), b: 0, c: 0, d: 0 } })
+    }
+    m.structs.push(BirStructDef {
+        def: 60u32
+        fields: [BirField { name: "pad", ty: 1u32 }, BirField { name: "items", ty: 3u32, align: 32u32 }]
+        field_ranges: [.None, .None]
+    })
+    m.structs.push(BirStructDef {
+        def: 61u32
+        fields: [BirField { name: "inner", ty: 4u32 }, BirField { name: "tail", ty: 1u32 }]
+        field_ranges: [.None, .None]
+    })
+    for i in 0u32..17u32 {
+        m.structs.push(BirStructDef { def: 100u32 + i, fields: [], field_ranges: [] })
+    }
+    // Shadowed duplicate Inner with scalar `items`; first-wins must keep the buffer field.
+    m.structs.push(BirStructDef {
+        def: 60u32
+        fields: [BirField { name: "pad", ty: 1u32 }, BirField { name: "items", ty: 1u32 }]
+        field_ranges: [.None, .None]
+    })
+    m.baked = [
+        BirConstNode.Scalar { scalar: BirScalar.U64, bits: 7u64 }
+        BirConstNode.Array { items: [0u32, 0u32, 0u32] }
+        BirConstNode.Array { items: [0u32] }
+        BirConstNode.Struct { def: 60u32, fields: [BirConstField { name: "pad", value: 0u32 }, BirConstField { name: "items", value: 1u32 }] }
+        BirConstNode.Struct { def: 61u32, fields: [BirConstField { name: "inner", value: 3u32 }, BirConstField { name: "tail", value: 0u32 }] }
+        BirConstNode.Struct { def: 60u32, fields: [BirConstField { name: "pad", value: 0u32 }, BirConstField { name: "items", value: 2u32 }] }
+        BirConstNode.Struct { def: 61u32, fields: [BirConstField { name: "inner", value: 5u32 }, BirConstField { name: "tail", value: 0u32 }] }
+    ]
+    let syms: Vec<AsmSymbol> = [
+        AsmSymbol { def: 0u32, symbol: "buf_probe" }
+        AsmSymbol { def: 6u32, symbol: "g_buf" }
+        AsmSymbol { def: 6u32, symbol: "g_buf_dup" }
+        AsmSymbol { def: 1000u32, symbol: "g_buf_sparse" }
+    ]
+
+    // Empty `m.consts` fails cleanly without allocating `ConstIndex`.
+    let m_empty_len = m.clone()
+    m_empty_len.functions.push(BirFunctionEntry { def: 0u32, function: xt_fn(0u32, .None, [], 1u32, [], [1u32], [xt_res([
+        xt_inst(BirOp.BufLen { dst: 0u32, source: BirBufRead.Const { def: 6u32, fields: [0u64, 1u64] } })
+    ], 0u32)]) })
+    let m_empty_get = m.clone()
+    m_empty_get.functions.push(BirFunctionEntry { def: 0u32, function: xt_fn(0u32, .None, [], 1u32, [], [1u32, 1u32], [xt_res([
+        xt_const(0u32, .U64, 0u64)
+        xt_inst(BirOp.BufGet { dst: 1u32, source: BirBufRead.Const { def: 6u32, fields: [0u64, 1u64] }, index: 0u32, bounds: Bounds.Proved, take: false })
+    ], 1u32)]) })
+    assert (try native_image(m_empty_len, [0u32], syms, .X86_64Linux, .None)) is .Err(.Const(.BufferLength))
+    assert (try native_image(m_empty_get, [0u32], syms, .X86_64Linux, .None)) is .Err(.Const(.UnknownBuffer))
+
+    // Dense duplicate (def 6) and sparse duplicate (def 1000): first-wins selects Outer (ty 5, len 3).
+    m.consts = [
+        native_test_const_def(6u32, 5u32, .Some(.Value { value: 4u32 }))
+        native_test_const_def(6u32, 1u32, .Some(.Value { value: 6u32 }))
+        native_test_const_def(1000u32, 5u32, .Some(.Value { value: 4u32 }))
+        native_test_const_def(1000u32, 1u32, .Some(.Value { value: 6u32 }))
+    ]
+    m.const_order = [6u32, 1000u32]
+    let m_len = m.clone()
+    m_len.functions.push(BirFunctionEntry { def: 0u32, function: xt_fn(0u32, .None, [], 1u32, [], [1u32, 1u32], [xt_res([
+        xt_inst(BirOp.BufLen { dst: 0u32, source: BirBufRead.Const { def: 6u32, fields: [0u64, 1u64] } })
+        xt_inst(BirOp.BufLen { dst: 1u32, source: BirBufRead.Const { def: 1000u32, fields: [0u64, 1u64] } })
+    ], 1u32)]) })
+    let m_lit = m.clone()
+    m_lit.functions.push(BirFunctionEntry { def: 0u32, function: xt_fn(0u32, .None, [], 1u32, [], [1u32, 1u32], [xt_res([
+        xt_const(0u32, .U64, 3u64)
+        xt_const(1u32, .U64, 3u64)
+    ], 1u32)]) })
+    let m_get = m.clone()
+    m_get.functions.push(BirFunctionEntry { def: 0u32, function: xt_fn(0u32, .None, [], 1u32, [], [1u32, 1u32, 1u32], [xt_res([
+        xt_const(0u32, .U64, 0u64)
+        xt_inst(BirOp.BufGet { dst: 1u32, source: BirBufRead.Const { def: 6u32, fields: [0u64, 1u64] }, index: 0u32, bounds: Bounds.Proved, take: false })
+        xt_inst(BirOp.BufGet { dst: 2u32, source: BirBufRead.Const { def: 1000u32, fields: [0u64, 1u64] }, index: 0u32, bounds: Bounds.Proved, take: false })
+    ], 2u32)]) })
+    let m_oob = m.clone()
+    m_oob.functions.push(BirFunctionEntry { def: 0u32, function: xt_fn(0u32, .None, [], 1u32, [], [1u32, 1u32], [xt_res([
+        xt_const(0u32, .U64, 0u64)
+        xt_inst(BirOp.BufGet { dst: 1u32, source: BirBufRead.Const { def: 6u32, fields: [0u64, 9u64] }, index: 0u32, bounds: Bounds.Proved, take: false })
+    ], 1u32)]) })
+    for on in [LlvmTarget.X86_64Linux, .Aarch64Linux] {
+        let a = native_image(m_len, [0u32], syms, on, .None)?
+        let b = native_image(m_lit, [0u32], syms, on, .None)?
+        assert a.text == b.text && a.rodata == b.rodata && a.relocs.len() == b.relocs.len()
+        let g = native_image(m_get, [0u32], syms, on, .None)?
+        let saw_dense = for r in g.relocs { assert r.symbol != "g_buf_dup"; if r.symbol == "g_buf" { break true } } else { false }
+        let saw_sparse = for r in g.relocs { if r.symbol == "g_buf_sparse" { break true } } else { false }
+        assert saw_dense && saw_sparse
+        assert (try native_image(m_oob, [0u32], syms, on, .None)) is .Err(.Layout(4u32))
+    }
+
+    // Active trap lowers `BufLen` to 0 across both dense and sparse constants.
+    let trap = BirConstTrap { kind: .DivisionByZero, def: 7u32, expr_id: .None }
+    m_len.consts.push(native_test_const_def(7u32, 1u32, .Some(.Trap { trap })))
+    m_len.const_order.push(7u32)
+    let m_zero = m.clone()
+    m_zero.functions.push(BirFunctionEntry { def: 0u32, function: xt_fn(0u32, .None, [], 1u32, [], [1u32, 1u32], [xt_res([
+        xt_const(0u32, .U64, 0u64)
+        xt_const(1u32, .U64, 0u64)
+    ], 1u32)]) })
+    for on in [LlvmTarget.X86_64Linux, .Aarch64Linux] {
+        let a = native_image(m_len, [0u32], syms, on, .None)?
+        let b = native_image(m_zero, [0u32], syms, on, .None)?
+        assert a.text == b.text && a.rodata == b.rodata && a.relocs.len() == b.relocs.len()
+    }
+}
+
+priv fn native_test_opt_enum(def: u32, payload_ty: u32) -> BirEnumDef {
+    BirEnumDef {
+        def
+        group: []
+        variants: [
+            BirVariantDef { name: "None", fields: [], field_ranges: [] }
+            BirVariantDef { name: "Some", fields: [BirField { name: "value", ty: payload_ty }], field_ranges: [.None] }
+        ]
+    }
+}
+
+priv fn native_test_inner_linear(m: BirModule, ty: u32) -> Option<u32> {
+    let .Enum { def } = m.types[ty.to_u64()] else { return .None }
+    let row = enum_at(m, def) ?? return .None
+    let opt = m.enums[row.to_u64()]
+    if opt.variants.len() != 2 || opt.variants[1].fields.len() != 1 { return .None }
+    .Some(opt.variants[1].fields[0].ty)
+}
+
+test "native_c_inner matches enum_at via AbiMemo across duplicate, sparse, missing and malformed enums" {
+    let m = xt_base()
+    m.types.push(.Scalar(.U8))  // 3
+    m.types.push(.Scalar(.U32)) // 4
+    for i in 0u32..32u32 {
+        m.refs.push(.Layout { id: LayoutHash { a: (i + 10).to_u64(), b: 0, c: 0, d: 0 } })
+        m.enums.push(native_test_opt_enum(i + 10, if i % 2 == 0 { 1 } else { 3 }))
+        m.enum_order.push(i + 10)
+    }
+    // Duplicate def 5: first row yields type 4 (u32), shadowed row yields type 3 (u8).
+    m.enums.push(native_test_opt_enum(5, 4))
+    m.enums.push(native_test_opt_enum(5, 3))
+    // Sparse def 900 yields type 3 (u8).
+    m.enums.push(native_test_opt_enum(900, 3))
+    // Malformed enum (single variant) and 2-variant enum with 2 fields on variant 1.
+    m.enums.push(BirEnumDef { def: 901, group: [], variants: [BirVariantDef { name: "Only", fields: [], field_ranges: [] }] })
+    m.enums.push(BirEnumDef {
+        def: 902
+        group: []
+        variants: [
+            BirVariantDef { name: "None", fields: [], field_ranges: [] }
+            BirVariantDef {
+                name: "Pair"
+                fields: [BirField { name: "a", ty: 1 }, BirField { name: "b", ty: 3 }]
+                field_ranges: [.None, .None]
+            }
+        ]
+    })
+    let ty_dup = m.types.len().to_u32(); m.types.push(.Enum { def: 5 })
+    let ty_mid = m.types.len().to_u32(); m.types.push(.Enum { def: 25 })
+    let ty_sparse = m.types.len().to_u32(); m.types.push(.Enum { def: 900 })
+    let ty_one = m.types.len().to_u32(); m.types.push(.Enum { def: 901 })
+    let ty_pair = m.types.len().to_u32(); m.types.push(.Enum { def: 902 })
+    let ty_missing = m.types.len().to_u32(); m.types.push(.Enum { def: 999 })
+
+    let memo = abi_memo(m)
+    let f = xt_fn(0, .None, [], 1, [], [1], [xt_res([xt_const(0, .U64, 0)], 0)])
+    let sites = NativeProgram { owner: "inner" }
+    let frame = NativeFrame { homes: NativeHomes {}, indirect: [] }
+    let syms: Vec<AsmSymbol> = []
+    let entries: Vec<Label> = []
+    let defs: Vec<u32> = []
+    let b = NativeBody { m, f, sites, frame, syms, entries, defs, dev: false }
+
+    for ty in [1u32, ty_dup, ty_mid, ty_sparse, ty_one, ty_pair, ty_missing] {
+        let got = try native_c_inner(b, memo, ty)
+        match (got, native_test_inner_linear(m, ty)) {
+            (.Ok(a), .Some(w)) => assert a == w
+            (.Err(.Layout(bad)), .None) => assert bad == ty
+            _ => assert false
+        }
+    }
+    assert native_c_inner(b, memo, ty_dup)? == 4
+    assert native_c_inner(b, memo, ty_mid)? == 3
+    assert native_c_inner(b, memo, ty_sparse)? == 3
+}
+
+test "SpillLife.extend and spill_lives stop at other_defs without dirtying seen or leaking stamps" {
+    // 0 -> 1 -> 2 -> 3, with a self-loop 1 -> 1.
+    let cfg: Vec<SpillBlock> = [
+        SpillBlock { first: 0, last: 2, preds: [] }
+        SpillBlock { first: 3, last: 5, preds: [0, 1] }
+        SpillBlock { first: 6, last: 8, preds: [1] }
+        SpillBlock { first: 9, last: 11, preds: [2] }
+    ]
+
+    // Write-after-read in block 1 (later moved to other_defs by a write in 3) must still
+    // process block 1 from initial entries, reaching block 0, while handling an out-of-range def.
+    let war = SpillLife {}
+    war.touch(1, 4, false)
+    war.touch(1, 5, true)
+    war.touch(std.u64.MAX, 6, true)
+    war.touch(3, 10, true)
+    war.touch(2, 7, false)
+    let seen = Vec.filled(4, 0u64)
+    war.extend(cfg, mut seen, 1)
+    assert war.first is .Some(0) && war.last == 10
+    assert war.entries.len() == 0
+    assert seen == [1u64, 1u64, 1u64, 0u64]
+
+    // A stamp of 0 with non-zero initial seen still kills at other_defs without dirtying seen[0].
+    let z = SpillLife {}
+    z.touch(0, 1, true)
+    z.touch(3, 10, true)
+    z.touch(2, 7, false)
+    let zseen = Vec.filled(4, 9u64)
+    z.extend(cfg, mut zseen, 0)
+    assert z.first is .Some(1) && z.last == 10
+    assert zseen == [9u64, 0u64, 0u64, 9u64]
+
+    // Pre-filling defs with seen's unused sentinel lets callers reuse extend_with across 0 and 1;
+    // entering at block 3 makes both calls inspect untouched sentinel slot pdefs[2].
+    let pseen = Vec.filled(4, 9u64)
+    let pdefs = Vec.filled(4, 9u64)
+    let p0 = SpillLife {}
+    p0.touch(1, 4, true)
+    p0.touch(3, 9, false)
+    p0.touch(3, 10, true)
+    p0.extend_with(cfg, mut pseen, mut pdefs, 0)
+    assert p0.first is .Some(4) && p0.last == 10
+    assert pseen == [9u64, 9u64, 0u64, 0u64]
+    assert pdefs == [9u64, 0u64, 9u64, 9u64]
+
+    let p1 = SpillLife {}
+    p1.touch(0, 1, true)
+    p1.touch(3, 9, false)
+    p1.touch(3, 10, true)
+    p1.first = .None
+    p1.extend_with(cfg, mut pseen, mut pdefs, 1)
+    assert p1.first is .Some(3) && p1.last == 10
+    assert pseen == [9u64, 1u64, 1u64, 1u64]
+    assert pdefs == [1u64, 0u64, 9u64, 9u64]
+
+    // Reuse seen and defs across extend_with calls: slot A's kill in block 1 must not leak to slot B.
+    let rseen = Vec.filled(4, 0u64)
+    let rdefs: Vec<u64> = []
+    let empty = SpillLife {}
+    empty.other_defs.push(1)
+    empty.extend_with(cfg, mut rseen, mut rdefs, 1)
+    assert rdefs.len() == 0
+
+    let a = SpillLife {}
+    a.touch(1, 4, true)
+    a.touch(3, 10, true)
+    a.touch(2, 7, false)
+    a.extend_with(cfg, mut rseen, mut rdefs, 2)
+    assert a.first is .Some(4) && a.last == 10
+    assert rdefs.len() == 4
+    assert rseen[1] == 0 && rseen[2] == 2
+
+    let b = SpillLife {}
+    b.touch(0, 1, true)
+    b.touch(3, 10, true)
+    b.touch(2, 7, false)
+    b.first = .None
+    b.extend_with(cfg, mut rseen, mut rdefs, 3)
+    assert b.first is .Some(3) && b.last == 10
+    assert rseen[0] == 0 && rseen[1] == 3 && rseen[2] == 3
+
+    // End-to-end spill_lives with two locals sharing the lazy defs vector:
+    // s0 is written in bb1 and bb3 and read in bb2 (stamps defs[1] and stops at bb1);
+    // s1 is written in bb3 and bb4 and read in bb2 (has non-empty other_defs so it reads defs[1],
+    // and must cross bb1 all the way back to bb0 at offset 0).
+    let m = xt_base()
+    let memo = abi_memo(m)
+    let bb0 = xt_block(0, [xt_const(0, .U64, 1)], .Jump { target: 1 })
+    let bb1 = xt_block(1, [xt_store(0, 0)], .Jump { target: 2 })
+    let bb2 = xt_block(2, [xt_load(1, 0), xt_load(2, 1), xt_bin(3, 1, .IntAddWrap, 1, 2)], .Jump { target: 3 })
+    let bb3 = xt_block(3, [xt_store(0, 3), xt_store(1, 3)], .Jump { target: 4 })
+    let bb4 = xt_block(4, [xt_store(1, 3)], .Return { value: 3, origin: .None })
+    let slots: Vec<BirSlot> = [xt_slot(0, "s0", 1, .Local), xt_slot(1, "s1", 1, .Local)]
+    let f = xt_fn(0, .None, [], 1, move slots, [1, 1, 1, 1], [bb0, bb1, bb2, bb3, bb4])
+    let lives = spill_lives(m, mut memo, f, .None)?
+    assert lives[4].other_defs == [1u64] && lives[5].other_defs == [3u64]
+    assert lives[4].first is .Some(4) && lives[5].first is .Some(0)
+}
+
+priv fn nt_buf_slice_module(elem: BirTypeNode, align: u32, kind: u64, writable: bool, bounds: Bounds) -> (BirModule, u32) {
+    // kind: 0 = buf<T>, 1 = [T; 0], 2 = view [T; 0], 3 = [T; 4], 4 = [T]
+    let m = xt_base()
+    let elem_ty = m.types.len().to_u32()
+    m.types.push(elem.clone())
+    let actual_elem = if align > 0 {
+        let (_, _, rec) = jt_array_record(mut m, elem_ty, 1, align)
+        rec
+    } else { elem_ty }
+    let src_ty = m.types.len().to_u32()
+    match kind {
+        0 => m.types.push(.Buf { elem: actual_elem })
+        1 => m.types.push(.Array { elem: actual_elem, len: 0 })
+        2 => {
+            m.types.push(.Array { elem: actual_elem, len: 0 })
+            let arr = src_ty
+            src_ty = m.types.len().to_u32()
+            m.types.push(.View { elem: arr })
+        }
+        3 => m.types.push(.Array { elem: actual_elem, len: 4 })
+        _ => m.types.push(.Slice { elem: actual_elem })
+    }
+    let slice_ty = m.types.len().to_u32()
+    m.types.push(.Slice { elem: actual_elem })
+    let slots: Vec<BirSlot> = [jslot(0, "src", src_ty), jslot(1, "lo", 1), jslot(2, "hi", 1)]
+    let params: Vec<BirParam> = [
+        jparam("src", 0, src_ty, if writable { .Inout } else { .Read }),
+        jparam("lo", 1, 1, .Read),
+        jparam("hi", 2, 1, .Read),
+    ]
+    let code: Vec<BirInst> = [
+        xt_load(0, 1),
+        xt_load(1, 2),
+        xt_inst(.BufSlice { dst: 2, elem_ty: actual_elem, place: jp(0), start: 0, end: 1, writable, bounds }),
+        xt_inst(.RtSlicePtr { dst: 3, src: 2 }),
+    ]
+    let f = xt_fn(0, .None, move params, 1, move slots, [1, 1, slice_ty, 1], [xt_res(move code, 3)])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    (m, src_ty)
+}
+
+priv fn nt_has_reloc(img: ObjImage, name: str) -> bool {
+    for r in img.relocs { if r.symbol == name { return true } }
+    false
+}
+
+priv fn nt_counts(f: BirFunction) -> FnOwnership {
+    let own = xt_counts(f)
+    for i in 0..f.slots.len() {
+        let is_param = !(f.slots[i].kind is .Local | .Temp)
+        own.slots.push(RcFlags { borrowed: is_param, needs_zero: false })
+        own.blocks[0].entry.push(if is_param { SlotState.Init } else { SlotState.Uninit })
+    }
+    own
+}
+
+test "native buf_slice: null guard, alignment sentinel, and empty-array parity across targets" {
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "bs_probe" }]
+    // x64: `test rax, rax; je rel32`
+    let x_null: [u8; 5] = [0x48u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x84u8]
+    // x64: `lea rax, [rip + sym]`
+    let x_lea: [u8; 3] = [0x48u8, 0x8Du8, 0x05u8]
+    // x64: `cmp rdx, r8; ja`
+    let x_bnd: [u8; 5] = [0x4Cu8, 0x39u8, 0xC2u8, 0x0Fu8, 0x87u8]
+    // arm64: `cmp x9, #0` (`subs xzr, x9, #0`)
+    let a_null: [u8; 4] = [0x3Fu8, 0x01u8, 0x00u8, 0xF1u8]
+    // arm64: `adr x9, #8`
+    let a_adr: [u8; 4] = [0x49u8, 0x00u8, 0x00u8, 0x10u8]
+
+    for writable in [false, true] {
+        for (elem, align, eff_align, want_dev_sym) in [
+            (BirTypeNode.Scalar { scalar: .U8 }, 0u32, 1u64, true),
+            (BirTypeNode.Scalar { scalar: .U64 }, 0u32, 8u64, true),
+            (BirTypeNode.Array { elem: 1, len: 0 }, 0u32, 8u64, true),
+            (BirTypeNode.Scalar { scalar: .U64 }, 16u32, 16u64, true),
+            (BirTypeNode.Scalar { scalar: .U64 }, 128u32, 128u64, false),
+        ] {
+            let (m, src_ty) = nt_buf_slice_module(elem, align, 0, writable, .Checked)
+            let x64 = native_image(m, [0], syms, .X86_64Linux, .None)?
+            let xt = x64.text.view_of()
+            assert !nt_has_reloc(x64, "__blood_buf_empty")
+            let Option.Some(xb) = native_find_bytes(xt, x_bnd) else { assert false; return }
+            let Option.Some(xn) = native_find_bytes(xt, x_null) else { assert false; return }
+            assert xb < xn && xn + 9 <= xt.len
+            let x_rel: i64 = native_le_u32(xt, xn + 5).to_i32().to_i64()
+            let x_empty: u64 = (xn.to_i64() + 9 + x_rel).to_u64()
+            assert x_rel > 0 && x_empty + 3 <= xt.len && xt[x_empty..x_empty + 3].eq(x_lea)
+            assert x_empty >= 5 && xt[x_empty - 5] == 0xE9u8
+            let x_jmp: i64 = native_le_u32(xt, x_empty - 4).to_i32().to_i64()
+            let x_done: u64 = (x_empty.to_i64() + x_jmp).to_u64()
+            // `jmp done` lands directly on `mov [rbp+disp8], rax; mov [rbp+disp8+8], rcx`.
+            assert x_jmp > 0 && x_done + 8 <= xt.len
+            assert xt[x_done] == 0x48u8 && xt[x_done + 1] == 0x89u8 && xt[x_done + 2] == 0x45u8
+            assert xt[x_done + 4] == 0x48u8 && xt[x_done + 5] == 0x89u8 && xt[x_done + 6] == 0x4Du8
+
+            for on in [LlvmTarget.Aarch64Linux, .Aarch64MacOs] {
+                let arm = native_image(m, [0], syms, on, .None)?
+                let at = arm.text.view_of()
+                let Option.Some(an) = native_find_bytes(at, a_null) else { assert false; return }
+                assert an % 4 == 0 && an + 8 <= at.len
+                let beq = native_le_u32(at, an + 4)
+                assert (beq & 0xFF00_001Fu32) == 0x5400_0000u32
+                let a_imm: i64 = ((((beq >> 5) & 0x7_FFFFu32) << 13).to_i32() >> 13).to_i64()
+                let a_empty: u64 = ((an + 4).to_i64() + a_imm * 4).to_u64()
+                assert a_imm > 0 && a_empty + 4 <= at.len && a_empty >= 4
+                let b_done = native_le_u32(at, a_empty - 4)
+                assert (b_done & 0xFC00_0000u32) == 0x1400_0000u32
+                let bd_imm: i64 = ((((b_done & 0x03FF_FFFFu32) << 6).to_i32()) >> 6).to_i64()
+                let a_done: u64 = ((a_empty - 4).to_i64() + bd_imm * 4).to_u64()
+                // `b done` lands directly on `stur x9, [x29, #off]; stur x3, [x29, #off+8]`.
+                assert a_done > a_empty && a_done + 8 <= at.len
+                assert (native_le_u32(at, a_done) & 0xFFE0_0FFFu32) == 0xF800_03A9u32
+                assert (native_le_u32(at, a_done + 4) & 0xFFE0_0FFFu32) == 0xF800_03A3u32
+                if eff_align <= 4 {
+                    assert native_le_u32(at, a_empty) == 0x1000_0049u32
+                } else {
+                    let bl_w = native_le_u32(at, a_empty)
+                    assert (bl_w & 0xFC00_0000u32) == 0x9400_0000u32
+                    let bl_imm: i64 = ((((bl_w & 0x03FF_FFFFu32) << 6).to_i32()) >> 6).to_i64()
+                    let stub: u64 = (a_empty.to_i64() + bl_imm * 4).to_u64()
+                    assert stub > a_done && stub + 8 + eff_align <= at.len
+                    assert native_le_u32(at, stub) == 0x1000_0049u32
+                    assert native_le_u32(at, stub + 4) == 0xD65F_03C0u32
+                }
+            }
+
+            let dm = m.clone()
+            dm.functions[0].function.counted = .Some(nt_counts(dm.functions[0].function))
+            let sites = NativeProgram { owner: "bs_dev" }
+            sites.glue.insert(src_ty, "probe")
+            let dx = lower_dev_x64(dm.clone(), 0, [], sites.clone(), .X86_64Linux)?
+            assert nt_has_reloc(dx, "__blood_buf_empty") == want_dev_sym
+            let da = lower_dev_arm64(dm, 0, [], sites)?
+            assert !nt_has_reloc(da, "__blood_buf_empty") && native_find_bytes(da.text.view_of(), a_adr) is .Some
+        }
+    }
+
+    // Proved bounds omit the bounds trap but keep the null guard and sentinel.
+    let (pm, _) = nt_buf_slice_module(.Scalar { scalar: .U64 }, 0, 0, false, .Proved)
+    let px = native_image(pm, [0], syms, .X86_64Linux, .None)?
+    assert native_find_bytes(px.text.view_of(), x_bnd) is .None
+    assert native_find_bytes(px.text.view_of(), x_null) is .Some
+
+    // `[u64; 0]` and `view [u64; 0]` emit the sentinel unconditionally (no null branch).
+    for kind in [1u64, 2u64] {
+        let (zm, _) = nt_buf_slice_module(.Scalar { scalar: .U64 }, 0, kind, false, .Checked)
+        let zx = native_image(zm, [0], syms, .X86_64Linux, .None)?
+        assert native_find_bytes(zx.text.view_of(), x_null) is .None
+        assert native_find_bytes(zx.text.view_of(), x_lea) is .Some
+        let dz = lower_dev_x64(zm, 0, [], NativeProgram { owner: "bs_zarr" }, .X86_64Linux)?
+        assert nt_has_reloc(dz, "__blood_buf_empty")
+    }
+
+    // Non-empty `[u64; 4]` emits neither a null branch nor a sentinel, matching `push_buf_slice`.
+    let (am, _) = nt_buf_slice_module(.Scalar { scalar: .U64 }, 0, 3, false, .Checked)
+    let ax = native_image(am, [0], syms, .X86_64Linux, .None)?
+    assert native_find_bytes(ax.text.view_of(), x_null) is .None
+    assert native_find_bytes(ax.text.view_of(), x_lea) is .None
+    let dax = lower_dev_x64(am, 0, [], NativeProgram { owner: "bs_arr" }, .X86_64Linux)?
+    assert !nt_has_reloc(dax, "__blood_buf_empty")
+
+    // `Slice` place (`BirTypeNode.Slice`) also guards a null backing pointer with a sentinel.
+    let (sm, _) = nt_buf_slice_module(.Scalar { scalar: .U64 }, 0, 4, false, .Checked)
+    let sx = native_image(sm, [0], syms, .X86_64Linux, .None)?
+    assert native_find_bytes(sx.text.view_of(), x_null) is .Some
+    assert native_find_bytes(sx.text.view_of(), x_lea) is .Some
+}
+
+priv fn nt_add_buf_fn(mut m: BirModule, mut syms: Vec<AsmSymbol>, mut defs: Vec<u32>, move name: str, elem_ty: u32, buf_ty: u32, slice_ty: u32, from_new: bool, writable: bool, bounds: Bounds) {
+    let def = m.functions.len().to_u32()
+    syms.push(AsmSymbol { def, symbol: move name })
+    defs.push(def)
+    if from_new {
+        let slots: Vec<BirSlot> = [jslot(0, "lo", 1), jslot(1, "hi", 1), xt_slot(2, "b", buf_ty, .Local)]
+        let params: Vec<BirParam> = [jparam("lo", 0, 1, .Read), jparam("hi", 1, 1, .Read)]
+        let code: Vec<BirInst> = [
+            xt_inst(.BufNew { dst: 0, elem_ty }),
+            xt_store(2, 0),
+            xt_load(1, 0),
+            xt_load(2, 1),
+            xt_inst(.BufSlice { dst: 3, elem_ty, place: jp(2), start: 1, end: 2, writable, bounds }),
+        ]
+        m.functions.push(BirFunctionEntry { def, function: xt_fn(def, .None, move params, slice_ty, move slots, [buf_ty, 1, 1, slice_ty], [xt_res(move code, 3)]) })
+    } else {
+        let slots: Vec<BirSlot> = [jslot(0, "b", buf_ty), jslot(1, "lo", 1), jslot(2, "hi", 1)]
+        let params: Vec<BirParam> = [
+            jparam("b", 0, buf_ty, if writable { .Inout } else { .Read }),
+            jparam("lo", 1, 1, .Read),
+            jparam("hi", 2, 1, .Read),
+        ]
+        let code: Vec<BirInst> = [
+            xt_load(0, 1),
+            xt_load(1, 2),
+            xt_inst(.BufSlice { dst: 2, elem_ty, place: jp(0), start: 0, end: 1, writable, bounds }),
+        ]
+        m.functions.push(BirFunctionEntry { def, function: xt_fn(def, .None, move params, slice_ty, move slots, [1, 1, slice_ty], [xt_res(move code, 2)]) })
+    }
+}
+
+test "native buf_slice: empty sentinel, live offset, traps, alias, and FFI SlicePtr on Linux x86-64" {
+    if !std.os.linux() || !(provide { std.sys.SystemEnv } { std.os.host_arch() == .Some(.X86_64) }) { return }
+    let m = xt_base()
+    let t_u8 = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .U8 })
+    let t_u32 = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .U32 })
+    let t_u64 = 1u32
+    let t_zst = m.types.len().to_u32(); m.types.push(.Array { elem: t_u64, len: 0 })
+    let t_vzst = m.types.len().to_u32(); m.types.push(.View { elem: t_zst })
+    let (_, _, t_a16) = jt_array_record(mut m, t_u64, 1, 16)
+    let (_, _, t_a128) = jt_array_record(mut m, t_u64, 1, 128)
+
+    let b_u8 = m.types.len().to_u32(); m.types.push(.Buf { elem: t_u8 })
+    let b_u32 = m.types.len().to_u32(); m.types.push(.Buf { elem: t_u32 })
+    let b_u64 = m.types.len().to_u32(); m.types.push(.Buf { elem: t_u64 })
+    let b_a16 = m.types.len().to_u32(); m.types.push(.Buf { elem: t_a16 })
+    let b_a128 = m.types.len().to_u32(); m.types.push(.Buf { elem: t_a128 })
+    let b_zst = m.types.len().to_u32(); m.types.push(.Buf { elem: t_zst })
+
+    let s_u8 = m.types.len().to_u32(); m.types.push(.Slice { elem: t_u8 })
+    let s_u32 = m.types.len().to_u32(); m.types.push(.Slice { elem: t_u32 })
+    let s_u64 = m.types.len().to_u32(); m.types.push(.Slice { elem: t_u64 })
+    let s_a16 = m.types.len().to_u32(); m.types.push(.Slice { elem: t_a16 })
+    let s_a128 = m.types.len().to_u32(); m.types.push(.Slice { elem: t_a128 })
+    let s_zst = m.types.len().to_u32(); m.types.push(.Slice { elem: t_zst })
+
+    let opt_def = m.refs.len().to_u32()
+    m.refs.push(.Layout { id: LayoutHash { a: opt_def.to_u64() + 100, b: 0, c: 0, d: 0 } })
+    let opt_s_u8 = m.types.len().to_u32(); m.types.push(.Enum { def: opt_def })
+    m.enums.push(BirEnumDef { def: opt_def, group: [], variants: [
+        BirVariantDef { name: "None", fields: [], field_ranges: [] },
+        BirVariantDef { name: "Some", fields: [BirField { name: "value", ty: s_u8 }], field_ranges: [.None] },
+    ] })
+    m.enum_order.push(opt_def)
+
+    let syms: Vec<AsmSymbol> = []
+    let defs: Vec<u32> = []
+    nt_add_buf_fn(mut m, mut syms, mut defs, "bs_new_u8", t_u8, b_u8, s_u8, true, false, .Checked)
+    nt_add_buf_fn(mut m, mut syms, mut defs, "bs_new_u8_w", t_u8, b_u8, s_u8, true, true, .Checked)
+    nt_add_buf_fn(mut m, mut syms, mut defs, "bs_new_u32", t_u32, b_u32, s_u32, true, false, .Checked)
+    nt_add_buf_fn(mut m, mut syms, mut defs, "bs_new_u64", t_u64, b_u64, s_u64, true, false, .Checked)
+    nt_add_buf_fn(mut m, mut syms, mut defs, "bs_new_u64_p", t_u64, b_u64, s_u64, true, false, .Proved)
+    nt_add_buf_fn(mut m, mut syms, mut defs, "bs_new_a16", t_a16, b_a16, s_a16, true, false, .Checked)
+    nt_add_buf_fn(mut m, mut syms, mut defs, "bs_new_a128", t_a128, b_a128, s_a128, true, false, .Checked)
+    nt_add_buf_fn(mut m, mut syms, mut defs, "bs_new_zst", t_zst, b_zst, s_zst, true, false, .Checked)
+    nt_add_buf_fn(mut m, mut syms, mut defs, "bs_u64", t_u64, b_u64, s_u64, false, false, .Checked)
+    nt_add_buf_fn(mut m, mut syms, mut defs, "bs_u64_w", t_u64, b_u64, s_u64, false, true, .Checked)
+    nt_add_buf_fn(mut m, mut syms, mut defs, "bs_zst", t_zst, b_zst, s_zst, false, false, .Checked)
+    nt_add_buf_fn(mut m, mut syms, mut defs, "bs_zarr", t_u64, t_zst, s_u64, false, false, .Checked)
+    nt_add_buf_fn(mut m, mut syms, mut defs, "bs_vzarr", t_u64, t_vzst, s_u64, false, false, .Checked)
+    nt_add_buf_fn(mut m, mut syms, mut defs, "bs_sl_u64", t_u64, s_u64, s_u64, false, false, .Checked)
+
+    // Same BIR register for start and end (`b[i..i]`).
+    let d_alias = m.functions.len().to_u32()
+    syms.push(AsmSymbol { def: d_alias, symbol: "bs_alias_u64" })
+    defs.push(d_alias)
+    let f_alias = xt_fn(d_alias, .None,
+        [jparam("b", 0, b_u64, .Read), jparam("i", 1, 1, .Read)], s_u64,
+        [jslot(0, "b", b_u64), jslot(1, "i", 1)], [1, s_u64],
+        [xt_res([xt_load(0, 1), xt_inst(.BufSlice { dst: 1, elem_ty: t_u64, place: jp(0), start: 0, end: 0, writable: false, bounds: .Checked })], 1)])
+    m.functions.push(BirFunctionEntry { def: d_alias, function: f_alias })
+
+    // `RtSlicePtr` on `BufNew` empty `buf<u8>`.
+    let d_rt = m.functions.len().to_u32()
+    syms.push(AsmSymbol { def: d_rt, symbol: "bs_rt_ptr_u8" })
+    defs.push(d_rt)
+    let f_rt = xt_fn(d_rt, .None, [], 1,
+        [xt_slot(0, "b", b_u8, .Local)], [b_u8, 1, s_u8, 1],
+        [xt_res([
+            xt_inst(.BufNew { dst: 0, elem_ty: t_u8 }),
+            xt_store(0, 0),
+            xt_const(1, .U64, 0),
+            xt_inst(.BufSlice { dst: 2, elem_ty: t_u8, place: jp(0), start: 1, end: 1, writable: false, bounds: .Checked }),
+            xt_inst(.RtSlicePtr { dst: 3, src: 2 }),
+        ], 3)])
+    m.functions.push(BirFunctionEntry { def: d_rt, function: f_rt })
+
+    // `CParam.Slice`, `CParam.SlicePtr`, and nullable `Option<[u8]>` (`Some(empty)` vs `None`).
+    let d_ffi = m.functions.len().to_u32()
+    syms.push(AsmSymbol { def: d_ffi, symbol: "bs_ffi_empty" })
+    defs.push(d_ffi)
+    let sig_sl = CSignature { symbol: "c_obs_slice", kind: .Plain, params: [.Slice { writable: false }], ret: .Int(.U64), errno: false, variadic_from: .None, callbacks: [] }
+    let sig_sp = CSignature { symbol: "c_obs_ptr", kind: .Plain, params: [.SlicePtr { writable: false, nullable: false }], ret: .Int(.U64), errno: false, variadic_from: .None, callbacks: [] }
+    let sig_opt = CSignature { symbol: "c_obs_opt", kind: .Plain, params: [.SlicePtr { writable: false, nullable: true }], ret: .Int(.U64), errno: false, variadic_from: .None, callbacks: [] }
+    let f_ffi = xt_fn(d_ffi, .None, [], 1,
+        [xt_slot(0, "b", b_u8, .Local), xt_slot(1, "sl", s_u8, .Local), xt_slot(2, "some", opt_s_u8, .Local), xt_slot(3, "none", opt_s_u8, .Local)],
+        [b_u8, 1, s_u8, opt_s_u8, opt_s_u8, 1, 1, 1, 1, 1],
+        [xt_res([
+            xt_inst(.BufNew { dst: 0, elem_ty: t_u8 }),
+            xt_store(0, 0),
+            xt_const(1, .U64, 0),
+            xt_inst(.BufSlice { dst: 2, elem_ty: t_u8, place: jp(0), start: 1, end: 1, writable: false, bounds: .Checked }),
+            xt_store(1, 2),
+            xt_inst(.MakeEnum { dst: 3, enum_hash: opt_def, variant_idx: 1, fields: [2] }),
+            xt_store(2, 3),
+            xt_inst(.MakeEnum { dst: 4, enum_hash: opt_def, variant_idx: 0, fields: [] }),
+            xt_store(3, 4),
+            xt_inst(.CCall { dst: 5, errno: .None, sig: sig_sl, args: [.ByPlace { place: jp(1), convention: .Read }] }),
+            xt_inst(.CCall { dst: 6, errno: .None, sig: sig_sp, args: [.ByPlace { place: jp(1), convention: .Read }] }),
+            xt_inst(.CCall { dst: 7, errno: .None, sig: sig_opt.clone(), args: [.ByPlace { place: jp(2), convention: .Read }] }),
+            xt_inst(.CCall { dst: 8, errno: .None, sig: sig_opt, args: [.ByPlace { place: jp(3), convention: .Read }] }),
+            xt_bin(9, 1, .IntAddWrap, 5, 6),
+        ], 9)])
+    m.functions.push(BirFunctionEntry { def: d_ffi, function: f_ffi })
+
+    let obj = elf64_object(native_image(m, defs, syms, .X86_64Linux, .None)?)?
+
+    // Dev x86-64 counted writable empty `buf<u8>` must return `&__blood_buf_empty` without COW.
+    let (dm, dm_src) = nt_buf_slice_module(.Scalar { scalar: .U8 }, 0, 0, true, .Checked)
+    dm.functions[0].function.counted = .Some(nt_counts(dm.functions[0].function))
+    let dsites = NativeProgram { owner: "bs_dev_run" }
+    dsites.glue.insert(dm_src, "probe")
+    let dev_obj = elf64_object(lower_dev_x64(dm, 0, [AsmSymbol { def: 0, symbol: "bs_dev_u8_w" }], dsites, .X86_64Linux)?)?
+
+    let cc_src = """
+        #include <signal.h>
+        #include <stdint.h>
+        #include <stdlib.h>
+        #include <sys/wait.h>
+        #include <unistd.h>
+        typedef struct { uintptr_t ptr; uint64_t len; uint64_t cap; } Buf;
+        typedef struct { uintptr_t ptr; uint64_t len; } Sl;
+        _Alignas(64) uint8_t __blood_buf_empty[8] = {0};
+        void __blood_trap_bounds_check(void *s) { (void)s; __builtin_trap(); }
+        void __blood_buf_cow_probe(void *a, uint64_t b, uint64_t c, void *d) { (void)a; (void)b; (void)c; (void)d; abort(); }
+        extern Sl bs_new_u8(uint64_t, uint64_t);
+        extern Sl bs_new_u8_w(uint64_t, uint64_t);
+        extern Sl bs_new_u32(uint64_t, uint64_t);
+        extern Sl bs_new_u64(uint64_t, uint64_t);
+        extern Sl bs_new_u64_p(uint64_t, uint64_t);
+        extern Sl bs_new_a16(uint64_t, uint64_t);
+        extern Sl bs_new_a128(uint64_t, uint64_t);
+        extern Sl bs_new_zst(uint64_t, uint64_t);
+        extern Sl bs_u64(const Buf *, uint64_t, uint64_t);
+        extern Sl bs_u64_w(Buf *, uint64_t, uint64_t);
+        extern Sl bs_zst(const Buf *, uint64_t, uint64_t);
+        extern Sl bs_zarr(const void *, uint64_t, uint64_t);
+        extern Sl bs_vzarr(uintptr_t, uint64_t, uint64_t);
+        extern Sl bs_sl_u64(uintptr_t, uint64_t, uint64_t, uint64_t);
+        extern Sl bs_alias_u64(const Buf *, uint64_t);
+        extern uint64_t bs_rt_ptr_u8(void);
+        extern uint64_t bs_ffi_empty(void);
+        extern uint64_t bs_dev_u8_w(Buf *, uint64_t, uint64_t);
+        static uintptr_t g_sl_p = 0, g_sp_p = 0, g_opt_seen[2] = {1, 1};
+        static uint64_t g_sl_n = 99;
+        static int g_opt_i = 0;
+        uint64_t c_obs_slice(const void *p, uint64_t n) { g_sl_p = (uintptr_t)p; g_sl_n = n; return p != NULL && n == 0 ? 1 : 0; }
+        uint64_t c_obs_ptr(const void *p) { g_sp_p = (uintptr_t)p; return p != NULL ? 2 : 0; }
+        uint64_t c_obs_opt(const void *p) { if (g_opt_i < 2) g_opt_seen[g_opt_i++] = (uintptr_t)p; return p != NULL ? 1 : 0; }
+        static int must_trap_new(Sl (*fn)(uint64_t, uint64_t), uint64_t lo, uint64_t hi) {
+            pid_t pid = fork();
+            if (pid < 0) return 0;
+            if (pid == 0) { volatile Sl s = fn(lo, hi); (void)s; _exit(0); }
+            int st = 0;
+            return waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && (WTERMSIG(st) == SIGILL || WTERMSIG(st) == SIGTRAP);
+        }
+        static int must_trap_buf(const Buf *b, uint64_t lo, uint64_t hi) {
+            pid_t pid = fork();
+            if (pid < 0) return 0;
+            if (pid == 0) { volatile Sl s = bs_u64(b, lo, hi); (void)s; _exit(0); }
+            int st = 0;
+            return waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && (WTERMSIG(st) == SIGILL || WTERMSIG(st) == SIGTRAP);
+        }
+        static int must_trap_zarr(uint64_t lo, uint64_t hi) {
+            pid_t pid = fork();
+            if (pid < 0) return 0;
+            if (pid == 0) { uint64_t x = 0; volatile Sl s = bs_zarr(&x, lo, hi); (void)s; _exit(0); }
+            int st = 0;
+            return waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && (WTERMSIG(st) == SIGILL || WTERMSIG(st) == SIGTRAP);
+        }
+        int main(void) {
+            Sl s = bs_new_u8(0, 0); if (s.ptr == 0 || s.len != 0) return 1;
+            s = bs_new_u8_w(0, 0); if (s.ptr == 0 || s.len != 0) return 2;
+            s = bs_new_u32(0, 0); if (s.ptr == 0 || (s.ptr & 3) != 0 || s.len != 0) return 3;
+            s = bs_new_u64(0, 0); if (s.ptr == 0 || (s.ptr & 7) != 0 || s.len != 0) return 4;
+            s = bs_new_u64_p(0, 0); if (s.ptr == 0 || (s.ptr & 7) != 0 || s.len != 0) return 5;
+            s = bs_new_a16(0, 0); if (s.ptr == 0 || (s.ptr & 15) != 0 || s.len != 0) return 6;
+            s = bs_new_a128(0, 0); if (s.ptr == 0 || (s.ptr & 127) != 0 || s.len != 0) return 7;
+            s = bs_new_zst(0, 0); if (s.ptr == 0 || (s.ptr & 7) != 0 || s.len != 0) return 8;
+            if (bs_rt_ptr_u8() == 0) return 9;
+            uint64_t backing[4] = {10, 20, 30, 40};
+            uintptr_t base = (uintptr_t)backing;
+            Buf live = { base, 4, 4 };
+            s = bs_u64(&live, 2, 2); if (s.ptr != base + 16 || s.len != 0) return 10;
+            s = bs_u64(&live, 1, 3); if (s.ptr != base + 8 || s.len != 2) return 11;
+            s = bs_u64(&live, 4, 4); if (s.ptr != base + 32 || s.len != 0) return 12;
+            s = bs_u64_w(&live, 1, 3); if (s.ptr != base + 8 || s.len != 2) return 13;
+            Buf cleared = { base, 0, 4 };
+            s = bs_u64(&cleared, 0, 0); if (s.ptr != base || s.len != 0) return 14;
+            Buf live_zst = { base, 3, 3 };
+            s = bs_zst(&live_zst, 1, 3); if (s.ptr != base || s.len != 2) return 15;
+            s = bs_zst(&live_zst, 2, 2); if (s.ptr != base || s.len != 0) return 16;
+            Buf empty = { 0, 0, 0 };
+            s = bs_alias_u64(&empty, 0); if (s.ptr == 0 || (s.ptr & 7) != 0 || s.len != 0) return 17;
+            s = bs_alias_u64(&live, 3); if (s.ptr != base + 24 || s.len != 0) return 18;
+            uint64_t dummy = 0;
+            s = bs_zarr(&dummy, 0, 0); if (s.ptr == 0 || (s.ptr & 7) != 0 || s.ptr == (uintptr_t)&dummy || s.len != 0) return 19;
+            s = bs_vzarr(0, 0, 0); if (s.ptr == 0 || (s.ptr & 7) != 0 || s.len != 0) return 20;
+            s = bs_sl_u64(0, 0, 0, 0); if (s.ptr == 0 || (s.ptr & 7) != 0 || s.len != 0) return 21;
+            if (!must_trap_new(bs_new_u8, 0, 1)) return 22;
+            if (!must_trap_new(bs_new_u8, 1, 0)) return 23;
+            if (!must_trap_new(bs_new_u8, 1, 1)) return 24;
+            if (!must_trap_buf(&live, 2, 1)) return 25;
+            if (!must_trap_buf(&live, 0, 5)) return 26;
+            if (!must_trap_zarr(0, 1)) return 27;
+            if (bs_ffi_empty() != 3 || g_sl_p == 0 || g_sl_n != 0 || g_sp_p == 0) return 28;
+            if (g_opt_i != 2 || g_opt_seen[0] == 0 || g_opt_seen[1] != 0) return 29;
+            if (bs_dev_u8_w(&empty, 0, 0) != (uintptr_t)__blood_buf_empty) return 30;
+            return 0;
+        }
+        """
+
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "blood-bufslice")?
+        defer { let _ = try std.os.remove_all(dir) }
+        std.sys.Fs.write("$dir/probe.o", obj)?
+        std.sys.Fs.write("$dir/dev.o", dev_obj)?
+        shard_test_write("$dir/check.c", cc_src)?
+        let _ = shard_test_command(["-c", "cd \"$$1\" && \"$$2\" -no-pie probe.o dev.o check.c -o check && ./check", "sh", dir.clone(), ir_judge_cc()])?
+    }
+}
+
+priv fn nt_check_dev_arm64_image(img: ObjImage) {
+    assert img.target is .Aarch64 && img.rodata.is_empty()
+    assert img.text.len() > 0 && img.text.len() % 4 == 0
+    assert !img.symbols.is_empty() && img.symbols[0].kind is .Global && img.symbols[0].at == 0
+    for i in 1..img.symbols.len() { assert img.symbols[i].kind is .Undefined }
+    for r in img.relocs { assert r.kind is .Branch26 | .Jump26 }
+}
+
+priv fn nt_arm64_stub_at(at: [u8], want_bytes: u64) -> Option<u64> {
+    if at.len < want_bytes + 8 { return .None }
+    let stub = at.len - want_bytes - 8
+    if stub % 4 != 0 { return .None }
+    if native_le_u32(at, stub) != 0x1000_0049u32 || native_le_u32(at, stub + 4) != 0xD65F_03C0u32 { return .None }
+    for i in (stub + 8)..at.len { if at[i] != 0u8 { return .None } }
+    .Some(stub)
+}
+
+test "native buf_slice: ARM64 1 MiB aligned sentinel stays outside Cond19 branch span" {
+    let mib: u32 = 1048576
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "bs_mib" }]
+    // 1. Single checked BufSlice with 1 MiB alignment across Linux, macOS, and dev ARM64.
+    let (m1, src1) = nt_buf_slice_module(.Scalar { scalar: .U64 }, mib, 0, false, .Checked)
+    for on in [LlvmTarget.Aarch64Linux, .Aarch64MacOs] {
+        let img = native_image(m1, [0], syms, on, .None)?
+        assert img.text.len() < mib.to_u64() + 4096 && nt_arm64_stub_at(img.text.view_of(), mib.to_u64()) is .Some
+        if on is .Aarch64Linux {
+            let elf = elf64_object(img)?
+            assert elf.view_of()[0..4].eq(b"\x7fELF")
+        } else {
+            let macho = macho64_object(img)?
+            assert macho.len() > mib.to_u64()
+        }
+    }
+    let dm1 = m1.clone()
+    dm1.functions[0].function.counted = .Some(nt_counts(dm1.functions[0].function))
+    let s1 = NativeProgram { owner: "bs_mib" }
+    s1.glue.insert(src1, "probe")
+    let da1 = lower_dev_arm64(dm1, 0, [AsmSymbol { def: 0, symbol: "bs_mib" }], s1)?
+    nt_check_dev_arm64_image(da1)
+    assert da1.text.len() < mib.to_u64() + 4096 && nt_arm64_stub_at(da1.text.view_of(), mib.to_u64()) is .Some
+
+    // 2. Two checked 1 MiB BufSlices in one function share a single tail stub.
+    let m2 = xt_base()
+    let (_, _, rec_mib) = jt_array_record(mut m2, 1, 1, mib)
+    let buf_mib = m2.types.len().to_u32(); m2.types.push(.Buf { elem: rec_mib })
+    let sl_mib = m2.types.len().to_u32(); m2.types.push(.Slice { elem: rec_mib })
+    let f2 = xt_fn(0, .None,
+        [jparam("a", 0, buf_mib, .Read), jparam("b", 1, buf_mib, .Read), jparam("i", 2, 1, .Read)], 1,
+        [jslot(0, "a", buf_mib), jslot(1, "b", buf_mib), jslot(2, "i", 1)],
+        [1, sl_mib, sl_mib, 1, 1, 1],
+        [xt_res([
+            xt_load(0, 2),
+            xt_inst(.BufSlice { dst: 1, elem_ty: rec_mib, place: jp(0), start: 0, end: 0, writable: false, bounds: .Checked }),
+            xt_inst(.BufSlice { dst: 2, elem_ty: rec_mib, place: jp(1), start: 0, end: 0, writable: false, bounds: .Checked }),
+            xt_inst(.RtSlicePtr { dst: 3, src: 1 }),
+            xt_inst(.RtSlicePtr { dst: 4, src: 2 }),
+            xt_bin(5, 1, .IntAddWrap, 3, 4),
+        ], 5)])
+    m2.functions.push(BirFunctionEntry { def: 0, function: f2 })
+    for on in [LlvmTarget.Aarch64Linux, .Aarch64MacOs] {
+        let img = native_image(m2, [0], syms, on, .None)?
+        assert img.text.len() < mib.to_u64() + 4096 && nt_arm64_stub_at(img.text.view_of(), mib.to_u64()) is .Some
+    }
+
+    // 3. Conditional `if` branch jumping over a 1 MiB BufSlice stays within Cond19.
+    let m3 = xt_base()
+    let (_, _, r3) = jt_array_record(mut m3, 1, 1, mib)
+    let b3 = m3.types.len().to_u32(); m3.types.push(.Buf { elem: r3 })
+    let s3 = m3.types.len().to_u32(); m3.types.push(.Slice { elem: r3 })
+    let bb0 = xt_block(0, [xt_load(0, 1)], .Branch { cond: 0, then_bb: 1, else_bb: 2, weights: .None })
+    let bb1 = xt_res([
+        xt_const(1, .U64, 0),
+        xt_inst(.BufSlice { dst: 2, elem_ty: r3, place: jp(0), start: 1, end: 1, writable: false, bounds: .Checked }),
+        xt_inst(.RtSlicePtr { dst: 3, src: 2 }),
+    ], 3)
+    let bb2 = xt_res([xt_const(4, .U64, 7)], 4)
+    let f3 = xt_fn(0, .None,
+        [jparam("b", 0, b3, .Read), jparam("c", 1, 2, .Read)], 1,
+        [jslot(0, "b", b3), jslot(1, "c", 2)],
+        [2, 1, s3, 1, 1],
+        [bb0, bb1, bb2])
+    m3.functions.push(BirFunctionEntry { def: 0, function: f3 })
+    for on in [LlvmTarget.Aarch64Linux, .Aarch64MacOs] {
+        let img = native_image(m3, [0], syms, on, .None)?
+        assert img.text.len() < mib.to_u64() + 4096 && nt_arm64_stub_at(img.text.view_of(), mib.to_u64()) is .Some
+    }
+
+    // 4. Alignment above 1 MiB still fails closed with NativeGap.Extent.
+    let (m4, _) = nt_buf_slice_module(.Scalar { scalar: .U64 }, mib * 2, 0, false, .Checked)
+    let refused = try {
+        let _ = native_image(m4, [0], syms, .Aarch64Linux, .None)?
+        false
+    } catch {
+        NativeGap.Extent(2097152) => true,
+        other => fail other,
+    }
+    assert refused
+}
+
+test "native str_from: RtStrFromParts guards non-SSO CAP_LIMIT on len and owner to c.trap" {
+    assert CAP_LIMIT == 1u64 << 48
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "rts_cap_probe" }]
+    let m = xt_base()
+    m.types.push(BirTypeNode.Str) // 3 = str
+    let code: Vec<BirInst> = [
+        xt_const(0, .U64, 0x1000),
+        xt_const(1, .U64, 1),
+        xt_const(2, .U64, 0),
+        xt_inst(.RtStrFromParts { dst: 3, data: 0, len: 1, owner: 2 }),
+        xt_const(4, .U64, 0),
+    ]
+    let f = xt_fn(0, .None, [], 1, [], [1, 1, 1, 3, 1], [xt_res(move code, 4)])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let x64 = native_image(m, [0], syms, .X86_64Linux, .None)?
+    let xtext = x64.text.view_of()
+    // SSO check (movabs r10, 0xA000_0000_0000_0000) precedes the CAP_LIMIT guard.
+    let xsso: [u8; 10] = [0x49u8, 0xBAu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xA0u8]
+    // movabs r10, CAP_LIMIT; cmp rcx (A3), r10; jae rel32
+    let xguard: [u8; 15] = [
+        0x49u8, 0xBAu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8,
+        0x4Cu8, 0x39u8, 0xD1u8,
+        0x0Fu8, 0x83u8,
+    ]
+    let Option.Some(xsso_at) = native_find_bytes(xtext, xsso) else { assert false; return }
+    let Option.Some(xat) = native_find_bytes(xtext, xguard) else { assert false; return }
+    assert xsso_at < xat && xat + 28 <= xtext.len
+    // Immediately followed by `cmp rdx (A2), r10; jge rel32` targeting the same `ud2`.
+    assert xtext[xat + 19] == 0x4Cu8 && xtext[xat + 20] == 0x39u8 && xtext[xat + 21] == 0xD2u8
+    assert xtext[xat + 22] == 0x0Fu8 && xtext[xat + 23] == 0x8Du8
+    let x_jae_rel: i64 = native_le_u32(xtext, xat + 15).to_i32().to_i64()
+    let x_jge_rel: i64 = native_le_u32(xtext, xat + 24).to_i32().to_i64()
+    let x_jae_tgt: i64 = (xat + 19).to_i64() + x_jae_rel
+    let x_jge_tgt: i64 = (xat + 28).to_i64() + x_jge_rel
+    assert x_jae_rel > 0 && x_jae_tgt == x_jge_tgt && x_jae_tgt + 2 <= xtext.len.to_i64()
+    assert xtext[x_jae_tgt.to_u64()] == 0x0Fu8 && xtext[x_jae_tgt.to_u64() + 1] == 0x0Bu8
+    for on in [LlvmTarget.Aarch64Linux, .Aarch64MacOs] {
+        let arm = native_image(m, [0], syms, on, .None)?
+        let atext = arm.text.view_of()
+        // movz x10, #0xA000, lsl #48 (0xD2F4_000A) precedes CAP_LIMIT guard.
+        let asso: [u8; 4] = [0x0Au8, 0x00u8, 0xF4u8, 0xD2u8]
+        // movz x10, #1, lsl #48 (0xD2E0_002A); subs xzr, x3, x10 (0xEB0A_007F)
+        let aguard: [u8; 8] = [0x2Au8, 0x00u8, 0xE0u8, 0xD2u8, 0x7Fu8, 0x00u8, 0x0Au8, 0xEBu8]
+        let Option.Some(asso_at) = native_find_bytes(atext, asso) else { assert false; return }
+        let Option.Some(aat) = native_find_bytes(atext, aguard) else { assert false; return }
+        assert asso_at < aat && aat % 4 == 0 && aat + 20 <= atext.len
+        let a_bhs = native_le_u32(atext, aat + 8)
+        let a_cmp2 = native_le_u32(atext, aat + 12)
+        let a_bge = native_le_u32(atext, aat + 16)
+        assert (a_bhs & 0xFF00_001Fu32) == 0x5400_0002u32
+        assert a_cmp2 == 0xEB0A_005Fu32
+        assert (a_bge & 0xFF00_001Fu32) == 0x5400_000Au32
+        let a_bhs_imm: i64 = ((((a_bhs >> 5) & 0x7_FFFFu32) << 13).to_i32() >> 13).to_i64()
+        let a_bge_imm: i64 = ((((a_bge >> 5) & 0x7_FFFFu32) << 13).to_i32() >> 13).to_i64()
+        let a_bhs_tgt: i64 = (aat + 8).to_i64() + a_bhs_imm * 4
+        let a_bge_tgt: i64 = (aat + 16).to_i64() + a_bge_imm * 4
+        assert a_bhs_imm > 0 && a_bhs_tgt == a_bge_tgt && a_bhs_tgt + 4 <= atext.len.to_i64()
+        assert native_le_u32(atext, a_bhs_tgt.to_u64()) == 0xD420_0020u32
+    }
+}
+
+priv fn nt_assert_no_text_abs64(img: ObjImage) {
+    for r in img.relocs {
+        assert !(r.section is .Text && r.kind is .Abs64)
+    }
+}
+
+priv fn nt_assert_got_mov(img: ObjImage, sym: str, prefix: [u8]) {
+    let found = false
+    for r in img.relocs {
+        if r.symbol == sym {
+            assert r.section is .Text && r.kind is .GotPcRel && r.addend == -4
+            assert r.at >= 3 && img.text.view_of()[(r.at - 3)..r.at].eq(prefix)
+            found = true
+        }
+    }
+    assert found
+}
+
+test "native x64: closures, drop_slice, and FFI address emit GotPcRel, never Abs64 in .text" {
+    // 1. Stack closure (Adapter -> Rax) and heap closure with capture (Adapter -> Rax, disposer -> R11).
+    let cm = xt_base()
+    cm.types.push(.Closure { params: [], ret: 1, forwards_fails: false })
+    let cf = xt_fn(0, .None, [], 1, [], [1, 3, 1], [xt_res([
+        xt_const(0, .U64, 9),
+        xt_inst(.MakeFn { dst: 1, code: 1, captures: [0] }),
+        xt_const(2, .U64, 7),
+    ], 2)])
+    cf.counted = .Some(nt_counts(cf))
+    cm.functions.push(BirFunctionEntry { def: 0, function: cf })
+    cm.functions.push(BirFunctionEntry { def: 1, function: xt_fn(1, .None, [BirParam { name: "cap", slot: 0, ty: 1, convention: .Read }], 1, [xt_slot(0, "cap", 1, .ParamValue)], [], []) })
+    let csites = NativeProgram { owner: "closure_got" }
+    csites.thunks.insert(1, .Adapter("heap_thunk"))
+    csites.disposers.insert(1, "heap_dispose")
+    let cimg = lower_dev_x64(move cm, 0, [], move csites, .X86_64Linux)?
+    nt_assert_no_text_abs64(cimg)
+    nt_assert_got_mov(cimg, "heap_thunk", b"\x48\x8b\x05")
+    nt_assert_got_mov(cimg, "heap_dispose", b"\x4c\x8b\x1d")
+
+    let simg = x64_stack_callback()?
+    nt_assert_no_text_abs64(simg)
+    nt_assert_got_mov(simg, "stack_thunk", b"\x48\x8b\x05")
+
+    // 2. Arena drop_slice (__blood_drop_slice_<tag> -> R8).
+    let dm = xt_base()
+    dm.types.push(.Slice { elem: 1 })
+    let df = xt_fn(0, .None, [], 1, [], [1, 1, 1, 3], [xt_res([
+        xt_inst(.ArenaSave { dst: 0 }),
+        xt_const(1, .U64, 2),
+        xt_const(2, .U64, 5),
+        xt_inst(.ArenaAllocSlice { dst: 3, elem_ty: 1, len: 1, init: 2 }),
+        xt_inst(.ArenaRestore { watermark: 0 }),
+    ], 2)])
+    df.uses_arena = true
+    df.counted = .Some(nt_counts(df))
+    dm.functions.push(BirFunctionEntry { def: 0, function: df })
+    let dsites = NativeProgram { owner: "drop_got" }
+    dsites.glue.insert(1, "probe")
+    let dimg = lower_dev_x64(move dm, 0, [], move dsites, .X86_64Linux)?
+    nt_assert_no_text_abs64(dimg)
+    nt_assert_got_mov(dimg, "__blood_drop_slice_probe", b"\x4c\x8b\x05")
+
+    // 3. FFI Address (dev and object mode -> Rax), and PIE link on Linux x86-64.
+    let fm = xt_base()
+    let fsig = CSignature {
+        symbol: "c_target",
+        kind: FfiKind.Address,
+        params: [],
+        ret: CRet.Int { scalar: BirScalar.U64 },
+        errno: false,
+        variadic_from: .None,
+        callbacks: [],
+    }
+    let ff = xt_fn(0, .None, [], 1, [], [1], [xt_res([
+        xt_inst(.CCall { dst: 0, errno: .None, sig: fsig, args: [] }),
+    ], 0)])
+    fm.functions.push(BirFunctionEntry { def: 0, function: ff })
+    let fobj_img = native_image(fm, [0], [AsmSymbol { def: 0, symbol: "get_c_target" }], .X86_64Linux, .None)?
+    nt_assert_no_text_abs64(fobj_img)
+    nt_assert_got_mov(fobj_img, "c_target", b"\x48\x8b\x05")
+
+    let fdev_img = lower_dev_x64(move fm, 0, [AsmSymbol { def: 0, symbol: "get_c_target" }], NativeProgram { owner: "ffi_got" }, .X86_64Linux)?
+    nt_assert_no_text_abs64(fdev_img)
+    nt_assert_got_mov(fdev_img, "${X64_C_IMPORT}c_target", b"\x48\x8b\x05")
+
+    let fobj = elf64_object(fobj_img)?
+    if std.os.linux() && (provide { std.sys.SystemEnv } { std.os.host_arch() == .Some(.X86_64) }) {
+        provide { std.os.Libc, std.sys.SystemFs } {
+            let dir = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp", "blood-got-pie")?
+            defer { let _ = try std.os.remove_all(dir) }
+            std.sys.Fs.write("$dir/addr.o", fobj)?
+            shard_test_write("$dir/main.c", "#include <stdint.h>\nint c_target = 123;\nextern uintptr_t get_c_target(void);\nint main(void) { return get_c_target() != (uintptr_t)&c_target; }\n")?
+            let _ = shard_test_command(["-c", "cd \"$$1\" && \"$$2\" -fPIE -pie addr.o main.c -o check && ./check", "sh", dir.clone(), ir_judge_cc()])?
+        }
+    }
+}
+
+priv fn nt_contains_bytes(hay: [u8], needle: str) -> bool {
+    if needle.len == 0 { return true }
+    native_find_bytes(hay, std.bytes.of_str(needle).view_of()) is Option.Some
+}
+
+priv fn nt_contains_cstr(hay: [u8], needle: str) -> bool {
+    let raw = std.bytes.of_str(needle)
+    raw.push(0u8)
+    native_find_bytes(hay, raw.view_of()) is Option.Some
+}
+
+priv fn nt_check_case(mode: u8, origin: Option<u32>, loc: str, fallback: str) -> (BirModule, NativeProgram) {
+    let m = xt_base()
+    let chk = BirInst { origin, op: .TestCheck { site: 3, ok: 2 }, body_start: 0, body_len: 0 }
+    let insts: Vec<BirInst> = [
+        xt_const(0, .U64, 0),
+        xt_const(1, .U64, 1),
+        xt_bin(2, 1, .Eq, 0, 1),
+        xt_const(3, .U64, 42),
+        chk,
+    ]
+    let f = xt_fn(0, .None, [], 1, [], [1, 1, 2, 1], [xt_res(move insts, 0)])
+    f.counted = .Some(nt_counts(f))
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let sites = NativeProgram { owner: "helper", fallback: fallback.clone() }
+    if loc != "" { sites.locations.insert(5u32, loc.clone()) }
+    let st: CheckState = if mode == 0 {
+        .Full { arm: CheckFull { site: 42, ty: 1, l: 0, r: 1, op: .Eq } }
+    } else if mode == 1 {
+        .Miss
+    } else {
+        .Prop
+    }
+    sites.checks.state.insert(CheckKey { block: 0, index: 4 }, st)
+    (m, sites)
+}
+
+test "NativeCode.check_call interns file:line cstrings on dev_x64 and dev_arm64 and falls back when absent" {
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "probe" }]
+
+    // 1. Full + Miss with origin location intern "src/helper.blood:19" on both x64 rodata and arm64 text.
+    let (mf, sf) = nt_check_case(0u8, .Some(5u32), "src/helper.blood:19", "src/fallback.blood:8")
+    let xf = lower_dev_x64(mf.clone(), 0, syms.clone(), sf.clone(), .X86_64Linux)?
+    let af = lower_dev_arm64(mf, 0, syms, sf)?
+    assert nt_contains_cstr(xf.rodata.view_of(), "src/helper.blood:19")
+    assert nt_contains_cstr(af.text.view_of(), "src/helper.blood:19")
+
+    let (mm, sm) = nt_check_case(1u8, .Some(5u32), "src/miss.blood:23", "")
+    let xm = lower_dev_x64(mm.clone(), 0, syms.clone(), sm.clone(), .X86_64Linux)?
+    let am = lower_dev_arm64(mm, 0, syms, sm)?
+    assert nt_contains_cstr(xm.rodata.view_of(), "src/miss.blood:23")
+    assert nt_contains_cstr(am.text.view_of(), "src/miss.blood:23")
+
+    // 2. Missing origin falls back to NativeProgram.fallback.
+    let (mfb, sfb) = nt_check_case(0u8, .None, "src/unused.blood:99", "src/fallback.blood:8")
+    let xfb = lower_dev_x64(mfb.clone(), 0, syms.clone(), sfb.clone(), .X86_64Linux)?
+    let afb = lower_dev_arm64(mfb, 0, syms, sfb)?
+    assert nt_contains_cstr(xfb.rodata.view_of(), "src/fallback.blood:8")
+    assert nt_contains_cstr(afb.text.view_of(), "src/fallback.blood:8")
+
+    // 3. Unlocated Full/Miss and Prop (even with location) emit no location cstring.
+    let (mu, su) = nt_check_case(0u8, .Some(5u32), "", "")
+    let xu = lower_dev_x64(mu.clone(), 0, syms.clone(), su.clone(), .X86_64Linux)?
+    let au = lower_dev_arm64(mu, 0, syms, su)?
+    assert !nt_contains_bytes(xu.rodata.view_of(), ".blood:")
+    assert !nt_contains_bytes(au.text.view_of(), ".blood:")
+    let (mp, sp) = nt_check_case(2u8, .Some(5u32), "src/prop.blood:11", "src/prop_fb.blood:4")
+    let xp = lower_dev_x64(mp.clone(), 0, syms.clone(), sp.clone(), .X86_64Linux)?
+    let ap = lower_dev_arm64(mp, 0, syms, sp)?
+    assert !nt_contains_cstr(xp.rodata.view_of(), "src/prop.blood:11")
+    assert !nt_contains_cstr(ap.text.view_of(), "src/prop.blood:11")
+    assert !nt_contains_cstr(xp.rodata.view_of(), "src/prop_fb.blood:4")
+    assert !nt_contains_cstr(ap.text.view_of(), "src/prop_fb.blood:4")
+
+    // 4. On Linux x86_64, execute the lowered objects against a stub verifying all 8 ABI arguments.
+    if std.os.linux() && (provide { std.sys.SystemEnv } { std.os.host_arch() == .Some(.X86_64) }) {
+        provide { std.os.Libc, std.sys.SystemFs } {
+            let dir = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp", "blood-dev-check-call")?
+            defer { let _ = try std.os.remove_all(dir) }
+            let want_loc_kind = CHECK_UINT | CHECK_LOCATED_BIT
+            std.sys.Fs.write("$dir/loc.o", elf64_object(xf)?)?
+            shard_test_write("$dir/loc.c", "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\nextern uint64_t probe(void);\nvoid __blood_dev_check(uint64_t kind, const char *owner, uint64_t site, uint64_t lhs, uint64_t llen, uint64_t rhs, uint64_t rlen, const char *op) {\n  int ok = kind == ${want_loc_kind}ULL && strcmp(owner, \"helper\") == 0 && strcmp((const char *)(uintptr_t)site, \"src/helper.blood:19\") == 0 && lhs == 0 && llen == 0 && rhs == 1 && rlen == 0 && strcmp(op, \" != \") == 0;\n  _exit(ok ? 0 : 1);\n}\nint main(void) { probe(); return 2; }\n")?
+            let _ = shard_test_command(["-c", "cd \"$$1\" && \"$$2\" -fPIE -pie loc.o loc.c -o run_loc && ./run_loc", "sh", dir.clone(), ir_judge_cc()])?
+
+            std.sys.Fs.write("$dir/unloc.o", elf64_object(xu)?)?
+            shard_test_write("$dir/unloc.c", "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\nextern uint64_t probe(void);\nvoid __blood_dev_check(uint64_t kind, const char *owner, uint64_t site, uint64_t lhs, uint64_t llen, uint64_t rhs, uint64_t rlen, const char *op) {\n  int ok = kind == ${CHECK_UINT}ULL && strcmp(owner, \"helper\") == 0 && site == 42 && lhs == 0 && llen == 0 && rhs == 1 && rlen == 0 && strcmp(op, \" != \") == 0;\n  _exit(ok ? 0 : 1);\n}\nint main(void) { probe(); return 2; }\n")?
+            let _ = shard_test_command(["-c", "cd \"$$1\" && \"$$2\" -fPIE -pie unloc.o unloc.c -o run_unloc && ./run_unloc", "sh", dir.clone(), ir_judge_cc()])?
+        }
+    }
+}
+
+/// C035: `x64_finish` returns `false` on an out-of-range label instead of trapping OOB,
+/// both with an empty label table and alongside a valid bound fixup that still patches.
+test "x64_finish rejects out-of-range labels without trapping" {
+    let empty: X64Asm = x64_new()
+    jmp(mut empty, Label { raw: 9u32 })
+    assert !x64_finish(mut empty)
+
+    let a: X64Asm = x64_new()
+    let target: Label = x64_label(mut a)
+    jmp(mut a, Label { raw: 1u32 })
+    jmp(mut a, target)
+    let target_at: u64 = x64_len(a)
+    x64_bind(mut a, target)
+    ret(mut a)
+    assert !x64_finish(mut a)
+    // Second `jmp` starts at offset 5 (rel32 at 6..10, next ip at 10).
+    let disp: i64 = native_le_u32(a.bytes.view(), 6u64).to_i32().to_i64()
+    assert 10i64 + disp == target_at.to_i64()
+}
+
+/// C026: `NativeCode.fill` for a non-ZST owned `ArenaAllocSlice` skips `arena_space`
+/// (and its 40-byte drop node) when runtime `count == 0`, returning an empty aligned slice.
+test "native fill: zero-length owned ArenaAllocSlice skips arena_space and drop-node allocation" {
+    let m = xt_base()
+    m.types.push(.Slice { elem: 1 })
+    let code: Vec<BirInst> = [
+        xt_const(0, .U64, 0),
+        xt_const(1, .U64, 42),
+        xt_inst(.ArenaAllocSlice { dst: 2, elem_ty: 1, len: 0, init: 1 }),
+        xt_store(0, 2),
+        xt_inst(.SliceLen { dst: 3, place: BirPlace { root: 0, projections: [] } }),
+        xt_inst(.RtSlicePtr { dst: 4, src: 2 }),
+        xt_const(5, .U64, 16),
+        xt_bin(6, 1, .IntMulWrap, 3, 5),
+        xt_bin(7, 1, .IntAddWrap, 4, 6),
+    ]
+    let f = xt_fn(0, .None, [], 1, [xt_slot(0, "s", 3, .Temp)], [1, 1, 3, 1, 1, 1, 1, 1], [xt_res(move code, 7)])
+    f.uses_arena = true
+    f.counted = .Some(nt_counts(f))
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let sites = NativeProgram { owner: "arena_empty" }
+    sites.glue.insert(1, "probe")
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "probe" }]
+    let arm = lower_dev_arm64(m, 0, syms, sites.clone())?
+    let x64 = lower_dev_x64(move m, 0, syms, move sites, .X86_64Linux)?
+    // Both targets still emit the slow-path `CAP_LIMIT` guard and two `arena_alloc` calls.
+    let aguard: [u8; 8] = [0x2Au8, 0x00u8, 0xE0u8, 0xD2u8, 0x3Fu8, 0x01u8, 0x0Au8, 0xEBu8]
+    assert native_find_bytes(arm.text.view_of(), aguard) is .Some
+    if std.os.linux() && (provide { std.sys.SystemEnv } { std.os.host_arch() == .Some(.X86_64) }) {
+        provide { std.os.Libc, std.sys.SystemFs } {
+            let dir = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp", "blood-arena-empty")?
+            defer { let _ = try std.os.remove_all(dir) }
+            std.sys.Fs.write("$dir/probe.o", elf64_object(x64)?)?
+            let c_src = """
+                #include <stdint.h>
+                #include <stdio.h>
+                #include <unistd.h>
+                extern uint64_t probe(void);
+                uint64_t *blood_dev_arena_wm_address(void) { fprintf(stderr, "hit wm\\n"); _exit(2); }
+                void *blood_dev_arena_alloc(void *w, uint64_t n, uint64_t a, uint64_t o, void *s) { (void)w; (void)n; (void)a; (void)o; (void)s; fprintf(stderr, "hit alloc\\n"); _exit(3); }
+                void blood_dev_arena_link_drop(void) { fprintf(stderr, "hit link_drop\\n"); _exit(4); }
+                void __blood_retain_probe(void) { fprintf(stderr, "hit retain\\n"); _exit(5); }
+                void __blood_drop_slice_probe(void) { fprintf(stderr, "hit drop\\n"); _exit(6); }
+                void __blood_trap_arena_out_of_memory(void) { fprintf(stderr, "hit oom\\n"); _exit(7); }
+                int main(void) { uint64_t r = probe(); if (r != 8ULL) { fprintf(stderr, "bad r=%llu\\n", (unsigned long long)r); return 1; } return 0; }
+            """
+            shard_test_write("$dir/probe.c", c_src)?
+            let _ = shard_test_command(["-c", "cd \"$$1\" && \"$$2\" -fPIE -pie probe.o probe.c -o run && ./run", "sh", dir.clone(), ir_judge_cc()])?
+        }
+    }
+}
+
+priv fn nt_take_rec_module(move variants: Vec<BirVariantDef>, vi: u32, fi: u64, dst_ty: u32) -> BirModule {
+    let m = xt_base()
+    m.refs.push(.Layout { id: LayoutHash { a: 10, b: 0, c: 0, d: 0 } })
+    m.types.push(.Enum { def: 0 })
+    m.enums.push(BirEnumDef { def: 0, group: [], variants })
+    m.enum_order.push(0)
+    let slots: Vec<BirSlot> = [xt_slot(0, "owner", 3, .Local)]
+    let take = xt_inst(.TakeRec { dst: 0, owner: 0, enum_hash: 0, variant_idx: vi, field_idx: fi })
+    let f = xt_fn(1, .None, [], dst_ty, move slots, [dst_ty], [xt_res([take], 0)])
+    f.counted = .Some(nt_counts(f))
+    m.functions.push(BirFunctionEntry { def: 1, function: f })
+    m
+}
+
+test "NativeCode.take_field refuses non-cell and non-tagged variants with CellVariant" {
+    let tree_variants: Vec<BirVariantDef> = [
+        BirVariantDef { name: "Leaf", fields: [BirField { name: "v", ty: 1 }], field_ranges: [.None] },
+        BirVariantDef {
+            name: "Node",
+            fields: [BirField { name: "v", ty: 1 }, BirField { name: "next", ty: 3 }],
+            field_ranges: [.None, .None],
+        },
+    ]
+    let sites = NativeProgram { owner: "take_rec" }
+
+    // Inline (non-cell) variant of a tagged recursive enum fails with CellVariant.
+    let m_leaf = nt_take_rec_module(tree_variants.clone(), 0, 0, 1)
+    let leaf_x = try { let _ = lower_dev_x64(m_leaf.clone(), 1, [], sites.clone(), .X86_64Linux)?; "ok" } catch { g => g.text(.X86_64Linux) }
+    let leaf_a = try { let _ = lower_dev_arm64(m_leaf, 1, [], sites.clone())?; "ok" } catch { g => g.text(.Aarch64Linux) }
+    assert leaf_x == "x64: cell variant"
+    assert leaf_a == "arm64: cell variant"
+
+    // Recursive cell variant succeeds for an in-bounds field and fails with CellFieldIndex when out of bounds.
+    let m_node = nt_take_rec_module(tree_variants.clone(), 1, 0, 1)
+    let node_x = try { if lower_dev_x64(m_node.clone(), 1, [], sites.clone(), .X86_64Linux)?.text.len() > 0 { "ok" } else { "empty" } } catch { g => g.text(.X86_64Linux) }
+    let node_a = try { if lower_dev_arm64(m_node, 1, [], sites.clone())?.text.len() > 0 { "ok" } else { "empty" } } catch { g => g.text(.Aarch64Linux) }
+    assert node_x == "ok"
+    assert node_a == "ok"
+
+    let m_oob = nt_take_rec_module(move tree_variants, 1, 2, 1)
+    let oob_x = try { let _ = lower_dev_x64(m_oob.clone(), 1, [], sites.clone(), .X86_64Linux)?; "ok" } catch { g => g.text(.X86_64Linux) }
+    let oob_a = try { let _ = lower_dev_arm64(m_oob, 1, [], sites.clone())?; "ok" } catch { g => g.text(.Aarch64Linux) }
+    assert oob_x == "x64: cell field index"
+    assert oob_a == "arm64: cell field index"
+
+    // Purely non-recursive tagged enum fails with CellVariant.
+    let plain_variants: Vec<BirVariantDef> = [
+        BirVariantDef { name: "A", fields: [BirField { name: "x", ty: 1 }], field_ranges: [.None] },
+        BirVariantDef { name: "B", fields: [BirField { name: "y", ty: 1 }], field_ranges: [.None] },
+    ]
+    let m_plain = nt_take_rec_module(move plain_variants, 0, 0, 1)
+    let plain_x = try { let _ = lower_dev_x64(m_plain.clone(), 1, [], sites.clone(), .X86_64Linux)?; "ok" } catch { g => g.text(.X86_64Linux) }
+    let plain_a = try { let _ = lower_dev_arm64(m_plain, 1, [], sites.clone())?; "ok" } catch { g => g.text(.Aarch64Linux) }
+    assert plain_x == "x64: cell variant"
+    assert plain_a == "arm64: cell variant"
+
+    // Niche-encoded (non-tagged) enum fails with CellVariant.
+    let niche_variants: Vec<BirVariantDef> = [
+        BirVariantDef { name: "None", fields: [], field_ranges: [] },
+        BirVariantDef { name: "Some", fields: [BirField { name: "b", ty: 2 }], field_ranges: [.None] },
+    ]
+    let m_niche = nt_take_rec_module(move niche_variants, 1, 0, 2)
+    let memo = abi_memo(m_niche)
+    assert enum_layout(m_niche, mut memo, 0) is .Some(l) && l.encoding is .Niche
+    let niche_x = try { let _ = lower_dev_x64(m_niche.clone(), 1, [], sites.clone(), .X86_64Linux)?; "ok" } catch { g => g.text(.X86_64Linux) }
+    let niche_a = try { let _ = lower_dev_arm64(m_niche, 1, [], move sites)?; "ok" } catch { g => g.text(.Aarch64Linux) }
+    assert niche_x == "x64: cell variant"
+    assert niche_a == "arm64: cell variant"
+}
+
+priv fn nt_has_bytes(hay: Vec<u8>, needle: Vec<u8>) -> bool {
+    !needle.is_empty() && native_find_bytes(hay.view_of(), needle.view_of()) is .Some
+}
+
+priv fn nt_zero_bytes(on: LlvmTarget, off: i32, size: u64) -> Vec<u8> {
+    let c = NativeCode { on, memo: abi_memo(empty_module()) }
+    c.zero(.Ptr, off, size)
+    if c.x86() { c.x.bytes.into_vec() } else { c.a.bytes.into_vec() }
+}
+
+priv fn nt_alloc_args_bytes(on: LlvmTarget, size: u64, align: u64) -> Vec<u8> {
+    let c = NativeCode { on, memo: abi_memo(empty_module()) }
+    c.imm(.A0, size)
+    c.imm(.A1, align)
+    if c.x86() { c.x.bytes.into_vec() } else { c.a.bytes.into_vec() }
+}
+
+priv fn nt_rc1_bytes(on: LlvmTarget) -> Vec<u8> {
+    let c = NativeCode { on, memo: abi_memo(empty_module()) }
+    c.imm(.Tmp, 1)
+    c.st(.Acc, 0, .Tmp)
+    if c.x86() { c.x.bytes.into_vec() } else { c.a.bytes.into_vec() }
+}
+
+priv fn nt_rc1_disp_bytes(on: LlvmTarget) -> Vec<u8> {
+    let c = NativeCode { on, memo: abi_memo(empty_module()) }
+    c.imm(.Tmp, 1)
+    c.st(.Acc, 0, .Tmp)
+    c.st(.Acc, 8, .Ptr)
+    if c.x86() { c.x.bytes.into_vec() } else { c.a.bytes.into_vec() }
+}
+
+priv fn nt_rc1_result_bytes(on: LlvmTarget) -> Vec<u8> {
+    let c = NativeCode { on, memo: abi_memo(empty_module()) }
+    c.imm(.Tmp, 1)
+    c.st(c.result(), 0, .Tmp)
+    if c.x86() { c.x.bytes.into_vec() } else { c.a.bytes.into_vec() }
+}
+
+priv fn nt_mov_bytes(on: LlvmTarget, d: G, s: G) -> Vec<u8> {
+    let c = NativeCode { on, memo: abi_memo(empty_module()) }
+    c.mov(d, s)
+    if c.x86() { c.x.bytes.into_vec() } else { c.a.bytes.into_vec() }
+}
+
+priv fn nt_lower_on(move m: BirModule, def: u32, move sites: NativeProgram, on: LlvmTarget) -> ObjImage fails { NativeGap } {
+    if on is .X86_64Linux {
+        lower_dev_x64(move m, def, [], move sites, on)?
+    } else {
+        lower_dev_arm64(m, def, [], sites)?
+    }
+}
+
+priv fn nt_make_fn_module(capture: bool) -> BirModule {
+    let m = xt_base()
+    m.types.push(.Closure { params: [], ret: 1, forwards_fails: false })
+    let caps: Vec<u32> = []
+    if capture { caps.push(0) }
+    let f = xt_fn(0, .None, [], 1, [], [1, 3, 1], [xt_res([
+        xt_const(0, .U64, 9),
+        xt_inst(.MakeFn { dst: 1, code: 1, captures: caps }),
+        xt_const(2, .U64, 7),
+    ], 2)])
+    f.counted = .Some(nt_counts(f))
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    if capture {
+        m.functions.push(BirFunctionEntry { def: 1, function: xt_fn(1, .None, [BirParam { name: "cap", slot: 0, ty: 1, convention: .Read }], 1, [xt_slot(0, "cap", 1, .ParamValue)], [], []) })
+    } else {
+        m.functions.push(BirFunctionEntry { def: 1, function: xt_fn(1, .None, [], 1, [], [], []) })
+    }
+    m
+}
+
+test "NativeCode.take_field honors b.sites.glue guard and non-zero field offset on x64 and arm64" {
+    let tree_variants: Vec<BirVariantDef> = [
+        BirVariantDef { name: "Leaf", fields: [BirField { name: "v", ty: 1 }], field_ranges: [.None] },
+        BirVariantDef {
+            name: "Node",
+            fields: [BirField { name: "v", ty: 1 }, BirField { name: "next", ty: 3 }],
+            field_ranges: [.None, .None],
+        },
+    ]
+    for on in [LlvmTarget.X86_64Linux, .Aarch64MacOs] {
+        let sites_no = NativeProgram { owner: "take_no_glue" }
+        sites_no.glue.insert(1u32, "t_u64")
+        let sites_yes = NativeProgram { owner: "take_glue" }
+        sites_yes.glue.insert(3u32, "t_tree")
+        let img_no = nt_lower_on(nt_take_rec_module(tree_variants.clone(), 1, 1, 3), 1, move sites_no, on)?
+        let img_yes = nt_lower_on(nt_take_rec_module(tree_variants.clone(), 1, 1, 3), 1, move sites_yes, on)?
+        let z8 = nt_zero_bytes(on, 8, 8)
+        let z8_16 = nt_zero_bytes(on, 8, 16)
+        let z0 = nt_zero_bytes(on, 0, 8)
+        assert !nt_has_bytes(img_no.text, z8)
+        assert nt_has_bytes(img_yes.text, z8_16)
+        assert img_yes.text.len() - img_no.text.len() == z8_16.len()
+        assert !nt_has_bytes(img_yes.text, z0)
+
+        let sites_f0 = NativeProgram { owner: "take_f0_glue" }
+        sites_f0.glue.insert(1u32, "t_u64")
+        let img_f0 = nt_lower_on(nt_take_rec_module(tree_variants.clone(), 1, 0, 1), 1, move sites_f0, on)?
+        assert nt_has_bytes(img_f0.text, z0)
+        assert !nt_has_bytes(img_f0.text, z8)
+    }
+}
+
+priv fn nt_construct_rec_module() -> BirModule {
+    let tree_variants: Vec<BirVariantDef> = [
+        BirVariantDef { name: "Leaf", fields: [BirField { name: "v", ty: 1 }], field_ranges: [.None] },
+        BirVariantDef {
+            name: "Node",
+            fields: [BirField { name: "v", ty: 1 }, BirField { name: "next", ty: 3 }],
+            field_ranges: [.None, .None],
+        },
+    ]
+    let base = xt_base()
+    base.refs.push(.Layout { id: LayoutHash { a: 10, b: 0, c: 0, d: 0 } })
+    base.types.push(.Enum { def: 0 })
+    base.enums.push(BirEnumDef { def: 0, group: [], variants: tree_variants })
+    base.enum_order.push(0)
+    let f = xt_fn(0, .None, [], 1, [], [1, 3, 3, 1], [xt_res([
+        xt_const(0, .U64, 7),
+        xt_inst(.MakeEnum { dst: 1, enum_hash: 0, variant_idx: 0, fields: [0] }),
+        xt_inst(.ConstructRec { dst: 2, enum_hash: 0, variant_idx: 1, fields: [0, 1] }),
+        xt_const(3, .U64, 0),
+    ], 3)])
+    f.counted = .Some(nt_counts(f))
+    base.functions.push(BirFunctionEntry { def: 0, function: f })
+    base
+}
+
+test "NativeCode.construct allocates with payload size/align and no rc header on x64 and arm64" {
+    let base = nt_construct_rec_module()
+    let memo = abi_memo(base)
+    assert variant_plan(base, mut memo, 0, 1) is .Some(plan) && plan.total.size == 24 && plan.total.align == 8
+
+    for on in [LlvmTarget.X86_64Linux, .Aarch64MacOs] {
+        let sites = NativeProgram { owner: "construct_cell" }
+        let img = nt_lower_on(nt_construct_rec_module(), 0, move sites, on)?
+        let alloc_sym = if on is .X86_64Linux { "__blood_cell_alloc" } else { "_blood_dev_cell_alloc" }
+        let alloc_args = nt_alloc_args_bytes(on, 24, 8)
+        assert nt_has_bytes(img.text, alloc_args)
+        assert nt_has_reloc(img, alloc_sym)
+        assert !nt_has_bytes(img.text, nt_rc1_bytes(on))
+        assert !nt_has_bytes(img.text, nt_rc1_result_bytes(on))
+    }
+}
+
+test "NativeCode.make_fn stores rc = 1 at offset 0 and disposer at offset 8 on x64 and arm64" {
+    for on in [LlvmTarget.X86_64Linux, .Aarch64MacOs] {
+        let sites = NativeProgram { owner: "make_fn" }
+        sites.thunks.insert(1, .Adapter("heap_thunk"))
+        sites.disposers.insert(1, "heap_dispose")
+        let img = nt_lower_on(nt_make_fn_module(true), 0, sites.clone(), on)?
+        let alloc_sym = if on is .X86_64Linux { "__blood_cell_alloc" } else { "_blood_dev_cell_alloc" }
+        assert nt_has_reloc(img, alloc_sym)
+        assert nt_has_bytes(img.text, nt_alloc_args_bytes(on, 24, 8))
+        assert nt_has_bytes(img.text, nt_rc1_disp_bytes(on))
+        let zero_img = nt_lower_on(nt_make_fn_module(false), 0, move sites, on)?
+        assert !nt_has_reloc(zero_img, "__blood_cell_alloc")
+        assert !nt_has_reloc(zero_img, "blood_dev_cell_alloc")
+        assert !nt_has_reloc(zero_img, "_blood_dev_cell_alloc")
+        assert !nt_has_bytes(zero_img.text, nt_rc1_bytes(on))
+        assert !nt_has_bytes(zero_img.text, nt_rc1_disp_bytes(on))
+        if on is .X86_64Linux {
+            assert nt_has_reloc(img, "heap_dispose")
+            assert !nt_has_reloc(zero_img, "heap_dispose")
+            nt_assert_got_mov(img, "heap_dispose", b"\x4c\x8b\x1d")
+        } else {
+            let disp_sym = "${ARM64_CONST_GETTER}heap_dispose"
+            assert nt_has_reloc(img, disp_sym)
+            assert !nt_has_reloc(zero_img, disp_sym)
+            let disp_mov = nt_mov_bytes(on, .Ptr, .A0)
+            assert disp_mov.len() == 4
+            let found = false
+            for r in img.relocs {
+                if r.symbol == disp_sym {
+                    let at = r.at + 4
+                    assert at + disp_mov.len() <= img.text.len()
+                    assert img.text.view_of()[at..(at + disp_mov.len())].eq(disp_mov.view_of())
+                    found = true
+                }
+            }
+            assert found
+        }
+    }
+}
+
+priv fn nt_le_u64_bytes(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..8 {
+        out.push((v >> (i * 8u64)).to_u8())
+    }
+    out
+}
+
+priv fn nt_quote_module_with(move m: BirModule, dst_ty: u32, ref_id: u32) -> BirModule {
+    let rows: Vec<BirInst> = [xt_inst(.QuoteDef { dst: 0, ref_id })]
+    let f = xt_fn(0, .None, [], dst_ty, [], [dst_ty], [xt_res(move rows, 0)])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    m
+}
+
+priv fn nt_quote_module(lin: BirLineage, dst_ty: u32) -> BirModule {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .U32 })
+    m.refs.push(.Layout { id: LayoutHash { a: 1, b: 0, c: 0, d: 0 } })
+    m.refs.push(.Lineage { lin })
+    nt_quote_module_with(move m, dst_ty, 1u32)
+}
+
+test "native QuoteDef lowers to quote_def_host_id in dev mode and refuses non-dev, wrong width, and bad refs" {
+    let lin = BirLineage { hi: 0x1111_2222_3333_4444u64, lo: 0x5555_6666_7777_8888u64 }
+    let lin2 = BirLineage { hi: 0xAAAA_BBBB_CCCC_DDDDu64, lo: 0x1234_5678_9ABC_DEF0u64 }
+    let want_id = quote_def_host_id(lin)
+    assert (want_id & QUOTE_DEF_HOST_BIT) == QUOTE_DEF_HOST_BIT
+    let want_bytes = nt_le_u64_bytes(want_id)
+    let id2 = quote_def_host_id(lin2)
+    assert id2 != want_id
+    let id2_bytes = nt_le_u64_bytes(id2)
+    assert NativeGap.Op(.QuoteDef).text(.X86_64Linux) == "x64: QuoteDef"
+
+    // Valid dev lowering: x64 emits movabs with the LE host id; arm64 succeeds with code.
+    let m = nt_quote_module(lin, 1u32)
+    let sites = NativeProgram { owner: "quote_dev" }
+    let x = lower_dev_x64(m.clone(), 0, [], sites.clone(), .X86_64Linux)?
+    assert nt_has_bytes(x.text, want_bytes.clone())
+    let a = lower_dev_arm64(m, 0, [], sites.clone())?
+    assert a.text.len() > 0
+
+    // A distinct lineage lowers to its own host id, not lin's.
+    let x2 = lower_dev_x64(nt_quote_module(lin2, 1u32), 0, [], NativeProgram { owner: "quote_dev2" }, .X86_64Linux)?
+    assert nt_has_bytes(x2.text, id2_bytes)
+    assert !nt_has_bytes(x2.text, want_bytes.clone())
+
+    // Non-dev lowering refuses QuoteDef on both targets.
+    for on in [LlvmTarget.X86_64Linux, .Aarch64Linux] {
+        assert (try native_image(nt_quote_module(lin, 1u32), [0u32], [], on, .None)) is .Err(.Op(.QuoteDef))
+    }
+
+    // A non-8-byte destination is a layout refusal, not a truncating store.
+    let u32_ty = 3u32
+    let mw = nt_quote_module(lin, u32_ty)
+    assert (try lower_dev_x64(mw.clone(), 0, [], sites.clone(), .X86_64Linux)) is .Err(.Layout(ty)) && ty == u32_ty
+    assert (try lower_dev_arm64(mw, 0, [], sites.clone())) is .Err(.Layout(ty)) && ty == u32_ty
+
+    // Non-lineage refs and out-of-range ref ids refuse as QuoteDef gaps.
+    let ml_raw = xt_base()
+    ml_raw.types.push(.Scalar { scalar: .U32 })
+    ml_raw.refs.push(.Layout { id: LayoutHash { a: 1, b: 0, c: 0, d: 0 } })
+    ml_raw.refs.push(.Layout { id: LayoutHash { a: 9, b: 0, c: 0, d: 0 } })
+    let ml = nt_quote_module_with(move ml_raw, 1u32, 1u32)
+    assert (try lower_dev_x64(ml, 0, [], sites.clone(), .X86_64Linux)) is .Err(.Op(.QuoteDef))
+
+    let moob_raw = xt_base()
+    moob_raw.types.push(.Scalar { scalar: .U32 })
+    moob_raw.refs.push(.Layout { id: LayoutHash { a: 1, b: 0, c: 0, d: 0 } })
+    moob_raw.refs.push(.Lineage { lin })
+    let moob = nt_quote_module_with(move moob_raw, 1u32, 99u32)
+    assert (try lower_dev_x64(moob, 0, [], sites, .X86_64Linux)) is .Err(.Op(.QuoteDef))
+}
+
+priv fn nt_reloc_count(img: ObjImage, sym: str) -> u64 {
+    let n: u64 = 0u64
+    for r in img.relocs {
+        if r.symbol == sym { n += 1u64 }
+    }
+    n
+}
+
+@derive(Copy)
+priv enum NtUnitCmpMode { Direct, Named, InoutOne, InoutTwo, Branch }
+
+priv fn nt_unit_cmp_module(op: BirBinOp, mode: NtUnitCmpMode) -> BirModule {
+    let m = xt_base()
+    let callee = if mode is .InoutOne | .InoutTwo {
+        xt_fn(1, .None, [BirParam { name: "n", slot: 0, ty: 1, convention: .Inout }], 0, [xt_slot(0, "n", 1, .ParamInout)], [0], [xt_res([xt_inst(.Const { dst: 0, value: .Unit })], 0)])
+    } else {
+        xt_fn(1, .None, [], 0, [], [0], [xt_res([xt_inst(.Const { dst: 0, value: .Unit })], 0)])
+    }
+    let caller = match mode {
+        .InoutTwo => {
+            let p0 = BirPlace { root: 0, projections: [] }
+            let f = xt_fn(0, .None, [], 2, [xt_slot(0, "n", 1, .Local)], [1, 0, 0, 2], [xt_res([
+                xt_const(0, .U64, 0),
+                xt_store(0, 0),
+                xt_inst(.Call { dst: 1, callee: 1, args: [BirCallArg.ByPlace { place: p0.clone(), convention: .Inout }] }),
+                xt_inst(.Call { dst: 2, callee: 1, args: [BirCallArg.ByPlace { place: p0, convention: .Inout }] }),
+                xt_bin(3, 0, op, 1, 2),
+            ], 3)])
+            f.counted = .Some(nt_counts(f))
+            f
+        }
+        .InoutOne => {
+            let p0 = BirPlace { root: 0, projections: [] }
+            let f = xt_fn(0, .None, [], 2, [xt_slot(0, "n", 1, .Local)], [1, 0, 0, 2], [xt_res([
+                xt_const(0, .U64, 0),
+                xt_store(0, 0),
+                xt_inst(.Call { dst: 1, callee: 1, args: [BirCallArg.ByPlace { place: p0, convention: .Inout }] }),
+                xt_inst(.Const { dst: 2, value: .Unit }),
+                xt_bin(3, 0, op, 1, 2),
+            ], 3)])
+            f.counted = .Some(nt_counts(f))
+            f
+        }
+        .Named => {
+            let f = xt_fn(0, .None, [], 2, [xt_slot(0, "r", 0, .Local)], [0, 0, 0, 2], [xt_res([
+                xt_inst(.Call { dst: 0, callee: 1, args: [] }),
+                xt_store(0, 0),
+                xt_load(1, 0),
+                xt_inst(.Const { dst: 2, value: .Unit }),
+                xt_bin(3, 0, op, 1, 2),
+            ], 3)])
+            f.counted = .Some(nt_counts(f))
+            f
+        }
+        .Direct => {
+            let f = xt_fn(0, .None, [], 2, [], [0, 0, 2], [xt_res([
+                xt_inst(.Call { dst: 0, callee: 1, args: [] }),
+                xt_inst(.Const { dst: 1, value: .Unit }),
+                xt_bin(2, 0, op, 0, 1),
+            ], 2)])
+            f.counted = .Some(nt_counts(f))
+            f
+        }
+        .Branch => {
+            let b0 = xt_block(0, [
+                xt_inst(.Call { dst: 0, callee: 1, args: [] }),
+                xt_inst(.Const { dst: 1, value: .Unit }),
+                xt_bin(2, 0, op, 0, 1),
+            ], .Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None })
+            let b1 = xt_block(1, [xt_const(3, .U64, 10)], .Return { value: 3, origin: .None })
+            let b2 = xt_block(2, [xt_const(4, .U64, 20)], .Return { value: 4, origin: .None })
+            xt_fn(0, .None, [], 1, [], [0, 0, 2, 1, 1], [b0, b1, b2])
+        }
+    }
+    m.functions.push(BirFunctionEntry { def: 0, function: caller })
+    m.functions.push(BirFunctionEntry { def: 1, function: callee })
+    m
+}
+
+priv fn nt_assert_unit_cmp_lowered(
+    op: BirBinOp,
+    mode: NtUnitCmpMode,
+    syms: Vec<AsmSymbol>,
+    x64_cmp: Vec<u8>,
+    a64_cmp: u32,
+) -> (ObjImage, ObjImage) needs { std.test.Asserts } fails { NativeGap } {
+    let m = nt_unit_cmp_module(op, mode)
+    let sites = NativeProgram { owner: "unit_cmp" }
+    let arm = lower_dev_arm64(m, 0, syms, sites.clone())?
+    let x64 = lower_dev_x64(move m, 0, syms.clone(), move sites, .X86_64Linux)?
+    let calls: u64 = if mode is .InoutTwo { 2u64 } else { 1u64 }
+    assert arm.text.len() > 0u64 && x64.text.len() > 0u64
+    assert nt_reloc_count(arm, "_nt_unit_callee") == calls
+    assert nt_reloc_count(x64, "nt_unit_callee") == calls
+    assert !nft_a64_has_masked(arm.text, 0xFFFF_FFFFu32, a64_cmp)
+    assert !nt_has_bytes(x64.text, x64_cmp)
+    assert !nft_has_setcc(x64.text)
+    (arm, x64)
+}
+
+test "native Unit Eq/Ne lowers to constant bool without comparing operand homes or dropping calls" {
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 1, symbol: "nt_unit_callee" }]
+    let cx = NativeCode { on: .X86_64Linux, memo: abi_memo(empty_module()) }
+    cx.cmp(.Acc, .A3)
+    let x64_cmp = cx.x.bytes.into_vec()
+    let ca = NativeCode { on: .Aarch64MacOs, memo: abi_memo(empty_module()) }
+    ca.cmp(.Acc, .A3)
+    let a64_cmp = nft_a64_word(ca.a.bytes.into_vec(), 0u64)
+
+    for mode in [NtUnitCmpMode.Direct, .Named, .InoutOne, .InoutTwo, .Branch] {
+        let (arm_eq, x64_eq) = nt_assert_unit_cmp_lowered(.Eq, mode, syms, x64_cmp, a64_cmp)?
+        let (arm_ne, x64_ne) = nt_assert_unit_cmp_lowered(.Ne, mode, syms, x64_cmp, a64_cmp)?
+        assert !arm_eq.text.view_of().eq(arm_ne.text.view_of())
+        assert !x64_eq.text.view_of().eq(x64_ne.text.view_of())
+    }
+
+    // Non-equality binary ops on `()` fail closed on both targets.
+    let sites = NativeProgram { owner: "unit_cmp" }
+    for bad in [BirBinOp.IntAddWrap, BirBinOp.Lt] {
+        let m_bad = nt_unit_cmp_module(bad, .Direct)
+        assert (try lower_dev_arm64(m_bad, 0, syms, sites.clone())) is .Err(.Op(.IntBinary))
+        assert (try lower_dev_x64(move m_bad, 0, syms.clone(), sites.clone(), .X86_64Linux)) is .Err(.Op(.IntBinary))
+    }
+}
+
+priv fn nt_unit_exec_add(mut m: BirModule, mut defs: Vec<u32>, mut syms: Vec<AsmSymbol>, def: u32, name: str, move f: BirFunction) {
+    m.functions.push(BirFunctionEntry { def, function: f })
+    defs.push(def)
+    syms.push(AsmSymbol { def, symbol: name.clone() })
+}
+
+test "native Unit Eq/Ne executes against dirty stack and nonzero callee return register" {
+    let m = xt_base()
+    let defs: Vec<u32> = []
+    let syms: Vec<AsmSymbol> = [
+        AsmSymbol { def: 10, symbol: "nt_u_poison" },
+        AsmSymbol { def: 11, symbol: "nt_u_bump" },
+    ]
+    let p0 = BirPlace { root: 0, projections: [] }
+    let p1 = BirPlace { root: 1, projections: [] }
+
+    nt_unit_exec_add(mut m, mut defs, mut syms, 0, "nt_u_eq", xt_fn(0, .None, [], 2, [], [0, 0, 2], [xt_res([
+        xt_inst(.Call { dst: 0, callee: 10, args: [] }),
+        xt_inst(.Const { dst: 1, value: .Unit }),
+        xt_bin(2, 0, .Eq, 0, 1),
+    ], 2)]))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 1, "nt_u_ne", xt_fn(1, .None, [], 2, [], [0, 0, 2], [xt_res([
+        xt_inst(.Call { dst: 0, callee: 10, args: [] }),
+        xt_inst(.Const { dst: 1, value: .Unit }),
+        xt_bin(2, 0, .Ne, 0, 1),
+    ], 2)]))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 2, "nt_u_named_eq", xt_fn(2, .None, [], 2, [xt_slot(0, "r", 0, .Local)], [0, 0, 0, 2], [xt_res([
+        xt_inst(.Call { dst: 0, callee: 10, args: [] }),
+        xt_store(0, 0),
+        xt_load(1, 0),
+        xt_inst(.Const { dst: 2, value: .Unit }),
+        xt_bin(3, 0, .Eq, 1, 2),
+    ], 3)]))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 3, "nt_u_named_ne", xt_fn(3, .None, [], 2, [xt_slot(0, "r", 0, .Local)], [0, 0, 0, 2], [xt_res([
+        xt_inst(.Call { dst: 0, callee: 10, args: [] }),
+        xt_store(0, 0),
+        xt_load(1, 0),
+        xt_inst(.Const { dst: 2, value: .Unit }),
+        xt_bin(3, 0, .Ne, 1, 2),
+    ], 3)]))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 4, "nt_u_inout_eq", xt_fn(4, .None, [BirParam { name: "n", slot: 0, ty: 1, convention: .Inout }], 2, [xt_slot(0, "n", 1, .ParamInout)], [0, 0, 2], [xt_res([
+        xt_inst(.Call { dst: 0, callee: 11, args: [BirCallArg.ByPlace { place: p0.clone(), convention: .Inout }] }),
+        xt_inst(.Const { dst: 1, value: .Unit }),
+        xt_bin(2, 0, .Eq, 0, 1),
+    ], 2)]))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 5, "nt_u_inout_ne", xt_fn(5, .None, [BirParam { name: "n", slot: 0, ty: 1, convention: .Inout }], 2, [xt_slot(0, "n", 1, .ParamInout)], [0, 0, 2], [xt_res([
+        xt_inst(.Call { dst: 0, callee: 11, args: [BirCallArg.ByPlace { place: p0.clone(), convention: .Inout }] }),
+        xt_inst(.Const { dst: 1, value: .Unit }),
+        xt_bin(2, 0, .Ne, 0, 1),
+    ], 2)]))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 6, "nt_u_br_eq", xt_fn(6, .None, [], 1, [], [0, 0, 2, 1, 1], [
+        xt_block(0, [xt_inst(.Call { dst: 0, callee: 10, args: [] }), xt_inst(.Const { dst: 1, value: .Unit }), xt_bin(2, 0, .Eq, 0, 1)], .Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None }),
+        xt_block(1, [xt_const(3, .U64, 10)], .Return { value: 3, origin: .None }),
+        xt_block(2, [xt_const(4, .U64, 20)], .Return { value: 4, origin: .None }),
+    ]))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 7, "nt_u_br_ne", xt_fn(7, .None, [], 1, [], [0, 0, 2, 1, 1], [
+        xt_block(0, [xt_inst(.Call { dst: 0, callee: 10, args: [] }), xt_inst(.Const { dst: 1, value: .Unit }), xt_bin(2, 0, .Ne, 0, 1)], .Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None }),
+        xt_block(1, [xt_const(3, .U64, 10)], .Return { value: 3, origin: .None }),
+        xt_block(2, [xt_const(4, .U64, 20)], .Return { value: 4, origin: .None }),
+    ]))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 8, "nt_u_both_eq", xt_fn(
+        8, .None,
+        [BirParam { name: "a", slot: 0, ty: 1, convention: .Inout }, BirParam { name: "b", slot: 1, ty: 1, convention: .Inout }],
+        2,
+        [xt_slot(0, "a", 1, .ParamInout), xt_slot(1, "b", 1, .ParamInout)],
+        [0, 0, 2],
+        [xt_res([
+            xt_inst(.Call { dst: 0, callee: 11, args: [BirCallArg.ByPlace { place: p0.clone(), convention: .Inout }] }),
+            xt_inst(.Call { dst: 1, callee: 11, args: [BirCallArg.ByPlace { place: p1.clone(), convention: .Inout }] }),
+            xt_bin(2, 0, .Eq, 0, 1),
+        ], 2)],
+    ))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 9, "nt_u_both_ne", xt_fn(
+        9, .None,
+        [BirParam { name: "a", slot: 0, ty: 1, convention: .Inout }, BirParam { name: "b", slot: 1, ty: 1, convention: .Inout }],
+        2,
+        [xt_slot(0, "a", 1, .ParamInout), xt_slot(1, "b", 1, .ParamInout)],
+        [0, 0, 2],
+        [xt_res([
+            xt_inst(.Call { dst: 0, callee: 11, args: [BirCallArg.ByPlace { place: p0, convention: .Inout }] }),
+            xt_inst(.Call { dst: 1, callee: 11, args: [BirCallArg.ByPlace { place: p1, convention: .Inout }] }),
+            xt_bin(2, 0, .Ne, 0, 1),
+        ], 2)],
+    ))
+    m.functions.push(BirFunctionEntry { def: 10, function: xt_fn(10, .None, [], 0, [], [0], [xt_res([xt_inst(.Const { dst: 0, value: .Unit })], 0)]) })
+    m.functions.push(BirFunctionEntry { def: 11, function: xt_fn(11, .None, [BirParam { name: "n", slot: 0, ty: 1, convention: .Inout }], 0, [xt_slot(0, "n", 1, .ParamInout)], [0], [xt_res([xt_inst(.Const { dst: 0, value: .Unit })], 0)]) })
+
+    let x64_obj = elf64_object(native_image(m, defs, syms, .X86_64Linux, .None)?)?
+    assert x64_obj.view_of()[0..4].eq(b"\x7fELF")
+    let a64_obj = elf64_object(native_image(m, defs, syms, .Aarch64Linux, .None)?)?
+    assert a64_obj.view_of()[0..4].eq(b"\x7fELF")
+    let mac_obj = macho64_object(native_image(m, defs, syms, .Aarch64MacOs, .None)?) ?? return assert false
+    assert mac_obj.len() > 32
+
+    let c_src = """
+        #include <stdint.h>
+        static int g_poison = 0;
+        static int g_bumps = 0;
+        uint64_t nt_u_poison(void) { g_poison++; return 0x2a2a2a2a2a2a2a2aULL; }
+        uint64_t nt_u_bump(uint64_t *n) { *n = (uint64_t)(++g_bumps); return 0x5555555555555555ULL; }
+        __attribute__((noinline)) static void dirty_stack(uint8_t fill) {
+            volatile uint8_t buf[256];
+            for (int i = 0; i < 256; i++) buf[i] = fill;
+        }
+        extern uint8_t nt_u_eq(void);
+        extern uint8_t nt_u_ne(void);
+        extern uint8_t nt_u_named_eq(void);
+        extern uint8_t nt_u_named_ne(void);
+        extern uint8_t nt_u_inout_eq(uint64_t *n);
+        extern uint8_t nt_u_inout_ne(uint64_t *n);
+        extern uint64_t nt_u_br_eq(void);
+        extern uint64_t nt_u_br_ne(void);
+        extern uint8_t nt_u_both_eq(uint64_t *a, uint64_t *b);
+        extern uint8_t nt_u_both_ne(uint64_t *a, uint64_t *b);
+        int main(void) {
+            dirty_stack(0xA5); if (nt_u_eq() != 1 || g_poison != 1) return 1;
+            dirty_stack(0xA5); if (nt_u_ne() != 0 || g_poison != 2) return 2;
+            dirty_stack(0xA5); if (nt_u_named_eq() != 1 || g_poison != 3) return 3;
+            dirty_stack(0xA5); if (nt_u_named_ne() != 0 || g_poison != 4) return 4;
+            uint64_t n = 41;
+            dirty_stack(0xA5); if (nt_u_inout_eq(&n) != 1 || n != 1 || g_bumps != 1) return 5;
+            dirty_stack(0xA5); if (nt_u_inout_ne(&n) != 0 || n != 2 || g_bumps != 2) return 6;
+            dirty_stack(0xA5); if (nt_u_br_eq() != 10 || g_poison != 5) return 7;
+            dirty_stack(0xA5); if (nt_u_br_ne() != 20 || g_poison != 6) return 8;
+            uint64_t a = 0, b = 0;
+            dirty_stack(0xA5); if (nt_u_both_eq(&a, &b) != 1 || !(a < b) || a != 3 || b != 4 || g_bumps != 4) return 9;
+            dirty_stack(0xA5); if (nt_u_both_ne(&a, &b) != 0 || !(a < b) || a != 5 || b != 6 || g_bumps != 6) return 10;
+            return 0;
+        }
+        """
+    provide { std.sys.Host, std.sys.FsSys, std.os.FdAtSys, std.os.Libc } {
+        let host = std.os.host_arch()
+        if std.os.linux() && host == Option.Some(std.os.CpuArch.X86_64) {
+            let cc = ir_judge_cc()
+            assert cc != ""
+            let dir = std.os.temp_dir("/tmp", "blood-unit-cmp") ?? return assert false
+            let ok = hptr_run_linked(cc, LlvmTarget.X86_64Linux, dir, c_src, x64_obj.view_of())
+            std.sys.Fs.remove_tree(dir) ?? return assert false
+            assert ok
+        } else if std.os.linux() && host == Option.Some(std.os.CpuArch.Aarch64) {
+            let cc = ir_judge_cc()
+            assert cc != ""
+            let dir = std.os.temp_dir("/tmp", "blood-unit-cmp") ?? return assert false
+            let ok = hptr_run_linked(cc, LlvmTarget.Aarch64Linux, dir, c_src, a64_obj.view_of())
+            std.sys.Fs.remove_tree(dir) ?? return assert false
+            assert ok
+        } else if std.os.macos() && host == Option.Some(std.os.CpuArch.Aarch64) {
+            let base = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+            let dir = std.os.temp_dir(if base.len() != 0u64 { base } else { "/tmp" }, "blood-unit-cmp") ?? return assert false
+            let ok = hptr_run_linked("/usr/bin/clang", LlvmTarget.Aarch64MacOs, dir, c_src, mac_obj.view_of())
+            std.sys.Fs.remove_tree(dir) ?? return assert false
+            assert ok
+        }
+    }
+}
+
+priv fn native_bool_param_function(
+    def: u32,
+    leading: u32,
+    u8_pad: u32,
+    opt_ty: u32,
+    opt_def: u32,
+) -> BirFunction {
+    let params: Vec<BirParam> = []
+    let slots: Vec<BirSlot> = []
+    for i in 0..leading {
+        params.push(BirParam { name: "a$i", slot: i, ty: 1, convention: .Read })
+        slots.push(xt_slot(i, "a$i", 1, .ParamValue))
+    }
+    for j in 0..u8_pad {
+        let s = leading + j
+        params.push(BirParam { name: "p$j", slot: s, ty: 3, convention: .Read })
+        slots.push(xt_slot(s, "p$j", 3, .ParamValue))
+    }
+    let last = leading + u8_pad
+    params.push(BirParam { name: "b", slot: last, ty: 2, convention: .Read })
+    slots.push(xt_slot(last, "b", 2, .ParamValue))
+    let insts: Vec<BirInst> = [
+        xt_load(0, last),
+        xt_inst(.MakeEnum { dst: 1, enum_hash: opt_def, variant_idx: 1, fields: [0] }),
+    ]
+    xt_fn(def, .None, move params, opt_ty, move slots, [2, opt_ty], [xt_res(move insts, 1)])
+}
+
+priv fn native_bool_abi_module() -> (BirModule, Vec<u32>, Vec<AsmSymbol>) {
+    let m = xt_base()
+    // 3: u8, 4: u16, 5: u32, 6: Option<bool>, 7: TriBool, 8: word tuple, 9: (bool, u64),
+    // 10: fn(u64) -> bool, 11: (bool, u8, u16, u32), 12: struct { b: bool }
+    m.types.push(.Scalar(.U8))
+    m.types.push(.Scalar(.U16))
+    m.types.push(.Scalar(.U32))
+    m.refs.push(.Layout { id: LayoutHash { a: 1, b: 0, c: 0, d: 0 } })
+    m.refs.push(.Layout { id: LayoutHash { a: 2, b: 0, c: 0, d: 0 } })
+    m.refs.push(.Layout { id: LayoutHash { a: 3, b: 0, c: 0, d: 0 } })
+    m.types.push(.Enum { def: 0 })
+    m.types.push(.Enum { def: 1 })
+    m.types.push(.Tuple { items: [3, 3, 4, 5] })
+    m.types.push(.Tuple { items: [2, 1] })
+    m.types.push(.Fn { params: [BirFnParam { ty: 1, convention: .Read }], ret: 2 })
+    m.types.push(.Tuple { items: [2, 3, 4, 5] })
+    m.types.push(.Struct { def: 2 })
+    m.enums.push(native_test_opt_enum(0, 2))
+    m.enum_order.push(0)
+    m.enums.push(BirEnumDef {
+        def: 1
+        group: []
+        variants: [
+            BirVariantDef { name: "A", fields: [], field_ranges: [] }
+            BirVariantDef { name: "B", fields: [], field_ranges: [] }
+            BirVariantDef {
+                name: "Some"
+                fields: [BirField { name: "value", ty: 2 }]
+                field_ranges: [.None]
+            }
+        ]
+    })
+    m.enum_order.push(1)
+    m.structs.push(BirStructDef {
+        def: 2
+        fields: [BirField { name: "b", ty: 2 }]
+        field_ranges: [.None]
+    })
+    m.struct_order.push(2)
+
+    let defs: Vec<u32> = []
+    let syms: Vec<AsmSymbol> = [
+        AsmSymbol { def: 20, symbol: "nt_b_raw" }
+        AsmSymbol { def: 21, symbol: "nt_b_sink" }
+        AsmSymbol { def: 22, symbol: "nt_b_raw_opt" }
+    ]
+    let pv = BirParam { name: "v", slot: 0, ty: 1, convention: .Read }
+    let sv = xt_slot(0, "v", 1, .ParamValue)
+    let bp = BirParam { name: "p", slot: 0, ty: 2, convention: .Inout }
+    let sp = xt_slot(0, "p", 2, .ParamInout)
+
+    nt_unit_exec_add(mut m, mut defs, mut syms, 0, "nt_b_opt", xt_fn(
+        0, .None, [pv.clone()], 6, [sv.clone()], [1, 2, 6],
+        [xt_res([
+            xt_load(0, 0), xt_call(1, 20, 0),
+            xt_inst(.MakeEnum { dst: 2, enum_hash: 0, variant_idx: 1, fields: [1] }),
+        ], 2)],
+    ))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 1, "nt_b_opt_tag", xt_fn(
+        1, .None, [pv.clone()], 1, [sv.clone()], [1, 2, 6, 1],
+        [xt_res([
+            xt_load(0, 0), xt_call(1, 20, 0),
+            xt_inst(.MakeEnum { dst: 2, enum_hash: 0, variant_idx: 1, fields: [1] }),
+            xt_inst(.ExtractEnumTag { dst: 3, enum_hash: 0, src: 2 }),
+        ], 3)],
+    ))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 2, "nt_b_tri", xt_fn(
+        2, .None, [pv.clone()], 7, [sv.clone()], [1, 2, 7],
+        [xt_res([
+            xt_load(0, 0), xt_call(1, 20, 0),
+            xt_inst(.MakeEnum { dst: 2, enum_hash: 1, variant_idx: 2, fields: [1] }),
+        ], 2)],
+    ))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 3, "nt_b_tri_tag", xt_fn(
+        3, .None, [pv.clone()], 1, [sv.clone()], [1, 2, 7, 1],
+        [xt_res([
+            xt_load(0, 0), xt_call(1, 20, 0),
+            xt_inst(.MakeEnum { dst: 2, enum_hash: 1, variant_idx: 2, fields: [1] }),
+            xt_inst(.ExtractEnumTag { dst: 3, enum_hash: 1, src: 2 }),
+        ], 3)],
+    ))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 4, "nt_b_param_reg",
+        native_bool_param_function(4, 0, 0, 6, 0))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 5, "nt_b_param_seven",
+        native_bool_param_function(5, 6, 0, 6, 0))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 6, "nt_b_param_nine",
+        native_bool_param_function(6, 8, 0, 6, 0))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 7, "nt_b_ret_id", xt_fn(
+        7, .None, [pv.clone()], 2, [sv.clone()], [1, 2],
+        [xt_res([xt_load(0, 0), xt_call(1, 20, 0)], 1)],
+    ))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 8, "nt_b_pass_reg", xt_fn(
+        8, .None, [BirParam { name: "b", slot: 0, ty: 2, convention: .Read }], 1,
+        [xt_slot(0, "b", 2, .ParamValue)], [2, 1],
+        [xt_res([xt_load(0, 0), xt_call(1, 21, 0)], 1)],
+    ))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 9, "nt_b_opt_id", xt_fn(
+        9, .None, [BirParam { name: "o", slot: 0, ty: 6, convention: .Move }], 6,
+        [xt_slot(0, "o", 6, .ParamValue)], [6],
+        [xt_res([xt_load(0, 0)], 0)],
+    ))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 10, "nt_b_opt_call", xt_fn(
+        10, .None, [pv.clone()], 6, [sv.clone()], [1, 6],
+        [xt_res([xt_load(0, 0), xt_call(1, 22, 0)], 1)],
+    ))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 11, "nt_b_words_id", xt_fn(
+        11, .None, [BirParam { name: "w", slot: 0, ty: 8, convention: .Move }], 8,
+        [xt_slot(0, "w", 8, .ParamValue)], [8],
+        [xt_res([xt_load(0, 0)], 0)],
+    ))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 12, "nt_b_call_fn", xt_fn(
+        12, .None,
+        [
+            BirParam { name: "f", slot: 0, ty: 10, convention: .Move }
+            BirParam { name: "v", slot: 1, ty: 1, convention: .Read }
+        ],
+        6,
+        [xt_slot(0, "f", 10, .ParamValue), xt_slot(1, "v", 1, .ParamValue)],
+        [10, 1, 2, 6],
+        [xt_res([
+            xt_load(0, 0), xt_load(1, 1),
+            xt_inst(.CallFn { dst: 2, callee: 0, args: [xt_byval(1)] }),
+            xt_inst(.MakeEnum { dst: 3, enum_hash: 0, variant_idx: 1, fields: [2] }),
+        ], 3)],
+    ))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 13, "nt_b_ret_ptr", xt_fn(
+        13, .None, [bp.clone()], 2, [sp.clone()], [2],
+        [xt_res([xt_load(0, 0)], 0)],
+    ))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 14, "nt_b_pass_ptr", xt_fn(
+        14, .None, [bp], 1, [sp], [2, 1],
+        [xt_res([xt_load(0, 0), xt_call(1, 21, 0)], 1)],
+    ))
+    nt_unit_exec_add(mut m, mut defs, mut syms, 15, "nt_b_param_ten",
+        native_bool_param_function(15, 8, 1, 6, 0))
+
+    m.functions.push(BirFunctionEntry { def: 20, function: xt_fn(
+        20, .None, [pv.clone()], 2, [sv.clone()], [2],
+        [xt_res([xt_inst(.Const { dst: 0, value: .Bool { value: false } })], 0)],
+    ) })
+    m.functions.push(BirFunctionEntry { def: 21, function: xt_fn(
+        21, .None, [BirParam { name: "b", slot: 0, ty: 2, convention: .Read }], 1,
+        [xt_slot(0, "b", 2, .ParamValue)], [1],
+        [xt_res([xt_const(0, .U64, 0)], 0)],
+    ) })
+    m.functions.push(BirFunctionEntry { def: 22, function: xt_fn(
+        22, .None, [pv], 6, [sv], [6],
+        [xt_res([xt_inst(.MakeEnum { dst: 0, enum_hash: 0, variant_idx: 0, fields: [] })], 0)],
+    ) })
+    (m, defs, syms)
+}
+
+test "native backend masks bool ABI lanes to bit 0 without masking Option or word aggregates" {
+    let (m, defs, syms) = native_bool_abi_module()
+    let memo = abi_memo(m)
+    let opt_layout = enum_layout(m, mut memo, 0) ?? return assert false
+    assert encoded_unit(opt_layout, 0) == .Some(2)
+    let tri_layout = enum_layout(m, mut memo, 1) ?? return assert false
+    assert encoded_unit(tri_layout, 0) == .Some(2)
+    assert encoded_unit(tri_layout, 1) == .Some(3)
+    assert return_abi(m, mut memo, 2) == .Scalar { value: .Bool }
+    assert param_abi(m, mut memo, 2, .Read) == .Scalar { value: .Bool }
+    assert param_abi(m, mut memo, 2, .Move) == .Scalar { value: .Bool }
+    assert return_abi(m, mut memo, 6) == .Scalar { value: .Scalar { scalar: .U8 } }
+    assert param_abi(m, mut memo, 6, .Move) == .Scalar { value: .Scalar { scalar: .U8 } }
+    assert return_abi(m, mut memo, 8) == .Scalar { value: .Words { lanes: [.Int] } }
+    assert param_abi(m, mut memo, 8, .Move) == .Scalar { value: .Words { lanes: [.Int] } }
+    assert return_abi(m, mut memo, 9) is .Sret
+    assert param_abi(m, mut memo, 9, .Move) is .AggregateByMovePtr
+    assert return_abi(m, mut memo, 11) == .Scalar { value: .Words { lanes: [.Int] } }
+    assert param_abi(m, mut memo, 11, .Move) == .Scalar { value: .Words { lanes: [.Int] } }
+    assert return_abi(m, mut memo, 12) is .Sret
+    assert param_abi(m, mut memo, 12, .Move) is .AggregateByMovePtr
+
+    let cx = NativeCode { on: .X86_64Linux, memo: abi_memo(empty_module()) }
+    cx.mask(.Acc, 1)
+    let x64_mask = cx.x.bytes.into_vec()
+    let ca0 = NativeCode { on: .Aarch64Linux, memo: abi_memo(empty_module()) }
+    ca0.mask(.A0, 1)
+    let a64_mask_a0 = nft_a64_word(ca0.a.bytes.into_vec(), 0)
+    let ca9 = NativeCode { on: .Aarch64Linux, memo: abi_memo(empty_module()) }
+    ca9.mask(.Acc, 1)
+    let a64_mask_acc = nft_a64_word(ca9.a.bytes.into_vec(), 0)
+
+    let targets: Vec<LlvmTarget> = [.Aarch64Linux, .Aarch64MacOs]
+    let a0_defs: Vec<u32> = [0, 2, 7, 12, 13]
+    let acc_defs: Vec<u32> = [4, 5, 6, 8, 14, 15]
+    let unmasked_defs: Vec<u32> = [9, 10, 11]
+    let x64_masked_defs: Vec<u32> = [0, 2, 4, 5, 6, 7, 8, 12, 13, 14, 15]
+    for on in targets {
+        for def in a0_defs {
+            let img = native_image(m, [def], syms, on, .None)?
+            assert nft_a64_has_masked(img.text, 0xFFFF_FFFF, a64_mask_a0)
+            assert !nft_a64_has_masked(img.text, 0xFFFF_FFFF, a64_mask_acc)
+        }
+        for def in acc_defs {
+            let img = native_image(m, [def], syms, on, .None)?
+            assert nft_a64_has_masked(img.text, 0xFFFF_FFFF, a64_mask_acc)
+            assert !nft_a64_has_masked(img.text, 0xFFFF_FFFF, a64_mask_a0)
+        }
+        for def in unmasked_defs {
+            let img = native_image(m, [def], syms, on, .None)?
+            assert !nft_a64_has_masked(img.text, 0xFFFF_FFFF, a64_mask_a0)
+            assert !nft_a64_has_masked(img.text, 0xFFFF_FFFF, a64_mask_acc)
+        }
+    }
+    for def in x64_masked_defs {
+        let img = native_image(m, [def], syms, .X86_64Linux, .None)?
+        assert nt_has_bytes(img.text, x64_mask)
+    }
+    for def in unmasked_defs {
+        let img = native_image(m, [def], syms, .X86_64Linux, .None)?
+        assert !nt_has_bytes(img.text, x64_mask)
+    }
+
+    let x64_obj = elf64_object(native_image(m, defs, syms, .X86_64Linux, .None)?)?
+    assert x64_obj.view_of()[0..4].eq(b"\x7fELF")
+    let a64_obj = elf64_object(native_image(m, defs, syms, .Aarch64Linux, .None)?)?
+    assert a64_obj.view_of()[0..4].eq(b"\x7fELF")
+    let mac_img = native_image(m, defs, syms, .Aarch64MacOs, .None)?
+    let mac_obj = macho64_object(mac_img) ?? return assert false
+    assert mac_obj.len() > 32
+
+    let c_src = """
+        #include <stdint.h>
+        uint64_t nt_b_raw(uint64_t v) { return v; }
+        uint64_t nt_b_sink(uint64_t b) { return b; }
+        uint64_t nt_b_raw_opt(uint64_t v) { return v; }
+        static uint64_t nt_b_cb(uint64_t v, void *env) { return v ^ (uintptr_t)env; }
+        extern uint8_t nt_b_opt(uint64_t v);
+        extern uint64_t nt_b_opt_tag(uint64_t v);
+        extern uint8_t nt_b_tri(uint64_t v);
+        extern uint64_t nt_b_tri_tag(uint64_t v);
+        extern uint8_t nt_b_param_reg(uint64_t b);
+        extern uint8_t nt_b_param_seven(
+            uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+            uint64_t a4, uint64_t a5, uint8_t b
+        );
+        extern uint8_t nt_b_param_nine(
+            uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+            uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint8_t b
+        );
+        extern uint8_t nt_b_param_ten(
+            uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+            uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7,
+            uint8_t pad, uint8_t b
+        );
+        extern uint64_t nt_b_ret_id(uint64_t v);
+        extern uint64_t nt_b_pass_reg(uint64_t b);
+        extern uint8_t nt_b_opt_id(uint8_t o);
+        extern uint8_t nt_b_opt_call(uint64_t v);
+        extern uint64_t nt_b_words_id(uint64_t w);
+        extern uint8_t nt_b_call_fn(uint64_t (*code)(uint64_t, void *), void *env, uint64_t v);
+        extern uint64_t nt_b_ret_ptr(const uint8_t *p);
+        extern uint64_t nt_b_pass_ptr(const uint8_t *p);
+        int main(void) {
+            const uint64_t vals[] = {
+                0x00ULL, 0x01ULL, 0x02ULL, 0x03ULL, 0xFEULL, 0xFFULL,
+                0xDEADBEEF00000002ULL, 0xDEADBEEF00000003ULL,
+            };
+            for (int i = 0; i < 8; i++) {
+                uint64_t v = vals[i];
+                uint8_t want = (uint8_t)(v & 1ULL);
+                if (nt_b_opt(v) != want) return 10 + i;
+                if (nt_b_opt_tag(v) != 1ULL) return 20 + i;
+                if (nt_b_tri(v) != want) return 30 + i;
+                if (nt_b_tri_tag(v) != 2ULL) return 40 + i;
+                if (nt_b_param_reg(v) != want) return 50 + i;
+                if (nt_b_ret_id(v) != (uint64_t)want) return 60 + i;
+                if (nt_b_pass_reg(v) != (uint64_t)want) return 70 + i;
+                if (nt_b_call_fn(nt_b_cb, (void *)(uintptr_t)0xF0, v ^ 0xF0ULL) != want) {
+                    return 80 + i;
+                }
+            }
+            const uint8_t bytes[] = { 0x00, 0x01, 0x02, 0x03, 0xFE, 0xFF };
+            for (int i = 0; i < 6; i++) {
+                uint8_t b = bytes[i];
+                uint8_t want = b & 1;
+                uint8_t pad = (uint8_t)~b;
+                if (nt_b_param_seven(1, 2, 3, 4, 5, 6, b) != want) return 90 + i;
+                if (nt_b_param_nine(1, 2, 3, 4, 5, 6, 7, 8, b) != want) return 100 + i;
+                if (nt_b_param_ten(1, 2, 3, 4, 5, 6, 7, 8, pad, b) != want) return 110 + i;
+                if (nt_b_ret_ptr(&b) != (uint64_t)want) return 120 + i;
+                if (nt_b_pass_ptr(&b) != (uint64_t)want) return 130 + i;
+            }
+            if (nt_b_opt_id(0) != 0 || nt_b_opt_id(1) != 1 || nt_b_opt_id(2) != 2) return 140;
+            if (nt_b_opt_call(2) != 2) return 141;
+            const uint64_t w0 = 0x1122334455667702ULL;
+            const uint64_t w1 = 0x1122334455667703ULL;
+            if (nt_b_words_id(w0) != w0 || nt_b_words_id(w1) != w1) return 142;
+            return 0;
+        }
+        """
+    provide { std.sys.Host, std.sys.FsSys, std.os.FdAtSys, std.os.Libc } {
+        let host = std.os.host_arch()
+        if std.os.linux() && host == .Some(.X86_64) {
+            let cc = ir_judge_cc()
+            assert cc != ""
+            let dir = std.os.temp_dir("/tmp", "blood-bool-abi") ?? return assert false
+            let ok = hptr_run_linked(cc, .X86_64Linux, dir, c_src, x64_obj.view_of())
+            std.sys.Fs.remove_tree(dir) ?? return assert false
+            assert ok
+        } else if std.os.linux() && host == .Some(.Aarch64) {
+            let cc = ir_judge_cc()
+            assert cc != ""
+            let dir = std.os.temp_dir("/tmp", "blood-bool-abi") ?? return assert false
+            let ok = hptr_run_linked(cc, .Aarch64Linux, dir, c_src, a64_obj.view_of())
+            std.sys.Fs.remove_tree(dir) ?? return assert false
+            assert ok
+        } else if std.os.macos() && host == .Some(.Aarch64) {
+            let base = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+            let root = if base.len() != 0 { base } else { "/tmp" }
+            let dir = std.os.temp_dir(root, "blood-bool-abi") ?? return assert false
+            let view = mac_obj.view_of()
+            let ok = hptr_run_linked("/usr/bin/clang", .Aarch64MacOs, dir, c_src, view)
+            std.sys.Fs.remove_tree(dir) ?? return assert false
+            assert ok
+        }
+    }
+}

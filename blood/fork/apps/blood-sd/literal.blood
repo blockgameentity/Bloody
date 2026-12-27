@@ -1,0 +1,758 @@
+/// Fixed-string (`Engine.Fixed`) SIMD literal search, merged equal-length in-place patching,
+/// whole-word boundary checks, and overlap-safe chunk streaming.
+namespace blood_sd
+
+/// Whether `\b` sees a word character just before `pos`. Like `Engine.Regex` and the Rust `regex`
+/// crate behind `sd`, it decodes from the nearest lead byte at most four bytes back, so up to three
+/// stray continuation bytes count with the character before them: `foo` in `abc\x80foo` starts no word.
+pub fn is_word_at_prev(d: [u8], pos: u64) -> bool {
+    if pos == 0 { return false }
+    let b: u8 = d[pos - 1]
+    if b < 128u8 { return is_ident(b) }
+    let lo: u64 = pos - 1
+    while lo > 0 && pos - lo < 4 && (d[lo] & 192u8) == 128u8 { lo = lo - 1 }
+    let step: u64 = try { std.bytes.utf8_step(d, lo)? } catch { std.Malformed { .. } => 0 }
+    if step == 0 || lo + step > pos { return false }
+    let sv: str = try { std.bytes.to_str(d[lo..lo + step])? } catch { std.Malformed { .. } => return false }
+    regex.is_word_scalar(sv.scalar_at(0))
+}
+@cold
+priv fn is_word_at_next(d: [u8], pos: u64) -> bool {
+    if pos >= d.len { return false }
+    let b: u8 = d[pos]
+    if b < 128u8 { return is_ident(b) }
+    let step: u64 = try { std.bytes.utf8_step(d, pos)? } catch { std.Malformed { .. } => 0 }
+    if step == 0 || pos + step > d.len { return false }
+    let sv: str = try { std.bytes.to_str(d[pos..pos + step])? } catch { std.Malformed { .. } => return false }
+    regex.is_word_scalar(sv.scalar_at(0))
+}
+
+@cold
+priv fn is_word_at_prev_non_ascii(d: [u8], pos: u64) -> bool {
+    is_word_at_prev(d, pos)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_word_bound_ok(d: [u8], hit: u64, end: u64, prev_word: bool) -> bool {
+    let left: bool = if hit == 0u64 {
+        prev_word
+    } else {
+        let lb: u8 = d[hit - 1u64]
+        if lb < 128u8 { is_ident(lb) } else { is_word_at_prev_non_ascii(d, hit) }
+    }
+    if left { return false }
+    if end >= d.len { return true }
+    let rb: u8 = d[end]
+    if rb < 128u8 { !is_ident(rb) } else { !is_word_at_next(d, end) }
+}
+
+@inline(always)
+priv fn word_ok(d: [u8], hit: u64, end: u64, edge: WordEdge) -> bool {
+    match edge {
+        WordEdge.Any => true,
+        WordEdge.Boundary { prev_word } => fast_word_bound_ok(d, hit, end, prev_word),
+    }
+}
+
+priv fn make_fixed(move needle: str, move repl: str, whole_word: bool) -> Engine {
+    if needle.len >= 2u64 {
+        let (k1, k2) = std.bytes.find_pair_offsets(needle)
+        let c1: u8 = needle.byte(k1)
+        let c2: u8 = needle.byte(k2)
+        Engine.Fixed { needle: move needle, repl: move repl, whole_word, k1, k2, c1, c2 }
+    } else {
+        let c1: u8 = if needle.len == 1u64 { needle.byte(0u64) } else { 0u8 }
+        Engine.Fixed { needle: move needle, repl: move repl, whole_word, k1: 0u64, k2: 0u64, c1, c2: c1 }
+    }
+}
+
+/// Branchless 2x `u8x32` in-place 1-byte replacement over `dst[0..n]` (`mask == 0` exact, `32` CI).
+@overflow(wrap)
+priv fn fast_byte_replace_inplace(mut dst: [u8], pat: u8, mask: u8, rep: u8) -> u64 {
+    let n: u64 = dst.len
+    let first: u64 = if mask == 0u8 { std.bytes.find_byte(dst, 0u64, n, pat) } else { std.bytes.find_byte2(dst, 0u64, n, pat, pat ^ mask) }
+    if first >= n { return 0u64 }
+    if mask == 0u8 && pat == rep { return std.bytes.count_byte(dst[first..n], pat) }
+    let rep_v: simd<u8, 32> = std.simd.u8x32.splat(rep)
+    let vp: simd<u8, 32> = std.simd.u8x32.splat(pat)
+    let vm: simd<u8, 32> = std.simd.u8x32.splat(mask)
+    let cnt: u64 = 0u64; let at: u64 = first
+    while n - at >= 64u64 {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(dst, at)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(dst, at + 32u64)
+        let eq0: simd<bool, 32> = if mask == 0u8 { v0 == vp } else { (v0 | vm) == vp }
+        let eq1: simd<bool, 32> = if mask == 0u8 { v1 == vp } else { (v1 | vm) == vp }
+        let m: u64 = eq0.bitmask().to_u64() | (eq1.bitmask().to_u64() << 32u64)
+        cnt = cnt + std.u64.popcount(m)
+        std.simd.u8x32.store(std.simd.u8x32.select(eq0, rep_v, v0), mut dst, at)
+        std.simd.u8x32.store(std.simd.u8x32.select(eq1, rep_v, v1), mut dst, at + 32u64)
+        at = at + 64u64
+    }
+    while at < n {
+        if (dst[at] | mask) == pat { dst[at] = rep; cnt = cnt + 1u64 }
+        at = at + 1u64
+    }
+    cnt
+}
+
+priv fn apply_hits_inplace(mut input: std.bytes.Bytes, n: u64, hits: buf<u64>, m: u64, repl: str) {
+    let cnt: u64 = hits.len(); let dst: [u8] = input.slice_mut(0u64, n)
+    if m == 1u64 { let rb: u8 = repl.byte(0u64); for i in 0..cnt { dst[hits.get(i)] = rb } }
+    else { let lr: regex.FastLitRepl = regex.fast_lit_repl_from(repl, m); for i in 0..cnt { regex.fast_lit_store_repl(mut dst, hits.get(i), repl, m, lr) } }
+}
+
+/// Equal-length fixed-string in-place replacement; returns `(ChunkStep, last_match_end)`.
+@overflow(wrap)
+priv fn patch_fixed_chunk_in_place(
+    mut input: std.bytes.Bytes, starts: u64, flush_min: u64,
+    needle: str, k1: u64, k2: u64, c1: u8, c2: u8, repl: str,
+    edge: WordEdge, max_repl: u64,
+) -> (ChunkStep, u64) {
+    let m: u64 = needle.len; let n: u64 = input.len()
+    if starts == 0u64 || m == 0u64 || repl.len != m || m > n || starts - 1u64 > n - m {
+        return (ChunkStep { count: 0u64, emitted_to: flush_min }, 0u64)
+    }
+    if (edge is WordEdge.Any) && max_repl == 0u64 {
+        if m == 1u64 {
+            let dst: [u8] = input.slice_mut(0u64, starts)
+            let cnt: u64 = fast_byte_replace_inplace(mut dst, c1, 0u8, repl.byte(0u64))
+            return (ChunkStep { count: cnt, emitted_to: flush_min }, if cnt > 0u64 { starts } else { 0u64 })
+        }
+        let lp: regex.FastLitPair = regex.fast_lit_pair_from(needle, k1, k2, c1, c2)
+        let hit: u64 = regex.fast_lit_find_from(input.view_of(), 0u64, starts, needle, lp)
+        if hit >= starts { return (ChunkStep { count: 0u64, emitted_to: flush_min }, 0u64) }
+        let dst: [u8] = input.slice_mut(0u64, n)
+        let (cnt, last_end) = regex.fast_lit_replace_inplace(mut dst, starts, hit, needle, repl, lp)
+        return (ChunkStep { count: cnt, emitted_to: if last_end > flush_min { last_end } else { flush_min } }, last_end)
+    }
+    let hits: buf<u64> = std.buf.new<u64>()
+    collect_fixed_hits_into(input.view_of(), starts, needle, k1, k2, c1, c2, edge, max_repl, mut hits)
+    let cnt: u64 = hits.len()
+    if cnt == 0u64 { return (ChunkStep { count: 0u64, emitted_to: flush_min }, 0u64) }
+    apply_hits_inplace(mut input, n, hits, m, repl)
+    let last_end: u64 = hits.get(cnt - 1u64) + m
+    (ChunkStep { count: cnt, emitted_to: if last_end > flush_min { last_end } else { flush_min } }, last_end)
+}
+
+priv const DEL_LUT: [u8; 2056] = {
+    let t: [u8; 2056] = [0u8; 2056]
+    let m: u64 = 0u64
+    while m < 256u64 {
+        let k: u64 = 0u64; let b: u64 = 0u64
+        while b < 8u64 { if ((m >> b) & 1u64) != 0u64 { t[m * 8u64 + k] = b.to_u8(); k = k + 1u64 }; b = b + 1u64 }
+        m = m + 1u64
+    }
+    t
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn del_lane16(ws: [u8], off: u64, m16: u32, lut: [u8], eight: simd<u8, 16>, mut dst: [u8], cur: u64) -> u64 {
+    let sv: simd<u8, 16> = std.simd.u8x16.load(ws, off)
+    if m16 == 0u32 { std.simd.u8x16.store(sv, mut dst, cur); return cur + 16u64 }
+    let keep: u64 = (~m16.to_u64()) & 0xFFFFu64
+    let lo: u64 = keep & 255u64; let hi: u64 = keep >> 8u64
+    let r: u64 = if lo == 255u64 {
+        std.simd.u8x16.store(sv, mut dst, cur); cur + 8u64
+    } else {
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(sv, std.simd.u8x16.load(lut, lo * 8u64)), mut dst, cur)
+        cur + std.u64.popcount(lo)
+    }
+    if hi == 255u64 {
+        std.bytes.store_u64_le_slice(mut dst, r, std.bytes.load_u64_le(ws, off + 8u64)); return r + 8u64
+    }
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(sv, std.simd.u8x16.wrapping_add(std.simd.u8x16.load(lut, hi * 8u64), eight)), mut dst, r)
+    r + std.u64.popcount(hi)
+}
+
+/// Direct `vpshufb` LUT deletion of single byte `pat` into `out` (with 96B slack), avoiding stack
+/// staging STLF stalls and skipping untouched 32/16/8-byte lanes.
+@overflow(wrap)
+priv fn fast_byte_delete_out(src: [u8], starts: u64, hit: u64, pat: u8, mut out: std.bytes.Bytes) -> (ChunkStep, u64) {
+    let dst: [u8] = out.slice_mut(0u64, out.len())
+    copy_slice_exact(mut dst, 0u64, src, 0u64, hit)
+    let wp: u64 = hit; let cnt: u64 = 1u64; let at: u64 = hit + 1u64
+    let lut: [u8] = DEL_LUT; let vp32: simd<u8, 32> = std.simd.u8x32.splat(pat); let eight: simd<u8, 16> = std.simd.u8x16.splat(8u8)
+    if starts >= 64u64 && dst.len >= starts + 64u64 && starts <= src.len {
+        let lim64: u64 = starts - 64u64
+        while at <= lim64 && wp <= at {
+            let ws: [u8] = src[at..at + 64u64]
+            let v0: simd<u8, 32> = std.simd.u8x32.load(ws, 0u64); let v1: simd<u8, 32> = std.simd.u8x32.load(ws, 32u64)
+            let m0: u32 = (v0 == vp32).bitmask(); let m1: u32 = (v1 == vp32).bitmask()
+            if (m0 | m1) == 0u32 {
+                std.simd.u8x32.store(v0, mut dst, wp); std.simd.u8x32.store(v1, mut dst, wp + 32u64)
+                wp = wp + 64u64; at = at + 64u64; continue
+            }
+            let cur: u64 = if m0 == 0u32 { std.simd.u8x32.store(v0, mut dst, wp); wp + 32u64 }
+                else { let r1: u64 = del_lane16(ws, 0u64, m0 & 0xFFFFu32, lut, eight, mut dst, wp); del_lane16(ws, 16u64, m0 >> 16u32, lut, eight, mut dst, r1) }
+            cur = if m1 == 0u32 { std.simd.u8x32.store(v1, mut dst, cur); cur + 32u64 }
+                else { let r2: u64 = del_lane16(ws, 32u64, m1 & 0xFFFFu32, lut, eight, mut dst, cur); del_lane16(ws, 48u64, m1 >> 16u32, lut, eight, mut dst, r2) }
+            cnt = cnt + (64u64 - (cur - wp)); wp = cur; at = at + 64u64
+        }
+    }
+    while at < starts {
+        let b: u8 = src[at]
+        if b == pat { cnt = cnt + 1u64 } else { dst[wp] = b; wp = wp + 1u64 }
+        at = at + 1u64
+    }
+    (ChunkStep { count: cnt, emitted_to: starts }, wp)
+}
+
+@overflow(wrap)
+priv fn fast_lit_replace_dst(
+    src: [u8], starts: u64, flush_min: u64, hit: u64, needle: str, lp: regex.FastLitPair,
+    rv: simd<u8, 32>, rlen: u64, mut dst: [u8],
+) -> (ChunkStep, u64) {
+    let m: u64 = needle.len
+    let wp: u64 = write_gap_and_repl32(mut dst, 0u64, src, 0u64, hit, rv, rlen)
+    let cnt: u64 = 1u64
+    let pos: u64 = hit + m
+    if m == 1u64 {
+        let pat: u8 = lp.c1
+        let at: u64 = pos
+        if starts >= 64u64 {
+            let lim64: u64 = starts - 64u64
+            while at <= lim64 {
+                let mask: u64 = std.bytes.mask64(src, at, pat)
+                while mask != 0u64 {
+                    let cand: u64 = at + mask.trailing_zeros()
+                    mask = mask.clear_lowest()
+                    wp = write_gap_and_repl32(mut dst, wp, src, pos, cand - pos, rv, rlen)
+                    pos = cand + 1u64
+                    cnt = cnt + 1u64
+                }
+                at = at + 64u64
+            }
+        }
+        if starts >= 32u64 {
+            let lim32: u64 = starts - 32u64
+            while at <= lim32 {
+                let mask: u64 = (std.simd.u8x32.load(src, at) == pat).bitmask().to_u64()
+                while mask != 0u64 {
+                    let cand: u64 = at + mask.trailing_zeros()
+                    mask = mask.clear_lowest()
+                    wp = write_gap_and_repl32(mut dst, wp, src, pos, cand - pos, rv, rlen)
+                    pos = cand + 1u64
+                    cnt = cnt + 1u64
+                }
+                at = at + 32u64
+            }
+        }
+        while at < starts {
+            if src[at] == pat {
+                wp = write_gap_and_repl32(mut dst, wp, src, pos, at - pos, rv, rlen)
+                pos = at + 1u64
+                cnt = cnt + 1u64
+            }
+            at = at + 1u64
+        }
+        let emit_end: u64 = if pos > flush_min { pos } else { flush_min }
+        wp = write_slice32(mut dst, wp, src, pos, emit_end - pos)
+        return (ChunkStep { count: cnt, emitted_to: emit_end }, wp)
+    }
+    if pos < starts {
+        let a: [u8] = src[lp.k1..lp.k1 + starts]
+        let b: [u8] = src[lp.k2..lp.k2 + starts]
+        let c1: u8 = lp.c1; let c2: u8 = lp.c2
+        let v1: simd<u8, 32> = std.simd.u8x32.splat(c1); let v2: simd<u8, 32> = std.simd.u8x32.splat(c2)
+        let at: u64 = pos
+        if starts >= 128u64 {
+            let lim128: u64 = starts - 128u64
+            while at <= lim128 {
+                let (any_hit, lo_i, hi_i) = regex.fast_pair_mask128(a, b, at, v1, v2)
+                if any_hit {
+                    let lo: u64 = lo_i
+                    while lo != 0u64 {
+                        let c: u64 = at + lo.trailing_zeros(); lo = lo.clear_lowest()
+                        if c >= pos && regex.fast_lit_verify(src, c, needle, lp) { wp = write_gap_and_repl32(mut dst, wp, src, pos, c - pos, rv, rlen); pos = c + m; cnt = cnt + 1u64 }
+                    }
+                    let hi: u64 = hi_i
+                    while hi != 0u64 {
+                        let c: u64 = at + 64u64 + hi.trailing_zeros(); hi = hi.clear_lowest()
+                        if c >= pos && regex.fast_lit_verify(src, c, needle, lp) { wp = write_gap_and_repl32(mut dst, wp, src, pos, c - pos, rv, rlen); pos = c + m; cnt = cnt + 1u64 }
+                    }
+                }
+                at = at + 128u64
+                if pos > at { at = pos }
+            }
+        }
+        if starts >= 32u64 {
+            let lim32: u64 = starts - 32u64
+            while at <= lim32 {
+                let mask: u64 = ((std.simd.u8x32.load(a, at) == c1) & (std.simd.u8x32.load(b, at) == c2)).bitmask().to_u64()
+                while mask != 0u64 {
+                    let cand: u64 = at + mask.trailing_zeros()
+                    mask = mask.clear_lowest()
+                    if cand >= pos && regex.fast_lit_verify(src, cand, needle, lp) {
+                        wp = write_gap_and_repl32(mut dst, wp, src, pos, cand - pos, rv, rlen)
+                        pos = cand + m
+                        cnt = cnt + 1u64
+                    }
+                }
+                at = at + 32u64
+                if pos > at { at = pos }
+            }
+        }
+        while at < starts {
+            if at >= pos && a[at] == c1 && b[at] == c2 && regex.fast_lit_verify(src, at, needle, lp) {
+                wp = write_gap_and_repl32(mut dst, wp, src, pos, at - pos, rv, rlen)
+                pos = at + m
+                cnt = cnt + 1u64
+                at = pos
+            } else {
+                at = at + 1u64
+            }
+        }
+    }
+    let emit_end: u64 = if pos > flush_min { pos } else { flush_min }
+    wp = write_slice32(mut dst, wp, src, pos, emit_end - pos)
+    (ChunkStep { count: cnt, emitted_to: emit_end }, wp)
+}
+
+@cold
+@overflow(wrap)
+priv fn scan_pair_hits_tail(
+    input: [u8], pos_in: u64, starts: u64, k1: u64, k2: u64, c1: u8, m1: u8, c2: u8, m2: u8,
+    m: u64, min_in: u64, max_repl: u64, mut hits: buf<u64>, accept: |u64| -> bool,
+) {
+    let pos: u64 = pos_in; let min_next: u64 = min_in
+    if m == 1u64 {
+        while pos < starts && (max_repl == 0u64 || hits.len() < max_repl) {
+            let h: u64 = if m1 != 0u8 { std.bytes.find_byte2(input, pos, starts, c1, c1 ^ m1) } else { std.bytes.find_byte(input, pos, starts, c1) }
+            if h >= starts { break }
+            if accept(h) { hits.push(h) }
+            pos = h + 1u64
+        }
+        return
+    }
+    while pos < starts {
+        if pos >= min_next && (input[pos + k1] | m1) == c1 && (input[pos + k2] | m2) == c2 && accept(pos) {
+            hits.push(pos); min_next = pos + m; if max_repl > 0u64 && hits.len() >= max_repl { return }
+            pos = min_next
+        } else { pos = pos + 1u64 }
+    }
+}
+
+/// Shared 128B SIMD collector for non-overlapping fixed, CI, and line-anchored hits.
+@inline(always)
+@overflow(wrap)
+priv fn scan_pair_hits_128(
+    input: [u8], starts: u64, k1: u64, k2: u64, c1: u8, m1: u8, c2: u8, m2: u8,
+    m: u64, max_repl: u64, mut hits: buf<u64>, accept: |u64| -> bool,
+) -> (u64, u64) {
+    let min_next: u64 = 0u64; let pos: u64 = 0u64
+    if starts >= 128u64 {
+        let a: [u8] = input[k1..k1 + starts]; let b: [u8] = input[k2..k2 + starts]
+        if a.len != starts || b.len != starts { return (starts, 0u64) }
+        let v1: simd<u8, 32> = std.simd.u8x32.splat(c1); let vm1: simd<u8, 32> = std.simd.u8x32.splat(m1)
+        let v2: simd<u8, 32> = std.simd.u8x32.splat(c2); let vm2: simd<u8, 32> = std.simd.u8x32.splat(m2)
+        let lim128: u64 = starts - 128u64
+        while pos <= lim128 {
+            let (ok, lo_i, hi_i) = regex.fast_pair_mask128_m(a, b, pos, v1, vm1, v2, vm2)
+            if ok {
+                let half: u64 = 0u64; let bm: u64 = lo_i
+                while half < 2u64 {
+                    let base: u64 = pos + (half << 6u64)
+                    while bm != 0u64 {
+                        let c: u64 = base + bm.trailing_zeros(); bm = bm.clear_lowest()
+                        if c >= min_next && accept(c) { hits.push(c); min_next = c + m; if max_repl > 0u64 && hits.len() >= max_repl { return (starts, min_next) } }
+                    }
+                    bm = hi_i; half = half + 1u64
+                }
+                pos = pos + 128u64
+                if min_next > pos { pos = min_next }
+            } else {
+                pos = pos + 128u64
+            }
+        }
+    }
+    (pos, min_next)
+}
+
+@overflow(wrap)
+priv fn collect_fixed_hits_into(
+    input: [u8], starts: u64, needle: str, k1: u64, k2: u64, c1: u8, c2: u8,
+    edge: WordEdge, max_repl: u64, mut hits: buf<u64>,
+) {
+    hits.clear()
+    let m: u64 = needle.len
+    if starts == 0u64 || m == 0u64 || starts + m - 1u64 > input.len { return }
+    if m == 1u64 { scan_pair_hits_tail(input, 0u64, starts, 0u64, 0u64, c1, 0u8, c1, 0u8, 1u64, 0u64, max_repl, mut hits, |c: u64| -> bool { word_ok(input, c, c + 1u64, edge) }); return }
+    let lp: regex.FastLitPair = regex.fast_lit_pair_from(needle, k1, k2, c1, c2)
+    let (pos, mn) = scan_pair_hits_128(input, starts, k1, k2, c1, 0u8, c2, 0u8, m, max_repl, mut hits, |c: u64| -> bool { regex.fast_lit_verify(input, c, needle, lp) && word_ok(input, c, c + m, edge) })
+    if pos < starts { scan_pair_hits_tail(input, pos, starts, k1, k2, c1, 0u8, c2, 0u8, m, mn, max_repl, mut hits, |c: u64| -> bool { regex.fast_lit_verify(input, c, needle, lp) && word_ok(input, c, c + m, edge) }) }
+}
+
+priv fn emit_fixed_hits_into(input: [u8], emit_end: u64, m: u64, repl: str, hits: buf<u64>, n: u64, mut out: std.bytes.Bytes) {
+    let rlen: u64 = repl.len
+    let need_len: u64 = emit_end - n * m + n * rlen
+    if need_len <= regex.FAST_SPARE_LIMIT && rlen <= 32 {
+        ensure_out_buf(mut out, need_len)
+        let dst: [u8] = out.slice_mut(0u64, out.len())
+        let rv: simd<u8, 32> = std.simd.u8x32.load_tail(repl, 0u64, 0u8)
+        let at: u64 = 0u64; let wp: u64 = 0u64
+        for i in 0..n { let hit: u64 = hits.get(i); wp = write_gap_and_repl32(mut dst, wp, input, at, hit - at, rv, rlen); at = hit + m }
+        let _ = write_slice32(mut dst, wp, input, at, emit_end - at)
+        out.truncate(need_len)
+        return
+    }
+    out.clear()
+    let _ = out.write_spare(need_len, |mut w: std.bytes.SpareWriter| {
+        let at: u64 = 0u64
+        let rlen: u64 = repl.len
+        for i in 0..n {
+            let hit: u64 = hits.get(i)
+            if hit > at { w.push_bytes(input[at..hit]) }
+            if rlen > 0u64 { w.push_bytes(repl) }
+            at = hit + m
+        }
+        if emit_end > at { w.push_bytes(input[at..emit_end]) }
+    })
+}
+
+/// Replaces fixed-string hits into `out` without truncating when the reusable scratch fast path
+/// applies (`edge is Any`, `max_repl == 0`, `repl.len <= 32`). Returns `(ChunkStep, written_len)`.
+priv fn replace_fixed_chunk_buf(
+    input: [u8], starts: u64, flush_min: u64,
+    needle: str, k1: u64, k2: u64, c1: u8, c2: u8, repl: str,
+    edge: WordEdge, max_repl: u64, mut hits: buf<u64>, mut out: std.bytes.Bytes,
+) -> (ChunkStep, u64) {
+    let m: u64 = needle.len
+    if starts == 0u64 || m == 0u64 || starts + m - 1u64 > input.len {
+        return (ChunkStep { count: 0u64, emitted_to: flush_min }, 0u64)
+    }
+    if (edge is WordEdge.Any) && max_repl == 0u64 && repl.len <= 32u64 {
+        let lp: regex.FastLitPair = regex.fast_lit_pair_from(needle, k1, k2, c1, c2)
+        let hit: u64 = regex.fast_lit_find_from(input, 0u64, starts, needle, lp)
+        if hit >= starts { return (ChunkStep { count: 0u64, emitted_to: flush_min }, 0u64) }
+        if regex.fast_lit_spare_max(input.len, starts, hit, m, repl.len) is Option.Some(max_add) {
+            ensure_out_buf(mut out, max_add)
+            if m == 1u64 && repl.len == 0u64 && starts == flush_min {
+                return fast_byte_delete_out(input, starts, hit, c1, mut out)
+            }
+            let dst: [u8] = out.slice_mut(0u64, out.len())
+            let rv: simd<u8, 32> = std.simd.u8x32.load_tail(repl, 0u64, 0u8)
+            return fast_lit_replace_dst(input, starts, flush_min, hit, needle, lp, rv, repl.len, mut dst)
+        }
+    }
+    let step: ChunkStep = replace_fixed_chunk_into(input, starts, flush_min, needle, k1, k2, c1, c2, repl, edge, max_repl, mut hits, mut out)
+    (step, if step.count > 0u64 { out.len() } else { 0u64 })
+}
+
+/// Replaces fixed-string hits starting before `starts` into `out` (cleared only when `count > 0`,
+/// so zero-hit chunks avoid any copy). Emits through `max(flush_min, last_hit_end)`.
+pub fn replace_fixed_chunk_into(
+    input: [u8], starts: u64, flush_min: u64,
+    needle: str, k1: u64, k2: u64, c1: u8, c2: u8, repl: str,
+    edge: WordEdge, max_repl: u64, mut hits: buf<u64>, mut out: std.bytes.Bytes,
+) -> ChunkStep {
+    collect_fixed_hits_into(input, starts, needle, k1, k2, c1, c2, edge, max_repl, mut hits)
+    let n: u64 = hits.len()
+    if n == 0u64 { return ChunkStep { count: 0u64, emitted_to: flush_min } }
+    let m: u64 = needle.len
+    let last_end: u64 = hits.get(n - 1u64) + m
+    let emit_end: u64 = if last_end > flush_min { last_end } else { flush_min }
+    emit_fixed_hits_into(input, emit_end, m, repl, hits, n, mut out)
+    ChunkStep { count: n, emitted_to: emit_end }
+}
+
+/// Patches same-length fixed-string matches directly in `input`, avoiding a second full-file buffer.
+pub fn patch_fixed_in_place(
+    mut input: std.bytes.Bytes, needle: str, k1: u64, k2: u64, c1: u8, c2: u8,
+    repl: str, whole_word: bool, max_repl: u64,
+) -> u64 {
+    let m: u64 = needle.len
+    let n: u64 = input.len()
+    if m == 0u64 || repl.len != m || n < m { return 0u64 }
+    let edge: WordEdge = if whole_word { WordEdge.Boundary { prev_word: false } } else { WordEdge.Any }
+    let (step, _) = patch_fixed_chunk_in_place(mut input, n - m + 1u64, n, needle, k1, k2, c1, c2, repl, edge, max_repl)
+    step.count
+}
+
+@cold
+priv fn replace_empty_needle(input: [u8], repl: str, max_repl: u64, apply: bool) -> ReplaceOut {
+    let spans: buf<regex.Span> = std.buf.new<regex.Span>()
+    let n: u64 = input.len
+    let rlen: u64 = repl.len
+    let out: std.bytes.Bytes = if apply {
+        let max_ins: u64 = if max_repl > 0u64 && max_repl <= n { max_repl } else { n + 1u64 }
+        let cap: u64 = if rlen <= 32u64 { n + max_ins * rlen } else { n + rlen * 4u64 }
+        std.bytes.Bytes.with_capacity(cap)
+    } else { std.bytes.Bytes.new() }
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    if apply && max_repl == 0u64 && rlen == 0u64 {
+        out.push_bytes(input)
+        loop {
+            count = count + 1u64
+            if at >= n { break }
+            let b: u8 = input[at]
+            if b < 128u8 { at = at + 1u64 } else {
+                let step: u64 = try { std.bytes.utf8_step(input, at)? } catch { std.Malformed { .. } => 1u64 }
+                at = if at + step <= n { at + step } else { n }
+            }
+        }
+        return ReplaceOut { bytes: out, spans, caps: Vec.new(), count }
+    }
+    if apply && max_repl == 0u64 && rlen <= 32u64 && n <= 1048576u64 {
+        let max_add: u64 = n + (n + 1u64) * rlen
+        ensure_out_buf(mut out, max_add)
+        let dst: [u8] = out.slice_mut(0u64, out.len())
+        let rv: simd<u8, 32> = std.simd.u8x32.load_tail(repl, 0u64, 0u8)
+        let wp: u64 = 0u64
+        loop {
+            std.simd.u8x32.store(rv, mut dst, wp)
+            wp = wp + rlen
+            count = count + 1u64
+            if at >= n { break }
+            let b: u8 = input[at]
+            if b < 128u8 {
+                dst[wp] = b
+                wp = wp + 1u64
+                at = at + 1u64
+            } else {
+                let step: u64 = try { std.bytes.utf8_step(input, at)? } catch { std.Malformed { .. } => 1u64 }
+                let next: u64 = if at + step <= n { at + step } else { n }
+                copy_slice_exact(mut dst, wp, input, at, next - at)
+                wp = wp + (next - at)
+                at = next
+            }
+        }
+        out.truncate(wp)
+        return ReplaceOut { bytes: out, spans, caps: Vec.new(), count }
+    }
+    loop {
+        if max_repl > 0u64 && count >= max_repl { if apply { out.push_bytes(input[at..n]) }; break }
+        if apply { out.push_str(repl) } else { spans.push(regex.Span { lo: at, hi: at }) }
+        count = count + 1u64; if at >= n { break }
+        let b: u8 = input[at]
+        let next: u64 = if b < 128u8 {
+            at + 1u64
+        } else {
+            let step: u64 = try { std.bytes.utf8_step(input, at)? } catch { std.Malformed { .. } => 1u64 }
+            if at + step <= n { at + step } else { n }
+        }
+        if apply { out.push_bytes(input[at..next]) }; at = next
+    }
+    ReplaceOut { bytes: out, spans, caps: Vec.new(), count }
+}
+
+priv fn collect_fixed_spans(
+    input: [u8], needle: str, k1: u64, k2: u64, c1: u8, c2: u8,
+    whole_word: bool, max_repl: u64,
+) -> buf<regex.Span> {
+    let m: u64 = needle.len
+    if input.len < m { return std.buf.new<regex.Span>() }
+    let hits: buf<u64> = std.buf.new<u64>()
+    let edge: WordEdge = if whole_word { WordEdge.Boundary { prev_word: false } } else { WordEdge.Any }
+    collect_fixed_hits_into(input, input.len - m + 1u64, needle, k1, k2, c1, c2, edge, max_repl, mut hits)
+    hits_to_spans(hits, m)
+}
+
+priv fn replace_fixed_into(
+    input: [u8], needle: str, k1: u64, k2: u64, c1: u8, c2: u8, repl: str,
+    whole_word: bool, max_repl: u64, mut out: std.bytes.Bytes,
+) -> u64 {
+    let m: u64 = needle.len
+    if input.len < m { return 0u64 }
+    let hits: buf<u64> = std.buf.new<u64>()
+    let edge: WordEdge = if whole_word { WordEdge.Boundary { prev_word: false } } else { WordEdge.Any }
+    let (step, written) = replace_fixed_chunk_buf(input, input.len - m + 1u64, input.len, needle, k1, k2, c1, c2, repl, edge, max_repl, mut hits, mut out)
+    if step.count > 0u64 { out.truncate(written) }
+    step.count
+}
+
+priv fn step_fixed_chunk(
+    mut in_buf: std.bytes.Bytes, eof: bool, rem: u64, mut prev_word: bool,
+    needle: str, repl: str, whole_word: bool, k1: u64, k2: u64, c1: u8, c2: u8,
+    mut hits_buf: buf<u64>, mut out_buf: std.bytes.Bytes,
+) -> StreamRes {
+    let n: u64 = in_buf.len()
+    let m: u64 = needle.len
+    if m == 0u64 {
+        return StreamRes { count: 0u64, consumed: if eof { n } else { 0u64 }, out_len: 0u64, used_out: false, set_pending_eof: false }
+    }
+    if n == 0u64 { return empty_stream_res() }
+    let (starts, flush_min) = fixed_chunk_bounds(in_buf.view_of(), eof, m, whole_word)
+    if !eof && flush_min == 0u64 { return empty_stream_res() }
+    let edge: WordEdge = if whole_word { WordEdge.Boundary { prev_word } } else { WordEdge.Any }
+    if repl.len == m {
+        let orig_fw: bool = if whole_word && !eof { is_word_at_prev(in_buf.view_of(), flush_min) } else { false }
+        let (step, last_end) = patch_fixed_chunk_in_place(mut in_buf, starts, flush_min, needle, k1, k2, c1, c2, repl, edge, rem)
+        let consumed: u64 = if step.emitted_to <= n { step.emitted_to } else { n }
+        if whole_word && !eof {
+            if step.count > 0u64 && consumed > flush_min { consumed = skip_trailing_cont(in_buf.view_of(), consumed, n) }
+            prev_word = if step.count > 0u64 && last_end >= flush_min { is_ident(needle.byte(m - 1u64)) } else { orig_fw }
+        }
+        return StreamRes { count: step.count, consumed, out_len: 0u64, used_out: false, set_pending_eof: false }
+    }
+    let d: [u8] = in_buf.view_of()
+    let (step, written) = replace_fixed_chunk_buf(d, starts, flush_min, needle, k1, k2, c1, c2, repl, edge, rem, mut hits_buf, mut out_buf)
+    let consumed: u64 = if step.emitted_to <= n { step.emitted_to } else { n }
+    let out_len: u64 = written
+    if whole_word && !eof {
+        if step.count > 0u64 && consumed > flush_min {
+            let next_c: u64 = skip_trailing_cont(d, consumed, n)
+            if next_c > consumed { out_buf.push_bytes(d[consumed..next_c]); out_len += next_c - consumed; consumed = next_c }
+        }
+        prev_word = is_word_at_prev(d, consumed)
+    }
+    StreamRes { count: step.count, consumed, out_len, used_out: step.count > 0u64, set_pending_eof: false }
+}
+
+priv fn skip_trailing_cont(d: [u8], pos: u64, n: u64) -> u64 {
+    let p: u64 = pos; let c: u64 = 0u64
+    while c < 3u64 && p < n && (d[p] & 192u8) == 128u8 { p += 1u64; c += 1u64 }
+    p
+}
+
+priv fn fixed_chunk_bounds(d: [u8], eof: bool, m: u64, whole_word: bool) -> (u64, u64) {
+    let n: u64 = d.len
+    let tail: u64 = if whole_word { if m <= std.u64.MAX - 3u64 { m + 3u64 } else { std.u64.MAX } } else { m - 1u64 }
+    if !eof && n <= tail { return (0u64, 0u64) }
+    let flush_min: u64 = if eof { n } else { n - tail }
+    if whole_word && !eof {
+        let back: u64 = 0u64
+        while flush_min > 0u64 && back < 3u64 && (d[flush_min] & 192u8) == 128u8 { flush_min = flush_min - 1u64; back = back + 1u64 }
+        if flush_min == 0u64 { return (0u64, 0u64) }
+    }
+    (if eof { if n >= m { n - m + 1u64 } else { 0u64 } } else { flush_min }, flush_min)
+}
+
+/// True when `d` contains UTF-8 `U+017F` (`C5 BF`) or `U+212A` (`E2 84 AA`), the only non-ASCII
+/// code points in Unicode simple case folding that fold to ASCII `a-z`.
+@overflow(wrap)
+priv fn has_ks_utf8(d: [u8]) -> bool {
+    let n: u64 = d.len; let at: u64 = 0u64
+    while at < n {
+        let p: u64 = std.bytes.find_byte2(d, at, n, 0xC5u8, 0xE2u8)
+        if p >= n { return false }
+        if d[p] == 0xC5u8 { if p + 1u64 < n && d[p + 1u64] == 0xBFu8 { return true } }
+        else if p + 2u64 < n && d[p + 1u64] == 0x84u8 && d[p + 2u64] == 0xAAu8 { return true }
+        at = p + 1u64
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn collect_ci_hits_into(input: [u8], starts: u64, needle_lo: str, cp: regex.FastIcasePair, edge: WordEdge, max_repl: u64, mut hits: buf<u64>) {
+    hits.clear()
+    let m: u64 = needle_lo.len
+    if starts == 0u64 || m == 0u64 || starts + m - 1u64 > input.len { return }
+    if m == 1u64 { scan_pair_hits_tail(input, 0u64, starts, 0u64, 0u64, cp.c1, cp.m1, cp.c1, cp.m1, 1u64, 0u64, max_repl, mut hits, |c: u64| -> bool { word_ok(input, c, c + 1u64, edge) }); return }
+    let (pos, mn) = scan_pair_hits_128(input, starts, cp.k1, cp.k2, cp.c1, cp.m1, cp.c2, cp.m2, m, max_repl, mut hits, |c: u64| -> bool { regex.fast_icase_verify(input, c, needle_lo, cp) && word_ok(input, c, c + m, edge) })
+    if pos < starts { scan_pair_hits_tail(input, pos, starts, cp.k1, cp.k2, cp.c1, cp.m1, cp.c2, cp.m2, m, mn, max_repl, mut hits, |c: u64| -> bool { regex.fast_icase_verify(input, c, needle_lo, cp) && word_ok(input, c, c + m, edge) }) }
+}
+
+priv fn hits_to_spans(hits: buf<u64>, m: u64) -> buf<regex.Span> {
+    let spans: buf<regex.Span> = std.buf.new<regex.Span>()
+    for i in 0..hits.len() { let h: u64 = hits.get(i); spans.push(regex.Span { lo: h, hi: h + m }) }
+    spans
+}
+
+priv fn collect_fixed_ci_spans(input: [u8], needle_lo: str, k1: u64, k2: u64, c1: u8, m1: u8, c2: u8, m2: u8, whole_word: bool, max_repl: u64) -> buf<regex.Span> {
+    let m: u64 = needle_lo.len; let hits: buf<u64> = std.buf.new<u64>()
+    if m == 0u64 || input.len < m { return std.buf.new<regex.Span>() }
+    let cp: regex.FastIcasePair = regex.fast_icase_pair_from(needle_lo, k1, k2, c1, m1, c2, m2)
+    collect_ci_hits_into(input, input.len - m + 1u64, needle_lo, cp, if whole_word { WordEdge.Boundary { prev_word: false } } else { WordEdge.Any }, max_repl, mut hits)
+    hits_to_spans(hits, m)
+}
+
+@overflow(wrap)
+priv fn patch_fixed_ci_chunk(mut input: std.bytes.Bytes, starts: u64, flush_min: u64, needle_lo: str, k1: u64, k2: u64, c1: u8, m1: u8, c2: u8, m2: u8, repl: str, edge: WordEdge, max_repl: u64) -> (ChunkStep, u64) {
+    let m: u64 = needle_lo.len; let n: u64 = input.len()
+    if starts == 0u64 || m == 0u64 || repl.len != m || m > n || starts - 1u64 > n - m { return (ChunkStep { count: 0u64, emitted_to: flush_min }, 0u64) }
+    if max_repl == 0u64 && m == 1u64 && (edge is WordEdge.Any) {
+        let dst: [u8] = input.slice_mut(0u64, starts)
+        let cnt: u64 = fast_byte_replace_inplace(mut dst, c1, m1, repl.byte(0u64))
+        return (ChunkStep { count: cnt, emitted_to: flush_min }, if cnt > 0u64 { starts } else { 0u64 })
+    }
+    let hits: buf<u64> = std.buf.new<u64>()
+    collect_ci_hits_into(input.view_of(), starts, needle_lo, regex.fast_icase_pair_from(needle_lo, k1, k2, c1, m1, c2, m2), edge, max_repl, mut hits)
+    let cnt: u64 = hits.len()
+    if cnt == 0u64 { return (ChunkStep { count: 0u64, emitted_to: flush_min }, 0u64) }
+    apply_hits_inplace(mut input, n, hits, m, repl)
+    let last_end: u64 = hits.get(cnt - 1u64) + m
+    (ChunkStep { count: cnt, emitted_to: if last_end > flush_min { last_end } else { flush_min } }, last_end)
+}
+
+priv fn replace_fixed_ci_chunk_buf(input: [u8], starts: u64, flush_min: u64, needle_lo: str, k1: u64, k2: u64, c1: u8, m1: u8, c2: u8, m2: u8, repl: str, edge: WordEdge, max_repl: u64, mut hits: buf<u64>, mut out: std.bytes.Bytes) -> (ChunkStep, u64) {
+    let m: u64 = needle_lo.len
+    if starts == 0u64 || m == 0u64 || starts + m - 1u64 > input.len { return (ChunkStep { count: 0u64, emitted_to: flush_min }, 0u64) }
+    collect_ci_hits_into(input, starts, needle_lo, regex.fast_icase_pair_from(needle_lo, k1, k2, c1, m1, c2, m2), edge, max_repl, mut hits)
+    let n: u64 = hits.len()
+    if n == 0u64 { return (ChunkStep { count: 0u64, emitted_to: flush_min }, 0u64) }
+    let emit_end: u64 = if hits.get(n - 1u64) + m > flush_min { hits.get(n - 1u64) + m } else { flush_min }
+    emit_fixed_hits_into(input, emit_end, m, repl, hits, n, mut out)
+    (ChunkStep { count: n, emitted_to: emit_end }, out.len())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn line_lit_ok(d: [u8], n: u64, c: u64, m: u64, start: bool, end: bool) -> bool {
+    (!start || c == 0u64 || d[c - 1u64] == NL) && (!end || c + m == n || d[c + m] == NL)
+}
+
+@overflow(wrap)
+priv fn collect_line_lit_hits(d: [u8], n: u64, needle: str, start: bool, end: bool, k1: u64, k2: u64, c1: u8, c2: u8, max_repl: u64, mut hits: buf<u64>) {
+    let m: u64 = needle.len
+    if m == 0u64 || n < m || n > d.len { hits.clear(); return }
+    let starts: u64 = n - m + 1u64
+    hits.clear()
+    if m == 1u64 { scan_pair_hits_tail(d, 0u64, starts, 0u64, 0u64, c1, 0u8, c1, 0u8, 1u64, 0u64, max_repl, mut hits, |c: u64| -> bool { line_lit_ok(d, n, c, 1u64, start, end) }); return }
+    let lp: regex.FastLitPair = regex.fast_lit_pair_from(needle, k1, k2, c1, c2)
+    let (pos, mn) = scan_pair_hits_128(d, starts, k1, k2, c1, 0u8, c2, 0u8, m, max_repl, mut hits, |c: u64| -> bool { line_lit_ok(d, n, c, m, start, end) && regex.fast_lit_verify(d, c, needle, lp) })
+    if pos < starts { scan_pair_hits_tail(d, pos, starts, k1, k2, c1, 0u8, c2, 0u8, m, mn, max_repl, mut hits, |c: u64| -> bool { line_lit_ok(d, n, c, m, start, end) && regex.fast_lit_verify(d, c, needle, lp) }) }
+}
+
+priv fn patch_line_lit_in_place(mut input: std.bytes.Bytes, n: u64, needle: str, start: bool, end: bool, k1: u64, k2: u64, c1: u8, c2: u8, repl: str, max_repl: u64) -> u64 {
+    let hits: buf<u64> = std.buf.new<u64>()
+    collect_line_lit_hits(input.view_of(), n, needle, start, end, k1, k2, c1, c2, max_repl, mut hits)
+    let cnt: u64 = hits.len()
+    if cnt > 0u64 { apply_hits_inplace(mut input, n, hits, needle.len, repl) }
+    cnt
+}
+
+priv fn replace_line_lit_into(d: [u8], needle: str, start: bool, end: bool, k1: u64, k2: u64, c1: u8, c2: u8, repl: str, max_repl: u64, mut hits: buf<u64>, mut out: std.bytes.Bytes) -> u64 {
+    collect_line_lit_hits(d, d.len, needle, start, end, k1, k2, c1, c2, max_repl, mut hits)
+    let cnt: u64 = hits.len()
+    if cnt > 0u64 { emit_fixed_hits_into(d, d.len, needle.len, repl, hits, cnt, mut out) }
+    cnt
+}
+
+priv fn collect_line_lit_spans(d: [u8], needle: str, start: bool, end: bool, k1: u64, k2: u64, c1: u8, c2: u8, max_repl: u64) -> buf<regex.Span> {
+    let hits: buf<u64> = std.buf.new<u64>()
+    collect_line_lit_hits(d, d.len, needle, start, end, k1, k2, c1, c2, max_repl, mut hits)
+    hits_to_spans(hits, needle.len)
+}
+
+priv fn step_fixed_ci_chunk(mut in_buf: std.bytes.Bytes, eof: bool, rem: u64, mut prev_word: bool, needle_lo: str, repl: str, whole_word: bool, k1: u64, k2: u64, c1: u8, m1: u8, c2: u8, m2: u8, mut hits_buf: buf<u64>, mut out_buf: std.bytes.Bytes) -> StreamRes {
+    let n: u64 = in_buf.len(); let m: u64 = needle_lo.len
+    if n == 0u64 || m == 0u64 { return empty_stream_res() }
+    let (starts, flush_min) = fixed_chunk_bounds(in_buf.view_of(), eof, m, whole_word)
+    if !eof && flush_min == 0u64 { return empty_stream_res() }
+    let edge: WordEdge = if whole_word { WordEdge.Boundary { prev_word } } else { WordEdge.Any }
+    if repl.len == m {
+        let orig_fw: bool = if whole_word && !eof { is_word_at_prev(in_buf.view_of(), flush_min) } else { false }
+        let (step, last_end) = patch_fixed_ci_chunk(mut in_buf, starts, flush_min, needle_lo, k1, k2, c1, m1, c2, m2, repl, edge, rem)
+        let consumed: u64 = if step.emitted_to <= n { step.emitted_to } else { n }
+        if whole_word && !eof {
+            if step.count > 0u64 && consumed > flush_min { consumed = skip_trailing_cont(in_buf.view_of(), consumed, n) }
+            prev_word = if step.count > 0u64 && last_end >= flush_min { is_ident(needle_lo.byte(m - 1u64)) } else { orig_fw }
+        }
+        return StreamRes { count: step.count, consumed, out_len: 0u64, used_out: false, set_pending_eof: false }
+    }
+    let d: [u8] = in_buf.view_of()
+    let (step, written) = replace_fixed_ci_chunk_buf(d, starts, flush_min, needle_lo, k1, k2, c1, m1, c2, m2, repl, edge, rem, mut hits_buf, mut out_buf)
+    let consumed: u64 = if step.emitted_to <= n { step.emitted_to } else { n }
+    let out_len: u64 = written
+    if whole_word && !eof {
+        if step.count > 0u64 && consumed > flush_min {
+            let next_c: u64 = skip_trailing_cont(d, consumed, n)
+            if next_c > consumed { out_buf.push_bytes(d[consumed..next_c]); out_len += next_c - consumed; consumed = next_c }
+        }
+        prev_word = is_word_at_prev(d, consumed)
+    }
+    StreamRes { count: step.count, consumed, out_len, used_out: step.count > 0u64, set_pending_eof: false }
+}

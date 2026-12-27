@@ -1,0 +1,246 @@
+/// Parser node/frame/arena/property stack and line-skipping helpers for `parse.blood`.
+namespace yaml
+
+@inline(always)
+priv fn push_node(src: [u8], mut p: Parser, nd: RawNode, off: u64) -> u32 fails { Error } {
+    let idx: u64 = p.nodes.len()
+    if idx >= p.opts.max_nodes {
+        fail make_err(src, .NodeLimit, off, "node limit exceeded")
+    }
+    p.nodes.push(nd)
+    idx.to_u32()
+}
+
+@inline(always)
+priv fn push_frame(src: [u8], mut p: Parser, fr: Frame, off: u64) fails { Error } {
+    if p.frames.len() >= p.opts.max_depth {
+        fail make_err(src, .DepthLimit, off, "nesting depth limit exceeded")
+    }
+    p.frames.push(fr)
+}
+
+@inline(always)
+priv fn check_decoded_add(src: [u8], p: Parser, add: u64, off: u64) fails { Error } {
+    if add > p.opts.max_decoded_bytes || p.arena.len() > p.opts.max_decoded_bytes - add {
+        fail make_err(src, .DecodedLimit, off, "decoded scalar byte limit exceeded")
+    }
+}
+
+@inline(always)
+priv fn arena_push_byte(src: [u8], mut p: Parser, b: u8, off: u64) fails { Error } {
+    check_decoded_add(src, p, 1u64, off)?
+    p.arena.push_byte(b)
+}
+
+@inline(always)
+priv fn arena_push_bytes(src: [u8], mut p: Parser, bs: [u8], off: u64) fails { Error } {
+    if bs.len == 0u64 { return }
+    check_decoded_add(src, p, bs.len, off)?
+    p.arena.push_bytes(bs)
+}
+
+@inline(always)
+priv fn arena_push_scalar(src: [u8], mut p: Parser, cp: u32, off: u64) fails { Error } {
+    let need: u64 = if cp < 0x80u32 { 1u64 }
+        else if cp < 0x800u32 { 2u64 }
+        else if cp < 0x10000u32 { 3u64 }
+        else { 4u64 }
+    check_decoded_add(src, p, need, off)?
+    let _ = p.arena.push_scalar(cp)
+}
+
+@inline(always)
+priv fn push_empty_scalar(src: [u8], mut p: Parser, off: u64) -> u32 fails { Error } {
+    push_node(src, mut p, RawNode {
+        hdr: KIND_SCALAR | (STYLE_PLAIN << STYLE_SHIFT),
+        aux: 0u32,
+        start: off.to_u32(),
+        len: 0u32,
+    }, off)?
+}
+
+@inline(always)
+priv fn close_container(src: [u8], mut p: Parser, node_idx: u32, count: u32) fails { Error } {
+    let idx: u64 = node_idx.to_u64()
+    let nd: RawNode = p.nodes.get(idx)
+    nd.aux = p.nodes.len().to_u32()
+    nd.len = count
+    p.nodes.set(idx, nd)
+    if (nd.hdr & KIND_MASK) == KIND_MAP && !p.opts.allow_duplicate_keys && count >= 4u32 {
+        check_duplicate_keys(src, mut p, node_idx)?
+    }
+}
+
+@cold
+priv fn push_outer_prop(src: [u8], mut p: Parser, pp: PendingProp) fails { Error } {
+    let top: u64 = p.frames.len() - 1u64
+    let fr: Frame = p.frames.get(top)
+    if (fr.kind_flags & FF_HAS_OUTER_PROP) != 0u16 {
+        let op_idx: u64 = p.outer_props.len() - 1u64
+        let ex: PendingProp = p.outer_props.get(op_idx)
+        if pp.has_anchor {
+            if ex.has_anchor {
+                fail make_err(src, .Syntax, pp.anchor_start.to_u64(), "duplicate anchor on node")
+            }
+            ex.has_anchor = true
+            ex.anchor_start = pp.anchor_start
+            ex.anchor_len = pp.anchor_len
+        }
+        if pp.has_tag {
+            if ex.has_tag {
+                fail make_err(src, .Syntax, p.pos, "duplicate tag on node")
+            }
+            ex.has_tag = true
+            ex.tag_start = pp.tag_start
+            ex.tag_len = pp.tag_len
+        }
+        p.outer_props.set(op_idx, ex)
+        return
+    }
+    fr.kind_flags |= FF_HAS_OUTER_PROP
+    p.frames.set(top, fr)
+    p.outer_props.push(pp)
+}
+
+@inline(always)
+priv fn take_outer_prop(mut p: Parser) -> PendingProp {
+    let top: u64 = p.frames.len() - 1u64
+    let fr: Frame = p.frames.get(top)
+    if (fr.kind_flags & FF_HAS_OUTER_PROP) == 0u16 {
+        return prop_empty()
+    }
+    take_outer_prop_cold(mut p, top, fr)
+}
+
+@cold
+priv fn take_outer_prop_cold(mut p: Parser, top: u64, fr_in: Frame) -> PendingProp {
+    let fr: Frame = fr_in
+    fr.kind_flags &= (FF_HAS_OUTER_PROP ^ 0xFFFFu16)
+    p.frames.set(top, fr)
+    let op_idx: u64 = p.outer_props.len() - 1u64
+    let pp: PendingProp = p.outer_props.get(op_idx)
+    p.outer_props.truncate(op_idx)
+    pp
+}
+
+@inline(always)
+priv fn consume_line_end(src: [u8], mut p: Parser) {
+    p.pos = consume_break(src, p.pos)
+    p.line_start = p.pos
+}
+
+/// Skips blank and comment-only lines starting at `p.pos == p.line_start`.
+/// Leaves `p.pos == p.line_start` at the first non-blank, non-comment line or EOF.
+@inline
+priv fn skip_blank_and_comments(src: [u8], mut p: Parser) {
+    let n: u64 = src.len
+    while p.pos < n {
+        let nw: u64 = skip_hws(src, p.pos)
+        if nw >= n {
+            p.pos = n
+            return
+        }
+        let c: u8 = src[nw]
+        if c == '\n' || c == '\r' {
+            p.pos = consume_break(src, nw)
+            p.line_start = p.pos
+        } else if c == '#' {
+            let eol: u64 = skip_to_eol(src, nw)
+            p.pos = consume_break(src, eol)
+            p.line_start = p.pos
+        } else {
+            return
+        }
+    }
+}
+
+@inline
+priv fn skip_rest_of_line_comments(src: [u8], mut p: Parser, msg: str) fails { Error } {
+    let n: u64 = src.len
+    let before: u64 = p.pos
+    let nw: u64 = skip_hws(src, before)
+    if nw < n {
+        let c: u8 = src[nw]
+        if c == '#' && (nw > before || (nw > 0u64 && is_ws(src[nw - 1u64]))) {
+            nw = skip_to_eol(src, nw)
+        } else if c != '\n' && c != '\r' {
+            fail make_err(src, .Syntax, nw, msg)
+        }
+    }
+    if nw < n {
+        p.pos = consume_break(src, nw)
+        p.line_start = p.pos
+    } else {
+        p.pos = n
+    }
+    skip_blank_and_comments(src, mut p)
+}
+
+@inline(always)
+priv fn block_is_plain_start(src: [u8], pos: u64) -> bool {
+    let c = src[pos]
+    if c == '-' || c == '?' || c == ':' {
+        return !is_ws_or_eof_at(src, pos + 1)
+    }
+    !is_plain_forbidden_start(c)
+}
+
+/// Advances the top frame after completing its expected value. Returns `true` when `FK_DOC` ends.
+@inline(always)
+@overflow(wrap)
+priv fn finish_value(mut p: Parser) -> bool {
+    let top: u64 = p.frames.len() - 1u64
+    let fr: Frame = p.frames.get(top)
+    let fk: u16 = fr.kind_flags & FK_MASK
+    if fk == FK_BMAP_VAL {
+        fr.count += 1u32
+        fr.kind_flags = FK_BMAP
+        p.frames.set(top, fr)
+        return false
+    }
+    if fk == FK_BSEQ_ITEM {
+        fr.count += 1u32
+        fr.kind_flags = FK_BSEQ | (fr.kind_flags & FF_INDENTLESS)
+        p.frames.set(top, fr)
+        return false
+    }
+    if fk == FK_BMAP_EXP_KEY {
+        fr.count += 1u32
+        fr.kind_flags = FK_BMAP_AFTER_EXP_KEY
+        p.frames.set(top, fr)
+        return false
+    }
+    p.frames.truncate(top)
+    true
+}
+
+/// Closes all open block frames on EOF or a `---`/`...` document marker.
+@cold
+priv fn close_all_frames(src: [u8], mut p: Parser, need_val_in: bool) fails { Error } {
+    let need_val: bool = need_val_in
+    while p.frames.len() > 0u64 {
+        let top: u64 = p.frames.len() - 1u64
+        let fr: Frame = p.frames.get(top)
+        let fk: u16 = fr.kind_flags & FK_MASK
+        if need_val && (fk == FK_DOC || fk == FK_BMAP_VAL || fk == FK_BSEQ_ITEM || fk == FK_BMAP_EXP_KEY) {
+            let outer = take_outer_prop(mut p)
+            let eid = push_empty_scalar(src, mut p, p.pos)?
+            if !prop_is_empty(outer) { attach_prop(src, mut p, eid, outer)? }
+            fr.count += 1
+        }
+        if fk == FK_DOC {
+            p.frames.truncate(top)
+            return
+        }
+        if fk == FK_BMAP_EXP_KEY || fk == FK_BMAP_AFTER_EXP_KEY {
+            let _ = push_empty_scalar(src, mut p, p.pos)?
+            fr.count += 1
+        }
+        close_container(src, mut p, fr.node_idx, fr.count)?
+        p.frames.truncate(top)
+        if finish_value(mut p) {
+            return
+        }
+        need_val = false
+    }
+}

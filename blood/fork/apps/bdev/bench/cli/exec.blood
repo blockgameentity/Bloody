@@ -1,0 +1,323 @@
+/// Process plumbing for `bdev bench-cli-suite`: the run's state, the child environment
+/// (`LC_ALL=C`, a found `BLOOD_CC`, `LD_PRELOAD` dropped where the script unsets it), direct
+/// `std.sys.Process` spawns with shell-style exit codes, `command -v` lookup, `--version` probes,
+/// file SHA-256 through `std.crypto.Sha256`, and building Blood tools.
+namespace bdev;
+
+/// One finished stage of a run: the binaries, skips, errors and per-workload records so far.
+pub struct CliSuite {
+    opts: CliSuiteOpts,
+    corpus: str,
+    work: str,
+    blood: str,
+    bbench: str,
+    env: Vec<str>,
+    binaries: Vec<std.json.Value>,
+    skips: Vec<std.json.Value>,
+    errors: Vec<std.json.Value>,
+    recs: Vec<CliRec>,
+}
+
+/// One workload's record (`recs/<tool>.<id>.json`): `key` is that file name, which orders it.
+pub struct CliRec {
+    key: str,
+    tool: str,
+    doc: std.json.Value,
+}
+
+/// A fresh run over `opts` working in `work`, with the inherited environment and `LC_ALL=C`.
+pub fn cli_suite_new(opts: CliSuiteOpts, work: str) -> CliSuite needs { std.sys.ProcSys } {
+    let inherited: Vec<str> = std.sys.inherited_env()
+    let env: Vec<str> = cli_env_set(inherited.view_of(), "LC_ALL", "C")
+    CliSuite { opts: opts.clone(), corpus: opts.corpus.clone(), work: work.clone(), blood: "", bbench: "", env, binaries: [], skips: [], errors: [], recs: [] }
+}
+
+/// `env` with `name` set to `value` (any earlier entry for it removed).
+pub fn cli_env_set(env: [str], name: str, value: str) -> Vec<str> {
+    let out: Vec<str> = cli_env_drop(env, name)
+    out.push("${name}=${value}")
+    out
+}
+
+/// `env` without any entry for `name`.
+pub fn cli_env_drop(env: [str], name: str) -> Vec<str> {
+    let pre: str = "${name}="
+    let out: Vec<str> = []
+    for e in env {
+        if !e.starts_with(pre) { out.push(e.clone()) }
+    }
+    out
+}
+
+/// Whether `env` names `name` with a non-empty value.
+priv fn cli_env_has(env: [str], name: str) -> bool {
+    let pre: str = "${name}="
+    for e in env {
+        if e.starts_with(pre) && e.len() > pre.len() { return true }
+    }
+    false
+}
+
+/// How a child ended, as `$?` reads it: its code, `128 + signal`, `127` when it could not be
+/// found and `126` when it could not start.
+pub fn cli_exit_code(e: std.sys.Exit) -> u64 {
+    match e {
+        std.sys.Exit.Code { code } => code.to_u64(),
+        std.sys.Exit.Signal { number } => 128u64 + number.to_u64(),
+        std.sys.Exit.Unknown => 1u64,
+    }
+}
+
+/// One finished child: its `$?` and its captured stdout (`""` when it went to a file).
+pub struct CliRan {
+    rc: u64,
+    out: str,
+}
+
+/// Runs `argv` with `env` in `cwd` (`""` keeps ours), stdin from `/dev/null`, its streams to
+/// `out` and `err`. A spawn failure answers `127`/`126` with no output, as `exec` would.
+pub fn cli_spawn(argv: [str], env: [str], cwd: str, out: std.sys.Stream, err: std.sys.Stream) -> CliRan needs { std.sys.Process } {
+    if argv.len() == 0u64 { return CliRan { rc: 127u64, out: "" } }
+    let cmd: std.sys.Command = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    if cwd.len() > 0u64 { std.sys.in_dir(mut cmd, cwd) }
+    let ev: Vec<str> = []
+    for e in env { ev.push(e.clone()) }
+    cmd.env = .Some(ev)
+    cmd.stdout = out.clone()
+    cmd.stderr = err.clone()
+    try {
+        let o: std.sys.Output = std.sys.Process.run_status(cmd)?
+        CliRan { rc: cli_exit_code(o.status), out: o.stdout }
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => CliRan { rc: 127u64, out: "" },
+        std.sys.IoError { .. } => CliRan { rc: 126u64, out: "" },
+    }
+}
+
+/// `uname FLAG` with its trailing newline removed, or `""` when it cannot run.
+pub fn cli_uname(flag: str) -> str needs { std.sys.Process } {
+    let r: CliRan = cli_spawn(["uname", flag.clone()], [], "", std.sys.Stream.Capture, std.sys.Stream.Null)
+    bench_chomp(r.out)
+}
+
+/// Runs `raw_cmd` with an empty environment, captured stdout, and discarded stderr.
+priv fn cli_capture_clean(move raw_cmd: std.sys.Command) -> CliRan needs { std.sys.Process } {
+    let cmd: std.sys.Command = move raw_cmd
+    cmd.env = .Some([])
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        let o: std.sys.Output = std.sys.Process.run_status(cmd)?
+        CliRan { rc: cli_exit_code(o.status), out: o.stdout }
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => CliRan { rc: 127u64, out: "" },
+        std.sys.IoError { .. } => CliRan { rc: 126u64, out: "" },
+    }
+}
+
+/// Effective POSIX UID via `/usr/bin/id -u` (or `/bin/id -u`, bypassing `PATH`), or `None` on
+/// Windows or when unavailable.
+priv fn cli_euid() -> Option<u32> needs { std.sys.Process } {
+    if std.os.windows() { return .None }
+    for prog in ["/usr/bin/id", "/bin/id"] {
+        let cmd: std.sys.Command = std.sys.command(prog)
+        std.sys.arg(mut cmd, "-u")
+        let r: CliRan = cli_capture_clean(move cmd)
+        if r.rc == 0u64 {
+            if cli_parse_nat(bench_chomp(r.out)) is .Some(n) && n <= 4294967295u64 {
+                return .Some(n.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+/// Reads `(uid, dev, inode)` for `path` via `lstat` (using `/usr/bin/stat` or `/bin/stat` without
+/// `-L`, bypassing `PATH`), or `None` on failure.
+priv fn cli_lstat_owner(path: str) -> Option<(u32, u64, u64)> needs { std.sys.Process } {
+    if std.os.windows() { return .None }
+    let flag: str = if std.os.linux() { "-c" } else { "-f" }
+    for prog in ["/usr/bin/stat", "/bin/stat"] {
+        let cmd: std.sys.Command = std.sys.command(prog)
+        std.sys.arg(mut cmd, flag)
+        std.sys.arg(mut cmd, "%u %d %i")
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, path)
+        let r: CliRan = cli_capture_clean(move cmd)
+        if r.rc == 0u64 {
+            let parts: Vec<str> = std.text.split(bench_chomp(r.out), " ")
+            if parts.len() == 3u64 {
+                match (cli_parse_nat(parts[0]), cli_parse_nat(parts[1]), cli_parse_nat(parts[2])) {
+                    (.Some(u), .Some(d), .Some(i)) if u <= 4294967295u64 => return .Some((u.to_u32(), d, i)),
+                    _ => (),
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// `command -v` for the first of `names` that resolves to an executable.
+pub fn cli_find_bin(names: [str]) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for n in names {
+        if std.sys.which(n, std.sys.WhichMode.BinaryOnly) is .Some(p) { return .Some(p) }
+    }
+    .None
+}
+
+/// The final path component of `p`.
+pub fn cli_basename(p: str) -> str {
+    try { p[(std.text.rfind(p, "/")? + 1u64)..].clone() } catch { std.NotFound { .. } => p.clone() }
+}
+
+/// The first line of `text`, cut to its first `max` bytes, as `sed -n 1p | cut -c1-160` keeps it.
+pub fn cli_first_line(text: [u8], max: u64) -> str {
+    let end: u64 = 0u64
+    while end < text.len() && text[end] != '\n' { end += 1u64 }
+    if end > max { end = max }
+    std.text.from_utf8_lossy(text[0..end])
+}
+
+/// The first line of `bin --version` (`-W version` for `mawk`), stdout and stderr together.
+pub fn cli_version_of(s: CliSuite, bin: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let probe: str = bench_join(s.work, "version.out")
+    let _ = try { cli_remove_any(probe, false)? } catch { std.sys.IoError { .. } => false }
+    let flag: Vec<str> = if cli_basename(bin) == "mawk" { ["-W", "version"] } else { ["--version"] }
+    let argv: Vec<str> = [bin.clone()]
+    for f in flag.view_of() { argv.push(f.clone()) }
+    let _ = cli_spawn(argv.view_of(), s.env.view_of(), "", std.sys.Stream.File { path: probe.clone() }, std.sys.Stream.File { path: probe.clone() })
+    let bytes: Vec<u8> = try { std.sys.Fs.read(probe)? } catch { std.sys.IoError { .. } => [] }
+    cli_first_line(bytes.view_of(), 160u64)
+}
+
+/// Lowercase hex SHA-256 of `data`.
+pub fn cli_sha256_hex(data: [u8]) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    h.update(data)
+    let d: [u8; 32] = h.finish()
+    std.enc.hex_str(d[..])
+}
+
+/// Lowercase hex SHA-256 of regular file `p` (followed), or the reason it has none.
+pub fn cli_sha256_file(p: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !bench_is_file(p) { return .Err("not a regular file") }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(p)? } catch { std.sys.IoError { kind, .. } => return .Err("${kind}") }
+    .Ok(cli_sha256_hex(bytes.view_of()))
+}
+
+/// The hash of file `p`, or `""` when it has none (as `sha256_file` prints nothing).
+pub fn cli_sha_or_empty(p: str) -> str needs { std.sys.Fs } {
+    match cli_sha256_file(p) {
+        .Ok(h) => h,
+        .Err(_) => "",
+    }
+}
+
+/// `{name, kind, path, version, sha256}` appended to the run's binaries.
+pub fn cli_add_binary(mut s: CliSuite, name: str, kind: str, path: str) needs { std.sys.Fs, std.sys.Process } {
+    let ver: str = cli_version_of(s, path)
+    let sha: str = cli_sha_or_empty(path)
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("name", jv_str(name))
+    o.push("kind", jv_str(kind))
+    o.push("path", jv_str(path))
+    o.push("version", jv_str(ver))
+    o.push("sha256", jv_str(sha))
+    s.binaries.push(o.finish())
+}
+
+/// Records lane `tool` as skipped for `reason` and says so.
+pub fn cli_skip_tool(mut s: CliSuite, tool: str, reason: str) needs { std.sys.Stdio } {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("tool", jv_str(tool))
+    o.push("reason", jv_str(reason))
+    s.skips.push(o.finish())
+    cli_note("skipping ${tool}: ${reason}")
+}
+
+/// Records `{tool, workload, error}`.
+pub fn cli_add_error(mut s: CliSuite, tool: str, id: str, msg: str) {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("tool", jv_str(tool))
+    o.push("workload", jv_str(id))
+    o.push("error", jv_str(msg))
+    s.errors.push(o.finish())
+}
+
+/// `BLOOD` when executable, else `blood` on `PATH`, else `~/blood-head`.
+pub fn cli_detect_blood(mut s: CliSuite) needs { std.sys.Fs, std.sys.Env } fails { CliStop } {
+    let b: str = cli_env_or("BLOOD", "")
+    if b.len() > 0u64 {
+        if !bench_is_exec(b) { fail cli_die("BLOOD is not executable: ${b}") }
+        s.blood = b
+        return
+    }
+    if cli_find_bin(["blood"]) is .Some(p) {
+        s.blood = p
+        return
+    }
+    let home: str = cli_env_or("HOME", "")
+    let head: str = "${home}/blood-head"
+    if bench_is_exec(head) {
+        s.blood = head
+        return
+    }
+    fail cli_die("no blood compiler: set BLOOD or put blood on PATH")
+}
+
+/// Exports `BLOOD_CC` as the first `clang-23` found, unless the environment already sets it.
+pub fn cli_detect_cc(mut s: CliSuite) needs { std.sys.Fs, std.sys.Env } {
+    if cli_env_has(s.env.view_of(), "BLOOD_CC") { return }
+    if cli_find_bin(["clang-23", "/usr/lib/llvm-23/bin/clang", "/opt/homebrew/opt/llvm@23/bin/clang"]) is .Some(cc) {
+        s.env = cli_env_set(s.env.view_of(), "BLOOD_CC", cc)
+    }
+}
+
+/// The last `n` lines of `text`.
+pub fn cli_tail(text: str, n: u64) -> str {
+    let lines: Vec<str> = bench_lines(text)
+    let from: u64 = if lines.len() > n { lines.len() - n } else { 0u64 }
+    let out: str = ""
+    for i in from..lines.len() {
+        out.push(lines[i])
+        out.push("\n")
+    }
+    out
+}
+
+/// Returns `<bin_dir>/<name>` when executable, else runs `blood build <name>.main` into it from
+/// the repo root (using `$BENCH_BIN` when explicitly set, otherwise `s.work/bin`), logging to
+/// the work directory; `None` (after the log's tail) when that fails.
+pub fn cli_build_tool(s: CliSuite, name: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } { cli_build_app(s, name, name) }
+
+/// Like `cli_build_tool`, building `apps/<app>` (`<app>.main`) into the output binary named `name`.
+pub fn cli_build_app(s: CliSuite, name: str, app: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    // Only reuse prebuilt binaries across runs when BENCH_BIN was explicitly supplied; otherwise
+    // build into the private per-run work directory so stale corpus/bin executables are never timed.
+    let bin_dir: str = if s.opts.bench_bin_explicit { s.opts.bench_bin.clone() } else { bench_join(s.work, "bin") }
+    let out: str = bench_join(bin_dir, name)
+    if bench_is_exec(out) { return .Some(out) }
+    let made: bool = try { std.sys.Fs.make_dir_all(bin_dir)?; true } catch {
+        std.sys.IoError { kind, .. } => {
+            cli_note("cannot create ${bin_dir}: ${kind}")
+            false
+        },
+    }
+    if !made { return .None }
+    let log: str = bench_join(s.work, "build-${name}.log")
+    cli_note("building apps/${app} with ${s.blood}")
+    let argv: Vec<str> = [s.blood.clone(), "build", "${app}.main", "-o", out.clone()]
+    let r: CliRan = cli_spawn(argv.view_of(), s.env.view_of(), s.opts.repo, std.sys.Stream.File { path: log.clone() }, std.sys.Stream.File { path: log.clone() })
+    if r.rc == 0u64 { return .Some(out) }
+    cli_note("build failed for ${name}; last lines of ${log}:")
+    let text: str = match bench_read_text(log) {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+    let tail: str = cli_tail(text, 20u64)
+    if tail.len() > 0u64 { std.sys.Stdio.eprintln(bench_anchor_end(tail)) }
+    .None
+}

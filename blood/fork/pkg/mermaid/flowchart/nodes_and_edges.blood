@@ -1,0 +1,550 @@
+/// Node/class registration, shape decoding, node groups, and edge-operator parsing.
+namespace mermaid
+
+priv fn flw_current_sub(p: FlwParser) -> Option<SubgraphId> {
+    if p.sub_stack.len() == 0 { .None } else { .Some(p.sub_stack[p.sub_stack.len() - 1]) }
+}
+
+priv fn flw_ensure_node(
+    mut p: FlwParser,
+    key: str,
+    has_shape: bool,
+    shape: NodeShape,
+    label: str,
+    line: u32,
+    col: u32,
+) -> NodeId fails { Error } {
+    flw_check_key(key, line, col)?
+    if p.node_map.get_cloned(key) is .Some(idx) {
+        if has_shape {
+            charge_label(mut p.budget, label, line, col)?
+            p.nodes[idx].shape = shape
+            p.nodes[idx].label = label.clone()
+            p.nodes[idx].declared = true
+        }
+        if p.nodes[idx].subgraph is .None {
+            if flw_current_sub(p) is .Some(sid) {
+                p.nodes[idx].subgraph = .Some(sid)
+            }
+        }
+        return NodeId.of(idx)
+    }
+    let soft_cap = p.limits.max_nodes.to_u64() + p.limits.max_subgraphs.to_u64()
+    if p.nodes.len() >= soft_cap {
+        let lim = p.limits.max_nodes.to_u64()
+        let ol = line
+        let oc = col
+        let kept_cnt: u64 = 0
+        for ni in 0..p.nodes.len() {
+            if p.nodes[ni].declared || !p.sub_map.contains(p.nodes[ni].key) {
+                if kept_cnt == lim {
+                    ol = p.node_lines[ni]
+                    oc = p.node_cols[ni]
+                    break
+                }
+                kept_cnt += 1
+            }
+        }
+        fail .LimitExceeded { kind: .Nodes, limit: lim, line: ol, col: oc }
+    }
+    let disp = if has_shape { label.clone() } else { key.clone() }
+    charge_label(mut p.budget, disp, line, col)?
+    let idx = p.nodes.len()
+    let id = NodeId.of(idx)
+    let sub = flw_current_sub(p)
+    p.node_map.insert(key.clone(), idx)
+    p.nodes.push(FlowNode {
+        id, key: key.clone(), label: move disp,
+        shape: if has_shape { shape } else { .Rect },
+        declared: has_shape, subgraph: sub, classes: [], style: NodeStyle {},
+    })
+    p.node_lines.push(line)
+    p.node_cols.push(col)
+    id
+}
+
+priv fn flw_check_key(key: str, line: u32, col: u32) fails { Error } {
+    if key.len() > MAX_LABEL_BYTES {
+        fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_BYTES, line, col }
+    }
+}
+
+priv fn flw_check_class_name(cls: str, line: u32, col: u32) fails { Error } {
+    if cls.len() > MAX_CLASS_NAME_BYTES {
+        fail .LimitExceeded { kind: .Classes, limit: MAX_CLASS_NAME_BYTES, line, col }
+    }
+}
+
+priv fn class_slot_open(classes: Vec<str>, name: str, line: u32, col: u32) -> bool fails { Error } {
+    if name.len() == 0 { return false }
+    flw_check_class_name(name, line, col)?
+    for index in 0..classes.len() {
+        if classes[index] == name { return false }
+    }
+    if classes.len().to_u32() >= MAX_CLASSES_PER_NODE {
+        fail .LimitExceeded { kind: .Classes, limit: MAX_CLASSES_PER_NODE.to_u64(), line, col }
+    }
+    true
+}
+
+priv fn flw_push_class_capped(mut list: Vec<str>, cls: str, line: u32, col: u32) -> bool fails { Error } {
+    if !class_slot_open(list, cls, line, col)? { return false }
+    list.push(cls.clone())
+    true
+}
+
+priv fn attach_class(mut budget: ParseBudget, mut classes: Vec<str>, name: str, line: u32, col: u32) fails { Error } {
+    if !class_slot_open(classes, name, line, col)? { return }
+    charge_class_bytes(mut budget, name.len(), line, col)?
+    classes.push(name.clone())
+}
+
+priv fn flw_lookup_known_sub(p: FlwParser, key: str) -> Option<u64> {
+    if p.node_map.get_cloned(key) is .Some(ni) {
+        if p.nodes[ni].declared { return .None }
+    }
+    p.sub_map.get_cloned(key)
+}
+
+priv fn flw_read_until_closer(src: str, mut p: FlwParser, closer: str, open_line: u32, open_col: u32) -> str fails { Error } {
+    let n = src.len()
+    flw_skip_hspace(src, mut p)
+    if p.pos < n && src.byte(p.pos) == '"' {
+        let q = flw_read_quoted(src, mut p)?
+        flw_skip_hspace(src, mut p)
+        if !flw_starts_with_at(src, p.pos, closer) {
+            fail .Syntax { line: open_line, col: open_col, message: "unclosed node label (expected '$closer')" }
+        }
+        p.pos += closer.len()
+        return flw_decode_checked_quoted(q, open_line, open_col)?
+    }
+    let start = p.pos
+    let sb: [u8] = src
+    let clen = closer.len()
+    let c0 = closer.byte(0)
+    let paren_depth: u32 = 0
+    let track_paren = c0 == ']' && clen == 1
+    let i = start
+    while i < n {
+        let b = sb[i]
+        if b == c0 && (!track_paren || paren_depth == 0) {
+            if clen == 1 || flw_starts_with_at(src, i, closer) {
+                p.pos = i + clen
+                return flw_decode_checked(src[start..i], open_line, open_col)?
+            }
+        }
+        if b == '\n' || b == '\r' { break }
+        if track_paren {
+            if b == '(' { paren_depth += 1 }
+            else if b == ')' && paren_depth > 0 { paren_depth -= 1 }
+        }
+        if b < 128 {
+            i += 1
+        } else {
+            let step = std.text.scalar_len(b)
+            i += if i + step <= n && step > 0 { step } else { 1 }
+        }
+    }
+    p.pos = i
+    fail .Syntax { line: open_line, col: open_col, message: "unclosed node label (expected '$closer')" }
+}
+
+priv fn flw_read_slash_shape(src: str, mut p: FlwParser, open_ch: u8, open_line: u32, open_col: u32) -> (NodeShape, str) fails { Error } {
+    // p.pos currently points right after `[/` or `[\`.
+    let n = src.len()
+    let after_open = p.pos
+    flw_skip_hspace(src, mut p)
+    if p.pos < n && src.byte(p.pos) == '"' {
+        let q = flw_read_quoted(src, mut p)?
+        flw_skip_hspace(src, mut p)
+        if flw_starts_with_at(src, p.pos, "/]") {
+            p.pos += 2
+            let sh = if open_ch == '/' { NodeShape.Parallelogram } else { NodeShape.TrapezoidAlt }
+            return (sh, flw_decode_checked_quoted(q, open_line, open_col)?)
+        }
+        if flw_starts_with_at(src, p.pos, "\\]") {
+            p.pos += 2
+            let sh = if open_ch == '/' { NodeShape.Trapezoid } else { NodeShape.ParallelogramAlt }
+            return (sh, flw_decode_checked_quoted(q, open_line, open_col)?)
+        }
+        fail .Syntax { line: open_line, col: open_col, message: "unclosed parallelogram or trapezoid label" }
+    }
+    // Scan unquoted up to `]`.
+    p.pos = after_open
+    while p.pos < n {
+        let b = src.byte(p.pos)
+        if ent_is_nl(b) { break }
+        if b == ']' {
+            let end_i = p.pos
+            p.pos += 1
+            if end_i > after_open {
+                let prev = src.byte(end_i - 1)
+                if prev == '/' {
+                    let sh = if open_ch == '/' { NodeShape.Parallelogram } else { NodeShape.TrapezoidAlt }
+                    return (sh, flw_decode_checked(src[after_open..(end_i - 1)], open_line, open_col)?)
+                }
+                if prev == '\\' {
+                    let sh = if open_ch == '/' { NodeShape.Trapezoid } else { NodeShape.ParallelogramAlt }
+                    return (sh, flw_decode_checked(src[after_open..(end_i - 1)], open_line, open_col)?)
+                }
+            }
+            // Fallback: treat `[/api/v1]` as a regular Rect label `"/api/v1"`.
+            let full_start = after_open - 1
+            return (.Rect, flw_decode_checked(src[full_start..end_i], open_line, open_col)?)
+        }
+        if b < 128 {
+            p.pos += 1
+        } else {
+            let step = std.text.scalar_len(b)
+            p.pos += if p.pos + step <= n && step > 0 { step } else { 1 }
+        }
+    }
+    fail .Syntax { line: open_line, col: open_col, message: "unclosed node bracket '['" }
+}
+
+priv fn flw_parse_shape(src: str, mut p: FlwParser) -> Option<(NodeShape, str)> fails { Error } {
+    let n = src.len()
+    let pos = p.pos
+    if pos >= n { return .None }
+    let b = src.byte(pos)
+    if b != '[' && b != '(' && b != '{' && b != '>' { return .None }
+    let ol = p.line
+    let oc = flw_col(p)
+    let b1: u8 = if pos + 1 < n { src.byte(pos + 1) } else { 0u8 }
+    if b == '[' {
+        if b1 == '[' { p.pos = pos + 2; return .Some((.Subroutine, flw_read_until_closer(src, mut p, "]]", ol, oc)?)) }
+        if b1 == '(' { p.pos = pos + 2; return .Some((.Cylinder, flw_read_until_closer(src, mut p, ")]", ol, oc)?)) }
+        if b1 == '/' { p.pos = pos + 2; return .Some(flw_read_slash_shape(src, mut p, '/', ol, oc)?) }
+        if b1 == '\\' { p.pos = pos + 2; return .Some(flw_read_slash_shape(src, mut p, '\\', ol, oc)?) }
+        p.pos = pos + 1
+        return .Some((.Rect, flw_read_until_closer(src, mut p, "]", ol, oc)?))
+    }
+    if b == '(' {
+        if b1 == '(' {
+            if pos + 2 < n && src.byte(pos + 2) == '(' {
+                p.pos = pos + 3
+                return .Some((.DoubleCircle, flw_read_until_closer(src, mut p, ")))", ol, oc)?))
+            }
+            p.pos = pos + 2
+            return .Some((.Circle, flw_read_until_closer(src, mut p, "))", ol, oc)?))
+        }
+        if b1 == '[' { p.pos = pos + 2; return .Some((.Stadium, flw_read_until_closer(src, mut p, "])", ol, oc)?)) }
+        p.pos = pos + 1
+        return .Some((.Rounded, flw_read_until_closer(src, mut p, ")", ol, oc)?))
+    }
+    if b == '{' {
+        if b1 == '{' { p.pos = pos + 2; return .Some((.Hexagon, flw_read_until_closer(src, mut p, "}}", ol, oc)?)) }
+        p.pos = pos + 1
+        return .Some((.Diamond, flw_read_until_closer(src, mut p, "}", ol, oc)?))
+    }
+    p.pos = pos + 1
+    .Some((.Asymmetric, flw_read_until_closer(src, mut p, "]", ol, oc)?))
+}
+
+priv fn flw_parse_node_ref(src: str, mut p: FlwParser) -> NodeId fails { Error } {
+    let line = p.line
+    let col = flw_col(p)
+    let key = flw_read_ident(src, mut p)
+    if key.len() == 0 {
+        fail .Syntax { line, col, message: "expected node identifier" }
+    }
+    let has_shape = false
+    let shape = NodeShape.Rect
+    let label: str = ""
+    if flw_parse_shape(src, mut p)? is .Some((sh, lbl)) {
+        has_shape = true
+        shape = sh
+        label = move lbl
+    }
+    let id = flw_ensure_node(mut p, key, has_shape, shape, label, line, col)?
+    let has_cls = p.pos < src.len() && src.byte(p.pos) == ':' && flw_starts_with_at(src, p.pos, ":::")
+    let known_sub: Option<u64> = if p.nodes[id.index()].declared || !has_cls {
+        .None
+    } else {
+        p.sub_map.get_cloned(key)
+    }
+    while flw_starts_with_at(src, p.pos, ":::") {
+        p.pos += 3
+        let ccol = flw_col(p)
+        let cls = flw_read_ident(src, mut p)
+        if cls.len() == 0 {
+            fail .Syntax { line: p.line, col: ccol, message: "expected class name after ':::'" }
+        }
+        if known_sub is .Some(si) {
+            attach_class(mut p.budget, mut p.subgraphs[si].classes, cls, p.line, ccol)?
+        } else {
+            attach_class(mut p.budget, mut p.nodes[id.index()].classes, cls, p.line, ccol)?
+        }
+    }
+    id
+}
+
+priv fn flw_parse_node_group_into(src: str, mut p: FlwParser, mut group: Vec<NodeId>) fails { Error } {
+    group.clear()
+    let first = flw_parse_node_ref(src, mut p)?
+    group.push(first)
+    loop {
+        let save_pos = p.pos
+        flw_skip_hspace(src, mut p)
+        if p.pos < src.len() && src.byte(p.pos) == '&' {
+            p.pos += 1
+            flw_skip_hspace(src, mut p)
+            let next_id = flw_parse_node_ref(src, mut p)?
+            group.push(next_id)
+        } else {
+            p.pos = save_pos
+            break
+        }
+    }
+}
+
+priv fn flw_read_end_head(src: str, pos: u64) -> (ArrowHead, u64) {
+    if pos >= src.len() { return (.None, pos) }
+    let b = src.byte(pos)
+    if b == '>' { (.Normal, pos + 1) }
+    else if b == 'o' { (.Circle, pos + 1) }
+    else if b == 'x' { (.Cross, pos + 1) }
+    else { (.None, pos) }
+}
+
+priv fn flw_clamp_minlen(extra: u64) -> u8 {
+    let v = 1 + extra
+    if v > MAX_MINLEN.to_u64() { MAX_MINLEN } else { v.to_u8() }
+}
+
+priv fn flw_match_inline_closer_at(src: str, i: u64, kind: EdgeLine) -> Option<(u64, ArrowHead, u64)> {
+    let n = src.len()
+    if i >= n { return .None }
+    let b = src.byte(i)
+    if kind is .Dotted && b == '.' {
+        let d_end = i
+        while d_end < n && src.byte(d_end) == '.' { d_end += 1 }
+        let dots = d_end - i
+        if d_end < n && src.byte(d_end) == '-' {
+            let j = d_end + 1
+            while j < n && src.byte(j) == '-' { j += 1 }
+            let dashes = j - d_end
+            let (head, end_p) = flw_read_end_head(src, j)
+            let extra = (dots - 1) + (dashes - 1)
+            return .Some((end_p, head, extra))
+        }
+    }
+    if kind is .Solid && b == '-' && i + 1 < n && src.byte(i + 1) == '-' {
+        let j = i
+        while j < n && src.byte(j) == '-' { j += 1 }
+        let count = j - i
+        let (head, end_p) = flw_read_end_head(src, j)
+        if !(head is .None) {
+            return .Some((end_p, head, if count > 2 { count - 2 } else { 0 }))
+        }
+        if count >= 3 {
+            return .Some((end_p, .None, count - 3))
+        }
+    }
+    if kind is .Thick && b == '=' && i + 1 < n && src.byte(i + 1) == '=' {
+        let j = i
+        while j < n && src.byte(j) == '=' { j += 1 }
+        let count = j - i
+        let (head, end_p) = flw_read_end_head(src, j)
+        if !(head is .None) {
+            return .Some((end_p, head, if count > 2 { count - 2 } else { 0 }))
+        }
+        if count >= 3 {
+            return .Some((end_p, .None, count - 3))
+        }
+    }
+    .None
+}
+
+priv fn flw_try_inline_edge(src: str, mut p: FlwParser, start: u64, kind: EdgeLine) -> Option<(Option<str>, u64, ArrowHead, u8)> fails { Error } {
+    let n = src.len()
+    let save_pos = p.pos
+    let save_line = p.line
+    let save_ls = p.line_start
+    p.pos = start
+    flw_skip_hspace(src, mut p)
+    if p.pos < n && src.byte(p.pos) == '"' {
+        let ol = p.line
+        let oc = flw_col(p)
+        let q = flw_read_quoted(src, mut p)?
+        flw_skip_hspace(src, mut p)
+        if flw_match_inline_closer_at(src, p.pos, kind) is .Some((end_p, head, extra)) {
+            let dec = flw_decode_checked_quoted(q, ol, oc)?
+            let lbl: Option<str> = if dec.len() > 0 { .Some(move dec) } else { .None }
+            return .Some((move lbl, end_p, head, flw_clamp_minlen(extra)))
+        }
+        p.pos = save_pos
+        p.line = save_line
+        p.line_start = save_ls
+        return .None
+    }
+    let i = start
+    while i < n {
+        let b = src.byte(i)
+        if ent_is_nl(b) { break }
+        if b == ';' && !ent_is_entity_semi(src, i, start) { break }
+        let skip_cont = i > start && ((kind is .Dotted && b == '.' && src.byte(i - 1) == '.')
+            || (kind is .Solid && b == '-' && src.byte(i - 1) == '-')
+            || (kind is .Thick && b == '=' && src.byte(i - 1) == '='))
+        if !skip_cont && flw_match_inline_closer_at(src, i, kind) is .Some((end_p, head, extra)) {
+            let raw_lbl = src[start..i].trim()
+            let lbl: Option<str> = if raw_lbl.len() > 0 {
+                .Some(flw_decode_checked(raw_lbl, save_line, flw_col(p))?)
+            } else {
+                .None
+            }
+            return .Some((move lbl, end_p, head, flw_clamp_minlen(extra)))
+        }
+        i += 1
+    }
+    p.pos = save_pos
+    p.line = save_line
+    p.line_start = save_ls
+    .None
+}
+
+priv fn flw_parse_pipe_label(src: str, mut p: FlwParser) -> Option<str> fails { Error } {
+    let save = p.pos
+    flw_skip_hspace(src, mut p)
+    if p.pos >= src.len() || src.byte(p.pos) != '|' {
+        p.pos = save
+        return .None
+    }
+    let ol = p.line
+    let oc = flw_col(p)
+    p.pos += 1
+    let lbl = flw_read_until_closer(src, mut p, "|", ol, oc)?
+    .Some(move lbl)
+}
+
+priv fn flw_parse_counted_edge(src: str, mut p: FlwParser, i: u64, save: u64, ch: u8, line: EdgeLine, head_from: ArrowHead) -> Option<FlwEdgeOp> fails { Error } {
+    let n = src.len()
+    let j = i
+    while j < n && src.byte(j) == ch { j += 1 }
+    let count = j - i
+    let (head_to, end_p) = flw_read_end_head(src, j)
+    if !(head_to is .None) {
+        let extra = if count > 2 { count - 2 } else { 0 }
+        p.pos = end_p
+        let lbl = flw_parse_pipe_label(src, mut p)?
+        return .Some(FlwEdgeOp { line, head_from, head_to, minlen: flw_clamp_minlen(extra), label: move lbl })
+    }
+    if count >= 3 {
+        let extra = count - 3
+        p.pos = j
+        let lbl = flw_parse_pipe_label(src, mut p)?
+        return .Some(FlwEdgeOp { line, head_from, head_to: .None, minlen: flw_clamp_minlen(extra), label: move lbl })
+    }
+    if j < n && !ent_is_nl(src.byte(j)) && src.byte(j) != ';' {
+        if flw_try_inline_edge(src, mut p, j, line)? is .Some((lbl, close_end, ht, ml)) {
+            p.pos = close_end
+            return .Some(FlwEdgeOp { line, head_from, head_to: ht, minlen: ml, label: move lbl })
+        }
+    }
+    p.pos = save
+    .None
+}
+
+priv fn flw_try_parse_edge(src: str, mut p: FlwParser) -> Option<FlwEdgeOp> fails { Error } {
+    let n = src.len()
+    let save = p.pos
+    flw_skip_hspace(src, mut p)
+    if p.pos >= n { p.pos = save; return .None }
+    let i = p.pos
+    let b0 = src.byte(i)
+    if b0 != '-' && b0 != '=' && b0 != '.' && b0 != '~' && b0 != '<' && b0 != 'o' && b0 != 'x' {
+        p.pos = save
+        return .None
+    }
+
+    // Invisible link `~~~`.
+    if b0 == '~' {
+        let j = i
+        while j < n && src.byte(j) == '~' { j += 1 }
+        if j - i >= 3 {
+            let extra = (j - i) - 3
+            p.pos = j
+            return .Some(FlwEdgeOp { line: .Invisible, head_from: .None, head_to: .None, minlen: flw_clamp_minlen(extra), label: .None })
+        }
+        p.pos = save
+        return .None
+    }
+
+    // Optional leading arrowhead (`<`, `o`, `x`) when followed by `--`, `-.`, or `==`.
+    let head_from = ArrowHead.None
+    if b0 == '<' || b0 == 'o' || b0 == 'x' {
+        if i + 2 < n {
+            let c1 = src.byte(i + 1)
+            let c2 = src.byte(i + 2)
+            let valid_body = (c1 == '-' && (c2 == '-' || c2 == '.')) || (c1 == '=' && c2 == '=')
+            if valid_body {
+                head_from = if b0 == '<' { .Normal } else if b0 == 'o' { .Circle } else { .Cross }
+                i += 1
+            } else {
+                p.pos = save
+                return .None
+            }
+        } else {
+            p.pos = save
+            return .None
+        }
+    }
+
+    if i >= n { p.pos = save; return .None }
+    let s0 = src.byte(i)
+
+    // Short solid arrow `->`.
+    if s0 == '-' && i + 1 < n && src.byte(i + 1) == '>' {
+        p.pos = i + 2
+        let lbl = flw_parse_pipe_label(src, mut p)?
+        return .Some(FlwEdgeOp { line: .Solid, head_from, head_to: .Normal, minlen: 1, label: move lbl })
+    }
+
+    // Short dotted link `.- `, `.->`, `.-o`, `.-x`
+    if s0 == '.' && i + 1 < n && src.byte(i + 1) == '-' {
+        let j = i + 2
+        while j < n && (src.byte(j) == '-' || src.byte(j) == '.') { j += 1 }
+        let (head_to, end_p) = flw_read_end_head(src, j)
+        let extra = if j - i > 2 { (j - i) - 2 } else { 0 }
+        p.pos = end_p
+        let lbl = flw_parse_pipe_label(src, mut p)?
+        return .Some(FlwEdgeOp { line: .Dotted, head_from, head_to, minlen: flw_clamp_minlen(extra), label: move lbl })
+    }
+
+    // Dotted `-. ...`
+    if s0 == '-' && i + 1 < n && src.byte(i + 1) == '.' {
+        let j = i + 2
+        let is_direct = false
+        let scan = j
+        while scan < n && (src.byte(scan) == '-' || src.byte(scan) == '.') { scan += 1 }
+        if scan > j {
+            let (head_to, end_p) = flw_read_end_head(src, scan)
+            let last_body = src.byte(scan - 1)
+            if last_body == '-' || !(head_to is .None) {
+                is_direct = true
+                let body_len = scan - i
+                let extra = if body_len > 3 { body_len - 3 } else { 0 }
+                p.pos = end_p
+                let lbl = flw_parse_pipe_label(src, mut p)?
+                return .Some(FlwEdgeOp { line: .Dotted, head_from, head_to, minlen: flw_clamp_minlen(extra), label: move lbl })
+            }
+        }
+        if !is_direct {
+            if flw_try_inline_edge(src, mut p, j, .Dotted)? is .Some((lbl, end_p, head_to, ml)) {
+                p.pos = end_p
+                return .Some(FlwEdgeOp { line: .Dotted, head_from, head_to, minlen: ml, label: move lbl })
+            }
+        }
+        p.pos = save
+        return .None
+    }
+
+    // Thick `== ...` and solid `-- ...`
+    if (s0 == '=' || s0 == '-') && i + 1 < n && src.byte(i + 1) == s0 {
+        let kind: EdgeLine = if s0 == '=' { .Thick } else { .Solid }
+        return flw_parse_counted_edge(src, mut p, i, save, s0, kind, head_from)?
+    }
+
+    p.pos = save
+    .None
+}

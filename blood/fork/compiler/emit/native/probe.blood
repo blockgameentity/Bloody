@@ -1,0 +1,909 @@
+/// The honest-package warm-cache contract for native C and Objective-C sources (`native.blood`).
+/// A source reuses its object only through a `#b2-hdr5:` receipt: every file its last
+/// `clang -E -MD` read is byte-identical, every search directory its package declares (and each
+/// place a new header there could shadow one it read) lists the same entries, and any
+/// `__DATE__` / `__TIME__` / `__TIMESTAMP__` Clang's own `-Wdate-time` reported is bound to
+/// `SOURCE_DATE_EPOCH`. Anything else re-runs one bounded probe. Flags come only from the shared
+/// `c_flags` allowlist (`c_flag_allowed`) and `clang` runs without ambient include paths
+/// (`NATIVE_SCRUBBED_ENV`), so nothing here re-implements Clang's preprocessor or driver.
+///
+/// Not chased, by design: a header newly installed under an undeclared system root, and a
+/// `__has_include` operand a macro computes inside a system header. Both are seen once a source,
+/// flag or local header changes. A computed operand in a package file or flag is never cached.
+namespace blood.emit;
+
+/// First line of a dependency receipt, `#b2-hdr5:<headers>:<dirs>:<date_time>:<n_pure_or_dash>`,
+/// where `-` marks a probe without `-header-include-file` (`pure_embeds = .None`) and a count
+/// `n` precedes `n` sorted unpreprocessed (`#embed`/`__has_*`) paths, followed by the depfile.
+priv const NATIVE_DEP_CACHE_MAGIC: str = "#b2-hdr5:"
+
+/// Appended after every probe's flags so no package flag silences or promotes it: Clang then
+/// reports each `__DATE__`, `__TIME__` and `__TIMESTAMP__` expansion, pasted or not and in any
+/// header, as a `[-Wdate-time]` warning and never fails on one. A `diagnostic ignored` pragma
+/// still wins (`np_mutes_date_time`), and compilers may also suppress `-Wdate-time` inside
+/// `system_header` files or `-isystem` directories without `-Wsystem-headers`
+/// (`np_any_local_sys_mute`).
+priv const NATIVE_DATE_TIME_FLAGS: [str; 3] = ["-Wdate-time", "-Wno-error=date-time", "-fdiagnostics-show-option"]
+
+/// Like `NATIVE_DATE_TIME_FLAGS`, used when `np_probe_flags` strips a standalone `-w`: Clang's
+/// `-w` silences every warning globally (even a later `-Wdate-time`), whereas `-Wno-everything`
+/// after every package flag suppresses all other warnings while letting `-Wdate-time` and
+/// `-Wpch-date-time` still report clock-reading macros.
+priv const NATIVE_QUIET_DATE_TIME_FLAGS: [str; 6] = [
+    "-Wno-everything",
+    "-Wdate-time",
+    "-Wno-error=date-time",
+    "-Wpch-date-time",
+    "-Wno-error=pch-date-time",
+    "-fdiagnostics-show-option",
+]
+
+/// How long one dependency probe may run before it is killed and the build refused: a header
+/// that is a writerless FIFO or a device blocks `clang` on open, at any include depth.
+pub const NATIVE_PROBE_TIMEOUT_NS: u64 = 60_000_000_000u64
+
+/// One file a probe or receipt check read: its bytes' digest, whether it may say `#pragma once`
+/// or silence `-Wdate-time`, the literal `__has_include` / `__has_embed` operands it spells (as
+/// `(operand, quoted)`), and the literal `#include` / `#import` / `#embed` / `#include_next`
+/// directives whose operand contains a `..` segment (as `(operand, direct_quoted)`), plus whether
+/// any include directive had a non-literal operand.
+struct NativeMemoFile {
+    digest: blood.Hash
+    ponce: bool
+    mutes_dt: bool = false
+    sys_hdr: bool = false
+    has_dt_macro: bool = false
+    computed_op: bool = false
+    scan_overflow: bool = false
+    has_nonlit_inc: bool = false
+    priv has_nonlit_embed: bool = false
+    priv has_quoted_embed: bool = false
+    priv has_any_embed: bool = false
+    priv has_dd_embed: bool = false
+    priv posix_bs: NpPosixBs = .Ok
+    priv has_bs_include: bool = false
+    operands: Vec<(str, bool)>
+    dd_includes: Vec<(str, bool)> = []
+    priv dd_embeds: Vec<str> = []
+    mtime_sec: Option<i64> = .None
+    file_id: Option<std.sys.FileId> = .None
+}
+
+/// Per-`NativePlan` memo: file reads, directory listings and `..` depfile resolutions, shared
+/// across its sources.
+pub struct NativeProbeMemo {
+    files: Map<str, NativeMemoFile>
+    dirs: Map<str, Option<Vec<str>>>
+    dotdot_deps: Map<str, str>
+    resolved: Map<str, Option<str>>
+    sys_roots: Option<Vec<str>> = .None
+    sys_files: Vec<str> = []
+    priv sys_sdk_exempt: Set<str> = Set.new()
+    priv musl_uapi_key: Option<str> = .None
+    priv embed_id_paths: Set<str> = Set.new()
+}
+
+pub fn NativeProbeMemo.new() -> NativeProbeMemo {
+    NativeProbeMemo { files: Map.new(), dirs: Map.new(), dotdot_deps: Map.new(), resolved: Map.new() }
+}
+
+/// One source whose receipt missed, waiting for its probe.
+priv struct NativePendingProbe {
+    priv slot: u64
+    priv src_path: str
+    priv dep_cache: str
+    priv flags: Vec<str>
+    priv external: bool = false
+    priv pkg: str = ""
+    priv confine_root: str = ""
+}
+
+/// What one probe settled for its source.
+priv struct NativeProbed {
+    priv hdr: blood.Hash
+    priv date_time: bool = false
+    priv ponce: bool = false
+    priv force: bool = false
+    priv uncertain: bool = false
+    priv pure_embeds: Option<Vec<str>> = .None
+}
+
+/// Where an unscanned external probe's preprocessed text goes: nowhere. Local probes and external
+/// MSVC x86 probes write a scratch `.i` file to scan for inline assembly instead.
+priv fn np_null_out() -> str {
+    if std.os.windows() { "NUL" } else { "/dev/null" }
+}
+
+/// Strip standalone `-w` from a probe's `flags` (preserving operands of two-argument driver flags
+/// such as `-I -w` and forwarded `-Xclang -w`), returning the probe flags and whether `-w` was
+/// removed. The real compile and object cache key keep the original `flags`.
+priv fn np_probe_flags(flags: Vec<str>) -> (Vec<str>, bool) {
+    let out = Vec.with_capacity<str>(flags.len())
+    let stripped = false
+    let i = 0u64
+    while i < flags.len() {
+        let f = flags[i]
+        if np_flag_takes_next_arg(f) {
+            out.push(f.clone())
+            if i + 1 < flags.len() {
+                out.push(flags[i + 1].clone())
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if f == "-w" {
+            stripped = true
+        } else {
+            out.push(f.clone())
+        }
+        i += 1
+    }
+    (out, stripped)
+}
+
+/// One source's probe: preprocess only, writing the depfile, header-include log, and primary output
+/// per `outs`, with `NATIVE_DATE_TIME_FLAGS` (or `NATIVE_QUIET_DATE_TIME_FLAGS` when a standalone
+/// `-w` was stripped) after every package flag and `-I`.
+priv fn np_probe_argv_to(
+    plan: NativePlan,
+    src_path: str,
+    flags: Vec<str>,
+    outs: NativeCcOutputs,
+) -> Vec<str> {
+    let (pflags, stripped_w) = np_probe_flags(flags)
+    if stripped_w {
+        native_cc_argv(plan.cc_path, "-E", plan.target_flag, pflags, plan.include_dirs, NATIVE_QUIET_DATE_TIME_FLAGS, src_path, outs)
+    } else {
+        native_cc_argv(plan.cc_path, "-E", plan.target_flag, pflags, plan.include_dirs, NATIVE_DATE_TIME_FLAGS, src_path, outs)
+    }
+}
+
+/// Whether a probe's translation unit reads the clock: Clang reported a date or time macro, or an
+/// unstripped warning suppressor or diagnostic-hiding flag in the effective probe `flags` could
+/// hide `[-Wdate-time]` so the answer is unknown. A file that silences it by pragma counts too
+/// (`np_any_mutes`).
+priv fn np_date_time(stderr: str, flags: Vec<str>) -> bool {
+    stderr.contains("[-Wdate-time]") || stderr.contains("[-Wpch-date-time]") || local_flags_match(flags, .DateTimeMute)
+}
+
+/// Whether a flag names `__has_include` or `__has_embed` (`-DAVAILABLE=__has_include`): its
+/// operands are computed, so the source is probed every build instead of cached.
+priv fn np_flags_name_has(flags: Vec<str>) -> bool {
+    for f in flags {
+        if f.contains("__has_include") || f.contains("__has_embed") { return true }
+    }
+    false
+}
+
+/// Whether `path` (an unescaped POSIX `-header-include-file` path containing `\`) carries a
+/// backslash in its `#include` operand rather than solely inside a known search root in `roots`.
+/// Preserves `..` segments without lexical folding so `foo\bar/../x.h` does not erase `foo\bar`.
+priv fn np_posix_bs_outside_roots(path: str, roots: Vec<str>) -> bool {
+    let abs_p = if np_path_has_dotdot_seg(path) {
+        np_clean_resolved_path_in(.Posix, np_abs_path_in(.Posix, path))
+    } else {
+        np_lexical_abs_preserve_case(path)
+    }
+    for r in roots {
+        let rr = np_lexical_abs_preserve_case(r)
+        let prefix = if rr.ends_with("/") { rr } else { "$rr/" }
+        if abs_p.starts_with(prefix) && !abs_p[prefix.len()..abs_p.len()].contains("\\") {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether any search directory in `roots` contains a literal `\`.
+priv fn np_roots_have_backslash(roots: Vec<str>) -> bool {
+    for r in roots {
+        if r.contains("\\") { return true }
+    }
+    false
+}
+
+/// Whether `-Xclang -header-include-file` produced an authoritative inclusion log (`Pure`), was
+/// omitted or disabled by modules/PCH (`Unavailable`), or was unreadable/malformed (`Failed`).
+@derive(Copy)
+priv enum NpIncLogState { Pure, Unavailable, Failed }
+
+/// Shared external-package refusal message for `np_posix_bs_verdict` `.RefuseExt` outcomes and
+/// malformed header-include logs (`.Failed`), avoiding claiming a backslash operand when the
+/// header-include log itself was unavailable or malformed.
+priv fn np_posix_bs_refuse_msg(pkg: str, src_path: str, inc_log: NpIncLogState) -> str {
+    let label = np_ext_label(pkg)
+    match inc_log {
+        .Pure => "refused external package `$label` ($src_path): POSIX backslash embed or include operand cannot be verified against Clang's depfile"
+        .Unavailable => "refused external package `$label` ($src_path): cannot verify POSIX include or embed paths without Clang's header-include log"
+        .Failed => "refused external package `$label` ($src_path): malformed clang header-include log"
+    }
+}
+
+/// POSIX backslash-aliasing verdict for a probe (`np_posix_bs_verdict`):
+/// - `Ok`: no backslash depfile aliasing risk.
+/// - `Force`: force-rebuild and decline caching (comment-trigraph `#embed`, computed `__has_embed`,
+///   which can evaluate embed parameters beyond bare existence, and literal backslash `__has_*`
+///   operands fail closed without spuriously refusing benign external packages such as inactive
+///   `_WIN32` branches or comment trigraphs).
+/// - `RefuseExt`: force-rebuild, decline caching, AND refuse external packages (`EPERM`) because
+///   real bytes from an unverified backslash `#embed` or `#include` could reach the object.
+@derive(Copy)
+priv enum NpPosixBs { Ok, Force, RefuseExt }
+
+/// Classify whether a POSIX probe must force-rebuild (`Force`) or also refuse external packages
+/// (`RefuseExt`) because Clang's Makefile depfile normalizes `\` to `/` (which can silently alias
+/// a sibling slash path):
+/// - `RefuseExt` when any `-header-include-file` entry opened by Clang contains `\` outside its
+///   search root and was mangled out of `deps.paths` (`bs_inc_paths`); when any preprocessed file
+///   has `posix_bs is .RefuseExt` (literal backslash `#embed`, direct non-literal `#embed`,
+///   `*/ #embed`, `#/*\n*/embed`, or NUL-desynced `embed` line, excluding comment-only `??/`
+///   alongside plain literal `#embed`), or is missing from `memo.files`; or when `inc_log` is
+///   `.Unavailable` or `.Failed` with a backslash search root, a flag containing `\` or `??/`,
+///   an `include_dirs` entry containing `\`, a backslash `#include` (literal, macro-call, or
+///   `#pragma`/`_Pragma`/`__pragma` `include_alias`), or a non-literal `#include`.
+/// - `Force` directly on any preprocessed file with `posix_bs is .Force` (comment-trigraph
+///   `#embed` whose directive scan found only plain literal non-backslash `#embed` operands,
+///   computed `__has_embed`, or literal backslash `__has_*` operand).
+priv fn np_posix_bs_verdict(
+    plan: NativePlan,
+    roots: Vec<str>,
+    deps: NativeDeps,
+    pure_embeds: Set<str>,
+    flags: Vec<str>,
+    bs_inc_paths: Vec<(str, str)>,
+    inc_log: NpIncLogState,
+    memo: view NativeProbeMemo,
+) -> NpPosixBs {
+    for (raw_bp, res_bp) in bs_inc_paths {
+        if np_posix_bs_outside_roots(raw_bp, roots) || np_posix_bs_outside_roots(res_bp, roots) {
+            return .RefuseExt
+        }
+    }
+    let log_unavail = !(inc_log is .Pure)
+    if log_unavail {
+        if np_roots_have_backslash(roots) { return .RefuseExt }
+        for fl in flags {
+            if fl.contains("\\") || fl.contains("??/") { return .RefuseExt }
+        }
+        for d in plan.include_dirs {
+            if d.contains("\\") { return .RefuseExt }
+        }
+    }
+    let force = false
+    for p in deps.paths {
+        if pure_embeds.contains(p) { continue }
+        let .Some(f) = memo.files.get_view(p) else { return .RefuseExt }
+        match f.posix_bs {
+            .RefuseExt => return .RefuseExt
+            .Force => { force = true }
+            .Ok => ()
+        }
+        if log_unavail && (f.has_bs_include || f.has_nonlit_inc) {
+            return .RefuseExt
+        }
+    }
+    if force { .Force } else { .Ok }
+}
+
+/// Whether any preprocessed file in `paths`, read into `memo`, silences `-Wdate-time` (`np_mutes_date_time`).
+priv fn np_any_mutes(memo: view NativeProbeMemo, paths: Vec<str>, pure_embeds: Set<str>) -> bool {
+    for p in paths {
+        if pure_embeds.contains(p) { continue }
+        if memo.files.get_view(p) is .Some(f) && f.mutes_dt { return true }
+    }
+    false
+}
+
+priv fn np_in_system_sdk(sys_roots: Vec<str>, path: str, mut memo: NativeProbeMemo) -> bool needs { std.os.Libc } {
+    let .Some(canon) = np_canon_path(mut memo, path) else { return false }
+    np_is_system_header_path_for(sys_roots, np_cmp_key(canon), std.os.windows())
+}
+
+/// Whether any non-SDK local preprocessed file in `paths` either names a `system_header` pragma
+/// or sits under a local `-isystem` directory and spells `__DATE__`, `__TIME__` or `__TIMESTAMP__`.
+priv fn np_any_local_sys_mute(
+    plan: NativePlan,
+    roots: Vec<str>,
+    flags: Vec<str>,
+    paths: Vec<str>,
+    dotdots: Vec<(str, str)>,
+    pure_embeds: Set<str>,
+    mut memo: NativeProbeMemo,
+) -> bool needs { std.os.Libc } {
+    let isys = np_isystem_roots(flags)
+    let need_sys = false
+    let need_dt = false
+    for p in paths {
+        if pure_embeds.contains(p) { continue }
+        let .Some(f) = memo.files.get_view(p) else { continue }
+        if f.sys_hdr { need_sys = true }
+        if f.has_dt_macro { need_dt = true }
+    }
+    if !need_sys && (!need_dt || isys.len() == 0) { return false }
+    let (sys_roots, _) = np_system_header_roots(plan, mut memo)
+    if need_sys {
+        let .Some((local_roots, local_canon)) = np_local_roots(roots, dotdots, mut memo) else { return true }
+        for p in paths {
+            if pure_embeds.contains(p) { continue }
+            let .Some(f) = memo.files.get_view(p) else { continue }
+            if !f.sys_hdr { continue }
+            let from = blood.drive_core.path_parent_dir(np_lexical_abs_preserve_case(p))
+            if np_inside_local(local_roots, local_canon, from, mut memo) {
+                if !np_in_system_sdk(sys_roots, p, mut memo) { return true }
+                let _ = memo.sys_sdk_exempt.insert_str_view(p)
+            }
+        }
+    }
+    if need_dt && isys.len() > 0 {
+        let .Some((isys_roots, isys_canon)) = np_local_roots(isys, dotdots, mut memo) else { return true }
+        for p in paths {
+            if pure_embeds.contains(p) { continue }
+            let .Some(f) = memo.files.get_view(p) else { continue }
+            if !f.has_dt_macro { continue }
+            let from = blood.drive_core.path_parent_dir(np_lexical_abs_preserve_case(p))
+            if np_inside_local(isys_roots, isys_canon, from, mut memo) {
+                if !np_in_system_sdk(sys_roots, p, mut memo) { return true }
+                let _ = memo.sys_sdk_exempt.insert_str_view(p)
+            }
+        }
+    }
+    false
+}
+
+/// Parsed probe output: raw depfile text, strict `NativeDeps`, optional authoritative
+/// unpreprocessed (`#embed`/`__has_*`) depfile paths from `-header-include-file` (`.None` when
+/// disabled or unavailable), header digest, and `ponce`.
+priv struct NpReadProbe {
+    priv text: str
+    priv deps: NativeDeps
+    priv pure_embeds: Option<Set<str>>
+    priv hdr: blood.Hash
+    priv ponce: bool
+    priv bs_inc_paths: Vec<(str, str)> = []
+    priv inc_log: NpIncLogState = .Pure
+}
+
+/// A probe's depfile and header-include log, strictly read for `src_path`, with the header digest it proves.
+priv fn np_read_probe(
+    mut disk: blood.drive_core.Disk,
+    mut memo: NativeProbeMemo,
+    dep_path: str,
+    inc_path: str,
+    src_path: str,
+    flags: Vec<str>,
+    date_time: bool,
+) -> Option<NpReadProbe> needs { std.os.Libc } {
+    let text = try {
+        std.text.from_utf8(np_disk_read_regular(mut disk, dep_path)?)?
+    } catch {
+        NotFound { .. } => return .None
+        blood.drive_core.IoFailed { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let .Some(deps) = np_parse_depfile_strict_deps(text.clone(), src_path) else { return .None }
+    let (pure_opt, bs_inc_paths, inc_log): (Option<Set<str>>, Vec<(str, str)>, NpIncLogState) = match np_resolve_inc_log(
+        mut disk, deps, src_path, inc_path, flags, mut memo,
+    ) {
+        .Pure { pure_embeds, bs_inc_paths } => (.Some(pure_embeds), bs_inc_paths, .Pure)
+        .Modules { bs_inc_paths } => (.None, bs_inc_paths, .Unavailable)
+        .Absent { .. } => (.None, [], .Unavailable)
+        .Failed { .. } => (.None, [], .Failed)
+    }
+    let added = NativeDeps.merge_bs_inc(mut deps, bs_inc_paths)
+    let _ = np_append_depfile_entries(mut text, added)
+    let pure_set = np_pure_embeds_set(pure_opt)
+    let (hdr, ponce) = try {
+        np_headers_digest(mut disk, mut memo, deps.paths, deps.dotdots, date_time, pure_set)?
+    } catch {
+        NotFound { .. } => return .None
+        blood.drive_core.IoFailed { .. } => return .None
+    }
+    .Some(NpReadProbe { text, deps, pure_embeds: pure_opt, hdr, ponce, bs_inc_paths, inc_log })
+}
+
+priv fn np_probe_failed(why: str) -> NativeProbed {
+    let wb = std.bytes.of_str(why)
+    NativeProbed { hdr: blood.digest("b2.native.dep-err.v1", wb.view_of()), force: true }
+}
+
+/// Run every miss's probe in one `run_batch` window, each under `plan.probe_timeout_ns`, and settle
+/// each source. A probe past its budget fails the build (it was blocked on a FIFO or a device). A
+/// probe that could not start, failed, or left no strict depfile fails it when `strict_dep`, and is
+/// otherwise compiled fresh (`force`). A date or time macro without `SOURCE_DATE_EPOCH` is
+/// compiled fresh every time and never cached. Every other source writes its receipt; one that
+/// could not is `uncertain`. Also answers how many probes ran.
+priv fn np_run_probes(
+    plan: NativePlan,
+    misses: Vec<NativePendingProbe>,
+    strict_dep: bool,
+    driver_trust: CDriverTrust,
+    mut disk: blood.drive_core.Disk,
+    mut memo: NativeProbeMemo,
+) -> (Vec<NativeProbed>, u64) needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    let .Some(dir) = (try blood.drive_core.scratch_work_dir("b2-dep")).ok() else {
+        if strict_dep { fail blood.drive_core.IoFailed { path: "b2-dep", code: std.os.EIO } }
+        return ([np_probe_failed("tmpdir") for _ in 0..misses.len()], 0)
+    }
+    defer { let _ = (try std.os.remove_all(dir)).ok() }
+    let env = native_cc_env()
+    let cmds: Vec<std.sys.Command> = Vec.with_capacity(misses.len())
+    let timeout_ns = if plan.probe_timeout_ns == NATIVE_PROBE_TIMEOUT_NS {
+        let parsed: Option<u64> = try std.num.parse_u64(blood.drive_core.env_text("BLOOD_NATIVE_PROBE_TIMEOUT_MS").trim())
+        match parsed {
+            .Some(ms) if ms > 0u64 && ms <= NATIVE_PROBE_TIMEOUT_NS / 1_000_000u64 => ms * 1_000_000u64
+            _ => plan.probe_timeout_ns
+        }
+    } else { plan.probe_timeout_ns }
+    let msvc_x86 = np_is_msvc_x86_target(plan)
+    for k in 0..misses.len() {
+        let pflags = native_with_external_no_asm(misses[k].flags, misses[k].external)
+        let pp_out = if !misses[k].external || msvc_x86 { "$dir/pp-$k.i" } else { np_null_out() }
+        let probe_outs = NativeCcOutputs { dep: "$dir/dep-$k.d", inc: "$dir/inc-$k.txt", out: pp_out }
+        let cmd = native_cc_command(np_probe_argv_to(plan, misses[k].src_path, pflags, probe_outs), env)
+        std.sys.timeout(mut cmd, timeout_ns)
+        cmds.push(cmd)
+    }
+    let outs: Vec<std.sys.Output> = try { emit_run_batch_leased(cmds, native_width())? } catch {
+        std.sys.IoError { .. } => {
+            if strict_dep { fail blood.drive_core.IoFailed { path: plan.cc_path.clone(), code: std.os.ENOENT } }
+            return ([np_probe_failed("spawn") for _ in 0..misses.len()], 0)
+        }
+    }
+    let epoch_unset = provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("SOURCE_DATE_EPOCH") } is .None
+    let out: Vec<NativeProbed> = Vec.with_capacity(misses.len())
+    for k in 0..misses.len() {
+        let m = misses[k]
+        let o = outs[k]
+        if o.timed_out { fail blood.drive_core.IoFailed { path: "${m.src_path}: clang probe timed out", code: std.os.ETIMEDOUT } }
+        if blood.drive_core.exit_code(o.status) != 0 {
+            if m.external {
+                if np_check_external_depfile_on_error(
+                    mut disk, plan, m.pkg, m.confine_root, m.src_path,
+                    m.flags, "$dir/dep-$k.d", "$dir/inc-$k.txt", mut memo,
+                ) is .Some(msg) {
+                    fail blood.drive_core.IoFailed { path: msg, code: std.os.EPERM }
+                }
+            }
+            if strict_dep { fail blood.drive_core.IoFailed { path: m.src_path.clone(), code: std.os.EIO } }
+            let eb = std.bytes.of_str(o.stderr)
+            out.push(NativeProbed { hdr: blood.digest("b2.native.dep-err.v1", eb.view_of()), force: true })
+            continue
+        }
+        let (eff_flags, _) = np_probe_flags(m.flags)
+        let orig_date_time = np_date_time(o.stderr, eff_flags)
+        let .Some(pr) = np_read_probe(mut disk, mut memo, "$dir/dep-$k.d", "$dir/inc-$k.txt", m.src_path, m.flags, orig_date_time) else {
+            if m.external {
+                let label = np_ext_label(m.pkg)
+                fail blood.drive_core.IoFailed { path: "refused external package `$label` (${m.src_path}): missing or malformed clang depfile", code: std.os.EPERM }
+            }
+            if strict_dep { fail blood.drive_core.IoFailed { path: m.src_path.clone(), code: std.os.EIO } }
+            out.push(np_probe_failed("bad-dep"))
+            continue
+        }
+        let NpReadProbe { text, deps, pure_embeds: pure_opt, hdr, ponce, bs_inc_paths, inc_log } = move pr
+        let pure_embeds = np_pure_embeds_set(pure_opt)
+        let pure_list: Option<Vec<str>> = match pure_opt {
+            .Some(pe) => .Some(compiler.sorted_text(pe.items_view()))
+            .None => .None
+        }
+        let local_unsafe_asm = false
+        if m.external {
+            if np_check_external_deps(plan, m.pkg, m.confine_root, m.src_path, deps, mut memo) is .Some(msg) {
+                fail blood.drive_core.IoFailed { path: msg, code: std.os.EPERM }
+            }
+            if msvc_x86 {
+                let pp_res = np_check_external_preprocessed(mut disk, m.pkg, m.src_path, "$dir/pp-$k.i", m.flags)
+                std.os.unlink_quiet("$dir/pp-$k.i")
+                if pp_res is .Some(msg) {
+                    fail blood.drive_core.IoFailed { path: msg, code: std.os.EPERM }
+                }
+            }
+        } else {
+            local_unsafe_asm = local_preprocessed_has_unsafe_asm(mut disk, "$dir/pp-$k.i", m.flags)
+            std.os.unlink_quiet("$dir/pp-$k.i")
+        }
+        for (raw_dd, res_dd) in deps.dotdots { memo.dotdot_deps.insert(raw_dd.clone(), res_dd.clone()) }
+        let roots = np_search_roots(m.src_path, plan.include_dirs, m.flags)
+        let posix_bs: NpPosixBs = if std.os.windows() {
+            .Ok
+        } else {
+            np_posix_bs_verdict(plan, roots, deps, pure_embeds, m.flags, bs_inc_paths, inc_log, memo)
+        }
+        if m.external && !std.os.windows() && (inc_log is .Failed) {
+            fail blood.drive_core.IoFailed {
+                path: np_posix_bs_refuse_msg(m.pkg, m.src_path, .Failed),
+                code: std.os.EPERM,
+            }
+        }
+        if m.external && (posix_bs is .RefuseExt) {
+            fail blood.drive_core.IoFailed {
+                path: np_posix_bs_refuse_msg(m.pkg, m.src_path, inc_log),
+                code: std.os.EPERM,
+            }
+        }
+        let any_mutes = np_any_mutes(memo, deps.paths, pure_embeds)
+        let local_sys_muted = !orig_date_time && !any_mutes
+            && np_any_local_sys_mute(plan, roots, m.flags, deps.paths, deps.dotdots, pure_embeds, mut memo)
+        let date_time = orig_date_time || any_mutes || local_sys_muted
+        if local_unsafe_asm || (date_time && epoch_unset) {
+            out.push(NativeProbed { hdr, date_time, ponce, force: true, uncertain: true, pure_embeds: pure_list })
+            continue
+        }
+        let hdr_final = hdr
+        let ponce_final = ponce
+        if local_sys_muted {
+            let recomputed: Option<(blood.Hash, bool)> = try {
+                .Some(np_headers_digest_memo(mut disk, mut memo, deps.paths, deps.dotdots, true, pure_embeds)?)
+            } catch {
+                NotFound { .. } => .None
+                blood.drive_core.IoFailed { .. } => .None
+            }
+            match recomputed {
+                .Some((h, p)) => { hdr_final = h; ponce_final = p }
+                .None => {
+                    out.push(NativeProbed { hdr, date_time, ponce, force: true, uncertain: true, pure_embeds: pure_list })
+                    continue
+                }
+            }
+        }
+        match posix_bs {
+            .Ok => ()
+            .Force | .RefuseExt => {
+                out.push(NativeProbed { hdr: hdr_final, date_time, ponce: ponce_final, force: true, uncertain: true, pure_embeds: pure_list })
+                continue
+            }
+        }
+        let saved = false
+        if driver_trust is .Verified && !np_flags_name_has(m.flags) && !np_flags_have_uncacheable_embed_dir(m.flags) {
+            match np_watched_dirs(roots, deps.raw, deps.paths, deps.dotdots, pure_embeds, mut memo) {
+                .Some((dirs, probe_dd)) => {
+                    match np_dirs_guard(dirs, mut memo) {
+                        .Some(guard) => {
+                            if np_save_receipt(m.dep_cache, hdr_final, guard, date_time, pure_list, text) {
+                                for (raw_dd, res_dd) in probe_dd { memo.dotdot_deps.insert(raw_dd.clone(), res_dd.clone()) }
+                                saved = true
+                            }
+                        }
+                        .None => { saved = false }
+                    }
+                }
+                .None => { saved = false }
+            }
+        }
+        out.push(NativeProbed { hdr: hdr_final, date_time, ponce: ponce_final, uncertain: !saved, pure_embeds: pure_list })
+    }
+    (out, misses.len())
+}
+
+/// The jobs a plan resolves to, with what a `NativeBuildProof` re-checks: every file read and its
+/// digest, `#pragma once` `FileId`s, `__TIMESTAMP__` mtimes and `TZ`, `..` resolutions, and the
+/// watched directories with their digest.
+priv struct NativeProofSnapshot {
+    priv jobs: Vec<NativeJob>
+    priv spawned_probes: u64
+    priv file_digests: Vec<(str, blood.Hash)> = []
+    priv pragma_inodes: Vec<(str, std.sys.FileId)> = []
+    priv has_active_timestamp: bool = false
+    priv tz_env: Option<Vec<u8>> = .None
+    priv timestamp_mtimes: Vec<(str, i64)> = []
+    priv dotdot_deps: Vec<(str, str)> = []
+    priv watched_dirs: Vec<str> = []
+    priv dirs_digest: Option<blood.Hash> = .None
+    priv sys_sdk_exempt: Vec<str> = []
+    priv snapshot_ok: bool = true
+}
+
+/// The `NATIVE_INCLUDE_ENV` values set now, in order, as an object key binds them.
+priv fn np_env_inc() -> Vec<(str, std.bytes.Bytes)> needs { std.os.Libc } {
+    let out: Vec<(str, std.bytes.Bytes)> = []
+    provide { std.sys.SystemEnv } {
+        for name in NATIVE_INCLUDE_ENV {
+            if std.sys.Env.var_bytes(name) is .Some(v) { out.push((name.clone(), v)) }
+        }
+    }
+    out
+}
+
+/// Resolve `plan.sources` to content-addressed `NativeJob`s. Each source on a host disk first
+/// checks its `#b2-hdr5:` receipt (`np_try_receipt`, no spawn); the misses share one bounded
+/// `clang -E -MD` batch (`np_run_probes`). `ProofSnapshot` also captures what a
+/// `NativeBuildProof` re-checks; `EmitBuild` compiles a source whose probe failed fresh instead of
+/// failing.
+priv fn native_jobs_with_proof_snapshot(
+    plan: NativePlan,
+    mut disk: blood.drive_core.Disk,
+    mode: NativeJobsMode,
+) -> NativeProofSnapshot needs { std.os.Libc } fails { NotFound, blood.drive_core.IoFailed } {
+    let count = plan.sources.len()
+    if count == 0 { return NativeProofSnapshot { jobs: [], spawned_probes: 0, dirs_digest: np_hash_watched_dirs_snapshot([], NativeProbeMemo.new()) } }
+    // Check `plan.c_flags` and each source's own flags before joining or touching disk so a
+    // trailing two-arg flag in `plan.c_flags` cannot swallow `s.flags[0]`.
+    if native_flags_hazard(plan.c_flags) is .Some(bad) {
+        fail blood.drive_core.IoFailed { path: "${plan.sources[0].path}: c_flags `$bad`", code: std.os.EINVAL }
+    }
+    for idx in 0..count {
+        let s = plan.sources[idx]
+        if native_source_path_hazard(s.path) {
+            fail blood.drive_core.IoFailed { path: "${s.path}: source path starts with `@`", code: std.os.EINVAL }
+        }
+        if native_flags_hazard(s.flags) is .Some(bad) {
+            fail blood.drive_core.IoFailed { path: "${s.path}: c_flags `$bad`", code: std.os.EINVAL }
+        }
+    }
+    let sys = disk.is_system()
+    let memo = NativeProbeMemo.new()
+    let (empty_hdr, _) = np_headers_digest(mut disk, mut memo, [], [], false, Set.new())?
+    // Receipts land in `objs_dir`: create it before any directory is listed, so its first
+    // appearance never changes a watched listing between a probe and the next warm check.
+    if sys { let _ = (try std.os.mkdir_all(plan.objs_dir)).ok() }
+    let srcs: Vec<str> = Vec.with_capacity(count)
+    let src_bytes: Vec<Vec<u8>> = Vec.with_capacity(count)
+    let flags_list: Vec<Vec<str>> = Vec.with_capacity(count)
+    let dep_caches: Vec<str> = Vec.with_capacity(count)
+    let settled: Vec<NativeProbed> = Vec.with_capacity(count)
+    let misses: Vec<NativePendingProbe> = []
+    // Validate and read every source before calling `c_driver_id_status`, which may spawn
+    // `clang -v` on a cold config-probe slot; a FIFO, hazard, or refused external source must
+    // fail closed with zero spawns.
+    for idx in 0..count {
+        let s = plan.sources[idx]
+        let src_path = if sys && !np_path_has_dotdot_seg(s.path) { np_lexical_abs_preserve_case(s.path) } else { s.path.clone() }
+        if native_source_path_hazard(src_path) {
+            fail blood.drive_core.IoFailed { path: "${src_path}: source path starts with `@`", code: std.os.EINVAL }
+        }
+        let own = if sys { native_normalize_search_flags(s.flags) } else { s.flags.clone() }
+        if native_flags_hazard(own) is .Some(bad) {
+            fail blood.drive_core.IoFailed { path: "${src_path}: c_flags `$bad`", code: std.os.EINVAL }
+        }
+        let flags = native_flags(plan.c_flags, own)
+        if s.external {
+            flags = native_with_external_no_asm(flags, true)
+            if sys {
+                if np_check_external_source_fields(plan, s.pkg, s.confine_root, src_path, flags, mut memo) is .Some(msg) {
+                    fail blood.drive_core.IoFailed { path: msg, code: std.os.EPERM }
+                }
+            }
+        }
+        let bytes = np_disk_read_regular(mut disk, src_path)?
+        let _ = np_memo_put(mut memo, src_path, bytes.view_of())
+        srcs.push(src_path)
+        src_bytes.push(bytes)
+        flags_list.push(flags)
+    }
+    let CDriverId { id: c_drv, trust: driver_trust } = c_driver_id_status(plan, disk)
+    for idx in 0..count {
+        let s = plan.sources[idx]
+        let src_path = srcs[idx]
+        let flags = flags_list[idx]
+        let dep_cache = native_dep_cache_path(plan, src_path, c_drv, flags, src_bytes[idx].view_of())
+        settled.push(NativeProbed { hdr: empty_hdr })
+        if sys {
+            if !s.external && !local_source_cacheable(src_path, flags) {
+                settled[idx] = NativeProbed { hdr: empty_hdr, force: true, uncertain: true }
+            } else {
+                let hit_opt: Option<NativeProbed> = if driver_trust is .Verified {
+                    np_try_receipt(mut disk, mut memo, plan, s, dep_cache, src_path, np_search_roots(src_path, plan.include_dirs, flags), flags)?
+                } else {
+                    .None
+                }
+                match hit_opt {
+                    .Some(hit) => { settled[idx] = hit }
+                    .None => misses.push(NativePendingProbe { slot: idx, src_path: src_path.clone(), dep_cache: dep_cache.clone(), flags: flags.clone(), external: s.external, pkg: s.pkg.clone(), confine_root: s.confine_root.clone() })
+                }
+            }
+        }
+        dep_caches.push(dep_cache)
+    }
+    let spawned_probes: u64 = 0
+    if misses.len() > 0 {
+        let slots = [m.slot for m in misses]
+        let (probed, spawned) = np_run_probes(plan, misses, !(mode is .EmitBuild), driver_trust, mut disk, mut memo)?
+        spawned_probes = spawned
+        let k: u64 = 0
+        for p in move probed {
+            settled[slots[k]] = move p
+            k += 1
+        }
+    }
+    let env_inc = if sys { np_env_inc() } else { [] }
+    let host_dir: Option<str> = if sys { native_host_cache_dir(plan) } else { .None }
+    let driver_cfg = !sys || native_driver_may_have_cfg(c_drv)
+    let jobs: Vec<NativeJob> = Vec.with_capacity(count)
+    for idx in 0..count {
+        let st = settled[idx]
+        let key_src = if sys { srcs[idx].clone() } else { "" }
+        let key = native_job_key(plan.cc, plan.target_flag, flags_list[idx], plan.include_dirs, env_inc, key_src, c_drv, src_bytes[idx].view_of(), st.hdr)
+        // Unverified drivers can emit different bytes for the same `key` (for example across two
+        // `TOOLCHAINS` selections), so give each planned job a unique `c<64hex>.o` path that stays
+        // eligible for `host_cache_objs_entry_ok` pruning without adding a cache domain, while
+        // keeping `job.key` as the deterministic logical key (forced jobs skip the key re-check in
+        // `native_verify_compiled_job_unchanged`).
+        let obj_key = if driver_trust is .Unverified {
+            let pid: i32 = std.os.current_pid().to_i32()
+            let n1 = std.rt.temp_nonce(pid, "uobj-a")
+            let n2 = std.rt.temp_nonce(pid, "uobj-b")
+            native_job_key(plan.cc, plan.target_flag, flags_list[idx], plan.include_dirs, env_inc, key_src, "unverified:$pid:$n1:$n2:$c_drv", src_bytes[idx].view_of(), st.hdr)
+        } else {
+            key
+        }
+        let force = st.force || driver_trust is .Unverified
+        let uncertain = st.uncertain || driver_trust is .Unverified
+        let cacheable = sys && native_inputs_host_cacheable(
+            force, uncertain, st.date_time, flags_list[idx].view_of(), driver_cfg,
+        )
+        let (obj, tier) = native_select_obj_target(plan.objs_dir, host_dir, obj_key, cacheable)
+        jobs.push(NativeJob {
+            src: srcs[idx].clone(),
+            obj,
+            dep_cache: dep_caches[idx].clone(),
+            flags: flags_list[idx].clone(),
+            key,
+            force,
+            uncertain,
+            date_time: st.date_time,
+            external: plan.sources[idx].external,
+            pkg: plan.sources[idx].pkg.clone(),
+            confine_root: plan.sources[idx].confine_root.clone(),
+            pure_embeds: st.pure_embeds.clone(),
+            tier,
+            driver_cfg,
+        })
+    }
+    let snap = NativeProofSnapshot { jobs, spawned_probes }
+    if !(mode is .ProofSnapshot) || !sys { return snap }
+    let any_dt = false
+    let any_ponce = false
+    for st in settled {
+        if st.date_time { any_dt = true }
+        if st.ponce { any_ponce = true }
+    }
+    let fkeys = compiler.sorted_text(memo.files.keys_view())
+    for fk in fkeys {
+        if memo.files.get_view(fk.clone()) is .Some(fe) {
+            snap.file_digests.push((fk.clone(), fe.digest))
+        }
+    }
+    for fk in fkeys {
+        if memo.sys_sdk_exempt.contains(fk) { snap.sys_sdk_exempt.push(fk.clone()) }
+        let embed_id = memo.embed_id_paths.contains(fk)
+        if !any_ponce && !any_dt && !embed_id { continue }
+        match (try np_memo_stat(mut memo, fk)).ok() {
+            .Some((sec, fid)) => {
+                if any_ponce || embed_id { snap.pragma_inodes.push((fk.clone(), fid)) }
+                if any_dt { snap.timestamp_mtimes.push((fk.clone(), sec)) }
+            }
+            .None => snap.snapshot_ok = false
+        }
+    }
+    snap.has_active_timestamp = any_dt
+    if any_dt { snap.tz_env = if provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("TZ") } is .Some(tzb) { .Some([b for b in tzb.view_of()]) } else { .None } }
+    for dk in compiler.sorted_text(memo.dotdot_deps.keys_view()) {
+        if memo.dotdot_deps.get_cloned(dk.clone()) is .Some(dv) { snap.dotdot_deps.push((dk.clone(), dv)) }
+    }
+    snap.watched_dirs = compiler.sorted_text(memo.dirs.keys_view())
+    snap.dirs_digest = np_hash_watched_dirs_snapshot(snap.watched_dirs.clone(), memo)
+    if snap.dirs_digest is .None { snap.snapshot_ok = false }
+    snap
+}
+
+/// Resolve `plan.sources` to `NativeJob`s (`native_jobs_with_proof_snapshot`), answering
+/// `(jobs, spawned_probes)`. With `strict_dep`, a probe that fails fails the call.
+pub fn native_jobs_with_stats(
+    plan: NativePlan,
+    mut disk: blood.drive_core.Disk,
+    strict_dep: bool,
+) -> (Vec<NativeJob>, u64) needs { std.os.Libc } fails { NotFound, blood.drive_core.IoFailed } {
+    let snap = native_jobs_with_proof_snapshot(plan, mut disk, if strict_dep { NativeJobsMode.StrictStats } else { NativeJobsMode.EmitBuild })?
+    (snap.jobs, snap.spawned_probes)
+}
+
+/// Outcome of `native_verify_compiled_job_unchanged`: whether the depfile can be published via
+/// zero-copy `rename` (`Unmodified`) or must be written from the merged text (`Modified`).
+priv enum NpVerifiedDep {
+    Unmodified(str)
+    Modified(str)
+}
+
+/// After `clang -c -MD -MF tmp_dep`, read the depfile the compile wrote and prove `job.src` and
+/// every file it lists still hash to `job.key` before the object is published (an edit that raced
+/// the compile answers `None`). A forced job only needs a well-formed depfile, and a forced
+/// uncacheable local source (raw assembly such as `.s`) may write no depfile at all.
+priv fn native_verify_compiled_job_unchanged(
+    mut disk: blood.drive_core.Disk,
+    plan: NativePlan,
+    job: NativeJob,
+    tmp_dep: str,
+    tmp_inc: str,
+) -> Option<NpVerifiedDep> needs { std.os.Libc } {
+    if !disk.is_system() { return .Some(.Unmodified("")) }
+    let dep_text = try {
+        std.text.from_utf8(np_disk_read_regular(mut disk, tmp_dep)?)?
+    } catch {
+        NotFound { .. } => if job.force && !job.external && !local_source_cacheable(job.src, job.flags) { return .Some(.Unmodified("")) } else { return .None }
+        blood.drive_core.IoFailed { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    if job.force {
+        if native_parse_depfile(dep_text).len() == 0 { return .None }
+        return .Some(.Unmodified(dep_text))
+    }
+    let .Some(deps) = np_parse_depfile_strict_deps(dep_text.clone(), job.src) else { return .None }
+    let memo = NativeProbeMemo.new()
+    let (pure_embeds, bs_inc_paths): (Set<str>, Vec<(str, str)>) = match np_resolve_inc_log(
+        mut disk, deps, job.src, tmp_inc, job.flags, mut memo,
+    ) {
+        .Pure { pure_embeds, bs_inc_paths } => {
+            if job.pure_embeds is .None { (Set.new(), bs_inc_paths) } else { (pure_embeds, bs_inc_paths) }
+        }
+        .Modules { bs_inc_paths } => (Set.new(), bs_inc_paths)
+        .Absent { mods_enabled } => {
+            if !std.os.windows() && np_roots_have_backslash(np_search_roots(job.src, plan.include_dirs, job.flags)) {
+                return .None
+            }
+            match job.pure_embeds {
+                .None => (Set.new(), [])
+                .Some(saved_pure) => {
+                    if mods_enabled {
+                        (Set.new(), [])
+                    } else {
+                        let fallback = Set.with_capacity<str>(saved_pure.len())
+                        for p in saved_pure { let _ = fallback.insert(p.clone()) }
+                        (fallback, [])
+                    }
+                }
+            }
+        }
+        .Failed { mods_enabled } => {
+            if (job.pure_embeds is .Some(_) && !mods_enabled)
+                || (!std.os.windows() && np_roots_have_backslash(np_search_roots(job.src, plan.include_dirs, job.flags))) {
+                return .None
+            }
+            (Set.new(), [])
+        }
+    }
+    let added = NativeDeps.merge_bs_inc(mut deps, bs_inc_paths)
+    let dep_modified = np_append_depfile_entries(mut dep_text, added)
+    let (src, hdr) = try {
+        let src = np_disk_read_regular(mut disk, job.src)?
+        let (hdr, _) = np_headers_digest(mut disk, mut memo, deps.paths, deps.dotdots, job.date_time, pure_embeds)?
+        (src, hdr)
+    } catch {
+        NotFound { .. } => return .None
+        blood.drive_core.IoFailed { .. } => return .None
+    }
+    let key = native_job_key(plan.cc, plan.target_flag, job.flags, plan.include_dirs, np_env_inc(), job.src, np_c_driver_id(plan, disk), src.view_of(), hdr)
+    if !key.eq(job.key) { return .None }
+    if dep_modified { .Some(.Modified(dep_text)) } else { .Some(.Unmodified(dep_text)) }
+}
+
+/// The digest of `watched_dirs`' listings in `memo`, in order; `None` if one was not listed.
+priv fn np_hash_watched_dirs_snapshot(watched_dirs: Vec<str>, memo: view NativeProbeMemo) -> Option<blood.Hash> {
+    let hasher = std.hash.Blake3.derive_key("b2.native.proof-dirs.v1")
+    for d in watched_dirs {
+        let .Some(names_opt) = memo.dirs.get_view(d) else { return .None }
+        let .Some(names) = names_opt else { return .None }
+        np_hash_field(mut hasher, d)
+        np_hash_field(mut hasher, "${names.len()}")
+        for name in names { np_hash_field(mut hasher, name) }
+    }
+    .Some(blood.hash_from_bytes(hasher.finish()))
+}
+
+/// Whether `watched_dirs` still list exactly what `want` digested.
+fn np_verify_watched_dirs_digest(watched_dirs: Vec<str>, want: blood.Hash) -> bool needs { std.os.Libc } {
+    match np_dirs_guard(watched_dirs, mut NativeProbeMemo.new()) {
+        .Some(got) => got.eq(want)
+        .None => false
+    }
+}
+
+/// What `native_jobs_with_proof_snapshot` is for: an emit (a failed probe compiles fresh), strict
+/// stats (a failed probe fails), or a proof (strict, and the snapshot captured).
+@derive(Copy)
+priv enum NativeJobsMode {
+    EmitBuild
+    StrictStats
+    ProofSnapshot
+}

@@ -1,0 +1,472 @@
+/// Layer 7 — CLI entrypoint & `apps/bsh`-compatible `exec_raw_args` contract.
+namespace bawk2;
+
+pub const VERSION_TRIPLE: str = "0.2.0";
+pub const VERSION: str = "bawk ${VERSION_TRIPLE}";
+priv const CLI_HELP: str = "usage: bawk [-F fs] [-v var=value] [-f progfile | -e prog | 'prog'] [--posix] [-safe] [--version] [file ...]\n";
+
+priv enum CliPreOp {
+    SetFs { val: std.bytes.Bytes },
+    SetVar { name: std.bytes.Bytes, val: std.bytes.Bytes },
+}
+
+priv enum CliProgPart {
+    File { path: std.path.OsPath },
+    Inline { code: std.bytes.Bytes },
+}
+
+priv struct CliProgSpan {
+    pub name: str,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+priv enum CliParsed {
+    Help,
+    Version,
+    Run {
+        pre_ops: Vec<CliPreOp>,
+        prog_parts: Vec<CliProgPart>,
+        operands: Vec<std.bytes.Bytes>,
+        posix_mode: bool,
+        safe_mode: bool,
+    },
+}
+
+priv fn cli_bytes_copy(src: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len)
+    if src.len > 0 { b.push_bytes(src) }
+    b
+}
+
+priv fn cli_random_sip_key() -> Option<std.crypto.SipKey> needs { std.sys.Random, std.sys.Stdio } {
+    try {
+        .Some(std.crypto.SipKey.random()?)
+    } catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("bawk: failed to read OS entropy (errno $code)")
+            .None
+        },
+    }
+}
+
+priv fn cli_eprint_err(msg: str, safe: bool) needs { std.sys.Stdio } {
+    if safe && !msg.starts_with("safe mode:") {
+        std.sys.Stdio.eprintln("bawk: safe mode: $msg")
+    } else {
+        std.sys.Stdio.eprintln("bawk: $msg")
+    }
+}
+
+priv fn cli_write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bawk: error writing standard output")
+            2u8
+        },
+    }
+}
+
+priv fn cli_count_newlines(bytes: [u8]) -> u32 {
+    let cnt: u32 = 0u32
+    let at: u64 = 0
+    while at < bytes.len {
+        let hit: u64 = std.bytes.find_byte(bytes, at, bytes.len, '\n')
+        if hit >= bytes.len { break }
+        cnt += 1u32
+        at = hit + 1
+    }
+    cnt
+}
+
+priv fn cli_parse_args(raw_args: Vec<std.bytes.Bytes>, env_posix: bool) -> CliParsed fails { CliFault } {
+    if raw_args.len() == 0 {
+        fail CliFault { msg: "missing program" }
+    }
+    let pre_raw: Vec<CliPreOp> = []
+    let prog_parts: Vec<CliProgPart> = []
+    let pos_args: Vec<std.bytes.Bytes> = []
+    let posix_mode: bool = env_posix
+    let safe_mode: bool = false
+    let end_opts: bool = false
+    let i: u64 = 0
+
+    while i < raw_args.len() {
+        let arg: [u8] = raw_args[i].view_of()
+        if end_opts || arg.len <= 1 || arg[0] != '-' {
+            pos_args.push(cli_bytes_copy(arg))
+            end_opts = true
+            i += 1
+            continue
+        }
+        if std.bytes.eq(arg, "--") {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if std.bytes.eq(arg, "-h") || std.bytes.eq(arg, "--help") {
+            return CliParsed.Help
+        }
+        if std.bytes.eq(arg, "-V") || std.bytes.eq(arg, "--version") || std.bytes.eq(arg, "-version") {
+            return CliParsed.Version
+        }
+        if std.bytes.eq(arg, "--posix") {
+            posix_mode = true
+            i += 1
+            continue
+        }
+        if std.bytes.eq(arg, "-safe") || std.bytes.eq(arg, "--safe") || std.bytes.eq(arg, "--sandbox") {
+            safe_mode = true
+            i += 1
+            continue
+        }
+        let flag_ch: u8 = arg[1]
+        if flag_ch == 'F' {
+            let val: std.bytes.Bytes = if arg.len > 2 {
+                cli_bytes_copy(arg[2..arg.len])
+            } else {
+                i += 1
+                if i >= raw_args.len() { fail CliFault { msg: "no field separator" } }
+                cli_bytes_copy(raw_args[i].view_of())
+            }
+            pre_raw.push(CliPreOp.SetFs { val: move val })
+            i += 1
+            continue
+        }
+        if flag_ch == 'v' {
+            let spec: std.bytes.Bytes = if arg.len > 2 {
+                cli_bytes_copy(arg[2..arg.len])
+            } else {
+                i += 1
+                if i >= raw_args.len() { fail CliFault { msg: "no variable argument to -v" } }
+                cli_bytes_copy(raw_args[i].view_of())
+            }
+            let sv: [u8] = spec.view_of()
+            let eq: u64 = std.bytes.find_byte(sv, 0, sv.len, '=')
+            if eq == 0 || eq >= sv.len || !is_valid_awk_varname(sv[0..eq]) {
+                let shown: str = std.path.OsPath.from_bytes(sv).display_safe()
+                fail CliFault { msg: "invalid -v option argument: $shown" }
+            }
+            pre_raw.push(CliPreOp.SetVar {
+                name: cli_bytes_copy(sv[0..eq]),
+                val: cli_bytes_copy(sv[(eq + 1)..sv.len]),
+            })
+            i += 1
+            continue
+        }
+        if flag_ch == 'f' {
+            let pbytes: std.bytes.Bytes = if arg.len > 2 {
+                cli_bytes_copy(arg[2..arg.len])
+            } else {
+                i += 1
+                if i >= raw_args.len() { fail CliFault { msg: "no program filename" } }
+                cli_bytes_copy(raw_args[i].view_of())
+            }
+            prog_parts.push(CliProgPart.File { path: std.path.OsPath.from_bytes(pbytes.view_of()) })
+            i += 1
+            continue
+        }
+        if flag_ch == 'e' {
+            let ebytes: std.bytes.Bytes = if arg.len > 2 {
+                cli_bytes_copy(arg[2..arg.len])
+            } else {
+                i += 1
+                if i >= raw_args.len() { fail CliFault { msg: "no program text after -e" } }
+                cli_bytes_copy(raw_args[i].view_of())
+            }
+            prog_parts.push(CliProgPart.Inline { code: move ebytes })
+            i += 1
+            continue
+        }
+        let bad: str = std.path.OsPath.from_bytes(arg).display_safe()
+        fail CliFault { msg: "unknown option $bad" }
+    }
+
+    let pre_ops: Vec<CliPreOp> = Vec.with_capacity(pre_raw.len())
+    for op in move pre_raw {
+        match move op {
+            .SetFs { val: raw_fs } => {
+                if !posix_mode && std.bytes.eq(raw_fs.view_of(), "t") {
+                    let tb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1)
+                    tb.push_byte('\t')
+                    pre_ops.push(CliPreOp.SetFs { val: move tb })
+                } else {
+                    pre_ops.push(CliPreOp.SetFs { val: unescape_awk_bytes(raw_fs.view_of(), true) })
+                }
+            },
+            .SetVar { name, val } => {
+                pre_ops.push(CliPreOp.SetVar { name: move name, val: move val })
+            },
+        }
+    }
+
+    if prog_parts.len() == 0 {
+        if pos_args.len() == 0 {
+            fail CliFault { msg: "missing program" }
+        }
+        prog_parts.push(CliProgPart.Inline { code: cli_bytes_copy(pos_args[0].view_of()) })
+        let rem: Vec<std.bytes.Bytes> = Vec.with_capacity(pos_args.len() - 1)
+        for k in 1..pos_args.len() {
+            rem.push(cli_bytes_copy(pos_args[k].view_of()))
+        }
+        return CliParsed.Run {
+            pre_ops: move pre_ops,
+            prog_parts: move prog_parts,
+            operands: move rem,
+            posix_mode,
+            safe_mode,
+        }
+    }
+    CliParsed.Run {
+        pre_ops: move pre_ops,
+        prog_parts: move prog_parts,
+        operands: move pos_args,
+        posix_mode,
+        safe_mode,
+    }
+}
+
+priv fn cli_format_line_loc(spans: Vec<CliProgSpan>, line: u32) -> str {
+    if spans.len() > 0 {
+        let last: CliProgSpan = spans[spans.len() - 1]
+        let fname: str = last.name.clone()
+        let local_line: u32 = if line >= last.start_line {
+            (line - last.start_line) + 1u32
+        } else {
+            line
+        }
+        for i in 0..spans.len() {
+            if line >= spans[i].start_line && line < spans[i].end_line {
+                fname = spans[i].name.clone()
+                local_line = (line - spans[i].start_line) + 1u32
+                break
+            }
+        }
+        return "at source line $local_line source file $fname"
+    }
+    "at source line $line"
+}
+
+/// Primary seeded entrypoint called by `main()` with `std.crypto.SipKey.random()`.
+pub fn exec_raw_args_seeded(
+    prog_name: [u8],
+    raw_args: Vec<std.bytes.Bytes>,
+    key: std.crypto.SipKey,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    exec_raw_args_mode(prog_name, raw_args, key, false)
+}
+
+/// Runs `bawk` with safe-mode execution enforced regardless of caller flags and a caller-supplied
+/// `SipKey` (for sandboxed or freestanding hosts such as `bsh` that cannot import
+/// `std.sys.Random`), while still reading `-f` program files through the caller's `std.sys.Fs`
+/// layer (for hosts that confine `Fs` to a VFS). An explicit `-safe`, `--safe`, or `--sandbox`
+/// flag in `raw_args` still rejects `-f` program files (except `-` and, outside `--posix`,
+/// `/dev/stdin`, which read from stdin rather than opening a file).
+pub fn exec_raw_args_sandboxed(
+    prog_name: [u8],
+    raw_args: Vec<std.bytes.Bytes>,
+    key: std.crypto.SipKey,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    exec_raw_args_mode(prog_name, raw_args, key, true)
+}
+
+priv fn exec_raw_args_mode(
+    prog_name: [u8],
+    raw_args: Vec<std.bytes.Bytes>,
+    key: std.crypto.SipKey,
+    force_safe: bool,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let env_posix: bool = std.sys.Env.var("POSIXLY_CORRECT") is .Some(_)
+    let parsed: CliParsed = try {
+        cli_parse_args(raw_args, env_posix)?
+    } catch {
+        CliFault { msg } => {
+            std.sys.Stdio.eprintln("bawk: $msg")
+            return 2u8
+        },
+    }
+    match move parsed {
+        .Help => cli_write_stdout(CLI_HELP),
+        .Version => cli_write_stdout("$VERSION\n"),
+        .Run { pre_ops, prog_parts, operands, posix_mode, safe_mode } => {
+            let effective_safe: bool = safe_mode || force_safe
+            let src_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+            let spans: Vec<CliProgSpan> = []
+            let cur_line: u32 = 1u32
+            let track_spans: bool = prog_parts.len() > 1 || (prog_parts.len() == 1 && (prog_parts[0] is CliProgPart.File { .. }))
+            for i in 0..prog_parts.len() {
+                let before_len: u64 = src_bytes.len()
+                let label: str = match prog_parts[i] {
+                    .Inline { code } => {
+                        if !code.is_empty() { src_bytes.push_bytes(code.view_of()) }
+                        "<command-line>"
+                    },
+                    .File { path } => {
+                        let shown: str = path.display_safe()
+                        if path.is_dash() || (!posix_mode && path.eq_bytes("/dev/stdin")) {
+                            let stdin_b: std.bytes.Bytes = try {
+                                std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+                            } catch {
+                                std.sys.IoError { .. } => {
+                                    std.sys.Stdio.eprintln("bawk: can't open file $shown")
+                                    return 2u8
+                                },
+                            }
+                            if !stdin_b.is_empty() { src_bytes.push_bytes(stdin_b.view_of()) }
+                        } else if safe_mode {
+                            std.sys.Stdio.eprintln("bawk: safe mode: -f $shown is disabled")
+                            return 2u8
+                        } else {
+                            try {
+                                std.sys.Fs.read_into_os(path, mut src_bytes)?
+                            } catch {
+                                std.sys.IoError { .. } => {
+                                    std.sys.Stdio.eprintln("bawk: can't open file $shown")
+                                    return 2u8
+                                },
+                            }
+                        }
+                        shown
+                    },
+                }
+                if track_spans {
+                    let nls: u32 = cli_count_newlines(src_bytes.view_range(before_len, src_bytes.len()))
+                    if i + 1 < prog_parts.len() { src_bytes.push_byte('\n') }
+                    let end_line: u32 = cur_line + nls + 1u32
+                    spans.push(CliProgSpan { name: label, start_line: cur_line, end_line })
+                    cur_line = end_line
+                }
+            }
+
+            let enc: Encoding = detect_encoding(posix_mode)
+            let ast: ProgramAst = try {
+                parse_program_safe(move src_bytes, posix_mode, enc, effective_safe)?
+            } catch {
+                ParseError { line, msg, safe } => {
+                    if safe {
+                        cli_eprint_err(msg, true)
+                    } else if line > 0u32 {
+                        let loc: str = cli_format_line_loc(spans, line)
+                        std.sys.Stdio.eprintln("bawk: syntax error $loc: $msg")
+                    } else {
+                        std.sys.Stdio.eprintln("bawk: syntax error: $msg")
+                    }
+                    return 2u8
+                },
+            }
+
+            let cli_vars: Vec<str> = []
+            for i in 0..pre_ops.len() {
+                if pre_ops[i] is .SetVar { name, .. } {
+                    cli_vars.push(std.text.from_utf8_lossy(name.view_of()))
+                }
+            }
+            for i in 0..operands.len() {
+                let opb: [u8] = operands[i].view_of()
+                let eq: u64 = std.bytes.find_byte(opb, 0, opb.len, '=')
+                if eq > 0 && eq < opb.len && is_valid_awk_varname(opb[0..eq]) {
+                    cli_vars.push(std.text.from_utf8_lossy(opb[0..eq]))
+                }
+            }
+
+            let re_cache: RegexCache = RegexCache.new()
+            let compiled: CompiledProg = try {
+                compile_and_optimize(move ast, mut re_cache, CompileOpts { safe_mode: effective_safe, posix_mode, enc, cli_vars: move cli_vars })?
+            } catch {
+                CompileError { line, msg, safe } => {
+                    if safe {
+                        cli_eprint_err(msg, true)
+                    } else if line > 0u32 {
+                        let loc: str = cli_format_line_loc(spans, line)
+                        std.sys.Stdio.eprintln("bawk: $msg $loc")
+                    } else {
+                        std.sys.Stdio.eprintln("bawk: $msg")
+                    }
+                    return 2u8
+                },
+            }
+
+            let vm: Vm = Vm.new(move compiled, move re_cache, enc, posix_mode, effective_safe, key)
+            let res: Result<u8, RuntimeError> = try {
+                vm.init_cli_args(prog_name, move operands)?
+                for i in 0..pre_ops.len() {
+                    match pre_ops[i] {
+                        .SetFs { val } => vm.set_fs(val.view_of()),
+                        .SetVar { name, val } => vm.assign_named_var(name.view_of(), val.view_of())?,
+                    }
+                }
+                .Ok(vm.run()?)
+            } catch {
+                e => .Err(e),
+            }
+            vm.close()
+            match res {
+                .Ok(code) => code,
+                .Err(RuntimeError { msg, safe }) => {
+                    cli_eprint_err(msg, safe)
+                    2u8
+                },
+            }
+        },
+    }
+}
+
+/// Runs `bawk` with a fresh `SipKey` drawn from `std.sys.Random` (fails closed with exit 2 if
+/// entropy cannot be read).
+pub fn exec_raw_args(prog_name: [u8], raw_args: Vec<std.bytes.Bytes>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    match cli_random_sip_key() {
+        .Some(key) => exec_raw_args_seeded(prog_name, raw_args, key),
+        .None => 2u8,
+    }
+}
+
+pub fn program_argv0() -> std.bytes.Bytes needs { std.sys.Env } {
+    match std.os.argv0_bytes() {
+        .Some(value) => value,
+        .None => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+            b.push_str("bawk")
+            b
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        match cli_random_sip_key() {
+            .Some(key) => {
+                let argv0: std.bytes.Bytes = program_argv0()
+                exec_raw_args_seeded(argv0.view_of(), std.os.args_bytes(), key)
+            },
+            .None => 2u8,
+        }
+    }
+}

@@ -1,0 +1,941 @@
+/// Shared store-open, frozen-drift, and capability-gated slot-publishing helpers for admission.
+///
+/// Lives in `namespace blood.drive;` so it can call driver-internal store and checkout helpers
+/// while demanding sealed tokens minted exclusively by `blood.drive.admit.AdmitPolicy`.
+namespace blood.drive;
+
+const FROZEN_DRIFT_MESSAGE: str = "--read-only-store checkout differs from the accepted head"
+const FROZEN_MISSING_HEAD_MESSAGE: str = "--read-only-store needs an accepted head; run `blood check` first"
+
+/// Whether `admit_open_store` requires a pre-existing `HEAD` when opening writable.
+/// Frozen opens always require `HEAD` regardless of this choice.
+@derive(Copy, Eq)
+enum StoreHeadMode {
+    RequireExisting,
+    CreateIfMissing,
+}
+
+priv const STALE_BACKING_MESSAGE: str =
+    "this store is pinned to another or unavailable std-store; run `blood check` to refresh it"
+
+/// Reason a K2 store could not be opened for admission.
+enum AdmitOpenError {
+    MissingHead,
+    OpenFailed { message: str },
+    WrongBranch,
+    StaleBacking,
+    Superseded,
+}
+
+/// How an unfrozen `admit_open_store` / `admit_open_store_at` handles a store whose
+/// digest-only `backing.seal` is unavailable for the caller's `StdBacking`.
+/// Frozen opens always refuse with [[AdmitOpenError.StaleBacking]].
+@derive(Copy, Eq)
+priv enum StaleBackingPolicy {
+    /// Caller runs [[admit_reset_stale_backing]] (when allowed) and then
+    /// [[admit_require_backing_ready]] itself.
+    Defer,
+    /// Fail closed immediately with [[AdmitOpenError.StaleBacking]].
+    Refuse,
+    /// Reset a valid unavailable `backing.seal` to a fresh generation-0 incarnation
+    /// under incremental policy, then re-check readiness (refusing if still unavailable).
+    Reset(Option<blood_core.ContentDigest>),
+}
+
+/// Whether `$store_dir/HEAD` is present. Both `NotFound` and `NotDir` map to `.Ok(false)`
+/// (matching `std.os.exists`) and surface as `AdmitOpenError.MissingHead`; other I/O errors
+/// propagate as `AdmitOpenError.OpenFailed` instead of being masked as missing.
+fn admit_has_head(store_dir: str) -> Result<bool, AdmitOpenError> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.exists("$store_dir/HEAD")?)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound | .NotDir {
+                .Ok(false)
+            } else {
+                .Err(.OpenFailed { message: blood.drive_core.io_error_text(std.sys.io(kind, path), "$store_dir/HEAD") })
+            }
+        }
+    }
+}
+
+/// Owned copy of an `AdmitOpenError`, so a matched view can outlive its result.
+fn admit_open_error_owned(err: AdmitOpenError) -> AdmitOpenError {
+    match err {
+        .OpenFailed { message } => .OpenFailed { message: message.clone() }
+        .WrongBranch => .WrongBranch
+        .MissingHead => .MissingHead
+        .StaleBacking => .StaleBacking
+        .Superseded => .Superseded
+    }
+}
+
+/// Human-readable text for an `AdmitOpenError` at `store_dir`.
+fn admit_open_error_text(err: AdmitOpenError, store_dir: str) -> str {
+    match err {
+        .OpenFailed { message } => message.clone()
+        .WrongBranch => "this store belongs to another branch"
+        .MissingHead => "$store_dir/HEAD: ${std.sys.IoKind.NotFound.message()}"
+        .StaleBacking => STALE_BACKING_MESSAGE
+        .Superseded => SUPERSEDED_MSG
+    }
+}
+
+/// Verify that `owner`'s backing pin is ready for its caller-supplied `StdBacking`,
+/// mapping an unresolvable `backing.seal` to [[AdmitOpenError.StaleBacking]] and a
+/// concurrent `HEAD` rotation to [[AdmitOpenError.Superseded]].
+priv fn admit_require_backing_ready(
+    owner: blood.store_v2.Session,
+) -> Result<(), AdmitOpenError> needs { std.sys.Fs } {
+    try {
+        match owner.backing_status()? {
+            .Ready => .Ok(())
+            .Unavailable => .Err(.StaleBacking)
+        }
+    } catch {
+        blood.store_v2.DiskFault.Superseded => .Err(.Superseded)
+        std.sys.IoError { kind, path } => {
+            let dir = owner.dir()
+            let message = blood.drive_core.io_error_text(std.sys.io(kind, path), dir)
+            .Err(.OpenFailed { message })
+        }
+        fault => .Err(.OpenFailed { message: "store backing check failed: $fault" })
+    }
+}
+
+/// Apply `stale` to an unfrozen `owner`, returning `true` when the store was reset or
+/// reopened (so resident callers drop retained caches).
+priv fn admit_apply_stale_policy(
+    policy: blood.drive.admit.AdmitPolicy,
+    mut owner: blood.store_v2.Session,
+    writer: u64,
+    branch: str,
+    owner_label: str,
+    stale: StaleBackingPolicy,
+) -> Result<bool, AdmitOpenError> needs { std.sys.Fs, std.sys.Process } {
+    match stale {
+        .Defer => .Ok(false)
+        .Refuse => {
+            if admit_require_backing_ready(owner) is .Err(err) {
+                return .Err(admit_open_error_owned(err))
+            }
+            .Ok(false)
+        }
+        .Reset(upstream) => match admit_require_backing_ready(owner) {
+            .Ok(()) => .Ok(false)
+            .Err(err) if err is .StaleBacking | .Superseded => {
+                if !policy.is_incremental() { return .Err(admit_open_error_owned(err)) }
+                let res = admit_reset_stale_backing_loop(
+                    mut owner, upstream, writer, branch, owner_label,
+                    blood.query.SyncPolicy.LocalDev,
+                )
+                if admit_require_backing_ready(owner) is .Err(after) {
+                    return .Err(admit_open_error_owned(after))
+                }
+                .Ok(res is .Changed || res is .Uncertain)
+            }
+            .Err(err) => .Err(admit_open_error_owned(err))
+        }
+    }
+}
+
+/// Open an existing store read-only and verify its branch scope and backing readiness without
+/// creating anything. Keeps `std.sys.Process` out of read-only callers such as
+/// `k2_read_prepare_frozen`; `backing` drives any `BackingVerify.Audit` inside `recover_tip`.
+fn admit_open_frozen(
+    store_dir: str,
+    writer: u64,
+    branch: str,
+    backing: blood.store_v2.StdBacking,
+) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.sys.Fs } {
+    match move admit_has_head(store_dir) {
+        .Ok(true) => ()
+        .Ok(false) => return .Err(.MissingHead)
+        .Err(err) => return .Err(admit_open_error_owned(err))
+    }
+    let owner = match qv2_open(store_dir, backing) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    if owner.owner().scope != blood.store_v2.branch_scope(writer, branch) {
+        return .Err(.WrongBranch)
+    }
+    if admit_require_backing_ready(owner) is .Err(err) {
+        return .Err(admit_open_error_owned(err))
+    }
+    .Ok(owner)
+}
+
+/// Open a store according to `policy` without taking `Disk` or creating a parent
+/// `create_dir` (unlike `admit_open_store`; writable `.CreateIfMissing` opens still initialize
+/// an absent store via `qv2_open_writer`): frozen admissions delegate to `admit_open_frozen`;
+/// writable admissions optionally require an existing `HEAD`, open the store, check branch
+/// scope, stamp `owner_label`, and enforce `stale` on any unavailable `backing.seal`.
+priv fn admit_open_store_at(
+    policy: blood.drive.admit.AdmitPolicy,
+    store_dir: str,
+    writer: u64,
+    branch: str,
+    head: StoreHeadMode,
+    owner_label: str,
+    backing: blood.store_v2.StdBacking,
+    stale: StaleBackingPolicy = .Refuse,
+) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.sys.Fs, std.sys.Process } {
+    if policy.is_frozen() {
+        return admit_open_frozen(store_dir, writer, branch, backing)
+    }
+    let has_head = match move admit_has_head(store_dir) {
+        .Ok(v) => v
+        .Err(err) => return .Err(admit_open_error_owned(err))
+    }
+    if !has_head && head is .RequireExisting { return .Err(.MissingHead) }
+    let owner = if has_head {
+        match qv2_open(store_dir, backing) {
+            .Ok(value) => value
+            .Err(err) => return .Err(err)
+        }
+    } else {
+        match qv2_open_writer(store_dir, writer, branch, backing) {
+            .Ok(value) => value
+            .Err(message) => return .Err(.OpenFailed { message })
+        }
+    }
+    if owner.owner().scope != blood.store_v2.branch_scope(writer, branch) {
+        return .Err(.WrongBranch)
+    }
+    owner.set_owner_label(owner_label)
+    let applied = admit_apply_stale_policy(policy, mut owner, writer, branch, owner_label, stale)
+    if applied is .Err(err) {
+        return .Err(admit_open_error_owned(err))
+    }
+    .Ok(move owner)
+}
+
+/// Open a store according to `policy`: frozen admissions delegate to `admit_open_frozen`
+/// without creating directories, initializing a store, or stamping `owner_label`; writable
+/// admissions optionally require an existing `HEAD`, create `create_dir` when given, and
+/// delegate to `admit_open_store_at` (with `backing` and `stale`).
+priv fn admit_open_store(
+    mut disk: blood.drive_core.Disk,
+    policy: blood.drive.admit.AdmitPolicy,
+    create_dir: Option<str>,
+    store_dir: str,
+    writer: u64,
+    branch: str,
+    head: StoreHeadMode,
+    owner_label: str,
+    backing: blood.store_v2.StdBacking,
+    stale: StaleBackingPolicy = .Refuse,
+) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if policy.is_frozen() {
+        return admit_open_frozen(store_dir, writer, branch, backing)
+    }
+    let mode = head
+    if create_dir is .Some(dir) {
+        if head is .RequireExisting {
+            match move admit_has_head(store_dir) {
+                .Ok(true) => ()
+                .Ok(false) => return .Err(.MissingHead)
+                .Err(err) => return .Err(admit_open_error_owned(err))
+            }
+        }
+        if disk.is_system() {
+            try { blood.drive_core.fs_make_store_dir_checked(dir)? } catch {
+                err => return .Err(.OpenFailed { message: blood.drive_core.io_error_text(err, dir) })
+            }
+        } else {
+            try { blood.drive_core.disk_make_dir_all(mut disk, dir)? } catch {
+                blood.drive_core.IoFailed { path, code } => return .Err(.OpenFailed { message: blood.drive_core.io_code_text(if path != "" { path } else { dir }, code) })
+            }
+        }
+        if head is .RequireExisting { mode = .CreateIfMissing }
+    }
+    admit_open_store_at(policy, store_dir, writer, branch, mode, owner_label, backing, stale)
+}
+
+/// Outcome of [[admit_reset_stale_backing]]. `Uncertain` means `HEAD` moved on
+/// disk during a failed reset and could not be synced and reopened, or could
+/// not be probed after the failure, so callers must not treat a later disk
+/// head as an external advance.
+@derive(Copy, Eq)
+priv enum AdmitBackingReset {
+    Unchanged,
+    Changed,
+    Uncertain,
+}
+
+/// Whether a test checkout admission may reset a stale `backing` store (set to
+/// `.Skip` on superseded retry attempts to avoid ping-ponging against a
+/// concurrent competing toolchain).
+@derive(Copy, Eq)
+priv enum BackingResetPolicy {
+    Allow,
+    Skip,
+}
+
+/// Reopen `dir` when it still matches `(writer, branch)` and restamp `owner_label`.
+priv fn admit_reopen_matching(
+    dir: str,
+    writer: u64,
+    branch: str,
+    owner_label: str,
+    backing: blood.store_v2.StdBacking,
+) -> Option<blood.store_v2.Session> needs { std.sys.Fs } {
+    let .Ok(reopened) = qv2_open(dir, backing) else { return .None }
+    if reopened.owner().scope != blood.store_v2.branch_scope(writer, branch) {
+        return .None
+    }
+    reopened.set_owner_label(owner_label)
+    .Some(move reopened)
+}
+
+/// True when environment overrides do not suppress stale-backing resets
+/// (`BLOOD_STD_SNAPSHOT=0`, `BLOOD_VERIFY=1|full`, and `BLOOD_QUERY_V2_COLD=1`
+/// preserve an existing pin).
+priv fn admit_reset_env_allows() -> bool needs { std.os.Libc } {
+    let snap = blood.drive_core.env_text("BLOOD_STD_SNAPSHOT")
+    !blood.drive_core.env_value_disabled(snap)
+        && !query_std_verify_full()
+        && !blood.drive_core.env_is_one("BLOOD_QUERY_V2_COLD")
+}
+
+/// Select the [[StaleBackingPolicy]] for an unfrozen ephemeral command opening
+/// `db` for `root`: resets an unavailable `backing.seal` only when reset env
+/// overrides are off and `root` matches the store's recorded checkout root.
+priv fn admit_stale_policy(
+    mut disk: blood.drive_core.Disk,
+    db: str,
+    branch: str,
+    root: str,
+    upstream: Option<blood_core.ContentDigest>,
+) -> StaleBackingPolicy needs { std.os.Libc } {
+    if !admit_reset_env_allows() || !qv2_root_matches_recorded(mut disk, db, branch, root) {
+        return .Refuse
+    }
+    .Reset(upstream)
+}
+
+/// Reset a writable incremental checkout store back to generation 0 when its
+/// pinned `$dir/backing` or `$dir/backing.seal` is stale for `upstream`
+/// (including `upstream == .None` for a `backing.seal` store, e.g.
+/// `BLOOD_STD_STORE=0` or a local `std/`; private `$dir/backing` stays kept).
+/// Leaves frozen, cold, unbacked, snapshot-disabled, verify, and corrupt pins
+/// untouched; callers then enforce [[admit_require_backing_ready]]. Retries once
+/// only when a concurrent writer compacted the exact same fence; when the fence
+/// moved (e.g. a competing toolchain won), adopts the reopened store without
+/// resetting it back to avoid ping-ponging.
+priv fn admit_reset_stale_backing(
+    _cap: blood.drive.admit.StoreCap,
+    policy: blood.drive.admit.AdmitPolicy,
+    mut owner: blood.store_v2.Session,
+    upstream: Option<blood_core.ContentDigest>,
+    writer: u64,
+    branch: str,
+    owner_label: str,
+    sync: blood.query.SyncPolicy,
+) -> AdmitBackingReset needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if !policy.is_incremental() || !admit_reset_env_allows() { return .Unchanged }
+    admit_reset_stale_backing_loop(mut owner, upstream, writer, branch, owner_label, sync)
+}
+
+priv fn admit_reset_stale_backing_loop(
+    mut owner: blood.store_v2.Session,
+    upstream: Option<blood_core.ContentDigest>,
+    writer: u64,
+    branch: str,
+    owner_label: str,
+    sync: blood.query.SyncPolicy,
+) -> AdmitBackingReset needs { std.sys.Fs, std.sys.Process } {
+    if owner.owner().generation.value == 0 { return .Unchanged }
+    let want_seal = upstream ?? blood_core.ContentDigest.zero()
+    let dir = owner.dir()
+    let backing = blood.store_v2.StdBacking.new(owner.std_backing_dir())
+    let start_anchor = owner.anchor()
+    for attempt in 0..2 {
+        let cuts = blood.store_v2.Cuts { mode: sync.mode() }
+        let outcome: Option<blood.store_v2.Session.BackingReset> = try {
+            .Some(owner.reset_stale_backing(want_seal, writer, branch, mut cuts)?)
+        } catch {
+            blood.store_v2.DiskFault.Corrupt | blood.store_v2.DiskFault.Superseded
+            | blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit
+            | blood.store_v2.DiskFault.Unavailable => .None
+            std.sys.IoError { .. } => .None
+        }
+        match outcome {
+            .Some(.Kept) => return if attempt == 0 { .Unchanged } else { .Changed }
+            .Some(.Reset) => return .Changed
+            .Some(.Superseded) => {
+                let .Some(reopened) = admit_reopen_matching(
+                    dir, writer, branch, owner_label, backing,
+                )
+                    else { return if attempt == 0 { .Unchanged } else { .Changed } }
+                let pure_compact = reopened.is_compaction_of(start_anchor)
+                owner = move reopened
+                if !pure_compact { return .Changed }
+            }
+            .None => {
+                let current_opt: Option<bool> = try {
+                    .Some(owner.anchor_current_on_disk()?)
+                } catch {
+                    blood.store_v2.DiskFault.Corrupt | blood.store_v2.DiskFault.Superseded
+                    | blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit
+                    | blood.store_v2.DiskFault.Unavailable => .None
+                    std.sys.IoError { .. } => .None
+                }
+                let .Some(current) = current_opt else { return .Uncertain }
+                if !current {
+                    // Settle any unsynced HEAD rename before adopting the new
+                    // head so a later publish cannot drop the old backing first.
+                    let synced = (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))).is_ok()
+                    if synced {
+                        if admit_reopen_matching(dir, writer, branch, owner_label, backing)
+                            is .Some(reopened)
+                        {
+                            owner = move reopened
+                            return .Changed
+                        }
+                    }
+                    return .Uncertain
+                }
+                return if attempt == 0 { .Unchanged } else { .Changed }
+            }
+        }
+    }
+    .Changed
+}
+
+/// Whether a frozen admission observed checkout drift relative to the accepted head.
+fn admit_reject_frozen_drift(
+    policy: blood.drive.admit.AdmitPolicy,
+    records: u64,
+    db: str,
+    owner: blood.store_v2.Session,
+    lib: QueryStd,
+    capture: QueryCapture,
+    program: blood.drive_core.PkgProgram,
+    request: blood.query.QueryRequest,
+    cmd: Command,
+    root: str,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    policy.is_frozen() && (records != 0 || qv2_frozen_checkout_differs(db, owner, lib, capture, program, request, cmd, root))
+}
+
+/// Record the checkout root for `(db, branch)` under `StoreCap`.
+fn admit_remember_root(_cap: blood.drive.admit.StoreCap, mut disk: blood.drive_core.Disk, db: str, branch: str, root: str) needs { std.os.Libc } {
+    k2_remember_root(mut disk, db, branch, root)
+}
+
+/// Persist `sources.stat` under `WriteCap`.
+fn admit_save_stats(_cap: blood.drive.admit.WriteCap, mut disk: blood.drive_core.Disk, path: str, key: Option<blood.Hash>, stats: StatCacheV3) needs { std.os.Libc } {
+    stat_v3_save(mut disk, path, key, stats)
+}
+
+/// Durably write `k2-staged-checkout` and advance the store head inside one `StoreCommit` span
+/// so `RunProfile` never double-counts commit time. Returns `(error, commit_ns)`.
+fn admit_commit_staged_checkout(
+    _cap: blood.drive.admit.StoreCap,
+    db: str,
+    mut owner: blood.store_v2.Session,
+    pin: blood.query.CacheStamp,
+    staged_digest: blood_core.ContentDigest,
+    seal_backing: Option<blood_core.ContentDigest>,
+    sync: blood.query.SyncPolicy,
+    mut prof: blood.drive_core.RunProfile,
+    mut phase: blood.drive_core.ProfileSpan,
+) -> (Option<str>, u64) needs { std.sys.Fs, std.sys.Process } {
+    let _ = blood.drive_core.advance_span(mut prof, mut phase, .StoreCommit)
+    let t_commit = std.rt.monotonic_ns()
+    let cuts = blood.store_v2.Cuts { mode: sync.mode() }
+    let err = publish_staged_checkout(db, mut owner, pin, staged_digest, seal_backing, mut cuts)
+    let commit_ns = if err is .None { blood.drive_core.profile_since_ns(t_commit, std.rt.monotonic_ns()) } else { 0u64 }
+    (err, commit_ns)
+}
+
+/// Whether a failed [[admit_commit_staged_checkout]] may have already moved `k2/HEAD` on disk
+/// without updating the caller's session anchor (any failure other than `Superseded`).
+priv fn admit_staged_commit_uncertain(pub_err: Option<str>) -> bool {
+    pub_err is .Some(why) && why != qv2_query_fault_text(.Source(.Superseded))
+}
+
+/// Publish an already-packed disposable staged catalog slot under `WriteCap`.
+fn admit_write_staged_catalog(
+    _cap: blood.drive.admit.WriteCap,
+    mut disk: blood.drive_core.Disk,
+    cache_root: str,
+    db: str,
+    pin: blood.query.CacheStamp,
+    request: blood.query.QueryRequest,
+    ix: CheckoutIndex,
+    move table: CatalogImage,
+    sites: ImportSites,
+    program: blood.drive_core.PkgProgram,
+    digests: Vec<blood_core.ContentDigest>,
+    changed: Set<str>,
+    lib: QueryStd,
+    stat_path: str,
+    stat_key: Option<blood.Hash>,
+    stats: StatCacheV3,
+    mut prof: blood.drive_core.RunProfile,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let lock = lock_staged_checkout(db) ?? return false
+    defer std.sys.close_quiet(move lock)
+    // Keep an unpromoted `.PendingAccept` entry for a non-staged-only head (even with the same
+    // key) unless `accepted-catalog` already points to a readable `checkout.pack` for `pin`.
+    if read_staged_catalog(cache_root) is .Some(prev) &&
+        prev.pin == pin && prev.origin is .PendingAccept &&
+        staged_only_digest(db, pin) is .None &&
+        !admit_has_accepted_pack(cache_root, pin) {
+        return false
+    }
+    qv2_publish_staged_catalog(
+        mut disk, cache_root, db, pin, request, ix, move table,
+        sites, program, digests, changed, lib, stat_path, stat_key, stats, mut prof,
+    )
+}
+
+/// Pack (when no prebuilt overlay table is supplied) and publish `staged-catalog`, isolated
+/// staged checkout/sites payloads, unpruned presentation pages, and `sources.stat` under
+/// `WriteCap` when `pin` is still the live non-zero head for `root` with no matching
+/// `BranchGreen` seal. When `save_stats_on_miss` is true and no catalog is published, persists
+/// dirty `sources.stat` instead. Returns the publish duration in nanoseconds.
+fn admit_publish_staged(
+    cap: blood.drive.admit.WriteCap,
+    mut disk: blood.drive_core.Disk,
+    db: str,
+    branch: str,
+    root: str,
+    cache_root: str,
+    mut owner: blood.store_v2.Session,
+    pin: blood.query.CacheStamp,
+    request: blood.query.QueryRequest,
+    checkout: Option<CheckoutIndex>,
+    move prebuilt: Option<CatalogImage>,
+    move target: Option<blood.query.CloseTarget>,
+    move decls: Vec<V2Decl>,
+    sites: ImportSites,
+    program: blood.drive_core.PkgProgram,
+    digests: Vec<blood_core.ContentDigest>,
+    changed: Set<str>,
+    lib: QueryStd,
+    stat_path: str,
+    stat_key: Option<blood.Hash>,
+    stats: StatCacheV3,
+    mut prof: blood.drive_core.RunProfile,
+    mut phase: blood.drive_core.ProfileSpan,
+    save_stats_on_miss: bool,
+) -> u64 needs { std.os.Libc, std.sys.Fs } {
+    if pin.fence.generation.value == 0 || owner.owner() != pin.fence ||
+        !qv2_root_matches_recorded(mut disk, db, branch, root) ||
+        qv2_read_matching_seal(cache_root, pin) is .Some(_) {
+        return 0u64
+    }
+    let published = false
+    let publish_ns = 0u64
+    if checkout is .Some(ix) {
+        let maybe_table: Option<CatalogImage> = match move prebuilt {
+            .Some(img) => .Some(move img)
+            .None => match move target {
+                .Some(target0) => {
+                    let runtime = if sites.library.catalog is .Some(c) { c.runtime.clone() }
+                        else { qv2_runtime(mut owner, decls, move target0).runtime }
+                    .Some(pack_catalog_with(sites.library, move CheckoutCatalog { declarations: move decls, runtime }))
+                }
+                .None => .None
+            }
+        }
+        if move maybe_table is .Some(table) {
+            let _ = blood.drive_core.advance_span(mut prof, mut phase, .CheckoutPublish)
+            let t_pub = std.rt.monotonic_ns()
+            published = admit_write_staged_catalog(
+                cap, mut disk, cache_root.clone(), db, pin, request, ix, move table,
+                sites, program, digests, changed, lib, stat_path.clone(), stat_key, stats, mut prof,
+            )
+            publish_ns = blood.drive_core.profile_since_ns(t_pub, std.rt.monotonic_ns())
+        }
+    }
+    if save_stats_on_miss && !published && stats.dirty {
+        qv2_mkdir(mut disk, cache_root)
+        admit_save_stats(cap, mut disk, stat_path, stat_key, stats)
+    }
+    publish_ns
+}
+
+/// Optional presentation-text payload written beside `save_checkout`.
+struct AdmitTextSave {
+    catalog_key: blood_core.ContentDigest,
+    files: Map<str, blood_core.ContentDigest>,
+    changed: Set<str>,
+}
+
+priv fn admit_ensure_cache_dir(dir: str, mut prof: blood.drive_core.RunProfile) needs { std.os.Libc, std.sys.Fs } {
+    try { blood.drive_core.fs_make_store_dir_checked(dir)? } catch {
+        err => checkout_written(mut prof, CheckoutWrite { miss: .Some("${err.path}: ${err.kind.message()}") })
+    }
+}
+
+priv fn admit_write_catalog(
+    cache_dir: str,
+    pin: Option<blood.query.CacheStamp>,
+    move catalog: Option<CatalogImage>,
+    mut prof: blood.drive_core.RunProfile,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    match move catalog {
+        .Some(table) => {
+            let t0 = qv2_sub_begin(prof)
+            let w = save_catalog(cache_dir, pin, move table)
+            qv2_sub_end(mut prof, blood.drive_core.ProfileStage.PublishCatalog, t0)
+            let ok = w.miss is .None
+            checkout_written(mut prof, w)
+            ok
+        }
+        .None => false
+    }
+}
+
+/// On-disk `k2/HEAD` probe distinguishing a missing cold head from an unreadable one.
+priv enum HeadProbe {
+    Absent,
+    At(blood_core.PublishFence),
+    Unreadable,
+}
+
+priv fn admit_probe_head(db: str) -> HeadProbe needs { std.sys.Fs } {
+    try {
+        let anchor = blood.store_v2.disk_anchor(k2_store_dir(db))?
+        .At(anchor.fence)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Absent
+        std.sys.IoError { .. } => .Unreadable
+        blood.store_v2.DiskFault.Superseded | blood.store_v2.DiskFault.Corrupt
+        | blood.store_v2.DiskFault.Unavailable | blood.store_v2.DiskFault.Interrupted
+        | blood.store_v2.DiskFault.Limit => .Unreadable
+    }
+}
+
+priv fn admit_has_accepted_pack(dir: str, pin: blood.query.CacheStamp) -> bool needs {
+    std.sys.Fs
+} {
+    accepted_catalog_key(dir, pin) is .Some(held) && catalog_bytes(dir, held) is .Some
+}
+
+priv fn admit_has_accepted_header(
+    dir: str,
+    pin: blood.query.CacheStamp,
+    key: blood_core.ContentDigest,
+    pkg_params: Option<Vec<(blood_core.InputKey, blood.PkgMeta)>>,
+) -> bool needs { std.sys.Fs } {
+    read_accepted_catalog(dir, pin) is .Some(held) && held.catalog == key &&
+        held.pkg_params == pkg_params && catalog_header_matches(dir, .Accepted, key)
+}
+
+@derive(Copy, Eq)
+priv enum PendingClock { Off, On }
+
+/// Outcome of [[admit_pending_commit_step]]. The linear `k2-staged-checkout.lock` descriptor
+/// lives in the caller's `Option<std.os.Fd>` slot; `CommitStep.After` closes it before cache
+/// install, and callers still consume the slot on exit or rollback.
+priv struct PendingCatalog {
+    priv pin: Option<blood.query.CacheStamp> = .None
+    priv written: u64 = 0
+    priv ns: u64 = 0
+}
+
+priv fn admit_close_staged_lock(move lock: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move lock {
+        .Some(fd) => std.sys.close_quiet(move fd)
+        .None => ()
+    }
+}
+
+priv fn admit_swap_staged_lock(
+    mut slot: Option<std.os.Fd>,
+    move next: Option<std.os.Fd>,
+) needs { std.sys.Fs } {
+    admit_close_staged_lock(std.mem.replace(mut slot, move next))
+}
+
+/// Credit write-ahead bytes and fold `charged_ns` (already excluded from `Dispatch`) into the
+/// just-closed `CheckoutPublish` call of `call_ns` without incrementing `calls`.
+priv fn admit_record_pending_profile(
+    p: PendingCatalog,
+    mut prof: blood.drive_core.RunProfile,
+    call_ns: u64,
+    charged_ns: u64,
+) needs { std.os.Libc } {
+    if p.written > 0 { checkout_written(mut prof, CheckoutWrite { written: p.written }) }
+    if charged_ns > 0 {
+        let nested = if p.written > 0 { charged_ns } else { 0u64 }
+        blood.drive_core.extend_stage_call(mut prof, .CheckoutPublish, call_ns, charged_ns, nested)
+        if p.written > 0 {
+            blood.drive_core.record_stage(mut prof, .PublishCatalog, charged_ns)
+        }
+    }
+}
+
+priv fn pending_elapsed(started: Option<u64>) -> u64 {
+    match started {
+        .Some(t0) => blood.drive_core.profile_since_ns(t0, blood.drive_core.clock_now_ns())
+        .None => 0
+    }
+}
+
+/// Promote `prev` into the `Accepted` slot (via [[save_catalog]]) when it is the sole surviving
+/// catalog of the live accepted `k2/HEAD` (for example after an earlier interrupted accepting
+/// check), so replacing `staged-catalog` for a newer candidate cannot drop the live head's path
+/// map. Fails closed (`false`) on unreadable `k2/HEAD`, non-`Missing` `k2-cache/HEAD` faults, or
+/// an unreadable/corrupt `k2-staged-checkout` marker without a matching seal.
+priv fn admit_preserve_prior_catalog(
+    _cap: blood.drive.admit.CertifyCap,
+    db: str,
+    cache_dir: str,
+    prev: StagedCatalog,
+    domains: blood.query.StageDomains,
+    ban: blood.query.BanFence,
+    mut written: u64,
+) -> bool needs { std.sys.Fs } {
+    if prev.pin.fence.generation.value == 0 || prev.pin.snapshot.id() != prev.pin.fence.head {
+        return true
+    }
+    match admit_probe_head(db) {
+        .Absent => return true
+        .Unreadable => return false
+        .At(fence) => if fence != prev.pin.fence { return true }
+    }
+    // Probe `k2-staged-checkout` before `BranchGreen` (matching `staged_only_digest`) so a
+    // concurrent acceptance that sealed `HEAD` before clearing the marker is seen as accepted.
+    let marker = probe_staged_marker(db, prev.pin)
+    let .Ok(matching_seal) = probe_matching_seal(cache_dir, prev.pin) else { return false }
+    if matching_seal is .None {
+        match marker {
+            .Matches(_) => return true
+            .Unreadable => return false
+            .Absent | .OtherPin => ()
+        }
+    }
+    if admit_has_accepted_pack(cache_dir, prev.pin) { return true }
+    // Match `accepted_catalog`: `.PendingAccept` is keyed by `CacheStamp` and catalog digest, not
+    // toolchain identity, so a rebuilt compiler never discards the live head's sole catalog.
+    if !(prev.origin is .PendingAccept) && !prev.opened.permits(ban, domains.check.space) {
+        return true
+    }
+    match matching_seal {
+        .Some(seal) => match seal.catalog {
+            .Some(key) => if key != prev.catalog { return true }
+            .None => if !(prev.origin is .PendingAccept) { return true }
+        }
+        .None => if !(prev.origin is .PendingAccept) { return true }
+    }
+    let fresh: Option<Vec<u8>> = if catalog_bytes(cache_dir, prev.catalog) is .Some(_) {
+        .None
+    } else {
+        let .Some(raw) = catalog_bytes_in(cache_dir, .Staged, prev.catalog) else {
+            return true
+        }
+        .Some(move raw)
+    }
+    let prior_img = CatalogImage {
+        key: prev.catalog, fresh: move fresh, pkg_params: prev.pkg_params.clone(),
+    }
+    let w = save_catalog(cache_dir, .Some(prev.pin), move prior_img)
+    written += w.written
+    w.miss is .None
+}
+
+priv fn admit_stage_pending_locked(
+    cap: blood.drive.admit.CertifyCap,
+    db: str,
+    cache_dir: str,
+    base_fence: blood_core.PublishFence,
+    pin: blood.query.CacheStamp,
+    domains: blood.query.StageDomains,
+    ban: blood.query.BanFence,
+    table: CatalogImage,
+    mut written: u64,
+) -> bool needs { std.sys.Fs } {
+    match admit_probe_head(db) {
+        .At(fence) => if fence != base_fence { return false }
+        .Absent | .Unreadable => return false
+    }
+    if admit_has_accepted_header(cache_dir, pin, table.key, table.pkg_params) { return false }
+    if read_staged_catalog(cache_dir) is .Some(prev) {
+        let same = prev.pin == pin && prev.catalog == table.key &&
+            prev.domains == domains && prev.opened == ban &&
+            prev.pkg_params == table.pkg_params
+        let has_pack = catalog_header_matches(cache_dir, .Staged, table.key) ||
+            (table.fresh is .None && catalog_header_matches(cache_dir, .Accepted, table.key))
+        // Retain the lock and `pin` for a matching (possibly orphaned) entry with no rewrite.
+        if same && prev.origin is .PendingAccept && has_pack { return true }
+        if !admit_preserve_prior_catalog(cap, db, cache_dir, prev, domains, ban, mut written) {
+            return false
+        }
+        if prev.pin == pin &&
+            admit_has_accepted_header(cache_dir, pin, table.key, table.pkg_params) {
+            return false
+        }
+    }
+    if (try blood.drive_core.fs_make_store_dir_checked(cache_dir)) is .Err(_) { return false }
+    if table.fresh is .Some(frame) {
+        if !catalog_header_matches(cache_dir, .Staged, table.key) {
+            let w = save_catalog_frame(cache_dir, .Staged, table.key, frame.view_of())
+            written += w.written
+            if w.miss is .Some(_) { return false }
+        }
+    } else if !catalog_header_matches(cache_dir, .Accepted, table.key) &&
+        !catalog_header_matches(cache_dir, .Staged, table.key) {
+        return false
+    }
+    let entry = StagedCatalog {
+        pin,
+        domains,
+        opened: ban,
+        origin: .PendingAccept,
+        catalog: table.key,
+        pkg_params: table.pkg_params.clone(),
+    }
+    let ptr_w = save_staged_catalog(cache_dir, entry)
+    written += ptr_w.written
+    ptr_w.miss is .None
+}
+
+/// Shared `CommitStep` hook for `QuerySession.check*_with_commit` and `PinnedCheckout.accept`.
+/// On `.Before`, writes `catalog` into the `Staged` slot as `.PendingAccept` under
+/// `k2-staged-checkout.lock` (checking only 88-byte headers on warm/reuse paths), keeps the lock
+/// in `lock_slot`, and returns its `FileId` for `Session.publish_nested`. On `.After`, closes the
+/// lock before cache install so it never nests with `cache.lock` or `qv2_open`.
+priv fn admit_pending_commit_step(
+    step: blood.query.CommitStep,
+    cap: blood.drive.admit.CertifyCap,
+    db: str,
+    cache_dir: str,
+    domains: blood.query.StageDomains,
+    ban: blood.query.BanFence,
+    catalog: Option<CatalogImage>,
+    clock: PendingClock,
+    mut pending: PendingCatalog,
+    mut lock_slot: Option<std.os.Fd>,
+) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    admit_swap_staged_lock(mut lock_slot, .None)
+    let .Before { base, pin } = step else { return .None }
+    let .Some(table) = catalog else { return .None }
+    if db == "" || cache_dir == "" || pin.fence.generation.value == 0 ||
+        pin.snapshot.id() != pin.fence.head {
+        return .None
+    }
+    let t0: Option<u64> = if clock is .On { .Some(blood.drive_core.clock_now_ns()) } else { .None }
+    let skip = admit_has_accepted_header(cache_dir, pin, table.key, table.pkg_params) ||
+        (table.fresh is .None && !catalog_header_matches(cache_dir, .Accepted, table.key) &&
+            !catalog_header_matches(cache_dir, .Staged, table.key))
+    if skip {
+        pending = PendingCatalog { ns: pending_elapsed(t0) }
+        return .None
+    }
+    let .Ok(fd) = try lock_staged_checkout(db) else {
+        pending = PendingCatalog { ns: pending_elapsed(t0) }
+        return .None
+    }
+    let .Ok(fid) = try staged_lock_file_id(db, fd) else {
+        std.sys.close_quiet(move fd)
+        pending = PendingCatalog { ns: pending_elapsed(t0) }
+        return .None
+    }
+    let written: u64 = 0
+    if admit_stage_pending_locked(cap, db, cache_dir, base, pin, domains, ban, table, mut written) {
+        admit_swap_staged_lock(mut lock_slot, .Some(move fd))
+        pending = PendingCatalog { pin: .Some(pin), written, ns: pending_elapsed(t0) }
+        .Some(fid)
+    } else {
+        std.sys.close_quiet(move fd)
+        pending = PendingCatalog { written, ns: pending_elapsed(t0) }
+        .None
+    }
+}
+
+/// Remove a `.PendingAccept` `staged-catalog` after a failed or superseded commit under
+/// `k2-staged-checkout.lock`, keeping it whenever `k2/HEAD` already reached `pin` or cannot be
+/// read. Always consumes and closes `held_lock` before returning.
+priv fn admit_drop_uncommitted_catalog(
+    _cap: blood.drive.admit.CertifyCap,
+    db: str,
+    cache_dir: str,
+    pending: Option<blood.query.CacheStamp>,
+    move held_lock: Option<std.os.Fd>,
+) needs { std.sys.Fs } {
+    let .Some(pin) = pending else {
+        admit_close_staged_lock(move held_lock)
+        return
+    }
+    let lock = match move held_lock {
+        .Some(fd) => move fd
+        .None => lock_staged_checkout(db) ?? return
+    }
+    defer std.sys.close_quiet(move lock)
+    match admit_probe_head(db) {
+        .At(fence) => if fence == pin.fence { return }
+        .Unreadable => return
+        .Absent => ()
+    }
+    clear_staged_catalog_unlocked(cache_dir, pin, .PendingOnly)
+}
+
+/// Save accepted or selection cache slots under `WriteCap`. Only when `cert` is `.Some` does it
+/// pin `accepted-catalog` to `stamp`, clear `staged-checkout` after the catalog write succeeds,
+/// and (once the catalog and any `checkout` write succeed) clear `staged-catalog`. Returns `true`
+/// when `staged-catalog` was promoted/cleared.
+fn admit_save_accepted_cache(
+    _cap: blood.drive.admit.WriteCap,
+    cert: Option<blood.drive.admit.CertProof>,
+    db: str,
+    cache_dir: str,
+    stamp: blood.query.CacheStamp,
+    move catalog: Option<CatalogImage>,
+    checkout: Option<CheckoutIndex>,
+    source_request: blood.emit.SourceRequest,
+    image: bool,
+    sites: ImportSites,
+    lib: QueryStd,
+    move text: Option<AdmitTextSave>,
+    mut prof: blood.drive_core.RunProfile,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    admit_ensure_cache_dir(cache_dir, mut prof)
+    let certified = cert is .Some(_)
+    let pin: Option<blood.query.CacheStamp> = if certified { .Some(stamp) } else { .None }
+    let cat_ok = admit_write_catalog(cache_dir, pin, move catalog, mut prof)
+    if certified && cat_ok { clear_staged_checkout(db, stamp) }
+    let has_checkout = checkout is .Some(_)
+    let chk_ok = false
+    if checkout is .Some(ix) {
+        let chk_w = save_checkout(cache_dir, ix, source_request, image, sites)
+        chk_ok = chk_w.miss is .None
+        checkout_written(mut prof, chk_w)
+        if move text is .Some(payload) {
+            let text_t0 = qv2_sub_begin(prof)
+            checkout_written(mut prof, checkout_text_save(cache_dir, ix.policy, payload.catalog_key, sites, payload.files, payload.changed, lib))
+            qv2_sub_end(mut prof, blood.drive_core.ProfileStage.PublishText, text_t0)
+        }
+    }
+    if certified && cat_ok && (chk_ok || !has_checkout) {
+        clear_staged_catalog(db, cache_dir, stamp)
+        return true
+    }
+    false
+}
+
+/// Promote `accepted-catalog` and, once written, clear staged markers under `CertProof` without
+/// writing checkout slots (used when `WriteCap` is absent on `Cold` oracle runs, or on a
+/// repeat-check seal hit).
+fn admit_promote_accepted(
+    _cert: blood.drive.admit.CertProof,
+    db: str,
+    cache_dir: str,
+    stamp: blood.query.CacheStamp,
+    move catalog: Option<CatalogImage>,
+    mut prof: blood.drive_core.RunProfile,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    admit_ensure_cache_dir(cache_dir, mut prof)
+    let cat_ok = admit_write_catalog(cache_dir, .Some(stamp), move catalog, mut prof)
+    if cat_ok {
+        clear_staged_checkout(db, stamp)
+        clear_staged_catalog(db, cache_dir, stamp)
+    }
+    cat_ok
+}

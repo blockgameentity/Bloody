@@ -1,0 +1,549 @@
+namespace bsqlite
+
+// Targeted tests for EXCLUSIVE WAL:
+// - Superseded committed frame recycling in install_successor (bounded pool growth)
+// - Descriptor-pinned EXCLUSIVE WAL (IdleLocked with -wal) admission in fd_ready
+// - External -shm truncation rejection, parked reader safety, EXCLUSIVE -> NORMAL handoff,
+//   SAVEPOINT/ROLLBACK/no-op retention, PRAGMA cache_size shrink, and fast_paths 1/0 parity.
+
+priv fn w8x_int(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let res = db.query(sql)?
+    let .Some(cell) = res.cell(0, 0) else { fail Error.Corrupt }
+    match cell {
+        .Int(v) => v,
+        _ => fail Error.Corrupt,
+    }
+}
+
+priv fn w8x_text(mut db: Database, sql: str, want: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let w: [u8] = want
+    let got = try {
+        if st.step(mut db)? != .Row { fail Error.Corrupt }
+        let ok = match st.column(0)?.to_owned() {
+            .Text(b) => b.view_of().eq(w),
+            _ => false,
+        }
+        if st.step(mut db)? != .Done { fail Error.Corrupt }
+        ok
+    }
+    checked_finish(move st, mut db)?
+    match got {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn w8x_step_done(mut st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
+    let r = try st.step(mut db)
+    let rs = try st.reset(mut db)
+    match r {
+        .Ok(sr) => {
+            if rs is .Err(e) { fail e }
+            if sr != .Done { fail Error.Corrupt }
+        }
+        .Err(e) => fail e,
+    }
+}
+
+priv fn w8x_truncate(name: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(name, .ReadWrite)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, len)?
+}
+
+priv fn w8x_insert_rows(mut db: Database, from: i64, to: i64) needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
+    let ran = try {
+        let i = from
+        while i <= to {
+            st.bind(1, .Int(i))?
+            st.bind(2, .Int(i * 17 + 3))?
+            w8x_step_done(mut st, mut db)?
+            i += 1
+        }
+    }
+    checked_finish(move st, mut db)?
+    if ran is .Err(e) { fail e }
+}
+
+test "EXCLUSIVE WAL: 2500 autocommit inserts keep pool bounded and recycle superseded frames" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-w8x-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let db = Database.open_writer(path, dir)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0")?
+        assert w8x_text(mut db, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        w8x_insert_rows(mut db, 1, 2500)?
+        // ~2500 two-int rows span ~12 leaf pages; without recycling, frames.len() hits ~2500+.
+        let frames_after = db.session.pager.pool.frames.len()
+        assert frames_after <= 128
+        let used = frames_after - db.session.pager.pool.free
+        assert used <= 32
+        assert w8x_int(mut db, "SELECT COUNT(*) FROM t")? == 2500
+        assert w8x_int(mut db, "SELECT SUM(v) FROM t")? == 2500 * 2501 / 2 * 17 + 2500 * 3
+        assert w8x_text(mut db, "PRAGMA integrity_check", "ok")?
+
+        // SharedWriter (NORMAL) autocommit inserts also recycle superseded frames.
+        let p2 = "$dir/db_norm"
+        let db2 = Database.open_writer(p2, dir)?
+        defer Database.close(move db2)
+        let _ = db2.exec("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0")?
+        let _ = db2.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        w8x_insert_rows(mut db2, 1, 1200)?
+        assert db2.session.pager.pool.frames.len() <= 128
+        assert w8x_int(mut db2, "SELECT COUNT(*) FROM t")? == 1200
+        assert w8x_text(mut db2, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+test "EXCLUSIVE WAL: fd_ready admits descriptor-pinned EXCLUSIVE WAL and rejects unpinned missing -wal" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-w8x-fdr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let db = Database.open_writer(path, dir)?
+        let part1 = try {
+            let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+            if !w8x_text(mut db, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")? { fail Error.Corrupt }
+            let _ = db.exec("INSERT INTO t VALUES(1, 10)")?
+            if !(exclusive_wal(db.session.pager) && db.session.pager.files.wal is .Some) { fail Error.Corrupt }
+            let st = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
+            let ran = try {
+                let _ = db.exec("BEGIN")?
+                st.bind(1, .Int(2))?
+                st.bind(2, .Int(20))?
+                if !fd_try(mut st, mut db)? { fail Error.Corrupt }
+                let _ = db.exec("COMMIT")?
+                // With fast_paths=false, fast_dml declines.
+                db.session.pager.fast_paths = false
+                let _ = db.exec("BEGIN")?
+                st.bind(1, .Int(3))?
+                st.bind(2, .Int(30))?
+                if fd_try(mut st, mut db)? { fail Error.Corrupt }
+                let _ = db.exec("ROLLBACK")?
+                db.session.pager.fast_paths = true
+                let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+            }
+            checked_finish(move st, mut db)?
+            if ran is .Err(e) { fail e }
+        }
+        Database.close(move db)
+        if part1 is .Err(e) { fail e }
+
+        // Remove -wal while closed and reopen in EXCLUSIVE WAL so files.wal is .None
+        // (checkpoint(TRUNCATE) only truncates the open descriptor to 0 bytes).
+        let _ = try std.sys.Fs.remove("$path-wal")
+        assert (try std.sys.Fs.stat("$path-wal")) is .Err
+        let db2 = Database.open_writer(path, dir)?
+        defer Database.close(move db2)
+        assert w8x_text(mut db2, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        assert exclusive_wal(db2.session.pager) && db2.session.pager.files.main is .Some &&
+            db2.session.pager.files.shm is .Some && db2.session.pager.files.wal is .None
+        let st2 = db2.prepare("INSERT INTO t VALUES(?1, ?2)")?
+        let ran2 = try {
+            let _ = db2.exec("BEGIN")?
+            if !(exclusive_wal(db2.session.pager) && db2.session.pager.phase is .Editing &&
+                db2.session.pager.files.main is .Some && db2.session.pager.files.shm is .Some &&
+                db2.session.pager.files.wal is .None) { fail Error.Corrupt }
+            st2.bind(1, .Int(4))?
+            st2.bind(2, .Int(40))?
+            if fd_try(mut st2, mut db2)? { fail Error.Corrupt }
+            // Ordinary DML still adopts/creates -wal cleanly on the same statement.
+            w8x_step_done(mut st2, mut db2)?
+            let _ = db2.exec("COMMIT")?
+            if !(exclusive_wal(db2.session.pager) && db2.session.pager.files.wal is .Some) { fail Error.Corrupt }
+            // Once -wal is pinned again, the exact same statement is admitted by fd_ready.
+            let _ = db2.exec("BEGIN")?
+            st2.bind(1, .Int(5))?
+            st2.bind(2, .Int(50))?
+            if !fd_try(mut st2, mut db2)? { fail Error.Corrupt }
+            let _ = db2.exec("COMMIT")?
+        }
+        checked_finish(move st2, mut db2)?
+        if ran2 is .Err(e) { fail e }
+        assert w8x_int(mut db2, "SELECT COUNT(*) FROM t")? == 4
+        assert w8x_text(mut db2, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+test "EXCLUSIVE WAL: external -shm truncation to 96 bytes is still rejected in autocommit and BEGIN" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-w8x-shm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let db = Database.open_writer(path, dir)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        assert w8x_text(mut db, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        w8x_insert_rows(mut db, 1, 20)?
+        let full = std.sys.Fs.stat("$path-shm")?.len
+        let wal_len = std.sys.Fs.stat("$path-wal")?.len
+        w8x_truncate("$path-shm", 96)?
+        let st = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
+        let ran = try {
+            st.bind(1, .Int(21))?
+            st.bind(2, .Int(210))?
+            let res = try w8x_step_done(mut st, mut db)
+            assert res is .Err(.Busy)
+        }
+        let fin = try checked_finish(move st, mut db)
+        assert fin is .Ok || fin is .Err(.Busy) || fin is .Err(.Io)
+        if ran is .Err(e) { fail e }
+        assert std.sys.Fs.stat("$path-wal")?.len == wal_len
+        w8x_truncate("$path-shm", full)?
+
+        // Reopen cleanly and verify in-tx COMMIT also rejects truncated -shm.
+        let p2 = "$dir/db2"
+        let db2 = Database.open_writer(p2, dir)?
+        defer Database.close(move db2)
+        let _ = db2.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        assert w8x_text(mut db2, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        w8x_insert_rows(mut db2, 1, 5)?
+        let full2 = std.sys.Fs.stat("$p2-shm")?.len
+        let wal2 = std.sys.Fs.stat("$p2-wal")?.len
+        let _ = db2.exec("BEGIN")?
+        w8x_insert_rows(mut db2, 6, 8)?
+        w8x_truncate("$p2-shm", 96)?
+        assert (try db2.exec("COMMIT")) is .Err(.Busy)
+        assert std.sys.Fs.stat("$p2-wal")?.len == wal2
+        w8x_truncate("$p2-shm", full2)?
+    }
+}
+
+test "EXCLUSIVE WAL: parked concurrent reader stays intact across frame-recycling autocommit writes" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-w8x-park")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let db = Database.open_writer(path, dir)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
+        assert w8x_text(mut db, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        let _ = db.exec("CREATE TABLE u(id INTEGER PRIMARY KEY, v INT)")?
+        w8x_insert_rows(mut db, 1, 300)?
+        let _ = db.exec("INSERT INTO u VALUES(1, 1)")?
+        let sel = db.prepare("SELECT id, v FROM t ORDER BY id")?
+        let outer = try {
+            let ins = db.prepare("INSERT INTO u VALUES(?1, ?2)")?
+            let ran = try {
+                let seen = 0i64
+                let next_u = 2i64
+                let prev_id = 0i64
+                loop {
+                    let sr = sel.step(mut db)?
+                    if sr == .Done { break }
+                    let .Int(id) = sel.column(0)? else { fail Error.Corrupt }
+                    let .Int(v) = sel.column(1)? else { fail Error.Corrupt }
+                    if id != prev_id + 1 || v != id * 17 + 3 { fail Error.Corrupt }
+                    prev_id = id
+                    seen += 1
+                    // Interleave autocommit writes on u (recycles frames and splits leaves).
+                    for _ in 0..4 {
+                        ins.bind(1, .Int(next_u))?
+                        ins.bind(2, .Int(next_u * 3))?
+                        w8x_step_done(mut ins, mut db)?
+                        next_u += 1
+                    }
+                }
+                if seen != 300 || next_u != 1202 { fail Error.Corrupt }
+            }
+            checked_finish(move ins, mut db)?
+            if ran is .Err(e) { fail e }
+        }
+        checked_finish(move sel, mut db)?
+        if outer is .Err(e) { fail e }
+        assert db.session.pager.pool.frames.len() <= 128
+        assert w8x_int(mut db, "SELECT COUNT(*) FROM u")? == 1201
+
+        // Same-table mutation while a reader stays parked on t (delete, update, and split-triggering inserts).
+        let same = db.prepare("SELECT id, v FROM t WHERE id <= 300 ORDER BY id")?
+        let same_outer = try {
+            let ins_t = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
+            let same_ran = try {
+                if same.step(mut db)? != .Row { fail Error.Corrupt }
+                let .Int(first_id) = same.column(0)? else { fail Error.Corrupt }
+                if first_id != 1 { fail Error.Corrupt }
+                let _ = db.exec("DELETE FROM t WHERE id = 2; UPDATE t SET v = 9999 WHERE id = 3;")?
+                for n in 301..701 {
+                    let id = n.to_i64()
+                    ins_t.bind(1, .Int(id))?
+                    ins_t.bind(2, .Int(id * 17 + 3))?
+                    w8x_step_done(mut ins_t, mut db)?
+                }
+                let prev = 1i64
+                let saw3 = false
+                let count = 1i64
+                loop {
+                    let sr = same.step(mut db)?
+                    if sr == .Done { break }
+                    let .Int(k) = same.column(0)? else { fail Error.Corrupt }
+                    let .Int(v) = same.column(1)? else { fail Error.Corrupt }
+                    if k <= prev || k == 2 || k > 300 { fail Error.Corrupt }
+                    if k == 3 {
+                        if v != 9999 { fail Error.Corrupt }
+                        saw3 = true
+                    } else if v != k * 17 + 3 {
+                        fail Error.Corrupt
+                    }
+                    prev = k
+                    count += 1
+                }
+                if !saw3 || count != 299 { fail Error.Corrupt }
+            }
+            checked_finish(move ins_t, mut db)?
+            if same_ran is .Err(e) { fail e }
+        }
+        checked_finish(move same, mut db)?
+        if same_outer is .Err(e) { fail e }
+        assert db.session.pager.pool.frames.len() <= 128
+        assert w8x_int(mut db, "SELECT COUNT(*) FROM t")? == 699
+        assert w8x_text(mut db, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+test "EXCLUSIVE to NORMAL handoff exposes all rows to external reader" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-w8x-hand")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        let _ = w.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        assert w8x_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        w8x_insert_rows(mut w, 1, 150)?
+        assert w8x_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        let _ = w.exec("INSERT INTO t VALUES(151, 999)")?
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert w8x_int(mut r, "SELECT COUNT(*) FROM t")? == 151
+        assert w8x_int(mut r, "SELECT v FROM t WHERE id=151")? == 999
+        assert w8x_text(mut r, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+test "EXCLUSIVE WAL: SAVEPOINT, ROLLBACK, no-op UPDATE, and cache_size shrink stay consistent" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-w8x-sp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let db = Database.open_writer(path, dir)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
+        assert w8x_text(mut db, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        w8x_insert_rows(mut db, 1, 10)?
+        // SAVEPOINT + ROLLBACK TO + nested SAVEPOINT + RELEASE
+        let _ = db.exec("BEGIN; SAVEPOINT s1")?
+        w8x_insert_rows(mut db, 11, 20)?
+        let _ = db.exec("SAVEPOINT s2")?
+        w8x_insert_rows(mut db, 21, 30)?
+        let _ = db.exec("ROLLBACK TO s2; RELEASE s2")?
+        assert w8x_int(mut db, "SELECT COUNT(*) FROM t")? == 20
+        let _ = db.exec("ROLLBACK TO s1; RELEASE s1; COMMIT")?
+        assert w8x_int(mut db, "SELECT COUNT(*) FROM t")? == 10
+        assert db.session.pager.edits.superseded.len() == 0
+
+        // Full ROLLBACK retains committed frame (no extra disk read on next SELECT).
+        let _ = db.exec("BEGIN")?
+        w8x_insert_rows(mut db, 11, 15)?
+        let _ = db.exec("ROLLBACK")?
+        let bytes_before = db.session.pager.bytes_read
+        assert w8x_int(mut db, "SELECT COUNT(*) FROM t")? == 10
+        assert db.session.pager.bytes_read == bytes_before
+
+        // No-op UPDATE keeps committed frame resident (dropped by same_as_committed).
+        let _ = db.exec("UPDATE t SET v = v WHERE id = 1")?
+        let b2 = db.session.pager.bytes_read
+        assert w8x_int(mut db, "SELECT v FROM t WHERE id = 1")? == 20
+        assert db.session.pager.bytes_read == b2
+
+        // Shrink PRAGMA cache_size to 10 pages (MIN_CACHE_FRAMES) before and during a write tx with spills.
+        let _ = db.exec("PRAGMA cache_size = 10")?
+        assert db.session.pager.pool.ceiling == 10 && db.session.pager.pool.frames.len() <= 10
+        w8x_insert_rows(mut db, 11, 600)?
+        assert db.session.pager.pool.frames.len() <= 10
+        let _ = db.exec("BEGIN")?
+        w8x_insert_rows(mut db, 601, 2500)?
+        let _ = db.exec("PRAGMA cache_size = 16")?
+        assert db.session.pager.pool.ceiling == 16
+        let _ = db.exec("PRAGMA cache_size = 10")?
+        assert db.session.pager.pool.ceiling == 10 && db.session.pager.pool.frames.len() <= 10
+        let _ = db.exec("COMMIT")?
+        assert w8x_int(mut db, "SELECT COUNT(*) FROM t")? == 2500
+        assert w8x_text(mut db, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+priv fn w8x_run_parity(path: str, dir: str, fast: bool) -> (i64, i64, i64, i64) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer(path, dir)?
+    let out = try {
+        db.session.pager.fast_paths = fast
+        let _ = db.exec("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0")?
+        if !w8x_text(mut db, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")? { fail Error.Corrupt }
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT NOT NULL)")?
+        w8x_insert_rows(mut db, 1, 250)?
+        // Duplicate PK and NOT NULL constraints must fail cleanly in both modes.
+        if !((try db.exec("INSERT INTO t VALUES(10, 0)")) is .Err(.Constraint)) { fail Error.Corrupt }
+        if !((try db.exec("INSERT INTO t VALUES(999, NULL)")) is .Err(.Constraint)) { fail Error.Corrupt }
+        // Out-of-order insert, UPDATE, DELETE, SAVEPOINT, and no-op UPDATE.
+        let _ = db.exec("DELETE FROM t WHERE id = 100")?
+        let _ = db.exec("INSERT INTO t VALUES(100, 777)")?
+        let _ = db.exec("UPDATE t SET v = v + 5 WHERE id = 50")?
+        let _ = db.exec("UPDATE t SET v = v WHERE id = 51")?
+        let _ = db.exec("BEGIN; SAVEPOINT s; INSERT INTO t VALUES(300, 1); DELETE FROM t WHERE id = 2; ROLLBACK TO s; RELEASE s; COMMIT")?
+        if !w8x_text(mut db, "PRAGMA locking_mode=NORMAL", "normal")? { fail Error.Corrupt }
+        let _ = db.exec("INSERT INTO t VALUES(251, 5)")?
+        if !w8x_text(mut db, "PRAGMA integrity_check", "ok")? { fail Error.Corrupt }
+        let cnt = w8x_int(mut db, "SELECT COUNT(*) FROM t")?
+        let sum = w8x_int(mut db, "SELECT SUM(v) FROM t")?
+        (cnt, sum, db.session.pager.sql.total_changes, db.session.pager.sql.last_insert_rowid)
+    }
+    Database.close(move db)
+    match out {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+test "fast_paths 1 and 0 produce identical state and counters under EXCLUSIVE WAL" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-w8x-par")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let a = w8x_run_parity("$dir/fast", dir, true)?
+        let b = w8x_run_parity("$dir/slow", dir, false)?
+        assert a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3
+    }
+}
+
+/// Fails every sync once a truncate has succeeded, proving empty-TRUNCATE
+/// failures after the cut poison the pager.
+priv layer W8xSyncFailFs: std.sys.Fs needs { std.sys.Fs } {
+    let cut: std.sync.Shared<std.sync.Mutex<u32>> = std.sync.Shared.new_mutex<u32>(0u32)
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        std.sys.Fs.truncate(fd, len)?
+        std.sync.Shared.with_mutex<u32, ()>(cut, |mut v: u32| { v = 1u32 })
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let failed = std.sync.Shared.with_mutex<u32, bool>(cut, |mut v: u32| -> bool { v != 0u32 })
+        if failed { fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, "sync") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "exclusive wal: failed sync after empty TRUNCATE poisons pager" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-w8x-empty-trunc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let db = Database.open_writer(path, dir)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
+        assert w8x_text(mut db, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        w8x_insert_rows(mut db, 1, 5)?
+        let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert std.sys.Fs.stat("$path-wal")?.len == 0
+        let .Wal(log) = db.session.pager.snap.base else { fail Error.Corrupt }
+        assert log.committed.frames == 0
+        let torn = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 4096, 7, 9)
+        let junk: [u8] = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+        torn.push_bytes(junk)
+        let wfd = std.sys.Fs.open("$path-wal", .ReadWrite)?
+        defer std.sys.close_quiet(move wfd)
+        let _ = std.sys.Fs.write_at(wfd, 0, torn.view_of())?
+        assert std.sys.Fs.stat("$path-wal")?.len > WAL_HEADER_LEN
+        let failed: bool = provide { W8xSyncFailFs } {
+            try { let _ = checkpoint(mut db.session.pager, .Truncate)?; false } catch { e => e is .Io }
+        }
+        assert failed
+        assert db.session.pager.phase is .Poisoned
+        assert db.session.pager.wal_token is .None
+        assert std.sys.Fs.stat("$path-wal")?.len == 0
+    }
+}
+
+priv fn w8x_probe_fast_dml(db: u64, st: u64, id: i64, val: i64) -> FastDmlOutcome needs { std.sys.Fs } fails { Error } {
+    if abi_bind_int64(st, 1, id) != ABI_OK { fail Error.Corrupt }
+    if abi_bind_int64(st, 2, val) != ABI_OK { fail Error.Corrupt }
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+    let parent = match claim_db(db) {
+        .Ok(c) => move c,
+        .Err(_) => { put_child(move child); fail Error.Io }
+    }
+    let out = try_step_fast_dml(mut parent.data[0].db, mut child.data[0].stmt)
+    put_db(move parent)
+    put_child(move child)
+    out
+}
+
+test "EXCLUSIVE WAL: try_step_fast_dml returns Done when -wal is pinned and Skip when -wal is absent" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-w8x-ffi")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let db1: u64 = 0
+        assert c_bs_open(path, ABI_WRITER, mut db1) == ABI_OK
+        assert api_exec(db1, b"PRAGMA journal_mode=WAL; PRAGMA locking_mode=EXCLUSIVE; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10);") == ABI_OK
+        let st1 = api_prepare(db1, b"INSERT INTO t VALUES(?1, ?2)")?
+        let r1 = try {
+            assert api_exec(db1, b"BEGIN;") == ABI_OK
+            assert w8x_probe_fast_dml(db1, st1, 2, 20)? is .Done
+            assert api_exec(db1, b"COMMIT;") == ABI_OK
+            assert api_exec(db1, b"PRAGMA wal_checkpoint(TRUNCATE);") == ABI_OK
+        }
+        assert c_bs_finalize(st1) == ABI_OK
+        assert c_bs_close(db1) == ABI_OK
+        if r1 is .Err(e) { fail e }
+
+        let _ = try std.sys.Fs.remove("$path-wal")
+        assert (try std.sys.Fs.stat("$path-wal")) is .Err
+        let db2: u64 = 0
+        assert c_bs_open(path, ABI_WRITER, mut db2) == ABI_OK
+        assert api_exec(db2, b"PRAGMA locking_mode=EXCLUSIVE;") == ABI_OK
+        let st2 = api_prepare(db2, b"INSERT INTO t VALUES(?1, ?2)")?
+        let r2 = try {
+            assert api_exec(db2, b"BEGIN;") == ABI_OK
+            // With -wal absent, try_step_fast_dml skips so the slow path adopts -wal.
+            assert w8x_probe_fast_dml(db2, st2, 3, 30)? is .Skip
+            assert call_child(st2, .Step) == ABI_DONE
+            assert call_child(st2, .Reset) == ABI_OK
+            assert api_exec(db2, b"COMMIT;") == ABI_OK
+            // Once -wal is pinned again, try_step_fast_dml returns .Done directly.
+            assert api_exec(db2, b"BEGIN;") == ABI_OK
+            assert w8x_probe_fast_dml(db2, st2, 4, 40)? is .Done
+            assert api_exec(db2, b"COMMIT;") == ABI_OK
+        }
+        assert c_bs_finalize(st2) == ABI_OK
+        assert c_bs_close(db2) == ABI_OK
+        if r2 is .Err(e) { fail e }
+
+        let chk = Database.open_writer(path, dir)?
+        defer Database.close(move chk)
+        assert w8x_int(mut chk, "SELECT COUNT(*) FROM t")? == 4
+        assert w8x_text(mut chk, "PRAGMA integrity_check", "ok")?
+    }
+}

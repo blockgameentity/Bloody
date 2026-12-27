@@ -1,0 +1,624 @@
+namespace bsqlite
+
+@derive(Copy, std.Eq)
+priv enum FaultOp {
+    None,
+    WriteAt,
+    OpenCreate,
+    OpenReadWrite,
+    OpenReadWriteShm,
+    Sync,
+    SyncWal,
+    SyncDir,
+    Truncate,
+    MakeDir,
+}
+
+@derive(Copy)
+priv struct FaultState {
+    priv op: FaultOp,
+    priv kind: std.sys.IoKind,
+}
+
+priv shareable service FaultCtrl {
+    fn arm(op: FaultOp, kind: std.sys.IoKind)
+    fn armed(op: FaultOp) -> bool
+    fn take(op: FaultOp) -> Option<std.sys.IoKind>
+}
+
+priv layer FaultCtrl.Memory: FaultCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<FaultState>> =
+        std.sync.Shared.new_mutex(FaultState { op: .None, kind: .Other { code: std.os.EIO } })
+    fn arm(op: FaultOp, kind: std.sys.IoKind) {
+        state.with_mutex { s =>
+            s.op = op
+            s.kind = kind
+        }
+    }
+    fn armed(op: FaultOp) -> bool {
+        state.with_mutex { s => s.op == op }
+    }
+    fn take(op: FaultOp) -> Option<std.sys.IoKind> {
+        state.with_mutex { s =>
+            if s.op == op {
+                s.op = .None
+                .Some(s.kind)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv layer Fs.Fault: std.sys.Fs needs { std.sys.Fs, FaultCtrl } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if FaultCtrl.take(.MakeDir) is .Some(kind) { fail std.sys.io(kind, path) }
+        std.sys.Fs.make_dir_all(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .CreateNew {
+            if FaultCtrl.take(.OpenCreate) is .Some(kind) { fail std.sys.io(kind, path) }
+        } else if how is .ReadWrite {
+            if path.ends_with("-shm") {
+                if FaultCtrl.take(.OpenReadWriteShm) is .Some(kind) { fail std.sys.io(kind, path) }
+            }
+            if FaultCtrl.take(.OpenReadWrite) is .Some(kind) { fail std.sys.io(kind, path) }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .CreateNew {
+            if FaultCtrl.take(.OpenCreate) is .Some(kind) { fail std.sys.io(kind, path.to_str_lossy()) }
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if FaultCtrl.take(.Sync) is .Some(kind) { fail std.sys.io(kind, "") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if FaultCtrl.take(.WriteAt) is .Some(kind) { fail std.sys.io(kind, "") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        if FaultCtrl.take(.Truncate) is .Some(kind) { fail std.sys.io(kind, "") }
+        std.sys.Fs.truncate(fd, len)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if FaultCtrl.take(.SyncDir) is .Some(kind) { fail std.sys.io(kind, dir.to_str_lossy()) }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+priv fn integrity_ok(mut db: Database) -> bool needs { std.sys.Fs } fails { Error } {
+    let rs = db.query("PRAGMA integrity_check")?
+    rs.rows.len() == 1 && rs.rows[0].vals.len() == 1 &&
+        rs.rows[0].vals[0] is .Text(b) && b.view_of().eq(b"ok")
+}
+
+priv fn query_count(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rs = db.query(sql)?
+    match rs.rows[0].vals[0] {
+        .Int(n) => n,
+        _ => -1,
+    }
+}
+
+priv fn exec_writer(path: str, sql: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer(path, "/")?
+    defer Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn exec_writer_error(path: str, sql: str) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer(path, "/")?
+    defer Database.close(move db)
+    match (try db.exec(sql)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "io_to_err maps ENOSPC and target EDQUOT to Full and other IoErrors to Io" {
+    assert io_to_err(std.sys.io_of(std.os.ENOSPC, "/db")) == .Full
+    assert error_text(.Full) == "database or disk is full"
+    if posix_edquot() is .Some(code) {
+        assert io_to_err(std.sys.io(.Other { code }, "/db")) == .Full
+    }
+    assert io_to_err(std.sys.io(.Denied, "/db")) == .Io
+    assert io_to_err(std.sys.io(.NotFound, "/db")) == .Io
+    assert io_to_err(std.sys.io(.BrokenPipe, "/db")) == .Io
+    assert io_to_err(std.sys.io(.Invalid, "/db")) == .Io
+    assert io_to_err(std.sys.io_of(std.os.EIO, "/db")) == .Io
+    assert io_to_err(std.sys.io_of(std.os.EROFS, "/db")) == .Io
+    assert io_to_err(std.sys.io_of(std.os.EFBIG, "/db")) == .Io
+}
+
+test "disk full on exact #1733 repro reports Error.Full" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/small")?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 200_000 })
+            let db = Database.open_writer("/small/app.db", "/small")?
+            defer Database.close(move db)
+            let res = try db.exec("CREATE TABLE t(body TEXT); INSERT INTO t VALUES (hex(zeroblob(300000)))")
+            assert res is .Err(.Full)
+        }
+    }
+}
+
+test "rollback-journal disk full mid-commit returns Error.Full and leaves DB intact" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            exec_writer(
+                "/rb.db",
+                "PRAGMA journal_mode=DELETE; CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t VALUES(1,'keep-1'),(2,'keep-2')",
+            )?
+
+            let base_bytes = std.sys.Fs.stat("/rb.db")?.len
+            for extra in [16_384u64, 49_152u64, 131_072u64] {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: base_bytes + extra })
+                assert exec_writer_error("/rb.db", "BEGIN; INSERT INTO t VALUES(3, hex(zeroblob(150000))); COMMIT")? == .Some(.Full)
+
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                {
+                    let r = Database.open_writer("/rb.db", "/")?
+                    defer Database.close(move r)
+                    assert integrity_ok(mut r)?
+                    assert query_count(mut r, "SELECT count(*) FROM t")? == 2
+                    let _ = r.exec("INSERT INTO t VALUES(100, 'after-recover'); DELETE FROM t WHERE id=100")?
+                    assert query_count(mut r, "SELECT count(*) FROM t")? == 2
+                }
+                assert !std.sys.Fs.exists("/rb.db-journal")?
+            }
+        }
+    }
+}
+
+test "WAL disk full mid-commit and during checkpoint returns Error.Full and leaves DB intact" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            exec_writer(
+                "/wal.db",
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t VALUES(1,'seed-1'),(2,'seed-2'); PRAGMA wal_checkpoint(TRUNCATE)",
+            )?
+
+            let used = std.sys.Fs.stat("/wal.db")?.len + (if std.sys.Fs.exists("/wal.db-shm")? { std.sys.Fs.stat("/wal.db-shm")?.len } else { 0u64 })
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 65_536 })
+            assert exec_writer_error("/wal.db", "BEGIN; INSERT INTO t VALUES(3, hex(zeroblob(150000))); COMMIT")? == .Some(.Full)
+
+            {
+                let ro = Database.open("/wal.db")?
+                defer Database.close(move ro)
+                assert query_count(mut ro, "SELECT count(*) FROM t")? == 2
+            }
+
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            {
+                let ok_w = Database.open_writer("/wal.db", "/")?
+                defer close_database_with(move ok_w, .Keep)
+                assert integrity_ok(mut ok_w)?
+                assert query_count(mut ok_w, "SELECT count(*) FROM t")? == 2
+                let _ = ok_w.exec("INSERT INTO t VALUES(3, hex(zeroblob(40000)))")?
+                assert query_count(mut ok_w, "SELECT count(*) FROM t")? == 3
+            }
+
+            let db_sz = std.sys.Fs.stat("/wal.db")?.len
+            let wal_sz = std.sys.Fs.stat("/wal.db-wal")?.len
+            if shared_wal_supported() {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: db_sz + wal_sz + 4_096 })
+                let open_shm_full = try {
+                    let d = Database.open_writer("/wal.db", "/")?
+                    Database.close(move d)
+                }
+                assert open_shm_full is .Err(.Full)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            }
+
+            {
+                let ck = Database.open_writer("/wal.db", "/")?
+                defer Database.close(move ck)
+                let shm_sz = if std.sys.Fs.exists("/wal.db-shm")? { std.sys.Fs.stat("/wal.db-shm")?.len } else { 0u64 }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: db_sz + wal_sz + shm_sz + 4_096 })
+                assert (try ck.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Full)
+            }
+
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            {
+                let final_w = Database.open_writer("/wal.db", "/")?
+                defer Database.close(move final_w)
+                assert integrity_ok(mut final_w)?
+                assert query_count(mut final_w, "SELECT count(*) FROM t")? == 3
+                let _ = final_w.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+                assert integrity_ok(mut final_w)?
+            }
+        }
+    }
+}
+
+test "VACUUM hitting disk full in DELETE and WAL modes returns Error.Full and preserves DB" {
+    for mode in ["DELETE", "WAL"] {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } {
+                {
+                    let db = Database.open_writer("/vac.db", "/")?
+                    defer Database.close(move db)
+                    let _ = db.exec("PRAGMA journal_mode=$mode; CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")?
+                    for i in 1..25u64 {
+                        let _ = db.exec("INSERT INTO t VALUES($i, hex(zeroblob(2000)))")?
+                    }
+                    let _ = db.exec("DELETE FROM t WHERE id <= 12")?
+                    if mode == "WAL" { let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")? }
+                }
+
+                {
+                    let vw = Database.open_writer("/vac.db", "/")?
+                    defer Database.close(move vw)
+                    let db_sz = std.sys.Fs.stat("/vac.db")?.len
+                    let shm_sz = if std.sys.Fs.exists("/vac.db-shm")? { std.sys.Fs.stat("/vac.db-shm")?.len } else { 0u64 }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: db_sz + shm_sz + 8_192 })
+                    assert (try vw.exec("VACUUM")) is .Err(.Full)
+                }
+
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                {
+                    let check = Database.open_writer("/vac.db", "/")?
+                    defer Database.close(move check)
+                    assert integrity_ok(mut check)?
+                    assert query_count(mut check, "SELECT count(*) FROM t")? == 12
+                    let _ = check.exec("VACUUM")?
+                    assert integrity_ok(mut check)?
+                    assert query_count(mut check, "SELECT count(*) FROM t")? == 12
+                }
+            }
+        }
+    }
+}
+
+priv layer Fs.WalProbeFault(path: str): std.sys.Fs needs { std.sys.Fs, FaultCtrl } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if how is .Stable && FaultCtrl.armed(.SyncWal) && std.sys.Fs.exists(path)? &&
+            same_regular_file(std.sys.Fs.stat_fd(fd)?, std.sys.Fs.stat(path)?) {
+            if FaultCtrl.take(.SyncWal) is .Some(kind) { fail std.sys.io(kind, path) }
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "WAL creation recovers after a full disk during main, probe or directory sync" {
+    for op in [FaultOp.Sync, .SyncWal, .SyncDir] {
+        provide { std.sys.MemFs, FaultCtrl.Memory } {
+            provide { Fs.Fault } {
+                {
+                    let creator = Database.open_writer("/new.db", "/")?
+                    defer Database.close(move creator)
+                    FaultCtrl.arm(op, .Other { code: std.os.ENOSPC })
+                    provide { Fs.WalProbeFault("/new.db-wal") } {
+                        assert (try creator.exec("PRAGMA journal_mode=WAL")) is .Err(.Full)
+                    }
+                    assert std.sys.Fs.stat("/new.db")?.len == 0
+                    assert !std.sys.Fs.exists("/new.db-wal")?
+                    assert !std.sys.Fs.exists("/new.db-shm")?
+                    if rollback_dynamic_supported() {
+                        exec_writer("/new.db", "PRAGMA journal_mode=WAL; CREATE TABLE t(v INT)")?
+                    }
+                    assert q_text(mut creator, "PRAGMA journal_mode=WAL")? == "wal"
+                    if !rollback_dynamic_supported() {
+                        let _ = creator.exec("CREATE TABLE t(v INT)")?
+                    }
+                    assert query_count(mut creator, "SELECT count(*) FROM t")? == 0
+                }
+                let db = Database.open_writer("/new.db", "/")?
+                defer Database.close(move db)
+                assert q_text(mut db, "PRAGMA journal_mode")? == "wal"
+                assert query_count(mut db, "SELECT count(*) FROM t")? == 0
+            }
+        }
+    }
+}
+
+test "fault-injected Fs maps EDQUOT and ENOSPC across ops to Full while preserving Io" {
+    let enospc = std.sys.IoKind.Other { code: std.os.ENOSPC }
+    let edquot = std.sys.IoKind.Other { code: posix_edquot() ?? std.os.ENOSPC }
+
+    provide { std.sys.MemFs } {
+        provide { FaultCtrl.Memory } {
+            provide { Fs.Fault } {
+                exec_writer("/fi.db", "CREATE TABLE t(v INT); INSERT INTO t VALUES(1)")?
+
+                {
+                    let w0 = Database.open_writer("/fi.db", "/")?
+                    defer Database.close(move w0)
+                    FaultCtrl.arm(.OpenCreate, enospc)
+                    assert (try w0.exec("INSERT INTO t VALUES(2)")) is .Err(.Full)
+                }
+
+                {
+                    let w1 = Database.open_writer("/fi.db", "/")?
+                    defer Database.close(move w1)
+                    FaultCtrl.arm(.WriteAt, edquot)
+                    assert (try w1.exec("INSERT INTO t VALUES(3)")) is .Err(.Full)
+                }
+
+                {
+                    let w3 = Database.open_writer("/fi.db", "/")?
+                    defer Database.close(move w3)
+                    FaultCtrl.arm(.Sync, enospc)
+                    assert (try w3.exec("INSERT INTO t VALUES(4)")) is .Err(.Full)
+                }
+
+                {
+                    let w4 = Database.open_writer("/fi.db", "/")?
+                    defer Database.close(move w4)
+                    FaultCtrl.arm(.SyncDir, enospc)
+                    assert (try w4.exec("INSERT INTO t VALUES(5)")) is .Err(.Full)
+                }
+
+                FaultCtrl.arm(.MakeDir, enospc)
+                let open_full = try {
+                    let d = Database.open_rw("/newdir/sub.db")?
+                    Database.close(move d)
+                }
+                assert open_full is .Err(.Full)
+
+                for kind in [
+                    std.sys.IoKind.Denied,
+                    std.sys.IoKind.Other { code: std.os.EIO },
+                    std.sys.IoKind.Other { code: std.os.EROFS },
+                ] {
+                    let w = Database.open_writer("/fi.db", "/")?
+                    defer Database.close(move w)
+                    FaultCtrl.arm(.WriteAt, kind)
+                    assert (try w.exec("INSERT INTO t VALUES(99)")) is .Err(.Io)
+                }
+
+                {
+                    let verify = Database.open_writer("/fi.db", "/")?
+                    defer Database.close(move verify)
+                    assert integrity_ok(mut verify)?
+                    assert query_count(mut verify, "SELECT count(*) FROM t")? == 1
+                }
+
+                {
+                    let seed_t = Database.open_writer("/fi_trunc.db", "/")?
+                    defer close_database_with(move seed_t, .Keep)
+                    let _ = seed_t.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(v INT); INSERT INTO t VALUES(1)")?
+                }
+                {
+                    let wt = Database.open_writer("/fi_trunc.db", "/")?
+                    defer Database.close(move wt)
+                    FaultCtrl.arm(.Truncate, enospc)
+                    assert (try wt.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Full)
+                }
+            }
+        }
+    }
+}
+
+test "reader open falls back to read-only when ReadWrite open hits ENOSPC" {
+    let enospc = std.sys.IoKind.Other { code: std.os.ENOSPC }
+
+    provide { std.sys.MemFs } {
+        provide { FaultCtrl.Memory } {
+            provide { Fs.Fault } {
+                exec_writer("/ro_del.db", "PRAGMA journal_mode=DELETE; CREATE TABLE t(v INT); INSERT INTO t VALUES(7)")?
+                FaultCtrl.arm(.OpenReadWrite, enospc)
+                {
+                    let r = Database.open("/ro_del.db")?
+                    defer Database.close(move r)
+                    assert !r.session.pager.files.main_rw
+                    assert query_count(mut r, "SELECT v FROM t")? == 7
+                }
+
+                if shared_wal_supported() {
+                    exec_writer("/ro_wal.db", "PRAGMA journal_mode=WAL; CREATE TABLE t(v INT); INSERT INTO t VALUES(11)")?
+                    // Keep a writer open so `-shm` exists while a reader hits ENOSPC on ReadWrite open.
+                    let holder = Database.open_writer("/ro_wal.db", "/")?
+                    defer Database.close(move holder)
+                    FaultCtrl.arm(.OpenReadWrite, enospc)
+                    let r1 = Database.open("/ro_wal.db")?
+                    defer Database.close(move r1)
+                    assert query_count(mut r1, "SELECT v FROM t")? == 11
+
+                    let shm_st = std.sys.Fs.stat("/ro_wal.db-shm")?
+                    FaultCtrl.arm(.OpenReadWriteShm, enospc)
+                    let (shm_ro, shm_rw) = guard_open_shm("/ro_wal.db-shm", shm_st, .Reader)?
+                    let shm_slot: Option<FileRef> = .Some(shm_ro)
+                    close_slot(mut shm_slot)
+                    assert !shm_rw
+
+                    FaultCtrl.arm(.OpenReadWriteShm, enospc)
+                    let ro_shm_open = try {
+                        let r2 = Database.open("/ro_wal.db")?
+                        Database.close(move r2)
+                    }
+                    assert ro_shm_open is .Err(.Busy)
+                }
+            }
+        }
+    }
+}
+
+test "workspace scratch preserves Full on ENOSPC and maps scratch EOF to Io" {
+    let enospc = std.sys.IoKind.Other { code: std.os.ENOSPC }
+
+    provide { std.sys.MemFs } {
+        provide { FaultCtrl.Memory } {
+            provide { Fs.Fault } {
+                let file = ws_unlinked("/", "df-ws")?
+                defer {
+                    let f = file
+                    close_fd(mut f.read)
+                    close_fd(mut f.write)
+                }
+                ws_write(file, 0, b"0123456789abcdef")?
+
+                let buf = std.bytes.Bytes.new()
+                assert (try ws_read(file, 0, 64, mut buf)) is .Err(.Io)
+
+                FaultCtrl.arm(.WriteAt, enospc)
+                assert (try ws_write(file, 0, b"full")) is .Err(.Full)
+
+                FaultCtrl.arm(.WriteAt, .Other { code: std.os.EIO })
+                assert (try ws_write(file, 0, b"eio")) is .Err(.Io)
+            }
+        }
+    }
+}
+
+test "WAL disk full during automatic checkpoint keeps committed INSERT successful" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            exec_writer(
+                "/auto.db",
+                "PRAGMA journal_mode=WAL; CREATE TABLE fruit(name TEXT, notes TEXT)",
+            )?
+            {
+                let w = Database.open_writer("/auto.db", "/")?
+                defer Database.close(move w)
+                let db_sz = std.sys.Fs.stat("/auto.db")?.len
+                let shm_sz = if std.sys.Fs.exists("/auto.db-shm")? { std.sys.Fs.stat("/auto.db-shm")?.len } else { 0u64 }
+                // Enough room to commit the ~140 KiB row to -wal, not enough to backfill main.
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: db_sz + shm_sz + 220_000 })
+                let _ = w.exec("PRAGMA wal_autocheckpoint=10; INSERT INTO fruit VALUES('pear', hex(zeroblob(70000)))")?
+                assert query_count(mut w, "SELECT count(*) FROM fruit")? == 1
+                assert (try w.exec("PRAGMA wal_checkpoint(PASSIVE)")) is .Err(.Full)
+            }
+            assert std.sys.Fs.exists("/auto.db-wal")?
+            assert std.sys.Fs.stat("/auto.db-wal")?.len > 0
+
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            {
+                let after = Database.open_writer("/auto.db", "/")?
+                defer Database.close(move after)
+                assert integrity_ok(mut after)?
+                assert query_count(mut after, "SELECT count(*) FROM fruit")? == 1
+                let _ = after.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+                assert integrity_ok(mut after)?
+            }
+
+            {
+                let ex = Database.open_writer("/auto_ex.db", "/")?
+                defer Database.close(move ex)
+                let _ = ex.exec("PRAGMA journal_mode=WAL; PRAGMA locking_mode=EXCLUSIVE; CREATE TABLE fruit(name TEXT, notes TEXT); PRAGMA wal_checkpoint(TRUNCATE)")?
+                let used = std.sys.Fs.stat("/auto.db")?.len + std.sys.Fs.stat("/auto_ex.db")?.len +
+                    (if std.sys.Fs.exists("/auto_ex.db-shm")? { std.sys.Fs.stat("/auto_ex.db-shm")?.len } else { 0u64 })
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 220_000 })
+                let _ = ex.exec("PRAGMA wal_autocheckpoint=10; INSERT INTO fruit VALUES('pear', hex(zeroblob(70000)))")?
+                assert query_count(mut ex, "SELECT count(*) FROM fruit")? == 1
+                assert (try ex.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Full)
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            {
+                let after_ex = Database.open_writer("/auto_ex.db", "/")?
+                defer Database.close(move after_ex)
+                assert integrity_ok(mut after_ex)?
+                assert query_count(mut after_ex, "SELECT count(*) FROM fruit")? == 1
+                let _ = after_ex.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+                assert integrity_ok(mut after_ex)?
+            }
+        }
+    }
+}
+
+test "EXCLUSIVE WAL TRUNCATE skips rewriting main after PASSIVE and failed backfill keeps WAL" {
+    let enospc = std.sys.IoKind.Other { code: std.os.ENOSPC }
+    provide { std.sys.MemFs } {
+        provide { FaultCtrl.Memory } {
+            provide { Fs.Fault } {
+                {
+                    let db = Database.open_writer("/ex_skip.db", "/")?
+                    defer Database.close(move db)
+                    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA locking_mode=EXCLUSIVE; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(v INT); INSERT INTO t VALUES(1),(2)")?
+                    // Seed stale marks for an earlier frontier so failed backfill exercises the reset.
+                    let .Wal(seeded) = db.session.pager.snap.base else { fail Error.Corrupt }
+                    let .Some(gen) = seeded.generation else { fail Error.Corrupt }
+                    seeded.installed = .Through(gen.id, 0)
+                    seeded.restart = .NextAppend
+                    db.session.pager.snap.base = .Wal(seeded)
+                    FaultCtrl.arm(.WriteAt, enospc)
+                    assert (try db.exec("PRAGMA wal_checkpoint(PASSIVE)")) is .Err(.Full)
+                    assert !db.is_poisoned()
+                    let .Wal(after_fail) = db.session.pager.snap.base else { fail Error.Corrupt }
+                    assert after_fail.installed is .Unknown && after_fail.restart is .Continuing
+
+                    let _ = db.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+                    assert std.sys.Fs.stat("/ex_skip.db-wal")?.len > 0
+                    // Already installed and drained: TRUNCATE must not rewrite main.
+                    FaultCtrl.arm(.WriteAt, enospc)
+                    let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+                    assert FaultCtrl.armed(.WriteAt)
+                    let _ = FaultCtrl.take(.WriteAt)
+                    assert std.sys.Fs.stat("/ex_skip.db-wal")?.len == 0
+                    let _ = db.exec("INSERT INTO t VALUES(3)")?
+                    assert integrity_ok(mut db)?
+                    assert query_count(mut db, "SELECT count(*) FROM t")? == 3
+                }
+                {
+                    let verify = Database.open_writer("/ex_skip.db", "/")?
+                    defer Database.close(move verify)
+                    assert integrity_ok(mut verify)?
+                    assert query_count(mut verify, "SELECT count(*) FROM t")? == 3
+                }
+            }
+        }
+    }
+}
+
+test "WAL automatic checkpoint propagates sync EIO and poisoning truncate ENOSPC" {
+    let enospc = std.sys.IoKind.Other { code: std.os.ENOSPC }
+    let eio = std.sys.IoKind.Other { code: std.os.EIO }
+    provide { std.sys.MemFs } {
+        provide { FaultCtrl.Memory } {
+            provide { Fs.Fault } {
+                {
+                    let db = Database.open_writer("/auto_eio.db", "/")?
+                    defer Database.close(move db)
+                    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(v INT); INSERT INTO t VALUES(0); PRAGMA wal_autocheckpoint=1")?
+                    // Keep the WAL generation warm so synchronous=NORMAL skips the commit sync
+                    // and the first sync is ww_stable_wal inside auto_checkpoint_after_commit.
+                    FaultCtrl.arm(.Sync, eio)
+                    assert (try db.exec("INSERT INTO t VALUES(1)")) is .Err(.Io)
+                    assert !FaultCtrl.armed(.Sync)
+                    assert db.is_poisoned()
+                }
+                {
+                    let verify = Database.open_writer("/auto_eio.db", "/")?
+                    defer Database.close(move verify)
+                    assert query_count(mut verify, "SELECT count(*) FROM t WHERE v = 1")? == 1
+                }
+                // ENOSPC/EDQUOT from ww_stable_wal poisons the pager and propagates Error.Full
+                // in both shared (when supported) and exclusive WAL modes.
+                let full_codes: Vec<i32> = [std.os.ENOSPC]
+                if posix_edquot() is .Some(q) { full_codes.push(q) }
+                for ci in 0..full_codes.len() {
+                    let kind = std.sys.IoKind.Other { code: full_codes[ci] }
+                    for excl in [false, true] {
+                        let tag = if excl { "ex" } else { "sh" }
+                        let path = "/auto_full_${tag}_${ci}.db"
+                        let db = Database.open_writer(path, "/")?
+                        defer Database.close(move db)
+                        let lock_sql = if excl { "PRAGMA locking_mode=EXCLUSIVE; " } else { "" }
+                        let _ = db.exec("PRAGMA journal_mode=WAL; ${lock_sql}PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(v INT); INSERT INTO t VALUES(0); PRAGMA wal_autocheckpoint=1")?
+                        FaultCtrl.arm(.Sync, kind)
+                        assert (try db.exec("INSERT INTO t VALUES(1)")) is .Err(.Full)
+                        assert !FaultCtrl.armed(.Sync)
+                        assert db.is_poisoned()
+                    }
+                }
+                {
+                    let db = Database.open_writer("/auto_trunc.db", "/")?
+                    defer Database.close(move db)
+                    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA locking_mode=EXCLUSIVE; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(v INT); PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=1")?
+                    // Failing ww_cut poisons the pager and must preserve Error.Full (not downgrade to Error.Io).
+                    FaultCtrl.arm(.Truncate, enospc)
+                    assert (try db.exec("INSERT INTO t VALUES(1)")) is .Err(.Full)
+                    assert db.is_poisoned()
+                }
+            }
+        }
+    }
+}

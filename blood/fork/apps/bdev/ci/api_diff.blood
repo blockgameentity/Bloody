@@ -1,0 +1,459 @@
+/// `bdev ci api-diff`: compares baseline and candidate `gen-std-sig` files using
+/// [[diff_signatures]] and verifies every removed or changed symbol is documented in upgrade notes.
+namespace bdev;
+
+priv const CI_API_DIFF_USAGE: str = "usage: blood-dev ci api-diff --old-std FILE --new-std FILE [--old-pkg FILE --new-pkg FILE] [--upgrade FILE...] [--strict]\n\nDiffs validated std (and optional pkg) signature snapshots with bdev's diff_signatures.\nWhen --upgrade is provided, checks removed and changed symbols (on identifier boundaries,\nrequiring qualified names when leaf names collide and preserving full `impl ... for ...`\nidentity) against the upgrade notes. --strict requires at least one --upgrade FILE and exits\n1 if any breaking symbol is undocumented (exit 2 on usage, snapshot, or parse error).\n"
+
+priv const CI_API_MODIFIERS: [str; 4] = ["pub", "linear", "shareable", "extern"]
+priv const CI_API_KINDS: [str; 10] = ["fn", "struct", "enum", "const", "type", "service", "trait", "layer", "impl", "bundle"]
+
+@derive(std.Eq, Copy)
+priv enum CiDiffSection {
+    None,
+    Breaking,
+    Other,
+}
+
+@derive(std.Eq, std.Show)
+priv struct CiApiEntry {
+    is_impl: bool,
+    key: str,
+    qualified: str,
+    leaf: str,
+}
+
+priv fn ci_api_is_ident_byte(b: u8) -> bool { kz_isword(b) || b == '#' }
+
+priv fn ci_api_has_dot_right(haystack: str, end: u64) -> bool {
+    end + 1u64 < haystack.len && haystack.byte(end) == '.' && ci_api_is_ident_byte(haystack.byte(end + 1u64))
+}
+
+priv fn ci_api_has_dot_left(haystack: str, pos: u64) -> bool {
+    pos >= 2u64 && haystack.byte(pos - 1u64) == '.' && ci_api_is_ident_byte(haystack.byte(pos - 2u64))
+}
+
+priv fn ci_api_is_modifier(word: str) -> bool {
+    for m in CI_API_MODIFIERS {
+        if word == m { return true }
+    }
+    false
+}
+
+priv fn ci_api_is_kind(word: str) -> bool {
+    for k in CI_API_KINDS {
+        if word == k { return true }
+    }
+    false
+}
+
+priv fn ci_api_leaf(qualified: str) -> str {
+    let i: u64 = qualified.len
+    while i > 0u64 {
+        i -= 1u64
+        if qualified.byte(i) == '.' {
+            return qualified[i + 1u64..qualified.len].clone()
+        }
+    }
+    qualified.clone()
+}
+
+priv fn ci_api_is_valid_qual_name(name: str) -> bool {
+    if name.len == 0u64 { return false }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= name.len {
+        let at_end: bool = i == name.len
+        if at_end || name.byte(i) == '.' {
+            if i == start { return false }
+            let seg_start: u64 = start
+            if i - start >= 2u64 && name.byte(start) == 'r' && name.byte(start + 1u64) == '#' {
+                seg_start = start + 2u64
+            }
+            if seg_start >= i || !kz_is_ident_start(name.byte(seg_start)) { return false }
+            let k: u64 = seg_start + 1u64
+            while k < i {
+                if !kz_isword(name.byte(k)) { return false }
+                k += 1u64
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// UTF-8-safe search checking whether `haystack` contains `needle` on identifier and dotted-chain
+/// boundaries (treating `[A-Za-z0-9_#]` as identifier bytes and `.` adjacent to an identifier byte
+/// as part of the chain, while allowing sentence-ending punctuation periods). When `needle` is
+/// qualified (contains `.`), a preceding `<ident>.` also breaks the match.
+pub fn ci_api_contains_ident(haystack: str, needle: str) -> bool {
+    if needle.len == 0u64 || needle.len > haystack.len { return false }
+    let qualified: bool = needle.contains(".")
+    let from: u64 = 0u64
+    while from <= haystack.len - needle.len {
+        match std.text.find_sub_in(haystack, from, haystack.len, needle) {
+            .None => return false,
+            .Some(pos) => {
+                let end: u64 = pos + needle.len
+                let left_ok: bool = (pos == 0u64 || !ci_api_is_ident_byte(haystack.byte(pos - 1u64)))
+                    && (!qualified || !ci_api_has_dot_left(haystack, pos))
+                let right_ok: bool = (end == haystack.len || !ci_api_is_ident_byte(haystack.byte(end)))
+                    && !ci_api_has_dot_right(haystack, end)
+                if left_ok && right_ok { return true }
+                from = pos + 1u64
+            },
+        }
+    }
+    false
+}
+
+/// UTF-8-safe search checking whether `haystack` mentions `leaf` (whose full qualified path is
+/// `qualified`) as either a standalone identifier or a `.`-aligned suffix of `qualified` (such as
+/// `foo.get` or `std.foo.get` for `std.foo.get`), rejecting mismatched qualifiers (`std.other.get`,
+/// `other.get`, `bar.foo.get`) and longer dotted chains (`get.other`, `std.foo.get.other`).
+pub fn ci_api_contains_leaf(haystack: str, qualified: str, leaf: str) -> bool {
+    if leaf.len == 0u64 || leaf.len > haystack.len { return false }
+    let from: u64 = 0u64
+    while from <= haystack.len - leaf.len {
+        match std.text.find_sub_in(haystack, from, haystack.len, leaf) {
+            .None => return false,
+            .Some(pos) => {
+                let end: u64 = pos + leaf.len
+                let left_ident_ok: bool = pos == 0u64 || !ci_api_is_ident_byte(haystack.byte(pos - 1u64))
+                let right_ok: bool = (end == haystack.len || !ci_api_is_ident_byte(haystack.byte(end)))
+                    && !ci_api_has_dot_right(haystack, end)
+                if left_ident_ok && right_ok {
+                    let chain_start: u64 = pos
+                    while ci_api_has_dot_left(haystack, chain_start) {
+                        chain_start -= 2u64
+                        while chain_start > 0u64 && ci_api_is_ident_byte(haystack.byte(chain_start - 1u64)) {
+                            chain_start -= 1u64
+                        }
+                    }
+                    if chain_start == pos {
+                        return true
+                    }
+                    let chain: str = haystack[chain_start..end].clone()
+                    if qualified == chain
+                        || (qualified.len > chain.len
+                            && qualified.ends_with(chain)
+                            && qualified.byte(qualified.len - chain.len - 1u64) == '.')
+                    {
+                        return true
+                    }
+                }
+                from = pos + 1u64
+            },
+        }
+    }
+    false
+}
+
+priv fn ci_api_parse_sig_line(sig_line: str) -> Result<CiApiEntry, str> {
+    let line: str = std.text.trim(sig_line)
+    if line.len == 0u64 { return .Err("empty signature line") }
+    let n: u64 = line.len
+    let i: u64 = 0u64
+    let stripping: bool = true
+    while stripping {
+        stripping = false
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1u64 }
+        let wstart: u64 = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1u64 }
+        let word: str = line[wstart..i].clone()
+        if i < n && ci_api_is_modifier(word) {
+            stripping = true
+        } else {
+            i = wstart
+        }
+    }
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1u64 }
+    let kstart: u64 = i
+    while i < n {
+        let c: u8 = line.byte(i)
+        if c == ' ' || c == '\t' || c == '<' || c == '(' || c == '{' { break }
+        i += 1u64
+    }
+    let kind: str = line[kstart..i].clone()
+    if !ci_api_is_kind(kind) {
+        return .Err("unparseable signature line: '${line}'")
+    }
+    if kind == "impl" {
+        let brace: u64 = std.text.find_byte_in(line, i, n, '{')
+        let rest: str = std.text.trim(line[i..brace].clone())
+        if rest.len == 0u64 || rest == "for" || rest.ends_with(" for") || rest.ends_with("\tfor") {
+            return .Err("unparseable impl signature line: '${line}'")
+        }
+        if std.text.find_sub_in(rest, 0u64, rest.len, " for ") is .Some(fp) {
+            let lhs: str = std.text.trim(rest[0u64..fp].clone())
+            let rhs: str = std.text.trim(rest[fp + 5u64..rest.len].clone())
+            if lhs.len == 0u64 || rhs.len == 0u64 {
+                return .Err("unparseable impl signature line: '${line}'")
+            }
+        }
+        let full_impl: str = if rest.starts_with("<") { "impl${rest}" } else { "impl ${rest}" }
+        return .Ok(CiApiEntry {
+            is_impl: true,
+            key: full_impl.clone(),
+            qualified: full_impl,
+            leaf: "",
+        })
+    }
+    let ws_start: u64 = i
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1u64 }
+    if i == ws_start {
+        return .Err("missing symbol name in signature line: '${line}'")
+    }
+    let nstart: u64 = i
+    while i < n {
+        let c: u8 = line.byte(i)
+        if c == '(' || c == '<' || c == '{' || c == ':' || c == '=' || c == ';' || c == ',' || c == ' ' || c == '\t' {
+            break
+        }
+        i += 1u64
+    }
+    let qual: str = line[nstart..i].clone()
+    if !ci_api_is_valid_qual_name(qual) {
+        return .Err("invalid symbol name '${qual}' in signature line: '${line}'")
+    }
+    let leaf: str = ci_api_leaf(qual)
+    .Ok(CiApiEntry {
+        is_impl: false,
+        key: "${kind} ${qual}",
+        qualified: qual,
+        leaf,
+    })
+}
+
+/// Validates that an input signature snapshot at `path` is non-empty, NUL-free, contains no
+/// malformed non-comment lines, and includes at least one valid signature declaration line.
+pub fn ci_api_validate_snapshot(path: str, text: str) -> Result<(), str> {
+    let raw: [u8] = text
+    if std.bytes.find_byte_opt(raw, 0u8).is_some() {
+        return .Err("${path}: contains NUL bytes")
+    }
+    if std.text.trim(text).len == 0u64 {
+        return .Err("${path}: signature snapshot is empty")
+    }
+    let sig_count: u64 = 0u64
+    for raw_line in std.text.lines(text) {
+        let line: str = std.text.trim(raw_line)
+        if line.len == 0u64 || line.starts_with("#") { continue }
+        if ci_api_parse_sig_line(line) is .Err(e) {
+            return .Err("${path}: ${e}")
+        }
+        sig_count += 1u64
+    }
+    if sig_count == 0u64 {
+        return .Err("${path}: signature snapshot has no valid signature lines")
+    }
+    .Ok(())
+}
+
+/// Parses `## Removed` and `## Changed` sections emitted by [[diff_signatures]] and returns every
+/// undocumented removed or changed symbol (sorted, deduped). Matches on identifier boundaries,
+/// requires qualified names when two entries share a leaf name (or `kind qualified` when two
+/// entries share a qualified name), preserves full `impl ... for ...` identity, and rejects
+/// unparseable breaking lines with `.Err`.
+pub fn ci_api_diff_missing_upgrade(diff_text: str, upgrade_text: str) -> Result<Vec<str>, str> {
+    let sec: CiDiffSection = CiDiffSection.None
+    let entries: Vec<CiApiEntry> = []
+    for raw in std.text.lines(diff_text) {
+        let line: str = std.text.trim(raw)
+        if line.starts_with("## Removed") || line.starts_with("## Changed") {
+            sec = CiDiffSection.Breaking
+            continue
+        }
+        if line.starts_with("## ") {
+            sec = CiDiffSection.Other
+            continue
+        }
+        if sec == CiDiffSection.Breaking {
+            if line == "-" {
+                return .Err("unparseable breaking signature line: '-'")
+            }
+            if line.starts_with("- ") {
+                let sig: str = std.text.trim(line[2u64..line.len].clone())
+                match ci_api_parse_sig_line(sig) {
+                    .Ok(entry) => entries.push(entry),
+                    .Err(e) => return .Err(e),
+                }
+            }
+        }
+    }
+    let missing: Vec<str> = []
+    let n: u64 = entries.len()
+    for i in 0u64..n {
+        let entry: CiApiEntry = entries[i].clone()
+        if entry.is_impl {
+            if !ci_api_contains_ident(upgrade_text, entry.qualified) {
+                missing.push(entry.qualified)
+            }
+            continue
+        }
+        let dup_leaf: bool = false
+        let dup_qual: bool = false
+        for j in 0u64..n {
+            if i == j { continue }
+            let other: CiApiEntry = entries[j]
+            if other.is_impl { continue }
+            if other.qualified == entry.qualified && other.key != entry.key {
+                dup_qual = true
+            }
+            if other.leaf == entry.leaf && other.qualified != entry.qualified {
+                dup_leaf = true
+            }
+        }
+        if dup_qual {
+            if !ci_api_contains_ident(upgrade_text, entry.key) {
+                missing.push(entry.key)
+            }
+        } else if dup_leaf {
+            if !ci_api_contains_ident(upgrade_text, entry.qualified) {
+                missing.push(entry.qualified)
+            }
+        } else if !ci_api_contains_leaf(upgrade_text, entry.qualified, entry.leaf) {
+            missing.push(entry.leaf)
+        }
+    }
+    ci_sort_dedup(mut missing)
+    .Ok(missing)
+}
+
+priv fn ci_api_load_snapshot(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let text: str = match release_read_text(path) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if ci_api_validate_snapshot(path, text) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(text)
+}
+
+/// Runs `bdev ci api-diff`.
+pub fn run_ci_api_diff(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let old_std: Option<str> = .None
+    let new_std: Option<str> = .None
+    let old_pkg: Option<str> = .None
+    let new_pkg: Option<str> = .None
+    let upgrade_files: Vec<str> = []
+    let strict: bool = false
+    let i: u64 = 0u64
+    while i < args.len {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" { return ci_write_out(CI_API_DIFF_USAGE) }
+        if tok == "--old-std" {
+            if i + 1u64 >= args.len { std.sys.Stdio.eprintln("blood-dev ci api-diff: --old-std requires a value"); return 2u8 }
+            old_std = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if ci_split_flag_eq(tok, "--old-std") is .Some(v) {
+            old_std = .Some(v)
+            i += 1u64
+        } else if tok == "--new-std" {
+            if i + 1u64 >= args.len { std.sys.Stdio.eprintln("blood-dev ci api-diff: --new-std requires a value"); return 2u8 }
+            new_std = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if ci_split_flag_eq(tok, "--new-std") is .Some(v) {
+            new_std = .Some(v)
+            i += 1u64
+        } else if tok == "--old-pkg" {
+            if i + 1u64 >= args.len { std.sys.Stdio.eprintln("blood-dev ci api-diff: --old-pkg requires a value"); return 2u8 }
+            old_pkg = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if ci_split_flag_eq(tok, "--old-pkg") is .Some(v) {
+            old_pkg = .Some(v)
+            i += 1u64
+        } else if tok == "--new-pkg" {
+            if i + 1u64 >= args.len { std.sys.Stdio.eprintln("blood-dev ci api-diff: --new-pkg requires a value"); return 2u8 }
+            new_pkg = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if ci_split_flag_eq(tok, "--new-pkg") is .Some(v) {
+            new_pkg = .Some(v)
+            i += 1u64
+        } else if tok == "--upgrade" {
+            if i + 1u64 >= args.len { std.sys.Stdio.eprintln("blood-dev ci api-diff: --upgrade requires a value"); return 2u8 }
+            upgrade_files.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if ci_split_flag_eq(tok, "--upgrade") is .Some(v) {
+            upgrade_files.push(v)
+            i += 1u64
+        } else if tok == "--strict" {
+            strict = true
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("blood-dev ci api-diff: unknown argument '${tok}'")
+            return 2u8
+        }
+    }
+    let os_path: str = match old_std {
+        .Some(p) => p,
+        .None => { std.sys.Stdio.eprintln("blood-dev ci api-diff: --old-std is required"); return 2u8 },
+    }
+    let ns_path: str = match new_std {
+        .Some(p) => p,
+        .None => { std.sys.Stdio.eprintln("blood-dev ci api-diff: --new-std is required"); return 2u8 },
+    }
+    if (old_pkg is .Some(_)) != (new_pkg is .Some(_)) {
+        std.sys.Stdio.eprintln("blood-dev ci api-diff: --old-pkg and --new-pkg must be supplied together")
+        return 2u8
+    }
+    if strict && upgrade_files.len() == 0u64 {
+        std.sys.Stdio.eprintln("blood-dev ci api-diff: --strict requires at least one --upgrade FILE")
+        return 2u8
+    }
+    let old_texts: Vec<str> = []
+    let new_texts: Vec<str> = []
+    match ci_api_load_snapshot(os_path) {
+        .Ok(t) => old_texts.push(t),
+        .Err(e) => { std.sys.Stdio.eprintln("blood-dev ci api-diff: ${e}"); return 2u8 },
+    }
+    match ci_api_load_snapshot(ns_path) {
+        .Ok(t) => new_texts.push(t),
+        .Err(e) => { std.sys.Stdio.eprintln("blood-dev ci api-diff: ${e}"); return 2u8 },
+    }
+    if old_pkg is .Some(op) {
+        match ci_api_load_snapshot(op) {
+            .Ok(t) => old_texts.push(t),
+            .Err(e) => { std.sys.Stdio.eprintln("blood-dev ci api-diff: ${e}"); return 2u8 },
+        }
+    }
+    if new_pkg is .Some(np) {
+        match ci_api_load_snapshot(np) {
+            .Ok(t) => new_texts.push(t),
+            .Err(e) => { std.sys.Stdio.eprintln("blood-dev ci api-diff: ${e}"); return 2u8 },
+        }
+    }
+    let rendered: str = diff_signatures(old_texts.view_of(), new_texts.view_of())
+    let _ = ci_write_out(rendered)
+    if upgrade_files.len() > 0u64 {
+        let upgrade_text: str = ""
+        for up in upgrade_files {
+            match release_read_text(up) {
+                .Ok(t) => {
+                    let raw: [u8] = t
+                    if std.bytes.find_byte_opt(raw, 0u8).is_some() {
+                        std.sys.Stdio.eprintln("blood-dev ci api-diff: ${up}: contains NUL bytes")
+                        return 2u8
+                    }
+                    upgrade_text.push(t)
+                    upgrade_text.push("\n")
+                },
+                .Err(e) => { std.sys.Stdio.eprintln("blood-dev ci api-diff: ${e}"); return 2u8 },
+            }
+        }
+        let missing: Vec<str> = match ci_api_diff_missing_upgrade(rendered, upgrade_text) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("blood-dev ci api-diff: ${e}")
+                return 2u8
+            },
+        }
+        if missing.len() > 0u64 {
+            std.sys.Stdio.eprintln("api-diff: ${missing.len()} undocumented removed/changed symbol(s):")
+            for sym in missing { std.sys.Stdio.eprintln("  - ${sym}") }
+            if strict { return 1u8 }
+        }
+    }
+    0u8
+}

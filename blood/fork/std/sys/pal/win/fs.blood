@@ -1,0 +1,471 @@
+/// Native Win32/NT filesystem, metadata, lock, handle-relative `DirFd` (`NtCreateFile`),
+/// atomic-replace, hardlink, and path PAL (`@target(os = "windows")`).
+///
+/// Pure converters (`win_ntstatus_to_errno`, `win_filetime_to_timespec`, `win_attrs_to_mode`,
+/// `win_is_symlink_or_junction`, `win_fill_cstat_*`, `win_pack_dir_info`,
+/// `win_decode_reparse_target`, `win_join_wide_path`, `win_nt_rel_wide`) run on every host for
+/// deterministic cross-platform unit testing. Every `WinFsSys` / `WinNtSys` foreign call is
+/// guarded directly by `if std.os.target() is .Windows` so `prune_target_blocks` strips all
+/// Win32/NT symbols cleanly on Linux, macOS, and WASM builds.
+///
+/// Every entry point that acts on a raw descriptor or a path (`win_open*`, `win_read*`,
+/// `win_pread`, `win_pwrite`, `win_write_all`, `win_unlink*`, `win_mkdir*`, `win_cwd`, ...) is
+/// `std.rt.*`: only std and compiler files may name `std.rt`, so no package, not even a
+/// `caps: []` one, reaches the file system without going through `std.os` / `std.sys.Fs`.
+namespace std;
+
+// ============================================================================
+// Win32 / NT constants & `@repr(C)` ABI layouts (Win64 LLP64 verified; zero Ptr<T>)
+// ============================================================================
+
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`: passed to every `CreateFileW` and
+/// `NtCreateFile` call so concurrent readers, atomic renames, and POSIX-semantics unlinks never
+/// spuriously conflict.
+pub const std.sys.WIN_SHARE_ALL: u32 = 7u32;
+
+/// High sentinel byte offset (`0x7FFF_FFFF_0000_0000`, past EOF) locked by `LockFileEx` so
+/// mandatory Windows byte-range locks behave like POSIX advisory `flock` and never block
+/// `ReadFile` on bytes `0..256` (e.g. `compiler/drive_core/disk.blood:lock_read_raw_meta`).
+pub const std.sys.WIN_LOCK_OFFSET_LO: u32 = 0x0000_0000u32;
+pub const std.sys.WIN_LOCK_OFFSET_HI: u32 = 0x7FFF_FFFFu32;
+
+priv const WIN_GENERIC_READ: u32 = 0x8000_0000u32;
+priv const WIN_GENERIC_WRITE: u32 = 0x4000_0000u32;
+priv const WIN_DELETE: u32 = 0x0001_0000u32;
+priv const WIN_SYNCHRONIZE: u32 = 0x0010_0000u32;
+priv const WIN_FILE_LIST_DIRECTORY: u32 = 0x0000_0001u32;
+priv const WIN_FILE_TRAVERSE: u32 = 0x0000_0020u32;
+priv const WIN_FILE_READ_ATTRIBUTES: u32 = 0x0000_0080u32;
+priv const WIN_FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100u32;
+
+priv const WIN_CREATE_NEW: u32 = 1u32;
+priv const WIN_CREATE_ALWAYS: u32 = 2u32;
+priv const WIN_OPEN_EXISTING: u32 = 3u32;
+priv const WIN_OPEN_ALWAYS: u32 = 4u32;
+priv const WIN_TRUNCATE_EXISTING: u32 = 5u32;
+
+/// `NtCreateFile` `CreateDisposition` values (distinct from `CreateFileW`).
+priv const NT_FILE_OPEN: u32 = 1u32;
+priv const NT_FILE_CREATE: u32 = 2u32;
+priv const NT_FILE_OPEN_IF: u32 = 3u32;
+priv const NT_FILE_OVERWRITE: u32 = 4u32;
+priv const NT_FILE_OVERWRITE_IF: u32 = 5u32;
+
+/// `NtCreateFile` `IO_STATUS_BLOCK.Information` value when a new file was created.
+priv const NT_FILE_CREATED: u64 = 2
+
+/// `NtCreateFile` `CreateOptions` bits.
+priv const NT_OPT_DIRECTORY_FILE: u32 = 0x0000_0001u32;
+priv const NT_OPT_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020u32;
+priv const NT_OPT_NON_DIRECTORY_FILE: u32 = 0x0000_0040u32;
+priv const NT_OPT_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000u32;
+priv const NT_OPT_OPEN_REPARSE_POINT: u32 = 0x0020_0000u32;
+
+/// `OBJECT_ATTRIBUTES.Attributes`: `OBJ_CASE_INSENSITIVE` (no `OBJ_INHERIT` -> race-free `O_CLOEXEC`).
+priv const NT_OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040u32;
+
+priv const WIN_ATTR_READONLY: u32 = 0x0000_0001u32;
+priv const WIN_ATTR_HIDDEN: u32 = 0x0000_0002u32;
+priv const WIN_ATTR_SYSTEM: u32 = 0x0000_0004
+priv const WIN_ATTR_DIRECTORY: u32 = 0x0000_0010u32;
+priv const WIN_ATTR_NORMAL: u32 = 0x0000_0080u32;
+priv const WIN_ATTR_SPARSE_FILE: u32 = 0x0000_0200u32;
+priv const WIN_ATTR_REPARSE_POINT: u32 = 0x0000_0400u32;
+priv const WIN_ATTR_COMPRESSED: u32 = 0x0000_0800u32;
+priv const WIN_ATTR_OFFLINE: u32 = 0x0000_1000u32;
+priv const WIN_ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000u32;
+priv const WIN_ATTR_UNPINNED: u32 = 0x0010_0000u32;
+priv const WIN_ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000u32;
+priv const WIN_ATTR_NO_INLINE_ALLOC_MASK: u32 = WIN_ATTR_SPARSE_FILE | WIN_ATTR_COMPRESSED | WIN_ATTR_OFFLINE | WIN_ATTR_UNPINNED | WIN_ATTR_RECALL_ON_OPEN | WIN_ATTR_RECALL_ON_DATA_ACCESS;
+
+priv const WIN_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000u32;
+priv const WIN_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000u32;
+priv const WIN_FLAG_OVERLAPPED: u32 = 0x4000_0000u32;
+priv const WIN_FS_HANDLE_FLAG_INHERIT: u32 = 0x0000_0001u32;
+
+/// Windows reparse-tag name-surrogate bit (`IsReparseTagNameSurrogate(tag)`): set on symlinks,
+/// mount-point junctions, WSL symlinks, etc.; clear on `IO_REPARSE_TAG_APPEXECLINK` and cloud
+/// placeholders.
+pub const std.sys.WIN_REPARSE_NAME_SURROGATE_BIT: u32 = 0x2000_0000u32;
+pub const std.sys.WIN_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003u32;
+pub const std.sys.WIN_REPARSE_TAG_SYMLINK: u32 = 0xA000_000Cu32;
+pub const std.sys.WIN_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001Bu32;
+
+priv const WIN_FILE_INFO_BASIC: u32 = 0u32;
+priv const WIN_FILE_INFO_STANDARD: u32 = 1u32;
+priv const WIN_FILE_INFO_RENAME: u32 = 3u32;
+priv const WIN_FILE_INFO_DISPOSITION: u32 = 4u32;
+priv const WIN_FILE_INFO_ALLOCATION: u32 = 5
+priv const WIN_FILE_INFO_END_OF_FILE: u32 = 6u32;
+priv const WIN_FILE_INFO_ATTRIBUTE_TAG: u32 = 9u32;
+priv const WIN_FILE_INFO_ID_BOTH_DIR: u32 = 10u32;
+priv const WIN_FILE_INFO_ID: u32 = 18u32;
+priv const WIN_FILE_INFO_DISPOSITION_EX: u32 = 21u32;
+priv const WIN_FILE_INFO_RENAME_EX: u32 = 22u32;
+
+/// WDK `FILE_INFORMATION_CLASS::FileRenameInformation` (`10`, distinct from Win32 `FileRenameInfo = 3`).
+priv const NT_FILE_RENAME_INFORMATION: u32 = 10u32;
+
+priv const WIN_DISP_DELETE: u32 = 0x0000_0001u32;
+priv const WIN_DISP_POSIX: u32 = 0x0000_0002u32;
+priv const WIN_DISP_IGNORE_RO: u32 = 0x0000_0010u32;
+
+priv const WIN_RENAME_REPLACE: u32 = 0x0000_0001u32;
+priv const WIN_RENAME_POSIX: u32 = 0x0000_0002u32;
+priv const WIN_RENAME_IGNORE_RO: u32 = 0x0000_0040u32;
+
+priv const WIN_MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001u32;
+
+priv const WIN_LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001u32;
+priv const WIN_LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002u32;
+
+priv const WIN_FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8u32;
+
+/// Win64 byte-layout constants for variable-length and NT kernel structs packed into arena buffers
+/// (verified mechanically against Windows SDK headers in `std/os/sys_abi_tests.blood`).
+priv const WIN_FIBDI_OFF_NEXT: u64 = 0u64;
+priv const WIN_FIBDI_OFF_ATTRS: u64 = 56u64;
+priv const WIN_FIBDI_OFF_NAME_LEN: u64 = 60u64;
+priv const WIN_FIBDI_OFF_EA_SIZE: u64 = 64u64;
+priv const WIN_FIBDI_OFF_FILE_ID: u64 = 96u64;
+priv const WIN_FIBDI_OFF_NAME: u64 = 104u64;
+
+priv const WIN_FRI_OFF_FLAGS: u64 = 0u64;
+priv const WIN_FRI_OFF_ROOT: u64 = 8u64;
+priv const WIN_FRI_OFF_NAME_LEN: u64 = 16u64;
+priv const WIN_FRI_OFF_NAME: u64 = 20u64;
+
+priv const WIN_FDIX_SIZE: u64 = 4u64;
+priv const WIN_FDIX_OFF_FLAGS: u64 = 0u64;
+priv const WIN_FDI_SIZE: u64 = 1u64;
+
+priv const WIN_FBI_SIZE: u64 = 40u64;
+priv const WIN_FBI_OFF_CHANGE: u64 = 24u64;
+priv const WIN_FBI_OFF_ATTRS: u64 = 32u64;
+
+priv const WIN_FSI_SIZE: u64 = 24u64;
+
+priv const WIN_FATI_SIZE: u64 = 8u64;
+priv const WIN_FATI_OFF_TAG: u64 = 4u64;
+
+priv const WIN_FEOFI_SIZE: u64 = 8u64;
+
+priv const WIN_FIDI_SIZE: u64 = 24u64;
+priv const WIN_FIDI_OFF_VOL: u64 = 0u64;
+priv const WIN_FIDI_OFF_ID_LO: u64 = 8u64;
+priv const WIN_FIDI_OFF_ID_HI: u64 = 16u64;
+
+/// Per-`DirFd` `WinDirState` header (32 B, align 16) stored lazily in `WinFdSlot.aux_reserved`:
+/// - `0..4`   `lock: u32`   (0 = unlocked, 1 = locked; `park_u32`/`wake_all_u32`)
+/// - `4..8`   `eof: u32`    (0 = active, 1 = exhausted on `ERROR_NO_MORE_FILES`)
+/// - `8..16`  `off: u64`    (cursor byte offset inside `buf_ptr[0..limit]`)
+/// - `16..24` `limit: u64`  (valid byte limit inside `buf_ptr`, 0 when empty/EOF)
+/// - `24..32` `buf_ptr: u64` (lazy 32 KiB align-16 native batch slab; freed immediately on EOF)
+priv const WIN_DIR_STATE_BYTES: u64 = 32u64;
+priv const WIN_DIR_STATE_ALIGN: u64 = 16u64;
+priv const WIN_DIR_OFF_LOCK: u64 = 0u64;
+priv const WIN_DIR_OFF_EOF: u64 = 4u64;
+priv const WIN_DIR_OFF_OFF: u64 = 8u64;
+priv const WIN_DIR_OFF_LIMIT: u64 = 16u64;
+priv const WIN_DIR_OFF_BUF: u64 = 24u64;
+priv const WIN_DIR_SLAB_BYTES: u64 = 32768u64;
+priv const WIN_DIR_SLAB_ALIGN: u64 = 16u64;
+
+priv const WIN_USTR_SIZE: u64 = 16u64;
+priv const WIN_USTR_OFF_LEN: u64 = 0u64;
+priv const WIN_USTR_OFF_MAX_LEN: u64 = 2u64;
+priv const WIN_USTR_OFF_BUF: u64 = 8u64;
+
+priv const WIN_OA_SIZE: u64 = 48u64;
+priv const WIN_OA_OFF_LEN: u64 = 0u64;
+priv const WIN_OA_OFF_ROOT: u64 = 8u64;
+priv const WIN_OA_OFF_NAME: u64 = 16u64;
+priv const WIN_OA_OFF_ATTRS: u64 = 24u64;
+
+priv const WIN_IOSB_SIZE: u64 = 16u64;
+priv const WIN_IOSB_OFF_INFO: u64 = 8
+
+priv const WIN_ERR_INVALID_FUNCTION: u32 = 1u32;
+priv const WIN_ERR_FILE_NOT_FOUND: u32 = 2u32;
+priv const WIN_ERR_PATH_NOT_FOUND: u32 = 3u32;
+priv const WIN_ERR_TOO_MANY_OPEN_FILES: u32 = 4u32;
+priv const WIN_ERR_ACCESS_DENIED: u32 = 5u32;
+priv const WIN_ERR_INVALID_HANDLE: u32 = 6u32;
+priv const WIN_ERR_NOT_ENOUGH_MEMORY: u32 = 8u32;
+priv const WIN_ERR_NO_MORE_FILES: u32 = 18u32;
+priv const WIN_ERR_SHARING_VIOLATION: u32 = 32u32;
+priv const WIN_ERR_LOCK_VIOLATION: u32 = 33u32;
+priv const WIN_ERR_HANDLE_EOF: u32 = 38u32;
+priv const WIN_ERR_NOT_SUPPORTED: u32 = 50
+priv const WIN_ERR_INVALID_PARAMETER: u32 = 87u32;
+priv const WIN_ERR_BROKEN_PIPE: u32 = 109u32;
+priv const WIN_ERR_CALL_NOT_IMPLEMENTED: u32 = 120
+priv const WIN_ERR_INVALID_NAME: u32 = 123u32;
+priv const WIN_ERR_INVALID_LEVEL: u32 = 124
+priv const WIN_ERR_NEGATIVE_SEEK: u32 = 131u32;
+priv const WIN_ERR_NOT_LOCKED: u32 = 158u32;
+priv const WIN_ERR_BAD_PATHNAME: u32 = 161u32;
+priv const WIN_ERR_NO_DATA: u32 = 232u32;
+priv const WIN_ERR_PIPE_NOT_CONNECTED: u32 = 233u32;
+priv const WIN_ERR_MORE_DATA: u32 = 234u32;
+priv const WIN_ERR_DIRECTORY: u32 = 267u32;
+priv const WIN_ERR_IO_PENDING: u32 = 997u32;
+priv const WIN_ERR_NO_SYSTEM_RESOURCES: u32 = 1450u32;
+priv const WIN_ERR_CANT_ACCESS_FILE: u32 = 1920u32;
+priv const WIN_ERR_NOT_A_REPARSE_POINT: u32 = 4390u32;
+
+/// Win32 `GetFileType` constants (`<winbase.h>`; `WIN_FILE_TYPE_CHAR` lives in `host.blood`).
+priv const WIN_FILE_TYPE_DISK: u32 = 1
+priv const WIN_FILE_TYPE_PIPE: u32 = 3u32;
+
+/// Single-call Win32 `ReadFile`/`WriteFile` cap (`< u32::MAX` and `< std.os.IO_MAX`).
+priv const WIN_IO_CHUNK_MAX: u64 = 0x4000_0000u64;
+
+/// 100-nanosecond intervals between 1601-01-01 and 1970-01-01 UTC.
+priv const WIN_EPOCH_TICKS: u64 = 116_444_736_000_000_000u64;
+
+/// Bounded Defender / Search-Indexer sharing-violation backoff schedule in milliseconds.
+priv const WIN_BACKOFF_MS: [u64; 6] = [1u64, 2u64, 4u64, 8u64, 16u64, 32u64];
+
+/// Win64 `OVERLAPPED` (32 bytes, zero `Ptr<T>` fields).
+@derive(Copy)
+@repr(C)
+pub struct std.sys.WinOverlapped {
+    internal: u64,
+    internal_high: u64,
+    offset_low: u32,
+    offset_high: u32,
+    h_event: u64,
+}
+
+/// Win32 `WIN32_FILE_ATTRIBUTE_DATA` (36 bytes).
+@derive(Copy)
+@repr(C)
+pub struct std.sys.WinFileAttrData {
+    attrs: u32,
+    creation_lo: u32,
+    creation_hi: u32,
+    access_lo: u32,
+    access_hi: u32,
+    write_lo: u32,
+    write_hi: u32,
+    size_hi: u32,
+    size_lo: u32,
+}
+
+/// Win32 `BY_HANDLE_FILE_INFORMATION` (52 bytes).
+@derive(Copy)
+@repr(C)
+pub struct std.sys.WinByHandleFileInfo {
+    attrs: u32,
+    creation_lo: u32,
+    creation_hi: u32,
+    access_lo: u32,
+    access_hi: u32,
+    write_lo: u32,
+    write_hi: u32,
+    volume_serial: u32,
+    size_hi: u32,
+    size_lo: u32,
+    nlink: u32,
+    index_hi: u32,
+    index_lo: u32,
+}
+
+/// Win32 `FILE_BASIC_INFO` (40 bytes, align 8).
+@derive(Copy)
+@repr(C)
+pub struct std.sys.WinFileBasicInfo {
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    file_attributes: u32,
+    _pad: u32,
+}
+
+/// Win32 `FILE_STANDARD_INFO` (24 bytes, align 8).
+@derive(Copy)
+@repr(C)
+pub struct std.sys.WinFileStandardInfo {
+    alloc_size: i64,
+    eof_size: i64,
+    num_links: u32,
+    delete_pending: u8,
+    dir: u8,
+    _pad: u16,
+}
+
+/// Win32 `FILE_ATTRIBUTE_TAG_INFO` (8 bytes, align 4).
+@derive(Copy)
+@repr(C)
+pub struct std.sys.WinFileAttrTagInfo {
+    attrs: u32,
+    reparse_tag: u32,
+}
+
+/// Win32 `WIN32_FIND_DATAW` (592 bytes, align 4; `FILETIME` split into `{u32, u32}` so
+/// `reserved0` sits at exact offset `36` and `file_name` at offset `44`).
+@derive(Copy)
+@repr(C)
+pub struct std.sys.WinFindDataW {
+    attrs: u32,
+    creation_lo: u32,
+    creation_hi: u32,
+    access_lo: u32,
+    access_hi: u32,
+    write_lo: u32,
+    write_hi: u32,
+    size_hi: u32,
+    size_lo: u32,
+    reserved0: u32,
+    reserved1: u32,
+    file_name: [u16; 260],
+    alt_file_name: [u16; 14],
+}
+
+/// Win32 `kernel32.dll` filesystem-specific lock, metadata, directory, and path calls.
+/// Shared kernel32 primitives (`CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`,
+/// `GetLastError`, `GetCurrentProcessId`, `GetFileInformationByHandle`,
+/// `GetFinalPathNameByHandleW`) live in `std.rt.WinKernelSys`. All ops are infallible
+/// (`std.rt.WinKernelSys.get_last_error()` reports failures, never MSVC `_errno()`).
+@target(os: "windows")
+priv shareable extern service WinFsSys {
+    fn flush_file_buffers(h: u64) -> i32 = "FlushFileBuffers";
+    fn set_file_pointer_ex(h: u64, dist: i64, mut new_pos: i64, method: u32) -> i32 = "SetFilePointerEx";
+    fn get_file_attributes_ex_w(path: Option<std.rt.WinPtr>, info_level: u32, mut data: std.sys.WinFileAttrData) -> i32 = "GetFileAttributesExW";
+    fn get_file_information_by_handle_ex(h: u64, info_class: u32, buf: Option<std.rt.WinPtr>, buf_size: u32) -> i32 = "GetFileInformationByHandleEx";
+    fn set_file_information_by_handle(h: u64, info_class: u32, buf: Option<std.rt.WinPtr>, buf_size: u32) -> i32 = "SetFileInformationByHandle";
+    fn lock_file_ex(h: u64, flags: u32, reserved: u32, len_lo: u32, len_hi: u32, mut ov: std.sys.WinOverlapped) -> i32 = "LockFileEx";
+    fn unlock_file_ex(h: u64, reserved: u32, len_lo: u32, len_hi: u32, mut ov: std.sys.WinOverlapped) -> i32 = "UnlockFileEx";
+    fn delete_file_w(path: Option<std.rt.WinPtr>) -> i32 = "DeleteFileW";
+    fn create_directory_w(path: Option<std.rt.WinPtr>, sec: Option<std.rt.WinPtr>) -> i32 = "CreateDirectoryW";
+    fn remove_directory_w(path: Option<std.rt.WinPtr>) -> i32 = "RemoveDirectoryW";
+    fn move_file_ex_w(from: Option<std.rt.WinPtr>, to: Option<std.rt.WinPtr>, flags: u32) -> i32 = "MoveFileExW";
+    fn create_hard_link_w(to: Option<std.rt.WinPtr>, from: Option<std.rt.WinPtr>, sec: Option<std.rt.WinPtr>) -> i32 = "CreateHardLinkW";
+    fn get_current_directory_w(len: u32, buf: Option<std.rt.WinPtr>) -> u32 = "GetCurrentDirectoryW";
+    fn get_module_file_name_w(module: u64, buf: Option<std.rt.WinPtr>, size: u32) -> u32 = "GetModuleFileNameW";
+
+    fn device_io_control(h: u64, code: u32, in_buf: Option<std.rt.WinPtr>, in_size: u32, out_buf: Option<std.rt.WinPtr>, out_size: u32, mut returned: u32, ov: Option<std.rt.WinPtr>) -> i32 = "DeviceIoControl";
+    fn find_first_file_w(path: Option<std.rt.WinPtr>, mut data: std.sys.WinFindDataW) -> u64 = "FindFirstFileW";
+    fn find_close(h: u64) -> i32 = "FindClose";
+}
+
+/// Indirect calls into dynamically resolved `ntdll.dll` exports (`NtCreateFile`,
+/// `NtSetInformationFile`, `NtQueryInformationFile`, and `RtlNtStatusToDosError`, cached once in
+/// `RtRoot[ROOT_WIN_NT_*]` via `std.rt.win_nt_resolve`).
+@target(os: "windows")
+priv shareable extern service WinNtSys {
+    @indirect fn nt_create_file(
+        fp: u64,
+        mut out_handle: u64,
+        desired_access: u32,
+        obj_attrs: u64,
+        io_status: u64,
+        alloc_size: u64,
+        file_attrs: u32,
+        share_access: u32,
+        create_disp: u32,
+        create_opts: u32,
+        ea_buf: u64,
+        ea_len: u32,
+    ) -> u32;
+    @indirect fn nt_set_information_file(
+        fp: u64,
+        file_handle: u64,
+        io_status: u64,
+        file_info: u64,
+        length: u32,
+        file_info_class: u32,
+    ) -> u32;
+    @indirect fn nt_query_information_file(
+        fp: u64,
+        file_handle: u64,
+        io_status: u64,
+        file_info: u64,
+        length: u32,
+        file_info_class: u32,
+    ) -> u32
+    @indirect fn rtl_ntstatus_to_dos_error(fp: u64, status: u32) -> u32;
+}
+
+@overflow(trap) priv fn win_fs_u8_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+@overflow(trap) priv fn win_fs_u16_ptr(s: [u16]) -> u64 = @intrinsic("rt_slice_ptr");
+@overflow(trap) priv fn win_fs_u64_ptr(s: [u64]) -> u64 = @intrinsic("rt_slice_ptr");
+@overflow(trap) priv fn win_fs_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
+@overflow(trap) priv fn win_fs_load_u64(base: u64, off: u64) -> u64 = @intrinsic("rt_load_u64");
+@overflow(trap) priv fn win_fs_store_u64(base: u64, off: u64, val: u64) = @intrinsic("rt_store_u64");
+@overflow(trap) priv fn win_fs_slice_from_parts(pin: WinFdPin, addr: u64, len: u64) -> [u8] = @intrinsic("rt_slice_from_parts");
+@overflow(trap) priv fn win_wide_scratch_addr(s: std.sys.WinWideScratch) -> u64 = @intrinsic("atomic_addr");
+@overflow(trap) priv fn win_ov_addr(ov: std.sys.WinOverlapped) -> u64 = @intrinsic("atomic_addr");
+@overflow(trap) priv fn win_basic_info_addr(s: std.sys.WinFileBasicInfo) -> u64 = @intrinsic("atomic_addr");
+@overflow(trap) priv fn win_std_info_addr(s: std.sys.WinFileStandardInfo) -> u64 = @intrinsic("atomic_addr");
+@overflow(trap) priv fn win_fati_addr(s: std.sys.WinFileAttrTagInfo) -> u64 = @intrinsic("atomic_addr");
+
+@overflow(trap)
+priv fn win_fs_load_u16(base: u64, off: u64) -> u16 {
+    win_fs_load_u8(base, off).to_u16() | (win_fs_load_u8(base, off + 1u64).to_u16() << 8u16)
+}
+
+@overflow(trap)
+priv fn win_fs_load_u32(base: u64, off: u64) -> u32 {
+    win_fs_load_u8(base, off).to_u32()
+        | (win_fs_load_u8(base, off + 1u64).to_u32() << 8u32)
+        | (win_fs_load_u8(base, off + 2u64).to_u32() << 16u32)
+        | (win_fs_load_u8(base, off + 3u64).to_u32() << 24u32)
+}
+
+/// Encodes `path` into caller-owned `stk` (zero heap allocs when `<= 271` final UTF-16 units)
+/// or `heap`, rejecting non-verbatim trailing-dot/space and stream-colon aliases via
+/// [[win_require_literal_path]] with `EINVAL` and mapping `WinPathError.Empty` to `ENOENT` and
+/// `EmbeddedNul` to `EINVAL`.
+priv fn win_encode_path_errno(
+    path: str,
+    mut stk: std.sys.WinWideScratch,
+    mut heap: Vec<u16>,
+) -> std.sys.WinWideEncoded fails { std.os.Errno } {
+    win_require_literal_path(path)?
+    try {
+        std.sys.win_encode_wide_path_into(path, mut stk, mut heap)?
+    } catch {
+        std.sys.WinPathError.Empty => fail std.os.Errno { code: std.os.ENOENT },
+        std.sys.WinPathError.EmbeddedNul { .. } => fail std.os.Errno { code: std.os.EINVAL },
+    }
+}
+
+/// Both path and descriptor stats use FileIdInfo on the same pinned handle as the metadata.
+pub fn std.sys.win_fstat(raw: i32, mut st: std.sys.CStat) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let pin: WinFdPin = win_fd_pin(raw)?;
+        defer win_fd_unpin(move pin);
+        match pin.kind {
+            std.os.WinFdKind.Null => {
+                std.sys.win_pack_cstat(mut st, .None, 0x21B6, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                return
+            },
+            std.os.WinFdKind.Pipe => {
+                std.sys.win_pack_cstat(mut st, .None, 0x1180, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                return
+            },
+            std.os.WinFdKind.Socket => {
+                std.sys.win_pack_cstat(mut st, .None, 0xC180, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                return
+            },
+            std.os.WinFdKind.File | std.os.WinFdKind.Dir => {
+                win_stat_open_handle(pin.handle, mut st)?
+            },
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// `lstat` on Windows (does not follow symlinks or directory junctions).
+pub fn std.sys.win_lstat(path: str, mut st: std.sys.CStat) needs { std.os.Libc } fails { std.os.Errno } {
+    win_stat_path_mode(path, mut st, .NoFollow)?
+}
+
+/// `stat` on Windows (follows symlinks).
+pub fn std.sys.win_stat(path: str, mut st: std.sys.CStat) needs { std.os.Libc } fails { std.os.Errno } {
+    win_stat_path_mode(path, mut st, .Follow)?
+}

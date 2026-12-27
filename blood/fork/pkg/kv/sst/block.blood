@@ -1,0 +1,955 @@
+/// Columnar key-packed `B2SST01` (v3) data block writer, checksum/Zstd framing, and SIMD tag lookup.
+///
+/// Layout (uncompressed payload, little-endian header at offset 0):
+/// - `[0..4]`   `count: u32` (`>= 1`)
+/// - `[4..6]`   `flags: u16` (bit 0 = fixed key suffix, bit 1 = fixed value len, bit 2 = no duplicate keys, bit 3 = u32 offsets)
+/// - `[6..8]`   `common_len: u16` (longest common prefix of all keys in the block)
+/// - `[8..10]`  `fixed_krem: u16` (suffix length past `common_len` when fixed, else 0)
+/// - `[10..12]` `reserved: u16` (0)
+/// - `[12..16]` `fixed_vlen: u32` (value length when fixed, else 0)
+/// - `common_prefix: [u8; common_len]`
+/// - `tags: [u32; count]` (big-endian u32 of `key[common_len..common_len + 4]`, zero-padded right, stored LE)
+/// - When both key suffix and value lengths are fixed: `recs: count * [trailer: u64][key_tail][val]`.
+/// - Otherwise: `rec_ends: [u16|u32; count]` followed by `[krem: u16][trailer: u64][key_tail][val]` records.
+namespace kv;
+
+priv const COMP_TAG_NONE: u8 = 0u8
+priv const COMP_TAG_ZSTD: u8 = 1u8
+
+priv const BLK_HDR_LEN: u64 = 16u64
+priv const BLK_FLAG_FIXED_KREM: u64 = 1u64
+priv const BLK_FLAG_FIXED_VLEN: u64 = 2u64
+priv const BLK_FLAG_FIXED_BOTH: u64 = 3u64
+priv const BLK_FLAG_NO_DUP: u64 = 4u64
+priv const BLK_FLAG_WIDE_OFF: u64 = 8u64
+priv const BLK_FLAGS_KNOWN: u64 = 15u64
+priv const TAG_SIMD_LIMIT: u64 = 128u64
+
+/// Packed register-friendly probe result codes (`0` = missing, `(seq << 8) | kind` otherwise).
+/// Keeps internal point-lookup frames from copying a 40-byte `LookupHit` via `sret`.
+priv const HIT_MISSING: u64 = 0u64
+priv const HIT_PUT: u64 = value_kind_to_byte(ValueKind.Put).to_u64()
+priv const HIT_DELETED: u64 = value_kind_to_byte(ValueKind.Delete).to_u64()
+priv const HIT_BLOB: u64 = value_kind_to_byte(ValueKind.BlobRef).to_u64()
+
+priv struct BlockBuilder {
+    priv keys: std.bytes.Bytes,
+    priv key_ends: Vec<u32>,
+    priv trailers: Vec<u64>,
+    priv vals: std.bytes.Bytes,
+    priv val_ends: Vec<u32>,
+    priv stage: std.bytes.Bytes,
+    priv zstd_scratch: std.compress.zstd.CompressScratch,
+    priv zstd_out: Vec<u8>,
+    priv common_len: u64,
+    priv min_klen: u64,
+    priv max_klen: u64,
+    priv min_vlen: u64,
+    priv max_vlen: u64,
+    priv entries: u32,
+    priv has_dup: bool,
+}
+
+@derive(Copy)
+priv struct BlockFinish {
+    priv frame_len: u32,
+    priv compressed: bool,
+}
+
+@derive(Copy)
+priv struct BlockView {
+    pub count: u64,
+    pub flags: u64,
+    pub common_len: u64,
+    pub fixed_krem: u64,
+    pub fixed_tail: u64,
+    pub fixed_vlen: u64,
+    pub fixed_stride: u64,
+    pub tags_off: u64,
+    pub ends_off: u64,
+    pub recs_off: u64,
+    pub recs_len: u64,
+}
+
+@derive(Copy)
+priv struct BlockEntry {
+    pub krem: u64,
+    pub tail_off: u64,
+    pub tail_len: u64,
+    pub trailer: u64,
+    pub val_off: u64,
+    pub vlen: u64,
+}
+
+priv fn block_builder_new(cap: u64) -> BlockBuilder {
+    let est_n: u64 = if cap >= 128u64 { cap / 96u64 + 8u64 } else { 8u64 }
+    let n_cap: u64 = if est_n > 256u64 { 256u64 } else { est_n }
+    BlockBuilder {
+        keys: std.bytes.Bytes.with_capacity(n_cap * 24u64),
+        key_ends: Vec.with_capacity<u32>(n_cap),
+        trailers: Vec.with_capacity<u64>(n_cap),
+        vals: std.bytes.Bytes.with_capacity(cap + 256u64),
+        val_ends: Vec.with_capacity<u32>(n_cap),
+        stage: std.bytes.Bytes.new(),
+        zstd_scratch: std.compress.zstd.CompressScratch.new(),
+        zstd_out: Vec.new<u8>(),
+        common_len: 0u64,
+        min_klen: 0u64,
+        max_klen: 0u64,
+        min_vlen: 0u64,
+        max_vlen: 0u64,
+        entries: 0u32,
+        has_dup: false,
+    }
+}
+
+@inline
+priv fn block_builder_is_empty(b: BlockBuilder) -> bool { b.entries == 0u32 }
+
+/// Upper bound on the sealed uncompressed frame size and staged raw key/value bytes
+/// (always `>= actual`), so heavily prefix-shared keys flush before staging memory or a
+/// subsequent prefix shrink can exceed the block budget.
+@inline
+priv fn block_builder_estimated_size(b: BlockBuilder) -> u64 {
+    if b.entries == 0u32 { return BLK_HDR_LEN + BLOCK_TRAILER_LEN }
+    let n: u64 = b.entries.to_u64()
+    let cpfx: u64 = b.common_len
+    let enc: u64 = if b.min_klen == b.max_klen && b.min_vlen == b.max_vlen {
+        let krem: u64 = b.min_klen - cpfx
+        let tail: u64 = if krem > 4u64 { krem - 4u64 } else { 0u64 }
+        BLK_HDR_LEN + cpfx + n * (12u64 + tail + b.min_vlen) + BLOCK_TRAILER_LEN
+    } else {
+        let key_suffixes: u64 = b.keys.len() - n * cpfx
+        let rec_est: u64 = n * 10u64 + key_suffixes + b.vals.len()
+        let ew: u64 = if rec_est > 65535u64 { 4u64 } else { 2u64 }
+        BLK_HDR_LEN + cpfx + n * (4u64 + ew) + rec_est + BLOCK_TRAILER_LEN
+    }
+    let staged: u64 = sat_add_u64(b.keys.len(), b.vals.len())
+    if staged > enc { staged } else { enc }
+}
+
+/// Worst-case bytes one entry can add to a block frame (variable-length, wide offsets).
+@inline
+priv fn block_builder_entry_cost(key_len: u64, val_len: u64) -> u64 {
+    18u64 + key_len + val_len
+}
+
+/// Whether the block's sealed frame still fits a `u32` length (even if the new entry shrinks
+/// `common_len` to zero and forces variable/wide encoding) after adding `cost` bytes.
+@inline
+priv fn block_builder_fits_frame(b: BlockBuilder, cost: u64) -> bool {
+    let worst_cur: u64 = sat_add_u64(
+        BLK_HDR_LEN + BLOCK_TRAILER_LEN + b.entries.to_u64() * 18u64,
+        sat_add_u64(b.keys.len(), b.vals.len()),
+    )
+    sat_add_u64(worst_cur, cost) <= 0xffff_ffffu64
+}
+
+/// Appends one sorted entry `(user_key, trailer, val)` using caller-supplied `shared_with_prev`.
+/// Rejects keys past `MAX_KEY_LEN`, values past `MAX_VAL_LEN`, `shared_with_prev` past
+/// `user_key.len` or the true common prefix with the previous entry, or blocks that would
+/// overflow a `u32` frame length or entry count.
+priv fn block_builder_add_with_shared(mut b: BlockBuilder, user_key: [u8], shared_with_prev: u64, trailer: u64, val: [u8]) fails { Error } {
+    if user_key.len > MAX_KEY_LEN { fail Error.KeyTooLarge }
+    if val.len > MAX_VAL_LEN { fail Error.InvalidOption }
+    if shared_with_prev > user_key.len { fail Error.Usage }
+    if b.entries == 0xffff_ffffu32 || !block_builder_fits_frame(b, block_builder_entry_cost(user_key.len, val.len)) { fail Error.Exhausted }
+    let lcp: u64 = 0u64
+    if b.entries != 0u32 {
+        let idx_prev: u64 = b.entries.to_u64() - 1u64
+        let prev_start: u64 = if idx_prev == 0u64 { 0u64 } else { b.key_ends[idx_prev - 1u64].to_u64() }
+        let prev_end: u64 = b.key_ends[idx_prev].to_u64()
+        // Compute the true LCP so overstated hints fail Usage and partial hints keep
+        // common_len and has_dup exact.
+        lcp = std.bytes.common_prefix_len(b.keys.view_range(prev_start, prev_end), user_key)
+    }
+    if shared_with_prev > lcp { fail Error.Usage }
+    block_builder_add_lcp(mut b, user_key, lcp, trailer, val)?
+}
+
+/// Appends one entry `(user_key, trailer, val)` using a caller-proven exact `lcp` against the
+/// previous key in `b` (ignored when `b` is empty). Shared by `block_builder_add_with_shared` and
+/// `SstBuilder.add`, which already computes the exact LCP while checking sort order.
+@inline
+priv fn block_builder_add_lcp(mut b: BlockBuilder, user_key: [u8], lcp: u64, trailer: u64, val: [u8]) fails { Error } {
+    if b.entries == 0xffff_ffffu32 || !block_builder_fits_frame(b, block_builder_entry_cost(user_key.len, val.len)) { fail Error.Exhausted }
+    let klen: u64 = user_key.len
+    let vlen: u64 = val.len
+    if b.entries == 0u32 {
+        b.common_len = klen
+        b.min_klen = klen
+        b.max_klen = klen
+        b.min_vlen = vlen
+        b.max_vlen = vlen
+        b.has_dup = false
+    } else {
+        let idx_prev: u64 = b.entries.to_u64() - 1u64
+        let prev_start: u64 = if idx_prev == 0u64 { 0u64 } else { b.key_ends[idx_prev - 1u64].to_u64() }
+        let prev_len: u64 = b.key_ends[idx_prev].to_u64() - prev_start
+        if lcp < b.common_len { b.common_len = lcp }
+        if klen == prev_len && lcp == klen { b.has_dup = true }
+        if klen < b.min_klen { b.min_klen = klen }
+        if klen > b.max_klen { b.max_klen = klen }
+        if vlen < b.min_vlen { b.min_vlen = vlen }
+        if vlen > b.max_vlen { b.max_vlen = vlen }
+    }
+    if klen > 0u64 { b.keys.push_bytes(user_key) }
+    b.key_ends.push(b.keys.len().to_u32())
+    b.trailers.push(trailer)
+    if vlen > 0u64 { b.vals.push_bytes(val) }
+    b.val_ends.push(b.vals.len().to_u32())
+    b.entries = b.entries + 1u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn u32_be_at(s: [u8], off: u64) -> u32 {
+    if off >= s.len { return 0u32 }
+    u32_be_span(s, off, s.len - off)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn u32_be_span(s: [u8], off: u64, rem: u64) -> u32 {
+    if rem >= 4u64 { return std.bytes.load_u32_le(s, off).swap_bytes() }
+    let w: u32 = 0u32
+    if rem >= 1u64 { w = w | (s[off].to_u32() << 24u32) }
+    if rem >= 2u64 { w = w | (s[off + 1u64].to_u32() << 16u32) }
+    if rem >= 3u64 { w = w | (s[off + 2u64].to_u32() << 8u32) }
+    w
+}
+
+/// Encodes the buffered block entries into `dst` in columnar v3 format.
+priv fn encode_block_payload(
+    ks: [u8], key_ends: [u32], trailers: [u64], vs: [u8], val_ends: [u32],
+    n: u64, cpfx: u64, fixed_k: bool, fixed_v: bool, fixed_krem: u64, fixed_vlen: u64,
+    no_dup: bool, mut dst: std.bytes.Bytes,
+)
+    requires n >= 1u64
+    requires n <= 0xffff_ffffu64
+    requires n * 18u64 <= 0xffff_ffffu64
+    requires n <= key_ends.len
+    requires n <= trailers.len
+    requires n <= val_ends.len
+    requires cpfx <= MAX_KEY_LEN
+    requires fixed_krem <= MAX_KEY_LEN
+    requires cpfx + fixed_krem <= MAX_KEY_LEN
+    requires fixed_vlen <= 0xffff_ffffu64
+    requires cpfx <= ks.len
+    requires n * (cpfx + fixed_krem) <= ks.len
+    requires n * fixed_vlen <= vs.len
+{
+    let flags: u64 = if no_dup { BLK_FLAG_NO_DUP } else { 0u64 }
+    if fixed_k { flags = flags | BLK_FLAG_FIXED_KREM }
+    if fixed_v { flags = flags | BLK_FLAG_FIXED_VLEN }
+    let start: u64 = dst.len()
+    if fixed_k && fixed_v {
+        let tail_len: u64 = if fixed_krem > 4u64 { fixed_krem - 4u64 } else { 0u64 }
+        let stride: u64 = 8u64 + tail_len + fixed_vlen
+        let total: u64 = BLK_HDR_LEN + cpfx + n * 4u64 + n * stride
+        ensure_cap(mut dst, start + total + BLOCK_TRAILER_LEN)
+        dst.push_u32_le(n.to_u32())
+        dst.push_u16_le(flags.to_u16())
+        dst.push_u16_le(cpfx.to_u16())
+        dst.push_u16_le(fixed_krem.to_u16())
+        dst.push_u16_le(0u16)
+        dst.push_u32_le(fixed_vlen.to_u32())
+        if cpfx > 0u64 { dst.push_bytes(ks[0u64..cpfx]) }
+        let klen: u64 = cpfx + fixed_krem
+        for i in 0u64..n {
+            dst.push_u32_le(u32_be_span(ks, i * klen + cpfx, fixed_krem))
+        }
+        for i in 0u64..n {
+            dst.push_u64_le(trailers[i])
+            if tail_len > 0u64 {
+                let ke: u64 = (i + 1u64) * klen
+                dst.push_bytes(ks[ke - tail_len..ke])
+            }
+            if fixed_vlen > 0u64 {
+                let ve: u64 = (i + 1u64) * fixed_vlen
+                dst.push_bytes(vs[ve - fixed_vlen..ve])
+            }
+        }
+        return
+    }
+    let total_rec: u64 = 0u64
+    let kp: u64 = 0u64
+    let vp: u64 = 0u64
+    for i in 0u64..n {
+        let ke: u64 = key_ends[i].to_u64()
+        let ve: u64 = val_ends[i].to_u64()
+        let krem: u64 = (ke - kp) - cpfx
+        let tlen: u64 = if krem > 4u64 { krem - 4u64 } else { 0u64 }
+        total_rec = total_rec + 10u64 + tlen + (ve - vp)
+        kp = ke
+        vp = ve
+    }
+    let wide: bool = total_rec > 65535u64
+    if wide { flags = flags | BLK_FLAG_WIDE_OFF }
+    let ew: u64 = if wide { 4u64 } else { 2u64 }
+    let total: u64 = BLK_HDR_LEN + cpfx + n * (4u64 + ew) + total_rec
+    ensure_cap(mut dst, start + total + BLOCK_TRAILER_LEN)
+    dst.push_u32_le(n.to_u32())
+    dst.push_u16_le(flags.to_u16())
+    dst.push_u16_le(cpfx.to_u16())
+    dst.push_u16_le(if fixed_k { fixed_krem.to_u16() } else { 0u16 })
+    dst.push_u16_le(0u16)
+    dst.push_u32_le(if fixed_v { fixed_vlen.to_u32() } else { 0u32 })
+    if cpfx > 0u64 { dst.push_bytes(ks[0u64..cpfx]) }
+    kp = 0u64
+    for i in 0u64..n {
+        let ke: u64 = key_ends[i].to_u64()
+        let krem: u64 = (ke - kp) - cpfx
+        dst.push_u32_le(u32_be_span(ks, kp + cpfx, krem))
+        kp = ke
+    }
+    let run: u64 = 0u64
+    kp = 0u64
+    vp = 0u64
+    for i in 0u64..n {
+        let ke: u64 = key_ends[i].to_u64()
+        let ve: u64 = val_ends[i].to_u64()
+        let krem: u64 = (ke - kp) - cpfx
+        let tlen: u64 = if krem > 4u64 { krem - 4u64 } else { 0u64 }
+        run = run + 10u64 + tlen + (ve - vp)
+        if wide { dst.push_u32_le(run.to_u32()) } else { dst.push_u16_le(run.to_u16()) }
+        kp = ke
+        vp = ve
+    }
+    kp = 0u64
+    vp = 0u64
+    for i in 0u64..n {
+        let ke: u64 = key_ends[i].to_u64()
+        let ve: u64 = val_ends[i].to_u64()
+        let krem: u64 = (ke - kp) - cpfx
+        dst.push_u16_le(krem.to_u16())
+        dst.push_u64_le(trailers[i])
+        if krem > 4u64 {
+            dst.push_bytes(ks[kp + cpfx + 4u64..ke])
+        }
+        if ve > vp {
+            dst.push_bytes(vs[vp..ve])
+        }
+        kp = ke
+        vp = ve
+    }
+}
+
+priv fn BlockBuilder.reset(mut b: BlockBuilder) {
+    b.keys.clear()
+    b.key_ends.clear()
+    b.trailers.clear()
+    b.vals.clear()
+    b.val_ends.clear()
+    b.stage.clear()
+    b.zstd_out.clear()
+    b.common_len = 0u64
+    b.min_klen = 0u64
+    b.max_klen = 0u64
+    b.min_vlen = 0u64
+    b.max_vlen = 0u64
+    b.entries = 0u32
+    b.has_dup = false
+}
+
+/// Seals the block with optional Zstd compression, tag byte, and 8-byte checksum.
+priv fn block_builder_finish_into(mut b: BlockBuilder, comp: CompressionKind, csum: ChecksumKind, mut out: std.bytes.Bytes) -> BlockFinish {
+    if b.entries == 0u32 {
+        b.reset()
+        return BlockFinish { frame_len: 0u32, compressed: false }
+    }
+    let n: u64 = b.entries.to_u64()
+    let cpfx: u64 = b.common_len
+    let fixed_k: bool = b.min_klen == b.max_klen
+    let fixed_v: bool = b.min_vlen == b.max_vlen
+    let fixed_krem: u64 = if fixed_k { b.min_klen - cpfx } else { 0u64 }
+    let fixed_vlen: u64 = if fixed_v { b.min_vlen } else { 0u64 }
+    let no_dup: bool = !b.has_dup
+    let start: u64 = out.len()
+    let used_zstd: bool = false
+    match comp {
+        CompressionKind.None => {
+            encode_block_payload(
+                b.keys.view_of(), b.key_ends.view_of(), b.trailers.view_of(),
+                b.vals.view_of(), b.val_ends.view_of(),
+                n, cpfx, fixed_k, fixed_v, fixed_krem, fixed_vlen, no_dup, mut out,
+            )
+            out.push_byte(COMP_TAG_NONE)
+        }
+        CompressionKind.Zstd => {
+            b.stage.clear()
+            encode_block_payload(
+                b.keys.view_of(), b.key_ends.view_of(), b.trailers.view_of(),
+                b.vals.view_of(), b.val_ends.view_of(),
+                n, cpfx, fixed_k, fixed_v, fixed_krem, fixed_vlen, no_dup, mut b.stage,
+            )
+            let plen: u64 = b.stage.len()
+            let try_zstd: bool = plen <= MAX_DECOMPRESS_BYTES
+            if try_zstd {
+                b.zstd_out.clear()
+                let _: u64 = std.compress.zstd.compress_with_scratch_into(
+                    b.stage.view_of(), mut b.zstd_scratch, mut b.zstd_out,
+                )
+            }
+            if try_zstd && b.zstd_out.len() < plen {
+                ensure_cap(mut out, start + b.zstd_out.len() + BLOCK_TRAILER_LEN)
+                out.push_bytes(b.zstd_out.view_of())
+                out.push_byte(COMP_TAG_ZSTD)
+                used_zstd = true
+            } else {
+                ensure_cap(mut out, start + plen + BLOCK_TRAILER_LEN)
+                out.push_bytes(b.stage.view_of())
+                out.push_byte(COMP_TAG_NONE)
+            }
+        }
+    }
+    let crc: u64 = {
+        let slice: [u8] = out.view_range(start, out.len())
+        if csum is ChecksumKind.Xxh64 { xxh64(slice) } else { block_checksum(csum, slice) }
+    }
+    out.push_u64_le(crc)
+    let frame_len: u32 = (out.len() - start).to_u32()
+    b.reset()
+    BlockFinish { frame_len, compressed: used_zstd }
+}
+
+/// Checks a framed block's trailer -- its `tag` and the 8-byte checksum over `payload || tag` --
+/// and returns `(payload_len, tag)` without copying or decoding.
+priv fn block_check_frame(frame: [u8], csum: ChecksumKind) -> (u64, u8) fails { Error } {
+    if frame.len < BLOCK_TRAILER_LEN + BLK_HDR_LEN { fail Error.Corrupt }
+    let payload_len: u64 = frame.len - BLOCK_TRAILER_LEN
+    let tag: u8 = frame[payload_len]
+    let want: u64 = std.bytes.load_u64_le(frame, payload_len + 1u64)
+    let covered: [u8] = frame[0u64..payload_len + 1u64]
+    let got: u64 = if csum is ChecksumKind.Xxh64 { xxh64(covered) } else { block_checksum(csum, covered) }
+    if got != want { fail Error.Corrupt }
+    (payload_len, tag)
+}
+
+/// Whether a block trailer tag names a payload that is already plain entries.
+@inline(always)
+priv fn block_tag_is_plain(tag: u8) -> bool { tag == COMP_TAG_NONE }
+
+/// Decodes an already-checksummed block payload inside `scratch` in place and returns its length.
+priv fn block_decode_tag_bufs(
+    mut scratch: std.bytes.Bytes, payload_len: u64, tag: u8, comp: CompressionKind,
+    mut dscratch: std.compress.zstd.DecompressScratch, mut decoded: Vec<u8>,
+) -> u64 fails { Error } {
+    if payload_len > scratch.len() { fail Error.Corrupt }
+    if block_tag_is_plain(tag) {
+        scratch.truncate(payload_len)
+        return payload_len
+    }
+    if (comp is .Zstd) && tag == COMP_TAG_ZSTD {
+        decoded.clear()
+        let _: u64 = try {
+            std.compress.zstd.decompress_with_scratch_into(
+                scratch.view_range(0u64, payload_len), MAX_DECOMPRESS_BYTES,
+                mut dscratch, mut decoded,
+            )?
+        } catch { _ => fail Error.Corrupt }
+        assign_bytes(mut scratch, decoded.view_of())
+        return scratch.len()
+    }
+    fail Error.Corrupt
+}
+
+priv fn verify_and_decode_block_bufs(
+    mut scratch: std.bytes.Bytes, frame_len: u64, csum: ChecksumKind, comp: CompressionKind,
+    mut dscratch: std.compress.zstd.DecompressScratch, mut decoded: Vec<u8>,
+) -> u64 fails { Error } {
+    if frame_len < BLOCK_TRAILER_LEN + BLK_HDR_LEN || scratch.len() < frame_len { fail Error.Corrupt }
+    let (payload_len, tag) = block_check_frame(scratch.view_range(0u64, frame_len), csum)?
+    block_decode_tag_bufs(mut scratch, payload_len, tag, comp, mut dscratch, mut decoded)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_rec_end(payload: [u8], ends_off: u64, wide: bool, idx: u64) -> u64 {
+    if wide {
+        std.bytes.load_u32_le(payload, ends_off + (idx << 2u64)).to_u64()
+    } else {
+        std.bytes.load_u16_le(payload, ends_off + (idx << 1u64)).to_u64()
+    }
+}
+
+/// Parses and bounds-checks a columnar block header and section spans.
+@inline(always)
+@overflow(wrap)
+priv fn block_parse(payload: [u8]) -> BlockView fails { Error } {
+    if payload.len < BLK_HDR_LEN { fail Error.Corrupt }
+    let w0: u64 = std.bytes.load_u64_le(payload, 0u64)
+    let w1: u64 = std.bytes.load_u64_le(payload, 8u64)
+    let count: u64 = w0 & 0xffff_ffffu64
+    let flags: u64 = (w0 >> 32u64) & 0xffffu64
+    let common_len: u64 = w0 >> 48u64
+    let fixed_krem: u64 = w1 & 0xffffu64
+    let reserved: u64 = (w1 >> 16u64) & 0xffffu64
+    let fixed_vlen: u64 = w1 >> 32u64
+    if count == 0u64 || (flags & (0u64 - BLK_FLAGS_KNOWN - 1u64)) != 0u64 || reserved != 0u64 {
+        fail Error.Corrupt
+    }
+    let fixed_k: bool = (flags & BLK_FLAG_FIXED_KREM) != 0u64
+    let fixed_v: bool = (flags & BLK_FLAG_FIXED_VLEN) != 0u64
+    let wide: bool = (flags & BLK_FLAG_WIDE_OFF) != 0u64
+    if (!fixed_k && fixed_krem != 0u64) || (!fixed_v && fixed_vlen != 0u64) { fail Error.Corrupt }
+    if fixed_k && common_len + fixed_krem > MAX_KEY_LEN { fail Error.Corrupt }
+    let tags_off: u64 = BLK_HDR_LEN + common_len
+    let tags_bytes: u64 = count << 2u64
+    if !fits_to(payload.len, tags_off, tags_bytes) { fail Error.Corrupt }
+    let after_tags: u64 = tags_off + tags_bytes
+    if fixed_k && fixed_v {
+        if wide { fail Error.Corrupt }
+        let tail_len: u64 = if fixed_krem > 4u64 { fixed_krem - 4u64 } else { 0u64 }
+        let stride: u64 = 8u64 + tail_len + fixed_vlen
+        let recs_len: u64 = payload.len - after_tags
+        let prod = count.mul_wide(stride)
+        if prod.hi != 0u64 || prod.lo != recs_len { fail Error.Corrupt }
+        return BlockView {
+            count, flags, common_len, fixed_krem, fixed_tail: tail_len,
+            fixed_vlen, fixed_stride: stride, tags_off, ends_off: after_tags,
+            recs_off: after_tags, recs_len,
+        }
+    }
+    let ew: u64 = if wide { 4u64 } else { 2u64 }
+    let ends_bytes: u64 = count * ew
+    if !fits_to(payload.len, after_tags, ends_bytes) { fail Error.Corrupt }
+    let recs_off: u64 = after_tags + ends_bytes
+    let recs_len: u64 = payload.len - recs_off
+    if read_rec_end(payload, after_tags, wide, count - 1u64) != recs_len { fail Error.Corrupt }
+    BlockView {
+        count, flags, common_len, fixed_krem,
+        fixed_tail: if fixed_krem > 4u64 { fixed_krem - 4u64 } else { 0u64 },
+        fixed_vlen, fixed_stride: 0u64, tags_off, ends_off: after_tags,
+        recs_off, recs_len,
+    }
+}
+
+/// Decodes entry `idx` (`idx < bv.count`) inside a parsed block, bounds-checking variable records.
+@inline
+@overflow(wrap)
+priv fn block_entry_at(payload: [u8], bv: BlockView, idx: u64) -> BlockEntry fails { Error } {
+    if (bv.flags & BLK_FLAG_FIXED_BOTH) == BLK_FLAG_FIXED_BOTH {
+        let ro: u64 = bv.recs_off + idx * bv.fixed_stride
+        let trailer: u64 = std.bytes.load_u64_le(payload, ro)
+        let tail_off: u64 = ro + 8u64
+        return BlockEntry {
+            krem: bv.fixed_krem, tail_off, tail_len: bv.fixed_tail,
+            trailer, val_off: tail_off + bv.fixed_tail, vlen: bv.fixed_vlen,
+        }
+    }
+    let wide: bool = (bv.flags & BLK_FLAG_WIDE_OFF) != 0u64
+    let r_start: u64 = if idx == 0u64 { 0u64 } else { read_rec_end(payload, bv.ends_off, wide, idx - 1u64) }
+    let r_end: u64 = read_rec_end(payload, bv.ends_off, wide, idx)
+    if r_end < r_start || r_end > bv.recs_len { fail Error.Corrupt }
+    let r_len: u64 = r_end - r_start
+    if r_len < 10u64 { fail Error.Corrupt }
+    let ro: u64 = bv.recs_off + r_start
+    let krem: u64 = std.bytes.load_u16_le(payload, ro).to_u64()
+    if bv.common_len + krem > MAX_KEY_LEN { fail Error.Corrupt }
+    if (bv.flags & BLK_FLAG_FIXED_KREM) != 0u64 && krem != bv.fixed_krem { fail Error.Corrupt }
+    let tail_len: u64 = if krem > 4u64 { krem - 4u64 } else { 0u64 }
+    if 10u64 + tail_len > r_len { fail Error.Corrupt }
+    let vlen: u64 = r_len - 10u64 - tail_len
+    if (bv.flags & BLK_FLAG_FIXED_VLEN) != 0u64 && vlen != bv.fixed_vlen { fail Error.Corrupt }
+    let trailer: u64 = std.bytes.load_u64_le(payload, ro + 2u64)
+    let tail_off: u64 = ro + 10u64
+    BlockEntry { krem, tail_off, tail_len, trailer, val_off: tail_off + tail_len, vlen }
+}
+
+priv fn block_write_suffix_grow4(mut dst: std.bytes.Bytes, payload: [u8], tag: u32, tail_off: u64, tail_len: u64) {
+    let tag_buf: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut tag_buf, 0u64, tag.swap_bytes())
+    let _ = dst.write_spare(4u64 + tail_len, |mut w: std.bytes.SpareWriter| {
+        w.push_bytes(tag_buf)
+        if tail_len > 0u64 { w.push_bytes(payload[tail_off..tail_off + tail_len]) }
+    })
+}
+
+/// Writes `tag`'s top `min(krem, 4)` bytes plus `tail` onto `dst` starting at `common_len`.
+@inline
+@overflow(wrap)
+priv fn block_write_suffix(mut dst: std.bytes.Bytes, payload: [u8], common_len: u64, tag: u32, krem: u64, tail_off: u64, tail_len: u64) {
+    if krem == 0u64 {
+        dst.truncate(common_len)
+        return
+    }
+    if krem >= 4u64 {
+        let cur: u64 = dst.len()
+        if common_len <= cur && cur - common_len >= 4u64 && cur - common_len - 4u64 >= tail_len {
+            let total: u64 = common_len + 4u64 + tail_len
+            let s: [u8] = dst.slice_mut(common_len, total)
+            std.bytes.store_u32_le_slice(mut s, 0u64, tag.swap_bytes())
+            if tail_len > 0u64 {
+                kv_copy_bytes(mut s[4u64..4u64 + tail_len], payload[tail_off..tail_off + tail_len])
+            }
+            if cur != total { dst.truncate(total) }
+            return
+        }
+        dst.truncate(common_len)
+        block_write_suffix_grow4(mut dst, payload, tag, tail_off, tail_len)
+        return
+    }
+    dst.truncate(common_len)
+    dst.push_byte(((tag >> 24u32) & 255u32).to_u8())
+    if krem >= 2u64 { dst.push_byte(((tag >> 16u32) & 255u32).to_u8()) }
+    if krem >= 3u64 { dst.push_byte(((tag >> 8u32) & 255u32).to_u8()) }
+    if tail_len > 0u64 {
+        dst.push_bytes(payload[tail_off..tail_off + tail_len])
+    }
+}
+
+/// Returns whether entry `idx`'s suffix equals entry `prev_idx`'s suffix (same `common_prefix`).
+@inline
+@overflow(wrap)
+priv fn block_same_entry_key(payload: [u8], bv: BlockView, prev_idx: u64, idx: u64) -> bool fails { Error } {
+    let t0: u32 = std.bytes.load_u32_le(payload, bv.tags_off + (prev_idx << 2u64))
+    let t1: u32 = std.bytes.load_u32_le(payload, bv.tags_off + (idx << 2u64))
+    if t0 != t1 { return false }
+    let e0: BlockEntry = block_entry_at(payload, bv, prev_idx)?
+    let e1: BlockEntry = block_entry_at(payload, bv, idx)?
+    e0.krem == e1.krem
+        && (e1.tail_len == 0u64 || std.bytes.eq(payload[e0.tail_off..e0.tail_off + e1.tail_len], payload[e1.tail_off..e1.tail_off + e1.tail_len]))
+}
+
+/// First index in `0..count` whose sorted `u32` tag is `>= target_tag`.
+/// Uses parallel branchless SIMD counting for blocks up to `TAG_SIMD_LIMIT` (fetching all tag
+/// cache lines concurrently with zero branch misses) and branchless binary search above that.
+@inline(always)
+@overflow(wrap)
+priv fn block_tag_lower_bound(payload: [u8], tags_off: u64, tags_end: u64, target_tag: u32) -> u64
+    requires tags_off <= tags_end
+    requires tags_end <= payload.len
+    requires ((tags_end - tags_off) & 3u64) == 0u64
+{
+    let tags: [u8] = payload[tags_off..tags_end]
+    let nbytes: u64 = tags.len
+    if nbytes <= (TAG_SIMD_LIMIT << 2u64) {
+        let tv: simd<u32, 8> = std.simd.u32x8.splat(target_tag)
+        let idx: u64 = 0u64
+        let off: u64 = 0u64
+        while off + 32u64 <= nbytes {
+            let v: simd<u32, 8> = std.simd.u32x8.load(tags, off)
+            idx = idx + (v < tv).bitmask().popcount().to_u64()
+            off = off + 32u64
+        }
+        if off + 16u64 <= nbytes {
+            idx = idx + (if std.bytes.load_u32_le(tags, off) < target_tag { 1u64 } else { 0u64 })
+            idx = idx + (if std.bytes.load_u32_le(tags, off + 4u64) < target_tag { 1u64 } else { 0u64 })
+            idx = idx + (if std.bytes.load_u32_le(tags, off + 8u64) < target_tag { 1u64 } else { 0u64 })
+            idx = idx + (if std.bytes.load_u32_le(tags, off + 12u64) < target_tag { 1u64 } else { 0u64 })
+            off = off + 16u64
+        }
+        if off + 8u64 <= nbytes {
+            idx = idx + (if std.bytes.load_u32_le(tags, off) < target_tag { 1u64 } else { 0u64 })
+            idx = idx + (if std.bytes.load_u32_le(tags, off + 4u64) < target_tag { 1u64 } else { 0u64 })
+            off = off + 8u64
+        }
+        if off + 4u64 <= nbytes {
+            idx = idx + (if std.bytes.load_u32_le(tags, off) < target_tag { 1u64 } else { 0u64 })
+        }
+        return idx
+    }
+    let count: u64 = nbytes >> 2u64
+    let base: u64 = 0u64
+    let rem: u64 = count
+    while rem > 1u64 {
+        let half: u64 = rem >> 1u64
+        let probe: u64 = base + half
+        let step: u64 = if std.bytes.load_u32_le(tags, probe << 2u64) < target_tag { half } else { 0u64 }
+        base = base + step
+        rem = rem - half
+    }
+    if base < count && std.bytes.load_u32_le(tags, base << 2u64) < target_tag {
+        base = base + 1u64
+    }
+    base
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn block_lower_bound_tail(payload: [u8], bv: BlockView, target: [u8], cpfx: u64, t_krem: u64, t_tag: u32, start: u64) -> u64 fails { Error }
+    requires bv.tags_off <= bv.ends_off
+    requires bv.ends_off <= payload.len
+    requires ((bv.ends_off - bv.tags_off) >> 2u64) == bv.count
+    requires cpfx <= MAX_KEY_LEN
+    requires cpfx <= target.len
+    requires t_krem == target.len - cpfx
+{
+    let tags: [u8] = payload[bv.tags_off..bv.ends_off]
+    let count: u64 = tags.len >> 2u64
+    let t_tail_off: u64 = if cpfx + 4u64 <= target.len { cpfx + 4u64 } else { target.len }
+    let t_tail: [u8] = target[t_tail_off..target.len]
+    let i: u64 = start
+    while i < count && std.bytes.load_u32_le(tags, i << 2u64) == t_tag {
+        let e: BlockEntry = block_entry_at(payload, bv, i)?
+        if e.krem <= 4u64 || t_krem <= 4u64 {
+            if e.krem >= t_krem { return i }
+        } else {
+            let lim: u64 = if e.tail_len < t_tail.len { e.tail_len } else { t_tail.len }
+            let e_tail: [u8] = payload[e.tail_off..e.tail_off + lim]
+            let d: u64 = std.bytes.common_prefix_len(e_tail, t_tail[0u64..lim])
+            if d < lim {
+                if e_tail[d] > t_tail[d] { return i }
+            } else if e.tail_len >= t_tail.len {
+                return i
+            }
+        }
+        i = i + 1u64
+    }
+    i
+}
+
+@cold
+priv fn block_cpfx_mismatch(payload: [u8], cpfx: u64, count: u64, target: [u8]) -> u64 {
+    let lim: u64 = if cpfx < target.len { cpfx } else { target.len }
+    let d: u64 = std.bytes.common_prefix_len(payload[BLK_HDR_LEN..BLK_HDR_LEN + lim], target[0u64..lim])
+    if d < lim {
+        if payload[BLK_HDR_LEN + d] < target[d] { count } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+/// First entry index in `0..bv.count` whose key is `>= target` (or `bv.count` if all sort before).
+@overflow(wrap)
+priv fn block_lower_bound(payload: [u8], bv: BlockView, target: [u8]) -> u64 fails { Error } {
+    let cpfx: u64 = bv.common_len
+    if cpfx > 0u64 && (target.len < cpfx || !kv_bytes_eq(payload[BLK_HDR_LEN..BLK_HDR_LEN + cpfx], target[0u64..cpfx])) {
+        return block_cpfx_mismatch(payload, cpfx, bv.count, target)
+    }
+    let t_krem: u64 = target.len - cpfx
+    let t_tag: u32 = u32_be_at(target, cpfx)
+    let i: u64 = block_tag_lower_bound(payload, bv.tags_off, bv.ends_off, t_tag)
+    block_lower_bound_tail(payload, bv, target, cpfx, t_krem, t_tag, i)?
+}
+
+/// First entry index in `start_i..bv.count` whose key is `>= target`, probing a few adjacent tags
+/// first so narrow same-block prefix/range scans skip a second full-block SIMD tag scan.
+@overflow(wrap)
+priv fn block_lower_bound_from(payload: [u8], bv: BlockView, start_i: u64, target: [u8]) -> u64 fails { Error }
+    requires bv.common_len <= MAX_KEY_LEN
+    requires BLK_HDR_LEN <= payload.len
+    requires bv.common_len <= payload.len - BLK_HDR_LEN
+    requires bv.tags_off <= bv.ends_off
+    requires bv.ends_off <= payload.len
+    requires ((bv.ends_off - bv.tags_off) >> 2u64) == bv.count
+{
+    let tags: [u8] = payload[bv.tags_off..bv.ends_off]
+    let count: u64 = tags.len >> 2u64
+    if start_i >= count { return count }
+    let cpfx: u64 = bv.common_len
+    if cpfx > 0u64 && (target.len < cpfx || !kv_bytes_eq(payload[BLK_HDR_LEN..BLK_HDR_LEN + cpfx], target[0u64..cpfx])) {
+        let pos: u64 = block_cpfx_mismatch(payload, cpfx, count, target)
+        return if pos < start_i { start_i } else { pos }
+    }
+    let t_krem: u64 = target.len - cpfx
+    let t_tag: u32 = u32_be_at(target, cpfx)
+    let near_end: u64 = if count - start_i < 8u64 { count } else { start_i + 8u64 }
+    let j: u64 = start_i
+    while j < near_end {
+        if std.bytes.load_u32_le(tags, j << 2u64) >= t_tag {
+            return block_lower_bound_tail(payload, bv, target, cpfx, t_krem, t_tag, j)?
+        }
+        j = j + 1u64
+    }
+    if j == bv.count { return bv.count }
+    let i: u64 = block_lower_bound(payload, bv, target)?
+    if i < j { j } else { i }
+}
+
+@cold
+priv fn emit_packed_rare(kb: u64, payload: [u8], val_off: u64, vlen: u64, mut out: std.bytes.Bytes) -> u64 fails { Error } {
+    if kb == HIT_DELETED { return HIT_DELETED }
+    if kb == HIT_BLOB {
+        if vlen != BLOB_PTR_LEN { fail Error.Corrupt }
+        assign_bytes(mut out, payload[val_off..val_off + vlen])
+        return HIT_BLOB
+    }
+    fail Error.Corrupt
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn emit_packed_at(payload: [u8], trailer: u64, val_off: u64, vlen: u64, mut out: std.bytes.Bytes) -> u64 fails { Error } {
+    let kb: u64 = trailer & 255u64
+    let seq_bits: u64 = ((trailer >> 8u64) ^ MAX_SEQ) << 8u64
+    if kb == HIT_PUT {
+        assign_bytes(mut out, payload[val_off..val_off + vlen])
+        return seq_bits | HIT_PUT
+    }
+    emit_packed_rare(kb, payload, val_off, vlen, mut out)? | seq_bits
+}
+
+/// Converts a packed probe code (`0` = missing, `(seq << 8) | kind` otherwise) into `LookupHit`.
+/// Used only by public `LookupHit`-returning APIs; `KvDb.get_into` inspects the code directly.
+priv fn unpack_lookup_hit(packed: u64, out: [u8]) -> LookupHit fails { Error } {
+    if packed == HIT_MISSING { return LookupHit.Missing }
+    let seq: u64 = packed >> 8u64
+    let kb: u64 = packed & 255u64
+    if kb == HIT_PUT { return LookupHit.Put { seq } }
+    if kb == HIT_DELETED { return LookupHit.Deleted { seq } }
+    if kb == HIT_BLOB { return LookupHit.BlobRef { seq, ptr: BlobPtr.decode(out)? } }
+    fail Error.Corrupt
+}
+
+@overflow(wrap)
+priv fn block_get_var_packed_into(
+    payload: [u8], bv: BlockView, target: [u8], t_krem: u64, t_tail_off: u64,
+    t_tag: u32, start_i: u64, no_dup: bool, snap_seq: u64, mut out: std.bytes.Bytes,
+) -> u64 fails { Error }
+    requires bv.tags_off <= bv.ends_off
+    requires bv.ends_off <= payload.len
+    requires ((bv.ends_off - bv.tags_off) >> 2u64) == bv.count
+    requires t_tail_off <= target.len
+    requires t_krem <= target.len
+    requires (t_krem <= 4u64 && t_tail_off == target.len) || (t_krem > 4u64 && target.len - t_tail_off == t_krem - 4u64)
+{
+    let tags: [u8] = payload[bv.tags_off..bv.ends_off]
+    let count: u64 = tags.len >> 2u64
+    let t_tail: [u8] = target[t_tail_off..target.len]
+    let i: u64 = start_i
+    while i < count {
+        if i != start_i && std.bytes.load_u32_le(tags, i << 2u64) != t_tag { break }
+        let e: BlockEntry = block_entry_at(payload, bv, i)?
+        if e.krem == t_krem && (e.tail_len == 0u64 || std.bytes.eq(payload[e.tail_off..e.tail_off + e.tail_len], t_tail)) {
+            if unpack_seq(e.trailer) <= snap_seq {
+                return emit_packed_at(payload, e.trailer, e.val_off, e.vlen, mut out)?
+            }
+            if no_dup { return HIT_MISSING }
+        }
+        i = i + 1u64
+    }
+    HIT_MISSING
+}
+
+@cold
+priv fn block_get_fixed_more(
+    payload: [u8], tags_off: u64, recs_off: u64, count: u64,
+    tail_len: u64, stride: u64, vlen: u64, target: [u8], t_tail_off: u64,
+    t_tag: u32, start_i: u64, no_dup: bool, snap_seq: u64, mut out: std.bytes.Bytes,
+) -> u64 fails { Error }
+    requires tags_off <= recs_off
+    requires recs_off <= payload.len
+    requires ((recs_off - tags_off) >> 2u64) == count
+    requires count <= 0xffff_ffffu64
+    requires tail_len <= MAX_KEY_LEN
+    requires vlen <= 0xffff_ffffu64
+    requires stride == 8u64 + tail_len + vlen
+    requires count <= (payload.len - recs_off) / stride
+    requires count * stride == payload.len - recs_off
+    requires t_tail_off <= target.len
+    requires tail_len == target.len - t_tail_off
+{
+    let tags: [u8] = payload[tags_off..recs_off]
+    let n: u64 = tags.len >> 2u64
+    let lim: u64 = if n < count { n } else { count }
+    let head: u64 = 8u64 + tail_len
+    let t_tail: [u8] = target[t_tail_off..target.len]
+    let i: u64 = start_i
+    while i < lim && std.bytes.load_u32_le(tags, i << 2u64) == t_tag {
+        let re: u64 = recs_off + (i + 1u64) * stride
+        let ro: u64 = re - stride
+        if tail_len == 0u64 || kv_bytes_eq(payload[ro + 8u64..ro + head], t_tail) {
+            let tr: u64 = std.bytes.load_u64_le(payload, ro)
+            if unpack_seq(tr) <= snap_seq {
+                return emit_packed_at(payload, tr, ro + head, vlen, mut out)?
+            }
+            if no_dup { return HIT_MISSING }
+        }
+        i = i + 1u64
+    }
+    HIT_MISSING
+}
+
+@overflow(wrap)
+priv fn block_get_var_entry(
+    payload: [u8], count: u64, flags: u64, cpfx: u64, fixed_krem: u64, fixed_vlen: u64,
+    tags_off: u64, after_tags: u64, wide: bool, target: [u8], snap_seq: u64, mut out: std.bytes.Bytes,
+) -> u64 fails { Error } {
+    let ew: u64 = if wide { 4u64 } else { 2u64 }
+    let ends_bytes: u64 = count * ew
+    if !fits_to(payload.len, after_tags, ends_bytes) { fail Error.Corrupt }
+    let recs_off: u64 = after_tags + ends_bytes
+    let recs_len: u64 = payload.len - recs_off
+    if read_rec_end(payload, after_tags, wide, count - 1u64) != recs_len { fail Error.Corrupt }
+    let bv: BlockView = BlockView {
+        count, flags, common_len: cpfx, fixed_krem,
+        fixed_tail: if fixed_krem > 4u64 { fixed_krem - 4u64 } else { 0u64 },
+        fixed_vlen, fixed_stride: 0u64, tags_off, ends_off: after_tags,
+        recs_off, recs_len,
+    }
+    if target.len < cpfx { return HIT_MISSING }
+    if cpfx > 0u64 && !kv_bytes_eq(payload[BLK_HDR_LEN..BLK_HDR_LEN + cpfx], target[0u64..cpfx]) { return HIT_MISSING }
+    let t_krem: u64 = target.len - cpfx
+    if (flags & BLK_FLAG_FIXED_KREM) != 0u64 && t_krem != fixed_krem { return HIT_MISSING }
+    let t_tag: u32 = u32_be_at(target, cpfx)
+    let i: u64 = block_tag_lower_bound(payload, tags_off, after_tags, t_tag)
+    if i >= count || std.bytes.load_u32_le(payload, tags_off + (i << 2u64)) != t_tag {
+        return HIT_MISSING
+    }
+    let no_dup: bool = (flags & BLK_FLAG_NO_DUP) != 0u64
+    block_get_var_packed_into(payload, bv, target, t_krem, if t_krem > 4u64 { cpfx + 4u64 } else { target.len }, t_tag, i, no_dup, snap_seq, mut out)?
+}
+
+/// Zero-allocation point lookup returning a packed `u64` code (`0` = missing, `(seq << 8) | kind`).
+/// Decodes the fixed-width header inline without copying an 88-byte `BlockView` or 40-byte `LookupHit`.
+@overflow(wrap)
+priv fn block_get_packed_into(payload: [u8], target: [u8], snap_seq: u64, mut out: std.bytes.Bytes) -> u64 fails { Error } {
+    if payload.len < BLK_HDR_LEN { fail Error.Corrupt }
+    let w0: u64 = std.bytes.load_u64_le(payload, 0u64)
+    let w1: u64 = std.bytes.load_u64_le(payload, 8u64)
+    let count: u64 = w0 & 0xffff_ffffu64
+    let flags: u64 = (w0 >> 32u64) & 0xffffu64
+    let cpfx: u64 = w0 >> 48u64
+    let fixed_krem: u64 = w1 & 0xffffu64
+    let reserved: u64 = (w1 >> 16u64) & 0xffffu64
+    let fixed_vlen: u64 = w1 >> 32u64
+    if count == 0u64 || (flags & (0u64 - BLK_FLAGS_KNOWN - 1u64)) != 0u64 || reserved != 0u64 {
+        fail Error.Corrupt
+    }
+    let fixed_k: bool = (flags & BLK_FLAG_FIXED_KREM) != 0u64
+    let fixed_v: bool = (flags & BLK_FLAG_FIXED_VLEN) != 0u64
+    let wide: bool = (flags & BLK_FLAG_WIDE_OFF) != 0u64
+    if (!fixed_k && fixed_krem != 0u64) || (!fixed_v && fixed_vlen != 0u64) { fail Error.Corrupt }
+    if fixed_k && cpfx + fixed_krem > MAX_KEY_LEN { fail Error.Corrupt }
+    let tags_off: u64 = BLK_HDR_LEN + cpfx
+    let tags_bytes: u64 = count << 2u64
+    if !fits_to(payload.len, tags_off, tags_bytes) { fail Error.Corrupt }
+    let after_tags: u64 = tags_off + tags_bytes
+    if !(fixed_k && fixed_v) {
+        return block_get_var_entry(payload, count, flags, cpfx, fixed_krem, fixed_vlen, tags_off, after_tags, wide, target, snap_seq, mut out)?
+    }
+    if wide { fail Error.Corrupt }
+    let tail_len: u64 = if fixed_krem > 4u64 { fixed_krem - 4u64 } else { 0u64 }
+    let stride: u64 = 8u64 + tail_len + fixed_vlen
+    let recs_len: u64 = payload.len - after_tags
+    let prod = count.mul_wide(stride)
+    if prod.hi != 0u64 || prod.lo != recs_len { fail Error.Corrupt }
+    if target.len != cpfx + fixed_krem { return HIT_MISSING }
+    if cpfx > 0u64 && !kv_bytes_eq(payload[BLK_HDR_LEN..BLK_HDR_LEN + cpfx], target[0u64..cpfx]) { return HIT_MISSING }
+    let t_tag: u32 = u32_be_at(target, cpfx)
+    let i: u64 = block_tag_lower_bound(payload, tags_off, after_tags, t_tag)
+    if i >= count || std.bytes.load_u32_le(payload, tags_off + (i << 2u64)) != t_tag {
+        return HIT_MISSING
+    }
+    let t_tail_off: u64 = cpfx + 4u64
+    let ro: u64 = after_tags + i * stride
+    if tail_len == 0u64 || kv_bytes_eq(payload[ro + 8u64..ro + 8u64 + tail_len], target[t_tail_off..t_tail_off + tail_len]) {
+        let tr: u64 = std.bytes.load_u64_le(payload, ro)
+        if unpack_seq(tr) <= snap_seq {
+            return emit_packed_at(payload, tr, ro + 8u64 + tail_len, fixed_vlen, mut out)?
+        }
+        if (flags & BLK_FLAG_NO_DUP) != 0u64 { return HIT_MISSING }
+    }
+    block_get_fixed_more(payload, tags_off, after_tags, count, tail_len, stride, fixed_vlen, target, if tail_len > 0u64 { t_tail_off } else { target.len }, t_tag, i + 1u64, (flags & BLK_FLAG_NO_DUP) != 0u64, snap_seq, mut out)?
+}
+
+/// Zero-allocation point lookup inside a decoded columnar block using SIMD tag scan + direct
+/// contiguous record fetch (no serial prefix-delta pointer chain across the block).
+@inline
+@overflow(wrap)
+priv fn block_get_into(payload: [u8], target: [u8], snap_seq: u64, mut out: std.bytes.Bytes) -> LookupHit fails { Error } {
+    let packed: u64 = block_get_packed_into(payload, target, snap_seq, mut out)?
+    unpack_lookup_hit(packed, out.view_of())?
+}

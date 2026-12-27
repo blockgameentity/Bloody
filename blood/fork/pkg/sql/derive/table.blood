@@ -1,0 +1,806 @@
+/// Compile-time `@derive(sql.Table)` implementation.
+namespace sql;
+
+priv const MAX_SQL_TYPE_LEN: u64 = 128u64
+priv const MAX_DEFAULT_EXPR_LEN: u64 = 256u64
+
+@derive(Copy, Eq)
+priv enum ColSqlKind {
+    Int32,
+    Int64,
+    Float32,
+    Float64,
+    Bool,
+    Text,
+    Blob,
+    Custom,
+}
+
+priv struct PlannedCol {
+    priv name: str,
+    priv kind: ColSqlKind,
+    priv custom_type: str,
+    priv sql_type: str,
+    priv nullable: bool,
+    priv primary_key: bool,
+    priv unique: bool,
+    priv default_expr: Option<str>,
+}
+
+/// Validate an explicit `@sql.Table(sql_type: "...")` fragment against strict SQL type tokens:
+/// non-empty, <= 128 bytes, leading ASCII letter, no trailing space, characters restricted to
+/// `[A-Za-z0-9_(), ]`, balanced non-empty parentheses, and commas only inside parentheses.
+priv fn is_valid_sql_type(s: str) -> bool {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n == 0u64 || n > MAX_SQL_TYPE_LEN { return false }
+    if !std.text.is_ascii_alpha(bs[0u64]) || bs[n - 1u64] == 32u8 { return false }
+    let depth: u64 = 0u64
+    let prev_sig: u8 = 0u8
+    for i in 0u64..n {
+        let b: u8 = bs[i]
+        if std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == 95u8 {
+            prev_sig = b
+        } else if b == 32u8 {
+            continue
+        } else if b == 40u8 {
+            depth += 1u64
+            prev_sig = b
+        } else if b == 41u8 {
+            if depth == 0u64 || prev_sig == 40u8 || prev_sig == 44u8 { return false }
+            depth -= 1u64
+            prev_sig = b
+        } else if b == 44u8 {
+            if depth == 0u64 || prev_sig == 40u8 || prev_sig == 44u8 { return false }
+            prev_sig = b
+        } else {
+            return false
+        }
+    }
+    depth == 0u64
+}
+
+/// Validate an explicit `@sql.Table(default_expr: "...")` SQL default literal or expression:
+/// non-empty, <= 256 bytes, no leading/trailing space, printable ASCII only, no `;`, `--`, `/*`,
+/// `"`, `` ` ``, or `\`, balanced single-quoted literals (with `''` escapes), balanced parentheses,
+/// and commas only inside parentheses.
+priv fn is_valid_default_expr(s: str) -> bool {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n == 0u64 || n > MAX_DEFAULT_EXPR_LEN { return false }
+    if bs[0u64] == 32u8 || bs[n - 1u64] == 32u8 { return false }
+    let in_quote: bool = false
+    let depth: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b < 32u8 || b >= 127u8 || b == 92u8 || b == 59u8 || b == 34u8 || b == 96u8 {
+            return false
+        }
+        if b == 45u8 && i + 1u64 < n && bs[i + 1u64] == 45u8 { return false }
+        if b == 47u8 && i + 1u64 < n && bs[i + 1u64] == 42u8 { return false }
+        if in_quote {
+            if b == 39u8 {
+                if i + 1u64 < n && bs[i + 1u64] == 39u8 {
+                    i += 2u64
+                } else {
+                    in_quote = false
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        } else if b == 39u8 {
+            in_quote = true
+            i += 1u64
+        } else if b == 40u8 {
+            depth += 1u64
+            i += 1u64
+        } else if b == 41u8 {
+            if depth == 0u64 { return false }
+            depth -= 1u64
+            i += 1u64
+        } else if b == 44u8 {
+            if depth == 0u64 { return false }
+            i += 1u64
+        } else if std.text.is_ascii_alpha(b)
+            || std.text.is_ascii_digit(b)
+            || b == 95u8
+            || b == 46u8
+            || b == 43u8
+            || b == 45u8
+            || b == 32u8
+        {
+            i += 1u64
+        } else {
+            return false
+        }
+    }
+    !in_quote && depth == 0u64
+}
+
+priv fn classify_col_type(s: std.meta.Schema, ty: std.meta.Ty) -> (ColSqlKind, bool) {
+    if ty.id >= s.types.len() { return (ColSqlKind.Custom, false) }
+    match s.types[ty.id] {
+        std.meta.TyNode.Bool => (ColSqlKind.Bool, false),
+        std.meta.TyNode.Str => (ColSqlKind.Text, false),
+        std.meta.TyNode.Scalar { kind } => match kind {
+            std.meta.Scalar.I8
+            | std.meta.Scalar.I16
+            | std.meta.Scalar.I32
+            | std.meta.Scalar.U8
+            | std.meta.Scalar.U16 => (ColSqlKind.Int32, false),
+            std.meta.Scalar.I64
+            | std.meta.Scalar.U32
+            | std.meta.Scalar.U64 => (ColSqlKind.Int64, false),
+            std.meta.Scalar.F32 => (ColSqlKind.Float32, false),
+            std.meta.Scalar.F64 => (ColSqlKind.Float64, false),
+            _ => (ColSqlKind.Custom, false),
+        },
+        std.meta.TyNode.Named { def, args } => {
+            let path = def_canonical_path(s, def)
+            if path == "std.Vec" {
+                (ColSqlKind.Blob, false)
+            } else if path == "std.Option" {
+                match single_type_arg(s, def, args) {
+                    Option.Some(inner) => {
+                        let (inner_kind, _) = classify_col_type(s, inner)
+                        (inner_kind, true)
+                    },
+                    Option.None => (ColSqlKind.Custom, true),
+                }
+            } else {
+                (ColSqlKind.Custom, false)
+            }
+        },
+        _ => (ColSqlKind.Custom, false),
+    }
+}
+
+priv fn col_kind_canonical_sql(k: ColSqlKind) -> str {
+    match k {
+        ColSqlKind.Int32 => "INTEGER",
+        ColSqlKind.Int64 => "BIGINT",
+        ColSqlKind.Float32 => "REAL",
+        ColSqlKind.Float64 => "DOUBLE PRECISION",
+        ColSqlKind.Bool => "BOOLEAN",
+        ColSqlKind.Text => "TEXT",
+        ColSqlKind.Blob => "BLOB",
+        ColSqlKind.Custom => "TEXT",
+    }
+}
+
+priv fn col_kind_dialect_sql(dialect: Dialect, k: ColSqlKind) -> str {
+    match dialect {
+        Dialect.Sqlite => match k {
+            ColSqlKind.Int32 | ColSqlKind.Int64 | ColSqlKind.Bool => "INTEGER",
+            ColSqlKind.Float32 | ColSqlKind.Float64 => "REAL",
+            ColSqlKind.Text | ColSqlKind.Custom => "TEXT",
+            ColSqlKind.Blob => "BLOB",
+        },
+        Dialect.Postgres => match k {
+            ColSqlKind.Blob => "BYTEA",
+            _ => col_kind_canonical_sql(k),
+        },
+        Dialect.Mysql | Dialect.Duckdb => col_kind_canonical_sql(k),
+    }
+}
+
+priv fn build_create_table_sql(dialect: Dialect, table: str, cols: Vec<PlannedCol>) -> str {
+    let buf: str = std.text.with_capacity(64u64 + cols.len() * 32u64)
+    std.text.push(mut buf, "CREATE TABLE IF NOT EXISTS ")
+    push_ident_raw(dialect, mut buf, table)
+    std.text.push(mut buf, " (")
+    for i in 0u64..cols.len() {
+        if i > 0u64 { std.text.push(mut buf, ", ") }
+        let c = cols[i]
+        push_ident_raw(dialect, mut buf, c.name)
+        std.text.push_byte(mut buf, 32u8)
+        let ty_sql: str = if c.custom_type.len() > 0u64 {
+            c.custom_type
+        } else {
+            col_kind_dialect_sql(dialect, c.kind)
+        }
+        std.text.push(mut buf, ty_sql)
+        if c.primary_key { std.text.push(mut buf, " PRIMARY KEY") }
+        if !c.nullable { std.text.push(mut buf, " NOT NULL") }
+        if c.unique { std.text.push(mut buf, " UNIQUE") }
+        if c.default_expr is Option.Some(de) {
+            std.text.push(mut buf, " DEFAULT ")
+            std.text.push(mut buf, de)
+        }
+    }
+    std.text.push_byte(mut buf, 41u8)
+    buf
+}
+
+/// Read an optional `@sql.Table(name: "...")` attribute from the target struct header via
+/// `std.meta.def_attrs`, refusing any field-only key, duplicate, empty string, or invalid ident.
+priv fn parse_table_header_name(s: std.meta.Schema) -> Option<str> fails { std.meta.Refused } {
+    let attrs: Vec<std.meta.AttrArg> = std.meta.def_attrs(s, s.target)
+    if attrs.len() == 0u64 { return Option<str>.None }
+    for i in 0u64..attrs.len() {
+        let Option.Some(a) = attrs.get_view(i) else { continue }
+        if a.key != "name" {
+            fail refuse(
+                "",
+                "only `name` is supported on a @sql.Table struct header; move `".concat(a.key).concat("` to a field"),
+            )
+        }
+    }
+    let has_name: bool = std.meta.has_attr(attrs, "name")?
+    if !has_name { return Option<str>.None }
+    let v: str = std.meta.attr_str(attrs, "name", "")?
+    if v.len() == 0u64 {
+        fail refuse("", "@sql.Table(name: ...) must not be empty")
+    }
+    if !is_valid_ident(v) {
+        fail refuse("", "invalid sql.Table name identifier `".concat(v).concat("`"))
+    }
+    Option.Some(v)
+}
+
+priv struct TableUses {
+    priv col: std.meta.Def,
+    priv column_def: std.meta.Def,
+    priv derive_col: std.meta.Def,
+    priv dialect: std.meta.Def,
+    priv query: std.meta.Def,
+    priv table_ident: std.meta.Def,
+    priv table_cols: std.meta.Def,
+    priv table_cols_as: std.meta.Def,
+    priv table_find: std.meta.Def,
+    priv table_insert: std.meta.Def,
+    priv table_update: std.meta.Def,
+    priv table_delete: std.meta.Def,
+    priv encode_param: std.meta.Def,
+    priv row: std.meta.Def,
+    priv decode_at: std.meta.Def,
+    priv db: std.meta.Def,
+    priv option: std.meta.Def,
+    priv vec: std.meta.Def,
+}
+
+priv fn load_table_uses(s: std.meta.Schema) -> TableUses fails { std.meta.Refused } {
+    TableUses {
+        col: std.meta.declared_use(s, "sql.Col")?,
+        column_def: std.meta.declared_use(s, "sql.ColumnDef")?,
+        derive_col: std.meta.declared_use(s, "sql.internal.derive_col")?,
+        dialect: std.meta.declared_use(s, "sql.Dialect")?,
+        query: std.meta.declared_use(s, "sql.Query")?,
+        table_ident: std.meta.declared_use(s, "sql.internal.table_ident")?,
+        table_cols: std.meta.declared_use(s, "sql.internal.table_cols")?,
+        table_cols_as: std.meta.declared_use(s, "sql.internal.table_cols_as")?,
+        table_find: std.meta.declared_use(s, "sql.internal.table_find")?,
+        table_insert: std.meta.declared_use(s, "sql.internal.table_insert")?,
+        table_update: std.meta.declared_use(s, "sql.internal.table_update")?,
+        table_delete: std.meta.declared_use(s, "sql.internal.table_delete")?,
+        encode_param: std.meta.declared_use(s, "sql.internal.encode_param")?,
+        row: std.meta.declared_use(s, "sql.Row")?,
+        decode_at: std.meta.declared_use(s, "sql.internal.decode_at")?,
+        db: std.meta.declared_use(s, "sql.Db")?,
+        option: std.meta.declared_use(s, "std.Option")?,
+        vec: std.meta.declared_use(s, "std.Vec")?,
+    }
+}
+
+priv struct TableFieldAttrs {
+    priv pk: bool,
+    priv column: str,
+    priv unique: bool,
+    priv sql_type: str,
+    priv default_expr: Option<str>,
+}
+
+priv fn parse_table_field_attrs(f: std.meta.Field) -> TableFieldAttrs fails { std.meta.Refused } {
+    for i in 0u64..f.attrs.len() {
+        let Option.Some(a) = f.attrs.get_view(i) else { continue }
+        if a.key == "name" {
+            fail refuse(f.name, "@sql.Table(name: ...) must be placed on the struct header, not on a field")
+        }
+        if a.key != "pk"
+            && a.key != "column"
+            && a.key != "unique"
+            && a.key != "sql_type"
+            && a.key != "default_expr"
+        {
+            fail refuse(f.name, "unknown @sql.Table attribute key `".concat(a.key).concat("`"))
+        }
+    }
+    let parsed = try {
+        let is_pk = std.meta.attr_bool(f.attrs, "pk")?
+        let c: str = read_column_attr(f, "sql.Table")?
+        let is_unique = std.meta.attr_bool(f.attrs, "unique")?
+        let has_sql_type = std.meta.has_attr(f.attrs, "sql_type")?
+        let st: str = if !has_sql_type {
+            ""
+        } else {
+            let v = std.meta.attr_str(f.attrs, "sql_type", "")?
+            if v.len() == 0u64 {
+                fail refuse(f.name, "@sql.Table(sql_type: ...) must not be empty")
+            }
+            v
+        }
+        let default_expr: Option<str> = if !std.meta.has_attr(f.attrs, "default_expr")? {
+            Option.None
+        } else {
+            let v = std.meta.attr_str(f.attrs, "default_expr", "")?
+            if v.len() == 0u64 {
+                fail refuse(f.name, "@sql.Table(default_expr: ...) must not be empty")
+            }
+            Option.Some(v)
+        }
+        TableFieldAttrs {
+            pk: is_pk,
+            column: c,
+            unique: is_unique,
+            sql_type: st,
+            default_expr,
+        }
+    } catch {
+        std.meta.Refused { field, reason } => {
+            let owner = if field == "" { f.name.clone() } else { field }
+            fail std.meta.Refused { field: owner, reason }
+        }
+    }
+    check_column_ident(f, parsed.column, "sql.Table")?
+    if parsed.sql_type.len() > 0u64 && !is_valid_sql_type(parsed.sql_type) {
+        fail refuse(f.name, "invalid @sql.Table(sql_type: ...) value `".concat(parsed.sql_type).concat("`"))
+    }
+    if parsed.default_expr is Option.Some(de) && !is_valid_default_expr(de) {
+        fail refuse(f.name, "invalid @sql.Table(default_expr: ...) value `".concat(de).concat("`"))
+    }
+    parsed
+}
+
+priv struct TablePlan {
+    priv target_name: str,
+    priv table_name: str,
+    priv fields: Vec<std.meta.Field>,
+    priv planned: Vec<PlannedCol>,
+    priv pk_idx: u64,
+    priv pk_col: str,
+    priv pk_ty: std.meta.Ty,
+    priv cols_csv: str,
+    priv non_pk_csv: str,
+}
+
+/// Validate the target and resolve its table name, columns, and primary key without touching
+/// the expression builder.
+priv fn plan_table(s: std.meta.Schema) -> TablePlan fails { std.meta.Refused } {
+    let (target_name, fields) = meta_check_named_struct(s, "sql.Table")?
+    let n: u64 = fields.len()
+    let table_name_opt: Option<str> = parse_table_header_name(s)?
+    let explicit_pk: Option<u64> = Option<u64>.None
+    let id_pk: Option<u64> = Option<u64>.None
+    let planned: Vec<PlannedCol> = Vec.with_capacity<PlannedCol>(n)
+    let seen_cols: Vec<str> = Vec.new<str>()
+    for i in 0u64..n {
+        let f = fields[i].clone()
+        check_sql_val_ty(s, f.name, f.ty, false, "sql.Table")?
+        let fa = parse_table_field_attrs(f)?
+        if fa.pk {
+            if explicit_pk is Option.Some { .. } {
+                fail refuse(f.name, "@sql.Table(pk: true) may be set on at most one field")
+            }
+            explicit_pk = Option.Some(i)
+        }
+        if f.name == "id" {
+            id_pk = Option.Some(i)
+        }
+        check_unique_col(mut seen_cols, f, fa.column, "sql.Table")?
+        let (kind, nullable) = classify_col_type(s, f.ty)
+        let canon_ty: str = if fa.sql_type.len() > 0u64 {
+            fa.sql_type.clone()
+        } else {
+            col_kind_canonical_sql(kind)
+        }
+        planned.push(PlannedCol {
+            name: fa.column,
+            kind,
+            custom_type: fa.sql_type,
+            sql_type: canon_ty,
+            nullable,
+            primary_key: false,
+            unique: fa.unique,
+            default_expr: fa.default_expr,
+        })
+    }
+    let Option.Some(table_name) = table_name_opt else {
+        fail refuse("", "sql.Table requires @sql.Table(name: \"...\") on the struct header")
+    }
+    let pk_idx: u64 = match explicit_pk {
+        Option.Some(i) => i,
+        Option.None => match id_pk {
+            Option.Some(i) => i,
+            Option.None => {
+                fail refuse("", "sql.Table requires a primary key: mark one field @sql.Table(pk: true) or name a field `id`")
+            },
+        },
+    }
+    planned[pk_idx].primary_key = true
+    let pk_col: str = planned[pk_idx].name.clone()
+    let pk_ty: std.meta.Ty = fields[pk_idx].ty
+
+    let cols_csv_str: str = ""
+    let non_pk_csv_str: str = ""
+    for i in 0u64..n {
+        if i > 0u64 {
+            std.text.push_byte(mut cols_csv_str, 44u8)
+        }
+        std.text.push(mut cols_csv_str, planned[i].name)
+        if i != pk_idx {
+            if non_pk_csv_str.len() > 0u64 {
+                std.text.push_byte(mut non_pk_csv_str, 44u8)
+            }
+            std.text.push(mut non_pk_csv_str, planned[i].name)
+        }
+    }
+    TablePlan {
+        target_name,
+        table_name,
+        fields,
+        planned,
+        pk_idx,
+        pk_col,
+        pk_ty,
+        cols_csv: cols_csv_str,
+        non_pk_csv: non_pk_csv_str,
+    }
+}
+
+priv struct TableTypes {
+    priv str_ty: std.meta.Ty,
+    priv i64_ty: std.meta.Ty,
+    priv dialect_ty: std.meta.Ty,
+    priv query_ty: std.meta.Ty,
+    priv target_ty: std.meta.Ty,
+    priv db_ty: std.meta.Ty,
+    priv vec_coldef_ty: std.meta.Ty,
+    priv opt_target_ty: std.meta.Ty,
+    priv cols_struct_ty: std.meta.Ty,
+    priv cols_struct_def: std.meta.Def,
+    priv pk_col_ty: std.meta.Ty,
+}
+
+priv fn push_table_types(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    u: TableUses,
+    pk_ty: std.meta.Ty,
+) -> TableTypes {
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let i64_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.I64 })
+    let dialect_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u.dialect, args: Vec.new<std.meta.Ty>() })
+    let query_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u.query, args: Vec.new<std.meta.Ty>() })
+    let target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: Vec.new<std.meta.Ty>() })
+    let db_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u.db, args: Vec.new<std.meta.Ty>() })
+    let coldef_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u.column_def, args: Vec.new<std.meta.Ty>() })
+    let vec_coldef_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u.vec, args: [coldef_ty] })
+    let opt_target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u.option, args: [target_ty] })
+    let cols_struct_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 0u64 })
+    let cols_struct_def = std.meta.emitted_def(0u64)
+    let pk_col_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u.col, args: [pk_ty] })
+    TableTypes {
+        str_ty,
+        i64_ty,
+        dialect_ty,
+        query_ty,
+        target_ty,
+        db_ty,
+        vec_coldef_ty,
+        opt_target_ty,
+        cols_struct_ty,
+        cols_struct_def,
+        pk_col_ty,
+    }
+}
+
+priv fn make_col_call(
+    mut b: std.meta.Builder,
+    u: TableUses,
+    table_name: str,
+    col_name: str,
+    field_ty: std.meta.Ty,
+) -> std.meta.Expr {
+    quote { $(u.derive_col)::<$(field_ty)>($table_name, $col_name) }
+}
+
+priv struct TableFieldEmit {
+    priv struct_fields: Vec<std.meta.StructField>,
+    priv c_inits: Vec<std.meta.FieldInit>,
+    priv coldef_exprs: Vec<std.meta.Expr>,
+    priv ins_exprs: Vec<std.meta.Expr>,
+    priv upd_exprs: Vec<std.meta.Expr>,
+}
+
+priv fn emit_table_fields(
+    mut b: std.meta.Builder,
+    u: TableUses,
+    plan: TablePlan,
+    p0: std.meta.Expr,
+    str_ty: std.meta.Ty,
+) -> TableFieldEmit {
+    let n: u64 = plan.fields.len()
+    let struct_fields: Vec<std.meta.StructField> = Vec.with_capacity<std.meta.StructField>(n)
+    let c_inits: Vec<std.meta.FieldInit> = Vec.with_capacity<std.meta.FieldInit>(n)
+    let coldef_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(n)
+    let ins_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(n)
+    let upd_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(n)
+    for i in 0u64..n {
+        let f = plan.fields[i].clone()
+        let pc = plan.planned[i].clone()
+        let fcol_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u.col, args: [f.ty] })
+        struct_fields.push(std.meta.StructField { name: f.name.clone(), ty: fcol_ty })
+        let col_expr = make_col_call(mut b, u, plan.table_name, pc.name, f.ty)
+        c_inits.push(std.meta.FieldInit { name: f.name.clone(), value: col_expr })
+
+        let cd_default: std.meta.Expr = match pc.default_expr {
+            Option.Some(de) => {
+                let lit = std.meta.str_lit(mut b, de)
+                std.meta.push_expr(
+                    mut b,
+                    std.meta.ExprNode.EnumInit {
+                        ty: u.option,
+                        type_args: [str_ty],
+                        variant: "Some",
+                        fields: [std.meta.FieldInit { name: "value", value: lit }],
+                    },
+                )
+            }
+            Option.None => std.meta.push_expr(
+                mut b,
+                std.meta.ExprNode.EnumInit {
+                    ty: u.option,
+                    type_args: [str_ty],
+                    variant: "None",
+                    fields: Vec.new<std.meta.FieldInit>(),
+                },
+            ),
+        }
+        let cd_expr: std.meta.Expr = quote {
+            $(u.column_def) {
+                name: $(pc.name),
+                sql_type: $(pc.sql_type),
+                nullable: $(pc.nullable),
+                primary_key: $(pc.primary_key),
+                unique: $(pc.unique),
+                default_expr: $cd_default,
+            }
+        }
+        coldef_exprs.push(cd_expr)
+
+        let fval: std.meta.Expr = quote { $p0.$(f.name) }
+        let enc_call: std.meta.Expr = quote { $(u.encode_param)::<$(f.ty)>($fval) }
+        ins_exprs.push(quote { $enc_call? })
+        if i != plan.pk_idx {
+            let ufval: std.meta.Expr = quote { $p0.$(f.name) }
+            let uenc_call: std.meta.Expr = quote { $(u.encode_param)::<$(f.ty)>($ufval) }
+            upd_exprs.push(quote { $uenc_call? })
+        }
+    }
+    let pk_name: str = plan.fields[plan.pk_idx].name.clone()
+    let pk_fval: std.meta.Expr = quote { $p0.$(pk_name) }
+    let pk_enc_call: std.meta.Expr = quote { $(u.encode_param)::<$(plan.pk_ty)>($pk_fval) }
+    upd_exprs.push(quote { $pk_enc_call? })
+    TableFieldEmit { struct_fields, c_inits, coldef_exprs, ins_exprs, upd_exprs }
+}
+
+priv struct TableEmitted {
+    priv struct_fields: Vec<std.meta.StructField>,
+    priv c_body: std.meta.Expr,
+    priv pk_body: std.meta.Expr,
+    priv table_body: std.meta.Expr,
+    priv cols_body: std.meta.Expr,
+    priv cols_as_body: std.meta.Expr,
+    priv tname_body: std.meta.Expr,
+    priv pkcol_body: std.meta.Expr,
+    priv coldefs_body: std.meta.Expr,
+    priv create_sql_body: std.meta.Expr,
+    priv find_body: std.meta.Expr,
+    priv ins_body: std.meta.Expr,
+    priv upd_body: std.meta.Expr,
+    priv del_body: std.meta.Expr,
+    priv row_fns: Vec<std.meta.ImplFn>,
+}
+
+priv fn emit_table_bodies(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    u: TableUses,
+    plan: TablePlan,
+    types: TableTypes,
+) -> TableEmitted {
+    let p0 = std.meta.param(mut b, 0u32)
+    let emitted_fields = emit_table_fields(mut b, u, plan, p0, types.str_ty)
+    let TableFieldEmit { struct_fields, c_inits, coldef_exprs, ins_exprs, upd_exprs } = move emitted_fields
+    let cols_struct_def = types.cols_struct_def
+    let table_name = plan.table_name.clone()
+    let cols_csv = plan.cols_csv.clone()
+    let non_pk_csv = plan.non_pk_csv.clone()
+    let pk_col = plan.pk_col.clone()
+    let pk_ty = plan.pk_ty
+
+    let c_body: std.meta.Expr = quote { $cols_struct_def { ..$c_inits } }
+    let pk_body = make_col_call(mut b, u, table_name, pk_col, pk_ty)
+    let tname_body = std.meta.str_lit(mut b, table_name)
+    let pkcol_body = std.meta.str_lit(mut b, pk_col)
+    let table_body: std.meta.Expr = quote { $(u.table_ident)($table_name) }
+    let cols_body: std.meta.Expr = quote { $(u.table_cols)($cols_csv) }
+    let cols_as_body: std.meta.Expr = quote { $(u.table_cols_as)($p0, $cols_csv) }
+    let coldefs_body: std.meta.Expr = quote { [..$coldef_exprs] }
+
+    let ddl_sq = std.meta.str_lit(mut b, build_create_table_sql(Dialect.Sqlite, table_name, plan.planned))
+    let ddl_pg = std.meta.str_lit(mut b, build_create_table_sql(Dialect.Postgres, table_name, plan.planned))
+    let ddl_my = std.meta.str_lit(mut b, build_create_table_sql(Dialect.Mysql, table_name, plan.planned))
+    let ddl_dk = std.meta.str_lit(mut b, build_create_table_sql(Dialect.Duckdb, table_name, plan.planned))
+    let pat_sq = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.dialect, variant: "Sqlite", fields: Vec.new<std.meta.PatField>() })
+    let pat_pg = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.dialect, variant: "Postgres", fields: Vec.new<std.meta.PatField>() })
+    let pat_my = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.dialect, variant: "Mysql", fields: Vec.new<std.meta.PatField>() })
+    let pat_dk = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.dialect, variant: "Duckdb", fields: Vec.new<std.meta.PatField>() })
+    let arm_sq = std.meta.arm(mut b, pat_sq, ddl_sq)
+    let arm_pg = std.meta.arm(mut b, pat_pg, ddl_pg)
+    let arm_my = std.meta.arm(mut b, pat_my, ddl_my)
+    let arm_dk = std.meta.arm(mut b, pat_dk, ddl_dk)
+    let arms: Vec<std.meta.MatchArm> = [arm_sq, arm_pg, arm_my, arm_dk]
+    let create_sql_body: std.meta.Expr = quote { match $p0 { ..$arms } }
+
+    let target_ty = types.target_ty
+    let find_call: std.meta.Expr = quote { $(u.table_find)::<$(target_ty), $(pk_ty)>($table_name, $cols_csv, $pk_col, $p0) }
+    let find_body: std.meta.Expr = quote { $find_call? }
+
+    let ins_list: std.meta.Expr = quote { [..$ins_exprs] }
+    let ins_call: std.meta.Expr = quote { $(u.table_insert)($table_name, $cols_csv, $ins_list) }
+    let ins_body: std.meta.Expr = quote { $ins_call? }
+
+    let upd_list: std.meta.Expr = quote { [..$upd_exprs] }
+    let upd_call: std.meta.Expr = quote { $(u.table_update)($table_name, $non_pk_csv, $pk_col, $upd_list) }
+    let upd_body: std.meta.Expr = quote { $upd_call? }
+
+    let del_call: std.meta.Expr = quote { $(u.table_delete)::<$(pk_ty)>($table_name, $pk_col, $p0) }
+    let del_body: std.meta.Expr = quote { $del_call? }
+
+    let col_names: Vec<str> = Vec.with_capacity<str>(plan.planned.len())
+    for i in 0u64..plan.planned.len() {
+        col_names.push(plan.planned[i].name.clone())
+    }
+    let row_fns: Vec<std.meta.ImplFn> = row_impl_fns(mut b, s.target, plan.fields, col_names, u.decode_at)
+
+    TableEmitted {
+        struct_fields,
+        c_body,
+        pk_body,
+        table_body,
+        cols_body,
+        cols_as_body,
+        tname_body,
+        pkcol_body,
+        coldefs_body,
+        create_sql_body,
+        find_body,
+        ins_body,
+        upd_body,
+        del_body,
+        row_fns,
+    }
+}
+
+priv fn assemble_table_items(
+    s: std.meta.Schema,
+    u: TableUses,
+    plan: TablePlan,
+    types: TableTypes,
+    move emitted: TableEmitted,
+) -> Vec<std.meta.Item> {
+    let TableEmitted {
+        struct_fields,
+        c_body,
+        pk_body,
+        table_body,
+        cols_body,
+        cols_as_body,
+        tname_body,
+        pkcol_body,
+        coldefs_body,
+        create_sql_body,
+        find_body,
+        ins_body,
+        upd_body,
+        del_body,
+        row_fns,
+    } = move emitted
+    let cols_struct_name: str = meta_method_name(plan.target_name, "Cols")
+    let items: Vec<std.meta.Item> = Vec.with_capacity<std.meta.Item>(16u64)
+    // Index 0: {T}.Cols (referenced via TyNode.Emitted { item: 0 }).
+    items.push(std.meta.Item.Struct { name: cols_struct_name, fields: struct_fields })
+    items.push(meta_fn_item(meta_method_name(plan.target_name, "c"), Vec.new<std.meta.ParamSig>(), types.cols_struct_ty, c_body))
+    items.push(meta_fn_item(meta_method_name(plan.target_name, "pk"), Vec.new<std.meta.ParamSig>(), types.pk_col_ty, pk_body))
+    items.push(meta_fn_item(meta_method_name(plan.target_name, "table"), Vec.new<std.meta.ParamSig>(), types.query_ty, table_body))
+    items.push(meta_fn_item(meta_method_name(plan.target_name, "cols"), Vec.new<std.meta.ParamSig>(), types.query_ty, cols_body))
+    items.push(meta_fn_item(
+        meta_method_name(plan.target_name, "cols_as"),
+        [meta_param_sig("alias", types.str_ty, std.meta.Convention.Read)],
+        types.query_ty,
+        cols_as_body,
+    ))
+    items.push(meta_fn_item(meta_method_name(plan.target_name, "table_name"), Vec.new<std.meta.ParamSig>(), types.str_ty, tname_body))
+    items.push(meta_fn_item(meta_method_name(plan.target_name, "pk_column"), Vec.new<std.meta.ParamSig>(), types.str_ty, pkcol_body))
+    items.push(meta_fn_item(meta_method_name(plan.target_name, "column_defs"), Vec.new<std.meta.ParamSig>(), types.vec_coldef_ty, coldefs_body))
+    items.push(meta_fn_item(
+        meta_method_name(plan.target_name, "create_table_sql"),
+        [meta_param_sig("dialect", types.dialect_ty, std.meta.Convention.Read)],
+        types.str_ty,
+        create_sql_body,
+    ))
+    items.push(meta_fn_item_needs(
+        meta_method_name(plan.target_name, "find"),
+        [meta_param_sig("id", plan.pk_ty, std.meta.Convention.Read)],
+        types.opt_target_ty,
+        [types.db_ty],
+        find_body,
+    ))
+    items.push(meta_fn_item_needs(
+        meta_method_name(plan.target_name, "insert"),
+        [meta_param_sig("row", types.target_ty, std.meta.Convention.Read)],
+        types.i64_ty,
+        [types.db_ty],
+        ins_body,
+    ))
+    items.push(meta_fn_item_needs(
+        meta_method_name(plan.target_name, "update"),
+        [meta_param_sig("row", types.target_ty, std.meta.Convention.Read)],
+        types.i64_ty,
+        [types.db_ty],
+        upd_body,
+    ))
+    items.push(meta_fn_item_needs(
+        meta_method_name(plan.target_name, "delete"),
+        [meta_param_sig("id", plan.pk_ty, std.meta.Convention.Read)],
+        types.i64_ty,
+        [types.db_ty],
+        del_body,
+    ))
+    items.push(std.meta.Item.Impl {
+        trait_def: s.trait_def,
+        self_type: types.target_ty,
+        fns: [
+            std.meta.ImplFn { name: "table_name", overflow: std.meta.OverflowMode.Default, body: tname_body },
+            std.meta.ImplFn { name: "pk_column", overflow: std.meta.OverflowMode.Default, body: pkcol_body },
+            std.meta.ImplFn { name: "table", overflow: std.meta.OverflowMode.Default, body: table_body },
+            std.meta.ImplFn { name: "cols", overflow: std.meta.OverflowMode.Default, body: cols_body },
+            std.meta.ImplFn { name: "cols_as", overflow: std.meta.OverflowMode.Default, body: cols_as_body },
+            std.meta.ImplFn { name: "column_defs", overflow: std.meta.OverflowMode.Default, body: coldefs_body },
+            std.meta.ImplFn { name: "create_table_sql", overflow: std.meta.OverflowMode.Default, body: create_sql_body },
+        ],
+    })
+    items.push(std.meta.Item.Impl {
+        trait_def: u.row,
+        self_type: types.target_ty,
+        fns: row_fns,
+    })
+    items
+}
+
+priv fn emit_table_plan(s: std.meta.Schema, plan: TablePlan) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let u = load_table_uses(s)?
+    let b = std.meta.builder(s)
+    let types = push_table_types(mut b, s, u, plan.pk_ty)
+    let emitted = emit_table_bodies(mut b, s, u, plan, types)
+    let items = assemble_table_items(s, u, plan, types, move emitted)
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+priv fn build_table_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let plan = plan_table(s)?
+    emit_table_plan(s, plan)?
+}
+
+/// Deriver entry point referenced by `@deriver(sql.derive_table, ...)` on `sql.Table`.
+@budget(max_steps: 500000)
+pub fn derive_table(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_table_plan(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

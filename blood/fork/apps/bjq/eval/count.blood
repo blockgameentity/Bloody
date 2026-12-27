@@ -1,0 +1,492 @@
+/// Fused count and truthy-predicate evaluators (`eval_count`, `count_map`,
+/// `eval_truthy_count`) that avoid cloning values while preserving every runtime error,
+/// evaluation order, and `MAX_TREE_DEPTH` wrapper bound.
+namespace bjq;
+
+/// Count at the same sink boundary as a normal run. A discarded
+/// generator still gets to produce effects and fail in its normal order.
+priv fn count_stream_depth(
+    mut ast: Ast, first: NodeId, input: Value,
+    rest: Vec<Cont>, mode: SinkMode, track_depth: bool,
+) -> (u64, u64) needs { QueryHost } fails { Fault } {
+    let sink = sink_buf(std.buf.new<Value>());
+    sink.mode = mode;
+    sink.track_count_depth = track_depth;
+    provide { DiscardStdio } {
+        eval_stage_limited(mut ast, first, rest, 0, input, .None, mut sink)?
+    }
+    let max_d = if sink.count == 0 {
+        0u64
+    } else if track_depth {
+        sink.max_count_depth
+    } else {
+        FAST_WALK_DEPTH - 1
+    };
+    (sink.count, max_d)
+}
+
+@inline
+priv fn ref_depth_ub(ast: Ast, v: Value) -> u64 fails { Fault } {
+    if ast.max_depth_ub <= FAST_WALK_DEPTH || !has_depth_at_least(v, FAST_WALK_DEPTH) {
+        return FAST_WALK_DEPTH - 1
+    }
+    let (cv, d) = check_owned_depth_measured(clone_value(v), MAX_TREE_DEPTH)?;
+    drop_value_iter(move cv);
+    d
+}
+
+@inline
+priv fn buf_max_depth_ub(ast: Ast, mut tmp: buf<Value>) -> u64 fails { Fault } {
+    if tmp.len() == 0 { return 0 }
+    if ast.max_depth_ub <= FAST_WALK_DEPTH { return FAST_WALK_DEPTH - 1 }
+    let max_d: u64 = FAST_WALK_DEPTH - 1;
+    let i: u64 = 0;
+    while i < tmp.len() {
+        if has_depth_at_least(tmp.get(i), FAST_WALK_DEPTH) {
+            let v = take_slot(mut tmp, i);
+            let (cv, d) = check_owned_depth_measured(move v, MAX_TREE_DEPTH)?;
+            if d > max_d { max_d = d }
+            put_slot(mut tmp, i, move cv)
+        }
+        i += 1
+    }
+    max_d
+}
+
+@inline
+priv fn finish_virtual_array_depth(mut ast: Ast, count: u64, max_elem_d: u64) -> u64 fails { Fault } {
+    let arr_d = if count == 0 { 1u64 } else { max_elem_d + 1u64 };
+    if arr_d > MAX_TREE_DEPTH { fail runtime("Path too deep") }
+    if arr_d >= FAST_WALK_DEPTH && arr_d > ast.max_depth_ub {
+        ast.max_depth_ub = arr_d
+    }
+    arr_d
+}
+
+/// Checks `v` against `inner_wrap` elided enclosing containers (for example `1` for `[v]` or
+/// `{k: v}`) eagerly, and records whether the outer virtual array (`+ 1`) would exceed
+/// `MAX_TREE_DEPTH` in `depth_err` so later element errors still fire first.
+priv fn check_virtual_elem_depth(
+    move v: Value, inner_wrap: u64, mut max_ub: u64, mut depth_err: Option<Fault>,
+) -> Value fails { Fault } {
+    if (v is .List | .Object) && has_depth_at_least(v, FAST_WALK_DEPTH - inner_wrap) {
+        let (cv, d) = check_owned_depth_measured(move v, MAX_TREE_DEPTH - inner_wrap)?
+        let wrapped = d + inner_wrap + 1
+        if wrapped > MAX_TREE_DEPTH {
+            // `check_owned_depth_measured` adds +1 for a trailing empty `[]`/`{}` while still
+            // allowing it at `limit`; re-check against the outer-array limit to match `[...]`.
+            let recheck: Result<Value, Fault> = try {
+                let (cv2, _) = check_owned_depth_measured(move cv, MAX_TREE_DEPTH - inner_wrap - 1)?
+                .Ok(move cv2)
+            } catch { err => .Err(err) }
+            match move recheck {
+                .Ok(cv2) => { max_ub = MAX_TREE_DEPTH; return move cv2 },
+                .Err(err) => { if depth_err is .None { depth_err = .Some(err) }; return .Null },
+            }
+        }
+        if wrapped > max_ub { max_ub = wrapped }
+        return move cv
+    }
+    move v
+}
+
+priv fn is_length_call(ast: Ast, id: NodeId) -> bool {
+    match ast.nodes[id.raw] {
+        Node.Call { op: .Length, arg: .None } => true,
+        _ => false,
+    }
+}
+
+/// Counts outputs of `map(arg)` on `input` without cloning mapped elements, while preserving all
+/// runtime errors (type errors on `input`, any error raised by `arg` in element order, and outer `[...]` depth).
+priv fn count_map(mut ast: Ast, arg: NodeId, input: Value) -> u64 needs { QueryHost } fails { Fault } {
+    match input {
+        Value.List { items } => {
+            let total: u64 = 0u64;
+            let max_d: u64 = 0u64;
+            for i in 0..items.len() {
+                let (c, d) = eval_count_depth(mut ast, arg, items.get(i))?;
+                total = checked_count_add(total, c)?;
+                if c > 0 && d > max_d { max_d = d }
+            }
+            let _ = finish_virtual_array_depth(mut ast, total, max_d)?;
+            total
+        },
+        Value.Object(JsonObj { values, .. }) => {
+            let total: u64 = 0u64;
+            let max_d: u64 = 0u64;
+            for i in 0..values.len() {
+                let (c, d) = eval_count_depth(mut ast, arg, values.get(i))?;
+                total = checked_count_add(total, c)?;
+                if c > 0 && d > max_d { max_d = d }
+            }
+            let _ = finish_virtual_array_depth(mut ast, total, max_d)?;
+            total
+        },
+        _ => {
+            fail_iterate(input)?;
+            0u64
+        },
+    }
+}
+
+/// Counts how many outputs of `id` on borrowed `input` are truthy (`!= false` and `!= null`), avoiding
+/// allocating buffers for common predicate shapes (`.field op lit`, `not`, `and`, `or`, etc.).
+priv fn eval_truthy_count(mut ast: Ast, id: NodeId, input: Value) -> u64 needs { QueryHost } fails { Fault } {
+    if ast.effects || (multiple(ast.flow, id) && !(ast.nodes[id.raw] is .Iterate)) {
+        let (n, _) = count_stream_depth(mut ast, id, input, no_conts(), .Truthy, false)?;
+        return n
+    }
+    match ast.nodes[id.raw] {
+        Node.Identity => if truthy(input) { 1u64 } else { 0u64 },
+        Node.Literal { value } => if truthy(value) { 1u64 } else { 0u64 },
+        Node.Var { index } => if truthy(ast.vars[index].value) { 1u64 } else { 0u64 },
+        Node.Field { name, optional } => match input {
+            Value.Object(obj) => match json_obj_find_idx(obj, name) {
+                Option.Some(i) => if truthy(obj.values.get(i)) { 1u64 } else { 0u64 },
+                Option.None => 0u64,
+            },
+            Value.Null => 0u64,
+            _ => if optional { 0u64 } else { fail_field(input, name)?; 0u64 },
+        },
+        Node.Index { index, optional } => match input {
+            Value.List { items } => match resolve_index(items.len(), index) {
+                Option.Some(i) => if truthy(items.get(i)) { 1u64 } else { 0u64 },
+                Option.None => 0u64,
+            },
+            Value.Null => 0u64,
+            _ => if optional { 0u64 } else { fail_index_i64(input, index)?; 0u64 },
+        },
+        Node.Call { op, arg } => {
+            if arg is Option.None {
+                if op is Builtin.Not {
+                    return if truthy(input) { 0u64 } else { 1u64 }
+                }
+                if op is Builtin.Empty {
+                    return 0u64
+                }
+            }
+            let conds: buf<Value> = std.buf.new<Value>();
+            defer { drain_buf_iter(mut conds) }
+            eval_into(mut ast, id, input, mut conds)?;
+            count_truthy_buf(conds)
+        },
+        Node.Pipe { left, right } => {
+            if ast.nodes[right.raw] is Node.Call { op, arg } {
+                if arg is Option.None {
+                    if op is Builtin.Not {
+                        let total: u64 = eval_count_unwrapped(mut ast, left, input)?;
+                        let trues: u64 = eval_truthy_count(mut ast, left, input)?;
+                        return total - trues
+                    }
+                }
+            }
+            let conds: buf<Value> = std.buf.new<Value>();
+            defer { drain_buf_iter(mut conds) }
+            eval_into(mut ast, id, input, mut conds)?;
+            count_truthy_buf(conds)
+        },
+        Node.Binary { op, left, right } => {
+            if op is BinOp.And {
+                let lt: u64 = eval_truthy_count(mut ast, left, input)?;
+                if lt == 0u64 { return 0u64 }
+                return lt * eval_truthy_count(mut ast, right, input)?
+            }
+            if op is BinOp.Or {
+                let l_all: u64 = eval_count_unwrapped(mut ast, left, input)?;
+                let l_true: u64 = eval_truthy_count(mut ast, left, input)?;
+                let l_false: u64 = l_all - l_true;
+                if l_false == 0u64 { return l_true }
+                return l_true + l_false * eval_truthy_count(mut ast, right, input)?
+            }
+            if is_cmp_op(op) && try_cmp_truthy(mut ast, op, left, right, input)? is .Some(n) { return n }
+            let conds: buf<Value> = std.buf.new<Value>();
+            defer { drain_buf_iter(mut conds) }
+            eval_into(mut ast, id, input, mut conds)?;
+            count_truthy_buf(conds)
+        },
+        _ => {
+            let conds: buf<Value> = std.buf.new<Value>();
+            defer { drain_buf_iter(mut conds) }
+            eval_into(mut ast, id, input, mut conds)?;
+            count_truthy_buf(conds)
+        },
+    }
+}
+
+priv fn count_truthy_buf(conds: buf<Value>) -> u64 {
+    let hits: u64 = 0u64;
+    for i in 0..conds.len() {
+        if truthy(conds.get(i)) { hits = hits + 1u64 }
+    }
+    hits
+}
+
+priv fn try_cmp_truthy(
+    mut ast: Ast,
+    op: BinOp,
+    left: NodeId,
+    right: NodeId,
+    input: Value,
+) -> Option<u64> fails { Fault } {
+    let rhs_val: Value = match ast.nodes[right.raw] {
+        Node.Literal { value } => value,
+        Node.Var { index } => ast.vars[index].value,
+        _ => return Option.None,
+    };
+    match ast.nodes[left.raw] {
+        Node.Field { name, optional } => match input {
+            Value.Object(obj) => match json_obj_find_idx(obj, name) {
+                Option.Some(i) => {
+                    let res: Value = binary(op, obj.values.get(i), rhs_val)?;
+                    Option.Some { value: if truthy(res) { 1u64 } else { 0u64 } }
+                },
+                Option.None => {
+                    let res: Value = binary(op, Value.Null, rhs_val)?;
+                    Option.Some { value: if truthy(res) { 1u64 } else { 0u64 } }
+                },
+            },
+            Value.Null => {
+                let res: Value = binary(op, Value.Null, rhs_val)?;
+                Option.Some { value: if truthy(res) { 1u64 } else { 0u64 } }
+            },
+            _ => if optional { Option.Some(0u64) } else { fail_field(input, name)?; Option.Some(0u64) },
+        },
+        Node.Identity => {
+            let res: Value = binary(op, input, rhs_val)?;
+            Option.Some { value: if truthy(res) { 1u64 } else { 0u64 } }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Counts outputs of `id` without any enclosing array wrapper (`-cs 'length'` validation, `not`/`or`).
+priv fn eval_count_unwrapped(mut ast: Ast, id: NodeId, input: Value) -> u64 needs { QueryHost } fails { Fault } {
+    let (n, _) = eval_count_depth(mut ast, id, input)?;
+    n
+}
+
+/// Counts outputs of `id` inside `[ id ] | length`, enforcing the outer `[...]` wrapper depth
+/// once `id` completes.
+priv fn eval_count(mut ast: Ast, id: NodeId, input: Value) -> u64 needs { QueryHost } fails { Fault } {
+    let (n, max_d) = eval_count_depth(mut ast, id, input)?;
+    let _ = finish_virtual_array_depth(mut ast, n, max_d)?;
+    n
+}
+
+/// Counts outputs of `id` on borrowed `input` and returns `(count, max_elem_depth)` (exact for deep
+/// `>= FAST_WALK_DEPTH` trees whenever `ast.max_depth_ub > FAST_WALK_DEPTH`), without cloning produced
+/// values and while strictly preserving every runtime error and its exact evaluation order.
+priv fn eval_count_depth(mut ast: Ast, id: NodeId, input: Value) -> (u64, u64) needs { QueryHost } fails { Fault } {
+    if multiple(ast.flow, id) && !(ast.nodes[id.raw] is .Iterate) {
+        return count_stream_depth(mut ast, id, input, no_conts(), .Count, true)?
+    }
+    match ast.nodes[id.raw] {
+        Node.Identity => (1u64, ref_depth_ub(ast, input)?),
+        Node.Literal { value } => (1u64, ref_depth_ub(ast, value)?),
+        Node.Var { index } => (1u64, ref_depth_ub(ast, ast.vars[index].value)?),
+        Node.Field { name, optional } => match input {
+            Value.Object(obj) => {
+                let d = if ast.max_depth_ub <= FAST_WALK_DEPTH {
+                    FAST_WALK_DEPTH - 1
+                } else {
+                    match json_obj_find_idx(obj, name) {
+                        .Some(i) => ref_depth_ub(ast, obj.values.get(i))?,
+                        .None => 0u64,
+                    }
+                };
+                (1u64, d)
+            },
+            Value.Null => (1u64, 0u64),
+            _ => if optional { (0u64, 0u64) } else { fail_field(input, name)?; (0u64, 0u64) },
+        },
+        Node.Index { index, optional } => match input {
+            Value.List { items } => {
+                let d = if ast.max_depth_ub <= FAST_WALK_DEPTH {
+                    FAST_WALK_DEPTH - 1
+                } else {
+                    match resolve_index(items.len(), index) {
+                        .Some(i) => ref_depth_ub(ast, items.get(i))?,
+                        .None => 0u64,
+                    }
+                };
+                (1u64, d)
+            },
+            Value.Null => (1u64, 0u64),
+            _ => if optional { (0u64, 0u64) } else { fail_index_i64(input, index)?; (0u64, 0u64) },
+        },
+        Node.Iterate { optional } => match input {
+            Value.List { items } => {
+                let n = items.len();
+                let d = if n == 0 {
+                    0u64
+                } else if ast.max_depth_ub <= FAST_WALK_DEPTH || !has_depth_at_least(input, FAST_WALK_DEPTH) {
+                    FAST_WALK_DEPTH - 1
+                } else {
+                    ref_depth_ub(ast, input)? - 1u64
+                };
+                (n, d)
+            },
+            Value.Object(JsonObj { values, .. }) => {
+                let n = values.len();
+                let d = if n == 0 {
+                    0u64
+                } else if ast.max_depth_ub <= FAST_WALK_DEPTH || !has_depth_at_least(input, FAST_WALK_DEPTH) {
+                    FAST_WALK_DEPTH - 1
+                } else {
+                    ref_depth_ub(ast, input)? - 1u64
+                };
+                (n, d)
+            },
+            _ => if optional { (0u64, 0u64) } else { fail_iterate(input)?; (0u64, 0u64) },
+        },
+        Node.Array { body } => match body {
+            .None => (1u64, 1u64),
+            .Some(b) => {
+                let (inner_n, inner_d) = eval_count_depth(mut ast, b, input)?;
+                let arr_d = finish_virtual_array_depth(mut ast, inner_n, inner_d)?;
+                (1u64, arr_d)
+            },
+        },
+        Node.Comma { left: c_left, right: c_right } => {
+            if !(ast.nodes[c_left.raw] is Node.Comma) {
+                let (n1, d1) = eval_count_depth(mut ast, c_left, input)?;
+                let (n2, d2) = eval_count_depth(mut ast, c_right, input)?;
+                let d = if n1 > 0 && n2 > 0 {
+                    if d1 > d2 { d1 } else { d2 }
+                } else if n1 > 0 {
+                    d1
+                } else {
+                    d2
+                };
+                return (n1 + n2, d)
+            }
+            let parts: Vec<NodeId> = Vec.new();
+            let cur: NodeId = id;
+            loop {
+                match ast.nodes[cur.raw] {
+                    Node.Comma { left, right } => {
+                        parts.push(right);
+                        cur = left
+                    },
+                    _ => {
+                        parts.push(cur);
+                        break
+                    },
+                }
+            }
+            let total: u64 = 0u64;
+            let max_d: u64 = 0u64;
+            let i: u64 = parts.len();
+            while i > 0u64 {
+                i = i - 1u64;
+                let (c, d) = eval_count_depth(mut ast, parts[i], input)?;
+                total = checked_count_add(total, c)?;
+                if c > 0 && d > max_d { max_d = d }
+            }
+            (total, max_d)
+        },
+        Node.Call { op, arg } => {
+            match arg {
+                .Some(arg_id) => if op is .Select {
+                    let hits = eval_truthy_count(mut ast, arg_id, input)?;
+                    let d = if hits > 0 { ref_depth_ub(ast, input)? } else { 0u64 };
+                    return (hits, d)
+                },
+                .None => match op {
+                    .Empty => return (0u64, 0u64),
+                    .Values => return if input is Value.Null {
+                        (0u64, 0u64)
+                    } else {
+                        (1u64, ref_depth_ub(ast, input)?)
+                    },
+                    .Type | .Not | .Tostring | .Tojson => return (1u64, 0u64),
+                    _ => (),
+                },
+            }
+            let tmp: buf<Value> = std.buf.new<Value>();
+            defer { drain_buf_iter(mut tmp) }
+            eval_into(mut ast, id, input, mut tmp)?;
+            let d = buf_max_depth_ub(ast, mut tmp)?;
+            (tmp.len(), d)
+        },
+        Node.Pipe { left, right } => {
+            if !(multiple(ast.flow, left) && !(ast.nodes[left.raw] is .Iterate)) {
+                match ast.nodes[left.raw] {
+                    Node.Iterate { optional } => match input {
+                        Value.List { items } => {
+                            let total: u64 = 0u64;
+                            let max_d: u64 = 0u64;
+                            for i in 0..items.len() {
+                                let (c, d) = eval_count_depth(mut ast, right, items.get(i))?;
+                                total = checked_count_add(total, c)?;
+                                if c > 0 && d > max_d { max_d = d }
+                            }
+                            return (total, max_d)
+                        },
+                        Value.Object(JsonObj { values, .. }) => {
+                            let total: u64 = 0u64;
+                            let max_d: u64 = 0u64;
+                            for i in 0..values.len() {
+                                let (c, d) = eval_count_depth(mut ast, right, values.get(i))?;
+                                total = checked_count_add(total, c)?;
+                                if c > 0 && d > max_d { max_d = d }
+                            }
+                            return (total, max_d)
+                        },
+                        _ => if optional { return (0u64, 0u64) } else { fail_iterate(input)?; return (0u64, 0u64) },
+                    },
+                    Node.Field { name, optional } => match input {
+                        Value.Object(obj) => match json_obj_find_idx(obj, name) {
+                            Option.Some(i) => return eval_count_depth(mut ast, right, obj.values.get(i))?,
+                            Option.None => return eval_count_depth(mut ast, right, Value.Null)?,
+                        },
+                        Value.Null => return eval_count_depth(mut ast, right, Value.Null)?,
+                        _ => if optional { return (0u64, 0u64) } else { fail_field(input, name)?; return (0u64, 0u64) },
+                    },
+                    Node.Identity => return eval_count_depth(mut ast, right, input)?,
+                    Node.Call { op: .Select, arg: .Some(pred) } => {
+                        let hits: u64 = eval_truthy_count(mut ast, pred, input)?;
+                        if hits == 0 { return (0u64, 0u64) }
+                        let (rc, rd) = eval_count_depth(mut ast, right, input)?;
+                        return (hits * rc, if rc > 0 { rd } else { 0u64 })
+                    },
+                    _ => (),
+                }
+            }
+            let tmp: buf<Value> = std.buf.new<Value>();
+            defer { drain_buf_iter(mut tmp) }
+            eval_into(mut ast, id, input, mut tmp)?;
+            let d = buf_max_depth_ub(ast, mut tmp)?;
+            (tmp.len(), d)
+        },
+        _ => {
+            let tmp: buf<Value> = std.buf.new<Value>();
+            defer { drain_buf_iter(mut tmp) }
+            eval_into(mut ast, id, input, mut tmp)?;
+            let d = buf_max_depth_ub(ast, mut tmp)?;
+            (tmp.len(), d)
+        },
+    }
+}
+
+/// Counts outputs of a pre-flattened reverse-order pipe chain against a borrowed input and returns
+/// `(count, max_elem_depth)` so `-s 'map(...) | length'` enforces the outer array wrapper depth once
+/// all documents finish.
+priv fn eval_pipe_steps_count_depth(mut ast: Ast, steps: [NodeId], input: Value) -> (u64, u64) needs { QueryHost } fails { Fault } {
+    if steps.len == 0u64 { return (1u64, ref_depth_ub(ast, input)?) }
+    if steps.len == 1u64 { return eval_count_depth(mut ast, steps[0u64], input)? }
+    let top = steps.len - 1;
+    for id in steps {
+        if multiple(ast.flow, id) {
+            let rest = Vec.with_capacity<Cont>(top);
+            for i in 0..top { rest.push(Cont { id: steps[top - i - 1], env: ast.cur, kind: .Step }) }
+            return count_stream_depth(mut ast, steps[top], input, rest, .Count, true)?
+        }
+    }
+    let tmp = std.buf.new<Value>();
+    defer { drain_buf_iter(mut tmp) }
+    eval_pipe_slice(mut ast, steps, top, 0, input, mut tmp)?;
+    let d = buf_max_depth_ub(ast, mut tmp)?;
+    (tmp.len(), d)
+}

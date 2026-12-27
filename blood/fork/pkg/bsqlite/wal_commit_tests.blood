@@ -1,0 +1,246 @@
+namespace bsqlite
+
+// Targeted tests for WAL commit changes:
+// - 4-way Fibonacci-parallel wal_cksum equivalence across native/big-endian & lengths
+// - Fresh-WAL NORMAL header-sync-before-parent-sync ordering and SimFs EIO retry
+// - Multi-frame batch commit spanning > 64 frames (> 256 KiB)
+// - EXCLUSIVE autocommit, rollback after EXCLUSIVE write, and EXCLUSIVE -> NORMAL handoff
+// - Warm SharedWriter prev_hint validation and SHM read EIO propagation
+
+priv fn w8_ref_cksum(data: [u8], s1_in: u32, s2_in: u32, big: bool) -> (u32, u32) {
+    let s1 = s1_in
+    let s2 = s2_in
+    let n8 = data.len - (data.len & 7)
+    let i = 0u64
+    while i < n8 {
+        let w = std.bytes.load_u64_le(data, i)
+        let x0: u32 = if big { (w & 0xffff_ffff).to_u32().swap_bytes() } else { (w & 0xffff_ffff).to_u32() }
+        let x1: u32 = if big { (w >> 32).to_u32().swap_bytes() } else { (w >> 32).to_u32() }
+        s1 = s1.wrapping_add(x0).wrapping_add(s2)
+        s2 = s2.wrapping_add(x1).wrapping_add(s1)
+        i += 8
+    }
+    (s1, s2)
+}
+
+test "wal_cksum matches scalar reference across 4 KiB blocks, tails and non-zero seeds" {
+    let buf = std.bytes.Bytes.with_capacity(16400)
+    let rng: std.rand.Rng = std.rand.seeded(0x1357_9bdfu64)
+    for _ in 0..4100u64 {
+        buf.push_u32_le((rng.next() >> 32u64).to_u32())
+    }
+    let lengths: [u64; 12] = [0, 7, 8, 24, 40, 1024, 4095, 4096, 4120, 8192, 12288, 16384]
+    let seeds: [(u32, u32); 3] = [(0u32, 0u32), (0xdead_beefu32, 0xcafe_babeu32), (0xffff_ffffu32, 0x8000_0001u32)]
+    for n in lengths {
+        let slice = buf.view_range(0, n)
+        for pair in seeds {
+            let (l1, l2) = wal_cksum(slice, pair.0, pair.1, false)
+            let (rl1, rl2) = w8_ref_cksum(slice, pair.0, pair.1, false)
+            assert l1 == rl1 && l2 == rl2
+            let (b1, b2) = wal_cksum(slice, pair.0, pair.1, true)
+            let (rb1, rb2) = w8_ref_cksum(slice, pair.0, pair.1, true)
+            assert b1 == rb1 && b2 == rb2
+        }
+    }
+}
+
+test "WAL EXCLUSIVE autocommit, rollback and EXCLUSIVE->NORMAL handoff preserve all committed rows" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-w8-excl")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        let _ = w.exec("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT)")?
+        assert wr_text(mut w, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        assert w.session.pager.lease.access is .Exclusive && w.session.pager.lease.guard is .IdleLocked
+        let i = 1i64
+        while i <= 40 {
+            let v = i * 10
+            let _ = w.exec("INSERT INTO t VALUES($i, $v)")?
+            i += 1
+        }
+        assert wr_headers_zero(path)?
+        assert w.session.pager.idle_append is .Some
+        // Rollback after an EXCLUSIVE write must drop uncommitted rows and keep prior rows.
+        let _ = w.exec("BEGIN; INSERT INTO t VALUES(999, -1); UPDATE t SET v = -99 WHERE k <= 5; ROLLBACK")?
+        assert wr_int(mut w, "SELECT count(*) FROM t")? == 40
+        assert wr_int(mut w, "SELECT sum(v) FROM t")? == 8200
+        // Commit another row after rollback, then hand back to NORMAL.
+        let _ = w.exec("INSERT INTO t VALUES(41, 410)")?
+        assert wr_headers_zero(path)?
+        assert wr_text(mut w, "PRAGMA locking_mode=NORMAL", "normal")?
+        assert !wr_headers_zero(path)?
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert wr_int(mut r, "SELECT count(*) FROM t")? == 41
+        assert wr_int(mut r, "SELECT sum(v) FROM t")? == 8610
+        assert wr_text(mut r, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+test "WAL multi-frame batch commit past 64 frames (>256 KiB) writes valid WAL and rebuilds across readers" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-w8-batch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        let _ = w.exec("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE big(k INTEGER PRIMARY KEY, pad TEXT)")?
+        // Force a fresh WAL on the large commit (mirrors bench_v2 wal_upd10k/wal_del10k).
+        let _ = w.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        let pad_bytes = std.bytes.Bytes.with_capacity(3000)
+        pad_bytes.resize(3000, 120u8)
+        let _ = w.exec("BEGIN")?
+        let st = w.prepare("INSERT INTO big VALUES(?1, ?2)")?
+        let ins = try {
+            st.bind(2, .Text(own_bytes(pad_bytes.view_of())))?
+            let k = 1i64
+            while k <= 90 {
+                st.bind(1, .Int(k))?
+                assert st.step(mut w)? == .Done
+                st.reset(mut w)?
+                k += 1
+            }
+            true
+        }
+        checked_finish(move st, mut w)?
+        if ins is .Err(e) { fail e }
+        let _ = w.exec("COMMIT")?
+        let frames = wal_pages(w.session.pager)
+        assert frames > WW_BATCH_FRAMES
+        let wal_len = std.sys.Fs.stat("$path-wal")?.len
+        assert wal_len == WAL_HEADER_LEN + frames * WW_STRIDE
+        assert wal_len > 262_144
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert wr_int(mut r, "SELECT count(*) FROM big")? == 90
+        assert wr_int(mut r, "SELECT sum(length(pad)) FROM big")? == 270_000
+        assert wr_text(mut r, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+test "fresh WAL under NORMAL drains header before parent dir and before frames" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            lp_seed("/db", FIXTURE_BASIC)?
+            let p = lp_open("/db", "/", 8)?
+            let cfg = Settings {}
+            change_mode(mut p, .Wal, mut cfg)?
+            Pager.close(move p)
+            let q = lp_open("/db", "/", 8)?
+            defer Pager.close(move q)
+            assert q.files.wal is .None
+            let start = trace_lines()?.len()
+            lp_commit(mut q, 3, 300, b"w8ok", Settings { sync: .Normal })?
+            let ev = lp_events(start, ["/db", "/db-wal", "/"])?
+            let head = lp_first(ev.view_of(), "write /db-wal 0 ")
+            let wal_sync = lp_first(ev.view_of(), "sync /db-wal")
+            let dir_sync = lp_first(ev.view_of(), "sync /")
+            let frame = lp_first(ev.view_of(), "write /db-wal 32 ")
+            assert lp_count(ev.view_of(), "sync /db") == 0
+            assert lp_count(ev.view_of(), "sync /db-wal") == 1
+            assert lp_count(ev.view_of(), "sync /") == 1
+            assert head < wal_sync && wal_sync < dir_sync && dir_sync < frame
+        }
+    }
+}
+
+test "SimFs EIO during fresh NORMAL WAL generation resets handoff and drains parent on retry" {
+    provide { DrDisk } {
+        provide { std.sys.SimFs } {
+            lp_seed("/db", FIXTURE_BASIC)?
+            let init = lp_open("/db", "/", 8)?
+            let cfg = Settings {}
+            change_mode(mut init, .Wal, mut cfg)?
+            Pager.close(move init)
+            let p = lp_open("/db", "/", 8)?
+            defer Pager.close(move p)
+            assert p.files.wal is .None
+            adopt(mut p, .Keep)?
+            assert ww_log(p)?.handoff is .Adopted
+            let failed = false
+            for eio_at in 1u64..8 {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at, space: 0 })
+                let r = try { begin_generation(mut p)?; true }
+                std.sim.Disk.faults(dr_clear())
+                if r is .Err(_) && p.files.wal is .Some {
+                    failed = true
+                    break
+                }
+            }
+            assert failed
+            assert ww_log(p)?.handoff is .Inherited
+            // Retry on the same handle must finish syncing both header and parent directory.
+            begin_generation(mut p)?
+            assert ww_log(p)?.handoff is .Adopted
+            dr_crash_drop_all()
+            assert std.sys.Fs.stat("/db-wal")?.len == WAL_HEADER_LEN
+        }
+    }
+}
+
+test "sample_published, mapped, and validate_shm_frontier propagate EIO and reject torn headers" {
+    provide { DrDisk } {
+        provide { std.sys.SimFs } {
+            let db = Database.open_writer("/db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(k INT); INSERT INTO t VALUES(1); INSERT INTO t VALUES(2)")?
+            let .Some(pub0) = sample_published(mut db.session.pager)? else { fail Error.Busy }
+            let none = no_shm_maps()
+            defer drop_shm_maps(move none)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 })
+            assert (try sample_published(mut db.session.pager)) is .Err(.Io)
+            std.sim.Disk.faults(dr_clear())
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 })
+            assert (try sample_published_mapped(mut db.session.pager, none.view_linear())) is .Err(.Io)
+            std.sim.Disk.faults(dr_clear())
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 })
+            let v = try { validate_shm_frontier(mut db.session.pager, pub0.end, pub0.salt1, pub0.salt2)?; true }
+            std.sim.Disk.faults(dr_clear())
+            assert v is .Err(.Io)
+            // Flip copy 1 byte 0: must yield .None / .Busy without throwing .Io or panicking.
+            let shm = std.sys.Fs.read("/db-shm")?
+            shm[0] = shm[0] ^ 1u8
+            let fd = std.sys.Fs.open("/db-shm", .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            let _ = std.sys.Fs.write_at(fd, 0, shm.view_of()[0..1])?
+            assert (sample_published(mut db.session.pager)?) is .None
+            assert (sample_published_mapped(mut db.session.pager, none.view_linear())?) is .None
+            let vb = try { validate_shm_frontier(mut db.session.pager, pub0.end, pub0.salt1, pub0.salt2)?; true }
+            assert vb is .Err(.Busy)
+        }
+    }
+}
+
+test "publish_index_frames_after rejects stale prev_hint mxFrame and iChange" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-w8-hint")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wr_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        assert wr_has_rw(w.session.pager)
+        let .Some(pub0) = sample_published(mut w.session.pager)? else { fail Error.Busy }
+        let log = ww_log(w.session.pager)?
+        let .Some(gen) = log.generation else { fail Error.Corrupt }
+        let next = Frontier { frames: pub0.end + 1, pages: pub0.pages, sum: Pair { a: pub0.sum1, b: pub0.sum2 } }
+        let bad_change = pub0
+        bad_change.change = pub0.change.wrapping_add(1)
+        let r1 = try publish_index_frames_after(mut w.session.pager, pub0.end, gen, next, [2u32], .Some(bad_change))
+        assert r1 is .Err(.Busy)
+        let bad_end = pub0
+        bad_end.end = pub0.end + 1
+        let r2 = try publish_index_frames_after(mut w.session.pager, pub0.end, gen, next, [2u32], .Some(bad_end))
+        assert r2 is .Err(.Busy)
+        let .Some(pub1) = sample_published(mut w.session.pager)? else { fail Error.Busy }
+        assert pub1.end == pub0.end && pub1.change == pub0.change
+    }
+}

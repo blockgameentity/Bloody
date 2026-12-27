@@ -1,0 +1,335 @@
+/// Shared configuration, policy, statistics, errors, and direct-tagged open-addressing hash
+/// table helpers for `cache`.
+namespace cache
+
+/// Maximum supported entry count (`2^31 - 1`), ensuring every slot index fits in `u32`
+/// without colliding with the [[NO_SLOT]] sentinel (`0xffff_ffff`) and `slot + 1` fits in `u32`.
+pub const MAX_ENTRIES: u64 = 0x7fff_ffffu64
+
+/// Maximum shard count supported by [[ShardedLru]] and [[ShardedCache]] (power of two).
+pub const MAX_SHARDS: u64 = 256u64
+
+/// Sentinel slot index representing an absent list link, heap position, or probe miss.
+priv const NO_SLOT: u32 = 0xffff_ffffu32
+
+/// Steele & Vigna (2021) spectral-optimal 64-bit LCG multiplier (matching `std.Map`).
+priv const MIX_MULT: u64 = 0xd134_2543_de82_ef95u64
+
+/// Eviction and admission policy for [[Cache]] and [[ShardedCache]].
+@derive(Eq, Show, Copy)
+pub enum Policy {
+    /// Exact O(1) Least-Recently-Used eviction. Lowest per-operation latency and fastest
+    /// recovery after abrupt working-set shifts, but vulnerable to one-hit sequential scans.
+    Lru,
+    /// Window-TinyLFU: a 1% admission Window LRU fronting an 80%/20% Protected/Probation
+    /// segmented LRU gated by a 4-bit Count-Min Sketch with periodic halving. Strongly
+    /// scan-resistant and higher hit rate on skewed Zipfian workloads, at modest sketch
+    /// overhead and slower adaptation after abrupt working-set shifts.
+    TinyLfu,
+}
+
+/// Configuration for [[Cache]] and [[ShardedCache]].
+///
+/// At least one of `max_entries` or `max_weight` must be non-zero. Setting `ttl_ns` enables
+/// uniform write-based expiration; setting `tti_ns` enables uniform idle-based expiration.
+/// Per-entry TTL overrides (`put_with_ttl` / `put_weighted_with_ttl`) work regardless of
+/// whether `ttl_ns` or `tti_ns` is set.
+@derive(Eq, Show, Copy)
+pub struct Config {
+    /// Maximum number of live entries (`0` = no explicit count limit when `max_weight > 0`,
+    /// still capped at [[MAX_ENTRIES]] per underlying `Cache`, i.e., per shard in `ShardedCache`).
+    pub max_entries: u64 = 0,
+    /// Maximum sum of live entry weights (`0` = disabled).
+    pub max_weight: u64 = 0,
+    /// Default time-to-live in nanoseconds after insert/overwrite (`0` = disabled).
+    pub ttl_ns: u64 = 0,
+    /// Default time-to-idle in nanoseconds after read or write (`0` = disabled).
+    pub tti_ns: u64 = 0,
+    /// Eviction/admission policy ([[Policy.Lru]] by default).
+    pub policy: Policy = Policy.Lru,
+}
+
+/// Errors returned when constructing or resizing a cache with invalid bounds.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// Configuration violates bounds (e.g. both `max_entries == 0` and `max_weight == 0`,
+    /// `max_entries > MAX_ENTRIES`, `max_entries == 0` on [[Lru]], or non-power-of-two /
+    /// out-of-range shard count on [[ShardedLru]] / [[ShardedCache]]).
+    InvalidConfig,
+}
+
+/// Validates `config`, failing with [[Error.InvalidConfig]] when neither `max_entries` nor
+/// `max_weight` is positive or when `max_entries > MAX_ENTRIES`.
+pub fn Config.validate(config: Config) fails { Error } {
+    if (config.max_entries == 0 && config.max_weight == 0) || config.max_entries > MAX_ENTRIES {
+        fail Error.InvalidConfig
+    }
+}
+
+/// Point-in-time occupancy and lifetime counters for [[Lru]], [[Cache]], [[ShardedLru]], and
+/// [[ShardedCache]].
+@derive(Eq, Show)
+pub struct Stats {
+    /// Number of currently cached entries.
+    pub entries: u64,
+    /// Current sum of live entry weights (equals `entries` for unweighted [[Lru]]).
+    pub weight: u64,
+    /// Total lookups that returned a live entry.
+    pub hits: u64,
+    /// Total lookups that missed (including lazy hits on expired entries).
+    pub misses: u64,
+    /// Total new-key insertions admitted into the cache.
+    pub inserts: u64,
+    /// Total in-place overwrites of existing live keys.
+    pub updates: u64,
+    /// Total entries evicted to satisfy `max_entries` or `max_weight`.
+    pub evicted_capacity: u64,
+    /// Total entries evicted because their TTL, TTI, or custom deadline elapsed.
+    pub evicted_expired: u64,
+    /// Total inserts rejected because `weight > max_weight`.
+    pub rejected_oversized: u64,
+    /// Total candidates rejected by the [[Policy.TinyLfu]] admission filter.
+    pub rejected_admission: u64,
+    /// Total entries explicitly removed via `remove` / `remove_entry` / `pop_lru`.
+    pub removed: u64,
+}
+
+/// Mixes a 64-bit `std.Hash.hash` digest so sequential integer keys spread evenly across
+/// hash-table/probe buckets and Count-Min sketch rows (shard routing uses `shard_index_from_hash`).
+@inline(always)
+@overflow(wrap)
+priv fn mix_hash(h: u64) -> u64 {
+    h.wrapping_mul(MIX_MULT).rotate_right(32)
+}
+
+/// Computes a shard index in `0..=mask` (`mask + 1` power of two <= 256) with full 64-bit
+/// avalanche across both low and high key bits (preventing composite `(hi << 32)` or
+/// page-aligned keys from collapsing onto shard 0) and independent from low table-bucket bits.
+@inline(always)
+@overflow(wrap)
+priv fn shard_index_from_hash(h: u64, mask: u64) -> u64 {
+    ((h ^ (h >> 32)).wrapping_mul(MIX_MULT) >> 56) & mask
+}
+
+/// Power-of-two table slot count (`>= 16`) keeping load <= 67% (50% for power-of-two caps).
+@inline
+@overflow(wrap)
+priv fn tagged_table_cap_for(entries: u64) -> u64 {
+    if entries <= 10u64 {
+        return 16u64
+    }
+    let need: u64 = entries + (entries >> 1) + 1u64
+    let cap: u64 = 16u64
+    while cap < need && cap < 0x1_0000_0000u64 {
+        cap = cap << 1
+    }
+    cap
+}
+
+/// Maximum live entries before growing a tagged linear-probe table of `cap` slots (~70% load).
+@inline(always)
+@overflow(wrap)
+priv fn tagged_table_max_load(cap: u64) -> u64 {
+    (cap * 7u64) / 10u64
+}
+
+/// Packs `(mixed32, slot)` into a non-zero `u64` table word (`slot + 1 >= 1`, `0` = empty).
+@inline(always)
+priv fn pack_table_entry(mixed32: u32, slot: u32) -> u64 {
+    (mixed32.to_u64() << 32) | (slot.to_u64() + 1u64)
+}
+
+/// Inserts `(mixed32, slot)` into an already-unshared tagged table slice (guaranteed space).
+@inline(always)
+@overflow(wrap)
+priv fn tagged_table_insert_in(mut tbl: [u64], mixed32: u32, slot: u32) {
+    let mask: u64 = tbl.len - 1u64
+    let ti: u64 = mixed32.to_u64() & mask
+    while tbl[ti] != 0u64 {
+        ti = (ti + 1u64) & mask
+    }
+    tbl[ti] = pack_table_entry(mixed32, slot)
+}
+
+/// Locates `entry` (with cached `mixed32`) in `tbl` and deletes it via Knuth Algorithm R
+/// backward-shift so zero tombstones ever accumulate.
+@inline(always)
+@overflow(wrap)
+priv fn tagged_table_erase_in(mut tbl: [u64], mixed32: u32, entry: u32) {
+    let mask: u64 = tbl.len - 1u64
+    let target: u64 = pack_table_entry(mixed32, entry)
+    let cur: u64 = mixed32.to_u64() & mask
+    while tbl[cur] != target {
+        cur = (cur + 1u64) & mask
+    }
+    let scan: u64 = (cur + 1u64) & mask
+    loop {
+        let e: u64 = tbl[scan]
+        if e == 0u64 {
+            tbl[cur] = 0u64
+            return
+        }
+        let home: u64 = (e >> 32) & mask
+        if ((cur - home) & mask) < ((scan - home) & mask) {
+            tbl[cur] = e
+            cur = scan
+        }
+        scan = (scan + 1u64) & mask
+    }
+}
+
+/// Reseats `old_entry` -> `new_entry` in `tbl` using its cached `mixed32`.
+@inline
+@overflow(wrap)
+priv fn tagged_table_reseat_in(mut tbl: [u64], mixed32: u32, old_entry: u32, new_entry: u32) {
+    let mask: u64 = tbl.len - 1u64
+    let target: u64 = pack_table_entry(mixed32, old_entry)
+    let ti: u64 = mixed32.to_u64() & mask
+    while tbl[ti] != target {
+        ti = (ti + 1u64) & mask
+    }
+    tbl[ti] = pack_table_entry(mixed32, new_entry)
+}
+
+/// Rehashes `old_tbl` into a new `buf<u64>` of length `new_cap` using only the cached
+/// `mixed32` tags stored in `old_tbl` (zero arena loads, zero `Hash.hash` calls).
+@cold
+@overflow(wrap)
+priv fn tagged_table_grow(old_tbl: buf<u64>, new_cap: u64) -> buf<u64> {
+    let next: buf<u64> = std.buf.filled<u64>(new_cap, 0u64)
+    let dst: [u64] = std.buf.slice_mut<u64>(mut next, 0u64, new_cap)
+    let mask: u64 = new_cap - 1u64
+    let old_len: u64 = old_tbl.len()
+    let src: [u64] = old_tbl.slice(0u64, old_len)
+    for i in 0u64..old_len {
+        let e: u64 = src[i]
+        if e != 0u64 {
+            let ti: u64 = (e >> 32) & mask
+            while dst[ti] != 0u64 {
+                ti = (ti + 1u64) & mask
+            }
+            dst[ti] = e
+        }
+    }
+    next
+}
+
+/// Key-equality check for slot records indexed by a tagged linear-probe table.
+priv trait SlotKey<K> {
+    fn key_eq(s: Self, k: K) -> bool
+}
+
+/// Allocates or doubles `table` and returns the new `max_load` threshold.
+@cold
+@overflow(wrap)
+priv fn tagged_table_ensure_space(mut table: buf<u64>, max_entries: u64) -> u64 {
+    let cur_cap: u64 = table.len()
+    if cur_cap == 0u64 {
+        let init_cap: u64 = if max_entries <= 256u64 {
+            tagged_table_cap_for(max_entries)
+        } else {
+            16u64
+        }
+        table = std.buf.filled<u64>(init_cap, 0u64)
+        return tagged_table_max_load(init_cap)
+    }
+    let next_cap: u64 = cur_cap << 1
+    table = tagged_table_grow(table, next_cap)
+    tagged_table_max_load(next_cap)
+}
+
+/// Out-of-line linear probe continuation starting at `start_ti` after inline slots 0 and 1 miss.
+@cold
+@overflow(wrap)
+priv fn tagged_table_probe_slow<K, S: SlotKey<K>>(table: buf<u64>, slots: buf<S>, k: K, m32: u64, start_ti: u64) -> u32 {
+    let tlen: u64 = table.len()
+    let mask: u64 = tlen - 1u64
+    let tbl: [u64] = table.slice(0u64, tlen)
+    let slots_v: [S] = slots.slice(0u64, slots.len())
+    let ti: u64 = start_ti
+    loop {
+        let e: u64 = tbl[ti]
+        if e == 0u64 {
+            return NO_SLOT
+        }
+        if (e >> 32) == m32 {
+            let slot: u32 = e.to_u32() - 1u32
+            if SlotKey.key_eq(slots_v[slot.to_u64()], k) {
+                return slot
+            }
+        }
+        ti = (ti + 1u64) & mask
+    }
+}
+
+/// Fast inline 2-slot unrolled home probe: 1 load + 32-bit tag compare on the hot path.
+@inline(always)
+@overflow(wrap)
+priv fn tagged_table_probe<K, S: SlotKey<K>>(table: buf<u64>, slots: buf<S>, k: K, m32: u64) -> u32 {
+    let tlen: u64 = table.len()
+    if tlen == 0u64 {
+        return NO_SLOT
+    }
+    let mask: u64 = tlen - 1u64
+    let ti: u64 = m32 & mask
+    let e0: u64 = table.get(ti)
+    if e0 == 0u64 {
+        return NO_SLOT
+    }
+    if (e0 >> 32) == m32 {
+        let s0: u32 = e0.to_u32() - 1u32
+        if SlotKey.key_eq(slots.get(s0.to_u64()), k) {
+            return s0
+        }
+    }
+    let ti1: u64 = (ti + 1u64) & mask
+    let e1: u64 = table.get(ti1)
+    if e1 == 0u64 {
+        return NO_SLOT
+    }
+    if (e1 >> 32) == m32 {
+        let s1: u32 = e1.to_u32() - 1u32
+        if SlotKey.key_eq(slots.get(s1.to_u64()), k) {
+            return s1
+        }
+    }
+    tagged_table_probe_slow<K, S>(table, slots, k, m32, (ti1 + 1u64) & mask)
+}
+
+/// Packs `(prev, next)` `u32` slot indices into a single `u64` word.
+@inline(always)
+priv fn pack_links(prev: u32, next: u32) -> u64 {
+    (prev.to_u64() << 32) | next.to_u64()
+}
+
+/// Extracts the `prev` slot index from a packed link word.
+@inline(always)
+priv fn link_prev(word: u64) -> u32 {
+    (word >> 32).to_u32()
+}
+
+/// Extracts the `next` slot index from a packed link word.
+@inline(always)
+priv fn link_next(word: u64) -> u32 {
+    word.to_u32()
+}
+
+/// Replaces only the `prev` half of a packed link word.
+@inline(always)
+priv fn link_with_prev(word: u64, prev: u32) -> u64 {
+    (prev.to_u64() << 32) | (word & 0xffff_ffffu64)
+}
+
+/// Replaces only the `next` half of a packed link word.
+@inline(always)
+priv fn link_with_next(word: u64, next: u32) -> u64 {
+    (word & 0xffff_ffff_0000_0000u64) | next.to_u64()
+}
+
+/// Moves `val` into `place` and returns its previous value without copying or dropping either.
+@inline(always)
+priv fn replace_field<T: ?Discard>(mut place: T, move val: T) -> T {
+    let old: T = move place
+    place = move val
+    move old
+}

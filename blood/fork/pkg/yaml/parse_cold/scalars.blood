@@ -1,0 +1,444 @@
+/// Multiline plain, quoted-escape, and block scalar cold-path helpers for `parse_cold.blood`.
+namespace yaml
+
+@inline
+priv fn arena_push_newlines(src: [u8], mut p: Parser, count: u64, off: u64) fails { Error } {
+    if count == 0 { return }
+    check_decoded_add(src, p, count, off)?
+    for _ in 0..count { p.arena.push_byte('\n') }
+}
+
+/// Appends one folded space for a single line break, or `breaks - 1` newlines for `breaks >= 2`.
+/// Callers must pass `breaks >= 1`.
+@inline
+priv fn arena_push_folded_breaks(src: [u8], mut p: Parser, breaks: u64, off: u64) fails { Error } {
+    if breaks == 1 {
+        arena_push_byte(src, mut p, ' ', off)?
+    } else {
+        arena_push_newlines(src, mut p, breaks - 1, off)?
+    }
+}
+
+/// Attempts to extend a plain scalar across subsequent lines starting at `first_raw_end` (pointing
+/// at `\n` or `\r`). Returns `(start, len, in_arena)`. If no continuation line qualifies, leaves
+/// `p.arena` untouched and returns the original single-line slice with `in_arena == false`.
+@cold
+@overflow(wrap)
+priv fn parse_plain_multiline(
+    src: [u8], mut p: Parser, first_start: u64, first_end: u64, first_raw_end: u64,
+    min_indent: i32, in_flow: bool,
+) -> (u32, u32, bool) fails { Error } {
+    let n: u64 = src.len
+    let cur: u64 = first_raw_end
+    let copied: bool = false
+    let a_start: u64 = p.arena.len()
+    while cur < n && is_break(src[cur]) {
+        let breaks: u64 = 0u64
+        let scan: u64 = cur
+        let next_ls: u64 = p.line_start
+        let next_nonws: u64 = n
+        let found: bool = false
+        while scan < n && is_break(src[scan]) {
+            scan = consume_break(src, scan)
+            next_ls = scan
+            breaks += 1u64
+            let sp: u64 = count_spaces(src, scan)
+            let nw: u64 = skip_hws(src, scan + sp)
+            if nw >= n { break }
+            let nc: u8 = src[nw]
+            if is_break(nc) {
+                scan = nw
+                continue
+            }
+            if nc == '#'
+                || (sp == 0 && is_any_doc_marker(src, next_ls))
+                || sp.to_i32() <= min_indent
+                || (in_flow && is_flow_ind(nc))
+                || (nc == ':' && !is_plain_safe_at(src, nw + 1, in_flow))
+            {
+                break
+            }
+            next_nonws = nw
+            found = true
+            break
+        }
+        if !found { break }
+        if !copied {
+            copied = true
+            a_start = p.arena.len()
+            arena_push_bytes(src, mut p, src[first_start..first_end], first_start)?
+        }
+        arena_push_folded_breaks(src, mut p, breaks, next_ls)?
+        p.line_start = next_ls
+        let seg_raw: u64 = scan_plain_fast(src, next_nonws, in_flow)
+        let seg_end: u64 = trim_hws_end(src, next_nonws, seg_raw)
+        arena_push_bytes(src, mut p, src[next_nonws..seg_end], next_nonws)?
+        cur = seg_raw
+        p.pos = seg_raw
+    }
+    if !copied {
+        p.pos = first_raw_end
+        return (first_start.to_u32(), (first_end - first_start).to_u32(), false)
+    }
+    (a_start.to_u32(), (p.arena.len() - a_start).to_u32(), true)
+}
+
+@cold
+priv fn read_hex_escape(src: [u8], pos: u64, digits: u64) -> u32 fails { Error } {
+    if pos + digits > src.len {
+        fail make_err(src, .InvalidEscape, pos, "truncated hexadecimal escape")
+    }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < digits {
+        let d: u8 = hex_val(src[pos + i])
+        if d > 15u8 {
+            fail make_err(src, .InvalidEscape, pos + i, "invalid hexadecimal digit in escape")
+        }
+        val = (val << 4u32) | d.to_u32()
+        i += 1u64
+    }
+    if (val >= 0xD800u32 && val <= 0xDFFFu32) || val > 0x10FFFFu32 {
+        fail make_err(src, .InvalidEscape, pos, "invalid Unicode scalar value in escape")
+    }
+    val
+}
+
+@cold
+priv fn fold_quoted_breaks(src: [u8], mut p: Parser, mut i: u64, min_indent: i32, esc_floor: u64, init_breaks: u64) -> u64 fails { Error } {
+    let n: u64 = src.len
+    // Strip trailing unescaped spaces/tabs written prior to the line break.
+    let alen = trim_hws_end(p.arena.view_of(), esc_floor, p.arena.len())
+    p.arena.truncate(alen)
+    let breaks: u64 = init_breaks
+    while i < n && is_break(src[i]) {
+        i = consume_break(src, i)
+        p.line_start = i
+        breaks += 1u64
+        if is_any_doc_marker(src, i) {
+            fail make_err(src, .Syntax, i, "document marker inside quoted scalar")
+        }
+        let sp: u64 = count_spaces(src, i)
+        let nw: u64 = skip_hws(src, i + sp)
+        if nw >= n {
+            fail make_err(src, .UnexpectedEof, nw, "unterminated quoted scalar")
+        }
+        if is_break(src[nw]) {
+            i = nw
+            continue
+        }
+        if sp.to_i32() <= min_indent {
+            fail make_err(src, .InvalidIndent, nw, "quoted scalar continuation not indented enough")
+        }
+        arena_push_folded_breaks(src, mut p, breaks, nw)?
+        return nw
+    }
+    fail make_err(src, .UnexpectedEof, i, "unterminated quoted scalar")
+}
+
+/// Decodes a double-quoted scalar containing escapes or line breaks into `p.arena`.
+/// Leaves `p.pos` immediately after the closing `"`.
+@cold
+@overflow(wrap)
+priv fn parse_double_cold(
+    src: [u8], mut p: Parser, open_off: u64, content_start: u64, first_hit: u64, min_indent: i32,
+) -> (u32, u32) fails { Error } {
+    let n: u64 = src.len
+    let a_start: u64 = p.arena.len()
+    if first_hit > content_start {
+        arena_push_bytes(src, mut p, src[content_start..first_hit], content_start)?
+    }
+    let esc_floor: u64 = a_start
+    let i: u64 = first_hit
+    while i < n {
+        let c: u8 = src[i]
+        if c == '"' {
+            p.pos = i + 1u64
+            return (a_start.to_u32(), (p.arena.len() - a_start).to_u32())
+        }
+        if c == '\\' {
+            if i + 1u64 >= n {
+                fail make_err(src, .UnexpectedEof, i, "unterminated escape in double-quoted scalar")
+            }
+            let e: u8 = src[i + 1u64]
+            if is_break(e) {
+                // Escaped line break preserves preceding spaces and strips leading ws on next line.
+                let next: u64 = consume_break(src, i + 1u64)
+                p.line_start = next
+                if is_any_doc_marker(src, next) {
+                    fail make_err(src, .Syntax, next, "document marker inside double-quoted scalar")
+                }
+                let sp: u64 = count_spaces(src, next)
+                let nw: u64 = skip_hws(src, next + sp)
+                if nw >= n {
+                    fail make_err(src, .UnexpectedEof, open_off, "unterminated double-quoted scalar")
+                }
+                esc_floor = p.arena.len()
+                if is_break(src[nw]) {
+                    i = fold_quoted_breaks(src, mut p, mut nw, min_indent, esc_floor, 1u64)?
+                    esc_floor = p.arena.len()
+                } else {
+                    if sp.to_i32() <= min_indent {
+                        fail make_err(src, .InvalidIndent, nw, "quoted scalar continuation not indented enough")
+                    }
+                    i = nw
+                }
+            } else {
+                let step: u64 = 2u64
+                if e == '0' { arena_push_byte(src, mut p, 0x00u8, i)? }
+                else if e == 'a' { arena_push_byte(src, mut p, 0x07u8, i)? }
+                else if e == 'b' { arena_push_byte(src, mut p, 0x08u8, i)? }
+                else if e == 't' || e == '\t' { arena_push_byte(src, mut p, 0x09u8, i)? }
+                else if e == 'n' { arena_push_byte(src, mut p, 0x0Au8, i)? }
+                else if e == 'v' { arena_push_byte(src, mut p, 0x0Bu8, i)? }
+                else if e == 'f' { arena_push_byte(src, mut p, 0x0Cu8, i)? }
+                else if e == 'r' { arena_push_byte(src, mut p, 0x0Du8, i)? }
+                else if e == 'e' { arena_push_byte(src, mut p, 0x1Bu8, i)? }
+                else if e == ' ' { arena_push_byte(src, mut p, 0x20u8, i)? }
+                else if e == '"' { arena_push_byte(src, mut p, 0x22u8, i)? }
+                else if e == '/' { arena_push_byte(src, mut p, 0x2Fu8, i)? }
+                else if e == '\\' { arena_push_byte(src, mut p, 0x5Cu8, i)? }
+                else if e == 'N' { arena_push_scalar(src, mut p, 0x0085u32, i)? }
+                else if e == '_' { arena_push_scalar(src, mut p, 0x00A0u32, i)? }
+                else if e == 'L' { arena_push_scalar(src, mut p, 0x2028u32, i)? }
+                else if e == 'P' { arena_push_scalar(src, mut p, 0x2029u32, i)? }
+                else if e == 'u' && std.json.decode_escape_at(src, i, .Reject) is .Some(esc) {
+                    arena_push_scalar(src, mut p, esc.cp, i)?
+                    step = esc.next - i
+                } else if e == 'x' || e == 'u' || e == 'U' {
+                    // Reuse YAML's precise hex diagnostics for malformed \u escapes.
+                    let digits: u64 = if e == 'x' { 2 } else if e == 'u' { 4 } else { 8 }
+                    let cp = read_hex_escape(src, i + 2, digits)?
+                    arena_push_scalar(src, mut p, cp, i)?
+                    step = 2 + digits
+                } else {
+                    fail make_err(src, .InvalidEscape, i, "unknown escape sequence in double-quoted scalar")
+                }
+                esc_floor = p.arena.len()
+                i += step
+            }
+        } else if is_break(c) {
+            i = fold_quoted_breaks(src, mut p, mut i, min_indent, esc_floor, 0u64)?
+            esc_floor = p.arena.len()
+        } else {
+            let hit: u64 = scan_double_fast(src, i)
+            if hit > i {
+                arena_push_bytes(src, mut p, src[i..hit], i)?
+                i = hit
+            }
+        }
+    }
+    fail make_err(src, .UnexpectedEof, open_off, "unterminated double-quoted scalar")
+}
+
+/// Decodes a single-quoted scalar containing `''` or line breaks into `p.arena`.
+/// Leaves `p.pos` immediately after the closing `'`.
+@cold
+@overflow(wrap)
+priv fn parse_single_cold(
+    src: [u8], mut p: Parser, open_off: u64, content_start: u64, first_hit: u64, min_indent: i32,
+) -> (u32, u32) fails { Error } {
+    let n: u64 = src.len
+    let a_start: u64 = p.arena.len()
+    if first_hit > content_start {
+        arena_push_bytes(src, mut p, src[content_start..first_hit], content_start)?
+    }
+    let floor: u64 = a_start
+    let i: u64 = first_hit
+    while i < n {
+        let c: u8 = src[i]
+        if c == '\'' {
+            if i + 1u64 < n && src[i + 1u64] == '\'' {
+                arena_push_byte(src, mut p, '\'', i)?
+                floor = p.arena.len()
+                i += 2u64
+            } else {
+                p.pos = i + 1u64
+                return (a_start.to_u32(), (p.arena.len() - a_start).to_u32())
+            }
+        } else if is_break(c) {
+            i = fold_quoted_breaks(src, mut p, mut i, min_indent, floor, 0u64)?
+            floor = p.arena.len()
+        } else {
+            let hit: u64 = scan_single_fast(src, i)
+            if hit > i {
+                arena_push_bytes(src, mut p, src[i..hit], i)?
+                i = hit
+            }
+        }
+    }
+    fail make_err(src, .UnexpectedEof, open_off, "unterminated single-quoted scalar")
+}
+
+/// Parses a literal (`|`) or folded (`>`) block scalar starting at `p.pos`.
+/// Leaves `p.pos` at the start of the first terminating line (with `p.line_start == p.pos`) or EOF.
+@cold
+@overflow(wrap)
+priv fn parse_block_scalar(src: [u8], mut p: Parser, style: u32, parent_indent: i32) -> u32 fails { Error } {
+    let n: u64 = src.len
+    let start_off: u64 = p.pos
+    let is_folded: bool = style == STYLE_FOLDED
+    let i: u64 = start_off + 1u64
+    // chomp: 0 = clip, 1 = strip ('-'), 2 = keep ('+').
+    let chomp: u8 = 0u8
+    let explicit_ind: u8 = 0u8
+    let hdr_steps: u8 = 0u8
+    while hdr_steps < 2u8 && i < n {
+        let c: u8 = src[i]
+        if c == '-' || c == '+' {
+            if chomp != 0u8 {
+                fail make_err(src, .Syntax, i, "duplicate chomping indicator")
+            }
+            chomp = if c == '-' { 1u8 } else { 2u8 }
+            i += 1u64
+        } else if c >= '1' && c <= '9' {
+            if explicit_ind != 0u8 {
+                fail make_err(src, .Syntax, i, "duplicate indentation indicator")
+            }
+            explicit_ind = c - '0'
+            i += 1u64
+        } else if c == '0' {
+            fail make_err(src, .Syntax, i, "block scalar indentation indicator must be 1..9")
+        } else {
+            break
+        }
+        hdr_steps += 1u8
+    }
+    let after_ind: u64 = i
+    i = skip_hws(src, i)
+    if i < n && !is_break(src[i]) {
+        if src[i] == '#' && i > after_ind {
+            i = skip_to_eol(src, i)
+        } else {
+            fail make_err(src, .Syntax, i, "unexpected content in block scalar header")
+        }
+    }
+    let a_start: u64 = p.arena.len()
+    let hdr_word: u32 = KIND_SCALAR | (style << STYLE_SHIFT) | FLAG_IN_ARENA
+    if i >= n {
+        p.pos = n
+        return push_node(src, mut p, RawNode {
+            hdr: hdr_word, aux: start_off.to_u32(), start: a_start.to_u32(), len: 0u32,
+        }, start_off)?
+    }
+    i = consume_break(src, i)
+    p.line_start = i
+
+    let base_ind: i32 = if parent_indent < 0i32 { 0i32 } else { parent_indent }
+    let min_content_ind: u64 = if parent_indent < 0i32 { 0u64 } else { (parent_indent + 1i32).to_u64() }
+    let has_ind: bool = explicit_ind != 0u8
+    let content_ind: u64 = if has_ind { base_ind.to_u64() + explicit_ind.to_u64() } else { 0u64 }
+    let max_empty_sp: u64 = 0u64
+    let leading_empty: u64 = 0u64
+    // prev_kind: 0 = none, 1 = normal, 2 = more-indented (starts with ' ' or '\t').
+    let prev_kind: u8 = 0u8
+    let pending_breaks: u64 = 0u64
+
+    while i < n {
+        let ls: u64 = i
+        if is_any_doc_marker(src, ls) {
+            // `---` / `...` at col 0 followed by ws/EOL/EOF ends the document (c-forbidden).
+            p.pos = ls
+            p.line_start = ls
+            break
+        }
+        let sp: u64 = count_spaces(src, ls)
+        let after_sp: u64 = ls + sp
+        let is_empty_line: bool = after_sp >= n || is_break(src[after_sp])
+        if !has_ind {
+            if is_empty_line {
+                if sp > max_empty_sp { max_empty_sp = sp }
+                if after_sp < n {
+                    leading_empty += 1u64
+                    i = consume_break(src, after_sp)
+                    p.line_start = i
+                } else {
+                    // Trailing space-only line at EOF counts as one empty line (yaml-test-suite JEF9/02).
+                    if sp > 0u64 { leading_empty += 1u64 }
+                    p.pos = n
+                    p.line_start = n
+                    break
+                }
+                continue
+            }
+            if sp < min_content_ind {
+                if after_sp < n && src[after_sp] == '\t' {
+                    fail make_err(src, .InvalidTab, after_sp, "tab cannot be used for block scalar indentation")
+                }
+                p.pos = ls
+                p.line_start = ls
+                break
+            }
+            if max_empty_sp > sp {
+                fail make_err(src, .InvalidIndent, ls, "leading empty line wider than block scalar indent")
+            }
+            content_ind = sp
+            has_ind = true
+        }
+        if is_empty_line && sp <= content_ind {
+            if after_sp < n {
+                if prev_kind == 0 { leading_empty += 1 } else { pending_breaks += 1 }
+                i = consume_break(src, after_sp)
+                p.line_start = i
+                continue
+            }
+            p.pos = n
+            p.line_start = n
+            break
+        }
+        if sp < content_ind {
+            if after_sp < n && src[after_sp] == '\t' {
+                fail make_err(src, .InvalidTab, after_sp, "tab cannot be used for block scalar indentation")
+            }
+            p.pos = ls
+            p.line_start = ls
+            break
+        }
+        let c_start: u64 = ls + content_ind
+        let c_end: u64 = skip_to_eol(src, c_start)
+        let had_break: bool = c_end < n
+        let cur_kind: u8 = if is_ws(src[c_start]) { 2u8 } else { 1u8 }
+        if prev_kind == 0 {
+            arena_push_newlines(src, mut p, leading_empty, ls)?
+            leading_empty = 0
+        } else if !is_folded || prev_kind == 2 || cur_kind == 2 {
+            arena_push_newlines(src, mut p, pending_breaks, ls)?
+        } else {
+            arena_push_folded_breaks(src, mut p, pending_breaks, ls)?
+        }
+        arena_push_bytes(src, mut p, src[c_start..c_end], c_start)?
+        prev_kind = cur_kind
+        // A trailing space-only more-indented line at EOF carries one trailing break (yaml-test-suite L24T/01).
+        pending_breaks = if had_break || is_empty_line { 1u64 } else { 0u64 }
+        if had_break {
+            i = consume_break(src, c_end)
+            p.line_start = i
+        } else {
+            p.pos = n
+            p.line_start = n
+            break
+        }
+    }
+    if i >= n {
+        p.pos = n
+        p.line_start = n
+    }
+    // Apply chomping.
+    let trailing: u64 = if prev_kind == 0 {
+        if chomp == 2 { leading_empty } else { 0 }
+    } else if chomp == 2 {
+        pending_breaks
+    } else if chomp == 0 && pending_breaks >= 1 {
+        1
+    } else {
+        0
+    }
+    arena_push_newlines(src, mut p, trailing, start_off)?
+    let a_len: u64 = p.arena.len() - a_start
+    push_node(src, mut p, RawNode {
+        hdr: hdr_word,
+        aux: start_off.to_u32(),
+        start: a_start.to_u32(),
+        len: a_len.to_u32(),
+    }, start_off)?
+}

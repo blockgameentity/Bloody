@@ -1,0 +1,1734 @@
+/// Tests for `std.sync.Mutex<T>`: normal & failing-path unlock, `try_with`, re-entry owner
+/// detection and an 8-thread contention counter.
+namespace std.sync;
+
+/// `k` threads, or the pool's width when it has fewer: every job of a wave this wide runs at once.
+priv fn mutex_pool_n(k: u64) -> u64 { let w = std.rt.pool_width(); if w < k { w } else { k } }
+
+priv fn black_box_u64(x: u64) -> u64 = @intrinsic("black_box");
+
+@derive(Copy)
+priv struct MutexBoom { code: u64 }
+
+priv fn fail_after_bump(mut v: u64, should_fail: bool) -> u64 fails { MutexBoom } {
+    v = v + 7u64;
+    if should_fail { fail MutexBoom { code: v } }
+    v
+}
+
+priv fn check_nested_owner(m: Mutex<u64>) -> bool {
+    m.is_held_by_current_task() && !std.rt.mutex_try_lock_at(mutex_state_addr<u64>(m), mutex_owner_addr<u64>(m))
+}
+
+priv fn transfer_mutex<T: std.Portable>(move m: Mutex<T>) -> Mutex<T> { m }
+
+test "Mutex<u64>: with, try_with, move while unlocked, owner_tid tracking, and into_inner (pure VM)" {
+    let m = Mutex.new<u64>(10u64);
+    assert !m.is_locked() && !m.is_held_by_current_task();
+
+    let (got, held_inside) = m.with(|mut v: u64| -> (u64, bool) {
+        let ok = m.is_locked() && m.is_held_by_current_task() && check_nested_owner(m);
+        v = v + 32u64;
+        (v, ok)
+    });
+    assert held_inside && got == 42u64 && !m.is_locked() && !m.is_held_by_current_task();
+
+    let moved = transfer_mutex<u64>(move m);
+    assert moved.try_with(|mut v: u64| -> u64 { v = v * 2u64; v }) == Option<u64>.Some(84u64);
+    assert !moved.is_locked();
+    assert Mutex.into_inner<u64>(move moved) == 84u64;
+}
+
+test "Mutex<u64>: with unlocks unconditionally on normal and failing paths (pure VM)" {
+    let m = Mutex.new<u64>(100u64);
+
+    let ok_res = m.with(|mut v: u64| -> Result<u64, MutexBoom> {
+        try fail_after_bump(mut v, false)
+    });
+    assert ok_res.is_ok() && !m.is_locked() && !m.is_held_by_current_task();
+
+    let err_res = m.with(|mut v: u64| -> Result<u64, MutexBoom> {
+        try fail_after_bump(mut v, true)
+    });
+    assert err_res.is_err() && !m.is_locked() && !m.is_held_by_current_task();
+
+    let after = m.with(|mut v: u64| -> u64 { v = v + 1u64; v });
+    assert after == 115u64 && !m.is_locked();
+    assert Mutex.into_inner<u64>(move m) == 115u64;
+}
+
+@derive(Copy)
+priv struct CounterJob { ready_a: u64, need: u32, iters: u64 }
+
+priv fn counter_worker(m: Mutex<u64>, job: CounterJob) -> u64 {
+    let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_a, 1u32, Ordering.AcqRel);
+    loop {
+        if std.rt.atomic_load_at<u32>(job.ready_a, Ordering.Acquire) >= job.need { break () }
+        continue
+    }
+    for _i in 0u64..job.iters {
+        m.with { mut v => v += 1 }
+    }
+    job.iters
+}
+
+test "Mutex<u64>: 8-thread native contention counter has zero lost increments" {
+    let m = Mutex.new<u64>(0u64);
+    let ready = Atomic.new<u32>(0u32);
+    let n = mutex_pool_n(8u64);
+    let iters: u64 = 2000u64;
+    let jobs: Vec<CounterJob> = Vec.filled(n, CounterJob { ready_a: atomic_addr_of(ready), need: n.to_u32(), iters })
+    let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of()) { job => counter_worker(m, job) } }
+    assert outs.len() == n;
+    assert !m.is_locked() && !m.is_held_by_current_task();
+    assert Atomic.into_inner(move ready) == n.to_u32();
+    assert Mutex.into_inner<u64>(move m) == n * iters;
+}
+
+@budget(max_buffer_copies: 0)
+priv fn push_under_mutex_no_cow(m: Mutex<Vec<u64>>, count: u64, expected_hdr: u64) -> u64 {
+    let same_ptr_hits: u64 = 0u64;
+    for i in 0u64..count {
+        let _ = m.with(|mut v: Vec<u64>| -> u64 { v.push(i); v.len() });
+        if std.rt.atomic_load_at<u64>(mutex_value_addr<Vec<u64>>(m), Ordering.Relaxed) == expected_hdr {
+            same_ptr_hits = same_ptr_hits + 1u64;
+        }
+    }
+    same_ptr_hits
+}
+
+test "Mutex<Vec<u64>>.with keeps the exact same backing buffer pointer across pushes (0 COW clones, 0 leaks)" {
+    let v: Vec<u64> = Vec.new<u64>();
+    std.buf.reserve<u64>(mut v.items, 128u64);
+    v.push(999u64);
+    let m = Mutex.new<Vec<u64>>(move v);
+    let hdr_before = std.rt.atomic_load_at<u64>(mutex_value_addr<Vec<u64>>(m), Ordering.Relaxed);
+    let allocs_before = std.perf.heap_allocs();
+    let hits = push_under_mutex_no_cow(m, 64u64, hdr_before);
+    let allocs_after = std.perf.heap_allocs();
+    let hdr_after = std.rt.atomic_load_at<u64>(mutex_value_addr<Vec<u64>>(m), Ordering.Relaxed);
+    assert hits == 64u64 && hdr_after == hdr_before && allocs_after == allocs_before;
+    let out = Mutex.into_inner<Vec<u64>>(move m);
+    assert out.len() == 65u64 && out[0] == 999u64 && out[64] == 63u64;
+}
+
+priv fn deep_stack_reentry_check(m: Mutex<u64>, depth: u64) -> bool {
+    let pad: [u64; 512] = [depth; 512];
+    let touch = black_box_u64(pad[0] + pad[511]);
+    if depth == 0u64 {
+        touch == 0u64 && m.is_held_by_current_task() && !std.rt.mutex_try_lock_at(mutex_state_addr<u64>(m), mutex_owner_addr<u64>(m))
+    } else {
+        touch > 0u64 && deep_stack_reentry_check(m, depth - 1u64)
+    }
+}
+
+test "Mutex TLS owner_tid stays identical across >32 KiB stack recursion depth for deterministic re-entry trap" {
+    let _ = std.perf.heap_allocs();
+    let m = Mutex.new<u64>(7u64);
+    let held_deep = m.with(|mut v: u64| -> bool {
+        v = v + 1u64;
+        deep_stack_reentry_check(m, 12u64)
+    });
+    assert held_deep && !m.is_locked() && !m.is_held_by_current_task();
+    assert Mutex.into_inner<u64>(move m) == 8u64;
+}
+
+priv fn mutex_push_and_fail(m: Mutex<Vec<u64>>, item: u64) -> u64 fails { MutexBoom } {
+    let sa = mutex_state_addr<Vec<u64>>(m);
+    let oa = mutex_owner_addr<Vec<u64>>(m);
+    let va = mutex_value_addr<Vec<u64>>(m);
+    std.rt.mutex_lock_at(sa, oa);
+    defer std.rt.mutex_unlock_at(sa, oa);
+    let val: Vec<u64> = std.rt.cell_load_at<Vec<u64>>(va);
+    defer std.rt.cell_store_at<Vec<u64>>(va, move val);
+    val.push(item);
+    fail MutexBoom { code: val.len() }
+}
+
+test "Mutex defer write-back preserves heap-owned Vec across direct failure and try_with" {
+    let m = Mutex.new<Vec<u64>>(move [10u64, 20u64]);
+    let code: u64 = try { mutex_push_and_fail(m, 30u64)? } catch { MutexBoom { code } => code };
+    assert code == 3u64 && !m.is_locked() && !m.is_held_by_current_task();
+    let got = m.try_with(|mut xs: Vec<u64>| -> u64 { xs.push(40u64); xs.len() });
+    assert got == Option<u64>.Some(4u64) && !m.is_locked();
+    let out = Mutex.into_inner<Vec<u64>>(move m);
+    assert out.len() == 4u64 && out[0] == 10u64 && out[2] == 30u64 && out[3] == 40u64;
+}
+
+@derive(Copy)
+priv struct MutexAltErr { tag: u8 }
+
+priv fn mutex_early_return_helper(m: Mutex<Vec<u8>>) -> u64 {
+    m.with(|mut xs: Vec<u8>| -> u64 {
+        xs.push(42u8);
+        return xs.len()
+    })
+}
+
+/// Pushes one byte under the lock and then fails, with one of two errors.
+priv fn mutex_try_push_and_fail(m: Mutex<Vec<u8>>) -> Option<u64> fails { MutexBoom, MutexAltErr } {
+    m.try_with { mut xs =>
+        xs.push(99)
+        if xs.len() == 11 { fail MutexAltErr { tag: 11 } }
+        if xs.len() == 12 { fail MutexBoom { code: 12 } }
+        xs.len()
+    }
+}
+
+/// What [[mutex_try_push_and_fail]] failed with, `0` when it found the lock held, `1` when it did not fail.
+priv fn mutex_try_fail_code(m: Mutex<Vec<u8>>) -> u64 {
+    try { if mutex_try_push_and_fail(m)? is .Some(_) { 1 } else { 0 } } catch {
+        MutexBoom { code } => code,
+        MutexAltErr { tag } => tag.to_u64(),
+    }
+}
+
+test "Mutex.with and try_with propagate fails and write back on every exit" {
+    let m = Mutex.new<Vec<u8>>(move [1u8, 2u8]);
+
+    // Single-error failure propagation with heap mutation write-back
+    let c1: u64 = try {
+        m.with(|mut xs: Vec<u8>| -> u64 {
+            xs.push(3u8);
+            fail MutexBoom { code: xs.len() }
+        })
+    } catch { MutexBoom { code } => code };
+    assert c1 == 3u64 && !m.is_locked() && !m.is_held_by_current_task();
+
+    // Multi-error callback propagation
+    let c2: u64 = try {
+        m.with(|mut xs: Vec<u8>| -> u64 {
+            xs.push(4u8);
+            if xs.len() == 4u64 { fail MutexAltErr { tag: 77u8 } }
+            fail MutexBoom { code: 0u64 }
+        })
+    } catch {
+        MutexBoom { code } => code,
+        MutexAltErr { tag } => tag.to_u64(),
+    };
+    assert c2 == 77u64 && !m.is_locked();
+
+    // Infallible closure needs no try/catch
+    let ok_len: u64 = m.with(|mut xs: Vec<u8>| -> u64 { xs.push(5u8); xs.len() })
+    assert ok_len == 5u64 && !m.is_locked();
+
+    // A closure's own return, and a break of a loop written inside it, write back and unlock
+    // cleanly; a break naming a loop outside the closure is refused at check.
+    assert mutex_early_return_helper(m) == 6u64 && !m.is_locked();
+    for i in 0u64..3u64 {
+        m.with(|mut xs: Vec<u8>| {
+            xs.push((10u64 + i).to_u8());
+            for j in 0u64..2u64 { if j == 1u64 { break } }
+            if i == 2u64 { return }
+            if i == 1u64 { return }
+            xs.push(88u8);
+        });
+    }
+    assert !m.is_locked();
+
+    // `try_with` forwards each error the same way. On a held lock it is `.None` and never runs the body.
+    assert (m.with { _xs => mutex_try_fail_code(m) }) == 0
+    assert mutex_try_fail_code(m) == 11 && !m.is_locked() && !m.is_poisoned()
+    assert mutex_try_fail_code(m) == 12 && !m.is_locked() && !m.is_poisoned()
+
+    let v1 = Mutex.into_inner<Vec<u8>>(move m);
+    assert v1.len() == 12u64 && v1[5] == 42u8 && v1[6] == 10u8 && v1[7] == 88u8 && v1[9] == 12u8 && v1[11] == 99u8
+}
+
+priv fn mutex_try_none(m: Mutex<u64>) -> bool { m.try_with(|mut _x: u64| -> u64 { 0u64 }) is Option.None }
+priv fn mutex_bump_30(m: Mutex<u64>) -> u64 { m.with(|mut c: u64| -> u64 { c = c + 30u64; c }) }
+priv fn mutex_nest_2_3(m2: Mutex<u64>, m3: Mutex<u64>) -> u64 {
+    m2.with(|mut b: u64| -> u64 {
+        let ok2 = mutex_try_none(m2);
+        let c_val = mutex_bump_30(m3);
+        b = b + 20u64;
+        if ok2 { b + c_val } else { 0u64 }
+    })
+}
+
+test "Mutex<()>: unit payload, nested distinct locks, and same-thread try_with returns None without trapping" {
+    let u = Mutex.new<()>(());
+    assert u.with(|mut x: ()| -> bool { let _ = x; u.is_locked() && u.is_held_by_current_task() });
+    assert u.try_with(|mut x: ()| -> u64 { let _ = x; 55u64 }) == Option<u64>.Some(55u64);
+    assert !u.is_locked();
+    let _ = Mutex.into_inner<()>(move u);
+
+    let m1 = Mutex.new<u64>(1u64);
+    let m2 = Mutex.new<u64>(2u64);
+    let m3 = Mutex.new<u64>(3u64);
+    let total = m1.with(|mut a: u64| -> u64 {
+        let ok1 = mutex_try_none(m1);
+        let bc = mutex_nest_2_3(m2, m3);
+        a = a + 10u64;
+        if ok1 { a + bc } else { 0u64 }
+    });
+    assert total == 66u64 && !m1.is_locked() && !m2.is_locked() && !m3.is_locked();
+    assert Mutex.into_inner<u64>(move m1) == 11u64;
+    assert Mutex.into_inner<u64>(move m2) == 22u64;
+    assert Mutex.into_inner<u64>(move m3) == 33u64;
+}
+
+@derive(Copy)
+priv struct UnitGuardJob { ext_a: u64, ready_a: u64, need: u32, iters: u64 }
+
+priv fn unit_guard_worker(m: Mutex<()>, job: UnitGuardJob) -> u64 {
+    let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_a, 1u32, Ordering.AcqRel);
+    loop {
+        if std.rt.atomic_load_at<u32>(job.ready_a, Ordering.Acquire) >= job.need { break () }
+        continue
+    }
+    for _i in 0u64..job.iters {
+        m.with(|mut _u: ()| {
+            let cur = std.rt.atomic_load_at<u64>(job.ext_a, Ordering.Relaxed);
+            std.rt.atomic_store_at<u64>(job.ext_a, cur + 1u64, Ordering.Relaxed);
+        });
+    }
+    job.iters
+}
+
+test "Mutex<()>: 8-thread native mutual exclusion never corrupts lock state word" {
+    let m = Mutex.new<()>(());
+    let ext = Atomic.new<u64>(0u64);
+    let ready = Atomic.new<u32>(0u32);
+    let n = mutex_pool_n(8u64);
+    let iters: u64 = 1500u64;
+    let job = UnitGuardJob { ext_a: atomic_addr_of(ext), ready_a: atomic_addr_of(ready), need: n.to_u32(), iters }
+    let jobs: Vec<UnitGuardJob> = Vec.filled(n, job);
+    let _ = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of()) { job => unit_guard_worker(m, job) } }
+    assert !m.is_locked() && !m.is_held_by_current_task();
+    assert Atomic.into_inner(move ext) == n * iters;
+    assert Atomic.into_inner(move ready) == n.to_u32();
+    let _ = Mutex.into_inner<()>(move m);
+}
+
+@derive(Copy)
+priv struct BigBlock { words: [u64; 128] }
+
+priv fn big_struct_worker(m: Mutex<BigBlock>, job: CounterJob) -> u64 {
+    let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_a, 1u32, Ordering.AcqRel);
+    loop {
+        if std.rt.atomic_load_at<u32>(job.ready_a, Ordering.Acquire) >= job.need { break () }
+        continue
+    }
+    let torn: u64 = 0u64;
+    for _i in 0u64..job.iters {
+        let bad = m.with(|mut blk: BigBlock| -> u64 {
+            let gen = blk.words[0];
+            let err: u64 = 0u64;
+            for k in 1u64..128u64 {
+                if blk.words[k] != gen { err = err + 1u64 }
+            }
+            let next = gen + 1u64;
+            for k in 0u64..128u64 {
+                blk.words[k] = next;
+            }
+            err
+        });
+        torn = torn + bad;
+    }
+    torn
+}
+
+test "Mutex<BigBlock> (1 KiB struct): 8-thread native contention has zero torn reads or writes" {
+    let m = Mutex.new<BigBlock>(BigBlock { words: [0u64; 128] });
+    let ready = Atomic.new<u32>(0u32);
+    let n = mutex_pool_n(8u64);
+    let iters: u64 = 400u64;
+    let jobs: Vec<CounterJob> = Vec.filled(n, CounterJob { ready_a: atomic_addr_of(ready), need: n.to_u32(), iters })
+    let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of()) { job => big_struct_worker(m, job) } }
+    for torn in outs { assert torn == 0u64 }
+    let final_blk = Mutex.into_inner<BigBlock>(move m);
+    let want = n * iters;
+    for k in 0u64..128u64 { assert final_blk.words[k] == want }
+    assert Atomic.into_inner(move ready) == n.to_u32();
+}
+
+@derive(Copy)
+priv struct TryMixOut { won: u64, missed: u64 }
+
+priv fn try_with_contention_worker(m: Mutex<u64>, job: CounterJob) -> TryMixOut {
+    let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_a, 1u32, Ordering.AcqRel);
+    loop {
+        if std.rt.atomic_load_at<u32>(job.ready_a, Ordering.Acquire) >= job.need { break () }
+        continue
+    }
+    let won: u64 = 0u64;
+    let missed: u64 = 0u64;
+    for i in 0u64..job.iters {
+        if (i & 1u64) == 0u64 {
+            if (m.try_with { mut v => v += 1 }) is .Some(_) { won += 1 } else { missed += 1 }
+        } else {
+            m.with { mut v => v += 1 }
+            won = won + 1u64;
+        }
+    }
+    TryMixOut { won, missed }
+}
+
+test "Mutex.try_with under 8-thread native contention accounts for every win and miss with zero lost updates" {
+    let m = Mutex.new<u64>(0u64);
+    let ready = Atomic.new<u32>(0u32);
+    let n = mutex_pool_n(8u64);
+    let iters: u64 = 2000u64;
+    let jobs: Vec<CounterJob> = Vec.filled(n, CounterJob { ready_a: atomic_addr_of(ready), need: n.to_u32(), iters })
+    let outs: Vec<TryMixOut> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of()) { job => try_with_contention_worker(m, job) } }
+    let total_won: u64 = 0u64;
+    let total_missed: u64 = 0u64;
+    for o in outs { total_won = total_won + o.won; total_missed = total_missed + o.missed }
+    assert total_won + total_missed == n * iters;
+    assert !m.is_locked() && !m.is_held_by_current_task();
+    assert Mutex.into_inner<u64>(move m) == total_won;
+    assert Atomic.into_inner(move ready) == n.to_u32();
+}
+
+@derive(Copy)
+priv struct OtherOwnerJob { id: u64, phase_a: u64 }
+
+priv fn other_owner_worker(m: Mutex<u64>, job: OtherOwnerJob) -> u64 {
+    if job.id == 0u64 {
+        m.with(|mut v: u64| -> u64 {
+            std.rt.atomic_store_at<u32>(job.phase_a, 1u32, Ordering.Release);
+            loop {
+                if std.rt.atomic_load_at<u32>(job.phase_a, Ordering.Acquire) >= 2u32 { break () }
+                continue
+            }
+            v = v + 1u64;
+            v
+        })
+    } else {
+        loop {
+            if std.rt.atomic_load_at<u32>(job.phase_a, Ordering.Acquire) >= 1u32 { break () }
+            continue
+        }
+        let locked = m.is_locked() && !m.is_held_by_current_task()
+        let try_failed = (m.try_with { v => v }) is .None
+        std.rt.atomic_store_at<u32>(job.phase_a, 2u32, Ordering.Release);
+        if locked && try_failed { 1u64 } else { 0u64 }
+    }
+}
+
+test "Mutex held by another native thread reports is_locked=true, is_held_by_current_task=false, and try_with=None" {
+    if mutex_pool_n(2u64) < 2u64 { return }
+    let m = Mutex.new<u64>(41u64);
+    let phase = Atomic.new<u32>(0u32);
+    let jobs: Vec<OtherOwnerJob> = [OtherOwnerJob { id, phase_a: atomic_addr_of(phase) } for id in 0u64..2u64]
+    let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of()) { job => other_owner_worker(m, job) } }
+    assert outs[0] == 42u64 && outs[1] == 1u64;
+    assert !m.is_locked() && !m.is_held_by_current_task();
+    assert Mutex.into_inner<u64>(move m) == 42u64;
+    assert Atomic.into_inner(move phase) == 2u32;
+}
+
+@derive(Copy)
+priv struct BytesMutexJob { id: u64, ready_a: u64, need: u32, iters: u64 }
+
+priv fn bytes_mutex_worker(m: Mutex<std.bytes.Bytes>, job: BytesMutexJob) -> u64 {
+    let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_a, 1u32, Ordering.AcqRel);
+    loop {
+        if std.rt.atomic_load_at<u32>(job.ready_a, Ordering.Acquire) >= job.need { break () }
+        continue
+    }
+    let pushed: u64 = 0u64;
+    for k in 0u64..job.iters {
+        let byte: u8 = ((job.id + k) & 255u64).to_u8();
+        m.with(|mut b: std.bytes.Bytes| {
+            b.push_byte(byte);
+            b.push_byte(byte ^ 0xFFu8);
+        });
+        pushed = pushed + 2u64;
+    }
+    pushed
+}
+
+test "Mutex<Bytes>: 8-thread native reallocation contention preserves every byte pair under poison" {
+    let m = Mutex.new<std.bytes.Bytes>(move std.bytes.Bytes.new());
+    let ready = Atomic.new<u32>(0u32);
+    let n = mutex_pool_n(8u64);
+    let iters: u64 = 300u64;
+    let jobs: Vec<BytesMutexJob> = [BytesMutexJob { id, ready_a: atomic_addr_of(ready), need: n.to_u32(), iters } for id in 0u64..n]
+    let _ = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of()) { job => bytes_mutex_worker(m, job) } }
+    let out = Mutex.into_inner<std.bytes.Bytes>(move m);
+    assert out.len() == n * iters * 2u64;
+    let idx: u64 = 0u64;
+    while idx < out.len() {
+        let v: [u8] = out.view_of(); assert (v[idx] ^ v[idx + 1u64]) == 0xFFu8;
+        idx = idx + 2u64;
+    }
+    assert Atomic.into_inner(move ready) == n.to_u32();
+}
+
+priv fn mutex_reentry_trap_body() {
+    let m = Mutex.new<u64>(1u64);
+    m.with(|mut v: u64| {
+        v = v + 1u64;
+        m.with(|mut inner: u64| { inner = inner + 1u64 });
+    });
+    let _ = Mutex.into_inner<u64>(move m);
+}
+
+test "Mutex traps deterministically on same-thread re-entry" {
+    provide { std.os.Libc, std.test.TrapChild } {
+        expect_requires_trap(mutex_reentry_trap_body);
+    }
+}
+
+priv fn fiber_bump_mutex(m: Mutex<u64>, delta: u64) -> u64 {
+    m.with(|mut v: u64| -> u64 {
+        let before = v;
+        std.tasks.fiber_yield();
+        v = before + delta;
+        v
+    })
+}
+
+priv fn fiber_try_fail_mutex(m: Mutex<u64>, add: u64) -> u64 {
+    try {
+        m.with(|mut v: u64| -> u64 {
+            v = v + add;
+            std.tasks.fiber_yield();
+            fail MutexBoom { code: v }
+        })
+    } catch { MutexBoom { code } => code }
+}
+
+test "Mutex: 8 deterministic VM fibers contend on with, a failing with, and try_with without false re-entry trap" (seed: u64) {
+    let probe = std.tasks.fiber_spawn(|| -> () { () });
+    std.tasks.fiber_join(probe);
+    if probe == 0u64 { return }
+    std.tasks.fiber_seed(seed);
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let m = Mutex.new<u64>(0u64);
+        let ran = scope {
+            let f0 = fork { let _ = fiber_bump_mutex(m, 1u64); 1u64 };
+            let f1 = fork { let _ = fiber_bump_mutex(m, 2u64); 1u64 };
+            let f2 = fork { let _ = fiber_bump_mutex(m, 4u64); 1u64 };
+            let f3 = fork { let _ = fiber_try_fail_mutex(m, 8u64); 1u64 };
+            let f4 = fork { let _ = fiber_try_fail_mutex(m, 16u64); 1u64 };
+            let f7 = fork {
+                let _ = m.try_with(|mut x: u64| -> u64 { x });
+                let _ = fiber_bump_mutex(m, 128u64);
+                1u64
+            };
+            let s: u64 = 0u64;
+            s += match std.tasks.Task.join(move f0) { Result.Ok(value) => value, Result.Err { .. } => 0u64 };
+            s += match std.tasks.Task.join(move f1) { Result.Ok(value) => value, Result.Err { .. } => 0u64 };
+            s += match std.tasks.Task.join(move f2) { Result.Ok(value) => value, Result.Err { .. } => 0u64 };
+            s += match std.tasks.Task.join(move f3) { Result.Ok(value) => value, Result.Err { .. } => 0u64 };
+            s += match std.tasks.Task.join(move f4) { Result.Ok(value) => value, Result.Err { .. } => 0u64 };
+            s += match std.tasks.Task.join(move f7) { Result.Ok(value) => value, Result.Err { .. } => 0u64 };
+            s
+        };
+        assert ran == 6u64 && !m.is_locked();
+        assert Mutex.into_inner<u64>(move m) == 159u64;
+    }
+}
+/// Simulates an `@export` trap unwind mid-`Mutex.with` / `Shared.with_mutex`: locks `(sa, oa)`,
+/// poisons the cell (the transition a trap-unwind guard performs once `T` may leave `va`), moves
+/// `Vec<u8>` out of `va`, forces a heap reallocation (freeing the buffer still referenced by the
+/// stale `va` bytes), drops the new `Vec<u8>`, and skips the `defer` write-back/unlock.
+priv fn simulate_unwind_after_realloc(sa: u64, oa: u64, va: u64) {
+    std.rt.mutex_lock_at(sa, oa);
+    mutex_poison_at(sa, oa);
+    let moved_out: Vec<u8> = std.rt.cell_load_at<Vec<u8>>(va);
+    moved_out.reserve(4096u64);
+    moved_out.push(0xFEu8);
+}
+
+test "P0-4: a live critical section holds MUTEX_LOCKED / MUTEX_LOCKED_CONTENDED and is never a poison state" {
+    let m = Mutex.new<Vec<u8>>(move Vec.filled(8u64, 0x11u8));
+    let sa = mutex_state_addr<Vec<u8>>(m);
+    assert std.rt.atomic_load_at<u32>(sa, Ordering.Acquire) == MUTEX_UNLOCKED;
+
+    let (saw_with, held_live) = m.with(|mut v: Vec<u8>| -> (u32, bool) {
+        v.reserve(128u64);
+        v.push(0x22u8);
+        (std.rt.atomic_load_at<u32>(sa, Ordering.Acquire), m.is_locked() && !m.is_poisoned())
+    });
+    assert saw_with == MUTEX_LOCKED && held_live && !mutex_is_poisoned_state(saw_with);
+    assert std.rt.atomic_load_at<u32>(sa, Ordering.Acquire) == MUTEX_UNLOCKED;
+    assert !m.is_locked() && !m.is_poisoned();
+
+    let saw_try = m.try_with(|mut v: Vec<u8>| -> u32 {
+        v.push(0x33u8);
+        std.rt.atomic_load_at<u32>(sa, Ordering.Acquire)
+    });
+    assert saw_try == Option<u32>.Some(MUTEX_LOCKED);
+    assert std.rt.atomic_load_at<u32>(sa, Ordering.Acquire) == MUTEX_UNLOCKED;
+
+    let fail_state = try {
+        m.with(|mut v: Vec<u8>| -> u32 {
+            let st = std.rt.atomic_load_at<u32>(sa, Ordering.Acquire);
+            v.push(0x44u8);
+            fail MutexBoom { code: st.to_u64() }
+        })
+    } catch { MutexBoom { code } => code.to_u32() };
+    assert fail_state == MUTEX_LOCKED && std.rt.atomic_load_at<u32>(sa, Ordering.Acquire) == MUTEX_UNLOCKED;
+
+    assert Mutex.into_inner<Vec<u8>>(move m).len() == 11u64;
+
+    let sm = Shared.new_mutex<Vec<u8>>(move Vec.filled(4u64, 0xAAu8));
+    let sm_sa = sm.with(|inner: Mutex<Vec<u8>>| -> u64 { mutex_state_addr<Vec<u8>>(inner) });
+    let sm_st = sm.with_mutex(|mut v: Vec<u8>| -> u32 {
+        v.reserve(256u64);
+        v.push(0xBBu8);
+        std.rt.atomic_load_at<u32>(sm_sa, Ordering.Acquire)
+    });
+    assert sm_st == MUTEX_LOCKED && !mutex_is_poisoned_state(sm_st);
+    assert std.rt.atomic_load_at<u32>(sm_sa, Ordering.Acquire) == MUTEX_UNLOCKED;
+    let sm_try = sm.try_with_mutex(|mut v: Vec<u8>| -> u32 {
+        v.push(0xCCu8);
+        std.rt.atomic_load_at<u32>(sm_sa, Ordering.Acquire)
+    });
+    assert sm_try == Option<u32>.Some(MUTEX_LOCKED);
+    assert std.rt.atomic_load_at<u32>(sm_sa, Ordering.Acquire) == MUTEX_UNLOCKED;
+    match Shared.try_unwrap_mutex<Vec<u8>>(move sm) {
+        Result.Ok(value) => assert value.len() == 6u64,
+        Result.Err(error) => { Shared.release_mutex<Vec<u8>>(move error); assert false }
+    }
+}
+
+/// The poison transition the trap unwind performs on a cell it abandons.
+priv fn poison_cell(m: Mutex<u64>) {
+    let (sa, oa, _va) = mutex_addrs<u64>(m);
+    mutex_poison_at(sa, oa)
+}
+
+priv fn mutex_poisoned_with_mutex_trap_body() {
+    let s = Shared.new_mutex<u64>(1u64);
+    s.with(|m: Mutex<u64>| -> () { poison_cell(m) });
+    let _ = s.with_mutex(|mut v: u64| -> u64 { v = v + 1u64; v });
+    Shared.release_mutex<u64>(move s);
+}
+
+priv fn mutex_poisoned_try_with_mutex_trap_body() {
+    let s = Shared.new_mutex<u64>(1u64);
+    s.with(|m: Mutex<u64>| -> () { poison_cell(m) });
+    let _ = s.try_with_mutex(|mut v: u64| -> u64 { v });
+    Shared.release_mutex<u64>(move s);
+}
+
+test "a poisoned Mutex reports poisoned (not locked) and every later lock attempt traps instead of hanging" {
+    let sm = Shared.new_mutex<u64>(7u64);
+    assert sm.with(|m: Mutex<u64>| -> bool { !m.is_poisoned() && !m.is_locked() });
+    sm.with(|m: Mutex<u64>| -> () { poison_cell(m) });
+    sm.with(|m: Mutex<u64>| -> () { poison_cell(m) });
+    assert sm.with(|m: Mutex<u64>| -> bool { m.is_poisoned() && !m.is_locked() });
+    Shared.release_mutex<u64>(move sm);
+    provide { std.os.Libc, std.test.TrapChild } {
+        expect_requires_trap(mutex_poisoned_with_mutex_trap_body);
+        expect_requires_trap(mutex_poisoned_try_with_mutex_trap_body);
+    }
+}
+
+@derive(Copy)
+priv struct PoisonWakerJob { sa: u64, parked_a: u64, woke_a: u64, poisoned_a: u64, timed_out_a: u64 }
+
+/// Waits on `MUTEX_LOCKED` exactly as `mutex_lock_slow` does — mark the word contended, then park on
+/// it — but records the outcome instead of trapping, so the broadcast wake a poison transition sends
+/// is observable inside one process. A real contender traps as soon as it sees `MUTEX_POISONED`.
+/// The park is bounded by one real deadline so a lost wake fails this test instead of hanging it;
+/// spurious futex wakes are legal and simply park again, so only the deadline expiring means lost.
+priv fn poison_waker_worker(job: PoisonWakerJob) -> u64 {
+    let cur = std.rt.atomic_load_at<u32>(job.sa, Ordering.Acquire);
+    if cur == MUTEX_LOCKED {
+        let (prev, swapped) = std.rt.atomic_cas_at<u32>(job.sa, MUTEX_LOCKED, MUTEX_LOCKED_CONTENDED, Ordering.Relaxed, Ordering.Relaxed);
+        cur = if swapped { MUTEX_LOCKED_CONTENDED } else { prev };
+    }
+    if cur == MUTEX_LOCKED_CONTENDED {
+        let _ = std.rt.atomic_fetch_add_at<u32>(job.parked_a, 1u32, Ordering.Release);
+        let deadline = std.rt.monotonic_ns() + 2_000_000_000u64;
+        loop {
+            let now = std.rt.monotonic_ns();
+            if now >= deadline {
+                let _ = std.rt.atomic_store_at<u32>(job.timed_out_a, 1u32, Ordering.Release);
+                cur = std.rt.atomic_load_at<u32>(job.sa, Ordering.Acquire);
+                break
+            }
+            std.rt.park_u32_timeout(job.sa, cur, deadline - now);
+            cur = std.rt.atomic_load_at<u32>(job.sa, Ordering.Acquire);
+            if cur != MUTEX_LOCKED_CONTENDED { break }
+        }
+    }
+    let _ = std.rt.atomic_store_at<u32>(job.woke_a, 1u32, Ordering.Release);
+    if mutex_is_poisoned_state(cur) {
+        let _ = std.rt.atomic_store_at<u32>(job.poisoned_a, 1u32, Ordering.Release);
+    }
+    1u64
+}
+
+test "the Mutex poison transition wakes a contender parked on the lock word" {
+    let s = Shared.new_mutex<u64>(0u64);
+    let parked = Atomic.new<u32>(0u32);
+    let woke = Atomic.new<u32>(0u32);
+    let poisoned = Atomic.new<u32>(0u32);
+    let timed_out = Atomic.new<u32>(0u32);
+    let (sa, oa, _va) = s.with(|m: Mutex<u64>| -> (u64, u64, u64) { mutex_addrs<u64>(m) });
+    std.rt.mutex_lock_at(sa, oa);
+    let job = PoisonWakerJob {
+        sa,
+        parked_a: atomic_addr_of(parked),
+        woke_a: atomic_addr_of(woke),
+        poisoned_a: atomic_addr_of(poisoned),
+        timed_out_a: atomic_addr_of(timed_out),
+    };
+    let parked_before: u32 = 0u32;
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f0 = fork { poison_waker_worker(job) };
+            let spins: u64 = 0u64;
+            while std.rt.atomic_load_at<u32>(atomic_addr_of(parked), Ordering.Acquire) == 0u32 && spins < 400000000u64 {
+                spins = spins + 1u64;
+            }
+            parked_before = std.rt.atomic_load_at<u32>(atomic_addr_of(parked), Ordering.Acquire);
+            // `parked_a` is raised just before the futex call, so give the contender a moment to
+            // actually park before broadcasting: this proves the poison wake (not the initial value
+            // mismatch) is what releases it. Sleeping on a stable word keeps the wait cheap.
+            std.rt.park_u32_timeout(atomic_addr_of(timed_out), 0u32, 20_000_000u64);
+            mutex_poison_at(sa, oa);
+            let _ = std.tasks.Task.join(move f0);
+        }
+    }
+    assert parked_before >= 1u32;
+    assert Atomic.into_inner(move parked) >= 1u32;
+    assert Atomic.into_inner(move woke) == 1u32;
+    assert Atomic.into_inner(move poisoned) == 1u32;
+    assert Atomic.into_inner(move timed_out) == 0u32;
+    let (still_locked, now_poisoned) = s.with(|m: Mutex<u64>| -> (bool, bool) { (m.is_locked(), m.is_poisoned()) });
+    assert !still_locked && now_poisoned;
+    Shared.release_mutex<u64>(move s);
+}
+
+@derive(Copy)
+priv struct LiveLockJob {
+    ready_a: u64, need: u32, iters: u64,
+    held_a: u64, wins_a: u64, misses_a: u64, poison_a: u64, owner_bad_a: u64,
+}
+
+/// Records (never traps) a held section whose published owner is not the holding thread, so the
+/// test asserts on it at the end: an unlock that cleared `owner_a` after releasing the word would
+/// clobber the next acquirer's `tid`, and only a count can catch that on both sides of the body.
+priv fn note_owner_mismatch(m: Mutex<u64>, job: LiveLockJob) {
+    if !m.is_held_by_current_task() {
+        let _ = std.rt.atomic_fetch_add_at<u64>(job.owner_bad_a, 1u64, Ordering.Relaxed);
+    }
+}
+
+priv fn live_lock_worker(m: Mutex<u64>, job: LiveLockJob) -> u64 {
+    let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_a, 1u32, Ordering.AcqRel);
+    loop {
+        if std.rt.atomic_load_at<u32>(job.ready_a, Ordering.Acquire) >= job.need { break () }
+        continue
+    }
+    for _i in 0u64..job.iters {
+        let got = m.try_with(|mut v: u64| -> u64 {
+            note_owner_mismatch(m, job)
+            if m.is_poisoned() {
+                let _ = std.rt.atomic_fetch_add_at<u64>(job.poison_a, 1u64, Ordering.Relaxed);
+            }
+            let _ = std.rt.atomic_fetch_add_at<u64>(job.held_a, 1u64, Ordering.Relaxed);
+            note_owner_mismatch(m, job)
+            v
+        });
+        match got {
+            Option.Some { .. } => { let _ = std.rt.atomic_fetch_add_at<u64>(job.wins_a, 1u64, Ordering.Relaxed) }
+            Option.None => {
+                if m.is_poisoned() {
+                    let _ = std.rt.atomic_fetch_add_at<u64>(job.poison_a, 1u64, Ordering.Relaxed);
+                }
+                let _ = std.rt.atomic_fetch_add_at<u64>(job.misses_a, 1u64, Ordering.Relaxed);
+            }
+        }
+        let _ = m.with(|mut v: u64| -> u64 {
+            note_owner_mismatch(m, job)
+            if m.is_poisoned() {
+                let _ = std.rt.atomic_fetch_add_at<u64>(job.poison_a, 1u64, Ordering.Relaxed);
+            }
+            let _ = std.rt.atomic_fetch_add_at<u64>(job.held_a, 1u64, Ordering.Relaxed);
+            v = v + 1u64;
+            note_owner_mismatch(m, job)
+            v
+        });
+    }
+    job.iters
+}
+
+test "Mutex: 8-thread contention keeps every held lock live — try_with never misreads it as poison" {
+    let m = Mutex.new<u64>(0u64);
+    let ready = Atomic.new<u32>(0u32);
+    let held = Atomic.new<u64>(0u64);
+    let wins = Atomic.new<u64>(0u64);
+    let misses = Atomic.new<u64>(0u64);
+    let poison = Atomic.new<u64>(0u64);
+    let owner_bad = Atomic.new<u64>(0u64);
+    let n = mutex_pool_n(8u64);
+    let iters: u64 = 500u64;
+    let job = LiveLockJob {
+        ready_a: atomic_addr_of(ready),
+        need: n.to_u32(),
+        iters,
+        held_a: atomic_addr_of(held),
+        wins_a: atomic_addr_of(wins),
+        misses_a: atomic_addr_of(misses),
+        poison_a: atomic_addr_of(poison),
+        owner_bad_a: atomic_addr_of(owner_bad),
+    };
+    let jobs: Vec<LiveLockJob> = Vec.filled(n, job);
+    let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of()) { job => live_lock_worker(m, job) } }
+    assert outs.len() == n;
+    let win_total = Atomic.into_inner(move wins);
+    let miss_total = Atomic.into_inner(move misses);
+    let held_total = Atomic.into_inner(move held);
+    assert Atomic.into_inner(move poison) == 0u64;
+    // Every held section, at both ends of its body, must see itself as the published owner: a
+    // post-release `owner_a` clear would show up here as a clobbered acquirer.
+    assert Atomic.into_inner(move owner_bad) == 0u64;
+    assert win_total + miss_total == n * iters;
+    assert held_total == win_total + n * iters;
+    assert !m.is_locked() && !m.is_poisoned();
+    assert Mutex.into_inner<u64>(move m) == n * iters;
+    assert Atomic.into_inner(move ready) == n.to_u32();
+}
+
+test "P0-4: Shared.release_mutex frees a poisoned box without double-dropping and traps on a live lock" {
+    let s1 = Shared.new_mutex<Vec<u8>>(move Vec.filled(32u64, 0x5Au8));
+    let s2 = s1.share();
+    let (sa, oa, va) = s2.with(|m: Mutex<Vec<u8>>| -> (u64, u64, u64) { mutex_addrs<Vec<u8>>(m) });
+    simulate_unwind_after_realloc(sa, oa, va);
+    assert std.rt.atomic_load_at<u32>(sa, Ordering.Acquire) == MUTEX_POISONED;
+    assert s1.with(|m: Mutex<Vec<u8>>| -> bool { m.is_poisoned() });
+    Shared.release_mutex<Vec<u8>>(move s2);
+    Shared.release_mutex<Vec<u8>>(move s1);
+
+    provide { std.os.Libc, std.test.TrapChild } {
+        expect_requires_trap(shared_poisoned_try_with_mutex_trap_body);
+        expect_requires_trap(shared_live_lock_release_mutex_trap_body);
+    }
+}
+
+priv fn mutex_poisoned_into_inner_trap_body() {
+    let m = Mutex.new<Vec<u8>>(move Vec.filled(24u64, 0x77u8));
+    let (sa, oa, va) = mutex_addrs<Vec<u8>>(m);
+    simulate_unwind_after_realloc(sa, oa, va);
+    let _ = Mutex.into_inner<Vec<u8>>(move m);
+}
+
+priv fn mutex_locked_into_inner_trap_body() {
+    let m = Mutex.new<Vec<u8>>(move Vec.filled(24u64, 0x77u8));
+    let (sa, oa, _va) = mutex_addrs<Vec<u8>>(m);
+    std.rt.mutex_lock_at(sa, oa);
+    let _ = Mutex.into_inner<Vec<u8>>(move m);
+}
+
+priv fn shared_poisoned_try_unwrap_mutex_trap_body() {
+    let s = Shared.new_mutex<Vec<u8>>(move Vec.filled(24u64, 0x88u8));
+    let (sa, oa, va) = s.with(|m: Mutex<Vec<u8>>| -> (u64, u64, u64) { mutex_addrs<Vec<u8>>(m) });
+    simulate_unwind_after_realloc(sa, oa, va);
+    match Shared.try_unwrap_mutex<Vec<u8>>(move s) {
+        Result.Ok(value) => { let _ = value }
+        Result.Err(error) => Shared.release_mutex<Vec<u8>>(move error),
+    }
+}
+
+priv fn shared_locked_try_unwrap_mutex_trap_body() {
+    let s = Shared.new_mutex<Vec<u8>>(move Vec.filled(24u64, 0x88u8));
+    let (sa, oa, _va) = s.with(|m: Mutex<Vec<u8>>| -> (u64, u64, u64) { mutex_addrs<Vec<u8>>(m) });
+    std.rt.mutex_lock_at(sa, oa);
+    match Shared.try_unwrap_mutex<Vec<u8>>(move s) {
+        Result.Ok(value) => { let _ = value }
+        Result.Err(error) => Shared.release_mutex<Vec<u8>>(move error),
+    }
+}
+
+priv fn shared_poisoned_try_with_mutex_trap_body() {
+    let s = Shared.new_mutex<Vec<u8>>(move Vec.filled(8u64, 0x31u8));
+    let (sa, oa, va) = s.with(|m: Mutex<Vec<u8>>| -> (u64, u64, u64) { mutex_addrs<Vec<u8>>(m) });
+    simulate_unwind_after_realloc(sa, oa, va);
+    let _ = s.try_with_mutex(|mut _v: Vec<u8>| -> u64 { 1u64 });
+    Shared.release_mutex<Vec<u8>>(move s);
+}
+
+priv fn shared_live_lock_release_mutex_trap_body() {
+    let s = Shared.new_mutex<Vec<u8>>(move Vec.filled(16u64, 0x3Cu8));
+    let (sa, oa, _va) = s.with(|m: Mutex<Vec<u8>>| -> (u64, u64, u64) { mutex_addrs<Vec<u8>>(m) });
+    std.rt.mutex_lock_at(sa, oa);
+    Shared.release_mutex<Vec<u8>>(move s);
+}
+
+test "P0-4: Mutex.into_inner and Shared.try_unwrap_mutex trap cleanly on poisoned or locked state without double-free" {
+    provide { std.os.Libc, std.test.TrapChild } {
+        expect_requires_trap(mutex_poisoned_into_inner_trap_body);
+        expect_requires_trap(mutex_locked_into_inner_trap_body);
+        expect_requires_trap(shared_poisoned_try_unwrap_mutex_trap_body);
+        expect_requires_trap(shared_locked_try_unwrap_mutex_trap_body);
+    }
+}
+
+test "the trap-unwind protocol is one table: TLS words 7 and 8, node words 0..5, poison after contended" {
+    // `compiler/llvm/llvm_crash_unwind.blood`'s `write_mutex_unwind` emits the walk from these
+    // constants and `llvm_mutex_unwind_tests.blood` reads them back out of the emitted text, so a
+    // moved word here is a moved word on both sides or a red build.
+    assert TLS_HELD_MUTEX == 56u64 && TLS_EXPORT_DEPTH == 64u64
+    assert TLS_HELD_MUTEX / 8u64 == 7u64 && TLS_EXPORT_DEPTH / 8u64 == 8u64
+    assert MUTEX_NODE_PREV == 0u64 && MUTEX_NODE_STATE == 8u64 && MUTEX_NODE_OWNER == 16u64 && MUTEX_NODE_DEPTH == 24u64
+    assert MUTEX_NODE_WAKE_A == 32u64 && MUTEX_NODE_WAKE_B == 40u64
+    assert MUTEX_NODE_BYTES == 48u64 && MUTEX_NODE_BYTES / 8u64 == 6u64
+    assert std.mem.size_of<MutexUnwindNode>() == MUTEX_NODE_BYTES
+    assert MUTEX_UNLOCKED == 0u32 && MUTEX_LOCKED == 1u32 && MUTEX_LOCKED_CONTENDED == 2u32 && MUTEX_POISONED == 3u32
+}
+
+/// The TLS head of this thread's held critical sections (`std.rt.RtTls` word 7) and the export
+/// depth word 8 `@__blood_export_unwind` keys its poison on, read exactly as the unwinder reads them.
+priv fn unwind_head() -> u64 { std.rt.tls_get(TLS_HELD_MUTEX) }
+priv fn unwind_depth() -> u64 { std.rt.tls_get(TLS_EXPORT_DEPTH) }
+/// Word `off` of the `{ prev, state_a, owner_a, depth, wake_a, wake_b }` node at `head`.
+priv fn unwind_word(head: u64, off: u64) -> u64 { std.rt.atomic_load_at<u64>(head + off, Ordering.Relaxed) }
+
+test "P0-4: every Mutex critical section links a node at the current export depth and pops it before unlocking" {
+    let m = Mutex.new<Vec<u8>>(move Vec.filled(3u64, 0x21u8));
+    let sa = mutex_state_addr<Vec<u8>>(m);
+    let oa = mutex_owner_addr<Vec<u8>>(m);
+    let base = unwind_head();
+    let saved_depth = unwind_depth();
+    // The depth an `@export` frame would have raised: every node below must carry it, so the frame
+    // that traps poisons exactly the sections it opened.
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 2u64);
+    defer std.rt.tls_set(TLS_EXPORT_DEPTH, saved_depth);
+
+    let (n_state, n_owner, n_depth, n_wakes) = m.with(|mut v: Vec<u8>| -> (u64, u64, u64, u64) {
+        let h = unwind_head();
+        v.push(0x22u8);
+        (unwind_word(h, MUTEX_NODE_STATE), unwind_word(h, MUTEX_NODE_OWNER), unwind_word(h, MUTEX_NODE_DEPTH),
+         unwind_word(h, MUTEX_NODE_WAKE_A) | unwind_word(h, MUTEX_NODE_WAKE_B))
+    });
+    // A plain mutex's contenders all park on its lock word: its node names no wake words.
+    assert n_state == sa && n_owner == oa && n_depth == 2u64 && n_wakes == 0u64;
+    assert unwind_head() == base && !m.is_poisoned();
+    assert std.rt.atomic_load_at<u32>(sa, Ordering.Acquire) == MUTEX_UNLOCKED;
+
+    // A normal `fail` writes `T` back, pops the node and unlocks: it never poisons.
+    let failed_depth = try {
+        m.with(|mut v: Vec<u8>| -> u64 {
+            v.push(0x33u8);
+            fail MutexBoom { code: unwind_word(unwind_head(), MUTEX_NODE_DEPTH) }
+        })
+    } catch { MutexBoom { code } => code };
+    assert failed_depth == 2u64 && unwind_head() == base && !m.is_poisoned();
+    assert std.rt.atomic_load_at<u32>(sa, Ordering.Acquire) == MUTEX_UNLOCKED;
+
+    let tried = m.try_with(|mut v: Vec<u8>| -> u64 {
+        v.push(0x44u8);
+        unwind_word(unwind_head(), MUTEX_NODE_DEPTH)
+    });
+    assert tried == Option<u64>.Some(2u64) && unwind_head() == base;
+
+    // A contender that found the lock held never pushed a node.
+    std.rt.mutex_lock_at(sa, oa);
+    let busy = m.try_with(|mut v: Vec<u8>| -> u64 { v.len() });
+    assert busy == Option<u64>.None && unwind_head() == base;
+    std.rt.mutex_unlock_at(sa, oa);
+    assert Mutex.into_inner<Vec<u8>>(move m).len() == 6u64;
+}
+
+priv fn assert_unwind_node(head: u64, prev: u64, sa: u64, oa: u64, depth: u64) {
+    assert head != 0u64 && head != prev;
+    assert unwind_word(head, MUTEX_NODE_PREV) == prev;
+    assert unwind_word(head, MUTEX_NODE_STATE) == sa;
+    assert unwind_word(head, MUTEX_NODE_OWNER) == oa;
+    assert unwind_word(head, MUTEX_NODE_DEPTH) == depth;
+    assert (unwind_word(head, MUTEX_NODE_WAKE_A) | unwind_word(head, MUTEX_NODE_WAKE_B)) == 0u64;
+}
+
+test "uniform unwind stack-slot skip: depth 0 leaves TLS untouched and active nested sections chain cleanly" {
+    let m1 = Mutex.new<u64>(1u64);
+    let m2 = Mutex.new<u64>(2u64);
+    let s1 = Shared.new_mutex<u64>(3u64);
+    let s2 = Shared.new_mutex<u64>(4u64);
+    let (m1_sa, m1_oa, _) = mutex_addrs<u64>(m1);
+    let (m2_sa, m2_oa, _) = mutex_addrs<u64>(m2);
+    let (s1_sa, s1_oa, _) = s1.with(|m: Mutex<u64>| -> (u64, u64, u64) { mutex_addrs<u64>(m) });
+    let (s2_sa, s2_oa, _) = s2.with(|m: Mutex<u64>| -> (u64, u64, u64) { mutex_addrs<u64>(m) });
+    let base = unwind_head();
+    let saved_depth = unwind_depth();
+    defer std.rt.tls_set(TLS_EXPORT_DEPTH, saved_depth);
+
+    // Outside any @export frame (depth == 0), none of the 4 entry points pushes onto TLS_HELD_MUTEX.
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 0u64);
+    assert m1.with(|mut v: u64| -> u64 { v = v + 1u64; unwind_head() }) == base;
+    assert m1.try_with(|mut v: u64| -> u64 { v = v + 1u64; unwind_head() }) == Option<u64>.Some(base);
+    assert s1.with_mutex(|mut v: u64| -> u64 { v = v + 1u64; unwind_head() }) == base;
+    assert s1.try_with_mutex(|mut v: u64| -> u64 { v = v + 1u64; unwind_head() }) == Option<u64>.Some(base);
+    assert unwind_head() == base;
+
+    // Inside an @export frame (depth == 4), nested sections chain distinct stack slots and restore LIFO.
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 4u64);
+    m2.with(|mut v2: u64| -> () {
+        let h1 = unwind_head();
+        assert_unwind_node(h1, base, m2_sa, m2_oa, 4u64);
+        s1.with_mutex(|mut v3: u64| -> () {
+            let h2 = unwind_head();
+            assert_unwind_node(h2, h1, s1_sa, s1_oa, 4u64);
+            let _ = s2.try_with_mutex(|mut v4: u64| -> () {
+                let h3 = unwind_head();
+                assert_unwind_node(h3, h2, s2_sa, s2_oa, 4u64);
+                m1.with(|mut v1: u64| -> () {
+                    let h4 = unwind_head();
+                    assert_unwind_node(h4, h3, m1_sa, m1_oa, 4u64);
+                    v1 = v1 + 1u64;
+                });
+                assert unwind_head() == h3;
+                v4 = v4 + 1u64;
+            });
+            assert unwind_head() == h2;
+            v3 = v3 + 1u64;
+        });
+        assert unwind_head() == h1;
+        v2 = v2 + 1u64;
+    });
+    assert unwind_head() == base;
+
+    assert m1.try_with(|mut v: u64| -> u64 {
+        assert_unwind_node(unwind_head(), base, m1_sa, m1_oa, 4u64);
+        v = v + 1u64;
+        v
+    }) == Option<u64>.Some(5u64)
+    assert unwind_head() == base;
+
+    // A normal fail from try_with or try_with_mutex writes back, pops its node, and unlocks without poisoning.
+    let m1_code = try {
+        (m1.try_with { mut v =>
+            v += 10
+            assert_unwind_node(unwind_head(), base, m1_sa, m1_oa, 4)
+            if v == 15 { fail MutexBoom { code: 76 } }
+            v
+        }) ?? 0
+    } catch { MutexBoom { code } => code }
+    assert m1_code == 76 && unwind_head() == base && !m1.is_locked() && !m1.is_poisoned()
+    let err_code = try {
+        match s2.try_with_mutex(|mut v: u64| -> u64 {
+            v = v + 10u64;
+            assert_unwind_node(unwind_head(), base, s2_sa, s2_oa, 4u64);
+            fail MutexBoom { code: 77u64 }
+        }) {
+            Option.Some(value) => value,
+            Option.None => 0u64,
+        }
+    } catch { MutexBoom { code } => code };
+    assert err_code == 77u64 && unwind_head() == base;
+    assert s1.with_mutex(|mut v: u64| -> u64 { v }) == 6u64;
+    assert s2.with_mutex(|mut v: u64| -> u64 { v }) == 15u64;
+    assert Mutex.into_inner<u64>(move m1) == 15u64
+    assert Mutex.into_inner<u64>(move m2) == 3u64;
+    Shared.release_mutex<u64>(move s1);
+    Shared.release_mutex<u64>(move s2);
+}
+
+@derive(Copy)
+priv struct WrapU64 { raw: u64 }
+
+@derive(Copy)
+priv struct WrapWrapU64 { inner: WrapU64 }
+
+test "Mutex.with writes back scalars and Copy scalar newtypes via @interior_mut slot" {
+    // u8
+    let mu8 = Mutex.new<u8>(3u8);
+    assert mu8.with(|mut v: u8| -> u8 { v }) == 3u8
+    let seen_u8: u8 = 0u8;
+    mu8.with(|mut v: u8| { seen_u8 = v })
+    assert seen_u8 == 3u8;
+    mu8.with(|mut v: u8| { v = v + 7u8 })
+    assert mu8.with(|mut v: u8| -> u8 { v = v * 2u8; v }) == 20u8
+    let eu8: u64 = try {
+        mu8.with(|mut v: u8| -> u64 { v = v + 5u8; fail MutexBoom { code: v.to_u64() } })
+    } catch { MutexBoom { code } => code };
+    assert eu8 == 25u64 && !mu8.is_locked() && !mu8.is_held_by_current_task();
+    assert mu8.with(|mut v: u8| -> u8 { v }) == 25u8;
+    assert Mutex.into_inner<u8>(move mu8) == 25u8;
+
+    // i32
+    let mi32 = Mutex.new<i32>(-10i32);
+    assert mi32.with(|mut v: i32| -> i32 { v }) == -10i32
+    let seen_i32: i32 = 0i32;
+    mi32.with(|mut v: i32| { seen_i32 = v })
+    assert seen_i32 == -10i32;
+    mi32.with(|mut v: i32| { v = v + 4i32 })
+    assert mi32.with(|mut v: i32| -> i32 { v = v - 11i32; v }) == -17i32
+    let ei32: u64 = try {
+        mi32.with(|mut v: i32| -> u64 { v = 42i32; fail MutexBoom { code: 11u64 } })
+    } catch { MutexBoom { code } => code };
+    assert ei32 == 11u64 && !mi32.is_locked() && !mi32.is_held_by_current_task();
+    assert mi32.with(|mut v: i32| -> i32 { v }) == 42i32;
+    assert Mutex.into_inner<i32>(move mi32) == 42i32;
+
+    // u64
+    let mu64 = Mutex.new<u64>(100u64);
+    assert mu64.with(|mut v: u64| -> u64 { v }) == 100u64
+    let seen_u64: u64 = 0u64;
+    mu64.with(|mut v: u64| { seen_u64 = v })
+    assert seen_u64 == 100u64;
+    mu64.with(|mut v: u64| { v = v + 23u64 })
+    assert mu64.with(|mut v: u64| -> u64 { v = v * 2u64; v }) == 246u64
+    let eu64: u64 = try {
+        mu64.with(|mut v: u64| -> u64 { v = v + 9u64; fail MutexBoom { code: v } })
+    } catch { MutexBoom { code } => code };
+    assert eu64 == 255u64 && !mu64.is_locked() && !mu64.is_held_by_current_task();
+    assert mu64.with(|mut v: u64| -> u64 { v }) == 255u64;
+    assert Mutex.into_inner<u64>(move mu64) == 255u64;
+
+    // f64 (exact binary values)
+    let mf64 = Mutex.new<f64>(1.5f64);
+    assert mf64.with(|mut v: f64| -> f64 { v }) == 1.5f64
+    let seen_f64: f64 = 0.0f64;
+    mf64.with(|mut v: f64| { seen_f64 = v })
+    assert seen_f64 == 1.5f64;
+    mf64.with(|mut v: f64| { v = v + 2.5f64 })
+    assert mf64.with(|mut v: f64| -> f64 { v = v * 0.5f64; v }) == 2.0f64
+    let ef64: u64 = try {
+        mf64.with(|mut v: f64| -> u64 { v = -7.25f64; fail MutexBoom { code: 64u64 } })
+    } catch { MutexBoom { code } => code };
+    assert ef64 == 64u64 && !mf64.is_locked() && !mf64.is_held_by_current_task();
+    assert mf64.with(|mut v: f64| -> f64 { v }) == -7.25f64;
+    assert Mutex.into_inner<f64>(move mf64) == -7.25f64;
+
+    // 1-field @derive(Copy) scalar newtype
+    let mw1 = Mutex.new<WrapU64>(WrapU64 { raw: 5u64 });
+    assert mw1.with(|mut v: WrapU64| -> u64 { v.raw }) == 5u64
+    let seen_w1: u64 = 0u64;
+    mw1.with(|mut v: WrapU64| { seen_w1 = v.raw })
+    assert seen_w1 == 5u64;
+    mw1.with(|mut v: WrapU64| { v.raw = 19u64 })
+    assert mw1.with(|mut v: WrapU64| -> u64 { v = WrapU64 { raw: v.raw + 1u64 }; v.raw }) == 20u64
+    let ew1: u64 = try {
+        mw1.with(|mut v: WrapU64| -> u64 { v.raw = 99u64; fail MutexBoom { code: v.raw } })
+    } catch { MutexBoom { code } => code };
+    assert ew1 == 99u64 && !mw1.is_locked() && !mw1.is_held_by_current_task();
+    assert mw1.with(|mut v: WrapU64| -> u64 { v.raw }) == 99u64;
+    assert Mutex.into_inner<WrapU64>(move mw1).raw == 99u64;
+
+    // Nested 2-layer @derive(Copy) scalar newtype
+    let mw2 = Mutex.new<WrapWrapU64>(WrapWrapU64 { inner: WrapU64 { raw: 8u64 } });
+    assert mw2.with(|mut v: WrapWrapU64| -> u64 { v.inner.raw }) == 8u64
+    let seen_w2: u64 = 0u64;
+    mw2.with(|mut v: WrapWrapU64| { seen_w2 = v.inner.raw })
+    assert seen_w2 == 8u64;
+    mw2.with(|mut v: WrapWrapU64| { v.inner.raw = 31u64 })
+    assert mw2.with(|mut v: WrapWrapU64| -> u64 { v = WrapWrapU64 { inner: WrapU64 { raw: v.inner.raw + 2u64 } }; v.inner.raw }) == 33u64
+    let ew2: u64 = try {
+        mw2.with(|mut v: WrapWrapU64| -> u64 { v.inner.raw = 777u64; fail MutexBoom { code: v.inner.raw } })
+    } catch { MutexBoom { code } => code };
+    assert ew2 == 777u64 && !mw2.is_locked() && !mw2.is_held_by_current_task();
+    assert mw2.with(|mut v: WrapWrapU64| -> u64 { v.inner.raw }) == 777u64;
+    assert Mutex.into_inner<WrapWrapU64>(move mw2).inner.raw == 777u64;
+}
+
+priv linear struct MutexLinearHandle { value: u64, consumed_a: u64 }
+priv linear struct MutexLinearOut { tag: u64, consumed_a: u64 }
+
+priv fn mutex_lin_consume(move h: MutexLinearHandle) -> u64 {
+    let MutexLinearHandle { value, consumed_a } = move h;
+    let _ = std.rt.atomic_fetch_add_at<u64>(consumed_a, 1u64, Ordering.AcqRel);
+    value
+}
+
+priv fn mutex_lin_out_consume(move o: MutexLinearOut) -> u64 {
+    let MutexLinearOut { tag, consumed_a } = move o;
+    let _ = std.rt.atomic_fetch_add_at<u64>(consumed_a, 1u64, Ordering.AcqRel);
+    tag
+}
+
+test "MutexUnwindNode keeps exact 6-word layout and alignment under @interior_mut" {
+    assert std.mem.size_of<MutexUnwindNode>() == MUTEX_NODE_BYTES;
+    assert std.mem.align_of<MutexUnwindNode>() == 8u64;
+    let node = MutexUnwindNode {
+        prev: 0x1111u64,
+        state_a: 0x2222u64,
+        owner_a: 0x3333u64,
+        depth: 0x4444u64,
+        wake_a: 0x5555u64,
+        wake_b: 0x6666u64,
+    };
+    let base = mutex_unwind_node_addr(node);
+    assert unwind_word(base, MUTEX_NODE_PREV) == 0x1111u64;
+    assert unwind_word(base, MUTEX_NODE_STATE) == 0x2222u64;
+    assert unwind_word(base, MUTEX_NODE_OWNER) == 0x3333u64;
+    assert unwind_word(base, MUTEX_NODE_DEPTH) == 0x4444u64;
+    assert unwind_word(base, MUTEX_NODE_WAKE_A) == 0x5555u64;
+    assert unwind_word(base, MUTEX_NODE_WAKE_B) == 0x6666u64;
+}
+
+test "Mutex supports ?Discard payload and return values across all non-dropping methods" {
+    let h_drops = Atomic.new<u64>(0u64);
+    let o_drops = Atomic.new<u64>(0u64);
+    let h_a = atomic_addr_of(h_drops);
+    let o_a = atomic_addr_of(o_drops);
+
+    let m = Mutex.new<MutexLinearHandle>(move MutexLinearHandle { value: 10u64, consumed_a: h_a });
+    assert !m.is_locked() && !m.is_poisoned() && !m.is_held_by_current_task();
+
+    let (read_val, locked_inside, held_inside) = m.with(|mut h: MutexLinearHandle| -> (u64, bool, bool) {
+        h.value = h.value + 5u64;
+        (h.value, m.is_locked(), m.is_held_by_current_task())
+    });
+    assert read_val == 15u64 && locked_inside && held_inside && !m.is_locked();
+
+    let out1 = m.with(|mut h: MutexLinearHandle| -> MutexLinearOut {
+        h.value = h.value + 7u64;
+        MutexLinearOut { tag: h.value, consumed_a: o_a }
+    });
+    assert mutex_lin_out_consume(move out1) == 22u64;
+
+    let out2 = try {
+        m.with(|mut h: MutexLinearHandle| -> MutexLinearOut {
+            h.value = h.value + 8u64;
+            if h.value == 0u64 { fail MutexBoom { code: 0u64 } }
+            MutexLinearOut { tag: h.value, consumed_a: o_a }
+        })
+    } catch { MutexBoom { code } => MutexLinearOut { tag: code, consumed_a: o_a } };
+    assert mutex_lin_out_consume(move out2) == 30u64 && !m.is_locked() && !m.is_poisoned();
+
+    let boom = try {
+        let out_err = m.with(|mut h: MutexLinearHandle| -> MutexLinearOut {
+            h.value = h.value + 4u64;
+            if h.value > 0u64 { fail MutexBoom { code: h.value } }
+            MutexLinearOut { tag: 0u64, consumed_a: o_a }
+        });
+        mutex_lin_out_consume(move out_err)
+    } catch { MutexBoom { code } => code };
+    assert boom == 34u64 && !m.is_locked() && !m.is_poisoned();
+
+    let (sa, oa, _) = mutex_addrs<MutexLinearHandle>(m);
+    std.rt.mutex_lock_at(sa, oa);
+    assert m.is_locked() && m.is_held_by_current_task();
+    let busy_is_none = match m.try_with(|mut inner: MutexLinearHandle| -> MutexLinearOut {
+        MutexLinearOut { tag: inner.value, consumed_a: o_a }
+    }) {
+        Option.None => true,
+        Option.Some(value) => { let _ = mutex_lin_out_consume(move value); false }
+    };
+    std.rt.mutex_unlock_at(sa, oa);
+    assert busy_is_none && !m.is_locked();
+
+    let tried = m.try_with(|mut h: MutexLinearHandle| -> MutexLinearOut {
+        h.value = h.value + 6u64;
+        MutexLinearOut { tag: h.value, consumed_a: o_a }
+    });
+    let tried_tag = match move tried {
+        Option.Some(value) => mutex_lin_out_consume(move value),
+        Option.None => 0u64,
+    };
+    assert tried_tag == 40u64 && !m.is_locked();
+
+    let try_boom = try {
+        match (m.try_with { mut h =>
+            h.value += 2
+            if h.value > 0 { fail MutexBoom { code: h.value } }
+            MutexLinearOut { tag: 0, consumed_a: o_a }
+        }) {
+            .Some(value) => mutex_lin_out_consume(move value),
+            .None => 0,
+        }
+    } catch { MutexBoom { code } => code }
+    assert try_boom == 42 && !m.is_locked() && !m.is_poisoned()
+    assert Atomic.load(h_drops, Ordering.Acquire) == 0u64;
+
+    let final_h = Mutex.into_inner<MutexLinearHandle>(move m);
+    assert mutex_lin_consume(move final_h) == 42u64
+    assert Atomic.into_inner<u64>(move h_drops) == 1u64;
+    assert Atomic.into_inner<u64>(move o_drops) == 3u64;
+}
+
+priv linear struct MutexLinearVec { data: Vec<u8>, tag: u64, consumed_a: u64 }
+@align(64) priv linear struct MutexLinearAlign64 { value: u64, consumed_a: u64 }
+
+priv fn mutex_lin_vec_new(move data: Vec<u8>, tag: u64, consumed_a: u64) -> MutexLinearVec {
+    MutexLinearVec { data, tag, consumed_a }
+}
+
+priv fn mutex_lin_vec_consume(move v: MutexLinearVec) -> (u64, u64) {
+    let MutexLinearVec { data, tag, consumed_a } = move v;
+    let _ = std.rt.atomic_fetch_add_at<u64>(consumed_a, 1u64, Ordering.AcqRel);
+    (tag, data.len())
+}
+
+priv fn mutex_lin_align64_new(value: u64, consumed_a: u64) -> MutexLinearAlign64 {
+    MutexLinearAlign64 { value, consumed_a }
+}
+
+priv fn mutex_lin_align64_consume(move a: MutexLinearAlign64) -> u64 {
+    let MutexLinearAlign64 { value, consumed_a } = move a;
+    let _ = std.rt.atomic_fetch_add_at<u64>(consumed_a, 1u64, Ordering.AcqRel);
+    value
+}
+
+priv fn simulate_linear_vec_unwind_after_realloc(sa: u64, oa: u64, va: u64, contended: bool) {
+    std.rt.mutex_lock_at(sa, oa);
+    if contended {
+        std.rt.atomic_store_at<u32>(sa, MUTEX_LOCKED_CONTENDED, Ordering.Release);
+    }
+    mutex_poison_at(sa, oa);
+    let moved_out: MutexLinearVec = std.rt.cell_load_at<MutexLinearVec>(va);
+    moved_out.data.reserve(4096u64);
+    moved_out.data.push(0xFEu8);
+    let _ = mutex_lin_vec_consume(move moved_out);
+}
+
+priv fn shared_live_lock_release_mutex_with_trap_body() {
+    let drops = Atomic.new<u64>(0u64);
+    let s = Shared.new_mutex<MutexLinearHandle>(move MutexLinearHandle { value: 7u64, consumed_a: atomic_addr_of(drops) });
+    let (sa, oa, _va) = s.with(|m: Mutex<MutexLinearHandle>| -> (u64, u64, u64) { mutex_addrs<MutexLinearHandle>(m) });
+    std.rt.mutex_lock_at(sa, oa);
+    Shared.release_mutex_with<MutexLinearHandle>(move s, |move h: MutexLinearHandle| {
+        let _ = mutex_lin_consume(move h);
+    });
+    let _ = Atomic.into_inner<u64>(move drops);
+}
+
+priv fn shared_contended_lock_release_mutex_with_trap_body() {
+    let drops = Atomic.new<u64>(0u64);
+    let s = Shared.new_mutex<MutexLinearHandle>(move MutexLinearHandle { value: 9u64, consumed_a: atomic_addr_of(drops) });
+    let (sa, oa, _va) = s.with(|m: Mutex<MutexLinearHandle>| -> (u64, u64, u64) { mutex_addrs<MutexLinearHandle>(m) });
+    std.rt.mutex_lock_at(sa, oa);
+    std.rt.atomic_store_at<u32>(sa, MUTEX_LOCKED_CONTENDED, Ordering.Release);
+    Shared.release_mutex_with<MutexLinearHandle>(move s, |move h: MutexLinearHandle| {
+        let _ = mutex_lin_consume(move h);
+    });
+    let _ = Atomic.into_inner<u64>(move drops);
+}
+
+priv fn run_deferred_release_mutex_with(consumed_a: u64) {
+    let s = Shared.new_mutex<MutexLinearHandle>(move MutexLinearHandle { value: 51u64, consumed_a });
+    defer Shared.release_mutex_with(move s, |move h: MutexLinearHandle| {
+        let _ = mutex_lin_consume(move h);
+    });
+    s.with_mutex(|mut h: MutexLinearHandle| {
+        h.value = h.value + 9u64;
+    });
+}
+
+test "Shared.release_mutex_with disposes linear inner T once on the last release" {
+    let drops = Atomic.new<u64>(0u64);
+    let drops_a = atomic_addr_of(drops);
+
+    let s1 = Shared.new_mutex<MutexLinearVec>(move mutex_lin_vec_new(move Vec.filled(4u64, 0x2Au8), 10u64, drops_a));
+    let s2 = s1.share();
+    let s3 = s2.share();
+    assert s1.strong_count() == 3u64;
+
+    s1.with_mutex(|mut v: MutexLinearVec| {
+        v.tag = v.tag + 15u64;
+        v.data.push(0x2Bu8);
+    });
+    s2.with_mutex(|mut v: MutexLinearVec| {
+        v.tag = v.tag + 17u64;
+        v.data.push(0x2Cu8);
+    });
+
+    let calls: u64 = 0u64;
+    let seen_tag: u64 = 0u64;
+    let seen_len: u64 = 0u64;
+
+    // Non-final releases (3 -> 2 -> 1) must not call `drop_value`.
+    Shared.release_mutex_with<MutexLinearVec>(move s1, |move v: MutexLinearVec| {
+        let _ = mutex_lin_vec_consume(move v);
+        calls = calls + 1u64;
+    });
+    assert calls == 0u64 && Atomic.load(drops, Ordering.Acquire) == 0u64 && s2.strong_count() == 2u64;
+
+    Shared.release_mutex_with(move s2, |move v| {
+        let _ = mutex_lin_vec_consume(move v);
+        calls = calls + 1u64;
+    });
+    assert calls == 0u64 && Atomic.load(drops, Ordering.Acquire) == 0u64 && s3.strong_count() == 1u64;
+
+    // Final release (1 -> 0) unwraps, frees the box, and calls `drop_value` once with the moved value.
+    let seen_bytes_ok = false;
+    Shared.release_mutex_with<MutexLinearVec>(move s3, |move v: MutexLinearVec| {
+        seen_bytes_ok = v.data[0] == 0x2Au8 && v.data[4] == 0x2Bu8 && v.data[5] == 0x2Cu8;
+        let (t, n) = mutex_lin_vec_consume(move v);
+        seen_tag = t;
+        seen_len = n;
+        calls = calls + 1u64;
+    });
+    assert calls == 1u64 && seen_bytes_ok && seen_tag == 42u64 && seen_len == 6u64;
+    assert Atomic.load(drops, Ordering.Acquire) == 1u64;
+
+    // Wide-aligned (64-byte) linear payload.
+    assert std.mem.align_of<MutexLinearAlign64>() == 64u64;
+    let w = Shared.new_mutex<MutexLinearAlign64>(move mutex_lin_align64_new(99u64, drops_a));
+    let seen_wide: u64 = 0u64;
+    Shared.release_mutex_with<MutexLinearAlign64>(move w, |move a: MutexLinearAlign64| {
+        seen_wide = mutex_lin_align64_consume(move a);
+    });
+    assert seen_wide == 99u64 && Atomic.load(drops, Ordering.Acquire) == 2u64;
+
+    // Works cleanly with `defer` and inferred type argument.
+    run_deferred_release_mutex_with(drops_a);
+    assert Atomic.into_inner<u64>(move drops) == 3u64;
+}
+
+test "Shared.release_mutex_with reclaims poisoned boxes without invoking cleanup or double-dropping and traps on live locks" {
+    for round in 0u64..16u64 {
+        let contended = (round % 2u64) == 1u64;
+
+        // Heap-owning linear struct across two clones: clone poisons and releases, final clone frees box only.
+        let drops = Atomic.new<u64>(0u64);
+        let drops_a = atomic_addr_of(drops);
+        let s1 = Shared.new_mutex<MutexLinearVec>(move mutex_lin_vec_new(move Vec.filled(32u64, 0x5Au8), round, drops_a));
+        let s2 = s1.share();
+        let (sa, oa, va) = s2.with(|m: Mutex<MutexLinearVec>| -> (u64, u64, u64) { mutex_addrs<MutexLinearVec>(m) });
+        simulate_linear_vec_unwind_after_realloc(sa, oa, va, contended);
+        assert std.rt.atomic_load_at<u32>(sa, Ordering.Acquire) == MUTEX_POISONED;
+
+        let calls: u64 = 0u64;
+        Shared.release_mutex_with<MutexLinearVec>(move s2, |move v: MutexLinearVec| {
+            let _ = mutex_lin_vec_consume(move v);
+            calls = calls + 1u64;
+        });
+        assert calls == 0u64 && s1.strong_count() == 1u64;
+        Shared.release_mutex_with<MutexLinearVec>(move s1, |move v: MutexLinearVec| {
+            let _ = mutex_lin_vec_consume(move v);
+            calls = calls + 1u64;
+        });
+        assert calls == 0u64 && Atomic.into_inner<u64>(move drops) == 1u64;
+
+        // Heap-owning Vec<u8> across two clones.
+        let v1 = Shared.new_mutex<Vec<u8>>(move Vec.filled(32u64, 0x4Cu8));
+        let v2 = v1.share();
+        let (vsa, voa, vva) = v2.with(|m: Mutex<Vec<u8>>| -> (u64, u64, u64) { mutex_addrs<Vec<u8>>(m) });
+        simulate_unwind_after_realloc(vsa, voa, vva);
+        let vec_calls: u64 = 0u64;
+        Shared.release_mutex_with<Vec<u8>>(move v2, |move _buf: Vec<u8>| {
+            vec_calls = vec_calls + 1u64;
+        });
+        Shared.release_mutex_with<Vec<u8>>(move v1, |move _buf: Vec<u8>| {
+            vec_calls = vec_calls + 1u64;
+        });
+        assert vec_calls == 0u64;
+
+        // Wide-aligned linear payload poisoned on the sole reference.
+        let w_drops = Atomic.new<u64>(0u64);
+        let w = Shared.new_mutex<MutexLinearAlign64>(move mutex_lin_align64_new(round, atomic_addr_of(w_drops)));
+        let (wsa, woa, wva) = w.with(|m: Mutex<MutexLinearAlign64>| -> (u64, u64, u64) { mutex_addrs<MutexLinearAlign64>(m) });
+        std.rt.mutex_lock_at(wsa, woa);
+        mutex_poison_at(wsa, woa);
+        let moved_w: MutexLinearAlign64 = std.rt.cell_load_at<MutexLinearAlign64>(wva);
+        let _ = mutex_lin_align64_consume(move moved_w);
+        let w_calls: u64 = 0u64;
+        Shared.release_mutex_with<MutexLinearAlign64>(move w, |move a: MutexLinearAlign64| {
+            let _ = mutex_lin_align64_consume(move a);
+            w_calls = w_calls + 1u64;
+        });
+        assert w_calls == 0u64 && Atomic.into_inner<u64>(move w_drops) == 1u64;
+    }
+
+    provide { std.os.Libc, std.test.TrapChild } {
+        expect_requires_trap(shared_live_lock_release_mutex_with_trap_body);
+        expect_requires_trap(shared_contended_lock_release_mutex_with_trap_body);
+    }
+}
+
+priv fn mutex_no_hint_poisoned_entry_trap_body() {
+    let s = Shared.new_mutex<u64>(1u64);
+    let (sa, oa, _va) = s.with(|m: Mutex<u64>| -> (u64, u64, u64) { mutex_addrs<u64>(m) });
+    mutex_poison_at(sa, oa);
+    std.rt.mutex_lock_no_hint_at(sa, oa);
+    Shared.release_mutex<u64>(move s);
+}
+
+priv fn mutex_no_hint_reentry_trap_body() {
+    let m = Mutex.new<u64>(1u64);
+    let (sa, oa, _va) = mutex_addrs<u64>(m);
+    std.rt.mutex_lock_no_hint_at(sa, oa);
+    std.rt.mutex_lock_no_hint_at(sa, oa);
+    std.rt.mutex_unlock_at(sa, oa);
+    let _ = Mutex.into_inner<u64>(move m);
+}
+
+priv fn mutex_no_hint_poisoned_while_parked_trap_body() {
+    let s = Shared.new_mutex<u64>(1u64);
+    let held = Atomic.new<u32>(0u32);
+    let nap = Atomic.new<u32>(0u32);
+    let (sa, oa, _va) = s.with(|m: Mutex<u64>| -> (u64, u64, u64) { mutex_addrs<u64>(m) });
+    let held_a = atomic_addr_of(held);
+    let nap_a = atomic_addr_of(nap);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f = fork {
+                std.rt.mutex_lock_at(sa, oa);
+                std.rt.atomic_store_at<u32>(held_a, 1u32, Ordering.Release);
+                for _ in 0u64..1000u64 {
+                    if std.rt.atomic_load_at<u32>(sa, Ordering.Acquire) == MUTEX_LOCKED_CONTENDED { break }
+                    std.rt.park_u32_timeout(nap_a, 0u32, 1_000_000u64);
+                }
+                std.rt.park_u32_timeout(nap_a, 0u32, 10_000_000u64);
+                mutex_poison_at(sa, oa);
+            };
+            while std.rt.atomic_load_at<u32>(held_a, Ordering.Acquire) == 0u32 {
+                std.rt.park_u32_timeout(nap_a, 0u32, 100_000u64);
+            }
+            std.rt.mutex_lock_no_hint_at(sa, oa);
+            let _ = std.tasks.Task.join(move f);
+        }
+    }
+    let _ = Atomic.into_inner<u32>(move held);
+    let _ = Atomic.into_inner<u32>(move nap);
+    Shared.release_mutex<u64>(move s);
+}
+
+test "mutex_lock_no_hint_at traps on poisoned and same-thread re-entered locks" {
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", mutex_no_hint_poisoned_entry_trap_body);
+        std.test.expect_trap_msg("std.sync.mutex_trap_deadlock", mutex_no_hint_reentry_trap_body);
+        if mutex_pool_n(2u64) >= 2u64 {
+            std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", mutex_no_hint_poisoned_while_parked_trap_body);
+        }
+    }
+}
+
+priv fn mutex_eq_same<T: std.Eq>(lock: Mutex<u64>, a: T, b: T) -> bool {
+    lock.with { mut _calls => a == b }
+}
+
+priv fn mutex_eq_same_locked<T: std.Portable + std.Eq>(lock: Mutex<T>, want: T) -> bool {
+    lock.with { mut cur => cur == want }
+}
+
+priv fn mutex_eq_same_opt<T: std.Eq>(lock: Mutex<u64>, a: Option<T>, b: Option<T>) -> bool {
+    lock.with { mut _calls => a == b }
+}
+
+priv fn mutex_accept_storable<T: std.Storable>(_x: T) -> bool { true }
+
+priv fn mutex_check_storable<T: std.Storable>(lock: Mutex<u64>, a: T) -> bool {
+    lock.with { mut _calls => mutex_accept_storable<T>(a) }
+}
+
+priv fn mutex_push_storable<T: std.Storable + std.Portable>(lock: Mutex<Vec<T>>, move item: T) -> u64 {
+    lock.with { mut items =>
+        items.push(move item)
+        items.len()
+    }
+}
+
+priv fn mutex_swap_storable<T: std.Storable + std.Portable>(lock: Mutex<T>, move next: T) -> T {
+    lock.with { mut cur => std.mem.replace<T>(mut cur, move next) }
+}
+
+priv fn mutex_flag_storable<T: std.Eq + std.Storable>(lock: Mutex<u64>, a: T, b: T) -> bool {
+    let matched = false
+    lock.with { mut _calls => { matched = a == b } }
+    matched
+}
+
+test "Mutex.with accepts generic Eq and Storable bounds (direct, nested, and non-Copy)" {
+    let lock = Mutex.new<u64>(0u64)
+    assert mutex_eq_same<u64>(lock, 2u64, 2u64)
+    assert !mutex_eq_same<u64>(lock, 2u64, 3u64)
+    assert mutex_eq_same_opt<u64>(lock, .Some(9u64), .Some(9u64))
+    assert !mutex_eq_same_opt<u64>(lock, .Some(9u64), .None)
+    assert mutex_eq_same<str>(lock, "alpha", "alpha")
+    assert !mutex_eq_same_opt<str>(lock, .Some("alpha"), .None)
+    assert mutex_check_storable<u64>(lock, 4u64)
+    assert mutex_check_storable<str>(lock, "alpha")
+    assert mutex_flag_storable<u64>(lock, 5u64, 5u64)
+    let _ = Mutex.into_inner<u64>(move lock)
+
+    let typed = Mutex.new<u64>(11u64)
+    assert mutex_eq_same_locked<u64>(typed, 11u64)
+    assert !mutex_eq_same_locked<u64>(typed, 12u64)
+    let _ = Mutex.into_inner<u64>(move typed)
+
+    let slock = Mutex.new<str>("alpha")
+    assert mutex_eq_same_locked<str>(slock, "alpha")
+    assert !mutex_eq_same_locked<str>(slock, "beta")
+    assert mutex_swap_storable<str>(slock, "beta") == "alpha"
+    assert Mutex.into_inner<str>(move slock) == "beta"
+
+    let vlock = Mutex.new<Vec<u64>>(Vec.new<u64>())
+    assert mutex_push_storable<u64>(vlock, 42u64) == 1u64
+    let items = Mutex.into_inner<Vec<u64>>(move vlock)
+    assert items.len() == 1u64 && items[0] == 42u64
+
+    let svlock = Mutex.new<Vec<str>>(Vec.new<str>())
+    assert mutex_push_storable<str>(svlock, "one") == 1u64
+    let sitems = Mutex.into_inner<Vec<str>>(move svlock)
+    assert sitems.len() == 1u64 && sitems[0] == "one"
+}
+
+priv fn mutex_raw_poisoned_entry_trap_body() {
+    let word = Atomic.new(MUTEX_POISONED)
+    let wa = atomic_addr_of(word)
+    std.rt.mutex_lock_raw(wa)
+    let _ = Atomic.into_inner(move word)
+}
+
+priv fn mutex_raw_poisoned_while_parked_trap_body() {
+    let word = Atomic.new(MUTEX_UNLOCKED)
+    let held = Atomic.new<u32>(0)
+    let nap = Atomic.new<u32>(0)
+    let wa = atomic_addr_of(word)
+    let held_a = atomic_addr_of(held)
+    let nap_a = atomic_addr_of(nap)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f = fork {
+                std.rt.mutex_lock_raw(wa)
+                std.rt.atomic_store_at<u32>(held_a, 1, .Release)
+                for _ in 0..1000 {
+                    if std.rt.atomic_load_at<u32>(wa, .Acquire) == MUTEX_LOCKED_CONTENDED { break }
+                    std.rt.park_u32_timeout_raw(nap_a, 0, 1_000_000)
+                }
+                std.rt.park_u32_timeout_raw(nap_a, 0, 10_000_000)
+                let _ = std.rt.atomic_swap_at(wa, MUTEX_POISONED, .AcqRel)
+                std.rt.wake_all_u32_raw(wa)
+            }
+            while std.rt.atomic_load_at<u32>(held_a, .Acquire) == 0 {
+                std.rt.park_u32_timeout_raw(nap_a, 0, 100_000)
+            }
+            std.rt.mutex_lock_raw(wa)
+            let _ = std.tasks.Task.join(move f)
+        }
+    }
+    let _ = Atomic.into_inner(move nap)
+    let _ = Atomic.into_inner(move held)
+    let _ = Atomic.into_inner(move word)
+}
+
+test "mutex_lock_raw traps on poisoned locks at entry and while parked" {
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg(
+            "std.sync.mutex_trap_unrecoverable",
+            mutex_raw_poisoned_entry_trap_body,
+        )
+        if mutex_pool_n(2) >= 2 {
+            std.test.expect_trap_msg(
+                "std.sync.mutex_trap_unrecoverable",
+                mutex_raw_poisoned_while_parked_trap_body,
+            )
+        }
+    }
+}
+
+test "linked mutex helpers skip TLS linking at depth 0 and link and unlock cleanly at depth > 0" {
+    let word = Atomic.new(MUTEX_UNLOCKED)
+    let wa = atomic_addr_of(word)
+    let base = unwind_head()
+    let saved_depth = unwind_depth()
+    defer std.rt.tls_set(TLS_EXPORT_DEPTH, saved_depth)
+
+    // Raw try-lock at depth 0 skips TLS linking; at depth 3 links a self-owned node.
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 0)
+    std.rt.mutex_unwind_slot { node_a, depth =>
+        assert node_a == 0
+        assert depth == 0
+        let (won, tok) = std.rt.mutex_raw_try_lock_linked(wa, node_a, depth)
+        assert won
+        assert tok == MUTEX_UNWIND_SKIP
+        assert unwind_head() == base
+        assert word.load(.Acquire) == MUTEX_LOCKED
+        std.rt.mutex_raw_unlock_linked(wa, tok)
+    }
+    assert word.load(.Acquire) == MUTEX_UNLOCKED
+
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 3)
+    std.rt.mutex_unwind_slot { node_a, depth =>
+        let (won, tok) = std.rt.mutex_raw_try_lock_linked(wa, node_a, depth)
+        assert won
+        let cur = unwind_head()
+        assert cur == node_a
+        assert unwind_word(cur, MUTEX_NODE_PREV) == base
+        assert unwind_word(cur, MUTEX_NODE_STATE) == wa
+        assert unwind_word(cur, MUTEX_NODE_OWNER) == cur + MUTEX_NODE_OWNER
+        assert unwind_word(cur, MUTEX_NODE_DEPTH) == 3
+        assert unwind_word(cur, MUTEX_NODE_WAKE_A) == 0
+        assert unwind_word(cur, MUTEX_NODE_WAKE_B) == 0
+        let (busy, btok) = std.rt.mutex_raw_try_lock_linked(wa, node_a, depth)
+        assert !busy
+        assert btok == MUTEX_UNWIND_SKIP
+        std.rt.mutex_raw_unlock_linked(wa, tok)
+    }
+    assert unwind_head() == base
+    assert word.load(.Acquire) == MUTEX_UNLOCKED
+
+    // Raw swap-lock reclaims a poisoned turn word and links; defer unlinks and unlocks on fail.
+    word.store(MUTEX_POISONED, .Release)
+    let code = try {
+        std.rt.mutex_unwind_slot<u64> { node_a, depth =>
+            let (won, tok) = std.rt.mutex_raw_swap_lock_linked(wa, node_a, depth)
+            assert won
+            defer std.rt.mutex_raw_unlock_linked(wa, tok)
+            assert unwind_head() == node_a
+            fail MutexBoom { code: 7 }
+        }
+    } catch { MutexBoom { code } => code }
+    assert code == 7
+    assert unwind_head() == base
+    assert word.load(.Acquire) == MUTEX_UNLOCKED
+
+    // Raw swap-lock acquires MUTEX_UNLOCKED and reports busy without linking when already held.
+    std.rt.mutex_unwind_slot { node_a, depth =>
+        let (won, tok) = std.rt.mutex_raw_swap_lock_linked(wa, node_a, depth)
+        assert won
+        assert unwind_head() == node_a
+        assert word.load(.Acquire) == MUTEX_LOCKED_CONTENDED
+        let (cwon, ctok) = std.rt.mutex_raw_swap_lock_linked(wa, node_a, depth)
+        assert !cwon
+        assert ctok == MUTEX_UNWIND_SKIP
+        assert unwind_head() == node_a
+        assert word.load(.Acquire) == MUTEX_LOCKED_CONTENDED
+        std.rt.mutex_raw_unlock_linked(wa, tok)
+    }
+    assert unwind_head() == base
+    assert word.load(.Acquire) == MUTEX_UNLOCKED
+    word.store(MUTEX_LOCKED, .Release)
+    std.rt.mutex_unwind_slot { node_a, depth =>
+        let (bwon, btok) = std.rt.mutex_raw_swap_lock_linked(wa, node_a, depth)
+        assert !bwon
+        assert btok == MUTEX_UNWIND_SKIP
+        assert unwind_head() == base
+        assert word.load(.Acquire) == MUTEX_LOCKED_CONTENDED
+    }
+    word.store(MUTEX_UNLOCKED, .Release)
+
+    // mutex_with_at links at depth > 0 and unlocks cleanly on return and fail.
+    let owner = Atomic.new(0u64)
+    let oa = atomic_addr_of(owner)
+    let seen = std.rt.mutex_with_at(wa, oa) {
+        let cur = unwind_head()
+        assert cur != base
+        assert unwind_word(cur, MUTEX_NODE_STATE) == wa
+        assert unwind_word(cur, MUTEX_NODE_OWNER) == oa
+        42u64
+    }
+    assert seen == 42
+    assert unwind_head() == base
+    assert word.load(.Acquire) == MUTEX_UNLOCKED
+    assert owner.load(.Acquire) == 0
+    let wcode = try {
+        std.rt.mutex_with_at<u64>(wa, oa) {
+            assert unwind_head() != base
+            fail MutexBoom { code: 9 }
+        }
+    } catch { MutexBoom { code } => code }
+    assert wcode == 9
+    assert unwind_head() == base
+    assert word.load(.Acquire) == MUTEX_UNLOCKED
+    assert owner.load(.Acquire) == 0
+
+    // mutex_lock_linked / mutex_try_lock_linked / mutex_unlock_linked.
+    let node = mutex_unwind_blank()
+    let na = mutex_unwind_node_addr(node)
+    let tok = mutex_lock_linked(wa, oa, 0, na, 3)
+    assert unwind_head() == na
+    let (twon, ttok) = mutex_try_lock_linked(wa, oa, 0, na, 3)
+    assert !twon
+    assert ttok == MUTEX_UNWIND_SKIP
+    mutex_unlock_linked(wa, oa, 0, tok)
+    assert unwind_head() == base
+    let (twon2, ttok2) = mutex_try_lock_linked(wa, oa, 0, na, 3)
+    assert twon2
+    assert unwind_head() == na
+    mutex_unlock_linked(wa, oa, 0, ttok2)
+    assert unwind_head() == base
+    assert Atomic.into_inner(move owner) == 0
+    assert Atomic.into_inner(move word) == MUTEX_UNLOCKED
+}

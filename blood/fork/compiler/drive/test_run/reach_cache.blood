@@ -1,0 +1,727 @@
+/// Persistent private reachability index (`$db/k2-reach`) for K2 test selection.
+namespace blood.drive;
+
+// ---- Private persistent reachability index ($db/k2-reach) -----------------------------------
+
+/// The expensive question is which definitions depend on which, not which
+/// tests this command should select. Keep the two walks separate. Rebuild the
+/// live and retired path maps, targets, filters, omissions and reasons each time.
+enum K2ReachCache { Off, Read(str), Update(str) }
+
+@derive(Eq, Copy)
+enum K2ReachWork { Direct, Replayed, Incremental(u64), Computed(u64) }
+
+@derive(bind.Pack)
+struct K2ProductEvidence {
+    product: blood_core.Product
+    evidence_edges: Vec<(blood_core.DefId, K2Reason)> = []
+    provider_edges: Vec<(blood_core.DefId, K2Reason)> = []
+    candidates: Vec<(u32, bool)> = []
+    children: Vec<u32> = []
+}
+
+@derive(bind.Pack)
+struct K2BaseGraph {
+    key: blood_core.ContentDigest
+    pin: blood.query.CacheStamp
+    members: Vec<K2BaseMember> = []
+    candidate_keys: Vec<blood_core.InputKey> = []
+    products: Vec<K2ProductEvidence> = []
+}
+
+@derive(bind.Pack)
+struct K2ReachEdges {
+    key: blood_core.ContentDigest
+    before: Vec<K2Dependency> = []
+    after: Vec<K2Dependency> = []
+}
+
+const K2_REACH_DOMAIN: str = "b2.drive.reach.v2"
+const K2_PROJECT_REACH_DOMAIN: str = "b2.drive.reach.project.v1"
+const K2_WS_REACH_DOMAIN: str = "b2.drive.reach.ws.v1"
+const K2_SCOPED_REACH_DOMAIN: str = "b2.drive.reach.scoped.v1"
+const K2_WS_BASE_DOMAIN: str = "b2.drive.reach.ws-base.v1"
+priv const K2_WS_DURABLE_DOMAIN: str = "b2.drive.reach.ws-durable.v4"
+const K2_BASE_DOMAIN: str = "b2.drive.reach.base.v4"
+const K2_REACH_LIMIT: u64 = 1024 * 1024 * 1024
+
+@derive(bind.Pack)
+struct K2WsBaseSlots {
+    key: blood_core.ContentDigest
+    pin: blood.query.CacheStamp
+    slots: Vec<blood.query.CachedBaseSlot> = []
+}
+
+@derive(bind.Pack)
+struct K2WsDurableSeal {
+    key: blood_core.ContentDigest
+    cert: blood.query.CachedDurableCert
+}
+
+/// Reachability selection evaluates only `.Check` waves and never reads `.DevUnit` or
+/// `CloseTarget.dev_image`. Normalizing `dev_image = false` shares one `$db/k2-reach`
+/// cache across `--list`, `--engine vm`, `--trace`, and direct native `blood test` runs
+/// while enabling `std.front` proofs on cold `StdGenesis` selection.
+fn k2_reach_request(q: blood.query.QueryRequest) -> blood.query.QueryRequest {
+    let rq = q.clone()
+    let target_key = blood.query.close_target_key()
+    if rq.parameters.get_view(target_key) is .Some(raw) {
+        if (try blood_core.unpacked<blood.query.CloseTarget>(raw.view_of())).ok() is .Some(target) {
+            if target.dev_image {
+                target.dev_image = false
+                rq.parameters.insert(target_key, blood_core.packed(target))
+            }
+        }
+    }
+    rq
+}
+
+/// Return a copy of `q` with `base`'s persisted `pkg_meta_key` entries restored when `base`'s
+/// authenticated `accepted-catalog` or `staged-catalog` records package metadata that differs
+/// from `q.parameters`. Returns `.None` when no prior metadata is recorded or it already
+/// matches `q.parameters` (so callers evaluate `base` with `q` directly).
+priv fn k2_prior_reach_override(
+    base: blood.store_v2.Session,
+    q: blood.query.QueryRequest,
+) -> Option<blood.query.QueryRequest> needs { std.sys.Fs } {
+    if q.cache_dir == "" { return .None }
+    let saved = prior_catalog_pkg_params(q.cache_dir, blood.query.CacheStamp.of(base), q)?
+    if catalog_pkg_params(q.parameters) is .Some(now) && now == saved { return .None }
+    let params = Map.with_capacity<blood_core.InputKey, Vec<u8>>(saved.len() + 2)
+    for key in q.parameters.keys_view() {
+        if blood.query.is_pkg_meta_key(key) { continue }
+        if q.parameters.get_cloned(key) is .Some(raw) { params.insert(key, move raw) }
+    }
+    for (key, meta) in saved {
+        params.insert(key, blood_core.packed(meta))
+    }
+    .Some(blood.query.QueryRequest { parameters: move params, ..q.clone() })
+}
+
+/// Normalize `rq` to every environment and stage parameter that can affect reachability edges,
+/// clearing `CloseTarget.runtime` (which `k2_runtime_edges` always recomputes from the evaluated
+/// snapshot's own entries) and `dev_image` (cleared by `k2_reach_request`).
+priv fn k2_reach_env_key_of(move rq: blood.query.QueryRequest) -> blood_core.ContentDigest {
+    let params = move rq.parameters
+    let target_key = blood.query.close_target_key()
+    if params.get_view(target_key) is .Some(raw) {
+        if (try blood_core.unpacked<blood.query.CloseTarget>(raw.view_of())).ok() is .Some(target) {
+            target.runtime.clear()
+            params.insert(target_key, blood_core.packed(target))
+        }
+    }
+    let ordered = Map.into_entries(move params)
+    ordered.sort_by_key(|entry: (blood_core.InputKey, Vec<u8>)| -> Vec<u8> { blood_core.packed(entry.0) })
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(rq.domains, mut bytes.items)
+    bind.Pack.pack(rq.ban, mut bytes.items)
+    bind.Pack.pack(rq.upstream, mut bytes.items)
+    bind.Pack.pack(ordered, mut bytes.items)
+    blood_core.digest("b2.drive.reach.env.v3", bytes.view_of())
+}
+
+fn k2_reach_env_key(q: blood.query.QueryRequest) -> blood_core.ContentDigest {
+    k2_reach_env_key_of(k2_reach_request(q))
+}
+
+fn k2_base_key(owner: blood.store_v2.Session, q: blood.query.QueryRequest) -> blood_core.ContentDigest {
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(blood.query.CacheStamp.of(owner), mut bytes.items)
+    bind.Pack.pack(k2_reach_env_key(q), mut bytes.items)
+    blood_core.digest("b2.drive.reach.base-key.v1", bytes.view_of())
+}
+
+/// `prior_env` is `.Some(k2_reach_env_key(prior_q))` when a dirty `prior` snapshot is evaluated
+/// under restored package metadata differing from `q`, and `.None` when it shares `q`'s env.
+priv fn k2_reach_key(
+    owner: blood.store_v2.Session,
+    prior: Option<blood.store_v2.Session>,
+    q: blood.query.QueryRequest,
+    prior_env: Option<blood_core.ContentDigest> = .None,
+) -> blood_core.ContentDigest {
+    let rq = k2_reach_request(q)
+    let old: Option<blood.query.CacheStamp> =
+        if prior is .Some(p) { .Some(blood.query.CacheStamp.of(p)) } else { .None }
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(old, mut bytes.items)
+    bind.Pack.pack(prior_env, mut bytes.items)
+    bind.Pack.pack(blood.query.CacheStamp.of(owner), mut bytes.items)
+    let coverage = blood.query.seal_coverage(rq)
+    bind.Pack.pack(k2_reach_env_key_of(move rq), mut bytes.items)
+    bind.Pack.pack(coverage, mut bytes.items)
+    blood_core.digest("blood.drive.reach.inputs.v4", bytes.view_of())
+}
+
+fn k2_pack_enveloped<T: bind.Pack>(domain: str, value: T) -> Option<Vec<u8>> {
+    let out: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    bind.Pack.pack(value, mut out.items)
+    let raw_len = out.len() - 8
+    if raw_len > K2_REACH_LIMIT { return .None }
+    for b in 0..8u64 { out[b] = ((raw_len >> (b * 8)) & 0xff).to_u8() }
+    let dig = blood_core.digest(domain, out.view_of()[8..out.len()])
+    for w in [dig.a, dig.b, dig.c, dig.d] {
+        for b in 0..8u64 { out.push(((w >> (b * 8)) & 0xff).to_u8()) }
+    }
+    .Some(move out)
+}
+
+fn k2_reach_open<T: bind.Pack>(domain: str, bytes: [u8]) -> Option<T> {
+    if bytes.len() < blood.store_v2.ENVELOPE_OVERHEAD || bytes.len() - blood.store_v2.ENVELOPE_OVERHEAD > K2_REACH_LIMIT { return .None }
+    let end = bytes.len() - 32
+    if std.bytes.load_u64_le(bytes, 0) != bytes.len() - blood.store_v2.ENVELOPE_OVERHEAD { return .None }
+    let payload = bytes[8..end]
+    if blood_core.ContentDigest.load_le(bytes, end) != .Some(blood_core.digest(domain, payload)) { return .None }
+    let scaled = if payload.len() > std.u64.MAX / 256 { std.u64.MAX } else { payload.len() * 256 }
+    let budget = if scaled > 1_048_576 { scaled } else { 1_048_576 }
+    let r = bind.reader_with_budget(0, budget, budget)
+    let decoded: Option<T> = try {
+        let value: T = bind.Pack.unpack(payload, mut r)?
+        bind.finished(payload, r)?
+        move value
+    }
+    decoded
+}
+
+fn k2_reach_slot(dir: str, name: str) -> CheckoutFile {
+    CheckoutFile { path: "$dir/$name", limit: K2_REACH_LIMIT + blood.store_v2.ENVELOPE_OVERHEAD }
+}
+
+/// Read an entire reach envelope up to `limit` without `store_v2.read_range`'s 64 MiB object cap.
+/// Verifies regular-file metadata before opening non-blocking (so a swapped writerless FIFO never
+/// hangs), validates the 8-byte payload length header before allocating the payload buffer, and
+/// re-checks descriptor metadata after reading.
+fn k2_reach_bytes_read(path: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return .None
+    if !(st.kind is .File) || st.len < blood.store_v2.ENVELOPE_OVERHEAD || st.len > limit { return .None }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
+    defer std.sys.close_quiet(move fd)
+    if (std.sys.Fs.stat_fd(fd) ?? return .None) != st { return .None }
+    let head = std.bytes.Bytes.with_capacity(8)
+    if (std.sys.Fs.read_at(fd, 0, 8, mut head) ?? return .None) != 8 { return .None }
+    let head_vec = head.into_vec()
+    let payload_len = std.bytes.load_u64_le(head_vec.view_of(), 0)
+    if payload_len > limit - blood.store_v2.ENVELOPE_OVERHEAD || payload_len + blood.store_v2.ENVELOPE_OVERHEAD != st.len { return .None }
+    let data = std.bytes.Bytes.with_capacity(st.len)
+    data.push_bytes(head_vec.view_of())
+    let rem = st.len - 8
+    if rem > 0 && (std.sys.Fs.read_at(fd, 8, rem, mut data) ?? return .None) != rem { return .None }
+    if (std.sys.Fs.stat_fd(fd) ?? return .None) != st { return .None }
+    .Some(data.into_vec())
+}
+
+fn k2_reach_dir(store: K2ReachCache) -> Option<str> {
+    match store {
+        .Off => .None
+        .Read(path) | .Update(path) => .Some(path.clone())
+    }
+}
+
+/// Workspace and scoped slots are valid only for the seeds in their key.
+@derive(Copy)
+enum K2ReachSource {
+    Full
+    Project
+    Workspace(blood_core.ContentDigest)
+    Scoped(blood_core.ContentDigest)
+}
+
+fn K2ReachSource.file(slot: K2ReachSource) -> (str, str) {
+    match slot {
+        .Full => ("reach", K2_REACH_DOMAIN)
+        .Project => ("reach-project", K2_PROJECT_REACH_DOMAIN)
+        .Workspace(_) => ("reach-ws", K2_WS_REACH_DOMAIN)
+        .Scoped(_) => ("reach-scoped", K2_SCOPED_REACH_DOMAIN)
+    }
+}
+
+fn K2ReachSource.key(slot: K2ReachSource, full: blood_core.ContentDigest) -> blood_core.ContentDigest {
+    match slot {
+        .Full | .Project => full
+        .Workspace(key) | .Scoped(key) => key
+    }
+}
+
+priv fn k2_slot_read<T: bind.Pack>(store: K2ReachCache, name: str, domain: str) -> Option<T> needs { std.sys.Fs } {
+    let dir = k2_reach_dir(store)?
+    let slot = k2_reach_slot(dir, name)
+    let bytes = k2_reach_bytes_read(slot.path, slot.limit)?
+    k2_reach_open<T>(domain, bytes.view_of())
+}
+
+priv fn k2_slot_save<T: bind.Pack>(store: K2ReachCache, name: str, domain: str, value: T, require_real_dir: bool) needs { std.sys.Fs } {
+    let .Update(dir) = store else { return }
+    if require_real_dir && !k2_reach_dir_absent_or_real(dir) { return }
+    let framed = k2_pack_enveloped(domain, value) ?? return
+    std.sys.Fs.make_dir_all(dir) ?? return
+    let _ = k2_reach_slot(dir, name).save(framed)
+}
+
+fn k2_reach_read_slot(store: K2ReachCache, source: K2ReachSource, key: blood_core.ContentDigest) -> Option<K2ReachEdges> needs { std.sys.Fs } {
+    let (name, domain) = source.file()
+    let pair = k2_slot_read<K2ReachEdges>(store, name, domain)?
+    if pair.key == source.key(key) { .Some(move pair) } else { .None }
+}
+
+fn k2_reach_read(store: K2ReachCache, key: blood_core.ContentDigest) -> Option<K2ReachEdges> needs { std.sys.Fs } {
+    k2_reach_read_slot(store, .Full, key)
+}
+
+fn k2_reach_save(store: K2ReachCache, source: K2ReachSource, pair: K2ReachEdges) needs { std.sys.Fs } {
+    let (name, domain) = source.file()
+    k2_slot_save(store, name, domain, pair, false)
+}
+
+fn k2_base_read(store: K2ReachCache, key: blood_core.ContentDigest) -> Option<K2BaseGraph> needs { std.sys.Fs } {
+    let saved = k2_slot_read<K2BaseGraph>(store, "head", K2_BASE_DOMAIN)?
+    if saved.key == key { .Some(move saved) } else { .None }
+}
+
+fn k2_base_save(store: K2ReachCache, saved: K2BaseGraph) needs { std.sys.Fs } {
+    k2_slot_save(store, "head", K2_BASE_DOMAIN, saved, false)
+}
+
+fn k2_presence_flag(is_absent: bool) -> blood_core.Presence {
+    if is_absent { .Absent } else { .Present(blood_core.ContentDigest.zero()) }
+}
+
+fn k2_graph_from_base(base: K2BaseGraph, q: blood.query.QueryRequest) -> K2Graph fails { HostRefusal } {
+    let g = K2Graph { names: Map.with_capacity(base.members.len()), slots: Map.with_capacity(base.members.len()) }
+    for m in base.members { k2_add_member(mut g, m) }
+    k2_slot_edges(mut g)?
+    let req_copy = q.clone()
+    k2_runtime_edges(mut g, mut req_copy)?
+    for ev in base.products {
+        if ev.product.subject is .Member(id) {
+            for (dep, why) in ev.evidence_edges { k2_edge(mut g, id, dep, why) }
+            for (dep, why) in ev.provider_edges { k2_edge(mut g, id, dep, why) }
+            for (c_id, is_absent) in ev.candidates {
+                let key = base.candidate_keys.get_cloned(c_id.to_u64()) ?? fail HostRefusal { text: "invalid K2 base candidate" }
+                g.lookups.push(K2Lookup { reader: id, key, seen: k2_presence_flag(is_absent) })
+            }
+        }
+    }
+    g
+}
+
+/// Check that `path` does not exist as a symlink or non-directory before creating it.
+fn k2_reach_dir_absent_or_real(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)).ok() {
+        .None => true
+        .Some(st) => st.kind is .Dir
+    }
+}
+
+/// Unlink `$query_dir/selection.index` and, once absent, unlink pack files in both slots under
+/// `$query_dir`. Returns `true` when `selection.index` was removed or already absent. Caller must
+/// hold exclusive `$query_dir/cache.lock`.
+priv fn k2_reach_drop_selection(query_dir: str) -> bool needs { std.sys.Fs } {
+    let gone = match try std.sys.Fs.remove("$query_dir/selection.index") {
+        .Ok(_) => true
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => true
+        .Err(_) => false
+    }
+    if gone { blood.query.remove_cache_packs(query_dir) }
+    gone
+}
+
+/// Remove `$query_dir/selection.index` and its pack files under an exclusive `cache.lock` opened
+/// with `.ReadWriteCreateNoFollow` (released before `run_query` so `install_log` never
+/// self-deadlocks on the same lock). Returns `false` when `query_dir` or `cache.lock` is a symlink
+/// or cannot be locked, or when `selection.index` cannot be removed, leaving `selection.index`
+/// and packs untouched.
+fn k2_reach_clear_selection(query_dir: str) -> bool needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(query_dir)).ok() ?? return false
+    if !(st.kind is .Dir) { return false }
+    let lock = std.sys.Fs.open("$query_dir/cache.lock", .ReadWriteCreateNoFollow) ?? return false
+    defer std.sys.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .Exclusive)).ok() is .None { return false }
+    k2_reach_drop_selection(query_dir)
+}
+
+/// Verify `$query_dir/selection.index` under `cache.lock`. When `keep` is true and the
+/// sealed pin matches `pin`, leaves it intact and returns `true`; otherwise removes it and its
+/// pack files only if absent/damaged or owned by `pin` (so a concurrent writer's seal for another
+/// pin is never clobbered) and returns `false`.
+fn k2_reach_finish_selection(query_dir: str, pin: blood.query.CacheStamp, keep: bool) -> bool needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(query_dir)).ok() ?? return false
+    if !(st.kind is .Dir) { return false }
+    let lock = std.sys.Fs.open("$query_dir/cache.lock", .ReadWriteCreateNoFollow) ?? return false
+    defer std.sys.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .Exclusive)).ok() is .None { return false }
+    let sealed = (try blood.query.read_index(query_dir, .Selection)).ok()
+    if keep && sealed is .Some(seal) && seal.pin == pin { return true }
+    let other_pin = sealed is .Some(seal) && seal.pin != pin
+    if !other_pin { let _ = k2_reach_drop_selection(query_dir) }
+    false
+}
+
+/// Evaluate or replay the accepted HEAD's reachability graph. When `store` is `.Update`
+/// and `base` sits cleanly at its own durable fence (`base.owner() == pin.fence`), this
+/// seals a private selection index at `$reach_dir/query` (with `durable: []` and
+/// `proofs: .None`, never touching `k2-store` or `k2-cache`) alongside `$reach_dir/head`.
+fn k2_graph_accepted(mut base: blood.store_v2.Session, q: blood.query.QueryRequest, dir: str, store: K2ReachCache) -> (K2Graph, Option<K2BaseGraph>, bool) needs { std.sys.Fs, std.sys.Process } fails { HostRefusal } {
+    let pin = blood.query.CacheStamp.of(base)
+    let base_key = k2_base_key(base, q)
+    if k2_base_read(store, base_key) is .Some(saved) && saved.pin == pin {
+        let rebuilt = k2_graph_from_base(saved, q)?
+        return (move rebuilt, .Some(move saved), true)
+    }
+    let .Update(reach_dir) = store else {
+        return (k2_graph(mut base, q, dir)?, .None, false)
+    }
+    if base.owner().generation.value == 0 || base.owner() != pin.fence || !(base.current_on_disk() ?? false) {
+        return (k2_graph(mut base, q, dir)?, .None, false)
+    }
+    let entries = try { qv2_entries(mut base)? } catch { fault => fail HostRefusal { text: qv2_query_fault_text(fault) } }
+    let batch = form_batch_admit_entries(mut base, entries.view_of())
+    let members: Vec<K2BaseMember> = Vec.with_capacity(entries.len())
+    let g = K2Graph { names: Map.with_capacity(entries.len()), slots: Map.with_capacity(entries.len()) }
+    for e in entries {
+        let m = form_batch_decode(batch, mut base, e)?
+        k2_add_member(mut g, m)
+        members.push(move m)
+    }
+    form_batch_finish(batch)?
+    k2_slot_edges(mut g)?
+    let products = [blood.query.member_product(e.id, .Check) for e in entries]
+    let query_dir = "$reach_dir/query"
+    if !k2_reach_dir_absent_or_real(reach_dir) || !k2_reach_dir_absent_or_real(query_dir) ||
+        (try std.sys.Fs.make_dir_all(query_dir)) is .Err(_) || !k2_reach_clear_selection(query_dir) {
+        return (k2_graph(mut base, q, dir)?, .None, false)
+    }
+    let request = blood.query.QueryRequest {
+        scope: .Roots(products), index: .Selection, mode: .Incremental, durable: [],
+        proofs: .None, collect_dependencies: true, copy_answers: false,
+        cache_dir: query_dir.clone(), ..q.clone()
+    }
+    k2_runtime_edges(mut g, mut request)?
+    // Guard explicitly: `run_query(..., .WhenClean)` only calls `engine_commit` when
+    // `owner.owner() != pin.fence`, so verifying equality here makes committing impossible.
+    if base.owner() != pin.fence || blood.query.CacheStamp.of(base) != pin {
+        return (k2_graph(mut base, q, dir)?, .None, false)
+    }
+    let children_indexed = true
+    let candidate_keys: Vec<blood_core.InputKey> = []
+    let per_products: Vec<K2ProductEvidence> = []
+    {
+        let eval = try {
+            blood.query.run_query(base.clone(), blood.query.QueryStage<blood.query.WaveRecorder> {}, request, .WhenClean)?
+        } catch { fault => fail HostRefusal { text: qv2_query_fault_text(fault) } }
+        defer eval.reader.close()
+        if eval.reader.wave.pending.len() != 0 || eval.result.evaluated != pin || eval.result.owner != pin.fence || blood.query.CacheStamp.of(base) != pin {
+            fail HostRefusal { text: "incomplete K2 reachability" }
+        }
+        k2_record_issues(mut g, eval.result.issues.view_of())?
+        let trace = if g.gaps.len() != 0 { Option<blood.query.PlannerTrace>.None } else {
+            try { Option.Some(blood.query.take_dependencies(mut eval.reader.wave, mut eval.reader.owner)?) } catch {
+                blood.query.QueryFault.MissingTrace | blood.query.QueryFault.Unsettled | blood.query.QueryFault.MissingMemo => {
+                    g.untracked = true
+                    g.gaps.push(K2Notice { name: "selection", why: "incomplete K2 dependency evidence" })
+                    Option<blood.query.PlannerTrace>.None
+                }
+                fault => fail HostRefusal { text: qv2_query_fault_text(fault) }
+            }
+        }
+        let computed_keys: Vec<blood_core.Product> = [p for p in eval.reader.wave.computed.keys_view()]
+        per_products = Vec.with_capacity(computed_keys.len())
+        let product_ix = Map.with_capacity<blood_core.Product, u32>(computed_keys.len())
+        children_indexed = computed_keys.len() < std.u32.MAX.to_u64()
+        if children_indexed {
+            for idx in 0..computed_keys.len() { product_ix.insert(computed_keys[idx], idx.to_u32()) }
+        }
+        let cand_ix = Map.new<blood_core.InputKey, u32>()
+        for product in computed_keys {
+            let rows = eval.reader.wave.computed.get_view(product) ?? fail HostRefusal { text: "missing K2 product" }
+            let ev_edges: Vec<(blood_core.DefId, K2Reason)> = []
+            for out in rows.view_of() { k2_output_edges(out, mut ev_edges)? }
+            if product.subject is .Member(id) {
+                for (dep, why) in ev_edges { k2_edge(mut g, id, dep, why) }
+            }
+            let prov_edges: Vec<(blood_core.DefId, K2Reason)> = []
+            let cands: Vec<(u32, bool)> = []
+            let children: Vec<u32> = []
+            let seen_children = Set.new<blood_core.Product>()
+            if trace is .Some(complete) {
+                let probe = blood_core.Probe { product, domain: q.domains.at(product.phase) }
+                let deps = k2_dependencies(complete, pin, probe)?
+                for key in deps.providers {
+                    if seen_children.insert(key.provider) {
+                        if product_ix.get_cloned(key.provider) is .Some(c_ix) { children.push(c_ix) }
+                        else { children_indexed = false }
+                    }
+                    if k2_provider_reason(product.phase, key) is .Some((dep, why)) {
+                        prov_edges.push((dep, why))
+                        if product.subject is .Member(id) { k2_edge(mut g, id, dep, why) }
+                    }
+                }
+                for (key, seen) in deps.candidates {
+                    if product.subject is .Member(id) {
+                        g.lookups.push(K2Lookup { reader: id, key, seen })
+                    }
+                    let c_id = if cand_ix.get_cloned(key) is .Some(found) { found } else {
+                        if candidate_keys.len() >= std.u32.MAX.to_u64() {
+                            children_indexed = false
+                            0u32
+                        } else {
+                            let next = candidate_keys.len().to_u32()
+                            candidate_keys.push(key)
+                            cand_ix.insert(key, next)
+                            next
+                        }
+                    }
+                    cands.push((c_id, seen is .Absent))
+                }
+            }
+            per_products.push(K2ProductEvidence {
+                product, evidence_edges: move ev_edges, provider_edges: move prov_edges,
+                candidates: move cands, children: move children
+            })
+        }
+    }
+    let keep = children_indexed && !g.untracked && g.gaps.len() == 0 && blood.query.CacheStamp.of(base) == pin && (base.current_on_disk() ?? false)
+    if k2_reach_finish_selection(query_dir, pin, keep) {
+        let saved = K2BaseGraph {
+            key: base_key, pin, members: move members,
+            candidate_keys: move candidate_keys, products: move per_products
+        }
+        k2_base_save(store, saved)
+        return (move g, .Some(move saved), false)
+    }
+    (move g, .None, false)
+}
+
+/// Evaluate dirty `owner` incrementally against `base_saved` and `$reach_dir/query` in
+/// `.ReadOnly` selection mode (`mark_readers` marks only the affected reverse cone).
+/// Any missing, stale or unsealed assumption falls back to cold `k2_graph`.
+fn k2_graph_incremental(mut owner: blood.store_v2.Session, q: blood.query.QueryRequest, dir: str, base_saved: K2BaseGraph, reach_dir: str) -> (K2Graph, Option<u64>) needs { std.sys.Fs } fails { HostRefusal } {
+    if owner.owner() != base_saved.pin.fence { return (k2_graph(mut owner, q, dir)?, .None) }
+    let query_dir = "$reach_dir/query"
+    let base_products = [blood.query.member_product(m.id, .Check) for m in base_saved.members]
+    let base_stub = K2Graph { names: Map.with_capacity(base_saved.members.len()) }
+    for m in base_saved.members {
+        base_stub.names.insert(m.id, m.name.clone())
+        if m.kind is .Test { base_stub.tests.push(m.id) }
+    }
+    let base_req = blood.query.QueryRequest {
+        scope: .Roots(base_products), index: .Selection, mode: .Incremental, durable: [],
+        proofs: .None, collect_dependencies: true, copy_answers: false,
+        cache_dir: query_dir.clone(), ..q.clone()
+    }
+    k2_runtime_edges(mut base_stub, mut base_req)?
+    let cache = blood.query.open_cache(base_saved.pin, base_req) ?? return (k2_graph(mut owner, q, dir)?, .None)
+    defer cache.close()
+    let .Some(seal) = cache.parent else { return (k2_graph(mut owner, q, dir)?, .None) }
+    if cache.mode is .Cold || cache.options_changed || seal.pin != base_saved.pin {
+        return (k2_graph(mut owner, q, dir)?, .None)
+    }
+    let entries = try { qv2_entries(mut owner)? } catch { fault => fail HostRefusal { text: qv2_query_fault_text(fault) } }
+    let by_id = Map.with_capacity<blood_core.DefId, u64>(base_saved.members.len())
+    for i in 0..base_saved.members.len() { by_id.insert(base_saved.members[i].id, i) }
+    let reused: Vec<Option<u64>> = Vec.with_capacity(entries.len())
+    let keys: Vec<blood_core.InputKey> = []
+    for e in entries {
+        if by_id.get_cloned(e.id) is .Some(idx) && base_saved.members.get_view(idx) is .Some(prev) && prev.content == e.content && prev.name == e.name {
+            reused.push(.Some(idx))
+        } else {
+            reused.push(.None)
+            keys.push(blood.store_v2.member(e.id, .Form))
+        }
+    }
+    let batch = form_batch_admit(mut owner, move keys)
+    let g = K2Graph { names: Map.with_capacity(entries.len()), slots: Map.with_capacity(entries.len()) }
+    for i in 0..entries.len() {
+        if reused[i] is .Some(idx) {
+            k2_add_member(mut g, base_saved.members[idx])
+        } else {
+            k2_add_member_move(mut g, form_batch_decode(batch, mut owner, entries[i])?, true)
+        }
+    }
+    form_batch_finish(batch)?
+    k2_slot_edges(mut g)?
+    let now_products = [blood.query.member_product(e.id, .Check) for e in entries]
+    let now_req = blood.query.QueryRequest {
+        scope: .Roots(now_products), index: .Selection, mode: .Incremental, durable: [],
+        proofs: .None, collect_dependencies: true, copy_answers: false,
+        cache_dir: query_dir, ..q.clone()
+    }
+    k2_runtime_edges(mut g, mut now_req)?
+    let target_key = blood.query.close_target_key()
+    if now_req.parameters.get_view(target_key) != base_req.parameters.get_view(target_key) {
+        return (k2_graph(mut owner, q, dir)?, .None)
+    }
+    let now_pin = blood.query.CacheStamp.of(owner)
+    let snapshot = blood.query.pin_delta(mut owner, .Some(base_saved.pin.fence.head)) ?? return (k2_graph(mut owner, q, dir)?, .None)
+    if snapshot.fence != now_pin.fence || !(snapshot.delta is .Changes { base, .. } && base == base_saved.pin.fence.head) {
+        return (k2_graph(mut owner, q, dir)?, .None)
+    }
+    cache.pin = now_pin
+    let wave = try {
+        blood.query.run_wave(mut cache, mut owner, blood.query.QueryStage<blood.query.WaveRecorder> {}, now_req, .ReadOnly, move snapshot)?
+    } catch {
+        blood.query.QueryFault.Cache(_) => return (k2_graph(mut owner, q, dir)?, .None)
+        fault => fail HostRefusal { text: qv2_query_fault_text(fault) }
+    }
+    if wave.pending.len() != 0 || blood.query.CacheStamp.of(owner) != now_pin {
+        fail HostRefusal { text: "incomplete K2 reachability" }
+    }
+    let base_ev = Map.with_capacity<blood_core.Product, u64>(base_saved.products.len())
+    for i in 0..base_saved.products.len() { base_ev.insert(base_saved.products[i].product, i) }
+    for p in wave.computed.keys_view() {
+        if !wave.produced.contains(p) && !base_ev.contains(p) {
+            return (k2_graph(mut owner, q, dir)?, .None)
+        }
+    }
+    k2_record_issues(mut g, wave.issues.view_of())?
+    let seed_products: Vec<blood_core.Product> = [p for p in wave.computed.keys_view()]
+    for p in seed_products {
+        if !wave.produced.contains(p) { let _ = wave.computed.remove(p) }
+    }
+    let trace = if g.gaps.len() != 0 { Option<blood.query.PlannerTrace>.None } else {
+        try { Option.Some(blood.query.take_dependencies(mut wave, mut owner)?) } catch {
+            blood.query.QueryFault.MissingTrace | blood.query.QueryFault.Unsettled | blood.query.QueryFault.MissingMemo => return (k2_graph(mut owner, q, dir)?, .None)
+            fault => fail HostRefusal { text: qv2_query_fault_text(fault) }
+        }
+    }
+    let produced_rows = move wave.computed
+    let produced_set = move wave.produced
+    let visited = Set.with_capacity<blood_core.Product>(seed_products.len())
+    let queue: Vec<blood_core.Product> = Vec.with_capacity(seed_products.len())
+    for p in seed_products {
+        if visited.insert(p) { queue.push(p) }
+    }
+    loop (at: u64 = 0) {
+        if at == queue.len() { break }
+        let product = queue[at]
+        if produced_set.contains(product) {
+            let rows = produced_rows.get_view(product) ?? fail HostRefusal { text: "missing K2 product" }
+            if product.subject is .Member(id) {
+                for out in rows.view_of() { k2_evidence(mut g, id, out)? }
+            }
+            if trace is .Some(complete) {
+                let probe = blood_core.Probe { product, domain: q.domains.at(product.phase) }
+                let deps = k2_dependencies(complete, now_pin, probe)?
+                if product.subject is .Member(id) {
+                    for key in deps.providers { k2_provider(mut g, id, product.phase, key) }
+                    for (key, seen) in deps.candidates { g.lookups.push(K2Lookup { reader: id, key, seen }) }
+                }
+                for key in deps.providers {
+                    if visited.insert(key.provider) { queue.push(key.provider) }
+                }
+            }
+        } else {
+            let .Some(idx) = base_ev.get_cloned(product) else { return (k2_graph(mut owner, q, dir)?, .None) }
+            let .Some(ev) = base_saved.products.get_view(idx) else { return (k2_graph(mut owner, q, dir)?, .None) }
+            if product.subject is .Member(id) {
+                for (dep, why) in ev.evidence_edges.view_of() { k2_edge(mut g, id, dep, why) }
+                if trace is .Some(_) {
+                    for (dep, why) in ev.provider_edges.view_of() { k2_edge(mut g, id, dep, why) }
+                    for (c_id, is_absent) in ev.candidates.view_of() {
+                        let .Some(key) = base_saved.candidate_keys.get_cloned(c_id.to_u64()) else { return (k2_graph(mut owner, q, dir)?, .None) }
+                        g.lookups.push(K2Lookup { reader: id, key, seen: k2_presence_flag(is_absent) })
+                    }
+                }
+            }
+            for child_ix in ev.children.view_of() {
+                let .Some(child_ev) = base_saved.products.get_view(child_ix.to_u64()) else { return (k2_graph(mut owner, q, dir)?, .None) }
+                if visited.insert(child_ev.product) { queue.push(child_ev.product) }
+            }
+        }
+        continue(at + 1)
+    }
+    (move g, .Some(cache.stats.checks))
+}
+
+fn k2_can_ws_project_only(q: blood.query.QueryRequest, ask: K2Targets) -> bool {
+    if q.mode is .Cold || ask.include_deps || q.durable.len() == 0 || q.upstream is .None { return false }
+    for id in ask.named.items_view() { if id.hi == blood.query.LIBRARY_WRITER { return false } }
+    for id in ask.files.items_view() { if id.hi == blood.query.LIBRARY_WRITER { return false } }
+    true
+}
+
+fn k2_can_project_only(owner: blood.store_v2.Session, prior: Option<blood.store_v2.Session>, q: blood.query.QueryRequest, ask: K2Targets, was_cold: bool) -> bool {
+    if prior is .Some(_) || (!was_cold && owner.owner().generation.value != 0) { return false }
+    k2_can_ws_project_only(q, ask)
+}
+
+/// On an unaccepted cold store (`generation == 0`, `prior is .None`) with `StdGenesis`
+/// mounted, check only project `.Check` roots against `std.front` when `seed_std` proves
+/// every `std` `.Guard` candidate bucket is untouched and no target seed lies in `std`.
+fn k2_graph_project_only(mut owner: blood.store_v2.Session, q: blood.query.QueryRequest, ask: K2Targets, dir: str, move std_proofs: Option<blood.query.StdSource>, was_cold: bool) -> Option<(K2Graph, u64)> needs { std.sys.Fs } fails { HostRefusal } {
+    let .Some(source) = move std_proofs else { return .None }
+    if !k2_can_project_only(owner, .None, q, ask, was_cold) { return .None }
+    let target_key = blood.query.close_target_key()
+    let orig_target_raw = q.parameters.get_cloned(target_key) ?? return .None
+    let orig_target = (try blood_core.unpacked<blood.query.CloseTarget>(orig_target_raw.view_of())).ok() ?? return .None
+    let entries = try { qv2_entries(mut owner)? } catch { fault => fail HostRefusal { text: qv2_query_fault_text(fault) } }
+    let keys: Vec<blood_core.InputKey> = []
+    for e in entries {
+        if e.id.hi != blood.query.LIBRARY_WRITER { keys.push(blood.store_v2.member(e.id, .Form)) }
+    }
+    let project_count = keys.len()
+    let batch = form_batch_admit(mut owner, move keys)
+    let g = K2Graph { names: Map.with_capacity(entries.len()) }
+    let project_products: Vec<blood_core.Product> = Vec.with_capacity(project_count)
+    for e in entries {
+        if e.id.hi == blood.query.LIBRARY_WRITER {
+            g.names.insert(e.id, e.name.clone())
+        } else {
+            let decoded = form_batch_decode(batch, mut owner, e)?
+            k2_add_member_move(mut g, move decoded, true)
+            project_products.push(blood.query.member_product(e.id, .Check))
+        }
+    }
+    form_batch_finish(batch)?
+    k2_slot_edges(mut g)?
+    let probe_req = blood.query.QueryRequest {
+        scope: .Roots(project_products), index: .BranchGreen, mode: .Incremental,
+        proofs: .Some(move source), collect_dependencies: false,
+        copy_answers: false, cache_dir: dir.clone(), ..q.clone()
+    }
+    k2_runtime_edges(mut g, mut probe_req)?
+    orig_target.runtime.sort_by_key(|r: blood.query.RuntimeRoot| -> str { r.name.clone() })
+    let checked_target = {
+        let checked_raw = probe_req.parameters.get_view(target_key) ?? return .None
+        (try blood_core.unpacked<blood.query.CloseTarget>(checked_raw.view_of())).ok() ?? return .None
+    }
+    if blood_core.packed(orig_target.runtime) != blood_core.packed(checked_target.runtime) { return .None }
+    probe_req.parameters.insert(target_key, orig_target_raw)
+    let pin = blood.query.CacheStamp.of(owner)
+    let pair = k2_run_private_seeded_req(mut owner, pin, move probe_req)?
+    let .Some((wave, checks)) = pair else { return .None }
+    if wave.pending.len() != 0 || blood.query.CacheStamp.of(owner) != pin {
+        fail HostRefusal { text: "incomplete K2 reachability" }
+    }
+    for p in wave.computed.keys_view() {
+        if !wave.produced.contains(p) {
+            let .Member(id) = p.subject else { return .None }
+            if id.hi != blood.query.LIBRARY_WRITER { return .None }
+        }
+    }
+    k2_record_issues(mut g, wave.issues.view_of())?
+    let seed_products: Vec<blood_core.Product> = [p for p in wave.computed.keys_view()]
+    for p in seed_products {
+        if !wave.produced.contains(p) {
+            if wave.computed.remove(p) is .Some(rows) && p.subject is .Member(id) {
+                for out in rows { k2_evidence(mut g, id, out)? }
+            }
+        }
+    }
+    let trace = if g.gaps.len() != 0 { Option<blood.query.PlannerTrace>.None } else {
+        try { Option.Some(blood.query.take_dependencies(mut wave, mut owner)?) } catch {
+            blood.query.QueryFault.MissingTrace | blood.query.QueryFault.Unsettled | blood.query.QueryFault.MissingMemo => return .None
+            fault => fail HostRefusal { text: qv2_query_fault_text(fault) }
+        }
+    }
+    let produced_rows = move wave.computed
+    for product in produced_rows.keys_view() {
+        let .Member(id) = product.subject else { continue }
+        let rows = produced_rows.get_view(product) ?? fail HostRefusal { text: "missing K2 product" }
+        for out in rows.view_of() { k2_evidence(mut g, id, out)? }
+        if trace is .Some(complete) {
+            let probe = blood_core.Probe { product, domain: q.domains.at(product.phase) }
+            let deps = k2_dependencies_with(complete, pin, probe, false)?
+            for key in deps.providers { k2_provider(mut g, id, product.phase, key) }
+        }
+    }
+    .Some((move g, checks))
+}

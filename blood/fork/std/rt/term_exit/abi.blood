@@ -1,0 +1,635 @@
+/// std.rt: POSIX terminal exit ABI types, constants, and `extern service` bindings.
+///
+/// Mirrors `std/rt/term_exit/host.blood` and `std/rt/term_exit/win_exit.blood` conventions:
+/// - `TermExitSigSys` carries only POSIX async-signal-safe (plus `sched_yield`, used only in the
+///   non-signal `te_begin` spin loop) `extern` ops with zero `@indirect` ops and exact LLVM IR
+///   prototype parity against `C_RT_SIGS` and existing `std/` declarations for single-shard
+///   `k = 1` deduplication.
+/// - Every helper reachable from `te_on_signal`, `te_on_sigcont`, and
+///   `te_restore_abnormal_exit_async` is `@overflow(wrap)` with zero heap/arena allocation,
+///   zero `provide` blocks, zero dynamic-index array accesses, and zero implicit traps.
+namespace std.rt;
+
+/// Transparent raw-pointer wrapper for C `ptr` parameters (`Option.None` = `NULL`,
+/// `Option.Some` = non-null address), matching `WinPtr` in `std/sys/pal/win/kernel.blood`.
+@derive(Copy)
+@repr(transparent)
+priv struct TePtr {
+    priv addr: u64,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn te_opt_ptr(addr: u64) -> Option<TePtr> {
+    if addr == 0u64 { Option<TePtr>.None } else { Option.Some(TePtr { addr }) }
+}
+
+/// POSIX `struct timeval` (16 bytes, 8-aligned on both Linux LP64 and Darwin LP64).
+/// `usec` is always in `0..=100` (sub-millisecond `select` sleep), so keeping `pad = 0` gives
+/// the exact 64-bit `suseconds_t` bytes on little-endian Linux (`x86_64`/`aarch64`) and the
+/// exact 32-bit `suseconds_t` + 4-byte tail padding on Darwin (`arm64`/`x86_64`).
+@derive(Copy)
+@repr(C)
+priv struct TeTimeval {
+    sec: i64,
+    usec: i32,
+    pad: i32,
+}
+
+/// Number of signals managed by `te_scope` / `te_unscope` (`HUP`, `INT`, `QUIT`, `TERM`, `TSTP`).
+priv const TE_NSIGNALS: u64 = 5u64;
+/// Stride of each saved `struct sigaction` entry in `TermExitState` (8-aligned, `>= 152`).
+priv const TE_SIGACTION_STRIDE: u64 = 160u64;
+/// Inline double-buffered crash-snapshot payload capacity (bytes).
+priv const TE_CRASH_SNAP_CAP: u64 = 8192u64;
+/// Owner-tagged in-flight TTY syscall slots.
+priv const TE_TTY_OP_SLOTS: u64 = 64u64;
+/// Number of replaceable fixed-size property slots (`0..3`).
+priv const TE_PROP_SLOTS: u64 = 3u64;
+/// Replaceable palette property identifier.
+priv const TE_PROP_PALETTE: i32 = 3i32;
+/// Replaceable inline-area reservation property identifier.
+priv const TE_PROP_INLINE: i32 = 4i32;
+/// Maximum byte length for each fixed-size property slot (`0..3`) and inline teardown slice.
+priv const TE_PROP_CAP: u64 = 32u64;
+/// Maximum byte length for the replaceable palette replay buffer.
+priv const TE_PAL_CAP: u64 = 8192u64;
+
+/// POSIX `SA_SIGINFO` (`0x4` on Linux, `0x40` on Darwin; pinned in `std/os/sys_abi_tests.blood`).
+priv const TE_SA_SIGINFO: i32 = if std.os.linux() { 0x4i32 } else { 0x40i32 };
+/// POSIX `F_DUPFD_CLOEXEC` (`1030` on Linux, `67` on Darwin; pinned in `std/os/sys_abi_tests.blood`).
+priv const TE_F_DUPFD_CLOEXEC: i32 = if std.os.linux() { 1030i32 } else { 67i32 };
+/// Linux `TIOCGPTN` ioctl request (`_IOR('T', 0x30, unsigned int)`).
+priv const TE_LINUX_TIOCGPTN: u64 = 0x8004_5430u64;
+/// Kernel-managed `termios.c_lflag` `PENDIN` bit masked during structural comparison.
+priv const TE_LINUX_PENDIN: u64 = 0x4000u64;
+priv const TE_DARWIN_PENDIN: u64 = 0x2000_0000u64;
+/// POSIX `S_IFMT` and `S_IFCHR` mode bits.
+priv const TE_S_IFMT: u16 = 0xF000u16;
+priv const TE_S_IFCHR: u16 = 0x2000u16;
+/// Length of `"\x1b]8;;\x1b\\"` OSC 8 hyperlink close sequence stored in `TermExitState`.
+priv const TE_OSC8_LEN: u64 = 7u64;
+
+/// Scalar bounds used without relying on trapping casts.
+priv const TE_INT32_MAX: i64 = 0x7FFF_FFFFi64;
+priv const TE_INT64_MAX: i64 = 0x7FFF_FFFF_FFFF_FFFFi64;
+priv const TE_INT64_MAX_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64;
+priv const TE_SIZE_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+priv const TE_NS_PER_SEC: i64 = 1_000_000_000i64;
+priv const TE_NS_PER_MS: i64 = 1_000_000i64;
+
+/// `phase` state machine values (positive values store a deferred signal number).
+priv const TE_IDLE: i32 = 0i32;
+priv const TE_WRITING: i32 = -1i32;
+priv const TE_TERMINATING: i32 = -2i32;
+priv const TE_SUSPENDING: i32 = -3i32;
+priv const TE_STOPPED: i32 = -4i32;
+
+/// `te_write_until` abort-checking mode.
+priv const TE_WRITE_UNBOUNDED: i32 = 0i32;
+priv const TE_WRITE_TRANSACTION: i32 = 1i32;
+priv const TE_WRITE_RESUME: i32 = 2i32;
+
+/// Futex mutex states (`0` unlocked, `1` locked uncontended, `2` locked contended).
+priv const TE_LOCK_UNLOCKED: u32 = 0u32;
+priv const TE_LOCK_LOCKED: u32 = 1u32;
+priv const TE_LOCK_CONTENDED: u32 = 2u32;
+
+/// Returns the `idx`-th managed signal (`0..5`) without variable array indexing.
+@inline
+@overflow(wrap)
+priv fn te_signal_at(idx: u64) -> i32 {
+    match idx {
+        0u64 => std.os.SIGHUP,
+        1u64 => std.os.SIGINT,
+        2u64 => std.os.SIGQUIT,
+        3u64 => std.os.SIGTERM,
+        _ => std.os.SIGTSTP,
+    }
+}
+
+/// Async-signal-safe POSIX `extern service` (zero `@indirect` ops) plus `sched_yield` (called
+/// only from non-signal `te_begin`). Signatures match `C_RT_SIGS` and existing `std/` bindings.
+@target(os: "linux", os: "macos")
+priv shareable extern service TermExitSigSys {
+    @target(os: "linux") fn linux_errno() -> Option<ThErrnoPtr> = "__errno_location";
+    @target(os: "macos") fn darwin_errno() -> Option<ThErrnoPtr> = "__error";
+    fn write_ptr(fd: i32, buf: Option<TePtr>, count: u64) -> i64 = "write";
+    fn read_ptr(fd: i32, buf: Option<TePtr>, count: u64) -> i64 = "read";
+    fn close(fd: i32) -> i32 = "close";
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl";
+    fn poll_one(mut pfd: std.os.PollFd, nfds: std.ffi.CNfds, timeout_ms: i32) -> i32 = "poll";
+    fn select_sleep(nfds: i32, r: Option<TePtr>, w: Option<TePtr>, e: Option<TePtr>, mut tv: TeTimeval) -> i32 = "select";
+    fn clock_gettime(clock: i32, mut ts: std.os.Timespec) -> i32 = "clock_gettime";
+    fn tcgetattr(fd: i32, mut mode: std.sys.TtyMode) -> i32 = "tcgetattr";
+    fn tcsetattr(fd: i32, action: i32, mode: std.sys.TtyMode) -> i32 = "tcsetattr";
+    fn cfmakeraw(mut mode: std.sys.TtyMode) = "cfmakeraw";
+    fn tcflush(fd: i32, queue_selector: i32) -> i32 = "tcflush";
+    @target(os: "macos") fn darwin_cfgetispeed(mode: std.sys.TtyMode) -> u64 = "cfgetispeed";
+    @target(os: "macos") fn darwin_cfgetospeed(mode: std.sys.TtyMode) -> u64 = "cfgetospeed";
+    @target(os: "linux") fn linux_sigaction(sig: i32, act: Option<std.os.LinuxSigaction>, mut old: std.os.LinuxSigaction) -> i32 = "sigaction";
+    @target(os: "macos") fn darwin_sigaction(sig: i32, act: Option<std.os.DarwinSigaction>, mut old: std.os.DarwinSigaction) -> i32 = "sigaction";
+    fn pthread_sigmask(how: i32, set: std.sys.SigSet, mut old: std.sys.SigSet) -> i32 = "pthread_sigmask";
+    fn sigpending(mut set: std.sys.SigSet) -> i32 = "sigpending";
+    fn pthread_self() -> u64 = "pthread_self";
+    fn raise(sig: i32) -> i32 = "raise";
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn getpid() -> i32 = "getpid";
+    fn sched_yield() -> i32 = "sched_yield";
+    fn exit_now(code: i32) = "_exit";
+}
+
+/// Non-signal-context POSIX calls for `fstat`, `isatty`, Linux `ioctl(TIOCGPTN)`, and `SIGPIPE`
+/// draining (`sigtimedwait` on Linux, `sigwait` on Darwin).
+///
+/// Binds `"fstat"` across both Darwin architectures because `aarch64-apple-darwin` exports only
+/// unsuffixed `_fstat`, while the LLVM backend rewrites `"fstat"` to `"fstat$INODE64"` on
+/// `x86_64-apple-darwin`. Both Darwin architectures therefore fill the 144-byte 64-bit-inode
+/// `struct stat` decoded by [[te_decode_stat_id]].
+@target(os: "linux", os: "macos")
+priv shareable extern service TermExitAuxSys {
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 = "fstat";
+    fn isatty(fd: i32) -> i32 = "isatty";
+    @target(os: "linux") fn ioctl_sock(fd: i32, request: u64, ...mut value: std.os.SockValue) -> i32 = "ioctl";
+    @target(os: "linux") fn sigtimedwait(set: std.sys.SigSet, info: u64, timeout: std.os.Timespec) -> i32 = "sigtimedwait";
+    @target(os: "macos") fn sigwait(set: std.sys.SigSet, mut sig: i32) -> i32 = "sigwait";
+}
+
+/// Link-time addresses of [[te_on_signal]] and [[te_on_sigcont]] (read once in [[te_ensure_state]]
+/// and cached in `TermExitState` so signal handlers never invoke `CFn.raw`).
+@target(os: "linux", os: "macos")
+priv shareable extern service TermExitSym {
+    @c_symbol("blood_term_on_signal")
+    fn on_signal() -> std.ffi.CFn<fn(i32, u64, u64)>;
+    @c_symbol("blood_term_on_sigcont")
+    fn on_sigcont() -> std.ffi.CFn<fn(i32)>;
+}
+
+@inline
+@overflow(wrap)
+priv fn te_errno_addr() -> u64 needs { TermExitSigSys } {
+    if std.os.target_os() == 0u8 {
+        match TermExitSigSys.linux_errno() {
+            Option.Some(p) => p.addr,
+            Option.None => 0u64,
+        }
+    } else if std.os.target_os() == 1u8 {
+        match TermExitSigSys.darwin_errno() {
+            Option.Some(p) => p.addr,
+            Option.None => 0u64,
+        }
+    } else {
+        0u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn te_get_errno() -> i32 needs { TermExitSigSys } {
+    let a: u64 = te_errno_addr()
+    if a == 0u64 { 0i32 } else { std.rt.atomic_load_at<u32>(a, std.sync.Ordering.Relaxed).to_i32() }
+}
+
+@inline
+@overflow(wrap)
+priv fn te_set_errno(code: i32) needs { TermExitSigSys } {
+    let a: u64 = te_errno_addr()
+    if a != 0u64 {
+        std.rt.atomic_store_at<u32>(a, code.to_u32(), std.sync.Ordering.Relaxed)
+    }
+}
+
+/// Bitmask for `signo` inside the low 64-bit word of `sigset_t` (`0` if out of `1..=64`).
+@inline
+@overflow(wrap)
+priv fn te_sig_bit(signo: i32) -> u64 {
+    if signo <= 0i32 || signo > 64i32 { return 0u64 }
+    let shift: u64 = (signo - 1i32).to_u64() & 63u64
+    1u64 << shift
+}
+
+@inline
+@overflow(wrap)
+priv fn te_sigset_empty() -> std.sys.SigSet {
+    std.sys.SigSet { words: [0u64; 16] }
+}
+
+/// `sigfillset` equivalent: all 32 bits on Darwin; all 128 bytes on Linux minus glibc's reserved
+/// internal signals 32 and 33 (`SIGCANCEL` / `SIGSETXID`, bits 31 and 32).
+@inline
+@overflow(wrap)
+priv fn te_sigset_fill() -> std.sys.SigSet {
+    if std.os.target_os() == 0u8 {
+        let all: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        std.sys.SigSet {
+            words: [
+                0xFFFF_FFFE_7FFF_FFFFu64, all, all, all,
+                all, all, all, all,
+                all, all, all, all,
+                all, all, all, all,
+            ],
+        }
+    } else {
+        std.sys.SigSet {
+            words: [
+                0x0000_0000_FFFF_FFFFu64, 0u64, 0u64, 0u64,
+                0u64, 0u64, 0u64, 0u64,
+                0u64, 0u64, 0u64, 0u64,
+                0u64, 0u64, 0u64, 0u64,
+            ],
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn te_sigset_single(signo: i32) -> std.sys.SigSet {
+    std.sys.SigSet {
+        words: [
+            te_sig_bit(signo), 0u64, 0u64, 0u64,
+            0u64, 0u64, 0u64, 0u64,
+            0u64, 0u64, 0u64, 0u64,
+            0u64, 0u64, 0u64, 0u64,
+        ],
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn te_sigset_fill_except(signo: i32) -> std.sys.SigSet {
+    let keep: u64 = te_sig_bit(signo) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    if std.os.target_os() == 0u8 {
+        let all: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        std.sys.SigSet {
+            words: [
+                0xFFFF_FFFE_7FFF_FFFFu64 & keep, all, all, all,
+                all, all, all, all,
+                all, all, all, all,
+                all, all, all, all,
+            ],
+        }
+    } else {
+        std.sys.SigSet {
+            words: [
+                0x0000_0000_FFFF_FFFFu64 & keep, 0u64, 0u64, 0u64,
+                0u64, 0u64, 0u64, 0u64,
+                0u64, 0u64, 0u64, 0u64,
+                0u64, 0u64, 0u64, 0u64,
+            ],
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn te_mask_lo_has(lo: u64, signo: i32) -> bool {
+    let b: u64 = te_sig_bit(signo)
+    b != 0u64 && (lo & b) != 0u64
+}
+
+@inline
+@overflow(wrap)
+priv fn te_sigset_lo(set: std.sys.SigSet) -> u64 {
+    if std.os.target_os() == 1u8 { set.words[0] & 0xFFFF_FFFFu64 } else { set.words[0] }
+}
+
+@inline
+@overflow(wrap)
+priv fn te_sigset_has(set: std.sys.SigSet, signo: i32) -> bool {
+    te_mask_lo_has(te_sigset_lo(set), signo)
+}
+
+@inline
+@overflow(wrap)
+priv fn te_empty_linux_sa() -> std.os.LinuxSigaction {
+    std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+}
+
+@inline
+@overflow(wrap)
+priv fn te_empty_darwin_sa() -> std.os.DarwinSigaction {
+    std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+}
+
+/// Signal-safe `SIGKILL` ABI probe buffer exclusive to `term_exit/abi.blood`.
+@inline
+@overflow(wrap)
+priv fn te_linux_sigaction_probe_buf() -> std.os.LinuxSigaction {
+    std.os.LinuxSigaction {
+        handler: 0,
+        mask: [0; 16],
+        flags: LINUX_SA_PROBE_SENTINEL,
+        pad: 0,
+        restorer: 0,
+    }
+}
+
+/// Signal-safe ABI tag decode from a completed `SIGKILL` probe exclusive to `term_exit/abi.blood`.
+@inline
+@overflow(wrap)
+priv fn te_linux_sigaction_abi_tag(probe: std.os.LinuxSigaction) -> u32 {
+    if probe.flags == LINUX_SA_PROBE_SENTINEL { LINUX_SA_ABI_BIONIC } else { LINUX_SA_ABI_GLIBC }
+}
+
+/// Signal-safe Linux/Bionic `sigaction` encode exclusive to `term_exit/abi.blood`.
+@inline
+@overflow(wrap)
+priv fn te_linux_sigaction_encode(
+    bionic: bool,
+    act: Option<std.os.LinuxSigaction>,
+) -> Option<std.os.LinuxSigaction> {
+    match act {
+        .Some(want) => {
+            if !bionic { return .Some(want) }
+            let mask: [u64; 16] = [0; 16]
+            mask[0] = want.handler
+            mask[1] = want.mask[0]
+            mask[2] = want.restorer
+            .Some(std.os.LinuxSigaction {
+                handler: want.flags.to_u32().to_u64(),
+                mask,
+                flags: 0,
+                pad: 0,
+                restorer: 0,
+            })
+        }
+        .None => .None,
+    }
+}
+
+/// Signal-safe Linux/Bionic `sigaction` decode exclusive to `term_exit/abi.blood`.
+@inline
+@overflow(wrap)
+priv fn te_linux_sigaction_decode(
+    bionic: bool,
+    raw: std.os.LinuxSigaction,
+) -> std.os.LinuxSigaction {
+    if !bionic { return raw }
+    let mask: [u64; 16] = [0; 16]
+    mask[0] = raw.mask[1]
+    std.os.LinuxSigaction {
+        handler: raw.mask[0],
+        mask,
+        flags: (raw.handler & 0xffff_ffff).to_u32().to_i32(),
+        pad: 0,
+        restorer: raw.mask[2],
+    }
+}
+
+/// Async-signal-safe Linux `sigaction(2)` over `TermExitSigSys`.
+///
+/// Calls only `@intrinsic`s, `TermExitSigSys.linux_sigaction`, shared constants, and its own
+/// `te_linux_sigaction_*` helpers (zero `provide` blocks, zero closures, zero `root_at` edges,
+/// and zero `priv fn` calls into `std/rt/linux_sigaction.blood`): `step_cone_ids` is
+/// context-insensitive and `emit_direct_leaf_prefilter` rejects counted helpers outright, so
+/// sharing even `@inline` helpers with `linux_sigaction_errno` would pull this signal-handler
+/// path into `StepCount.Shared` TLS step checks whenever any `@budget` caller reaches
+/// `linux_sigaction_errno`.
+/// Returns `-1` on failure (with `errno` set on Linux, or without setting `errno` on non-Linux).
+@overflow(wrap)
+priv fn linux_sigaction_signal_safe(
+    signo: i32,
+    act: Option<std.os.LinuxSigaction>,
+    mut old: std.os.LinuxSigaction,
+) -> i32 needs { TermExitSigSys } {
+    if !std.os.linux() { return -1 }
+    let slot = rt_root_addr<RtRoot>() + ROOT_LINUX_SIGACTION_ABI
+    let tag = std.rt.atomic_load_at<u32>(slot, .Acquire)
+    if tag == LINUX_SA_ABI_UNKNOWN {
+        let probe = te_linux_sigaction_probe_buf()
+        if TermExitSigSys.linux_sigaction(std.sys.SIGKILL, .None, mut probe) != 0 { return -1 }
+        tag = te_linux_sigaction_abi_tag(probe)
+        let _ = std.rt.atomic_cas_at<u32>(slot, LINUX_SA_ABI_UNKNOWN, tag, .AcqRel, .Acquire)
+    }
+    let bionic = tag == LINUX_SA_ABI_BIONIC
+    let native = te_linux_sigaction_encode(bionic, act)
+    if TermExitSigSys.linux_sigaction(signo, native, mut old) != 0 { return -1 }
+    old = te_linux_sigaction_decode(bionic, old)
+    0
+}
+
+@inline
+@overflow(wrap)
+priv fn te_sigaction_set(signo: i32, handler: u64, flags: i32, mask: std.sys.SigSet) -> i32 needs { TermExitSigSys } {
+    if std.os.target_os() == 0u8 {
+        let act: std.os.LinuxSigaction = std.os.LinuxSigaction {
+            handler,
+            mask: mask.words,
+            flags,
+            pad: 0i32,
+            restorer: 0u64,
+        }
+        let dummy: std.os.LinuxSigaction = te_empty_linux_sa()
+        linux_sigaction_signal_safe(signo, .Some(act), mut dummy)
+    } else if std.os.target_os() == 1u8 {
+        let act: std.os.DarwinSigaction = std.os.DarwinSigaction {
+            handler,
+            mask: (mask.words[0] & 0xFFFF_FFFFu64).to_u32(),
+            flags,
+        }
+        let dummy: std.os.DarwinSigaction = te_empty_darwin_sa()
+        TermExitSigSys.darwin_sigaction(signo, Option.Some(act), mut dummy)
+    } else {
+        -1i32
+    }
+}
+
+/// Queries the current disposition of `signo`, returning `(ok, handler, flags)`.
+@inline
+@overflow(wrap)
+priv fn te_sigaction_query(signo: i32) -> (bool, u64, i32) needs { TermExitSigSys } {
+    if std.os.target_os() == 0u8 {
+        let old: std.os.LinuxSigaction = te_empty_linux_sa()
+        if linux_sigaction_signal_safe(signo, .None, mut old) == 0 {
+            (true, old.handler, old.flags)
+        } else {
+            (false, 0u64, 0i32)
+        }
+    } else if std.os.target_os() == 1u8 {
+        let old: std.os.DarwinSigaction = te_empty_darwin_sa()
+        if TermExitSigSys.darwin_sigaction(signo, Option<std.os.DarwinSigaction>.None, mut old) == 0i32 {
+            (true, old.handler, old.flags)
+        } else {
+            (false, 0u64, 0i32)
+        }
+    } else {
+        (false, 0u64, 0i32)
+    }
+}
+
+/// Queries `signo` and saves its full raw `struct sigaction` into `dst_addr`. Returns
+/// `(ok, handler, flags)`. Called only outside signal context (`te_scope`).
+@overflow(wrap)
+priv fn te_sigaction_save(signo: i32, dst_addr: u64) -> (bool, u64, i32) needs { TermExitSigSys } {
+    if std.os.target_os() == 0u8 {
+        let old: std.os.LinuxSigaction = te_empty_linux_sa()
+        if linux_sigaction_signal_safe(signo, .None, mut old) != 0 {
+            return (false, 0u64, 0i32)
+        }
+        rt_store_u64(dst_addr, 0u64, old.handler)
+        for i: u64 in 0u64..16u64 {
+            rt_store_u64(dst_addr, 8u64 + (i * 8u64), old.mask[i])
+        }
+        std.rt.atomic_store_at<u32>(dst_addr + 136u64, old.flags.to_u32(), std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u32>(dst_addr + 140u64, old.pad.to_u32(), std.sync.Ordering.Relaxed)
+        rt_store_u64(dst_addr, 144u64, old.restorer)
+        (true, old.handler, old.flags)
+    } else if std.os.target_os() == 1u8 {
+        let old: std.os.DarwinSigaction = te_empty_darwin_sa()
+        if TermExitSigSys.darwin_sigaction(signo, Option<std.os.DarwinSigaction>.None, mut old) != 0i32 {
+            return (false, 0u64, 0i32)
+        }
+        rt_store_u64(dst_addr, 0u64, old.handler)
+        std.rt.atomic_store_at<u32>(dst_addr + 8u64, old.mask, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u32>(dst_addr + 12u64, old.flags.to_u32(), std.sync.Ordering.Relaxed)
+        (true, old.handler, old.flags)
+    } else {
+        (false, 0u64, 0i32)
+    }
+}
+
+/// Installs a previously saved raw `struct sigaction` from `src_addr`. Called only outside
+/// signal context (`te_unscope`).
+@overflow(wrap)
+priv fn te_sigaction_restore(signo: i32, src_addr: u64) -> i32 needs { TermExitSigSys } {
+    if std.os.target_os() == 0u8 {
+        let mask: [u64; 16] = [0u64; 16]
+        for i: u64 in 0u64..16u64 {
+            mask[i] = rt_load_u64(src_addr, 8u64 + (i * 8u64))
+        }
+        let act: std.os.LinuxSigaction = std.os.LinuxSigaction {
+            handler: rt_load_u64(src_addr, 0u64),
+            mask,
+            flags: std.rt.atomic_load_at<u32>(src_addr + 136u64, std.sync.Ordering.Relaxed).to_i32(),
+            pad: std.rt.atomic_load_at<u32>(src_addr + 140u64, std.sync.Ordering.Relaxed).to_i32(),
+            restorer: rt_load_u64(src_addr, 144u64),
+        }
+        let dummy: std.os.LinuxSigaction = te_empty_linux_sa()
+        linux_sigaction_signal_safe(signo, .Some(act), mut dummy)
+    } else if std.os.target_os() == 1u8 {
+        let act: std.os.DarwinSigaction = std.os.DarwinSigaction {
+            handler: rt_load_u64(src_addr, 0u64),
+            mask: std.rt.atomic_load_at<u32>(src_addr + 8u64, std.sync.Ordering.Relaxed),
+            flags: std.rt.atomic_load_at<u32>(src_addr + 12u64, std.sync.Ordering.Relaxed).to_i32(),
+        }
+        let dummy: std.os.DarwinSigaction = te_empty_darwin_sa()
+        TermExitSigSys.darwin_sigaction(signo, Option.Some(act), mut dummy)
+    } else {
+        -1i32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn te_zero_termios() -> std.sys.TtyMode {
+    std.sys.TtyMode { words: [0u64; 9] }
+}
+
+@inline
+@overflow(wrap)
+priv fn te_load_termios(base: u64, off: u64) -> std.sys.TtyMode {
+    std.sys.TtyMode {
+        words: [
+            rt_load_u64(base, off),
+            rt_load_u64(base, off + 8u64),
+            rt_load_u64(base, off + 16u64),
+            rt_load_u64(base, off + 24u64),
+            rt_load_u64(base, off + 32u64),
+            rt_load_u64(base, off + 40u64),
+            rt_load_u64(base, off + 48u64),
+            rt_load_u64(base, off + 56u64),
+            rt_load_u64(base, off + 64u64),
+        ],
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn te_store_termios(base: u64, off: u64, m: std.sys.TtyMode) {
+    rt_store_u64(base, off, m.words[0])
+    rt_store_u64(base, off + 8u64, m.words[1])
+    rt_store_u64(base, off + 16u64, m.words[2])
+    rt_store_u64(base, off + 24u64, m.words[3])
+    rt_store_u64(base, off + 32u64, m.words[4])
+    rt_store_u64(base, off + 40u64, m.words[5])
+    rt_store_u64(base, off + 48u64, m.words[6])
+    rt_store_u64(base, off + 56u64, m.words[7])
+    rt_store_u64(base, off + 64u64, m.words[8])
+}
+
+@inline
+@overflow(wrap)
+priv fn te_copy_termios(dst: u64, doff: u64, src: u64, soff: u64) {
+    rt_store_u64(dst, doff, rt_load_u64(src, soff))
+    rt_store_u64(dst, doff + 8u64, rt_load_u64(src, soff + 8u64))
+    rt_store_u64(dst, doff + 16u64, rt_load_u64(src, soff + 16u64))
+    rt_store_u64(dst, doff + 24u64, rt_load_u64(src, soff + 24u64))
+    rt_store_u64(dst, doff + 32u64, rt_load_u64(src, soff + 32u64))
+    rt_store_u64(dst, doff + 40u64, rt_load_u64(src, soff + 40u64))
+    rt_store_u64(dst, doff + 48u64, rt_load_u64(src, soff + 48u64))
+    rt_store_u64(dst, doff + 56u64, rt_load_u64(src, soff + 56u64))
+    rt_store_u64(dst, doff + 64u64, rt_load_u64(src, soff + 64u64))
+}
+
+/// Async-signal-safe structural equality on POSIX `termios` fields (skipping struct padding and
+/// masking kernel-managed `PENDIN`) so a partial `tcsetattr(TCSANOW)` is rejected. Callers
+/// zero-initialize `a` and `b` via [[te_zero_termios]] before `tcgetattr`.
+@overflow(wrap)
+priv fn te_termios_eq(a: std.sys.TtyMode, b: std.sys.TtyMode) -> bool needs { TermExitSigSys } {
+    if std.os.target_os() == 0u8 {
+        // Linux (x86_64 and aarch64): iflag@0 (u32), oflag@4 (u32), cflag@8 (u32), lflag@12 (u32),
+        // c_line@16 (u8, ignored), c_cc@17..49 (32 bytes = NCCS), pad@49..52 (ignored),
+        // c_ispeed@52 (u32), c_ospeed@56 (u32). Compare speed fields directly (offsets pinned in
+        // std/os/sys_abi_tests.blood) instead of calling cfgetispeed/cfgetospeed, whose default
+        // glibc symbol version moved to GLIBC_2.42; older glibc/musl speeds live in c_cflag above.
+        let lmask: u64 = 0xFFFF_FFFFu64 & (TE_LINUX_PENDIN ^ 0xFFFF_FFFFu64)
+        if a.words[0] != b.words[0] { return false }
+        if (a.words[1] & 0xFFFF_FFFFu64) != (b.words[1] & 0xFFFF_FFFFu64) { return false }
+        if ((a.words[1] >> 32u64) & lmask) != ((b.words[1] >> 32u64) & lmask) { return false }
+        if (a.words[2] >> 8u64) != (b.words[2] >> 8u64) { return false }
+        if a.words[3] != b.words[3] { return false }
+        if a.words[4] != b.words[4] { return false }
+        if a.words[5] != b.words[5] { return false }
+        if (a.words[6] & 0xFF) != (b.words[6] & 0xFF) { return false }
+        if (a.words[6] >> 32) != (b.words[6] >> 32) { return false }
+        (a.words[7] & 0xFFFF_FFFF) == (b.words[7] & 0xFFFF_FFFF)
+    } else if std.os.target_os() == 1u8 {
+        // Darwin (arm64 and x86_64): iflag@0, oflag@8, cflag@16, lflag@24 (all u64),
+        // c_cc@32..52 (20 bytes = NCCS).
+        let lmask: u64 = TE_DARWIN_PENDIN ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        if a.words[0] != b.words[0] { return false }
+        if a.words[1] != b.words[1] { return false }
+        if a.words[2] != b.words[2] { return false }
+        if (a.words[3] & lmask) != (b.words[3] & lmask) { return false }
+        if TermExitSigSys.darwin_cfgetispeed(a) != TermExitSigSys.darwin_cfgetispeed(b) { return false }
+        if TermExitSigSys.darwin_cfgetospeed(a) != TermExitSigSys.darwin_cfgetospeed(b) { return false }
+        if a.words[4] != b.words[4] { return false }
+        if a.words[5] != b.words[5] { return false }
+        (a.words[6] & 0xFFFF_FFFFu64) == (b.words[6] & 0xFFFF_FFFFu64)
+    } else {
+        false
+    }
+}
+
+/// Drains a thread-directed `SIGPIPE` raised while `SIGPIPE` was blocked on this thread.
+/// Mirrors `th_drain_sigpipe` in `std/rt/term_exit/host.blood` (Linux non-blocking `sigtimedwait` on
+/// `EPIPE` or short write; Darwin `sigwait` strictly on `EPIPE` with `SIGPIPE` pending).
+@overflow(wrap)
+priv fn te_drain_sigpipe(set: std.sys.SigSet, had: bool, saw_epipe: bool, saw_short: bool) needs { TermExitSigSys, TermExitAuxSys } {
+    if had || std.os.target_os() >= 2u8 { return }
+    if std.os.target_os() == 0u8 {
+        if saw_epipe || saw_short {
+            let zero: std.os.Timespec = std.os.Timespec { sec: 0i64, nsec: 0i64 }
+            loop {
+                let rc: i32 = TermExitAuxSys.sigtimedwait(set, 0u64, zero)
+                if rc >= 0i32 || te_get_errno() != std.os.EINTR { break () }
+            }
+        }
+    } else if std.os.target_os() == 1u8 {
+        let pending: std.sys.SigSet = te_sigset_empty()
+        if saw_epipe && TermExitSigSys.sigpending(mut pending) == 0i32 && te_sigset_has(pending, std.os.SIGPIPE) {
+            let sig: i32 = 0i32
+            let _ = TermExitAuxSys.sigwait(set, mut sig)
+        }
+    }
+}

@@ -1,0 +1,483 @@
+namespace blood.query;
+
+/// The producer and its readers share these packed facet payloads. A header or a
+/// template need not already have a concrete linkable unit.
+pub enum AccessUnit {
+    Solved(BodyMemberSealed)
+    /// A proven, projection-free value body. Its concrete plan needs Fields.
+    Value(ValueBody)
+}
+
+// Use a one-byte discriminant without a second encoding of the body.
+impl bind.Pack for AccessUnit {
+    fn pack(x: Self, mut out: buf<u8>) {
+        bind.Pack.pack(x is .Value, mut out)
+        match x {
+            .Solved(member) => bind.Pack.pack(member, mut out)
+            .Value(body) => bind.Pack.pack(body, mut out)
+        }
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> AccessUnit fails { std.Malformed } {
+        if bind.Pack.unpack<bool>(bytes, mut r)? { .Value(bind.Pack.unpack<ValueBody>(bytes, mut r)?) }
+        else { .Solved(bind.Pack.unpack<BodyMemberSealed>(bytes, mut r)?) }
+    }
+}
+
+@derive(bind.Pack)
+pub struct ValueBody {
+    lin: blood.ingest.Lineage
+    def_hash: blood.Hash
+    cfg: blood.cfg.Cfg
+    slot_lineages: Vec<Option<blood.ingest.Lineage>>
+    slot_hashes: Vec<blood.Hash>
+}
+
+@derive(bind.Pack)
+pub struct ContractEffects {
+    needs: Vec<blood.SlotPath>
+    fails_row: Vec<blood.SlotPath>
+    from_row: Vec<blood.SigFromRow>
+    // Canonical header + requires expressions only. Never the body or presentation.
+    preconditions: Vec<u8> = []
+    // A service's `default L` layer (body-only ref, kept out of `.Signature` so changing it wakes
+    // only entry checks/instances and adds no iface SCC edge). `.None` for all other definitions.
+    default_layer: Option<blood_core.DefId> = .None
+}
+
+@derive(Eq, bind.Pack)
+pub struct LinkRequest {
+    roots: RootSpec
+    target: str
+    /// A library link's ordered `@export` roots: the answer names them, so the link key differs
+    /// from a program link over the same anchor member and order survives into the close.
+    exports: Vec<blood.ingest.Lineage> = []
+    /// The `--state-type` member this link publishes an ABI for, when a build asks.
+    state: Option<blood_core.DefId> = Option<blood_core.DefId>.None
+}
+
+@derive(bind.Pack)
+pub struct LinkInputs {
+    request: LinkRequest
+    units: Vec<DevRow>
+    graph: Vec<ClosedNodeEntry>
+    cones: Vec<TestConeSpec>
+    cases: Vec<TestCasePlanRow> = []
+    /// Runtime-reachable unit ids for `Subject.Group` test cohorts, so subset slicing retains
+    /// transitive runtime helpers even when also reached by an excluded sibling test.
+    runtime: Vec<blood.link.UnitId> = []
+    /// `@export`/`@c_fn` unit ids rooted directly for native C callers (`CloseTarget.native_callbacks`),
+    /// seeded as live roots by target-dead pruning even when no Blood instruction names them.
+    pub native_roots: Vec<blood.link.UnitId> = []
+    /// Native-callback-reachable unit ids for `Subject.Group` test cohorts, so subset slicing
+    /// retains C-only callbacks and their transitive helpers alongside `runtime`.
+    pub native_units: Vec<blood.link.UnitId> = []
+    /// Scalar-ABI property-test runtime helpers (`RT_PROP_HELPERS`) resolved lazily from
+    /// trusted `std` when a test link contains at least one taped test (empty otherwise).
+    pub prop_runtime: Vec<RuntimeRoot> = []
+    /// Transitive unit ids owned exclusively by `prop_runtime` for `Subject.Group` test cohorts,
+    /// retained only when a sliced subset includes a taped test.
+    pub prop_runtime_units: Vec<blood.link.UnitId> = []
+}
+
+/// Lightweight resolved metadata for one test in a cohort `.TestManifest` facet.
+/// Decoded without opening `.LinkInputs` so `--list` and cached verdict hits stay O(N).
+@derive(Eq, bind.Pack)
+pub struct TestManifestRow {
+    test_def: blood.ingest.Lineage
+    cone: TestConeSpec
+    plan: TestCasePlan
+    process: bool
+    /// 0 when no `@budget(max_steps)` unit affects this test's exact singleton step cone;
+    /// otherwise a distinct non-zero group id per distinct singleton `step_cone_ids` digest.
+    counted_group: u32 = 0u32
+}
+
+/// Eager facet emitted alongside lazy `.LinkInputs` by cohort `stage_link` on `Subject.Group`.
+/// `rows` are strictly sorted by `lineage_before`, matching the canonical roster parameter.
+@derive(Eq, bind.Pack)
+pub struct TestManifest {
+    target: str
+    /// `true` when `.LinkInputs` covers every row in `rows`; `false` when counted tests were
+    /// split out of `.LinkInputs` to preserve its unique-`DevKey` invariant.
+    all_in_link: bool = true
+    rows: Vec<TestManifestRow>
+}
+
+/// Stateless adapter. The scheduler owns I/O, admission and retries, never a stage.
+@derive(Copy)
+pub struct QueryStage<R> {}
+
+impl<R: blood_core.Reads + FrontReads> blood_core.Stage<R> for QueryStage<R> {
+    fn produce(stage: Self, mut ctx: R, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        if product.phase is .Contract | .Check | .Access | .Instance && FrontReads.joint(mut ctx) { return [] }
+        match product.phase {
+            .Expand => stage_expand(mut ctx, product)?
+            .Emit | .Behavior => stage_deriver(mut ctx, product)?
+            .Members => stage_members(mut ctx, product)?
+            .Contract => front_run_sig(mut ctx, product)?
+            .Check => front_run_types(mut ctx, product)?
+            .Access => body_run_waves(mut ctx, product)?
+            .Bake => stage_bake(mut ctx, product)?
+            .Instance => stage_inst(mut ctx, product)?
+            .Unit | .CountedUnit => stage_unit(mut ctx, product)?
+            .Link => stage_link(mut ctx, product)?
+            .Test => stage_test(mut ctx, product)?
+            .Verify => fail blood_core.ReadFault.Inconsistent
+        }
+    }
+}
+
+/// Per-product lookup tables built once on first cohort slice for a validated `.LinkInputs`.
+/// Safe to cache because `.LinkInputs` is immutable per `Product` inside a `QuerySession`.
+priv struct CohortLinkIndex {
+    priv idx_by_lin: Map<blood.ingest.Lineage, u64>
+    priv by_node: Map<CloseNode, u64>
+}
+
+/// Fence and selection state preserved when a `QuerySession` releases its query heap.
+@derive(Copy)
+priv enum ReleaseFence {
+    Live { pending_empty: bool, selection_complete: bool }
+    Invalid
+}
+
+/// Compact live-fence and ledger state retained after `QuerySession.release_for_emit`
+/// drops the bulky query heap ahead of native emission.
+priv struct ReleasedSession {
+    priv cursor_stamp: CacheStamp
+    priv cache_pin: CacheStamp
+    priv fence: ReleaseFence
+    priv ledger: QueryStats
+}
+
+/// A result is pinned to one evaluation, including when a WhenClean edit was refused.
+pub struct QuerySession {
+    result: QueryResult
+    priv reader: PinnedQuery
+    priv selected: Set<blood_core.Product>
+    priv cohort_index: Map<blood_core.Product, CohortLinkIndex> = Map.new()
+    priv retain_evidence: bool = false
+    priv released: Option<ReleasedSession> = .None
+    priv saved_evidence: Option<Result<(ReplayObservation, u64, ReplayBindings), QueryFault>> = .None
+    priv cache_dir: str = ""
+    priv index_kind: IndexKind = .BranchGreen
+    priv close_cache_writable: bool = false
+    priv closed_full: Map<blood_core.Product, ClosedBundle> = Map.new()
+    priv closed_batch: Map<(blood_core.Product, blood_core.ContentDigest), ClosedBundle> = Map.new()
+}
+
+pub fn QuerySession.open(
+    dir: str,
+    backing: blood.store_v2.StdBacking = blood.store_v2.StdBacking.empty(),
+) -> blood.store_v2.Session
+needs { std.sys.Fs } fails { blood.store_v2.DiskFault, std.sys.IoError } {
+    blood.store_v2.recover_tip(dir, backing)?
+}
+
+priv fn query_check_policy(owner: blood.store_v2.Session, request: QueryRequest) -> (Publication, bool) fails { QueryFault } {
+    let before = owner.owner()
+    let pin = CacheStamp.of(owner)
+    // A selection can memoize answers at the accepted view. Only a
+    // workspace proof can advance the durable owner to a new view.
+    if request.index is .Selection {
+        if !(request.scope is .Roots) || before.scope != blood.store_v2.branch_scope(IMAGE_WRITER, IMAGE_BRANCH) { fail QueryFault.Invalid }
+    }
+    let publication: Publication = if request.index is .Selection || workspace_roots(request.scope) || before == pin.fence { .WhenClean } else { .ReadOnly }
+    let seed_parent = publication is .ReadOnly && request.index is .BranchGreen && request.scope is .Roots &&
+        request.borrow_dir is .Some(_) && !request.collect_dependencies
+    (publication, seed_parent)
+}
+
+pub fn QuerySession.check(move owner: blood.store_v2.Session, request: QueryRequest) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+    QuerySession.check_with_commit(move owner, request) { _ => .None }?
+}
+
+/// Like `QuerySession.check`, invoking `on_commit` with [[CommitStep]] around a clean `.WhenClean`
+/// commit (including when the head is already at `pin` or no cache install follows). Skipped on
+/// non-clean and `.ReadOnly` runs; `.After` is skipped if the `k2/HEAD` commit fails.
+pub fn QuerySession.check_with_commit(
+    move owner: blood.store_v2.Session,
+    request: QueryRequest,
+    on_commit: CommitStep -> Option<std.sys.FileId>,
+) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+    let (publication, seed_parent) = query_check_policy(owner, request)?
+    let reused = false
+    query_evaluate_in(move owner, request, publication, seed_parent, .None, mut reused, on_commit)?
+}
+
+/// Like `QuerySession.check`, reusing a matching retained cache from `state` when its live seal
+/// and packs on disk are still current and recording a cache hit or miss on `state.stats()`.
+pub fn QuerySession.check_resident(mut state: ResidentState, move owner: blood.store_v2.Session, request: QueryRequest) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+    QuerySession.check_resident_with_commit(mut state, move owner, request) { _ => .None }?
+}
+
+/// Like `QuerySession.check_resident`, with `on_commit` as in [[QuerySession.check_with_commit]].
+pub fn QuerySession.check_resident_with_commit(
+    mut state: ResidentState,
+    move owner: blood.store_v2.Session,
+    request: QueryRequest,
+    on_commit: CommitStep -> Option<std.sys.FileId>,
+) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+    let (publication, seed_parent) = query_check_policy(owner, request)?
+    let can_write = !(publication is .ReadOnly) || seed_parent
+    let resident: Option<ResidentCache> = if query_request_reads_cache(request) && resident_state_matches_store(state, owner.dir()) && (can_write || (query_can_replay(owner, request, publication) && resident_state_has_cache(state, request.cache_dir, request.index))) {
+        resident_state_take_cache(mut state, request.cache_dir, request.index)
+    } else { .None }
+    let reused = false
+    let cs = try {
+        query_evaluate_in(
+            move owner, request, publication, seed_parent, move resident, mut reused, on_commit,
+        )?
+    } catch {
+        fault => {
+            resident_state_record_cache_outcome(mut state, false)
+            fail fault
+        }
+    }
+    resident_state_record_cache_outcome(mut state, reused)
+    cs
+}
+
+/// Like `QuerySession.inspect`, reusing a matching retained cache from `state` for a read-only
+/// evaluation without advancing K2 or writing any cache file. Leaves `cache_dir` empty on the
+/// returned `QuerySession` to match `QuerySession.inspect` (`closed(root)` skips `close-cache`).
+pub fn QuerySession.inspect_resident(mut state: ResidentState, move owner: blood.store_v2.Session, request: QueryRequest) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+    // Read-only inspect cannot rewrite shared `Main`/`Spare` pack directories and cannot replay a
+    // staged workspace delta, so only take the retained entry when it can replay and matches kind.
+    let resident: Option<ResidentCache> = if query_request_reads_cache(request) && query_can_replay(owner, request, .ReadOnly) && resident_state_matches_store(state, owner.dir()) && resident_state_has_cache(state, request.cache_dir, request.index) {
+        resident_state_take_cache(mut state, request.cache_dir, request.index)
+    } else { .None }
+    let reused = false
+    let cs = try {
+        query_evaluate_in(
+            move owner, request, .ReadOnly, false, move resident, mut reused,
+        ) { _ => .None }?
+    } catch {
+        fault => {
+            resident_state_record_cache_outcome(mut state, false)
+            fail fault
+        }
+    }
+    cs.cache_dir = ""
+    resident_state_record_cache_outcome(mut state, reused)
+    cs
+}
+
+/// Returns `cs`'s underlying K2 `Session` (only when `view().fence() == owner()`; diverged
+/// sessions are dropped rather than rolled back via `checkout`) and, when cleanly reusable, its
+/// validated `Cache` (with OS pack mappings unmapped while idle) to `state`. The store key is
+/// derived from `Session.dir()`. A no-op (leaving stats unchanged) after `release_for_emit` or
+/// `PinnedQuery.release_heap`.
+pub fn QuerySession.into_resident(move cs: QuerySession, mut state: ResidentState) {
+    if cs.released is .Some(_) {
+        let dead = move cs
+        dead.close()
+        return
+    }
+    let QuerySession { reader, .. } = move cs
+    let (owner_opt, cache_opt) = pinned_query_into_resident(move reader)
+    let .Some(owner) = move owner_opt else {
+        close_resident_opt(move cache_opt)
+        return
+    }
+    let _ = ResidentState.put_session(mut state, move owner)
+    match move cache_opt {
+        .Some(entry) => {
+            if !resident_state_put_cache(mut state, move entry) {
+                resident_state_record_cache_discarded(mut state)
+            }
+        }
+        .None => resident_state_record_cache_discarded(mut state)
+    }
+}
+
+/// One evaluation under `publication`, refused when the owner moved under it.
+priv fn query_evaluate(move owner: blood.store_v2.Session, request: QueryRequest, publication: Publication) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+    let reused = false
+    query_evaluate_in(move owner, request, publication, false, .None, mut reused) { _ => .None }?
+}
+
+priv fn query_evaluate_in(
+    move owner: blood.store_v2.Session,
+    request: QueryRequest,
+    publication: Publication,
+    allow_seed_parent: bool,
+    move resident: Option<ResidentCache>,
+    mut reused: bool,
+    on_commit: CommitStep -> Option<std.sys.FileId>,
+) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+    let before = owner.owner()
+    let pin = CacheStamp.of(owner)
+    let req_cache_dir = request.cache_dir.clone()
+    let req_index_kind = request.index
+    let stage = QueryStage<WaveRecorder> {}
+    let Evaluation { result, reader } = run_query_resident(
+        move owner, stage, request, publication, allow_seed_parent, move resident, mut reused,
+        on_commit,
+    )?
+    let expected = match publication {
+        .ReadOnly => before
+        .WhenClean => if result.issues.len() == 0 { pin.fence } else { before }
+    }
+    if result.evaluated != pin || result.owner != expected || pin.snapshot.id() != pin.fence.head {
+        reader.close()
+        fail QueryFault.Source(.Superseded)
+    }
+    let selected = Set.new<blood_core.Product>()
+    match request.scope {
+        .Workspace(products) | .Roots(products) => for p in products { let _ = selected.insert(p) }
+        .Default(_) => ()
+    }
+    let cache_dir = if reader.cache.mode is .Incremental && req_cache_dir != "" { req_cache_dir } else { "" }
+    let close_cache_writable =
+        owns_writable_local_seal(reader, publication, result, cache_dir) &&
+        reader.cache.stats.install_fault is .None && reader.cache.dirty.len() == 0
+    let cs = QuerySession {
+        result, reader, selected, cache_dir, index_kind: req_index_kind, close_cache_writable,
+    }
+    if cs.result.issues.len() != 0 { enrich_undeclared_dot_issues(mut cs) }
+    cs
+}
+
+pub fn QuerySession.is_clean(cs: QuerySession) -> bool { cs.result.issues.len() == 0 }
+
+/// Releases all active read-only pack mappings held by `cs`'s cache.
+pub fn QuerySession.close(mut cs: QuerySession) { cs.reader.close() }
+
+/// Opts `cs` into capturing compact replay evidence before `release_for_emit` drops the heap.
+pub fn QuerySession.retain_evidence_on_release(mut cs: QuerySession) {
+    cs.retain_evidence = true
+}
+
+/// Minimum resident set size (256 MiB) still held after `release_heap` before
+/// `QuerySession.release_for_emit` asks the allocator to return freed pages to the OS. Small
+/// builds stay well below this and either reuse freed pages in-process under LLVM or exit
+/// shortly after, avoiding ~9–19 ms of `malloc_trim(0)` teardown on every incremental compile,
+/// while large builds and self-builds continue trimming unchanged (and `emit_trim_before_compile`
+/// still trims before spawning many external `clang` children).
+pub const RELEASE_TRIM_MIN_RSS: u64 = 256 * 1024 * 1024
+
+/// Whether `rss` is at least [[RELEASE_TRIM_MIN_RSS]]; returns `true` when RSS is unknown (`.None`).
+pub fn release_should_trim(rss: Option<u64>) -> bool {
+    match rss {
+        .Some(bytes) => bytes >= RELEASE_TRIM_MIN_RSS
+        .None => true
+    }
+}
+
+priv fn finalize_release(mut cs: QuerySession, fence: ReleaseFence, move evidence: Option<Result<(ReplayObservation, u64, ReplayBindings), QueryFault>>) {
+    let rel = ReleasedSession {
+        cursor_stamp: CacheStamp.of(cs.reader.owner)
+        cache_pin: cs.reader.cache.pin
+        fence
+        ledger: cs.ledger()
+    }
+    cs.reader.release_heap()
+    cs.selected = Set.new()
+    cs.cohort_index = Map.new()
+    cs.closed_full = Map.new()
+    cs.closed_batch = Map.new()
+    cs.saved_evidence = move evidence
+    cs.released = .Some(move rel)
+}
+
+/// Drops the bulky query heap (owner store pages, cache tables/maps, wave state, and decoded
+/// links) while retaining compact live-fence, ledger, and optional replay-evidence state needed
+/// after native emission. Idempotent.
+pub fn QuerySession.release_for_emit(mut cs: QuerySession) needs { std.sys.Fs } {
+    if cs.released is .Some(_) { return }
+    let evidence: Option<Result<(ReplayObservation, u64, ReplayBindings), QueryFault>> = if cs.retain_evidence {
+        let ev: Result<(ReplayObservation, u64, ReplayBindings), QueryFault> = try cs.replay_evidence()
+        .Some(move ev)
+    } else { .None }
+    let fence = ReleaseFence.Live {
+        pending_empty: cs.reader.wave.pending.len() == 0
+        selection_complete: (cs.reader.scope is .Roots) && !(cs.reader.wave.gap is .Some) && !cs.selected.is_empty()
+    }
+    finalize_release(mut cs, fence, move evidence)
+    if release_should_trim(std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
+}
+
+/// The packed `.Generated` answer of `product` from this evaluation, never a reprint.
+pub fn QuerySession.generated(mut cs: QuerySession, product: blood_core.Product) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if cs.released is .Some(_) { return .None }
+    let .Some(rows) = cs.reader.wave.computed.get_view(product) else { return .None }
+    for row in rows.view_of() {
+        if row.facet is .Generated {
+            if row.answer is .Ready(bytes) { return .Some(bytes.clone()) }
+        }
+    }
+    .None
+}
+
+/// The evaluation's counters plus what the session read after it: a report that replays
+/// evidence counts those cache pages, blobs and K2 pages too.
+pub fn QuerySession.ledger(cs: QuerySession) -> QueryStats {
+    if cs.released is .Some(rel) { return rel.ledger }
+    let live = cs.reader.cache.stats
+    let s = cs.result.stats
+    s.pages = live.pages
+    s.work = live.work.with_reads(cs.reader.owner.reads())
+    s
+}
+
+@derive(Eq, std.Hash, bind.Pack, Copy)
+pub struct DevKey { id: blood_core.DefId, specialization: Option<blood_core.ContentDigest> = .None }
+/// A LinkInputs row locates a separately addressed, already verified unit.
+/// `name` is the source-owning definition's `DefName` (matching `key.id`'s binding for ordinary
+/// units, and naming the declaring trait for inherited derived defaults whose CFG lives in the
+/// trait). Only the planner consumes the private DevInput facets.
+@derive(bind.Pack)
+pub struct DevRow {
+    id: blood.link.UnitId, key: DevKey, name: blood_core.DefName, owner: str, memo: blood.Hash
+    stamp: blood.Hash, signature: blood.Hash, process: bool, counted: bool
+    pub step_impure: bool
+}
+/// Native emission can read a clean selection without accepting the checkout.
+/// Both the private cursor and its durable base must still match, including
+/// generation. Check again after the last read to catch a concurrent publish.
+priv fn live_fence(s: QuerySession) needs { std.sys.Fs } fails { QueryFault } {
+    let pending_empty = match s.released {
+        .Some(rel) => match rel.fence {
+            .Live { pending_empty, .. } => pending_empty
+            .Invalid => false
+        }
+        .None => s.reader.wave.pending.len() == 0
+    }
+    if !s.is_clean() || !pending_empty { fail QueryFault.Unsettled }
+    let live = try { s.reader.owner.current_on_disk()? } catch {
+        std.sys.IoError { kind, path } => fail map_io_fault(std.sys.IoError { kind, path })
+        fault => fail map_disk_fault(fault)
+    }
+    if !live || s.reader.owner.owner() != s.result.owner {
+        fail QueryFault.Source(.Superseded)
+    }
+    let (cursor_stamp, cache_pin) = match s.released {
+        .Some(rel) => (rel.cursor_stamp, rel.cache_pin)
+        .None => (CacheStamp.of(s.reader.owner), s.reader.cache.pin)
+    }
+    let pin = s.result.evaluated
+    if cursor_stamp != pin || cache_pin != pin { fail QueryFault.Source(.Superseded) }
+}
+
+/// A product can be recorded only after all requested roots settled under
+/// the same reader, including the last host read.
+pub fn QuerySession.complete_selection(cs: QuerySession) -> bool needs { std.sys.Fs } {
+    if cs.released is .Some(rel) {
+        let selection_complete = match rel.fence {
+            .Live { selection_complete, .. } => selection_complete
+            .Invalid => false
+        }
+        if !selection_complete { return false }
+        return (try live_fence(cs)).ok() is .Some
+    }
+    if !(cs.reader.scope is .Roots) || cs.reader.wave.gap is .Some || cs.selected.is_empty() { return false }
+    (try live_fence(cs)).ok() is .Some
+}
+
+/// Bounded unpack for link and cohort manifest facets, matching sibling query pack readers.
+priv fn unpack_link_frame_within<T: bind.Pack>(bytes: [u8], limit: u64) -> T fails { QueryFault } {
+    try { blood_core.unpacked_within<T>(bytes, limit)? } catch {
+        std.Malformed { at } => fail QueryFault.LinkFrame { size: bytes.len(), at }
+    }
+}

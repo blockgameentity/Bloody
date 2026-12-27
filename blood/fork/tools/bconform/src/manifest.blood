@@ -1,0 +1,332 @@
+/// Process manifests: reading `manifests/*.json` into `Manifest`, validating them, and writing one
+/// back with `--update`'s recorded expectations (two-space JSON, every other byte as it was read).
+namespace bconform;
+
+/// The member `key` of object `v`, the last one when it repeats, `None` when absent.
+pub fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch { NotFound { .. } => .None }
+}
+
+/// `v`'s string, `None` for any other value.
+pub fn as_text(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+/// `v` as an unsigned integer, `None` for anything else.
+pub fn as_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_u64(value.text)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// `v`'s strings when it is a list of them.
+pub fn as_texts(v: std.json.Value) -> Option<Vec<str>> {
+    let .List { items } = v else { return .None }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        out.push(as_text(items.get(i).clone()) ?? return .None)
+    }
+    .Some(out)
+}
+
+/// `v`'s members as string pairs, in order; a non-string member value fails `what`.
+pub fn as_pairs(v: std.json.Value, what: str) -> Vec<Pair> fails { Fatal } {
+    let .Object { keys, values } = v else { fail Fatal { msg: "$what must be an object" } }
+    let out: Vec<Pair> = []
+    for i in 0..keys.len() {
+        let value: str = as_text(values.get(i).clone()) ?? fail Fatal { msg: "$what.${keys.get(i)} must be a string" }
+        out.push(Pair { key: keys.get(i).clone(), value })
+    }
+    out
+}
+
+/// A scalar a manifest expectation holds: a number, a string or null.
+pub fn scalar_of(v: std.json.Value) -> Scalar {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Number { value } => try { .Int { value: std.num.parse_i64(value.text)? } } catch {
+            std.Malformed { .. } => .Text { value: value.text.clone() },
+            std.Overflow { .. } => .Text { value: value.text.clone() },
+        },
+        .Str { value } => .Text { value: value.clone() },
+        _ => .Missing,
+    }
+}
+
+/// A case's `stdin` object.
+priv fn stdin_of(v: std.json.Value) -> StdinSpec fails { Fatal } {
+    let kind: str = as_text(member(v, "kind") ?? .Null) ?? ""
+    if kind == "null" { return .Null }
+    if kind == "text" { return .Text { text: as_text(member(v, "text") ?? .Null) ?? "" } }
+    if kind == "generated" {
+        let random: bool = (member(v, "random") ?? .Null) == .Bool { value: true }
+        return .Generated {
+            chunk: as_text(member(v, "chunk") ?? .Null) ?? "",
+            chunks: as_u64(member(v, "chunks") ?? .Null) ?? 0,
+            random,
+        }
+    }
+    fail Fatal { msg: "unknown stdin kind ${json_string(kind)}" }
+}
+
+/// One `cases` element as a `CaseEntry`. `observe` and a fixed `expect` keep unknown names out
+/// but mark the entry, so validation can name it; an `expect` string other than `record` or
+/// `counterpart`, or a non-string/non-object `expect`, fails.
+priv fn entry_of(v: std.json.Value, index: u64, mut bad_observe: bool) -> CaseEntry fails { Fatal } {
+    let expect: Expect = match member(v, "expect") {
+        .None => .Counterpart,
+        .Some(expect_v) => match expect_v {
+            .Str { value } => {
+                if value != "record" && value != "counterpart" { fail Fatal { msg: "unknown expect mode ${json_string(value)}" } }
+                if value == "record" { .Record } else { .Counterpart }
+            },
+            .Object { keys, values } => {
+                let fixed: Vec<Expected> = []
+                for i in 0..keys.len() {
+                    match observable_named(keys.get(i)) {
+                        .Some(key) => fixed.push(Expected { key, value: scalar_of(values.get(i).clone()) }),
+                        .None => bad_observe = true,
+                    }
+                }
+                .Fixed { values: fixed }
+            },
+            _ => fail Fatal { msg: "expect must be a string or an object" },
+        },
+    }
+    let observe: Option<Vec<Observable>> = match member(v, "observe") {
+        .Some(list) => match as_texts(list) {
+            .None => {
+                bad_observe = true
+                .Some([])
+            },
+            .Some(names) => {
+                let keys: Vec<Observable> = []
+                for n in names {
+                    match observable_named(n) {
+                        .Some(k) => keys.push(k),
+                        .None => bad_observe = true,
+                    }
+                }
+                if keys.len() == 0 { bad_observe = true }
+                .Some(keys)
+            },
+        },
+        .None => .None,
+    }
+    let setup: Setup = match member(v, "setup") {
+        .None => .None,
+        .Some(sv) => match sv {
+            .Str { value } => if value == "file-tree" {
+                .FileTree
+            } else if value == "unicode-file" {
+                .UnicodeFile
+            } else {
+                fail Fatal { msg: "unknown setup ${json_string(value)}" }
+            },
+            _ => fail Fatal { msg: "setup must be a string" },
+        },
+    }
+    let trim: bool = match member(v, "normalizeStdout") {
+        .None => false,
+        .Some(nv) => match nv {
+            .Str { value } => if value == "trim" {
+                true
+            } else {
+                fail Fatal { msg: "unknown normalizeStdout ${json_string(value)}" }
+            },
+            _ => fail Fatal { msg: "normalizeStdout must be a string" },
+        },
+    }
+    let require_nonzero: Option<bool> = match member(v, "requireNonZero") {
+        .None => .None,
+        .Some(b) => match b {
+            .Bool { value } => .Some(value),
+            _ => fail Fatal { msg: "requireNonZero must be a boolean" },
+        },
+    }
+    let stdin: Option<StdinSpec> = match member(v, "stdin") {
+        .Some(s) => .Some(stdin_of(s)?),
+        .None => .None,
+    }
+    let env: Vec<Pair> = match member(v, "env") {
+        .Some(e) => as_pairs(e, "env")?,
+        .None => [],
+    }
+    CaseEntry {
+        index,
+        id: as_text(member(v, "id") ?? .Null),
+        kind: as_text(member(v, "use") ?? .Null) ?? "",
+        counterpart: as_text(member(v, "counterpart") ?? .Null) ?? "",
+        expect,
+        args: as_texts(member(v, "args") ?? .Null),
+        counterpart_args: as_texts(member(v, "counterpartArgs") ?? .Null),
+        env,
+        stdin,
+        trim,
+        note: as_text(member(v, "note") ?? .Null),
+        setup,
+        close_after: as_u64(member(v, "closeAfterBytes") ?? .Null),
+        interrupt_after: as_u64(member(v, "interruptAfterBytes") ?? .Null),
+        observe,
+        max_ms: as_u64(member(v, "maxMs") ?? .Null),
+        skip: as_text(member(v, "skip") ?? .Null),
+        require_nonzero,
+    }
+}
+
+/// `<id or use>@<counterpart>`: a case's full id.
+pub fn case_id(e: CaseEntry) -> str {
+    let base: str = match e.id {
+        .Some(id) => id.clone(),
+        .None => e.kind.clone(),
+    }
+    "$base@${e.counterpart}"
+}
+
+/// Parses and validates the manifest JSON `text`: the manifest and the document it came from.
+pub fn read_manifest(text: [u8]) -> (Manifest, std.json.Value) fails { Fatal } {
+    let doc: std.json.Value = try { std.json.decode_value_bytes(text, std.json.MAX_DEPTH)? } catch {
+        std.json.Bad { at, expected, .. } => fail Fatal { msg: "manifest is not valid JSON at byte $at (expected $expected)" },
+    }
+    let tool: str = as_text(member(doc, "tool") ?? .Null) ?? ""
+    let counterparts_v: Option<std.json.Value> = member(doc, "counterparts")
+    let cases_v: std.json.Value = member(doc, "cases") ?? .Null
+    let cases_ok: bool = cases_v is .List { .. }
+    if tool.len() == 0 || counterparts_v is .None || !cases_ok {
+        fail Fatal { msg: "manifest requires tool, counterparts, and cases" }
+    }
+    let counterparts: Vec<Pair> = as_pairs(counterparts_v ?? .Null, "counterparts")?
+    let divergences: Vec<Pair> = match member(doc, "divergences") {
+        .Some(d) => as_pairs(d, "divergences")?,
+        .None => [],
+    }
+    let cases: Vec<CaseEntry> = []
+    let bad: Vec<bool> = []
+    let .List { items } = cases_v else { fail Fatal { msg: "manifest requires tool, counterparts, and cases" } }
+    for i in 0..items.len() {
+        let bad_observe: bool = false
+        cases.push(entry_of(items.get(i).clone(), i, mut bad_observe)?)
+        bad.push(bad_observe)
+    }
+    let m: Manifest = Manifest { tool, counterparts, divergences, cases }
+    validate(m, bad)?
+    (m, doc)
+}
+
+/// The checks a manifest must pass before it runs: unique case ids, a reason on every divergence
+/// and skip, divergences naming real cases, known counterparts and observables, and no empty or
+/// non-scalar expectation. `bad_observe[i]` marks a case whose `observe` or `expect` named an unknown observable.
+pub fn validate(m: Manifest, bad_observe: Vec<bool>) fails { Fatal } {
+    let tool: str = m.tool.clone()
+    let ids: Vec<str> = []
+    for e in m.cases {
+        let id: str = case_id(e)
+        if ids.contains(id) { fail Fatal { msg: "$tool: duplicate case id" } }
+        ids.push(id)
+    }
+    for d in m.divergences {
+        if d.value.trim().len() == 0 { fail Fatal { msg: "$tool: divergence ${d.key} has an empty reason" } }
+        if !ids.contains(d.key) { fail Fatal { msg: "$tool: divergence ${d.key} does not name a case" } }
+    }
+    for i in 0..m.cases.len() {
+        let e: CaseEntry = m.cases[i].clone()
+        let id: str = case_id(e)
+        if pair_value(m.counterparts, e.counterpart) is .None { fail Fatal { msg: "$tool: unknown counterpart ${e.counterpart}" } }
+        if e.skip is .Some(s) && s.trim().len() == 0 { fail Fatal { msg: "$tool: $id has an empty skip reason" } }
+        if i < bad_observe.len() && bad_observe[i] { fail Fatal { msg: "$tool: $id has an invalid observable" } }
+        if e.expect is .Fixed { values } {
+            if values.len() == 0 { fail Fatal { msg: "$tool: $id has an empty expectation" } }
+            for x in values {
+                if x.value == .Missing { fail Fatal { msg: "$tool: $id has a non-scalar expectation for ${x.key.key()}" } }
+            }
+        }
+    }
+}
+
+/// A recorded expectation `--update` writes into case `index`.
+pub struct Recorded {
+    index: u64
+    values: Vec<Expected>
+}
+
+/// Appends `values` as a JSON object to `out`, leaving out `Missing` ones.
+pub fn write_expected(mut out: std.bytes.Bytes, values: Vec<Expected>) {
+    out.push_byte('{')
+    let first: bool = true
+    for e in values {
+        if e.value == .Missing { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, e.key.key())
+        out.push_byte(':')
+        out.push_str(e.value.json())
+    }
+    out.push_byte('}')
+}
+
+/// Appends `v` to `out` as compact JSON. At `depth` 0 a `cases` member's elements take the
+/// `expect` each `records` entry names.
+priv fn write_value(mut out: std.bytes.Bytes, v: std.json.Value, records: Vec<Recorded>, depth: u64, case_index: Option<u64>) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => out.push_str(value.text),
+        .Str { value } => std.json.push_str(mut out, value),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                let index: Option<u64> = if depth == 1 { .Some(i) } else { .None }
+                write_value(mut out, items.get(i).clone(), records, depth + 1, index)
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, keys.get(i))
+                out.push_byte(':')
+                let replaced: Option<Vec<Expected>> = if depth == 2 && keys.get(i) == "expect" && case_index is .Some(ci) {
+                    for r in records {
+                        if r.index == ci { break .Some(r.values.clone()) }
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                match replaced {
+                    .Some(vals) => write_expected(mut out, vals),
+                    .None => {
+                        let next: u64 = if depth == 0 && keys.get(i) == "cases" { 1 } else { depth + 9 }
+                        write_value(mut out, values.get(i).clone(), records, next, .None)
+                    },
+                }
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// The manifest document `doc` with `records` applied, as two-space JSON and a final newline.
+pub fn manifest_text(doc: std.json.Value, records: Vec<Recorded>) -> str fails { Fatal } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_value(mut out, doc, records, 0, .None)
+    pretty(std.text.from_utf8_lossy(out))?
+}
+
+/// Compact JSON `raw` as two-space JSON with a final newline, the layout `JSON.stringify(x, null, 2)` writes.
+pub fn pretty(raw: str) -> str fails { Fatal } {
+    let text: str = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => fail Fatal { msg: "internal error: invalid report JSON" } }
+    text.push("\n")
+    text
+}

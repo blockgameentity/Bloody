@@ -1,0 +1,935 @@
+/// Wire protocol, endpoint naming, `.alive`/`.spawn.lock` coordination, environment allowlist,
+/// and deadline-bounded `[u32 LE <= 16 MiB][bind.Pack]` framing for `blood daemon`.
+///
+/// Reuses `blood.dev` (`encode`, `decode`, `private_worker_dir`, `ensure_private_dir`,
+/// `worker_uid`, `unlink_if_inode`, `parse_worker_idle_ms`, `clamp_i32_ms`, `deadline_after_ms`).
+/// Every POSIX-only helper guards directly on
+/// `std.os.target_os() > 1u8` so per-function `prune_target_blocks` keeps Windows/Wasm builds
+/// free of foreign-call gaps.
+///
+/// All items stay `priv` inside `namespace blood.drive` (visible to `daemon/server.blood`,
+/// `daemon/client.blood`, `daemon/daemon_tests.blood`, and PR-2b's CLI wiring) with zero
+/// cross-package exports.
+namespace blood.drive;
+
+/// Current RPC schema version carried on every `DaemonRequest`. Bump whenever the
+/// `bind.Pack` layout of `DaemonRequest`, `DaemonReply`, or `blood.diag.HumanDoc` changes.
+priv const DAEMON_SCHEMA_VERSION: u32 = 6
+
+/// Maximum encoded payload length for a single daemon RPC frame (16 MiB, matching `bind.Pack`).
+priv const DAEMON_MAX_FRAME_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Chunk bound for pipe/stdio writes so a `POLLOUT`-ready pipe write fits within OS `PIPE_BUF`
+/// (`4096` on Linux, `512` on Darwin).
+priv const DAEMON_PIPE_CHUNK_BYTES: u64 = if std.os.linux() { 4096u64 } else { 512u64 }
+
+/// Maximum wait for `.spawn.lock` during socket retirement (prevents a `SIGSTOP`ped client from
+/// wedging daemon exit indefinitely).
+priv const DAEMON_RETIRE_LOCK_MS: u64 = 2_000u64
+
+/// Chunk bound for nonblocking socket writes (4 MiB).
+priv const DAEMON_SOCK_CHUNK_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+/// Hidden CLI flag dispatched by `compiler/drive/cli.blood` (PR-2b) before opening any store.
+priv const DAEMON_INTERNAL_FLAG: str = "--internal-daemon"
+
+/// Default daemon idle timeout (5 minutes); `0` selects one-shot mode (exit after one client).
+priv const DAEMON_DEFAULT_IDLE_MS: i32 = 300_000i32
+
+/// Maximum wait for a newly spawned daemon to signal readiness (or accept a connection).
+priv const DAEMON_READY_TIMEOUT_MS: u64 = 5_000u64
+
+/// Per-connection request header read timeout on the daemon side.
+priv const DAEMON_REQ_READ_MS: i32 = 5_000i32
+
+/// Maximum body read timeout after receiving the 4-byte length prefix.
+priv const DAEMON_BODY_READ_MS: i32 = 30_000i32
+
+/// Server-side reply write deadline so a stalled/suspended client cannot wedge the daemon.
+priv const DAEMON_REPLY_SEND_MS: i32 = 5_000i32
+
+/// Default client roundtrip timeout (30 minutes; long builds stay alive while idle crashes abort).
+priv const DAEMON_REPLY_TIMEOUT_MS: i32 = 1_800_000i32
+
+/// Default query-cache byte cap before RSS pressure halving (reuses `blood.query`).
+priv const DAEMON_DEFAULT_CACHE_CAP_BYTES: u64 = blood.query.DEFAULT_QUERY_CACHE_BYTES
+
+/// Floor for RSS-pressure cache-cap halving (16 MiB).
+priv const DAEMON_MIN_CACHE_CAP_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Default daemon RSS ceiling when `BLOOD_DAEMON_MAX_MB` is unset (1024 MiB).
+priv const DAEMON_DEFAULT_MAX_RSS_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+
+/// Fixed child descriptor numbers passed to `blood.dev.spawn_isolated_worker`.
+priv const DAEMON_LISTENER_FD: i32 = 3i32
+priv const DAEMON_ALIVE_FD: i32 = 4i32
+priv const DAEMON_READY_FD: i32 = 5i32
+priv const DAEMON_FIRST_FREE_FD: i32 = 6i32
+
+/// Single byte written on `DAEMON_READY_FD` once the detached daemon is ready to accept clients.
+priv const DAEMON_READY_BYTE: u8 = 82u8 // 'R'
+
+/// POSIX `F_DUPFD_CLOEXEC` (`1030` on Linux, `67` on Darwin).
+priv const DAEMON_F_DUPFD_CLOEXEC: i32 = if std.os.linux() { 1030i32 } else { 67i32 }
+
+/// Maximum number of `listen(2)` backlog connections queued for the daemon socket.
+priv const DAEMON_LISTEN_BACKLOG: i32 = 64i32
+
+/// POSIX `stat` mode masks (directory type + `0700` owner-only permissions).
+priv const DAEMON_MODE_TYPE_MASK: u16 = 0xf000u16
+priv const DAEMON_MODE_DIR: u16 = 0x4000u16
+priv const DAEMON_MODE_SOCK: u16 = 0xc000u16
+priv const DAEMON_MODE_PERM_MASK: u16 = 0x0fffu16
+priv const DAEMON_MODE_0700: u16 = 0x01c0u16
+
+/// Non-`BLOOD_*` host variables whose values affect compilation, linking, caching, git fetches, or
+/// output rendering and are folded into `env_digest` (in addition to any `GIT_*` variable).
+/// `BLOOD_*` routing and validation live in [[ENV_KNOB_SPECS]] (`compiler/drive/env_knobs.blood`).
+priv const DAEMON_HASHED_HOST_ENV: [str; 43] = [
+    "ANDROID_HOME",
+    "ANDROID_NDK_HOME",
+    "ANDROID_NDK_ROOT",
+    "ANDROID_SDK_ROOT",
+    "CLANG_NO_DEFAULT_CONFIG",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "COLORTERM",
+    "COMPILER_PATH",
+    "CPATH",
+    "CPLUS_INCLUDE_PATH",
+    "C_INCLUDE_PATH",
+    "DEVELOPER_DIR",
+    "FORCE_COLOR",
+    "GCC_EXEC_PREFIX",
+    "HOME",
+    "INCLUDE",
+    "IPHONEOS_DEPLOYMENT_TARGET",
+    "LD_RUN_PATH",
+    "LIBRARY_PATH",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "NDK_HOME",
+    "NO_COLOR",
+    "OBJCPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
+    "PATH",
+    "SDKROOT",
+    "SOURCE_DATE_EPOCH",
+    "SSH_ASKPASS",
+    "TEMP",
+    "TERM",
+    "TMP",
+    "TMPDIR",
+    "TOOLCHAINS",
+    "TVOS_DEPLOYMENT_TARGET",
+    "TZ",
+    "WATCHOS_DEPLOYMENT_TARGET",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+    "XROS_DEPLOYMENT_TARGET",
+    "ZERO_AR_DATE",
+]
+
+/// ELF dynamic-loader override variables that cause `daemon_env_digest` to fail closed (`.Err`)
+/// (in addition to any `DYLD_*` variable on Darwin) so instrumented or custom-loader invocations
+/// never share or spawn a persistent daemon.
+priv const DAEMON_DENIED_LOADER_ENV: [str; 4] = [
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "LD_ORIGIN_PATH",
+    "LD_PRELOAD",
+]
+
+/// Versioned request envelope sent from a client to `blood daemon`.
+@derive(Eq, bind.Pack)
+priv struct DaemonRequest {
+    priv schema_version: u32 = DAEMON_SCHEMA_VERSION
+    priv kind: DaemonReqKind
+}
+
+/// RPC operations supported by `blood daemon`.
+@derive(Eq, bind.Pack)
+priv enum DaemonReqKind {
+    /// Run a parsed `check` or `build` invocation with the client's absolute `cwd` and resolved
+    /// `root` (never `--frozen`). `format`: `0 = Tty`, `1 = Compact`, `2 = Json`.
+    /// `db_explicit` is `true` when `default_db` originated from `BLOOD_DB` (`cli.blood:435`).
+    Run {
+        cwd: str
+        root: str
+        default_db: str
+        db_explicit: bool
+        format: u8
+        args: Vec<str>
+    }
+    /// Query live daemon counters and resident-state stats.
+    Status
+    /// Request graceful shutdown (socket retired and server closed before replying).
+    Stop
+}
+
+/// Snapshot returned by `DaemonReqKind.Status`.
+@derive(Copy, Eq, bind.Pack)
+priv struct DaemonStatus {
+    priv pid: u32
+    priv uptime_ms: u64
+    priv requests: u64
+    priv slot_count: u64
+    priv rss_bytes: u64
+    priv session_hits: u64
+    priv session_misses: u64
+    priv cache_hits: u64
+    priv cache_misses: u64
+    priv cache_retained: u64
+    priv cache_discarded: u64
+    priv cache_evicted: u64
+}
+
+/// Reply envelope returned by `blood daemon`.
+@derive(Eq, bind.Pack)
+priv enum DaemonReply {
+    Ran {
+        code: u8
+        text: str
+        to_stdout: bool
+        warnings: Vec<str>
+        doc: Option<blood.diag.HumanDoc> = .None
+        compact_text: Option<str> = .None
+    }
+    Status {
+        status: DaemonStatus
+    }
+    Stopped
+    Error {
+        message: str
+    }
+}
+
+/// Outcome of reading a single `[u32 LE][payload]` frame from a descriptor.
+priv enum DaemonFrame {
+    Data { bytes: Vec<u8> }
+    Eof
+    TimedOut
+    Failed { reason: str }
+}
+
+priv fn daemon_format_to_u8(fmt: blood.diag.RenderFormat) -> u8 {
+    match fmt {
+        .Tty => 0u8
+        .Compact => 1u8
+        .Json => 2u8
+    }
+}
+
+priv fn daemon_format_from_u8(raw: u8) -> Option<blood.diag.RenderFormat> {
+    if raw == 0u8 { .Some(.Tty) }
+    else if raw == 1u8 { .Some(.Compact) }
+    else if raw == 2u8 { .Some(.Json) }
+    else { .None }
+}
+
+priv fn daemon_in_slice(list: [str], key: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == key { return true }
+    }
+    false
+}
+
+priv const DAEMON_CONTROL_ENV: [str; 3] = ["BLOOD_DAEMON", "BLOOD_DAEMON_IDLE_MS", "BLOOD_DAEMON_MAX_MB"]
+
+priv fn daemon_is_control_env(key: str) -> bool {
+    daemon_in_slice(DAEMON_CONTROL_ENV, key)
+}
+
+priv fn daemon_split_env(entry: str) -> Option<(str, str)> {
+    let raw = std.bytes.of_str(entry)
+    let eq: Option<u64> = for i in 0u64..raw.len() {
+        if raw[i] == 61u8 { break .Some(i) } // '='
+    } else { .None }
+    let .Some(idx) = eq else { return .None }
+    .Some((entry[0u64..idx].clone(), entry[(idx + 1u64)..entry.len()].clone()))
+}
+
+/// First-wins lookup matching POSIX `getenv(3)` and `std.sys.Env.Snapshot`.
+priv fn daemon_env_lookup(entries: [str], want: str) -> Option<str> {
+    for i in 0u64..entries.len() {
+        if daemon_split_env(entries[i]) is .Some((k, v)) && k == want {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn daemon_is_truthy_env(val: str) -> bool {
+    let t = std.text.trim(val)
+    t != "" && t != "0" && !std.text.eq_ignore_ascii_case(t, "false")
+}
+
+/// Filters `BLOOD_DAEMON`, `BLOOD_DAEMON_IDLE_MS`, and `BLOOD_DAEMON_MAX_MB` out of the spawned
+/// daemon's inherited environment so a nested child `blood` invocation can never reconnect back to
+/// the same single-threaded daemon and deadlock.
+priv fn daemon_filter_child_env(move entries: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in move entries {
+        if daemon_split_env(entry) is .Some((k, _)) && daemon_is_control_env(k) {
+            continue
+        }
+        out.push(move entry)
+    }
+    out
+}
+
+/// Reason `daemon_env_digest` declined an environment for daemon routing. Values are never
+/// stored here: only variable names, so credential-bearing values cannot leak into messages.
+@derive(Eq, std.Show)
+priv enum DaemonEnvReject {
+    DisallowedLoader(str)
+    UnknownBloodVar(str)
+    RelativePath { name: str }
+    InvalidCachePath { name: str }
+    InvalidDevBackend
+}
+
+/// Renders a `DaemonEnvReject` reason without echoing any environment-variable value.
+priv fn daemon_env_reject_reason(reason: DaemonEnvReject) -> str {
+    match reason {
+        .DisallowedLoader(name) => "disallowed loader variable ${name}"
+        .UnknownBloodVar(name) => "unknown BLOOD_* variable ${name}"
+        .RelativePath { name } => "relative ${name} path"
+        .InvalidCachePath { name } => "invalid ${name} path (${blood.host.INVALID_CACHE_PATH_REASON})"
+        .InvalidDevBackend => "invalid BLOOD_DEV_BACKEND value"
+    }
+}
+
+/// Computes a deterministic 64-hex BLAKE3 digest over the allowlisted `BLOOD_*`, `GIT_*`, and host
+/// toolchain variables in `entries` using first-wins semantics (matching POSIX `getenv(3)` and
+/// `std.sys.Env.Snapshot`).
+///
+/// Fails closed (returns `.Err` with a typed `DaemonEnvReject` reason, formatted by
+/// [[daemon_env_reject_reason]] for `blood daemon` subcommands; [[daemon_eligible]] falls back
+/// in-process on `.Err`) on:
+/// - any `BLOOD_*` key classified as `DaemonBloodEnv.Bypass` by [[daemon_blood_env]] (including
+///   `BLOOD_RT_*` and unknown `BLOOD_*` variables),
+/// - any `DYLD_*` variable or dynamic-loader override in `DAEMON_DENIED_LOADER_ENV`,
+/// - a non-empty `.HashCacheDir` value (`BLOOD_CACHE_DIR`, `BLOOD_PKG_CACHE`) rejected by
+///   `blood.host.cache_override_dir` (relative, dot segments, control bytes, or padding),
+/// - a relative `.HashTrimAbsPath` (`BLOOD_GIT`, `BLOOD_DEV_PROVISION`, `BLOOD_LIBLLVM`,
+///   `BLOOD_LLVM_DLL`, `BLOOD_LLVM_BIN`, `BLOOD_MUSL_SYSROOT`, non-macOS Apple SDK overrides),
+///   `.HashDisableOrAbsPath` (`BLOOD_STD_STORE`, `BLOOD_OBJ_CACHE`: non-empty trimmed, not
+///   `env_value_disabled`, not starting with `"/"`), or `.HashRepoOrAbsPath`
+///   (`BLOOD_PKG_OFFICIAL_REPO`: non-empty raw, no `"://"`, not starting with `"/"`),
+/// - an unknown `BLOOD_DEV_BACKEND` value rejected by `blood.emit.dev_backend_of`, so the CLI runs
+///   in-process and reports the unknown-backend warning on the caller's stderr instead of the
+///   daemon's `/dev/null`.
+///
+/// `.Control` (`BLOOD_DAEMON*`) and `.Unhashed` (`BLOOD_TOOLCHAIN{,_ACTIVE,_AUTO}`,
+/// `BLOOD_SESSION`) keys are accepted without being hashed so management commands and
+/// toolchain-dispatched invocations match the same socket for the same executable.
+priv fn daemon_env_digest(entries: [str]) -> Result<str, DaemonEnvReject> {
+    let kept: Map<str, str> = Map.new()
+    for i in 0u64..entries.len() {
+        let .Some((k, v)) = daemon_split_env(entries[i]) else { continue }
+        if k.starts_with("DYLD_") || daemon_in_slice(DAEMON_DENIED_LOADER_ENV, k) {
+            return .Err(.DisallowedLoader(k))
+        }
+        if k.starts_with("BLOOD_") {
+            let policy = daemon_blood_env(k)
+            match policy {
+                .Bypass => return .Err(.UnknownBloodVar(k))
+                .Control | .Unhashed => continue
+                .Hash | .HashCacheDir | .HashTrimAbsPath
+                | .HashDisableOrAbsPath | .HashRepoOrAbsPath | .HashDevBackend => ()
+            }
+            if !kept.contains(k) {
+                match policy {
+                    .HashCacheDir => {
+                        if v != "" && blood.host.cache_override_dir(.Posix, v) is .None {
+                            return .Err(.InvalidCachePath { name: k })
+                        }
+                    }
+                    .HashTrimAbsPath => {
+                        let t = std.text.trim(v)
+                        if t != "" && !t.starts_with("/") {
+                            return .Err(.RelativePath { name: k })
+                        }
+                    }
+                    .HashDisableOrAbsPath => {
+                        let t = std.text.trim(v)
+                        if t != "" && !blood.drive_core.env_value_disabled(t) && !t.starts_with("/") {
+                            return .Err(.RelativePath { name: k })
+                        }
+                    }
+                    .HashRepoOrAbsPath => {
+                        if v != "" && !v.contains("://") && !v.starts_with("/") {
+                            return .Err(.RelativePath { name: k })
+                        }
+                    }
+                    .HashDevBackend => {
+                        if blood.emit.dev_backend_of(v) is .None {
+                            return .Err(.InvalidDevBackend)
+                        }
+                    }
+                    .Hash | .Control | .Unhashed | .Bypass => ()
+                }
+                kept.insert(k, v)
+            }
+        } else if k.starts_with("GIT_") || daemon_in_slice(DAEMON_HASHED_HOST_ENV, k) {
+            if !kept.contains(k) {
+                kept.insert(k, v)
+            }
+        }
+    }
+    let names: Vec<str> = [k.clone() for k in kept.keys_view()]
+    names.sort()
+    let hasher = std.hash.Blake3.derive_key("blood.daemon.env.v1")
+    let buf: Vec<u8> = []
+    bind.Pack.pack(names.len(), mut buf.items)
+    for i in 0u64..names.len() {
+        let name = names[i]
+        let val = kept.get_cloned(name) ?? ""
+        bind.Pack.pack(name, mut buf.items)
+        bind.Pack.pack(val, mut buf.items)
+    }
+    hasher.update(buf.view_of())
+    .Ok(std.enc.hex_32(hasher.finish()))
+}
+
+/// Whether `BLOOD_DAEMON=1` is eligible to route `inv` under `env_entries`. Returns the
+/// corresponding `env_digest` when eligible, or `.None` to run in-process.
+priv fn daemon_eligible(inv: CliInvocation, env_entries: [str]) -> Option<str> {
+    if std.os.target_os() > 1u8 { return .None }
+    if (daemon_env_lookup(env_entries, "BLOOD_DAEMON") ?? "") != "1" { return .None }
+    if daemon_env_lookup(env_entries, "CI") is .Some(v) && daemon_is_truthy_env(v) { return .None }
+    if daemon_env_lookup(env_entries, "GITHUB_ACTIONS") is .Some(v) && daemon_is_truthy_env(v) { return .None }
+    if daemon_parse_idle_ms(daemon_env_lookup(env_entries, "BLOOD_DAEMON_IDLE_MS") ?? "") == 0i32 { return .None }
+    if inv.read_only_store { return .None }
+    if !(inv.profile is ProfileOutput.Off) { return .None }
+    if !(inv.cmd is .Check { .. } || inv.cmd is .Build { .. }) { return .None }
+    // Dev builds forward their warnings in the reply. Keep release, IR and
+    // PGO builds in-process for other stderr output such as PGO staleness.
+    if inv.cmd is .Build { dev: false, .. } || inv.cmd is .Build { emit_ir: true, .. } || inv.cmd is .Build { pgo: .Some(.Use { .. }), .. } { return .None }
+    daemon_env_digest(env_entries).ok()
+}
+
+/// Parses `BLOOD_DAEMON_IDLE_MS`: empty returns `DAEMON_DEFAULT_IDLE_MS` (5 min), `"0"` returns
+/// `0` (one-shot), and other values clamp to `[1, i32.MAX]` (invalid text falls back to default).
+priv fn daemon_parse_idle_ms(raw: str) -> i32 {
+    let t = std.text.trim(raw)
+    if t == "" { return DAEMON_DEFAULT_IDLE_MS }
+    if t == "0" { return 0i32 }
+    let parsed: Option<u64> = try std.text.parse_u64(t)
+    match parsed {
+        .Some(0u64) => 0i32
+        .Some(ms) => blood.dev.parse_worker_idle_ms("$ms")
+        .None => DAEMON_DEFAULT_IDLE_MS
+    }
+}
+
+/// Parses `BLOOD_DAEMON_MAX_MB` (in MiB) into bytes. Empty or invalid returns
+/// `DAEMON_DEFAULT_MAX_RSS_BYTES` (1024 MiB); `"0"` disables RSS-triggered eviction.
+priv fn daemon_parse_max_rss_bytes(raw: str) -> u64 {
+    let t = std.text.trim(raw)
+    if t == "" { return DAEMON_DEFAULT_MAX_RSS_BYTES }
+    let parsed: Option<u64> = try std.text.parse_u64(t)
+    match parsed {
+        .Some(0u64) => 0u64
+        .Some(mb) => {
+            let max_mb = std.u64.MAX / (1024u64 * 1024u64)
+            let clamped = if mb > max_mb { max_mb } else { mb }
+            clamped * 1024u64 * 1024u64
+        }
+        .None => DAEMON_DEFAULT_MAX_RSS_BYTES
+    }
+}
+
+/// Initial query-cache byte cap for RSS-pressure halving, seeded from `BLOOD_QUERY_CACHE_MB`
+/// (`0` keeps resident query caching disabled; unset or malformed uses the default cap).
+priv fn daemon_initial_cache_cap_bytes(raw: str) -> u64 {
+    blood.query.parse_query_cache_cap_mb(raw)
+}
+
+/// Computes the 32-hex daemon socket stem for `(uid, db, branch, exe_key, vintage, env_digest)`.
+priv fn daemon_endpoint_stem(
+    uid: u32,
+    db: str,
+    branch: str,
+    exe_key: str,
+    vintage: blood.Hash,
+    env_digest: str,
+) -> str {
+    let hasher = std.hash.Blake3.derive_key("blood.daemon.v1")
+    let buf: Vec<u8> = []
+    bind.Pack.pack(uid, mut buf.items)
+    bind.Pack.pack(db, mut buf.items)
+    bind.Pack.pack(branch, mut buf.items)
+    bind.Pack.pack(exe_key, mut buf.items)
+    bind.Pack.pack(blood.Hash.hex(vintage), mut buf.items)
+    bind.Pack.pack(env_digest, mut buf.items)
+    hasher.update(buf.view_of())
+    let hex = std.enc.hex_32(hasher.finish())
+    hex[0u64..32u64].clone()
+}
+
+/// True iff `stem` is strictly 32 lowercase ASCII hexadecimal characters (no slashes or `..`).
+priv fn daemon_is_hex_stem(stem: str) -> bool {
+    let raw = std.bytes.of_str(stem)
+    if raw.len() != 32u64 { return false }
+    for i in 0u64..32u64 {
+        let b = raw[i]
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Builds `"$dir/$stem"` and validates `UNIX_PATH_MAX` when `max_len > 0`.
+priv fn daemon_endpoint_in(
+    dir: str,
+    max_len: u64,
+    uid: u32,
+    db: str,
+    branch: str,
+    exe_key: str,
+    vintage: blood.Hash,
+    env_digest: str,
+) -> Option<str> {
+    if dir.len() == 0u64 || max_len == 0u64 { return .None }
+    let stem = daemon_endpoint_stem(uid, db, branch, exe_key, vintage, env_digest)
+    let path = "$dir/$stem"
+    if path.len() > max_len { return .None }
+    .Some(path)
+}
+
+/// True iff `dir` is an existing non-symlink directory owned by `uid` with exact mode `0700`.
+priv fn daemon_is_private_dir_owned(dir: str, uid: u32) -> bool needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 || dir.len() == 0u64 || !dir.starts_with("/") { return false }
+    let .Ok(st) = (try std.os.lstat(dir)) else { return false }
+    if std.sys.stat_uid(st) != uid { return false }
+    let mode = std.sys.stat_mode(st)
+    (mode & DAEMON_MODE_TYPE_MASK) == DAEMON_MODE_DIR && (mode & DAEMON_MODE_PERM_MASK) == DAEMON_MODE_0700
+}
+
+/// Resolves `raw` against the current working directory via `std.sys.Fs.resolve`, expanding
+/// symbolic links before folding `.` and `..` so `link/..` and `missing/..` cannot lexically
+/// collapse to an unrelated directory. Missing trailing components remain folded after their
+/// resolved prefix; empty paths, missing components before `..`, non-directory parents, and
+/// symlink cycles return `.None`.
+priv fn daemon_resolve_path(raw: str) -> Option<str> needs { std.sys.Fs } {
+    if raw.len() == 0u64 { return .None }
+    match (try std.sys.Fs.resolve(raw)) {
+        .Ok(resolved) => if resolved.len() == 0u64 { .None } else { .Some(resolved) }
+        .Err(_) => .None
+    }
+}
+
+/// The 24 lowercase hex digits identifying the `blood` executable `exe` by path, full file
+/// identity, size, and modification time so a rebuilt compiler never reaches a stale daemon.
+/// Follows symlinks and requires a regular file with a file identity.
+priv fn daemon_exe_key(exe: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(exe)) ?? return .None
+    if !(st.kind is .File) { return .None }
+    let fid = st.file_id() ?? return .None
+    let key = std.hash.Blake3.derive_key("blood.daemon.exe.v1")
+    let meta: Vec<u8> = []
+    bind.Pack.pack(exe, mut meta.items)
+    bind.Pack.pack(fid.dev, mut meta.items)
+    bind.Pack.pack(fid.low, mut meta.items)
+    bind.Pack.pack(fid.high, mut meta.items)
+    bind.Pack.pack(st.len, mut meta.items)
+    bind.Pack.pack("${st.modified}", mut meta.items)
+    key.update(meta.view_of())
+    let hex = std.enc.hex_32(key.finish())
+    .Some(hex[0..24].clone())
+}
+
+/// Resolves the private `0700` daemon runtime directory and endpoint path, preferring
+/// `$XDG_RUNTIME_DIR/bloodd` when both `$XDG_RUNTIME_DIR` and the `bloodd` leaf are owned by `uid`
+/// with mode `0700` and short enough for `UNIX_PATH_MAX`, falling back to
+/// `blood.dev.private_worker_dir("bloodd")` (`/tmp/bloodd-$uid`). `db` is canonicalized against
+/// the current working directory via `std.sys.Fs.resolve` (expanding symlinks before folding `..`)
+/// so distinct checkouts never collide on `.blood/...` and `symlink/..` or `missing/..` cannot
+/// collapse lexically to the wrong store.
+priv fn daemon_endpoint_resolve(
+    db: str,
+    branch: str,
+    exe: str,
+    env_digest: str,
+) -> Result<str, str> needs { std.os.Libc, std.sys.Fs } {
+    if std.os.target_os() > 1u8 { return .Err("blood daemon requires Linux or macOS") }
+    if db.len() == 0u64 { return .Err("daemon endpoint requires a non-empty db path") }
+    let .Some(abs_db) = daemon_resolve_path(db) else {
+        return .Err("cannot resolve db path '$db' for daemon endpoint")
+    }
+    let .Some(exe_key) = daemon_exe_key(exe) else {
+        return .Err("cannot compute daemon executable key")
+    }
+    let uid = blood.dev.worker_uid()
+    let vintage = blood.drive_core.store_vintage()
+    let xdg = std.text.trim(provide { std.sys.Env.Snapshot } { std.sys.Env.var("XDG_RUNTIME_DIR") } ?? "")
+    if daemon_is_private_dir_owned(xdg, uid) {
+        let cand_dir = "$xdg/bloodd"
+        if daemon_endpoint_in(cand_dir, std.os.UNIX_PATH_MAX, uid, abs_db, branch, exe_key, vintage, env_digest) is .Some(ep) {
+            if (try blood.dev.ensure_private_dir(cand_dir)).is_ok() {
+                return .Ok(ep)
+            }
+        }
+    }
+    let fallback_dir = match (try blood.dev.private_worker_dir("bloodd")) {
+        .Ok(d) => d
+        .Err(blood.dev.Fallback { reason }) => return .Err(reason)
+    }
+    match daemon_endpoint_in(fallback_dir, std.os.UNIX_PATH_MAX, uid, abs_db, branch, exe_key, vintage, env_digest) {
+        .Some(ep) => .Ok(ep)
+        .None => .Err("daemon socket path exceeds UNIX_PATH_MAX")
+    }
+}
+
+priv fn daemon_alive_path(endpoint: str) -> str { "$endpoint.alive" }
+priv fn daemon_spawn_lock_path(endpoint: str) -> str { "$endpoint.spawn.lock" }
+
+/// Locks `alive_file` exclusively without blocking, duplicates it with `FD_CLOEXEC` when backed by
+/// a native descriptor, and closes `alive_file`. Unlocks before closing only when duplication did
+/// not succeed so a returned descriptor keeps the shared open-file-description lock.
+priv fn daemon_lock_and_dup_alive(
+    move alive_file: std.os.Fd,
+) -> (Result<(), std.sys.IoError>, Option<Result<i32, std.os.Errno>>)
+    needs { std.os.Libc, std.sys.Fs }
+{
+    if std.os.target_os() > 1u8 {
+        std.sys.Fs.close(move alive_file) ?? ()
+        return (.Err(std.sys.io_of(std.os.ENOSYS, "")), .None)
+    }
+    let lock_res = try std.sys.Fs.lock(alive_file, .ExclusiveNonBlocking)
+    let dup_res: Option<Result<i32, std.os.Errno>> =
+        if lock_res.is_ok() && (std.sys.Fs.native_fd(alive_file) is .Some(_)) {
+            let raw = alive_file.borrow().raw_fd()
+            .Some(try std.os.Libc.fcntl(raw, DAEMON_F_DUPFD_CLOEXEC, DAEMON_FIRST_FREE_FD))
+        } else {
+            .None
+        }
+    if lock_res.is_ok() && !(dup_res is .Some(.Ok(_))) {
+        std.sys.Fs.lock(alive_file, .Unlock) ?? ()
+    }
+    std.sys.Fs.close(move alive_file) ?? ()
+    (move lock_res, dup_res)
+}
+
+/// True iff `$endpoint.alive` is currently unlocked. Callers must hold `LOCK_EX` on
+/// `$endpoint.spawn.lock` (and never unlink `.alive`).
+priv fn daemon_alive_unlocked(alive_path: str) -> bool needs { std.sys.Fs } {
+    if std.os.target_os() > 1u8 { return false }
+    let probe = std.sys.Fs.open(alive_path, .ReadWriteCreateNoFollow) ?? return false
+    let free = (try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)).is_ok()
+    if free { std.sys.Fs.lock(probe, .Unlock) ?? () }
+    std.sys.Fs.close(move probe) ?? ()
+    free
+}
+
+/// Probes whether a live daemon currently holds `LOCK_EX` on `$endpoint.alive`, preserving the
+/// `.spawn.lock` -> `.alive` lock order using nonblocking shared locks.
+priv fn daemon_is_alive(endpoint: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if std.os.target_os() > 1u8 { return false }
+    let lock_path = daemon_spawn_lock_path(endpoint)
+    let alive_path = daemon_alive_path(endpoint)
+    if (try std.os.lstat(lock_path)).is_err() && (try std.os.lstat(alive_path)).is_err() {
+        return false
+    }
+    let lock = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow) ?? return false
+    let held = match (try std.sys.Fs.lock(lock, .SharedNonBlocking)) {
+        .Ok(_) => {
+            let alive_held = if (try std.os.lstat(alive_path)).is_err() {
+                false
+            } else {
+                match (try std.sys.Fs.open(alive_path, .ReadWriteCreateNoFollow)) {
+                    .Ok(alive) => {
+                        let busy = match (try std.sys.Fs.lock(alive, .SharedNonBlocking)) {
+                            .Ok(_) => {
+                                std.sys.Fs.lock(alive, .Unlock) ?? ()
+                                false
+                            }
+                            .Err(e) => e.kind is .WouldBlock
+                        }
+                        std.sys.Fs.close(move alive) ?? ()
+                        busy
+                    }
+                    .Err(_) => false
+                }
+            }
+            std.sys.Fs.lock(lock, .Unlock) ?? ()
+            alive_held
+        }
+        .Err(e) => e.kind is .WouldBlock
+    }
+    std.sys.Fs.close(move lock) ?? ()
+    held
+}
+
+/// Atomically unlinks `endpoint` (iff its inode still equals `own_ino`) and closes `listener_fd`
+/// and `alive_fd` while holding `LOCK_EX` on `$endpoint.spawn.lock`. Never unlinks `.alive`.
+/// Returns `true` iff both descriptors were closed under the lock.
+priv fn daemon_unlink_and_close_locked(endpoint: str, own_ino: u64, listener_fd: i32, alive_fd: i32) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if std.os.target_os() > 1u8 { return false }
+    let lock = std.sys.Fs.open(daemon_spawn_lock_path(endpoint), .ReadWriteCreateNoFollow) ?? return false
+    let closed = false
+    let dl = blood.dev.deadline_after_ms(DAEMON_RETIRE_LOCK_MS)
+    if daemon_lock_exclusive_until(lock, dl) {
+        let _ = blood.dev.unlink_if_inode(endpoint, own_ino)
+        if listener_fd >= 0i32 { std.sys.close_raw(listener_fd) }
+        if alive_fd >= 0i32 { std.sys.close_raw(alive_fd) }
+        closed = true
+        std.sys.Fs.lock(lock, .Unlock) ?? ()
+    }
+    std.sys.Fs.close(move lock) ?? ()
+    closed
+}
+
+/// Polls `fd` for `events` (`POLLIN` or `POLLOUT`) once with timeout `0`, retrying `EINTR`.
+priv fn daemon_poll_now(fd: i32, events: i16) -> bool needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 || fd < 0i32 { return false }
+    let fds = std.os.poll_batch(fd, events)
+    loop {
+        fds.items[0u64].revents = 0i16
+        match (try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), 0i32)) {
+            .Ok(n) => return n > 0i32 && fds.items[0u64].revents != 0i16
+            .Err(e) => if e.code != std.os.EINTR { return false }
+        }
+    }
+}
+
+/// Polls `fd` for `events` until monotonic `deadline_ns` (retrying `EINTR`).
+priv fn daemon_poll_events_until(fd: i32, events: i16, deadline_ns: u64) -> bool needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 || fd < 0i32 { return false }
+    let fds = std.os.poll_batch(fd, events)
+    loop {
+        let now = std.rt.monotonic_ns()
+        if now >= deadline_ns { return false }
+        let rem = std.os.remaining_ms(deadline_ns, now)
+        if rem <= 0i32 { return false }
+        fds.items[0u64].revents = 0i16
+        match (try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), rem)) {
+            .Ok(n) => {
+                if n > 0i32 && fds.items[0u64].revents != 0i16 { return true }
+                if std.rt.monotonic_ns() >= deadline_ns { return false }
+            }
+            .Err(e) => if e.code != std.os.EINTR { return false }
+        }
+    }
+}
+
+/// Polls `fd` for `std.os.POLLIN`. A negative `timeout_ms` waits indefinitely (retrying `EINTR`);
+/// `0i32` issues a single nonblocking `poll(..., 0)` so buffered data is observed.
+priv fn daemon_poll_readable(fd: i32, timeout_ms: i32) -> bool needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 || fd < 0i32 { return false }
+    if timeout_ms == 0i32 { return daemon_poll_now(fd, std.os.POLLIN) }
+    if timeout_ms < 0i32 {
+        let fds = std.os.poll_batch(fd, std.os.POLLIN)
+        loop {
+            fds.items[0u64].revents = 0i16
+            match (try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), -1i32)) {
+                .Ok(n) => if n > 0i32 && fds.items[0u64].revents != 0i16 { return true }
+                .Err(e) => if e.code != std.os.EINTR { return false }
+            }
+        }
+    }
+    daemon_poll_events_until(fd, std.os.POLLIN, blood.dev.deadline_after_ms(timeout_ms.to_u64()))
+}
+
+priv fn daemon_write_loop(fd: i32, is_socket: bool, raw: [u8], deadline_ns: Option<u64>) -> Result<(), str> needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 { return .Err("daemon framing requires POSIX") }
+    let n = raw.len()
+    let chunk_cap = if is_socket { DAEMON_SOCK_CHUNK_BYTES } else { DAEMON_PIPE_CHUNK_BYTES }
+    let pos: u64 = 0u64
+    let sock: std.os.Fd = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move sock) }
+    while pos < n {
+        if deadline_ns is .Some(dl) {
+            if std.rt.monotonic_ns() >= dl { return .Err("daemon write deadline exceeded") }
+            if !is_socket && !daemon_poll_events_until(fd, std.os.POLLOUT, dl) {
+                return .Err("daemon pipe write deadline exceeded")
+            }
+        }
+        let step = std.num.min<u64>(n - pos, chunk_cap)
+        let slice = raw[pos..(pos + step)]
+        let wrote_res: Result<u64, std.os.Errno> = if is_socket {
+            try std.os.send(sock, slice)
+        } else {
+            match (try std.os.Libc.write(fd, slice)) {
+                .Ok(got) => .Ok(if got < 0i64 { 0u64 } else { got.to_u64() })
+                .Err(e) => .Err(e)
+            }
+        }
+        match wrote_res {
+            .Ok(0u64) => return .Err("daemon write returned 0 bytes")
+            .Ok(got) => { pos += got }
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code == std.os.EAGAIN {
+                    match deadline_ns {
+                        .Some(dl) => {
+                            if !daemon_poll_events_until(fd, std.os.POLLOUT, dl) {
+                                return .Err("daemon write deadline exceeded")
+                            }
+                        }
+                        .None => {
+                            let fds = std.os.poll_batch(fd, std.os.POLLOUT)
+                            let _ = try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), -1i32)
+                        }
+                    }
+                } else {
+                    return .Err("daemon write failed: errno ${e.code}")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Writes all of `raw` to `fd` before `deadline_ns` (when `.Some`), polling `POLLOUT` on `EAGAIN`
+/// (and before each `<= DAEMON_PIPE_CHUNK_BYTES` chunk on pipes/stdio so a blocking stdout cannot
+/// stall past the deadline). Uses `std.os.send` (`MSG_NOSIGNAL`/`SO_NOSIGPIPE`) for sockets and a
+/// single refcounted `std.sys.ignore_sigpipe_scoped()` guard for pipes/stdio.
+priv fn daemon_write_bytes_until(fd: i32, is_socket: bool, raw: [u8], deadline_ns: Option<u64>) -> Result<(), str> needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 { return .Err("daemon framing requires POSIX") }
+    if raw.len() == 0u64 { return .Ok(()) }
+    if is_socket { return daemon_write_loop(fd, true, raw, deadline_ns) }
+    provide { std.sys.SystemProcess } {
+        let guard = match (try std.sys.ignore_sigpipe_scoped()) {
+            .Ok(g) => g
+            .Err(e) => return .Err("failed to ignore SIGPIPE: errno ${e.code}")
+        }
+        defer std.sys.SigpipeGuard.restore(move guard)
+        daemon_write_loop(fd, false, raw, deadline_ns)
+    }
+}
+
+/// Sends one `[u32 LE <= DAEMON_MAX_FRAME_BYTES][payload]` frame over `fd` before `deadline_ns`.
+priv fn daemon_send_frame_until(fd: i32, is_socket: bool, payload: [u8], deadline_ns: Option<u64>) -> Result<(), str> needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 { return .Err("daemon framing requires POSIX") }
+    if payload.len() > DAEMON_MAX_FRAME_BYTES {
+        return .Err("daemon frame too large (${payload.len()} > $DAEMON_MAX_FRAME_BYTES)")
+    }
+    let head = std.bytes.Bytes.with_capacity(4u64)
+    head.push_u32_le(payload.len().to_u32())
+    daemon_write_bytes_until(fd, is_socket, head.view_of(), deadline_ns)?
+    daemon_write_bytes_until(fd, is_socket, payload, deadline_ns)
+}
+
+priv fn daemon_read_exact_until(fd: i32, n: u64, first_timeout_ms: i32, rest_timeout_ms: i32, hard_deadline_ns: Option<u64>) -> DaemonFrame needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 { return .Failed { reason: "daemon framing requires POSIX" } }
+    if n == 0u64 { return .Data { bytes: [] } }
+    let buf = std.bytes.Bytes.zeroed(n)
+    let pos: u64 = 0u64
+    let first_deadline: Option<u64> = match hard_deadline_ns {
+        .Some(hdl) => .Some(hdl)
+        .None => if first_timeout_ms > 0i32 { .Some(blood.dev.deadline_after_ms(first_timeout_ms.to_u64())) } else { .None }
+    }
+    let rest_deadline: Option<u64> = hard_deadline_ns
+    let zero_polled = false
+    while pos < n {
+        let ready: bool = if pos == 0u64 {
+            match first_deadline {
+                .Some(dl) => daemon_poll_events_until(fd, std.os.POLLIN, dl)
+                .None => if first_timeout_ms < 0i32 {
+                    daemon_poll_readable(fd, -1i32)
+                } else if zero_polled {
+                    false
+                } else {
+                    zero_polled = true
+                    daemon_poll_now(fd, std.os.POLLIN)
+                }
+            }
+        } else {
+            match rest_deadline {
+                .Some(dl) => daemon_poll_events_until(fd, std.os.POLLIN, dl)
+                .None => if rest_timeout_ms < 0i32 {
+                    daemon_poll_readable(fd, -1i32)
+                } else if rest_timeout_ms == 0i32 {
+                    daemon_poll_now(fd, std.os.POLLIN)
+                } else {
+                    let dl = blood.dev.deadline_after_ms(rest_timeout_ms.to_u64())
+                    rest_deadline = .Some(dl)
+                    daemon_poll_events_until(fd, std.os.POLLIN, dl)
+                }
+            }
+        }
+        if !ready {
+            return if pos == 0u64 { .TimedOut } else { .Failed { reason: "daemon frame read timed out mid-frame" } }
+        }
+        let part = buf.slice_mut(pos, n)
+        match (try std.sys.read_raw(fd, mut part)) {
+            .Ok(0u64) => {
+                return if pos == 0u64 { .Eof } else { .Failed { reason: "daemon frame truncated at byte $pos of $n" } }
+            }
+            .Ok(got) => { pos += got }
+            .Err(e) => {
+                if e.code == std.os.EINTR || e.code == std.os.EAGAIN { continue }
+                // Linux AF_UNIX delivers ECONNRESET instead of EOF when a peer closes with unread bytes
+                // (e.g. a retiring listener dropping a queued fast-path connection); treat byte-0 reset
+                // as EOF so callers retry/fall back (mid-frame/post-header EOF still returns Failed).
+                if e.code == std.os.ECONNRESET && pos == 0u64 { return .Eof }
+                return .Failed { reason: "daemon read failed: errno ${e.code}" }
+            }
+        }
+    }
+    .Data { bytes: buf.into_vec() }
+}
+
+priv fn daemon_read_exact(fd: i32, n: u64, first_timeout_ms: i32, rest_timeout_ms: i32) -> DaemonFrame needs { std.os.Libc } {
+    daemon_read_exact_until(fd, n, first_timeout_ms, rest_timeout_ms, .None)
+}
+
+/// Reads one `[u32 LE <= max_bytes][payload]` frame, rejecting oversized payloads before allocating.
+/// Precedence: when `hard_deadline_ns` is `.Some(dl)`, `dl` bounds the entire read (both header
+/// and payload, overriding `head_timeout_ms` and `body_timeout_ms`); the millisecond timeouts apply
+/// only when `hard_deadline_ns` is `.None`.
+priv fn daemon_recv_frame_with(fd: i32, head_timeout_ms: i32, body_timeout_ms: i32, hard_deadline_ns: Option<u64>, max_bytes: u64) -> DaemonFrame needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 { return .Failed { reason: "daemon framing requires POSIX" } }
+    let head = match daemon_read_exact_until(fd, 4u64, head_timeout_ms, body_timeout_ms, hard_deadline_ns) {
+        .Data { bytes } => bytes
+        .Eof => return .Eof
+        .TimedOut => return .TimedOut
+        .Failed { reason } => return .Failed { reason }
+    }
+    let len = std.bytes.load_u32_le(head.view_of(), 0u64).to_u64()
+    if len > max_bytes {
+        return .Failed { reason: "daemon frame exceeds limit ($len > $max_bytes)" }
+    }
+    match daemon_read_exact_until(fd, len, body_timeout_ms, body_timeout_ms, hard_deadline_ns) {
+        .Data { bytes } => .Data { bytes }
+        .Eof => .Failed { reason: "daemon frame EOF before body ($len bytes)" }
+        .TimedOut => .Failed { reason: "daemon frame body read timed out" }
+        .Failed { reason } => .Failed { reason }
+    }
+}
+
+priv fn daemon_recv_frame(fd: i32, head_timeout_ms: i32, body_timeout_ms: i32, max_bytes: u64) -> DaemonFrame needs { std.os.Libc } {
+    daemon_recv_frame_with(fd, head_timeout_ms, body_timeout_ms, .None, max_bytes)
+}
+
+priv fn daemon_send_request_until(fd: i32, is_socket: bool, req: DaemonRequest, deadline_ns: Option<u64>) -> Result<(), str> needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 { return .Err("daemon framing requires POSIX") }
+    let bytes = blood.dev.encode(req)
+    daemon_send_frame_until(fd, is_socket, bytes.view_of(), deadline_ns)
+}
+
+priv fn daemon_encode_reply_bounded(reply: DaemonReply, max_bytes: u64) -> Vec<u8> {
+    let bytes = blood.dev.encode(reply)
+    if bytes.len() <= max_bytes { return bytes }
+    if reply is .Ran { code, text, to_stdout, warnings, doc, compact_text } && (doc is .Some || compact_text is .Some) {
+        return blood.dev.encode(DaemonReply.Ran {
+            code,
+            text: text.clone(),
+            to_stdout,
+            warnings: warnings.clone(),
+            doc: .None,
+            compact_text: .None,
+        })
+    }
+    bytes
+}
+
+priv fn daemon_send_reply_until(fd: i32, is_socket: bool, reply: DaemonReply, deadline_ns: Option<u64>) -> Result<(), str> needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 { return .Err("daemon framing requires POSIX") }
+    let bytes = daemon_encode_reply_bounded(reply, DAEMON_MAX_FRAME_BYTES)
+    daemon_send_frame_until(fd, is_socket, bytes.view_of(), deadline_ns)
+}

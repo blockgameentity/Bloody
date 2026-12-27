@@ -1,0 +1,485 @@
+/// Host libLLVM file discovery: Windows/POSIX path normalization, verbatim-path stripping,
+/// file-identity keys, PE COFF machine verification, and ordered search yielding `LibllvmLocated`.
+namespace blood.emit;
+
+priv const LIBLLVM_LINUX_PATHS: Vec<str> = [
+    "/usr/lib/x86_64-linux-gnu/libLLVM.so.23.1", "/usr/lib/aarch64-linux-gnu/libLLVM.so.23.1",
+    "/usr/lib/x86_64-linux-gnu/libLLVM-23.so", "/usr/lib/aarch64-linux-gnu/libLLVM-23.so",
+    "/usr/lib/llvm-23/lib/libLLVM.so.23.1",
+    "/usr/lib/x86_64-linux-gnu/libLLVM.so.22.1", "/usr/lib/aarch64-linux-gnu/libLLVM.so.22.1",
+    "/usr/lib/llvm-22/lib/libLLVM.so.22.1",
+    "/usr/lib/x86_64-linux-gnu/libLLVM.so.21.1", "/usr/lib/aarch64-linux-gnu/libLLVM.so.21.1",
+    "/usr/lib/llvm-21/lib/libLLVM.so.21.1",
+    "/usr/lib/x86_64-linux-gnu/libLLVM.so.20.1", "/usr/lib/aarch64-linux-gnu/libLLVM.so.20.1",
+    "/usr/lib/llvm-20/lib/libLLVM.so.20.1",
+    "/usr/lib/x86_64-linux-gnu/libLLVM.so.19.1", "/usr/lib/aarch64-linux-gnu/libLLVM.so.19.1",
+    "/usr/lib/llvm-19/lib/libLLVM.so.19.1",
+    "/usr/lib/x86_64-linux-gnu/libLLVM.so.18.1", "/usr/lib/aarch64-linux-gnu/libLLVM.so.18.1",
+    "/usr/lib/llvm-18/lib/libLLVM.so.18.1",
+]
+
+priv const LIBLLVM_MAC_PATHS: Vec<str> = [
+    "/opt/homebrew/opt/llvm@23/lib/libLLVM.23.1.dylib",
+    "/opt/homebrew/opt/llvm/lib/libLLVM.23.1.dylib",
+    "/usr/local/opt/llvm@23/lib/libLLVM.23.1.dylib",
+    "/opt/homebrew/opt/llvm/lib/libLLVM.dylib",
+    "/usr/local/opt/llvm/lib/libLLVM.dylib",
+]
+
+/// Whether `b` is a POSIX `/` or Windows `\` path separator.
+priv fn libllvm_is_sep(b: u8) -> bool { b == '/' || b == '\\' }
+
+/// Parent directory of `path`, splitting on both `/` and `\`, or `None` if `path` has no directory.
+priv fn libllvm_parent_dir(path: str) -> Option<str> {
+    let trimmed = std.path.trim_dir_in(std.path.PathFlavor.Windows, path)
+    if trimmed.len == 0u64 { return Option.None }
+    let i: u64 = trimmed.len
+    while i > 0u64 {
+        if libllvm_is_sep(trimmed.byte(i - 1u64)) {
+            if i == 1u64 { return Option.Some { value: trimmed[0u64..1u64].clone() } }
+            if i == 3u64 && trimmed.byte(1u64) == ':' { return Option.Some { value: trimmed[0u64..3u64].clone() } }
+            return Option.Some { value: std.path.trim_dir_in(std.path.PathFlavor.Windows, trimmed[0u64..i].clone()) }
+        }
+        i = i - 1u64
+    }
+    Option.None
+}
+
+/// Whether `path` contains a `.` or `..` path segment (split on `/` or `\`).
+priv fn libllvm_has_dot_segment(path: str) -> bool {
+    let n: u64 = path.len
+    let seg_start: u64 = 0u64
+    for i in 0u64..(n + 1u64) {
+        if i == n || libllvm_is_sep(path.byte(i)) {
+            let slen = i - seg_start
+            if slen == 1u64 && path.byte(seg_start) == '.' { return true }
+            if slen == 2u64 && path.byte(seg_start) == '.' && path.byte(seg_start + 1u64) == '.' { return true }
+            seg_start = i + 1u64
+        }
+    }
+    false
+}
+
+/// Whether `path` is a fully-qualified Windows path (drive-absolute, UNC with server and share,
+/// verbatim, or device), rejecting bare or incomplete prefixes such as `\\`, `//`, `\\srv`,
+/// `\\?\`, and `\\.\`.
+priv fn libllvm_win_is_abs(path: str) -> bool {
+    std.path.is_fully_qualified_win(path)
+}
+
+/// Joins a Windows directory `dir` and relative subpath `leaf` with `\`, avoiding double separators.
+priv fn libllvm_win_join(dir: str, leaf: str) -> str {
+    let base = std.path.trim_dir_in(std.path.PathFlavor.Windows, dir)
+    if base.len == 0u64 { return leaf.clone() }
+    if libllvm_is_sep(base.byte(base.len - 1u64)) { "$base$leaf" } else { "$base\\$leaf" }
+}
+
+/// Splits a `;`-delimited Windows `PATH` value (keeping quoted `;` intact via
+/// [[std.path.split_paths_in]]) into trimmed, unquoted, fully-qualified directory entries,
+/// skipping empty and relative entries (`.`, `.\llvm\bin`, etc.) so untrusted CWD directories
+/// are never probed or resolved.
+priv fn libllvm_win_path_dirs(path_env: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in std.path.split_paths_in(std.path.PathFlavor.Windows, path_env) {
+        let cleaned = std.path.trim_dir_in(std.path.PathFlavor.Windows, raw.trim())
+        if cleaned != "" && libllvm_win_is_abs(cleaned) { out.push(cleaned) }
+    }
+    out
+}
+
+/// PE COFF `Machine` header constants validated before `LoadLibraryExW` loads `LLVM-C.dll`.
+priv const LIBLLVM_PE_MACHINE_AMD64: u16 = 0x8664u16
+priv const LIBLLVM_PE_MACHINE_ARM64: u16 = 0xAA64u16
+
+/// Discovery only. The object key uses the selected file's content digest.
+pub struct LibllvmLocated {
+    path: str
+    size: u64
+}
+
+priv fn libllvm_push_unique(mut out: Vec<str>, move path: str) {
+    if path != "" && !out.contains(path) { out.push(move path) }
+}
+
+/// Whether `path` is an absolute Windows directory (or a POSIX `/...` test fixture path when
+/// running cross-OS unit tests on Linux/macOS).
+priv fn libllvm_win_dir_is_abs(path: str) -> bool {
+    libllvm_win_is_abs(path) || (std.os.target() != std.os.Os.Windows && path.starts_with("/"))
+}
+
+/// Joins `dir` and relative subpath `leaf` for on-disk probing: uses POSIX `/` when probing
+/// cross-OS `/tmp/...` fixtures on Linux/macOS and native Windows `\\` otherwise.
+priv fn libllvm_probe_join(dir: str, leaf: str) -> str {
+    if std.os.target() != std.os.Os.Windows && dir.starts_with("/") {
+        let base = std.path.trim_dir_in(std.path.PathFlavor.Posix, dir)
+        let out = std.bytes.Bytes.with_capacity(base.len + 1u64 + leaf.len)
+        out.push_str(base)
+        if base.len > 0u64 && base.byte(base.len - 1u64) != '/' { out.push_byte('/') }
+        for i in 0u64..leaf.len {
+            let b = leaf.byte(i)
+            out.push_byte(if b == '\\' { 47u8 } else { b })
+        }
+        out.to_str() ?? libllvm_win_join(dir, leaf)
+    } else {
+        libllvm_win_join(dir, leaf)
+    }
+}
+
+/// Records `path` in `searched` when failure diagnostics are being collected (`Option.Some`),
+/// skipping duplicates and doing zero work on the hot `Option.None` path.
+priv fn libllvm_record_searched(mut searched: Option<Vec<str>>, path: str) {
+    if path == "" { return }
+    let Option.Some(xs) = std.Option.take(mut searched) else { return }
+    libllvm_push_unique(mut xs, path.clone())
+    searched = Option.Some(xs)
+}
+
+/// Formats the `LlvmFault` message when Windows discovery finds no usable `LLVM-C.dll`, listing
+/// every exact path probed by [[libllvm_win_search_in]].
+priv fn libllvm_win_not_found_msg(probed: Vec<str>) -> str {
+    if probed.len() == 0u64 {
+        return "libLLVM >= $MIN_LLVM_MAJOR not found ($$BLOOD_LIBLLVM, $$BLOOD_LLVM_DLL, or the usual paths)"
+    }
+    let msg: str = "libLLVM >= $MIN_LLVM_MAJOR not found ($$BLOOD_LIBLLVM, $$BLOOD_LLVM_DLL, or probed: "
+    for i in 0u64..probed.len() {
+        if i > 0u64 { msg.push(", ") }
+        msg.push(probed[i])
+    }
+    msg.push(")")
+    msg
+}
+
+/// Single-syscall presence probe (`GetFileAttributesExW` on Windows, `lstat` on POSIX).
+priv fn libllvm_exists(path: str) -> bool needs { std.os.Libc } {
+    if path == "" { return false }
+    try { std.os.exists(path)? } catch { std.os.Errno { .. } => false }
+}
+
+/// `std.os` exports `X_OK` only; `R_OK` is `4` on Linux and Darwin.
+priv const POSIX_R_OK: i32 = 4
+
+/// Stats `path` following symlinks via `std.os.stat_bytes`: on POSIX it retries `EINTR` without
+/// opening the file (so FIFOs cannot block), and on Windows it delegates to `win_fstatat` (which
+/// opens a metadata handle via `CreateFileW`). Empty paths and embedded NUL bytes return `.None`
+/// via `std.os.stat_bytes`.
+priv fn libllvm_stat_file(path: str) -> Option<std.sys.Stat> needs { std.os.Libc } {
+    let stat = (try std.os.stat_bytes(path)).ok() ?? return .None
+    .Some(std.sys.stat_meta(stat))
+}
+
+/// Whether the current effective user or group may read `path` on POSIX without opening it
+/// (`faccessat` with `R_OK` and `AT_EACCESS`). Returns `true` on Windows and Wasm, where
+/// `DirFd.access_bytes` is unsupported and the loader enforces read access.
+priv fn libllvm_is_readable(path: str) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return true }
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _ = std.os.DirFd.into_raw(move cwd) }
+    cwd.access_bytes(path, POSIX_R_OK)
+}
+
+/// Probes `path` following symlinks for a nonempty regular file on all hosts, and additionally
+/// checks effective-ID readability on POSIX (Windows and Wasm skip that check). Missing and
+/// non-regular candidates return after `libllvm_stat_file`, without opening FIFOs on POSIX.
+priv fn libllvm_probe_file(path: str) -> Option<LibllvmLocated> needs { std.os.Libc } {
+    let .Some(meta) = libllvm_stat_file(path) else { return .None }
+    if !(meta.kind is .File) || meta.len == 0 { return .None }
+    if !libllvm_is_readable(path) { return .None }
+    .Some(LibllvmLocated { path: path.clone(), size: meta.len })
+}
+
+/// Folds `/` to `\` and ASCII uppercase to lowercase for comparing Windows paths.
+priv fn libllvm_win_norm_byte(b: u8) -> u8 {
+    if b == '/' { '\\' } else if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Whether two non-empty Windows paths match after stripping clean `\\?\` / `\\?\UNC\` prefixes,
+/// trimming trailing separators, folding `/` to `\`, and ignoring ASCII case.
+priv fn libllvm_win_paths_equal(a: str, b: str) -> bool {
+    let sa = blood.drive_core.strip_win_verbatim(a) ?? a.clone()
+    let sb = blood.drive_core.strip_win_verbatim(b) ?? b.clone()
+    let na = std.path.trim_dir_in(.Windows, sa)
+    let nb = std.path.trim_dir_in(.Windows, sb)
+    if na.len == 0u64 || na.len != nb.len { return false }
+    for i in 0u64..na.len {
+        if libllvm_win_norm_byte(na.byte(i)) != libllvm_win_norm_byte(nb.byte(i)) { return false }
+    }
+    true
+}
+
+/// Snapshot of a regular library file's identity at the moment it was inspected or opened.
+priv struct LibllvmFileKey {
+    priv id: Option<std.sys.FileId>
+    priv canonical: str
+}
+
+/// Builds a [[LibllvmFileKey]] from an already-fetched stat record and `path`, returning `None` for
+/// non-regular files.
+priv fn libllvm_file_key_from_stat(meta: std.sys.Stat, path: str) -> Option<LibllvmFileKey> needs { std.os.Libc } {
+    if !(meta.kind is std.sys.FileKind.File) { return Option.None }
+    let canonical = provide { std.sys.SystemFs } { std.sys.Fs.resolve(path) ?? path.clone() }
+    Option.Some(LibllvmFileKey { id: meta.file_id(), canonical })
+}
+
+/// Captures the [[LibllvmFileKey]] of the existing regular file at `path` (following symlinks).
+priv fn libllvm_capture_file_key(path: str) -> Option<LibllvmFileKey> needs { std.os.Libc } {
+    if path == "" { return Option.None }
+    let Option.Some(meta) = libllvm_stat_file(path) else { return Option.None }
+    libllvm_file_key_from_stat(meta, path)
+}
+
+/// Whether two captured [[LibllvmFileKey]] values refer to the same file on `target_os`: compares
+/// OS file IDs when both are present, falls back to non-empty canonical path equality when both lack
+/// a file ID (folding verbatim prefix, `/` -> `\`, and ASCII case on Windows), and fails closed if
+/// only one carries a file ID.
+priv fn libllvm_file_key_matches_for(recorded: LibllvmFileKey, requested: LibllvmFileKey, target_os: std.os.Os) -> bool {
+    if recorded.id is Option.Some(a) && requested.id is Option.Some(b) {
+        return a == b
+    }
+    if recorded.id is Option.None && requested.id is Option.None {
+        if recorded.canonical == "" || requested.canonical == "" { return false }
+        return if target_os == std.os.Os.Windows {
+            libllvm_win_paths_equal(recorded.canonical, requested.canonical)
+        } else {
+            recorded.canonical == requested.canonical
+        }
+    }
+    false
+}
+
+/// Whether `recorded` and `requested` refer to the same file on the host OS.
+priv fn libllvm_file_key_matches(recorded: LibllvmFileKey, requested: LibllvmFileKey) -> bool {
+    libllvm_file_key_matches_for(recorded, requested, std.os.target())
+}
+
+/// Whether `path` is already absolute on `target_os`.
+priv fn libllvm_is_abs_for(path: str, target_os: std.os.Os) -> bool {
+    if target_os == std.os.Os.Windows { libllvm_win_is_abs(path) } else { path.starts_with("/") }
+}
+
+/// Normalizes an already-pathed directory (`BLOOD_CC` parent, `self_exe` parent) to a clean
+/// absolute directory without `.`/`..` segments before joining `LLVM-C.dll`.
+priv fn libllvm_resolve_dir_for_os(dir: str) -> str needs { std.os.Libc } {
+    if dir == "" { return "" }
+    let os = std.os.target()
+    if libllvm_is_abs_for(dir, os) && !libllvm_has_dot_segment(dir) { return dir.clone() }
+    let resolved = provide { std.sys.SystemFs } { std.sys.Fs.resolve(dir) ?? "" }
+    if libllvm_is_abs_for(resolved, os) && !libllvm_has_dot_segment(resolved) { resolved } else { "" }
+}
+
+/// Normalizes an explicit `BLOOD_LIBLLVM` / `BLOOD_LLVM_DLL` override to a clean absolute path before
+/// probing or loading so the fingerprinted file and the image loaded by `LoadLibraryExW` /
+/// `dlopen` can never diverge. Only calls `Fs.resolve` when `raw` is relative or contains
+/// `.`/`..` segments (preserving already-canonical paths while resolving `C:\llvm\..\llvm\LLVM-C.dll`
+/// cleanly before `LoadLibraryExW(0x1100)`). Returns `""` when empty or unresolvable.
+priv fn libllvm_resolve_override(raw: str) -> str needs { std.os.Libc } {
+    let trimmed = raw.trim()
+    if trimmed == "" { return "" }
+    let os = std.os.target()
+    if libllvm_is_abs_for(trimmed, os) && !libllvm_has_dot_segment(trimmed) { return trimmed }
+    let resolved = provide { std.sys.SystemFs } { std.sys.Fs.resolve(trimmed) ?? "" }
+    if libllvm_is_abs_for(resolved, os) && !libllvm_has_dot_segment(resolved) && libllvm_exists(resolved) {
+        resolved
+    } else {
+        ""
+    }
+}
+
+/// Parses the 16-bit PE COFF `Machine` header (`0x8664` AMD64, `0xAA64` ARM64) from raw file
+/// header bytes, returning `None` for truncated, non-MZ, or non-PE images.
+priv fn libllvm_pe_machine_from_bytes(bytes: [u8]) -> Option<u16> {
+    let pe_off = binfmt.pe_offset(bytes)?
+    if pe_off < 64u64 || (binfmt.u32_le(bytes, pe_off) ?? 0u32) != binfmt.PE_SIGNATURE { return .None }
+    binfmt.u16_le(bytes, pe_off + 4u64)
+}
+
+/// Reads the PE COFF `Machine` field from the head of `path` on disk, or `None` if unreadable or
+/// not a valid PE image.
+priv fn libllvm_pe_machine(path: str) -> Option<u16> needs { std.os.Libc } {
+    if path == "" { return Option.None }
+    let fd: std.os.Fd = try { std.os.open(path, std.os.O_RDONLY, 0)? } catch { std.os.Errno { .. } => return Option.None }
+    defer { std.os.close_quiet(move fd) }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let got: u64 = 0u64
+    while got < 4096u64 {
+        let n: u64 = try { buf.read_from_fd(fd, 4096u64 - got)? } catch { std.os.Errno { .. } => break }
+        if n == 0u64 { break }
+        got = got + n
+    }
+    libllvm_pe_machine_from_bytes(buf.view_of())
+}
+
+/// Expected PE COFF `Machine` for an in-process `LLVM-C.dll` load: prefers the running
+/// `blood.exe` image's own PE `Machine` (exact for native x64, native ARM64, and 32-bit WOW64
+/// or x64 emulation on ARM64 Windows), falling back to `PROCESSOR_ARCHITECTURE`.
+priv fn libllvm_win_expected_machine_from(self_machine: Option<u16>, proc_arch: str) -> u16 {
+    if self_machine is Option.Some(m) {
+        if m == LIBLLVM_PE_MACHINE_AMD64 || m == LIBLLVM_PE_MACHINE_ARM64 { return m }
+    }
+    let pa = proc_arch.trim()
+    if std.bytes.eq_ignore_ascii_case(pa, 0u64, pa.len, "ARM64") {
+        LIBLLVM_PE_MACHINE_ARM64
+    } else {
+        LIBLLVM_PE_MACHINE_AMD64
+    }
+}
+
+/// Whether a candidate `LLVM-C.dll`'s parsed PE COFF `Machine` matches `expected_machine`.
+priv fn libllvm_win_dll_machine_matches(dll_machine: Option<u16>, expected_machine: u16) -> bool {
+    if dll_machine is Option.Some(m) { m == expected_machine } else { false }
+}
+
+/// Probes an auto-discovered Windows `LLVM-C.dll` candidate and validates its PE COFF `Machine`
+/// (`0x8664` vs `0xAA64`) against `expected_machine` (when non-zero), skipping wrong-arch DLLs
+/// instead of failing `LoadLibraryExW` with `ERROR_BAD_EXE_FORMAT`.
+priv fn libllvm_probe_win_dll(path: str, expected_machine: u16) -> Option<LibllvmLocated> needs { std.os.Libc } {
+    let Option.Some(loc) = libllvm_probe_file(path) else { return Option.None }
+    if expected_machine != 0u16 && !libllvm_win_dll_machine_matches(libllvm_pe_machine(loc.path), expected_machine) {
+        return Option.None
+    }
+    Option.Some(loc)
+}
+
+/// Records `cand` in `searched` when collecting diagnostics and probes it as a Windows DLL.
+priv fn libllvm_record_and_probe_win(cand: str, expected_machine: u16, mut searched: Option<Vec<str>>) -> Option<LibllvmLocated> needs { std.os.Libc } {
+    libllvm_record_searched(mut searched, cand)
+    libllvm_probe_win_dll(cand, expected_machine)
+}
+
+/// Probes `LLVM-C.dll` beside an executable path (`BLOOD_CC` or `self_exe`), recording the
+/// resolved candidate in `searched` when diagnostics are collected.
+priv fn libllvm_probe_win_sibling(exe_path: str, expected_machine: u16, mut searched: Option<Vec<str>>) -> Option<LibllvmLocated> needs { std.os.Libc } {
+    let trimmed = exe_path.trim()
+    if trimmed == "" { return Option.None }
+    let Option.Some(dir) = libllvm_parent_dir(trimmed) else { return Option.None }
+    let resolved = libllvm_resolve_dir_for_os(dir)
+    if resolved == "" { return Option.None }
+    libllvm_record_and_probe_win(libllvm_probe_join(resolved, "LLVM-C.dll"), expected_machine, mut searched)
+}
+
+/// Unified single-source-of-truth Windows `LLVM-C.dll` discovery and failure-diagnostic search:
+/// checks explicit `BLOOD_LIBLLVM`, `BLOOD_LLVM_DLL`, and `BLOOD_CC` sibling BEFORE scanning `PATH`
+/// (using single-syscall `std.os.exists`), then `self_exe` sibling, Scoop, and `llvm_dirs`
+/// (Program Files + VS 18/2026/2022). Explicit env overrides bypass PE COFF `Machine` filtering;
+/// auto-discovered candidates validate `Machine` against `expected_machine` when non-zero.
+/// Passes `Option.None` for `searched` on the hot `libllvm_locate()` path (zero diagnostic
+/// allocation) and `Option.Some` on `libllvm_load()` failure so `LlvmFault.msg` reports every
+/// exact path probed.
+priv fn libllvm_win_search_in(
+    libllvm_override: str,
+    blood_llvm_dll: str,
+    cc_override: str,
+    path_env: str,
+    self_exe: str,
+    userprofile: str,
+    llvm_dirs: Vec<str>,
+    expected_machine: u16,
+    mut searched: Option<Vec<str>>,
+) -> Option<LibllvmLocated> needs { std.os.Libc } {
+    let env1 = libllvm_resolve_override(libllvm_override)
+    if env1 != "" {
+        libllvm_record_searched(mut searched, env1)
+        if libllvm_probe_file(env1) is Option.Some(loc) { return Option.Some(loc) }
+    }
+    let env2 = libllvm_resolve_override(blood_llvm_dll)
+    if env2 != "" {
+        libllvm_record_searched(mut searched, env2)
+        if libllvm_probe_file(env2) is Option.Some(loc) { return Option.Some(loc) }
+    }
+    if libllvm_probe_win_sibling(cc_override, expected_machine, mut searched) is Option.Some(loc) {
+        return Option.Some(loc)
+    }
+    for d in libllvm_win_path_dirs(path_env) {
+        let dir = if libllvm_has_dot_segment(d) {
+            let r = provide { std.sys.SystemFs } { std.sys.Fs.resolve(d) ?? "" }
+            if libllvm_has_dot_segment(r) { continue }
+            r
+        } else {
+            d
+        }
+        // `libllvm_win_path_dirs` already filters non-absolute entries; enforce locally for both branches.
+        if !libllvm_win_dir_is_abs(dir) { continue }
+        if libllvm_exists(libllvm_probe_join(dir, "clang.exe")) {
+            if libllvm_record_and_probe_win(libllvm_probe_join(dir, "LLVM-C.dll"), expected_machine, mut searched) is Option.Some(loc) {
+                return Option.Some(loc)
+            }
+        }
+    }
+    if libllvm_probe_win_sibling(self_exe, expected_machine, mut searched) is Option.Some(loc) {
+        return Option.Some(loc)
+    }
+    let up = std.path.trim_dir_in(std.path.PathFlavor.Windows, userprofile.trim())
+    if up != "" && libllvm_win_dir_is_abs(up) {
+        let scoop_base = if libllvm_has_dot_segment(up) {
+            let r = provide { std.sys.SystemFs } { std.sys.Fs.resolve(up) ?? "" }
+            if libllvm_win_dir_is_abs(r) && !libllvm_has_dot_segment(r) { r } else { "" }
+        } else {
+            up
+        }
+        if scoop_base != "" {
+            if libllvm_record_and_probe_win(libllvm_probe_join(scoop_base, "scoop\\apps\\llvm\\current\\bin\\LLVM-C.dll"), expected_machine, mut searched) is Option.Some(loc) {
+                return Option.Some(loc)
+            }
+        }
+    }
+    for d in llvm_dirs {
+        let ld = std.path.trim_dir_in(std.path.PathFlavor.Windows, d.trim())
+        if ld != "" && libllvm_win_dir_is_abs(ld) && !libllvm_has_dot_segment(ld) {
+            if libllvm_record_and_probe_win(libllvm_probe_join(ld, "LLVM-C.dll"), expected_machine, mut searched) is Option.Some(loc) {
+                return Option.Some(loc)
+            }
+        }
+    }
+    Option.None
+}
+
+/// Reads the live Windows environment and drives [[libllvm_win_search_in]] as the single source of
+/// truth for both `libllvm_locate()` (`searched = None`) and `libllvm_load()` diagnostics
+/// (`searched = Some`).
+priv fn libllvm_locate_win_with(mut searched: Option<Vec<str>>) -> Option<LibllvmLocated> needs { std.os.Libc } {
+    let libllvm_override = blood.drive_core.env_text("BLOOD_LIBLLVM")
+    let blood_llvm_dll = blood.drive_core.env_text("BLOOD_LLVM_DLL")
+    let cc_override = blood.drive_core.env_text("BLOOD_CC")
+    let self_exe: str = std.os.self_path() ?? ""
+    let (path_env, userprofile, proc_arch) = provide { std.sys.SystemEnv } {
+        (
+            std.sys.Env.var("PATH") ?? (std.sys.Env.var("Path") ?? ""),
+            std.sys.Env.var("USERPROFILE") ?? "",
+            std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? "",
+        )
+    }
+    let expected_machine = libllvm_win_expected_machine_from(libllvm_pe_machine(self_exe), proc_arch)
+    let dll_dirs = blood.drive_core.windows_llvm_dll_dirs_for(
+        if expected_machine == LIBLLVM_PE_MACHINE_ARM64 { "ARM64" } else { "AMD64" }
+    )
+    libllvm_win_search_in(
+        libllvm_override,
+        blood_llvm_dll,
+        cc_override,
+        path_env,
+        self_exe,
+        userprofile,
+        dll_dirs,
+        expected_machine,
+        mut searched,
+    )
+}
+
+/// The libLLVM `libllvm_load` opens (`$BLOOD_LIBLLVM` / `$BLOOD_LLVM_DLL`, then the OS's paths),
+/// found without loading it. On Windows, validates auto-discovered candidates' PE COFF
+/// `Machine` (`0x8664` vs `0xAA64`) against the running process so wrong-arch DLLs are skipped
+/// instead of failing `LoadLibraryExW` with `ERROR_BAD_EXE_FORMAT`. Returns `None` gracefully when
+/// absent so callers fall back to `clang`.
+pub fn libllvm_locate() -> Option<LibllvmLocated> needs { std.os.Libc } {
+    if std.os.target() == std.os.Os.Windows {
+        let none: Option<Vec<str>> = Option.None
+        return libllvm_locate_win_with(mut none)
+    }
+    let env_b2 = libllvm_resolve_override(blood.drive_core.env_text("BLOOD_LIBLLVM"))
+    if env_b2 != "" && libllvm_probe_file(env_b2) is Option.Some(loc) { return Option.Some(loc) }
+    let env_dll = libllvm_resolve_override(blood.drive_core.env_text("BLOOD_LLVM_DLL"))
+    if env_dll != "" && libllvm_probe_file(env_dll) is Option.Some(loc) { return Option.Some(loc) }
+    for p in if std.os.linux() { LIBLLVM_LINUX_PATHS } else { LIBLLVM_MAC_PATHS } {
+        if libllvm_probe_file(p) is Option.Some(loc) { return Option.Some(loc) }
+    }
+    Option.None
+}

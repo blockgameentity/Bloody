@@ -1,0 +1,1101 @@
+/// The compact directory index behind `pkg/watch`: one contiguous name slab, a
+/// 16-byte record per directory (parent id, name range, flags, inotify watch descriptor), and an
+/// open-addressed `wd -> dir` table. Full paths are rebuilt lazily only when an event is
+/// emitted, so a 50k-dir tree costs a few megabytes instead of a `Map<str, ...>` pair per
+/// directory.
+namespace watch
+
+/// Sentinel parent of a root directory (and of a freed record).
+priv const NO_DIR: u32 = std.u32.MAX
+
+priv const DIR_LIVE: u16 = 1u16
+priv const DIR_ROOT: u16 = 2u16
+/// Set by a re-arm walk that reached this record; cleared before one starts.
+priv const DIR_SEEN: u16 = 4u16
+/// Set while this record is awaiting a matching `IN_MOVED_TO` or end-of-batch drop.
+priv const DIR_MOVING: u16 = 8u16
+/// Set while this record is queued for end-of-batch ignore-rule reconciliation.
+priv const DIR_RECONCILE: u16 = 16u16
+/// Set on a record whose kernel watch was removed during watch rotation so it keeps draining
+/// pre-rotation events until its queued `IN_IGNORED` arrives and drops the remaining subtree.
+priv const DIR_ROTATED: u16 = 32u16
+/// Set on a record newly added during `WalkMode.Reconcile` (`rescan` / `flush_reconcile`) so if a
+/// queued rename parks it at `(parent, name)`, the following `IN_MOVED_FROM` disambiguates whether
+/// the parked record or the newly landed occupant moved; cleared once confirmed or on `after_batch`.
+priv const DIR_FROM_RECONCILE: u16 = 64u16
+/// Set on a record relocated or newly added during `WalkMode.Overflow` until the next
+/// `after_batch`, so a stale `IN_MOVED_FROM` raced across the overflow walk does not undo it while
+/// a genuine move (confirmed by `IN_MOVE_SELF`) still suspends the record.
+priv const DIR_OVERFLOW_SYNCED: u16 = 128u16
+/// Set on a reclaimed record whose parked-event buffer overflowed until end-of-batch `SyncPrune`
+/// reconciles and prunes its subtree, suppressing events on potentially stale descendants.
+priv const DIR_SYNC_PENDING: u16 = 256u16
+/// Set on a record inside a `DIR_MOVING` subtree (and its ancestors up to the moving root) when an
+/// untracked directory is created or moved into it, so a later direct return marks the root
+/// `Unwatched` even if the child leaves before `grow_tree` runs; cleared on `after_batch`.
+priv const DIR_INNER_UNTRACKED: u16 = 512u16
+
+/// Longest ancestor chain a rebuilt path walks; matches `walk`'s `MAX_DEPTH`.
+priv const MAX_PATH_DEPTH: u64 = 256
+
+/// One watched directory, 16 bytes: its parent, its own name inside `DirSlab.names`, flags
+/// (`DIR_LIVE`, `DIR_ROOT`, `DIR_SEEN`, `DIR_MOVING`, `DIR_RECONCILE`, `DIR_ROTATED`), and the kernel watch descriptor
+/// (`-1` before attach and after the kernel dropped it).
+@derive(Copy)
+priv struct DirRec {
+    priv parent: u32,
+    priv name_off: u32,
+    priv name_len: u16,
+    priv flags: u16,
+    priv wd: i32,
+}
+
+/// One open-addressed `wd -> dir` slot. `wd == -1` is empty and `wd == -2` is a
+/// tombstone left by a removal.
+@derive(Copy)
+priv struct WdSlot {
+    priv wd: i32,
+    priv dir: u32,
+}
+
+priv const WD_EMPTY: i32 = -1
+priv const WD_TOMB: i32 = -2
+
+/// No tombstone seen yet while probing (a slot index, never a real one).
+priv const NO_SLOT: u64 = std.u64.MAX
+
+/// A power-of-two open-addressed `i32 -> u32` table, 8 bytes per slot: far smaller than a
+/// hashed `Map` and allocation-free on lookup.
+pub struct WdTable {
+    priv slots: Vec<WdSlot>,
+    priv count: u64,
+    priv used: u64,
+}
+
+@inline
+priv fn wd_hash(wd: i32) -> u64 {
+    std.hash.mix64(wd.to_u64())
+}
+
+pub fn WdTable.new() -> WdTable {
+    let slots: Vec<WdSlot> = Vec.with_capacity(64)
+    let i: u64 = 0
+    while i < 64 {
+        slots.push(WdSlot { wd: WD_EMPTY, dir: NO_DIR })
+        i += 1
+    }
+    WdTable { slots, count: 0, used: 0 }
+}
+
+pub fn WdTable.get(t: WdTable, wd: i32) -> Option<u32> {
+    if wd < 0 || t.slots.len() == 0 { return .None }
+    let mask: u64 = t.slots.len() - 1
+    let i: u64 = wd_hash(wd) & mask
+    let steps: u64 = 0
+    while steps <= mask {
+        let s: WdSlot = t.slots[i]
+        if s.wd == wd { return .Some(s.dir) }
+        if s.wd == WD_EMPTY { return .None }
+        i = (i + 1) & mask
+        steps += 1
+    }
+    .None
+}
+
+/// Next power-of-two capacity for `WdTable`. Rehashes at the same capacity when live `count` is
+/// at most a quarter of `cur` so tombstone churn drops load to or below 25% without endlessly doubling,
+/// and saturates at `cur` when doubling would overflow `u64`.
+priv fn wd_next_cap(cur: u64, count: u64) -> u64 {
+    if cur == 0u64 { return 64u64 }
+    if count <= cur / 4u64 || cur > std.u64.MAX / 2u64 { return cur }
+    cur * 2u64
+}
+
+/// Rehashes `t` to clear tombstones, keeping the same capacity when live `count` is low and
+/// doubling otherwise (guarded against `u64` overflow).
+pub fn WdTable.grow(mut t: WdTable) {
+    let cap: u64 = wd_next_cap(t.slots.len(), t.count)
+    let fresh: Vec<WdSlot> = Vec.with_capacity(cap)
+    let i: u64 = 0
+    while i < cap {
+        fresh.push(WdSlot { wd: WD_EMPTY, dir: NO_DIR })
+        i += 1
+    }
+    let mask: u64 = cap - 1
+    let live: u64 = 0
+    let k: u64 = 0
+    while k < t.slots.len() {
+        let s: WdSlot = t.slots[k]
+        if s.wd >= 0 {
+            let j: u64 = wd_hash(s.wd) & mask
+            while fresh[j].wd != WD_EMPTY { j = (j + 1) & mask }
+            fresh[j] = WdSlot { wd: s.wd, dir: s.dir }
+            live += 1
+        }
+        k += 1
+    }
+    t.slots = fresh
+    t.count = live
+    t.used = live
+}
+
+pub fn WdTable.put(mut t: WdTable, wd: i32, dir: u32) {
+    if wd < 0 { return }
+    if t.used >= t.slots.len() / 2u64 { t.grow() }
+    let mask: u64 = t.slots.len() - 1
+    let i: u64 = wd_hash(wd) & mask
+    // A tombstone is only a candidate home: keep probing to WD_EMPTY, so an existing wd further
+    // down the chain is updated in place instead of being duplicated ahead of its own slot.
+    let tomb: u64 = NO_SLOT
+    let steps: u64 = 0
+    while steps <= mask {
+        let s: WdSlot = t.slots[i]
+        if s.wd == wd {
+            t.slots[i] = WdSlot { wd, dir }
+            return
+        }
+        if s.wd == WD_TOMB && tomb == NO_SLOT { tomb = i }
+        if s.wd == WD_EMPTY {
+            let at: u64 = if tomb == NO_SLOT { i } else { tomb }
+            t.slots[at] = WdSlot { wd, dir }
+            t.count += 1
+            if tomb == NO_SLOT { t.used += 1 }
+            return
+        }
+        i = (i + 1) & mask
+        steps += 1
+    }
+}
+
+pub fn WdTable.remove(mut t: WdTable, wd: i32) -> Option<u32> {
+    if wd < 0 || t.slots.len() == 0 { return .None }
+    let mask: u64 = t.slots.len() - 1
+    let i: u64 = wd_hash(wd) & mask
+    let steps: u64 = 0
+    while steps <= mask {
+        let s: WdSlot = t.slots[i]
+        if s.wd == wd {
+            t.slots[i] = WdSlot { wd: WD_TOMB, dir: NO_DIR }
+            t.count -= 1
+            return .Some(s.dir)
+        }
+        if s.wd == WD_EMPTY { return .None }
+        i = (i + 1) & mask
+        steps += 1
+    }
+    .None
+}
+
+@inline
+pub fn WdTable.len(t: WdTable) -> u64 { t.count }
+
+/// The directory table: name bytes in one arena plus a flat record vector. Ids are dense `u32`s
+/// and freed ids are reused, so a churning tree does not grow the record vector without bound.
+pub struct DirSlab {
+    priv recs: Vec<DirRec>,
+    priv names: std.bytes.Bytes,
+    priv wds: WdTable,
+    priv free: Vec<u32>,
+    priv live: u64,
+    /// Intrusive next-record links for watch descriptors shared across nested roots. Stays empty
+    /// (zero allocations) until two live records hold the same `wd`.
+    priv wd_next: Vec<u32>,
+    /// Per-slot generation counters bumped on `detach` so stale ids cannot match recycled records.
+    /// Stays empty (zero allocations) until the first detach.
+    priv gens: Vec<u32>,
+    /// Open-addressed `(parent, name) -> id` index over live, non-moving records, power-of-two
+    /// sized. Slots hold an id, or `NO_DIR` when empty; deletion backward-shifts probe chains so
+    /// there are no tombstones. `child_live` counts live entries.
+    priv child_slots: Vec<u32>,
+    priv child_live: u64,
+    /// Intrusive doubly-linked live child lists per parent (`first_child[p]`, `prev_sib[id]`,
+    /// `next_sib[id]`, sentinel `NO_DIR`). Indexes all live non-self-parented records whose parent
+    /// slot is `< recs.len()` (including `DIR_MOVING`) so child-presence checks are `O(1)` and
+    /// subtree walks are `O(|subtree|)`. Allocated on the first non-root record.
+    priv first_child: Vec<u32>,
+    priv prev_sib: Vec<u32>,
+    priv next_sib: Vec<u32>,
+    /// Live child IDs whose `parent` slot is `>= recs.len()` (and `!= NO_DIR`, `!= id`), moved into
+    /// `first_child[parent]` as soon as `recs` grows to include `parent`. Empty in normal slabs.
+    priv future_children: Vec<u32>,
+}
+
+pub fn DirSlab.new() -> DirSlab {
+    DirSlab {
+        recs: Vec.with_capacity(256),
+        names: std.bytes.Bytes.with_capacity(4096),
+        wds: WdTable.new(),
+        free: Vec.with_capacity(0),
+        live: 0,
+        wd_next: Vec.with_capacity(0),
+        gens: Vec.with_capacity(0),
+        child_slots: Vec.with_capacity(0),
+        child_live: 0u64,
+        first_child: Vec.with_capacity(0),
+        prev_sib: Vec.with_capacity(0),
+        next_sib: Vec.with_capacity(0),
+        future_children: Vec.with_capacity(0),
+    }
+}
+
+@inline
+priv fn slab_gen(s: DirSlab, id: u32) -> u32 {
+    let idx: u64 = id.to_u64()
+    if idx < s.gens.len() { s.gens[idx] } else { 0u32 }
+}
+
+@inline
+priv fn slab_wd_next_len(s: DirSlab) -> u64 { s.wd_next.len() }
+
+@inline
+priv fn slab_child_cap(s: DirSlab) -> u64 { s.child_slots.len() }
+
+@inline
+priv fn slab_child_live(s: DirSlab) -> u64 { s.child_live }
+
+/// Hashes a child key `(parent, name)` without copying the name.
+@inline
+priv fn child_hash(parent: u32, name: [u8]) -> u64 {
+    let seed: u64 = (std.hash.FNV_BASIS ^ parent.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+    std.hash.mix64(std.hash.fnv1a_from(seed, name))
+}
+
+/// Smallest power-of-two capacity at least 16 that fits `want` table slots.
+priv fn child_next_cap(want: u64) -> u64 {
+    let cap: u64 = 16u64
+    while cap < want && cap <= std.u64.MAX / 2u64 { cap *= 2u64 }
+    cap
+}
+
+/// Rebuilds the child index into a fresh power-of-two table sizing
+/// `max(16, next_pow2(child_live * 2 + 1))` so the load stays near or below half.
+priv fn DirSlab.child_grow(mut s: DirSlab) {
+    let want: u64 = s.child_live * 2u64 + 1u64
+    let cap: u64 = child_next_cap(want)
+    let fresh: Vec<u32> = Vec.with_capacity(cap)
+    let k: u64 = 0u64
+    while k < cap {
+        fresh.push(NO_DIR)
+        k += 1u64
+    }
+    let mask: u64 = cap - 1u64
+    let live: u64 = 0u64
+    let n: u64 = s.child_slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        let id: u32 = s.child_slots[i]
+        if id != NO_DIR {
+            let r: DirRec = s.recs[id]
+            let j: u64 = child_hash(r.parent, s.name(id)) & mask
+            while fresh[j] != NO_DIR { j = (j + 1u64) & mask }
+            fresh[j] = id
+            live += 1u64
+        }
+        i += 1u64
+    }
+    s.child_slots = fresh
+    s.child_live = live
+}
+
+/// Removes `id` from the child index under its current `(parent, name)` key using Knuth
+/// linear-probing backward-shift deletion, so no tombstones ever exist.
+priv fn DirSlab.child_remove(mut s: DirSlab, id: u32) {
+    let cap: u64 = s.child_slots.len()
+    if cap == 0u64 {
+        assert false
+        return
+    }
+    let r: DirRec = s.recs[id]
+    let h: u64 = child_hash(r.parent, s.name(id))
+    let mask: u64 = cap - 1u64
+    let i: u64 = h & mask
+    let steps: u64 = 0u64
+    while steps <= mask {
+        let slot: u32 = s.child_slots[i]
+        if slot == NO_DIR { break }
+        if slot == id {
+            let hole: u64 = i
+            let j: u64 = (hole + 1u64) & mask
+            while s.child_slots[j] != NO_DIR {
+                let scan_id: u32 = s.child_slots[j]
+                let sr: DirRec = s.recs[scan_id]
+                let home: u64 = child_hash(sr.parent, s.name(scan_id)) & mask
+                if (hole.wrapping_sub(home) & mask) < (j.wrapping_sub(home) & mask) {
+                    s.child_slots[hole] = scan_id
+                    hole = j
+                }
+                j = (j + 1u64) & mask
+            }
+            s.child_slots[hole] = NO_DIR
+            s.child_live -= 1u64
+            return
+        }
+        i = (i + 1u64) & mask
+        steps += 1u64
+    }
+    assert false
+}
+
+/// Inserts `id` under its current `(parent, name)` key, rehashing before live load would
+/// exceed 70%. Duplicate live sibling keys are allowed; `find_child` still answers the
+/// lowest id.
+priv fn DirSlab.child_insert(mut s: DirSlab, id: u32) {
+    let r: DirRec = s.recs[id]
+    let h: u64 = child_hash(r.parent, s.name(id))
+    let cap: u64 = s.child_slots.len()
+    if cap == 0u64 || (s.child_live + 1u64) * 10u64 > cap * 7u64 {
+        s.child_grow()
+    }
+    let mask: u64 = s.child_slots.len() - 1u64
+    let i: u64 = h & mask
+    let steps: u64 = 0u64
+    while steps <= mask {
+        if s.child_slots[i] == NO_DIR {
+            s.child_slots[i] = id
+            s.child_live += 1u64
+            return
+        }
+        i = (i + 1u64) & mask
+        steps += 1u64
+    }
+    assert false
+}
+
+@inline
+priv fn slab_with_flags(mut s: DirSlab, id: u32, flags: u16) {
+    let r: DirRec = s.recs[id]
+    s.recs[id] = DirRec { parent: r.parent, name_off: r.name_off, name_len: r.name_len, flags, wd: r.wd }
+}
+
+@inline
+priv fn slab_has_flag(s: DirSlab, id: u32, flag: u16) -> bool {
+    s.is_live(id) && (s.recs[id].flags & flag) != 0u16
+}
+
+priv fn slab_set_flag(mut s: DirSlab, id: u32, flag: u16) -> bool {
+    if !s.is_live(id) { return false }
+    let flags: u16 = s.recs[id].flags
+    if (flags & flag) != 0u16 { return false }
+    slab_with_flags(mut s, id, flags | flag)
+    true
+}
+
+priv fn slab_clear_flag(mut s: DirSlab, id: u32, flag: u16) -> bool {
+    if !s.is_live(id) { return false }
+    let flags: u16 = s.recs[id].flags
+    if (flags & flag) == 0u16 { return false }
+    slab_with_flags(mut s, id, flags & ~flag)
+    true
+}
+
+priv fn slab_mark_moving(mut s: DirSlab, id: u32) {
+    if !s.is_live(id) { return }
+    let flags: u16 = s.recs[id].flags
+    if (flags & DIR_MOVING) != 0u16 { return }
+    s.child_remove(id)
+    slab_with_flags(mut s, id, flags | DIR_MOVING)
+}
+
+priv fn slab_clear_moving(mut s: DirSlab, id: u32) {
+    if slab_clear_flag(mut s, id, DIR_MOVING) { s.child_insert(id) }
+}
+
+/// Marks `id` for end-of-batch ignore reconciliation; answers false when dead or already marked.
+priv fn slab_mark_reconcile(mut s: DirSlab, id: u32) -> bool { slab_set_flag(mut s, id, DIR_RECONCILE) }
+priv fn slab_clear_reconcile(mut s: DirSlab, id: u32) { let _ = slab_clear_flag(mut s, id, DIR_RECONCILE) }
+priv fn slab_mark_rotated(mut s: DirSlab, id: u32) { let _ = slab_set_flag(mut s, id, DIR_ROTATED) }
+@inline priv fn slab_is_rotated(s: DirSlab, id: u32) -> bool { slab_has_flag(s, id, DIR_ROTATED) }
+@inline priv fn slab_is_from_reconcile(s: DirSlab, id: u32) -> bool { slab_has_flag(s, id, DIR_FROM_RECONCILE) }
+priv fn slab_clear_from_reconcile(mut s: DirSlab, id: u32) { let _ = slab_clear_flag(mut s, id, DIR_FROM_RECONCILE) }
+priv fn slab_mark_overflow_synced(mut s: DirSlab, id: u32) { let _ = slab_set_flag(mut s, id, DIR_OVERFLOW_SYNCED) }
+@inline priv fn slab_is_overflow_synced(s: DirSlab, id: u32) -> bool { slab_has_flag(s, id, DIR_OVERFLOW_SYNCED) }
+priv fn slab_clear_overflow_synced(mut s: DirSlab, id: u32) { let _ = slab_clear_flag(mut s, id, DIR_OVERFLOW_SYNCED) }
+priv fn slab_mark_sync_pending(mut s: DirSlab, id: u32) { let _ = slab_set_flag(mut s, id, DIR_SYNC_PENDING) }
+priv fn slab_clear_sync_pending(mut s: DirSlab, id: u32) { let _ = slab_clear_flag(mut s, id, DIR_SYNC_PENDING) }
+priv fn slab_mark_inner_untracked(mut s: DirSlab, id: u32) { let _ = slab_set_flag(mut s, id, DIR_INNER_UNTRACKED) }
+@inline priv fn slab_is_inner_untracked(s: DirSlab, id: u32) -> bool { slab_has_flag(s, id, DIR_INNER_UNTRACKED) }
+
+priv fn slab_clear_all_flag(mut s: DirSlab, flag: u16) {
+    let n: u64 = s.recs.len()
+    for i in 0u64..n {
+        let id: u32 = i.to_u32()
+        let flags: u16 = s.recs[id].flags
+        if (flags & (DIR_LIVE | flag)) == (DIR_LIVE | flag) {
+            slab_with_flags(mut s, id, flags & ~flag)
+        }
+    }
+}
+/// Whether any strict live ancestor of `id` is currently marked `DIR_RECONCILE`, bounded by
+/// `s.recs.len()` so deep moved subtrees are skipped when a queued ancestor covers them.
+priv fn slab_has_reconcile_ancestor(s: DirSlab, id: u32) -> bool {
+    if !s.is_live(id) { return false }
+    let cur: u32 = s.recs[id].parent
+    let limit: u64 = s.recs.len()
+    let steps: u64 = 0u64
+    while steps < limit && cur != NO_DIR {
+        if !s.is_live(cur) { return false }
+        let r: DirRec = s.recs[cur]
+        if (r.flags & DIR_RECONCILE) != 0u16 { return true }
+        cur = r.parent
+        steps += 1u64
+    }
+    false
+}
+
+/// Returns `id` or its nearest live ancestor carrying `flag`, bounded by `s.recs.len()` so a
+/// subtree pushed deeper than `MAX_PATH_DEPTH` stays covered, or `NO_DIR`.
+priv fn slab_flag_root(s: DirSlab, id: u32, flag: u16) -> u32 {
+    let cur: u32 = id
+    let limit: u64 = s.recs.len()
+    let steps: u64 = 0u64
+    while steps < limit {
+        if !s.is_live(cur) { return NO_DIR }
+        let r: DirRec = s.recs[cur]
+        if (r.flags & flag) != 0u16 { return cur }
+        if r.parent == NO_DIR { return NO_DIR }
+        cur = r.parent
+        steps += 1u64
+    }
+    NO_DIR
+}
+
+/// Returns `id` or its nearest live ancestor currently marked `DIR_MOVING`, or `NO_DIR`.
+@inline
+priv fn slab_moving_root(s: DirSlab, id: u32) -> u32 {
+    slab_flag_root(s, id, DIR_MOVING)
+}
+
+/// Whether `id` or any of its live ancestors is currently marked `DIR_MOVING`.
+@inline
+priv fn slab_in_moving_subtree(s: DirSlab, id: u32) -> bool {
+    slab_moving_root(s, id) != NO_DIR
+}
+
+/// Whether `id` or any of its live ancestors is currently marked `DIR_SYNC_PENDING`.
+@inline
+priv fn slab_in_sync_pending_subtree(s: DirSlab, id: u32) -> bool {
+    slab_flag_root(s, id, DIR_SYNC_PENDING) != NO_DIR
+}
+
+/// Whether `id` is `anc` or any live descendant below it, bounded by `s.recs.len()` rather than
+/// `MAX_PATH_DEPTH` so subtree cleanup never leaves deep moved records orphaned.
+priv fn slab_is_descendant_bounded(s: DirSlab, id: u32, anc: u32, limit: u64) -> bool {
+    let cur: u32 = id
+    let steps: u64 = 0u64
+    while steps < limit {
+        if !s.is_live(cur) { return false }
+        if cur == anc { return true }
+        let parent: u32 = s.recs[cur].parent
+        if parent == NO_DIR { return false }
+        cur = parent
+        steps += 1u64
+    }
+    false
+}
+
+priv fn slab_is_descendant_any(s: DirSlab, id: u32, anc: u32) -> bool {
+    slab_is_descendant_bounded(s, id, anc, s.recs.len())
+}
+
+@inline
+priv fn DirSlab.next_wd_dir(s: DirSlab, id: u32) -> u32 {
+    let idx: u64 = id.to_u64()
+    if idx < s.wd_next.len() { s.wd_next[idx] } else { NO_DIR }
+}
+
+@inline
+priv fn slab_next_wd_dir(s: DirSlab, id: u32) -> u32 { s.next_wd_dir(id) }
+
+priv fn DirSlab.set_next_wd_dir(mut s: DirSlab, id: u32, next: u32) {
+    let idx: u64 = id.to_u64()
+    if s.wd_next.len() <= idx { s.wd_next.reserve(idx - s.wd_next.len() + 1u64) }
+    while s.wd_next.len() <= idx { s.wd_next.push(NO_DIR) }
+    s.wd_next[idx] = next
+}
+
+@inline
+priv fn DirSlab.clear_next_wd_dir(mut s: DirSlab, id: u32) {
+    let idx: u64 = id.to_u64()
+    if idx < s.wd_next.len() { s.wd_next[idx] = NO_DIR }
+}
+
+/// Adds `id` to the chain of live records referencing `wd`, leaving earlier records intact.
+priv fn DirSlab.bind_wd(mut s: DirSlab, wd: i32, id: u32) {
+    if wd < 0i32 { return }
+    match s.wds.get(wd) {
+        .None => {
+            s.clear_next_wd_dir(id)
+            s.wds.put(wd, id)
+        },
+        .Some(first) => {
+            let cur: u32 = first
+            let tail: u32 = first
+            while cur != NO_DIR {
+                if cur == id { return }
+                tail = cur
+                cur = s.next_wd_dir(cur)
+            }
+            s.clear_next_wd_dir(id)
+            s.set_next_wd_dir(tail, id)
+        },
+    }
+}
+
+/// Removes `id` from `wd`'s chain, dropping `wd` from `wds` only when no other record holds it.
+priv fn DirSlab.unbind_wd(mut s: DirSlab, wd: i32, id: u32) {
+    if wd < 0i32 { return }
+    let head: u32 = match s.wds.get(wd) {
+        .Some(h) => h,
+        .None => {
+            s.clear_next_wd_dir(id)
+            return
+        },
+    }
+    if head == id {
+        let next: u32 = s.next_wd_dir(id)
+        s.clear_next_wd_dir(id)
+        if next == NO_DIR {
+            let _ = s.wds.remove(wd)
+        } else {
+            s.wds.put(wd, next)
+        }
+        return
+    }
+    let prev: u32 = head
+    let cur: u32 = s.next_wd_dir(head)
+    while cur != NO_DIR {
+        if cur == id {
+            let next: u32 = s.next_wd_dir(cur)
+            s.set_next_wd_dir(prev, next)
+            s.clear_next_wd_dir(cur)
+            return
+        }
+        prev = cur
+        cur = s.next_wd_dir(cur)
+    }
+    s.clear_next_wd_dir(id)
+}
+
+/// Number of live directories (tombstones and free slots excluded).
+@inline
+pub fn DirSlab.count(s: DirSlab) -> u64 { s.live }
+
+@inline
+pub fn DirSlab.record(s: DirSlab, id: u32) -> DirRec { s.recs[id] }
+
+@inline
+pub fn DirSlab.is_live(s: DirSlab, id: u32) -> bool {
+    id < s.recs.len().to_u32() && (s.recs[id].flags & DIR_LIVE) != 0
+}
+
+@inline
+pub fn DirSlab.name(s: DirSlab, id: u32) -> [u8] {
+    let r: DirRec = s.recs[id]
+    s.names.view_range(r.name_off.to_u64(), r.name_off.to_u64() + r.name_len.to_u64())
+}
+
+/// Whether the last re-arm walk reached this record.
+@inline
+pub fn DirSlab.seen(s: DirSlab, id: u32) -> bool {
+    id < s.recs.len().to_u32() && (s.recs[id].flags & DIR_SEEN) != 0
+}
+
+pub fn DirSlab.mark_seen(mut s: DirSlab, id: u32) { let _ = slab_set_flag(mut s, id, DIR_SEEN) }
+
+@cold
+priv fn DirSlab.tree_drop_future(mut s: DirSlab, id: u32) {
+    let i: u64 = 0u64
+    while i < s.future_children.len() {
+        if s.future_children[i] == id {
+            let last: u64 = s.future_children.len() - 1u64
+            if i != last { s.future_children[i] = s.future_children[last] }
+            let _ = s.future_children.pop() ?? NO_DIR
+            return
+        }
+        i += 1u64
+    }
+}
+
+@cold
+priv fn DirSlab.tree_resolve_future(mut s: DirSlab, parent: u32) {
+    let i: u64 = 0u64
+    while i < s.future_children.len() {
+        let cid: u32 = s.future_children[i]
+        if s.is_live(cid) && s.recs[cid].parent == parent {
+            let last: u64 = s.future_children.len() - 1u64
+            if i != last { s.future_children[i] = s.future_children[last] }
+            let _ = s.future_children.pop() ?? NO_DIR
+            s.tree_link(parent, cid)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn DirSlab.tree_link(mut s: DirSlab, parent: u32, id: u32) {
+    if parent == NO_DIR || parent == id || !s.is_live(id) { return }
+    let pi: u64 = parent.to_u64()
+    if pi >= s.recs.len() {
+        s.future_children.push(id)
+        return
+    }
+    let ii: u64 = id.to_u64()
+    if s.first_child.len() <= pi { s.first_child.reserve(pi - s.first_child.len() + 1u64) }
+    while s.first_child.len() <= pi { s.first_child.push(NO_DIR) }
+    if s.prev_sib.len() <= ii {
+        let add: u64 = ii - s.prev_sib.len() + 1u64
+        s.prev_sib.reserve(add)
+        s.next_sib.reserve(add)
+    }
+    while s.prev_sib.len() <= ii { s.prev_sib.push(NO_DIR); s.next_sib.push(NO_DIR) }
+    let head: u32 = s.first_child[pi]
+    s.prev_sib[ii] = NO_DIR
+    s.next_sib[ii] = head
+    if head != NO_DIR {
+        let hi: u64 = head.to_u64()
+        if hi < s.prev_sib.len() { s.prev_sib[hi] = id }
+    }
+    s.first_child[pi] = id
+}
+
+priv fn DirSlab.tree_unlink(mut s: DirSlab, parent: u32, id: u32) {
+    if parent == NO_DIR || parent == id { return }
+    let pi: u64 = parent.to_u64()
+    if pi >= s.recs.len() {
+        if !s.future_children.is_empty() { s.tree_drop_future(id) }
+        return
+    }
+    let ii: u64 = id.to_u64()
+    if pi >= s.first_child.len() || ii >= s.prev_sib.len() { return }
+    let prev: u32 = s.prev_sib[ii]
+    let next: u32 = s.next_sib[ii]
+    // Guard against records that were never linked into `first_child[parent]`.
+    if prev == NO_DIR && s.first_child[pi] != id { return }
+    if prev != NO_DIR {
+        s.next_sib[prev.to_u64()] = next
+    } else {
+        s.first_child[pi] = next
+    }
+    if next != NO_DIR {
+        s.prev_sib[next.to_u64()] = prev
+    }
+    s.prev_sib[ii] = NO_DIR
+    s.next_sib[ii] = NO_DIR
+}
+
+@inline
+priv fn slab_has_child(s: DirSlab, parent: u32) -> bool {
+    parent != NO_DIR && parent.to_u64() < s.first_child.len() && s.first_child[parent.to_u64()] != NO_DIR
+}
+
+/// Appends every live child of `parent` (excluding `skip_id`) onto `out` in `O(children(parent))`.
+priv fn slab_push_children(s: DirSlab, parent: u32, skip_id: u32, mut out: Vec<u32>, cap: u64) {
+    let pi: u64 = parent.to_u64()
+    if pi >= s.first_child.len() { return }
+    let cur: u32 = s.first_child[pi]
+    let steps: u64 = 0u64
+    let limit: u64 = s.next_sib.len()
+    while cur != NO_DIR && steps < limit && out.len() < cap {
+        let ci: u64 = cur.to_u64()
+        if ci >= limit { break }
+        if cur != skip_id && s.is_live(cur) { out.push(cur) }
+        cur = s.next_sib[ci]
+        steps += 1u64
+    }
+}
+
+/// Collects live records in `root`'s subtree via BFS (`O(|subtree|)`). Because each live record
+/// has at most one parent (in-degree `<= 1`), excluding `root` when expanding children prevents
+/// duplicates and terminates even if `move_to` formed a cycle through `root`.
+priv fn slab_collect_subtree(s: DirSlab, root: u32, include_root: bool, mut out: Vec<u32>) {
+    if !s.is_live(root) { return }
+    let cap: u64 = s.recs.len()
+    let head: u64 = out.len()
+    if include_root {
+        out.push(root)
+    } else {
+        slab_push_children(s, root, root, mut out, head + cap)
+    }
+    let lim: u64 = head + cap
+    while head < out.len() {
+        let cur: u32 = out[head]
+        head += 1u64
+        slab_push_children(s, cur, root, mut out, lim)
+    }
+}
+
+/// Reverses `xs` in place so a BFS subtree listing yields children before parents.
+priv fn slab_reverse_u32(mut xs: Vec<u32>) {
+    let n: u64 = xs.len()
+    if n < 2u64 { return }
+    let lo: u64 = 0u64
+    let hi: u64 = n - 1u64
+    while lo < hi {
+        let tmp: u32 = xs[lo]
+        xs[lo] = xs[hi]
+        xs[hi] = tmp
+        lo += 1u64
+        hi -= 1u64
+    }
+}
+
+priv fn slab_clear_seen_inner(mut s: DirSlab, root: u32, bounded: bool) {
+    if !s.is_live(root) { return }
+    if slab_has_flag(s, root, DIR_SEEN) { let _ = slab_clear_flag(mut s, root, DIR_SEEN) }
+    if !slab_has_child(s, root) { return }
+    let n: u64 = s.recs.len()
+    let max_hops: u64 = if bounded { MAX_PATH_DEPTH - 1u64 } else { n - 1u64 }
+    let q: Vec<u32> = Vec.with_capacity(16u64)
+    slab_push_children(s, root, root, mut q, n)
+    let head: u64 = 0u64
+    let depth: u64 = 1u64
+    while head < q.len() && depth <= max_hops {
+        let level_end: u64 = q.len()
+        while head < level_end {
+            let cur: u32 = q[head]
+            head += 1u64
+            if slab_has_flag(s, cur, DIR_SEEN) { let _ = slab_clear_flag(mut s, cur, DIR_SEEN) }
+            if depth < max_hops { slab_push_children(s, cur, root, mut q, n) }
+        }
+        depth += 1u64
+    }
+}
+
+/// Clears the reachability mark on `root` and every live record below it before a re-arm via
+/// `O(|subtree|)` BFS over the slab's intrusive child lists (allocation-free when `root` is a leaf).
+pub fn DirSlab.clear_seen(mut s: DirSlab, root: u32) { slab_clear_seen_inner(mut s, root, true) }
+
+/// Clears `DIR_SEEN` on `root` and every live descendant at any depth (bounded only by
+/// `s.recs.len()`), matching `slab_is_descendant_any` so `prune_unseen` also clears records
+/// pushed past `MAX_PATH_DEPTH` by a rename before overflow.
+priv fn slab_clear_seen_any(mut s: DirSlab, root: u32) { slab_clear_seen_inner(mut s, root, false) }
+/// Stores `name` for a record, reusing its old range whenever it still fits, so a repeated rename
+/// or a move writes in place instead of appending to the slab forever. Answers `.None` when the
+/// slab can no longer address a byte offset with a `u32`.
+priv fn DirSlab.write_name(mut s: DirSlab, old: DirRec, name: [u8]) -> Option<u32> {
+    let len: u64 = name.len
+    if len > std.u16.MAX.to_u64() { len = std.u16.MAX.to_u64() }
+    if old.name_len > 0 && old.name_len.to_u64() >= len {
+        let off: u32 = old.name_off
+        if len > 0 { s.names.copy_from_slice(off.to_u64(), name, 0, len) }
+        return .Some(off)
+    }
+    let at: u64 = s.names.len()
+    if at + len > std.u32.MAX_U64 { return .None }
+    s.names.resize(at + len, 0u8)
+    if len > 0 { s.names.copy_from_slice(at, name, 0, len) }
+    Option.Some(at.to_u32())
+}
+
+/// Adds a directory record and indexes its watch descriptor (when `wd >= 0`).
+pub fn DirSlab.add(mut s: DirSlab, parent: u32, name: [u8], flags: u16, wd: i32) -> u32 {
+    let id: u32 = NO_DIR
+    let recycled: bool = false
+    let old: DirRec = DirRec { parent: NO_DIR, name_off: 0, name_len: 0, flags: 0, wd: -1 }
+    if s.free.len() > 0 {
+        id = s.free.pop() ?? NO_DIR
+        old = s.recs[id]
+        recycled = true
+    } else {
+        let n: u64 = s.recs.len()
+        if n >= NO_DIR.to_u64() { return NO_DIR }
+        id = n.to_u32()
+        s.recs.push(old)
+        if !s.future_children.is_empty() { s.tree_resolve_future(id) }
+    }
+    let off: u32 = match s.write_name(old, name) {
+        .Some(at) => at,
+        .None => {
+            if recycled { s.free.push(id) }
+            return NO_DIR
+        },
+    }
+    let len: u64 = name.len
+    if len > std.u16.MAX.to_u64() { len = std.u16.MAX.to_u64() }
+    s.recs[id] = DirRec {
+        parent,
+        name_off: off,
+        name_len: len.to_u16(),
+        flags: flags | DIR_LIVE,
+        wd,
+    }
+    s.clear_next_wd_dir(id)
+    if wd >= 0 { s.bind_wd(wd, id) }
+    s.live += 1
+    s.tree_link(parent, id)
+    if (flags & DIR_MOVING) == 0u16 { s.child_insert(id) }
+    id
+}
+
+/// Adds a root directory (its name is the absolute root path).
+pub fn DirSlab.add_root(mut s: DirSlab, path: [u8], wd: i32) -> u32 {
+    s.add(NO_DIR, path, DIR_ROOT, wd)
+}
+
+/// Re-points a live directory at a new parent and name, keeping its children's ids valid. This is
+/// the whole rename cost: one record write plus one name copy.
+pub fn DirSlab.move_to(mut s: DirSlab, id: u32, new_parent: u32, new_name: [u8]) -> bool {
+    if !s.is_live(id) { return false }
+    let old: DirRec = s.recs[id]
+    let indexed: bool = (old.flags & (DIR_LIVE | DIR_MOVING)) == DIR_LIVE
+    if indexed { s.child_remove(id) }
+    let off: u32 = match s.write_name(old, new_name) {
+        .Some(at) => at,
+        .None => {
+            // `write_name` can only fail on the append path before mutating `names` or `recs`, so
+            // re-inserting the unchanged record restores the exact indexed state.
+            if indexed { s.child_insert(id) }
+            return false
+        },
+    }
+    let len: u64 = new_name.len
+    if len > std.u16.MAX.to_u64() { len = std.u16.MAX.to_u64() }
+    s.recs[id] = DirRec {
+        parent: new_parent,
+        name_off: off,
+        name_len: len.to_u16(),
+        flags: old.flags,
+        wd: old.wd,
+    }
+    if old.parent != new_parent {
+        s.tree_unlink(old.parent, id)
+        s.tree_link(new_parent, id)
+    }
+    if indexed { s.child_insert(id) }
+    true
+}
+
+/// Associates an already-allocated record with a kernel watch descriptor.
+pub fn DirSlab.set_wd(mut s: DirSlab, id: u32, wd: i32) -> bool {
+    if !s.is_live(id) { return false }
+    let old: DirRec = s.recs[id]
+    if old.wd == wd { return true }
+    if old.wd >= 0 { s.unbind_wd(old.wd, id) }
+    s.recs[id] = DirRec { parent: old.parent, name_off: old.name_off, name_len: old.name_len, flags: old.flags, wd }
+    if wd >= 0 { s.bind_wd(wd, id) }
+    true
+}
+
+/// Frees a record: unlinks its watch descriptor, empties the slot, and queues the id for reuse.
+/// The kernel owns the inotify watch, so no `inotify_rm_watch` happens here.
+pub fn DirSlab.detach(mut s: DirSlab, id: u32) -> bool {
+    if !s.is_live(id) { return false }
+    let old: DirRec = s.recs[id]
+    s.tree_unlink(old.parent, id)
+    if (old.flags & (DIR_LIVE | DIR_MOVING)) == DIR_LIVE { s.child_remove(id) }
+    if old.wd >= 0 { s.unbind_wd(old.wd, id) } else { s.clear_next_wd_dir(id) }
+    let idx: u64 = id.to_u64()
+    if s.gens.len() <= idx { s.gens.reserve(idx - s.gens.len() + 1u64) }
+    while s.gens.len() <= idx { s.gens.push(0u32) }
+    s.gens[idx] = s.gens[idx].wrapping_add(1u32)
+    s.recs[id] = DirRec { parent: NO_DIR, name_off: old.name_off, name_len: old.name_len, flags: 0, wd: -1 }
+    s.free.push(id)
+    s.live -= 1
+    true
+}
+
+/// Finds a live, non-moving child of parent named name, used when a rename or create arrives and
+/// by the attach walk so a re-arm reuses the record instead of duplicating it. Probes the
+/// open-addressed `(parent, name)` index until `NO_DIR` (no tombstones) in expected O(1);
+/// duplicate live keys (possible via `add`) still answer the lowest id, matching the linear scan
+/// this replaced.
+priv fn slab_find_child_inner(s: DirSlab, parent: u32, name: [u8], prefer_oldest: bool) -> Option<u32> {
+    let cap: u64 = s.child_slots.len()
+    if s.child_live == 0u64 || cap == 0u64 { return .None }
+    let mask: u64 = cap - 1u64
+    let i: u64 = child_hash(parent, name) & mask
+    let steps: u64 = 0u64
+    let best: u32 = NO_DIR
+    let best_fresh: bool = true
+    while steps <= mask {
+        let slot: u32 = s.child_slots[i]
+        if slot == NO_DIR { break }
+        let r: DirRec = s.recs[slot]
+        if (r.flags & (DIR_LIVE | DIR_MOVING)) == DIR_LIVE && r.parent == parent && r.name_len.to_u64() == name.len
+            && std.bytes.eq(s.name(slot), name)
+        {
+            let is_fresh: bool = (r.flags & DIR_FROM_RECONCILE) != 0u16
+            if best == NO_DIR
+                || (prefer_oldest && best_fresh && !is_fresh)
+                || ((!prefer_oldest || best_fresh == is_fresh) && slot < best)
+            {
+                best = slot
+                best_fresh = is_fresh
+            }
+        }
+        i = (i + 1u64) & mask
+        steps += 1u64
+    }
+    if best == NO_DIR { .None } else { .Some(best) }
+}
+
+pub fn DirSlab.find_child(s: DirSlab, parent: u32, name: [u8]) -> Option<u32> {
+    slab_find_child_inner(s, parent, name, false)
+}
+
+/// Like `find_child`, but prefers a live record without `DIR_FROM_RECONCILE` over a fresh
+/// replacement added beside it during `WalkMode.Reconcile`, breaking ties by lowest id.
+priv fn slab_find_child_oldest(s: DirSlab, parent: u32, name: [u8]) -> Option<u32> {
+    slab_find_child_inner(s, parent, name, true)
+}
+
+pub fn DirSlab.dir_of_wd(s: DirSlab, wd: i32) -> Option<u32> { s.wds.get(wd) }
+
+/// Writes every live record bound to `wd` into `out` in registration order (clearing `out` first).
+pub fn DirSlab.dirs_of_wd(s: DirSlab, wd: i32, mut out: Vec<u32>) {
+    out.clear()
+    let cur: u32 = match s.wds.get(wd) {
+        .Some(h) => h,
+        .None => return,
+    }
+    while cur != NO_DIR {
+        out.push(cur)
+        cur = s.next_wd_dir(cur)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum WdMoving { Any, ExcludeMoving, OnlyMoving }
+
+priv fn slab_find_wd(s: DirSlab, slab_root: u32, wd: i32, skip: u32, moving: WdMoving, inside: bool) -> Option<u32> {
+    let cur: u32 = match s.dir_of_wd(wd) { .Some(h) => h, .None => return .None }
+    while cur != NO_DIR {
+        if cur != skip && s.is_live(cur) {
+            let mov_ok: bool = match moving {
+                .Any => true,
+                .ExcludeMoving => !slab_in_moving_subtree(s, cur),
+                .OnlyMoving => slab_in_moving_subtree(s, cur),
+            }
+            if mov_ok && slab_is_descendant_any(s, cur, slab_root) == inside { return .Some(cur) }
+        }
+        cur = s.next_wd_dir(cur)
+    }
+    .None
+}
+
+/// Finds the first live record bound to `wd` at or below `slab_root` (excluding `skip` and, when
+/// `has_moving` is true, records inside a `DIR_MOVING` subtree), without allocating.
+priv fn slab_find_wd_in_root(s: DirSlab, slab_root: u32, wd: i32, skip: u32, has_moving: bool) -> Option<u32> {
+    slab_find_wd(s, slab_root, wd, skip, if has_moving { .ExcludeMoving } else { .Any }, true)
+}
+
+/// Finds the first live record bound to `wd` at or below `slab_root` (excluding `skip`) that sits
+/// inside a `DIR_MOVING` subtree, without allocating.
+priv fn slab_find_moving_wd_in_root(s: DirSlab, slab_root: u32, wd: i32, skip: u32) -> Option<u32> {
+    slab_find_wd(s, slab_root, wd, skip, .OnlyMoving, true)
+}
+
+/// Whether any live record bound to `wd` lives outside `slab_root`, so removing `wd` from the
+/// kernel would also retire another attached root's watch.
+priv fn slab_wd_shared_outside_root(s: DirSlab, slab_root: u32, wd: i32) -> bool {
+    slab_find_wd(s, slab_root, wd, NO_DIR, .Any, false) is .Some
+}
+
+/// Whether any live record bound to `wd` outside `slab_root` sits inside a `DIR_MOVING` subtree.
+priv fn slab_wd_has_moving_outside_root(s: DirSlab, slab_root: u32, wd: i32) -> bool {
+    slab_find_wd(s, slab_root, wd, NO_DIR, .OnlyMoving, false) is .Some
+}
+/// Walks a record's ancestors into `chain`, returning the chain length and whether the walk
+/// reached a root. `chain[0]` is the record itself and `chain[len - 1]` its topmost ancestor.
+priv fn ancestor_chain(s: DirSlab, id: u32, mut chain: [u32; 256]) -> (u64, bool) {
+    let depth: u64 = 0
+    let cur: u32 = id
+    while depth < MAX_PATH_DEPTH {
+        if !s.is_live(cur) { return (depth, false) }
+        chain[depth] = cur
+        depth += 1
+        let r: DirRec = s.recs[cur]
+        if r.parent == NO_DIR { return (depth, true) }
+        cur = r.parent
+    }
+    (depth, false)
+}
+
+/// Whether `id` is `anc` itself or sits anywhere below it, walking `parent` links. Answers false
+/// for a freed record or a chain that never reaches `anc` within `MAX_PATH_DEPTH`.
+pub fn DirSlab.is_descendant(s: DirSlab, id: u32, anc: u32) -> bool {
+    slab_is_descendant_bounded(s, id, anc, MAX_PATH_DEPTH)
+}
+
+/// How many records the path of `id` has, itself included, so a root alone is `1`. A broken or
+/// over-deep chain answers `MAX_PATH_DEPTH`, which makes a new child below it refuse.
+pub fn DirSlab.depth(s: DirSlab, id: u32) -> u64 {
+    let chain: [u32; 256] = [0; 256]
+    let (depth, complete) = ancestor_chain(s, id, mut chain)
+    if complete { depth } else { MAX_PATH_DEPTH }
+}
+
+/// Rebuilds the absolute path of `id` into `out`. Returns false when an ancestor is
+/// missing or the tree is deeper than `MAX_PATH_DEPTH` (the path is then truncated).
+pub fn DirSlab.write_path(s: DirSlab, id: u32, mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    let chain: [u32; 256] = [0; 256]
+    let (depth, complete) = ancestor_chain(s, id, mut chain)
+    if depth == 0 { return false }
+    let i: u64 = depth
+    while i > 0 {
+        i -= 1
+        let nm: [u8] = s.name(chain[i])
+        out.push_bytes(nm)
+        // A root's own name may already end in a separator (`/` or `C:/`), so the join never
+        // doubles it: `/` + `etc` is `/etc`, never `//etc`.
+        if i != 0 && (nm.len == 0 || nm[nm.len - 1u64] != '/') { out.push_byte('/') }
+    }
+    complete
+}
+
+/// Appends one path component to `out` with exactly one separator between them.
+priv fn push_child(mut out: std.bytes.Bytes, name: [u8]) {
+    if name.len == 0 { return }
+    let sep: bool = out.len() > 0
+    if sep {
+        let view: [u8] = out.view_of()
+        sep = view[view.len - 1u64] != '/'
+    }
+    if sep { out.push_byte('/') }
+    out.push_bytes(name)
+}
+
+/// Rebuilds `id`'s path and appends `name` below it: the absolute path of a child before that
+/// child has a record of its own, so an attach walk and an event emit name it the same way.
+pub fn DirSlab.write_child_path(s: DirSlab, id: u32, name: [u8], mut out: std.bytes.Bytes) -> bool {
+    let ok = s.write_path(id, mut out)
+    push_child(mut out, name)
+    ok
+}
+
+/// Rebuilds the root-relative path of `id` into `out` (no leading slash, empty for the
+/// root itself). Used for the ignore matcher and for the event payload.
+pub fn DirSlab.write_rel(s: DirSlab, id: u32, root: u32, mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    if id == root { return true }
+    let chain: [u32; 256] = [0; 256]
+    let depth: u64 = 0
+    let cur: u32 = id
+    let found: bool = false
+    while depth < MAX_PATH_DEPTH {
+        if cur == root { found = true; break }
+        if !s.is_live(cur) { return false }
+        chain[depth] = cur
+        depth += 1
+        let r: DirRec = s.recs[cur]
+        if r.parent == NO_DIR { break }
+        cur = r.parent
+    }
+    if !found { return false }
+    let i: u64 = depth
+    while i > 0 {
+        i -= 1
+        out.push_bytes(s.name(chain[i]))
+        if i != 0 { out.push_byte('/') }
+    }
+    true
+}
+
+/// The topmost ancestor id of `id`, or `NO_DIR` when the chain is broken.
+pub fn DirSlab.root_of(s: DirSlab, id: u32) -> u32 {
+    let chain: [u32; 256] = [0; 256]
+    let (depth, complete) = ancestor_chain(s, id, mut chain)
+    if !complete || depth == 0 { return NO_DIR }
+    chain[depth - 1]
+}

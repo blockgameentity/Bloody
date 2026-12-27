@@ -1,0 +1,1375 @@
+/// High-level typed Redis commands and fast-path single-reply decoders on [[Client]].
+namespace redis
+
+/// Options for [[Client.set_with]].
+@derive(Copy, Eq, Show)
+pub struct SetOptions {
+    /// Expire time in seconds (`EX`).
+    pub ex_seconds: Option<u64> = .None,
+    /// Expire time in milliseconds (`PX`).
+    pub px_millis: Option<u64> = .None,
+    /// Only set the key if it does not already exist (`NX`).
+    pub nx: bool = false,
+    /// Only set the key if it already exists (`XX`).
+    pub xx: bool = false,
+    /// Retain existing TTL (`KEEPTTL`).
+    pub keep_ttl: bool = false,
+    /// Return the old value stored at key (`GET`).
+    pub get: bool = false,
+}
+
+/// Cursor and keys returned by [[Client.scan]].
+@derive(Eq, Show)
+pub struct ScanResult {
+    pub cursor: u64,
+    pub keys: Vec<str>,
+}
+
+/// Member and score returned by [[Client.zrange_with_scores]].
+@derive(Eq, Show)
+pub struct ScoredMember {
+    pub member: str,
+    pub score: f64,
+}
+
+// ============================================================================
+// Direct Fast-Path Single-Reply Readers (Zero-Alloc on Common Hot Replies)
+// ============================================================================
+
+priv fn tape_kind_type_name(k: TapeKind) -> str {
+    match k {
+        .Null => "null",
+        .SimpleString => "simple_string",
+        .SimpleError => "simple_error",
+        .Int => "integer",
+        .Bulk => "bulk_string",
+        .Array => "array",
+        .Bool => "boolean",
+        .Double => "double",
+        .BigNumber => "big_number",
+        .BulkError => "bulk_error",
+        .Verbatim => "verbatim_string",
+        .Map => "map",
+        .Set => "set",
+        .Push => "push",
+        .Attribute => "attributed",
+    }
+}
+
+@inline
+priv fn tape_check_error(mut c: Client, idx: u64) -> u64 fails { Error } {
+    let cur = tape_unwrap_attr(c.tape, idx)
+    let k = c.tape.node(cur).kind()
+    if k is .SimpleError | .BulkError {
+        let s = client_tape_str(mut c, cur)?
+        fail Error.Server(ServerError.from_owned(move s))
+    }
+    cur
+}
+
+@inline
+priv fn tape_node_into_str(mut c: Client, idx: u64) -> str fails { Error } {
+    let cur = tape_check_error(mut c, idx)?
+    let k = c.tape.node(cur).kind()
+    match k {
+        .SimpleString | .Bulk | .Verbatim | .BigNumber => client_tape_str(mut c, cur)?,
+        _ => fail Error.TypeMismatch { expected: "string", got: tape_kind_type_name(k) },
+    }
+}
+
+@inline
+priv fn tape_node_into_opt_str(mut c: Client, idx: u64) -> Option<str> fails { Error } {
+    let cur = tape_check_error(mut c, idx)?
+    if c.tape.node(cur).kind() is .Null { return .None }
+    .Some(tape_node_into_str(mut c, cur)?)
+}
+
+@inline
+priv fn tape_node_into_bytes(mut c: Client, idx: u64) -> Vec<u8> fails { Error } {
+    let cur = tape_check_error(mut c, idx)?
+    let k = c.tape.node(cur).kind()
+    match k {
+        .Bulk | .SimpleString | .Verbatim => bytes_to_vec(c.tape.bytes_of(cur)),
+        _ => fail Error.TypeMismatch { expected: "bytes", got: tape_kind_type_name(k) },
+    }
+}
+
+@inline
+priv fn tape_node_into_opt_bytes(mut c: Client, idx: u64) -> Option<Vec<u8>> fails { Error } {
+    let cur = tape_check_error(mut c, idx)?
+    if c.tape.node(cur).kind() is .Null { return .None }
+    .Some(tape_node_into_bytes(mut c, cur)?)
+}
+
+@inline
+priv fn tape_node_into_f64(mut c: Client, idx: u64) -> f64 fails { Error } {
+    let cur = tape_check_error(mut c, idx)?
+    let k = c.tape.node(cur).kind()
+    match k {
+        .Double => c.tape.double_of(cur),
+        .Int => c.tape.int_of(cur).to_f64(),
+        .Bulk => parse_resp_double_bytes(c.tape.bytes_of(cur)) catch {
+            _ => fail Error.TypeMismatch { expected: "f64", got: "bulk_string" }
+        },
+        .SimpleString => parse_resp_double_bytes(c.tape.bytes_of(cur)) catch {
+            _ => fail Error.TypeMismatch { expected: "f64", got: "simple_string" }
+        },
+        _ => fail Error.TypeMismatch { expected: "f64", got: tape_kind_type_name(k) },
+    }
+}
+
+/// Requires a sequence tape kind (`.Array`, `.Set`, or `.Push`); callers that accept `.Null`
+/// (such as `tape_open_array`) must handle it before calling.
+@inline
+priv fn tape_require_array(k: TapeKind) fails { Error } {
+    if !(k is .Array | .Set | .Push) {
+        fail Error.TypeMismatch { expected: "array", got: tape_kind_type_name(k) }
+    }
+}
+
+@inline
+priv fn tape_open_array(mut c: Client, idx: u64) -> Option<(u64, u64)> fails { Error } {
+    let cur = tape_check_error(mut c, idx)?
+    let nd = c.tape.node(cur)
+    let k = nd.kind()
+    if k is .Null { return .None }
+    tape_require_array(k)?
+    .Some((cur + 1, nd.a()))
+}
+
+priv fn tape_node_into_str_vec(mut c: Client, idx: u64) -> Vec<str> fails { Error } {
+    let (first, count) = match tape_open_array(mut c, idx)? {
+        .None => return [],
+        .Some(pair) => pair,
+    }
+    let out: Vec<str> = Vec.with_capacity(count)
+    let child = first
+    for _ in 0..count {
+        out.push(tape_node_into_str(mut c, child)?)
+        child = c.tape.next_sibling(child)
+    }
+    out
+}
+/// Fast path for reading an expected `+OK\r\n` reply directly from `c.rx`.
+/// Falls back to the full incremental decoder on partial reads, errors, pushes, or attributes.
+priv fn client_read_ok_fast(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    if c.rx_pos >= c.rx.len() {
+        client_read_more(mut c, deadline_ns)?
+    }
+    if c.decoder.active is .Idle &&
+       c.rx.len() - c.rx_pos >= 5 &&
+       5 <= c.decoder.limits.max_frame_bytes &&
+       2 <= c.decoder.limits.max_line_len {
+        let bs = c.rx.view_of()
+        let p = c.rx_pos
+        if bs[p] == '+' && bs[p + 1] == 'O' && bs[p + 2] == 'K' && bs[p + 3] == '\r' && bs[p + 4] == '\n' {
+            client_consume_rx(mut c, p + 5)
+            return
+        }
+    }
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    let k = c.tape.node(root).kind()
+    match k {
+        .SimpleString => {
+            let bs = c.tape.bytes_of(root)
+            if bs.len() == 2 && bs[0] == 'O' && bs[1] == 'K' { return }
+            let got = client_tape_str(mut c, root)?
+            fail Error.TypeMismatch { expected: "OK", got }
+        }
+        .SimpleError | .BulkError => {
+            let s = client_tape_str(mut c, root)?
+            fail Error.Server(ServerError.from_owned(move s))
+        }
+        _ => fail Error.TypeMismatch { expected: "OK", got: tape_kind_type_name(k) },
+    }
+}
+
+/// Fast path for reading an integer (`:<n>\r\n`) reply directly from `c.rx`.
+priv fn client_read_i64_fast(mut c: Client) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    if c.rx_pos >= c.rx.len() {
+        client_read_more(mut c, deadline_ns)?
+    }
+    if c.decoder.active is .Idle && c.rx_pos < c.rx.len() {
+        let bs = c.rx.view_of()
+        let p = c.rx_pos
+        if bs[p] == ':' {
+            let scanned = scan_resp_i64_crlf(bs, p + 1, c.decoder.limits, 0, false)
+            if scanned is .Some((v, next_pos)) {
+                if next_pos - p <= c.decoder.limits.max_frame_bytes {
+                    client_consume_rx(mut c, next_pos)
+                    return v
+                }
+            }
+        }
+    }
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    let k = c.tape.node(root).kind()
+    match k {
+        .Int => c.tape.int_of(root),
+        .SimpleError | .BulkError => {
+            let s = client_tape_str(mut c, root)?
+            fail Error.Server(ServerError.from_owned(move s))
+        }
+        .Bulk => {
+            try { std.num.parse_i64_bytes(c.tape.bytes_of(root))? } catch {
+                std.Malformed { .. } => fail Error.TypeMismatch { expected: "i64", got: "bulk_string" },
+                std.Overflow { .. } => fail Error.TypeMismatch { expected: "i64", got: "bulk_string" },
+            }
+        }
+        .SimpleString => {
+            try { std.num.parse_i64_bytes(c.tape.bytes_of(root))? } catch {
+                std.Malformed { .. } => fail Error.TypeMismatch { expected: "i64", got: "simple_string" },
+                std.Overflow { .. } => fail Error.TypeMismatch { expected: "i64", got: "simple_string" },
+            }
+        }
+        _ => fail Error.TypeMismatch { expected: "i64", got: tape_kind_type_name(k) },
+    }
+}
+
+@derive(Copy)
+priv enum FastOptBulk {
+    Miss,
+    Null,
+    Bulk {
+        body_start: u64,
+        body_end: u64,
+    },
+}
+
+@inline
+priv fn client_consume_rx(mut c: Client, next_pos: u64) {
+    c.rx_pos = next_pos
+    if c.rx_pos >= c.rx.len() {
+        c.rx.clear()
+        c.rx_pos = 0
+    }
+}
+
+priv fn client_scan_opt_bulk_fast(mut c: Client, deadline_ns: u64) -> FastOptBulk needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.rx_pos >= c.rx.len() {
+        client_read_more(mut c, deadline_ns)?
+    }
+    if c.decoder.active is .Idle && c.rx_pos < c.rx.len() {
+        let bs = c.rx.view_of()
+        let p = c.rx_pos
+        let n = bs.len()
+        let tag = bs[p]
+        if tag == '_' &&
+           n - p >= 3 &&
+           3 <= c.decoder.limits.max_frame_bytes &&
+           bs[p + 1] == '\r' &&
+           bs[p + 2] == '\n' {
+            client_consume_rx(mut c, p + 3)
+            return .Null
+        }
+        if tag == '$' {
+            let scanned = scan_resp_i64_crlf(bs, p + 1, c.decoder.limits, 0, true)
+            if scanned is .Some((raw_len, body_start)) {
+                if raw_len == -1 {
+                    if body_start - p <= c.decoder.limits.max_frame_bytes {
+                        client_consume_rx(mut c, body_start)
+                        return .Null
+                    }
+                } else {
+                    let blen = raw_len.to_u64()
+                    let total_wire = (body_start - p).saturating_add(blen).saturating_add(2)
+                    if blen <= c.decoder.limits.max_bulk_len &&
+                       blen <= std.u64.MAX - 2 &&
+                       total_wire <= c.decoder.limits.max_frame_bytes &&
+                       n - body_start >= 2 &&
+                       n - body_start - 2 >= blen {
+                        let body_end = body_start + blen
+                        if bs[body_end] != '\r' || bs[body_end + 1] != '\n' {
+                            c.closed = true
+                            fail Error.Protocol(.InvalidLineEnding)
+                        }
+                        return .Bulk { body_start, body_end }
+                    }
+                }
+            }
+        }
+    }
+    .Miss
+}
+
+/// Fast path for reading an optional UTF-8 string (`$<len>\r\n...\r\n`, `$-1\r\n`, `_\r\n`, `+<str>\r\n`).
+/// Strings <= 23 bytes stay inline in Blood's 24-byte SSO `str` with zero heap allocation.
+priv fn client_read_opt_str_fast(mut c: Client) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let scanned = client_scan_opt_bulk_fast(mut c, deadline_ns)?
+    match scanned {
+        .Null => return .None,
+        .Bulk { body_start, body_end } => {
+            let bs = c.rx.view_of()
+            // Valid RESP bulk frame is complete; decode UTF-8, unconditionally advance
+            // `rx_pos` past it, and mark `c.closed = true` on `InvalidUtf8` (fail closed).
+            let str_res: Result<str, Error> = try {
+                .Ok(std.bytes.to_str(bs[body_start..body_end])?)
+            } catch {
+                std.Malformed { .. } => .Err(Error.Protocol(.InvalidUtf8))
+            }
+            client_consume_rx(mut c, body_end + 2)
+            match move str_res {
+                .Ok(s) => return .Some(s),
+                .Err(err) => {
+                    c.closed = true
+                    fail err
+                },
+            }
+        }
+        .Miss => (),
+    }
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    let k = c.tape.node(root).kind()
+    match k {
+        .Null => .None,
+        .Bulk | .SimpleString | .Verbatim | .BigNumber => .Some(client_tape_str(mut c, root)?),
+        .SimpleError | .BulkError => {
+            let s = client_tape_str(mut c, root)?
+            fail Error.Server(ServerError.from_owned(move s))
+        }
+        _ => fail Error.TypeMismatch { expected: "string_or_null", got: tape_kind_type_name(k) },
+    }
+}
+
+/// Fast path for reading an optional raw byte payload (`$<len>\r\n...\r\n`, `$-1\r\n`, `_\r\n`).
+priv fn client_read_opt_bytes_fast(mut c: Client) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let scanned = client_scan_opt_bulk_fast(mut c, deadline_ns)?
+    match scanned {
+        .Null => return .None,
+        .Bulk { body_start, body_end } => {
+            let out = bytes_to_vec(c.rx.view_of()[body_start..body_end])
+            client_consume_rx(mut c, body_end + 2)
+            return .Some(out)
+        }
+        .Miss => (),
+    }
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    let k = c.tape.node(root).kind()
+    match k {
+        .Null => .None,
+        .Bulk | .SimpleString | .Verbatim => .Some(bytes_to_vec(c.tape.bytes_of(root))),
+        .SimpleError | .BulkError => {
+            let s = client_tape_str(mut c, root)?
+            fail Error.Server(ServerError.from_owned(move s))
+        }
+        _ => fail Error.TypeMismatch { expected: "bytes_or_null", got: tape_kind_type_name(k) },
+    }
+}
+
+// ============================================================================
+// Generic Commands
+// ============================================================================
+
+/// Sends an arbitrary command encoded from `args`, returning the server's [[Value]] reply.
+/// Server error replies (`-` / `!`) fail with `Error.Server`. Pub/Sub subscription commands
+/// (`SUBSCRIBE`, `PSUBSCRIBE`, `SSUBSCRIBE`, `UNSUBSCRIBE`, `PUNSUBSCRIBE`, `SUNSUBSCRIBE`,
+/// ASCII case-insensitive) read validated 3-element confirmations directly from the wire
+/// (including RESP3 `Push` frames) while parking unrelated interleaved pushes: 0-arg `*SUBSCRIBE`
+/// awaits its arity error, 1 target returns its confirmation frame, 2 or more targets return
+/// `Value.Array` of all confirmations, and 0-arg `*UNSUBSCRIBE` (plus named `SUNSUBSCRIBE`,
+/// matching requested target bytes and parking non-matching or earlier unsolicited evictions)
+/// drains behind a pipelined `PING` barrier. Multi-target and barrier-drained batches are bounded
+/// by `limits.max_aggregate_len` and `max_pipeline_rx_bytes`. Unexpected replies (such as `+QUEUED`
+/// in `MULTI`), mid-batch server errors, and `SUNSUBSCRIBE` errors after a confirmation (including
+/// `NOPERM` on the barrier `PING`) close the connection.
+pub fn Client.cmd(mut c: Client, args: [Arg]) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if args.len() == 0 { fail Error.Config("command cannot be empty") }
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_cmd_args(mut c.tx, args)
+    client_finish_cmd_args(mut c, args, .Checked)?
+}
+
+/// Sends an arbitrary command encoded from `args`, returning the raw [[Value]] (including
+/// `SimpleError`, `BulkError`, and `Attributed` wrappers without converting errors into `fail`).
+/// Pub/Sub subscription commands follow [[Client.cmd]] while keeping raw wire wrappers and errors;
+/// mid-batch server errors and `SUNSUBSCRIBE` errors after a confirmation (including `NOPERM` on
+/// the barrier `PING`) still close the connection.
+pub fn Client.cmd_raw(mut c: Client, args: [Arg]) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if args.len() == 0 { fail Error.Config("command cannot be empty") }
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_cmd_args(mut c.tx, args)
+    client_finish_cmd_args(mut c, args, .Raw)?
+}
+
+/// Sends an arbitrary command from string arguments, returning the server's [[Value]] reply.
+/// Follows the same error and Pub/Sub framing rules as [[Client.cmd]].
+pub fn Client.cmd_strs(mut c: Client, args: [str]) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if args.len() == 0 { fail Error.Config("command cannot be empty") }
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_cmd_strs(mut c.tx, args)
+    client_finish_cmd_strs(mut c, args)?
+}
+
+// ============================================================================
+// Connection & Server Commands
+// ============================================================================
+
+/// `PING` — returns `"PONG"`.
+pub fn Client.ping(mut c: Client) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    c.tx.push_bytes("*1\r\n$4\r\nPING\r\n")
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    if c.rx_pos >= c.rx.len() { client_read_more(mut c, deadline_ns)? }
+    if c.decoder.active is .Idle &&
+       c.rx.len() - c.rx_pos >= 7 &&
+       7 <= c.decoder.limits.max_frame_bytes &&
+       4 <= c.decoder.limits.max_line_len {
+        let bs = c.rx.view_of()
+        let p = c.rx_pos
+        if bs[p] == '+' && bs[p + 1] == 'P' && bs[p + 2] == 'O' && bs[p + 3] == 'N' &&
+           bs[p + 4] == 'G' && bs[p + 5] == '\r' && bs[p + 6] == '\n' {
+            client_consume_rx(mut c, p + 7)
+            return "PONG"
+        }
+    }
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    tape_node_into_str(mut c, root)?
+}
+
+/// `PING <message>` — echoes `message`.
+pub fn Client.ping_msg(mut c: Client, message: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let mbs: [u8] = message
+    encode_prefixed_1(mut c.tx, "*2\r\n$4\r\nPING\r\n", mbs)
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    tape_node_into_str(mut c, root)?
+}
+
+/// `ECHO <message>`.
+pub fn Client.echo(mut c: Client, message: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let mbs: [u8] = message
+    encode_prefixed_1(mut c.tx, "*2\r\n$4\r\nECHO\r\n", mbs)
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    tape_node_into_str(mut c, root)?
+}
+
+/// `SELECT <db>`.
+pub fn Client.select(mut c: Client, db: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_prefixed_u64(mut c.tx, "*2\r\n$6\r\nSELECT\r\n", db.to_u64())
+    client_flush_tx(mut c)?
+    client_read_ok_fast(mut c)?
+}
+
+/// `DBSIZE`.
+pub fn Client.dbsize(mut c: Client) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    c.tx.push_bytes("*1\r\n$6\r\nDBSIZE\r\n")
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `FLUSHDB`.
+pub fn Client.flushdb(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    c.tx.push_bytes("*1\r\n$7\r\nFLUSHDB\r\n")
+    client_flush_tx(mut c)?
+    client_read_ok_fast(mut c)?
+}
+
+// ============================================================================
+// String Commands
+// ============================================================================
+
+/// `GET <key>` returning raw bytes or `.None`.
+pub fn Client.get(mut c: Client, key: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_prefixed_1(mut c.tx, "*2\r\n$3\r\nGET\r\n", kbs)
+    client_flush_tx(mut c)?
+    client_read_opt_bytes_fast(mut c)?
+}
+
+/// `GET <key>` returning UTF-8 `str` or `.None`.
+pub fn Client.get_str(mut c: Client, key: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_prefixed_1(mut c.tx, "*2\r\n$3\r\nGET\r\n", kbs)
+    client_flush_tx(mut c)?
+    client_read_opt_str_fast(mut c)?
+}
+
+/// `GET <key>` parsed as `Option<i64>`.
+pub fn Client.get_i64(mut c: Client, key: str) -> Option<i64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    match c.get_str(key)? {
+        .None => .None,
+        .Some(s) => {
+            let bs: [u8] = s
+            let v = try { std.num.parse_i64_bytes(bs)? } catch {
+                std.Malformed { .. } => fail Error.TypeMismatch { expected: "i64", got: "bulk_string" },
+                std.Overflow { .. } => fail Error.TypeMismatch { expected: "i64", got: "bulk_string" },
+            }
+            .Some(v)
+        }
+    }
+}
+
+/// `GET <key>` parsed as `Option<f64>`.
+pub fn Client.get_f64(mut c: Client, key: str) -> Option<f64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    match c.get_str(key)? {
+        .None => .None,
+        .Some(s) => {
+            let bs: [u8] = s
+            let v = parse_resp_double_bytes(bs) catch {
+                _ => fail Error.TypeMismatch { expected: "f64", got: "bulk_string" }
+            }
+            .Some(v)
+        }
+    }
+}
+
+/// `SET <key> <value>` (UTF-8 string value).
+pub fn Client.set(mut c: Client, key: str, value: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    let vbs: [u8] = value
+    encode_prefixed_2(mut c.tx, "*3\r\n$3\r\nSET\r\n", kbs, vbs)
+    client_flush_tx(mut c)?
+    client_read_ok_fast(mut c)?
+}
+
+/// `SET <key> <value>` (binary byte slice value).
+pub fn Client.set_bytes(mut c: Client, key: str, value: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_prefixed_2(mut c.tx, "*3\r\n$3\r\nSET\r\n", kbs, value)
+    client_flush_tx(mut c)?
+    client_read_ok_fast(mut c)?
+}
+
+/// `SET <key> <value> EX <seconds>`.
+pub fn Client.set_ex(mut c: Client, key: str, value: str, seconds: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    let vbs: [u8] = value
+    encode_set_ex_cmd(mut c.tx, kbs, vbs, seconds)
+    client_flush_tx(mut c)?
+    client_read_ok_fast(mut c)?
+}
+
+/// `SET <key> <value> NX` — returns `true` if set, `false` if key already existed.
+pub fn Client.set_nx(mut c: Client, key: str, value: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    let vbs: [u8] = value
+    encode_prefixed_3(mut c.tx, "*4\r\n$3\r\nSET\r\n", kbs, vbs, "NX")
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    let cur = tape_check_error(mut c, root)?
+    !(c.tape.node(cur).kind() is .Null)
+}
+
+/// `SET <key> <value> [EX|PX|NX|XX|KEEPTTL|GET]` returning the raw reply (`SimpleString("OK")`,
+/// `Null`, or previous bulk string when `opts.get` is set).
+pub fn Client.set_with(mut c: Client, key: str, value: [u8], options: SetOptions) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    let argc: u64 = 3
+    if options.ex_seconds is .Some(_) { argc += 2 }
+    if options.px_millis is .Some(_) { argc += 2 }
+    if options.nx { argc += 1 }
+    if options.xx { argc += 1 }
+    if options.keep_ttl { argc += 1 }
+    if options.get { argc += 1 }
+    c.tx.clear()
+    encode_array_header(mut c.tx, argc)
+    encode_bulk_bytes(mut c.tx, "SET")
+    encode_bulk_str(mut c.tx, key)
+    encode_bulk_bytes(mut c.tx, value)
+    if options.ex_seconds is .Some(s) {
+        encode_bulk_bytes(mut c.tx, "EX")
+        encode_bulk_u64(mut c.tx, s)
+    }
+    if options.px_millis is .Some(ms) {
+        encode_bulk_bytes(mut c.tx, "PX")
+        encode_bulk_u64(mut c.tx, ms)
+    }
+    if options.nx { encode_bulk_bytes(mut c.tx, "NX") }
+    if options.xx { encode_bulk_bytes(mut c.tx, "XX") }
+    if options.keep_ttl { encode_bulk_bytes(mut c.tx, "KEEPTTL") }
+    if options.get { encode_bulk_bytes(mut c.tx, "GET") }
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    client_read_reply_value(mut c, deadline_ns)?.check_error()?
+}
+
+priv fn client_read_mget_array(mut c: Client, keys: [str]) -> Option<(u64, u64)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if keys.len() == 0 { return .None }
+    client_ensure_open(c)?
+    c.tx.clear()
+    let total: u64 = 3 + u64_dec_len(keys.len() + 1) + 10
+    for i in 0..keys.len() {
+        let n = keys[i].len()
+        total += 5 + u64_dec_len(n) + n
+    }
+    let _ = c.tx.write_spare(total) { mut w =>
+        w.push('*')
+        spare_push_u64(mut w, keys.len() + 1)
+        w.push_bytes("\r\n$4\r\nMGET\r\n")
+        for i in 0..keys.len() {
+            let bs: [u8] = keys[i]
+            spare_push_bulk(mut w, bs)
+        }
+    }
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    tape_open_array(mut c, root)?
+}
+
+/// `MGET <keys...>` returning one `Option<str>` per requested key.
+pub fn Client.mget_str(mut c: Client, keys: [str]) -> Vec<Option<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let (first, count) = match client_read_mget_array(mut c, keys)? {
+        .None => return [],
+        .Some(pair) => pair,
+    }
+    let out: Vec<Option<str>> = Vec.with_capacity(count)
+    let child = first
+    for _ in 0..count {
+        out.push(tape_node_into_opt_str(mut c, child)?)
+        child = c.tape.next_sibling(child)
+    }
+    out
+}
+
+/// `MGET <keys...>` returning raw `Option<Vec<u8>>` per requested key.
+pub fn Client.mget(mut c: Client, keys: [str]) -> Vec<Option<Vec<u8>>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let (first, count) = match client_read_mget_array(mut c, keys)? {
+        .None => return [],
+        .Some(pair) => pair,
+    }
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity(count)
+    let child = first
+    for _ in 0..count {
+        out.push(tape_node_into_opt_bytes(mut c, child)?)
+        child = c.tape.next_sibling(child)
+    }
+    out
+}
+
+/// `MSET <k1 v1 k2 v2 ...>`.
+pub fn Client.mset(mut c: Client, pairs: [(str, str)]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if pairs.len() == 0 { return }
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_array_header(mut c.tx, pairs.len() * 2 + 1)
+    encode_bulk_bytes(mut c.tx, "MSET")
+    for i in 0..pairs.len() {
+        let (k, v) = pairs[i]
+        encode_bulk_str(mut c.tx, k)
+        encode_bulk_str(mut c.tx, v)
+    }
+    client_flush_tx(mut c)?
+    client_read_ok_fast(mut c)?
+}
+
+/// `APPEND <key> <value>` — returns new byte length.
+pub fn Client.append(mut c: Client, key: str, value: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    let vbs: [u8] = value
+    encode_cmd3(mut c.tx, "APPEND", kbs, vbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `GETDEL <key>`.
+pub fn Client.getdel(mut c: Client, key: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_cmd2(mut c.tx, "GETDEL", kbs)
+    client_flush_tx(mut c)?
+    client_read_opt_str_fast(mut c)?
+}
+
+// ============================================================================
+// Counter Commands
+// ============================================================================
+
+/// `INCR <key>`.
+pub fn Client.incr(mut c: Client, key: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_prefixed_1(mut c.tx, "*2\r\n$4\r\nINCR\r\n", kbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `INCRBY <key> <delta>`.
+pub fn Client.incr_by(mut c: Client, key: str, delta: i64) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_prefixed_1_i64(mut c.tx, "*3\r\n$6\r\nINCRBY\r\n", kbs, delta)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `INCRBYFLOAT <key> <delta>`.
+pub fn Client.incr_by_float(mut c: Client, key: str, delta: f64) -> f64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    let dstr = format_resp_f64(delta)
+    let dbs: [u8] = dstr
+    encode_prefixed_2(mut c.tx, "*3\r\n$11\r\nINCRBYFLOAT\r\n", kbs, dbs)
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    tape_node_into_f64(mut c, root)?
+}
+
+/// `DECR <key>`.
+pub fn Client.decr(mut c: Client, key: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_prefixed_1(mut c.tx, "*2\r\n$4\r\nDECR\r\n", kbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `DECRBY <key> <delta>`.
+pub fn Client.decr_by(mut c: Client, key: str, delta: i64) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_prefixed_1_i64(mut c.tx, "*3\r\n$6\r\nDECRBY\r\n", kbs, delta)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+// ============================================================================
+// Key Commands
+// ============================================================================
+
+/// `DEL <key>` — returns number of removed keys (`0` or `1`).
+pub fn Client.del(mut c: Client, key: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_cmd2(mut c.tx, "DEL", kbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `DEL <keys...>`.
+pub fn Client.del_many(mut c: Client, keys: [str]) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if keys.len() == 0 { return 0 }
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_array_header(mut c.tx, keys.len() + 1)
+    encode_bulk_bytes(mut c.tx, "DEL")
+    for i in 0..keys.len() { encode_bulk_str(mut c.tx, keys[i]) }
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `EXISTS <key>`.
+pub fn Client.exists(mut c: Client, key: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_cmd2(mut c.tx, "EXISTS", kbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)? > 0
+}
+
+/// `EXPIRE <key> <seconds>` — returns `true` if timeout was set.
+pub fn Client.expire(mut c: Client, key: str, seconds: i64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_array_header(mut c.tx, 3)
+    encode_bulk_bytes(mut c.tx, "EXPIRE")
+    encode_bulk_str(mut c.tx, key)
+    encode_bulk_i64(mut c.tx, seconds)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)? == 1
+}
+
+/// `PEXPIRE <key> <millis>`.
+pub fn Client.pexpire(mut c: Client, key: str, millis: i64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_array_header(mut c.tx, 3)
+    encode_bulk_bytes(mut c.tx, "PEXPIRE")
+    encode_bulk_str(mut c.tx, key)
+    encode_bulk_i64(mut c.tx, millis)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)? == 1
+}
+
+/// `TTL <key>` (`-2` if missing, `-1` if no expiry, else remaining seconds).
+pub fn Client.ttl(mut c: Client, key: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_cmd2(mut c.tx, "TTL", kbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `PTTL <key>`.
+pub fn Client.pttl(mut c: Client, key: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_cmd2(mut c.tx, "PTTL", kbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `PERSIST <key>`.
+pub fn Client.persist(mut c: Client, key: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_cmd2(mut c.tx, "PERSIST", kbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)? == 1
+}
+
+/// `TYPE <key>`.
+pub fn Client.key_type(mut c: Client, key: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_prefixed_1(mut c.tx, "*2\r\n$4\r\nTYPE\r\n", kbs)
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    tape_node_into_str(mut c, root)?
+}
+
+/// `SCAN <cursor> [MATCH <pattern>] [COUNT <count>]`.
+pub fn Client.scan(mut c: Client, cursor: u64, pattern: Option<str>, count: Option<u64>) -> ScanResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    let argc: u64 = 2
+    if pattern is .Some(_) { argc += 2 }
+    if count is .Some(_) { argc += 2 }
+    c.tx.clear()
+    encode_array_header(mut c.tx, argc)
+    encode_bulk_bytes(mut c.tx, "SCAN")
+    encode_bulk_u64(mut c.tx, cursor)
+    if pattern is .Some(pat) {
+        encode_bulk_bytes(mut c.tx, "MATCH")
+        encode_bulk_str(mut c.tx, pat)
+    }
+    if count is .Some(cnt) {
+        encode_bulk_bytes(mut c.tx, "COUNT")
+        encode_bulk_u64(mut c.tx, cnt)
+    }
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    let (cur_idx, arr_len) = match tape_open_array(mut c, root)? {
+        .None => fail Error.TypeMismatch { expected: "2-element scan array", got: "null" },
+        .Some(pair) => pair,
+    }
+    if arr_len != 2 {
+        fail Error.TypeMismatch { expected: "2-element scan array", got: "array" }
+    }
+    let keys_idx = c.tape.next_sibling(cur_idx)
+    let cur_str = tape_node_into_str(mut c, cur_idx)?
+    let next_cur = try { std.num.parse_u64(cur_str)? } catch {
+        std.Malformed { .. } => fail Error.TypeMismatch { expected: "u64", got: "string" },
+        std.Overflow { .. } => fail Error.TypeMismatch { expected: "u64", got: "string" },
+    }
+    let keys = tape_node_into_str_vec(mut c, keys_idx)?
+    ScanResult { cursor: next_cur, keys }
+}
+
+// ============================================================================
+// Hash Commands
+// ============================================================================
+
+/// `HGET <key> <field>` returning UTF-8 `str` or `.None`.
+pub fn Client.hget_str(mut c: Client, key: str, field: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    let fbs: [u8] = field
+    encode_cmd3(mut c.tx, "HGET", kbs, fbs)
+    client_flush_tx(mut c)?
+    client_read_opt_str_fast(mut c)?
+}
+
+/// `HGET <key> <field>` returning raw bytes or `.None`.
+pub fn Client.hget(mut c: Client, key: str, field: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    let fbs: [u8] = field
+    encode_cmd3(mut c.tx, "HGET", kbs, fbs)
+    client_flush_tx(mut c)?
+    client_read_opt_bytes_fast(mut c)?
+}
+
+/// `HSET <key> <field> <value>` — returns number of newly added fields.
+pub fn Client.hset(mut c: Client, key: str, field: str, value: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    let fbs: [u8] = field
+    let vbs: [u8] = value
+    encode_cmd4(mut c.tx, "HSET", kbs, fbs, vbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `HDEL <key> <field>`.
+pub fn Client.hdel(mut c: Client, key: str, field: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    let fbs: [u8] = field
+    encode_cmd3(mut c.tx, "HDEL", kbs, fbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `HLEN <key>`.
+pub fn Client.hlen(mut c: Client, key: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_cmd2(mut c.tx, "HLEN", kbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `HGETALL <key>` — handles both RESP3 `Map` and RESP2 flat `Array`.
+pub fn Client.hgetall(mut c: Client, key: str) -> Vec<(str, str)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_prefixed_1(mut c.tx, "*2\r\n$7\r\nHGETALL\r\n", kbs)
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    let cur = tape_check_error(mut c, root)?
+    let nd = c.tape.node(cur)
+    let k = nd.kind()
+    if k is .Null { return [] }
+    let pair_count: u64 = if k is .Map {
+        nd.a()
+    } else if k is .Array {
+        let n = nd.a()
+        if (n & 1) != 0 {
+            fail Error.TypeMismatch { expected: "even_array_or_map", got: "odd_array" }
+        }
+        n / 2
+    } else {
+        fail Error.TypeMismatch { expected: "map", got: tape_kind_type_name(k) }
+    }
+    let out: Vec<(str, str)> = Vec.with_capacity(pair_count)
+    let child = cur + 1
+    for _ in 0..pair_count {
+        let ks = tape_node_into_str(mut c, child)?
+        child = c.tape.next_sibling(child)
+        let vs = tape_node_into_str(mut c, child)?
+        child = c.tape.next_sibling(child)
+        out.push((ks, vs))
+    }
+    out
+}
+
+/// `HINCRBY <key> <field> <delta>`.
+pub fn Client.hincrby(mut c: Client, key: str, field: str, delta: i64) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_array_header(mut c.tx, 4)
+    encode_bulk_bytes(mut c.tx, "HINCRBY")
+    encode_bulk_str(mut c.tx, key)
+    encode_bulk_str(mut c.tx, field)
+    encode_bulk_i64(mut c.tx, delta)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+// ============================================================================
+// List Commands
+// ============================================================================
+
+/// `LPUSH <key> <values...>`.
+pub fn Client.lpush(mut c: Client, key: str, values: [str]) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if values.len() == 0 { return 0 }
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_array_header(mut c.tx, values.len() + 2)
+    encode_bulk_bytes(mut c.tx, "LPUSH")
+    encode_bulk_str(mut c.tx, key)
+    for i in 0..values.len() { encode_bulk_str(mut c.tx, values[i]) }
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `RPUSH <key> <values...>`.
+pub fn Client.rpush(mut c: Client, key: str, values: [str]) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if values.len() == 0 { return 0 }
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_array_header(mut c.tx, values.len() + 2)
+    encode_bulk_bytes(mut c.tx, "RPUSH")
+    encode_bulk_str(mut c.tx, key)
+    for i in 0..values.len() { encode_bulk_str(mut c.tx, values[i]) }
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `LPOP <key>`.
+pub fn Client.lpop(mut c: Client, key: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_cmd2(mut c.tx, "LPOP", kbs)
+    client_flush_tx(mut c)?
+    client_read_opt_str_fast(mut c)?
+}
+
+/// `RPOP <key>`.
+pub fn Client.rpop(mut c: Client, key: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_cmd2(mut c.tx, "RPOP", kbs)
+    client_flush_tx(mut c)?
+    client_read_opt_str_fast(mut c)?
+}
+
+/// `LLEN <key>`.
+pub fn Client.llen(mut c: Client, key: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_cmd2(mut c.tx, "LLEN", kbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `LRANGE <key> <start> <stop>`.
+pub fn Client.lrange(mut c: Client, key: str, start: i64, stop: i64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    let nk = kbs.len()
+    let total = 16 + (5 + u64_dec_len(nk) + nk) + 56
+    let _ = c.tx.write_spare(total) { mut w =>
+        w.push_bytes("*4\r\n$6\r\nLRANGE\r\n")
+        spare_push_bulk(mut w, kbs)
+        spare_push_bulk_i64(mut w, start)
+        spare_push_bulk_i64(mut w, stop)
+    }
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    tape_node_into_str_vec(mut c, root)?
+}
+
+// ============================================================================
+// Set Commands
+// ============================================================================
+
+/// `SADD <key> <members...>`.
+pub fn Client.sadd(mut c: Client, key: str, members: [str]) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if members.len() == 0 { return 0 }
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_array_header(mut c.tx, members.len() + 2)
+    encode_bulk_bytes(mut c.tx, "SADD")
+    encode_bulk_str(mut c.tx, key)
+    for i in 0..members.len() { encode_bulk_str(mut c.tx, members[i]) }
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `SREM <key> <members...>`.
+pub fn Client.srem(mut c: Client, key: str, members: [str]) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if members.len() == 0 { return 0 }
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_array_header(mut c.tx, members.len() + 2)
+    encode_bulk_bytes(mut c.tx, "SREM")
+    encode_bulk_str(mut c.tx, key)
+    for i in 0..members.len() { encode_bulk_str(mut c.tx, members[i]) }
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `SISMEMBER <key> <member>`.
+pub fn Client.sismember(mut c: Client, key: str, member: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    let mbs: [u8] = member
+    encode_cmd3(mut c.tx, "SISMEMBER", kbs, mbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)? == 1
+}
+
+/// `SCARD <key>`.
+pub fn Client.scard(mut c: Client, key: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_cmd2(mut c.tx, "SCARD", kbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `SMEMBERS <key>` — handles both RESP3 `Set` and RESP2 `Array`.
+pub fn Client.smembers(mut c: Client, key: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_prefixed_1(mut c.tx, "*2\r\n$8\r\nSMEMBERS\r\n", kbs)
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    tape_node_into_str_vec(mut c, root)?
+}
+
+// ============================================================================
+// Sorted Set Commands
+// ============================================================================
+
+/// `ZADD <key> <score> <member>`.
+pub fn Client.zadd(mut c: Client, key: str, score: f64, member: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    let sstr = format_resp_f64(score)
+    let sbs: [u8] = sstr
+    let mbs: [u8] = member
+    encode_cmd4(mut c.tx, "ZADD", kbs, sbs, mbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `ZSCORE <key> <member>`.
+pub fn Client.zscore(mut c: Client, key: str, member: str) -> Option<f64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    let mbs: [u8] = member
+    encode_prefixed_2(mut c.tx, "*3\r\n$6\r\nZSCORE\r\n", kbs, mbs)
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    let cur = tape_check_error(mut c, root)?
+    if c.tape.node(cur).kind() is .Null { return .None }
+    .Some(tape_node_into_f64(mut c, cur)?)
+}
+
+/// `ZCARD <key>`.
+pub fn Client.zcard(mut c: Client, key: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    encode_prefixed_1(mut c.tx, "*2\r\n$5\r\nZCARD\r\n", kbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `ZRANGE <key> <start> <stop> WITHSCORES` — handles both RESP3 nested `[member, score]` pairs
+/// and RESP2 flat `[member, score, ...]` arrays.
+pub fn Client.zrange_with_scores(mut c: Client, key: str, start: i64, stop: i64) -> Vec<ScoredMember> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let kbs: [u8] = key
+    let nk = kbs.len()
+    let total = 16 + (5 + u64_dec_len(nk) + nk) + 56 + 17
+    let _ = c.tx.write_spare(total) { mut w =>
+        w.push_bytes("*5\r\n$6\r\nZRANGE\r\n")
+        spare_push_bulk(mut w, kbs)
+        spare_push_bulk_i64(mut w, start)
+        spare_push_bulk_i64(mut w, stop)
+        w.push_bytes("$10\r\nWITHSCORES\r\n")
+    }
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let root = client_read_reply_tape(mut c, deadline_ns)?
+    let (first, count) = match tape_open_array(mut c, root)? {
+        .None => return [],
+        .Some(pair) => pair,
+    }
+    if count == 0 { return [] }
+    let first_inner = tape_unwrap_attr(c.tape, first)
+    if c.tape.node(first_inner).kind() is .Array {
+        let out: Vec<ScoredMember> = Vec.with_capacity(count)
+        let child = first
+        for _ in 0..count {
+            let pcur = tape_check_error(mut c, child)?
+            let pnd = c.tape.node(pcur)
+            tape_require_array(pnd.kind())?
+            if pnd.a() != 2 {
+                fail Error.TypeMismatch { expected: "2-element score pair", got: "array" }
+            }
+            let mb_idx = pcur + 1
+            let sc_idx = c.tape.next_sibling(mb_idx)
+            let mb = tape_node_into_str(mut c, mb_idx)?
+            let sc = tape_node_into_f64(mut c, sc_idx)?
+            out.push(ScoredMember { member: mb, score: sc })
+            child = c.tape.next_sibling(child)
+        }
+        return out
+    }
+    if (count & 1) != 0 {
+        fail Error.TypeMismatch { expected: "even_score_array", got: "odd_array" }
+    }
+    let pairs = count / 2
+    let out: Vec<ScoredMember> = Vec.with_capacity(pairs)
+    let child = first
+    for _ in 0..pairs {
+        let mb = tape_node_into_str(mut c, child)?
+        child = c.tape.next_sibling(child)
+        let sc = tape_node_into_f64(mut c, child)?
+        child = c.tape.next_sibling(child)
+        out.push(ScoredMember { member: mb, score: sc })
+    }
+    out
+}
+
+// ============================================================================
+// Pub/Sub & Transactions & Scripting
+// ============================================================================
+
+/// `PUBLISH <channel> <message>` — returns number of receiving subscribers.
+pub fn Client.publish(mut c: Client, channel: str, message: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    let cbs: [u8] = channel
+    let mbs: [u8] = message
+    encode_cmd3(mut c.tx, "PUBLISH", cbs, mbs)
+    client_flush_tx(mut c)?
+    client_read_i64_fast(mut c)?
+}
+
+/// `SUBSCRIBE <channels...>` — sends the subscription request and reads one `"subscribe"`
+/// confirmation frame per channel straight from the wire (returned as push/array payloads),
+/// parking any interleaved non-confirmation frames in the FIFO push inbox (within
+/// `max_queued_pushes`) and failing closed with `Error.TypeMismatch` on an unexpected frame type.
+pub fn Client.subscribe(mut c: Client, channels: [str]) -> Vec<Vec<Value>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if channels.len() == 0 { return [] }
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_array_header(mut c.tx, channels.len() + 1)
+    encode_bulk_bytes(mut c.tx, "SUBSCRIBE")
+    for i in 0..channels.len() { encode_bulk_str(mut c.tx, channels[i]) }
+    let frame = client_flush_and_read_pubsub(mut c, .Subscribe, channels.len(), [], .Checked)?
+    pubsub_confirms_into_vecs(move frame)?
+}
+
+/// `UNSUBSCRIBE <channels...>` — sends the unsubscribe request and reads one `"unsubscribe"`
+/// confirmation frame per named channel straight from the wire, parking any interleaved
+/// non-confirmation frames in the FIFO push inbox (within `max_queued_pushes`). With no channels,
+/// pipelines a zero-argument `PING` reply barrier after `UNSUBSCRIBE` and loops until that
+/// barrier arrives (`+PONG` or RESP2 Pub/Sub `["pong", ""]`), so active pattern/shard
+/// subscriptions cannot prevent completion; `NOPERM` on the barrier `PING` after confirmations
+/// returns the confirmations, while an `UNSUBSCRIBE` server error drains the barrier and fails.
+/// Unexpected reply types fail closed with `Error.TypeMismatch` and set `is_closed()`.
+pub fn Client.unsubscribe(mut c: Client, channels: [str]) -> Vec<Vec<Value>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_array_header(mut c.tx, channels.len() + 1)
+    encode_bulk_bytes(mut c.tx, "UNSUBSCRIBE")
+    for i in 0..channels.len() { encode_bulk_str(mut c.tx, channels[i]) }
+    let frame = client_flush_and_read_pubsub(mut c, .Unsubscribe, channels.len(), [], .Checked)?
+    pubsub_confirms_into_vecs(move frame)?
+}
+
+/// `MULTI`.
+pub fn Client.multi(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    c.tx.push_bytes("*1\r\n$5\r\nMULTI\r\n")
+    client_flush_tx(mut c)?
+    client_read_ok_fast(mut c)?
+}
+
+/// `EXEC` — returns `.None` if aborted by a watched key, or `.Some(results)`.
+pub fn Client.exec(mut c: Client) -> Option<Vec<Value>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    c.tx.push_bytes("*1\r\n$4\r\nEXEC\r\n")
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let val = client_read_reply_value(mut c, deadline_ns)?.check_error()?
+    match move val {
+        .Null => .None,
+        other => .Some(other.into_array()?),
+    }
+}
+
+/// `DISCARD`.
+pub fn Client.discard_tx(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    c.tx.push_bytes("*1\r\n$7\r\nDISCARD\r\n")
+    client_flush_tx(mut c)?
+    client_read_ok_fast(mut c)?
+}
+
+/// `WATCH <keys...>`.
+pub fn Client.watch(mut c: Client, keys: [str]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if keys.len() == 0 { return }
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_array_header(mut c.tx, keys.len() + 1)
+    encode_bulk_bytes(mut c.tx, "WATCH")
+    for i in 0..keys.len() { encode_bulk_str(mut c.tx, keys[i]) }
+    client_flush_tx(mut c)?
+    client_read_ok_fast(mut c)?
+}
+
+/// `UNWATCH`.
+pub fn Client.unwatch(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    c.tx.push_bytes("*1\r\n$7\r\nUNWATCH\r\n")
+    client_flush_tx(mut c)?
+    client_read_ok_fast(mut c)?
+}
+
+/// `EVAL <script> <keys.len()> <keys...> <args...>`.
+pub fn Client.eval(mut c: Client, script: str, keys: [str], args: [str]) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_ensure_open(c)?
+    c.tx.clear()
+    encode_array_header(mut c.tx, 3 + keys.len() + args.len())
+    encode_bulk_bytes(mut c.tx, "EVAL")
+    encode_bulk_str(mut c.tx, script)
+    encode_bulk_u64(mut c.tx, keys.len())
+    for i in 0..keys.len() { encode_bulk_str(mut c.tx, keys[i]) }
+    for i in 0..args.len() { encode_bulk_str(mut c.tx, args[i]) }
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    client_read_reply_value(mut c, deadline_ns)?.check_error()?
+}

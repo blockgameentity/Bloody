@@ -1,0 +1,1643 @@
+/// Opening prepared K2 reads, name resolution, and `show`/`find` rendering.
+namespace blood.drive;
+
+/// Open a read over one prepared checkout. With the warm preparation's own cursor (`ids`), a lazy
+/// open indexes the admitted declarations and decodes only the rows a command touches; otherwise,
+/// or when the declarations cannot stand for the catalog, every admitted row is decoded here.
+priv fn k2_read_open_with(move prep: Qv2Prepared, move ids: Option<blood.store_v2.Session>, open: K2Open, std_text: bool) -> K2Read needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let lazy_rows: Option<Vec<K2Def>> = if open is K2Open.Lazy && ids is Option.Some { k2_decl_rows(prep.decls, prep.request) } else { Option<Vec<K2Def>>.None }
+    let decl_at: Map<blood_core.DefName, u64> = Map.new()
+    for i in 0..prep.decls.len() { decl_at.insert(prep.decls[i].name.clone(), i) }
+    let captured: Map<str, blood_core.ContentDigest> = Map.new()
+    for i in 0..prep.captured_paths.len() { captured.insert(prep.captured_paths[i].clone(), prep.captured_digests[i]) }
+    let read = K2Read {
+        pin: prep.pin, request: prep.request, lib: prep.lib, root: prep.root, branch: prep.branch, dirty: prep.dirty, catalog_slot: prep.catalog_slot,
+        defs: [], by_id: Map.new(), by_id_names: Map.new(), by_stem: Map.new(), by_display: Map.new(), public_names: [], captured, skipped: 0u64,
+        decls: prep.decls, decl_at, sites: prep.sites, ids, std_text
+    }
+    match lazy_rows {
+        Option.Some(rows) => {
+            // The index answers from the declarations, so the pin must still name the fence they were admitted at.
+            if !read.pin.verify() { fail blood.query.QueryFault.Source(.Superseded) }
+            read.defs = rows
+        }
+        Option.None => {
+            let entries = read.pin.entries()?
+            for e in entries {
+                let path: str = match read.decl_at.get_cloned(e.name) {
+                    Option.Some(at) => read.decls[at].path.clone()
+                    Option.None => ""
+                }
+                read.by_id.insert(e.id, read.defs.len())
+                read.by_id_names.insert(e.id, k2_display(e.name))
+                read.defs.push(k2_index_row(.Some(e.id), e.name, path, false, blood.PackageTrust.User))
+            }
+            let all: Vec<u64> = []
+            for i in 0..read.defs.len() { all.push(i) }
+            k2_load(mut read, all)?
+        }
+    }
+    for i in 0..read.defs.len() {
+        read.by_display.push_entry<str, u64>(read.defs[i].display.clone(), i)
+        if !read.defs[i].private { read.public_names.push(read.defs[i].display.clone()) }
+    }
+    // Dot candidates are populated on demand (`k2_ensure_all_dots` and friends).
+    read.dots_done = Vec.filled(read.defs.len(), false)
+    read
+}
+
+/// Loads `rows` (via `k2_need` when `text`, else `k2_load`) and renders any query fault with
+/// `fmt`, so both `show` and `defs` report a query fault as JSON under `--json` and text
+/// otherwise.
+priv fn k2_need_rendered_fmt(mut read: K2Read, rows: Vec<u64>, text: bool, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.sys.Fs } {
+    try { if text { k2_need(mut read, rows)? } else { k2_load(mut read, rows)? } } catch {
+        fault => return Option<blood.diag.Rendered>.Some(k2_render_query_fault(fault, fmt))
+    }
+    Option<blood.diag.Rendered>.None
+}
+
+/// The JSON error kind for a query fault's variant.
+priv fn k2_query_fault_kind(fault: blood.query.QueryFault) -> str {
+    match fault {
+        blood.query.QueryFault.Source(_) => "source"
+        blood.query.QueryFault.Cache(_) => "cache"
+        blood.query.QueryFault.Disk(_) => "disk"
+        blood.query.QueryFault.Conflict(_) => "conflict"
+        blood.query.QueryFault.Producer { .. } => "producer"
+        blood.query.QueryFault.Read(_) => "read"
+        blood.query.QueryFault.Io(_) => "io"
+        blood.query.QueryFault.Invalid => "invalid"
+        blood.query.QueryFault.LinkFrame { .. } => "link_frame"
+        blood.query.QueryFault.CycleNoConvergence | blood.query.QueryFault.MissingMemo | blood.query.QueryFault.MissingFacet | blood.query.QueryFault.MissingInput | blood.query.QueryFault.MissingSeal | blood.query.QueryFault.MissingTrace | blood.query.QueryFault.SchedulerFault | blood.query.QueryFault.Unsettled | blood.query.QueryFault.Unavailable => "query"
+    }
+}
+
+/// One read fault message: a JSON error document under `--json`, plain otherwise.
+priv fn k2_render_query_message(kind: str, msg: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if fmt is blood.diag.RenderFormat.Json {
+        return blood.diag.Rendered.json(blood.diag.ErrorJson { ok: false, error: kind.clone(), message: msg.clone() }, 2u8)
+    }
+    blood.diag.Rendered { text: "error: ${msg}\n", code: 2u8 }
+}
+
+/// Any query fault raised while reading or expanding a witness: a slot-name lookup refused by
+/// the pin, a `k2_need`/`k2_load` fault, or a failed expansion wave. Renders a JSON error
+/// document under `--json`, plain otherwise.
+priv fn k2_render_query_fault(fault: blood.query.QueryFault, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    k2_render_query_message(k2_query_fault_kind(fault), qv2_query_fault_text(fault), fmt)
+}
+
+priv enum K2NameHit {
+    Found { idx: u64 }
+    Ambiguous { candidates: Vec<str>, rows: Vec<u64> }
+    Missing
+}
+
+/// Candidate lists are deduplicated and sorted so a refusal names the same rows in the same order.
+priv fn k2_sorted_unique(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for x in xs {
+        if x != "" && seen.insert(x.clone()) { out.push(x.clone()) }
+    }
+    if out.len() <= 1 { return out }
+    let order = blood.sort_order<str>(out)
+    [out[i].clone() for i in order]
+}
+
+priv fn k2_candidates(read: K2Read, rows: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in rows {
+        let d = read.defs[i]
+        out.push("${d.path}:${d.display}")
+    }
+    k2_sorted_unique(out)
+}
+
+/// Split a `<file>:<name>` selector on its first `:`, skipping a leading Windows drive prefix
+/// (`C:`) so `C:\ws\a.blood:foo` splits after `.blood` and bare `C:\ws\a.blood` returns `.None`.
+/// Both halves stay untrimmed so leading-space filenames are preserved verbatim.
+priv fn k2_split_scoped(name: str) -> Option<(str, str)> {
+    let start = if blood.drive_core.path_is_drive_prefix(name) { 2u64 } else { 0u64 }
+    let tail = name[start..name.len()]
+    let .Some(std.text.Pair { before, after }) = (try std.text.split_once(tail, ":")).ok() else { return .None }
+    .Some((name[0u64..start + before.len()].clone(), after.clone()))
+}
+
+@derive(Copy)
+priv enum K2PathMatch { Exact, ExactOrSuffix }
+
+priv fn k2_resolve_scoped(read: K2Read, first_path: str, second_path: str, match_mode: K2PathMatch, want: str) -> K2NameHit {
+    if (first_path == "" && second_path == "") || want == "" { return .Missing }
+    let a_first: Vec<u64> = []
+    let a_second: Vec<u64> = []
+    let b_first: Vec<u64> = []
+    let b_second: Vec<u64> = []
+    let c: Vec<u64> = []
+    let d: Vec<u64> = []
+    let dot_want = ".$want"
+    let allow_suffix = match_mode is .ExactOrSuffix && first_path != ""
+        && !qv2_has_parent_segment(false, first_path)
+    for i in 0..read.defs.len() {
+        let x = read.defs[i]
+        let x_path = cli_path_key(x.path)
+        let exact_first = first_path != "" && x_path == first_path
+        let exact_second = !exact_first && second_path != "" && x_path == second_path
+        let suffix_path = allow_suffix && !exact_first && !exact_second
+            && q_file_suffix_hit(x_path, first_path)
+        if !exact_first && !exact_second && !suffix_path { continue }
+        let exact_name = x.display == want
+        let suffix_name = !exact_name && x.display.ends_with(dot_want)
+        if exact_first && exact_name { a_first.push(i) }
+        else if exact_second && exact_name { a_second.push(i) }
+        else if exact_first && suffix_name { b_first.push(i) }
+        else if exact_second && suffix_name { b_second.push(i) }
+        else if suffix_path && exact_name { c.push(i) }
+        else if suffix_path && suffix_name { d.push(i) }
+    }
+    if a_first.len() > 0 { return k2_one_or_many(read, a_first) }
+    if a_second.len() > 0 { return k2_one_or_many(read, a_second) }
+    if b_first.len() > 0 { return k2_one_or_many(read, b_first) }
+    if b_second.len() > 0 { return k2_one_or_many(read, b_second) }
+    if c.len() > 0 { return k2_one_or_many(read, c) }
+    if d.len() > 0 { return k2_one_or_many(read, d) }
+    .Missing
+}
+
+priv fn k2_abs_root(flavor: std.path.PathFlavor, root: str, cwd: str) -> str {
+    if cli_split_root_in(flavor, root).is_abs { return root.clone() }
+    if root == "" || root == "." { return cwd.clone() }
+    std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, root))
+}
+
+priv fn k2_scoped_paths(root: str, raw_path: str, package_cache: Option<str> = .None) -> Option<(str, str, K2PathMatch)> {
+    if read_store_path(package_cache, raw_path) is .Some(virt) {
+        return .Some((virt, "", K2PathMatch.Exact))
+    }
+    let flavor = std.path.host_flavor()
+    if k2_is_cwd_anchored(raw_path) {
+        let cwd = blood.drive_core.call_cwd() ?? return .None
+        let rel = qv2_rel_under(flavor, k2_abs_root(flavor, root, cwd), cwd, raw_path) ?? return .None
+        return .Some((cli_path_key(rel), "", K2PathMatch.Exact))
+    }
+    if blood.drive_core.path_is_drive_prefix(raw_path) {
+        let eff_root = if blood.drive_core.path_is_drive_abs(raw_path) {
+            match blood.drive_core.call_cwd() {
+                .Some(cwd) => k2_abs_root(flavor, root, cwd)
+                .None => root.clone()
+            }
+        } else { root.clone() }
+        return .Some((cli_path_key(cli_rel_to_root(eff_root, raw_path)), "", K2PathMatch.Exact))
+    }
+    let ws_path = cli_path_key(raw_path)
+    let is_abs = blood.drive_core.path_is_abs(raw_path)
+    let eff_root = if is_abs && blood.drive_core.call_cwd() is .Some(cwd) { k2_abs_root(flavor, root, cwd) } else { root.clone() }
+    let rel_path = cli_path_key(qv2_rel_key(eff_root, raw_path))
+    if is_abs && rel_path != ws_path {
+        return .Some((rel_path, "", K2PathMatch.Exact))
+    }
+    .Some((ws_path, rel_path, K2PathMatch.ExactOrSuffix))
+}
+
+priv fn k2_resolve_exact_or_priv(read: K2Read, name: str) -> K2NameHit {
+    let exact = read.by_display.get_cloned(name) ?? []
+    if exact.len() == 1 { return K2NameHit.Found { idx: exact[0] } }
+    if exact.len() > 1 {
+        let candidates = k2_candidates(read, exact)
+        return K2NameHit.Ambiguous { candidates, rows: exact }
+    }
+    // `<file>:<name>` selects one file-scoped declaration (public or private), exact path before a
+    // path suffix and exact name before a dotted suffix. CWD-anchored (`.`/`..`/`./`/`../`),
+    // drive-prefixed, and root-stripped absolute selectors match strictly by exact path (failing
+    // closed when an anchored selector resolves outside `read.root`); other selectors check exact
+    // workspace-root-relative then exact CWD-relative, and suffix-match only the raw path key.
+    if k2_split_scoped(name) is .Some((raw_path, raw_want)) && raw_path != "" && raw_want != "" {
+        if k2_scoped_paths(read.root, raw_path, read.package_cache) is .Some((first_path, second_path, match_mode)) {
+            let hit = k2_resolve_scoped(read, first_path, second_path, match_mode, raw_want)
+            if !(hit is .Missing) { return hit }
+        }
+    }
+    let exact_priv: Vec<u64> = []
+    let suffix_priv: Vec<u64> = []
+    for i in 0..read.defs.len() {
+        let d = read.defs[i]
+        if !d.private { continue }
+        if d.display == name { exact_priv.push(i) }
+        else if d.display.ends_with(".$name") { suffix_priv.push(i) }
+    }
+    if exact_priv.len() > 0 { return k2_one_or_many(read, exact_priv) }
+    // Defer private dotted-tail matches when any public definition shares the tail so
+    // `k2_show_pick` prefers public definitions instead of letting a private helper hijack them.
+    if suffix_priv.len() > 0 && k2_tail_matches(read, name).len() == 0 { return k2_one_or_many(read, suffix_priv) }
+    K2NameHit.Missing
+}
+
+/// Normalize raw-identifier segments of a `show` operand. For `<file>:<name>` selectors,
+/// only the symbol half after `:` is normalized so the filename is never rewritten.
+priv fn k2_show_norm_name(name: str) -> str {
+    if k2_split_scoped(name) is .Some((raw_path, raw_want)) {
+        let norm_want = normalize_raw_ident_path(raw_want)
+        return if norm_want == raw_want { name.clone() } else { "$raw_path:$norm_want" }
+    }
+    normalize_raw_ident_path(name)
+}
+
+priv fn k2_one_or_many(read: K2Read, rows: Vec<u64>) -> K2NameHit {
+    if rows.len() == 1 { K2NameHit.Found { idx: rows[0] } }
+    else { K2NameHit.Ambiguous { candidates: k2_candidates(read, rows), rows: rows.clone() } }
+}
+
+priv fn k2_tail_matches(read: K2Read, query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if query == "" { return out }
+    for value in read.public_names {
+        if value == query || value.ends_with(".$query") { out.push(value.clone()) }
+    }
+    k2_sorted_unique(out)
+}
+
+priv fn k2_near_names(read: K2Read, query: str) -> Vec<str> {
+    let prefixed: Vec<str> = []
+    let containing: Vec<str> = []
+    let spelled: Vec<str> = []
+    if query == "" { return prefixed }
+    let tail = show_tail(query)
+    for value in read.public_names {
+        let row_tail = show_tail(value)
+        if row_tail.starts_with(tail) { prefixed.push(value.clone()) }
+        else if value.contains(query) { containing.push(value.clone()) }
+        else if show_subsequence(row_tail, tail) { spelled.push(value.clone()) }
+    }
+    let out = show_head(prefixed, SHOW_NEAR_CAP)
+    let room1 = SHOW_NEAR_CAP - out.len()
+    if room1 > 0 { for c in move show_head(containing, room1) { out.push(move c) } }
+    let room2 = SHOW_NEAR_CAP - out.len()
+    if room2 > 0 { for c in move show_head(spelled, room2) { out.push(move c) } }
+    out
+}
+
+priv enum K2ShowPick {
+    One { idx: u64 }
+    /// Several public definitions match the exact tail; a miss lists them rather than picking one.
+    Many { candidates: Vec<str> }
+    /// No exact tail match: fuzzy near names, which never shadow the dotted-op fallback.
+    Near { candidates: Vec<str> }
+}
+
+priv fn k2_show_pick(read: K2Read, name: str) -> K2ShowPick {
+    let tails = k2_tail_matches(read, name)
+    if tails.len() == 1 {
+        let pub_rows = [i for i in 0..read.defs.len() if !read.defs[i].private && read.defs[i].display == tails[0]]
+        if pub_rows.len() == 1 { return K2ShowPick.One { idx: pub_rows[0] } }
+        if pub_rows.len() > 1 { return K2ShowPick.Many { candidates: k2_candidates(read, pub_rows) } }
+    }
+    if tails.len() > 1 { return K2ShowPick.Many { candidates: tails } }
+    K2ShowPick.Near { candidates: k2_near_names(read, name) }
+}
+
+/// Merge `show`'s `near` picks with edit-distance `typo` suggestions and ambiguous public
+/// parent hints, deduplicated in priority order: exact dotted-tail matches from `near`, then sorted
+/// exact parents, then `typo` (closest first, namespace-scoped), then remaining `near` matches
+/// (prefix, substring, subsequence).
+priv fn k2_merge_near(name: str, near: Vec<str>, parents: Vec<str>, typo: Vec<str>) -> Vec<str> {
+    if near.len() == 0 && parents.len() == 0 && typo.len() == 0 { return [] }
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    if name != "" {
+        for c in near { if show_tail_is(c, name) && seen.insert(c.clone()) { out.push(c.clone()) } }
+    }
+    for c in k2_sorted_unique(parents) { if seen.insert(c.clone()) { out.push(c.clone()) } }
+    for c in typo { if seen.insert(c.clone()) { out.push(c.clone()) } }
+    for c in near { if seen.insert(c.clone()) { out.push(c.clone()) } }
+    out
+}
+
+/// Whether `d` is a test row (a test-file definition or an inline `test` item).
+priv fn k2_is_test_row(read: K2Read, d: K2Def) -> bool {
+    q_is_test_file(d.path) || k2_is_test_decl(read, d)
+}
+
+/// Public non-test definitions under namespace `name` (including nested sub-namespaces, matching
+/// `blood map`), sorted. Empty when `name` is not a namespace prefix (or names one file-scoped
+/// definition or glob).
+priv fn k2_namespace_members(read: K2Read, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if name == "" || name.contains(":") || name.contains("*") || name.ends_with(".") { return out }
+    let seen = Set.new<str>()
+    let prefix = "${name}."
+    for d in read.defs {
+        if !d.private && !k2_is_test_row(read, d) && d.display.starts_with(prefix) {
+            if seen.insert(d.display.clone()) { out.push(d.display.clone()) }
+        }
+    }
+    let order = blood.sort_order<str>(out)
+    [out[i].clone() for i in order]
+}
+
+/// A `show` miss on K2: the read admitted the checkout as it is on disk, so there is no load to
+/// count (a V1 line's "its last load holds N files" would print an empty checkout's zero).
+priv fn k2_show_miss(read: K2Read, name: str, near: Vec<str>, parents: Vec<str>, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let lookup = k2_show_norm_name(name)
+    let ns_name = name.clone()
+    let ns_members = k2_namespace_members(read, name)
+    let has_verbatim_tail = for c in near { if show_tail_is(c, name) { break true } } else { false }
+    if ns_members.len() == 0 && !has_verbatim_tail && lookup != name {
+        ns_members = k2_namespace_members(read, lookup)
+        if ns_members.len() > 0 { ns_name = lookup.clone() }
+    }
+    if ns_members.len() > 0 {
+        let noun = if ns_members.len() == 1 { "definition" } else { "definitions" }
+        let shown = show_head(ns_members, SHOW_NEAR_CAP)
+        let more: str = if ns_members.len() > SHOW_NEAR_CAP { " (and ${ns_members.len() - SHOW_NEAR_CAP} more)" } else { "" }
+        let preview = "${std.text.join(shown, ", ")}$more"
+        let what = "definition `$name` — `$ns_name` is a namespace (${ns_members.len()} ${noun}); run `blood map $ns_name` to list it; contains: $preview"
+        return blood.diag.render_store_error(blood.diag.StoreError.NotFound { what }, fmt)
+    }
+    let line = "definition `$name` — branch ${read.branch} has no such definition"
+    let typo = not_found_near_names(lookup, read.public_names)
+    let merge_key = if has_verbatim_tail { name } else { lookup }
+    let candidates = k2_merge_near(merge_key, near, parents, typo)
+    blood.diag.render_store_error(blood.diag.StoreError.NotFound { what: show_near_line(line, candidates) }, fmt)
+}
+
+priv enum K2ShowDirect {
+    Hit { idx: u64 }
+    Ambiguous { refusal: blood.diag.Rendered }
+    Near { candidates: Vec<str> }
+}
+
+/// Exact, file-scoped, public dotted-tail, and private dotted-tail lookup for one concrete
+/// spelling, shared by `k2_show_target` and `k2_show_resolve_one`.
+priv fn k2_show_direct(read: K2Read, query: str, raw_name: str, fmt: blood.diag.RenderFormat) -> K2ShowDirect {
+    match k2_resolve_exact_or_priv(read, query) {
+        .Found { idx } => return .Hit { idx }
+        .Ambiguous { candidates, .. } => return .Ambiguous { refusal: blood.diag.render_priv_ambiguous(raw_name, candidates, fmt) }
+        .Missing => ()
+    }
+    match k2_show_pick(read, query) {
+        .One { idx } => .Hit { idx }
+        .Many { candidates } => .Ambiguous { refusal: k2_show_miss(read, raw_name, candidates, [], fmt) }
+        .Near { candidates } => .Near { candidates }
+    }
+}
+
+/// One `show` operand, resolved as every mode resolves it: exact, scoped, then public or private
+/// dotted tail. Complete verbatim resolution precedes normalized raw-identifier fallback.
+priv enum K2ShowTarget { Hit { idx: u64 }, Miss { refusal: blood.diag.Rendered } }
+
+priv fn k2_show_target(read: K2Read, name: str, fmt: blood.diag.RenderFormat) -> K2ShowTarget {
+    let near = match k2_show_direct(read, name, name, fmt) {
+        .Hit { idx } => return .Hit { idx }
+        .Ambiguous { refusal } => return .Miss { refusal }
+        .Near { candidates } => candidates
+    }
+    let lookup = k2_show_norm_name(name)
+    if lookup != name {
+        match k2_show_direct(read, lookup, name, fmt) {
+            .Hit { idx } => return .Hit { idx }
+            .Ambiguous { refusal } => return .Miss { refusal }
+            .Near { candidates } => return .Miss { refusal: k2_show_miss(read, name, if near.len() > 0 { near } else { candidates }, [], fmt) }
+        }
+    }
+    .Miss { refusal: k2_show_miss(read, name, near, [], fmt) }
+}
+
+/// Split `name` into `(parent, op_name)` at its last dot when the tail names an operation
+/// (non-empty, no colon and no glob); file-scoped spellings like `a.blood:Svc.op` keep the
+/// whole `<file>:<Svc>` as the parent so `k2_resolve_exact_or_priv` disambiguates it.
+priv fn k2_split_last_dot(name: str) -> Option<(str, str)> {
+    let at: u64 = name.len()
+    let i = 0
+    while i < name.len() {
+        if name.byte(i) == '.' { at = i }
+        i = i + 1
+    }
+    if at >= name.len() || at == 0 { return Option<(str, str)>.None }
+    let op_name = name[at + 1..name.len()].clone()
+    if op_name == "" || op_name.contains(":") { return Option<(str, str)>.None }
+    Option<(str, str)>.Some((name[0u64..at].clone(), op_name))
+}
+
+/// Whether `d` is a service or trait carrying an operation named `op_name`.
+priv fn k2_has_op(d: blood.Def, op_name: str) -> bool {
+    match d.kind {
+        blood.DefKind.Service { ops, .. } | blood.DefKind.Trait { ops, .. } => {
+            for op in ops { if op.name == op_name { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv enum K2ShowHit { Def { idx: u64 }, Op { parent_idx: u64, op_name: str } }
+
+priv enum K2ShowResolved {
+    Hit(K2ShowHit)
+    Miss { refusal: blood.diag.Rendered }
+    Fault { error: blood.diag.Rendered }
+}
+
+priv enum K2ShowAttempt {
+    Hit(K2ShowHit)
+    Ambiguous { refusal: blood.diag.Rendered }
+    Fault { error: blood.diag.Rendered }
+    Missed { near: Vec<str>, parents: Vec<str> }
+}
+
+/// Resolve one concrete spelling (verbatim or normalized) to a definition or service/trait op.
+priv fn k2_show_resolve_one(mut read: K2Read, query: str, raw_name: str, fmt: blood.diag.RenderFormat) -> K2ShowAttempt needs { std.sys.Fs } {
+    // One exact public definition wins over the dotted-op fallback; several exact tails refuse with
+    // their names instead of silently resolving a unique `Parent.op`, matching `k2_show_target`.
+    let candidates: Vec<str> = match k2_show_direct(read, query, raw_name, fmt) {
+        .Hit { idx } => return .Hit(.Def { idx })
+        .Ambiguous { refusal } => return .Ambiguous { refusal }
+        .Near { candidates } => candidates
+    }
+    if !query.contains("*") {
+        if k2_split_last_dot(query) is .Some((parent, op_name)) {
+            let hints: Vec<str> = move candidates
+            let parents_hint: Vec<str> = []
+            let parent_hit = k2_resolve_exact_or_priv(read, parent)
+            // Apply public preference among suffix parents that actually expose `op_name`.
+            if parent_hit is .Missing {
+                let dot_parent = ".$parent"
+                let priv_rows = [i for i in 0..read.defs.len() if read.defs[i].private && read.defs[i].display.ends_with(dot_parent)]
+                if priv_rows.len() > 0 {
+                    let pub_rows = [i for i in 0..read.defs.len() if !read.defs[i].private && read.defs[i].display.ends_with(dot_parent)]
+                    if k2_need_rendered_fmt(mut read, pub_rows, false, fmt) is .Some(error) { return .Fault { error } }
+                    let pub_ops = [r for r in pub_rows if k2_has_op(read.defs[r].def, op_name)]
+                    if pub_ops.len() == 1 { return .Hit(.Op { parent_idx: pub_ops[0], op_name }) }
+                    if pub_ops.len() == 0 { parent_hit = k2_one_or_many(read, priv_rows) }
+                }
+            }
+            let parent_idx: Option<u64> = match parent_hit {
+                .Found { idx } => .Some(idx)
+                // Keep the parent's file-qualified private ambiguity only when the query is
+                // not a real namespace: non-op private rows are filtered out before resolving a
+                // single matching operation parent or reporting ambiguous_priv for several.
+                .Ambiguous { candidates: _, rows: prows } => {
+                    let resolved: Option<u64> = .None
+                    if k2_namespace_members(read, query).len() == 0 {
+                        if k2_need_rendered_fmt(mut read, prows, false, fmt) is .Some(error) { return .Fault { error } }
+                        let op_rows: Vec<u64> = []
+                        for row in prows {
+                            if k2_has_op(read.defs[row].def, op_name) { op_rows.push(row) }
+                        }
+                        if op_rows.len() == 1u64 {
+                            resolved = .Some(op_rows[0])
+                        } else if op_rows.len() > 1u64 {
+                            return .Ambiguous { refusal: blood.diag.render_priv_ambiguous(parent, k2_candidates(read, op_rows), fmt) }
+                        }
+                    }
+                    resolved
+                }
+                .Missing => match k2_show_pick(read, parent) {
+                    .One { idx } => .Some(idx)
+                    .Many { candidates: parents } => {
+                        parents_hint = move parents
+                        .None
+                    }
+                    .Near { .. } => .None
+                }
+            }
+            if parent_idx is .Some(pidx) {
+                if k2_need_rendered_fmt(mut read, [pidx], false, fmt) is .Some(error) { return .Fault { error } }
+                let parent = read.defs[pidx]
+                if k2_has_op(parent.def, op_name) {
+                    return .Hit(.Op { parent_idx: pidx, op_name })
+                }
+            }
+            return .Missed { near: hints, parents: parents_hint }
+        }
+    }
+    .Missed { near: candidates, parents: [] }
+}
+
+/// Resolve one `show` name to a definition or a service/trait operation. Complete verbatim
+/// resolution (exact, scoped, public tail, private tail, dotted-op) runs before normalized raw-identifier
+/// fallback so normalized exact matches never shadow verbatim quoted-test suffixes.
+priv fn k2_show_resolve(mut read: K2Read, name: str, fmt: blood.diag.RenderFormat) -> K2ShowResolved needs { std.sys.Fs } {
+    let (near, parents) = match k2_show_resolve_one(mut read, name, name, fmt) {
+        .Hit(hit) => return .Hit(hit)
+        .Ambiguous { refusal } => return .Miss { refusal }
+        .Fault { error } => return .Fault { error }
+        .Missed { near, parents } => (near, parents)
+    }
+    let lookup = k2_show_norm_name(name)
+    if lookup != name {
+        match k2_show_resolve_one(mut read, lookup, name, fmt) {
+            .Hit(hit) => return .Hit(hit)
+            .Ambiguous { refusal } => return .Miss { refusal }
+            .Fault { error } => return .Fault { error }
+            .Missed { near: norm_near, parents: norm_parents } => {
+                let pick_near = if near.len() > 0 { near } else { norm_near }
+                let pick_parents = if parents.len() > 0 { parents } else { norm_parents }
+                return .Miss { refusal: k2_show_miss(read, name, pick_near, pick_parents, fmt) }
+            }
+        }
+    }
+    .Miss { refusal: k2_show_miss(read, name, near, parents, fmt) }
+}
+
+@derive(std.Json)
+priv struct ShowDocMemberJson {
+    priv name: str
+    @std.Json(omit_empty: true) priv ty: str = ""
+    priv doc: str = ""
+}
+
+@derive(std.Json)
+priv struct ShowDocJson {
+    priv ok: bool
+    priv name: str
+    priv hash: str
+    priv file: str
+    priv sig: str
+    priv doc: str
+    priv member_docs: Vec<ShowDocMemberJson> = []
+    priv text: str
+}
+
+@derive(std.Json)
+priv struct ShowDocItemJson {
+    priv name: str
+    priv hash: str
+    priv file: str
+    priv sig: str
+    priv doc: str
+    priv member_docs: Vec<ShowDocMemberJson> = []
+    priv text: str
+}
+
+@derive(std.Json)
+priv struct ShowDocMultiJson {
+    priv ok: bool
+    priv count: u64
+    priv items: Vec<ShowDocItemJson>
+    @std.Json(omit_empty: true) priv missing: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct ShowExpandedMultiJson {
+    priv ok: bool
+    priv count: u64
+    priv items: Vec<ExpandedDefJson>
+    @std.Json(omit_empty: true) priv missing: Vec<str> = []
+}
+
+priv fn k2_sorted_member_docs(members: Map<str, str>) -> Vec<ShowDocMemberJson> {
+    let keys: Vec<str> = [k.clone() for k in members.keys_view()]
+    if keys.len() == 0 { return [] }
+    let order = blood.sort_order<str>(keys)
+    let out: Vec<ShowDocMemberJson> = Vec.with_capacity<ShowDocMemberJson>(order.len())
+    for i in order {
+        let k = keys[i]
+        if members.get_cloned_str(k) is Option.Some(v) && v != "" {
+            out.push(ShowDocMemberJson { name: k.clone(), doc: v })
+        }
+    }
+    out
+}
+
+/// True for terminal-hazard scalars matching `pkg/terminal/sanitize.blood:is_term_hazard`:
+/// C0, DEL, C1 (including NEL and CSI), line and paragraph separators, and the BiDi controls.
+/// With `allow_newlines`, LF and TAB stay readable; CR is still a hazard so standalone it cannot
+/// overwrite earlier terminal lines.
+priv fn k2_is_term_hazard(c: u32, allow_newlines: bool) -> bool {
+    if allow_newlines && (c == 0x0Au32 || c == 0x09u32) { return false }
+    if c >= 0x20u32 && c <= 0x7Eu32 { return false }
+    c < 0x20u32 || c == 0x7Fu32 || (c >= 0x80u32 && c <= 0x9Fu32) || c == 0x061Cu32 || (c >= 0x200Eu32 && c <= 0x200Fu32) || (c >= 0x2028u32 && c <= 0x202Eu32) || (c >= 0x2066u32 && c <= 0x2069u32)
+}
+
+/// Returns the byte offset of the first terminal-hazard scalar in `s`, or `None` when clean.
+priv fn k2_first_term_hazard(s: str, allow_newlines: bool) -> Option<u64> {
+    let b: [u8] = s
+    let at: u64 = 0
+    while at < b.len() {
+        let c: u8 = b[at]
+        if (c >= 0x20u8 && c <= 0x7Eu8) || (allow_newlines && (c == 0x0Au8 || c == 0x09u8)) {
+            at += 1
+            continue
+        }
+        if c < 0x80u8 { return Option.Some(at) }
+        let decoded: Option<std.text.Decoded> = try {
+            Option<std.text.Decoded>.Some(std.bytes.decode_utf8_at(b, at)?)
+        } catch {
+            std.Malformed { .. } => Option<std.text.Decoded>.None
+        }
+        match decoded {
+            Option.Some(d) => {
+                let cp: u32 = d.c
+                if k2_is_term_hazard(cp, allow_newlines) { return Option.Some(at) }
+                at += d.len
+            }
+            Option.None => return Option.Some(at)
+        }
+    }
+    Option.None
+}
+
+priv fn k2_sanitize_from(s: str, allow_newlines: bool, first: u64) -> str {
+    let b: [u8] = s
+    let at: u64 = first
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let run: u64 = 0
+    while at < b.len() {
+        let c: u8 = b[at]
+        if (c >= 0x20u8 && c <= 0x7Eu8) || (allow_newlines && (c == 0x0Au8 || c == 0x09u8)) {
+            at += 1
+            continue
+        }
+        let decoded: Option<std.text.Decoded> = try {
+            Option<std.text.Decoded>.Some(std.bytes.decode_utf8_at(b, at)?)
+        } catch {
+            std.Malformed { .. } => Option<std.text.Decoded>.None
+        }
+        match decoded {
+            Option.None => {
+                if at > run { out.push_bytes(b[run..at]) }
+                out.push_str("\\x")
+                out.push_hex(c.to_u64(), 2u64, std.enc.Case.Lower)
+                at += 1
+                run = at
+            }
+            Option.Some(d) => {
+                let cp: u32 = d.c
+                if k2_is_term_hazard(cp, allow_newlines) {
+                    if at > run { out.push_bytes(b[run..at]) }
+                    if cp == 0x0Au32 { out.push_str("\\n") }
+                    else if cp == 0x09u32 { out.push_str("\\t") }
+                    else if cp == 0x0Du32 { out.push_str("\\r") }
+                    else if cp == 0x1Bu32 { out.push_str("\\e") }
+                    else if cp < 0x80u32 { out.push_str("\\x"); out.push_hex(cp.to_u64(), 2u64, std.enc.Case.Lower) }
+                    else { out.push_str("\\u{"); out.push_hex(cp.to_u64(), 4u64, std.enc.Case.Lower); out.push_byte('}') }
+                    run = at + d.len
+                }
+                at += d.len
+            }
+        }
+    }
+    if run < b.len() { out.push_bytes(b[run..b.len()]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Escapes terminal-hazard scalars visibly for human-mode `show --docs` and `map` output.
+/// Matches `pkg/terminal/sanitize.blood`'s hazard set and escape forms (`\n`, `\t`, `\r`, `\e`,
+/// `\xNN` for C0/DEL/invalid UTF-8, `\u{NNNN}` for C1 and BiDi controls) without doubling ordinary
+/// backslashes so normal doc comments stay readable.
+/// Kept here because `compiler` does not depend on `pkg/terminal` (which carries TTY FFI), and
+/// `qv2_sanitize_ctrl` stays untouched for its `'?'` stderr-hint contract.
+/// Takes ownership of `s` and returns it unchanged without allocating when no hazard is present.
+priv fn k2_sanitize_terminal_text(move s: str, allow_newlines: bool) -> str {
+    match k2_first_term_hazard(s, allow_newlines) {
+        Option.Some(at) => k2_sanitize_from(s, allow_newlines, at)
+        Option.None => s
+    }
+}
+
+/// Appends a single-line human-mode record with all terminal hazards (including raw newlines and
+/// tabs) visibly escaped so a signature, path, or doc cannot forge lines or emit escapes.
+priv fn k2_push_clean_line(mut out: str, line: str) {
+    // Keeps the borrowed-line dispatch so clean lines are never cloned.
+    match k2_first_term_hazard(line, false) {
+        Option.Some(at) => out.push(k2_sanitize_from(line, false, at))
+        Option.None => out.push(line)
+    }
+    out.push("\n")
+}
+
+/// Escapes terminal-hazard characters in human text while preserving newlines and tabs.
+priv fn sanitize_human_multiline(move text: str) -> str {
+    k2_sanitize_terminal_text(move text, true)
+}
+
+/// Sanitizes a rendered human-mode result (keeping `\n` and `\t`), leaving JSON and exit codes intact.
+priv fn k2_sanitize_human_rendered(fmt: blood.diag.RenderFormat, move res: blood.diag.Rendered) -> blood.diag.Rendered {
+    if fmt is blood.diag.RenderFormat.Json { return res }
+    let code = res.code
+    let doc = move res.doc
+    let compact_text: Option<str> = match move res.compact_text {
+        .Some(compact) => .Some(sanitize_human_multiline(move compact))
+        .None => .None
+    }
+    blood.diag.Rendered { text: sanitize_human_multiline(move res.text), code, doc, compact_text }
+}
+
+/// Sanitizes the entire rendered human-mode output of `ShowMode.Docs` (including misses,
+/// unprintable-definition errors, and query faults) while keeping JSON and exit codes intact.
+priv fn k2_sanitize_docs_rendered(mode: ShowMode, fmt: blood.diag.RenderFormat, move res: blood.diag.Rendered) -> blood.diag.Rendered {
+    if mode is ShowMode.Docs { return k2_sanitize_human_rendered(fmt, move res) }
+    res
+}
+
+priv fn k2_cmd_wants_sanitized(cmd: Command) -> bool {
+    match cmd {
+        Command.Show { mode, .. } => mode is ShowMode.Docs
+        Command.Query { .. } => true
+        _ => false
+    }
+}
+
+priv struct ShowDocLine {
+    priv head: str
+    priv doc: str
+}
+
+priv fn k2_format_show_docs_lines(sig: str, doc: str, lines_in: Vec<ShowDocLine>, typed: bool) -> str {
+    let out = sig.clone()
+    if doc != "" {
+        out.push("\n")
+        out.push(doc)
+    }
+    if lines_in.len() > 0 {
+        out.push("\nMembers:")
+        let sep = if typed { "  // " } else { ": " }
+        for m in lines_in {
+            if m.doc == "" {
+                out.push("\n  ${m.head}")
+            } else {
+                let parts = m.doc.split("\n")
+                out.push("\n  ${m.head}${sep}${parts[0]}")
+                for li in 1..parts.len() {
+                    out.push("\n    ${parts[li]}")
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn k2_format_show_docs_text(sig: str, doc: str, members: Vec<ShowDocMemberJson>) -> str {
+    let lines_in = [ShowDocLine { head: m.name.clone(), doc: m.doc.clone() } for m in members]
+    k2_format_show_docs_lines(sig, doc, lines_in, false)
+}
+
+priv fn k2_def_has_typed_members(d: blood.Def) -> bool {
+    match d.kind {
+        blood.DefKind.Struct { fields, .. } => fields.len() > 0
+        blood.DefKind.Enum { variants, .. } => variants.len() > 0
+        blood.DefKind.Service { ops, .. } | blood.DefKind.Trait { ops, .. } => ops.len() > 0
+        _ => false
+    }
+}
+
+priv fn k2_def_needs_member_slots(d: blood.Def) -> bool {
+    match d.kind {
+        blood.DefKind.Struct { fields, .. } => fields.len() > 0
+        blood.DefKind.Enum { variants, .. } => for v in variants { if v.fields.len() > 0 { break true } } else { false }
+        blood.DefKind.Service { ops, .. } | blood.DefKind.Trait { ops, .. } => ops.len() > 0
+        _ => false
+    }
+}
+
+priv fn k2_print_doc_type(d: blood.Def, p: blood.Presentation, ty: std.meta.Ty) -> Option<str> {
+    let o = blood.print.Out { text: "", indent: 0, spans: [] }
+    try { blood.print.print_type(d, p, ty, mut o)? } catch { blood.Unsupported { .. } => return .None }
+    .Some(o.text)
+}
+
+priv fn k2_doc_field_decl(f: blood.DefField, ty: str) -> str {
+    let vis = if f.private { "priv " } else { "" }
+    "${vis}${blood.print.escape_ident(f.name)}: $ty"
+}
+
+/// Lists all struct fields, enum variants, or trait/service operations in declaration order with
+/// their rendered types or signatures and optional doc comments. Returns `None` when a required
+/// slot name is blank or a member cannot print.
+priv fn k2_type_doc_members(read: K2Read, d: K2Def) -> Option<(Vec<ShowDocMemberJson>, Vec<ShowDocLine>)> {
+    let slots: Vec<str> = if k2_def_needs_member_slots(d.def) {
+        let resolved = k2_slot_names(read, d)
+        for j in 0..resolved.len() { if resolved[j] == "" { return .None } }
+        resolved
+    } else {
+        []
+    }
+    let op_names = k2_op_names(d.def)
+    if op_names.len() > 0 {
+        let sigs = k2_op_sig_lines(d, slots) ?? return .None
+        let json_out = Vec.with_capacity<ShowDocMemberJson>(op_names.len())
+        let text_out = Vec.with_capacity<ShowDocLine>(op_names.len())
+        for i in 0..op_names.len() {
+            let name = op_names[i]
+            let op_sig = sigs[i]
+            let doc = d.sidecar.member_docs.get_cloned_str(name) ?? ""
+            text_out.push(ShowDocLine { head: op_sig.clone(), doc: doc.clone() })
+            json_out.push(ShowDocMemberJson { name: name.clone(), ty: op_sig.clone(), doc })
+        }
+        return .Some((json_out, text_out))
+    }
+    let pres = blood.Presentation {
+        name: d.display.clone()
+        docs: ""
+        locals: []
+        slots
+        type_params: d.sidecar.type_params.clone()
+    }
+    let json_out: Vec<ShowDocMemberJson> = []
+    let text_out: Vec<ShowDocLine> = []
+    match d.def.kind {
+        blood.DefKind.Struct { fields, .. } => {
+            for f in fields {
+                let ty = k2_print_doc_type(d.def, pres, f.ty) ?? return .None
+                let doc = d.sidecar.member_docs.get_cloned_str(f.name) ?? ""
+                text_out.push(ShowDocLine { head: k2_doc_field_decl(f, ty), doc: doc.clone() })
+                json_out.push(ShowDocMemberJson { name: f.name.clone(), ty, doc })
+            }
+        }
+        blood.DefKind.Enum { variants, .. } => {
+            for v in variants {
+                let vname = blood.print.escape_ident(v.name)
+                let vis = if v.private { "priv " } else { "" }
+                let vdoc = d.sidecar.member_docs.get_cloned_str(v.name) ?? ""
+                if v.fields.len() == 0 {
+                    text_out.push(ShowDocLine { head: "${vis}${vname}", doc: vdoc.clone() })
+                    json_out.push(ShowDocMemberJson { name: v.name.clone(), ty: "", doc: vdoc })
+                } else {
+                    let f_tys: Vec<str> = Vec.with_capacity<str>(v.fields.len())
+                    for f in v.fields { f_tys.push(k2_print_doc_type(d.def, pres, f.ty) ?? return .None) }
+                    let (sep, vty) = if blood.print.def_fields_positional(v.fields) {
+                        ("", "(${std.text.join(f_tys, ", ")})")
+                    } else {
+                        let parts: Vec<str> = [k2_doc_field_decl(v.fields[i], f_tys[i]) for i in 0..v.fields.len()]
+                        (" ", "{ ${std.text.join(parts, ", ")} }")
+                    }
+                    text_out.push(ShowDocLine { head: "${vis}${vname}${sep}${vty}", doc: vdoc.clone() })
+                    json_out.push(ShowDocMemberJson { name: v.name.clone(), ty: vty, doc: vdoc })
+                    for i in 0..v.fields.len() {
+                        let f = v.fields[i]
+                        let key = "${v.name}.${f.name}"
+                        let fdoc = d.sidecar.member_docs.get_cloned_str(key) ?? ""
+                        if fdoc != "" {
+                            let fvis = if f.private { "priv " } else { "" }
+                            let head = "${fvis}${vname}.${blood.print.escape_ident(f.name)}: ${f_tys[i]}"
+                            text_out.push(ShowDocLine { head, doc: fdoc.clone() })
+                            json_out.push(ShowDocMemberJson { name: key, ty: f_tys[i].clone(), doc: fdoc })
+                        }
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+    .Some((json_out, text_out))
+}
+
+priv fn k2_show_docs_parts_opt(read: K2Read, idx: u64, source: str) -> Option<(blood.Hash, str, str, str, Vec<ShowDocMemberJson>, str)> {
+    let d = read.defs[idx]
+    let sig = extract_def_sig_with(source, d.display, d.tag, k2_impl_target(read, d))
+    // `FormSidecar.docs` is already stripped once at ingest (`blood.ingest.sourcemap_docs`);
+    // stripping delimiters again would remove literal `///` prefixes from doc lines.
+    let doc = d.sidecar.docs.clone()
+    if k2_def_has_typed_members(d.def) {
+        let (members, text_lines) = k2_type_doc_members(read, d) ?? return .None
+        let text = k2_format_show_docs_lines(sig, doc, text_lines, true)
+        return .Some((d.stem, d.path.clone(), sig, doc, members, text))
+    }
+    let members = k2_sorted_member_docs(d.sidecar.member_docs)
+    let text = k2_format_show_docs_text(sig, doc, members)
+    .Some((d.stem, d.path.clone(), sig, doc, members, text))
+}
+
+/// One definition's documentation parts: checked against the reconstructed source and any
+/// referenced member type slots so a row whose printer fails is unprintable just as in `Full`/`Sig`.
+priv enum K2ShowDocsResult {
+    Ok { stem: blood.Hash, file: str, sig: str, doc: str, member_docs: Vec<ShowDocMemberJson>, text: str }
+    Unprintable { full: str }
+    Fault { error: blood.diag.Rendered }
+}
+
+priv fn k2_show_docs_parts_checked(mut read: K2Read, idx: u64, fmt: blood.diag.RenderFormat) -> K2ShowDocsResult needs { std.sys.Fs } {
+    let slot_err = if k2_def_needs_member_slots(read.defs[idx].def) {
+        k2_need_all_slot_names(mut read, idx, fmt)
+    } else {
+        k2_check_def_slots(mut read, idx, fmt)
+    }
+    if slot_err is Option.Some(error) { return K2ShowDocsResult.Fault { error } }
+    k2_need_impl_target_names(mut read, [idx])
+    let source = k2_def_source(read, read.defs[idx])
+    if source == "" { return K2ShowDocsResult.Unprintable { full: read.defs[idx].display.clone() } }
+    let .Some((stem, file, sig, doc, member_docs, text)) = k2_show_docs_parts_opt(read, idx, source) else {
+        return K2ShowDocsResult.Unprintable { full: read.defs[idx].display.clone() }
+    }
+    K2ShowDocsResult.Ok { stem, file, sig, doc, member_docs, text }
+}
+
+priv enum K2DefPartsResult {
+    Ok { stem: blood.Hash, file: str, text: str }
+    Unprintable { full: str }
+    Fault { error: blood.diag.Rendered }
+}
+
+priv fn k2_render_def_unprintable(full: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let msg = "could not format definition `$full`"
+    if fmt is blood.diag.RenderFormat.Json {
+        return blood.diag.Rendered.json(blood.diag.ErrorJson { ok: false, error: "unsupported", message: msg }, 1u8)
+    }
+    blood.diag.Rendered { text: "error: $msg\n", code: 1u8 }
+}
+
+priv fn k2_op_names(d: blood.Def) -> Vec<str> {
+    match d.kind {
+        blood.DefKind.Service { ops, .. } | blood.DefKind.Trait { ops, .. } => [op.name.clone() for op in ops]
+        _ => []
+    }
+}
+
+priv enum K2OpSigsResult {
+    Ok { lines: Vec<str> }
+    Unprintable { full: str }
+    Fault { error: blood.diag.Rendered }
+}
+
+/// Print compact signatures for a service or trait's operations in declaration order, populating
+/// followed slot names on warm lazy reads so referenced types never print blank.
+priv fn k2_show_op_sigs(mut read: K2Read, idx: u64, fmt: blood.diag.RenderFormat) -> K2OpSigsResult needs { std.sys.Fs } {
+    if k2_need_all_slot_names(mut read, idx, fmt) is Option.Some(error) {
+        return K2OpSigsResult.Fault { error }
+    }
+    let d = read.defs[idx]
+    let full = d.display.clone()
+    let slots = k2_slot_names(read, d)
+    for j in 0..slots.len() { if slots[j] == "" { return K2OpSigsResult.Unprintable { full } } }
+    let .Some(lines) = k2_op_sig_lines(d, slots) else {
+        return K2OpSigsResult.Unprintable { full }
+    }
+    K2OpSigsResult.Ok { lines }
+}
+
+priv fn k2_op_sig_lines(d: K2Def, slots: Vec<str>) -> Option<Vec<str>> {
+    let printed = k2_print_op_sigs(d.def, d.display, d.name.label, d.sidecar, slots, d.open) ?? return .None
+    let lines = Vec.with_capacity<str>(printed.len())
+    for op_text in printed { lines.push(extract_def_sig(op_text, "", "fn")) }
+    .Some(lines)
+}
+
+priv fn k2_show_format(mut read: K2Read, idx: u64, mode: ShowMode, fmt: blood.diag.RenderFormat) -> K2DefPartsResult needs { std.sys.Fs } {
+    if k2_check_def_slots(mut read, idx, fmt) is Option.Some(error) { return K2DefPartsResult.Fault { error } }
+    let d = read.defs[idx]
+    let stem = d.stem
+    let file = d.path.clone()
+    let source = if d.source != "" { d.source.clone() } else {
+        let text = k2_def_text(read, d)
+        if text == "" { return K2DefPartsResult.Unprintable { full: d.display.clone() } }
+        text
+    }
+    if mode is ShowMode.Sig {
+        k2_need_impl_target_names(mut read, [idx])
+        let text = extract_def_sig_with(source, read.defs[idx].display, read.defs[idx].tag, k2_impl_target(read, read.defs[idx]))
+        let op_names = k2_op_names(read.defs[idx].def)
+        if op_names.len() > 0 {
+            match k2_show_op_sigs(mut read, idx, fmt) {
+                K2OpSigsResult.Ok { lines } => for line in lines { text.push("\n  $line") }
+                K2OpSigsResult.Unprintable { full } => return K2DefPartsResult.Unprintable { full }
+                K2OpSigsResult.Fault { error } => return K2DefPartsResult.Fault { error }
+            }
+        }
+        return K2DefPartsResult.Ok { stem, file, text }
+    }
+    K2DefPartsResult.Ok { stem, file, text: source }
+}
+
+priv fn k2_expanded_refused(stub: K2Def, why: str) -> ExpandedImplItem {
+    ExpandedImplItem { name: stub.display.clone(), binding: stub.display.clone(), source: "", error: Option<str>.Some(why.clone()) }
+}
+
+priv fn k2_read_fault_text(f: blood_core.ReadFault) -> str {
+    match f {
+        blood_core.ReadFault.Need(_) => "the derivation needs a product this read did not settle"
+        blood_core.ReadFault.Unavailable => "the expanded definition is unavailable"
+        blood_core.ReadFault.Inconsistent => "the expanded definition is not a well-formed member form"
+    }
+}
+
+/// Print one expanded `@derive` definition. The expansion wave answers `.Generated` with the same
+/// `DefContent` a stored member carries (`generated_content`): decode it as a member form, hydrate
+/// its draft, name each followed slot through this pin's ids and print it with the names the
+/// deriver saved in its sidecar.
+priv fn k2_expanded_one(read: K2Read, stub: K2Def, content: blood_core.DefContent) -> ExpandedImplItem {
+    let member = try { blood.query.decode_form(stub.name.clone(), content)? } catch {
+        fault => return k2_expanded_refused(stub, k2_read_fault_text(fault))
+    }
+    let draft = try { blood.ingest.hydrate_slot_draft(member.form, member.targets)? } catch {
+        blood.drive_core.Corrupt { what, .. } => return k2_expanded_refused(stub, "the expanded form is corrupt: $what")
+        blood.Unsupported { .. } => return k2_expanded_refused(stub, "the expanded form uses a construct the printer does not support")
+    }
+    let slots: Vec<str> = []
+    for t in member.targets {
+        match t {
+            blood.ingest.Target.Follow { lineage } => slots.push(k2_name_at(read.by_id_names, blood.query.as_id(lineage)) ?? "")
+            blood.ingest.Target.Pinned { def } => slots.push(blood.drive_core.short_hash(def))
+        }
+    }
+    let .Some(text) = k2_print_def(draft.def, stub.display, stub.name.label, member.sidecar, slots, draft.open) else {
+        return k2_expanded_refused(stub, "could not format expanded definition")
+    }
+    ExpandedImplItem { name: stub.display.clone(), binding: stub.display.clone(), source: text, error: Option<str>.None }
+}
+
+priv fn k2_expanded_companion_row(read: K2Read, stub: K2Def, comps: Vec<(u64, u64)>, want_idx: u64) -> Option<u64> {
+    for p in comps {
+        if p.0 == want_idx {
+            if p.1 >= stub.slots.len() { return .None }
+            let sid = stub.slots[p.1]
+            if sid.hi == 0u64 && sid.lo == 0u64 { return .None }
+            return read.by_id.get_cloned(sid)
+        }
+    }
+    .None
+}
+
+priv fn k2_expanded_source(read: K2Read, stub: K2Def, bytes: Vec<u8>) -> Vec<ExpandedImplItem> {
+    let content = blood.query.decode_answer<blood_core.DefContent>(bytes) ?? return [
+        k2_expanded_refused(stub, "the derivation answered bytes that are not a definition"),
+    ]
+    let contents = try { blood.query.decode_generated_contents(content)? } catch {
+        fault => return [k2_expanded_refused(stub, k2_read_fault_text(fault))]
+    }
+    let site_info: Option<blood.ingest.PrimaryOutputsSite> = match stub.def.kind {
+        .Impl { derive_site: .Some(site), .. } => blood.ingest.parse_primary_derive_site(site)
+        _ => .None
+    }
+    if contents.len() == 0 {
+        // A 0-op service whose only declared outputs are `{op}` templates legitimately expands to
+        // an empty `GeneratedBatch` with `~outs:0:` (0 total outputs and 0 companions).
+        if site_info is .Some(ps) && ps.total == 0 && ps.companions.len() == 0 { return [] }
+        return [k2_expanded_refused(stub, "derivation produced no definition")]
+    }
+    let comps: Vec<(u64, u64)> = match site_info {
+        .Some(ps) => ps.companions
+        .None => []
+    }
+    let out: Vec<ExpandedImplItem> = Vec.with_capacity<ExpandedImplItem>(contents.len())
+    for row in move contents {
+        let (idx, part) = move row
+        match idx {
+            .None => out.push(k2_expanded_one(read, stub, part))
+            .Some(want) => match k2_expanded_companion_row(read, stub, comps, want) {
+                .Some(row) => out.push(k2_expanded_one(read, read.defs[row], part))
+                .None => out.push(k2_expanded_refused(stub, "companion definition for generated output $want is missing from the prepared catalog"))
+            }
+        }
+    }
+    out
+}
+
+priv fn k2_expanded(read: K2Read, idx: u64) -> ExpandedDefReport needs { std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault } {
+    let target = read.defs[idx]
+    let items: Vec<ExpandedImplItem> = []
+    let stubs: Vec<u64> = []
+    if target.tag == "impl" {
+        if target.def.kind is .Impl { derive_site: .Some(_), ops, .. } && ops.len() == 0 {
+            stubs.push(idx)
+        } else {
+            items.push(ExpandedImplItem { name: target.display.clone(), binding: target.display.clone(), source: k2_def_source(read, target), error: Option<str>.None })
+            return ExpandedDefReport { target: target.display.clone(), binding: target.display.clone(), items }
+        }
+    }
+    for i in 0..read.defs.len() {
+        if i != idx && read.defs[i].attached == .Some(target.id) { stubs.push(i) }
+    }
+    // Nothing in this checkout's catalog is a `@derive` stub of the target: there is no expansion
+    // to run, and the renderer says so rather than printing an unrelated row.
+    if stubs.len() == 0 { return ExpandedDefReport { target: target.display.clone(), binding: target.display.clone(), items } }
+    // Run the same expansion wave a check runs: the stub's `.Generated` answer is the derivation.
+    let products: Vec<blood_core.Product> = [blood.query.member_product(read.defs[s].id, blood_core.Phase.Expand) for s in stubs]
+    let generated = read.pin.expand(read.request, products)?
+    for s in stubs {
+        let stub = read.defs[s]
+        let want = blood.query.member_product(stub.id, blood_core.Phase.Expand)
+        let payload: Option<Vec<u8>> = Option<Vec<u8>>.None
+        for pair in generated { if pair.0 == want { payload = Option<Vec<u8>>.Some(pair.1.clone()) } }
+        match payload {
+            Option.Some(bytes) => {
+                let decoded = k2_expanded_source(read, stub, bytes)
+                items.append_move(move decoded)
+            }
+            Option.None => items.push(k2_expanded_refused(stub, "derivation produced no definition"))
+        }
+    }
+    ExpandedDefReport { target: target.display.clone(), binding: target.display.clone(), items }
+}
+
+priv fn k2_need_all_slot_names(mut read: K2Read, i: u64, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.sys.Fs } {
+    if k2_need_slot_names(mut read, i) { return Option<blood.diag.Rendered>.None }
+    let fault = if !read.pin.verify() { blood.query.QueryFault.Source(.Superseded) } else { blood.query.QueryFault.Source(.Unavailable) }
+    Option<blood.diag.Rendered>.Some(k2_render_query_fault(fault, fmt))
+}
+
+/// A row reconstructed through `k2_def_text` needs its followed slot names; a pin that cannot
+/// name them refuses with the same rendered fault the op printer reports.
+priv fn k2_check_def_slots(mut read: K2Read, idx: u64, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.sys.Fs } {
+    if read.defs[idx].source != "" { return Option<blood.diag.Rendered>.None }
+    k2_need_all_slot_names(mut read, idx, fmt)
+}
+
+priv fn k2_def_text(read: K2Read, d: K2Def) -> str {
+    let slots = k2_slot_names(read, d)
+    for j in 0..slots.len() { if slots[j] == "" { return "" } }
+    k2_print_def(d.def, d.display, d.name.label, d.sidecar, slots, d.open) ?? ""
+}
+
+priv enum K2OpPartsResult {
+    Ok { full: str, stem: blood.Hash, file: str, text: str, sig: str, doc: str }
+    Unprintable { full: str }
+    Fault { error: blood.diag.Rendered }
+}
+
+/// One service/trait operation's rendered parts: qualified full name, owner stem, owner file,
+/// printed operation source, compact qualified signature, and the owner sidecar's member doc.
+/// A failed slot-name lookup reports its rendered fault instead of an unprintable operation.
+priv fn k2_show_op_parts(mut read: K2Read, parent_idx: u64, op_name: str, fmt: blood.diag.RenderFormat) -> K2OpPartsResult needs { std.sys.Fs } {
+    if k2_need_all_slot_names(mut read, parent_idx, fmt) is Option.Some(error) {
+        return K2OpPartsResult.Fault { error }
+    }
+    let d = read.defs[parent_idx]
+    let full = "${d.display}.${op_name}"
+    let slots = k2_slot_names(read, d)
+    for j in 0..slots.len() { if slots[j] == "" { return K2OpPartsResult.Unprintable { full } } }
+    match k2_print_op(d.def, d.display, d.name.label, d.sidecar, slots, d.open, op_name) {
+        Option.Some(op_text) => {
+            let doc = d.sidecar.member_docs.get_cloned_str(op_name) ?? ""
+            let sig = extract_def_sig(op_text, full, "fn")
+            K2OpPartsResult.Ok { full, stem: d.stem, file: d.path.clone(), text: op_text, sig, doc }
+        }
+        Option.None => K2OpPartsResult.Unprintable { full }
+    }
+}
+
+priv fn k2_op_expanded_report(read: K2Read, parent_idx: u64, op_name: str) -> ExpandedDefReport {
+    let parent = read.defs[parent_idx]
+    let full = "${parent.display}.${op_name}"
+    let why = "$full is a ${parent.tag} operation and has no @derive expansion"
+    let items: Vec<ExpandedImplItem> = [ExpandedImplItem { name: full.clone(), binding: full.clone(), source: "", error: .Some(why) }]
+    ExpandedDefReport { target: full.clone(), binding: full, items }
+}
+
+/// One service/trait operation's `--expanded` refusal: it has no `@derive` expansion.
+priv fn k2_render_op_expanded(read: K2Read, parent_idx: u64, op_name: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    render_expanded_def(k2_op_expanded_report(read, parent_idx, op_name), fmt)
+}
+
+/// Render one `--sig` target without line-number gutters for `.Tty` and `.Compact`, attaching
+/// `HumanDoc` only for `.Tty` (matching `ShowMode.Docs` and multi-target `--sig`).
+priv fn k2_render_show_sig_human(text: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty {
+        let item = blood.diag.ShowItemDoc { header: "", text: text.clone(), kind: .Signature }
+        .Some(.ShowMany { items: [item] })
+    } else { .None }
+    blood.diag.Rendered { text: "$text\n", code: 0, doc }
+}
+
+priv fn k2_exec_show_one_raw(mut read: K2Read, name: str, mode: ShowMode, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs, std.sys.Process } {
+    if mode is ShowMode.Expanded { return k2_show_expanded(mut read, name, fmt) }
+    let hit = match k2_show_resolve(mut read, name, fmt) {
+        K2ShowResolved.Hit(value) => value
+        K2ShowResolved.Miss { refusal } => return refusal
+        K2ShowResolved.Fault { error } => return error
+    }
+    match hit {
+        K2ShowHit.Def { idx } => {
+            if k2_need_rendered_fmt(mut read, [idx], true, fmt) is Option.Some(refused) { return refused }
+            if mode is ShowMode.Docs {
+                match k2_show_docs_parts_checked(mut read, idx, fmt) {
+                    K2ShowDocsResult.Ok { stem, file, sig, doc, member_docs, text } => {
+                        let file = read_display_path_one(read.package_cache, file)
+                        let display = read.defs[idx].display.clone()
+                        if fmt is blood.diag.RenderFormat.Json {
+                            return blood.diag.Rendered.json(ShowDocJson { ok: true, name: display, hash: blood.Hash.hex(stem), file, sig, doc, member_docs, text }, 0u8)
+                        }
+                        let human_doc: Option<blood.diag.HumanDoc> = if fmt is .Tty {
+                            .Some(.ShowMany { items: [blood.diag.ShowItemDoc { header: display, location: file, signature: sig, text: text.clone(), kind: .Docs }] })
+                        } else { .None }
+                        return blood.diag.Rendered { text: "$text\n", code: 0, doc: human_doc }
+                    }
+                    K2ShowDocsResult.Unprintable { full } => return k2_render_def_unprintable(full, fmt),
+                    K2ShowDocsResult.Fault { error } => return error,
+                }
+            }
+            match k2_show_format(mut read, idx, mode, fmt) {
+                K2DefPartsResult.Ok { stem, file: _, text } => {
+                    if mode is .Sig && !(fmt is .Json) {
+                        return k2_render_show_sig_human(text, fmt)
+                    }
+                    blood.diag.render_show(read.defs[idx].display, stem, text, fmt)
+                }
+                K2DefPartsResult.Unprintable { full } => return k2_render_def_unprintable(full, fmt),
+                K2DefPartsResult.Fault { error } => return error,
+            }
+        }
+        K2ShowHit.Op { parent_idx, op_name } => {
+            if k2_need_rendered_fmt(mut read, [parent_idx], true, fmt) is Option.Some(refused) { return refused }
+            match k2_show_op_parts(mut read, parent_idx, op_name, fmt) {
+                K2OpPartsResult.Ok { full, stem, file, text: op_text, sig, doc } => {
+                    let h = stem
+                    if mode is ShowMode.Docs {
+                        let file = read_display_path_one(read.package_cache, file)
+                        let text = k2_format_show_docs_text(sig, doc, [])
+                        if fmt is blood.diag.RenderFormat.Json {
+                            return blood.diag.Rendered.json(ShowDocJson { ok: true, name: full, hash: blood.Hash.hex(h), file, sig, doc, member_docs: [], text }, 0u8)
+                        }
+                        let human_doc: Option<blood.diag.HumanDoc> = if fmt is .Tty {
+                            .Some(.ShowMany { items: [blood.diag.ShowItemDoc { header: full, location: file, signature: sig, text: text.clone(), kind: .Docs }] })
+                        } else { .None }
+                        return blood.diag.Rendered { text: "$text\n", code: 0, doc: human_doc }
+                    }
+                    if mode is .Sig && !(fmt is .Json) {
+                        return k2_render_show_sig_human(sig, fmt)
+                    }
+                    if mode is ShowMode.Sig { return blood.diag.render_show(full, h, sig, fmt) }
+                    blood.diag.render_show(full, h, op_text, fmt)
+                }
+                K2OpPartsResult.Unprintable { full } => {
+                    let msg = "could not format operation `$full`"
+                    if fmt is blood.diag.RenderFormat.Json {
+                        return blood.diag.Rendered.json(blood.diag.ErrorJson { ok: false, error: "unsupported", message: msg }, 1u8)
+                    }
+                    return blood.diag.Rendered { text: "error: $msg\n", code: 1u8 }
+                }
+                K2OpPartsResult.Fault { error } => return error
+            }
+        }
+    }
+}
+
+priv enum K2ShowExpandedResult {
+    Ok { report: ExpandedDefReport }
+    Fault { error: blood.diag.Rendered }
+}
+
+/// Expand an already-resolved definition `idx`, returning the structured report and rendering
+/// any pin/query refusal with `fault_fmt` so batch/glob callers propagate `QueryFault`
+/// immediately at exit 2 in the caller's `RenderFormat`.
+priv fn k2_show_expanded_def(mut read: K2Read, idx: u64, fault_fmt: blood.diag.RenderFormat) -> K2ShowExpandedResult needs { std.sys.Fs, std.sys.Process } {
+    if k2_need_rendered_fmt(mut read, [idx], true, fault_fmt) is Option.Some(error) {
+        return K2ShowExpandedResult.Fault { error }
+    }
+    let report0: Option<ExpandedDefReport> = try {
+        Option<ExpandedDefReport>.Some(k2_expanded(read, idx)?)
+    } catch {
+        fault => return K2ShowExpandedResult.Fault { error: k2_render_query_fault(fault, fault_fmt) }
+    }
+    let .Some(report) = report0 else {
+        return K2ShowExpandedResult.Fault { error: k2_render_query_message("query", "the expansion wave produced no answer", fault_fmt) }
+    }
+    .Ok { report }
+}
+
+priv fn k2_show_expanded(mut read: K2Read, name: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs, std.sys.Process } {
+    let hit = match k2_show_resolve(mut read, name, fmt) {
+        K2ShowResolved.Hit(value) => value
+        K2ShowResolved.Miss { refusal } => return refusal
+        K2ShowResolved.Fault { error } => return error
+    }
+    let idx: u64 = match hit {
+        K2ShowHit.Def { idx } => idx
+        K2ShowHit.Op { parent_idx, op_name } => return k2_render_op_expanded(read, parent_idx, op_name, fmt)
+    }
+    match k2_show_expanded_def(mut read, idx, fmt) {
+        .Ok { report } => render_expanded_def(report, fmt)
+        .Fault { error } => error
+    }
+}
+
+priv fn k2_exec_show_many(mut read: K2Read, names: Vec<str>, mode: ShowMode, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs, std.sys.Process } {
+    k2_sanitize_docs_rendered(mode, fmt, k2_exec_show_many_raw(mut read, names, mode, fmt))
+}
+
+priv fn k2_exec_show_many_raw(mut read: K2Read, names: Vec<str>, mode: ShowMode, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs, std.sys.Process } {
+    if names.len() == 1 && !names[0].contains("*") { return k2_exec_show_one_raw(mut read, names[0], mode, fmt) }
+    let seen = Set.new<u64>()
+    let seen_ops = Set.new<str>()
+    let matched: Vec<(str, K2ShowHit)> = []
+    let missing: Vec<str> = []
+    let miss_notes: Vec<str> = []
+    let touched_set = Set.new<u64>()
+    let touched: Vec<u64> = []
+    for query in names {
+        if query.contains("*") {
+            let norm_query = k2_show_norm_name(query)
+            let pat = if norm_query != query
+                && !(for i in 0..read.defs.len() { if q_glob_ci(query, read.defs[i].display) { break true } } else { false })
+                && (for i in 0..read.defs.len() { if q_glob_ci(norm_query, read.defs[i].display) { break true } } else { false })
+            {
+                norm_query
+            } else {
+                query.clone()
+            }
+            let hits: u64 = 0
+            for i in 0..read.defs.len() {
+                if q_glob_ci(pat, read.defs[i].display) {
+                    hits = hits + 1
+                    if seen.insert(i) {
+                        matched.push((read.defs[i].display.clone(), K2ShowHit.Def { idx: i }))
+                        if touched_set.insert(i) { touched.push(i) }
+                    }
+                }
+            }
+            if hits == 0 {
+                missing.push(query.clone())
+                miss_notes.push(k2_show_miss(read, query, [], [], fmt).text.clone())
+            }
+        } else {
+            match k2_show_resolve(mut read, query, fmt) {
+                K2ShowResolved.Hit(value) => match value {
+                    K2ShowHit.Def { idx } => if seen.insert(idx) {
+                        matched.push((read.defs[idx].display.clone(), K2ShowHit.Def { idx }))
+                        if touched_set.insert(idx) { touched.push(idx) }
+                    }
+                    K2ShowHit.Op { parent_idx, op_name } => {
+                        let key = "${parent_idx}:${op_name}"
+                        if seen_ops.insert(key) {
+                            matched.push(("${read.defs[parent_idx].display}.${op_name}", K2ShowHit.Op { parent_idx, op_name }))
+                            if touched_set.insert(parent_idx) { touched.push(parent_idx) }
+                        }
+                    }
+                }
+                K2ShowResolved.Miss { refusal } => {
+                    missing.push(query.clone())
+                    miss_notes.push(refusal.text.clone())
+                }
+                K2ShowResolved.Fault { error } => return error
+            }
+        }
+    }
+    if k2_need_rendered_fmt(mut read, touched, true, fmt) is Option.Some(refused) { return refused }
+    let matched_len = matched.len()
+    let items: Vec<ShowItemJson> = []
+    let doc_items: Vec<ShowDocItemJson> = []
+    let expanded_json: Vec<ExpandedDefJson> = []
+    let expanded_items: Vec<blood.diag.ShowItemDoc> = []
+    let show_notes: Vec<str> = []
+    let human = ""
+    let any_err = false
+    let printed_any = false
+    let path_memo: Map<str, str> = Map.new()
+    for pair in matched {
+        let (raw, hit) = pair
+        if mode is .Expanded {
+            let report = match hit {
+                .Def { idx } => match k2_show_expanded_def(mut read, idx, fmt) {
+                    .Ok { report } => report
+                    .Fault { error } => return error
+                }
+                .Op { parent_idx, op_name } => k2_op_expanded_report(read, parent_idx, op_name)
+            }
+            if fmt is .Json {
+                if expanded_def_has_error(report) { any_err = true }
+                expanded_json.push(expanded_def_json(report))
+            } else {
+                let one = render_expanded_def(report, .Compact)
+                if one.code != 0 { any_err = true }
+                if printed_any { human.push("\n") }
+                human.push(one.text)
+                printed_any = true
+                append_expanded_show_items(mut expanded_items, mut show_notes, report)
+            }
+            continue
+        }
+        match hit {
+            K2ShowHit.Def { idx } => {
+                if mode is .Docs {
+                    match k2_show_docs_parts_checked(mut read, idx, fmt) {
+                        K2ShowDocsResult.Ok { stem, file, sig, doc, member_docs, text } => {
+                            if !(fmt is blood.diag.RenderFormat.Json) {
+                                if printed_any { human.push("\n") }
+                                human.push("$text\n")
+                                printed_any = true
+                            }
+                            doc_items.push(ShowDocItemJson { name: raw.clone(), hash: blood.Hash.hex(stem), file, sig, doc, member_docs, text })
+                        }
+                        K2ShowDocsResult.Unprintable { full } => {
+                            let msg = "error: could not format definition `$full`\n"
+                            any_err = true
+                            let d = read.defs[idx]
+                            if fmt is blood.diag.RenderFormat.Json {
+                                doc_items.push(ShowDocItemJson { name: d.display.clone(), hash: blood.Hash.hex(d.stem), file: d.path.clone(), sig: "", doc: "", member_docs: [], text: msg })
+                            } else {
+                                if printed_any { human.push("\n") }
+                                human.push(msg)
+                                show_notes.push(msg.clone())
+                                printed_any = true
+                            }
+                        }
+                        K2ShowDocsResult.Fault { error } => return error,
+                    }
+                } else {
+                    match k2_show_format(mut read, idx, mode, fmt) {
+                        K2DefPartsResult.Ok { stem: h, file, text } => {
+                            let file = read_display_path(read.package_cache, file, mut path_memo)
+                            let d = read.defs[idx]
+                            if !(fmt is blood.diag.RenderFormat.Json) {
+                                if mode is ShowMode.Sig { human.push("$text\n"); printed_any = true }
+                                else if matched_len == 1 && missing.len() == 0 {
+                                    human.push(blood.diag.render_show(raw, h, text, .Tty).text)
+                                    printed_any = true
+                                }
+                                else {
+                                    if printed_any { human.push("\n") }
+                                    let loc = if file == "" { "" } else { "  $file" }
+                                    human.push("// ${d.display}$loc\n")
+                                    human.push(blood.diag.render_show(raw, h, text, .Tty).text)
+                                    printed_any = true
+                                }
+                            }
+                            items.push(ShowItemJson { name: raw.clone(), hash: blood.Hash.hex(h), file, text })
+                        }
+                        K2DefPartsResult.Unprintable { full } => {
+                            let msg = "error: could not format definition `$full`\n"
+                            any_err = true
+                            let d = read.defs[idx]
+                            if fmt is blood.diag.RenderFormat.Json {
+                                items.push(ShowItemJson { name: d.display.clone(), hash: blood.Hash.hex(d.stem), file: d.path.clone(), text: msg })
+                            } else {
+                                if printed_any { human.push("\n") }
+                                human.push(msg)
+                                show_notes.push(msg.clone())
+                                printed_any = true
+                            }
+                        }
+                        K2DefPartsResult.Fault { error } => return error,
+                    }
+                }
+            }
+            K2ShowHit.Op { parent_idx, op_name } => {
+                match k2_show_op_parts(mut read, parent_idx, op_name, fmt) {
+                    K2OpPartsResult.Fault { error } => return error
+                    K2OpPartsResult.Unprintable { full } => {
+                        let msg = "error: could not format operation `$full`\n"
+                        any_err = true
+                        if fmt is blood.diag.RenderFormat.Json {
+                            let parent = read.defs[parent_idx]
+                            if mode is ShowMode.Docs {
+                                doc_items.push(ShowDocItemJson { name: full, hash: blood.Hash.hex(parent.stem), file: parent.path.clone(), sig: "", doc: "", member_docs: [], text: msg })
+                            } else {
+                                items.push(ShowItemJson { name: full, hash: blood.Hash.hex(parent.stem), file: parent.path.clone(), text: msg })
+                            }
+                        } else {
+                            if printed_any { human.push("\n") }
+                            human.push(msg)
+                            show_notes.push(msg.clone())
+                            printed_any = true
+                        }
+                        continue
+                    }
+                    K2OpPartsResult.Ok { full, stem, file, text: op_text, sig, doc } => {
+                        let file = read_display_path(read.package_cache, file, mut path_memo)
+                        if mode is ShowMode.Docs {
+                            let text = k2_format_show_docs_text(sig, doc, [])
+                            if !(fmt is blood.diag.RenderFormat.Json) {
+                                if printed_any { human.push("\n") }
+                                human.push("$text\n")
+                                printed_any = true
+                            }
+                            doc_items.push(ShowDocItemJson { name: raw.clone(), hash: blood.Hash.hex(stem), file, sig, doc, member_docs: [], text })
+                        } else {
+                            let text = if mode is ShowMode.Sig { sig } else { op_text }
+                            if !(fmt is blood.diag.RenderFormat.Json) {
+                                if mode is ShowMode.Sig { human.push("$text\n"); printed_any = true }
+                                else if matched_len == 1 && missing.len() == 0 {
+                                    human.push(blood.diag.render_show(raw, stem, text, .Tty).text)
+                                    printed_any = true
+                                }
+                                else {
+                                    if printed_any { human.push("\n") }
+                                    let loc = if file == "" { "" } else { "  $file" }
+                                    human.push("// $full$loc\n")
+                                    human.push(blood.diag.render_show(raw, stem, text, .Tty).text)
+                                    printed_any = true
+                                }
+                            }
+                            items.push(ShowItemJson { name: raw.clone(), hash: blood.Hash.hex(stem), file, text })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for item in mut items { item.file = read_display_path(read.package_cache, item.file, mut path_memo) }
+    for item in mut doc_items { item.file = read_display_path(read.package_cache, item.file, mut path_memo) }
+    let out_code: u8 = if missing.len() > 0 { 2u8 } else if any_err { 1u8 } else { 0u8 }
+    if fmt is blood.diag.RenderFormat.Json {
+        if mode is .Expanded {
+            return blood.diag.Rendered.json(ShowExpandedMultiJson { ok: out_code == 0, count: expanded_json.len(), items: expanded_json, missing }, out_code)
+        }
+        if mode is ShowMode.Docs {
+            return blood.diag.Rendered.json(ShowDocMultiJson { ok: out_code == 0u8, count: doc_items.len(), items: doc_items, missing }, out_code)
+        }
+        return blood.diag.Rendered.json(ShowMultiJson { ok: out_code == 0u8, count: items.len(), items, missing }, out_code)
+    }
+    for n in miss_notes { human.push(n) }
+    let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty || out_code != 0 {
+        .Some(build_show_many_doc(mode, items, doc_items, expanded_items, show_notes, miss_notes, matched_len, missing.len()))
+    } else { .None }
+    blood.diag.Rendered { text: human, code: out_code, doc }
+}
+priv fn k2_maybe_sanitize(sanitize: bool, fmt: blood.diag.RenderFormat, move res: blood.diag.Rendered) -> blood.diag.Rendered {
+    if sanitize { k2_sanitize_human_rendered(fmt, move res) } else { res }
+}
+
+priv const STAGED_CATALOG_NOTE: str = "note: staged catalog (unchecked)"
+
+priv fn k2_label_staged_json(move text: str) -> str {
+    let val = std.json.decode<std.json.Value>(text.trim()) ?? return text
+    match move val {
+        .Object { keys, values } => {
+            let obj = std.json.ObjectBuilder { keys, values }
+            obj.push("catalog", .Str { value: "staged" })
+            "${std.json.encode(obj.finish())}\n"
+        }
+        .List { items } => {
+            // Wrap untruncated `map` def-listing arrays so even `[]` stays labeled as staged.
+            let obj = std.json.object()
+            obj.push("catalog", .Str { value: "staged" })
+            obj.keys.push("items")
+            obj.values.push(.List { items })
+            "${std.json.encode(obj.finish())}\n"
+        }
+        _ => text
+    }
+}
+
+priv fn k2_label_staged_doc(move doc: blood.diag.HumanDoc) -> Option<blood.diag.HumanDoc> {
+    match move doc {
+        .Report { title, subtitle, badge, tone, rule, sections, footer_left, footer_right } => {
+            let next_badge = if badge == "" { "staged (unchecked)" } else { "staged, $badge" }
+            let next_tone: blood.diag.ReportTone = if tone is .Neutral { .Warning } else { tone }
+            .Some(.Report { title, subtitle, badge: next_badge, tone: next_tone, rule, sections, footer_left, footer_right })
+        }
+        .Show { text } => .Some(.ShowMany {
+            items: [blood.diag.ShowItemDoc { header: STAGED_CATALOG_NOTE, text, kind: .Source }],
+        })
+        .ShowMany { items, errors } => {
+            let tagged: Vec<blood.diag.ShowItemDoc> = Vec.with_capacity(items.len() + 1)
+            tagged.push(blood.diag.ShowItemDoc { header: STAGED_CATALOG_NOTE, text: "", kind: .Signature })
+            for it in move items { tagged.push(move it) }
+            .Some(.ShowMany { items: move tagged, errors })
+        }
+        .Clean { verb, subject, extra, time } =>
+            .Some(.Clean { verb: "$verb (staged)", subject, extra, time })
+        .Frames { frames, footer_count, footer_refused, footer_note, time } => {
+            let next_note = if footer_note == "" { "staged catalog (unchecked)" } else { "$footer_note; staged catalog (unchecked)" }
+            .Some(.Frames { frames, footer_count, footer_refused, footer_note: next_note, time })
+        }
+        // Fall back to the labeled `Rendered.text` rather than dropping the staged marker.
+        _ => .None
+    }
+}
+
+/// Label every `show`/`map` answer served from an unchecked `staged-catalog` so it is never
+/// presented as accepted/checked. `.Accepted` answers pass through untouched.
+priv fn k2_label_catalog_slot(slot: CatalogSlot, fmt: blood.diag.RenderFormat, move res: blood.diag.Rendered) -> blood.diag.Rendered {
+    if slot is .Accepted { return res }
+    let blood.diag.Rendered { text, code, doc, compact_text } = move res
+    if fmt is .Json {
+        return blood.diag.Rendered { text: k2_label_staged_json(move text), code }
+    }
+    let next_doc: Option<blood.diag.HumanDoc> = match move doc {
+        .Some(d) => k2_label_staged_doc(move d)
+        .None => .None
+    }
+    let next_compact: Option<str> = match move compact_text {
+        .Some(ct) => .Some("$STAGED_CATALOG_NOTE\n$ct")
+        .None => .None
+    }
+    blood.diag.Rendered { text: "$STAGED_CATALOG_NOTE\n$text", code, doc: next_doc, compact_text: next_compact }
+}
+
+/// The read-command dispatcher: `show` and `map` share one prepared checkout and one
+/// pinned read. A moved pin refuses the answer it was about to print.
+pub fn qv2_read_run(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let sanitize = k2_cmd_wants_sanitized(inv.cmd)
+    let fmt = inv.format
+    let ready = match k2_read_prepare(inv, root, mut lib, identity, mut prof) {
+        Result.Ok(value) => value
+        Result.Err(error) => return k2_maybe_sanitize(sanitize, fmt, move error)
+    }
+    let open = k2_open_for(inv.cmd)
+    let K2ReadPrep { prep, ids, std_text } = move ready
+    let read0 = try {
+        Option<K2Read>.Some(k2_read_open_with(move prep, move ids, open, std_text)?)
+    } catch {
+        fault => return k2_maybe_sanitize(sanitize, fmt, k2_render_query_fault(fault, fmt))
+    }
+    let read = match read0 {
+        Option.Some(value) => value
+        Option.None => return k2_maybe_sanitize(sanitize, fmt, k2_render_query_message("query", "the checkout could not be read", fmt))
+    }
+    if !read.pin.verify() {
+        return k2_maybe_sanitize(sanitize, fmt, k2_render_query_fault(blood.query.QueryFault.Source(.Superseded), fmt))
+    }
+    if read_has_external_paths(read.defs.view_of()) {
+        read.package_cache = (try blood.drive_core.resolve_package_cache_for_checkout(read.root, .ReadOnly)).ok()
+    }
+    let slot = read.catalog_slot
+    let out = match inv.cmd {
+        Command.Show { names, mode, all, kind } => match mode {
+            ShowMode.Callers => k2_exec_show_callers(mut read, names, all, kind, fmt)
+            _ => k2_exec_show_many(mut read, names, mode, fmt)
+        }
+        Command.Query { cmd } => k2_exec_query(mut read, cmd, fmt)
+        _ => return blood.diag.Rendered { text: "error: this verb is not a read command\n", code: 2u8 }
+    }
+    k2_label_catalog_slot(slot, fmt, move out)
+}

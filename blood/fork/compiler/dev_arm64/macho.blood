@@ -1,0 +1,292 @@
+/// Thin, position-independent arm64 MH_EXECUTE. File and virtual offsets
+/// coincide except for the preferred 4 GiB slide and the __PAGEZERO guard.
+/// Stub and rodata placement is fixed before code size is known; only the
+/// GOT, writable tables and linkedit follow the executable reservation.
+namespace blood.dev_arm64;
+
+const BASE_VM: u64 = 0x100000000
+pub const VM_PAGE: u64 = 16384
+const TEXT_SECTION: u32 = 3 // stubs, rodata, text
+const INITIAL_NAMES: str = "\0_main\0_blood_dispatch\0"
+
+@derive(Eq, bind.Pack, Copy)
+pub struct Mach {
+    main: u64
+    got: u64
+    data: u64
+    link: u64
+    trie: u64
+    symtab: u64
+    locals: u64
+    indirect: u64
+    strings: u64
+    names: u64
+    limit: u64
+    size: u64
+}
+
+priv fn bind_start(pages: u64) -> u64 { round_up(56 + 22 + 2 * pages, 8) }
+priv fn pool_start(pages: u64, count: u64) -> u64 { round_up(bind_start(pages) + 4 * count, 8) }
+
+priv fn mach_layout(imports: Imports, main: u64, text_end: u64, data_size: u64, name_bytes: u64) -> Mach fails { blood.dev.BackendFault } {
+    if main < rodata_start(imports) || main >= text_end || main & 15 != 0 { fail invalid("bad text range") }
+    if text_end > 0xffffffff || data_size > 0xffffffff || name_bytes > 0xffffffff { fail too_large("Mach-O offsets") }
+    let count = imports.names.len()
+    let pages = round_up(8 * count, VM_PAGE) / VM_PAGE
+    if pages == 0 || pages > 65535 || count > 0x1000000 { fail too_large("chained bind count") }
+    // `dyld_chained_import.name_offset` is 23 bits (bits 9..31, after the 8-bit ordinal and
+    // 1-bit weak flag); each entry starts at `1 + pool` and adds `_` + name + NUL.
+    let pool: u64 = 0
+    for item in imports.names {
+        if 1u64 + pool > 0x7fffffu64 { fail too_large("Mach-O import name offset exceeds 23 bits") }
+        let step = item.name.len() + 2u64
+        if step > 0xffffffffu64 - pool { fail too_large("Mach-O import name pool exceeds 4 GiB") }
+        pool += step
+    }
+    let got = round_up(text_end, VM_PAGE)
+    let data = got + pages * VM_PAGE
+    let link = data + round_up(larger(16, data_size), VM_PAGE)
+    let trie = link + round_up(pool_start(pages, count) + 1 + pool, 8)
+    let symtab = trie + 32
+    // One dispatcher and two local rows per immutable entry (including
+    // spare entries). The n_value field can move without moving its name.
+    let slots = (larger(16, data_size) - 16) / 8
+    let locals = 1 + 2 * slots
+    let indirect = symtab + binfmt.NLIST64_LEN * (locals + 1 + count)
+    let strings = indirect + 8 * count
+    let names = strings + INITIAL_NAMES.len() + pool
+    let limit = round_up(names + name_bytes, 16)
+    let size = limit + signature_size(limit)
+    if size > 0xffffffff { fail too_large("Mach-O image exceeds 4 GiB") }
+    Mach { main, got, data, link, trie, symtab, locals, indirect, strings, names, limit, size }
+}
+
+priv fn fixed(mut b: std.bytes.Bytes, s: str, width: u64) {
+    let end = b.len() + width
+    b.push_str(s)
+    b.resize(end, 0)
+}
+
+priv fn lc(mut b: std.bytes.Bytes, cmd: u32, size: u32) {
+    b.push_u32_le(cmd)
+    b.push_u32_le(size)
+}
+
+priv fn segment(mut b: std.bytes.Bytes, name: str, at: u64, size: u64, prot: u32, count: u32, flags: u32) {
+    lc(mut b, binfmt.LC_SEGMENT_64, 72 + binfmt.SECTION64_LEN.to_u32() * count)
+    fixed(mut b, name, 16)
+    b.push_u64_le(if prot == 0 { 0 } else { BASE_VM + at })
+    b.push_u64_le(if prot == 0 { BASE_VM } else { round_up(size, VM_PAGE) })
+    b.push_u64_le(at)
+    b.push_u64_le(size)
+    b.push_u32_le(prot)
+    b.push_u32_le(prot)
+    b.push_u32_le(count)
+    b.push_u32_le(flags)
+}
+
+priv fn section(mut b: std.bytes.Bytes, seg: str, name: str, at: u64, size: u64, align: u32, flags: u32, first: u32, stride: u32) {
+    fixed(mut b, name, 16)
+    fixed(mut b, seg, 16)
+    b.push_u64_le(BASE_VM + at)
+    b.push_u64_le(size)
+    b.push_u32_le(at.to_u32())
+    b.push_u32_le(align)
+    b.push_u64_le(0)
+    b.push_u32_le(flags)
+    b.push_u32_le(first)
+    b.push_u32_le(stride)
+    b.push_u32_le(0)
+}
+
+priv fn link_command(mut b: std.bytes.Bytes, cmd: u32, at: u64, size: u64) {
+    lc(mut b, cmd, 16)
+    b.push_u32_le(at.to_u32())
+    b.push_u32_le(size.to_u32())
+}
+
+priv fn load_dylib(mut b: std.bytes.Bytes, path: str) {
+    let size = dylib_command_size(path)
+    lc(mut b, binfmt.LC_LOAD_DYLIB, size.to_u32())
+    b.push_u32_le(24)
+    b.push_u32_le(2)
+    b.push_u32_le(0x10000)
+    b.push_u32_le(0x10000)
+    fixed(mut b, path, size - 24)
+}
+
+priv fn mach_header(m: Mach, imports: Imports) -> std.bytes.Bytes fails { blood.dev.BackendFault } {
+    let stubs = stub_start(imports)
+    let rodata = rodata_start(imports)
+    let count = imports.names.len()
+    let b = std.bytes.Bytes.with_capacity(stubs)
+    b.push_u32_le(binfmt.MH_MAGIC_64)
+    b.push_u32_le(binfmt.CPU_TYPE_ARM64)
+    b.push_u32_le(0)
+    b.push_u32_le(binfmt.MH_EXECUTE)
+    b.push_u32_le(if imports.rpath == "" { 14 } else { 16 })
+    b.push_u32_le(0)
+    b.push_u32_le(0x200085) // PIE | TWOLEVEL | DYLDLINK | NOUNDEFS
+    b.push_u32_le(0)
+    segment(mut b, "__PAGEZERO", 0, 0, 0, 0, 0)
+    segment(mut b, "__TEXT", 0, m.got, 5, 3, 0)
+    section(mut b, "__TEXT", "__stubs", stubs, 12 * count, 2, 0x80000408, 0, 12)
+    section(mut b, "__TEXT", "__rodata", rodata, m.main - rodata, 4, 0, 0, 0)
+    section(mut b, "__TEXT", "__text", m.main, m.got - m.main, 4, 0x80000400, 0, 0)
+    segment(mut b, "__DATA_CONST", m.got, m.data - m.got, 3, 1, 0x10)
+    section(mut b, "__DATA_CONST", "__got", m.got, 8 * count, 3, 6, count.to_u32(), 0)
+    segment(mut b, "__DATA", m.data, m.link - m.data, 3, 1, 0)
+    section(mut b, "__DATA", "__blood_tbl", m.data, m.link - m.data, 3, 0, 0, 0)
+    segment(mut b, "__LINKEDIT", m.link, m.size - m.link, 1, 0, 0)
+    link_command(mut b, binfmt.LC_DYLD_CHAINED_FIXUPS, m.link, m.trie - m.link)
+    link_command(mut b, binfmt.LC_DYLD_EXPORTS_TRIE, m.trie, 32)
+    lc(mut b, binfmt.LC_SYMTAB, 24)
+    b.push_u32_le(m.symtab.to_u32())
+    b.push_u32_le((m.locals + 1 + count).to_u32())
+    b.push_u32_le(m.strings.to_u32())
+    b.push_u32_le((m.limit - m.strings).to_u32())
+    lc(mut b, binfmt.LC_DYSYMTAB, 80)
+    b.push_u32_le(0)
+    b.push_u32_le(m.locals.to_u32())
+    b.push_u32_le(m.locals.to_u32())
+    b.push_u32_le(1)
+    b.push_u32_le((m.locals + 1).to_u32())
+    b.push_u32_le(count.to_u32())
+    b.resize(b.len() + 24, 0)
+    b.push_u32_le(m.indirect.to_u32())
+    b.push_u32_le((2 * count).to_u32())
+    b.resize(b.len() + 16, 0)
+    lc(mut b, 14, 32) // LC_LOAD_DYLINKER
+    b.push_u32_le(12)
+    fixed(mut b, "/usr/lib/dyld", 20)
+    lc(mut b, binfmt.LC_BUILD_VERSION, 24)
+    b.push_u32_le(binfmt.PLATFORM_MACOS)
+    b.push_u32_le(0x000f0000)
+    b.push_u32_le(0x000f0000)
+    b.push_u32_le(0)
+    lc(mut b, binfmt.LC_MAIN, 24)
+    b.push_u64_le(m.main)
+    b.push_u64_le(0)
+    load_dylib(mut b, SYSTEM_PATH)
+    if imports.rpath != "" {
+        load_dylib(mut b, RUNTIME_PATH)
+        let size = round_up(12 + imports.rpath.len() + 1, 8)
+        lc(mut b, 0x8000001c, size.to_u32())
+        b.push_u32_le(12)
+        fixed(mut b, imports.rpath, size - 12)
+    }
+    link_command(mut b, binfmt.LC_CODE_SIGNATURE, m.limit, signature_size(m.limit))
+    if round_up(b.len(), 16) != stubs { fail invalid("inconsistent load command size") }
+    let command_size = b.len() - binfmt.MACH_HEADER_LEN
+    b.put_u32_le(binfmt.MH_SIZEOFCMDS_OFF, command_size.to_u32())
+    b
+}
+
+/// `mach_layout` already caps `size <= 0xffff_ffff`, so stub-to-GOT `ADRP` deltas stay within 4 GiB.
+fn require_macho_adrp(ok: bool) requires ok { () }
+
+/// DYLD_CHAINED_PTR_64_OFFSET binds, one independent chain per Darwin VM
+/// page. The stub's ADRP and scaled LDR use 4 KiB instruction pages instead.
+priv fn chained_imports(mut b: std.bytes.Bytes, m: Mach, imports: Imports) {
+    let count = imports.names.len()
+    let pages = (m.data - m.got) / VM_PAGE
+    let a = m.link
+    let binds = bind_start(pages)
+    let pool = pool_start(pages, count)
+    b.put_u32_le(a + 4, 32) // starts
+    b.put_u32_le(a + 8, binds.to_u32())
+    b.put_u32_le(a + 12, pool.to_u32())
+    b.put_u32_le(a + 16, count.to_u32())
+    b.put_u32_le(a + 20, 1)
+    b.put_u32_le(a + 32, 5) // segment count
+    b.put_u32_le(a + 44, 24) // segment index 2
+    b.put_u32_le(a + 56, (22 + 2 * pages).to_u32())
+    b.put_u16_le(a + 60, VM_PAGE.to_u16())
+    b.put_u16_le(a + 62, 6)
+    b.put_u64_le(a + 64, m.got)
+    b.put_u16_le(a + 76, pages.to_u16()) // page_start[] already zero
+    let stubs = stub_start(imports)
+    let off: u64 = 1
+    let code = compiler.a64_new()
+    for i in 0..count {
+        let item = imports.names[i]
+        let ordinal = library_ordinal(item.provider)
+        b.put_u32_le(a + binds + 4 * i, ordinal | (off.to_u32() << 9))
+        let name = "_${item.name}"
+        b.copy_from_str(a + pool + off, name, 0, name.len())
+        off += name.len() + 1
+        let at = m.got + 8 * i
+        let next: u64 = if i + 1 == count || (at + 8) % VM_PAGE == 0 { 0 } else { 2 }
+        b.put_u64_le(at, 0x8000000000000000 | (next << 51) | i)
+        let pc = stubs + 12 * i
+        require_macho_adrp(compiler.adrp_at(mut code, .X16, pc, at))
+        compiler.ldr_x(mut code, .X16, .X16, (at & 4095).to_i32())
+        compiler.br(mut code, .X16)
+    }
+    b.copy_from_slice(stubs, compiler.a64_code(code), 0, compiler.a64_len(code))
+}
+
+priv fn local_symbol(mut b: std.bytes.Bytes, at: u64, name: u64, value: u64) {
+    b.put_u32_le(at, name.to_u32())
+    b.put_u32_le(at + 4, (TEXT_SECTION << 8) | binfmt.N_SECT.to_u32())
+    b.put_u64_le(at + 8, BASE_VM + value)
+}
+
+priv fn symbols(mut b: std.bytes.Bytes, m: Mach, imports: Imports) {
+    // Only _main is exported. The other definitions are for crash lookup.
+    b.copy_from_slice(m.trie, b"\x00\x01_main\x00\x09", 0, 9)
+    let pc = m.main
+    let n: u64 = 0
+    while pc > 0 {
+        let byte = (pc & 127).to_u8()
+        pc >>= 7
+        b.set(m.trie + 11 + n, if pc != 0 { byte | 128 } else { byte })
+        n += 1
+    }
+    b.set(m.trie + 9, (n + 1).to_u8())
+    b.copy_from_str(m.strings, INITIAL_NAMES, 0, INITIAL_NAMES.len())
+    local_symbol(mut b, m.symtab, 7, m.main + DISPATCH_AT)
+    // Keep spare rows local absolute symbols, not empty undefined imports.
+    for i in 1..m.locals {
+        b.put_u32_le(m.symtab + i * binfmt.NLIST64_LEN + 4, binfmt.N_ABS.to_u32())
+    }
+    let main = m.symtab + m.locals * binfmt.NLIST64_LEN
+    b.put_u32_le(main, 1)
+    b.put_u32_le(main + 4, (TEXT_SECTION << 8) | (binfmt.N_SECT | binfmt.N_EXT).to_u32())
+    b.put_u64_le(main + 8, BASE_VM + m.main)
+    let count = imports.names.len()
+    let off = INITIAL_NAMES.len()
+    for i in 0..count {
+        let item = imports.names[i]
+        let ordinal = library_ordinal(item.provider)
+        let name = "_${item.name}"
+        b.copy_from_str(m.strings + off, name, 0, name.len())
+        let index = m.locals + 1 + i
+        let row = m.symtab + index * binfmt.NLIST64_LEN
+        b.put_u32_le(row, off.to_u32())
+        b.put_u32_le(row + 4, (ordinal << 24) | binfmt.N_EXT.to_u32())
+        b.put_u32_le(m.indirect + i * 4, index.to_u32())
+        b.put_u32_le(m.indirect + (count + i) * 4, index.to_u32())
+        off += name.len() + 1
+    }
+}
+
+priv fn symbol_at(m: Mach, sym: Symbol) -> u64 {
+    m.symtab + binfmt.NLIST64_LEN + 4 * (sym.entry - (m.main + ENTRIES_AT))
+}
+
+priv fn function_names(name: str) -> str { "$name\0${name}.entry\0" }
+
+priv fn function_rows(m: Mach, name: str, sym: Symbol, mut space: Space) -> (std.bytes.Bytes, std.bytes.Bytes) fails { blood.dev.BackendFault } {
+    if name.contains("\0") { fail invalid("invalid function symbol") }
+    let text = function_names(name)
+    if space.names + text.len() > m.limit { fail too_large("symbol names exhausted; cold rebuild required") }
+    let names = std.bytes.Bytes.with_capacity(text.len())
+    names.push_str(text)
+    let rows = std.bytes.Bytes.zeroed(2 * binfmt.NLIST64_LEN)
+    let index = space.names - m.strings
+    local_symbol(mut rows, 0, index, sym.body)
+    local_symbol(mut rows, binfmt.NLIST64_LEN, index + name.len() + 1, sym.entry)
+    space.names += text.len()
+    (rows, names)
+}

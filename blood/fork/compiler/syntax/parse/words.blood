@@ -1,0 +1,249 @@
+namespace blood;
+
+@derive(Copy)
+pub enum WordPosition { Name, Member, ExprFallback, TypeHead }
+
+/// Lookahead sometimes needs a lexical word regardless of its syntactic role.
+@inline
+pub fn wordlike(t: Tok) -> bool {
+    t is Tok.Word || t is Tok.Keyword || t is Tok.Context || t is Tok.ExprHead || t is Tok.TypeHead || t is Tok.Number
+}
+
+@derive(Copy)
+pub enum WordName { Plain, Escaped, NotIdentifier, WrongPosition }
+
+/// Escaped names are Tok.Word; only bare `mut` is reserved as a name (`view` is contextual).
+@inline
+priv fn ownership_word(k: Keyword) -> bool { k is Keyword.Mut }
+
+/// Whether a keyword is accepted unescaped after `.` (`mut` and `move` are reserved there).
+@inline
+priv fn member_keyword_ok(k: Keyword) -> bool {
+    !ownership_word(k) && !(k is .Move)
+}
+
+/// A member written as a decimal index is a tuple field (`pair.0`); the checker bounds it.
+@overflow(wrap)
+priv fn member_index(text: str) -> bool {
+    let bs: [u8] = text
+    if bs.len == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < bs.len {
+        if !std.text.is_ascii_digit(bs[i]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Whether an expression head is not itself a value name before its brace (`assert` takes an operand).
+priv fn expr_head_forbids_brace(k: ExprHead) -> bool { !(k is ExprHead.Assert) }
+
+/// Whether a `TypeHead` is a builtin form only when immediately followed by `<`.
+@inline
+priv fn type_head_needs_lt(k: TypeHead) -> bool { k is .Simd | .Buf }
+
+/// Whether `t` is a valid plain or `r#`-escaped identifier in `position`.
+@inline
+priv fn is_name_word(t: LexToken, position: WordPosition, next: Tok) -> bool {
+    word_name_kind(t, position, next) is .Plain | .Escaped
+}
+
+/// Whether `t` (followed by `next`) can begin the trait path after `dyn`.
+@inline
+priv fn is_dyn_path_head(t: LexToken, next: Tok) -> bool {
+    t.kind is Tok.Keyword { k: .SelfType } || is_name_word(t, .TypeHead, next)
+}
+
+/// The same decision drives lookahead and consumption; refusals distinguish bad spelling from a reserved position.
+@overflow(wrap)
+pub fn word_name_kind(t: LexToken, position: WordPosition, next: Tok) -> WordName {
+    match t.kind {
+        Tok.Word => {
+            let len = t.text.len
+            if len == 0u64 { WordName.NotIdentifier }
+            else if len >= 2u64 && t.text.byte(0u64) == 'r' && t.text.byte(1u64) == '#' {
+                if len == 2 || len - 2 > blood.codec.IDENT_MAX { .NotIdentifier } else { .Escaped }
+            } else if len > blood.codec.IDENT_MAX { .NotIdentifier } else { .Plain }
+        },
+        Tok.Context { .. } => WordName.Plain,
+        .Keyword { k } => if k is .View || (position is .Member && member_keyword_ok(k)) {
+            .Plain
+        } else { .WrongPosition },
+        .Number => if t.text.len() == 0 || t.text.len() > blood.codec.IDENT_MAX { .NotIdentifier } else if position is .Member && member_index(t.text) { .Plain } else { .WrongPosition },
+        Tok.TypeHead { k } => {
+            let allow = !(position is .TypeHead)
+                || (type_head_needs_lt(k) && !(next is Tok.Punct { p: .Lt }))
+            if allow { .Plain } else { .WrongPosition }
+        },
+        Tok.ExprHead { k } => if !(position is WordPosition.ExprFallback) || !expr_head_forbids_brace(k) || !(next is Tok.Punct { p: Punct.LBrace } || ((k is ExprHead.Scope || k is ExprHead.WithTimeout) && next is Tok.Punct { p: Punct.LParen })) { WordName.Plain } else { WordName.WrongPosition },
+        _ => WordName.NotIdentifier,
+    }
+}
+
+/// Scan one valid named member spelling (`<ident>` or `r#<ident>`) at `start`, where
+/// `string_name_start(bytes[start])` holds. Matches `lex_ascii_word_end`, `word_name_kind`
+/// (`WordPosition.Member`), and `blood.codec.IDENT_MAX`; returns `.None` for malformed `r#`
+/// prefixes, oversized segments, trailing non-ASCII bytes, or reserved `mut` / `move`.
+priv fn named_member_end(bytes: [u8], start: u64) -> Option<u64> {
+    let n = bytes.len()
+    if n - start >= 2 && bytes[start] == 'r' && bytes[start + 1] == '#' {
+        if n - start < 3 || !string_name_start(bytes[start + 2]) { return .None }
+        let end = string_name_end(bytes, start + 3)
+        if end < n && bytes[end] >= 128 { return .None }
+        if end - (start + 2) > blood.codec.IDENT_MAX { return .None }
+        return .Some(end)
+    }
+    let end = string_name_end(bytes, start + 1)
+    if end < n && bytes[end] >= 128 { return .None }
+    let seg_len = end - start
+    if seg_len > blood.codec.IDENT_MAX { return .None }
+    match token_word_kind(bytes, start, seg_len) {
+        .Word | .Context { .. } | .ExprHead { .. } | .TypeHead { .. } => .Some(end),
+        .Keyword { k } if member_keyword_ok(k) => .Some(end),
+        .Keyword { .. } | .Punct { .. } | .Number | .Quoted | .Bytes | .CStr
+        | .Char | .Doc | .Pin | .End => .None,
+    }
+}
+
+/// Whether a word of this `kind` names a value at the start of an expression whatever follows it, and
+/// so needs no `r#`: `from` and `buf` do. `match` never does, and `fail`, `defer` or `view` only
+/// before some tokens. What comes before the word may still claim it, as a `try` block does `catch`.
+pub fn word_names_value(kind: Tok) -> bool {
+    string_name_kind_ok(kind) && !(kind is .ExprHead | .Keyword { k: .View } | .Context { k: .Defer | .Errdefer })
+}
+
+/// If `src[lo..hi]` is a valid bare `$name` interpolation hole whose name can stand unescaped as
+/// a `${...}` path head and is immediately followed by one or more valid named `.member` segments,
+/// return the byte offset just past the chain; otherwise `.None`.
+pub fn interp_member_chain_end(src: str, lo: u64, hi: u64) -> Option<u64> {
+    let bytes: [u8] = src
+    let n = bytes.len()
+    if hi > n || lo >= hi || hi - lo < 2 { return .None }
+    if bytes[lo] != '$' || !string_name_start(bytes[lo + 1]) { return .None }
+    if string_name_end(bytes, lo + 2) != hi { return .None }
+    let name_len = hi - (lo + 1)
+    if name_len > blood.codec.IDENT_MAX { return .None }
+    let head_kind = token_word_kind(bytes, lo + 1, name_len)
+    if !string_name_kind_ok(head_kind) { return .None }
+    let cur = hi
+    while n - cur >= 2 && bytes[cur] == '.' && string_name_start(bytes[cur + 1]) {
+        let .Some(next) = named_member_end(bytes, cur + 1) else { return .None }
+        cur = next
+    }
+    if n - cur >= 2 && bytes[cur] == '.' {
+        let after = bytes[cur + 1]
+        if std.text.is_ascii_digit(after) || after >= 128 { return .None }
+    }
+    if cur == hi { .None } else { .Some(cur) }
+}
+
+/// A parameter's name, or the `_` that ignores a closure parameter.
+pub fn param_word(t: LexToken, next: Tok) -> bool {
+    t.kind is Tok.Keyword { k: Keyword.Wild } || (match word_name_kind(t, WordPosition.Name, next) { WordName.Plain | WordName.Escaped => true, _ => false })
+}
+
+priv fn word_token_text(t: LexToken) -> str {
+    match t.kind {
+        Tok.Word | Tok.Number => t.text.clone(),
+        other => tok_kind_text(other),
+    }
+}
+
+/// Slow path for non-plain-word identifier consumption and refusals.
+priv fn parse_word_name_slow(mut c: ParseCursor, position: WordPosition) -> str fails { Rejected } {
+    if c.angle_tail is Option.Some || c.pos >= c.tokens.len() {
+        let at = if c.pos < c.tokens.len() { peek_lo(c) } else { c.last_hi }
+        fail parse_gap(at, "expected an unescaped identifier (1 to 128 bytes)")
+    }
+    match word_name_kind(c.tokens[c.pos], position, next_kind(c)) {
+        WordName.Plain => {
+            let text = word_token_text(c.tokens[c.pos])
+            skip_token(mut c); text
+        }
+        WordName.Escaped => { let text = return_escaped(c.tokens[c.pos].text); skip_token(mut c); text }
+        WordName.NotIdentifier => {
+            if parse_owed_before_outer(c) is .Some(open) {
+                fail parse_gap_code(open.lo, Code.UnclosedDelimiter, "unclosed delimiter (missing `${Tokens.spelling(open.close)}` before ${parse_found(c)})")
+            }
+            fail parse_gap(c.tokens[c.pos].span.lo, "expected an unescaped identifier (1 to 128 bytes)")
+        }
+        WordName.WrongPosition => {
+            let sp_lo = c.tokens[c.pos].span.lo
+            let k_tok = c.tokens[c.pos].kind
+            let spell = word_token_text(c.tokens[c.pos])
+            if k_tok is Tok.Keyword { k } && ownership_word(k) { fail parse_gap(sp_lo, "`$spell` is an ownership keyword; use `r#$spell` to name it") }
+            if k_tok is Tok.Keyword && position is WordPosition.Name { fail parse_gap(sp_lo, "`$spell` is a keyword; use `r#$spell` to name it") }
+            fail parse_gap(sp_lo, "unsupported word in this position: $spell")
+        }
+    }
+}
+
+/// A refusal never moves the cursor. Fast path plain ASCII `Tok.Word` avoids `word_name_kind` and
+/// `LexToken` rehome on >95% of identifier reads.
+@inline @overflow(wrap)
+pub fn parse_word_name(mut c: ParseCursor, position: WordPosition) -> str fails { Rejected } {
+    if c.angle_tail is .None && c.pos < c.tokens.len() && c.tokens[c.pos].kind is Tok.Word {
+        let len = c.tokens[c.pos].text.len
+        if len > 0 && len <= blood.codec.IDENT_MAX && !(len >= 2 && c.tokens[c.pos].text.byte(0) == 'r' && c.tokens[c.pos].text.byte(1) == '#') {
+            let text = c.tokens[c.pos].text.clone()
+            c.last_hi = c.tokens[c.pos].span.hi
+            c.pos = c.pos + 1u64
+            return text
+        }
+    }
+    parse_word_name_slow(mut c, position)?
+}
+
+/// `r#fn` names `fn`: an escaped word and its bare spelling are one name, in any position.
+pub fn return_escaped(text: str) -> str {
+    if text.len < 2u64 || !std.text.is_char_boundary(text, 2u64) { text.clone() } else { text[2u64..text.len].clone() }
+}
+
+/// A declaration that keeps its names sorted (a struct, a call, a parameter list, an enum) refuses
+/// a second spelling where it is written, before the seal codec's name-sorted rows would die as
+/// `internal_error: seal encode: malformed` with no source span. Almost every such declaration
+/// writes fewer than [[NAME_SEEN_LINEAR]] names: those scan a stack-inline table with no buffer
+/// behind it, so a plain `f(a, b)` call and a two-field struct grow nothing to prove their names
+/// unique. The name past the threshold seeds one pre-sized table from both rows, so a large
+/// declaration stays O(n) with no rehash on the way.
+priv const NAME_SEEN_LINEAR: u64 = 16u64
+
+/// The names written so far and the place each was first written at, sixteen to a row (the array
+/// length above). `count` alone says which representation is live: at most [[NAME_SEEN_LINEAR]]
+/// names sit in `names`/`ats`, and the name past them seeds `wide` from both rows.
+priv struct NameSeen {
+    priv names: [str; 16]
+    priv ats: [u32; 16]
+    priv count: u64
+    priv wide: Map<str, u32>
+}
+
+priv fn name_seen_new() -> NameSeen {
+    let names: [str; 16] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""]
+    NameSeen { names, ats: [0u32; 16], count: 0u64, wide: Map.new<str, u32>() }
+}
+
+/// The `at` already recorded for `name`; otherwise record this spelling at `at` and answer
+/// `Option.None`, so one call both finds a repeat and keeps the place it was first written.
+priv fn name_seen_take(mut seen: NameSeen, name: str, at: u32) -> Option<u32> {
+    if seen.count > NAME_SEEN_LINEAR { return name_seen_wide_take(mut seen, name, at) }
+    for i in 0..seen.count { if seen.names[i] == name { return .Some(seen.ats[i]) } }
+    if seen.count < NAME_SEEN_LINEAR {
+        seen.names[seen.count] = name.clone()
+        seen.ats[seen.count] = at
+        seen.count += 1
+        return .None
+    }
+    let wide: Map<str, u32> = Map.with_capacity<str, u32>(32u64)
+    for i in 0..NAME_SEEN_LINEAR { wide.insert_str_view(seen.names[i], seen.ats[i]) }
+    wide.insert_str_view(name, at)
+    seen.wide = wide
+    seen.count = NAME_SEEN_LINEAR + 1u64
+    Option.None
+}
+
+priv fn name_seen_wide_take(mut seen: NameSeen, name: str, at: u32) -> Option<u32> {
+    if seen.wide.lookup_str(name) is .Some(prior) { return .Some(prior) }
+    seen.wide.insert_str_view(name, at)
+    Option.None
+}

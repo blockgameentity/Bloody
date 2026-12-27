@@ -1,0 +1,620 @@
+/// Tests for per-verb `--offline` parsing and on-miss auto-fetch of missing locked dependencies.
+namespace blood.drive
+
+/// Test-only wrapper collapsing `PkgCacheEntry.Missing` into `PkgFault`.
+priv fn pkg_verify_receipt(cache: str, root: blood.drive_core.PackageManifest, d: blood.drive_core.LockedDep) -> str needs { std.os.Libc } fails { PkgFault } {
+    match pkg_verify_receipt_status(cache, root, d)? {
+        .Ready { path } => path
+        .Missing { why } => fail PkgFault { why }
+    }
+}
+
+priv fn auto_fetch_parse(args: Vec<str>) -> CliInvocation fails { CliError } {
+    parse_args(args, "", .Compact)?
+}
+
+priv fn auto_fetch_absent(path: str) -> bool needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    std.os.lstat_code(path, mut st) == std.os.ENOENT
+}
+
+priv fn auto_fetch_env_keys() -> Vec<str> {
+    ["BLOOD_PKG_CACHE", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_GIT", "BLOOD_STD_STORE", blood.drive_core.TOOLCHAIN_OFFLINE_ENV]
+}
+
+priv fn auto_fetch_clear_env() needs { std.os.Libc } {
+    blood.drive_core.host_unsetenv(blood.drive_core.TOOLCHAIN_OFFLINE_ENV)
+    blood.drive_core.host_unsetenv("BLOOD_PKG_ALLOW_LOCAL")
+    blood.drive_core.host_unsetenv("BLOOD_GIT")
+    blood.drive_core.host_setenv("BLOOD_STD_STORE", "0")
+}
+
+priv fn auto_fetch_discover(root: str) -> RunDiscover needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    let stats = StatCacheV3 {}
+    pkg_discover_checkout_for_run(mut disk, root, mut stats, false, true, false, .MissingLocked, false)
+}
+
+priv fn auto_fetch_run_qv2(root: str, db: str, inv: CliInvocation, opts: Qv2RunOpts) -> blood.diag.Rendered needs { std.os.Libc } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.off()
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 101, b: 102, c: 103, d: 104 }, "")?
+        let run_inv = CliInvocation { db: db.clone(), db_explicit: true, ..inv.clone() }
+        qv2_run_in_with(run_inv, root, mut lib, identity, mut prof, opts)?
+    }
+}
+
+priv fn auto_fetch_git_commit(repo: str, msg: str) -> str needs { std.os.Libc } fails { PkgFault } {
+    let _ = pf_git(["-C", repo.clone(), "add", "--", "."])?
+    let _ = pf_git(["-C", repo.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit", "-m", msg.clone()])?
+    std.text.trim(pf_git(["-C", repo.clone(), "rev-parse", "HEAD"])?).clone()
+}
+
+test "cli_parse accepts per-verb --offline on check, test, build, run, pkg, and update" {
+    let accepted: Vec<Vec<str>> = [
+        ["check", "--offline"],
+        ["test", "--offline"],
+        ["build", "--offline"],
+        ["run", "--offline"],
+        ["pkg", "lock", "--offline"],
+        ["pkg", "fetch", "--offline"],
+        ["update", "--offline"],
+    ]
+    for args in accepted {
+        let inv = auto_fetch_parse(args)?
+        assert inv.offline
+    }
+    let defaults: Vec<Vec<str>> = [["check"], ["test"], ["build"], ["run"], ["pkg", "fetch"], ["update"]]
+    for args in defaults {
+        let inv = auto_fetch_parse(args)?
+        assert !inv.offline
+    }
+    let rejected: Vec<Vec<str>> = [
+        ["lint", "--offline"],
+        ["show", "--offline", "app.main"],
+        ["test", "--last", "--offline"],
+        ["pkg", "remove", "http", "--offline"],
+        ["pkg", "why", "a", "--offline"],
+        ["pkg", "info", "a", "--offline"],
+        ["--offline", "check"],
+    ]
+    for bad in rejected {
+        assert (try auto_fetch_parse(bad)) is .Err(_)
+    }
+    assert verb_help("check").contains("--offline")
+    assert verb_help("test").contains("--offline")
+    assert verb_help("build").contains("--offline")
+    assert verb_help("run").contains("--offline")
+}
+
+test "pkg_auto_fetch_policy enables only direct online check, build, and test invocations" {
+    provide { std.os.Libc } {
+        let saved = bp_save_env([blood.drive_core.TOOLCHAIN_OFFLINE_ENV])
+        defer { bp_restore_env(saved) }
+        blood.drive_core.host_unsetenv(blood.drive_core.TOOLCHAIN_OFFLINE_ENV)
+
+        let enabled: Vec<Vec<str>> = [["check"], ["build"], ["test"]]
+        for args in enabled {
+            let inv = auto_fetch_parse(args)?
+            assert pkg_auto_fetch_policy(inv, false) is .MissingLocked
+            assert pkg_auto_fetch_policy(inv, true) is .Off
+        }
+        // Workspace `blood run` forwards `..inv.clone()` with `verb: "build"` and `Command.Build`.
+        let run_on = auto_fetch_parse(["run"])?
+        let run_build = CliInvocation { cmd: Command.Build { entry: "app.main", out: "app" }, verb: "build", ..run_on.clone() }
+        assert pkg_auto_fetch_policy(run_build, false) is .MissingLocked
+        let run_off = auto_fetch_parse(["run", "--offline"])?
+        let run_build_off = CliInvocation { cmd: Command.Build { entry: "app.main", out: "app" }, verb: "build", ..run_off.clone() }
+        assert pkg_auto_fetch_policy(run_build_off, false) is .Off
+
+        let blocked: Vec<Vec<str>> = [
+            ["check", "--offline"], ["build", "--offline"], ["test", "--offline"],
+            ["check", "--frozen"], ["build", "--frozen"], ["test", "--frozen"],
+            ["check", "--read-only-store"], ["build", "--read-only-store"], ["test", "--read-only-store"],
+            ["lint"], ["load", "."],
+        ]
+        for args in blocked {
+            assert pkg_auto_fetch_policy(auto_fetch_parse(args)?, false) is .Off
+        }
+        // Synthetic `Command.Check` from `blood lint` and default empty-verb invocations stay off.
+        let synth_lint = CliInvocation { cmd: Command.Check { names: [] }, ..auto_fetch_parse(["lint"])? }
+        assert pkg_auto_fetch_policy(synth_lint, false) is .Off
+        let bare_check = CliInvocation { db: "", branch: DRIVE_DEFAULT_BRANCH, format: .Compact, cmd: Command.Check { names: [] } }
+        assert pkg_auto_fetch_policy(bare_check, false) is .Off
+
+        blood.drive_core.host_setenv(blood.drive_core.TOOLCHAIN_OFFLINE_ENV, "1")
+        assert pkg_auto_fetch_policy(auto_fetch_parse(["check"])?, false) is .Off
+        assert pkg_auto_fetch_policy(auto_fetch_parse(["build"])?, false) is .Off
+        assert pkg_auto_fetch_policy(auto_fetch_parse(["test"])?, false) is .Off
+        assert pkg_offline_effective(false)
+    }
+}
+
+test "auto-fetch populates missing locked deps, defers in daemon, and stays offline under guards" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("pkg-auto-fetch")?
+        defer { pf_cleanup(dir) }
+        let saved = bp_save_env(auto_fetch_env_keys())
+        defer { bp_restore_env(saved) }
+        auto_fetch_clear_env()
+
+        let repo = pf_repo(dir, "dep", "1.0.0", "", "namespace dep\npub fn answer() -> i64 { 42 }\n")?
+        let app = "$dir/app"
+        std.os.mkdir_all(app)?
+        let edge = pf_edge("dep", "file://$repo", "1.0.0")
+        pf_write("$app/package.blood", "Package { name: \"app\", deps: [$edge] }\n")
+        pf_write("$app/main.blood", "namespace app\npub fn main() -> i64 { dep.answer() }\n")
+
+        let lock_cache = "$dir/cache-lock"
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", lock_cache)
+        assert exec_pkg_in(app, PkgRequest.Lock).code == 0u8
+        let app_mf = pkg_read("$app/package.blood")?
+        let lock = pkg_read_lock("$app/package.lock", app_mf)?
+        assert lock.deps.len() == 1u64
+        let dep = lock.deps[0].clone()
+        let hex = dep.hash[7..dep.hash.len()].clone()
+
+        // Fresh absent cache: offline/frozen/scratch/lint/env/daemon guards never create it.
+        let cold = "$dir/cache-cold"
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cold)
+        let db = "$dir/db"
+        let guarded: Vec<Vec<str>> = [
+            ["check", "--offline"],
+            ["check", "--frozen"],
+            ["build", "--offline", "app.main", "-o", "$dir/out"],
+        ]
+        for args in guarded {
+            let r = auto_fetch_run_qv2(app, db, auto_fetch_parse(args)?, Qv2RunOpts { build_resolved: true })?
+            assert r.code != 0u8
+            assert auto_fetch_absent(cold)
+        }
+        let scratch_r = auto_fetch_run_qv2(
+            app, db, auto_fetch_parse(["build", "app.main", "-o", "$dir/out"])?,
+            Qv2RunOpts { build_resolved: true, force_scratch_artifacts: true },
+        )?
+        assert scratch_r.code != 0u8
+        assert auto_fetch_absent(cold)
+
+        let lint_inv = CliInvocation { cmd: Command.Check { names: [] }, ..auto_fetch_parse(["lint"])? }
+        assert auto_fetch_run_qv2(app, db, lint_inv, Qv2RunOpts {})?.code != 0u8
+        assert auto_fetch_absent(cold)
+
+        blood.drive_core.host_setenv(blood.drive_core.TOOLCHAIN_OFFLINE_ENV, "1")
+        assert auto_fetch_run_qv2(app, db, auto_fetch_parse(["check"])?, Qv2RunOpts { build_resolved: true })?.code != 0u8
+        assert auto_fetch_absent(cold)
+        blood.drive_core.host_unsetenv(blood.drive_core.TOOLCHAIN_OFFLINE_ENV)
+
+        // Resident daemon refuses to fetch with its own env; maps deferral to `DaemonReply.Error`.
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 101, b: 102, c: 103, d: 104 }, "")?
+        let abs_app = std.sys.Fs.resolve(app)?
+        let abs_db = "$dir/db-daemon"
+        std.os.mkdir_all(abs_db)?
+        let srv = daemon_server_new(identity, DAEMON_DEFAULT_MAX_RSS_BYTES)
+        defer { daemon_server_close(mut srv) }
+        let rep = daemon_run_invocation(mut srv, abs_app, abs_app, abs_db, true, daemon_format_to_u8(.Compact), ["check"])
+        match rep {
+            .Error { message } => assert message == "missing locked dependencies bypass the resident daemon"
+            _ => assert false
+        }
+        assert auto_fetch_absent(cold)
+
+        // Online `check` fetches the missing locked dependency into the absent cache.
+        let ok_r = auto_fetch_run_qv2(app, db, auto_fetch_parse(["check"])?, Qv2RunOpts { build_resolved: true })?
+        assert ok_r.code == 0u8
+        assert !auto_fetch_absent("$cold/$hex")
+        assert (try pkg_verify_receipt(cold, app_mf, dep)) is .Ok(_)
+
+        // A strictly missing primary receipt beside an intact tree is restored.
+        let (rpath, _) = pkg_fetch_git_receipt(cold, dep)
+        std.sys.Fs.remove(rpath)?
+        assert auto_fetch_absent(rpath)
+        assert auto_fetch_discover(app) is .Ready { .. }
+        assert (try pkg_verify_receipt(cold, app_mf, dep)) is .Ok(_)
+
+        // Online `blood test` admission (`qv2_admit_and_stage_checkout_tracked`) fetches;
+        // `blood test --offline` stays offline and leaves the cache absent.
+        let cold_test = "$dir/cache-test"
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cold_test)
+        let disk = blood.drive_core.system_disk()
+        let db_test = "$dir/db-test"
+        let t_req = TestRequest { list: true }
+        let t_off = CliInvocation { db: db_test.clone(), db_explicit: true, ..auto_fetch_parse(["test", "--list", "--offline"])? }
+        let t_lib_off = QueryStd {}
+        let t_prof_off = blood.drive_core.RunProfile.off()
+        let t_off_refused = try {
+            let _ = k2_test_checkout(mut disk, t_off, t_req, app, app, mut t_lib_off, identity, mut t_prof_off)?
+            false
+        } catch {
+            HostRefusal { .. } => true
+            _ => ?
+        }
+        assert t_off_refused
+        assert auto_fetch_absent(cold_test)
+
+        let solo = "$dir/solo-test"
+        std.os.mkdir_all(solo)?
+        kf_seed_std(solo)?
+        pf_write("$app/app_tests.blood", "namespace app\ntest \"smoke\" { let _ = dep.answer() }\n")
+        let t_on = CliInvocation { db: db_test.clone(), db_explicit: true, ..auto_fetch_parse(["test", "--list"])? }
+        let t_lib_on = kf_open_std(mut disk, solo, identity)?
+        let t_prof_on = blood.drive_core.RunProfile.off()
+        let listed = k2_test_checkout(mut disk, t_on, t_req, app, app, mut t_lib_on, identity, mut t_prof_on)?
+        assert listed.ok
+        assert kv_choice_names(listed) == ["app.smoke"]
+        assert !auto_fetch_absent("$cold_test/$hex")
+    }
+}
+
+test "auto-fetch skips non-miss refusals, mixed authority errors, and corrupt receipts" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("pkg-auto-fetch-refuse")?
+        defer { pf_cleanup(dir) }
+        let saved = bp_save_env(auto_fetch_env_keys())
+        defer { bp_restore_env(saved) }
+        auto_fetch_clear_env()
+
+        let repo_a = pf_repo(dir, "alpha", "1.0.0", "", "namespace alpha\npub fn a() -> i64 { 1 }\n")?
+        let repo_b = pf_repo(dir, "beta", "1.0.0", "", "namespace beta\npub fn b() -> i64 { 2 }\n")?
+        let app = "$dir/app"
+        std.os.mkdir_all(app)?
+        let edge_a = pf_edge("alpha", "file://$repo_a", "1.0.0")
+        let edge_b = pf_edge("beta", "file://$repo_b", "1.0.0")
+        pf_write("$app/package.blood", "Package { name: \"app\", deps: [$edge_a] }\n")
+        pf_write("$app/main.blood", "namespace app\npub fn main() -> i64 { alpha.a() }\n")
+
+        // No package.lock: never fetches or creates the cache.
+        let cold = "$dir/cache-cold"
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cold)
+        assert auto_fetch_discover(app) is .Refused { .. }
+        assert auto_fetch_absent(cold)
+
+        // Lock alpha, then check invalid local `src: ".blood/sub"`, stale lock, and reserved name.
+        let lock_cache = "$dir/cache-lock"
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", lock_cache)
+        assert exec_pkg_in(app, PkgRequest.Lock).code == 0u8
+        let mf_a = pkg_read("$app/package.blood")?
+        let lock_a_text = pkg_manifest_text("$app/package.lock")?
+        let dep_a = pkg_read_lock("$app/package.lock", mf_a)?.deps[0].clone()
+        let hex_a = dep_a.hash[7..dep_a.hash.len()].clone()
+
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cold)
+        pf_write("$app/package.blood", "Package { name: \"app\", src: \".blood/sub\", deps: [$edge_a] }\n")
+        assert auto_fetch_discover(app) is .Refused { .. }
+        assert auto_fetch_absent(cold)
+
+        pf_write("$app/package.blood", "Package { name: \"app\", deps: [$edge_a, $edge_b] }\n")
+        assert auto_fetch_discover(app) is .Refused { .. }
+        assert auto_fetch_absent(cold)
+
+        let bad_app = "$dir/bad-app"
+        std.os.mkdir_all(bad_app)?
+        let bad_edge = pf_edge("u64", "file://$repo_a", "1.0.0")
+        pf_write("$bad_app/package.blood", "Package { name: \"bad\", deps: [$bad_edge] }\n")
+        pf_write("$bad_app/package.lock", std.text.replace(lock_a_text, "\"alpha\"", "\"u64\""))
+        assert auto_fetch_discover(bad_app) is .Refused { .. }
+        assert auto_fetch_absent(cold)
+
+        // Corrupt or symlinked receipt on alpha stays untouched even when beta is missing.
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", lock_cache)
+        assert exec_pkg_in(app, PkgRequest.Lock).code == 0u8
+        let lock_ab = pkg_read_lock("$app/package.lock", pkg_read("$app/package.blood")?)?
+        let dep_b = (if lock_ab.deps[0].name == "beta" { lock_ab.deps[0] } else { lock_ab.deps[1] }).clone()
+        let hex_b = dep_b.hash[7..dep_b.hash.len()].clone()
+        pf_cleanup("$lock_cache/$hex_b")
+        let (rpath_a, rval_a) = pkg_fetch_git_receipt(lock_cache, dep_a)
+        pf_write(rpath_a, "corrupt-receipt")
+        assert auto_fetch_discover(app) is .Refused { .. }
+        assert auto_fetch_absent("$lock_cache/$hex_b")
+        let disk = blood.drive_core.system_disk()
+        assert (blood.drive_core.pkg_file_text(mut disk, rpath_a) ?? "") == "corrupt-receipt"
+
+        std.sys.Fs.remove(rpath_a)?
+        std.sys.Fs.symlink("$dir/does-not-exist", rpath_a)?
+        assert auto_fetch_discover(app) is .Refused { .. }
+        assert auto_fetch_absent("$lock_cache/$hex_b")
+        std.sys.Fs.remove(rpath_a)?
+
+        // Restore receipt, then alter alpha's cached tree: hash mismatch blocks fetching beta.
+        pf_write(rpath_a, rval_a)
+        let _ = pkg_process("/bin/chmod", ["-R", "--", "u+w", "$lock_cache/$hex_a"])?
+        pf_write("$lock_cache/$hex_a/main.blood", "namespace alpha\npub fn a() -> i64 { 99 }\n")
+        assert auto_fetch_discover(app) is .Refused { .. }
+        assert auto_fetch_absent("$lock_cache/$hex_b")
+
+        // Mixed authority refusal: cached `capdep` claims `.Env` without grant while `alpha` is
+        // missing (sorted before `capdep`); `CapEscalation` is preserved and `alpha` stays absent.
+        let repo_cap = "$dir/capdep"
+        std.os.mkdir_all(repo_cap)?
+        let _ = pf_git(["init", "--", repo_cap.clone()])?
+        pf_write("$repo_cap/package.blood", "Package { name: \"capdep\", version: \"1.0.0\", caps: [.Env] }\n")
+        pf_write("$repo_cap/main.blood", "namespace capdep\npub fn c() -> i64 { 3 }\n")
+        let cap_sha = auto_fetch_git_commit(repo_cap, "1.0.0")?
+        let cap_cache = "$dir/cache-cap"
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cap_cache)
+        let cap_app = "$dir/cap-app"
+        std.os.mkdir_all(cap_app)?
+        let edge_cap_on = "Dep { name: \"capdep\", source: .Git { url: \"file://$repo_cap\", rev: \"$cap_sha\" }, caps: [.Env] }"
+        let edge_cap_off = "Dep { name: \"capdep\", source: .Git { url: \"file://$repo_cap\", rev: \"$cap_sha\" } }"
+        pf_write("$cap_app/package.blood", "Package { name: \"capapp\", deps: [$edge_a, $edge_cap_on] }\n")
+        pf_write("$cap_app/main.blood", "namespace capapp\npub fn main() -> i64 { 0 }\n")
+        assert exec_pkg_in(cap_app, PkgRequest.Lock).code == 0u8
+        let cap_lock_text = pkg_manifest_text("$cap_app/package.lock")?
+        pf_write("$cap_app/package.blood", "Package { name: \"capapp\", deps: [$edge_a, $edge_cap_off] }\n")
+        pf_write("$cap_app/package.lock", std.text.replace(cap_lock_text, "[.Env]", "[]"))
+        pf_cleanup("$cap_cache/$hex_a")
+        match auto_fetch_discover(cap_app) {
+            .Refused { text } => assert text.contains("CapEscalation")
+            _ => assert false
+        }
+        assert auto_fetch_absent("$cap_cache/$hex_a")
+
+        // Same-name cached tree without a receipt for a different URL reports the missing receipt,
+        // never `PkgCachedCheck.Authority` from the unproven tree.
+        let cap_lock = blood.drive_core.parse_package_lock(pkg_manifest_text("$cap_app/package.lock")?)?
+        let dep_cap = (if cap_lock.deps[0].name == "capdep" { cap_lock.deps[0] } else { cap_lock.deps[1] }).clone()
+        let ghost_url = "https://example.test/ghost.git"
+        let ghost_dep = blood.drive_core.LockedDep { url: ghost_url.clone(), ..dep_cap }
+        let ghost_mf = blood.drive_core.PackageManifest {
+            name: "ghostapp",
+            deps: [blood.drive_core.DepSpec { name: "capdep", source: .Git { url: ghost_url, rev: cap_sha.clone() } }],
+        }
+        let ghost_local: Vec<blood.drive_core.PkgFound> = [blood.drive_core.PkgFound { dir: ".", manifest: ghost_mf.clone() }]
+        match try blood.drive_core.pkg_check_cached_detailed(mut disk, cap_app, ghost_mf, blood.drive_core.PackageLock { deps: [ghost_dep] }, .ReadOnly, ghost_local) {
+            .Err(blood.drive_core.WorkspaceFault.Malformed { at, .. }) => assert at.contains("provenance receipt")
+            _ => assert false
+        }
+
+        // Monorepo: missing primary `.git-*` receipt plus corrupt `.ws-*` sibling receipt must
+        // refuse without replacing the corrupt `.ws-*` receipt; mismatched sibling commit with an
+        // absent `.ws-*` receipt must also refuse without fetching.
+        blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "1")
+        let mono = "$dir/mono"
+        std.os.mkdir_all("$mono/pkg/malpha")?
+        std.os.mkdir_all("$mono/pkg/mbeta")?
+        let _ = pf_git(["init", "--", mono.clone()])?
+        pf_write("$mono/workspace.blood", "Workspace { members: [\"pkg/malpha\", \"pkg/mbeta\"] }\n")
+        pf_write("$mono/pkg/malpha/package.blood", "Package { name: \"malpha\", version: \"1.0.0\", deps: [Dep { name: \"mbeta\", source: .Workspace }] }\n")
+        pf_write("$mono/pkg/malpha/main.blood", "namespace malpha\npub fn a() -> i64 { mbeta.b() }\n")
+        pf_write("$mono/pkg/mbeta/package.blood", "Package { name: \"mbeta\", version: \"1.0.0\" }\n")
+        pf_write("$mono/pkg/mbeta/main.blood", "namespace mbeta\npub fn b() -> i64 { 5 }\n")
+        let mono_sha = auto_fetch_git_commit(mono, "1.0.0")?
+        let mono_cache = "$dir/cache-mono"
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", mono_cache)
+        let mono_app = "$dir/mono-app"
+        std.os.mkdir_all(mono_app)?
+        let edge_ma = "Dep { name: \"malpha\", source: .Git { url: \"file://$mono\", rev: \"$mono_sha\", path: \"pkg/malpha\" } }"
+        pf_write("$mono_app/package.blood", "Package { name: \"monoapp\", deps: [$edge_ma] }\n")
+        pf_write("$mono_app/main.blood", "namespace monoapp\npub fn main() -> i64 { malpha.a() }\n")
+        assert exec_pkg_in(mono_app, PkgRequest.Lock).code == 0u8
+        let mono_lock = pkg_read_lock("$mono_app/package.lock", pkg_read("$mono_app/package.blood")?)?
+        let dep_ma = (if mono_lock.deps[0].name == "malpha" { mono_lock.deps[0] } else { mono_lock.deps[1] }).clone()
+        let (ma_rpath, ma_rval) = pkg_fetch_git_receipt(mono_cache, dep_ma)
+        let (ws_rpath, _) = pkg_ws_member_receipt(mono_cache, dep_ma.url, mono_sha, "mbeta")
+        pf_install_deny_git(dir)?
+        std.sys.Fs.remove(ma_rpath)?
+        pf_write(ws_rpath, "corrupt-ws")
+        assert auto_fetch_discover(mono_app) is .Refused { .. }
+        assert auto_fetch_absent(ma_rpath)
+        assert (blood.drive_core.pkg_file_text(mut disk, ws_rpath) ?? "") == "corrupt-ws"
+        assert auto_fetch_absent("$dir/git-called")
+
+        pf_write(ma_rpath, ma_rval)
+        std.sys.Fs.remove(ws_rpath)?
+        let other_sha = "0000000000000000000000000000000000000000"
+        let mono_lock_text = pkg_manifest_text("$mono_app/package.lock")?
+        let mbeta_pos = std.text.find(mono_lock_text, "name: \"mbeta\"") ?? 0u64
+        assert mbeta_pos > 0u64
+        let head_part = mono_lock_text[0..mbeta_pos].clone()
+        let tail_raw = mono_lock_text[mbeta_pos..mono_lock_text.len()].clone()
+        let tail_part = std.text.replace(tail_raw, mono_sha, other_sha)
+        pf_write("$mono_app/package.lock", "$head_part$tail_part")
+        match auto_fetch_discover(mono_app) {
+            .Refused { text } => assert text.contains("dependency pins, capabilities or FFI rejected")
+            _ => assert false
+        }
+        assert auto_fetch_absent(ws_rpath)
+        assert auto_fetch_absent("$dir/git-called")
+
+        // Unresolved `ref` (non-SHA `rev`) on a selectorless Git edge refuses without fetching.
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cold)
+        pf_write("$bad_app/package.blood", "Package { name: \"bad\", deps: [Dep { name: \"alpha\", source: .Git { url: \"file://$repo_a\" } }] }\n")
+        let unref = blood.drive_core.LockedDep { name: "alpha", url: "file://$repo_a", ref: "refs/heads/main", rev: "refs/heads/main", hash: dep_a.hash.clone() }
+        pf_write("$bad_app/package.lock", blood.drive_core.render_package_lock(blood.drive_core.PackageLock { deps: [unref] }))
+        match auto_fetch_discover(bad_app) {
+            .Refused { text } => assert text.contains("unresolved Git ref")
+            _ => assert false
+        }
+        assert auto_fetch_absent(cold)
+        assert auto_fetch_absent("$dir/git-called")
+    }
+}
+
+test "auto-fetch and locked fetch propagate manifest, lock, and cached package.blood errors" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("pkg-fetch-err-prop")?
+        defer { pf_cleanup(dir) }
+        let saved = bp_save_env(auto_fetch_env_keys())
+        defer { bp_restore_env(saved) }
+        auto_fetch_clear_env()
+
+        let cold = "$dir/cache-cold"
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cold)
+        let app = "$dir/app"
+        std.os.mkdir_all(app)?
+
+        // Malformed package.blood reports .Err instead of .Ok(false).
+        pf_write("$app/package.blood", "Package { name: ")
+        match pkg_auto_fetch_locked(app) {
+            .Err(why) => assert why.contains("package.blood")
+            .Ok(_) => assert false
+        }
+        assert auto_fetch_absent(cold)
+
+        // Missing package.lock reports .Err instead of .Ok(false).
+        pf_write("$app/package.blood", "Package { name: \"app\" }\n")
+        match pkg_auto_fetch_locked(app) {
+            .Err(why) => assert why.contains("package.lock")
+            .Ok(_) => assert false
+        }
+        assert auto_fetch_absent(cold)
+
+        // Malformed package.lock reports .Err instead of .Ok(false).
+        pf_write("$app/package.lock", "Lock { broken")
+        match pkg_auto_fetch_locked(app) {
+            .Err(why) => assert why.contains("package.lock")
+            .Ok(_) => assert false
+        }
+        assert auto_fetch_absent(cold)
+
+        // Valid empty package.lock still returns .Ok(false) without creating the cache.
+        pf_write("$app/package.lock", blood.drive_core.render_package_lock(blood.drive_core.PackageLock {}))
+        assert pkg_auto_fetch_locked(app) is .Ok(false)
+        assert auto_fetch_absent(cold)
+
+        // Locked fetch fails when a fetched package lacks or has a malformed package.blood.
+        for label in ["nomf", "badmf"] {
+            let repo = "$dir/$label"
+            std.os.mkdir_all(repo)?
+            let _ = pf_git(["init", "--", repo.clone()])?
+            pf_write("$repo/main.blood", "namespace $label\npub fn v() -> i64 { 1 }\n")
+            if label == "badmf" {
+                pf_write("$repo/package.blood", "Package { name: ")
+            }
+            let sha = auto_fetch_git_commit(repo, "init")?
+            let clean_src = "$dir/clean-$label"
+            std.os.mkdir_all(clean_src)?
+            pf_write("$clean_src/main.blood", "namespace $label\npub fn v() -> i64 { 1 }\n")
+            if label == "badmf" {
+                pf_write("$clean_src/package.blood", "Package { name: ")
+            }
+            let hash = "blake3:${pkg_tree_at(clean_src)?.hex()}"
+            let root_app = "$dir/app-$label"
+            std.os.mkdir_all(root_app)?
+            pf_write("$root_app/package.blood", "Package { name: \"app\", deps: [Dep { name: \"$label\", source: .Git { url: \"file://$repo\", rev: \"$sha\" } }] }\n")
+            let root_mf = pkg_read("$root_app/package.blood")?
+            let dep = blood.drive_core.LockedDep { name: label.clone(), url: "file://$repo", rev: sha.clone(), commit: sha, hash }
+            let lock = blood.drive_core.PackageLock { deps: [dep] }
+            let cache = "$dir/cache-$label"
+            let why = try { pkg_fetch_locked(cache, root_mf, lock)?; "" } catch { PkgFault { why } => why }
+            assert why.contains("package.blood")
+        }
+    }
+}
+
+test "pkg lock and cached verification enforce internal/ package-directory visibility" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("pkg-internal-dir")?
+        defer { pf_cleanup(dir) }
+        let saved = bp_save_env(auto_fetch_env_keys())
+        defer { bp_restore_env(saved) }
+        auto_fetch_clear_env()
+        blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "1")
+
+        let mono = "$dir/mono"
+        std.os.mkdir_all("$mono/internal/shared")?
+        std.os.mkdir_all("$mono/pkg/foo/internal/secret")?
+        std.os.mkdir_all("$mono/pkg/foo/sub")?
+        std.os.mkdir_all("$mono/pkg/bar")?
+        let _ = pf_git(["init", "--", mono.clone()])?
+        pf_write("$mono/workspace.blood", "Workspace { members: [\"internal/shared\", \"pkg/foo\", \"pkg/foo/sub\", \"pkg/foo/internal/secret\", \"pkg/bar\"] }\n")
+        pf_write("$mono/pkg/foo/sub/package.blood", "Package { name: \"sub\", version: \"1.0.0\", deps: [Dep { name: \"secret\", source: .Git { url: \"file://$mono\", rev: \"v1.0.0\", path: \"pkg/foo/internal/secret\" } }] }\n")
+        pf_write("$mono/pkg/foo/sub/main.blood", "namespace sub\npub fn u() -> i64 { secret.k() }\n")
+        pf_write("$mono/internal/shared/package.blood", "Package { name: \"shared\", version: \"1.0.0\" }\n")
+        pf_write("$mono/internal/shared/main.blood", "namespace shared\npub fn s() -> i64 { 1 }\n")
+        pf_write("$mono/pkg/foo/internal/secret/package.blood", "Package { name: \"secret\", version: \"1.0.0\" }\n")
+        pf_write("$mono/pkg/foo/internal/secret/main.blood", "namespace secret\npub fn k() -> i64 { 2 }\n")
+        pf_write("$mono/pkg/foo/package.blood", "Package { name: \"foo\", version: \"1.0.0\", deps: [Dep { name: \"secret\", source: .Workspace }, Dep { name: \"shared\", source: .Workspace }] }\n")
+        pf_write("$mono/pkg/foo/main.blood", "namespace foo\npub fn f() -> i64 { secret.k() + shared.s() }\n")
+        pf_write("$mono/pkg/bar/package.blood", "Package { name: \"bar\", version: \"1.0.0\", deps: [Dep { name: \"secret\", source: .Workspace }] }\n")
+        pf_write("$mono/pkg/bar/main.blood", "namespace bar\npub fn b() -> i64 { secret.k() }\n")
+        let sha = auto_fetch_git_commit(mono, "1.0.0")?
+        let url = "file://$mono"
+
+        let cache = "$dir/cache"
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cache)
+
+        // Allowed: external app -> public `pkg/foo` -> same-(url, commit) `pkg/foo/internal/secret` and `internal/shared`.
+        let ok_app = "$dir/ok-app"
+        std.os.mkdir_all(ok_app)?
+        pf_write("$ok_app/package.blood", "Package { name: \"okapp\", deps: [Dep { name: \"foo\", source: .Git { url: \"$url\", rev: \"$sha\", path: \"pkg/foo\" } }] }\n")
+        let ok_res = exec_pkg_in(ok_app, PkgRequest.Lock)
+        assert ok_res.code == 0u8
+        let ok_mf = pkg_read("$ok_app/package.blood")?
+        let ok_lock = pkg_read_lock("$ok_app/package.lock", ok_mf)?
+        let disk = blood.drive_core.system_disk()
+        let ok_local: Vec<blood.drive_core.PkgFound> = [blood.drive_core.PkgFound { dir: ".", manifest: ok_mf.clone() }]
+        assert blood.drive_core.pkg_check_cached_detailed(mut disk, ok_app, ok_mf, ok_lock, .ReadOnly, ok_local)? is .Ok { .. }
+
+        // Refused: external app -> `pkg/bar` whose workspace edge reaches `pkg/foo/internal/secret`.
+        let bar_app = "$dir/bar-app"
+        std.os.mkdir_all(bar_app)?
+        pf_write("$bar_app/package.blood", "Package { name: \"barapp\", deps: [Dep { name: \"bar\", source: .Git { url: \"$url\", rev: \"$sha\", path: \"pkg/bar\" } }] }\n")
+        let bar_res = exec_pkg_in(bar_app, PkgRequest.Lock)
+        assert bar_res.code != 0u8 && bar_res.text.contains("only visible within 'pkg/foo'")
+
+        // Refused offline: hand-edited lockfile linking cached `pkg/bar` to cached `pkg/foo/internal/secret`.
+        let pass = PkgCheckouts {}
+        defer { pkg_checkouts_drop(pass) }
+        let bar_want = blood.drive_core.LockedDep { name: "bar", url: url.clone(), rev: sha.clone(), commit: sha.clone(), hash: "", path: "pkg/bar" }
+        let bar_dep = pkg_fetch_in(cache, bar_want, true, mut pass)?
+        let Option.Some(foo_dep) = pkg_locked_by_name(ok_lock, "foo") else { assert false; return }
+        let Option.Some(sec_dep) = pkg_locked_by_name(ok_lock, "secret") else { assert false; return }
+        assert pkg_ws_edge_matches_locked(cache, foo_dep, sec_dep, "secret")
+        assert !pkg_ws_edge_matches_locked(cache, bar_dep, sec_dep, "secret")
+        let bar_mf = pkg_read("$bar_app/package.blood")?
+        let bar_local: Vec<blood.drive_core.PkgFound> = [blood.drive_core.PkgFound { dir: ".", manifest: bar_mf.clone() }]
+        let forged = blood.drive_core.PackageLock { deps: [bar_dep, sec_dep.clone()] }
+        match try blood.drive_core.pkg_check_cached_detailed(mut disk, bar_app, bar_mf, forged, .ReadOnly, bar_local) {
+            .Err(blood.drive_core.WorkspaceFault.Malformed { at, .. }) => assert at.contains("only visible within 'pkg/foo'")
+            _ => assert false
+        }
+
+        // Refused offline: orphan/unreachable `internal/` entry in `package.lock` with no owning parent.
+        let orphan_mf = blood.drive_core.PackageManifest { name: "orphanapp" }
+        let orphan_local: Vec<blood.drive_core.PkgFound> = [blood.drive_core.PkgFound { dir: ".", manifest: orphan_mf.clone() }]
+        let orphan_lock = blood.drive_core.PackageLock { deps: [sec_dep.clone()] }
+        match try blood.drive_core.pkg_check_cached_detailed(mut disk, bar_app, orphan_mf, orphan_lock, .ReadOnly, orphan_local) {
+            .Err(blood.drive_core.WorkspaceFault.Malformed { path, at }) => {
+                assert path == "package.lock" && at.contains("cannot be depended on from outside its repository")
+            }
+            _ => assert false
+        }
+
+        // Allowed on both cold and warm cache: same-repo `.Git` edge to `internal/` via symbolic `rev` + inline `hash`.
+        let _ = pf_git(["-C", mono.clone(), "tag", "v1.0.0"])?
+        let sym_cache = "$dir/cache-sym"
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", sym_cache)
+        let sym_app = "$dir/sym-app"
+        std.os.mkdir_all(sym_app)?
+        pf_write("$sym_app/package.blood", "Package { name: \"symapp\", deps: [Dep { name: \"sub\", source: .Git { url: \"$url\", rev: \"v1.0.0\", path: \"pkg/foo/sub\" } }] }\n")
+        assert exec_pkg_in(sym_app, PkgRequest.Lock).code == 0u8
+        let sym_lock1 = pkg_read_lock("$sym_app/package.lock", pkg_read("$sym_app/package.blood")?)?
+        let Option.Some(sub_dep) = pkg_locked_by_name(sym_lock1, "sub") else { assert false; return }
+        std.sys.Fs.remove("$sym_app/package.lock")?
+        pf_write("$sym_app/package.blood", "Package { name: \"symapp\", deps: [Dep { name: \"sub\", source: .Git { url: \"$url\", rev: \"v1.0.0\", hash: \"${sub_dep.hash}\", path: \"pkg/foo/sub\" } }] }\n")
+        let sym_warm = exec_pkg_in(sym_app, PkgRequest.Lock)
+        assert sym_warm.code == 0u8
+        let sym_mf = pkg_read("$sym_app/package.blood")?
+        let sym_lock2 = pkg_read_lock("$sym_app/package.lock", sym_mf)?
+        let sym_local: Vec<blood.drive_core.PkgFound> = [blood.drive_core.PkgFound { dir: ".", manifest: sym_mf.clone() }]
+        assert blood.drive_core.pkg_check_cached_detailed(mut disk, sym_app, sym_mf, sym_lock2, .ReadOnly, sym_local)? is .Ok { .. }
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cache)
+
+        // Refused before invoking git: direct external edge to `pkg/foo/internal/secret` or `internal/shared`.
+        pf_install_deny_git(dir)?
+        for target_path in ["pkg/foo/internal/secret", "internal/shared"] {
+            let name = if target_path == "internal/shared" { "shared" } else { "secret" }
+            let bad_app = "$dir/bad-$name"
+            std.os.mkdir_all(bad_app)?
+            pf_write("$bad_app/package.blood", "Package { name: \"badapp\", deps: [Dep { name: \"$name\", source: .Git { url: \"$url\", rev: \"$sha\", path: \"$target_path\" } }] }\n")
+            let res = exec_pkg_in(bad_app, PkgRequest.Lock)
+            assert res.code != 0u8 && res.text.contains("cannot be depended on from outside its repository")
+        }
+        assert auto_fetch_absent("$dir/git-called")
+    }
+}

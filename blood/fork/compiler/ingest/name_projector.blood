@@ -1,0 +1,435 @@
+/// Per-file `blood.Names` projection and non-M1 declaration-move guards over a `Candidate` staged
+/// with `StageMeta.Projection`. Duplicate declarations, reserved members, `impl` markers, and
+/// declaration-name rules are enforced by re-staging the rewritten workspace through `stage_v3`,
+/// not simulated here.
+namespace blood.ingest
+
+/// A resolved public symbol and its defining file path (`.None` for frozen-table entries without
+/// an owner path).
+@derive(Eq)
+pub struct PublicSymbol {
+    pub lineage: Lineage
+    pub owner_path: Option<str>
+}
+
+/// One proposed workspace-local public declaration rename checked by `NameProjector.check_moves`.
+@derive(Eq)
+pub struct NameProjector.Move {
+    pub lineage: Lineage
+    pub owner_path: str
+    pub from: str
+    pub to: str
+}
+
+/// Why one `NameProjector.Move` cannot proceed under the non-M1 `@deriver` or companion guards.
+@derive(Eq)
+pub struct NameProjector.Conflict {
+    pub lineage: Lineage
+    pub reason: str
+}
+
+/// Reusable read-only projector built from a `Candidate` staged with `StageMeta.Projection`.
+pub struct NameProjector {
+    priv index: NameIndex
+    priv own_pins: Map<str, Vec<ProjectedName>>
+    priv synth_parents: Set<Lineage>
+    priv inline_claims: Set<Lineage>
+    priv fn_targets: Option<Set<blood.Hash>>
+    priv fallback: Option<blood.resolve.FallbackNames>
+    priv table: Option<BatchNameTable>
+    priv dots: DotIndex
+    priv implicit: BatchImplicitNames
+}
+
+/// Build a projector from `candidate`. Returns `.None` when `candidate` was staged without
+/// `StageMeta.Projection` (i.e. `StageMeta.Skip`) or when staging stopped early on any M1 or
+/// derive-planning fault (such as duplicate declarations or namespace-rule faults) before finalizing
+/// projection metadata. When `assumed_public` is non-empty, absent public item names are overlaid
+/// into this projector's index before building `dots`, `table`, and `implicit` (with
+/// `owner_path: .Some("")`, skipping names or `std.test`/`std.testing` aliases already present),
+/// using the same synthetic lineages as `StageMeta.Projection.assumed_public`. The overlay affects
+/// only the returned projector and never a committed store.
+pub fn NameProjector.new(
+    move candidate: Candidate,
+    assumed_public: Vec<str> = [],
+) -> Option<NameProjector> {
+    let .Some(meta) = std.mem.replace(mut candidate.projection_meta, .None) else {
+        return .None
+    }
+    let index = std.mem.replace(mut candidate.index, NameIndex.empty())
+    if assumed_public.len() > 0 {
+        let _ = push_assumed_public(mut index, assumed_public.view_of())
+    }
+    let dots = build_dot_index(index)
+    let table = batch_name_table_build(index)
+    let implicit = match table {
+        .Some(tbl) => batch_implicit_names(BatchNameLookup { ix: index, tbl })
+        .None => batch_implicit_names(index)
+    }
+    .Some(NameProjector {
+        index,
+        own_pins: meta.own_pins,
+        synth_parents: meta.synth_parents,
+        inline_claims: meta.inline_claims,
+        fn_targets: meta.fn_targets,
+        fallback: meta.fallback,
+        table,
+        dots,
+        implicit,
+    })
+}
+
+priv fn find_public_in_index(ix: NameIndex, full: str) -> Option<PublicSymbol> {
+    let (ns, short) = ing_split_qualified(full)
+    match find_public_slot(ix, ns, short) {
+        .Some(.Live { index, lineage }) => .Some(PublicSymbol {
+            lineage,
+            owner_path: .Some(UnitOrigin.path(ix.entries.values_view()[index].owner)),
+        })
+        .Some(.Frozen { lineage }) => .Some(PublicSymbol { lineage, owner_path: .None })
+        .None => .None
+    }
+}
+
+/// Find a public symbol by canonical dotted name in `c`'s staged `NameIndex` directly, without
+/// building a full [[NameProjector]]. After an early M1 or derive-planning stop, this reflects
+/// whatever was indexed before the stop (unlike [[NameProjector.new]], which returns `.None`).
+pub fn Candidate.find_public(c: Candidate, full: str) -> Option<PublicSymbol> {
+    find_public_in_index(c.index, full)
+}
+
+/// Find a public symbol by canonical dotted name using ingest's live, frozen, and alias lookup.
+pub fn NameProjector.find_public(p: NameProjector, full: str) -> Option<PublicSymbol> {
+    find_public_in_index(p.index, full)
+}
+
+priv fn allows_fallback_in_index(ix: NameIndex, full: str) -> bool {
+    let end = full.len()
+    if end == 0 || full.byte(0) == '.' { return false }
+    loop {
+        if full.byte(end - 1) == '.' { return false }
+        let dot = ing_last_dot(full[0..end])
+        if dot == 0 || (dot < end && full.byte(dot - 1) == '.') { return false }
+        let hit = if dot < end {
+            ix_lookup_public_parts(ix, full[0..dot], full[dot + 1..end])
+        } else {
+            ix_lookup_public_parts(ix, "", full[0..end])
+        }
+        if hit is .Hit { return false }
+        if dot == end { return true }
+        end = dot
+    }
+}
+
+priv fn build_fallback_names(
+    ix: NameIndex,
+    fn_targets: Set<blood.Hash>,
+    names: [str],
+) -> blood.resolve.FallbackNames {
+    if names.len() == 0 { return blood.resolve.FallbackNames.new(Map.new()) }
+    let ordered: Vec<str> = [s.clone() for s in names]
+    ordered.sort()
+    let bindings: Map<str, blood.Hash> = Map.new()
+    for full in ordered {
+        if bindings.contains(full) || !allows_fallback_in_index(ix, full) { continue }
+        let (ns, short) = ing_split_qualified(full)
+        let key = BindKey.Item { scope: .Public, ns, name: short }
+        let target = slot_target_handle(.Follow { lineage: assumed_public_lineage(ix, key) })
+        bindings.insert(full.clone(), target)
+        if blood.testing_alias(full) is .Some(alt) {
+            bindings.insert(move alt, target)
+        }
+    }
+    if bindings.len() == 0 { return blood.resolve.FallbackNames.new(Map.new()) }
+    blood.resolve.FallbackNames.new(move bindings, fn_targets.clone())
+}
+
+/// Whether absent `full` may be overlaid as a miss-only fallback in `c`'s staged `NameIndex`.
+/// Returns `true` only when `full` has non-empty dot-separated segments, is not public, and has no
+/// live or frozen public item ancestor (namespaces are not items; members under a surviving `pub`
+/// type or `const` are refused because `NameIndex` alone cannot rule out trait-impl ops, refined
+/// `.check`, or unexpanded `@deriver` enum variants). After an early M1 or derive-planning stop,
+/// this reflects whatever was indexed before the stop (unlike [[NameProjector.new]], which returns
+/// `.None`).
+pub fn Candidate.allows_fallback(c: Candidate, full: str) -> bool {
+    allows_fallback_in_index(c.index, full)
+}
+
+/// Whether `c` retained `StageMeta.Projection` metadata (staged with `StageMeta.Projection` and
+/// reached M2 without stopping early on an M1 or derive-planning fault, so [[NameProjector.new]]
+/// returns `.Some`).
+pub fn Candidate.has_projection_meta(c: Candidate) -> bool {
+    c.projection_meta is .Some
+}
+
+/// Build a miss-only [[blood.resolve.FallbackNames]] overlay (including its observe-only companion
+/// index and staged function-target handles) for absent unowned public `names` without inserting
+/// them into `p`'s live index or overwriting file-local `priv` pins. Returns `.None` when `p` was
+/// staged with `StageMeta.Fallback.Skip` (no `fn_targets` collected). Names failing
+/// [[Candidate.allows_fallback]] are skipped; entries are inserted in sorted order, share
+/// `push_assumed_public`'s synthetic lineage scheme, and bind both `std.test.*` and
+/// `std.testing.*` spellings to one handle via [[blood.testing_alias]].
+pub fn NameProjector.fallback_names(
+    p: NameProjector,
+    names: [str],
+) -> Option<blood.resolve.FallbackNames> {
+    let .Some(fn_targets) = p.fn_targets else { return .None }
+    .Some(build_fallback_names(p.index, fn_targets, names))
+}
+
+/// Take the miss-only [[blood.resolve.FallbackNames]] overlay built during M2 while
+/// `StageMeta.Projection.assumed_public` was in the index (not any extra `assumed_public` passed to
+/// [[NameProjector.new]]), leaving `.None` on `p`. Returns `.None` when staged with
+/// `StageMeta.Fallback.Skip`, with an empty `StageMeta.Fallback.Overlay {}`, or after an earlier
+/// `take_fallback` call; returns `.Some` of an empty overlay when every requested name was
+/// filtered out by [[Candidate.allows_fallback]].
+pub fn NameProjector.take_fallback(mut p: NameProjector) -> Option<blood.resolve.FallbackNames> {
+    std.mem.replace(mut p.fallback, .None)
+}
+
+/// Check proposed workspace-local public declaration moves for invariants that M1 re-staging does
+/// not catch: synthetic `@deriver` outputs, declarations with generated `@deriver` companions,
+/// missing live ownership, and companion-owner types that would orphan an existing `from.*`
+/// companion or adopt an existing `to.*` declaration that stays under `to.*` (unmoved or renamed
+/// within `to.*`).
+pub fn NameProjector.check_moves(
+    p: NameProjector,
+    moves: [NameProjector.Move],
+) -> Vec<NameProjector.Conflict> {
+    if moves.len() == 0 { return [] }
+    let moving: Map<Lineage, u64> = Map.with_capacity(moves.len())
+    for mi in 0..moves.len() { moving.insert(moves[mi].lineage, mi) }
+    let out: Vec<NameProjector.Conflict> = []
+    let seen: Set<u64> = Set.new()
+    let from_owners: Map<str, u64> = Map.new()
+    let to_owners: Map<str, u64> = Map.new()
+    for mi in 0..moves.len() {
+        let m = moves[mi]
+        let from_s = blood.print.escape_path(m.from)
+        if is_synthetic_lineage(p.index, m.owner_path, m.lineage) {
+            push_conflict(mut out, mut seen, mi, m.lineage, "cannot rename `$from_s`: declaration is generated by `@deriver` and has no source declaration to move")
+            continue
+        }
+        let .Some(stored_name) = find_stored_public_name(p.index, m.owner_path, m.lineage) else {
+            push_conflict(mut out, mut seen, mi, m.lineage, "cannot rename `$from_s`: declaration is not a live public item owned by `${m.owner_path}`")
+            continue
+        }
+        if p.synth_parents.contains(m.lineage) {
+            push_conflict(mut out, mut seen, mi, m.lineage, "cannot rename `$from_s`: declaration has generated `@deriver` companions whose names are not rewritten")
+            continue
+        }
+        if p.index.type_owners.contains(m.lineage) {
+            if blood.testing_alias(stored_name) is .Some(alt) { let _ = from_owners.ensure(alt, mi) }
+            from_owners.insert(stored_name, mi)
+            to_owners.insert(m.to.clone(), mi)
+            if blood.testing_alias(m.to) is .Some(alt) { to_owners.insert(alt, mi) }
+        }
+    }
+    if from_owners.len() > 0 || to_owners.len() > 0 {
+        collect_companion_conflicts(p.index, p.inline_claims, moves, moving, from_owners, to_owners, mut out, mut seen)
+    }
+    out
+}
+
+/// Project the minimal `blood.Names` (`by_hash` left empty) needed to resolve `s` at `path`,
+/// alongside each top-level item's `slot_target_handle` in the staged `NameIndex` (`.None` when
+/// absent).
+pub fn NameProjector.project(
+    p: NameProjector,
+    s: blood.Surface,
+    path: str,
+) -> (blood.Names, Vec<Option<blood.Hash>>) {
+    let n = s.items.len()
+    let self_targets: Vec<Option<blood.Hash>> = Vec.with_capacity(n)
+    let own_pins: Vec<ProjectedName> = Vec.with_capacity(n)
+    for k in 0..n {
+        let it = s.items[k]
+        match find_item_lineage(p.index, s, path, it) {
+            .Some(lin) => {
+                self_targets.push(.Some(slot_target_handle(.Follow { lineage: lin })))
+                push_own_unqual(mut own_pins, s, it, lin)
+            }
+            .None => self_targets.push(.None)
+        }
+    }
+    if p.own_pins.get_view(path) is .Some(extra) {
+        for pin in extra.view_of() { own_pins.push(pin.clone()) }
+    }
+    let refs = fb_collect_surface_refs(s)
+    let trust = sv3_owner_trust(p.index.pkgs, path)
+    let names = if p.index.frozen.members.slots.len() > 0 && refs.dot_members.len() > 0 {
+        let dots = slice_dot_index(p.dots, refs.dot_members.view_of())
+        let info = M1FileInfo {
+            origin: .Snippet { file: path.clone() },
+            ns: s.ns.clone(),
+            refs: SurfaceRefs { dot_members: refs.dot_members.clone() },
+        }
+        add_frozen_dots(p.index, [move info], mut dots)
+        project_with_dots(p, refs, path, own_pins, dots, trust)
+    } else {
+        project_with_dots(p, refs, path, own_pins, p.dots, trust)
+    }
+    (names, self_targets)
+}
+
+priv fn push_conflict(
+    mut out: Vec<NameProjector.Conflict>,
+    mut seen: Set<u64>,
+    mi: u64,
+    lineage: Lineage,
+    reason: str,
+) {
+    if seen.insert(mi) {
+        out.push(NameProjector.Conflict { lineage, reason: reason.clone() })
+    }
+}
+
+/// Copy only the `DotIndex` buckets named in `members` so merging frozen `std` buckets stays
+/// proportional to the projected file rather than the whole workspace.
+priv fn slice_dot_index(base: DotIndex, members: [str]) -> DotIndex {
+    let keep_resolved = base.pre_sorted && base.resolved.len() == base.by_member.len()
+    let by_member: Map<str, Vec<str>> = Map.with_capacity(members.len())
+    let resolved: Vec<Vec<DotResolved>> = if keep_resolved { Vec.with_capacity(members.len()) } else { [] }
+    for m in members {
+        if m.len() == 0 || by_member.contains_str(m) { continue }
+        let .Some(di) = base.by_member.index_of_str_opt(m) else { continue }
+        by_member.insert(m.clone(), base.by_member.values_view()[di].clone())
+        if keep_resolved { resolved.push(base.resolved[di].clone()) }
+    }
+    DotIndex { by_member, resolved, pre_sorted: base.pre_sorted }
+}
+
+priv fn project_with_dots(
+    p: NameProjector,
+    refs: SurfaceRefs,
+    path: str,
+    own_pins: Vec<ProjectedName>,
+    dots: DotIndex,
+    trust: Option<blood.PackageTrust>,
+) -> blood.Names {
+    match p.table {
+        .Some(tbl) => project_file_names_batch(
+            refs, path, own_pins, p.index, tbl, dots, p.implicit, trust, true,
+        )
+        .None => names_from_projected(
+            project_file_packed(refs, path, own_pins, p.index, dots, p.implicit, trust),
+        )
+    }
+}
+
+priv fn is_synthetic_lineage(index: NameIndex, owner_path: str, lineage: Lineage) -> bool {
+    if owner_path == "" { return false }
+    let .Some(keys) = index.synth_by_file.get_view(owner_path) else { return false }
+    for k in keys.view_of() {
+        if index.entries.get_view(k) is .Some(entry) {
+            if entry.lineage == lineage { return true }
+        }
+    }
+    false
+}
+
+priv fn find_stored_public_name(index: NameIndex, owner_path: str, lineage: Lineage) -> Option<str> {
+    let .Some(keys) = index.by_file.get_view(owner_path) else { return .None }
+    for k in keys.view_of() {
+        if !(k is .Item { scope: .Public, .. }) { continue }
+        if index.entries.get_view(k) is .Some(entry) {
+            if entry.lineage == lineage { return bind_store_name(k) }
+        }
+    }
+    .None
+}
+
+priv fn record_smallest(mut map: std.BTreeMap<u64, (str, str)>, mi: u64, key: str, extra: str) {
+    let replace = match map.get_view(mi) {
+        .Some(prev) => key < prev.0
+        .None => true
+    }
+    if replace { map.insert(mi, (key.clone(), extra.clone())) }
+}
+
+priv fn collect_companion_conflicts(
+    index: NameIndex,
+    inline_claims: Set<Lineage>,
+    moves: [NameProjector.Move],
+    moving: Map<Lineage, u64>,
+    from_owners: Map<str, u64>,
+    to_owners: Map<str, u64>,
+    mut out: Vec<NameProjector.Conflict>,
+    mut seen: Set<u64>,
+) {
+    // Pick the lexicographically smallest companion per owner move for deterministic messages.
+    let first_orphan: std.BTreeMap<u64, (str, str)> = std.BTreeMap.new()
+    let first_adopted: std.BTreeMap<u64, (str, str)> = std.BTreeMap.new()
+    let keys = index.entries.keys_view()
+    let vals = index.entries.values_view()
+    for i in 0..keys.len() {
+        let .Item { ns, name, .. } = keys[i] else { continue }
+        if ns == "" || name == "" { continue }
+        let lin = vals[i].lineage
+        // Non-`Fn` inline `@derive` markers share their owning item's `declared_binding` namespace
+        // and relocate with it on M1 re-staging; the owning item's own row enforces orphan/adoption.
+        if index.test_lineages.contains(lin) || inline_claims.contains(lin) { continue }
+        let prefix_len = ns.len()
+        loop {
+            let prefix = ns[0..prefix_len]
+            if from_owners.get_cloned(prefix) is .Some(mi) {
+                let full = "$ns.$name"
+                let suffix = full[prefix_len + 1..full.len()]
+                let want = "${moves[mi].to}.$suffix"
+                let moves_along = match moving.get_cloned(lin) {
+                    .Some(cmi) => moves[cmi].to == want
+                        || (blood.testing_alias(moves[cmi].to) is .Some(alt) && alt == want)
+                    .None => false
+                }
+                if !moves_along { record_smallest(mut first_orphan, mi, full, want) }
+            }
+            if to_owners.get_cloned(prefix) is .Some(mi) && from_owners.get_cloned(prefix) != .Some(mi) {
+                let under = "$prefix."
+                let stays = match moving.get_cloned(lin) {
+                    .Some(cmi) => moves[cmi].to.starts_with(under)
+                        || (blood.testing_alias(moves[cmi].to) is .Some(alt) && alt.starts_with(under))
+                    .None => true
+                }
+                if stays { record_smallest(mut first_adopted, mi, "$ns.$name", "") }
+            }
+            let dot = ing_last_dot(prefix)
+            if dot == 0 || dot >= prefix_len { break }
+            prefix_len = dot
+        }
+    }
+    for (mi, (comp, want)) in first_orphan.entries_cloned() {
+        let m = moves[mi]
+        let from_s = blood.print.escape_path(m.from)
+        let to_s = blood.print.escape_path(m.to)
+        let comp_s = blood.print.escape_path(comp)
+        let want_s = blood.print.escape_path(want)
+        push_conflict(
+            mut out, mut seen, mi, m.lineage,
+            "cannot rename `$from_s` to `$to_s`: companion `$comp_s` is not also renamed to `$want_s`",
+        )
+    }
+    for (mi, (comp, _)) in first_adopted.entries_cloned() {
+        let m = moves[mi]
+        let from_s = blood.print.escape_path(m.from)
+        let to_s = blood.print.escape_path(m.to)
+        let comp_s = blood.print.escape_path(comp)
+        push_conflict(
+            mut out, mut seen, mi, m.lineage,
+            "cannot rename `$from_s` to `$to_s`: existing declaration `$comp_s` would become a companion of `$to_s`",
+        )
+    }
+}
+
+priv fn find_item_lineage(
+    index: NameIndex,
+    s: blood.Surface,
+    path: str,
+    it: blood.SurfaceItem,
+) -> Option<Lineage> {
+    let .Ok((_, store_name)) = (try item_store_names(s, path, it)) else { return .None }
+    let key = fb_item_key(s, path, it, store_name) ?? bind_key_of_store_name(store_name)
+    match lookup_key(index, key) {
+        .Hit { lineage } => .Some(lineage)
+        .Missing => .None
+    }
+}

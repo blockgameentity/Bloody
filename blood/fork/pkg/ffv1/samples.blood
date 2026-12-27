@@ -1,0 +1,666 @@
+namespace ffv1
+
+@derive(Copy)
+priv struct Prediction {
+    value: i32
+    context: i32
+}
+
+/// Check quantization table dimensions and one rectangle before indexing into its parent plane.
+priv fn check_plane_bounds(q: Quant, area: Region, length: u64) fails { Error } {
+    if q.values.len() != TABLE_SIZE || q.contexts == 0 || q.contexts > MAX_CONTEXTS { fail .Malformed }
+    if area.width == 0 || area.height == 0 || area.width > area.stride { fail .Malformed }
+    if area.start > length || area.width > length - area.start { fail .Malformed }
+    if area.height - 1 > (length - area.start - area.width) / area.stride { fail .Malformed }
+}
+
+/// Check quantization table, range-coder state buffer length, and one plane rectangle.
+priv fn check_plane(q: Quant, states: [u8], area: Region, length: u64) fails { Error } {
+    check_plane_bounds(q, area, length)?
+    if states.len() != q.contexts * STATE_SIZE { fail .Malformed }
+}
+
+/// Table entries for the final two gradients can all be zero. Check once
+/// per plane so the usual model never loads the distant neighbors.
+priv fn uses_five_gradients(tables: [i32]) -> bool {
+    for i in 768..TABLE_SIZE {
+        if tables[i] != 0 { return true }
+    }
+    false
+}
+
+/// Verify once per plane whether every 3-gradient context fits in [0, contexts).
+priv fn three_gradient_in_bounds(tables: [i32], contexts: u64) -> bool {
+    let total = 0u64
+    for g in 0..3u64 {
+        let peak = 0u64
+        let base = g * 256
+        for i in 0..256u64 {
+            let m = std.i32.unsigned_abs(tables[base + i]).to_u64()
+            if m > peak { peak = m }
+        }
+        total += peak
+        if total >= contexts { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn median(a: i32, b: i32, c: i32) -> i32 {
+    let low = std.num.min<i32>(a, b)
+    let high = std.num.max<i32>(a, b)
+    if c < low { low } else if c > high { high } else { c }
+}
+
+/// Median prediction value alone, without context lookup (RFC 9043 §3.1).
+@inline(always)
+priv fn predict_value(pixels: [u8], area: Region, x: u64, y: u64, at: u64, previous: i32) -> i32 {
+    let top = 0i32
+    let diagonal = 0i32
+    if y != 0 {
+        let above = at - area.stride
+        top = pixels[above].to_i32()
+        if x != 0 { diagonal = pixels[above - 1].to_i32() }
+        else if y > 1 { diagonal = pixels[above - area.stride].to_i32() }
+    }
+    let left = if x == 0 { top } else { previous }
+    median(left, top, left + top - diagonal)
+}
+
+/// The left border repeats the first column one row down. The top two
+/// rows are zero and the right border repeats the last column (§3.1).
+@inline(always)
+priv fn predict(pixels: [u8], area: Region, tables: [i32], x: u64, y: u64, at: u64, previous: i32, extended: bool) -> Prediction {
+    let stride = area.stride
+    let top = 0i32
+    let diagonal = 0i32
+    let upper_right = 0i32
+    if y != 0 {
+        let above = at - stride
+        top = pixels[above].to_i32()
+        if x != 0 { diagonal = pixels[above - 1].to_i32() }
+        else if y > 1 { diagonal = pixels[above - stride].to_i32() }
+        upper_right = if x + 1 < area.width { pixels[above + 1].to_i32() } else { top }
+    }
+    let left = if x == 0 { top } else { previous }
+    let value = median(left, top, left + top - diagonal)
+    let context = tables[(left - diagonal).to_u8().to_u64()]
+        + tables[256 + (diagonal - top).to_u8().to_u64()]
+        + tables[512 + (top - upper_right).to_u8().to_u64()]
+    if extended {
+        let far_left = if x >= 2 { pixels[at - 2].to_i32() }
+            else if x == 1 && y != 0 { pixels[at - stride - 1].to_i32() }
+            else { 0i32 }
+        let far_top = if y >= 2 { pixels[at - 2 * stride].to_i32() } else { 0i32 }
+        context += tables[768 + (far_left - left).to_u8().to_u64()]
+            + tables[1024 + (far_top - top).to_u8().to_u64()]
+    }
+    Prediction { value, context }
+}
+
+/// Decode interior pixels `x0..width - 1` while `off < READ_WIN_SAFE_OFF`
+/// inside a fixed `READ_WIN_LEN`-byte slice window (`data[pos..pos + READ_WIN_LEN]`
+/// or a zero-padded tail buffer). Keeping the window non-failing and
+/// fixed-length removes per-bit slice-end checks and `win` bounds checks while
+/// preserving the `read_zero_group` shortcut everywhere. Returns the next `x`
+/// (`> x0`), or `0` when `read_nonzero_win` sees an out-of-range residual.
+@inline(never)
+@overflow(wrap)
+priv fn read_row_win_chunk(
+    mut r: RangeReader,
+    win: [u8],
+    tables: [i32],
+    mut states: [u8],
+    stride: u64,
+    width: u64,
+    mut band: [u8],
+    x0: u64,
+    init_left: i32,
+) -> u64 {
+    assert win.len() == READ_WIN_LEN && tables.len() == TABLE_SIZE && width >= 2
+        && band.len() >= stride + width && width <= stride && x0 >= 1 && x0 < width - 1
+    let low = r.low
+    let span = r.span
+    let off = 0u64
+    let left = init_left
+    let diag = band[x0 - 1].to_i32()
+    let top = band[x0].to_i32()
+    let x = x0
+    let last = width - 1
+    while x < last && off < READ_WIN_SAFE_OFF {
+        let upper_right = band[x + 1].to_i32()
+        let pred = median(left, top, left + top - diag)
+        let context = tables[((left - diag) & 255).to_u64()]
+            + tables[256 + ((diag - top) & 255).to_u64()]
+            + tables[512 + ((top - upper_right) & 255).to_u64()]
+        let base = std.i32.unsigned_abs(context).to_u64() * STATE_SIZE
+        let at = stride + x
+        if read_bit_win_br(mut low, mut span, mut off, win, mut states[base], .Branching) != 0 {
+            if states[base] == ZERO_RUN_STATE && span >= ZERO_RUN_MIN_SPAN
+                && x + ZERO_RUN_LENGTH < width
+                && uniform_above(band, x)
+                && read_zero_group(mut low, mut span, ZERO_RUN_LENGTH - 1) {
+                let pv = pred.to_u8()
+                loop {
+                    std.slice.fill(mut band[stride + x..stride + x + ZERO_RUN_LENGTH], pv)
+                    x += ZERO_RUN_LENGTH
+                    if x + ZERO_RUN_LENGTH >= width || span < ZERO_RUN_MIN_SPAN
+                        || !uniform_above(band, x)
+                        || !read_zero_group(mut low, mut span, ZERO_RUN_LENGTH) { break }
+                }
+                left = pred
+                if x < last {
+                    diag = band[x - 1].to_i32()
+                    top = band[x].to_i32()
+                }
+            } else {
+                band[at] = pred.to_u8()
+                left = pred
+                diag = top
+                top = upper_right
+                x += 1
+            }
+            continue
+        }
+        let residual = read_nonzero_win(mut low, mut span, mut off, win, mut states[base..base + STATE_SIZE])
+        if residual == 0 { return 0 }
+        let delta = if context < 0 { -residual } else { residual }
+        let sample = (pred + delta).to_u8()
+        band[at] = sample
+        left = sample.to_i32()
+        diag = top
+        top = upper_right
+        x += 1
+    }
+    r.low = low
+    r.span = span
+    r.pos += off
+    x
+}
+
+/// Decode all interior pixels `1..width - 1` of one slice row (`r.part is .Slice`).
+/// Full chunks slice `data` directly; the final `< READ_WIN_LEN` bytes are
+/// copied into a zero-padded `READ_WIN_LEN`-byte window so the same
+/// `read_row_win_chunk` loop (and its `read_zero_group` shortcut) serves both
+/// paths. Checking `r.pos > data.len() + 1` afterward preserves `read_bit`'s
+/// single trailing virtual zero byte contract.
+@overflow(wrap)
+priv fn read_row_interior(
+    mut r: RangeReader,
+    data: [u8],
+    tables: [i32],
+    mut states: [u8],
+    stride: u64,
+    width: u64,
+    mut band: [u8],
+    init_left: i32,
+) -> i32 fails { Error } {
+    assert tables.len() == TABLE_SIZE && width >= 2 && band.len() >= stride + width && width <= stride
+    let left = init_left
+    let x = 1u64
+    let last = width - 1
+    if data.len() >= READ_WIN_LEN {
+        let safe_pos = data.len() - READ_WIN_LEN
+        while x < last && r.pos <= safe_pos {
+            let nx = read_row_win_chunk(
+                mut r, data[r.pos..r.pos + READ_WIN_LEN], tables, mut states, stride, width, mut band, x, left,
+            )
+            if nx == 0 { fail .Malformed }
+            x = nx
+            left = band[stride + x - 1].to_i32()
+        }
+    }
+    while x < last {
+        let tail: [u8; 256] = [0; 256]
+        if r.pos < data.len() {
+            let _ = std.slice.copy_bytes(mut tail, data[r.pos..])
+        }
+        let nx = read_row_win_chunk(mut r, tail, tables, mut states, stride, width, mut band, x, left)
+        if nx == 0 || r.pos > data.len() + 1 { fail .Malformed }
+        x = nx
+        left = band[stride + x - 1].to_i32()
+    }
+    left
+}
+
+@inline(always)
+priv fn read_pixel_checked(
+    mut r: RangeReader,
+    data: [u8],
+    q: Quant,
+    tables: [i32],
+    mut states: [u8],
+    area: Region,
+    x: u64,
+    y: u64,
+    at: u64,
+    previous: i32,
+    extended: bool,
+    mut pixels: [u8],
+) -> i32 fails { Error } {
+    let p = predict(pixels, area, tables, x, y, at, previous, extended)
+    let idx = std.i32.unsigned_abs(p.context).to_u64()
+    if idx >= q.contexts { fail .Malformed }
+    let base = idx * STATE_SIZE
+    if read_bit(mut r, data, mut states[base])? != 0 {
+        pixels[at] = p.value.to_u8()
+        return p.value
+    }
+    let residual = read_nonzero_i8(mut r, data, mut states[base..base + STATE_SIZE])?
+    let delta = if p.context < 0 { -residual } else { residual }
+    let sample = (p.value + delta).to_u8()
+    pixels[at] = sample
+    sample.to_i32()
+}
+
+priv fn read_plane(mut r: RangeReader, data: [u8], q: Quant, mut states: [u8], area: Region, mut pixels: [u8]) fails { Error } {
+    check_plane(q, states, area, pixels.len())?
+    let tables = q.values.view_of()
+    let extended = uses_five_gradients(tables)
+    let fast = !extended && area.width >= 2 && (r.part is .Slice)
+        && three_gradient_in_bounds(tables, q.contexts)
+        && ONE_STATE[ZERO_RUN_STATE.to_u64()] == ZERO_RUN_STATE
+    for y in 0..area.height {
+        let row = area.start + y * area.stride
+        if fast && y != 0 {
+            let first = read_pixel_checked(mut r, data, q, tables, mut states, area, 0, y, row, 0, false, mut pixels)?
+            let above_row = row - area.stride
+            let prev = read_row_interior(mut r, data, tables, mut states, area.stride, area.width, mut pixels[above_row..row + area.width], first)?
+            let last_x = area.width - 1
+            let _ = read_pixel_checked(mut r, data, q, tables, mut states, area, last_x, y, row + last_x, prev, false, mut pixels)?
+            continue
+        }
+        let previous = 0i32
+        let x: u64 = 0
+        while x < area.width {
+            previous = read_pixel_checked(mut r, data, q, tables, mut states, area, x, y, row + x, previous, extended, mut pixels)?
+            x += 1
+        }
+    }
+}
+
+/// State 248 is the fixed point of ONE_STATE for the symbol-zero bit.
+priv const ZERO_RUN_STATE: u8 = 248
+priv const ZERO_RUN_LENGTH: u64 = 8
+/// Eight one bits at state 248 take a span of 512 to 394 without normalizing.
+priv const ZERO_RUN_MIN_SPAN: u32 = 512
+
+/// Eight neighboring samples share one prediction when both rows are
+/// individually constant across their neighborhoods. The two current
+/// loads cover [x-1, x+8), and the three previous loads cover [x-1, x+9).
+@inline(always)
+@overflow(wrap)
+priv fn uniform_run_rows(cur: [u8], above: [u8], x: u64) -> bool {
+    let current_left = std.bytes.load_u64_le(cur, x - 1)
+    let current_right = std.bytes.load_u64_le(cur, x)
+    if current_left != current_right { return false }
+    uniform_above(above, x)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn uniform_above(pixels: [u8], above: u64) -> bool {
+    let previous_left = std.bytes.load_u64_le(pixels, above - 1)
+    let previous_middle = std.bytes.load_u64_le(pixels, above)
+    let previous_right = std.bytes.load_u64_le(pixels, above + 1)
+    previous_left == previous_middle && previous_middle == previous_right
+}
+
+/// At the fixed point, each one bit reduces the span without moving the
+/// high end of the interval. Eight steps are monotone and take a starting
+/// span of 512 to 394, so none needs to consume or emit a byte.
+@inline(always)
+@overflow(wrap)
+priv fn zero_run_span(start: u32, count: u64) -> u32 {
+    let span = start.to_u64()
+    for _ in 0..count {
+        span = (span * ZERO_RUN_STATE.to_u64()) >> 8
+    }
+    span.to_u32()
+}
+
+/// Consume up to eight zero residuals only if the code is in their
+/// subinterval. On a miss the scalar decoder sees the original reader.
+@inline(always)
+@overflow(wrap)
+priv fn read_zero_group(mut low: u32, mut span: u32, count: u64) -> bool {
+    let end = zero_run_span(span, count)
+    let split = span - end
+    if low < split { return false }
+    low -= split
+    span = end
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_zero_run_fast(mut f: FastWriter, mut out: Vec<u8>, mut buf: [u8], mut state: u8) {
+    if state == ZERO_RUN_STATE && f.span >= ZERO_RUN_MIN_SPAN {
+        let start = f.span
+        let end = zero_run_span(start, ZERO_RUN_LENGTH)
+        f.low += start - end
+        f.span = end
+    } else {
+        for _ in 0..ZERO_RUN_LENGTH {
+            write_bit_fast(mut f, mut out, mut buf, mut state, 1)
+        }
+    }
+}
+
+/// Encode up to `WRITE_CHUNK_PIXELS` packed `(state_base << 8) | (resid & 255)`
+/// symbols. `state_base` is at most `(MAX_CONTEXTS - 1) * STATE_SIZE`
+/// (`1_048_544`, 20 bits in `8..=27`) and the low 8 bits hold the two's-complement
+/// signed residual. Kept `@inline(never)` and free of pixel/prediction state so
+/// range-coder state stays off the prediction loop's registers. Caller guarantees
+/// `buf.len() == WRITE_BUF_LEN`, `f_out.pos <= WRITE_BUF_FLUSH_AT`,
+/// `symbols.len() <= WRITE_CHUNK_PIXELS`, and every unpacked `base = s >> 8` is a
+/// valid `context_idx * STATE_SIZE` with `base + STATE_SIZE <= states.len()`.
+@inline(never)
+@overflow(wrap)
+priv fn write_chunk_symbols(
+    mut f_out: FastWriter,
+    mut out: Vec<u8>,
+    mut buf: [u8],
+    mut states: [u8],
+    symbols: [u32],
+) {
+    let count = symbols.len()
+    assert buf.len() == WRITE_BUF_LEN && f_out.pos <= WRITE_BUF_FLUSH_AT
+        && count <= WRITE_CHUNK_PIXELS
+    let f = f_out
+    for k in 0..count {
+        let s = symbols[k]
+        let base = (s >> 8).to_u64()
+        let r = s.to_i8().to_i32()
+        if r == 0 {
+            write_bit_fast(mut f, mut out, mut buf, mut states[base], 1)
+        } else {
+            write_nonzero_plane(mut f, mut out, mut buf, mut states[base..base + STATE_SIZE], r)
+        }
+    }
+    f_out = f
+}
+
+/// Byte offset into `states` for a three-gradient context whose second and
+/// third gradients are zero (`g0` is `(cur - above) & 255`).
+@inline(always)
+@overflow(wrap)
+priv fn flat_context_base(tables: [i32], g0: u64) -> u64 {
+    std.i32.unsigned_abs(tables[g0] + tables[256] + tables[512]).to_u64() * STATE_SIZE
+}
+
+/// Consume contiguous 8-pixel uniform runs starting at `start_x` up to `stop_x`.
+/// `uniform_run_rows` guarantees both `cur_row[x - 1..x + 8]` and
+/// `above[x - 1..x + 9]` are individually constant, so every pixel has zero
+/// residual and shares `flat_context_base(tables, (cur - above) & 255)`.
+/// By induction on overlapping neighbors, that single context applies across the
+/// entire contiguous run without re-reading `tables`. Caller guarantees
+/// `start_x >= 1`, `stop_x <= cur_row.len() - 1`, `stop_x - start_x <= WRITE_CHUNK_PIXELS`,
+/// `above.len() == cur_row.len()`, `tables.len() == TABLE_SIZE`,
+/// `buf.len() == WRITE_BUF_LEN`, `f.pos <= WRITE_BUF_FLUSH_AT`,
+/// `three_gradient_in_bounds(tables, states.len() / STATE_SIZE)`, and
+/// `ONE_STATE[ZERO_RUN_STATE.to_u64()] == ZERO_RUN_STATE`.
+@inline(always)
+@overflow(wrap)
+priv fn write_flat_runs(
+    mut f: FastWriter,
+    mut out: Vec<u8>,
+    mut buf: [u8],
+    tables: [i32],
+    mut states: [u8],
+    cur_row: [u8],
+    above: [u8],
+    start_x: u64,
+    stop_x: u64,
+) -> u64 {
+    let g = (cur_row[start_x - 1].to_i32() - above[start_x - 1].to_i32()).to_u8().to_u64()
+    let base = flat_context_base(tables, g)
+    let x = start_x
+    while x + ZERO_RUN_LENGTH <= stop_x && uniform_run_rows(cur_row, above, x) {
+        write_zero_run_fast(mut f, mut out, mut buf, mut states[base])
+        x += ZERO_RUN_LENGTH
+    }
+    x
+}
+
+/// Encode interior pixels `1..width - 1` in `WRITE_CHUNK_PIXELS`-pixel chunks,
+/// checking capacity once per chunk and flushing `buf` via `maybe_flush_fast`
+/// (pending carry runs may also flush mid-chunk). Keeps pure-arithmetic
+/// prediction and gradient extraction separate from quantization-table lookup
+/// (to keep table gathers out of the first loop) and delegates entropy coding
+/// to `write_chunk_symbols`. Chunks with zero gradients and zero residuals skip
+/// the lookup loop (all four neighbors and the current sample are `u8`, so
+/// zero-mod-256 differences imply all five are equal). Caller guarantees
+/// `buf.len() == WRITE_BUF_LEN`,
+/// `f.pos <= WRITE_BUF_LEN`, `tables.len() == TABLE_SIZE`, `cur_row.len() >= 2`,
+/// `above.len() == cur_row.len()`, `three_gradient_in_bounds(tables, states.len() / STATE_SIZE)`,
+/// `states.len() <= MAX_CONTEXTS * STATE_SIZE` (so `state_base << 8` fits in
+/// `u32`), and `ONE_STATE[ZERO_RUN_STATE.to_u64()] == ZERO_RUN_STATE`.
+@inline(never)
+@overflow(wrap)
+priv fn write_row_interior(
+    mut f: FastWriter,
+    mut out: Vec<u8>,
+    mut buf: [u8],
+    tables: [i32],
+    mut states: [u8],
+    cur_row: [u8],
+    above: [u8],
+) {
+    let width = cur_row.len()
+    assert buf.len() == WRITE_BUF_LEN && f.pos <= WRITE_BUF_LEN
+        && tables.len() == TABLE_SIZE && width >= 2 && above.len() == width
+        && states.len() <= MAX_CONTEXTS * STATE_SIZE
+    let symbols: [u32; 128] = [0; 128]
+    let deltas: [i8; 128] = [0; 128]
+    let g0: [u8; 128] = [0; 128]
+    let g1: [u8; 128] = [0; 128]
+    let g2: [u8; 128] = [0; 128]
+    assert symbols.len() == WRITE_CHUNK_PIXELS && deltas.len() == WRITE_CHUNK_PIXELS
+        && g0.len() == WRITE_CHUNK_PIXELS && g1.len() == WRITE_CHUNK_PIXELS
+        && g2.len() == WRITE_CHUNK_PIXELS
+    let x = 1u64
+    let last = width - 1
+    while x < last {
+        maybe_flush_fast(mut f, mut out, buf)
+        let count = std.num.min<u64>(WRITE_CHUNK_PIXELS, last - x)
+        let cur_s = cur_row[x - 1..x + count]
+        let abv_s = above[x - 1..x + count + 1]
+        let or_all = 0u32
+        for k in 0..count {
+            let left = cur_s[k].to_i32()
+            let cur = cur_s[k + 1].to_i32()
+            let diag = abv_s[k].to_i32()
+            let top = abv_s[k + 1].to_i32()
+            let ur = abv_s[k + 2].to_i32()
+            let d = (cur - median(left, top, left + top - diag)).to_i8()
+            let a = (left - diag).to_u8()
+            let b = (diag - top).to_u8()
+            let c = (top - ur).to_u8()
+            deltas[k] = d
+            g0[k] = a
+            g1[k] = b
+            g2[k] = c
+            or_all |= d.to_u8().to_u32() | (a | b | c).to_u32()
+        }
+        if or_all == 0 {
+            let zero_base = flat_context_base(tables, 0)
+            let k = 0u64
+            while k + ZERO_RUN_LENGTH <= count {
+                write_zero_run_fast(mut f, mut out, mut buf, mut states[zero_base])
+                k += ZERO_RUN_LENGTH
+            }
+            while k < count {
+                write_bit_fast(mut f, mut out, mut buf, mut states[zero_base], 1)
+                k += 1
+            }
+            x += count
+            continue
+        }
+        for k in 0..count {
+            let ctx = tables[g0[k].to_u64()] + tables[256 + g1[k].to_u64()] + tables[512 + g2[k].to_u64()]
+            let d = deltas[k].to_i32()
+            let r = (if ctx < 0 { -d } else { d }).to_u32() & 255
+            symbols[k] = ((std.i32.unsigned_abs(ctx) * STATE_SIZE.to_u32()) << 8) | r
+        }
+        write_chunk_symbols(mut f, mut out, mut buf, mut states, symbols[..count])
+        x += count
+    }
+}
+
+priv fn write_pixel_fast(
+    mut f: FastWriter,
+    mut out: Vec<u8>,
+    mut buf: [u8],
+    q: Quant,
+    tables: [i32],
+    mut states: [u8],
+    area: Region,
+    x: u64,
+    y: u64,
+    at: u64,
+    previous: i32,
+    pixels: [u8],
+) fails { Error } {
+    assert buf.len() == WRITE_BUF_LEN && f.pos <= WRITE_BUF_LEN
+    maybe_flush_fast(mut f, mut out, buf)
+    let p = predict(pixels, area, tables, x, y, at, previous, false)
+    let idx = std.i32.unsigned_abs(p.context).to_u64()
+    if idx >= q.contexts { fail .Malformed }
+    let base = idx * STATE_SIZE
+    let delta = pixels[at].to_i32() - p.value
+    if delta == 0 {
+        write_bit_fast(mut f, mut out, mut buf, mut states[base], 1)
+    } else {
+        let signed = if p.context < 0 { -delta } else { delta }
+        write_nonzero_plane(mut f, mut out, mut buf, mut states[base..base + STATE_SIZE], signed.to_i8().to_i32())
+    }
+}
+
+/// Encode one row directly into `RangeWriter` with full bounds checks.
+/// Serves as the reference path for extended/out-of-bounds quant tables and
+/// drains leading `w.pending < 0` rows before entering `FastWriter`; marked
+/// `@cold` to keep it out of the steady-state fast path.
+@cold
+priv fn write_row_checked(
+    mut w: RangeWriter,
+    q: Quant,
+    tables: [i32],
+    mut states: [u8],
+    area: Region,
+    y: u64,
+    extended: bool,
+    pixels: [u8],
+) fails { Error } {
+    let row = area.start + y * area.stride
+    let previous = 0i32
+    for x in 0..area.width {
+        let at = row + x
+        let p = predict(pixels, area, tables, x, y, at, previous, extended)
+        let idx = std.i32.unsigned_abs(p.context).to_u64()
+        if idx >= q.contexts { fail .Malformed }
+        let base = idx * STATE_SIZE
+        let sample = pixels[at].to_i32()
+        let delta = sample - p.value
+        if delta == 0 {
+            write_bit(mut w, mut states[base], 1)
+        } else {
+            // A nonzero delta is in -255..255, so it stays nonzero folded to
+            // i8; flip the sign before folding so either sign of 128 maps to -128.
+            let signed = if p.context < 0 { -delta } else { delta }
+            let residual = signed.to_i8().to_i32()
+            write_symbol(mut w, mut states[base..base + STATE_SIZE], .Signed, residual)
+        }
+        previous = sample
+    }
+}
+
+priv fn write_plane(mut w: RangeWriter, q: Quant, mut states: [u8], area: Region, pixels: [u8]) fails { Error } {
+    check_plane(q, states, area, pixels.len())?
+    let tables = q.values.view_of()
+    let extended = uses_five_gradients(tables)
+    if !extended && area.width >= 2 && three_gradient_in_bounds(tables, q.contexts)
+        && ONE_STATE[ZERO_RUN_STATE.to_u64()] == ZERO_RUN_STATE {
+        let y0 = 0u64
+        while y0 < area.height && w.pending < 0 {
+            write_row_checked(mut w, q, tables, mut states, area, y0, false, pixels)?
+            y0 += 1
+        }
+        if y0 == area.height { return }
+        let buf: [u8; 4096] = [0; 4096]
+        assert buf.len() == WRITE_BUF_LEN
+        let f = FastWriter { low: w.low, span: w.span, pending: w.pending.to_u32(), run: w.run, pos: 0 }
+        for y in y0..area.height {
+            let row = area.start + y * area.stride
+            if y == 0 {
+                let prev = 0i32
+                for x in 0..area.width {
+                    let at = row + x
+                    write_pixel_fast(mut f, mut w.bytes, mut buf, q, tables, mut states, area, x, 0, at, prev, pixels)?
+                    prev = pixels[at].to_i32()
+                }
+            } else {
+                write_pixel_fast(mut f, mut w.bytes, mut buf, q, tables, mut states, area, 0, y, row, 0, pixels)?
+                let above_row = row - area.stride
+                let cur_row = pixels[row..row + area.width]
+                let above = pixels[above_row..above_row + area.width]
+                let x = 1u64
+                let last = area.width - 1
+                while x + ZERO_RUN_LENGTH <= last && uniform_run_rows(cur_row, above, x) {
+                    maybe_flush_fast(mut f, mut w.bytes, buf)
+                    x = write_flat_runs(
+                        mut f, mut w.bytes, mut buf, tables, mut states,
+                        cur_row, above, x, std.num.min<u64>(last, x + WRITE_CHUNK_PIXELS),
+                    )
+                }
+                if x < last {
+                    write_row_interior(mut f, mut w.bytes, mut buf, tables, mut states, cur_row[x - 1..], above[x - 1..])
+                }
+                write_pixel_fast(mut f, mut w.bytes, mut buf, q, tables, mut states, area, last, y, row + last, pixels[row + last - 1].to_i32(), pixels)?
+            }
+        }
+        if f.pos != 0 { w.bytes.push_bytes(buf[..f.pos]) }
+        w.low = f.low
+        w.span = f.span
+        w.pending = f.pending.to_i32()
+        w.run = f.run
+        return
+    }
+    for y in 0..area.height {
+        write_row_checked(mut w, q, tables, mut states, area, y, extended, pixels)?
+    }
+}
+
+/// Decode one plane using a custom 512-byte range-coder transition table (`coder_type == 2`).
+@inline(never)
+priv fn read_plane_tab(
+    mut r: RangeReader, data: [u8], tab: [u8], q: Quant, mut states: [u8], area: Region, mut pixels: [u8],
+) fails { Error } {
+    check_plane(q, states, area, pixels.len())?
+    if tab.len() != 512 { fail .InvalidBuffer }
+    let tables = q.values.view_of()
+    let extended = uses_five_gradients(tables)
+    for y in 0..area.height {
+        let row = area.start + y * area.stride
+        let previous = 0i32
+        for x in 0..area.width {
+            let at = row + x
+            let p = predict(pixels, area, tables, x, y, at, previous, extended)
+            let idx = std.i32.unsigned_abs(p.context).to_u64()
+            if idx >= q.contexts { fail .Malformed }
+            let base = idx * STATE_SIZE
+            if read_bit_tab(mut r, data, tab, mut states[base])? != 0 {
+                let sample = p.value.to_u8()
+                pixels[at] = sample
+                previous = p.value
+                continue
+            }
+            let residual = read_nonzero_tab(mut r, data, tab, mut states[base..base + STATE_SIZE], .Signed, 7)?
+            if residual < -128 || residual > 127 { fail .Malformed }
+            let delta = if p.context < 0 { -residual } else { residual }
+            let sample = (p.value + delta).to_u8()
+            pixels[at] = sample
+            previous = sample.to_i32()
+        }
+    }
+}

@@ -1,0 +1,279 @@
+namespace blood;
+
+/// Shared storage for one operator chain: prefix operator positions and ops, operand ids,
+/// `is` patterns, and infix steps, packed so the Pratt emitters carry one borrow.
+priv struct PrattChain {
+    priv prefixes: Vec<u32>
+    priv prefix_ops: Vec<std.meta.UnOp>
+    priv operands: Vec<SurfaceExprId>
+    priv patterns: Vec<SurfacePatId>
+    priv steps: Vec<ChainStep>
+}
+
+/// Emit one operand with its prefix operators directly into `tree.exprs` in exact post-order,
+/// avoiding intermediate recursive boxed `PrattExpr` nodes.
+priv fn pratt_emit_term(mut tree: Surface, chain: PrattChain, t: ChainTerm, mut at: u64) -> SurfaceExprId {
+    let base_at = at
+    at = at + t.count
+    let cur = chain.operands[t.operand]
+    let rem = t.count
+    while rem > 0u64 {
+        rem = rem - 1u64
+        let lo = chain.prefixes[base_at + rem]
+        let hi = tree.exprs[cur.index()].span.hi
+        cur = emit_expr(mut tree, TextSpan { lo, hi }, move SurfaceExprKind.Unary { op: chain.prefix_ops[t.first + rem], operand: cur })
+    }
+    cur
+}
+
+/// Group and emit an operator chain directly into `tree.exprs` with the exact arena id order of
+/// recursive precedence climbing followed by post-order flattening.
+priv fn pratt_emit_group(
+    mut tree: Surface,
+    chain: PrattChain,
+    mut pos: u64,
+    mut at: u64,
+    min: u64,
+    lhs: SurfaceExprId,
+) -> SurfaceExprId {
+    let cur = lhs
+    while pos < chain.steps.len() {
+        match chain.steps[pos] {
+            ChainStep.Test { pat } => {
+                if 2 * PRATT_IS_LEVEL < min { break }
+                pos = pos + 1
+                let p = chain.patterns[pat]
+                let span = TextSpan { lo: tree.exprs[cur.index()].span.lo, hi: tree.pats[p.index()].span.hi }
+                cur = emit_expr(mut tree, span, move SurfaceExprKind.Is { value: cur, pat: p })
+            },
+            ChainStep.Infix { op, rhs } => {
+                let level = pratt_level(op)
+                if 2 * level < min { break }
+                pos = pos + 1
+                let rhs_term = pratt_emit_term(mut tree, chain, rhs, mut at)
+                let r = pratt_emit_group(mut tree, chain, mut pos, mut at, 2 * level + 1, rhs_term)
+                let span = TextSpan { lo: tree.exprs[cur.index()].span.lo, hi: tree.exprs[r.index()].span.hi }
+                cur = emit_expr(mut tree, span, move SurfaceExprKind.Binary { op, lhs: cur, rhs: r })
+            },
+        }
+    }
+    cur
+}
+
+/// Refuse an adjacent wrapping arithmetic operator (`+%`, `-%`, `*%`, or `+%=`, `-%=`, `*%=`)
+/// with `Code.Syntax`, pointing to the matching `.wrapping_*` method and `@overflow(wrap)`.
+@cold
+priv fn reject_wrapping_op(c: ParseCursor, op: std.meta.BinOp, op_span: TextSpan) fails { Rejected } {
+    let pct_span = peek_span(c)
+    if pct_span.lo != op_span.hi { return }
+    let (sym, method): (str, str) = match op {
+        std.meta.BinOp.Add => ("+%", "wrapping_add")
+        std.meta.BinOp.Sub => ("-%", "wrapping_sub")
+        std.meta.BinOp.Mul => ("*%", "wrapping_mul")
+        _ => return,
+    }
+    if next_token_index(c) is Option.Some(i) {
+        let eq = c.tokens[i]
+        if eq.kind is Tok.Punct { p: Punct.Assign } && eq.span.lo == pct_span.hi {
+            fail parse_gap_span(
+                TextSpan { lo: op_span.lo, hi: eq.span.hi },
+                Code.Syntax,
+                "Blood has no `${sym}=` operator; write `a = a.${method}(b)` or mark the function `@overflow(wrap)`",
+            )
+        }
+    }
+    fail parse_gap_span(
+        TextSpan { lo: op_span.lo, hi: pct_span.hi },
+        Code.Syntax,
+        "Blood has no `${sym}` operator; write `a.${method}(b)` or mark the function `@overflow(wrap)`",
+    )
+}
+
+@inline
+priv fn pratt_check_rhs(c: ParseCursor, op: std.meta.BinOp, op_span: TextSpan) fails { Rejected } {
+    if expr_operand_missing(c) { fail expr_missing_rhs(c, op) }
+    if peek_kind(c) is Tok.Punct { p: Punct.Percent } { reject_wrapping_op(c, op, op_span)? }
+}
+
+/// One operator chain, read straight off the tokens: zero-alloc fast paths for bare operands,
+/// single binary operators (`a op b`), and single prefix operators (`!a`), falling back to
+/// flat direct-emitting precedence climbing for multi-operator chains.
+pub fn expr_operators(mut c: ParseCursor, mut tree: Surface, constructors: bool) -> SurfaceExprId fails { Rejected } {
+    let p0 = peek_prefix(c)
+    if p0 is Option.None {
+        let id0 = expr_strong(mut c, mut tree, constructors)?;
+        if !peek_is_test(c) {
+            let inf0 = peek_infix(c)
+            match inf0 {
+                Option.None => return id0,
+                Option.Some { value: op0 } => {
+                    let op_span = peek_span(c)
+                    skip_token(mut c)
+                    pratt_check_rhs(c, op0, op_span)?
+                    if peek_prefix(c) is Option.None {
+                        let id1 = expr_strong(mut c, mut tree, constructors)?;
+                        if !peek_is_test(c) {
+                            let inf1 = peek_infix(c)
+                            if inf1 is Option.None {
+                                let span = TextSpan { lo: tree.exprs[id0.index()].span.lo, hi: tree.exprs[id1.index()].span.hi }
+                                return emit_expr(mut tree, span, move SurfaceExprKind.Binary { op: op0, lhs: id0, rhs: id1 })
+                            }
+                            return expr_operators_tail(mut c, mut tree, constructors, [id0, id1], [ChainStep.Infix { op: op0, rhs: ChainTerm { first: 0, count: 0, operand: 1 } }], inf1)?
+                        }
+                        let chain = PrattChain {
+                            prefixes: Vec.new(),
+                            prefix_ops: Vec.new(),
+                            operands: [id0, id1],
+                            patterns: Vec.new(),
+                            steps: [ChainStep.Infix { op: op0, rhs: ChainTerm { first: 0, count: 0, operand: 1 } }],
+                        }
+                        parse_is_tests(mut c, mut tree, constructors, mut chain)?
+                        return expr_operators_from(mut c, mut tree, constructors, mut chain, ChainTerm { first: 0, count: 0, operand: 0 }, peek_infix(c))?
+                    }
+                    return expr_operators_after_op(mut c, mut tree, constructors, [id0], op0)?
+                },
+            }
+        }
+        let chain = PrattChain { prefixes: Vec.new(), prefix_ops: Vec.new(), operands: [id0], patterns: Vec.new(), steps: Vec.new() }
+        parse_is_tests(mut c, mut tree, constructors, mut chain)?
+        let inf = peek_infix(c)
+        if chain.patterns.len() == 1 && inf is Option.None {
+            let p = chain.patterns[0]
+            let span = TextSpan { lo: tree.exprs[id0.index()].span.lo, hi: tree.pats[p.index()].span.hi }
+            return emit_expr(mut tree, span, move SurfaceExprKind.Is { value: id0, pat: p })
+        }
+        return expr_operators_from(mut c, mut tree, constructors, mut chain, ChainTerm { first: 0, count: 0, operand: 0 }, inf)?
+    }
+    let Option.Some { value: first_op } = p0 else { fail parse_gap(peek_lo(c), "expected prefix operator") }
+    let first_lo = peek_lo(c)
+    skip_token(mut c)
+    if peek_prefix(c) is Option.None {
+        let id0 = expr_strong(mut c, mut tree, constructors)?;
+        if !peek_is_test(c) && peek_infix(c) is Option.None {
+            let hi = tree.exprs[id0.index()].span.hi
+            return emit_expr(mut tree, TextSpan { lo: first_lo, hi }, move SurfaceExprKind.Unary { op: first_op, operand: id0 })
+        }
+        let chain = PrattChain { prefixes: [first_lo], prefix_ops: [first_op], operands: [id0], patterns: Vec.new(), steps: Vec.new() }
+        parse_is_tests(mut c, mut tree, constructors, mut chain)?
+        return expr_operators_from(mut c, mut tree, constructors, mut chain, ChainTerm { first: 0, count: 1, operand: 0 }, peek_infix(c))?
+    }
+    let prefixes: Vec<u32> = [first_lo]
+    let prefix_ops: Vec<std.meta.UnOp> = [first_op]
+    while peek_prefix(c) is Option.Some { value: op } {
+        prefixes.push(peek_lo(c)); skip_token(mut c); prefix_ops.push(op)
+    }
+    let id0 = expr_strong(mut c, mut tree, constructors)?;
+    let first = ChainTerm { first: 0, count: prefix_ops.len(), operand: 0 }
+    let chain = PrattChain {
+        prefixes: move prefixes,
+        prefix_ops: move prefix_ops,
+        operands: [id0],
+        patterns: Vec.new(),
+        steps: Vec.new(),
+    }
+    parse_is_tests(mut c, mut tree, constructors, mut chain)?
+    expr_operators_from(mut c, mut tree, constructors, mut chain, first, peek_infix(c))?
+}
+
+/// Whether `c.tokens[at]` is an infix `is` pattern test. A newline-leading `is(` (no whitespace
+/// before `(`) starts a call to a function named `is`, matching `expr_line_prefix`, and a
+/// newline-leading `is:` starts a field, parameter, or argument label; spaced `is .Pat` and
+/// `is (a, b)` still continue the preceding expression across a newline.
+@inline
+priv fn is_test_at(c: ParseCursor, at: u64) -> bool {
+    if at >= c.tokens.len() || !(c.tokens[at].kind is Tok.Context { k: ContextWord.Is }) { return false }
+    let tok = c.tokens[at]
+    if !tok.newline || c.tokens.len() - at <= 1u64 { return true }
+    let next = c.tokens[at + 1u64]
+    !(next.kind is .Punct { p: .Colon }
+        || (next.kind is Tok.Punct { p: Punct.LParen } && next.span.lo == tok.span.hi))
+}
+
+@inline
+priv fn peek_is_test(c: ParseCursor) -> bool {
+    c.angle_tail is Option.None && is_test_at(c, c.pos)
+}
+
+priv fn parse_is_tests(mut c: ParseCursor, mut tree: Surface, constructors: bool, mut chain: PrattChain) fails { Rejected } {
+    while peek_is_test(c) {
+        skip_token(mut c)
+        let p = parse_pat_mode(mut c, mut tree, constructors)?
+        chain.steps.push(ChainStep.Test { pat: chain.patterns.len() })
+        chain.patterns.push(p)
+    }
+}
+
+priv fn expr_operators_tail(
+    mut c: ParseCursor,
+    mut tree: Surface,
+    constructors: bool,
+    move operands: Vec<SurfaceExprId>,
+    move steps: Vec<ChainStep>,
+    infix: Option<std.meta.BinOp>,
+) -> SurfaceExprId fails { Rejected } {
+    let chain = PrattChain {
+        prefixes: Vec.new(),
+        prefix_ops: Vec.new(),
+        operands: move operands,
+        patterns: Vec.new(),
+        steps: move steps,
+    }
+    expr_operators_from(mut c, mut tree, constructors, mut chain, ChainTerm { first: 0, count: 0, operand: 0 }, infix)?
+}
+
+priv fn expr_operators_after_op(
+    mut c: ParseCursor,
+    mut tree: Surface,
+    constructors: bool,
+    move operands: Vec<SurfaceExprId>,
+    op0: std.meta.BinOp,
+) -> SurfaceExprId fails { Rejected } {
+    let prefixes: Vec<u32> = Vec.new()
+    let prefix_ops: Vec<std.meta.UnOp> = Vec.new()
+    while peek_prefix(c) is Option.Some { value: op } {
+        prefixes.push(peek_lo(c)); skip_token(mut c); prefix_ops.push(op)
+    }
+    let id1 = expr_strong(mut c, mut tree, constructors)?
+    let ops_vec = operands
+    let rhs = ChainTerm { first: 0, count: prefix_ops.len(), operand: ops_vec.len() }
+    ops_vec.push(id1)
+    let chain = PrattChain {
+        prefixes: move prefixes,
+        prefix_ops: move prefix_ops,
+        operands: move ops_vec,
+        patterns: Vec.new(),
+        steps: [ChainStep.Infix { op: op0, rhs }],
+    }
+    parse_is_tests(mut c, mut tree, constructors, mut chain)?
+    expr_operators_from(mut c, mut tree, constructors, mut chain, ChainTerm { first: 0, count: 0, operand: 0 }, peek_infix(c))?
+}
+
+priv fn expr_operators_from(
+    mut c: ParseCursor,
+    mut tree: Surface,
+    constructors: bool,
+    mut chain: PrattChain,
+    first: ChainTerm,
+    first_infix: Option<std.meta.BinOp>,
+) -> SurfaceExprId fails { Rejected } {
+    let pending = first_infix
+    while pending is Option.Some { value: op } {
+        let op_span = peek_span(c)
+        skip_token(mut c)
+        pratt_check_rhs(c, op, op_span)?
+        let term_first = chain.prefix_ops.len()
+        while peek_prefix(c) is Option.Some { value: pop } {
+            chain.prefixes.push(peek_lo(c)); skip_token(mut c); chain.prefix_ops.push(pop)
+        }
+        let id = expr_strong(mut c, mut tree, constructors)?;
+        let term = ChainTerm { first: term_first, count: chain.prefix_ops.len() - term_first, operand: chain.operands.len() }
+        chain.operands.push(id)
+        chain.steps.push(ChainStep.Infix { op, rhs: term })
+        parse_is_tests(mut c, mut tree, constructors, mut chain)?
+        pending = peek_infix(c)
+    }
+    let pos: u64 = 0
+    let at: u64 = 0
+    let lhs = pratt_emit_term(mut tree, chain, first, mut at)
+    pratt_emit_group(mut tree, chain, mut pos, mut at, 0, lhs)
+}

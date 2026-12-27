@@ -1,0 +1,120 @@
+/// Shared POSIX Unix-socket IPC helpers for the resident `dev_x64` and `dev_arm64` workers:
+/// detached supervisor launch, transient-safe accept, and peer-verified dialing with backoff.
+namespace blood.dev
+
+/// File descriptor carrying the bound listening socket into a spawned worker supervisor.
+pub const WORKER_LISTENER_FD: i32 = 3
+
+priv const WORKER_REAP_MS: u64 = 5_000u64
+priv const DIAL_BACKOFF_MS: [i32; 8] = [2, 4, 8, 16, 25, 25, 25, 25]
+
+/// Outcome of one Unix-socket connection attempt to a resident worker endpoint.
+@derive(Eq)
+pub enum DialAttempt {
+    Connected(i32),
+    Absent,
+    Busy,
+    Failed(str),
+}
+
+priv fn classify_dial_errno(code: i32) -> DialAttempt {
+    if code == std.os.ENOENT || code == std.os.ECONNREFUSED { .Absent }
+    else if code == std.os.EAGAIN || code == std.os.EINPROGRESS { .Busy }
+    else { .Failed("connect worker: errno $code") }
+}
+
+/// Wait up to 5 s for one child process to exit, retrying `EINTR`, and return its raw wait status.
+priv fn reap_worker_child(pid: i32) -> i32 needs { std.sys.ProcSys } fails { Fallback } {
+    if !(std.os.target() is .Linux | .MacOs) { fail Fallback { reason: "POSIX worker" } }
+    if pid <= 0i32 { fail Fallback { reason: "invalid worker pid" } }
+    reap_pid_bounded(pid, WORKER_REAP_MS) ?? fail Fallback { reason: "wait worker" }
+}
+
+/// Spawn a worker supervisor with `listener` mapped to [[WORKER_LISTENER_FD]] and all higher
+/// descriptors closed, then reap the intermediate double-fork child so callers leave no zombies.
+pub fn spawn_detached_worker(
+    exe: str,
+    argv: Vec<str>,
+    env: Vec<str>,
+    listener: i32,
+) needs { std.sys.ProcSys } fails { Fallback } {
+    let fds: Vec<(i32, i32)> = [(listener, WORKER_LISTENER_FD)]
+    let pid = spawn_isolated_worker(exe, argv, env, fds, WORKER_LISTENER_FD + 1i32)?
+    let status = reap_worker_child(pid)?
+    if std.sys.wait_exit(status) != .Code(0u8) { fail Fallback { reason: "worker detach failed" } }
+}
+
+/// Accept one client connection on `raw_fd`, returning `.None` on transient accept errors
+/// (via [[accept_error_is_transient]]) and resetting `einval_streak` on a successful accept.
+pub fn accept_worker_fd(
+    raw_fd: i32,
+    mut einval_streak: u64,
+) -> Option<i32> needs { std.os.Libc } fails { Fallback } {
+    if !(std.os.target() is .Linux | .MacOs) { fail Fallback { reason: "POSIX worker" } }
+    let listener: std.os.Fd = std.os.from_raw(raw_fd)
+    defer { let _ = std.os.into_raw(move listener) }
+    match (try std.os.unix_accept(listener)) {
+        .Ok(accepted) => {
+            einval_streak = 0u64
+            .Some(std.os.into_raw(move accepted))
+        }
+        .Err(err) => {
+            let code = err.code
+            if accept_error_is_transient(code, mut einval_streak) { .None }
+            else { fail Fallback { reason: "accept worker connection: errno $code" } }
+        }
+    }
+}
+
+/// Connect once to the worker socket at `path` and verify the peer's UID (plus a positive PID on
+/// Linux, where `connect` runs non-blocking and restores blocking mode before returning).
+pub fn dial_worker_attempt(path: str) -> DialAttempt needs { std.os.Libc } {
+    let is_linux = std.os.target() is .Linux
+    if !is_linux && !(std.os.target() is .MacOs) { return .Failed("POSIX worker") }
+    let opened = if is_linux {
+        try std.os.unix_connect_nonblocking(path)
+    } else {
+        try std.os.unix_connect(path)
+    }
+    match opened {
+        .Ok(socket) => {
+            let fd: i32 = std.os.into_raw(move socket)
+            if is_linux && (try std.os.fcntl_nonblocking(fd, false)).is_err() {
+                std.sys.close_raw(fd)
+                return .Failed("worker socket blocking")
+            }
+            let peer_ok = match same_uid_peer(fd) {
+                .Some(peer) => !is_linux || (peer.pid is .Some(pid) && pid > 0i32)
+                .None => false
+            }
+            if !peer_ok {
+                std.sys.close_raw(fd)
+                return .Failed("worker identity")
+            }
+            .Connected(fd)
+        }
+        .Err(err) => classify_dial_errno(err.code)
+    }
+}
+
+/// Retry [[dial_worker_attempt]] across the bounded backoff schedule while the socket is `.Busy`.
+pub fn dial_worker_with_backoff(path: str) -> DialAttempt needs { std.os.Libc } {
+    let first = dial_worker_attempt(path)
+    if !(first is .Busy) { return first }
+    for ms in DIAL_BACKOFF_MS {
+        let _ = readable(-1i32, ms)
+        let next = dial_worker_attempt(path)
+        if !(next is .Busy) { return next }
+    }
+    .Busy
+}
+
+/// Connect once to `path` via [[dial_worker_attempt]], failing with [[Fallback]] on non-connect.
+pub fn dial_worker(path: str) -> i32 needs { std.os.Libc } fails { Fallback } {
+    match dial_worker_attempt(path) {
+        .Connected(fd) => fd
+        .Absent => fail Fallback { reason: "connect worker" }
+        .Busy => fail Fallback { reason: "worker socket busy" }
+        .Failed(why) => fail Fallback { reason: why }
+    }
+}

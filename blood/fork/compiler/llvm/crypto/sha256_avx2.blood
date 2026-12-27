@@ -1,0 +1,342 @@
+/// Double-buffered 8-block `<8 x i32>` (plus 4-block `<4 x i32>` tail for `4..=7` blocks) AVX2
+/// FIPS 180-4 SHA-256 compressor for x86-64 builds targeting `SimdIsa.X86Avx2` or
+/// `SimdIsa.X86Avx512Bw` when runtime CPUID reports no SHA-NI.
+///
+/// Mirrors `std.crypto.sha512_compress_quads` at 8-lane width:
+/// - `@__blood_sha256_avx2` allocates three 2048-byte stack schedule buffers (`%w`, `%wk0`, `%wk1`,
+///   `[64 x <8 x i32>]`, `align 32`) only when `nblocks >= 8`, pre-loads (4-way unrolled) and
+///   pre-expands (4-way unrolled, adding `K[t]` immediately) blocks `0..7` into `%wk0`, alternates
+///   `%wk_cur` / `%wk_next` across each subsequent 8-block chunk via `@__blood_sha256_avx2_step`,
+///   drains the final 8 blocks with 64-round unrolled scalar chains, and volatile-zeroes all three
+///   2048-byte buffers (`@llvm.memset.p0.i64(..., true)`) before returning or tail-calling
+///   `@__blood_sha256_avx2_4` (`4..=7` remaining) or `@__blood_sha256_scalar` (`1..=3` remaining).
+/// - `@__blood_sha256_avx2_step` (`noinline` with `noalias` buffer params so `%wk_cur` loads and
+///   `%wk_next` / `%w` stores never alias) overlaps the next 8 blocks' `<8 x i32>` load/transpose
+///   (lanes `0..1`, 1 group of 4 words per 32 scalar rounds) and message-schedule expansion + `K[t]`
+///   addition (lanes `2..7`, 1 expand step per 8 scalar rounds) with the current 8 scalar lanes.
+///   The 8-round inner loop also keeps each block small enough that the backend keeps each vector
+///   step interleaved alongside the scalar rounds.
+/// - `@__blood_sha256_avx2_4` (`noinline`) handles `4..=7` remaining blocks (covering 256-byte HMAC
+///   inputs and AVX2 tails without allocating the 6144-byte 8-lane schedule buffers), unrolls its
+///   schedule loops 4x against the release pipeline's disabled automatic loop unrolling, volatile-
+///   zeroes its 1024-byte stack schedule, and forwards `1..=3` trailing blocks to
+///   `@__blood_sha256_scalar`.
+///
+/// Emitted only with portable LLVM vector ops under `#0` (no target-specific intrinsics, so it
+/// stays legal at `-O0`/`-O3` and respects masked `target-features` such as `-avx512f`). Baseline
+/// `x86-64` and `x86-64-v2` builds never emit these helpers and continue calling
+/// `@__blood_sha256_scalar` directly (preserving BINSEC/Rel's baseline SSE2 decoder contract).
+namespace compiler;
+
+priv fn splat8(c: u64) -> str {
+    "<i32 $c, i32 $c, i32 $c, i32 $c, i32 $c, i32 $c, i32 $c, i32 $c>"
+}
+
+priv fn splat4(c: u64) -> str {
+    "<i32 $c, i32 $c, i32 $c, i32 $c>"
+}
+
+/// Formats `u - sub` as a signed decimal LLVM `i64` offset without unsigned underflow.
+priv fn signed_off(u: u64, sub: u64) -> str {
+    if u >= sub { "${u - sub}" } else { "-${sub - u}" }
+}
+
+/// Returns the SSA name for output word `idx` (`0..8`) after `count >= 8` unrolled rounds.
+priv fn round_out_val(pfx: str, count: u64, idx: u64) -> str {
+    if idx < 4 { "%na_${pfx}${count - 1 - idx}" } else { "%ned_${pfx}${count - 1 - (idx - 4)}" }
+}
+
+/// Appends `count` unrolled scalar SHA-256 rounds reading pre-added `W[k] + K[k]` words from
+/// `lbase` at `k * stride` elements, starting from `${in_pfx}0..7` and using
+/// `(e & f) ^ (~e & g)` / `(a & (b | c)) | (b & c)` for BMI1 `andn` / BMI2 `rorx`.
+priv fn push_sha256_rounds_n(mut out: str, count: u64, stride: u64, lbase: str, in_pfx: str, pfx: str) {
+    let a: str = "${in_pfx}0"; let b: str = "${in_pfx}1"; let c: str = "${in_pfx}2"; let d: str = "${in_pfx}3"
+    let e: str = "${in_pfx}4"; let f: str = "${in_pfx}5"; let g: str = "${in_pfx}6"; let h: str = "${in_pfx}7"
+    for k in 0u64..count {
+        let off = k * stride
+        let s = "${pfx}$k"
+        out.push("  %kwp_$s = getelementptr inbounds i32, ptr $lbase, i64 $off\n  %kw_$s = load i32, ptr %kwp_$s, align 4\n  %hw_$s = add i32 $h, %kw_$s\n")
+        out.push("  %rr6_$s = call i32 @llvm.fshr.i32(i32 $e, i32 $e, i32 6)\n  %rr11_$s = call i32 @llvm.fshr.i32(i32 $e, i32 $e, i32 11)\n  %rr25_$s = call i32 @llvm.fshr.i32(i32 $e, i32 $e, i32 25)\n")
+        out.push("  %rs1a_$s = xor i32 %rr6_$s, %rr11_$s\n  %rs1_$s = xor i32 %rs1a_$s, %rr25_$s\n")
+        out.push("  %ef_$s = and i32 $e, $f\n  %ne_$s = xor i32 $e, -1\n  %eg_$s = and i32 %ne_$s, $g\n  %ch_$s = xor i32 %ef_$s, %eg_$s\n")
+        out.push("  %hwc_$s = add i32 %hw_$s, %ch_$s\n  %rt1_$s = add i32 %hwc_$s, %rs1_$s\n")
+        out.push("  %rr2_$s = call i32 @llvm.fshr.i32(i32 $a, i32 $a, i32 2)\n  %rr13_$s = call i32 @llvm.fshr.i32(i32 $a, i32 $a, i32 13)\n  %rr22_$s = call i32 @llvm.fshr.i32(i32 $a, i32 $a, i32 22)\n")
+        out.push("  %rs0a_$s = xor i32 %rr2_$s, %rr13_$s\n  %rs0_$s = xor i32 %rs0a_$s, %rr22_$s\n")
+        out.push("  %bc_$s = and i32 $b, $c\n  %boc_$s = or i32 $b, $c\n  %abc_$s = and i32 $a, %boc_$s\n  %maj_$s = or i32 %abc_$s, %bc_$s\n")
+        out.push("  %rt2_$s = add i32 %rs0_$s, %maj_$s\n  %ned_$s = add i32 $d, %rt1_$s\n  %na_$s = add i32 %rt1_$s, %rt2_$s\n")
+        h = g; g = f; f = e; e = "%ned_$s"; d = c; c = b; b = a; a = "%na_$s"
+    }
+}
+
+/// SSA base and prefixes for one batch of 64 unrolled SHA-256 rounds.
+@derive(Copy)
+priv struct Sha256RoundNames { priv lbase: view str, priv in_pfx: view str, priv out_pfx: view str, priv pfx: view str }
+
+/// Appends 64 unrolled scalar SHA-256 rounds and adds `${names.in_pfx}0..7` into `${names.out_pfx}0..7`.
+priv fn push_sha256_rounds_64(mut out: str, stride: u64, names: Sha256RoundNames) {
+    push_sha256_rounds_n(mut out, 64, stride, names.lbase, names.in_pfx, names.pfx)
+    for i in 0u64..8 {
+        out.push("  ${names.out_pfx}$i = add i32 ${names.in_pfx}$i, ${round_out_val(names.pfx, 64, i)}\n")
+    }
+}
+
+/// Loads one 4-word group across 8 sequential 64-byte blocks (starting at `bp + bp_off`), packs
+/// `(b, b + 4)` into `<8 x i32>` for in-lane AVX2 transpose + byte-swap fusion, and writes both
+/// raw `W` to `w[word_off..+4]` and `W + K` to `wk[word_off..+4]`.
+priv fn push_load_transpose8_group(mut out: str, bp: str, bp_off: u64, w: str, wk: str, k: str, word_off: u64, pfx: str) {
+    for b in 0u64..8 {
+        let bo = bp_off + b * 64
+        out.push("  %lp_${pfx}_$b = getelementptr inbounds i8, ptr $bp, i64 $bo\n  %lr_${pfx}_$b = load <4 x i32>, ptr %lp_${pfx}_$b, align 1\n  %lm_${pfx}_$b = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %lr_${pfx}_$b)\n")
+    }
+    for j in 0u64..4 {
+        let hi = j + 4
+        out.push("  %lu_${pfx}_$j = shufflevector <4 x i32> %lm_${pfx}_$j, <4 x i32> %lm_${pfx}_$hi, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>\n")
+    }
+    out.push("  %lt_${pfx}_0 = shufflevector <8 x i32> %lu_${pfx}_0, <8 x i32> %lu_${pfx}_1, <8 x i32> <i32 0, i32 8, i32 1, i32 9, i32 4, i32 12, i32 5, i32 13>\n")
+    out.push("  %lt_${pfx}_1 = shufflevector <8 x i32> %lu_${pfx}_2, <8 x i32> %lu_${pfx}_3, <8 x i32> <i32 0, i32 8, i32 1, i32 9, i32 4, i32 12, i32 5, i32 13>\n")
+    out.push("  %lt_${pfx}_2 = shufflevector <8 x i32> %lu_${pfx}_0, <8 x i32> %lu_${pfx}_1, <8 x i32> <i32 2, i32 10, i32 3, i32 11, i32 6, i32 14, i32 7, i32 15>\n")
+    out.push("  %lt_${pfx}_3 = shufflevector <8 x i32> %lu_${pfx}_2, <8 x i32> %lu_${pfx}_3, <8 x i32> <i32 2, i32 10, i32 3, i32 11, i32 6, i32 14, i32 7, i32 15>\n")
+    out.push("  %lq_${pfx}_0 = shufflevector <8 x i32> %lt_${pfx}_0, <8 x i32> %lt_${pfx}_1, <8 x i32> <i32 0, i32 1, i32 8, i32 9, i32 4, i32 5, i32 12, i32 13>\n")
+    out.push("  %lq_${pfx}_1 = shufflevector <8 x i32> %lt_${pfx}_0, <8 x i32> %lt_${pfx}_1, <8 x i32> <i32 2, i32 3, i32 10, i32 11, i32 6, i32 7, i32 14, i32 15>\n")
+    out.push("  %lq_${pfx}_2 = shufflevector <8 x i32> %lt_${pfx}_2, <8 x i32> %lt_${pfx}_3, <8 x i32> <i32 0, i32 1, i32 8, i32 9, i32 4, i32 5, i32 12, i32 13>\n")
+    out.push("  %lq_${pfx}_3 = shufflevector <8 x i32> %lt_${pfx}_2, <8 x i32> %lt_${pfx}_3, <8 x i32> <i32 2, i32 3, i32 10, i32 11, i32 6, i32 7, i32 14, i32 15>\n")
+    for r in 0u64..4 {
+        let wo = word_off + r
+        out.push("  %lwd_${pfx}_$r = getelementptr inbounds <8 x i32>, ptr $w, i64 $wo\n  store <8 x i32> %lq_${pfx}_$r, ptr %lwd_${pfx}_$r, align 32\n")
+        out.push("  %lkp_${pfx}_$r = getelementptr inbounds i32, ptr $k, i64 $wo\n  %lkv_${pfx}_$r = load i32, ptr %lkp_${pfx}_$r, align 4\n")
+        out.push("  %lk0_${pfx}_$r = insertelement <8 x i32> poison, i32 %lkv_${pfx}_$r, i32 0\n  %lks_${pfx}_$r = shufflevector <8 x i32> %lk0_${pfx}_$r, <8 x i32> poison, <8 x i32> zeroinitializer\n")
+        out.push("  %lwk_${pfx}_$r = add <8 x i32> %lq_${pfx}_$r, %lks_${pfx}_$r\n  %lwkd_${pfx}_$r = getelementptr inbounds <8 x i32>, ptr $wk, i64 $wo\n  store <8 x i32> %lwk_${pfx}_$r, ptr %lwkd_${pfx}_$r, align 32\n")
+    }
+}
+
+/// Expands one 8-lane `<8 x i32>` SHA-256 schedule word at offset `u` from `w`, writing `W` to
+/// `w[u]` and `W + K` to `wk[u]`.
+priv fn push_expand8_step(mut out: str, w: str, wk: str, k: str, u: u64, pfx: str) {
+    let s = "${pfx}_$u"
+    let o15 = signed_off(u, 15); let o2 = signed_off(u, 2); let o16 = signed_off(u, 16); let o7 = signed_off(u, 7)
+    out.push("  %p15_$s = getelementptr inbounds <8 x i32>, ptr $w, i64 $o15\n  %p2_$s = getelementptr inbounds <8 x i32>, ptr $w, i64 $o2\n")
+    out.push("  %p16_$s = getelementptr inbounds <8 x i32>, ptr $w, i64 $o16\n  %p7_$s = getelementptr inbounds <8 x i32>, ptr $w, i64 $o7\n")
+    out.push("  %w15_$s = load <8 x i32>, ptr %p15_$s, align 32\n  %w2_$s = load <8 x i32>, ptr %p2_$s, align 32\n")
+    out.push("  %w16_$s = load <8 x i32>, ptr %p16_$s, align 32\n  %w7_$s = load <8 x i32>, ptr %p7_$s, align 32\n")
+    out.push("  %r7_$s = lshr <8 x i32> %w15_$s, ${splat8(7)}\n  %l25_$s = shl <8 x i32> %w15_$s, ${splat8(25)}\n  %o7_$s = or <8 x i32> %r7_$s, %l25_$s\n")
+    out.push("  %r18_$s = lshr <8 x i32> %w15_$s, ${splat8(18)}\n  %l14_$s = shl <8 x i32> %w15_$s, ${splat8(14)}\n  %o18_$s = or <8 x i32> %r18_$s, %l14_$s\n")
+    out.push("  %sh3_$s = lshr <8 x i32> %w15_$s, ${splat8(3)}\n  %s0a_$s = xor <8 x i32> %o7_$s, %o18_$s\n  %s0_$s = xor <8 x i32> %s0a_$s, %sh3_$s\n")
+    out.push("  %r17_$s = lshr <8 x i32> %w2_$s, ${splat8(17)}\n  %l15_$s = shl <8 x i32> %w2_$s, ${splat8(15)}\n  %o17_$s = or <8 x i32> %r17_$s, %l15_$s\n")
+    out.push("  %r19_$s = lshr <8 x i32> %w2_$s, ${splat8(19)}\n  %l13_$s = shl <8 x i32> %w2_$s, ${splat8(13)}\n  %o19_$s = or <8 x i32> %r19_$s, %l13_$s\n")
+    out.push("  %sh10_$s = lshr <8 x i32> %w2_$s, ${splat8(10)}\n  %s1a_$s = xor <8 x i32> %o17_$s, %o19_$s\n  %s1_$s = xor <8 x i32> %s1a_$s, %sh10_$s\n")
+    out.push("  %ea_$s = add <8 x i32> %w16_$s, %s0_$s\n  %eb_$s = add <8 x i32> %w7_$s, %s1_$s\n  %ec_$s = add <8 x i32> %ea_$s, %eb_$s\n")
+    out.push("  %wd_$s = getelementptr inbounds <8 x i32>, ptr $w, i64 $u\n  store <8 x i32> %ec_$s, ptr %wd_$s, align 32\n")
+    out.push("  %kp_$s = getelementptr inbounds i32, ptr $k, i64 $u\n  %kv_$s = load i32, ptr %kp_$s, align 4\n")
+    out.push("  %k0_$s = insertelement <8 x i32> poison, i32 %kv_$s, i32 0\n  %ks_$s = shufflevector <8 x i32> %k0_$s, <8 x i32> poison, <8 x i32> zeroinitializer\n")
+    out.push("  %wk_$s = add <8 x i32> %ec_$s, %ks_$s\n  %wkd_$s = getelementptr inbounds <8 x i32>, ptr $wk, i64 $u\n  store <8 x i32> %wk_$s, ptr %wkd_$s, align 32\n")
+}
+
+/// Loads one 4-word group across 4 sequential 64-byte blocks and transposes into `w[word_off..+4]`.
+priv fn push_load_transpose4_group(mut out: str, bp_off: u64, word_off: u64, pfx: str) {
+    for b in 0u64..4 {
+        let bo = bp_off + b * 64
+        out.push("  %p_${pfx}_$b = getelementptr inbounds i8, ptr %blocks, i64 $bo\n  %r_${pfx}_$b = load <4 x i32>, ptr %p_${pfx}_$b, align 1\n  %m_${pfx}_$b = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r_${pfx}_$b)\n")
+    }
+    out.push("  %t0_$pfx = shufflevector <4 x i32> %m_${pfx}_0, <4 x i32> %m_${pfx}_1, <4 x i32> <i32 0, i32 4, i32 1, i32 5>\n")
+    out.push("  %t1_$pfx = shufflevector <4 x i32> %m_${pfx}_2, <4 x i32> %m_${pfx}_3, <4 x i32> <i32 0, i32 4, i32 1, i32 5>\n")
+    out.push("  %t2_$pfx = shufflevector <4 x i32> %m_${pfx}_0, <4 x i32> %m_${pfx}_1, <4 x i32> <i32 2, i32 6, i32 3, i32 7>\n")
+    out.push("  %t3_$pfx = shufflevector <4 x i32> %m_${pfx}_2, <4 x i32> %m_${pfx}_3, <4 x i32> <i32 2, i32 6, i32 3, i32 7>\n")
+    out.push("  %q0_$pfx = shufflevector <4 x i32> %t0_$pfx, <4 x i32> %t1_$pfx, <4 x i32> <i32 0, i32 1, i32 4, i32 5>\n")
+    out.push("  %q1_$pfx = shufflevector <4 x i32> %t0_$pfx, <4 x i32> %t1_$pfx, <4 x i32> <i32 2, i32 3, i32 6, i32 7>\n")
+    out.push("  %q2_$pfx = shufflevector <4 x i32> %t2_$pfx, <4 x i32> %t3_$pfx, <4 x i32> <i32 0, i32 1, i32 4, i32 5>\n")
+    out.push("  %q3_$pfx = shufflevector <4 x i32> %t2_$pfx, <4 x i32> %t3_$pfx, <4 x i32> <i32 2, i32 3, i32 6, i32 7>\n")
+    for row in 0u64..4 {
+        let wo = word_off + row
+        out.push("  %wd_${pfx}_$row = getelementptr inbounds <4 x i32>, ptr %w, i64 $wo\n  store <4 x i32> %q${row}_$pfx, ptr %wd_${pfx}_$row, align 16\n")
+    }
+}
+
+/// Expands one 4-lane `<4 x i32>` schedule word at `wp[u]` and folds `K` from `kp[u]` into the
+/// now-retired `wp[u - 16]` slot in place.
+priv fn push_expand4_inplace_step(mut out: str, wp: str, kp: str, u: u64, pfx: str) {
+    let s = "${pfx}_$u"
+    let o15 = signed_off(u, 15); let o2 = signed_off(u, 2); let o16 = signed_off(u, 16); let o7 = signed_off(u, 7)
+    out.push("  %p15_$s = getelementptr inbounds <4 x i32>, ptr $wp, i64 $o15\n  %p2_$s = getelementptr inbounds <4 x i32>, ptr $wp, i64 $o2\n")
+    out.push("  %p16_$s = getelementptr inbounds <4 x i32>, ptr $wp, i64 $o16\n  %p7_$s = getelementptr inbounds <4 x i32>, ptr $wp, i64 $o7\n")
+    out.push("  %w15_$s = load <4 x i32>, ptr %p15_$s, align 16\n  %w2_$s = load <4 x i32>, ptr %p2_$s, align 16\n")
+    out.push("  %w16_$s = load <4 x i32>, ptr %p16_$s, align 16\n  %w7_$s = load <4 x i32>, ptr %p7_$s, align 16\n")
+    out.push("  %r7_$s = lshr <4 x i32> %w15_$s, ${splat4(7)}\n  %l25_$s = shl <4 x i32> %w15_$s, ${splat4(25)}\n  %o7_$s = or <4 x i32> %r7_$s, %l25_$s\n")
+    out.push("  %r18_$s = lshr <4 x i32> %w15_$s, ${splat4(18)}\n  %l14_$s = shl <4 x i32> %w15_$s, ${splat4(14)}\n  %o18_$s = or <4 x i32> %r18_$s, %l14_$s\n")
+    out.push("  %sh3_$s = lshr <4 x i32> %w15_$s, ${splat4(3)}\n  %s0a_$s = xor <4 x i32> %o7_$s, %o18_$s\n  %es0_$s = xor <4 x i32> %s0a_$s, %sh3_$s\n")
+    out.push("  %r17_$s = lshr <4 x i32> %w2_$s, ${splat4(17)}\n  %l15_$s = shl <4 x i32> %w2_$s, ${splat4(15)}\n  %o17_$s = or <4 x i32> %r17_$s, %l15_$s\n")
+    out.push("  %r19_$s = lshr <4 x i32> %w2_$s, ${splat4(19)}\n  %l13_$s = shl <4 x i32> %w2_$s, ${splat4(13)}\n  %o19_$s = or <4 x i32> %r19_$s, %l13_$s\n")
+    out.push("  %sh10_$s = lshr <4 x i32> %w2_$s, ${splat4(10)}\n  %s1a_$s = xor <4 x i32> %o17_$s, %o19_$s\n  %es1_$s = xor <4 x i32> %s1a_$s, %sh10_$s\n")
+    out.push("  %ea_$s = add <4 x i32> %w16_$s, %es0_$s\n  %eb_$s = add <4 x i32> %w7_$s, %es1_$s\n  %ec_$s = add <4 x i32> %ea_$s, %eb_$s\n")
+    out.push("  %edst_$s = getelementptr inbounds <4 x i32>, ptr $wp, i64 $u\n  store <4 x i32> %ec_$s, ptr %edst_$s, align 16\n")
+    out.push("  %kp_$s = getelementptr inbounds i32, ptr $kp, i64 $u\n  %kv_$s = load i32, ptr %kp_$s, align 4\n")
+    out.push("  %ks0_$s = insertelement <4 x i32> poison, i32 %kv_$s, i32 0\n  %ks_$s = shufflevector <4 x i32> %ks0_$s, <4 x i32> poison, <4 x i32> zeroinitializer\n")
+    out.push("  %wk16_$s = add <4 x i32> %w16_$s, %ks_$s\n  store <4 x i32> %wk16_$s, ptr %p16_$s, align 16\n")
+}
+
+/// Appends the 4-block `<4 x i32>` tail helper `@__blood_sha256_avx2_4` (`nblocks in 4..=7`), with
+/// its schedule load, expand, and trailing `K` additions unrolled 4x. Volatile-zeroes its 1024-byte
+/// stack schedule before returning or forwarding `1..=3` trailing blocks to `@__blood_sha256_scalar`.
+priv fn push_sha256_avx2_4_ir(mut out: str) {
+    out.push("define internal fastcc void @__blood_sha256_avx2_4(ptr noalias %state, ptr readonly %blocks, i64 %nblocks) noinline #0 {\n")
+    out.push("entry:\n  %w = alloca [64 x <4 x i32>], align 16\n")
+    for i in 0u64..8 {
+        out.push("  %s${i}p = getelementptr inbounds i32, ptr %state, i64 $i\n  %h${i}_0 = load i32, ptr %s${i}p, align 4\n")
+    }
+    for g in 0u64..4 {
+        push_load_transpose4_group(mut out, g * 16, g * 4, "g$g")
+    }
+    out.push("  %ewp0 = getelementptr inbounds <4 x i32>, ptr %w, i64 16\n  br label %exp_w\nexp_w:\n")
+    out.push("  %ei = phi i64 [ 16, %entry ], [ %ei4, %exp_w ]\n  %ewp = phi ptr [ %ewp0, %entry ], [ %ewp4, %exp_w ]\n  %ekp = phi ptr [ @__blood_sha256_k, %entry ], [ %ekp4, %exp_w ]\n")
+    for u in 0u64..4 {
+        push_expand4_inplace_step(mut out, "%ewp", "%ekp", u, "e4")
+    }
+    out.push("  %ewp4 = getelementptr inbounds <4 x i32>, ptr %ewp, i64 4\n  %ekp4 = getelementptr inbounds i32, ptr %ekp, i64 4\n")
+    out.push("  %ei4 = add nuw nsw i64 %ei, 4\n  %emore = icmp ult i64 %ei4, 64\n  br i1 %emore, label %exp_w, label %addk_pre\naddk_pre:\n")
+    out.push("  %awp0 = getelementptr inbounds <4 x i32>, ptr %w, i64 48\n  %akp0 = getelementptr inbounds i32, ptr @__blood_sha256_k, i64 48\n  br label %addk\naddk:\n")
+    out.push("  %ki = phi i64 [ 48, %addk_pre ], [ %ki4, %addk ]\n  %awp = phi ptr [ %awp0, %addk_pre ], [ %awp4, %addk ]\n  %akp = phi ptr [ %akp0, %addk_pre ], [ %akp4, %addk ]\n")
+    for u in 0u64..4 {
+        out.push("  %pk_$u = getelementptr inbounds <4 x i32>, ptr %awp, i64 $u\n  %wvk_$u = load <4 x i32>, ptr %pk_$u, align 16\n")
+        out.push("  %kpt_$u = getelementptr inbounds i32, ptr %akp, i64 $u\n  %kvt_$u = load i32, ptr %kpt_$u, align 4\n")
+        out.push("  %kt0_$u = insertelement <4 x i32> poison, i32 %kvt_$u, i32 0\n  %kts_$u = shufflevector <4 x i32> %kt0_$u, <4 x i32> poison, <4 x i32> zeroinitializer\n")
+        out.push("  %wkt_$u = add <4 x i32> %wvk_$u, %kts_$u\n  store <4 x i32> %wkt_$u, ptr %pk_$u, align 16\n")
+    }
+    out.push("  %awp4 = getelementptr inbounds <4 x i32>, ptr %awp, i64 4\n  %akp4 = getelementptr inbounds i32, ptr %akp, i64 4\n")
+    out.push("  %ki4 = add nuw nsw i64 %ki, 4\n  %kmore = icmp ult i64 %ki4, 64\n  br i1 %kmore, label %addk, label %lane\nlane:\n")
+    out.push("  %li = phi i64 [ 0, %addk ], [ %li1, %lane ]\n")
+    for i in 0u64..8 {
+        out.push("  %lh$i = phi i32 [ %h${i}_0, %addk ], [ %nh$i, %lane ]\n")
+    }
+    out.push("  %lbase = getelementptr inbounds i32, ptr %w, i64 %li\n")
+    push_sha256_rounds_64(mut out, 4, Sha256RoundNames { lbase: "%lbase", in_pfx: "%lh", out_pfx: "%nh", pfx: "r4_" })
+    out.push("  %li1 = add nuw nsw i64 %li, 1\n  %lmore = icmp ult i64 %li1, 4\n  br i1 %lmore, label %lane, label %finish4\nfinish4:\n")
+    for i in 0u64..8 {
+        out.push("  store i32 %nh$i, ptr %s${i}p, align 4\n")
+    }
+    out.push("  call void @llvm.memset.p0.i64(ptr align 16 %w, i8 0, i64 1024, i1 true)\n")
+    out.push("  %rem = sub i64 %nblocks, 4\n  %has_rem = icmp ne i64 %rem, 0\n  br i1 %has_rem, label %tail_rem, label %done\ntail_rem:\n")
+    out.push("  %rbp = getelementptr inbounds i8, ptr %blocks, i64 256\n")
+    out.push("  tail call fastcc void @__blood_sha256_scalar(ptr %state, ptr %rbp, i64 %rem)\n  ret void\ndone:\n  ret void\n}\n\n")
+}
+
+/// Appends the `noinline` interleaved 8-block step helper `@__blood_sha256_avx2_step`: compresses
+/// the 8 prepared blocks in `wk_cur` into `state` while loading/transposing the next 8 blocks'
+/// `W[0..15]` across lanes `0..1` (1 group per 32 rounds) and expanding `W[16..63]` + `K[16..63]`
+/// across lanes `2..7` (1 step per 8 rounds) into caller-owned scratch `w` and `wk_next`.
+priv fn push_sha256_avx2_step_ir(mut out: str) {
+    out.push("define internal fastcc void @__blood_sha256_avx2_step(ptr noalias %state, ptr noalias readonly %wk_cur, ptr noalias writeonly %wk_next, ptr noalias %w, ptr noalias readonly %next_bp) noinline #0 {\nentry:\n")
+    for i in 0u64..8 {
+        out.push("  %sp$i = getelementptr inbounds i32, ptr %state, i64 $i\n")
+    }
+    out.push("  br label %llane\nllane:\n  %lli = phi i64 [ 0, %entry ], [ %lli1, %llane_end ]\n")
+    out.push("  %lbp0 = phi ptr [ %next_bp, %entry ], [ %lbp2, %llane_end ]\n  %lwp0 = phi ptr [ %w, %entry ], [ %lwp2, %llane_end ]\n")
+    out.push("  %lwkp0 = phi ptr [ %wk_next, %entry ], [ %lwkp2, %llane_end ]\n  %lkp0 = phi ptr [ @__blood_sha256_k, %entry ], [ %lkp2, %llane_end ]\n")
+    out.push("  %lrb0 = getelementptr inbounds i32, ptr %wk_cur, i64 %lli\n")
+    for i in 0u64..8 {
+        out.push("  %llh$i = load i32, ptr %sp$i, align 4\n")
+    }
+    out.push("  br label %lrnd\nlrnd:\n  %lri = phi i64 [ 0, %llane ], [ %lri1, %lrnd ]\n")
+    out.push("  %lrb = phi ptr [ %lrb0, %llane ], [ %lrb1, %lrnd ]\n  %lbp = phi ptr [ %lbp0, %llane ], [ %lbp1, %lrnd ]\n")
+    out.push("  %lwp = phi ptr [ %lwp0, %llane ], [ %lwp1, %lrnd ]\n  %lwkp = phi ptr [ %lwkp0, %llane ], [ %lwkp1, %lrnd ]\n")
+    out.push("  %lkp = phi ptr [ %lkp0, %llane ], [ %lkp1, %lrnd ]\n")
+    for i in 0u64..8 {
+        let rv = round_out_val("lr_", 32, i)
+        out.push("  %la$i = phi i32 [ %llh$i, %llane ], [ $rv, %lrnd ]\n")
+    }
+    push_load_transpose8_group(mut out, "%lbp", 0, "%lwp", "%lwkp", "%lkp", 0, "lg")
+    push_sha256_rounds_n(mut out, 32, 8, "%lrb", "%la", "lr_")
+    // Omit `inbounds` on `%lrb1` / `%erb1` so the unused exit increment past `wk_cur + 512` is never poison.
+    out.push("  %lrb1 = getelementptr i32, ptr %lrb, i64 256\n  %lbp1 = getelementptr inbounds i8, ptr %lbp, i64 16\n")
+    out.push("  %lwp1 = getelementptr inbounds <8 x i32>, ptr %lwp, i64 4\n  %lwkp1 = getelementptr inbounds <8 x i32>, ptr %lwkp, i64 4\n")
+    out.push("  %lkp1 = getelementptr inbounds i32, ptr %lkp, i64 4\n  %lri1 = add nuw nsw i64 %lri, 1\n  %lrmore = icmp ult i64 %lri1, 2\n  br i1 %lrmore, label %lrnd, label %llane_end\nllane_end:\n")
+    for i in 0u64..8 {
+        let rv = round_out_val("lr_", 32, i)
+        out.push("  %lnh$i = add i32 %llh$i, $rv\n  store i32 %lnh$i, ptr %sp$i, align 4\n")
+    }
+    out.push("  %lbp2 = getelementptr inbounds i8, ptr %lbp0, i64 32\n  %lwp2 = getelementptr inbounds <8 x i32>, ptr %lwp0, i64 8\n")
+    out.push("  %lwkp2 = getelementptr inbounds <8 x i32>, ptr %lwkp0, i64 8\n  %lkp2 = getelementptr inbounds i32, ptr %lkp0, i64 8\n")
+    out.push("  %lli1 = add nuw nsw i64 %lli, 1\n  %llmore = icmp ult i64 %lli1, 2\n  br i1 %llmore, label %llane, label %elane_pre\nelane_pre:\n")
+    out.push("  %ewp_i = getelementptr inbounds <8 x i32>, ptr %w, i64 16\n  %ewkp_i = getelementptr inbounds <8 x i32>, ptr %wk_next, i64 16\n")
+    out.push("  %ekp_i = getelementptr inbounds i32, ptr @__blood_sha256_k, i64 16\n  br label %elane\nelane:\n")
+    out.push("  %li = phi i64 [ 2, %elane_pre ], [ %li1, %elane_end ]\n  %ewp0 = phi ptr [ %ewp_i, %elane_pre ], [ %ewp2, %elane_end ]\n")
+    out.push("  %ewkp0 = phi ptr [ %ewkp_i, %elane_pre ], [ %ewkp2, %elane_end ]\n  %ekp0 = phi ptr [ %ekp_i, %elane_pre ], [ %ekp2, %elane_end ]\n")
+    out.push("  %erb0 = getelementptr inbounds i32, ptr %wk_cur, i64 %li\n")
+    for i in 0u64..8 {
+        out.push("  %eh$i = load i32, ptr %sp$i, align 4\n")
+    }
+    out.push("  br label %ernd\nernd:\n  %eri = phi i64 [ 0, %elane ], [ %eri1, %ernd ]\n")
+    out.push("  %erb = phi ptr [ %erb0, %elane ], [ %erb1, %ernd ]\n  %ewp = phi ptr [ %ewp0, %elane ], [ %ewp1, %ernd ]\n")
+    out.push("  %ewkp = phi ptr [ %ewkp0, %elane ], [ %ewkp1, %ernd ]\n  %ekp = phi ptr [ %ekp0, %elane ], [ %ekp1, %ernd ]\n")
+    for i in 0u64..8 {
+        let rv = round_out_val("er_", 8, i)
+        out.push("  %ea$i = phi i32 [ %eh$i, %elane ], [ $rv, %ernd ]\n")
+    }
+    push_expand8_step(mut out, "%ewp", "%ewkp", "%ekp", 0, "es")
+    push_sha256_rounds_n(mut out, 8, 8, "%erb", "%ea", "er_")
+    out.push("  %erb1 = getelementptr i32, ptr %erb, i64 64\n  %ewp1 = getelementptr inbounds <8 x i32>, ptr %ewp, i64 1\n")
+    out.push("  %ewkp1 = getelementptr inbounds <8 x i32>, ptr %ewkp, i64 1\n  %ekp1 = getelementptr inbounds i32, ptr %ekp, i64 1\n")
+    out.push("  %eri1 = add nuw nsw i64 %eri, 1\n  %ermore = icmp ult i64 %eri1, 8\n  br i1 %ermore, label %ernd, label %elane_end\nelane_end:\n")
+    for i in 0u64..8 {
+        let rv = round_out_val("er_", 8, i)
+        out.push("  %enh$i = add i32 %eh$i, $rv\n  store i32 %enh$i, ptr %sp$i, align 4\n")
+    }
+    out.push("  %ewp2 = getelementptr inbounds <8 x i32>, ptr %ewp0, i64 8\n  %ewkp2 = getelementptr inbounds <8 x i32>, ptr %ewkp0, i64 8\n")
+    out.push("  %ekp2 = getelementptr inbounds i32, ptr %ekp0, i64 8\n")
+    out.push("  %li1 = add nuw nsw i64 %li, 1\n  %elmore = icmp ult i64 %li1, 8\n  br i1 %elmore, label %elane, label %done\ndone:\n  ret void\n}\n\n")
+}
+
+/// Emits `@__blood_sha256_avx2_4`, `@__blood_sha256_avx2_step`, and `@__blood_sha256_avx2` in the
+/// single `"@__blood_sha256_avx2"` `text_def_row` so they cannot be emitted or deduplicated apart.
+priv fn sha256_avx2_ir() -> str {
+    let out: str = ""
+    push_sha256_avx2_4_ir(mut out)
+    push_sha256_avx2_step_ir(mut out)
+    out.push("define internal fastcc void @__blood_sha256_avx2(ptr noalias %state, ptr readonly %blocks, i64 %nblocks) #0 {\n")
+    out.push("entry:\n  %is0 = icmp eq i64 %nblocks, 0\n  br i1 %is0, label %done, label %chk8\n")
+    out.push("chk8:\n  %has8 = icmp uge i64 %nblocks, 8\n  br i1 %has8, label %setup, label %chk4\n")
+    out.push("chk4:\n  %has4 = icmp uge i64 %nblocks, 4\n  br i1 %has4, label %tail4_only, label %tail_only\n")
+    out.push("tail4_only:\n  tail call fastcc void @__blood_sha256_avx2_4(ptr %state, ptr %blocks, i64 %nblocks)\n  ret void\n")
+    out.push("tail_only:\n  tail call fastcc void @__blood_sha256_scalar(ptr %state, ptr %blocks, i64 %nblocks)\n  ret void\n")
+    out.push("setup:\n  %w = alloca [64 x <8 x i32>], align 32\n  %wk0 = alloca [64 x <8 x i32>], align 32\n  %wk1 = alloca [64 x <8 x i32>], align 32\n")
+    for g in 0u64..4 {
+        push_load_transpose8_group(mut out, "%blocks", g * 16, "%w", "%wk0", "@__blood_sha256_k", g * 4, "pl$g")
+    }
+    out.push("  %pwp0 = getelementptr inbounds <8 x i32>, ptr %w, i64 16\n  %pwkp0 = getelementptr inbounds <8 x i32>, ptr %wk0, i64 16\n")
+    out.push("  %pkp0 = getelementptr inbounds i32, ptr @__blood_sha256_k, i64 16\n  br label %pre_exp\npre_exp:\n")
+    out.push("  %pei = phi i64 [ 16, %setup ], [ %pei4, %pre_exp ]\n  %pwp = phi ptr [ %pwp0, %setup ], [ %pwp4, %pre_exp ]\n")
+    out.push("  %pwkp = phi ptr [ %pwkp0, %setup ], [ %pwkp4, %pre_exp ]\n  %pkp = phi ptr [ %pkp0, %setup ], [ %pkp4, %pre_exp ]\n")
+    for u in 0u64..4 {
+        push_expand8_step(mut out, "%pwp", "%pwkp", "%pkp", u, "pe")
+    }
+    out.push("  %pwp4 = getelementptr inbounds <8 x i32>, ptr %pwp, i64 4\n  %pwkp4 = getelementptr inbounds <8 x i32>, ptr %pwkp, i64 4\n")
+    out.push("  %pkp4 = getelementptr inbounds i32, ptr %pkp, i64 4\n  %pei4 = add nuw nsw i64 %pei, 4\n  %pmore = icmp ult i64 %pei4, 64\n  br i1 %pmore, label %pre_exp, label %dispatch\ndispatch:\n")
+    out.push("  %n8 = and i64 %nblocks, -8\n  %has16 = icmp ugt i64 %n8, 8\n  br i1 %has16, label %step_loop, label %drain_pre\nstep_loop:\n")
+    out.push("  %bi = phi i64 [ 8, %dispatch ], [ %bi8, %step_loop ]\n")
+    out.push("  %wk_cur = phi ptr [ %wk0, %dispatch ], [ %wk_next, %step_loop ]\n")
+    out.push("  %wk_next = phi ptr [ %wk1, %dispatch ], [ %wk_cur, %step_loop ]\n")
+    out.push("  %boff = shl i64 %bi, 6\n  %nbp = getelementptr inbounds i8, ptr %blocks, i64 %boff\n")
+    out.push("  call fastcc void @__blood_sha256_avx2_step(ptr %state, ptr %wk_cur, ptr %wk_next, ptr %w, ptr %nbp)\n")
+    out.push("  %bi8 = add nuw i64 %bi, 8\n  %smore = icmp ult i64 %bi8, %n8\n  br i1 %smore, label %step_loop, label %drain_pre\ndrain_pre:\n")
+    out.push("  %wk_fin = phi ptr [ %wk0, %dispatch ], [ %wk_next, %step_loop ]\n")
+    for i in 0u64..8 {
+        out.push("  %s${i}p = getelementptr inbounds i32, ptr %state, i64 $i\n  %h${i}_0 = load i32, ptr %s${i}p, align 4\n")
+    }
+    out.push("  br label %drain\ndrain:\n  %di = phi i64 [ 0, %drain_pre ], [ %di1, %drain ]\n")
+    for i in 0u64..8 {
+        out.push("  %dh$i = phi i32 [ %h${i}_0, %drain_pre ], [ %dnh$i, %drain ]\n")
+    }
+    out.push("  %dbase = getelementptr inbounds i32, ptr %wk_fin, i64 %di\n")
+    push_sha256_rounds_64(mut out, 8, Sha256RoundNames { lbase: "%dbase", in_pfx: "%dh", out_pfx: "%dnh", pfx: "dr_" })
+    out.push("  %di1 = add nuw nsw i64 %di, 1\n  %dmore = icmp ult i64 %di1, 8\n  br i1 %dmore, label %drain, label %finish8\nfinish8:\n")
+    for i in 0u64..8 {
+        out.push("  store i32 %dnh$i, ptr %s${i}p, align 4\n")
+    }
+    out.push("  call void @llvm.memset.p0.i64(ptr align 32 %w, i8 0, i64 2048, i1 true)\n")
+    out.push("  call void @llvm.memset.p0.i64(ptr align 32 %wk0, i8 0, i64 2048, i1 true)\n")
+    out.push("  call void @llvm.memset.p0.i64(ptr align 32 %wk1, i8 0, i64 2048, i1 true)\n")
+    out.push("  %rem = sub i64 %nblocks, %n8\n  %has_rem = icmp ne i64 %rem, 0\n  br i1 %has_rem, label %tail_rem, label %done\ntail_rem:\n")
+    out.push("  %roff = shl i64 %n8, 6\n  %rbp = getelementptr inbounds i8, ptr %blocks, i64 %roff\n")
+    out.push("  %rem4 = icmp uge i64 %rem, 4\n  br i1 %rem4, label %tail_rem4, label %tail_rem1\ntail_rem4:\n")
+    out.push("  tail call fastcc void @__blood_sha256_avx2_4(ptr %state, ptr %rbp, i64 %rem)\n  ret void\ntail_rem1:\n")
+    out.push("  tail call fastcc void @__blood_sha256_scalar(ptr %state, ptr %rbp, i64 %rem)\n  ret void\ndone:\n  ret void\n}\n")
+    out
+}

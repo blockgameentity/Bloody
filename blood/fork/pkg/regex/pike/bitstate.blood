@@ -1,0 +1,305 @@
+// Kernel: pike_bitstate_slots runs a memoized bit-state DFS with packed undo/jump jobs and a tight greedy self-loop scan.
+// Reference: pkg/regex/pike.blood#pike_captures_all_bytes
+// Test: pkg/regex/bitstate_tests.blood#captures_all matches PikeVM across greedy, lazy, alternation, boundary, and UTF-8 cases
+/// Memoized `O(m * n)` bit-state DFS over `PikeOp` for bounded, anchored, leftmost-first
+/// capture extraction. Each `(pc, offset)` pair in `span.lo..=span.hi` is marked at most once and
+/// revisited `Loop` exit redirects are capped at `nops * stride`, keeping worst-case work strictly
+/// linear in `nops * stride` with zero heap allocation and zero recursion.
+namespace regex
+
+priv const BITSTATE_WORDS: u64 = 64
+priv const BITSTATE_MAX_BITS: u64 = BITSTATE_WORDS * 64
+priv const BITSTATE_STACK_CAP: u64 = 128
+priv const BITSTATE_RESTORE_BIT: u32 = 1 << 31
+priv const BITSTATE_UNSET_OFF: u32 = 0xffff
+
+/// Whether `span.hi` is a proven leftmost-first match-end ceiling or a speculative window cap.
+@derive(Copy)
+priv enum BitBound {
+    /// The leftmost-first match starting at `span.lo`, if any, ends at or before `span.hi`.
+    Hard,
+    /// Speculative cap below `d.len()`; bail if any `Sym` could step past `span.hi`.
+    Soft,
+}
+
+@derive(Copy)
+priv enum GuardStep {
+    Next(u32),
+    Fail,
+    Bail,
+}
+
+/// Largest speculative `span.hi - span.lo` that fits in the fixed bitset for `prog`, or `0`.
+@inline
+priv fn pike_bitstate_max_span(prog: PikeProg) -> u64 {
+    let nops: u64 = prog.ops.len()
+    if nops == 0 || nops > BITSTATE_MAX_BITS { return 0 }
+    BITSTATE_MAX_BITS / nops - 1
+}
+
+/// Returns `true` only when `pike_try_onepass_slots` is guaranteed to return `false` on every
+/// input: either `prog` uses a rejected mode or every path from `prog.start` must hit a greedy
+/// single-class self-loop whose exit `Sym` is a subset of the loop class.
+priv fn pike_onepass_blocked(prog: PikeProg) -> bool {
+    if prog.raw_bytes || prog.longest || prog.run is .Some(_) { return true }
+    let nops: u64 = prog.ops.len()
+    if nops == 0 { return true }
+    let ops: [PikeOp] = prog.ops.slice(0, nops)
+    let pc: u32 = prog.start
+    for _step in 0..64 {
+        match ops[pc.to_u64()] {
+            .Sym { to, .. } | .Save { to, .. } | .Assert { to, .. } | .Ahead { to, .. }
+            | .WordBound { to, .. } | .PrevNotWord { to, .. } | .NextNotWord { to, .. } => {
+                pc = to
+            },
+            .Loop { first, second, exit } => {
+                let .Some(gl) = pike_greedy_self_loop(ops, pc, first, second, exit) else {
+                    return false
+                }
+                match gl.exit {
+                    .SubsetSym(_) => return true,
+                    .DisjointSym(_) => { pc = second },
+                    .Match | .PartialSym(_) => return false,
+                }
+            },
+            .Match | .Fork | .ByteSym | .IllByteSym | .RawNot
+            | .RawWordBound | .RawPrevNotWord | .RawNextNotWord => return false,
+        }
+    }
+    false
+}
+
+/// Mark `(pc, off)` in `vis`; returns `true` when the bit was previously clear.
+@inline
+@overflow(wrap)
+priv fn bitstate_mark(mut vis: [u64; 64], bidx: u64) -> bool {
+    let wi: u64 = (bidx >> 6) & (BITSTATE_WORDS - 1)
+    let bm: u64 = 1 << (bidx & 63)
+    let wv: u64 = vis[wi]
+    if (wv & bm) != 0 { return false }
+    vis[wi] = wv | bm
+    true
+}
+
+/// Evaluate a zero-width scalar guard at `at` against the full haystack `d`.
+@inline
+@overflow(wrap)
+priv fn bitstate_guard(op: PikeOp, alpha: Alphabet, eof: u64, d: [u8], at: u64) -> GuardStep {
+    let ns: WideStep = pike_onepass_decode(alpha, d, at, eof)
+    if ns.cls == PIKE_CLS_NONE { return .Bail }
+    let (prev_cls, prev_dl): (u64, u64) = pike_prev_pair(alpha, d, at)
+    match pike_guard_next(op, eof, d, at, prev_cls, prev_dl, ns.cls) {
+        .Some(to) => .Next(to),
+        .None => .Fail,
+    }
+}
+
+/// Cheap mode, bounds, and bitset-capacity check before initializing capture slots or stack state.
+@inline
+@overflow(wrap)
+priv fn pike_bitstate_fits(prog: PikeProg, d_len: u64, span: Span, nslots: u64) -> bool {
+    if prog.raw_bytes || prog.longest || prog.run is .Some(_) || nslots > CAP_INLINE_SLOTS {
+        return false
+    }
+    if span.lo > span.hi || span.hi > d_len || (prog.anchored && span.lo > 0) { return false }
+    let span_len: u64 = span.hi - span.lo
+    let nops: u64 = prog.ops.len()
+    if nops == 0 || nops > BITSTATE_MAX_BITS || span_len < prog.min_bytes || span_len >= BITSTATE_MAX_BITS {
+        return false
+    }
+    nops * (span_len + 1) <= BITSTATE_MAX_BITS
+}
+
+/// Stack-only anchored leftmost-first capture search starting strictly at `span.lo` and consuming
+/// no bytes past `span.hi`. Caller must initialize `slots[0..nslots]` to `PIKE_UNSET`. `Match` is
+/// accepted at any offset in `span.lo..=span.hi` in DFS priority order, and assertions inspect the
+/// full `d`. Returns `false` when the search exceeds the stack, bitset, or redirect budget, hits a
+/// `.Soft` ceiling, encounters ill-formed UTF-8, uses an unsupported program mode, or finds no
+/// match, so the caller falls back to `pike_exec`. Kept `@inline(never)` so its 1 KiB stack arrays
+/// do not inflate callers' one-pass fast-path frames.
+@inline(never)
+@overflow(wrap)
+priv fn pike_bitstate_slots(
+    prog: PikeProg, alpha: Alphabet, d: [u8], span: Span, bound: BitBound,
+    nslots: u64, mut slots: [u64; 16],
+) -> bool {
+    if !pike_bitstate_fits(prog, d.len(), span, nslots) { return false }
+    let lo: u64 = span.lo
+    let limit: u64 = span.hi
+    let nops: u64 = prog.ops.len()
+    let stride: u64 = limit - lo + 1
+    let states: u64 = nops * stride
+    let eof: u64 = prog.eof_cls
+    if lo < d.len() && d[lo] >= 128 && pike_onepass_decode(alpha, d, lo, eof).cls == PIKE_CLS_NONE {
+        return false
+    }
+    let soft: bool = bound is .Soft
+    let ops: [PikeOp] = prog.ops.slice(0, nops)
+    let vis: [u64; 64] = [0; 64]
+    let stack: [u32; 128] = [0; 128]
+    let sp: u64 = 0
+    let redirect_left: u64 = states
+    if nslots > 0 { slots[0] = lo }
+    let pc: u32 = prog.start
+    let at: u64 = lo
+    loop {
+        let pcu: u64 = pc.to_u64()
+        let off: u64 = at - lo
+        if !bitstate_mark(mut vis, pcu * stride + off) {
+            // Match `pike_add_thread`: re-entering a `Loop` at the same byte exits once.
+            // `pike_lower` emits `exit < pc`; cap total redirects at `states` so chained
+            // visited loops stay strictly `O(nops * stride)` instead of quadratic in loop count.
+            if ops[pcu] is .Loop { exit, .. } {
+                if redirect_left == 0 { return false }
+                redirect_left = redirect_left - 1
+                pc = exit
+                continue
+            }
+        } else {
+            let op: PikeOp = ops[pcu]
+            match op {
+                .Match => {
+                    if nslots >= 2 { slots[1] = at }
+                    return true
+                },
+                .Sym { mask, to } => {
+                    if at >= limit {
+                        if soft { return false }
+                    } else {
+                        let ns: WideStep = pike_onepass_decode(alpha, d, at, eof)
+                        if ns.cls == PIKE_CLS_NONE { return false }
+                        if ns.cls < eof && ((mask >> ns.cls) & 1) != 0 {
+                            if at + ns.width > limit {
+                                if soft { return false }
+                            } else {
+                                at = at + ns.width
+                                pc = to
+                                continue
+                            }
+                        }
+                    }
+                },
+                .Save { slot, to } => {
+                    let su: u64 = slot.to_u64()
+                    if nslots > 2 && su < nslots {
+                        let old: u64 = slots[su & 15]
+                        if old != at {
+                            if sp >= BITSTATE_STACK_CAP { return false }
+                            let old_off: u32 = if old == PIKE_UNSET {
+                                BITSTATE_UNSET_OFF
+                            } else {
+                                (old - lo).to_u32()
+                            }
+                            stack[sp & (BITSTATE_STACK_CAP - 1)] =
+                                BITSTATE_RESTORE_BIT | (su.to_u32() << 16) | old_off
+                            sp = sp + 1
+                            slots[su & 15] = at
+                        }
+                    }
+                    pc = to
+                    continue
+                },
+                .Fork { first, second } | .Loop { first, second, .. } => {
+                    let split: bool = true
+                    if op is .Loop { exit, .. } {
+                        if pike_greedy_self_loop(ops, pc, first, second, exit) is .Some(gl) {
+                            let lm: u64 = gl.loop_mask
+                            match gl.exit {
+                                .Match => {
+                                    loop {
+                                        if at >= limit {
+                                            if soft { return false }
+                                            break
+                                        }
+                                        let ns: WideStep = pike_onepass_decode(alpha, d, at, eof)
+                                        if ns.cls == PIKE_CLS_NONE { return false }
+                                        if ns.cls >= eof || ((lm >> ns.cls) & 1) == 0 { break }
+                                        if at + ns.width > limit {
+                                            if soft { return false }
+                                            break
+                                        }
+                                        at = at + ns.width
+                                    }
+                                    pc = second
+                                    continue
+                                },
+                                .DisjointSym(em) | .PartialSym(em) | .SubsetSym(em) => {
+                                    // Consume `lm` greedily, queueing `second` only where `em` can
+                                    // also match so LIFO unwinding tries the rightmost viable exit.
+                                    let base: u64 = pcu * stride
+                                    let enter_exit: bool = false
+                                    loop {
+                                        if at >= limit {
+                                            if soft { return false }
+                                            break
+                                        }
+                                        let ns: WideStep = pike_onepass_decode(alpha, d, at, eof)
+                                        if ns.cls == PIKE_CLS_NONE { return false }
+                                        let match_l: bool = ns.cls < eof && ((lm >> ns.cls) & 1) != 0
+                                        let match_e: bool = ns.cls < eof && ((em >> ns.cls) & 1) != 0
+                                        if (match_l || match_e) && at + ns.width > limit {
+                                            if soft { return false }
+                                            break
+                                        }
+                                        if !match_l {
+                                            enter_exit = match_e
+                                            break
+                                        }
+                                        if match_e {
+                                            if sp >= BITSTATE_STACK_CAP { return false }
+                                            stack[sp & (BITSTATE_STACK_CAP - 1)] = (second << 16) | (at - lo).to_u32()
+                                            sp = sp + 1
+                                        }
+                                        at = at + ns.width
+                                        if !bitstate_mark(mut vis, base + (at - lo)) { break }
+                                    }
+                                    if enter_exit {
+                                        pc = second
+                                        continue
+                                    }
+                                    split = false
+                                },
+                            }
+                        }
+                    }
+                    if split {
+                        if sp >= BITSTATE_STACK_CAP { return false }
+                        stack[sp & (BITSTATE_STACK_CAP - 1)] = (second << 16) | off.to_u32()
+                        sp = sp + 1
+                        pc = first
+                        continue
+                    }
+                },
+                .Assert | .Ahead | .WordBound | .PrevNotWord | .NextNotWord => {
+                    match bitstate_guard(op, alpha, eof, d, at) {
+                        .Next(to) => {
+                            pc = to
+                            continue
+                        },
+                        .Fail => (),
+                        .Bail => return false,
+                    }
+                },
+                .ByteSym | .IllByteSym | .RawNot | .RawWordBound | .RawPrevNotWord | .RawNextNotWord => {
+                    return false
+                },
+            }
+        }
+        let popped: bool = false
+        while sp > 0 {
+            sp = sp - 1
+            let job: u32 = stack[sp & (BITSTATE_STACK_CAP - 1)]
+            if (job & BITSTATE_RESTORE_BIT) != 0 {
+                let su: u64 = ((job >> 16) & 15).to_u64()
+                let old_off: u32 = job & 0xffff
+                slots[su] = if old_off == BITSTATE_UNSET_OFF { PIKE_UNSET } else { lo + old_off.to_u64() }
+            } else {
+                pc = job >> 16
+                at = lo + (job & 0xffff).to_u64()
+                popped = true
+                break
+            }
+        }
+        if !popped { return false }
+    }
+}

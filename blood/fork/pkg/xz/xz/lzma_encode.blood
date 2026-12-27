@@ -1,0 +1,608 @@
+/// Bounded LZMA2/LZMA encoder: range coding over the same probability model as the decoder,
+/// literal, new-match and rep-distance symbols, a bounded 4-byte hash chain plus 3-byte
+/// short-match finder with a 256 KiB dictionary window across 128 KiB chunks, and stored fallback when compression does not
+/// pay off. Compressed chunks keep LZMA state/probabilities and dictionary across chunks (LZMA2
+/// reset mode 0 after the first compressed chunk) until a stored chunk forces a state reset.
+namespace xz
+
+/// Encoder LZMA properties: lc=3, lp=0, pb=2 encoded as (pb*5+lp)*9+lc = 93 = 0x5d.
+priv const ENC_LC: u64 = 3u64
+priv const ENC_LP: u64 = 0u64
+priv const ENC_PB: u64 = 2u64
+priv const ENC_POS_MASK: u64 = (1u64 << ENC_PB) - 1u64
+priv const ENC_PROPS: u8 = ((ENC_PB * 5u64 + ENC_LP) * 9u64 + ENC_LC).to_u8()
+priv const ENC_PROBS_LEN: u64 = OFF_LITERAL + (0x300u64 << (ENC_LC + ENC_LP))
+
+/// Uncompressed bytes per compressed chunk. 128 KiB stays comfortably below LZMA2's 64 KiB
+/// compressed-size cap for the target data while amortizing range-coder restarts.
+priv const ENC_CHUNK: u64 = 131_072u64
+/// XZ block filter dictionary property 0x0c = 262,144 bytes (256 KiB), matching xz -0.
+priv const ENC_DICT_PROP: u8 = 0x0cu8
+priv const ENC_DICT_SIZE: u64 = 262_144u64
+priv const ENC_MIN_MATCH: u64 = 3u64
+priv const ENC_MAX_MATCH: u64 = LZMA_MAX_MATCH
+priv const ENC_HASH_SIZE: u64 = 131_072u64
+priv const ENC_HASH_MASK: u64 = ENC_HASH_SIZE - 1u64
+priv const ENC_HASH3_SIZE: u64 = 32_768u64
+priv const ENC_HASH3_MASK: u64 = ENC_HASH3_SIZE - 1u64
+priv const ENC_HASH_MULT: u64 = 0x9e37_79b1u64
+priv const ENC_HASH_NONE: u64 = std.u64.MAX
+priv const ENC_WINDOW_MASK: u64 = ENC_DICT_SIZE - 1u64
+priv const ENC_CHAIN_DEPTH: u64 = 14u64
+priv const ENC_LAZY_DEPTH: u64 = 2u64
+priv const ENC_LAZY_MAX_LEN: u64 = 32u64
+priv const ENC_NICE_LEN: u64 = 128u64
+
+/// LZMA range encoder state. `out` is passed alongside so the struct stays trivially movable.
+@derive(Copy)
+priv struct RangeEnc {
+    priv low: u64,
+    priv range: u32,
+    priv cache: u8,
+    priv cache_size: u64,
+}
+
+priv struct LzmaEnc {
+    priv probs: [u16; 8004], // == ENC_PROBS_LEN
+    priv state: u64,
+    priv reps: [u64; 4],
+}
+
+priv fn range_enc_new() -> RangeEnc {
+    RangeEnc { low: 0u64, range: 0xffff_ffffu32, cache: 0u8, cache_size: 1u64 }
+}
+
+priv fn lzma_enc_new() -> LzmaEnc {
+    LzmaEnc { probs: [PROB_INIT; 8004], state: 0u64, reps: [0u64; 4] }
+}
+
+priv fn lzma_enc_reset(mut st: LzmaEnc) {
+    let n: u64 = ENC_PROBS_LEN
+    let i: u64 = 0u64
+    while i < n {
+        st.probs[i] = PROB_INIT
+        i += 1u64
+    }
+    st.state = 0u64
+    st.reps[0] = 0u64
+    st.reps[1] = 0u64
+    st.reps[2] = 0u64
+    st.reps[3] = 0u64
+}
+
+@overflow(wrap)
+priv fn range_enc_shift_low(mut e: RangeEnc, mut out: Vec<u8>) {
+    let low32: u32 = (e.low & 0xffff_ffffu64).to_u32()
+    if (e.low >> 32u64) != 0u64 || low32 < 0xff00_0000u32 {
+        let carry: u8 = (e.low >> 32u64).to_u8()
+        let t: u8 = e.cache
+        while true {
+            out.push((t.to_u32() + carry.to_u32()).to_u8())
+            t = 0xffu8
+            e.cache_size -= 1u64
+            if e.cache_size == 0u64 { break }
+        }
+        e.cache = (low32 >> 24u32).to_u8()
+    }
+    e.cache_size += 1u64
+    e.low = (e.low & 0x00ff_ffffu64) << 8u64
+}
+
+@inline
+@overflow(wrap)
+priv fn range_enc_bit(mut e: RangeEnc, mut out: Vec<u8>, mut st: LzmaEnc, idx: u64, bit: u64) {
+    let prob: u32 = st.probs[idx].to_u32()
+    let bound: u32 = (e.range >> 11u32) * prob
+    if bit == 0u64 {
+        e.range = bound
+        st.probs[idx] = (prob + ((PROB_TOTAL - prob) >> PROB_MOVE_BITS)).to_u16()
+    } else {
+        e.low = e.low + bound.to_u64()
+        e.range = e.range - bound
+        st.probs[idx] = (prob - (prob >> PROB_MOVE_BITS)).to_u16()
+    }
+    if e.range < RANGE_TOP {
+        e.range = e.range << 8u32
+        range_enc_shift_low(mut e, mut out)
+    }
+}
+
+@overflow(wrap)
+priv fn range_enc_direct_bits(mut e: RangeEnc, mut out: Vec<u8>, value: u64, n: u64) {
+    let r: u32 = e.range
+    let low: u64 = e.low
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        r = r >> 1u32
+        if ((value >> i) & 1u64) != 0u64 {
+            low = low + r.to_u64()
+        }
+        if r < RANGE_TOP {
+            e.range = r << 8u32
+            e.low = low
+            range_enc_shift_low(mut e, mut out)
+            r = e.range
+            low = e.low
+        }
+    }
+    e.range = r
+    e.low = low
+}
+
+@overflow(wrap)
+priv fn range_enc_bittree(
+    mut e: RangeEnc, mut out: Vec<u8>, mut st: LzmaEnc, base: u64, bits: u64, symbol: u64,
+) {
+    let m: u64 = 1u64
+    let i: u64 = bits
+    while i > 0u64 {
+        i -= 1u64
+        let bit: u64 = (symbol >> i) & 1u64
+        range_enc_bit(mut e, mut out, mut st, base + m, bit)
+        m = (m << 1u64) | bit
+    }
+}
+
+@overflow(wrap)
+priv fn range_enc_revtree(
+    mut e: RangeEnc, mut out: Vec<u8>, mut st: LzmaEnc, base: u64, bits: u64, symbol: u64,
+) {
+    let m: u64 = 1u64
+    let i: u64 = 0u64
+    while i < bits {
+        let bit: u64 = (symbol >> i) & 1u64
+        range_enc_bit(mut e, mut out, mut st, base + m, bit)
+        m = (m << 1u64) | bit
+        i += 1u64
+    }
+}
+
+priv fn range_enc_flush(mut e: RangeEnc, mut out: Vec<u8>) {
+    let i: u64 = 0u64
+    while i < 5u64 {
+        range_enc_shift_low(mut e, mut out)
+        i += 1u64
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn enc_hash4_word(x4: u64) -> u64 {
+    ((x4 * ENC_HASH_MULT) >> 24u64) & ENC_HASH_MASK
+}
+
+@inline(always) @overflow(wrap)
+priv fn enc_hash3_word(x3: u64) -> u64 {
+    ((x3 * ENC_HASH_MULT) >> 16u64) & ENC_HASH3_MASK
+}
+
+priv fn enc_pos_slot(dist: u64) -> u64 {
+    if dist < 4u64 { return dist }
+    let h: u64 = 63u64 - std.u64.leading_zeros(dist)
+    let nd: u64 = h - 1u64
+    let odd: u64 = if dist >= (3u64 << nd) { 1u64 } else { 0u64 }
+    (h << 1u64) + odd
+}
+
+@overflow(wrap)
+priv fn enc_len(
+    mut e: RangeEnc, mut out: Vec<u8>, mut st: LzmaEnc, base: u64, pos_state: u64, len: u64,
+) {
+    let l: u64 = len - 2u64
+    if l < 8u64 {
+        range_enc_bit(mut e, mut out, mut st, base, 0u64)
+        range_enc_bittree(mut e, mut out, mut st, base + 2u64 + pos_state * 8u64, 3u64, l)
+    } else if l < 16u64 {
+        range_enc_bit(mut e, mut out, mut st, base, 1u64)
+        range_enc_bit(mut e, mut out, mut st, base + 1u64, 0u64)
+        range_enc_bittree(mut e, mut out, mut st, base + 2u64 + 128u64 + pos_state * 8u64, 3u64, l - 8u64)
+    } else {
+        range_enc_bit(mut e, mut out, mut st, base, 1u64)
+        range_enc_bit(mut e, mut out, mut st, base + 1u64, 1u64)
+        range_enc_bittree(mut e, mut out, mut st, base + 2u64 + 256u64, 8u64, l - 16u64)
+    }
+}
+
+@overflow(wrap)
+priv fn encode_literal(
+    mut st: LzmaEnc, mut e: RangeEnc, mut out: Vec<u8>, data: [u8], pos: u64,
+) {
+    let state: u64 = st.state
+    let pos_state: u64 = pos & ENC_POS_MASK
+    range_enc_bit(mut e, mut out, mut st, OFF_IS_MATCH + state * 16u64 + pos_state, 0u64)
+    let prev: u64 = if pos == 0u64 { 0u64 } else { data[pos - 1u64].to_u64() }
+    let ctx: u64 = ((pos & ((1u64 << ENC_LP) - 1u64)) << ENC_LC)
+        + (if ENC_LC == 0u64 { 0u64 } else { prev >> (8u64 - ENC_LC) })
+    let lit_base: u64 = OFF_LITERAL + ctx * 0x300u64
+    let byte: u64 = data[pos].to_u64()
+    let sym: u64 = 1u64
+    if state >= 7u64 {
+        let match_at: u64 = pos - st.reps[0] - 1u64
+        let mb: u64 = data[match_at].to_u64()
+        let bi: u64 = 0u64
+        let matched_phase: bool = true
+        while sym < 0x100u64 {
+            let vb: u64 = (byte >> (7u64 - bi)) & 1u64
+            if matched_phase {
+                let match_bit: u64 = (mb >> 7u64) & 1u64
+                mb = (mb << 1u64) & 0xffu64
+                range_enc_bit(mut e, mut out, mut st, lit_base + ((1u64 + match_bit) << 8u64) + sym, vb)
+                sym = (sym << 1u64) | vb
+                bi += 1u64
+                if match_bit != vb { matched_phase = false }
+            } else {
+                range_enc_bit(mut e, mut out, mut st, lit_base + sym, vb)
+                sym = (sym << 1u64) | vb
+                bi += 1u64
+            }
+        }
+    } else {
+        let bi: u64 = 0u64
+        while bi < 8u64 {
+            let vb: u64 = (byte >> (7u64 - bi)) & 1u64
+            range_enc_bit(mut e, mut out, mut st, lit_base + sym, vb)
+            sym = (sym << 1u64) | vb
+            bi += 1u64
+        }
+    }
+    if state < 4u64 {
+        st.state = 0u64
+    } else if state < 10u64 {
+        st.state = state - 3u64
+    } else {
+        st.state = state - 6u64
+    }
+}
+
+@overflow(wrap)
+priv fn encode_match(
+    mut st: LzmaEnc, mut e: RangeEnc, mut out: Vec<u8>, pos: u64, len: u64, dist: u64,
+) {
+    let state: u64 = st.state
+    let pos_state: u64 = pos & ENC_POS_MASK
+    range_enc_bit(mut e, mut out, mut st, OFF_IS_MATCH + state * 16u64 + pos_state, 1u64)
+    range_enc_bit(mut e, mut out, mut st, OFF_IS_REP + state, 0u64)
+    if state < 7u64 { st.state = 7u64 } else { st.state = 10u64 }
+    enc_len(mut e, mut out, mut st, OFF_LEN, pos_state, len)
+
+    let len_to_pos: u64 = if len - 2u64 > 3u64 { 3u64 } else { len - 2u64 }
+    let pos_slot: u64 = enc_pos_slot(dist)
+    range_enc_bittree(mut e, mut out, mut st, OFF_POS_SLOT + len_to_pos * 64u64, 6u64, pos_slot)
+    if pos_slot >= 4u64 {
+        let num_direct: u64 = (pos_slot >> 1u64) - 1u64
+        let base_pos: u64 = (2u64 | (pos_slot & 1u64)) << num_direct
+        if pos_slot < 14u64 {
+            let rem: u64 = dist - base_pos
+            range_enc_revtree(mut e, mut out, mut st, OFF_POS_DECODERS + (base_pos - pos_slot), num_direct, rem)
+        } else {
+            let extra: u64 = dist - base_pos
+            let direct: u64 = extra >> 4u64
+            let align: u64 = extra & 15u64
+            range_enc_direct_bits(mut e, mut out, direct, num_direct - 4u64)
+            range_enc_revtree(mut e, mut out, mut st, OFF_ALIGN, 4u64, align)
+        }
+    }
+    st.reps[3] = st.reps[2]
+    st.reps[2] = st.reps[1]
+    st.reps[1] = st.reps[0]
+    st.reps[0] = dist
+}
+
+@overflow(wrap)
+priv fn encode_rep_match(
+    mut st: LzmaEnc, mut e: RangeEnc, mut out: Vec<u8>, pos: u64, rep_idx: u64, len: u64,
+) {
+    let state: u64 = st.state
+    let pos_state: u64 = pos & ENC_POS_MASK
+    range_enc_bit(mut e, mut out, mut st, OFF_IS_MATCH + state * 16u64 + pos_state, 1u64)
+    range_enc_bit(mut e, mut out, mut st, OFF_IS_REP + state, 1u64)
+    if rep_idx == 0u64 {
+        range_enc_bit(mut e, mut out, mut st, OFF_IS_REP_G0 + state, 0u64)
+        range_enc_bit(mut e, mut out, mut st, OFF_IS_REP0_LONG + state * 16u64 + pos_state, 1u64)
+    } else {
+        range_enc_bit(mut e, mut out, mut st, OFF_IS_REP_G0 + state, 1u64)
+        if rep_idx == 1u64 {
+            range_enc_bit(mut e, mut out, mut st, OFF_IS_REP_G1 + state, 0u64)
+            let old0: u64 = st.reps[0]
+            st.reps[0] = st.reps[1]
+            st.reps[1] = old0
+        } else if rep_idx == 2u64 {
+            range_enc_bit(mut e, mut out, mut st, OFF_IS_REP_G1 + state, 1u64)
+            range_enc_bit(mut e, mut out, mut st, OFF_IS_REP_G2 + state, 0u64)
+            let dist: u64 = st.reps[2]
+            st.reps[2] = st.reps[1]
+            st.reps[1] = st.reps[0]
+            st.reps[0] = dist
+        } else {
+            range_enc_bit(mut e, mut out, mut st, OFF_IS_REP_G1 + state, 1u64)
+            range_enc_bit(mut e, mut out, mut st, OFF_IS_REP_G2 + state, 1u64)
+            let dist: u64 = st.reps[3]
+            st.reps[3] = st.reps[2]
+            st.reps[2] = st.reps[1]
+            st.reps[1] = st.reps[0]
+            st.reps[0] = dist
+        }
+    }
+    if state < 7u64 { st.state = 8u64 } else { st.state = 11u64 }
+    enc_len(mut e, mut out, mut st, OFF_REP_LEN, pos_state, len)
+}
+
+@overflow(wrap)
+priv fn encode_short_rep(mut st: LzmaEnc, mut e: RangeEnc, mut out: Vec<u8>, pos: u64) {
+    let state: u64 = st.state
+    let pos_state: u64 = pos & ENC_POS_MASK
+    range_enc_bit(mut e, mut out, mut st, OFF_IS_MATCH + state * 16u64 + pos_state, 1u64)
+    range_enc_bit(mut e, mut out, mut st, OFF_IS_REP + state, 1u64)
+    range_enc_bit(mut e, mut out, mut st, OFF_IS_REP_G0 + state, 0u64)
+    range_enc_bit(mut e, mut out, mut st, OFF_IS_REP0_LONG + state * 16u64 + pos_state, 0u64)
+    if state < 7u64 { st.state = 9u64 } else { st.state = 11u64 }
+}
+
+/// Insert one position into the hash head and windowed chain ring.
+@overflow(wrap)
+priv fn enc_insert_pos(
+    data: [u8], p: u64, mut table: Vec<u64>, mut table3: Vec<u64>, mut prev_ring: Vec<u64>,
+) {
+    if p + 4u64 <= data.len {
+        let x4: u64 = std.bytes.load_u32_be(data, p).to_u64()
+        table3[enc_hash3_word(x4 >> 8u64)] = p
+        let h: u64 = enc_hash4_word(x4)
+        prev_ring[p & ENC_WINDOW_MASK] = table[h]
+        table[h] = p
+    } else if p + 3u64 <= data.len {
+        table3[enc_hash3(data, p)] = p
+    }
+}
+
+/// Inserts every consumed position into the match-finder chain so matches can reference any
+/// earlier byte inside the dictionary window.
+@overflow(wrap)
+priv fn enc_insert_range(
+    data: [u8], start: u64, len: u64, mut table: Vec<u64>, mut table3: Vec<u64>,
+    mut prev_ring: Vec<u64>,
+) {
+    let i: u64 = 0u64
+    while i < len {
+        enc_insert_pos(data, start + i, mut table, mut table3, mut prev_ring)
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn enc_match_len(data: [u8], cand: u64, pos: u64, max_len: u64) -> u64 {
+    let l: u64 = 0u64
+    while l + 8u64 <= max_len {
+        let diff: u64 = std.bytes.load_u64_le(data, cand + l) ^ std.bytes.load_u64_le(data, pos + l)
+        if diff != 0u64 {
+            return l + (std.u64.trailing_zeros(diff) >> 3u64)
+        }
+        l += 8u64
+    }
+    while l < max_len && data[cand + l] == data[pos + l] {
+        l += 1u64
+    }
+    l
+}
+
+@overflow(wrap)
+priv fn enc_hash3(data: [u8], pos: u64) -> u64 {
+    let x: u64 = (data[pos].to_u64() << 16u64) | std.bytes.load_u16_be(data, pos + 1u64).to_u64()
+    enc_hash3_word(x)
+}
+
+@overflow(wrap)
+priv fn enc_len_bits(len: u64) -> u64 {
+    let l: u64 = len - 2u64
+    if l < 8u64 { 4u64 } else if l < 16u64 { 5u64 } else { 10u64 }
+}
+
+priv fn enc_dist_bits(dist: u64) -> u64 {
+    if dist < 4u64 { 6u64 } else { 5u64 + (63u64 - std.u64.leading_zeros(dist)) }
+}
+
+priv fn enc_match_gain(len: u64, dist: u64) -> u64 {
+    let cost: u64 = 2u64 + enc_len_bits(len) + enc_dist_bits(dist)
+    let value: u64 = len * 8u64
+    if value > cost { value - cost } else { 0u64 }
+}
+
+@overflow(wrap)
+priv fn enc_search(
+    data: [u8], pos: u64, max_len: u64, table: Vec<u64>, table3: Vec<u64>, prev_ring: Vec<u64>,
+    reps: [u64; 4], chain_depth: u64,
+) -> (u64, u64, u64, u64, u64) {
+    let rep_len: u64 = 0u64
+    let rep_idx: u64 = 0u64
+    let rep0_len: u64 = 0u64
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let dist: u64 = reps[r]
+        if dist < pos && dist < ENC_DICT_SIZE {
+            let target: u64 = pos - dist - 1u64
+            if data[target] == data[pos] {
+                let l: u64 = enc_match_len(data, target, pos, max_len)
+                if r == 0u64 { rep0_len = l }
+                if l > rep_len {
+                    rep_len = l
+                    rep_idx = r
+                }
+            }
+        }
+        r += 1u64
+    }
+    let new_len: u64 = 0u64
+    let new_dist: u64 = 0u64
+    let best_gain: u64 = 0u64
+    let has4: bool = pos + 4u64 <= data.len()
+    let x4: u64 = if has4 { std.bytes.load_u32_be(data, pos).to_u64() } else { 0u64 }
+    if has4 {
+        let h: u64 = enc_hash4_word(x4)
+        let cand: u64 = table[h]
+        let depth: u64 = 0u64
+        while cand != ENC_HASH_NONE && cand < pos && depth < chain_depth {
+            if pos - cand > ENC_DICT_SIZE { break }
+            let dist: u64 = pos - cand - 1u64
+            let try_cand: bool = true
+            if new_len > 0u64 && new_len < max_len && data[cand + new_len] != data[pos + new_len] {
+                let ub: u64 = enc_match_gain(new_len, dist)
+                if ub < best_gain || (ub == best_gain && !(dist < new_dist)) { try_cand = false }
+            }
+            if try_cand {
+                let l: u64 = enc_match_len(data, cand, pos, max_len)
+                if l >= ENC_MIN_MATCH {
+                    let gain: u64 = enc_match_gain(l, dist)
+                    if gain > best_gain || (gain == best_gain && gain > 0u64 && dist < new_dist) {
+                        best_gain = gain
+                        new_len = l
+                        new_dist = dist
+                    }
+                    if l >= ENC_NICE_LEN { break }
+                }
+            }
+            cand = prev_ring[cand & ENC_WINDOW_MASK]
+            depth += 1u64
+        }
+    }
+    if pos + 3u64 <= data.len() && new_len < 8u64 {
+        let h3: u64 = if has4 { enc_hash3_word(x4 >> 8u64) } else { enc_hash3(data, pos) }
+        let cand3: u64 = table3[h3]
+        if cand3 != ENC_HASH_NONE && cand3 < pos {
+            let dist3: u64 = pos - cand3 - 1u64
+            if dist3 < ENC_DICT_SIZE && data[cand3] == data[pos] {
+                let try_cand3: bool = true
+                if new_len > 0u64 && new_len < max_len && data[cand3 + new_len] != data[pos + new_len] {
+                    let ub3: u64 = enc_match_gain(new_len, dist3)
+                    if ub3 <= best_gain { try_cand3 = false }
+                }
+                if try_cand3 {
+                    let l3: u64 = enc_match_len(data, cand3, pos, max_len)
+                    if l3 >= ENC_MIN_MATCH {
+                        let gain3: u64 = enc_match_gain(l3, dist3)
+                        if gain3 > best_gain {
+                            new_len = l3
+                            new_dist = dist3
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (new_len, new_dist, rep_len, rep_idx, rep0_len)
+}
+
+/// Encodes one bounded chunk [chunk_start, chunk_end) as an LZMA range-coded byte stream. The
+/// hash head and chain ring are shared across chunks so matches may reference up to
+/// ENC_DICT_SIZE earlier bytes.
+priv fn encode_lzma_chunk(
+    data: [u8], chunk_start: u64, chunk_end: u64, mut table: Vec<u64>, mut table3: Vec<u64>,
+    mut prev_ring: Vec<u64>, mut st: LzmaEnc,
+) -> Vec<u8> {
+    let chunk_len: u64 = chunk_end - chunk_start
+    let out: Vec<u8> = Vec.with_capacity_u8(chunk_len + 64u64)
+    let e: RangeEnc = range_enc_new()
+    let pos: u64 = chunk_start
+    while pos < chunk_end {
+        let max_len: u64 = std.num.min<u64>(ENC_MAX_MATCH, chunk_end - pos)
+        let (new_len0, new_dist0, rep_len0, rep_idx0, rep0_len0) = enc_search(
+            data, pos, max_len, table, table3, prev_ring, st.reps, ENC_CHAIN_DEPTH,
+        )
+        let use_rep0: bool = rep_len0 >= 2u64 && (new_len0 == 0u64 || rep_len0 + 1u64 >= new_len0)
+        let new_match0: bool = !use_rep0 && new_len0 >= ENC_MIN_MATCH
+        let match_len0: u64 = if use_rep0 { rep_len0 } else if new_match0 { new_len0 } else { 0u64 }
+
+        let lazy_skip: bool = match_len0 > 0u64 && match_len0 < ENC_LAZY_MAX_LEN
+            && !use_rep0 && pos + 1u64 < chunk_end
+            && {
+                let max_next: u64 = std.num.min<u64>(ENC_MAX_MATCH, chunk_end - (pos + 1u64))
+                let (new_len1, _, rep_len1, _, _) = enc_search(
+                    data, pos + 1u64, max_next, table, table3, prev_ring, st.reps, ENC_LAZY_DEPTH,
+                )
+                let use_rep1: bool = rep_len1 >= 2u64 && (new_len1 == 0u64 || rep_len1 + 1u64 >= new_len1)
+                let next_best: u64 = if use_rep1 {
+                    rep_len1
+                } else if new_len1 >= ENC_MIN_MATCH {
+                    new_len1
+                } else {
+                    0u64
+                }
+                next_best > match_len0 + 1u64
+            }
+
+        let chosen: u8 = if use_rep0 && !lazy_skip {
+            1u8
+        } else if new_match0 && !lazy_skip {
+            2u8
+        } else if rep0_len0 == 1u64 && !lazy_skip {
+            3u8
+        } else {
+            0u8
+        }
+        if chosen == 1u8 {
+            enc_insert_range(data, pos, rep_len0, mut table, mut table3, mut prev_ring)
+            encode_rep_match(mut st, mut e, mut out, pos, rep_idx0, rep_len0)
+            pos += rep_len0
+        } else if chosen == 2u8 {
+            enc_insert_range(data, pos, new_len0, mut table, mut table3, mut prev_ring)
+            encode_match(mut st, mut e, mut out, pos, new_len0, new_dist0)
+            pos += new_len0
+        } else if chosen == 3u8 {
+            enc_insert_pos(data, pos, mut table, mut table3, mut prev_ring)
+            encode_short_rep(mut st, mut e, mut out, pos)
+            pos += 1u64
+        } else {
+            enc_insert_pos(data, pos, mut table, mut table3, mut prev_ring)
+            encode_literal(mut st, mut e, mut out, data, pos)
+            pos += 1u64
+        }
+    }
+    range_enc_flush(mut e, mut out)
+    out
+}
+
+/// Builds the compressed LZMA2 chunk stream with per-chunk stored fallback when compression does
+/// not pay off (including when a compressed chunk exceeds `STORED_CHUNK_MAX`), so the output is
+/// never larger than an all-stored stream and no separate whole-stream stored copy is needed.
+priv fn encode_lzma2_candidate(input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(stored_payload_len(input.len()) + 1u64)
+    let table: Vec<u64> = Vec.filled<u64>(ENC_HASH_SIZE, ENC_HASH_NONE)
+    let table3: Vec<u64> = Vec.filled<u64>(ENC_HASH3_SIZE, ENC_HASH_NONE)
+    let prev_ring: Vec<u64> = Vec.filled<u64>(ENC_DICT_SIZE, ENC_HASH_NONE)
+    let st: LzmaEnc = lzma_enc_new()
+    let at: u64 = 0u64
+    let dict_ready: bool = false
+    let state_valid: bool = false
+    while at < input.len() {
+        let chunk_end: u64 = std.num.min<u64>(at + ENC_CHUNK, input.len())
+        let take: u64 = chunk_end - at
+        if !state_valid && at > 0u64 { lzma_enc_reset(mut st) }
+        let comp: Vec<u8> = encode_lzma_chunk(input, at, chunk_end, mut table, mut table3, mut prev_ring, mut st)
+        let raw_total: u64 = stored_payload_len(take)
+        let reset: u8 = if !dict_ready {
+            0x60u8
+        } else if state_valid {
+            0x00u8
+        } else {
+            0x40u8
+        }
+        let hdr_len: u64 = if reset != 0u8 { 6u64 } else { 5u64 }
+        if comp.len() <= STORED_CHUNK_MAX && comp.len() + hdr_len < raw_total {
+            let unpack_m1: u64 = take - 1u64
+            out.push(0x80u8 | reset | ((unpack_m1 >> 16u64) & 0x1fu64).to_u8())
+            out.push((unpack_m1 >> 8u64).to_u8())
+            out.push((unpack_m1 & 0xffu64).to_u8())
+            let comp_m1: u64 = comp.len() - 1u64
+            out.push((comp_m1 >> 8u64).to_u8())
+            out.push((comp_m1 & 0xffu64).to_u8())
+            if reset != 0u8 { out.push(ENC_PROPS) }
+            out.push_bytes(comp.view_of())
+            dict_ready = true
+            state_valid = true
+        } else {
+            push_stored_chunks(mut out, input[at..chunk_end], mut dict_ready)
+            state_valid = false
+        }
+        at = chunk_end
+    }
+    out.push(0u8)
+    out
+}

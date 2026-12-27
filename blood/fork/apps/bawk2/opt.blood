@@ -1,0 +1,772 @@
+/// Layer 5 dependencies (`std`, `defs`, `syntax`, `ir`, `num`, `fmt`, `regex_ere`).
+/// Full 9-pass compiler and optimizer:
+///   1. Iterative AST -> IR lowering (explicit stack, 10k-deep safe).
+///   2. Transitive call-graph `SymKind` + provenance (before inlining).
+///   3. Small-function inlining (non-recursive callee <= 32 IR ops).
+///   4. Constant folding, algebraic normalization, copy-prop, local CSE, DCE.
+///   5. Whole-program `AwkType` (distinct `Uninit` bit) + `EffectMask` + field demand.
+///   6. Pure-only LICM (never hoists trapping ops or array vivification).
+///   7. Sound prefilter (`may_skip` vs `guard_equivalent`).
+///   8. Last-use string ownership, whole-program-dead `sprintf` fusion, `PinV`, `NumLoopPlan`.
+///   9. `-safe` IR verifier, 3-bank regalloc, and 68-op 8-byte `Instr` emission.
+namespace bawk2;
+
+pub struct CompileOpts {
+    pub safe_mode: bool,
+    pub posix_mode: bool,
+    pub enc: Encoding,
+    pub cli_vars: Vec<str> = [],
+}
+
+priv const OPT_I53_MAX_F: f64 = 9_007_199_254_740_992.0;
+priv const OPT_I53_MIN_F: f64 = -9_007_199_254_740_992.0;
+priv const OPT_U32_SENTINEL: u32 = 0xffff_ffffu32;
+priv const OPT_MAX_WIDE_VAL: u64 = 0xffff_fffeu64;
+priv const OPT_MAX_U16_INLINE: u32 = 65_534u32;
+priv const OPT_INLINE_MAX_OPS: u64 = 32;
+priv const OPT_INLINE_CALLER_BUDGET: u64 = 1024;
+priv const OPT_INLINE_MAX_ROUNDS: u64 = 2;
+priv const OPT_FOLD_MAX_ROUNDS: u64 = 4;
+priv const OPT_TYPE_MAX_ROUNDS: u64 = 64;
+priv const OPT_PF_MAX_ALL: u64 = 4;
+priv const OPT_PF_MAX_ANY: u64 = 16;
+priv const OPT_NUMLOOP_MAX_OPS: u64 = 256;
+priv const OPT_NUMLOOP_MAX_REGS: u64 = 32;
+priv const OPT_LDL_PEEK: u8 = 0x20u8;
+
+priv const ARR_KIND_GLOBAL: u8 = 0u8;
+priv const ARR_KIND_LOCAL: u8 = 1u8;
+priv const ARR_KIND_ARGV: u8 = 2u8;
+priv const ARR_KIND_ENVIRON: u8 = 3u8;
+
+priv const TGT_FLD_CONST: u32 = 0u32;
+priv const TGT_FLD_IREG: u32 = 1u32;
+priv const TGT_GLOBAL_V: u32 = 2u32;
+priv const TGT_LOCAL_V: u32 = 3u32;
+priv const TGT_ARR_ELEM: u32 = 4u32;
+priv const TGT_SPECIAL: u32 = 5u32;
+
+priv const FN_BEGIN: u32 = 0u32;
+priv const FN_MAIN: u32 = 1u32;
+priv const FN_MAIN_EXACT: u32 = 2u32;
+priv const FN_END: u32 = 3u32;
+priv const FN_USER_BASE: u32 = 4u32;
+
+priv const EFF_IMPURE_PREFILTER: u32 = EFF_WRITES_FIELD
+    | EFF_REBUILDS_REC0
+    | EFF_CLOBBERS_COUNTERS
+    | EFF_MAY_CLOBBER_REC
+    | EFF_IO
+    | EFF_WRITES_RSTART
+    | EFF_VIVIFIES_ARR
+    | EFF_GETLINE
+    | EFF_EXIT
+    | EFF_NEXT
+    | EFF_NEXTFILE
+    | EFF_WRITES_GLOBAL
+    | EFF_WRITES_SPECIAL
+    | EFF_SUB_GSUB
+    | EFF_MAY_TRAP
+    | EFF_USES_RAND;
+
+priv const EFF_CLOBBER_REC_MASK: u32 = EFF_MAY_CLOBBER_REC
+    | EFF_WRITES_FIELD
+    | EFF_REBUILDS_REC0
+    | EFF_GETLINE
+    | EFF_SUB_GSUB;
+
+// ─── Numeric & Byte Helpers (no `utf`/`value` DAG import) ────────────────────
+
+@inline
+priv fn opt_neg_f64(x: f64) -> f64 {
+    std.f64.from_bits(x.to_bits() ^ std.f64.SIGN)
+}
+
+@inline
+priv fn is_neg_zero(x: f64) -> bool {
+    x.to_bits() == std.f64.SIGN
+}
+
+@inline
+priv fn is_exact_i53(x: f64) -> bool {
+    x.is_finite()
+        && x >= OPT_I53_MIN_F
+        && x <= OPT_I53_MAX_F
+        && x.floor() == x
+        && !is_neg_zero(x)
+}
+
+@inline
+priv fn i64_in_i53(x: i64) -> bool {
+    x >= -9_007_199_254_740_992 && x <= 9_007_199_254_740_992
+}
+
+priv fn checked_i53_add(a: i64, b: i64) -> Option<i64> {
+    let r: i64 = try { a.checked_add(b)? } catch { std.Overflow { .. } => return .None }
+    if i64_in_i53(r) { .Some(r) } else { .None }
+}
+
+priv fn checked_i53_sub(a: i64, b: i64) -> Option<i64> {
+    let r: i64 = try { a.checked_sub(b)? } catch { std.Overflow { .. } => return .None }
+    if i64_in_i53(r) { .Some(r) } else { .None }
+}
+
+priv fn checked_i53_mul(a: i64, b: i64) -> Option<i64> {
+    if (a == 0 && b < 0) || (b == 0 && a < 0) {
+        return .None
+    }
+    let r: i64 = try { a.checked_mul(b)? } catch { std.Overflow { .. } => return .None }
+    if i64_in_i53(r) { .Some(r) } else { .None }
+}
+
+priv fn opt_bytes_copy(src: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len)
+    out.push_bytes(src)
+    out
+}
+
+priv fn bytes_contains_byte(xs: [u8], needle: u8) -> bool {
+    for i in 0..xs.len {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn flip_rel_op(op: RelOp) -> RelOp {
+    match op {
+        .Eq => RelOp.Eq,
+        .Ne => RelOp.Ne,
+        .Lt => RelOp.Gt,
+        .Le => RelOp.Ge,
+        .Gt => RelOp.Lt,
+        .Ge => RelOp.Le,
+    }
+}
+
+priv fn eval_rel_i(op: RelOp, a: i64, b: i64) -> i64 {
+    let ok: bool = match op {
+        .Eq => a == b,
+        .Ne => a != b,
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+    }
+    if ok { 1 } else { 0 }
+}
+
+priv fn eval_rel_f(op: RelOp, a: f64, b: f64) -> i64 {
+    let ok: bool = match op {
+        .Eq => a == b,
+        .Ne => a != b,
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+    }
+    if ok { 1 } else { 0 }
+}
+
+priv fn rel_op_of_tag(t: u8) -> RelOp {
+    match RelOp.from_u8_tag(t) {
+        .Some(r) => r,
+        .None => RelOp.Eq,
+    }
+}
+
+priv fn check_u32_limit(n: u64, line: u32, msg: str) -> u32 fails { CompileError } {
+    if n > OPT_MAX_WIDE_VAL {
+        fail CompileError { line, msg: msg.clone() }
+    }
+    n.to_u32()
+}
+
+priv fn builtin_arity_bounds(f: BuiltinFn) -> (u64, u64) {
+    match f {
+        .Atan2 => (2, 2),
+        .Cos | .Sin | .Exp | .Log | .Sqrt | .Int | .Tolower | .Toupper | .System | .Close => (1, 1),
+        .Rand => (0, 0),
+        .Srand | .Length | .Fflush => (0, 1),
+        .Index | .Match => (2, 2),
+        .Split | .Substr => (2, 3),
+        .Sprintf => (1, 65_535),
+        .Sub | .Gsub => (2, 3),
+    }
+}
+
+priv fn special_bit(sv: SpecialVar) -> u16 {
+    1u16 << sv.bytecode_tag()
+}
+
+// ─── Internal IR & Symbol Table ──────────────────────────────────────────────
+
+@derive(Copy, std.Eq)
+priv enum IrKind {
+    Nop,
+    Label,
+    ConstI,
+    ConstF,
+    ConstS,
+    ConstU,
+    MovI,
+    MovF,
+    MovV,
+    I2F,
+    F2I,
+    V2I,
+    V2F,
+    I2V,
+    F2V,
+    ToStr,
+    PinV,
+    AddI,
+    SubI,
+    MulI,
+    DivModF,
+    AddF,
+    SubF,
+    MulF,
+    NegF,
+    PowF,
+    ConcatAppend,
+    ConcatTake,
+    CmpI,
+    CmpF,
+    CmpV,
+    CmpFieldNum,
+    Jmp,
+    JmpTrue,
+    JmpFalse,
+    EnterNumLoop,
+    CallFn,
+    Ret,
+    LdG,
+    StG,
+    LdL,
+    StL,
+    LdSpec,
+    StSpec,
+    LdFldV,
+    LdFldNum,
+    StFld,
+    IncFld,
+    NextRec,
+    NextFile,
+    ExitProg,
+    ArrLd,
+    ArrSt,
+    ArrAdd,
+    ArrIn,
+    ArrDel,
+    ArrDelAll,
+    ArrLen,
+    ForInBeg,
+    ForInNext,
+    ForInEnd,
+    MatchConst,
+    MatchDyn,
+    SubOp,
+    PrintRec,
+    PrintArgs,
+    PrintFmt,
+    Getline,
+    CallBuiltin,
+}
+
+@derive(Copy, std.Eq)
+priv struct IrInst {
+    pub kind: IrKind,
+    pub flags: u8,
+    pub dst: u32,
+    pub a: u32,
+    pub b: u32,
+    pub extra: u32,
+    pub line: u32,
+}
+
+@inline
+priv fn mk_ir(kind: IrKind, flags: u8, dst: u32, a: u32, b: u32, line: u32) -> IrInst {
+    IrInst { kind, flags, dst, a, b, extra: 0u32, line }
+}
+
+@derive(Copy, std.Eq)
+priv struct IrCallArg {
+    pub arg_kind: u8,
+    pub slot: u32,
+    pub snap: u32,
+}
+
+priv struct IrArgList {
+    pub regs: Vec<u32>,
+}
+
+priv struct IrCallMeta {
+    pub fn_idx: u32,
+    pub args: Vec<IrCallArg>,
+    pub has_ret: bool,
+}
+
+@derive(Copy, std.Eq)
+priv struct IrSubMeta {
+    pub pat_is_vreg: bool,
+    pub pat_slot: u32,
+    pub repl_vreg: u32,
+    pub tgt_kind: u32,
+    pub tgt_slot: u32,
+    pub key_vreg: u32,
+    pub arr_kind: u8,
+}
+
+@derive(Copy, std.Eq)
+priv struct IrGetlineMeta {
+    pub mode: GetlineMode,
+    pub tgt_kind: u32,
+    pub tgt_slot: u32,
+    pub key_vreg: u32,
+    pub arr_kind: u8,
+    pub src_vreg: u32,
+}
+
+priv struct IrFunc {
+    pub name: str,
+    pub active: bool,
+    pub n_params: u32,
+    pub local_names: Vec<str>,
+    pub local_map: std.Map<str, u32>,
+    pub local_kinds: Vec<SymKind>,
+    pub n_i: u32,
+    pub n_f: u32,
+    pub n_v: u32,
+    pub n_labels: u32,
+    pub i_is_bool: Vec<bool>,
+    pub f_non_neg_zero: Vec<bool>,
+    pub v_ty: Vec<AwkType>,
+    pub insts: Vec<IrInst>,
+    pub effects: EffectMask,
+    pub max_field: u32,
+    pub writes_specials: u16,
+    pub reads_nr_fnr: bool,
+    pub reads_rec: bool,
+    pub line: u32,
+}
+
+priv fn ir_func_new(name: str, line: u32) -> IrFunc {
+    IrFunc {
+        name: name.clone(),
+        active: false,
+        n_params: 0u32,
+        local_names: [],
+        local_map: std.Map.new<str, u32>(),
+        local_kinds: [],
+        n_i: 0u32,
+        n_f: 0u32,
+        n_v: 0u32,
+        n_labels: 0u32,
+        i_is_bool: [],
+        f_non_neg_zero: [],
+        v_ty: [],
+        insts: [],
+        effects: EffectMask.empty(),
+        max_field: 0u32,
+        writes_specials: 0u16,
+        reads_nr_fnr: false,
+        reads_rec: false,
+        line,
+    }
+}
+
+priv fn fresh_i(mut f: IrFunc, is_bool: bool) -> u32 {
+    let id: u32 = f.n_i
+    f.n_i += 1u32
+    f.i_is_bool.push(is_bool)
+    id
+}
+
+priv fn fresh_f(mut f: IrFunc, non_neg_zero: bool) -> u32 {
+    let id: u32 = f.n_f
+    f.n_f += 1u32
+    f.f_non_neg_zero.push(non_neg_zero)
+    id
+}
+
+priv fn fresh_v(mut f: IrFunc, ty: AwkType) -> u32 {
+    let id: u32 = f.n_v
+    f.n_v += 1u32
+    f.v_ty.push(ty)
+    id
+}
+
+priv fn fresh_label(mut f: IrFunc) -> u32 {
+    let id: u32 = f.n_labels
+    f.n_labels += 1u32
+    id
+}
+
+priv fn ensure_local(mut f: IrFunc, name: str) -> u32 {
+    match f.local_map.lookup_str(name) {
+        .Some(id) => id,
+        .None => {
+            let id: u32 = f.local_names.len().to_u32()
+            f.local_names.push(name.clone())
+            let _ = f.local_map.put(name.clone(), id)
+            f.local_kinds.push(SymKind.Unknown)
+            id
+        },
+    }
+}
+
+priv struct IrNumLoopMeta {
+    pub plan_idx: u32,
+    pub exit_lbl: u32,
+    pub mirror_deopt_ir_idx: Vec<(u32, u32)>,
+}
+
+priv struct OptCtx {
+    pub opts: CompileOpts,
+    pub funcs: Vec<IrFunc>,
+    pub fn_map: std.Map<str, u32>,
+    pub fn_is_rec: Vec<bool>,
+    pub global_names: Vec<str>,
+    pub global_map: std.Map<str, u32>,
+    pub global_kinds: Vec<SymKind>,
+    pub global_ty: Vec<AwkType>,
+    pub cli_vars: Vec<str>,
+    pub global_arr_slot: Vec<u32>,
+    pub global_f_slot: Vec<u32>,
+    pub global_reads: Vec<u32>,
+    pub n_global_arr: u32,
+    pub n_global_f: u32,
+    pub i_consts: Vec<i64>,
+    pub i_map: std.Map<i64, u32> = std.Map.new<i64, u32>(),
+    pub f_consts: Vec<f64>,
+    pub f_map: std.Map<u64, u32> = std.Map.new<u64, u32>(),
+    pub str_blob: std.bytes.Bytes,
+    pub str_spans: Vec<ByteSpan>,
+    pub str_map: std.Map<str, u32>,
+    pub fmt_plans: Vec<FmtPlan>,
+    pub regex_handles: Vec<RegexHandle>,
+    pub arg_lists: Vec<IrArgList>,
+    pub call_metas: Vec<IrCallMeta>,
+    pub sub_metas: Vec<IrSubMeta>,
+    pub getline_metas: Vec<IrGetlineMeta>,
+    pub num_loops: Vec<NumLoopPlan>,
+    pub num_loop_metas: Vec<IrNumLoopMeta>,
+    pub range_count: u32,
+    pub range_state_globals: Vec<u32>,
+    pub main_exact_stmt: Option<StmtId>,
+    pub main_exact_is_default: bool,
+    pub main_exact_used: bool,
+    pub main_has_action: bool,
+    pub main_has_range: bool,
+    pub sym_local_off: Vec<u64>,
+    pub sym_may_be_arr: Vec<bool>,
+}
+
+priv fn OptCtx.new(opts: CompileOpts) -> OptCtx {
+    let funcs: Vec<IrFunc> = [
+        ir_func_new("__begin", 0u32),
+        ir_func_new("__main", 0u32),
+        ir_func_new("__main_exact", 0u32),
+        ir_func_new("__end", 0u32),
+    ]
+    let str_map: std.Map<str, u32> = std.Map.new<str, u32>()
+    let _ = str_map.put("", 0u32)
+    let cli_vars: Vec<str> = []
+    for i in 0..opts.cli_vars.len() {
+        cli_vars.push(opts.cli_vars[i].clone())
+    }
+    OptCtx {
+        opts: CompileOpts { safe_mode: opts.safe_mode, posix_mode: opts.posix_mode, enc: opts.enc, cli_vars: [] },
+        funcs: move funcs,
+        fn_map: std.Map.new<str, u32>(),
+        fn_is_rec: [],
+        global_names: [],
+        global_map: std.Map.new<str, u32>(),
+        global_kinds: [],
+        global_ty: [],
+        cli_vars: move cli_vars,
+        global_arr_slot: [],
+        global_f_slot: [],
+        global_reads: [],
+        n_global_arr: 0u32,
+        n_global_f: 0u32,
+        i_consts: [],
+        i_map: std.Map.new<i64, u32>(),
+        f_consts: [],
+        f_map: std.Map.new<u64, u32>(),
+        str_blob: std.bytes.Bytes.new(),
+        str_spans: [ByteSpan { off: 0u32, len: 0u32 }],
+        str_map: move str_map,
+        fmt_plans: [],
+        regex_handles: [],
+        arg_lists: [],
+        call_metas: [],
+        sub_metas: [],
+        getline_metas: [],
+        num_loops: [],
+        num_loop_metas: [],
+        range_count: 0u32,
+        range_state_globals: [],
+        main_exact_stmt: .None,
+        main_exact_is_default: false,
+        main_exact_used: false,
+        main_has_action: false,
+        main_has_range: false,
+        sym_local_off: [],
+        sym_may_be_arr: [],
+    }
+}
+
+priv fn add_i_const(mut ctx: OptCtx, val: i64, line: u32) -> u32 fails { CompileError } {
+    if ctx.i_map.get_cloned(val) is .Some(idx) {
+        return idx
+    }
+    let idx: u32 = check_u32_limit(ctx.i_consts.len(), line, "integer constant pool limit exceeded")?
+    ctx.i_consts.push(val)
+    ctx.i_map.insert(val, idx)
+    idx
+}
+
+priv fn add_f_const(mut ctx: OptCtx, val: f64, line: u32) -> u32 fails { CompileError } {
+    let bits: u64 = val.to_bits()
+    if ctx.f_map.get_cloned(bits) is .Some(idx) {
+        return idx
+    }
+    let idx: u32 = check_u32_limit(ctx.f_consts.len(), line, "float constant pool limit exceeded")?
+    ctx.f_consts.push(val)
+    ctx.f_map.insert(bits, idx)
+    idx
+}
+
+priv fn OptCtx.push_str_const(mut ctx: OptCtx, bytes: [u8], line: u32) -> u32 fails { CompileError } {
+    let off: u64 = ctx.str_blob.len()
+    if bytes.len > 0x7fff_fffeu64 || off > 0x7fff_fffeu64 - bytes.len || ctx.str_spans.len() >= 0x7fff_fffeu64 {
+        fail CompileError { line, msg: "constant string table limit exceeded" }
+    }
+    ctx.str_blob.push_bytes(bytes)
+    let idx: u32 = ctx.str_spans.len().to_u32()
+    ctx.str_spans.push(ByteSpan { off: off.to_u32(), len: bytes.len.to_u32() })
+    idx
+}
+
+priv fn add_str_const(mut ctx: OptCtx, bytes: [u8], line: u32) -> u32 fails { CompileError } {
+    if bytes.len == 0 { return 0u32 }
+    if (try std.bytes.to_str(bytes)) is .Ok(s) {
+        if ctx.str_map.lookup_str(s) is .Some(idx) { return idx }
+        let idx: u32 = ctx.push_str_const(bytes, line)?
+        ctx.str_map.insert(s.clone(), idx)
+        return idx
+    }
+    for i in 1..ctx.str_spans.len() {
+        let sp: ByteSpan = ctx.str_spans[i]
+        let lo: u64 = sp.off.to_u64()
+        if std.bytes.eq(ctx.str_blob.view_range(lo, lo + sp.len.to_u64()), bytes) { return i.to_u32() }
+    }
+    ctx.push_str_const(bytes, line)?
+}
+
+priv fn add_regex(mut ctx: OptCtx, mut re_cache: RegexCache, pat: [u8], line: u32) -> u32 fails { CompileError } {
+    let handle: RegexHandle = try {
+        re_cache.get_or_compile(pat, ctx.opts.enc, ctx.opts.posix_mode, false)?
+    } catch {
+        RegexError.Invalid { msg } => fail CompileError { line, msg },
+        RegexError.TooDeep => fail CompileError { line, msg: "regular expression too deeply nested" },
+        RegexError.BudgetExceeded => fail CompileError { line, msg: "regular expression cache budget exceeded" },
+    }
+    re_cache.pin(handle)
+    for i in 0..ctx.regex_handles.len() {
+        if ctx.regex_handles[i] == handle {
+            return i.to_u32()
+        }
+    }
+    let idx: u32 = check_u32_limit(ctx.regex_handles.len(), line, "regex table limit exceeded")?
+    ctx.regex_handles.push(handle)
+    idx
+}
+
+priv fn ensure_global(mut ctx: OptCtx, name: str, line: u32) -> u32 fails { CompileError } {
+    match ctx.global_map.lookup_str(name) {
+        .Some(id) => id,
+        .None => {
+            if ctx.fn_map.contains_str(name) {
+                fail CompileError { line, msg: "cannot use function name as variable" }
+            }
+            let id: u32 = check_u32_limit(ctx.global_names.len(), line, "global variable limit exceeded")?
+            ctx.global_names.push(name.clone())
+            let _ = ctx.global_map.put(name.clone(), id)
+            ctx.global_kinds.push(SymKind.Unknown)
+            ctx.global_ty.push(AwkType { bits: AWK_TY_UNINIT })
+            ctx.global_arr_slot.push(OPT_U32_SENTINEL)
+            ctx.global_f_slot.push(OPT_U32_SENTINEL)
+            ctx.global_reads.push(0u32)
+            id
+        },
+    }
+}
+
+priv fn alloc_internal_global(mut ctx: OptCtx, prefix: str, idx: u32, line: u32) -> u32 fails { CompileError } {
+    let id: u32 = check_u32_limit(ctx.global_names.len(), line, "global variable limit exceeded")?
+    let name: str = "$prefix$idx"
+    ctx.global_names.push(name)
+    ctx.global_kinds.push(SymKind.Scalar)
+    ctx.global_ty.push(AwkType { bits: AWK_TY_INT })
+    ctx.global_arr_slot.push(OPT_U32_SENTINEL)
+    ctx.global_f_slot.push(OPT_U32_SENTINEL)
+    ctx.global_reads.push(0u32)
+    id
+}
+
+priv fn push_arg_list(mut ctx: OptCtx, move regs: Vec<u32>, line: u32) -> u32 fails { CompileError } {
+    let idx: u32 = check_u32_limit(ctx.arg_lists.len(), line, "argument list limit exceeded")?
+    ctx.arg_lists.push(IrArgList { regs: move regs })
+    idx
+}
+
+priv fn push_call_meta(mut ctx: OptCtx, fn_idx: u32, move args: Vec<IrCallArg>, has_ret: bool, line: u32) -> u32 fails { CompileError } {
+    let idx: u32 = check_u32_limit(ctx.call_metas.len(), line, "call site limit exceeded")?
+    ctx.call_metas.push(IrCallMeta { fn_idx, args: move args, has_ret })
+    idx
+}
+
+priv fn push_sub_meta(mut ctx: OptCtx, m: IrSubMeta, line: u32) -> u32 fails { CompileError } {
+    let idx: u32 = check_u32_limit(ctx.sub_metas.len(), line, "sub metadata limit exceeded")?
+    ctx.sub_metas.push(m)
+    idx
+}
+
+priv fn push_getline_meta(mut ctx: OptCtx, m: IrGetlineMeta, line: u32) -> u32 fails { CompileError } {
+    let idx: u32 = check_u32_limit(ctx.getline_metas.len(), line, "getline metadata limit exceeded")?
+    ctx.getline_metas.push(m)
+    idx
+}
+
+priv fn try_compile_fmt(mut ctx: OptCtx, raw: [u8]) -> Option<u32> {
+    let plan: FmtPlan = try {
+        fmt_compile(raw)?
+    } catch {
+        RuntimeError { .. } => return .None,
+    }
+    if ctx.fmt_plans.len() >= OPT_MAX_WIDE_VAL {
+        return .None
+    }
+    let idx: u32 = ctx.fmt_plans.len().to_u32()
+    ctx.fmt_plans.push(move plan);
+    .Some(idx)
+}
+
+/// Compiles and optimizes `ast` into a `CompiledProg`.
+pub fn compile_and_optimize(
+    move ast: ProgramAst,
+    mut re_cache: RegexCache,
+    opts: CompileOpts,
+) -> CompiledProg fails { CompileError } {
+    let ctx: OptCtx = OptCtx.new(opts)
+
+    // Pass 1: Iterative AST -> IR lowering (plus any single-rule FN_MAIN_EXACT candidate).
+    pass1_lower(ast, mut ctx, mut re_cache)?
+    pass1_lower_main_exact(ast, mut ctx, mut re_cache)?
+    // Pass 2: Transitive call-graph SymKind + provenance (before inlining).
+    pass2_callgraph_and_kinds(mut ctx)?
+    // Pass 2b: Materialize evaluation-order snapshots for proven scalar bare call args.
+    pass2b_snapshot_scalar_args(mut ctx)
+    // Pass 3: Small-function inlining.
+    pass3_inline(mut ctx)?
+    // Record-local promotion for FN_MAIN and FN_MAIN_EXACT write-before-read temp globals.
+    if ctx.funcs[FN_MAIN.to_u64()].active {
+        promote_record_locals_func(mut ctx, FN_MAIN.to_u64(), FN_MAIN_EXACT.to_u64())
+    }
+    if ctx.funcs[FN_MAIN_EXACT.to_u64()].active {
+        promote_record_locals_func(mut ctx, FN_MAIN_EXACT.to_u64(), FN_MAIN.to_u64())
+    }
+    // Pass 4: Const fold / algebraic norm / copy-prop / CSE / DCE.
+    pass4_fold_cse_dce(mut ctx)?
+    // Pass 5: Whole-program AwkType + EffectMask + field demand.
+    pass5_types_and_demand(mut ctx)
+    // Pass 6: Pure-only LICM.
+    pass6_licm(mut ctx)
+    // Pass 7: Sound prefilter (`may_skip` vs `guard_equivalent`).
+    let (may_skip, guard_eq) = pass7_prefilter(ast, mut ctx)
+    // Pass 8: Last-use string ownership, whole-program-dead sprintf fusion, PinV, NumLoopPlan.
+    pass8_all(mut ctx)?
+    // Pass 8d: Unbox proven-numeric scalar globals into `g_f` (`BANK_F`).
+    pass8d_unbox_globals(mut ctx)?
+    // Pass 9: `-safe` verifier + regalloc + 68-op 8 B Instr emission.
+    pass9_verify_safe(ctx)?
+
+    let prog: CompiledProg = CompiledProg.new()
+    let max_i: u32 = 0u32
+    let max_f: u32 = 0u32
+    let max_v: u32 = 0u32
+
+    if ctx.funcs[FN_BEGIN.to_u64()].active {
+        let (ep, xp, ni, nf, nv) = pass9_emit_func(mut ctx, mut prog, FN_BEGIN.to_u64())?
+        if ni > max_i { max_i = ni }; if nf > max_f { max_f = nf }; if nv > max_v { max_v = nv }
+        prog.begin_rule = .Some(RuleEntry { entry_pc: ep, end_pc: xp, has_action: true, is_range: false })
+    }
+    if ctx.funcs[FN_MAIN.to_u64()].active {
+        let (ep, xp, ni, nf, nv) = pass9_emit_func(mut ctx, mut prog, FN_MAIN.to_u64())?
+        if ni > max_i { max_i = ni }; if nf > max_f { max_f = nf }; if nv > max_v { max_v = nv }
+        prog.main_rule = .Some(RuleEntry { entry_pc: ep, end_pc: xp, has_action: ctx.main_has_action, is_range: ctx.main_has_range })
+    }
+    if ctx.funcs[FN_MAIN_EXACT.to_u64()].active && ctx.main_exact_used {
+        let (ep, xp, ni, nf, nv) = pass9_emit_func(mut ctx, mut prog, FN_MAIN_EXACT.to_u64())?
+        if ni > max_i { max_i = ni }; if nf > max_f { max_f = nf }; if nv > max_v { max_v = nv }
+        prog.main_exact_rule = .Some(RuleEntry { entry_pc: ep, end_pc: xp, has_action: true, is_range: false })
+    }
+    if ctx.funcs[FN_END.to_u64()].active {
+        let (ep, xp, ni, nf, nv) = pass9_emit_func(mut ctx, mut prog, FN_END.to_u64())?
+        if ni > max_i { max_i = ni }; if nf > max_f { max_f = nf }; if nv > max_v { max_v = nv }
+        prog.end_rule = .Some(RuleEntry { entry_pc: ep, end_pc: xp, has_action: true, is_range: false })
+    }
+    for fi in FN_USER_BASE.to_u64()..ctx.funcs.len() {
+        let (ep, xp, ni, nf, nv) = pass9_emit_func(mut ctx, mut prog, fi)?
+        let fm: FnMeta = FnMeta {
+            name: ctx.funcs[fi].name.clone(),
+            entry_pc: ep,
+            end_pc: xp,
+            n_i: ni,
+            n_f: nf,
+            n_v: nv,
+            n_params: ctx.funcs[fi].n_params,
+            n_local_slots: ctx.funcs[fi].local_names.len().to_u32(),
+            effects: ctx.funcs[fi].effects,
+        }
+        prog.funcs.push(move fm)
+    }
+
+    prog.main_n_i = max_i
+    prog.main_n_f = max_f
+    prog.main_n_v = max_v
+    prog.n_global_i = 0u32
+    prog.n_global_f = ctx.n_global_f
+    prog.n_global_v = ctx.global_names.len().to_u32()
+    prog.n_global_arr = ctx.n_global_arr
+    prog.global_names = move ctx.global_names
+    prog.global_arr_slot = move ctx.global_arr_slot
+    prog.global_f_slot = move ctx.global_f_slot
+    prog.fmt_plans = move ctx.fmt_plans
+    prog.regex_handles = move ctx.regex_handles
+    prog.num_loops = move ctx.num_loops
+    prog.may_skip = move may_skip
+    prog.guard_equivalent = guard_eq
+
+    let main_fi: u64 = FN_MAIN.to_u64()
+    let end_fi: u64 = FN_END.to_u64()
+    prog.needs_nr_fnr = ctx.funcs[main_fi].reads_nr_fnr || ctx.funcs[end_fi].reads_nr_fnr
+    prog.end_reads_rec = ctx.funcs[end_fi].reads_rec
+    prog.main_effects = ctx.funcs[main_fi].effects
+    prog.main_writes_specials = ctx.funcs[main_fi].writes_specials
+    prog.main_max_field = ctx.funcs[main_fi].max_field
+
+    let ld_spec_op: u8 = Op.LdSpec.bytecode_tag()
+    let subsep_tag: u16 = SpecialVar.Subsep.bytecode_tag().to_u16()
+    for ci in 0..prog.code.len() {
+        let cins: Instr = prog.code[ci]
+        if cins.op == ld_spec_op && cins.a == subsep_tag {
+            prog.default_subsep_const = intern_prog_s(mut prog, "\x1c")?
+            break
+        }
+    }
+    re_cache.const_count = re_cache.entries.len()
+    prog
+}

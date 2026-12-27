@@ -1,0 +1,381 @@
+/// Flat tag-first enum comparison and shape-merging helpers for `std/meta/derive.blood`.
+namespace std;
+
+/// The two answers a flat tag-first comparison gives when the variants differ.
+@derive(Copy)
+pub enum std.meta.TagAnswer {
+    Eq,
+    Ord { ordering: std.meta.Def },
+}
+
+/// Below `pat_or`'s 1024-row cap, and bounds grouping work under `@budget(max_steps: 500000)`.
+/// The open-addressed group index holds at most `TAG_GROUP_SCAN_CAP` distinct shapes in
+/// `TAG_GROUP_TABLE_LEN` slots (load factor <= 0.5) so probing stays `O(1)` on average.
+priv const TAG_OR_GROUP_CAP: u64 = 512
+priv const TAG_GROUP_SCAN_CAP: u64 = 64
+priv const TAG_GROUP_TABLE_LEN: u64 = 128
+priv const TAG_GROUP_TABLE_MASK: u64 = 127
+priv const TAG_EQ_STEP_BUDGET: u64 = 1024
+priv const TAG_TY_DEPTH_CAP: u64 = 8
+priv const TAG_TY_CACHE_CAP: u64 = 4096
+
+/// The narrowest unsigned scalar holding `0..variants` (matches `enum_tag_scalar` in codegen):
+/// keeps `enum_tag` as an identity over the raw tag instead of widening to `u64`, so LLVM sees
+/// `left == right` directly on the enum tag without a lookup table and drops redundant inner checks.
+priv fn enum_tag_ty(mut b: std.meta.Builder, variants: u64) -> std.meta.Ty {
+    let kind: std.meta.Scalar = if variants <= 256 {
+        std.meta.Scalar.U8
+    } else if variants <= 65536 {
+        std.meta.Scalar.U16
+    } else if variants <= 4294967296 {
+        std.meta.Scalar.U32
+    } else {
+        std.meta.Scalar.U64
+    }
+    std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind })
+}
+
+/// One variant position as an untyped integer (checked against [[enum_tag_ty]]), one `match` arm
+/// per variant: `O(1)` at run time and `O(N)` arms to lower, where the pair match grew a pair per
+/// two variants (`O(N²)`, which stalled a 64-variant enum).
+priv fn enum_tag(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    variants: std.Vec<std.meta.Variant>,
+    value: std.meta.Expr,
+) -> std.meta.Expr {
+    let arms: std.Vec<std.meta.MatchArm> = std.Vec.new()
+    for i in 0..variants.len() {
+        let v: std.meta.Variant = variants[i]
+        let pat: std.meta.Pat = std.meta.push_pat(
+            mut b,
+            std.meta.PatNode.Variant { ty: s.target, variant: v.name.clone(), fields: std.Vec.new<std.meta.PatField>() },
+        )
+        let tag: std.meta.Expr = std.meta.uint_lit(mut b, i)
+        arms.push(std.meta.arm(mut b, pat, tag))
+    }
+    quote { match $value { ..$arms } }
+}
+
+priv fn equal_answer(mut b: std.meta.Builder, answer: std.meta.TagAnswer) -> std.meta.Expr {
+    match answer {
+        std.meta.TagAnswer.Eq => quote { true },
+        std.meta.TagAnswer.Ord { ordering } => quote { $ordering.Equal {} },
+    }
+}
+
+/// Whether `t` and its nested type arguments contain only value types that `schema_ty` interns
+/// canonically in one sealed `Schema` (excluding `Other`, which collapses distinct unsupported
+/// types onto one `Ty.id`, as well as borrowed, closure, text, out-of-bounds, and deeper types).
+/// `cache` records `0` = unknown, `1` = mergeable, `2` = rejected at root; every visit spends one
+/// unit of `budget` so grouping stays strictly bounded under `@budget`.
+priv fn ty_mergeable(
+    s: std.meta.Schema,
+    t: std.meta.Ty,
+    mut cache: buf<u8>,
+    mut budget: u64,
+    depth: u64,
+) -> bool {
+    if budget == 0 { return false }
+    budget = budget - 1
+    let cached: bool = t.id < cache.len()
+    if cached {
+        let mark: u8 = cache.get(t.id)
+        if mark != 0u8 { return mark == 1u8 }
+    }
+    if depth >= TAG_TY_DEPTH_CAP || t.id >= s.types.len() { return false }
+    let ok: bool = match s.types[t.id] {
+        .Unit | .Bool | .Str | .SelfType | .Scalar { .. } | .Param { .. } | .Simd { .. } => true,
+        .Named { args, .. } => tys_mergeable(s, args, mut cache, mut budget, depth + 1),
+        .Tuple(items) => tys_mergeable(s, items, mut cache, mut budget, depth + 1),
+        .Array { elem, .. } => ty_mergeable(s, elem, mut cache, mut budget, depth + 1),
+        .Slice(elem) => ty_mergeable(s, elem, mut cache, mut budget, depth + 1),
+        .Buf(elem) => ty_mergeable(s, elem, mut cache, mut budget, depth + 1),
+        _ => false,
+    }
+    if cached {
+        if ok {
+            cache.set(t.id, 1u8)
+        } else if depth == 0 && budget > 0 {
+            cache.set(t.id, 2u8)
+        }
+    }
+    ok
+}
+
+priv fn tys_mergeable(
+    s: std.meta.Schema,
+    xs: std.Vec<std.meta.Ty>,
+    mut cache: buf<u8>,
+    mut budget: u64,
+    depth: u64,
+) -> bool {
+    for i in 0..xs.len() {
+        if !ty_mergeable(s, xs[i], mut cache, mut budget, depth) { return false }
+    }
+    true
+}
+
+/// If every participating field is unrefined and has a mergeable type, returns a 64-bit hash of
+/// the variant's arity and ordered interned `Ty.id`s; otherwise returns `None`.
+@overflow(wrap)
+priv fn variant_shape_hash(
+    s: std.meta.Schema,
+    fields: std.Vec<std.meta.Field>,
+    mut cache: buf<u8>,
+    mut budget: u64,
+) -> std.Option<u64> {
+    let h: u64 = (std.hash.FNV_BASIS ^ fields.len()) * std.hash.FNV_PRIME
+    for i in 0..fields.len() {
+        let f: std.meta.Field = fields[i]
+        if f.refined is .Some { return .None }
+        if !ty_mergeable(s, f.ty, mut cache, mut budget, 0) { return .None }
+        h = (h ^ f.ty.id) * std.hash.FNV_PRIME
+    }
+    .Some { value: h ^ (h >> 32) }
+}
+
+/// Whether two already-mergeable variants share identical ordered interned `Ty.id`s.
+/// `schema_push_ty` interns every node accepted by [[ty_mergeable]] injectively within a sealed
+/// `Schema`, so comparing `id`s is `O(1)` per field with no recursive `TyNode` cloning.
+priv fn variant_shape_eq(
+    a: std.Vec<std.meta.Field>,
+    b: std.Vec<std.meta.Field>,
+    mut budget: u64,
+) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if budget == 0 { return false }
+        budget = budget - 1
+        if a[i].ty.id != b[i].ty.id { return false }
+    }
+    true
+}
+
+/// Binds each variant in `group` to the representative variant's `side + field.name` locals so
+/// singletons preserve `l_<field>` / `r_<field>` names and multi-variant groups share one `Or` arm.
+/// Positional variants keep `_` in skipped `()` slots so their patterns preserve full tuple arity.
+priv fn variant_group_pat(
+    mut b: std.meta.Builder,
+    ty: std.meta.Def,
+    variants: std.Vec<std.meta.Variant>,
+    fields_by_variant: std.Vec<std.Vec<std.meta.Field>>,
+    group: std.Vec<u64>,
+    side: str,
+) -> std.meta.Pat {
+    let rep: std.Vec<std.meta.Field> = fields_by_variant[group[0]]
+    let alts: std.Vec<std.meta.Pat> = std.Vec.new()
+    for gi in 0..group.len() {
+        let vi: u64 = group[gi]
+        let all: std.Vec<std.meta.Field> = variants[vi].fields
+        let vfields: std.Vec<std.meta.Field> = fields_by_variant[vi]
+        let pfields: std.Vec<std.meta.PatField> = std.Vec.new()
+        if vfields.len() < all.len() && std.meta.is_positional(all.view_of()) {
+            let ki: u64 = 0
+            for ai in 0..all.len() {
+                let fname: str = all[ai].name
+                let pat: std.meta.Pat = if ki < vfields.len() && vfields[ki].name == fname {
+                    let bind: std.meta.Pat = std.meta.bind_pat(mut b, side.concat(rep[ki].name))
+                    ki = ki + 1
+                    bind
+                } else {
+                    std.meta.wild_pat(mut b)
+                }
+                pfields.push(std.meta.PatField { name: fname.clone(), pat })
+            }
+        } else {
+            for fi in 0..vfields.len() {
+                let bind: std.meta.Pat = std.meta.bind_pat(mut b, side.concat(rep[fi].name))
+                pfields.push(std.meta.PatField { name: vfields[fi].name.clone(), pat: bind })
+            }
+        }
+        alts.push(std.meta.push_pat(
+            mut b,
+            std.meta.PatNode.Variant { ty, variant: variants[vi].name.clone(), fields: pfields },
+        ))
+    }
+    if alts.len() == 1 {
+        alts[0]
+    } else {
+        std.meta.push_pat(mut b, std.meta.PatNode.Or { alts })
+    }
+}
+
+/// The payload comparison after `left == right`: unit variants (and variants holding only `()`
+/// fields) collapse into a single trailing `_` arm with no inner `match` on `b`, and unrefined
+/// payload variants sharing identical ordered field types merge into one `or`-pattern arm so LLVM
+/// stays on flat branches instead of an N-way indirect jump table.
+priv fn tagged_variants(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    z: std.meta.Zipper,
+    variants: std.Vec<std.meta.Variant>,
+    fields_by_variant: std.Vec<std.Vec<std.meta.Field>>,
+    answer: std.meta.TagAnswer,
+    mask: buf<u8>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let nv: u64 = variants.len()
+    let can_group: bool = nv > 1
+        && std.meta.is_read(z.sig.params[0].convention)
+        && std.meta.is_read(z.sig.params[1].convention)
+    let cache: buf<u8> = if can_group && s.types.len() <= TAG_TY_CACHE_CAP {
+        std.buf.filled<u8>(s.types.len(), 0u8)
+    } else {
+        std.buf.new<u8>()
+    }
+    let ht_hash: buf<u64> = if can_group {
+        std.buf.filled<u64>(TAG_GROUP_TABLE_LEN, 0u64)
+    } else {
+        std.buf.new<u64>()
+    }
+    let ht_group: buf<u64> = if can_group {
+        std.buf.filled<u64>(TAG_GROUP_TABLE_LEN, nv)
+    } else {
+        std.buf.new<u64>()
+    }
+    let indexed: u64 = 0
+    let eq_budget: u64 = TAG_EQ_STEP_BUDGET
+    let groups: std.Vec<std.Vec<u64>> = std.Vec.new()
+    let has_unit: bool = false
+    for i in 0..nv {
+        let keep: std.Vec<std.meta.Field> = fields_by_variant[i]
+        if keep.len() == 0 {
+            has_unit = true
+        } else {
+            let merged: bool = false
+            let shape_h: u64 = 0
+            let target_slot: u64 = TAG_GROUP_TABLE_LEN
+            if can_group && eq_budget > 0 {
+                if variant_shape_hash(s, keep, mut cache, mut eq_budget) is .Some(h) {
+                    shape_h = h
+                    let slot: u64 = h & TAG_GROUP_TABLE_MASK
+                    while eq_budget > 0 {
+                        eq_budget = eq_budget - 1
+                        let g: u64 = ht_group.get(slot)
+                        if g == nv {
+                            if indexed < TAG_GROUP_SCAN_CAP { target_slot = slot }
+                            break
+                        }
+                        if ht_hash.get(slot) == h
+                            && variant_shape_eq(fields_by_variant[groups[g][0]], keep, mut eq_budget)
+                        {
+                            if groups[g].len() < TAG_OR_GROUP_CAP {
+                                groups[g].push(i)
+                                merged = true
+                            } else {
+                                target_slot = slot
+                            }
+                            break
+                        }
+                        slot = (slot + 1) & TAG_GROUP_TABLE_MASK
+                    }
+                }
+            }
+            if !merged {
+                if target_slot < TAG_GROUP_TABLE_LEN {
+                    if ht_group.get(target_slot) == nv { indexed = indexed + 1 }
+                    ht_hash.set(target_slot, shape_h)
+                    ht_group.set(target_slot, groups.len())
+                }
+                groups.push([i])
+            }
+        }
+    }
+    let outer: std.Vec<std.meta.MatchArm> = std.Vec.new()
+    for g in 0..groups.len() {
+        let group: std.Vec<u64> = groups[g]
+        let rep: std.Vec<std.meta.Field> = fields_by_variant[group[0]]
+        let left: std.Vec<std.meta.Operand> = std.meta.local_ops("l_", rep)
+        let right: std.Vec<std.meta.Operand> = std.meta.local_ops("r_", rep)
+        let body: std.meta.Expr = match answer {
+            std.meta.TagAnswer.Eq => eq_fields(mut b, s, z.sig, rep, left, right, mask)?,
+            std.meta.TagAnswer.Ord { ordering } => ord_fields(mut b, s, ordering, z.sig, rep, left, right, mask)?,
+        }
+        let ipat: std.meta.Pat = variant_group_pat(mut b, s.target, variants, fields_by_variant, group, "r_")
+        let other: std.meta.Expr = std.meta.param(mut b, 1)
+        let inner_m: std.meta.Expr = if group.len() < nv {
+            let miss: std.meta.Expr = match answer {
+                std.meta.TagAnswer.Eq => quote { false },
+                std.meta.TagAnswer.Ord { ordering } => quote { $ordering.Equal {} },
+            }
+            quote { match $other { $ipat => $body, _ => $miss } }
+        } else {
+            quote { match $other { $ipat => $body } }
+        }
+        let opat: std.meta.Pat = variant_group_pat(mut b, s.target, variants, fields_by_variant, group, "l_")
+        outer.push(std.meta.arm(mut b, opat, inner_m))
+    }
+    if has_unit {
+        let wild: std.meta.Pat = std.meta.wild_pat(mut b)
+        let eq_val: std.meta.Expr = equal_answer(mut b, answer)
+        outer.push(std.meta.arm(mut b, wild, eq_val))
+    }
+    let self_expr: std.meta.Expr = std.meta.param(mut b, 0)
+    quote { match $self_expr { ..$outer } }
+}
+
+/// A flat Eq or Ord compares variant tags first, and payloads only when the tags agree.
+/// Each match stays O(N) to build and O(1) to dispatch.
+priv fn zip_tag_match(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    z: std.meta.Zipper,
+    variants: std.Vec<std.meta.Variant>,
+    answer: std.meta.TagAnswer,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let nv: u64 = variants.len()
+    let mask: buf<u8> = impl_mask_for(s)
+    let fields_by_variant: std.Vec<std.Vec<std.meta.Field>> = std.Vec.new()
+    let allow_array: bool = answer is std.meta.TagAnswer.Ord && ord_sig_read_only(z.sig)
+    let has_payload: bool = false
+    for i in 0..nv {
+        let keep: std.Vec<std.meta.Field> = std.Vec.new()
+        for fi in 0..variants[i].fields.len() {
+            let f: std.meta.Field = variants[i].fields[fi]
+            let keeps: bool = if allow_array {
+                array_field_takes_part_in(s, mask, f, true)?
+            } else {
+                field_takes_part_in(s, mask, f)?
+            }
+            if keeps {
+                keep.push(f.clone())
+            }
+        }
+        if keep.len() != 0 { has_payload = true }
+        fields_by_variant.push(keep)
+    }
+    if !has_payload && nv <= 1 { return equal_answer(mut b, answer) }
+    let same: std.meta.Expr = if has_payload {
+        tagged_variants(mut b, s, z, variants, fields_by_variant, answer, mask)?
+    } else {
+        equal_answer(mut b, answer)
+    }
+    if nv == 1 { return same }
+    let tag_ty: std.meta.Ty = enum_tag_ty(mut b, nv)
+    let self_expr: std.meta.Expr = std.meta.param(mut b, 0)
+    let tag_l: std.meta.Expr = enum_tag(mut b, s, variants, self_expr)
+    let other: std.meta.Expr = std.meta.param(mut b, 1)
+    let tag_r: std.meta.Expr = enum_tag(mut b, s, variants, other)
+    match answer {
+        std.meta.TagAnswer.Eq => if has_payload {
+            quote {
+                let left: $(tag_ty) = $tag_l;
+                let right: $(tag_ty) = $tag_r;
+                if left != right { false } else { $same }
+            }
+        } else {
+            quote {
+                let left: $(tag_ty) = $tag_l;
+                let right: $(tag_ty) = $tag_r;
+                left == right
+            }
+        },
+        std.meta.TagAnswer.Ord { ordering } => quote {
+            let left: $(tag_ty) = $tag_l;
+            let right: $(tag_ty) = $tag_r;
+            if left != right {
+                if left < right { $ordering.Less {} } else { $ordering.Greater {} }
+            } else { $same }
+        },
+    }
+}

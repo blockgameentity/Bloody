@@ -1,0 +1,932 @@
+/// Strict Valgrind Memcheck log parser and per-suite known-issue baseline verifier for
+/// `tools/ctgrind`.
+///
+/// Only strictly anchored `==<pid>== ERROR SUMMARY:` lines are accepted, suppressions must be
+/// `0 from 0`, and tracked `--include-known-leaks` suites reject any error headline, source frame,
+/// or error/context count outside their documented baseline. Formatted summaries are rendered
+/// strictly from validated integers so raw Valgrind output never flows into workflow annotations
+/// or Markdown tables.
+namespace ctgrind;
+
+priv const VG_COND_JUMP: str = "Conditional jump or move depends on uninitialised value(s)"
+priv const VG_USE_UNINIT8: str = "Use of uninitialised value of size 8"
+priv const VG_ORIGIN_PREFIX: str = " Uninitialised value was created by "
+
+@derive(Copy, Eq)
+priv struct VgSummary {
+    priv errors: u64,
+    priv contexts: u64,
+    priv supp_errors: u64,
+    priv supp_contexts: u64,
+}
+
+priv enum VgSummaryParse {
+    Ok { summary: VgSummary },
+    Err { msg: str },
+}
+
+@derive(Copy, Eq)
+priv enum KnownStatus {
+    Known,
+    Resolved,
+    Failed,
+}
+
+@derive(Copy, Eq)
+priv enum KnownSuiteId {
+    TlsEcMul,
+    TlsEcdsaSign,
+    TlsRsaPss,
+    TlsRecordOpen,
+}
+
+priv struct KnownLeakSpec {
+    priv id: KnownSuiteId,
+    priv name: str,
+    priv arg: str,
+    priv marker: str,
+    priv max_errors: u64,
+    priv max_contexts: u64,
+    priv location: str,
+    priv root_cause: str,
+}
+
+priv struct KnownLeakResult {
+    priv name: str,
+    priv status: KnownStatus,
+    priv summary_line: str,
+    priv detail: str,
+    priv location: str,
+    priv root_cause: str,
+    priv log_path: str,
+}
+
+/// Tracked pre-existing `pkg/tls` paths that cannot yet pass strictly 0-error Valgrind without
+/// production declassification hooks or constant-time fixes. Run only when `--include-known-leaks`
+/// is passed; crashes, assertion failures, missing stdout markers, unexpected error kinds,
+/// unexpected stack frames, suppressions, or count increases still fail the run.
+priv const KNOWN_LEAKS: [KnownLeakSpec; 4] = [
+    KnownLeakSpec {
+        id: .TlsEcMul,
+        name: "tls-ec-mul",
+        arg: "--known-tls-ec-mul",
+        marker: "ctgrind: known tls-ec-mul done",
+        max_errors: 3,
+        max_contexts: 3,
+        location: "pkg/tls/ecdsa.blood (ec_scalar_accepted in p256.blood ec_p256_mul/ec_p256_mul_gen and ecdsa.blood ec_p384_mul)",
+        root_cause: "ec_scalar_accepted requires check on 1 <= d < n lacks declassification hook; 0 errors inside ec_point_mul/ec_mod_inv_scratch",
+    },
+    KnownLeakSpec {
+        id: .TlsEcdsaSign,
+        name: "tls-ecdsa-sign",
+        arg: "--known-tls-ecdsa-sign",
+        marker: "ctgrind: known tls-ecdsa-sign done",
+        max_errors: 16,
+        max_contexts: 16,
+        location: "pkg/tls/ecdsa.blood, pkg/tls/sign.blood (SignNonce, ecdsa_*_sign_inner, sign_der_integer)",
+        root_cause: "scalar/nonce range checks, RFC 6979 r/s==0 retry, and public DER (r,s) serialization lack declassification hooks; 0 errors in ladder/inversion",
+    },
+    KnownLeakSpec {
+        id: .TlsRsaPss,
+        name: "tls-rsa-pss",
+        arg: "--known-tls-rsa-pss",
+        marker: "ctgrind: known tls-rsa-pss done",
+        max_errors: 56,
+        max_contexts: 46,
+        location: "pkg/tls/rsa_sign.blood (rsa_private_validate incl. inlined rsa_ct_is_zero, rsa_pss_sign_secret, rsa_crt_sign n0inv); mont.blood (mont_n0inv); rsa.blood (rsa_below)",
+        root_cause: "load-time rsa_private_validate and mont_n0inv requires, plus sign-time n0inv check and Bellcore fault check; 0 errors in rsa_ct_probable_prime, rsa_ct_exp_mod, rsa_ct_mod_bits, or CRT blinding",
+    },
+    KnownLeakSpec {
+        id: .TlsRecordOpen,
+        name: "tls-record-open",
+        arg: "--known-tls-record-open",
+        marker: "ctgrind: known tls-record-open done",
+        max_errors: 1590,
+        max_contexts: 81,
+        location: "pkg/tls/record.blood (HalfConn.open for AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305); std/crypto/{aes_gcm,chacha20_poly1305}.blood via AeadKey.open; std/bytes.blood via HalfConn.open/copy_open_output",
+        root_cause: "single-bit AEAD tag checks, post-auth padding-index decode/truncation, and post-audit copy_open_output reads; 0 errors in rec_last_nonzero",
+    },
+]
+
+priv fn format_vg_summary(s: VgSummary) -> str {
+    "ERROR SUMMARY: ${s.errors} errors from ${s.contexts} contexts (suppressed: ${s.supp_errors} from ${s.supp_contexts})"
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Returns the byte index right after `==<digits>== `, or `None` if `line` lacks the prefix.
+priv fn strip_vg_pid_prefix(line: str) -> Option<u64> {
+    let n = line.len()
+    if n < 6 || line.byte(0) != '=' || line.byte(1) != '=' { return .None }
+    let i: u64 = 2
+    while i < n && is_ascii_digit(line.byte(i)) { i += 1 }
+    if i == 2 || i + 3 > n { return .None }
+    if line.byte(i) != '=' || line.byte(i + 1) != '=' || line.byte(i + 2) != ' ' { return .None }
+    .Some(i + 3)
+}
+
+/// Parses an unsigned decimal integer (no leading sign, no overflow) starting at `pos`.
+/// Returns `(value, next_pos)` or `None`.
+priv fn parse_u64_at(s: str, pos: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    let i = pos
+    let acc: u64 = 0
+    while i < n && is_ascii_digit(s.byte(i)) {
+        let d = (s.byte(i) - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+        i += 1
+    }
+    if i == pos { .None } else { .Some((acc, i)) }
+}
+
+/// Matches `lit` byte-for-byte starting at `pos` without slicing `s`, so a multi-byte UTF-8
+/// sequence straddling `pos + lit.len()` returns `None` instead of trapping on a UTF-8 boundary.
+priv fn expect_lit_at(s: str, pos: u64, lit: str) -> Option<u64> {
+    let m = lit.len()
+    if pos > s.len() || m > s.len() - pos { return .None }
+    for i in 0u64..m {
+        if s.byte(pos + i) != lit.byte(i) { return .None }
+    }
+    .Some(pos + m)
+}
+
+priv fn parse_vg_summary_body(body: str) -> Option<VgSummary> {
+    let .Some(p0) = expect_lit_at(body, 0, "ERROR SUMMARY: ") else { return .None }
+    let .Some((errors, p1)) = parse_u64_at(body, p0) else { return .None }
+    let .Some(p2) = expect_lit_at(body, p1, " errors from ") else { return .None }
+    let .Some((contexts, p3)) = parse_u64_at(body, p2) else { return .None }
+    let .Some(p4) = expect_lit_at(body, p3, " contexts (suppressed: ") else { return .None }
+    let .Some((supp_errors, p5)) = parse_u64_at(body, p4) else { return .None }
+    let .Some(p6) = expect_lit_at(body, p5, " from ") else { return .None }
+    let .Some((supp_contexts, p7)) = parse_u64_at(body, p6) else { return .None }
+    let .Some(p8) = expect_lit_at(body, p7, ")") else { return .None }
+    if p8 != body.len() { return .None }
+    .Some(VgSummary { errors, contexts, supp_errors, supp_contexts })
+}
+
+/// Strictly parses the single anchored `==<pid>== ERROR SUMMARY: ...` line in a Valgrind log.
+priv fn parse_vg_summary(log: str) -> VgSummaryParse {
+    let found = false
+    let parsed = VgSummary { errors: 0, contexts: 0, supp_errors: 0, supp_contexts: 0 }
+    let n = log.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.text.find_byte_in(log, pos, n, '\n')
+        let hi = if nl > pos && log.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let next = if nl < n { nl + 1 } else { n }
+        let line = log[pos..hi]
+        let has_marker = line.contains("ERROR SUMMARY:")
+        match strip_vg_pid_prefix(line) {
+            .Some(b0) => {
+                let body = line[b0..line.len()]
+                if body.starts_with("ERROR SUMMARY:") {
+                    if found { return .Err { msg: "duplicate Valgrind ERROR SUMMARY line" } }
+                    match parse_vg_summary_body(body) {
+                        .Some(s) => {
+                            parsed = s
+                            found = true
+                        }
+                        .None => return .Err { msg: "malformed Valgrind ERROR SUMMARY line" },
+                    }
+                } else if has_marker {
+                    return .Err { msg: "unanchored Valgrind ERROR SUMMARY text" }
+                }
+            }
+            .None => {
+                if has_marker {
+                    return .Err { msg: "ERROR SUMMARY line missing ==<pid>== prefix" }
+                }
+            }
+        }
+        pos = next
+    }
+    if !found { return .Err { msg: "missing Valgrind ERROR SUMMARY line" } }
+    .Ok { summary: parsed }
+}
+
+priv fn is_vg_boilerplate(body: str) -> bool {
+    body.starts_with("Memcheck, ")
+        || body.starts_with("Copyright ")
+        || body.starts_with("Using Valgrind")
+        || body.starts_with("Command: ")
+        || body.starts_with("Parent PID: ")
+        || body == "HEAP SUMMARY:"
+        || body == "LEAK SUMMARY:"
+        || body.starts_with("All heap blocks were freed")
+        || body.starts_with("For lists of detected and suppressed errors")
+        || body.starts_with("Rerun with ")
+        || body.starts_with("ERROR SUMMARY: ")
+}
+
+/// Returns the byte offset of the frame text after `   at 0x<hex>: ` or `   by 0x<hex>: `.
+priv fn vg_frame_start(body: str, kind: str) -> Option<u64> {
+    let .Some(p0) = expect_lit_at(body, 0, kind) else { return .None }
+    let n = body.len()
+    let i = p0
+    while i < n && is_hex_digit(body.byte(i)) { i += 1 }
+    if i == p0 { return .None }
+    expect_lit_at(body, i, ": ")
+}
+
+/// Strips `   at 0x<hex>: ` or `   by 0x<hex>: ` (after `==<pid>== `) and returns the frame text.
+priv fn strip_vg_frame(body: str, kind: str) -> Option<str> from {} {
+    let .Some(p1) = vg_frame_start(body, kind) else { return .None }
+    .Some(body[p1..body.len()].clone())
+}
+
+/// Parses the positive line number in `frame[sp..]` matching ` (<want_file>:<digits>)`, without
+/// slicing across UTF-8 boundaries.
+priv fn frame_file_line(frame: str, sp: u64, want_file: str) -> Option<u64> {
+    let n = frame.len()
+    if !frame.ends_with(")") { return .None }
+    let .Some(dig_start) = expect_lit_at(frame, sp, " ($want_file:") else { return .None }
+    if dig_start >= n - 1 { return .None }
+    let .Some((line_no, end_pos)) = parse_u64_at(frame, dig_start) else { return .None }
+    if end_pos != n - 1 || line_no == 0 { return .None }
+    .Some(line_no)
+}
+
+/// True when `frame[sp..]` is ` (<want_file>:<digits>)` without slicing across UTF-8 boundaries.
+priv fn frame_has_file_line(frame: str, sp: u64, want_file: str) -> bool {
+    let n = frame.len()
+    if !frame.ends_with(")") { return false }
+    let .Some(dig_start) = expect_lit_at(frame, sp, " ($want_file:") else { return false }
+    if dig_start >= n - 1 { return false }
+    all_digits(frame[dig_start..n - 1])
+}
+
+/// Returns the positive line number when `frame` is a strictly validated canonical
+/// `blood$<want_sym>$<32-lower-hex>[.<clone>] (<want_file>:<digits>)` frame.
+priv fn frame_canon_line(frame: str, want_sym: str, want_file: str) -> Option<u64> {
+    let n = frame.len()
+    let sp = std.text.find_byte_in(frame, 0, n, ' ')
+    if sp == 0 || sp + 1 >= n { return .None }
+    let .Some(got) = canonical_allowlist_name(frame[0..sp]) else { return .None }
+    if got != want_sym { return .None }
+    frame_file_line(frame, sp, want_file)
+}
+
+/// True when `frame` is `<sym> (<want_file>:<digits>)` with a strictly validated canonical
+/// `blood$<want_sym>$<32-lower-hex>[.<clone>]` symbol.
+priv fn frame_is_canon(frame: str, want_sym: str, want_file: str) -> bool {
+    let n = frame.len()
+    let sp = std.text.find_byte_in(frame, 0, n, ' ')
+    if sp == 0 || sp + 1 >= n { return false }
+    let .Some(got) = canonical_allowlist_name(frame[0..sp]) else { return false }
+    got == want_sym && frame_has_file_line(frame, sp, want_file)
+}
+
+/// True when `frame` is a strictly canonical `blood$<want_base>[_<lower-hex>]$<32-lower-hex>[.<clone>]`
+/// frame in `tls.blood:<digits>` (matching effect-specialized harness audit entry points under LTO).
+priv fn frame_is_harness_audit(frame: str, want_base: str) -> bool {
+    let n = frame.len()
+    let sp = std.text.find_byte_in(frame, 0, n, ' ')
+    if sp == 0 || sp + 1 >= n { return false }
+    let .Some(got) = canonical_allowlist_name(frame[0..sp]) else { return false }
+    let m = want_base.len()
+    if got != want_base {
+        if got.len() <= m + 1 || !got.starts_with(want_base) || got.byte(m) != '_' { return false }
+        for i in m + 1..got.len() {
+            if !is_lower_hex(got.byte(i)) { return false }
+        }
+    }
+    frame_has_file_line(frame, sp, "tls.blood")
+}
+
+/// True when `by[idx]` is the canonical `want_base` harness audit frame in `tls.blood`, or a
+/// single `UnknownInlinedFun (tls.blood:<digits>)` frame folded directly into canonical
+/// `ctgrind_harness.main` by shard placement or full LTO.
+priv fn is_harness_audit_at(by: [str], idx: u64, want_base: str) -> bool {
+    if idx >= by.len() { return false }
+    let f = by[idx]
+    frame_is_harness_audit(f, want_base)
+        || (frame_is_inlined_in(f, "tls.blood")
+            && idx + 1 < by.len()
+            && frame_is_canon(by[idx + 1], "ctgrind_harness_ctgrind_harness.main", "main.blood"))
+}
+
+/// Returns the positive `tls.blood:<line>` number when `by[idx]` satisfies `is_harness_audit_at`.
+priv fn harness_audit_line_at(by: [str], idx: u64, want_base: str) -> Option<u64> {
+    if !is_harness_audit_at(by, idx, want_base) { return .None }
+    let f = by[idx]
+    let sp = std.text.find_byte_in(f, 0, f.len(), ' ')
+    if sp == 0 || sp + 1 >= f.len() { return .None }
+    frame_file_line(f, sp, "tls.blood")
+}
+
+/// True when `frame` is exact `<want_sym> (<want_file>:<digits>)`. Used only for `UnknownInlinedFun`
+/// or DWARF-inlined qualified `fn` frames whose enclosing caller or file is validated strictly.
+priv fn frame_is_exact(frame: str, want_sym: str, want_file: str) -> bool {
+    let pfx = "$want_sym ($want_file:"
+    let n = frame.len()
+    if !frame.ends_with(")") { return false }
+    let .Some(dig_start) = expect_lit_at(frame, 0, pfx) else { return false }
+    if dig_start >= n - 1 { return false }
+    all_digits(frame[dig_start..n - 1])
+}
+
+priv fn frame_is_inlined_in(frame: str, want_file: str) -> bool {
+    frame_is_exact(frame, "UnknownInlinedFun", want_file)
+}
+
+priv fn frame_is_tls(frame: str, sym: str, want_file: str) -> bool {
+    frame_is_canon(frame, "tls_tls.$sym", want_file) || frame_is_exact(frame, "tls.$sym", want_file)
+}
+
+priv fn frame_is_std(frame: str, sym: str, want_file: str) -> bool {
+    frame_is_canon(frame, sym, want_file) || frame_is_exact(frame, sym, want_file)
+}
+
+priv fn is_ec_scalar_accepted_frame(frame: str) -> bool {
+    frame_is_tls(frame, "ec_scalar_accepted", "ecdsa.blood")
+        || frame_is_inlined_in(frame, "ecdsa.blood")
+}
+
+priv fn is_copy_open_output_frame(frame: str) -> bool {
+    frame_is_canon(frame, "ctgrind_harness_ctgrind_harness.copy_open_output", "tls.blood")
+}
+
+/// Counts leading `UnknownInlinedFun (<skip_file>:<digits>)` frames in `by`.
+priv fn count_inlined_by(by: [str], skip_file: str) -> u64 {
+    if skip_file.len() == 0 { return 0 }
+    let i: u64 = 0
+    while i < by.len() && frame_is_inlined_in(by[i], skip_file) { i += 1 }
+    i
+}
+
+/// Returns the first frame in `by` that is not `UnknownInlinedFun (<skip_file>:<digits>)`.
+/// Stops immediately on any named frame or on `UnknownInlinedFun` in any other file.
+priv fn first_named_by_skipping(by: [str], skip_file: str) -> str {
+    let i = count_inlined_by(by, skip_file)
+    if i < by.len() { by[i].clone() } else { "" }
+}
+
+priv fn is_p256_mul_frame(frame: str) -> bool {
+    frame_is_canon(frame, "tls_tls.ec_p256_mul", "p256.blood")
+        || frame_is_canon(frame, "tls_tls.ec_p256_mul_gen", "p256.blood")
+}
+
+priv fn is_ec_mul_frame(frame: str) -> bool {
+    is_p256_mul_frame(frame)
+        || frame_is_canon(frame, "tls_tls.ec_p384_mul", "ecdsa.blood")
+}
+
+priv fn is_p256_ec_mul_caller(by: [str]) -> bool {
+    if by.len() == 0 { return false }
+    if is_p256_mul_frame(by[0]) { return true }
+    if !frame_is_inlined_in(by[0], "p256.blood") { return false }
+    let i: u64 = 1
+    while i < by.len() && frame_is_inlined_in(by[i], "ecdsa.blood") { i += 1 }
+    if i >= by.len() { return false }
+    let f = by[i]
+    frame_is_tls(f, "p256_public", "ecdsa.blood")
+        || frame_is_tls(f, "p256_public_into", "ecdsa.blood")
+        || frame_is_tls(f, "p256_shared", "ecdsa.blood")
+        || frame_is_tls(f, "p256_shared_into", "ecdsa.blood")
+        || (if i >= 2 {
+            is_harness_audit_at(by, i, "ctgrind_harness_ctgrind_harness.audit_tls_ec_mul")
+        } else {
+            frame_is_harness_audit(f, "ctgrind_harness_ctgrind_harness.audit_tls_ec_mul")
+        })
+}
+
+priv fn is_p256_sign_mul_caller(by: [str]) -> bool {
+    if by.len() == 0 { return false }
+    if is_p256_mul_frame(by[0]) { return true }
+    if !frame_is_inlined_in(by[0], "p256.blood") { return false }
+    is_ecdsa_sign_frame(first_named_by_skipping(by[1..by.len()], "sign.blood"))
+}
+
+priv fn is_ecdsa_sign_frame(frame: str) -> bool {
+    frame_is_canon(frame, "tls_tls.ecdsa_p256_sign_inner", "sign.blood")
+        || frame_is_canon(frame, "tls_tls.ecdsa_p384_sign_inner", "sign.blood")
+        || frame_is_tls(frame, "ecdsa_p256_sign", "sign.blood")
+        || frame_is_tls(frame, "ecdsa_p384_sign", "sign.blood")
+}
+
+priv fn is_halfconn_open_frame(frame: str) -> bool {
+    frame_is_canon(frame, "tls_tls.HalfConn.open", "record.blood")
+}
+
+priv fn is_record_open_memset(at_frame: str, by0: str, by1: str) -> bool {
+    at_frame.starts_with("memset (")
+        && (frame_is_std(by0, "std.bytes.Bytes.truncate_zeroize", "bytes.blood")
+            || frame_is_inlined_in(by0, "bytes.blood"))
+        && is_halfconn_open_frame(by1)
+}
+
+priv fn is_gcm_open_caller(by: [str], start: u64) -> bool {
+    let i = start
+    while i < by.len() {
+        let f = by[i]
+        if frame_is_inlined_in(f, "aes_gcm.blood")
+            || frame_is_std(f, "std.crypto.AesGcmKey.open", "aes_gcm.blood")
+        {
+            i += 1
+            continue
+        }
+        return frame_is_canon(f, "tls_tls.AeadKey.open", "aead.blood")
+    }
+    false
+}
+
+priv fn is_gcm_open_frame(at_frame: str, by: [str]) -> bool {
+    if frame_is_canon(at_frame, "std.crypto.gcm_open_precomputed", "aes_gcm.blood") {
+        return is_gcm_open_caller(by, 0)
+    }
+    let is_hw = frame_is_canon(at_frame, "std.crypto.gcm_open_hw", "aes_gcm.blood")
+    let is_hw_inlined = frame_is_exact(at_frame, "std.crypto.gcm_open_hw", "aes_gcm.blood")
+    if is_hw || is_hw_inlined || frame_is_inlined_in(at_frame, "aes_gcm.blood") {
+        if by.len() > 0 && frame_is_canon(by[0], "std.crypto.gcm_open_precomputed", "aes_gcm.blood") {
+            return is_gcm_open_caller(by, 1)
+        }
+        // Keep the direct-caller fallback canonical-only; named DWARF-inlined gcm_open_hw must
+        // sit directly under canonical gcm_open_precomputed.
+        if is_hw { return is_gcm_open_caller(by, 0) }
+    }
+    false
+}
+
+priv fn is_chacha_open_frame(at_frame: str, by: [str]) -> bool {
+    if by.len() > 0
+        && frame_is_std(at_frame, "std.crypto.chacha20_poly1305_open", "chacha20_poly1305.blood")
+        && frame_is_canon(by[0], "tls_tls.AeadKey.open", "aead.blood")
+    {
+        return true
+    }
+    // Under full LTO, LLVM can attribute the post-`ct_eq16` tag-equality branch in
+    // `chacha20_poly1305_open` to the inlined `std.crypto.ct_eq16` DWARF frame (`ct.blood`),
+    // shifting `chacha20_poly1305_open` to `by[0]` and `tls_tls.AeadKey.open` to `by[1]`.
+    // Require `frame_is_exact` so an out-of-line canonical `ct_eq16` symbol is never accepted.
+    by.len() > 1
+        && frame_is_exact(at_frame, "std.crypto.ct_eq16", "ct.blood")
+        && frame_is_std(by[0], "std.crypto.chacha20_poly1305_open", "chacha20_poly1305.blood")
+        && frame_is_canon(by[1], "tls_tls.AeadKey.open", "aead.blood")
+}
+
+priv fn is_ecdsa_pub_frame(frame: str) -> bool {
+    frame_is_tls(frame, "ecdsa_p256_sign", "sign.blood")
+        || frame_is_tls(frame, "ecdsa_p384_sign", "sign.blood")
+}
+
+priv fn is_ecdsa_inner_frame(frame: str) -> bool {
+    frame_is_canon(frame, "tls_tls.ecdsa_p256_sign_inner", "sign.blood")
+        || frame_is_canon(frame, "tls_tls.ecdsa_p384_sign_inner", "sign.blood")
+}
+
+/// Matches a Valgrind error context against a suite's documented baseline and returns
+/// `(rule_index, max_contexts)` (with `rule_index < 16`) so each documented site is capped
+/// individually rather than sharing an aggregate headroom pool.
+priv fn match_known_rule(id: KnownSuiteId, headline: str, at_frame: str, by: [str], anchors: KnownAnchors) -> Option<(u64, u64)> {
+    let is_cond = headline == VG_COND_JUMP
+    let is_use8 = headline == VG_USE_UNINIT8
+    let by0 = if by.len() > 0 { by[0] } else { "" }
+    let by1 = if by.len() > 1 { by[1] } else { "" }
+    match id {
+        .TlsEcMul => {
+            if !is_cond || !is_ec_scalar_accepted_frame(at_frame) { return .None }
+            if is_p256_ec_mul_caller(by) { .Some((0, 2)) }
+            else if frame_is_canon(by0, "tls_tls.ec_p384_mul", "ecdsa.blood") { .Some((1, 1)) }
+            else { .None }
+        }
+        .TlsEcdsaSign => {
+            if !is_cond { return .None }
+            if is_ecdsa_inner_frame(at_frame) { return .Some((5, 2)) }
+            let sign_depth = count_inlined_by(by, "sign.blood")
+            let caller = if sign_depth < by.len() { by[sign_depth] } else { "" }
+            let from_sign_named = is_ecdsa_sign_frame(caller)
+            let from_sign_audit = sign_depth >= 1
+                && is_harness_audit_at(by, sign_depth, "ctgrind_harness_ctgrind_harness.audit_tls_ecdsa_sign")
+            let from_sign = from_sign_named || from_sign_audit
+            let from_mul = is_ec_mul_frame(by0) || is_p256_sign_mul_caller(by)
+            if !from_sign && !from_mul { return .None }
+            if is_ec_scalar_accepted_frame(at_frame) {
+                if from_mul { .Some((0, 2)) }
+                else if from_sign { .Some((1, 2)) }
+                else { .None }
+            // `SignNonce.{next_into,next48_into}` (2) and `sign_der_integer` (8) share rule #4
+            // (cap 10) so inlining either out-param helper into `ecdsa_*_sign_inner` keeps its
+            // context in the same bucket with zero extra headroom (2 + 2 + 10 + 2 = 16).
+            } else if from_sign
+                && (frame_is_tls(at_frame, "SignNonce.next_into", "sign.blood")
+                    || frame_is_tls(at_frame, "SignNonce.next48_into", "sign.blood")
+                    || frame_is_tls(at_frame, "sign_der_integer", "sign.blood")
+                    || (frame_is_inlined_in(at_frame, "sign.blood")
+                        && ((from_sign_named && (is_ecdsa_inner_frame(by0) || sign_depth >= 1))
+                            || (from_sign_audit && sign_depth >= 2))))
+            {
+                .Some((4, 10))
+            } else if frame_is_inlined_in(at_frame, "sign.blood")
+                && ((from_sign_named && is_ecdsa_pub_frame(by0))
+                    || (from_sign_audit && sign_depth == 1))
+            {
+                .Some((5, 2))
+            } else {
+                .None
+            }
+        }
+        .TlsRsaPss => {
+            if !is_cond { return .None }
+            let rsa_depth = count_inlined_by(by, "rsa_sign.blood")
+            let after_rsa = if rsa_depth < by.len() { by[rsa_depth].clone() } else { "" }
+            let in_server_key_rsa = rsa_depth <= 1
+                && (frame_is_canon(after_rsa, "tls_tls.ServerKey.rsa", "types.blood")
+                    || (frame_is_inlined_in(after_rsa, "types.blood")
+                        && is_harness_audit_at(by, rsa_depth + 1, "ctgrind_harness_ctgrind_harness.audit_tls_rsa_pss")))
+            let in_validate_canon = frame_is_canon(by0, "tls_tls.rsa_private_validate", "rsa_sign.blood")
+            let in_validate = in_validate_canon || (rsa_depth == 1 && in_server_key_rsa)
+            let in_sign = frame_is_canon(by0, "tls_tls.rsa_pss_sign_secret", "rsa_sign.blood")
+            if frame_is_canon(at_frame, "tls_tls.rsa_private_validate", "rsa_sign.blood")
+                || (rsa_depth == 0 && in_server_key_rsa && frame_is_inlined_in(at_frame, "rsa_sign.blood"))
+            {
+                .Some((0, 34))
+            // Keep canonical non-LTO tls.rsa_ct_is_zero (any line inside rsa_private_validate)
+            // capped at 2 on rule #5, matching the observed lto=off baseline (32 + 2 = 34).
+            } else if in_validate_canon && frame_is_exact(at_frame, "tls.rsa_ct_is_zero", "rsa_sign.blood") {
+                .Some((5, 2))
+            // Pin LTO-inlined rsa_ct_is_zero to rsa_private_validate's 9 anchored call-site lines
+            // (10 calls total; rsa_validate_zero_pq1 checks p1 and q1) on rule #6. Retained frames shift
+            // 1-for-1 from rule #0, so check_known_context keeps counts[0] + counts[5] + counts[6] <= 34.
+            } else if rsa_depth == 1
+                && in_server_key_rsa
+                && frame_is_inlined_at(at_frame, "rsa_sign.blood", anchors.rsa.is_zero_line)
+                && is_rsa_validate_zero_site(by0, anchors.rsa)
+            {
+                .Some((6, 10))
+            } else if frame_is_canon(at_frame, "tls_tls.mont_n0inv", "mont.blood") && in_validate {
+                .Some((1, 2))
+            } else if frame_is_canon(at_frame, "tls_tls.rsa_pss_sign_secret", "rsa_sign.blood") {
+                .Some((2, 4))
+            } else if in_sign
+                && (frame_is_tls(at_frame, "rsa_crt_sign", "rsa_sign.blood")
+                    || frame_is_inlined_in(at_frame, "rsa_sign.blood"))
+            {
+                .Some((3, 4))
+            } else if in_sign
+                && (frame_is_tls(at_frame, "rsa_below", "rsa.blood")
+                    || frame_is_inlined_in(at_frame, "rsa.blood"))
+            {
+                .Some((4, 2))
+            } else {
+                .None
+            }
+        }
+        .TlsRecordOpen => {
+            let from_open = is_halfconn_open_frame(by0)
+            let from_copy = is_copy_open_output_frame(by0)
+            let is_bytes_byte = frame_is_std(at_frame, "std.bytes.Bytes.byte", "bytes.blood")
+            let is_bytes_trunc = frame_is_std(at_frame, "std.bytes.Bytes.truncate_zeroize", "bytes.blood")
+            let is_bytes_inlined = frame_is_inlined_in(at_frame, "bytes.blood")
+            let is_record_kind = frame_is_tls(at_frame, "RecordKind.from_code", "types.blood")
+                || frame_is_inlined_in(at_frame, "types.blood")
+            // Caps are the per-rule maxima across the 6-leg release cpu x lto matrix (x86-64-v3 /
+            // generic x off / thin / full; see .github/workflows/compiler-release.yml). Post-auth rules cover one context set per successful poisoned
+            // open (4 total): AES-128, AES-256, short ChaCha20, and 1,420 B stitched ChaCha20. The AES tag check (rule #1)
+            // dedups across both AES suites at lto=off but splits into 2 contexts per suite at
+            // lto=full; copy_open_output (rules #9-#12) splits per call site at lto=full and generic.
+            // At lto=off (in-process libLLVM -O1 default), post-auth RecordKind.from_code also emits
+            // an 8-byte jump-table index use (rule #13, 1 per suite) and Bytes.truncate_zeroize keeps
+            // both the length guard and slice/zeroize branch distinct (rule #6, 2 per suite).
+            // At lto=full, post-auth RecordKind.from_code (rule #3, 2 contexts per valid open) folds
+            // directly into HalfConn.open (record.blood:241, 243) and shifts 1-for-1 into rule #0.
+            // Both rules are anchored dynamically to the 4 post-auth lines inside HalfConn.open and
+            // the 4 valid-tag call sites in audit_tls_record_open (rejecting every pre-auth line and
+            // every tampered-tag call site regardless of cardinality); check_record_open_site enforces
+            // per-site (r0 <= 1 && r3 <= 2) || (r0 <= 3 && r3 == 0) and combined counts[0] + counts[3] <= 12.
+            let rec_a = anchors.rec_open
+            let at_open_post = match frame_canon_line(at_frame, "tls_tls.HalfConn.open", "record.blood") {
+                .Some(ln) => is_record_open_post_auth_line(ln, rec_a),
+                .None => false,
+            }
+            let by0_from_code = match frame_canon_line(by0, "tls_tls.HalfConn.open", "record.blood") {
+                .Some(ln) => rec_a.post_auth_lines[1] > 0 && ln == rec_a.post_auth_lines[1],
+                .None => false,
+            }
+            let valid_call_0 = match harness_audit_line_at(by, 0, "ctgrind_harness_ctgrind_harness.audit_tls_record_open") {
+                .Some(ln) => record_open_valid_call_slot(ln, rec_a) is .Some(_),
+                .None => false,
+            }
+            let valid_call_1 = match harness_audit_line_at(by, 1, "ctgrind_harness_ctgrind_harness.audit_tls_record_open") {
+                .Some(ln) => record_open_valid_call_slot(ln, rec_a) is .Some(_),
+                .None => false,
+            }
+            if is_cond {
+                if at_open_post && valid_call_0 { .Some((0, 12)) }
+                else if is_gcm_open_frame(at_frame, by) { .Some((1, 4)) }
+                else if is_chacha_open_frame(at_frame, by) { .Some((2, 4)) }
+                else if by0_from_code && is_record_kind && valid_call_1 {
+                    .Some((3, 8))
+                } else if from_open && is_bytes_trunc { .Some((6, 8)) }
+                else if from_open && is_bytes_byte { .Some((4, 8)) }
+                else if is_record_open_memset(at_frame, by0, by1) { .Some((7, 18)) }
+                else if is_copy_open_output_frame(at_frame) { .Some((9, 10)) }
+                else if from_copy && (is_bytes_byte || is_bytes_inlined) { .Some((10, 7)) }
+                else { .None }
+            } else if is_use8 {
+                if from_open && is_bytes_byte { .Some((5, 4)) }
+                else if from_open && is_record_kind { .Some((13, 4)) }
+                else if is_record_open_memset(at_frame, by0, by1) { .Some((8, 4)) }
+                else if is_copy_open_output_frame(at_frame) { .Some((11, 3)) }
+                else if from_copy && (is_bytes_byte || is_bytes_inlined) { .Some((12, 3)) }
+                else { .None }
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct RecordOpenSites {
+    priv r0: [u64; 4],
+    priv r3: [u64; 4],
+}
+
+priv fn empty_record_open_sites() -> RecordOpenSites {
+    RecordOpenSites { r0: [0; 4], r3: [0; 4] }
+}
+
+/// Enforces per-slot post-auth conservation for `TlsRecordOpen` rules #0 and #3 across the 4
+/// anchored valid-tag `audit_tls_record_open` call sites (`aes_ok`, `cc_ok`, `cc_mtu_ok`,
+/// `aes256_ok`): each slot allows either `(r0 <= 1 && r3 <= 2)` (`lto=off/thin`) or
+/// `(r0 <= 3 && r3 == 0)` (`lto=full`), rejecting mixed `(r0 > 1 && r3 > 0)` swaps (such as `5+7`).
+priv fn check_record_open_site(
+    spec_name: str,
+    ctx_idx: u64,
+    rule: u64,
+    by: [str],
+    rec_a: RecordOpenAnchors,
+    mut st: RecordOpenSites,
+) -> str {
+    let site_idx: u64 = if rule == 0 { 0 } else if rule == 3 { 1 } else { return "" }
+    let .Some(call_line) = harness_audit_line_at(by, site_idx, "ctgrind_harness_ctgrind_harness.audit_tls_record_open") else {
+        return "missing audit_tls_record_open caller frame for rule #$rule at context #${ctx_idx} in $spec_name"
+    }
+    let .Some(slot) = record_open_valid_call_slot(call_line, rec_a) else {
+        return "unexpected HalfConn.open caller line tls.blood:$call_line for rule #$rule at context #${ctx_idx} in $spec_name"
+    }
+    if rule == 0 { st.r0[slot] += 1 } else { st.r3[slot] += 1 }
+    if st.r0[slot] > 1 && st.r3[slot] > 0 {
+        return "mixed folded and uninlined rules #0/#3 at tls.blood:$call_line at context #${ctx_idx} in $spec_name"
+    }
+    if st.r3[slot] > 2 {
+        return "exceeded per-site cap for rule #3 at tls.blood:$call_line at context #${ctx_idx} in $spec_name (${st.r3[slot]} > 2)"
+    }
+    let site_total = st.r0[slot] + st.r3[slot]
+    if site_total > 3 {
+        return "exceeded per-site cap for rules #0+#3 at tls.blood:$call_line at context #${ctx_idx} in $spec_name ($site_total > 3)"
+    }
+    ""
+}
+
+priv fn check_known_context(
+    spec: KnownLeakSpec,
+    ctx_idx: u64,
+    headline: str,
+    at_frame: str,
+    by: [str],
+    anchors: KnownAnchors,
+    mut counts: [u64; 16],
+    mut rec_sites: RecordOpenSites,
+) -> str {
+    match match_known_rule(spec.id, headline, at_frame, by, anchors) {
+        .None => "unexpected Valgrind error context #${ctx_idx} outside documented baseline"
+        .Some((rule, cap)) => {
+            counts[rule] += 1
+            if counts[rule] > cap {
+                "exceeded baseline cap for rule #$rule in ${spec.name} (${counts[rule]} > $cap)"
+            } else if spec.id == .TlsRsaPss && (rule == 0 || rule == 5 || rule == 6) {
+                let total = counts[0] + counts[5] + counts[6]
+                if total > 34 {
+                    "exceeded combined baseline cap for rules #0+#5+#6 at context #${ctx_idx} in ${spec.name} ($total > 34)"
+                } else {
+                    ""
+                }
+            } else if spec.id == .TlsRecordOpen && (rule == 0 || rule == 3) {
+                let total = counts[0] + counts[3]
+                if total > 12 {
+                    "exceeded combined baseline cap for rules #0+#3 at context #${ctx_idx} in ${spec.name} ($total > 12)"
+                } else {
+                    check_record_open_site(spec.name, ctx_idx, rule, by, anchors.rec_open, mut rec_sites)
+                }
+            } else {
+                ""
+            }
+        }
+    }
+}
+
+/// True for Memcheck exact-mode auxiliary lines that introduce an attached allocation/free stack
+/// trace (` Address 0x... alloc'd`, ` Address 0x... free'd`, or ` Block was alloc'd at`).
+priv fn is_vg_addr_trace_header(body: str) -> bool {
+    body == " Block was alloc'd at"
+        || (body.starts_with(" Address 0x") && (body.ends_with(" alloc'd") || body.ends_with(" free'd")))
+}
+
+/// Scans every line of a Valgrind Memcheck log, reconciling error records and attached
+/// `--track-origins=yes` (and, in exact mode, `Address 0x... alloc'd/free'd` / `Block was alloc'd at`)
+/// traces against `want_contexts`. When `check_known` is true, validates each complete error context
+/// (without truncating caller depth) against `spec`; otherwise `spec` and `anchors` are unused placeholders.
+priv fn scan_vg_records(log: str, want_contexts: u64, check_known: bool, spec: KnownLeakSpec, anchors: KnownAnchors) -> str {
+    let contexts_seen: u64 = 0
+    // 0 = idle, 1 = error at-frame, 2 = error by-frames, 3 = aux at-frame, 4 = aux by-frames
+    // `saw_origin` ensures exact mode accepts at most `(addr-trace)* origin-trace?` per context.
+    let state: u8 = 0
+    let saw_origin = false
+    let cur_head = ""
+    let cur_at = ""
+    let cur_by: Vec<str> = []
+    let rule_counts: [u64; 16] = [0; 16]
+    let rec_sites = empty_record_open_sites()
+    let n = log.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.text.find_byte_in(log, pos, n, '\n')
+        let hi = if nl > pos && log.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let next = if nl < n { nl + 1 } else { n }
+        let line = log[pos..hi]
+        let .Some(b0) = strip_vg_pid_prefix(line) else {
+            if line.trim().len() > 0 {
+                return "unexpected non-prefixed line in Valgrind log"
+            }
+            pos = next
+            continue
+        }
+        let body = line[b0..line.len()]
+        if body.starts_with("WARNING:") {
+            return "unexpected Valgrind WARNING line in log"
+        }
+        if state == 2 {
+            if check_known {
+                if strip_vg_frame(body, "   by 0x") is .Some(by_f) {
+                    cur_by.push(by_f)
+                    pos = next
+                    continue
+                }
+                let rerr = check_known_context(spec, contexts_seen, cur_head, cur_at, cur_by.view_of(), anchors, mut rule_counts, mut rec_sites)
+                if rerr.len() > 0 { return rerr }
+            } else if vg_frame_start(body, "   by 0x") is .Some(_) {
+                pos = next
+                continue
+            }
+            if body.starts_with(VG_ORIGIN_PREFIX) {
+                saw_origin = true
+                state = 3
+                pos = next
+                continue
+            }
+            if !check_known && is_vg_addr_trace_header(body) {
+                state = 3
+                pos = next
+                continue
+            }
+            state = 0
+        } else if state == 1 {
+            if check_known {
+                let .Some(at_f) = strip_vg_frame(body, "   at 0x") else {
+                    return "Valgrind error headline #${contexts_seen} missing at-frame"
+                }
+                cur_at = at_f
+                cur_by.clear()
+            } else if !(vg_frame_start(body, "   at 0x") is .Some(_)) {
+                return "Valgrind error headline #${contexts_seen} missing at-frame"
+            }
+            state = 2
+            pos = next
+            continue
+        } else if state == 3 {
+            let .Some(_) = vg_frame_start(body, "   at 0x") else {
+                return "Valgrind origin trace #${contexts_seen} missing at-frame"
+            }
+            state = 4
+            pos = next
+            continue
+        } else if state == 4 {
+            if vg_frame_start(body, "   by 0x") is .Some(_) {
+                pos = next
+                continue
+            }
+            if !check_known && !saw_origin {
+                if is_vg_addr_trace_header(body) {
+                    state = 3
+                    pos = next
+                    continue
+                }
+                if body.starts_with(VG_ORIGIN_PREFIX) {
+                    saw_origin = true
+                    state = 3
+                    pos = next
+                    continue
+                }
+            }
+            state = 0
+        }
+        if body.starts_with("   at 0x") || body.starts_with("   by 0x") {
+            return "unexpected orphan stack frame in Valgrind log"
+        }
+        if body.starts_with(VG_ORIGIN_PREFIX) || is_vg_addr_trace_header(body) {
+            return "unexpected orphan origin line in Valgrind log"
+        }
+        if body.len() > 0 && body.byte(0) != ' ' && !is_vg_boilerplate(body) {
+            if check_known {
+                if body != VG_COND_JUMP && body != VG_USE_UNINIT8 {
+                    return "unexpected Valgrind error kind in ${spec.name}"
+                }
+                cur_head = body.clone()
+                cur_at = ""
+                cur_by.clear()
+            }
+            contexts_seen += 1
+            saw_origin = false
+            state = 1
+        }
+        pos = next
+    }
+    if state == 1 { return "truncated Valgrind error headline #${contexts_seen}" }
+    if state == 3 { return "truncated Valgrind origin trace #${contexts_seen}" }
+    if state == 2 && check_known {
+        let rerr = check_known_context(spec, contexts_seen, cur_head, cur_at, cur_by.view_of(), anchors, mut rule_counts, mut rec_sites)
+        if rerr.len() > 0 { return rerr }
+    }
+    if contexts_seen != want_contexts {
+        return "parsed $contexts_seen Valgrind error context(s), summary reported $want_contexts"
+    }
+    ""
+}
+
+/// Validates every error context in a `--include-known-leaks` Valgrind log against `spec`.
+/// Returns `""` on match, or a short sanitized diagnostic reason on failure.
+priv fn validate_known_leak_log(spec: KnownLeakSpec, log: str, summary: VgSummary, anchors: KnownAnchors) -> str {
+    if summary.supp_errors != 0 || summary.supp_contexts != 0 {
+        return "unexpected Valgrind suppressions (${summary.supp_errors}/${summary.supp_contexts})"
+    }
+    if summary.errors < summary.contexts {
+        return "inconsistent Valgrind summary (${summary.errors} errors < ${summary.contexts} contexts)"
+    }
+    if summary.errors > spec.max_errors || summary.contexts > spec.max_contexts {
+        return "exceeded baseline (${summary.errors}/${summary.contexts} > ${spec.max_errors}/${spec.max_contexts})"
+    }
+    scan_vg_records(log, summary.contexts, true, spec, anchors)
+}
+
+priv fn check_vg_exact_summary(vg_text: str, want_err: u64) -> str {
+    let summary = match parse_vg_summary(vg_text) {
+        .Ok { summary } => summary
+        .Err { msg } => return msg
+    }
+    if summary.supp_errors != 0 || summary.supp_contexts != 0 {
+        return "unexpected suppressions (${summary.supp_errors}/${summary.supp_contexts})"
+    }
+    if summary.errors != want_err || summary.contexts != want_err {
+        return "${format_vg_summary(summary)} (expected $want_err/$want_err)"
+    }
+    scan_vg_records(vg_text, want_err, false, KNOWN_LEAKS[0], empty_known_anchors())
+}
+
+priv fn make_known_result(spec: KnownLeakSpec, status: KnownStatus, summary_line: str, detail: str, log_path: str) -> KnownLeakResult {
+    KnownLeakResult {
+        name: spec.name.clone(),
+        status,
+        summary_line: summary_line.clone(),
+        detail: detail.clone(),
+        location: spec.location.clone(),
+        root_cause: spec.root_cause.clone(),
+        log_path: log_path.clone(),
+    }
+}
+
+priv fn evaluate_known_leak(spec: KnownLeakSpec, status: std.sys.Exit, vg_text: str, vg_log: str, anchors: KnownAnchors) -> KnownLeakResult {
+    let summary = match parse_vg_summary(vg_text) {
+        .Ok { summary } => summary
+        .Err { msg } => return make_known_result(spec, .Failed, "", msg, vg_log)
+    }
+    let sum_str = format_vg_summary(summary)
+    if exit_is(status, 0) {
+        if summary.errors != 0 || summary.contexts != 0 || summary.supp_errors != 0 || summary.supp_contexts != 0 {
+            return make_known_result(spec, .Failed, sum_str, "exit 0 contradicts $sum_str", vg_log)
+        }
+        let bad0 = validate_known_leak_log(spec, vg_text, summary, anchors)
+        if bad0.len() > 0 {
+            return make_known_result(spec, .Failed, sum_str, "$bad0 ($sum_str)", vg_log)
+        }
+        return make_known_result(spec, .Resolved, sum_str, "exit 0 (0 Memcheck errors — promote to fail-closed --all)", vg_log)
+    }
+    if exit_is(status, 42) {
+        if summary.errors == 0 || summary.contexts == 0 {
+            return make_known_result(spec, .Failed, sum_str, "exit 42 contradicts $sum_str", vg_log)
+        }
+        let bad = validate_known_leak_log(spec, vg_text, summary, anchors)
+        if bad.len() > 0 {
+            return make_known_result(spec, .Failed, sum_str, "$bad ($sum_str)", vg_log)
+        }
+        return make_known_result(spec, .Known, sum_str, "exit 42 (matches documented baseline)", vg_log)
+    }
+    make_known_result(spec, .Failed, sum_str, "unexpected ${format_exit(status)} (expected exit 42 or 0)", vg_log)
+}

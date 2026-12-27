@@ -1,0 +1,290 @@
+namespace grpc;
+
+priv fn st_require_code(status: Status, http_status: u16) -> Code {
+    let trailers = Trailers { status: .Some(status.clone()), metadata: Metadata.new() }
+    try {
+        let _ = trailers.require_status(http_status)?;
+        .Ok
+    } catch {
+        Status { code, .. } => code
+    }
+}
+
+test "status codes map all seventeen values and reject unknown wire input" {
+    for i in 0..CODE_COUNT {
+        let .Some(code) = Code.from_u8(i.to_u8()) else { assert false; return }
+        assert code.to_u8().to_u64() == i
+    }
+    assert Code.from_u8(17u8) is .None
+    assert Code.from_u8(255u8) is .None
+    assert Code.from_wire(b"0") is .Some(.Ok)
+    assert Code.from_wire(b"5") is .Some(.NotFound)
+    assert Code.from_wire(b"16") is .Some(.Unauthenticated)
+    assert Code.from_wire(b"") is .None
+    assert Code.from_wire(b"00") is .None
+    assert Code.from_wire(b"01") is .None
+    assert Code.from_wire(b"100") is .None
+    assert Code.from_wire(b"-1") is .None
+    assert Code.from_wire(b"+1") is .None
+    assert Code.from_wire(b" 1") is .None
+    assert Code.from_wire(b"1 ") is .None
+    assert Code.from_wire(b"1a") is .None
+    assert Status.not_found("x").wire_code() == "5"
+    assert Status.ok().is_ok() && !Status.internal("x").is_ok()
+}
+
+test "status percent codec preserves ASCII, escapes percent and UTF-8, and tolerates malformed escapes" {
+    assert encode_status_message("ok") == "ok"
+    assert encode_status_message("a b%c\n\u{e9}") == "a b%25c%0A%C3%A9"
+    assert decode_status_message(b"a b%25c%0A%C3%A9") == "a b%c\n\u{e9}"
+    assert decode_status_message(b"%c3%a9") == "\u{e9}"
+    assert decode_status_message(b"a%2") == "a%2"
+    assert decode_status_message(b"a%G1") == "a%G1"
+    assert decode_status_message(b"%FF") == "\u{fffd}"
+    assert decode_status_message(b"100%") == "100%"
+}
+
+test "HTTP status fallback maps exactly the gRPC table and never succeeds" {
+    assert Code.from_http_status(400) is .Internal
+    assert Code.from_http_status(401) is .Unauthenticated
+    assert Code.from_http_status(403) is .PermissionDenied
+    assert Code.from_http_status(404) is .Unimplemented
+    assert Code.from_http_status(429) is .Unavailable
+    assert Code.from_http_status(502) is .Unavailable
+    assert Code.from_http_status(503) is .Unavailable
+    assert Code.from_http_status(504) is .Unavailable
+    assert Code.from_http_status(200) is .Unknown
+    assert Code.from_http_status(418) is .Unknown
+    assert Code.from_http_status(500) is .Unknown
+    assert Status.http_fallback(200).code is .Unknown
+    assert Status.http_fallback(502).code is .Unavailable
+    assert Code.from_h2_reset(0) is .Internal
+    assert Code.from_h2_reset(7) is .Unavailable
+    assert Code.from_h2_reset(8) is .Cancelled
+    assert Code.from_h2_reset(11) is .ResourceExhausted
+    assert Code.from_h2_reset(12) is .PermissionDenied
+    assert Code.from_h2_reset(99) is .Internal
+    assert Status.h2_reset(8).code is .Cancelled
+}
+
+test "status constructors carry code and message and require_status accepts only Ok" {
+    let s = Status.deadline_exceeded("late")
+    assert s.code is .DeadlineExceeded && s.message == "late"
+    assert st_require_code(Status.ok(), 200) is .Ok
+    assert st_require_code(Status.not_found("gone"), 200) is .NotFound
+    let failed: bool = try {
+        let _ = Status.not_found("gone").ensure_ok()?;
+        false
+    } catch {
+        Status { code, .. } => code is .NotFound
+    }
+    assert failed
+}
+priv fn st_details_bytes() -> [u8; 17] {
+    // google.rpc.Status { code: 5, message: "gone", details: [Any { type_url: "x", value: [1,2] }] }
+    [0x08u8, 0x05u8, 0x12u8, 0x04u8, 'g', 'o', 'n', 'e', 0x1au8, 0x07u8,
+     0x0au8, 0x01u8, 'x', 0x12u8, 0x02u8, 0x01u8, 0x02u8]
+}
+
+priv fn st_wire_field_code(fields: Vec<http.H2Field>) -> Code {
+    try {
+        let _ = parse_trailers(fields)?
+        .Ok
+    } catch {
+        Status { code, .. } => code
+    }
+}
+
+test "status details passthrough validates code and preserves raw bytes" {
+    let details = st_details_bytes()
+    let st = Status.not_found("gone").with_details_bin(details)?
+    assert st.code is .NotFound && st.message == "gone"
+    let got = st.details_wire() ?? []
+    assert std.bytes.eq(got.view_of(), details)
+
+    let fields = response_trailers(st, Metadata.new())
+    let encoded = base64_unpadded(details)
+    let seen = false
+    for f in fields {
+        if f.named("grpc-status-details-bin") {
+            seen = true
+            assert (std.text.from_utf8_lossy(f.value.view_of())) == encoded
+        }
+    }
+    assert seen
+    let tr = parse_trailers(fields)?
+    let parsed = tr.status_or_fallback(200)
+    assert parsed.code is .NotFound
+    let parsed_details = parsed.details_wire() ?? []
+    assert std.bytes.eq(parsed_details.view_of(), details)
+    assert tr.metadata.get_bin("grpc-status-details-bin") is .None
+
+    // Padded inbound base64 and unknown google.rpc.Status fields pass through.
+    let padded: Vec<http.H2Field> = [
+        http.H2Field.new("grpc-status", "5"),
+        http.H2Field.new("grpc-status-details-bin", "CAU="),
+    ]
+    let ptr = parse_trailers(padded)?
+    let pst = ptr.status_or_fallback(200)
+    let pst_details = pst.details_wire() ?? []
+    assert pst_details.len() == 2 && std.bytes.eq(pst_details.view_of(), [0x08u8, 0x05u8])
+    let unknown_field: [u8] = [0x08u8, 0x05u8, 0x20u8, 0x01u8]
+    let ust = Status.not_found("x").with_details_bin(unknown_field)?
+    let ust_details = ust.details_wire() ?? []
+    assert std.bytes.eq(ust_details.view_of(), unknown_field)
+
+    // Trailers-Only builder and parser preserve details on failure.
+    let tail_status = Status.permission_denied("no").with_details_bin([0x08u8, 0x07u8])?
+    let only = parse_trailers_only(trailers_only_headers(tail_status, Metadata.new()))?
+    let failed: bool = try {
+        let _ = only.finish()?;
+        false
+    } catch {
+        Status { code, message, .. } => {
+            assert code is .PermissionDenied && message == "no"
+            let d = only.trailers.status_or_fallback(200).details_wire() ?? []
+            std.bytes.eq(d.view_of(), [0x08u8, 0x07u8])
+        },
+    }
+    assert failed
+}
+
+test "status details reject mismatched code malformed wire duplicates and missing status" {
+    let mismatch: bool = try {
+        let _ = Status.not_found("x").with_details_bin([0x08u8, 0x07u8])?;
+        false
+    } catch {
+        Status { code, .. } => code is .Internal
+    }
+    assert mismatch
+    // Malformed inner proto/wire bytes are passed through verbatim (grpc-go behavior).
+    let malformed: [u8] = [0xffu8]
+    let keep_malformed = Status.not_found("x").with_details_bin(malformed)?
+    let km = keep_malformed.details_wire() ?? []
+    assert std.bytes.eq(km.view_of(), malformed)
+    let bad_utf8_details: [u8] = [0x08u8, 0x05u8, 0x12u8, 0x01u8, 0xffu8]
+    let keep_utf8 = Status.not_found("x").with_details_bin(bad_utf8_details)?
+    let ku = keep_utf8.details_wire() ?? []
+    assert std.bytes.eq(ku.view_of(), bad_utf8_details)
+    // Wrong wire type on field 1 is a protobuf unknown field; the absent code is the
+    // proto3 default 0, which disagrees with NotFound and matches Ok.
+    let wrong_wire: [u8] = [0x0au8, 0x01u8, 0x00u8]
+    let rejected_wrong_wire: bool = try {
+        let _ = Status.not_found("x").with_details_bin(wrong_wire)?;
+        false
+    } catch {
+        Status { code, .. } => code is .Internal
+    }
+    assert rejected_wrong_wire
+    let keep_wire = Status.ok().with_details_bin(wrong_wire)?
+    let kw = keep_wire.details_wire() ?? []
+    assert std.bytes.eq(kw.view_of(), wrong_wire)
+    // Raw malformed bytes survive trailer parsing once base64 decoding succeeds.
+    let raw_fields: Vec<http.H2Field> = [
+        http.H2Field.new("grpc-status", "5"),
+        http.H2Field.new("grpc-status-details-bin", base64_unpadded(malformed)),
+    ]
+    let raw_tr = parse_trailers(raw_fields)?
+    let raw_details = raw_tr.status_or_fallback(200).details_wire() ?? []
+    assert std.bytes.eq(raw_details.view_of(), malformed)
+
+    let mismatch_wire: [u8] = [0x08u8, 0x07u8]
+    let mismatch_fields: Vec<http.H2Field> = [
+        http.H2Field.new("grpc-status", "5"),
+        http.H2Field.new("grpc-status-details-bin", base64_unpadded(mismatch_wire)),
+    ]
+    assert st_wire_field_code(mismatch_fields) is .Internal
+    let dup_fields: Vec<http.H2Field> = [
+        http.H2Field.new("grpc-status", "5"),
+        http.H2Field.new("grpc-status-details-bin", "CAU"),
+        http.H2Field.new("grpc-status-details-bin", "CAU"),
+    ]
+    assert st_wire_field_code(dup_fields) is .Internal
+    let orphan_fields: Vec<http.H2Field> = [
+        http.H2Field.new("grpc-status-details-bin", "CAU"),
+    ]
+    assert st_wire_field_code(orphan_fields) is .Internal
+    let bad_b64_fields: Vec<http.H2Field> = [
+        http.H2Field.new("grpc-status", "5"),
+        http.H2Field.new("grpc-status-details-bin", "!!!!"),
+    ]
+    assert st_wire_field_code(bad_b64_fields) is .Internal
+}
+
+test "status literals without details stay source compatible" {
+    let old = Status { code: .NotFound, message: "old" }
+    assert old.code is .NotFound && old.message == "old"
+    assert old.details_wire() is .None
+}
+
+test "encode_status_message SIMD continuation handles leading/trailing spaces and escapes past 32 bytes" {
+    assert encode_status_message(" ") == "%20"
+    assert encode_status_message(" a ") == "%20a%20"
+    assert encode_status_message("a% b ") == "a%25 b%20"
+    let mid: str = "0123456789abcdef0123456789abcdef"
+    let msg: str = " %${mid}%${mid}é "
+    let want: str = "%20%25${mid}%25${mid}%C3%A9%20"
+    assert encode_status_message(msg) == want
+    let want_b: [u8] = want
+    assert std.bytes.eq(encode_status_message_vec(msg).view_of(), want_b)
+    assert std.bytes.eq(encode_status_message_vec(mid).view_of(), mid)
+}
+
+test "grpc-message encode and decode handle stack-tier boundaries, edge spaces, and malformed escapes" {
+    assert encode_status_message("") == ""
+    assert encode_status_message(" ") == "%20"
+    assert encode_status_message("  ") == "%20%20"
+    assert encode_status_message(" a") == "%20a"
+    assert encode_status_message("a ") == "a%20"
+    assert encode_status_message(" % ") == "%20%25%20"
+    for n in [20u64, 21u64, 22u64, 63u64, 64u64, 65u64, 128u64, 256u64, 300u64] {
+        // Leading/trailing space only at each tier boundary.
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        for i in 0u64..n { b.push_byte(if i == 0u64 || i + 1u64 == n { ' ' } else { 'a' }) }
+        let s: str = (move b).into_str_lossy()
+        let enc: str = encode_status_message(s)
+        assert decode_status_message(enc) == s
+        assert std.bytes.eq(encode_status_message_vec(s).view_of(), enc)
+        // Dense consecutive UTF-8 & control escapes.
+        let d: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        for i in 0u64..n {
+            if (i % 4u64) == 0u64 { d.push_str("é") } else if (i % 4u64) == 1u64 { d.push_byte('%') } else { d.push_byte('x') }
+        }
+        let ds: str = (move d).into_str_lossy()
+        let de: str = encode_status_message(ds)
+        assert decode_status_message(de) == ds
+        assert std.bytes.eq(encode_status_message_vec(ds).view_of(), de)
+    }
+    // Malformed escapes across short (<=64), medium (65..=256), and long (>256) decode tiers.
+    for pad_len in [10u64, 80u64, 300u64] {
+        let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pad_len)
+        for _ in 0u64..pad_len { p.push_byte('z') }
+        let pad: str = (move p).into_str_lossy()
+        assert decode_status_message("${pad}%20+%2b") == "${pad} ++"
+        assert decode_status_message("${pad}%20+%2b%ZZ%%41%") == "${pad} ++%ZZ%A%"
+        assert decode_status_message("${pad}%2") == "${pad}%2"
+        assert decode_status_message("${pad}%c3%a9") == "${pad}é"
+        // Valid escapes producing invalid UTF-8 turn into U+FFFD at every tier.
+        let inv: str = decode_status_message("${pad}%FF%20")
+        assert inv.len == pad_len + 4u64
+    }
+    // Exact-output trailing-space encoding in the 22..=64B stack tier (plus 1B and >64B).
+    assert encode_status_message(" ") == "%20"
+    for total in [22u64, 32u64, 64u64, 65u64] {
+        let body_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total - 1u64)
+        for _ in 0u64..(total - 1u64) { body_b.push_byte('a') }
+        let body: str = (move body_b).into_str_lossy()
+        let want: str = "${body}%20"
+        let got: str = encode_status_message("${body} ")
+        assert got == want
+        assert std.bytes.eq(encode_status_message_vec("${body} ").view_of(), want)
+    }
+    // Zero heap allocations for short SSO-fitting percent encode/decode.
+    if std.perf.steps() == 0u64 {
+        let a0: u64 = std.perf.heap_allocs()
+        let e_sso: str = encode_status_message(" bad%20value\n")
+        let d_sso: str = decode_status_message(e_sso)
+        assert std.perf.heap_allocs() == a0
+        assert d_sso == " bad%20value\n"
+    }
+}

@@ -1,0 +1,895 @@
+/// Scoped transaction handle, `tx`/`tx_write`/`tx_with` helpers, and the `InTx` rebinding layer.
+namespace sql;
+
+/// Linear handle identifying an active transaction opened via `tx_with`.
+/// Guaranteed to be consumed by `tx_with`'s `defer` rollback guard.
+pub linear struct Tx {
+    priv id: u64,
+    priv committed: bool,
+}
+
+/// Return the underlying backend transaction identifier (for passing to `sql.InTx`).
+@inline
+pub fn Tx.id(tx: Tx) -> u64 { tx.id }
+
+/// Run `body` inside a transaction started with `mode`.
+/// Commits on normal return; rolls back on error or failed commit while preserving the primary error.
+@inline
+pub fn tx_with<T>(
+    mode: TxMode,
+    body: |mut Tx| -> T from { body } fails E,
+) -> T needs { Db } fails { Error, E } {
+    let handle = Tx { id: Db.begin(mode)?, committed: false }
+    defer {
+        let Tx { id, committed } = move handle
+        if !committed { let _ = (try Db.rollback(id)).ok() }
+    }
+    let out = body(mut handle)?
+    Db.commit(handle.id)?
+    handle.committed = true
+    out
+}
+
+/// Run `body` inside a `TxMode.Deferred` transaction.
+/// Inlines the guard directly rather than forwarding `body` to `tx_with`, because block-taking
+/// `@inline` callees cannot forward their closure parameter as a value during CFG expansion.
+@inline
+pub fn tx<T>(
+    body: |mut Tx| -> T from { body } fails E,
+) -> T needs { Db } fails { Error, E } {
+    let handle = Tx { id: Db.begin(TxMode.Deferred)?, committed: false }
+    defer {
+        let Tx { id, committed } = move handle
+        if !committed { let _ = (try Db.rollback(id)).ok() }
+    }
+    let out = body(mut handle)?
+    Db.commit(handle.id)?
+    handle.committed = true
+    out
+}
+
+/// Run `body` inside a `TxMode.Immediate` transaction (acquires the write lock upfront on SQLite WAL).
+/// Inlines the guard directly rather than forwarding `body` to `tx_with`.
+@inline
+pub fn tx_write<T>(
+    body: |mut Tx| -> T from { body } fails E,
+) -> T needs { Db } fails { Error, E } {
+    let handle = Tx { id: Db.begin(TxMode.Immediate)?, committed: false }
+    defer {
+        let Tx { id, committed } = move handle
+        if !committed { let _ = (try Db.rollback(id)).ok() }
+    }
+    let out = body(mut handle)?
+    Db.commit(handle.id)?
+    handle.committed = true
+    out
+}
+
+/// Run `body` inside a nested savepoint when `Db` is rebound by `InTx`.
+///
+/// Calls `Db.begin(TxMode.Deferred)` on entry (`SAVEPOINT sp_N` under `InTx`), `Db.commit`
+/// (`RELEASE SAVEPOINT sp_N`) on normal return, and `Db.rollback` (`ROLLBACK TO SAVEPOINT sp_N`
+/// followed by `RELEASE SAVEPOINT sp_N`) on failure or failed release while preserving the
+/// primary error and any `InTx` poison state.
+///
+/// Call inside `provide { sql.InTx(tx.id()) }` via a `needs { Db }` helper (matching `sql.tx`,
+/// because `@inline` block expansion rejects calling it directly inside a stacked stateful `InTx`
+/// `provide` block); calling directly on a top-level single-writer `Db` (such as `sql.sqlite`)
+/// begins a transaction without rebinding `Db`.
+/// Inlines the guard directly rather than forwarding `body` to `tx_with`, because block-taking
+/// `@inline` callees cannot forward their closure parameter as a value during CFG expansion.
+@inline
+pub fn savepoint<T>(
+    body: || -> T from { body } fails E,
+) -> T needs { Db } fails { Error, E } {
+    let sp_id: u64 = Db.begin(TxMode.Deferred)?
+    let committed: bool = false
+    defer {
+        if !committed { let _ = (try Db.rollback(sp_id)).ok() }
+    }
+    let out = body()?
+    Db.commit(sp_id)?
+    committed = true
+    out
+}
+
+/// Build `q` for `Db.dialect()`, execute it inside `tx` (forwarding its effective `stmt_id`),
+/// and decode every returned row into `T`. Fails without calling `Db` on a deferred error.
+pub fn Tx.query_as<T: Row>(tx: Tx, q: Query) -> Vec<T> needs { Db } fails { Error } {
+    let rows = query_run_rows(TxScope.In(tx.id), BatchKind.Query, q)?
+    decode_rows_all<T>(rows)?
+}
+
+/// Build `q` for `Db.dialect()`, execute it inside `tx`, and decode the single returned row into `T`.
+pub fn Tx.query_one<T: Row>(tx: Tx, q: Query) -> T needs { Db } fails { Error } {
+    let rows = query_run_rows(TxScope.In(tx.id), BatchKind.Query, q)?
+    decode_rows_one<T>(rows)?
+}
+
+/// Build `q` for `Db.dialect()`, execute it inside `tx`, and decode at most one returned row into `T`.
+pub fn Tx.query_opt<T: Row>(tx: Tx, q: Query) -> Option<T> needs { Db } fails { Error } {
+    let rows = query_run_rows(TxScope.In(tx.id), BatchKind.Query, q)?
+    decode_rows_opt<T>(rows)?
+}
+
+/// Build `q` for `Db.dialect()`, execute it inside `tx` expecting one row with one column, decoded
+/// via `FromVal`. Accepts empty `Rows.columns` metadata and rejects `columns.len() > 1`. Fails
+/// with `Error.NotFound` on 0 rows and `Error.Decode` on >1 row, !=1 column, or decode error.
+pub fn Tx.scalar<T: FromVal>(tx: Tx, q: Query) -> T needs { Db } fails { Error } {
+    let rows = query_run_rows(TxScope.In(tx.id), BatchKind.Query, q)?
+    decode_scalar<T>(rows)?
+}
+
+/// Build `q` for `Db.dialect()`, execute it inside `tx` expecting zero or one row with one column,
+/// decoded via `FromVal`. Returns `None` on 0 rows or a `NULL` cell; fails with `Error.Decode`
+/// on >1 row, !=1 column, or a `FromVal` decode error.
+pub fn Tx.scalar_opt<T: FromVal>(tx: Tx, q: Query) -> Option<T> needs { Db } fails { Error } {
+    let rows = query_run_rows(TxScope.In(tx.id), BatchKind.Query, q)?
+    decode_scalar_opt<T>(rows)?
+}
+
+/// Build `q` for `Db.dialect()`, execute it inside `tx` (forwarding its effective `stmt_id`),
+/// and return the affected row count.
+pub fn Tx.exec(tx: Tx, q: Query) -> i64 needs { Db } fails { Error } {
+    query_run_exec(TxScope.In(tx.id), q)?
+}
+
+/// Build `q` for `Db.dialect()`, execute a `RETURNING` statement inside `tx`, and decode the
+/// single returned row.
+pub fn Tx.returning_one<T: Row>(tx: Tx, q: Query) -> T needs { Db } fails { Error } {
+    let rows = query_run_rows(TxScope.In(tx.id), BatchKind.Returning, q)?
+    decode_rows_one<T>(rows)?
+}
+
+/// Build `q` for `Db.dialect()`, execute a `RETURNING` statement inside `tx`, and decode at most
+/// one returned row.
+pub fn Tx.returning_opt<T: Row>(tx: Tx, q: Query) -> Option<T> needs { Db } fails { Error } {
+    let rows = query_run_rows(TxScope.In(tx.id), BatchKind.Returning, q)?
+    decode_rows_opt<T>(rows)?
+}
+
+/// Build `q` for `Db.dialect()`, execute a `RETURNING` statement inside `tx`, and decode every
+/// returned row.
+pub fn Tx.returning_all<T: Row>(tx: Tx, q: Query) -> Vec<T> needs { Db } fails { Error } {
+    let rows = query_run_rows(TxScope.In(tx.id), BatchKind.Returning, q)?
+    decode_rows_all<T>(rows)?
+}
+
+@derive(Copy, Eq)
+priv struct SavepointSlot {
+    priv handle: u64,
+    priv seq: u64,
+}
+
+priv struct InTxState {
+    priv live: Vec<SavepointSlot>,
+    priv next_handle: u64,
+    priv next_seq: u64,
+    priv poisoned: bool,
+}
+
+priv const U64_MAX: u64 = 18446744073709551615u64
+
+priv fn new_in_tx_state() -> std.sync.Mutex<InTxState> {
+    std.sync.Mutex.new<InTxState>(InTxState {
+        live: Vec.new<SavepointSlot>(),
+        next_handle: 1u64,
+        next_seq: 1u64,
+        poisoned: false,
+    })
+}
+
+/// Package-internal SSOT for managed savepoint SQL (`SAVEPOINT sp_<n>`,
+/// `RELEASE SAVEPOINT sp_<n>`, `ROLLBACK TO SAVEPOINT sp_<n>`), shared by
+/// `Db.run_savepoint`'s default body and backend overrides such as `sql.pg`.
+pub fn sql.internal.savepoint_op_sql(op: SavepointOp, n: u64) -> str {
+    let prefix: str = match op {
+        SavepointOp.Save => "SAVEPOINT ",
+        SavepointOp.Release => "RELEASE SAVEPOINT ",
+        SavepointOp.Rollback => "ROLLBACK TO SAVEPOINT ",
+    }
+    let s: str = str_reserve_heap(prefix.len() + 3u64 + std.text.decimal_len(n))
+    s.push(prefix)
+    s.push("sp_")
+    s.push_u64(n)
+    s
+}
+
+priv fn savepoint_op_sql(op: SavepointOp, n: u64) -> str {
+    sql.internal.savepoint_op_sql(op, n)
+}
+
+/// Allocate the next monotonic savepoint handle, skipping `tx_id`.
+/// Reserves `0` as the exhausted sentinel for `cur` / `after` without overflowing `u64`.
+priv fn next_savepoint_handle(tx_id: u64, cur: u64) -> (u64, u64) fails { Error } {
+    if cur == 0u64 { fail Error.Transaction }
+    let h = if cur == tx_id {
+        if cur == U64_MAX { fail Error.Transaction }
+        cur + 1u64
+    } else {
+        cur
+    }
+    let after = if h == U64_MAX { 0u64 } else { h + 1u64 }
+    (h, after)
+}
+
+/// Allocate the next monotonic savepoint sequence number (`sp_<seq>`), using `0` as exhausted.
+priv fn next_savepoint_seq(cur: u64) -> (u64, u64) fails { Error } {
+    if cur == 0u64 { fail Error.Transaction }
+    let after = if cur == U64_MAX { 0u64 } else { cur + 1u64 }
+    (cur, after)
+}
+
+priv fn is_top_handle(live: Vec<SavepointSlot>, handle: u64) -> bool {
+    let n: u64 = live.len()
+    n > 0u64 && live[n - 1u64].handle == handle
+}
+
+priv fn check_in_tx_scope(tx_id: u64, st: InTxState, scope: TxScope) fails { Error } {
+    if st.poisoned { fail Error.Transaction }
+    match scope {
+        TxScope.Auto => (),
+        TxScope.In(sp_id) => {
+            if sp_id != tx_id && !is_top_handle(st.live, sp_id) {
+                fail Error.Transaction
+            }
+        },
+    }
+}
+
+priv fn is_live_handle(live: Vec<SavepointSlot>, handle: u64) -> bool {
+    let n: u64 = live.len()
+    if n == 0u64 { return false }
+    let last: u64 = live[n - 1u64].handle
+    if last == handle { return true }
+    if n == 1u64 || handle < live[0u64].handle || handle > last { return false }
+    let lo: u64 = 0u64
+    let hi: u64 = n - 1u64
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = live[mid].handle
+        if h == handle { return true }
+        if h < handle { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+priv fn in_tx_alloc_seq(mut st: InTxState) -> u64 needs { Db } fails { Error } {
+    match Db.in_tx_signal(InTxSignal.AllocSeq) {
+        Option.Some { value: seq } => {
+            if seq == 0u64 { fail Error.Transaction }
+            seq
+        },
+        Option.None => {
+            let (seq, after_seq) = next_savepoint_seq(st.next_seq)?
+            st.next_seq = after_seq
+            seq
+        },
+    }
+}
+
+priv fn in_tx_signal_handle(
+    tx_id: u64,
+    state: std.sync.Mutex<InTxState>,
+    sig: InTxSignal,
+) -> Option<u64> needs { Db } {
+    state.with(|mut st: InTxState| -> Option<u64> {
+        match sig {
+            InTxSignal.AllocSeq => {
+                if st.poisoned { return Option.Some { value: 0u64 } }
+                match Db.in_tx_signal(sig) {
+                    Option.Some { value } => Option.Some { value },
+                    Option.None => match (try next_savepoint_seq(st.next_seq)) {
+                        Result.Ok { value: (seq, after) } => {
+                            st.next_seq = after
+                            Option.Some { value: seq }
+                        },
+                        Result.Err { .. } => Option.Some { value: 0u64 },
+                    },
+                }
+            },
+            InTxSignal.PoisonSameId { tx_id: target } => {
+                if target == tx_id {
+                    st.poisoned = true
+                    Option.Some { value: 1u64 }
+                } else {
+                    Option.None
+                }
+            },
+        }
+    })
+}
+
+@derive(Copy, Eq)
+priv enum SavepointRoute { Managed, Direct }
+
+priv fn in_tx_savepoint_handle(
+    tx_id: u64,
+    state: std.sync.Mutex<InTxState>,
+    child_tx_id: u64,
+    op: SavepointOp,
+    seq: u64,
+    route: SavepointRoute,
+) needs { Db } fails { Error } {
+    state.with(|mut st: InTxState| -> () {
+        check_in_tx_scope(tx_id, st, TxScope.In(child_tx_id))?
+        if seq == 0u64 || sp_live_contains(st.live, seq) { fail Error.Usage }
+        match route {
+            SavepointRoute.Managed => Db.in_tx_savepoint(tx_id, op, seq)?,
+            SavepointRoute.Direct => Db.run_savepoint(tx_id, op, seq)?,
+        }
+    })
+}
+
+priv fn in_tx_begin_locked(tx_id: u64, mut st: InTxState) -> u64 needs { Db } fails { Error } {
+    let (h, after_h) = next_savepoint_handle(tx_id, st.next_handle)?
+    let seq = in_tx_alloc_seq(mut st)?
+    st.next_handle = after_h
+    let _ = Db.in_tx_savepoint(tx_id, .Save, seq)?
+    st.live.push(SavepointSlot { handle: h, seq })
+    h
+}
+
+priv fn in_tx_begin(tx_id: u64, state: std.sync.Mutex<InTxState>) -> u64 needs { Db } fails { Error } {
+    state.with({ (mut st: InTxState) -> u64 =>
+        if st.poisoned { fail .Transaction }
+        in_tx_begin_locked(tx_id, mut st)?
+    })
+}
+
+priv fn in_tx_begin_with_foreign_keys(
+    tx_id: u64,
+    state: std.sync.Mutex<InTxState>,
+    mode: ForeignKeysMode,
+) -> (u64, ForeignKeysMode) needs { Db } fails { Error } {
+    state.with({ (mut st: InTxState) -> (u64, ForeignKeysMode) =>
+        if st.poisoned { fail .Transaction }
+        if !(Db.dialect() is .Sqlite) { fail .Usage }
+        let rows = db_run_rows(.In(tx_id), .Query, "PRAGMA foreign_keys", [], 0)?
+        let prior: ForeignKeysMode = if decode_scalar<bool>(rows)? { .On } else { .Off }
+        if prior != mode { fail .Transaction }
+        (in_tx_begin_locked(tx_id, mut st)?, prior)
+    })
+}
+
+priv fn in_tx_commit(tx_id: u64, state: std.sync.Mutex<InTxState>, sp_id: u64) needs { Db } fails { Error } {
+    state.with(|mut st: InTxState| -> () {
+        if st.poisoned { fail Error.Transaction }
+        let n = st.live.len()
+        if n == 0u64 { fail Error.Transaction }
+        let top = st.live[n - 1u64]
+        if top.handle != sp_id { fail Error.Transaction }
+        let _ = Db.in_tx_savepoint(tx_id, SavepointOp.Release, top.seq)?
+        st.live.truncate(n - 1u64)
+    })
+}
+
+priv fn in_tx_rollback(tx_id: u64, state: std.sync.Mutex<InTxState>, sp_id: u64) needs { Db } fails { Error } {
+    state.with(|mut st: InTxState| -> () {
+        if st.poisoned { fail Error.Transaction }
+        let n = st.live.len()
+        if n == 0u64 { fail Error.Transaction }
+        let top = st.live[n - 1u64]
+        if top.handle != sp_id {
+            if is_live_handle(st.live, sp_id) {
+                st.poisoned = true
+            }
+            fail Error.Transaction
+        }
+        try {
+            let _ = Db.in_tx_savepoint(tx_id, SavepointOp.Rollback, top.seq)?
+        } catch {
+            e => {
+                st.poisoned = true
+                fail e
+            }
+        }
+        try {
+            let _ = Db.in_tx_savepoint(tx_id, SavepointOp.Release, top.seq)?
+        } catch {
+            e => {
+                st.poisoned = true
+                fail e
+            }
+        }
+        st.live.truncate(n - 1u64)
+    })
+}
+
+priv fn in_tx_teardown(tx_id: u64, state: std.sync.Mutex<InTxState>) needs { Db } {
+    let poisoned: bool = state.with(|mut st: InTxState| -> bool { st.poisoned })
+    if poisoned {
+        // Teardown rollback is best-effort; the transaction is already poisoned and the primary error stands.
+        if (try Db.rollback(tx_id)).is_err() {
+            let _ = Db.in_tx_signal(InTxSignal.PoisonSameId { tx_id })
+        }
+    }
+}
+
+@derive(Copy)
+priv enum UescapeKind { None, Byte(u8), Unsupported }
+
+@derive(Copy)
+priv enum SpWord {
+    Empty { at: u64 },
+    Plain { lo: u64, hi: u64 },
+    Quoted { lo: u64, hi: u64 },
+    UIdent { lo: u64, hi: u64, qend: u64, uescape: UescapeKind },
+}
+
+@inline
+priv fn sp_word_end(w: SpWord) -> u64 {
+    match w {
+        .Empty { at } => at,
+        .Plain { hi, .. } | .Quoted { hi, .. } | .UIdent { hi, .. } => hi,
+    }
+}
+
+@inline
+priv fn sp_word_is_kw(bs: [u8], w: SpWord, kw: str) -> bool {
+    match w {
+        .Plain { lo, hi } => lo <= hi && hi <= bs.len() && std.bytes.eq_ignore_ascii_case(bs, lo, hi, kw),
+        _ => false,
+    }
+}
+
+priv fn sp_valid_uescape_byte(b: u8) -> bool {
+    b >= 1u8 && b < 128u8 && !is_ascii_ws(b) && b != 34u8 && b != 39u8 && b != 43u8 && std.enc.hex_nibble(b) is .None
+}
+
+priv fn sp_parse_hex_u32(bs: [u8], start: u64, digits: u64) -> Option<u32> {
+    let cp: u32 = 0u32
+    for j in 0u64..digits {
+        let .Some(hv) = std.enc.hex_nibble(bs[start + j]) else { return Option.None }
+        cp = cp * 16u32 + hv.to_u32()
+    }
+    Option.Some(cp)
+}
+
+/// Scan a positive decimal `u64` (no leading `'0'`) starting at `start` up to `limit`, returning
+/// `(end, Option.Some(value))` or `(end, Option.None)` when absent or overflowing (with `end` past
+/// the trailing digit run).
+priv fn sp_scan_pos_u64(bs: [u8], start: u64, limit: u64) -> (u64, Option<u64>) {
+    if start >= limit || bs[start] < 49u8 || bs[start] > 57u8 { return (start, Option.None) }
+    let k: u64 = start
+    let acc: u64 = 0u64
+    let overflow: bool = false
+    while k < limit {
+        let b: u8 = bs[k]
+        if b < 48u8 || b > 57u8 { break }
+        if !overflow {
+            let d: u64 = (b - 48u8).to_u64()
+            if acc > (U64_MAX - d) / 10u64 { overflow = true } else { acc = acc * 10u64 + d }
+        }
+        k += 1u64
+    }
+    if overflow { (k, Option.None) } else { (k, Option.Some(acc)) }
+}
+
+priv fn sp_read_uescape_byte(bs: [u8], epos: u64, n: u64) -> (bool, u8, u64) {
+    if epos + 1u64 < n && (bs[epos] == 69u8 || bs[epos] == 101u8) && bs[epos + 1u64] == 39u8 {
+        if epos + 4u64 < n && bs[epos + 2u64] == 92u8 && bs[epos + 3u64] == 92u8 && bs[epos + 4u64] == 39u8 && (epos + 5u64 == n || bs[epos + 5u64] != 39u8) {
+            return (true, 92u8, epos + 5u64)
+        }
+        if epos + 3u64 < n && bs[epos + 2u64] != 92u8 && bs[epos + 3u64] == 39u8 && (epos + 4u64 == n || bs[epos + 4u64] != 39u8) && sp_valid_uescape_byte(bs[epos + 2u64]) {
+            return (true, bs[epos + 2u64], epos + 4u64)
+        }
+        return (false, 0u8, epos)
+    }
+    if epos + 2u64 < n && bs[epos] == 39u8 && bs[epos + 2u64] == 39u8 && (epos + 3u64 == n || bs[epos + 3u64] != 39u8) && sp_valid_uescape_byte(bs[epos + 1u64]) {
+        return (true, bs[epos + 1u64], epos + 3u64)
+    }
+    (false, 0u8, epos)
+}
+
+priv fn sp_is_uident_start(bs: [u8], i: u64, n: u64, syn: SpanSyntax) -> bool {
+    syn.dollar_quote && (bs[i] == 85u8 || bs[i] == 117u8) && i + 2u64 < n && bs[i + 1u64] == 38u8 && bs[i + 2u64] == 34u8
+}
+
+/// Inspect an optional PostgreSQL `UESCAPE` clause immediately following a `U&"..."` identifier
+/// without recursion. On an unsupported explicit clause (such as `E'\x21'`, `$$!$$`, or
+/// newline-continued string literals), returns `(Unsupported, kw_end)` stopping right after the
+/// `UESCAPE` keyword so statement splitting never skips past a subsequent `;`.
+priv fn sp_scan_opt_uescape(s: str, bs: [u8], after_q: u64, n: u64, syn: SpanSyntax) -> (UescapeKind, u64) {
+    let u0: u64 = sp_skip_ws_comments(s, bs, after_q, syn)
+    if n >= u0 && n - u0 >= 7u64 && std.bytes.eq_ignore_ascii_case(bs, u0, u0 + 7u64, "uescape") {
+        let kw_end: u64 = u0 + 7u64
+        if kw_end < n && is_pg_ident_char(bs[kw_end]) { return (UescapeKind.None, after_q) }
+        let epos: u64 = sp_skip_ws_comments(s, bs, kw_end, syn)
+        let (ok, eb, end) = sp_read_uescape_byte(bs, epos, n)
+        if !ok { return (UescapeKind.Unsupported, kw_end) }
+        let after_e: u64 = sp_skip_ws_comments(s, bs, end, syn)
+        if after_e < n && bs[after_e] == 39u8 {
+            let has_nl: bool = for j in end..after_e {
+                if bs[j] == 10u8 || bs[j] == 13u8 { break true }
+            } else {
+                false
+            }
+            if has_nl { return (UescapeKind.Unsupported, kw_end) }
+        }
+        return (UescapeKind.Byte(eb), end)
+    }
+    (UescapeKind.None, after_q)
+}
+
+priv fn sp_parse_live_unquoted(bs: [u8], aa: u64, bb: u64, live: Vec<SavepointSlot>) -> bool {
+    if bb - aa < 4u64 { return false }
+    if std.text.ascii_lower(bs[aa]) != 115u8 || std.text.ascii_lower(bs[aa + 1u64]) != 112u8 || bs[aa + 2u64] != 95u8 {
+        return false
+    }
+    let (end, val) = sp_scan_pos_u64(bs, aa + 3u64, bb)
+    end == bb && val is Option.Some(seq) && sp_live_contains(live, seq)
+}
+
+priv fn sp_parse_live_uident(bs: [u8], lo: u64, qend: u64, uk: UescapeKind, live: Vec<SavepointSlot>) -> bool {
+    let esc: u8 = match uk {
+        UescapeKind.None => 92u8,
+        UescapeKind.Byte(eb) => eb,
+        UescapeKind.Unsupported => return true,
+    }
+    let buf: [u8; 24] = [0u8; 24]
+    let out_len: u64 = 0u64
+    let k: u64 = lo + 3u64
+    while k < qend {
+        if bs[k] == 34u8 && k + 1u64 < qend && bs[k + 1u64] == 34u8 {
+            return false
+        }
+        if bs[k] == esc {
+            let p: u64 = k + 1u64
+            if p < qend && bs[p] == esc {
+                if out_len >= 23u64 { return false }
+                buf[out_len] = esc
+                out_len += 1u64
+                k = p + 1u64
+                continue
+            }
+            let (hex_at, hex_len, step): (u64, u64, u64) = if p + 6u64 < qend && bs[p] == 43u8 {
+                (p + 1u64, 6u64, 7u64)
+            } else if p + 3u64 < qend {
+                (p, 4u64, 4u64)
+            } else {
+                return false
+            }
+            let .Some(cp) = sp_parse_hex_u32(bs, hex_at, hex_len) else { return false }
+            if cp > 0x7Fu32 || out_len >= 23u64 { return false }
+            buf[out_len] = cp.to_u8()
+            out_len += 1u64
+            k = p + step
+            continue
+        }
+        if out_len >= 23u64 { return false }
+        buf[out_len] = bs[k]
+        out_len += 1u64
+        k += 1u64
+    }
+    sp_parse_live_unquoted(buf, 0u64, out_len, live)
+}
+
+priv fn quoted_word_bounds(bs: [u8], lo: u64, hi: u64) -> Option<(u64, u64)> {
+    if hi > bs.len() || hi < lo || hi - lo < 2 { return .None }
+    let first = bs[lo]
+    let last = bs[hi - 1]
+    let closed = (first == '"' && last == '"')
+        || (first == '\'' && last == '\'')
+        || (first == '`' && last == '`')
+        || (first == '[' && last == ']')
+    if closed { .Some((lo + 1, hi - 1)) } else { .None }
+}
+
+priv fn sp_word_is_live(bs: [u8], w: SpWord, live: Vec<SavepointSlot>) -> bool {
+    match w {
+        .Empty { .. } => false,
+        .Plain { lo, hi } => sp_parse_live_unquoted(bs, lo, hi, live),
+        .Quoted { lo, hi } => match quoted_word_bounds(bs, lo, hi) {
+            .Some((inner_lo, inner_hi)) => sp_parse_live_unquoted(bs, inner_lo, inner_hi, live),
+            .None => false,
+        },
+        .UIdent { lo, qend, uescape, .. } => sp_parse_live_uident(bs, lo, qend, uescape, live),
+    }
+}
+
+priv fn sp_live_contains(live: Vec<SavepointSlot>, seq: u64) -> bool {
+    for slot in live {
+        if slot.seq == seq { return true }
+    }
+    false
+}
+
+priv fn sp_may_mention_live(bs: [u8], live: Vec<SavepointSlot>) -> bool {
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let b: u8 = bs[i]
+        if (b == 85u8 || b == 117u8) && bs[i + 1u64] == 38u8 && bs[i + 2u64] == 34u8 {
+            return true
+        }
+        if std.text.ascii_lower(b) == 115u8
+            && std.text.ascii_lower(bs[i + 1u64]) == 112u8
+            && bs[i + 2u64] == 95u8
+        {
+            let (k, val) = sp_scan_pos_u64(bs, i + 3u64, n)
+            if k > i + 3u64 {
+                match val {
+                    Option.Some(seq) => if sp_live_contains(live, seq) { return true },
+                    Option.None => (),
+                }
+                i = k
+                continue
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sp_skip_ws_comments(s: str, bs: [u8], start: u64, syn: SpanSyntax) -> u64 {
+    let n: u64 = bs.len()
+    let i: u64 = start
+    while i < n {
+        if is_ascii_ws(bs[i]) {
+            i += 1u64
+            continue
+        }
+        if bs[i] == 45u8 || bs[i] == 47u8 || (syn.hash_comment && bs[i] == 35u8) {
+            match (try scan_sql_span_with(s, i, syn)) {
+                Result.Ok(.LineComment { end }) | Result.Ok(.BlockComment { end }) => {
+                    if end > i { i = end } else { i += 1u64 }
+                    continue
+                },
+                Result.Err(_) => return n,
+                _ => break,
+            }
+        }
+        break
+    }
+    i
+}
+
+/// Read the next SQL word for the live-savepoint guard. Deliberately accepts `"..."`, `'...'`,
+/// `` `...` ``, and `[...]` across all dialects (without gating on `syn.backtick`/`syn.bracket`)
+/// so `sql_touches_live_savepoint` rejects e.g. `SAVEPOINT [sp_1]` uniformly without forcing an
+/// extra `Db.dialect()` round-trip (those forms are invalid savepoint SQL where unsupported).
+priv fn sp_read_word(s: str, bs: [u8], start: u64, syn: SpanSyntax) -> SpWord {
+    let n: u64 = bs.len()
+    let i: u64 = sp_skip_ws_comments(s, bs, start, syn)
+    if i >= n { return SpWord.Empty { at: n } }
+    let b: u8 = bs[i]
+    if b == 91u8 {
+        let end: u64 = match (try skip_sql_bracket_ident(s, i)) { .Ok(e) => e, .Err(_) => n }
+        return SpWord.Quoted { lo: i, hi: end }
+    }
+    if b == 34u8 || b == 39u8 || b == 96u8 {
+        let end: u64 = match (try skip_sql_quoted(s, i, b, false)) { .Ok(e) => e, .Err(_) => n }
+        return SpWord.Quoted { lo: i, hi: end }
+    }
+    if sp_is_uident_start(bs, i, n, syn) {
+        let .Ok(after_q) = (try skip_sql_quoted(s, i + 2u64, 34u8, false)) else {
+            return SpWord.Quoted { lo: i, hi: n }
+        }
+        let (uescape, end) = sp_scan_opt_uescape(s, bs, after_q, n, syn)
+        return SpWord.UIdent { lo: i, hi: end, qend: after_q - 1u64, uescape }
+    }
+    if is_pg_ident_char(b) {
+        let k: u64 = i
+        while k < n && is_pg_ident_char(bs[k]) {
+            k += 1u64
+        }
+        return SpWord.Plain { lo: i, hi: k }
+    }
+    SpWord.Empty { at: i }
+}
+
+priv fn sp_skip_to_semi(s: str, bs: [u8], start: u64, syn: SpanSyntax) -> u64 {
+    let n: u64 = bs.len()
+    let i: u64 = start
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 59u8 { return i + 1u64 }
+        if (is_sql_special_byte(b) && b != 63u8) || (syn.hash_comment && b == 35u8) {
+            match (try scan_sql_span_with(s, i, syn)) {
+                Result.Ok(.Quote { end }) | Result.Ok(.LineComment { end }) | Result.Ok(.BlockComment { end }) => {
+                    if end > i { i = end } else { i += 1u64 }
+                    continue
+                },
+                Result.Err(_) => return n,
+                Result.Ok(.Plain) => {
+                    i += 1u64
+                    continue
+                },
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn sql_touches_live_savepoint_with(s: str, live: Vec<SavepointSlot>, dialect: Dialect) -> bool {
+    if live.len() == 0u64 { return false }
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = if is_utf8_bom_at(s, 0u64) { 3u64 } else { 0u64 }
+    let syn: SpanSyntax = span_syntax_for(dialect)
+    while i < n {
+        let w1: SpWord = sp_read_word(s, bs, i, syn)
+        if sp_word_is_kw(bs, w1, "savepoint") {
+            if sp_word_is_live(bs, sp_read_word(s, bs, sp_word_end(w1), syn), live) { return true }
+        } else if sp_word_is_kw(bs, w1, "release") {
+            let w2: SpWord = sp_read_word(s, bs, sp_word_end(w1), syn)
+            if sp_word_is_kw(bs, w2, "savepoint") {
+                if sp_word_is_live(bs, sp_read_word(s, bs, sp_word_end(w2), syn), live) { return true }
+            } else if sp_word_is_live(bs, w2, live) {
+                return true
+            }
+        } else if sp_word_is_kw(bs, w1, "rollback") {
+            let wt: SpWord = sp_read_word(s, bs, sp_word_end(w1), syn)
+            if sp_word_is_kw(bs, wt, "transaction") {
+                wt = sp_read_word(s, bs, sp_word_end(wt), syn)
+                // SQLite allows an optional transaction name after TRANSACTION before TO
+                // (including a quoted identifier such as `ROLLBACK TRANSACTION "to" TO sp_1`).
+                if !(wt is .Empty { .. }) && !sp_word_is_kw(bs, wt, "to") {
+                    wt = sp_read_word(s, bs, sp_word_end(wt), syn)
+                }
+            } else if sp_word_is_kw(bs, wt, "work") {
+                wt = sp_read_word(s, bs, sp_word_end(wt), syn)
+            }
+            if sp_word_is_kw(bs, wt, "to") {
+                let w3: SpWord = sp_read_word(s, bs, sp_word_end(wt), syn)
+                if sp_word_is_kw(bs, w3, "savepoint") {
+                    if sp_word_is_live(bs, sp_read_word(s, bs, sp_word_end(w3), syn), live) { return true }
+                } else if sp_word_is_live(bs, w3, live) {
+                    return true
+                }
+            }
+        }
+        i = sp_skip_to_semi(s, bs, sp_word_end(w1), syn)
+    }
+    false
+}
+
+priv fn sql_touches_live_savepoint(s: str, live: Vec<SavepointSlot>) -> bool needs { Db } {
+    if live.len() == 0u64 { return false }
+    let bs: [u8] = s
+    if !sp_may_mention_live(bs, live) { return false }
+    let r_sq: bool = sql_touches_live_savepoint_with(s, live, Dialect.Sqlite)
+    let r_pg: bool = sql_touches_live_savepoint_with(s, live, Dialect.Postgres)
+    let r_my: bool = sql_touches_live_savepoint_with(s, live, Dialect.Mysql)
+    if r_sq == r_pg && r_pg == r_my { return r_sq }
+    sql_touches_live_savepoint_with(s, live, Db.dialect())
+}
+
+priv fn in_tx_run(
+    tx_id: u64,
+    state: std.sync.Mutex<InTxState>,
+    scope: TxScope,
+    kind: BatchKind,
+    s: str,
+    params: [Val],
+    stmt_id: u64,
+) -> BatchOut needs { Db } fails { Error } {
+    state.with(|mut st: InTxState| -> BatchOut {
+        check_in_tx_scope(tx_id, st, scope)?
+        if sql_touches_live_savepoint(s, st.live) {
+            fail Error.Usage
+        }
+        Db.run(TxScope.In(tx_id), kind, s, params, stmt_id)?
+    })
+}
+
+priv fn in_tx_exec_script(state: std.sync.Mutex<InTxState>) fails { Error } {
+    state.with(|mut st: InTxState| -> () {
+        if st.poisoned { fail Error.Transaction }
+        fail Error.Usage
+    })
+}
+
+priv fn in_tx_run_batch(
+    tx_id: u64,
+    state: std.sync.Mutex<InTxState>,
+    scope: TxScope,
+    ops: [BatchOp],
+) -> Vec<BatchOut> needs { Db } fails { Error } {
+    state.with(|mut st: InTxState| -> Vec<BatchOut> {
+        check_in_tx_scope(tx_id, st, scope)?
+        for i in 0u64..ops.len() {
+            if sql_touches_live_savepoint(ops[i].sql, st.live) {
+                fail Error.Usage
+            }
+        }
+        Db.run_batch(TxScope.In(tx_id), ops)?
+    })
+}
+
+/// Shadow `Db` inside `provide { sql.InTx(tx.id()) } { ... }` so existing `needs { sql.Db }`
+/// helpers run inside the enclosing transaction `tx_id`, preserving `stmt_id` across both `run`
+/// and `run_batch` (and letting backends pipeline batches inside the transaction).
+///
+/// All fallible `Db` operations are serialized with the outer `Db` under a `Mutex` (infallible
+/// `dialect` forwards directly); `run_batch` holds that `Mutex` across the entire call so
+/// concurrent savepoint operations cannot interleave mid-batch. Nested `begin`/`commit`/`rollback`
+/// ignore `TxMode`, enforce strict LIFO ordering, and allocate distinct monotonic handles (never
+/// colliding with `tx_id`) and savepoint names (`sp_1`, `sp_2`, ...). `begin_with_foreign_keys`
+/// rejects non-SQLite dialects with `Error.Usage`, probes `PRAGMA foreign_keys` via `Db.run` on
+/// `tx_id` (visible to any outer `QueryBudget`/`SlowLog`), rejects `prior != mode` with
+/// `Error.Transaction` without poisoning, and otherwise opens a nested savepoint.
+///
+/// Nested `InTx` layers allocate `sp_<seq>` sequence numbers from the outermost enclosing `InTx`
+/// via `Db.in_tx_signal` (so single-level stays `sp_1`, `sp_2`, ..., nested scopes never collide
+/// on `sp_1`, and raw user SQL such as `SAVEPOINT sp_99` is never rewritten). While a managed
+/// savepoint is live, `run` and `run_batch` reject (with `Error.Usage`, without poisoning) raw SQL
+/// `SAVEPOINT`, `RELEASE [SAVEPOINT]`, or `ROLLBACK [TRANSACTION [name] | WORK] TO [SAVEPOINT]` statements
+/// targeting that live `sp_<seq>` name (including across quoted identifiers, PostgreSQL/DuckDB
+/// `U&"..."` Unicode-quoted identifiers (decoding single-byte `'c'`, `E'c'`, and `E'\\'`
+/// `UESCAPE` clauses and conservatively rejecting other explicit `UESCAPE` forms), comments, and
+/// `;`-separated statements under lex.blood's dialect rules); `InTx` does not prevent other raw
+/// transaction-control SQL such as `COMMIT`/`ROLLBACK` or MySQL `/*!...*/` conditional comments.
+///
+/// `run` and `run_batch` accept `TxScope.Auto`, `TxScope.In(tx_id)`, or
+/// `TxScope.In(top_live_savepoint)` (and `run_savepoint` accepts `tx_id` or
+/// `top_live_savepoint`), rejecting unknown, retired, or non-top live savepoint
+/// handles with `Error.Transaction` without poisoning `InTx`. `run_savepoint` checks poisoned
+/// and scope status before rejecting `seq == 0` or live managed savepoint sequence numbers with
+/// `Error.Usage`, then forwards to the enclosing `Db.run_savepoint` (preserving backend
+/// overrides such as `sql.pg` and outer middleware gating). If `ROLLBACK TO SAVEPOINT`,
+/// cleanup `RELEASE SAVEPOINT`, or an out-of-order rollback of a live non-top savepoint fails,
+/// `InTx` enters a poisoned state and rejects all subsequent fallible operations (including
+/// `exec_script` and empty `run_batch`) with `Error.Transaction`; infallible `dialect` remains
+/// available. `RELEASE SAVEPOINT` is never issued after a failed `ROLLBACK TO`. While healthy,
+/// `exec_script` fails with `Error.Usage`.
+///
+/// When a poisoned `InTx` scope exits (by normal return or failure), its `defer` guard issues a
+/// best-effort `Db.rollback(tx_id)` against the enclosing `Db` (ignoring rollback failures so the
+/// primary error is preserved; a later `Db.commit` is only guaranteed to fail with
+/// `Error.Transaction` once that teardown rollback succeeds and retires the transaction);
+/// healthy exits leave `tx_id` and any unclosed raw savepoints untouched. If a nested `InTx(tx_id)`
+/// shares the enclosing `InTx`'s exact `tx_id` and exits poisoned, its failed
+/// `Db.rollback(tx_id)` propagates poison to the enclosing `InTx` via `Db.in_tx_signal` (while a
+/// direct caller's `Db.rollback(tx_id)` still fails `Error.Transaction` without poisoning). A
+/// nested poisoned `InTx` with its own savepoint handle rolls back that enclosing savepoint
+/// cleanly, leaving the outer `InTx` healthy; if that savepoint rollback fails, the outer `InTx`
+/// becomes poisoned and rolls back its own `tx_id` on exit.
+pub layer InTx(tx_id: u64): Db needs { Db } {
+    let state: std.sync.Mutex<InTxState> = new_in_tx_state()
+    defer in_tx_teardown(tx_id, state)
+
+    fn dialect() -> Dialect { Db.dialect() }
+
+    fn run(scope: TxScope, kind: BatchKind, s: str, params: [Val], stmt_id: u64) -> BatchOut fails { Error } {
+        in_tx_run(tx_id, state, scope, kind, s, params, stmt_id)?
+    }
+
+    fn run_batch(scope: TxScope, ops: [BatchOp]) -> Vec<BatchOut> fails { Error } {
+        in_tx_run_batch(tx_id, state, scope, ops)?
+    }
+
+    fn exec_script(_s: str) fails { Error } {
+        in_tx_exec_script(state)?
+    }
+
+    fn begin(_mode: TxMode) -> u64 fails { Error } {
+        in_tx_begin(tx_id, state)?
+    }
+
+    fn begin_with_foreign_keys(mode: ForeignKeysMode) -> (u64, ForeignKeysMode) fails { Error } {
+        in_tx_begin_with_foreign_keys(tx_id, state, mode)?
+    }
+
+    fn commit(sp_id: u64) fails { Error } {
+        in_tx_commit(tx_id, state, sp_id)?
+    }
+
+    fn rollback(sp_id: u64) fails { Error } {
+        in_tx_rollback(tx_id, state, sp_id)?
+    }
+
+    fn in_tx_signal(sig: InTxSignal) -> Option<u64> {
+        in_tx_signal_handle(tx_id, state, sig)
+    }
+
+    fn run_savepoint(child_tx_id: u64, op: SavepointOp, seq: u64) fails { Error } {
+        in_tx_savepoint_handle(tx_id, state, child_tx_id, op, seq, SavepointRoute.Direct)?
+    }
+
+    fn in_tx_savepoint(child_tx_id: u64, op: SavepointOp, seq: u64) fails { Error } {
+        in_tx_savepoint_handle(tx_id, state, child_tx_id, op, seq, SavepointRoute.Managed)?
+    }
+}

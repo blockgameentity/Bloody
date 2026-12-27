@@ -1,0 +1,634 @@
+/// End-to-end tests for implicit lexical service capture in synchronous, non-`@inline`,
+/// non-escaping `|T| -> R` closures (`BodyAmbient.Scoped`).
+/// Fixtures compile and run through the in-process K2 pipeline (`check_k2_link` / `check_k2_run`)
+/// so the newly built compiler is exercised even when this test file is compiled by the pinned seed.
+namespace blood.check;
+
+priv const LCT_STD_SYNC: str = """
+namespace std;
+pub trait Discard {}
+pub trait Clone {}
+pub trait Copy {}
+namespace std.sync;
+@derive(Copy) pub enum Ordering { Relaxed, Acquire, Release, AcqRel, SeqCst }
+@interior_mut
+pub linear struct Atomic<T> { priv cell: T }
+pub fn Atomic.new<T: std.Copy>(move v: T) -> Atomic<T> { Atomic<T> { cell: v } }
+pub fn Atomic.into_inner<T: std.Copy>(move a: Atomic<T>) -> T = @intrinsic("atomic_into_inner");
+pub fn Atomic.load<T: std.Copy>(a: Atomic<T>, order: Ordering) -> T = @intrinsic("atomic_load");
+pub fn Atomic.fetch_add<T: std.Copy>(a: Atomic<T>, val: T, order: Ordering) -> T = @intrinsic("atomic_fetch_add");
+pub fn new_atomic_u64(v: u64) -> Atomic<u64> { Atomic.new<u64>(v) }
+pub fn drop_atomic_u64(move a: Atomic<u64>) { let _ = Atomic.into_inner<u64>(move a) }
+"""
+
+priv const LCT_STD_ASSERTS: str = """
+namespace std;
+pub service std.r#test.Asserts {
+    fn check(site: u64, ok: bool);
+}
+pub layer std.r#test.RecordAsserts: std.r#test.Asserts {
+    fn check(site: u64, ok: bool) = @intrinsic("test_check");
+}
+"""
+
+priv const LCT_STD_ARENA: str = """
+namespace std;
+pub service std.mem.Arena {}
+"""
+
+priv const LCT_STD_STR_RT: str = """
+namespace std.rt;
+fn buf_flush() {}
+fn buf_free_sized(p: u64, size: u64, align: u64) {}
+fn str_clone_val(data: u64, len: u64, cap: u64) -> (u64, u64, u64) { (0u64, 0u64, 0u64) }
+fn str_free_val(data: u64, cap: u64) {}
+fn str_slice_v2(s: str, start: u64, end: u64, borrowed: bool, site: u64) -> str { "" }
+"""
+
+priv const LCT_STD_CLOCK: str = """
+namespace std.sys;
+pub service Clock {
+    fn now() -> u64;
+}
+pub layer std.sys.Clock.Live: Clock {
+    fn now() -> u64 = @intrinsic("monotonic_ns");
+}
+pub layer FakeClock: Clock {
+    fn now() -> u64 { 123u64 }
+}
+"""
+
+priv fn lct_test_tier_in(
+    std_files: Vec<(str, str)>,
+    source: str,
+    test_label: str,
+    test_caps: u32,
+) -> blood.query.TestTier needs { std.sys.Fs, std.sys.Process } fails { blood.eval.Gap } {
+    let cuts = blood.store_v2.Cuts {}
+    try {
+        std.sys.Fs.make_dir_all("/cache")?
+        blood.store_v2.initialize("/store", blood.query.IMAGE_WRITER, blood.query.IMAGE_BRANCH, mut cuts)?
+    } catch {
+        _ => fail blood.eval.Gap { what: "lct store init" }
+    }
+    let owner = try { blood.store_v2.recover_tip("/store")? } catch {
+        _ => fail blood.eval.Gap { what: "lct store recover" }
+    }
+    let pkgs: Vec<blood.PkgMeta> = []
+    let names = Map.new<blood.PackageId, str>()
+    let ops: Vec<blood.ingest.DeltaOp> = []
+    if std_files.len() != 0 {
+        let std_meta = blood.PkgMeta {
+            id: blood.PackageId.of_root("std"), trust: .Std, allow_ffi: false, is_root: true,
+            is_external: false, caps: blood.Cap.Unsafe.bit(), test_caps: blood.Cap.Unsafe.bit(),
+            root: "std", entry: "",
+        }
+        names.insert(std_meta.id, "std")
+        pkgs.push(std_meta)
+        for (leaf, text) in std_files {
+            ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: "std/$leaf", batch: "std", text: text.clone() } })
+        }
+    }
+    let app_meta = blood.PkgMeta {
+        id: blood.PackageId.of_root("src"), trust: .User, allow_ffi: false, is_root: true,
+        is_external: false, caps: test_caps, test_caps, root: "src", entry: "",
+    }
+    names.insert(app_meta.id, "app")
+    pkgs.push(app_meta)
+    ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: "src/app.blood", batch: "app", text: source.clone() } })
+    let delta = blood.ingest.IngestDelta { pkgs: pkgs.clone(), ops }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = try {
+        blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names.clone(), mut registry, mut sites)?
+    } catch {
+        _ => fail blood.eval.Gap { what: "lct import" }
+    }
+    let _ = try { blood.query.ingest_k2(mut owner, move edits)? } catch {
+        _ => fail blood.eval.Gap { what: "lct ingest" }
+    }
+    let catalog = try { owner.admit_catalog()? } catch {
+        _ => fail blood.eval.Gap { what: "lct catalog" }
+    }
+    let found: Option<blood_core.DefId> = for entry in catalog {
+        if entry.name.label.contains(test_label) { break .Some(entry.id) }
+    } else { .None }
+    let .Some(test_id) = found else { fail blood.eval.Gap { what: "lct missing test $test_label" } }
+    let prod = blood.query.member_product(test_id, .Test)
+    let target0 = blood.query.CloseTarget { triple: blood.drive_core.host_target_triple() }
+    let target = blood.drive.qv2_runtime(mut owner, registry, target0)
+    let req = blood.drive.evidence_request()
+    req.cache_dir = "/cache"
+    req.scope = .Roots([prod])
+    req.index = .Selection
+    req.workers = 1
+    req.mode = .Cold
+    req.copy_answers = true
+    req.parameters.insert(blood.query.close_target_key(), blood_core.packed(target.clone()))
+    for meta in pkgs {
+        if names.get_cloned(meta.id) is .Some(pname) {
+            if meta.trust is .Std && !req.durable.contains(pname) { req.durable.push(pname.clone()) }
+            req.parameters.insert(blood.query.pkg_meta_key(pname), blood_core.packed(meta))
+        }
+    }
+    let cs = try { blood.query.QuerySession.check(move owner, req)? } catch {
+        _ => fail blood.eval.Gap { what: "lct check" }
+    }
+    defer cs.close()
+    if !cs.is_clean() { fail blood.eval.Gap { what: "lct not clean for $test_label" } }
+    let link = try { cs.selected_link(prod)? } catch {
+        _ => fail blood.eval.Gap { what: "lct selected_link" }
+    }
+    if link.cones.len() == 0 { fail blood.eval.Gap { what: "lct no cones for $test_label" } }
+    link.cones[0].tier
+}
+
+priv fn lct_test_tier(std_files: Vec<(str, str)>, source: str, test_label: str, test_caps: u32) -> blood.query.TestTier fails { blood.eval.Gap } {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lct_test_tier_in(std_files, source, test_label, test_caps)?
+        }
+    }
+}
+
+priv fn lct_check_item(src: str, target: u64) -> (blood.Draft, blood.Sig, blood.Checked, blood.Sigs) fails { blood.Rejected, blood.Unsupported } {
+    let tree = blood.parse(src)?
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: [] }
+    let env = blood.Sigs.empty()
+    let ids: Vec<u32> = [i.to_u32() for i in 0..tree.items.len()]
+    let rows = blood.resolve.resolve_items_at(tree, ids, names, "src/app.blood")?
+    for i in 0..tree.items.len() {
+        let d = rows[i].draft.def
+        let slot: Vec<u32> = []
+        let edges: Vec<Option<u32>> = []
+        for sl in d.slots {
+            if sl.target == blood.zero_hash() {
+                slot.push(std.u32.MAX)
+                edges.push(.None)
+            } else {
+                let r = env.defs.index_of(sl.target) ?? fail missing(blood.Site.Whole, blood.Construct.Malformed)
+                slot.push(r.to_u32())
+                edges.push(.Some(r.to_u32()))
+            }
+        }
+        env.slot = slot
+        let sig = sig_of(d, env)?
+        if i == target {
+            let full = fill_restore_dot_slots(rows[i].draft.clone(), env)
+            let checked = check(rows[i].draft.clone(), full)?
+            return (rows[i].draft.clone(), sig, checked, full)
+        }
+        let h = blood.resolve.group_plain_hash(d, tree.items[i].span)?
+        let _ = blood.Sigs.push_instance(mut env, h, sig, edges)
+        env.names.push("app.${tree.items[i].name}")
+    }
+    fail missing(blood.Site.Whole, blood.Construct.Malformed)
+}
+
+test "lexical capture: stateful layer with move param and Atomic field through non-inline HOF" {
+    let src = """
+namespace app;
+service Counter {
+    fn inc(delta: u64) -> u64;
+    fn read() -> u64;
+}
+layer LiveCounter(move seed: u64): Counter {
+    let count: std.sync.Atomic<u64> = std.sync.new_atomic_u64(seed);
+    let offset: u64 = seed;
+    defer std.sync.drop_atomic_u64(move count);
+    fn inc(delta: u64) -> u64 { std.sync.Atomic.fetch_add<u64>(count, delta, std.sync.Ordering.SeqCst) + delta + offset }
+    fn read() -> u64 { std.sync.Atomic.load<u64>(count, std.sync.Ordering.SeqCst) + offset }
+}
+fn run_once(f: || -> u64) -> u64 { f() }
+pub fn entry() -> u64 {
+    provide { LiveCounter(10u64) } {
+        let a = run_once(|| -> u64 { Counter.inc(5u64) })
+        let b = run_once(|| -> u64 { Counter.inc(7u64) })
+        a * 100u64 + b
+    }
+}
+"""
+    assert check_k2_run([("sync.blood", LCT_STD_SYNC)], src, "app.entry", 400000)? == 2532u64
+}
+
+test "lexical capture: dual-callback sibling capture shares one stateful layer and preserves shadowing indices" {
+    let src = """
+namespace app;
+service Counter {
+    fn inc(delta: u64) -> u64;
+    fn read() -> u64;
+}
+service Tag {
+    fn get() -> u64;
+}
+layer LiveCounter(seed: u64): Counter {
+    let count: std.sync.Atomic<u64> = std.sync.new_atomic_u64(seed);
+    defer std.sync.drop_atomic_u64(move count);
+    fn inc(delta: u64) -> u64 { std.sync.Atomic.fetch_add<u64>(count, delta, std.sync.Ordering.SeqCst) + delta }
+    fn read() -> u64 { std.sync.Atomic.load<u64>(count, std.sync.Ordering.SeqCst) }
+}
+layer ConstTag(v: u64): Tag {
+    let held: u64 = v;
+    fn get() -> u64 { held }
+}
+fn run_two(a: || -> u64, b: || -> u64) -> u64 {
+    let first = a()
+    let second = b()
+    first * 100u64 + second
+}
+pub fn entry() -> u64 {
+    provide { ConstTag(1u64), LiveCounter(10u64) } {
+        let pair = run_two(|| -> u64 { Counter.inc(3u64) }, || -> u64 { Counter.inc(4u64) + Counter.read() })
+        let shadowed = provide { ConstTag(9u64) } {
+            run_two(|| -> u64 { Tag.get() }, || -> u64 { Counter.read() })
+        }
+        pair * 10000u64 + shadowed + Tag.get() * 100000000u64
+    }
+}
+"""
+    // first = 13, second = 17 + 17 = 34 -> pair = 1334; shadowed = 9 * 100 + 17 = 917; outer Tag = 1
+    assert check_k2_run([("sync.blood", LCT_STD_SYNC)], src, "app.entry", 400000)? == 113340917u64
+}
+
+test "lexical capture: bound needs forwarding instantiates cleanly across two layers" {
+    let src = """
+namespace app;
+service Counter {
+    fn step() -> u64;
+}
+layer StepOne: Counter {
+    fn step() -> u64 { 1u64 }
+}
+layer StepTen: Counter {
+    let base: u64 = 10u64;
+    fn step() -> u64 { base }
+}
+fn run_once(f: || -> u64) -> u64 { f() }
+fn helper() -> u64 needs { Counter } {
+    run_once(|| -> u64 { Counter.step() })
+}
+fn call_one() -> u64 { provide { StepOne } { helper() } }
+fn call_ten() -> u64 { provide { StepTen } { helper() } }
+pub fn entry() -> u64 { call_one() * 100u64 + call_ten() }
+"""
+    assert check_k2_run([], src, "app.entry", 400000)? == 110u64
+}
+
+test "lexical capture: nested closures and unused-need elision" {
+    let src = """
+namespace app;
+service A { fn get() -> u64; }
+service B { fn get() -> u64; }
+layer LiveA: A { fn get() -> u64 { 5u64 } }
+layer LiveB: B {
+    let secret: u64 = 99u64;
+    fn get() -> u64 { secret }
+}
+fn run_once(f: || -> u64) -> u64 { f() }
+fn half() -> u64 needs { A, B } {
+    run_once(|| -> u64 { run_once(|| -> u64 { A.get() }) })
+}
+pub fn entry() -> u64 {
+    provide { LiveA, LiveB } { half() }
+}
+"""
+    assert check_k2_run([], src, "app.entry", 400000)? == 5u64
+
+    // `unused_needs` must still flag `B` while keeping `A` clean.
+    let (draft, sig, checked, env) = lct_check_item(src, 5u64)?
+    let subj = blood.lint.LintSubject {
+        def_name: "app.half",
+        def: draft.def.clone(),
+        sig: .Some(sig.clone()),
+        checked: .Some(checked.clone()),
+        env,
+    }
+    let rep = blood.lint.LintReport.empty()
+    blood.lint.check_unused_needs(subj, sig, checked, mut rep)
+    assert rep.findings.len() == 1
+    assert rep.findings[0].message.contains("B") && !rep.findings[0].message.contains("A")
+
+    // `B`'s state must not be captured by either `MakeStackFn` in the linked module.
+    let m = check_k2_link([], src, "app.entry")?
+    let make_count: u64 = 0u64
+    let max_caps: u64 = 0u64
+    for fe in m.functions {
+        for blk in fe.function.blocks {
+            for inst in blk.insts {
+                if inst.op is compiler.BirOp.MakeStackFn { captures, .. } {
+                    make_count += 1u64
+                    if captures.len() > max_caps { max_caps = captures.len() }
+                }
+            }
+        }
+    }
+    assert make_count >= 1u64 && max_caps == 0u64
+}
+
+test "lexical capture: assert inside a scoped closure lowers to BirOp.TestCheck, not AssertionFailed trap" {
+    let src = """
+namespace app;
+fn run_once(f: || -> u64) -> u64 { f() }
+fn check_cb(x: u64) -> u64 needs { std.r#test.Asserts } {
+    run_once(|| -> u64 {
+        assert x == 1u64
+        x + 41u64
+    })
+}
+pub fn entry() -> u64 {
+    provide { std.r#test.RecordAsserts } { check_cb(1u64) }
+}
+"""
+    let m = check_k2_link([("asserts.blood", LCT_STD_ASSERTS)], src, "app.entry")?
+    let test_checks: u64 = 0u64
+    let assert_traps: u64 = 0u64
+    for fe in m.functions {
+        for blk in fe.function.blocks {
+            for inst in blk.insts {
+                if inst.op is compiler.BirOp.TestCheck { .. } { test_checks += 1u64 }
+            }
+            if blk.term is compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.AssertionFailed, .. } {
+                assert_traps += 1u64
+            }
+        }
+    }
+    assert test_checks >= 1u64 && assert_traps == 0u64
+}
+
+test "lexical capture: purity cone classifies host-effectful and sandboxed closure captures out of Pure" {
+    let src = """
+namespace app;
+fn run_once(f: || -> u64) -> u64 { f() }
+  test "pure_cb" {
+      let _ = run_once(|| -> u64 { 42u64 })
+  }
+  test "sandboxed_cb" {
+      let _ = provide { std.sys.FakeClock } { run_once(|| -> u64 { std.sys.Clock.now() }) }
+  }
+  test "host_cb" {
+      let _ = provide { std.sys.Clock.Live } { run_once(|| -> u64 { std.sys.Clock.now() }) }
+  }
+"""
+    let std_files: Vec<(str, str)> = [("asserts.blood", LCT_STD_ASSERTS), ("clock.blood", LCT_STD_CLOCK)]
+    let caps = blood.Cap.Clock.bit()
+    let pure_tier = lct_test_tier(std_files, src, "pure_cb", caps)?
+    let sandbox_tier = lct_test_tier(std_files, src, "sandboxed_cb", caps)?
+    let host_tier = lct_test_tier(std_files, src, "host_cb", caps)?
+    assert pure_tier is blood.query.TestTier.Pure
+    assert sandbox_tier is blood.query.TestTier.Sandboxed
+    assert host_tier is blood.query.TestTier.HostEffectful
+}
+
+test "lexical capture: 2-hop HOF forwarding carries stateful service capture" {
+    let src = """
+namespace app;
+service Counter { fn inc() -> u64; }
+layer LiveCounter: Counter {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64);
+    defer std.sync.drop_atomic_u64(move count);
+    fn inc() -> u64 { std.sync.Atomic.fetch_add<u64>(count, 1u64, std.sync.Ordering.SeqCst) + 1u64 }
+}
+fn run_once(f: || -> u64) -> u64 { f() }
+fn mid(f: || -> u64) -> u64 { run_once(f) }
+fn top(f: || -> u64) -> u64 { mid(f) }
+pub fn entry() -> u64 {
+    provide { LiveCounter } {
+        let a = mid(|| -> u64 { Counter.inc() })
+        let b = top(|| -> u64 { Counter.inc() })
+        a * 10u64 + b
+    }
+}
+"""
+    assert check_k2_run([("sync.blood", LCT_STD_SYNC)], src, "app.entry", 400000)? == 12u64
+}
+
+test "lexical capture: reentrant layer op invoking a scoped closure" {
+    let src = """
+namespace app;
+service Base { fn val() -> u64; }
+service Wrap { fn around(x: u64) -> u64; }
+layer LiveBase: Base {
+    let n: u64 = 10u64;
+    fn val() -> u64 { n }
+}
+fn run_once(f: || -> u64) -> u64 { f() }
+layer LiveWrap: Wrap needs { Base } {
+    fn around(x: u64) -> u64 {
+        run_once(|| -> u64 { Base.val() + x })
+    }
+}
+pub fn entry() -> u64 {
+    provide { LiveBase, LiveWrap } {
+        run_once(|| -> u64 { Wrap.around(32u64) })
+    }
+}
+"""
+    assert check_k2_run([], src, "app.entry", 400000)? == 42u64
+}
+
+test "lexical capture: unused std.mem.Arena in enclosing needs does not break scoped closure ownership" {
+    let src = """
+namespace app;
+service Svc {
+    fn num() -> u64;
+    fn label() -> str;
+}
+layer LiveSvc: Svc {
+    fn num() -> u64 { 19u64 }
+    fn label() -> str { "ok" }
+}
+fn run_once(f: || -> u64) -> u64 { f() }
+fn run_str(f: || -> str) -> u64 { f().len }
+fn run_str_closed(f: || -> str from {}) -> u64 { f().len }
+fn helper() -> u64 needs { std.mem.Arena, Svc } {
+    run_once(|| -> u64 { Svc.num() })
+        + run_once(|| -> u64 { 19u64 })
+        + run_str(|| -> str { Svc.label() })
+        + run_str_closed(|| -> str { Svc.label() })
+}
+pub fn entry() -> u64 {
+    provide { std.mem.Arena, LiveSvc } { helper() }
+}
+"""
+    assert check_k2_run([("arena.blood", LCT_STD_ARENA), ("rt.blood", LCT_STD_STR_RT)], src, "app.entry", 400000)? == 42u64
+}
+
+test "lexical capture: callee-side provide does not shadow caller's captured layer" {
+    let src = """
+namespace app;
+service S { fn val() -> u64; }
+layer Outer: S {
+    let v: u64 = 11u64;
+    fn val() -> u64 { v }
+}
+layer Inner: S {
+    let v: u64 = 99u64;
+    fn val() -> u64 { v }
+}
+fn run(f: || -> u64) -> u64 {
+    provide { Inner } { f() + S.val() * 100u64 }
+}
+pub fn entry() -> u64 {
+    provide { Outer } { run(|| -> u64 { S.val() }) }
+}
+"""
+    assert check_k2_run([], src, "app.entry", 400000)? == 9911u64
+}
+
+test "lexical capture: 2-level nested stateful layers across nested scoped closures" {
+    let src = """
+namespace app;
+service Counter { fn inc(delta: u64) -> u64; }
+service Tag { fn get() -> u64; }
+layer OuterCounter: Counter {
+    let n: std.sync.Atomic<u64> = std.sync.new_atomic_u64(10u64);
+    defer std.sync.drop_atomic_u64(move n);
+    fn inc(delta: u64) -> u64 { std.sync.Atomic.fetch_add<u64>(n, delta, std.sync.Ordering.SeqCst) + delta }
+}
+layer InnerCounter: Counter {
+    let n: std.sync.Atomic<u64> = std.sync.new_atomic_u64(100u64);
+    defer std.sync.drop_atomic_u64(move n);
+    fn inc(delta: u64) -> u64 { std.sync.Atomic.fetch_add<u64>(n, delta, std.sync.Ordering.SeqCst) + delta }
+}
+layer LiveTag: Tag {
+    let t: u64 = 7u64;
+    fn get() -> u64 { t }
+}
+fn run_once(f: || -> u64) -> u64 { f() }
+pub fn entry() -> u64 {
+    provide { OuterCounter } {
+        let a = run_once(|| -> u64 { Counter.inc(2u64) })
+        let b = provide { LiveTag, InnerCounter } {
+            run_once(|| -> u64 {
+                run_once(|| -> u64 {
+                    Counter.inc(3u64) * 10u64 + Tag.get()
+                })
+            })
+        }
+        let c = run_once(|| -> u64 { Counter.inc(5u64) })
+        a * 1000000u64 + b * 100u64 + c
+    }
+}
+"""
+    assert check_k2_run([("sync.blood", LCT_STD_SYNC)], src, "app.entry", 400000)? == 12103717u64
+}
+
+priv const LCT_STD_TASKS: str = """
+namespace std.tasks;
+pub service Tasks {
+    fn fork(frame: u64, job: || -> ());
+    fn width() -> u64;
+}
+pub layer DeterministicTasks: Tasks {
+    fn fork(frame: u64, job: || -> ()) {
+        let _ = frame
+        job()
+    }
+    fn width() -> u64 { 1u64 }
+}
+pub layer PoolTasks: Tasks {
+    fn fork(frame: u64, job: || -> ()) {
+        let _ = frame
+        job()
+    }
+    fn width() -> u64 { 4u64 }
+}
+pub fn par_run(f: || -> ()) needs { Tasks } {
+    Tasks.fork(0u64, || -> () { f() })
+}
+"""
+
+priv fn lct_k2_worker_rejected(std_files: Vec<(str, str)>, source: str, entry: str, caps: u32 = 0) -> bool fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.Rejected, blood.eval.Gap } {
+    try {
+        let _ = check_k2_link(std_files, source, entry, caps)?
+        false
+    } catch {
+        blood.drive.CloseFault.Check { fault } =>
+            fault.why is blood.drive.Why.Rejected { diags } && diags.len() != 0 && diags[0].code is blood.Code.WorkerViolation
+        _ => ?
+    }
+}
+
+test "lexical capture: mixed-service layer cannot smuggle unmarked service through DeterministicTasks helper" {
+    let std_files: Vec<(str, str)> = [("tasks.blood", LCT_STD_TASKS)]
+    let hdr = """
+namespace app;
+service Unmarked { fn hit_a() -> u64; }
+shareable service Shared { fn hit_b() -> u64; }
+layer Mixed: Unmarked, Shared {
+    let v: u64 = 42u64;
+    fn hit_a() -> u64 { v }
+    fn hit_b() -> u64 { v }
+}
+fn via_a() -> u64 needs { Unmarked } { Unmarked.hit_a() }
+@inline fn via_a_inline() -> u64 needs { Unmarked } { Unmarked.hit_a() }
+fn via_b() -> u64 needs { Shared } { Shared.hit_b() }
+fn open_a() needs { Unmarked } {
+    worker(|| -> () { let _ = via_a(); })
+}
+fn worker(f: || -> ()) {
+    provide { std.tasks.DeterministicTasks } {
+        std.tasks.par_run(f)
+    }
+}
+"""
+    let bad_via = "${hdr}pub fn entry() -> u64 { provide { Mixed } { worker(|| -> () { let _ = via_a(); }) }; 0u64 }\n"
+    assert lct_k2_worker_rejected(std_files, bad_via, "app.entry")?
+    let bad_inline = "${hdr}pub fn entry() -> u64 { provide { Mixed } { worker(|| -> () { let _ = via_a_inline(); }) }; 0u64 }\n"
+    assert lct_k2_worker_rejected(std_files, bad_inline, "app.entry")?
+    let bad_direct = "${hdr}pub fn entry() -> u64 { provide { Mixed } { worker(|| -> () { let _ = Unmarked.hit_a(); }) }; 0u64 }\n"
+    assert lct_k2_worker_rejected(std_files, bad_direct, "app.entry")?
+    let bad_open = "${hdr}pub fn entry() -> u64 { provide { Mixed } { open_a() }; 0u64 }\n"
+    assert lct_k2_worker_rejected(std_files, bad_open, "app.entry")?
+    let ok_via = "${hdr}pub fn entry() -> u64 { provide { Mixed } { worker(|| -> () { let _ = via_b(); }) }; 42u64 }\n"
+    assert check_k2_run(std_files, ok_via, "app.entry", 400000)? == 42u64
+    let ok_direct = "${hdr}pub fn entry() -> u64 { provide { Mixed } { worker(|| -> () { let _ = Shared.hit_b(); }) }; 42u64 }\n"
+    assert check_k2_run(std_files, ok_direct, "app.entry", 400000)? == 42u64
+}
+
+test "lexical capture: open Tasks need rejects NestedTasks needing an unmarked service at instantiation" {
+    let std_files: Vec<(str, str)> = [("tasks.blood", LCT_STD_TASKS)]
+    let hdr = """
+namespace app;
+service Unmarked { fn hit_a() -> u64; }
+shareable service Shared { fn hit_b() -> u64; }
+layer Mixed: Unmarked, Shared {
+    let v: u64 = 42u64;
+    fn hit_a() -> u64 { v }
+    fn hit_b() -> u64 { v }
+}
+layer NestedTasks: std.tasks.Tasks needs { std.tasks.Tasks, Unmarked } {
+    fn width() -> u64 { Unmarked.hit_a() }
+    ..
+}
+layer SharedTasks: std.tasks.Tasks needs { std.tasks.Tasks, Shared } {
+    fn width() -> u64 { Shared.hit_b() }
+    ..
+}
+fn worker(f: || -> ()) {
+    provide { std.tasks.DeterministicTasks } {
+        std.tasks.par_run(f)
+    }
+}
+fn open_t() needs { std.tasks.Tasks } {
+    std.tasks.par_run(|| -> () { let _ = std.tasks.Tasks.width(); })
+}
+fn open_t_worker() needs { std.tasks.Tasks } {
+    worker(|| -> () { let _ = std.tasks.Tasks.width(); })
+}
+fn outer_t() needs { std.tasks.Tasks } {
+    open_t()
+}
+"""
+    let caps = blood.Cap.Scheduler.bit()
+    let bad_1 = "${hdr}pub fn main() -> u8 { provide { std.tasks.DeterministicTasks } { provide { Mixed, NestedTasks } { open_t() } }; 0 }\n"
+    assert lct_k2_worker_rejected(std_files, bad_1, "app.main", caps)?
+    let bad_worker = "${hdr}pub fn main() -> u8 { provide { std.tasks.DeterministicTasks } { provide { Mixed, NestedTasks } { open_t_worker() } }; 0 }\n"
+    assert lct_k2_worker_rejected(std_files, bad_worker, "app.main", caps)?
+    let bad_2hop = "${hdr}pub fn main() -> u8 { provide { std.tasks.DeterministicTasks } { provide { Mixed, NestedTasks } { outer_t() } }; 0 }\n"
+    assert lct_k2_worker_rejected(std_files, bad_2hop, "app.main", caps)?
+    let ok_pool = "${hdr}pub fn main() -> u8 { provide { std.tasks.PoolTasks } { outer_t() }; 42 }\n"
+    assert check_k2_run(std_files, ok_pool, "app.main", 400000, caps)? == 42
+    let ok_shared = "${hdr}pub fn main() -> u8 { provide { std.tasks.DeterministicTasks } { provide { Mixed, SharedTasks } { outer_t() } }; 42 }\n"
+    assert check_k2_run(std_files, ok_shared, "app.main", 400000, caps)? == 42
+}

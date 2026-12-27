@@ -1,0 +1,1097 @@
+/// Git tree, index, worktree, and blob diffs reusing `pkg/diff` for line diffs, hunk grouping,
+/// binary detection, stats, and unified patch rendering. Pure Blood (`needs { std.sys.Fs }` for
+/// tree/worktree reads; `diff_blobs` and `format_file_patch` are pure).
+namespace git.diff
+
+/// Maximum worktree file size buffered and hashed for raw-blob comparison during worktree diffing
+/// (64 MiB); smudged `filter=lfs` payloads are streamed instead (up to SHA-256's `2^61 - 1` limit).
+priv const MAX_WORKTREE_FILE: u64 = 67_108_864u64
+
+/// Kind of change for one file path between two snapshots.
+@derive(Eq, Show, Copy)
+pub enum DeltaKind {
+    Added
+    Deleted
+    Modified
+    TypeChanged
+}
+
+/// One changed path between two Git snapshots (trees, index, or worktree).
+@derive(Eq, Show)
+pub struct FileDiff {
+    pub path: str
+    pub kind: DeltaKind
+    pub old_mode: u32
+    pub new_mode: u32
+    pub old_oid: Option<git.Oid>
+    pub new_oid: Option<git.Oid>
+}
+
+/// Filter options for tree/index/worktree diffs.
+@derive(Eq, Show)
+pub struct TreeDiffOptions {
+    /// Restrict results to paths under `prefix` (empty = whole repository).
+    pub prefix: str = ""
+}
+
+pub fn TreeDiffOptions.default() -> TreeDiffOptions { TreeDiffOptions {} }
+
+/// Line-level diff summary between two blobs, reusing `pkg/diff`.
+pub struct BlobDiff {
+    pub is_binary: bool
+    pub stats: diff.Stats
+    pub edits: Vec<diff.Edit>
+    pub hunks: Vec<diff.Hunk>
+}
+
+/// Compares two raw blob payloads using `pkg/diff` (`diff.is_binary`, `diff.diff_lines`,
+/// `diff.stats`, `diff.group_hunks`).
+pub fn diff_blobs(a: [u8], b: [u8], context: u64) -> BlobDiff {
+    if diff.is_binary(a) || diff.is_binary(b) {
+        return BlobDiff {
+            is_binary: true,
+            stats: diff.Stats { added: 0u64, deleted: 0u64, equal: 0u64 },
+            edits: [],
+            hunks: [],
+        }
+    }
+    let edits: Vec<diff.Edit> = diff.diff_lines(a, b)
+    let st: diff.Stats = diff.stats(edits.view_of())
+    let hunks: Vec<diff.Hunk> = diff.group_hunks(edits.view_of(), context)
+    BlobDiff { is_binary: false, stats: st, edits: edits, hunks: hunks }
+}
+
+/// Formats one file diff in standard `diff --git a/<path> b/<path>` unified patch format, reusing
+/// `diff.format_unified_raw` for text hunks.
+pub fn format_file_patch(
+    path: str,
+    old_mode: u32,
+    new_mode: u32,
+    old_oid: Option<git.Oid>,
+    new_oid: Option<git.Oid>,
+    old_data: [u8],
+    new_data: [u8],
+    context: u64,
+) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("diff --git a/${path} b/${path}\n")
+    if old_mode == 0u32 && new_mode != 0u32 {
+        out.push_str("new file mode ${format_octal_mode(new_mode)}\n")
+    } else if new_mode == 0u32 && old_mode != 0u32 {
+        out.push_str("deleted file mode ${format_octal_mode(old_mode)}\n")
+    } else if old_mode != new_mode {
+        out.push_str("old mode ${format_octal_mode(old_mode)}\n")
+        out.push_str("new mode ${format_octal_mode(new_mode)}\n")
+    }
+    let old_h: str = match old_oid { .Some(id) => id.short_hex(7u64), .None => "0000000" }
+    let new_h: str = match new_oid { .Some(id) => id.short_hex(7u64), .None => "0000000" }
+    if old_mode != 0u32 && new_mode == old_mode {
+        out.push_str("index ${old_h}..${new_h} ${format_octal_mode(new_mode)}\n")
+    } else {
+        out.push_str("index ${old_h}..${new_h}\n")
+    }
+    if diff.is_binary(old_data) || diff.is_binary(new_data) {
+        let la: str = if old_mode == 0u32 { "/dev/null" } else { "a/${path}" }
+        let lb: str = if new_mode == 0u32 { "/dev/null" } else { "b/${path}" }
+        out.push_str("Binary files ${la} and ${lb} differ\n")
+        return out
+    }
+    if std.bytes.eq(old_data, new_data) { return out }
+    let la: str = if old_mode == 0u32 { "/dev/null" } else { "a/${path}" }
+    let lb: str = if new_mode == 0u32 { "/dev/null" } else { "b/${path}" }
+    let body: std.bytes.Bytes = diff.format_unified(old_data, new_data, la, lb, context)
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// Formats a Git mode (e.g. `0o100644` -> `"100644"`).
+pub fn format_octal_mode(mode: u32) -> str {
+    let digits: [u8; 6] = [
+        ('0' + ((mode >> 15u32) & 7u32).to_u8()),
+        ('0' + ((mode >> 12u32) & 7u32).to_u8()),
+        ('0' + ((mode >> 9u32) & 7u32).to_u8()),
+        ('0' + ((mode >> 6u32) & 7u32).to_u8()),
+        ('0' + ((mode >> 3u32) & 7u32).to_u8()),
+        ('0' + (mode & 7u32).to_u8()),
+    ]
+    std.text.from_utf8_lossy(digits)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tree-to-tree diff (O(changed subtrees) — skips identical subtree OIDs)
+// ---------------------------------------------------------------------------------------------
+
+/// Compares two Git tree entry names using Git's canonical sort order: directories compare as if
+/// suffixed with `'/'`.
+priv fn cmp_tree_names(a_name: str, a_dir: bool, b_name: str, b_dir: bool) -> std.Ordering {
+    let na: u64 = a_name.len()
+    let nb: u64 = b_name.len()
+    let m: u64 = if na < nb { na } else { nb }
+    for i in 0u64..m {
+        let ca: u8 = a_name.byte(i)
+        let cb: u8 = b_name.byte(i)
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if na == nb {
+        if a_dir == b_dir { return .Equal }
+        return if a_dir { .Greater } else { .Less }
+    }
+    if na < nb {
+        let ca: u8 = if a_dir { '/' } else { 0u8 }
+        let cb: u8 = b_name.byte(na)
+        if ca < cb { .Less } else if ca > cb { .Greater } else { .Less }
+    } else {
+        let ca: u8 = a_name.byte(nb)
+        let cb: u8 = if b_dir { '/' } else { 0u8 }
+        if ca < cb { .Less } else if ca > cb { .Greater } else { .Greater }
+    }
+}
+
+/// Whether `path` matches optional `prefix` filter.
+priv fn matches_prefix(path: str, prefix: str) -> bool {
+    if prefix.len() == 0u64 { return true }
+    if path == prefix { return true }
+    if std.text.ends_with(prefix, "/") {
+        return std.text.starts_with(path, prefix)
+    }
+    std.text.starts_with(path, prefix) && path.len() > prefix.len() && path.byte(prefix.len()) == '/'
+}
+
+/// Whether a subtree directory `dir_path` could contain paths matching `prefix`.
+priv fn dir_could_match_prefix(dir_path: str, prefix: str) -> bool {
+    if prefix.len() == 0u64 { return true }
+    if matches_prefix(dir_path, prefix) { return true }
+    std.text.starts_with(prefix, dir_path) && prefix.len() > dir_path.len() && prefix.byte(dir_path.len()) == '/'
+}
+
+/// Normalizes a file mode to Git's canonical mode bits (only kind + executable bit on regular files).
+priv fn canonical_file_mode(mode: u32) -> u32 {
+    let kind: u32 = mode & 0xF000u32
+    if kind == 0x8000u32 {
+        if (mode & 0x40u32) != 0u32 { 0x81EDu32 } else { 0x81A4u32 }
+    } else {
+        kind
+    }
+}
+
+/// Emits one tree entry as `Added` (when `added == true`) or `Deleted`, recursing into subtrees.
+priv fn emit_side_entry(
+    mut store: git.object.Store,
+    base: str,
+    name: str,
+    mode: u32,
+    oid: git.Oid,
+    added: bool,
+    prefix: str,
+    depth: u64,
+    mut out: Vec<FileDiff>,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let p: str = if base.len() == 0u64 { name.clone() } else { "${base}/${name}" }
+    if (mode & 0xF000u32) == 0x4000u32 {
+        if dir_could_match_prefix(p, prefix) {
+            emit_whole_tree(mut store, oid, p, added, prefix, depth + 1u64, mut out)?
+        }
+    } else if matches_prefix(p, prefix) {
+        if added {
+            out.push(FileDiff {
+                path: p, kind: DeltaKind.Added, old_mode: 0u32, new_mode: mode,
+                old_oid: .None, new_oid: .Some(oid),
+            })
+        } else {
+            out.push(FileDiff {
+                path: p, kind: DeltaKind.Deleted, old_mode: mode, new_mode: 0u32,
+                old_oid: .Some(oid), new_oid: .None,
+            })
+        }
+    }
+}
+
+/// Emits every leaf entry under `tree_oid` as `Added` (when `added == true`) or `Deleted`.
+priv fn emit_whole_tree(
+    mut store: git.object.Store,
+    tree_oid: git.Oid,
+    base: str,
+    added: bool,
+    prefix: str,
+    depth: u64,
+    mut out: Vec<FileDiff>,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if depth > 128u64 { fail git.Error.BadObject { at: 0u64 } }
+    let tree: git.object.Tree = store.read_tree(tree_oid)?
+    for e in tree.entries {
+        emit_side_entry(mut store, base, e.name, e.mode, e.oid, added, prefix, depth, mut out)?
+    }
+}
+
+/// Recursively diffs `old_tree` against `new_tree`, skipping identical subtree OIDs in O(1).
+priv fn diff_trees_rec(
+    mut store: git.object.Store,
+    old_oid: git.Oid,
+    new_oid: git.Oid,
+    base: str,
+    prefix: str,
+    depth: u64,
+    mut out: Vec<FileDiff>,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if old_oid == new_oid { return }
+    if depth > 128u64 { fail git.Error.BadObject { at: 0u64 } }
+    let a: git.object.Tree = store.read_tree(old_oid)?
+    let b: git.object.Tree = store.read_tree(new_oid)?
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let na: u64 = a.entries.len()
+    let nb: u64 = b.entries.len()
+    while i < na || j < nb {
+        if i < na && j < nb {
+            let ea: git.object.TreeEntry = git.object.TreeEntry { mode: a.entries[i].mode, name: a.entries[i].name.clone(), oid: a.entries[i].oid }
+            let eb: git.object.TreeEntry = git.object.TreeEntry { mode: b.entries[j].mode, name: b.entries[j].name.clone(), oid: b.entries[j].oid }
+            // Check exact name match first (handles file <-> dir type change cleanly)
+            if ea.name == eb.name {
+                let p: str = if base.len() == 0u64 { ea.name.clone() } else { "${base}/${ea.name}" }
+                if ea.is_dir() && eb.is_dir() {
+                    if ea.oid != eb.oid && dir_could_match_prefix(p, prefix) {
+                        diff_trees_rec(mut store, ea.oid, eb.oid, p, prefix, depth + 1u64, mut out)?
+                    }
+                } else if ea.is_dir() && !eb.is_dir() {
+                    if dir_could_match_prefix(p, prefix) {
+                        emit_whole_tree(mut store, ea.oid, p.clone(), false, prefix, depth + 1u64, mut out)?
+                    }
+                    if matches_prefix(p, prefix) {
+                        out.push(FileDiff { path: p, kind: DeltaKind.Added, old_mode: 0u32, new_mode: eb.mode, old_oid: .None, new_oid: .Some(eb.oid) })
+                    }
+                } else if !ea.is_dir() && eb.is_dir() {
+                    if matches_prefix(p, prefix) {
+                        out.push(FileDiff { path: p.clone(), kind: DeltaKind.Deleted, old_mode: ea.mode, new_mode: 0u32, old_oid: .Some(ea.oid), new_oid: .None })
+                    }
+                    if dir_could_match_prefix(p, prefix) {
+                        emit_whole_tree(mut store, eb.oid, p, true, prefix, depth + 1u64, mut out)?
+                    }
+                } else if ea.oid != eb.oid || ea.mode != eb.mode {
+                    if matches_prefix(p, prefix) {
+                        let kind: DeltaKind = if (ea.mode & 0xF000u32) != (eb.mode & 0xF000u32) {
+                            DeltaKind.TypeChanged
+                        } else {
+                            DeltaKind.Modified
+                        }
+                        out.push(FileDiff { path: p, kind: kind, old_mode: ea.mode, new_mode: eb.mode, old_oid: .Some(ea.oid), new_oid: .Some(eb.oid) })
+                    }
+                }
+                i += 1u64
+                j += 1u64
+                continue
+            }
+            match cmp_tree_names(ea.name, ea.is_dir(), eb.name, eb.is_dir()) {
+                .Less => {
+                    emit_side_entry(
+                        mut store, base, ea.name, ea.mode, ea.oid, false, prefix, depth, mut out,
+                    )?
+                    i += 1u64
+                },
+                .Greater | .Equal => {
+                    emit_side_entry(
+                        mut store, base, eb.name, eb.mode, eb.oid, true, prefix, depth, mut out,
+                    )?
+                    j += 1u64
+                },
+            }
+        } else if i < na {
+            emit_side_entry(
+                mut store, base, a.entries[i].name, a.entries[i].mode, a.entries[i].oid,
+                false, prefix, depth, mut out,
+            )?
+            i += 1u64
+        } else {
+            emit_side_entry(
+                mut store, base, b.entries[j].name, b.entries[j].mode, b.entries[j].oid,
+                true, prefix, depth, mut out,
+            )?
+            j += 1u64
+        }
+    }
+}
+
+/// Diffs two tree OIDs (`None` represents the empty tree), returning changed files sorted by path.
+pub fn diff_trees(
+    mut store: git.object.Store,
+    old_tree: Option<git.Oid>,
+    new_tree: Option<git.Oid>,
+    options: TreeDiffOptions,
+) -> Vec<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let out: Vec<FileDiff> = []
+    match (old_tree, new_tree) {
+        (.None, .None) => (),
+        (.Some(a), .None) => emit_whole_tree(mut store, a, "", false, options.prefix, 0u64, mut out)?,
+        (.None, .Some(b)) => emit_whole_tree(mut store, b, "", true, options.prefix, 0u64, mut out)?,
+        (.Some(a), .Some(b)) => diff_trees_rec(mut store, a, b, "", options.prefix, 0u64, mut out)?,
+    }
+    out.sort_by(|x: FileDiff, y: FileDiff| -> std.Ordering { x.path.cmp(y.path) })
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tree-to-index and index-to-worktree diffs
+// ---------------------------------------------------------------------------------------------
+
+/// Flat leaf entry from flattening a tree for index comparison.
+priv struct FlatTreeEntry {
+    priv path: str
+    priv mode: u32
+    priv oid: git.Oid
+}
+
+priv fn flatten_tree(
+    mut store: git.object.Store,
+    tree_oid: git.Oid,
+    base: str,
+    prefix: str,
+    depth: u64,
+    mut out: Vec<FlatTreeEntry>,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if depth > 128u64 { fail git.Error.BadObject { at: 0u64 } }
+    let tree: git.object.Tree = store.read_tree(tree_oid)?
+    for e in tree.entries {
+        let p: str = if base.len() == 0u64 { e.name.clone() } else { "${base}/${e.name}" }
+        if e.is_dir() {
+            if dir_could_match_prefix(p, prefix) {
+                flatten_tree(mut store, e.oid, p, prefix, depth + 1u64, mut out)?
+            }
+        } else if matches_prefix(p, prefix) {
+            out.push(FlatTreeEntry { path: p, mode: e.mode, oid: e.oid })
+        }
+    }
+}
+
+/// Raw span of one entry inside a Git tree payload, avoiding UTF-8 decoding for clean blobs.
+@derive(Copy)
+priv struct RawTreeSpan {
+    priv mode: u32
+    priv name_start: u64
+    priv name_end: u64
+    priv oid: git.Oid
+}
+
+/// Rejects invalid tree entry names: empty, containing `/`, `.`, `..`, or `.git`.
+priv fn raw_tree_name_safe(raw: [u8]) -> bool {
+    if raw.len == 0u64 { return false }
+    if std.bytes.find_byte(raw, 0u64, raw.len, '/') < raw.len { return false }
+    if raw.len == 1u64 && raw[0u64] == '.' { return false }
+    if raw.len == 2u64 && raw[0u64] == '.' && raw[1u64] == '.' { return false }
+    if raw.len == 4u64 && raw[0u64] == '.' && raw[1u64] == 'g' && raw[2u64] == 'i' && raw[3u64] == 't' { return false }
+    true
+}
+
+/// Returns `true` when `raw` contains the UTF-8 encoding of `U+FFFD` (`0xEF 0xBF 0xBD`).
+priv fn bytes_contain_fffd(raw: [u8]) -> bool {
+    if raw.len() < 3u64 { return false }
+    let last: u64 = raw.len() - 2u64
+    for i in 0u64..last {
+        if raw[i] == 0xEFu8 && raw[i + 1u64] == 0xBFu8 && raw[i + 2u64] == 0xBDu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses raw Git tree payload bytes into name spans, validating name safety and canonical tree sort
+/// order (sorting entries when the tree is unsorted, rejecting duplicate (name, is_dir) entries).
+priv fn parse_raw_tree_spans(fmt: git.ObjectFormat, data: [u8]) -> Vec<RawTreeSpan> fails { git.Error } {
+    let concrete: git.ObjectFormat = if fmt is git.ObjectFormat.Sha256 { git.ObjectFormat.Sha256 } else { git.ObjectFormat.Sha1 }
+    let hash_len: u64 = concrete.hash_len()
+    let spans: Vec<RawTreeSpan> = []
+    let pos: u64 = 0u64
+    let n: u64 = data.len
+    while pos < n {
+        let sp: u64 = std.bytes.find_byte(data, pos, n, ' ')
+        if sp == pos || sp >= n || sp - pos > 7u64 { fail git.Error.BadObject { at: pos } }
+        let mode: u32 = 0u32
+        for i in pos..sp {
+            let c: u8 = data[i]
+            if c < '0' || c > '7' { fail git.Error.BadObject { at: i } }
+            mode = (mode << 3u32) | (c - '0').to_u32()
+        }
+        let name_start: u64 = sp + 1u64
+        let nul: u64 = std.bytes.find_byte(data, name_start, n, 0u8)
+        if nul == name_start || nul >= n { fail git.Error.BadObject { at: name_start } }
+        let name_raw: [u8] = data[name_start..nul]
+        if !raw_tree_name_safe(name_raw) { fail git.Error.BadObject { at: name_start } }
+        let oid_start: u64 = nul + 1u64
+        if hash_len > n - oid_start { fail git.Error.BadObject { at: oid_start } }
+        let oid: git.Oid = git.Oid.from_bytes(concrete, data[oid_start..oid_start + hash_len])?
+        spans.push(RawTreeSpan { mode: mode, name_start: name_start, name_end: nul, oid: oid })
+        pos = oid_start + hash_len
+    }
+    let sorted: bool = true
+    for i in 1u64..spans.len() {
+        let a: RawTreeSpan = spans[i - 1u64]
+        let b: RawTreeSpan = spans[i]
+        let ord: std.Ordering = cmp_tree_bytes(
+            data[a.name_start..a.name_end], (a.mode & 0xF000u32) == 0x4000u32,
+            data[b.name_start..b.name_end], (b.mode & 0xF000u32) == 0x4000u32,
+        )
+        if ord is .Greater { sorted = false }
+        if ord is .Equal { fail git.Error.BadObject { at: b.name_start } }
+    }
+    if !sorted {
+        spans.sort_by(|a: RawTreeSpan, b: RawTreeSpan| -> std.Ordering {
+            cmp_tree_bytes(
+                data[a.name_start..a.name_end], (a.mode & 0xF000u32) == 0x4000u32,
+                data[b.name_start..b.name_end], (b.mode & 0xF000u32) == 0x4000u32,
+            )
+        })
+        for i in 1u64..spans.len() {
+            let a: RawTreeSpan = spans[i - 1u64]
+            let b: RawTreeSpan = spans[i]
+            let ord: std.Ordering = cmp_tree_bytes(
+                data[a.name_start..a.name_end], (a.mode & 0xF000u32) == 0x4000u32,
+                data[b.name_start..b.name_end], (b.mode & 0xF000u32) == 0x4000u32,
+            )
+            if ord is .Equal { fail git.Error.BadObject { at: b.name_start } }
+        }
+    }
+    spans
+}
+
+/// Compares two raw byte names using Git's canonical tree sort order: directories compare as if
+/// suffixed with `'/'`.
+priv fn cmp_tree_bytes(a: [u8], a_dir: bool, b: [u8], b_dir: bool) -> std.Ordering {
+    let na: u64 = a.len
+    let nb: u64 = b.len
+    let m: u64 = if na < nb { na } else { nb }
+    for i in 0u64..m {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if na == nb {
+        if a_dir == b_dir { return .Equal }
+        return if a_dir { .Greater } else { .Less }
+    }
+    if na < nb {
+        let ca: u8 = if a_dir { '/' } else { 0u8 }
+        let cb: u8 = b[na]
+        if ca < cb { .Less } else if ca > cb { .Greater } else { .Less }
+    } else {
+        let ca: u8 = a[nb]
+        let cb: u8 = if b_dir { '/' } else { 0u8 }
+        if ca < cb { .Less } else if ca > cb { .Greater } else { .Greater }
+    }
+}
+
+/// Checks whether every entry in `ix[lo..hi]` is stage-0 and not intent-to-add (so its count can
+/// safely match a `TREE` cache-tree entry count).
+priv fn index_range_is_clean_stage0(ix: git.index.Index, lo: u64, hi: u64) -> bool {
+    if !ix.has_conflicts() && !ix.has_intent_to_add() { return true }
+    for i in lo..hi {
+        let .Some(e) = ix.entry(i) else { return false }
+        if !e.stage0() || e.intent_to_add() { return false }
+    }
+    true
+}
+
+/// Emits every stage-0, non-intent-to-add index entry in `ix[lo..hi]` as `DeltaKind.Added`.
+priv fn emit_index_range_added(ix: git.index.Index, lo: u64, hi: u64, prefix: str, mut out: Vec<FileDiff>) {
+    for i in lo..hi {
+        let .Some(e) = ix.entry(i) else { continue }
+        if !e.stage0() || e.intent_to_add() { continue }
+        let .Some(oid) = ix.entry_oid(i) else { continue }
+        let p: str = std.text.from_utf8_lossy(e.path(ix))
+        if !matches_prefix(p, prefix) { continue }
+        out.push(FileDiff {
+            path: p,
+            kind: DeltaKind.Added,
+            old_mode: 0u32,
+            new_mode: canonical_file_mode(e.mode),
+            old_oid: .None,
+            new_oid: .Some(oid),
+        })
+    }
+}
+
+/// Advances past one directory segment or file group at `pos` inside sorted `ix[lo..hi]`, where
+/// every entry starts with `base` (plus `'/'` when `base` is non-empty, length `plen`).
+/// Returns `(seg_lo, seg_hi, is_dir, next_pos)`:
+/// - When `is_dir == true`, `ix[seg_lo..seg_hi]` are all entries under `<base>/<seg>/...`.
+/// - When `is_dir == false`, `ix[seg_lo..seg_hi]` are all entries (possibly multiple stages) with
+///   exact path `<base>/<seg>`.
+priv fn next_index_segment(ix: git.index.Index, pos: u64, hi: u64, plen: u64) -> (u64, u64, bool) {
+    let .Some(e0) = ix.entry(pos) else { return (pos, pos, false) }
+    let p0: [u8] = e0.path(ix)
+    let slash: u64 = std.bytes.find_byte(p0, plen, p0.len, '/')
+    if slash < p0.len {
+        let dir_prefix: [u8] = p0[plen..slash + 1u64]
+        let end: u64 = pos + 1u64
+        while end < hi {
+            let .Some(ek) = ix.entry(end) else { break }
+            let pk: [u8] = ek.path(ix)
+            if pk.len <= plen + dir_prefix.len || !std.bytes.eq(pk[plen..plen + dir_prefix.len], dir_prefix) {
+                break
+            }
+            end += 1u64
+        }
+        (pos, end, true)
+    } else {
+        let end: u64 = pos + 1u64
+        while end < hi {
+            let .Some(ek) = ix.entry(end) else { break }
+            if !std.bytes.eq(ek.path(ix), p0) { break }
+            end += 1u64
+        }
+        (pos, end, false)
+    }
+}
+
+/// Finds the stage-0 non-intent-to-add entry index inside `ix[lo..hi]` (for a single exact path).
+priv fn find_stage0_in_group(ix: git.index.Index, lo: u64, hi: u64) -> Option<u64> {
+    for i in lo..hi {
+        let .Some(e) = ix.entry(i) else { continue }
+        if e.stage0() && !e.intent_to_add() { return .Some(i) }
+    }
+    .None
+}
+
+/// Streaming recursive diff of `tree_oid` against sorted index slice `ix[lo..hi]` at directory
+/// `base`, using Git's optional `TREE` cache-tree extension to skip clean subtrees in O(1).
+/// `base_is_utf8` is true only while `base` is valid UTF-8 with no literal `U+FFFD`, so
+/// `ct.find(base)` cannot collide with a lossy-decoded `TREE` entry.
+priv fn diff_tree_to_sorted_index_rec(
+    mut store: git.object.Store,
+    tree_oid: git.Oid,
+    ix: git.index.Index,
+    ct: git.index.CacheTree,
+    lo: u64,
+    hi: u64,
+    base: str,
+    raw_plen: u64,
+    base_is_utf8: bool,
+    prefix: str,
+    depth: u64,
+    mut out: Vec<FileDiff>,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if depth > 128u64 { fail git.Error.BadObject { at: 0u64 } }
+    // O(1) cache-tree skip: if TREE extension proves this exact subtree matches `tree_oid` and
+    // covers every entry in `ix[lo..hi]` with no conflicts/ITA, skip reading the tree completely!
+    if base_is_utf8 && ct.find(base) is .Some((cnt, ctid)) {
+        if ctid == tree_oid && cnt.to_u64() == hi - lo && index_range_is_clean_stage0(ix, lo, hi) {
+            return
+        }
+    }
+    let obj: git.object.Object = store.read(tree_oid)?
+    if !(obj.kind is git.ObjectKind.Tree) { fail git.Error.BadObject { at: 0u64 } }
+    let raw_data: [u8] = obj.data.view_of()
+    let spans: Vec<RawTreeSpan> = parse_raw_tree_spans(store.format, raw_data)?
+    let plen: u64 = raw_plen
+    let ti: u64 = 0u64
+    let tn: u64 = spans.len()
+    let ip: u64 = lo
+
+    while ti < tn || ip < hi {
+        if ti < tn && ip < hi {
+            let (seg_lo, seg_hi, ix_dir): (u64, u64, bool) = next_index_segment(ix, ip, hi, plen)
+            let .Some(e_seg) = ix.entry(seg_lo) else { ip = seg_hi; continue }
+            let p_seg: [u8] = e_seg.path(ix)
+            let seg_end: u64 = if ix_dir { std.bytes.find_byte(p_seg, plen, p_seg.len, '/') } else { p_seg.len }
+            let ix_name: [u8] = p_seg[plen..seg_end]
+
+            let sp: RawTreeSpan = spans[ti]
+            let te_mode: u32 = sp.mode
+            let te_raw: [u8] = raw_data[sp.name_start..sp.name_end]
+            let te_oid: git.Oid = sp.oid
+            let te_dir: bool = (te_mode & 0xF000u32) == 0x4000u32
+
+            match cmp_tree_bytes(te_raw, te_dir, ix_name, ix_dir) {
+                .Equal => {
+                    if te_dir {
+                        let te_name: str = std.text.from_utf8_lossy(te_raw)
+                        let sub: str = if base.len() == 0u64 { te_name } else { "${base}/${te_name}" }
+                        if dir_could_match_prefix(sub, prefix) {
+                            let sub_utf8: bool = base_is_utf8 && std.bytes.eq(te_name, te_raw) && !bytes_contain_fffd(te_raw)
+                            diff_tree_to_sorted_index_rec(
+                                mut store, te_oid, ix, ct, seg_lo, seg_hi, sub, plen + te_raw.len + 1u64, sub_utf8, prefix, depth + 1u64, mut out,
+                            )?
+                        }
+                    } else {
+                        match find_stage0_in_group(ix, seg_lo, seg_hi) {
+                            .Some(idx0) => {
+                                let .Some(ie) = ix.entry(idx0) else { ti += 1u64; ip = seg_hi; continue }
+                                let .Some(ioid) = ix.entry_oid(idx0) else { ti += 1u64; ip = seg_hi; continue }
+                                let a_mode: u32 = canonical_file_mode(te_mode)
+                                let b_mode: u32 = canonical_file_mode(ie.mode)
+                                if te_oid != ioid || a_mode != b_mode {
+                                    let te_name: str = std.text.from_utf8_lossy(te_raw)
+                                    let p: str = if base.len() == 0u64 { te_name } else { "${base}/${te_name}" }
+                                    if matches_prefix(p, prefix) {
+                                        let kind: DeltaKind = if (a_mode & 0xF000u32) != (b_mode & 0xF000u32) {
+                                            DeltaKind.TypeChanged
+                                        } else {
+                                            DeltaKind.Modified
+                                        }
+                                        out.push(FileDiff {
+                                            path: p, kind: kind, old_mode: a_mode, new_mode: b_mode,
+                                            old_oid: .Some(te_oid), new_oid: .Some(ioid),
+                                        })
+                                    }
+                                }
+                            },
+                            .None => {
+                                // Only conflict or intent-to-add entries exist at this path:
+                                // behaves as Deleted vs HEAD for stage-0 diff (status filters conflicts).
+                                let te_name: str = std.text.from_utf8_lossy(te_raw)
+                                emit_side_entry(
+                                    mut store, base, te_name, canonical_file_mode(te_mode), te_oid,
+                                    false, prefix, depth, mut out,
+                                )?
+                            },
+                        }
+                    }
+                    ti += 1u64
+                    ip = seg_hi
+                },
+                .Less => {
+                    let te_name: str = std.text.from_utf8_lossy(te_raw)
+                    emit_side_entry(
+                        mut store, base, te_name, canonical_file_mode(te_mode), te_oid,
+                        false, prefix, depth, mut out,
+                    )?
+                    ti += 1u64
+                },
+                .Greater => {
+                    emit_index_range_added(ix, seg_lo, seg_hi, prefix, mut out)
+                    ip = seg_hi
+                },
+            }
+        } else if ti < tn {
+            let sp: RawTreeSpan = spans[ti]
+            let te_name: str = std.text.from_utf8_lossy(raw_data[sp.name_start..sp.name_end])
+            emit_side_entry(
+                mut store, base, te_name, canonical_file_mode(sp.mode), sp.oid,
+                false, prefix, depth, mut out,
+            )?
+            ti += 1u64
+        } else {
+            emit_index_range_added(ix, ip, hi, prefix, mut out)
+            ip = hi
+        }
+    }
+}
+
+/// Diffs a tree (e.g. `HEAD^{tree}`, or `None` for unborn HEAD) against an index parsed with
+/// `git.index.Options { include_oids: true }`. Only stage-0, non-intent-to-add entries are staged.
+pub fn diff_tree_to_index(
+    mut store: git.object.Store,
+    tree: Option<git.Oid>,
+    ix: git.index.Index,
+    options: TreeDiffOptions,
+) -> Vec<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if ix.is_sorted() {
+        let out: Vec<FileDiff> = []
+        match tree {
+            .None => emit_index_range_added(ix, 0u64, ix.len(), options.prefix, mut out),
+            .Some(tid) => {
+                let ct: git.index.CacheTree = ix.cache_tree()
+                diff_tree_to_sorted_index_rec(
+                    mut store, tid, ix, ct, 0u64, ix.len(), "", 0u64, true, options.prefix, 0u64, mut out,
+                )?
+            },
+        }
+        out.sort_by(|a: FileDiff, b: FileDiff| -> std.Ordering { a.path.cmp(b.path) })
+        return out
+    }
+
+    // Fallback for rare unsorted index buffers
+    let t_entries: Vec<FlatTreeEntry> = []
+    if tree is .Some(tid) {
+        flatten_tree(mut store, tid, "", options.prefix, 0u64, mut t_entries)?
+        t_entries.sort_by(|a: FlatTreeEntry, b: FlatTreeEntry| -> std.Ordering { a.path.cmp(b.path) })
+    }
+    let i_entries: Vec<FlatTreeEntry> = []
+    for idx in 0u64..ix.len() {
+        let .Some(e) = ix.entry(idx) else { continue }
+        if !e.stage0() || e.intent_to_add() { continue }
+        let .Some(oid) = ix.entry_oid(idx) else { continue }
+        let p: str = std.text.from_utf8_lossy(e.path(ix))
+        if !matches_prefix(p, options.prefix) { continue }
+        i_entries.push(FlatTreeEntry { path: p, mode: e.mode, oid: oid })
+    }
+    i_entries.sort_by(|a: FlatTreeEntry, b: FlatTreeEntry| -> std.Ordering { a.path.cmp(b.path) })
+
+    let out: Vec<FileDiff> = []
+    let ti: u64 = 0u64
+    let ii: u64 = 0u64
+    while ti < t_entries.len() || ii < i_entries.len() {
+        let ord: std.Ordering = if ti >= t_entries.len() {
+            .Greater
+        } else if ii >= i_entries.len() {
+            .Less
+        } else {
+            t_entries[ti].path.cmp(i_entries[ii].path)
+        }
+        match ord {
+            .Equal => {
+                let a_mode: u32 = canonical_file_mode(t_entries[ti].mode)
+                let b_mode: u32 = canonical_file_mode(i_entries[ii].mode)
+                if t_entries[ti].oid != i_entries[ii].oid || a_mode != b_mode {
+                    let kind: DeltaKind = if (a_mode & 0xF000u32) != (b_mode & 0xF000u32) {
+                        DeltaKind.TypeChanged
+                    } else {
+                        DeltaKind.Modified
+                    }
+                    out.push(FileDiff {
+                        path: t_entries[ti].path.clone(),
+                        kind: kind,
+                        old_mode: a_mode,
+                        new_mode: b_mode,
+                        old_oid: .Some(t_entries[ti].oid),
+                        new_oid: .Some(i_entries[ii].oid),
+                    })
+                }
+                ti += 1u64
+                ii += 1u64
+            },
+            .Less => {
+                out.push(FileDiff {
+                    path: t_entries[ti].path.clone(),
+                    kind: DeltaKind.Deleted,
+                    old_mode: canonical_file_mode(t_entries[ti].mode),
+                    new_mode: 0u32,
+                    old_oid: .Some(t_entries[ti].oid),
+                    new_oid: .None,
+                })
+                ti += 1u64
+            },
+            .Greater => {
+                out.push(FileDiff {
+                    path: i_entries[ii].path.clone(),
+                    kind: DeltaKind.Added,
+                    old_mode: 0u32,
+                    new_mode: canonical_file_mode(i_entries[ii].mode),
+                    old_oid: .None,
+                    new_oid: .Some(i_entries[ii].oid),
+                })
+                ii += 1u64
+            },
+        }
+    }
+    out
+}
+
+/// Resolves the canonical Git mode for a working-tree entry matching Git's `ce_mode_from_stat`.
+/// Under `FileMode.Ignore`, regular files keep their tracked regular-file `old_mode` (ignoring
+/// only `0o100755 <-> 0o100644`) or fall back to `0o100644` when replacing a non-regular entry
+/// (such as a symlink). Symlinks (`0o120000`), directories, and other kinds are never masked.
+priv fn effective_worktree_mode(
+    st: std.sys.Stat,
+    old_mode: u32,
+    file_mode: git.internal.FileMode,
+) -> u32 {
+    match st.kind {
+        .Symlink => 0xA000,
+        .File => {
+            let old_is_file = (old_mode & 0xF000) == 0x8000
+            match file_mode {
+                .Ignore => if old_is_file { canonical_file_mode(old_mode) } else { 0x81A4 },
+                .Track => if st.mode != 0 {
+                    canonical_file_mode((st.mode.to_u32() & 0x0FFF) | 0x8000)
+                } else if old_is_file {
+                    canonical_file_mode(old_mode)
+                } else {
+                    0x81A4
+                },
+            }
+        },
+        .Dir | .Other => 0x4000,
+    }
+}
+
+/// Computes the blob OID of a working-tree path (regular file or symlink).
+priv fn hash_worktree_entry(
+    abs_path: str, st: std.sys.Stat, fmt: git.ObjectFormat,
+) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    match st.kind {
+        .Symlink => {
+            let target = std.sys.Fs.read_link(abs_path)?
+            git.Oid.hash_object(fmt, .Blob, target)
+        },
+        .File => {
+            let raw = try {
+                std.sys.Fs.read_regular_bounded_nofollow(abs_path, MAX_WORKTREE_FILE)?
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => {
+                    fail git.Error.ObjectTooLarge { size: MAX_WORKTREE_FILE }
+                },
+                _ => ?,
+            }
+            git.Oid.hash_object(fmt, .Blob, raw.view_of())
+        },
+        .Dir | .Other => git.Oid.zero(fmt),
+    }
+}
+
+/// Encodes a working-tree file length the way Git stores `sd_size` in `.git/index`: the low 32
+/// bits, or `0x8000_0000` for non-zero exact multiples of 4 GiB so they do not collide with Git's
+/// racy-clean `0` marker.
+@inline
+priv fn git_munged_size(len: u64) -> u32 {
+    let low = (len & 0xFFFF_FFFF).to_u32()
+    if low == 0 && len != 0 { 0x8000_0000 } else { low }
+}
+
+/// Deleted diff for an index entry whose worktree path cannot be present.
+priv fn deleted_worktree_entry(ix: git.index.Index, idx: u64) -> Option<FileDiff> {
+    let .Some(e) = ix.entry(idx) else { return .None }
+    .Some(FileDiff {
+        path: std.text.from_utf8_lossy(e.path(ix)), kind: DeltaKind.Deleted,
+        old_mode: canonical_file_mode(e.mode), new_mode: 0u32,
+        old_oid: ix.entry_oid(idx), new_oid: .None,
+    })
+}
+
+/// Compares one stage-0 index entry at an already-constructed `abs_path` against the working tree,
+/// using stat-cache fast-path with racy-git protection (`index_mtime_s`). Because this entry point
+/// takes no `Repo`, it does not read repository `config`, `.gitattributes`, or objects, so it
+/// applies the host default `core.filemode` policy (ignored on Windows, tracked on POSIX) and
+/// compares raw blob hashes without Git LFS pointer matching; call [[check_worktree_entry]] or
+/// [[diff_index_to_worktree]] to honor them. Allocates no relative path string when the entry is
+/// clean.
+pub fn check_worktree_entry_at(
+    abs_path: str,
+    ix: git.index.Index,
+    idx: u64,
+    index_mtime_s: i64,
+) -> Option<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let check = git.internal.WorktreeCheck.standalone()
+    git.internal.check_worktree_entry_at(abs_path, ix, idx, index_mtime_s, mut check)?
+}
+
+/// Compares one stage-0 index entry at `abs_path` against the working tree under `check`.
+/// Package-internal for `git.diff` and `git.status`; not public API.
+pub fn git.internal.check_worktree_entry_at(
+    abs_path: str,
+    ix: git.index.Index,
+    idx: u64,
+    index_mtime_s: i64,
+    mut check: git.internal.WorktreeCheck,
+) -> Option<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let .Some(e) = ix.entry(idx) else { return .None }
+    if !e.stage0() || e.skip_worktree() { return .None }
+    let file_mode = check.file_mode
+    let old_mode = canonical_file_mode(e.mode)
+
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs_path)?) } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => .None,
+        _ => ?,
+    }
+    let .Some(st) = st_opt else { return deleted_worktree_entry(ix, idx) }
+    if e.intent_to_add() {
+        if st.kind is std.sys.FileKind.Dir {
+            return .Some(FileDiff {
+                path: std.text.from_utf8_lossy(e.path(ix)), kind: .Deleted,
+                old_mode, new_mode: 0, old_oid: .None, new_oid: .None,
+            })
+        }
+        let woid = hash_worktree_entry(abs_path, st, ix.object)?
+        let wm = effective_worktree_mode(st, old_mode, file_mode)
+        return .Some(FileDiff {
+            path: std.text.from_utf8_lossy(e.path(ix)), kind: .Added,
+            old_mode: 0, new_mode: wm, old_oid: .None, new_oid: .Some(woid),
+        })
+    }
+    // Submodule / gitlink: only check existence as directory
+    if (old_mode & 0xF000u32) == 0xE000u32 {
+        if st.kind is std.sys.FileKind.Dir { return .None }
+        return .Some(FileDiff {
+            path: std.text.from_utf8_lossy(e.path(ix)), kind: .TypeChanged,
+            old_mode, new_mode: effective_worktree_mode(st, old_mode, file_mode),
+            old_oid: ix.entry_oid(idx), new_oid: .None,
+        })
+    }
+    // A tracked regular file or symlink replaced on disk by a directory is Deleted in Git
+    // (the files inside that directory appear separately as untracked).
+    if st.kind is std.sys.FileKind.Dir {
+        return .Some(FileDiff {
+            path: std.text.from_utf8_lossy(e.path(ix)), kind: DeltaKind.Deleted,
+            old_mode: old_mode, new_mode: 0u32,
+            old_oid: ix.entry_oid(idx), new_oid: .None,
+        })
+    }
+    // Check file kind mismatch (file <-> symlink)
+    let want_symlink: bool = (old_mode & 0xF000u32) == 0xA000u32
+    let is_symlink: bool = st.kind is std.sys.FileKind.Symlink
+    let is_file: bool = st.kind is std.sys.FileKind.File
+    if want_symlink != is_symlink || (!want_symlink && !is_file) {
+        let woid = hash_worktree_entry(abs_path, st, ix.object)?
+        let wm = effective_worktree_mode(st, old_mode, file_mode)
+        return .Some(FileDiff {
+            path: std.text.from_utf8_lossy(e.path(ix)), kind: .TypeChanged,
+            old_mode, new_mode: wm, old_oid: ix.entry_oid(idx),
+            new_oid: if is_file || is_symlink { .Some(woid) } else { .None },
+        })
+    }
+    let wt_mode = effective_worktree_mode(st, old_mode, file_mode)
+    let mode_changed = wt_mode != old_mode
+    // Fast stat-cache check when not racily clean and mode/size/mtime match
+    let stat_match = if !mode_changed && st.modified.ns >= 0 && git_munged_size(st.len) == e.size {
+        let st_s: i64 = st.modified.ns / 1_000_000_000i64
+        let st_ns: i64 = st.modified.ns % 1_000_000_000i64
+        let racy: bool = index_mtime_s <= 0i64 || e.mtime_s.to_i64() >= index_mtime_s || st_s >= index_mtime_s
+        !racy
+            && st_s == e.mtime_s.to_i64()
+            && (match ix.entry_mtime_ns(idx) { .Some(ns) => ns.to_i64() == st_ns, .None => true })
+    } else {
+        false
+    }
+    if stat_match { return .None }
+
+    let old_oid = ix.entry_oid(idx)
+    // Check `filter=lfs` before `hash_worktree_entry` so smudged LFS files stream SHA-256
+    // (including files above `MAX_WORKTREE_FILE`) and size mismatches reject in O(1).
+    if is_file && old_oid is .Some(expected) {
+        match check_lfs_worktree(mut check, e.path(ix), abs_path, st.len, expected)? {
+            .Clean => {
+                if !mode_changed { return .None }
+                return .Some(FileDiff {
+                    path: std.text.from_utf8_lossy(e.path(ix)), kind: .Modified,
+                    old_mode, new_mode: wt_mode, old_oid, new_oid: .Some(expected),
+                })
+            },
+            .Modified => {
+                return .Some(FileDiff {
+                    path: std.text.from_utf8_lossy(e.path(ix)), kind: .Modified,
+                    old_mode, new_mode: wt_mode, old_oid, new_oid: .None,
+                })
+            },
+            .NotLfs => (),
+        }
+    }
+
+    // Hash actual content to be 100% certain (eliminates false positives on touch / racy writes)
+    let woid = hash_worktree_entry(abs_path, st, ix.object)?
+    if old_oid is .Some(expected) {
+        if woid == expected && wt_mode == old_mode { return .None }
+    }
+    .Some(FileDiff {
+        path: std.text.from_utf8_lossy(e.path(ix)), kind: .Modified,
+        old_mode, new_mode: wt_mode, old_oid, new_oid: .Some(woid),
+    })
+}
+
+/// Whether every intermediate component of `rel` is a real directory below `root`.
+/// A missing, non-directory, or symlink component makes the tracked leaf absent, matching Git.
+priv fn worktree_parents_real(root: str, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let cur: str = root.clone()
+    let start: u64 = 0u64
+    for i in 0u64..rel.len() {
+        if rel.byte(i) != '/' { continue }
+        if i == start { return false }
+        let seg: str = rel[start..i].clone()
+        if seg == "." || seg == ".." { return false }
+        cur = std.path.join_in(flavor, cur, seg)
+        let st: std.sys.Stat = try { std.sys.Fs.lstat(cur)? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return false,
+            std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => return false,
+            _ => ?,
+        }
+        if !(st.kind is std.sys.FileKind.Dir) { return false }
+        start = i + 1u64
+    }
+    true
+}
+
+/// Checks a worktree entry only after proving its intermediate parents are real directories.
+/// Consecutive sorted entries with the same verified parent avoid repeating those `lstat` calls.
+priv fn check_worktree_entry_below(
+    root: str,
+    rel: str,
+    abs_path: str,
+    ix: git.index.Index,
+    idx: u64,
+    index_mtime_s: i64,
+    mut check: git.internal.WorktreeCheck,
+    mut verified_parent: Option<str>,
+) -> Option<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let slash: Option<u64> = std.bytes.rfind_byte(rel, '/')
+    let parent_len: u64 = match slash { .Some(i) => i, .None => 0u64 }
+    let parent: str = rel[0u64..parent_len].clone()
+    let cache_hit: bool = match verified_parent { .Some(p) => p == parent, .None => false }
+    if !cache_hit {
+        if parent.len() > 0u64 && !worktree_parents_real(root, rel)? {
+            return deleted_worktree_entry(ix, idx)
+        }
+        verified_parent = .Some(parent)
+    }
+    git.internal.check_worktree_entry_at(abs_path, ix, idx, index_mtime_s, mut check)?
+}
+
+/// Compares one stage-0 index entry against the working tree, honoring `repo`'s `core.filemode`
+/// (defaulting to ignored on Windows, tracked on POSIX) and `filter=lfs` canonical Git LFS v1
+/// pointers, using the stat-cache fast path with racy-git protection (`index_mtime_s`). For a
+/// modified LFS file whose content differs from its pointer, `new_oid` is `.None` (mode-only
+/// changes keep `new_oid: old_oid`). Reads `<common_dir>/config` per call; prefer
+/// [[diff_index_to_worktree]] when checking multiple entries. Returns `None` when clean or bare.
+pub fn check_worktree_entry(
+    repo: git.Repo,
+    ix: git.index.Index,
+    idx: u64,
+    index_mtime_s: i64,
+) -> Option<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if repo.bare { return .None }
+    let file_mode = git.internal.repo_file_mode(repo)?
+    let .Some(e) = ix.entry(idx) else { return .None }
+    if !e.stage0() || e.skip_worktree() { return .None }
+    let rel: str = std.text.from_utf8_lossy(e.path(ix))
+    let abs: str = std.path.join_in(std.path.host_flavor(), repo.root, rel)
+    let check = git.internal.WorktreeCheck.new(repo, file_mode, .None)
+    let verified_parent: Option<str> = .None
+    check_worktree_entry_below(
+        repo.root, rel, abs, ix, idx, index_mtime_s, mut check, mut verified_parent,
+    )?
+}
+
+/// Diffs stage-0 entries in `ix` (parsed with `include_oids: true`) against the working tree,
+/// honoring `repo`'s `core.filemode` (defaulting to ignored on Windows, tracked on POSIX) and
+/// `filter=lfs` canonical Git LFS v1 pointers (reporting `new_oid: .None` when LFS content
+/// differs, and `new_oid: old_oid` on mode-only changes).
+pub fn diff_index_to_worktree(
+    repo: git.Repo, ix: git.index.Index, options: TreeDiffOptions,
+) -> Vec<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if repo.bare { return [] }
+    let file_mode = git.internal.repo_file_mode(repo)?
+    let check = git.internal.WorktreeCheck.new(repo, file_mode, .None)
+    let index_mtime_s: i64 = try {
+        std.sys.Fs.stat(repo.index_path())?.modified.ns / 1_000_000_000i64
+    } catch { std.sys.IoError { .. } => 0i64 }
+    let out: Vec<FileDiff> = []
+    let has_prefix: bool = options.prefix.len() > 0u64
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let is_win: bool = flavor is std.path.PathFlavor.Windows
+    let path_scratch: str = std.text.with_capacity(repo.root.len() + 256u64)
+    let verified_parent: Option<str> = .None
+    for i in 0u64..ix.len() {
+        let .Some(e) = ix.entry(i) else { continue }
+        if !e.stage0() || e.skip_worktree() { continue }
+        let rel: str = std.text.from_utf8_lossy(e.path(ix))
+        if has_prefix && !matches_prefix(rel, options.prefix) { continue }
+        if is_win {
+            let abs: str = std.path.join_in(flavor, repo.root, rel)
+            let fd_opt = check_worktree_entry_below(
+                repo.root, rel, abs, ix, i, index_mtime_s, mut check, mut verified_parent,
+            )?
+            if fd_opt is .Some(fd) { out.push(fd) }
+        } else {
+            let raw: [u8] = e.path(ix)
+            std.text.clear(mut path_scratch)
+            std.text.push(mut path_scratch, repo.root)
+            std.text.push_byte(mut path_scratch, '/')
+            let utf8_ok: bool = try { std.text.push_utf8(mut path_scratch, raw)?; true } catch { std.Malformed { .. } => false }
+            if !utf8_ok {
+                std.text.push(mut path_scratch, std.text.from_utf8_lossy(raw))
+            }
+            let fd_opt = check_worktree_entry_below(
+                repo.root, rel, path_scratch, ix, i, index_mtime_s, mut check, mut verified_parent,
+            )?
+            if fd_opt is .Some(fd) { out.push(fd) }
+        }
+    }
+    out
+}

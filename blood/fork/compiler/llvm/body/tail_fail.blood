@@ -1,0 +1,492 @@
+/// Transparent fallible tail-call forwarding. When a block ends with a fallible call,
+/// extracts its result-enum tag, and switches to arms that unwrap a variant and re-wrap it into
+/// an identical `fails` result enum before returning (directly, through an ordinary local/temp
+/// slot, plain or owning, for `let r = f()?; r`, or across a `Jump` into a shared
+/// `LoadPlace`/`TakeSlot` + `MakeEnum` + `Return` join block for `if`/`match`, with optional
+/// deferrable `Ordinary` `DropSlot` cleanups handled by `cleanup_slots`), the call can
+/// return straight to the caller instead of materializing the callee's enum and re-wrapping it.
+/// The direct call returns through `%__sret` for `RetAbi.Sret`, or yields `%callw_`/`%callb_`
+/// directly for `RetAbi.Coerced`/`Scalar`, so LLVM can keep the call as a tail jump (`jmp callee`).
+namespace compiler;
+
+priv struct TailFailPlan {
+    active: bool = false,
+    tail_blocks: Vec<bool> = Vec.new(),
+    skip_blocks: Vec<bool> = Vec.new(),
+}
+
+@derive(Copy)
+priv enum TailFailPlan.Gate { Off, Enabled }
+
+@derive(Copy)
+priv enum TailFailPlan.SlotKind { Plain, Owning }
+
+@derive(Copy)
+priv enum TailFailPlan.ArmMatch { Reject, Direct, Join(u64) }
+
+@derive(Copy)
+priv enum TailFailPlan.FwdSlot { None, Live(u32), Taken(u32) }
+
+/// Cap `preds[jb] * join_drops` on a shared join (`preds[jb] > 1`) so deferring join-block
+/// `DropSlot`s into each forwarded call's `cleanup_slots` stays linear in scan and emitted IR size.
+priv const TF_MAX_SHARED_JOIN_DROPS: u64 = 16
+
+/// Read-only view of the function and caller result enum shared while matching tail-fail arms.
+@derive(Copy)
+priv struct TailFailPlan.Context {
+    priv m: view BirModule
+    priv c: view FnCtx
+    priv ops: view Vec<BirOp>
+    priv block_starts: view Vec<u64>
+    priv preds: view Vec<u64>
+    priv blocked_skip: view Vec<bool>
+    priv caller_enum: view BirEnumDef
+    priv caller_def: u32
+}
+
+/// Final state of `slot` after `changes`, or `.None` if any entry modifies a different slot.
+priv fn TailFailPlan.Context.slot_state_after(changes: Vec<SlotChange>, slot: u32, init: SlotState) -> Option<SlotState> {
+    let cur = init
+    for ch in changes {
+        if ch.slot != slot { return .None }
+        cur = ch.state
+    }
+    .Some(cur)
+}
+
+/// Whether `slot` is an unguarded, non-borrowed, non-staged ordinary local/temp holding `want_ty`.
+priv fn TailFailPlan.Context.forwardable_slot(ctx: TailFailPlan.Context, mut abi: AbiMemo, place: BirPlace, want_ty: u32) -> Option<TailFailPlan.SlotKind> {
+    if place.projections.len() != 0 || staged_whole(ctx.c, place) { return .None }
+    let slot = place.root
+    let su = slot.to_u64()
+    if su >= ctx.c.f.slots.len() || su >= ctx.c.ownership.slots.len() { return .None }
+    let sl = ctx.c.f.slots[su]
+    if sl.id != slot || !(sl.kind is .Local | .Temp) || !(sl.ownership is .Ordinary) || sl.guarded { return .None }
+    if ctx.c.ownership.slots[su].borrowed { return .None }
+    if !same_bir_ty(ctx.m, sl.ty, want_ty) { return .None }
+    if owns_buf_or_unknown(ctx.m, sl.ty, mut abi) { .Some(.Owning) } else { .Some(.Plain) }
+}
+
+/// Match `StorePlace(slot, r_val)` at `(ab, j)` that writes no observable storage and drops no old
+/// value. Owning slots must enter `ab` `Uninit` and be filled via `Consume` (no clone or drop).
+priv fn TailFailPlan.Context.match_store(ctx: TailFailPlan.Context, mut abi: AbiMemo, ab: u64, j: u64, variant: u64, r_val: u32) -> Option<(u32, TailFailPlan.SlotKind)> {
+    let inst = ctx.c.f.blocks[ab].insts[j]
+    let .StorePlace { place, src } = ctx.ops[ctx.block_starts[ab] + j] else { return .None }
+    if src != r_val { return .None }
+    let want_ty = ctx.caller_enum.variants[variant].fields[0].ty
+    let .Some(kind) = ctx.forwardable_slot(mut abi, place, want_ty) else { return .None }
+    let slot = place.root
+    let su = slot.to_u64()
+    let own = ctx.c.ownership.blocks[ab].insts[j]
+    if !(own.unused_def is .None) || !tf_only_reg(own.dead_uses, r_val) { return .None }
+    match kind {
+        .Owning => {
+            let entry = ctx.c.ownership.blocks[ab].entry
+            if su >= entry.len() || !(entry[su] is .Uninit) { return .None }
+            let rvu = r_val.to_u64()
+            if rvu >= ctx.c.ownership.regs.len() || ctx.c.ownership.regs[rvu].borrowed { return .None }
+            let .Some(.Fill { access: .Root(at), src: .Consume(sr) }) = inst.ownership else { return .None }
+            if at != place || sr != r_val { return .None }
+            if !(TailFailPlan.Context.slot_state_after(own.changes, slot, .Uninit) is .Some(.Init)) { return .None }
+        }
+        .Plain => {
+            if !store_place_own_ok(place, r_val, inst.ownership) { return .None }
+            if TailFailPlan.Context.slot_state_after(own.changes, slot, .Uninit) is .None { return .None }
+        }
+    }
+    .Some((slot, kind))
+}
+
+/// Match `LoadPlace(slot)` or `TakeSlot(slot)` at `(blk, j)` that yields the stored value without
+/// retaining. `CfgBuilder.lower_joins` and owning local moves emit `TakeSlot` with `Release.Take`.
+/// Owning slots must be moved out via `Take` back to `Uninit` so return cleanup matches skipping
+/// the arm.
+priv fn TailFailPlan.Context.match_load(ctx: TailFailPlan.Context, blk: u64, j: u64, slot: u32, kind: TailFailPlan.SlotKind) -> Option<u32> {
+    let inst = ctx.c.f.blocks[blk].insts[j]
+    let (r_ld, is_take_op) = match ctx.ops[ctx.block_starts[blk] + j] {
+        .LoadPlace { dst, place } if place.projections.len() == 0 && place.root == slot => (dst, false)
+        .TakeSlot { dst, slot: s } if s == slot => (dst, true)
+        _ => return .None
+    }
+    let rlu = r_ld.to_u64()
+    if rlu >= ctx.c.f.reg_types.len() { return .None }
+    if !same_bir_ty(ctx.m, ctx.c.f.reg_types[rlu], ctx.c.f.slots[slot.to_u64()].ty) { return .None }
+    let own = ctx.c.ownership.blocks[blk].insts[j]
+    if !(own.unused_def is .None) || own.dead_uses.len() != 0 { return .None }
+    let is_whole_take = inst.ownership is .Some(.Take { dst: od, access }) && od == r_ld && root_whole(access) is .Some(s) && s == slot
+    match kind {
+        .Owning => {
+            if rlu >= ctx.c.ownership.regs.len() || ctx.c.ownership.regs[rlu].borrowed { return .None }
+            if !is_whole_take { return .None }
+            if !(TailFailPlan.Context.slot_state_after(own.changes, slot, .Init) is .Some(.Uninit)) { return .None }
+        }
+        .Plain => {
+            let ok = if is_take_op { is_whole_take } else { tre_load_own_ok(inst.ownership, slot, r_ld) }
+            if !ok { return .None }
+            if TailFailPlan.Context.slot_state_after(own.changes, slot, .Uninit) is .None { return .None }
+        }
+    }
+    .Some(r_ld)
+}
+
+/// Match a trailing `MakeEnum(caller_def, variant, [r_val])` at `(blk, j)` returned directly.
+priv fn TailFailPlan.Context.match_make_ret(ctx: TailFailPlan.Context, blk: u64, j: u64, variant: u64, r_val: u32) -> bool {
+    let bl = ctx.c.f.blocks[blk]
+    if !(bl.insts[j].ownership is .None) { return false }
+    let .MakeEnum { dst: r_ret, enum_hash, variant_idx, fields } = ctx.ops[ctx.block_starts[blk] + j] else { return false }
+    if enum_hash != ctx.caller_def || variant_idx.to_u64() != variant || fields.len() != 1 || fields[0] != r_val { return false }
+    let .Return { value: rv, .. } = bl.term else { return false }
+    if rv != r_ret { return false }
+    let own = ctx.c.ownership.blocks[blk].insts[j]
+    own.changes.len() == 0 && own.unused_def is .None && tf_only_reg(own.dead_uses, r_val)
+}
+
+/// Match a whole-slot `DropSlot` at `(blk, j)` that `cleanup_slots` performs identically after the
+/// forwarded call under `RetEpilogue.Inline`. `Ordinary` slots have only structural drop glue (no
+/// user-defined destructors), so return-time slot order is equivalent. Rejects the forwarded slot
+/// while `Live`, `ownership: .None` (which fails `BodyGap`), flagged/reused/guarded/non-`Ordinary`
+/// drops, and `needs_zero` on parameter slots whose storage may belong to the caller.
+priv fn TailFailPlan.Context.match_drop(
+    ctx: TailFailPlan.Context, mut abi: AbiMemo, blk: u64, j: u64, fwd: TailFailPlan.FwdSlot,
+) -> bool {
+    let .DropSlot { slot } = ctx.ops[ctx.block_starts[blk] + j] else { return false }
+    if fwd is .Live(fs) && fs == slot { return false }
+    let iown = ctx.c.f.blocks[blk].insts[j].ownership
+    if !(iown is .Some(.Drop { flag: .None, .. })) || !drop_slot_own_ok(slot, iown) { return false }
+    let su = slot.to_u64()
+    if su >= ctx.c.f.slots.len() || su >= ctx.c.ownership.slots.len() { return false }
+    let sl = ctx.c.f.slots[su]
+    if sl.id != slot || !(sl.ownership is .Ordinary) || sl.guarded || !dropped_at_return(sl) { return false }
+    if !(sl.kind is .Local | .Temp) && ctx.c.ownership.slots[su].needs_zero { return false }
+    let own = ctx.c.ownership.blocks[blk].insts[j]
+    if !(own.unused_def is .None) || own.dead_uses.len() != 0 { return false }
+    if owns_buf_or_unknown(ctx.m, sl.ty, mut abi) {
+        let entry = ctx.c.ownership.blocks[blk].entry
+        if su >= entry.len() { return false }
+        let init = if fwd is .Taken(fs) && fs == slot { SlotState.Uninit } else { entry[su] }
+        TailFailPlan.Context.slot_state_after(own.changes, slot, init) is .Some(.Uninit)
+    } else {
+        TailFailPlan.Context.slot_state_after(own.changes, slot, .Uninit) is .Some
+    }
+}
+
+priv fn TailFailPlan.Context.skip_drops(
+    ctx: TailFailPlan.Context, mut abi: AbiMemo, blk: u64, start: u64, fwd: TailFailPlan.FwdSlot,
+) -> u64 {
+    let n = ctx.c.f.blocks[blk].insts.len()
+    let j = start
+    while j < n && ctx.match_drop(mut abi, blk, j, fwd) { j += 1 }
+    j
+}
+
+/// Match `LoadPlace`/`TakeSlot` of `slot` followed by `MakeEnum` + `Return` in `blk` starting at
+/// `start`, allowing deferrable `DropSlot` cleanups around them.
+priv fn TailFailPlan.Context.match_load_ret(
+    ctx: TailFailPlan.Context, mut abi: AbiMemo, blk: u64, start: u64,
+    slot: u32, kind: TailFailPlan.SlotKind, variant: u64,
+) -> bool {
+    let n = ctx.c.f.blocks[blk].insts.len()
+    let j = ctx.skip_drops(mut abi, blk, start, .Live(slot))
+    if j >= n { return false }
+    let .Some(r_ld) = ctx.match_load(blk, j, slot, kind) else { return false }
+    let jm = ctx.skip_drops(mut abi, blk, j + 1, .Taken(slot))
+    if jm >= n || !ctx.match_make_ret(blk, jm, variant, r_ld) { return false }
+    ctx.skip_drops(mut abi, blk, jm + 1, .Taken(slot)) == n
+}
+
+/// Match one switch arm `ab` (already verified single-predecessor from `b`) for `variant`.
+priv fn TailFailPlan.Context.match_arm(
+    ctx: TailFailPlan.Context, mut abi: AbiMemo, b: u64, ab: u64, ce: u32, r_call: u32, variant: u64,
+    tail_blocks: Vec<bool>, skip_blocks: Vec<bool>,
+) -> TailFailPlan.ArmMatch {
+    if ctx.blocked_skip[ab] || ctx.c.ownership.blocks[ab].dead_on_entry.len() != 0 { return .Reject }
+    let abl = ctx.c.f.blocks[ab]
+    let n = abl.insts.len()
+    let j0 = ctx.skip_drops(mut abi, ab, 0, .None)
+    if j0 >= n || !(abl.insts[j0].ownership is .None) { return .Reject }
+    let .ExtractEnumField { dst: r_val, enum_hash: eh0, variant_idx: vi0, field_idx: fi0, src: s0 } = ctx.ops[ctx.block_starts[ab] + j0] else { return .Reject }
+    if eh0 != ce || vi0.to_u64() != variant || fi0 != 0 || s0 != r_call { return .Reject }
+    let own0 = ctx.c.ownership.blocks[ab].insts[j0]
+    if own0.changes.len() != 0 || !(own0.unused_def is .None) || !tf_only_reg(own0.dead_uses, r_call) { return .Reject }
+    let j1 = ctx.skip_drops(mut abi, ab, j0 + 1, .None)
+    if j1 >= n { return .Reject }
+    if abl.term is .Return {
+        if ctx.match_make_ret(ab, j1, variant, r_val) {
+            return if ctx.skip_drops(mut abi, ab, j1 + 1, .None) == n { .Direct } else { .Reject }
+        }
+        let .Some((slot, kind)) = ctx.match_store(mut abi, ab, j1, variant, r_val) else { return .Reject }
+        return if ctx.match_load_ret(mut abi, ab, j1 + 1, slot, kind, variant) { .Direct } else { .Reject }
+    }
+    if abl.term is .Jump(target) {
+        let .Some((slot, kind)) = ctx.match_store(mut abi, ab, j1, variant, r_val) else { return .Reject }
+        if ctx.skip_drops(mut abi, ab, j1 + 1, .Live(slot)) != n { return .Reject }
+        let .Some(jb) = tf_block_idx(ctx.c.f, target) else { return .Reject }
+        if jb == 0 || jb == b || jb == ab || tail_blocks[jb] || skip_blocks[jb] || ctx.blocked_skip[jb] { return .Reject }
+        let jbl = ctx.c.f.blocks[jb]
+        let jn = jbl.insts.len()
+        if jn < 2 || !(jbl.term is .Return) || ctx.c.ownership.blocks[jb].dead_on_entry.len() != 0 { return .Reject }
+        if ctx.preds[jb] > 1 && jn - 2 > TF_MAX_SHARED_JOIN_DROPS / ctx.preds[jb] { return .Reject }
+        return if ctx.match_load_ret(mut abi, jb, 0, slot, kind, variant) { .Join(jb) } else { .Reject }
+    }
+    .Reject
+}
+
+/// Mark blocks holding `DestBuf` or `VecLit` plans so they are never skipped, and mark candidate
+/// tail blocks whose trailing `Call` + `ExtractEnumTag` overlaps an active plan. Returns `false`
+/// (fail closed) on any out-of-range or malformed plan.
+priv fn TailFailPlan.mark_plan_blocks(
+    f: BirFunction, block_starts: Vec<u64>, total: u64,
+    buf_pushes: Vec<BufPushPlan>, vec_lits: Vec<VecLitPlan>,
+    mut blocked_skip: Vec<bool>, mut blocked_tail: Vec<bool>,
+) -> bool {
+    let nb = f.blocks.len()
+    for bp in buf_pushes {
+        if bp.reserve_inst >= total || bp.push_inst >= total || bp.push_inst <= bp.reserve_inst { return false }
+        let .Some(rb) = jt_inst_block(block_starts, bp.reserve_inst) else { return false }
+        let .Some(pb) = jt_inst_block(block_starts, bp.push_inst) else { return false }
+        if rb != pb { return false }
+        blocked_skip[rb] = true
+        let ninst = f.blocks[rb].insts.len()
+        if bp.push_inst >= block_starts[rb] + ninst - 2 { blocked_tail[rb] = true }
+    }
+    for vl in vec_lits {
+        if vl.block_idx >= nb || vl.count == 0 || vl.buf_new_inst >= total { return false }
+        let vb = vl.block_idx
+        let vstart = block_starts[vb]
+        let ninst = f.blocks[vb].insts.len()
+        if vl.buf_new_inst < vstart || vl.buf_new_inst >= vstart + ninst { return false }
+        let remaining = vstart + ninst - vl.buf_new_inst
+        if remaining < 2 || vl.count > remaining - 2 { return false }
+        blocked_skip[vb] = true
+        if remaining - 2 - vl.count < 2 { blocked_tail[vb] = true }
+    }
+    true
+}
+
+/// Block index of `id` in `f.blocks`, with an O(1) fast path when block ids are dense.
+priv fn tf_block_idx(f: BirFunction, id: u32) -> Option<u64> {
+    let nb = f.blocks.len()
+    let at = id.to_u64()
+    if at < nb && f.blocks[at].id == id { return Option<u64>.Some(at) }
+    for b in 0..nb { if f.blocks[b].id == id { return Option<u64>.Some(b) } }
+    Option<u64>.None
+}
+
+/// Whether `dead_uses` names only `reg` (or nothing): a tail-fail arm may not kill any other register.
+priv fn tf_only_reg(dead_uses: Vec<u32>, reg: u32) -> bool {
+    for r in dead_uses { if r != reg { return false } }
+    true
+}
+
+priv fn tf_same_scalar_payload(a: ScalarPayload, b: ScalarPayload) -> bool {
+    match (a, b) {
+        (ScalarPayload.Int, ScalarPayload.Int) => true
+        (ScalarPayload.Bool, ScalarPayload.Bool) => true
+        (ScalarPayload.Record, ScalarPayload.Record) => true
+        _ => false
+    }
+}
+
+priv fn tf_same_enum_kind(a: EnumAbiKind, b: EnumAbiKind) -> bool {
+    match (a, b) {
+        (EnumAbiKind.Fieldless { tag_scalar: s1 }, EnumAbiKind.Fieldless { tag_scalar: s2 }) => s1 == s2
+        (EnumAbiKind.Scalar { scalar: s1, payload: p1 }, EnumAbiKind.Scalar { scalar: s2, payload: p2 }) => s1 == s2 && tf_same_scalar_payload(p1, p2)
+        (EnumAbiKind.NicheWords { size: z1, align: a1 }, EnumAbiKind.NicheWords { size: z2, align: a2 }) => z1 == z2 && a1 == a2
+        (EnumAbiKind.CellPtr, EnumAbiKind.CellPtr) => true
+        (EnumAbiKind.NullablePtr, EnumAbiKind.NullablePtr) => true
+        (EnumAbiKind.WordPair { size: z1, align: a1 }, EnumAbiKind.WordPair { size: z2, align: a2 }) => z1 == z2 && a1 == a2
+        (EnumAbiKind.LargeAggregate { size: z1, align: a1 }, EnumAbiKind.LargeAggregate { size: z2, align: a2 }) => z1 == z2 && a1 == a2
+        _ => false
+    }
+}
+
+priv fn tf_same_ret_abi(a: RetAbi, b: RetAbi) -> bool {
+    match (a, b) {
+        (RetAbi.Sret { size: s1, align: a1, .. }, RetAbi.Sret { size: s2, align: a2, .. }) => s1 == s2 && a1 == a2
+        (RetAbi.Coerced, RetAbi.Coerced) => true
+        (RetAbi.Scalar { value: v1 }, RetAbi.Scalar { value: v2 }) => llvm_value_ty(v1) == llvm_value_ty(v2)
+        _ => false
+    }
+}
+
+priv fn tf_same_result_enum(m: BirModule, mut abi: AbiMemo, ce: u32, caller_def: u32, caller_enum: BirEnumDef, caller_layout: EnumLayout, caller_kind: EnumAbiKind) -> bool {
+    if ce == caller_def { return true }
+    let Option.Some(ce_ei) = memo_enum_row(abi, ce) else { return false }
+    let ce_enum = m.enums[ce_ei.to_u64()]
+    if !(ce_enum.repr is BirRepr.Default) || ce_enum.align != 0u32 { return false }
+    let nv = caller_enum.variants.len()
+    if ce_enum.variants.len() != nv { return false }
+    let Option.Some(ce_layout) = enum_layout(m, mut abi, ce) else { return false }
+    if caller_layout != ce_layout { return false }
+    let Option.Some(ce_kind) = enum_abi_kind(m, mut abi, ce) else { return false }
+    if !tf_same_enum_kind(caller_kind, ce_kind) { return false }
+    for i in 0..nv {
+        let cv = caller_enum.variants[i]
+        let ev = ce_enum.variants[i]
+        if cv.fields.len() != 1u64 || ev.fields.len() != 1u64 { return false }
+        if is_cell(ce_enum, m, i.to_u32()) != is_cell(caller_enum, m, i.to_u32()) { return false }
+        if cv.fields[0].align != ev.fields[0].align { return false }
+        if !same_bir_ty(m, ev.fields[0].ty, cv.fields[0].ty) { return false }
+    }
+    true
+}
+
+/// Identify blocks that are transparent fallible tail-call forwards and their skipped arm blocks.
+priv fn plan_tail_fail_calls(
+    m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<BirOp>, ret: RetEmit,
+    buf_pushes: Vec<BufPushPlan>, vec_lits: Vec<VecLitPlan>, gate: TailFailPlan.Gate,
+) -> TailFailPlan {
+    let empty = TailFailPlan { active: false, tail_blocks: Vec.new(), skip_blocks: Vec.new() }
+    if gate is .Off { return empty }
+    if !(ret.plan is RetEpilogue.Inline) { return empty }
+    let Option.Some(fen) = c.f.fails else { return empty }
+    let f = c.f
+    if f.return_type.to_u64() >= m.types.len() { return empty }
+    let caller_def: u32 = match m.types[f.return_type.to_u64()] {
+        BirTypeNode.Enum { def } => def
+        _ => return empty
+    }
+    if caller_def != fen.def { return empty }
+    let nb = f.blocks.len()
+    if nb < 3u64 || c.ownership.blocks.len() != nb { return empty }
+    let Option.Some(caller_ei) = memo_enum_row(abi, caller_def) else { return empty }
+    let caller_enum = m.enums[caller_ei.to_u64()]
+    if !(caller_enum.repr is BirRepr.Default) || caller_enum.align != 0u32 { return empty }
+    let nv = caller_enum.variants.len()
+    if nv < 2u64 { return empty }
+    for i in 0..nv { if caller_enum.variants[i].fields.len() != 1u64 { return empty } }
+    let Option.Some(caller_layout) = enum_layout(m, mut abi, caller_def) else { return empty }
+    let Option.Some(caller_kind) = enum_abi_kind(m, mut abi, caller_def) else { return empty }
+    let block_starts: Vec<u64> = Vec.with_capacity(nb)
+    let total: u64 = 0u64
+    for b in 0..nb {
+        let bl = f.blocks[b]
+        if c.ownership.blocks[b].insts.len() != bl.insts.len() { return empty }
+        block_starts.push(total)
+        total = total + bl.insts.len()
+    }
+    if total != ops.len() { return empty }
+    let preds: Vec<u64> = Vec.filled(nb, 0u64)
+    preds[0] = 1u64
+    for b in 0..nb {
+        let term = f.blocks[b].term
+        match term {
+            BirTerminator.Jump { target } => {
+                let Option.Some(ti) = tf_block_idx(f, target) else { return empty }
+                preds[ti] = preds[ti] + 1u64
+            }
+            BirTerminator.Branch { then_bb, else_bb, .. } => {
+                let Option.Some(t1) = tf_block_idx(f, then_bb) else { return empty }
+                let Option.Some(t2) = tf_block_idx(f, else_bb) else { return empty }
+                preds[t1] = preds[t1] + 1u64
+                preds[t2] = preds[t2] + 1u64
+            }
+            BirTerminator.Switch { cases, default_bb, .. } => {
+                for k in 0..cases.len() {
+                    let Option.Some(ti) = tf_block_idx(f, cases[k].block) else { return empty }
+                    preds[ti] = preds[ti] + 1u64
+                }
+                let Option.Some(di) = tf_block_idx(f, default_bb) else { return empty }
+                preds[di] = preds[di] + 1u64
+            }
+            BirTerminator.Return { .. } | BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. } => ()
+        }
+    }
+    let blocked_skip = Vec.filled(nb, false)
+    let blocked_tail = Vec.filled(nb, false)
+    if !TailFailPlan.mark_plan_blocks(f, block_starts, total, buf_pushes, vec_lits, mut blocked_skip, mut blocked_tail) {
+        return empty
+    }
+    let ctx = TailFailPlan.Context { m, c, ops, block_starts, preds, blocked_skip, caller_enum, caller_def }
+    let rem_preds = preds.clone()
+    let tail_blocks: Vec<bool> = Vec.filled(nb, false)
+    let skip_blocks: Vec<bool> = Vec.filled(nb, false)
+    let active = false
+    for b in 0..nb {
+        if skip_blocks[b] || blocked_tail[b] { continue }
+        let bl = f.blocks[b]
+        let ninst = bl.insts.len()
+        if ninst < 2u64 { continue }
+        let j_call = ninst - 2u64
+        let j_tag = ninst - 1u64
+        let op_call = block_starts[b] + j_call
+        let op_tag = block_starts[b] + j_tag
+        if !(bl.insts[j_call].ownership is Option.None) || !(bl.insts[j_tag].ownership is Option.None) { continue }
+        let BirOp.Call { dst: r_call, callee, .. } = ops[op_call] else { continue }
+        let BirOp.ExtractEnumTag { dst: r_tag, enum_hash: ce, src } = ops[op_tag] else { continue }
+        if src != r_call { continue }
+        let tag_own = c.ownership.blocks[b].insts[j_tag]
+        if tag_own.changes.len() != 0 || tag_own.dead_uses.len() != 0 || !(tag_own.unused_def is Option.None) { continue }
+        if !(c.ownership.blocks[b].insts[j_call].unused_def is Option.None) { continue }
+        let rci = r_call.to_u64()
+        if rci >= f.reg_types.len() { continue }
+        let call_ty = f.reg_types[rci]
+        if call_ty.to_u64() >= m.types.len() { continue }
+        let ce_def: u32 = match m.types[call_ty.to_u64()] {
+            BirTypeNode.Enum { def } => def
+            _ => continue
+        }
+        if ce_def != ce { continue }
+        let Option.Some(ti) = fn_row(abi.functions, callee) else { continue }
+        let cf = m.functions[ti].function
+        let Option.Some(cfen) = cf.fails else { continue }
+        if cf.return_type.to_u64() >= m.types.len() { continue }
+        let cret_def: u32 = match m.types[cf.return_type.to_u64()] {
+            BirTypeNode.Enum { def } => def
+            _ => continue
+        }
+        if cret_def != cfen.def { continue }
+        if !same_bir_ty(m, cf.return_type, call_ty) { continue }
+        let cabi = callee_abi(m, mut abi, callee, cf)
+        if !tf_same_ret_abi(cabi.ret, c.abi.ret) { continue }
+        if !tf_same_result_enum(m, mut abi, ce, caller_def, caller_enum, caller_layout, caller_kind) { continue }
+        let BirTerminator.Switch { discr, cases, default_bb } = bl.term else { continue }
+        if discr != r_tag { continue }
+        let arm_idx: Vec<u64> = Vec.filled(nv, std.u64.MAX)
+        let mapped: u64 = 0u64
+        let bad_cases = for k in 0..cases.len() {
+            let cse = cases[k]
+            let tag = cse.case
+            if tag >= nv || arm_idx[tag] != std.u64.MAX { break true }
+            let Option.Some(kb) = tf_block_idx(f, cse.block) else { break true }
+            arm_idx[tag] = kb
+            mapped = mapped + 1u64
+        } else { false }
+        if bad_cases { continue }
+        let Option.Some(def_idx) = tf_block_idx(f, default_bb) else { continue }
+        let skip_def = false
+        if mapped + 1u64 == nv {
+            let mi: u64 = for i in 0..nv { if arm_idx[i] == std.u64.MAX { break i } } else { std.u64.MAX }
+            if mi == std.u64.MAX { continue }
+            arm_idx[mi] = def_idx
+        } else if mapped == nv {
+            let dblk = f.blocks[def_idx]
+            if !(dblk.insts.len() == 0u64 && dblk.term is BirTerminator.Trap { .. }) { continue }
+            if preds[def_idx] == 1 && def_idx != 0 && def_idx != b && !tail_blocks[def_idx] && !skip_blocks[def_idx] && !blocked_skip[def_idx] { skip_def = true }
+        } else {
+            continue
+        }
+        let arm_joins: Vec<Option<u64>> = Vec.filled(nv, .None)
+        let arms_ok = for i in 0..nv {
+            let ab = arm_idx[i]
+            if ab == 0 || ab == b || preds[ab] != 1 || tail_blocks[ab] || skip_blocks[ab] { break false }
+            match ctx.match_arm(mut abi, b, ab, ce, r_call, i, tail_blocks, skip_blocks) {
+                .Reject => break false
+                .Direct => ()
+                .Join(jb) => arm_joins[i] = .Some(jb)
+            }
+        } else { true }
+        if !arms_ok { continue }
+        tail_blocks[b] = true
+        for i in 0..nv {
+            skip_blocks[arm_idx[i]] = true
+            if arm_joins[i] is .Some(jb) && rem_preds[jb] > 0 {
+                rem_preds[jb] -= 1
+                if rem_preds[jb] == 0 { skip_blocks[jb] = true }
+            }
+        }
+        if skip_def { skip_blocks[def_idx] = true }
+        active = true
+    }
+    TailFailPlan { active, tail_blocks, skip_blocks }
+}

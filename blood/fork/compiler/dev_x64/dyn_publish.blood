@@ -1,0 +1,344 @@
+/// Companion library installation and deterministic dynamic PIE publishing
+/// (`build_dynamic_elf`, `publish_dynamic_bytes`, `publish_dynamic_digest`)
+/// for `blood.dev_x64`. Keeps filesystem publication separate from the pure
+/// in-memory ELF64 writer in `elf_dyn.blood`.
+namespace blood.dev_x64;
+
+const DYN_COMPANION_CHUNK: u64 = 65536u64
+const DYN_MODE_OWNER_EXEC: u32 = 64u32 // 0100
+const DYN_MODE_ANY_EXEC: u32 = 73u32 // 0111
+
+/// Whether `path`'s basename equals the companion library name `lib_name`.
+priv fn dyn_output_collides_with_companion(path: str, lib_name: str) -> bool {
+    let base = std.path.file_name_in(std.path.PathFlavor.Posix, path) ?? ""
+    base == lib_name
+}
+
+/// Companion `.so` path directly beside executable `out_path` (matching `DT_RUNPATH = "$ORIGIN"`).
+pub fn dynamic_companion_path(out_path: str, lib_name: str) -> str {
+    let parent = (try std.path.parent_in(std.path.PathFlavor.Posix, out_path)).ok() ?? ""
+    if parent == "" { return lib_name.clone() }
+    if parent == "/" { return "/$lib_name" }
+    "$parent/$lib_name"
+}
+
+@derive(Copy)
+priv enum DynExistingCompanion {
+    Missing
+    Verified(blood.Hash)
+    Replace(u64, u64)
+    NeedsSrcSameCheck(u64, u64, blood.Hash)
+}
+
+priv fn dyn_same_regular_stat(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    let am = std.sys.stat_mtime(a)
+    let bm = std.sys.stat_mtime(b)
+    let ac = std.sys.stat_ctime(a)
+    let bc = std.sys.stat_ctime(b)
+    std.sys.stat_mode(a) == std.sys.stat_mode(b)
+        && std.sys.stat_size(a) == std.sys.stat_size(b)
+        && std.sys.stat_dev(a) == std.sys.stat_dev(b)
+        && std.sys.stat_ino(a) == std.sys.stat_ino(b)
+        && std.sys.stat_uid(a) == std.sys.stat_uid(b)
+        && am.sec == bm.sec && am.nsec == bm.nsec
+        && ac.sec == bc.sec && ac.nsec == bc.nsec
+}
+
+priv fn dyn_inspect_existing_companion(
+    out_dfd: std.os.BorrowedDirFd,
+    lib_name: str,
+    lib_digest: blood.Hash,
+    out_domain: str,
+) -> DynExistingCompanion needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let name_bytes = std.bytes.of_str(lib_name)
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let fd: std.os.Fd = try {
+        out_dfd.open_at_bytes(name_bytes.view_of(), flags, 0u32)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .Missing }
+            if code == std.os.ELOOP { fail decline("dynamic x64: companion is a symlink") }
+            fail decline("dynamic x64: open existing companion (errno $code)")
+        }
+    }
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat() ?? fail decline("dynamic x64: stat existing companion")
+    let mode = std.sys.stat_mode(st)
+    if (mode & 0xf000u16) != 0x8000u16 {
+        fail decline("dynamic x64: companion is not a regular file")
+    }
+    let dev = std.sys.stat_dev(st)
+    let ino = std.sys.stat_ino(st)
+    if (mode & blood.dev.GROUP_OTHER_WRITE_MASK) != 0u16 { return .Replace(dev, ino) }
+    let size_i = std.sys.stat_size(st)
+    if size_i <= 0 || size_i.to_u64() > blood.dev.LAYER1_MAX_LIB_BYTES {
+        return .Replace(dev, ino)
+    }
+    let perm = mode.to_u32() & 0xfffu32
+    let owned = std.sys.stat_uid(st) == blood.dev.checked_worker_uid()?
+    // `access_bytes` probes `faccessat(AT_EACCESS)` without `AT_SYMLINK_NOFOLLOW`; the
+    // `O_NOFOLLOW` open plus the post-read `fstatat_bytes(AT_SYMLINK_NOFOLLOW)` and
+    // `dyn_same_regular_stat` comparisons below pin the name to this verified inode, and
+    // non-owned companions still require `NeedsSrcSameCheck` in the caller.
+    let exec_ok = if owned {
+        (perm & DYN_MODE_OWNER_EXEC) != 0u32
+    } else {
+        (perm & DYN_MODE_ANY_EXEC) != 0u32 && out_dfd.access_bytes(name_bytes.view_of(), std.os.X_OK)
+    }
+    if !exec_ok { return .Replace(dev, ino) }
+    let size = size_i.to_u64()
+    let h_file = std.hash.Blake3.derive_key(FILE_DOMAIN)
+    let h_out = std.hash.Blake3.derive_key(out_domain)
+    let buf = std.bytes.Bytes.zeroed(DYN_COMPANION_CHUNK)
+    let raw = fd.borrow().raw_fd()
+    let total: u64 = 0u64
+    loop {
+        let chunk = buf.slice_mut(0u64, DYN_COMPANION_CHUNK)
+        let n = std.sys.read_raw(raw, mut chunk) ?? return .Replace(dev, ino)
+        if n == 0u64 { break }
+        if total + n > size { return .Replace(dev, ino) }
+        let slice = buf.view_of()[0u64..n]
+        h_file.update(slice)
+        h_out.update(slice)
+        total += n
+    }
+    if total != size || blood.hash_from_bytes(h_file.finish()) != lib_digest {
+        return .Replace(dev, ino)
+    }
+    let after_fd = fd.fstat() ?? return .Replace(dev, ino)
+    if !dyn_same_regular_stat(st, after_fd) { return .Replace(dev, ino) }
+    let after_at: std.sys.CStat = try {
+        out_dfd.fstatat_bytes(name_bytes.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .Missing }
+            fail decline("dynamic x64: stat existing companion (errno $code)")
+        }
+    }
+    if (std.sys.stat_mode(after_at) & 0xf000u16) != 0x8000u16 {
+        fail decline("dynamic x64: companion is not a regular file")
+    }
+    if !dyn_same_regular_stat(st, after_at) { return .Replace(dev, ino) }
+    let out_digest = blood.hash_from_bytes(h_out.finish())
+    if owned { .Verified(out_digest) } else { .NeedsSrcSameCheck(dev, ino, out_digest) }
+}
+
+/// Ensure the verified Layer 1 shared library `lib_name` (matching `lib_digest` under `FILE_DOMAIN`)
+/// is installed as a regular executable file directly beside `out_path`, refusing output paths
+/// whose basename collides with `lib_name`. Reuses an already-present verified regular file with
+/// zero copy; refuses symlinks and non-regular files without overwriting or following them;
+/// atomically replaces corrupt, non-executable, or group/world-writable (`0o022`) regular files
+/// (not reusing them) via an `O_CREAT | O_EXCL | O_NOFOLLOW` temp file, `fchmod(0755)`, and
+/// `renameat`. Returns `(companion_path, out_domain_digest)`.
+priv fn install_dynamic_companion(
+    layer1_dir: str,
+    require_private: bool,
+    lib_name: str,
+    lib_digest: blood.Hash,
+    out_path: str,
+    out_domain: str,
+) -> (str, blood.Hash) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let clean_dir = blood.dev.strip_trailing_slashes(layer1_dir)
+    if !dyn_cstr_ok(clean_dir) || !clean_dir.starts_with("/") {
+        fail decline("dynamic x64: invalid layer 1 directory")
+    }
+    if layer1_so_name_digest(lib_name) is .None || lib_digest == blood.zero_hash() {
+        fail decline("dynamic x64: invalid layer 1 library identity")
+    }
+    if dyn_output_collides_with_companion(out_path, lib_name) {
+        fail decline("dynamic x64: output path collides with companion library $lib_name")
+    }
+    let parent = (try std.path.parent_in(std.path.PathFlavor.Posix, out_path)).ok() ?? ""
+    let open_parent = if parent == "" { "." } else { parent.clone() }
+    let companion_path = dynamic_companion_path(out_path, lib_name)
+
+    let src_dfd: std.os.DirFd = open_layer1_dir_checked(clean_dir, require_private)?
+    defer std.os.DirFd.close_quiet(move src_dfd)
+    let out_dfd: std.os.DirFd = std.os.DirFd.open_dir(open_parent) ?? fail decline("dynamic x64: open output directory")
+    defer std.os.DirFd.close_quiet(move out_dfd)
+    let out_bdir = out_dfd.borrow_dir()
+
+    let existing = dyn_inspect_existing_companion(out_bdir, lib_name, lib_digest, out_domain)?
+    if existing is .Verified(out_digest) {
+        return (companion_path, out_digest)
+    }
+
+    let src_fd: std.os.Fd = blood.dev.open_regular_at(src_dfd, lib_name, require_private)?
+    defer std.os.close_quiet(move src_fd)
+    let src_st = src_fd.fstat() ?? fail decline("dynamic x64: stat source companion")
+    let src_size_i = std.sys.stat_size(src_st)
+    if src_size_i <= 0 || src_size_i.to_u64() > blood.dev.LAYER1_MAX_LIB_BYTES {
+        fail decline("dynamic x64: source companion size out of bounds")
+    }
+    let src_dev = std.sys.stat_dev(src_st)
+    let src_ino = std.sys.stat_ino(src_st)
+    match existing {
+        .NeedsSrcSameCheck(edev, eino, eout) => {
+            if !require_private && edev == src_dev && eino == src_ino {
+                return (companion_path, eout)
+            }
+        }
+        .Replace(edev, eino) => {
+            if edev == src_dev && eino == src_ino {
+                fail decline("dynamic x64: source companion in output directory failed verification")
+            }
+        }
+        .Missing => ()
+        .Verified(eout) => return (companion_path, eout)
+    }
+
+    let src_size = src_size_i.to_u64()
+    let (tmp_name, tmp_fd) = try { blood.host.create_temp_at(out_dfd, "dyn-companion")? } catch {
+        std.os.Errno { code } => {
+            fail decline("dynamic x64: create companion temp file (errno $code)")
+        }
+    }
+    let h_file = std.hash.Blake3.derive_key(FILE_DOMAIN)
+    let h_out = std.hash.Blake3.derive_key(out_domain)
+    let buf = std.bytes.Bytes.zeroed(DYN_COMPANION_CHUNK)
+    let src_raw = src_fd.borrow().raw_fd()
+    let tmp_raw = tmp_fd.borrow().raw_fd()
+    let total: u64 = 0u64
+    let grew = false
+    let io_ok = try {
+        loop {
+            let chunk = buf.slice_mut(0u64, DYN_COMPANION_CHUNK)
+            let n = std.sys.read_raw(src_raw, mut chunk)?
+            if n == 0u64 { break }
+            if total + n > src_size {
+                grew = true
+                break
+            }
+            let slice = buf.view_of()[0u64..n]
+            std.os.write_raw_all(tmp_raw, slice)?
+            h_file.update(slice)
+            h_out.update(slice)
+            total += n
+        }
+        true
+    } catch { std.os.Errno { .. } => false }
+    let digest_ok = io_ok && !grew && total == src_size && blood.hash_from_bytes(h_file.finish()) == lib_digest
+    let out_digest = blood.hash_from_bytes(h_out.finish())
+    let chmod_ok = digest_ok && (try { std.os.fchmod(tmp_raw, LAUNCHER_MODE)?; true } catch { std.os.Errno { .. } => false })
+    let closed_ok = try { std.os.close(move tmp_fd)?; true } catch { std.os.Errno { .. } => false }
+    if !chmod_ok || !closed_ok {
+        out_dfd.unlink_at(tmp_name, 0i32) ?? ()
+        if io_ok && !digest_ok {
+            fail decline("dynamic x64: source companion digest mismatch")
+        }
+        fail decline("dynamic x64: write companion temp file")
+    }
+
+    let name_bytes = std.bytes.of_str(lib_name)
+    let dest_regular: Result<bool, str> = try {
+        let dst = out_bdir.fstatat_bytes(name_bytes.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+        if (std.sys.stat_mode(dst) & 0xf000u16) == 0x8000u16 {
+            .Ok(true)
+        } else {
+            .Err("dynamic x64: companion is not a regular file")
+        }
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { .Ok(true) } else { .Err("dynamic x64: stat companion before rename") }
+        }
+    }
+    if dest_regular is .Err(why) {
+        out_dfd.unlink_at(tmp_name, 0i32) ?? ()
+        fail decline(why)
+    }
+    let tmp_bytes = std.bytes.of_str(tmp_name)
+    if (try out_bdir.rename_at_bytes(tmp_bytes.view_of(), out_bdir, name_bytes.view_of())) is .Err {
+        out_dfd.unlink_at(tmp_name, 0i32) ?? ()
+        fail decline("dynamic x64: install companion $companion_path")
+    }
+    (companion_path, out_digest)
+}
+
+/// Encode a staged `Image` and `const_ids` into a dynamically linked Linux x86-64 PIE (`ET_DYN`)
+/// using `DT_RUNPATH = "$ORIGIN"` against `manifest`, without touching the output directory.
+/// Errors here indicate the image is unsupported by the direct dynamic path and may fall back.
+pub fn build_dynamic_elf(
+    image: Image,
+    entry_slot: u32,
+    ret_u8: bool,
+    const_ids: Vec<blood.Hash>,
+    manifest: blood.dev.Layer1Exports,
+    interp: str,
+) -> Vec<u8> needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("dynamic x64: requires Linux") }
+    if layer1_so_name_digest(manifest.lib_name) is .None || manifest.lib_digest == blood.zero_hash() {
+        fail decline("dynamic x64: layer 1 library name is not digest-bound")
+    }
+    let dir: std.os.DirFd = blood.dev.open_private_dir(image.root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let units: Vec<blood.dev.DevUnit> = Vec.with_capacity(image.bodies.len())
+    for i in 0u64..image.bodies.len() { units.push(read_unit_from_dir(dir, image.bodies[i], i)?) }
+    let consts: Vec<StandaloneConst> = Vec.with_capacity(const_ids.len())
+    for id in const_ids { consts.push(read_const(dir, id)?) }
+    let exports = Map.with_capacity<str, str>(manifest.symbols.len())
+    for row in manifest.symbols {
+        exports.insert_str_view(row.raw_sym, row.dyn_sym.clone())
+    }
+    dynamic_elf(units, consts, DynamicElfSpec {
+        needed: manifest.lib_name.clone(),
+        rpath: .Origin,
+        interp: interp.clone(),
+        entry_slot,
+        ret_u8,
+        exports,
+    })?
+}
+
+/// Install the verified Layer 1 companion `.so` beside `path` (before replacing the executable)
+/// and atomically publish the encoded dynamic PIE `bytes` at `path`, returning
+/// `(Ack, primary_digest, companion_path, companion_digest)` under `domain`.
+pub fn publish_dynamic_bytes(
+    changed: u64,
+    bytes: [u8],
+    layer1_dir: str,
+    require_private: bool,
+    manifest: blood.dev.Layer1Exports,
+    path: str,
+    domain: str,
+) -> (Ack, blood.Hash, str, blood.Hash) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("dynamic x64: requires Linux") }
+    if !dyn_cstr_ok(path) || path.ends_with("/") || std.path.file_name_view_in(std.path.PathFlavor.Posix, path) is .None {
+        fail decline("dynamic x64: invalid output path")
+    }
+    if dyn_output_collides_with_companion(path, manifest.lib_name) {
+        fail decline("dynamic x64: output path collides with companion library ${manifest.lib_name}")
+    }
+    let (companion_path, companion_digest) = install_dynamic_companion(
+        layer1_dir, require_private, manifest.lib_name, manifest.lib_digest, path, domain,
+    )?
+    let total = bytes.len
+    let digest = blood.digest(domain, bytes)
+    write_executable(path, bytes)?
+    (Ack { pid: 0u32, stats: PatchStats { changed, added: 0u64, overflow: 0u64, bytes: total } }, digest, companion_path, companion_digest)
+}
+
+/// Encode, install the verified Layer 1 companion `.so` beside `path`, and atomically publish a
+/// dynamically linked Linux x86-64 PIE (`ET_DYN`, `DT_RUNPATH = "$ORIGIN"`) at `path`, returning
+/// `(Ack, primary_digest, companion_path, companion_digest)` under `domain` computed directly from
+/// the verified bytes before rename (no pathname TOCTOU).
+pub fn publish_dynamic_digest(
+    image: Image,
+    entry_slot: u32,
+    ret_u8: bool,
+    const_ids: Vec<blood.Hash>,
+    layer1_dir: str,
+    require_private: bool,
+    manifest: blood.dev.Layer1Exports,
+    interp: str,
+    path: str,
+    domain: str,
+) -> (Ack, blood.Hash, str, blood.Hash) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if !dyn_cstr_ok(path) || path.ends_with("/") || std.path.file_name_view_in(std.path.PathFlavor.Posix, path) is .None {
+        fail decline("dynamic x64: invalid output path")
+    }
+    if dyn_output_collides_with_companion(path, manifest.lib_name) {
+        fail decline("dynamic x64: output path collides with companion library ${manifest.lib_name}")
+    }
+    let bytes = build_dynamic_elf(image, entry_slot, ret_u8, const_ids, manifest, interp)?
+    publish_dynamic_bytes(image.bodies.len(), bytes.view_of(), layer1_dir, require_private, manifest, path, domain)?
+}

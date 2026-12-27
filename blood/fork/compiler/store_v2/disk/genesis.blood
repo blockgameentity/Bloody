@@ -1,0 +1,296 @@
+/// Store initialization, bootstrap-frame wire format, and prefix validation.
+namespace blood.store_v2
+
+/// A store directory split into its parent and its own name under `flavor`'s
+/// separators: a trailing separator (`/`, or `\` on Windows) never turns a
+/// sibling (lock, temp tree) into an entry inside the store, and a root names
+/// no store.
+priv fn store_place(flavor: std.path.PathFlavor, dir: str) -> (str, str) fails { std.sys.IoError } {
+    let leaf = std.path.file_name_in(flavor, dir) ?? fail std.sys.io(std.sys.IoKind.Invalid, dir)
+    let parent = std.path.parent_in(flavor, dir) ?? ""
+    (parent, leaf)
+}
+
+/// No implicit initialization on open: an absent ref is never an empty store.
+pub fn initialize(dir: str, writer: u64, branch: str, mut cuts: Cuts) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    let (parent, _) = store_place(std.path.host_flavor(), dir)?
+    std.sys.Fs.create_dir_mode(dir, blood.host.STORE_DIR_MODE)?
+    cuts.edge()?
+    let store = Store.new(writer, branch)
+    let _ = install(dir, store, .None, 1, 0, .None, .None, .None, mut cuts)?
+    sync_directory(parent, mut cuts)?
+}
+
+/// The files an in-place initialization killed before its first HEAD can
+/// leave: the lock, the two parts and the anchor's exclusive temp.
+priv fn bootstrap_entry(name: str) -> bool {
+    name == "owner" || name == "journal" || name == "objects" || name.starts_with(".HEAD.blood-tmp-")
+}
+
+priv const MAX_BOOTSTRAP_JOURNAL: u64 = 4096u64
+
+priv fn is_all_zero(bytes: [u8]) -> bool {
+    for b in bytes { if b != 0u8 { return false } }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum PrefixMatch { Complete, Truncated, Invalid }
+
+priv struct GenesisWire {
+    fence: blood_core.PublishFence
+    prefix: Vec<u8>
+    head: Vec<u8>
+    exact: Vec<u8>
+    min_len: u64
+    max_len: u64
+}
+
+priv fn push_packed<T: bind.Pack>(mut out: Vec<u8>, value: T) {
+    let bytes = blood_core.packed(value)
+    for b in bytes { out.push(b) }
+}
+
+priv fn genesis_wire() -> GenesisWire {
+    let fence = Store.new(0u64, "").fence()
+    let prefix = blood_core.packed(WAL_FORMAT)
+    push_packed(mut prefix, 1u64)
+    push_packed(mut prefix, blood_core.ContentDigest.zero())
+    push_packed(mut prefix, Option<blood_core.PublishFence>.None)
+    let head = blood_core.packed(fence.head)
+    let exact = blood_core.packed(fence.exact)
+    // Variable-width genesis fields are `fence.scope` (4 u64 varints, 4..=40 B) and `writer`
+    // (1 u64 varint, 1..=10 B); `fence.generation` and the 5 trailing fields (`issued`, `start`,
+    // `end`, `directory`, `added`) are each a single zero byte.
+    let fixed = prefix.len() + head.len() + 1u64 + exact.len() + 5u64
+    GenesisWire { fence, prefix, head, exact, min_len: fixed + 5u64, max_len: fixed + 50u64 }
+}
+
+priv fn is_genesis_frame(f: Frame, fence: blood_core.PublishFence) -> bool {
+    f.format == WAL_FORMAT &&
+        f.serial == 1u64 &&
+        f.previous.is_zero() &&
+        f.expected is .None &&
+        f.fence.head == fence.head &&
+        f.fence.generation.value == 0u64 &&
+        f.fence.exact == fence.exact &&
+        f.issued == 0u64 &&
+        f.start == 0u64 &&
+        f.end == 0u64 &&
+        f.directory.len() == 0u64 &&
+        f.added.len() == 0u64
+}
+
+/// Whether a `1..8`-byte little-endian prefix can extend to a `u64` in `min_len..=max_len`.
+priv fn len_prefix_in_range(raw: [u8], min_len: u64, max_len: u64) -> bool {
+    let lo = 0u64
+    for i in 0u64..raw.len { lo = lo | (raw[i].to_u64() << (i * 8u64)) }
+    let step = 1u64 << (raw.len * 8u64)
+    let first = if lo >= min_len { lo } else {
+        let rem = (min_len - lo) % step
+        min_len + (if rem == 0u64 { 0u64 } else { step - rem })
+    }
+    first <= max_len
+}
+
+priv fn match_bytes_prefix(bytes: [u8], mut at: u64, expected: [u8]) -> PrefixMatch {
+    for b in expected {
+        if at >= bytes.len { return .Truncated }
+        if bytes[at] != b { return .Invalid }
+        at += 1u64
+    }
+    .Complete
+}
+
+/// Validate one canonical `bind.Pack` LEB128 `u64` or a valid prefix ending at `bytes.len`.
+priv fn match_varint_prefix(bytes: [u8], mut at: u64) -> PrefixMatch {
+    let count = 0u64
+    while count < 10u64 {
+        if at >= bytes.len { return .Truncated }
+        let b = bytes[at]
+        at += 1u64
+        if count == 9u64 {
+            return if b == 1u8 { .Complete } else { .Invalid }
+        }
+        if b < 128u8 {
+            return if count > 0u64 && b == 0u8 { .Invalid } else { .Complete }
+        }
+        count += 1u64
+    }
+    .Invalid
+}
+
+/// Whether `payload` is a valid prefix of a `total`-byte canonical `bind.Pack` genesis `Frame`.
+priv fn genesis_payload_prefix_valid(payload: [u8], total: u64, g: GenesisWire) -> bool {
+    if payload.len > total || total < g.min_len || total > g.max_len { return false }
+    let at = 0u64
+    match match_bytes_prefix(payload, mut at, g.prefix.view_of()) {
+        .Complete => ()
+        .Truncated => return true
+        .Invalid => return false
+    }
+    let after_scope_min = g.head.len() + 1u64 + g.exact.len() + 1u64 + 5u64
+    let after_scope_max = after_scope_min + 9u64
+    for i in 0u64..4u64 {
+        let start = at
+        match match_varint_prefix(payload, mut at) {
+            .Complete => ()
+            .Truncated => {
+                let consumed = at - start
+                let rest_fields = 3u64 - i
+                let rem = total - at
+                let min_rem = 1u64 + rest_fields + after_scope_min
+                let max_rem = (10u64 - consumed) + rest_fields * 10u64 + after_scope_max
+                return rem >= min_rem && rem <= max_rem
+            }
+            .Invalid => return false
+        }
+    }
+    let after_scope = total - at
+    if after_scope < after_scope_min || after_scope > after_scope_max { return false }
+    match match_bytes_prefix(payload, mut at, g.head.view_of()) {
+        .Complete => ()
+        .Truncated => return true
+        .Invalid => return false
+    }
+    if at >= payload.len { return true }
+    if payload[at] != 0u8 { return false }
+    at += 1u64
+    match match_bytes_prefix(payload, mut at, g.exact.view_of()) {
+        .Complete => ()
+        .Truncated => return true
+        .Invalid => return false
+    }
+    let writer_end = total - 5u64
+    match match_varint_prefix(payload, mut at) {
+        .Complete => { if at != writer_end { return false } }
+        .Truncated => return at < writer_end
+        .Invalid => return false
+    }
+    while at < payload.len {
+        if payload[at] != 0u8 { return false }
+        at += 1u64
+    }
+    true
+}
+
+/// Read a candidate bootstrap `journal` without following symlinks, blocking on a FIFO, or
+/// buffering past `MAX_BOOTSTRAP_JOURNAL` if the file changes after `list`.
+priv fn read_bootstrap_journal(path: str) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let fd = open_regular_read(path)?
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.len > MAX_BOOTSTRAP_JOURNAL { fail DiskFault.Corrupt }
+    if st.len == 0u64 { return [] }
+    let bytes = read_range(fd, 0, st.len)?
+    if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, st) { fail DiskFault.Corrupt }
+    bytes
+}
+
+/// Whether a headless store's `journal` can only come from an interrupted initial `initialize`:
+/// an empty or all-zero delayed-allocation file (within `MAX_BOOTSTRAP_JOURNAL`), a truncated
+/// prefix of a valid genesis `Frame` envelope (including a matching digest prefix once the full
+/// payload is present), or one complete genesis frame (`WAL_FORMAT`, `serial == 1`, zero
+/// `previous`, `expected == None`, genesis `head`/`exact`/`generation == 0`, zero `issued`/
+/// `start`/`end`, empty `directory` and `added`) with at most zero-filled trailing bytes.
+/// All nonzero `1..8`-byte prefixes are checked against
+/// the valid genesis payload length range, so out-of-range length prefixes (including `[1u8]`), malformed or
+/// non-genesis partial frames, digest mismatches, undecodable complete records, and post-genesis
+/// frames return `false` so a damaged published store is preserved untouched.
+priv fn journal_is_bootstrap_only(raw: [u8]) -> bool {
+    if raw.len > MAX_BOOTSTRAP_JOURNAL { return false }
+    if is_all_zero(raw) { return true }
+    let g = genesis_wire()
+    if raw.len < 8u64 {
+        return len_prefix_in_range(raw, g.min_len, g.max_len)
+    }
+    let n = std.bytes.load_u64_le(raw, 0)
+    if n < g.min_len || n > g.max_len || n > MAX_FRAME || n > MAX_BOOTSTRAP_JOURNAL - ENVELOPE_OVERHEAD { return false }
+    let payload_end = 8u64 + n
+    let frame_len = n + ENVELOPE_OVERHEAD
+    if raw.len < payload_end {
+        return genesis_payload_prefix_valid(raw[8u64..raw.len], n, g)
+    }
+    if raw.len < frame_len {
+        let frame: Option<Frame> = try blood_core.unpacked<Frame>(raw[8u64..payload_end])
+        let .Some(f) = frame else { return false }
+        if !is_genesis_frame(f, g.fence) { return false }
+        let tag = std.bytes.Bytes.with_capacity(32u64)
+        blood_core.digest(FRAME_DOMAIN, raw[8u64..payload_end]).append_le(mut tag)
+        let at = payload_end
+        return !(match_bytes_prefix(raw, mut at, tag.view_of()) is .Invalid)
+    }
+    if raw.len > frame_len && !is_all_zero(raw[frame_len..raw.len]) { return false }
+    let frame: Option<Frame> = try open_envelope<Frame>(FRAME_DOMAIN, raw[0u64..frame_len])
+    match frame {
+        .Some(f) => is_genesis_frame(f, g.fence)
+        .None => false
+    }
+}
+
+/// Serialize first opens on a sibling lock: the owner inside the new store
+/// cannot protect its own creation. No reader sees a partially installed HEAD.
+/// A legacy kill before HEAD may leave only the known bootstrap files.
+/// Preserve ambiguous directories, especially a damaged *published* store.
+/// A failure before the new store takes its name puts a set-aside bootstrap
+/// directory back, and removes the temp tree only once this call has created
+/// it exclusively: a name someone else already holds is never deleted.
+pub fn initialize_atomic(dir: str, writer: u64, branch: str, mut cuts: Cuts) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let (parent, leaf) = store_place(flavor, dir)?
+    let root = std.path.join_in(flavor, parent, leaf)
+    let lock_path = std.path.join_in(flavor, parent, "$leaf.init.lock")
+    let lock = open_regular_rw_create(lock_path)?
+    defer std.sys.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock, .Exclusive)? } catch {
+        err => fail err.with_path(lock_path)
+    }
+    let moved: bool = try {
+        let st = std.sys.Fs.lstat(root)?
+        if !(st.kind is .Dir) { fail DiskFault.Corrupt }
+        true
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false
+        _ => ?
+    }
+    let head: Option<std.sys.Stat> = try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.lstat("$root/HEAD")?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Option<std.sys.Stat>.None
+        _ => ?
+    }
+    if head is .Some(st) {
+        if st.kind is .File { return }
+        fail DiskFault.Corrupt
+    }
+    let tmp = std.path.join_in(flavor, parent, "$leaf.init.${std.sys.Process.pid()}.${std.rt.monotonic_ns()}")
+    let aside = "$tmp.interrupted"
+    if moved {
+        for entry in std.sys.Fs.list(root)? {
+            if !(entry.kind is .File) || !bootstrap_entry(entry.name) { fail DiskFault.Corrupt }
+            let ep = std.path.join_in(flavor, root, entry.name)
+            if entry.name == "objects" {
+                let st = std.sys.Fs.lstat(ep)?
+                if !(st.kind is .File) || st.len != 0u64 { fail DiskFault.Corrupt }
+            } else if entry.name == "journal" {
+                let jbytes = read_bootstrap_journal(ep)?
+                if !journal_is_bootstrap_only(jbytes.view_of()) { fail DiskFault.Corrupt }
+            }
+        }
+        // Never discard a journal that might have contained later commits.
+        std.sys.Fs.rename(root, aside)?
+    }
+    {
+        errdefer { if moved { let _ = try std.sys.Fs.rename(aside, root) } }
+        // `create_dir_mode` is exclusive: only a staging wrapper this call made is ever removed.
+        std.sys.Fs.create_dir_mode(tmp, blood.host.PRIVATE_DIR_CREATE_MODE)?
+        {
+            defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+            let staged = std.path.join_in(flavor, tmp, "stage")
+            initialize(staged, writer, branch, mut cuts)?
+            std.sys.Fs.rename(staged, root)?
+        }
+    }
+    cuts.edge()?
+    sync_directory(parent, mut cuts)?
+}

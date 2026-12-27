@@ -1,0 +1,110 @@
+/// Linux host Clang selection for native builds and tests.
+namespace blood.drive_core;
+
+/// GPU SDKs bundle newer LLVM drivers which may lack host compiler-rt libraries.
+priv fn gpu_llvm_dir(dir: str) -> bool {
+    for part in dir.split("/") {
+        if part == "rocm" || part.starts_with("rocm-") || part == "cuda" || part.starts_with("cuda-") { return true }
+    }
+    false
+}
+
+/// Check the actual files Clang would link. Distributions use both per-target and
+/// architecture-suffixed names, and ASan can require a second `_static` archive.
+priv fn clang_has_sanitizer(
+    cc: str, target: Target, kind: LinkKind, sanitizer: compiler.Sanitizer,
+) -> bool needs { std.os.Libc } {
+    clang_has_sanitizer_for_host(cc, target, physical_host_target(), kind, sanitizer)
+}
+
+/// [[clang_has_sanitizer]] against an explicit `host`. Probes `cc` with `ld_flags = []` because
+/// driver discovery runs before package `ld_flags` are assembled.
+priv fn clang_has_sanitizer_for_host(
+    cc: str, target: Target, host: Target, kind: LinkKind, sanitizer: compiler.Sanitizer,
+) -> bool needs { std.os.Libc } {
+    let .Some(rt_stem) = sanitizer.clang_rt_stem() else { return false }
+    let plan = LinkPlan { objects: [], out_path: "", target, kind }
+    let cmd = std.sys.command(cc)
+    cmd.env = .Some(cc_scrubbed_env())
+    cmd.timeout_ns = CLANG_PROBE_TIMEOUT_NS
+    std.sys.arg(mut cmd, "-###")
+    let tf = match link_elf_driver_triple_for(
+        toolchain_cache_dir(), target, host, cc, [], CLANG_PROBE_TIMEOUT_NS,
+    ) {
+        .Some(t) => "--target=$t"
+        .None => link_effective_target_flag(target)
+    }
+    std.sys.arg(mut cmd, tf)
+    if link_is_shared(kind) { std.sys.arg(mut cmd, "-shared") }
+    for flag in link_sanitizer_args_for(plan, sanitizer) { std.sys.arg(mut cmd, flag) }
+    std.sys.arg(mut cmd, "/dev/null")
+    let .Some(out) = run_tool_ok(cmd) else { return false }
+    let stem = "libclang_rt.$rt_stem"
+    let found = false
+    for line in "${out.stdout}\n${out.stderr}".split("\n") {
+        if !line.contains(stem) { continue }
+        let .Some(args) = tokenize_clang_dry_run_line(line) else { continue }
+        if !args.contains("/dev/null") || args.contains("-cc1") { continue }
+        for arg in args {
+            // Linker options such as --dynamic-list=/.../libclang_rt.asan.a.syms
+            // are not library paths.
+            if arg.starts_with("-") || !(arg.ends_with(".a") || arg.ends_with(".so")) { continue }
+            let name = path_basename(arg)
+            if !name.starts_with(stem) { continue }
+            let .Some(st) = provide { std.sys.SystemFs } {
+                (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(arg))).ok()
+            } else { return false }
+            if !(st.kind is .File) { return false }
+            if name.starts_with("$stem.") || name.starts_with("$stem-") { found = true }
+        }
+    }
+    found
+}
+
+/// Prefer host drivers, then GPU SDKs. Within each group keep newest-version-first
+/// order with PATH breaking ties and plain `clang` last. Keep the path we checked:
+/// an earlier directory can shadow it with a different driver of the same name.
+priv fn linux_clang(path: str, target: Target, kind: LinkKind, sanitizer: compiler.Sanitizer) -> Option<str> needs { std.os.Libc } {
+    let probe = sanitizer.requires_clang_link()
+    if !probe && !path.contains("rocm") && !path.contains("cuda") {
+        if target.is_wasm() && link_on_path_style(path, "clang-23", .Posix) is .Some(cc) { return .Some(cc) }
+        return newest_versioned_clang(path)
+    }
+    let dirs = split_path_list(path, .Posix)
+    for gpu in [false, true] {
+        let candidates: Vec<(u64, str)> = []
+        for dir in dirs {
+            if dir == "" || gpu_llvm_dir(dir) != gpu { continue }
+            let entries = std.os.list_dir(dir) ?? continue
+            for entry in entries {
+                let major = if entry.name == "clang" { 0u64 } else { clang_major(entry.name) ?? continue }
+                if entry.name != "clang" && (major < MIN_CLANG_MAJOR || entry.name != "clang-$major") { continue }
+                let cc = std.path.join(dir, entry.name)
+                // Match wasm-ld-23 before trying other versions in the same group.
+                if target.is_wasm() && major == 23 && host_tool_candidate_executable(cc, .Posix) { return .Some(cc) }
+                candidates.push((major, cc))
+            }
+        }
+        candidates.sort_by_key(|c: (u64, str)| -> u64 { std.u64.MAX - c.0 })
+        for (_, cc) in candidates {
+            if !host_tool_candidate_executable(cc, .Posix) { continue }
+            if !probe || clang_has_sanitizer(cc, target, kind, sanitizer) { return .Some(cc.clone()) }
+        }
+    }
+    .None
+}
+
+/// Choose one driver for the compiler identity, object emission and the final link.
+/// Only automatic Linux sanitizer image links need a runtime probe.
+pub fn cc_program_for_link(target: Target, kind: LinkKind, sanitizer: compiler.Sanitizer) -> str needs { std.os.Libc } fails { Fault } {
+    if !std.os.linux() || !target.is_linux() || !link_is_image(kind) {
+        return cc_program_for(target)
+    }
+    let .Some(rt_stem) = sanitizer.clang_rt_stem() else { return cc_program_for(target) }
+    let ov = env_text("BLOOD_CC")
+    if ov != "" { return ov }
+    let path = env_text("PATH")
+    let dirs = if path == "" { "/usr/bin" } else { path }
+    linux_clang(dirs, target, kind, sanitizer) ?? fail build_fault_word(.Lower, "clang",
+        "no Clang with libclang_rt.$rt_stem for ${target.triple()}; install the matching compiler-rt package or set BLOOD_CC", .Emit)
+}

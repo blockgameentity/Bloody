@@ -1,0 +1,1738 @@
+/// Unit tests for `bdev`: streaming BLAKE3 binary matching (empty, PE32+, multi-chunk > 4 KiB),
+/// PE32+ / PE32 `TimeDateStamp` / `CheckSum` / `BaseOfData` / `.text` / `.rdata` diffing,
+/// ELF64 and Mach-O 64 section diffing, malformed/truncated binary safety, `@derive(cli.Command)`
+/// CLI parsing, inherited-env override merging, non-host bootstrap refusal, UTF-8-safe clipping,
+/// `target/` skip in test discovery, Strobe JSON parsing, and `std.perf.stats` ABBA verdicts.
+namespace bdev;
+
+priv fn put_u16_le(mut buf: Vec<u8>, at: u64, v: u64) {
+    buf[at] = (v & 0xffu64).to_u8()
+    buf[at + 1u64] = ((v >> 8u64) & 0xffu64).to_u8()
+}
+
+priv fn put_u32_le(mut buf: Vec<u8>, at: u64, v: u64) {
+    buf[at] = (v & 0xffu64).to_u8()
+    buf[at + 1u64] = ((v >> 8u64) & 0xffu64).to_u8()
+    buf[at + 2u64] = ((v >> 16u64) & 0xffu64).to_u8()
+    buf[at + 3u64] = ((v >> 24u64) & 0xffu64).to_u8()
+}
+
+priv fn put_u64_le(mut buf: Vec<u8>, at: u64, v: u64) {
+    put_u32_le(mut buf, at, v & 0xffff_ffffu64)
+    put_u32_le(mut buf, at + 4u64, v >> 32u64)
+}
+
+priv fn put_ascii(mut buf: Vec<u8>, at: u64, text: str) {
+    let tb: [u8] = text
+    for i in 0u64..tb.len {
+        buf[at + i] = tb[i]
+    }
+}
+
+/// Builds a minimal, structurally valid PE32+ image (`768` bytes):
+/// - DOS header (`0x00..0x40`) with `e_lfanew = 0x80`
+/// - PE signature (`0x80..0x84`) + COFF header (`0x84..0x98`, `TimeDateStamp` at `0x88`)
+/// - PE32+ Optional Header (`0x98..0x188`, `size = 240`, `Magic = 0x020B`, `CheckSum` at `0xD8`)
+/// - 2 sections (`0x188..0x1D8`):
+///   - `.text`  at raw offset `0x200` (`512`), raw size `0x80` (`128`)
+///   - `.rdata` at raw offset `0x280` (`640`), raw size `0x80` (`128`)
+priv fn make_sample_pe32_plus() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(768u64, 0u8)
+    b[0] = 'M'
+    b[1] = 'Z'
+    put_u32_le(mut b, 60u64, 0x80u64)
+
+    // PE\0\0
+    b[0x80] = 'P'
+    b[0x81] = 'E'
+    b[0x82] = 0u8
+    b[0x83] = 0u8
+
+    // COFF header at 0x84
+    put_u16_le(mut b, 0x84u64, 0x8664u64)      // Machine: AMD64
+    put_u16_le(mut b, 0x86u64, 2u64)           // NumberOfSections: 2
+    put_u32_le(mut b, 0x88u64, 0x6700_0001u64) // TimeDateStamp
+    put_u16_le(mut b, 0x94u64, 240u64)         // SizeOfOptionalHeader (PE32+ standard)
+    put_u16_le(mut b, 0x96u64, 0x0022u64)      // Characteristics
+
+    // Optional Header at 0x98 (240 bytes -> ends at 0x188)
+    put_u16_le(mut b, 0x98u64, 0x020bu64)              // PE32+ magic
+    put_u32_le(mut b, 0x98u64 + 64u64, 0x1122_3344u64) // CheckSum at 0xD8
+
+    // Section 0: .text @ 0x188 (raw 0x200..0x280)
+    put_ascii(mut b, 0x188u64, ".text")
+    put_u32_le(mut b, 0x188u64 + 8u64, 0x80u64)
+    put_u32_le(mut b, 0x188u64 + 12u64, 0x1000u64)
+    put_u32_le(mut b, 0x188u64 + 16u64, 0x80u64)
+    put_u32_le(mut b, 0x188u64 + 20u64, 0x200u64)
+
+    // Section 1: .rdata @ 0x1B0 (raw 0x280..0x300)
+    put_ascii(mut b, 0x1B0u64, ".rdata")
+    put_u32_le(mut b, 0x1B0u64 + 8u64, 0x80u64)
+    put_u32_le(mut b, 0x1B0u64 + 12u64, 0x2000u64)
+    put_u32_le(mut b, 0x1B0u64 + 16u64, 0x80u64)
+    put_u32_le(mut b, 0x1B0u64 + 20u64, 0x280u64)
+
+    for i in 0u64..0x80u64 {
+        b[0x200u64 + i] = 0x90u8
+        b[0x280u64 + i] = ((i & 0x3fu64) + 0x20u64).to_u8()
+    }
+    b
+}
+
+/// Builds a minimal 32-bit PE32 image (`512` bytes, `Magic = 0x010B`, `BaseOfData` at `0x98 + 24 = 0xB0`).
+priv fn make_sample_pe32() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(512u64, 0u8)
+    b[0] = 'M'
+    b[1] = 'Z'
+    put_u32_le(mut b, 60u64, 0x80u64)
+    b[0x80] = 'P'
+    b[0x81] = 'E'
+    put_u16_le(mut b, 0x84u64, 0x014cu64) // Machine: i386
+    put_u16_le(mut b, 0x86u64, 0u64)      // NumberOfSections: 0
+    put_u16_le(mut b, 0x94u64, 224u64)    // SizeOfOptionalHeader (PE32 standard)
+    put_u16_le(mut b, 0x98u64, 0x010bu64) // PE32 magic
+    put_u32_le(mut b, 0x98u64 + 24u64, 0x0000_2000u64) // BaseOfData
+    put_u32_le(mut b, 0x98u64 + 64u64, 0x5566_7788u64) // CheckSum
+    b
+}
+
+/// Builds a minimal ELF64 LE binary (`512` bytes) with `.text` at `0x80..0xC0` and `.shstrtab` at `0xC0..0xE0`.
+priv fn make_sample_elf64() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(512u64, 0u8)
+    b[0] = 0x7fu8
+    b[1] = 'E'
+    b[2] = 'L'
+    b[3] = 'F'
+    b[4] = 2u8
+    b[5] = 1u8
+    b[6] = 1u8
+    put_u16_le(mut b, 16u64, 2u64)
+    put_u16_le(mut b, 18u64, 62u64)
+    put_u64_le(mut b, 40u64, 0x100u64)
+    put_u16_le(mut b, 58u64, 64u64)
+    put_u16_le(mut b, 60u64, 3u64)
+    put_u16_le(mut b, 62u64, 2u64)
+
+    put_ascii(mut b, 0xC1u64, ".text")
+    put_ascii(mut b, 0xC7u64, ".shstrtab")
+
+    put_u32_le(mut b, 0x140u64, 1u64)
+    put_u32_le(mut b, 0x140u64 + 4u64, 1u64)
+    put_u64_le(mut b, 0x140u64 + 24u64, 0x80u64)
+    put_u64_le(mut b, 0x140u64 + 32u64, 0x40u64)
+
+    put_u32_le(mut b, 0x180u64, 7u64)
+    put_u32_le(mut b, 0x180u64 + 4u64, 3u64)
+    put_u64_le(mut b, 0x180u64 + 24u64, 0xC0u64)
+    put_u64_le(mut b, 0x180u64 + 32u64, 0x20u64)
+
+    b[0x80u64 + 10u64] = 0xc3u8
+    b
+}
+
+/// Builds a minimal Mach-O 64 LE binary (`512` bytes) with `__TEXT,__text` at `0x100..0x180`.
+priv fn make_sample_macho64() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(512u64, 0u8)
+    put_u32_le(mut b, 0u64, 0xfeed_facfu64)
+    put_u32_le(mut b, 16u64, 1u64)
+    put_u32_le(mut b, 20u64, 152u64)
+
+    put_u32_le(mut b, 32u64, 0x19u64)
+    put_u32_le(mut b, 36u64, 152u64)
+    put_ascii(mut b, 40u64, "__TEXT")
+    put_u32_le(mut b, 32u64 + 64u64, 1u64)
+
+    put_ascii(mut b, 104u64, "__text")
+    put_ascii(mut b, 120u64, "__TEXT")
+    put_u64_le(mut b, 104u64 + 40u64, 0x80u64)
+    put_u32_le(mut b, 104u64 + 48u64, 0x100u64)
+
+    b[0x100u64 + 4u64] = 0xd6u8
+    b
+}
+
+priv fn bdev_test_env_map(pairs: [(str, str)]) -> std.sys.EnvMap {
+    (try std.sys.EnvMap.from_in(.Exact, pairs)).ok() ?? std.sys.EnvMap.empty_in(.Exact)
+}
+
+priv fn bdev_test_env_map_fakestrobeenv() -> std.sys.EnvMap { bdev_test_env_map([("STROBE_BIN", "/opt/strobe/strobew.exe")]) }
+priv layer FakeStrobeEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> { bdev_test_env_map_fakestrobeenv().get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { bdev_test_env_map_fakestrobeenv().get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { bdev_test_env_map_fakestrobeenv().entries_bytes() }
+    fn arg(_i: u64) -> Option<str> { Option.None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { "win-dev" }
+}
+
+priv layer SilentStdio: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv layer FixedClock: std.sys.Clock {
+    fn now() -> u64 { 1_000_000u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv layer RefuseProcess: std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, "unexpected spawn")
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/bdev" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { () }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "Process.run respects refusal before validating the command" {
+    provide { RefuseProcess } {
+        assert try { let _ = std.sys.Process.run(std.sys.command(""))?; false } catch {
+            std.sys.IoError { kind, path } => kind == std.sys.IoKind.Denied && path == "unexpected spawn",
+            std.sys.Nonzero { .. } => false,
+        }
+    }
+}
+
+test "identical PE32+, empty, and multi-chunk (>4 KiB) files match via streaming BLAKE3" {
+    let pe_a: Vec<u8> = make_sample_pe32_plus()
+    let pe_b: Vec<u8> = make_sample_pe32_plus()
+    let expected_pe: str = std.enc.hex_32(std.hash.blake3(pe_a.view_of()))
+    let expected_pe_sha: str = std.enc.hex_32(std.crypto.sha256(pe_a.view_of()))
+
+    let big_a: Vec<u8> = Vec.filled(12_288u64, 0u8)
+    for i in 0u64..12_288u64 {
+        big_a[i] = ((i * 31u64 + 7u64) & 0xffu64).to_u8()
+    }
+    let big_b: Vec<u8> = big_a.clone()
+    let expected_big: str = std.enc.hex_32(std.hash.blake3(big_a.view_of()))
+    let expected_big_sha: str = std.enc.hex_32(std.crypto.sha256(big_a.view_of()))
+    let empty_bytes: Vec<u8> = []
+    let expected_empty: str = std.enc.hex_32(std.hash.blake3(empty_bytes.view_of()))
+    let expected_empty_sha: str = std.enc.hex_32(std.crypto.sha256(empty_bytes.view_of()))
+
+    let (rep_pe, rep_big, rep_empty): (FileDiffReport, FileDiffReport, FileDiffReport) = provide { std.sys.MemFs } {
+        std.sys.Fs.write("/stage2_blood.exe", pe_a)?
+        std.sys.Fs.write("/stage3_blood.exe", pe_b)?
+        std.sys.Fs.write("/big_a.bin", big_a)?
+        std.sys.Fs.write("/big_b.bin", big_b)?
+        std.sys.Fs.write("/empty_a.bin", [])?
+        std.sys.Fs.write("/empty_b.bin", [])?
+        (
+            diff_binary_files("/stage2_blood.exe", "/stage3_blood.exe")?,
+            diff_binary_files("/big_a.bin", "/big_b.bin")?,
+            diff_binary_files("/empty_a.bin", "/empty_b.bin")?,
+        )
+    }
+    assert rep_pe.identical && rep_pe.len_a == 768u64 && rep_pe.blake3_a == expected_pe && rep_pe.sha256_a == expected_pe_sha && rep_pe.diff is .None
+    assert rep_big.identical && rep_big.len_a == 12_288u64 && rep_big.blake3_a == expected_big && rep_big.sha256_a == expected_big_sha && rep_big.diff is .None
+    assert rep_empty.identical && rep_empty.len_a == 0u64 && rep_empty.blake3_a == expected_empty && rep_empty.sha256_a == expected_empty_sha && rep_empty.diff is .None
+}
+
+test "PE32+ diff detects TimeDateStamp mismatch without normalizing bytes" {
+    let pe_a: Vec<u8> = make_sample_pe32_plus()
+    let pe_b: Vec<u8> = make_sample_pe32_plus()
+    pe_b[0x8Au64] = 0x77u8
+
+    let report: FileDiffReport = provide { std.sys.MemFs } {
+        std.sys.Fs.write("/b2.exe", pe_a)?
+        std.sys.Fs.write("/b3.exe", pe_b)?
+        diff_binary_files("/b2.exe", "/b3.exe")?
+    }
+    assert !report.identical
+    assert report.blake3_a != report.blake3_b
+    let matched: bool = match report.diff {
+        .Some(d) => !d.identical
+            && d.format is BinFormat.Pe32Plus
+            && d.len_delta == 0i64
+            && d.first_diff_offset is .Some(0x8Au64)
+            && d.diff_count == 1u64
+            && d.hex_a.len > 0u64
+            && d.hex_b.len > 0u64
+            && match d.location {
+                DiffLocation.HeaderField { field, field_offset } => field == "TimeDateStamp" && field_offset == 2u64,
+                _ => false,
+            },
+        .None => false,
+    }
+    assert matched
+}
+
+test "PE32+ CheckSum and PE32 BaseOfData/CheckSum diff detection work from const tables" {
+    let pe_a: Vec<u8> = make_sample_pe32_plus()
+    let pe_b: Vec<u8> = make_sample_pe32_plus()
+    pe_b[0xD8u64] = pe_b[0xD8u64] ^ 0xffu8
+
+    let d: BinaryDiff = diff_binary_bytes(pe_a.view_of(), pe_b.view_of())
+    let is_checksum: bool = !d.identical
+        && d.format is BinFormat.Pe32Plus
+        && d.first_diff_offset is .Some(0xD8u64)
+        && match d.location {
+            DiffLocation.HeaderField { field, field_offset } => field == "OptionalHeader.CheckSum" && field_offset == 0u64,
+            _ => false,
+        }
+    assert is_checksum
+
+    let pe32_a: Vec<u8> = make_sample_pe32()
+    let pe32_b: Vec<u8> = make_sample_pe32()
+    // BaseOfData is at 0x98 + 24 = 0xB0; test byte +1 = 0xB1
+    pe32_b[0xB1u64] = 0x42u8
+    let d32: BinaryDiff = diff_binary_bytes(pe32_a.view_of(), pe32_b.view_of())
+    let is_pe32_base_of_data: bool = !d32.identical
+        && d32.format is BinFormat.Pe32
+        && d32.first_diff_offset is .Some(0xB1u64)
+        && match d32.location {
+            DiffLocation.HeaderField { field, field_offset } => field == "OptionalHeader.BaseOfData" && field_offset == 1u64,
+            _ => false,
+        }
+    assert is_pe32_base_of_data
+}
+
+test "PE32+ diff locates exact .text and .rdata section names and section-relative offsets" {
+    let pe_a: Vec<u8> = make_sample_pe32_plus()
+    let pe_text: Vec<u8> = make_sample_pe32_plus()
+    pe_text[0x200u64 + 0x25u64] = 0xccu8
+
+    let dt: BinaryDiff = diff_binary_bytes(pe_a.view_of(), pe_text.view_of())
+    let text_ok: bool = !dt.identical
+        && dt.format is BinFormat.Pe32Plus
+        && dt.first_diff_offset is .Some(0x225u64)
+        && match dt.location {
+            DiffLocation.Section { name, section_offset, raw_start, raw_size } =>
+                name == ".text" && section_offset == 0x25u64 && raw_start == 0x200u64 && raw_size == 0x80u64,
+            _ => false,
+        }
+    assert text_ok
+    assert format_diff_location(dt.location).contains(".text + 0x25")
+
+    let pe_rdata: Vec<u8> = make_sample_pe32_plus()
+    pe_rdata[0x280u64 + 0x13u64] = 0x5au8
+    let dr: BinaryDiff = diff_binary_bytes(pe_a.view_of(), pe_rdata.view_of())
+    let rdata_ok: bool = !dr.identical
+        && dr.first_diff_offset is .Some(0x293u64)
+        && match dr.location {
+            DiffLocation.Section { name, section_offset, raw_start, raw_size } =>
+                name == ".rdata" && section_offset == 0x13u64 && raw_start == 0x280u64 && raw_size == 0x80u64,
+            _ => false,
+        }
+    assert rdata_ok
+}
+
+test "ELF64 and Mach-O 64 section diffing report exact section names and offsets" {
+    let elf_a: Vec<u8> = make_sample_elf64()
+    let elf_b: Vec<u8> = make_sample_elf64()
+    elf_b[0x80u64 + 10u64] = 0x90u8
+    let de: BinaryDiff = diff_binary_bytes(elf_a.view_of(), elf_b.view_of())
+    let elf_ok: bool = !de.identical
+        && de.format is BinFormat.Elf64
+        && de.first_diff_offset is .Some(0x8Au64)
+        && match de.location {
+            DiffLocation.Section { name, section_offset, .. } => name == ".text" && section_offset == 10u64,
+            _ => false,
+        }
+    assert elf_ok
+
+    let mach_a: Vec<u8> = make_sample_macho64()
+    let mach_b: Vec<u8> = make_sample_macho64()
+    mach_b[0x100u64 + 4u64] = 0x00u8
+    let dm: BinaryDiff = diff_binary_bytes(mach_a.view_of(), mach_b.view_of())
+    let mach_ok: bool = !dm.identical
+        && dm.format is BinFormat.MachO64
+        && dm.first_diff_offset is .Some(0x104u64)
+        && match dm.location {
+            DiffLocation.Section { name, section_offset, .. } => name == "__TEXT,__text" && section_offset == 4u64,
+            _ => false,
+        }
+    assert mach_ok
+}
+
+test "a FAT Mach-O slice reports its header field and section at file offsets" {
+    // A universal binary: a big-endian fat header, then one `MH_MAGIC_64` slice at 0x1000.
+    let thin: Vec<u8> = make_sample_macho64()
+    let slice_at: u64 = 0x1000u64
+    let fat_a: Vec<u8> = Vec.filled(slice_at + thin.len(), 0u8)
+    put32_be(mut fat_a, 0u64, 0xcafe_babeu64)
+    put32_be(mut fat_a, 4u64, 1u64)
+    put32_be(mut fat_a, 8u64, 0x0100_000cu64)
+    put32_be(mut fat_a, 16u64, slice_at)
+    put32_be(mut fat_a, 20u64, thin.len())
+    put32_be(mut fat_a, 24u64, 12u64)
+    let k: u64 = 0u64
+    while k < thin.len() {
+        fat_a[slice_at + k] = thin[k]
+        k += 1u64
+    }
+
+    let fat_header: Vec<u8> = fat_a.clone()
+    fat_header[slice_at + 4u64] = 0x07u8
+    let dh: BinaryDiff = diff_binary_bytes(fat_a.view_of(), fat_header.view_of())
+    let header_ok: bool = !dh.identical
+        && dh.format is BinFormat.MachO64
+        && match dh.first_diff_offset {
+            Option.Some(at) => at == slice_at + 4u64,
+            Option.None => false,
+        }
+        && match dh.location {
+            DiffLocation.HeaderField { field, field_offset } =>
+                field == "mach_header.cputype" && field_offset == 0u64,
+            _ => false,
+        }
+    assert header_ok
+
+    let fat_text: Vec<u8> = fat_a.clone()
+    fat_text[slice_at + 0x104u64] = 0xd7u8
+    let dt: BinaryDiff = diff_binary_bytes(fat_a.view_of(), fat_text.view_of())
+    let text_ok: bool = !dt.identical
+        && match dt.first_diff_offset {
+            Option.Some(at) => at == slice_at + 0x104u64,
+            Option.None => false,
+        }
+        && match dt.location {
+            DiffLocation.Section { name, section_offset, raw_start, raw_size } =>
+                name == "__TEXT,__text" && section_offset == 4u64
+                    && raw_start == slice_at + 0x100u64 && raw_size == 0x80u64,
+            _ => false,
+        }
+    assert text_ok
+}
+
+test "an S_ZEROFILL section in a FAT slice never claims the slice header" {
+    // `__DATA,__bss` is S_ZEROFILL: size > 0 with file offset 0. Rebased onto a nonzero slice
+    // offset it would otherwise blame the slice header and its load commands for zeroed memory.
+    let thin: Vec<u8> = macho_with_zerofill_section()
+    let slice_at: u64 = 0x1000u64
+    let fat_a: Vec<u8> = Vec.filled(slice_at + thin.len(), 0u8)
+    put32_be(mut fat_a, 0u64, 0xcafe_babeu64)
+    put32_be(mut fat_a, 4u64, 1u64)
+    put32_be(mut fat_a, 8u64, 0x0100_000cu64)
+    put32_be(mut fat_a, 16u64, slice_at)
+    put32_be(mut fat_a, 20u64, thin.len())
+    put32_be(mut fat_a, 24u64, 12u64)
+    let k: u64 = 0u64
+    while k < thin.len() {
+        fat_a[slice_at + k] = thin[k]
+        k += 1u64
+    }
+
+    let fat_cmd: Vec<u8> = fat_a.clone()
+    fat_cmd[slice_at + 40u64] = 0x5au8
+    let d: BinaryDiff = diff_binary_bytes(fat_a.view_of(), fat_cmd.view_of())
+    let blamed_bss: bool = match d.location {
+        DiffLocation.Section { name, .. } => name == "__DATA,__bss",
+        _ => false,
+    }
+    assert blamed_bss == false
+    assert match d.first_diff_offset {
+        Option.Some(at) => at == slice_at + 40u64,
+        Option.None => false,
+    }
+    assert match d.location {
+        DiffLocation.LoadCommand { name, cmd_offset } => name == "LC_SEGMENT_64" && cmd_offset == 8u64,
+        _ => false,
+    }
+}
+
+/// A thin `MH_MAGIC_64` whose `__DATA` segment carries one `S_ZEROFILL` section (`__bss`, file
+/// offset 0, size 0x4000), the shape a real zero-filled BSS section has.
+priv fn macho_with_zerofill_section() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(512u64, 0u8)
+    put_u32_le(mut b, 0u64, 0xfeed_facfu64)
+    put_u32_le(mut b, 16u64, 2u64)
+    put_u32_le(mut b, 20u64, 304u64)
+
+    put_u32_le(mut b, 32u64, 0x19u64)
+    put_u32_le(mut b, 36u64, 152u64)
+    put_ascii(mut b, 40u64, "__TEXT")
+    put_u32_le(mut b, 32u64 + 64u64, 1u64)
+    put_ascii(mut b, 104u64, "__text")
+    put_ascii(mut b, 120u64, "__TEXT")
+    put_u64_le(mut b, 104u64 + 40u64, 0x80u64)
+    put_u32_le(mut b, 104u64 + 48u64, 0x100u64)
+
+    put_u32_le(mut b, 184u64, 0x19u64)
+    put_u32_le(mut b, 188u64, 152u64)
+    put_ascii(mut b, 192u64, "__DATA")
+    put_u32_le(mut b, 184u64 + 64u64, 1u64)
+    put_ascii(mut b, 256u64, "__bss")
+    put_ascii(mut b, 272u64, "__DATA")
+    put_u64_le(mut b, 256u64 + 40u64, 0x4000u64)
+    put_u32_le(mut b, 256u64 + 64u64, 1u64)
+    b
+}
+/// Writes `v` big-endian at `at`, the byte order a FAT Mach-O header table uses.
+priv fn put32_be(mut b: Vec<u8>, at: u64, v: u64) {
+    b[at] = ((v >> 24u64) & 0xffu64).to_u8()
+    b[at + 1u64] = ((v >> 16u64) & 0xffu64).to_u8()
+    b[at + 2u64] = ((v >> 8u64) & 0xffu64).to_u8()
+    b[at + 3u64] = (v & 0xffu64).to_u8()
+}
+
+test "malformed, truncated, and length-mismatched binaries never trap" {
+    let tiny_a: Vec<u8> = ['M', 'Z']
+    let tiny_b: Vec<u8> = ['M', 'Z', 0x90u8]
+    let d1: BinaryDiff = diff_binary_bytes(tiny_a.view_of(), tiny_b.view_of())
+    assert !d1.identical && d1.format is BinFormat.Raw && d1.len_delta == 1i64 && d1.first_diff_offset is .Some(2u64)
+
+    let bad_lfanew_a: Vec<u8> = Vec.filled(96u64, 0u8)
+    bad_lfanew_a[0] = 'M'
+    bad_lfanew_a[1] = 'Z'
+    put_u32_le(mut bad_lfanew_a, 60u64, 0x7fff_ffffu64)
+    let bad_lfanew_b: Vec<u8> = bad_lfanew_a.clone()
+    bad_lfanew_b[70u64] = 0x42u8
+    let d2: BinaryDiff = diff_binary_bytes(bad_lfanew_a.view_of(), bad_lfanew_b.view_of())
+    assert !d2.identical && d2.format is BinFormat.Raw && d2.first_diff_offset is .Some(70u64)
+
+    let trunc_pe_a: Vec<u8> = Vec.filled(140u64, 0u8)
+    trunc_pe_a[0] = 'M'
+    trunc_pe_a[1] = 'Z'
+    put_u32_le(mut trunc_pe_a, 60u64, 0x40u64)
+    trunc_pe_a[0x40u64] = 'P'
+    trunc_pe_a[0x41u64] = 'E'
+    put_u16_le(mut trunc_pe_a, 0x46u64, 65535u64)
+    put_u16_le(mut trunc_pe_a, 0x54u64, 0xffffu64)
+    let trunc_pe_b: Vec<u8> = trunc_pe_a.clone()
+    trunc_pe_b[130u64] = 0x99u8
+    let d3: BinaryDiff = diff_binary_bytes(trunc_pe_a.view_of(), trunc_pe_b.view_of())
+    assert !d3.identical && d3.first_diff_offset is .Some(130u64)
+
+    let empty: Vec<u8> = []
+    let d4: BinaryDiff = diff_binary_bytes(empty.view_of(), empty.view_of())
+    assert d4.identical && d4.diff_count == 0u64 && d4.first_diff_offset is .None
+}
+
+test "detect_format inspects truncated PE optional-header magic with bounds" {
+    let pe32: Vec<u8> = make_sample_pe32()
+    let pe64: Vec<u8> = make_sample_pe32_plus()
+    let min_opt: u64 = 0x80u64 + 26u64
+
+    // Truncated images bypass binfmt.parse_pe and hit the fallback signature detector.
+    assert binfmt.parse_pe(pe32.view_of()[0u64..min_opt]) is .None
+    assert binfmt.parse_pe(pe64.view_of()[0u64..min_opt]) is .None
+    assert detect_format(pe32.view_of()[0u64..min_opt]) is BinFormat.Pe32
+    assert detect_format(pe32.view_of()[0u64..0x80u64 + 64u64]) is BinFormat.Pe32
+    assert detect_format(pe64.view_of()[0u64..min_opt]) is BinFormat.Pe32Plus
+
+    // Truncated before the 2-byte optional-header magic completes -> Raw.
+    assert detect_format(pe32.view_of()[0u64..0x80u64 + 24u64]) is BinFormat.Raw
+    assert detect_format(pe32.view_of()[0u64..0x80u64 + 25u64]) is BinFormat.Raw
+    assert detect_format(pe64.view_of()[0u64..0x80u64 + 25u64]) is BinFormat.Raw
+
+    // Unknown or zero optional-header magic -> Raw.
+    let bad_magic: Vec<u8> = pe32.clone()
+    put_u16_le(mut bad_magic, 0x98u64, 0x0107u64)
+    assert detect_format(bad_magic.view_of()[0u64..min_opt]) is BinFormat.Raw
+    put_u16_le(mut bad_magic, 0x98u64, 0x0000u64)
+    assert detect_format(bad_magic.view_of()[0u64..min_opt]) is BinFormat.Raw
+
+    // Invalid PE signature with valid PE32 magic -> Raw.
+    let bad_sig: Vec<u8> = pe32.clone()
+    bad_sig[0x81u64] = 'X'
+    assert detect_format(bad_sig.view_of()[0u64..min_opt]) is BinFormat.Raw
+
+    // Diffing two truncated PE32 images preserves Pe32 format instead of Pe32Plus.
+    let pe32_b: Vec<u8> = pe32.clone()
+    pe32_b[0x88u64] = 0x55u8
+    let d: BinaryDiff = diff_binary_bytes(pe32.view_of()[0u64..min_opt], pe32_b.view_of()[0u64..min_opt])
+    assert !d.identical && d.format is BinFormat.Pe32 && d.first_diff_offset is .Some(0x88u64)
+}
+
+test "bdev CLI parses bootstrap, verify, strobe, refuses non-host target and out-of-range runs" {
+    let boot_ok: bool = try {
+        match parse_bdev_args(["bootstrap", "--seed", "blood.exe", "--out-dir", "C:\\out", "--src", "D:\\blood", "--target", "x86_64-pc-windows-msvc", "--json"])? {
+            Cmd.Bootstrap { seed, out_dir, src, target, dev, json } =>
+                seed == "blood.exe"
+                    && out_dir == "C:\\out"
+                    && src == "D:\\blood"
+                    && target is .Some("x86_64-pc-windows-msvc")
+                    && !dev
+                    && json,
+            _ => false,
+        }
+    } catch { cli.Usage { .. } => false }
+    assert boot_ok
+
+    let verify_ok: bool = try {
+        match parse_bdev_args(["verify", "--blood", "/tmp/blood", "--scrub", "--dirs", "std/,apps/bdev/"])? {
+            Cmd.Verify { blood, scrub, tests_only, dirs, json } =>
+                blood is .Some("/tmp/blood")
+                    && scrub
+                    && !tests_only
+                    && dirs is .Some("std/,apps/bdev/")
+                    && !json,
+            _ => false,
+        }
+    } catch { cli.Usage { .. } => false }
+    assert verify_ok
+
+    let verify_tests_only_ok: bool = try {
+        match parse_bdev_args(["verify", "--tests-only", "--dirs", "compiler/drive_core/"])? {
+            Cmd.Verify { blood, scrub, tests_only, dirs, json } =>
+                blood is .None
+                    && !scrub
+                    && tests_only
+                    && dirs is .Some("compiler/drive_core/")
+                    && !json,
+            _ => false,
+        }
+    } catch { cli.Usage { .. } => false }
+    assert verify_tests_only_ok
+
+    let strobe_ok: bool = try {
+        match parse_bdev_args(["strobe", "--cmd-a", "blood check std/", "--cmd-b", "blood-old check std/", "--runs", "12", "--strobe", "strobew.exe", "--use-strobe", "--json"])? {
+            Cmd.Strobe { cmd_a, cmd_b, runs, strobe, use_strobe, json } =>
+                cmd_a == "blood check std/"
+                    && cmd_b == "blood-old check std/"
+                    && runs == 12u64
+                    && strobe is .Some("strobew.exe")
+                    && use_strobe
+                    && json,
+            _ => false,
+        }
+    } catch { cli.Usage { .. } => false }
+    assert strobe_ok
+
+    // Refuse non-host --target upfront with exit code 2 (without touching FS or spawning).
+    let non_host_target: str = if std.os.windows() { "aarch64-apple-darwin" } else { "x86_64-pc-windows-msvc" }
+    let cross_exit: u8 = provide { std.sys.MemFs, FakeStrobeEnv, SilentStdio, RefuseProcess, std.sys.ProcSys, FixedClock } {
+        exec_words(["bootstrap", "--seed", "blood", "--out-dir", "/tmp/o", "--target", non_host_target])
+    }
+    assert cross_exit == 2u8
+
+    // Refuse --runs 0 and --runs > MAX_STROBE_RUNS upfront with exit code 2.
+    let zero_runs_exit: u8 = provide { std.sys.MemFs, FakeStrobeEnv, SilentStdio, RefuseProcess, std.sys.ProcSys, FixedClock } {
+        exec_words(["strobe", "--cmd-a", "a", "--cmd-b", "b", "--runs", "0"])
+    }
+    let huge_runs_exit: u8 = provide { std.sys.MemFs, FakeStrobeEnv, SilentStdio, RefuseProcess, std.sys.ProcSys, FixedClock } {
+        exec_words(["strobe", "--cmd-a", "a", "--cmd-b", "b", "--runs", "10001"])
+    }
+    assert zero_runs_exit == 2u8 && huge_runs_exit == 2u8
+}
+
+test "inherited env merging preserves all toolchain vars and handles Windows case-insensitivity" {
+    let base: Vec<str> = [
+        "Path=C:\\Windows\\System32",
+        "SystemRoot=C:\\Windows",
+        "BLOOD_CC=clang-cl.exe",
+        "BLOOD_LIBLLVM=C:\\llvm\\lib\\LLVM-C.dll",
+        "BLOOD_LLVM_DLL=C:\\llvm\\bin\\LLVM-C.dll",
+        "BLOOD_STD_STORE=D:\\blood\\.blood\\std",
+        "BLOOD_JOBS=16",
+        "BLOOD_CPU=native",
+        "blood_db=D:\\stale\\store",
+        "blood_obj_cache=C:\\old\\cache",
+    ]
+    let win_merged: Vec<str> = merge_env_overrides(
+        base.view_of(),
+        ["BLOOD_DB"],
+        ["BLOOD_OBJ_CACHE"],
+        ["0"],
+        EnvCase.Insensitive,
+    )
+    assert win_merged.contains("Path=C:\\Windows\\System32")
+    assert win_merged.contains("SystemRoot=C:\\Windows")
+    assert win_merged.contains("BLOOD_CC=clang-cl.exe")
+    assert win_merged.contains("BLOOD_LIBLLVM=C:\\llvm\\lib\\LLVM-C.dll")
+    assert win_merged.contains("BLOOD_LLVM_DLL=C:\\llvm\\bin\\LLVM-C.dll")
+    assert win_merged.contains("BLOOD_STD_STORE=D:\\blood\\.blood\\std")
+    assert win_merged.contains("BLOOD_JOBS=16")
+    assert win_merged.contains("BLOOD_CPU=native")
+    assert win_merged.contains("BLOOD_OBJ_CACHE=0")
+    assert !win_merged.contains("blood_db=D:\\stale\\store")
+    assert !win_merged.contains("blood_obj_cache=C:\\old\\cache")
+
+    // Case-sensitive POSIX mode keeps `blood_obj_cache` distinct from `BLOOD_OBJ_CACHE`.
+    let posix_merged: Vec<str> = merge_env_overrides(
+        base.view_of(),
+        ["BLOOD_DB"],
+        ["BLOOD_OBJ_CACHE"],
+        ["0"],
+        EnvCase.Sensitive,
+    )
+    assert posix_merged.contains("blood_obj_cache=C:\\old\\cache")
+    assert posix_merged.contains("BLOOD_OBJ_CACHE=0")
+
+    // Real inherited_env() call preserves current process environment and applies overrides.
+    let live: Vec<str> = provide { std.sys.ProcSys } { env_with_overrides([], ["BDEV_TEST_MARKER"], ["ok"]) }
+    assert live.contains("BDEV_TEST_MARKER=ok")
+}
+
+test "discover_test_targets skips target/, clip_utf8_line never splits UTF-8, and Strobe JSON parses" {
+    let found: Vec<str> = provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pkg/sub")?
+        std.sys.Fs.make_dir_all("/pkg/tests")?
+        std.sys.Fs.write("/pkg/tests/signals.blood", [])?
+        std.sys.Fs.write("/pkg/tests/fixture.txt", [])?
+        std.sys.Fs.make_dir_all("/pkg/target/debug")?
+        std.sys.Fs.make_dir_all("/pkg/.git")?
+        std.sys.Fs.write("/pkg/main.blood", [])?
+        std.sys.Fs.write("/pkg/foo_tests.blood", [])?
+        std.sys.Fs.write("/pkg/sub/bar_spec.blood", [])?
+        std.sys.Fs.write("/pkg/target/debug/ignored_tests.blood", [])?
+        std.sys.Fs.write("/pkg/.git/ignored_tests.blood", [])?
+        match discover_test_targets("/pkg") {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                []
+            },
+        }
+    }
+    assert found.len() == 3u64
+    assert found[0].ends_with("foo_tests.blood")
+    assert found[1].ends_with("bar_spec.blood")
+    assert found[2] == "/pkg/tests/signals.blood"
+
+    // Multi-byte UTF-8: 3-byte em-dash "—" (0xE2 0x80 0x94) straddling max_bytes = 5 ("abcd—z" -> bytes 0..4 = "abcd", 4..7 = "—")
+    let clipped: str = clip_utf8_line("abcd—z", 5u64)
+    assert clipped == "abcd..." && std.bytes.is_valid_utf8(clipped)
+
+    let banner: str = "blood: branch main #abc | compiler #123\nfail bdev.sample (1ms)\nserving branch main\n"
+    assert excerpt_line(banner, "") == "fail bdev.sample (1ms)"
+
+    // Warning lines beat earlier advice lines (including advice text mentioning ": warning " or Windows drive prefixes).
+    let lint_out: str = "a.blood:1:1: advice lint[needless_clone]: mentions ': warning ' in prose\nC:\\src\\b.blood:9:3: warning lint[clone_in_loop]: clone inside loop\n"
+    assert excerpt_line(lint_out, "") == "C:\\src\\b.blood:9:3: warning lint[clone_in_loop]: clone inside loop"
+    assert excerpt_line("bdev.foo: advice lint[a]: note\nbdev.bar: warning lint[unwired_export]: unused\n", "") == "bdev.bar: warning lint[unwired_export]: unused"
+    assert excerpt_line("blood: branch main\n", "a.blood:1:1: advice lint[a]: note\nb.blood:2:1: warning lint[b]: warn\n") == "b.blood:2:1: warning lint[b]: warn"
+    assert excerpt_line("custom stderr reason\n", "ok: earlier stdout step\n") == "custom stderr reason"
+    assert excerpt_line("error count: 0\nerror: build failed\n", "") == "error: build failed"
+    assert excerpt_line("12 |     // TODO: error handling\nerror: 1 definition(s) refused\n", "") == "error: 1 definition(s) refused"
+    assert excerpt_line("a.blood:1:1: warning lint[b]: warn\nb.blood:2:1: error[E0123]: mismatch\n", "") == "b.blood:2:1: error[E0123]: mismatch"
+
+    let strobe_sample_json: str = "{\"series\":[{\"primary\":{\"verdict_kind\":\"faster\"}}],\"text\":\"head 1.12x faster\\n\"}"
+    let parsed: StrobeJsonSummary = parse_strobe_json_verdict(strobe_sample_json)
+    assert parsed.verdict_kind == "faster" && parsed.text.contains("1.12x faster")
+
+    let strobe_top: StrobeJsonSummary = parse_strobe_json_verdict("{\"verdict_kind\":\"same\"}")
+    assert strobe_top.verdict_kind == "same" && strobe_top.text == ""
+
+    let strobe_empty_series: StrobeJsonSummary = parse_strobe_json_verdict("{\"series\":[],\"verdict_kind\":\"slower\",\"text\":42}")
+    assert strobe_empty_series.verdict_kind == "slower" && strobe_empty_series.text == ""
+
+    let strobe_bad: StrobeJsonSummary = parse_strobe_json_verdict("{not json")
+    assert strobe_bad.verdict_kind == "unknown" && strobe_bad.text == ""
+
+    let strobe_partial_bad: StrobeJsonSummary = parse_strobe_json_verdict("{\"text\":\"ok\",")
+    assert strobe_partial_bad.verdict_kind == "unknown" && strobe_partial_bad.text == "ok"
+
+    let strobe_trailing: StrobeJsonSummary = parse_strobe_json_verdict("{\"verdict_kind\":\"faster\",\"text\":\"ok\"} trailing")
+    assert strobe_trailing.verdict_kind == "faster" && strobe_trailing.text == "ok"
+
+    let strobe_dup: StrobeJsonSummary = parse_strobe_json_verdict("{\"verdict_kind\":\"slower\",\"verdict_kind\":\"faster\",\"text\":\"a\",\"text\":\"b\"}")
+    assert strobe_dup.verdict_kind == "slower" && strobe_dup.text == "a"
+
+    let strobe_arr: StrobeJsonSummary = parse_strobe_json_verdict("[]")
+    assert strobe_arr.verdict_kind == "unknown" && strobe_arr.text == ""
+
+    let strobe_str: StrobeJsonSummary = parse_strobe_json_verdict("\"s\"")
+    assert strobe_str.verdict_kind == "unknown" && strobe_str.text == ""
+
+    let strobe_bad_s0: StrobeJsonSummary = parse_strobe_json_verdict("{\"series\":[1],\"verdict_kind\":\"faster\"}")
+    assert strobe_bad_s0.verdict_kind == "faster" && strobe_bad_s0.text == ""
+
+    let strobe_bad_prim: StrobeJsonSummary = parse_strobe_json_verdict("{\"series\":[{\"primary\":5}],\"text\":\"t\"}")
+    assert strobe_bad_prim.verdict_kind == "unknown" && strobe_bad_prim.text == "t"
+
+    let resolved_env: str = provide { FakeStrobeEnv } { resolve_strobe_bin(.None) }
+    assert resolved_env == "/opt/strobe/strobew.exe"
+
+    // resolve_seed_path keeps bare PATH names untouched while resolving path-like or existing seeds.
+    let (bare_seed, rel_seed): (str, str) = provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.Fs.write("/bin/blood", [])?
+        (resolve_seed_path("blood"), resolve_seed_path("/bin/../bin/blood"))
+    }
+    assert bare_seed == "blood" && rel_seed == "/bin/blood"
+}
+
+test "std.perf.stats ABBA verdict analysis and formatting cover Faster, Slower, and Inconclusive" {
+    let fast_samples: Vec<std.perf.stats.Sample> = []
+    for k in 0u64..10u64 {
+        fast_samples.push(std.perf.stats.Sample {
+            candidate_ns: 100_000_000u64 + (k % 3u64) * 500_000u64,
+            baseline_ns: 120_000_000u64 + (k % 3u64) * 500_000u64,
+        })
+    }
+    let v_fast: std.perf.stats.PerfVerdict = std.perf.stats.analyze(
+        fast_samples.view_of(),
+        std.perf.stats.VerdictConfig.default(),
+    )
+    assert v_fast is std.perf.stats.PerfVerdict.Faster { .. }
+    let s_fast: str = format_perf_verdict(v_fast)
+    assert s_fast.starts_with("FASTER ") && s_fast.contains("95% CI")
+
+    let slow_samples: Vec<std.perf.stats.Sample> = []
+    for k in 0u64..10u64 {
+        slow_samples.push(std.perf.stats.Sample {
+            candidate_ns: 125_000_000u64 + (k % 3u64) * 400_000u64,
+            baseline_ns: 100_000_000u64 + (k % 3u64) * 400_000u64,
+        })
+    }
+    let v_slow: std.perf.stats.PerfVerdict = std.perf.stats.analyze(
+        slow_samples.view_of(),
+        std.perf.stats.VerdictConfig.default(),
+    )
+    assert v_slow is std.perf.stats.PerfVerdict.Slower { .. }
+    let s_slow: str = format_perf_verdict(v_slow)
+    assert s_slow.starts_with("SLOWER ") && s_slow.contains("95% CI")
+
+    let tiny_samples: Vec<std.perf.stats.Sample> = [
+        std.perf.stats.Sample { candidate_ns: 100_000u64, baseline_ns: 120_000u64 },
+        std.perf.stats.Sample { candidate_ns: 100_000u64, baseline_ns: 120_000u64 },
+    ]
+    let v_inc: std.perf.stats.PerfVerdict = std.perf.stats.analyze(
+        tiny_samples.view_of(),
+        std.perf.stats.VerdictConfig.default(),
+    )
+    assert v_inc is std.perf.stats.PerfVerdict.Inconclusive { reason: std.perf.stats.InconclusiveReason.InsufficientSamples, .. }
+    let s_inc: str = format_perf_verdict(v_inc)
+    assert s_inc.starts_with("INCONCLUSIVE ") && s_inc.contains("insufficient samples")
+
+    let receipt: StrobeReceipt = StrobeReceipt {
+        mode: StrobeMode.DirectAbba,
+        strobe_bin: "strobew.exe",
+        cmd_a: "blood check std/",
+        cmd_b: "blood-old check std/",
+        runs: 2u64,
+        warmup_pairs: 1u64,
+        median_a_ms: 100.0,
+        median_b_ms: 120.0,
+        verdict: v_fast,
+        verdict_summary: s_fast,
+        samples: [
+            PairedSampleJson { pair: 0u64, order: "AB", candidate_ns: 100_000_000u64, baseline_ns: 120_000_000u64 },
+            PairedSampleJson { pair: 1u64, order: "BA", candidate_ns: 100_500_000u64, baseline_ns: 120_500_000u64 },
+        ],
+    }
+    let js: str = std.json.encode_pretty(receipt)
+    assert js.contains("\"Faster\"") && js.contains("\"DirectAbba\"") && js.contains("\"strobew.exe\"")
+}
+
+test "bdev verify chunks test batches under 16 KiB and normalizes backslash paths" {
+    assert normalize_slash_path("std\\sys\\fs_tests.blood") == "std/sys/fs_tests.blood"
+    assert normalize_slash_path("compiler/own/strict_spec.blood") == "compiler/own/strict_spec.blood"
+
+    // Empty list produces zero batches.
+    let empty_files: Vec<str> = []
+    assert chunk_test_batches("blood.exe", empty_files.view_of(), VERIFY_CMDLINE_MAX_BYTES).len() == 0u64
+
+    // 400 realistic test paths (~50 bytes each => ~21 KiB total) split across multiple <= 16 KiB batches.
+    let many: Vec<str> = []
+    for i in 0u64..400u64 {
+        many.push("compiler/subsystem/module_case_name_number_${i}_tests.blood")
+    }
+    let batches: Vec<Vec<str>> = chunk_test_batches("D:/blood/target/blood.exe", many.view_of(), VERIFY_CMDLINE_MAX_BYTES)
+    assert batches.len() >= 2u64
+    let total_seen: u64 = 0u64
+    for b in batches {
+        assert b.len() > 0u64
+        let cmd_len: u64 = "D:/blood/target/blood.exe".len + 8u64
+        for f in b {
+            cmd_len += f.len + 3u64
+            total_seen += 1u64
+        }
+        assert cmd_len <= VERIFY_CMDLINE_MAX_BYTES
+    }
+    assert total_seen == 400u64
+
+    // A single path exceeding the cap still forms one batch instead of dropping or looping.
+    let single_big: Vec<str> = ["very/long/path/that/exceeds/tiny_budget_tests.blood"]
+    let one: Vec<Vec<str>> = chunk_test_batches("blood.exe", single_big.view_of(), 16u64)
+    assert one.len() == 1u64 && one[0].len() == 1u64
+}
+
+test "bdev PE32+ validation accepts AMD64/ARM64 PE32+ and rejects empty, PE32, bad Machine, and ELF64" {
+    let amd64: Vec<u8> = make_sample_pe32_plus()
+    assert validate_pe32_plus_bytes(amd64.view_of()) is PeValidation.Valid { machine: 0x8664u64 }
+
+    let arm64: Vec<u8> = make_sample_pe32_plus()
+    put_u16_le(mut arm64, 0x84u64, 0xAA64u64)
+    assert validate_pe32_plus_bytes(arm64.view_of()) is PeValidation.Valid { machine: 0xAA64u64 }
+
+    // Reject empty, PE32 (0x010B), unsupported COFF Machine (0x014C / 0xDEAD), and ELF64.
+    let empty: Vec<u8> = []
+    assert validate_pe32_plus_bytes(empty.view_of()) is PeValidation.Invalid { .. }
+    let pe32: Vec<u8> = make_sample_pe32()
+    assert validate_pe32_plus_bytes(pe32.view_of()) is PeValidation.Invalid { .. }
+    let bad_mach: Vec<u8> = make_sample_pe32_plus()
+    put_u16_le(mut bad_mach, 0x84u64, 0xDEADu64)
+    assert validate_pe32_plus_bytes(bad_mach.view_of()) is PeValidation.Invalid { .. }
+    let elf: Vec<u8> = make_sample_elf64()
+    assert validate_pe32_plus_bytes(elf.view_of()) is PeValidation.Invalid { .. }
+
+    // File-level validator reads header prefix through Fs cleanly.
+    let (v_ok, v_bad): (PeValidation, PeValidation) = provide { std.sys.MemFs } {
+        std.sys.Fs.write("/b3_amd64.exe", amd64)?
+        std.sys.Fs.write("/b3_empty.exe", [])?
+        (validate_pe32_plus_file("/b3_amd64.exe")?, validate_pe32_plus_file("/b3_empty.exe")?)
+    }
+    assert v_ok is PeValidation.Valid { machine: 0x8664u64 }
+    assert v_bad is PeValidation.Invalid { .. }
+
+    // Rosetta/Prism allow x64-on-ARM64. Unknown CPUs fail even on a matching OS.
+    assert target_is_host_runnable_for(.None, 2u8, std.os.CpuArch.Aarch64)
+    assert target_is_host_runnable_for(.Some("aarch64-pc-windows-msvc"), 2u8, std.os.CpuArch.Aarch64)
+    assert target_is_host_runnable_for(.Some("x86_64-pc-windows-msvc"), 2u8, std.os.CpuArch.Aarch64)
+    assert target_is_host_runnable_for(.Some("x86_64-pc-windows-msvc"), 2u8, std.os.CpuArch.X86_64)
+    assert !target_is_host_runnable_for(.Some("aarch64-pc-windows-msvc"), 2u8, std.os.CpuArch.X86_64)
+    assert target_is_host_runnable_for(.Some("arm64-apple-darwin"), 1u8, std.os.CpuArch.Aarch64)
+    assert target_is_host_runnable_for(.Some("x86_64-apple-darwin"), 1u8, std.os.CpuArch.Aarch64)
+    assert !target_is_host_runnable_for(.Some("arm64-apple-darwin"), 1u8, std.os.CpuArch.X86_64)
+    assert target_is_host_runnable_for(.Some("x86_64-unknown-linux-gnu"), 0u8, std.os.CpuArch.X86_64)
+    assert !target_is_host_runnable_for(.Some("aarch64-unknown-linux-gnu"), 0u8, std.os.CpuArch.X86_64)
+    assert !target_is_host_runnable_for(.Some("x86_64-unknown-linux-gnu"), 0u8, std.os.CpuArch.Aarch64)
+    assert target_is_host_runnable_for(.Some("windows-arm64"), 2u8, std.os.CpuArch.Aarch64)
+    assert !target_is_host_runnable_for(.Some("arm64foo-apple-darwin"), 1u8, std.os.CpuArch.Aarch64)
+    assert !target_is_host_runnable_for(.Some("custom-pc-windows-msvc"), 2u8, std.os.CpuArch.Aarch64)
+    assert !target_is_host_runnable_for(.Some("aarch64-pc-windows-msvc"), 0u8, std.os.CpuArch.Aarch64)
+
+    // Expected Windows PE COFF Machine resolution & verify_win_pe_gate mismatch rejection.
+    assert expected_win_pe_machine_for(.Some("aarch64-pc-windows-msvc"), std.os.CpuArch.X86_64) == PE_MACHINE_ARM64
+    assert expected_win_pe_machine_for(.Some("x86_64-pc-windows-msvc"), std.os.CpuArch.Aarch64) == PE_MACHINE_AMD64
+    assert expected_win_pe_machine_for(.None, std.os.CpuArch.Aarch64) == PE_MACHINE_ARM64
+    assert expected_win_pe_machine_for(.None, std.os.CpuArch.X86_64) == PE_MACHINE_AMD64
+
+    let (g_x64_ok, g_arm_ok, g_x64_mismatch, g_arm_mismatch): (Option<str>, Option<str>, Option<str>, Option<str>) = provide { std.sys.MemFs } {
+        std.sys.Fs.write("/b3_x64.exe", amd64)?
+        std.sys.Fs.write("/b3_arm64.exe", arm64)?
+        (
+            verify_win_pe_gate("/b3_x64.exe", PE_MACHINE_AMD64),
+            verify_win_pe_gate("/b3_arm64.exe", PE_MACHINE_ARM64),
+            verify_win_pe_gate("/b3_x64.exe", PE_MACHINE_ARM64),
+            verify_win_pe_gate("/b3_arm64.exe", PE_MACHINE_AMD64),
+        )
+    }
+    assert g_x64_ok is .None && g_arm_ok is .None
+    assert g_x64_mismatch is .Some(m1) && m1.contains("0xAA64") && m1.contains("0x8664")
+    assert g_arm_mismatch is .Some(m2) && m2.contains("0x8664") && m2.contains("0xAA64")
+}
+
+test "bdev strips FORCE_COLOR/CLICOLOR_FORCE and sets NO_COLOR=1 in child env without adding --no-color to argv" {
+    let base: Vec<str> = ["PATH=/usr/bin", "FORCE_COLOR=1", "CLICOLOR_FORCE=1", "BLOOD_CC=clang", "BLOOD_DB=/old"]
+    let u1: Vec<str> = no_color_unset_keys(["BLOOD_DB"])
+    let (k1, v1): (Vec<str>, Vec<str>) = no_color_set_pairs(["BLOOD_OBJ_CACHE"], ["0"])
+    let clean: Vec<str> = merge_env_overrides(base.view_of(), u1.view_of(), k1.view_of(), v1.view_of(), EnvCase.Sensitive)
+    assert !clean.contains("FORCE_COLOR=1") && !clean.contains("CLICOLOR_FORCE=1") && !clean.contains("BLOOD_DB=/old")
+    assert clean.contains("NO_COLOR=1") && clean.contains("BLOOD_OBJ_CACHE=0") && clean.contains("BLOOD_CC=clang")
+
+    // Case-insensitive stripping on Windows handles mixed-case FORCE_COLOR / CLICOLOR_FORCE.
+    let win_base: Vec<str> = ["force_color=1", "CliColor_Force=true", "no_color=0", "Path=C:\\Windows"]
+    let u2: Vec<str> = no_color_unset_keys([])
+    let (k2, v2): (Vec<str>, Vec<str>) = no_color_set_pairs([], [])
+    let win_clean: Vec<str> = merge_env_overrides(win_base.view_of(), u2.view_of(), k2.view_of(), v2.view_of(), EnvCase.Insensitive)
+    assert !win_clean.contains("force_color=1") && !win_clean.contains("CliColor_Force=true") && !win_clean.contains("no_color=0")
+    assert win_clean.contains("NO_COLOR=1") && win_clean.contains("Path=C:\\Windows")
+
+    // Child argv stays untouched so older --seed compiler binaries never reject an unknown flag.
+    let cmd: std.sys.Command = blood_stage_command("blood", ["check", "std/sys/"], "", .Some(clean.view_of()))
+    assert cmd.args.len() == 2u64
+    assert cmd.args[0u64] == "check" && cmd.args[1u64] == "std/sys/"
+}
+
+/// `kind`'s child env plan applied over `base_env` without touching the host environment.
+fn env_for(kind: BloodEnvKind, base_env: [str], casing: EnvCase) -> Vec<str> {
+    let (unsets, keys, vals): (Vec<str>, Vec<str>, Vec<str>) = blood_env_plan(kind)
+    merge_env_overrides(base_env, unsets.view_of(), keys.view_of(), vals.view_of(), casing)
+}
+
+/// Minimal bootstrap receipt for the human-render tests.
+fn sample_bootstrap_receipt(b1_vs_b2: Option<FileDiffReport>, b2_vs_b3: Option<FileDiffReport>) -> BootstrapReceipt {
+    BootstrapReceipt {
+        seed: "/b0/blood",
+        src_dir: "/src",
+        out_dir: "/out",
+        target: .None,
+        profile: BuildProfile.Release,
+        stage1_bin: "/out/stage1/blood",
+        stage2_bin: "/out/stage2/blood",
+        stage3_bin: "/out/stage3/blood",
+        stage1_ok: true,
+        stage2_ok: true,
+        stage3_ok: false,
+        stage1_ms: 10u64,
+        stage2_ms: 20u64,
+        stage3_ms: 30u64,
+        b1_eq_b2: true,
+        reproducible: false,
+        smoke_status: SmokeStatus.NotRun,
+        smoke_version: "",
+        smoke_ms: 0u64,
+        total_ms: 60u64,
+        stages: [
+            StageRun { name: "stage3-build", ok: false, exit_code: 1u8, elapsed_ms: 30u64, detail: "error: boom" },
+        ],
+        b1_vs_b2: b1_vs_b2.clone(),
+        b2_vs_b3: b2_vs_b3.clone(),
+    }
+}
+
+/// Minimal delegated-Strobe receipt for the human-render tests.
+fn sample_delegated_receipt(summary: str) -> StrobeDelegatedReceipt {
+    StrobeDelegatedReceipt {
+        mode: StrobeMode.StrobeDelegated,
+        strobe_bin: "/opt/strobe/strobew",
+        cmd_a: "head",
+        cmd_b: "base",
+        runs: 3u64,
+        exit_code: 0u8,
+        verdict_kind: "faster",
+        summary: summary.clone(),
+        strobe_json: "{}",
+    }
+}
+
+test "bdev renders bootstrap, verify, strobe and delegated receipts into their exact human lines" {
+    let bytes_same: Vec<u8> = [0x90u8, 0x91u8, 0x92u8]
+    let bytes_diff: Vec<u8> = [0x90u8, 0x91u8, 0x93u8]
+    let (rep_same, rep_diff): (FileDiffReport, FileDiffReport) = provide { std.sys.MemFs } {
+        std.sys.Fs.write("/render_b1.bin", bytes_same.clone())?
+        std.sys.Fs.write("/render_b2.bin", bytes_same.clone())?
+        std.sys.Fs.write("/render_b3.bin", bytes_diff)?
+        (
+            diff_binary_files("/render_b1.bin", "/render_b2.bin")?,
+            diff_binary_files("/render_b2.bin", "/render_b3.bin")?,
+        )
+    }
+    let dig_b3: str = std.enc.hex_32(std.hash.blake3(bytes_same.view_of()))
+    let dig_sha: str = std.enc.hex_32(std.crypto.sha256(bytes_same.view_of()))
+
+    let boot: str = render_bootstrap_human(sample_bootstrap_receipt(.Some(rep_same.clone()), .Some(rep_same)))
+    assert boot.starts_with("blood-dev bootstrap (B0 -> B1 -> B2 -> B3, gate: B2 == B3)\n  seed:     /b0/blood\n  src:      /src\n")
+    assert boot.contains("  stage1:   /out/stage1/blood (ok, 10 ms)\n  stage2:   /out/stage2/blood (ok, 20 ms)\n  stage3:   /out/stage3/blood (FAIL, 30 ms)\n")
+    assert boot.contains("  b1 vs b2: MATCH\n  b2 vs b3 (fixed-point gate):\n")
+    assert boot.contains("    blake3 A: ${dig_b3} (3 B)\n    blake3 B: ${dig_b3} (3 B)\n")
+    assert boot.contains("    sha256 A: ${dig_sha}\n    sha256 B: ${dig_sha}\n")
+    assert boot.contains("    result:   MATCH (byte-identical raw BLAKE3 + SHA-256)\n  b3 smoke: not run\n")
+    assert boot.ends_with("  error [stage3-build] exit=1: error: boom\n  total:    60 ms\n")
+
+    // A mismatched fixed-point gate prints the exact offset, format, location and hex context.
+    let mismatch: str = render_bootstrap_human(sample_bootstrap_receipt(.Some(rep_diff.clone()), .Some(rep_diff)))
+    assert mismatch.contains("  b1 vs b2: DIFF (expected when B0 is older snapshot)\n")
+    assert mismatch.contains("    result:   MISMATCH\n    format:   Raw\n")
+    assert mismatch.contains("    offset:   0x2 (len delta: 0 B, total differing bytes: 1)\n")
+    assert mismatch.contains("    location: raw byte\n    hex A @ 0x0: 90 91 92\n    hex B @ 0x0: 90 91 93\n")
+
+    // No diff report at all leaves the b1/b2 and b2/b3 lines out entirely.
+    let bare: str = render_bootstrap_human(sample_bootstrap_receipt(.None, .None))
+    assert !bare.contains("b1 vs b2:") && !bare.contains("b2 vs b3") && bare.contains("  b3 smoke: not run\n")
+
+    let verify: VerifyReceipt = VerifyReceipt {
+        blood: "blood",
+        mode: VerifyMode.Normal,
+        passed: 1u64,
+        failed: 1u64,
+        total_ms: 42u64,
+        stages: [
+            VerifyStage { target: "std/", stage: "check", ok: true, exit_code: 0u8, elapsed_ms: 5u64, summary: "" },
+            VerifyStage { target: "std/", stage: "lint", ok: false, exit_code: 1u8, elapsed_ms: 7u64, summary: "warning: unused" },
+        ],
+    }
+    let verify_s: str = render_verify_human(verify)
+    assert verify_s.starts_with("blood-dev verify (blood=blood, mode=normal)\n")
+    assert verify_s.contains("  [PASS] check std/ (5 ms)\n")
+    assert verify_s.contains("  [FAIL] lint std/ (7 ms) -- warning: unused\n")
+    assert verify_s.ends_with("summary: 1 passed, 1 failed (42 ms)\n")
+    let scrub: VerifyReceipt = VerifyReceipt {
+        blood: "b",
+        mode: VerifyMode.WithScrub,
+        passed: 0u64,
+        failed: 0u64,
+        total_ms: 0u64,
+        stages: [],
+    }
+    assert render_verify_human(scrub) == "blood-dev verify (blood=b, mode=normal+scrub)\nsummary: 0 passed, 0 failed (0 ms)\n"
+
+    let one_sample: Vec<std.perf.stats.Sample> = [
+        std.perf.stats.Sample { candidate_ns: 100_000u64, baseline_ns: 120_000u64 },
+    ]
+    let receipt: StrobeReceipt = StrobeReceipt {
+        mode: StrobeMode.DirectAbba,
+        strobe_bin: "strobe",
+        cmd_a: "blood check std/",
+        cmd_b: "blood-old check std/",
+        runs: 4u64,
+        warmup_pairs: 1u64,
+        median_a_ms: 1.5,
+        median_b_ms: 2.25,
+        verdict: std.perf.stats.analyze(one_sample.view_of(), std.perf.stats.VerdictConfig.default()),
+        verdict_summary: "INCONCLUSIVE 1.000x",
+        samples: [],
+    }
+    let strobe_s: str = render_strobe_human(receipt)
+    assert strobe_s.starts_with("blood-dev strobe (mode=direct-abba, pairs=4, warmup=1)\n")
+    assert strobe_s.contains("  cmd-a:    blood check std/\n  cmd-b:    blood-old check std/\n")
+    assert strobe_s.contains("  median A: 1.50 ms\n  median B: 2.25 ms\n")
+    assert strobe_s.ends_with("  verdict:  INCONCLUSIVE 1.000x\n")
+
+    let delegated: str = render_strobe_delegated_human(sample_delegated_receipt("line one\nline two\n"))
+    assert delegated.starts_with("blood-dev strobe (mode=strobe, bin=/opt/strobe/strobew, pairs=3, exit=0)\n")
+    assert delegated.contains("  verdict:      faster\n\nline one\nline two\n")
+    assert render_strobe_delegated_human(sample_delegated_receipt("tail")).ends_with("\ntail\n")
+    assert render_strobe_delegated_human(sample_delegated_receipt("")).ends_with("  verdict:      faster\n")
+}
+
+test "bdev child env kinds state the color, store and scrub plan once" {
+    let base: Vec<str> = [
+        "PATH=/usr/bin",
+        "FORCE_COLOR=1",
+        "CLICOLOR_FORCE=1",
+        "NO_COLOR=0",
+        "BLOOD_DB=/old",
+        "BLOOD_OBJ_CACHE=1",
+        "BLOOD_CC=clang",
+    ]
+    let plain: Vec<str> = env_for(BloodEnvKind.Plain, base.view_of(), EnvCase.Sensitive)
+    assert plain.contains("NO_COLOR=1") && plain.contains("BLOOD_CC=clang") && plain.contains("PATH=/usr/bin")
+    assert !plain.contains("FORCE_COLOR=1") && !plain.contains("CLICOLOR_FORCE=1") && !plain.contains("NO_COLOR=0")
+    // A plain stage leaves the developer's ambient store and object cache alone.
+    assert plain.contains("BLOOD_DB=/old") && plain.contains("BLOOD_OBJ_CACHE=1")
+
+    let clean: Vec<str> = env_for(BloodEnvKind.CleanStore, base.view_of(), EnvCase.Sensitive)
+    assert clean.contains("NO_COLOR=1") && clean.contains("BLOOD_OBJ_CACHE=0") && clean.contains("BLOOD_CC=clang")
+    assert !clean.contains("BLOOD_DB=/old") && !clean.contains("BLOOD_OBJ_CACHE=1")
+
+    let scrub: Vec<str> = env_for(BloodEnvKind.Scrub, base.view_of(), EnvCase.Sensitive)
+    assert scrub.contains("NO_COLOR=1") && scrub.contains("BLOOD_RT_SCRUB=1") && scrub.contains("BLOOD_RT_NOCACHE=1")
+    assert scrub.contains("BLOOD_DB=/old") && !scrub.contains("BLOOD_OBJ_CACHE=0")
+
+    // Windows strips the store keys and forces NO_COLOR case-insensitively.
+    let win_base: Vec<str> = ["blood_db=C:\\old", "Force_Color=1", "Path=C:\\Windows"]
+    let win_clean: Vec<str> = env_for(BloodEnvKind.CleanStore, win_base.view_of(), EnvCase.Insensitive)
+    assert !win_clean.contains("blood_db=C:\\old") && !win_clean.contains("Force_Color=1")
+    assert win_clean.contains("NO_COLOR=1") && win_clean.contains("BLOOD_OBJ_CACHE=0") && win_clean.contains("Path=C:\\Windows")
+
+    // The host-facing wrapper layers the same plan over the real inherited environment.
+    let live: Vec<str> = provide { std.sys.ProcSys } { blood_env(BloodEnvKind.Plain) }
+    assert live.contains("NO_COLOR=1") && !live.contains("FORCE_COLOR=1")
+}
+
+test "bdev strobe alternates AB and BA through one timing path and names the failing arm" {
+    assert arm_order_for_pair(0u64) is ArmOrder.Ab
+    assert arm_order_for_pair(1u64) is ArmOrder.Ba
+    assert arm_order_for_pair(2u64) is ArmOrder.Ab
+    assert arm_order_for_pair(9u64) is ArmOrder.Ba
+    assert ArmOrder.label(arm_order_for_pair(0u64)) == "AB"
+    assert ArmOrder.label(arm_order_for_pair(1u64)) == "BA"
+
+    let (ab_first, ab_second): (StrobeArm, StrobeArm) = ArmOrder.legs(ArmOrder.Ab)
+    let (ba_first, ba_second): (StrobeArm, StrobeArm) = ArmOrder.legs(ArmOrder.Ba)
+    assert ab_first is StrobeArm.A && ab_second is StrobeArm.B
+    assert ba_first is StrobeArm.B && ba_second is StrobeArm.A
+    assert StrobeArm.label(StrobeArm.A) == "A" && StrobeArm.label(StrobeArm.B) == "B"
+
+    provide { RefuseProcess, FixedClock } {
+        // An empty command fails before any spawn, so the first timed leg names itself.
+        let err_ab: str = match time_strobe_pair("warmup", ArmOrder.Ab, [], ["true"]) {
+            .Ok(_) => "",
+            .Err(e) => e,
+        }
+        let err_ba: str = match time_strobe_pair("warmup", ArmOrder.Ba, ["true"], []) {
+            .Ok(_) => "",
+            .Err(e) => e,
+        }
+        let err_pair: str = match time_strobe_pair("pair 3", ArmOrder.Ba, [], []) {
+            .Ok(_) => "",
+            .Err(e) => e,
+        }
+        assert err_ab == "warmup (A): empty command"
+        assert err_ba == "warmup (B): empty command"
+        assert err_pair == "pair 3 (B): empty command"
+    }
+}
+
+/// Echo the compiler's arguments and environment choice into each receipt. Direct strobe
+/// commands instead advance the test clock by distinct amounts for the two arms.
+layer ProbeProcess: std.sys.Process needs { std.sys.Clock.TestControl } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "blood" {
+            let label = if cmd.env is .Some(env) && env.contains("BLOOD_RT_SCRUB=1") { "scrub" } else { "plain" }
+            let code: u8 = if cmd.args[0] == "lint" { 3 } else { 0 }
+            let line = "${cmd.args[0]} ${cmd.args[1]} $label"
+            return std.sys.Output { status: std.sys.Exit.Code { code }, stdout: line, stderr: "" }
+        }
+        std.sys.Clock.Test.advance(std.time.nanos(if cmd.program == "candidate" { 11 } else { 23 }))
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/bdev" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { () }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "verify keeps going after lint fails and reruns only test batches under scrub" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, ProbeProcess } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.Fs.write("/pkg/a_tests.blood", [])?
+        let stages: Vec<VerifyStage> = []
+        let scrub: Vec<str> = ["NO_COLOR=1", "BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1"]
+        verify_directory("blood", "/pkg", ["NO_COLOR=1"], .Some(scrub), VerifyScope.Full, mut stages)
+        assert stages.len() == 4
+        assert stages[0].summary == "check /pkg plain"
+        assert stages[1].summary == "lint /pkg plain"
+        assert !stages[1].ok && stages[1].exit_code == 3
+        assert stages[2].stage == "test" && stages[2].summary == "test /pkg/a_tests.blood plain"
+        assert stages[3].stage == "test-scrub" && stages[3].summary == "test /pkg/a_tests.blood scrub"
+        assert stages[3].target == "/pkg"
+
+        let normal: Vec<VerifyStage> = []
+        verify_directory("blood", "/pkg", ["NO_COLOR=1"], .None, VerifyScope.Full, mut normal)
+        assert normal.len() == 3
+        assert normal[2] == stages[2]
+    }
+}
+
+test "strobe discards one warmup and keeps candidate and baseline times in both orders" {
+    provide { std.sys.Clock.Test, ProbeProcess } {
+        let pairs: Vec<PairedSampleJson> = match measure_strobe_pairs(2, ["candidate"], ["baseline"]) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert std.sys.Clock.Test.reading() == 3 * (11 + 23)
+        assert pairs.len() == 2
+        assert pairs[0].pair == 0 && pairs[0].order == "AB"
+        assert pairs[1].pair == 1 && pairs[1].order == "BA"
+        for pair in pairs {
+            assert pair.candidate_ns == 11
+            assert pair.baseline_ns == 23
+        }
+    }
+}
+
+priv layer BdevFcDenyListFs(blocked: str): std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if normalize_slash_path(dir) == blocked {
+            fail std.sys.io(std.sys.IoKind.Denied, dir)
+        }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+priv layer BdevFcDenyStatFs(blocked: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == blocked {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+priv layer BdevFcOkBloodProcess: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let _ = cmd
+        std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "ok\n", stderr: "" }
+    }
+    ..
+}
+
+test "collect_test_files_rec propagates IoError and run_verify fails closed on unreadable subdirs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.ProcSys } {
+        std.sys.Fs.make_dir_all("/pkg/secret")?
+        std.sys.Fs.write("/pkg/a_tests.blood", [])?
+
+        let out: Vec<str> = []
+        let sub_res: Result<(), std.sys.IoError> = provide { BdevFcDenyListFs("/pkg/secret") } {
+            collect_test_files_rec("/pkg", 0u64, mut out)
+        }
+        assert sub_res is .Err(std.sys.IoError { kind: std.sys.IoKind.Denied, .. })
+
+        // Missing (NotFound) target still passes through as a single target; Denied stat fails closed.
+        let miss_ok: bool = match discover_test_targets("/missing") {
+            .Ok(v) => v.len() == 1u64 && v[0u64] == "/missing",
+            .Err(_) => false,
+        }
+        assert miss_ok
+        let st_den: Result<Vec<str>, std.sys.IoError> = provide { BdevFcDenyStatFs("/pkg") } {
+            discover_test_targets("/pkg")
+        }
+        assert st_den is .Err(std.sys.IoError { kind: std.sys.IoKind.Denied, .. })
+
+        // run_verify records a failing discover stage and exits 1 even when check/lint pass.
+        let (rc, stdout): (u8, str) = provide { BdevFcDenyListFs("/pkg/secret"), BdevFcOkBloodProcess, std.sys.Stdio.Capture } {
+            let code: u8 = run_verify(.Some("blood"), VerifyMode.Normal, VerifyScope.Full, .Some("/pkg"), OutputFormat.Json)
+            (code, std.sys.Stdio.Capture.stdout_text() ?? "")
+        }
+        assert rc == 1u8
+        assert stdout.contains("\"stage\": \"discover\"")
+        assert stdout.contains("\"ok\": false")
+        assert stdout.contains("failed discovering test files in '") && stdout.contains("secret")
+    }
+}
+
+priv layer BdevFcLoopFs: std.sys.Fs needs { std.sys.Fs } {
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let _ = path
+        [std.sys.DirEntry { name: "d", kind: std.sys.FileKind.Dir }]
+    }
+    ..
+}
+
+test "discover_test_targets finds files at depth 8 and fails closed past VERIFY_MAX_DISCOVER_DEPTH" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.ProcSys } {
+        let deep_dir: str = "/pkg/d1/d2/d3/d4/d5/d6/d7/d8"
+        let deep_file: str = "${deep_dir}/deep_tests.blood"
+        std.sys.Fs.make_dir_all(deep_dir)?
+        std.sys.Fs.write(deep_file, [])?
+
+        let found: Vec<str> = match discover_test_targets("/pkg") {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                []
+            },
+        }
+        assert found.len() == 1u64 && found[0u64] == deep_file
+
+        // Reaching VERIFY_MAX_DISCOVER_DEPTH fails closed instead of returning Ok(()) and skipping.
+        let out: Vec<str> = []
+        let capped: Result<(), std.sys.IoError> = collect_test_files_rec("/pkg", VERIFY_MAX_DISCOVER_DEPTH, mut out)
+        assert capped is .Err(std.sys.IoError { kind: std.sys.IoKind.Invalid, .. })
+
+        // A cyclic directory listing fails closed with a failing discover stage even when check/lint pass.
+        let (rc, stdout): (u8, str) = provide { BdevFcLoopFs, BdevFcOkBloodProcess, std.sys.Stdio.Capture } {
+            let code: u8 = run_verify(.Some("blood"), VerifyMode.Normal, VerifyScope.Full, .Some("/pkg"), OutputFormat.Json)
+            (code, std.sys.Stdio.Capture.stdout_text() ?? "")
+        }
+        assert rc == 1u8
+        assert stdout.contains("\"stage\": \"discover\"")
+        assert stdout.contains("\"ok\": false")
+        assert stdout.contains("failed discovering test files in '")
+    }
+}
+
+priv layer BdevFcBootProcess: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.args.contains("--version") {
+            return std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "blood 0.0.13\n", stderr: "" }
+        }
+        let i: u64 = 0u64
+        while i + 1u64 < cmd.args.len() {
+            if cmd.args[i] == "-o" {
+                let out_path: str = cmd.args[i + 1u64].clone()
+                let payload: str = if out_path.contains("stage1") { "stage1-bytes" } else { "stage23-fixed" }
+                std.sys.Fs.write(out_path, std.bytes.of_str(payload))?
+                break
+            }
+            i += 1u64
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "", stderr: "" }
+    }
+    ..
+}
+
+priv layer BdevFcDenyStage1OpenFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is std.sys.OpenHow.Read && path.contains("stage1") {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "run_bootstrap keeps b1 != b2 passing when B2 == B3, but exits 1 on b1-vs-b2-diff IoError" {
+    // Windows run_bootstrap also enforces the PE32+ header gate on stage3.
+    if std.os.windows() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.ProcSys } {
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.make_dir_all("/out")?
+
+        let (rc_diff, out_diff): (u8, str) = provide { BdevFcBootProcess, std.sys.Stdio.Capture } {
+            let code: u8 = run_bootstrap("blood", "/src", "/out", .None, BuildProfile.Dev, OutputFormat.Json)
+            (code, std.sys.Stdio.Capture.stdout_text() ?? "")
+        }
+        assert rc_diff == 0u8
+        assert out_diff.contains("\"b1_eq_b2\": false")
+        assert out_diff.contains("\"reproducible\": true")
+
+        let (rc_err, out_err): (u8, str) = provide { BdevFcDenyStage1OpenFs, BdevFcBootProcess, std.sys.Stdio.Capture } {
+            let code: u8 = run_bootstrap("blood", "/src", "/out", .None, BuildProfile.Dev, OutputFormat.Json)
+            (code, std.sys.Stdio.Capture.stdout_text() ?? "")
+        }
+        assert rc_err == 1u8
+        assert out_err.contains("\"name\": \"b1-vs-b2-diff\"")
+        assert out_err.contains("\"ok\": false")
+        assert out_err.contains("\"reproducible\": true")
+    }
+}
+
+test "root help flags print user-facing summary without internal derive comment" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.ProcSys, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let flags: [str; 3] = ["-h", "--help", "--help-all"]
+        for flag in flags {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert exec_words([flag.clone()]) == 0u8
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.starts_with("Developer utility for building, verifying, benchmarking, checking, and releasing Blood.\n")
+            assert out.contains("Usage: blood-dev")
+            assert !out.contains("@derive")
+            assert !out.contains("cli.Command")
+            assert !out.contains("subcommands for `bdev`")
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "run_verify TestsOnly skips check and lint and fails closed when a directory has no tests" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.ProcSys } {
+        std.sys.Fs.make_dir_all("/suite")?
+        std.sys.Fs.write("/suite/alpha_tests.blood", [])?
+        std.sys.Fs.make_dir_all("/empty")?
+        std.sys.Fs.write("/empty/lib.blood", [])?
+
+        let (rc, stdout): (u8, str) = provide { BdevFcOkBloodProcess, std.sys.Stdio.Capture } {
+            let code: u8 = run_verify(.Some("blood"), VerifyMode.WithScrub, VerifyScope.TestsOnly, .Some("/suite"), OutputFormat.Json)
+            (code, std.sys.Stdio.Capture.stdout_text() ?? "")
+        }
+        assert rc == 0u8
+        assert stdout.contains("\"passed\": 2") && stdout.contains("\"failed\": 0")
+        assert !stdout.contains("\"stage\": \"check\"")
+        assert !stdout.contains("\"stage\": \"lint\"")
+        assert stdout.contains("\"stage\": \"test\"")
+        assert stdout.contains("\"stage\": \"test-scrub\"")
+
+        let (file_rc, file_out): (u8, str) = provide { BdevFcOkBloodProcess, std.sys.Stdio.Capture } {
+            let code: u8 = run_verify(.Some("blood"), VerifyMode.Normal, VerifyScope.TestsOnly, .Some("/suite/alpha_tests.blood"), OutputFormat.Json)
+            (code, std.sys.Stdio.Capture.stdout_text() ?? "")
+        }
+        assert file_rc == 0u8
+        assert file_out.contains("\"passed\": 1") && file_out.contains("\"stage\": \"test\"")
+        assert !file_out.contains("\"stage\": \"check\"") && !file_out.contains("\"stage\": \"lint\"")
+
+        let (empty_rc, empty_out): (u8, str) = provide { BdevFcOkBloodProcess, std.sys.Stdio.Capture } {
+            let code: u8 = run_verify(.Some("blood"), VerifyMode.Normal, VerifyScope.TestsOnly, .Some("/empty"), OutputFormat.Json)
+            (code, std.sys.Stdio.Capture.stdout_text() ?? "")
+        }
+        assert empty_rc == 1u8
+        assert empty_out.contains("\"passed\": 0") && empty_out.contains("\"failed\": 1")
+        assert empty_out.contains("\"stage\": \"discover\"")
+        assert empty_out.contains("\"ok\": false")
+        assert empty_out.contains("no test files found in '/empty'")
+    }
+}
+
+priv layer BdevBootLogProcess: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prev: str = if std.sys.Fs.exists("/boot-cmd.log")? {
+            try {
+                std.sys.Fs.read_text("/boot-cmd.log")?
+            } catch {
+                std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "/boot-cmd.log"),
+                _ => ?,
+            }
+        } else {
+            ""
+        }
+        let line: str = "${cmd.cwd}\t"
+        let i: u64 = 0u64
+        while i < cmd.args.len() {
+            if i > 0u64 { line.push(" ") }
+            line.push(cmd.args[i])
+            i += 1u64
+        }
+        line.push("\n")
+        std.sys.Fs.write("/boot-cmd.log", std.bytes.of_str("${prev}${line}"))?
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
+priv fn bdev_alias_stat(st: std.sys.Stat, path: str, alias_a: str, alias_b: str, inode: u64) -> std.sys.Stat {
+    if path != alias_a && path != alias_b { return st }
+    std.sys.Stat {
+        kind: st.kind, len: st.len, modified: st.modified, inode, inode_hi: 0u64,
+        mode: st.mode, dev: 7u64, changed: st.changed, nlink: st.nlink,
+    }
+}
+
+/// Overlay `std.sys.Fs` assigning `inode` to `alias_a` and `alias_b` (non-zero for shared-identity
+/// case/verbatim/short-name aliases, `0` for volumes without `FileIdInfo`).
+priv layer BdevAliasIdFs(alias_a: str, alias_b: str, inode: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        bdev_alias_stat(std.sys.Fs.stat(path)?, path, alias_a, alias_b, inode)
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        bdev_alias_stat(std.sys.Fs.stat_os(path)?, path.display_safe(), alias_a, alias_b, inode)
+    }
+    ..
+}
+
+test "parse_bootstrap_members handles comments and rejects CRLF, invalid, skipped, or duplicate paths" {
+    let ok: Result<Vec<str>, str> = parse_bootstrap_members(
+        "# header\n  # indented\n\nstd\ncompiler\npkg/core\n",
+        std.path.PathFlavor.Posix,
+    )
+    assert ok is .Ok(_)
+    if ok is .Ok(ms) {
+        assert ms.len() == 3u64
+        assert ms[0u64] == "std" && ms[1u64] == "compiler" && ms[2u64] == "pkg/core"
+    }
+
+    assert parse_bootstrap_members("# only comments\n\n", std.path.PathFlavor.Posix) is .Err(_)
+    assert parse_bootstrap_members("std\r\ncompiler\r\n", std.path.PathFlavor.Posix) is .Err(_)
+    assert parse_bootstrap_members("std\n../escape\n", std.path.PathFlavor.Posix) is .Err(_)
+    assert parse_bootstrap_members("/abs\n", std.path.PathFlavor.Posix) is .Err(_)
+    assert parse_bootstrap_members("pkg/a/\n", std.path.PathFlavor.Posix) is .Err(_)
+    assert parse_bootstrap_members("pkg//a\n", std.path.PathFlavor.Posix) is .Err(_)
+    assert parse_bootstrap_members("pkg/./a\n", std.path.PathFlavor.Posix) is .Err(_)
+    assert parse_bootstrap_members("compiler/.blood\n", std.path.PathFlavor.Posix) is .Err(_)
+    assert parse_bootstrap_members("compiler/.BLOOD\n", std.path.PathFlavor.Posix) is .Err(_)
+    assert parse_bootstrap_members("compiler/.git\n", std.path.PathFlavor.Posix) is .Err(_)
+    assert parse_bootstrap_members("-flag\n", std.path.PathFlavor.Posix) is .Err(_)
+    assert parse_bootstrap_members("pkg/has space\n", std.path.PathFlavor.Posix) is .Err(_)
+    assert parse_bootstrap_members(" std\n", std.path.PathFlavor.Posix) is .Err(_)
+    assert parse_bootstrap_members("std\nstd\n", std.path.PathFlavor.Posix) is .Err(_)
+    assert parse_bootstrap_members("pkg/Core\npkg/core\n", std.path.PathFlavor.Posix) is .Ok(_)
+    assert parse_bootstrap_members("pkg/Core\npkg/core\n", std.path.PathFlavor.Windows) is .Err(_)
+}
+
+test "stage_bootstrap_workspace stages dynamic closure without nesting and fails closed on overlaps and aliases" {
+    provide { std.sys.MemFs } {
+        let fl: std.path.PathFlavor = std.path.PathFlavor.Posix
+        std.sys.Fs.make_dir_all("/repo/tools")?
+        std.sys.Fs.make_dir_all("/repo/std")?
+        std.sys.Fs.make_dir_all("/repo/compiler/syntax")?
+        std.sys.Fs.make_dir_all("/repo/compiler/.blood")?
+        std.sys.Fs.make_dir_all("/repo/pkg/core/sub")?
+        std.sys.Fs.make_dir_all("/repo/pkg/foo")?
+        std.sys.Fs.make_dir_all("/repo/pkg/foobar")?
+        std.sys.Fs.make_dir_all("/repo/pkg/stage-ws/sub")?
+        std.sys.Fs.make_dir_all("/repo/apps/unrelated")?
+        std.sys.Fs.write("/repo/package.blood", std.bytes.of_str("Package { name: \"blood\" }\n"))?
+        std.sys.Fs.write("/repo/std/package.blood", std.bytes.of_str("Package { name: \"std\" }\n"))?
+        std.sys.Fs.write("/repo/compiler/package.blood", std.bytes.of_str("Package { name: \"blood.compiler\" }\n"))?
+        std.sys.Fs.write("/repo/compiler/syntax/package.blood", std.bytes.of_str("Package { name: \"blood.syntax\" }\n"))?
+        std.sys.Fs.write("/repo/compiler/.blood/stale.bin", std.bytes.of_str("junk"))?
+        std.sys.Fs.write("/repo/pkg/core/package.blood", std.bytes.of_str("Package { name: \"core\" }\n"))?
+        std.sys.Fs.write("/repo/pkg/core/sub/package.blood", std.bytes.of_str("Package { name: \"core.sub\" }\n"))?
+        std.sys.Fs.write("/repo/pkg/foo/package.blood", std.bytes.of_str("Package { name: \"foo\" }\n"))?
+        std.sys.Fs.write("/repo/pkg/foobar/package.blood", std.bytes.of_str("Package { name: \"foobar\" }\n"))?
+        std.sys.Fs.write("/repo/pkg/stage-ws/sub/package.blood", std.bytes.of_str("Package { name: \"nested.sub\" }\n"))?
+        std.sys.Fs.write("/repo/apps/unrelated/bad.blood", std.bytes.of_str("broken syntax {{{\n"))?
+
+        // Absent tools/bootstrap-members.txt returns Ok(None) (fallback to full source dir).
+        assert stage_bootstrap_workspace("/repo", "/out/stage-ws", fl) is .Ok(.None)
+
+        // Child-before-ancestor order avoids nesting, skips .blood and apps/unrelated, and emits dynamic workspace.blood.
+        std.sys.Fs.write(
+            "/repo/tools/bootstrap-members.txt",
+            std.bytes.of_str("# closure\ncompiler/syntax\ncompiler\nstd\npkg/core\npkg/core/sub\npkg/foo\npkg/foobar\n"),
+        )?
+        let staged: Result<Option<str>, str> = stage_bootstrap_workspace("/repo", "/out/stage-ws", fl)
+        assert staged is .Ok(.Some("/out/stage-ws"))
+        assert std.sys.Fs.read_text("/out/stage-ws/workspace.blood")? ==
+            "Workspace { members: [\"compiler/syntax\", \"compiler\", \"std\", \"pkg/core\", \"pkg/core/sub\", \"pkg/foo\", \"pkg/foobar\"] }\n"
+        assert std.sys.Fs.exists("/out/stage-ws/package.blood")?
+        assert std.sys.Fs.exists("/out/stage-ws/compiler/syntax/package.blood")?
+        assert !std.sys.Fs.exists("/out/stage-ws/compiler/compiler")?
+        assert !std.sys.Fs.exists("/out/stage-ws/compiler/syntax/syntax")?
+        assert !std.sys.Fs.exists("/out/stage-ws/compiler/.blood")?
+        assert std.sys.Fs.exists("/out/stage-ws/pkg/core/sub/package.blood")?
+        assert !std.sys.Fs.exists("/out/stage-ws/pkg/core/sub/sub")?
+        assert std.sys.Fs.exists("/out/stage-ws/pkg/foo/package.blood")?
+        assert std.sys.Fs.exists("/out/stage-ws/pkg/foobar/package.blood")?
+        assert !std.sys.Fs.exists("/out/stage-ws/apps")?
+
+        // Out-dir inside repo/target (outside every member) succeeds cleanly.
+        assert stage_bootstrap_workspace("/repo", "/repo/target/boot3/stage-ws", fl) is .Ok(.Some("/repo/target/boot3/stage-ws"))
+
+        // Forward and reverse lexical overlaps fail closed before deleting existing directories.
+        std.sys.Fs.make_dir_all("/repo/compiler/boot/stage-ws")?
+        std.sys.Fs.write("/repo/compiler/boot/stage-ws/keep.txt", std.bytes.of_str("keep"))?
+        assert stage_bootstrap_workspace("/repo", "/repo/compiler/boot/stage-ws", fl) is .Err(_)
+        assert std.sys.Fs.exists("/repo/compiler/boot/stage-ws/keep.txt")?
+        assert stage_bootstrap_workspace("/repo", "/repo", fl) is .Err(_)
+        assert stage_bootstrap_workspace("/repo", "/", fl) is .Err(_)
+        assert stage_bootstrap_workspace("/repo", "/repo/pkg", fl) is .Err(_)
+        assert stage_bootstrap_workspace("/repo", "/repo/tools", fl) is .Err(_)
+        assert std.sys.Fs.exists("/repo/package.blood")?
+        assert std.sys.Fs.exists("/repo/pkg/core/package.blood")?
+        assert std.sys.Fs.exists("/repo/tools/bootstrap-members.txt")?
+
+        // Reverse containment on a nested member whose parent collides with stage-ws fails closed intact.
+        std.sys.Fs.write("/repo/tools/bootstrap-members.txt", std.bytes.of_str("std\npkg/stage-ws/sub\n"))?
+        assert stage_bootstrap_workspace("/repo", "/repo/pkg/stage-ws", fl) is .Err(_)
+        assert std.sys.Fs.exists("/repo/pkg/stage-ws/sub/package.blood")?
+
+        // FileId alias checks block both directions even when lexical paths differ (APFS / \\?\ / short names),
+        // leaving existing stage-ws sentinels intact.
+        std.sys.Fs.write("/repo/tools/bootstrap-members.txt", std.bytes.of_str("std\ncompiler\n"))?
+        std.sys.Fs.make_dir_all("/ALIAS_OUT/stage-ws")?
+        std.sys.Fs.write("/ALIAS_OUT/stage-ws/keep.txt", std.bytes.of_str("keep"))?
+        let alias_src_err: Result<Option<str>, str> = provide { BdevAliasIdFs("/ALIAS_OUT/stage-ws", "/repo", 4242u64) } {
+            stage_bootstrap_workspace("/repo", "/ALIAS_OUT/stage-ws", fl)
+        }
+        assert alias_src_err is .Err(_)
+        assert std.sys.Fs.exists("/ALIAS_OUT/stage-ws/keep.txt")?
+
+        std.sys.Fs.make_dir_all("/ALIAS_MEM/boot/stage-ws")?
+        std.sys.Fs.write("/ALIAS_MEM/boot/stage-ws/keep.txt", std.bytes.of_str("keep"))?
+        let alias_mem_err: Result<Option<str>, str> = provide { BdevAliasIdFs("/ALIAS_MEM", "/repo/compiler", 4242u64) } {
+            stage_bootstrap_workspace("/repo", "/ALIAS_MEM/boot/stage-ws", fl)
+        }
+        assert alias_mem_err is .Err(_)
+        assert std.sys.Fs.exists("/ALIAS_MEM/boot/stage-ws/keep.txt")?
+
+        // Absent non-root FileId (inode == 0, e.g. volumes without FileIdInfo) fails closed before remove_tree.
+        std.sys.Fs.make_dir_all("/NOID_OUT/stage-ws")?
+        std.sys.Fs.write("/NOID_OUT/stage-ws/keep.txt", std.bytes.of_str("keep"))?
+        let noid_err: Result<Option<str>, str> = provide { BdevAliasIdFs("/NOID_OUT/stage-ws", "/NOID_OUT/stage-ws", 0u64) } {
+            stage_bootstrap_workspace("/repo", "/NOID_OUT/stage-ws", fl)
+        }
+        assert noid_err is .Err(_)
+        assert std.sys.Fs.exists("/NOID_OUT/stage-ws/keep.txt")?
+
+        // Non-fully-qualified Windows paths are refused before touching the filesystem.
+        assert stage_bootstrap_workspace("C:rel", "C:\\out\\stage-ws", std.path.PathFlavor.Windows) is .Err(_)
+        assert stage_bootstrap_workspace("C:\\repo", "C:stage-ws", std.path.PathFlavor.Windows) is .Err(_)
+
+        // Symlinked bootstrap-members.txt, member dir, member package.blood, or tools/ dir fails closed
+        // even when the symlink target is a valid member list inside an otherwise complete workspace.
+        std.sys.Fs.write("/repo/real-members.txt", std.bytes.of_str("std\n"))?
+        std.sys.Fs.remove("/repo/tools/bootstrap-members.txt")?
+        std.sys.Fs.symlink("/repo/real-members.txt", "/repo/tools/bootstrap-members.txt")?
+        assert stage_bootstrap_workspace("/repo", "/out/stage-ws", fl) is .Err(m1) && m1.contains("symlinked")
+
+        std.sys.Fs.remove("/repo/tools/bootstrap-members.txt")?
+        std.sys.Fs.symlink("/repo/pkg/foo", "/repo/pkg/link_pkg")?
+        std.sys.Fs.write("/repo/tools/bootstrap-members.txt", std.bytes.of_str("std\npkg/link_pkg\n"))?
+        assert stage_bootstrap_workspace("/repo", "/out/stage-ws", fl) is .Err(m2) && m2.contains("symlinked")
+
+        std.sys.Fs.make_dir_all("/repo/pkg/sym_man")?
+        std.sys.Fs.symlink("/repo/pkg/foo/package.blood", "/repo/pkg/sym_man/package.blood")?
+        std.sys.Fs.write("/repo/tools/bootstrap-members.txt", std.bytes.of_str("std\npkg/sym_man\n"))?
+        assert stage_bootstrap_workspace("/repo", "/out/stage-ws", fl) is .Err(m3) && m3.contains("symlinked")
+
+        std.sys.Fs.make_dir_all("/symrepo/real_tools")?
+        std.sys.Fs.make_dir_all("/symrepo/std")?
+        std.sys.Fs.write("/symrepo/package.blood", std.bytes.of_str("Package { name: \"blood\" }\n"))?
+        std.sys.Fs.write("/symrepo/std/package.blood", std.bytes.of_str("Package { name: \"std\" }\n"))?
+        std.sys.Fs.write("/symrepo/real_tools/bootstrap-members.txt", std.bytes.of_str("std\n"))?
+        std.sys.Fs.symlink("/symrepo/real_tools", "/symrepo/tools")?
+        assert stage_bootstrap_workspace("/symrepo", "/out/stage-ws", fl) is .Err(m4) && m4.contains("symlinked")
+    }
+}
+
+test "run_bootstrap uses load --stage-only . and stages minimal workspace when bootstrap-members.txt is present" {
+    // Windows run_bootstrap also enforces the PE32+ header gate on stage3.
+    if std.os.windows() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.ProcSys } {
+        std.sys.Fs.make_dir_all("/src/tools")?
+        std.sys.Fs.make_dir_all("/src/std")?
+        std.sys.Fs.make_dir_all("/src/compiler")?
+        std.sys.Fs.make_dir_all("/src/apps/extra")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.write("/src/package.blood", std.bytes.of_str("Package { name: \"blood\" }\n"))?
+        std.sys.Fs.write("/src/std/package.blood", std.bytes.of_str("Package { name: \"std\" }\n"))?
+        std.sys.Fs.write("/src/compiler/package.blood", std.bytes.of_str("Package { name: \"blood.compiler\" }\n"))?
+        std.sys.Fs.write("/src/apps/extra/lib.blood", std.bytes.of_str("fn x() {}\n"))?
+        std.sys.Fs.write("/src/tools/bootstrap-members.txt", std.bytes.of_str("std\ncompiler\n"))?
+
+        let (rc, stdout): (u8, str) = provide { BdevFcBootProcess, BdevBootLogProcess, std.sys.Stdio.Capture } {
+            let code: u8 = run_bootstrap("blood", "/src", "/out", .None, BuildProfile.Dev, OutputFormat.Json)
+            (code, std.sys.Stdio.Capture.stdout_text() ?? "")
+        }
+        assert rc == 0u8
+        assert stdout.contains("\"src_dir\": \"/src\"")
+        assert stdout.contains("\"reproducible\": true")
+        assert std.sys.Fs.exists("/out/stage-ws/workspace.blood")?
+        assert !std.sys.Fs.exists("/out/stage-ws/apps")?
+
+        let log: str = std.sys.Fs.read_text("/boot-cmd.log")?
+        assert log.contains("/out/stage-ws\t--db /out/store1 load --stage-only .\n")
+        assert log.contains("/out/stage-ws\t--db /out/store2 load --stage-only .\n")
+        assert log.contains("/out/stage-ws\t--db /out/store3 load --stage-only .\n")
+        assert log.contains("/out/stage-ws\t--db /out/store1 build blood.drive.main --dev -o /out/stage1/blood\n")
+        assert !log.contains(" load .\n")
+
+        // Invalid tools/bootstrap-members.txt fails closed with exit 2.
+        std.sys.Fs.write("/src/tools/bootstrap-members.txt", std.bytes.of_str("../bad\n"))?
+        let (bad_rc, bad_err): (u8, str) = provide { BdevFcBootProcess, BdevBootLogProcess, std.sys.Stdio.Capture } {
+            let code: u8 = run_bootstrap("blood", "/src", "/out", .None, BuildProfile.Dev, OutputFormat.Json)
+            (code, std.sys.Stdio.Capture.stderr_text() ?? "")
+        }
+        assert bad_rc == 2u8
+        assert bad_err.contains("invalid member path")
+
+        // Absent tools/bootstrap-members.txt falls back to running load --stage-only . directly in /src.
+        std.sys.Fs.remove("/src/tools/bootstrap-members.txt")?
+        std.sys.Fs.remove("/boot-cmd.log")?
+        let (fb_rc, fb_out): (u8, str) = provide { BdevFcBootProcess, BdevBootLogProcess, std.sys.Stdio.Capture } {
+            let code: u8 = run_bootstrap("blood", "/src", "/out", .None, BuildProfile.Dev, OutputFormat.Json)
+            (code, std.sys.Stdio.Capture.stdout_text() ?? "")
+        }
+        assert fb_rc == 0u8
+        assert fb_out.contains("\"src_dir\": \"/src\"")
+        let fb_log: str = std.sys.Fs.read_text("/boot-cmd.log")?
+        assert fb_log.contains("/src\t--db /out/store1 load --stage-only .\n")
+        assert !fb_log.contains("/out/stage-ws\t")
+    }
+}
+
+test "bootstrap reads bootstrap-members.txt bounded without following symlinks and escapes stderr" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.ProcSys } {
+        let fl: std.path.PathFlavor = std.path.PathFlavor.Posix
+        std.sys.Fs.make_dir_all("/r/tools")?
+        std.sys.Fs.make_dir_all("/r/std")?
+        std.sys.Fs.write("/r/package.blood", std.bytes.of_str("Package { name: \"blood\" }\n"))?
+        std.sys.Fs.write("/r/std/package.blood", std.bytes.of_str("Package { name: \"std\" }\n"))?
+        std.sys.Fs.write("/r/tools/bootstrap-members.txt", std.bytes.of_str("std\n"))?
+
+        // Valid member list is opened with ReadNonBlockNoFollow rather than Fs.read_text.
+        let staged: Result<Option<str>, str> = provide { PtRequireNoFollowFs("/r/tools/bootstrap-members.txt") } {
+            stage_bootstrap_workspace("/r", "/out/stage-ws", fl)
+        }
+        assert staged is .Ok(.Some("/out/stage-ws"))
+        assert std.sys.Fs.exists("/r/.opened_nofollow")?
+
+        // Oversized valid-looking member list is rejected at BOOTSTRAP_MEMBERS_MAX_BYTES.
+        let big: Vec<u8> = Vec.with_capacity(BOOTSTRAP_MEMBERS_MAX_BYTES + 1u64)
+        big.push('#')
+        for _ in 0u64..(BOOTSTRAP_MEMBERS_MAX_BYTES - 5u64) { big.push('a') }
+        for b in std.bytes.of_str("\nstd\n") { big.push(b) }
+        std.sys.Fs.write("/r/tools/bootstrap-members.txt", big)?
+        assert stage_bootstrap_workspace("/r", "/out/stage-ws", fl) is .Err(big_err) && big_err.contains("exceeds")
+
+        // Non-runnable --target stderr escapes control characters.
+        let (t_rc, t_err): (u8, str) = provide { std.sys.Stdio.Capture } {
+            let code: u8 = run_bootstrap("blood", "/r", "/out", .Some("bad\x1b[31m"), BuildProfile.Dev, OutputFormat.Json)
+            (code, std.sys.Stdio.Capture.stderr_text() ?? "")
+        }
+        assert t_rc == 2u8 && t_err.contains("bad\\x1b[31m") && !t_err.contains("\x1b")
+
+        // run_bootstrap resolves paths using host_flavor(), so POSIX /r staging runs on non-Windows hosts.
+        if !std.os.windows() {
+            std.sys.Fs.write("/r/tools/bootstrap-members.txt", std.bytes.of_str("std\r\n"))?
+            let (cr_rc, cr_err): (u8, str) = provide { std.sys.Stdio.Capture } {
+                let code: u8 = run_bootstrap("blood", "/r", "/out", .None, BuildProfile.Dev, OutputFormat.Json)
+                (code, std.sys.Stdio.Capture.stderr_text() ?? "")
+            }
+            assert cr_rc == 2u8 && !cr_err.contains("\r") && cr_err.contains("std\\r")
+
+            std.sys.Fs.write("/r/tools/bootstrap-members.txt", std.bytes.of_str("pkg/a\x1b[31m\u{202e}b\n"))?
+            let (esc_rc, esc_err): (u8, str) = provide { std.sys.Stdio.Capture } {
+                let code: u8 = run_bootstrap("blood", "/r", "/out", .None, BuildProfile.Dev, OutputFormat.Json)
+                (code, std.sys.Stdio.Capture.stderr_text() ?? "")
+            }
+            assert esc_rc == 2u8 && esc_err.contains("pkg/a\\x1b[31m\\u{202e}b")
+            assert !esc_err.contains("\\\\x1b") && !esc_err.contains("\x1b") && !esc_err.contains("\u{202e}")
+
+            std.sys.Fs.write("/notdir\x1b[31m", std.bytes.of_str("x"))?
+            let (p_rc, p_err): (u8, str) = provide { std.sys.Stdio.Capture } {
+                let code: u8 = run_bootstrap("blood", "/r", "/notdir\x1b[31m/sub", .None, BuildProfile.Dev, OutputFormat.Json)
+                (code, std.sys.Stdio.Capture.stderr_text() ?? "")
+            }
+            assert p_rc == 2u8 && p_err.contains("notdir\\x1b[31m") && !p_err.contains("\x1b")
+        }
+    }
+}

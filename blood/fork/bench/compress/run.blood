@@ -1,0 +1,520 @@
+/// Compression duel: decode and encode the corpora in `bench.compress.corpora.blood` with Blood's codecs, print
+/// MB/s, ratio, CRC, and process peak RSS, and compare against a per-host baseline TSV. Only
+/// `--update-baseline` writes the baseline; `--check` reads it and never writes. Check gates
+/// retired instructions within 3%, coded size within 1%, and the produced output's CRC;
+/// `--tolerance N` widens only the wall-time fallback used when the PMU is unavailable. System
+/// `zstd`/`gzip` runs are measured beside the library numbers and their byte-exact agreement is a
+/// hard gate, never a speedup. Run from the repo root:
+///
+///     blood build --dev bench/compress -o /tmp/compress-bench
+///     /tmp/compress-bench                     # measure and print; writes nothing
+///     /tmp/compress-bench --update-baseline   # measure and rewrite results/<label>.tsv
+///     /tmp/compress-bench --check             # measure and gate; never writes
+namespace bench.compress.run
+
+pub struct Row { name: str, plain: u64, coded: u64, ns: u64, crc: u32, insts: u64 }
+
+priv fn mbps(plain: u64, ns: u64) -> u64 {
+    if ns == 0 { 0 } else { plain * 1000 / ns }
+}
+
+/// Timed samples taken after `WARMUP` untimed passes. Raise or lower SAMPLES to trade bench time
+/// for a steadier median; the median index is always `times.len() / 2`.
+pub const WARMUP: u64 = 3
+pub const SAMPLES: u64 = 9
+
+/// Length and CRC-32 of the committed BVR frame's plaintext, from an independent zstd decoder.
+/// `corpora.bvr_plain` decodes that frame with Blood's own decoder, so without this pin a
+/// consistently wrong decode would also be its own reference.
+pub const BVR_PLAIN_LEN: u64 = 4_194_304
+pub const BVR_PLAIN_CRC: u32 = 3_151_500_025
+
+/// One timed unit: a whole decode or encode of a corpus. A job takes its input as a view so the
+/// loop needs no closure (a non-inline closure cannot capture a service, and the harness must not
+/// time a no-op). A decode that fails here returns empty bytes, which `measure` rejects: every
+/// warmup and timed pass must reproduce the row's expected length and CRC-32.
+@derive(Eq, Show, Copy)
+pub enum Job { ZstdDecode, ZstdEncode, GzipDecode, GzipEncode, BrotliDecode }
+
+priv fn job_once(job: Job, input: [u8]) -> Vec<u8> {
+    match job {
+        Job.ZstdDecode => try { std.compress.zstd.decompress(input, std.u64.MAX)? } catch { e => { let _ = e; [] } },
+        Job.ZstdEncode => std.compress.zstd.compress(input),
+        Job.GzipDecode => try { std.compress.gzip.decompress(input, std.u64.MAX)? } catch { e => { let _ = e; [] } },
+        Job.GzipEncode => std.compress.gzip.compress(input),
+        Job.BrotliDecode => try { brotli.decompress(input, std.u64.MAX)? } catch { e => { let _ = e; [] } },
+    }
+}
+
+/// One timed pass: nanoseconds, plus whether the bytes it produced have the expected length and
+/// CRC-32 (the CRC stays inside the timed window, as before).
+priv fn job_ns(job: Job, input: [u8], want_len: u64, want_crc: u32) -> (u64, bool) {
+    let t: u64 = std.perf.now_ns()
+    let v: Vec<u8> = job_once(job, input)
+    let crc: u32 = std.hash.crc32(v.view_of())
+    let ns: u64 = std.perf.now_ns() - t
+    (ns, v.len() == want_len && crc == want_crc)
+}
+
+/// Median of `SAMPLES` timed passes after `WARMUP` warmups, plus retired user-space instructions
+/// for all of them (0 when the PMU is unavailable), and whether every pass produced `want_len`
+/// bytes with CRC-32 `want_crc`. Instructions are the stable regression signal; wall time is the
+/// headline. A pass with the wrong output fails the run: its time is never reported as valid.
+priv fn measure(job: Job, input: [u8], want_len: u64, want_crc: u32) -> (u64, u64, bool) {
+    let times: Vec<u64> = Vec.with_capacity<u64>(SAMPLES)
+    let all_ok: bool = true
+    let ic: std.perf.InstCounter = std.perf.InstCounter.open()
+    let before: u64 = ic.read()
+    for _ in 0..WARMUP {
+        let (_, ok) = job_ns(job, input, want_len, want_crc)
+        if !ok { all_ok = false }
+    }
+    for _ in 0..SAMPLES {
+        let (ns, ok) = job_ns(job, input, want_len, want_crc)
+        if !ok { all_ok = false }
+        times.push(ns)
+    }
+    let after: u64 = ic.read()
+    std.perf.InstCounter.close(move ic)
+    let ins: u64 = if after >= before { after - before } else { 0 }
+    let k: u64 = 1
+    while k < times.len() {
+        let v: u64 = times[k]
+        let j: u64 = k
+        while j > 0 && times[j - 1] > v {
+            times[j] = times[j - 1]
+            j -= 1
+        }
+        times[j] = v
+        k += 1
+    }
+    (times[times.len() / 2], ins, all_ok)
+}
+
+priv fn row(name: str, plain: u64, coded: u64, ns: u64, crc: u32, insts: u64) -> Row {
+    Row { name: name.clone(), plain, coded, ns, crc, insts }
+}
+
+priv fn line(r: Row) -> str {
+    let s: str = ""
+    s.push(r.name)
+    s.push("\t")
+    s.push_u64(r.plain)
+    s.push("\t")
+    s.push_u64(r.coded)
+    s.push("\t")
+    s.push_u64(r.ns)
+    s.push("\t")
+    s.push_u64(mbps(r.plain, r.ns))
+    s.push("\t")
+    s.push_u64(r.crc.to_u64())
+    s.push("\t")
+    s.push_u64(r.insts)
+    s.push("\n")
+    s
+}
+
+priv fn show(r: Row) -> str {
+    let s: str = ""
+    s.push(r.name)
+    let pad: u64 = if r.name.len < 24 { 24 - r.name.len } else { 1 }
+    for _ in 0..pad { s.push(" ") }
+    s.push_u64(mbps(r.plain, r.ns))
+    s.push(" MB/s  ")
+    let h: u64 = if r.ns == 0 { 0 } else { r.ns / 1_000_000 }
+    s.push_u64(h)
+    s.push(".")
+    let frac: u64 = if r.ns == 0 { 0 } else { (r.ns / 1000) % 1000 }
+    if frac < 100 { s.push("0") }
+    if frac < 10 { s.push("0") }
+    s.push_u64(frac)
+    s.push(" ms  ratio ")
+    let x: u64 = if r.coded == 0 { 0 } else { r.plain * 100 / r.coded }
+    s.push_u64(x / 100)
+    s.push(".")
+    if x % 100 < 10 { s.push("0") }
+    s.push_u64(x % 100)
+    s.push(":1  crc ")
+    s.push_u64(r.crc.to_u64())
+    s.push("\n")
+    s
+}
+
+priv fn field(line_in: str, index: u64) -> std.Option<str> {
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < index {
+        let next: u64 = try { std.text.find_from(line_in, "\t", at)? } catch { std.NotFound { .. } => return std.Option.None }
+        at = next + 1
+        i += 1
+    }
+    let end: u64 = try { std.text.find_from(line_in, "\t", at)? } catch { std.NotFound { .. } => line_in.len }
+    std.Option.Some { value: line_in[at..end].clone() }
+}
+
+priv fn baseline(text: str, name: str) -> std.Option<(u64, u64, u64, u64)> {
+    let at: u64 = 0
+    while at < text.len {
+        let end: u64 = try { std.text.find_from(text, "\n", at)? } catch { std.NotFound { .. } => text.len }
+        let l: str = text[at..end].clone()
+        if std.text.starts_with(l, name) && std.text.matches_at(l, name.len, "\t") {
+            let ns = std.text.parse_u64(field(l, 3) ?? "0") ?? 0
+            let coded = std.text.parse_u64(field(l, 2) ?? "0") ?? 0
+            let crc = std.text.parse_u64(field(l, 5) ?? "0") ?? 0
+            let insts = std.text.parse_u64(field(l, 6) ?? "0") ?? 0
+            return std.Option.Some { value: (ns, coded, crc, insts) }
+        }
+        at = end + 1
+    }
+    std.Option.None
+}
+
+/// Removes this run's scratch directory; a failure only leaves a uniquely named directory behind.
+priv fn drop_scratch(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { e => { let _ = e; false } }
+}
+
+/// Whether `program` (`gzip` or `zstd`) accepts `path` and decodes it byte-for-byte back to
+/// `plain`. Both checks are hard gates: the harness never compares lengths or CRCs when the bytes
+/// themselves can be tested.
+priv fn cli_interop(program: str, path: str, plain: [u8], decoded_path: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !bench.compress.baselines.accepts(program, ["-t", path.clone()]) { return false }
+    let decoded: bench.compress.baselines.Cli = bench.compress.baselines.run_to_file(program, ["-dc", path.clone()], decoded_path)
+    let bytes: Vec<u8> = try { std.sys.Fs.read(decoded_path)? } catch { std.sys.IoError { .. } => return false }
+    decoded.ok && std.bytes.eq(bytes.view_of(), plain)
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+    } {
+        let check: bool = false
+        let update_baseline: bool = false
+        let tolerance: u64 = 3
+        let scanning: bool = true
+        let i: u64 = 0
+        while scanning {
+            match std.sys.Env.arg(i) {
+                std.Option.Some { value } => {
+                    if value == "--check" {
+                        check = true
+                    } else if value == "--update-baseline" {
+                        update_baseline = true
+                    } else if value == "--tolerance" {
+                        check = true
+                        tolerance = match std.sys.Env.arg(i + 1) {
+                            std.Option.Some { value } => std.text.parse_u64(value) ?? 3,
+                            std.Option.None => 3,
+                        }
+                    }
+                },
+                std.Option.None => scanning = false,
+            }
+            i += 1
+        }
+        // A failed check must never become the next run's baseline.
+        if check && update_baseline {
+            std.sys.Stdio.eprintln("compress-bench: --check/--tolerance and --update-baseline cannot be combined")
+            return 2u8
+        }
+        // A host class label, never the machine's private name: results stay comparable inside a
+        // class and the committed baseline carries no internal hostname.
+        let label: str = match std.sys.Env.var("COMPRESS_BENCH_LABEL") {
+            std.Option.Some { value } => value,
+            std.Option.None => "local",
+        }
+        let base_path: str = "bench/compress/results/$label.tsv"
+        let base_bytes: Vec<u8> = try { std.sys.Fs.read(base_path)? } catch { std.sys.IoError { .. } => [] }
+        let base: str = std.text.from_utf8_lossy(base_bytes.view_of())
+
+        let text: Vec<u8> = bench.compress.corpora.text()
+        let bvr: Vec<u8> = bench.compress.corpora.bvr_plain()
+        let binary: Vec<u8> = bench.compress.corpora.binary(1_048_576)
+        let random: Vec<u8> = bench.compress.corpora.random(1_048_576)
+
+        // The committed frame is required: a locally compressed stand-in would be decoded by the same
+        // codec that produced it and reported under the pinned workload's name.
+        let frame: Vec<u8> = match bench.compress.corpora.bvr_frame() {
+            std.Option.Some { value } => value,
+            std.Option.None => {
+                std.sys.Stdio.eprintln("compress-bench: the committed BVR frame is missing (run from the repo root)")
+                return 3u8
+            },
+        }
+        let text_gz: Vec<u8> = std.compress.gzip.compress(text.view_of())
+        let bin_gz: Vec<u8> = std.compress.gzip.compress(binary.view_of())
+        let rnd_gz: Vec<u8> = std.compress.gzip.compress(random.view_of())
+
+        // Round-trip parity first: a mismatch is a hard failure, not a speed result.
+        let ok_text: Vec<u8> = try { std.compress.gzip.decompress(text_gz.view_of(), std.u64.MAX)? } catch { e => { bench.compress.report.error("decode failed; treating output as empty", e); [] } }
+        let ok_bin: Vec<u8> = try { std.compress.gzip.decompress(bin_gz.view_of(), std.u64.MAX)? } catch { e => { bench.compress.report.error("decode failed; treating output as empty", e); [] } }
+        let ok_rnd: Vec<u8> = try { std.compress.gzip.decompress(rnd_gz.view_of(), std.u64.MAX)? } catch { e => { bench.compress.report.error("decode failed; treating output as empty", e); [] } }
+        let ok_bvr: Vec<u8> = try { std.compress.zstd.decompress(frame.view_of(), std.u64.MAX)? } catch { e => { bench.compress.report.error("decode failed; treating output as empty", e); [] } }
+        if !std.bytes.eq(ok_text.view_of(), text.view_of()) || !std.bytes.eq(ok_bin.view_of(), binary.view_of())
+            || !std.bytes.eq(ok_rnd.view_of(), random.view_of()) || !std.bytes.eq(ok_bvr.view_of(), bvr.view_of()) {
+            std.sys.Stdio.eprintln("compress-bench: round-trip parity failed")
+            return 3u8
+        }
+        // The committed frame must decode to the independently pinned plaintext.
+        if ok_bvr.len() != BVR_PLAIN_LEN || std.hash.crc32(ok_bvr.view_of()) != BVR_PLAIN_CRC {
+            std.sys.Stdio.eprintln("compress-bench: the BVR frame does not decode to its pinned length and CRC-32")
+            return 3u8
+        }
+        // The encoder's own output must round-trip, so a fixed or unrelated frame cannot pass.
+        let zstd_coded: Vec<u8> = std.compress.zstd.compress(bvr.view_of())
+        let zstd_round: Vec<u8> = try { std.compress.zstd.decompress(zstd_coded.view_of(), std.u64.MAX)? } catch { e => { bench.compress.report.error("zstd round-trip decode failed", e); [] } }
+        if !std.bytes.eq(zstd_round.view_of(), bvr.view_of()) {
+            std.sys.Stdio.eprintln("compress-bench: zstd encode round-trip parity failed")
+            return 3u8
+        }
+        // The committed brotli fixture and its pinned CRC are required, and must agree, before any
+        // timing.
+        let brotli_br: Vec<u8> = match bench.compress.corpora.read(bench.compress.corpora.BROTLI_TEXT) {
+            std.Option.Some { value } => value,
+            std.Option.None => {
+                std.sys.Stdio.eprintln("compress-bench: the brotli fixture is missing")
+                return 3u8
+            },
+        }
+        let brotli_want: u32 = match bench.compress.corpora.brotli_crc() {
+            std.Option.Some { value } => value,
+            std.Option.None => {
+                std.sys.Stdio.eprintln("compress-bench: the brotli fixture's pinned CRC is missing or malformed")
+                return 3u8
+            },
+        }
+        let brotli_plain: Vec<u8> = try { brotli.decompress(brotli_br.view_of(), std.u64.MAX)? } catch { e => {
+            bench.compress.report.error("brotli fixture failed to decode", e)
+            return 3u8
+        } }
+        if brotli_plain.len() == 0 || std.hash.crc32(brotli_plain.view_of()) != brotli_want {
+            std.sys.Stdio.eprintln("compress-bench: brotli fixture does not decode to its recorded CRC")
+            return 3u8
+        }
+
+        // Write our own artifacts and let the system decoders judge them.
+        let tmp_root: str = match std.sys.Env.var("TMPDIR") {
+            std.Option.Some { value } => value,
+            std.Option.None => "/tmp",
+        }
+        // A fresh scratch directory per run: a stale or concurrent run's files can never stand in for
+        // this run's artifacts.
+        let tmp_name: str = "bench-compress-"
+        tmp_name.push_u64(std.perf.now_ns())
+        let tmp: str = std.path.join(tmp_root, tmp_name)
+        let scratch_ok: bool = true
+        try { std.sys.Fs.create_dir(tmp)? } catch { e => { bench.compress.report.error("scratch directory unavailable", e); return 4u8 } }
+        let fixed_plain: Vec<u8> = std.bytes.of_str("fixed blocks: a small payload skips the dynamic header")
+        let fixed_gz: Vec<u8> = std.compress.gzip.compress(fixed_plain.view_of())
+        let gz_path: str = std.path.join(tmp, "gzip-text.gz")
+        let bin_path: str = std.path.join(tmp, "gzip-binary.gz")
+        let rnd_path: str = std.path.join(tmp, "gzip-random.gz")
+        let fixed_path: str = std.path.join(tmp, "gzip-fixed.gz")
+        let zst_path: str = std.path.join(tmp, "zstd-bvr.zst")
+        let txt_path: str = std.path.join(tmp, "text.raw")
+        try { std.sys.Fs.write(gz_path, text_gz)? } catch { e => { bench.compress.report.error("could not write the gzip text fixture", e); scratch_ok = false } }
+        try { std.sys.Fs.write(bin_path, bin_gz)? } catch { e => { bench.compress.report.error("could not write the gzip binary fixture", e); scratch_ok = false } }
+        try { std.sys.Fs.write(rnd_path, rnd_gz)? } catch { e => { bench.compress.report.error("could not write the gzip random fixture", e); scratch_ok = false } }
+        try { std.sys.Fs.write(fixed_path, fixed_gz)? } catch { e => { bench.compress.report.error("could not write the gzip fixed fixture", e); scratch_ok = false } }
+        try { std.sys.Fs.write(zst_path, zstd_coded)? } catch { e => { bench.compress.report.error("could not write the zstd interop fixture", e); scratch_ok = false } }
+        try { std.sys.Fs.write(txt_path, text)? } catch { e => { bench.compress.report.error("could not write the text corpus to the scratch directory", e); scratch_ok = false } }
+        if !scratch_ok {
+            drop_scratch(tmp)
+            return 4u8
+        }
+        // Stored (random), fixed (small), and dynamic (text) members each decode back to exactly
+        // their source bytes through system gzip; zstd must accept and decode its own frame.
+        let gz_text_ok: bool = cli_interop("gzip", gz_path, text.view_of(), std.path.join(tmp, "gunzip-text.raw"))
+        let gz_bin_ok: bool = cli_interop("gzip", bin_path, binary.view_of(), std.path.join(tmp, "gunzip-binary.raw"))
+        let gz_rnd_ok: bool = cli_interop("gzip", rnd_path, random.view_of(), std.path.join(tmp, "gunzip-random.raw"))
+        let gz_fixed_ok: bool = cli_interop("gzip", fixed_path, fixed_plain.view_of(), std.path.join(tmp, "gunzip-fixed.raw"))
+        let zst_ok: bool = cli_interop("zstd", zst_path, bvr.view_of(), std.path.join(tmp, "unzstd-bvr.raw"))
+        let interop_ok: bool = gz_text_ok && gz_bin_ok && gz_rnd_ok && gz_fixed_ok && zst_ok
+        if !interop_ok {
+            // A hard gate before any timing: nothing is measured, printed or written to a baseline.
+            std.sys.Stdio.eprintln("compress-bench: system interop failed (gzip byte-exact text=$gz_text_ok binary=$gz_bin_ok random=$gz_rnd_ok fixed=$gz_fixed_ok, zstd byte-exact=$zst_ok)")
+            drop_scratch(tmp)
+            return 4u8
+        }
+
+        let rows: Vec<Row> = Vec.with_capacity<Row>(12)
+        // Rows whose timed passes did not reproduce the expected output bytes.
+        let bad_output: Vec<str> = Vec.new()
+
+        let crc_bvr: u32 = std.hash.crc32(ok_bvr.view_of())
+        let crc_zstd: u32 = std.hash.crc32(zstd_coded.view_of())
+        let m = measure(Job.ZstdDecode, frame.view_of(), bvr.len(), crc_bvr)
+        if !m.2 { bad_output.push("zstd.decode.bvr") }
+        rows.push(row("zstd.decode.bvr", bvr.len(), frame.len(), m.0, crc_bvr, m.1))
+
+        let m = measure(Job.ZstdEncode, bvr.view_of(), zstd_coded.len(), crc_zstd)
+        if !m.2 { bad_output.push("zstd.encode.bvr") }
+        rows.push(row("zstd.encode.bvr", bvr.len(), zstd_coded.len(), m.0, crc_zstd, m.1))
+
+        let crc_text: u32 = std.hash.crc32(ok_text.view_of())
+        let crc_text_gz: u32 = std.hash.crc32(text_gz.view_of())
+        let m = measure(Job.GzipDecode, text_gz.view_of(), text.len(), crc_text)
+        if !m.2 { bad_output.push("gzip.decode.text") }
+        rows.push(row("gzip.decode.text", text.len(), text_gz.len(), m.0, crc_text, m.1))
+
+        let m = measure(Job.GzipEncode, text.view_of(), text_gz.len(), crc_text_gz)
+        if !m.2 { bad_output.push("gzip.encode.text") }
+        rows.push(row("gzip.encode.text", text.len(), text_gz.len(), m.0, crc_text_gz, m.1))
+
+        let crc_bin: u32 = std.hash.crc32(bin_gz.view_of())
+        let m = measure(Job.GzipEncode, binary.view_of(), bin_gz.len(), crc_bin)
+        if !m.2 { bad_output.push("gzip.encode.binary") }
+        rows.push(row("gzip.encode.binary", binary.len(), bin_gz.len(), m.0, crc_bin, m.1))
+
+        let crc_rnd: u32 = std.hash.crc32(rnd_gz.view_of())
+        let m = measure(Job.GzipEncode, random.view_of(), rnd_gz.len(), crc_rnd)
+        if !m.2 { bad_output.push("gzip.encode.random") }
+        rows.push(row("gzip.encode.random", random.len(), rnd_gz.len(), m.0, crc_rnd, m.1))
+
+        let m = measure(Job.BrotliDecode, brotli_br.view_of(), brotli_plain.len(), brotli_want)
+        if !m.2 { bad_output.push("brotli.decode.text") }
+        rows.push(row("brotli.decode.text", brotli_plain.len(), brotli_br.len(), m.0, brotli_want, m.1))
+
+        // Checked before anything is printed or written, so a wrong-output timing can never land in
+        // the report or the baseline.
+        if bad_output.len() > 0 {
+            for name in bad_output {
+                std.sys.Stdio.eprintln("compress-bench: $name timed pass produced the wrong bytes (length or CRC-32 mismatch); its timing is invalid")
+            }
+            drop_scratch(tmp)
+            return 3u8
+        }
+
+        // CLI baselines, same corpora, separate from the library rows.
+        let cli_zstd_d = bench.compress.baselines.median_cli("zstd", ["-d", "-c", bench.compress.corpora.BVR_FRAME], std.path.join(tmp, "zstd-d.raw"), 5)
+        let cli_zstd_e = bench.compress.baselines.median_cli("zstd", ["-3", "-c", txt_path.clone()], std.path.join(tmp, "zstd-3.zst"), 5)
+        let cli_gzip_e = bench.compress.baselines.median_cli("gzip", ["-6", "-c", txt_path.clone()], std.path.join(tmp, "gzip-6.gz"), 5)
+        let cli_gzip_d = bench.compress.baselines.median_cli("gzip", ["-dc", gz_path.clone()], std.path.join(tmp, "gzip-d.raw"), 5)
+
+        let out: str = "compress-bench label $label\n"
+        out.push("row\tplain\tcoded\tns\tMB/s\tcrc32\tinsts\n")
+        for r in rows { out.push(line(r)) }
+        out.push("\n")
+        for r in rows { out.push(show(r)) }
+        // Different timing boundary: never divide these by the library rows above.
+        out.push("\ncli baselines (whole process: launch + file read + file write; not comparable to the in-memory library rows above)\n")
+        let cli_rows: [str; 4] = ["zstd -d bvr", "zstd -3 text", "gzip -6 text", "gzip -dc text"]
+        let cli_data: [bench.compress.baselines.Cli; 4] = [cli_zstd_d, cli_zstd_e, cli_gzip_e, cli_gzip_d]
+        let cli_plain: [u64; 4] = [bvr.len(), text.len(), text.len(), text.len()]
+        for i in 0..4 {
+            let c: bench.compress.baselines.Cli = cli_data[i]
+            out.push(cli_rows[i])
+            let pad: u64 = if cli_rows[i].len < 24 { 24 - cli_rows[i].len } else { 1 }
+            for _ in 0..pad { out.push(" ") }
+            out.push_u64(mbps(cli_plain[i], c.ns))
+            out.push(" MB/s  ")
+            out.push_u64(c.ns / 1_000_000)
+            out.push(".")
+            let frac: u64 = (c.ns / 1000) % 1000
+            if frac < 100 { out.push("0") }
+            if frac < 10 { out.push("0") }
+            out.push_u64(frac)
+            out.push(" ms  coded ")
+            out.push_u64(c.out_bytes)
+            if c.out_bytes > 0 {
+                let x: u64 = cli_plain[i] * 100 / c.out_bytes
+                out.push("  ratio ")
+                out.push_u64(x / 100)
+                out.push(".")
+                if x % 100 < 10 { out.push("0") }
+                out.push_u64(x % 100)
+                out.push(":1")
+            }
+            out.push(if c.ok { "\n" } else { " (failed)\n" })
+        }
+        drop_scratch(tmp)
+        let rss: u64 = std.perf.peak_rss_bytes() ?? 0
+        out.push("peak rss ")
+        out.push_u64(rss / 1_048_576)
+        out.push(" MiB\n")
+
+        // Only an explicit --update-baseline writes the committed baseline: --check must never
+        // overwrite the rows it is gating against, or a regression could hide by rewriting them.
+        if update_baseline {
+            let have_results: bool = try { std.sys.Fs.exists("bench/compress/results")? } catch { e => { let _ = e; false } }
+            if !have_results {
+                try { std.sys.Fs.create_dir("bench/compress/results")? } catch { e => bench.compress.report.error("results directory unavailable", e) }
+            }
+            try { std.sys.Fs.write(base_path, std.bytes.of_str(out))? } catch { e => {
+                bench.compress.report.error("could not write the baseline TSV", e)
+            } }
+        }
+
+        let failures: u64 = 0
+        if check {
+            if base.len == 0 {
+                std.sys.Stdio.eprintln("compress-bench: no baseline for this label; run --update-baseline first")
+                failures += 1
+            } else {
+                for r in rows {
+                    match baseline(base, r.name) {
+                        std.Option.Some { value } => {
+                            let (b_ns, b_coded, b_crc, b_insts) = value
+                            let slow: bool = if b_insts > 0 && r.insts > 0 {
+                                r.insts > b_insts * 103 / 100
+                            } else {
+                                b_ns > 0 && r.ns > b_ns * (100 + tolerance) / 100
+                            }
+                            if slow {
+                                let msg: str = "compress-bench: "
+                                msg.push(r.name)
+                                msg.push(" slowed past tolerance (")
+                                msg.push_u64(r.ns)
+                                msg.push(" ns vs ")
+                                msg.push_u64(b_ns)
+                                msg.push(" ns, ")
+                                msg.push_u64(r.insts)
+                                msg.push(" vs ")
+                                msg.push_u64(b_insts)
+                                msg.push(" insts)")
+                                std.sys.Stdio.eprintln(msg)
+                                failures += 1
+                            }
+                            if b_coded > 0 && r.coded > b_coded * 101 / 100 {
+                                let msg: str = "compress-bench: "
+                                msg.push(r.name)
+                                msg.push(" coded size grew past 1% (")
+                                msg.push_u64(r.coded)
+                                msg.push(" vs ")
+                                msg.push_u64(b_coded)
+                                msg.push(")")
+                                std.sys.Stdio.eprintln(msg)
+                                failures += 1
+                            }
+                            if b_crc != r.crc.to_u64() {
+                                let msg: str = "compress-bench: "
+                                msg.push(r.name)
+                                msg.push(" crc changed (")
+                                msg.push_u64(b_crc)
+                                msg.push(" -> ")
+                                msg.push_u64(r.crc.to_u64())
+                                msg.push(")")
+                                std.sys.Stdio.eprintln(msg)
+                                failures += 1
+                            }
+                        },
+                        std.Option.None => {
+                            let msg: str = "compress-bench: "
+                            msg.push(r.name)
+                            msg.push(" has no baseline row")
+                            std.sys.Stdio.eprintln(msg)
+                            failures += 1
+                        },
+                    }
+                }
+                if failures == 0 { out.push("check: ok\n") } else { out.push("check: failures "); out.push_u64(failures); out.push("\n") }
+            }
+        }
+        let ob: Vec<u8> = std.bytes.of_str(out)
+        try { std.sys.Stdio.write_out(ob.view_of())? } catch { e => bench.compress.report.error("could not write the report to stdout", e) }
+        if failures > 0 { 1u8 } else { 0u8 }
+    }
+}

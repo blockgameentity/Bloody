@@ -1,0 +1,480 @@
+/// Tests for `std.sys.Unix` through `std.sys.Unix.Live`: a listen/connect/accept round trip with bytes
+/// over `std.sys.Net`, `WouldBlock` on non-blocking reads and accepts, peer identity, errors
+/// carrying their path, and `ENOSYS` off Linux and macOS. Sockets live under `/tmp`, not the
+/// host temp dir, so their paths stay inside `std.os.UNIX_PATH_MAX` on every runner.
+namespace std.sys.unix_tests;
+
+@target(os: "linux", os: "macos")
+priv shareable extern service SysUnixTestUmaskSys {
+    fn fork_child() -> i32 fails { std.os.Errno } = "fork";
+    fn umask(mask: u32) -> u32 = "umask";
+}
+
+test "std.sys.Unix.Live round-trips bytes, reports WouldBlock and peer identity, and cleans up" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let root: str = std.os.temp_dir("/tmp", "b2_sys_unix")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 4)?
+        defer { std.sys.Net.close(move listener) ?? () }
+
+        std.sys.Net.set_nonblocking(listener, true)?
+        let idle: Option<std.sys.IoKind> = try {
+            let stray: std.os.Fd = std.sys.Unix.accept(listener)?
+            std.sys.Net.close(move stray)?
+            .None
+        } catch {
+            e => .Some(e.kind),
+        }
+        assert idle == .Some(std.sys.IoKind.WouldBlock)
+        std.sys.Net.set_nonblocking(listener, false)?
+
+        let client: std.os.Fd = std.sys.Unix.connect(path)?
+        defer { std.sys.Net.close(move client) ?? () }
+        let server: std.os.Fd = std.sys.Unix.accept(listener)?
+        defer { std.sys.Net.close(move server) ?? () }
+
+        std.sys.Net.set_nonblocking(server, true)?
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+        let empty: Option<std.sys.IoKind> = try {
+            let _ = std.sys.Net.recv(server, mut rx)?
+            .None
+        } catch {
+            e => .Some(e.kind),
+        }
+        assert empty == .Some(std.sys.IoKind.WouldBlock)
+        assert rx.len() == 0
+
+        std.sys.Net.send(client, b"ping")?
+        std.sys.Net.set_nonblocking(server, false)?
+        let n: u64 = std.sys.Net.recv(server, mut rx)?
+        assert n == 4 && rx.view_of().eq(b"ping")
+
+        let cp: std.os.UnixPeer = std.sys.Unix.peer(client)?
+        let sp: std.os.UnixPeer = std.sys.Unix.peer(server)?
+        assert cp == sp
+        let me: Option<i32> = if std.os.linux() { .Some(std.os.current_pid().to_i32()) } else { .None }
+        assert cp.pid == me
+
+        let unconnected: Option<std.sys.IoKind> = try {
+            let _ = std.sys.Unix.peer(listener)?
+            .None
+        } catch {
+            e => .Some(e.kind),
+        }
+        assert unconnected == .Some(std.sys.IoKind.Other { code: std.os.ENOTCONN })
+    }
+}
+
+test "std.sys.Unix.Live accepts queued bytes after the client closes" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let root = std.os.temp_dir("/tmp", "b2_sys_unix")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path = std.path.join(root, "sock")
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        {
+            let client = std.sys.Unix.connect(path)?
+            defer std.sys.Net.close_quiet(move client)
+            std.sys.Net.send(client, b"hello")?
+        }
+
+        let server = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        if std.os.target() is .MacOs {
+            assert std.os.get_option(server, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE)? != 0
+        }
+        let rx = std.bytes.Bytes.with_capacity(5)
+        while std.sys.Net.recv_upto(server, mut rx, 2)? != 0 {}
+        assert rx.view_of().eq(b"hello")
+    }
+}
+
+/// Accepts `times` connections on `listener` and closes each.
+priv fn unix_t_accept(listener: std.os.Fd, times: u64) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    for _ in 0..times {
+        let fd: std.os.Fd = std.sys.Unix.accept(listener)?
+        std.sys.Net.close(move fd)?
+    }
+}
+
+/// Connects to `path` `times` times and closes each connection.
+priv fn unix_t_connect(path: str, times: u64) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    for _ in 0..times {
+        let fd: std.os.Fd = std.sys.Unix.connect(path)?
+        std.sys.Net.close(move fd)?
+    }
+}
+
+/// Every slot of the pool, and the owner's thread, waits in `accept` or in `connect`. The task that
+/// ends the waits is queued last, so it starts only if a waiting call gives its slot away.
+@timeout(ms: 10000)
+test "std.sys.Unix.Live: a task waiting in accept or connect lets a queued task start" {
+    if !(std.os.target() is .Linux | .MacOs) || std.rt.fibers_active() { return }
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let waiting: u64 = std.rt.pool_width()
+        // The waiting threads and the one that ends the waits must all be able to exist.
+        if waiting < 2 || std.tasks.Tasks.carrier_limit() < waiting + 2 { return }
+        let root: str = std.os.temp_dir("/tmp", "b2_sys_unix")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, waiting.to_i32() + 1)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        scope {
+            let accepts = Vec.new_linear<std.tasks.Task<(), std.sys.IoError>>()
+            for _ in 0..waiting { accepts.push_linear(fork { unix_t_accept(listener, 1)? }) }
+            let connects = fork { unix_t_connect(path, waiting + 1)? }
+            let mine = try unix_t_accept(listener, 1)
+            assert mine is .Ok(_)
+            assert connects.join() is .Ok(_)
+            accepts.drain_with(|move t| { assert t.join() is .Ok(_) })
+        }
+        // Linux makes a connection wait while the backlog is full, macOS refuses it.
+        if !(std.os.target() is .Linux) { return }
+        let full_path: str = std.path.join(root, "full")
+        let full: std.os.Fd = std.sys.Unix.listen(full_path, 1)?
+        defer { std.sys.Net.close(move full) ?? () }
+        unix_t_connect(full_path, 2)?
+        scope {
+            let connects = Vec.new_linear<std.tasks.Task<(), std.sys.IoError>>()
+            for _ in 0..waiting { connects.push_linear(fork { unix_t_connect(full_path, 1)? }) }
+            let accepts = fork { unix_t_accept(full, waiting + 3)? }
+            let mine = try unix_t_connect(full_path, 1)
+            assert mine is .Ok(_)
+            assert accepts.join() is .Ok(_)
+            connects.drain_with(|move t| { assert t.join() is .Ok(_) })
+        }
+    }
+}
+
+/// A call that waits when its peer does nothing.
+@derive(Copy)
+priv enum UnixWaitCall { Accept, Connect }
+
+/// The `errno` that `accept` on `listener`, or `connect` to `path`, fails with; `0` for none.
+priv fn unix_t_wait(call: UnixWaitCall, listener: std.os.Fd, path: str) -> i32 needs { std.sys.Unix, std.sys.Net } {
+    try {
+        match call {
+            .Accept => unix_t_accept(listener, 1)?,
+            .Connect => unix_t_connect(path, 1)?,
+        }
+        0
+    } catch { std.sys.IoError { kind, .. } => match kind { .Other { code } => code, _ => -1 } }
+}
+
+/// Whether [[unix_t_wait]] ends with `ECANCELED` when a 50 ms timeout runs out.
+priv fn unix_t_wait_ends(call: UnixWaitCall, listener: std.os.Fd, path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.tasks.Tasks } {
+    let code: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(-1)
+    let late: bool = try {
+        with_timeout(std.time.millis(50)) { code.store(unix_t_wait(call, listener, path), .Release) }
+        false
+    } catch { std.tasks.Timeout {} => true }
+    std.sync.Atomic.into_inner<i32>(move code) == std.os.ECANCELED && late
+}
+
+@timeout(ms: 5000)
+test "std.sys.Unix.Live: a timeout ends accept and connect, and the listener works afterwards" {
+    if !(std.os.target() is .Linux | .MacOs) || std.rt.fibers_active() { return }
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let root: str = std.os.temp_dir("/tmp", "b2_sys_unix")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        assert unix_t_wait_ends(.Accept, listener, path)
+        let first: std.os.Fd = std.sys.Unix.connect(path)?
+        defer std.sys.Net.close_quiet(move first)
+        // Linux makes a connection wait while the backlog is full, macOS refuses it.
+        if std.os.target() is .Linux { assert unix_t_wait_ends(.Connect, listener, path) }
+        unix_t_accept(listener, 1)?
+        // A socket with a peer does not listen, and is not waited for.
+        assert (scope { unix_t_wait(.Accept, first, path) }) != 0
+    }
+}
+
+/// Accepts on `listener` until that fails, and counts itself in `ended` when the failure is `ECANCELED`.
+priv fn unix_t_accept_all(listener: std.os.Fd, ended: std.sync.Atomic<u64>) needs { std.sys.Unix, std.sys.Net } {
+    loop {
+        let code: i32 = unix_t_wait(.Accept, listener, "")
+        if code == std.os.ECANCELED { let _ = ended.fetch_add(1, .AcqRel) }
+        if code != 0 { break }
+    }
+}
+
+@timeout(ms: 5000)
+test "std.sys.Unix.Live: a cancel ends every task accepting on one listener after they raced for connections" {
+    if !(std.os.target() is .Linux | .MacOs) || std.rt.fibers_active() { return }
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let root: str = std.os.temp_dir("/tmp", "b2_sys_unix")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 64)?
+        defer std.sys.Net.close_quiet(move listener)
+        let ended: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        scope {
+            let takers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..8 { takers.push_linear(fork { unix_t_accept_all(listener, ended) }) }
+            for _ in 0..50 { assert (try unix_t_connect(path, 1)) is .Ok(_) }
+            std.tasks.scope_token().cancel()
+            takers.drain_with { move t => let _ = t.join() }
+        }
+        assert std.sync.Atomic.into_inner<u64>(move ended) == 8
+    }
+}
+
+test "std.sys.Unix.Live failures carry the path they named" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs } {
+        let root: str = std.os.temp_dir("/tmp", "b2_sys_unix_err")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let missing: str = std.path.join(root, "missing")
+        let path: str = std.path.join(root, "sock")
+        let dial: Option<std.sys.IoError> = try {
+            let fd: std.os.Fd = std.sys.Unix.connect(missing)?
+            std.sys.Net.close(move fd)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        assert dial == .Some(std.sys.io(std.sys.IoKind.NotFound, missing))
+
+        let empty: Option<std.sys.IoError> = try {
+            let fd: std.os.Fd = std.sys.Unix.listen("", 1)?
+            std.sys.Net.close(move fd)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        assert empty == .Some(std.sys.io(std.sys.IoKind.Invalid, ""))
+
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 1)?
+        let taken: Option<std.sys.IoError> = try {
+            let fd: std.os.Fd = std.sys.Unix.listen(path, 1)?
+            std.sys.Net.close(move fd)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        std.sys.Net.close(move listener)?
+        assert taken == .Some(std.sys.io_of(std.os.EADDRINUSE, path))
+
+        // Closing a listener leaves its path; removing it frees the name for the next listener.
+        assert std.sys.Fs.exists(path)?
+        std.sys.Fs.remove(path)?
+        assert !std.sys.Fs.exists(path)?
+        let again: std.os.Fd = std.sys.Unix.listen(path, 1)?
+        std.sys.Net.close(move again)?
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "std.sys.Unix.Live pair and pair_nonblocking round-trip, report WouldBlock and peer identity" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let (na, nb): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move na)
+        defer std.sys.Net.close_quiet(move nb)
+
+        let rx_na: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+        let empty_a: Option<std.sys.IoKind> = try {
+            let _ = std.sys.Net.recv(na, mut rx_na)?
+            .None
+        } catch {
+            e => .Some(e.kind),
+        }
+        assert empty_a == .Some(std.sys.IoKind.WouldBlock)
+
+        let rx_nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+        let empty_b: Option<std.sys.IoKind> = try {
+            let _ = std.sys.Net.recv(nb, mut rx_nb)?
+            .None
+        } catch {
+            e => .Some(e.kind),
+        }
+        assert empty_b == .Some(std.sys.IoKind.WouldBlock)
+
+        std.sys.Net.send(na, b"ping")?
+        assert std.sys.Net.recv(nb, mut rx_nb)? == 4 && rx_nb.view_of().eq(b"ping")
+        std.sys.Net.send(nb, b"pong")?
+        assert std.sys.Net.recv(na, mut rx_na)? == 4 && rx_na.view_of().eq(b"pong")
+
+        let pa: std.os.UnixPeer = std.sys.Unix.peer(na)?
+        let pb: std.os.UnixPeer = std.sys.Unix.peer(nb)?
+        assert std.os.current_euid() == .Some(pa.uid) && std.os.current_egid() == .Some(pa.gid)
+        assert std.os.current_euid() == .Some(pb.uid) && std.os.current_egid() == .Some(pb.gid)
+        let me: Option<i32> = if std.os.linux() { .Some(std.os.current_pid().to_i32()) } else { .None }
+        assert pa.pid == me && pb.pid == me
+
+        let (ba, bb): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move ba)
+        defer std.sys.Net.close_quiet(move bb)
+        let rx_bb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+        let rx_ba: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+        std.sys.Net.send(ba, b"hello")?
+        assert std.sys.Net.recv(bb, mut rx_bb)? == 5 && rx_bb.view_of().eq(b"hello")
+        std.sys.Net.send(bb, b"world")?
+        assert std.sys.Net.recv(ba, mut rx_ba)? == 5 && rx_ba.view_of().eq(b"world")
+    }
+}
+
+priv fn sys_count_stage_dirs(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    let hits: u64 = 0u64
+    for e in entries {
+        if e.name.len >= 3u64 && e.name.byte(0) == '.' && e.name.byte(1) == 'b' && e.name.byte(2) == 's' {
+            hits = hits + 1u64
+        }
+    }
+    hits
+}
+
+priv fn sys_wait_child(pid: i32) -> std.sys.SpawnStatus needs { std.sys.ProcSys } fails { std.os.Errno } {
+    loop {
+        let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 }
+        let got: std.os.Attempt<std.sys.SpawnStatus> = try {
+            let _ = std.sys.ProcSys.wait(pid, mut st, 0)?
+            .Done(st)
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        if std.os.settle(got)? is .Some(v) { break v }
+    }
+}
+
+priv fn child_check_sys_modes(root: str) -> i32 needs { std.sys.Unix, std.sys.Net, std.sys.Fs, SysUnixTestUmaskSys } {
+    try {
+        // Under permissive umask 0000, 0600 lands at exact 0600 and round-trips bytes.
+        let _ = SysUnixTestUmaskSys.umask(0o000u32)
+        let path_600: str = std.path.join(root, "sock600")
+        let l600: std.os.Fd = std.sys.Unix.listen_with_mode(path_600, 8, 0o600u32)?
+        defer { std.sys.Net.close(move l600) ?? () }
+        if (std.sys.Fs.lstat(path_600)?.mode & 0o7777u16) != 0o600u16 { return 11i32 }
+
+        let c600: std.os.Fd = std.sys.Unix.connect(path_600)?
+        defer std.sys.Net.close_quiet(move c600)
+        let s600: std.os.Fd = std.sys.Unix.accept(l600)?
+        defer std.sys.Net.close_quiet(move s600)
+        std.sys.Net.send(c600, b"hello")?
+        let rx600: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+        if std.sys.Net.recv(s600, mut rx600)? != 5 || !rx600.view_of().eq(b"hello") { return 12i32 }
+
+        // Existing socket fails EADDRINUSE carrying path, keeps 0600 mode, leaves zero staging dirs.
+        let taken: Option<std.sys.IoError> = try {
+            let fd: std.os.Fd = std.sys.Unix.listen_with_mode(path_600, 4, 0o660u32)?
+            std.sys.Net.close(move fd)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if taken != .Some(std.sys.io_of(std.os.EADDRINUSE, path_600)) { return 13i32 }
+        if (std.sys.Fs.lstat(path_600)?.mode & 0o7777u16) != 0o600u16 { return 14i32 }
+        if sys_count_stage_dirs(root)? != 0u64 { return 15i32 }
+
+        // Under restrictive umask 0022 and 0077, 0660 and 0640 land at exact modes and round-trip.
+        let _ = SysUnixTestUmaskSys.umask(0o022u32)
+        let path_660: str = std.path.join(root, "sock660")
+        let l660: std.os.Fd = std.sys.Unix.listen_with_mode(path_660, 8, 0o660u32)?
+        defer { std.sys.Net.close(move l660) ?? () }
+        if (std.sys.Fs.lstat(path_660)?.mode & 0o7777u16) != 0o660u16 { return 16i32 }
+
+        let c660: std.os.Fd = std.sys.Unix.connect(path_660)?
+        defer std.sys.Net.close_quiet(move c660)
+        let s660: std.os.Fd = std.sys.Unix.accept(l660)?
+        defer std.sys.Net.close_quiet(move s660)
+        std.sys.Net.send(c660, b"group")?
+        let rx660: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+        if std.sys.Net.recv(s660, mut rx660)? != 5 || !rx660.view_of().eq(b"group") { return 17i32 }
+
+        let _ = SysUnixTestUmaskSys.umask(0o077u32)
+        let path_640: str = std.path.join(root, "sock640")
+        let l640: std.os.Fd = std.sys.Unix.listen_with_mode(path_640, 4, 0o640u32)?
+        defer { std.sys.Net.close(move l640) ?? () }
+        if (std.sys.Fs.lstat(path_640)?.mode & 0o7777u16) != 0o640u16 { return 18i32 }
+
+        let empty: Option<std.sys.IoError> = try {
+            let fd: std.os.Fd = std.sys.Unix.listen_with_mode("", 1, 0o600u32)?
+            std.sys.Net.close(move fd)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if empty != .Some(std.sys.io(std.sys.IoKind.Invalid, "")) { return 19i32 }
+
+        std.sys.Fs.remove(path_600)?
+        std.sys.Fs.remove(path_660)?
+        std.sys.Fs.remove(path_640)?
+        if std.sys.Fs.exists(path_600)? || std.sys.Fs.exists(path_660)? || std.sys.Fs.exists(path_640)? {
+            return 20i32
+        }
+        if sys_count_stage_dirs(root)? != 0u64 { return 21i32 }
+        0i32
+    } catch {
+        std.sys.IoError { .. } => 98i32,
+    }
+}
+
+test "std.sys.Unix.Live listen_with_mode sets exact modes in isolated child, round-trips bytes, carries path on failure, and leaves zero staging dirs" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.ProcSys, SysUnixTestUmaskSys } {
+        let root: str = std.os.temp_dir("/tmp", "b2_sys_unix_mode")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+
+        let pid: i32 = SysUnixTestUmaskSys.fork_child()?
+        if pid == 0i32 {
+            let code: i32 = child_check_sys_modes(root)
+            std.sys.ProcSys._exit(code)
+        }
+        let st: std.sys.SpawnStatus = sys_wait_child(pid)?
+        assert std.sys.wait_exit(st.value) == std.sys.Exit.Code { code: 0u8 }
+        assert sys_count_stage_dirs(root)? == 0u64
+    }
+}
+
+/// The `IoKind` an unsupported-target op failed with, closing any descriptor it returned.
+priv fn unsupported_kind(op: u8) -> Option<std.sys.IoKind> needs { std.sys.Unix, std.sys.Net } {
+    try {
+        if op == 0 {
+            let fd: std.os.Fd = std.sys.Unix.listen("/tmp/b2-unsupported", 1)?
+            std.sys.Net.close(move fd)?
+        } else if op == 1 {
+            let fd: std.os.Fd = std.sys.Unix.connect("/tmp/b2-unsupported")?
+            std.sys.Net.close(move fd)?
+        } else if op == 4 {
+            let (a, b): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair()?
+            std.sys.Net.close_quiet(move a)
+            std.sys.Net.close_quiet(move b)
+        } else if op == 5 {
+            let (a, b): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair_nonblocking()?
+            std.sys.Net.close_quiet(move a)
+            std.sys.Net.close_quiet(move b)
+        } else if op == 6 {
+            let fd: std.os.Fd = std.sys.Unix.listen_with_mode("/tmp/b2-unsupported", 1, 0o600u32)?
+            std.sys.Net.close(move fd)?
+        } else {
+            // A placeholder that is never a live descriptor: the op refuses before using it.
+            let placeholder: std.os.Fd = std.os.from_raw(-1)
+            defer { let _ = std.os.into_raw(move placeholder) }
+            if op == 2 {
+                let fd: std.os.Fd = std.sys.Unix.accept(placeholder)?
+                std.sys.Net.close(move fd)?
+            } else {
+                let _ = std.sys.Unix.peer(placeholder)?
+            }
+        }
+        .None
+    } catch {
+        e => .Some(e.kind),
+    }
+}
+
+test "std.sys.Unix.Live fails ENOSYS off Linux and macOS" {
+    if std.os.target() is .Linux | .MacOs { return }
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        for op in 0..7u8 {
+            assert unsupported_kind(op) == .Some(std.sys.IoKind.Other { code: std.os.ENOSYS })
+        }
+    }
+}

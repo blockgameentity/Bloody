@@ -1,0 +1,912 @@
+/// Template fill rendering and surface-expression outer-context propagation helpers for
+/// `find --replace`.
+namespace blood.find;
+
+/// The byte span and shorthand-interpolation flag one fill call needs.
+@derive(Copy)
+priv struct FillRange { priv lo: u64, priv hi: u64, priv shorthand: bool }
+
+/// One Pass 2 separator candidate: hole index, raw capture, whether only a line continuation
+/// requested it, whether the site permits a statement separator, and raw/comment metadata for rechecks.
+priv struct HoleSepCand {
+    priv j: u64
+    priv raw: str
+    priv nl_only: bool
+    priv allow_sep: bool
+    priv right_same_line: bool
+    priv raw_ends_comment: bool
+}
+
+/// One template Pass 1 result: literal chunks, hole specs, and template-to-literal offset maps.
+priv struct FillBuild {
+    priv lits: Vec<str>
+    priv holes: Vec<HoleSpec>
+    priv chunk_tpl_lo: Vec<u64>
+    priv chunk_tpl_hi: Vec<u64>
+    priv chunk_lit: Vec<u64>
+    priv chunk_base: Vec<u64>
+}
+
+/// Pass 1 (forward): expand `Break` slots and split `tpl.text` on `Hole` slots into literal chunks
+/// `lits[0..=k]`. Strictly contained overlapping slots (`s.lo < at && s.hi <= at`) are skipped.
+/// Returns `.None` when any slot span is inverted (`s.lo > s.hi`), out of bounds, not on a UTF-8
+/// boundary, or crosses an earlier slot.
+priv fn fill_build(body: str, tpl: Template, lo: u64, eol: str) -> Option<FillBuild> {
+    let lits: Vec<str> = []
+    let holes: Vec<HoleSpec> = []
+    let chunk_tpl_lo: Vec<u64> = []
+    let chunk_tpl_hi: Vec<u64> = []
+    let chunk_lit: Vec<u64> = []
+    let chunk_base: Vec<u64> = []
+    let cur = ""
+    let break_sep: Option<str> = .None
+    let at: u64 = 0
+    for s in tpl.slots {
+        if s.lo > s.hi || s.hi > tpl.text.len || at > tpl.text.len
+            || !std.text.is_char_boundary(tpl.text, at)
+            || !std.text.is_char_boundary(tpl.text, s.lo)
+            || !std.text.is_char_boundary(tpl.text, s.hi)
+            || (s.lo < at && s.hi > at) {
+            return .None
+        }
+        if s.lo < at { continue }
+        chunk_tpl_lo.push(at)
+        chunk_tpl_hi.push(s.lo)
+        chunk_lit.push(lits.len())
+        chunk_base.push(cur.len)
+        cur.push(tpl.text[at..s.lo])
+        at = s.hi
+        match s.fill {
+            .Break => {
+                if break_sep is .Some(cached) {
+                    cur.push(cached)
+                } else {
+                    let computed = separator(body, lo, eol)
+                    cur.push(computed)
+                    break_sep = .Some(move computed)
+                }
+            }
+            .Hole { name, slot: hole_slot, bare_arg, root, gt_lo, gt_hi, lhs_lo, lhs_hi, gt_wrapped, gt_no_struct, gt_ctor_may_true } => {
+                lits.push(cur)
+                cur = ""
+                holes.push(HoleSpec { name: name.clone(), slot: hole_slot, bare_arg, root, gt_lo, gt_hi, lhs_lo, lhs_hi, gt_wrapped, gt_no_struct, gt_ctor_may_true })
+            }
+        }
+    }
+    chunk_tpl_lo.push(at)
+    chunk_tpl_hi.push(tpl.text.len)
+    chunk_lit.push(lits.len())
+    chunk_base.push(cur.len)
+    cur.push(tpl.text[at..tpl.text.len])
+    lits.push(cur)
+    .Some(FillBuild { lits, holes, chunk_tpl_lo, chunk_tpl_hi, chunk_lit, chunk_base })
+}
+
+fn fill(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, tpl: Template, lo: u64, hi: u64, slot: OuterSlot, eol: str) -> Option<str> {
+    let interp = InterpIndex {}
+    let no_exprs: Vec<std.meta.ExprNode> = []
+    fill_with(body, spans, hit, tpl, FillRange { lo: lo, hi: hi, shorthand: false }, slot, eol, no_exprs, mut interp)
+}
+
+priv fn fill_with(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, tpl: Template, range: FillRange, slot: OuterSlot, eol: str, exprs: Vec<std.meta.ExprNode>, mut interp: InterpIndex) -> Option<str> {
+    let lo = range.lo
+    let hi = range.hi
+    let is_shorthand = range.shorthand
+    let is_crlf = eol == "\r\n"
+    let .Some(FillBuild { lits, holes, chunk_tpl_lo, chunk_tpl_hi, chunk_lit, chunk_base }) = fill_build(body, tpl, lo, eol) else {
+        interp.stmt_head_refused = true
+        return .None
+    }
+    let body_after: view str = if is_shorthand || hi >= body.len || !std.text.is_char_boundary(body, hi) { "" } else { body[hi..body.len] }
+    let body_after_is = !is_shorthand && starts_with_word_at(body_after, 0u64, body_after.len, "is")
+    let k = holes.len()
+    let body_after_has_gt = k > 0u64 && !is_shorthand && interp_has_gt_from(mut interp, body, hi)
+    fill_map_gt_offsets(mut holes, chunk_tpl_lo, chunk_tpl_hi, chunk_lit, chunk_base)
+
+    // Pass 2 (right-to-left): render each hole against a bounded peek at the already-rendered
+    // right chunks so adjacent holes (`[$x\n$y]`, `h($x\n$y)`) inspect the real
+    // next token and line breaks without prepending a growing suffix. Rendered holes are
+    // paste-safe before any separator probe, and candidate holes are recorded for one composed
+    // query per iteration after rendering.
+    let rendered: Vec<str> = Vec.filled(k, "")
+    let add_nl: Vec<bool> = Vec.filled(k, false)
+    let sep_cands: Vec<HoleSepCand> = []
+    let rem = k
+    let has_gt_after = lits[k].contains(">")
+    let tpl_skel = ""
+    let skel_lit_ends: Vec<u64> = []
+    let skel_ready = false
+    while rem > 0u64 {
+        let j = rem - 1u64
+        rem = j
+        let h = holes[j]
+        let eff_slot = if h.root { free_outer_slot() } else { h.slot }
+        let (right, right_full) = peek_right_window(lits, rendered, add_nl, j, eol)
+        let right_tail: view str = if right_full { body_after } else { "" }
+        let can_cont = !h.root && token_can_continue_greedy(right, 0u64)
+        let strip: Option<(u64, u64)> = if is_shorthand { .Some((lo, hi)) } else { .None }
+        let identity: Option<(u64, u64)> = if h.root { .Some((lo, hi)) } else { .None }
+        let cap_opt = capture_hole(body, spans, exprs, hit, h.name, CaptureCtx { slot: eff_slot, bare_arg: h.bare_arg, can_continue_greedy: can_cont, eol: eol.clone(), strip_dollar: strip, identity_span: identity })
+        match cap_opt {
+            .Some(CapturedHole { prefix, code: raw }) => {
+                let has_prefix = prefix != ""
+                let prev_b: u8 = if has_prefix || h.root || lits[j].len == 0u64 { 0u8 } else { lits[j].byte(lits[j].len - 1u64) }
+                let p_no_struct = !is_shorthand && (eff_slot.ctor is CtorMode.AlwaysFalse) && !body_after_is
+                // A following nl-only hole drops its provisional parentheses back to `; raw` only
+                // when this capture ends with a consumer word; otherwise probe the rendered right.
+                let cand_right_idx = if sep_cands.len() > 0u64 { sep_cands.len() - 1u64 } else { 0u64 }
+                let use_cand_right = sep_cands.len() > 0u64
+                    && sep_cands[cand_right_idx].j == j + 1u64
+                    && sep_cands[cand_right_idx].nl_only
+                    && sep_cands[cand_right_idx].raw.len > 0u64
+                    && ends_with_consumer_word(raw)
+                    && skip_trivia_fwd(lits[j + 1u64], 0u64, lits[j + 1u64].len) == lits[j + 1u64].len
+                let cand_right = if use_cand_right {
+                    let cr: view str = sep_cands[cand_right_idx].raw[0u64..sep_cands[cand_right_idx].raw.len]
+                    "${lits[j + 1u64]}${cr}"
+                } else { "" }
+                let paste_probe_right: view str = if use_cand_right { cand_right } else { right }
+                let paste_full = !h.root && !right_full && {
+                    let rt_i = skip_trivia_fwd(paste_probe_right, 0u64, paste_probe_right.len)
+                    rt_i < paste_probe_right.len && ((p_no_struct && raw.contains("is") && paste_probe_right.byte(rt_i) == '{')
+                        || starts_with_word_at(paste_probe_right, rt_i, paste_probe_right.len, "catch"))
+                }
+                let wrap_paste = if paste_full {
+                    let paste_right = join_right_tail(lits, rendered, add_nl, j, eol)
+                    !h.root && needs_paste_parens_lr(prev_b, paste_right, 0u64, body_after, raw, p_no_struct)
+                } else {
+                    !h.root && needs_paste_parens_lr(prev_b, paste_probe_right, 0u64, right_tail, raw, p_no_struct)
+                }
+                let nl_cont_head = !h.root && !wrap_paste && !has_prefix
+                    && starts_line_continuation_for(raw, eff_slot.gates.no_tight_minus_head)
+                let prev_nl = false
+                if nl_cont_head {
+                    if !skel_ready {
+                        for i in 0..k {
+                            tpl_skel.push(lits[i])
+                            skel_lit_ends.push(tpl_skel.len)
+                            tpl_skel.push(" 0 ")
+                        }
+                        tpl_skel.push(lits[k])
+                        skel_lit_ends.push(tpl_skel.len)
+                        skel_ready = true
+                    }
+                    prev_nl = newline_after_prev_expr_scoped(tpl_skel, skel_lit_ends[j])
+                }
+                let wrap_nl_cont = nl_cont_head && prev_nl
+                let wrap_lt = !h.root && !wrap_paste
+                    && (has_gt_after || body_after_has_gt)
+                    && has_exposed_unclosed_lt(raw)
+                    && lt_in_code_captures_suffix(raw, if right_full { right } else { join_right_tail(lits, rendered, add_nl, j, eol) }, body_after)
+                let wrap_is_brace = !h.root && !wrap_paste && !wrap_lt
+                    && brace_end_before_is(raw, right, right_tail, eff_slot.gates.no_struct)
+                let raw_ends_comment = ends_with_line_comment(raw)
+                let wrap_other = wrap_paste || wrap_lt || wrap_is_brace
+                let is_raw_lparen = first_non_trivia_is_lparen(raw)
+                let allow_sep = eff_slot.gates.allow_stmt_sep
+                let cand = !has_prefix && !(h.root && lits[0].len == 0u64) && (wrap_other || wrap_nl_cont || is_raw_lparen)
+                let nl_only = allow_sep && wrap_nl_cont && !wrap_other
+                let right_same_line = same_line_follows(right, 0u64)
+                let inner = if cand {
+                    let initial = {
+                        let rv: view str = raw[0u64..raw.len]
+                        if wrap_other || wrap_nl_cont {
+                            if raw_ends_comment { "($rv$eol)" } else { "($rv)" }
+                        } else {
+                            "$rv"
+                        }
+                    }
+                    sep_cands.push(HoleSepCand { j: j, raw: move raw, nl_only: nl_only, allow_sep: allow_sep, right_same_line: right_same_line, raw_ends_comment: raw_ends_comment })
+                    initial
+                } else if wrap_other || wrap_nl_cont {
+                    parenthesize(raw, eol)
+                } else {
+                    raw
+                }
+                let code = if has_prefix { "$prefix$inner" } else { inner }
+                let nl = code != "" && right_same_line && ends_with_line_comment(code)
+                let code_has_gt = !has_gt_after && code.contains(">")
+                rendered[j] = code
+                add_nl[j] = nl
+                if !has_gt_after { has_gt_after = code_has_gt || lits[j].contains(">") }
+            }
+            .None => return Option<str>.None
+        }
+    }
+    sep_cands.reverse()
+    let hole_sep_added: Vec<bool> = if sep_cands.len() > 0u64 { Vec.filled(k, false) } else { [] }
+    if sep_cands.len() > 0u64 {
+        let passes: u64 = 0u64
+        let max_passes = sep_cands.len() + 1u64
+        while sep_cands.len() > 0u64 && passes < max_passes {
+            passes = passes + 1u64
+            let composed_tpl = ""
+            let cand_queries: Vec<u64> = []
+            let qi_j: u64 = 0u64
+            for j in 0..k {
+                composed_tpl.push(lits[j])
+                while qi_j < sep_cands.len() && sep_cands[qi_j].j == j {
+                    cand_queries.push(composed_tpl.len)
+                    qi_j = qi_j + 1u64
+                }
+                composed_tpl.push(rendered[j])
+                if add_nl[j] { composed_tpl.push("\n") }
+            }
+            composed_tpl.push(lits[k])
+            let hits = query_consumer_before_offsets(composed_tpl, cand_queries)
+            let next_cands: Vec<HoleSepCand> = []
+            let recheck = false
+            let ci: u64 = 0u64
+            for c in move sep_cands {
+                match hits[ci] {
+                    ConsumerHit.Rejected => {
+                        interp.stmt_head_refused = true
+                        return Option<str>.None
+                    }
+                    ConsumerHit.Yes { .. } => {
+                        if !c.allow_sep {
+                            interp.stmt_head_refused = true
+                            return Option<str>.None
+                        }
+                        hole_sep_added[c.j] = true
+                        if c.nl_only {
+                            let raw_comment_nl = c.raw != "" && c.right_same_line && c.raw_ends_comment
+                            let consumer_end = ends_with_consumer_word(c.raw)
+                            rendered[c.j] = "; ${c.raw}"
+                            add_nl[c.j] = raw_comment_nl
+                            if consumer_end { recheck = true }
+                        } else {
+                            let cur = rendered[c.j]
+                            rendered[c.j] = "; $cur"
+                        }
+                    }
+                    ConsumerHit.No => next_cands.push(c)
+                }
+                ci = ci + 1u64
+            }
+            if !recheck || next_cands.len() == 0u64 { break }
+            sep_cands = move next_cands
+        }
+    }
+    let any_gt_trigger = for j in 0..k {
+        let h = holes[j]
+        if (h.has_gt || h.gt_unmapped) && starts_generic_follower(rendered[j]) { break true }
+        if first_non_trivia_is_lparen(rendered[j]) && lits[j].contains(">") { break true }
+    } else { false }
+
+    // Pass 3: (a) if any rendered hole starting with a generic follower (`(`, `.`, `{`, or newline)
+    // sits directly after `>` and turns an earlier `<` into a generic argument list, parenthesize
+    // the `Gt`'s LHS (when `<` lies inside `lhs`, e.g. `a < b > (d + e) * 2`) or the whole `Gt`
+    // (when `<` lies outside `Gt`, e.g. `f(a < b, c > (d + e))`), refusing if wrapping inside a
+    // `no_struct` context would change constructor-mode parsing; (b) if a rendered hole starting
+    // with `(` follows a word-primary `Applied` across a newline (`worker<u64>\n$y`), parenthesize
+    // that `Applied` expression; (c) run a bounded, deduplicated fixed-point loop over every
+    // inserted open `ParenMark` checking both preceding newline-separated `Applied` expressions
+    // (`guard_applied_nl_at`) and preceding same-line single-`>` comparisons (`guard_gt_at`, e.g.
+    // `a < b > worker<u64>\nc < d > $x * 2` and alternating chains), failing closed with `None` if
+    // any wrap cannot be mapped cleanly without crossing existing marks or flipping constructor mode.
+    let chunks = LitChunks { lo: move chunk_tpl_lo, hi: move chunk_tpl_hi, lit: move chunk_lit, base: move chunk_base }
+    let has_lit_nl = is_crlf && (for li in 0..lits.len() { if lits[li].contains("\n") { break true } } else { false })
+    let marks: Vec<ParenMark> = []
+    let out = if !any_gt_trigger {
+        if has_lit_nl {
+            assemble_fill_crlf(lits, rendered, add_nl, [], tpl.text, chunks)
+        } else {
+            assemble_fill_forward(lits, rendered, add_nl, eol)
+        }
+    } else {
+        let lit_abs: Vec<u64> = Vec.filled(k + 1u64, 0u64)
+        let max_marks: u64 = k * 2u64 + tpl.gts.len() * 2u64 + 4u64
+        for li in 0..lits.len() { max_marks = max_marks + lits[li].len }
+        // Preserve Pass 3's existing empty-prefix fallback for out-of-bounds/unaligned spans (find_tests.blood).
+        let (pref, in_hole) = interp_isolated_prefix(mut interp, body, lo, hi, is_shorthand) ?? ("", false)
+        let pre_len = pref.len
+        for j in 0..k {
+            lit_abs[j] = pref.len
+            pref.push(lits[j])
+            pref.push(rendered[j])
+            if add_nl[j] { pref.push("\n") }
+        }
+        lit_abs[k] = pref.len
+        pref.push(lits[k])
+        for j in 0..k {
+            let h = holes[j]
+            if (h.has_gt || h.gt_unmapped) && starts_generic_follower(rendered[j]) {
+                if find_trailing_gt(pref, lit_abs[j] + lits[j].len) is .Some(gt_pos) {
+                    if gt_generic_lt_pos(pref, gt_pos, in_hole) is .Some(lt_pos) {
+                        if !h.has_gt { return Option<str>.None }
+                        if h.lhs_hi > h.lhs_lo && !h.has_gt_lhs { return Option<str>.None }
+                        let mg = MappedGt {
+                            ol: h.open_lit, oo: h.open_off, cl: h.close_lit, co: h.close_off,
+                            has_lhs: h.has_gt_lhs, lol: h.lhs_open_lit, loo: h.lhs_open_off, lcl: h.lhs_close_lit, lco: h.lhs_close_off,
+                            wrapped: h.gt_wrapped, no_struct: h.gt_no_struct, ctor_may_true: h.gt_ctor_may_true,
+                        }
+                        if !apply_gt_wrap(mg, GtWrapSpec { slot_no_struct: slot.gates.no_struct, max_lit: j, lt_pos: lt_pos, max_marks: max_marks }, lits, rendered, add_nl, pref, lit_abs, mut marks) {
+                            return Option<str>.None
+                        }
+                    }
+                }
+            }
+            if first_non_trivia_is_lparen(rendered[j]) && lits[j].contains(">") {
+                let extra_nl = has_newline_before_token(rendered[j])
+                let app_no_struct = h.slot.gates.no_struct || (slot.gates.no_struct && !(h.slot.ctor is CtorMode.MayTrue))
+                if !guard_applied_nl_at(AppliedNlSpec { body_pre_len: pre_len, lit: j, off: lits[j].len, extra_nl: extra_nl, check_ctor: app_no_struct, max_marks: max_marks, in_hole: in_hole }, lits, pref, lit_abs, mut marks) {
+                    return Option<str>.None
+                }
+            }
+        }
+        let mi: u64 = 0u64
+        while mi < marks.len() {
+            let m = marks[mi]
+            mi = mi + 1u64
+            if !m.is_open { continue }
+            if !guard_applied_nl_at(AppliedNlSpec { body_pre_len: pre_len, lit: m.lit, off: m.off, extra_nl: false, check_ctor: m.check_ctor, max_marks: max_marks, in_hole: in_hole }, lits, pref, lit_abs, mut marks) {
+                return Option<str>.None
+            }
+            if !guard_gt_at(tpl.gts, lits, rendered, add_nl, pref, lit_abs, chunks, GtAtSpec { body_pre_len: pre_len, slot_no_struct: slot.gates.no_struct, lit: m.lit, off: m.off, max_marks: max_marks, in_hole: in_hole }, mut marks) {
+                return Option<str>.None
+            }
+        }
+        // A new opening mark at a statement-head template offset can follow a newline-lparen
+        // consumer (`scope`, `with_timeout`, `continue`) in the composed template text; emit
+        // `; (` for one eligible mark per position so the consumer cannot swallow the new
+        // parenthesis. First lift any Pass 2 `; ` sitting at a hole-headed mark, then query the
+        // composed rendered template once and check blocking marks by range.
+        if marks.len() > 0u64 {
+            let lifted_pos: Set<u64> = Set.new<u64>()
+            for si in 0..marks.len() {
+                let m = marks[si]
+                if !m.is_open { continue }
+                let off_c = if m.off > lits[m.lit].len { lits[m.lit].len } else { m.off }
+                if m.lit < k && off_c == lits[m.lit].len && m.lit < hole_sep_added.len()
+                    && hole_sep_added[m.lit] && rendered[m.lit].starts_with("; ") {
+                    let mpos = lit_abs[m.lit] + off_c
+                    if !lifted_pos.contains(mpos) {
+                        let old_r = rendered[m.lit]
+                        rendered[m.lit] = if old_r.len > 2u64 { slice_span(old_r, 2u64, old_r.len) ?? "" } else { "" }
+                        marks[si].sep_prefix = true
+                        hole_sep_added[m.lit] = false
+                        let _ = lifted_pos.insert(mpos)
+                    }
+                }
+            }
+            let cands: Vec<OpenMarkCand> = []
+            if pref.len > pre_len {
+                for si in 0..marks.len() {
+                    let m = marks[si]
+                    if !m.is_open { continue }
+                    let off_c = if m.off > lits[m.lit].len { lits[m.lit].len } else { m.off }
+                    let mpos = lit_abs[m.lit] + off_c
+                    if mpos <= pre_len || lifted_pos.contains(mpos) { continue }
+                    cands.push(OpenMarkCand { mpos_rel: mpos - pre_len, lit: m.lit, off: off_c, si: si })
+                }
+            }
+            if cands.len() > 0u64 {
+                cands.sort_by(|a: OpenMarkCand, b: OpenMarkCand| -> Ordering {
+                    a.mpos_rel.cmp(b.mpos_rel).then(a.lit.cmp(b.lit)).then(a.off.cmp(b.off)).then(a.si.cmp(b.si))
+                })
+                let elig_queries: Vec<u64> = []
+                let elig_si: Vec<u64> = []
+                let elig_allow: Vec<bool> = []
+                let chunk_ci: u64 = 0u64
+                for ci in 0..cands.len() {
+                    let c = cands[ci]
+                    let eligible = if c.off == lits[c.lit].len {
+                        if c.lit < k {
+                            let h = holes[c.lit]
+                            let es = if h.root { free_outer_slot() } else { h.slot }
+                            es.gates.allow_stmt_sep
+                        } else { false }
+                    } else {
+                        let cc = chunk_ci
+                        while cc < chunks.lit.len() {
+                            let clit = chunks.lit[cc]
+                            let cend = chunks.base[cc] + (chunks.hi[cc] - chunks.lo[cc])
+                            if clit < c.lit || (clit == c.lit && cend <= c.off) {
+                                cc = cc + 1u64
+                            } else { break }
+                        }
+                        chunk_ci = cc
+                        if cc < chunks.lit.len() && chunks.lit[cc] == c.lit
+                            && c.off >= chunks.base[cc]
+                            && c.off < chunks.base[cc] + (chunks.hi[cc] - chunks.lo[cc]) {
+                            let toff = chunks.lo[cc] + (c.off - chunks.base[cc])
+                            tpl.stmt_sep_los.contains(toff)
+                        } else { false }
+                    }
+                    if elig_queries.len() == 0u64 || elig_queries[elig_queries.len() - 1u64] != c.mpos_rel {
+                        elig_queries.push(c.mpos_rel)
+                        elig_si.push(c.si)
+                        elig_allow.push(eligible)
+                    } else if eligible {
+                        elig_allow[elig_allow.len() - 1u64] = true
+                    }
+                }
+                if elig_queries.len() > 0u64 {
+                    let close_pos: Vec<u64> = []
+                    let open_pos: Vec<u64> = []
+                    for si in 0..marks.len() {
+                        let om = marks[si]
+                        let ooff = if om.off > lits[om.lit].len { lits[om.lit].len } else { om.off }
+                        let opos = lit_abs[om.lit] + ooff
+                        if opos >= pre_len {
+                            if om.is_open { open_pos.push(opos - pre_len) } else { close_pos.push(opos - pre_len) }
+                        }
+                    }
+                    close_pos.sort_by(|a: u64, b: u64| -> Ordering { a.cmp(b) })
+                    open_pos.sort_by(|a: u64, b: u64| -> Ordering { a.cmp(b) })
+                    let tpl_rendered = slice_span_or_empty(pref, pre_len, pref.len) ?? ""
+                    let hits = query_consumer_before_offsets(tpl_rendered, elig_queries)
+                    for ei in 0..elig_queries.len() {
+                        match hits[ei] {
+                            ConsumerHit.Rejected => {
+                                interp.stmt_head_refused = true
+                                return Option<str>.None
+                            }
+                            ConsumerHit.Yes { last_end: last_end_rel } => {
+                                let q = elig_queries[ei]
+                                let blocked = sorted_has_in_range(close_pos, last_end_rel, q, true, true)
+                                    || sorted_has_in_range(open_pos, last_end_rel, q, true, false)
+                                if !blocked {
+                                    if elig_allow[ei] {
+                                        marks[elig_si[ei]].sep_prefix = true
+                                    } else {
+                                        interp.stmt_head_refused = true
+                                        return Option<str>.None
+                                    }
+                                }
+                            }
+                            ConsumerHit.No => ()
+                        }
+                    }
+                }
+            }
+        }
+        if has_lit_nl {
+            assemble_fill_crlf(lits, rendered, add_nl, marks, tpl.text, chunks)
+        } else if marks.len() == 0u64 {
+            assemble_fill_forward(lits, rendered, add_nl, eol)
+        } else {
+            let rebuilt = ""
+            for j in 0..k {
+                rebuilt.push(insert_paren_marks(lits[j], marks, j))
+                rebuilt.push(rendered[j])
+                if add_nl[j] { rebuilt.push(eol) }
+            }
+            rebuilt.push(insert_paren_marks(lits[k], marks, k))
+            rebuilt
+        }
+    }
+
+    finish_fill(body, out, lo, hi, slot, eol, is_shorthand, mut interp)
+}
+
+/// Map each hole's template-relative `>` and unwrapped-LHS spans onto the rendered literal chunks.
+priv fn fill_map_gt_offsets(
+    mut holes: Vec<HoleSpec>,
+    chunk_tpl_lo: Vec<u64>,
+    chunk_tpl_hi: Vec<u64>,
+    chunk_lit: Vec<u64>,
+    chunk_base: Vec<u64>,
+) {
+    let k = holes.len()
+    for hj in 0..k {
+        let gt_lo = holes[hj].gt_lo
+        let gt_hi = holes[hj].gt_hi
+        let lhs_lo = holes[hj].lhs_lo
+        let lhs_hi = holes[hj].lhs_hi
+        if gt_hi > gt_lo {
+            match (map_tpl_offset(gt_lo, chunk_tpl_lo, chunk_tpl_hi, chunk_lit, chunk_base),
+                   map_tpl_offset(gt_hi, chunk_tpl_lo, chunk_tpl_hi, chunk_lit, chunk_base)) {
+                (.Some((ol, oo)), .Some((cl, co))) => {
+                    holes[hj].open_lit = ol
+                    holes[hj].open_off = oo
+                    holes[hj].close_lit = cl
+                    holes[hj].close_off = co
+                    holes[hj].has_gt = true
+                }
+                _ => { holes[hj].gt_unmapped = true }
+            }
+            if lhs_hi > lhs_lo {
+                match (map_tpl_offset(lhs_lo, chunk_tpl_lo, chunk_tpl_hi, chunk_lit, chunk_base),
+                       map_tpl_offset(lhs_hi, chunk_tpl_lo, chunk_tpl_hi, chunk_lit, chunk_base)) {
+                    (.Some((lol, loo)), .Some((lcl, lco))) => {
+                        holes[hj].lhs_open_lit = lol
+                        holes[hj].lhs_open_off = loo
+                        holes[hj].lhs_close_lit = lcl
+                        holes[hj].lhs_close_off = lco
+                        holes[hj].has_gt_lhs = true
+                    }
+                    _ => { holes[hj].gt_unmapped = true }
+                }
+            }
+        }
+    }
+}
+
+priv fn propagate_surface_same_span(
+    t: blood.Surface,
+    i: u64,
+    mut slots: Vec<OuterSlot>,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) -> bool {
+    let cur = slots[i]
+    let e = t.exprs[i]
+    match e.kind {
+        blood.SurfaceExprKind.Propagate { operand } if surface_same_span_idx(t, i, operand.index()) => {
+            merge_slot(mut slots, i, operand.index(), cur.ctx, cur.gates, cur.ctor, mut work, mut in_work)
+            return true
+        }
+        blood.SurfaceExprKind.Call { callee, args, .. } if args.len() == 1u64 && synthetic_call_surface(t, callee) && surface_same_span_idx(t, i, args[0u64].value.index()) => {
+            merge_slot(mut slots, i, args[0u64].value.index(), cur.ctx, cur.gates, cur.ctor, mut work, mut in_work)
+            return true
+        }
+        blood.SurfaceExprKind.Let { body: lbody, .. } if surface_same_span_idx(t, i, lbody.index()) => {
+            merge_slot(mut slots, i, lbody.index(), cur.ctx, cur.gates, cur.ctor, mut work, mut in_work)
+            return true
+        }
+        _ => ()
+    }
+    false
+}
+
+priv fn propagate_surface_gated_node(
+    t: blood.Surface,
+    whole: str,
+    i: u64,
+    g: OuterGates,
+    cur_ctor: CtorMode,
+    mut slots: Vec<OuterSlot>,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) -> bool {
+    let n = t.exprs.len()
+    let e = t.exprs[i]
+    let both_gates = both_gates_of(g)
+    let left_gates = left_gates_of(g)
+    let postfix_gates = postfix_gates_of(g)
+    let cond_gates = OuterGates { no_struct: true }
+    let no_range_gates = OuterGates { no_range: true }
+    let for_range_gates = OuterGates { no_struct: true, no_range: true }
+    let for_head_gates = OuterGates { no_struct: true, no_move_head: true, no_range: true }
+    let no_question_gates = OuterGates { no_question_head: true }
+    let handled = true
+    match e.kind {
+        blood.SurfaceExprKind.Unary { op, operand } => {
+            let ug = OuterGates { no_struct: g.no_struct, no_range: g.no_range, neg_direct: op is std.meta.UnOp.Neg, no_bare_control: g.no_bare_control }
+            merge_slot(mut slots, i, operand.index(), OuterCtx.Unary { op }, ug, cur_ctor, mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.Binary { op, lhs, rhs } => {
+            merge_slot(mut slots, i, lhs.index(), OuterCtx.Binary { op, right: false }, left_gates, cur_ctor, mut work, mut in_work)
+            merge_slot(mut slots, i, rhs.index(), OuterCtx.Binary { op, right: true }, both_gates, cur_ctor, mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.Is { value, .. } => merge_slot(mut slots, i, value.index(), OuterCtx.IsBase, left_gates, cur_ctor, mut work, mut in_work)
+        blood.SurfaceExprKind.Assign { place, value } => {
+            merge_slot(mut slots, i, place.index(), OuterCtx.Postfix { propagate: false }, left_gates, cur_ctor, mut work, mut in_work)
+            merge_slot(mut slots, i, value.index(), OuterCtx.Free, both_gates, cur_ctor, mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.Field { base, .. } | blood.SurfaceExprKind.Applied { base, .. } => {
+            merge_slot(mut slots, i, base.index(), OuterCtx.Postfix { propagate: false }, postfix_gates, cur_ctor, mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.SpliceField { base, name } => {
+            merge_slot(mut slots, i, base.index(), OuterCtx.Postfix { propagate: false }, postfix_gates, cur_ctor, mut work, mut in_work)
+            mark_may_true(mut slots, i, name.index(), mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.QuoteRecord { head, fields } => {
+            merge_slot(mut slots, i, head.index(), OuterCtx.Postfix { propagate: false }, postfix_gates, cur_ctor, mut work, mut in_work)
+            mark_may_true(mut slots, i, fields.index(), mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.Construct { head, fields, update } => {
+            merge_slot(mut slots, i, head.index(), OuterCtx.Postfix { propagate: false }, postfix_gates, cur_ctor, mut work, mut in_work)
+            for fld in fields { mark_may_true(mut slots, i, fld.value.index(), mut work, mut in_work) }
+            if update is .Some(base) {
+                merge_slot(mut slots, i, base.index(), OuterCtx.Index, no_range_gates, CtorMode.MayTrue, mut work, mut in_work)
+            }
+        }
+        blood.SurfaceExprKind.Index { base, index } => {
+            merge_slot(mut slots, i, base.index(), OuterCtx.Postfix { propagate: false }, postfix_gates, cur_ctor, mut work, mut in_work)
+            merge_slot(mut slots, i, index.index(), OuterCtx.Index, no_range_gates, CtorMode.MayTrue, mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.ByteSlice { base, lo, hi } => {
+            merge_slot(mut slots, i, base.index(), OuterCtx.Postfix { propagate: false }, postfix_gates, cur_ctor, mut work, mut in_work)
+            if lo is .Some(v) { merge_slot(mut slots, i, v.index(), OuterCtx.Range, no_range_gates, CtorMode.MayTrue, mut work, mut in_work) }
+            if hi is .Some(v) { merge_slot(mut slots, i, v.index(), OuterCtx.Range, no_range_gates, CtorMode.MayTrue, mut work, mut in_work) }
+        }
+        blood.SurfaceExprKind.Move { value } => merge_slot(mut slots, i, value.index(), OuterCtx.Postfix { propagate: false }, both_gates, cur_ctor, mut work, mut in_work)
+        blood.SurfaceExprKind.Propagate { operand } => merge_slot(mut slots, i, operand.index(), OuterCtx.Postfix { propagate: true }, postfix_gates, cur_ctor, mut work, mut in_work)
+        blood.SurfaceExprKind.Call { callee, args, .. } => {
+            if synthetic_call_surface(t, callee) {
+                for ai in 0..args.len() {
+                    merge_slot(mut slots, i, args[ai].value.index(), OuterCtx.Range, range_arg_gates(g, ai == 0u64), cur_ctor, mut work, mut in_work)
+                }
+            } else {
+                merge_slot(mut slots, i, callee.index(), OuterCtx.Postfix { propagate: false }, postfix_gates, cur_ctor, mut work, mut in_work)
+                propagate_surface_call_args(t, whole, i, args, g, cur_ctor, mut slots, mut work, mut in_work)
+            }
+        }
+        blood.SurfaceExprKind.DotCall { recv, args, .. } => {
+            merge_slot(mut slots, i, recv.index(), OuterCtx.Postfix { propagate: false }, postfix_gates, cur_ctor, mut work, mut in_work)
+            propagate_surface_call_args(t, whole, i, args, g, cur_ctor, mut slots, mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.If { cond, then_branch, else_branch } => {
+            let c_ctor = if cond.index() < n && then_branch.index() < n
+                && surface_splice_count_at_most_one(t, cond)
+                && !cond_may_read_constructors(whole, t.exprs[cond.index()].span.lo.to_u64(), t.exprs[then_branch.index()].span.hi.to_u64()) {
+                CtorMode.AlwaysFalse
+            } else {
+                CtorMode.MayTrue
+            }
+            merge_slot(mut slots, i, cond.index(), OuterCtx.Condition, cond_gates, c_ctor, mut work, mut in_work)
+            mark_may_true(mut slots, i, then_branch.index(), mut work, mut in_work)
+            if else_branch is .Some(eb) { mark_may_true(mut slots, i, eb.index(), mut work, mut in_work) }
+        }
+        blood.SurfaceExprKind.While { cond, body: wbody } => {
+            merge_slot(mut slots, i, cond.index(), OuterCtx.Condition, cond_gates, CtorMode.AlwaysFalse, mut work, mut in_work)
+            mark_may_true(mut slots, i, wbody.index(), mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.Match { scrutinee, arms } => {
+            merge_slot(mut slots, i, scrutinee.index(), OuterCtx.Condition, cond_gates, CtorMode.AlwaysFalse, mut work, mut in_work)
+            for arm in arms {
+                if arm.guard is .Some(gd) { merge_slot(mut slots, i, gd.index(), OuterCtx.Condition, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work) }
+                merge_slot(mut slots, i, arm.body.index(), OuterCtx.Free, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work)
+            }
+        }
+        blood.SurfaceExprKind.QuoteMatch { scrutinee, arms } => {
+            merge_slot(mut slots, i, scrutinee.index(), OuterCtx.Condition, cond_gates, CtorMode.AlwaysFalse, mut work, mut in_work)
+            for qa in arms {
+                match qa {
+                    blood.SurfaceQuoteArm.Arm { arm } => {
+                        if arm.guard is .Some(gd) { merge_slot(mut slots, i, gd.index(), OuterCtx.Condition, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work) }
+                        merge_slot(mut slots, i, arm.body.index(), OuterCtx.Free, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work)
+                    }
+                    blood.SurfaceQuoteArm.Splice { expr } => {
+                        merge_slot(mut slots, i, expr.index(), OuterCtx.Free, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work)
+                    }
+                }
+            }
+        }
+        blood.SurfaceExprKind.Try { body: tbody, arms, .. } => {
+            if tbody.index() < n && !(t.exprs[tbody.index()].kind is blood.SurfaceExprKind.Block) {
+                merge_slot(mut slots, i, tbody.index(), OuterCtx.TryOperand, left_gates, cur_ctor, mut work, mut in_work)
+            } else if tbody.index() < n {
+                mark_may_true(mut slots, i, tbody.index(), mut work, mut in_work)
+            }
+            for arm in arms {
+                if arm.guard is .Some(gd) {
+                    merge_slot(mut slots, i, gd.index(), OuterCtx.Condition, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work)
+                }
+                merge_slot(mut slots, i, arm.body.index(), OuterCtx.Free, no_question_gates, CtorMode.MayTrue, mut work, mut in_work)
+            }
+        }
+        blood.SurfaceExprKind.TryResult { operand } => {
+            if operand.index() < n && !(t.exprs[operand.index()].kind is blood.SurfaceExprKind.Block) {
+                // `parse_try_kind` forwards `constructors` into non-brace `try` operands.
+                let tg = OuterGates {
+                    no_struct: g.no_struct, no_brace_head: true, fail_head: true,
+                    no_range: g.no_range, no_bare_control: g.no_bare_control,
+                }
+                merge_slot(mut slots, i, operand.index(), OuterCtx.TryOperand, tg, cur_ctor, mut work, mut in_work)
+            } else if operand.index() < n {
+                mark_may_true(mut slots, i, operand.index(), mut work, mut in_work)
+            }
+        }
+        blood.SurfaceExprKind.Default { operand, fallback } => {
+            merge_slot(mut slots, i, operand.index(), OuterCtx.Coalesce { right: false }, left_gates, cur_ctor, mut work, mut in_work)
+            merge_slot(mut slots, i, fallback.index(), OuterCtx.Coalesce { right: true }, both_gates, cur_ctor, mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.Fail { value } => {
+            merge_slot(mut slots, i, value.index(), OuterCtx.Free, OuterGates { no_struct: g.no_struct, fail_head: true, no_bare_control: g.no_bare_control }, cur_ctor, mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.Closure { body: cbody, .. } => {
+            let clo = e.span.lo.to_u64()
+            if clo < whole.len && whole.byte(clo) == '|' {
+                merge_slot(mut slots, i, cbody.index(), OuterCtx.Free, OuterGates { no_struct: g.no_struct, no_bare_control: g.no_bare_control }, cur_ctor, mut work, mut in_work)
+            } else {
+                mark_may_true(mut slots, i, cbody.index(), mut work, mut in_work)
+            }
+        }
+        blood.SurfaceExprKind.For { access, start, end, body: fbody, otherwise, .. } => {
+            let first_gates = if access is blood.Binder.View { for_head_gates } else { for_range_gates }
+            match end {
+                .Some(ev) => {
+                    merge_slot(mut slots, i, start.index(), OuterCtx.Range, first_gates, CtorMode.AlwaysFalse, mut work, mut in_work)
+                    merge_slot(mut slots, i, ev.index(), OuterCtx.Range, for_range_gates, CtorMode.AlwaysFalse, mut work, mut in_work)
+                }
+                .None => merge_slot(mut slots, i, start.index(), OuterCtx.Condition, first_gates, CtorMode.AlwaysFalse, mut work, mut in_work)
+            }
+            mark_may_true(mut slots, i, fbody.index(), mut work, mut in_work)
+            if otherwise is .Some(ob) { mark_may_true(mut slots, i, ob.index(), mut work, mut in_work) }
+        }
+        blood.SurfaceExprKind.Comprehension { item, access, source, end, filter, .. } => {
+            let src_gates = if access is .View {
+                OuterGates { no_move_head: true, no_range: true }
+            } else {
+                no_range_gates
+            }
+            mark_may_true(mut slots, i, item.index(), mut work, mut in_work)
+            merge_slot(
+                mut slots, i, source.index(), .Range, src_gates, .MayTrue, mut work, mut in_work,
+            )
+            if end is .Some(ev) { merge_slot(mut slots, i, ev.index(), OuterCtx.Range, no_range_gates, CtorMode.MayTrue, mut work, mut in_work) }
+            if filter is .Some(fl) { mark_may_true(mut slots, i, fl.index(), mut work, mut in_work) }
+        }
+        blood.SurfaceExprKind.LetPat { .. } | blood.SurfaceExprKind.Assert { .. } | blood.SurfaceExprKind.Return { .. }
+        | blood.SurfaceExprKind.Break { .. } | blood.SurfaceExprKind.Defer { .. } | blood.SurfaceExprKind.Errdefer { .. }
+        | blood.SurfaceExprKind.Provide { .. } | blood.SurfaceExprKind.TaggedFormat { .. } | blood.SurfaceExprKind.Format { .. }
+        | blood.SurfaceExprKind.List { .. } | blood.SurfaceExprKind.Tuple { .. } | blood.SurfaceExprKind.Repeat { .. }
+        | blood.SurfaceExprKind.Let { .. } | blood.SurfaceExprKind.Block { .. } | blood.SurfaceExprKind.TailLoop { .. }
+        | blood.SurfaceExprKind.Recur { .. } | blood.SurfaceExprKind.Scope { .. } | blood.SurfaceExprKind.Fork { .. }
+        | blood.SurfaceExprKind.All { .. } | blood.SurfaceExprKind.Race { .. } | blood.SurfaceExprKind.WithTimeout { .. }
+        | blood.SurfaceExprKind.Quote { .. } | blood.SurfaceExprKind.Lit { .. } | blood.SurfaceExprKind.Path { .. }
+        | blood.SurfaceExprKind.Pinned { .. } | blood.SurfaceExprKind.Hole { .. } | blood.SurfaceExprKind.Splice { .. }
+        | blood.SurfaceExprKind.SpliceList { .. } | blood.SurfaceExprKind.ImplicitVariant { .. } => handled = false
+    }
+    handled
+}
+
+/// Whether `otherwise` is a written `let ... else { ... }` block (it starts after the `let`,
+/// unlike `let assert`'s same-start `Assert` fallback), with a bounds check on the arena id.
+priv fn surface_explicit_else(t: blood.Surface, let_lo: u64, otherwise: Option<blood.SurfaceExprId>) -> bool {
+    match otherwise {
+        .Some(ob) => ob.index() < t.exprs.len()
+            && t.exprs[ob.index()].span.lo.to_u64() > let_lo
+            && !(t.exprs[ob.index()].kind is blood.SurfaceExprKind.Assert { .. })
+        .None => false
+    }
+}
+
+/// Precompute, once per worklist, whether index `i` is the folded continuation block of a
+/// `defer`, `errdefer`, or explicit `let ... else`.
+priv fn surface_exempt_blocks(t: blood.Surface) -> Vec<bool> {
+    let n = t.exprs.len()
+    let flags: Vec<bool> = Vec.filled(n, false)
+    for e in t.exprs {
+        match e.kind {
+            blood.SurfaceExprKind.Defer { body, .. } | blood.SurfaceExprKind.Errdefer { body, .. } => {
+                if body.index() < n { flags[body.index()] = true }
+            }
+            blood.SurfaceExprKind.LetPat { otherwise, body, .. } => {
+                if surface_explicit_else(t, e.span.lo.to_u64(), otherwise) && body.index() < n {
+                    flags[body.index()] = true
+                }
+            }
+            _ => ()
+        }
+    }
+    flags
+}
+
+priv fn propagate_surface_body_node(
+    t: blood.Surface,
+    i: u64,
+    g: OuterGates,
+    cur_ctor: CtorMode,
+    exempt_blocks: Vec<bool>,
+    mut slots: Vec<OuterSlot>,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    let e = t.exprs[i]
+    let move_head_gates = OuterGates { no_move_head: true }
+    let no_newline_gates = OuterGates { no_struct: g.no_struct, no_newline_head: true, no_bare_control: g.no_bare_control }
+    let no_bare_control_gates = OuterGates { no_bare_control: true }
+    let defer_gates = OuterGates { assert_head: true, no_newline_head: true, no_bare_control: g.no_bare_control }
+    let stmt_sep_gates = OuterGates { allow_stmt_sep: true }
+    let no_tight_minus_gates = OuterGates { no_tight_minus_head: true, allow_stmt_sep: true }
+    match e.kind {
+        blood.SurfaceExprKind.LetPat { value, otherwise, body: lbody, .. } => {
+            let explicit_else = surface_explicit_else(t, e.span.lo.to_u64(), otherwise)
+            if otherwise is .Some(ob) {
+                merge_slot(mut slots, i, value.index(), OuterCtx.TryOperand, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work)
+                mark_may_true(mut slots, i, ob.index(), mut work, mut in_work)
+            } else {
+                mark_may_true(mut slots, i, value.index(), mut work, mut in_work)
+            }
+            if explicit_else {
+                merge_slot_exempt_first(mut slots, i, lbody.index(), OuterCtx.Free, stmt_sep_gates, CtorMode.MayTrue, mut work, mut in_work)
+            } else {
+                merge_slot(mut slots, i, lbody.index(), OuterCtx.Free, stmt_sep_gates, CtorMode.MayTrue, mut work, mut in_work)
+            }
+        }
+        blood.SurfaceExprKind.Assert { cond } => {
+            merge_slot(mut slots, i, cond.index(), OuterCtx.Assert, OuterGates { no_struct: g.no_struct, assert_head: true, no_bare_control: g.no_bare_control }, cur_ctor, mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.Return { value } | blood.SurfaceExprKind.Break { value } => {
+            if value is .Some(v) { merge_slot(mut slots, i, v.index(), OuterCtx.Free, no_newline_gates, cur_ctor, mut work, mut in_work) }
+        }
+        blood.SurfaceExprKind.Defer { action, body: dbody } | blood.SurfaceExprKind.Errdefer { action, body: dbody } => {
+            merge_slot(mut slots, i, action.index(), OuterCtx.Free, defer_gates, CtorMode.MayTrue, mut work, mut in_work)
+            // The meta AST lowers an empty defer body to `Unit` and keeps a root `Defer` body
+            // gate-empty there (see `outer_ctx.blood`); surface `parse_brace_rest` instead folds
+            // an empty body into a zero-width `SurfaceExprKind.Block { stmts: [], tail: Option.None }`
+            // at `compiler/syntax/parse/control.blood:395-400` (not `Unit`), so its continuation
+            // accepts `stmt_sep_gates`.
+            merge_slot_exempt_first(mut slots, i, dbody.index(), OuterCtx.Free, stmt_sep_gates, CtorMode.MayTrue, mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.Provide { items, body: pbody } => {
+            for item in items {
+                if item.binder is blood.Binder.View {
+                    merge_slot(mut slots, i, item.value.index(), OuterCtx.Free, move_head_gates, CtorMode.MayTrue, mut work, mut in_work)
+                } else {
+                    merge_slot(mut slots, i, item.value.index(), OuterCtx.Free, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work)
+                }
+            }
+            mark_may_true(mut slots, i, pbody.index(), mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.TaggedFormat { tag, parts, .. } => {
+            mark_may_true(mut slots, i, tag.index(), mut work, mut in_work)
+            for part in parts {
+                if part is blood.SurfaceStringPart.Hole { expr } {
+                    merge_slot(mut slots, i, expr.index(), OuterCtx.Free, no_bare_control_gates, CtorMode.MayTrue, mut work, mut in_work)
+                }
+            }
+        }
+        blood.SurfaceExprKind.Format { parts, .. } => {
+            for part in parts {
+                if part is blood.SurfaceStringPart.Hole { expr } {
+                    merge_slot(mut slots, i, expr.index(), OuterCtx.Free, no_bare_control_gates, CtorMode.MayTrue, mut work, mut in_work)
+                }
+            }
+        }
+        blood.SurfaceExprKind.List { items } | blood.SurfaceExprKind.Tuple { items } => {
+            for it in items { mark_may_true(mut slots, i, it.index(), mut work, mut in_work) }
+        }
+        blood.SurfaceExprKind.Repeat { value, .. } => mark_may_true(mut slots, i, value.index(), mut work, mut in_work)
+        blood.SurfaceExprKind.Let { value, body: lbody, .. } => {
+            mark_may_true(mut slots, i, value.index(), mut work, mut in_work)
+            merge_slot(mut slots, i, lbody.index(), OuterCtx.Free, stmt_sep_gates, CtorMode.MayTrue, mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.Block { stmts, tail } => {
+            let exempt_first = slots[i].first_no_prev != 2u8 && exempt_blocks[i]
+            for k in 0..stmts.len() {
+                let no_prev_before = k == 0 && exempt_first
+                let stmt_gates = if !no_prev_before && (k + 1u64 < stmts.len() || tail is .Some) {
+                    no_tight_minus_gates
+                } else {
+                    stmt_sep_gates
+                }
+                merge_slot(mut slots, i, stmts[k].index(), OuterCtx.Free, stmt_gates, CtorMode.MayTrue, mut work, mut in_work)
+            }
+            if tail is .Some(tv) {
+                let tail_gates = if stmts.len() == 0 && surface_same_span_idx(t, i, tv.index()) {
+                    g
+                } else {
+                    stmt_sep_gates
+                }
+                merge_slot(
+                    mut slots, i, tv.index(), .Free, tail_gates, .MayTrue, mut work, mut in_work,
+                )
+            }
+        }
+        blood.SurfaceExprKind.TailLoop { init, body: tbody } => {
+            for ini in init { mark_may_true(mut slots, i, ini.value.index(), mut work, mut in_work) }
+            mark_may_true(mut slots, i, tbody.index(), mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.Recur { args } => {
+            for a in args { mark_may_true(mut slots, i, a.index(), mut work, mut in_work) }
+        }
+        blood.SurfaceExprKind.Scope { body: sbody, .. } | blood.SurfaceExprKind.Fork { body: sbody } => mark_may_true(mut slots, i, sbody.index(), mut work, mut in_work)
+        blood.SurfaceExprKind.All { arms } | blood.SurfaceExprKind.Race { arms, .. } => {
+            for a in arms { mark_may_true(mut slots, i, a.index(), mut work, mut in_work) }
+        }
+        blood.SurfaceExprKind.WithTimeout { duration, body: wbody } => {
+            mark_may_true(mut slots, i, duration.index(), mut work, mut in_work)
+            mark_may_true(mut slots, i, wbody.index(), mut work, mut in_work)
+        }
+        blood.SurfaceExprKind.Quote { body: qbody } => mark_may_true(mut slots, i, qbody.index(), mut work, mut in_work)
+        blood.SurfaceExprKind.Lit { .. } | blood.SurfaceExprKind.Path { .. }
+        | blood.SurfaceExprKind.Pinned { .. } | blood.SurfaceExprKind.Hole { .. }
+        | blood.SurfaceExprKind.Splice { .. } | blood.SurfaceExprKind.SpliceList { .. } | blood.SurfaceExprKind.ImplicitVariant { .. } => ()
+        // Handled by propagate_surface_gated_node; listed explicitly for exhaustiveness.
+        blood.SurfaceExprKind.Unary { .. } | blood.SurfaceExprKind.Binary { .. } | blood.SurfaceExprKind.Is { .. }
+        | blood.SurfaceExprKind.Assign { .. } | blood.SurfaceExprKind.Field { .. } | blood.SurfaceExprKind.Applied { .. }
+        | blood.SurfaceExprKind.SpliceField { .. } | blood.SurfaceExprKind.QuoteRecord { .. } | blood.SurfaceExprKind.Construct { .. }
+        | blood.SurfaceExprKind.Index { .. } | blood.SurfaceExprKind.ByteSlice { .. } | blood.SurfaceExprKind.Move { .. }
+        | blood.SurfaceExprKind.Propagate { .. } | blood.SurfaceExprKind.Call { .. } | blood.SurfaceExprKind.DotCall { .. }
+        | blood.SurfaceExprKind.If { .. } | blood.SurfaceExprKind.While { .. } | blood.SurfaceExprKind.Match { .. }
+        | blood.SurfaceExprKind.QuoteMatch { .. } | blood.SurfaceExprKind.Try { .. } | blood.SurfaceExprKind.TryResult { .. }
+        | blood.SurfaceExprKind.Default { .. } | blood.SurfaceExprKind.Fail { .. } | blood.SurfaceExprKind.Closure { .. }
+        | blood.SurfaceExprKind.For { .. } | blood.SurfaceExprKind.Comprehension { .. } => ()
+    }
+}

@@ -1,0 +1,393 @@
+/// FFV1 version 3 packets. Geometry and the configuration record come from the container.
+namespace ffv1
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Truncated,
+    Malformed,
+    ChecksumMismatch,
+    Unsupported,
+    InvalidSize,
+    InvalidBuffer,
+}
+
+/// Packed sample layouts with no row padding.
+/// Grayscale and YUV formats are planar (`Ya*p*` stores all `Y` samples followed
+/// by all `A` samples, distinct from interleaved `ya8`/`ya16le`). `*10le`,
+/// `*12le`, and `*16le` store each sample as a little-endian `u16` in
+/// `0..(1 << bits)` with upper unused bits zero. `Rgb*` and `Rgba*` are packed
+/// interleaved (`Rgb*` = `R, G, B`, `Rgba*` = `R, G, B, A`, coded via JPEG 2000 RCT).
+@derive(Copy, Eq, Show)
+pub enum PixelFormat {
+    Gray8,
+    Ya8p,
+    Yuv420p,
+    Yuv422p,
+    Yuv444p,
+    Yuva420p,
+    Yuva422p,
+    Yuva444p,
+    Rgb8,
+    Rgba8,
+    Gray10le,
+    Ya10ple,
+    Yuv420p10le,
+    Yuv422p10le,
+    Yuv444p10le,
+    Yuva420p10le,
+    Yuva422p10le,
+    Yuva444p10le,
+    Gray12le,
+    Ya12ple,
+    Yuv420p12le,
+    Yuv422p12le,
+    Yuv444p12le,
+    Yuva420p12le,
+    Yuva422p12le,
+    Yuva444p12le,
+    Gray16le,
+    Ya16ple,
+    Yuv420p16le,
+    Yuv422p16le,
+    Yuv444p16le,
+    Yuva420p16le,
+    Yuva422p16le,
+    Yuva444p16le,
+    Rgb10le,
+    Rgba10le,
+    Rgb12le,
+    Rgba12le,
+    Rgb16le,
+    Rgba16le,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Size {
+    pub width: u64
+    pub height: u64
+}
+
+/// Validate dimensions (`16..=4,096`, aligned to any chroma subsampling of `format`)
+/// and return the total packed byte length (planar or interleaved RGB/RGBA).
+pub fn Size.frame_bytes(s: Size, format: PixelFormat) -> u64 fails { Error } {
+    if s.width < 16 || s.height < 16 || s.width > 4096 || s.height > 4096 {
+        fail .InvalidSize
+    }
+    let luma = s.width * s.height
+    let chroma = if fmt_has_chroma(format) {
+        let (hs, vs) = fmt_shifts(format)
+        if (s.width & ((1u64 << hs) - 1)) != 0 || (s.height & ((1u64 << vs) - 1)) != 0 {
+            fail .InvalidSize
+        }
+        2 * (s.width >> hs) * (s.height >> vs)
+    } else {
+        0u64
+    }
+    let alpha = if fmt_has_alpha(format) { luma } else { 0u64 }
+    (luma + chroma + alpha) * fmt_sample_bytes(format)
+}
+
+/// Packed planar 8-bit Y, Cb, Cr (YUV 4:2:0), with each chroma plane half as
+/// wide and half as high. Width and height must be even values from 16 through 4,096.
+pub fn Size.byte_len(s: Size) -> u64 fails { Error } {
+    s.frame_bytes(.Yuv420p)?
+}
+
+/// FFV1 version 3 frame decoder. On `intra = 1` streams every packet is decoded
+/// statelessly; on `intra = 0` streams per-slice entropy-coder states are
+/// retained across non-keyframe packets and reset on each keyframe or `reset()`.
+pub struct Decoder {
+    priv size: Size
+    priv format: PixelFormat
+    priv frame_bytes: u64
+    priv cols: u64
+    priv rows: u64
+    priv crc: bool
+    priv intra_only: bool
+    priv coder: Coder
+    priv max_bits_per_byte: u64
+    priv tables: Vec<Quant>
+    priv state: DecoderState = DecoderState {}
+}
+
+pub fn Decoder.new(size: Size, record: [u8]) -> Decoder fails { Error } {
+    if size.width < 16 || size.height < 16 || size.width > 4096 || size.height > 4096 {
+        fail .InvalidSize
+    }
+    let cfg = parse_config(record)?
+    let frame_bytes = size.frame_bytes(cfg.format)?
+    if cfg.cols > size.width || cfg.rows > size.height { fail .Malformed }
+    if size.width * size.height > RFC9043_MIN_MULTI_SLICE_PIXELS && cfg.cols * cfg.rows < 4 {
+        fail .Malformed
+    }
+    Decoder {
+        size,
+        format: cfg.format,
+        frame_bytes,
+        cols: cfg.cols,
+        rows: cfg.rows,
+        crc: cfg.crc,
+        intra_only: cfg.intra_only,
+        coder: cfg.coder,
+        max_bits_per_byte: cfg.max_bits_per_byte,
+        tables: cfg.tables,
+    }
+}
+
+/// Pixel layout declared by the stream's configuration record.
+pub fn Decoder.format(d: Decoder) -> PixelFormat {
+    d.format
+}
+
+/// Exact decoded byte length required for each frame of this stream.
+pub fn Decoder.frame_bytes(d: Decoder) -> u64 {
+    d.frame_bytes
+}
+
+/// Drop retained per-slice entropy-coder state (e.g. before seeking on an
+/// `intra = 0` stream). The next packet on an `intra = 0` stream must be a keyframe.
+pub fn Decoder.reset(mut d: Decoder) {
+    clear_decoder_state(mut d.state)
+}
+
+priv fn decode_dispatch(
+    mut d: Decoder, keyframe: bool, packet: [u8], offsets: SliceOffsets, headers: SliceHeaders, mut pixels: [u8],
+) fails { Error } {
+    if d.intra_only {
+        decode_slices_at(d, packet, offsets, headers, mut pixels)?
+    } else {
+        let st = move d.state
+        d.state = DecoderState {}
+        let res: Result<u8, Error> = try {
+            decode_slices_inter(d, mut st, keyframe, packet, offsets, headers, mut pixels)?
+            .Ok(0u8)
+        } catch { err => .Err(err) }
+        d.state = move st
+        if res is .Err(err) { fail err }
+    }
+}
+
+/// Decode a single packet into an exact-sized buffer. `Error.InvalidBuffer` fails
+/// before writing `pixels` or changing decoder state. Any other error clears `pixels`
+/// and, on `intra = 0` streams, invalidates retained per-slice entropy-coder state
+/// until the next valid keyframe (so dropping a damaged packet cannot decode later
+/// non-keyframes against stale contexts).
+pub fn Decoder.decode_into(mut d: Decoder, packet: [u8], mut pixels: [u8]) fails { Error } {
+    if pixels.len() != d.frame_bytes { fail .InvalidBuffer }
+    let res: Result<u8, Error> = try {
+        let offsets = SliceOffsets {}
+        let headers = empty_slice_headers()
+        slice_offsets_into(packet, d.cols * d.rows, d.crc, mut offsets)?
+        let keyframe = prepare_slices_into(d, packet, offsets, mut headers)?
+        decode_dispatch(mut d, keyframe, packet, offsets, headers, mut pixels)?
+        .Ok(0u8)
+    } catch { err => .Err(err) }
+    if res is .Err(err) {
+        if !d.intra_only { d.state.keyframe_seen = false }
+        for byte in mut pixels { byte = 0 }
+        fail err
+    }
+}
+
+/// Decode a single packet into a newly allocated buffer. Validates slice framing,
+/// headers, and the `intra = 0` state budget before allocating the output frame or
+/// any slice state. Any packet error on an `intra = 0` stream invalidates retained
+/// state until the next valid keyframe.
+pub fn Decoder.decode(mut d: Decoder, packet: [u8]) -> Vec<u8> fails { Error } {
+    let offsets = SliceOffsets {}
+    let headers = empty_slice_headers()
+    let prep: Result<bool, Error> = try {
+        slice_offsets_into(packet, d.cols * d.rows, d.crc, mut offsets)?
+        .Ok(prepare_slices_into(d, packet, offsets, mut headers)?)
+    } catch { err => .Err(err) }
+    let keyframe = match prep {
+        .Ok(k) => k,
+        .Err(err) => {
+            if !d.intra_only { d.state.keyframe_seen = false }
+            fail err
+        }
+    }
+    let pixels = Vec.zeroed_u8(d.frame_bytes)
+    decode_dispatch(mut d, keyframe, packet, offsets, headers, mut pixels)?
+    pixels
+}
+
+/// Configuration for `Encoder.new`. Defaults match `ffv1.encode` (2×2 YUV 4:2:0, CRC).
+/// `cols` and `rows` must satisfy `1 <= cols * rows <= 256`, `cols <= width`,
+/// `rows <= height`, and `cols * rows >= 4` when `width * height > 101,376`
+/// (RFC 9043 §5). Use a finer grid (such as 4×4 or 8×2) for incompressible 4K RGB, alpha,
+/// or high-bit-depth frames
+/// so no single slice payload exceeds the 24-bit `slice_size` field (16 MiB − 1).
+@derive(Copy, Eq, Show)
+pub struct EncoderOptions {
+    pub format: PixelFormat = .Yuv420p
+    pub cols: u64 = 2
+    pub rows: u64 = 2
+    pub crc: bool = true
+    /// Keyframe interval in frames: `1` (default) writes intra-only (`intra = 1`)
+    /// streams; `0` emits a single initial keyframe followed by inter frames
+    /// until `Encoder.reset()`; `N >= 2` emits a keyframe every `N` frames. Any
+    /// value other than `1` writes `intra = 0` in the configuration record and
+    /// retains per-slice range-coder states across non-keyframes (note that
+    /// FFmpeg's `-g 0` means intra-only rather than infinite GOP).
+    pub gop: u64 = 1
+}
+
+/// Reusable FFV1 version 3.4 encoder (default range coder, one three-gradient
+/// quantization table set). Reuses quantization tables, range-coder state buffers
+/// (single-slice scratch when `gop == 1`, or per-slice persistent states when
+/// `gop != 1`), and caller packet capacity in `encode_into`.
+pub struct Encoder {
+    priv size: Size
+    priv format: PixelFormat
+    priv frame_bytes: u64
+    priv cols: u64
+    priv rows: u64
+    priv crc: bool
+    priv gop: u64
+    priv frame_in_gop: u64 = 0
+    priv quant: Quant
+    priv states: Vec<u8>
+    priv rct_ring: Vec<i16>
+    priv wide_ring: Vec<i32>
+}
+
+pub fn Encoder.new(size: Size, options: EncoderOptions) -> Encoder fails { Error } {
+    let frame_bytes = size.frame_bytes(options.format)?
+    if options.cols == 0 || options.rows == 0
+        || options.cols > MAX_SLICES || options.rows > MAX_SLICES
+        || options.cols * options.rows > MAX_SLICES
+        || options.cols > size.width || options.rows > size.height {
+        fail .InvalidSize
+    }
+    if size.width * size.height > RFC9043_MIN_MULTI_SLICE_PIXELS
+        && options.cols * options.rows < 4 {
+        fail .InvalidSize
+    }
+    let quant = encoder_quant()
+    let groups = slice_state_groups(options.format)
+    let st_count = if options.gop != 1 {
+        groups * options.cols * options.rows
+    } else if fmt_is_rgb(options.format) {
+        groups
+    } else {
+        1u64
+    }
+    let states = Vec.filled(STATE_SIZE * quant.contexts * st_count, 128u8)
+    let max_lw = (size.width + options.cols - 1) / options.cols
+    let rct_ring: Vec<i16> = if fmt_is_rgb(options.format) && fmt_bits(options.format) == 8 {
+        Vec.filled(8 * (max_lw + 6), 0i16)
+    } else {
+        []
+    }
+    let wide_ring: Vec<i32> = if fmt_bits(options.format) > 8 {
+        let ring_rows = if fmt_is_rgb(options.format) { 8u64 } else { 2u64 }
+        Vec.filled(ring_rows * (max_lw + 6), 0i32)
+    } else {
+        []
+    }
+    Encoder {
+        size,
+        format: options.format,
+        frame_bytes,
+        cols: options.cols,
+        rows: options.rows,
+        crc: options.crc,
+        gop: options.gop,
+        quant,
+        states,
+        rct_ring,
+        wide_ring,
+    }
+}
+
+/// Configuration record for all packets written by this encoder.
+pub fn Encoder.configuration(e: Encoder) -> Vec<u8> {
+    encode_config(e.format, e.cols, e.rows, e.crc, e.gop == 1)
+}
+
+/// Pixel layout expected by this encoder.
+pub fn Encoder.format(e: Encoder) -> PixelFormat {
+    e.format
+}
+
+/// Exact input byte length required for each frame.
+pub fn Encoder.frame_bytes(e: Encoder) -> u64 {
+    e.frame_bytes
+}
+
+/// Whether the next encoded frame will be emitted as a keyframe (always `true`
+/// when `gop == 1`, initially, immediately after `reset()`, and after a
+/// mid-frame encode error).
+pub fn Encoder.next_is_keyframe(e: Encoder) -> bool {
+    e.gop == 1 || e.frame_in_gop == 0
+}
+
+/// Force the next encoded frame on a stateful (`gop != 1`) stream to be a fresh
+/// keyframe, resetting all per-slice range-coder states. No-op when `gop == 1`.
+pub fn Encoder.reset(mut e: Encoder) {
+    e.frame_in_gop = 0
+}
+
+/// Encode one frame into `packet`, reusing its capacity. `packet` is cleared on
+/// entry and on error. A wrong `pixels.len()` fails with `Error.InvalidBuffer`
+/// without altering retained GOP state. For 10- and 12-bit formats, any `u16`
+/// sample with nonzero upper bits (`>= 1 << bits`) fails with `Error.InvalidBuffer`;
+/// on `gop != 1` streams, any mid-frame error (such as an invalid sample or a
+/// slice exceeding 16 MiB − 1) clears `packet` and forces the next frame to be a
+/// fresh keyframe so retained contexts never diverge from the decoder.
+pub fn Encoder.encode_into(mut e: Encoder, pixels: [u8], mut packet: Vec<u8>) fails { Error } {
+    packet.clear()
+    if pixels.len() != e.frame_bytes { fail .InvalidBuffer }
+    if e.gop != 1 {
+        let keyframe = e.frame_in_gop == 0
+        let res: Result<u8, Error> = try {
+            encode_slices_inter_into(
+                e.size, e.format, e.cols, e.rows, e.crc, e.quant, keyframe,
+                pixels, mut e.states, mut e.rct_ring, mut e.wide_ring, mut packet,
+            )?
+            .Ok(0u8)
+        } catch { err => .Err(err) }
+        if res is .Err(err) {
+            e.frame_in_gop = 0
+            fail err
+        }
+        if e.gop == 0 {
+            e.frame_in_gop = 1
+        } else {
+            let next = e.frame_in_gop + 1
+            e.frame_in_gop = if next == e.gop { 0 } else { next }
+        }
+        return
+    }
+    if fmt_is_rgb(e.format) {
+        if fmt_bits(e.format) > 8 {
+            encode_slices_rct_wide_into(e.size, e.format, e.cols, e.rows, e.crc, e.quant, pixels, mut e.states, mut e.wide_ring, mut packet)?
+        } else {
+            encode_slices_rct_into(e.size, e.format, e.cols, e.rows, e.crc, e.quant, pixels, mut e.states, mut e.rct_ring, mut packet)?
+        }
+    } else if fmt_bits(e.format) > 8 {
+        encode_slices_wide_into(e.size, e.format, e.cols, e.rows, e.crc, e.quant, pixels, mut e.states, mut e.wide_ring, mut packet)?
+    } else {
+        encode_slices_into(e.size, e.format, e.cols, e.rows, e.crc, e.quant, pixels, mut e.states, mut packet)?
+    }
+}
+
+/// Encode one frame into a new byte buffer.
+pub fn Encoder.encode(mut e: Encoder, pixels: [u8]) -> Vec<u8> fails { Error } {
+    if pixels.len() != e.frame_bytes { fail .InvalidBuffer }
+    let packet = Vec.with_capacity_u8(e.frame_bytes / 2)
+    e.encode_into(pixels, mut packet)?
+    packet
+}
+
+/// Write one 2×2 CRC-protected YUV 4:2:0 keyframe. Keep `configuration()` separate.
+pub fn encode(size: Size, yuv420p: [u8]) -> Vec<u8> fails { Error } {
+    let n = size.byte_len()?
+    if yuv420p.len() != n { fail .InvalidBuffer }
+    let q = encoder_quant()
+    let states: Vec<u8> = []
+    let packet = Vec.with_capacity_u8(n / 2)
+    encode_slices_into(size, .Yuv420p, 2, 2, true, q, yuv420p, mut states, mut packet)?
+    packet
+}

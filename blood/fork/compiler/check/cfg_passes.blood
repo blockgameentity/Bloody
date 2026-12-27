@@ -1,0 +1,520 @@
+namespace blood.check;
+
+/// One index per graph, shared by preconditions, loop proofs and interval queries.
+pub struct CfgPassIndex {
+    joins: Vec<Vec<(blood.cfg.BlockId, blood.cfg.TempId)>>
+    temp_blocks: Vec<blood.cfg.BlockId>
+    defs: Vec<Option<blood.cfg.OpId>>
+    blocks: Vec<blood.cfg.BlockId>
+    predecessors: Vec<Vec<blood.cfg.BlockId>>
+    fills: Vec<Vec<blood.cfg.OpId>>
+    written_locals: Set<blood.LocalId>
+}
+
+/// Future writes are known before an open graph has emitted their operations.
+pub struct CfgSourceWrites { params: Set<u32>, names: Set<str>, unknown: bool }
+
+/// Select the owning method from graph origins, then include its not-yet-emitted expressions.
+priv fn cfg_source_scope(d: blood.Def, g: blood.cfg.Cfg) -> Set<u32> {
+    let origins: Set<u32> = []
+    for span in g.spans.rows { if span is .Some(value) { let _ = origins.insert(value) } }
+    for block in g.blocks.rows { if block.term_span is .Some(value) { let _ = origins.insert(value) } }
+    let methods: Vec<blood.DefOp> = match d.kind {
+        blood.DefKind.Impl { ops } | blood.DefKind.Layer { ops } => ops.clone()
+        blood.DefKind.Service { ops, defaults: .Some(methods), .. }
+        | blood.DefKind.Trait { ops, defaults: .Some(methods), .. } => [blood.service_method(ops[m.op.to_u64()], m.body) for m in methods.bodies if m.op.to_u64() < ops.len()]
+        _ => {
+            let all: Set<u32> = []
+            for i in 0..d.exprs.len() { let _ = all.insert(i.to_u32()) }
+            return all
+        }
+    }
+    let selected: Set<u32> = []
+    for method in methods {
+        let pending: Vec<u32> = [method.func.body.id.to_u32()]
+        for e in method.func.pre { pending.push(e.id.to_u32()) }
+        for e in method.func.post { pending.push(e.id.to_u32()) }
+        let reached: Set<u32> = []
+        let belongs = false
+        while pending.len() != 0 {
+            let e = pending.pop() ?? break
+            if e.to_u64() >= d.exprs.len() || !reached.insert(e) { continue }
+            if origins.contains(e) { belongs = true }
+            pending.append_move(move blood.Walk.children(d.exprs[e.to_u64()]))
+        }
+        if belongs { for e in reached.items_view() { let _ = selected.insert(e) } }
+    }
+    selected
+}
+
+priv fn cfg_dot_patch_status(patches: Vec<SealPatch>, expr: u32) -> u8 {
+    // 0: unsettled, 1: settled non-mut, 2: settled mut receiver
+    for p in patches {
+        match p {
+            SealPatch.DotCall { expr: id, recv_access, .. } if id == expr =>
+                return if recv_access is .Some(blood.Binder.Mut) { 2u8 } else { 1u8 }
+            SealPatch.DotCopy { expr: id, .. } | SealPatch.DotOwner { expr: id, .. } | SealPatch.DotVariant { expr: id, .. } | SealPatch.TryOk { expr: id, .. } if id == expr =>
+                return 1u8
+            _ => ()
+        }
+    }
+    0u8
+}
+
+/// How `cfg_source_writes` treats `DefRef.Open` dot calls whose receiver lacks written `mut`.
+/// Live builder snapshots pass `Live` (consulting `patches` and treating unsettled calls as
+/// writes); a fully checked `Cfg` (`law_walk`, `refined_law_needs_cfg`) passes `Checked`
+/// because every auto-`mut` receiver is already lowered into `g` (`Use.Mut`, `Binder.Mut`, or
+/// `writes_elements`).
+@derive(Copy)
+priv enum SourceDotMode { Checked, Live }
+
+/// The node under `start`'s fields and indexes, or `None` when that path is cyclic or leaves the arena.
+priv fn cfg_place_root(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> Option<std.meta.Expr> {
+    let n = exprs.len()
+    loop (root: std.meta.Expr = start, steps: u64 = 0) {
+        if root.id >= n { break Option.None }
+        match exprs[root.id] {
+            std.meta.ExprNode.Field { base } | std.meta.ExprNode.Index { base } => {
+                if steps + 1 >= n { break Option.None }
+                continue(base, steps + 1)
+            }
+            _ => break Option.Some(root)
+        }
+    }
+}
+
+/// Record the local or parameter a write through `start` reaches. A path with no root may reach any
+/// local; a root that is neither counts as unknown only when `unknown_on_other`.
+priv fn cfg_record_write_root(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr, mut out: CfgSourceWrites, unknown_on_other: bool) {
+    match cfg_place_root(exprs, start) {
+        Option.None => out.unknown = true
+        Option.Some(root) => match exprs[root.id] {
+            std.meta.ExprNode.Local { name } => { let _ = out.names.insert(name.clone()) }
+            std.meta.ExprNode.Param { index } => { let _ = out.params.insert(index) }
+            _ => if unknown_on_other { out.unknown = true }
+        }
+    }
+}
+
+priv fn cfg_source_writes(d: blood.Def, selected: Set<u32>, dot_mode: SourceDotMode, patches: Vec<SealPatch>) -> CfgSourceWrites {
+    let out = CfgSourceWrites { params: [], names: [], unknown: false }
+    for i in selected.items_view() {
+        let e = d.exprs[i.to_u64()]
+        if e is std.meta.ExprNode.TailLoop { inits } {
+            for init in inits { let _ = out.names.insert(init.name.clone()) }
+        }
+        let places: Vec<std.meta.Expr> = match e {
+            std.meta.ExprNode.Assign { place } => [place]
+            std.meta.ExprNode.Call { callee, has_member, args, .. } => {
+                let inout = [a.value for a in args if a.convention is std.meta.Convention.Inout]
+                if dot_mode is SourceDotMode.Live && !has_member && args.len() != 0 && callee.id < d.refs.len() && d.refs[callee.id] is blood.DefRef.Open {
+                    match cfg_dot_patch_status(patches, i) {
+                        2u8 => inout.push(args[0].value)
+                        0u8 => cfg_record_write_root(d.exprs, args[0].value, mut out, false)
+                        _ => ()
+                    }
+                }
+                inout
+            }
+            std.meta.ExprNode.CallClosure { args } =>
+                [a.value for a in args if a.convention is std.meta.Convention.Inout]
+            _ => []
+        }
+        for place in places { cfg_record_write_root(d.exprs, place, mut out, true) }
+    }
+    out
+}
+
+pub fn cfg_pass_index(g: blood.cfg.Cfg, source: Option<blood.Def>) -> CfgPassIndex {
+    match source {
+        .Some(d) => cfg_pass_index_with_source(g, d, SourceDotMode.Live, [], false)
+        .None => cfg_pass_index_core(g, [], CfgSourceWrites { params: [], names: [], unknown: false }, false)
+    }
+}
+
+priv fn cfg_pass_index_with_source(g: blood.cfg.Cfg, d: blood.Def, dot_mode: SourceDotMode, patches: Vec<SealPatch>, counted_law: bool) -> CfgPassIndex {
+    let writes = cfg_source_writes(d, cfg_source_scope(d, g), dot_mode, patches)
+    cfg_pass_index_core(g, d.exprs, writes, counted_law)
+}
+
+priv fn cfg_pass_index_core(g: blood.cfg.Cfg, exprs: Vec<std.meta.ExprNode>, writes: CfgSourceWrites, counted_law: bool) -> CfgPassIndex {
+    let out = CfgPassIndex {
+        joins: Vec.filled(g.temps.rows.len(), Vec.new<(blood.cfg.BlockId, blood.cfg.TempId)>()),
+        temp_blocks: Vec.filled(g.temps.rows.len(), g.entry),
+        defs: Vec.filled(g.temps.rows.len(), Option<blood.cfg.OpId>.None),
+        blocks: Vec.filled(g.ops.rows.len(), g.entry),
+        predecessors: Vec.filled(g.blocks.rows.len(), Vec.new<blood.cfg.BlockId>()),
+        fills: Vec.filled(g.places.rows.len(), Vec.new<blood.cfg.OpId>()),
+        written_locals: []
+    }
+    let initialized: Set<blood.LocalId> = []
+    if writes.unknown {
+        for i in 0..g.locals.rows.len() { let _ = out.written_locals.insert(blood.Ordinal.of(i)) }
+    }
+    for i in 0..g.header.param_count.to_u64() {
+        if writes.params.contains(i.to_u32()) { let _ = out.written_locals.insert(blood.Ordinal.of(i)) }
+    }
+    for bi in 0..g.blocks.rows.len() {
+        for id in g.blocks.rows[bi].ops { out.blocks[blood.Ordinal.index(id)] = blood.Ordinal.of(bi) }
+        let block = g.blocks.rows[bi]
+        for param in block.params { out.temp_blocks[blood.Ordinal.index(param.temp)] = blood.Ordinal.of(bi) }
+        let targets = blood.cfg.term_targets(block.term)
+        for to in targets { out.predecessors[blood.Ordinal.index(to)].push(blood.Ordinal.of(bi)) }
+        for edge in block.edge_args {
+            if edge.edge.to_u64() >= targets.len() { continue }
+            let dest = g.blocks.rows[blood.Ordinal.index(targets[edge.edge.to_u64()])]
+            for k in 0..dest.params.len() {
+                if k < edge.args.len() { out.joins[blood.Ordinal.index(dest.params[k].temp)].push((blood.Ordinal.of(bi), edge.args[k])) }
+            }
+        }
+    }
+    for oi in 0..g.ops.rows.len() {
+        let id: blood.cfg.OpId = blood.Ordinal.of(oi)
+        let op = g.ops.rows[oi]
+        if op.defined_temp() is .Some(value) {
+            out.defs[blood.Ordinal.index(value)] = Option.Some(id)
+            out.temp_blocks[blood.Ordinal.index(value)] = out.blocks[oi]
+        }
+        if op is blood.cfg.Op.Bind { local } {
+            if !initialized.insert(local) || blood.Ordinal.index(local) < g.header.param_count.to_u64() {
+                let _ = out.written_locals.insert(local)
+            }
+        }
+        if op is blood.cfg.Op.Fill { dst } {
+            out.fills[blood.Ordinal.index(dst)].push(id)
+            let p = g.places.rows[blood.Ordinal.index(dst)]
+            if p.root is blood.cfg.Root.Local { local } {
+                let first = initialized.insert(local)
+                // A `for`'s counter steps every iteration, its first fill included, though a graph
+                // still being written may hold only that one: only the counted-loop law, which
+                // reasons about the steps itself, may treat it as written once.
+                let for_fill = false
+                let scaffold = false
+                if exprs.len() != 0 && g.op_span(id) is .Some(e) && e.to_u64() < exprs.len() {
+                    match exprs[e.to_u64()] {
+                        std.meta.ExprNode.For => { for_fill = true; scaffold = counted_law }
+                        std.meta.ExprNode.Recur { args } => scaffold = counted_law && args.len() == 0
+                        _ => ()
+                    }
+                }
+                if blood.Ordinal.index(local) < g.header.param_count.to_u64() || (for_fill && !counted_law) || (!first && !scaffold) {
+                    let _ = out.written_locals.insert(local)
+                }
+            }
+        }
+    }
+    let has_writes = exprs.len() != 0 && (writes.names.len() != 0 || writes.params.len() != 0)
+    if has_writes {
+        let reads_memo: Map<u32, bool> = Map.new()
+        for site in g.uses.rows {
+            if blood.Ordinal.index(site.op) < g.spans.rows.len() && g.places.rows[blood.Ordinal.index(site.place)].root is .Local { local } &&
+                !out.written_locals.contains(local) && g.op_span(site.op) is .Some(e) {
+                let hit = match reads_memo.get_cloned(e) {
+                    .Some(cached) => cached
+                    .None => {
+                        let found = cfg_source_reads_written(exprs, e, writes)
+                        reads_memo.insert(e, found)
+                        found
+                    }
+                }
+                if hit { let _ = out.written_locals.insert(local) }
+            }
+        }
+    }
+    blood.cfg.collect_body_mutations(g, g.uses.rows, out.defs, mut out.written_locals)
+    if g.closures.rows.len() != 0 {
+        for li in 0..g.locals.rows.len() { let _ = initialized.insert(blood.Ordinal.of(li)) }
+        blood.cfg.collect_closures_writes(g, initialized, mut out.written_locals)
+    }
+    out
+}
+
+/// Whether the expression a use is spanned with reads a name the source writes anywhere. A read
+/// takes the span of whatever expression materialised it (a call, a `let`, an `if`, a tuple…),
+/// so every subexpression counts: missing one would let a later write go unseen. A use spanned
+/// with a `for` itself is its scaffold (the counter, the bound, the sequence), which reads only
+/// the loop's source: its body's reads carry their own spans.
+priv fn cfg_source_reads_written(exprs: Vec<std.meta.ExprNode>, origin: u32, writes: CfgSourceWrites) -> bool {
+    let start: Vec<u32> = if origin.to_u64() < exprs.len() && exprs[origin.to_u64()] is std.meta.ExprNode.For { each } {
+        match each.source {
+            std.meta.ForSource.Range { start, end } => [start.id.to_u32(), end.id.to_u32()]
+            std.meta.ForSource.Seq { seq, .. } => [seq.id.to_u32()]
+        }
+    } else { [origin] }
+    let pending: Vec<u32> = start
+    let seen: Set<u32> = []
+    while pending.len() != 0 {
+        let e = pending.pop() ?? break
+        if e.to_u64() >= exprs.len() || !seen.insert(e) { continue }
+        match exprs[e.to_u64()] {
+            std.meta.ExprNode.Local { name } if writes.names.contains(name) => return true
+            std.meta.ExprNode.Param { index } if writes.params.contains(index) => return true
+            node => {
+                let kids = blood.Walk.children(node)
+                pending.append_move(move kids)
+            }
+        }
+    }
+    false
+}
+
+priv fn cfg_arg_ty(g: blood.cfg.Cfg, a: blood.cfg.Arg) -> blood.TyId {
+    match a {
+        blood.cfg.Arg.Temp { temp } => g.temp_ty(temp)
+        blood.cfg.Arg.Site { site } => g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)].ty
+    }
+}
+
+priv fn cfg_word_max(g: blood.cfg.Cfg, a: blood.cfg.Arg) -> Option<u64> {
+    let t = blood.Ordinal.index(cfg_arg_ty(g, a))
+    if t < g.types.nodes.len() && g.types.nodes[t] is blood.TyNode.Int { signed: false, bits } {
+        if bits == 8 || bits == 16 || bits == 32 || bits == 64 { .Some(law_word_max(bits)) } else { .None }
+    } else { .None }
+}
+
+priv fn cfg_pre_range(g: blood.cfg.Cfg, ix: CfgPassIndex, a: blood.cfg.Arg) -> Option<IntSpan> {
+    let max = cfg_word_max(g, a) ?? return .None
+    if a is blood.cfg.Arg.Temp { temp } && ix.defs[blood.Ordinal.index(temp)] is .Some(id) {
+        match g.ops.rows[blood.Ordinal.index(id)] {
+            blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Lit { bits } } =>
+                return if bits <= max { .Some(IntSpan { lo: bits, hi: bits }) } else { .None }
+            blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.Cast, args } if args.len() == 1 => {
+                let from = cfg_word_max(g, args[0]) ?? max
+                return .Some(IntSpan { lo: 0, hi: if from < max { from } else { max } })
+            }
+            _ => ()
+        }
+    }
+    .Some(IntSpan { lo: 0, hi: max })
+}
+
+priv fn cfg_pre_clause(g: blood.cfg.Cfg, ix: CfgPassIndex, args: Vec<blood.cfg.Arg>, target: blood.Def, f: blood.DefFn, e: std.meta.Expr) -> PreDecision {
+    if e.id >= target.exprs.len() { return PreDecision.Unknown }
+    if target.exprs[e.id] is std.meta.ExprNode.Binary { op, lhs, rhs } && lhs.id < target.exprs.len() && rhs.id < target.exprs.len() &&
+        target.exprs[lhs.id] is std.meta.ExprNode.Param { index } && index.to_u64() < args.len() &&
+        target.exprs[rhs.id] is std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: 0, low } } {
+        if f.params[index.to_u64()].binder is std.meta.Binder.View { ty } && ty.id < target.types.len() &&
+            target.types[ty.id] is std.meta.TyNode.Scalar { kind } {
+            let a = args[index.to_u64()]
+            if cfg_word_max(g, a) is .Some(max) && low <= max &&
+                sig_type_scalar(kind) == g.types.nodes[blood.Ordinal.index(cfg_arg_ty(g, a))] &&
+                cfg_pre_range(g, ix, a) is .Some(span) { return pre_cmp(op, span, low) }
+        }
+    }
+    PreDecision.Unknown
+}
+
+pub fn pre_direct_call_cfg(g: blood.cfg.Cfg, ix: CfgPassIndex, id: blood.cfg.OpId, env: blood.Sigs, rows: Vec<blood.ingest.Lineage>, defs: Map<blood.ingest.Lineage, blood.Def>) -> PreDecision {
+    if g.ops.rows[blood.Ordinal.index(id)] is blood.cfg.Op.Call { callee: blood.Callee.Slot { slot }, args } && slot.to_u64() < env.slot.len() {
+        let row = env.slot[slot.to_u64()].to_u64()
+        if row < rows.len() && defs.get_cloned(rows[row]) is .Some(d) && d.kind is blood.DefKind.Fn { func } &&
+            func.pre.len() != 0 && func.params.len() == args.len() {
+            let answer = PreDecision.Proven
+            for e in func.pre {
+                match cfg_pre_clause(g, ix, args, d, func, e) {
+                    PreDecision.Violated => return PreDecision.Violated
+                    PreDecision.Unknown => answer = PreDecision.Unknown
+                    PreDecision.Proven => ()
+                }
+            }
+            return answer
+        }
+    }
+    PreDecision.Unknown
+}
+
+pub fn check_call_preconditions_cfg(g: blood.cfg.Cfg, env: blood.Sigs, rows: Vec<blood.ingest.Lineage>, defs: Map<blood.ingest.Lineage, blood.Def>) fails { blood.Rejected } {
+    if defs.len() == 0 { return }
+    let ix = cfg_pass_index(g, Option.None)
+    for oi in 0..g.ops.rows.len() {
+        let id: blood.cfg.OpId = blood.Ordinal.of(oi)
+        if g.ops.rows[oi] is blood.cfg.Op.Call { callee: blood.Callee.Slot { slot } } && slot.to_u64() < env.slot.len() {
+            let row = env.slot[slot.to_u64()].to_u64()
+            if row < env.sig_count() {
+                let sig = env.sig_view(row)
+                if sig.node is blood.SigNode.Fn { has_requires: true } &&
+                    pre_direct_call_cfg(g, ix, id, env, rows, defs) is PreDecision.Violated {
+                    fail reject(g.op_site(id), blood.Code.ContractViolationStatic, [])
+                }
+            }
+        }
+    }
+    for closure in g.closures.rows { check_call_preconditions_cfg(closure.body, env, rows, defs)? }
+}
+
+/// Clause membership survives deferred ops appended after the body. A shared block uses
+/// explicit ops; a clause-owned block includes every op spliced into it during finalization.
+pub fn cfg_clause_ops(g: blood.cfg.Cfg, clause_blocks: Set<blood.cfg.BlockId>, clause_ops: Set<blood.cfg.OpId>) -> Set<blood.cfg.OpId> fails { blood.Unsupported } {
+    let out = clause_ops.clone()
+    for bb in clause_blocks.items_view() {
+        if blood.Ordinal.index(bb) >= g.blocks.rows.len() { fail missing(blood.Site.Whole, blood.Construct.Malformed) }
+        for id in g.blocks.rows[blood.Ordinal.index(bb)].ops { let _ = out.insert(id) }
+    }
+    for id in out.items_view() {
+        if blood.Ordinal.index(id) >= g.ops.rows.len() { fail missing(blood.Site.Whole, blood.Construct.Malformed) }
+    }
+    out
+}
+
+priv fn contract_arg(g: blood.cfg.Cfg, eid: blood.EvidenceId) -> Option<ContractArg> {
+    let i = blood.Ordinal.index(eid)
+    if i >= g.evidence.len() { return .None }
+    let .Bound { param, bound } = g.evidence[i] else { return .None }
+    .Some(.Bound { param, bound })
+}
+
+priv fn contract_helper(g: blood.cfg.Cfg, closed: blood.Sigs, id: blood.cfg.OpId, slot: u16, evidence: Vec<blood.EvidenceId>) -> Option<LawEdge> fails { blood.Unsupported } {
+    let row = cfg_op_slot_row(g, closed, id, slot)?
+    let bad = missing(g.op_site(id), blood.Construct.Totality)
+    let def = closed.defs.get(row.to_u64()) ?? fail bad
+    let bindings: Vec<ContractArg> = []
+    for eid in evidence {
+        if blood.Ordinal.index(eid) >= g.evidence.len() { fail bad }
+        bindings.push(contract_arg(g, eid) ?? return .None)
+    }
+    .Some(LawEdge { def, op: .None, bindings })
+}
+
+pub fn contract_clause_targets_cfg(g: blood.cfg.Cfg, closed: blood.Sigs, clause_blocks: Set<blood.cfg.BlockId>, clause_ops: Set<blood.cfg.OpId>) -> Vec<LawEdge> fails { blood.Unsupported } {
+    let selected = cfg_clause_ops(g, clause_blocks, clause_ops)?
+    let out: Vec<LawEdge> = []
+    for oi in 0..g.ops.rows.len() {
+        let id: blood.cfg.OpId = blood.Ordinal.of(oi)
+        if !selected.contains(id) { continue }
+        match g.ops.rows[oi] {
+            .Call { callee: .Slot { slot }, evidence, .. } => {
+                if move contract_helper(g, closed, id, slot, evidence)? is .Some(edge) { cfg_law_push(mut out, move edge) }
+            }
+            blood.cfg.Op.Call { callee: blood.Callee.Op { slot, op }, evidence, .. } if evidence.len() == 1 => {
+                if contract_arg(g, evidence[0]) is .None { cfg_law_push(mut out, cfg_op_edge(g, closed, id, slot, op, evidence)?) }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn cfg_call_fails(g: blood.cfg.Cfg, ix: CfgPassIndex, id: blood.cfg.OpId) -> bool {
+    let block = g.blocks.rows[blood.Ordinal.index(ix.blocks[blood.Ordinal.index(id)])]
+    block.term is blood.cfg.Term.Fallible && block.ops.len() != 0 && block.ops[block.ops.len() - 1] == id
+}
+
+pub fn check_contract_totality_cfg(g: blood.cfg.Cfg, closed: blood.Sigs, certs: Vec<LawCert>, clause_blocks: Set<blood.cfg.BlockId>, clause_ops: Set<blood.cfg.OpId>) -> Vec<ContractBound> fails { blood.Rejected, blood.Unsupported } {
+    let bounds: Vec<ContractBound> = []
+    let ix = cfg_pass_index(g, Option.None)
+    let selected = cfg_clause_ops(g, clause_blocks, clause_ops)?
+    for oi in 0..g.ops.rows.len() {
+        let id: blood.cfg.OpId = blood.Ordinal.of(oi)
+        if selected.contains(id) {
+            if g.ops.rows[oi] is blood.cfg.Op.Call { callee, evidence, conventions } {
+                let at = g.op_site(id)
+                if cfg_call_fails(g, ix, id) { fail missing(at, blood.Construct.Requires) }
+                for c in conventions { if !(c is blood.Binder.View) { fail missing(at, blood.Construct.Requires) } }
+                match callee {
+                    blood.Callee.SelfRef | blood.Callee.Member => fail reject(at, blood.Code.TotalityViolation, [])
+                    blood.Callee.Slot { slot } => {
+                        let row = cfg_op_slot_row(g, closed, id, slot)?
+                        let sig = closed.sig_view(row.to_u64())
+                        if sig.node is blood.SigNode.Refined
+                            && (sig.generics.len() != 0 || !refine_call_is_check(g, g.blocks.rows, id, ix.blocks[oi]))
+                        {
+                            fail reject(at, blood.Code.TotalityViolation, [])
+                        }
+                        let edge = contract_helper(g, closed, id, slot, evidence)? ?? fail reject(at, blood.Code.TotalityViolation, [])
+                        let cert = law_certificate(certs, edge) ?? fail reject(at, blood.Code.TotalityViolation, [])
+                        for b in cert.bounds { bounds.push(ContractBound { at, ..b }) }
+                    }
+                    blood.Callee.Op { slot, op } => {
+                        if evidence.len() != 1 { fail missing(at, blood.Construct.Requires) }
+                        if contract_arg(g, evidence[0]) is .Some(arg) {
+                            bounds.push(ContractBound { arg, op, at })
+                            continue
+                        }
+                        let edge = cfg_op_edge(g, closed, id, slot, op, evidence)?
+                        if !law_covers(certs, edge) {
+                            fail reject(at, blood.Code.TotalityViolation, [])
+                        }
+                    }
+                    _ => fail missing(at, blood.Construct.Requires)
+                }
+            }
+        }
+    }
+    bounds
+}
+
+pub fn cfg_law_fn_def(ctx: CfgLawContext, n: blood.cfg.OpId, slot: u16) -> blood.Hash fails { blood.Unsupported } {
+    let row = cfg_op_slot_row(ctx.g, ctx.env, n, slot)?
+    let sig = ctx.env.sig_view(row.to_u64())
+    match sig.node {
+        blood.SigNode.Fn { needs, intrinsic, .. } => {
+            if needs.len() != 0 { fail cfg_law_gap(ctx, n, blood.Feature.Service) }
+            if intrinsic is Option.Some { fail cfg_law_gap(ctx, n, law_construct(blood.Construct.IntrinsicBody)) }
+            ctx.env.defs[row.to_u64()]
+        }
+        blood.SigNode.Refined => {
+            let oi = blood.Ordinal.index(n)
+            if sig.generics.len() != 0
+                || oi >= ctx.ix.blocks.len()
+                || !refine_call_is_check(ctx.g, ctx.g.blocks.rows, n, ctx.ix.blocks[oi])
+            {
+                fail cfg_law_gap(ctx, n, law_construct(blood.Construct.Refinement))
+            }
+            ctx.env.defs[row.to_u64()]
+        }
+        blood.SigNode.Service { .. } => fail cfg_law_gap(ctx, n, blood.Feature.Service),
+        _ => fail cfg_law_gap(ctx, n, law_construct(blood.Construct.Malformed))
+    }
+}
+
+priv fn cfg_op_edge(g: blood.cfg.Cfg, env: blood.Sigs, n: blood.cfg.OpId, slot: u16, op: u32, evidence: Vec<blood.EvidenceId>) -> LawEdge fails { blood.Unsupported } {
+    let at = g.op_site(n)
+    let bad = blood.Unsupported { site: at, feature: law_construct(blood.Construct.Malformed) }
+    let row = cfg_op_slot_row(g, env, n, slot)?
+    let sig = env.sig_view(row.to_u64())
+    let methods: Vec<blood.SigOp> = match sig.node {
+        blood.SigNode.Trait { ops, .. } => ops.clone(),
+        blood.SigNode.Service { .. } => fail blood.Unsupported { site: at, feature: blood.Feature.Service },
+        _ => fail bad
+    }
+    if op.to_u64() >= methods.len() { fail bad }
+    if evidence.len() == 0 { fail blood.Unsupported { site: at, feature: blood.Feature.Generics } }
+    let chosen = blood.Ordinal.index(evidence[0])
+    if chosen >= g.evidence.len() { fail bad }
+    let impl_slot = match g.evidence[chosen] {
+        blood.Evidence.Impl { slot: path, .. } => path.clone(),
+        blood.Evidence.Bound { .. } => fail blood.Unsupported { site: at, feature: blood.Feature.Generics }
+    }
+    let impl_row = cfg_op_row_at(g, env, n, Option.None, impl_slot)?
+    let impl_sig = env.sig_view(impl_row.to_u64())
+    match impl_sig.node {
+        blood.SigNode.Impl { target, ops, .. } => {
+            if cfg_op_row_at(g, env, n, Option.Some(impl_row), target)? != row { fail bad }
+            let k = law_impl_op(methods, ops, op) ?? fail blood.Unsupported { site: at, feature: law_construct(blood.Construct.ImplOps) }
+            LawEdge { def: env.defs[impl_row.to_u64()], op: Option<u32>.Some(k) }
+        }
+        _ => fail bad
+    }
+}
+
+priv fn cfg_op_slot_row(g: blood.cfg.Cfg, env: blood.Sigs, n: blood.cfg.OpId, slot: u16) -> u32 fails { blood.Unsupported } {
+    let bad = blood.Unsupported { site: g.op_site(n), feature: law_construct(blood.Construct.UnsignedDep) }
+    let row = env.slot.get(slot.to_u64()) ?? fail bad
+    if row == std.u32.MAX || row.to_u64() >= env.sig_count() { fail bad }
+    row
+}
+
+priv fn cfg_op_row_at(g: blood.cfg.Cfg, env: blood.Sigs, n: blood.cfg.OpId, home: Option<u32>, path: blood.SlotPath) -> u32 fails { blood.Unsupported } {
+    let start: u32 = match home {
+        .Some(row) => if row == std.u32.MAX {
+            fail blood.Unsupported { site: g.op_site(n), feature: law_construct(blood.Construct.Malformed) }
+        } else { row }
+        .None => std.u32.MAX
+    }
+    let Option.Some(row) = blood.row_from(env, start, path) else {
+        fail blood.Unsupported { site: g.op_site(n), feature: law_construct(blood.Construct.Malformed) }
+    }
+    row
+}
+

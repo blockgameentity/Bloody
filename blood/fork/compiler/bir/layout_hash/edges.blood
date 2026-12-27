@@ -1,0 +1,447 @@
+/// Cached `TyNoms` dependency summaries and nominal edge discovery
+/// (`collect_ty_nominals`, `collect_nominal_edges`) for `layout_hash.blood`.
+namespace compiler
+
+@inline
+priv fn push_dedup_tail(mut xs: Vec<u64>, start: u64, tok: u64) -> bool {
+    if xs.len() == start || xs[xs.len() - 1] != tok {
+        xs.push(tok)
+        true
+    } else {
+        false
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn emit_summary_slice(off: u64, len: u64, mut ordered: Vec<u64>, mut seen_nom: Set<u64>, mut walk: LayoutWalk) {
+    for i in 0..len {
+        walk.edge_nom_emit_visits += 1
+        let k = walk.ty_nom_pool[off + i]
+        if seen_nom.insert(k) { ordered.push(k) }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn push_pool_slice_rev(pool: Vec<u64>, off: u64, len: u64, mut stack: Vec<u64>) {
+    let i = len
+    while i > 0 {
+        i -= 1
+        stack.push(pool[off + i])
+    }
+}
+
+@inline
+priv fn clear_ty_nom_seen(mut walk: LayoutWalk) {
+    if walk.ty_nom_seen.len() > 0 { walk.ty_nom_seen.clear() }
+}
+
+@inline
+@overflow(wrap)
+priv fn push_unique_pool_u64(mut pool: Vec<u64>, mut seen: Set<u64>, pool_start: u64, val: u64) -> bool {
+    let cur = pool.len() - pool_start
+    if seen.len() > 0 {
+        if !seen.insert(val) { return false }
+        pool.push(val)
+        return true
+    }
+    for i in 0..cur {
+        if pool[pool_start + i] == val { return false }
+    }
+    if cur >= TY_NOM_LINEAR_CAP {
+        for i in 0..cur { let _ = seen.insert(pool[pool_start + i]) }
+        let _ = seen.insert(val)
+    }
+    pool.push(val)
+    true
+}
+
+/// Mark every type currently on the active DFS path (identified by its exit frame) as `Bad`.
+/// Every active node can reach the failing OOB, cached-`Bad`, or cyclic node regardless of caller.
+@overflow(wrap)
+priv fn mark_active_ty_bad(stack: Vec<u64>, mut walk: LayoutWalk) {
+    for i in 0..stack.len() {
+        let raw = stack[i]
+        if (raw & 1) != 0 {
+            walk.ty_noms.insert((raw >> 1).to_u32(), bad_ty_noms())
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn reverse_tail_u64(mut xs: Vec<u64>, from: u64) {
+    let n = xs.len()
+    if n <= from + 1 { return }
+    let lo = from
+    let hi = n - 1
+    while lo < hi {
+        let tmp = xs[lo]
+        xs[lo] = xs[hi]
+        xs[hi] = tmp
+        lo += 1
+        hi -= 1
+    }
+}
+
+/// Inspect one direct child `c` of an active compound node. Returns `false` when `c` is out of
+/// range, cached as `Bad`, or active on the DFS path. Otherwise appends any non-primitive,
+/// non-empty child token to `frame_children[start..]` (skipping consecutive duplicates) and pushes
+/// uncached compound children onto `stack`.
+@inline
+priv fn push_ty_nom_child(
+    env: LayoutEnv,
+    c: u32,
+    start: u64,
+    active: Set<u32>,
+    walk: LayoutWalk,
+    mut frame_children: Vec<u64>,
+    mut stack: Vec<u64>,
+) -> bool {
+    let ci = c.to_u64()
+    if ci >= env.types.len() { return false }
+    match env.types[ci] {
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Str | BirTypeNode.Simd { .. } => true
+        BirTypeNode.Struct { def } => {
+            let _ = push_dedup_tail(mut frame_children, start, nominal_key(NominalKind.Struct, def))
+            true
+        }
+        BirTypeNode.Enum { def } => {
+            let _ = push_dedup_tail(mut frame_children, start, nominal_key(NominalKind.Enum, def))
+            true
+        }
+        _ => {
+            if active.contains(c) { return false }
+            let canon = c
+            let need_push = match walk.ty_noms.get_view(c) {
+                .Some(entry) => {
+                    let .Some(res) = unwrap_ty_noms_alias(walk, c, entry.to_owned()) else { return false }
+                    canon = res.ty
+                    match res.entry.kind {
+                        TyNomsKind.Bad | TyNomsKind.Alias => return false
+                        TyNomsKind.Summary => if res.entry.len == 0 { return true } else { false }
+                        TyNomsKind.NodesCold | TyNomsKind.NodesWarm => false
+                    }
+                }
+                .None => true
+            }
+            let tok = ty_nom_child_tok(canon)
+            if push_dedup_tail(mut frame_children, start, tok) && need_push {
+                stack.push(ci << 1)
+            }
+            true
+        }
+    }
+}
+
+/// Build a completed `CachedTyNoms` for a compound type whose direct children are stored in
+/// `frame_children[start..end]` in left-to-right order (all tag-2 children already cached cleanly).
+@overflow(wrap)
+priv fn build_ty_noms(frame_children: Vec<u64>, start: u64, end: u64, mut walk: LayoutWalk) -> CachedTyNoms {
+    let has_any = false
+    let first_tok: u64 = 0
+    let all_same = true
+    let can_summarize = true
+    for i in start..end {
+        let tok = frame_children[i]
+        if ty_nom_is_child(tok) {
+            let .Some(res) = resolve_ty_noms(walk, nominal_key_def(tok)) else { return bad_ty_noms() }
+            match res.entry.kind {
+                TyNomsKind.Bad | TyNomsKind.Alias => return bad_ty_noms()
+                TyNomsKind.Summary => {
+                    if res.entry.len == 0 { continue }
+                    if res.entry.len > TY_NOM_SUMMARY_CAP { can_summarize = false }
+                }
+                TyNomsKind.NodesCold | TyNomsKind.NodesWarm => { can_summarize = false }
+            }
+            tok = ty_nom_child_tok(res.ty)
+        }
+        if !has_any {
+            has_any = true
+            first_tok = tok
+        } else if tok != first_tok {
+            all_same = false
+        }
+    }
+    if !has_any { return empty_ty_noms() }
+    if all_same {
+        if ty_nom_is_child(first_tok) {
+            return alias_ty_noms(nominal_key_def(first_tok))
+        }
+        let off = walk.ty_nom_pool.len()
+        walk.ty_nom_pool.push(first_tok)
+        return CachedTyNoms { kind: TyNomsKind.Summary, off, len: 1 }
+    }
+    let pool_start = walk.ty_nom_pool.len()
+    if can_summarize {
+        let overflowed = false
+        for i in start..end {
+            let tok = frame_children[i]
+            if !ty_nom_is_child(tok) {
+                let _ = push_unique_pool_u64(mut walk.ty_nom_pool, mut walk.ty_nom_seen, pool_start, tok)
+                if walk.ty_nom_pool.len() - pool_start > TY_NOM_SUMMARY_CAP { overflowed = true; break }
+                continue
+            }
+            let .Some(res) = resolve_ty_noms(walk, nominal_key_def(tok)) else {
+                walk.ty_nom_pool.truncate(pool_start)
+                clear_ty_nom_seen(mut walk)
+                return bad_ty_noms()
+            }
+            let c_off = res.entry.off
+            let c_len = res.entry.len
+            for j in 0..c_len {
+                let k = walk.ty_nom_pool[c_off + j]
+                let _ = push_unique_pool_u64(mut walk.ty_nom_pool, mut walk.ty_nom_seen, pool_start, k)
+                if walk.ty_nom_pool.len() - pool_start > TY_NOM_SUMMARY_CAP { overflowed = true; break }
+            }
+            if overflowed { break }
+        }
+        clear_ty_nom_seen(mut walk)
+        if !overflowed {
+            return CachedTyNoms { kind: TyNomsKind.Summary, off: pool_start, len: walk.ty_nom_pool.len() - pool_start }
+        }
+        walk.ty_nom_pool.truncate(pool_start)
+    }
+    for i in start..end {
+        let tok = frame_children[i]
+        if ty_nom_is_child(tok) {
+            let .Some(res) = resolve_ty_noms(walk, nominal_key_def(tok)) else {
+                walk.ty_nom_pool.truncate(pool_start)
+                clear_ty_nom_seen(mut walk)
+                return bad_ty_noms()
+            }
+            if res.entry.kind is TyNomsKind.Summary && res.entry.len == 0 { continue }
+            tok = ty_nom_child_tok(res.ty)
+        }
+        let _ = push_unique_pool_u64(mut walk.ty_nom_pool, mut walk.ty_nom_seen, pool_start, tok)
+    }
+    clear_ty_nom_seen(mut walk)
+    CachedTyNoms { kind: TyNomsKind.NodesCold, off: pool_start, len: walk.ty_nom_pool.len() - pool_start }
+}
+
+/// Populate `walk.ty_noms` for an uncached compound `root_ty` in iterative post-order, never
+/// caching a partial summary for an active DFS node. Returns `false` on an out-of-range type or a
+/// non-nominal cycle (marking every active ancestor `Bad`).
+@overflow(wrap)
+priv fn ensure_ty_noms(env: LayoutEnv, root_ty: u32, mut walk: LayoutWalk) -> bool {
+    let active: Set<u32> = Set.new()
+    let stack: Vec<u64> = [root_ty.to_u64() << 1]
+    let frame_children: Vec<u64> = []
+    let frame_starts: Vec<u64> = []
+    loop {
+        let raw = stack.pop() ?? break
+        let ty = (raw >> 1).to_u32()
+        if (raw & 1) != 0 {
+            let _ = active.remove(ty)
+            let start = frame_starts.pop() ?? 0
+            let built = build_ty_noms(frame_children, start, frame_children.len(), mut walk)
+            frame_children.truncate(start)
+            walk.ty_noms.insert(ty, built)
+            if built.kind is TyNomsKind.Bad {
+                mark_active_ty_bad(stack, mut walk)
+                return false
+            }
+            continue
+        }
+        if active.contains(ty) {
+            mark_active_ty_bad(stack, mut walk)
+            return false
+        }
+        if walk.ty_noms.get_view(ty) is .Some(entry) {
+            if entry.kind is TyNomsKind.Bad {
+                mark_active_ty_bad(stack, mut walk)
+                return false
+            }
+            continue
+        }
+        let ti = ty.to_u64()
+        if ti >= env.types.len() {
+            mark_active_ty_bad(stack, mut walk)
+            return false
+        }
+        let _ = active.insert(ty)
+        stack.push((ti << 1) | 1)
+        let start = frame_children.len()
+        let stack_base = stack.len()
+        let ok = match env.types[ti] {
+            BirTypeNode.Buf { elem } | BirTypeNode.Slice { elem } | BirTypeNode.View { elem }
+            | BirTypeNode.Mut { elem } | BirTypeNode.Array { elem, .. } | BirTypeNode.RuntimeCell { elem, .. } =>
+                push_ty_nom_child(env, elem, start, active, walk, mut frame_children, mut stack)
+            BirTypeNode.Tuple { items } => for i in 0..items.len() {
+                walk.edge_tuple_item_visits += 1
+                if !push_ty_nom_child(env, items[i], start, active, walk, mut frame_children, mut stack) {
+                    break false
+                }
+            } else { true }
+            BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret, .. } =>
+                (for i in 0..params.len() {
+                    if !push_ty_nom_child(env, params[i].ty, start, active, walk, mut frame_children, mut stack) {
+                        break false
+                    }
+                } else { true }) && push_ty_nom_child(env, ret, start, active, walk, mut frame_children, mut stack)
+            BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Str
+            | BirTypeNode.Simd { .. } | BirTypeNode.Struct { .. } | BirTypeNode.Enum { .. } => false
+        }
+        if !ok {
+            mark_active_ty_bad(stack, mut walk)
+            return false
+        }
+        if frame_children.len() == start {
+            let _ = stack.pop() ?? 0u64
+            let _ = active.remove(ty)
+            walk.ty_noms.insert(ty, empty_ty_noms())
+            continue
+        }
+        frame_starts.push(start)
+        reverse_tail_u64(mut stack, stack_base)
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn emit_cached_ty_noms(
+    root_ty: u32,
+    entry: CachedTyNoms,
+    mut ordered: Vec<u64>,
+    mut seen_nom: Set<u64>,
+    mut seen_ty: Set<u32>,
+    mut walk: LayoutWalk,
+) -> bool {
+    let .Some(res) = unwrap_ty_noms_alias(walk, root_ty, entry) else { return false }
+    let canon_ty = res.ty
+    let cur = res.entry
+    match cur.kind {
+        TyNomsKind.Bad | TyNomsKind.Alias => false
+        TyNomsKind.Summary => {
+            if cur.len == 0 || !seen_ty.insert(canon_ty) { return true }
+            emit_summary_slice(cur.off, cur.len, mut ordered, mut seen_nom, mut walk)
+            true
+        }
+        TyNomsKind.NodesCold | TyNomsKind.NodesWarm => {
+            let can_promote = ordered.len() == 0 && seen_nom.len() == 0 && seen_ty.len() == 0
+            if !seen_ty.insert(canon_ty) { return true }
+            let emit_stack: Vec<u64> = []
+            push_pool_slice_rev(walk.ty_nom_pool, cur.off, cur.len, mut emit_stack)
+            loop {
+                let tok = emit_stack.pop() ?? break
+                walk.edge_nom_emit_visits += 1
+                if !ty_nom_is_child(tok) {
+                    if seen_nom.insert(tok) { ordered.push(tok) }
+                    continue
+                }
+                let c = nominal_key_def(tok)
+                if !seen_ty.insert(c) { continue }
+                let .Some(ce) = walk.ty_noms.get_view(c) else { return false }
+                let c_entry = ce.to_owned()
+                match c_entry.kind {
+                    TyNomsKind.Bad | TyNomsKind.Alias => return false
+                    TyNomsKind.Summary => {
+                        emit_summary_slice(c_entry.off, c_entry.len, mut ordered, mut seen_nom, mut walk)
+                    }
+                    TyNomsKind.NodesCold | TyNomsKind.NodesWarm => {
+                        push_pool_slice_rev(walk.ty_nom_pool, c_entry.off, c_entry.len, mut emit_stack)
+                    }
+                }
+            }
+            if can_promote {
+                if cur.kind is TyNomsKind.NodesWarm {
+                    let off = walk.ty_nom_pool.len()
+                    let n = ordered.len()
+                    walk.ty_nom_pool.reserve(n)
+                    for j in 0..n { walk.ty_nom_pool.push(ordered[j]) }
+                    walk.ty_noms.insert(canon_ty, CachedTyNoms { kind: TyNomsKind.Summary, off, len: n })
+                } else {
+                    walk.ty_noms.insert(canon_ty, CachedTyNoms { kind: TyNomsKind.NodesWarm, off: cur.off, len: cur.len })
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Iteratively collect every nominal reachable from `root_ty` (without crossing into nominal
+/// bodies) in left-to-right first-occurrence order, reusing completed per-type summaries stored in
+/// `walk.ty_noms`. Returns `false` on an out-of-range type or a non-nominal `BirTypeNode` cycle.
+@overflow(wrap)
+priv fn collect_ty_nominals(
+    env: LayoutEnv,
+    root_ty: u32,
+    mut ordered: Vec<u64>,
+    mut seen_nom: Set<u64>,
+    mut seen_ty: Set<u32>,
+    mut walk: LayoutWalk,
+) -> bool {
+    let r = root_ty.to_u64()
+    if r >= env.types.len() { return false }
+    match env.types[r] {
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Str | BirTypeNode.Simd { .. } => return true
+        BirTypeNode.Struct { def } => {
+            let k = nominal_key(NominalKind.Struct, def)
+            if seen_nom.insert(k) { ordered.push(k) }
+            return true
+        }
+        BirTypeNode.Enum { def } => {
+            let k = nominal_key(NominalKind.Enum, def)
+            if seen_nom.insert(k) { ordered.push(k) }
+            return true
+        }
+        _ => ()
+    }
+    if seen_ty.contains(root_ty) { return true }
+    if walk.ty_noms.get_view(root_ty) is .Some(entry) {
+        return emit_cached_ty_noms(root_ty, entry.to_owned(), mut ordered, mut seen_nom, mut seen_ty, mut walk)
+    }
+    if !ensure_ty_noms(env, root_ty, mut walk) { return false }
+    let .Some(entry) = walk.ty_noms.get_view(root_ty) else { return false }
+    emit_cached_ty_noms(root_ty, entry.to_owned(), mut ordered, mut seen_nom, mut seen_ty, mut walk)
+}
+
+@overflow(wrap)
+priv fn collect_nominal_edges(env: LayoutEnv, key: u64, mut walk: LayoutWalk) -> NominalEdges {
+    let kind = nominal_key_kind(key)
+    let def = nominal_key_def(key)
+    let ok_kind = match kind {
+        NominalKind.Struct => env.structs.contains(def) && !env.enums.contains(def)
+        NominalKind.Enum => env.enums.contains(def) && !env.structs.contains(def)
+    }
+    if !ok_kind { return NominalEdges { ordered: [], group: [], has_gap: true } }
+    let ordered: Vec<u64> = []
+    let seen_nom: Set<u64> = Set.new()
+    let seen_ty: Set<u32> = Set.new()
+    match kind {
+        NominalKind.Struct => {
+            let .Some(s) = env.structs.get_view(def) else { return NominalEdges { ordered: [], group: [], has_gap: true } }
+            for i in 0..s.fields.len() {
+                if !collect_ty_nominals(env, s.fields[i].ty, mut ordered, mut seen_nom, mut seen_ty, mut walk) {
+                    return NominalEdges { ordered: [], group: [], has_gap: true }
+                }
+            }
+            NominalEdges { ordered, group: [], has_gap: false }
+        }
+        NominalKind.Enum => {
+            let .Some(e) = env.enums.get_view(def) else { return NominalEdges { ordered: [], group: [], has_gap: true } }
+            for v in 0..e.variants.len() {
+                let fs = e.variants[v].fields
+                for fi in 0..fs.len() {
+                    if !collect_ty_nominals(env, fs[fi].ty, mut ordered, mut seen_nom, mut seen_ty, mut walk) {
+                        return NominalEdges { ordered: [], group: [], has_gap: true }
+                    }
+                }
+            }
+            let group: Vec<u64> = []
+            let ng = e.group.len()
+            if ng > 0 {
+                let seen_g: Set<u64> = Set.with_capacity(ng)
+                for g in 0..ng {
+                    let gd = e.group[g]
+                    let .Some(gkind) = resolve_nominal_kind(env, gd) else {
+                        return NominalEdges { ordered: [], group: [], has_gap: true }
+                    }
+                    let gkey = nominal_key(gkind, gd)
+                    if seen_g.insert(gkey) { group.push(gkey) }
+                }
+            }
+            NominalEdges { ordered, group, has_gap: false }
+        }
+    }
+}

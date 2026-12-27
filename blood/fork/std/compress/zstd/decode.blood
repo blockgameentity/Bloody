@@ -1,0 +1,408 @@
+/// Zstandard decoder. One-shot and streaming frames share block decoding and entropy state.
+namespace std.compress.zstd
+
+@inline
+priv fn frame_wire_cap(frame_wire: u64) -> u64 {
+    max_u64(SAFE_PREALLOC_CAP, min_u64(min_u64(frame_wire, 2_097_152u64) * 32u64, DEFAULT_MAX_OUT))
+}
+
+/// Upper bound on eager output pre-allocation by walking up to 512 3-byte RFC 8878 block headers
+/// inside the current frame (stopping at `last == 1`), so corrupt/truncated multi-block frames,
+/// trailing skippable frames, and tiny empty compressed blocks allocate 0 B before rejection.
+priv fn frame_prealloc_cap(input: [u8], at: u64, content_size: u64, block_limit: u64, has_ck: bool) -> u64 {
+    let rem: u64 = input.len - at
+    let ck: u64 = if has_ck { 4u64 } else { 0u64 }
+    if block_limit == 0u64 || rem < 3u64 + ck { return 0u64 }
+    let body_end: u64 = input.len - ck
+    let p: u64 = at
+    let reach: u64 = 0u64
+    let has_comp: bool = false
+    for _step in 0u64..512u64 {
+        let bh: BlockHeader = match (try parse_block_header(input[p..body_end], block_limit)).ok() {
+            .Some(v) => v,
+            .None => return 0u64,
+        }
+        let last: bool = bh.last
+        let kind: u64 = block_kind_code(bh.kind)
+        let size: u64 = bh.size
+        let wire: u64 = 3u64 + bh.wire_len()
+        if wire > body_end - p { return 0u64 }
+        let bmax: u64 = if kind == 2u64 {
+            if size < 2u64 { return 0u64 }
+            let empty_lit_seq: bool = input[p + 3u64] == 0u8 && input[p + 4u64] == 0u8
+            if empty_lit_seq && size > 2u64 { return 0u64 }
+            has_comp = true
+            if size == 2u64 || empty_lit_seq { 0u64 }
+            else if size == 3u64 { min_u64(31u64, block_limit) }
+            else if size == 4u64 && input[p + 4u64] == 0u8 { min_u64(4095u64, block_limit) }
+            else { block_limit }
+        } else {
+            size
+        }
+        reach = reach + bmax
+        p = p + wire
+        if last {
+            if (!has_comp && reach != content_size) || content_size > reach { return 0u64 }
+            return min_u64(content_size, frame_wire_cap(p - at))
+        }
+    }
+    let rest: u64 = body_end - p
+    if rest < 3u64 { return 0u64 }
+    let max_more: u64 = rest / 4u64
+    if content_size > reach && (max_more == 0u64 || max_more - 1u64 < (content_size - reach - 1u64) / block_limit) {
+        return 0u64
+    }
+    min_u64(min_u64(reach, content_size), frame_wire_cap(p - at))
+}
+
+/// Frame header fields RFC 8878 makes available before any block is read.
+@derive(Copy)
+priv struct FrameHeader {
+    priv window: u64
+    priv content_size: u64
+    priv has_ck: bool
+    priv has_size: bool
+    priv single: bool
+    priv block_limit: u64
+    priv dict_id: u32
+}
+
+@inline
+priv fn block_kind_code(kind: BlockKind) -> u64 {
+    match kind {
+        BlockKind.Raw => 0u64,
+        BlockKind.Rle => 1u64,
+        BlockKind.Compressed => 2u64,
+    }
+}
+
+@inline
+priv fn frame_dict_bytes(desc: u64) -> u64 {
+    let flag: u64 = desc & 3u64
+    if flag == 3u64 { 4u64 } else { flag }
+}
+
+@inline
+priv fn frame_size_bytes(desc: u64, single: bool) -> u64 {
+    let flag: u64 = desc >> 6u64
+    if flag == 0u64 { if single { 1u64 } else { 0u64 } } else { 1u64 << flag }
+}
+
+/// Total standard-frame header length implied by `descriptor` (`2..=14`, counting from the
+/// descriptor byte and excluding the 4-byte magic). Fails [[Error.Corrupt]] if the reserved
+/// bit (`0x08`) is set.
+pub fn frame_header_len(descriptor: u8) -> u64 fails { Error } {
+    let desc: u64 = descriptor.to_u64()
+    if (desc & 8u64) != 0u64 { fail Error.Corrupt }
+    let single: bool = (desc & 32u64) != 0u64
+    1u64 + (if single { 0u64 } else { 1u64 }) + frame_dict_bytes(desc) + frame_size_bytes(desc, single)
+}
+
+/// Decodes a 3-byte RFC 8878 block header from the start of `input`, rejecting truncation,
+/// reserved block type `3`, and `size > block_limit`.
+@inline
+pub fn parse_block_header(input: [u8], block_limit: u64) -> BlockHeader fails { Error } {
+    if input.len < 3u64 { fail Error.Truncated }
+    let bits: u64 = std.bytes.load_u24_le(input, 0).to_u64()
+    let size: u64 = bits >> 3u64
+    let kind: BlockKind = match (bits >> 1u64) & 3u64 {
+        0u64 => BlockKind.Raw,
+        1u64 => BlockKind.Rle,
+        2u64 => BlockKind.Compressed,
+        _ => fail Error.Corrupt,
+    }
+    if size > block_limit { fail Error.Corrupt }
+    BlockHeader { last: (bits & 1u64) != 0u64, kind: kind, size: size }
+}
+
+@inline
+priv fn frame_header_info(fh: FrameHeader, header_len: u64) -> FrameHeaderInfo {
+    FrameHeaderInfo {
+        window: fh.window,
+        content_size: if fh.has_size { Option.Some(fh.content_size) } else { Option.None },
+        dict_id: fh.dict_id,
+        has_checksum: fh.has_ck,
+        single_segment: fh.single,
+        header_len: header_len,
+    }
+}
+
+/// Parses a frame header starting at its descriptor byte `at` (advancing it), rejecting reserved
+/// bits and `Window_Log > MAX_DECODE_WINDOW_LOG` while leaving the 2 GiB [[MAX_DECODE_WINDOW]] cap
+/// and `remaining_out` check to the caller.
+priv fn parse_frame_header_raw(input: [u8], mut at: u64) -> FrameHeader fails { Error } {
+    let descriptor: u64 = take(input, mut at, 1)?
+    if (descriptor & 8u64) != 0u64 { fail Error.Corrupt }
+    let single: bool = (descriptor & 32u64) != 0u64
+    let size_flag: u64 = descriptor >> 6u64
+    let window: u64 = 0u64
+    if !single {
+        let wd: u64 = take(input, mut at, 1)?
+        let window_log: u64 = MIN_WINDOW_LOG + (wd >> 3u64)
+        // RFC 8878 lets the five-bit exponent name a window log up to 41, but no decoder allocates
+        // one: `zstd` refuses anything above `ZSTD_WINDOWLOG_MAX` (31), and `rg -z` refuses it the
+        // same way. Reject it at the header, before any window state exists.
+        if window_log > MAX_DECODE_WINDOW_LOG { fail Error.Corrupt }
+        let base: u64 = 1u64 << window_log
+        window = base + (base >> 3u64) * (wd & 7u64)
+    }
+    let dict_id: u32 = take(input, mut at, frame_dict_bytes(descriptor))?.to_u32()
+    let size_bytes: u64 = frame_size_bytes(descriptor, single)
+    let content_size: u64 = take(input, mut at, size_bytes)?
+    if size_flag == 1u64 { content_size = content_size + 256u64 }
+    if single { window = content_size }
+    FrameHeader {
+        window: window,
+        content_size: content_size,
+        has_ck: (descriptor & 4u64) != 0u64,
+        has_size: size_bytes != 0u64,
+        single: single,
+        block_limit: min_u64(window, BLOCK_MAX),
+        dict_id: dict_id,
+    }
+}
+
+/// Parses a frame header at `at` (advancing it), enforcing [[MAX_DECODE_WINDOW]] on windowed frames
+/// and bounding a declared `Frame_Content_Size` by the output the caller can still accept.
+priv fn parse_frame_header(input: [u8], mut at: u64, remaining_out: u64) -> FrameHeader fails { Error } {
+    let fh: FrameHeader = parse_frame_header_raw(input, mut at)?
+    if !fh.single && fh.window > MAX_DECODE_WINDOW { fail Error.Corrupt }
+    if fh.has_size && fh.content_size > remaining_out { fail Error.OutputTooLarge }
+    fh
+}
+
+/// Decodes one block payload into `out` at `out_len`, rejecting a block that produces more than
+/// `block_limit` bytes (the RFC 8878 per-block bound).
+priv fn decode_block(
+    payload: [u8], kind: u64, size: u64,
+    block_limit: u64, limit: u64, alloc_cap: u64, dict: [u8], dict_huff: [u16], dict_seq: [u64], frame_before: u64, exact_cap: bool,
+    mut frame: FrameState, mut out: buf<u8>, mut out_len: u64,
+) fails { Error } {
+    let before: u64 = out_len
+    if kind == 1u64 {
+        if payload.len < 1u64 { fail Error.Truncated }
+        let byte: u8 = payload[0]
+        if size > 0u64 {
+            ensure_out(mut out, out_len, size, limit, alloc_cap, exact_cap)?
+            fill_buf_fast(mut out, out_len, size, byte)
+            out_len = out_len + size
+        }
+    } else if kind == 0u64 {
+        if payload.len < size { fail Error.Truncated }
+        if size > 0u64 {
+            ensure_out(mut out, out_len, size, limit, alloc_cap, exact_cap)?
+            out.copy_from_slice(out_len, payload, 0, size)
+            out_len = out_len + size
+        }
+    } else if kind == 2u64 {
+        if size == 0u64 { fail Error.Corrupt }
+        if payload.len < size { fail Error.Truncated }
+        compressed_block(payload[0u64..size], block_limit, limit, alloc_cap, dict, dict_huff, dict_seq, frame_before, exact_cap, mut frame, mut out, mut out_len)?
+    } else {
+        fail Error.Corrupt
+    }
+    if out_len - before > block_limit { fail Error.Corrupt }
+}
+
+priv fn frame_decode(
+    input: [u8], mut at: u64, limit: u64,
+    dp: DictPreload,
+    mut frame: FrameState, mut out: buf<u8>, mut out_len: u64,
+) fails { Error } {
+    let fh: FrameHeader = parse_frame_header(input, mut at, limit - out_len)?
+    if fh.dict_id != 0u32 {
+        if !dp.active { fail Error.UnsupportedDict }
+        if fh.dict_id != dp.id { fail Error.DictMismatch }
+    }
+    let block_limit: u64 = fh.block_limit
+    // Every RFC 8878 standard frame has at least one 3-byte block header; reject truncated headers
+    // before pre-allocating so a crafted tiny input declaring a large content size allocates 0 B.
+    if input.len() - at < 3u64 { fail Error.Truncated }
+    let start: u64 = out_len
+    let frame_limit: u64 = if fh.has_size { start + fh.content_size } else { limit }
+    if fh.has_size && fh.content_size > 0u64 {
+        let pre: u64 = frame_prealloc_cap(input, at, fh.content_size, block_limit, fh.has_ck)
+        if pre > 0u64 {
+            let target: u64 = grow_target(start + pre, frame_limit)
+            if target > out.len() {
+                zstd_grow_u8(mut out, out_len, target)
+            }
+        }
+    }
+    frame_state_reset(mut frame, start, fh.window)
+    if dp.active {
+        frame_preload_dict(dp, mut frame)?
+    }
+    let dcontent: [u8] = dp.content
+    let dhuff: [u16] = dp.huff_rows
+    let dseq: [u64] = dp.seq_rows
+    let xh: std.hash.Xxh64 = std.hash.Xxh64.new(0u64)
+    let hashed_stream: bool = false
+    loop {
+        let bh: BlockHeader = parse_block_header(input[at..input.len()], block_limit)?
+        at = at + 3u64
+        let last: bool = bh.last
+        let blk_out_start: u64 = out_len
+        let frame_before: u64 = out_len - start
+        let wire: u64 = bh.wire_len()
+        if wire > input.len() - at { fail Error.Truncated }
+        let payload: [u8] = input[at..(at + wire)]
+        at = at + wire
+        try {
+            decode_block(payload, block_kind_code(bh.kind), bh.size, block_limit, frame_limit, frame_limit, dcontent, dhuff, dseq, frame_before, false, mut frame, mut out, mut out_len)?
+        } catch {
+            Error.OutputTooLarge => if fh.has_size { fail Error.Corrupt } else { fail Error.OutputTooLarge },
+            other => fail other,
+        }
+        if fh.has_ck && (!last || hashed_stream) {
+            if out_len < blk_out_start || out_len > out.len() { fail Error.Corrupt }
+            xh.update(out.slice_u8(blk_out_start, out_len))
+            hashed_stream = true
+        }
+        if last { break }
+    }
+    if fh.has_size && out_len - start != fh.content_size { fail Error.Corrupt }
+    if fh.has_ck {
+        let expected: u64 = take(input, mut at, 4u64)?
+        let actual: u64 = if hashed_stream { xh.finish() } else { std.hash.xxh64(out.slice_u8(start, out_len), 0u64) } & 0xffffffffu64
+        if actual != expected { fail Error.ChecksumMismatch }
+    }
+}
+
+/// Decodes concatenated standard and skippable frames. `max_out` is a hard upper bound on the
+/// total output, never a sentinel: a frame that would produce even one byte more fails
+/// [[Error.OutputTooLarge]] before that byte is stored, so `max_out == 0` decodes only the
+/// empty result. A caller that trusts its input outright names its own bound (`std.u64.MAX`);
+/// a caller decoding attacker-shaped bytes always passes the exact length it expects, which is
+/// what keeps an RLE frame from expanding a few KiB into gigabytes. deflate, gzip and brotli read
+/// their `max_out` the same way.
+priv fn decompress_scan(
+    input: [u8], max_out: u64, base: u64,
+    dp: DictPreload,
+    mut frame: FrameState, mut out: buf<u8>,
+) -> u64 fails { Error } {
+    let out_len: u64 = base
+    let at: u64 = 0u64
+    let limit: u64 = if max_out > std.u64.MAX - base { std.u64.MAX } else { base + max_out }
+    if input.len() == 0u64 { fail Error.Truncated }
+    while at < input.len() {
+        let magic: u64 = take(input, mut at, 4u64)?
+        if is_skippable_magic(magic) {
+            let size: u64 = take(input, mut at, 4u64)?
+            if size > input.len() - at { fail Error.Truncated }
+            at = at + size
+        } else if magic == FRAME_MAGIC {
+            frame_decode(
+                input, mut at, limit,
+                dp,
+                mut frame, mut out, mut out_len,
+            )?
+        } else {
+            fail Error.BadMagic
+        }
+    }
+    out_len
+}
+
+pub fn decompress(input: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let _ = decompress_into(input, max_out, mut out)?
+    out
+}
+
+/// Decodes standard and skippable frames using `dict` as past history and preloaded entropy
+/// tables. A frame carrying a nonzero Dictionary_ID must match `dict.id()`; dictionaries with no
+/// ID (raw content, or a formatted dictionary whose Dictionary_ID is 0) serve frames whose
+/// Dictionary_ID is 0.
+pub fn decompress_with_dict(input: [u8], dict: Dict, max_out: u64) -> Vec<u8> fails { Error } {
+    let out: buf<u8> = std.buf.new<u8>()
+    let frame: FrameState = frame_state_new()
+    let raw: [u8] = dict.raw.view_of()
+    let content: [u8] = raw[dict.content_off..raw.len()]
+    let dhuff: [u16] = if dict.has_tables { dict.huff_rows.slice(0u64, dict.huff_rows.len()) } else { [] }
+    let dseq: [u64] = if dict.has_tables { dict.seq_rows.slice(0u64, dict.seq_rows.len()) } else { [] }
+    let dp: DictPreload = DictPreload {
+        active: true, has_tables: dict.has_tables, id: dict.id,
+        r0: dict.r0, r1: dict.r1, r2: dict.r2,
+        huff_log: dict.huff_log, ll: dict.ll, of: dict.of, ml: dict.ml,
+        content: content, huff_rows: dhuff, seq_rows: dseq,
+    }
+    let out_len: u64 = decompress_scan(
+        input, max_out, 0u64,
+        dp,
+        mut frame, mut out,
+    )?
+    out.truncate(out_len)
+    Vec<u8> { items: move out }
+}
+
+/// Decodes onto the end of `out` using `scratch` for reusable Huffman, FSE and literal buffers,
+/// returning the bytes appended; `max_out` bounds only the bytes this call appends (`0` admits
+/// only an empty result). On failure `out` keeps its prior contents and `scratch` is reset.
+pub fn decompress_with_scratch_into(input: [u8], max_out: u64, mut scratch: DecompressScratch, mut out: Vec<u8>) -> u64 fails { Error } {
+    let base: u64 = out.len()
+    let dp: DictPreload = DictPreload {
+        active: false, has_tables: false, id: 0u32,
+        r0: 1u64, r1: 4u64, r2: 8u64,
+        huff_log: 0u64, ll: seq_meta_new(), of: seq_meta_new(), ml: seq_meta_new(),
+        content: [], huff_rows: [], seq_rows: [],
+    }
+    let out_len: u64 = try {
+        decompress_scan(input, max_out, base, dp, mut scratch.frame, mut out.items)?
+    } catch {
+        err => { frame_state_reset(mut scratch.frame, 0u64, 0u64); out.truncate(base); fail err }
+    }
+    out.truncate(out_len)
+    out_len - base
+}
+
+/// Decodes onto the end of `out` and returns the bytes appended; `max_out` bounds only the
+/// bytes this call appends. On failure `out` keeps its prior contents.
+pub fn decompress_into(input: [u8], max_out: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let scratch: DecompressScratch = DecompressScratch.new()
+    decompress_with_scratch_into(input, max_out, mut scratch, mut out)?
+}
+
+/// Parses a standard frame header starting at its descriptor byte (without the 4-byte magic).
+/// `header_len` counts from the descriptor byte (`2..=14`). Accepts `Window_Log == 31` mantissas
+/// above [[MAX_DECODE_WINDOW]] (up to `4_026_531_840` bytes) so callers such as listing or custom
+/// window policies can enforce their own `WindowTooLarge` cap before [[MAX_DECODE_WINDOW]], while
+/// still rejecting reserved bits and `Window_Log > MAX_DECODE_WINDOW_LOG`.
+pub fn parse_frame_descriptor(input: [u8]) -> FrameHeaderInfo fails { Error } {
+    let at: u64 = 0u64
+    let fh: FrameHeader = parse_frame_header_raw(input, mut at)?
+    frame_header_info(fh, at)
+}
+
+/// Reads the structural fields of the first standard frame header without decoding any block.
+pub fn inspect_frame_header(input: [u8]) -> FrameHeaderInfo fails { Error } {
+    let at: u64 = 0u64
+    let magic: u64 = take(input, mut at, 4u64)?
+    if magic != FRAME_MAGIC { fail Error.BadMagic }
+    let fh: FrameHeader = parse_frame_header(input, mut at, std.u64.MAX)?
+    frame_header_info(fh, at)
+}
+
+/// Walks one complete RFC 8878 standard frame starting at byte 0 of `input` (magic, header, block
+/// headers and payloads, and optional 4-byte content checksum) without decompressing blocks or
+/// verifying the checksum. Returns `(header, frame_len)` with `frame_len <= input.len`. Rejects
+/// skippable frames (`BadMagic`), truncation (`Truncated`), and invalid headers, windows above
+/// [[MAX_DECODE_WINDOW]], or invalid block headers (`Corrupt`).
+pub fn scan_frame(input: [u8]) -> (FrameHeaderInfo, u64) fails { Error } {
+    let info: FrameHeaderInfo = inspect_frame_header(input)?
+    let at: u64 = info.header_len
+    let block_limit: u64 = min_u64(info.window, BLOCK_MAX)
+    loop {
+        let bh: BlockHeader = parse_block_header(input[at..input.len], block_limit)?
+        at = at + 3u64
+        let wire: u64 = bh.wire_len()
+        if wire > input.len - at { fail Error.Truncated }
+        at = at + wire
+        if bh.last { break }
+    }
+    if info.has_checksum {
+        if input.len - at < 4u64 { fail Error.Truncated }
+        at = at + 4u64
+    }
+    (info, at)
+}

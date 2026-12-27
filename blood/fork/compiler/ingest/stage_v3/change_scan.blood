@@ -1,0 +1,869 @@
+/// Incremental change detection, hit predicates, digest tracking, and derive-shadow scans.
+namespace blood.ingest;
+
+priv fn sv3_trait_outputs_changed(before: Map<Lineage, TraitDeriveOutputs>, after: Map<Lineage, TraitDeriveOutputs>) -> bool {
+    if before.len() != after.len() { return true }
+    for i in 0..before.len() {
+        let lin = before.keys.get(i)
+        match after.get_view(lin) {
+            .Some(cur) => if cur != before.values.get(i) { return true }
+            .None => return true
+        }
+    }
+    false
+}
+
+priv fn sv3_same_pkgs(a: Vec<blood.PkgMeta>, b: Vec<blood.PkgMeta>) -> bool {
+    a.len() == b.len() && for i in 0..a.len() { if !(a[i] == b[i]) { break false } } else { true }
+}
+
+/// Effective trust tier `file` resolves with under `pkgs` — an upper bound of
+/// `blood.resolve.realm_def_trusted`: `trust` (`unit_trust`) when a package table is present, or
+/// the path-based `blood.resolve.realm_file` realm when `pkgs` is empty (where `compiler/` and
+/// non-normalized `std/` paths resolve above `User`; `realm_file` ignores the binding namespace for
+/// `compiler/`).
+priv fn sv3_effective_trust(pkgs: Vec<blood.PkgMeta>, file: str, trust: blood.PackageTrust) -> blood.PackageTrust {
+    if pkgs.len() > 0 { return trust }
+    match blood.resolve.realm_file(file) {
+        blood.resolve.Realm.Std => blood.PackageTrust.Std
+        blood.resolve.Realm.Compiler => blood.PackageTrust.Compiler
+        blood.resolve.Realm.User => blood.PackageTrust.User
+    }
+}
+
+priv fn sv3_is_std(pkgs: Vec<blood.PkgMeta>, file: str) -> bool {
+    let trust = if pkgs.len() > 0 { unit_trust(pkgs, file) } else { blood.PackageTrust.User }
+    sv3_effective_trust(pkgs, file, trust) is blood.PackageTrust.Std
+}
+
+priv fn sv3_file_reclassified(file: str, before_pkgs: Vec<blood.PkgMeta>, after_pkgs: Vec<blood.PkgMeta>) -> bool {
+    let before_trust = unit_trust(before_pkgs, file)
+    let after_trust = unit_trust(after_pkgs, file)
+    let before_slot = dir_pkg_slot(before_pkgs, file)
+    let after_slot = dir_pkg_slot(after_pkgs, file)
+    let before_ext = before_slot != 0 && before_pkgs[before_slot - 1].is_external
+    let after_ext = after_slot != 0 && after_pkgs[after_slot - 1].is_external
+    let ext_changed = before_ext != after_ext
+        || (before_ext && before_pkgs[before_slot - 1].name != after_pkgs[after_slot - 1].name)
+    before_trust != after_trust
+        || pkg_id_of_path(before_pkgs, file) != pkg_id_of_path(after_pkgs, file)
+        || sv3_effective_trust(before_pkgs, file, before_trust) != sv3_effective_trust(after_pkgs, file, after_trust)
+        || ext_changed
+}
+
+/// Whether any file already present in `ix` (`by_file`, `entries`, `trait_outputs` including
+/// rows merged from `frozen.trait_outputs`, or `frozen.privs`) changes trust realm or package id
+/// across `pkgs`. Fails closed if `frozen.privs` is malformed.
+priv fn sv3_any_base_file_reclassified(
+    ix: NameIndex,
+    before_pkgs: Vec<blood.PkgMeta>,
+    after_pkgs: Vec<blood.PkgMeta>,
+) -> bool {
+    for file in ix.by_file.keys_view() {
+        if sv3_file_reclassified(file, before_pkgs, after_pkgs) { return true }
+    }
+    let seen: Set<str> = Set.new<str>()
+    for i in 0..ix.entries.len() {
+        let file = UnitOrigin.path(ix.entries.values.get(i).owner)
+        if ix.by_file.index_of_str_opt(file) is .Some(_) || !seen.insert_str_view(file) { continue }
+        if sv3_file_reclassified(file, before_pkgs, after_pkgs) { return true }
+    }
+    for i in 0..ix.trait_outputs.len() {
+        let file = ix.trait_outputs.values.get(i).file
+        if ix.by_file.index_of_str_opt(file) is .Some(_) || !seen.insert_str_view(file) { continue }
+        if sv3_file_reclassified(file, before_pkgs, after_pkgs) { return true }
+    }
+    frozen_privs_any_reclassified(ix.frozen.privs, ix.by_file, mut seen, before_pkgs, after_pkgs)
+}
+
+/// Classify `before` entries against `before_pkgs` and `after` entries against `after_pkgs` so a
+/// package-table change moving a `std` bundle out of (or into) `std` or across package boundaries
+/// cannot be skipped during partial restaging.
+priv fn sv3_std_trait_outputs_changed(
+    before: Map<Lineage, TraitDeriveOutputs>,
+    after: Map<Lineage, TraitDeriveOutputs>,
+    before_pkgs: Vec<blood.PkgMeta>,
+    after_pkgs: Vec<blood.PkgMeta>,
+) -> bool {
+    let same_pkgs = sv3_same_pkgs(before_pkgs, after_pkgs)
+    for i in 0..before.len() {
+        let v = before.values.get(i)
+        if !sv3_is_std(before_pkgs, v.file) { continue }
+        match after.get_view(before.keys.get(i)) {
+            .Some(cur) => {
+                if cur != v { return true }
+                if !same_pkgs && (!sv3_is_std(after_pkgs, cur.file)
+                    || pkg_id_of_path(before_pkgs, v.file) != pkg_id_of_path(after_pkgs, cur.file)) {
+                    return true
+                }
+            }
+            .None => return true
+        }
+    }
+    for i in 0..after.len() {
+        let cur = after.values.get(i)
+        if !sv3_is_std(after_pkgs, cur.file) { continue }
+        match before.get_view(after.keys.get(i)) {
+            .Some(prev) => {
+                if prev != cur { return true }
+                if !same_pkgs && (!sv3_is_std(before_pkgs, prev.file)
+                    || pkg_id_of_path(before_pkgs, prev.file) != pkg_id_of_path(after_pkgs, cur.file)) {
+                    return true
+                }
+            }
+            .None => return true
+        }
+    }
+    false
+}
+
+priv fn sv3_pub_hits_changed(changed_pub: Set<str>, name: str) -> bool {
+    if changed_pub.contains_str(name) { return true }
+    if blood.testing_alias(name) is .Some(alt) { return changed_pub.contains_str(alt) }
+    false
+}
+
+priv fn sv3_priv_can_reach(pkgs: Vec<blood.PkgMeta>, caller: str, owner: str, full: str) -> bool {
+    if owner == caller { return true }
+    if pkg_id_of_path(pkgs, owner) != pkg_id_of_path(pkgs, caller) { return false }
+    ix_priv_kin(caller, owner, full, sv3_owner_trust(pkgs, caller), sv3_owner_trust(pkgs, owner))
+}
+
+/// Whether any owner in `changed_priv[name]` can reach `row_file`. When `vis_only` is true, the
+/// owner file itself is skipped (matching `sv3_shadow_priv_touched`): a `file_only` flip only
+/// changes whether other files see the key.
+priv fn sv3_priv_hits_changed(
+    changed_priv: Map<str, Vec<str>>,
+    name: str,
+    row_file: str,
+    before_pkgs: Vec<blood.PkgMeta>,
+    after_pkgs: Vec<blood.PkgMeta>,
+    vis_only: bool,
+) -> bool {
+    if changed_priv.len() == 0 { return false }
+    let .Some(paths) = changed_priv.get_view_str(name) else { return false }
+    for i in 0..paths.len() {
+        let unit_path = paths[i]
+        if vis_only && unit_path == row_file { continue }
+        if sv3_priv_can_reach(before_pkgs, row_file, unit_path, name)
+            || sv3_priv_can_reach(after_pkgs, row_file, unit_path, name)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sv3_own_priv_hits_changed(changed_priv: Map<str, Vec<str>>, name: str, row_file: str) -> bool {
+    let .Some(paths) = changed_priv.get_view_str(name) else { return false }
+    for i in 0..paths.len() { if paths[i] == row_file { return true } }
+    false
+}
+
+priv fn sv3_has_own_priv(ix: NameIndex, file: str, full: str) -> bool {
+    lookup_key(ix, bind_key_of_store_name(vis_private_key(file, full))) is ProbeHit.Hit { .. }
+}
+
+@derive(Copy, Eq)
+priv enum Sv3Walk { Continue, Hit, Blocked }
+
+@derive(Copy, Eq)
+priv enum Sv3PathStep {
+    LocalPriv
+    LexPub
+    RootPub
+    DottedOwnOrPub
+    GuardPriv
+    GuardPub
+    PreludeMember
+    PreludePub
+}
+
+priv fn sv3_prelude_get(mut prelude_opt: Option<Map<str, str>>, name: str) -> Option<str> {
+    if prelude_opt is .None { prelude_opt = .Some(blood.resolve.std_prelude()) }
+    if prelude_opt is .Some(prelude) { prelude.get_cloned_str(name) } else { .None }
+}
+
+priv fn sv3_has_local_priv(ix: NameIndex, file: str, pkg: blood.PackageId, lex: str, leaf: str, trust: Option<blood.PackageTrust>) -> bool {
+    let own_key = BindKey.Item { scope: VisScope.Private { unit_path: file.clone() }, ns: lex.clone(), name: leaf.clone() }
+    lookup_key(ix, own_key) is ProbeHit.Hit { .. }
+        || NameLookup.lookup_priv_pkg(ix, file, pkg, lex, leaf, trust) is ProbeHit.Hit { .. }
+}
+
+/// Walk every resolution and shadow-guard candidate of `raw` from lexical namespace `lex` in
+/// precedence order, stopping on the first `Hit` or `Blocked`. `seg0` is set only for
+/// `PreludeMember`. Every `LocalPriv` / `GuardPriv` is followed by its matching public spelling
+/// (`LexPub`, `RootPub`, or `GuardPub`). `PreludePub` marks terminal plain-name prelude and
+/// dotted companion-namespace targets, distinct from non-binding `GuardPub` shadow guards.
+priv fn sv3_walk_path(
+    lex: str,
+    raw: str,
+    mut prelude_opt: Option<Map<str, str>>,
+    visit: |Sv3PathStep, str, str| -> Sv3Walk,
+) -> Sv3Walk {
+    if raw == "" { return .Continue }
+    let first_dot = dc_first_dot(raw)
+    if first_dot == raw.len {
+        let local_full = blood.declared_join(lex, raw)
+        let r0 = visit(.LocalPriv, local_full, "")
+        if r0 != .Continue { return r0 }
+        if lex != "" {
+            let r1 = visit(.LexPub, local_full, "")
+            if r1 != .Continue { return r1 }
+        }
+        let r2 = visit(.RootPub, raw, "")
+        if r2 != .Continue { return r2 }
+        return if sv3_prelude_get(mut prelude_opt, raw) is .Some(pkey) { visit(.PreludePub, pkey, "") } else { .Continue }
+    }
+    if lex != "" && raw[0u64..first_dot] != "std" {
+        let r = visit(.DottedOwnOrPub, blood.declared_join(lex, raw), "")
+        if r != .Continue { return r }
+    }
+    let r_raw = visit(.DottedOwnOrPub, raw, "")
+    if r_raw != .Continue { return r_raw }
+    let seg0 = raw[0u64..first_dot].clone()
+    let tail = raw[first_dot + 1u64..raw.len].clone()
+    let pbase_opt = sv3_prelude_get(mut prelude_opt, seg0)
+    let comp_opt = blood.resolve.prelude_companion_ns(seg0)
+    if pbase_opt is .None && comp_opt is .None { return .Continue }
+    let lex_seg0 = blood.declared_join(lex, seg0)
+    let rp = visit(.GuardPriv, lex_seg0, "")
+    if rp != .Continue { return rp }
+    if lex != "" {
+        let rl = visit(.GuardPub, lex_seg0, "")
+        if rl != .Continue { return rl }
+    }
+    let rs = visit(.GuardPub, seg0, "")
+    if rs != .Continue { return rs }
+    if pbase_opt is .Some(pbase) {
+        let rm = visit(.PreludeMember, blood.declared_join(pbase, tail), seg0)
+        if rm != .Continue { return rm }
+    }
+    if comp_opt is .Some(cn) {
+        if pbase_opt is .Some(pbase) {
+            let rb = visit(.GuardPub, pbase, "")
+            if rb != .Continue { return rb }
+        }
+        for dot in first_dot + 1u64..raw.len {
+            if raw.byte(dot) != '.' { continue }
+            let pref = raw[0u64..dot].clone()
+            let r_pref = visit(.GuardPub, pref, "")
+            if r_pref != .Continue { return r_pref }
+            if lex != "" {
+                let r_lp = visit(.GuardPub, blood.declared_join(lex, pref), "")
+                if r_lp != .Continue { return r_lp }
+            }
+            if pbase_opt is .Some(pbase) {
+                let r_pm = visit(.GuardPub, blood.declared_join(pbase, raw[first_dot + 1u64..dot].clone()), "")
+                if r_pm != .Continue { return r_pm }
+            }
+        }
+        return visit(.PreludePub, "std.${cn}.${tail}", "")
+    }
+    .Continue
+}
+
+/// Read-only index, package tables, and changed-name sets shared across a change-scan traversal.
+@derive(Copy)
+priv struct ChangeScanCtx {
+    ix: view NameIndex
+    before_pkgs: view Vec<blood.PkgMeta>
+    after_pkgs: view Vec<blood.PkgMeta>
+    changed_pub: view Set<str>
+    changed_priv: view Map<str, Vec<str>>
+    vis_priv: view Map<str, Vec<str>>
+}
+
+/// Borrowed file, lexical namespace, package, and trust context for one path-hit probe.
+@derive(Copy)
+priv struct ChangeScanSite {
+    file: view str
+    lex: view str
+    pkg: blood.PackageId
+    trust: Option<blood.PackageTrust>
+}
+
+/// Whether `ctx.changed_pub` / `ctx.changed_priv` / `ctx.vis_priv` affects the resolution of `raw`
+/// from `(site.file, site.lex)`. Assumes no base file was reclassified (`any_reclassified == false`):
+/// checking `changed_*` before probing `ctx.ix` (entries + `frozen` + `testing_alias`) at each step
+/// guarantees any hit that skips `changed_*` is unchanged and wins over all strictly lower-precedence
+/// spellings. `ctx.vis_priv` is checked inline without cloning a per-row map and skips
+/// `unit_path == site.file`, so `DottedOwnOrPub` never matches it.
+priv fn sv3_path_hits_changed_with_vis(
+    ctx: ChangeScanCtx,
+    site: ChangeScanSite,
+    raw: str,
+    mut prelude_opt: Option<Map<str, str>>,
+) -> bool {
+    sv3_walk_path(site.lex, raw, mut prelude_opt, |step: Sv3PathStep, full: str, seg0: str| -> Sv3Walk {
+        match step {
+            .LocalPriv => {
+                if sv3_priv_hits_changed(ctx.changed_priv, full, site.file, ctx.before_pkgs, ctx.after_pkgs, false)
+                    || sv3_priv_hits_changed(ctx.vis_priv, full, site.file, ctx.before_pkgs, ctx.after_pkgs, true)
+                {
+                    .Hit
+                } else if sv3_has_local_priv(ctx.ix, site.file, site.pkg, site.lex, raw, site.trust) {
+                    .Blocked
+                } else {
+                    .Continue
+                }
+            }
+            .LexPub => {
+                if sv3_pub_hits_changed(ctx.changed_pub, full) { .Hit }
+                else if NameLookup.hit_public_parts(ctx.ix, site.lex, raw) is ProbeHit.Hit { .. } { .Blocked }
+                else { .Continue }
+            }
+            .RootPub => {
+                if sv3_pub_hits_changed(ctx.changed_pub, full) { .Hit }
+                else if NameLookup.hit_public_parts(ctx.ix, "", raw) is ProbeHit.Hit { .. } { .Blocked }
+                else { .Continue }
+            }
+            .DottedOwnOrPub => {
+                if sv3_own_priv_hits_changed(ctx.changed_priv, full, site.file) || sv3_pub_hits_changed(ctx.changed_pub, full) { .Hit }
+                else if sv3_has_own_priv(ctx.ix, site.file, full) || NameLookup.hit_public(ctx.ix, full) is ProbeHit.Hit { .. } { .Blocked }
+                else { .Continue }
+            }
+            .GuardPriv => {
+                if sv3_priv_hits_changed(ctx.changed_priv, full, site.file, ctx.before_pkgs, ctx.after_pkgs, false)
+                    || sv3_priv_hits_changed(ctx.vis_priv, full, site.file, ctx.before_pkgs, ctx.after_pkgs, true)
+                {
+                    .Hit
+                } else {
+                    .Continue
+                }
+            }
+            .GuardPub | .PreludePub => if sv3_pub_hits_changed(ctx.changed_pub, full) { .Hit } else { .Continue }
+            .PreludeMember => {
+                if sv3_pub_hits_changed(ctx.changed_pub, full) {
+                    .Hit
+                } else {
+                    let blocked = (site.lex != "" && NameLookup.hit_public_parts(ctx.ix, site.lex, seg0) is ProbeHit.Hit { .. })
+                        || NameLookup.hit_public_parts(ctx.ix, "", seg0) is ProbeHit.Hit { .. }
+                        || sv3_has_local_priv(ctx.ix, site.file, site.pkg, site.lex, seg0, site.trust)
+                    if !blocked && NameLookup.hit_public(ctx.ix, full) is ProbeHit.Hit { .. } { .Blocked } else { .Continue }
+                }
+            }
+        }
+    }) == .Hit
+}
+
+priv fn sv3_trait_row_hits_changed_ctx(
+    ctx: ChangeScanCtx,
+    tout: TraitDeriveOutputs,
+    row_pkgs: Vec<blood.PkgMeta>,
+    mut prelude_opt: Option<Map<str, str>>,
+) -> bool {
+    let row_file = tout.file
+    let site = ChangeScanSite {
+        file: row_file,
+        lex: tout.lex,
+        pkg: pkg_id_of_path(row_pkgs, row_file),
+        trust: sv3_owner_trust(row_pkgs, row_file),
+    }
+    for ep in tout.expand_derives {
+        if sv3_path_hits_changed_with_vis(ctx, site, ep, mut prelude_opt) {
+            return true
+        }
+    }
+    for spec in tout.outputs {
+        let M1DeriveOut.Named { kind: blood.OutKind.Impl, trait_path, .. } = spec else { continue }
+        if sv3_path_hits_changed_with_vis(ctx, site, trait_path, mut prelude_opt) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sv3_scan_trait_targets(
+    ctx: ChangeScanCtx,
+    rows: Map<Lineage, TraitDeriveOutputs>,
+    row_pkgs: Vec<blood.PkgMeta>,
+    mut prelude_opt: Option<Map<str, str>>,
+    mut any_hit: bool,
+    mut std_hit: bool,
+) {
+    for i in 0..rows.len() {
+        if any_hit && std_hit { return }
+        let tout = rows.values.get(i)
+        if tout.expand_derives.len() == 0 && !dc_has_impl_output(tout.outputs) { continue }
+        let is_std = sv3_is_std(row_pkgs, tout.file)
+        if !is_std && any_hit { continue }
+        if sv3_trait_row_hits_changed_ctx(ctx, tout, row_pkgs, mut prelude_opt) {
+            any_hit = true
+            if is_std { std_hit = true }
+        }
+    }
+}
+
+priv fn sv3_frozen_targets_touched(
+    ix: NameIndex,
+    before_pkgs: Vec<blood.PkgMeta>,
+    after_pkgs: Vec<blood.PkgMeta>,
+    changed_pub: Set<str>,
+    changed_priv: Map<str, Vec<str>>,
+    vis_priv: Map<str, Vec<str>>,
+) -> bool {
+    let prelude_opt: Option<Map<str, str>> = .None
+    let ctx = ChangeScanCtx { ix, before_pkgs, after_pkgs, changed_pub, changed_priv, vis_priv }
+    for pair in ix.frozen.trait_outputs {
+        let tout = pair.1
+        if tout.expand_derives.len() == 0 && !dc_has_impl_output(tout.outputs) { continue }
+        if sv3_trait_row_hits_changed_ctx(ctx, tout, before_pkgs, mut prelude_opt) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sv3_decl_digest(file: str, text: str, span: blood.TextSpan) -> blood.Hash {
+    let lo = span.lo.to_u64()
+    let hi = span.hi.to_u64()
+    if lo >= hi || hi > text.len { return blood.zero_hash() }
+    // Streams `source_digest(file + "\n" + text[lo..hi])` without building the joined copy.
+    let path: [u8] = file
+    let nl: [u8] = "\n"
+    let raw: [u8] = text
+    let digest = std.hash.Blake3.derive_key_from_cv(SOURCE_DIGEST_CV)
+    { digest.update(path); digest.update(nl); digest.update(raw[lo..hi]) }
+    blood.hash_from_bytes(digest.finish())
+}
+
+priv fn sv3_has_digests(ix: NameIndex) -> bool {
+    ix.expand_leaf_digests.len() > 0 || ix.derive_target_digests.len() > 0
+}
+
+priv fn sv3_cached_digest(ix: NameIndex, key: BindKey) -> Option<blood.Hash> {
+    if ix.expand_leaf_digests.get_cloned(key) is .Some(h) { return .Some(h) }
+    ix.derive_target_digests.get_cloned(key)
+}
+
+/// Map each staged non-claim `BindKey` with a cached digest in `ix` to `(info_idx, decl_idx)` once per stage.
+priv fn sv3_index_staged_decls(infos: Vec<M1FileInfo>, ix: NameIndex) -> Map<BindKey, (u64, u64)> {
+    let staged_n: u64 = 0
+    for info in infos { staged_n += info.decls.len() }
+    let track_n = ix.expand_leaf_digests.len() + ix.derive_target_digests.len()
+    let cap = if staged_n < track_n { staged_n } else { track_n }
+    let out: Map<BindKey, (u64, u64)> = Map.with_capacity<BindKey, (u64, u64)>(cap)
+    for i in 0..infos.len() {
+        for j in 0..infos[i].decls.len() {
+            let d = infos[i].decls[j]
+            if d.claim is .None && sv3_cached_digest(ix, d.key) is .Some {
+                out.insert(d.key.clone(), (i, j))
+            }
+        }
+    }
+    out
+}
+
+priv fn sv3_insert_alias(mut out: Set<str>, name: str) {
+    let _ = out.insert_str_view(name)
+    if blood.testing_alias(name) is .Some(alt) { let _ = out.insert_str_view(alt) }
+}
+
+priv fn sv3_collect_path_names(lex: str, raw: str, mut prelude_opt: Option<Map<str, str>>, mut out: Set<str>) {
+    let _ = sv3_walk_path(lex, raw, mut prelude_opt, |step: Sv3PathStep, full: str, _seg0: str| -> Sv3Walk {
+        if step != .LocalPriv && step != .GuardPriv { sv3_insert_alias(mut out, full) }
+        .Continue
+    })
+}
+
+/// Uncached fallback when M1's parsed `Surface` was evicted on an over-budget stage: delegate to
+/// `blood.parse` so attribute and modifier syntax stays exact with the parser.
+priv fn sv3_header_is_trait(text: str, span: blood.TextSpan) -> bool {
+    let lo = span.lo.to_u64()
+    let hi = span.hi.to_u64()
+    if lo >= hi || hi > text.len { return false }
+    if !std.text.is_char_boundary(text, lo) || !std.text.is_char_boundary(text, hi) { return false }
+    let slice = text[lo..hi]
+    if !slice.contains("trait") { return false }
+    let parsed = try { blood.parse(slice)? } catch { blood.Rejected { .. } => return false }
+    parsed.items.len() > 0 && parsed.items[0].kind is blood.SurfaceItemKind.Trait
+}
+
+priv fn sv3_decl_is_trait(cached_surfs: Vec<Option<blood.Surface>>, i: u64, text: str, d: M1DeclRow) -> bool {
+    if !(d.key is BindKey.Item { .. }) { return false }
+    if i < cached_surfs.len() {
+        let .Some(surf) = cached_surfs[i] else { return false }
+        let pos = d.item_idx.to_u64()
+        return pos < surf.items.len() && surf.items[pos].kind is blood.SurfaceItemKind.Trait
+    }
+    sv3_header_is_trait(text, d.span)
+}
+
+/// `blood.declared_join(ns, leaf)` written into `out`, reusing its buffer.
+priv fn sv3_join_into(mut out: str, ns: str, leaf: str) {
+    std.text.clear(mut out)
+    if ns != "" {
+        out.push(ns)
+        out.push(".")
+    }
+    out.push(leaf)
+}
+
+/// Whether `key` names a tracked expand or derive-shadow target. The full name is joined into
+/// `scratch`, so a check allocates nothing per key.
+priv fn sv3_key_digest_tracked_into(ix: NameIndex, expand_names: Set<str>, key: BindKey, mut scratch: str) -> bool {
+    match key {
+        BindKey.Item { scope: VisScope.Public, ns, name } => {
+            sv3_join_into(mut scratch, ns, name)
+            expand_names.contains_str(scratch) || ix.derive_shadow_pub.contains_str(scratch)
+        }
+        BindKey.Item { scope: VisScope.Private { .. }, ns, name } => {
+            sv3_join_into(mut scratch, ns, name)
+            expand_names.contains_str(scratch)
+                || ix.derive_shadow_priv.contains_str(scratch)
+                || ix.derive_shadow_own_priv.contains_str(scratch)
+        }
+        BindKey.Impl { .. } => false
+    }
+}
+
+/// Least staged files and declarations for `sv3_refresh_expand_leaf_digests` to hash on the pool:
+/// below them, as on an incremental edit, the serial pass beats a pool round trip.
+priv const SV3_PAR_DIGEST_MIN_FILES: u64 = 16
+priv const SV3_PAR_DIGEST_MIN_DECLS: u64 = 1024
+
+/// One tracked leaf digest: `infos[file].decls[decl]` hashes to `digest`, kept as an expand leaf
+/// when `is_expand` and as a derive target otherwise.
+@derive(Copy)
+priv struct Sv3LeafDigest {
+    file: u64
+    decl: u64
+    is_expand: bool
+    digest: blood.Hash
+}
+
+/// The leaf digests of `infos[lo..hi]`, in `(file, decl)` order. Pure and keyed by index, so pool
+/// workers run it without cloning a `BindKey`.
+priv fn sv3_leaf_digest_rows(
+    ix: NameIndex,
+    infos: [M1FileInfo],
+    cached_surfs: Vec<Option<blood.Surface>>,
+    delta: IngestDelta,
+    op_order: Vec<u64>,
+    names: Set<str>,
+    has_tracked: bool,
+    lo: u64,
+    hi: u64,
+) -> Vec<Sv3LeafDigest> {
+    let cap: u64 = 0
+    for i in lo..hi { cap += infos[i].decls.len() }
+    let out: Vec<Sv3LeafDigest> = Vec.with_capacity<Sv3LeafDigest>(cap)
+    let scratch = std.text.with_capacity(64u64)
+    for i in lo..hi {
+        let DeltaOp.Upsert { unit } = delta.ops[op_order[i]] else { continue }
+        let file = UnitOrigin.path(infos[i].origin)
+        for j in 0..infos[i].decls.len() {
+            let d = infos[i].decls[j]
+            if d.claim is .Some(_) || !(d.key is BindKey.Item { .. }) { continue }
+            let is_expand = sv3_decl_is_trait(cached_surfs, i, unit.text, d)
+                || (has_tracked && sv3_key_digest_tracked_into(ix, names, d.key, mut scratch))
+            if !is_expand && ix.entries.get_view(d.key) is .None { continue }
+            let h = sv3_decl_digest(file, unit.text, d.span)
+            if h == blood.zero_hash() { continue }
+            out.push(Sv3LeafDigest { file: i, decl: j, is_expand, digest: h })
+        }
+    }
+    out
+}
+
+/// [[sv3_leaf_digest_rows]] over all of `infos`, split across at most `fb_chunks(width, n)`
+/// contiguous file chunks on `PoolTasks`; chunk results stay in file order.
+priv fn sv3_leaf_digest_parts(
+    ix: NameIndex,
+    infos: Vec<M1FileInfo>,
+    cached_surfs: Vec<Option<blood.Surface>>,
+    delta: IngestDelta,
+    op_order: Vec<u64>,
+    names: Set<str>,
+    has_tracked: bool,
+    width: u64,
+) -> Vec<Vec<Sv3LeafDigest>> {
+    let n = infos.len()
+    let files: [M1FileInfo] = infos.view_of()
+    let chunks = fb_chunks(width, n)
+    if chunks <= 1u64 {
+        return [sv3_leaf_digest_rows(ix, files, cached_surfs, delta, op_order, names, has_tracked, 0u64, n)]
+    }
+    let per = (n + chunks - 1u64) / chunks
+    let parts = (n + per - 1u64) / per
+    let spans: Vec<(u64, u64)> = [(c * per, std.num.min(n, (c + 1u64) * per)) for c in 0..parts]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: (u64, u64)| -> Vec<Sv3LeafDigest> {
+            let (lo, hi) = span
+            sv3_leaf_digest_rows(ix, files, cached_surfs, delta, op_order, names, has_tracked, lo, hi)
+        })
+    }
+}
+
+priv fn sv3_refresh_expand_leaf_digests(
+    mut ix: NameIndex,
+    infos: Vec<M1FileInfo>,
+    cached_surfs: Vec<Option<blood.Surface>>,
+    delta: IngestDelta,
+    op_order: Vec<u64>,
+    staged: Set<str>,
+    had_rem: bool,
+    workers: u64,
+) {
+    let big = workers > 1u64 && infos.len() >= SV3_PAR_DIGEST_MIN_FILES && sv3_decl_count(infos) >= SV3_PAR_DIGEST_MIN_DECLS
+    let width = if big && std.perf.steps() == 0u64 { workers } else { 1u64 }
+    sv3_refresh_expand_leaf_digests_width(mut ix, infos, cached_surfs, delta, op_order, staged, had_rem, width)
+}
+
+/// [[sv3_refresh_expand_leaf_digests]] hashing on up to `width` pool workers. Rows merge in
+/// `(file, decl)` order, so every width leaves both maps identical, a later duplicate key winning.
+priv fn sv3_refresh_expand_leaf_digests_width(
+    mut ix: NameIndex,
+    infos: Vec<M1FileInfo>,
+    cached_surfs: Vec<Option<blood.Surface>>,
+    delta: IngestDelta,
+    op_order: Vec<u64>,
+    staged: Set<str>,
+    had_rem: bool,
+    width: u64,
+) {
+    if had_rem || staged.len() > 0 {
+        if ix.expand_leaf_digests.len() > 0 { sv3_prune_digests(mut ix.expand_leaf_digests, ix.entries, staged) }
+        if ix.derive_target_digests.len() > 0 { sv3_prune_digests(mut ix.derive_target_digests, ix.entries, staged) }
+    }
+    if infos.len() == 0 { return }
+    let names: Set<str> = Set.new<str>()
+    let prelude_opt: Option<Map<str, str>> = .None
+    for i in 0..ix.trait_outputs.len() {
+        let tout = ix.trait_outputs.values.get(i)
+        let lex = tout.lex.clone()
+        for ep_ref in tout.expand_derives {
+            let ep = ep_ref.clone()
+            sv3_collect_path_names(lex, ep, mut prelude_opt, mut names)
+        }
+        for spec in tout.outputs {
+            let M1DeriveOut.Named { kind: blood.OutKind.Impl, trait_path, .. } = spec else { continue }
+            let tp = trait_path.clone()
+            sv3_collect_path_names(lex, tp, mut prelude_opt, mut names)
+        }
+    }
+    let has_tracked = names.len() > 0
+        || ix.derive_shadow_pub.len() > 0
+        || ix.derive_shadow_priv.len() > 0
+        || ix.derive_shadow_own_priv.len() > 0
+    let parts = sv3_leaf_digest_parts(ix, infos, cached_surfs, delta, op_order, names, has_tracked, width)
+    let expand_n: u64 = 0
+    let derive_n: u64 = 0
+    for part in parts {
+        for row in part { if row.is_expand { expand_n += 1u64 } else { derive_n += 1u64 } }
+    }
+    if expand_n > 0 { ix.expand_leaf_digests.reserve(expand_n) }
+    if derive_n > 0 { ix.derive_target_digests.reserve(derive_n) }
+    for part in parts {
+        for row in part {
+            let key = infos[row.file].decls[row.decl].key.clone()
+            if row.is_expand { ix.expand_leaf_digests.insert(move key, row.digest) }
+            else { ix.derive_target_digests.insert(move key, row.digest) }
+        }
+    }
+}
+
+priv fn sv3_key_unchanged(
+    ix: NameIndex,
+    infos: Vec<M1FileInfo>,
+    delta: IngestDelta,
+    op_order: Vec<u64>,
+    mut staged_decls_opt: Option<Map<BindKey, (u64, u64)>>,
+    key: BindKey,
+) -> bool {
+    let .Some(old_h) = sv3_cached_digest(ix, key) else { return false }
+    let .Some(entry) = ix.entries.get_view(key) else { return false }
+    let owner = UnitOrigin.path(entry.owner)
+    if staged_decls_opt is .None { staged_decls_opt = .Some(sv3_index_staged_decls(infos, ix)) }
+    let .Some(staged_decls) = staged_decls_opt else { return false }
+    let .Some((i, j)) = staged_decls.get_cloned(key) else { return false }
+    if UnitOrigin.path(infos[i].origin) != owner { return false }
+    let DeltaOp.Upsert { unit } = delta.ops[op_order[i]] else { return false }
+    sv3_decl_digest(owner, unit.text, infos[i].decls[j].span) == old_h
+}
+
+priv fn sv3_record_changed_key(k: BindKey, mut changed_pub: Set<str>, mut changed_priv: Map<str, Vec<str>>) {
+    match k {
+        BindKey.Item { scope: VisScope.Public, ns, name } => {
+            let _ = changed_pub.insert(blood.declared_join(ns, name))
+        }
+        BindKey.Item { scope: VisScope.Private { unit_path }, ns, name } => {
+            let full = blood.declared_join(ns, name)
+            let at = changed_priv.ensure_str<Vec<str>>(full, Vec.new<str>())
+            changed_priv.push_at<str, str>(at, unit_path.clone())
+        }
+        BindKey.Impl { .. } => ()
+    }
+}
+
+/// Split `diff.changed` into `(changed_pub, changed_priv, vis_priv)`. `vis_priv` holds private
+/// keys whose `PrivOwner.file_only` flipped with no edit: `vis_only` (recorded by
+/// `sv3_record_file_only_flips`) or a `file_only_flipped` key whose text digest is unchanged.
+priv fn sv3_collect_changed_names(
+    ix: NameIndex,
+    infos: Vec<M1FileInfo>,
+    delta: IngestDelta,
+    op_order: Vec<u64>,
+    diff: IndexDiff,
+    check_digests: bool,
+    file_only_flipped: Set<BindKey>,
+    vis_only: Set<BindKey>,
+) -> (Set<str>, Map<str, Vec<str>>, Map<str, Vec<str>>) {
+    let changed_pub: Set<str> = Set.new<str>()
+    let changed_priv: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let vis_priv: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let staged_decls_opt: Option<Map<BindKey, (u64, u64)>> = .None
+    for k in diff.changed {
+        // A `file_only` flip leaves the text digest alone, so a flipped key is never unchanged.
+        let vis = vis_only.contains(k)
+        if !vis && check_digests && sv3_key_unchanged(ix, infos, delta, op_order, mut staged_decls_opt, k) {
+            if !file_only_flipped.contains(k) { continue }
+            vis = true
+        }
+        if vis { sv3_record_changed_key(k, mut changed_pub, mut vis_priv) }
+        else { sv3_record_changed_key(k, mut changed_pub, mut changed_priv) }
+    }
+    (changed_pub, changed_priv, vis_priv)
+}
+
+/// Report `(any_hit, std_hit)` when `changed_pub` / `changed_priv` adds, edits, or removes a
+/// binding that affects any `expand_derives` entry or `impl`-output trait in `before` or `after`.
+priv fn sv3_expand_targets_touched(
+    ix: NameIndex,
+    before: Map<Lineage, TraitDeriveOutputs>,
+    after: Map<Lineage, TraitDeriveOutputs>,
+    before_pkgs: Vec<blood.PkgMeta>,
+    after_pkgs: Vec<blood.PkgMeta>,
+    changed_pub: Set<str>,
+    changed_priv: Map<str, Vec<str>>,
+    vis_priv: Map<str, Vec<str>>,
+) -> (bool, bool) {
+    if changed_pub.len() == 0 && changed_priv.len() == 0 && vis_priv.len() == 0 { return (false, false) }
+    let prelude_opt: Option<Map<str, str>> = .None
+    let any_hit = false
+    let std_hit = false
+    let ctx = ChangeScanCtx { ix, before_pkgs, after_pkgs, changed_pub, changed_priv, vis_priv }
+    sv3_scan_trait_targets(ctx, before, before_pkgs, mut prelude_opt, mut any_hit, mut std_hit)
+    sv3_scan_trait_targets(ctx, after, after_pkgs, mut prelude_opt, mut any_hit, mut std_hit)
+    (any_hit, std_hit)
+}
+
+priv fn sv3_file_is_std(before_pkgs: Vec<blood.PkgMeta>, after_pkgs: Vec<blood.PkgMeta>, file: str) -> bool {
+    sv3_is_std(before_pkgs, file) || sv3_is_std(after_pkgs, file)
+}
+
+/// Report `(any_hit, std_hit)` when `changed_pub` / `changed_priv` / `vis_priv` touches a recorded
+/// shadow or resolved-name candidate of an untouched file. When `collect_std` is true, appends every hit
+/// untouched `Std` file to `stale_std` so empty-`trait_outputs` edits remain fail-closed later.
+/// A `vis_priv` key only changed which other files reach it, so it never touches its owner file.
+priv fn sv3_derive_shadow_touched(
+    ix: NameIndex,
+    staged: Set<str>,
+    before_pkgs: Vec<blood.PkgMeta>,
+    after_pkgs: Vec<blood.PkgMeta>,
+    changed_pub: Set<str>,
+    changed_priv: Map<str, Vec<str>>,
+    vis_priv: Map<str, Vec<str>>,
+    mut stale_std: Vec<str>,
+    collect_std: bool,
+) -> (bool, bool) {
+    let any_hit = false
+    let std_hit = false
+    if ix.derive_shadow_pub.len() > 0 && changed_pub.len() > 0 {
+        for full in changed_pub.items_view() {
+            if !collect_std && any_hit && std_hit { return (true, true) }
+            let .Some(files) = ix.derive_shadow_pub.get_view_str(full) else { continue }
+            for file in files.items_view() {
+                if staged.contains(file) { continue }
+                any_hit = true
+                if sv3_file_is_std(before_pkgs, after_pkgs, file) {
+                    std_hit = true
+                    if collect_std { stale_std.push(file.clone()) } else { return (true, true) }
+                }
+            }
+        }
+    }
+    if ix.derive_shadow_priv.len() > 0 {
+        let ctx = ShadowPrivCtx { ix, staged, before_pkgs, after_pkgs, collect_std }
+        let hits = ShadowPrivHits { any_hit, std_hit }
+        if sv3_shadow_priv_touched(ctx, changed_priv, false, mut stale_std, mut hits) {
+            return (true, true)
+        }
+        if sv3_shadow_priv_touched(ctx, vis_priv, true, mut stale_std, mut hits) {
+            return (true, true)
+        }
+        any_hit = hits.any_hit
+        std_hit = hits.std_hit
+    }
+    if ix.derive_shadow_own_priv.len() > 0 && changed_priv.len() > 0 {
+        for i in 0..changed_priv.len() {
+            if !collect_std && any_hit && std_hit { return (true, true) }
+            let full = changed_priv.keys.get(i)
+            let .Some(files) = ix.derive_shadow_own_priv.get_view_str(full) else { continue }
+            let paths = changed_priv.values.get(i)
+            for j in 0..paths.len() {
+                let unit_path = paths[j]
+                if staged.contains(unit_path) || !files.contains_str(unit_path) { continue }
+                any_hit = true
+                if sv3_file_is_std(before_pkgs, after_pkgs, unit_path) {
+                    std_hit = true
+                    if collect_std { stale_std.push(unit_path.clone()) } else { return (true, true) }
+                }
+            }
+        }
+    }
+    (any_hit, std_hit)
+}
+
+/// Read-only index, staged set, package tables, and mode shared across `sv3_shadow_priv_touched` passes.
+priv struct ShadowPrivCtx {
+    priv ix: view NameIndex
+    priv staged: view Set<str>
+    priv before_pkgs: view Vec<blood.PkgMeta>
+    priv after_pkgs: view Vec<blood.PkgMeta>
+    priv collect_std: bool
+}
+
+/// Accumulated `(any_hit, std_hit)` flags threaded through `sv3_shadow_priv_touched`.
+@derive(Copy)
+priv struct ShadowPrivHits {
+    priv any_hit: bool
+    priv std_hit: bool
+}
+
+/// The `derive_shadow_priv` pass of `sv3_derive_shadow_touched` over `changed`. A `vis_only` key
+/// skips its owner file, which sees it whatever its `file_only`. Returns `true` when a scan that
+/// does not `ctx.collect_std` can stop at `(true, true)`.
+priv fn sv3_shadow_priv_touched(
+    ctx: ShadowPrivCtx,
+    changed: Map<str, Vec<str>>,
+    vis_only: bool,
+    mut stale_std: Vec<str>,
+    mut hits: ShadowPrivHits,
+) -> bool {
+    for i in 0..changed.len() {
+        if !ctx.collect_std && hits.any_hit && hits.std_hit { return true }
+        let full = changed.keys.get(i)
+        let .Some(files) = ctx.ix.derive_shadow_priv.get_view_str(full) else { continue }
+        let paths = changed.values.get(i)
+        for file in files.items_view() {
+            if ctx.staged.contains(file) { continue }
+            let reachable = for j in 0..paths.len() {
+                let unit_path = paths[j]
+                if !(vis_only && file == unit_path)
+                    && (sv3_priv_can_reach(ctx.before_pkgs, file, unit_path, full) || sv3_priv_can_reach(ctx.after_pkgs, file, unit_path, full))
+                {
+                    break true
+                }
+            } else { false }
+            if !reachable { continue }
+            hits.any_hit = true
+            if sv3_file_is_std(ctx.before_pkgs, ctx.after_pkgs, file) {
+                hits.std_hit = true
+                if ctx.collect_std { stale_std.push(file.clone()) } else { return true }
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,1523 @@
+/// `@export` purity analysis, C-callable wrapper emission, trap/guarded-leaf helpers,
+/// DLL storage, C ABI slot lowering, and export arena release for `llvm_unit.blood`.
+namespace compiler;
+
+/// Whether `ty` can own or drop heap/cell storage, requiring an `@export` unwind frame.
+priv fn export_ty_needs_frame(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return true }
+    if owns_buf(m, ty, mut memo) { return true }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Buf { .. } | BirTypeNode.Str | BirTypeNode.Fn { .. }
+        | BirTypeNode.Closure { .. } | BirTypeNode.RuntimeCell { .. } => true
+        BirTypeNode.Mut { elem } | BirTypeNode.Slice { elem } => owns_buf(m, elem, mut memo)
+        _ => false
+    }
+}
+
+/// Whether `op` is scope-free: strictly local and never touches `Arena`, heap/copy budgets,
+/// deferred drops, scopes, or any callee that might.
+priv fn export_op_is_scope_free(op: BirOp) -> bool {
+    match op {
+        BirOp.Const { .. }
+        | BirOp.Copy { .. }
+        | BirOp.Unary { .. }
+        | BirOp.Binary { .. }
+        | BirOp.Cast { .. }
+        | BirOp.MathUnary { .. }
+        | BirOp.CarryArith { .. }
+        | BirOp.BlackBox { .. }
+        | BirOp.LaneBinary { .. }
+        | BirOp.LaneSplat { .. }
+        | BirOp.LaneGet { .. }
+        | BirOp.LaneOp { .. }
+        | BirOp.CryptoSha256Blocks { .. }
+        | BirOp.Crc32Ieee { .. }
+        | BirOp.CryptoAesCtrXor { .. }
+        | BirOp.CryptoGhashBlocks { .. } | BirOp.CryptoSha512Blocks { .. } | BirOp.CryptoSha1Blocks { .. }
+        | BirOp.MonotonicNs { .. }
+        | BirOp.WallNs { .. }
+        | BirOp.TargetLinux { .. }
+        | BirOp.TargetOs { .. }
+        | BirOp.MakeStruct { .. }
+        | BirOp.MakeTuple { .. }
+        | BirOp.MakeArrayRepeat { .. }
+        | BirOp.ExtractField { .. }
+        | BirOp.MakeEnum { .. }
+        | BirOp.ExtractEnumTag { .. }
+        | BirOp.ExtractEnumField { .. }
+        | BirOp.LoadPlace { .. }
+        | BirOp.StorePlace { .. }
+        | BirOp.TakeSlot { .. }
+        | BirOp.CheckBounds { .. }
+        | BirOp.StrConst { .. }
+        | BirOp.StrLen { .. }
+        | BirOp.StrSlice { .. }
+        | BirOp.StrEq { .. }
+        | BirOp.StrByte { .. }
+        | BirOp.LoadLe { .. }
+        | BirOp.StoreLe { .. }
+        | BirOp.SliceSub { .. }
+        | BirOp.SliceLen { .. }
+        | BirOp.SwapPlaces { .. }
+        | BirOp.LendPlace { .. }
+        | BirOp.VolatileZero { .. }
+        | BirOp.TypeSize { .. }
+        | BirOp.AtomicLoad { .. }
+        | BirOp.AtomicStore { .. }
+        | BirOp.AtomicRmw { .. }
+        | BirOp.AtomicCmpXchg { .. }
+        | BirOp.AtomicFence { .. }
+        | BirOp.AtomicAddr { .. }
+        | .VolatileLoad
+        | .VolatileStore
+        | BirOp.RtLoadU8 { .. }
+        | BirOp.RtLoadU64 { .. }
+        | BirOp.RtStoreU8 { .. }
+        | BirOp.RtStoreU64 { .. }
+        | BirOp.RtMemcpy { .. }
+        | BirOp.RtMemmove { .. }
+        | BirOp.RtMemcmp { .. }
+        | BirOp.RtAtomicLoadU64 { .. }
+        | BirOp.RtAtomicStoreU64 { .. }
+        | BirOp.RtAtomicAddI64 { .. }
+        | BirOp.RtStateGet { .. }
+        | BirOp.RtStrParts { .. }
+        | BirOp.RtSliceFromParts { .. }
+        | BirOp.RtBindBorrow { .. }
+        | BirOp.ContractBegin
+        | BirOp.ContractEnd => true
+        _ => false
+    }
+}
+
+/// Whether `term` is scope-free: only `Interrupt` writes `std.rt.TLS_CONT_STATE`, so it cannot
+/// take the unframed pure-export path; the exhaustive match forces new variants to be classified.
+priv fn export_term_is_scope_free(term: BirTerminator) -> bool {
+    match term {
+        BirTerminator.Jump { .. }
+        | BirTerminator.Branch { .. }
+        | BirTerminator.Switch { .. }
+        | BirTerminator.Return { .. }
+        | BirTerminator.Trap { .. } => true
+        BirTerminator.Interrupt { .. } => false
+    }
+}
+
+priv const EXPORT_PURE_MAX_DEPTH: u64 = 16
+priv const EXPORT_PURE_MAX_NODES: u64 = 64
+
+@derive(Copy)
+priv enum ExportCalleeRef { Leaf { idx: u64 }, Mod { row: u64 } }
+
+/// Whether `f` is a signature-only stub (`callee_stub_fn` / `self_stub_fn`) rather than a real body.
+priv fn export_fn_is_stub(f: BirFunction) -> bool {
+    f.blocks.len() == 0 || (f.counted is Option.None && f.blocks.len() == 1 && f.blocks[0].insts.len() == 0 && f.blocks[0].term is BirTerminator.Trap { kind: BirTrapKind.RequiresViolation, .. })
+}
+
+/// Entry-count threshold above which [[ExportPureIndex]] may spill to a hash table.
+priv const EXPORT_INDEX_SPILL: u64 = 16u64
+/// Minimum probe count before an oversized [[ExportPureIndex]] table allocates its index.
+priv const EXPORT_INDEX_PROBES: u32 = 8u32
+
+/// Lazy first-wins lookup tables for runtime defs, unit leaves, and `m.functions` fallback scans
+/// during one [[export_is_pure_leaf]] traversal; stays unallocated until a table exceeds
+/// `EXPORT_INDEX_SPILL` and at least `EXPORT_INDEX_PROBES` lookups occur.
+priv struct ExportPureIndex {
+    priv rt_ready: bool = false
+    priv rt_probes: u32 = 0u32
+    priv rt_defs: Set<u32> = Set.new<u32>()
+    priv leaf_ready: bool = false
+    priv leaf_probes: u32 = 0u32
+    priv leaf_rows: Map<u32, u64> = Map.new<u32, u64>()
+    priv fn_ready: bool = false
+    priv fn_probes: u32 = 0u32
+    priv fn_rows: Map<u32, u64> = Map.new<u32, u64>()
+}
+
+priv fn export_def_is_runtime(m: BirModule, def: u32, mut idx: ExportPureIndex) -> bool {
+    if !idx.rt_ready {
+        let n = m.runtime.len()
+        if n > EXPORT_INDEX_SPILL {
+            idx.rt_probes = idx.rt_probes + 1u32
+            if idx.rt_probes >= EXPORT_INDEX_PROBES {
+                let s: Set<u32> = Set.with_capacity(n)
+                for i in 0..n { let _ = s.insert(m.runtime[i].def) }
+                idx.rt_defs = s
+                idx.rt_ready = true
+                return idx.rt_defs.contains(def)
+            }
+        }
+        for i in 0..n { if m.runtime[i].def == def { return true } }
+        return false
+    }
+    idx.rt_defs.contains(def)
+}
+
+priv fn export_lookup_callee(m: BirModule, memo: AbiMemo, leaves: Vec<UnitLeaf>, callee: u32, mut idx: ExportPureIndex) -> Option<ExportCalleeRef> {
+    let nl = leaves.len()
+    if !idx.leaf_ready {
+        if nl > EXPORT_INDEX_SPILL {
+            idx.leaf_probes = idx.leaf_probes + 1u32
+            if idx.leaf_probes >= EXPORT_INDEX_PROBES {
+                let lm = Map.with_capacity<u32, u64>(nl)
+                for i in 0..nl {
+                    let d = leaves[i].function.def
+                    if !lm.contains(d) { lm.insert(d, i) }
+                }
+                idx.leaf_rows = lm
+                idx.leaf_ready = true
+            }
+        }
+        if !idx.leaf_ready {
+            for i in 0..nl {
+                if leaves[i].function.def == callee { return Option.Some(ExportCalleeRef.Leaf { idx: i }) }
+            }
+        } else if idx.leaf_rows.get_cloned(callee) is Option.Some(li) {
+            return Option.Some(ExportCalleeRef.Leaf { idx: li })
+        }
+    } else if idx.leaf_rows.get_cloned(callee) is Option.Some(li) {
+        return Option.Some(ExportCalleeRef.Leaf { idx: li })
+    }
+    if fn_row(memo.functions, callee) is Option.Some(row) && row < m.functions.len() {
+        return Option.Some(ExportCalleeRef.Mod { row })
+    }
+    let nf = m.functions.len()
+    if !idx.fn_ready {
+        if nf > EXPORT_INDEX_SPILL {
+            idx.fn_probes = idx.fn_probes + 1u32
+            if idx.fn_probes >= EXPORT_INDEX_PROBES {
+                let fm = Map.with_capacity<u32, u64>(nf)
+                for i in 0..nf {
+                    let d = m.functions[i].def
+                    if !fm.contains(d) { fm.insert(d, i) }
+                }
+                idx.fn_rows = fm
+                idx.fn_ready = true
+                return match idx.fn_rows.get_cloned(callee) {
+                    Option.Some(row) => Option.Some(ExportCalleeRef.Mod { row })
+                    Option.None => Option.None
+                }
+            }
+        }
+        for i in 0..nf {
+            if m.functions[i].def == callee { return Option.Some(ExportCalleeRef.Mod { row: i }) }
+        }
+        return Option.None
+    }
+    match idx.fn_rows.get_cloned(callee) {
+        Option.Some(row) => Option.Some(ExportCalleeRef.Mod { row })
+        Option.None => Option.None
+    }
+}
+
+priv fn export_fn_is_pure_rec(
+    m: BirModule, mut memo: AbiMemo, leaves: Vec<UnitLeaf>, f: BirFunction,
+    depth: u64, mut visited: Set<u32>, mut idx: ExportPureIndex,
+) -> bool {
+    if f.uses_arena || f.budget is Option.Some || f.fails is Option.Some || export_fn_is_stub(f) {
+        return false
+    }
+    if export_ty_needs_frame(m, mut memo, f.return_type) { return false }
+    for p in f.params { if export_ty_needs_frame(m, mut memo, p.ty) { return false } }
+    for s in f.slots { if export_ty_needs_frame(m, mut memo, s.ty) { return false } }
+    for rt in f.reg_types { if export_ty_needs_frame(m, mut memo, rt) { return false } }
+    for bi in 0..f.blocks.len() {
+        if !export_term_is_scope_free(f.blocks[bi].term) { return false }
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let op = f.blocks[bi].insts[ii].op
+            if export_op_is_scope_free(op) { continue }
+            let BirOp.Call { callee, .. } = op else { return false }
+            if export_def_is_runtime(m, callee, mut idx) { return false }
+            if visited.contains(callee) { continue }
+            if depth >= EXPORT_PURE_MAX_DEPTH || visited.len() >= EXPORT_PURE_MAX_NODES { return false }
+            let Option.Some(loc) = export_lookup_callee(m, memo, leaves, callee, mut idx) else { return false }
+            let _ = visited.insert(callee)
+            let ok: bool = match loc {
+                ExportCalleeRef.Leaf { idx: li } => self(m, mut memo, leaves, leaves[li].function, depth + 1, mut visited, mut idx)
+                ExportCalleeRef.Mod { row } => self(m, mut memo, leaves, m.functions[row].function, depth + 1, mut visited, mut idx)
+            }
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Pure leaf `@export`: no `Arena`, no owned heap/cell types, no budgets, no step counter, no
+/// `fails`, no `Interrupt` terminator (which writes continuation TLS state), and no
+/// `extern`/runtime calls — either directly or transitively across local callees in `leaves` /
+/// `m.functions`. Can neither adopt an arena nor dirty any `@__blood_export_frame` TLS cell even if
+/// a check traps, so its wrapper emits a direct `call fastcc` with zero TLS or allocator overhead.
+priv fn export_is_pure_leaf(m: BirModule, mut memo: AbiMemo, leaves: Vec<UnitLeaf>, f: BirFunction, steps: StepCount) -> bool {
+    if !(steps is StepCount.Off) { return false }
+    let visited = Set.new<u32>()
+    let _ = visited.insert(f.def)
+    let idx = ExportPureIndex {}
+    export_fn_is_pure_rec(m, mut memo, leaves, f, 0, mut visited, mut idx)
+}
+
+/// Whether `ty` can own or reference heap, cell, closure, or unresolved storage, so the trap-free
+/// leaf proof refuses it (failing closed via [[owns_buf_or_unknown]] on missing type/nominal rows).
+priv fn export_ty_needs_trap_guard(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    let cur = ty
+    let hops: u64 = 0u64
+    while hops < 16u64 {
+        if cur.to_u64() >= m.types.len() { return true }
+        if owns_buf_or_unknown(m, cur, mut memo) { return true }
+        match m.types[cur.to_u64()] {
+            BirTypeNode.Buf { .. } | BirTypeNode.Str | BirTypeNode.Fn { .. }
+            | BirTypeNode.Closure { .. } | BirTypeNode.RuntimeCell { .. } => return true
+            BirTypeNode.Mut { elem } | BirTypeNode.Slice { elem } | BirTypeNode.View { elem } => {
+                cur = elem
+                hops = hops + 1u64
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn export_unary_is_trap_free(op: BirUnaryOp) -> bool {
+    match op {
+        BirUnaryOp.IntNegWrap | BirUnaryOp.IntNegNoWrap | BirUnaryOp.FloatNeg
+        | BirUnaryOp.BoolNot | BirUnaryOp.BitNot | BirUnaryOp.TrailingZeros
+        | BirUnaryOp.LeadingZeros | BirUnaryOp.PopCount | BirUnaryOp.SwapBytes => true
+        BirUnaryOp.IntNegChecked => false
+    }
+}
+
+priv fn export_cast_is_trap_free(kind: BirCastKind) -> bool {
+    match kind {
+        BirCastKind.IntExtendSigned | BirCastKind.IntExtendUnsigned | BirCastKind.IntTrunc
+        | BirCastKind.IntToFloatSigned | BirCastKind.IntToFloatUnsigned
+        | BirCastKind.FloatToIntSatSigned | BirCastKind.FloatToIntSatUnsigned
+        | BirCastKind.FloatExtend | BirCastKind.FloatTrunc | BirCastKind.Bitcast => true
+    }
+}
+
+priv fn export_atom_target_is_trap_free(target: AtomTarget) -> bool {
+    match target {
+        AtomTarget.Place { place } => place_reads_trap_free(place, BoundsPolicy.Checked)
+        AtomTarget.Addr { .. } => true
+    }
+}
+
+/// Whether `op` (excluding `BirOp.Call`, walked separately) is both scope-free and provably unable
+/// to emit a runtime or hardware trap (or call an unverified helper) under checked bounds.
+priv fn export_op_is_trap_free(op: BirOp) -> bool {
+    match op {
+        BirOp.Const { .. }
+        | BirOp.Copy { .. }
+        | BirOp.MathUnary { .. }
+        | BirOp.CarryArith { .. }
+        | BirOp.BlackBox { .. }
+        | BirOp.LaneSplat { .. }
+        | BirOp.TargetLinux { .. }
+        | BirOp.TargetOs { .. }
+        | BirOp.TypeSize { .. }
+        | BirOp.MakeStruct { .. }
+        | BirOp.MakeTuple { .. }
+        | BirOp.MakeArrayRepeat { .. }
+        | BirOp.ExtractField { .. }
+        | BirOp.MakeEnum { .. }
+        | BirOp.ExtractEnumTag { .. }
+        | BirOp.ExtractEnumField { .. }
+        | BirOp.TakeSlot { .. }
+        | BirOp.AtomicFence { .. }
+        | BirOp.ContractBegin
+        | BirOp.ContractEnd => true
+        BirOp.Unary { op: inst, .. } => export_unary_is_trap_free(inst)
+        BirOp.Binary { op: inst, .. } | BirOp.LaneBinary { op: inst, .. } =>
+            !bin_op_traps(inst) && !(inst is BirBinOp.Clmul)
+        BirOp.Cast { kind, .. } => export_cast_is_trap_free(kind)
+        BirOp.LoadPlace { place, .. } | BirOp.StorePlace { place, .. }
+        | BirOp.SliceLen { place, .. } | BirOp.LendPlace { place, .. }
+        | BirOp.AtomicAddr { place, .. } => place_reads_trap_free(place, BoundsPolicy.Checked)
+        BirOp.SwapPlaces { a, b } =>
+            place_reads_trap_free(a, BoundsPolicy.Checked) && place_reads_trap_free(b, BoundsPolicy.Checked)
+        BirOp.LaneGet { bounds, .. } | BirOp.LoadLe { bounds, .. }
+        | BirOp.SliceSub { bounds, .. } => bounds_trap_free(bounds, BoundsPolicy.Checked)
+        BirOp.StoreLe { place, bounds, .. } =>
+            place_reads_trap_free(place, BoundsPolicy.Checked) && bounds_trap_free(bounds, BoundsPolicy.Checked)
+        BirOp.LaneOp { kind, place, bounds, .. } => {
+            let place_ok: bool = match place {
+                Option.Some(p) => place_reads_trap_free(p, BoundsPolicy.Checked)
+                Option.None => true
+            }
+            if !place_ok { return false }
+            match kind {
+                LaneOpKind.Load | LaneOpKind.LoadSlice | LaneOpKind.Store
+                | LaneOpKind.StoreSlice | LaneOpKind.Alignr => bounds_trap_free(bounds, BoundsPolicy.Checked)
+                LaneOpKind.Movemask | LaneOpKind.Select | LaneOpKind.Swizzle | LaneOpKind.Fma
+                | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.ReduceAdd | LaneOpKind.PopCount
+                | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8
+                | LaneOpKind.WidenI8 | LaneOpKind.UsDot | LaneOpKind.Compress => true
+            }
+        }
+        BirOp.AtomicLoad { target, .. } | BirOp.AtomicStore { target, .. }
+        | BirOp.AtomicRmw { target, .. } | BirOp.AtomicCmpXchg { target, .. } =>
+            export_atom_target_is_trap_free(target)
+        _ => false
+    }
+}
+
+/// Whether `term` can neither trap nor write continuation TLS state; the exhaustive match forces
+/// new variants to be classified before an `@export` wrapper may elide its `_setjmp` firewall.
+priv fn export_term_is_trap_free(term: BirTerminator) -> bool {
+    match term {
+        BirTerminator.Jump { .. }
+        | BirTerminator.Branch { .. }
+        | BirTerminator.Switch { .. }
+        | BirTerminator.Return { .. } => true
+        BirTerminator.Trap { .. }
+        | BirTerminator.Interrupt { .. } => false
+    }
+}
+
+priv fn export_ownership_is_trap_free(own: Option<OwnershipOp>) -> bool {
+    match own {
+        Option.None => true
+        Option.Some(op) => match op {
+            OwnershipOp.Read { access, .. } | OwnershipOp.Take { access, .. }
+            | OwnershipOp.Copy { access, .. } | OwnershipOp.Lend { access, .. }
+            | OwnershipOp.Fill { access, .. } | OwnershipOp.Replace { access, .. }
+            | OwnershipOp.Drop { access, .. } => place_reads_trap_free(access_place(access), BoundsPolicy.Checked)
+            OwnershipOp.CopyReg { .. } | OwnershipOp.LendValue { .. } | OwnershipOp.End { .. }
+            | OwnershipOp.DropValue { .. } | OwnershipOp.ScopeEnd { .. } => true
+            OwnershipOp.BeginEdit { .. } | OwnershipOp.CommitEdit { .. } => false
+        }
+    }
+}
+
+priv fn export_call_args_trap_free(args: Vec<BirCallArg>) -> bool {
+    for i in 0..args.len() {
+        if args[i] is BirCallArg.ByPlace { place, .. } && !place_reads_trap_free(place, BoundsPolicy.Checked) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct ExportTrapCtx {
+    priv m: view BirModule
+    priv leaves: view Vec<UnitLeaf>
+    priv target: LlvmTarget
+}
+
+priv struct ExportTrapState {
+    priv active: Vec<u32>
+    priv proved: Set<u32> = Set.new<u32>()
+    priv idx: ExportPureIndex = ExportPureIndex {}
+}
+
+priv fn export_fn_is_trap_free_rec(cx: ExportTrapCtx, mut memo: AbiMemo, f: BirFunction, mut st: ExportTrapState) -> bool {
+    let m = cx.m
+    if f.uses_arena || f.budget is Option.Some || f.fails is Option.Some || export_fn_is_stub(f) {
+        return false
+    }
+    if ((f.target_mask.to_u64() >> target_os_tag(cx.target).to_u64()) & 1u64) == 0u64 { return false }
+    if export_ty_needs_trap_guard(m, mut memo, f.return_type) { return false }
+    for p in f.params { if export_ty_needs_trap_guard(m, mut memo, p.ty) { return false } }
+    for s in f.slots { if export_ty_needs_trap_guard(m, mut memo, s.ty) { return false } }
+    for rt in f.reg_types { if export_ty_needs_trap_guard(m, mut memo, rt) { return false } }
+    for bi in 0..f.blocks.len() {
+        if !export_term_is_trap_free(f.blocks[bi].term) { return false }
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let inst = f.blocks[bi].insts[ii]
+            if !export_ownership_is_trap_free(inst.ownership) { return false }
+            let op = inst.op
+            if export_op_is_trap_free(op) { continue }
+            let BirOp.Call { callee, args, .. } = op else { return false }
+            if !export_call_args_trap_free(args) { return false }
+            if export_def_is_runtime(m, callee, mut st.idx) { return false }
+            if has_index(st.active, callee) { return false }
+            if st.proved.contains(callee) { continue }
+            if st.active.len() > EXPORT_PURE_MAX_DEPTH || st.proved.len() + st.active.len() >= EXPORT_PURE_MAX_NODES { return false }
+            let Option.Some(loc) = export_lookup_callee(m, memo, cx.leaves, callee, mut st.idx) else { return false }
+            let prev = st.active.len()
+            st.active.push(callee)
+            let ok: bool = match loc {
+                ExportCalleeRef.Leaf { idx: li } => self(cx, mut memo, cx.leaves[li].function, mut st)
+                ExportCalleeRef.Mod { row } => self(cx, mut memo, m.functions[row].function, mut st)
+            }
+            st.active.truncate(prev)
+            if !ok { return false }
+        }
+    }
+    let _ = st.proved.insert(f.def)
+    true
+}
+
+/// Provably trap-free pure-leaf `@export`: a strict subset of [[export_is_pure_leaf]] whose body
+/// and acyclic transitive local callees (in `leaves` / `m.functions`) are non-stubs (`llvm_unit`
+/// strips `f.counted` into `FnCtx.ownership` before wrapper emission, so `export_fn_is_stub` is
+/// the canonical check), match `target`'s OS mask, reach no owning/unresolved types, and execute
+/// only non-trapping ops and terminators (with every bounds/place access proved under
+/// `BoundsPolicy.Checked`).
+priv fn export_is_trap_free_leaf(m: BirModule, mut memo: AbiMemo, leaves: Vec<UnitLeaf>, f: BirFunction, target: LlvmTarget, steps: StepCount) -> bool {
+    if !(steps is StepCount.Off) { return false }
+    let st = ExportTrapState { active: [f.def] }
+    export_fn_is_trap_free_rec(ExportTrapCtx { m, leaves, target }, mut memo, f, mut st)
+}
+
+priv fn export_is_trap_free_leaf_opt(m: BirModule, mut memo: AbiMemo, leaves: Option<view Vec<UnitLeaf>>, f: BirFunction, target: LlvmTarget, steps: StepCount) -> bool {
+    match leaves {
+        Option.Some(ls) => export_is_trap_free_leaf(m, mut memo, ls, f, target, steps)
+        Option.None => {
+            let no_leaves: Vec<UnitLeaf> = Vec.new()
+            export_is_trap_free_leaf(m, mut memo, no_leaves, f, target, steps)
+        }
+    }
+}
+
+/// Whether marshaling `plan`'s parameters and return value on `target` emits zero boundary traps
+/// (no non-null, enum/bool tag, slice-extent, handle-null, or narrowing `TargetInt` check).
+priv fn export_plan_is_trap_free(m: BirModule, mut memo: AbiMemo, target: LlvmTarget, plan: ExportSigPlan, trusted_abi: bool) -> bool {
+    for j in 0..plan.params.len() {
+        match plan.params[j] {
+            ExportParam.Scalar { .. } | ExportParam.Bool | ExportParam.TargetInt { .. } => ()
+            ExportParam.Handle { nullable } => if !nullable { return false }
+            ExportParam.StructVal { def, tag } => {
+                if tag is Option.Some || has_foreign_def_tags(m, mut memo, def, 0) { return false }
+            }
+            ExportParam.StructPtr { def, nullable, tag, .. } => {
+                if (!nullable && (!trusted_abi || struct_contains_union(m, memo, def, 0))) || tag is Option.Some || has_foreign_def_tags(m, mut memo, def, 0) { return false }
+            }
+            ExportParam.ScalarPtr { .. } | ExportParam.Slice { .. } => if !trusted_abi { return false }
+            ExportParam.BoolPtr | ExportParam.EnumTag { .. }
+            | ExportParam.EnumTagPtr { .. } => return false
+        }
+    }
+    match plan.ret {
+        ExportRet.Void | ExportRet.Bool | ExportRet.Scalar { .. }
+        | ExportRet.EnumTag { .. } | ExportRet.StructVal { .. } => true
+        // Even nullable `ExportRet.Handle` traps on `Some(addr == 0)` inside `tramp_handle_ret_ty`.
+        ExportRet.Handle { .. } => false
+        ExportRet.TargetInt { kind, signed } => bit_width(c_target_int_scalar(target, kind, signed)) == 64
+    }
+}
+
+/// Borrowed symbol names for an `@export` wrapper emission.
+@derive(Copy)
+priv struct ExportWrapperSyms {
+    priv fn_sym: view str
+    priv unit_name: view str
+    priv c_name: view str
+}
+
+/// Unit-level mode and leaf context for an `@export` wrapper emission.
+@derive(Copy)
+priv struct ExportWrapperCtx {
+    priv steps: StepCount = StepCount.Off
+    priv leaves: Option<view Vec<UnitLeaf>> = Option<view Vec<UnitLeaf>>.None
+    priv rt_mode: RtMode = RtMode.Program
+    priv need: ExportFrameNeed = ExportFrameNeed.Full
+    priv apple_objc: bool = false
+}
+
+priv fn ExportWrapperCtx.bare() -> ExportWrapperCtx { ExportWrapperCtx {} }
+
+/// Emit an external `ccc` C-callable entry wrapper `@<c_name>` calling Blood's `fastcc` `fn_sym`.
+/// Pure leaf exports skip TLS and frame setup entirely. All other exports adopt any foreign-thread
+/// arena lazily on first `std.rt.arena_alloc` (matching C callback trampolines), emitting zero
+/// `posix_memalign` calls in the wrapper and skipping restore/teardown whenever `@__blood_arena_base`
+/// stays null; when a callee did adopt an arena, normal exit and trap unwind both release it.
+pub fn emit_export_wrapper(m: BirModule, mut e: Emit, target: LlvmTarget, f: BirFunction, abi: FnAbi, fn_sym: str, unit_name: str, c_name: str) -> str fails { BodyGap } {
+    emit_export_wrapper_frame_ctx(m, mut e, target, f, abi, ExportWrapperSyms { fn_sym, unit_name, c_name }, ExportWrapperCtx.bare())?
+}
+
+/// Whether an `@export` wrapper needs the full arena+frame wrapper (`Full`), a frame-only
+/// wrapper (`FrameOnly`: outside `uses_arena_cone`), or was proved outside both cones (`Lean`).
+/// A `FrameOnly` wrapper is meant to record `EXPORT_FRAME_ARENA_SKIP` in word 4 so unwind leaves
+/// any outer arena's `base` and `wm` untouched, and to skip the `@__blood_arena_base`/`@__blood_arena_wm`
+/// loads and restore blocks. On Wasm or `RtMode.Shared`, however, arena tracking is forced: the
+/// enter argument is owned/null instead of `EXPORT_FRAME_ARENA_SKIP`, and the TLS loads/restore
+/// are emitted.
+@derive(Copy)
+priv enum ExportFrameNeed { Full, FrameOnly, Lean }
+
+/// The frame a unit's C entry needs. A `signal_safe` `@c_fn` gets none: its entry is the bare
+/// call, so a body that opens the arena itself or carries/runs under any budget (thread-local
+/// counters) is refused here. What its body and callees do is the author's to keep
+/// async-signal-safe, as with any C handler. A body or transitive callee touching the frame cone
+/// (`uses_frame_cone`), or any non-`Off` step count (`StepCount.Shared` / `StepCount.Own`),
+/// needs at least `FrameOnly`; only `uses_arena_cone` promotes it to `Full`.
+priv fn unit_export_need(input: UnitInput, f: BirFunction, c_name: str) -> ExportFrameNeed fails { BodyGap } {
+    if f.signal_safe {
+        if f.uses_arena || (f.budget is Option.Some) || !(input.steps is StepCount.Off) { fail BodyGap { reason: "@c_fn(\"$c_name\", signal_safe: true) opens the arena or runs under a budget, which a signal handler cannot set up" } }
+        return ExportFrameNeed.Lean
+    }
+    if input.uses_arena_cone { ExportFrameNeed.Full } else if input.uses_frame_cone || !(input.steps is StepCount.Off) { ExportFrameNeed.FrameOnly } else { ExportFrameNeed.Lean }
+}
+
+priv fn emit_export_wrapper_frame_ctx(m: BirModule, mut e: Emit, target: LlvmTarget, f: BirFunction, abi: FnAbi, syms: ExportWrapperSyms, ctx: ExportWrapperCtx) -> str fails { BodyGap } {
+    let plan = try { classify_export_signature(m, f, syms.c_name)? } catch {
+        ExportFault { reason } => fail BodyGap { reason }
+    }
+    emit_export_wrapper_plan_at(m, mut e, target, f, abi, plan, syms, ctx)?
+}
+
+/// Classifies `f`'s export signature and emits a wrapper with explicit frame context for sibling callers.
+priv fn emit_export_wrapper_frame_at(m: BirModule, mut e: Emit, target: LlvmTarget, f: BirFunction, abi: FnAbi, fn_sym: str, unit_name: str, c_name: str, steps: StepCount, leaves: Vec<UnitLeaf>, rt_mode: RtMode, need: ExportFrameNeed, apple_objc: bool) -> str fails { BodyGap } {
+    let ctx = ExportWrapperCtx { steps, leaves: Option<view Vec<UnitLeaf>>.Some(leaves), rt_mode, need, apple_objc }
+    emit_export_wrapper_frame_ctx(m, mut e, target, f, abi, ExportWrapperSyms { fn_sym, unit_name, c_name }, ctx)?
+}
+
+/// Accumulated C-callable wrapper signature, call arguments, entry body, deferred post-disjoint
+/// writable freeze, `bool` staging, tag-check, and cell-load IR, `bool` pointer write-back
+/// indices, and aliasing regions from parameter marshaling.
+priv struct ExportMarshal {
+    priv c_params: Vec<str> = Vec.new()
+    priv call_args: Vec<str> = Vec.new()
+    priv body: str = ""
+    priv post_disjoint: str = ""
+    priv bool_cbs: Vec<u64> = Vec.new()
+    priv regions: Vec<CRegion> = Vec.new()
+}
+
+@derive(Copy)
+priv struct ExportStructPtr { priv def: u32, priv writable: bool, priv nullable: bool, priv tag: Option<ExportTagCheck> }
+
+@derive(Copy)
+priv enum ExportSret { Direct, InMemory }
+
+@derive(Copy)
+priv enum ExportCallMode { Call, InvokeEh }
+
+@derive(Copy)
+priv enum ExportEh { None, Frame, MaskOnly }
+
+/// Read-only strings and mode flags for [[export_framed_wrapper]].
+@derive(Copy)
+priv struct ExportFrameSpec {
+    priv header: view str
+    priv allocas: view str
+    priv body: view str
+    priv rt_mode: RtMode
+    priv firewall: bool
+    priv eh: ExportEh
+    priv track_arena: bool = true
+}
+
+/// Freezes, foreign-tag-checks, and cell-loads a non-null `StructPtr` into `out`.
+/// Non-null `ExportParam.StructPtr.tag` is intentionally ignored here because
+/// `tramp_foreign_ty_tags` validates the root tagged-enum tag directly, so no separate
+/// `tramp_tag_check` is needed (nullable `StructPtr` and `StructVal` keep their existing path for now).
+priv fn export_marshal_struct_ptr_arg(
+    m: BirModule, mut e: Emit, ty: u32, pa: ParamAbi, j: u64, tsa: TypeLayout,
+    access: CEntryAccess, mut out: str, mut t: Tramp,
+) -> str fails { BodyGap } {
+    let in_ptr = tramp_freeze_struct_ptr(mut out, mut t, m, mut e.memo, ty, "%p$j", j, access)?
+    tramp_foreign_ty_tags(mut out, mut t, mut e.traps, m, mut e.memo.abi, in_ptr, ty, j)
+    trampoline_cell_ptr(mut out, mut t, pa, j, in_ptr, tsa.size, tsa.align)?
+}
+
+/// Marshals a single `ExportParam.StructPtr` (non-null or nullable) into `st`.
+priv fn export_marshal_struct_ptr(
+    m: BirModule, mut e: Emit, target: LlvmTarget, pw: PtrWidth,
+    ty: u32, pa: ParamAbi, j: u64, sp: ExportStructPtr,
+    trusted_abi: bool, mut t: Tramp, mut st: ExportMarshal,
+) fails { BodyGap } {
+    check_c_layout_target_int(m, target, ty)?
+    if trusted_abi && !sp.nullable && sp.tag is Option.None && !struct_contains_union(m, e.memo.abi, sp.def, 0) && !has_foreign_def_tags(m, mut e.memo.abi, sp.def, 0) {
+        let tsa: TypeLayout = type_size_align(m, mut e.memo.abi, peel_ref_ty(m, ty))
+        let al: u64 = if tsa.align > 0u64 { tsa.align } else { 1u64 }
+        let ro: bool = !sp.writable && !has_interior_mut(m, e.memo.abi, ty)
+        st.c_params.push(if ro { "ptr noalias nocapture noundef nonnull readonly align $al %p$j" } else { "ptr noalias nocapture noundef nonnull align $al %p$j" })
+        let arg = trampoline_cell_ptr(mut st.body, mut t, pa, j, "%p$j", tsa.size, tsa.align)?
+        st.call_args.push(arg)
+        return
+    }
+    // Omit `nocapture` (`captures(none)` in LLVM 21+): non-nullable pointers enter `tramp_disjoint`
+    // (`ptrtoint`) beside any writable sibling or `sret`, and `trampoline_cell_ptr` forwards them
+    // directly into the callee without checking `body_nocapture` (matching `ffi/trampoline_emit.blood`).
+    st.c_params.push(if !sp.writable && !sp.nullable && !has_interior_mut(m, e.memo.abi, ty) { "ptr readonly %p$j" } else { "ptr %p$j" })
+    if !sp.nullable {
+        tramp_nonnull(mut st.body, t, mut e.traps, j)
+        let tsa: TypeLayout = type_size_align(m, mut e.memo.abi, peel_ref_ty(m, ty))
+        st.regions.push(c_region("%p$j", "${tsa.size}", pa, CReach.Direct))
+        let arg = if sp.writable {
+            // Freeze, tag-check, and load after `tramp_disjoint` so union bytes are
+            // frozen before branching on tags or loading into callee registers.
+            export_marshal_struct_ptr_arg(m, mut e, ty, pa, j, tsa, .Writable, mut st.post_disjoint, mut t)?
+        } else {
+            export_marshal_struct_ptr_arg(m, mut e, ty, pa, j, tsa, .ReadOnly, mut st.body, mut t)?
+        }
+        st.call_args.push(arg)
+    } else {
+        if sp.writable {
+            fail BodyGap { reason: "a nullable @export struct parameter cannot be writable (param $j)" }
+        }
+        let (aty, aal): (str, u64) = tramp_reg_alloca(mut t, m, mut e.memo, "%pa$j", ty)?
+        let eh = enum_of(m, ty)?
+        let opt = require_tagged(m, mut e.memo, eh, "a nullable @export struct parameter")?
+        let inner = c_option_inner_ty(m, eh)?
+        let isa = type_size_align(m, mut e.memo.abi, inner)
+        let l = opt.layout
+        st.body.push("  store $aty zeroinitializer, ptr %pa$j, align $aal\n  %pn$j = icmp eq ptr %p$j, null\n  br i1 %pn$j, label %pdone$j, label %psome$j\npsome$j:\n")
+        st.body.push("  %ptag$j = getelementptr inbounds ${enum_type_name(opt)}, ptr %pa$j, i64 0, i32 0\n  store ${llvm_scalar(l.tag)} 1, ptr %ptag$j, align ${scalar_layout(l.tag).align}\n")
+        let some = option_some_gep(mut st.body, m, mut e.memo.abi, "p$j", opt, "%pa$j")
+        if struct_contains_union(m, e.memo.abi, sp.def, 0) && isa.size > 0 {
+            if push_frozen_copy_raw(mut st.body, pw, some, isa.align, "%p$j", isa.align, isa.size, j) { t.looped = true }
+        } else {
+            st.body.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align ${isa.align} $some, ptr nonnull align ${isa.align} %p$j, i64 ${isa.size}, i1 false)\n")
+        }
+        // Validate the local copied payload (`some`) rather than C's `%p$j` before
+        // copying (CP7a P0-7, matching `tramp_nullable_ptr_param` with no TOCTOU).
+        if sp.tag is Option.Some(tc) { tramp_tag_check(mut st.body, t, mut e.traps, some, tc.scalar, tc.variants, j) }
+        tramp_foreign_ty_tags(mut st.body, mut t, mut e.traps, m, mut e.memo.abi, some, inner, j)
+        st.body.push("  br label %pdone$j\npdone$j:\n")
+        let arg = trampoline_ptr(mut st.body, pa, j, "%pa$j")?
+        st.call_args.push(arg)
+    }
+}
+
+/// Shared read-only context for [[export_marshal_params]] and [[export_emit_call_and_ret]].
+@derive(Copy)
+priv struct ExportEmitCtx {
+    priv m: view BirModule
+    priv target: LlvmTarget
+    priv f: view BirFunction
+    priv abi: view FnAbi
+    priv plan: view ExportSigPlan
+    priv syms: view ExportWrapperSyms
+    priv sret: ExportSret
+}
+
+/// Marshals every `@export` parameter, enforces pairwise pointer disjointness (including `%sret`),
+/// and appends deferred post-disjoint writable freeze, `bool` staging, tag-check, and cell-load IR.
+priv fn export_marshal_params(cx: ExportEmitCtx, mut e: Emit, sa: CSigAbi, pw: PtrWidth, mut t: Tramp) -> ExportMarshal fails { BodyGap } {
+    let ExportEmitCtx { m, target, f, abi, plan, syms, sret } = cx
+    let c_name = syms.c_name
+    let st = ExportMarshal {}
+    let is_p32 = pw is PtrWidth.B32
+    for j in 0..plan.params.len() {
+        let pa = abi.params[j]; let ty = f.params[j].ty
+        match plan.params[j] {
+            ExportParam.Scalar { scalar } => {
+                let inc = c_incoming_scalar_param_for(target, scalar)
+                st.c_params.push(if f.trusted_abi { "$inc noundef %p$j" } else { "$inc %p$j" })
+                st.call_args.push("${llvm_scalar(scalar)} %p$j")
+            }
+            ExportParam.Bool => {
+                let bx = c_incoming_bool_ext_for(target)
+                let nd = if f.trusted_abi { "noundef " } else { "" }
+                st.c_params.push(if bx.len() > 0 { "i1 ${nd}$bx %p$j" } else { "i1 ${nd}%p$j" })
+                st.call_args.push("i1 %p$j")
+            }
+            ExportParam.ScalarPtr { scalar } => {
+                let sl = scalar_layout(scalar)
+                if f.trusted_abi {
+                    st.c_params.push("ptr noalias nocapture noundef nonnull align ${sl.align} %p$j")
+                    st.call_args.push("ptr noalias nocapture noundef nonnull align ${sl.align} %p$j")
+                } else {
+                    st.c_params.push("ptr %p$j"); tramp_nonnull(mut st.body, t, mut e.traps, j)
+                    st.regions.push(c_region("%p$j", "${sl.size}", pa, CReach.Direct))
+                    st.call_args.push("ptr nonnull align ${sl.align} %p$j")
+                }
+            }
+            ExportParam.BoolPtr => {
+                st.c_params.push("ptr %p$j"); tramp_alloca(mut t, "%pa$j", "i8", 1u64, 1u64)?
+                tramp_nonnull(mut st.body, t, mut e.traps, j)
+                st.regions.push(c_region("%p$j", "1", pa, CReach.Direct))
+                // Stage after `tramp_disjoint` so an overlapping parameter or `%sret` traps
+                // before `%p$j` is read or written back on return.
+                st.post_disjoint.push("  %pbraw$j = load i8, ptr %p$j, align 1\n  %pbnorm$j = icmp ne i8 %pbraw$j, 0\n  %pbz$j = zext i1 %pbnorm$j to i8\n  store i8 %pbz$j, ptr %pa$j, align 1\n")
+                st.call_args.push("ptr nonnull align 1 %pa$j"); st.bool_cbs.push(j)
+            }
+            ExportParam.EnumTag { tag } => {
+                let lty = llvm_scalar(tag.scalar); let tsl = scalar_layout(tag.scalar); let sal = tsl.align
+                st.c_params.push("${c_incoming_scalar_param_for(target, tag.scalar)} %p$j")
+                st.body.push("  ${foreign_tag_bad("%ptbad$j", lty, "%p$j", tag.variants)}\n")
+                tramp_trap_if(mut st.body, t, mut e.traps, "assertion_failed", "%ptbad$j", "ptok$j")
+                match pa {
+                    ParamAbi.Scalar { value: av } => { let llvm_ty = llvm_value_ty(av); st.call_args.push("$llvm_ty %p$j") }
+                    ParamAbi.RefPtr { align, .. } => {
+                        tramp_alloca(mut t, "%pa$j", lty, tsl.size, sal)?
+                        st.body.push("  store $lty %p$j, ptr %pa$j, align $sal\n")
+                        st.call_args.push("ptr nonnull readonly align $align %pa$j")
+                    }
+                    _ => fail BodyGap { reason: "@export(\"$c_name\"): invalid enum tag param ABI at $j" }
+                }
+            }
+            ExportParam.EnumTagPtr { tag } => {
+                let sl = scalar_layout(tag.scalar)
+                st.c_params.push("ptr %p$j"); tramp_nonnull(mut st.body, t, mut e.traps, j)
+                st.regions.push(c_region("%p$j", "${sl.size}", pa, CReach.Direct))
+                // Check the writable tag after `tramp_disjoint` so an overlapping parameter or
+                // `%sret` traps before loading and branching on the tag.
+                tramp_tag_check(mut st.post_disjoint, t, mut e.traps, "%p$j", tag.scalar, tag.variants, j)
+                st.call_args.push("ptr nonnull align ${sl.align} %p$j")
+            }
+            ExportParam.Handle { nullable } => {
+                st.c_params.push("ptr %p$j")
+                let _ = tramp_reg_alloca(mut t, m, mut e.memo, "%pa$j", ty)?
+                tramp_handle_param(mut st.body, t, mut e.traps, m, mut e.memo, ty, nullable, j)?
+                let arg = trampoline_ptr(mut st.body, pa, j, "%pa$j")?
+                st.call_args.push(arg)
+            }
+            ExportParam.StructPtr { def, writable, nullable, tag } => {
+                export_marshal_struct_ptr(m, mut e, target, pw, ty, pa, j, ExportStructPtr { def, writable, nullable, tag }, f.trusted_abi, mut t, mut st)?
+            }
+            ExportParam.StructVal { def, tag } => {
+                let a = c_param_agg(sa, j)?
+                let ptr = tramp_struct_val_param(mut st.body, mut t, mut st.c_params, m, mut e.memo, def, a, pa, j)?
+                if struct_contains_union(m, e.memo.abi, def, 0) && a.size > 0 {
+                    if push_frozen_copy_raw(mut st.body, pw, ptr, a.align, ptr, a.align, a.size, j) { t.looped = true }
+                }
+                if tag is Option.Some(tc) { tramp_tag_check(mut st.body, t, mut e.traps, ptr, tc.scalar, tc.variants, j) }
+                tramp_foreign_tags(mut st.body, mut t, mut e.traps, m, mut e.memo.abi, ptr, def, j)
+                let (vsz, val): (u64, u64) = tramp_struct_val_extent(a, pa)
+                let arg = trampoline_cell_ptr(mut st.body, mut t, pa, j, ptr, vsz, val)?
+                st.call_args.push(arg)
+            }
+            ExportParam.Slice { writable } => {
+                check_c_layout_target_int(m, target, ty)?
+                let elem_mut: bool = match pa { ParamAbi.UnpackedSlice { access, .. } => access.is_writable(), ParamAbi.RefPtr { access, .. } => access.is_writable(), _ => false }
+                let len64: str = if is_p32 { st.body.push("  %plen64_$j = zext i32 %p${j}_len to i64\n"); "%plen64_$j" } else { "%p${j}_len" }
+                if f.trusted_abi {
+                    let (elem_sz, elem_al): (u64, u64) = match m.types[ty.to_u64()] {
+                        BirTypeNode.Slice { elem } => {
+                            let l = type_size_align(m, mut e.memo.abi, elem)
+                            (l.size, if l.align > 0u64 { l.align } else { 1u64 })
+                        }
+                        _ => match pa { ParamAbi.UnpackedSlice { elem_size, elem_align, .. } => (elem_size, elem_align), _ => (1u64, 1u64) }
+                    }
+                    let ptr_attrs: str = if writable || elem_mut { "ptr noalias nocapture noundef nonnull align $elem_al" } else { "ptr noalias nocapture noundef nonnull readonly align $elem_al" }
+                    st.c_params.push("$ptr_attrs %p${j}_ptr")
+                    if is_p32 {
+                        st.c_params.push("${c_slice_size_ty(c_abi(target))} noundef %p${j}_len")
+                    } else {
+                        let max_len: u64 = if elem_sz > 1u64 { 281474976710656u64 / elem_sz } else { 281474976710656u64 }
+                        st.c_params.push("i64 noundef range(i64 0, $max_len) %p${j}_len")
+                    }
+                    match pa {
+                        ParamAbi.UnpackedSlice { elem_align, access, .. } => {
+                            st.call_args.push(if access.is_writable() { "ptr noalias nocapture noundef nonnull align $elem_align %p${j}_ptr" } else { "ptr noalias nocapture noundef nonnull readonly align $elem_align %p${j}_ptr" })
+                            st.call_args.push("i64 $len64")
+                        }
+                        ParamAbi.RefPtr { align, access: RefAccess.SharedInteriorMut | RefAccess.ExclusiveMut, .. } => {
+                            let ssa = tramp_check_ty(m, mut e.memo.abi, ty, "export slice param")?
+                            let sl_ty = llvm_ty(m, mut e.memo, ty); let pal: u64 = if is_p32 { 4 } else { 8 }
+                            let ssz = if sl_ty == "i8" && ssa.size == 0u64 { 1u64 } else { ssa.size }
+                            tramp_alloca(mut t, "%pa$j", sl_ty, ssz, align)?
+                            st.body.push("  %psp$j = getelementptr inbounds $sl_ty, ptr %pa$j, i64 0, i32 0\n  store ptr %p${j}_ptr, ptr %psp$j, align $pal\n  %psl$j = getelementptr inbounds $sl_ty, ptr %pa$j, i64 0, i32 1\n  store i64 $len64, ptr %psl$j, align 8\n")
+                            st.call_args.push("ptr nonnull align $align %pa$j")
+                        }
+                        _ => fail BodyGap { reason: "@export(\"$c_name\"): invalid slice param ABI at $j" }
+                    }
+                } else {
+                    st.c_params.push(if writable || elem_mut { "ptr %p${j}_ptr" } else { "ptr readonly %p${j}_ptr" })
+                    st.c_params.push("${c_slice_size_ty(c_abi(target))} %p${j}_len")
+                    let bytes = tramp_slice_bytes(mut st.body, t, mut e.traps, m, mut e.memo.abi, ty, "%p${j}_ptr", len64, j)
+                    st.regions.push(c_region("%p${j}_ptr", bytes, pa, if pa is ParamAbi.RefPtr { CReach.Cell } else { CReach.Direct }))
+                    tramp_slice_nonnull(mut st.body, t, mut e.traps, "ps", "%p${j}_ptr", len64, j)
+                    if writable {
+                        tramp_freeze_slice(mut st.post_disjoint, mut t, m, mut e.memo.abi, ty, "%p${j}_ptr", len64, j, .Writable)?
+                        tramp_slice_tags(mut st.post_disjoint, mut t, mut e.traps, m, mut e.memo.abi, ty, "%p${j}_ptr", len64, j)
+                    } else {
+                        tramp_freeze_slice(mut st.body, mut t, m, mut e.memo.abi, ty, "%p${j}_ptr", len64, j, .ReadOnly)?
+                        tramp_slice_tags(mut st.body, mut t, mut e.traps, m, mut e.memo.abi, ty, "%p${j}_ptr", len64, j)
+                    }
+                    match pa {
+                        ParamAbi.UnpackedSlice { elem_align, access, .. } => { st.call_args.push(if access.is_writable() { "ptr align $elem_align %p${j}_ptr" } else { "ptr readonly align $elem_align %p${j}_ptr" }); st.call_args.push("i64 $len64") }
+                        ParamAbi.RefPtr { align, access: RefAccess.SharedInteriorMut | RefAccess.ExclusiveMut, .. } => {
+                            let ssa = tramp_check_ty(m, mut e.memo.abi, ty, "export slice param")?
+                            let sl_ty = llvm_ty(m, mut e.memo, ty); let pal: u64 = if is_p32 { 4 } else { 8 }
+                            let ssz = if sl_ty == "i8" && ssa.size == 0u64 { 1u64 } else { ssa.size }
+                            tramp_alloca(mut t, "%pa$j", sl_ty, ssz, align)?
+                            st.body.push("  %psp$j = getelementptr inbounds $sl_ty, ptr %pa$j, i64 0, i32 0\n  store ptr %p${j}_ptr, ptr %psp$j, align $pal\n  %psl$j = getelementptr inbounds $sl_ty, ptr %pa$j, i64 0, i32 1\n  store i64 $len64, ptr %psl$j, align 8\n")
+                            st.call_args.push("ptr nonnull align $align %pa$j")
+                        }
+                        _ => fail BodyGap { reason: "@export(\"$c_name\"): invalid slice param ABI at $j" }
+                    }
+                }
+            }
+            ExportParam.TargetInt { kind, signed } => {
+                let scalar = c_target_int_scalar(target, kind, signed)
+                st.c_params.push("${c_incoming_scalar_param_for(target, scalar)} %p$j")
+                let word: str = if bit_width(scalar) == 32 {
+                    let ext: str = if signed { "sext" } else { "zext" }
+                    st.body.push("  %pti64_$j = $ext i32 %p$j to i64\n")
+                    "%pti64_$j"
+                } else { "%p$j" }
+                match pa {
+                    ParamAbi.Scalar { value: av } => { let llvm_ty = llvm_value_ty(av); st.call_args.push("$llvm_ty $word") }
+                    _ => {
+                        let _ = tramp_reg_alloca(mut t, m, mut e.memo, "%pa$j", ty)?
+                        st.body.push("  store i64 $word, ptr %pa$j, align 8\n")
+                        let arg = trampoline_ptr(mut st.body, pa, j, "%pa$j")?
+                        st.call_args.push(arg)
+                    }
+                }
+            }
+        }
+    }
+    match sa.ret {
+        Option.Some(ra) => if sret is ExportSret.InMemory { st.regions.push(CRegion { ptr: "%sret", bytes: "${ra.size}", mutable: true, noalias: true }) }
+        Option.None => ()
+    }
+    tramp_disjoint(mut st.body, t, mut e.traps, pw, st.regions)
+    if st.post_disjoint.len() > 0 { st.body.push(st.post_disjoint) }
+    st
+}
+
+/// Resolves the wrapper's `(c_ret, c_ret_raw)` LLVM types, prepending `%sret` when `sret` is in memory.
+priv fn export_c_ret_sig(
+    m: BirModule, mut memo: EmitMemo, target: LlvmTarget,
+    ret: ExportRet, sa: CSigAbi, sret: ExportSret, mut c_params: Vec<str>,
+) -> (str, str) fails { BodyGap } {
+    match ret {
+        ExportRet.Void => ("void", "void")
+        ExportRet.Bool => {
+            let bx = c_bool_ext_for(target)
+            (if bx.len() > 0 { "$bx i1" } else { "i1" }, "i1")
+        }
+        ExportRet.Scalar { scalar } | ExportRet.EnumTag { scalar } => { let ext = c_extension_for(target, scalar); let lty = llvm_scalar(scalar); (if ext.len() > 0 { "$ext $lty" } else { lty.clone() }, lty) }
+        ExportRet.Handle { .. } => ("ptr", "ptr")
+        ExportRet.TargetInt { kind, signed } => {
+            let scalar = c_target_int_scalar(target, kind, signed)
+            let lty = llvm_scalar(scalar)
+            (lty.clone(), lty)
+        }
+        ExportRet.StructVal { def } => {
+            let a = sa.ret.clone() ?? c_aggregate(m, mut memo, target, def)?
+            match sret {
+                ExportSret.InMemory => { push_front(mut c_params, render_sret_arg(c_agg_type_name(m, mut memo, def)?, a.align, SretAccess.Blood, "%sret")); ("void", "void") }
+                ExportSret.Direct => (a.ret.clone(), a.ret)
+            }
+        }
+    }
+}
+
+/// Emits the `call`/`invoke fastcc` to `fn_sym`, writes back `bool` pointer params, and lowers the
+/// returned value into the C-ABI return SSA operand.
+priv fn export_emit_call_and_ret(cx: ExportEmitCtx, mut e: Emit, mode: ExportCallMode, mut t: Tramp, mut st: ExportMarshal) -> Option<str> fails { BodyGap } {
+    let ExportEmitCtx { m, target, f, abi, plan, syms, sret } = cx
+    let ret = plan.ret
+    let fn_sym = syms.fn_sym
+    let c_sret = sret is ExportSret.InMemory
+    let call_inline: str = if f.trusted_abi && !f.inline_never && f.target_features == 0u16 && mode is ExportCallMode.Call { " alwaysinline" } else { "" }
+    let (call_kw, call_tail): (str, str) = match mode {
+        ExportCallMode.InvokeEh => ("invoke", "\n          to label %eh_ok unwind label %eh_cleanup\neh_ok:\n")
+        ExportCallMode.Call => ("call", "$call_inline\n")
+    }
+    let call_val: Option<str> = match abi.ret {
+        RetAbi.Scalar { value: av } => {
+            let llvm_ty = llvm_value_ty(av)
+            st.body.push("  %r = $call_kw fastcc $llvm_ty $fn_sym(${c_join(st.call_args)})$call_tail")
+            if ret is ExportRet.Void { Option<str>.None }
+            else if ret is ExportRet.Handle || ret is ExportRet.StructVal {
+                let rsa = tramp_check_ty(m, mut e.memo.abi, f.return_type, "export return")?
+                let av_sz = tramp_abi_value_bytes(av, target_ptr_width(target))?
+                let rsz = if rsa.size > av_sz { rsa.size } else { av_sz }
+                tramp_alloca(mut t, "%rbuf", llvm_ty, rsz, rsa.align)?
+                st.body.push("  store $llvm_ty %r, ptr %rbuf, align ${rsa.align}\n")
+                Option<str>.Some("%rbuf")
+            } else { Option<str>.Some("%r") }
+        }
+        RetAbi.Coerced => {
+            let _ = tramp_check_ty(m, mut e.memo.abi, f.return_type, "export return")?
+            let ra = coerced_align(m, mut e.memo.abi, f.return_type)
+            tramp_alloca(mut t, "%rbuf", WORD_PAIR_TY, 16u64, ra)?
+            st.body.push("  %rv = $call_kw fastcc { i64, i64 } $fn_sym(${c_join(st.call_args)})${call_tail}  store { i64, i64 } %rv, ptr %rbuf, align $ra\n")
+            Option<str>.Some("%rbuf")
+        }
+        RetAbi.Sret { ty, size, align } => {
+            let ssa = tramp_check_ty(m, mut e.memo.abi, ty, "export return")?
+            let llvm_ty = llvm_ty(m, mut e.memo, ty)
+            let dst: str = if c_sret { "%sret" } else { "%rbuf" }
+            if !c_sret {
+                let base_sz = if ssa.size > size { ssa.size } else { size }
+                let rsz = if llvm_ty == "i8" && base_sz == 0u64 { 1u64 } else { base_sz }
+                tramp_alloca(mut t, "%rbuf", llvm_ty, rsz, align)?
+            }
+            push_front(mut st.call_args, render_sret_arg(llvm_ty, align, SretAccess.Blood, dst))
+            st.body.push("  $call_kw fastcc void $fn_sym(${c_join(st.call_args)})$call_tail")
+            if c_sret { Option<str>.None } else { Option<str>.Some("%rbuf") }
+        }
+    }
+    for j in st.bool_cbs { st.body.push("  %pbc$j = load i8, ptr %pa$j, align 1, !range !{i8 0, i8 2}\n  store i8 %pbc$j, ptr %p$j, align 1\n") }
+    match ret {
+        ExportRet.Void => Option<str>.None
+        ExportRet.Bool | ExportRet.Scalar { .. } | ExportRet.EnumTag { .. } => call_val
+        ExportRet.Handle { nullable } => match call_val { Option.Some(vp) => Option<str>.Some(tramp_handle_ret_ty(mut st.body, t, mut e.traps, m, mut e.memo, f.return_type, nullable, vp)?), Option.None => Option<str>.None }
+        ExportRet.TargetInt { kind, signed } => match move call_val {
+            Option.Some(vp) => {
+                let word: str = if abi.ret is RetAbi.Scalar { move vp } else {
+                    st.body.push("  %rti64 = load i64, ptr $vp, align 8\n")
+                    "%rti64"
+                }
+                let scalar = c_target_int_scalar(target, kind, signed)
+                if bit_width(scalar) == 64 {
+                    Option<str>.Some(move word)
+                } else {
+                    if signed {
+                        st.body.push("  %rtilo = icmp slt i64 $word, -2147483648\n  %rtihi = icmp sgt i64 $word, 2147483647\n  %rtibad = or i1 %rtilo, %rtihi\n")
+                    } else {
+                        st.body.push("  %rtibad = icmp ugt i64 $word, 4294967295\n")
+                    }
+                    tramp_trap_if(mut st.body, t, mut e.traps, "assertion_failed", "%rtibad", "rtiok")
+                    st.body.push("  %rti32 = trunc i64 $word to i32\n")
+                    Option<str>.Some("%rti32")
+                }
+            }
+            Option.None => Option<str>.None
+        }
+        .StructVal(def) => match call_val { .Some(vp) => tramp_c_struct_ret(mut st.body, mut t, m, mut e.memo, def, vp)?, .None => .None }
+    }
+}
+
+/// Renders an unframed `@export` wrapper (bare runtime hooks, `signal_safe`, or pure/lean without firewall).
+priv fn export_bare_wrapper(spec: GuardedLeafSpec) -> str {
+    let out: str = "${spec.header} {\nentry:\n"
+    out.push(spec.allocas)
+    out.push(spec.body)
+    out.push("  ${spec.ret_inst}\n}\n\n")
+    out
+}
+
+/// Append the head of [[export_cont_restore_blocks]] to `entry` and push the entry plus its
+/// `cs_rs_st_<pfx>` and `cs_rs_done_<pfx>` blocks onto `blocks`.
+priv fn push_cont_restore_blocks(
+    mut blocks: Vec<(str, Vec<str>)>, mode: RtMode, target: LlvmTarget, pfx: str,
+    move entry: Vec<str>, entry_lbl: str, move done_insts: Vec<str>,
+) {
+    let (head, st_insts) = export_cont_restore_blocks(mode, target, pfx, "%cs_save")
+    for i in move head { entry.push(i) }
+    blocks.push((entry_lbl.clone(), entry))
+    blocks.push(("cs_rs_st_$pfx", st_insts))
+    blocks.push(("cs_rs_done_$pfx", done_insts))
+}
+
+/// Renders a framed `@export` wrapper with `%xframe`, explicit `std.rt.TLS_CONT_STATE` boundary
+/// save/clear/restore, optional `setjmp` trap firewall, arena restore/release, epilogue, and
+/// optional Darwin EH cleanup landing pad.
+///
+/// `TLS_CONT_STATE` is saved into volatile `%cs_save`, cleared to `CONT_STATE_RUNNING` on entry,
+/// and restored on every exit: normal return (`leave:`/`done:` after the arena restore, when
+/// tracked, and `@__blood_export_leave`; a `FrameOnly` wrapper without tracked arena enters with
+/// `EXPORT_FRAME_ARENA_SKIP` and skips the restore),
+/// firewall `trap_exit:`, `firewall`/`mask_eh` Darwin `eh_cleanup:`, and non-firewall
+/// `HostExport`/`Shared` trap and Darwin EH unwind (via a `{ [4 x ptr], i64 }` sentinel
+/// `%csnode` on `@__blood_ctx_restore_head` tagged with `slot == &node[3]`: the context-restore
+/// walk writes its saved value back to `TLS_CONT_STATE`, then `@__blood_export_unwind` or
+/// `@__blood_export_unwind_frame` (the non-firewall `HostExport`/`Shared` Darwin EH unwind helper
+/// in `runtime/export_frame.blood`, which in Embedded mode dispatches to the internal
+/// embedded-only `@__blood_export_unwind_marked`) save and clear it across frame pops and
+/// stack-cap unwind and write it back afterward). A Darwin EH unwind from the body's `invoke`
+/// reaches the same `%csnode`; it cannot run during the plain `call`s to the `noinline nounwind`
+/// arena teardown helpers. This keeps `EXPORT_FRAME_WORDS == 12`; host and `--emit dylib` must be
+/// built by the same Blood version (both agree on the 512-byte `@__blood_rt_tls` layout, via a
+/// `[512 x i8]` direct import or the host TLS accessor on Mach-O). Wasm traps
+/// (`WebAssembly.RuntimeError`) bypass `done:` and this restore on the single-threaded target.
+/// Together with static `own` rejection of `may_interrupt` `@export`/`@c_fn` bodies,
+/// `TLS_CONT_STATE` is restored across the `@export` boundary in either direction on native
+/// targets.
+priv fn export_framed_wrapper(
+    mut e: Emit, target: LlvmTarget, pw: PtrWidth,
+    spec: ExportFrameSpec, move ret_inst: str, move trap_zero: Vec<str>,
+) -> str {
+    if spec.track_arena { track_tls(mut e.memo, ["@__blood_arena_base", "@__blood_arena_wm", "@__blood_arena_drops"]) }
+    let pal = ptr_bytes(pw)
+    let owned_sentinel: str = export_frame_sentinel_ir(pal, EXPORT_FRAME_ARENA_OWNED)
+    let skip_arena_sentinel: str = export_frame_sentinel_ir(pal, EXPORT_FRAME_ARENA_SKIP)
+    let entry_head: str = "%xframe = alloca [$EXPORT_FRAME_WORDS x i64], align 8"
+    let frame_eh: bool = spec.eh is ExportEh.Frame
+    let mask_eh: bool = spec.eh is ExportEh.MaskOnly
+    let eh_mark: bool = frame_eh && !spec.firewall
+    if eh_mark { entry_head.push("\n  %mnode = alloca [5 x ptr], align 8") }
+    let mask_node: bool = !spec.firewall && (spec.rt_mode is RtMode.HostExport || spec.rt_mode is RtMode.Shared) && !target_is_wasm(target)
+    if mask_node { entry_head.push("\n  %uwnode = alloca [4 x ptr], align $pal") }
+    if mask_eh { entry_head.push("\n  %uw_save = alloca i64, align 8") }
+    entry_head.push("\n  %cs_save = alloca i64, align 8")
+    if mask_node { entry_head.push("\n  %csnode = alloca { [4 x ptr], i64 }, align 8") }
+    if spec.allocas.len() > 0 { entry_head.push("\n"); entry_head.push(spec.allocas[0..(spec.allocas.len() - 1)]) }
+    if frame_eh {
+        push_export_personality_decl(mut e.traps, spec.rt_mode)
+        if eh_mark { push_export_eh_mark_decls(mut e.traps, spec.rt_mode, target) }
+    } else if mask_eh {
+        e.traps.sites.push(decl_row("@__objc_personality_v0", DECL_OBJC_PERSONALITY.clone()))
+        push_export_mask_decls(mut e.traps, spec.rt_mode, target, false)
+    }
+    if mask_node { push_export_mask_decls(mut e.traps, spec.rt_mode, target, !eh_mark) }
+    if !spec.firewall && !mask_eh && !mask_node { push_export_mask_decls(mut e.traps, spec.rt_mode, target, false) }
+    let eh_push: str = if eh_mark { export_eh_mark_push_ir("", "%mnode", "%xframe", pal, spec.rt_mode, target) } else { "" }
+    let eh_pop: str = if eh_mark { export_eh_mark_pop_ir("", pal) } else { "" }
+    let mask_push: str = if mask_node { export_mask_node_push_ir("", "%uwnode", spec.rt_mode, target) } else { "" }
+    let mask_pop: str = if mask_node && !eh_mark { export_mask_node_pop_ir("", pal) } else { "" }
+    let cs_save_ir: str = if !spec.firewall { "${export_cont_save_clear_ir(spec.rt_mode, target, "%cs_save", "cs_sv_done")}cs_sv_done:\n" } else { "" }
+    // `cs_push` must stay strictly after `eh_push` and `mask_push`: `eh_pop`/`mask_pop` restore
+    // the pre-push head and unlink `%csnode` in one store.
+    let cs_push: str = if mask_node { export_cont_node_push_ir("", "%csnode", spec.rt_mode, target, "%cs_save") } else { "" }
+    let begin: Vec<str> = if spec.track_arena { [
+        "%base_ptr = ${rt_tls_addr_call(spec.rt_mode, target, "@__blood_arena_base")}",
+        "%wm_ptr = ${rt_tls_addr_call(spec.rt_mode, target, "@__blood_arena_wm")}",
+        "%base_in = load ptr, ptr %base_ptr, align $pal",
+        "%wm_in = load i64, ptr %wm_ptr, align 8",
+        "%arena_owned = icmp eq ptr %base_in, null",
+        "%owned_arena = select i1 %arena_owned, ptr $owned_sentinel, ptr null",
+    ] } else { Vec.new() }
+    let eh_mask_save: str = if mask_eh { "${embed_unwind_save_ir(spec.rt_mode, target, "exp_uw_ok")}exp_uw_ok:\n" } else { "" }
+    let enter: str = if spec.track_arena {
+        "call void @__blood_export_enter(ptr %xframe, ptr %owned_arena, i64 %wm_in)\n${cs_save_ir}${eh_push}${mask_push}${cs_push}${eh_mask_save}${spec.body}  %base_out = load ptr, ptr %base_ptr, align $pal"
+    } else {
+        "call void @__blood_export_enter(ptr %xframe, ptr $skip_arena_sentinel, i64 0)\n${cs_save_ir}${eh_push}${mask_push}${cs_push}${eh_mask_save}${spec.body}  br label %done"
+    }
+    let blocks: Vec<(str, Vec<str>)> = Vec.new()
+    let inner: Vec<str> = if spec.firewall {
+        push_embed_wrapper_decls(mut e, spec.rt_mode, target)
+        let sj = target_setjmp_abi(target)
+        let sv_insts = embed_unwind_save_insts(spec.rt_mode, target, "cs_sv")
+        let entry: Vec<str> = [move entry_head, "%jmp = alloca [${sj.jmp_buf_bytes} x i8], align ${sj.jmp_buf_align}", "%jp_save = alloca ptr, align 8", "%uw_save = alloca i64, align 8", "%jp_ptr = ${rt_tls_addr_call(spec.rt_mode, target, "@__blood_export_jmp")}", "%jp_in = load ptr, ptr %jp_ptr, align 8", "store volatile ptr %jp_in, ptr %jp_save, align 8"]
+        for i in move sv_insts { entry.push(move i) }
+        blocks.push(("entry", entry))
+        let (cs_head, cs_clr) = export_cont_save_clear_blocks(spec.rt_mode, target, "%cs_save", "guard_arm")
+        blocks.push(("cs_sv", cs_head))
+        blocks.push(("cs_sv_clr", cs_clr))
+        blocks.push(("guard_arm", ["call void @__blood_trap_guard_reset()", export_setjmp_ir(target), "store ptr %jmp, ptr %jp_ptr, align 8", "%caught = icmp ne i32 %sj, 0", "br i1 %caught, label %trap_exit, label %head"]))
+        let caught: Vec<str> = ["%jp_tp = ${rt_tls_addr_call(spec.rt_mode, target, "@__blood_export_jmp")}", "%jp_back = load volatile ptr, ptr %jp_save, align 8", "store ptr %jp_back, ptr %jp_tp, align 8"]
+        let rt_insts = embed_unwind_restore_insts(spec.rt_mode, target, "t")
+        for i in move trap_zero { rt_insts.push(move i) }
+        push_cont_restore_blocks(mut blocks, spec.rt_mode, target, "t", move caught, "trap_exit", move rt_insts)
+        // No exit-hook work in the wrapper: a call that never allocates never touches the key, and
+        // adopting a block (`STATE_ARENA_BASE`) binds the thread at the adoption store itself.
+        Vec.new()
+    } else {
+        [move entry_head]
+    }
+    for b in move begin { inner.push(move b) }
+    inner.push(move enter)
+    if spec.track_arena {
+        inner.push("%has_arena = icmp ne ptr %base_out, null")
+        inner.push("br i1 %has_arena, label %arena_exit, label %done")
+    }
+    blocks.push((if spec.firewall { "head" } else { "entry" }, inner))
+    // A program and a host-export build give a block a foreign thread opened back; an embedded
+    // library keeps it with the thread and gives back only the overflow above the watermark.
+    if spec.track_arena {
+        let release_label: str = if spec.firewall { "release" } else { "do_free" }
+        // Match `blood_rt_run_job` and `BirOp.ArenaRestore`: skip the `noinline` restore call (and
+        // its second TLS lookup in `--emit cdylib`) when no arena drop nodes are linked, and rewind
+        // the watermark directly. Attach inline `COLD_PROF_ELSE_WEIGHTS` (no reserved `!0`/`!1`
+        // node, which standalone wrapper tests lack) instead of call-site `cold` so LLVM keeps
+        // `arena_fast` as the fallthrough without marking the `@export` wrapper `cold`.
+        let arena_br = "br i1 %no_drops, label %arena_fast, label %arena_restore"
+        blocks.push(("arena_exit", [
+            "%drops_ptr = ${rt_tls_addr_call(spec.rt_mode, target, "@__blood_arena_drops")}",
+            "%drops_head = load ptr, ptr %drops_ptr, align $pal",
+            "%no_drops = icmp eq ptr %drops_head, null",
+            "${arena_br}, !prof ${COLD_PROF_ELSE_WEIGHTS}",
+        ]))
+        blocks.push(("arena_fast", [
+            "store i64 %wm_in, ptr %wm_ptr, align 8",
+            "br label %arena_release_chk",
+        ]))
+        blocks.push(("arena_restore", [
+            "call void @__blood_arena_restore(i64 %wm_in)",
+            "br label %arena_release_chk",
+        ]))
+        blocks.push(("arena_release_chk", [
+            "br i1 %arena_owned, label %$release_label, label %done",
+        ]))
+        push_export_release(mut blocks, spec.firewall, release_label)
+    }
+    // The frame is popped last: a trap while the arena is restored or released still finds it, so the
+    // unwind frees the arena and clears `@__blood_draining` rather than leaving them set.
+    if spec.firewall {
+        // Hand the thread back the boundary it had on entry (an enclosing call's, or none), if this
+        // call's own is still the one armed. A normal return is a call that was not refused, so it
+        // clears the thread's trap record: an inner refusal C recovered from does not stick.
+        blocks.push(("done", ["%jp_c = load ptr, ptr %jp_ptr, align 8", "%mine = icmp eq ptr %jp_c, %jmp", "br i1 %mine, label %disarm, label %leave"]))
+        blocks.push(("disarm", ["store ptr %jp_in, ptr %jp_ptr, align 8", "br label %leave"]))
+        let leave_head: Vec<str> = ["call void @__blood_export_leave(ptr %xframe)", "call void @__blood_trap_guard_reset()"]
+        push_cont_restore_blocks(mut blocks, spec.rt_mode, target, "n", move leave_head, "leave", [move ret_inst])
+    } else {
+        let done_head: Vec<str> = Vec.new()
+        // Keep `%csnode`/`%uwnode`/`%mnode` linked until `done:` so a `_longjmp` trap during
+        // `@__blood_arena_restore` / `@__blood_arena_foreign_exit` still restores
+        // `TLS_CONT_STATE` and `TLS_MASK_DEPTH`, matching `%xframe` above. Both helpers are plain
+        // `call`s (not `invoke`) to `noinline nounwind` runtime functions, so under `apple_objc`
+        // their LSDA has no cleanup entry for Darwin EH: `export_unwind_personality` invokes
+        // `@__blood_export_unwind_frame` only on `_URC_INSTALL_CONTEXT`, which a plain call outside
+        // the body's `invoke` cannot produce, so Darwin EH unwinds there are not covered. Only
+        // `_longjmp` traps and the `apple_objc == false` `HostExport` plain personality unwind
+        // (`export_unwind_personality_plain`) run teardown there. `@__blood_arena_link_drop` only
+        // registers generated `@__blood_drop_slice_*` glue, so no ObjC throw is expected there.
+        // `mask_pop`/`eh_pop` are rendered indented with a trailing newline; `push_cont_restore_blocks`
+        // adds the block indent, so push the bare instruction line.
+        if mask_pop.len() > 3 { done_head.push(mask_pop[2..(mask_pop.len() - 1)].clone()) }
+        if eh_pop.len() > 3 { done_head.push(eh_pop[2..(eh_pop.len() - 1)].clone()) }
+        done_head.push("call void @__blood_export_leave(ptr %xframe)")
+        push_cont_restore_blocks(mut blocks, spec.rt_mode, target, "n", move done_head, "done", [move ret_inst])
+    }
+    if !(spec.eh is ExportEh.None) {
+        if spec.firewall {
+            // `@__blood_export_unwind_frame` ran with `@__blood_export_jmp = null` so a nested trap
+            // during teardown cannot `_longjmp` to the enclosing wrapper; restore it here before
+            // `resume` (matching `trap_exit`).
+            let re_insts = embed_unwind_restore_insts(spec.rt_mode, target, "e")
+            let eh_cleanup: Vec<str> = [
+                "%eh_lp = landingpad { ptr, i32 } cleanup",
+                "%jp_ep = ${rt_tls_addr_call(spec.rt_mode, target, "@__blood_export_jmp")}",
+                "%jp_eb = load volatile ptr, ptr %jp_save, align 8",
+                "store ptr %jp_eb, ptr %jp_ep, align 8",
+            ]
+            for i in move re_insts { eh_cleanup.push(move i) }
+            push_cont_restore_blocks(mut blocks, spec.rt_mode, target, "e", move eh_cleanup, "eh_cleanup", ["resume { ptr, i32 } %eh_lp"])
+        } else if mask_eh {
+            let re_insts = embed_unwind_restore_insts(spec.rt_mode, target, "e")
+            let eh_cleanup: Vec<str> = ["%eh_lp = landingpad { ptr, i32 } cleanup"]
+            for i in move re_insts { eh_cleanup.push(move i) }
+            push_cont_restore_blocks(mut blocks, spec.rt_mode, target, "e", move eh_cleanup, "eh_cleanup", ["resume { ptr, i32 } %eh_lp"])
+        } else {
+            // Keep a zero-instruction side-effect barrier so SimplifyCFG cannot fold the cleanup
+            // pad away into a plain call; `@__blood_export_personality` already ran the teardown.
+            blocks.push(("eh_cleanup", ["%eh_lp = landingpad { ptr, i32 } cleanup", "call void asm sideeffect \"\", \"\"() nounwind", "resume { ptr, i32 } %eh_lp"]))
+        }
+    }
+    let out: str = ""
+    push_ir_fn(mut out, spec.header, blocks)
+    out.push("\n")
+    out
+}
+
+/// A runtime hook that emits a bare wrapper with no `_setjmp` trap firewall and no export frame.
+/// Each variant stays bare because its symbol is called from inside an existing Blood frame or
+/// runs as a runtime-internal dispatch target:
+/// - `ScopeUnwind`: `blood_rt_scope_unwind` unwinds a scope while the caller's frame is live.
+/// - `Atfork`: `blood_rt_lockdep_atfork_child` runs in the child after `fork`.
+/// - `PoolHook`: `blood_rt_pool_hook` (called indirectly from `enter_blocking`/`exit_blocking`)
+///   and `blood_rt_det_hook` (reserved for indirect deterministic-scheduler dispatch inside the
+///   caller's existing frame) run inside that frame.
+/// - `PoolEntry`: `blood_rt_pool_entry` / `blood_rt_pool_entry_win` / `blood_rt_det_entry` /
+///   `blood_rt_thread_entry` / `blood_rt_thread_entry_win`
+///   under `cdylib_firewall` are detached pool/blocking/OS-thread entries that manage their own
+///   arena and stay alive across traps; each job gets its own boundary inside
+///   `@blood_rt_run_job`, rather than a single `setjmp` at worker thread start that would jump
+///   past the worker loop and leak `DQ_BUSY` / `BLK_TOTAL_OFF` / `live`.
+///
+/// `signal_safe` returns `Option.None` because `signal_safe` callbacks take their own
+/// hidden-entry path.
+@derive(Copy, Eq)
+pub enum BareRuntimeHook { ScopeUnwind, Atfork, PoolHook, PoolEntry, PreemptPoll }
+
+/// Classifies a runtime hook symbol that emits a bare wrapper ([[BareRuntimeHook]]).
+/// `signal_safe` returns `Option.None` because those callbacks take their own hidden-entry path.
+pub fn bare_runtime_export_hook(c_name: str, mode: RtMode, target: LlvmTarget, signal_safe: bool) -> Option<BareRuntimeHook> {
+    if signal_safe { return Option.None }
+    if c_name == "blood_rt_scope_unwind" { return Option.Some(BareRuntimeHook.ScopeUnwind) }
+    if c_name == "blood_rt_preempt_poll" { return Option.Some(BareRuntimeHook.PreemptPoll) }
+    if c_name == "blood_rt_lockdep_atfork_child" { return Option.Some(BareRuntimeHook.Atfork) }
+    if c_name == "blood_rt_pool_hook" || c_name == "blood_rt_det_hook" { return Option.Some(BareRuntimeHook.PoolHook) }
+    if (c_name == "blood_rt_pool_entry" || c_name == "blood_rt_pool_entry_win" || c_name == "blood_rt_det_entry" || c_name == "blood_rt_thread_entry" || c_name == "blood_rt_thread_entry_win") && cdylib_firewall(mode, target) {
+        return Option.Some(BareRuntimeHook.PoolEntry)
+    }
+    Option.None
+}
+
+/// Charge the trailing `%jmp`, `%jp_save`, and `%uw_save` allocas emitted by
+/// [[export_guarded_leaf]] and [[export_framed_wrapper]] under `cdylib_firewall`.
+priv fn charge_export_firewall_allocas(mut t: Tramp, pal: u64) fails { BodyGap } {
+    let sj = target_setjmp_abi(t.target)
+    fn_frame_charge(mut t.frame_bytes, mut t.frame_align, sj.jmp_buf_bytes, sj.jmp_buf_align, "trampoline")?
+    fn_frame_charge(mut t.frame_bytes, mut t.frame_align, pal, 8u64, "trampoline")?
+    fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 8u64, 8u64, "trampoline")?
+}
+
+priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarget, f: BirFunction, abi: FnAbi, plan: ExportSigPlan, syms: ExportWrapperSyms, ctx: ExportWrapperCtx) -> str fails { BodyGap } {
+    require_target_ptr_width(e.memo.abi.ptr, target, "export wrapper ABI memo")?
+    let strip_blame = e.md.mode is LocateMode.Strip
+    let blame_sym = if strip_blame { ANON_FN_SYM } else { memo_blame_symbol(m, e.memo, f.def)? }
+    let t = Tramp { allocas: "", site_fn: blame_sym.clone(), target, signal_safe: f.signal_safe }
+    let pw = target_ptr_width(target)
+    let sa = export_c_abi(m, mut e.memo, target, plan)?
+    let sret: ExportSret = match sa.ret {
+        Option.Some(ra) => if c_in_memory(ra) { ExportSret.InMemory } else { ExportSret.Direct }
+        Option.None => ExportSret.Direct
+    }
+    let emit_cx = ExportEmitCtx { m, target, f, abi, plan, syms, sret }
+    let pure_leaf: bool = match ctx.leaves {
+        Option.Some(leaves) => export_is_pure_leaf(m, mut e.memo.abi, leaves, f, ctx.steps)
+        Option.None => {
+            let no_leaves: Vec<UnitLeaf> = Vec.new()
+            export_is_pure_leaf(m, mut e.memo.abi, no_leaves, f, ctx.steps)
+        }
+    }
+    let bare_hook: Option<BareRuntimeHook> = bare_runtime_export_hook(syms.c_name, ctx.rt_mode, target, f.signal_safe)
+    let lean_uncounted: bool = (ctx.need is ExportFrameNeed.Lean) && (ctx.steps is StepCount.Off)
+    let is_framed: bool = (bare_hook is Option.None) && !f.signal_safe && !pure_leaf && !lean_uncounted
+    let firewall: bool = cdylib_firewall(ctx.rt_mode, target)
+    let eh: ExportEh = if !is_framed { ExportEh.None }
+        else if darwin_frame_eh(target, ctx.rt_mode, ctx.apple_objc) { ExportEh.Frame }
+        else if target_is_darwin(target) && ctx.apple_objc { ExportEh.MaskOnly }
+        else { ExportEh.None }
+    let pal = ptr_bytes(pw)
+    if is_framed {
+        // Match export_framed_wrapper's leading entry allocas emitted before `t.allocas`.
+        fn_frame_charge(mut t.frame_bytes, mut t.frame_align, EXPORT_FRAME_WORDS * 8u64, 8u64, "trampoline")?
+        if (eh is ExportEh.Frame) && !firewall {
+            fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 5u64 * pal, 8u64, "trampoline")?
+        }
+        let mask_node: bool = !firewall && (ctx.rt_mode is RtMode.HostExport || ctx.rt_mode is RtMode.Shared) && !target_is_wasm(target)
+        if mask_node { fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 4u64 * pal, pal, "trampoline")? }
+        if eh is ExportEh.MaskOnly { fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 8u64, 8u64, "trampoline")? }
+        fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 8u64, 8u64, "trampoline")?
+        if mask_node { fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 4u64 * pal + 8u64, 8u64, "trampoline")? }
+    }
+    let trap_interns_before = e.traps.trap_interns
+    let st = export_marshal_params(emit_cx, mut e, sa, pw, mut t)?
+    let (c_ret, c_ret_raw): (str, str) = export_c_ret_sig(m, mut e.memo, target, plan.ret, sa, sret, mut st.c_params)?
+    if abi.caller_site {
+        if strip_blame { let _ = intern_anon_fn(mut e.traps, target) }
+        st.call_args.push("ptr nonnull $blame_sym"); st.call_args.push("i32 -1")
+    }
+    let call_mode: ExportCallMode = if eh is ExportEh.None { ExportCallMode.Call } else { ExportCallMode.InvokeEh }
+    let ret_ssa = export_emit_call_and_ret(emit_cx, mut e, call_mode, mut t, mut st)?
+    let ret_inst: str = match ret_ssa { Option.Some(v) => "ret $c_ret_raw $v", Option.None => "ret void" }
+    // Bare runtime hooks stay unframed ([[bare_runtime_export_hook]]); a pool job body gets its
+    // own boundary inside `@blood_rt_run_job` ([[write_cdylib_run_job]]).
+    if bare_hook is Option.Some(hook) {
+        let vis = rt_visibility(ctx.rt_mode)
+        let attrs: str = match hook {
+            BareRuntimeHook.ScopeUnwind | BareRuntimeHook.PreemptPoll => "cold noinline #0"
+            BareRuntimeHook.Atfork => match unit_unwind_for(target, ctx.apple_objc, ctx.rt_mode) {
+                UnitUnwind.Foreign => "nounwind #0"
+                _ => "#0"
+            }
+            BareRuntimeHook.PoolHook | BareRuntimeHook.PoolEntry => "#0"
+        }
+        let header: str = "define ${vis}ccc $c_ret @${syms.c_name}(${c_join(st.c_params)}) $attrs"
+        let out = export_bare_wrapper(GuardedLeafSpec { header: header, allocas: t.allocas, body: st.body, ret_inst: ret_inst })
+        record_export_sym(mut e.memo, syms.c_name, "${syms.unit_name}:${syms.fn_sym}")
+        return out
+    }
+    let is_internal: bool = is_internal_export_sym(syms.c_name)
+    // A `signal_safe` callback is a symbol for C in the same image (`sigaction` is handed its
+    // address), never a public entry: `hidden`, no `dllexport`, no Wasm export. Internal runtime
+    // hooks (`blood.INTERNAL_EXPORT_HOOKS` / `__blood_*`) get `rt_visibility(ctx.rt_mode)`
+    // (`hidden` in `Program`/`Resident`/`Library`, default in `HostExport`/`Shared`) on all
+    // targets — matching bare runtime hooks ([[bare_runtime_export_hook]]) — so they aren't kept as exported
+    // global roots against `-dead_strip` / `--gc-sections` on Mach-O/ELF (and never exported on
+    // Wasm/Windows).
+    let dll: str = if f.signal_safe { "hidden " } else if is_internal { rt_visibility(ctx.rt_mode) } else { export_dll_storage(target, ctx.rt_mode, syms.c_name) }
+    let wasm_attr: str = if target_is_wasm(target) && !f.signal_safe && !is_internal { "\"wasm-export-name\"=\"${syms.c_name}\" " } else { "" }
+    let pers_suffix: str = match eh {
+        ExportEh.Frame => " personality ptr @__blood_export_personality"
+        ExportEh.MaskOnly => " personality ptr @__objc_personality_v0"
+        ExportEh.None => ""
+    }
+    let attr_grp: str = if f.trusted_abi { "#${TRUSTED_ABI_ATTR_GROUP}" } else { "#0" }
+    let header: str = "define ${dll}ccc $c_ret @${syms.c_name}(${c_join(st.c_params)}) ${loop_align(t.looped)}${wasm_attr}${attr_grp}${pers_suffix}"
+    // An embedded library refuses one call instead of killing its host: every entry the process can
+    // reach gets the trap firewall, and an arena the thread opened stays with the thread. Each
+    // guarded entry arms its own boundary even under an outer one, so a trap never `_longjmp`s
+    // across the C frames between two Blood entries ([[cdylib_firewall]]). The exceptions are
+    // `signal_safe` callbacks and bare runtime hooks ([[bare_runtime_export_hook]]), which
+    // emit a bare wrapper, and a provably trap-free pure leaf ([[export_trap_free_leaf]]), which
+    // skips the boundary because it cannot trap but still calls `@__blood_trap_guard_reset()`.
+    let track_arena: bool = (ctx.need is ExportFrameNeed.Full) || target_is_wasm(target) || (ctx.rt_mode is RtMode.Shared)
+    let trap_zero: Vec<str> = if firewall { export_trap_zero(m, mut e.memo, plan, sa, c_ret_raw, sret is ExportSret.InMemory)? } else { Vec.new() }
+    // `signal_safe` stays bare in every mode (no `setjmp`, frame, arena, or TLS read); a trap inside
+    // aborts the process instead of unwinding to a boundary ([[unit_export_need]] refused a body
+    // that needs a frame). Pure leaves and uncounted `Lean` units (outside both cones, even when
+    // returning `fails`) skip the frame and arena TLS while keeping the embedded-library trap
+    // firewall in front of the body; a provably trap-free pure leaf whose wrapper marshaling emits
+    // no boundary checks drops `_setjmp` and keeps a single `@__blood_trap_guard_reset()` call so
+    // the thread's trap record is still cleared on normal return. A unit sharing a step budget
+    // still needs the frame (`FrameOnly`) even when its own ops are pure. Wasm and
+    // `RtMode.Shared` force arena tracking; every other `FrameOnly` entry records
+    // `EXPORT_FRAME_ARENA_SKIP` (`inttoptr(2)`) as word 4 and emits no arena enter/exit.
+    if f.signal_safe || pure_leaf || lean_uncounted {
+        let out: str = if firewall && !f.signal_safe {
+            let trap_free: bool = pure_leaf && !is_internal && !abi.caller_site
+                && e.traps.trap_interns == trap_interns_before
+                && st.regions.len() <= 1u64
+                && export_plan_is_trap_free(m, mut e.memo.abi, target, plan, f.trusted_abi)
+                && export_is_trap_free_leaf_opt(m, mut e.memo.abi, ctx.leaves, f, target, ctx.steps)
+            if trap_free {
+                push_trap_guard_reset_decl(mut e.traps, ctx.rt_mode)
+                export_trap_free_leaf(GuardedLeafSpec { header: header, allocas: t.allocas, body: st.body, ret_inst: ret_inst })
+            } else {
+                charge_export_firewall_allocas(mut t, pal)?
+                push_embed_wrapper_decls(mut e, ctx.rt_mode, target)
+                export_guarded_leaf(GuardedLeafSpec { header: header, allocas: t.allocas, body: st.body, ret_inst: ret_inst }, trap_zero, target)
+            }
+        } else {
+            export_bare_wrapper(GuardedLeafSpec { header: header, allocas: t.allocas, body: st.body, ret_inst: ret_inst })
+        }
+        record_export_sym(mut e.memo, syms.c_name, "${syms.unit_name}:${syms.fn_sym}")
+        return out
+    }
+    if firewall { charge_export_firewall_allocas(mut t, pal)? }
+    let out = export_framed_wrapper(
+        mut e, target, pw,
+        ExportFrameSpec { header: header, allocas: t.allocas, body: st.body, rt_mode: ctx.rt_mode, firewall, eh, track_arena },
+        move ret_inst, move trap_zero,
+    )
+    record_export_sym(mut e.memo, syms.c_name, "${syms.unit_name}:${syms.fn_sym}")
+    out
+}
+
+/// The zero sentinel a refused `--cdylib` call returns: an aggregate result is zeroed through its
+/// `sret` pointer (the C caller owns that memory), every other result is `zeroinitializer`.
+priv fn export_trap_zero(m: BirModule, mut memo: EmitMemo, plan: ExportSigPlan, sa: CSigAbi, c_ret_raw: str, c_sret: bool) -> Vec<str> fails { BodyGap } {
+    if plan.ret is ExportRet.Void { return ["ret void"] }
+    if c_sret {
+        let ExportRet.StructVal { def } = plan.ret else { return ["ret void"] }
+        let tn = c_agg_type_name(m, mut memo, def)?
+        let al: u64 = if sa.ret is Option.Some(ra) { ra.align } else { 8u64 }
+        return ["store $tn zeroinitializer, ptr %sret, align $al", "ret void"]
+    }
+    ["ret $c_ret_raw zeroinitializer"]
+}
+
+/// The `setjmp` a `--cdylib` wrapper arms: one instruction on Unix, and on Windows the MSVC
+/// two-argument form with the frame pointer (`_setjmp`/`_setjmpex`) the target table names.
+priv fn export_setjmp_ir(target: LlvmTarget) -> str {
+    let sj = target_setjmp_abi(target)
+    match sj.frame_call_ir {
+        Option.Some(frame) => "  %sjfp = $frame\n  %sj = call i32 @${sj.setjmp_sym}(ptr %jmp, ptr %sjfp)"
+        Option.None => "  %sj = call i32 @${sj.setjmp_sym}(ptr %jmp)"
+    }
+}
+
+/// The read-only strings `export_guarded_leaf` splices into the guarded wrapper.
+@derive(Copy)
+priv struct GuardedLeafSpec { priv header: view str, priv allocas: view str, priv body: view str, priv ret_inst: view str }
+
+/// A provably trap-free pure-leaf `@export` under the `--cdylib` / `--staticlib` firewall:
+/// neither wrapper marshaling nor the body (or any transitive local callee) can trap or unwind, so
+/// the `_setjmp` buffer, `@__blood_export_jmp` save/restore, `TLS_MASK_DEPTH` snapshot, and
+/// `trap_exit` block are elided. Keeps one `@__blood_trap_guard_reset()` call before returning so
+/// `blood_cdylib_last_trap()` / `blood_last_trap_code()` / `blood_last_trap_msg()` still clear
+/// after a prior refused call (and remain intact while `@__blood_in_trap != 0`).
+priv fn export_trap_free_leaf(spec: GuardedLeafSpec) -> str {
+    let out: str = "${spec.header} {\nentry:\n"
+    out.push(spec.allocas)
+    out.push(spec.body)
+    out.push("  call void @__blood_trap_guard_reset()\n  ${spec.ret_inst}\n}\n\n")
+    out
+}
+
+/// A pure-leaf `@export` body behind the `--cdylib` trap firewall: the leaf keeps its zero-TLS body
+/// and allocator-free frame, and the boundary adds only the jump buffer, the slot it publishes, the
+/// boundary it found (kept in a volatile slot, so it survives the `_longjmp`) and the trap-record
+/// clear on a normal return.
+priv fn export_guarded_leaf(spec: GuardedLeafSpec, zero: Vec<str>, target: LlvmTarget) -> str {
+    let out: str = ""
+    out.push("${spec.header} {\nentry:\n")
+    let sj = target_setjmp_abi(target)
+    out.push(spec.allocas)
+    out.push("  %jmp = alloca [${sj.jmp_buf_bytes} x i8], align ${sj.jmp_buf_align}\n  %jp_save = alloca ptr, align 8\n  %uw_save = alloca i64, align 8\n  %jp_ptr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_in = load ptr, ptr %jp_ptr, align 8\n  store volatile ptr %jp_in, ptr %jp_save, align 8\n${embed_unwind_save_ir(.Library, target, "guard_arm")}guard_arm:\n  call void @__blood_trap_guard_reset()\n")
+    out.push(export_setjmp_ir(target))
+    out.push("\n  store ptr %jmp, ptr %jp_ptr, align 8\n  %caught = icmp ne i32 %sj, 0\n  br i1 %caught, label %trap_exit, label %head\ntrap_exit:\n  %jp_tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_back = load volatile ptr, ptr %jp_save, align 8\n  store ptr %jp_back, ptr %jp_tp, align 8\n${embed_unwind_restore_ir(.Library, target, "t")}")
+    for z in zero { out.push("  $z\n") }
+    out.push("head:\n")
+    out.push(spec.body)
+    out.push("  %jp_c = load ptr, ptr %jp_ptr, align 8\n  %mine = icmp eq ptr %jp_c, %jmp\n  br i1 %mine, label %disarm, label %leave\ndisarm:\n  store ptr %jp_in, ptr %jp_ptr, align 8\n  br label %leave\nleave:\n  call void @__blood_trap_guard_reset()\n  ${spec.ret_inst}\n}\n\n")
+    out
+}
+
+/// Whether an `@export` / `@c_fn` symbol is an internal runtime hook that must stay unexported
+/// from CDylibs (matching `drive_core/link_policy.blood` and [[blood.internal_runtime_symbol]]).
+priv fn is_internal_export_sym(c_name: str) -> bool { blood.internal_runtime_symbol(c_name) }
+
+/// LLVM DLL storage class for an `@export` wrapper: `dllexport ` on COFF CDylibs
+/// (`RtMode.Library`) for public exports only — never on executables (`RtMode.Program`, where
+/// `dllexport` embeds the output filename in `IMAGE_EXPORT_DIRECTORY` and breaks reproducible
+/// builds) and never on internal runtime hooks ([[blood.INTERNAL_EXPORT_HOOKS]] or `__blood_*`).
+priv fn export_dll_storage(target: LlvmTarget, rt_mode: RtMode, c_name: str) -> str {
+    if target_is_coff(target) && rt_mode is .Library && !is_internal_export_sym(c_name) {
+        "dllexport "
+    } else {
+        ""
+    }
+}
+
+/// [[c_slots_abi]] for an `@export` entry's C signature, read from its plan.
+pub fn export_c_abi(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, plan: ExportSigPlan) -> CSigAbi fails { BodyGap } {
+    require_target_ptr_width(memo.abi.ptr, target, "export ABI memo")?
+    let slots: Vec<CSlot> = Vec.new()
+    for p in plan.params {
+        slots.push(match p {
+            ExportParam.Scalar { scalar } => if scalar_row(scalar).float { CSlot.Sse } else { CSlot.Gpr { n: 1 } }
+            ExportParam.StructVal { def, .. } => CSlot.Rec { def }
+            ExportParam.Slice { .. } => CSlot.Gpr { n: 2 }
+            ExportParam.Bool | ExportParam.ScalarPtr { .. } | ExportParam.BoolPtr | ExportParam.EnumTag { .. }
+                | ExportParam.EnumTagPtr { .. } | ExportParam.Handle { .. } | ExportParam.StructPtr { .. }
+                | ExportParam.TargetInt { .. } => CSlot.Gpr { n: 1 }
+        })
+    }
+    let ret: Option<u32> = match plan.ret { ExportRet.StructVal { def } => Option.Some(def), _ => Option<u32>.None }
+    c_slots_abi(m, mut memo, target, ret, 0, slots)?
+}
+
+/// An export's exit from the arena block it opened (`%owned_arena`, this thread's base): an
+/// embedded library (`keep`) keeps the block with this thread and calls
+/// `@__blood_arena_scratch_reset` (which delegates overflow teardown to `std.rt.arena_release`),
+/// while other modes call `@__blood_arena_foreign_exit` to release overflow and free the block.
+pub fn push_export_release(mut blocks: Vec<(str, Vec<str>)>, keep: bool, label: str) {
+    let helper: str = if keep { "@__blood_arena_scratch_reset" } else { "@__blood_arena_foreign_exit" }
+    blocks.push((label.clone(), ["call void $helper()", "br label %done"]))
+}
+
+/// Attach a `DISubprogram` and `!dbg` locations to the single `define` emitted by
+/// [[emit_export_wrapper_plan_at]] so LLVM keeps debug locations for the wrapper and for bodies
+/// inlined into it. Expects comment-free wrapper IR whose only multi-line instruction is `invoke`
+/// followed by an indented `to label ...` line (matching the four wrapper renderers here).
+priv fn attach_export_wrapper_debug(
+    wrap_ir: str, mut md: ModuleMetadata, source: Option<UnitSource>, c_name: str,
+) -> str {
+    let (sp, line): (u64, u64) = match source {
+        .Some(src) => (
+            profile_subprogram_in(mut md, src.file, src.dir, c_name, src.line),
+            src.line.to_u64(),
+        )
+        .None => (profile_subprogram(mut md, "", c_name, 0), 0)
+    }
+    let loc = debug_location(mut md, sp, line)
+    let n = wrap_ir.len()
+    let out = str_cap_seed(n + 256, "")
+    let pos: u64 = 0
+    let seen_define = false
+    let in_define = false
+    while pos < n {
+        let end = pos
+        while end < n && wrap_ir.byte(end) != '\n' { end += 1 }
+        let has_nl = end < n
+        let next_pos = if has_nl { end + 1 } else { n }
+        let line_s = wrap_ir[pos..end]
+        if !seen_define && end - pos >= 9 && line_s.starts_with("define ")
+            && line_s.ends_with(" {")
+        {
+            seen_define = true
+            in_define = true
+            out.push(wrap_ir[pos..(end - 2)])
+            out.push(" !dbg !$sp {")
+        } else if in_define && line_s == "}" {
+            in_define = false
+            out.push(line_s)
+        } else if in_define && line_s.starts_with("  ") {
+            let trimmed = pos
+            while trimmed < end && wrap_ir.byte(trimmed) == ' ' { trimmed += 1 }
+            let next_end = next_pos
+            while next_end < n && wrap_ir.byte(next_end) != '\n' { next_end += 1 }
+            let next_trim = next_pos
+            while next_trim < next_end && wrap_ir.byte(next_trim) == ' ' { next_trim += 1 }
+            // Keep `!dbg` on the closing `to label ... unwind label ...` line of an `invoke`.
+            let continues = has_nl && wrap_ir[next_trim..next_end].starts_with("to label ")
+            out.push(line_s)
+            if trimmed < end && wrap_ir.byte(trimmed) != ';' && !continues {
+                out.push(", !dbg !$loc")
+            }
+        } else {
+            out.push(line_s)
+        }
+        if has_nl { out.push("\n") }
+        pos = next_pos
+    }
+    out
+}

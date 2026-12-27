@@ -1,0 +1,386 @@
+/// Regression tests for multi-block cursor traversal in `quick_opt_byte_load_merge` and
+/// `cbr_check_byte_load_merge`.
+namespace blood.emit;
+
+priv fn quick_opt_byte_load_merge(m: compiler.BirModule, mut f: compiler.BirFunction) -> QuickOptResult {
+    let .Some(vm) = cbr_open_vm(m) else { return qo_no_change() }
+    quick_opt_byte_load_merge_vm(m, mut vm, mut f)
+}
+
+priv fn cbr_check_byte_load_merge(
+    m: compiler.BirModule,
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    witnesses: Vec<RewriteWitness>,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    let .Some(vm) = cbr_open_vm(m) else { return .Some(.VerifierFailed) }
+    cbr_check_byte_load_merge_vm(m, mut vm, before, after, witnesses, mut sc)
+}
+
+priv fn blc_t_rc() -> compiler.RcFlags {
+    compiler.RcFlags { borrowed: false, needs_zero: false }
+}
+
+priv fn blc_t_io() -> compiler.InstOwnership {
+    compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }
+}
+
+priv fn blc_t_inst(move op: compiler.BirOp) -> compiler.BirInst {
+    compiler.BirInst { ownership: .None, origin: .None, op, body_start: 0u64, body_len: 0u64 }
+}
+
+priv fn blc_t_block(id: u32, move insts: Vec<compiler.BirInst>, move term: compiler.BirTerminator) -> compiler.BirBlock {
+    compiler.BirBlock { id, label: "", insts, term, loop_origin: .None }
+}
+
+priv fn blc_t_push_reg(mut regs: Vec<u32>, mut rcs: Vec<compiler.RcFlags>, ty: u32) -> u32 {
+    let r = regs.len().to_u32()
+    regs.push(ty)
+    rcs.push(blc_t_rc())
+    r
+}
+
+/// Minimal module fixture:
+/// types: 0: (), 1: bool, 2: u8, 3: u32, 4: u64, 5: [u8]
+/// refs:  0: Callee (self fn def 0)
+priv fn blc_t_module() -> compiler.BirModule {
+    let m = compiler.empty_module()
+    m.entry = 0u32
+    m.refs.push(.Callee { sym: compiler.SymbolHash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 } })
+    m.types = [
+        .Unit,
+        .Bool,
+        .Scalar { scalar: .U8 },
+        .Scalar { scalar: .U32 },
+        .Scalar { scalar: .U64 },
+        .Slice { elem: 2u32 },
+    ]
+    m
+}
+
+priv fn blc_t_count_load_le(f: compiler.BirFunction) -> u64 {
+    let n: u64 = 0u64
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst.op is .LoadLe { n += 1u64 }
+        }
+    }
+    n
+}
+
+priv fn blc_t_append_le32(
+    mut regs: Vec<u32>,
+    mut rcs: Vec<compiler.RcFlags>,
+    mut insts: Vec<compiler.BirInst>,
+    mut io: Vec<compiler.InstOwnership>,
+    base: u64,
+) -> u32 {
+    let lanes: Vec<u32> = Vec.with_capacity(4u64)
+    for l in 0u64..4u64 {
+        let rk = blc_t_push_reg(mut regs, mut rcs, 4u32)
+        insts.push(blc_t_inst(.Const { dst: rk, value: .Scalar { scalar: .U64, bits: base + l } }))
+        io.push(blc_t_io())
+        let rb = blc_t_push_reg(mut regs, mut rcs, 2u32)
+        let pl = compiler.BirPlace { root: 0u32, projections: [.Index { index: rk, elem_ty: 2u32, bounds: .Proved }] }
+        insts.push(blc_t_inst(.LoadPlace { dst: rb, place: pl }))
+        io.push(blc_t_io())
+        let rc = blc_t_push_reg(mut regs, mut rcs, 3u32)
+        insts.push(blc_t_inst(.Cast { dst: rc, src_ty: 2u32, dst_ty: 3u32, kind: .IntExtendUnsigned, src: rb }))
+        io.push(blc_t_io())
+        if l == 0u64 {
+            lanes.push(rc)
+        } else {
+            let rsk = blc_t_push_reg(mut regs, mut rcs, 3u32)
+            insts.push(blc_t_inst(.Const { dst: rsk, value: .Scalar { scalar: .U32, bits: l * 8u64 } }))
+            io.push(blc_t_io())
+            let rsh = blc_t_push_reg(mut regs, mut rcs, 3u32)
+            insts.push(blc_t_inst(.Binary { dst: rsh, operand_ty: 3u32, op: .ShlInRange, lhs: rc, rhs: rsk }))
+            io.push(blc_t_io())
+            lanes.push(rsh)
+        }
+    }
+    let acc = lanes[0]
+    for l in 1u64..4u64 {
+        let ro = blc_t_push_reg(mut regs, mut rcs, 3u32)
+        insts.push(blc_t_inst(.Binary { dst: ro, operand_ty: 3u32, op: .BitOr, lhs: acc, rhs: lanes[l] }))
+        io.push(blc_t_io())
+        acc = ro
+    }
+    acc
+}
+
+/// Build a guarded linear `Jump` chain with `bb0` (bounds guard), `counts.len()` body blocks
+/// (`bb1..=bbN`), and a trailing `BoundsCheck` trap block (`bb(N+1)`). Body block `bi = k + 1`
+/// contains `counts[k]` independent 4-byte LE shift-or merges XOR'd into the running result.
+/// Returns `(func, expected_witness_blocks)`.
+priv fn blc_t_build_chain(counts: Vec<u64>) -> (compiler.BirFunction, Vec<u32>) {
+    let nb_body = counts.len()
+    let max_merges: u64 = 0u64
+    for c in counts {
+        if c > max_merges { max_merges = c }
+    }
+    let need = if max_merges == 0u64 { 4u64 } else { max_merges * 4u64 }
+    let trap_bb = (nb_body + 1u64).to_u32()
+
+    let regs: Vec<u32> = []
+    let rcs: Vec<compiler.RcFlags> = []
+    let b0: Vec<compiler.BirInst> = []
+    let io0: Vec<compiler.InstOwnership> = []
+    let r_need = blc_t_push_reg(mut regs, mut rcs, 4u32)
+    b0.push(blc_t_inst(.Const { dst: r_need, value: .Scalar { scalar: .U64, bits: need } }))
+    io0.push(blc_t_io())
+    let r_len = blc_t_push_reg(mut regs, mut rcs, 4u32)
+    b0.push(blc_t_inst(.SliceLen { dst: r_len, place: compiler.BirPlace { root: 0u32, projections: [] } }))
+    io0.push(blc_t_io())
+    let r_cond = blc_t_push_reg(mut regs, mut rcs, 1u32)
+    b0.push(blc_t_inst(.Binary { dst: r_cond, operand_ty: 4u32, op: .Le, lhs: r_need, rhs: r_len }))
+    io0.push(blc_t_io())
+    let acc = blc_t_push_reg(mut regs, mut rcs, 3u32)
+    b0.push(blc_t_inst(.Const { dst: acc, value: .Scalar { scalar: .U32, bits: 0u64 } }))
+    io0.push(blc_t_io())
+
+    let blocks: Vec<compiler.BirBlock> = Vec.with_capacity(nb_body + 2u64)
+    let blk_owns: Vec<compiler.BlockOwnership> = Vec.with_capacity(nb_body + 2u64)
+    blocks.push(blc_t_block(0u32, b0, .Branch { cond: r_cond, then_bb: 1u32, else_bb: trap_bb, weights: .None }))
+    blk_owns.push(compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: io0 })
+
+    let expected: Vec<u32> = []
+    for k in 0u64..nb_body {
+        let bi = k + 1u64
+        let c = counts[k]
+        let insts: Vec<compiler.BirInst> = []
+        let io: Vec<compiler.InstOwnership> = []
+        if c == 0u64 {
+            // Mix non-empty and empty gap blocks to exercise unchanged-block verification.
+            if bi % 2u64 == 0u64 {
+                let rk = blc_t_push_reg(mut regs, mut rcs, 3u32)
+                insts.push(blc_t_inst(.Const { dst: rk, value: .Scalar { scalar: .U32, bits: bi } }))
+                io.push(blc_t_io())
+                let rx = blc_t_push_reg(mut regs, mut rcs, 3u32)
+                insts.push(blc_t_inst(.Binary { dst: rx, operand_ty: 3u32, op: .BitXor, lhs: acc, rhs: rk }))
+                io.push(blc_t_io())
+                acc = rx
+            }
+        } else {
+            for mi in 0u64..c {
+                let val = blc_t_append_le32(mut regs, mut rcs, mut insts, mut io, mi * 4u64)
+                let rx = blc_t_push_reg(mut regs, mut rcs, 3u32)
+                insts.push(blc_t_inst(.Binary { dst: rx, operand_ty: 3u32, op: .BitXor, lhs: acc, rhs: val }))
+                io.push(blc_t_io())
+                acc = rx
+                expected.push(bi.to_u32())
+            }
+        }
+        let term: compiler.BirTerminator = if k + 1u64 == nb_body {
+            .Return { value: acc, origin: .None }
+        } else {
+            .Jump { target: (bi + 1u64).to_u32() }
+        }
+        blocks.push(blc_t_block(bi.to_u32(), insts, term))
+        blk_owns.push(compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: io })
+    }
+
+    blocks.push(blc_t_block(trap_bb, [], .Trap { kind: .BoundsCheck, origin: .None }))
+    blk_owns.push(compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: [] })
+
+    let f = compiler.BirFunction {
+        counted: .Some(compiler.FnOwnership {
+            regs: rcs,
+            slots: [blc_t_rc()],
+            blocks: blk_owns,
+        }),
+        def: 0u32,
+        always_inline: false,
+        budget: .None,
+        overflow: .None,
+        params: [compiler.BirParam { name: "src", slot: 0u32, ty: 5u32, convention: .Read }],
+        return_type: 3u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "src", ty: 5u32, kind: .ParamBorrow }],
+        reg_types: regs,
+        blocks,
+        uses_arena: false,
+        fails: .None,
+        wired: [],
+        needs: [],
+        call_caps: [],
+        export_name: .None,
+    }
+    (f, expected)
+}
+
+priv fn blc_t_assert_witnesses(ws: Vec<RewriteWitness>, expected: Vec<u32>) {
+    assert ws.len() == expected.len()
+    let prev_block: u32 = 0u32
+    let prev_root: u32 = 0u32
+    let have_prev = false
+    for i in 0u64..ws.len() {
+        let .ByteLoadMerge(w) = ws[i] else { assert false; return }
+        assert w.block == expected[i]
+        if have_prev && w.block == prev_block {
+            assert w.root_inst > prev_root
+        }
+        prev_block = w.block
+        prev_root = w.root_inst
+        have_prev = true
+    }
+}
+
+priv fn blc_t_reverse_witnesses(ws: Vec<RewriteWitness>) -> Vec<RewriteWitness> {
+    let n = ws.len()
+    let out: Vec<RewriteWitness> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .ByteLoadMerge(w) = ws[n - 1u64 - i] else { assert false; return out }
+        out.push(.ByteLoadMerge(w))
+    }
+    out
+}
+
+priv fn blc_t_copy_prefix(ws: Vec<RewriteWitness>, len: u64) -> Vec<RewriteWitness> {
+    let out: Vec<RewriteWitness> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let .ByteLoadMerge(w) = ws[i] else { assert false; return out }
+        out.push(.ByteLoadMerge(w))
+    }
+    out
+}
+
+test "byte_load_opt cursor: zero plans, single plan, and multi-plan blocks with gaps" {
+    let m = blc_t_module()
+    let sc = CbrPackScratch {}
+
+    // 1. Zero plans across multiple blocks (direct empty-witness check + tampered gap refusal).
+    let (f0, exp0) = blc_t_build_chain([0u64, 0u64, 0u64, 0u64])
+    let b0 = f0.clone()
+    let r0 = quick_opt_byte_load_merge(m, mut f0)
+    assert !r0.changed && r0.witnesses.len() == 0u64 && exp0.len() == 0u64
+    assert blc_t_count_load_le(f0) == 0u64
+    let empty_ws: Vec<RewriteWitness> = []
+    let ok0 = cbr_check_byte_load_merge(m, b0, f0, empty_ws, mut sc) is .None
+    assert ok0
+    let a0_bad = f0.clone()
+    if a0_bad.blocks[2].insts[0].op is .Const { dst, .. } {
+        a0_bad.blocks[2].insts[0].op = .Const { dst, value: .Scalar { scalar: .U32, bits: 99u64 } }
+    } else {
+        assert false
+    }
+    assert cbr_check_byte_load_merge(m, b0, a0_bad, empty_ws, mut sc) == .Some(.SideEffectMismatch)
+
+    // 2. Single plan surrounded by leading and trailing gap blocks.
+    let (f1, exp1) = blc_t_build_chain([0u64, 1u64, 0u64])
+    let b1 = f1.clone()
+    let r1 = quick_opt_byte_load_merge(m, mut f1)
+    assert r1.changed && blc_t_count_load_le(f1) == 1u64
+    assert f1.reg_types.len() == b1.reg_types.len() + 1u64
+    blc_t_assert_witnesses(r1.witnesses, exp1)
+    let ok1_cbr = cbr_check_byte_load_merge(m, b1, f1, r1.witnesses, mut sc) is .None
+    assert ok1_cbr
+    let ok1_pub = check_bir_rewrite(m, b1, f1, r1.witnesses) is .None
+    assert ok1_pub
+
+    // 3. Multiple plans in the same block separated by empty and non-empty gap blocks.
+    let (fm, expm) = blc_t_build_chain([2u64, 0u64, 0u64, 3u64, 0u64, 1u64])
+    let bm = fm.clone()
+    let rm = quick_opt_byte_load_merge(m, mut fm)
+    assert rm.changed && rm.witnesses.len() == 6u64 && blc_t_count_load_le(fm) == 6u64
+    assert fm.reg_types.len() == bm.reg_types.len() + 6u64
+    blc_t_assert_witnesses(rm.witnesses, expm)
+    let okm_pub = check_bir_rewrite(m, bm, fm, rm.witnesses) is .None
+    assert okm_pub
+    let okm_cbr = cbr_check_byte_load_merge(m, bm, fm, rm.witnesses, mut sc) is .None
+    assert okm_cbr
+
+    // Reversed input witnesses still pass because the validator buckets by ascending block.
+    let rev_m = blc_t_reverse_witnesses(rm.witnesses)
+    let okm_rev = cbr_check_byte_load_merge(m, bm, fm, rev_m, mut sc) is .None
+    assert okm_rev
+}
+
+test "byte_load_opt cursor: invalid witnesses and gap-block mismatches are rejected" {
+    let m = blc_t_module()
+    let sc = CbrPackScratch {}
+    let (fm, _) = blc_t_build_chain([2u64, 0u64, 0u64, 3u64, 0u64, 1u64])
+    let bm = fm.clone()
+    let rm = quick_opt_byte_load_merge(m, mut fm)
+    assert rm.changed && rm.witnesses.len() == 6u64
+    let .ByteLoadMerge(w0) = rm.witnesses[0] else { assert false; return }
+
+    // 1. Out-of-range block index -> InvalidWitness.
+    let w_oob_blk = blc_t_copy_prefix(rm.witnesses, 5u64)
+    w_oob_blk.push(.ByteLoadMerge(ByteLoadMergeWitness { block: bm.blocks.len().to_u32(), ..w0 }))
+    assert cbr_check_byte_load_merge(m, bm, fm, w_oob_blk, mut sc) == .Some(.InvalidWitness)
+
+    // 2. Out-of-range root instruction index -> InvalidWitness.
+    let w_oob_inst = blc_t_copy_prefix(rm.witnesses, 5u64)
+    w_oob_inst.push(.ByteLoadMerge(ByteLoadMergeWitness { root_inst: bm.blocks[1].insts.len().to_u32(), ..w0 }))
+    assert cbr_check_byte_load_merge(m, bm, fm, w_oob_inst, mut sc) == .Some(.InvalidWitness)
+
+    // 3. Duplicate witness in the same block -> InvalidWitness (same src_reg and distinct src_reg).
+    let w_dup = blc_t_copy_prefix(rm.witnesses, 6u64)
+    w_dup.push(.ByteLoadMerge(w0))
+    assert cbr_check_byte_load_merge(m, bm, fm, w_dup, mut sc) == .Some(.InvalidWitness)
+    let .ByteLoadMerge(w5) = rm.witnesses[5] else { assert false; return }
+    let w_dup_root = blc_t_copy_prefix(rm.witnesses, 5u64)
+    w_dup_root.push(.ByteLoadMerge(ByteLoadMergeWitness { src_reg: w5.src_reg, ..w0 }))
+    assert cbr_check_byte_load_merge(m, bm, fm, w_dup_root, mut sc) == .Some(.InvalidWitness)
+
+    // 4. Missing witness (unclaimed appended register) -> InvalidWitness.
+    let w_short = blc_t_copy_prefix(rm.witnesses, 5u64)
+    assert cbr_check_byte_load_merge(m, bm, fm, w_short, mut sc) == .Some(.InvalidWitness)
+
+    // 5. Wrong witness variant passed directly -> InvalidWitness.
+    let w_kind = blc_t_copy_prefix(rm.witnesses, 5u64)
+    w_kind.push(.Sroa(SroaWitness { old_slot: 0u32, field_slots: [] }))
+    assert cbr_check_byte_load_merge(m, bm, fm, w_kind, mut sc) == .Some(.InvalidWitness)
+
+    // 6. Tampered gap block between two rewritten blocks -> SideEffectMismatch.
+    let a_gap = fm.clone()
+    if a_gap.blocks[2].insts[0].op is .Const { dst, .. } {
+        a_gap.blocks[2].insts[0].op = .Const { dst, value: .Scalar { scalar: .U32, bits: 777u64 } }
+    } else {
+        assert false
+    }
+    assert cbr_check_byte_load_merge(m, bm, a_gap, rm.witnesses, mut sc) == .Some(.SideEffectMismatch)
+}
+
+test "byte_load_opt cursor: 64-block function with gaps and multi-plan blocks" {
+    let m = blc_t_module()
+    let sc = CbrPackScratch {}
+    let counts: Vec<u64> = Vec.with_capacity(62u64)
+    for i in 0u64..62u64 {
+        if i % 7u64 == 0u64 || i == 61u64 {
+            counts.push(2u64)
+        } else if i % 3u64 == 0u64 {
+            counts.push(1u64)
+        } else {
+            counts.push(0u64)
+        }
+    }
+    let (f, expected) = blc_t_build_chain(counts)
+    assert f.blocks.len() == 64u64
+    let before = f.clone()
+    let res = quick_opt_byte_load_merge(m, mut f)
+    assert res.changed
+    assert blc_t_count_load_le(f) == expected.len()
+    assert f.reg_types.len() == before.reg_types.len() + expected.len()
+    blc_t_assert_witnesses(res.witnesses, expected)
+
+    let ok_pub = check_bir_rewrite(m, before, f, res.witnesses) is .None
+    assert ok_pub
+    let rev = blc_t_reverse_witnesses(res.witnesses)
+    let ok_rev = cbr_check_byte_load_merge(m, before, f, rev, mut sc) is .None
+    assert ok_rev
+
+    let .ByteLoadMerge(w0) = res.witnesses[0] else { assert false; return }
+    let w_bad = blc_t_copy_prefix(res.witnesses, res.witnesses.len() - 1u64)
+    w_bad.push(.ByteLoadMerge(ByteLoadMergeWitness { block: 64u32, ..w0 }))
+    assert cbr_check_byte_load_merge(m, before, f, w_bad, mut sc) == .Some(.InvalidWitness)
+
+    let a_gap = f.clone()
+    if a_gap.blocks[2].insts[0].op is .Const { dst, .. } {
+        a_gap.blocks[2].insts[0].op = .Const { dst, value: .Scalar { scalar: .U32, bits: 12345u64 } }
+    } else {
+        assert false
+    }
+    assert cbr_check_byte_load_merge(m, before, a_gap, res.witnesses, mut sc) == .Some(.SideEffectMismatch)
+}

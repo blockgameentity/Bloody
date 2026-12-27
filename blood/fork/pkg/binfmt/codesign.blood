@@ -1,0 +1,762 @@
+/// Deterministic pure-Blood ad-hoc code signing for Mach-O 64: the `CS_SuperBlob` (`0xfade0cc0`)
+/// holding one `CS_CodeDirectory` (`0xfade0c02`, version `0x20400`,
+/// `CS_ADHOC | CS_LINKER_SIGNED`, SHA-256, 4 KiB pages,
+/// `execSegBase`/`execSegLimit`/`execSegFlags`), and the verifier that recomputes every page
+/// hash. The writer updates `__LINKEDIT.{filesize,vmsize}` and `LC_CODE_SIGNATURE.{dataoff,datasize}`
+/// **before** page 0 is hashed, because the directory covers those very bytes.
+namespace binfmt
+
+/// `CSMAGIC_EMBEDDED_SIGNATURE`.
+pub const CS_SUPERBLOB_MAGIC: u32 = 0xFADE_0CC0
+/// `CSMAGIC_CODEDIRECTORY`.
+pub const CS_CODEDIRECTORY_MAGIC: u32 = 0xFADE_0C02
+/// `CS_ADHOC`.
+pub const CS_ADHOC: u32 = 0x0002
+/// `CS_LINKER_SIGNED`: marks a linker-produced ad-hoc signature so Apple `strip` re-signs it.
+pub const CS_LINKER_SIGNED: u32 = 0x0002_0000
+/// `CS_HASHTYPE_SHA256`.
+pub const CS_HASHTYPE_SHA256: u8 = 2
+/// The CodeDirectory version this writer emits.
+pub const CS_CODEDIRECTORY_VERSION: u32 = 0x0002_0400
+/// `CS_SUPPORTSRUNTIME` CodeDirectory version (adds `runtime` and `preEncryptOffset`).
+pub const CS_CD_VERSION_RUNTIME: u32 = 0x0002_0500
+/// `CSSLOT_CODEDIRECTORY`.
+pub const CS_SLOT_CODEDIRECTORY: u32 = 0
+/// `CS_EXECSEG_MAIN_BINARY`.
+pub const CS_EXECSEG_MAIN_BINARY: u64 = 0x1
+/// The page size exponent Apple uses (2^12 = 4 KiB).
+pub const CS_PAGE_SHIFT: u8 = 12
+/// The 16 KiB page size exponent (`2^14`) Apple uses on larger-page images.
+pub const CS_PAGE_SHIFT_16K: u8 = 14
+/// The page size in bytes; every page hash covers exactly this many bytes (the last page may be
+/// shorter). Derived from the exponent the directory stores, so the two cannot disagree.
+pub const CS_PAGE_BYTES: u64 = 1u64 << CS_PAGE_SHIFT
+/// The SHA-256 digest width in bytes.
+pub const CS_HASH_SIZE: u8 = 32
+/// The fixed CodeDirectory v0x20400 header length.
+pub const CS_CD_HEADER_LEN: u64 = 88
+/// The fixed CodeDirectory v0x20500 header length (`runtime` + `preEncryptOffset`).
+pub const CS_CD_HEADER_LEN_RUNTIME: u64 = 96
+/// The SuperBlob header (12 bytes) plus one index entry (8 bytes).
+pub const CS_SUPERBLOB_HEADER_LEN: u64 = 20
+/// Required file-offset alignment of an embedded `LC_CODE_SIGNATURE` blob in bytes.
+pub const CS_SIGNATURE_ALIGN: u64 = 16
+/// Alignment used when rounding `__LINKEDIT.vmsize` up for an embedded signature (16 KiB).
+pub const CS_LINKEDIT_VM_ALIGN: u64 = 0x4000
+
+// The one layout table for the `CS_SuperBlob` index and the v0x20400 `CS_CodeDirectory`.
+// The encoder reserves the header and patches fields at these offsets; the decoder reads the same
+// offsets. Neither may spell a field position by hand.
+pub const CS_SB_MAGIC_OFF: u64 = 0
+pub const CS_SB_LENGTH_OFF: u64 = 4
+pub const CS_SB_COUNT_OFF: u64 = 8
+pub const CS_SB_INDEX_TYPE_OFF: u64 = 12
+pub const CS_SB_INDEX_OFFSET_OFF: u64 = 16
+pub const CS_CD_MAGIC_OFF: u64 = 0
+pub const CS_CD_LENGTH_OFF: u64 = 4
+pub const CS_CD_VERSION_OFF: u64 = 8
+pub const CS_CD_FLAGS_OFF: u64 = 12
+pub const CS_CD_HASH_OFFSET_OFF: u64 = 16
+pub const CS_CD_IDENT_OFFSET_OFF: u64 = 20
+pub const CS_CD_N_SPECIAL_SLOTS_OFF: u64 = 24
+pub const CS_CD_N_CODE_SLOTS_OFF: u64 = 28
+pub const CS_CD_CODE_LIMIT_OFF: u64 = 32
+pub const CS_CD_HASH_SIZE_OFF: u64 = 36
+pub const CS_CD_HASH_TYPE_OFF: u64 = 37
+pub const CS_CD_PLATFORM_OFF: u64 = 38
+pub const CS_CD_PAGE_SIZE_OFF: u64 = 39
+pub const CS_CD_SPARE2_OFF: u64 = 40
+pub const CS_CD_SCATTER_OFFSET_OFF: u64 = 44
+pub const CS_CD_TEAM_OFFSET_OFF: u64 = 48
+pub const CS_CD_SPARE3_OFF: u64 = 52
+pub const CS_CD_CODE_LIMIT64_OFF: u64 = 56
+pub const CS_CD_EXEC_SEG_BASE_OFF: u64 = 64
+pub const CS_CD_EXEC_SEG_LIMIT_OFF: u64 = 72
+pub const CS_CD_EXEC_SEG_FLAGS_OFF: u64 = 80
+pub const CS_CD_PRE_ENCRYPT_OFFSET_OFF: u64 = 92
+
+/// Why a Mach-O image cannot be signed.
+@derive(Eq, Show, Copy)
+pub enum CodeSignError {
+    /// No `MH_MAGIC_64` at offset 0.
+    NotMachO
+    /// A universal binary; sign each slice, not the container.
+    FatUnsupported
+    /// The image has no `LC_CODE_SIGNATURE` command to replace.
+    NoCodeSignature
+    /// The image has no `__LINKEDIT` segment.
+    NoLinkedit
+    /// The signature command's range is outside the image, it is not the last region, or the
+    /// signing identifier cannot be encoded (for example, it contains an embedded NUL byte).
+    BadSignature
+    /// The image is too short to hold its own header.
+    TooShort
+}
+
+/// Why a signature does not verify.
+@derive(Eq, Show, Copy)
+pub enum VerifyError {
+    /// No `MH_MAGIC_64` at offset 0.
+    NotMachO
+    /// A universal binary; verify a slice.
+    FatUnsupported
+    /// The image has no `LC_CODE_SIGNATURE` command.
+    NoSignature
+    /// The SuperBlob magic, length or index is wrong.
+    BadBlob
+    /// The CodeDirectory's own magic, length or hash offset is wrong.
+    BadDirectory
+    /// A CodeDirectory version this verifier does not implement.
+    UnsupportedVersion { version: u32 }
+    /// The directory is not ad-hoc.
+    NotAdhoc
+    /// The directory does not use SHA-256 or a supported page size (4 KiB or 16 KiB).
+    BadHashType
+    /// The directory covers a different region than the signature command names, or the signature
+    /// placement/alignment in `__LINKEDIT` is invalid.
+    BadCodeLimit
+    /// Page `page` does not hash to its stored digest.
+    BadHash { page: u64 }
+    /// The image or one of its structures is truncated.
+    Truncated
+}
+
+/// A written signature's coordinates.
+@derive(Eq, Show)
+pub struct CodeSignature {
+    pub dataoff: u64
+    pub datasize: u64
+    pub pages: u64
+    pub identifier: str
+}
+
+/// The image and the signature written into it.
+pub struct SignedImage {
+    pub image: Vec<u8>
+    pub signature: CodeSignature
+}
+
+/// What a verified signature proves.
+@derive(Eq, Show)
+pub struct VerifiedSignature {
+    pub dataoff: u64
+    pub datasize: u64
+    pub pages: u64
+    pub code_limit: u64
+    pub identifier: str
+}
+
+/// The load commands a signer must rewrite and the ranges they name. Built only from a parsed
+/// [[Mach64File]], so a segment the image lacks is `.None` here rather than a zero offset standing
+/// in for its absence.
+@derive(Copy)
+pub struct SignatureParts {
+    pub signature_cmd: u64
+    pub linkedit_cmd: u64
+    pub dataoff: u64
+    pub datasize: u64
+    /// `__TEXT`, whose file range the directory records as its exec segment.
+    pub text: Option<Segment64>
+    pub linkedit_fileoff: u64
+}
+
+/// The `execSegBase`/`execSegLimit` pair a CodeDirectory records: `__TEXT`'s file range, or the
+/// zero pair the format itself uses for an image with no `__TEXT`.
+pub fn SignatureParts.exec_range(parts: SignatureParts) -> (u64, u64) {
+    match parts.text {
+        .Some(text) => (text.fileoff, text.filesize),
+        .None => (0, 0),
+    }
+}
+
+/// The `CS_CodeDirectory` and its page-hash slots, located through the one layout table.
+@derive(Eq, Show, Copy)
+pub struct CodeDirectoryRef {
+    /// File offset of the `CS_CodeDirectory` structure itself.
+    pub file_off: u64
+    /// Offset of slot 0 from `file_off`: page `p` hashes into `file_off + hash_offset + 32 * p`.
+    pub hash_offset: u64
+    /// Offset of the identifier string from `file_off`.
+    pub ident_offset: u64
+    /// The directory's own declared length.
+    pub cd_len: u64
+    /// Number of code slots the directory holds.
+    pub n_code: u64
+    /// Bytes of the image the slots cover (`LC_CODE_SIGNATURE.dataoff`).
+    pub code_limit: u64
+}
+
+/// Every way a `CS_SuperBlob`/`CS_CodeDirectory` can be wrong. One decoder answers these, and both
+/// the verifier and the incremental patcher map them, so neither re-reads the layout by hand.
+@derive(Eq, Show, Copy)
+pub enum CodeDirectoryError {
+    /// The SuperBlob magic, length or index is wrong.
+    BadBlob
+    /// The CodeDirectory's own magic, length, offsets or reserved words are wrong.
+    BadDirectory
+    /// A CodeDirectory version this writer does not implement.
+    UnsupportedVersion { version: u32 }
+    /// The directory is not ad-hoc.
+    NotAdhoc
+    /// The directory does not use SHA-256 or 4 KiB pages.
+    BadHashType
+    /// The directory covers a different region than the signature command names.
+    BadCodeLimit
+    /// The image or one of its structures is truncated.
+    Truncated
+}
+
+/// The bytes patched into a CodeDirectory header.
+pub struct DirHeader {
+    pub hash_offset: u64
+    pub ident_offset: u64
+    pub ident: str
+    pub n_code: u64
+    pub code_limit: u64
+    pub exec_base: u64
+    pub exec_limit: u64
+    pub exec_flags: u64
+}
+
+/// Validated coordinates, sizes, and NUL-free signing identifier for an ad-hoc signature,
+/// computed once from a Mach-O header prefix and total file length so in-memory and streaming
+/// signers share every bound, alignment, `execSegFlags` choice, identifier, and size.
+/// `identifier` is `priv` so plans are constructed only by [[plan_adhoc]] and cannot drift from
+/// `hash_offset` or `cd_len`.
+pub struct AdhocSignPlan {
+    pub parts: SignatureParts
+    priv identifier: str
+    pub sig_off: u64
+    pub hash_offset: u64
+    pub pages: u64
+    pub cd_len: u64
+    pub blob_len: u64
+    pub exec_flags: u64
+    pub linkedit_filesize: u64
+    pub linkedit_vmsize: u64
+    pub final_size: u64
+}
+
+/// Number of `CS_PAGE_BYTES` pages required to cover `code_limit` bytes without overflowing.
+pub fn code_page_count(code_limit: u64) -> u64 {
+    if code_limit == 0 { 0 } else { (code_limit - 1) / CS_PAGE_BYTES + 1 }
+}
+
+/// Rounds `v` up to the next multiple of `align` (a power of two).
+pub fn align_up(v: u64, align: u64) -> u64 {
+    if align == 0 { return v }
+    let mask: u64 = align - 1
+    if v > 0xFFFF_FFFF_FFFF_FFFFu64 - mask { return v }
+    (v + mask) & (0xFFFF_FFFF_FFFF_FFFFu64 - mask)
+}
+
+/// The signing commands and ranges of an already-parsed image. The load-command walk happened
+/// once in [[parse_macho64_at]]; this reads its result, so there is no second iterator to drift.
+pub fn signature_parts(file: Mach64File) -> Option<SignatureParts> {
+    let signature: LinkeditData = file.code_signature?
+    let linkedit: Segment64 = segment_by_name(file, "__LINKEDIT")?
+    .Some(SignatureParts {
+        signature_cmd: signature.command_offset
+        linkedit_cmd: linkedit.command_offset
+        dataoff: signature.dataoff.to_u64()
+        datasize: signature.datasize.to_u64()
+        text: segment_by_name(file, "__TEXT")
+        linkedit_fileoff: linkedit.fileoff
+    })
+}
+
+@derive(Copy)
+priv struct DecodedCodeDirectory {
+    priv dir: CodeDirectoryRef
+    priv page_shift: u8
+    priv exec_seg_flags: u64
+}
+
+priv fn all_zero(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len
+    let i: u64 = 0
+    if n >= 32u64 {
+        let z = std.simd.u8x32.splat(0u8)
+        let lim: u64 = n - 32u64
+        while i <= lim {
+            if (std.simd.u8x32.load(bytes, i) != z).bitmask() != 0u32 { return false }
+            i += 32u64
+        }
+    }
+    while i < n {
+        if bytes[i] != 0 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn decode_code_directory(bytes: [u8], parts: SignatureParts, allow_extended: bool) -> Result<DecodedCodeDirectory, CodeDirectoryError> {
+    let dataoff: u64 = parts.dataoff
+    let datasize: u64 = parts.datasize
+    if dataoff > bytes.len || datasize > bytes.len - dataoff || datasize < CS_SUPERBLOB_HEADER_LEN {
+        return .Err(.Truncated)
+    }
+    let raw_blob: [u8] = span(bytes, dataoff, datasize) ?? (return .Err(.Truncated))
+    if (u32_be(raw_blob, CS_SB_MAGIC_OFF) ?? 0) != CS_SUPERBLOB_MAGIC { return .Err(.BadBlob) }
+    let sb_len: u64 = (u32_be(raw_blob, CS_SB_LENGTH_OFF) ?? 0).to_u64()
+    if sb_len < CS_SUPERBLOB_HEADER_LEN || sb_len > datasize { return .Err(.BadBlob) }
+    // Apple `ld` 8-byte-pads `LC_CODE_SIGNATURE.datasize` with NUL bytes while keeping
+    // `CS_SuperBlob.length` unpadded. Reject any non-zero trailing byte and narrow the slice to
+    // `sb_len` so the CodeDirectory cannot extend into the padding.
+    if !all_zero(raw_blob[sb_len..datasize]) { return .Err(.BadBlob) }
+    let blob: [u8] = span(bytes, dataoff, sb_len) ?? (return .Err(.Truncated))
+    // Exactly one blob: a second CodeDirectory or a CMS signature would go stale the moment a page
+    // hash is rewritten, and the patch path must not keep a blob it cannot keep honest.
+    if (u32_be(blob, CS_SB_COUNT_OFF) ?? 0) != 1 { return .Err(.BadBlob) }
+    if (u32_be(blob, CS_SB_INDEX_TYPE_OFF) ?? 0xFF) != CS_SLOT_CODEDIRECTORY { return .Err(.BadBlob) }
+    let cd_off: u64 = (u32_be(blob, CS_SB_INDEX_OFFSET_OFF) ?? 0).to_u64()
+    if cd_off < CS_SUPERBLOB_HEADER_LEN { return .Err(.BadBlob) }
+    if cd_off > blob.len { return .Err(.Truncated) }
+    if !all_zero(blob[CS_SUPERBLOB_HEADER_LEN..cd_off]) { return .Err(.BadBlob) }
+    let cd_avail: [u8] = span(blob, cd_off, blob.len - cd_off) ?? (return .Err(.Truncated))
+    if cd_avail.len < CS_CD_HEADER_LEN { return .Err(.Truncated) }
+    if (u32_be(cd_avail, CS_CD_MAGIC_OFF) ?? 0) != CS_CODEDIRECTORY_MAGIC { return .Err(.BadDirectory) }
+    let cd_len: u64 = (u32_be(cd_avail, CS_CD_LENGTH_OFF) ?? 0).to_u64()
+    if cd_len > cd_avail.len || cd_len < CS_CD_HEADER_LEN { return .Err(.Truncated) }
+    if !all_zero(blob[cd_off + cd_len..blob.len]) { return .Err(.BadBlob) }
+    let cd: [u8] = cd_avail[0..cd_len]
+    let version: u32 = u32_be(cd, CS_CD_VERSION_OFF) ?? 0
+    let min_hdr: u64 = if version == CS_CODEDIRECTORY_VERSION {
+        CS_CD_HEADER_LEN
+    } else if allow_extended && version == CS_CD_VERSION_RUNTIME {
+        CS_CD_HEADER_LEN_RUNTIME
+    } else {
+        return .Err(.UnsupportedVersion { version: version })
+    }
+    if cd_len < min_hdr { return .Err(.Truncated) }
+    let flags: u32 = u32_be(cd, CS_CD_FLAGS_OFF) ?? 0
+    if (flags & CS_ADHOC) == 0 { return .Err(.NotAdhoc) }
+    let hash_offset: u64 = (u32_be(cd, CS_CD_HASH_OFFSET_OFF) ?? 0).to_u64()
+    let ident_offset: u64 = (u32_be(cd, CS_CD_IDENT_OFFSET_OFF) ?? 0).to_u64()
+    let n_special_slots: u64 = (u32_be(cd, CS_CD_N_SPECIAL_SLOTS_OFF) ?? 0).to_u64()
+    let n_code: u64 = (u32_be(cd, CS_CD_N_CODE_SLOTS_OFF) ?? 0).to_u64()
+    let code_limit: u64 = (u32_be(cd, CS_CD_CODE_LIMIT_OFF) ?? 0).to_u64()
+    let page_shift: u8 = cd[CS_CD_PAGE_SIZE_OFF]
+    let page_ok: bool = page_shift == CS_PAGE_SHIFT || (allow_extended && page_shift == CS_PAGE_SHIFT_16K)
+    if cd[CS_CD_HASH_SIZE_OFF] != CS_HASH_SIZE || cd[CS_CD_HASH_TYPE_OFF] != CS_HASHTYPE_SHA256 || !page_ok {
+        return .Err(.BadHashType)
+    }
+    // Reserved fields must be zero per XNU `CS_CodeDirectory`, and unsupported extension
+    // offsets/fields are rejected (ad-hoc signatures carry no team ID).
+    if (u32_be(cd, CS_CD_SPARE2_OFF) ?? 1) != 0 { return .Err(.BadDirectory) }
+    if (u32_be(cd, CS_CD_SPARE3_OFF) ?? 1) != 0 { return .Err(.BadDirectory) }
+    if (u32_be(cd, CS_CD_SCATTER_OFFSET_OFF) ?? 1) != 0 { return .Err(.BadDirectory) }
+    if (u32_be(cd, CS_CD_TEAM_OFFSET_OFF) ?? 1) != 0 { return .Err(.BadDirectory) }
+    if (u64_be(cd, CS_CD_CODE_LIMIT64_OFF) ?? 1) != 0 { return .Err(.BadDirectory) }
+    if version == CS_CD_VERSION_RUNTIME && (u32_be(cd, CS_CD_PRE_ENCRYPT_OFFSET_OFF) ?? 1) != 0 {
+        return .Err(.BadDirectory)
+    }
+    if code_limit != dataoff { return .Err(.BadCodeLimit) }
+    let page_bytes: u64 = 1u64 << page_shift.to_u64()
+    let expected: u64 = if code_limit == 0 { 0 } else { (code_limit - 1) / page_bytes + 1 }
+    if n_code != expected { return .Err(.BadCodeLimit) }
+    if n_special_slots != 0 { return .Err(.BadDirectory) }
+    if hash_offset < min_hdr || hash_offset > cd_len { return .Err(.BadDirectory) }
+    if ident_offset < min_hdr || ident_offset >= hash_offset { return .Err(.BadDirectory) }
+    let ident_end: u64 = std.bytes.find_byte(cd, ident_offset, hash_offset, 0)
+    if ident_end >= hash_offset { return .Err(.BadDirectory) }
+    if !all_zero(cd[min_hdr..ident_offset]) || !all_zero(cd[ident_end + 1..hash_offset]) {
+        return .Err(.BadDirectory)
+    }
+    let hash_size: u64 = CS_HASH_SIZE.to_u64()
+    if n_code > (cd_len - hash_offset) / hash_size { return .Err(.BadDirectory) }
+    if !all_zero(cd[hash_offset + n_code * hash_size..cd_len]) { return .Err(.BadDirectory) }
+    let exec_seg_flags: u64 = u64_be(cd, CS_CD_EXEC_SEG_FLAGS_OFF) ?? (return .Err(.Truncated))
+    .Ok(DecodedCodeDirectory {
+        dir: CodeDirectoryRef {
+            file_off: dataoff + cd_off
+            hash_offset: hash_offset
+            ident_offset: ident_offset
+            cd_len: cd_len
+            n_code: n_code
+            code_limit: code_limit
+        }
+        page_shift: page_shift
+        exec_seg_flags: exec_seg_flags
+    })
+}
+
+/// Decodes the one ad-hoc SHA-256 4 KiB v0x20400 `CS_CodeDirectory` a SuperBlob may hold, using
+/// the [[CS_CD_MAGIC_OFF]] layout table the encoder writes. Stays strict to 4 KiB v0x20400 for
+/// the incremental patcher, and rejects non-zero slack bytes, overlapping offsets, non-zero
+/// `spare2`/`spare3` or `teamOffset`, and unterminated identifiers.
+pub fn read_code_directory(bytes: [u8], parts: SignatureParts) -> CodeDirectoryRef fails { CodeDirectoryError } {
+    match decode_code_directory(bytes, parts, false) {
+        .Ok(decoded) => decoded.dir,
+        .Err(e) => fail e,
+    }
+}
+
+/// Returns `true` when `[offset, offset + size)` fits in `u64` and ends at or before `limit`
+/// (empty ranges occupy no file bytes).
+priv fn range_within(offset: u64, size: u64, limit: u64) -> bool {
+    if size == 0u64 { return true }
+    match checked_add(offset, size) {
+        .Some(end) => end <= limit,
+        .None => false,
+    }
+}
+
+/// Returns `true` when a Mach-O section carries file-backed bytes (excluding zerofill types).
+priv fn section_has_file_bytes(sec: Section64) -> bool {
+    let kind: u32 = sec.flags & 0xFFu32
+    sec.size > 0u64 && kind != 0x01u32 && kind != 0x0Cu32 && kind != 0x12u32
+}
+
+/// Returns `true` when every parsed non-`__LINKEDIT` segment, file-backed section, section
+/// relocation table, and tracked `__LINKEDIT` table ends at or before `limit`.
+priv fn regions_end_before(file: Mach64File, linkedit_cmd: u64, limit: u64) -> bool {
+    for seg in file.segments {
+        if seg.command_offset != linkedit_cmd && !range_within(seg.fileoff, seg.filesize, limit) {
+            return false
+        }
+    }
+    for sec in file.sections {
+        if section_has_file_bytes(sec) && !range_within(sec.offset.to_u64(), sec.size, limit) {
+            return false
+        }
+        if !range_within(sec.reloff.to_u64(), sec.nreloc.to_u64() * 8u64, limit) {
+            return false
+        }
+    }
+    if file.symtab is .Some(sym) {
+        if !range_within(sym.symoff.to_u64(), sym.nsyms.to_u64() * 16u64, limit)
+            || !range_within(sym.stroff.to_u64(), sym.strsize.to_u64(), limit) {
+            return false
+        }
+    }
+    if file.dysymtab is .Some(ds) {
+        // Mach-O 64 entry sizes: dylib_table_of_contents = 8, dylib_module_64 = 56,
+        // dylib_reference = 4, indirect symbol index = 4, relocation_info = 8.
+        if !range_within(ds.tocoff.to_u64(), ds.ntoc.to_u64() * 8u64, limit)
+            || !range_within(ds.modtaboff.to_u64(), ds.nmodtab.to_u64() * 56u64, limit)
+            || !range_within(ds.extrefsymoff.to_u64(), ds.nextrefsyms.to_u64() * 4u64, limit)
+            || !range_within(ds.indirectsymoff.to_u64(), ds.nindirectsyms.to_u64() * 4u64, limit)
+            || !range_within(ds.extreloff.to_u64(), ds.nextrel.to_u64() * 8u64, limit)
+            || !range_within(ds.locreloff.to_u64(), ds.nlocrel.to_u64() * 8u64, limit) {
+            return false
+        }
+    }
+    if file.chained_fixups is .Some(fix) {
+        if !range_within(fix.dataoff.to_u64(), fix.datasize.to_u64(), limit) { return false }
+    }
+    if file.export_trie is .Some(trie) {
+        if !range_within(trie.0.to_u64(), trie.1.to_u64(), limit) { return false }
+    }
+    true
+}
+
+priv const LC_SEGMENT_SPLIT_INFO: u32 = 0x1E
+priv const LC_FUNCTION_STARTS: u32 = 0x26
+priv const LC_DATA_IN_CODE: u32 = 0x29
+priv const LC_DYLIB_CODE_SIGN_DRS: u32 = 0x2B
+priv const LC_LINKER_OPTIMIZATION_HINT: u32 = 0x2E
+priv const LC_ATOM_INFO: u32 = 0x36
+
+/// Returns `true` when every `linkedit_data_command` not stored on [[Mach64File]] and every
+/// `LC_DYLD_INFO`/`LC_DYLD_INFO_ONLY` table ends at or before `limit`.
+priv fn linkedit_cmds_end_before(header: [u8], bounds: LoadCommands, limit: u64) -> bool {
+    let cursor: LoadCommandCursor = bounds.cursor()
+    while !cursor.done() {
+        let lc: LoadCommand = match cursor.next(header) {
+            .Some(c) => c,
+            .None => return false,
+        }
+        if lc.cmd == LC_SEGMENT_SPLIT_INFO || lc.cmd == LC_FUNCTION_STARTS
+            || lc.cmd == LC_DATA_IN_CODE || lc.cmd == LC_DYLIB_CODE_SIGN_DRS
+            || lc.cmd == LC_LINKER_OPTIMIZATION_HINT || lc.cmd == LC_ATOM_INFO {
+            if lc.size < 16u32 { return false }
+            let off: u64 = (u32_le(header, lc.at + LINKEDIT_DATA_DATAOFF_OFF) ?? (return false)).to_u64()
+            let sz: u64 = (u32_le(header, lc.at + LINKEDIT_DATA_DATASIZE_OFF) ?? (return false)).to_u64()
+            if !range_within(off, sz, limit) { return false }
+        } else if lc.cmd == LC_DYLD_INFO || lc.cmd == LC_DYLD_INFO_ONLY {
+            if lc.size.to_u64() < DYLD_INFO_LEN { return false }
+            let i: u64 = 0u64
+            while i < 5u64 {
+                let base: u64 = lc.at + LC_PAYLOAD_OFF + i * 8u64
+                let off: u64 = (u32_le(header, base) ?? (return false)).to_u64()
+                let sz: u64 = (u32_le(header, base + 4u64) ?? (return false)).to_u64()
+                if !range_within(off, sz, limit) { return false }
+                i += 1u64
+            }
+        }
+    }
+    true
+}
+
+/// Validates `header` (the full image, or a prefix starting at offset 0 that covers `mach_header_64`
+/// and every load command) against `file_size` and computes the canonical ad-hoc signing plan for
+/// `identifier`. Requires the existing `LC_CODE_SIGNATURE` to sit inside `__LINKEDIT` and past the
+/// load commands, end flush with both `__LINKEDIT` and `file_size`, and follow every other
+/// file-backed region; rejects violations or any `identifier` containing a NUL byte with
+/// [[CodeSignError.BadSignature]].
+pub fn plan_adhoc(header: [u8], file_size: u64, identifier: str) -> AdhocSignPlan fails { CodeSignError } {
+    if header.len < MACH_HEADER_LEN { fail CodeSignError.TooShort }
+    // One classifier decides the magic for the signer and the verifier: every universal spelling
+    // (`FAT_MAGIC`, `FAT_CIGAM` and their 64-bit forms) is refused as FatUnsupported before a thin
+    // comparison could report NotMachO.
+    match mach_magic(header) {
+        .Thin64 => (),
+        .Universal => fail CodeSignError.FatUnsupported,
+        .Other => fail CodeSignError.NotMachO,
+    }
+    let file: Mach64File = parse_macho64_bounded(header, 0, header.len, file_size) ?? (fail CodeSignError.TooShort)
+    // The header's bounded region says where the load commands end, so the signature can never
+    // point inside bytes the signer patches after truncating the image.
+    let bounds: LoadCommands = load_commands(file) ?? (fail CodeSignError.TooShort)
+    if file.code_signature is .None { fail CodeSignError.NoCodeSignature }
+    let linkedit: Segment64 = segment_by_name(file, "__LINKEDIT") ?? (fail CodeSignError.NoLinkedit)
+    let parts: SignatureParts = signature_parts(file) ?? (fail CodeSignError.NoLinkedit)
+    // The image is truncated to `sig_off` and its load commands are patched afterwards, so the
+    // existing signature must sit inside `__LINKEDIT` and past the load commands.
+    if parts.dataoff < linkedit.fileoff || parts.dataoff < bounds.end {
+        fail CodeSignError.BadSignature
+    }
+    let sig_end: u64 = checked_add(parts.dataoff, parts.datasize) ?? (fail CodeSignError.BadSignature)
+    let linkedit_end: u64 = checked_add(linkedit.fileoff, linkedit.filesize) ?? (fail CodeSignError.BadSignature)
+    // The existing signature must stay within the image and end flush with both `__LINKEDIT` and
+    // EOF so truncating the image to `sig_off` cannot drop trailing bytes.
+    if sig_end != file_size || sig_end != linkedit_end { fail CodeSignError.BadSignature }
+    let sig_off: u64 = align_up(parts.dataoff, CS_SIGNATURE_ALIGN)
+    if sig_off > file_size { fail CodeSignError.BadSignature }
+    // Every other file-backed region must end at or before `parts.dataoff` (and thus `sig_off`) so
+    // the existing signature is last and truncating to `sig_off` cannot clip live segments,
+    // sections, or `__LINKEDIT` tables.
+    if !regions_end_before(file, parts.linkedit_cmd, parts.dataoff)
+        || !linkedit_cmds_end_before(header, bounds, parts.dataoff) {
+        fail CodeSignError.BadSignature
+    }
+    // `CS_CodeDirectory` stores `identifier` as a NUL-terminated string, so an embedded NUL would
+    // truncate it on read-back or leave non-zero slack bytes that `decode_code_directory` refuses.
+    if std.bytes.find_byte(identifier, 0, identifier.len, 0) < identifier.len {
+        fail CodeSignError.BadSignature
+    }
+    let ident_len: u64 = checked_add(identifier.len, 1) ?? (fail CodeSignError.BadSignature)
+    let hash_offset: u64 = checked_add(CS_CD_HEADER_LEN, ident_len) ?? (fail CodeSignError.BadSignature)
+    let pages: u64 = code_page_count(sig_off)
+    let cd_len: u64 = checked_add(hash_offset, pages * CS_HASH_SIZE.to_u64()) ?? (fail CodeSignError.BadSignature)
+    let blob_len: u64 = checked_add(CS_SUPERBLOB_HEADER_LEN, cd_len) ?? (fail CodeSignError.BadSignature)
+    if blob_len > 0xFFFF_FFFFu64 { fail CodeSignError.BadSignature }
+    if sig_off > 0xFFFF_FFFFu64 - blob_len { fail CodeSignError.BadSignature }
+    let exec_flags: u64 = if file.header.filetype == MH_EXECUTE { CS_EXECSEG_MAIN_BINARY } else { 0 }
+    let final_size: u64 = sig_off + blob_len
+    let linkedit_filesize: u64 = final_size - parts.linkedit_fileoff
+    AdhocSignPlan {
+        parts: parts
+        identifier: identifier.clone()
+        sig_off: sig_off
+        hash_offset: hash_offset
+        pages: pages
+        cd_len: cd_len
+        blob_len: blob_len
+        exec_flags: exec_flags
+        linkedit_filesize: linkedit_filesize
+        linkedit_vmsize: align_up(linkedit_filesize, CS_LINKEDIT_VM_ALIGN)
+        final_size: final_size
+    }
+}
+
+/// Patches `LC_CODE_SIGNATURE` and `__LINKEDIT.{filesize,vmsize}` in `bytes` (which starts at file
+/// offset 0 and covers the load commands) before page 0 is hashed, because the directory covers
+/// those very bytes.
+pub fn AdhocSignPlan.patch_header(plan: AdhocSignPlan, mut bytes: std.bytes.Bytes) {
+    patch_linkedit_data(mut bytes, plan.parts.signature_cmd, plan.sig_off.to_u32(), plan.blob_len.to_u32())
+    // The final segment covers the signature blob itself, so its size is known before page 0 is
+    // hashed: `blob_len` depends only on the identifier length and the page count.
+    patch_segment64_sizes(mut bytes, plan.parts.linkedit_cmd, plan.linkedit_filesize, plan.linkedit_vmsize)
+}
+
+/// Allocates and encodes the `CS_CodeDirectory` header and NUL-terminated identifier stored in
+/// `plan`, ready for [[push_page_hashes]] to append all `plan.pages` SHA-256 digests.
+pub fn AdhocSignPlan.start_code_directory(plan: AdhocSignPlan) -> ByteSink {
+    let (exec_base, exec_limit): (u64, u64) = plan.parts.exec_range()
+    let header: DirHeader = DirHeader {
+        hash_offset: plan.hash_offset
+        ident_offset: CS_CD_HEADER_LEN
+        ident: plan.identifier.clone()
+        n_code: plan.pages
+        code_limit: plan.sig_off
+        exec_base: exec_base
+        exec_limit: exec_limit
+        exec_flags: plan.exec_flags
+    }
+    encode_code_directory(header, plan.cd_len)
+}
+
+/// Appends one SHA-256 digest per `CS_PAGE_BYTES` slice of `bytes` to `cd`. Streaming callers may
+/// invoke this across consecutive chunks as long as every chunk before the final one has a length
+/// divisible by `CS_PAGE_BYTES`.
+pub fn push_page_hashes(mut cd: ByteSink, bytes: [u8]) {
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let stop: u64 = if bytes.len - pos > CS_PAGE_BYTES { pos + CS_PAGE_BYTES } else { bytes.len }
+        let digest: [u8; 32] = std.crypto.sha256(bytes[pos..stop])
+        cd.push_bytes(digest)
+        pos = stop
+    }
+}
+
+/// Encodes the `CS_SuperBlob` header and single `CSSLOT_CODEDIRECTORY` index entry for a blob of
+/// `blob_len` bytes, patching every field at its [[CS_SB_MAGIC_OFF]] layout-table offset.
+pub fn encode_superblob_header(blob_len: u64) -> ByteSink {
+    let sb: ByteSink = ByteSink.with_capacity(CS_SUPERBLOB_HEADER_LEN)
+    let at: u64 = sb.reserve(CS_SUPERBLOB_HEADER_LEN)
+    let _ = sb.patch_u32_be(at + CS_SB_MAGIC_OFF, CS_SUPERBLOB_MAGIC)
+    let _ = sb.patch_u32_be(at + CS_SB_LENGTH_OFF, blob_len.to_u32())
+    let _ = sb.patch_u32_be(at + CS_SB_COUNT_OFF, 1)
+    let _ = sb.patch_u32_be(at + CS_SB_INDEX_TYPE_OFF, CS_SLOT_CODEDIRECTORY)
+    let _ = sb.patch_u32_be(at + CS_SB_INDEX_OFFSET_OFF, CS_SUPERBLOB_HEADER_LEN.to_u32())
+    sb
+}
+
+/// Signs `image` with a linker-signed ad-hoc signature (`CS_ADHOC | CS_LINKER_SIGNED`),
+/// replacing any existing signature and answering the new image and its signature coordinates.
+pub fn sign_adhoc(move image: Vec<u8>, identifier: str) -> SignedImage fails { CodeSignError } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move image)
+    let plan: AdhocSignPlan = plan_adhoc(bytes.view_of(), bytes.len(), identifier)?
+    // The directory must describe the final file, so every field the hashes cover is written first.
+    bytes.truncate(plan.sig_off)
+    plan.patch_header(mut bytes)
+    let cd: ByteSink = plan.start_code_directory()
+    push_page_hashes(mut cd, bytes.view_of())
+    if cd.len() != plan.cd_len { fail CodeSignError.BadSignature }
+    let sb: ByteSink = encode_superblob_header(plan.blob_len)
+    bytes.push_bytes(sb.view())
+    bytes.push_bytes(cd.view())
+    SignedImage {
+        image: bytes.into_vec()
+        signature: CodeSignature { dataoff: plan.sig_off, datasize: plan.blob_len, pages: plan.pages, identifier: identifier.clone() }
+    }
+}
+
+/// Builds the linker-signed (`CS_ADHOC | CS_LINKER_SIGNED`) `CS_CodeDirectory` header and
+/// identifier; page hashes follow it. Every field is patched at its [[CS_CD_MAGIC_OFF]] offset,
+/// the same table [[read_code_directory]] decodes, so the encoder's push order is not a second,
+/// silently drifting statement of the layout.
+pub fn encode_code_directory(header: DirHeader, cd_len: u64) -> ByteSink {
+    let cd: ByteSink = ByteSink.with_capacity(cd_len)
+    let at: u64 = cd.reserve(CS_CD_HEADER_LEN)
+    let _ = cd.patch_u32_be(at + CS_CD_MAGIC_OFF, CS_CODEDIRECTORY_MAGIC)
+    let _ = cd.patch_u32_be(at + CS_CD_LENGTH_OFF, cd_len.to_u32())
+    let _ = cd.patch_u32_be(at + CS_CD_VERSION_OFF, CS_CODEDIRECTORY_VERSION)
+    let _ = cd.patch_u32_be(at + CS_CD_FLAGS_OFF, CS_ADHOC | CS_LINKER_SIGNED)
+    let _ = cd.patch_u32_be(at + CS_CD_HASH_OFFSET_OFF, header.hash_offset.to_u32())
+    let _ = cd.patch_u32_be(at + CS_CD_IDENT_OFFSET_OFF, header.ident_offset.to_u32())
+    let _ = cd.patch_u32_be(at + CS_CD_N_SPECIAL_SLOTS_OFF, 0)
+    let _ = cd.patch_u32_be(at + CS_CD_N_CODE_SLOTS_OFF, header.n_code.to_u32())
+    let _ = cd.patch_u32_be(at + CS_CD_CODE_LIMIT_OFF, header.code_limit.to_u32())
+    let _ = cd.patch_u8(at + CS_CD_HASH_SIZE_OFF, CS_HASH_SIZE)
+    let _ = cd.patch_u8(at + CS_CD_HASH_TYPE_OFF, CS_HASHTYPE_SHA256)
+    let _ = cd.patch_u8(at + CS_CD_PLATFORM_OFF, 0)
+    let _ = cd.patch_u8(at + CS_CD_PAGE_SIZE_OFF, CS_PAGE_SHIFT)
+    let _ = cd.patch_u32_be(at + CS_CD_SPARE2_OFF, 0)
+    let _ = cd.patch_u32_be(at + CS_CD_SCATTER_OFFSET_OFF, 0)
+    let _ = cd.patch_u32_be(at + CS_CD_TEAM_OFFSET_OFF, 0)
+    let _ = cd.patch_u32_be(at + CS_CD_SPARE3_OFF, 0)
+    let _ = cd.patch_u64_be(at + CS_CD_CODE_LIMIT64_OFF, 0)
+    let _ = cd.patch_u64_be(at + CS_CD_EXEC_SEG_BASE_OFF, header.exec_base)
+    let _ = cd.patch_u64_be(at + CS_CD_EXEC_SEG_LIMIT_OFF, header.exec_limit)
+    let _ = cd.patch_u64_be(at + CS_CD_EXEC_SEG_FLAGS_OFF, header.exec_flags)
+    cd.push_bytes(identifier_bytes(header.ident))
+    cd.push_u8(0)
+    cd
+}
+
+/// The identifier's UTF-8 bytes.
+pub fn identifier_bytes(identifier: str) -> Vec<u8> {
+    std.bytes.of_str(identifier)
+}
+
+/// Verifies a single-slot ad-hoc signature (v0x20400, or v0x20500 with zero `preEncryptOffset`;
+/// 4 KiB or 16 KiB SHA-256 pages) by recomputing every page hash. Requires `LC_CODE_SIGNATURE` to
+/// be 16-byte aligned past the load commands and flush with the end of `__LINKEDIT`, all slack
+/// bytes to be zero, `ident` to be NUL-terminated before `hash_offset`, and
+/// `CS_EXECSEG_MAIN_BINARY` to be clear on `MH_DYLIB`.
+pub fn verify_adhoc(bytes: [u8]) -> VerifiedSignature fails { VerifyError } {
+    if bytes.len < MACH_HEADER_LEN { fail VerifyError.Truncated }
+    // The same classifier the signer uses refuses every universal spelling before a thin
+    // comparison, so FatUnsupported stays reachable and the two sides cannot disagree.
+    match mach_magic(bytes) {
+        .Thin64 => (),
+        .Universal => fail VerifyError.FatUnsupported,
+        .Other => fail VerifyError.NotMachO,
+    }
+    let file: Mach64File = parse_macho64(bytes) ?? (fail VerifyError.Truncated)
+    let bounds: LoadCommands = load_commands(file) ?? (fail VerifyError.Truncated)
+    if file.code_signature is .None { fail VerifyError.NoSignature }
+    let linkedit: Segment64 = segment_by_name(file, "__LINKEDIT") ?? (fail VerifyError.NoSignature)
+    let parts: SignatureParts = signature_parts(file) ?? (fail VerifyError.NoSignature)
+    let sig_end: u64 = checked_add(parts.dataoff, parts.datasize) ?? (fail VerifyError.Truncated)
+    if sig_end > bytes.len { fail VerifyError.Truncated }
+    let linkedit_end: u64 = checked_add(linkedit.fileoff, linkedit.filesize) ?? (fail VerifyError.Truncated)
+    if parts.dataoff < bounds.end || (parts.dataoff % CS_SIGNATURE_ALIGN) != 0
+        || parts.dataoff < linkedit.fileoff || sig_end != linkedit_end {
+        fail VerifyError.BadCodeLimit
+    }
+    let decoded: DecodedCodeDirectory = match decode_code_directory(bytes, parts, true) {
+        .Ok(d) => d,
+        .Err(e) => fail verify_error(e),
+    }
+    let dir: CodeDirectoryRef = decoded.dir
+    if file.header.filetype == MH_DYLIB && (decoded.exec_seg_flags & CS_EXECSEG_MAIN_BINARY) != 0 {
+        fail VerifyError.BadDirectory
+    }
+    let ident_at: u64 = dir.file_off + dir.ident_offset
+    let ident_limit: u64 = dir.file_off + dir.hash_offset
+    let ident_end: u64 = std.bytes.find_byte(bytes, ident_at, ident_limit, 0)
+    if ident_end >= ident_limit { fail VerifyError.BadDirectory }
+    let identifier: str = std.text.from_utf8_lossy(bytes[ident_at..ident_end])
+    let page_bytes: u64 = 1u64 << decoded.page_shift.to_u64()
+    let page: u64 = 0
+    while page < dir.n_code {
+        let stored_at: u64 = dir.file_off + dir.hash_offset + page * CS_HASH_SIZE.to_u64()
+        let start: u64 = page * page_bytes
+        let stop: u64 = if start + page_bytes > dir.code_limit { dir.code_limit } else { start + page_bytes }
+        let digest: [u8; 32] = std.crypto.sha256(bytes[start..stop])
+        if !std.bytes.eq(bytes[stored_at..stored_at + CS_HASH_SIZE.to_u64()], digest) { fail VerifyError.BadHash { page: page } }
+        page += 1
+    }
+    VerifiedSignature {
+        dataoff: parts.dataoff
+        datasize: parts.datasize
+        pages: dir.n_code
+        code_limit: dir.code_limit
+        identifier: identifier
+    }
+}
+
+/// Maps the one directory decoder's refusal onto the verifier's vocabulary.
+priv fn verify_error(e: CodeDirectoryError) -> VerifyError {
+    match e {
+        .BadBlob => VerifyError.BadBlob,
+        .BadDirectory => VerifyError.BadDirectory,
+        .UnsupportedVersion { version } => VerifyError.UnsupportedVersion { version: version },
+        .NotAdhoc => VerifyError.NotAdhoc,
+        .BadHashType => VerifyError.BadHashType,
+        .BadCodeLimit => VerifyError.BadCodeLimit,
+        .Truncated => VerifyError.Truncated,
+    }
+}
+
+/// Whether `image` carries a `CS_SuperBlob` at the range `LC_CODE_SIGNATURE` names.
+pub fn is_signed(bytes: [u8]) -> bool {
+    // A container is not itself signed; each slice is, and the caller names the slice.
+    if mach_magic(bytes) is .Universal { return false }
+    let file: Mach64File = match parse_macho64(bytes) {
+        .Some(f) => f,
+        .None => return false,
+    }
+    let sig: LinkeditData = match file.code_signature {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let dataoff: u64 = sig.dataoff.to_u64()
+    let datasize: u64 = sig.datasize.to_u64()
+    if dataoff > bytes.len || datasize > bytes.len - dataoff || datasize < 12 { return false }
+    (u32_be(bytes, dataoff) ?? 0) == CS_SUPERBLOB_MAGIC
+}

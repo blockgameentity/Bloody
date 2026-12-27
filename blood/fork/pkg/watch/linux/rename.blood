@@ -1,0 +1,1050 @@
+/// Rename and move tracking, parked-event buffers, and subtree detach/prune helpers.
+namespace watch
+
+priv fn emit_self(mut lw: LinuxWatch, mut core: Core, dir: u32, kind: Kind) needs { std.sys.Clock } {
+    if lw.need_overflow { return }
+    let _ = lw.dirs.write_path(dir, mut lw.scratch)
+    let now: u64 = std.sys.Clock.now()
+    core.record(now, lw.scratch.view_of(), kind)
+}
+
+priv fn emit_entry(mut lw: LinuxWatch, mut core: Core, dir: u32, name: [u8], kind: Kind) needs { std.sys.Clock } {
+    if lw.need_overflow { return }
+    let _ = lw.dirs.write_child_path(dir, name, mut lw.full)
+    let now: u64 = std.sys.Clock.now()
+    core.record(now, lw.full.view_of(), kind)
+}
+
+/// Whether `held` still names the same live, `DIR_MOVING` slot (without checking `root_of`, so
+/// cleanup still drops an unmatched subtree deeper than `MAX_PATH_DEPTH`).
+priv fn renamed_live_slot(lw: LinuxWatch, held: Renamed) -> bool {
+    lw.dirs.is_live(held.dir)
+        && slab_gen(lw.dirs, held.dir) == held.gen
+        && (lw.dirs.record(held.dir).flags & DIR_MOVING) != 0u16
+}
+
+/// Whether any live pending-rename entry sits at or below `dir`.
+priv fn has_renamed_descendant(lw: LinuxWatch, dir: u32) -> bool {
+    let i: u64 = 0u64
+    while i < lw.renamed.len() {
+        let held: Renamed = lw.renamed[i]
+        if renamed_live_slot(lw, held) && slab_is_descendant_any(lw.dirs, held.dir, dir) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn drop_parked_events_for(mut lw: LinuxWatch, parked_dir: u32) {
+    let n: u64 = lw.parked_evs.len()
+    let kept: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let pe: ParkedEvent = lw.parked_evs[i]
+        if pe.parked_dir != parked_dir {
+            if kept < i { lw.parked_evs[kept] = pe }
+            kept += 1u64
+        }
+        i += 1u64
+    }
+    if kept < n { lw.parked_evs.truncate(kept) }
+    if lw.parked_evs.len() == 0u64 { lw.parked_names.clear() }
+}
+
+/// Whether any live record bound to `wd` outside `slab_root` should block immediate binding at
+/// `(parent, name)`. Rejects records at a different `(parent_wd, name)`, records carrying
+/// `DIR_MOVING` directly (independent departure), records inside a `DIR_MOVING` subtree when
+/// `reject_moving_subtree` is true, records inside a `DIR_SYNC_PENDING` subtree when
+/// `reject_sync_pending` is true, and foreign `DIR_ROOT` records disallowed by `root_policy`.
+/// Allows same-event nested-root peers and intact descendants carried along inside a cross-root
+/// moving parent.
+priv fn wd_shared_foreign_elsewhere(
+    s: DirSlab,
+    slab_root: u32,
+    parent: u32,
+    name: [u8],
+    wd: i32,
+    reject_moving_subtree: bool,
+    reject_sync_pending: bool,
+    root_policy: ForeignRootPolicy,
+) -> bool {
+    let cur: u32 = match s.dir_of_wd(wd) {
+        .Some(h) => h,
+        .None => return false,
+    }
+    let parent_wd: i32 = s.record(parent).wd
+    let path_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let path_state: u8 = 0u8
+    while cur != NO_DIR {
+        if s.is_live(cur) && !slab_is_descendant_any(s, cur, slab_root) {
+            if reject_moving_subtree && slab_in_moving_subtree(s, cur) { return true }
+            if reject_sync_pending && slab_in_sync_pending_subtree(s, cur) { return true }
+            let cr: DirRec = s.record(cur)
+            if (cr.flags & DIR_MOVING) != 0u16 { return true }
+            let cp: u32 = cr.parent
+            if (cr.flags & DIR_ROOT) != 0u16 || cp == NO_DIR {
+                match root_policy {
+                    ForeignRootPolicy.Reject => return true,
+                    ForeignRootPolicy.Allow => (),
+                    ForeignRootPolicy.SamePath => {
+                        if parent_wd < 0i32 { return true }
+                        if path_state == 0u8 {
+                            path_state = if s.write_child_path(parent, name, mut path_buf) { 1u8 } else { 2u8 }
+                        }
+                        if path_state != 1u8 || !std.bytes.eq(path_buf.view_of(), s.name(cur)) { return true }
+                    },
+                }
+            } else {
+                let same_peer: bool = parent_wd >= 0i32
+                    && s.is_live(cp)
+                    && s.record(cp).wd == parent_wd
+                    && std.bytes.eq(s.name(cur), name)
+                if !same_peer { return true }
+            }
+        }
+        cur = slab_next_wd_dir(s, cur)
+    }
+    false
+}
+
+@inline
+priv fn rename_buffers_events(state: RenameState) -> bool {
+    match state {
+        RenameState.Parked | RenameState.Claimed => true,
+        RenameState.Moving | RenameState.MovingSeen | RenameState.Carried | RenameState.InnerMoving | RenameState.InnerParked => false,
+    }
+}
+
+priv fn LinuxWatch.parked_ancestor_idx(lw: LinuxWatch, dir: u32) -> Option<u64> {
+    if lw.renamed.len() == 0u64 { return .None }
+    let mroot: u32 = slab_moving_root(lw.dirs, dir)
+    if mroot == NO_DIR { return .None }
+    let i: u64 = 0u64
+    while i < lw.renamed.len() {
+        let held: Renamed = lw.renamed[i]
+        if rename_buffers_events(held.state) && held.dir == mroot && renamed_live_slot(lw, held) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn LinuxWatch.buffer_parked_event(mut lw: LinuxWatch, dir: u32, ev: InotifyEvent, buf: [u8]) {
+    let idx: u64 = match lw.parked_ancestor_idx(dir) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let held: Renamed = lw.renamed[idx]
+    if held.overflowed { return }
+    let name: [u8] = buf[ev.name_off.to_u64()..ev.name_off.to_u64() + ev.name_len.to_u64()]
+    if lw.parked_evs.len() >= PARKED_EV_CAP || lw.parked_names.len() + name.len > PARKED_NAME_CAP {
+        lw.renamed[idx] = Renamed {
+            cookie: held.cookie,
+            slab_root: held.slab_root,
+            dir: held.dir,
+            gen: held.gen,
+            state: held.state,
+            overflowed: true,
+        }
+        if lw.parked_evs.len() > 0u64 { drop_parked_events_for(mut lw, held.dir) }
+        return
+    }
+    let name_off: u32 = lw.parked_names.len().to_u32()
+    if name.len > 0u64 { lw.parked_names.push_bytes(name) }
+    lw.parked_evs.push(ParkedEvent {
+        parked_dir: held.dir,
+        parked_gen: held.gen,
+        dir,
+        dir_gen: slab_gen(lw.dirs, dir),
+        wd: ev.wd,
+        mask: ev.mask,
+        cookie: ev.cookie,
+        name_off,
+        name_len: ev.name_len,
+    })
+}
+
+priv fn LinuxWatch.mark_renamed_overflowed(mut lw: LinuxWatch, mut core: Core, idx: u64) {
+    let held: Renamed = lw.renamed[idx]
+    if held.overflowed { return }
+    lw.renamed[idx] = Renamed {
+        cookie: held.cookie,
+        slab_root: held.slab_root,
+        dir: held.dir,
+        gen: held.gen,
+        state: held.state,
+        overflowed: true,
+    }
+    push_root_blind_overflow(mut lw, mut core, held.slab_root)
+}
+
+/// Marks rediscovered `InnerMoving` entries (clearing their pairing cookie) and `Moving` entries
+/// (promoting to `MovingSeen` while keeping their live pairing cookie) for `id`'s moving root, or
+/// for every entry in `slab_root` when `all_in_root` is true (when `watch_many` defers without
+/// descending), so later suppressed content events report overflow instead of dropping silently.
+priv fn mark_inner_moving_seen(mut lw: LinuxWatch, slab_root: u32, id: u32, all_in_root: bool) {
+    let mroot: u32 = if all_in_root { NO_DIR } else { slab_moving_root(lw.dirs, id) }
+    if !all_in_root && mroot == NO_DIR { return }
+    let i: u64 = 0u64
+    while i < lw.renamed.len() {
+        let held: Renamed = lw.renamed[i]
+        let hit: bool = if all_in_root { held.slab_root == slab_root } else { held.dir == mroot }
+        if hit && renamed_live_slot(lw, held) {
+            match held.state {
+                RenameState.InnerMoving => {
+                    if held.cookie != 0u32 {
+                        lw.renamed[i] = Renamed {
+                            cookie: 0u32,
+                            slab_root: held.slab_root,
+                            dir: held.dir,
+                            gen: held.gen,
+                            state: held.state,
+                            overflowed: held.overflowed,
+                        }
+                    }
+                    if !all_in_root { return }
+                },
+                RenameState.Moving => {
+                    lw.renamed[i] = Renamed {
+                        cookie: held.cookie,
+                        slab_root: held.slab_root,
+                        dir: held.dir,
+                        gen: held.gen,
+                        state: RenameState.MovingSeen,
+                        overflowed: held.overflowed,
+                    }
+                    if !all_in_root { return }
+                },
+                RenameState.MovingSeen => { if !all_in_root { return } },
+                RenameState.Parked | RenameState.Claimed | RenameState.Carried | RenameState.InnerParked => (),
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn LinuxWatch.suspend_inner(mut lw: LinuxWatch, slab_root: u32, id: u32, cookie: u32, state: RenameState) {
+    lw.drop_landed_for(id)
+    if lw.has_reconcile_fresh { slab_clear_from_reconcile(mut lw.dirs, id) }
+    if lw.has_overflow_synced { slab_clear_overflow_synced(mut lw.dirs, id) }
+    slab_mark_moving(mut lw.dirs, id)
+    lw.renamed.push(Renamed { cookie, slab_root, dir: id, gen: slab_gen(lw.dirs, id), state, overflowed: false })
+}
+
+priv fn LinuxWatch.find_inner_parked_slot(lw: LinuxWatch, slab_root: u32, dir: u32, name: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < lw.renamed.len() {
+        let held: Renamed = lw.renamed[i]
+        if (held.state is RenameState.InnerParked) && held.slab_root == slab_root && renamed_live_slot(lw, held) {
+            if lw.dirs.record(held.dir).parent == dir && std.bytes.eq(lw.dirs.name(held.dir), name) {
+                return i
+            }
+        }
+        i += 1u64
+    }
+    lw.renamed.len()
+}
+
+priv fn LinuxWatch.inner_mark_moved_from(
+    mut lw: LinuxWatch,
+    slab_root: u32,
+    dir: u32,
+    name: [u8],
+    cookie: u32,
+    buf: [u8],
+    next_off: u64,
+) {
+    let dir_wd: i32 = lw.dirs.record(dir).wd
+    let occ_opt: Option<u32> = if lw.has_reconcile_fresh {
+        slab_find_child_oldest(lw.dirs, dir, name)
+    } else {
+        lw.dirs.find_child(dir, name)
+    }
+    let pi: u64 = lw.find_inner_parked_slot(slab_root, dir, name)
+    if pi < lw.renamed.len() {
+        let parked: Renamed = lw.renamed[pi]
+        let p_wd: i32 = lw.dirs.record(parked.dir).wd
+        let occ_wd: i32 = match occ_opt {
+            .Some(o) => lw.dirs.record(o).wd,
+            .None => -1i32,
+        }
+        match peek_move_self(buf, next_off, dir_wd, cookie, p_wd, occ_wd) {
+            MoveSelfCheck.Yes => {
+                lw.renamed[pi] = Renamed { cookie, slab_root, dir: parked.dir, gen: parked.gen, state: RenameState.InnerMoving, overflowed: false }
+                return
+            },
+            MoveSelfCheck.No => {
+                lw.renamed[pi] = Renamed { cookie: 0u32, slab_root, dir: parked.dir, gen: parked.gen, state: RenameState.Moving, overflowed: false }
+            },
+            MoveSelfCheck.Unknown | MoveSelfCheck.Overflow => {
+                lw.renamed[pi] = Renamed { cookie: 0u32, slab_root, dir: parked.dir, gen: parked.gen, state: RenameState.InnerMoving, overflowed: false }
+                if occ_opt is .Some(occ) { lw.suspend_inner(slab_root, occ, 0u32, RenameState.InnerMoving) }
+                return
+            },
+        }
+    }
+    let cid: u32 = match occ_opt {
+        .Some(c) => c,
+        .None => return,
+    }
+    let cid_wd: i32 = lw.dirs.record(cid).wd
+    match peek_move_self(buf, next_off, dir_wd, cookie, cid_wd, -1i32) {
+        MoveSelfCheck.Yes => { lw.suspend_inner(slab_root, cid, cookie, RenameState.InnerMoving) },
+        MoveSelfCheck.No => (),
+        MoveSelfCheck.Unknown | MoveSelfCheck.Overflow => { lw.suspend_inner(slab_root, cid, 0u32, RenameState.InnerMoving) },
+    }
+}
+
+priv fn LinuxWatch.mark_inner_untracked(mut lw: LinuxWatch, dir: u32, stop: u32) {
+    let cur: u32 = dir
+    let limit: u64 = lw.dirs.recs.len()
+    let steps: u64 = 0u64
+    while steps < limit && cur != NO_DIR && lw.dirs.is_live(cur) {
+        slab_mark_inner_untracked(mut lw.dirs, cur)
+        if cur == stop { break }
+        cur = lw.dirs.record(cur).parent
+        steps += 1u64
+    }
+    lw.has_inner_untracked = true
+}
+
+priv fn LinuxWatch.inner_apply_moved_to(
+    mut lw: LinuxWatch,
+    slab_root: u32,
+    dir: u32,
+    name: [u8],
+    cookie: u32,
+    mroot: u32,
+) -> bool {
+    let moved: u32 = NO_DIR
+    let i: u64 = 0u64
+    while i < lw.renamed.len() {
+        let held: Renamed = lw.renamed[i]
+        if (held.state is RenameState.InnerMoving) && held.cookie == cookie && held.slab_root == slab_root && renamed_live_slot(lw, held) {
+            moved = held.dir
+            let _ = lw.renamed.remove(i) ?? held
+            break
+        }
+        i += 1u64
+    }
+    if moved == NO_DIR { return false }
+    if moved == slab_root || !lw.dirs.is_live(dir) || slab_is_descendant_any(lw.dirs, dir, moved) {
+        lw.suspend_inner(slab_root, moved, 0u32, RenameState.InnerMoving)
+        return false
+    }
+    if !lw.dirs.move_to(moved, dir, name) {
+        lw.suspend_inner(slab_root, moved, 0u32, RenameState.InnerMoving)
+        return false
+    }
+    loop {
+        let dup: u32 = match lw.dirs.find_child(dir, name) {
+            .Some(d) => d,
+            .None => break,
+        }
+        if dup == moved || dup == slab_root || slab_is_descendant_any(lw.dirs, moved, dup) {
+            lw.suspend_inner(slab_root, moved, 0u32, RenameState.InnerMoving)
+            return false
+        }
+        lw.suspend_inner(slab_root, dup, 0u32, RenameState.InnerParked)
+    }
+    lw.drop_landed_for(moved)
+    slab_clear_moving(mut lw.dirs, moved)
+    if lw.has_inner_untracked && slab_is_inner_untracked(lw.dirs, moved) {
+        lw.mark_inner_untracked(dir, mroot)
+    }
+    true
+}
+
+priv fn handle_moving_event(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    dir: u32,
+    ev: InotifyEvent,
+    buf: [u8],
+    next_off: u64,
+) {
+    let mroot: u32 = slab_moving_root(lw.dirs, dir)
+    if mroot == NO_DIR { return }
+    let idx: u64 = lw.renamed.len()
+    let i: u64 = 0u64
+    while i < lw.renamed.len() {
+        let h: Renamed = lw.renamed[i]
+        if h.dir == mroot && renamed_live_slot(lw, h) {
+            idx = i
+            break
+        }
+        i += 1u64
+    }
+    if idx >= lw.renamed.len() { return }
+    let held: Renamed = lw.renamed[idx]
+    let dropped_content: bool = ev.name_len > 0u32 || (ev.mask & (IN_ATTRIB | IN_DELETE_SELF | IN_UNMOUNT)) != 0u32
+    let rotated: bool = slab_is_rotated(lw.dirs, mroot) || slab_is_rotated(lw.dirs, dir)
+    match held.state {
+        RenameState.Parked | RenameState.Claimed => {
+            lw.buffer_parked_event(dir, ev, buf)
+            if dropped_content && (rotated || lw.has_blind_root) {
+                let src_ov: bool = rotated || is_root_blind(lw, held.slab_root)
+                if src_ov { push_root_blind_overflow(mut lw, mut core, held.slab_root) }
+                if lw.has_blind_root { notify_foreign_blind_overflow(mut lw, mut core, held.slab_root, ev.wd, src_ov) }
+            }
+        },
+        RenameState.Carried | RenameState.InnerMoving | RenameState.Moving | RenameState.MovingSeen => {
+            let need_ov: bool = (held.state is RenameState.Carried)
+                || (held.state is RenameState.MovingSeen)
+                || ((held.state is RenameState.InnerMoving) && held.cookie == 0u32)
+                || rotated
+                || is_root_blind(lw, held.slab_root)
+            if dropped_content {
+                if need_ov { lw.mark_renamed_overflowed(mut core, idx) }
+                if lw.has_blind_root { notify_foreign_blind_overflow(mut lw, mut core, held.slab_root, ev.wd, need_ov) }
+            }
+            if (ev.mask & IN_ISDIR) != 0u32 && ev.name_len > 0u32 {
+                if (ev.mask & IN_CREATE) != 0u32 && (ev.mask & IN_MOVED_TO) == 0u32 {
+                    lw.mark_inner_untracked(dir, mroot)
+                } else if (ev.mask & IN_MOVED_TO) != 0u32 {
+                    let name: [u8] = buf[ev.name_off.to_u64()..ev.name_off.to_u64() + ev.name_len.to_u64()]
+                    if ev.cookie == 0u32 || rotated || !lw.inner_apply_moved_to(held.slab_root, dir, name, ev.cookie, mroot) {
+                        lw.mark_inner_untracked(dir, mroot)
+                    }
+                } else if (ev.mask & IN_MOVED_FROM) != 0u32 && ev.cookie != 0u32 && !rotated {
+                    let name: [u8] = buf[ev.name_off.to_u64()..ev.name_off.to_u64() + ev.name_len.to_u64()]
+                    lw.inner_mark_moved_from(held.slab_root, dir, name, ev.cookie, buf, next_off)
+                }
+            }
+        },
+        RenameState.InnerParked => (),
+    }
+}
+
+priv fn record_landed(mut lw: LinuxWatch, dir: u32, parent: u32) {
+    let gen: u32 = slab_gen(lw.dirs, dir)
+    let i: u64 = 0u64
+    while i < lw.landed.len() {
+        if lw.landed[i].dir == dir {
+            lw.landed[i] = Landed { dir, gen, parent, saw_move_self: false }
+            return
+        }
+        i += 1u64
+    }
+    lw.landed.push(Landed { dir, gen, parent, saw_move_self: false })
+}
+
+priv fn mark_landed_move_self(mut lw: LinuxWatch, dir: u32) {
+    let gen: u32 = slab_gen(lw.dirs, dir)
+    let i: u64 = 0u64
+    while i < lw.landed.len() {
+        let cur: Landed = lw.landed[i]
+        if cur.dir == dir && cur.gen == gen {
+            if !cur.saw_move_self {
+                lw.landed[i] = Landed { dir: cur.dir, gen: cur.gen, parent: cur.parent, saw_move_self: true }
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn LinuxWatch.find_landed(lw: LinuxWatch, dir: u32, parent: u32) -> Option<bool> {
+    if lw.landed.len() == 0u64 { return .None }
+    let gen: u32 = slab_gen(lw.dirs, dir)
+    let i: u64 = 0u64
+    while i < lw.landed.len() {
+        let cur: Landed = lw.landed[i]
+        if cur.dir == dir && cur.gen == gen && cur.parent == parent {
+            return .Some(cur.saw_move_self)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn LinuxWatch.drop_landed_for(mut lw: LinuxWatch, dir: u32) {
+    let n: u64 = lw.landed.len()
+    if n == 0u64 { return }
+    let kept: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if lw.landed[i].dir != dir {
+            if kept < i { lw.landed.swap(kept, i) }
+            kept += 1u64
+        }
+        i += 1u64
+    }
+    if kept < n { lw.landed.truncate(kept) }
+}
+
+priv fn clear_from_reconcile(mut lw: LinuxWatch) {
+    if !lw.has_reconcile_fresh { return }
+    slab_clear_all_flag(mut lw.dirs, DIR_FROM_RECONCILE)
+    lw.has_reconcile_fresh = false
+}
+
+priv fn clear_overflow_synced(mut lw: LinuxWatch) {
+    if !lw.has_overflow_synced { return }
+    slab_clear_all_flag(mut lw.dirs, DIR_OVERFLOW_SYNCED)
+    lw.has_overflow_synced = false
+}
+
+priv fn clear_sync_pending(mut lw: LinuxWatch) {
+    if !lw.has_sync_pending { return }
+    slab_clear_all_flag(mut lw.dirs, DIR_SYNC_PENDING)
+    lw.has_sync_pending = false
+}
+
+priv fn clear_inner_untracked(mut lw: LinuxWatch) {
+    if !lw.has_inner_untracked { return }
+    slab_clear_all_flag(mut lw.dirs, DIR_INNER_UNTRACKED)
+    lw.has_inner_untracked = false
+}
+
+/// Drops every pending-rename entry whose moved record is `id` (root-wide cleanup runs in
+/// `retire_root` so an unreachable orphaned entry is dropped rather than silently forgotten).
+priv fn LinuxWatch.drop_renamed_for(mut lw: LinuxWatch, id: u32) {
+    if lw.parked_evs.len() > 0u64 { drop_parked_events_for(mut lw, id) }
+    let n: u64 = lw.renamed.len()
+    let kept: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let held: Renamed = lw.renamed[i]
+        if held.dir != id {
+            if kept < i { lw.renamed.swap(kept, i) }
+            kept += 1u64
+        }
+        i += 1u64
+    }
+    if kept < n { lw.renamed.truncate(kept) }
+}
+
+/// Temporarily unindexes and suspends a record displaced from `(parent, name)` by a rename
+/// without calling `inotify_rm_watch`, keeping its `wd`, children, and `(parent, name)` intact so
+/// a partner `MOVED_FROM` in the same batch (e.g. `RENAME_EXCHANGE` or a rename cycle) can reclaim
+/// it while unclaimed leftovers are dropped on teardown or `after_batch`.
+priv fn displace_child(mut lw: LinuxWatch, slab_root: u32, id: u32, drop_only: bool) needs { std.sys.Fs } {
+    if drop_only {
+        drop_subtree_in(mut lw, id, pub_id_of_slab(lw, slab_root) ?? 0u32)
+    } else {
+        lw.park_displaced(slab_root, id)
+    }
+}
+
+priv fn LinuxWatch.park_displaced(mut lw: LinuxWatch, slab_root: u32, id: u32) {
+    if !lw.dirs.is_live(id) || (lw.dirs.record(id).flags & DIR_MOVING) != 0u16 { return }
+    lw.drop_landed_for(id)
+    slab_mark_moving(mut lw.dirs, id)
+    lw.renamed.push(Renamed {
+        cookie: 0u32,
+        slab_root,
+        dir: id,
+        gen: slab_gen(lw.dirs, id),
+        state: RenameState.Parked,
+        overflowed: false,
+    })
+}
+
+priv fn is_parked(lw: LinuxWatch, id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < lw.renamed.len() {
+        let held: Renamed = lw.renamed[i]
+        if ((held.state is RenameState.Parked) || (held.state is RenameState.InnerParked)) && held.dir == id && renamed_live_slot(lw, held) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Whether `id` is an intact `RenameState.Carried` child still attached under `parent_id` as `name`.
+priv fn is_carried_child(lw: LinuxWatch, id: u32, parent_id: u32, name: [u8]) -> bool {
+    let r: DirRec = lw.dirs.record(id)
+    if r.parent != parent_id || !std.bytes.eq(lw.dirs.name(id), name) { return false }
+    let gen: u32 = slab_gen(lw.dirs, id)
+    let i: u64 = 0u64
+    while i < lw.renamed.len() {
+        let held: Renamed = lw.renamed[i]
+        if (held.state is RenameState.Carried) && held.dir == id && held.gen == gen { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Detaches a single `DIR_MOVING`-subtree record whose `wd` has just been claimed by `keep_id` in
+/// `slab_root`, without calling `inotify_rm_watch`. Intact direct children are promoted to
+/// `RenameState.Carried` under `keep_id` with their original names so `watch_many` can distinguish
+/// them from independently departed `DIR_MOVING` records; already-moving children move to
+/// `(slab_root, "")` with their existing `Renamed` entries intact.
+priv fn detach_moving_node(mut lw: LinuxWatch, slab_root: u32, id: u32, keep_id: u32) {
+    if id == slab_root || !lw.dirs.is_live(id) { return }
+    let can_carry: bool = keep_id != NO_DIR && keep_id != id && lw.dirs.is_live(keep_id)
+    if can_carry && lw.has_inner_untracked && slab_is_inner_untracked(lw.dirs, id) {
+        slab_mark_inner_untracked(mut lw.dirs, keep_id)
+    }
+    if slab_has_child(lw.dirs, id) {
+        let kids: Vec<u32> = Vec.with_capacity(8u64)
+        slab_push_children(lw.dirs, id, id, mut kids, lw.dirs.recs.len())
+        let name_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < kids.len() {
+            let cid: u32 = kids[i]
+            i += 1u64
+            let r: DirRec = lw.dirs.record(cid)
+            if (r.flags & DIR_MOVING) == 0u16 {
+                let carry: bool = can_carry && keep_id != cid && !slab_is_descendant_any(lw.dirs, keep_id, cid)
+                slab_mark_moving(mut lw.dirs, cid)
+                lw.renamed.push(Renamed {
+                    cookie: 0u32,
+                    slab_root,
+                    dir: cid,
+                    gen: slab_gen(lw.dirs, cid),
+                    state: if carry { RenameState.Carried } else { RenameState.Moving },
+                    overflowed: false,
+                })
+                if carry {
+                    name_buf.clear()
+                    name_buf.push_bytes(lw.dirs.name(cid))
+                    let _ = lw.dirs.move_to(cid, keep_id, name_buf.view_of())
+                    continue
+                }
+            }
+            let _ = lw.dirs.move_to(cid, slab_root, b"")
+        }
+    }
+    detach_dir(mut lw, id)
+}
+
+/// Removes any `DIR_MOVING`-subtree record in `slab_root` sharing `wd` with `keep_id` so a root
+/// keeps a 1:1 `wd -> dir` mapping immediately when a moved-out directory returns with a new cookie.
+/// Answers true when at least one duplicate record was detached.
+priv fn detach_moving_wd_dups(
+    mut lw: LinuxWatch,
+    slab_root: u32,
+    wd: i32,
+    keep_id: u32,
+) -> bool {
+    if wd < 0i32 || lw.renamed.len() == 0u64 { return false }
+    let removed: bool = false
+    loop {
+        let dup: u32 = match slab_find_moving_wd_in_root(lw.dirs, slab_root, wd, keep_id) {
+            .Some(d) => d,
+            .None => break,
+        }
+        if dup == slab_root || slab_is_descendant_any(lw.dirs, keep_id, dup) {
+            break
+        }
+        detach_moving_node(mut lw, slab_root, dup, keep_id)
+        removed = true
+    }
+    removed
+}
+
+/// Detaches `id` from `lw.dirs` and invalidates any pending-rename entries for it.
+priv fn detach_dir(mut lw: LinuxWatch, id: u32) {
+    lw.drop_renamed_for(id)
+    lw.drop_landed_for(id)
+    let _ = lw.dirs.detach(id)
+}
+
+@inline
+priv fn is_moving(lw: LinuxWatch, id: u32) -> bool {
+    if lw.renamed.len() == 0u64 { return false }
+    slab_in_moving_subtree(lw.dirs, id)
+}
+
+/// Removes and returns the matching pending-rename record (and whether its parked event buffer
+/// overflowed) while leaving `DIR_MOVING` set so `move_renamed` can displace any competing live
+/// occupant at `(dir, name)` before un-hiding it.
+priv fn take_renamed(mut lw: LinuxWatch, cookie: u32, slab_root: u32) -> Option<(u32, bool)> {
+    let i: u64 = 0u64
+    while i < lw.renamed.len() {
+        let held: Renamed = lw.renamed[i]
+        if !renamed_live_slot(lw, held) {
+            let _ = lw.renamed.remove(i) ?? held
+            continue
+        }
+        let pairable: bool = (held.state is RenameState.Moving)
+            || (held.state is RenameState.MovingSeen)
+            || (held.state is RenameState.Claimed)
+        if pairable && held.cookie == cookie && held.slab_root == slab_root && lw.dirs.root_of(held.dir) == slab_root {
+            let _ = lw.renamed.remove(i) ?? held
+            return .Some((held.dir, held.overflowed))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Re-parents a `DIR_MOVING` record returned by `take_renamed` onto `(dir, name)`, clears
+/// `DIR_MOVING`, parks any distinct-`wd` competing occupant at `(dir, name)` for same-batch
+/// `RENAME_EXCHANGE` pairing (or end-of-batch drop), and drops any competing record in
+/// `slab_root` sharing `moved`'s `wd`. Because `moved` keeps its `wd`, `detach_all` leaves the
+/// underlying kernel watch intact.
+priv fn move_renamed(
+    mut lw: LinuxWatch,
+    slab_root: u32,
+    moved: u32,
+    dir: u32,
+    name: [u8],
+) -> bool needs { std.sys.Fs } {
+    if !lw.dirs.is_live(moved) || !lw.dirs.is_live(dir) || moved == slab_root { return false }
+    if slab_is_descendant_any(lw.dirs, dir, moved) { return false }
+    if !lw.dirs.move_to(moved, dir, name) { return false }
+    let moved_wd: i32 = lw.dirs.record(moved).wd
+    // `moved` still carries `DIR_MOVING`, so `find_child` skips it and returns only competitors.
+    // Park distinct-`wd` occupants so a following `MOVED_FROM` in the same batch (`RENAME_EXCHANGE`
+    // or a rename cycle) can reclaim them with their `wd`s and subtrees intact; drop stale
+    // same-`wd` duplicates immediately.
+    loop {
+        let dup: u32 = match lw.dirs.find_child(dir, name) {
+            .Some(d) => d,
+            .None => break,
+        }
+        if dup == moved || dup == slab_root || slab_is_descendant_any(lw.dirs, moved, dup) {
+            return false
+        }
+        let dup_wd: i32 = lw.dirs.record(dup).wd
+        displace_child(mut lw, slab_root, dup, moved_wd >= 0i32 && dup_wd == moved_wd)
+    }
+    slab_clear_moving(mut lw.dirs, moved)
+    if moved_wd >= 0i32 {
+        loop {
+            let dup: u32 = match slab_find_wd_in_root(lw.dirs, slab_root, moved_wd, moved, lw.renamed.len() > 0u64) {
+                .Some(d) => d,
+                .None => break,
+            }
+            if dup == slab_root || slab_is_descendant_any(lw.dirs, moved, dup) {
+                return false
+            }
+            drop_subtree_in(mut lw, dup, pub_id_of_slab(lw, slab_root) ?? 0u32)
+        }
+        let _ = detach_moving_wd_dups(mut lw, slab_root, moved_wd, moved)
+    }
+    if lw.has_inner_untracked && slab_is_inner_untracked(lw.dirs, moved) {
+        mark_root_blind(mut lw, slab_root, true)
+    }
+    record_landed(mut lw, moved, dir)
+    true
+}
+
+pub fn LinuxWatch.drop_subtree(mut lw: LinuxWatch, id: u32) needs { std.sys.Fs } {
+    drop_subtree_in(mut lw, id, 0u32)
+}
+
+priv fn drop_subtree_in(mut lw: LinuxWatch, id: u32, record_pub: u32) needs { std.sys.Fs } {
+    if !lw.dirs.is_live(id) { return }
+    let doomed: Vec<u32> = Vec.with_capacity(8u64)
+    slab_collect_subtree(lw.dirs, id, true, mut doomed)
+    slab_reverse_u32(mut doomed)
+    detach_all(mut lw, mut doomed, record_pub)
+}
+
+priv fn detach_all(mut lw: LinuxWatch, mut ids: Vec<u32>, record_pub: u32) needs { std.sys.Fs } {
+    let k: u64 = 0u64
+    while k < ids.len() {
+        let cid: u32 = ids[k]
+        k += 1u64
+        if !lw.dirs.is_live(cid) { continue }
+        let was_rotated: bool = slab_is_rotated(lw.dirs, cid)
+        let wd: i32 = lw.dirs.recs[cid].wd
+        detach_dir(mut lw, cid)
+        if wd >= 0i32 {
+            if lw.dirs.dir_of_wd(wd) is .None {
+                if is_batch_keep_wd(lw.batch_keep_wds, wd) {
+                    defer_batch_rm(mut lw.batch_deferred_rm, wd, record_pub)
+                } else {
+                    if record_pub != 0u32 { lw.pruned_wds.put(wd, record_pub) }
+                    remove_watch(mut lw, wd)
+                }
+            } else if !was_rotated && all_wd_rotated(lw.dirs, wd) {
+                if is_batch_keep_wd(lw.batch_keep_wds, wd) {
+                    defer_batch_rm(mut lw.batch_deferred_rm, wd, record_pub)
+                } else {
+                    if record_pub != 0u32 { lw.pruned_wds.put(wd, record_pub) }
+                    // A `DIR_ROTATED` record still keeps `has_slab_owner(wd) == 1`, so removing the
+                    // kernel watch shifts `active -> queued` without increasing `pending_ignored`.
+                    if check_ifd_live(mut lw) { std.sys.pal_watch_linux_rm_watch(lw.ifd, wd) }
+                }
+            }
+        }
+    }
+}
+
+priv fn prune_unseen(mut lw: LinuxWatch, slab_root: u32, record_pub: u32) needs { std.sys.Fs } {
+    let desc: Vec<u32> = Vec.with_capacity(8u64)
+    slab_collect_subtree(lw.dirs, slab_root, false, mut desc)
+    let doomed: Vec<u32> = Vec.with_capacity(8u64)
+    let i: u64 = desc.len()
+    while i > 0u64 {
+        i -= 1u64
+        let cid: u32 = desc[i]
+        if !lw.dirs.seen(cid) { doomed.push(cid) }
+    }
+    detach_all(mut lw, mut doomed, record_pub)
+}
+
+/// Scans `buf[start_off..]` to test whether an `IN_MOVED_FROM|IN_ISDIR` (`from_cookie`) on `dir_wd`
+/// moved `target_wd` rather than `other_wd` (when `>= 0`) or an unwatched exchange partner.
+/// Returns `No` when `other_wd`'s `IN_MOVE_SELF`, teardown of `target_wd` or `dir_wd`, or a
+/// subsequent directory namespace mutation on `dir_wd` (serialized behind `vfs_rename` by
+/// `dir_wd`'s inode lock, excluding `IN_MOVED_TO` sharing `from_cookie`) appears first; returns
+/// `Unknown` on buffer exhaustion because even a short kernel read can end between `MOVED_FROM`
+/// and `MOVE_SELF`.
+priv fn peek_move_self(
+    buf: [u8],
+    start_off: u64,
+    dir_wd: i32,
+    from_cookie: u32,
+    target_wd: i32,
+    other_wd: i32,
+) -> MoveSelfCheck {
+    if target_wd < 0i32 { return MoveSelfCheck.Unknown }
+    let total: u64 = buf.len
+    let off: u64 = start_off
+    while off + INOTIFY_HDR <= total {
+        let ev: InotifyEvent = parse_event(buf, off)
+        if (ev.mask & IN_Q_OVERFLOW) != 0u32 { return MoveSelfCheck.Overflow }
+        if ev.wd == target_wd && (ev.mask & IN_MOVE_SELF) != 0u32 {
+            return MoveSelfCheck.Yes
+        }
+        if other_wd >= 0i32 && ev.wd == other_wd && (ev.mask & IN_MOVE_SELF) != 0u32 {
+            return MoveSelfCheck.No
+        }
+        let is_parent: bool = dir_wd >= 0i32 && ev.wd == dir_wd
+        if (ev.wd == target_wd || is_parent) && (ev.mask & (IN_DELETE_SELF | IN_UNMOUNT | IN_IGNORED)) != 0u32 {
+            return MoveSelfCheck.No
+        }
+        if is_parent && (ev.mask & IN_ISDIR) != 0u32 {
+            let is_next_dir_op: bool = (ev.mask & (IN_MOVED_FROM | IN_DELETE | IN_CREATE)) != 0u32
+                || ((ev.mask & IN_MOVED_TO) != 0u32 && ev.cookie != from_cookie)
+            if is_next_dir_op { return MoveSelfCheck.No }
+        }
+        if ev.total == 0u32 || off + ev.total.to_u64() > total { break }
+        off += ev.total.to_u64()
+    }
+    MoveSelfCheck.Unknown
+}
+
+priv fn LinuxWatch.find_parked_slot(lw: LinuxWatch, slab_root: u32, dir: u32, name: [u8]) -> Option<u64> {
+    let fallback: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < lw.renamed.len() {
+        let held: Renamed = lw.renamed[i]
+        if ((held.state is RenameState.Parked) || (held.state is RenameState.InnerParked)) && held.slab_root == slab_root && renamed_live_slot(lw, held) {
+            if lw.dirs.record(held.dir).parent == dir && std.bytes.eq(lw.dirs.name(held.dir), name) {
+                if !lw.has_reconcile_fresh || !slab_is_from_reconcile(lw.dirs, held.dir) {
+                    return .Some(i)
+                }
+                if fallback is .None { fallback = .Some(i) }
+            }
+        }
+        i += 1u64
+    }
+    fallback
+}
+
+/// Checks whether `ev` (`IN_MOVED_FROM|IN_ISDIR` with non-zero cookie) needs subsequent events to
+/// prove whether a `landed`, `DIR_OVERFLOW_SYNCED`, or `DIR_FROM_RECONCILE` record owns it before
+/// touching slab state.
+priv fn moved_from_lookahead(
+    lw: LinuxWatch,
+    ev: InotifyEvent,
+    buf: [u8],
+    next_off: u64,
+) -> MovedFromLookahead {
+    if lw.landed.len() == 0u64 && !lw.has_overflow_synced && !lw.has_reconcile_fresh { return MovedFromLookahead.Ready }
+    let name: [u8] = buf[ev.name_off.to_u64()..ev.name_off.to_u64() + ev.name_len.to_u64()]
+    if name.len == 0u64 { return MovedFromLookahead.Ready }
+    let cur: u32 = match lw.dirs.dir_of_wd(ev.wd) {
+        .Some(h) => h,
+        .None => return MovedFromLookahead.Ready,
+    }
+    let need_more: bool = false
+    while cur != NO_DIR {
+        let dir: u32 = cur
+        cur = slab_next_wd_dir(lw.dirs, cur)
+        if !lw.dirs.is_live(dir) || lw.dirs.record(dir).wd != ev.wd || is_moving(lw, dir) { continue }
+        let slab_root: u32 = lw.dirs.root_of(dir)
+        if slab_root == NO_DIR { continue }
+        if lw.find_parked_slot(slab_root, dir, name) is .Some(pi) {
+            if lw.has_reconcile_fresh {
+                let held: Renamed = lw.renamed[pi]
+                if slab_is_from_reconcile(lw.dirs, held.dir) {
+                    if slab_find_child_oldest(lw.dirs, dir, name) is .Some(occ) {
+                        let occ_wd: i32 = lw.dirs.record(occ).wd
+                        if occ_wd >= 0i32 && (lw.find_landed(occ, dir) is .Some) {
+                            let held_wd: i32 = lw.dirs.record(held.dir).wd
+                            match peek_move_self(buf, next_off, ev.wd, ev.cookie, occ_wd, held_wd) {
+                                MoveSelfCheck.Overflow => return MovedFromLookahead.Overflow,
+                                MoveSelfCheck.Unknown => { need_more = true },
+                                MoveSelfCheck.Yes | MoveSelfCheck.No => (),
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        let cid_opt: Option<u32> = if lw.has_reconcile_fresh {
+            slab_find_child_oldest(lw.dirs, dir, name)
+        } else {
+            lw.dirs.find_child(dir, name)
+        }
+        if cid_opt is .Some(cid) {
+            let cid_wd: i32 = lw.dirs.record(cid).wd
+            if cid_wd < 0i32 { continue }
+            let need_peek: bool = (lw.find_landed(cid, dir) is .Some)
+                || (lw.has_overflow_synced && slab_is_overflow_synced(lw.dirs, cid))
+                || (lw.has_reconcile_fresh && slab_is_from_reconcile(lw.dirs, cid))
+            if need_peek {
+                match peek_move_self(buf, next_off, ev.wd, ev.cookie, cid_wd, -1i32) {
+                    MoveSelfCheck.Overflow => return MovedFromLookahead.Overflow,
+                    MoveSelfCheck.Unknown => { need_more = true },
+                    MoveSelfCheck.Yes | MoveSelfCheck.No => (),
+                }
+            }
+        }
+    }
+    if need_more { MovedFromLookahead.NeedMore } else { MovedFromLookahead.Ready }
+}
+
+priv fn mark_renamed(
+    mut lw: LinuxWatch,
+    cookie: u32,
+    slab_root: u32,
+    dir: u32,
+    name: [u8],
+    buf: [u8],
+    next_off: u64,
+) needs { std.sys.Fs } {
+    let restore_id: u32 = NO_DIR
+    let occ_confirmed: bool = false
+    if lw.renamed.len() > 0u64 {
+        if lw.find_parked_slot(slab_root, dir, name) is .Some(i) {
+            let held: Renamed = lw.renamed[i]
+            let occ_owns: bool = false
+            if lw.has_reconcile_fresh && slab_is_from_reconcile(lw.dirs, held.dir) {
+                if slab_find_child_oldest(lw.dirs, dir, name) is .Some(occ) {
+                    let occ_wd: i32 = lw.dirs.record(occ).wd
+                    if occ_wd >= 0i32 {
+                        match lw.find_landed(occ, dir) {
+                            .Some(saw_self) => {
+                                let dir_wd: i32 = lw.dirs.record(dir).wd
+                                let held_wd: i32 = lw.dirs.record(held.dir).wd
+                                // Peek even when `saw_self` is false (e.g. an unpaired `MOVED_TO`
+                                // landed onto a watch armed by `rescan()`): a following
+                                // `IN_MOVE_SELF` proves a genuine move even after a round trip,
+                                // while `No`/`Unknown` still falls back to the disk probe.
+                                let probe_occ: bool = match peek_move_self(buf, next_off, dir_wd, cookie, occ_wd, held_wd) {
+                                    MoveSelfCheck.Yes => {
+                                        occ_owns = true
+                                        false
+                                    },
+                                    MoveSelfCheck.No => !saw_self,
+                                    MoveSelfCheck.Unknown => true,
+                                    MoveSelfCheck.Overflow => {
+                                        lw.need_overflow = true
+                                        return
+                                    },
+                                }
+                                if probe_occ {
+                                    match cid_still_at_slot(mut lw, slab_root, dir, name, occ, buf, next_off) {
+                                        SlotCheck.Same => { occ_owns = false },
+                                        SlotCheck.Moved => { occ_owns = true },
+                                        SlotCheck.Unknown => {
+                                            lw.need_overflow = true
+                                            return
+                                        },
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            }
+            if !occ_owns {
+                if lw.has_reconcile_fresh { slab_clear_from_reconcile(mut lw.dirs, held.dir) }
+                lw.renamed[i] = Renamed {
+                    cookie,
+                    slab_root,
+                    dir: held.dir,
+                    gen: held.gen,
+                    state: RenameState.Claimed,
+                    overflowed: held.overflowed,
+                }
+                return
+            }
+            let _ = lw.renamed.remove(i) ?? held
+            if lw.parked_evs.len() > 0u64 { drop_parked_events_for(mut lw, held.dir) }
+            restore_id = held.dir
+            occ_confirmed = true
+        }
+    }
+    let cid_opt: Option<u32> = if lw.has_reconcile_fresh {
+        slab_find_child_oldest(lw.dirs, dir, name)
+    } else {
+        lw.dirs.find_child(dir, name)
+    }
+    if cid_opt is .Some(cid) {
+        if !occ_confirmed {
+            let cid_wd: i32 = lw.dirs.record(cid).wd
+            if cid_wd >= 0i32 {
+                let landed: Option<bool> = lw.find_landed(cid, dir)
+                let check_peek: bool = (landed is .Some)
+                    || (lw.has_overflow_synced && slab_is_overflow_synced(lw.dirs, cid))
+                    || (lw.has_reconcile_fresh && slab_is_from_reconcile(lw.dirs, cid))
+                if check_peek {
+                    let saw_self: bool = match landed {
+                        .Some(seen) => seen,
+                        .None => true,
+                    }
+                    let dir_wd: i32 = lw.dirs.record(dir).wd
+                    // Peek even when `saw_self` is false so a genuine move of a record landed
+                    // without a prior `IN_MOVE_SELF` (e.g. an unpaired `MOVED_TO` reconciled by
+                    // `rescan()`) is detected even if the directory later returned to the slot;
+                    // `No`/`Unknown` still falls back to the disk probe when `saw_self` is false.
+                    let probe_slot: bool = false
+                    match peek_move_self(buf, next_off, dir_wd, cookie, cid_wd, -1i32) {
+                        MoveSelfCheck.No => {
+                            if saw_self { return }
+                            probe_slot = true
+                        },
+                        MoveSelfCheck.Unknown => { probe_slot = true },
+                        MoveSelfCheck.Overflow => {
+                            lw.need_overflow = true
+                            return
+                        },
+                        MoveSelfCheck.Yes => (),
+                    }
+                    if probe_slot {
+                        match cid_still_at_slot(mut lw, slab_root, dir, name, cid, buf, next_off) {
+                            SlotCheck.Same => return,
+                            SlotCheck.Moved => (),
+                            SlotCheck.Unknown => {
+                                lw.need_overflow = true
+                                return
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        lw.drop_landed_for(cid)
+        if lw.has_reconcile_fresh { slab_clear_from_reconcile(mut lw.dirs, cid) }
+        if lw.has_overflow_synced { slab_clear_overflow_synced(mut lw.dirs, cid) }
+        slab_mark_moving(mut lw.dirs, cid)
+        lw.renamed.push(Renamed {
+            cookie,
+            slab_root,
+            dir: cid,
+            gen: slab_gen(lw.dirs, cid),
+            state: if slab_is_rotated(lw.dirs, cid) { RenameState.MovingSeen } else { RenameState.Moving },
+            overflowed: false,
+        })
+    }
+    if restore_id != NO_DIR && lw.dirs.is_live(restore_id) {
+        if lw.dirs.record(restore_id).wd >= 0i32 && wd_still_at_path(mut lw, restore_id) {
+            slab_clear_moving(mut lw.dirs, restore_id)
+        } else {
+            drop_subtree_in(mut lw, restore_id, pub_id_of_slab(lw, slab_root) ?? 0u32)
+        }
+    }
+}

@@ -1,0 +1,737 @@
+/// Each `BirFunction` a run enters is lowered once into packed 64-bit words, one per instruction
+/// and one per terminator, so the VM steps a word and an index instead of a ~100 B `BirInst`.
+namespace blood.eval;
+
+/// A word: bits 0..8 op, 8..16 sub (a scalar's width, bit 7 set when signed), 16..32 dst, 32..48 a, 48..64 b.
+/// Ops 2..=35 are pure scalar/slot words (eligible for `vm_leaf`); 36..=55 are heap/call/host fast words;
+/// 56..=60 are terminators. `BC_SLOW` (0) and `BC_SCALAR` (1) run on their `BirInst`.
+///
+/// These names are the one home of the word's opcode assignment: `bc_inst`/`bc_binary`/`bc_unary`/
+/// `bc_term` lower onto them, and `vm_exec`/`heap_read_fast` decode through them. A dispatch site
+/// names the op it runs, so a renumber is a single edit here and never a word that quietly runs
+/// the neighbouring op.
+priv const BC_SLOW: u64 = 0
+/// A plain scalar op with no word of its own: `eval_scalar` on its `BirInst`, without `eval_inst`'s accounting.
+priv const BC_SCALAR: u64 = 1
+/// `imms[a | b << 16]` into dst; sub 0 unit, 1 bool, 2 bits.
+priv const BC_CONST: u64 = 2
+priv const BC_COPY: u64 = 3
+/// Slot a into dst, and register b into slot a: a place with no projections.
+priv const BC_LOAD: u64 = 4
+priv const BC_STORE: u64 = 5
+priv const BC_NOT: u64 = 6
+/// Wrapping scalar binary words: add, sub, mul, bitand, bitor, bitxor.
+priv const BC_ADD: u64 = 7
+priv const BC_SUB: u64 = 8
+priv const BC_MUL: u64 = 9
+priv const BC_AND: u64 = 10
+priv const BC_OR: u64 = 11
+priv const BC_XOR: u64 = 12
+/// Unsigned checked/nowrap add and sub; the signed pair is `BC_SADD`/`BC_SSUB`.
+priv const BC_UADD: u64 = 13
+priv const BC_USUB: u64 = 14
+/// Comparisons: eq, ne, lt, le, gt, ge.
+priv const BC_EQ: u64 = 15
+priv const BC_NE: u64 = 16
+priv const BC_LT: u64 = 17
+priv const BC_LE: u64 = 18
+priv const BC_GT: u64 = 19
+priv const BC_GE: u64 = 20
+/// Truncate or zero-extend: the source masked to sub's width.
+priv const BC_MASK: u64 = 21
+/// Sign-extend from width sub to width b.
+priv const BC_SEXT: u64 = 22
+/// Extended scalar binary/unary words (all pure scalar, eligible for `vm_leaf`):
+priv const BC_SADD: u64 = 23
+priv const BC_SSUB: u64 = 24
+priv const BC_MULC: u64 = 25
+priv const BC_DIV: u64 = 26
+priv const BC_REM: u64 = 27
+priv const BC_SHL: u64 = 28
+priv const BC_SHR: u64 = 29
+priv const BC_BITNOT: u64 = 30
+priv const BC_NEG: u64 = 31
+priv const BC_CTZ: u64 = 32
+priv const BC_CLZ: u64 = 33
+priv const BC_POPCNT: u64 = 34
+priv const BC_BSWAP: u64 = 35
+/// Upper bound (inclusive) of pure scalar/slot opcodes.
+priv const BC_SCALAR_MAX: u64 = 35
+/// Non-leaf fast words: direct call (36), drop, field/enum/buf/str/aggregate ops.
+priv const BC_CALL: u64 = 36
+priv const BC_DROP: u64 = 37
+priv const BC_GET_FIELD: u64 = 38
+priv const BC_ENUM_TAG: u64 = 39
+priv const BC_ENUM_FIELD: u64 = 40
+priv const BC_LOAD_FIELD: u64 = 41
+priv const BC_BUFLEN: u64 = 42
+priv const BC_BUFGET: u64 = 43
+priv const BC_PERF: u64 = 44
+priv const BC_MAKE_STRUCT: u64 = 45
+priv const BC_MAKE_ENUM: u64 = 46
+priv const BC_BUFPUSH: u64 = 47
+priv const BC_BUFPOP: u64 = 48
+priv const BC_STR_LEN: u64 = 49
+priv const BC_STR_EQ: u64 = 50
+priv const BC_STR_BYTE: u64 = 51
+priv const BC_STR_CONST: u64 = 52
+priv const BC_META_HOST: u64 = 53
+priv const BC_LEAF_BIT: u64 = 1u64 << 63
+/// Special hook symbols whose callee must never take the `BC_LEAF_BIT` fast path: the
+/// `std.tasks.fiber_*`, `std.Tape`/`std.tape`, and `std.rt` tables live in `vm_fibers.blood` (SSOT).
+priv const BC_SPECIAL_SYMS: [compiler.SymbolHash; 22] = [FIBER_SYMS[0], FIBER_SYMS[1], FIBER_SYMS[2], FIBER_SYMS[3], FIBER_SYMS[4], FIBER_SYMS[5], FIBER_SYMS[6], TAPE_PICK_SYM, TAPE_UINT_SPAN_SYM, TAPE_INT_SPAN_SYM, TAPE_PICK_ANY_SYM, TAPE_PICK_ANY_MOD_SYM, TAPE_REJECT_SYM, TAPE_MARK_SYM, FFI_CSTR_STATIC_SYM, FFI_CSTR_LEN_SYM, FFI_CSTR_TO_STR_SYM, RT_ALLOC_SYM, RT_FREE_SYM, SLICE_EQ_U8_SYM, STR_WITH_CAPACITY_SYM, STR_RESERVE_SYM]
+/// Terminators: jump to a, branch on dst to a or b, return a, switch on dst, else `eval_branch` on `BirTerminator`.
+priv const BC_JUMP: u64 = 56
+priv const BC_BRANCH: u64 = 57
+priv const BC_RETURN: u64 = 58
+priv const BC_SWITCH: u64 = 59
+priv const BC_TERM: u64 = 60
+priv const BC_FIELD: u64 = 65535
+priv const BC_NONE: u64 = std.u64.MAX
+priv const BC_DEF_NONE: u32 = std.u32.MAX
+
+/// The lowered functions of one module: `block_off[funcs[f] + bb]` is block `bb`'s first word, and its
+/// terminator sits `insts.len()` words on. `funcs[f]` is `BC_NONE` until `f` is first entered, so runs
+/// that share one table (a test batch) lower each function once. `gaps[f]` says why function `f`
+/// cannot run here (its link stubbed it), and a run refuses to enter it; `gaps` is empty when none can't.
+/// `symbol_of_func[f]` is the name `f` answers to in the module the table was built for, so a table a
+/// second generation reuses refuses an index whose symbol moved (`bc_stale`) instead of running it.
+/// `ty_clone_masks`, `struct_by_def`, `enum_by_def` (plus their sparse map fallbacks), `abi_memo`, and
+/// `unknown_clone_mask` (the cached fail-closed mask for missing/out-of-bounds types, derived from
+/// whether `m` has an authenticated `std.Tape`) are populated lazily once and assume the same
+/// immutable `BirModule` (`types`, `structs`, and `enums` unchanged), matching `fibers_ready` and
+/// `compiler.AbiMemo`. `abi_memo` is the one lazy `AbiMemo` cache on `bc`, keyed by `PtrWidth` and
+/// shared by ownership, staged-array, and layout queries. Create a fresh `ByteCode` via `bc_new` when
+/// switching modules or mutating those tables; `ByteCode` does not detect same-symbol edits to
+/// lowered words, fiber tables, or type caches.
+pub struct ByteCode {
+    priv words: Vec<u64> = [],
+    priv imms: Vec<u64> = [],
+    priv block_off: Vec<u64> = [],
+    priv funcs: Vec<u64> = [],
+    priv symbol_of_func: Vec<Option<compiler.SymbolHash>> = [],
+    priv gaps: Vec<Option<str>> = [],
+    priv fiber_ops: Vec<Option<FiberOp>> = [],
+    priv tape_pick: Option<u32> = .None,
+    priv cstr_ops: VmCStrOps = VmCStrOps {},
+    priv fibers_ready: bool = false,
+    priv ty_clone_masks: Vec<u8> = [],
+    priv struct_by_def: Vec<u32> = [],
+    priv enum_by_def: Vec<u32> = [],
+    priv struct_by_def_map: Map<u32, u32> = Map.new<u32, u32>(),
+    priv enum_by_def_map: Map<u32, u32> = Map.new<u32, u32>(),
+    priv ty_masks_ready: bool = false,
+    priv unknown_clone_mask: Option<u8> = Option<u8>.None,
+    priv abi_memo: Option<compiler.AbiMemo> = Option<compiler.AbiMemo>.None,
+}
+
+priv fn bc_new(m: compiler.BirModule) -> ByteCode {
+    let n = m.functions.len() + m.consts.len()
+    ByteCode { funcs: Vec.filled(n, BC_NONE), symbol_of_func: [bc_symbol_of(m, i.to_u32()) for i in 0..n] }
+}
+
+/// The name function or const row `func` answers to in `m`: the `SymbolHash` its def row carries.
+/// A row past `m.functions` is a const's initializer, named by its own def. A def with no callee or
+/// closure row (a layout, a lineage) has no function name and answers `None`.
+priv fn bc_symbol_of(m: compiler.BirModule, func: u32) -> Option<compiler.SymbolHash> {
+    let at = func.to_u64()
+    let def = if at < m.functions.len() { m.functions[at].def }
+        else if at - m.functions.len() < m.consts.len() { m.consts[at - m.functions.len()].def }
+        else { return Option<compiler.SymbolHash>.None }
+    if def.to_u64() < m.refs.len() { compiler.bir_ref_symbol(m.refs[def.to_u64()]) } else { Option<compiler.SymbolHash>.None }
+}
+
+/// Why `func` cannot be entered from `bc`, when the table was lowered for another generation's name
+/// at that index. A retained `Cell.Closure` (or `Val.Fn`) holds the index its own generation lowered;
+/// a reload that inserts or deletes a function shifts every later index, so running the shifted index
+/// would call a different function with the retained captures. A lowered index whose symbol `m` does
+/// not repeat is refused here, by name, before a word runs.
+priv fn bc_stale(m: compiler.BirModule, bc: ByteCode, func: u32) -> Option<str> {
+    let at = func.to_u64()
+    if at >= bc.funcs.len() || at >= bc.symbol_of_func.len() { return Option<str>.None }
+    match (bc.symbol_of_func[at], bc_symbol_of(m, func)) {
+        (Option.Some(had), Option.Some(now)) => if had == now { Option<str>.None } else {
+            Option.Some("function ${func} is ${compiler.symbol_hex(now, 16)}, not the ${compiler.symbol_hex(had, 16)} its bytecode was lowered for")
+        }
+        (Option.None, Option.Some(now)) => Option.Some("function ${func} is ${compiler.symbol_hex(now, 16)}, but its bytecode named no function there")
+        (Option.Some(had), Option.None) => Option.Some("no function at ${func} names the ${compiler.symbol_hex(had, 16)} its bytecode was lowered for")
+        (Option.None, Option.None) => Option<str>.None
+    }
+}
+
+/// `bc_new` with each `(function, why)` of `gaps` refused before entry.
+priv fn bc_gapped(m: compiler.BirModule, gaps: Vec<(u32, str)>) -> ByteCode {
+    let bc = bc_new(m)
+    if gaps.len() == 0 { return bc }
+    bc.gaps = Vec.filled(bc.funcs.len(), Option<str>.None)
+    for (f, what) in gaps { if f.to_u64() < bc.gaps.len() { bc.gaps[f.to_u64()] = Option<str>.Some(what.clone()) } }
+    bc
+}
+
+/// Why function `func` cannot run, when its link left it a gap.
+@inline
+priv fn bc_gap(bc: ByteCode, func: u32) -> Option<str> { if func.to_u64() < bc.gaps.len() { bc.gaps[func.to_u64()].clone() } else { Option<str>.None } }
+
+@inline
+priv fn bc_word(op: u64, sub: u64, dst: u32, a: u32, b: u32) -> u64 { (op & 255u64) | ((sub & 255u64) << 8) | ((dst.to_u64() & BC_FIELD) << 16) | ((a.to_u64() & BC_FIELD) << 32) | ((b.to_u64() & BC_FIELD) << 48) }
+@inline
+priv fn bc_fits(r: u32, n: u64) -> bool { r.to_u64() < n && r.to_u64() <= BC_FIELD }
+
+/// Validates that leaf parameter `slot` is inside `ns` and the 16-slot scratch array and has
+/// not been seen yet, recording it in `seen`.
+@inline
+priv fn bc_mark_leaf_slot(mut seen: u64, slot: u64, ns: u64) -> bool {
+    if slot >= ns || slot >= 16u64 || ((seen >> slot) & 1u64) != 0u64 { return false }
+    seen = seen | (1u64 << slot)
+    true
+}
+
+/// Function `func`'s first `block_off` row, lowering `fn_` on its first entry.
+priv fn bc_func(mut bc: ByteCode, m: compiler.BirModule, index: Vec<Option<u32>>, hosts: MetaHostTable, func: u32, fn_: compiler.BirFunction) -> u64 {
+    let at = func.to_u64()
+    if bc.funcs[at] != BC_NONE { return bc.funcs[at] & (BC_LEAF_BIT - 1) }
+    let base = bc.block_off.len(); let nr = fn_.reg_types.len(); let ns = fn_.slots.len(); let nb = fn_.blocks.len()
+    let leaf = nb > 0 && at < m.functions.len() && fn_.budget is Option.None && nr <= 32 && ns <= 16 && bc.gaps.len() == 0
+    if leaf && m.functions[at].def.to_u64() < m.refs.len() && m.refs[m.functions[at].def.to_u64()] is compiler.BirRef.Callee { sym } { for s in BC_SPECIAL_SYMS { if s == sym { leaf = false; break } } }
+    if leaf {
+        let seen_param_slots: u64 = 0u64
+        for p in fn_.params {
+            if !bc_mark_leaf_slot(mut seen_param_slots, p.slot.to_u64(), ns) { leaf = false; break }
+        }
+    }
+    for bb in 0..nb {
+        let b = fn_.blocks[bb]
+        bc.block_off.push(bc.words.len())
+        for ip in 0..b.insts.len() { let inst = b.insts[ip]; let w = bc_inst(mut bc, m, fn_, index, hosts, bb, ip, inst.op, inst.ownership, nr, ns); let op = w & 255; if !((op >= BC_CONST && op <= BC_SCALAR_MAX) || op == BC_DROP) { leaf = false }; bc.words.push(w) }
+        let tw = bc_term(b.term, nr, nb); let top = tw & 255; if top == BC_TERM || top == BC_SWITCH { leaf = false }; bc.words.push(tw)
+    }
+    bc.funcs[at] = if leaf { base | BC_LEAF_BIT } else { base }; base
+}
+
+priv const BC_CLONE_STR: u8 = 1u8
+priv const BC_CLONE_U8_BUF: u8 = 2u8
+priv const BC_CLONE_CELL: u8 = 4u8
+priv const BC_CLONE_TAPE: u8 = 8u8
+priv const BC_CLONE_BOX: u8 = 16u8
+/// Fail-closed clone mask for an unknown, missing, or out-of-bounds type: copies may hold both
+/// `Str` and `std.Tape` values.
+priv const BC_CLONE_UNKNOWN: u8 = BC_CLONE_STR | BC_CLONE_TAPE
+/// Unknown/missing type mask: fail closed on `std.Tape` only when the module defines the
+/// authenticated tape struct, so tape-free modules keep exact `Str`-only masks.
+@inline priv fn bc_unknown_clone_mask(tape_present: bool) -> u8 {
+    if tape_present { BC_CLONE_UNKNOWN } else { BC_CLONE_STR }
+}
+
+@inline
+priv fn bc_def_lookup(dense: Vec<u32>, sparse: Map<u32, u32>, def: u32) -> Option<u32> {
+    let d = def.to_u64()
+    if d < dense.len() {
+        let row = dense[d]
+        if row != BC_DEF_NONE { Option.Some(row) } else { Option<u32>.None }
+    } else {
+        sparse.get_cloned(def)
+    }
+}
+
+@inline
+priv fn bc_add_rev_edge(u: u64, child: u32, n: u64, unknown: u8, mut masks: Vec<u8>, mut head: Vec<u32>, mut edge_parent: Vec<u32>, mut edge_next: Vec<u32>) {
+    let ci = child.to_u64()
+    if ci >= n {
+        masks[u] = masks[u] | unknown
+    } else if ci != u {
+        let ei = edge_parent.len().to_u32()
+        edge_parent.push(u.to_u32())
+        edge_next.push(head[ci])
+        head[ci] = ei
+    }
+}
+
+@inline
+priv fn bc_ensure_type_cache(mut bc: ByteCode, m: compiler.BirModule) {
+    if !bc.ty_masks_ready { bc_build_type_cache(mut bc, m) }
+}
+
+/// Takes `bc.abi_memo` out, rebuilding it only when `ptr` changed, for a caller that restores it
+/// with [[bc_abi_memo_put]] (assumes `m` matches `bc`'s module-level contract).
+priv fn bc_abi_memo_take(mut bc: ByteCode, m: compiler.BirModule, ptr: compiler.PtrWidth) -> compiler.AbiMemo {
+    match std.mem.replace<Option<compiler.AbiMemo>>(mut bc.abi_memo, Option<compiler.AbiMemo>.None) {
+        Option.Some(existing) => if existing.ptr == ptr { existing } else { compiler.abi_memo_at(m, ptr) },
+        Option.None => compiler.abi_memo_at(m, ptr),
+    }
+}
+
+/// Restores the `AbiMemo` taken by [[bc_abi_memo_take]], so `bc` keeps one cache across queries.
+priv fn bc_abi_memo_put(mut bc: ByteCode, move memo: compiler.AbiMemo) {
+    bc.abi_memo = Option<compiler.AbiMemo>.Some(move memo)
+}
+
+/// Lay out `ty` at `ptr` using `bc`'s shared `AbiMemo` cache, always restoring the memo.
+priv fn bc_type_layout(mut bc: ByteCode, m: compiler.BirModule, ty: u32, ptr: compiler.PtrWidth) -> Option<compiler.TypeLayout> {
+    let memo = bc_abi_memo_take(mut bc, m, ptr)
+    let ans = compiler.type_layout(m, mut memo, ty)
+    bc_abi_memo_put(mut bc, move memo)
+    ans
+}
+
+/// Evaluates `query` for `ty` at `ptr` using `bc`'s shared `AbiMemo` cache, always restoring the memo.
+priv fn cached_layout_query(mut bc: ByteCode, m: compiler.BirModule, ty: u32, query: compiler.LayoutQuery, ptr: compiler.PtrWidth) -> Option<u64> {
+    let memo = bc_abi_memo_take(mut bc, m, ptr)
+    let ans = compiler.layout_query(m, mut memo, ty, query)
+    bc_abi_memo_put(mut bc, move memo)
+    ans
+}
+
+/// Cached `compiler.interior_mut` over `bc.abi_memo`, restoring the memo unconditionally.
+priv fn bc_interior_mut(mut bc: ByteCode, m: compiler.BirModule, ty: u32, ptr: compiler.PtrWidth) -> bool {
+    let memo = bc_abi_memo_take(mut bc, m, ptr)
+    let ans = compiler.interior_mut(m, mut memo, ty)
+    bc_abi_memo_put(mut bc, move memo)
+    ans
+}
+
+/// Fail-closed [[compiler.owns_buf_or_unknown]] backed by a lazily created [[compiler.AbiMemo]]
+/// on `bc` (rebuilt only when `ptr` changes; assumes `m` matches `bc`'s module-level contract).
+/// Does not reuse `ty_clone_masks` (`BC_CLONE_STR` / `BC_CLONE_U8_BUF`), which differs from
+/// `owns_buf_or_unknown`.
+priv fn bc_owns_buf_or_unknown(mut bc: ByteCode, m: compiler.BirModule, ty: u32, ptr: compiler.PtrWidth) -> bool {
+    let memo = bc_abi_memo_take(mut bc, m, ptr)
+    let ans = compiler.owns_buf_or_unknown(m, ty, mut memo)
+    bc_abi_memo_put(mut bc, move memo)
+    ans
+}
+
+/// The authenticated `std.Tape` struct def in `m`, if any: scans `m.names` once for
+/// `STD_TAPE_NAME` and authenticates through [[tape_struct_def]] only for a matching type, so
+/// [[bc_build_type_cache]] never rescans names and linked ops per struct type.
+priv fn bc_tape_struct_def(m: compiler.BirModule) -> Option<u32> {
+    let named: Vec<u32> = []
+    for row in m.names {
+        if row.name == compiler.STD_TAPE_NAME { named.push(row.def) }
+    }
+    if named.len() == 0u64 { return Option.None }
+    let verified: Option<u32> = Option.None
+    for u in 0..m.types.len() {
+        match m.types[u] {
+            compiler.BirTypeNode.Struct { def: d } => {
+                let candidate = for c in named { if c == d { break true } } else { false }
+                if candidate && tape_struct_def(m, u.to_u32()) is Option.Some { verified = Option.Some(d); break }
+            }
+            _ => ()
+        }
+    }
+    verified
+}
+
+/// Cached fail-closed mask for a missing or out-of-bounds type on `bc`: scans for `std.Tape` at
+/// most once per `ByteCode`, matching `unknown_clone_mask`'s module-level cache contract.
+priv fn bc_unknown_mask(mut bc: ByteCode, m: compiler.BirModule) -> u8 {
+    if bc.unknown_clone_mask is Option.Some(mask) { return mask }
+    let mask = bc_unknown_clone_mask(bc_tape_struct_def(m) is Option.Some)
+    bc.unknown_clone_mask = Option<u8>.Some(mask)
+    mask
+}
+
+/// Max def id a dense row table holds before a sparse map: 16 slots per def row.
+@inline
+priv fn bc_def_index_limit(rows: u64) -> u64 { rows * 16u64 }
+
+/// Indexes one def row: dense slot when in range, else the sparse map; first row wins.
+priv fn bc_def_index_put(mut dense: Vec<u32>, mut sparse: Map<u32, u32>, def: u32, row: u32) {
+    let d = def.to_u64()
+    if d < dense.len() {
+        if dense[d] == BC_DEF_NONE { dense[d] = row }
+    } else if !sparse.contains(def) {
+        sparse.insert(def, row)
+    }
+}
+
+/// Indexes `m.structs` and `m.enums` by their first `def` row and computes the exact 5-bit
+/// bitmask (`BC_CLONE_STR | BC_CLONE_U8_BUF | BC_CLONE_CELL | BC_CLONE_TAPE | BC_CLONE_BOX`, full
+/// `31`) clone masks in `O(|types| + |fields|)` via reverse-BFS from `Str`, `Buf<u8>`, `is_cell`
+/// enum variants, authenticated `std.Box<T>` and `std.Tape`/`std.rand.Rng` structs, `Fn`/`Closure` when `std.Tape`
+/// is present, and missing defs and out-of-bounds type ids (which fail closed with
+/// `BC_CLONE_UNKNOWN` when `std.Tape` is present and `BC_CLONE_STR` otherwise).
+priv fn bc_build_type_cache(mut bc: ByteCode, m: compiler.BirModule) {
+    let ns = m.structs.len()
+    let s_limit = bc_def_index_limit(ns)
+    let s_top = 0u64
+    let s_sparse_n = 0u64
+    for i in 0..ns {
+        let d = m.structs[i].def.to_u64()
+        if d < s_limit { if d + 1u64 > s_top { s_top = d + 1u64 } } else { s_sparse_n = s_sparse_n + 1u64 }
+    }
+    let s_dense: Vec<u32> = if s_top > 0u64 { Vec.filled(s_top, BC_DEF_NONE) } else { [] }
+    let s_map: Map<u32, u32> = if s_sparse_n > 0u64 { Map.with_capacity<u32, u32>(s_sparse_n) } else { Map.new<u32, u32>() }
+    for i in 0..ns { bc_def_index_put(mut s_dense, mut s_map, m.structs[i].def, i.to_u32()) }
+
+    let ne = m.enums.len()
+    let e_limit = bc_def_index_limit(ne)
+    let e_top = 0u64
+    let e_sparse_n = 0u64
+    for i in 0..ne {
+        let d = m.enums[i].def.to_u64()
+        if d < e_limit { if d + 1u64 > e_top { e_top = d + 1u64 } } else { e_sparse_n = e_sparse_n + 1u64 }
+    }
+    let e_dense: Vec<u32> = if e_top > 0u64 { Vec.filled(e_top, BC_DEF_NONE) } else { [] }
+    let e_map: Map<u32, u32> = if e_sparse_n > 0u64 { Map.with_capacity<u32, u32>(e_sparse_n) } else { Map.new<u32, u32>() }
+    for i in 0..ne { bc_def_index_put(mut e_dense, mut e_map, m.enums[i].def, i.to_u32()) }
+
+    let tape_def = if bc.unknown_clone_mask is Option.Some(mask) && mask == BC_CLONE_STR { Option<u32>.None } else { bc_tape_struct_def(m) }
+    let unknown = bc_unknown_clone_mask(tape_def is Option.Some)
+    let n = m.types.len()
+    let masks: Vec<u8> = if n > 0u64 { Vec.filled(n, 0u8) } else { [] }
+    if n > 0u64 {
+        let head: Vec<u32> = Vec.filled(n, BC_DEF_NONE)
+        let edge_parent: Vec<u32> = Vec.with_capacity(n)
+        let edge_next: Vec<u32> = Vec.with_capacity(n)
+        for u in 0..n {
+            match m.types[u] {
+                compiler.BirTypeNode.Str => masks[u] = BC_CLONE_STR
+                compiler.BirTypeNode.Buf { elem } => if seq_ty_is_u8(m, elem) {
+                    masks[u] = BC_CLONE_U8_BUF
+                } else {
+                    bc_add_rev_edge(u, elem, n, unknown, mut masks, mut head, mut edge_parent, mut edge_next)
+                }
+                compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar | compiler.BirTypeNode.Simd | compiler.BirTypeNode.View | compiler.BirTypeNode.Mut | compiler.BirTypeNode.Slice | compiler.BirTypeNode.RuntimeCell => ()
+                compiler.BirTypeNode.Fn | compiler.BirTypeNode.Closure => if tape_def is Option.Some { masks[u] = masks[u] | BC_CLONE_TAPE }
+                compiler.BirTypeNode.Array { elem, len } => if len != 0u32 {
+                    bc_add_rev_edge(u, elem, n, unknown, mut masks, mut head, mut edge_parent, mut edge_next)
+                }
+                compiler.BirTypeNode.Tuple { items } => {
+                    for t in items { bc_add_rev_edge(u, t, n, unknown, mut masks, mut head, mut edge_parent, mut edge_next) }
+                }
+                compiler.BirTypeNode.Struct { def } => match bc_def_lookup(s_dense, s_map, def) {
+                    Option.Some(row) => {
+                        let s = m.structs[row.to_u64()]
+                        if !(s.repr is compiler.BirRepr.Union) {
+                            for f in s.fields { bc_add_rev_edge(u, f.ty, n, unknown, mut masks, mut head, mut edge_parent, mut edge_next) }
+                            if compiler.is_std_box_struct(s.fields, s.field_ranges, m.types) {
+                                masks[u] = masks[u] | BC_CLONE_BOX
+                            }
+                        }
+                        if tape_def is Option.Some(td) && def == td {
+                            masks[u] = masks[u] | BC_CLONE_TAPE
+                            if tape_struct_field(s.fields, .Rng) is Option.Some(ri) {
+                                let rty = s.fields[ri].ty
+                                if rty.to_u64() < n && tape_ty_is_struct(m, rty) {
+                                    masks[rty.to_u64()] = masks[rty.to_u64()] | BC_CLONE_TAPE
+                                }
+                            }
+                        }
+                    }
+                    Option.None => masks[u] = masks[u] | unknown
+                }
+                compiler.BirTypeNode.Enum { def } => match bc_def_lookup(e_dense, e_map, def) {
+                    Option.Some(row) => {
+                        let ed = m.enums[row.to_u64()]
+                        for vi in 0..ed.variants.len() {
+                            if compiler.is_cell(ed, m, vi.to_u32()) { masks[u] = masks[u] | BC_CLONE_CELL }
+                            for f in ed.variants[vi].fields { bc_add_rev_edge(u, f.ty, n, unknown, mut masks, mut head, mut edge_parent, mut edge_next) }
+                        }
+                    }
+                    Option.None => masks[u] = masks[u] | unknown
+                }
+            }
+        }
+        let queue: Vec<u32> = []
+        for u in 0..n {
+            if masks[u] != 0u8 { queue.push(u.to_u32()) }
+        }
+        let qhead = 0u64
+        while qhead < queue.len() {
+            let u = queue[qhead].to_u64()
+            qhead = qhead + 1u64
+            let mu = masks[u]
+            let cur = head[u]
+            while cur != BC_DEF_NONE {
+                let ei = cur.to_u64()
+                let pi = edge_parent[ei].to_u64()
+                let nm = masks[pi] | mu
+                if nm != masks[pi] {
+                    masks[pi] = nm
+                    queue.push(pi.to_u32())
+                }
+                cur = edge_next[ei]
+            }
+        }
+    }
+
+    bc.ty_clone_masks = masks
+    bc.struct_by_def = s_dense
+    bc.enum_by_def = e_dense
+    bc.struct_by_def_map = s_map
+    bc.enum_by_def_map = e_map
+    bc.unknown_clone_mask = Option<u8>.Some(unknown)
+    bc.ty_masks_ready = true
+}
+
+priv fn bc_struct_is_union(mut bc: ByteCode, m: compiler.BirModule, def: u32) -> bool {
+    bc_ensure_type_cache(mut bc, m)
+    match bc_def_lookup(bc.struct_by_def, bc.struct_by_def_map, def) {
+        Option.Some(row) => m.structs[row.to_u64()].repr is compiler.BirRepr.Union
+        Option.None => false
+    }
+}
+
+priv fn bc_ty_clone_mask(mut bc: ByteCode, m: compiler.BirModule, ty: u32) -> u8 {
+    let ti = ty.to_u64()
+    if ti >= m.types.len() { return bc_unknown_mask(mut bc, m) }
+    match m.types[ti] {
+        compiler.BirTypeNode.Str => return BC_CLONE_STR
+        compiler.BirTypeNode.Buf { elem } if seq_ty_is_u8(m, elem) => return BC_CLONE_U8_BUF
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar | compiler.BirTypeNode.Simd | compiler.BirTypeNode.View | compiler.BirTypeNode.Mut | compiler.BirTypeNode.Slice | compiler.BirTypeNode.RuntimeCell => return 0u8
+        _ => ()
+    }
+    bc_ensure_type_cache(mut bc, m)
+    bc.ty_clone_masks[ti]
+}
+
+@inline
+priv fn bc_ty_may_contain_u8_buf(mut bc: ByteCode, m: compiler.BirModule, ty: u32) -> bool {
+    (bc_ty_clone_mask(mut bc, m, ty) & BC_CLONE_U8_BUF) != 0u8
+}
+
+@inline
+priv fn bc_reg_clone_mask(mut bc: ByteCode, m: compiler.BirModule, reg_types: Vec<u32>, r: u32) -> u8 {
+    let ri = r.to_u64()
+    if ri >= reg_types.len() { return bc_unknown_mask(mut bc, m) }
+    bc_ty_clone_mask(mut bc, m, reg_types[ri])
+}
+
+priv fn bc_args_need_u8_clone(mut bc: ByteCode, m: compiler.BirModule, fn_: compiler.BirFunction, bb: u64, ip: u64, regs: Vec<u32>) -> bool {
+    let counted = fn_.counted is Option.Some
+    let n = regs.len()
+    if n <= 8u64 {
+        for i in 0..n {
+            let r = regs[i]
+            let mask = bc_reg_clone_mask(mut bc, m, fn_.reg_types, r)
+            if (mask & (BC_CLONE_U8_BUF | BC_CLONE_CELL | BC_CLONE_TAPE)) == 0u8 { continue }
+            if !counted && (mask & BC_CLONE_TAPE) == 0u8 { continue }
+            let dup_later = for j in (i + 1u64)..n { if regs[j] == r { break true } } else { false }
+            if dup_later || (counted && !eval_can_move_at(fn_, bb, ip, r)) { return true }
+        }
+        return false
+    }
+    let seen = Set.new<u32>()
+    let dead_set: Set<u32> = Set.new<u32>()
+    let dead_ready = false
+    for i in 0..n {
+        let r = regs[i]
+        let mask = bc_reg_clone_mask(mut bc, m, fn_.reg_types, r)
+        if (mask & (BC_CLONE_U8_BUF | BC_CLONE_CELL | BC_CLONE_TAPE)) == 0u8 { continue }
+        if !counted && (mask & BC_CLONE_TAPE) == 0u8 { continue }
+        if !seen.insert(r) { return true }
+        if counted {
+            let Option.Some(ct) = fn_.counted else { return true }
+            let ru = r.to_u64()
+            if ru >= ct.regs.len() || bb >= ct.blocks.len() || ip >= ct.blocks[bb].insts.len() { return true }
+            if ct.regs[ru].borrowed { return true }
+            let inst = ct.blocks[bb].insts[ip]
+            let is_dead = if inst.single_use_dead.len() > 8u64 {
+                if !dead_ready {
+                    let ds: Set<u32> = Set.with_capacity(inst.single_use_dead.len())
+                    for d in inst.single_use_dead { let _ = ds.insert(d) }
+                    dead_set = ds
+                    dead_ready = true
+                }
+                dead_set.contains(r)
+            } else {
+                compiler.has_index(inst.single_use_dead, r)
+            }
+            if !is_dead { return true }
+        }
+    }
+    false
+}
+
+priv fn bc_inst(mut bc: ByteCode, m: compiler.BirModule, fn_: compiler.BirFunction, index: Vec<Option<u32>>, hosts: MetaHostTable, bb: u64, ip: u64, op: compiler.BirOp, own: Option<compiler.OwnershipOp>, nr: u64, ns: u64) -> u64 {
+    match op {
+        compiler.BirOp.Call { dst, callee, .. } if bc_fits(dst, nr) => {
+            if meta_host_lookup(hosts, callee) is Option.Some(_) { return bc_word(BC_META_HOST, 0, 0, 0, 0) }
+            match (try eval_callee(m, index, callee)).ok() {
+                Option.Some(func) => bc_word(BC_CALL, 0, dst, func & 65535u32, func >> 16)
+                Option.None => BC_SLOW
+            }
+        }
+        compiler.BirOp.Const { dst, value } if bc_fits(dst, nr) && bc.imms.len() <= std.u32.MAX.to_u64() => {
+            let (kind, bits): (u64, u64) = match value { compiler.BirLiteral.Unit => (0, 0), compiler.BirLiteral.Bool { value: b } => (1, if b { 1 } else { 0 }), compiler.BirLiteral.Scalar { scalar, bits } => (2, bits & scalar_mask(scalar)) }
+            let k = bc.imms.len(); bc.imms.push(bits)
+            bc_word(BC_CONST, kind, dst, (k & BC_FIELD).to_u32(), (k >> 16).to_u32())
+        }
+        compiler.BirOp.Copy { dst, src } => {
+            let needs_clone = own is Option.Some(compiler.OwnershipOp.CopyReg { src: compiler.BirValueUse.Acquire { .. }, .. })
+                && dst != src
+                && !eval_can_move_at(fn_, bb, ip, src)
+                && bc_reg_clone_mask(mut bc, m, fn_.reg_types, dst) != 0u8
+            if needs_clone { BC_SLOW }
+            else if bc_fits(dst, nr) && bc_fits(src, nr) { bc_word(BC_COPY, 0, dst, src, 0) }
+            else { BC_SLOW }
+        }
+        compiler.BirOp.BlackBox { dst, src } | compiler.BirOp.RtBindBorrow { dst, src, .. } if bc_fits(dst, nr) && bc_fits(src, nr) => bc_word(BC_COPY, 0, dst, src, 0)
+        // One guarded arm, not one per projection count: the checker refuses a guarded or-pattern
+        // falling through to another arm that binds the same variant (W4 known gap, w4-notes.md).
+        compiler.BirOp.LoadPlace { dst, place } | compiler.BirOp.LendPlace { dst, place } if place.projections.len() <= 1 && bc_fits(dst, nr) && bc_fits(place.root, ns) => {
+            if op is compiler.BirOp.LoadPlace && own is Option.Some(compiler.OwnershipOp.Copy { .. }) && bc_reg_clone_mask(mut bc, m, fn_.reg_types, dst) != 0u8 {
+                BC_SLOW
+            } else if place.projections.len() == 0 { bc_word(BC_LOAD, 0, dst, place.root, 0) } else {
+                match place.projections[0] { compiler.BirProj.Field { field_idx, .. } if field_idx <= BC_FIELD => bc_word(BC_LOAD_FIELD, 0, dst, place.root, field_idx.to_u32()), _ => BC_SLOW }
+            }
+        }
+        compiler.BirOp.StorePlace { place, src } if place.projections.len() == 0 && bc_fits(src, nr) && bc_fits(place.root, ns) => {
+            if own is Option.Some(compiler.OwnershipOp.Fill { src: compiler.BirValueUse.Acquire { .. }, .. } | compiler.OwnershipOp.Replace { src: compiler.BirValueUse.Acquire { .. }, .. }) && bc_reg_clone_mask(mut bc, m, fn_.reg_types, src) != 0u8 {
+                BC_SLOW
+            } else { bc_word(BC_STORE, 0, 0, place.root, src) }
+        }
+        compiler.BirOp.DropSlot { slot } if bc_fits(slot, ns) => match own { Option.Some { value: compiler.OwnershipOp.Drop { access: compiler.BirMem.Root { at }, .. } } if at.projections.len() == 0 => bc_word(BC_DROP, 0, 0, slot, 0), Option.Some { value: compiler.OwnershipOp.Drop { .. } } => BC_SLOW, _ => bc_word(BC_DROP, 0, 0, slot, 0) }
+        compiler.BirOp.MakeStruct { dst, fields, .. } | compiler.BirOp.MakeTuple { dst, elems: fields, .. } if bc_fits(dst, nr) => {
+            if op is compiler.BirOp.MakeStruct { struct_hash, .. } && bc_struct_is_union(mut bc, m, struct_hash) {
+                BC_SLOW
+            } else {
+                let ok = !bc_args_need_u8_clone(mut bc, m, fn_, bb, ip, fields)
+                if ok { for r in fields { if !bc_fits(r, nr) { ok = false; break } } }
+                if ok { bc_word(BC_MAKE_STRUCT, 0, dst, 0, 0) } else { BC_SLOW }
+            }
+        }
+        compiler.BirOp.MakeEnum { dst, variant_idx, fields, .. } | compiler.BirOp.ConstructRec { dst, variant_idx, fields, .. } if bc_fits(dst, nr) && variant_idx <= 255 => {
+            let ok = !bc_args_need_u8_clone(mut bc, m, fn_, bb, ip, fields)
+            if ok { for r in fields { if !bc_fits(r, nr) { ok = false; break } } }
+            if ok { bc_word(BC_MAKE_ENUM, variant_idx.to_u64(), dst, 0, 0) } else { BC_SLOW }
+        }
+        compiler.BirOp.ExtractField { dst, base, field_idx, .. } if bc_fits(dst, nr) && bc_fits(base, nr) && field_idx <= BC_FIELD => {
+            let counted = fn_.counted is Option.Some
+            let can_move = eval_can_move_at(fn_, bb, ip, base)
+            let mask = bc_reg_clone_mask(mut bc, m, fn_.reg_types, dst)
+            if counted && !can_move && mask != 0u8 { BC_SLOW }
+            else { bc_word(BC_GET_FIELD, 0, dst, base, field_idx.to_u32()) }
+        }
+        compiler.BirOp.ExtractEnumTag { dst, src, .. } if bc_fits(dst, nr) && bc_fits(src, nr) => bc_word(BC_ENUM_TAG, 0, dst, src, 0)
+        compiler.BirOp.ExtractEnumField { dst, enum_hash, src, variant_idx, field_idx } if bc_fits(dst, nr) && bc_fits(src, nr) && variant_idx <= 255 && field_idx <= BC_FIELD => {
+            let counted = fn_.counted is Option.Some
+            let can_move = eval_can_move_at(fn_, bb, ip, src)
+            let copied = !can_move || eval_enum_variant_is_cell(m, mut bc, enum_hash, variant_idx)
+            let mask = bc_reg_clone_mask(mut bc, m, fn_.reg_types, dst)
+            if counted && copied && mask != 0u8 { BC_SLOW }
+            else { bc_word(BC_ENUM_FIELD, variant_idx.to_u64(), dst, src, field_idx.to_u32()) }
+        }
+        compiler.BirOp.BufLen { dst, source: compiler.BirBufRead.Place { place } } if place.projections.len() == 0 && bc_fits(dst, nr) && bc_fits(place.root, ns) => bc_word(BC_BUFLEN, 0, dst, place.root, 0)
+        compiler.BirOp.BufGet { dst, source: compiler.BirBufRead.Place { place }, index: idx, bounds, .. } if place.projections.len() == 0 && !(bounds is compiler.Bounds.IndexMax) && bc_fits(dst, nr) && bc_fits(place.root, ns) && bc_fits(idx, nr) => {
+            // sub 1: dst may contain owned str; heap_read_fast bails to eval_inst when an element may clone/trim.
+            // Types that may contain owned buf<u8>, boxed recursive-enum cells, or tape detach stay BC_SLOW so eval_buf_get owns them.
+            let mask = bc_reg_clone_mask(mut bc, m, fn_.reg_types, dst)
+            if (mask & (BC_CLONE_U8_BUF | BC_CLONE_CELL | BC_CLONE_TAPE)) != 0u8 { BC_SLOW }
+            else { bc_word(BC_BUFGET, if (mask & BC_CLONE_STR) != 0u8 { 1u64 } else { 0u64 }, dst, place.root, idx) }
+        }
+        // `BufSet` and `MakeFn` already fall through to `BC_SLOW` below.
+        compiler.BirOp.BufPush { place, elem } if place.projections.len() == 0 && bc_fits(place.root, ns) && bc_fits(elem, nr) =>
+            if fn_.counted is Option.Some && !eval_can_move_at(fn_, bb, ip, elem) && (bc_reg_clone_mask(mut bc, m, fn_.reg_types, elem) & (BC_CLONE_U8_BUF | BC_CLONE_CELL | BC_CLONE_TAPE)) != 0u8 { BC_SLOW }
+            // sub 1: slot holds buf<u8>; Prefix growth rounds to native u8 class span. Slice/Array
+            // slots stay on their BirInst so `seq_place_is_u8` never gets a wrong sub.
+            else {
+                let ut = eval_unwrap_view_ty(m, fn_.slots[place.root.to_u64()].ty)
+                if ut.to_u64() < m.types.len() && m.types[ut.to_u64()] is compiler.BirTypeNode.Buf { elem: buf_elem } {
+                    bc_word(BC_BUFPUSH, if seq_ty_is_u8(m, buf_elem) { 1u64 } else { 0u64 }, 0, place.root, elem)
+                } else { BC_SLOW }
+            }
+        compiler.BirOp.BufPop { dst, place, .. } if place.projections.len() == 0 && bc_fits(dst, nr) && bc_fits(place.root, ns) =>
+            if (bc_reg_clone_mask(mut bc, m, fn_.reg_types, dst) & BC_CLONE_TAPE) != 0u8 { BC_SLOW }
+            else { bc_word(BC_BUFPOP, 0, dst, place.root, 0) }
+        compiler.BirOp.StrConst { dst, .. } if bc_fits(dst, nr) => bc_word(BC_STR_CONST, 0, dst, 0, 0)
+        compiler.BirOp.StrLen { dst, src } if bc_fits(dst, nr) && bc_fits(src, nr) => bc_word(BC_STR_LEN, 0, dst, src, 0)
+        compiler.BirOp.StrEq { dst, lhs, rhs } if bc_fits(dst, nr) && bc_fits(lhs, nr) && bc_fits(rhs, nr) => bc_word(BC_STR_EQ, 0, dst, lhs, rhs)
+        compiler.BirOp.StrByte { dst, src, index: idx, .. } if bc_fits(dst, nr) && bc_fits(src, nr) && bc_fits(idx, nr) => bc_word(BC_STR_BYTE, 0, dst, src, idx)
+        compiler.BirOp.PerfCounter { dst, counter } if bc_fits(dst, nr) => bc_word(BC_PERF, bc_perf_tag(counter), dst, 0, 0)
+        compiler.BirOp.Unary { ty, .. } if ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is compiler.BirTypeNode.Simd | compiler.BirTypeNode.Array => BC_SLOW
+        compiler.BirOp.Unary { dst, ty, op: un, src } if bc_fits(dst, nr) && bc_fits(src, nr) => bc_unary(m, un, ty, dst, src)
+        compiler.BirOp.Binary { operand_ty, .. } if operand_ty.to_u64() < m.types.len() && m.types[operand_ty.to_u64()] is compiler.BirTypeNode.Simd => BC_SLOW
+        compiler.BirOp.Binary { dst, operand_ty, op: bin, lhs, rhs } if bc_fits(dst, nr) && bc_fits(lhs, nr) && bc_fits(rhs, nr) => bc_binary(m, bin, operand_ty, dst, lhs, rhs)
+        compiler.BirOp.Cast { dst, src_ty, dst_ty, kind, src } if bc_fits(dst, nr) && bc_fits(src, nr) => bc_cast(m, kind, src_ty, dst_ty, dst, src)
+        compiler.BirOp.Binary { .. } | compiler.BirOp.Const { .. } | compiler.BirOp.Unary { .. } | compiler.BirOp.Cast { .. } | compiler.BirOp.MathUnary { .. } | compiler.BirOp.BlackBox { .. } => BC_SCALAR
+        _ => BC_SLOW
+    }
+}
+
+priv const BC_PERF_HEAP_ALLOCS: u64 = 0
+priv const BC_PERF_NOW_NS: u64 = 1
+priv const BC_PERF_HEAP_BYTES: u64 = 2
+priv const BC_PERF_BUFFER_COPIES: u64 = 3
+priv const BC_PERF_STEPS: u64 = 4
+
+priv fn bc_perf_tag(counter: compiler.PerfCounter) -> u64 {
+    match counter {
+        compiler.PerfCounter.HeapAllocs => BC_PERF_HEAP_ALLOCS
+        compiler.PerfCounter.NowNs => BC_PERF_NOW_NS
+        compiler.PerfCounter.HeapBytes => BC_PERF_HEAP_BYTES
+        compiler.PerfCounter.BufferCopies => BC_PERF_BUFFER_COPIES
+        compiler.PerfCounter.Steps => BC_PERF_STEPS
+    }
+}
+
+/// The integer scalar of type `ty`, when `m` has one there.
+priv fn bc_int(m: compiler.BirModule, ty: u32) -> Option<compiler.BirScalar> {
+    if ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is compiler.BirTypeNode.Scalar { scalar } && !compiler.is_float(scalar) { Option.Some(scalar) } else { Option<compiler.BirScalar>.None }
+}
+
+priv fn bc_unary(m: compiler.BirModule, un: compiler.BirUnaryOp, ty: u32, dst: u32, src: u32) -> u64 {
+    if ty.to_u64() >= m.types.len() { return BC_SCALAR }
+    if un is compiler.BirUnaryOp.BoolNot && m.types[ty.to_u64()] is compiler.BirTypeNode.Bool { return bc_word(BC_NOT, 0, dst, src, 0) }
+    if m.types[ty.to_u64()] is compiler.BirTypeNode.Simd | compiler.BirTypeNode.Array { return BC_SLOW }
+    let Option.Some(s) = bc_int(m, ty) else { return BC_SCALAR }
+    let w = compiler.bit_width(s)
+    match un {
+        compiler.BirUnaryOp.BitNot => bc_word(BC_BITNOT, w, dst, src, 0)
+        compiler.BirUnaryOp.IntNegWrap if compiler.is_signed_int(s) => bc_word(BC_NEG, w, dst, src, 1)
+        compiler.BirUnaryOp.IntNegChecked | compiler.BirUnaryOp.IntNegNoWrap if compiler.is_signed_int(s) => bc_word(BC_NEG, w, dst, src, 0)
+        compiler.BirUnaryOp.TrailingZeros => bc_word(BC_CTZ, w, dst, src, 0)
+        compiler.BirUnaryOp.LeadingZeros => bc_word(BC_CLZ, w, dst, src, 0)
+        compiler.BirUnaryOp.PopCount => bc_word(BC_POPCNT, w, dst, src, 0)
+        compiler.BirUnaryOp.SwapBytes => bc_word(BC_BSWAP, w, dst, src, 0)
+        _ => BC_SCALAR
+    }
+}
+
+/// Integer binary ops packed into one 64-bit word; floats and rotates stay `BC_SCALAR`.
+priv fn bc_binary(m: compiler.BirModule, bin: compiler.BirBinOp, ty: u32, dst: u32, lhs: u32, rhs: u32) -> u64 {
+    let Option.Some(s) = bc_int(m, ty) else { return BC_SCALAR }
+    let signed = compiler.is_signed_int(s)
+    let op: u64 = match bin {
+        compiler.BirBinOp.IntAddWrap => BC_ADD, compiler.BirBinOp.IntSubWrap => BC_SUB, compiler.BirBinOp.IntMulWrap => BC_MUL
+        compiler.BirBinOp.BitAnd => BC_AND, compiler.BirBinOp.BitOr => BC_OR, compiler.BirBinOp.BitXor => BC_XOR
+        compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntAddNoWrap => if signed { BC_SADD } else { BC_UADD }
+        compiler.BirBinOp.IntSubChecked | compiler.BirBinOp.IntSubNoWrap => if signed { BC_SSUB } else { BC_USUB }
+        compiler.BirBinOp.IntMulChecked | compiler.BirBinOp.IntMulNoWrap => BC_MULC
+        compiler.BirBinOp.IntDivChecked | compiler.BirBinOp.IntDivNonZero => BC_DIV
+        compiler.BirBinOp.IntRemChecked | compiler.BirBinOp.IntRemNonZero => BC_REM
+        compiler.BirBinOp.ShlChecked | compiler.BirBinOp.ShlInRange => BC_SHL
+        compiler.BirBinOp.ShrChecked | compiler.BirBinOp.ShrInRange => BC_SHR
+        compiler.BirBinOp.Eq => BC_EQ, compiler.BirBinOp.Ne => BC_NE, compiler.BirBinOp.Lt => BC_LT
+        compiler.BirBinOp.Le => BC_LE, compiler.BirBinOp.Gt => BC_GT, compiler.BirBinOp.Ge => BC_GE
+        _ => BC_SCALAR
+    }
+    if op == BC_SCALAR { BC_SCALAR } else { bc_word(op, compiler.bit_width(s) | (if signed { 128 } else { 0 }), dst, lhs, rhs) }
+}
+
+/// Integer truncation and extension, under `scalar_cast`'s own validity rules; the rest stay `BC_SCALAR`.
+priv fn bc_cast(m: compiler.BirModule, kind: compiler.BirCastKind, src_ty: u32, dst_ty: u32, dst: u32, src: u32) -> u64 {
+    let Option.Some(s) = bc_int(m, src_ty) else { return BC_SCALAR }
+    let Option.Some(d) = bc_int(m, dst_ty) else { return BC_SCALAR }
+    let sw = compiler.bit_width(s); let dw = compiler.bit_width(d)
+    match kind {
+        compiler.BirCastKind.IntTrunc if sw > dw => bc_word(BC_MASK, dw, dst, src, 0)
+        compiler.BirCastKind.IntExtendUnsigned if !compiler.is_signed_int(s) && sw < dw => bc_word(BC_MASK, sw, dst, src, 0)
+        compiler.BirCastKind.IntExtendSigned if compiler.is_signed_int(s) && sw < dw => bc_word(BC_SEXT, sw, dst, src, dw.to_u32())
+        _ => BC_SCALAR
+    }
+}
+
+priv fn bc_term(t: compiler.BirTerminator, nr: u64, nb: u64) -> u64 {
+    match t {
+        compiler.BirTerminator.Jump { target } if bc_fits(target, nb) => bc_word(BC_JUMP, 0, 0, target, 0)
+        compiler.BirTerminator.Branch { cond, then_bb, else_bb, .. } if bc_fits(cond, nr) && bc_fits(then_bb, nb) && bc_fits(else_bb, nb) => bc_word(BC_BRANCH, 0, cond, then_bb, else_bb)
+        compiler.BirTerminator.Return { value, .. } if bc_fits(value, nr) => bc_word(BC_RETURN, 0, 0, value, 0)
+        compiler.BirTerminator.Switch { discr, discr_ty, .. } if bc_fits(discr, nr) && !compiler.is_float(discr_ty) => {
+            let sub = compiler.bit_width(discr_ty) | (if compiler.is_signed_int(discr_ty) { 128 } else { 0 })
+            bc_word(BC_SWITCH, sub, discr, 0, 0)
+        }
+        _ => BC_TERM
+    }
+}

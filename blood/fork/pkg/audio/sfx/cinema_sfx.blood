@@ -1,0 +1,566 @@
+/// Reusable procedural production cues on `Track`: a floor, a breath before each hit, a hit
+/// with weight, and a tick with pitch.
+///
+/// - `add_studio_bed`: a warm, very quiet sub-drone with slowly breathing harmonics and filtered
+///   air, exactly periodic over the loop length, so a looping track has no dead silence or seam.
+/// - `add_anticipation_riser`: a swept band-passed air swell and sub-rise that crescendos into a
+///   hit and is silent from the hit on.
+/// - `add_cinema_impact`: a soft-clipped sine sub-drop under synthesized felt/wood body and crisp
+///   metal edge transients (pure synthesis, zero external assets).
+/// - `add_cinema_impact_with`: the same sub-drop layered under optional caller-supplied stereo
+///   `audio.Buffer` transient clips, each gated around its loudest transient so pre-roll and
+///   release clicks never sound.
+/// - `add_harmonic_tick`: a damped glass-and-wood ping at a musical pitch (`harmonic_tick_hz`).
+///
+/// Times are seconds. Every level is calibrated in dBFS: the bed's is its RMS; the others' are
+/// their own peak.
+namespace audio.sfx
+
+/// D5, A5 and D6: the root, fifth and octave `add_harmonic_tick` rings best on.
+pub const HARMONIC_D5: f64 = 587.33
+pub const HARMONIC_A5: f64 = 880.0
+pub const HARMONIC_D6: f64 = 1174.66
+
+/// D major pentatonic from D5 (D E F# A B), in Hz.
+priv const HARMONIC_PENTA: [f64; 5] = [587.33, 659.25, 739.99, 880.0, 987.77]
+
+/// Step `step` of the D major pentatonic ladder from D5, an octave up every five steps and capped
+/// at D7: any run of `add_harmonic_tick`s walking it is in tune with itself.
+pub fn harmonic_tick_hz(step: u64) -> f64 {
+    let octave = if step >= 10 { 4.0 } else if step >= 5 { 2.0 } else { 1.0 }
+    HARMONIC_PENTA[step % 5] * octave
+}
+
+/// The track frame nearest `t_s` (`0` for a negative or non-finite time).
+priv fn cinema_frame(sr: f64, t_s: f64) -> u64 {
+    if t_s > 0.0 && std.f64.is_finite(t_s) { (t_s * sr + 0.5).to_u64() } else { 0 }
+}
+
+priv fn cinema_tanh(x: f64) -> f64 {
+    let e = std.f64.exp(2.0 * audio.clamp_f64(x, -20.0, 20.0))
+    (e - 1.0) / (e + 1.0)
+}
+
+priv fn cinema_peak(samples: [f32]) -> f64 {
+    let pk: f64 = 0.0
+    for i in 0..samples.len() {
+        let v = samples[i].to_f64().abs()
+        if v > pk { pk = v }
+    }
+    pk
+}
+
+/// Mixes the scratch render `src` into `tr` with `src` frame `src_hit` on track frame `hit`,
+/// scaled so the render's own peak sits at `level_db` dBFS. Frames outside `tr` are dropped.
+priv fn cinema_mix_at(mut tr: Track, src: Track, src_hit: u64, hit: u64, level_db: f32) {
+    let pk = cinema_peak(src.samples.view_of())
+    if !(pk > 1.0e-9) { return }
+    let level = sfx_db_gain(level_db)
+    if !(level > 0.0) { return }
+    let g = level / pk
+    let total = tr.frames()
+    if total == 0 { return }
+    let n = src.frames()
+    // Frames whose destination would precede frame 0 are skipped, then offsets are formed
+    // without adding to `hit`, so a huge hit timestamp cannot overflow.
+    let skip: u64 = if hit >= src_hit { 0 } else { src_hit - hit }
+    let dest_base: u64 = if hit >= src_hit { hit - src_hit } else { 0 }
+    if dest_base >= total || skip >= n { return }
+    for i in skip..n {
+        let fi = dest_base + (i - skip)
+        if fi >= total { break }
+        sfx_mix(mut tr, fi, src.samples[i * 2].to_f64() * g, src.samples[i * 2 + 1].to_f64() * g)
+    }
+}
+
+// ── Studio bed ─────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+priv enum BreathCycle {
+    Slow
+    Fast
+}
+
+/// One overtone of the bed: ratio to the root, amplitude, modulation depth, which breath cycle it
+/// follows, and its beating partner's offset in whole cycles per loop (negative starts out of
+/// phase so the pair is thinnest at the seam).
+@derive(Copy)
+priv struct BedPartial {
+    priv ratio: f64
+    priv amp: f64
+    priv depth: f64
+    priv cycle: BreathCycle
+    priv beat: i64
+}
+
+/// The root's own harmonic series (octave, twelfth, double octave, faint major third above it).
+priv const BED_PARTIALS: [BedPartial; 5] = [
+    BedPartial { ratio: 1.0, amp: 1.0, depth: 0.12, cycle: BreathCycle.Slow, beat: 1 }
+    BedPartial { ratio: 2.0, amp: 0.4, depth: 0.6, cycle: BreathCycle.Fast, beat: -2 }
+    BedPartial { ratio: 3.0, amp: 0.2, depth: 0.75, cycle: BreathCycle.Slow, beat: 3 }
+    BedPartial { ratio: 4.0, amp: 0.1, depth: 0.85, cycle: BreathCycle.Fast, beat: -1 }
+    BedPartial { ratio: 5.0, amp: 0.05, depth: 0.9, cycle: BreathCycle.Slow, beat: 2 }
+]
+
+/// Level of the bed's filtered air against its drone (RMS ratio).
+priv const BED_AIR_MIX: f64 = 0.2
+
+/// Fixed seed for the periodic studio-bed air layer so it stays independent of `tr.rng`.
+priv const BED_AIR_SEED: u64 = 0xC1AE_5EED_0B5E_55EDu64
+
+/// Warms the air band-pass over the loop's last quarter second from `start_state`, so the
+/// periodic air carries its filter history across the loop seam.
+priv fn bed_air_warm(sr: f64, warm: u64, wb: f64, start_i: u64, start_state: u64) -> (Biquad, Biquad) {
+    let bl = biquad_bandpass(sr, 200.0, 0.7)
+    let br = biquad_bandpass(sr, 200.0, 0.7)
+    let state = start_state
+    for j in 0..warm {
+        let i = start_i + j
+        let (next_l, u_l) = xorshift64_unit(state)
+        let (next_r, u_r) = xorshift64_unit(next_l)
+        state = next_r
+        if j == 0 || (i & 31) == 0 {
+            let fi = i - (i & 31)
+            let fc = 170.0 + 260.0 * (0.5 - 0.5 * std.f64.cos(wb * fi.to_f64()))
+            bl.set_bandpass(sr, fc, 0.7)
+            br.set_bandpass(sr, fc, 0.7)
+        }
+        let _ = bl.step(u_l * 2.0 - 1.0)
+        let _ = br.step(u_r * 2.0 - 1.0)
+    }
+    (bl, br)
+}
+
+/// Stepped oscillators for one studio-bed partial: main sine, beating left/right sines and the
+/// breath cosine, all refreshed directly from `std.f64.sin`/`cos` every `VELVET_REFRESH` samples.
+@derive(Copy)
+priv struct BedOsc { priv main: Phasor, priv l: Phasor, priv r: Phasor, priv breath: Phasor }
+
+/// Fresh studio-bed partial oscillators at sample index `i`.
+priv fn bed_osc(cyc: f64, cyc_l: f64, cyc_r: f64, breath_n: f64, nf: f64, i: u64) -> BedOsc {
+    let x = i.to_f64()
+    BedOsc {
+        main: phasor_new(cyc / nf, 1.0, x)
+        l: phasor_new(cyc_l / nf, 1.0, x)
+        r: phasor_new(cyc_r / nf, 1.0, x)
+        breath: phasor_new(breath_n / nf, 1.0, x)
+    }
+}
+
+/// Advances every oscillator of one studio-bed partial by one sample.
+priv fn BedOsc.step(mut o: BedOsc) {
+    o.main = phasor_step(o.main)
+    o.l = phasor_step(o.l)
+    o.r = phasor_step(o.r)
+    o.breath = phasor_step(o.breath)
+}
+
+/// Lays a studio floor under the whole track: a soft sub-drone on `root_hz` (e.g. `55.0`, clamped
+/// to `24..220`) with breathing upper harmonics and filtered air, calibrated to `level_db` dBFS
+/// RMS (e.g. `-38.0`).
+///
+/// The bed is exactly periodic over `dur_s`: every overtone and breath completes a whole number of
+/// cycles and the air repeats sample-for-sample with warmed filter state across the loop seam.
+pub fn Track.add_studio_bed(mut tr: Track, dur_s: f64, root_hz: f64, level_db: f32) {
+    let frames = tr.frames()
+    let sr = tr.sample_rate.to_f64()
+    if frames == 0 || !(dur_s > 0.0) || !std.f64.is_finite(dur_s) { return }
+    let level = sfx_db_gain(level_db)
+    if !(level > 0.0) { return }
+    let raw_n = sfx_sec_frames(sr, dur_s)
+    // One bed period never needs more frames than the track itself; capping here keeps the
+    // buffer and every loop bounded for huge durations.
+    let n = std.num.min(raw_n, frames)
+    if n < 64 { return }
+    let dur_loop = if raw_n > frames { frames.to_f64() / sr } else { dur_s }
+    let nf = n.to_f64()
+    let root = audio.clamp_f64(root_hz, 24.0, 220.0)
+    let slow_n = std.num.max(std.f64.round(dur_loop / 7.0), 1.0)
+    let fast_n = slow_n + 1.0
+
+    // 1. Drone: sine pairs a few cycles per loop apart so each overtone beats independently.
+    let bed: Vec<f64> = Vec.filled(n * 2, 0.0)
+    for k in 0..5u64 {
+        let p = BED_PARTIALS[k]
+        let cyc = std.num.max(std.f64.round(p.ratio * root * dur_loop), 2.0)
+        let off = p.beat.to_f64().abs()
+        let sign: f64 = if p.beat < 0 { -0.5 } else { 0.5 }
+        let cyc_l = cyc + off
+        let cyc_r = if k == 0 || cyc - off < 1.0 { cyc + off } else { cyc - off }
+        let breath_n = match p.cycle { BreathCycle.Slow => slow_n, BreathCycle.Fast => fast_n }
+        let osc = bed_osc(cyc, cyc_l, cyc_r, breath_n, nf, 0)
+        for i in 0..n {
+            let refresh = i > 0u64 && i % VELVET_REFRESH == 0u64
+            if refresh {
+                osc = bed_osc(cyc, cyc_l, cyc_r, breath_n, nf, i)
+            } else if i > 0u64 {
+                osc.step()
+            }
+            let breath = match p.cycle {
+                BreathCycle.Slow => 0.5 - 0.5 * osc.breath.c
+                BreathCycle.Fast => 0.5 + 0.5 * osc.breath.c
+            }
+            let g = p.amp * (1.0 - p.depth + p.depth * breath)
+            let main = osc.main.s
+            bed[i * 2] = bed[i * 2] + g * (main + sign * osc.l.s)
+            bed[i * 2 + 1] = bed[i * 2 + 1] + g * (main + sign * osc.r.s)
+        }
+    }
+    let drone_sq: f64 = 0.0
+    for i in 0..(n * 2) { drone_sq = drone_sq + bed[i] * bed[i] }
+    let drone_rms = std.f64.sqrt(drone_sq / (n * 2).to_f64())
+
+    // 2. Air: periodic noise streamed straight from the RNG through a warmed swept bandpass.
+    let warm = std.num.min(n, (0.25 * sr).to_u64())
+    let tail = n - warm
+    let skip = BED_AIR_SEED
+    for _ in 0..(tail * 2) {
+        let (next, _) = xorshift64_unit(skip)
+        skip = next
+    }
+    let warm_seed = skip
+    let wb = std.f64.TAU * slow_n / nf
+    let (bl, br) = bed_air_warm(sr, warm, wb, tail, warm_seed)
+    let air: Vec<f64> = Vec.with_capacity(n * 2)
+    let state = BED_AIR_SEED
+    let air_sq: f64 = 0.0
+    for i in 0..n {
+        let (next_l, u_l) = xorshift64_unit(state)
+        let (next_r, u_r) = xorshift64_unit(next_l)
+        state = next_r
+        if (i & 31) == 0 {
+            let fc = 170.0 + 260.0 * (0.5 - 0.5 * std.f64.cos(wb * i.to_f64()))
+            bl.set_bandpass(sr, fc, 0.7)
+            br.set_bandpass(sr, fc, 0.7)
+        }
+        let l = bl.step(u_l * 2.0 - 1.0)
+        let r = br.step(u_r * 2.0 - 1.0)
+        air.push(l)
+        air.push(r)
+        air_sq = air_sq + l * l + r * r
+    }
+    let air_rms = std.f64.sqrt(air_sq / (n * 2).to_f64())
+    let air_g = if air_rms > 1.0e-12 { BED_AIR_MIX * drone_rms / air_rms } else { 0.0 }
+
+    // 3. Calibrate the sum to `level_db` RMS and tile it across the track.
+    let sum_sq: f64 = 0.0
+    for i in 0..n {
+        let vl = bed[i * 2] + air[i * 2] * air_g
+        let vr = bed[i * 2 + 1] + air[i * 2 + 1] * air_g
+        bed[i * 2] = vl
+        bed[i * 2 + 1] = vr
+        sum_sq = sum_sq + vl * vl + vr * vr
+    }
+    let rms = std.f64.sqrt(sum_sq / (n * 2).to_f64())
+    if !(rms > 1.0e-12) { return }
+    let g = level / rms
+    let bi: u64 = 0
+    for fi in 0..frames {
+        sfx_mix(mut tr, fi, bed[bi * 2] * g, bed[bi * 2 + 1] * g)
+        bi += 1
+        if bi == n { bi = 0 }
+    }
+}
+
+// ── Anticipation riser ─────────────────────────────────────────────────────────────────────────
+
+priv const RISER_LEAD_MIN_S: f64 = 0.06
+priv const RISER_LEAD_MAX_S: f64 = 2.0
+priv const RISER_RELEASE_MS: f64 = 3.5
+
+/// Exponential chirp sub-rise: the carrier steps by `d[0]`, each `d[k]` steps by `d[k+1]`, and
+/// the top level closes with the fixed per-sample rotation `exp(i w (r-1)^4)`. Every level is
+/// rebuilt directly from `std.f64.sin`/`cos` at init and on the stride from `riser_sub_refresh`.
+@derive(Copy)
+priv struct RiserSub { priv p: Phasor, priv d: [Phasor; 4] }
+
+/// Fresh riser sub-rise tower at carrier `phase` with per-sample angle `w` and growth ratio `r`.
+priv fn riser_sub_state(phase: f64, w: f64, ratio: f64) -> RiserSub {
+    let a1 = w * ratio
+    let a2 = a1 * ratio
+    let a3 = a2 * ratio
+    let a4 = a3 * ratio
+    let s0 = std.f64.sin(w)
+    let c0 = std.f64.cos(w)
+    let s1 = std.f64.sin(a1)
+    let c1 = std.f64.cos(a1)
+    let s2 = std.f64.sin(a2)
+    let c2 = std.f64.cos(a2)
+    let s3 = std.f64.sin(a3)
+    let c3 = std.f64.cos(a3)
+    let s4 = std.f64.sin(a4)
+    let c4 = std.f64.cos(a4)
+    let ps = std.f64.sin(phase)
+    let pc = std.f64.cos(phase)
+    RiserSub {
+        p: Phasor { s: ps, c: pc, ds: s0, dc: c0 }
+        d: [
+            Phasor { s: s0, c: c0, ds: s1, dc: c1 }
+            Phasor { s: s1, c: c1, ds: s2, dc: c2 }
+            Phasor { s: s2, c: c2, ds: s3, dc: c3 }
+            Phasor { s: s3, c: c3, ds: s4, dc: c4 }
+        ]
+    }
+}
+
+/// Power-of-two refresh stride for the 4th-difference chirp tower so truncation error stays below
+/// `1e-7` across 8..=96 kHz and `0.06..=2.0 s` leads; returns `0` for direct `std.f64.sin`.
+priv fn riser_sub_refresh(sr: f64, len: u64) -> u64 {
+    if sr < 22050.0 || len < 1024u64 { return 0u64 }
+    if len >= 49152u64 { return VELVET_REFRESH }
+    if len >= 12288u64 { return 1024u64 }
+    if len >= 3072u64 { return 256u64 }
+    128u64
+}
+
+/// Advances the sub-rise carrier and tower one sample, returning the new carrier sine.
+priv fn RiserSub.sample(mut st: RiserSub) -> f64 {
+    st.p = phasor_step(st.p)
+    let out = st.p.s
+    for k in 0..4u64 { st.d[k] = phasor_step(st.d[k]) }
+    for k in 0..3u64 {
+        st.d[k].ds = st.d[k + 1u64].s
+        st.d[k].dc = st.d[k + 1u64].c
+    }
+    st.p.ds = st.d[0].s
+    st.p.dc = st.d[0].c
+    out
+}
+
+/// A breath in before a hit: band-passed air sweeping exponentially from `380 Hz` to `7.2 kHz`
+/// over a quiet `36 -> 72 Hz` sub-rise, swelling exponentially for `lead_s` (voiced for
+/// `0.18..0.36 s`) and peaking at `level_db` dBFS a few milliseconds before `hit_s`. Releases in
+/// `3.5 ms` and is silent from `hit_s` on. A lead reaching before time 0 is shortened to fit.
+pub fn Track.add_anticipation_riser(mut tr: Track, hit_s: f64, lead_s: f64, level_db: f32) {
+    let sr = tr.sample_rate.to_f64()
+    if !(hit_s > 0.0) || !std.f64.is_finite(hit_s) { return }
+    let lead = std.num.min(audio.clamp_f64(lead_s, RISER_LEAD_MIN_S, RISER_LEAD_MAX_S), hit_s)
+    let hit = cinema_frame(sr, hit_s)
+    let want = std.num.min((lead * sr + 0.5).to_u64(), hit)
+    if want < 64 { return }
+    let tmp = Track.new((want.to_f64() / sr * 1_000_000_000.0 + 0.5).to_u64(), tr.sample_rate)
+    let len = std.num.min(want, tmp.frames())
+    if len < 64 { return }
+    let inv_len = 1.0 / len.to_f64()
+    let rel = RISER_RELEASE_MS * 0.001 * sr
+    let swell_norm = 1.0 / (std.f64.exp(4.6) - 1.0)
+    let bl = biquad_bandpass(sr, 380.0, 1.4)
+    let br = biquad_bandpass(sr, 380.0, 1.4)
+    let al = biquad_bandpass(sr, 836.0, 0.9)
+    let ar = biquad_bandpass(sr, 836.0, 0.9)
+    let w0 = std.f64.TAU * 36.0 / sr
+    let oct_rate = std.f64.pow(2.0, inv_len)
+    let tower_ratio = oct_rate - 1.0
+    let swell_rate = std.f64.exp(4.6 * inv_len)
+    let fc_base = 7200.0 / 380.0
+    let fc_rate = std.f64.pow(fc_base, 16.0 * inv_len)
+    let phase: f64 = 0.0
+    let freq: f64 = 1.0
+    let swell_e: f64 = 1.0
+    let fc_factor: f64 = 1.0
+    let tail_ramp = velvet_ramp(-1.0 / rel)
+    let sub_ref = riser_sub_refresh(sr, len)
+    let sub = riser_sub_state(phase, w0 * freq, tower_ratio)
+    for i in 0..len {
+        let u = i.to_f64() * inv_len
+        let refresh = i > 0u64 && i % VELVET_REFRESH == 0u64
+        if refresh {
+            freq = std.f64.pow(2.0, u)
+            swell_e = std.f64.exp(4.6 * u)
+            fc_factor = std.f64.pow(fc_base, u)
+        }
+        if sub_ref > 0u64 && i > 0u64 && (i & (sub_ref - 1u64)) == 0u64 {
+            sub = riser_sub_state(phase, w0 * freq, tower_ratio)
+        }
+        if (i & 15) == 0 {
+            let fc = 380.0 * fc_factor
+            bl.set_bandpass(sr, fc, 1.4)
+            br.set_bandpass(sr, fc, 1.4)
+            let afc = audio.clamp_f64(fc * 2.2, 200.0, sr * 0.44)
+            al.set_bandpass(sr, afc, 0.9)
+            ar.set_bandpass(sr, afc, 0.9)
+            fc_factor = fc_factor * fc_rate
+        }
+        let nl = sfx_next_bipolar(mut tmp)
+        let nr = nl * 0.6 + sfx_next_bipolar(mut tmp) * 0.8
+        let air_l = bl.step(nl) + al.step(nl) * 0.35
+        let air_r = br.step(nr) + ar.step(nr) * 0.35
+        let next_phase = phase + w0 * freq
+        let sub_s = (if sub_ref > 0u64 { sub.sample() } else { std.f64.sin(next_phase) }) * 0.22
+        let swell = (swell_e - 1.0) * swell_norm
+        let env = swell * tail_ramp.next((len - i).to_f64() / rel, i == 0u64 || refresh)
+        sfx_mix(mut tmp, i, (air_l + sub_s) * env, (air_r + sub_s) * env)
+        phase = next_phase
+        freq = freq * oct_rate
+        swell_e = swell_e * swell_rate
+    }
+    cinema_mix_at(mut tr, tmp, len, hit, level_db)
+}
+
+// ── Cinema impact ──────────────────────────────────────────────────────────────────────────────
+
+priv const IMPACT_SUB_HI_HZ: f64 = 92.0
+priv const IMPACT_SUB_LO_HZ: f64 = 36.0
+priv const IMPACT_SUB_MS: f64 = 135.0
+
+/// First frame of interleaved stereo `samples` at half its peak or more, and that peak.
+priv fn cinema_transient(samples: [f32]) -> (u64, f64) {
+    let pk = cinema_peak(samples)
+    if !(pk > 0.0) { return (0, 0.0) }
+    for i in 0..samples.len() {
+        if samples[i].to_f64().abs() >= pk * 0.5 { return (i / 2, pk) }
+    }
+    (0, pk)
+}
+
+/// Mixes the phase-continuous soft-clipped sine sub-drop (`92 -> 36 Hz * pitch` in `135 ms`)
+/// into `tmp` starting at frame `pre`.
+priv fn cinema_render_sub_drop(mut tmp: Track, pre: u64, pitch: f64) {
+    let sr = tmp.sample_rate.to_f64()
+    let len = sfx_span(tmp, pre, sfx_ms_frames(sr, IMPACT_SUB_MS))
+    if len == 0 { return }
+    let fade = 0.025 * sr
+    let drive: f64 = 1.6
+    let clip_norm = 1.0 / cinema_tanh(drive)
+    let phase: f64 = 0.0
+    for i in 0..len {
+        let t = i.to_f64() / sr
+        let f = (IMPACT_SUB_LO_HZ + (IMPACT_SUB_HI_HZ - IMPACT_SUB_LO_HZ) * std.f64.exp(-t / 0.028)) * pitch
+        let env = sfx_ramp(t / 0.002) * std.f64.exp(-t / 0.06) * sfx_ramp((len - i).to_f64() / fade)
+        let s = cinema_tanh(drive * std.f64.sin(phase) * env) * clip_norm
+        phase = phase + std.f64.TAU * f / sr
+        sfx_mix(mut tmp, pre + i, s, s)
+    }
+}
+
+/// Mixes one transient of interleaved stereo `samples` into `tr`, centred, with its loudest
+/// transient aligned on frame `hit` and its peak scaled to `gain`, played `pitch` times faster.
+/// Only `[ -lead_ms, hold_ms + decay_ms ]` in source time sounds, stripping pre-roll and release.
+priv fn cinema_place_shaped(
+    mut tr: Track,
+    samples: [f32],
+    clip_sr: u32,
+    hit: u64,
+    gain: f64,
+    pitch: f64,
+    lead_ms: f64,
+    hold_ms: f64,
+    decay_ms: f64,
+) {
+    let src_frames = samples.len() / 2
+    let (tf, pk) = cinema_transient(samples)
+    if src_frames < 2 || !(pk > 0.0) || !(pitch > 0.01) { return }
+    let dst_sr = tr.sample_rate.to_f64()
+    let src_sr = if clip_sr == 0u32 { dst_sr } else { clip_sr.to_f64() }
+    let step = pitch * src_sr / dst_sr
+    let ms_per_out = pitch * 1000.0 / dst_sr
+    let total = tr.frames()
+    let g = gain / pk
+    if !std.f64.is_finite(g) || total == 0 { return }
+    // Walk destination frames directly (bounded by the track) instead of a frame span derived
+    // from `ms_per_out`, which can be huge at very high sample rates.
+    let hit_f = hit.to_f64()
+    let fi_lo: u64 = 0
+    let fi_hi: u64 = total
+    let tail_ms = hold_ms + decay_ms
+    if ms_per_out > 0.0 && std.f64.is_finite(ms_per_out) && std.f64.is_finite(lead_ms) && std.f64.is_finite(tail_ms)
+        && hit <= 281474976710656u64 && total <= 281474976710656u64 {
+        let q_lo = lead_ms / ms_per_out
+        let q_hi = tail_ms / ms_per_out
+        if q_lo >= -281474976710656.0 && q_lo <= 281474976710656.0 && q_hi >= -281474976710656.0 && q_hi <= 281474976710656.0 {
+            let lo_f = std.f64.floor(hit_f - q_lo) - 4.0
+            let hi_f = std.f64.ceil(hit_f + q_hi) + 4.0
+            let total_f = total.to_f64()
+            if lo_f >= total_f || hi_f <= 0.0 {
+                fi_hi = 0
+            } else {
+                if lo_f > 0.0 { fi_lo = lo_f.to_u64() }
+                if hi_f < total_f { fi_hi = hi_f.to_u64() }
+                if fi_lo > fi_hi { fi_lo = fi_hi }
+            }
+        }
+    }
+    let src_frames_f = src_frames.to_f64()
+    for fi in fi_lo..fi_hi {
+        let rel_out = fi.to_f64() - hit_f
+        let ts = rel_out * ms_per_out
+        if ts < -lead_ms || ts > hold_ms + decay_ms { continue }
+        let sp = tf.to_f64() + rel_out * step
+        if !(sp >= 0.0) { continue }
+        if !(sp < src_frames_f) { break }
+        let i0 = sp.to_u64()
+        if i0 >= src_frames { break }
+        let i1 = if i0 + 1 < src_frames { i0 + 1 } else { i0 }
+        let fr = sp - i0.to_f64()
+        let w = if ts < 0.0 {
+            sfx_ramp(1.0 + ts / lead_ms)
+        } else {
+            sfx_ramp((hold_ms + decay_ms - ts) / decay_ms)
+        }
+        let l = samples[i0 * 2].to_f64() * (1.0 - fr) + samples[i1 * 2].to_f64() * fr
+        let r = samples[i0 * 2 + 1].to_f64() * (1.0 - fr) + samples[i1 * 2 + 1].to_f64() * fr
+        sfx_mix(mut tr, fi, l * g * w, r * g * w)
+    }
+}
+
+// ── Harmonic tick ──────────────────────────────────────────────────────────────────────────────
+
+/// Pure procedural cinema impact on `hit_s` peaking at `level_db` dBFS: a `92 -> 36 Hz` soft-clipped
+/// sine sub-drop under synthesized felt/wood body and crisp metal edge transients.
+/// `pitch` (clamped to `0.5..2.0`) tunes all three layers; exact silence returns within `140 ms`.
+pub fn Track.add_cinema_impact(mut tr: Track, hit_s: f64, pitch: f64, level_db: f32) {
+    let sr = tr.sample_rate.to_f64()
+    let p = audio.clamp_f64(pitch, 0.5, 2.0)
+    let pre = (0.02 * sr + 0.5).to_u64()
+    let pre_ns = audio.frame_to_ns(pre, tr.sample_rate)
+    let tmp = Track.new(420_000_000, tr.sample_rate)
+    cinema_render_sub_drop(mut tmp, pre, p)
+    tmp.strike(pre_ns, ModalMaterial.Felt, 165.0 * p, 68.0, 0.55, 0.0, 0.95)
+    tmp.strike(pre_ns, ModalMaterial.Wood, 280.0 * p, 48.0, 0.78, 0.0, 0.65)
+    tmp.strike(pre_ns, ModalMaterial.Metal, 2100.0 * p, 18.0, 0.92, 0.0, 0.38)
+    cinema_mix_at(mut tr, tmp, pre, cinema_frame(sr, hit_s), level_db)
+}
+
+/// Cinema impact on `hit_s` layering caller-supplied stereo `body` (gated to `1.5 ms` lead,
+/// `38 ms` hold, `52 ms` decay) and `edge` (`0.5 ms` lead, `7 ms` hold, `18 ms` decay) transients
+/// over the `92 -> 36 Hz` sub-drop, peaking at `level_db` dBFS. Either slice may be empty
+/// (e.g. `let empty: [f32; 0] = []`) to omit that layer.
+pub fn Track.add_cinema_impact_with(
+    mut tr: Track,
+    body: [f32],
+    body_sr: u32,
+    edge: [f32],
+    edge_sr: u32,
+    hit_s: f64,
+    pitch: f64,
+    level_db: f32,
+) {
+    let sr = tr.sample_rate.to_f64()
+    let p = audio.clamp_f64(pitch, 0.5, 2.0)
+    let pre = (0.02 * sr + 0.5).to_u64()
+    let tmp = Track.new(420_000_000, tr.sample_rate)
+    cinema_render_sub_drop(mut tmp, pre, p)
+    cinema_place_shaped(mut tmp, body, body_sr, pre, 0.85, p, 1.5, 38.0, 52.0)
+    cinema_place_shaped(mut tmp, edge, edge_sr, pre, 0.32, p * 1.12, 0.5, 7.0, 18.0)
+    cinema_mix_at(mut tr, tmp, pre, cinema_frame(sr, hit_s), level_db)
+}
+
+/// A small musical ping on `hit_s`: a damped glass resonance on `freq_hz` (e.g. `HARMONIC_D5`,
+/// `harmonic_tick_hz(step)`) over a short wooden knock an octave below and a pure fundamental
+/// that carries the pitch, at `pan` (`-1..1`), peaking at `level_db` dBFS and gone within `300 ms`.
+pub fn Track.add_harmonic_tick(mut tr: Track, hit_s: f64, freq_hz: f64, pan: f32, level_db: f32) {
+    let sr = tr.sample_rate.to_f64()
+    let f = audio.clamp_f64(freq_hz, 110.0, 4186.0)
+    let tmp = Track.new(300_000_000, tr.sample_rate)
+    tmp.strike(0, ModalMaterial.Glass, f, 240.0, 0.4, pan, 0.6)
+    tmp.strike(0, ModalMaterial.Wood, f * 0.5, 60.0, 0.5, pan, 0.4)
+    let (gl, gr) = sfx_pan(pan)
+    let len = std.num.min((0.22 * sr).to_u64(), tmp.frames())
+    for i in 0..len {
+        let t = i.to_f64() / sr
+        let env = sfx_ramp(t / 0.001) * std.f64.exp(-t / 0.018) * sfx_ramp((len - i).to_f64() / (0.03 * sr))
+        let s = std.f64.sin(std.f64.TAU * f * t) * env * 0.7
+        sfx_mix(mut tmp, i, s * gl, s * gr)
+    }
+    cinema_mix_at(mut tr, tmp, 0, cinema_frame(sr, hit_s), level_db)
+}

@@ -1,0 +1,364 @@
+namespace bsqlite
+
+@budget(max_heap_allocs: 0)
+priv fn lex_spelling_inline_zero_alloc(q_plain: [u8], t_plain: Token, n_plain: [u8], tn_plain: Token) -> (str, str) {
+    let r1: str = span_text(q_plain, t_plain)
+    let r2: str = numeric_spelling(n_plain, tn_plain)
+    (move r1, move r2)
+}
+
+// ---- one statement scan, slot numbering and prepared column names ----
+
+priv fn lx_slots_match(a: SlotPlan, b: SlotPlan) -> bool {
+    if a.count != b.count || a.uses.len() != b.uses.len() { return false }
+    for i in 0..a.uses.len() {
+        if a.uses[i].at != b.uses[i].at { return false }
+        if a.uses[i].end != b.uses[i].end { return false }
+        if a.uses[i].slot != b.uses[i].slot { return false }
+    }
+    true
+}
+
+priv fn lx_sink(src: str) -> TokenSink fails { Error } {
+    let b: [u8] = src
+    let out = TokenSink.new(b, true)
+    let _ = scan_extent(b, lex_at(b, 0), mut out)?
+    out
+}
+
+priv fn lx_scan_err(src: str) -> Option<Error> {
+    match (try lx_sink(src)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn lx_slots_err(text: str) -> Option<Error> {
+    match (try number_slots(text)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn lx_tok_slots_err(text: str) -> Option<Error> {
+    let toks = match (try tokenize(text)) {
+        .Ok(t) => move t,
+        .Err(e) => return .Some(e),
+    }
+    match (try slots_from_tokens(text, toks.view_of())) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+/// Collecting tokens leaves the extent unchanged and yields exactly what
+/// tokenize and number_slots see in the statement.
+priv fn lx_check_scan(src: str) fails { Error } {
+    let b: [u8] = src
+    let out = TokenSink.new(b, true)
+    let got = scan_extent(b, lex_at(b, 0), mut out)?
+    let want = sql_extent(b, 0)?
+    assert got.end == want.end && got.returning == want.returning
+    assert got.conflict == want.conflict && got.main_verb == want.main_verb
+    let slice = src[0..got.end]
+    let toks = tokenize(slice)?
+    assert out.keep && out.toks.len() == toks.len()
+    for i in 0..toks.len() { assert out.toks[i] == toks[i] }
+    assert lx_slots_match(slots_from_tokens(slice, out.toks.view_of())?, number_slots(slice)?)
+}
+
+test "statement scan tokens match tokenize and number_slots across SQL forms" {
+    let nul: str = std.text.from_utf8_slice(b"SELECT 1\0 + ?") ?? ""
+    let nul_after: str = std.text.from_utf8_slice(b"SELECT ?\0") ?? ""
+    let cases: Vec<str> = [
+        "",
+        "   \t\r\n",
+        "-- comment only",
+        "/* block comment */",
+        ";",
+        "  ; SELECT 1",
+        "CREATE",
+        "CREATE;",
+        "SELECT 1",
+        "SELECT ?1, ?2, ?, ?32766 FROM t WHERE a=?1 AND b=?2 -- ?9",
+        "SELECT '?' || '''', '', \"a\"\"?\", [a?b], `x``??`, x'3f', X'3f3f' /* ? */ FROM t",
+        "SELECT 1;",
+        "SELECT 1; -- trailing comment\n",
+        "SELECT 1; /* block */",
+        "SELECT a FROM t WHERE a=?; SELECT 2",
+        "WITH c AS (SELECT ?) SELECT * FROM c",
+        "INSERT INTO t VALUES(?) ON CONFLICT(a) DO UPDATE SET b=? RETURNING a;",
+        "INSERT INTO t VALUES(?) ON CONFLICT DO NOTHING",
+        "INSERT INTO t VALUES(?) ON CONFLICT (a, b) DO NOTHING RETURNING *",
+        "SELECT * FROM a JOIN b ON a.id = b.id",
+        "SELECT 1 ON ON CONFLICT DO UPDATE",
+        "SELECT 1 ON CONFLICT ON CONFLICT DO NOTHING",
+        "SELECT 1 ON CONFLICT RETURNING 2",
+        "SELECT 1 ON CONFLICT;",
+        "SELECT (ON CONFLICT DO NOTHING)",
+        "SELECT \"ON\" CONFLICT DO NOTHING",
+        "SELECT 1 ON CONFLICT (a) RETURNING b ON CONFLICT DO NOTHING",
+        "SELECT ?1?2?",
+        "SELECT ? 1, ?0007",
+        nul,
+        nul_after,
+        "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET a=1; UPDATE t SET b='; END'; END;",
+        "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET a=1; SELECT ?; END;",
+        "CREATE TRIGGER tr AFTER INSERT ON t WHEN NEW.a>0 BEGIN\nINSERT INTO log VALUES('A;' || CASE WHEN NEW.a>0 THEN NEW.a ELSE 0 END); END;",
+        "create trigger tr after insert on t begin select 'x; END'; -- ; END\nselect 2; end",
+        "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END; SELECT 2",
+    ]
+    for src in cases { lx_check_scan(src)? }
+}
+
+test "statement scan finds RETURNING, ON CONFLICT and trigger ends" {
+    let ins: [u8] = "INSERT INTO t VALUES(?) ON CONFLICT(a) DO UPDATE SET b=? RETURNING a; SELECT 9"
+    let e = sql_extent(ins, 0)?
+    assert e.end == 68u64 && e.returning == .Some(57u64) && e.conflict == .Some(24u64)
+    let trigger: [u8] = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET a=1; SELECT 'x; END'; END; SELECT 2"
+    assert sql_extent(trigger, 0)?.end == 80u64
+}
+
+test "statement scan detects INSERT VALUES subqueries before tail" {
+    let cases: [(str, bool); 19] = [
+        ("((SELECT 1))", true), ("(EXISTS (SELECT 1))", true), ("((VALUES (1)))", true),
+        ("((WITH c AS (SELECT 1) SELECT * FROM c))", true), ("(1 IN t2)", true),
+        ("(1 IN \"t2\")", true), ("(1 IN (1, 2))", false), ("('(SELECT 1)')", false),
+        ("(:in IS NULL)", false), ("(@in IS NULL)", false), ("(:a::in IS NULL)", false),
+        ("($$x(SELECT))", false), ("($$x(b) IN t2)", true),
+        ("(::::in IS NULL)", false), ("(:::::: )", false),
+        ("($$a(unterm", false), ("($$a((unterm)", false),
+        ("(1) ON CONFLICT DO UPDATE SET a = (x IN (SELECT 1))", false),
+        ("(1) RETURNING ((SELECT 2))", false),
+    ]
+    for c in cases {
+        let q: [u8] = "INSERT INTO t(with) VALUES ${c.0}"
+        assert sql_extent(q, 0)?.has_subquery == c.1
+    }
+    assert !sql_extent(b"SELECT ((SELECT 1))", 0)?.has_subquery
+    let s: [u8] = "VALUES ((SELECT 1)), ((SELECT ?)), ((SELECT ?)) RETURNING ?1, ?1, ?1"
+    let plan = number_slots(s)?
+    let ss = SlotSource { uses: plan.uses.view_of(), base: .Some(0) }
+    let q = parse_read(s[0..47], [], .Some(ss))?
+    assert q.subqueries.len() == 3
+    assert q.subqueries[0].uses.len() == 0
+    assert q.subqueries[1].uses.len() == 1
+    assert q.subqueries[2].uses.len() == 1
+    let big = std.bytes.Bytes.with_capacity(8192)
+    big.push_bytes(b"VALUES (?)")
+    for _ in 0..999 { big.push_bytes(b",(?)") }
+    for _ in 0..16 { big.push_bytes(b",((SELECT ?))") }
+    let big_sql = big.to_str() ?? ""
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/big_vals", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a INT)")?
+        assert prepare_error(mut db, big_sql) is .None
+        assert prepare_error(mut db, "INSERT INTO t $big_sql") is .Some(.Unsupported)
+    }
+}
+
+test "statement scan reports lexical errors and slot errors stay with numbering" {
+    assert lx_scan_err("SELECT 1 /* x") == .Some(.Sql { at: 9u64 })
+    assert lx_scan_err("SELECT 'x") == .Some(.Sql { at: 7u64 })
+    assert lx_scan_err("SELECT ?1abc") == .Some(.Sql { at: 8u64 })
+    assert lx_scan_err("CREATE TRIGGER tr BEGIN 'unterminated") == .Some(.Sql { at: 24u64 })
+    assert lx_slots_err("SELECT ?1abc") == .Some(.Usage)
+
+    let bad_slots: Vec<str> = [
+        "SELECT ?0",
+        "SELECT ?32767",
+        "SELECT ?32766, ?",
+        "SELECT ?1.5",
+        "SELECT ?1_2",
+        "SELECT ?1e2",
+        "SELECT ?1$",
+        "SELECT ?a",
+    ]
+    for src in bad_slots {
+        assert lx_slots_err(src) == .Some(.Usage)
+        assert lx_tok_slots_err(src) == .Some(.Usage)
+    }
+}
+
+test "statement scan drops tokens past tokenize's caps but still finds the extent" {
+    let exact: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_540)
+    for _ in 0..32_768 { exact.push_bytes(b"1 ") }
+    let kept = lx_sink(exact.to_str() ?? "")?
+    assert kept.keep && kept.toks.len() == 32_768
+    exact.push_bytes(b"1")
+    let over_toks = exact.to_str() ?? ""
+    let dropped = lx_sink(over_toks)?
+    assert !dropped.keep && dropped.toks.len() == 0
+    assert (try tokenize(over_toks)) is .Err(.Unsupported)
+
+    let over_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_048_577)
+    let chunk: [u8] = b"                                                                "
+    for _ in 0..16_384 { over_bytes.push_bytes(chunk) }
+    assert TokenSink.new(over_bytes.view_of(), true).keep
+    over_bytes.push_byte(' ')
+    assert !TokenSink.new(over_bytes.view_of(), true).keep
+}
+
+test "a 100 KiB comment before SELECT 1 reserves few tokens" {
+    let sparse: std.bytes.Bytes = std.bytes.Bytes.with_capacity(102_420)
+    sparse.push_bytes(b"/*")
+    let chunk: [u8] = b"                                                                "
+    for _ in 0..1_600 { sparse.push_bytes(chunk) }
+    sparse.push_bytes(b"*/ SELECT 1")
+    let src = sparse.to_str() ?? ""
+    // Both tokenize and the statement scan reserve token_reserve(len) slots.
+    assert token_reserve(src.len) <= 256
+    assert tokenize(src)?.len() <= 8
+    assert lx_sink(src)?.toks.len() <= 8
+}
+
+test "legacy parse_bound reads numbered parameters" {
+    let q = parse_bound("SELECT ?1 + ?2", [.Int(20), .Int(22)])?
+    assert q.cols.len() == 1
+    let bad = try parse_select("SELECT ?1")
+    assert bad is .Err(.Usage)
+}
+
+test "prepared column names keep star, COLLATE NOCASE, case, and rowid alias semantics" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE u(id INTEGER PRIMARY KEY, val TEXT); CREATE TABLE v(a INT, b TEXT); INSERT INTO u VALUES(1,'Hi'); INSERT INTO v VALUES(2,'ok')")?
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+
+        let star = db.prepare("SELECT * FROM u")?
+        let r1 = try {
+            assert star.column_count() == 2
+            assert std.bytes.eq(star.column_name(0)?, b"id")
+            assert std.bytes.eq(star.column_name(1)?, b"val")
+        }
+        checked_finish(move star, mut db)?
+        if r1 is .Err(e) { fail e }
+
+        let proj = db.prepare("SELECT id, val, VAL, val COLLATE NOCASE, rowid FROM u")?
+        let r2 = try {
+            assert proj.column_count() == 5
+            assert std.bytes.eq(proj.column_name(0)?, b"id")
+            assert std.bytes.eq(proj.column_name(1)?, b"val")
+            assert std.bytes.eq(proj.column_name(2)?, b"val")
+            assert std.bytes.eq(proj.column_name(3)?, b"val COLLATE NOCASE")
+            assert std.bytes.eq(proj.column_name(4)?, b"id")
+        }
+        checked_finish(move proj, mut db)?
+        if r2 is .Err(e) { fail e }
+
+        let bare = db.prepare("SELECT rowid, oid FROM v")?
+        let r3 = try {
+            assert bare.column_count() == 2
+            assert std.bytes.eq(bare.column_name(0)?, b"rowid")
+            assert std.bytes.eq(bare.column_name(1)?, b"rowid")
+        }
+        checked_finish(move bare, mut db)?
+        if r3 is .Err(e) { fail e }
+
+        let single = db.prepare("SELECT val FROM u WHERE id=?1")?
+        let r4 = try {
+            assert single.column_count() == 1 && single.parameter_count() == 1
+            assert std.bytes.eq(single.column_name(0)?, b"val")
+            single.bind(1, .Int(1))?
+            assert single.step(mut db)? == .Row
+            assert text_is(single.column(0)?, b"Hi")
+            assert single.step(mut db)? == .Done
+        }
+        checked_finish(move single, mut db)?
+        if r4 is .Err(e) { fail e }
+    }
+}
+
+test "prepare_sql preserves trailing comments past 1 MiB and rejects >32,768-token SELECT" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+
+        let padded: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_048_600)
+        padded.push_bytes(b"SELECT 1; -- ")
+        let chunk: [u8] = b"                                                                "
+        for _ in 0..16_384 { padded.push_bytes(chunk) }
+        let st = db.prepare(padded.to_str() ?? "")?
+        let r = try {
+            assert st.step(mut db)? == .Row
+            assert test_integer(st, 0)? == 1
+            assert st.step(mut db)? == .Done
+        }
+        checked_finish(move st, mut db)?
+        if r is .Err(e) { fail e }
+
+        let wide: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66_000)
+        wide.push_bytes(b"SELECT 1")
+        for _ in 0..16_384 { wide.push_bytes(b"+1") }
+        assert prepare_error(mut db, wide.to_str() ?? "") == .Some(.Unsupported)
+    }
+}
+
+test "keyed registry handles open, prepare, step, and retire cleanly" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        assert api_exec(db, b"CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO items VALUES(7,'seven')") == ABI_OK
+        let st = api_prepare(db, b"SELECT val FROM items WHERE id=?1")?
+        assert abi_bind(st, 1, .Int(7)) == ABI_OK
+        assert call_child(st, .Step) == ABI_ROW
+        assert call_child(st, .Step) == ABI_DONE
+        assert call_child(st, .Finish) == ABI_OK
+        assert call_child(st, .Step) == ABI_MISUSE
+        assert close_handle(db) == ABI_OK
+        assert close_handle(db) == ABI_MISUSE
+    }
+}
+
+test "span_text and numeric_spelling fast path covers unescaped, doubled quotes, underscores, and zero-alloc SSO" {
+    let q_plain: [u8] = "'hello_world'"
+    let q_esc: [u8] = "'it''s ''ok'''"
+    let q_lead: [u8] = "'''start'"
+    let q_lone: [u8] = "'ab''" // interior body is "ab'" (lone trailing quote -> stop + 1 == end)
+    let q_empty: [u8] = "''"
+    let q_id: [u8] = "\"my\"\"col\""
+    let q_br: [u8] = "[my col]"
+    let t_plain: Token = Token { kind: TK_STR, off: 0u64, len: q_plain.len }
+    let t_esc: Token = Token { kind: TK_STR, off: 0u64, len: q_esc.len }
+    let t_lead: Token = Token { kind: TK_STR, off: 0u64, len: q_lead.len }
+    let t_lone: Token = Token { kind: TK_STR, off: 0u64, len: q_lone.len }
+    let t_empty: Token = Token { kind: TK_STR, off: 0u64, len: q_empty.len }
+    let t_id: Token = Token { kind: TK_QUOTED, off: 0u64, len: q_id.len }
+    let t_br: Token = Token { kind: TK_QUOTED, off: 0u64, len: q_br.len }
+    assert span_text(q_plain, t_plain) == "hello_world"
+    assert span_text(q_esc, t_esc) == "it's 'ok'"
+    assert span_text(q_lead, t_lead) == "'start"
+    assert span_text(q_lone, t_lone) == "ab'"
+    assert span_text(q_empty, t_empty) == ""
+    assert span_text(q_id, t_id) == "my\"col"
+    assert span_text(q_br, t_br) == "my col"
+    let n_plain: [u8] = "1234567890"
+    let n_us: [u8] = "1_000_000"
+    let n_edge: [u8] = "_1__0_"
+    let tn_plain: Token = Token { kind: TK_NUM, off: 0u64, len: n_plain.len }
+    assert numeric_spelling(n_plain, tn_plain) == "1234567890"
+    assert numeric_spelling(n_us, Token { kind: TK_NUM, off: 0u64, len: n_us.len }) == "1000000"
+    assert numeric_spelling(n_edge, Token { kind: TK_NUM, off: 0u64, len: n_edge.len }) == "10"
+    let (r1, r2) = lex_spelling_inline_zero_alloc(q_plain, t_plain, n_plain, tn_plain)
+    let _clobber: str = span_text("'012345678901234567890123456789''x'", Token { kind: TK_STR, off: 0u64, len: 35u64 })
+    assert r1 == "hello_world" && r2 == "1234567890"
+}
+
+test "blob literals stop at the first closing quote without doubling escapes" {
+    let sql = "x'AB''CD'"
+    let b: [u8] = sql
+    let t1 = lex_at(b, 0u64)
+    assert t1.kind == TK_BLOB
+    assert span_text(b, t1) == "AB"
+    let t2 = lex_at(b, tok_after(t1))
+    assert t2.kind == TK_STR
+    assert span_text(b, t2) == "CD"
+
+    let empty = "X'' 'next'"
+    let eb: [u8] = empty
+    let e1 = lex_at(eb, 0u64)
+    assert e1.kind == TK_BLOB && span_text(eb, e1) == ""
+    let e2 = lex_at(eb, tok_after(e1))
+    assert e2.kind == TK_STR && span_text(eb, e2) == "next"
+
+    }

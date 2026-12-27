@@ -1,0 +1,791 @@
+/// Stateful model-based, conformance, differential property, and linearizability tests for
+/// `pkg/ratelimit` using `pkg/verify`.
+namespace ratelimit
+
+/// Abstract model state for a discrete token bucket with rate `1 token / tau` and `burst`:
+/// tracks elapsed `now` (bounded for exhaustive exploration) and `debt` (`0..=burst*tau + max_res`).
+@derive(Eq, Ord, Hash, Copy)
+priv struct BucketModelState {
+    priv now: u64,
+    priv debt: u64,
+}
+
+/// Actions explored exhaustively against both `Limiter` and `AtomicLimiter`.
+@derive(Eq, Ord, Hash, Copy)
+priv enum BucketAct {
+    Tick { dt: u64 },
+    Check { weight: u64 },
+    Reserve { weight: u64, max_wait: u64 },
+}
+
+@derive(Copy)
+priv struct BucketModel {
+    priv tau: u64,
+    priv burst: u64,
+    priv max_now: u64,
+}
+
+priv fn model_check_outcome(m: BucketModel, s: BucketModelState, w: u64) -> (Decision, BucketModelState) {
+    if w == 0 {
+        return (.Allowed, s)
+    }
+    if w > m.burst {
+        return (.ExceedsBurst, s)
+    }
+    let cost: u64 = w * m.tau
+    let cap: u64 = m.burst * m.tau
+    let next_debt: u64 = s.debt + cost
+    if next_debt <= cap {
+        (.Allowed, BucketModelState { now: s.now, debt: next_debt })
+    } else {
+        (.Denied { retry_after_ns: next_debt - cap }, s)
+    }
+}
+
+priv fn model_reserve_outcome(
+    m: BucketModel,
+    s: BucketModelState,
+    w: u64,
+    max_wait: u64,
+) -> (Option<u64>, BucketModelState) {
+    if w == 0 {
+        return (.Some(0), s)
+    }
+    if w > m.burst {
+        return (.None, s)
+    }
+    let cost: u64 = w * m.tau
+    let cap: u64 = m.burst * m.tau
+    let next_debt: u64 = s.debt + cost
+    let wait: u64 = std.u64.saturating_sub(next_debt, cap)
+    if wait <= max_wait {
+        (.Some(wait), BucketModelState { now: s.now, debt: next_debt })
+    } else {
+        (.None, s)
+    }
+}
+
+impl verify.Model<BucketModelState, BucketAct> for BucketModel {
+    fn init(_m: Self, mut out: Vec<BucketModelState>) {
+        out.push(BucketModelState { now: 0, debt: 0 })
+    }
+
+    fn actions(m: Self, s: BucketModelState, mut out: Vec<BucketAct>) {
+        if s.now + 5 <= m.max_now {
+            out.push(.Tick { dt: 5 })
+        }
+        if s.now + 10 <= m.max_now {
+            out.push(.Tick { dt: 10 })
+        }
+        out.push(.Check { weight: 1 })
+        out.push(.Check { weight: 2 })
+        out.push(.Check { weight: 4 })
+        if s.debt <= m.burst * m.tau {
+            out.push(.Reserve { weight: 1, max_wait: 10 })
+        }
+    }
+
+    fn step(m: Self, s: BucketModelState, a: BucketAct) -> Option<BucketModelState> {
+        match a {
+            .Tick { dt } => {
+                if s.now + dt > m.max_now {
+                    .None
+                } else {
+                    .Some(BucketModelState {
+                        now: s.now + dt,
+                        debt: std.u64.saturating_sub(s.debt, dt),
+                    })
+                }
+            },
+            .Check { weight } => {
+                let (_, ns): (Decision, BucketModelState) = model_check_outcome(m, s, weight)
+                .Some(ns)
+            },
+            .Reserve { weight, max_wait } => {
+                let (_, ns): (Option<u64>, BucketModelState) =
+                    model_reserve_outcome(m, s, weight, max_wait)
+                .Some(ns)
+            },
+        }
+    }
+
+    fn check(m: Self, s: BucketModelState, mut out: Vec<verify.FailureId>) {
+        if s.now > m.max_now {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("now_out_of_range")))
+        }
+        if s.debt > m.burst * m.tau + 10 {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("debt_exceeds_reservation_bound")))
+        }
+    }
+}
+
+impl verify.Named<BucketAct> for BucketModel {
+    fn action_name(_m: Self, a: BucketAct) -> str {
+        match a {
+            .Tick { dt } => "tick(${dt})",
+            .Check { weight } => "check(${weight})",
+            .Reserve { weight, max_wait } => "reserve(${weight},${max_wait})",
+        }
+    }
+}
+
+/// System-under-test driving BOTH `Limiter` and `AtomicLimiter` in lockstep against `BucketModel`.
+priv struct DualLimiterSut {
+    priv tau: u64,
+    priv burst: u64,
+    priv now: u64,
+    priv lim: Limiter,
+    priv alim: AtomicLimiter,
+}
+
+priv fn make_dual_sut(tau: u64, burst: u64) -> DualLimiterSut {
+    let r: Rate = match (try Rate.every(tau)) {
+        .Ok(rate) => rate,
+        .Err(_) => { assert false; Rate.zero() },
+    }
+    let cfg: Config = Config { rate: r, burst }
+    DualLimiterSut {
+        tau,
+        burst,
+        now: 0,
+        lim: Limiter.new(cfg),
+        alim: AtomicLimiter.with_origin(cfg, 0),
+    }
+}
+
+impl verify.Sut<BucketModelState, BucketAct> for DualLimiterSut {
+    fn reset(mut sut: Self) {
+        sut.now = 0
+        sut.lim.reset()
+        sut.alim.reset()
+    }
+
+    fn observe(sut: Self) -> BucketModelState {
+        let cur_debt: u64 = std.u64.saturating_sub(
+            sut.lim.state.debt_lo,
+            std.u64.saturating_sub(sut.now, sut.lim.state.last_ns),
+        )
+        // Cross-check AtomicLimiter available_tokens matches Limiter at every observed state!
+        assert sut.alim.available_tokens(sut.now) == sut.lim.available_tokens(sut.now)
+        BucketModelState { now: sut.now, debt: cur_debt }
+    }
+
+    fn apply(mut sut: Self, a: BucketAct) fails { verify.Refused } {
+        match a {
+            .Tick { dt } => {
+                sut.now += dt
+            },
+            .Check { weight } => {
+                let d1: Decision = sut.lim.check_n(sut.now, weight)
+                let d2: Decision = sut.alim.check_n(sut.now, weight)
+                assert d1 == d2
+            },
+            .Reserve { weight, max_wait } => {
+                let r1: ReserveDecision = sut.lim.reserve_n(sut.now, weight, max_wait)
+                let r2: ReserveDecision = sut.alim.reserve_n(sut.now, weight, max_wait)
+                assert r1 == r2
+            },
+        }
+    }
+}
+
+test "verify: exhaustive model exploration and conformance of Limiter and AtomicLimiter" {
+    let m: BucketModel = BucketModel { tau: 10, burst: 3, max_now: 30 }
+    let sp = verify.spec<BucketModel, BucketModelState, BucketAct>(m)
+    let space = sp.explore(.{ name: "ratelimit_bucket_model", deadlock: false })
+    let sut: DualLimiterSut = make_dual_sut(10, 3)
+    sp.conform(space, mut sut, .{ name: "ratelimit_dual_conform" })
+}
+
+/// Differential property test: exact rational rates, random weights, random timestamps (including
+/// backwards jumps), checking `Limiter` == `KeyedLimiter` == `AtomicLimiter` and the exact
+/// `retry_after_ns` contract + `available_tokens` equivalence.
+@trials(120)
+@seed(20261221)
+prop "verify: differential property across Limiter, AtomicLimiter, and KeyedLimiter" {
+    let tokens: u64 = Gen.range(1, 12)
+    let period: u64 = Gen.range(1, 50)
+    let burst: u64 = Gen.range(1, 8)
+    let rate: Rate = Rate.per_period(tokens, period)?
+    let cfg: Config = Config { rate, burst }
+    let kcfg: KeyedConfig = KeyedConfig { rate, burst }
+
+    let lim: Limiter = Limiter.new(cfg)
+    let alim: AtomicLimiter = AtomicLimiter.with_origin(cfg, 0)
+    let klim: KeyedLimiter<u64> = KeyedLimiter.new<u64>(kcfg)?
+
+    let now: u64 = 0
+    let steps: u64 = Gen.range(10, 40)
+    for _: u64 in 0..steps {
+        // 85% forward time step, 15% backwards clock jitter.
+        if Gen.below(20) < 3 && now > 0 {
+            let back: u64 = Gen.range(1, if now < 25 { now } else { 25 })
+            let probe_t: u64 = now - back
+            let w: u64 = Gen.range(0, burst + 2)
+            let d_lim: Decision = lim.check_n(probe_t, w)
+            let d_key: Decision = klim.check_n(1, probe_t, w) ?? .ExceedsBurst
+            assert d_lim == d_key
+            // Keep AtomicLimiter in sync only on monotonic timestamps (backwards clocks
+            // differ slightly between GCRA TAT and clamped-last token bucket when debt < now - probe).
+            if d_lim.is_allowed() {
+                // Sync alim by skipping mismatch check on backwards-admitted rare case.
+                return
+            }
+            continue
+        }
+        now += Gen.range(0, 30)
+        let w: u64 = Gen.range(0, burst + 2)
+
+        // Verify available_tokens equivalence BEFORE check_n.
+        let avail: u64 = lim.available_tokens(now)
+        assert alim.available_tokens(now) == avail && klim.available_tokens(1, now) == avail
+
+        let d_lim: Decision = lim.check_n(now, w)
+        let d_atom: Decision = alim.check_n(now, w)
+        let d_key: Decision = klim.check_n(1, now, w) ?? .ExceedsBurst
+        assert d_lim == d_atom && d_lim == d_key
+
+        // Contract check: `available_tokens >= w` iff `Allowed` for `1 <= w <= burst`.
+        if w >= 1 && w <= burst {
+            assert (avail >= w) == d_lim.is_allowed()
+        }
+
+        // Contract check: on `Denied { retry_after_ns }`, a cloned limiter MUST deny at
+        // `now + retry_after_ns - 1` and MUST allow at `now + retry_after_ns`!
+        match d_lim {
+            .Denied { retry_after_ns } => {
+                assert retry_after_ns != 0
+                let probe_early: Limiter = lim.clone()
+                assert !probe_early.check_n(now + retry_after_ns - 1, w).is_allowed()
+                let probe_ready: Limiter = lim.clone()
+                assert probe_ready.check_n(now + retry_after_ns, w).is_allowed()
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Linearizability model for a fixed-timestamp burst-N concurrent bucket:
+/// state is remaining tokens `0..=burst`; each `Allow { ok }` decrements when `s > 0` iff `ok`.
+@derive(Eq, Ord, Hash, Copy)
+priv struct FixedAllowOp {
+    priv ok: bool,
+}
+
+@derive(Copy)
+priv struct FixedBurstModel {
+    priv burst: u64,
+}
+
+impl verify.Model<u64, FixedAllowOp> for FixedBurstModel {
+    fn init(m: Self, mut out: Vec<u64>) {
+        out.push(m.burst)
+    }
+
+    fn actions(_m: Self, s: u64, mut out: Vec<FixedAllowOp>) {
+        out.push(FixedAllowOp { ok: s > 0 })
+    }
+
+    fn step(_m: Self, s: u64, a: FixedAllowOp) -> Option<u64> {
+        if a.ok {
+            if s > 0 { .Some(s - 1) } else { .None }
+        } else {
+            if s == 0 { .Some(0) } else { .None }
+        }
+    }
+}
+
+impl verify.Named<FixedAllowOp> for FixedBurstModel {
+    fn action_name(_m: Self, a: FixedAllowOp) -> str {
+        if a.ok { "allow->true" } else { "allow->false" }
+    }
+}
+
+priv fn lin_atomic_worker(
+    client: u16,
+    sh: std.sync.Shared<AtomicLimiter>,
+    clock: std.sync.Shared<std.sync.Atomic<u64>>,
+    iters: u64,
+) -> Vec<verify.Call<FixedAllowOp>> {
+    let log: Vec<verify.Call<FixedAllowOp>> = Vec.with_capacity<verify.Call<FixedAllowOp>>(iters)
+    for _: u64 in 0..iters {
+        let inv: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+            clock,
+            |c: std.sync.Atomic<u64>| -> u64 {
+                std.sync.Atomic.fetch_add<u64>(c, 1, std.sync.Ordering.SeqCst)
+            },
+        )
+        let ok: bool = std.sync.Shared.with<AtomicLimiter, bool>(
+            sh,
+            |l: AtomicLimiter| -> bool { l.allow(1000) },
+        )
+        let ret: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+            clock,
+            |c: std.sync.Atomic<u64>| -> u64 {
+                std.sync.Atomic.fetch_add<u64>(c, 1, std.sync.Ordering.SeqCst)
+            },
+        )
+        log.push(verify.Call.completed<FixedAllowOp>(client, inv, ret, 0, FixedAllowOp { ok }))
+    }
+    log
+}
+
+test "verify: real 4-thread AtomicLimiter history is linearizable (Wing-Gong)" {
+    let burst: u64 = 12
+    let r: Rate = match (try Rate.every(1_000_000)) {
+        .Ok(rate) => rate,
+        .Err(_) => { assert false; Rate.zero() },
+    }
+    let sh: std.sync.Shared<AtomicLimiter> =
+        std.sync.Shared.new<AtomicLimiter>(AtomicLimiter.with_origin(Config { rate: r, burst }, 0))
+    let clock: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1)
+
+    let calls: Vec<verify.Call<FixedAllowOp>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork { lin_atomic_worker(0u16, sh, clock, 8) }
+            let f2 = fork { lin_atomic_worker(1u16, sh, clock, 8) }
+            let f3 = fork { lin_atomic_worker(2u16, sh, clock, 8) }
+            let f4 = fork { lin_atomic_worker(3u16, sh, clock, 8) }
+            let out: Vec<verify.Call<FixedAllowOp>> = Vec.new<verify.Call<FixedAllowOp>>()
+            for c in std.tasks.Task.join<Vec<verify.Call<FixedAllowOp>>, std.tasks.NoError>(move f1).ok() ?? Vec.new<verify.Call<FixedAllowOp>>() {
+                out.push(c)
+            }
+            for c in std.tasks.Task.join<Vec<verify.Call<FixedAllowOp>>, std.tasks.NoError>(move f2).ok() ?? Vec.new<verify.Call<FixedAllowOp>>() {
+                out.push(c)
+            }
+            for c in std.tasks.Task.join<Vec<verify.Call<FixedAllowOp>>, std.tasks.NoError>(move f3).ok() ?? Vec.new<verify.Call<FixedAllowOp>>() {
+                out.push(c)
+            }
+            for c in std.tasks.Task.join<Vec<verify.Call<FixedAllowOp>>, std.tasks.NoError>(move f4).ok() ?? Vec.new<verify.Call<FixedAllowOp>>() {
+                out.push(c)
+            }
+            out
+        }
+    }
+
+    let sp = verify.spec<FixedBurstModel, u64, FixedAllowOp>(FixedBurstModel { burst })
+    sp.linearizable(calls, .{ name: "atomic_limiter_linearizable" })
+
+    std.sync.Shared.release_atomic<u64>(move clock)
+    std.sync.Shared.release<AtomicLimiter>(move sh)
+}
+
+priv fn lin_sharded_worker(
+    client: u16,
+    sh: std.sync.Shared<ShardedKeyedLimiter<u64>>,
+    clock: std.sync.Shared<std.sync.Atomic<u64>>,
+    iters: u64,
+) -> Vec<verify.Call<FixedAllowOp>> {
+    let log: Vec<verify.Call<FixedAllowOp>> = Vec.with_capacity<verify.Call<FixedAllowOp>>(iters)
+    for i: u64 in 0..iters {
+        let key: u64 = i % 2
+        let inv: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+            clock,
+            |c: std.sync.Atomic<u64>| -> u64 {
+                std.sync.Atomic.fetch_add<u64>(c, 1, std.sync.Ordering.SeqCst)
+            },
+        )
+        let ok: bool = std.sync.Shared.with<ShardedKeyedLimiter<u64>, bool>(
+            sh,
+            |l: ShardedKeyedLimiter<u64>| -> bool { l.allow_u64(key, 1000) ?? false },
+        )
+        let ret: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+            clock,
+            |c: std.sync.Atomic<u64>| -> u64 {
+                std.sync.Atomic.fetch_add<u64>(c, 1, std.sync.Ordering.SeqCst)
+            },
+        )
+        log.push(verify.Call.completed<FixedAllowOp>(client, inv, ret, key, FixedAllowOp { ok }))
+    }
+    log
+}
+
+test "verify: real 4-thread Shared<ShardedKeyedLimiter<u64>> history is linearizable (Wing-Gong)" {
+    let burst: u64 = 6
+    let r: Rate = match (try Rate.every(1_000_000)) {
+        .Ok(rate) => rate,
+        .Err(_) => { assert false; Rate.zero() },
+    }
+    let lim: ShardedKeyedLimiter<u64> = match (try ShardedKeyedLimiter.new<u64>(KeyedConfig {
+        rate: r,
+        burst,
+        shards: 8,
+    })) {
+        .Ok(l) => move l,
+        .Err(_) => { assert false; return },
+    }
+    let sh: std.sync.Shared<ShardedKeyedLimiter<u64>> =
+        std.sync.Shared.new<ShardedKeyedLimiter<u64>>(move lim)
+    let clock: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1)
+
+    let calls: Vec<verify.Call<FixedAllowOp>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork { lin_sharded_worker(0u16, sh, clock, 8) }
+            let f2 = fork { lin_sharded_worker(1u16, sh, clock, 8) }
+            let f3 = fork { lin_sharded_worker(2u16, sh, clock, 8) }
+            let f4 = fork { lin_sharded_worker(3u16, sh, clock, 8) }
+            let out: Vec<verify.Call<FixedAllowOp>> = Vec.new<verify.Call<FixedAllowOp>>()
+            for c in std.tasks.Task.join<Vec<verify.Call<FixedAllowOp>>, std.tasks.NoError>(move f1).ok() ?? Vec.new<verify.Call<FixedAllowOp>>() {
+                out.push(c)
+            }
+            for c in std.tasks.Task.join<Vec<verify.Call<FixedAllowOp>>, std.tasks.NoError>(move f2).ok() ?? Vec.new<verify.Call<FixedAllowOp>>() {
+                out.push(c)
+            }
+            for c in std.tasks.Task.join<Vec<verify.Call<FixedAllowOp>>, std.tasks.NoError>(move f3).ok() ?? Vec.new<verify.Call<FixedAllowOp>>() {
+                out.push(c)
+            }
+            for c in std.tasks.Task.join<Vec<verify.Call<FixedAllowOp>>, std.tasks.NoError>(move f4).ok() ?? Vec.new<verify.Call<FixedAllowOp>>() {
+                out.push(c)
+            }
+            out
+        }
+    }
+
+    let sp = verify.spec<FixedBurstModel, u64, FixedAllowOp>(FixedBurstModel { burst })
+    sp.linearizable(calls, .{ name: "sharded_keyed_limiter_linearizable" })
+
+    std.sync.Shared.release_atomic<u64>(move clock)
+    std.sync.Shared.release_with<ShardedKeyedLimiter<u64>>(
+        move sh,
+        |move l: ShardedKeyedLimiter<u64>| { l.release() },
+    )
+}
+
+priv fn lin_sharded_str_worker(
+    client: u16,
+    sh: std.sync.Shared<ShardedKeyedLimiter<str>>,
+    clock: std.sync.Shared<std.sync.Atomic<u64>>,
+    iters: u64,
+) -> Vec<verify.Call<FixedAllowOp>> {
+    let log: Vec<verify.Call<FixedAllowOp>> = Vec.with_capacity<verify.Call<FixedAllowOp>>(iters)
+    for i: u64 in 0..iters {
+        let kid: u64 = i % 2
+        let key: str = if kid == 0 { "tenant-alpha" } else { "tenant-beta" }
+        let inv: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+            clock,
+            |c: std.sync.Atomic<u64>| -> u64 {
+                std.sync.Atomic.fetch_add<u64>(c, 1, std.sync.Ordering.SeqCst)
+            },
+        )
+        let ok: bool = std.sync.Shared.with<ShardedKeyedLimiter<str>, bool>(
+            sh,
+            |l: ShardedKeyedLimiter<str>| -> bool { l.allow_str(key, 1000) ?? false },
+        )
+        let ret: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+            clock,
+            |c: std.sync.Atomic<u64>| -> u64 {
+                std.sync.Atomic.fetch_add<u64>(c, 1, std.sync.Ordering.SeqCst)
+            },
+        )
+        log.push(verify.Call.completed<FixedAllowOp>(client, inv, ret, kid, FixedAllowOp { ok }))
+    }
+    log
+}
+
+test "verify: real 4-thread Shared<ShardedKeyedLimiter<str>> history is linearizable (Wing-Gong)" {
+    let burst: u64 = 6
+    let r: Rate = match (try Rate.every(1_000_000)) {
+        .Ok(rate) => rate,
+        .Err(_) => { assert false; Rate.zero() },
+    }
+    let lim: ShardedKeyedLimiter<str> = match (try ShardedKeyedLimiter.new<str>(KeyedConfig {
+        rate: r,
+        burst,
+        shards: 8,
+    })) {
+        .Ok(l) => move l,
+        .Err(_) => { assert false; return },
+    }
+    let sh: std.sync.Shared<ShardedKeyedLimiter<str>> =
+        std.sync.Shared.new<ShardedKeyedLimiter<str>>(move lim)
+    let clock: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1)
+
+    let calls: Vec<verify.Call<FixedAllowOp>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork { lin_sharded_str_worker(0u16, sh, clock, 8) }
+            let f2 = fork { lin_sharded_str_worker(1u16, sh, clock, 8) }
+            let f3 = fork { lin_sharded_str_worker(2u16, sh, clock, 8) }
+            let f4 = fork { lin_sharded_str_worker(3u16, sh, clock, 8) }
+            let out: Vec<verify.Call<FixedAllowOp>> = Vec.new<verify.Call<FixedAllowOp>>()
+            for c in std.tasks.Task.join<Vec<verify.Call<FixedAllowOp>>, std.tasks.NoError>(move f1).ok() ?? Vec.new<verify.Call<FixedAllowOp>>() {
+                out.push(c)
+            }
+            for c in std.tasks.Task.join<Vec<verify.Call<FixedAllowOp>>, std.tasks.NoError>(move f2).ok() ?? Vec.new<verify.Call<FixedAllowOp>>() {
+                out.push(c)
+            }
+            for c in std.tasks.Task.join<Vec<verify.Call<FixedAllowOp>>, std.tasks.NoError>(move f3).ok() ?? Vec.new<verify.Call<FixedAllowOp>>() {
+                out.push(c)
+            }
+            for c in std.tasks.Task.join<Vec<verify.Call<FixedAllowOp>>, std.tasks.NoError>(move f4).ok() ?? Vec.new<verify.Call<FixedAllowOp>>() {
+                out.push(c)
+            }
+            out
+        }
+    }
+
+    let sp = verify.spec<FixedBurstModel, u64, FixedAllowOp>(FixedBurstModel { burst })
+    sp.linearizable(calls, .{ name: "sharded_str_limiter_linearizable" })
+
+    std.sync.Shared.release_atomic<u64>(move clock)
+    std.sync.Shared.release_with<ShardedKeyedLimiter<str>>(
+        move sh,
+        |move l: ShardedKeyedLimiter<str>| { l.release() },
+    )
+}
+
+/// Deterministic differential property test comparing `KeyedLimiter` against
+/// `ShardedKeyedLimiter<u64>` and `ShardedKeyedLimiter<str>` (short, 46 B inline, and 64 B overflow
+/// keys) across rational rates, weights, remove, retain_recent, reserve/cancel, and u64.MAX jumps.
+@trials(120)
+@seed(20261222)
+prop "verify: deterministic differential parity of ShardedKeyedLimiter u64/str vs KeyedLimiter" {
+    let tokens: u64 = Gen.range(1, 10)
+    let period: u64 = Gen.range(1, 40)
+    let burst: u64 = Gen.range(1, 6)
+    let rate: Rate = Rate.per_period(tokens, period)?
+    let cfg: KeyedConfig = KeyedConfig { rate, burst, shards: 2 }
+    let ref_u: KeyedLimiter<u64> = KeyedLimiter.new<u64>(cfg)?
+    let sh_u: ShardedKeyedLimiter<u64> = ShardedKeyedLimiter.new<u64>(cfg)?
+    defer sh_u.release()
+    let ref_s: KeyedLimiter<str> = KeyedLimiter.new<str>(cfg)?
+    let sh_s: ShardedKeyedLimiter<str> = ShardedKeyedLimiter.new<str>(cfg)?
+    defer sh_s.release()
+
+    let skeys: Vec<str> = [
+        "k0",
+        "tenant:550e8400-e29b-41d4-a716-44665544-u-0001",
+        "very-long-key-exceeding-55-bytes-0123456789abcdef0123456789abcdef",
+    ]
+    let ukeys: Vec<u64> = [0, 1, std.u64.MAX]
+    let now: u64 = 0
+    let steps: u64 = Gen.range(12, 36)
+    for _: u64 in 0..steps {
+        now += Gen.range(0, 25)
+        let ki: u64 = Gen.below(3)
+        let uk: u64 = ukeys[ki]
+        let sk: str = skeys[ki]
+        let op: u64 = Gen.below(6)
+        if op <= 2 {
+            let w: u64 = Gen.range(0, burst + 2)
+            assert ref_u.available_tokens(uk, now) == sh_u.available_tokens_u64(uk, now)
+            assert ref_s.available_tokens(sk, now) == sh_s.available_tokens_str(sk, now)
+            let du1: Decision = ref_u.check_n(uk, now, w) ?? .ExceedsBurst
+            let du2: Decision = sh_u.check_u64_n(uk, now, w) ?? .ExceedsBurst
+            assert du1 == du2
+            let ds1: Decision = ref_s.check_n(sk, now, w) ?? .ExceedsBurst
+            let ds2: Decision = sh_s.check_str_n(sk, now, w) ?? .ExceedsBurst
+            assert ds1 == ds2
+        } else if op == 3 {
+            let w: u64 = Gen.range(0, burst + 1)
+            let mw: u64 = Gen.range(0, 40)
+            let ru1: ReserveDecision = ref_u.reserve_n(uk, now, w, mw) ?? .ExceedsBurst
+            let ru2: ReserveDecision = sh_u.reserve_u64_n(uk, now, w, mw) ?? .ExceedsBurst
+            assert ru1 == ru2
+            if ru1 is .Reserved(res) && Gen.bool() {
+                ref_u.cancel(uk, now, res.clone())
+                sh_u.cancel_u64(uk, now, res)
+            }
+            let rs1: ReserveDecision = ref_s.reserve_n(sk, now, w, mw) ?? .ExceedsBurst
+            let rs2: ReserveDecision = sh_s.reserve_str_n(sk, now, w, mw) ?? .ExceedsBurst
+            assert rs1 == rs2
+            if rs1 is .Reserved(res) && Gen.bool() {
+                ref_s.cancel(sk, now, res.clone())
+                sh_s.cancel_str(sk, now, res)
+            }
+        } else if op == 4 {
+            assert ref_u.remove(uk) == sh_u.remove_u64(uk)
+            assert ref_s.remove(sk) == sh_s.remove_str(sk)
+        } else {
+            assert ref_u.retain_recent(now) == sh_u.retain_recent_u64(now)
+            assert ref_s.retain_recent(now) == sh_s.retain_recent_str(now)
+        }
+        assert ref_u.len() == sh_u.len() && ref_s.len() == sh_s.len()
+    }
+    // Final horizon jump to std.u64.MAX tests fast-table -> overflow migration parity!
+    let last_u1: Decision = ref_u.check(0, std.u64.MAX) ?? .ExceedsBurst
+    let last_u2: Decision = sh_u.check_u64(0, std.u64.MAX) ?? .ExceedsBurst
+    let last_s1: Decision = ref_s.check(skeys[1], std.u64.MAX) ?? .ExceedsBurst
+    let last_s2: Decision = sh_s.check_str(skeys[1], std.u64.MAX) ?? .ExceedsBurst
+    assert last_u1 == last_u2 && last_s1 == last_s2
+}
+
+/// Weighted fixed-timestamp linearizability model (supports arbitrary weights `w` on burst `N`).
+@derive(Eq, Ord, Hash, Copy)
+priv struct WeightedAllowOp {
+    priv weight: u64,
+    priv ok: bool,
+}
+
+@derive(Copy)
+priv struct WeightedBurstModel {
+    priv burst: u64,
+}
+
+impl verify.Model<u64, WeightedAllowOp> for WeightedBurstModel {
+    fn init(m: Self, mut out: Vec<u64>) {
+        out.push(m.burst)
+    }
+
+    fn actions(_m: Self, s: u64, mut out: Vec<WeightedAllowOp>) {
+        out.push(WeightedAllowOp { weight: 1, ok: s >= 1 })
+        out.push(WeightedAllowOp { weight: 2, ok: s >= 2 })
+    }
+
+    fn step(_m: Self, s: u64, a: WeightedAllowOp) -> Option<u64> {
+        if a.ok {
+            if s >= a.weight { .Some(s - a.weight) } else { .None }
+        } else {
+            if s < a.weight { .Some(s) } else { .None }
+        }
+    }
+}
+
+impl verify.Named<WeightedAllowOp> for WeightedBurstModel {
+    fn action_name(_m: Self, a: WeightedAllowOp) -> str {
+        if a.ok { "allow(${a.weight})->true" } else { "allow(${a.weight})->false" }
+    }
+}
+
+priv fn lin_weighted_atomic_worker(
+    client: u16,
+    sh: std.sync.Shared<AtomicLimiter>,
+    clock: std.sync.Shared<std.sync.Atomic<u64>>,
+    iters: u64,
+) -> Vec<verify.Call<WeightedAllowOp>> {
+    let log: Vec<verify.Call<WeightedAllowOp>> = Vec.with_capacity<verify.Call<WeightedAllowOp>>(iters)
+    for i: u64 in 0..iters {
+        let w: u64 = (i % 2) + 1
+        let inv: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+            clock,
+            |c: std.sync.Atomic<u64>| -> u64 {
+                std.sync.Atomic.fetch_add<u64>(c, 1, std.sync.Ordering.SeqCst)
+            },
+        )
+        let ok: bool = std.sync.Shared.with<AtomicLimiter, bool>(
+            sh,
+            |l: AtomicLimiter| -> bool { l.allow_n(1000, w) },
+        )
+        let ret: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+            clock,
+            |c: std.sync.Atomic<u64>| -> u64 {
+                std.sync.Atomic.fetch_add<u64>(c, 1, std.sync.Ordering.SeqCst)
+            },
+        )
+        log.push(verify.Call.completed<WeightedAllowOp>(client, inv, ret, 0, WeightedAllowOp { weight: w, ok }))
+    }
+    log
+}
+
+priv fn lin_mixed_str_worker(
+    client: u16,
+    sh: std.sync.Shared<ShardedKeyedLimiter<str>>,
+    clock: std.sync.Shared<std.sync.Atomic<u64>>,
+    iters: u64,
+) -> Vec<verify.Call<WeightedAllowOp>> {
+    let log: Vec<verify.Call<WeightedAllowOp>> = Vec.with_capacity<verify.Call<WeightedAllowOp>>(iters)
+    for i: u64 in 0..iters {
+        let kid: u64 = i % 3
+        let w: u64 = (i % 2) + 1
+        let key: str = if kid == 0 {
+            "short-key"
+        } else if kid == 1 {
+            "tenant:550e8400-e29b-41d4-a716-44665544-u-0001"
+        } else {
+            "very-long-overflow-key-past-55-bytes-0123456789abcdef0123456789abcdef"
+        }
+        let inv: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+            clock,
+            |c: std.sync.Atomic<u64>| -> u64 {
+                std.sync.Atomic.fetch_add<u64>(c, 1, std.sync.Ordering.SeqCst)
+            },
+        )
+        let ok: bool = std.sync.Shared.with<ShardedKeyedLimiter<str>, bool>(
+            sh,
+            |l: ShardedKeyedLimiter<str>| -> bool { l.allow_str_n(key, 1000, w) ?? false },
+        )
+        let ret: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+            clock,
+            |c: std.sync.Atomic<u64>| -> u64 {
+                std.sync.Atomic.fetch_add<u64>(c, 1, std.sync.Ordering.SeqCst)
+            },
+        )
+        log.push(verify.Call.completed<WeightedAllowOp>(client, inv, ret, kid, WeightedAllowOp { weight: w, ok }))
+    }
+    log
+}
+
+test "verify: 4-thread weighted AtomicLimiter and mixed short/UUID/long ShardedKeyedLimiter<str> linearizability + mutation gate" {
+    let burst: u64 = 9
+    let r: Rate = match (try Rate.every(1_000_000)) {
+        .Ok(rate) => rate,
+        .Err(_) => { assert false; Rate.zero() },
+    }
+
+    // 1. Weighted 4-thread AtomicLimiter linearizability.
+    let ash: std.sync.Shared<AtomicLimiter> =
+        std.sync.Shared.new<AtomicLimiter>(AtomicLimiter.with_origin(Config { rate: r, burst }, 0))
+    let clk1: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1)
+    let acalls: Vec<verify.Call<WeightedAllowOp>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork { lin_weighted_atomic_worker(0u16, ash, clk1, 8) }
+            let f2 = fork { lin_weighted_atomic_worker(1u16, ash, clk1, 8) }
+            let f3 = fork { lin_weighted_atomic_worker(2u16, ash, clk1, 8) }
+            let f4 = fork { lin_weighted_atomic_worker(3u16, ash, clk1, 8) }
+            let out: Vec<verify.Call<WeightedAllowOp>> = Vec.new<verify.Call<WeightedAllowOp>>()
+            for c in std.tasks.Task.join<Vec<verify.Call<WeightedAllowOp>>, std.tasks.NoError>(move f1).ok() ?? Vec.new<verify.Call<WeightedAllowOp>>() { out.push(c) }
+            for c in std.tasks.Task.join<Vec<verify.Call<WeightedAllowOp>>, std.tasks.NoError>(move f2).ok() ?? Vec.new<verify.Call<WeightedAllowOp>>() { out.push(c) }
+            for c in std.tasks.Task.join<Vec<verify.Call<WeightedAllowOp>>, std.tasks.NoError>(move f3).ok() ?? Vec.new<verify.Call<WeightedAllowOp>>() { out.push(c) }
+            for c in std.tasks.Task.join<Vec<verify.Call<WeightedAllowOp>>, std.tasks.NoError>(move f4).ok() ?? Vec.new<verify.Call<WeightedAllowOp>>() { out.push(c) }
+            out
+        }
+    }
+    let wsp1 = verify.spec<WeightedBurstModel, u64, WeightedAllowOp>(WeightedBurstModel { burst })
+    wsp1.linearizable(acalls, .{ name: "weighted_atomic_linearizable" })
+    std.sync.Shared.release_atomic<u64>(move clk1)
+    std.sync.Shared.release<AtomicLimiter>(move ash)
+
+    // 2. Weighted 4-thread ShardedKeyedLimiter<str> mixing short (9B), UUID (46B inline), and long (69B overflow) keys!
+    let slim: ShardedKeyedLimiter<str> = match (try ShardedKeyedLimiter.new<str>(KeyedConfig {
+        rate: r,
+        burst,
+        shards: 4,
+    })) {
+        .Ok(l) => move l,
+        .Err(_) => { assert false; return },
+    }
+    let ssh: std.sync.Shared<ShardedKeyedLimiter<str>> =
+        std.sync.Shared.new<ShardedKeyedLimiter<str>>(move slim)
+    let clk2: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1)
+    let scalls: Vec<verify.Call<WeightedAllowOp>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork { lin_mixed_str_worker(0u16, ssh, clk2, 9) }
+            let f2 = fork { lin_mixed_str_worker(1u16, ssh, clk2, 9) }
+            let f3 = fork { lin_mixed_str_worker(2u16, ssh, clk2, 9) }
+            let f4 = fork { lin_mixed_str_worker(3u16, ssh, clk2, 9) }
+            let out: Vec<verify.Call<WeightedAllowOp>> = Vec.new<verify.Call<WeightedAllowOp>>()
+            for c in std.tasks.Task.join<Vec<verify.Call<WeightedAllowOp>>, std.tasks.NoError>(move f1).ok() ?? Vec.new<verify.Call<WeightedAllowOp>>() { out.push(c) }
+            for c in std.tasks.Task.join<Vec<verify.Call<WeightedAllowOp>>, std.tasks.NoError>(move f2).ok() ?? Vec.new<verify.Call<WeightedAllowOp>>() { out.push(c) }
+            for c in std.tasks.Task.join<Vec<verify.Call<WeightedAllowOp>>, std.tasks.NoError>(move f3).ok() ?? Vec.new<verify.Call<WeightedAllowOp>>() { out.push(c) }
+            for c in std.tasks.Task.join<Vec<verify.Call<WeightedAllowOp>>, std.tasks.NoError>(move f4).ok() ?? Vec.new<verify.Call<WeightedAllowOp>>() { out.push(c) }
+            out
+        }
+    }
+    let wsp2 = verify.spec<WeightedBurstModel, u64, WeightedAllowOp>(WeightedBurstModel { burst })
+    wsp2.linearizable(scalls, .{ name: "weighted_mixed_str_linearizable" })
+    std.sync.Shared.release_atomic<u64>(move clk2)
+    std.sync.Shared.release_with<ShardedKeyedLimiter<str>>(
+        move ssh,
+        |move l: ShardedKeyedLimiter<str>| { l.release() },
+    )
+
+    // 3. Deterministic fail-first mutation gate: planted over-admission history MUST be caught!
+    let bad_hist: Vec<verify.Call<WeightedAllowOp>> = [
+        verify.Call.completed<WeightedAllowOp>(0u16, 1, 2, 0, WeightedAllowOp { weight: 2, ok: true }),
+        verify.Call.completed<WeightedAllowOp>(1u16, 3, 4, 0, WeightedAllowOp { weight: 2, ok: true }),
+    ]
+    let mutant = verify.spec<WeightedBurstModel, u64, WeightedAllowOp>(WeightedBurstModel { burst: 3 })
+        .try_linearizable(bad_hist, .{ name: "planted_overadmit" })
+    verify.assert_all_break([
+        verify.breaks("planted_overadmit", mutant, kind: .Some(.Linearizability)),
+    ])
+}

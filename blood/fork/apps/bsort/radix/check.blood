@@ -1,0 +1,369 @@
+/// Parallel delimiter discovery and sorted-order / disorder checking.
+namespace bsort
+
+priv const RDX_FIND_PROBE: u64 = 65_536
+priv const RDX_FIND_PAR_MIN: u64 = 4_194_304
+priv const RDX_FIND_SLICE: u64 = 4_194_304
+
+/// Lowers `stop` monotonically to `min(stop, val)`.
+@inline
+priv fn rdx_stop_mark(stop: std.sync.Atomic<u64>, val: u64) {
+    let cur = stop.load(std.sync.Ordering.Relaxed)
+    while val < cur {
+        let (prev, ok) = stop.compare_exchange(cur, val, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+        if ok { return }
+        cur = prev
+    }
+}
+
+/// Partition `data` into `w` delimiter-aligned slices (`cuts.len() == w + 1`),
+/// given `first` (the index of the first `delim` in `data`, or `data.len`).
+/// Empty slices are possible when one record spans multiple targets.
+priv fn rdx_split(data: [u8], delim: u8, w: u64, first: u64) -> Vec<u64> {
+    let cuts: Vec<u64> = Vec.with_capacity(w + 1)
+    cuts.push(0)
+    let at: u64 = if first < data.len { first + 1 } else { data.len }
+    for i in 0..w {
+        let target = if i + 1 == w { data.len } else { data.len / w * (i + 1) }
+        if target > at {
+            at = std.bytes.find_byte(data, target, data.len, delim)
+            if at < data.len { at += 1 }
+        }
+        cuts.push(at)
+    }
+    cuts
+}
+
+/// Returns the first offset of `delim` in `data`, or `data.len` if absent.
+/// Probes the leading 64 KiB on the caller so dense inputs never wake the pool;
+/// larger scans split across `workers` and stop later lanes once an earlier lane hits.
+priv fn rdx_find_byte_par(data: [u8], delim: u8, workers: u64) -> u64 needs { std.tasks.Tasks } {
+    let n = data.len
+    let probe = rdx_min(n, RDX_FIND_PROBE)
+    let head = std.bytes.find_byte(data, 0, probe, delim)
+    if head < probe || probe == n { return head }
+    let rem = n - probe
+    if workers <= 1 || rem < RDX_FIND_PAR_MIN {
+        return std.bytes.find_byte(data, probe, n, delim)
+    }
+    let w = rdx_min(workers, rem / (RDX_FIND_PAR_MIN / 2))
+    if w <= 1 { return std.bytes.find_byte(data, probe, n, delim) }
+    let best = std.sync.Atomic.new<u64>(n)
+    let slots: Vec<u64> = Vec.filled(w, 0u64)
+    std.tasks.par_for_chunks_mut<u64>(mut slots.view_of_mut(), 1, |i: u64, mut _slot: [u64]| -> () {
+        let lo = probe + rem / w * i
+        let hi = if i + 1 == w { n } else { probe + rem / w * (i + 1) }
+        let at = lo
+        while at < hi {
+            if best.load(std.sync.Ordering.Relaxed) <= at { return }
+            let end = rdx_min(hi, at + RDX_FIND_SLICE)
+            let hit = std.bytes.find_byte(data, at, end, delim)
+            if hit < end {
+                rdx_stop_mark(best, hit)
+                return
+            }
+            at = end
+        }
+    })
+    best.into_inner()
+}
+
+/// Start offset of the record ending at `end` (the delimiter index, or `hi` when
+/// unterminated) inside the delimiter-aligned range starting at `lo`.
+@inline
+priv fn rdx_prev_line_start(data: [u8], lo: u64, end: u64, delim: u8) -> u64 {
+    match std.bytes.rfind_byte(data[lo..end], delim) {
+        .Some(pos) => lo + pos + 1,
+        .None => lo,
+    }
+}
+
+/// Result of checking one delimiter-aligned stripe for ordering.
+@derive(Copy)
+priv struct StripeCheck {
+    priv lines: u64,
+    priv bad: bool,
+    priv bad_lo: u64,
+    priv bad_hi: u64,
+    priv bad_line: u64,
+}
+
+@inline
+priv fn rdx_check_empty() -> StripeCheck {
+    StripeCheck { lines: 0, bad: false, bad_lo: 0, bad_hi: 0, bad_line: 0 }
+}
+
+@inline
+priv fn rdx_words_disorder(pw_le: u64, cw_le: u64, reverse: bool) -> bool {
+    let p = pw_le.swap_bytes()
+    let c = cw_le.swap_bytes()
+    if reverse { p < c } else { p > c }
+}
+
+/// Plain-byte disorder ordering mode (replaces paired boolean parameters).
+@derive(Copy)
+priv enum CheckOrder {
+    Asc,
+    AscUnique,
+    Desc,
+    DescUnique,
+}
+
+@cold
+@overflow(wrap)
+priv fn rdx_tail_disorder_slow(data: [u8], p_lo: u64, p_len: u64, c_lo: u64, c_len: u64, ord: CheckOrder) -> bool {
+    let reverse: bool = ord is .Desc | .DescUnique
+    let unique: bool = ord is .AscUnique | .DescUnique
+    eng_plain_disorder(data[p_lo + 8u64..p_lo + p_len], data[c_lo + 8u64..c_lo + c_len], reverse, unique)
+}
+
+/// Always-inline disorder check for two records >= 8 bytes whose leading 8-byte words already matched.
+/// Compares 8-byte words inline for tails up to 64 bytes (avoiding out-of-line `std.bytes.cmp`),
+/// deferring longer shared prefixes to `rdx_tail_disorder_slow`.
+@inline(always)
+@overflow(wrap)
+priv fn rdx_tail_disorder(data: [u8], p_lo: u64, p_len: u64, c_lo: u64, c_len: u64, ord: CheckOrder) -> bool {
+    let reverse: bool = ord is .Desc | .DescUnique
+    let unique: bool = ord is .AscUnique | .DescUnique
+    let common: u64 = if p_len < c_len { p_len } else { c_len }
+    if common <= 72u64 {
+        let k: u64 = 8u64
+        while k + 8u64 <= common {
+            let pw: u64 = std.bytes.load_u64_le(data, p_lo + k)
+            let cw: u64 = std.bytes.load_u64_le(data, c_lo + k)
+            if pw != cw { return rdx_words_disorder(pw, cw, reverse) }
+            k += 8u64
+        }
+        if k < common {
+            let t: u64 = common - 8u64
+            let pw: u64 = std.bytes.load_u64_le(data, p_lo + t)
+            let cw: u64 = std.bytes.load_u64_le(data, c_lo + t)
+            if pw != cw { return rdx_words_disorder(pw, cw, reverse) }
+        }
+        if p_len == c_len { return unique }
+        return if reverse { p_len < c_len } else { p_len > c_len }
+    }
+    rdx_tail_disorder_slow(data, p_lo, p_len, c_lo, c_len, ord)
+}
+
+/// Inline disorder check when at least one record is shorter than 8 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn rdx_short_disorder(data: [u8], p_lo: u64, p_len: u64, c_lo: u64, c_len: u64, ord: CheckOrder) -> bool {
+    let reverse: bool = ord is .Desc | .DescUnique
+    let unique: bool = ord is .AscUnique | .DescUnique
+    let common: u64 = if p_len < c_len { p_len } else { c_len }
+    let k: u64 = 0u64
+    while k < common {
+        let pb: u8 = data[p_lo + k]
+        let cb: u8 = data[c_lo + k]
+        if pb != cb { return if reverse { pb < cb } else { pb > cb } }
+        k += 1u64
+    }
+    if p_len == c_len { return unique }
+    if reverse { p_len < c_len } else { p_len > c_len }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rdx_stripe_check_core(
+    data: [u8],
+    span: (u64, u64),
+    delim: u8,
+    ord: CheckOrder,
+    stop: std.sync.Atomic<u64>,
+    target: (u64, bool),
+) -> StripeCheck {
+    let (lo, hi) = span
+    let (slot, stop_all) = target
+    let reverse: bool = ord is CheckOrder.Desc | CheckOrder.DescUnique
+    let unique: bool = ord is CheckOrder.AscUnique | CheckOrder.DescUnique
+    let n: u64 = data.len()
+    if lo > hi || hi > n { return rdx_check_empty() }
+    let start = lo
+    let at = lo
+    let lines: u64 = 0
+    let has_prev = false
+    let prev_lo: u64 = 0
+    let prev_len: u64 = 0
+    let prev_w: u64 = 0
+    let blocks: u64 = 0
+    while hi - at >= 64 {
+        if (blocks & 63) == 0 && stop.load(std.sync.Ordering.Relaxed) <= slot {
+            return StripeCheck { lines, bad: true, bad_lo: 0, bad_hi: 0, bad_line: 0 }
+        }
+        blocks += 1
+        let mask = std.bytes.mask64(data, at, delim)
+        while mask != 0 {
+            let hit = at + mask.trailing_zeros()
+            lines += 1
+            let cur_len = hit - start
+            let cur_w: u64 = if cur_len >= 8u64 { std.bytes.load_u64_be(data, start) } else { 0u64 }
+            if has_prev {
+                let bad: bool = if prev_len >= 8u64 && cur_len >= 8u64 {
+                    if prev_w != cur_w {
+                        if reverse { prev_w < cur_w } else { prev_w > cur_w }
+                    } else {
+                        rdx_tail_disorder(data, prev_lo, prev_len, start, cur_len, ord)
+                    }
+                } else {
+                    rdx_short_disorder(data, prev_lo, prev_len, start, cur_len, ord)
+                }
+                if bad {
+                    rdx_stop_mark(stop, if stop_all { 0 } else { slot + 1 })
+                    return StripeCheck { lines, bad: true, bad_lo: start, bad_hi: hit, bad_line: lines }
+                }
+            }
+            has_prev = true
+            prev_lo = start
+            prev_len = cur_len
+            prev_w = cur_w
+            start = hit + 1
+            mask &= mask - 1
+        }
+        at += 64
+    }
+    let scan = if at > start { at } else { start }
+    while start < hi {
+        let hit = std.bytes.find_byte(data, scan, hi, delim)
+        lines += 1
+        let cur_len = hit - start
+        if has_prev && eng_plain_disorder(data[prev_lo..prev_lo + prev_len], data[start..hit], reverse, unique) {
+            rdx_stop_mark(stop, if stop_all { 0 } else { slot + 1 })
+            return StripeCheck { lines, bad: true, bad_lo: start, bad_hi: hit, bad_line: lines }
+        }
+        has_prev = true
+        prev_lo = start
+        prev_len = cur_len
+        start = hit + 1
+        scan = start
+    }
+    StripeCheck { lines, bad: false, bad_lo: 0, bad_hi: 0, bad_line: 0 }
+}
+
+/// Specialized plain-byte ordering scan for ascending non-unique mode (`!reverse && !unique`).
+@overflow(wrap)
+priv fn rdx_stripe_check_asc(
+    data: [u8], lo: u64, hi: u64, delim: u8, stop: std.sync.Atomic<u64>, slot: u64, stop_all: bool,
+) -> StripeCheck {
+    rdx_stripe_check_core(data, (lo, hi), delim, CheckOrder.Asc, stop, (slot, stop_all))
+}
+
+/// Zero-allocation plain-byte ordering scan over `data[lo..hi]`, shared by `-c`
+/// and the presorted fast path. Walks 64-byte delimiter masks and caches the
+/// previous record's leading 8-byte word. When `stop_all` is true any disorder
+/// aborts all lanes; otherwise only lanes strictly after `slot` abort so `-c`
+/// always finds the earliest disorder and exact line count.
+@overflow(wrap)
+priv fn rdx_stripe_check_plain(
+    data: [u8], lo: u64, hi: u64, delim: u8, reverse: bool, unique: bool, stop: std.sync.Atomic<u64>, slot: u64, stop_all: bool,
+) -> StripeCheck {
+    if !reverse && !unique {
+        return rdx_stripe_check_asc(data, lo, hi, delim, stop, slot, stop_all)
+    }
+    let ord: CheckOrder = if reverse {
+        if unique { CheckOrder.DescUnique } else { CheckOrder.Desc }
+    } else {
+        CheckOrder.AscUnique
+    }
+    rdx_stripe_check_core(data, (lo, hi), delim, ord, stop, (slot, stop_all))
+}
+/// Checks up to `pairs` adjacent records following the already-located first
+/// record `data[first_lo..first_hi]` within `hi`.
+priv fn rdx_pairs_after_plain(data: [u8], first_lo: u64, first_hi: u64, hi: u64, delim: u8, reverse: bool, unique: bool, pairs: u64) -> bool {
+    if first_hi >= hi { return false }
+    let prev_lo = first_lo
+    let prev_hi = first_hi
+    let start = first_hi + 1
+    let seen: u64 = 0
+    while seen < pairs && start < hi {
+        let end = std.bytes.find_byte(data, start, hi, delim)
+        if eng_plain_disorder(data[prev_lo..prev_hi], data[start..end], reverse, unique) {
+            return true
+        }
+        if end >= hi { return false }
+        prev_lo = start
+        prev_hi = end
+        start = end + 1
+        seen += 1
+    }
+    false
+}
+
+/// Checks up to `pairs` adjacent records starting at `lo` within `hi`.
+priv fn rdx_head_disorder_plain(data: [u8], lo: u64, hi: u64, delim: u8, reverse: bool, unique: bool, pairs: u64) -> bool {
+    if lo >= hi { return false }
+    let first_hi = std.bytes.find_byte(data, lo, hi, delim)
+    rdx_pairs_after_plain(data, lo, first_hi, hi, delim, reverse, unique, pairs)
+}
+
+/// Cheap O(w) probe before scanning the whole input. Verifies the leading pairs,
+/// every cross-stripe boundary pair (in order across non-empty stripes), and each
+/// stripe's first and last pair without rescanning a known `first` delimiter.
+priv fn rdx_probe_plain_order(data: [u8], cuts: [u64], delim: u8, first: u64, reverse: bool, unique: bool) -> bool {
+    let n = data.len
+    if n == 0 || first + 1 >= n { return true }
+    let has_prev = false
+    let prev_lo: u64 = 0
+    let prev_hi: u64 = 0
+    for i in 0..cuts.len - 1 {
+        let lo = cuts[i]
+        let hi = cuts[i + 1]
+        if lo >= hi { continue }
+        let first_end = if i == 0 { first } else { std.bytes.find_byte(data, lo, hi, delim) }
+        if has_prev && eng_plain_disorder(data[prev_lo..prev_hi], data[lo..first_end], reverse, unique) {
+            return false
+        }
+        let head_pairs: u64 = if !has_prev { 4 } else { 1 }
+        if rdx_pairs_after_plain(data, lo, first_end, hi, delim, reverse, unique, head_pairs) {
+            return false
+        }
+        let last_end = if data[hi - 1] == delim { hi - 1 } else { hi }
+        let last_start = if first_end >= last_end { lo } else { rdx_prev_line_start(data, lo, last_end, delim) }
+        if last_start > lo {
+            let pen_end = last_start - 1
+            let pen_start = rdx_prev_line_start(data, lo, pen_end, delim)
+            if eng_plain_disorder(data[pen_start..pen_end], data[last_start..last_end], reverse, unique) {
+                return false
+            }
+        }
+        prev_lo = last_start
+        prev_hi = last_end
+        has_prev = true
+    }
+    if cuts.len <= 2 && n >= 4096 {
+        let p1 = std.bytes.find_byte(data, n / 3, n, delim)
+        if p1 < n && rdx_head_disorder_plain(data, p1 + 1, n, delim, reverse, unique, 2) { return false }
+        let p2 = std.bytes.find_byte(data, n / 3 * 2, n, delim)
+        if p2 < n && rdx_head_disorder_plain(data, p2 + 1, n, delim, reverse, unique, 2) { return false }
+    }
+    true
+}
+
+/// Checks whether the whole raw buffer is already ordered (strictly when `unique`),
+/// returning `(ordered, total_lines)` without allocating an index.
+priv fn rdx_check_plain_all(data: [u8], cuts: [u64], delim: u8, first: u64, reverse: bool, unique: bool) -> (bool, u64) needs { std.tasks.Tasks } {
+    if !rdx_probe_plain_order(data, cuts, delim, first, reverse, unique) { return (false, 0) }
+    let w = cuts.len - 1
+    let stop = std.sync.Atomic.new<u64>(std.u64.MAX)
+    if w <= 1 {
+        let res = rdx_stripe_check_plain(data, 0, data.len, delim, reverse, unique, stop, 0, true)
+        let _ = stop.into_inner()
+        return (!res.bad, res.lines)
+    }
+    let results: Vec<StripeCheck> = Vec.filled(w, rdx_check_empty())
+    std.tasks.par_for_chunks_mut<StripeCheck>(mut results.view_of_mut(), 1, |i: u64, mut slot: [StripeCheck]| -> () {
+        let lo = cuts[i]
+        let hi = cuts[i + 1]
+        if lo < hi {
+            slot[0] = rdx_stripe_check_plain(data, lo, hi, delim, reverse, unique, stop, i, true)
+        }
+    })
+    let _ = stop.into_inner()
+    let total: u64 = 0
+    for i in 0..w {
+        if results[i].bad { return (false, 0) }
+        total += results[i].lines
+    }
+    (true, total)
+}

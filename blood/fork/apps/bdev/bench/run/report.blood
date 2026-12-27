@@ -1,0 +1,401 @@
+/// `bdev bench-run` suite records and the run report: how each suite's exit code and JSON are
+/// classified (`ok`, `parity_failed`, `error`) exactly as `bench/run` does, the `compress` TSV
+/// parser, and the schema 1 report (`git`, `machine`, `compiler`, `runner`, `suites`,
+/// `summary`) written atomically or to stdout, followed by the optional `--compare`.
+namespace bdev;
+
+/// The scratch files of one suite run.
+pub struct BrFiles {
+    out: str,
+    err: str,
+    data: str,
+}
+
+/// One suite's entry in the report.
+pub struct BrRecord {
+    id: str,
+    status: str,
+    elapsed: u64,
+    parity: bool,
+    data: Option<str>,
+    err: Option<str>,
+}
+
+/// A record with `data` as compact JSON text.
+pub fn br_record(id: str, status: str, elapsed: u64, parity: bool, data: Option<str>, err: Option<str>) -> BrRecord {
+    BrRecord { id: id.clone(), status: status.clone(), elapsed, parity, data: data.clone(), err: err.clone() }
+}
+
+/// `{"id":…,"status":…,"elapsed_ms":…,"parity_ok":…,"data":…,"error":…}`.
+pub fn br_record_json(r: BrRecord) -> str {
+    let data: str = r.data.clone() ?? "null"
+    let err: str = match r.err {
+        .Some(e) => jquote(e),
+        .None => "null",
+    }
+    "{\"id\":${jquote(r.id)},\"status\":${jquote(r.status)},\"elapsed_ms\":${r.elapsed},\"parity_ok\":${if r.parity { "true" } else { "false" }},\"data\":${data},\"error\":${err}}"
+}
+
+/// The first document of a non-empty, valid JSON file (`[ -s f ] && jq empty f`), or `None`.
+pub fn br_data_doc(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if (bench_stat(path) is .Some(st) && st.len > 0u64) == false { return .None }
+    let Some(docs) = br_read_docs(path) else { return .None }
+    .Some(docs.get_cloned(0u64) ?? std.json.Value.Null)
+}
+
+/// `last_err_line`: the last non-blank line of `path`, cut to 300 characters.
+pub fn br_last_err_line(path: str) -> str needs { std.sys.Fs } {
+    let text: str = br_text(path)
+    let last: str = ""
+    for line in bench_lines(text) {
+        let blank: bool = true
+        for i in 0..line.len() {
+            let b: u8 = line.byte(i)
+            if b != ' ' && b != '\t' { blank = false }
+        }
+        if !blank { last = line.clone() }
+    }
+    br_cut_chars(last, 300u64)
+}
+
+/// A shell integer read of jq `-r` text (`[ "$x" -eq 0 ]`), or `None` where `test` would fail.
+priv fn br_shell_int(s: str) -> Option<i64> {
+    let neg: bool = s.starts_with("-")
+    let digits: str = if neg { s[1u64..].clone() } else { s.clone() }
+    if !br_all_digits_pub(digits) || !br_digits_fit(digits) { return .None }
+    let v: i64 = br_digits_value(digits).to_i64()
+    .Some(if neg { 0i64 - v } else { v })
+}
+
+/// `.error // empty` (or any value) as jq `-r` prints it, empty for `null`/`false`.
+priv fn br_opt_raw(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Null => "",
+        std.json.Value.Bool { value: false } => "",
+        _ => br_raw(v),
+    }
+}
+
+/// `.errors[0].error // empty` of cli-suite output.
+priv fn br_first_error(d: std.json.Value) -> str {
+    let errs: std.json.Value = jget(d, "errors")
+    if jtype(errs) != "array" { return "" }
+    let first: std.json.Value = jitems(errs).get_cloned(0u64) ?? std.json.Value.Null
+    if jtype(first) != "object" { return "" }
+    br_opt_raw(jget(first, "error"))
+}
+
+/// Classifies a finished cli-suite run (exit `rc`) from its JSON.
+pub fn br_classify_cli(sid: str, rc: u64, elapsed: u64, f: BrFiles) -> BrRecord needs { std.sys.Fs } {
+    let Some(d) = br_data_doc(f.data) else {
+        let msg: str = br_last_err_line(f.err)
+        return br_record(sid, "error", elapsed, false, .None, .Some(if msg.len() > 0u64 { msg } else { "cli-suite exited ${rc} without JSON output" }))
+    }
+    let parity: std.json.Value = jget(d, "parity")
+    let p_ok: bool = br_is_true(jget(parity, "ok"))
+    let mis_text: str = br_raw(jalt(jget(parity, "mismatches"), br_num_value("0")))
+    let mis: Option<i64> = br_shell_int(mis_text)
+    let wl_fail: u64 = 0u64
+    for t in jitems(jget(d, "tools")) {
+        for wl in jitems(jget(t, "workloads")) {
+            if jstr_is(jget(wl, "status"), "parity_failed") || jget(jget(wl, "parity"), "ok") is std.json.Value.Bool { value: false } { wl_fail += 1u64 }
+        }
+    }
+    let data: str = br_tojson(d)
+    if rc == 0u64 && p_ok && mis == .Some(0i64) && wl_fail == 0u64 {
+        return br_record(sid, "ok", elapsed, true, .Some(data), .None)
+    }
+    if (mis is .Some(n) && n > 0i64) || wl_fail > 0u64 {
+        return br_record(sid, "parity_failed", elapsed, false, .Some(data), .Some("cli-suite parity check failed (exit ${rc}, mismatches ${mis_text})"))
+    }
+    let msg: str = br_first_error(d)
+    br_record(sid, "error", elapsed, false, .Some(data), .Some(if msg.len() > 0u64 { msg } else { "cli-suite exited ${rc}" }))
+}
+
+/// Classifies a finished bsqlite run (exit `rc`) from its JSON.
+pub fn br_classify_bsqlite(sid: str, rc: u64, elapsed: u64, f: BrFiles) -> BrRecord needs { std.sys.Fs } {
+    let docs: Vec<std.json.Value> = if (bench_stat(f.data) is .Some(st) && st.len > 0u64) { br_read_docs(f.data) ?? [] } else { [] }
+    if docs.len() != 1u64 || jtype(docs[0]) != "object" {
+        let msg: str = br_last_err_line(f.err)
+        return br_record(sid, "error", elapsed, false, .None, .Some(if msg.len() > 0u64 { msg } else { "bsqlite exited ${rc} without JSON output" }))
+    }
+    let d: std.json.Value = docs[0].clone()
+    let parity: std.json.Value = jget(d, "parity")
+    let p_ok: bool = br_is_true(jget(parity, "ok"))
+    let mv: std.json.Value = jget(parity, "mismatches")
+    let mis_text: str = match jnum(mv) {
+        .Some(x) => if x == std.f64.floor(x) && x >= 0.0 { br_tojson(mv) } else { "bad" },
+        .None => "bad",
+    }
+    let mis: u64 = if br_all_digits_pub(mis_text) { br_digits_value(mis_text) } else { 1u64 }
+    let mis_shown: str = if br_all_digits_pub(mis_text) { mis_text } else { "1" }
+    let p_st: str = jstr(jget(d, "status")) ?? ""
+    let data: str = br_tojson(d)
+    let err: str = br_opt_raw(jget(d, "error"))
+    if rc == 0u64 && p_st == "ok" && p_ok && mis == 0u64 {
+        return br_record(sid, "ok", elapsed, true, .Some(data), .None)
+    }
+    if p_st == "error" {
+        return br_record(sid, "error", elapsed, false, .Some(data), .Some(if err.len() > 0u64 { err } else { "bsqlite exited ${rc}" }))
+    }
+    if p_st == "parity_failed" || !p_ok || mis > 0u64 {
+        return br_record(sid, "parity_failed", elapsed, false, .Some(data), .Some(if err.len() > 0u64 { err } else { "bsqlite parity check failed (exit ${rc}, mismatches ${mis_shown})" }))
+    }
+    let shown: str = if p_st.len() > 0u64 { p_st } else { "missing" }
+    br_record(sid, "error", elapsed, false, .Some(data), .Some(if err.len() > 0u64 { err } else { "bsqlite exited ${rc} (status: ${shown})" }))
+}
+
+/// `if .[0] != null then "\(.[0].case): \(.[0].error)" else empty end` for blood-test error lists.
+priv fn br_first_case_error(arr: std.json.Value) -> str {
+    if jtype(arr) != "array" { return "" }
+    let first: std.json.Value = jitems(arr).get_cloned(0u64) ?? std.json.Value.Null
+    if jtype(first) != "object" { return "" }
+    "${br_raw(jget(first, "case"))}: ${br_raw(jget(first, "error"))}"
+}
+
+/// Classifies a finished `blood-test` run (exit `rc`) from its JSON.
+pub fn br_classify_blood_test(sid: str, rc: u64, elapsed: u64, f: BrFiles) -> BrRecord needs { std.sys.Fs } {
+    let docs: Vec<std.json.Value> = if (bench_stat(f.data) is .Some(st) && st.len > 0u64) { br_read_docs(f.data) ?? [] } else { [] }
+    if docs.len() != 1u64 || jtype(docs[0]) != "object" {
+        let msg: str = br_last_err_line(f.err)
+        return br_record(sid, "error", elapsed, false, .None, .Some(if msg.len() > 0u64 { msg } else { "blood-test exited ${rc} without JSON output" }))
+    }
+    let d: std.json.Value = docs[0].clone()
+    let p_st: str = br_raw(jalt(jget(d, "status"), std.json.Value.Str { value: "" }))
+    let parity: std.json.Value = jget(d, "parity")
+    let p_ok: bool = br_is_true(jget(parity, "ok"))
+    let mis_raw: str = br_raw(jalt(jget(parity, "mismatches"), br_num_value("0")))
+    let mis_digits: bool = br_all_digits_pub(mis_raw)
+    let mis: u64 = if mis_digits { br_digits_value(mis_raw) } else { 1u64 }
+    let mis_shown: str = if mis_digits { mis_raw } else { "1" }
+    let data: str = br_tojson(d)
+    if rc == 0u64 && p_st == "ok" && p_ok && mis == 0u64 {
+        return br_record(sid, "ok", elapsed, true, .Some(data), .None)
+    }
+    if p_st == "error" {
+        let msg: str = br_first_case_error(jget(d, "errors"))
+        return br_record(sid, "error", elapsed, false, .Some(data), .Some(if msg.len() > 0u64 { msg } else { "blood-test exited ${rc}" }))
+    }
+    if p_st == "parity_failed" || !p_ok || mis > 0u64 {
+        let msg: str = br_first_case_error(jget(parity, "failures"))
+        return br_record(sid, "parity_failed", elapsed, false, .Some(data), .Some(if msg.len() > 0u64 { msg } else { "blood-test parity check failed (exit ${rc}, mismatches ${mis_shown})" }))
+    }
+    let shown: str = if p_st.len() > 0u64 { p_st } else { "missing" }
+    br_record(sid, "error", elapsed, false, .Some(data), .Some("blood-test exited ${rc} (status: ${shown})"))
+}
+
+/// Classifies a finished non-`compress` blood-pkg run: its JSON when it printed JSON, else its
+/// text wrapped as `{output_format, stdout}`.
+pub fn br_classify_pkg(sid: str, fmt: str, rc: u64, elapsed: u64, f: BrFiles) -> BrRecord needs { std.sys.Fs } {
+    let raw: str = br_text(f.out)
+    let data: str = if fmt == "json" && raw.len() > 0u64 && br_read_docs(f.out) is .Some(docs) {
+        br_tojson(docs.get_cloned(0u64) ?? std.json.Value.Null)
+    } else {
+        "{\"output_format\":${jquote(fmt)},\"stdout\":${jquote(raw)}}"
+    }
+    if rc == 0u64 { return br_record(sid, "ok", elapsed, true, .Some(data), .None) }
+    let msg: str = br_last_err_line(f.err)
+    br_record(sid, "error", elapsed, false, .Some(data), .Some(if msg.len() > 0u64 { msg } else { "${sid} exited ${rc}" }))
+}
+
+/// Classifies a finished `ui` run: exit `3` is a failed layout pin or parity gate, and an exit-0
+/// run must print exactly one JSON object with `sizes_ok` and `all_ok` true and a non-empty
+/// `rows` array. Output that is not one object is kept as `{output_format, stdout}`.
+priv fn br_classify_ui(sid: str, fmt: str, rc: u64, elapsed: u64, f: BrFiles) -> BrRecord needs { std.sys.Fs } {
+    let raw: str = br_text(f.out)
+    let docs: Vec<std.json.Value> = if raw.len() > 0u64 { br_read_docs(f.out) ?? [] } else { [] }
+    let json_ok: bool = docs.len() == 1u64 && jtype(docs[0]) == "object"
+    let d: std.json.Value = if json_ok { docs[0].clone() } else { std.json.Value.Null }
+    let data: str = if json_ok { br_tojson(d) } else { "{\"output_format\":${jquote(fmt)},\"stdout\":${jquote(raw)}}" }
+    if rc == 3u64 {
+        let msg: str = br_last_err_line(f.err)
+        return br_record(sid, "parity_failed", elapsed, false, .Some(data), .Some(if msg.len() > 0u64 { msg } else { "ui layout pin or parity gate failed (exit 3)" }))
+    }
+    if rc != 0u64 {
+        let msg: str = br_last_err_line(f.err)
+        return br_record(sid, "error", elapsed, false, .Some(data), .Some(if msg.len() > 0u64 { msg } else { "ui exited ${rc}" }))
+    }
+    if !json_ok { return br_record(sid, "error", elapsed, false, .Some(data), .Some("ui produced malformed or non-object JSON output")) }
+    if !br_is_true(jget(d, "sizes_ok")) || !br_is_true(jget(d, "all_ok")) {
+        return br_record(sid, "parity_failed", elapsed, false, .Some(data), .Some("ui report returned sizes_ok!=true or all_ok!=true"))
+    }
+    let rows: std.json.Value = jget(d, "rows")
+    if jtype(rows) != "array" { return br_record(sid, "error", elapsed, false, .Some(data), .Some("ui report missing rows array")) }
+    if jlen(rows) == 0u64 { return br_record(sid, "error", elapsed, false, .Some(data), .Some("ui produced 0 rows")) }
+    br_record(sid, "ok", elapsed, true, .Some(data), .None)
+}
+
+/// The parsed `compress` TSV: its rows as JSON objects and whether every row was well formed.
+pub struct BrTsv {
+    rows: Vec<str>,
+    ok: bool,
+    rss: str,
+}
+
+/// `parse_compress_tsv`'s `awk` pass over the benchmark's stdout.
+pub fn br_parse_tsv(text: str) -> BrTsv {
+    let rows: Vec<str> = []
+    let bad: bool = false
+    let rss: str = "null"
+    let rss_seen: bool = false
+    let in_tsv: bool = false
+    for line in bench_lines(text) {
+        if !rss_seen && line.starts_with("peak rss ") {
+            let words: Vec<str> = std.text.split(line, " ")
+            if words.len() >= 4u64 && br_all_digits_pub(words[2]) && words[3].starts_with("MiB") {
+                rss = br_num_canon(words[2])
+                rss_seen = true
+            }
+        }
+        if line.starts_with("row\tplain\tcoded\tns\t") {
+            in_tsv = true
+            continue
+        }
+        if !in_tsv { continue }
+        if line.len() == 0u64 {
+            in_tsv = false
+            continue
+        }
+        let f: Vec<str> = std.text.split(line, "\t")
+        let shaped: bool = f.len() >= 6u64 && br_all_digits_pub(f[1]) && br_all_digits_pub(f[2]) && br_all_digits_pub(f[3]) && br_all_digits_pub(f[4]) && br_all_digits_pub(f[5])
+        if !shaped || (f.len() >= 7u64 && !br_all_digits_pub(f[6])) {
+            bad = true
+            continue
+        }
+        let insts: str = if f.len() >= 7u64 { f[6].clone() } else { "0" }
+        rows.push("{\"name\":${jquote(f[0])},\"plain\":${br_num_canon(f[1])},\"coded\":${br_num_canon(f[2])},\"ns\":${br_num_canon(f[3])},\"mb_per_s\":${br_num_canon(f[4])},\"crc32\":${br_num_canon(f[5])},\"retired_insns\":${br_num_canon(insts)}}")
+    }
+    if bad { rows = [] }
+    BrTsv { rows, ok: !bad, rss }
+}
+
+/// `cmd_version`: the first line of `NAME --version 2>&1` under `LC_ALL=C`, at most 160
+/// characters (the shell's "not found" line when `NAME` is missing).
+priv fn br_cmd_version(host: BrHost, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
+    let merged: str = bench_join(host.work, "cmd-version.out")
+    let env: Vec<str> = std.sys.inherited_env()
+    br_env_set(mut env, "LC_ALL", "C")
+    let run: BrProc = br_exec_files([name.clone(), "--version"], "", .Some(env), merged, merged)
+    if !run.spawned { return br_cut_chars("sh: ${name}: command not found", 160u64) }
+    let text: str = br_text(merged)
+    br_cut_chars(std.text.split(text, "\n")[0].clone(), 160u64)
+}
+
+/// Classifies a finished `compress` run from its TSV and stderr.
+pub fn br_classify_compress(host: BrHost, sid: str, rc: u64, elapsed: u64, f: BrFiles) -> BrRecord needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
+    let raw: str = br_text(f.out)
+    let tsv: BrTsv = br_parse_tsv(raw)
+    let zstd: str = br_cmd_version(host, "zstd")
+    let gzip: str = br_cmd_version(host, "gzip")
+    let data: str = "{\"output_format\":\"tsv\",\"rows\":[${std.text.join(tsv.rows, ",")}],\"peak_rss_mib\":${tsv.rss},\"rivals\":{\"zstd\":${jquote(zstd)},\"gzip\":${jquote(gzip)}},\"stdout\":${jquote(raw)}}"
+    let err_text: str = br_text(f.err)
+    let parity_hit: bool = std.text.contains(err_text, "parity failed") || std.text.contains(err_text, "interop failed") || std.text.contains(err_text, "crc changed") || std.text.contains(err_text, "does not decode")
+    if rc == 3u64 || rc == 4u64 || parity_hit {
+        let msg: str = br_last_err_line(f.err)
+        return br_record(sid, "parity_failed", elapsed, false, .Some(data), .Some(if msg.len() > 0u64 { msg } else { "compress parity/interop failed (exit ${rc})" }))
+    }
+    if rc == 0u64 && !tsv.ok { return br_record(sid, "error", elapsed, false, .Some(data), .Some("compress produced malformed TSV output")) }
+    if rc == 0u64 && tsv.rows.len() == 0u64 { return br_record(sid, "error", elapsed, false, .Some(data), .Some("compress produced 0 TSV rows")) }
+    if rc == 0u64 { return br_record(sid, "ok", elapsed, true, .Some(data), .None) }
+    let msg: str = br_last_err_line(f.err)
+    br_record(sid, "error", elapsed, false, .Some(data), .Some(if msg.len() > 0u64 { msg } else { "compress exited ${rc}" }))
+}
+
+/// `date -u +%Y-%m-%dT%H:%M:%SZ` of wall time `ns`.
+pub fn br_utc_seconds(ns: i64) -> str {
+    let dt: std.time.DateTime = std.time.utc(std.time.Timestamp { ns })
+    dt.time.nano = std.time.Nano(0u32)
+    std.time.format_datetime_utc(dt)
+}
+
+/// A JSON string, or `null` when `s` is empty.
+priv fn br_str_or_null(s: str) -> str {
+    if s.len() == 0u64 { "null" } else { jquote(s) }
+}
+
+/// The report's `git` object.
+priv fn br_git_json(repo: str) -> str needs { std.sys.Process } {
+    if !bench_git(repo, ["rev-parse", "--is-inside-work-tree"]).ok { return "{\"sha\":\"unknown\",\"dirty\":false}" }
+    let head: BenchGit = bench_git(repo, ["rev-parse", "HEAD"])
+    let sha: str = if head.ok { bench_chomp(head.out) } else { "unknown" }
+    let st: BenchGit = bench_git(repo, ["status", "--porcelain"])
+    let dirty: bool = st.ok && bench_chomp(st.out).len() > 0u64
+    "{\"sha\":${jquote(sha)},\"dirty\":${if dirty { "true" } else { "false" }}}"
+}
+
+/// `getconf _NPROCESSORS_ONLN` (or `NPROCESSORS_ONLN`), `0` when neither answers digits.
+priv fn br_cores() -> str needs { std.sys.Process } {
+    let v: str = match br_cmd_out(["getconf", "_NPROCESSORS_ONLN"]) {
+        .Some(c) => c,
+        .None => br_cmd_out(["getconf", "NPROCESSORS_ONLN"]) ?? "",
+    }
+    if br_all_digits_pub(v) { br_num_canon(v) } else { "0" }
+}
+
+/// Assembles the schema 1 report text (`jq` pretty form).
+pub fn br_report_text(o: BrOpts, p: BrPlan, st: BrSetup, records: [BrRecord]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let gen: str = br_utc_seconds(std.sys.Clock.wall().ns)
+    let load: str = if br_is_nonneg_num(st.start_load) { br_num_canon(st.start_load) } else { "null" }
+    let gov: str = br_cpu_governor(p.pin) ?? ""
+    let pin: str = br_str_or_null(p.pin)
+    let machine: str = "{\"os\":${jquote(br_uname("-s"))},\"arch\":${jquote(br_uname("-m"))},\"kernel\":${jquote(br_uname("-r"))},\"cores\":${br_cores()},\"load_1m\":${load},\"cpu_governor\":${br_str_or_null(gov)},\"pin_core\":${pin}}"
+    let compiler: str = "{\"path\":${br_str_or_null(st.blood)},\"version\":${br_str_or_null(st.blood_ver)}}"
+    let runner: str = "{\"name\":\"bench/run\",\"version\":1,\"runs\":${br_num_canon(p.runs)},\"check_quiet\":${if o.check_quiet { "true" } else { "false" }},\"max_load\":${br_num_canon(p.max_load)},\"pin_core\":${pin},\"collect_counters\":${if o.collect { "true" } else { "false" }}}"
+    let suites: Vec<str> = []
+    let n_ok: u64 = 0u64
+    let n_skip: u64 = 0u64
+    let n_pf: u64 = 0u64
+    let n_err: u64 = 0u64
+    let all_parity: bool = true
+    for r in records {
+        suites.push(br_record_json(r))
+        if r.status == "ok" { n_ok += 1u64 } else if r.status == "skipped" { n_skip += 1u64 } else if r.status == "parity_failed" { n_pf += 1u64 } else if r.status == "error" { n_err += 1u64 }
+        if !r.parity { all_parity = false }
+    }
+    let parity_ok: bool = n_pf == 0u64 && n_err == 0u64 && all_parity
+    let summary: str = "{\"total\":${records.len()},\"ok\":${n_ok},\"skipped\":${n_skip},\"parity_failed\":${n_pf},\"error\":${n_err},\"parity_ok\":${if parity_ok { "true" } else { "false" }}}"
+    let text: str = "{\"schema\":1,\"generated_at\":${jquote(gen)},\"git\":${br_git_json(o.repo)},\"machine\":${machine},\"compiler\":${compiler},\"runner\":${runner},\"suites\":[${std.text.join(suites, ",")}],\"summary\":${summary}}"
+    br_pretty(br_parse_one(text), false)
+}
+
+/// Writes the report, prints `--compare` when asked, and answers the exit code: `1` on any
+/// parity failure, error, or failed comparison.
+pub fn br_finish(o: BrOpts, p: BrPlan, st: BrSetup, host: BrHost, records: [BrRecord]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { BrDie } {
+    let text: str = br_report_text(o, p, st, records)
+    let report: str = "${host.work}/report.json"
+    let saved: bool = try { std.sys.Fs.write(report, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+    if !saved { fail br_die("failed to assemble JSON report") }
+    // Compare against the original baseline before writing st.out_file so `--compare` targeting
+    // the output path (including the default `bench/out/run.json`) never compares to itself.
+    let cmp_opt: Option<BrCompare> = if o.compare_base.len() > 0u64 {
+        .Some(br_compare(o, o.compare_base, report)?)
+    } else { .None }
+    if st.out_file.len() > 0u64 {
+        if !br_write_file(st.out_file, text, "bench-run") { fail br_die("cannot write ${st.out_file}") }
+        std.sys.Stdio.eprintln("bench/run: wrote ${st.out_file}")
+    } else {
+        let wrote: bool = try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
+        if !wrote { return 2u8 }
+    }
+    let code: u8 = 0u8
+    for r in records {
+        if r.status == "parity_failed" || r.status == "error" { code = 1u8 }
+    }
+    if cmp_opt is .Some(res) {
+        if st.out_file.len() > 0u64 {
+            let wrote: bool = try { std.sys.Stdio.write_out(res.text)?; true } catch { std.sys.IoError { .. } => false }
+            if !wrote { return 2u8 }
+        } else {
+            std.sys.Stdio.eprintln(bench_anchor_end(res.text))
+        }
+        if res.failed { code = 1u8 }
+    }
+    code
+}
+/// The text of `path`, or empty when it cannot be read.
+pub fn br_text(path: str) -> str needs { std.sys.Fs } {
+    match bench_read_text(path) {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+}

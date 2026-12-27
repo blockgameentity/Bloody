@@ -1,0 +1,343 @@
+/// Linux ELF static archives (`--staticlib`): gating, tool selection, argv builders, scratch
+/// ownership, and live archive + `--rt-prefix` (including COMDAT) linking.
+namespace blood.drive_core;
+
+priv fn elf_test_run(argv: Vec<str>) -> Option<std.sys.Output> needs { std.os.Libc } {
+    if argv.len() == 0u64 { return Option.None }
+    let cmd = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i].clone()) }
+    provide { std.sys.SystemProcess } {
+        try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option.None }
+    }
+}
+
+priv fn elf_test_ok(argv: Vec<str>) -> bool needs { std.os.Libc } {
+    match elf_test_run(argv) { Option.Some(o) => exit_code(o.status) == 0u32, Option.None => false }
+}
+
+priv fn elf_test_read(path: str) -> std.bytes.Bytes needs { std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.new()
+    std.os.read_file(path, mut buf)?
+    buf
+}
+
+priv fn elf_test_eq(a: std.bytes.Bytes, b: std.bytes.Bytes) -> bool {
+    let av = a.view_of()
+    let bv = b.view_of()
+    if av.len() != bv.len() { return false }
+    for i in 0..av.len() { if av[i] != bv[i] { return false } }
+    true
+}
+
+priv fn elf_test_outcome(plan: LinkPlan, cc_path: str, scratch: LinkScratch) -> i32 needs { std.os.Libc } {
+    try {
+        let _ = link_static_archive(plan, LinkInputs {}, cc_path, scratch, 0u64)?
+        0
+    } catch {
+        std.os.Errno { code } => code
+        LinkFault.Cc { .. } => -1
+        LinkFault.Spawn { .. } => -2
+    }
+}
+
+test "elf staticlib: target predicates, tool selection policy, keep list and argv builders" {
+    assert LINUX_X64.is_linux() && LINUX_ARM64.is_linux() && LINUX_X64_MUSL.is_linux() && LINUX_ARM64_MUSL.is_linux()
+    assert link_is_linux_elf(LINUX_X64) && link_is_linux_elf(LINUX_ARM64)
+    assert link_is_linux_elf(LINUX_X64_MUSL) && link_is_linux_elf(LINUX_ARM64_MUSL)
+    assert !ANDROID_ARM64.is_linux() && !link_is_linux_elf(ANDROID_ARM64)
+    assert !MACOS_ARM64.is_linux() && !WINDOWS_X64.is_linux() && !WASM32_UNKNOWN.is_linux()
+
+    // Archiver prefers llvm-ar everywhere and only falls back to plain ar on Linux.
+    assert elf_staticlib_ar_program_with(true, .Some("/bin/llvm-ar"), .Some("/bin/ar")) == .Some("/bin/llvm-ar")
+    assert elf_staticlib_ar_program_with(true, .None, .Some("/bin/ar")) == .Some("/bin/ar")
+    assert elf_staticlib_ar_program_with(false, .Some("/opt/llvm/bin/llvm-ar"), .Some("/usr/bin/ar")) == .Some("/opt/llvm/bin/llvm-ar")
+    assert elf_staticlib_ar_program_with(false, .None, .Some("/usr/bin/ar")) is .None
+
+    // objcopy prefers llvm-objcopy everywhere and only falls back to GNU objcopy on same-arch Linux.
+    assert elf_staticlib_objcopy_program_with(true, .Some("/bin/llvm-objcopy"), .Some("/bin/objcopy")) == .Some(ElfObjcopy { path: "/bin/llvm-objcopy", is_gnu: false })
+    assert elf_staticlib_objcopy_program_with(true, .None, .Some("/bin/objcopy")) == .Some(ElfObjcopy { path: "/bin/objcopy", is_gnu: true })
+    assert elf_staticlib_objcopy_program_with(false, .None, .Some("/bin/objcopy")) is .None
+    assert elf_staticlib_objcopy_program_with(false, .Some("/opt/llvm/bin/llvm-objcopy"), .None) == .Some(ElfObjcopy { path: "/opt/llvm/bin/llvm-objcopy", is_gnu: false })
+
+    // Keep list holds sorted @export roots and the five unprefixed host hooks, excluding internals.
+    let keep = elf_staticlib_keep_list(["z_fn", "a_fn", "z_fn", "__blood_rt_init"])
+    assert keep == "a_fn\nblood_cdylib_last_trap\nblood_last_trap_code\nblood_last_trap_msg\nblood_thread_enter\nblood_thread_leave\nz_fn\n"
+
+    // Relative paths starting with '-' or '@' are prefixed with './'; normal paths stay unchanged.
+    assert safe_arg_path("") == ""
+    assert safe_arg_path("-foo") == "./-foo"
+    assert safe_arg_path("@rsp") == "./@rsp"
+    assert safe_arg_path("./-foo") == "./-foo"
+    assert safe_arg_path("./@rsp") == "./@rsp"
+    assert safe_arg_path("normal.o") == "normal.o"
+
+    // Prelink, localize, redefine and archive argv.
+    assert elf_staticlib_prelink_argv("r.rsp", "raw.o", false) == ["-r", "@r.rsp", "-o", "raw.o"]
+    assert elf_staticlib_prelink_argv("r.rsp", "-raw.o", true) == ["-r", "--force-group-allocation", "@r.rsp", "-o", "./-raw.o"]
+    assert elf_staticlib_prelink_argv("r.rsp", "@raw.o", false) == ["-r", "@r.rsp", "-o", "./@raw.o"]
+    assert elf_staticlib_prelink_argv("r.rsp", "raw.o", false, true) == ["--rsp-quoting=posix", "-r", "@r.rsp", "-o", "raw.o"]
+    assert elf_staticlib_prelink_argv("r.rsp", "raw.o", true, false) == ["-r", "--force-group-allocation", "@r.rsp", "-o", "raw.o"]
+
+    // LTO prelink predicate and `ld.lld -r` argv (default O3, numeric opt mapping, PIC, CPU/features, ThinLTO jobs).
+    let base_plan = LinkPlan { objects: ["a.o"], out_path: "liba.a", purpose: EmitPurpose.Release, target: LINUX_X64, kind: LinkKind.StaticLib }
+    assert !elf_staticlib_needs_lto_prelink(base_plan)
+    let thin_plan = LinkPlan { knobs: LinkKnobs { lto: LtoMode.Thin }, ..base_plan.clone() }
+    assert elf_staticlib_needs_lto_prelink(thin_plan)
+    assert elf_staticlib_lto_prelink_argv(thin_plan, "r.rsp", "-prelink.o") == [
+        "--rsp-quoting=posix", "-r", "--lto-O3", "-mllvm", "-relocation-model=pic", "@r.rsp", "-o", "./-prelink.o",
+    ]
+    let full_os = LinkPlan {
+        knobs: LinkKnobs { lto: LtoMode.Full, opt: .Some(OptLevel.Os), thinlto_jobs: .Some(4u64) },
+        lto_cpu: " NATIVE ",
+        lto_features: "+v8.2a,+dotprod",
+        ..base_plan.clone()
+    }
+    assert elf_staticlib_needs_lto_prelink(full_os)
+    assert elf_staticlib_lto_prelink_argv(full_os, "r.rsp", "prelink.o") == [
+        "--rsp-quoting=posix", "-r", "--lto-O2", "-mllvm", "-relocation-model=pic",
+        "-mllvm", "-mattr=+v8.2a,+dotprod", "@r.rsp", "-o", "prelink.o",
+    ]
+    let thin_tuned = LinkPlan {
+        knobs: LinkKnobs { lto: LtoMode.Thin, opt: .Some(OptLevel.O1), thinlto_jobs: .Some(999u64) },
+        lto_cpu: "x86-64-v3",
+        ..base_plan.clone()
+    }
+    assert elf_staticlib_lto_prelink_argv(thin_tuned, "r.rsp", "@prelink.o") == [
+        "--rsp-quoting=posix", "-r", "--lto-O1", "-mllvm", "-relocation-model=pic",
+        "--thinlto-jobs=$THINLTO_MAX_JOBS", "-mllvm", "-mcpu=x86-64-v3", "@r.rsp", "-o", "./@prelink.o",
+    ]
+    let thin_oz = LinkPlan { knobs: LinkKnobs { lto: LtoMode.Thin, opt: .Some(OptLevel.Oz), thinlto_jobs: .Some(0u64) }, ..base_plan }
+    assert elf_staticlib_lto_prelink_argv(thin_oz, "r.rsp", "prelink.o") == [
+        "--rsp-quoting=posix", "-r", "--lto-O2", "-mllvm", "-relocation-model=pic", "@r.rsp", "-o", "prelink.o",
+    ]
+    assert elf_staticlib_localize_argv("k.list", "raw.o", "loc.o") == ["--keep-global-symbols=k.list", "raw.o", "loc.o"]
+    assert elf_staticlib_localize_argv("k.list", "@raw.o", "-loc.o") == ["--keep-global-symbols=k.list", "./@raw.o", "./-loc.o"]
+    let red = elf_staticlib_redefine_argv("liba", "loc.o", "prelink.o")
+    assert red.len() == 12u64
+    assert red[0] == "--redefine-sym" && red[1] == "blood_thread_enter=liba_thread_enter"
+    assert red[8] == "--redefine-sym" && red[9] == "blood_cdylib_last_trap=liba_cdylib_last_trap"
+    assert red[10] == "loc.o" && red[11] == "prelink.o"
+    let red_guarded = elf_staticlib_redefine_argv("liba", "-loc.o", "@prelink.o")
+    assert red_guarded[10] == "./-loc.o" && red_guarded[11] == "./@prelink.o"
+    assert elf_staticlib_ar_argv("out.a", "@r.rsp") == ["rcsD", "out.a", "@r.rsp"]
+    assert elf_staticlib_ar_argv("-out.a", "prelink.o") == ["rcsD", "./-out.a", "prelink.o"]
+    assert elf_staticlib_ar_argv("@out.a", "@r.rsp") == ["rcsD", "./@out.a", "@r.rsp"]
+    assert elf_staticlib_ar_argv("out.a", "@r.rsp", true) == ["--rsp-quoting=posix", "rcsD", "out.a", "@r.rsp"]
+    assert elf_staticlib_ar_argv("out.a", "prelink.o", true) == ["rcsD", "out.a", "prelink.o"]
+    assert elf_staticlib_ar_argv("out.a", "@r.rsp", false) == ["rcsD", "out.a", "@r.rsp"]
+    // llvm-ar detection is case-insensitive, strips an optional .exe, and accepts versioned names.
+    assert elf_staticlib_ar_is_llvm("/opt/llvm/bin/llvm-ar")
+    assert elf_staticlib_ar_is_llvm("/usr/bin/llvm-ar-18")
+    assert elf_staticlib_ar_is_llvm("llvm-ar.exe")
+    assert elf_staticlib_ar_is_llvm("LLVM-AR.EXE")
+    assert elf_staticlib_ar_is_llvm("LLVM-AR-21.EXE")
+    assert elf_staticlib_ar_is_llvm("LlVm-Ar-19.eXe")
+    assert elf_staticlib_ar_is_llvm("C:\\Program Files\\LLVM\\bin\\LLVM-AR.EXE")
+    assert elf_staticlib_ar_is_llvm("C:\\LLVM\\bin\\LLVM-AR-21.EXE")
+    assert !elf_staticlib_ar_is_llvm("/usr/bin/ar")
+    assert !elf_staticlib_ar_is_llvm("/usr/bin/llvm-archive")
+    assert !elf_staticlib_ar_is_llvm("llvm-archive.exe")
+    assert !elf_staticlib_ar_is_llvm("LLVM-ARCHIVE.EXE")
+    assert !elf_staticlib_ar_is_llvm("my-llvm-ar")
+    assert !elf_staticlib_ar_is_llvm("llvm-ar.exe.bak")
+    assert !elf_staticlib_ar_is_llvm("llvm-ar2")
+    assert !elf_staticlib_ar_is_llvm("")
+    assert elf_staticlib_ar_argv("out.a", "@r.rsp", elf_staticlib_ar_is_llvm("C:\\LLVM\\bin\\LLVM-AR-21.EXE")) == ["--rsp-quoting=posix", "rcsD", "out.a", "@r.rsp"]
+    assert elf_staticlib_ar_argv("out.a", "@r.rsp", elf_staticlib_ar_is_llvm("LLVM-ARCHIVE.EXE")) == ["rcsD", "out.a", "@r.rsp"]
+}
+
+test "elf staticlib: preserves pre-existing scratch entries on EEXIST and sweeps owned scratch on failure" {
+    provide { std.os.Libc } {
+        let cc = cc_program()
+        if elf_staticlib_ar_program(cc) is .None { return }
+        let dir = scratch_work_dir("elf-static-own")?
+        defer { std.os.remove_all(dir) ?? () }
+        let out = path_join_sep(dir, "libfoo.a")
+        let plain = LinkPlan {
+            objects: [path_join_sep(dir, "missing.o")],
+            out_path: out.clone(),
+            kind: LinkKind.StaticLib,
+            target: LINUX_X64,
+        }
+
+        // 1. Pre-existing .rsp is refused with EEXIST and preserved untouched.
+        let s1 = LinkScratch.of(out, 42i32, 1u64)
+        write_file_bytes(s1.rsp, b"keep-rsp")?
+        assert elf_test_outcome(plain, cc, s1) == std.os.EEXIST
+        assert std.bytes.to_str(elf_test_read(s1.rsp)?.view_of())? == "keep-rsp"
+
+        // 2. Pre-existing .tmp is refused with EEXIST and preserved untouched; owned .rsp is swept.
+        let s2 = LinkScratch.of(out, 42i32, 2u64)
+        write_file_bytes(s2.tmp, b"keep-tmp")?
+        assert elf_test_outcome(plain, cc, s2) == std.os.EEXIST
+        assert std.bytes.to_str(elf_test_read(s2.tmp)?.view_of())? == "keep-tmp"
+        assert !std.os.exists(s2.rsp)?
+
+        // 3. Failing ar removes owned .rsp and leaves no .tmp behind.
+        let s3 = LinkScratch.of(out, 42i32, 3u64)
+        let rc3 = elf_test_outcome(plain, cc, s3)
+        assert rc3 == -1 || rc3 == -2
+        assert !std.os.exists(s3.rsp)? && !std.os.exists(s3.tmp)?
+
+        // 4. With --rt-prefix, a pre-existing .rsp.d directory fails EEXIST untouched and sweeps .rsp.
+        if elf_staticlib_objcopy_program(LINUX_X64, cc) is .Some(oc)
+            && elf_staticlib_ld_program(LINUX_X64, cc, oc.is_gnu) is .Some
+        {
+            let pref = LinkPlan {
+                objects: [path_join_sep(dir, "missing.o")],
+                out_path: out.clone(),
+                kind: LinkKind.StaticLib,
+                target: LINUX_X64,
+                rt_prefix: "pfx",
+            }
+            let s4 = LinkScratch.of(out, 42i32, 4u64)
+            let d4 = "${s4.rsp}.d"
+            std.os.mkdir(d4, 448u32)?
+            let inner = path_join_sep(d4, "keep")
+            write_file_bytes(inner, b"keep-dir")?
+            assert elf_test_outcome(pref, cc, s4) == std.os.EEXIST
+            assert std.bytes.to_str(elf_test_read(inner)?.view_of())? == "keep-dir"
+            assert !std.os.exists(s4.rsp)?
+        }
+
+        // 5. With LTO (and no --rt-prefix), a pre-existing .rsp.d also fails EEXIST untouched and sweeps .rsp.
+        if elf_staticlib_lld_program(LINUX_X64, cc) is .Some {
+            let lto_p = LinkPlan {
+                objects: [path_join_sep(dir, "missing.o")],
+                out_path: out,
+                purpose: EmitPurpose.Release,
+                kind: LinkKind.StaticLib,
+                target: LINUX_X64,
+                knobs: LinkKnobs { lto: LtoMode.Thin },
+            }
+            let s5 = LinkScratch.of(lto_p.out_path, 42i32, 5u64)
+            let d5 = "${s5.rsp}.d"
+            std.os.mkdir(d5, 448u32)?
+            let inner = path_join_sep(d5, "keep")
+            write_file_bytes(inner, b"keep-lto-dir")?
+            assert elf_test_outcome(lto_p, cc, s5) == std.os.EEXIST
+            assert std.bytes.to_str(elf_test_read(inner)?.view_of())? == "keep-lto-dir"
+            assert !std.os.exists(s5.rsp)?
+        }
+    }
+}
+
+test "elf staticlib: builds deterministic plain and prefixed archives and links two prefixed archives with COMDAT" {
+    let host = host_target()
+    if !link_is_linux_elf(host) { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("elf-static-e2e")?
+        defer { std.os.remove_all(dir) ?? () }
+        let cc = cc_program()
+        for (name, id, cval) in [("liba", 10u64, 100u64), ("libb", 20u64, 200u64)] {
+            let src = "__attribute__((visibility(\"hidden\"))) int __blood_rt_shared = $id;\nstatic __thread int code;\nint blood_thread_enter(void) { return 0; }\nvoid blood_thread_leave(void) { }\nint blood_last_trap_code(void) { return code; }\nconst char *blood_last_trap_msg(void) { return \"$name\"; }\nint blood_cdylib_last_trap(void) { return code != 0; }\nextern int call_comdat_${name}(void);\nint ${name}_go(int x) { code = x; return x + __blood_rt_shared + call_comdat_${name}(); }\n"
+            write_rsp("$dir/$name.c", src)?
+            let ll = "target triple = \"${host.triple()}\"\n$$shared_glue = comdat any\ndefine linkonce_odr hidden i32 @shared_glue() comdat { ret i32 $cval }\ndefine i32 @call_comdat_${name}() { %r = call i32 @shared_glue() ret i32 %r }\n"
+            write_rsp("$dir/${name}_cd.ll", ll)?
+            assert elf_test_ok([cc.clone(), "-c", "-O1", "-fPIC", "$dir/$name.c", "-o", "$dir/$name.o"])
+            assert elf_test_ok([cc.clone(), "-Wno-override-module", "-c", "-O0", "-fPIC", "$dir/${name}_cd.ll", "-o", "$dir/${name}_cd.o"])
+            let objs: Vec<str> = ["$dir/$name.o", "$dir/${name}_cd.o"]
+            let plain1 = "$dir/plain1_$name.a"
+            let plain2 = "$dir/plain2_$name.a"
+            let _ = link_objects_with(LinkPlan { objects: objs.clone(), out_path: plain1.clone(), purpose: EmitPurpose.Release, target: host, kind: LinkKind.StaticLib }, LinkInputs {}, cc)?
+            let _ = link_objects_with(LinkPlan { objects: objs.clone(), out_path: plain2.clone(), purpose: EmitPurpose.Release, target: host, kind: LinkKind.StaticLib }, LinkInputs {}, cc)?
+            assert elf_test_eq(elf_test_read(plain1)?, elf_test_read(plain2)?)
+            if name == "liba" {
+                let bytes = elf_test_read(plain1)?
+                assert link_bytes_has(bytes.view_of(), "!<arch>")
+                // Replacing an existing archive never keeps stale members from the prior output.
+                let _ = link_objects_with(LinkPlan { objects: ["$dir/liba.o"], out_path: plain1.clone(), purpose: EmitPurpose.Release, target: host, kind: LinkKind.StaticLib }, LinkInputs {}, cc)?
+                let shrunk = elf_test_read(plain1)?
+                assert !link_bytes_has(shrunk.view_of(), "liba_cd.o")
+            }
+            let pref1 = "$dir/$name.a"
+            let pref2 = "$dir/${name}_2.a"
+            let _ = link_objects_with(LinkPlan { objects: objs.clone(), out_path: pref1.clone(), purpose: EmitPurpose.Release, target: host, kind: LinkKind.StaticLib, export_symbols: .Some(["${name}_go"]), rt_prefix: name.clone() }, LinkInputs {}, cc)?
+            let _ = link_objects_with(LinkPlan { objects: objs, out_path: pref2.clone(), purpose: EmitPurpose.Release, target: host, kind: LinkKind.StaticLib, export_symbols: .Some(["${name}_go"]), rt_prefix: name.clone() }, LinkInputs {}, cc)?
+            assert elf_test_eq(elf_test_read(pref1)?, elf_test_read(pref2)?)
+            let nm_opt: Option<str> = match find_host_tool_for_cc("llvm-nm", ToolKind.Llvm, cc) {
+                .Some(p) => Option.Some(p)
+                .None => find_host_tool("nm", ToolKind.Plain)
+            }
+            let Option.Some(nm) = nm_opt else {
+                assert false
+                return
+            }
+            let Option.Some(syms) = elf_test_run([nm, "-g", "--defined-only", pref1]) else {
+                assert false
+                return
+            }
+            assert exit_code(syms.status) == 0u32
+            assert syms.stdout.contains(" ${name}_go\n")
+            for h in cdylib_host_hooks_for(name) { assert syms.stdout.contains(" $h\n") }
+            assert !syms.stdout.contains("blood_")
+            assert !syms.stdout.contains("call_comdat_")
+        }
+        write_rsp("$dir/main.c", "#include <stdio.h>\nint liba_go(int); int libb_go(int);\nint liba_last_trap_code(void); int libb_last_trap_code(void);\nint main(void) {\n  int ga = liba_go(1), gb = libb_go(2);\n  if (ga != 111 || gb != 222) return 1;\n  if (liba_last_trap_code() != 1 || libb_last_trap_code() != 2) return 2;\n  puts(\"OK\");\n  return 0;\n}\n")?
+        assert elf_test_ok([cc.clone(), "$dir/main.c", "$dir/liba.a", "$dir/libb.a", "-o", "$dir/app"])
+        let Option.Some(ran) = elf_test_run(["$dir/app"]) else { assert false; return }
+        assert exit_code(ran.status) == 0u32 && ran.stdout.contains("OK")
+    }
+}
+
+test "elf staticlib: lowers ThinLTO and FullLTO bitcode to deterministic PIC ELF archives linked by GNU ld" {
+    let host = host_target()
+    if !link_is_linux_elf(host) { return }
+    provide { std.os.Libc } {
+        let cc = cc_program()
+        if !link_cc_is_clang(cc) || !elf_test_ok([cc.clone(), "--version"]) || elf_staticlib_ar_program(cc) is .None || elf_staticlib_lld_program(host, cc) is .None { return }
+        let dir = scratch_work_dir("elf-static-lto")?
+        defer { std.os.remove_all(dir) ?? () }
+        let lib_c = "static __thread int tls_slot = 0;\nint blood_thread_enter(void) { return 0; }\nvoid blood_thread_leave(void) { }\nint blood_last_trap_code(void) { return tls_slot; }\nconst char *blood_last_trap_msg(void) { return \"ok\"; }\nint blood_cdylib_last_trap(void) { return 0; }\nextern const char *ir_msg(void);\nextern int ir_comdat(void);\nint add_one(int x) { tls_slot = x; return x + ir_comdat() + (int)(ir_msg()[0] == 'h'); }\n"
+        write_rsp("$dir/lib.c", lib_c)?
+        // Omit any `PIC Level` module flag (matching Blood's emitted `.ll` units) so a missing
+        // `-mllvm -relocation-model=pic` produces non-PIC relocations rejected by PIE/shared links.
+        let lib_ll = "target triple = \"${host.triple()}\"\n$$c_glue = comdat any\n@msg = private unnamed_addr constant [3 x i8] c\"hi\\00\"\ndefine linkonce_odr hidden i32 @c_glue() comdat { ret i32 1 }\ndefine i32 @ir_comdat() { %r = call i32 @c_glue() ret i32 %r }\ndefine ptr @ir_msg() { ret ptr @msg }\n"
+        write_rsp("$dir/lib_ir.ll", lib_ll)?
+        let main_c = "#include <stdio.h>\nint add_one(int);\nint main(void) { if (add_one(40) != 42) return 1; puts(\"OK\"); return 0; }\n"
+        write_rsp("$dir/main.c", main_c)?
+        let gnu_cc: str = match find_host_tool("gcc", ToolKind.Plain) {
+            .Some(g) => g
+            .None => cc.clone()
+        }
+        let has_bfd = find_host_tool("ld.bfd", ToolKind.Plain) is .Some
+        for (tag, mode, flto) in [("thin", LtoMode.Thin, "-flto=thin"), ("full", LtoMode.Full, "-flto=full")] {
+            assert elf_test_ok([cc.clone(), "-c", "-O3", "-fPIC", flto.clone(), "$dir/lib.c", "-o", "$dir/lib_$tag.o"])
+            assert elf_test_ok([cc.clone(), "-Wno-override-module", "-c", "-O3", "-fPIC", flto.clone(), "$dir/lib_ir.ll", "-o", "$dir/ir_$tag.o"])
+            let objs: Vec<str> = ["$dir/lib_$tag.o", "$dir/ir_$tag.o"]
+            let a1 = "$dir/plain1_$tag.a"
+            let a2 = "$dir/plain2_$tag.a"
+            let plan = LinkPlan {
+                objects: objs.clone(),
+                out_path: a1.clone(),
+                purpose: EmitPurpose.Release,
+                target: host,
+                kind: LinkKind.StaticLib,
+                knobs: LinkKnobs { lto: mode, opt: .Some(OptLevel.O3) },
+            }
+            let _ = link_objects_with(plan.clone(), LinkInputs {}, cc)?
+            let _ = link_objects_with(LinkPlan { out_path: a2.clone(), ..plan.clone() }, LinkInputs {}, cc)?
+            let bytes = elf_test_read(a1)?
+            assert elf_test_eq(bytes, elf_test_read(a2)?)
+            assert link_bytes_has(bytes.view_of(), "!<arch>")
+            assert link_bytes_has(bytes.view_of(), "prelink.o")
+            assert !link_bytes_has(bytes.view_of(), ".llvmbc")
+            if has_bfd {
+                let pie_argv: Vec<str> = [gnu_cc.clone(), "-fPIE", "-pie", "-fuse-ld=bfd", "$dir/main.c", a1.clone(), "-o", "$dir/app_$tag"]
+                assert elf_test_ok(pie_argv)
+                let Option.Some(ran) = elf_test_run(["$dir/app_$tag"]) else { assert false; return }
+                assert exit_code(ran.status) == 0u32 && ran.stdout.contains("OK")
+                assert elf_test_ok([gnu_cc.clone(), "-shared", "-fPIC", "-fuse-ld=bfd", "-Wl,--whole-archive", a1, "-Wl,--no-whole-archive", "-o", "$dir/lib_$tag.so"])
+                if elf_staticlib_objcopy_program(host, cc) is .Some(oc)
+                    && (!oc.is_gnu || elf_staticlib_ld_program(host, cc, true) is .Some)
+                {
+                    let pfx_a = "$dir/pfx_$tag.a"
+                    let _ = link_objects_with(LinkPlan { out_path: pfx_a.clone(), export_symbols: .Some(["add_one"]), rt_prefix: "mylib", ..plan }, LinkInputs {}, cc)?
+                    assert elf_test_ok([gnu_cc.clone(), "-fPIE", "-pie", "-fuse-ld=bfd", "$dir/main.c", pfx_a, "-o", "$dir/app_pfx_$tag"])
+                    let Option.Some(ran_p) = elf_test_run(["$dir/app_pfx_$tag"]) else { assert false; return }
+                    assert exit_code(ran_p.status) == 0u32 && ran_p.stdout.contains("OK")
+                }
+            }
+        }
+    }
+}

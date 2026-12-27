@@ -1,0 +1,2010 @@
+namespace bsqlite
+
+// WAL writer/reader concurrency: shared presence, transaction write-lock
+// scoping, deferred snapshot validation, busy_timeout waits and lock cleanup.
+
+priv fn wc_int(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let result = db.query(sql)?
+    if result.cell(0, 0) is .Some && result.rows[0].vals[0] is .Int(n) { return n }
+    fail Error.Corrupt
+}
+
+priv fn wc_integer_cell(value: OwnedVal) -> i64 fails { Error } {
+    if value is .Int(n) { return n }
+    fail Error.Corrupt
+}
+
+priv fn wc_stmt_int(st: Statement, column: u32) -> i64 fails { Error } {
+    wc_integer_cell(st.column(column)?)?
+}
+
+priv fn wc_finish_stmt(move st: Statement, mut db: Database) -> bool needs { std.sys.Fs } {
+    match Statement.finish(move st, mut db) {
+        .Closed => true,
+        .Failed(e) => { let _ = e; false },
+        .WrongOwner(still_live) => { release_statement(move still_live); false },
+    }
+}
+
+priv fn wc_seed(path: str, scratch: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer(path, scratch)?
+    defer close_database_with(move db, .Keep)
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,0),(2,0)")?
+}
+
+priv fn wc_write_lock_free(path: str, scratch: str) -> bool needs { std.sys.Fs } {
+    let db = match (try Database.open_writer(path, scratch)) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    let got: bool = try {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        true
+    } catch { e => { let _ = e; false } }
+    if got { let _ = try db.exec("ROLLBACK") }
+    Database.close(move db)
+    got
+}
+
+@derive(Copy)
+priv struct WcContendResult { started: bool, elapsed_ns: u64, worker: i32, busy: bool }
+
+priv fn wc_holder(path: str, scratch: str, ready: std.sync.Atomic<u32>, hold_ns: u64) -> i32 needs { std.sys.Fs } {
+    let db = match (try Database.open_writer(path, scratch)) {
+        .Ok(d) => d,
+        .Err(_) => { let _ = ready.store(91u32, std.sync.Ordering.Release); return -1 },
+    }
+    let begun: bool = try {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        true
+    } catch { e => { let _ = e; false } }
+    if !begun {
+        let _ = ready.store(92u32, std.sync.Ordering.Release)
+        Database.close(move db)
+        return -2
+    }
+    let _ = ready.store(1u32, std.sync.Ordering.Release)
+    let nap = std.sync.WaitFlag.new()
+    let _ = nap.wait_timeout(hold_ns)
+    std.sync.WaitFlag.close(move nap)
+    let ended: bool = try {
+        let _ = db.exec("COMMIT")?
+        true
+    } catch { e => { let _ = e; false } }
+    Database.close(move db)
+    if ended { 0 } else { -3 }
+}
+
+priv fn wc_contend_elapsed(path: str, scratch: str, timeout_ms: i64, hold_ns: u64) -> WcContendResult needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let db = Database.open_writer(path, scratch)?
+    Database.set_busy_timeout(mut db, std.time.millis(timeout_ms))
+    let ready = std.sync.Atomic.new<u32>(0u32)
+    let outcome = WcContendResult { started: false, elapsed_ns: 0u64, worker: 0, busy: false }
+    let failure: Option<Error> = .None
+    scope {
+        let t = fork { wc_holder(path, scratch, ready, hold_ns) }
+        let spin = std.sync.WaitFlag.new()
+        for _ in 0..4000u64 {
+            if ready.load(std.sync.Ordering.Acquire) != 0u32 { break }
+            let _ = spin.wait_timeout(1_000_000u64)
+        }
+        std.sync.WaitFlag.close(move spin)
+        let at = std.perf.now_ns()
+        let begin_busy = false
+        let begin_ok: bool = try {
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            true
+        } catch {
+            e => {
+                if e is .Busy { begin_busy = true } else { failure = .Some(e) }
+                false
+            }
+        }
+        let took = std.perf.now_ns() - at
+        if begin_ok { let _ = try db.exec("ROLLBACK") }
+        let worker = match std.tasks.Task.join(move t) {
+            .Ok(v) => v,
+            .Err(_) => -9,
+        }
+        outcome = WcContendResult { started: begin_ok, elapsed_ns: took, worker, busy: begin_busy }
+    }
+    let _ = std.sync.Atomic.into_inner<u32>(move ready)
+    Database.close(move db)
+    if failure is .Some(e) { fail e }
+    outcome
+}
+
+/// Race both an absent-file lease and a fresh open against the final unlink.
+priv layer Fs.CreateOnWalUnlink(
+    peer: std.sync.Shared<std.sync.Mutex<Database>>,
+    busy: std.sync.Shared<std.sync.Mutex<Option<bool>>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path == "/db-wal" {
+            let refused = peer.with_mutex { db => (try db.exec("PRAGMA journal_mode=WAL")) is .Err(.Busy) }
+            let blocked = (try wc_seed("/db", "/")) is .Err(.Busy)
+            busy.with_mutex { seen => seen = .Some((seen ?? true) && refused && blocked) }
+        }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+/// Read a little-endian `u16` at `at` for WAL-index hash slot reads.
+priv fn le16(b: [u8], at: u64) -> u16 fails { Error } {
+    if !span_ok(b, at, 2) { fail .Corrupt }
+    std.bytes.load_u16_le(b, at)
+}
+
+test "wal concurrency: simultaneous WAL creation preserves the winning commit" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let peer = std.sync.Shared.new_mutex(Database.open_writer("/db", "/")?)
+            defer std.sync.Shared.release_mutex_with(move peer) { move db => Database.close(move db) }
+            let busy = std.sync.Shared.new_mutex(Option<bool>.None)
+            defer std.sync.Shared.release_mutex(move busy)
+            provide { Fs.CreateOnWalUnlink(peer, busy) } {
+                wc_seed("/db", "/")?
+            }
+            assert (busy.with_mutex { seen => seen == .Some(true) })
+            let db = Database.open_writer("/db", "/")?
+            defer Database.close(move db)
+            assert wc_int(mut db, "SELECT count(*) FROM t")? == 2
+            assert q_text(mut db, "PRAGMA journal_mode")? == "wal"
+            let _ = db.exec("PRAGMA journal_mode=WAL; INSERT INTO t VALUES(3,0)")?
+            assert wc_int(mut db, "SELECT count(*) FROM t")? == 3
+        }
+    }
+}
+
+priv layer Fs.SidecarOnWalUnlink(sidecar: str): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove(path)?
+        if path == "/db-wal" { std.sys.Fs.write(sidecar, [42])? }
+    }
+    ..
+}
+
+test "wal concurrency: a sidecar appearing after the probe blocks page one publication" {
+    for sidecar in ["/db-shm", "/db-wal", "/db-journal"] {
+        provide { std.sys.MemFs } {
+            let db = Database.open_writer("/db", "/")?
+            defer Database.close(move db)
+            provide { Fs.SidecarOnWalUnlink(sidecar) } {
+                assert (try db.exec("PRAGMA journal_mode=WAL")) is .Err(.Busy)
+            }
+            assert std.sys.Fs.stat("/db")?.len == 0
+            assert std.sys.Fs.stat(sidecar)?.len == 1
+        }
+    }
+}
+
+test "wal concurrency: idle WAL writers coexist and refresh after each other's commits" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let a = Database.open_writer("/db", "/")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/db", "/")?
+        defer Database.close(move b)
+        let _ = a.exec("BEGIN IMMEDIATE; UPDATE t SET v=1 WHERE k=1; COMMIT")?
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 1
+        let _ = b.exec("BEGIN IMMEDIATE; UPDATE t SET v=2 WHERE k=1; COMMIT")?
+        assert wc_int(mut a, "SELECT v FROM t WHERE k=1")? == 2
+        let reader = Database.open("/db")?
+        defer Database.close(move reader)
+        assert wc_int(mut reader, "SELECT v FROM t WHERE k=1")? == 2
+        let _ = a.exec("UPDATE t SET v=3 WHERE k=1")?
+        assert wc_int(mut reader, "SELECT v FROM t WHERE k=1")? == 3
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 3
+        let _ = b.exec("BEGIN IMMEDIATE")?
+        assert !wc_write_lock_free("/db", "/")
+        let _ = b.exec("ROLLBACK")?
+        assert wc_write_lock_free("/db", "/")
+    }
+}
+
+test "wal concurrency: reader statement keeps its snapshot while a writer commits" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let reader = Database.open("/db")?
+        defer Database.close(move reader)
+        let st = reader.prepare("SELECT k, v FROM t ORDER BY k")?
+        let run: Result<(), Error> = try {
+            assert st.step(mut reader)? == .Row
+            assert wc_stmt_int(st, 1)? == 0
+            let writer = Database.open_writer("/db", "/")?
+            defer Database.close(move writer)
+            let _ = writer.exec("UPDATE t SET v=7")?
+            assert st.step(mut reader)? == .Row
+            assert wc_stmt_int(st, 1)? == 0
+            assert st.step(mut reader)? == .Done
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        let finished: Result<(), Error> = match Statement.finish(move st, mut reader) {
+            .Closed => Result.Ok(()),
+            .Failed(e) => Result.Err(e),
+            .WrongOwner(still_live) => { release_statement(move still_live); Result.Err(Error.Usage) },
+        }
+        if run is .Err(e) { fail e }
+        if finished is .Err(e) { fail e }
+        assert wc_int(mut reader, "SELECT sum(v) FROM t")? == 14
+    }
+}
+
+test "wal concurrency: BEGIN IMMEDIATE holds the WAL write lock before any page edit" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let a = Database.open_writer("/db", "/")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/db", "/")?
+        defer Database.close(move b)
+        let _ = a.exec("BEGIN IMMEDIATE")?
+        assert !wc_write_lock_free("/db", "/")
+        assert (try b.exec("BEGIN IMMEDIATE")) is .Err(.Busy)
+        assert !in_transaction(b.session.pager)
+        assert (try b.exec("BEGIN EXCLUSIVE")) is .Err(.Busy)
+        assert !in_transaction(b.session.pager)
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 0
+        let _ = a.exec("ROLLBACK")?
+        assert wc_write_lock_free("/db", "/")
+        let _ = b.exec("BEGIN IMMEDIATE; UPDATE t SET v=4 WHERE k=1; COMMIT")?
+        assert wc_int(mut a, "SELECT v FROM t WHERE k=1")? == 4
+    }
+}
+
+test "wal concurrency: stale BEGIN DEFERRED snapshot fails Busy on first write and keeps newer WAL frames" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let a = Database.open_writer("/db", "/")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/db", "/")?
+        defer Database.close(move b)
+        let _ = a.exec("BEGIN DEFERRED")?
+        assert wc_int(mut a, "SELECT v FROM t WHERE k=1")? == 0
+        let _ = b.exec("BEGIN IMMEDIATE; UPDATE t SET v=5 WHERE k=1; COMMIT")?
+        assert wc_int(mut a, "SELECT v FROM t WHERE k=1")? == 0
+        assert (try a.exec("UPDATE t SET v=9 WHERE k=1")) is .Err(.Busy)
+        assert in_transaction(a.session.pager)
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 5
+        assert wc_write_lock_free("/db", "/")
+        let _ = a.exec("ROLLBACK")?
+        assert wc_int(mut a, "SELECT v FROM t WHERE k=1")? == 5
+        let _ = a.exec("BEGIN DEFERRED; UPDATE t SET v=9 WHERE k=1; COMMIT")?
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 9
+    }
+}
+
+priv fn wc_close_pending_tx(path: str, scratch: str) -> bool needs { std.sys.Fs } {
+    let a = match (try Database.open_writer(path, scratch)) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    let began: bool = try {
+        let _ = a.exec("BEGIN IMMEDIATE")?
+        true
+    } catch { e => { let _ = e; false } }
+    let locked = began && !wc_write_lock_free(path, scratch)
+    Database.close(move a)
+    locked
+}
+
+test "wal concurrency: WAL write lock releases on rollback, failed statement, close and stale error" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let a = Database.open_writer("/db", "/")?
+        defer Database.close(move a)
+        let _ = a.exec("BEGIN IMMEDIATE")?
+        assert !wc_write_lock_free("/db", "/")
+        let _ = a.exec("ROLLBACK")?
+        assert wc_write_lock_free("/db", "/")
+        assert (try a.exec("INSERT INTO t VALUES(1, 99)")) is .Err(.Constraint)
+        assert wc_write_lock_free("/db", "/")
+        assert wc_close_pending_tx("/db", "/")
+        assert wc_write_lock_free("/db", "/")
+        let b = Database.open_writer("/db", "/")?
+        defer Database.close(move b)
+        let c = Database.open_writer("/db", "/")?
+        defer Database.close(move c)
+        let _ = b.exec("BEGIN DEFERRED")?
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 0
+        let _ = c.exec("UPDATE t SET v=6 WHERE k=1")?
+        assert (try b.exec("UPDATE t SET v=8 WHERE k=1")) is .Err(.Busy)
+        assert wc_write_lock_free("/db", "/")
+        let _ = b.exec("ROLLBACK")?
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 6
+    }
+}
+
+test "wal concurrency: busy_timeout retries a live WAL write lock and times out cleanly" {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-busy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wc_seed(path, dir)?
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let waited = wc_contend_elapsed(path, dir, 2_000i64, 180_000_000u64)?
+            assert waited.worker == 0 && waited.started && !waited.busy
+            assert waited.elapsed_ns >= 80_000_000u64 && waited.elapsed_ns < 1_500_000_000u64
+            let timed = wc_contend_elapsed(path, dir, 70i64, 320_000_000u64)?
+            assert timed.worker == 0 && !timed.started && timed.busy
+            assert timed.elapsed_ns >= 40_000_000u64 && timed.elapsed_ns < 300_000_000u64
+            assert wc_write_lock_free(path, dir)
+        }
+    }
+}
+
+priv fn wc_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(v) => v,
+        .Err(e) => { let _ = e; fail Error.Io },
+    }
+}
+
+priv fn wc_meta_free_blocks(mut p: Pager) -> u64 needs { std.sys.Fs } fails { Error } {
+    let count = 0u64
+    let cur = p.work.meta.free
+    loop {
+        let .Some(block) = cur else { break }
+        let slot = ws_meta_slot(mut p.work, block)?
+        let next = std.bytes.load_u64_le(p.work.meta.bytes[slot.raw].view_of(), 0)
+        count += 1
+        if next == 0u64 { break }
+        cur = .Some(BlockId { raw: next })
+    }
+    count
+}
+
+priv fn wc_checkpoint(mut db: Database, sql: str) -> (i64, i64, i64) needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let run: Result<(i64, i64, i64), Error> = try {
+        if st.step(mut db)? != .Row { fail Error.Corrupt }
+        let busy = wc_stmt_int(st, 0)?
+        let log = wc_stmt_int(st, 1)?
+        let installed = wc_stmt_int(st, 2)?
+        if st.step(mut db)? != .Done { fail Error.Corrupt }
+        Result.Ok((busy, log, installed))
+    } catch { e => Result.Err(e) }
+    let finished: Result<(), Error> = match Statement.finish(move st, mut db) {
+        .Closed => Result.Ok(()),
+        .Failed(e) => Result.Err(e),
+        .WrongOwner(still_live) => { release_statement(move still_live); Result.Err(Error.Usage) },
+    }
+    if run is .Err(e) { fail e }
+    if finished is .Err(e) { fail e }
+    let .Ok(out) = run else { fail Error.Corrupt }
+    out
+}
+
+test "wal concurrency: repinning keeps the same physical read slot across commits" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA wal_autocheckpoint=0; BEGIN IMMEDIATE; UPDATE t SET v=1 WHERE k=1; COMMIT")?
+        let .Live(pin1) = db.session.pager.lease.guard else { fail Error.Busy }
+        let .Positive(slot1, _) = pin1.slot else { fail Error.Busy }
+        let _ = db.exec("BEGIN IMMEDIATE; UPDATE t SET v=2 WHERE k=1; COMMIT")?
+        let .Live(pin2) = db.session.pager.lease.guard else { fail Error.Busy }
+        let .Positive(slot2, _) = pin2.slot else { fail Error.Busy }
+        assert slot1 == slot2 && pin2.published.end > pin1.published.end
+        assert !db.session.pager.read_lock_held
+        let shm = wc_read("/db-shm")?
+        assert le32(shm.view_of(), 100 + slot2.to_u64() * 4)? == pin2.published.end
+        let other = Database.open_writer("/db", "/")?
+        defer Database.close(move other)
+        let _ = other.exec("UPDATE t SET v=3 WHERE k=1")?
+        assert wc_int(mut db, "SELECT v FROM t WHERE k=1")? == 3
+    }
+}
+
+test "wal concurrency: publishing frames preserves WalCkptInfo and a live reader mark" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let reader = Database.open("/db")?
+        defer Database.close(move reader)
+        let writer = Database.open_writer("/db", "/")?
+        defer Database.close(move writer)
+        let st = reader.prepare("SELECT k, v FROM t ORDER BY k")?
+        let run: Result<(), Error> = try {
+            if st.step(mut reader)? != .Row { fail Error.Corrupt }
+            let .Live(reader_pin) = reader.session.pager.lease.guard else { fail Error.Busy }
+            let .Positive(reader_slot, _) = reader_pin.slot else { fail Error.Busy }
+            let mark_at = 100 + reader_slot.to_u64() * 4
+            let before = wc_read("/db-shm")?
+            let _ = writer.exec("UPDATE t SET v=9 WHERE k=1")?
+            let after = wc_read("/db-shm")?
+            assert before.len() >= 32768 && after.len() >= 32768
+            assert after.view_of()[96..100].eq(before.view_of()[96..100])
+            assert after.view_of()[mark_at..mark_at + 4].eq(before.view_of()[mark_at..mark_at + 4])
+            assert after.view_of()[120..136].eq(before.view_of()[120..136])
+            if st.step(mut reader)? != .Row { fail Error.Corrupt }
+            if wc_stmt_int(st, 1)? != 0 { fail Error.Corrupt }
+            if st.step(mut reader)? != .Done { fail Error.Corrupt }
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        let finished: Result<(), Error> = match Statement.finish(move st, mut reader) {
+            .Closed => Result.Ok(()),
+            .Failed(e) => Result.Err(e),
+            .WrongOwner(still_live) => { release_statement(move still_live); Result.Err(Error.Usage) },
+        }
+        if run is .Err(e) { fail e }
+        if finished is .Err(e) { fail e }
+        assert wc_int(mut reader, "SELECT v FROM t WHERE k=1")? == 9
+    }
+}
+
+test "wal concurrency: shm_append clears region one and rehashes stale slots preserving probe chains" {
+    let b0 = std.bytes.Bytes.zeroed(SHM_BYTES)
+    for k in 0..SHM_SLOTS { b0.put_u16_le(SHM_HASH_AT + k * 2, 9) }
+    shm_append(mut b0, 0, 1, 2)?
+    assert le32(b0.view_of(), SHM_PREFIX)? == 2
+    let seen0 = 0u64
+    for k in 0..SHM_SLOTS {
+        let v = le16(b0.view_of(), SHM_HASH_AT + k * 2)?
+        if v != 0 {
+            assert v == 1
+            seen0 += 1
+        }
+    }
+    assert seen0 == 1
+    let b1 = std.bytes.Bytes.zeroed(SHM_BYTES)
+    for k in 0..SHM_SLOTS { b1.put_u16_le(SHM_HASH_AT + k * 2, 9) }
+    shm_append(mut b1, 1, SHM_FIRST + 1, 3)?
+    assert le32(b1.view_of(), 0)? == 3
+    let seen1 = 0u64
+    for k in 0..SHM_SLOTS {
+        let v = le16(b1.view_of(), SHM_HASH_AT + k * 2)?
+        if v != 0 {
+            assert v == 1
+            seen1 += 1
+        }
+    }
+    assert seen1 == 1
+    let chain = std.bytes.Bytes.zeroed(SHM_BYTES)
+    shm_append(mut chain, 0, 1, 1)?
+    shm_append(mut chain, 0, 2, 8193)?
+    let key = shm_hash(1)
+    let next = (key + 1) & (SHM_SLOTS - 1)
+    assert shm_hash(8193) == key
+    assert le16(chain.view_of(), SHM_HASH_AT + key * 2)? == 1
+    assert le16(chain.view_of(), SHM_HASH_AT + next * 2)? == 2
+    let planted = false
+    for k in 0..SHM_SLOTS {
+        if le16(chain.view_of(), SHM_HASH_AT + k * 2)? == 0 {
+            chain.put_u16_le(SHM_HASH_AT + k * 2, 7)
+            planted = true
+            break
+        }
+    }
+    assert planted
+    shm_append(mut chain, 0, 3, 10)?
+    assert le16(chain.view_of(), SHM_HASH_AT + key * 2)? == 1
+    assert le16(chain.view_of(), SHM_HASH_AT + next * 2)? == 2
+    let seen = 0u64
+    for k in 0..SHM_SLOTS {
+        let v = le16(chain.view_of(), SHM_HASH_AT + k * 2)?
+        assert v <= 3
+        if v != 0 { seen += 1 }
+    }
+    assert seen == 3
+    let h = shm_hash(8193)
+    let found = 0u64
+    for _ in 0..SHM_SLOTS {
+        let v = le16(chain.view_of(), SHM_HASH_AT + h * 2)?.to_u64()
+        if v == 0 { break }
+        if le32(chain.view_of(), SHM_PREFIX + (v - 1) * 4)? == 8193 { found = v; break }
+        h = (h + 1) & (SHM_SLOTS - 1)
+    }
+    assert found == 2
+}
+
+test "wal concurrency: idle sibling finish and reset keep an active row read slot" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let db = Database.open("/db")?
+        defer Database.close(move db)
+        let a = db.prepare("SELECT k, v FROM t ORDER BY k")?
+        let b = match (try db.prepare("SELECT v FROM t ORDER BY k")) {
+            .Ok(st) => st,
+            .Err(e) => { let _ = wc_finish_stmt(move a, mut db); fail e },
+        }
+        let c = match (try db.prepare("SELECT v FROM t ORDER BY k")) {
+            .Ok(st) => st,
+            .Err(e) => {
+                let _ = wc_finish_stmt(move a, mut db)
+                let _ = wc_finish_stmt(move b, mut db)
+                fail e
+            },
+        }
+        let d = match (try db.prepare("SELECT 1")) {
+            .Ok(st) => st,
+            .Err(e) => {
+                let _ = wc_finish_stmt(move a, mut db)
+                let _ = wc_finish_stmt(move b, mut db)
+                let _ = wc_finish_stmt(move c, mut db)
+                fail e
+            },
+        }
+        let seeded: Result<(), Error> = try {
+            if d.step(mut db)? != .Row { fail Error.Corrupt }
+            if d.step(mut db)? != .Done { fail Error.Corrupt }
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        if seeded is .Err(e) {
+            let _ = wc_finish_stmt(move a, mut db)
+            let _ = wc_finish_stmt(move b, mut db)
+            let _ = wc_finish_stmt(move c, mut db)
+            let _ = wc_finish_stmt(move d, mut db)
+            fail e
+        }
+        let active: Result<(), Error> = try {
+            if a.step(mut db)? != .Row { fail Error.Corrupt }
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        if active is .Err(e) {
+            let _ = wc_finish_stmt(move a, mut db)
+            let _ = wc_finish_stmt(move b, mut db)
+            let _ = wc_finish_stmt(move c, mut db)
+            let _ = wc_finish_stmt(move d, mut db)
+            fail e
+        }
+        assert db.active_serial == a.serial
+        assert db.session.pager.read_lock_held
+        assert wc_finish_stmt(move b, mut db)
+        assert db.active_serial == a.serial && db.session.pager.read_lock_held
+        let reset_c: Result<(), Error> = try {
+            c.reset(mut db)?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        if reset_c is .Err(e) {
+            let _ = wc_finish_stmt(move a, mut db)
+            let _ = wc_finish_stmt(move c, mut db)
+            let _ = wc_finish_stmt(move d, mut db)
+            fail e
+        }
+        assert db.active_serial == a.serial && db.session.pager.read_lock_held
+        assert wc_finish_stmt(move c, mut db)
+        let reset_d: Result<(), Error> = try {
+            d.reset(mut db)?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        if reset_d is .Err(e) {
+            let _ = wc_finish_stmt(move a, mut db)
+            let _ = wc_finish_stmt(move d, mut db)
+            fail e
+        }
+        assert db.active_serial == a.serial && db.session.pager.read_lock_held
+        assert wc_finish_stmt(move d, mut db)
+        assert db.active_serial == a.serial && db.session.pager.read_lock_held
+        assert wc_finish_stmt(move a, mut db)
+        assert db.active_serial == 0
+    }
+}
+
+test "wal concurrency: failed sibling step keeps an active row read slot" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let b = db.prepare("INSERT INTO t VALUES(1, 99)")?
+        let failed_first: Option<Error> = try {
+            let _ = b.step(mut db)?
+            Option.None
+        } catch { e => Option.Some(e) }
+        let first_ok = match failed_first {
+            .Some(e) => e is .Constraint,
+            .None => false,
+        }
+        if !first_ok {
+            let _ = wc_finish_stmt(move b, mut db)
+            fail Error.Corrupt
+        }
+        let a = match (try db.prepare("SELECT k, v FROM t ORDER BY k")) {
+            .Ok(st) => st,
+            .Err(e) => { let _ = wc_finish_stmt(move b, mut db); fail e },
+        }
+        let active: Result<(), Error> = try {
+            if a.step(mut db)? != .Row { fail Error.Corrupt }
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        if active is .Err(e) {
+            let _ = wc_finish_stmt(move a, mut db)
+            let _ = wc_finish_stmt(move b, mut db)
+            fail e
+        }
+        assert db.active_serial == a.serial && db.session.pager.read_lock_held
+        let failed_again: Option<Error> = try {
+            let _ = b.step(mut db)?
+            Option.None
+        } catch { e => Option.Some(e) }
+        let again_ok = match failed_again {
+            .Some(e) => e is .Constraint,
+            .None => false,
+        }
+        if !again_ok {
+            let _ = wc_finish_stmt(move a, mut db)
+            let _ = wc_finish_stmt(move b, mut db)
+            fail Error.Corrupt
+        }
+        assert db.active_serial == a.serial && db.session.pager.read_lock_held
+        let continued: Result<(), Error> = try {
+            if a.step(mut db)? != .Row { fail Error.Corrupt }
+            if a.step(mut db)? != .Done { fail Error.Corrupt }
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        let closed_a = wc_finish_stmt(move a, mut db)
+        let _ = wc_finish_stmt(move b, mut db)
+        if continued is .Err(e) { fail e }
+        assert closed_a
+        assert wc_int(mut db, "SELECT count(*) FROM t")? == 2
+    }
+}
+
+test "wal concurrency: DMS opener rechecks exclusive crash while holding shared lock" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let zero = std.bytes.Bytes.zeroed(32768)
+        std.sys.Fs.write("/db-shm", std.bytes.Bytes.into_vec(move zero))?
+        let holder = std.sys.Fs.open("/db-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move holder)
+        std.sys.Fs.lock(holder, .RangeExclusive { start: GUARD_SQLITE_SHM_DMS, len: 1 })?
+        let writer_busy = try {
+            let db = Database.open_writer("/db", "/")?
+            Database.close(move db)
+            false
+        } catch { e => e is .Busy }
+        assert writer_busy
+        let reader_busy = try {
+            let db = Database.open("/db")?
+            Database.close(move db)
+            false
+        } catch { e => e is .Busy }
+        assert reader_busy
+        // Simulate the exclusive recovering opener crashing before truncation.
+        std.sys.Fs.lock(holder, .RangeUnlock { start: GUARD_SQLITE_SHM_DMS, len: 1 })?
+        let writer = Database.open_writer("/db", "/")?
+        defer Database.close(move writer)
+        assert writer.session.pager.files.recovered
+        assert writer.session.pager.lease.guard is .Live
+        assert wc_int(mut writer, "SELECT count(*) FROM t")? == 2
+        assert wc_int(mut writer, "SELECT sum(v) FROM t")? == 0
+        let shm = wc_read("/db-shm")?
+        assert shm.len() == 32768 && inspect_index(shm.view_of())?.end > 0
+        let reader = Database.open("/db")?
+        defer Database.close(move reader)
+        assert reader.session.pager.lease.guard is .Live
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 2
+    }
+}
+
+test "wal concurrency: read-only shm fails closed instead of joining unserialized" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-dms-ro")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let shm_path = "$path-shm"
+        wc_seed(path, dir)?
+        // Leave a valid-looking index on disk with no live DMS owner.
+        let setup = Database.open(path)?
+        let saved_shm = match (try wc_read(shm_path)) {
+            .Ok(v) => v,
+            .Err(e) => { Database.close(move setup); fail e },
+        }
+        Database.close(move setup)
+        assert saved_shm.len() == 32768 && inspect_index(saved_shm.view_of())?.end > 0
+        std.sys.Fs.write(shm_path, saved_shm)?
+        let holder = std.sys.Fs.open(shm_path, .ReadWrite)?
+        defer std.sys.close_quiet(move holder)
+        std.sys.set_file_mode(holder, 292u32)?
+        let probe_rw = try {
+            let p = std.sys.Fs.open(shm_path, .ReadWrite)?
+            std.sys.close_quiet(move p)
+            true
+        } catch { e => { let _ = e; false } }
+        if probe_rw {
+            // Running as root or on a filesystem that ignores mode bits.
+            std.sys.set_file_mode(holder, 420u32)?
+            return
+        }
+        std.sys.Fs.lock(holder, .RangeExclusive { start: GUARD_SQLITE_SHM_DMS, len: 1 })?
+        let busy_held = try {
+            let db = Database.open(path)?
+            Database.close(move db)
+            false
+        } catch { e => e is .Busy }
+        assert busy_held
+        // Exclusive drops as a crash; stale unowned shm still fails closed.
+        std.sys.Fs.lock(holder, .RangeUnlock { start: GUARD_SQLITE_SHM_DMS, len: 1 })?
+        let busy_unowned = try {
+            let db = Database.open(path)?
+            Database.close(move db)
+            false
+        } catch { e => e is .Busy }
+        assert busy_unowned
+
+        // Even with a live shared DMS owner, O_RDONLY shm must never join unserialized.
+        std.sys.set_file_mode(holder, 420u32)?
+        let live = Database.open(path)?
+        defer Database.close(move live)
+        assert wc_int(mut live, "SELECT count(*) FROM t")? == 2
+        std.sys.set_file_mode(holder, 292u32)?
+        let busy_live = try {
+            let db = Database.open(path)?
+            Database.close(move db)
+            false
+        } catch { e => e is .Busy }
+        assert busy_live
+        std.sys.set_file_mode(holder, 420u32)?
+    }
+}
+
+test "wal concurrency: recover lock serializes provisional DMS openers" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let zero = std.bytes.Bytes.zeroed(32768)
+        std.sys.Fs.write("/db-shm", std.bytes.Bytes.into_vec(move zero))?
+        let holder = std.sys.Fs.open("/db-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move holder)
+        std.sys.Fs.lock(holder, .RangeExclusive { start: GUARD_WAL_RECOVER_LOCK, len: 1 })?
+        let writer_busy = try {
+            let db = Database.open_writer("/db", "/")?
+            Database.close(move db)
+            false
+        } catch { e => e is .Busy }
+        assert writer_busy
+        let reader_busy = try {
+            let db = Database.open("/db")?
+            Database.close(move db)
+            false
+        } catch { e => e is .Busy }
+        assert reader_busy
+        // Failed provisional openers leaked no shared DMS lock.
+        std.sys.Fs.lock(holder, .RangeExclusive { start: GUARD_SQLITE_SHM_DMS, len: 1 })?
+        std.sys.Fs.lock(holder, .RangeUnlock { start: GUARD_SQLITE_SHM_DMS, len: 1 })?
+        // Once the recover lock releases, the first opener recovers and stays live.
+        std.sys.Fs.lock(holder, .RangeUnlock { start: GUARD_WAL_RECOVER_LOCK, len: 1 })?
+        let live = Database.open("/db")?
+        defer Database.close(move live)
+        assert live.session.pager.files.recovered
+        assert live.session.pager.lease.guard is .Live
+        assert wc_int(mut live, "SELECT count(*) FROM t")? == 2
+        // The second opener now proves a live shared DMS owner and joins it.
+        let joiner = Database.open("/db")?
+        defer Database.close(move joiner)
+        assert !joiner.session.pager.files.recovered
+        assert joiner.session.pager.lease.guard is .Live
+        assert wc_int(mut joiner, "SELECT count(*) FROM t")? == 2
+    }
+}
+
+test "wal concurrency: reset_index_truncate bumps change and resets read marks" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA wal_autocheckpoint=0; UPDATE t SET v=1 WHERE k=1")?
+        let before_shm = wc_read("/db-shm")?
+        let before = inspect_index(before_shm.view_of())?
+        let after = reset_index_truncate(mut db.session.pager)?
+        let shm = wc_read("/db-shm")?
+        assert after.change == before.change.wrapping_add(1)
+        assert after.end == 0 && after.pages == 0 && after.size == 0
+        assert after.salt1 == before.salt1.wrapping_add(1)
+        assert after.salt2 == before.salt2.wrapping_add(1)
+        assert le32(shm.view_of(), 8)? == after.change
+        assert le32(shm.view_of(), 96)? == 0
+        assert le32(shm.view_of(), 100)? == 0
+        for i in 1..GUARD_SHM_READERS {
+            assert le32(shm.view_of(), 100 + i * 4)? == GUARD_MARK_UNUSED
+        }
+        assert inspect_index(shm.view_of())?.change == after.change
+    }
+}
+
+test "wal concurrency: multi-connection checkpoints honor read marks and idle peers" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let a = Database.open_writer("/db", "/")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/db", "/")?
+        defer Database.close(move b)
+        let _ = a.exec("PRAGMA wal_autocheckpoint=0; UPDATE t SET v=1 WHERE k=1")?
+        let (busy, log, installed) = wc_checkpoint(mut a, "PRAGMA wal_checkpoint(PASSIVE)")?
+        assert busy == 0 && log > 0 && installed == log
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 1
+        let _ = a.exec("UPDATE t SET v=2 WHERE k=1")?
+        let (busy2, log2, installed2) = wc_checkpoint(mut a, "PRAGMA wal_checkpoint(FULL)")?
+        assert busy2 == 0 && log2 > 0 && installed2 == log2
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 2
+        let _ = a.exec("UPDATE t SET v=3 WHERE k=1")?
+        let (busy3, log3, installed3) = wc_checkpoint(mut a, "PRAGMA wal_checkpoint(RESTART)")?
+        assert busy3 == 0 && log3 > 0 && installed3 == log3
+        assert wc_read("/db-wal")?.len() > 0
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 3
+        // b pins a read snapshot; a PASSIVE must be non-blocking and partial.
+        let _ = b.exec("BEGIN DEFERRED")?
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 3
+        let _ = a.exec("UPDATE t SET v=4 WHERE k=1")?
+        let (busy4, log4, installed4) = wc_checkpoint(mut a, "PRAGMA wal_checkpoint(PASSIVE)")?
+        assert busy4 == 0 && installed4 < log4
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 3
+        let _ = b.exec("ROLLBACK")?
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 4
+        let (busy5, log5, installed5) = wc_checkpoint(mut a, "PRAGMA wal_checkpoint(PASSIVE)")?
+        assert busy5 == 0 && installed5 == log5
+        let (busy6, log6, installed6) = wc_checkpoint(mut a, "PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert busy6 == 0 && log6 == 0 && installed6 == 0
+        assert wc_read("/db-wal")?.len() == 0
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 4
+    }
+}
+
+test "wal concurrency: auto-checkpoint with two open connections never stalls" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let a = Database.open_writer("/db", "/")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/db", "/")?
+        defer Database.close(move b)
+        let _ = b.exec("BEGIN DEFERRED")?
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 0
+        let _ = a.exec("PRAGMA busy_timeout=3000; PRAGMA wal_autocheckpoint=1")?
+        let at = std.perf.now_ns()
+        let _ = a.exec("UPDATE t SET v=5 WHERE k=1")?
+        let took = std.perf.now_ns() - at
+        assert took < 1_000_000_000u64
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 0
+        let _ = b.exec("ROLLBACK")?
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 5
+        let _ = a.exec("UPDATE t SET v=6 WHERE k=1")?
+        assert wc_read("/db-wal")?.len() == 0
+        assert wc_int(mut b, "SELECT v FROM t WHERE k=1")? == 6
+    }
+}
+
+priv fn wc_prepare_ddl(path: str, scratch: str, ready: std.sync.Atomic<u32>, ddl: str, hold_ns: u64) -> i32 needs { std.sys.Fs } {
+    let db = match (try Database.open_writer(path, scratch)) {
+        .Ok(d) => d,
+        .Err(_) => { let _ = ready.store(91u32, std.sync.Ordering.Release); return -1 },
+    }
+    Database.set_busy_timeout(mut db, std.time.millis(4000i64))
+    let begun: bool = try {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec(ddl)?
+        true
+    } catch { e => { let _ = e; false } }
+    if !begun {
+        let _ = ready.store(92u32, std.sync.Ordering.Release)
+        Database.close(move db)
+        return -2
+    }
+    let _ = ready.store(1u32, std.sync.Ordering.Release)
+    let nap = std.sync.WaitFlag.new()
+    let _ = nap.wait_timeout(hold_ns)
+    std.sync.WaitFlag.close(move nap)
+    let ok: bool = try {
+        let _ = db.exec("COMMIT")?
+        true
+    } catch { e => { let _ = e; false } }
+    Database.close(move db)
+    if ok { 0 } else { -3 }
+}
+
+priv fn wc_prepared_ddl_check(path: str, scratch: str, ddl: str, verify: str, expected: i64) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let db = Database.open_writer(path, scratch)?
+    defer Database.close(move db)
+    Database.set_busy_timeout(mut db, std.time.millis(4000i64))
+    let st = db.prepare("UPDATE t SET v=?1 WHERE k=1")?
+    let bound: bool = try {
+        st.bind(1, .Int(7))?
+        true
+    } catch { e => { let _ = e; false } }
+    let ready = std.sync.Atomic.new<u32>(0u32)
+    let worker = 0i32
+    let stepped = false
+    let finished = false
+    scope {
+        let t = fork { wc_prepare_ddl(path, scratch, ready, ddl, 120_000_000u64) }
+        let spin = std.sync.WaitFlag.new()
+        for _ in 0..4000u64 {
+            if ready.load(std.sync.Ordering.Acquire) != 0u32 { break }
+            let _ = spin.wait_timeout(1_000_000u64)
+        }
+        std.sync.WaitFlag.close(move spin)
+        stepped = try {
+            let r = st.step(mut db)?
+            r is .Done
+        } catch { e => { let _ = e; false } }
+        let w = match std.tasks.Task.join(move t) {
+            .Ok(v) => v,
+            .Err(_) => -9,
+        }
+        worker = w
+    }
+    let _ = std.sync.Atomic.into_inner<u32>(move ready)
+    finished = match Statement.finish(move st, mut db) {
+        .Closed => true,
+        .Failed(e) => { let _ = e; false },
+        .WrongOwner(still_live) => { release_statement(move still_live); false },
+    }
+    let got_v = match (try wc_int(mut db, "SELECT v FROM t WHERE k=1")) {
+        .Ok(v) => v,
+        .Err(_) => -1,
+    }
+    let got_verify = match (try wc_int(mut db, verify)) {
+        .Ok(v) => v,
+        .Err(_) => -1,
+    }
+    bound && stepped && finished && worker == 0 && got_v == 7 && got_verify == expected
+}
+
+test "wal concurrency: prepared DML behind concurrent DDL rebinds to the refreshed catalog" {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-ddl")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            wc_seed("$dir/a.db", dir)?
+            assert wc_prepared_ddl_check("$dir/a.db", dir, "ALTER TABLE t ADD COLUMN z INT DEFAULT 0", "SELECT z FROM t WHERE k=1", 0)?
+            wc_seed("$dir/b.db", dir)?
+            assert wc_prepared_ddl_check("$dir/b.db", dir, "CREATE INDEX ix_v ON t(v)", "SELECT count(*) FROM sqlite_schema WHERE name='ix_v'", 1)?
+        }
+    }
+}
+
+test "wal concurrency: poisoned pager releases the WAL write lock" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            let _ = write_test_script("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE q(k); INSERT INTO q VALUES(0)")?
+            let db = Database.open_writer("/db", "/")?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 0 })
+            let failed: bool = try {
+                let _ = db.exec("UPDATE q SET k=1")?
+                false
+            } catch { e => { let _ = e; true } }
+            assert failed && db.session.pager.phase is .Poisoned
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let rolled: bool = try {
+                let _ = db.exec("ROLLBACK")?
+                false
+            } catch { e => e is .Io }
+            assert rolled
+            assert wc_write_lock_free("/db", "/")
+            Database.close(move db)
+        }
+    }
+}
+
+test "wal concurrency: VACUUM succeeds with an idle open peer" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let a = Database.open_writer("/db", "/")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/db", "/")?
+        defer Database.close(move b)
+        let _ = a.exec("DELETE FROM t WHERE k=2")?
+        let _ = a.exec("VACUUM MAIN")?
+        assert wc_int(mut a, "SELECT count(*) FROM t")? == 1
+        assert wc_int(mut b, "SELECT count(*) FROM t")? == 1
+        let _ = b.exec("UPDATE t SET v=8 WHERE k=1")?
+        assert wc_int(mut a, "SELECT v FROM t WHERE k=1")? == 8
+    }
+}
+
+test "wal concurrency: an already-open peer adopts the first WAL created later" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,0); PRAGMA journal_mode=WAL")?
+        assert !std.sys.Fs.exists("/db-wal")?
+        let reader = Database.open("/db")?
+        defer Database.close(move reader)
+        let peer = Database.open_writer("/db", "/")?
+        defer Database.close(move peer)
+        let writer = Database.open_writer("/db", "/")?
+        defer Database.close(move writer)
+        assert wc_int(mut reader, "SELECT v FROM t WHERE k=1")? == 0
+        let _ = writer.exec("PRAGMA wal_autocheckpoint=0; UPDATE t SET v=12 WHERE k=1")?
+        assert std.sys.Fs.exists("/db-wal")?
+        assert wc_int(mut reader, "SELECT v FROM t WHERE k=1")? == 12
+        assert wc_int(mut peer, "SELECT v FROM t WHERE k=1")? == 12
+    }
+}
+
+test "wal concurrency: a SystemFs connection samples its pin through one live index map that follows other writers" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-map")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wc_seed(path, dir)?
+        let reader = Database.open(path)?
+        defer Database.close(move reader)
+        let writer = Database.open_writer(path, dir)?
+        defer Database.close(move writer)
+        assert shm_map_fits(reader.shm.view_linear(), reader.session.pager)
+        assert shm_map_fits(writer.shm.view_linear(), writer.session.pager)
+        let st = reader.prepare("SELECT v FROM t WHERE k=?1")?
+        let run = try {
+            let round = 0i64
+            while round < 6 {
+                round += 1
+                let _ = writer.exec("UPDATE t SET v=$round WHERE k=1")?
+                st.bind(1, .Int(1))?
+                assert st.step(mut reader)? == .Row && wc_stmt_int(st, 0)? == round
+                st.reset(mut reader)?
+                assert !reader.session.pager.read_lock_held
+                assert wc_int(mut writer, "SELECT v FROM t WHERE k=1")? == round
+            }
+            // The mapped and descriptor samples agree on the published header.
+            let mapped = sample_published_in(mut reader.session.pager, reader.shm.view_linear())?
+            assert mapped is .Some && mapped == sample_published(mut reader.session.pager)?
+            assert mapped == reader.session.pager.wal_token
+        }
+        let _ = wc_finish_stmt(move st, mut reader)
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "wal concurrency: a virtual Fs index snapshot is never cached as a live map across other writers' commits" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let reader = Database.open("/db")?
+        defer Database.close(move reader)
+        let writer = Database.open_writer("/db", "/")?
+        defer Database.close(move writer)
+        assert reader.shm.is_empty_linear() && writer.shm.is_empty_linear()
+        assert reader.shm_tried is .Some && writer.shm_tried is .Some
+        let offered = match move shm_map_open(mut reader.session.pager) {
+            .Some(m) => { ShmMap.close(move m); true },
+            .None => false,
+        }
+        assert !offered
+        let st = reader.prepare("SELECT v FROM t WHERE k=?1")?
+        let run = try {
+            let round = 0i64
+            while round < 4 {
+                round += 1
+                let _ = writer.exec("UPDATE t SET v=$round WHERE k=1")?
+                st.bind(1, .Int(1))?
+                assert st.step(mut reader)? == .Row && wc_stmt_int(st, 0)? == round
+                st.reset(mut reader)?
+            }
+            assert reader.shm.is_empty_linear()
+        }
+        let _ = wc_finish_stmt(move st, mut reader)
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "wal concurrency: a retired and recreated index drops the old map and maps the new file" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-remap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wc_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        assert shm_map_fits(w.shm.view_linear(), w.session.pager) && w.session.pager.files.made_shm
+        let _ = w.exec("PRAGMA journal_mode=DELETE")?
+        assert w.shm.is_empty_linear() && !std.sys.Fs.exists("$path-shm")?
+        let _ = w.exec("PRAGMA journal_mode=WAL; UPDATE t SET v=42 WHERE k=2")?
+        assert shm_map_fits(w.shm.view_linear(), w.session.pager)
+        assert wc_int(mut w, "SELECT v FROM t WHERE k=2")? == 42
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert shm_map_fits(r.shm.view_linear(), r.session.pager)
+        let _ = w.exec("UPDATE t SET v=43 WHERE k=2")?
+        assert wc_int(mut r, "SELECT v FROM t WHERE k=2")? == 43
+    }
+}
+
+test "wal concurrency: a shared writer's reads, COMMIT and new writes keep to its pinned files under a replaced name" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE; UPDATE t SET v=7 WHERE k=1")?
+        std.sys.Fs.rename("/db", "/old")?
+        std.sys.Fs.write("/db", [])?
+        // Reads, edits and publication stay on the pinned files, as in stock
+        // SQLite: the held DMS and main locks bar any peer's retirement.
+        assert wc_int(mut db, "SELECT v FROM t WHERE k=1")? == 7
+        let _ = db.exec("UPDATE t SET v=8 WHERE k=2")?
+        let _ = db.exec("COMMIT")?
+        assert !in_transaction(db.session.pager) && !(db.session.pager.phase is .Poisoned)
+        assert std.sys.Fs.stat("/db")?.len == 0
+        assert wc_int(mut db, "SELECT v FROM t WHERE k=1")? == 7
+        let _ = db.exec("UPDATE t SET v=9 WHERE k=1")?
+        assert !in_transaction(db.session.pager) && !db.session.pager.tx_write_lock
+        assert std.sys.Fs.stat("/db")?.len == 0
+        std.sys.Fs.remove("/db")?
+        std.sys.Fs.rename("/old", "/db")?
+        assert wc_int(mut db, "SELECT v FROM t WHERE k=1")? == 9 && wc_int(mut db, "SELECT v FROM t WHERE k=2")? == 8
+    }
+}
+
+test "wal concurrency: prepared and failing scripted journal_mode switches keep the index map in step" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-mode-map")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wc_seed(path, dir)?
+        let w = Database.open_writer(path, dir)?
+        defer Database.close(move w)
+        assert shm_map_fits(w.shm.view_linear(), w.session.pager)
+        // A prepared switch syncs on its own row.
+        let off = w.prepare("PRAGMA journal_mode=DELETE")?
+        let stepped = try { off.step(mut w)? }
+        let _ = wc_finish_stmt(move off, mut w)
+        assert stepped is .Ok(.Row)
+        assert w.shm.is_empty_linear() && w.shm_tried is .None
+        let on = w.prepare("PRAGMA journal_mode=WAL")?
+        let back = try { on.step(mut w)? }
+        let _ = wc_finish_stmt(move on, mut w)
+        assert back is .Ok(.Row) && shm_map_fits(w.shm.view_linear(), w.session.pager)
+        // A script that fails after its switch still drops the retired map.
+        assert (try w.exec("PRAGMA journal_mode=DELETE; SELECT * FROM missing_table")) is .Err
+        assert w.shm.is_empty_linear() && w.shm_tried is .None
+        let _ = w.exec("PRAGMA journal_mode=WAL")?
+        assert shm_map_fits(w.shm.view_linear(), w.session.pager)
+        assert wc_int(mut w, "SELECT count(*) FROM t")? == 2
+    }
+}
+
+test "wal concurrency: a poisoned connection drops its index map and refuses to use one" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-poison-map")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wc_seed(path, dir)?
+        let db = Database.open(path)?
+        defer Database.close(move db)
+        assert shm_map_fits(db.shm.view_linear(), db.session.pager)
+        db.session.pager.phase = .Poisoned
+        assert !shm_map_fits(db.shm.view_linear(), db.session.pager)
+        signal_poison(mut db)
+        assert db.shm.is_empty_linear() && db.shm_tried is .None
+        sync_shm_map(mut db)
+        assert db.shm.is_empty_linear()
+    }
+}
+
+/// Park an autocommit RETURNING of `key` on its row, replace the database
+/// name, then complete it by step (0), reset (1) or finish (2): each commits
+/// through the pinned files, as in stock SQLite, and leaves no transaction or
+/// write lock behind.
+priv fn wc_returning_completed(mut db: Database, end: u8, key: i64) -> bool needs { std.sys.Fs } {
+    let st = match (try db.prepare("INSERT INTO t VALUES($key, 9) RETURNING k")) {
+        .Ok(st) => st,
+        .Err(_) => return false,
+    }
+    let stepped = (try st.step(mut db)) is .Ok(.Row)
+    let parked = stepped && match (try wc_stmt_int(st, 0)) { .Ok(n) => n == key, .Err(_) => false }
+    let moved = (try std.sys.Fs.rename("/db", "/old")) is .Ok && (try std.sys.Fs.write("/db", [])) is .Ok
+    let done = if end == 0u8 { (try st.step(mut db)) is .Ok(.Done) }
+        else if end == 1u8 { (try st.reset(mut db)) is .Ok }
+        else { true }
+    let closed = match Statement.finish(move st, mut db) {
+        .Closed => true,
+        .Failed(_) => false,
+        .WrongOwner(still_live) => { release_statement(move still_live); false },
+    }
+    parked && moved && done && closed && !in_transaction(db.session.pager) && !db.session.pager.tx_write_lock
+}
+
+test "wal concurrency: a prepared autocommit RETURNING parked on its row commits through its pinned files after a rename" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let ends: Vec<u8> = [0u8, 1u8, 2u8]
+        let key = 9i64
+        for end in ends.view_of() {
+            let db = Database.open_writer("/db", "/")?
+            let completed = wc_returning_completed(mut db, end, key)
+            Database.close(move db)
+            assert completed
+            std.sys.Fs.remove("/db")?
+            std.sys.Fs.rename("/old", "/db")?
+            let check = Database.open("/db")?
+            defer Database.close(move check)
+            assert wc_int(mut check, "SELECT count(*) FROM t")? == key - 6
+            key += 1
+        }
+    }
+}
+
+/// Run an automatic UPDATE through the direct statement path, replace the
+/// database name, then accept it whole or as a retained RAISE(FAIL) prefix:
+/// both publish through the pinned files and leave nothing open or poisoned.
+priv fn wc_direct_published(mut db: Database, fail_prefix: bool) -> bool needs { std.sys.Fs } {
+    let out = Output { buf: std.bytes.Bytes.new(), destination: .Discard }
+    defer out.release()
+    let boundary = match (try begin_statement(mut db.session)) {
+        .Ok(b) => b,
+        .Err(_) => return false,
+    }
+    let sql = if fail_prefix { "UPDATE t SET v=8 WHERE k=1" } else { "UPDATE t SET v=7 WHERE k=1" }
+    let changed = (try cached_change(mut db.session, sql, false, mut out, .None)) is .Ok
+    let moved = (try std.sys.Fs.rename("/db", "/old")) is .Ok && (try std.sys.Fs.write("/db", [])) is .Ok
+    let published = if fail_prefix {
+        db.session.rules.flow = .Raise(.Fail(""))
+        (try failed_change(mut db.session, boundary)) is .Ok(true)
+    } else { (try accept_statement(mut db.session, boundary)) is .Ok }
+    let p = db.session.pager
+    boundary is .Automatic && changed && moved && published && !in_transaction(p) && !p.tx_write_lock && !(p.phase is .Poisoned)
+}
+
+test "wal concurrency: a direct automatic write or RAISE(FAIL) prefix publishes through the pinned files of a renamed database" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        for fail_prefix in [false, true] {
+            assert wc_direct_published(mut db, fail_prefix)
+            assert std.sys.Fs.stat("/db")?.len == 0
+            std.sys.Fs.remove("/db")?
+            std.sys.Fs.rename("/old", "/db")?
+            assert wc_int(mut db, "SELECT v FROM t WHERE k=1")? == (if fail_prefix { 8 } else { 7 })
+        }
+        let r = Database.open("/db")?
+        defer Database.close(move r)
+        assert wc_int(mut r, "SELECT v FROM t WHERE k=1")? == 8
+    }
+}
+
+test "wal concurrency: a shared writer's refresh after a rename never adopts the replacement's journal" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let a = Database.open_writer("/db", "/")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/db", "/")?
+        defer Database.close(move b)
+        assert wc_int(mut a, "SELECT v FROM t WHERE k=1")? == 0
+        let _ = b.exec("UPDATE t SET v=5 WHERE k=1")?
+        std.sys.Fs.rename("/db", "/old")?
+        std.sys.Fs.write("/db", [])?
+        std.sys.Fs.write("/db-journal", [1u8, 2u8, 3u8])?
+        assert wc_int(mut a, "SELECT v FROM t WHERE k=1")? == 5
+        assert a.session.pager.files.journal is .None && !(a.session.pager.phase is .Poisoned)
+        std.sys.Fs.remove("/db-journal")?
+        std.sys.Fs.remove("/db")?
+        std.sys.Fs.rename("/old", "/db")?
+    }
+}
+
+test "wal concurrency: read-only BEGIN and BEGIN DEFERRED pin snapshots and release read locks cleanly" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let reader = Database.open("/db")?
+        defer Database.close(move reader)
+        let writer = Database.open_writer("/db", "/")?
+        defer Database.close(move writer)
+        // BEGIN pins the pre-commit snapshot across concurrent writer commits.
+        let _ = reader.exec("BEGIN")?
+        assert in_transaction(reader.session.pager) && reader.session.pager.read_lock_held
+        assert reader.session.pager.phase is .Snapshot && reader.session.pager.edits.live is .None
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 2
+        let _ = writer.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(3, 30); COMMIT")?
+        // Pinned snapshot still sees only 2 rows, and PASSIVE checkpoint cannot pass it.
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 2
+        let (busy1, log1, inst1) = wc_checkpoint(mut writer, "PRAGMA wal_checkpoint(PASSIVE)")?
+        assert busy1 == 0 && inst1 < log1
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 2
+        let _ = reader.exec("COMMIT")?
+        assert !in_transaction(reader.session.pager) && !reader.session.pager.read_lock_held
+        // Fresh read observes the writer's commit and TRUNCATE checkpoint is unblocked.
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 3
+        let (busy2, log2, inst2) = wc_checkpoint(mut writer, "PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert busy2 == 0 && log2 == 0 && inst2 == 0
+        assert wc_read("/db-wal")?.len() == 0
+        // BEGIN DEFERRED pins even when the writer commits before the reader's first SELECT.
+        let _ = reader.exec("BEGIN DEFERRED")?
+        assert in_transaction(reader.session.pager) && reader.session.pager.read_lock_held
+        let _ = writer.exec("INSERT INTO t VALUES(4, 40)")?
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 3
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 3
+        let _ = reader.exec("ROLLBACK")?
+        assert !in_transaction(reader.session.pager) && !reader.session.pager.read_lock_held
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 4
+        let (busy3, log3, inst3) = wc_checkpoint(mut writer, "PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert busy3 == 0 && log3 == 0 && inst3 == 0
+    }
+}
+
+test "wal concurrency: read-only SAVEPOINT pins snapshots, supports ROLLBACK TO and releases on outermost RELEASE" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let reader = Database.open("/db")?
+        defer Database.close(move reader)
+        let writer = Database.open_writer("/db", "/")?
+        defer Database.close(move writer)
+        let _ = reader.exec("SAVEPOINT s1")?
+        assert in_transaction(reader.session.pager) && reader.session.pager.read_lock_held
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 2
+        let _ = writer.exec("INSERT INTO t VALUES(3, 30)")?
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 2
+        // Nested savepoints, ROLLBACK TO and inner RELEASE keep the outer snapshot pinned.
+        let _ = reader.exec("SAVEPOINT s2; ROLLBACK TO s1")?
+        assert in_transaction(reader.session.pager) && reader.session.pager.read_lock_held
+        assert (try reader.exec("RELEASE s2")) is .Err(.Transaction)
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 2
+        let _ = reader.exec("SAVEPOINT s3; RELEASE s3")?
+        assert in_transaction(reader.session.pager) && reader.session.pager.read_lock_held
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 2
+        // Outermost RELEASE ends the read transaction and frees the WAL read mark.
+        let _ = reader.exec("RELEASE s1")?
+        assert !in_transaction(reader.session.pager) && !reader.session.pager.read_lock_held
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 3
+        let (busy, log, inst) = wc_checkpoint(mut writer, "PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert busy == 0 && log == 0 && inst == 0
+        // Closing a read-only connection with an open SAVEPOINT releases its WAL read mark.
+        {
+            let leaked = Database.open("/db")?
+            defer Database.close(move leaked)
+            let _ = leaked.exec("SAVEPOINT held")?
+            assert in_transaction(leaked.session.pager) && leaked.session.pager.read_lock_held
+            let _ = writer.exec("INSERT INTO t VALUES(4, 40)")?
+            assert wc_int(mut leaked, "SELECT count(*) FROM t")? == 3
+        }
+        let (busy2, log2, inst2) = wc_checkpoint(mut writer, "PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert busy2 == 0 && log2 == 0 && inst2 == 0
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 4
+    }
+}
+
+test "wal concurrency: read-only connection refuses write transactions and writes inside BEGIN/SAVEPOINT cleanly" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let reader = Database.open("/db")?
+        defer Database.close(move reader)
+        let writer = Database.open_writer("/db", "/")?
+        defer Database.close(move writer)
+        // BEGIN IMMEDIATE and BEGIN EXCLUSIVE stay refused and leak no transaction or lock.
+        assert (try reader.exec("BEGIN IMMEDIATE")) is .Err(.Transaction)
+        assert !in_transaction(reader.session.pager) && !reader.session.pager.read_lock_held
+        assert (try reader.exec("BEGIN EXCLUSIVE")) is .Err(.Transaction)
+        assert !in_transaction(reader.session.pager) && !reader.session.pager.read_lock_held
+        // Writes inside an open read-only BEGIN fail cleanly and leave the snapshot intact.
+        let _ = reader.exec("BEGIN")?
+        assert (try reader.exec("BEGIN")) is .Err(.Transaction)
+        for bad in [
+            "INSERT INTO t VALUES(9, 90)",
+            "UPDATE t SET v=9 WHERE k=1",
+            "DELETE FROM t WHERE k=1",
+            "CREATE TABLE nope(x INT)",
+            "DROP TABLE t",
+            "PRAGMA user_version=7",
+            "VACUUM MAIN",
+            "REINDEX",
+        ] {
+            assert (try reader.exec(bad)) is .Err(.Transaction)
+            assert in_transaction(reader.session.pager) && reader.session.pager.read_lock_held
+            assert reader.session.pager.phase is .Snapshot
+        }
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 2
+        let _ = reader.exec("ROLLBACK")?
+        assert !in_transaction(reader.session.pager) && !reader.session.pager.read_lock_held
+        assert wc_int(mut writer, "SELECT count(*) FROM t")? == 2
+    }
+    // Same for BEGIN and SAVEPOINT in rollback-journal mode.
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE r(k INTEGER PRIMARY KEY, v INT); INSERT INTO r VALUES(1, 10)")?
+        let ro = Database.open("/db")?
+        defer Database.close(move ro)
+        assert (try ro.exec("BEGIN IMMEDIATE")) is .Err(.Transaction)
+        assert (try ro.exec("BEGIN EXCLUSIVE")) is .Err(.Transaction)
+        let _ = ro.exec("BEGIN; SAVEPOINT a")?
+        assert in_transaction(ro.session.pager)
+        assert (try ro.exec("INSERT INTO r VALUES(2, 20)")) is .Err(.Transaction)
+        assert (try ro.exec("CREATE TABLE bad(x)")) is .Err(.Transaction)
+        assert wc_int(mut ro, "SELECT v FROM r WHERE k=1")? == 10
+        let _ = ro.exec("ROLLBACK TO a; RELEASE a; COMMIT")?
+        assert !in_transaction(ro.session.pager)
+    }
+}
+
+priv fn wc_corrupt_shm(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(len, 0xa5u8)
+    out
+}
+
+priv fn wc_integrity_ok(mut db: Database) -> bool needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare("PRAGMA integrity_check")?
+    let read = try {
+        if st.step(mut db)? != .Row { fail Error.Corrupt }
+        let ok = if st.column(0)?.to_owned() is .Text(b) { b.view_of().eq(b"ok") } else { false }
+        if st.step(mut db)? != .Done { fail Error.Corrupt }
+        ok
+    }
+    let closed = wc_finish_stmt(move st, mut db)
+    match read {
+        .Ok(v) => v && closed,
+        .Err(e) => fail e,
+    }
+}
+
+test "wal concurrency: unowned non-region-length truncated shm repairs on both reader and writer opens" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        // Commit additional WAL rows (no checkpoint) so recovery must index real WAL frames.
+        {
+            let seed_w = Database.open_writer("/db", "/")?
+            defer close_database_with(move seed_w, .Keep)
+            let _ = seed_w.exec("PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES(3, 30),(4, 40)")?
+        }
+        assert wc_read("/db-wal")?.len() > WAL_HEADER_LEN
+
+        let expected_sum = 70i64
+        let next_key = 5i64
+        for trunc_len in [1u64, 100u64, GUARD_SHM_REGION + 100u64] {
+            // 1. Fresh reader open repairs the truncated -shm and sees every committed WAL row.
+            std.sys.Fs.write("/db-shm", wc_corrupt_shm(trunc_len))?
+            {
+                let reader = Database.open("/db")?
+                defer Database.close(move reader)
+                assert reader.session.pager.files.recovered
+                assert reader.session.pager.lease.guard is .Live
+                assert wc_int(mut reader, "SELECT count(*) FROM t")? == next_key - 1
+                assert wc_int(mut reader, "SELECT sum(v) FROM t")? == expected_sum
+                let repaired_r = wc_read("/db-shm")?
+                assert repaired_r.len() == GUARD_SHM_REGION && inspect_index(repaired_r.view_of())?.end > 0
+            }
+
+            // 2. Fresh writer open repairs the truncated -shm, reads every row, commits new rows and stays intact.
+            std.sys.Fs.write("/db-shm", wc_corrupt_shm(trunc_len))?
+            {
+                let writer = Database.open_writer("/db", "/")?
+                defer close_database_with(move writer, .Keep)
+                assert writer.session.pager.files.recovered
+                assert writer.session.pager.lease.guard is .Live
+                assert wc_int(mut writer, "SELECT count(*) FROM t")? == next_key - 1
+                assert wc_int(mut writer, "SELECT sum(v) FROM t")? == expected_sum
+                let repaired_w = wc_read("/db-shm")?
+                assert repaired_w.len() == GUARD_SHM_REGION && inspect_index(repaired_w.view_of())?.end > 0
+                let val = next_key * 10
+                let _ = writer.exec("PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES($next_key, $val)")?
+                expected_sum += val
+                next_key += 1
+                assert wc_int(mut writer, "SELECT count(*) FROM t")? == next_key - 1
+                assert wc_int(mut writer, "SELECT sum(v) FROM t")? == expected_sum
+                assert wc_integrity_ok(mut writer)?
+            }
+
+            // 3. Reopen verifies durable parity after the post-repair commit.
+            {
+                let check = Database.open("/db")?
+                defer Database.close(move check)
+                assert wc_int(mut check, "SELECT count(*) FROM t")? == next_key - 1
+                assert wc_int(mut check, "SELECT sum(v) FROM t")? == expected_sum
+                assert wc_integrity_ok(mut check)?
+            }
+        }
+    }
+}
+
+test "wal concurrency: contended truncated shm refuses Busy without clobbering and read-only truncated shm fails closed" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-shm-trunc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let shm_path = "$path-shm"
+        wc_seed(path, dir)?
+        {
+            let w0 = Database.open_writer(path, dir)?
+            defer Database.close(move w0)
+            let _ = w0.exec("PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES(3, 30)")?
+        }
+
+        // Contended exclusive DMS and shared DMS on a 100-byte -shm must refuse Busy without modifying bytes.
+        let payload = wc_corrupt_shm(100u64)
+        std.sys.Fs.write(shm_path, payload)?
+        let holder = std.sys.Fs.open(shm_path, .ReadWrite)?
+        defer std.sys.close_quiet(move holder)
+        for mode in [
+            std.os.FlockMode.RangeExclusive { start: GUARD_SQLITE_SHM_DMS, len: 1 },
+            std.os.FlockMode.RangeShared { start: GUARD_SQLITE_SHM_DMS, len: 1 },
+        ] {
+            std.sys.Fs.lock(holder, mode)?
+            let writer_busy = try {
+                let db = Database.open_writer(path, dir)?
+                Database.close(move db)
+                false
+            } catch { e => e is .Busy }
+            let reader_busy = try {
+                let db = Database.open(path)?
+                Database.close(move db)
+                false
+            } catch { e => e is .Busy }
+            std.sys.Fs.lock(holder, .RangeUnlock { start: GUARD_SQLITE_SHM_DMS, len: 1 })?
+            assert writer_busy && reader_busy
+            let untouched = wc_read(shm_path)?
+            assert untouched.view_of().eq(payload.view_of())
+        }
+
+        // Read-only truncated -shm fails closed without panicking or mutating bytes.
+        std.sys.set_file_mode(holder, 292u32)?
+        let probe_rw = try {
+            let p = std.sys.Fs.open(shm_path, .ReadWrite)?
+            std.sys.close_quiet(move p)
+            true
+        } catch { e => { let _ = e; false } }
+        if !probe_rw {
+            let ro_reader_busy = try {
+                let db = Database.open(path)?
+                Database.close(move db)
+                false
+            } catch { e => e is .Busy }
+            let ro_writer_err = try {
+                let db = Database.open_writer(path, dir)?
+                Database.close(move db)
+                false
+            } catch { e => e is .Io || e is .Busy }
+            assert ro_reader_busy && ro_writer_err
+            let still_untouched = wc_read(shm_path)?
+            assert still_untouched.view_of().eq(payload.view_of())
+        }
+        std.sys.set_file_mode(holder, 420u32)?
+
+        // Once uncontended and writable on host SystemFs (with real ftruncate + mmap), both repair cleanly.
+        let repaired_w = Database.open_writer(path, dir)?
+        defer Database.close(move repaired_w)
+        assert repaired_w.session.pager.files.recovered && repaired_w.session.pager.lease.guard is .Live
+        assert shm_map_fits(repaired_w.shm.view_linear(), repaired_w.session.pager)
+        assert wc_int(mut repaired_w, "SELECT count(*) FROM t")? == 3
+        assert wc_int(mut repaired_w, "SELECT sum(v) FROM t")? == 30
+        let _ = repaired_w.exec("INSERT INTO t VALUES(4, 40)")?
+        assert wc_int(mut repaired_w, "SELECT sum(v) FROM t")? == 70
+        assert wc_integrity_ok(mut repaired_w)?
+        let peer_r = Database.open(path)?
+        defer Database.close(move peer_r)
+        assert !peer_r.session.pager.files.recovered && peer_r.session.pager.lease.guard is .Live
+        assert wc_int(mut peer_r, "SELECT sum(v) FROM t")? == 70
+    }
+}
+
+priv fn wc_shm_locks_free(shm_fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let ok = true
+    if (try std.sys.Fs.lock(shm_fd, .RangeExclusive { start: GUARD_WAL_WRITE_LOCK, len: 1 })) is .Ok {
+        let _ = try std.sys.Fs.lock(shm_fd, .RangeUnlock { start: GUARD_WAL_WRITE_LOCK, len: 1 })
+    } else { ok = false }
+    if (try std.sys.Fs.lock(shm_fd, .RangeExclusive { start: GUARD_WAL_CKPT_LOCK, len: 1 })) is .Ok {
+        let _ = try std.sys.Fs.lock(shm_fd, .RangeUnlock { start: GUARD_WAL_CKPT_LOCK, len: 1 })
+    } else { ok = false }
+    if (try std.sys.Fs.lock(shm_fd, .RangeExclusive { start: GUARD_WAL_READ_LOCK, len: 1 })) is .Ok {
+        let _ = try std.sys.Fs.lock(shm_fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK, len: 1 })
+    } else { ok = false }
+    if (try std.sys.Fs.lock(shm_fd, .RangeExclusive { start: GUARD_WAL_READ_LOCK + 1, len: GUARD_SHM_READERS - 1 })) is .Ok {
+        let _ = try std.sys.Fs.lock(shm_fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: GUARD_SHM_READERS - 1 })
+    } else { ok = false }
+    ok
+}
+
+priv fn wc_bytes_eq(path: str, want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    let got = wc_read(path)?
+    got.view_of().eq(want)
+}
+
+test "wal concurrency: try_truncate_after_passive verifies writer names and releases locks" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA wal_autocheckpoint=0; UPDATE t SET v=1 WHERE k=1")?
+        let (busy, log, installed) = wc_checkpoint(mut db, "PRAGMA wal_checkpoint(PASSIVE)")?
+        assert busy == 0 && log > 0 && installed == log
+
+        let probe_shm = std.sys.Fs.open("/db-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move probe_shm)
+        let wal_before = wc_read("/db-wal")?
+        let wal_len = wal_before.len()
+        let shm_before = wc_read("/db-shm")?
+        let idx_before = inspect_index(shm_before.view_of())?
+        assert wal_len > 0 && le32(shm_before.view_of(), GUARD_SHM_BACKFILL)? == log.to_u32()
+
+        let repl: Vec<u8> = Vec.filled(64, 0x5au8)
+        let saved_guard = db.session.pager.lease.guard
+        db.session.pager.lease.guard = .Watch
+        assert !descriptor_pinned_wal(db.session.pager)
+
+        // Replaced -wal fails Busy without truncating either file, resetting shm, or leaking locks.
+        std.sys.Fs.rename("/db-wal", "/old-wal")?
+        std.sys.Fs.write("/db-wal", repl)?
+        assert (try try_truncate_after_passive(mut db.session.pager)) is .Err(.Busy)
+        assert !(db.session.pager.phase is .Poisoned)
+        assert wc_read("/old-wal")?.len() == wal_len
+        assert wc_bytes_eq("/db-wal", repl.view_of())?
+        assert wc_bytes_eq("/db-shm", shm_before.view_of())?
+        assert wc_shm_locks_free(probe_shm)
+        std.sys.Fs.remove("/db-wal")?
+
+        // Missing -wal also fails Busy cleanly.
+        assert (try try_truncate_after_passive(mut db.session.pager)) is .Err(.Busy)
+        assert !(db.session.pager.phase is .Poisoned)
+        assert wc_read("/old-wal")?.len() == wal_len
+        assert wc_bytes_eq("/db-shm", shm_before.view_of())?
+        assert wc_shm_locks_free(probe_shm)
+        std.sys.Fs.rename("/old-wal", "/db-wal")?
+
+        // Replaced main db fails Busy cleanly.
+        std.sys.Fs.rename("/db", "/old-db")?
+        std.sys.Fs.write("/db", repl)?
+        assert (try try_truncate_after_passive(mut db.session.pager)) is .Err(.Busy)
+        assert !(db.session.pager.phase is .Poisoned)
+        assert wc_read("/db-wal")?.len() == wal_len
+        assert wc_bytes_eq("/db", repl.view_of())?
+        assert wc_bytes_eq("/db-shm", shm_before.view_of())?
+        assert wc_shm_locks_free(probe_shm)
+        std.sys.Fs.remove("/db")?
+        std.sys.Fs.rename("/old-db", "/db")?
+
+        // Replaced -shm fails Busy cleanly without touching either shm file.
+        std.sys.Fs.rename("/db-shm", "/old-shm")?
+        std.sys.Fs.write("/db-shm", repl)?
+        assert (try try_truncate_after_passive(mut db.session.pager)) is .Err(.Busy)
+        assert !(db.session.pager.phase is .Poisoned)
+        assert wc_read("/db-wal")?.len() == wal_len
+        assert wc_bytes_eq("/db-shm", repl.view_of())?
+        assert wc_bytes_eq("/old-shm", shm_before.view_of())?
+        assert wc_shm_locks_free(probe_shm)
+        std.sys.Fs.remove("/db-shm")?
+        std.sys.Fs.rename("/old-shm", "/db-shm")?
+
+        // While the guard is .Watch, matching names are not enough: truncation
+        // declines without truncating or leaking locks.
+        assert !(try_truncate_after_passive(mut db.session.pager)?)
+        assert wc_shm_locks_free(probe_shm)
+        assert wc_read("/db-wal")?.len() == wal_len
+
+        // Restoring the live index pin lets truncation succeed and bumps the index change counter.
+        db.session.pager.lease.guard = saved_guard
+        assert wal_pages(db.session.pager) == log.to_u64()
+        assert try_truncate_after_passive(mut db.session.pager)?
+        assert wc_read("/db-wal")?.len() == 0
+        let shm_after = wc_read("/db-shm")?
+        assert inspect_index(shm_after.view_of())?.change == idx_before.change.wrapping_add(1)
+        assert wc_shm_locks_free(probe_shm)
+
+        // Descriptor-pinned live writer follows SQLite parity: truncates only its
+        // pinned WAL descriptor and leaves replacement path files untouched.
+        wc_seed("/db_pin", "/")?
+        let pin_db = Database.open_writer("/db_pin", "/")?
+        defer Database.close(move pin_db)
+        let _ = pin_db.exec("PRAGMA wal_autocheckpoint=0; UPDATE t SET v=2 WHERE k=1")?
+        let (pbusy, plog, pinst) = wc_checkpoint(mut pin_db, "PRAGMA wal_checkpoint(PASSIVE)")?
+        assert pbusy == 0 && plog > 0 && pinst == plog
+        assert descriptor_pinned_wal(pin_db.session.pager)
+        let pin_probe = std.sys.Fs.open("/db_pin-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move pin_probe)
+        std.sys.Fs.rename("/db_pin-wal", "/db_pin_old-wal")?
+        std.sys.Fs.write("/db_pin-wal", repl)?
+        std.sys.Fs.rename("/db_pin", "/db_pin_old")?
+        std.sys.Fs.write("/db_pin", repl)?
+        assert try_truncate_after_passive(mut pin_db.session.pager)?
+        assert !(pin_db.session.pager.phase is .Poisoned)
+        assert wc_bytes_eq("/db_pin-wal", repl.view_of())?
+        assert wc_bytes_eq("/db_pin", repl.view_of())?
+        assert wc_read("/db_pin_old-wal")?.len() == 0
+        assert wc_shm_locks_free(pin_probe)
+        std.sys.Fs.remove("/db_pin-wal")?
+        std.sys.Fs.rename("/db_pin_old-wal", "/db_pin-wal")?
+        std.sys.Fs.remove("/db_pin")?
+        std.sys.Fs.rename("/db_pin_old", "/db_pin")?
+    }
+}
+
+test "wal concurrency: shm helpers reject region-0 past SHM_FIRST, underflow frames, and huge regions" {
+    let sentinel: u32 = 0x55aa_1234u32
+    let buf = std.bytes.Bytes.zeroed(SHM_BYTES)
+    buf.put_u32_le(SHM_HASH_AT, sentinel)
+    let bad_pairs: [(u64, u64); 8] = [
+        (0u64, 0u64),
+        (0u64, SHM_FIRST + 1u64),
+        (0u64, SHM_PAGES),
+        (1u64, 0u64),
+        (1u64, 1u64),
+        (1u64, SHM_FIRST),
+        (1u64, SHM_FIRST + SHM_PAGES + 1u64),
+        (std.u64.MAX, std.u64.MAX),
+    ]
+    for pair in bad_pairs {
+        assert (try shm_region_prepare(mut buf, pair.0, pair.1)) is .Err(.Corrupt)
+        assert (try shm_append_prepared(mut buf, pair.0, pair.1, 7u32)) is .Err(.Corrupt)
+        assert (try shm_append(mut buf, pair.0, pair.1, 7u32)) is .Err(.Corrupt)
+    }
+    assert le32(buf.view_of(), SHM_HASH_AT)? == sentinel
+
+    // Exact boundary slots succeed.
+    let ok0 = std.bytes.Bytes.zeroed(SHM_BYTES)
+    shm_append(mut ok0, 0u64, SHM_FIRST, 9u32)?
+    assert le32(ok0.view_of(), SHM_PREFIX + (SHM_FIRST - 1u64) * 4u64)? == 9u32
+    let ok1 = std.bytes.Bytes.zeroed(SHM_BYTES)
+    shm_region_prepare(mut ok1, 1u64, SHM_FIRST + 1u64)?
+    shm_append_prepared(mut ok1, 1u64, SHM_FIRST + 1u64, 11u32)?
+    shm_append_prepared(mut ok1, 1u64, SHM_FIRST + SHM_PAGES, 12u32)?
+    assert le32(ok1.view_of(), 0u64)? == 11u32 && le32(ok1.view_of(), (SHM_PAGES - 1u64) * 4u64)? == 12u32
+
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let (pid, nonce) = std.sys.Fs.temp_seed("bsq-shm-bounds")
+        let path = "$base/bsq-shm-bounds-$pid-$nonce"
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(SHM_BYTES)))?
+        defer std.sys.Fs.remove(path)?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        let map = std.sys.mmap_shm_rw_fd(fd)?
+        defer std.SharedReadWriteMap.close(move map)?
+        let .Some(pin) = map.handle().try_pin() else { fail Error.Io }
+        defer std.SharedRwPin.release(move pin)
+        assert pin.store_u32_le(SHM_HASH_AT, sentinel)
+        for pair in bad_pairs {
+            assert (try shm_pin_prepare(pin, pair.0, pair.1)) is .Err(.Corrupt)
+            assert (try shm_pin_append(pin, pair.0, pair.1, 7u32)) is .Err(.Corrupt)
+        }
+        assert pin.load_u32_le(SHM_HASH_AT) == sentinel
+        shm_pin_prepare(pin, 0u64, SHM_FIRST)?
+        shm_pin_append(pin, 0u64, SHM_FIRST, 13u32)?
+        assert pin.load_u32_le(SHM_PREFIX + (SHM_FIRST - 1u64) * 4u64) == 13u32
+    }
+}
+
+/// Fails a header read of a WAL by reporting EOF before the header lands.
+priv layer WcShortWalHeaderFs: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at == 0u64 && len == WAL_HEADER_LEN { return 0u64 }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "wal concurrency: partial passive backfill keeps pages within mxSafe db_size after later shrink" {
+    provide { std.sys.MemFs } {
+        let path = "/db"
+        let writer = Database.open_writer(path, "/")?
+        defer Database.close(move writer)
+        let _ = writer.exec("PRAGMA page_size=1024; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
+        let _ = writer.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, pad TEXT)")?
+        let _ = writer.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        let rows = 120i64
+        let _ = writer.exec("BEGIN")?
+        let i = 1i64
+        while i <= rows {
+            let _ = writer.exec("INSERT INTO t VALUES($i, hex(zeroblob(120)))")?
+            i += 1
+        }
+        let _ = writer.exec("COMMIT")?
+        let .Wal(log1) = writer.session.pager.snap.base else { fail Error.Corrupt }
+        let mx1 = log1.committed.frames
+        let pages1 = log1.committed.pages
+        assert pages1 >= 8u32
+        let reader = Database.open(path)?
+        defer Database.close(move reader)
+        let _ = reader.exec("BEGIN")?
+        assert reader.session.pager.read_lock_held
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == rows
+        let _ = writer.exec("DELETE FROM t WHERE id > 2")?
+        let _ = writer.exec("VACUUM MAIN")?
+        let .Wal(log2) = writer.session.pager.snap.base else { fail Error.Corrupt }
+        let mx2 = log2.committed.frames
+        let pages2 = log2.committed.pages
+        assert mx2 > mx1
+        assert pages2 < pages1 / 2u32
+        let raw = wc_read("$path-wal")?
+        let h = parse_wal_header(raw.view_of())?
+        assert h.page_size == 1024u64
+        let stride = WAL_FRAME_HEADER_LEN + h.page_size
+        let p_hi: u32 = 0u32
+        let k = 0u64
+        while k < mx1.to_u64() {
+            let pg = be32(raw.view_of(), WAL_HEADER_LEN + k * stride)?
+            if pg != 1u32 && pg <= pages1 && pg > pages2 &&
+                pg.to_u64() * 2u64 > pages1.to_u64() && pg > p_hi { p_hi = pg }
+            k += 1
+        }
+        assert p_hi != 0u32
+        let frame_index = 0u64
+        let j = 0u64
+        while j < mx1.to_u64() {
+            let pg = be32(raw.view_of(), WAL_HEADER_LEN + j * stride)?
+            if pg == p_hi { frame_index = j + 1u64 }
+            j += 1
+        }
+        assert frame_index != 0u64
+        let (busy, log, installed) = wc_checkpoint(mut writer, "PRAGMA wal_checkpoint(PASSIVE)")?
+        assert busy == 0 && installed == mx1.to_u64().to_i64() && log == mx2.to_u64().to_i64() && installed < log
+        let main_raw = wc_read(path)?
+        let mv = main_raw.view_of()
+        assert be32(mv, 28)? == pages1
+        let ps = h.page_size
+        assert mv.len >= p_hi.to_u64() * ps
+        let moff = (p_hi.to_u64() - 1u64) * ps
+        let foff = WAL_HEADER_LEN + (frame_index - 1u64) * stride + WAL_FRAME_HEADER_LEN
+        let wv = raw.view_of()
+        assert mv[moff..(moff + ps)].eq(wv[foff..(foff + ps)])
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == rows
+        let _ = reader.exec("COMMIT")?
+    }
+}
+
+test "wal concurrency: non-passive checkpoint fails Busy immediately under tx_write_lock when CKPT_LOCK held" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        Database.set_busy_timeout(mut db, std.time.millis(5000))
+        let probe_shm = std.sys.Fs.open("/db-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move probe_shm)
+        assert guard_try_lock(probe_shm, .RangeExclusive { start: GUARD_WAL_CKPT_LOCK, len: 1 })?
+        let probe_raw = probe_shm.borrow().raw_fd()
+        defer guard_unlock_raw(probe_raw, GUARD_WAL_CKPT_LOCK, 1)
+        acquire_wal_write_lock(mut db.session.pager)?
+        defer release_wal_write_lock(mut db.session.pager)
+        assert db.session.pager.tx_write_lock
+        let at = std.perf.now_ns()
+        let cp = try checkpoint(mut db.session.pager, .Truncate)
+        let took = std.perf.now_ns() - at
+        assert cp is .Err(.Busy)
+        assert took < 500_000_000u64
+        assert db.session.pager.tx_write_lock
+        assert !(db.session.pager.phase is .Poisoned)
+    }
+}
+
+test "wal concurrency: unpinned scan_wal treats header Truncated as empty_log and spilled shrink prunes bounded" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("UPDATE t SET v=1 WHERE k=1")?
+        let .Live(pin) = db.session.pager.lease.guard else { fail Error.Busy }
+        assert db.session.pager.files.wal is .Some
+        provide { WcShortWalHeaderFs } {
+            let no_pin: Option<LivePin> = .None
+            let unpinned = try scan_wal(mut db.session.pager, WAL_HEADER_LEN, no_pin)
+            match unpinned {
+                .Ok(state) => {
+                    assert state.committed.frames == 0 && state.generation is .None
+                }
+                .Err(_) => fail Error.Corrupt,
+            }
+            let pinned = try scan_wal(mut db.session.pager, WAL_HEADER_LEN, .Some(pin))
+            match pinned {
+                .Err(e) => assert e is .Truncated,
+                .Ok(_) => fail Error.Corrupt,
+            }
+        }
+    }
+    provide { std.sys.MemFs } {
+        let page_size = 4096u64
+        let w = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, page_size.to_u32(), 7, 9)
+        let h = parse_wal_header(w.view_of())?
+        let data = std.bytes.Bytes.zeroed(page_size)
+        let (c1, c2) = h_wal_frame(mut w, 2u32, 0u32, data.view_of(), 7, 9, h.cksum1, h.cksum2)
+        let (c3, c4) = h_wal_frame(mut w, 3u32, 0u32, data.view_of(), 7, 9, c1, c2)
+        let (c5, c6) = h_wal_frame(mut w, 4u32, 0u32, data.view_of(), 7, 9, c3, c4)
+        let (c7, c8) = h_wal_frame(mut w, 5u32, 0u32, data.view_of(), 7, 9, c5, c6)
+        let (c9, c10) = h_wal_frame(mut w, 1u32, 5u32, data.view_of(), 7, 9, c7, c8)
+        let (c11, c12) = h_wal_frame(mut w, 1u32, 2u32, data.view_of(), 7, 9, c9, c10)
+        std.sys.Fs.write("/db-wal", w)?
+        let p = opening_pager("/db", .Exclusive, "/")?
+        defer Pager.close(move p)
+        p.files.wal = .Some(test_slot("/db-wal")?)
+        p.work.limits.flat_keys = 2u32
+        let b = projection()
+        for k in 1..6u32 {
+            let fh = frame_head(mut p, h, k)?
+            project_frame(mut p, mut b, fh, k)?
+        }
+        assert b.dir.mode is .Tiled
+        assert b.dir.count == 5u64 && b.top == 5u32 && b.observed == 5u32
+        let n_hi = p.work.meta.high
+        assert n_hi > 0u64
+        let free_before = wc_meta_free_blocks(mut p)?
+        let through = Frontier { frames: 6u32, pages: 2u32, sum: Pair { a: c11, b: c12 } }
+        let got = finish_projection(mut p, h, through, mut b)?
+        assert b.dir.mode is .Flat && b.dir.count == 0u64
+        assert p.work.meta.high == n_hi
+        assert wc_meta_free_blocks(mut p)? > free_before
+        match got {
+            .Indexed(d) => {
+                assert d.count == 2u64
+                let scan = scan_dir(d)
+                let seen = 0u64
+                loop {
+                    let .Some((pg, entry)) = next_entry(mut p.work, d, mut scan)? else { break }
+                    assert pg.raw <= through.pages
+                    let .Frame(f) = entry else { fail Error.Corrupt }
+                    if pg.raw == 1u32 { assert f.raw == 6u32 }
+                    else if pg.raw == 2u32 { assert f.raw == 1u32 }
+                    else { fail Error.Corrupt }
+                    seen += 1
+                }
+                assert seen == 2u64
+            }
+            .Replay(_) => fail Error.Corrupt,
+        }
+    }
+}
+
+priv fn wc_passive_rejects_bad_mark(mut writer: Database, path: str, k: u32) -> (i64, u32, u32, bool, u32, u32) needs { std.sys.Fs } fails { Error } {
+    let reader = Database.open(path)?
+    defer Database.close(move reader)
+    let _ = reader.exec("BEGIN")?
+    let seen = wc_int(mut reader, "SELECT count(*) FROM t")?
+    let .Live(pin) = reader.session.pager.lease.guard else { fail Error.Busy }
+    let .Positive(slot, _) = pin.slot else { fail Error.Busy }
+    write_shm_u32(reader.session.pager, GUARD_SHM_MARKS + slot.to_u64() * 4, k)?
+    let shm_before = wc_read("${path}-shm")?
+    let att_before = le32(shm_before.view_of(), GUARD_SHM_ATTEMPTED)?
+    let bf_before = le32(shm_before.view_of(), GUARD_SHM_BACKFILL)?
+    let cp = try checkpoint(mut writer.session.pager, .Passive)
+    let is_corrupt = cp is .Err(.Corrupt)
+    let shm_after = wc_read("${path}-shm")?
+    let att_after = le32(shm_after.view_of(), GUARD_SHM_ATTEMPTED)?
+    let bf_after = le32(shm_after.view_of(), GUARD_SHM_BACKFILL)?
+    (seen, att_before, bf_before, is_corrupt, att_after, bf_after)
+}
+
+test "wal concurrency: passive checkpoint rejects non-commit aReadMark without writing GUARD_SHM_ATTEMPTED" {
+    provide { std.sys.MemFs } {
+        let path = "/db"
+        let writer = Database.open_writer(path, "/")?
+        defer Database.close(move writer)
+        let _ = writer.exec("PRAGMA page_size=1024; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
+        let _ = writer.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, pad TEXT)")?
+        let _ = writer.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        let rows = 120i64
+        let _ = writer.exec("BEGIN")?
+        let i = 1i64
+        while i <= rows {
+            let _ = writer.exec("INSERT INTO t VALUES($i, hex(zeroblob(120)))")?
+            i += 1
+        }
+        let _ = writer.exec("COMMIT")?
+        let .Wal(log) = writer.session.pager.snap.base else { fail Error.Corrupt }
+        let frames = log.committed.frames
+        assert frames >= 2u32 && log.committed.pages >= 8u32
+        let raw = wc_read("${path}-wal")?
+        let h = parse_wal_header(raw.view_of())?
+        let k = 1u32
+        let found = false
+        while k < frames {
+            let fh = frame_head(mut writer.session.pager, h, k)?
+            if fh.pages == 0u32 {
+                found = true
+                break
+            }
+            k += 1
+        }
+        assert found && k >= 1u32 && k < frames
+        let (seen, att_before, bf_before, is_corrupt, att_after, bf_after) = wc_passive_rejects_bad_mark(mut writer, path, k)?
+        assert seen == rows && att_before == 0u32 && bf_before == 0u32
+        assert is_corrupt && att_after == 0u32 && bf_after == 0u32
+        assert !(writer.session.pager.phase is .Poisoned)
+        // A fresh opener succeeds before any subsequent checkpoint overwrites GUARD_SHM_ATTEMPTED.
+        {
+            let fresh = Database.open(path)?
+            defer Database.close(move fresh)
+            assert wc_int(mut fresh, "SELECT count(*) FROM t")? == rows
+        }
+        let (busy, logn, installed) = wc_checkpoint(mut writer, "PRAGMA wal_checkpoint(PASSIVE)")?
+        assert busy == 0 && logn == frames.to_u64().to_i64() && installed == logn
+        assert le32(wc_read("${path}-shm")?.view_of(), GUARD_SHM_BACKFILL)? == frames
+        let peer = Database.open_writer(path, "/")?
+        defer Database.close(move peer)
+        assert wc_int(mut peer, "SELECT count(*) FROM t")? == rows
+    }
+}

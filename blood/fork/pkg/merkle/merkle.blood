@@ -1,0 +1,362 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// `merkle`: reusable domain-separated binary Merkle trees following RFC 6962 §2.1 /
+/// RFC 9162 §2.1 (Certificate Transparency Merkle Tree Hash and Audit Path).
+///
+/// ## Construction
+/// - **Empty tree (`n = 0`):** `H("")`.
+/// - **Leaf (`n = 1`):** `H(0x00 || data)`.
+/// - **Interior node (`n > 1`):** split at `k`, the largest power of two strictly less than `n`
+///   (`k < n <= 2k`), and hash `H(0x01 || left || right)`.
+///
+/// The `0x00` / `0x01` single-byte domain prefixes separate empty trees (0 bytes), leaf
+/// preimages (`>= 1` byte starting with `0x00`), and interior nodes (65 bytes starting with
+/// `0x01`), preventing second-preimage confusion between leaves and internal nodes. Because
+/// odd trailing subtrees are promoted rather than duplicated, every tree size `n` has a
+/// unique canonical shape and is immune to duplicate-leaf malleability.
+namespace merkle
+
+/// Byte length of every Merkle digest (SHA-256 and BLAKE3 both produce 32-byte digests).
+pub const DIGEST_LEN: u64 = 32
+
+/// Domain-separation prefix byte prepended to every leaf payload: `H(0x00 || leaf_data)`.
+pub const LEAF_PREFIX: u8 = 0x00
+
+/// Domain-separation prefix byte prepended to every interior node pair:
+/// `H(0x01 || left || right)`.
+pub const NODE_PREFIX: u8 = 0x01
+
+/// Maximum valid inclusion proof sibling count for any `u64` tree size (`tree_size <= 2^64 - 1`).
+pub const MAX_PROOF_DEPTH: u64 = 64
+
+/// Precomputed `SHA-256("")`, the canonical RFC 6962 / RFC 9162 root of an empty tree.
+priv const SHA256_EMPTY_ROOT: [u8; 32] = [
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14,
+    0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+    0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c,
+    0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+]
+
+/// Precomputed `BLAKE3("")`, the canonical empty-tree root under [[HashAlg.Blake3]].
+priv const BLAKE3_EMPTY_ROOT: [u8; 32] = [
+    0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6,
+    0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49,
+    0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7,
+    0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
+]
+
+/// Cryptographic hash algorithm paired with RFC 6962 / RFC 9162 domain separation.
+///
+/// - `Sha256` implements RFC 6962 §2.1 / RFC 9162 §2.1 verbatim.
+/// - `Blake3` applies the same `0x00`/`0x01` domain-separated binary tree construction with
+///   32-byte BLAKE3.
+@derive(Copy, Eq, Show)
+pub enum HashAlg {
+    Sha256,
+    Blake3,
+}
+
+/// A 32-byte Merkle digest (leaf hash, interior node hash, or tree root).
+///
+/// Equality (`==`) compares all 32 bytes in constant time via `std.crypto.ct_eq_fixed`.
+@derive(Copy)
+pub struct Digest {
+    pub bytes: [u8; 32],
+}
+
+impl std.Eq for Digest {
+    @inline
+    fn eq(a: Digest, b: Digest) -> bool {
+        std.crypto.ct_eq_fixed(a.bytes, b.bytes)
+    }
+}
+
+impl std.Show for Digest {
+    fn show(d: Digest, mut out: str) {
+        std.enc.push_hex(mut out, d.bytes, DIGEST_LEN)
+    }
+}
+
+/// A committed Merkle tree head pairing the hash algorithm, leaf count, and root digest.
+///
+/// Under RFC 6962 / RFC 9162, a root digest alone does not bind `tree_size` for leaves inside
+/// a complete left power-of-two subtree, nor does it identify `alg`. Passing a trusted
+/// `TreeHead` to [[Proof.verify]] ensures every verification pins `alg`, `tree_size`, and
+/// `root` together.
+@derive(Copy, Eq, Show)
+pub struct TreeHead {
+    pub alg: HashAlg,
+    pub tree_size: u64,
+    pub root: Digest,
+}
+
+/// Typed failure modes for Merkle operations, strict proof verification, and decoding.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Operation requires at least one leaf (`tree_size == 0`).
+    EmptyTree,
+    /// Leaf index is not within `0..tree_size`.
+    IndexOutOfRange { index: u64, tree_size: u64 },
+    /// Proof sibling count does not equal the unique canonical depth for `(leaf_index, tree_size)`.
+    InvalidProofLength { expected: u64, actual: u64 },
+    /// Proof hash algorithm does not match the caller's expected [[HashAlg]].
+    AlgorithmMismatch { expected: HashAlg, actual: HashAlg },
+    /// Proof's `tree_size` does not match the committed [[TreeHead.tree_size]].
+    TreeSizeMismatch { expected: u64, actual: u64 },
+    /// Proof's `leaf_index` does not match the caller's pinned `leaf_index`.
+    LeafIndexMismatch { expected: u64, actual: u64 },
+    /// Recomputed Merkle root does not match the expected root digest.
+    RootMismatch,
+    /// Raw digest slice length was not [[DIGEST_LEN]] (32 bytes).
+    InvalidDigestLength { actual: u64 },
+    /// Hex-encoded digest was not 64 valid ASCII hexadecimal digits.
+    InvalidHex { at: u64 },
+    /// Binary-encoded proof is truncated, has trailing bytes, or carries an invalid header field.
+    MalformedEncoding { at: u64 },
+}
+
+/// Returns the all-zero 32-byte digest.
+@inline
+pub fn Digest.zero() -> Digest {
+    Digest { bytes: [0u8; 32] }
+}
+
+/// Copies a 32-byte slice into a [[Digest]], failing [[Error.InvalidDigestLength]] for any
+/// other length.
+pub fn Digest.from_bytes(bytes: [u8]) -> Digest fails { Error } {
+    if bytes.len() != DIGEST_LEN {
+        fail Error.InvalidDigestLength { actual: bytes.len() }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..DIGEST_LEN {
+        out[i] = bytes[i]
+    }
+    Digest { bytes: out }
+}
+
+/// Parses a 64-character hexadecimal string (lower or upper case) into a [[Digest]].
+pub fn Digest.from_hex(hex: str) -> Digest fails { Error } {
+    if hex.len() != DIGEST_LEN * 2 {
+        fail Error.InvalidHex { at: hex.len() }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = try { std.enc.hex_decode(hex, mut out)? } catch {
+        std.Malformed { at } => fail Error.InvalidHex { at }
+    }
+    Digest { bytes: out }
+}
+
+/// Formats `d` as 64 lowercase hexadecimal digits.
+@inline
+pub fn Digest.to_hex(d: Digest) -> str {
+    std.enc.hex_32(d.bytes)
+}
+
+/// Canonical root digest of an empty tree (`H("")`) under `alg`.
+@inline
+pub fn HashAlg.empty_root(alg: HashAlg) -> Digest {
+    match alg {
+        .Sha256 => Digest { bytes: SHA256_EMPTY_ROOT },
+        .Blake3 => Digest { bytes: BLAKE3_EMPTY_ROOT },
+    }
+}
+
+/// Outlined streaming SHA-256 leaf path for payloads > 127 bytes so the small-leaf fast path
+/// keeps a compact stack frame.
+@cold
+priv fn hash_leaf_sha256_stream(data: [u8]) -> Digest {
+    let prefix: [u8; 1] = [LEAF_PREFIX]
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    h.update(prefix)
+    h.update(data)
+    Digest { bytes: h.finish() }
+}
+
+/// Outlined single-chunk BLAKE3 leaf path for payloads in `128..=1023` bytes, keeping the
+/// 1 KiB staging buffer out of [[HashAlg.hash_leaf]]'s small-leaf stack frame.
+@cold
+priv fn hash_leaf_blake3_chunk(data: [u8]) -> Digest requires data.len() <= 1023 {
+    let n: u64 = data.len()
+    let buf: [u8; 1024] = [0u8; 1024]
+    buf[0] = LEAF_PREFIX
+    for i in 0..n {
+        buf[1 + i] = data[i]
+    }
+    Digest { bytes: std.hash.blake3(buf[0..(1 + n)]) }
+}
+
+/// Outlined 2..4-chunk BLAKE3 leaf path for payloads in `1024..=4094` bytes, composing chunk
+/// chaining values directly via `std.hash.blake3_chunk_cv` / `blake3_parent_*` without
+/// initializing a 1.9 KiB streaming `Blake3` state or going through byte-shifted partial blocks.
+@cold
+priv fn hash_leaf_blake3_small_multi(data: [u8]) -> Digest
+    requires data.len() >= 1024 && data.len() <= 4094 {
+    let n: u64 = data.len()
+    let chunk0: [u8; 1024] = [0u8; 1024]
+    chunk0[0] = LEAF_PREFIX
+    for i in 0..1023u64 {
+        chunk0[1 + i] = data[i]
+    }
+    let cv0: [u32; 8] = std.hash.blake3_chunk_cv(chunk0, 0)
+    if n <= 2047 {
+        let cv1: [u32; 8] = std.hash.blake3_chunk_cv(data[1023..n], 1)
+        return Digest { bytes: std.hash.blake3_parent_root(cv0, cv1) }
+    }
+    let cv1: [u32; 8] = std.hash.blake3_chunk_cv(data[1023..2047], 1)
+    let p01: [u32; 8] = std.hash.blake3_parent_cv(cv0, cv1)
+    if n <= 3071 {
+        let cv2: [u32; 8] = std.hash.blake3_chunk_cv(data[2047..n], 2)
+        return Digest { bytes: std.hash.blake3_parent_root(p01, cv2) }
+    }
+    let cv2: [u32; 8] = std.hash.blake3_chunk_cv(data[2047..3071], 2)
+    let cv3: [u32; 8] = std.hash.blake3_chunk_cv(data[3071..n], 3)
+    let p23: [u32; 8] = std.hash.blake3_parent_cv(cv2, cv3)
+    Digest { bytes: std.hash.blake3_parent_root(p01, p23) }
+}
+
+/// Outlined aligned-subtree reduction for BLAKE3 leaf payloads >= 5120 bytes after the first
+/// 4 chunks (`0x00 || data[0..4095]`) have been reduced to `cv0_3`.
+@cold
+@overflow(wrap)
+priv fn hash_leaf_blake3_large(cv0_3: [u32; 8], data: [u8]) -> Digest requires data.len() >= 5120 {
+    let n: u64 = data.len()
+    let stack: [[u32; 8]; 54] = [[0u32; 8]; 54]
+    stack[0] = cv0_3
+    let depth: u64 = 1
+    let chunks: u64 = 4
+    let at: u64 = 4095
+    let final_cv: [u32; 8] = [0u32; 8]
+    loop () {
+        let rem: u64 = n - at
+        if rem <= 1024 {
+            final_cv = std.hash.blake3_chunk_cv(data[at..n], chunks)
+            break
+        }
+        let rem_chunks: u64 = rem >> 10
+        let max_shift: u64 = 63u64 - rem_chunks.leading_zeros()
+        let align_shift: u64 = chunks.trailing_zeros()
+        let shift: u64 = if max_shift < align_shift { max_shift } else { align_shift }
+        let k: u64 = 1u64 << shift
+        let span: u64 = k << 10
+        let cv: [u32; 8] = std.hash.blake3_subtree_cv(data[at..(at + span)], chunks)
+        at += span
+        if at == n {
+            final_cv = cv
+            break
+        }
+        chunks += k
+        let merges: u64 = (chunks >> shift).trailing_zeros()
+        for _ in 0..merges {
+            depth -= 1
+            cv = std.hash.blake3_parent_cv(stack[depth], cv)
+        }
+        stack[depth] = cv
+        depth += 1
+        continue()
+    }
+    let acc: [u32; 8] = final_cv
+    while depth > 1 {
+        depth -= 1
+        acc = std.hash.blake3_parent_cv(stack[depth], acc)
+    }
+    Digest { bytes: std.hash.blake3_parent_root(stack[0], acc) }
+}
+
+/// Outlined SIMD-aligned multi-chunk BLAKE3 leaf path for payloads >= 4095 bytes.
+///
+/// Staging the first 4 KiB (`0x00 || data[0..4095]`) restores 4-chunk alignment so chunks 0..4
+/// run through `std.hash.blake3_subtree_cv`'s 4-way SIMD kernel and all subsequent complete
+/// power-of-two chunk subtrees run through aligned 4/8/16-way SIMD kernels with zero heap
+/// allocation and without byte-shifted partial-chunk block absorption.
+@cold
+priv fn hash_leaf_blake3_multi(data: [u8]) -> Digest requires data.len() >= 4095 {
+    let n: u64 = data.len()
+    let buf4k: [u8; 4096] = [0u8; 4096]
+    buf4k[0] = LEAF_PREFIX
+    for i in 0..4095u64 {
+        buf4k[1 + i] = data[i]
+    }
+    if n == 4095 {
+        return Digest { bytes: std.hash.blake3(buf4k) }
+    }
+    let cv0_3: [u32; 8] = std.hash.blake3_subtree_cv(buf4k, 0)
+    if n <= 5119 {
+        let cv4: [u32; 8] = std.hash.blake3_chunk_cv(data[4095..n], 4)
+        return Digest { bytes: std.hash.blake3_parent_root(cv0_3, cv4) }
+    }
+    hash_leaf_blake3_large(cv0_3, data)
+}
+
+/// Domain-separated leaf hash: `H(0x00 || data)` under `alg`.
+///
+/// Uses a zero-allocation stack fast path for short leaves (`<= 127` bytes for SHA-256 and
+/// `<= 1023` bytes for BLAKE3) to avoid initializing streaming hasher state, and falls back to
+/// outlined streaming (SHA-256) or SIMD-aligned subtree composition (BLAKE3) for larger payloads.
+pub fn HashAlg.hash_leaf(alg: HashAlg, data: [u8]) -> Digest {
+    let n: u64 = data.len()
+    if n <= 127 {
+        let buf: [u8; 128] = [0u8; 128]
+        buf[0] = LEAF_PREFIX
+        for i in 0..n {
+            buf[1 + i] = data[i]
+        }
+        let msg: [u8] = buf[0..(1 + n)]
+        return match alg {
+            .Sha256 => Digest { bytes: std.crypto.sha256(msg) },
+            .Blake3 => Digest { bytes: std.hash.blake3(msg) },
+        }
+    }
+    match alg {
+        .Sha256 => hash_leaf_sha256_stream(data),
+        .Blake3 => {
+            if n <= 1023 {
+                hash_leaf_blake3_chunk(data)
+            } else if n <= 4094 {
+                hash_leaf_blake3_small_multi(data)
+            } else {
+                hash_leaf_blake3_multi(data)
+            }
+        },
+    }
+}
+
+/// Domain-separated interior node hash: `H(0x01 || left || right)` under `alg`.
+///
+/// Assembles the 65-byte preimage on the stack without heap allocation.
+pub fn HashAlg.hash_node(alg: HashAlg, left: Digest, right: Digest) -> Digest {
+    let block: [u8; 65] = [0u8; 65]
+    block[0] = NODE_PREFIX
+    for i in 0..DIGEST_LEN {
+        block[1 + i] = left.bytes[i]
+        block[33 + i] = right.bytes[i]
+    }
+    match alg {
+        .Sha256 => Digest { bytes: std.crypto.sha256(block) },
+        .Blake3 => Digest { bytes: std.hash.blake3(block) },
+    }
+}
+
+/// Unique canonical inclusion proof length (sibling count) for `leaf_index` in a tree of
+/// `tree_size` leaves under RFC 6962 / RFC 9162.
+///
+/// Fails [[Error.EmptyTree]] when `tree_size == 0` and [[Error.IndexOutOfRange]] when
+/// `leaf_index >= tree_size`.
+pub fn expected_proof_len(leaf_index: u64, tree_size: u64) -> u64 fails { Error } {
+    if tree_size == 0 {
+        fail Error.EmptyTree
+    }
+    if leaf_index >= tree_size {
+        fail Error.IndexOutOfRange { index: leaf_index, tree_size }
+    }
+    let last: u64 = tree_size - 1
+    let diff: u64 = leaf_index ^ last
+    if diff == 0 {
+        return leaf_index.popcount()
+    }
+    let lsb_bits: u64 = 64u64 - diff.leading_zeros()
+    if lsb_bits == 64u64 {
+        return 64u64
+    }
+    lsb_bits + (leaf_index >> lsb_bits).popcount()
+}

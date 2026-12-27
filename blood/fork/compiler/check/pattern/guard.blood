@@ -1,0 +1,270 @@
+/// Match guards check their control flow here and their call effects with contracts
+/// in requires.blood. The decision graph runs the checked guard at its leaf.
+namespace blood.check;
+
+/// Guards are bool and read-only, including ordinary pure calls. Read call effects and
+/// conventions from the signature/source, never a callee body. No blanket ban on calls.
+priv fn pat_guard(env: Env, mut s: State, r: Request, move scope: Vec<Binding>, e: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    if e.id >= env.d.exprs.len() { fail missing(site(e), blood.Construct.Malformed) }
+    let start = s.b.g.ops.rows.len()
+    let first_block = s.b.blocks.len()
+    let start_bb = s.b.at
+    let bodies = s.bodies.len()
+    let defers = s.b.defers.len()
+    let dots = s.elab.dots.len()
+    let calls = s.elab.calls.len()
+    let inits = s.elab.inits.len()
+    let operators = s.elab.pending_ops.len()
+    let boolean = ty(mut s, blood.TyNode.Bool, site(e))?
+    pat_guard_source(env, env.d.exprs[e.id], site(e))?
+    // Seed the span at the guard itself so a terminator emitted without `v_at` cannot inherit a
+    // preceding arm's `return` or `assert` span.
+    v_at(mut s, e.id.to_u32())
+    let saved_guard = s.in_guard
+    let n = try {
+        s.in_guard = true
+        defer { s.in_guard = saved_guard }
+        expr(env, mut s, child_scoped(r, e, move scope, Mode.from_hint(.Some(boolean), .Slot { site: site(e) })))?
+    } catch {
+        blood.Rejected { diags } => {
+            for d in diags {
+                if d.site is blood.Site.Expr { id } && id.to_u64() < env.d.exprs.len() {
+                    pat_guard_source(env, env.d.exprs[id.to_u64()], d.site)?
+                }
+            }
+            fail blood.Rejected { diags }
+        }
+        blood.Unsupported { feature, site: at, rule } => {
+            if at is blood.Site.Expr { id } && id.to_u64() < env.d.exprs.len() {
+                pat_guard_source(env, env.d.exprs[id.to_u64()], at)?
+            }
+            fail blood.Unsupported { feature, site: at, rule }
+        }
+    }
+    // The guard's value is read here, so the code the scan reads is all of it.
+    let _ = v_value(env, mut s, n)?
+    if s.b.defers.len() != defers { fail reject(site(e), blood.Code.InvalidPatternGuard, []) }
+    // A closure or block literal in a guard runs code this scan never reads.
+    if s.bodies.len() != bodies { fail reject(site(e), blood.Code.InvalidPatternGuard, []) }
+    pat_guard_contained(s, start_bb, first_block, site(e))?
+    // A dot call still open here settles in elab_finalize and writes its op then, after this
+    // scan: pat_guard_method never sees it, so it is refused as one whose callee is unknown.
+    for di in dots..s.elab.dots.len() {
+        let pd = s.elab.dots[di]
+        if !pd.done && !blood.builtin_copy_member(pd.member) {
+            fail reject(pd.at, blood.Code.DotCall, [blood.DiagArg.Word { text: "a guard's `.${pd.member}` settles only after the guard is checked, so it is not proven read-only: name the receiver's type" }])
+        }
+    }
+    // A deferred call, enum initializer or comparison can emit reads or acquire impl evidence when
+    // its operands settle. Check what is known now and hold the eventual gap fill to the same rule.
+    for ci in calls..s.elab.calls.len() {
+        let pc = s.elab.calls[ci]
+        if pc.target.callee is blood.Callee.Local { fail reject(pc.at, blood.Code.InvalidPatternGuard, []) }
+        pat_guard_signature(env, pc.target.path, pc.target.sig, pc.at)?
+        for a in pc.checked { if !(a.access is blood.Binder.View) { fail reject(pc.at, blood.Code.InvalidPatternGuard, []) } }
+        s.elab.calls[ci].gap.guard = .Some(pc.at)
+    }
+    for ii in inits..s.elab.inits.len() {
+        let pi = s.elab.inits[ii]
+        if pi.origin.id < env.d.exprs.len() { pat_guard_source(env, env.d.exprs[pi.origin.id], pi.at)? }
+        s.elab.inits[ii].gap.guard = .Some(pi.at)
+    }
+    for oi in operators..s.elab.pending_ops.len() {
+        let pending = s.elab.pending_ops[oi]
+        if pending.kind is PendingOpKind.Binary { op } && (scalar_family(op) is OpFamily.Equality | OpFamily.Order) {
+            let at = site(v_origin(s, pending.node))
+            s.elab.pending_ops[oi].gap.guard = .Some(at)
+        }
+    }
+    for i in start..s.b.g.ops.rows.len() {
+        if i >= s.b.g.spans.rows.len() { fail missing(site(e), blood.Construct.Malformed) }
+        let origin: u32 = s.b.g.spans.rows[i] ?? e.id.to_u32()
+        let at = blood.Site.Expr { id: origin }
+        if origin.to_u64() >= env.d.exprs.len() { fail missing(at, blood.Construct.Malformed) }
+        let source = env.d.exprs[origin.to_u64()]
+        pat_guard_source(env, source, at)?
+        let op: blood.cfg.OpId = blood.Ordinal.of(i)
+        if open_dot(env.open, origin) is Option.Some(member) && !blood.builtin_copy_member(member) {
+            pat_guard_method(env, s, op, member, at)?
+            if s.b.g.ops.rows[i] is blood.cfg.Op.Call | blood.cfg.Op.Intrinsic { continue }
+        }
+        pat_guard_emitted(env, s, s.b.g.ops.rows[i], at, site(e), .Some(op))?
+    }
+    if start_bb is Option.Some(sb) {
+        let si = blood.Ordinal.index(sb)
+        if si < first_block { pat_guard_block(env, s, si, e)? }
+    }
+    for bi in first_block..s.b.blocks.len() {
+        pat_guard_block(env, s, bi, e)?
+    }
+    expect_bool_condition(env, mut s, n, boolean, e)?
+}
+
+/// A `match` or `catch` arm's guard, written into blocks of its own. It reads views of the arm's
+/// bindings, which end with it: the arm's locals are bound only once it holds, so a guard that
+/// fails leaves the scrutinee or error whole for the arms below.
+priv fn pat_arm_guard(env: Env, mut s: State, r: Request, plan: PatPlan, e: std.meta.Expr) -> ArmGuard fails { blood.Rejected, blood.Unsupported } {
+    let views = pat_scope(mut s, plan, blood.Binder.View).bindings
+    let scope = pat_bind_scope(r.scope, views)
+    let entry = s.b.new_block()
+    s.b.at = Option.Some(entry)
+    let g = pat_guard(env, mut s, r, move scope, e)?
+    let cond = v_value(env, mut s, g)?
+    s.b.scope_end([blood.Ordinal.of(v.binding.local.to_u64()) for v in views])?
+    let id = s.pat_guards.len().to_u32()
+    s.pat_guards.push(PatGuard { entry, tested: s.b.at, cond })
+    s.b.at = Option.None
+    ArmGuard { id, views }
+}
+
+/// Eager emission and deferred gap fills must prove the same reads and calls pure.
+priv fn pat_guard_emitted(
+    env: Env,
+    s: State,
+    op: blood.cfg.Op,
+    at: blood.Site,
+    guard: blood.Site,
+    op_id: Option<blood.cfg.OpId> = .None,
+) fails { blood.Rejected, blood.Unsupported } {
+    match op {
+        blood.cfg.Op.Enter | blood.cfg.Op.Leave | blood.cfg.Op.Assert => fail reject(guard, blood.Code.InvalidPatternGuard, [])
+        blood.cfg.Op.Call => pat_guard_call(env, s, op, at, op_id)?
+        blood.cfg.Op.Intrinsic { dst, row, args } => if !requires_intrinsic_ok(s, dst, row, args, PredicateContext.Guard) {
+            let rule = if row is blood.intrinsics.IntrinsicId.Cast { blood.GUARD_NON_LOSSLESS_CAST } else { 0u32 }
+            fail blood.Unsupported { feature: .Construct { what: .Guard }, site: at, rule }
+        }
+        blood.cfg.Op.Read { site: use_site } => {
+            let u = s.b.uses[blood.Ordinal.index(use_site)]
+            if u.how is blood.cfg.Use.Move && s.b.g.place(u.place).root is blood.cfg.Root.Local { fail reject(guard, blood.Code.UseAfterMove, []) }
+        }
+        _ => ()
+    }
+}
+
+/// A trait call uses one selected operation. An ordinary generic call can invoke any
+/// operation on any dictionary it receives, so every bound must be pure.
+priv fn pat_guard_call(
+    env: Env,
+    s: State,
+    call: blood.cfg.Op,
+    at: blood.Site,
+    op_id: Option<blood.cfg.OpId>,
+) fails { blood.Rejected } {
+    try {
+        match op_id {
+            .Some => predicate_call_at(env, s, call, op_id, at, PredicateContext.Guard)?
+            .None => predicate_call(env, s, call, at, PredicateContext.Guard)?
+        }
+    } catch {
+        blood.Unsupported { .. } => fail reject(at, blood.Code.InvalidPatternGuard, [])
+    }
+}
+
+/// Reject a block visited by a guard when it heads a loop, terminates by leaving, raising, or
+/// trapping outside a bounds check, or has a terminator span from a forbidden guard expression
+/// (such as `assert false` in an unwired function, which emits no `Op.Assert`).
+priv fn pat_guard_block(env: Env, s: State, bi: u64, e: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    let at = site(e)
+    if s.b.blocks[bi].loop_head is Option.Some { fail reject(at, blood.Code.InvalidPatternGuard, []) }
+    match s.b.blocks[bi].term {
+        blood.cfg.Term.Fallible | blood.cfg.Term.Raise
+        | blood.cfg.Term.Return | blood.cfg.Term.Nonlocal | blood.cfg.Term.Interrupt => fail reject(at, blood.Code.InvalidPatternGuard, [])
+        blood.cfg.Term.Trap { kind } => if !(kind is compiler.BirTrapKind.BoundsCheck) { fail reject(at, blood.Code.InvalidPatternGuard, []) }
+        blood.cfg.Term.Goto | blood.cfg.Term.Branch | blood.cfg.Term.Switch | blood.cfg.Term.Unreachable
+        | blood.cfg.Term.Open => ()
+    }
+    if s.b.blocks[bi].term_span is Option.Some(origin) {
+        let term_at = blood.Site.Expr { id: origin }
+        if origin.to_u64() >= env.d.exprs.len() { fail missing(term_at, blood.Construct.Malformed) }
+        pat_guard_source(env, env.d.exprs[origin.to_u64()], term_at)?
+    }
+}
+
+/// A guard's code stays inside it: every block it reaches from `start` was made for it, and the
+/// only one still open is where it ends (or a gap that settles later). A `break`, `continue` or a
+/// `return` to a scope's join jumps to a block outside, or to a join edge not yet sealed.
+priv fn pat_guard_contained(s: State, start: Option<blood.cfg.BlockId>, first_block: u64, at: blood.Site) fails { blood.Rejected } {
+    let Option.Some(st) = start else { return }
+    for bb in s.b.reach_from(st) {
+        let i = blood.Ordinal.index(bb)
+        if bb != st && i < first_block { fail reject(at, blood.Code.InvalidPatternGuard, []) }
+        let open_end = s.b.at is Option.Some(end) && end == bb
+        let gap_entry = for g in s.b.gaps { if g.0 == bb { break true } } else { false }
+        if s.b.blocks[i].term is blood.cfg.Term.Open && !open_end && !gap_entry { fail reject(at, blood.Code.InvalidPatternGuard, []) }
+    }
+}
+
+priv fn pat_guard_source(env: Env, source: std.meta.ExprNode, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    match source {
+        std.meta.ExprNode.Call { callee, args } => {
+            for arg in args { if !(arg.convention is std.meta.Convention.Read) { fail reject(site(arg.value), blood.Code.InvalidPatternGuard, []) } }
+            let unresolved = at is blood.Site.Expr { id } && has_open_dot(env.open, id)
+            if !unresolved {
+                let t = target(env, callee, at)?
+                pat_guard_signature(env, t.path, t.sig, at)?
+            }
+        }
+        std.meta.ExprNode.FailValue { value, on_fail } => match on_fail {
+            // `fail_operand` returns only `Call`/`CallClosure`; `pat_guard`'s CFG and block scans
+            // still reject fallible open dots, escaping jumps, and impure fallbacks.
+            .Default => if fail_operand(env.d, value)? is .Some(call) {
+                if call.id >= env.d.exprs.len() { fail missing(site(call), .Malformed) }
+                pat_guard_source(env, env.d.exprs[call.id], site(call))?
+            }
+            .Result => fail reject(at, blood.Code.InvalidPatternGuard, [])
+        }
+        std.meta.ExprNode.CallClosure | std.meta.ExprNode.Assign | std.meta.ExprNode.Fail
+        | std.meta.ExprNode.Propagate | std.meta.ExprNode.Try | std.meta.ExprNode.Return
+        | std.meta.ExprNode.Break | std.meta.ExprNode.Recur | std.meta.ExprNode.Region
+        | std.meta.ExprNode.Assert | std.meta.ExprNode.Defer | std.meta.ExprNode.Errdefer
+        | std.meta.ExprNode.TailLoop | std.meta.ExprNode.For => {
+            fail reject(at, blood.Code.InvalidPatternGuard, [])
+        }
+        // A guard only reads: an arm it fails goes on to the next with the subject whole.
+        std.meta.ExprNode.Move => fail reject(at, blood.Code.InvalidPatternGuard, [])
+        _ => ()
+    }
+}
+
+priv fn pat_guard_signature(env: Env, path: blood.SlotPath, sig: blood.Sig, at: blood.Site) fails { blood.Rejected } {
+    if sig.node is blood.SigNode.Fn {
+        try {
+            let sig_row = predicate_sig_row(env, path, at)?
+            predicate_fn_sig(env, sig_row, sig, at, PredicateContext.Guard)?
+        } catch {
+            blood.Unsupported { .. } => fail reject(at, blood.Code.InvalidPatternGuard, [])
+        }
+    }
+    if sig.node is blood.SigNode.Service || sig.node is blood.SigNode.Layer { fail reject(at, blood.Code.InvalidPatternGuard, []) }
+}
+
+/// A method patch proves that the dot settled and tells how it lent the
+/// receiver. The emitted call carries the selected implementation, including
+/// its nested evidence. Never guess the operation from the member spelling.
+priv fn pat_guard_method(env: Env, s: State, i: blood.cfg.OpId, member: str, at: blood.Site) fails { blood.Unsupported, blood.Rejected } {
+    let op = s.b.g.op(i)
+    if !(op is blood.cfg.Op.Call || op is blood.cfg.Op.Intrinsic) { return }
+    let origin = s.b.g.op_span(i) ?? fail missing(at, blood.Construct.Guard)
+    let owner = false
+    let chosen: Option<blood.Callee> = .None
+    for p in s.elab.patches {
+        if p is SealPatch.DotCall { expr, callee, recv_access, .. } && expr == origin {
+            if recv_access is .Some(access) { if !(access is blood.Binder.View) { fail reject(at, blood.Code.InvalidPatternGuard, []) } }
+            chosen = .Some(callee)
+            break
+        }
+        if p is SealPatch.DotOwner { expr, .. } && expr == origin { owner = true }
+    }
+    if chosen is .None && !owner {
+        fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: "a guard's `.$member` settles only after the guard is checked, so it is not proven read-only: name the receiver's type" }])
+    }
+    if op is blood.cfg.Op.Intrinsic && chosen is .Some(target) {
+        if target is blood.Callee.Slot { slot } {
+            let path = blood.SlotPath { slots: [slot] }
+            pat_guard_signature(env, path, nominal_sig_view(env, path, at)?, at)?
+        } else if target is blood.Callee.SelfRef {
+            pat_guard_signature(env, blood.SlotPath { slots: [] }, env.own, at)?
+        }
+    }
+    pat_guard_emitted(env, s, op, at, at, .Some(i))?
+}

@@ -1,0 +1,533 @@
+namespace blood.cfg
+
+/// Whether `sig` is `std.Eq` (identified by its canonical origin).
+pub fn is_eq_trait_sig(sig: blood.Sig) -> bool {
+    sig.node is blood.SigNode.Trait { origin, .. } && origin == blood.STD_EQ_ORIGIN
+}
+
+/// When `id` (ignoring outer `view` wrappers) is a fixed-size array `[T; N]`, return `(T, N)`.
+pub fn array_eq_elem_len(types: blood.Types, id: blood.TyId) -> Option<(blood.TyId, u32)> {
+    let cur = blood.ty_strip_view(types, id)
+    let i = blood.Ordinal.index(cur)
+    if i < types.nodes.len() && types.nodes[i] is blood.TyNode.Array { elem, len } {
+        Option.Some((elem, len))
+    } else {
+        Option.None
+    }
+}
+
+/// When `self_ty` is a fixed-size array `[T; N]` whose `std.Eq` evidence resolved to a slice impl
+/// (`impl<T: std.Eq> std.Eq for [T]`), return `(T, N)` so callers coerce both operands to `[T]`.
+pub fn slice_eq_array_info(types: blood.Types, evs: Vec<blood.Evidence>, env: blood.Sigs, self_ty: blood.TyId, ev: blood.EvidenceId) -> Option<(blood.TyId, u32)> {
+    let .Some(pair) = array_eq_elem_len(types, self_ty) else { return .None }
+    let ei = blood.Ordinal.index(ev)
+    if ei >= evs.len() { return .None }
+    let blood.Evidence.Impl { slot, .. } = evs[ei] else { return .None }
+    let .Some(row) = blood.row_at(env, slot) else { return .None }
+    let ru = row.to_u64()
+    if ru >= env.sig_count() { return .None }
+    let sig = env.sig_view(ru)
+    let blood.SigNode.Impl { self_ty: imp_self, .. } = sig.node else { return .None }
+    let stripped = blood.ty_strip_view(sig.types, imp_self)
+    let si = blood.Ordinal.index(stripped)
+    if si < sig.types.nodes.len() && sig.types.nodes[si] is blood.TyNode.Slice { .. } {
+        Option.Some(pair)
+    } else {
+        Option.None
+    }
+}
+
+priv fn array_eq_call_info(types: blood.Types, evs: Vec<blood.Evidence>, env: blood.Sigs, op: Op) -> Option<(blood.TyId, u32)> {
+    let Op.Call { callee, args, type_args, evidence, conventions, .. } = op else { return .None }
+    let blood.Callee.Op { slot, op: op_idx } = callee else { return .None }
+    if args.len() < 2 || conventions.len() != args.len() || type_args.len() == 0 || evidence.len() != 1 { return .None }
+    let .Some(row) = blood.row_at(env, blood.SlotPath { slots: [slot] }) else { return .None }
+    let ru = row.to_u64()
+    if ru >= env.sig_count() { return .None }
+    let sig = env.sig_view(ru)
+    let blood.SigNode.Trait { origin, ops } = sig.node else { return .None }
+    if origin != blood.STD_EQ_ORIGIN || op_idx.to_u64() >= ops.len() || ops[op_idx.to_u64()].name != "eq" || ops[op_idx.to_u64()].fails.len() != 0 { return .None }
+    slice_eq_array_info(types, evs, env, type_args[0], evidence[0])
+}
+
+priv fn cfg_has_array_eq_graph(g: Cfg, types: blood.Types, evs: Vec<blood.Evidence>, env: blood.Sigs) -> bool {
+    for oi in 0..g.ops.rows.len() {
+        if array_eq_call_info(types, evs, env, g.ops.rows[oi]) is Option.Some { return true }
+    }
+    for i in 0..g.closures.rows.len() {
+        if self(g.closures.rows[i].body, types, evs, env) { return true }
+    }
+    for i in 0..g.capture_facts.len() {
+        let cf = g.capture_facts[i].body
+        if self(cf, cf.types, cf.evidence, env) { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct ArraySliceSpec {
+    priv u64_ty: blood.TyId
+    priv slice_ty: blood.TyId
+    priv len: u32
+    priv span: Option<u32>
+}
+
+/// Append an op whose `Use.View` site targets `place` (reusing `reuse` in place when given).
+/// Computes the next `OpId` immediately before appending so `g.uses` never stores a placeholder
+/// `OpId`, and checks that the appended `OpId` matches.
+priv fn cfg_append_view_op(mut g: Cfg, place: PlaceId, reuse: Option<UseId>, span: Option<u32>, build: |UseId| -> Op) -> OpId {
+    let op_id: OpId = blood.Ordinal.of(g.ops.rows.len())
+    let entry = UseSite { place, how: Use.View, op: op_id }
+    let site = match reuse {
+        .Some(existing) => {
+            cfg_set_row(mut g.uses, existing, entry)
+            existing
+        }
+        .None => blood.push_id(mut g.uses, entry)
+    }
+    let emitted = cfg_append_op(mut g, build(site), span)
+    assert emitted == op_id
+    emitted
+}
+
+priv fn cfg_emit_buf_slice_site(
+    mut g: Cfg,
+    place: PlaceId,
+    reuse: Option<UseId>,
+    spec: ArraySliceSpec,
+    mut before: Vec<OpId>,
+) -> TempId {
+    let zero_tmp: TempId = blood.push_id(mut g.temps, spec.u64_ty)
+    let zero_oi = cfg_append_op(mut g, Op.Pure { dst: zero_tmp, scalar: Scalar.Lit { bits: 0u64 }, args: [], traps: false }, spec.span)
+    before.push(zero_oi)
+    let end_tmp: TempId = blood.push_id(mut g.temps, spec.u64_ty)
+    let end_oi = cfg_append_op(mut g, Op.Pure { dst: end_tmp, scalar: Scalar.Lit { bits: spec.len.to_u64() }, args: [], traps: false }, spec.span)
+    before.push(end_oi)
+    let slice_tmp: TempId = blood.push_id(mut g.temps, spec.slice_ty)
+    let slice_oi = cfg_append_view_op(mut g, place, reuse, spec.span, |site| Op.Intrinsic {
+        dst: slice_tmp,
+        row: blood.intrinsics.IntrinsicId.BufSlice,
+        args: [Arg.Site { site }, Arg.Temp { temp: zero_tmp }, Arg.Temp { temp: end_tmp }],
+        type_args: [],
+    })
+    before.push(slice_oi)
+    slice_tmp
+}
+
+/// Spill a non-place `[T; N]` temp into a short-lived local closed right after `std.Eq.eq` returns
+/// so the slice borrow survives the call without `write_staged_buf_read` dropping it early.
+priv fn cfg_slice_local_arg(
+    mut g: Cfg,
+    mut locals: blood.Column<blood.LocalId, CfgLocal>,
+    temp: TempId,
+    spec: ArraySliceSpec,
+    mut before: Vec<OpId>,
+    mut spills: Vec<blood.LocalId>,
+) -> Arg {
+    let arg_ty = g.temp_ty(temp)
+    let local: blood.LocalId = blood.push_id(mut locals, CfgLocal { ty: arg_ty, binder: blood.Binder.View })
+    spills.push(local)
+    let root = Root.Local { local }
+    let path: PathId = blood.push_id(mut g.paths, Path { root, steps: [], up: Option<PathId>.None })
+    let local_place: PlaceId = blood.push_id(mut g.places, Place { root, steps: [], ty: arg_ty, path, up: Option<PlaceId>.None })
+    let fill_oi = cfg_append_op(mut g, Op.Fill { dst: local_place, src: temp }, spec.span)
+    before.push(fill_oi)
+    Arg.Temp { temp: cfg_emit_buf_slice_site(mut g, local_place, .None, spec, mut before) }
+}
+
+priv fn cfg_slice_temp_site_arg(
+    mut g: Cfg,
+    mut locals: blood.Column<blood.LocalId, CfgLocal>,
+    call_oi: OpId,
+    site: UseId,
+    u: UseSite,
+    place_ty: blood.TyId,
+    spec: ArraySliceSpec,
+    mut before: Vec<OpId>,
+    mut spills: Vec<blood.LocalId>,
+) -> Arg {
+    match cfg_prior_read(g.ops.rows, call_oi, u) {
+        .Some((read_dst, _)) => return cfg_slice_local_arg(mut g, mut locals, read_dst, spec, mut before, mut spills)
+        .None => ()
+    }
+    let read_tmp: TempId = blood.push_id(mut g.temps, place_ty)
+    let reuse: Option<UseId> = if u.op == call_oi { .Some(site) } else { .None }
+    let read_oi = cfg_append_view_op(mut g, u.place, reuse, spec.span, |use_site| Op.Read { dst: read_tmp, site: use_site })
+    before.push(read_oi)
+    cfg_slice_local_arg(mut g, mut locals, read_tmp, spec, mut before, mut spills)
+}
+
+/// Returns `(dst, site)` when `u.op != call_oi` is an in-bounds `Op.Read` (any other op reading the slot, not strictly earlier program order).
+priv fn cfg_prior_read(ops: Vec<Op>, call_oi: OpId, u: UseSite) -> Option<(TempId, UseId)> {
+    let u_op_idx = blood.Ordinal.index(u.op)
+    if u.op != call_oi && u_op_idx < ops.len() {
+        match ops[u_op_idx] {
+            .Read { dst, site } => return .Some((dst, site))
+            .Fill | .Bind | .Make | .Call | .Intrinsic | .Pure | .Closure
+            | .Assert | .Enter | .Leave | .ScopeEnd | .SpliceMut => ()
+        }
+    }
+    .None
+}
+
+priv fn cfg_slice_eq_arg_ok(g: Cfg, call_oi: OpId, arg: Arg) -> bool {
+    match arg {
+        Arg.Temp { temp } => blood.Ordinal.index(temp) < g.temps.rows.len()
+        Arg.Site { site } => {
+            let ui = blood.Ordinal.index(site)
+            if ui >= g.uses.rows.len() { return false }
+            let u = g.uses.rows[ui]
+            let pi = blood.Ordinal.index(u.place)
+            if pi >= g.places.rows.len() { return false }
+            if g.places.rows[pi].root is Root.Temp {
+                match cfg_prior_read(g.ops.rows, call_oi, u) {
+                    .Some((read_dst, _)) => return blood.Ordinal.index(read_dst) < g.temps.rows.len()
+                    .None => ()
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn cfg_slice_eq_arg(
+    mut g: Cfg,
+    mut locals: blood.Column<blood.LocalId, CfgLocal>,
+    call_oi: OpId,
+    arg: Arg,
+    spec: ArraySliceSpec,
+    mut before: Vec<OpId>,
+    mut spills: Vec<blood.LocalId>,
+) -> Option<Arg> {
+    match arg {
+        Arg.Temp { temp } => {
+            if blood.Ordinal.index(temp) >= g.temps.rows.len() { return .None }
+            .Some(cfg_slice_local_arg(mut g, mut locals, temp, spec, mut before, mut spills))
+        }
+        Arg.Site { site } => {
+            let ui = blood.Ordinal.index(site)
+            if ui >= g.uses.rows.len() { return .None }
+            let u = g.uses.rows[ui]
+            let pi = blood.Ordinal.index(u.place)
+            if pi >= g.places.rows.len() { return .None }
+            let root = g.places.rows[pi].root
+            let place_ty = g.places.rows[pi].ty
+            if root is Root.Temp {
+                match cfg_prior_read(g.ops.rows, call_oi, u) {
+                    .Some((read_dst, _)) => if blood.Ordinal.index(read_dst) >= g.temps.rows.len() { return .None }
+                    .None => ()
+                }
+                .Some(cfg_slice_temp_site_arg(mut g, mut locals, call_oi, site, u, place_ty, spec, mut before, mut spills))
+            } else {
+                let reuse: Option<UseId> = if u.op == call_oi { .Some(site) } else { .None }
+                .Some(Arg.Temp { temp: cfg_emit_buf_slice_site(mut g, u.place, reuse, spec, mut before) })
+            }
+        }
+    }
+}
+
+priv fn cfg_rewrite_array_eq_call(
+    mut g: Cfg,
+    mut types: blood.Types,
+    mut tx: CfgTyIndex,
+    mut locals: blood.Column<blood.LocalId, CfgLocal>,
+    call_oi: OpId,
+    elem: blood.TyId,
+    len: u32,
+    mut new_ops: Vec<OpId>,
+) {
+    let op_copy = g.ops.rows[blood.Ordinal.index(call_oi)].clone()
+    let Op.Call { dst, callee, args, type_args, evidence, conventions } = move op_copy else {
+        new_ops.push(call_oi)
+        return
+    }
+    if !cfg_slice_eq_arg_ok(g, call_oi, args[0]) || !cfg_slice_eq_arg_ok(g, call_oi, args[1]) {
+        new_ops.push(call_oi)
+        return
+    }
+    let u64_ty = cfg_intern_ty_into(mut types, mut tx, blood.TyNode.Int { signed: false, bits: 64u8 })
+    let slice_ty = cfg_intern_ty_into(mut types, mut tx, blood.TyNode.Slice { elem })
+    let spec = ArraySliceSpec { u64_ty, slice_ty, len, span: g.op_span(call_oi) }
+    let before: Vec<OpId> = []
+    let spills: Vec<blood.LocalId> = []
+    // Both args passed cfg_slice_eq_arg_ok before any mutation; keep these defensive arms if either helper diverges.
+    let .Some(c0) = cfg_slice_eq_arg(mut g, mut locals, call_oi, args[0], spec, mut before, mut spills) else {
+        new_ops.push(call_oi)
+        return
+    }
+    let .Some(c1) = cfg_slice_eq_arg(mut g, mut locals, call_oi, args[1], spec, mut before, mut spills) else {
+        new_ops.push(call_oi)
+        return
+    }
+    args[0] = c0
+    args[1] = c1
+    conventions[0] = blood.Binder.View
+    conventions[1] = blood.Binder.View
+    type_args[0] = slice_ty
+    cfg_set_row(mut g.ops, call_oi, Op.Call { dst, callee, args, type_args, evidence, conventions })
+    for b in 0..before.len() { new_ops.push(before[b]) }
+    new_ops.push(call_oi)
+    if spills.len() != 0 {
+        let end_oi = cfg_append_op(mut g, Op.ScopeEnd { locals: spills }, spec.span)
+        new_ops.push(end_oi)
+    }
+}
+
+priv fn cfg_rewrite_array_eq_body(mut g: Cfg, mut types: blood.Types, mut tx: CfgTyIndex, mut locals: blood.Column<blood.LocalId, CfgLocal>, evs: Vec<blood.Evidence>, env: blood.Sigs) {
+    for bi in 0..g.blocks.rows.len() {
+        let hit = for k in 0..g.blocks.rows[bi].ops.len() {
+            let ci = blood.Ordinal.index(g.blocks.rows[bi].ops[k])
+            if ci < g.ops.rows.len() && array_eq_call_info(types, evs, env, g.ops.rows[ci]) is Option.Some { break true }
+        } else { false }
+        if !hit { continue }
+        let old_ops = g.blocks.rows[bi].ops.clone()
+        let new_ops: Vec<OpId> = []
+        for k in 0..old_ops.len() {
+            let call_oi = old_ops[k]
+            let ci = blood.Ordinal.index(call_oi)
+            if ci < g.ops.rows.len() {
+                if array_eq_call_info(types, evs, env, g.ops.rows[ci]) is .Some(pair) {
+                    let (elem, len) = pair
+                    cfg_rewrite_array_eq_call(mut g, mut types, mut tx, mut locals, call_oi, elem, len, mut new_ops)
+                    continue
+                }
+            }
+            new_ops.push(call_oi)
+        }
+        let blocks = blood.Column.take_rows(mut g.blocks)
+        blocks[bi].ops = new_ops
+        g.blocks = blood.Column.from_rows(move blocks)
+    }
+}
+
+priv fn cfg_rewrite_array_eq_tree(mut g: Cfg, mut types: blood.Types, mut tx: CfgTyIndex, mut locals: blood.Column<blood.LocalId, CfgLocal>, evs: Vec<blood.Evidence>, env: blood.Sigs) {
+    cfg_rewrite_array_eq_body(mut g, mut types, mut tx, mut locals, evs, env)
+    let closures = blood.Column.take_rows(mut g.closures)
+    for cl in mut closures {
+        self(mut cl.body, mut types, mut tx, mut locals, evs, env)
+    }
+    g.closures = blood.Column.from_rows(move closures)
+}
+
+priv fn cfg_sync_array_eq_tree(mut g: Cfg, types: blood.Types, locals: blood.Column<blood.LocalId, CfgLocal>) {
+    g.types = types.clone()
+    g.locals = locals.clone()
+    let closures = blood.Column.take_rows(mut g.closures)
+    for cl in mut closures {
+        self(mut cl.body, types, locals)
+    }
+    g.closures = blood.Column.from_rows(move closures)
+}
+
+priv fn cfg_rewrite_array_eq_facts(mut g: Cfg, env: blood.Sigs) {
+    for cf in mut g.capture_facts {
+        lower_array_eq_calls(mut cf.body, env)
+    }
+    let closures = blood.Column.take_rows(mut g.closures)
+    for cl in mut closures {
+        self(mut cl.body, env)
+    }
+    g.closures = blood.Column.from_rows(move closures)
+}
+
+/// Rewrite every `std.Eq.eq` call specialized to `[T; N]` against `impl<T: std.Eq> std.Eq for [T]`
+/// so its two operands are borrowed as `[T]` slices via `BufSlice` before calling the slice impl.
+/// Must run after generic substitution (`instantiate_cfg` and `expand_cfg`) and before ownership.
+pub fn lower_array_eq_calls(mut g: Cfg, env: blood.Sigs) {
+    if !cfg_has_array_eq_graph(g, g.types, g.evidence, env) { return }
+    let types = g.types.clone()
+    let tx = CfgTyIndex {}
+    let locals = g.locals.clone()
+    let evs = g.evidence.clone()
+    cfg_rewrite_array_eq_tree(mut g, mut types, mut tx, mut locals, evs, env)
+    cfg_sync_array_eq_tree(mut g, types, locals)
+    cfg_rewrite_array_eq_facts(mut g, env)
+}
+
+@derive(Copy)
+priv struct OpViewCall {
+    priv call_oi: OpId
+    priv ops: view Vec<Op>
+    priv callee: blood.Callee
+    priv evidence: view Vec<blood.EvidenceId>
+    priv conventions: view Vec<blood.Binder>
+}
+
+priv fn cfg_call_has_nested_op_view(g: Cfg, types: blood.Types, op: Op) -> bool {
+    let .Call { callee, args, type_args, evidence, conventions, .. } = op else { return false }
+    if !(callee is .Op) || type_args.len() == 0 || evidence.len() == 0 || conventions.len() != args.len() {
+        return false
+    }
+    if blood.ty_is_nested_view(types, type_args[0]) { return true }
+    for k in 0..args.len() {
+        if !(conventions[k] is .View) { continue }
+        if g.arg_ty(args[k]) is .Some(ty) && blood.ty_is_nested_view(types, ty) { return true }
+    }
+    false
+}
+
+priv fn cfg_has_nested_op_view_graph(g: Cfg, types: blood.Types) -> bool {
+    for oi in 0..g.ops.rows.len() {
+        if cfg_call_has_nested_op_view(g, types, g.ops.rows[oi]) { return true }
+    }
+    for i in 0..g.closures.rows.len() {
+        if self(g.closures.rows[i].body, types) { return true }
+    }
+    for i in 0..g.capture_facts.len() {
+        let cf = g.capture_facts[i].body
+        if self(cf, cf.types) { return true }
+    }
+    false
+}
+
+priv fn cfg_peel_one_op_call(
+    mut g: Cfg,
+    mut place_ix: Option<PlaceIndex>,
+    types: blood.Types,
+    evs: Vec<blood.Evidence>,
+    env: blood.Sigs,
+    call: OpViewCall,
+    mut type_args: Vec<blood.TyId>,
+    mut args: Vec<Arg>,
+) {
+    let .Op { slot, op } = call.callee else { return }
+    let .Some(row) = blood.row_at(env, blood.SlotPath { slots: [slot] }) else { return }
+    if row.to_u64() >= env.sig_count() { return }
+    let sig = env.sig_view(row.to_u64())
+    let .Trait { ops, .. } = sig.node else { return }
+    if op.to_u64() >= ops.len() { return }
+    let ei = blood.Ordinal.index(call.evidence[0])
+    if ei >= evs.len() { return }
+    let .Impl { slot: impl_slot, .. } = evs[ei] else { return }
+    let .Some(irow) = blood.row_at(env, impl_slot) else { return }
+    if irow.to_u64() >= env.sig_count() { return }
+    let isig = env.sig_view(irow.to_u64())
+    let .Impl { self_ty: impl_self, .. } = isig.node else { return }
+    // `resolve` forbids `view` in impl targets; skip malformed/synthetic view-headed impls.
+    let isi = blood.Ordinal.index(impl_self)
+    if isi >= isig.types.nodes.len() || isig.types.nodes[isi] is .View { return }
+    let op_sig = ops[op.to_u64()]
+    if !blood.sig_op_reads_self_only(sig, op_sig) { return }
+    let .Some((stripped_self, _)) = blood.ty_peel_view(types, type_args[0]) else { return }
+    let n = std.num.min(op_sig.params.len(), args.len())
+    // Validate eagerly acquired foreign `Op.Read` destinations before mutating `type_args` or any
+    // argument, matching `cfg_slice_eq_arg_ok`.
+    for k in 0..n {
+        if !(op_sig.params[k].binder is .View) || !(call.conventions[k] is .View) { continue }
+        if !blood.ty_is_bare_self(sig.types, op_sig.params[k].ty) { continue }
+        let .Site { site } = args[k] else { continue }
+        let .Some(arg_ty) = g.arg_ty(args[k]) else { continue }
+        let .Some((_, arg_depth)) = blood.ty_peel_view(types, arg_ty) else { continue }
+        if arg_depth <= 1 { continue }
+        let u = g.uses.rows[blood.Ordinal.index(site)]
+        if cfg_prior_read(call.ops, call.call_oi, u) is .Some((read_dst, read_site)) && read_site == site {
+            let di = blood.Ordinal.index(read_dst)
+            if di >= g.temps.rows.len() || g.temps.rows[di] != arg_ty { return }
+        }
+    }
+    type_args[0] = stripped_self
+    for k in 0..n {
+        if !(op_sig.params[k].binder is .View) || !(call.conventions[k] is .View) { continue }
+        if !blood.ty_is_bare_self(sig.types, op_sig.params[k].ty) { continue }
+        let .Some(arg_ty) = g.arg_ty(args[k]) else { continue }
+        let .Some((_, arg_depth)) = blood.ty_peel_view(types, arg_ty) else { continue }
+        if arg_depth <= 1 { continue }
+        let peel = arg_depth - 1
+        let elems: Vec<blood.TyId> = Vec.with_capacity(peel)
+        let cur_ty = arg_ty
+        for _ in 0..peel {
+            let .View { elem } = types.nodes[blood.Ordinal.index(cur_ty)] else { break }
+            elems.push(elem)
+            cur_ty = elem
+        }
+        let ix = match std.mem.replace(mut place_ix, .None) {
+            .Some(existing) => existing
+            .None => PlaceIndex.of(g)
+        }
+        match args[k] {
+            .Site { site } => {
+                let u = g.uses.rows[blood.Ordinal.index(site)]
+                // An eagerly acquired `Op.Read` already captured `u.place` into `read_dst` before
+                // later arguments ran; project from `Root.Temp { temp: read_dst }` and keep `site`
+                // intact so later rebinds cannot be reread and `reservation_exit` reads stay valid.
+                let base = match cfg_prior_read(call.ops, call.call_oi, u) {
+                    .Some((read_dst, read_site)) if read_site == site =>
+                        ix.root(mut g, .Temp { temp: read_dst }, arg_ty)
+                    .Some(_) | .None => u.place
+                }
+                let peeled = cfg_apply_derefs(mut ix, mut g, base, elems.view_of())
+                // Earlier duplicates of a shared call-owned `UseId` get fresh rows; the final
+                // bare-`Self` occurrence overwrites `site` in place (or a non-`Self` arg keeps it),
+                // so no unpeeled `UseSite` owned by `call_oi` is left orphaned.
+                let shared = for j in 0..args.len() {
+                    if j != k && args[j] is .Site { site: other } && other == site { break true }
+                } else { false }
+                let entry = UseSite { place: peeled, how: .View, op: call.call_oi }
+                if u.op == call.call_oi && !shared {
+                    cfg_set_row(mut g.uses, site, entry)
+                } else {
+                    args[k] = .Site { site: blood.push_id(mut g.uses, entry) }
+                }
+            }
+            .Temp { temp } => {
+                let root = ix.root(mut g, .Temp { temp }, arg_ty)
+                let peeled = cfg_apply_derefs(mut ix, mut g, root, elems.view_of())
+                let entry = UseSite { place: peeled, how: .View, op: call.call_oi }
+                args[k] = .Site { site: blood.push_id(mut g.uses, entry) }
+            }
+        }
+        place_ix = .Some(move ix)
+    }
+}
+
+priv fn cfg_peel_op_self_views_body(mut g: Cfg, types: blood.Types, evs: Vec<blood.Evidence>, env: blood.Sigs) {
+    let place_ix: Option<PlaceIndex> = .None
+    let orows = blood.Column.take_rows(mut g.ops)
+    for oi in 0..orows.len() {
+        if !cfg_call_has_nested_op_view(g, types, orows[oi]) { continue }
+        let prev = std.mem.replace<Op>(mut orows[oi], .Enter { arena: blood.Ordinal.of(0) })
+        let next: Op = match move prev {
+            .Call { dst, callee, args, type_args, evidence, conventions } => {
+                let call = OpViewCall { call_oi: blood.Ordinal.of(oi), ops: orows, callee, evidence, conventions }
+                cfg_peel_one_op_call(mut g, mut place_ix, types, evs, env, call, mut type_args, mut args)
+                .Call { dst, callee, args, type_args, evidence, conventions }
+            }
+            other => other
+        }
+        orows[oi] = move next
+    }
+    g.ops = blood.Column.from_rows(move orows)
+}
+
+priv fn cfg_peel_op_self_views_tree(mut g: Cfg, types: blood.Types, evs: Vec<blood.Evidence>, env: blood.Sigs) {
+    cfg_peel_op_self_views_body(mut g, types, evs, env)
+    let closures = blood.Column.take_rows(mut g.closures)
+    for cl in mut closures {
+        self(mut cl.body, types, evs, env)
+    }
+    g.closures = blood.Column.from_rows(move closures)
+}
+
+priv fn cfg_peel_op_self_views_facts(mut g: Cfg, env: blood.Sigs) {
+    for cf in mut g.capture_facts {
+        peel_op_self_views(mut cf.body, env)
+    }
+    let closures = blood.Column.take_rows(mut g.closures)
+    for cl in mut closures {
+        self(mut cl.body, env)
+    }
+    g.closures = blood.Column.from_rows(move closures)
+}
+
+/// Normalize `type_args[0]` to the stripped non-view `Self` and project nested `view` wrappers on
+/// bare-`Self` read arguments down to one `view` layer on every resolved read-only bare-`Self`
+/// trait-op call (including closures and `capture_facts`). Must run after generic substitution
+/// (`expand_cfg` and `instantiate_cfg`), immediately before [[lower_array_eq_calls]], and before
+/// ownership, because `compiler/check` only peels views visible before substitution.
+pub fn peel_op_self_views(mut g: Cfg, env: blood.Sigs) {
+    if !cfg_has_nested_op_view_graph(g, g.types) { return }
+    let types = g.types.clone()
+    let evs = g.evidence.clone()
+    cfg_peel_op_self_views_tree(mut g, types, evs, env)
+    cfg_peel_op_self_views_facts(mut g, env)
+}

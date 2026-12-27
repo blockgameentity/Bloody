@@ -1,0 +1,1264 @@
+/// Win32 ABI zero-initializers, reparse-tag queries, handle-relative `NtCreateFile`
+/// helpers, descriptor registration, and `win_open*` entry points for `pal_win_fs.blood`.
+namespace std;
+
+// ============================================================================
+// Win32 / NT syscall adapters (every foreign call directly under target_os() == 2)
+// ============================================================================
+
+priv fn win_zero_attr_data() -> std.sys.WinFileAttrData {
+    std.sys.WinFileAttrData {
+        attrs: 0u32, creation_lo: 0u32, creation_hi: 0u32,
+        access_lo: 0u32, access_hi: 0u32, write_lo: 0u32, write_hi: 0u32,
+        size_hi: 0u32, size_lo: 0u32,
+    }
+}
+
+priv fn win_zero_bhfi() -> std.sys.WinByHandleFileInfo {
+    std.sys.WinByHandleFileInfo {
+        attrs: 0u32, creation_lo: 0u32, creation_hi: 0u32,
+        access_lo: 0u32, access_hi: 0u32, write_lo: 0u32, write_hi: 0u32,
+        volume_serial: 0u32, size_hi: 0u32, size_lo: 0u32,
+        nlink: 0u32, index_hi: 0u32, index_lo: 0u32,
+    }
+}
+
+priv fn win_zero_basic_info() -> std.sys.WinFileBasicInfo {
+    std.sys.WinFileBasicInfo {
+        creation_time: 0i64,
+        last_access_time: 0i64,
+        last_write_time: 0i64,
+        change_time: 0i64,
+        file_attributes: 0u32,
+        _pad: 0u32,
+    }
+}
+
+priv fn win_zero_std_info() -> std.sys.WinFileStandardInfo {
+    std.sys.WinFileStandardInfo {
+        alloc_size: 0i64,
+        eof_size: 0i64,
+        num_links: 0u32,
+        delete_pending: 0u8,
+        dir: 0u8,
+        _pad: 0u16,
+    }
+}
+
+priv fn win_zero_find_data() -> std.sys.WinFindDataW {
+    std.sys.WinFindDataW {
+        attrs: 0u32,
+        creation_lo: 0u32,
+        creation_hi: 0u32,
+        access_lo: 0u32,
+        access_hi: 0u32,
+        write_lo: 0u32,
+        write_hi: 0u32,
+        size_hi: 0u32,
+        size_lo: 0u32,
+        reserved0: 0u32,
+        reserved1: 0u32,
+        file_name: [0u16; 260],
+        alt_file_name: [0u16; 14],
+    }
+}
+
+priv fn win_u16_zeroed(count: u64) -> Vec<u16> {
+    Vec.filled<u16>(count, 0u16)
+}
+
+priv fn win_is_open_resource_error(code: i32) -> bool {
+    code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOMEM
+}
+
+/// Unknown metadata or tags fail closed as links, but resource exhaustion must remain observable.
+priv fn win_nofollow_errno(code: i32) -> i32 {
+    if win_is_open_resource_error(code) { code } else { std.os.ELOOP }
+}
+
+/// Preserve the first query's error unless only the fallback reports resource exhaustion.
+priv fn win_reparse_query_errno(fati_gle: u32, ioctl_gle: u32) -> i32 {
+    let first = std.sys.win32_error_to_errno(fati_gle)
+    let fallback = std.sys.win32_error_to_errno(ioctl_gle)
+    if fati_gle == 0u32 || (!win_is_open_resource_error(first) && win_is_open_resource_error(fallback)) {
+        fallback
+    } else {
+        first
+    }
+}
+
+/// Queries a guaranteed non-zero reparse tag on open Win32 handle `h` (when
+/// `FILE_ATTRIBUTE_REPARSE_POINT` is set): tries stack `FILE_ATTRIBUTE_TAG_INFO` first (zero
+/// Arena allocation), then falls back to `FSCTL_GET_REPARSE_POINT`, failing closed with
+/// the resource or first available error (`0 -> EIO`) if neither yields a non-zero tag.
+priv fn win_query_reparse_tag_strict(h: u64) -> u32 fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let fati: std.sys.WinFileAttrTagInfo = std.sys.WinFileAttrTagInfo {
+            attrs: 0u32,
+            reparse_tag: 0u32,
+        }
+        let fati_addr: u64 = win_fati_addr(fati)
+        let ok: i32 = provide { WinFsSys } {
+            WinFsSys.get_file_information_by_handle_ex(
+                h, WIN_FILE_INFO_ATTRIBUTE_TAG, std.rt.win_opt_ptr(fati_addr), WIN_FATI_SIZE.to_u32(),
+            )
+        }
+        let fati_gle: u32 = if ok == 0 {
+            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        } else {
+            0u32
+        }
+        if ok != 0 {
+            let tag: u32 = win_fs_load_u32(fati_addr, WIN_FATI_OFF_TAG)
+            if tag != 0u32 {
+                return tag
+            }
+        }
+        provide { std.mem.Arena } {
+            let out_buf: [u8] = std.slice.new<u8>(16384u64, 0u8)
+            let got: u32 = 0u32
+            let iok: i32 = provide { WinFsSys } {
+                WinFsSys.device_io_control(
+                    h, WIN_FSCTL_GET_REPARSE_POINT, Option.None, 0u32,
+                    std.rt.win_opt_ptr(win_fs_u8_ptr(out_buf)), 16384u32, mut got, Option.None,
+                )
+            }
+            if iok != 0 && got >= 4u32 {
+                let tag2: u32 = std.bytes.load_u32_le(out_buf, 0u64)
+                if tag2 != 0u32 {
+                    return tag2
+                }
+            }
+            let ioctl_gle: u32 = if iok == 0 {
+                provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            } else {
+                0u32
+            }
+            fail std.os.Errno { code: win_reparse_query_errno(fati_gle, ioctl_gle) }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+priv const WIN_VOLUME_NAME_DOS: u32 = 0
+priv const WIN_VOLUME_NAME_GUID: u32 = 1
+
+/// Queries `GetFinalPathNameByHandleW(h, ..., flags)` and returns the normalized `\\?\...` wide
+/// path without a trailing NUL, or `.Err(gle)` when the Win32 call returns `0`.
+priv fn win_final_path_wide_flags(
+    h: u64,
+    flags: u32,
+) -> Result<Vec<u16>, u32> fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let buf: Vec<u16> = win_u16_zeroed(512)
+        let got: u32 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_final_path_name_by_handle_w(
+                h, std.rt.win_opt_ptr(win_fs_u16_ptr(buf.view_of())), 512, flags,
+            )
+        }
+        if got == 0 {
+            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            return .Err(gle)
+        }
+        if got < 512 {
+            buf.truncate(got.to_u64())
+            return .Ok(buf)
+        }
+        if got > 32768 { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+        let cap: u64 = got.to_u64() + 1
+        let big: Vec<u16> = win_u16_zeroed(cap)
+        let got2: u32 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_final_path_name_by_handle_w(
+                h, std.rt.win_opt_ptr(win_fs_u16_ptr(big.view_of())), cap.to_u32(), flags,
+            )
+        }
+        if got2 == 0 {
+            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            return .Err(gle)
+        }
+        if got2 >= cap.to_u32() {
+            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+        big.truncate(got2.to_u64())
+        .Ok(big)
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Queries the normalized `\\?\...` wide path of an open handle via `GetFinalPathNameByHandleW`
+/// with `VOLUME_NAME_DOS` only (used by `physical_path` and `rename`). Does not fall back to
+/// `VOLUME_NAME_GUID`; that fallback lives only in [[win_final_path_wide_traverse]].
+priv fn win_final_path_wide(h: u64) -> Vec<u16> fails { std.os.Errno } {
+    match win_final_path_wide_flags(h, WIN_VOLUME_NAME_DOS)? {
+        .Ok(wide) => wide,
+        .Err(gle) => fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) },
+    }
+}
+
+/// Resolves a `VOLUME_NAME_DOS` query outcome for `h`, retrying with `VOLUME_NAME_GUID` when
+/// `VOLUME_NAME_DOS` fails with `ERROR_PATH_NOT_FOUND` (such as a volume without a drive letter).
+priv fn win_final_path_wide_or_guid(
+    h: u64,
+    move dos: Result<Vec<u16>, u32>,
+) -> Vec<u16> fails { std.os.Errno } {
+    match move dos {
+        .Ok(wide) => wide,
+        .Err(gle) => {
+            if gle == WIN_ERR_PATH_NOT_FOUND {
+                match win_final_path_wide_flags(h, WIN_VOLUME_NAME_GUID)? {
+                    .Ok(guid_wide) => return guid_wide,
+                    .Err(guid_gle) => {
+                        let guid_code = std.sys.win32_error_to_errno(guid_gle)
+                        if win_is_open_resource_error(guid_code) {
+                            fail std.os.Errno { code: guid_code }
+                        }
+                    },
+                }
+            }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        },
+    }
+}
+
+/// Queries the normalized `\\?\...` wide path of an open directory handle for `DirFd` path
+/// resolution, falling back to `VOLUME_NAME_GUID` on `ERROR_PATH_NOT_FOUND`.
+priv fn win_final_path_wide_traverse(h: u64) -> Vec<u16> fails { std.os.Errno } {
+    let dos = win_final_path_wide_flags(h, WIN_VOLUME_NAME_DOS)?
+    win_final_path_wide_or_guid(h, move dos)?
+}
+
+/// Outcome of opening and checking a disk directory handle for `..` traversal: `Dir` transfers
+/// ownership of the open handle, `OpenFailed` means `CreateFileW` itself failed, and `Rejected`
+/// means invalid input, unsupported target, or a failed post-open check (handle already closed).
+@derive(Copy)
+priv enum WinTraverseOpen {
+    Dir(u64),
+    OpenFailed(i32),
+    Rejected(i32),
+}
+
+/// Opens NUL-terminated `wide` following symlinks and junctions without requesting
+/// `FILE_LIST_DIRECTORY` and verifies it is a disk directory, distinguishing a `CreateFileW`
+/// failure from a post-open rejection so callers only probe prefixes when opening itself failed.
+priv fn win_open_traverse_dir(wide: [u16]) -> WinTraverseOpen {
+    if std.os.target() is .Windows {
+        let nul_ok = wide.len() > 0 && wide[wide.len() - 1] == 0
+        if !nul_ok { return .Rejected(std.os.EINVAL) }
+        // Omit FILE_LIST_DIRECTORY so traverse-only directories succeed, and omit FILE_TRAVERSE
+        // (FILE_EXECUTE on files) so non-executable regular files report ENOTDIR, not EACCES.
+        let (h, gle): (u64, u32) = provide { std.rt.WinKernelSys } {
+            let raw_h = std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(win_fs_u16_ptr(wide)),
+                WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                WIN_OPEN_EXISTING,
+                WIN_FLAG_BACKUP_SEMANTICS,
+                0,
+            )
+            let err: u32 = if raw_h == std.os.WIN_INVALID_HANDLE {
+                std.rt.WinKernelSys.get_last_error()
+            } else {
+                0
+            }
+            (raw_h, err)
+        }
+        if h == std.os.WIN_INVALID_HANDLE {
+            return .OpenFailed(std.sys.win32_error_to_errno(gle))
+        }
+        let info = win_zero_bhfi()
+        let reject: Option<i32> = provide { std.rt.WinKernelSys } {
+            if std.rt.WinKernelSys.get_file_type(h) != WIN_FILE_TYPE_DISK {
+                .Some(std.os.ENOTDIR)
+            } else if std.rt.WinKernelSys.get_file_information_by_handle(h, mut info) == 0 {
+                .Some(std.sys.win32_error_to_errno(std.rt.WinKernelSys.get_last_error()))
+            } else if (info.attrs & WIN_ATTR_DIRECTORY) == 0 {
+                .Some(std.os.ENOTDIR)
+            } else {
+                .None
+            }
+        }
+        if reject is .Some(code) {
+            let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+            return .Rejected(code)
+        }
+        .Dir(h)
+    } else {
+        .Rejected(std.os.ENOSYS)
+    }
+}
+
+/// Binary-searches `\` separators in the normalized appended chunk `cand[chunk_off..len - 1]` in
+/// place (temporarily writing NUL and always restoring `\`) for the earliest failing prefix after
+/// `CreateFileW(cand)` failed with `ENOENT` or `ENOTDIR`. Never calls `GetFinalPathNameByHandleW`
+/// and performs zero heap allocations.
+priv fn win_probe_dotdot_prefix(mut cand: Vec<u16>, chunk_off: u64, code: i32) -> i32 {
+    if std.os.target() is .Windows {
+        if cand.len() == 0 { return code }
+        let lo = chunk_off
+        let hi = cand.len() - 1
+        let best = code
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let sep = mid
+            while sep < hi && cand[sep] != 92 { sep += 1 }
+            if sep == hi {
+                hi = mid
+                continue
+            }
+            cand[sep] = 0
+            let probed = win_open_traverse_dir(cand.view_of()[0..sep + 1])
+            cand[sep] = 92
+            match probed {
+                .Dir(h) => {
+                    let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+                    lo = sep + 1
+                },
+                .Rejected(pc) if pc == std.os.ENOTDIR || win_is_open_resource_error(pc) => {
+                    return pc
+                },
+                .OpenFailed(pc) if win_is_open_resource_error(pc) => return pc,
+                .OpenFailed(pc) if pc == std.os.ENOENT || pc == std.os.ENOTDIR
+                    || pc == std.os.ELOOP =>
+                {
+                    best = pc
+                    // No `\` exists in `cand[mid..sep]`, so shrink directly to `mid`.
+                    hi = mid
+                },
+                .Rejected | .OpenFailed => lo = sep + 1,
+            }
+        }
+        best
+    } else {
+        code
+    }
+}
+
+/// Resolves a `..`-free relative `chunk` beneath canonical `\\?\...` `cur` to its physical
+/// directory path. Opens the full chunk in one call and, only when `CreateFileW` itself fails
+/// with `ENOENT`/`ENOTDIR`, binary-searches proper prefixes in place so `file\child\..` reports
+/// `ENOTDIR`, `loop\child\..` reports `ELOOP`, and dangling `sym\child\..` reports `ENOENT`.
+priv fn win_traverse_dotdot_chunk(cur: [u16], chunk: str) -> Vec<u16> fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let cand = win_join_wide_rel(cur, chunk)
+        match win_open_traverse_dir(cand.view_of()) {
+            .Dir(h) => {
+                defer {
+                    let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+                }
+                win_final_path_wide_traverse(h)?
+            },
+            .Rejected(code) => fail std.os.Errno { code },
+            .OpenFailed(code) if code == std.os.ENOENT || code == std.os.ENOTDIR => {
+                let path_len = if cand.len() > 0 { cand.len() - 1 } else { 0 }
+                let root_len = win_wide_slice_root_len(cand.view_of(), path_len)
+                let base_end: u64 = 0
+                while base_end < cur.len() && cur[base_end] != 0 { base_end += 1 }
+                while base_end > root_len && win_u16_is_sep(cur[base_end - 1]) { base_end -= 1 }
+                let off = if base_end < root_len { root_len } else { base_end }
+                let chunk_off = if off < path_len && cand[off] == 92 { off + 1 } else { off }
+                fail std.os.Errno { code: win_probe_dotdot_prefix(mut cand, chunk_off, code) }
+            },
+            .OpenFailed(code) => fail std.os.Errno { code },
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Resolves a base-relative `rel` (`.Relative` or single-separator `.Rooted`) containing `..`
+/// against a `DirFd`'s canonical `\\?\...` `base` path: opens each directory run before `..` to
+/// expand symlinks and junctions physically, pops `..` (clamping at the resolved target's volume
+/// root, so a junction or mounted folder resolving to a volume root stays on that root), and
+/// appends any `..`-free tail untouched so `O_CREAT`, `mkdirat`, `O_NOFOLLOW`, and `unlinkat`
+/// still inspect the leaf itself.
+priv fn win_resolve_dotdot_wide(
+    rel: str,
+    wp: std.path.WinPrefix,
+    base: [u16],
+) -> Vec<u16> fails { std.os.Errno } {
+    let cur: Vec<u16> = if wp.kind is .Rooted {
+        let root_len = win_wide_slice_root_len(base, base.len())
+        std.slice.to_vec(base[0..root_len])
+    } else {
+        std.slice.to_vec(base)
+    }
+    let n = rel.len()
+    let pos = wp.root_end
+    let chunk_start = pos
+    let chunk_end = pos
+    let has_chunk = false
+    while pos < n {
+        while pos < n && std.path.is_sep_in(.Windows, rel.byte(pos)) { pos += 1 }
+        if pos >= n { break }
+        let seg_start = pos
+        while pos < n && !std.path.is_sep_in(.Windows, rel.byte(pos)) { pos += 1 }
+        let seg_len = pos - seg_start
+        if seg_len == 1 && rel.byte(seg_start) == '.' {
+            continue
+        }
+        if seg_len == 2 && rel.byte(seg_start) == '.' && rel.byte(seg_start + 1) == '.' {
+            if has_chunk {
+                cur = win_traverse_dotdot_chunk(cur.view_of(), rel[chunk_start..chunk_end])?
+                has_chunk = false
+            }
+            let cur_root = win_wide_slice_root_len(cur.view_of(), cur.len())
+            win_wide_pop_component(mut cur, cur_root)
+        } else {
+            if !has_chunk {
+                chunk_start = seg_start
+                has_chunk = true
+            }
+            chunk_end = pos
+        }
+    }
+    if has_chunk {
+        return win_join_wide_rel(cur.view_of(), rel[chunk_start..n])
+    }
+    let root_len = win_wide_slice_root_len(cur.view_of(), cur.len())
+    if cur.len() > root_len && cur[cur.len() - 1] != 92 {
+        cur.push(92)
+    }
+    cur.push(0)
+    cur
+}
+
+/// Resolves `(raw_dir, rel_bytes)` to a NUL-terminated Win32 wide path for APIs that take paths
+/// (`CreateHardLinkW`, or `..`/absolute fallback). Base-relative paths under a real `DirFd` expand
+/// symlinks and junctions before `..` without requiring `FILE_LIST_DIRECTORY`; `AT_FDCWD` and
+/// standalone paths keep Win32 encoding so sibling path-based operations agree. Keeps a trailing
+/// `\` past the root on non-verbatim paths ending in `.` or `..` (strict `\\?\` stays literal).
+/// Fails `EINVAL` on non-verbatim aliases and on drive-relative paths when `raw_dir != AT_FDCWD`.
+priv fn win_resolve_at_wide_path(raw_dir: i32, rel_bytes: [u8]) -> Vec<u16> fails { std.os.Errno } {
+    let rel: str = win_rel_bytes_to_str(rel_bytes)?
+    win_require_literal_path(rel)?
+    if raw_dir == std.os.AT_FDCWD {
+        let wide = std.sys.to_win32_wide_path(rel)
+        win_mark_dot_leaf_trailing_dir(mut wide)
+        return wide
+    }
+    let rel_base = win_classify_rel_base(rel)
+    // Drive-relative paths (such as `C:foo`) depend on the per-drive working directory rather
+    // than `raw_dir`, so reject them before pinning the directory descriptor.
+    if rel_base is .DriveRel {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let standalone = rel_base is .Standalone
+    let base: Vec<u16> = {
+        let pin: WinFdPin = win_fd_pin(raw_dir)?
+        defer win_fd_unpin(move pin)
+        if !(pin.kind is std.os.WinFdKind.Dir) {
+            fail std.os.Errno { code: std.os.ENOTDIR }
+        }
+        if standalone { Vec.new() } else { win_final_path_wide_traverse(pin.handle)? }
+    }
+    if standalone {
+        let wide = std.sys.to_win32_wide_path(rel)
+        win_mark_dot_leaf_trailing_dir(mut wide)
+        return wide
+    }
+    let wp = std.path.parse_win_prefix(rel)
+    if std.path.win_has_parent_segment(rel, wp) {
+        return win_resolve_dotdot_wide(rel, wp, base.view_of())?
+    }
+    win_join_wide_rel(base.view_of(), rel)
+}
+
+/// Translates an `NTSTATUS` code using `win_ntstatus_to_errno`, falling back to
+/// `RtlNtStatusToDosError` -> `win32_error_to_errno` when `rtl_fp != 0`.
+priv fn win_nt_err(status: u32, rtl_fp: u64) -> i32 {
+    let mapped: i32 = std.sys.win_ntstatus_to_errno(status)
+    if mapped != std.os.EIO { return mapped }
+    if (std.os.target() is .Windows) && rtl_fp != 0u64 {
+        let dos: u32 = provide { WinNtSys } { WinNtSys.rtl_ntstatus_to_dos_error(rtl_fp, status) }
+        if dos != 0u32 && dos != 317u32 {
+            return std.sys.win32_error_to_errno(dos)
+        }
+    }
+    std.os.EIO
+}
+
+/// Opens a handle strictly relative to open kernel directory handle `dir_handle` via
+/// `NtCreateFile(RootDirectory = dir_handle, ObjectName = rel_units)`, eliminating path-based
+/// junction-swap TOCTOU (CVE-2022-21658). Allocates `UNICODE_STRING`, `OBJECT_ATTRIBUTES`, and
+/// `IO_STATUS_BLOCK` on the thread-local `Arena` (zero heap allocation) and returns
+/// `(handle, io_status_information)`.
+priv fn win_nt_open_relative_info(
+    dir_handle: u64,
+    rel_units: [u16],
+    desired_access: u32,
+    create_disp: u32,
+    create_opts: u32,
+) -> (u64, u64) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let (nt_fp, rtl_fp): (u64, u64) = std.rt.win_nt_resolve()
+        if nt_fp == 0u64 {
+            fail std.os.Errno { code: std.os.ENOSYS }
+        }
+        let byte_len: u64 = rel_units.len() * 2u64
+        if byte_len > 65534u64 {
+            fail std.os.Errno { code: std.os.ENAMETOOLONG }
+        }
+        let buf_ptr: u64 = if rel_units.len() > 0 { win_fs_u16_ptr(rel_units) } else { 0 }
+        provide { std.mem.Arena } {
+            // UNICODE_STRING (16B): { Length: u16, MaximumLength: u16, pad: u32, Buffer: u64 }
+            let ustr: [u8] = std.slice.new<u8>(WIN_USTR_SIZE, 0u8)
+            ustr[WIN_USTR_OFF_LEN] = (byte_len & 255u64).to_u8()
+            ustr[WIN_USTR_OFF_LEN + 1u64] = ((byte_len >> 8u64) & 255u64).to_u8()
+            ustr[WIN_USTR_OFF_MAX_LEN] = (byte_len & 255u64).to_u8()
+            ustr[WIN_USTR_OFF_MAX_LEN + 1u64] = ((byte_len >> 8u64) & 255u64).to_u8()
+            std.bytes.store_u64_le_slice(mut ustr, WIN_USTR_OFF_BUF, buf_ptr)
+            // OBJECT_ATTRIBUTES (48B): { Length=48, pad, RootDirectory, ObjectName, Attributes, pad, SecDesc, SecQoS }
+            let oa: [u8] = std.slice.new<u8>(WIN_OA_SIZE, 0u8)
+            std.bytes.store_u32_le_slice(mut oa, WIN_OA_OFF_LEN, WIN_OA_SIZE.to_u32())
+            std.bytes.store_u64_le_slice(mut oa, WIN_OA_OFF_ROOT, dir_handle)
+            std.bytes.store_u64_le_slice(mut oa, WIN_OA_OFF_NAME, win_fs_u8_ptr(ustr))
+            std.bytes.store_u32_le_slice(mut oa, WIN_OA_OFF_ATTRS, NT_OBJ_CASE_INSENSITIVE)
+            // IO_STATUS_BLOCK (16B)
+            let iosb: [u8] = std.slice.new<u8>(WIN_IOSB_SIZE, 0u8)
+            let out_h: u64 = 0u64
+            let status: u32 = provide { WinNtSys } {
+                WinNtSys.nt_create_file(
+                    nt_fp,
+                    mut out_h,
+                    desired_access,
+                    win_fs_u8_ptr(oa),
+                    win_fs_u8_ptr(iosb),
+                    0u64,
+                    WIN_ATTR_NORMAL,
+                    std.sys.WIN_SHARE_ALL,
+                    create_disp,
+                    create_opts,
+                    0u64,
+                    0u32,
+                )
+            }
+            if (status & 0x8000_0000u32) != 0u32 {
+                fail std.os.Errno { code: win_nt_err(status, rtl_fp) }
+            }
+            let info = std.bytes.load_u64_le(iosb, WIN_IOSB_OFF_INFO)
+            (out_h, info)
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Opens a handle strictly relative to open kernel directory handle `dir_handle` via
+/// `NtCreateFile(RootDirectory = dir_handle, ObjectName = rel_units)`.
+priv fn win_nt_open_relative(
+    dir_handle: u64,
+    rel_units: [u16],
+    desired_access: u32,
+    create_disp: u32,
+    create_opts: u32,
+) -> u64 fails { std.os.Errno } {
+    let (h, _): (u64, u64) = win_nt_open_relative_info(
+        dir_handle, rel_units, desired_access, create_disp, create_opts,
+    )?
+    h
+}
+
+/// Distinguishes a dangling file symlink (`ENOENT`) or symlink loop (`ELOOP`) from an existing
+/// non-directory (`ENOTDIR`) after `NtCreateFile` rejects a trailing-backslash path with
+/// `STATUS_NOT_A_DIRECTORY` (NTFS rejects the trailing `\` before reparsing file symlinks).
+priv fn win_nt_refine_trailing_notdir(
+    dir_handle: u64,
+    rel_units: [u16],
+    trimmed_len: u64,
+    code: i32,
+) -> i32 {
+    if std.os.target() is .Windows {
+        if code != std.os.ENOTDIR || trimmed_len == 0 || trimmed_len > rel_units.len() {
+            return code
+        }
+        let opts = NT_OPT_OPEN_FOR_BACKUP_INTENT | NT_OPT_SYNCHRONOUS_IO_NONALERT
+        let probe = try win_nt_open_relative(
+            dir_handle,
+            rel_units[0..trimmed_len],
+            WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE,
+            NT_FILE_OPEN,
+            opts,
+        )
+        match probe {
+            .Ok(h) => {
+                let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+                std.os.ENOTDIR
+            },
+            .Err(std.os.Errno { code: probe_code }) => {
+                if probe_code == std.os.ENOENT || probe_code == std.os.ELOOP {
+                    probe_code
+                } else {
+                    std.os.ENOTDIR
+                }
+            },
+        }
+    } else {
+        code
+    }
+}
+
+/// Opens trailing-backslash `rel_units` relative to `dir_handle` with `NT_FILE_OPEN`, refining
+/// `ENOTDIR` on dangling or looping file symlinks via [[win_nt_refine_trailing_notdir]].
+priv fn win_nt_open_trailing_dir(
+    dir_handle: u64,
+    rel_units: [u16],
+    trimmed_len: u64,
+    desired_access: u32,
+    create_opts: u32,
+) -> u64 fails { std.os.Errno } {
+    try {
+        win_nt_open_relative(dir_handle, rel_units, desired_access, NT_FILE_OPEN, create_opts)?
+    } catch {
+        std.os.Errno { code } => fail std.os.Errno {
+            code: win_nt_refine_trailing_notdir(dir_handle, rel_units, trimmed_len, code),
+        },
+    }
+}
+
+/// Verifies that trailing-backslash `rel_units` under `raw_dir` resolves (following links) to an
+/// existing directory, without requesting write, create, or delete access.
+priv fn win_nt_probe_trailing_dir(
+    raw_dir: i32,
+    rel_units: [u16],
+    trimmed_len: u64,
+) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let opts = NT_OPT_DIRECTORY_FILE
+            | NT_OPT_OPEN_FOR_BACKUP_INTENT
+            | NT_OPT_SYNCHRONOUS_IO_NONALERT
+        let h = {
+            let pin = win_fd_pin(raw_dir)?
+            defer win_fd_unpin(move pin)
+            if !(pin.kind is .Dir) {
+                fail std.os.Errno { code: std.os.ENOTDIR }
+            }
+            win_nt_open_trailing_dir(
+                pin.handle,
+                rel_units,
+                trimmed_len,
+                WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE,
+                opts,
+            )?
+        }
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Appends a trailing `\` (before NUL) to a standalone non-verbatim `wide` path whose final
+/// component is `.` or `..`, keeping strict `\\?\` paths literal.
+priv fn win_mark_dot_leaf_trailing_dir(mut wide: Vec<u16>) {
+    if wide.len() < 2 || wide[wide.len() - 1] != 0 {
+        return
+    }
+    let path_len = wide.len() - 1
+    let needs_sep = {
+        let units = wide.view_of()
+        !win_rename_is_strict_verbatim(units, path_len)
+            && win_rename_has_dot_leaf(units[0..path_len])
+    }
+    if needs_sep {
+        wide[path_len] = 92
+        wide.push(0)
+    }
+}
+
+/// Win32 counterpart to [[win_nt_refine_trailing_notdir]] for NUL-terminated fallback wide paths.
+/// Also refines `ENOENT` (from `ERROR_PATH_NOT_FOUND` or `ERROR_INVALID_NAME` on older Windows
+/// builds) to `ENOTDIR` when the trimmed prefix is an existing non-directory (or, under
+/// `.NoFollow`, a symlink or junction, including a dangling one).
+priv fn win_wide_refine_trailing_notdir(
+    wide: [u16],
+    trimmed_len: u64,
+    code: i32,
+    follow: std.sys.WinStatFollow,
+) -> i32 {
+    if std.os.target() is .Windows {
+        let can_refine = code == std.os.ENOTDIR || code == std.os.ENOENT
+        if !can_refine || trimmed_len == 0 || trimmed_len > wide.len() {
+            return code
+        }
+        let cf_flags = match follow {
+            .Follow => WIN_FLAG_BACKUP_SEMANTICS,
+            .NoFollow => WIN_FLAG_BACKUP_SEMANTICS | WIN_FLAG_OPEN_REPARSE_POINT,
+        }
+        provide { std.mem.Arena } {
+            let buf = std.slice.new<u16>(trimmed_len + 1, 0)
+            for i in 0..trimmed_len {
+                buf[i] = wide[i]
+            }
+            let h = provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.create_file_w(
+                    std.rt.win_opt_ptr(win_fs_u16_ptr(buf)),
+                    WIN_FILE_READ_ATTRIBUTES,
+                    std.sys.WIN_SHARE_ALL,
+                    .None,
+                    WIN_OPEN_EXISTING,
+                    cf_flags,
+                    0,
+                )
+            }
+            if h != std.os.WIN_INVALID_HANDLE {
+                let info = win_zero_bhfi()
+                let ok = provide { std.rt.WinKernelSys } {
+                    std.rt.WinKernelSys.get_file_information_by_handle(h, mut info)
+                }
+                let out_code = if ok == 0 {
+                    code
+                } else if follow is .NoFollow {
+                    match (try win_require_real_dir_handle(h, info.attrs)) {
+                        .Ok => code,
+                        .Err(std.os.Errno { code: rc }) => rc,
+                    }
+                } else if (info.attrs & WIN_ATTR_DIRECTORY) == 0 {
+                    std.os.ENOTDIR
+                } else {
+                    code
+                }
+                let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+                return out_code
+            }
+            let gle = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            let probe_code = std.sys.win32_error_to_errno(gle)
+            if (follow is .Follow)
+                && (probe_code == std.os.ENOENT || probe_code == std.os.ELOOP)
+            {
+                probe_code
+            } else {
+                code
+            }
+        }
+    } else {
+        code
+    }
+}
+
+/// Verifies that NUL-terminated trailing-separator `wide` resolves (following links) to an
+/// existing directory, without requesting write, create, or delete access.
+priv fn win_wide_probe_trailing_dir(wide: [u16], trimmed_len: u64) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        if wide.len() == 0 || wide[wide.len() - 1] != 0 {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let h = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(win_fs_u16_ptr(wide)),
+                WIN_FILE_READ_ATTRIBUTES,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                WIN_OPEN_EXISTING,
+                WIN_FLAG_BACKUP_SEMANTICS,
+                0,
+            )
+        }
+        if h == std.os.WIN_INVALID_HANDLE {
+            let gle = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            let code = std.sys.win32_error_to_errno(gle)
+            let refined = win_wide_refine_trailing_notdir(wide, trimmed_len, code, .Follow)
+            fail std.os.Errno { code: refined }
+        }
+        let info = win_zero_bhfi()
+        let ok = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_file_information_by_handle(h, mut info)
+        }
+        let gle = if ok == 0 {
+            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        } else {
+            0
+        }
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+        if ok == 0 {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+        if (info.attrs & WIN_ATTR_DIRECTORY) == 0 {
+            fail std.os.Errno { code: std.os.ENOTDIR }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Result of registering an opened Win32/NT handle in `win_fd_table`. On failure, `unlink_fallback`
+/// is `true` only when `delete_on_fail` was requested AND handle-bound `ReOpenFile` +
+/// `FileDispositionInfo` cleanup could not complete before closing `h`.
+@derive(Copy)
+priv enum WinRegisterResult {
+    Ok { fd: i32 },
+    Fail { code: i32, unlink_fallback: bool },
+}
+
+/// Closes `h` on registration failure. When `delete_on_fail` is true (`O_CREAT | O_EXCL` regular
+/// file just created by this call), reopens `h` by handle with `DELETE` via `ReOpenFile` and marks
+/// `FileDispositionInfo` BEFORE closing both handles (keeping initial opens free of `WIN_DELETE`
+/// while avoiding pathname TOCTOU). Returns `true` only if handle-bound deletion failed and the
+/// caller should fall back to pathname unlink.
+priv fn win_close_failed_open_handle(h: u64, delete_on_fail: bool) -> bool {
+    if std.os.target() is .Windows {
+        if !delete_on_fail {
+            let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+            return false
+        }
+        let deleted: bool = false
+        let dh: u64 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.re_open_file(h, WIN_DELETE, std.sys.WIN_SHARE_ALL, 0u32)
+        }
+        if dh != 0u64 && dh != std.os.WIN_INVALID_HANDLE {
+            let dok: i32 = provide { std.mem.Arena } {
+                let disp: [u8] = std.slice.new<u8>(WIN_FDI_SIZE, 1u8)
+                provide { WinFsSys } {
+                    WinFsSys.set_file_information_by_handle(dh, WIN_FILE_INFO_DISPOSITION, std.rt.win_opt_ptr(win_fs_u8_ptr(disp)), WIN_FDI_SIZE.to_u32())
+                }
+            }
+            if dok != 0 {
+                deleted = true
+            }
+            let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(dh) }
+        }
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) };
+        !deleted
+    } else {
+        false
+    }
+}
+
+/// Whether a successful `CreateFileW` or `NtCreateFile` call created a file or opened one.
+/// `Unknown` means `GetLastError` was not queried (treated as existing if truncation applies).
+@derive(Copy, Eq)
+priv enum WinOpenOutcome {
+    CreatedNew,
+    OpenedExisting,
+    Unknown,
+}
+
+/// Mutually exclusive action run on an opened Win32/NT handle around `O_NOFOLLOW` and
+/// `O_DIRECTORY` validation. `DeleteOnFail` applies only to a newly created `O_CREAT | O_EXCL`
+/// file; `TruncateExisting` applies only to an already-existing file opened with `O_TRUNC`.
+@derive(Copy, Eq)
+priv enum WinOpenPostAction {
+    None,
+    DeleteOnFail,
+    TruncateExisting,
+}
+
+/// Validates an opened Win32/NT handle against `O_NOFOLLOW` (fail-closed on query error or any
+/// name-surrogate reparse tag) and `O_DIRECTORY` / non-directory expectations, applies deferred
+/// handle truncation when `post` is `TruncateExisting` on a disk file (refreshing
+/// modification/change timestamps even when already empty), and registers `h` in
+/// `win_fd_table`. Closes `h` on any failure, unlinking via `ReOpenFile(WIN_DELETE)` +
+/// `FileDispositionInfo` when `post` is `DeleteOnFail`.
+priv fn win_register_opened_handle(
+    h: u64,
+    flags: i32,
+    post: WinOpenPostAction,
+) -> WinRegisterResult {
+    if std.os.target() is .Windows {
+        let delete_on_fail = post is .DeleteOnFail
+        let acc_bits: i32 = flags & 3
+        let is_dir_req: bool = (flags & std.os.o_directory()) != 0
+        let is_nofollow: bool = (flags & std.os.o_nofollow()) != 0
+        let is_append: bool = (flags & std.os.O_APPEND) != 0
+        let ftype: u32 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_file_type(h)
+        }
+        if ftype == WIN_FILE_TYPE_CHAR {
+            // Character devices (NUL / \\.\NUL / CONIN$ / CONOUT$) fail GetFileInformationByHandle
+            // with ERROR_INVALID_FUNCTION; register cleanly as File (win_fstat synthesizes
+            // S_IFCHR with dev=0, ino=0) while still rejecting O_DIRECTORY with ENOTDIR.
+            if is_dir_req {
+                let unlink_fallback: bool = win_close_failed_open_handle(h, delete_on_fail)
+                return WinRegisterResult.Fail { code: std.os.ENOTDIR, unlink_fallback }
+            }
+        } else {
+            let info: std.sys.WinByHandleFileInfo = win_zero_bhfi()
+            let iok: i32 = provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.get_file_information_by_handle(h, mut info)
+            }
+            if iok == 0 {
+                let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+                let unlink_fallback: bool = win_close_failed_open_handle(h, delete_on_fail)
+                let mapped = std.sys.win32_error_to_errno(gle)
+                let code: i32 = if is_nofollow && gle != WIN_ERR_ACCESS_DENIED {
+                    win_nofollow_errno(mapped)
+                } else {
+                    mapped
+                }
+                return WinRegisterResult.Fail { code, unlink_fallback }
+            }
+            if is_nofollow && (info.attrs & WIN_ATTR_REPARSE_POINT) != 0u32 {
+                let tag_result: Result<u32, std.os.Errno> = try win_query_reparse_tag_strict(h)
+                match tag_result {
+                    .Err(std.os.Errno { code }) => {
+                        let unlink_fallback: bool = win_close_failed_open_handle(h, delete_on_fail)
+                        return WinRegisterResult.Fail { code: win_nofollow_errno(code), unlink_fallback }
+                    },
+                    .Ok(tag) => {
+                        if std.sys.win_is_symlink_or_junction(info.attrs, tag) {
+                            let unlink_fallback: bool = win_close_failed_open_handle(h, delete_on_fail)
+                            return WinRegisterResult.Fail { code: std.os.ELOOP, unlink_fallback }
+                        }
+                    },
+                }
+            }
+            if is_dir_req && (info.attrs & WIN_ATTR_DIRECTORY) == 0u32 {
+                let unlink_fallback: bool = win_close_failed_open_handle(h, delete_on_fail)
+                return WinRegisterResult.Fail { code: std.os.ENOTDIR, unlink_fallback }
+            }
+            if !is_dir_req && (info.attrs & WIN_ATTR_DIRECTORY) != 0u32 {
+                let unlink_fallback: bool = win_close_failed_open_handle(h, delete_on_fail)
+                return WinRegisterResult.Fail { code: std.os.EISDIR, unlink_fallback }
+            }
+            if (post is .TruncateExisting) && ftype == WIN_FILE_TYPE_DISK {
+                let prior = if info.size_hi == 0 && info.size_lo == 0 {
+                    WinTruncatePriorSize.Empty
+                } else {
+                    WinTruncatePriorSize.NonEmpty
+                }
+                if (try win_truncate_disk_handle(h, prior)) is .Err(std.os.Errno { code }) {
+                    let unlink_fallback = win_close_failed_open_handle(h, delete_on_fail)
+                    return WinRegisterResult.Fail { code, unlink_fallback }
+                }
+            }
+        }
+        let fd_flags: u32 = if acc_bits == std.os.O_RDWR {
+            std.os.WIN_FD_FLAG_RDWR
+        } else if acc_bits == std.os.O_WRONLY {
+            std.os.WIN_FD_FLAG_WRONLY
+        } else {
+            std.os.WIN_FD_FLAG_RDONLY
+        }
+        if is_append { fd_flags = fd_flags | std.os.WIN_FD_FLAG_APPEND }
+        if (flags & std.os.O_NONBLOCK) != 0 { fd_flags = fd_flags | std.os.WIN_FD_FLAG_NONBLOCK }
+        let kind: std.os.WinFdKind = if is_dir_req { std.os.WinFdKind.Dir } else { std.os.WinFdKind.File }
+        try {
+            let fd: i32 = win_fd_alloc_flags(kind, h, fd_flags)?
+            WinRegisterResult.Ok { fd }
+        } catch {
+            std.os.Errno { code } => {
+                let unlink_fallback: bool = win_close_failed_open_handle(h, delete_on_fail)
+                WinRegisterResult.Fail { code, unlink_fallback }
+            },
+        }
+    } else {
+        WinRegisterResult.Fail { code: std.os.ENOSYS, unlink_fallback: false }
+    }
+}
+
+// CREATE_NEW alone follows a dangling symlink and can create its target.
+priv fn win_open_nofollow(flags: i32) -> bool {
+    (flags & std.os.o_nofollow()) != 0
+        || ((flags & std.os.O_CREAT) != 0 && (flags & std.os.O_EXCL) != 0)
+}
+
+/// True when `O_TRUNC` should open with `OPEN_ALWAYS` / `OPEN_EXISTING` (or `FILE_OPEN_IF` /
+/// `FILE_OPEN`) and truncate the validated handle via `win_truncate_disk_handle`.
+/// Win32 `CREATE_ALWAYS` and NT `FILE_OVERWRITE*` fail `ACCESS_DENIED` on existing hidden or
+/// system files when called with `FILE_ATTRIBUTE_NORMAL`, and strip a symlink's reparse point
+/// under `OPEN_REPARSE_POINT` before `O_NOFOLLOW` can return `ELOOP`. Deferred truncation also
+/// preserves existing file attributes, alternate data streams, and extended attributes (matching
+/// POSIX `O_TRUNC`), and leaves `O_RDONLY | O_TRUNC` on existing regular files failing `EACCES`
+/// without truncating (newly created files skip truncation).
+priv fn win_open_defer_trunc(flags: i32) -> bool {
+    let is_dir_req = (flags & std.os.o_directory()) != 0
+    let is_creat = (flags & std.os.O_CREAT) != 0
+    let is_excl = (flags & std.os.O_EXCL) != 0
+    let is_trunc = (flags & std.os.O_TRUNC) != 0
+    is_trunc && !is_dir_req && !(is_creat && is_excl)
+}
+
+/// Returns the mutually exclusive post-open action for `flags` and kernel open `outcome`.
+priv fn win_open_post_action(flags: i32, outcome: WinOpenOutcome) -> WinOpenPostAction {
+    let is_dir_req = (flags & std.os.o_directory()) != 0
+    let is_creat = (flags & std.os.O_CREAT) != 0
+    let is_excl = (flags & std.os.O_EXCL) != 0
+    if is_creat && is_excl && !is_dir_req {
+        .DeleteOnFail
+    } else if win_open_defer_trunc(flags) && (!is_creat || !(outcome is .CreatedNew)) {
+        .TruncateExisting
+    } else {
+        .None
+    }
+}
+
+/// Resolves the errno for a non-directory `O_NOFOLLOW` open that hit `ERROR_ACCESS_DENIED` on a
+/// directory reparse point (because non-directory `CreateFileW` omits `FILE_FLAG_BACKUP_SEMANTICS`
+/// or an ACL denies data access). Probes with `FILE_READ_ATTRIBUTES` only so ordinary file opens
+/// stay unprivileged, name-surrogate links report `ELOOP`, non-surrogate directory reparse points
+/// report `EISDIR`, and unreadable ACLs keep `EACCES`.
+priv fn win_open_denied_dir_reparse_errno(path_ptr: u64, fallback_gle: u32) -> i32 {
+    let (ph, pgle) = win_rename_open_nofollow(path_ptr, WIN_FILE_READ_ATTRIBUTES)
+    if ph == std.os.WIN_INVALID_HANDLE {
+        let mapped = std.sys.win32_error_to_errno(pgle)
+        return if pgle == WIN_ERR_ACCESS_DENIED { mapped } else { win_nofollow_errno(mapped) }
+    }
+    defer win_rename_close(ph)
+    match try win_rename_query_meta(ph) {
+        .Ok(meta) => match meta.kind {
+            .ReparseNonDir => std.os.ELOOP,
+            .Dir => std.os.EISDIR,
+            .File => std.sys.win32_error_to_errno(fallback_gle),
+        },
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.EACCES { code } else { win_nofollow_errno(code) }
+        },
+    }
+}
+
+/// Core Win32 `CreateFileW` open over a caller-pinned NUL-terminated UTF-16 pointer. Always
+/// passes `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (`7`) and
+/// `lpSecurityAttributes = 0` (`bInheritHandle = FALSE` -> race-free `O_CLOEXEC`). Enforces
+/// fail-closed `O_NOFOLLOW` and `O_DIRECTORY`.
+priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let acc_bits: i32 = flags & 3
+        let is_dir_req: bool = (flags & std.os.o_directory()) != 0
+        let is_creat: bool = (flags & std.os.O_CREAT) != 0
+        let is_excl: bool = (flags & std.os.O_EXCL) != 0
+        let is_nofollow: bool = win_open_nofollow(flags)
+        let is_trunc: bool = (flags & std.os.O_TRUNC) != 0
+        let access: u32 = if is_dir_req {
+            WIN_FILE_LIST_DIRECTORY | WIN_FILE_TRAVERSE | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE
+        } else if acc_bits == std.os.O_RDWR {
+            WIN_GENERIC_READ | WIN_GENERIC_WRITE
+        } else if acc_bits == std.os.O_WRONLY {
+            WIN_GENERIC_WRITE | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE
+        } else {
+            WIN_GENERIC_READ
+        }
+        let defer_trunc = win_open_defer_trunc(flags)
+        let disp: u32 = if is_creat && is_excl {
+            WIN_CREATE_NEW
+        } else if is_creat && is_trunc && !defer_trunc {
+            WIN_CREATE_ALWAYS
+        } else if is_creat {
+            WIN_OPEN_ALWAYS
+        } else if is_trunc && !defer_trunc {
+            WIN_TRUNCATE_EXISTING
+        } else {
+            WIN_OPEN_EXISTING
+        }
+        let cf_flags: u32 = WIN_ATTR_NORMAL
+        if is_dir_req {
+            cf_flags = cf_flags | WIN_FLAG_BACKUP_SEMANTICS
+        }
+        if is_nofollow {
+            cf_flags = cf_flags | WIN_FLAG_OPEN_REPARSE_POINT
+        }
+        let need_exist_gle = defer_trunc && is_creat
+        let (h, gle): (u64, u32) = provide { std.rt.WinKernelSys } {
+            let raw_h = std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(path_ptr),
+                access,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                disp,
+                cf_flags,
+                0,
+            )
+            let err: u32 = if raw_h == std.os.WIN_INVALID_HANDLE || need_exist_gle {
+                std.rt.WinKernelSys.get_last_error()
+            } else {
+                0
+            }
+            (raw_h, err)
+        }
+        if h == std.os.WIN_INVALID_HANDLE {
+            if gle == WIN_ERR_ACCESS_DENIED && !is_dir_req {
+                let attr: std.sys.WinFileAttrData = win_zero_attr_data()
+                let aok: i32 = provide { WinFsSys } {
+                    WinFsSys.get_file_attributes_ex_w(std.rt.win_opt_ptr(path_ptr), 0u32, mut attr)
+                }
+                if aok != 0 && (attr.attrs & WIN_ATTR_DIRECTORY) != 0u32 {
+                    let code = if is_creat && is_excl {
+                        std.os.EEXIST
+                    } else if (flags & std.os.o_nofollow()) != 0
+                        && (attr.attrs & WIN_ATTR_REPARSE_POINT) != 0
+                    {
+                        win_open_denied_dir_reparse_errno(path_ptr, gle)
+                    } else {
+                        std.os.EISDIR
+                    }
+                    fail std.os.Errno { code }
+                }
+            }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+        // CreateFileW(OPEN_ALWAYS) sets LastError to 0 on creation and ERROR_ALREADY_EXISTS (183)
+        // on opening an existing file; treat any non-zero code as existing (fail closed).
+        let outcome: WinOpenOutcome = if is_creat && is_excl {
+            .CreatedNew
+        } else if !is_creat {
+            .OpenedExisting
+        } else if need_exist_gle {
+            if gle == 0 { .CreatedNew } else { .OpenedExisting }
+        } else {
+            .Unknown
+        }
+        let post = win_open_post_action(flags, outcome)
+        match win_register_opened_handle(h, flags, post) {
+            WinRegisterResult.Ok { fd } => fd,
+            WinRegisterResult.Fail { code, unlink_fallback } => {
+                if unlink_fallback {
+                    let _ = provide { WinFsSys } { WinFsSys.delete_file_w(std.rt.win_opt_ptr(path_ptr)) }
+                }
+                fail std.os.Errno { code }
+            },
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+priv fn win_open_wide_vec(wide: Vec<u16>, flags: i32) -> i32 fails { std.os.Errno } {
+    if wide.len() == 0u64 { fail std.os.Errno { code: std.os.EINVAL } }
+    let fd_out: i32 = -1
+    let err_code: i32 = try {
+        fd_out = win_open_ptr(win_fs_u16_ptr(wide.view_of()), flags)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if wide[wide.len() - 1u64] != 0u16 { fail std.os.Errno { code: std.os.EINVAL } }
+    if err_code != 0 { fail std.os.Errno { code: err_code } }
+    fd_out
+}
+
+/// Opens `path` on Windows with POSIX-equivalent `flags` and returns a descriptor table index.
+/// Uses caller-owned `WinWideScratch` for zero heap allocations on paths `<= 271` final units.
+pub fn std.rt.win_open(path: str, flags: i32, _mode: u32) -> i32 fails { std.os.Errno } {
+    let stk: std.sys.WinWideScratch = std.sys.WinWideScratch { units: [0u16; 272] }
+    let heap: Vec<u16> = Vec.new()
+    let enc: std.sys.WinWideEncoded = win_encode_path_errno(path, mut stk, mut heap)?
+    let path_ptr: u64 = match enc.storage {
+        std.sys.WinWideStorage.Stack => win_wide_scratch_addr(stk),
+        std.sys.WinWideStorage.Heap => win_fs_u16_ptr(heap.view_of()),
+    }
+    let fd_out: i32 = -1
+    let err_code: i32 = try {
+        fd_out = win_open_ptr(path_ptr, flags)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    let nul_ok: bool = match enc.storage {
+        std.sys.WinWideStorage.Stack => stk.units[enc.len] == 0u16,
+        std.sys.WinWideStorage.Heap => heap[enc.len] == 0u16,
+    }
+    if !nul_ok { fail std.os.Errno { code: std.os.EINVAL } }
+    if err_code != 0 { fail std.os.Errno { code: err_code } }
+    fd_out
+}
+
+/// Opens `rel_bytes` relative to directory descriptor `raw_dir` (or `AT_FDCWD`) on Windows.
+/// Uses kernel handle-relative `NtCreateFile(RootDirectory = pinned_dir_handle)` for relative
+/// names so concurrent ancestor renames or junction swaps cannot redirect the open.
+pub fn std.rt.win_open_at(raw_dir: i32, rel_bytes: [u8], flags: i32, mode: u32) -> i32 fails { std.os.Errno } {
+    if rel_bytes.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
+    let rel: str = win_rel_bytes_to_str(rel_bytes)?
+    if raw_dir == std.os.AT_FDCWD {
+        return std.rt.win_open(rel, flags, mode)?
+    }
+    if std.sys.win_nt_rel_wide(rel) is .Some(nt_rel) {
+        let acc_bits: i32 = flags & 3
+        let is_dir_req: bool = (flags & std.os.o_directory()) != 0
+        let is_creat: bool = (flags & std.os.O_CREAT) != 0
+        let is_excl: bool = (flags & std.os.O_EXCL) != 0
+        let is_nofollow: bool = win_open_nofollow(flags)
+        let is_trunc: bool = (flags & std.os.O_TRUNC) != 0
+        let (trimmed_len, trail) = win_rename_trim_trailing_sep(nt_rel.view_of(), nt_rel.len())
+        let requires_dir = trail is .Present
+        if requires_dir && (!is_dir_req || is_trunc || (is_creat && is_excl)) {
+            win_nt_probe_trailing_dir(raw_dir, nt_rel.view_of(), trimmed_len)?
+            let code = if is_creat && is_excl { std.os.EEXIST } else { std.os.EISDIR }
+            fail std.os.Errno { code }
+        }
+        let access: u32 = if is_dir_req {
+            WIN_FILE_LIST_DIRECTORY | WIN_FILE_TRAVERSE | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE
+        } else if acc_bits == std.os.O_RDWR {
+            WIN_GENERIC_READ | WIN_GENERIC_WRITE | WIN_SYNCHRONIZE
+        } else if acc_bits == std.os.O_WRONLY {
+            WIN_GENERIC_WRITE | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE
+        } else {
+            WIN_GENERIC_READ | WIN_SYNCHRONIZE
+        }
+        let defer_trunc = win_open_defer_trunc(flags)
+        let disp: u32 = if requires_dir {
+            NT_FILE_OPEN
+        } else if is_creat && is_excl {
+            NT_FILE_CREATE
+        } else if is_creat && is_trunc && !defer_trunc {
+            NT_FILE_OVERWRITE_IF
+        } else if is_creat {
+            NT_FILE_OPEN_IF
+        } else if is_trunc && !defer_trunc {
+            NT_FILE_OVERWRITE
+        } else {
+            NT_FILE_OPEN
+        }
+        let opts: u32 = NT_OPT_SYNCHRONOUS_IO_NONALERT | NT_OPT_OPEN_FOR_BACKUP_INTENT
+        if is_dir_req {
+            opts = opts | NT_OPT_DIRECTORY_FILE
+        } else if !is_nofollow {
+            opts = opts | NT_OPT_NON_DIRECTORY_FILE
+        }
+        // A trailing separator or `.` segment traverses a symlink/junction even under O_NOFOLLOW.
+        if is_nofollow && !requires_dir {
+            opts = opts | NT_OPT_OPEN_REPARSE_POINT
+        }
+        let (h, info): (u64, u64) = {
+            let pin: WinFdPin = win_fd_pin(raw_dir)?
+            defer win_fd_unpin(move pin)
+            if !(pin.kind is std.os.WinFdKind.Dir) {
+                fail std.os.Errno { code: std.os.ENOTDIR }
+            }
+            if requires_dir {
+                let dh = win_nt_open_trailing_dir(
+                    pin.handle, nt_rel.view_of(), trimmed_len, access, opts,
+                )?
+                (dh, 0)
+            } else {
+                win_nt_open_relative_info(pin.handle, nt_rel, access, disp, opts)?
+            }
+        }
+        let outcome: WinOpenOutcome = if is_creat && info == NT_FILE_CREATED {
+            .CreatedNew
+        } else {
+            .OpenedExisting
+        }
+        let post = win_open_post_action(flags, outcome)
+        let reg_flags = if requires_dir { flags & ~std.os.o_nofollow() } else { flags }
+        return match win_register_opened_handle(h, reg_flags, post) {
+            WinRegisterResult.Ok { fd } => fd,
+            WinRegisterResult.Fail { code, unlink_fallback } => {
+                if unlink_fallback {
+                    let _ = try { std.rt.win_unlink_at(raw_dir, rel_bytes, 0)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+                }
+                fail std.os.Errno { code }
+            },
+        }
+    }
+    let wide: Vec<u16> = win_resolve_at_wide_path(raw_dir, rel_bytes)?
+    let (trimmed_len, trail) = win_rename_trim_trailing_sep(wide.view_of(), wide.len())
+    if trail is .Present {
+        let is_dir_req = (flags & std.os.o_directory()) != 0
+        let is_trunc = (flags & std.os.O_TRUNC) != 0
+        let is_creat_excl = (flags & std.os.O_CREAT) != 0 && (flags & std.os.O_EXCL) != 0
+        if !is_dir_req || is_trunc || is_creat_excl {
+            win_wide_probe_trailing_dir(wide.view_of(), trimmed_len)?
+            fail std.os.Errno { code: if is_creat_excl { std.os.EEXIST } else { std.os.EISDIR } }
+        }
+        let strip = std.os.O_CREAT | std.os.O_EXCL | std.os.O_TRUNC | std.os.o_nofollow()
+        return try {
+            win_open_wide_vec(wide, flags & ~strip)?
+        } catch {
+            std.os.Errno { code } => fail std.os.Errno {
+                code: win_wide_refine_trailing_notdir(wide.view_of(), trimmed_len, code, .Follow),
+            },
+        }
+    }
+    win_open_wide_vec(wide, flags)?
+}

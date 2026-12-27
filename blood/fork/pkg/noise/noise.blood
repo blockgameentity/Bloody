@@ -1,0 +1,469 @@
+/// Seeded, random-access fields. `Noise { seed: 17 }.perlin3(x, y, z)` returns the
+/// signed value and all its spatial partials in lattice units. Unused axes are zero.
+/// No permutation table, period-256 wrap or mutable stream. The counter is an int4;
+/// use zero in missing dimensions. As in `lm_pcg` in shader_registry.blood the
+/// finalizer is PCG RXS-M-XS. MSL equivalent, including signed coordinates:
+///
+///     inline uint noise_hash(uint seed, int4 p) {
+///         uint4 q = as_type<uint4>(p);
+///         uint h = seed ^ (q.x * 0x9e3779b1u + q.y * 0x85ebca77u
+///                        + q.z * 0xc2b2ae3du + q.w * 0x27d4eb2fu);
+///         uint s = h * 747796405u + 2891336453u;
+///         uint m = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+///         return (m >> 22u) ^ m;
+///     }
+///     inline float noise_signed(uint h) { return float(h >> 8u) * 0x1p-23f - 1.f; }
+///
+/// Sample coordinates saturate at +/-2^28 before floor or skew (room for the
+/// neighbours of even a 4D skewed cell in i32); non-finite components sample 0.
+/// Derivatives are those of the field at the sanitized point.
+namespace noise
+
+priv const HX: u32 = 0x9e37_79b1u32
+priv const HY: u32 = 0x85eb_ca77u32
+priv const HZ: u32 = 0xc2b2_ae3du32
+priv const HW: u32 = 0x27d4_eb2fu32
+priv const S2: f32 = 0.70710678
+priv const S3: f32 = 0.57735027
+priv const GAIN2: f32 = 1.41421356
+priv const GAIN3: f32 = 1.15470054
+
+@derive(Copy)
+pub struct Noise { pub seed: u32 = 0 }
+
+@derive(Eq, Copy)
+pub struct Point { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0, pub w: f32 = 0.0 }
+
+@derive(Eq, Copy)
+pub struct Sample { pub value: f32 = 0.0, pub gradient: Point = Point {} }
+
+@inline
+pub fn Point.scaled(a: Point, k: f32) -> Point {
+    Point { x: a.x * k, y: a.y * k, z: a.z * k, w: a.w * k }
+}
+
+@inline
+pub fn Point.add_scaled(a: Point, b: Point, k: f32) -> Point {
+    Point { x: a.x + b.x * k, y: a.y + b.y * k, z: a.z + b.z * k, w: a.w + b.w * k }
+}
+
+@inline
+pub fn Point.dot(a: Point, b: Point) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+
+@inline(always) @overflow(wrap)
+priv fn noise_mix(h: u32) -> u32 {
+    let s = h * 747796405u32 + 2891336453u32
+    let m = ((s >> ((s >> 28u32) + 4u32)) ^ s) * 277803737u32
+    (m >> 22u32) ^ m
+}
+
+@inline(always) @overflow(wrap)
+priv fn noise_signed_of(h: u32) -> f32 { (h >> 8u32).to_f32() * (1.0 / 8388608.0) - 1.0 }
+
+@inline @overflow(wrap)
+pub fn Noise.hash(n: Noise, x: i32, y: i32, z: i32, w: i32) -> u32 {
+    noise_mix(n.seed ^ (x.to_u32() * HX + y.to_u32() * HY + (z.to_u32() * HZ + w.to_u32() * HW)))
+}
+
+@inline @overflow(wrap)
+pub fn Noise.signed(n: Noise, x: i32, y: i32, z: i32, w: i32) -> f32 { noise_signed_of(n.hash(x, y, z, w)) }
+
+@inline(always) priv fn noise_max_f32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+priv const COORD_LIMIT: f32 = 268435456.0
+
+@inline
+pub fn noise_coord(x: f32) -> f32 {
+    if x.abs() <= COORD_LIMIT { x }
+    else if !std.f32.is_finite(x) { 0.0 }
+    else if x > 0.0 { COORD_LIMIT } else { -COORD_LIMIT }
+}
+
+/// Fast floor + fractional part for finite `|x| <= 2^28` (canonicalizing `-0.0` to `+0.0`).
+@inline(always) @overflow(wrap)
+priv fn noise_floor_f32(x: f32) -> (i32, f32) {
+    let c = x + 0.0
+    let t = c.to_i32()
+    let i = if c < t.to_f32() { t - 1 } else { t }
+    (i, c - i.to_f32())
+}
+
+/// Fast floor + fractional part for finite `|x| <= 2^52` (canonicalizing `-0.0` to `+0.0`).
+@inline(always) @overflow(wrap)
+priv fn noise_floor_f64(x: f64) -> (i64, f32) {
+    let c = x + 0.0
+    let t = c.to_i64()
+    let i = if c < t.to_f64() { t - 1 } else { t }
+    (i, (c - i.to_f64()).to_f32())
+}
+
+@inline(always)
+priv fn noise_smoother_unit(x: f32) -> f32 {
+    let hi = x > 0.5
+    let t: f64 = (if hi { 1.0 - x } else { x }).to_f64()
+    let y: f32 = (t * t * t * (t * (t * 6.0 - 15.0) + 10.0)).to_f32()
+    if hi { 1.0 - y } else { y }
+}
+
+/// Minimum-jerk quintic smootherstep over f32, clamped to 0..1.
+/// Evaluated symmetrically around 0.5 in f64 so rounding stays monotonic,
+/// symmetric, and inside `[0, 1]` near 1.0.
+@inline
+priv fn noise_smoother(u: f32) -> f32 {
+    noise_smoother_unit(if !(u > 0.0) { 0.0 } else if u > 1.0 { 1.0 } else { u })
+}
+
+/// Branchless unit gradient lookup tables: eight compass directions in 2D (`h & 7`)
+/// and the twelve edge midpoints of improved Perlin in 3D (`((h >> 2) % 3) * 4 + (h & 3)`).
+priv const GRAD2_X: [f32; 8] = [1.0, -1.0, 0.0, 0.0, S2, -S2, S2, -S2]
+priv const GRAD2_Y: [f32; 8] = [0.0, 0.0, 1.0, -1.0, S2, S2, -S2, -S2]
+priv const GRAD3_X: [f32; 12] = [S2, -S2, S2, -S2, S2, -S2, S2, -S2, 0.0, 0.0, 0.0, 0.0]
+priv const GRAD3_Y: [f32; 12] = [S2, S2, -S2, -S2, 0.0, 0.0, 0.0, 0.0, S2, -S2, S2, -S2]
+priv const GRAD3_Z: [f32; 12] = [0.0, 0.0, 0.0, 0.0, S2, S2, -S2, -S2, S2, S2, -S2, -S2]
+
+priv const GRAD4_X: [f32; 32] = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,S3,-S3,S3,-S3,S3,-S3,S3,-S3,S3,-S3,S3,-S3,S3,-S3,S3,-S3,S3,-S3,S3,-S3,S3,-S3,S3,-S3]
+priv const GRAD4_Y: [f32; 32] = [S3,-S3,S3,-S3,S3,-S3,S3,-S3,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,S3,S3,-S3,-S3,S3,S3,-S3,-S3,S3,S3,-S3,-S3,S3,S3,-S3,-S3]
+priv const GRAD4_Z: [f32; 32] = [S3,S3,-S3,-S3,S3,S3,-S3,-S3,S3,S3,-S3,-S3,S3,S3,-S3,-S3,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,S3,S3,S3,S3,-S3,-S3,-S3,-S3]
+priv const GRAD4_W: [f32; 32] = [S3,S3,S3,S3,-S3,-S3,-S3,-S3,S3,S3,S3,S3,-S3,-S3,-S3,-S3,S3,S3,S3,S3,-S3,-S3,-S3,-S3,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+
+@inline(always) @overflow(wrap)
+priv fn noise_grad4(h: u32) -> (f32, f32, f32, f32) {
+    let i = (h & 31u32).to_u64()
+    (GRAD4_X[i], GRAD4_Y[i], GRAD4_Z[i], GRAD4_W[i])
+}
+
+// ── Rectilinear lattice: value and improved Perlin ─────────────────────────────
+
+@derive(Copy)
+priv struct NoiseAxis { priv cell: i32, priv f: f32, priv fade: f32, priv slope: f32 }
+
+@inline(always) @overflow(wrap)
+priv fn noise_axis(coord: f32) -> NoiseAxis {
+    let (cell, f) = noise_floor_f32(noise_coord(coord))
+    let s = f * (1.0 - f)
+    NoiseAxis { cell, f, fade: noise_smoother_unit(f), slope: 30.0 * s * s }
+}
+
+@inline(always) @overflow(wrap)
+priv fn val_plane(seed: u32, hx0: u32, hy0: u32, hzw: u32, x: NoiseAxis, y: NoiseAxis) -> (f32, f32, f32) {
+    let r0 = hx0 + hy0 + hzw; let r1 = r0 + HY
+    let v00 = noise_signed_of(noise_mix(seed ^ r0)); let v10 = noise_signed_of(noise_mix(seed ^ (r0 + HX)))
+    let v01 = noise_signed_of(noise_mix(seed ^ r1)); let v11 = noise_signed_of(noise_mix(seed ^ (r1 + HX)))
+    let d0 = v10 - v00; let d1 = v11 - v01
+    let va = v00 + x.fade * d0; let vb = v01 + x.fade * d1
+    let gxa = x.slope * d0 + 0.0; let gxb = x.slope * d1 + 0.0
+    let dy = vb - va
+    (va + y.fade * dy, gxa + (gxb - gxa) * y.fade + 0.0, y.slope * dy + 0.0)
+}
+
+@inline(always) @overflow(wrap)
+priv fn noise_val2(seed: u32, px: f32, py: f32) -> Sample {
+    let x = noise_axis(px); let y = noise_axis(py)
+    let (v, gx, gy) = val_plane(seed, x.cell.to_u32() * HX, y.cell.to_u32() * HY, 0u32, x, y)
+    Sample { value: v, gradient: Point { x: gx, y: gy } }
+}
+
+@inline(always) @overflow(wrap)
+priv fn noise_val3(seed: u32, px: f32, py: f32, pz: f32) -> Sample {
+    let x = noise_axis(px); let y = noise_axis(py); let z = noise_axis(pz)
+    let hx0 = x.cell.to_u32() * HX; let hy0 = y.cell.to_u32() * HY; let hz0 = z.cell.to_u32() * HZ
+    let (va, gxa, gya) = val_plane(seed, hx0, hy0, hz0, x, y)
+    let (vb, gxb, gyb) = val_plane(seed, hx0, hy0, hz0 + HZ, x, y)
+    let dz = vb - va
+    Sample {
+        value: va + z.fade * dz
+        gradient: Point { x: gxa + (gxb - gxa) * z.fade + 0.0, y: gya + (gyb - gya) * z.fade + 0.0, z: z.slope * dz + 0.0 }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn noise_perlin2(seed: u32, px: f32, py: f32) -> Sample {
+    let x = noise_axis(px); let y = noise_axis(py)
+    let r0 = x.cell.to_u32() * HX + y.cell.to_u32() * HY; let r1 = r0 + HY
+    let x1 = x.f - 1.0; let y1 = y.f - 1.0
+    let i00 = (noise_mix(seed ^ r0) & 7u32).to_u64(); let i10 = (noise_mix(seed ^ (r0 + HX)) & 7u32).to_u64()
+    let i01 = (noise_mix(seed ^ r1) & 7u32).to_u64(); let i11 = (noise_mix(seed ^ (r1 + HX)) & 7u32).to_u64()
+    let g00x = GRAD2_X[i00]; let g00y = GRAD2_Y[i00]; let g10x = GRAD2_X[i10]; let g10y = GRAD2_Y[i10]
+    let g01x = GRAD2_X[i01]; let g01y = GRAD2_Y[i01]; let g11x = GRAD2_X[i11]; let g11y = GRAD2_Y[i11]
+    let v00 = g00x * x.f + g00y * y.f + 0.0; let v10 = g10x * x1 + g10y * y.f + 0.0
+    let v01 = g01x * x.f + g01y * y1 + 0.0; let v11 = g11x * x1 + g11y * y1 + 0.0
+    let da = v10 - v00; let db = v11 - v01
+    let va = v00 + x.fade * da; let vb = v01 + x.fade * db
+    let gxa = g00x + (g10x - g00x) * x.fade + x.slope * da; let gya = g00y + (g10y - g00y) * x.fade + 0.0
+    let gxb = g01x + (g11x - g01x) * x.fade + x.slope * db; let gyb = g01y + (g11y - g01y) * x.fade + 0.0
+    let d = vb - va
+    Sample {
+        value: (va + y.fade * d) * GAIN2
+        gradient: Point { x: (gxa + (gxb - gxa) * y.fade + 0.0) * GAIN2, y: (gya + (gyb - gya) * y.fade + y.slope * d) * GAIN2 }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn perlin3_row(seed: u32, r: u32, x: NoiseAxis, dy: f32, dz: f32) -> (f32, f32, f32, f32) {
+    let ha = noise_mix(seed ^ r); let ia = (((ha >> 2u32) % 3u32) * 4u32 + (ha & 3u32)).to_u64()
+    let gxa = GRAD3_X[ia]; let gya = GRAD3_Y[ia]; let gza = GRAD3_Z[ia]
+    let va = gxa * x.f + gya * dy + gza * dz + 0.0
+    let hb = noise_mix(seed ^ (r + HX)); let ib = (((hb >> 2u32) % 3u32) * 4u32 + (hb & 3u32)).to_u64()
+    let gxb = GRAD3_X[ib]; let gyb = GRAD3_Y[ib]; let gzb = GRAD3_Z[ib]
+    let vb = gxb * (x.f - 1.0) + gyb * dy + gzb * dz + 0.0
+    let d = vb - va
+    (va + x.fade * d, gxa + (gxb - gxa) * x.fade + x.slope * d, gya + (gyb - gya) * x.fade + 0.0, gza + (gzb - gza) * x.fade + 0.0)
+}
+
+@inline(always) @overflow(wrap)
+priv fn perlin3_plane(seed: u32, base: u32, x: NoiseAxis, y: NoiseAxis, dz: f32) -> (f32, f32, f32, f32) {
+    let (va, gxa, gya, gza) = perlin3_row(seed, base, x, y.f, dz)
+    let (vb, gxb, gyb, gzb) = perlin3_row(seed, base + HY, x, y.f - 1.0, dz)
+    let d = vb - va
+    (va + y.fade * d, gxa + (gxb - gxa) * y.fade + 0.0, gya + (gyb - gya) * y.fade + y.slope * d, gza + (gzb - gza) * y.fade + 0.0)
+}
+
+@inline(always) @overflow(wrap)
+priv fn noise_perlin3(seed: u32, px: f32, py: f32, pz: f32) -> Sample {
+    let x = noise_axis(px); let y = noise_axis(py); let z = noise_axis(pz)
+    let base = x.cell.to_u32() * HX + y.cell.to_u32() * HY + z.cell.to_u32() * HZ
+    let (va, gxa, gya, gza) = perlin3_plane(seed, base, x, y, z.f)
+    let (vb, gxb, gyb, gzb) = perlin3_plane(seed, base + HZ, x, y, z.f - 1.0)
+    let d = vb - va
+    Sample {
+        value: (va + z.fade * d) * GAIN3
+        gradient: Point {
+            x: (gxa + (gxb - gxa) * z.fade + 0.0) * GAIN3, y: (gya + (gyb - gya) * z.fade + 0.0) * GAIN3
+            z: (gza + (gzb - gza) * z.fade + z.slope * d) * GAIN3
+        }
+    }
+}
+
+@inline(always)
+priv fn noise_blend4(a: Sample, b: Sample, t: f32, dt: Point) -> Sample {
+    let d = b.value - a.value
+    Sample { value: a.value + t * d, gradient: a.gradient.add_scaled(b.gradient.add_scaled(a.gradient, -1.0), t).add_scaled(dt, d) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn perlin4_row(seed: u32, r: u32, x: NoiseAxis, dy: f32, dz: f32, dw: f32) -> Sample {
+    let (gxa, gya, gza, gwa) = noise_grad4(noise_mix(seed ^ r))
+    let (gxb, gyb, gzb, gwb) = noise_grad4(noise_mix(seed ^ (r + HX)))
+    let a = Sample { value: gxa * x.f + gya * dy + gza * dz + gwa * dw, gradient: Point { x: gxa, y: gya, z: gza, w: gwa } }
+    let b = Sample { value: gxb * (x.f - 1.0) + gyb * dy + gzb * dz + gwb * dw, gradient: Point { x: gxb, y: gyb, z: gzb, w: gwb } }
+    noise_blend4(a, b, x.fade, Point { x: x.slope })
+}
+
+@inline(always) @overflow(wrap)
+priv fn perlin4_vol(seed: u32, base: u32, x: NoiseAxis, y: NoiseAxis, z: NoiseAxis, dw: f32) -> Sample {
+    let p0 = noise_blend4(perlin4_row(seed, base, x, y.f, z.f, dw), perlin4_row(seed, base + HY, x, y.f - 1.0, z.f, dw), y.fade, Point { y: y.slope })
+    let z1 = z.f - 1.0; let b1 = base + HZ
+    let p1 = noise_blend4(perlin4_row(seed, b1, x, y.f, z1, dw), perlin4_row(seed, b1 + HY, x, y.f - 1.0, z1, dw), y.fade, Point { y: y.slope })
+    noise_blend4(p0, p1, z.fade, Point { z: z.slope })
+}
+
+@inline @overflow(wrap)
+pub fn Noise.value2(n: Noise, x: f32, y: f32) -> Sample { noise_val2(n.seed, x, y) }
+
+@inline @overflow(wrap)
+pub fn Noise.value3(n: Noise, x: f32, y: f32, z: f32) -> Sample { noise_val3(n.seed, x, y, z) }
+
+@overflow(wrap)
+pub fn Noise.value4(n: Noise, x: f32, y: f32, z: f32, w: f32) -> Sample {
+    let ax = noise_axis(x); let ay = noise_axis(y); let az = noise_axis(z); let aw = noise_axis(w)
+    let hx0 = ax.cell.to_u32() * HX; let hy0 = ay.cell.to_u32() * HY
+    let hz0 = az.cell.to_u32() * HZ; let hw0 = aw.cell.to_u32() * HW
+    let (v00, x00, y00) = val_plane(n.seed, hx0, hy0, hz0 + hw0, ax, ay)
+    let (v01, x01, y01) = val_plane(n.seed, hx0, hy0, hz0 + HZ + hw0, ax, ay)
+    let (v10, x10, y10) = val_plane(n.seed, hx0, hy0, hz0 + hw0 + HW, ax, ay)
+    let (v11, x11, y11) = val_plane(n.seed, hx0, hy0, hz0 + HZ + hw0 + HW, ax, ay)
+    let d0 = v01 - v00; let d1 = v11 - v10
+    let a = Sample { value: v00 + az.fade * d0, gradient: Point { x: x00 + (x01 - x00) * az.fade + 0.0, y: y00 + (y01 - y00) * az.fade + 0.0, z: az.slope * d0 + 0.0 } }
+    let b = Sample { value: v10 + az.fade * d1, gradient: Point { x: x10 + (x11 - x10) * az.fade + 0.0, y: y10 + (y11 - y10) * az.fade + 0.0, z: az.slope * d1 + 0.0 } }
+    noise_blend4(a, b, aw.fade, Point { w: aw.slope })
+}
+
+@inline @overflow(wrap)
+pub fn Noise.perlin2(n: Noise, x: f32, y: f32) -> Sample { noise_perlin2(n.seed, x, y) }
+
+@inline @overflow(wrap)
+pub fn Noise.perlin3(n: Noise, x: f32, y: f32, z: f32) -> Sample { noise_perlin3(n.seed, x, y, z) }
+
+@overflow(wrap)
+pub fn Noise.perlin4(n: Noise, x: f32, y: f32, z: f32, w: f32) -> Sample {
+    let ax = noise_axis(x); let ay = noise_axis(y); let az = noise_axis(z); let aw = noise_axis(w)
+    let base = ax.cell.to_u32() * HX + ay.cell.to_u32() * HY + (az.cell.to_u32() * HZ + aw.cell.to_u32() * HW)
+    noise_blend4(perlin4_vol(n.seed, base, ax, ay, az, aw.f), perlin4_vol(n.seed, base + HW, ax, ay, az, aw.f - 1.0), aw.fade, Point { w: aw.slope })
+}
+
+// ── Simplex ──────────────────────────────────────────────────────────────────
+
+@inline(always) @overflow(wrap)
+priv fn noise_skew_axis(x: f64) -> (i32, f32) {
+    let t = x.to_i32()
+    let i = if x < t.to_f64() { t - 1 } else { t }
+    (i, (x - i.to_f64()).to_f32())
+}
+
+@inline(always) @overflow(wrap)
+priv fn simplex_acc2(seed: u32, hsum: u32, rx: f32, ry: f32, t3: f32, t4: f32, mut val: f32, mut gx: f32, mut gy: f32) {
+    let idx = (noise_mix(seed ^ hsum) & 7u32).to_u64()
+    let ux = GRAD2_X[idx]; let uy = GRAD2_Y[idx]; let dot = ux * rx + uy * ry
+    val += t4 * dot; let gd = -8.0 * t3 * dot
+    gx = gx + ux * t4 + rx * gd; gy = gy + uy * t4 + ry * gd
+}
+
+@inline(always) @overflow(wrap)
+priv fn simplex_acc3(seed: u32, hsum: u32, rx: f32, ry: f32, rz: f32, t3: f32, t4: f32, mut val: f32, mut gx: f32, mut gy: f32, mut gz: f32) {
+    let h = noise_mix(seed ^ hsum); let idx = (((h >> 2u32) % 3u32) * 4u32 + (h & 3u32)).to_u64()
+    let ux = GRAD3_X[idx]; let uy = GRAD3_Y[idx]; let uz = GRAD3_Z[idx]; let dot = ux * rx + uy * ry + uz * rz
+    val += t4 * dot; let gd = -8.0 * t3 * dot
+    gx = gx + ux * t4 + rx * gd; gy = gy + uy * t4 + ry * gd; gz = gz + uz * t4 + rz * gd
+}
+
+@inline(always) @overflow(wrap)
+priv fn noise_add_corner2(seed: u32, hsum: u32, rx: f32, ry: f32, mut val: f32, mut gx: f32, mut gy: f32) {
+    let t = 0.5 - (rx * rx + ry * ry)
+    if t > 0.0 { let t3 = t * t * t; simplex_acc2(seed, hsum, rx, ry, t3, t3 * t, mut val, mut gx, mut gy) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn noise_add_corner3(seed: u32, hsum: u32, rx: f32, ry: f32, rz: f32, mut val: f32, mut gx: f32, mut gy: f32, mut gz: f32) {
+    let t = 0.5 - (rx * rx + ry * ry + rz * rz)
+    if t > 0.0 { let t3 = t * t * t; simplex_acc3(seed, hsum, rx, ry, rz, t3, t3 * t, mut val, mut gx, mut gy, mut gz) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn noise_add_corner4(seed: u32, hsum: u32, rx: f32, ry: f32, rz: f32, rw: f32, mut val: f32, mut gx: f32, mut gy: f32, mut gz: f32, mut gw: f32) {
+    let t = 0.5 - (rx * rx + ry * ry + rz * rz + rw * rw)
+    if t > 0.0 {
+        let (ux, uy, uz, uw) = noise_grad4(noise_mix(seed ^ hsum))
+        let dot = ux * rx + uy * ry + uz * rz + uw * rw; let t3 = t * t * t; let t4 = t3 * t
+        val += t4 * dot; let gd = -8.0 * t3 * dot
+        gx = gx + ux * t4 + rx * gd; gy = gy + uy * t4 + ry * gd; gz = gz + uz * t4 + rz * gd; gw = gw + uw * t4 + rw * gd
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn simplex2_corners(px: f32, py: f32) -> ([u32; 3], [f32; 3], [f32; 3]) {
+    let g: f32 = 0.2113248654
+    let (x, y) = (noise_coord(px).to_f64(), noise_coord(py).to_f64())
+    let skew = (x + y + 0.0) * 0.3660254037844386
+    let (a, b) = (noise_skew_axis(x + skew), noise_skew_axis(y + skew))
+    let (origin, hi) = ((a.1 + b.1) * g, a.1 >= b.1)
+    let (s0, s1, s2) = (0.0 - origin, g - origin, 2.0 * g - origin)
+    let h0 = a.0.to_u32() * HX + b.0.to_u32() * HY
+    let (d1x, d1y): (f32, f32) = if hi { (1.0, 0.0) } else { (0.0, 1.0) }
+    ([h0, if hi { h0 + HX } else { h0 + HY }, h0 + (HX + HY)],
+     [a.1 + s0, a.1 - d1x + s1, a.1 - 1.0 + s2],
+     [b.1 + s0, b.1 - d1y + s1, b.1 - 1.0 + s2])
+}
+
+/// 2D simplex evaluation and analytic gradient with squared support radius 1/2 (ties go to the earlier axis).
+@inline @overflow(wrap)
+priv fn noise_simplex2(n: Noise, px: f32, py: f32) -> Sample {
+    let (hs, rxs, rys) = simplex2_corners(px, py)
+    let (val, gx, gy) = (0.0f32, 0.0f32, 0.0f32)
+    for k in 0u64..3u64 { noise_add_corner2(n.seed, hs[k], rxs[k], rys[k], mut val, mut gx, mut gy) }
+    Sample { value: val * 96.0, gradient: Point { x: gx * 96.0, y: gy * 96.0 } }
+}
+
+/// Evaluate two independent 2D simplex seeds at the same point, sharing skew and corner geometry.
+@inline(always) @overflow(wrap)
+priv fn noise_simplex2_pair(sa: u32, sb: u32, px: f32, py: f32) -> (Sample, Sample) {
+    let (hs, rxs, rys) = simplex2_corners(px, py)
+    let va: f32 = 0.0; let gxa: f32 = 0.0; let gya: f32 = 0.0
+    let vb: f32 = 0.0; let gxb: f32 = 0.0; let gyb: f32 = 0.0
+    for k in 0u64..3u64 {
+        let rx = rxs[k]; let ry = rys[k]; let t = 0.5 - (rx * rx + ry * ry)
+        if t > 0.0 {
+            let t3 = t * t * t; let t4 = t3 * t; let hk = hs[k]
+            simplex_acc2(sa, hk, rx, ry, t3, t4, mut va, mut gxa, mut gya)
+            simplex_acc2(sb, hk, rx, ry, t3, t4, mut vb, mut gxb, mut gyb)
+        }
+    }
+    (Sample { value: va * 96.0, gradient: Point { x: gxa * 96.0, y: gya * 96.0 } },
+     Sample { value: vb * 96.0, gradient: Point { x: gxb * 96.0, y: gyb * 96.0 } })
+}
+
+@inline(always) @overflow(wrap)
+priv fn simplex3_corners(px: f32, py: f32, pz: f32) -> ([u32; 4], [f32; 4], [f32; 4], [f32; 4]) {
+    let g: f32 = 0.1666666667
+    let (x, y, z) = (noise_coord(px).to_f64(), noise_coord(py).to_f64(), noise_coord(pz).to_f64())
+    let skew = (x + y + z + 0.0) * 0.3333333333333333
+    let (a, b, c) = (noise_skew_axis(x + skew), noise_skew_axis(y + skew), noise_skew_axis(z + skew))
+    let origin = (a.1 + b.1 + c.1) * g
+    let (ab, ac, bc): (i32, i32, i32) = (if a.1 >= b.1 { 1 } else { 0 }, if a.1 >= c.1 { 1 } else { 0 }, if b.1 >= c.1 { 1 } else { 0 })
+    let (i1x, i1y, i1z) = (ab & ac, (1 - ab) & bc, (1 - ac) & (1 - bc))
+    let (i2x, i2y, i2z) = (ab | ac, (1 - ab) | bc, (1 - ac) | (1 - bc))
+    let (s0, s1, s2, s3) = (0.0 - origin, g - origin, 2.0 * g - origin, 3.0 * g - origin)
+    let h0 = a.0.to_u32() * HX + b.0.to_u32() * HY + c.0.to_u32() * HZ
+    let h1 = h0 + (if i1x != 0 { HX } else { 0u32 }) + (if i1y != 0 { HY } else { 0u32 }) + (if i1z != 0 { HZ } else { 0u32 })
+    let h2 = h0 + (if i2x != 0 { HX } else { 0u32 }) + (if i2y != 0 { HY } else { 0u32 }) + (if i2z != 0 { HZ } else { 0u32 })
+    ([h0, h1, h2, h0 + (HX + HY + HZ)],
+     [a.1 + s0, a.1 - i1x.to_f32() + s1, a.1 - i2x.to_f32() + s2, a.1 - 1.0 + s3],
+     [b.1 + s0, b.1 - i1y.to_f32() + s1, b.1 - i2y.to_f32() + s2, b.1 - 1.0 + s3],
+     [c.1 + s0, c.1 - i1z.to_f32() + s1, c.1 - i2z.to_f32() + s2, c.1 - 1.0 + s3])
+}
+
+/// 3D simplex evaluation and analytic gradient with squared support radius 1/2 (ties go to the earlier axis).
+@inline @overflow(wrap)
+priv fn noise_simplex3(n: Noise, px: f32, py: f32, pz: f32) -> Sample {
+    let (hs, rxs, rys, rzs) = simplex3_corners(px, py, pz)
+    let (val, gx, gy, gz) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    for k in 0u64..4u64 { noise_add_corner3(n.seed, hs[k], rxs[k], rys[k], rzs[k], mut val, mut gx, mut gy, mut gz) }
+    Sample { value: val * 96.0, gradient: Point { x: gx * 96.0, y: gy * 96.0, z: gz * 96.0 } }
+}
+
+/// Evaluate three independent 3D simplex seeds at the same point, sharing skew and corner geometry.
+@inline(always) @overflow(wrap)
+priv fn noise_simplex3_triple(sa: u32, sb: u32, sc: u32, px: f32, py: f32, pz: f32) -> (Sample, Sample, Sample) {
+    let (hs, rxs, rys, rzs) = simplex3_corners(px, py, pz)
+    let va: f32 = 0.0; let gxa: f32 = 0.0; let gya: f32 = 0.0; let gza: f32 = 0.0
+    let vb: f32 = 0.0; let gxb: f32 = 0.0; let gyb: f32 = 0.0; let gzb: f32 = 0.0
+    let vc: f32 = 0.0; let gxc: f32 = 0.0; let gyc: f32 = 0.0; let gzc: f32 = 0.0
+    for k in 0u64..4u64 {
+        let rx = rxs[k]; let ry = rys[k]; let rz = rzs[k]; let t = 0.5 - (rx * rx + ry * ry + rz * rz)
+        if t > 0.0 {
+            let t3 = t * t * t; let t4 = t3 * t; let hk = hs[k]
+            simplex_acc3(sa, hk, rx, ry, rz, t3, t4, mut va, mut gxa, mut gya, mut gza)
+            simplex_acc3(sb, hk, rx, ry, rz, t3, t4, mut vb, mut gxb, mut gyb, mut gzb)
+            simplex_acc3(sc, hk, rx, ry, rz, t3, t4, mut vc, mut gxc, mut gyc, mut gzc)
+        }
+    }
+    (Sample { value: va * 96.0, gradient: Point { x: gxa * 96.0, y: gya * 96.0, z: gza * 96.0 } },
+     Sample { value: vb * 96.0, gradient: Point { x: gxb * 96.0, y: gyb * 96.0, z: gzb * 96.0 } },
+     Sample { value: vc * 96.0, gradient: Point { x: gxc * 96.0, y: gyc * 96.0, z: gzc * 96.0 } })
+}
+
+/// 4D simplex evaluation: at each rank add the next largest axis, ties going to the earlier axis.
+@inline @overflow(wrap)
+priv fn noise_simplex4(n: Noise, px: f32, py: f32, pz: f32, pw: f32) -> Sample {
+    let g: f32 = 0.1381966011
+    let x = noise_coord(px).to_f64(); let y = noise_coord(py).to_f64(); let z = noise_coord(pz).to_f64(); let w = noise_coord(pw).to_f64()
+    let skew = (x + y + z + w + 0.0) * 0.30901699437494745
+    let a = noise_skew_axis(x + skew); let b = noise_skew_axis(y + skew); let c = noise_skew_axis(z + skew); let d = noise_skew_axis(w + skew)
+    let origin = (a.1 + b.1 + c.1 + d.1) * g
+    let rx: u32 = (if a.1 < b.1 { 1u32 } else { 0u32 }) + (if a.1 < c.1 { 1u32 } else { 0u32 }) + (if a.1 < d.1 { 1u32 } else { 0u32 })
+    let ry: u32 = (if a.1 >= b.1 { 1u32 } else { 0u32 }) + (if b.1 < c.1 { 1u32 } else { 0u32 }) + (if b.1 < d.1 { 1u32 } else { 0u32 })
+    let rz: u32 = (if a.1 >= c.1 { 1u32 } else { 0u32 }) + (if b.1 >= c.1 { 1u32 } else { 0u32 }) + (if c.1 < d.1 { 1u32 } else { 0u32 })
+    let rw: u32 = (if a.1 >= d.1 { 1u32 } else { 0u32 }) + (if b.1 >= d.1 { 1u32 } else { 0u32 }) + (if c.1 >= d.1 { 1u32 } else { 0u32 })
+    let h0 = a.0.to_u32() * HX + b.0.to_u32() * HY + c.0.to_u32() * HZ + d.0.to_u32() * HW
+    let val: f32 = 0.0; let gx: f32 = 0.0; let gy: f32 = 0.0; let gz: f32 = 0.0; let gw: f32 = 0.0
+    let s0 = 0.0 - origin; let s4 = 4.0 * g - origin
+    noise_add_corner4(n.seed, h0, a.1 + s0, b.1 + s0, c.1 + s0, d.1 + s0, mut val, mut gx, mut gy, mut gz, mut gw)
+    for k in 1u32..4u32 {
+        let shift = k.to_f32() * g - origin
+        let hk = h0 + (if k > rx { HX } else { 0u32 }) + (if k > ry { HY } else { 0u32 }) + (if k > rz { HZ } else { 0u32 }) + (if k > rw { HW } else { 0u32 })
+        noise_add_corner4(n.seed, hk, a.1 - (if k > rx { 1.0 } else { 0.0 }) + shift, b.1 - (if k > ry { 1.0 } else { 0.0 }) + shift,
+            c.1 - (if k > rz { 1.0 } else { 0.0 }) + shift, d.1 - (if k > rw { 1.0 } else { 0.0 }) + shift, mut val, mut gx, mut gy, mut gz, mut gw)
+    }
+    noise_add_corner4(n.seed, h0 + (HX + HY + HZ + HW), a.1 - 1.0 + s4, b.1 - 1.0 + s4, c.1 - 1.0 + s4, d.1 - 1.0 + s4, mut val, mut gx, mut gy, mut gz, mut gw)
+    Sample { value: val * 96.0, gradient: Point { x: gx * 96.0, y: gy * 96.0, z: gz * 96.0, w: gw * 96.0 } }
+}
+
+@inline @overflow(wrap)
+pub fn Noise.simplex2(n: Noise, x: f32, y: f32) -> Sample { noise_simplex2(n, x, y) }
+
+@inline @overflow(wrap)
+pub fn Noise.simplex3(n: Noise, x: f32, y: f32, z: f32) -> Sample { noise_simplex3(n, x, y, z) }
+
+@overflow(wrap)
+pub fn Noise.simplex4(n: Noise, x: f32, y: f32, z: f32, w: f32) -> Sample { noise_simplex4(n, x, y, z, w) }

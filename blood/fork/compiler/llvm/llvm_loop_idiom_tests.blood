@@ -1,0 +1,1430 @@
+/// Tests for guarded byte-copy loops (P1), guarded little-endian byte-accumulate read loops (P2),
+/// and unit-step wrapping increments in `unroll_trips` / `unroll_full_headers` (P3).
+namespace compiler;
+
+priv fn li_test_types() -> Vec<BirTypeNode> {
+    [
+        BirTypeNode.Unit,                               // 0
+        ty_scalar(BirScalar.U64),                       // 1
+        BirTypeNode.Bool,                               // 2
+        ty_scalar(BirScalar.U8),                        // 3
+        ty_scalar(BirScalar.U16),                       // 4
+        ty_scalar(BirScalar.U32),                       // 5
+        ty_scalar(BirScalar.I64),                       // 6
+        BirTypeNode.Array { elem: 3, len: 64 },         // 7: [u8; 64]
+        ty_slice(3),                                    // 8: [u8]
+        ty_buf(3),                                      // 9: buf<u8>
+        BirTypeNode.View { elem: 8 },                   // 10: view [u8]
+        ty_slice(4),                                    // 11: [u16]
+        BirTypeNode.Array { elem: 4, len: 64 },         // 12: [u16; 64]
+        ty_scalar(BirScalar.F64),                       // 13: f64
+        .Mut(8),                                        // 14: mut [u8]
+        ty_slice(13),                                   // 15: [f64]
+        ty_slice(2),                                    // 16: [bool]
+        ty_buf(4),                                      // 17: buf<u16>
+        .Tuple([1, 3]),                                 // 18: (u64, u8)
+        ty_slice(18),                                   // 19: [(u64, u8)]
+        .Array { elem: 18, len: 8 },                    // 20: [(u64, u8); 8]
+        ty_buf(18),                                     // 21: buf<(u64, u8)>
+        ty_slice(6),                                    // 22: [i64]
+    ]
+}
+
+priv fn li_test_reg(mut regs: Vec<u32>, ty: u32) -> u32 {
+    let id = regs.len().to_u32()
+    regs.push(ty)
+    id
+}
+
+priv fn li_test_whole(slot: u32) -> BirPlace {
+    BirPlace { root: slot, projections: [] }
+}
+
+priv fn li_test_idx(slot: u32, index: u32, elem_ty: u32) -> BirPlace {
+    BirPlace { root: slot, projections: [BirProj.Index { index, elem_ty, bounds: Bounds.Checked }] }
+}
+
+priv fn li_test_view_idx(slot: u32, slice_ty: u32, index: u32, elem_ty: u32) -> BirPlace {
+    BirPlace { root: slot, projections: [BirProj.Deref { elem_ty: slice_ty, mutable: false }, BirProj.Index { index, elem_ty, bounds: Bounds.Checked }] }
+}
+
+priv fn li_test_c(dst: u32, scalar: BirScalar, bits: u64) -> BirOp {
+    BirOp.Const { dst, value: BirLiteral.Scalar { scalar, bits } }
+}
+
+priv fn li_test_ld(dst: u32, place: BirPlace) -> BirOp {
+    BirOp.LoadPlace { dst, place: place.clone() }
+}
+
+priv fn li_test_st(place: BirPlace, src: u32) -> BirOp {
+    BirOp.StorePlace { place: place.clone(), src }
+}
+
+priv fn li_test_attach_own(mut f: BirFunction, replace_stores: bool) {
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let no_io = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+    let b_own: Vec<BlockOwnership> = Vec.with_capacity(f.blocks.len())
+    for bi: u64 in 0u64..f.blocks.len() {
+        let ni = f.blocks[bi].insts.len()
+        for ii: u64 in 0u64..ni {
+            match f.blocks[bi].insts[ii].op {
+                BirOp.LoadPlace { dst, place } => {
+                    f.blocks[bi].insts[ii].ownership = Option.Some(OwnershipOp.Copy { dst, access: BirMem.Root { at: place.clone() } })
+                }
+                BirOp.StorePlace { place, src } if replace_stores => {
+                    f.blocks[bi].insts[ii].ownership = Option.Some(OwnershipOp.Replace { access: BirMem.Root { at: place.clone() }, src: BirValueUse.Consume { reg: src } })
+                }
+                _ => ()
+            }
+        }
+        b_own.push(BlockOwnership { dead_on_entry: [], entry: Vec.filled(f.slots.len(), SlotState.Init), insts: Vec.filled(ni, no_io.clone()) })
+    }
+    f.counted = Option.Some(FnOwnership { regs: Vec.filled(f.reg_types.len(), no_rc), slots: Vec.filled(f.slots.len(), no_rc), blocks: b_own })
+}
+
+priv fn li_test_mk_fn(params: Vec<BirParam>, slots: Vec<BirSlot>, ret: u32, reg_types: Vec<u32>, blocks: Vec<BirBlock>, replace_stores: bool) -> BirFunction {
+    let f = BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: params.clone(), return_type: ret, slots: slots.clone(), reg_types: reg_types.clone(), blocks: blocks.clone(),
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        export_name: Option<str>.None,
+    }
+    li_test_attach_own(mut f, replace_stores)
+    f
+}
+
+priv fn li_test_wire(id: u64, target: str, unchecked: bool, f: BirFunction) -> BirWire {
+    let m = empty_module()
+    m.types = li_test_types()
+    m.refs = [tcallee(id)]
+    m.functions.push(BirFunctionEntry { def: 0, function: f.clone() })
+    BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: unchecked, module: m, library: Option<AbiPlan>.None }
+}
+
+priv fn li_test_emit(id: u64, target: str, steps: StepCount, unchecked: bool, located: bool, ns_params: u64, f: BirFunction) -> str fails { Malformed, BodyGap } {
+    let u = fixture_unit_input(li_test_wire(id, target, unchecked, f), 0, steps, located)?
+    u.never_static_params = ns_params
+    emit_fn_unit(u)?
+}
+
+priv fn plan_idiom_module(m: BirModule, target: LlvmTarget, never_static: Vec<u32>, f: BirFunction) -> Vec<LoopIdiom> fails { BodyGap } {
+    let memo = emit_memo_for(m, target)
+    let abi = for_function(m, mut memo.abi, f)
+    let own = match f.counted.clone() { .Some(v) => v, .None => fail BodyGap { reason: "missing ownership" } }
+    let c = FnCtx { f: f.clone(), target, abi, ownership: own, strings: static_strings(), never_static: never_static.clone() }
+    let ops = body_ops(f)
+    let blocks = function_debug_blocks(f)
+    let homes = home_function(m, mut memo, c, ops)
+    let fe = plain_frame()
+    let scratch: str = ""
+    let slots = fn_allocas(mut scratch, fe, m, mut memo, f, c.abi, ops, homes)?
+    let frame = ValueFrame { slots, regs: [], next: 0 }
+    plan_loop_idioms(c, m, ops, blocks, frame, homes.slots, homes.lifetimes, .Off, .Checked)
+}
+
+priv fn li_test_plan(target: LlvmTarget, never_static: Vec<u32>, f: BirFunction) -> Vec<LoopIdiom> fails { BodyGap } {
+    let m = empty_module()
+    m.types = li_test_types()
+    plan_idiom_module(m, target, never_static, f)?
+}
+
+@derive(Copy)
+priv struct CopyCase {
+    priv dst_ty: u32
+    priv src_ty: u32
+    priv use_view: bool
+    priv use_buf_set: bool
+    priv zero_off: bool
+    priv const_take: Option<u64>
+    priv step: u64
+    priv add_op: BirBinOp
+    priv step_op: BirBinOp
+    priv replace_stores: bool
+    priv via_latch: bool
+    priv escape_hdr: bool
+    priv inc_before_use: bool
+    priv elem_ty: u32
+    priv emit_unit: bool
+    priv inout_d0: bool
+}
+
+priv fn li_test_copy_default() -> CopyCase {
+    CopyCase {
+        dst_ty: 7, src_ty: 8, use_view: false, use_buf_set: false, zero_off: false,
+        const_take: Option<u64>.None, step: 1u64, add_op: BirBinOp.IntAddChecked,
+        step_op: BirBinOp.IntAddChecked, replace_stores: false, via_latch: false,
+        escape_hdr: false, inc_before_use: false, elem_ty: 3,
+        emit_unit: false, inout_d0: false,
+    }
+}
+
+priv fn li_test_copy_fn(cfg: CopyCase) -> BirFunction {
+    let params: Vec<BirParam> = [
+        BirParam { name: "dst", slot: 0, ty: cfg.dst_ty, convention: ParamConvention.Inout },
+        BirParam { name: "src", slot: 1, ty: cfg.src_ty, convention: ParamConvention.Read },
+        BirParam { name: "d0", slot: 2, ty: 1, convention: if cfg.inout_d0 { ParamConvention.Inout } else { ParamConvention.Read } },
+        BirParam { name: "s0", slot: 3, ty: 1, convention: ParamConvention.Read },
+        BirParam { name: "take", slot: 4, ty: 1, convention: ParamConvention.Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "dst", ty: cfg.dst_ty, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "src", ty: cfg.src_ty, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 2, name: "d0", ty: 1, kind: if cfg.inout_d0 { BirSlotKind.ParamInout } else { BirSlotKind.ParamValue } },
+        BirSlot { id: 3, name: "s0", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 4, name: "take", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 5, name: "j", ty: 1, kind: BirSlotKind.Local },
+    ]
+    if cfg.via_latch { slots.push(BirSlot { id: 6, name: "via", ty: 1, kind: BirSlotKind.Temp }) }
+    let rt: Vec<u32> = Vec.new()
+    let r_z = li_test_reg(mut rt, 1)
+    let r_jh = li_test_reg(mut rt, 1)
+    let r_tk = li_test_reg(mut rt, 1)
+    let r_cond = li_test_reg(mut rt, 2)
+    let r_js = li_test_reg(mut rt, 1)
+    let r_s0 = li_test_reg(mut rt, 1)
+    let r_si = li_test_reg(mut rt, 1)
+    let r_b = li_test_reg(mut rt, cfg.elem_ty)
+    let r_jd = li_test_reg(mut rt, 1)
+    let r_d0 = li_test_reg(mut rt, 1)
+    let r_di = li_test_reg(mut rt, 1)
+    let r_ji = li_test_reg(mut rt, 1)
+    let r_one = li_test_reg(mut rt, 1)
+    let r_jn = li_test_reg(mut rt, 1)
+    let r_via = li_test_reg(mut rt, 1)
+    let r_ret = li_test_reg(mut rt, 1)
+    let r_u1 = li_test_reg(mut rt, 0)
+    let r_u2 = li_test_reg(mut rt, 0)
+
+    let b0: Vec<BirOp> = [li_test_c(r_z, BirScalar.U64, 0), li_test_st(li_test_whole(5), r_z)]
+    let tk_op = match cfg.const_take { .Some(v) => li_test_c(r_tk, BirScalar.U64, v), .None => li_test_ld(r_tk, li_test_whole(4)) }
+    let b1: Vec<BirOp> = [li_test_ld(r_jh, li_test_whole(5)), tk_op, BirOp.Binary { dst: r_cond, operand_ty: 1, op: BirBinOp.Lt, lhs: r_jh, rhs: r_tk }]
+    let b2: Vec<BirOp> = Vec.new()
+    if cfg.inc_before_use {
+        b2.push(li_test_ld(r_ji, li_test_whole(5)))
+        b2.push(li_test_c(r_one, BirScalar.U64, cfg.step))
+        b2.push(BirOp.Binary { dst: r_jn, operand_ty: 1, op: cfg.step_op, lhs: r_ji, rhs: r_one })
+        b2.push(li_test_st(li_test_whole(5), r_jn))
+    }
+    if cfg.via_latch {
+        b2.push(li_test_ld(r_ji, li_test_whole(5)))
+        b2.push(li_test_c(r_one, BirScalar.U64, cfg.step))
+        b2.push(BirOp.Binary { dst: r_jn, operand_ty: 1, op: cfg.step_op, lhs: r_ji, rhs: r_one })
+        b2.push(li_test_st(li_test_whole(6), r_jn))
+    }
+    b2.push(li_test_ld(r_js, li_test_whole(5)))
+    let s_idx = if cfg.zero_off { r_js } else {
+        b2.push(li_test_ld(r_s0, li_test_whole(3)))
+        b2.push(BirOp.Binary { dst: r_si, operand_ty: 1, op: cfg.add_op, lhs: r_s0, rhs: r_js })
+        r_si
+    }
+    let s_place = if cfg.use_view { li_test_view_idx(1, 8, s_idx, cfg.elem_ty) } else { li_test_idx(1, s_idx, cfg.elem_ty) }
+    b2.push(li_test_ld(r_b, s_place))
+    b2.push(li_test_ld(r_jd, li_test_whole(5)))
+    let d_idx = if cfg.zero_off { r_jd } else {
+        b2.push(li_test_ld(r_d0, li_test_whole(2)))
+        b2.push(BirOp.Binary { dst: r_di, operand_ty: 1, op: cfg.add_op, lhs: r_d0, rhs: r_jd })
+        r_di
+    }
+    if cfg.use_buf_set {
+        b2.push(BirOp.BufSet { place: li_test_whole(0), index: d_idx, elem: r_b, bounds: Bounds.Checked, taken: false })
+    } else {
+        b2.push(li_test_st(li_test_idx(0, d_idx, cfg.elem_ty), r_b))
+    }
+    if cfg.emit_unit { b2.push(BirOp.Const { dst: r_u1, value: BirLiteral.Unit }) }
+    if !cfg.inc_before_use && !cfg.via_latch {
+        b2.push(li_test_ld(r_ji, li_test_whole(5)))
+        b2.push(li_test_c(r_one, BirScalar.U64, cfg.step))
+        b2.push(BirOp.Binary { dst: r_jn, operand_ty: 1, op: cfg.step_op, lhs: r_ji, rhs: r_one })
+        b2.push(li_test_st(li_test_whole(5), r_jn))
+        if cfg.emit_unit { b2.push(BirOp.Const { dst: r_u2, value: BirLiteral.Unit }) }
+    }
+    let b3: Vec<BirOp> = if cfg.escape_hdr { [] } else { [li_test_ld(r_ret, li_test_whole(5))] }
+    let ret_r = if cfg.escape_hdr { r_jh } else { r_ret }
+    let blks: Vec<BirBlock> = [
+        BirBlock { id: 0, label: "entry", insts: insts_of(b0), term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 1, label: "head", insts: insts_of(b1), term: BirTerminator.Branch { cond: r_cond, then_bb: 2, else_bb: 3, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 2, label: "body", insts: insts_of(b2), term: BirTerminator.Jump { target: if cfg.via_latch { 4 } else { 1 } }, loop_origin: Option.None },
+        BirBlock { id: 3, label: "exit", insts: insts_of(b3), term: BirTerminator.Return { value: ret_r, origin: Option.None }, loop_origin: Option.None },
+    ]
+    if cfg.via_latch {
+        let b4: Vec<BirOp> = [li_test_ld(r_via, li_test_whole(6)), li_test_st(li_test_whole(5), r_via)]
+        blks.push(BirBlock { id: 4, label: "latch", insts: insts_of(b4), term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None })
+    }
+    li_test_mk_fn(params, slots, 1, rt, blks, cfg.replace_stores)
+}
+
+@derive(Copy)
+priv enum ShiftForm { Mul8, Shl3, Mul4, MaskAfter, MaskBefore, WrongMask }
+
+@derive(Copy)
+priv struct ReadCase {
+    priv src_ty: u32
+    priv acc_ty: u32
+    priv acc_sc: BirScalar
+    priv width: u64
+    priv init_i: u64
+    priv zero_base: bool
+    priv parked_bound: bool
+    priv shift_form: ShiftForm
+    priv shl_op: BirBinOp
+    priv step_op: BirBinOp
+    priv sign_ext: bool
+    priv extra_acc_read: bool
+    priv extra_add: bool
+    priv elem_ty: u32
+    priv emit_unit: bool
+}
+
+priv fn li_test_read_default() -> ReadCase {
+    ReadCase {
+        src_ty: 8, acc_ty: 1, acc_sc: BirScalar.U64, width: 8u64, init_i: 0u64,
+        zero_base: false, parked_bound: false, shift_form: ShiftForm.Mul8,
+        shl_op: BirBinOp.ShlChecked, step_op: BirBinOp.IntAddChecked,
+        sign_ext: false, extra_acc_read: false, extra_add: false, elem_ty: 3,
+        emit_unit: false,
+    }
+}
+
+priv fn li_test_read_fn(cfg: ReadCase) -> BirFunction {
+    let bw = bit_width(cfg.acc_sc)
+    let params: Vec<BirParam> = [
+        BirParam { name: "src", slot: 0, ty: cfg.src_ty, convention: ParamConvention.Read },
+        BirParam { name: "base", slot: 1, ty: 1, convention: ParamConvention.Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "src", ty: cfg.src_ty, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 1, name: "base", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 2, name: "i", ty: 1, kind: BirSlotKind.Local },
+        BirSlot { id: 3, name: "v", ty: cfg.acc_ty, kind: BirSlotKind.Local },
+    ]
+    if cfg.parked_bound { slots.push(BirSlot { id: 4, name: "lim", ty: 1, kind: BirSlotKind.Local }) }
+    let rt: Vec<u32> = Vec.new()
+    let r_i0 = li_test_reg(mut rt, 1)
+    let r_v0 = li_test_reg(mut rt, cfg.acc_ty)
+    let r_p0 = li_test_reg(mut rt, 1)
+    let r_ih = li_test_reg(mut rt, 1)
+    let r_w = li_test_reg(mut rt, 1)
+    let r_cond = li_test_reg(mut rt, 2)
+    let r_ib = li_test_reg(mut rt, 1)
+    let r_base = li_test_reg(mut rt, 1)
+    let r_idx = li_test_reg(mut rt, 1)
+    let r_byte = li_test_reg(mut rt, cfg.elem_ty)
+    let r_ext = li_test_reg(mut rt, cfg.acc_ty)
+    let r_is = li_test_reg(mut rt, 1)
+    let r_k = li_test_reg(mut rt, 1)
+    let r_amt64 = li_test_reg(mut rt, 1)
+    let r_m64c = li_test_reg(mut rt, 1)
+    let r_m64 = li_test_reg(mut rt, 1)
+    let r_tr = li_test_reg(mut rt, cfg.acc_ty)
+    let r_mc = li_test_reg(mut rt, cfg.acc_ty)
+    let r_ma = li_test_reg(mut rt, cfg.acc_ty)
+    let r_sh = li_test_reg(mut rt, cfg.acc_ty)
+    let r_vo = li_test_reg(mut rt, cfg.acc_ty)
+    let r_vn = li_test_reg(mut rt, cfg.acc_ty)
+    let r_vx = li_test_reg(mut rt, cfg.acc_ty)
+    let r_ex = li_test_reg(mut rt, 1)
+    let r_ii = li_test_reg(mut rt, 1)
+    let r_one = li_test_reg(mut rt, 1)
+    let r_in = li_test_reg(mut rt, 1)
+    let r_ret = li_test_reg(mut rt, cfg.acc_ty)
+    let r_u1 = li_test_reg(mut rt, 0)
+    let r_u2 = li_test_reg(mut rt, 0)
+
+    let b0: Vec<BirOp> = [
+        li_test_c(r_i0, BirScalar.U64, cfg.init_i),
+        li_test_st(li_test_whole(2), r_i0),
+        li_test_c(r_v0, cfg.acc_sc, 0),
+        li_test_st(li_test_whole(3), r_v0),
+    ]
+    if cfg.parked_bound {
+        b0.push(li_test_c(r_p0, BirScalar.U64, cfg.width))
+        b0.push(li_test_st(li_test_whole(4), r_p0))
+    }
+    let w_op = if cfg.parked_bound { li_test_ld(r_w, li_test_whole(4)) } else { li_test_c(r_w, BirScalar.U64, cfg.width) }
+    let b1: Vec<BirOp> = [li_test_ld(r_ih, li_test_whole(2)), w_op, BirOp.Binary { dst: r_cond, operand_ty: 1, op: BirBinOp.Lt, lhs: r_ih, rhs: r_w }]
+    let b2: Vec<BirOp> = [li_test_ld(r_ib, li_test_whole(2))]
+    let rd_idx = if cfg.zero_base { r_ib } else {
+        b2.push(li_test_ld(r_base, li_test_whole(1)))
+        b2.push(BirOp.Binary { dst: r_idx, operand_ty: 1, op: cfg.step_op, lhs: r_base, rhs: r_ib })
+        r_idx
+    }
+    b2.push(li_test_ld(r_byte, li_test_idx(0, rd_idx, cfg.elem_ty)))
+    let ckind = if cfg.sign_ext { BirCastKind.IntExtendSigned } else { BirCastKind.IntExtendUnsigned }
+    b2.push(BirOp.Cast { dst: r_ext, src_ty: cfg.elem_ty, dst_ty: cfg.acc_ty, kind: ckind, src: r_byte })
+    b2.push(li_test_ld(r_is, li_test_whole(2)))
+    let sh_amt64 = match cfg.shift_form {
+        ShiftForm.Shl3 => {
+            b2.push(li_test_c(r_k, BirScalar.U64, 3))
+            b2.push(BirOp.Binary { dst: r_amt64, operand_ty: 1, op: cfg.shl_op, lhs: r_is, rhs: r_k })
+            r_amt64
+        }
+        ShiftForm.Mul4 => {
+            b2.push(li_test_c(r_k, BirScalar.U64, 4))
+            b2.push(BirOp.Binary { dst: r_amt64, operand_ty: 1, op: BirBinOp.IntMulWrap, lhs: r_k, rhs: r_is })
+            r_amt64
+        }
+        ShiftForm.MaskBefore => {
+            b2.push(li_test_c(r_k, BirScalar.U64, 8))
+            b2.push(BirOp.Binary { dst: r_amt64, operand_ty: 1, op: BirBinOp.IntMulWrap, lhs: r_k, rhs: r_is })
+            b2.push(li_test_c(r_m64c, BirScalar.U64, bw - 1u64))
+            b2.push(BirOp.Binary { dst: r_m64, operand_ty: 1, op: BirBinOp.BitAnd, lhs: r_amt64, rhs: r_m64c })
+            r_m64
+        }
+        _ => {
+            b2.push(li_test_c(r_k, BirScalar.U64, 8))
+            b2.push(BirOp.Binary { dst: r_amt64, operand_ty: 1, op: BirBinOp.IntMulWrap, lhs: r_k, rhs: r_is })
+            r_amt64
+        }
+    }
+    let sh_amt = if bw < 64u64 {
+        b2.push(BirOp.Cast { dst: r_tr, src_ty: 1, dst_ty: cfg.acc_ty, kind: BirCastKind.IntTrunc, src: sh_amt64 })
+        r_tr
+    } else { sh_amt64 }
+    let sh_final = match cfg.shift_form {
+        ShiftForm.MaskAfter => {
+            b2.push(li_test_c(r_mc, cfg.acc_sc, bw - 1u64))
+            b2.push(BirOp.Binary { dst: r_ma, operand_ty: cfg.acc_ty, op: BirBinOp.BitAnd, lhs: sh_amt, rhs: r_mc })
+            r_ma
+        }
+        ShiftForm.WrongMask => {
+            b2.push(li_test_c(r_mc, cfg.acc_sc, 7u64))
+            b2.push(BirOp.Binary { dst: r_ma, operand_ty: cfg.acc_ty, op: BirBinOp.BitAnd, lhs: sh_amt, rhs: r_mc })
+            r_ma
+        }
+        _ => sh_amt
+    }
+    b2.push(BirOp.Binary { dst: r_sh, operand_ty: cfg.acc_ty, op: cfg.shl_op, lhs: r_ext, rhs: sh_final })
+    b2.push(li_test_ld(r_vo, li_test_whole(3)))
+    if cfg.extra_acc_read { b2.push(li_test_ld(r_vx, li_test_whole(3))) }
+    if cfg.extra_add { b2.push(BirOp.Binary { dst: r_ex, operand_ty: 1, op: BirBinOp.IntAddChecked, lhs: r_ib, rhs: r_ib }) }
+    b2.push(BirOp.Binary { dst: r_vn, operand_ty: cfg.acc_ty, op: BirBinOp.BitOr, lhs: r_vo, rhs: r_sh })
+    b2.push(li_test_st(li_test_whole(3), r_vn))
+    if cfg.emit_unit { b2.push(BirOp.Const { dst: r_u1, value: BirLiteral.Unit }) }
+    b2.push(li_test_ld(r_ii, li_test_whole(2)))
+    b2.push(li_test_c(r_one, BirScalar.U64, 1))
+    b2.push(BirOp.Binary { dst: r_in, operand_ty: 1, op: cfg.step_op, lhs: r_ii, rhs: r_one })
+    b2.push(li_test_st(li_test_whole(2), r_in))
+    if cfg.emit_unit { b2.push(BirOp.Const { dst: r_u2, value: BirLiteral.Unit }) }
+    let b3: Vec<BirOp> = [li_test_ld(r_ret, li_test_whole(3))]
+    li_test_mk_fn(params, slots, cfg.acc_ty, rt, [
+        BirBlock { id: 0, label: "entry", insts: insts_of(b0), term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 1, label: "head", insts: insts_of(b1), term: BirTerminator.Branch { cond: r_cond, then_bb: 2, else_bb: 3, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 2, label: "body", insts: insts_of(b2), term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 3, label: "exit", insts: insts_of(b3), term: BirTerminator.Return { value: r_ret, origin: Option.None }, loop_origin: Option.None },
+    ], false)
+}
+
+priv fn li_test_p3_step(op: BirBinOp, sc: BirScalar, step: u64, bound: u64) -> ChunkLoop {
+    let b = deposit_pass()
+    for x in [li_test_c(7, sc, step), BirOp.Binary { dst: 8, operand_ty: 1, op, lhs: 4, rhs: 7 }, li_test_st(li_test_whole(0), 8)] { b.push(x.clone()) }
+    let c = chunk_fn(li_test_c(1, sc, bound), bound.to_u32(), b)
+    c.m.types[1] = BirTypeNode.Scalar { scalar: sc }
+    c
+}
+
+test "P3: unroll_trips accepts unit-step IntAddWrap and IntAddNoWrap only on strict unsigned loops" {
+    let blocks = chunk_blocks()
+    let latches: Vec<u32> = [2]
+    let body = loop_body(blocks, 1u32, latches)
+
+    let wrap1 = li_test_p3_step(BirBinOp.IntAddWrap, BirScalar.U64, 1, 8)
+    assert unroll_trips(wrap1.f, wrap1.m, wrap1.ops, block_starts(wrap1.f), body, 1u32, latches) is Option.Some(8)
+    assert unroll_full_headers(wrap1.f, wrap1.m, wrap1.ops, blocks).contains(1u32)
+
+    let wrap1_u32 = li_test_p3_step(BirBinOp.IntAddWrap, BirScalar.U32, 1, 4)
+    assert unroll_trips(wrap1_u32.f, wrap1_u32.m, wrap1_u32.ops, block_starts(wrap1_u32.f), body, 1u32, latches) is Option.Some(4)
+    assert unroll_full_headers(wrap1_u32.f, wrap1_u32.m, wrap1_u32.ops, blocks).contains(1u32)
+
+    let nw1 = li_test_p3_step(BirBinOp.IntAddNoWrap, BirScalar.U64, 1, 8)
+    assert unroll_trips(nw1.f, nw1.m, nw1.ops, block_starts(nw1.f), body, 1u32, latches) is Option.Some(8)
+
+    let chk2 = li_test_p3_step(BirBinOp.IntAddChecked, BirScalar.U64, 2, 8)
+    assert unroll_trips(chk2.f, chk2.m, chk2.ops, block_starts(chk2.f), body, 1u32, latches) is Option.Some(8)
+
+    // Stride > 1 and stride 0 with IntAddWrap are rejected.
+    let wrap2 = li_test_p3_step(BirBinOp.IntAddWrap, BirScalar.U64, 2, 8)
+    assert unroll_trips(wrap2.f, wrap2.m, wrap2.ops, block_starts(wrap2.f), body, 1u32, latches) is Option.None
+    assert !unroll_full_headers(wrap2.f, wrap2.m, wrap2.ops, blocks).contains(1u32)
+
+    let wrap0 = li_test_p3_step(BirBinOp.IntAddWrap, BirScalar.U64, 0, 8)
+    assert unroll_trips(wrap0.f, wrap0.m, wrap0.ops, block_starts(wrap0.f), body, 1u32, latches) is Option.None
+
+    // Signed IntAddWrap and non-strict `<=` are rejected.
+    let swrap = li_test_p3_step(BirBinOp.IntAddWrap, BirScalar.I64, 1, 8)
+    assert unroll_trips(swrap.f, swrap.m, swrap.ops, block_starts(swrap.f), body, 1u32, latches) is Option.None
+
+    let le_c = li_test_p3_step(BirBinOp.IntAddWrap, BirScalar.U64, 1, 8)
+    le_c.ops[2] = BirOp.Binary { dst: 2, operand_ty: 1, op: BirBinOp.Le, lhs: 0, rhs: 1 }
+    assert unroll_trips(le_c.f, le_c.m, le_c.ops, block_starts(le_c.f), body, 1u32, latches) is Option.None
+
+    // Two unit-wrap writes in the same latch and self-latching headers are rejected.
+    let dbl_b = deposit_pass()
+    for x in [li_test_c(7, BirScalar.U64, 1), BirOp.Binary { dst: 8, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 4, rhs: 7 }, li_test_st(li_test_whole(0), 8), li_test_st(li_test_whole(0), 8)] { dbl_b.push(x.clone()) }
+    let dbl = chunk_fn(const_u64(1, 8), 8, dbl_b)
+    assert unroll_trips(dbl.f, dbl.m, dbl.ops, block_starts(dbl.f), body, 1u32, latches) is Option.None
+    assert unroll_trips(wrap1.f, wrap1.m, wrap1.ops, block_starts(wrap1.f), body, 1u32, [1u32]) is Option.None
+}
+
+test "P1: guarded byte copy loop emits memcpy pre-check on disjoint roots and clang accepts it" {
+    let host = ir_judge_host_target()
+    let ir_dyn = li_test_emit(0xE101u64, host, StepCount.Off, false, false, 0u64, li_test_copy_fn(li_test_copy_default()))?
+    assert ir_dyn.contains("loop_pre_1:\n")
+    assert ir_dyn.contains("  br label %loop_pre_1\n")
+    assert ir_dyn.contains("icmp eq i64 %li_j0_")
+    assert ir_dyn.contains("icmp ule i64 %li_d0_")
+    assert ir_dyn.contains("sub i64 ")
+    assert ir_dyn.contains("label %bb_1, !prof !1") && ir_dyn.contains(COLD_PROF_ELSE_ROW)
+    assert ir_dyn.contains("icmp ugt i64 %li_tk_")
+    assert ir_dyn.contains("call void @llvm.memcpy.p0.p0.i64(ptr align 1 ")
+    assert ir_dyn.contains("declare void @llvm.memcpy.p0.p0.i64(")
+    assert ir_dyn.contains("label %bb_1, !prof")
+    assert ir_dyn.contains("  br label %bb_1\n")
+    assert ir_dyn.contains("  br label %bb_3\n")
+
+    // View slice with zero offsets, IntAddNoWrap, and Replace ownership on StorePlace.
+    let cfg_v = li_test_copy_default()
+    cfg_v.src_ty = 10; cfg_v.use_view = true; cfg_v.zero_off = true
+    cfg_v.step_op = BirBinOp.IntAddNoWrap; cfg_v.replace_stores = true
+    let ir_v = li_test_emit(0xE102u64, host, StepCount.Off, false, false, 0u64, li_test_copy_fn(cfg_v))?
+    assert ir_v.contains("loop_pre_1:\n") && ir_v.contains("call void @llvm.memcpy.p0.p0.i64(ptr align 1 ")
+
+    // `never_static` Buf destination written via `BufSet` with wrapping add/step.
+    let cfg_b = li_test_copy_default()
+    cfg_b.dst_ty = 9; cfg_b.use_buf_set = true; cfg_b.add_op = BirBinOp.IntAddWrap; cfg_b.step_op = BirBinOp.IntAddWrap
+    let ir_b = li_test_emit(0xE103u64, host, StepCount.Off, false, false, 1u64, li_test_copy_fn(cfg_b))?
+    assert ir_b.contains("loop_pre_1:\n") && ir_b.contains("call void @llvm.memcpy.p0.p0.i64(ptr align 1 ")
+
+    // Separate `via` latch (`for` shape), constant positive `take`, array-to-array, with debug info.
+    let cfg_f = li_test_copy_default()
+    cfg_f.src_ty = 7; cfg_f.via_latch = true; cfg_f.const_take = Option<u64>.Some(16u64)
+    let ir_f = li_test_emit(0xE104u64, host, StepCount.Off, false, true, 0u64, li_test_copy_fn(cfg_f))?
+    assert ir_f.contains("loop_pre_1:\n") && ir_f.contains("call void @llvm.memcpy.p0.p0.i64(ptr align 1 ") && !ir_f.contains("%li_nz_")
+
+    // 32-bit wasm target guards lengths against 4 GiB and uses plain Clang-16+-compatible `getelementptr`.
+    let ir_w = li_test_emit(0xE105u64, "wasm32-unknown-unknown", StepCount.Off, false, false, 0u64, li_test_copy_fn(li_test_copy_default()))?
+    assert ir_w.contains("loop_pre_1:\n") && ir_w.contains("4294967295") && ir_w.contains("getelementptr i8") && !ir_w.contains("getelementptr nuw")
+
+    // Real lowered BIR emits trailing `BirLiteral.Unit` constants after stores, and `mut d0: u64`
+    // lowers to an `ExclusiveMut` `ParamInout` scalar slot.
+    let cfg_iu = li_test_copy_default(); cfg_iu.emit_unit = true; cfg_iu.inout_d0 = true
+    let ir_iu = li_test_emit(0xE106u64, host, StepCount.Off, false, false, 0u64, li_test_copy_fn(cfg_iu))?
+    assert ir_iu.contains("loop_pre_1:\n") && ir_iu.contains("call void @llvm.memcpy.p0.p0.i64(ptr align 1 ")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        ir_judge(cc, "li_p1_dyn", ir_dyn)?
+        ir_judge(cc, "li_p1_view", ir_v)?
+        ir_judge(cc, "li_p1_buf", ir_b)?
+        ir_judge(cc, "li_p1_for_dbg", ir_f)?
+        ir_judge(cc, "li_p1_inout_unit", ir_iu)?
+    }
+}
+
+test "P1: overlapping, non-never_static, aliasing, step>1, stepped, unchecked, and escaped copies stay scalar" {
+    let host = ir_judge_host_target()
+
+    // Overlapping same-root copy: `buf[d0 + j] = buf[s0 + j]`.
+    let overlap = li_test_copy_fn(li_test_copy_default())
+    overlap.params[0].ty = 7; overlap.slots[0].ty = 7
+    let ob2 = overlap.blocks[2].insts.clone()
+    for i: u64 in 0u64..ob2.len() {
+        if ob2[i].op is BirOp.LoadPlace { dst, place } && place.root == 1u32 {
+            let np = BirPlace { root: 0u32, projections: place.projections.clone() }
+            overlap.blocks[2].insts[i].op = BirOp.LoadPlace { dst, place: np.clone() }
+            overlap.blocks[2].insts[i].ownership = Option.Some(OwnershipOp.Copy { dst, access: BirMem.Root { at: np } })
+        }
+    }
+    let ir_ov = li_test_emit(0xE110u64, host, StepCount.Off, false, false, 0u64, overlap)?
+    assert !ir_ov.contains("loop_pre_") && !ir_ov.contains("call void @llvm.memcpy")
+
+    // `Buf` destination without `never_static` stays scalar.
+    let cfg_bn = li_test_copy_default(); cfg_bn.dst_ty = 9; cfg_bn.use_buf_set = true
+    assert li_test_plan(LlvmTarget.X86_64Linux, [], li_test_copy_fn(cfg_bn))?.len() == 0u64
+
+    // `ParamInout` array dst + `Local` slice src (not `noalias` unpacked) requires a runtime check.
+    let alias_f = li_test_copy_fn(li_test_copy_default())
+    alias_f.slots[1].kind = BirSlotKind.Local
+    let alias_p: Vec<BirParam> = [alias_f.params[0].clone(), alias_f.params[2].clone(), alias_f.params[3].clone(), alias_f.params[4].clone()]
+    alias_f.params = alias_p
+    let alias_plan = li_test_plan(.X86_64Linux, [], alias_f)?
+    assert alias_plan.len() == 1 && alias_plan[0].kind is .ByteCopy(ac) && ac.alias is .CheckRuntime
+
+    // Local array dst + Local slice src sliced from dst requires a runtime check (never Disjoint).
+    let loc_alias = li_test_copy_fn(li_test_copy_default())
+    loc_alias.slots[0].kind = BirSlotKind.Local
+    loc_alias.slots[1].kind = BirSlotKind.Local
+    loc_alias.params = [loc_alias.params[2].clone(), loc_alias.params[3].clone(), loc_alias.params[4].clone()]
+    let rs = li_test_reg(mut loc_alias.reg_types, 8)
+    let r64 = li_test_reg(mut loc_alias.reg_types, 1)
+    loc_alias.blocks[0].insts.push(ir_probe_const(r64, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 64 }))
+    loc_alias.blocks[0].insts.push(ir_probe_inst(BirOp.BufSlice { dst: rs, elem_ty: 3, place: li_test_whole(0), start: 0, end: r64, writable: false, bounds: Bounds.Proved }))
+    li_test_attach_own(mut loc_alias, false)
+    let loc_plan = li_test_plan(.X86_64Linux, [], loc_alias)?
+    assert loc_plan.len() == 1 && loc_plan[0].kind is .ByteCopy(lc) && lc.alias is .CheckRuntime
+
+    // Step > 1, inc before use, escaped header def, aggregate element, StepCount.Shared, Unchecked.
+    let cfg_s2 = li_test_copy_default(); cfg_s2.step = 2u64
+    assert !li_test_emit(0xE111u64, host, StepCount.Off, false, false, 0u64, li_test_copy_fn(cfg_s2))?.contains("loop_pre_")
+
+    let cfg_ib = li_test_copy_default(); cfg_ib.inc_before_use = true
+    assert !li_test_emit(0xE112u64, host, StepCount.Off, false, false, 0u64, li_test_copy_fn(cfg_ib))?.contains("loop_pre_")
+
+    let cfg_esc = li_test_copy_default(); cfg_esc.escape_hdr = true
+    assert !li_test_emit(0xE113u64, host, StepCount.Off, false, false, 0u64, li_test_copy_fn(cfg_esc))?.contains("loop_pre_")
+
+    let cfg_tup = li_test_copy_default(); cfg_tup.dst_ty = 20; cfg_tup.src_ty = 19; cfg_tup.elem_ty = 18
+    assert li_test_plan(.X86_64Linux, [], li_test_copy_fn(cfg_tup))?.len() == 0
+
+    assert !li_test_emit(0xE114u64, host, StepCount.Shared, false, false, 0u64, li_test_copy_fn(li_test_copy_default()))?.contains("loop_pre_")
+    assert !li_test_emit(0xE115u64, host, StepCount.Off, true, false, 0u64, li_test_copy_fn(li_test_copy_default()))?.contains("loop_pre_")
+
+    let cfg_z = li_test_copy_default(); cfg_z.const_take = Option<u64>.Some(0u64)
+    assert !li_test_emit(0xE116u64, host, StepCount.Off, false, false, 0u64, li_test_copy_fn(cfg_z))?.contains("loop_pre_")
+}
+
+test "P2: guarded little-endian read loop emits wide unaligned load and rejects invalid shapes" {
+    assert target_is_little_endian(LlvmTarget.X86_64Linux)
+    assert target_is_little_endian(LlvmTarget.Aarch64MacOs)
+    assert target_is_little_endian(LlvmTarget.Wasm32Unknown)
+    let host = ir_judge_host_target()
+
+    // W=8, u64, static i=0 skips `icmp eq i64 %li_i0_`.
+    let ir8 = li_test_emit(0xE201u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(li_test_read_default()))?
+    assert ir8.contains("loop_pre_1:\n")
+    assert ir8.contains("  br label %loop_pre_1\n")
+    assert !ir8.contains("%li_i0_")
+    assert ir8.contains("icmp ult i64 %li_b_")
+    assert ir8.contains("icmp uge i64 %li_rem_")
+    assert ir8.contains("label %bb_1, !prof !1") && ir8.contains(COLD_PROF_ELSE_ROW)
+    assert ir8.contains("load i64, ptr %li_spa_") && ir8.contains(", align 1")
+    assert ir8.contains("or i64 ")
+    assert ir8.contains("store i64 8, ptr %slot_2, align 8")
+    assert ir8.contains("  br label %bb_3\n")
+
+    // W=4 into wider u64 accumulator emits `load i32` + `zext i32 ... to i64`.
+    let c4 = li_test_read_default(); c4.width = 4u64
+    let ir4 = li_test_emit(0xE202u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(c4))?
+    assert ir4.contains("load i32, ptr ") && ir4.contains("zext i32 ") && ir4.contains(" to i64")
+
+    // W=2 into u16 from fixed array with zero base and post-trunc mask `bw - 1` (15).
+    let c2 = li_test_read_default()
+    c2.src_ty = 7; c2.acc_ty = 4; c2.acc_sc = BirScalar.U16; c2.width = 2u64
+    c2.zero_base = true; c2.shift_form = ShiftForm.MaskAfter
+    let ir2 = li_test_emit(0xE203u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(c2))?
+    assert ir2.contains("load i16, ptr ") && ir2.contains("or i16 ") && !ir2.contains("zext i16 ")
+
+    // W=4 into u32 with pre-trunc mask `bw - 1` (31), `ShlWrap`, `IntAddWrap`, parked bound.
+    let c4m = li_test_read_default()
+    c4m.acc_ty = 5; c4m.acc_sc = BirScalar.U32; c4m.width = 4u64
+    c4m.shift_form = ShiftForm.MaskBefore; c4m.shl_op = BirBinOp.ShlWrap
+    c4m.step_op = BirBinOp.IntAddWrap; c4m.parked_bound = true
+    let ir4m = li_test_emit(0xE204u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(c4m))?
+    assert ir4m.contains("load i32, ptr ") && ir4m.contains("or i32 ")
+
+    // W=8 with `i << 3` and non-zero static `i` emits runtime `icmp eq i64 %li_i0_0, 0`.
+    let cnz = li_test_read_default(); cnz.init_i = 1u64; cnz.shift_form = ShiftForm.Shl3
+    let irnz = li_test_emit(0xE205u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(cnz))?
+    assert irnz.contains("loop_pre_1:\n") && irnz.contains("icmp eq i64 %li_i0_")
+
+    // Real lowered BIR emits trailing `BirLiteral.Unit` constants after accumulator and counter stores.
+    let cu = li_test_read_default(); cu.emit_unit = true
+    let iru = li_test_emit(0xE206u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(cu))?
+    assert iru.contains("loop_pre_1:\n") && iru.contains("load i64, ptr %li_spa_") && iru.contains(", align 1")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        ir_judge(cc, "li_p2_u64", ir8)?
+        ir_judge(cc, "li_p2_u32_to_u64", ir4)?
+        ir_judge(cc, "li_p2_u16", ir2)?
+        ir_judge(cc, "li_p2_u32_mask", ir4m)?
+        ir_judge(cc, "li_p2_nz_shl3", irnz)?
+        ir_judge(cc, "li_p2_unit", iru)?
+    }
+
+    // Negative cases: W=3, W=4 into u16 (too narrow), wrong shift, wrong mask, sext, signed acc,
+    // extra acc read, extra checked add, non-u8 src, StepCount.Shared, BoundsPolicy.Unchecked.
+    let bad_w = li_test_read_default(); bad_w.width = 3u64
+    assert !li_test_emit(0xE210u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(bad_w))?.contains("loop_pre_")
+
+    let narrow = li_test_read_default(); narrow.acc_ty = 4; narrow.acc_sc = BirScalar.U16; narrow.width = 4u64
+    assert !li_test_emit(0xE211u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(narrow))?.contains("loop_pre_")
+
+    let bad_sh = li_test_read_default(); bad_sh.shift_form = ShiftForm.Mul4
+    assert !li_test_emit(0xE212u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(bad_sh))?.contains("loop_pre_")
+
+    let bad_mk = li_test_read_default(); bad_mk.shift_form = ShiftForm.WrongMask
+    assert !li_test_emit(0xE213u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(bad_mk))?.contains("loop_pre_")
+
+    let bad_sext = li_test_read_default(); bad_sext.sign_ext = true
+    assert !li_test_emit(0xE214u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(bad_sext))?.contains("loop_pre_")
+
+    let bad_sgn = li_test_read_default(); bad_sgn.acc_ty = 6; bad_sgn.acc_sc = BirScalar.I64
+    assert !li_test_emit(0xE215u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(bad_sgn))?.contains("loop_pre_")
+
+    let bad_rd = li_test_read_default(); bad_rd.extra_acc_read = true
+    assert !li_test_emit(0xE216u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(bad_rd))?.contains("loop_pre_")
+
+    let bad_add = li_test_read_default(); bad_add.extra_add = true
+    assert !li_test_emit(0xE217u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(bad_add))?.contains("loop_pre_")
+
+    let bad_el = li_test_read_default(); bad_el.src_ty = 11; bad_el.elem_ty = 4
+    assert !li_test_emit(0xE218u64, host, StepCount.Off, false, false, 0u64, li_test_read_fn(bad_el))?.contains("loop_pre_")
+
+    assert !li_test_emit(0xE219u64, host, StepCount.Shared, false, false, 0u64, li_test_read_fn(li_test_read_default()))?.contains("loop_pre_")
+    assert !li_test_emit(0xE21Au64, host, StepCount.Off, true, false, 0u64, li_test_read_fn(li_test_read_default()))?.contains("loop_pre_")
+
+    // Floating-point constant defined in the header and returned from the exit block emits a
+    // `bitcast` instruction and must be rejected so the fast edge never breaks SSA dominance.
+    let cf_copy = li_test_copy_fn(li_test_copy_default())
+    let r_fp = li_test_reg(mut cf_copy.reg_types, 13)
+    for x in insts_of([BirOp.Const { dst: r_fp, value: BirLiteral.Scalar { scalar: BirScalar.F64, bits: 0x3ff0000000000000u64 } }]) { cf_copy.blocks[1].insts.push(x.clone()) }
+    cf_copy.return_type = 13
+    cf_copy.blocks[3].term = BirTerminator.Return { value: r_fp, origin: Option.None }
+    li_test_attach_own(mut cf_copy, false)
+    assert !li_test_emit(0xE21Bu64, host, StepCount.Off, false, false, 0u64, cf_copy)?.contains("loop_pre_")
+
+    let cf_read = li_test_read_fn(li_test_read_default())
+    let r_fp2 = li_test_reg(mut cf_read.reg_types, 13)
+    for x in insts_of([BirOp.Const { dst: r_fp2, value: BirLiteral.Scalar { scalar: BirScalar.F64, bits: 0x3ff0000000000000u64 } }]) { cf_read.blocks[1].insts.push(x.clone()) }
+    cf_read.return_type = 13
+    cf_read.blocks[3].term = BirTerminator.Return { value: r_fp2, origin: Option.None }
+    li_test_attach_own(mut cf_read, false)
+    assert !li_test_emit(0xE21Cu64, host, StepCount.Off, false, false, 0u64, cf_read)?.contains("loop_pre_")
+}
+
+test "P3: unit-step unroll_trips rejects inner-cycle latch, address-taken/param parked bound, and header via load" {
+    let blocks = chunk_blocks()
+    let latches: Vec<u32> = [2]
+    let body = loop_body(blocks, 1u32, latches)
+
+    // Latch with conditional Branch (can self-cycle or chain to another latch) is rejected.
+    let cyc = li_test_p3_step(BirBinOp.IntAddWrap, BirScalar.U64, 1, 8)
+    let r_cb = li_test_reg(mut cyc.f.reg_types, 2)
+    for x in insts_of([BirOp.Const { dst: r_cb, value: BirLiteral.Bool { value: false } }]) { cyc.f.blocks[2].insts.push(x.clone()) }
+    cyc.f.blocks[2].term = BirTerminator.Branch { cond: r_cb, then_bb: 2, else_bb: 1, weights: Option.None }
+    assert unroll_trips(cyc.f, cyc.m, flat_ops_of(cyc.f.blocks), block_starts(cyc.f), body, 1u32, latches) is Option.None
+
+    // Parked bound stored to a parameter slot or address-taken local is rejected.
+    let pb = li_test_p3_step(BirBinOp.IntAddWrap, BirScalar.U64, 1, 8)
+    let n_slot = pb.f.slots.len().to_u32()
+    pb.f.slots.push(BirSlot { id: n_slot, name: "n", ty: 1, kind: BirSlotKind.ParamValue })
+    let a_slot = pb.f.slots.len().to_u32()
+    pb.f.slots.push(BirSlot { id: a_slot, name: "a", ty: 1, kind: BirSlotKind.Local })
+    let r_k = li_test_reg(mut pb.f.reg_types, 1)
+    let r_ap = li_test_reg(mut pb.f.reg_types, 1)
+    let b3 = pb.f.blocks[3].insts.clone()
+    let extra = insts_of([
+        li_test_c(r_k, BirScalar.U64, 8),
+        li_test_st(li_test_whole(n_slot), r_k),
+        li_test_st(li_test_whole(a_slot), r_k),
+        BirOp.AtomicAddr { dst: r_ap, place: li_test_whole(a_slot) },
+    ])
+    for x in b3 { extra.push(x.clone()) }
+    pb.f.blocks[3].insts = extra
+    let pb_ops = flat_ops_of(pb.f.blocks)
+    assert unroll_parked_const(pb_ops, block_starts(pb.f), pb.f, body, n_slot) is Option.None
+    assert unroll_parked_const(pb_ops, block_starts(pb.f), pb.f, body, a_slot) is Option.None
+
+    // Stale `via` loaded in the header (before the body's `via = i + 1` store) is rejected for `.Unit`.
+    let sv = li_test_p3_step(BirBinOp.IntAddWrap, BirScalar.U64, 1, 8)
+    let v_slot = sv.f.slots.len().to_u32()
+    sv.f.slots.push(BirSlot { id: v_slot, name: "via", ty: 1, kind: BirSlotKind.Temp })
+    let r_old = li_test_reg(mut sv.f.reg_types, 1)
+    let r_one = li_test_reg(mut sv.f.reg_types, 1)
+    let r_nxt = li_test_reg(mut sv.f.reg_types, 1)
+    for x in insts_of([li_test_ld(r_old, li_test_whole(v_slot))]) { sv.f.blocks[1].insts.push(x.clone()) }
+    let r_cur = li_test_reg(mut sv.f.reg_types, 1)
+    sv.f.blocks[2].insts = insts_of([
+        li_test_ld(r_cur, li_test_whole(0)),
+        li_test_c(r_one, BirScalar.U64, 1),
+        BirOp.Binary { dst: r_nxt, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: r_cur, rhs: r_one },
+        li_test_st(li_test_whole(v_slot), r_nxt),
+        li_test_st(li_test_whole(0), r_old),
+    ])
+    let sv_ops = flat_ops_of(sv.f.blocks)
+    assert !unroll_steps_by(sv_ops, block_starts(sv.f), sv.f, body, 0u32, 2u32, r_old, LoopStride.Unit)
+}
+
+priv fn li_test_append_copy(mut rt: Vec<u32>, mut blks: Vec<BirBlock>, head_id: u32, exit_id: u32) -> u32 {
+    let r_jh = li_test_reg(mut rt, 1); let r_tk = li_test_reg(mut rt, 1); let r_cond = li_test_reg(mut rt, 2)
+    let r_js = li_test_reg(mut rt, 1); let r_b = li_test_reg(mut rt, 3); let r_jd = li_test_reg(mut rt, 1)
+    let r_ji = li_test_reg(mut rt, 1); let r_one = li_test_reg(mut rt, 1); let r_jn = li_test_reg(mut rt, 1)
+    let body_id = head_id + 1u32
+    let bh: Vec<BirOp> = [
+        li_test_ld(r_jh, li_test_whole(3)),
+        li_test_ld(r_tk, li_test_whole(2)),
+        BirOp.Binary { dst: r_cond, operand_ty: 1, op: BirBinOp.Lt, lhs: r_jh, rhs: r_tk },
+    ]
+    let bb: Vec<BirOp> = [
+        li_test_ld(r_js, li_test_whole(3)),
+        li_test_ld(r_b, li_test_idx(1, r_js, 3)),
+        li_test_ld(r_jd, li_test_whole(3)),
+        li_test_st(li_test_idx(0, r_jd, 3), r_b),
+        li_test_ld(r_ji, li_test_whole(3)),
+        li_test_c(r_one, BirScalar.U64, 1),
+        BirOp.Binary { dst: r_jn, operand_ty: 1, op: BirBinOp.IntAddChecked, lhs: r_ji, rhs: r_one },
+        li_test_st(li_test_whole(3), r_jn),
+    ]
+    blks.push(BirBlock { id: head_id, label: "head", insts: insts_of(bh), term: BirTerminator.Branch { cond: r_cond, then_bb: body_id, else_bb: exit_id, weights: Option.None }, loop_origin: Option.None })
+    blks.push(BirBlock { id: body_id, label: "body", insts: insts_of(bb), term: BirTerminator.Jump { target: head_id }, loop_origin: Option.None })
+    r_jh
+}
+
+test "P1: multi-header planning isolates StampBuf epochs across sequential and nested loops" {
+    let params: Vec<BirParam> = [
+        BirParam { name: "dst", slot: 0, ty: 7, convention: ParamConvention.Inout },
+        BirParam { name: "src", slot: 1, ty: 8, convention: ParamConvention.Read },
+        BirParam { name: "take", slot: 2, ty: 1, convention: ParamConvention.Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "dst", ty: 7, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "src", ty: 8, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 2, name: "take", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 3, name: "j", ty: 1, kind: BirSlotKind.Local },
+    ]
+
+    // Two back-to-back copy loops: loop 1's header (bb_1) is loop 2's entry predecessor.
+    let rt: Vec<u32> = Vec.new()
+    let r_z = li_test_reg(mut rt, 1); let r_ret = li_test_reg(mut rt, 1)
+    let blks: Vec<BirBlock> = [
+        BirBlock { id: 0, label: "entry", insts: insts_of([li_test_c(r_z, BirScalar.U64, 0), li_test_st(li_test_whole(3), r_z)]), term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+    ]
+    let r_jh1 = li_test_append_copy(mut rt, mut blks, 1u32, 3u32)
+    let _ = li_test_append_copy(mut rt, mut blks, 3u32, 5u32)
+    blks.push(BirBlock { id: 5, label: "exit", insts: insts_of([li_test_ld(r_ret, li_test_whole(3))]), term: BirTerminator.Return { value: r_ret, origin: Option.None }, loop_origin: Option.None })
+    let f = li_test_mk_fn(params, slots, 1, rt, blks, false)
+    let both = li_test_plan(LlvmTarget.X86_64Linux, [], f)?
+    assert both.len() == 2u64 && both[0].header == 1u32 && both[0].exit_bb == 3u32 && both[1].header == 3u32 && both[1].exit_bb == 5u32
+
+    // Escaping loop 1's header def rejects loop 1 without poisoning loop 2's def_mark epoch.
+    f.blocks[5].insts = []
+    f.blocks[5].term = BirTerminator.Return { value: r_jh1, origin: Option.None }
+    li_test_attach_own(mut f, false)
+    let second_only = li_test_plan(LlvmTarget.X86_64Linux, [], f)?
+    assert second_only.len() == 1u64 && second_only[0].header == 3u32 && second_only[0].exit_bb == 5u32
+
+    // Rejected outer loop (bb_1 -> bb_2 -> bb_3 -> bb_2, bb_2 -> bb_4 -> bb_1) fails chain check
+    // before touching def_mark; inner copy loop (bb_2) still matches with fresh block epochs.
+    let nrt: Vec<u32> = Vec.new()
+    let nr_z = li_test_reg(mut nrt, 1); let nr_oc = li_test_reg(mut nrt, 2); let nr_ret = li_test_reg(mut nrt, 1)
+    let nblks: Vec<BirBlock> = [
+        BirBlock { id: 0, label: "entry", insts: insts_of([li_test_c(nr_z, BirScalar.U64, 0), li_test_st(li_test_whole(3), nr_z)]), term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 1, label: "outer", insts: insts_of([BirOp.Const { dst: nr_oc, value: BirLiteral.Bool { value: true } }]), term: BirTerminator.Branch { cond: nr_oc, then_bb: 2, else_bb: 5, weights: Option.None }, loop_origin: Option.None },
+    ]
+    let _ = li_test_append_copy(mut nrt, mut nblks, 2u32, 4u32)
+    nblks.push(BirBlock { id: 4, label: "outer_latch", insts: [], term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None })
+    nblks.push(BirBlock { id: 5, label: "exit", insts: insts_of([li_test_ld(nr_ret, li_test_whole(3))]), term: BirTerminator.Return { value: nr_ret, origin: Option.None }, loop_origin: Option.None })
+    let nf = li_test_mk_fn(params, slots, 1, nrt, nblks, false)
+    let nested = li_test_plan(LlvmTarget.X86_64Linux, [], nf)?
+    assert nested.len() == 1u64 && nested[0].header == 2u32 && nested[0].exit_bb == 4u32
+}
+
+/// Builds a zero-offset byte-copy loop whose body reuses the header's `idx_slot` load (`r_jh`)
+/// directly. `hdr_store_at` inserts a whole-slot store to `idx_slot` inside `head` (`0` = none,
+/// `1` = before `r_jh`, `2` = between `r_jh` and `r_cond`, `3` = after `r_cond`).
+priv fn li_test_header_idx_copy(hdr_store_at: u64, inc_early: bool, reload_after_inc: bool) -> BirFunction {
+    let params: Vec<BirParam> = [
+        BirParam { name: "dst", slot: 0, ty: 7, convention: ParamConvention.Inout },
+        BirParam { name: "src", slot: 1, ty: 8, convention: ParamConvention.Read },
+        BirParam { name: "take", slot: 2, ty: 1, convention: ParamConvention.Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "dst", ty: 7, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "src", ty: 8, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 2, name: "take", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 3, name: "j", ty: 1, kind: BirSlotKind.Local },
+    ]
+    let rt: Vec<u32> = Vec.new()
+    let r_z = li_test_reg(mut rt, 1)
+    let r_jh = li_test_reg(mut rt, 1)
+    let r_tk = li_test_reg(mut rt, 1)
+    let r_cond = li_test_reg(mut rt, 2)
+    let r_hz = li_test_reg(mut rt, 1)
+    let r_b = li_test_reg(mut rt, 3)
+    let r_jd = li_test_reg(mut rt, 1)
+    let r_one = li_test_reg(mut rt, 1)
+    let r_jn = li_test_reg(mut rt, 1)
+    let r_ret = li_test_reg(mut rt, 1)
+    let b0: Vec<BirOp> = [li_test_c(r_z, BirScalar.U64, 0), li_test_st(li_test_whole(3), r_z)]
+    let b1: Vec<BirOp> = Vec.new()
+    if hdr_store_at == 1u64 { b1.push(li_test_c(r_hz, BirScalar.U64, 0)); b1.push(li_test_st(li_test_whole(3), r_hz)) }
+    b1.push(li_test_ld(r_jh, li_test_whole(3)))
+    if hdr_store_at == 2u64 { b1.push(li_test_c(r_hz, BirScalar.U64, 0)); b1.push(li_test_st(li_test_whole(3), r_hz)) }
+    b1.push(li_test_ld(r_tk, li_test_whole(2)))
+    b1.push(BirOp.Binary { dst: r_cond, operand_ty: 1, op: BirBinOp.Lt, lhs: r_jh, rhs: r_tk })
+    if hdr_store_at == 3u64 { b1.push(li_test_c(r_hz, BirScalar.U64, 0)); b1.push(li_test_st(li_test_whole(3), r_hz)) }
+    let b2: Vec<BirOp> = Vec.new()
+    if inc_early {
+        b2.push(li_test_c(r_one, BirScalar.U64, 1))
+        b2.push(BirOp.Binary { dst: r_jn, operand_ty: 1, op: BirBinOp.IntAddChecked, lhs: r_jh, rhs: r_one })
+        b2.push(li_test_st(li_test_whole(3), r_jn))
+    }
+    b2.push(li_test_ld(r_b, li_test_idx(1, r_jh, 3)))
+    let dst_idx = if reload_after_inc { b2.push(li_test_ld(r_jd, li_test_whole(3))); r_jd } else { r_jh }
+    b2.push(li_test_st(li_test_idx(0, dst_idx, 3), r_b))
+    if !inc_early {
+        b2.push(li_test_c(r_one, BirScalar.U64, 1))
+        b2.push(BirOp.Binary { dst: r_jn, operand_ty: 1, op: BirBinOp.IntAddChecked, lhs: r_jh, rhs: r_one })
+        b2.push(li_test_st(li_test_whole(3), r_jn))
+    }
+    let blks: Vec<BirBlock> = [
+        BirBlock { id: 0, label: "entry", insts: insts_of(b0), term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 1, label: "head", insts: insts_of(b1), term: BirTerminator.Branch { cond: r_cond, then_bb: 2, else_bb: 3, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 2, label: "body", insts: insts_of(b2), term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 3, label: "exit", insts: insts_of([li_test_ld(r_ret, li_test_whole(3))]), term: BirTerminator.Return { value: r_ret, origin: Option.None }, loop_origin: Option.None },
+    ]
+    li_test_mk_fn(params, slots, 1, rt, blks, false)
+}
+
+test "P1: header idx_slot reuse matches on store-free header and rejects mid-header store or post-inc reload" {
+    let base = li_test_plan(LlvmTarget.X86_64Linux, [], li_test_header_idx_copy(0u64, false, false))?
+    assert base.len() == 1u64
+    assert base[0].kind is LoopIdiomKind.ByteCopy { copy } && copy.d0 is IdiomScalar.Const { val: 0u64 } && copy.s0 is IdiomScalar.Const { val: 0u64 }
+    // Any store to `idx_slot` inside `head` (before, mid-header, or after `cond`) fails `idiom_header_clean`.
+    assert li_test_plan(LlvmTarget.X86_64Linux, [], li_test_header_idx_copy(1u64, false, false))?.len() == 0u64
+    assert li_test_plan(LlvmTarget.X86_64Linux, [], li_test_header_idx_copy(2u64, false, false))?.len() == 0u64
+    assert li_test_plan(LlvmTarget.X86_64Linux, [], li_test_header_idx_copy(3u64, false, false))?.len() == 0u64
+    // Incrementing before using the already-loaded SSA header reg `r_jh` preserves the pre-increment
+    // index; reloading `idx_slot` after the increment is rejected by the `pos >= iw_pos` order check.
+    assert li_test_plan(LlvmTarget.X86_64Linux, [], li_test_header_idx_copy(0u64, true, false))?.len() == 1u64
+    assert li_test_plan(LlvmTarget.X86_64Linux, [], li_test_header_idx_copy(0u64, true, true))?.len() == 0u64
+}
+
+/// Whether `idiom_fn_starts` accepts a 4-block identity loop whose body executes `body_ops_in`.
+priv fn li_test_has_starts(body_ops_in: Vec<BirOp>) -> bool {
+    let m = empty_module()
+    m.types = li_test_types()
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "a", ty: 7, kind: BirSlotKind.Local },
+        BirSlot { id: 1, name: "b", ty: 9, kind: BirSlotKind.Local },
+        BirSlot { id: 2, name: "v", ty: 10, kind: BirSlotKind.Local },
+        BirSlot { id: 3, name: "w", ty: 17, kind: .Local },
+        BirSlot { id: 4, name: "t", ty: 18, kind: .Local },
+        BirSlot { id: 5, name: "u", ty: 12, kind: BirSlotKind.Local },
+        BirSlot { id: 6, name: "ta", ty: 20, kind: .Local },
+        BirSlot { id: 7, name: "tb", ty: 21, kind: .Local },
+        BirSlot { id: 8, name: "mv", ty: 14, kind: .Local },
+    ]
+    let reg_types: Vec<u32> = [2, 0, 1, 3, 4, 18]
+    let blks: Vec<BirBlock> = [
+        BirBlock { id: 0, label: "entry", insts: [], term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 1, label: "head", insts: insts_of([BirOp.Const { dst: 0, value: BirLiteral.Bool { value: false } }]), term: BirTerminator.Branch { cond: 0, then_bb: 2, else_bb: 3, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 2, label: "body", insts: insts_of(body_ops_in), term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 3, label: "exit", insts: insts_of([BirOp.Const { dst: 1, value: BirLiteral.Unit }]), term: BirTerminator.Return { value: 1, origin: Option.None }, loop_origin: Option.None },
+    ]
+    let f = li_test_mk_fn([], slots, 0, reg_types, blks, false)
+    let own = match f.counted.clone() { Option.Some(v) => v, Option.None => return false }
+    let memo = emit_memo_for(m, LlvmTarget.X86_64Linux)
+    let abi = for_function(m, mut memo.abi, f)
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi, ownership: own, strings: static_strings(), never_static: [] }
+    let ops = body_ops(f)
+    let blocks = function_debug_blocks(f)
+    let ns = f.slots.len()
+    let frame = ValueFrame { slots: Vec.filled(ns, SlotStorage.Ptr { name: "%s" }), regs: [], next: 0 }
+    let slot_homes: Vec<SlotHome> = Vec.filled(ns, SlotHome.Own)
+    idiom_fn_starts(c, m, ops, blocks, frame, slot_homes) is Option.Some
+}
+
+test "idiom_fn_starts filters field-only, aggregate, and one-sided non-u8 loops while keeping scalar idioms" {
+    assert !li_test_has_starts([])
+    assert !li_test_has_starts([
+        li_test_ld(2, BirPlace { root: 4, projections: [BirProj.Field { field_idx: 0u64, field_ty: 1u32 }] }),
+        li_test_st(BirPlace { root: 4, projections: [BirProj.Field { field_idx: 1u64, field_ty: 3u32 }] }, 3),
+    ])
+    // Aggregate (tuple) read+write and BufGet+BufSet are rejected.
+    assert !li_test_has_starts([li_test_ld(5, li_test_idx(6, 2, 18)), li_test_st(li_test_idx(6, 2, 18), 5)])
+    assert !li_test_has_starts([
+        .BufGet { dst: 5, source: .Place(li_test_whole(7)), index: 2, bounds: .Checked, take: false },
+        .BufSet { place: li_test_whole(7), index: 2, elem: 5, bounds: .Checked, taken: false },
+    ])
+    // One-sided non-u8 read or write and immutable-deref write are rejected.
+    assert !li_test_has_starts([li_test_ld(4, li_test_idx(5, 2, 4))])
+    assert !li_test_has_starts([li_test_st(li_test_idx(5, 2, 4), 4)])
+    assert !li_test_has_starts([li_test_st(li_test_idx(0, 2, 3), 3)])
+    assert !li_test_has_starts([li_test_ld(4, li_test_idx(5, 2, 4)), li_test_st(li_test_view_idx(2, 8, 2, 3), 3)])
+    assert !li_test_has_starts([li_test_ld(3, BirPlace { root: 0, projections: [BirProj.Field { field_idx: 0u64, field_ty: 7u32 }, BirProj.Index { index: 2, elem_ty: 3, bounds: Bounds.Checked }] })])
+    assert !li_test_has_starts([li_test_ld(3, BirPlace { root: 2, projections: [BirProj.Deref { elem_ty: 8, mutable: false }, BirProj.Deref { elem_ty: 8, mutable: false }, BirProj.Index { index: 2, elem_ty: 3, bounds: Bounds.Checked }] })])
+    assert !li_test_has_starts([.BufSet { place: li_test_whole(3), index: 2, elem: 4, bounds: .Checked, taken: false }])
+    assert !li_test_has_starts([.BufGet { dst: 3, source: .Place(li_test_whole(1)), index: 2, bounds: .Checked, take: true }])
+    assert !li_test_has_starts([
+        li_test_ld(4, li_test_idx(5, 2, 4)),
+        .BufSet { place: BirPlace { root: 1, projections: [.Field { field_idx: 0, field_ty: 9 }] }, index: 2, elem: 3, bounds: .Checked, taken: false },
+    ])
+    // u8 reads alone (for ReadLe) and paired scalar read+write (for ByteCopy) are accepted.
+    assert li_test_has_starts([li_test_ld(3, li_test_idx(0, 2, 3))])
+    assert li_test_has_starts([li_test_ld(3, li_test_view_idx(2, 8, 2, 3))])
+    assert li_test_has_starts([.BufGet { dst: 3, source: .Place(li_test_whole(1)), index: 2, bounds: .Checked, take: false }])
+    assert li_test_has_starts([li_test_ld(4, li_test_idx(5, 2, 4)), li_test_st(li_test_idx(5, 2, 4), 4)])
+    assert li_test_has_starts([
+        .BufGet { dst: 4, source: .Place(li_test_whole(3)), index: 2, bounds: .Checked, take: false },
+        .BufSet { place: li_test_whole(3), index: 2, elem: 4, bounds: .Checked, taken: false },
+    ])
+    let mut_dst = BirPlace { root: 8, projections: [.Deref { elem_ty: 8, mutable: true }, .Index { index: 2, elem_ty: 3, bounds: .Checked }] }
+    assert li_test_has_starts([li_test_ld(4, li_test_idx(5, 2, 4)), li_test_st(mut_dst, 3)])
+
+    let cfg16 = li_test_copy_default()
+    cfg16.dst_ty = 12; cfg16.src_ty = 11; cfg16.elem_ty = 4
+    let p16 = li_test_plan(.X86_64Linux, [], li_test_copy_fn(cfg16))?
+    assert p16.len() == 1 && p16[0].kind is .ByteCopy(c16) && c16.element == TypeLayout { size: 2, align: 2 } && c16.alias is .Disjoint
+    let cfg_v = li_test_copy_default()
+    cfg_v.src_ty = 10; cfg_v.use_view = true
+    assert li_test_plan(LlvmTarget.X86_64Linux, [], li_test_copy_fn(cfg_v))?.len() == 1u64
+    let cfg_b = li_test_copy_default()
+    cfg_b.dst_ty = 9; cfg_b.use_buf_set = true
+    assert li_test_plan(LlvmTarget.X86_64Linux, [0u32], li_test_copy_fn(cfg_b))?.len() == 1u64
+}
+
+@derive(Copy)
+priv struct RevSwapCase {
+    priv wrapped_vec: bool
+    priv with_triple: bool
+    priv bounds_a: Bounds
+    priv bounds_b: Bounds
+    priv flip_order: bool
+    priv dec_step: u64
+    priv reversed_sub: bool
+    priv same_slot: bool
+}
+
+priv fn li_rev_swap_default() -> RevSwapCase {
+    RevSwapCase {
+        wrapped_vec: true,
+        with_triple: true,
+        bounds_a: Bounds.Proved,
+        bounds_b: Bounds.Proved,
+        flip_order: false,
+        dec_step: 1u64,
+        reversed_sub: false,
+        same_slot: false,
+    }
+}
+
+priv fn li_rev_swap_mod_and_fn(cfg: RevSwapCase) -> (BirModule, BirFunction) {
+    let m = empty_module()
+    let tys = li_test_types()
+    let buf_ty = tys.len().to_u32()
+    tys.push(ty_buf(1))
+    let vec_ty = tys.len().to_u32()
+    tys.push(.Struct(1))
+    m.types = tys
+    m.structs = [BirStructDef { def: 1, fields: [BirField { name: "items", ty: buf_ty }], field_ranges: no_ranges() }]
+    m.struct_order = [1u32]
+    m.refs = [tcallee(0xE300u64), tlayout(10u64)]
+
+    let seq_ty = if cfg.wrapped_vec { vec_ty } else { buf_ty }
+    let params: Vec<BirParam> = [
+        BirParam { name: "seq", slot: 0, ty: seq_ty, convention: ParamConvention.Inout },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "seq", ty: seq_ty, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "lo", ty: 1, kind: BirSlotKind.Local },
+        BirSlot { id: 2, name: "hi", ty: 1, kind: BirSlotKind.Local },
+    ]
+    let hi_s: u32 = if cfg.same_slot { 1u32 } else { 2u32 }
+    let buf_base = if cfg.wrapped_vec {
+        BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: buf_ty }] }
+    } else {
+        li_test_whole(0)
+    }
+    let rt: Vec<u32> = Vec.new()
+    let r_n = li_test_reg(mut rt, 1)
+    let r_len = li_test_reg(mut rt, 1)
+    let r_ge8 = li_test_reg(mut rt, 2)
+    let r_z = li_test_reg(mut rt, 1)
+    let r_j0 = li_test_reg(mut rt, 1)
+    let r_hl = li_test_reg(mut rt, 1)
+    let r_hr = li_test_reg(mut rt, 1)
+    let r_cond = li_test_reg(mut rt, 2)
+    let r_ia = li_test_reg(mut rt, 1)
+    let r_ib = li_test_reg(mut rt, 1)
+    let r_one = li_test_reg(mut rt, 1)
+    let r_dec = li_test_reg(mut rt, 1)
+    let r_ln = li_test_reg(mut rt, 1)
+    let r_hn = li_test_reg(mut rt, 1)
+    let r_ret = li_test_reg(mut rt, 1)
+
+    let b0: Vec<BirOp> = [
+        li_test_c(r_z, BirScalar.U64, 0u64),
+        li_test_st(li_test_whole(1), r_z),
+        li_test_c(r_j0, BirScalar.U64, 7u64),
+        li_test_st(li_test_whole(2), r_j0),
+        li_test_c(r_n, BirScalar.U64, 8u64),
+        BirOp.BufLen { dst: r_len, source: BirBufRead.Place { place: buf_base.clone() } },
+        BirOp.Binary { dst: r_ge8, operand_ty: 1, op: BirBinOp.Ge, lhs: r_len, rhs: r_n },
+    ]
+
+    let b1: Vec<BirOp> = [
+        li_test_ld(r_hl, li_test_whole(1)),
+        li_test_ld(r_hr, li_test_whole(hi_s)),
+        BirOp.Binary { dst: r_cond, operand_ty: 1, op: BirBinOp.Lt, lhs: r_hl, rhs: r_hr },
+    ]
+
+    let idx0 = if cfg.flip_order { r_ib } else { r_ia }
+    let idx1 = if cfg.flip_order { r_ia } else { r_ib }
+    let sw_a = if cfg.wrapped_vec {
+        BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: buf_ty }, .Index { index: idx0, elem_ty: 1, bounds: cfg.bounds_a }] }
+    } else {
+        BirPlace { root: 0, projections: [BirProj.Index { index: idx0, elem_ty: 1u32, bounds: cfg.bounds_a }] }
+    }
+    let sw_b = if cfg.wrapped_vec {
+        BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: buf_ty }, .Index { index: idx1, elem_ty: 1, bounds: cfg.bounds_b }] }
+    } else {
+        BirPlace { root: 0, projections: [BirProj.Index { index: idx1, elem_ty: 1u32, bounds: cfg.bounds_b }] }
+    }
+    let b2: Vec<BirOp> = [
+        li_test_ld(r_ia, li_test_whole(1)),
+        li_test_ld(r_ib, li_test_whole(hi_s)),
+    ]
+    if cfg.with_triple {
+        b2.push(BirOp.CheckBounds { place: buf_base.clone(), index: idx0 })
+        b2.push(BirOp.CheckBounds { place: buf_base, index: idx1 })
+    }
+    b2.push(BirOp.SwapPlaces { a: sw_a, b: sw_b })
+    b2.push(li_test_c(r_one, BirScalar.U64, 1u64))
+    b2.push(BirOp.Binary { dst: r_ln, operand_ty: 1, op: BirBinOp.IntAddChecked, lhs: r_ia, rhs: r_one })
+    b2.push(li_test_st(li_test_whole(1), r_ln))
+    b2.push(li_test_c(r_dec, BirScalar.U64, cfg.dec_step))
+    let sub_lhs = if cfg.reversed_sub { r_dec } else { r_ib }
+    let sub_rhs = if cfg.reversed_sub { r_ib } else { r_dec }
+    b2.push(BirOp.Binary { dst: r_hn, operand_ty: 1, op: BirBinOp.IntSubChecked, lhs: sub_lhs, rhs: sub_rhs })
+    b2.push(li_test_st(li_test_whole(hi_s), r_hn))
+
+    let blks: Vec<BirBlock> = [
+        BirBlock { id: 0, label: "entry", insts: insts_of(b0), term: BirTerminator.Branch { cond: r_ge8, then_bb: 1, else_bb: 3, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 1, label: "head", insts: insts_of(b1), term: BirTerminator.Branch { cond: r_cond, then_bb: 2, else_bb: 3, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 2, label: "body", insts: insts_of(b2), term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 3, label: "exit", insts: insts_of([li_test_ld(r_ret, li_test_whole(1))]), term: BirTerminator.Return { value: r_ret, origin: Option.None }, loop_origin: Option.None },
+    ]
+    let f = li_test_mk_fn(params, slots, 1, rt, blks, false)
+    m.functions = [BirFunctionEntry { def: 0, function: f.clone() }]
+    (m, f)
+}
+
+priv fn li_rev_swap_plan(target: LlvmTarget, never_static: Vec<u32>, cfg: RevSwapCase) -> Vec<LoopIdiom> fails { BodyGap } {
+    let (m, f) = li_rev_swap_mod_and_fn(cfg)
+    plan_idiom_module(m, target, never_static, f)?
+}
+
+priv fn li_rev_swap_emit(target: str, steps: StepCount, unchecked: bool, cfg: RevSwapCase) -> str fails { Malformed, BodyGap } {
+    let (m, _) = li_rev_swap_mod_and_fn(cfg)
+    ir_probe_rt(mut m, 2, "std.rt.buf_copy_val")
+    let w = BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: unchecked, module: m, library: Option<AbiPlan>.None }
+    let u = fixture_unit_input(w, 0, steps, false)?
+    u.never_static_params = 1u64
+    emit_fn_unit(u)?
+}
+
+test "ReverseSwap loop idiom peels iteration 0 on proved never_static Vec/buf swaps and rejects unproved or unsafe shapes" {
+    let host = ir_judge_host_target()
+
+    // Positive: Vec<u64> BufSwap triple, flipped (hi, lo) swap order, standalone SwapPlaces on buf<u64>, and 32-bit Wasm32 GEP.
+    let p_vec = li_rev_swap_plan(LlvmTarget.X86_64Linux, [0u32], li_rev_swap_default())?
+    assert p_vec.len() == 1u64 && p_vec[0].header == 1u32 && p_vec[0].exit_bb == 3u32
+    assert p_vec[0].kind is LoopIdiomKind.ReverseSwap { swap } && swap.lo_slot == 1u32 && swap.hi_slot == 2u32 && swap.buf_slot == 0u32
+
+    let ir64 = li_rev_swap_emit(host, StepCount.Off, false, li_rev_swap_default())?
+    assert ir64.contains("loop_pre_1:\n")
+    assert ir64.contains(", label %loop_pre_1, label %bb_3\n")
+    assert ir64.contains("icmp ult i64 %li_lo0_")
+    assert ir64.contains("add nuw i64 %li_lo0_")
+    assert ir64.contains("sub nuw i64 %li_hi0_")
+    assert ir64.contains("  br label %bb_1\n")
+
+    let c_flip = li_rev_swap_default(); c_flip.flip_order = true
+    assert li_rev_swap_plan(LlvmTarget.X86_64Linux, [0u32], c_flip)?.len() == 1u64
+
+    let c_buf = li_rev_swap_default(); c_buf.wrapped_vec = false; c_buf.with_triple = false
+    assert li_rev_swap_plan(LlvmTarget.X86_64Linux, [0u32], c_buf)?.len() == 1u64
+
+    let ir32 = li_rev_swap_emit("wasm32-unknown-unknown", StepCount.Off, false, li_rev_swap_default())?
+    assert ir32.contains("loop_pre_1:\n") && ir32.contains("trunc i64 %li_lo0_") && ir32.contains("getelementptr i64") && !ir32.contains("getelementptr nuw")
+
+    // Negative: missing never_static, unproved Bounds.Checked on either side, dec_step != 1, `1 - hi`, `lo == hi`, StepCount, Unchecked.
+    assert li_rev_swap_plan(LlvmTarget.X86_64Linux, [], li_rev_swap_default())?.len() == 0u64
+
+    let c_ba = li_rev_swap_default(); c_ba.bounds_a = Bounds.Checked
+    assert li_rev_swap_plan(LlvmTarget.X86_64Linux, [0u32], c_ba)?.len() == 0u64
+
+    let c_bb = li_rev_swap_default(); c_bb.bounds_b = Bounds.Checked
+    assert li_rev_swap_plan(LlvmTarget.X86_64Linux, [0u32], c_bb)?.len() == 0u64
+
+    let c_d2 = li_rev_swap_default(); c_d2.dec_step = 2u64
+    assert li_rev_swap_plan(LlvmTarget.X86_64Linux, [0u32], c_d2)?.len() == 0u64
+
+    let c_rev = li_rev_swap_default(); c_rev.reversed_sub = true
+    assert li_rev_swap_plan(LlvmTarget.X86_64Linux, [0u32], c_rev)?.len() == 0u64
+
+    let c_same = li_rev_swap_default(); c_same.same_slot = true
+    assert li_rev_swap_plan(LlvmTarget.X86_64Linux, [0u32], c_same)?.len() == 0u64
+
+    assert !li_rev_swap_emit(host, StepCount.Shared, false, li_rev_swap_default())?.contains("loop_pre_")
+    assert !li_rev_swap_emit(host, StepCount.Off, true, li_rev_swap_default())?.contains("loop_pre_")
+}
+
+test "widened copy idiom: slice and mut-slice dst, BufGet src, len bounds, param counter, and scalars" {
+    let host = ir_judge_host_target()
+
+    // 1. `mut dst: [u8]` (1-proj Slice) from unpacked read-only `src: [u8]` -> static Disjoint.
+    let cfg_sl = li_test_copy_default()
+    cfg_sl.dst_ty = 8; cfg_sl.src_ty = 8; cfg_sl.zero_off = true
+    let f_sl = li_test_copy_fn(cfg_sl)
+    let p_sl = li_test_plan(.X86_64Linux, [], f_sl)?
+    assert p_sl.len() == 1 && p_sl[0].kind is .ByteCopy(c_sl) && c_sl.dst_kind is .Slice && c_sl.alias is .Disjoint
+    let ir_sl = li_test_emit(0xE301, host, .Off, false, false, 0, f_sl)?
+    assert ir_sl.contains("loop_pre_1:\n") && ir_sl.contains("call void @llvm.memcpy.p0.p0.i64(ptr align 1 ")
+    assert !ir_sl.contains("%li_dj_")
+
+    // 2. 2-proj `mut [u8]` (`BirTypeNode.Mut { elem: Slice }`) dst, plus rejecting `view [u8]` dst.
+    let cfg_ms = li_test_copy_default()
+    cfg_ms.dst_ty = 14; cfg_ms.src_ty = 8; cfg_ms.zero_off = true
+    let f_ms = li_test_copy_fn(cfg_ms)
+    for i in 0..f_ms.blocks[2].insts.len() {
+        if f_ms.blocks[2].insts[i].op is .StorePlace { place, src } && place.root == 0 && place.projections.len() == 1 {
+            let idx_p = place.projections[0]
+            let mp = BirPlace { root: 0, projections: [.Deref { elem_ty: 8, mutable: true }, idx_p] }
+            f_ms.blocks[2].insts[i].op = .StorePlace { place: mp, src }
+        }
+    }
+    let ir_ms = li_test_emit(0xE302, host, .Off, false, false, 0, f_ms)?
+    assert ir_ms.contains("loop_pre_1:\n") && ir_ms.contains("call void @llvm.memcpy.p0.p0.i64(ptr align 1 ")
+    let f_vs = f_ms.clone()
+    f_vs.params[0].ty = 10; f_vs.slots[0].ty = 10
+    assert li_test_plan(.X86_64Linux, [], f_vs)?.len() == 0
+
+    // 3. `Slice` dst + `Local` `Array` src: Disjoint when unescaped, CheckRuntime when escaped.
+    let cfg_sa = li_test_copy_default()
+    cfg_sa.dst_ty = 8; cfg_sa.src_ty = 7; cfg_sa.zero_off = true
+    let f_sa = li_test_copy_fn(cfg_sa)
+    f_sa.slots[1].kind = .Local
+    f_sa.params = [f_sa.params[0].clone(), f_sa.params[2].clone(), f_sa.params[3].clone(), f_sa.params[4].clone()]
+    let p_sa = li_test_plan(.X86_64Linux, [], f_sa)?
+    assert p_sa.len() == 1 && p_sa[0].kind is .ByteCopy(c_sa) && c_sa.alias is .Disjoint
+    let f_sae = f_sa.clone()
+    let rs = li_test_reg(mut f_sae.reg_types, 8)
+    let r64 = li_test_reg(mut f_sae.reg_types, 1)
+    f_sae.blocks[0].insts.push(ir_probe_const(r64, .Scalar { scalar: .U64, bits: 64 }))
+    f_sae.blocks[0].insts.push(ir_probe_inst(.BufSlice { dst: rs, elem_ty: 3, place: li_test_whole(1), start: 0, end: r64, writable: true, bounds: .Proved }))
+    li_test_attach_own(mut f_sae, false)
+    let p_sae = li_test_plan(.X86_64Linux, [], f_sae)?
+    assert p_sae.len() == 1 && p_sae[0].kind is .ByteCopy(c_sae) && c_sae.alias is .CheckRuntime
+
+    // 4. `BufGet` source (`buf<u16>`) into `mut dst: [u16]` with `BufLen` bound -> CheckRuntime +
+    //    stride 2 + align 2; `take: true` is rejected; wasm32 checks `2147483647` and `i32`.
+    let cfg_bg = li_test_copy_default()
+    cfg_bg.dst_ty = 11; cfg_bg.src_ty = 17; cfg_bg.elem_ty = 4
+    let f_bg = li_test_copy_fn(cfg_bg)
+    f_bg.blocks[1].insts[1].op = .BufLen { dst: 2, source: .Place(li_test_whole(1)) }
+    f_bg.blocks[1].insts[1].ownership = .None
+    for i in 0..f_bg.blocks[2].insts.len() {
+        if f_bg.blocks[2].insts[i].op is .LoadPlace { dst, place } && place.root == 1 {
+            if place.projections[0] is .Index { index, .. } {
+                f_bg.blocks[2].insts[i].op = .BufGet { dst, source: .Place(li_test_whole(1)), index, bounds: .Checked, take: false }
+                f_bg.blocks[2].insts[i].ownership = .None
+            }
+        }
+    }
+    let p_bg = li_test_plan(.X86_64Linux, [], f_bg)?
+    assert p_bg.len() == 1 && p_bg[0].kind is .ByteCopy(c_bg)
+        && c_bg.src_kind is .Buf && c_bg.take is .BufLen(1)
+        && c_bg.element == TypeLayout { size: 2, align: 2 } && c_bg.alias is .CheckRuntime
+    let ir_bg = li_test_emit(0xE303, host, .Off, false, false, 0, f_bg)?
+    assert ir_bg.contains("%li_dmax_") && ir_bg.contains("4611686018427387903")
+    assert ir_bg.contains("mul nuw i64 %li_tk_") && ir_bg.contains(", 2")
+    assert ir_bg.contains("ptrtoint ptr ") && ir_bg.contains("%li_dj_") && ir_bg.contains("li_mc_")
+    assert ir_bg.contains("call void @llvm.memcpy.p0.p0.i64(ptr align 2 ")
+    let ir_bg_w = li_test_emit(0xE304, "wasm32-unknown-unknown", .Off, false, false, 0, f_bg)?
+    assert ir_bg_w.contains("2147483647") && ir_bg_w.contains("trunc i64 %li_nb_") && ir_bg_w.contains("to i32")
+    let f_bgt = f_bg.clone()
+    for i in 0..f_bgt.blocks[2].insts.len() {
+        if f_bgt.blocks[2].insts[i].op is .BufGet { dst, source, index, bounds, .. } {
+            f_bgt.blocks[2].insts[i].op = .BufGet { dst, source: source.clone(), index, bounds, take: true }
+        }
+    }
+    assert li_test_plan(.X86_64Linux, [], f_bgt)?.len() == 0
+
+    // 5. `f64` and `bool` (`SliceLen` bound: `SsaSlice` src / `Ptr` dst), plus `i64` slice copy.
+    let cfg_f64 = li_test_copy_default()
+    cfg_f64.dst_ty = 15; cfg_f64.src_ty = 15; cfg_f64.elem_ty = 13; cfg_f64.zero_off = true
+    let f_f64 = li_test_copy_fn(cfg_f64)
+    f_f64.blocks[1].insts[1].op = .SliceLen { dst: 2, place: li_test_whole(1) }
+    f_f64.blocks[1].insts[1].ownership = .None
+    let ir_f64 = li_test_emit(0xE305, host, .Off, false, false, 0, f_f64)?
+    assert ir_f64.contains("1152921504606846975")
+    assert ir_f64.contains("call void @llvm.memcpy.p0.p0.i64(ptr align 8 ")
+    assert !ir_f64.contains("%li_d0b_") && !ir_f64.contains("%li_dj_")
+
+    let cfg_bl = li_test_copy_default()
+    cfg_bl.dst_ty = 16; cfg_bl.src_ty = 16; cfg_bl.elem_ty = 2; cfg_bl.zero_off = true
+    let f_bl = li_test_copy_fn(cfg_bl)
+    f_bl.blocks[1].insts[1].op = .SliceLen { dst: 2, place: li_test_whole(0) }
+    f_bl.blocks[1].insts[1].ownership = .None
+    let ir_bl = li_test_emit(0xE306, host, .Off, false, false, 0, f_bl)?
+    assert ir_bl.contains("%li_tk_p_") && ir_bl.contains("call void @llvm.memcpy.p0.p0.i64(ptr align 1 ")
+
+    let cfg_i64 = li_test_copy_default()
+    cfg_i64.dst_ty = 22; cfg_i64.src_ty = 22; cfg_i64.elem_ty = 6; cfg_i64.zero_off = true
+    let f_i64 = li_test_copy_fn(cfg_i64)
+    let p_i64 = li_test_plan(.X86_64Linux, [], f_i64)?
+    assert p_i64.len() == 1 && p_i64[0].kind is .ByteCopy(c_i64)
+        && c_i64.element == TypeLayout { size: 8, align: 8 } && c_i64.alias is .Disjoint
+    let ir_i64 = li_test_emit(0xE30B, host, .Off, false, false, 0, f_i64)?
+    assert ir_i64.contains("1152921504606846975")
+    assert ir_i64.contains("call void @llvm.memcpy.p0.p0.i64(ptr align 8 ")
+
+    // 6. Constant `take` with `CheckRuntime` (no `%li_nz_`, still emits `%li_dj_`), plus overflow
+    //    constant `take` rejection and `SlotState.Maybe` watched-slot rejection.
+    let f_bgc = f_bg.clone()
+    f_bgc.blocks[1].insts[1].op = li_test_c(2, .U64, 4)
+    let ir_bgc = li_test_emit(0xE307, host, .Off, false, false, 0, f_bgc)?
+    assert !ir_bgc.contains("%li_nz_") && ir_bgc.contains("%li_dj_") && ir_bgc.contains("li_mc_")
+    let f_bgo = f_bg.clone()
+    f_bgo.blocks[1].insts[1].op = li_test_c(2, .U64, 0x4000_0000_0000_0000)
+    assert li_test_plan(.X86_64Linux, [], f_bgo)?.len() == 0
+    let f_maybe = f_sl.clone()
+    if f_maybe.counted.clone() is .Some(own) { own.blocks[1].entry[0] = .Maybe; f_maybe.counted = .Some(own) }
+    assert li_test_plan(.X86_64Linux, [], f_maybe)?.len() == 0
+
+    // 7. Parameter counter (`ParamValue` and `ExclusiveMut` `ParamInout`) and `BufGet` `ReadLe`.
+    let f_pc = f_sl.clone()
+    f_pc.slots[5].kind = .ParamValue
+    f_pc.params.push(BirParam { name: "j", slot: 5, ty: 1, convention: .Read })
+    f_pc.blocks[0].insts.clear()
+    li_test_attach_own(mut f_pc, false)
+    let ir_pc = li_test_emit(0xE308, host, .Off, false, false, 0, f_pc)?
+    assert ir_pc.contains("loop_pre_1:\n") && ir_pc.contains("icmp eq i64 %li_j0_")
+
+    let f_pci = f_pc.clone()
+    f_pci.slots[5].kind = .ParamInout
+    f_pci.params[5].convention = .Inout
+    assert li_test_plan(.X86_64Linux, [], f_pci)?.len() == 1
+
+    let rc = li_test_read_default()
+    rc.src_ty = 9
+    let f_rl = li_test_read_fn(rc)
+    for i in 0..f_rl.blocks[2].insts.len() {
+        if f_rl.blocks[2].insts[i].op is .LoadPlace { dst, place } && place.root == 0 {
+            if place.projections[0] is .Index { index, .. } {
+                f_rl.blocks[2].insts[i].op = .BufGet { dst, source: .Place(li_test_whole(0)), index, bounds: .Checked, take: false }
+                f_rl.blocks[2].insts[i].ownership = .None
+            }
+        }
+    }
+    let ir_rl = li_test_emit(0xE309, host, .Off, false, false, 0, f_rl)?
+    assert ir_rl.contains("loop_pre_1:\n") && ir_rl.contains("load i64, ptr %li_spa_")
+
+    // 8. `f64` copy through a loop-local `f64` temp slot (exercises non-unsigned `plain_kind`).
+    let f_tmp = li_test_copy_fn(cfg_f64)
+    f_tmp.slots.push(BirSlot { id: 6, name: "tmp", ty: 13, kind: .Temp })
+    let r_t = li_test_reg(mut f_tmp.reg_types, 13)
+    let new_b2: Vec<BirInst> = Vec.new()
+    for inst in f_tmp.blocks[2].insts {
+        if inst.op is .StorePlace { place, src } && place.root == 0 {
+            new_b2.push(ir_probe_inst(li_test_st(li_test_whole(6), src)))
+            new_b2.push(ir_probe_inst(li_test_ld(r_t, li_test_whole(6))))
+            new_b2.push(ir_probe_inst(li_test_st(place, r_t)))
+        } else {
+            new_b2.push(inst.clone())
+        }
+    }
+    f_tmp.blocks[2].insts = new_b2
+    li_test_attach_own(mut f_tmp, false)
+    assert li_test_plan(.X86_64Linux, [], f_tmp)?.len() == 1
+
+    // 9. Single-field `Vec<u16>` wrapper (`BufGet` + `BufSet` + `BufLen`) matches with
+    //    `never_static` dst and `CheckRuntime`; a 2-field struct wrapper is rejected.
+    let mv = empty_module()
+    let vtys = li_test_types()
+    let vty = vtys.len().to_u32()
+    vtys.push(.Struct(1))
+    mv.types = vtys
+    mv.structs = [BirStructDef { def: 1, fields: [BirField { name: "items", ty: 17 }], field_ranges: no_ranges() }]
+    mv.struct_order = [1]
+    mv.refs = [tcallee(0xE30A), tlayout(11)]
+    let cfg_vw = li_test_copy_default()
+    cfg_vw.dst_ty = vty; cfg_vw.src_ty = vty; cfg_vw.elem_ty = 4; cfg_vw.use_buf_set = true; cfg_vw.zero_off = true
+    let f_vw = li_test_copy_fn(cfg_vw)
+    let vf0 = BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 17 }] }
+    let vf1 = BirPlace { root: 1, projections: [.Field { field_idx: 0, field_ty: 17 }] }
+    f_vw.blocks[1].insts[1].op = .BufLen { dst: 2, source: .Place(vf1.clone()) }
+    f_vw.blocks[1].insts[1].ownership = .None
+    for i in 0..f_vw.blocks[2].insts.len() {
+        if f_vw.blocks[2].insts[i].op is .LoadPlace { dst, place } && place.root == 1 {
+            if place.projections[0] is .Index { index, .. } {
+                f_vw.blocks[2].insts[i].op = .BufGet { dst, source: .Place(vf1.clone()), index, bounds: .Checked, take: false }
+                f_vw.blocks[2].insts[i].ownership = .None
+            }
+        } else if f_vw.blocks[2].insts[i].op is .BufSet { index, elem, bounds, taken, .. } {
+            f_vw.blocks[2].insts[i].op = .BufSet { place: vf0.clone(), index, elem, bounds, taken }
+        }
+    }
+    let p_vw = plan_idiom_module(mv, .X86_64Linux, [0], f_vw)?
+    assert p_vw.len() == 1 && p_vw[0].kind is .ByteCopy(cv) && cv.dst_kind is .Buf && cv.src_kind is .Buf && cv.alias is .CheckRuntime
+    mv.structs[0].fields.push(BirField { name: "extra", ty: 1 })
+    assert plan_idiom_module(mv, .X86_64Linux, [0], f_vw)?.len() == 0
+
+    // Non-empty `union_fn_caps` skips loop-idiom planning (no `loop_pre_` block emitted).
+    let f_u = f_sl.clone()
+    let pad_ty = li_test_types().len().to_u32()
+    let arr_ty = pad_ty + 1
+    let sl_ty = pad_ty + 2
+    let uty = pad_ty + 3
+    f_u.slots.push(BirSlot { id: 6, name: "u", ty: uty, kind: .ParamInout })
+    f_u.params.push(BirParam { name: "u", slot: 6, ty: uty, convention: .Inout })
+    let r_u0 = li_test_reg(mut f_u.reg_types, 1)
+    let r_u1 = li_test_reg(mut f_u.reg_types, 1)
+    let r_us = li_test_reg(mut f_u.reg_types, sl_ty)
+    let u_arr = BirPlace { root: 6, projections: [.UnionField { field_idx: 0, field_ty: arr_ty }] }
+    f_u.blocks[0].insts.push(ir_probe_const(r_u0, .Scalar { scalar: .U64, bits: 0 }))
+    f_u.blocks[0].insts.push(ir_probe_const(r_u1, .Scalar { scalar: .U64, bits: 1 }))
+    f_u.blocks[0].insts.push(ir_probe_inst(.BufSlice { dst: r_us, elem_ty: pad_ty, place: u_arr, start: r_u0, end: r_u1, writable: true, bounds: .Proved }))
+    li_test_attach_own(mut f_u, false)
+    let wu = li_test_wire(0xE30C, host, false, f_u)
+    wu.module.refs.push(tlayout(12))
+    wu.module.refs.push(tlayout(13))
+    wu.module.types.push(.Struct(1))
+    wu.module.types.push(.Array { elem: pad_ty, len: 2 })
+    wu.module.types.push(ty_slice(pad_ty))
+    wu.module.types.push(.Struct(2))
+    wu.module.structs = [
+        BirStructDef { def: 1, fields: [BirField { name: "a", ty: 3 }, BirField { name: "b", ty: 5 }], field_ranges: no_ranges(), repr: .C(false) },
+        BirStructDef { def: 2, fields: [BirField { name: "arr", ty: arr_ty }, BirField { name: "raw", ty: 1 }], field_ranges: no_ranges(), repr: .Union },
+    ]
+    wu.module.struct_order = [1, 2]
+    let ir_u = emit_fn_unit(fixture_unit_input(wu, 0, .Off, false)?)?
+    assert ir_u.contains("%ufzbp_") && !ir_u.contains("loop_pre_")
+
+    // 9b. Local `never_static` `buf<u8>` dst + `Local` `[u8]` src requires `CheckRuntime` (only the
+    //     header is on the stack), while `UnpackedSlice { Read }` src stays `Disjoint`.
+    let cfg_lb = li_test_copy_default(); cfg_lb.dst_ty = 9; cfg_lb.use_buf_set = true
+    let f_lb_ro = li_test_copy_fn(cfg_lb)
+    f_lb_ro.slots[0].kind = .Local
+    f_lb_ro.params = [f_lb_ro.params[1].clone(), f_lb_ro.params[2].clone(), f_lb_ro.params[3].clone(), f_lb_ro.params[4].clone()]
+    let p_lb_ro = li_test_plan(.X86_64Linux, [0], f_lb_ro)?
+    assert p_lb_ro.len() == 1 && p_lb_ro[0].kind is .ByteCopy(clbr) && clbr.alias is .Disjoint
+    let f_lb_loc = li_test_copy_fn(cfg_lb)
+    f_lb_loc.slots[0].kind = .Local
+    f_lb_loc.slots[1].kind = .Local
+    f_lb_loc.params = [f_lb_loc.params[2].clone(), f_lb_loc.params[3].clone(), f_lb_loc.params[4].clone()]
+    let p_lb_loc = li_test_plan(.X86_64Linux, [0], f_lb_loc)?
+    assert p_lb_loc.len() == 1 && p_lb_loc[0].kind is .ByteCopy(clbl) && clbl.alias is .CheckRuntime
+
+    // 10. `ReverseSwap` keeps rejecting a `ParamValue` `lo` counter.
+    let (rm, rf) = li_rev_swap_mod_and_fn(li_rev_swap_default())
+    rf.slots[1].kind = .ParamValue
+    rf.params.push(BirParam { name: "lo", slot: 1, ty: 1, convention: .Read })
+    assert plan_idiom_module(rm, .X86_64Linux, [0], rf)?.len() == 0
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        ir_judge(cc, "li_w_sl", ir_sl)?
+        ir_judge(cc, "li_w_ms", ir_ms)?
+        ir_judge(cc, "li_w_bg", ir_bg)?
+        ir_judge(cc, "li_w_f64", ir_f64)?
+        ir_judge(cc, "li_w_bl", ir_bl)?
+        ir_judge(cc, "li_w_bgc", ir_bgc)?
+        ir_judge(cc, "li_w_pc", ir_pc)?
+        ir_judge(cc, "li_w_rl", ir_rl)?
+        ir_judge(cc, "li_w_i64", ir_i64)?
+        ir_judge(cc, "li_w_ucap", ir_u)?
+    }
+}

@@ -1,0 +1,687 @@
+/// Differential model test: a sorted in-memory reference map is the oracle for interleaved
+/// batches, point reads, deletes, snapshots pinned across compaction, ranges, prefixes, and a
+/// reopened database. Keys are binary and prefix-related (empty, NUL, 0xff); values span empty
+/// to blob-sized. Small memtables make flushes and compaction part of every seed.
+namespace kv
+
+priv struct MtRow { priv key: Vec<u8>, priv val: Vec<u8> }
+
+priv fn mt_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len)
+    if src.len > 0u64 { out.push_bytes(src) }
+    out
+}
+
+priv fn mt_release_ok(mut db: KvDb, move snap: Snapshot) -> bool {
+    match db.release_snapshot(move snap) {
+        Result.Ok { .. } => true
+        Result.Err { error: back } => {
+            let _ = snapshot_unpin(move back)
+            false
+        }
+    }
+}
+
+priv fn mt_cmp(a: [u8], b: [u8]) -> std.Ordering {
+    let i: u64 = 0u64
+    while i < a.len && i < b.len {
+        if a[i] < b[i] { return std.Ordering.Less }
+        if a[i] > b[i] { return std.Ordering.Greater }
+        i += 1
+    }
+    if a.len == b.len { std.Ordering.Equal }
+    else if a.len < b.len { std.Ordering.Less }
+    else { std.Ordering.Greater }
+}
+
+priv fn mt_has_prefix(s: [u8], p: [u8]) -> bool {
+    if s.len < p.len { return false }
+    let i: u64 = 0u64
+    while i < p.len {
+        if s[i] != p[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn mt_row_clone(r: MtRow) -> MtRow {
+    MtRow { key: r.key.clone(), val: r.val.clone() }
+}
+
+/// Every key is a prefix relation of another key in this set, with NUL bytes, 0xff bytes, and
+/// the empty key itself, so prefix and range bounds are exercised rather than merely hit.
+priv fn mt_keys() -> Vec<Vec<u8>> {
+    let keys: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    keys.push(mt_bytes(b""))
+    keys.push(mt_bytes(b"\x00"))
+    keys.push(mt_bytes(b"\x00\xff"))
+    keys.push(mt_bytes(b"\x00\xff\x00"))
+    keys.push(mt_bytes(b"\x01"))
+    keys.push(mt_bytes(b"\x01\x00"))
+    keys.push(mt_bytes(b"\x7f\x00"))
+    keys.push(mt_bytes(b"a"))
+    keys.push(mt_bytes(b"a\x00"))
+    keys.push(mt_bytes(b"a\x00\xff"))
+    keys.push(mt_bytes(b"a\xff"))
+    keys.push(mt_bytes(b"a\xff\x00"))
+    keys.push(mt_bytes(b"\xff"))
+    keys.push(mt_bytes(b"\xff\x00"))
+    keys.push(mt_bytes(b"\xff\x00\x00"))
+    keys.push(mt_bytes(b"\xff\xff"))
+    keys
+}
+
+priv fn mt_val(seed: u64, step: u64, key_i: u64, len_code: u64) -> Vec<u8> {
+    let lens: [u64; 7] = [0u64, 1u64, 7u64, 23u64, 24u64, 41u64, 120u64]
+    let len: u64 = lens[len_code % 7u64]
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let x: u64 = seed * 131u64 + step * 17u64 + key_i * 7u64
+    let i: u64 = 0u64
+    while i < len {
+        out.push(((x + i * 29u64) & 255u64).to_u8())
+        i += 1
+    }
+    out
+}
+
+priv fn mt_find(rows: Vec<MtRow>, key: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if mt_cmp(rows[i].key.view_of(), key) is std.Ordering.Equal {
+            return Option<u64>.Some(i)
+        }
+        i += 1
+    }
+    Option<u64>.None
+}
+
+priv fn mt_put(mut rows: Vec<MtRow>, key: [u8], val: [u8]) {
+    let out: Vec<MtRow> = Vec.with_capacity<MtRow>(rows.len() + 1u64)
+    let placed: bool = false
+    for i in 0u64..rows.len() {
+        let ord: std.Ordering = mt_cmp(rows[i].key.view_of(), key)
+        if ord is std.Ordering.Equal {
+            out.push(MtRow { key: rows[i].key.clone(), val: mt_bytes(val) })
+            placed = true
+        } else {
+            if !placed && ord is std.Ordering.Greater {
+                out.push(MtRow { key: mt_bytes(key), val: mt_bytes(val) })
+                placed = true
+            }
+            out.push(mt_row_clone(rows[i]))
+        }
+    }
+    if !placed { out.push(MtRow { key: mt_bytes(key), val: mt_bytes(val) }) }
+    rows = out
+}
+
+priv fn mt_delete(mut rows: Vec<MtRow>, key: [u8]) {
+    let out: Vec<MtRow> = Vec.with_capacity<MtRow>(rows.len())
+    for i in 0u64..rows.len() {
+        if !(mt_cmp(rows[i].key.view_of(), key) is std.Ordering.Equal) {
+            out.push(mt_row_clone(rows[i]))
+        }
+    }
+    rows = out
+}
+
+priv fn mt_rows_all(rows: Vec<MtRow>) -> Vec<MtRow> {
+    let out: Vec<MtRow> = Vec.with_capacity<MtRow>(rows.len())
+    for i in 0u64..rows.len() { out.push(mt_row_clone(rows[i])) }
+    out
+}
+
+priv fn mt_rows_in_range(rows: Vec<MtRow>, lo: [u8], hi: [u8]) -> Vec<MtRow> {
+    let out: Vec<MtRow> = Vec.with_capacity<MtRow>(rows.len())
+    for i in 0u64..rows.len() {
+        let k: [u8] = rows[i].key.view_of()
+        let above_lo: bool = lo.len == 0u64 || !(mt_cmp(k, lo) is std.Ordering.Less)
+        let below_hi: bool = hi.len == 0u64 || mt_cmp(k, hi) is std.Ordering.Less
+        if above_lo && below_hi { out.push(mt_row_clone(rows[i])) }
+    }
+    out
+}
+
+priv fn mt_rows_with_prefix(rows: Vec<MtRow>, prefix: [u8]) -> Vec<MtRow> {
+    let out: Vec<MtRow> = Vec.with_capacity<MtRow>(rows.len())
+    for i in 0u64..rows.len() {
+        if mt_has_prefix(rows[i].key.view_of(), prefix) { out.push(mt_row_clone(rows[i])) }
+    }
+    out
+}
+
+/// The smallest key strictly after every key with this prefix; empty means "no upper bound".
+priv fn mt_prefix_end(prefix: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = mt_bytes(prefix)
+    let i: u64 = out.len()
+    while i > 0u64 {
+        i -= 1u64
+        if out[i] != 255u8 {
+            out[i] = out[i] + 1u8
+            out.truncate(i + 1u64)
+            return out
+        }
+    }
+    out.truncate(0u64)
+    out
+}
+
+priv fn mt_entries_eq(entries: Vec<Entry>, want: Vec<MtRow>) -> bool {
+    if entries.len() != want.len() { return false }
+    for i in 0u64..want.len() {
+        if !std.bytes.eq(entries[i].key.view_of(), want[i].key.view_of()) { return false }
+        if !std.bytes.eq(entries[i].value.view_of(), want[i].val.view_of()) { return false }
+    }
+    true
+}
+
+priv fn mt_point_eq(want: Vec<MtRow>, key: [u8], got: Option<Vec<u8>>) -> bool {
+    match mt_find(want, key) {
+        Option.None => got is Option.None,
+        Option.Some(i) => match got {
+            Option.Some(v) => std.bytes.eq(v.view_of(), want[i].val.view_of()),
+            Option.None => false,
+        },
+    }
+}
+
+priv fn mt_matches_points(mut db: KvDb, want: Vec<MtRow>, keys: Vec<Vec<u8>>, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+    for i in 0u64..keys.len() {
+        let k: [u8] = keys[i].view_of()
+        if !mt_point_eq(want, k, db.get(k)?) {
+            t.show("phase", phase)
+            t.show("stage", "get")
+            t.show("key_index", i)
+            return false
+        }
+        if db.contains(k)? != (mt_find(want, k) is Option.Some) {
+            t.show("phase", phase)
+            t.show("stage", "contains")
+            t.show("key_index", i)
+            return false
+        }
+    }
+    true
+}
+
+priv fn mt_matches_scan(mut db: KvDb, want: Vec<MtRow>, lo: [u8], hi: [u8], mut t: std.Tape, phase: str, idx: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let from: Option<[u8]> = if lo.len() > 0u64 { .Some(lo) } else { .None }
+    let to: Option<[u8]> = if hi.len() > 0u64 { .Some(hi) } else { .None }
+    let got: Vec<Entry> = db.scan(from, to)?
+    if !mt_entries_eq(got, mt_rows_in_range(want, lo, hi)) {
+        t.show("phase", phase)
+        t.show("stage", "scan")
+        t.show("range_index", idx)
+        return false
+    }
+    true
+}
+
+priv fn mt_matches_prefix(mut db: KvDb, want: Vec<MtRow>, prefix: [u8], mut t: std.Tape, phase: str, idx: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let got: Vec<Entry> = db.scan_prefix(prefix)?
+    if !mt_entries_eq(got, mt_rows_with_prefix(want, prefix)) {
+        t.show("phase", phase)
+        t.show("stage", "scan_prefix")
+        t.show("prefix_index", idx)
+        return false
+    }
+    true
+}
+
+priv fn mt_matches_ranges(mut db: KvDb, want: Vec<MtRow>, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+    mt_matches_scan(mut db, want, b"", b"", mut t, phase, 0u64)?
+        && mt_matches_scan(mut db, want, b"", b"\xff", mut t, phase, 1u64)?
+        && mt_matches_scan(mut db, want, b"\x00", b"", mut t, phase, 2u64)?
+        && mt_matches_scan(mut db, want, b"\x00", b"\xff", mut t, phase, 3u64)?
+        && mt_matches_scan(mut db, want, b"\x00\xff", b"\x7f", mut t, phase, 4u64)?
+        && mt_matches_scan(mut db, want, b"a", b"\xff", mut t, phase, 5u64)?
+        && mt_matches_scan(mut db, want, b"a\x00", b"a\xff", mut t, phase, 6u64)?
+        && mt_matches_scan(mut db, want, b"\xff", b"\xff\xff", mut t, phase, 7u64)?
+        && mt_matches_scan(mut db, want, b"\x80", b"\xff\xff", mut t, phase, 8u64)?
+        && mt_matches_scan(mut db, want, b"\xff\x00", b"", mut t, phase, 9u64)?
+}
+
+priv fn mt_matches_prefixes(mut db: KvDb, want: Vec<MtRow>, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+    mt_matches_prefix(mut db, want, b"", mut t, phase, 0u64)?
+        && mt_matches_prefix(mut db, want, b"\x00", mut t, phase, 1u64)?
+        && mt_matches_prefix(mut db, want, b"\x7f", mut t, phase, 2u64)?
+        && mt_matches_prefix(mut db, want, b"a", mut t, phase, 3u64)?
+        && mt_matches_prefix(mut db, want, b"a\x00", mut t, phase, 4u64)?
+        && mt_matches_prefix(mut db, want, b"a\xff", mut t, phase, 5u64)?
+        && mt_matches_prefix(mut db, want, b"\xff", mut t, phase, 6u64)?
+        && mt_matches_prefix(mut db, want, b"\xff\x00", mut t, phase, 7u64)?
+        && mt_matches_prefix(mut db, want, b"b", mut t, phase, 8u64)?
+}
+
+priv fn mt_matches_all(mut db: KvDb, want: Vec<MtRow>, keys: Vec<Vec<u8>>, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let got_len: u64 = db.count()?
+    if got_len != want.len() {
+        t.show("phase", phase)
+        t.show("stage", "count")
+        t.show("got_len", got_len)
+        t.show("want_len", want.len())
+        return false
+    }
+    mt_matches_points(mut db, want, keys, mut t, phase)?
+        && mt_matches_ranges(mut db, want, mut t, phase)?
+        && mt_matches_prefixes(mut db, want, mut t, phase)?
+}
+
+priv fn mt_matches_points_at(mut db: KvDb, want: Vec<MtRow>, keys: Vec<Vec<u8>>, snap: Snapshot, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+    for i in 0u64..keys.len() {
+        let k: [u8] = keys[i].view_of()
+        if !mt_point_eq(want, k, db.get_at(k, snap)?) {
+            t.show("phase", phase)
+            t.show("stage", "get_at")
+            t.show("key_index", i)
+            t.show("seq", snap.seq())
+            return false
+        }
+    }
+    true
+}
+
+priv fn mt_matches_scan_at(mut db: KvDb, want: Vec<MtRow>, lo: [u8], hi: [u8], snap: Snapshot, mut t: std.Tape, phase: str, idx: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let from: Option<[u8]> = if lo.len() > 0u64 { .Some(lo) } else { .None }
+    let to: Option<[u8]> = if hi.len() > 0u64 { .Some(hi) } else { .None }
+    let got: Vec<Entry> = db.scan_at(from, to, snap)?
+    if !mt_entries_eq(got, mt_rows_in_range(want, lo, hi)) {
+        t.show("phase", phase)
+        t.show("stage", "scan_at")
+        t.show("range_index", idx)
+        t.show("seq", snap.seq())
+        return false
+    }
+    true
+}
+
+priv fn mt_matches_prefix_at(mut db: KvDb, want: Vec<MtRow>, prefix: [u8], snap: Snapshot, mut t: std.Tape, phase: str, idx: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let hi: Vec<u8> = mt_prefix_end(prefix)
+    let from: Option<[u8]> = if prefix.len() > 0u64 { .Some(prefix) } else { .None }
+    let to: Option<[u8]> = if hi.len() > 0u64 { .Some(hi.view_of()) } else { .None }
+    let got: Vec<Entry> = db.scan_at(from, to, snap)?
+    if !mt_entries_eq(got, mt_rows_with_prefix(want, prefix)) {
+        t.show("phase", phase)
+        t.show("stage", "prefix_at")
+        t.show("prefix_index", idx)
+        t.show("seq", snap.seq())
+        return false
+    }
+    true
+}
+
+priv fn mt_matches_ranges_at(mut db: KvDb, want: Vec<MtRow>, snap: Snapshot, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+    mt_matches_scan_at(mut db, want, b"", b"", snap, mut t, phase, 0u64)?
+        && mt_matches_scan_at(mut db, want, b"", b"\xff", snap, mut t, phase, 1u64)?
+        && mt_matches_scan_at(mut db, want, b"\x00", b"", snap, mut t, phase, 2u64)?
+        && mt_matches_scan_at(mut db, want, b"\x00", b"\xff", snap, mut t, phase, 3u64)?
+        && mt_matches_scan_at(mut db, want, b"\x00\xff", b"\x7f", snap, mut t, phase, 4u64)?
+        && mt_matches_scan_at(mut db, want, b"a", b"\xff", snap, mut t, phase, 5u64)?
+        && mt_matches_scan_at(mut db, want, b"a\x00", b"a\xff", snap, mut t, phase, 6u64)?
+        && mt_matches_scan_at(mut db, want, b"\xff", b"\xff\xff", snap, mut t, phase, 7u64)?
+        && mt_matches_scan_at(mut db, want, b"\x80", b"\xff\xff", snap, mut t, phase, 8u64)?
+        && mt_matches_scan_at(mut db, want, b"\xff\x00", b"", snap, mut t, phase, 9u64)?
+}
+
+priv fn mt_matches_prefixes_at(mut db: KvDb, want: Vec<MtRow>, snap: Snapshot, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+    mt_matches_prefix_at(mut db, want, b"", snap, mut t, phase, 0u64)?
+        && mt_matches_prefix_at(mut db, want, b"\x00", snap, mut t, phase, 1u64)?
+        && mt_matches_prefix_at(mut db, want, b"a", snap, mut t, phase, 2u64)?
+        && mt_matches_prefix_at(mut db, want, b"a\x00", snap, mut t, phase, 3u64)?
+        && mt_matches_prefix_at(mut db, want, b"\xff", snap, mut t, phase, 4u64)?
+        && mt_matches_prefix_at(mut db, want, b"\xff\x00", snap, mut t, phase, 5u64)?
+}
+
+priv fn mt_matches_snapshot(mut db: KvDb, want: Vec<MtRow>, keys: Vec<Vec<u8>>, snap: Snapshot, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+    mt_matches_points_at(mut db, want, keys, snap, mut t, phase)?
+        && mt_matches_ranges_at(mut db, want, snap, mut t, phase)?
+        && mt_matches_prefixes_at(mut db, want, snap, mut t, phase)?
+}
+
+/// Applies up to `count` tape-driven decisions: single put, single delete, or one batch of
+/// two or three mixed operations. Returns `false` if the tape draw limit was hit early.
+priv fn mt_random_ops(mut db: KvDb, mut model: Vec<MtRow>, keys: Vec<Vec<u8>>, mut t: std.Tape, tag: u64, step: u64, count: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let n_keys: u64 = keys.len()
+    if n_keys == 0u64 { return true }
+    let at: u64 = step
+    let done: u64 = 0u64
+    let stopped: bool = false
+    while done < count && !stopped {
+        if t.draw_limit_hit() { stopped = true; break }
+        let roll: u64 = t.pick(10u64)
+        if roll < 4u64 {
+            if t.draw_limit_hit() { stopped = true; break }
+            let ki: u64 = t.pick(n_keys)
+            if t.draw_limit_hit() { stopped = true; break }
+            let len_code: u64 = t.pick(7u64)
+            let k: [u8] = keys[ki].view_of()
+            let v: Vec<u8> = mt_val(tag, at + done, ki, len_code)
+            db.put(k, v.view_of())?
+            mt_put(mut model, k, v.view_of())
+        } else if roll < 7u64 {
+            if t.draw_limit_hit() { stopped = true; break }
+            let ki: u64 = t.pick(n_keys)
+            let k: [u8] = keys[ki].view_of()
+            db.delete(k)?
+            mt_delete(mut model, k)
+        } else {
+            if t.draw_limit_hit() { stopped = true; break }
+            let batch: WriteBatch = WriteBatch.new()
+            let ops: u64 = 2u64 + t.pick(2u64)
+            let j: u64 = 0u64
+            while j < ops {
+                if t.draw_limit_hit() { stopped = true; break }
+                let ki: u64 = t.pick(n_keys)
+                if t.draw_limit_hit() { stopped = true; break }
+                let is_put: bool = t.bool()
+                if is_put {
+                    if t.draw_limit_hit() { stopped = true; break }
+                    let len_code: u64 = t.pick(7u64)
+                    let k: [u8] = keys[ki].view_of()
+                    let v: Vec<u8> = mt_val(tag, at + done, ki, len_code)
+                    batch.put(k, v.view_of())
+                    mt_put(mut model, k, v.view_of())
+                } else {
+                    let k: [u8] = keys[ki].view_of()
+                    batch.delete(k)
+                    mt_delete(mut model, k)
+                }
+                j += 1u64
+            }
+            if j > 0u64 { db.write_batch(batch)? }
+        }
+        done += 1u64
+    }
+    !stopped
+}
+
+priv fn mt_run(mut t: std.Tape) -> bool needs { std.sys.Fs } {
+    let tag: u64 = t.pick(256u64)
+    t.show("tag", tag)
+    let cfg: Config = Config {
+        memtable_bytes: 1024u64,
+        blob_threshold: 24u64,
+        l0_trigger: 2u32,
+        l1_max_bytes: 4096u64,
+        level_ratio: 2u64,
+        target_file_bytes: 2048u64,
+        block_size: 256u64,
+        durability: Durability.Async,
+        verify_on_open: VerifyMode.Full,
+        auto_compact: false,
+    }
+    let dir: str = "/mt_model"
+    let keys: Vec<Vec<u8>> = mt_keys()
+    let model: Vec<MtRow> = Vec.new<MtRow>()
+    let opened: Result<KvDb, Error> = try {
+        Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, cfg)? }
+    } catch { err => Result<KvDb, Error>.Err { error: err } }
+    let db: KvDb = match opened {
+        Result.Ok { value } => value,
+        Result.Err { .. } => {
+            t.show("phase", "open")
+            t.show("stage", "fault")
+            return false
+        },
+    }
+    let phase: str = "A"
+    let ok: bool = true
+    let cont: bool = true
+    let failed: Option<Error> = try {
+        // Phase A: every key gets a distinct value, then a flush makes the snapshot cover SSTs.
+        for i in 0u64..keys.len() {
+            let v: Vec<u8> = mt_val(tag, i, i, i)
+            db.put(keys[i].view_of(), v.view_of())?
+            mt_put(mut model, keys[i].view_of(), v.view_of())
+        }
+        db.flush()?
+        ok = mt_matches_all(mut db, model, keys, mut t, "A")?
+
+        if ok {
+            phase = "B"
+            let snap1: Snapshot = db.snapshot()
+            let rows1: Vec<MtRow> = mt_rows_all(model)
+
+            // Phase B: overwrite and delete underneath the pinned snapshot, then compact past it.
+            let b: Option<Error> = try {
+                cont = mt_random_ops(mut db, mut model, keys, mut t, tag, 16u64, 20u64)?
+                if cont {
+                    db.flush()?
+                    db.compact()?
+                    ok = mt_matches_snapshot(mut db, rows1, keys, snap1, mut t, "B_snap1")?
+                        && mt_matches_all(mut db, model, keys, mut t, "B")?
+                }
+                Option<Error>.None
+            } catch { err => Option<Error>.Some { value: err } }
+            if b is Option.Some(err) {
+                let _ = mt_release_ok(mut db, move snap1)
+                fail err
+            }
+
+            if ok && cont {
+                phase = "C"
+                let snap2: Snapshot = db.snapshot()
+                let rows2: Vec<MtRow> = mt_rows_all(model)
+
+                // Phase C: two live snapshots, more batches, another compaction.
+                let c: Option<Error> = try {
+                    cont = mt_random_ops(mut db, mut model, keys, mut t, tag, 36u64, 16u64)?
+                    if cont {
+                        db.flush()?
+                        db.compact()?
+                        ok = mt_matches_snapshot(mut db, rows1, keys, snap1, mut t, "C_snap1")?
+                            && mt_matches_snapshot(mut db, rows2, keys, snap2, mut t, "C_snap2")?
+                            && mt_matches_all(mut db, model, keys, mut t, "C")?
+                    }
+                    Option<Error>.None
+                } catch { err => Option<Error>.Some { value: err } }
+                let rel_c1: bool = mt_release_ok(mut db, move snap1)
+                ok = ok && rel_c1
+                if c is Option.Some(err) {
+                    let _ = mt_release_ok(mut db, move snap2)
+                    fail err
+                }
+
+                if ok && cont {
+                    phase = "D"
+                    // Phase D: snap2 must still hold after snap1 is released and compaction runs again.
+                    let d: Option<Error> = try {
+                        cont = mt_random_ops(mut db, mut model, keys, mut t, tag, 52u64, 8u64)?
+                        if cont {
+                            db.flush()?
+                            db.compact()?
+                            ok = mt_matches_snapshot(mut db, rows2, keys, snap2, mut t, "D_snap2")?
+                                && mt_matches_all(mut db, model, keys, mut t, "D")?
+                        }
+                        Option<Error>.None
+                    } catch { err => Option<Error>.Some { value: err } }
+                    let rel_d: bool = mt_release_ok(mut db, move snap2)
+                    if d is Option.Some(err) {
+                        fail err
+                    }
+                    ok = ok && rel_d
+                } else {
+                    let rel_d2: bool = mt_release_ok(mut db, move snap2)
+                    ok = ok && rel_d2
+                }
+            } else {
+                let rel_b: bool = mt_release_ok(mut db, move snap1)
+                ok = ok && rel_b
+            }
+        }
+
+        if ok && cont {
+            phase = "E"
+            // Phase E: leave a final batch only in the WAL, so reopen exercises replay plus tables.
+            cont = mt_random_ops(mut db, mut model, keys, mut t, tag, 60u64, 6u64)?
+            if cont {
+                let active: u64 = db.stats().active_snapshots
+                if active != 0u64 {
+                    t.show("phase", "E")
+                    t.show("stage", "active_snapshots")
+                    t.show("active_snapshots", active)
+                    ok = false
+                } else {
+                    ok = mt_matches_all(mut db, model, keys, mut t, "E")?
+                }
+            }
+        }
+        Option<Error>.None
+    } catch { err => Option<Error>.Some { value: err } }
+    let close_fault: Option<Error> = try {
+        db.close()?
+        Option<Error>.None
+    } catch { err => Option<Error>.Some { value: err } }
+    if failed is Option.Some {
+        t.show("phase", phase)
+        t.show("stage", "fault")
+        return false
+    }
+    if close_fault is Option.Some {
+        t.show("phase", "close")
+        t.show("stage", "fault")
+        return false
+    }
+    if !ok { return false }
+    if !cont { return true }
+
+    let re_opened: Result<KvDb, Error> = try {
+        Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, cfg)? }
+    } catch { err => Result<KvDb, Error>.Err { error: err } }
+    let reopened: KvDb = match re_opened {
+        Result.Ok { value } => value,
+        Result.Err { .. } => {
+            t.show("phase", "reopen")
+            t.show("stage", "fault")
+            return false
+        },
+    }
+    let re_ok: bool = true
+    let re_failed: Option<Error> = try {
+        reopened.fsck()?
+        re_ok = mt_matches_all(mut reopened, model, keys, mut t, "reopen")?
+        Option<Error>.None
+    } catch { err => Option<Error>.Some { value: err } }
+    let re_close: Option<Error> = try {
+        reopened.close()?
+        Option<Error>.None
+    } catch { err => Option<Error>.Some { value: err } }
+    if re_failed is Option.Some {
+        t.show("phase", "reopen_fsck")
+        t.show("stage", "fault")
+        return false
+    }
+    if re_close is Option.Some {
+        t.show("phase", "reopen_close")
+        t.show("stage", "fault")
+        return false
+    }
+    re_ok
+}
+
+test "model: binary prefix keys match a sorted oracle across batches, snapshots, compaction and reopen" {
+    let proof: verify.Proof<()> = verify.check(
+        name: "kv_model_binary_prefix",
+        seed: 0x9e37_79b9_7f4a_7c15u64,
+        trials: 8u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        provide { std.sys.MemFs } { mt_run(mut t) }
+    }
+    proof.assert_ok()
+}
+
+/// 3-byte big-endian key, so consecutive keys share long prefixes and a partitioned level splits
+/// them across several small tables.
+priv fn mt_key3(n: u64) -> Vec<u8> {
+    let k: Vec<u8> = Vec.with_capacity<u8>(3u64)
+    k.push(((n >> 16u64) & 255u64).to_u8())
+    k.push(((n >> 8u64) & 255u64).to_u8())
+    k.push((n & 255u64).to_u8())
+    k
+}
+
+priv fn mt_each_bytes(es: Vec<Entry>) -> u64 {
+    let sum: u64 = 0u64
+    for i in 0u64..es.len() { sum = sum + es[i].key.view_of().len + es[i].value.view_of().len }
+    sum
+}
+
+priv fn mt_check_scan_each(db: KvDb, lo: [u8], hi: [u8]) needs { std.sys.Fs, std.r#test.Asserts } fails { Error } {
+    let from: Option<[u8]> = if lo.len() > 0u64 { .Some(lo) } else { .None }
+    let to: Option<[u8]> = if hi.len() > 0u64 { .Some(hi) } else { .None }
+    let want: Vec<Entry> = db.scan(from, to)?
+    let got: Vec<Entry> = Vec.with_capacity<Entry>(want.len())
+    let sc: ScanStats = db.scan_each(from, to, |k: [u8], v: [u8]| {
+        got.push(Entry { key: owned_vec(k), value: owned_vec(v) })
+    })?
+    assert sc.rows == want.len()
+    assert sc.bytes == mt_each_bytes(want)
+    assert mh_entries_eq(got.view_of(), want.view_of())
+}
+
+priv fn mt_check_prefix_each(db: KvDb, prefix: [u8]) needs { std.sys.Fs, std.r#test.Asserts } fails { Error } {
+    let want: Vec<Entry> = db.scan_prefix(prefix)?
+    let got: Vec<Entry> = Vec.with_capacity<Entry>(want.len())
+    let sc: ScanStats = db.scan_prefix_each(prefix, |k: [u8], v: [u8]| {
+        got.push(Entry { key: owned_vec(k), value: owned_vec(v) })
+    })?
+    assert sc.rows == want.len()
+    assert sc.bytes == mt_each_bytes(want)
+    assert mh_entries_eq(got.view_of(), want.view_of())
+}
+
+/// A partitioned level of many small, strictly disjoint tables is streamed table after table
+/// instead of by a k-way merge. Every streaming scan and `scan_stats` must agree exactly with
+/// the collecting scans, blob values and 0xff/empty bounds included.
+test "model: streaming scans over a disjoint multi-table level match collecting scans" {
+    provide { std.sys.MemFs } {
+        let opts: Config = Config {
+            memtable_bytes: 1024u64, blob_threshold: 24u64, l0_trigger: 2u32,
+            l1_max_bytes: 1_048_576u64, level_ratio: 4u64, target_file_bytes: 512u64,
+            block_size: 128u64, durability: Durability.Async, verify_on_open: VerifyMode.Full,
+            auto_compact: false,
+        }
+        let db: KvDb = KvDb.open_with("/kv_disjoint_each", opts)?
+        let n: u64 = 512u64
+        let failed: Option<Error> = try {
+            for i in 0u64..n {
+                let k: Vec<u8> = mt_key3(i)
+                let v: Vec<u8> = mt_val(3u64, i, i, i)
+                db.put(k.view_of(), v.view_of())?
+                if i % 64u64 == 63u64 { db.flush()? }
+            }
+            db.compact()?
+            assert db.count()? == n
+            mt_check_scan_each(db, b"", b"")?
+            mt_check_scan_each(db, b"", b"\x00\x80")?
+            mt_check_scan_each(db, b"\x00\x10", b"\x00\x20")?
+            mt_check_scan_each(db, b"\x00\xf0", b"")?
+            mt_check_scan_each(db, b"\xff", b"")?
+            mt_check_prefix_each(db, b"")?
+            mt_check_prefix_each(db, b"\x00")?
+            mt_check_prefix_each(db, b"\x00\x01")?
+            mt_check_prefix_each(db, b"\x00\x01\xff")?
+            mt_check_prefix_each(db, b"\xff")?
+            // Higher, disjoint L0 keys follow L1. A tombstone spanning the same keys
+            // then forces the ordinary merge; both paths must agree with collecting.
+            db.put(b"\xff", b"tail")?
+            db.put(b"\xff\xff\x00", b"last")?
+            db.flush()?
+            mt_check_scan_each(db, b"", b"")?
+            mt_check_prefix_each(db, b"\xff")?
+            mt_check_prefix_each(db, b"\xff\xff")?
+            db.delete(b"\x00\x00\x02")?
+            db.flush()?
+            mt_check_scan_each(db, b"", b"")?
+            mt_check_prefix_each(db, b"\x00\x00")?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        let close_fault: Option<Error> = try {
+            db.close()?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        if failed is Option.Some(e) { fail e }
+        if close_fault is Option.Some(e) { fail e }
+    }
+}

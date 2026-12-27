@@ -1,0 +1,170 @@
+/// Deterministic unit tests for `pkg/schedule/budget.blood`: token accounting, saturation,
+/// structural `Portable + Shareable`, zero-allocation churn, and concurrent spending.
+namespace schedule
+
+priv fn budget_check_portable_shareable<T: std.Portable + std.Shareable>(_x: T) {}
+
+test "RetryBudget constructors clamp initial balance and expose capacity and reward" {
+    let b = RetryBudget.new(10, 3)
+    assert b.capacity() == 10
+    assert b.reward() == 3
+    assert b.available() == 10
+    budget_check_portable_shareable<RetryBudget>(b)
+
+    let clamped = RetryBudget.with_initial(5, 9, 2)
+    assert clamped.capacity() == 5
+    assert clamped.reward() == 2
+    assert clamped.available() == 5
+
+    let partial = RetryBudget.with_initial(5, 2, 1)
+    assert partial.available() == 2
+
+    let empty = RetryBudget.with_initial(0, 7, 4)
+    assert empty.capacity() == 0
+    assert empty.reward() == 4
+    assert empty.available() == 0
+    assert !empty.try_spend(1u64)
+    assert empty.try_spend(0u64)
+    assert empty.deposit(std.u64.MAX) == 0
+    assert empty.record_success() == 0
+
+    let zeroed = RetryBudget.new(0, 0)
+    assert zeroed.available() == 0
+    assert !zeroed.try_spend(1u64)
+    assert zeroed.try_spend(0u64)
+
+    RetryBudget.close(move b)
+    RetryBudget.close(move clamped)
+    RetryBudget.close(move partial)
+    RetryBudget.close(move empty)
+    RetryBudget.close(move zeroed)
+}
+
+test "RetryBudget deposit saturates, record_success refills, and try_spend is exact" {
+    let b = RetryBudget.with_initial(10, 4, 2)
+    budget_check_portable_shareable<RetryBudget>(b)
+    assert b.deposit(0u64) == 4
+    assert b.deposit(3u64) == 7
+    assert b.available() == 7
+    assert b.record_success() == 9
+    assert b.record_success() == 10
+    assert b.deposit(1u64) == 10
+    assert b.deposit(std.u64.MAX) == 10
+    assert b.available() == 10
+
+    assert b.try_spend(4u64)
+    assert b.available() == 6
+    assert !b.try_spend(7u64)
+    assert b.available() == 6
+    assert b.try_spend(std.u64.MAX) == false
+    assert b.available() == 6
+    assert b.try_spend(6u64)
+    assert b.available() == 0
+    assert !b.try_spend(1u64)
+    assert b.available() == 0
+    assert b.try_spend(0u64)
+    assert b.available() == 0
+
+    assert b.deposit(1u64) == 1
+    assert b.try_spend(1u64)
+    assert b.available() == 0
+    RetryBudget.close(move b)
+}
+
+test "RetryBudget deposit and try_spend stay exact at u64.MAX capacity" {
+    let big = RetryBudget.with_initial(std.u64.MAX, std.u64.MAX - 5u64, 10u64)
+    assert big.available() == std.u64.MAX - 5u64
+    assert big.deposit(10u64) == std.u64.MAX
+    assert big.available() == std.u64.MAX
+    assert big.record_success() == std.u64.MAX
+    assert big.deposit(std.u64.MAX) == std.u64.MAX
+    assert big.try_spend(std.u64.MAX)
+    assert big.available() == 0
+    assert !big.try_spend(1u64)
+    assert big.available() == 0
+    RetryBudget.close(move big)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_churn_zero_alloc(rounds: u64) -> u64 {
+    let checks: u64 = 0
+    for _i in 0..rounds {
+        let b = RetryBudget.with_initial(4u64, 2u64, 1u64)
+        if b.try_spend(1u64) {
+            checks += 1u64
+        }
+        if b.record_success() == 2u64 {
+            checks += 1u64
+        }
+        if b.available() == 2u64 {
+            checks += 1u64
+        }
+    }
+    checks
+}
+
+test "RetryBudget churns many budgets with zero heap allocations and no slot leaks" {
+    // 70_000 exceeds the host global slot table's 65_536 entries, so any leaked process-global
+    // slot would trap partway through; @budget(max_heap_allocs: 0) proves zero heap allocations.
+    let rounds: u64 = 70_000u64
+    assert budget_churn_zero_alloc(rounds) == rounds * 3u64
+
+    // Escaping ownership works through std.sync.Shared.new while borrowing is zero-overhead.
+    let sh = std.sync.Shared.new<RetryBudget>(RetryBudget.new(6, 2))
+    assert std.sync.Shared.with<RetryBudget, bool>(sh, |b: RetryBudget| -> bool { b.try_spend(2u64) })
+    assert std.sync.Shared.with<RetryBudget, u64>(sh, |b: RetryBudget| -> u64 {
+        assert b.available() == 4u64
+        b.record_success()
+    }) == 6u64
+    std.sync.Shared.release<RetryBudget>(move sh)
+}
+
+priv fn budget_spend_worker(b: RetryBudget, tries: u64) -> u64 {
+    let spent: u64 = 0
+    for _ in 0..tries {
+        if b.try_spend(1u64) {
+            spent += 1u64
+        }
+    }
+    spent
+}
+
+test "RetryBudget multi-task try_spend borrowing one budget under Tasks.Deterministic never exceeds capacity" {
+    let b = RetryBudget.new(37, 0)
+    budget_check_portable_shareable<RetryBudget>(b)
+    let total: u64 = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        scope {
+            let f1 = fork { budget_spend_worker(b, 100u64) }
+            let f2 = fork { budget_spend_worker(b, 100u64) }
+            let f3 = fork { budget_spend_worker(b, 100u64) }
+            let f4 = fork { budget_spend_worker(b, 100u64) }
+            let r1: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f1).ok() ?? 0u64
+            let r2: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f2).ok() ?? 0u64
+            let r3: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f3).ok() ?? 0u64
+            let r4: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f4).ok() ?? 0u64
+            r1 + r2 + r3 + r4
+        }
+    }
+    assert total == 37
+    assert b.available() == 0
+    RetryBudget.close(move b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_budget_zero_alloc() {
+    let fresh = RetryBudget.new(8, 3)
+    assert fresh.available() == 8
+    assert fresh.try_spend(4)
+    assert !fresh.try_spend(5)
+    assert fresh.try_spend(0)
+    assert fresh.available() == 4
+    assert fresh.record_success() == 7
+    assert fresh.deposit(std.u64.MAX) == 8
+
+    let clamped = RetryBudget.with_initial(5, 9, 2)
+    assert clamped.available() == 5
+}
+
+test "schedule.budget: entry points perform zero heap allocations" {
+    exercise_budget_zero_alloc()
+}

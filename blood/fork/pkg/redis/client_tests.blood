@@ -1,0 +1,883 @@
+/// Deterministic in-memory client, pipelining, out-of-band push, and error-recovery tests over `std.sim.SimNet`.
+namespace redis
+
+priv fn sim_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let server_fd = try { std.sys.Net.accept(listener)? } catch {
+        err => {
+            std.sys.Net.close_quiet(move client_fd)
+            fail err
+        }
+    }
+    (client_fd, server_fd)
+}
+
+priv fn srv_send(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    let res: Result<(), std.sys.IoError> = try { std.sys.Net.send(fd, data)?; .Ok(()) } catch { err => .Err(err) }
+    assert res is .Ok(())
+}
+
+priv fn srv_read_all(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Net.readable(fd)? > 0 {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+        if n == 0 { break }
+    }
+    buf.into_vec()
+}
+
+priv layer TestNet = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+}
+
+priv fn close_client(move client: Client, move sfd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    client.close()
+    std.sys.Net.close_quiet(move sfd)
+}
+
+priv fn connect_result(cfg: Config) -> Result<(), Error>
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    } {
+    let client = try { Client.connect(cfg)? } catch { err => return .Err(err) }
+    client.close()
+    .Ok(())
+}
+
+priv fn assert_ping_pong(mut client: Client, sfd: std.os.Fd)
+    needs { std.test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    srv_send(sfd, "+PONG\r\n")
+    std.test.assert_eq_str("ping reply", client.ping()?, "PONG")
+}
+
+priv fn bulk_value(s: str) -> Value { .Bulk(std.bytes.of_str(s)) }
+
+test "TLS connect rejects numeric IPv4 aliases before DNS or TCP" {
+    provide { TestNet, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        for (host, mode) in [
+            ("0x7f000001", TlsMode.VerifyFull), ("127.0.0.0x1", TlsMode.Require),
+            ("127.0x.0x.0x1", TlsMode.VerifyFull), ("0X.", TlsMode.Require),
+        ] {
+            let cfg = Config { host: host.clone(), tls: mode }
+            assert connect_result(cfg) is .Err(.Tls(_))
+            let explicit: Result<(), Error> = try {
+                let client = Client.connect_with_roots(cfg, tls.TrustStore.new())?
+                client.close()
+                .Ok(())
+            } catch { err => .Err(err) }
+            assert explicit is .Err(.Tls(_))
+        }
+        for host in ["127.0.0.1", "[::1]"] {
+            assert connect_result(Config { host: host.clone(), tls: .VerifyFull }) is .Err(.Config(_))
+        }
+        assert connect_result(Config { host: "www.0x.0x", tls: .VerifyFull }) is .Err(.Io(_))
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "Client RESP3 HELLO handshake, typed commands, push inbox, and clean close" {
+    provide { TestNet } {
+        let (cfd, sfd) = sim_pair()?
+        defer std.sys.Net.close_quiet(move sfd)
+
+        // Pre-stage HELLO 3 + SELECT 2 replies
+        srv_send(sfd, "%2\r\n$7\r\nversion\r\n$6\r\n8.10.2\r\n$2\r\nid\r\n:42\r\n+OK\r\n")
+        let cfg = Config {
+            password: "pw",
+            db: 2,
+            protocol: .Resp3,
+            client_name: "bench",
+            max_queued_pushes: 2,
+        }
+        let client = Client.connect_with_fd(cfg, move cfd)?
+        defer client.close()
+
+        assert client.protocol() == .Resp3
+        assert client.server_version() == "8.10.2"
+        assert client.client_id() == 42
+
+        let hs_str = std.bytes.to_str(srv_read_all(sfd)?.view_of())?
+        assert hs_str == "*7\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$7\r\ndefault\r\n$2\r\npw\r\n$7\r\nSETNAME\r\n$5\r\nbench\r\n*2\r\n$6\r\nSELECT\r\n$1\r\n2\r\n"
+
+        // Interleave 3 out-of-band push frames before a GET reply (cap=2 -> 1 dropped)
+        srv_send(sfd, ">2\r\n+p\r\n:1\r\n>2\r\n+p\r\n:2\r\n>2\r\n+p\r\n:3\r\n$5\r\nhello\r\n")
+        assert client.get_str("k1")? == .Some("hello")
+        assert client.dropped_pushes() == 1
+        assert client.queued_pushes() == 2
+        assert client.pop_push() == .Some([.SimpleString("p"), .Int(2)])
+        assert client.pop_push() == .Some([.SimpleString("p"), .Int(3)])
+        assert client.pop_push() == .None
+
+        // Attribute-wrapped integer reply transparently unwrapped
+        srv_send(sfd, "|1\r\n+key\r\n+val\r\n:99\r\n")
+        assert client.incr("cnt")? == 99
+
+        // Server error mapped cleanly to Error.Server without closing client
+        srv_send(sfd, "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+        assert (try client.incr("strkey")) is .Err(.Server(_))
+        assert !client.is_closed()
+
+        // Connection still usable right after ServerError
+        assert_ping_pong(mut client, sfd)?
+    }
+}
+
+priv fn null_values(n: u64) -> Vec<Value> {
+    let out: Vec<Value> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(.Null)
+    }
+    out
+}
+
+test "RESP value byte estimation and push inbox cumulative byte cap" {
+    let nested: Value = .Map([MapEntry { key: .SimpleString("k"), value: .Array([.Null, .Bulk([1u8, 2u8, 3u8])]) }])
+    let (_, nested_bytes) = measure_value_bytes(move nested)
+    assert nested_bytes == 228u64
+    let attributed: Value = .Attributed([AttributedValue {
+        attrs: [MapEntry { key: .SimpleString("a"), value: .Int(1) }],
+        value: .Set([.Null]),
+    }])
+    let (_, attributed_bytes) = measure_value_bytes(move attributed)
+    assert attributed_bytes == 225u64
+
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp2 })?
+        defer close_client(move client, move sfd)
+        push_inbox_record(mut client, [.SimpleString("keep")])
+        assert client.queued_push_bytes == 68u64
+        push_inbox_record(mut client, [.Bulk(Vec.filled(MAX_QUEUED_PUSH_BYTES, 0u8))])
+        assert client.queued_pushes() == 1
+        assert client.queued_push_bytes == 68u64
+        assert client.dropped_pushes() == 1
+        assert client.pop_push() == .Some([.SimpleString("keep")])
+        assert client.queued_push_bytes == 0
+
+        let count: u64 = 262_144u64
+        push_inbox_record(mut client, null_values(count))
+        let entry_bytes: u64 = 32u64 + count * 32u64
+        assert client.queued_push_bytes == entry_bytes
+        push_inbox_record(mut client, null_values(count))
+        assert client.queued_pushes() == 1
+        assert client.queued_push_bytes == entry_bytes
+        assert client.dropped_pushes() == 2
+        let .Some(retained) = client.pop_push() else { assert false; return }
+        assert retained.len() == count
+        assert client.queued_push_bytes == 0
+    }
+}
+
+priv fn large_attributed_value(count: u64) -> Value {
+    let wrapped: Vec<AttributedValue> = Vec.with_capacity(count)
+    for _ in 0..count {
+        wrapped.push(AttributedValue {
+            attrs: [MapEntry { key: .Array([]), value: .Null }],
+            value: .Null,
+        })
+    }
+    .Attributed(wrapped)
+}
+
+test "Client push sizing is single-pass and eviction uses cached byte charges" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp2, max_queued_pushes: 1 })?
+        defer close_client(move client, move sfd)
+        let count: u64 = 2_000
+        let entry_bytes: u64 = 64u64 + count * 160u64
+        push_inbox_record(mut client, [large_attributed_value(count)])
+        assert client.queued_push_bytes == entry_bytes
+        assert client.push_bytes.len() == 1
+
+        push_inbox_record(mut client, [large_attributed_value(count)])
+        assert client.queued_pushes() == 1
+        assert client.queued_push_bytes == entry_bytes
+        assert client.dropped_pushes() == 1
+        assert client.pop_push() == .Some([large_attributed_value(count)])
+        assert client.queued_push_bytes == 0
+        assert client.push_bytes.len() == 0
+    }
+}
+test "Client pipeline executes mixed commands and preserves sync across per-slot ServerError" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp2 })?
+        defer close_client(move client, move sfd)
+        let pipe = Pipeline.new()
+        pipe.set("a", "1")
+        pipe.get("a")
+        pipe.incr("bad")
+        pipe.ping()
+        assert pipe.len() == 4
+
+        srv_send(sfd, "+OK\r\n$1\r\n1\r\n-ERR value is not an integer or out of range\r\n+PONG\r\n")
+        let res = client.exec_pipeline(move pipe)?
+        assert res.len() == 4
+        assert res[0] == .Ok(.SimpleString("OK"))
+        assert res[1] == .Ok(.Bulk(std.bytes.of_str("1")))
+        assert res[2] is .Err(_)
+        assert res[3] == .Ok(.SimpleString("PONG"))
+
+        // Tape pipeline reuse test
+        let pipe2 = Pipeline.new()
+        pipe2.incr("x")
+        pipe2.get("y")
+        srv_send(sfd, ":7\r\n$-1\r\n")
+        let tape = RespTape.new()
+        let roots = client.exec_pipeline_tape(move pipe2, mut tape)?
+        assert roots.len() == 2
+        assert tape.int_of(roots[0]) == 7
+        assert tape.node(roots[1]).kind() == .Null
+    }
+}
+
+test "Client marks connection closed on protocol error or EOF and refuses reuse" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp2 })?
+        defer close_client(move client, move sfd)
+        srv_send(sfd, "!bad\r\n")
+        assert (try client.ping()) is .Err(.Protocol(_))
+        assert client.is_closed()
+
+        assert (try client.ping()) == .Err(.Closed)
+
+        // Clean server EOF maps to UnexpectedEof, marks closed, and refuses reuse.
+        let (client2, sfd2) = open_pubsub_with(Config { protocol: .Resp2 })?
+        defer close_client(move client2, move sfd2)
+        std.sys.Net.shutdown_write(sfd2)?
+        assert (try client2.ping()) == .Err(.Protocol(.UnexpectedEof))
+        assert client2.is_closed()
+        assert (try client2.ping()) == .Err(.Closed)
+    }
+}
+
+test "Client RESP3 HELLO reserves capacity before AUTH and long SETNAME" {
+    provide { TestNet } {
+        let (cfd, sfd) = sim_pair()?
+        defer std.sys.Net.close_quiet(move sfd)
+        srv_send(sfd, "%2\r\n$7\r\nversion\r\n$6\r\n8.10.2\r\n$2\r\nid\r\n:42\r\n")
+
+        let client_name: str = std.text.repeat("n", 4096u64)
+        let client = Client.connect_with_fd(Config {
+            password: "secret",
+            protocol: .Resp3,
+            client_name: client_name.clone(),
+        }, move cfd)?
+        defer client.close()
+
+        // The complete 4324-byte upper bound was reserved while tx still held no credentials;
+        // run_handshake also asserts that encoding HELLO through SETNAME keeps that capacity.
+        assert client.tx.cap() >= 4324u64
+        let req = std.bytes.to_str(srv_read_all(sfd)?.view_of())?
+        let expected: str = "*7\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$7\r\ndefault\r\n$6\r\nsecret\r\n$7\r\nSETNAME\r\n$4096\r\n${client_name}\r\n"
+        assert req == expected
+    }
+}
+
+test "Client RESP2 AUTH/SETNAME/SELECT handshake and RESP2 HGETALL/ZRANGE decoding" {
+    provide { TestNet } {
+        let (cfd, sfd) = sim_pair()?
+        defer std.sys.Net.close_quiet(move sfd)
+
+        // Pre-stage AUTH + CLIENT SETNAME + SELECT replies
+        srv_send(sfd, "+OK\r\n+OK\r\n+OK\r\n")
+        let cfg = Config {
+            username: "svc",
+            password: "secret",
+            db: 3,
+            protocol: .Resp2,
+            client_name: "r2-client",
+        }
+        let client = Client.connect_with_fd(cfg, move cfd)?
+        defer client.close()
+        assert client.protocol() == .Resp2
+
+        let req = std.bytes.to_str(srv_read_all(sfd)?.view_of())?
+        assert req.contains("AUTH")
+        assert req.contains("svc")
+        assert req.contains("SETNAME")
+        assert req.contains("SELECT")
+
+        // RESP2 flat HGETALL array
+        srv_send(sfd, "*4\r\n$2\r\nf1\r\n$2\r\nv1\r\n$2\r\nf2\r\n$2\r\nv2\r\n")
+        assert client.hgetall("hk")? == [("f1", "v1"), ("f2", "v2")]
+
+        // RESP2 flat ZRANGE WITHSCORES array
+        srv_send(sfd, "*4\r\n$1\r\na\r\n$3\r\n1.5\r\n$1\r\nb\r\n$3\r\n2.5\r\n")
+        let z = client.zrange_with_scores("zk", 0, -1)?
+        assert z.len() == 2
+        assert z[0].member == "a" && z[0].score == 1.5
+        assert z[1].member == "b" && z[1].score == 2.5
+    }
+}
+
+test "Client exec_pipeline_ok drains all replies on mid-batch error and preserves sync" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp2 })?
+        defer close_client(move client, move sfd)
+        let p = Pipeline.new()
+        p.set("a", "1")
+        p.incr("bad")
+        p.set("b", "2")
+        srv_send(sfd, "+OK\r\n-WRONGTYPE wrong\r\n+OK\r\n")
+        assert (try client.exec_pipeline_ok(move p)) is .Err(.Server(se)) && se.is_wrong_type()
+        assert !client.is_closed()
+
+        // Connection stays synchronized for next command!
+        assert_ping_pong(mut client, sfd)?
+    }
+}
+
+test "Client handles fragmented 1-byte server responses over SimNet" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp2 })?
+        defer close_client(move client, move sfd)
+        // Stage the full reply while healthy, then force 1-byte short I/O so both the request
+        // write and the 22-byte reply read take multiple recv_upto calls instead of one coalesced read.
+        let wire: [u8] = "*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n"
+        srv_send(sfd, wire)
+        let req_wire: [u8] = "*3\r\n$4\r\nMGET\r\n$2\r\nk1\r\n$2\r\nk2\r\n"
+        let expected_draws: u64 = (req_wire.len() - 1u64) + (wire.len() - 1u64)
+        std.sim.TapeCtrl.load_strict(Vec.filled<u64>(expected_draws, 1u64))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
+        let res = client.mget_str(["k1", "k2"])?
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert std.sim.TapeCtrl.check_exact() is .None
+        assert srv_read_all(sfd)?.view_of() == req_wire
+        assert res == [.Some("foo"), .Some("bar")]
+    }
+}
+
+test "Client exec_pipeline_ok handles fragmented replies across multiple recvs without corrupting tape" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp2 })?
+        defer close_client(move client, move sfd)
+        let p = Pipeline.new()
+        p.get("k1")
+        p.incr("bad")
+        p.get("k2")
+        p.get("k3")
+
+        // Fragment a multi-slot batch with bulk strings, an array, and a ServerError into 2-byte TCP segments
+        let wire: [u8] = "$11\r\nhello_world\r\n-WRONGTYPE wrong kind\r\n*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n$6\r\nsecond\r\n"
+        let req_len: u64 = p.wire_bytes()
+        let off: u64 = 0
+        while off < wire.len() {
+            let end = std.num.min<u64>(off + 2, wire.len())
+            srv_send(sfd, wire[off..end])
+            off = end
+        }
+        // Force deterministic 1-byte short I/O so the request write and reply reads cross many
+        // recv_upto calls; all pre-sent bytes must not collapse into a single read.
+        let expected_draws: u64 = (req_len - 1u64) + (wire.len() - 1u64)
+        std.sim.TapeCtrl.load_strict(Vec.filled<u64>(expected_draws, 1u64))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
+        let res = try client.exec_pipeline_ok(move p)
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert std.sim.TapeCtrl.check_exact() is .None
+        assert srv_read_all(sfd)?.len() == req_len
+        assert res is .Err(.Server(se)) && se.is_wrong_type()
+        assert !client.is_closed()
+
+        // Connection stays synchronized for subsequent commands
+        assert_ping_pong(mut client, sfd)?
+    }
+}
+
+test "Client get_str InvalidUtf8 on fast path fails closed" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp2 })?
+        defer close_client(move client, move sfd)
+        // Valid RESP bulk frame containing non-UTF-8 bytes is a fatal protocol error.
+        let wire: [u8] = [
+            '$', '2', '\r', '\n', 0xff, 0xfe, '\r', '\n',
+            '+', 'P', 'O', 'N', 'G', '\r', '\n',
+        ]
+        srv_send(sfd, wire)
+        assert (try client.get_str("bin")) == .Err(.Protocol(.InvalidUtf8))
+        assert client.is_closed()
+        assert (try client.ping()) == .Err(.Closed)
+    }
+}
+
+test "Client get_str fragmented InvalidUtf8 fails closed" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp2 })?
+        defer close_client(move client, move sfd)
+        let wire: [u8] = ['$', '2', '\r', '\n', 0xff, 0xfe, '\r', '\n']
+        let request: [u8] = "*2\r\n$3\r\nGET\r\n$3\r\nbin\r\n"
+        srv_send(sfd, wire)
+        let draws: u64 = (request.len() - 1u64) + (wire.len() - 1u64)
+        std.sim.TapeCtrl.load_strict(Vec.filled<u64>(draws, 1u64))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
+        let res = try client.get_str("bin")
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert std.sim.TapeCtrl.check_exact() is .None
+        assert res == .Err(.Protocol(.InvalidUtf8))
+        assert client.is_closed()
+    }
+}
+
+test "Client nested empty aggregate at the push materialization ceiling fails closed" {
+    provide { TestNet } {
+        let cfg = Config { protocol: .Resp2, limits: Limits { max_depth: MAX_RESP_DEPTH } }
+        let (client, sfd) = open_pubsub_with(cfg)?
+        defer close_client(move client, move sfd)
+        let wire = std.bytes.Bytes.new()
+        wire.push_bytes(">1\r\n")
+        for _ in 1..MAX_RESP_DEPTH {
+            wire.push_bytes("*1\r\n")
+        }
+        wire.push_bytes("*0\r\n")
+        srv_send(sfd, wire.view_of())
+        assert (try client.ping()) == .Err(.Protocol(.MaxDepthExceeded))
+        assert client.is_closed()
+    }
+}
+test "Client handles attribute-wrapped RESP3 pushes across commands, pipelines, and next_push" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp3 })?
+        defer close_client(move client, move sfd)
+        // Attribute-wrapped Push interleaved inside exec_pipeline
+        let p = Pipeline.new()
+        p.set("a", "1")
+        p.get("a")
+        srv_send(sfd, "|1\r\n+meta\r\n:1\r\n>2\r\n+ch\r\n+m1\r\n+OK\r\n|1\r\n+meta\r\n:2\r\n>2\r\n+ch\r\n+m2\r\n$1\r\n1\r\n")
+        assert client.exec_pipeline(move p)? == [.Ok(.SimpleString("OK")), .Ok(bulk_value("1"))]
+        assert client.queued_pushes() == 2
+        assert client.pop_push() == .Some([.SimpleString("ch"), .SimpleString("m1")])
+        assert client.pop_push() == .Some([.SimpleString("ch"), .SimpleString("m2")])
+
+        // Attribute-wrapped Push inside exec_pipeline_tape
+        let p2 = Pipeline.new()
+        p2.incr("x")
+        p2.incr("y")
+        srv_send(sfd, "|1\r\n+k\r\n+v\r\n>2\r\n+ev\r\n:9\r\n:10\r\n|1\r\n+ttl\r\n:5\r\n:20\r\n")
+        let tape = RespTape.new()
+        let roots = client.exec_pipeline_tape(move p2, mut tape)?
+        assert roots.len() == 2
+        assert tape.int_of(roots[0]) == 10
+        assert tape.int_of(roots[1]) == 20
+        assert client.pop_push() == .Some([.SimpleString("ev"), .Int(9)])
+
+        // Direct next_push unwraps attribute-wrapped push
+        srv_send(sfd, "|1\r\n+src\r\n+srv\r\n>2\r\n+msg\r\n$2\r\nhi\r\n")
+        assert client.next_push()? == [.SimpleString("msg"), .Bulk(std.bytes.of_str("hi"))]
+    }
+}
+
+test "Client large pipeline (>16 KiB) preserves exact submission order over interleaved flush" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp2 })?
+        defer close_client(move client, move sfd)
+        let count: u64 = 450
+        let pipe = Pipeline.with_capacity(24_000)
+        let rep = std.bytes.Bytes.with_capacity(4096)
+        for i in 0..count {
+            pipe.set("pipeline:key:0123456789", "payload_value_0123456789abcdef")
+            rep.push_byte(':')
+            rep.push_u64(i)
+            rep.push_bytes("\r\n")
+        }
+        assert pipe.wire_bytes() > 16_384
+        srv_send(sfd, rep.view_of())
+
+        let tape = RespTape.new()
+        let roots = client.exec_pipeline_tape(move pipe, mut tape)?
+        assert roots.len() == count
+        for i in 0..count {
+            assert tape.int_of(roots[i]) == i.to_i64()
+        }
+        assert srv_read_all(sfd)?.len() > 16_384
+    }
+}
+
+test "Client tape-direct typed commands handle RESP3 maps/sets/nested pairs, nulls, and errors" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp3 })?
+        defer close_client(move client, move sfd)
+        // RESP3 Map HGETALL + odd-array error
+        srv_send(sfd, "%2\r\n$2\r\nf1\r\n$2\r\nv1\r\n$2\r\nf2\r\n$2\r\nv2\r\n")
+        assert client.hgetall("hk")? == [("f1", "v1"), ("f2", "v2")]
+        srv_send(sfd, "*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n")
+        assert (try client.hgetall("hk")) is .Err(.TypeMismatch { .. })
+
+        // RESP3 Set SMEMBERS
+        srv_send(sfd, "~2\r\n$3\r\none\r\n$3\r\ntwo\r\n")
+        assert client.smembers("sk")? == ["one", "two"]
+
+        // RESP3 nested [[member, score]] ZRANGE WITHSCORES including Double + inf
+        srv_send(sfd, "*2\r\n*2\r\n$2\r\nm1\r\n,1.5\r\n*2\r\n$2\r\nm2\r\n,inf\r\n")
+        let zr = client.zrange_with_scores("zk", 0, -1)?
+        assert zr.len() == 2
+        assert zr[0].member == "m1" && zr[0].score == 1.5
+        assert zr[1].member == "m2" && zr[1].score == std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+
+        // MGET raw bytes with binary + RESP3 null
+        let mget_wire: [u8] = [
+            '*', '3', '\r', '\n',
+            '$', '2', '\r', '\n', 0x00, 0xff, '\r', '\n',
+            '_', '\r', '\n',
+            '$', '2', '\r', '\n', 'o', 'k', '\r', '\n',
+        ]
+        srv_send(sfd, mget_wire)
+        assert client.mget(["a", "b", "c"])? == [.Some([0x00, 0xff]), .None, .Some(['o', 'k'])]
+
+        // SCAN + ZSCORE + SET NX + INCRBYFLOAT
+        srv_send(sfd, "*2\r\n$2\r\n42\r\n*2\r\n$2\r\nk1\r\n$2\r\nk2\r\n")
+        let sc = client.scan(0, .Some("k*"), .Some(10))?
+        assert sc.cursor == 42 && sc.keys == ["k1", "k2"]
+        srv_send(sfd, "_\r\n")
+        let scan_null = try client.scan(0, .None, .None)
+        assert scan_null == .Err(.TypeMismatch { expected: "2-element scan array", got: "null" })
+
+        srv_send(sfd, "_\r\n,2.75\r\n_\r\n+OK\r\n$4\r\n3.25\r\n")
+        assert client.zscore("zk", "missing")? == .None
+        assert client.zscore("zk", "m1")? == .Some(2.75)
+        assert !client.set_nx("exists", "v")?
+        assert client.set_nx("fresh", "v")?
+        assert client.incr_by_float("f", 0.5)? == 3.25
+    }
+}
+
+priv fn srv_expect_wire(fd: std.os.Fd, want: [u8]) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = srv_read_all(fd)?
+    std.bytes.eq(got.view_of(), want)
+}
+
+priv fn prequeue_push(mut client: Client, sfd: std.os.Fd)
+    needs { std.test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error, std.sys.IoError } {
+    srv_send(sfd, ">3\r\n$7\r\nmessage\r\n$3\r\npre\r\n$1\r\n0\r\n+PONG\r\n")
+    std.test.assert_eq_str("prequeue ping", client.ping()?, "PONG")
+    assert srv_expect_wire(sfd, "*1\r\n$4\r\nPING\r\n")?
+    assert client.queued_pushes() == 1
+}
+
+priv fn subscribe_news_pattern(mut client: Client, sfd: std.os.Fd)
+    needs { std.test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error, std.sys.IoError } {
+    srv_send(sfd, "*3\r\n$10\r\npsubscribe\r\n$6\r\nnews:*\r\n:1\r\n")
+    let ps = client.cmd_strs(["PSUBSCRIBE", "news:*"])?
+    assert ps == confirm_val(.Resp2, "psubscribe", "news:*", 1)
+    assert srv_expect_wire(sfd, "*2\r\n$10\r\nPSUBSCRIBE\r\n$6\r\nnews:*\r\n")?
+}
+
+priv fn unsubscribe_news_pattern(mut client: Client, sfd: std.os.Fd)
+    needs { std.test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error, std.sys.IoError } {
+    srv_send(sfd, "*3\r\n$12\r\npunsubscribe\r\n$6\r\nnews:*\r\n:0\r\n")
+    let pun = client.cmd_strs(["PUNSUBSCRIBE", "news:*"])?
+    assert pun == confirm_val(.Resp2, "punsubscribe", "news:*", 0)
+    assert srv_expect_wire(sfd, "*2\r\n$12\r\nPUNSUBSCRIBE\r\n$6\r\nnews:*\r\n")?
+    assert !client.is_closed()
+}
+
+priv fn assert_unsubscribe_all_server_error(reply: [u8], want: str)
+    needs { std.test.Asserts } fails { Error, std.sys.IoError } {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub(.Resp2)?
+        defer close_client(move client, move sfd)
+        srv_send(sfd, reply)
+        match (try client.unsubscribe([])) {
+            .Err(.Server(se)) => std.test.assert_eq_str("unsubscribe error", se.raw, want),
+            _ => assert false,
+        }
+        assert srv_expect_wire(sfd, "*1\r\n$11\r\nUNSUBSCRIBE\r\n*1\r\n$4\r\nPING\r\n")?
+        assert !client.is_closed()
+        assert_ping_pong(mut client, sfd)?
+    }
+}
+
+priv fn assert_unsubscribe_all_type_mismatch(reply: [u8])
+    needs { std.test.Asserts } fails { Error, std.sys.IoError } {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub(.Resp2)?
+        defer close_client(move client, move sfd)
+        srv_send(sfd, reply)
+        assert (try client.unsubscribe([])) is .Err(.TypeMismatch { .. })
+        assert client.is_closed()
+        assert srv_expect_wire(sfd, "*1\r\n$11\r\nUNSUBSCRIBE\r\n*1\r\n$4\r\nPING\r\n")?
+    }
+}
+
+test "Client pubsub unsubscribe([]) drains all channel confirmations and preserves sync" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp2 })?
+        defer close_client(move client, move sfd)
+        srv_send(sfd, "*3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:2\r\n*3\r\n$11\r\nunsubscribe\r\n$1\r\nb\r\n:1\r\n*3\r\n$11\r\nunsubscribe\r\n$1\r\nc\r\n:0\r\n+PONG\r\n")
+        assert client.unsubscribe([])? == [
+            confirm_items("unsubscribe", "a", 2),
+            confirm_items("unsubscribe", "b", 1),
+            confirm_items("unsubscribe", "c", 0),
+        ]
+        assert srv_expect_wire(sfd, "*1\r\n$11\r\nUNSUBSCRIBE\r\n*1\r\n$4\r\nPING\r\n")?
+        assert client.queued_pushes() == 0
+        assert_ping_pong(mut client, sfd)?
+    }
+}
+
+test "Client pubsub unsubscribe([]) with zero active channels reads single null confirmation" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp2 })?
+        defer close_client(move client, move sfd)
+        srv_send(sfd, "*3\r\n$11\r\nunsubscribe\r\n$-1\r\n:0\r\n+PONG\r\n")
+        assert client.unsubscribe([])? == [[bulk_value("unsubscribe"), .Null, .Int(0)]]
+        assert srv_expect_wire(sfd, "*1\r\n$11\r\nUNSUBSCRIBE\r\n*1\r\n$4\r\nPING\r\n")?
+        assert client.queued_pushes() == 0
+        assert_ping_pong(mut client, sfd)?
+    }
+}
+
+test "Client pubsub subscribe reads wire confirmations and preserves queued and interleaved pushes in FIFO order" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp3 })?
+        defer close_client(move client, move sfd)
+        // Pre-queue a push in the inbox, then interleave pushes between subscribe confirmations.
+        prequeue_push(mut client, sfd)?
+
+        srv_send(sfd, ">3\r\n$7\r\nmessage\r\n$3\r\nmid\r\n$1\r\n1\r\n>3\r\n$9\r\nsubscribe\r\n$2\r\nc1\r\n:1\r\n>3\r\n$7\r\nmessage\r\n$3\r\nmid\r\n$1\r\n2\r\n>3\r\n$9\r\nsubscribe\r\n$2\r\nc2\r\n:2\r\n+PONG\r\n")
+        assert client.subscribe(["c1", "c2"])? == [
+            confirm_items("subscribe", "c1", 1), confirm_items("subscribe", "c2", 2),
+        ]
+        assert srv_expect_wire(sfd, "*3\r\n$9\r\nSUBSCRIBE\r\n$2\r\nc1\r\n$2\r\nc2\r\n")?
+        assert client.queued_pushes() == 3
+        assert client.ping()? == "PONG"
+        assert client.queued_pushes() == 3
+        assert client.next_push()? == [bulk_value("message"), bulk_value("pre"), bulk_value("0")]
+        assert client.next_push()? == [bulk_value("message"), bulk_value("mid"), bulk_value("1")]
+        assert client.next_push()? == [bulk_value("message"), bulk_value("mid"), bulk_value("2")]
+    }
+}
+
+test "Client pubsub unsubscribe preserves queued and interleaved pushes for named channels" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp3 })?
+        defer close_client(move client, move sfd)
+        prequeue_push(mut client, sfd)?
+
+        srv_send(sfd, ">3\r\n$7\r\nmessage\r\n$3\r\nmid\r\n$1\r\n1\r\n>3\r\n$11\r\nunsubscribe\r\n$2\r\nc1\r\n:0\r\n+PONG\r\n")
+        assert client.unsubscribe(["c1"])? == [confirm_items("unsubscribe", "c1", 0)]
+        assert srv_expect_wire(sfd, "*2\r\n$11\r\nUNSUBSCRIBE\r\n$2\r\nc1\r\n")?
+        assert client.queued_pushes() == 2
+        assert client.ping()? == "PONG"
+        assert client.queued_pushes() == 2
+        assert client.next_push()? == [bulk_value("message"), bulk_value("pre"), bulk_value("0")]
+        assert client.next_push()? == [bulk_value("message"), bulk_value("mid"), bulk_value("1")]
+    }
+}
+
+test "Client pubsub unsubscribe([]) preserves pushes and handles RESP3 simple-string confirmations" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub_with(Config { protocol: .Resp3 })?
+        defer close_client(move client, move sfd)
+        prequeue_push(mut client, sfd)?
+
+        srv_send(sfd, ">3\r\n$7\r\nmessage\r\n$3\r\nmid\r\n$1\r\n1\r\n>3\r\n+unsubscribe\r\n+a\r\n:1\r\n>3\r\n$7\r\nmessage\r\n$3\r\nmid\r\n$1\r\n2\r\n>3\r\n+unsubscribe\r\n+b\r\n:0\r\n+PONG\r\n")
+        assert client.unsubscribe([])? == [
+            [.SimpleString("unsubscribe"), .SimpleString("a"), .Int(1)],
+            [.SimpleString("unsubscribe"), .SimpleString("b"), .Int(0)],
+        ]
+        assert srv_expect_wire(sfd, "*1\r\n$11\r\nUNSUBSCRIBE\r\n*1\r\n$4\r\nPING\r\n")?
+        assert client.queued_pushes() == 3
+        assert_ping_pong(mut client, sfd)?
+        assert client.queued_pushes() == 3
+        assert client.next_push()? == [bulk_value("message"), bulk_value("pre"), bulk_value("0")]
+        assert client.next_push()? == [bulk_value("message"), bulk_value("mid"), bulk_value("1")]
+        assert client.next_push()? == [bulk_value("message"), bulk_value("mid"), bulk_value("2")]
+    }
+}
+
+test "Client pubsub psubscribe pattern with zero ordinary channels does not block unsubscribe([])" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub(.Resp2)?
+        defer close_client(move client, move sfd)
+        subscribe_news_pattern(mut client, sfd)?
+
+        srv_send(sfd, "*3\r\n$11\r\nunsubscribe\r\n$-1\r\n:1\r\n*2\r\n$4\r\npong\r\n$0\r\n\r\n")
+        assert client.unsubscribe([])? == [[bulk_value("unsubscribe"), .Null, .Int(1)]]
+        assert srv_expect_wire(sfd, "*1\r\n$11\r\nUNSUBSCRIBE\r\n*1\r\n$4\r\nPING\r\n")?
+        assert !client.is_closed()
+
+        unsubscribe_news_pattern(mut client, sfd)?
+    }
+}
+
+test "Client pubsub psubscribe pattern with one ordinary channel drains one unsubscribe confirmation" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub(.Resp2)?
+        defer close_client(move client, move sfd)
+        subscribe_news_pattern(mut client, sfd)?
+
+        srv_send(sfd, "*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:2\r\n")
+        assert client.subscribe(["a"])? == [confirm_items("subscribe", "a", 2)]
+        assert srv_expect_wire(sfd, "*2\r\n$9\r\nSUBSCRIBE\r\n$1\r\na\r\n")?
+
+        srv_send(sfd, "*3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:1\r\n*2\r\n$4\r\npong\r\n$0\r\n\r\n")
+        assert client.unsubscribe([])? == [confirm_items("unsubscribe", "a", 1)]
+        assert srv_expect_wire(sfd, "*1\r\n$11\r\nUNSUBSCRIBE\r\n*1\r\n$4\r\nPING\r\n")?
+        assert !client.is_closed()
+
+        unsubscribe_news_pattern(mut client, sfd)?
+    }
+}
+
+test "Client pubsub psubscribe pattern with two ordinary channels parks pmessage and drains confirmations" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub(.Resp2)?
+        defer close_client(move client, move sfd)
+        subscribe_news_pattern(mut client, sfd)?
+
+        srv_send(sfd, "*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:2\r\n*3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:3\r\n")
+        assert client.subscribe(["a", "b"])? == [
+            confirm_items("subscribe", "a", 2), confirm_items("subscribe", "b", 3),
+        ]
+        assert srv_expect_wire(sfd, "*3\r\n$9\r\nSUBSCRIBE\r\n$1\r\na\r\n$1\r\nb\r\n")?
+
+        srv_send(sfd, "*3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:2\r\n*4\r\n$8\r\npmessage\r\n$6\r\nnews:*\r\n$3\r\nsrc\r\n$2\r\nhi\r\n*3\r\n$11\r\nunsubscribe\r\n$1\r\nb\r\n:1\r\n*2\r\n$4\r\npong\r\n$0\r\n\r\n")
+        assert client.unsubscribe([])? == [
+            confirm_items("unsubscribe", "a", 2), confirm_items("unsubscribe", "b", 1),
+        ]
+        assert srv_expect_wire(sfd, "*1\r\n$11\r\nUNSUBSCRIBE\r\n*1\r\n$4\r\nPING\r\n")?
+        assert !client.is_closed()
+        assert client.queued_pushes() == 1
+        assert client.next_push()? == [
+            bulk_value("pmessage"), bulk_value("news:*"), bulk_value("src"), bulk_value("hi"),
+        ]
+        assert client.queued_pushes() == 0
+
+        unsubscribe_news_pattern(mut client, sfd)?
+    }
+}
+
+test "Client pubsub RESP3 unsubscribe([]) with active pattern accepts push confirmation and simple-string pong" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub(.Resp3)?
+        defer close_client(move client, move sfd)
+        srv_send(sfd, ">3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:2\r\n")
+        assert client.subscribe(["a"])? == [confirm_items("subscribe", "a", 2)]
+        assert srv_expect_wire(sfd, "*2\r\n$9\r\nSUBSCRIBE\r\n$1\r\na\r\n")?
+
+        srv_send(sfd, ">3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:1\r\n+PONG\r\n")
+        assert client.unsubscribe([])? == [confirm_items("unsubscribe", "a", 1)]
+        assert srv_expect_wire(sfd, "*1\r\n$11\r\nUNSUBSCRIBE\r\n*1\r\n$4\r\nPING\r\n")?
+        assert !client.is_closed()
+        assert client.queued_pushes() == 0
+        assert_ping_pong(mut client, sfd)?
+    }
+}
+
+test "Client pubsub unsubscribe([]) tolerates NOPERM on barrier PING" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub(.Resp2)?
+        defer close_client(move client, move sfd)
+        srv_send(sfd, "*3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:1\r\n-NOPERM PING denied\r\n")
+        assert client.unsubscribe([])? == [confirm_items("unsubscribe", "a", 1)]
+        assert srv_expect_wire(sfd, "*1\r\n$11\r\nUNSUBSCRIBE\r\n*1\r\n$4\r\nPING\r\n")?
+        assert !client.is_closed()
+        assert_ping_pong(mut client, sfd)?
+    }
+}
+
+test "Client pubsub unsubscribe([]) fails on non-NOPERM barrier PING error" {
+    assert_unsubscribe_all_server_error(
+        "*3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:0\r\n-ERR PING denied\r\n",
+        "ERR PING denied",
+    )?
+}
+
+test "Client pubsub unsubscribe([]) drains barrier after UNSUBSCRIBE server error" {
+    assert_unsubscribe_all_server_error("-NOPERM unsub\r\n+PONG\r\n", "NOPERM unsub")?
+}
+
+test "Client pubsub unsubscribe([]) reports first error when both pipelined responses fail" {
+    assert_unsubscribe_all_server_error("-NOPERM unsub\r\n-NOPERM ping\r\n", "NOPERM unsub")?
+}
+
+test "Client pubsub unsubscribe([]) premature PONG before confirmation fails closed" {
+    assert_unsubscribe_all_type_mismatch("+PONG\r\n")?
+}
+
+test "Client pubsub unsubscribe([]) unexpected integer after confirmation fails closed" {
+    assert_unsubscribe_all_type_mismatch("*3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:1\r\n:42\r\n")?
+}
+
+test "Client pubsub unsubscribe([]) unexpected QUEUED after confirmation fails closed" {
+    assert_unsubscribe_all_type_mismatch(
+        "*3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:1\r\n+QUEUED\r\n",
+    )?
+}
+
+test "Client pubsub subscribe unexpected integer fails closed" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub(.Resp2)?
+        defer close_client(move client, move sfd)
+        srv_send(sfd, ":42\r\n")
+        assert (try client.subscribe(["a", "b"])) is .Err(.TypeMismatch { .. })
+        assert client.is_closed()
+        assert srv_expect_wire(sfd, "*3\r\n$9\r\nSUBSCRIBE\r\n$1\r\na\r\n$1\r\nb\r\n")?
+    }
+}
+
+test "Client pubsub subscribe([]) returns empty and sends no bytes" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub(.Resp2)?
+        defer close_client(move client, move sfd)
+        assert client.subscribe([])?.len() == 0
+        assert srv_expect_wire(sfd, "")?
+        assert !client.is_closed()
+    }
+}
+
+test "Client pubsub cross-kind frames are parked in FIFO inbox" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub(.Resp2)?
+        defer close_client(move client, move sfd)
+        srv_send(sfd, "*3\r\n$11\r\nunsubscribe\r\n$1\r\nx\r\n:1\r\n*3\r\n$9\r\nsubscribe\r\n$2\r\nc1\r\n:1\r\n")
+        assert client.subscribe(["c1"])? == [confirm_items("subscribe", "c1", 1)]
+        assert srv_expect_wire(sfd, "*2\r\n$9\r\nSUBSCRIBE\r\n$2\r\nc1\r\n")?
+        assert client.queued_pushes() == 1
+        assert client.next_push()? == confirm_items("unsubscribe", "x", 1)
+        assert client.queued_pushes() == 0
+
+        srv_send(sfd, "*3\r\n$9\r\nsubscribe\r\n$1\r\nz\r\n:1\r\n*3\r\n$11\r\nunsubscribe\r\n$2\r\nc1\r\n:0\r\n")
+        assert client.unsubscribe(["c1"])? == [confirm_items("unsubscribe", "c1", 0)]
+        assert srv_expect_wire(sfd, "*2\r\n$11\r\nUNSUBSCRIBE\r\n$2\r\nc1\r\n")?
+        assert client.queued_pushes() == 1
+        assert client.next_push()? == confirm_items("subscribe", "z", 1)
+        assert client.queued_pushes() == 0
+    }
+}
+
+test "Client pubsub subscribe inbox eviction retains newest interleaved push" {
+    provide { TestNet } {
+        let cfg = Config { protocol: .Resp3, max_queued_pushes: 1, read_timeout_ms: 50 }
+        let (client, sfd) = open_pubsub_with(cfg)?
+        defer close_client(move client, move sfd)
+        srv_send(sfd, ">3\r\n$7\r\nmessage\r\n$3\r\nold\r\n$1\r\n0\r\n>3\r\n$7\r\nmessage\r\n$3\r\nnew\r\n$1\r\n1\r\n>3\r\n$9\r\nsubscribe\r\n$2\r\nc1\r\n:1\r\n")
+        assert client.subscribe(["c1"])? == [confirm_items("subscribe", "c1", 1)]
+        assert srv_expect_wire(sfd, "*2\r\n$9\r\nSUBSCRIBE\r\n$2\r\nc1\r\n")?
+        assert client.queued_pushes() == 1
+        assert client.dropped_pushes() == 1
+        assert client.next_push()? == [bulk_value("message"), bulk_value("new"), bulk_value("1")]
+    }
+}
+
+test "Client pubsub positive read_timeout_ms bounds wire reads across parked frames" {
+    provide { TestNet } {
+        let (client, sfd) = open_pubsub(.Resp2)?
+        defer close_client(move client, move sfd)
+        srv_send(sfd, "*3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$2\r\nhi\r\n")
+        assert (try client.subscribe(["a"])) is .Err(.Timeout(_))
+        assert client.is_closed()
+        assert srv_expect_wire(sfd, "*2\r\n$9\r\nSUBSCRIBE\r\n$1\r\na\r\n")?
+
+        let (client2, sfd2) = open_pubsub(.Resp2)?
+        defer close_client(move client2, move sfd2)
+        srv_send(sfd2, "*3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:1\r\n")
+        assert (try client2.unsubscribe([])) is .Err(.Timeout(_))
+        assert client2.is_closed()
+        assert srv_expect_wire(sfd2, "*1\r\n$11\r\nUNSUBSCRIBE\r\n*1\r\n$4\r\nPING\r\n")?
+    }
+}

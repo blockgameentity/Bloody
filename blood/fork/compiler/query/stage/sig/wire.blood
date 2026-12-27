@@ -1,0 +1,462 @@
+/// Shared front-end types, `ImplHead` classification and discovery, and slot-index helpers used
+/// by both the K2 query stages (`schema`, `recorder`, `scc`, `expand_shared`, `sigs_view`,
+/// `stage_*`, `entry_needs_k2`, `ingest_k2`, `session_b2b`), `blood.drive`, and the V1 conductor
+/// (`front`, `impl_index`, `types`, `body`, `check_cone`, `check_warm`, `expand`). None of these
+/// touch V1 store `Session`, `ReceiptBank`, or mutable conductor state.
+namespace blood.query;
+
+/// Which written body a definition's types answer checked. `Const` is a constant's initializer:
+/// its graph is proven like a zero-argument body's (no borrow may leave it) but bakes on the BIR
+/// VM, so nothing about it lowers to a unit here.
+@derive(Eq, bind.Pack, Copy)
+pub enum FrontBodyKind { Fn, Test, Impl, Layer, Refined, Const, Service, Trait }
+
+pub fn front_body_kind_of(k: blood.DefKind) -> Option<FrontBodyKind> {
+    match k {
+        blood.DefKind.Fn => Option<FrontBodyKind>.Some(FrontBodyKind.Fn)
+        blood.DefKind.Test => Option<FrontBodyKind>.Some(FrontBodyKind.Test)
+        blood.DefKind.Impl => Option<FrontBodyKind>.Some(FrontBodyKind.Impl)
+        blood.DefKind.Layer => Option<FrontBodyKind>.Some(FrontBodyKind.Layer)
+        blood.DefKind.Service { defaults: .Some, .. } => .Some(.Service)
+        blood.DefKind.Trait { defaults: .Some, .. } => .Some(.Trait)
+        blood.DefKind.Refined => Option<FrontBodyKind>.Some(FrontBodyKind.Refined)
+        _ => Option<FrontBodyKind>.None
+    }
+}
+
+@derive(bind.Pack)
+pub struct FrontSigItem {
+    lin: blood.ingest.Lineage
+    def_hash: blood.Hash
+    raw_def: Vec<u8>
+    init_orders: Vec<u8>
+    iface_slots: Vec<Option<blood.ingest.Lineage>>
+    iface_hashes: Vec<blood.Hash>
+    form_digest: blood.Hash
+}
+
+@derive(bind.Pack)
+pub struct FrontSigRow {
+    lin: blood.ingest.Lineage
+    def_hash: blood.Hash
+    sig: blood.Sig
+    edges: Vec<Option<blood.ingest.Lineage>>
+    impl_entry: Option<ImplEntry>
+}
+
+@derive(bind.Pack)
+pub enum FrontTypesAnswer {
+    Header { sig_hash: blood.Hash, witness_impls: Vec<blood.ingest.Lineage> = [] }
+    Checked {
+        cfg: blood.cfg.Cfg
+        ops: Vec<blood.cfg.Cfg>
+        closing: Vec<u16>
+        closing_lineages: Vec<Option<blood.ingest.Lineage>>
+        slot_lineages: Vec<Option<blood.ingest.Lineage>>
+        slot_hashes: Vec<blood.Hash>
+        body_kind: FrontBodyKind
+        walk: TypesWalk
+        provides: Vec<blood.ProvideCheck> = []
+        step_cfg: Option<blood.cfg.Cfg> = Option.None
+        impl_written_ops: Option<Vec<u32>> = .None
+        witness_impls: Vec<blood.ingest.Lineage> = []
+    }
+}
+
+/// Demanded definitions: a direct callee or declaring service, or a provider
+/// reached through an evidence path (`front_walk_callees`).
+@derive(bind.Pack)
+pub enum TypesDemand {
+    Callee { lin: blood.ingest.Lineage }
+    Impl { path: blood.SlotPath }
+}
+
+/// The demand and access dependencies recorded at check time. Both full
+/// answers and lazy receipt heads read the same walk, including services
+/// with checked defaults even when all their methods were overridden.
+@derive(bind.Pack)
+pub struct TypesWalk {
+    /// Slots read by the body, written ops and inherited routes, ascending.
+    called: Vec<u32>
+    /// Direct call and declaration dependencies for fault reporting, without self.
+    calls: Vec<blood.ingest.Lineage>
+    demand: Vec<TypesDemand>
+    has_closures: bool
+    /// Callers splice this body (an inline-marked op or a callback parameter), so a body run
+    /// keeps its graphs as a `BodyCoreRow`.
+    spliced: bool
+}
+
+/// The four rows a body can make the closure read, answered in ONE pass over `d.exprs` instead
+/// of one scan each: a `==`/`!=` (std.Eq), a `<`/`<=`/`>`/`>=` (std.Ord), a `for … in <seq>`
+/// (std.Iter) and a `T.check(x)` (std.Option). Coarse like its single-scan twins: which call the
+/// checker answers is narrowed later, and a row joined and unused is harmless.
+@derive(Copy)
+pub struct FrontExprFlags { has_eq: bool, has_ord: bool, has_for: bool, has_refine_check: bool }
+
+pub fn front_expr_flag_step(d: blood.Def, e: std.meta.ExprNode, mut f: FrontExprFlags) {
+    match e {
+        std.meta.ExprNode.Binary { op, .. } => if op is std.meta.BinOp.Eq || op is std.meta.BinOp.Ne { f.has_eq = true } else if op is std.meta.BinOp.Lt || op is std.meta.BinOp.Le || op is std.meta.BinOp.Gt || op is std.meta.BinOp.Ge { f.has_ord = true }
+        std.meta.ExprNode.For { each } => if each.source is std.meta.ForSource.Seq { f.has_for = true }
+        std.meta.ExprNode.List { clause: Option.Some(value), .. } => if value.source is std.meta.ForSource.Seq { f.has_for = true }
+        std.meta.ExprNode.Closure => f.has_refine_check = true
+        std.meta.ExprNode.Call { has_member, member, args, .. } => {
+            if has_member && member == "check" {
+                f.has_refine_check = true
+            } else if !f.has_refine_check {
+                for a in args {
+                    if a.value.id < d.exprs.len() && d.exprs[a.value.id] is std.meta.ExprNode.Def {
+                        f.has_refine_check = true
+                        break
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+pub fn front_expr_flags(d: blood.Def) -> FrontExprFlags {
+    let f = FrontExprFlags { has_eq: false, has_ord: false, has_for: false, has_refine_check: false }
+    for e in d.exprs {
+        if f.has_eq && f.has_ord && f.has_for && f.has_refine_check { break }
+        front_expr_flag_step(d, e, mut f)
+    }
+    f
+}
+
+/// Outer head of an impl's `Self` type.
+/// `Nominal { origin }` keys nominal types by their stable origin digest (never a local row);
+/// `Wildcard` keys blanket / unconstrained generic impls (`impl<T> Trait for T`) that match any head.
+@derive(Eq, std.Hash, bind.Pack, Copy)
+pub enum ImplHead {
+    Nominal { origin: blood.Hash }
+    Int { signed: bool, bits: u8 }
+    Float { bits: u8 }
+    Bool
+    Str
+    Unit
+    Tuple { arity: u64 }
+    Slice
+    Array
+    Buf
+    Wildcard
+}
+
+/// One indexed impl contribution produced by Stratum 1 (`Sig`) for `impl_id`.
+@derive(Eq, std.Hash, bind.Pack, Copy)
+pub struct ImplEntry {
+    impl_id: blood.ingest.Lineage
+    trait_id: blood.ingest.Lineage
+    head: ImplHead
+    generic: bool = false
+}
+
+/// Canonical 32-byte digest of `head` for `Fact.Impls { trait_id, head }`.
+pub fn ImplHead.digest(h: ImplHead) -> blood.Hash {
+    let bytes: Vec<u8> = Vec.with_capacity_u8(48u64)
+    bind.Pack.pack(h, mut bytes.items)
+    blood.digest("b2.conduct.impl_head.v1", bytes.view_of())
+}
+
+/// Shared by signature indexing, clause discovery and query checks. The set of
+/// possible receiver heads grows in insertion order. Each new head has to meet
+/// the traits discovered so far, and vice versa.
+pub fn ImplHead.from_origin(o: blood.NominalOrigin) -> ImplHead {
+    .Nominal { origin: blood.Hash { a: o.a, b: o.b, c: 0, d: 0 } }
+}
+
+pub fn ImplHead.declaration(node: blood.SigNode) -> Option<ImplHead> {
+    match node {
+        .Struct { origin, .. } | .Enum { origin, .. } | .Refined { origin, .. } => .Some(ImplHead.from_origin(origin))
+        .Fn | .Const | .Test | .Service | .Layer | .Trait | .Impl | .Bundle => .None
+    }
+}
+
+/// Named slots without a nominal declaration fall back to lineage. The final
+/// word keeps this key distinct from an origin with the same first two words.
+pub fn ImplHead.referenced(node: blood.SigNode, lin: blood.ingest.Lineage) -> ImplHead {
+    ImplHead.declaration(node) ?? .Nominal { origin: blood.Hash { a: lin.hi, b: lin.lo, c: 0, d: 1 } }
+}
+
+/// A named type needs its declaration. A parameter has no single head.
+pub fn ImplHead.typed(node: blood.TyNode) -> Option<ImplHead> {
+    match node {
+        .Int { signed, bits } => .Some(.Int { signed, bits })
+        .Float { bits } => .Some(.Float { bits })
+        .Bool => .Some(.Bool)
+        .Str => .Some(.Str)
+        .Unit => .Some(.Unit)
+        .Tuple { items } => .Some(.Tuple { arity: items.len() })
+        .Slice => .Some(.Slice)
+        .Array => .Some(.Array)
+        .Buf => .Some(.Buf)
+        .Never | .Named | .Param | .Simd | .Fn | .Closure | .View | .Mut | .Variant | .Infer => .None
+    }
+}
+
+pub fn ImplHead.written(t: std.meta.TyNode) -> Option<ImplHead> {
+    match t {
+        .Scalar { kind } => ImplHead.typed(blood.check.sig_type_scalar(kind))
+        .Bool => .Some(.Bool)
+        .Str => .Some(.Str)
+        .Unit => .Some(.Unit)
+        .Tuple { items } => .Some(.Tuple { arity: items.len() })
+        .Slice => .Some(.Slice)
+        .Array => .Some(.Array)
+        .Buf => .Some(.Buf)
+        .Named | .Variant | .Closure | .Param | .Any | .Fn | .Simd | .View | .Mut | .Text
+        | .SelfType | .Other | .Emitted | .ClosureFrom => .None
+    }
+}
+
+/// An unsuffixed number gets its width from use. Its defaults belong in the
+/// search set, but cannot narrow a method lookup to a single receiver.
+pub fn ImplHead.literal(ex: std.meta.ExprNode) -> Option<ImplHead> {
+    match ex {
+        .Lit { lit } => match lit {
+            .Bool => .Some(.Bool)
+            .Str => .Some(.Str)
+            .Unit => .Some(.Unit)
+            .Int | .Float | .Char => .None
+            .U8 | .U16 | .U32 | .U64 | .I8 | .I16 | .I32 | .I64 | .F32 | .F64 => {
+                let .Some((sc, _)) = blood.check.lit_scalar(lit) else { return .None }
+                ImplHead.typed(blood.check.sig_type_scalar(sc))
+            }
+        }
+        .Str => .Some(.Str)
+        .Bool => .Some(.Bool)
+        .Unit => .Some(.Unit)
+        .LitU64 => .Some(.Int { signed: false, bits: 64 })
+        .LitI64 => .Some(.Int { signed: true, bits: 64 })
+        .Int | .Uint | .Local | .Def | .Unary | .Binary | .Let | .Assign | .Block | .If | .Match
+        | .TailLoop | .Recur | .Break | .Region | .Call | .StructInit | .EnumInit | .Field | .Index
+        | .Tuple | .Hole | .ByteSlice | .For | .Fail | .Propagate | .Try | .StructUpdate | .ProvideItems
+        | .CallClosure | .Closure | .ArrayRepeat | .List | .Is | .Destructure | .Assert | .Scope | .All
+        | .Race | .Fork | .WithTimeout | .Quote | .FailValue | .Quoted | .QuoteRead | .QuoteLet | .Param | .Buffer
+        | .Provide | .Return | .Defer | .Errdefer | .Move => .None
+    }
+}
+
+/// Results synthesized by the checker can require an impl even with no such
+/// type in the source. These are possible heads, not a type inference result.
+/// Every variant is named, so a new expression shape does not compile until its head is decided.
+pub fn collect_expr_heads(ex: std.meta.ExprNode, mut heads: Set<ImplHead>) {
+    match ex {
+        .Lit { lit: .Int } | .Lit { lit: .Char } | .Int | .Uint => {
+            let _ = heads.insert(.Int { signed: false, bits: 64 })
+            let _ = heads.insert(.Int { signed: true, bits: 64 })
+        }
+        .Lit { lit: .Float } => { let _ = heads.insert(.Float { bits: 64 }) }
+        .Lit { .. } | .Str | .Bool | .Unit | .LitU64 | .LitI64 => if ImplHead.literal(ex) is .Some(h) { let _ = heads.insert(h) }
+        .Is | .Unary { op: .Not, .. } => { let _ = heads.insert(.Bool) }
+        // Negation and bit inversion keep their operand's type.
+        .Unary { .. } => ()
+        .Binary { op, .. } => match blood.check.scalar_family(op) {
+            .Equality | .Order | .Logical => { let _ = heads.insert(.Bool) }
+            .Numeric | .Integer => ()
+        }
+        .Tuple { items } | .All { arms: items } => { let _ = heads.insert(.Tuple { arity: items.len() }) }
+        .Buffer => { let _ = heads.insert(.Buf) }
+        .Field { field, .. } if field == "len" => { let _ = heads.insert(.Int { signed: false, bits: 64 }) }
+        .Field { .. } => ()
+        .ByteSlice => { let _ = heads.insert(.Slice) }
+        .ArrayRepeat | .List => {
+            let _ = heads.insert(.Array)
+            let _ = heads.insert(.Slice)
+        }
+        // A statement-shaped expression still has a value: `()`, with no `()` written anywhere.
+        .Assign | .Assert | .Block { has_tail: false, .. } => { let _ = heads.insert(.Unit) }
+        .For { each } => {
+            // Bare range bounds count in `u64` (`for c in 'a'..'c'`), with no `u64` written anywhere.
+            if each.source is .Range { .. } { let _ = heads.insert(.Int { signed: false, bits: 64 }) }
+            // Without an `else`, a loop's value is `()`.
+            if each.else_body is .None { let _ = heads.insert(.Unit) }
+        }
+        // A tail or a wrapped value is its own entry in `d.exprs`, visited directly.
+        .Block { .. } | .Let | .If | .Match | .TailLoop | .Region | .Try | .ProvideItems | .Destructure
+        | .Scope | .Race | .Fork | .WithTimeout | .Quoted | .QuoteLet | .Provide | .Defer | .Errdefer | .Move | .Propagate
+        | .FailValue => ()
+        // Control transfer has type `Never`, which has no receiver head.
+        .Recur | .Break | .Fail | .Return => ()
+        // A declaration, binding or call types these; the checker synthesizes nothing.
+        .Local | .Def | .Call | .StructInit | .EnumInit | .Index | .Hole | .StructUpdate | .CallClosure
+        | .Closure | .Quote | .QuoteRead | .Param => ()
+    }
+}
+
+/// An `[T; N]`, `std.Vec<T>`, or `std.bytes.Bytes` value can auto-borrow as `[T]` (e.g.
+/// `[T; N] == [T; N]` or `Vec<u8> == Bytes` dispatching `Eq for [T]`), so any collected head for
+/// those types also probes slice impl buckets.
+pub fn insert_collected_head(h: ImplHead, mut heads: Set<ImplHead>) {
+    let _ = heads.insert(h)
+    if h is .Array {
+        let _ = heads.insert(.Slice)
+    } else if h is .Nominal { origin } && origin.c == 0 && origin.d == 0 && !heads.contains(.Slice) {
+        if h == ImplHead.from_origin(blood.STD_VEC_ORIGIN)
+            || h == ImplHead.from_origin(blood.check.sn_origin(blood.resolve.origin("std.bytes", "Bytes", 0))) {
+            let _ = heads.insert(.Slice)
+        }
+    }
+}
+
+pub fn collect_def_heads(d: blood.Def, mut heads: Set<ImplHead>) {
+    for ty in d.types { if ImplHead.written(ty) is .Some(h) { insert_collected_head(h, mut heads) } }
+    for ex in d.exprs { collect_expr_heads(ex, mut heads) }
+}
+
+pub fn collect_sig_heads(sig: blood.Sig, mut heads: Set<ImplHead>) {
+    if ImplHead.declaration(sig.node) is .Some(h) { insert_collected_head(h, mut heads) }
+    for ty in sig.types.nodes { if ImplHead.typed(ty) is .Some(h) { insert_collected_head(h, mut heads) } }
+}
+
+/// Maximum owner-family size closed by `ing_owner_family` before failing closed to all
+/// `view_dot_rows` candidates (common types like `std.Vec` trip this fast without a full walk).
+/// Wide enough that editing a widely used type still closes its real family instead of falling
+/// back to matching dot rows across every package in the store.
+pub const DOT_OWNER_FAMILY_CAP: u64 = 4096u64
+
+/// Build `blood.Sigs.slot_index` from `slot` and `n_defs` without deep-cloning `Sigs`.
+pub fn sigs_slot_index(slot: Vec<u32>, n_defs: u64) -> Vec<u32> {
+    if n_defs == 0u64 || (slot.len() <= 16u64 && n_defs > 4096u64) { return [] }
+    let idx: Vec<u32> = Vec.filled<u32>(n_defs, 0u32)
+    for k in 0..slot.len() {
+        let row = slot[k].to_u64()
+        if row < n_defs && idx[row] == 0u32 { idx[row] = (k + 1u64).to_u32() }
+    }
+    idx
+}
+
+/// Canonical set of mutually dependent definitions: members are sorted by `(hi, lo)`
+/// ascending and deduplicated, so member input order never changes a `Key`.
+@derive(Eq, std.Hash, bind.Pack)
+pub struct Group {
+    members: Vec<blood.ingest.Lineage>
+}
+
+/// Canonical 128-bit order on `Lineage` (`hi` then `lo`, matching big-endian hex order).
+pub fn lineage_before(a: blood.ingest.Lineage, b: blood.ingest.Lineage) -> bool {
+    a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)
+}
+
+/// Build a canonical `Group`: sorted by `lineage_before` and deduplicated.
+/// Sort `lins` ascending by `lineage_before` (`(hi, lo)`), optionally deduplicating.
+/// Uses a 40-bit top-of-`hi` prefix `sort_u64` pass to avoid indirect comparator calls on random hashes.
+pub fn sort_lineages_canon(lins: Vec<blood.ingest.Lineage>, dedup: bool) -> Vec<blood.ingest.Lineage> {
+    let n = lins.len()
+    if n <= 1 { return lins.clone() }
+    if n == 2 {
+        let a = lins[0]; let b = lins[1]
+        if dedup && a == b { return [a] }
+        return if lineage_before(a, b) { [a, b] } else { [b, a] }
+    }
+    if n < 32u64 {
+        let out: Vec<blood.ingest.Lineage> = Vec.with_capacity(n)
+        for i in 0..n {
+            let x = lins[i]
+            out.push(x)
+            let j = i
+            while j > 0u64 && lineage_before(x, out[j - 1u64]) {
+                out[j] = out[j - 1u64]
+                j = j - 1u64
+            }
+            if j != i { out[j] = x }
+        }
+        if dedup {
+            let w: u64 = 1u64
+            for i in 1..n {
+                if !(out[i] == out[w - 1u64]) {
+                    if w != i { out[w] = out[i] }
+                    w = w + 1u64
+                }
+            }
+            out.truncate(w)
+        }
+        return out
+    }
+    if n >= 0x0100_0000u64 {
+        let ord: Vec<u64> = [i for i in 0..n]
+        ord.sort_unstable_by(|x: u64, y: u64| -> Ordering {
+            let la = lins[x]; let lb = lins[y]
+            la.hi.cmp(lb.hi).then(la.lo.cmp(lb.lo))
+        })
+        let out: Vec<blood.ingest.Lineage> = Vec.with_capacity(n)
+        let prev = lins[ord[0]]
+        out.push(prev)
+        for k in 1..n {
+            let cur = lins[ord[k]]
+            if !dedup || !(cur == prev) { out.push(cur); prev = cur }
+        }
+        return out
+    }
+    let keys: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { keys.push((lins[i].hi & 0xFFFF_FFFF_FF00_0000u64) | i) }
+    keys.sort_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let pfx = keys[i] & 0xFFFF_FFFF_FF00_0000u64
+        let j = i + 1u64
+        while j < n && (keys[j] & 0xFFFF_FFFF_FF00_0000u64) == pfx { j = j + 1u64 }
+        let span = j - i
+        if span == 2u64 {
+            let a = lins[keys[i] & 0x00FF_FFFFu64]; let b = lins[keys[i + 1u64] & 0x00FF_FFFFu64]
+            if lineage_before(b, a) { keys.swap(i, i + 1u64) }
+        } else if span > 2u64 {
+            let sl: [u64] = std.buf.slice_mut<u64>(mut keys.items, i, j)
+            sl.sort_unstable_by(|x: u64, y: u64| -> Ordering {
+                let la = lins[x & 0x00FF_FFFFu64]; let lb = lins[y & 0x00FF_FFFFu64]
+                la.hi.cmp(lb.hi).then(la.lo.cmp(lb.lo))
+            })
+        }
+        i = j
+    }
+    let out: Vec<blood.ingest.Lineage> = Vec.with_capacity(n)
+    let prev = lins[keys[0] & 0x00FF_FFFFu64]
+    out.push(prev)
+    if dedup {
+        for k in 1..n {
+            let cur = lins[keys[k] & 0x00FF_FFFFu64]
+            if !(cur == prev) { out.push(cur); prev = cur }
+        }
+    } else {
+        for k in 1..n { out.push(lins[keys[k] & 0x00FF_FFFFu64]) }
+    }
+    out
+}
+
+pub fn Group.of(members: Vec<blood.ingest.Lineage>) -> Group {
+    Group { members: sort_lineages_canon(members, true) }
+}
+
+/// LEB128 is prefix-free (MSB 1 on continuation bytes, 0 on final byte), so sequential
+/// field comparisons match comparing concatenated `bind.Pack` byte buffers exactly.
+@overflow(wrap)
+pub fn leb_u64_cmp(a: u64, b: u64) -> Ordering {
+    if a == b { return Ordering.Equal }
+    loop (x: u64 = a, y: u64 = b) {
+        let bx = (x & 0x7Fu64) | (if x >= 0x80u64 { 0x80u64 } else { 0u64 })
+        let by = (y & 0x7Fu64) | (if y >= 0x80u64 { 0x80u64 } else { 0u64 })
+        if bx != by { break bx.cmp(by) }
+        continue(x >> 7u64, y >> 7u64)
+    }
+}
+
+/// Lexicographic comparison of two `bind.Pack`-encoded `blood.Hash` values (4 LEB128 words).
+pub fn hash_pack_cmp(a: blood.Hash, b: blood.Hash) -> Ordering {
+    if a.a != b.a { return leb_u64_cmp(a.a, b.a) }
+    if a.b != b.b { return leb_u64_cmp(a.b, b.b) }
+    if a.c != b.c { return leb_u64_cmp(a.c, b.c) }
+    leb_u64_cmp(a.d, b.d)
+}
+
+@inline
+pub fn lin_pack_cmp(a: blood.ingest.Lineage, b: blood.ingest.Lineage) -> Ordering {
+    if a.hi != b.hi { leb_u64_cmp(a.hi, b.hi) } else { leb_u64_cmp(a.lo, b.lo) }
+}
+
+/// `lins` sorted by `lineage_before` and deduplicated.
+pub fn close_sort_lineages(lins: Vec<blood.ingest.Lineage>) -> Vec<blood.ingest.Lineage> {
+    Group.of(lins).members
+}
+
+pub fn has_method_graphs(kind: FrontBodyKind) -> bool { kind is .Impl | .Layer | .Service | .Trait }

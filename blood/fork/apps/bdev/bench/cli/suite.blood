@@ -1,0 +1,431 @@
+/// `bdev bench-cli-suite`: Blood CLI tools against their system rivals, ported from the retired
+/// `bench/cli-suite/run.sh` with no `jq`, `awk`, `sha256sum` or shell. The same flags, environment,
+/// deterministic corpus, stdout SHA-256 parity gate, `bbench` ABBA timing, optional `libcnt.so`
+/// counters and schema-1 JSON report, with the same exit codes: `0` parity held, `1` a workload
+/// failed parity or timing, `2` bad input or a failed stage, `3` `--pin-core` without `taskset`.
+namespace bdev;
+
+/// The report's `runner.version`.
+pub const CLI_SUITE_VERSION: u64 = 1u64
+
+/// The corpus marker line; a cached corpus with any other marker is regenerated.
+pub const CLI_SUITE_CORPUS_VERSION: str = "cli-suite-corpus-v3"
+
+/// The `--help` text.
+pub const CLI_SUITE_USAGE: str = "usage: bdev bench-cli-suite [--tool bgrep|bfd|bjq|bawk|bdiff|bwc|bsed|bsort|bdu|bhash|all]\n                           [--out JSON|-] [--runs N] [--pin-core SPEC] [--collect-counters LIBCNT]\n\n  --tool              tool lane to run (default: all)\n  --out               JSON report path (default: bench/cli-suite/out/cli-suite.json; - for stdout)\n  --runs              timed runs per command (default: 10; bbench needs >= 6 for a verdict)\n  --pin-core          pin execution via taskset -c SPEC (e.g. 0 or 0-3)\n  --collect-counters  collect 1-shot untimed libcnt.so counters per candidate (Linux)\n\nenvironment:\n  BENCH_CORPUS    corpus cache (default: $$XDG_CACHE_HOME/blood/bench-corpus, $$HOME/.cache/blood/bench-corpus, or $$TMPDIR/blood-bench-corpus-u<uid>)\n  BENCH_BIN       optional prebuilt Blood tool directory (default: private per-run work dir)\n  BENCH_REBUILD   set to 1 to regenerate the corpus\n  BENCH_WARMUP    untimed warmup runs per command (default: 3)\n  BENCH_PIN_CORE  default CPU list spec for --pin-core\n  BENCH_LIBCNT    default libcnt.so path for --collect-counters\n  BENCH_KEEP      set to 1 to keep the work directory\n  BLOOD           blood compiler CLI (default: blood, then ~/blood-head)\n  BLOOD_CC        C compiler for blood build (default: clang-23 when found)\n"
+
+/// A run that stops early: `cli-suite: msg` on stderr and exit `code`.
+pub struct CliStop {
+    code: u8,
+    msg: str,
+}
+
+/// A stop with exit `2`, as the script's `die` does.
+pub fn cli_die(msg: str) -> CliStop {
+    CliStop { code: 2u8, msg: msg.clone() }
+}
+
+/// Prints `cli-suite: msg` to stderr, as the script's `note` does.
+pub fn cli_note(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("cli-suite: ${msg}")
+}
+
+/// The flags as given, before any check: `pin_set`/`libcnt_set` say the value was supplied.
+@derive(std.Eq, std.Show)
+pub struct CliSuiteArgs {
+    tool: str,
+    out: str,
+    runs: str,
+    pin_core: str,
+    pin_set: bool,
+    libcnt: str,
+    libcnt_set: bool,
+}
+
+/// What the command line asks for.
+@derive(std.Eq, std.Show)
+pub enum CliSuiteParse {
+    Help,
+    Run { args: CliSuiteArgs },
+}
+
+/// `words[i]` as `flag VALUE` or `flag=VALUE`: the value and the words it used, or `None`.
+priv fn cli_take(words: [str], i: u64, flag: str, need: str) -> Option<(str, u64)> fails { CliStop } {
+    let w: str = words[i].clone()
+    if w == flag {
+        if i + 1u64 >= words.len() { fail cli_die(need) }
+        return .Some((words[i + 1u64].clone(), 2u64))
+    }
+    let eq: str = "${flag}="
+    if w.starts_with(eq) { return .Some((w[eq.len()..].clone(), 1u64)) }
+    .None
+}
+
+/// Parses `words` left to right as the script does: a bad word stops at once, `-h` prints help.
+/// `pin_env` and `libcnt_env` are `BENCH_PIN_CORE` and `BENCH_LIBCNT`.
+pub fn cli_suite_parse(words: [str], pin_env: str, libcnt_env: str) -> CliSuiteParse fails { CliStop } {
+    let a: CliSuiteArgs = CliSuiteArgs {
+        tool: "all",
+        out: "",
+        runs: "10",
+        pin_core: pin_env.clone(),
+        pin_set: pin_env.len() > 0u64,
+        libcnt: libcnt_env.clone(),
+        libcnt_set: libcnt_env.len() > 0u64,
+    }
+    let i: u64 = 0u64
+    while i < words.len() {
+        let w: str = words[i].clone()
+        if w == "-h" || w == "--help" { return .Help }
+        if cli_take(words, i, "--tool", "--tool needs a value")? is .Some((v, k)) {
+            a.tool = v
+            i += k
+            continue
+        }
+        if cli_take(words, i, "--out", "--out needs a value")? is .Some((v, k)) {
+            a.out = v
+            i += k
+            continue
+        }
+        if cli_take(words, i, "--runs", "--runs needs a value")? is .Some((v, k)) {
+            a.runs = v
+            i += k
+            continue
+        }
+        if cli_take(words, i, "--pin-core", "--pin-core needs a value")? is .Some((v, k)) {
+            a.pin_core = v
+            a.pin_set = true
+            i += k
+            continue
+        }
+        if cli_take(words, i, "--collect-counters", "--collect-counters needs a libcnt.so path")? is .Some((v, k)) {
+            a.libcnt = v
+            a.libcnt_set = true
+            i += k
+            continue
+        }
+        fail cli_die("unknown option: ${w}")
+    }
+    .Run { args: a }
+}
+
+/// Whether `t` names a lane.
+pub fn cli_tool_known(t: str) -> bool {
+    for name in ["bgrep", "bfd", "bjq", "bawk", "bdiff", "bwc", "bsed", "bsort", "bdu", "bhash", "all"] {
+        if t == name { return true }
+    }
+    false
+}
+
+/// `s` as a non-negative decimal, or `None` when it is empty, has a non-digit or overflows.
+pub fn cli_parse_nat(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let n: u64 = 0u64
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        let d: u64 = (b - '0').to_u64()
+        n = try { n.checked_mul(10u64)?.checked_add(d)? } catch { std.Overflow { .. } => return .None }
+    }
+    .Some(n)
+}
+
+/// Decimal digit string `s` without its leading zeros (`"0"` stays `"0"`).
+pub fn cli_strip_zeros(s: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < s.len() && s.byte(i) == '0' { i += 1u64 }
+    s[i..].clone()
+}
+
+/// Whether digit string `a` is a larger number than digit string `b`, at any length.
+priv fn cli_digits_gt(a: str, b: str) -> bool {
+    let x: str = cli_strip_zeros(a)
+    let y: str = cli_strip_zeros(b)
+    if x.len() != y.len() { return x.len() > y.len() }
+    std.text.cmp(x, y) is std.Ordering.Greater
+}
+
+/// Whether `s` is a CPU list (`0`, `0-3`, `0,2-5`) whose ranges never run backwards.
+pub fn cli_is_core_spec(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for part in std.text.split(s, ",") {
+        let ends: Vec<str> = std.text.split(part, "-")
+        if ends.len() > 2u64 { return false }
+        for e in ends.view_of() {
+            if e.len() == 0u64 { return false }
+            for i in 0..e.len() {
+                if !std.text.is_ascii_digit(e.byte(i)) { return false }
+            }
+        }
+        if ends.len() == 2u64 && cli_digits_gt(ends[0], ends[1]) { return false }
+    }
+    true
+}
+
+/// Whether `p` holds a byte `LD_PRELOAD` would split on: `:`, space, tab, newline or CR.
+pub fn cli_bad_preload(p: str) -> bool {
+    for i in 0..p.len() {
+        let b: u8 = p.byte(i)
+        if b == ':' || b == ' ' || b == '\t' || b == '\n' || b == '\r' { return true }
+    }
+    false
+}
+
+/// The directory part of `p`, as `dirname` prints it for the paths the report takes.
+pub fn cli_dirname(p: str) -> str {
+    let end: u64 = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == '/' { end -= 1u64 }
+    let trimmed: str = p[0..end].clone()
+    let cut: u64 = try { std.text.rfind(trimmed, "/")? } catch { std.NotFound { .. } => return "." }
+    if cut == 0u64 { return "/" }
+    let d: u64 = cut
+    while d > 1u64 && trimmed.byte(d - 1u64) == '/' { d -= 1u64 }
+    trimmed[0..d].clone()
+}
+
+/// The working directory as `pwd` prints it: `env_pwd` (`$PWD`) when it names `.`, else `.` resolved.
+pub fn cli_pwd_from(env_pwd: Option<str>) -> str needs { std.sys.Fs } {
+    if env_pwd is .Some(p) && cli_pwd_names_cwd(p) { return p.clone() }
+    std.sys.Fs.resolve(".") ?? "."
+}
+
+/// Whether `p` is absolute, free of `.` and `..` parts, and the same file as `.`, as `pwd -L` asks.
+priv fn cli_pwd_names_cwd(p: str) -> bool needs { std.sys.Fs } {
+    if !p.starts_with("/") || p.contains("/./") || p.contains("/../") || p.ends_with("/.") || p.ends_with("/..") { return false }
+    try {
+        let here: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("."))?
+        let there: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?
+        match (here.file_id(), there.file_id()) {
+            (.Some(a), .Some(b)) => a == b,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// `p` made absolute against `pwd` the way the script does it: prefixed, never normalized.
+pub fn cli_abs(pwd: str, p: str) -> str {
+    if std.path.is_abs_in(std.path.host_flavor(), p) { p.clone() } else { "${pwd}/${p}" }
+}
+
+/// Environment variable `name`, or `dflt` when it is unset or empty (`${name:-dflt}`).
+pub fn cli_env_or(name: str, dflt: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if v.len() > 0u64 => v,
+        _ => dflt.clone(),
+    }
+}
+
+/// Whether `p` is an absolute POSIX path that does not lexically normalize to `/`.
+priv fn cli_abs_nonroot_posix(p: str) -> bool {
+    p.starts_with("/") && std.path.normalize_in(std.path.PathFlavor.Posix, p) != "/"
+}
+
+/// Per-user default corpus directory on POSIX: `$XDG_CACHE_HOME/blood/bench-corpus`,
+/// `$HOME/.cache/blood/bench-corpus`, or `$TMPDIR/blood-bench-corpus-u<uid>`.
+priv fn cli_default_corpus_posix(uid: Option<u32>) -> str needs { std.sys.Env } fails { CliStop } {
+    let xdg: str = cli_env_or("XDG_CACHE_HOME", "")
+    if cli_abs_nonroot_posix(xdg) { return bench_join(xdg, "blood/bench-corpus") }
+    let home: str = cli_env_or("HOME", "")
+    if cli_abs_nonroot_posix(home) { return bench_join(home, ".cache/blood/bench-corpus") }
+    let tmp: str = cli_env_or("TMPDIR", "/tmp")
+    match uid {
+        .Some(u) => bench_join(tmp, "blood-bench-corpus-u${u.to_u64()}"),
+        .None => fail cli_die("cannot determine user id for default BENCH_CORPUS; set BENCH_CORPUS or XDG_CACHE_HOME"),
+    }
+}
+
+/// Per-user default corpus directory on Windows: `%LOCALAPPDATA%\\blood\\bench-corpus` or `%TEMP%\\blood-bench-corpus`.
+priv fn cli_default_corpus_win() -> str needs { std.sys.Env } {
+    let local: str = cli_env_or("LOCALAPPDATA", "")
+    if local.len() > 0u64 {
+        return std.path.join_in(std.path.PathFlavor.Windows, local, "blood\\bench-corpus")
+    }
+    let tmp: str = cli_env_or("TEMP", cli_env_or("TMP", cli_env_or("TMPDIR", "/tmp")))
+    std.path.join_in(std.path.PathFlavor.Windows, tmp, "blood-bench-corpus")
+}
+
+/// `BENCH_WARMUP`, `BENCH_CORPUS` and optional `BENCH_BIN` against `pwd`, using `uid` when falling back to `$TMPDIR`.
+pub fn cli_suite_env_with_uid(pwd: str, uid: Option<u32>) -> (u64, str, str) needs { std.sys.Env } fails { CliStop } {
+    let warmup: u64 = match cli_parse_nat(cli_env_or("BENCH_WARMUP", "3")) {
+        .Some(n) => n,
+        .None => fail cli_die("BENCH_WARMUP must be a non-negative integer"),
+    }
+    let raw_corpus: str = cli_env_or("BENCH_CORPUS", "")
+    let corpus_in: str = if raw_corpus.len() > 0u64 {
+        raw_corpus
+    } else if std.os.windows() {
+        cli_default_corpus_win()
+    } else {
+        cli_default_corpus_posix(uid)?
+    }
+    let corpus: str = cli_abs(pwd, corpus_in)
+    let raw_bin: str = cli_env_or("BENCH_BIN", "")
+    let bench_bin: str = if raw_bin.len() > 0u64 { cli_abs(pwd, raw_bin) } else { "" }
+    (warmup, corpus, bench_bin)
+}
+
+/// `BENCH_WARMUP`, `BENCH_CORPUS` and optional `BENCH_BIN` as the suite reads them, paths against `pwd`.
+pub fn cli_suite_env(pwd: str) -> (u64, str, str) needs { std.sys.Env, std.sys.Process } fails { CliStop } {
+    let need_uid: bool = !std.os.windows()
+        && cli_env_or("BENCH_CORPUS", "").len() == 0u64
+        && !cli_abs_nonroot_posix(cli_env_or("XDG_CACHE_HOME", ""))
+        && !cli_abs_nonroot_posix(cli_env_or("HOME", ""))
+    let uid: Option<u32> = if need_uid { cli_euid() } else { .None }
+    cli_suite_env_with_uid(pwd, uid)?
+}
+
+/// Every setting a run reads once its flags pass.
+@derive(std.Eq, std.Show)
+pub struct CliSuiteOpts {
+    tool: str,
+    out_file: Option<str>,
+    runs: u64,
+    warmup: u64,
+    pin_core: str,
+    libcnt: str,
+    corpus: str,
+    bench_bin: str,
+    repo: str,
+    bench_bin_explicit: bool = false,
+}
+
+/// Checks `a` in the script's order and resolves paths against `pwd` (the repo root).
+priv fn cli_suite_opts(a: CliSuiteArgs, pwd: str) -> CliSuiteOpts needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliStop } {
+    if !cli_tool_known(a.tool) { fail cli_die("unknown tool: ${a.tool}") }
+    if a.pin_set {
+        if !cli_is_core_spec(a.pin_core) {
+            fail cli_die("--pin-core must match CPU list spec (e.g. 0 or 0-3); got: ${a.pin_core}")
+        }
+        if std.sys.which("taskset", std.sys.WhichMode.BinaryOnly) is .None {
+            fail CliStop { code: 3u8, msg: "--pin-core requires taskset (not found on ${cli_uname("-s")})" }
+        }
+    }
+    let libcnt: str = a.libcnt.clone()
+    if a.libcnt_set {
+        if libcnt.len() == 0u64 { fail cli_die("--collect-counters needs a non-empty libcnt.so path") }
+        libcnt = cli_abs(pwd, libcnt)
+        if cli_bad_preload(libcnt) {
+            fail cli_die("libcnt.so path must not contain ':' or whitespace (LD_PRELOAD delimiter): ${libcnt}")
+        }
+        let readable: bool = bench_is_file(libcnt) && try { let _ = std.sys.Fs.read(libcnt)?; true } catch { std.sys.IoError { .. } => false }
+        if !readable { fail cli_die("libcnt.so not found or unreadable: ${libcnt}") }
+        if cli_uname("-s") != "Linux" { fail cli_die("--collect-counters requires Linux LD_PRELOAD support") }
+    }
+    let runs: u64 = match cli_parse_nat(a.runs) {
+        .Some(n) if n >= 1u64 => n,
+        _ => fail cli_die("--runs must be a positive integer"),
+    }
+    let (warmup, corpus, bench_bin) = cli_suite_env(pwd)?
+    let bench_bin_explicit: bool = bench_bin.len() > 0u64
+    let out_file: Option<str> = if a.out == "-" {
+        .None
+    } else {
+        let out: str = if a.out.len() == 0u64 { "${pwd}/bench/cli-suite/out/cli-suite.json" } else { a.out.clone() }
+        if out.starts_with("-") { out = "./${out}" }
+        try { std.sys.Fs.make_dir_all(cli_dirname(out))? } catch { std.sys.IoError { .. } => fail cli_die("cannot create output directory") }
+        .Some(out)
+    }
+    CliSuiteOpts { tool: a.tool.clone(), out_file, runs, warmup, pin_core: a.pin_core.clone(), libcnt, corpus, bench_bin, repo: pwd.clone(), bench_bin_explicit }
+}
+
+/// A fresh `cli-suite.XXXXXX` directory under `$TMPDIR` (default `/tmp`), mode `0700`.
+priv fn cli_make_work() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { CliStop } {
+    let tmp: str = cli_env_or("TMPDIR", "/tmp")
+    let seed: u64 = std.sys.Clock.wall().ns.to_u64() ^ std.sys.Clock.now() ^ (std.sys.Process.pid().to_u64() << 20u64)
+    for n in 0..64u64 {
+        let tag: str = ""
+        let x: u64 = seed.wrapping_mul(6364136223846793005u64).wrapping_add(n.wrapping_mul(1442695040888963407u64))
+        std.text.push_hex_u64(mut tag, x >> 40u64, 6u64)
+        let dir: str = bench_join(tmp, "cli-suite.${tag}")
+        let made: Result<bool, str> = try {
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+            .Ok(true)
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => .Ok(false),
+            std.sys.IoError { kind, .. } => .Err("${kind}"),
+        }
+        match made {
+            .Ok(true) => return dir,
+            .Ok(false) => continue,
+            .Err(_) => fail cli_die("cannot create work directory"),
+        }
+    }
+    fail cli_die("cannot create work directory")
+}
+
+/// Runs the suite for `words` (the arguments after `bench-cli-suite`) and answers the exit code.
+pub fn bench_cli_suite(words: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
+    let pin_env: str = cli_env_or("BENCH_PIN_CORE", "")
+    let libcnt_env: str = cli_env_or("BENCH_LIBCNT", "")
+    let parsed: Result<CliSuiteParse, CliStop> = try { .Ok(cli_suite_parse(words, pin_env, libcnt_env)?) } catch { s => .Err(s) }
+    let args: CliSuiteArgs = match parsed {
+        .Ok(CliSuiteParse.Help) => {
+            let wrote: bool = try { std.sys.Stdio.write_out(CLI_SUITE_USAGE)?; true } catch { std.sys.IoError { .. } => false }
+            return if wrote { 0u8 } else { 2u8 }
+        },
+        .Ok(CliSuiteParse.Run { args }) => args,
+        .Err(s) => return cli_stop(s),
+    }
+    let pwd: str = cli_pwd_from(std.sys.Env.var("PWD"))
+    let opts: CliSuiteOpts = try { cli_suite_opts(args, pwd)? } catch { s => return cli_stop(s) }
+    let work: str = try { cli_make_work()? } catch { s => return cli_stop(s) }
+    let code: u8 = try { cli_suite_run(opts, work)? } catch { s => cli_stop(s) }
+    if cli_env_or("BENCH_KEEP", "0") != "1" {
+        let _ = try { cli_remove_any(work, true)? } catch {
+            std.sys.IoError { kind, .. } => {
+                cli_note("cannot remove work directory ${work}: ${kind}")
+                return if code == 0u8 { 2u8 } else { code }
+            },
+        }
+    }
+    code
+}
+
+/// Prints `s` and answers its exit code.
+priv fn cli_stop(s: CliStop) -> u8 needs { std.sys.Stdio } {
+    cli_note(s.msg)
+    s.code
+}
+
+/// Every stage after the flags: compiler, corpus, `bbench`, the lanes, then the report.
+priv fn cli_suite_run(opts: CliSuiteOpts, work: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { CliStop } {
+    let s: CliSuite = cli_suite_new(opts, work)
+    cli_detect_blood(mut s)?
+    cli_detect_cc(mut s)
+    cli_ensure_corpus(s.corpus)?
+    s.bbench = match cli_build_tool(s, "bbench") {
+        .Some(p) => p,
+        .None => fail cli_die("could not build apps/bbench with ${s.blood}"),
+    }
+    let bb: str = s.bbench.clone()
+    cli_add_binary(mut s, "bbench", "engine", bb)
+    let tool: str = s.opts.tool.clone()
+    if tool == "all" {
+        for t in ["bgrep", "bfd", "bjq", "bawk", "bdiff", "bwc", "bsed", "bsort", "bdu", "bhash"] {
+            let _ = cli_run_lane(mut s, t)?
+        }
+    } else if !cli_run_lane(mut s, tool)? {
+        fail cli_die("${tool} lane could not run")
+    }
+    if s.recs.len() == 0u64 { fail cli_die("no workload ran (missing rivals?)") }
+    let meta: CliMeta = cli_meta(s)?
+    let result: std.json.Value = cli_merge(meta, s.recs.view_of())
+    let text: str = cli_pretty(result)
+    match s.opts.out_file.clone() {
+        .Some(path) => {
+            try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch {
+                std.sys.IoError { kind, .. } => fail cli_die("could not build JSON report (${path}: ${kind})"),
+            }
+            cli_note("wrote ${path}")
+        },
+        .None => {
+            try { std.sys.Stdio.write_out(text)? } catch {
+                std.sys.IoError { kind, .. } => fail cli_die("could not build JSON report (<stdout>: ${kind})"),
+            }
+        },
+    }
+    let ok: bool = jget(jget(result, "parity"), "ok") is std.json.Value.Bool { value: true }
+    if ok { 0u8 } else { 1u8 }
+}

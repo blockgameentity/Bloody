@@ -1,0 +1,419 @@
+/// M1 keeps unresolved paths until all written names have lineages. Inline
+/// owners have a local slot; projected stubs can name a different file.
+namespace blood.ingest;
+
+pub enum ClaimOwner { Inline { item: u32 }, Projected { path: str } }
+
+pub struct ClaimHead {
+    owner: ClaimOwner
+    trait_path: str
+    lex: str
+}
+
+// --------------------------------------------------------------- M1 heads
+
+/// The claim of an attached `@derive(..)` marker on `claim.item`. The owner is
+/// that item's own slot; the trait path resolves later in the lexical namespace
+/// the attribute was written in, never through a guessed marker spelling.
+pub fn inline_claim_head(claim: DeriveClaim) -> ClaimHead {
+    ClaimHead {
+        owner: ClaimOwner.Inline { item: claim.item },
+        trait_path: claim.path.clone(),
+        lex: claim.lex.clone(),
+    }
+}
+
+/// The claim of an explicitly projected `@derive impl` declaration: its written
+/// trait path and the nominal target it spells, in the namespace the item binds
+/// in. A written `impl`, public or private, is never a claim, and neither is a
+/// marker recovered from a store name.
+pub fn projected_claim_head(s: blood.Surface, it: blood.SurfaceItem) -> Option<ClaimHead> {
+    // Attached claims project as public markers, even for a private
+    // subject. An explicitly private impl belongs to its physical file.
+    if it.private_item { return .None }
+    let .DerivedImpl { trait_ty, for_ty, generics } = it.kind else { return Option<ClaimHead>.None }
+    let Option.Some(trait_path) = dc_type_path(s, trait_ty) else { return Option<ClaimHead>.None }
+    let Option.Some(target) = dc_type_path(s, for_ty) else { return Option<ClaimHead>.None }
+    // `dc_resolve_probe` omits `generics`, so a generic target would bind a same-named nominal;
+    // the outer trait path is always nominal (`blood.resolve.item_bound`).
+    if generics.any(|g| g.name == target) { return .None }
+    let lex: str = if it.ns != "" { it.ns.clone() } else { s.ns.clone() }
+    Option<ClaimHead>.Some { value: ClaimHead {
+        owner: ClaimOwner.Projected { path: target },
+        trait_path,
+        lex,
+    } }
+}
+
+/// A written nominal path, never a compound type: only a path names a target
+/// whose identity a projected header can carry.
+priv fn dc_type_path(s: blood.Surface, t: blood.SurfaceTyId) -> Option<str> {
+    let i = blood.Ordinal.index(t)
+    if i >= s.types.len() { return Option<str>.None }
+    let .Path { name, .. } = s.types[i].kind else { return Option<str>.None }
+    if name == "" { return Option<str>.None }
+    Option<str>.Some(name.clone())
+}
+
+/// Whether `p` is dotted identifiers only: no text a stub spelling could re-read
+/// as a delimiter, a splice or a second declaration.
+priv fn dc_plain_path(p: str) -> bool {
+    if p.starts_with(".") || p.ends_with(".") || p.contains("..") { return false }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b <= ' ' || b == ';' || b == '{' || b == '}' || b == '<' || b == '>' || b == '$' || b == '(' || b == ')' || b == '"' || b == '\'' { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------- R1 child pairs
+
+fn followed_ref(d: blood.Def, id: std.meta.Def) -> Option<Lineage> {
+    if id.id >= d.refs.len() { return .None }
+    let .External { slot } = d.refs[id.id] else { return .None }
+    if slot.to_u64() >= d.slots.len() { return .None }
+    slot_handle_lineage(d.slots[slot.to_u64()].target)
+}
+
+/// The declared trait of a derive marker, even when an inline probe uses a
+/// primitive Self and takes the subject's lineage from its declaration.
+pub fn derive_trait_edge(d: blood.Def) -> Option<Lineage> {
+    let .Impl { target, ops, derive_site: .Some { .. }, .. } = d.kind else { return .None }
+    if ops.len() != 0 { return .None }
+    followed_ref(d, target)
+}
+
+/// A marker can also follow generic bounds. Only the declared trait and Self
+/// slots identify the two lineages whose names the attribute must spell.
+pub fn derive_edges(d: blood.Def) -> Option<(Lineage, Lineage)> {
+    let .Some(tr) = derive_trait_edge(d) else { return .None }
+    let .Impl { self_type, .. } = d.kind else { return .None }
+    if self_type.id >= d.types.len() { return .None }
+    let .Named { def: subject, .. } = d.types[self_type.id] else { return .None }
+    let .Some(owner) = followed_ref(d, subject) else { return .None }
+    .Some((tr, owner))
+}
+
+
+/// One `ResolvedChild` per proven `(schema, trait)` pair: the schema's own
+/// lineage plus the trait's, read from the final R1 names. An unresolved,
+/// ambiguous or unsupported pairing mints nothing; the binder reports an unbound
+/// trait itself. A partial file still owns its surviving pairs.
+pub fn resolve_child_claims<N: NameLookup>(
+    names: N,
+    infos: Vec<M1FileInfo>,
+    own_lins: Vec<Vec<Lineage>>,
+    pkgs: Vec<blood.PkgMeta>,
+    mut faults: Vec<LocatedFault>,
+) -> Vec<ResolvedChild> {
+    let out: Vec<ResolvedChild> = []
+    let seen: Map<ChildKey, str> = Map.new()
+    let imp = batch_implicit_names(names)
+    let cache = InlineProbeCache {}
+    for i in 0..infos.len() {
+        let info = infos[i]
+        if info.claims.len() == 0 || i >= own_lins.len() { continue }
+        let path = UnitOrigin.path(info.origin)
+        let trust = sv3_owner_trust(pkgs, path)
+        reset_inline_probe_cache(mut cache)
+        for j in 0..info.decls.len() {
+            let d = info.decls[j]
+            let Option.Some(ci) = d.claim else { continue }
+            let head = info.claims[ci.to_u64()]
+            if head.trait_path == "" { continue }
+            let (trait_lin, parent_lin) = match head.owner {
+                .Inline(item) => {
+                    let k = item.to_u64()
+                    if k >= own_lins[i].len() { continue }
+                    let .Some(tr) = dc_resolve_inline_trait(names, imp, path, trust, head.lex, head.trait_path, mut cache) else { continue }
+                    (tr, own_lins[i][k])
+                }
+                .Projected(owner_path) => {
+                    let .Some(def) = dc_resolve_probe(names, imp, path, trust, head.lex, head.trait_path, owner_path) else { continue }
+                    derive_edges(def) ?? continue
+                }
+            }
+            if parent_lin == blood.ingest.zero_lineage() || trait_lin == blood.ingest.zero_lineage() { continue }
+            let key = ChildKey {
+                parent_lin,
+                trait_lin: Option<Lineage>.Some(trait_lin),
+                slot: SynthSlot.PrimaryImpl,
+            }
+            if seen.lookup(key) is Option.Some(first) {
+                faults.push(duplicate_declaration(path.clone(), d.span, d.store_name.clone(), first))
+                continue
+            }
+            seen.insert(key, path.clone())
+            out.push(ResolvedChild { unit_idx: i, decl_idx: j, key })
+        }
+    }
+    out
+}
+
+/// Largest per-file inline probe table kept across a file boundary; larger tables are replaced so
+/// `Map.clear` stays bounded to a constant number of control words instead of scaling with the
+/// widest earlier file.
+priv const FILE_PROBE_CACHE_MAX: u64 = 32
+
+/// File-local memo for inline `dc_resolve_probe` (`owner == "u64"`) trait edges. Within one file,
+/// `file`, `trust`, `ix`, and `imp` are fixed, so the result depends only on `(lex, trait_path)`.
+priv struct InlineProbeCache {
+    entries: Map<str, Option<Lineage>> = Map.new()
+    key_buf: str = ""
+}
+
+priv fn reset_inline_probe_cache(mut cache: InlineProbeCache) {
+    if cache.entries.len() > FILE_PROBE_CACHE_MAX {
+        cache.entries = Map.new()
+    } else {
+        cache.entries.clear()
+    }
+}
+
+priv fn dc_resolve_inline_trait<N: NameLookup>(
+    ix: N,
+    imp: BatchImplicitNames,
+    file: str,
+    trust: Option<blood.PackageTrust>,
+    lex: str,
+    trait_path: str,
+    mut cache: InlineProbeCache,
+) -> Option<Lineage> {
+    if trait_path == "" || (lex != "" && !dc_plain_path(lex)) || !dc_plain_path(trait_path) { return .None }
+    // `dc_plain_path` rejects all bytes `<= ' '`, so `\n` cannot appear in `lex` or `trait_path`.
+    std.text.clear(mut cache.key_buf)
+    cache.key_buf.push(lex)
+    cache.key_buf.push("\n")
+    cache.key_buf.push(trait_path)
+    if cache.entries.index_of_str_opt(cache.key_buf) is .Some(i) {
+        return cache.entries.values_view()[i]
+    }
+    let hit: Option<Lineage> = match dc_resolve_probe(ix, imp, file, trust, lex, trait_path, "u64") {
+        .Some(def) => derive_trait_edge(def)
+        .None => .None
+    }
+    cache.entries.insert_str_view(cache.key_buf, hit)
+    hit
+}
+
+/// Resolve the written `@derive impl <trait> for <owner>;` header a claim would
+/// print, against the final written R1 names and the file's package trust, and
+/// hand back the resolved implementation. Only the header is built, so an inline
+/// claim needs no owner spelling and a projected one keeps its own target.
+priv fn dc_resolve_probe<N: NameLookup>(
+    ix: N,
+    imp: BatchImplicitNames,
+    file: str,
+    trust: Option<blood.PackageTrust>,
+    lex: str,
+    trait_path: str,
+    owner_path: str,
+) -> Option<blood.Def> {
+    if trait_path == "" || owner_path == "" || (lex != "" && !dc_plain_path(lex)) { return Option<blood.Def>.None }
+    if !dc_plain_path(trait_path) || !dc_plain_path(owner_path) { return Option<blood.Def>.None }
+    let slot: Vec<blood.Surface> = [dc_probe_surface(lex, trait_path, owner_path)]
+    // Like fb_own_unquals, a file alone may use the unqualified or qualified
+    // spelling of its own private declaration, including against a frozen mount
+    // where `ix.privs` is empty. Sibling privates in other files still pass
+    // through the package and trust checks in project_file_packed.
+    let own: Vec<ProjectedName> = []
+    dc_push_own_priv(ix, file, lex, trait_path, mut own)
+    dc_push_own_priv(ix, file, lex, owner_path, mut own)
+    let packed = project_file_packed(collect_surface_refs(slot[0]), file, own, ix, DotIndex {}, imp, trust)
+    let snapshot = blood.resolve.DotSnapshot { names: names_from_projected(packed), path: file.clone(), trust }
+    let sess = blood.resolve.resolve_session_new(move Map.new<u32, Vec<u64>>(), move snapshot)
+    let res = blood.resolve.resolve_session_item(mut sess, mut slot, 0u32)
+    let .Ok { pres } = res else { return Option<blood.Def>.None }
+    Option<blood.Def>.Some(pres.draft.def)
+}
+
+priv fn dc_push_own_priv<N: NameLookup>(
+    ix: N,
+    file: str,
+    lex: str,
+    raw: str,
+    mut own: Vec<ProjectedName>,
+) {
+    if !raw.contains(".") {
+        let key = BindKey.Item { scope: VisScope.Private { unit_path: file.clone() }, ns: lex.clone(), name: raw.clone() }
+        if NameLookup.hit(ix, key) is .Hit(lin) {
+            own.push(ProjectedName {
+                key: ProjectedKey.Unqual { key: blood.resolve.UnqualKey { ns: lex.clone(), short: raw.clone() } },
+                lineage: lin,
+            })
+        }
+        return
+    }
+    for label in [blood.declared_join(lex, raw), raw.clone()] {
+        let key = bind_key_of_store_name(vis_private_key(file, label))
+        if NameLookup.hit(ix, key) is .Hit(lin) {
+            own.push(ProjectedName { key: .Qualified(label.clone()), lineage: lin })
+        }
+    }
+}
+
+/// The header surface: one `@derive impl` item whose trait and owner are written
+/// paths. A primitive owner stands in for an inline claim, whose schema lineage
+/// comes from its own slot rather than from the header.
+priv fn dc_probe_surface(lex: str, trait_path: str, owner_path: str) -> blood.Surface {
+    let at = blood.TextSpan { lo: 0u32, hi: 0u32 }
+    let types: Vec<blood.SurfaceType> = [
+        blood.SurfaceType { span: at, kind: blood.SurfaceTypeKind.Path { name: trait_path.clone(), args: [] } },
+        blood.SurfaceType { span: at, kind: blood.SurfaceTypeKind.Path { name: owner_path.clone(), args: [] } },
+    ]
+    let attrs: Vec<blood.SurfaceAttr> = [blood.SurfaceAttr { path: "derive", args: [], span: at }]
+    let items: Vec<blood.SurfaceItem> = [blood.SurfaceItem {
+        name: "", span: at, attrs, ns: lex.clone(),
+        kind: blood.SurfaceItemKind.DerivedImpl {
+            generics: [],
+            trait_ty: blood.Ordinal.of<blood.SurfaceTyId>(0u64),
+            for_ty: blood.Ordinal.of<blood.SurfaceTyId>(1u64),
+        },
+    }]
+    blood.Surface { ns: lex.clone(), items, types, exprs: [], pats: [] }
+}
+
+// -------------------------------------------------- derive_site marker codec
+
+/// Parsed companion-stub descriptor encoded in `DefKind.Impl.derive_site` (`~comp:<k>:<idx>:<slot>`).
+@derive(Copy, Eq)
+pub struct CompanionStub {
+    kind: blood.OutKind
+    /// Index into the owning trait's declared `@deriver(..., outputs: [...])` list.
+    index: u64
+    /// Slot index in `SlotForm.slots` / `MemberInput.targets` holding the primary derive stub.
+    stub_slot: u64
+}
+
+/// Parsed primary-stub companion map encoded in `DefKind.Impl.derive_site`
+/// (`<lex>~outs:<total>:<out_idx>=<slot_idx>,...`).
+pub struct PrimaryOutputsSite {
+    total: u64
+    /// `(declared_output_index, trailing_slot_index)` in declared order.
+    companions: Vec<(u64, u64)>
+}
+
+priv fn dc_out_kind_tag(k: blood.OutKind) -> str {
+    match k {
+        blood.OutKind.Struct => "s"
+        blood.OutKind.Enum => "e"
+        blood.OutKind.Fn => "f"
+        blood.OutKind.Impl => "i"
+        blood.OutKind.Layer => "l"
+        blood.OutKind.Const => "c"
+    }
+}
+
+priv fn dc_out_kind_of_tag(s: str) -> Option<blood.OutKind> {
+    match s {
+        "s" => .Some(blood.OutKind.Struct)
+        "e" => .Some(blood.OutKind.Enum)
+        "f" => .Some(blood.OutKind.Fn)
+        "i" => .Some(blood.OutKind.Impl)
+        "l" => .Some(blood.OutKind.Layer)
+        "c" => .Some(blood.OutKind.Const)
+        _ => .None
+    }
+}
+
+priv fn dc_parse_u64(s: str) -> Option<u64> {
+    if s.starts_with("+") { return .None }
+    (try std.num.parse_u64(s)).ok()
+}
+
+/// Encode a companion placeholder's `derive_site`. Namespace spellings never contain `~` or `:`.
+fn encode_companion_derive_site(kind: blood.OutKind, index: u64, stub_slot: u64) -> str {
+    "~comp:${dc_out_kind_tag(kind)}:${index}:${stub_slot}"
+}
+
+/// True when `site` carries the synthetic companion prefix (`~comp:`).
+pub fn derive_site_is_companion(site: str) -> bool {
+    site.starts_with("~comp:")
+}
+
+/// Decode a companion placeholder's `derive_site`, or `None` for any ordinary or malformed marker.
+pub fn parse_companion_derive_site(site: str) -> Option<CompanionStub> {
+    if !site.starts_with("~comp:") { return .None }
+    let tail = site[6..site.len].clone()
+    let parts = std.text.split(tail, ":")
+    if parts.len() != 3 { return .None }
+    let kind = dc_out_kind_of_tag(parts[0]) ?? return .None
+    let index = dc_parse_u64(parts[1]) ?? return .None
+    let stub_slot = dc_parse_u64(parts[2]) ?? return .None
+    .Some(CompanionStub { kind, index, stub_slot })
+}
+
+/// Encode a multi-output primary stub's `derive_site`, preserving its lexical namespace prefix.
+fn encode_primary_derive_site(lex: str, total: u64, pairs: Vec<(u64, u64)>) -> str {
+    let entries: Vec<str> = ["${p.0}=${p.1}" for p in pairs]
+    "${lex}~outs:${total}:${std.text.join(entries, ",")}"
+}
+
+/// Decode a multi-output primary stub's companion map, or `None` for single-output stubs.
+pub fn parse_primary_derive_site(site: str) -> Option<PrimaryOutputsSite> {
+    let at = (try std.text.find(site, "~outs:")).ok() ?? return .None
+    let rest = site[at + 6..site.len]
+    let colon = (try std.text.find(rest, ":")).ok() ?? return .None
+    let total = dc_parse_u64(rest[0..colon]) ?? return .None
+    let body = rest[colon + 1..rest.len].clone()
+    let companions: Vec<(u64, u64)> = []
+    if body.len != 0 {
+        for seg in std.text.split(body, ",") {
+            let eq = (try std.text.find(seg, "=")).ok() ?? return .None
+            let oi = dc_parse_u64(seg[0..eq]) ?? return .None
+            let si = dc_parse_u64(seg[eq + 1..seg.len]) ?? return .None
+            companions.push((oi, si))
+        }
+    }
+    .Some(PrimaryOutputsSite { total, companions })
+}
+
+/// Fast O(1) tail prefilter before hydrating a `DefTag.Impl` `SlotForm`: `derive_site` sits at the
+/// end of an impl's canonical bytes, so an ordinary impl skips hydration completely.
+pub fn canon_has_companion_tag(canon: [u8]) -> bool {
+    if canon.len < 6 { return false }
+    let start: u64 = if canon.len > 64 { canon.len - 64 } else { 0u64 }
+    let lim = canon.len - 5
+    for i in start..lim {
+        if canon[i] == 126u8 && canon[i + 1] == 99u8 && canon[i + 2] == 111u8
+            && canon[i + 3] == 109u8 && canon[i + 4] == 112u8 && canon[i + 5] == 58u8
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Fast byte prefilter before hydrating a primary derive stub `SlotForm`: matches the `~outs:`
+/// marker written by `encode_primary_derive_site` so single-output stubs skip hydration.
+pub fn canon_has_primary_outputs_tag(canon: [u8]) -> bool {
+    if canon.len < 6 { return false }
+    let lim = canon.len - 5
+    for i in 0..lim {
+        if canon[i] == 126u8 && canon[i + 1] == 111u8 && canon[i + 2] == 117u8
+            && canon[i + 3] == 116u8 && canon[i + 4] == 115u8 && canon[i + 5] == 58u8
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Canonical nonce-0 lineage for a multi-output `@deriver` companion output slot.
+pub fn synth_companion_lineage(parent_lin: Lineage, trait_lin: Lineage, out_idx: u64) -> Option<Lineage> {
+    if out_idx > std.u16.MAX.to_u64() { return .None }
+    .Some(synth_lineage(ChildKey {
+        parent_lin,
+        trait_lin: .Some(trait_lin),
+        slot: SynthSlot.Companion { index: out_idx.to_u16() },
+    }, 0))
+}
+
+/// Canonical nonce-0 lineage for a primary or forwarded `@derive` impl stub.
+pub fn synth_primary_lineage(parent_lin: Lineage, trait_lin: Lineage) -> Lineage {
+    synth_lineage(ChildKey {
+        parent_lin,
+        trait_lin: .Some(trait_lin),
+        slot: SynthSlot.PrimaryImpl,
+    }, 0)
+}

@@ -1,0 +1,885 @@
+/// Streaming, incremental RFC 8259 JSON document framer (`std.json.Framer`).
+///
+/// Splits arbitrary byte chunks (including 1-byte reads, concatenated JSON values, NDJSON, and
+/// whitespace-separated primitives) into complete, strictly validated top-level JSON values with
+/// bounded `O(1)` overhead and zero whole-stream buffering:
+/// - Values contained inside a single input chunk are returned as zero-copy `ValueSpan.Chunk`
+///   slices directly from the input chunk (`0` heap allocations, `0` copies).
+/// - Values spanning chunk boundaries accumulate only the active in-flight value in an internal
+///   reusable buffer (`ValueSpan.Buffered`), optionally bounded by `FramerOptions.max_value_bytes`.
+/// - Strictly validates RFC 8259 syntax across chunk boundaries: container matching, object key /
+///   colon / comma rules, number grammar, literal delimiters, string escapes, `\uXXXX` (a lone
+///   surrogate is legal grammar and reads as U+FFFD), raw UTF-8 (RFC 3629), and iterative container
+///   depth (`max_depth`, default
+///   `std.json.MAX_DEPTH`).
+namespace std.json;
+
+/// Why `std.json.Framer` rejected a JSON stream.
+@derive(Eq, Show, Copy)
+pub enum FramerError {
+    /// Byte violates RFC 8259 syntax (invalid token, escape, UTF-8, or delimiter).
+    Syntax,
+    /// End-of-stream was reached inside an incomplete JSON value.
+    Truncated,
+    /// Container nesting exceeded `FramerOptions.max_depth`.
+    MaxDepth,
+    /// A single top-level JSON value exceeded `FramerOptions.max_value_bytes`.
+    ValueTooLarge,
+}
+
+/// Configuration for `std.json.Framer`.
+@derive(Eq, Show, Copy)
+pub struct FramerOptions {
+    /// Maximum nested container depth (`{` / `[`). Defaults to `std.json.MAX_DEPTH` (`128`).
+    pub max_depth: u64 = std.json.MAX_DEPTH,
+    /// Optional byte-length limit per top-level JSON value (excluding leading whitespace).
+    /// `Option.None` allows arbitrarily large values.
+    pub max_value_bytes: Option<u64> = .None,
+}
+
+/// Where a framed top-level JSON value's bytes live. Pass to `Framer.value(chunk, span)` to read
+/// the zero-copy `[u8]` slice.
+@derive(Eq, Show, Copy)
+pub enum ValueSpan {
+    /// Value lay completely inside the chunk passed to `feed`/`feed_eof` at `chunk[from..to]`.
+    Chunk { from: u64, to: u64 },
+    /// Value spanned multiple chunks and is held in the framer's bounded carry buffer (`0..len`)
+    /// until the next `feed`/`feed_eof`/`finish`/`reset`.
+    Buffered { len: u64 },
+}
+
+/// Result of one `Framer.feed`, `Framer.feed_eof`, or `Framer.finish` step.
+@derive(Eq, Show, Copy)
+pub enum FeedResult {
+    /// One complete, RFC 8259-validated top-level JSON value at `span`. Read its zero-copy `[u8]`
+    /// bytes with `f.value(chunk, span)`. `consumed` is the number of bytes consumed from `chunk`
+    /// (`0` when a buffered scalar is delimited by `chunk[0]`).
+    Value { span: ValueSpan, consumed: u64 },
+    /// All bytes of `chunk` were consumed without finishing a value; feed the next chunk or call
+    /// `finish()` at end-of-stream.
+    NeedMore,
+    /// Stream rejected at total stream byte offset `at` with `reason`. Sticky until `reset()`.
+    Invalid { at: u64, reason: FramerError },
+    /// Clean end-of-stream (`finish()` or `eof = true` with no partial value pending).
+    Eof,
+}
+
+@derive(Copy)
+priv enum LitKind { True, False, Null }
+
+@derive(Copy)
+priv enum NumPhase {
+    AfterMinus,
+    LeadingZero,
+    IntDigits,
+    AfterDot,
+    FracDigits,
+    AfterExp,
+    AfterExpSign,
+    ExpDigits,
+}
+
+@derive(Copy)
+priv enum StrPhase {
+    Plain,
+    Escape,
+    Unicode { count: u8 },
+    Utf8 { need: u8, lo: u8, hi: u8 },
+}
+
+@derive(Copy)
+priv enum FrameState {
+    WantValue,
+    ObjFirst,
+    ObjKey,
+    ObjColon,
+    ObjAfter,
+    ArrFirst,
+    ArrAfter,
+    InString { phase: StrPhase, is_key: bool },
+    InLiteral { kind: LitKind, matched: u8 },
+    InNumber { phase: NumPhase },
+}
+
+@derive(Copy)
+priv enum ScanStep {
+    Done { end: u64 },
+    More,
+    Bad { at: u64, reason: FramerError },
+}
+
+@derive(Copy)
+priv struct StickyErr {
+    priv at: u64,
+    priv reason: FramerError,
+}
+
+/// Incremental, resumable RFC 8259 JSON value framer over arbitrary byte chunks.
+pub struct Framer {
+    priv state: FrameState,
+    priv stack_lo: u64,
+    priv stack_hi: u64,
+    priv stack_extra: Vec<u64>,
+    priv depth: u64,
+    priv max_depth: u64,
+    priv max_value_bytes: Option<u64>,
+    priv stream_off: u64,
+    priv buf: std.bytes.Bytes,
+    priv buf_dirty: bool,
+    priv failed: Option<StickyErr>,
+}
+
+/// Creates a `Framer` with default options (`max_depth = std.json.MAX_DEPTH`, unbounded values).
+pub fn Framer.new() -> Framer {
+    Framer.with_options(FramerOptions {})
+}
+
+/// Creates a `Framer` with explicit `options`.
+pub fn Framer.with_options(options: FramerOptions) -> Framer {
+    Framer {
+        state: .WantValue,
+        stack_lo: 0,
+        stack_hi: 0,
+        stack_extra: [],
+        depth: 0,
+        max_depth: options.max_depth,
+        max_value_bytes: options.max_value_bytes,
+        stream_off: 0,
+        buf: std.bytes.Bytes.new(),
+        buf_dirty: false,
+        failed: .None,
+    }
+}
+
+/// Resets `f` to its initial idle state while retaining options and buffer capacity.
+pub fn Framer.reset(mut f: Framer) {
+    f.state = .WantValue
+    f.stack_lo = 0
+    f.stack_hi = 0
+    f.stack_extra.clear()
+    f.depth = 0
+    f.stream_off = 0
+    f.buf.clear()
+    f.buf_dirty = false
+    f.failed = .None
+}
+
+/// True iff `f` has not failed and is waiting between top-level JSON values.
+@inline
+pub fn Framer.is_idle(f: Framer) -> bool {
+    f.failed is .None && f.depth == 0 && f.state is .WantValue
+}
+
+/// Total stream bytes consumed since construction or the last `reset()`.
+@inline
+pub fn Framer.stream_offset(f: Framer) -> u64 {
+    f.stream_off
+}
+
+/// Current container nesting depth (`0` at top level).
+@inline
+pub fn Framer.depth(f: Framer) -> u64 {
+    f.depth
+}
+
+/// Bytes currently buffered for an incomplete in-flight value spanning chunks.
+@inline
+pub fn Framer.buffered_len(f: Framer) -> u64 {
+    if f.buf_dirty { 0 } else { f.buf.len() }
+}
+
+/// Resolves a `ValueSpan` returned by `feed`, `feed_eof`, or `finish` into its zero-copy `[u8]`
+/// JSON value slice. Pass the exact same `chunk` slice given to `feed`/`feed_eof` (or `""` after
+/// `finish()`).
+@inline
+pub fn Framer.value(f: Framer, chunk: [u8], span: ValueSpan) -> [u8] {
+    match span {
+        .Chunk { from, to } => chunk[from..to],
+        .Buffered { len } => f.buf.view_range(0, len),
+    }
+}
+
+/// Feeds a non-final `chunk` of bytes (`eof = false`). Call in a loop advancing by `consumed`
+/// while `.Value` is returned, until `.NeedMore` or `.Invalid`.
+@inline
+pub fn Framer.feed(mut f: Framer, chunk: [u8]) -> FeedResult {
+    f.feed_eof(chunk, false)
+}
+
+/// Signals end-of-stream. Emits a trailing accepting scalar as `.Value`, returns `.Eof` once
+/// idle, or returns `.Invalid { reason: .Truncated }` if a value is incomplete.
+@inline
+pub fn Framer.finish(mut f: Framer) -> FeedResult {
+    f.feed_eof("", true)
+}
+
+/// Feeds `chunk` with an explicit `eof` flag (`true` on the final chunk).
+@overflow(wrap)
+pub fn Framer.feed_eof(mut f: Framer, chunk: [u8], eof: bool) -> FeedResult {
+    if f.failed is .Some(err) {
+        return .Invalid { at: err.at, reason: err.reason }
+    }
+    if f.buf_dirty {
+        f.buf.clear()
+        f.buf_dirty = false
+    }
+    let base_off: u64 = f.stream_off
+    let idle: bool = f.depth == 0 && f.state is .WantValue && f.buf.len() == 0
+    let start: u64 = 0
+    if idle {
+        start = std.json.skip_ws(chunk, 0)
+        if start >= chunk.len {
+            f.stream_off = base_off + chunk.len
+            return if eof { .Eof } else { .NeedMore }
+        }
+        if f.max_value_bytes is .Some(limit) && limit == 0 {
+            return f.fail_at(base_off + start, .ValueTooLarge)
+        }
+    }
+    let scan_end: u64 = chunk.len
+    let scan_eof: bool = eof
+    let rem: u64 = 0
+    let has_limit: bool = false
+    if f.max_value_bytes is .Some(limit) {
+        has_limit = true
+        rem = limit - f.buf.len()
+        if chunk.len - start > rem {
+            scan_end = start + rem + 1
+            scan_eof = false
+        }
+    }
+    match f.scan_step(chunk[0..scan_end], start, scan_eof) {
+        .Done { end } => {
+            if has_limit && end - start > rem {
+                return f.fail_at(base_off + start + rem, .ValueTooLarge)
+            }
+            f.stream_off = base_off + end
+            if idle {
+                .Value { span: .Chunk { from: start, to: end }, consumed: end }
+            } else {
+                if end > 0 { f.buf.push_bytes(chunk[0..end]) }
+                f.buf_dirty = true
+                .Value { span: .Buffered { len: f.buf.len() }, consumed: end }
+            }
+        }
+        .More => {
+            if has_limit && scan_end - start > rem {
+                return f.fail_at(base_off + start + rem, .ValueTooLarge)
+            }
+            if chunk.len > start { f.buf.push_bytes(chunk[start..chunk.len]) }
+            f.stream_off = base_off + chunk.len
+            .NeedMore
+        }
+        .Bad { at, reason } => f.fail_at(base_off + at, reason),
+    }
+}
+
+@inline
+priv fn Framer.fail_at(mut f: Framer, at: u64, reason: FramerError) -> FeedResult {
+    f.stream_off = at
+    f.failed = .Some(StickyErr { at, reason })
+    .Invalid { at, reason }
+}
+
+@inline @overflow(wrap)
+priv fn framer_is_digit(c: u8) -> bool {
+    (c - '0') <= 9
+}
+
+@inline
+priv fn framer_is_scalar_delim(c: u8, top_level: bool) -> bool {
+    if top_level {
+        std.json.is_ws(c) || c == '{' || c == '[' || c == '"'
+    } else {
+        std.json.is_ws(c) || c == ',' || c == ']' || c == '}'
+    }
+}
+
+@inline
+priv fn framer_literal_word(kind: LitKind) -> str {
+    match kind {
+        .True => "true",
+        .False => "false",
+        .Null => "null",
+    }
+}
+
+@inline @overflow(wrap)
+priv fn framer_stack_push(mut lo: u64, mut hi: u64, mut extra: Vec<u64>, depth: u64, is_obj: bool) {
+    if depth < 64 {
+        let bit: u64 = 1u64 << depth
+        lo = if is_obj { lo | bit } else { lo & ~bit }
+    } else if depth < 128 {
+        let bit: u64 = 1u64 << (depth - 64)
+        hi = if is_obj { hi | bit } else { hi & ~bit }
+    } else {
+        let idx: u64 = (depth - 128) >> 6
+        let bit: u64 = 1u64 << ((depth - 128) & 63)
+        while extra.len() <= idx { extra.push(0) }
+        extra[idx] = if is_obj { extra[idx] | bit } else { extra[idx] & ~bit }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn framer_stack_is_obj(lo: u64, hi: u64, extra: Vec<u64>, depth: u64) -> bool {
+    if depth < 64 {
+        ((lo >> depth) & 1) != 0
+    } else if depth < 128 {
+        ((hi >> (depth - 64)) & 1) != 0
+    } else {
+        let idx: u64 = (depth - 128) >> 6
+        ((extra[idx] >> ((depth - 128) & 63)) & 1) != 0
+    }
+}
+
+/// Fast post-value transition when `depth > 0`: folds compact `, "key":` (object) and `,` (array)
+/// inline without looping through `ObjAfter`/`ArrAfter` + `ObjKey`.
+@inline @overflow(wrap)
+priv fn framer_after_value(data: [u8], n: u64, mut i: u64, lo: u64, hi: u64, extra: Vec<u64>, depth: u64) -> FrameState {
+    if framer_stack_is_obj(lo, hi, extra, depth - 1) {
+        if i + 1 < n && data[i] == ',' && data[i + 1] == '"' {
+            let stop: u64 = std.json.stop_at(data, i + 2)
+            if stop + 1 < n && data[stop] == '"' && data[stop + 1] == ':' {
+                i = stop + 2
+                return .WantValue
+            }
+            if stop < n && data[stop] == '"' {
+                i = stop + 1
+                return .ObjColon
+            }
+            i = stop
+            return .InString { phase: .Plain, is_key: true }
+        }
+        .ObjAfter
+    } else {
+        if i < n && data[i] == ',' {
+            i += 1
+            return .WantValue
+        }
+        .ArrAfter
+    }
+}
+
+/// Advances string scanning from `phase` at `i` until the closing `"` is consumed, input ends
+/// (updating `phase`), or an invalid byte/escape/UTF-8 sequence is encountered.
+@overflow(wrap)
+priv fn framer_scan_string(data: [u8], mut i: u64, mut phase: StrPhase, eof: bool) -> ScanStep {
+    let n: u64 = data.len
+    loop {
+        match phase {
+            .Plain => {
+                let j: u64 = std.json.stop_at(data, i)
+                if j >= n {
+                    i = n
+                    return if eof { .Bad { at: n, reason: .Truncated } } else { .More }
+                }
+                let c: u8 = data[j]
+                if c == '"' {
+                    i = j + 1
+                    return .Done { end: i }
+                }
+                if c == '\\' {
+                    i = j + 1
+                    if i < n {
+                        let e: u8 = data[i]
+                        if std.json.is_simple_escape(e) {
+                            i += 1
+                            continue
+                        }
+                        if e == 'u' {
+                            i += 1
+                            phase = .Unicode { count: 0 }
+                            continue
+                        }
+                        return .Bad { at: i, reason: .Syntax }
+                    }
+                    phase = .Escape
+                    return if eof { .Bad { at: n, reason: .Truncated } } else { .More }
+                }
+                if c < ' ' {
+                    return .Bad { at: j, reason: .Syntax }
+                }
+                let step: u64 = try { std.bytes.utf8_step(data, j)? } catch {
+                    std.Malformed { at } => {
+                        if at < n { return .Bad { at, reason: .Syntax } }
+                        let have: u8 = (n - j).to_u8()
+                        let width: u8 = if c < 0xe0 { 2u8 } else if c < 0xf0 { 3u8 } else { 4u8 }
+                        let lo: u8 = if have == 1u8 { if c == 0xe0 { 0xa0u8 } else if c == 0xf0 { 0x90u8 } else { 0x80u8 } } else { 0x80u8 }
+                        let hi: u8 = if have == 1u8 { if c == 0xed { 0x9fu8 } else if c == 0xf4 { 0x8fu8 } else { 0xbfu8 } } else { 0xbfu8 }
+                        i = n
+                        phase = .Utf8 { need: width - have, lo, hi }
+                        return if eof { .Bad { at: n, reason: .Truncated } } else { .More }
+                    },
+                }
+                i = j + step
+            }
+            .Escape => {
+                if i >= n {
+                    return if eof { .Bad { at: n, reason: .Truncated } } else { .More }
+                }
+                let e: u8 = data[i]
+                if std.json.is_simple_escape(e) {
+                    i += 1
+                    phase = .Plain
+                } else if e == 'u' {
+                    i += 1
+                    phase = .Unicode { count: 0 }
+                } else {
+                    return .Bad { at: i, reason: .Syntax }
+                }
+            }
+            .Unicode { count } => {
+                let cnt: u8 = count
+                while cnt < 4 {
+                    if i >= n {
+                        phase = .Unicode { count: cnt }
+                        return if eof { .Bad { at: n, reason: .Truncated } } else { .More }
+                    }
+                    let hv: u8 = std.enc.HEX_VALUES[data[i].to_u64()]
+                    if hv >= 16 { return .Bad { at: i, reason: .Syntax } }
+                    cnt += 1
+                    i += 1
+                }
+                // Lone surrogates are valid RFC 8259 grammar (std.json.decode maps them to
+                // U+FFFD), so any four hex digits complete the escape and resume `.Plain`.
+                phase = .Plain
+            }
+            .Utf8 { need, lo, hi } => {
+                let rem: u8 = need
+                let min_b: u8 = lo
+                let max_b: u8 = hi
+                while rem > 0 {
+                    if i >= n {
+                        phase = .Utf8 { need: rem, lo: min_b, hi: max_b }
+                        return if eof { .Bad { at: n, reason: .Truncated } } else { .More }
+                    }
+                    let b: u8 = data[i]
+                    if b < min_b || b > max_b { return .Bad { at: i, reason: .Syntax } }
+                    min_b = 0x80
+                    max_b = 0xbf
+                    rem -= 1
+                    i += 1
+                }
+                phase = .Plain
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn Framer.save_step(mut f: Framer, st: FrameState, lo: u64, hi: u64, depth: u64, step: ScanStep) -> ScanStep {
+    f.state = st
+    f.stack_lo = lo
+    f.stack_hi = hi
+    f.depth = depth
+    step
+}
+
+/// Core resumable state-machine step over `data[start..]`. Holds hot state in local registers and
+/// writes back to `f` only on exit.
+@overflow(wrap)
+priv fn Framer.scan_step(mut f: Framer, data: [u8], start: u64, eof: bool) -> ScanStep {
+    let n: u64 = data.len
+    let max_depth: u64 = f.max_depth
+    let st: FrameState = f.state
+    let lo: u64 = f.stack_lo
+    let hi: u64 = f.stack_hi
+    let depth: u64 = f.depth
+    let i: u64 = start
+    loop {
+        match st {
+            .WantValue => {
+                i = std.json.skip_ws(data, i)
+                if i >= n {
+                    return f.save_step(.WantValue, lo, hi, depth, if eof { .Bad { at: n, reason: .Truncated } } else { .More })
+                }
+                let c: u8 = data[i]
+                if c == '"' {
+                    let stop: u64 = std.json.stop_at(data, i + 1)
+                    if stop < n && data[stop] == '"' {
+                        i = stop + 1
+                        if depth == 0 {
+                            return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                        }
+                        st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                    } else {
+                        st = .InString { phase: .Plain, is_key: false }
+                        i = stop
+                    }
+                } else if c == '{' {
+                    if depth >= max_depth {
+                        return f.save_step(.WantValue, lo, hi, depth, .Bad { at: i, reason: .MaxDepth })
+                    }
+                    framer_stack_push(mut lo, mut hi, mut f.stack_extra, depth, true)
+                    depth += 1
+                    i += 1
+                    if i < n && data[i] == '"' {
+                        let stop: u64 = std.json.stop_at(data, i + 1)
+                        if stop + 1 < n && data[stop] == '"' && data[stop + 1] == ':' {
+                            i = stop + 2
+                            st = .WantValue
+                        } else if stop < n && data[stop] == '"' {
+                            i = stop + 1
+                            st = .ObjColon
+                        } else {
+                            i = stop
+                            st = .InString { phase: .Plain, is_key: true }
+                        }
+                    } else {
+                        st = .ObjFirst
+                    }
+                } else if c == '[' {
+                    if depth >= max_depth {
+                        return f.save_step(.WantValue, lo, hi, depth, .Bad { at: i, reason: .MaxDepth })
+                    }
+                    framer_stack_push(mut lo, mut hi, mut f.stack_extra, depth, false)
+                    depth += 1
+                    st = .ArrFirst
+                    i += 1
+                } else if c >= '1' && c <= '9' {
+                    let d_end: u64 = digit_run_end(data, i + 1)
+                    if d_end < n {
+                        let c2: u8 = data[d_end]
+                        if c2 == '.' {
+                            i = d_end + 1
+                            st = .InNumber { phase: .AfterDot }
+                        } else if (c2 | 32) == 'e' {
+                            i = d_end + 1
+                            st = .InNumber { phase: .AfterExp }
+                        } else if framer_is_scalar_delim(c2, depth == 0) {
+                            i = d_end
+                            if depth == 0 {
+                                return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                            }
+                            st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                        } else {
+                            return f.save_step(.InNumber { phase: .IntDigits }, lo, hi, depth, .Bad { at: d_end, reason: .Syntax })
+                        }
+                    } else {
+                        i = d_end
+                        st = .InNumber { phase: .IntDigits }
+                    }
+                } else if c == '0' {
+                    if i + 1 < n {
+                        let c2: u8 = data[i + 1]
+                        if c2 == '.' {
+                            i += 2
+                            st = .InNumber { phase: .AfterDot }
+                        } else if (c2 | 32) == 'e' {
+                            i += 2
+                            st = .InNumber { phase: .AfterExp }
+                        } else if framer_is_scalar_delim(c2, depth == 0) {
+                            i += 1
+                            if depth == 0 {
+                                return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                            }
+                            st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                        } else {
+                            return f.save_step(.InNumber { phase: .LeadingZero }, lo, hi, depth, .Bad { at: i + 1, reason: .Syntax })
+                        }
+                    } else {
+                        i += 1
+                        st = .InNumber { phase: .LeadingZero }
+                    }
+                } else if c == '-' {
+                    i += 1
+                    st = .InNumber { phase: .AfterMinus }
+                } else if c == 't' {
+                    if n - i >= 5 && std.bytes.load_u32_le(data, i) == 0x6575_7274u32 && framer_is_scalar_delim(data[i + 4], depth == 0) {
+                        i += 4
+                        if depth == 0 {
+                            return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                        }
+                        st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                    } else {
+                        st = .InLiteral { kind: .True, matched: 1 }
+                        i += 1
+                    }
+                } else if c == 'f' {
+                    if n - i >= 6 && std.bytes.load_u32_le(data, i + 1) == 0x6573_6c61u32 && framer_is_scalar_delim(data[i + 5], depth == 0) {
+                        i += 5
+                        if depth == 0 {
+                            return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                        }
+                        st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                    } else {
+                        st = .InLiteral { kind: .False, matched: 1 }
+                        i += 1
+                    }
+                } else if c == 'n' {
+                    if n - i >= 5 && std.bytes.load_u32_le(data, i) == 0x6c6c_756eu32 && framer_is_scalar_delim(data[i + 4], depth == 0) {
+                        i += 4
+                        if depth == 0 {
+                            return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                        }
+                        st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                    } else {
+                        st = .InLiteral { kind: .Null, matched: 1 }
+                        i += 1
+                    }
+                } else {
+                    return f.save_step(.WantValue, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                }
+            }
+            .ObjFirst => {
+                i = std.json.skip_ws(data, i)
+                if i >= n {
+                    return f.save_step(.ObjFirst, lo, hi, depth, if eof { .Bad { at: n, reason: .Truncated } } else { .More })
+                }
+                let c: u8 = data[i]
+                if c == '}' {
+                    depth -= 1
+                    i += 1
+                    if depth == 0 {
+                        return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                    }
+                    st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                } else if c == '"' {
+                    let stop: u64 = std.json.stop_at(data, i + 1)
+                    if stop < n && data[stop] == '"' {
+                        if stop + 1 < n && data[stop + 1] == ':' {
+                            i = stop + 2
+                            st = .WantValue
+                        } else {
+                            i = stop + 1
+                            st = .ObjColon
+                        }
+                    } else {
+                        i = stop
+                        st = .InString { phase: .Plain, is_key: true }
+                    }
+                } else {
+                    return f.save_step(.ObjFirst, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                }
+            }
+            .ObjKey => {
+                i = std.json.skip_ws(data, i)
+                if i >= n {
+                    return f.save_step(.ObjKey, lo, hi, depth, if eof { .Bad { at: n, reason: .Truncated } } else { .More })
+                }
+                if data[i] != '"' {
+                    return f.save_step(.ObjKey, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                }
+                let stop: u64 = std.json.stop_at(data, i + 1)
+                if stop < n && data[stop] == '"' {
+                    if stop + 1 < n && data[stop + 1] == ':' {
+                        i = stop + 2
+                        st = .WantValue
+                    } else {
+                        i = stop + 1
+                        st = .ObjColon
+                    }
+                } else {
+                    i = stop
+                    st = .InString { phase: .Plain, is_key: true }
+                }
+            }
+            .ObjColon => {
+                i = std.json.skip_ws(data, i)
+                if i >= n {
+                    return f.save_step(.ObjColon, lo, hi, depth, if eof { .Bad { at: n, reason: .Truncated } } else { .More })
+                }
+                if data[i] != ':' {
+                    return f.save_step(.ObjColon, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                }
+                i += 1
+                st = .WantValue
+            }
+            .ObjAfter => {
+                i = std.json.skip_ws(data, i)
+                if i >= n {
+                    return f.save_step(.ObjAfter, lo, hi, depth, if eof { .Bad { at: n, reason: .Truncated } } else { .More })
+                }
+                let c: u8 = data[i]
+                if c == ',' {
+                    i += 1
+                    st = .ObjKey
+                } else if c == '}' {
+                    depth -= 1
+                    i += 1
+                    if depth == 0 {
+                        return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                    }
+                    st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                } else {
+                    return f.save_step(.ObjAfter, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                }
+            }
+            .ArrFirst => {
+                i = std.json.skip_ws(data, i)
+                if i >= n {
+                    return f.save_step(.ArrFirst, lo, hi, depth, if eof { .Bad { at: n, reason: .Truncated } } else { .More })
+                }
+                if data[i] == ']' {
+                    depth -= 1
+                    i += 1
+                    if depth == 0 {
+                        return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                    }
+                    st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                } else {
+                    st = .WantValue
+                }
+            }
+            .ArrAfter => {
+                i = std.json.skip_ws(data, i)
+                if i >= n {
+                    return f.save_step(.ArrAfter, lo, hi, depth, if eof { .Bad { at: n, reason: .Truncated } } else { .More })
+                }
+                let c: u8 = data[i]
+                if c == ',' {
+                    i += 1
+                    st = .WantValue
+                } else if c == ']' {
+                    depth -= 1
+                    i += 1
+                    if depth == 0 {
+                        return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                    }
+                    st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                } else {
+                    return f.save_step(.ArrAfter, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                }
+            }
+            .InString { phase, is_key } => {
+                let ph: StrPhase = phase
+                match framer_scan_string(data, mut i, mut ph, eof) {
+                    .Done { end } => {
+                        i = end
+                        if is_key {
+                            st = .ObjColon
+                        } else if depth == 0 {
+                            return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                        } else {
+                            st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                        }
+                    }
+                    .More => {
+                        return f.save_step(.InString { phase: ph, is_key }, lo, hi, depth, .More)
+                    }
+                    .Bad { at, reason } => {
+                        return f.save_step(.InString { phase: ph, is_key }, lo, hi, depth, .Bad { at, reason })
+                    }
+                }
+            }
+            .InLiteral { kind, matched } => {
+                let word: [u8] = framer_literal_word(kind)
+                let m: u64 = matched.to_u64()
+                while m < word.len {
+                    if i >= n {
+                        return f.save_step(.InLiteral { kind, matched: m.to_u8() }, lo, hi, depth, if eof { .Bad { at: n, reason: .Truncated } } else { .More })
+                    }
+                    if data[i] != word[m] {
+                        return f.save_step(.InLiteral { kind, matched: m.to_u8() }, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                    }
+                    m += 1
+                    i += 1
+                }
+                if i >= n {
+                    if eof {
+                        if depth == 0 {
+                            return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                        }
+                        st = if framer_stack_is_obj(lo, hi, f.stack_extra, depth - 1) { .ObjAfter } else { .ArrAfter }
+                    } else {
+                        return f.save_step(.InLiteral { kind, matched: m.to_u8() }, lo, hi, depth, .More)
+                    }
+                } else if framer_is_scalar_delim(data[i], depth == 0) {
+                    if depth == 0 {
+                        return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                    }
+                    st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                } else {
+                    return f.save_step(.InLiteral { kind, matched: m.to_u8() }, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                }
+            }
+            .InNumber { phase } => {
+                let ph: NumPhase = phase
+                loop {
+                    if ph is .IntDigits | .FracDigits | .ExpDigits {
+                        i = digit_run_end(data, i)
+                    }
+                    if i >= n {
+                        let accepting: bool = ph is .LeadingZero | .IntDigits | .FracDigits | .ExpDigits
+                        if eof {
+                            if accepting {
+                                if depth == 0 {
+                                    return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                                }
+                                st = if framer_stack_is_obj(lo, hi, f.stack_extra, depth - 1) { .ObjAfter } else { .ArrAfter }
+                                break
+                            }
+                            return f.save_step(.InNumber { phase: ph }, lo, hi, depth, .Bad { at: n, reason: .Truncated })
+                        }
+                        return f.save_step(.InNumber { phase: ph }, lo, hi, depth, .More)
+                    }
+                    let c: u8 = data[i]
+                    match ph {
+                        .AfterMinus => {
+                            if c == '0' { ph = .LeadingZero; i += 1 }
+                            else if c >= '1' && c <= '9' { ph = .IntDigits; i += 1 }
+                            else {
+                                return f.save_step(.InNumber { phase: ph }, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                            }
+                        }
+                        .LeadingZero | .IntDigits => {
+                            if c == '.' { ph = .AfterDot; i += 1 }
+                            else if (c | 32) == 'e' { ph = .AfterExp; i += 1 }
+                            else if framer_is_scalar_delim(c, depth == 0) {
+                                if depth == 0 {
+                                    return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                                }
+                                st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                                break
+                            } else {
+                                return f.save_step(.InNumber { phase: ph }, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                            }
+                        }
+                        .AfterDot => {
+                            if framer_is_digit(c) { ph = .FracDigits; i += 1 }
+                            else {
+                                return f.save_step(.InNumber { phase: ph }, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                            }
+                        }
+                        .FracDigits => {
+                            if (c | 32) == 'e' { ph = .AfterExp; i += 1 }
+                            else if framer_is_scalar_delim(c, depth == 0) {
+                                if depth == 0 {
+                                    return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                                }
+                                st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                                break
+                            } else {
+                                return f.save_step(.InNumber { phase: ph }, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                            }
+                        }
+                        .AfterExp => {
+                            if c == '+' || c == '-' { ph = .AfterExpSign; i += 1 }
+                            else if framer_is_digit(c) { ph = .ExpDigits; i += 1 }
+                            else {
+                                return f.save_step(.InNumber { phase: ph }, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                            }
+                        }
+                        .AfterExpSign => {
+                            if framer_is_digit(c) { ph = .ExpDigits; i += 1 }
+                            else {
+                                return f.save_step(.InNumber { phase: ph }, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                            }
+                        }
+                        .ExpDigits => {
+                            if framer_is_scalar_delim(c, depth == 0) {
+                                if depth == 0 {
+                                    return f.save_step(.WantValue, lo, hi, 0, .Done { end: i })
+                                }
+                                st = framer_after_value(data, n, mut i, lo, hi, f.stack_extra, depth)
+                                break
+                            } else {
+                                return f.save_step(.InNumber { phase: ph }, lo, hi, depth, .Bad { at: i, reason: .Syntax })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

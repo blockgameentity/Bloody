@@ -1,0 +1,352 @@
+/// `loop (state) { .. }`, `continue` and `break`. Owned by the flow child.
+namespace blood.check;
+
+/// The loop stack's one discipline: push the frame, check the inner request, and come back
+/// with its node and the popped frame. A failure truncates the stack to where it was first,
+/// and every path pops what it pushed, so no exit leaks the frame.
+pub fn with_loop(env: Env, mut s: State, move frame: LoopFrame, inner: Request) -> (u32, LoopFrame) fails { blood.Rejected, blood.Unsupported } {
+    let depth = s.loops.len()
+    s.loops.push(move frame)
+    errdefer s.loops.truncate(depth)
+    let b = expr(env, mut s, inner)?
+    let out = s.loops.pop() ?? fail missing(site(inner.expr), blood.Construct.Malformed)
+    (b, out)
+}
+
+/// A `loop (state) { .. }`: resolve each state's annotation, check each initializer against it,
+/// and make the state locals before the frame opens. A non-unit tail leaves the loop like
+/// `break` and must agree with the explicit breaks; a unit tail repeats the loop when it binds
+/// no state (`loop { .. }`), and is `loop_fallthrough` when it does. A hint types the exit's
+/// value but cannot stand in for a missing exit.
+pub fn loop_tail(env: Env, mut s: State, r: Request, inits: Vec<std.meta.LoopInit>, body: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    let inner = child_mode(r, body, r.ctx.elab)
+    let state: Vec<u32> = []
+    let init: Vec<blood.cfg.TempId> = []
+    let dead: bool = false
+    let expr_id = r.expr.id.to_u32()
+    for idx in 0..inits.len() {
+        let i = inits[idx]
+        let held = s.b.held_scopes.len()
+        let (t, v): (blood.TyId, u32) = if open_loop_init(env.open, expr_id, idx.to_u32()) {
+            let saved_open_let = s.elab.in_open_let
+            let n = {
+                s.elab.in_open_let = saved_open_let + 1
+                defer { s.elab.in_open_let = saved_open_let }
+                expr(env, mut s, child_mode(r, i.value, .Synth))?
+            }
+            let nt = node_ty(mut s, n)?
+            seal_patch(mut s, SealPatch.LoopInitTy { expr: expr_id, index: idx.to_u32(), ty: nt })
+            (nt, n)
+        } else {
+            let nt = annotation(env, mut s, i.ty, site(i.value))?
+            (nt, flow_operand(env, mut s, r, i.value, nt)?)
+        }
+        if flow_dead(s, v) { dead = true }
+        // Each initial value is read before the next is checked, as the state takes them.
+        let tmp = match v_value_as(env, mut s, v, t)? {
+            Option.Some(temp) => temp
+            Option.None => { dead = true; s.b.temp(t) }
+        }
+        init.push(tmp)
+        s.b.settle_scopes(held)?
+        let id = new_user_view_local_ty(mut s, t, env.pres_locals.binder_at(r.expr.id, idx))
+        inner.scope.push(Binding { name: i.name.clone(), local: id })
+        state.push(id)
+    }
+    // The state surrounds the loop frame. A continue refills the same slots; a break
+    // leaves them live until loop_close has materialized the exit value.
+    let n_state = state.len()
+    let depth = if n_state == 0 { s.b.unwinds.len() } else {
+        s.b.open_scope([blood.Ordinal.of<blood.LocalId>(l.to_u64()) for l in state])
+    }
+    let out = {
+        errdefer s.b.unwinds.truncate(depth)
+        let returns = s.returns
+        let try_depth = s.tries.len()
+        let raises = frame_raises_at(s, try_depth)
+        let ef = loop_open(mut s, r.expr, r.ctx.elab, state, init)?
+        let (b, frame): (u32, LoopFrame) = with_loop(env, mut s, LoopFrame { state: move state, elab: r.ctx.elab, emit: Option.Some(ef.clone()), body: s.cur }, inner)?
+        let exited = s.returns != returns || frame_raises_at(s, try_depth) != raises
+        let tail_nt = node_ty(mut s, b)?
+        let falls = if ty_open(mut s, tail_nt) { loop_pending_tail(env, mut s, mut frame, b, body, n_state)? } else {
+            match s.b.g.types.nodes[blood.Ordinal.index(tail_nt)] {
+                blood.TyNode.Unit if n_state == 0 => { loop_again(env, mut s, ef, b, body)?; true }
+                blood.TyNode.Unit => fail reject(site(body), blood.Code.LoopFallthrough, [])
+                blood.TyNode.Never => {
+                    if frame.exit is .None && !exited {
+                        fail reject(at, blood.Code.InfiniteLoopWithoutType, [])
+                    }
+                    false
+                }
+                _ => { loop_exit(env, mut s, mut frame, b, body)?; false }
+            }
+        }
+        let joined: blood.TyId = match frame.exit {
+            .Some(ex) => {
+                if falls { ex } else {
+                    let cur = ex
+                    elab_join_arm_as(env, mut s, mut cur, b, Rel.Write, ExpectOrigin.LoopBreak { site: site(body) }, blood.Code.LoopBreakTypeMismatch)?
+                    cur
+                }
+            }
+            .None => if falls {
+                if !exited { fail reject(at, blood.Code.InfiniteLoopWithoutType, []) }
+                ty(mut s, blood.TyNode.Never, site(body))?
+            } else { tail_nt }
+        }
+        let result = if dead { ty(mut s, blood.TyNode.Never, site(body))? } else { joined }
+        loop_close(env, mut s, ef, frame, result, r.expr)?
+    }
+    if n_state != 0 { s.b.close_scope(depth)? }
+    out
+}
+
+/// Starts the loop here: its state filled from `init`, its head entered. The exit's type is
+/// settled at loop_close; until then it is the hint, or unit.
+pub fn loop_open(mut s: State, origin: std.meta.Expr, elab: Mode, state: Vec<u32>, init: Vec<blood.cfg.TempId>) -> EmitLoopFrame fails { blood.Unsupported } {
+    let placeholder: blood.TyId = Mode.closed(mut s, elab)? ?? blood.Ordinal.of(0)
+    v_at(mut s, origin.id.to_u32())
+    s.b.loop_start(origin.id.to_u32(), [blood.Ordinal.of<blood.LocalId>(l.to_u64()) for l in state], init, placeholder)?
+}
+
+/// Ends the loop: every exit gathered in `frame.breaks` joins the loop's settled type `t`, and the
+/// code after the loop goes on from the join. A block call's unit break offered while the type was
+/// open (`frame.brks`) joins a unit loop; any other loop takes it back from the call's step, so a
+/// block that breaks it is refused where it is spliced.
+pub fn loop_close(env: Env, mut s: State, ef: EmitLoopFrame, frame: LoopFrame, t: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    s.b.at = Option.None
+    s.b.end_loop(ef)?
+    let open = ty_open(mut s, t)
+    let ty: blood.TyId = if open { blood.Ordinal.of(0) } else { t }
+    s.b.joins[ef.exits.raw.to_u64()].ty = ty
+    let unit = !open && s.b.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.Unit
+    for (bb, tail) in frame.brks {
+        s.b.at = Option.Some(tail)
+        v_at(mut s, origin.id.to_u32())
+        if unit {
+            let lit = s.b.pure(ty, blood.cfg.Scalar.Lit { bits: 0 }, [])?
+            s.b.feed_join(env.sigs, ef.exits, ExprVal.Temp { temp: lit })?
+        } else {
+            s.b.end(blood.cfg.Term.Unreachable)?
+            for block_call in mut s.b.g.block_calls {
+                if block_call.step is .Some(st) && st.brk is .Some(x) && x == bb {
+                    s.b.epoch += 1
+                    block_call.step = Option.Some(blood.cfg.LoopStep { brk: Option.None, cont: st.cont })
+                }
+            }
+        }
+        s.b.at = Option.None
+    }
+    for e in frame.breaks {
+        s.b.at = e.at
+        if !s.b.is_dead() && !(closed_ty(s, e.n) is .Some(nt) && ty_is_never(s.b.g.types, nt)) { v_feed(env, mut s, ef.exits, e.n, ty)? }
+        s.b.at = Option.None
+    }
+    let out = v_join_val(mut s, ef.exits, ty, origin)?
+    // An exit a block literal took fed the join before its type settled; open joins also used a
+    // `Unit` placeholder for `v_feed`, so give the result temp its real (possibly open) type `t`.
+    elab_set_node_ty(mut s, out, t)?
+    v_typed(mut s, out, t)
+}
+
+/// A unit tail that repeats the loop: its value dropped, then the next turn.
+pub fn loop_again(env: Env, mut s: State, ef: EmitLoopFrame, b: u32, body: std.meta.Expr) fails { blood.Unsupported } {
+    let _ = v_value(env, mut s, b)?
+    v_at(mut s, body.id.to_u32())
+    s.b.loop_recur(ef, [])?
+}
+
+/// Value `n` leaves loop `frame` from here. In the body that wrote the loop it is read now, the
+/// scopes inside the loop unwound, and its block kept for loop_close; from a block literal's body
+/// it leaves that body for the stub its parent writes.
+pub fn loop_exit(env: Env, mut s: State, mut frame: LoopFrame, n: u32, origin: std.meta.Expr) fails { blood.Unsupported } {
+    if s.b.is_dead() || flow_dead(s, n) { return }
+    let .Some(temp) = v_value(env, mut s, n)? else { return }
+    v_at(mut s, origin.id.to_u32())
+    match frame.emit {
+        .Some(ef) if frame.body == s.cur => {
+            s.b.unwind_holding(ef.unwind_depth, [temp])?
+            if s.b.is_dead() { return }
+            let value = v_like_temp(mut s, Option.Some(temp), n, origin)
+            frame.breaks.push(v_arm_end(mut s, value))
+        }
+        _ => s.b.emit_nonlocal(blood.cfg.NonlocalKind.Break, Option.Some(temp))?
+    }
+}
+
+/// The next turn of loop `frame` from here with `args` as its state: its step (a `for`'s), or its
+/// head; from a block literal's body, a Nonlocal continue (which takes no state).
+pub fn loop_continue(mut b: CfgBuilder, cur: u32, frame: LoopFrame, args: Vec<blood.cfg.TempId>, origin: std.meta.Expr) fails { blood.Unsupported } {
+    if b.is_dead() { return }
+    b.span = Option.Some(origin.id.to_u32())
+    match frame.emit {
+        .Some(ef) if frame.body == cur => match frame.cont {
+            .Some(to) => {
+                b.unwind(ef.unwind_depth + 1)?
+                if !b.is_dead() { b.end(blood.cfg.Term.Goto { to })? }
+            }
+            .None => b.loop_recur(ef, args)?
+        }
+        _ => {
+            if args.len() != 0 { fail gap(site(origin), blood.Feature.Closure) }
+            b.emit_nonlocal(blood.cfg.NonlocalKind.Continue, Option.None)?
+        }
+    }
+}
+
+/// Whether an open tail type `t` is already guaranteed to settle to neither `Unit` nor `Never`,
+/// so a `loop` ending in `t` exits with its value (matching closed tails and sealed rechecking)
+/// instead of repeating or failing `loop_fallthrough`.
+priv fn loop_tail_is_value(mut s: State, t: blood.TyId) -> bool {
+    let head = elab_head(mut s, t)
+    let k = blood.Ordinal.index(head)
+    if k >= s.b.g.types.nodes.len() { return false }
+    match s.b.g.types.nodes[k] {
+        .Unit | .Never => false
+        .Infer { var } => infer_unbound_value_empty(mut s.elab.inf, var) is .Some
+        .Bool | .Int | .Float | .Str | .Named | .Param | .Slice | .Array | .Tuple
+        | .Simd | .Buf | .Fn | .Closure | .View | .Mut | .Variant => true
+    }
+}
+
+/// A tail whose type is still open when the loop closes: a loop that already has a `break` or
+/// whose tail is provably neither `Unit` nor `Never` (including deferred `[]`, marked by
+/// `InferEmpty`) leaves with the tail's value, as an eagerly known type does. An unconstrained
+/// `General` unbound tail repeats only when it is `Unit` in a stateless loop; a
+/// loop that binds state has no unit tail to repeat, so it is refused with `loop_fallthrough`
+/// rather than risking a `Unit` tail that would diverge from sealed rechecking.
+pub fn loop_pending_tail(env: Env, mut s: State, mut frame: LoopFrame, b: u32, body: std.meta.Expr, states: u64) -> bool fails { blood.Rejected, blood.Unsupported } {
+    let tail_nt = v_ty(s, b)
+    if frame.exit is Option.Some || loop_tail_is_value(mut s, tail_nt) {
+        loop_exit(env, mut s, mut frame, b, body)?
+        return false
+    }
+    if states > 0 { fail reject(site(body), blood.Code.LoopFallthrough, []) }
+    let unit = ty(mut s, blood.TyNode.Unit, site(body))?
+    let _ = expect_node(env, mut s, b, unit, site(body), blood.Code.TypeMismatch)?
+    let .Some(ef) = frame.emit else { fail missing(site(body), blood.Construct.Malformed) }
+    loop_again(env, mut s, ef, b, body)?
+    true
+}
+
+/// `continue` (`ExprNode.Recur`): one argument per state (`loop_arity_mismatch`), each of its
+/// state's type; type `Never`. In a `for` frame (for.blood) an empty `continue` steps to the
+/// `for`'s next position.
+pub fn loop_recur(env: Env, mut s: State, r: Request, args: Vec<std.meta.Expr>) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    if s.loops.len() == 0 { fail if s.in_defer { loop_in_defer(at, "continue") } else { loop_lifted(at, "continue") } }
+    let idx = s.loops.len() - 1
+    let temps: Vec<blood.cfg.TempId> = []
+    let live = true
+    if s.loops[idx].kind.for_next() is Option.Some {
+        if args.len() != 0 { fail reject(at, blood.Code.LoopArityMismatch, [blood.DiagArg.Num { n: 0 }, blood.DiagArg.Num { n: args.len() }]) }
+    } else {
+        let n_state = s.loops[idx].state.len()
+        if args.len() != n_state { fail reject(at, blood.Code.LoopArityMismatch, [blood.DiagArg.Num { n: n_state }, blood.DiagArg.Num { n: args.len() }]) }
+        for k in 0..args.len() {
+            let local = s.loops[idx].state[k]
+            let want = local_ty(mut s, local)?
+            let v = flow_operand(env, mut s, r, args[k], want)?
+            let want = local_ty(mut s, local)?
+            // Each new state is read before the next is checked, as continue takes them.
+            match v_value_as(env, mut s, v, want)? { .Some(value) => temps.push(value), .None => live = false }
+        }
+    }
+    if live { loop_continue(mut s.b, s.cur, s.loops[idx], temps, r.expr)? }
+    let never = ty(mut s, blood.TyNode.Never, at)?
+    v_dead(mut s, never, r.expr)
+}
+
+/// `break`: its value joins the active frame's earlier breaks (`loop_break_type_mismatch`);
+/// type `Never`. In a `for` frame (for.blood) a valued `break` without `else` is refused.
+pub fn loop_break_mode(
+    env: Env,
+    mut s: State,
+    scope: [Binding],
+    exit: Option<blood.TyId>,
+    frame_mode: Mode,
+    value: std.meta.Expr,
+) -> Mode {
+    let at = site(value)
+    match exit {
+        .Some(ty) => {
+            let origin: ExpectOrigin = if scalar_open_slot_check(mut s, frame_mode)
+                && elab_open_head_var(mut s, ty) is .Some(_)
+                && scalar_open_lit_expr_in(env, mut s, scope, value)
+            {
+                match frame_mode {
+                    .Check { origin: .Param { index, .. }, .. } => .Param { site: at, index }
+                    .Check { origin: .Field { .. }, .. } => .Field { site: at }
+                    _ => .LoopBreak { site: at }
+                }
+            } else {
+                .LoopBreak { site: at }
+            }
+            .Check { expected: ty, origin }
+        }
+        .None => frame_mode
+    }
+}
+
+pub fn loop_break(env: Env, mut s: State, r: Request, value: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    if s.loops.len() == 0 { fail if s.in_defer { loop_in_defer(at, "break") } else { loop_lifted(at, "break") } }
+    let k = s.loops.len() - 1
+    let br_mode = loop_break_mode(env, mut s, r.scope.view_of(), s.loops[k].exit, s.loops[k].elab, value)
+    let n = expr(env, mut s, child_mode(r, value, br_mode))?
+    if !flow_dead(s, n) {
+        let exit = s.loops[k].exit
+        let elab = s.loops[k].elab
+        let kind = s.loops[k].kind
+        let joined: blood.TyId = match exit {
+            .Some(earlier) => {
+                let cur = earlier
+                elab_join_arm_as(env, mut s, mut cur, n, Rel.Write, ExpectOrigin.LoopBreak { site: site(value) }, blood.Code.LoopBreakTypeMismatch)?
+                cur
+            }
+            .None => match Mode.closed(mut s, elab)? {
+                .Some(want) => {
+                    let got = node_ty(mut s, n)?
+                    if ty_open(mut s, got) { elab_expect(env, mut s, n, want, Rel.Write, ExpectOrigin.LoopBreak { site: site(value) }, blood.Code.LoopBreakTypeMismatch)? } else { got }
+                }
+                .None => node_ty(mut s, n)?
+            }
+        }
+        if kind.refuses_break_value() {
+            if !ty_open(mut s, joined) && !(s.b.g.types.nodes[blood.Ordinal.index(joined)] is blood.TyNode.Unit) {
+                fail reject(site(value), blood.Code.ForBreakValueWithoutElse, [pat_type_arg(s.b.g.types, joined)])
+            }
+        }
+        let frame = std.mem.replace<LoopFrame>(mut s.loops[k], LoopFrame { state: [] })
+        frame.exit = Option.Some(joined)
+        defer { s.loops[k] = move frame }
+        loop_exit(env, mut s, mut frame, n, r.expr)?
+    }
+    let never = ty(mut s, blood.TyNode.Never, at)?
+    v_dead(mut s, never, r.expr)
+}
+
+/// `TailLoop`, `Recur` and `Break`: one function per construct, the frame's discipline in
+/// `with_loop`. Outside a loop, `continue` and `break` are `loop_lifted`'s.
+pub fn loops(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    match env.d.exprs[r.expr.id] {
+        std.meta.ExprNode.TailLoop { inits, body } => loop_tail(env, mut s, r, inits, body)?
+        std.meta.ExprNode.Recur { args } => loop_recur(env, mut s, r, args)?
+        std.meta.ExprNode.Break { value } => loop_break(env, mut s, r, value)?
+        _ => fail missing(site(r.expr), blood.Construct.Malformed)
+    }
+}
+
+/// A `break` or `continue` with no `for` loop in reach. A closure body -- a trailing block, a
+/// pipe literal, or a named fn handed on -- runs as a function: its
+/// jumps name the loops inside it and cannot cross the call, whether the callee invokes it
+/// there or keeps it as a value for later.
+pub fn loop_in_defer(at: blood.Site, jump: str) -> blood.Rejected {
+    reject(at, blood.Code.JumpOutOfDefer, [blood.DiagArg.Word { text: "`$jump` cannot leave a `defer` action" }])
+}
+
+pub fn loop_lifted(at: blood.Site, jump: str) -> blood.Rejected {
+    let why = "`$jump` is for the `for` loop it is written in; a closure argument runs as a function, so `$jump` cannot reach the loop around the call"
+    reject(at, blood.Code.RegionEscapeLoopControl, [blood.DiagArg.Word { text: why }])
+}

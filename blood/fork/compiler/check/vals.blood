@@ -1,0 +1,617 @@
+/// The checker's values: what each checked expression left, read back by the rules that peel a
+/// place or ask for a literal, and turned into graph code (CfgBuilder) when something consumes it.
+/// A place, a projection, a read of one and a buffer get stay lazy until their consumer forms
+/// them, as the old lowering formed them at their parent; everything else is code emitted where
+/// the checker reached it. The forming rules are the old builder's (build_values, build_calls).
+namespace blood.check;
+
+/// One step below a place: Index.at is a value id whose code already ran.
+@derive(Copy)
+pub enum VStep { Field { index: u32, ty: blood.TyId }, VariantField { variant: u32, index: u32, ty: blood.TyId }, Index { at: u32, ty: blood.TyId }, UnionField { index: u32, ty: blood.TyId } }
+
+pub enum VShape {
+    /// A value in a temp.
+    Temp { temp: blood.cfg.TempId }
+    /// A value that never arrives: the code after it is unreachable.
+    Dead
+    /// Local `local` along `path`, not yet read.
+    Place { local: u32, path: Vec<VStep> }
+    /// The place `path` below value `base`; an empty path at a view of base's type is a lend.
+    Project { base: u32, path: Vec<VStep> }
+    /// A read of place value `place`, as written.
+    Use { place: u32, access: blood.Binder, copy: bool }
+    /// `buf_get(buffer, at)` not yet emitted, so a projection can read the element where it is.
+    Get { buffer: u32, at: u32 }
+    /// A `b"..."` array (its bytes in VInfo.Bytes) not yet emitted: a `[u8]` slot takes it as
+    /// rodata text and never writes the array (coerce_bytes_to_slice).
+    Bytes
+    /// A plain string literal (its value in `VInfo.Text`) not yet emitted: `offset_of` consumes it
+    /// without emitting `Scalar.Text` or allocating an unused `str` temp.
+    Text
+}
+
+/// What the checker reads back of a value it emitted.
+pub enum VInfo {
+    Plain
+    /// A native diagnostic record address minted directly for a vouched site-taking call.
+    DiagnosticSite
+    /// A quiet index widened to the index word without a trap or side effect.
+    WidenedIndex
+    /// A literal: its bits and the op that writes them, which a settled literal type rewrites.
+    Lit { bits: u64, op: blood.cfg.OpId }
+    Text { value: str }
+    Const
+    /// A call's result: the failure row it raises and the op.
+    Call { fails: Vec<blood.SlotPath>, op: blood.cfg.OpId }
+    /// An array literal of literal bytes (`b"..."`): the bytes, for a `[u8]` slot to take as text.
+    Bytes { bytes: Vec<u8> }
+}
+
+/// `body` is the body (OpenBody) whose graph holds the value's code.
+pub struct Val { shape: VShape, ty: blood.TyId, origin: u32, info: VInfo = VInfo.Plain, body: u32 = 0 }
+
+/// One checked call argument: its value, how it is passed, and, when code follows it among the
+/// arguments, the gap its forming goes into (so it is formed before the later arguments run).
+/// `mark` and `block` are the graph's op and block counts before its code (v_carg).
+/// `defer_mut` marks a direct dot-call `mut` receiver whose `Use.Mut` acquisition may wait until
+/// the call itself (after later arguments evaluate), when its CFG place is a stable direct local
+/// place (Rule 7 Option L1b).
+@derive(Copy)
+pub struct CArg { value: u32, access: blood.Binder, gap: Option<(blood.cfg.BlockId, blood.cfg.BlockId)> = Option.None, mark: u64 = 0, block: u64 = 0, priv defer_mut: bool = false }
+
+/// Where an argument list starts: the graph's size before its first argument's code.
+@derive(Copy)
+pub struct CMark { block: u64, op: u64 }
+
+pub fn v_mark(s: State) -> CMark { CMark { block: s.b.blocks.len(), op: s.b.g.ops.rows.len() } }
+
+pub fn v_bad(s: State, n: u32) -> blood.Unsupported {
+    let site: blood.Site = if n.to_u64() < s.vals.len() { blood.Site.Expr { id: s.vals[n.to_u64()].origin } } else { blood.Site.Whole }
+    blood.Unsupported { site, feature: blood.Feature.Construct { what: blood.Construct.Malformed } }
+}
+
+pub fn v_new(mut s: State, move shape: VShape, ty: blood.TyId, origin: std.meta.Expr) -> u32 {
+    let id = s.vals.len().to_u32()
+    s.vals.push(Val { shape, ty, origin: origin.id.to_u32(), body: s.cur })
+    id
+}
+pub fn v_new_info(mut s: State, move shape: VShape, ty: blood.TyId, origin: std.meta.Expr, move info: VInfo) -> u32 {
+    let id = s.vals.len().to_u32()
+    s.vals.push(Val { shape, ty, origin: origin.id.to_u32(), info, body: s.cur })
+    id
+}
+pub fn v_ty(s: State, n: u32) -> blood.TyId { s.vals[n.to_u64()].ty }
+pub fn v_origin(s: State, n: u32) -> std.meta.Expr { std.meta.Expr { id: s.vals[n.to_u64()].origin.to_u64() } }
+pub fn v_is_dead(s: State, n: u32) -> bool { s.vals[n.to_u64()].shape is VShape.Dead }
+
+/// A value whose code ran into `temp`.
+pub fn v_temp(mut s: State, temp: blood.cfg.TempId, ty: blood.TyId, origin: std.meta.Expr) -> u32 { v_new(mut s, VShape.Temp { temp }, ty, origin) }
+/// A value that never arrives; the builder is past a jump.
+pub fn v_dead(mut s: State, ty: blood.TyId, origin: std.meta.Expr) -> u32 { v_new(mut s, VShape.Dead, ty, origin) }
+
+/// The span the next op takes: the expression it is made for.
+pub fn v_at(mut s: State, origin: u32) { s.b.span = Option.Some(origin) }
+pub fn v_at_val(mut s: State, n: u32) { s.b.span = Option.Some(s.vals[n.to_u64()].origin) }
+
+/// The temp of type `ty` this op writes; the checker types it once it closes (v_retype).
+pub fn v_emit(mut s: State, origin: std.meta.Expr, move op: blood.cfg.Op) -> blood.cfg.OpId fails { blood.Unsupported } {
+    v_at(mut s, origin.id.to_u32())
+    s.b.emit(move op)?
+}
+
+/// A literal of `bits` at type `ty`.
+pub fn v_lit(mut s: State, bits: u64, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    let dst = s.b.temp(ty)
+    let op = v_emit(mut s, origin, blood.cfg.Op.Pure { dst, scalar: blood.cfg.Scalar.Lit { bits }, args: [], traps: false })?
+    v_new_info(mut s, VShape.Temp { temp: dst }, ty, origin, VInfo.Lit { bits, op })
+}
+pub fn v_unit(mut s: State, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } { v_lit(mut s, 0, ty, origin)? }
+pub fn v_text(mut s: State, value: str, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    let dst = s.b.temp(ty)
+    let _ = v_emit(mut s, origin, blood.cfg.Op.Pure { dst, scalar: blood.cfg.Scalar.Text { value: value.clone() }, args: [], traps: false })?
+    v_new_info(mut s, VShape.Temp { temp: dst }, ty, origin, VInfo.Text { value: value.clone() })
+}
+pub fn v_const(mut s: State, target: blood.Callee, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    let dst = s.b.temp(ty)
+    let _ = v_emit(mut s, origin, blood.cfg.Op.Pure { dst, scalar: blood.cfg.Scalar.Const { target }, args: [], traps: false })?
+    v_new_info(mut s, VShape.Temp { temp: dst }, ty, origin, VInfo.Const)
+}
+pub fn v_quote_def(mut s: State, slot: u16, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    let dst = s.b.temp(ty)
+    let _ = v_emit(mut s, origin, blood.cfg.Op.Pure { dst, scalar: blood.cfg.Scalar.QuoteDef { slot }, args: [], traps: false })?
+    v_temp(mut s, dst, ty, origin)
+}
+
+/// Bits-only work on operand values already settled into temps (v_value), into `ty`. The trap
+/// bit is the operand's; finish settles it again once every type closes.
+pub fn v_pure(mut s: State, scalar: blood.cfg.Scalar, args: Vec<blood.cfg.TempId>, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    v_at(mut s, origin.id.to_u32())
+    let dst = s.b.pure(ty, scalar.clone(), [blood.cfg.Arg.Temp { temp: t } for t in args])?
+    v_temp(mut s, dst, ty, origin)
+}
+
+// ---------- forming places (build_values) ----------
+
+@derive(Copy)
+pub enum VForming { Read, Hold }
+
+/// A `buf_get` that borrows its buffer: the buffer's use (none when the buffer is a projection read
+/// as it stands), its place, and the index.
+@derive(Copy)
+pub struct VGet { buffer: Option<u32>, place: u32, at: u32 }
+
+pub fn v_view_elem(s: State, ty: blood.TyId) -> Option<blood.TyId> {
+    let i = blood.Ordinal.index(ty)
+    if i < s.b.g.types.nodes.len() && s.b.g.types.nodes[i] is blood.TyNode.View { elem } { Option.Some(elem) } else { Option.None }
+}
+pub fn v_buf_elem(s: State, n: u32) -> Option<blood.TyId> {
+    let i = blood.Ordinal.index(v_ty(s, n))
+    if i < s.b.g.types.nodes.len() && s.b.g.types.nodes[i] is blood.TyNode.Buf { elem } { Option.Some(elem) } else { Option.None }
+}
+pub fn v_same_ty(env: Env, s: State, a: blood.TyId, b: blood.TyId) -> bool { emit_same_ty(s.b.g.types, env.sigs, a, b) }
+
+/// Whether `n` is a `T -> view T` lend: an empty projection typed a view of its base.
+pub fn v_is_lend(env: Env, s: State, n: u32) -> bool {
+    if s.vals[n.to_u64()].shape is VShape.Project { base, path } && path.len() == 0 {
+        v_view_elem(s, v_ty(s, n)) is Option.Some(elem) && v_same_ty(env, s, v_ty(s, base), elem)
+    } else { false }
+}
+
+/// Whether place value `p`'s chain bottoms out at a local. A plain view read (`env.program`
+/// where the field is a `view Program`) is still lazy, so it is formed where the get is, in the
+/// same order either way: walking through it lets a computed index read the element in place
+/// instead of staging a `buf_get` copy. A `.to_owned()` read (`copy`) is a value, not a place.
+/// A lend of that element (or a field of it) is a `Lend` of a place rooted at the read's temp and
+/// stepping through its `Deref`: planning lends the local's own place, else lowering stages the view.
+pub fn v_local_root(s: State, p: u32) -> bool {
+    loop (q: u32 = p, steps: u64 = 0) {
+        if steps >= s.vals.len() { break false }
+        match s.vals[q.to_u64()].shape {
+            VShape.Place => break true
+            VShape.Project { base } => continue(base, steps + 1)
+            VShape.Use { place, access: blood.Binder.View, copy: false } => continue(place, steps + 1)
+            _ => break false
+        }
+    }
+}
+
+/// A literal or a view read of a local's fields stays quiet through unsigned widening.
+pub fn v_quiet(s: State, n: u32) -> bool {
+    if s.vals[n.to_u64()].info is VInfo.Lit | VInfo.WidenedIndex { return true }
+    match s.vals[n.to_u64()].shape {
+        VShape.Use { place, access: blood.Binder.View } => match s.vals[place.to_u64()].shape {
+            VShape.Place { path } => for step in path { if !(step is VStep.Field || step is VStep.UnionField) { break false } } else { true }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+pub fn v_get_forming(s: State, at: u32) -> VForming { if v_quiet(s, at) { VForming.Read } else { VForming.Hold } }
+
+/// `n` as a `buf_get` whose element a projection reads in place: through a buffer rooted at a
+/// local, or at a quiet index.
+pub fn v_lent_get(s: State, n: u32) -> Option<VGet> {
+    let VShape.Get { buffer, at } = s.vals[n.to_u64()].shape else { return Option.None }
+    match s.vals[buffer.to_u64()].shape {
+        VShape.Use { place, access, copy } => if access is blood.Binder.View && !copy && (v_local_root(s, place) || v_quiet(s, at)) {
+            Option.Some(VGet { buffer: Option.Some(buffer), place, at })
+        } else { Option.None }
+        VShape.Project => if v_local_root(s, buffer) || v_quiet(s, at) { Option.Some(VGet { buffer: Option.None, place: buffer, at }) } else { Option.None }
+        _ => Option.None
+    }
+}
+
+/// Whether `k` addresses a local-rooted place or a borrowed buffer element without staging a temp.
+pub fn v_addressable(s: State, k: u32) -> bool {
+    loop (cur: u32 = k, steps: u64 = 0) {
+        if steps >= s.vals.len() { break false }
+        match s.vals[cur.to_u64()].shape {
+            VShape.Place => break true
+            VShape.Use { place, copy } => if copy { break false } else { continue(place, steps + 1) }
+            VShape.Project { base } => continue(base, steps + 1)
+            VShape.Get => match v_lent_get(s, cur) { Option.Some(g) => continue(g.place, steps + 1), Option.None => break false }
+            _ => break false
+        }
+    }
+}
+
+@derive(Copy)
+priv enum PlaceRootMode {
+    /// Follow through copies so lazy-read tracking still sees the source local.
+    AnyRead
+    /// Stop at a copy reached only through direct owned field projections.
+    AliasOnly
+}
+
+priv fn v_ty_blocks_owned_project(s: State, ty: blood.TyId) -> bool {
+    let idx = blood.Ordinal.index(ty)
+    idx >= s.b.g.types.nodes.len() || s.b.g.types.nodes[idx] is .View | .Mut || ty_open_in(s, ty)
+}
+
+/// Whether `Project { base, path }` stays inside `base`'s own storage without crossing an index,
+/// variant or union step, or `view`/`mut` indirection (including empty-path implicit `view` derefs
+/// from `view_operand`, while keeping `refine_retag`'s empty-path non-view projections). The final
+/// field itself may be `view`/`mut` so it passes the element-alias check; ownership checking may
+/// still reject it (for example with `live_view`).
+priv fn v_direct_field_project(s: State, base: u32, path: Vec<VStep>) -> bool {
+    let .Some(base_val) = s.vals.get_view(base.to_u64()) else { return false }
+    if v_ty_blocks_owned_project(s, base_val.ty) { return false }
+    for i in 0..path.len() {
+        let .Field { ty, .. } = path[i] else { return false }
+        if i + 1 < path.len() && v_ty_blocks_owned_project(s, ty) { return false }
+    }
+    true
+}
+
+priv fn v_place_root_in(s: State, n: u32, mode: PlaceRootMode) -> Option<u32> {
+    loop (cur: u32 = n, steps: u64 = 0, direct: bool = mode is .AliasOnly) {
+        if steps >= s.vals.len() || cur.to_u64() >= s.vals.len() { break .None }
+        match s.vals[cur.to_u64()].shape {
+            .Place { local, .. } => break .Some(local)
+            .Project { base, path } => continue(base, steps + 1, direct && v_direct_field_project(s, base, path))
+            .Use { place, copy, .. } => {
+                if copy && direct { break .None }
+                continue(place, steps + 1, direct)
+            }
+            .Get { buffer, .. } => continue(buffer, steps + 1, false)
+            _ => break .None
+        }
+    }
+}
+
+/// The root local a place, projection, use or buffer-get chain addresses, if any.
+pub fn v_place_root(s: State, n: u32) -> Option<u32> {
+    v_place_root_in(s, n, .AnyRead)
+}
+
+/// Whether `n` names an element of the place a `for x in mut xs` binder names: the binder is
+/// `xs[i]` itself, so `move x` would empty an element the buffer still owns (Pain #128's
+/// `MoveFromIndex`, reached through the alias rather than an index expression). A clone of the
+/// element is the reader's own value and names nothing, even behind direct owned field projections.
+pub fn v_element_alias(s: State, n: u32) -> bool {
+    let local = v_place_root_in(s, n, .AliasOnly) ?? return false
+    let at: blood.LocalId = blood.Ordinal.of(local.to_u64())
+    if s.b.names_element(at) { return true }
+    let place = s.b.alias_of(at) ?? return false
+    s.b.element_place(place)
+}
+
+/// Every local a lazy value still reads when it is formed: its root, and the locals each index
+/// along its chain (and a buffer get's index) reads. A temp reads none.
+pub fn v_lazy_roots(s: State, n: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for at in v_lazy_walk(s, n, mut out) { for r in v_lazy_roots(s, at) { out.push(r) } }
+    out
+}
+
+/// Walks lazy value `n`'s chain, pushing the local it bottoms out at onto `roots`: the index
+/// values along it, in the order they are formed. A `for x in mut xs` binder is `xs[i]`: a write
+/// reaches the element through the binder (a lifted body writes its capture of it) and through the
+/// buffer the element lives in (a body that resolves the alias writes there), so both are roots and
+/// the value a later operand formed before either must be read out first.
+priv fn v_lazy_walk(s: State, n: u32, mut roots: Vec<u32>) -> Vec<u32> {
+    let ats: Vec<u32> = []
+    let out: Vec<u32> = loop (cur: u32 = n, steps: u64 = 0) {
+        if steps >= s.vals.len() { break ats }
+        match s.vals[cur.to_u64()].shape {
+            VShape.Place { local, path } => {
+                let k = path.len()
+                while k > 0u64 { k = k - 1u64; if path[k] is VStep.Index { at, .. } { ats.push(at) } }
+                roots.push(local)
+                if v_alias_root(s, local) is Option.Some(at) && at != local { roots.push(at) }
+                break ats
+            }
+            VShape.Project { base, path } => {
+                let k = path.len()
+                while k > 0u64 { k = k - 1u64; if path[k] is VStep.Index { at, .. } { ats.push(at) } }
+                continue(base, steps + 1)
+            }
+            VShape.Use { place } => continue(place, steps + 1)
+            VShape.Get { buffer, at } => { ats.push(at); continue(buffer, steps + 1) }
+            _ => break ats
+        }
+    }
+    out.reverse()
+    out
+}
+
+@derive(Copy)
+priv enum AliasTarget {
+    /// `local` has its own storage (neither `alias_of` nor `pending_alias`).
+    Direct
+    /// `local` resolves to `root` without crossing `Step.Deref` or a `view`-typed alias place.
+    Local { root: u32 }
+    /// `local` resolves to `root` through `Step.Deref` or a `view`-typed alias place.
+    ThroughView { root: u32 }
+    /// Alias has a missing origin body, out-of-bounds entry, non-local root, or cycle.
+    Unresolved
+}
+
+@derive(Copy)
+priv enum AliasHop {
+    Stop
+    Step { owner: Option<u32>, root: u32, viewed: bool }
+    Broken
+}
+
+/// One resolved alias place in `g`; types live in the active builder's shared `s.b.g.types` table.
+priv fn v_alias_place_hop(
+    s: State, g: blood.cfg.Cfg, owner: Option<u32>, place: blood.cfg.PlaceId,
+) -> AliasHop {
+    if blood.Ordinal.index(place) >= g.places.rows.len() { return .Broken }
+    let pl = g.place_view(place)
+    if blood.Ordinal.index(pl.ty) >= s.b.g.types.nodes.len() { return .Broken }
+    let .Some(root) = v_cfg_root(g, place) else { return .Broken }
+    let viewed = v_view_elem(s, pl.ty) is .Some || pl.steps.any({ st => st is .Deref })
+    .Step { owner, root, viewed }
+}
+
+/// Looks up one `alias_of` or `pending_alias` hop for `local` in builder `b`.
+priv fn v_alias_hop(s: State, b: CfgBuilder, owner: Option<u32>, local: u32) -> AliasHop {
+    let at: blood.LocalId = blood.Ordinal.of(local.to_u64())
+    if b.alias_of(at) is .Some(place) { return v_alias_place_hop(s, b.g, owner, place) }
+    let .Some((origin, place)) = b.pending_alias(at) else { return .Stop }
+    let oi = origin.to_u64()
+    if oi >= s.bodies.len() { return .Broken }
+    let .Some(body) = s.bodies[oi].b else { return .Broken }
+    v_alias_place_hop(s, body.g, .Some(origin), place)
+}
+
+/// Resolves `local`'s `alias_of` / `pending_alias` chain across parked enclosing bodies,
+/// recording whether any aliased place crosses `Step.Deref` or holds a `view` type.
+priv fn v_resolve_alias(s: State, local: u32) -> AliasTarget {
+    let limit = s.b.g.locals.rows.len()
+    let cur = local
+    let owner: Option<u32> = .None
+    let aliased = false
+    let viewed = false
+    for _ in 0..(limit + 1) {
+        if cur.to_u64() >= limit { return .Unresolved }
+        let hop = match owner {
+            .None => v_alias_hop(s, s.b, .None, cur)
+            .Some(origin) => {
+                let oi = origin.to_u64()
+                if oi >= s.bodies.len() { return .Unresolved }
+                let .Some(body) = s.bodies[oi].b else { return .Unresolved }
+                v_alias_hop(s, body, owner, cur)
+            }
+        }
+        match hop {
+            .Stop => return if !aliased { .Direct }
+                else if viewed { .ThroughView { root: cur } }
+                else { .Local { root: cur } }
+            .Step { owner: next_owner, root, viewed: hop_viewed } => {
+                if root == cur { return .Unresolved }
+                aliased = true
+                viewed = viewed || hop_viewed
+                owner = next_owner
+                cur = root
+            }
+            .Broken => return .Unresolved
+        }
+    }
+    .Unresolved
+}
+
+/// The local the storage of the element local `local` names is rooted at: the loop's `[T]` handle
+/// an element alias names, read in this body or in the body around it that still holds the place.
+pub fn v_alias_root(s: State, local: u32) -> Option<u32> {
+    match v_resolve_alias(s, local) {
+        .Local { root } | .ThroughView { root } => .Some(root)
+        .Direct | .Unresolved => .None
+    }
+}
+
+/// Whether value `n` names `root`, directly or through the element a `for x in mut xs` binder names.
+pub fn v_names_root(s: State, n: u32, root: u32) -> bool {
+    let Option.Some(local) = v_place_root(s, n) else { return false }
+    local == root || (v_alias_root(s, local) is Option.Some(at) && at == root)
+}
+
+/// Whether code checked from mark `since` on may mutate or move a local lazy value `n` reads.
+pub fn v_lazy_hit(s: State, n: u32, since: CMark) -> bool {
+    for root in v_lazy_roots(s, n) { if v_code_mutates(s, since, root) { break true } } else { false }
+}
+
+/// Forms each index along lazy value `n`'s chain into a temp now, so code checked after it (an
+/// assignment's right side) cannot change the element it names.
+pub fn v_settle_indexes(env: Env, mut s: State, n: u32) fails { blood.Unsupported } {
+    let roots: Vec<u32> = []
+    for at in v_lazy_walk(s, n, mut roots) { if !(s.vals[at.to_u64()].shape is VShape.Temp | VShape.Dead) { let _ = v_value(env, mut s, at)? } }
+}
+
+/// Whether expression `e` runs no code that can write a local, dispatch an operator trait
+/// (`Eq`/`Ord`), or trap: literals, names, and fields and tuples over them. `Unary`, `Binary`,
+/// and `Index` return `false` because operand types are not yet checked here and indexing may
+/// trap on out-of-bounds access or trigger eager unsigned widening.
+pub fn v_expr_quiet(env: Env, e: std.meta.Expr) -> bool {
+    if e.id >= env.d.exprs.len() { return false }
+    match env.d.exprs[e.id] {
+        std.meta.ExprNode.Lit | std.meta.ExprNode.Local | std.meta.ExprNode.Param | std.meta.ExprNode.Def | std.meta.ExprNode.Unit
+            | std.meta.ExprNode.Bool | std.meta.ExprNode.Int | std.meta.ExprNode.Uint | std.meta.ExprNode.LitU64 | std.meta.ExprNode.LitI64 | std.meta.ExprNode.Str => true
+        std.meta.ExprNode.Field { base } => v_expr_quiet(env, base)
+        std.meta.ExprNode.Tuple { items } => for it in items { if !v_expr_quiet(env, it) { break false } } else { true }
+        _ => false
+    }
+}
+
+/// The place local `local` names, importing the element alias a spliced body deferred for it.
+pub fn v_local_place(mut s: State, local: u32) -> blood.cfg.PlaceId fails { blood.Unsupported } {
+    v_import_alias(mut s, local)?
+    s.b.local(blood.Ordinal.of(local.to_u64()))?
+}
+
+/// Imports the place body `origin` holds for a pending alias `local` into this body: the same root
+/// and steps, an element's index re-read where the place read it. Only a body that names the local
+/// comes here, so one that never names the element emits no read and captures nothing.
+priv fn v_import_alias(mut s: State, local: u32) fails { blood.Unsupported } {
+    let at: blood.LocalId = blood.Ordinal.of(local.to_u64())
+    if s.b.alias_of(at) is Option.Some { return }
+    let Option.Some((origin, place)) = s.b.pending_alias(at) else { return }
+    if origin.to_u64() >= s.bodies.len() { fail missing(blood.Site.Whole, blood.Construct.Malformed) }
+    let Option.Some(body) = s.bodies[origin.to_u64()].b else { fail missing(blood.Site.Whole, blood.Construct.Malformed) }
+    let here = s.b.import_place(body, place)?
+    s.b.alias_local(at, here)
+}
+
+/// Step through a view when `place` holds `view want`.
+pub fn v_deref_to(env: Env, mut s: State, place: blood.cfg.PlaceId, want: blood.TyId) -> blood.cfg.PlaceId {
+    if v_view_elem(s, s.b.g.place_view(place).ty) is Option.Some(elem) && v_same_ty(env, s, elem, want) {
+        s.b.step(place, blood.cfg.Step.Deref, elem)
+    } else { place }
+}
+
+@derive(Copy)
+priv enum VShapeTag {
+    Temp { temp: blood.cfg.TempId }
+    Dead
+    Place { local: u32, path_len: u64 }
+    Project { base: u32, path_len: u64 }
+    Use { place: u32, access: blood.Binder, copy: bool }
+    Get { buffer: u32, at: u32 }
+    Bytes
+    Text
+}
+
+priv fn v_shape_tag(s: State, n: u32) -> VShapeTag {
+    match s.vals[n.to_u64()].shape {
+        VShape.Temp { temp } => VShapeTag.Temp { temp }
+        VShape.Dead => VShapeTag.Dead
+        VShape.Place { local, path } => VShapeTag.Place { local, path_len: path.len() }
+        VShape.Project { base, path } => VShapeTag.Project { base, path_len: path.len() }
+        VShape.Use { place, access, copy } => VShapeTag.Use { place, access, copy }
+        VShape.Get { buffer, at } => VShapeTag.Get { buffer, at }
+        VShape.Bytes => VShapeTag.Bytes
+        .Text => .Text
+    }
+}
+
+priv fn v_val_step(s: State, p: u32, k: u64) -> Option<VStep> {
+    let pi = p.to_u64()
+    if pi >= s.vals.len() { return Option.None }
+    match s.vals[pi].shape {
+        VShape.Place { path, .. } | VShape.Project { path, .. } => if k < path.len() { Option.Some(path[k]) } else { Option.None }
+        _ => Option.None
+    }
+}
+
+priv fn v_step_one(env: Env, mut s: State, start: blood.cfg.PlaceId, st: VStep) -> Option<blood.cfg.PlaceId> fails { blood.Unsupported } {
+    let place = if v_view_elem(s, s.b.g.place_view(start).ty) is Option.Some(elem) { s.b.step(start, blood.cfg.Step.Deref, elem) } else { start }
+    match st {
+        VStep.Field { index, ty } => Option.Some(s.b.step(place, blood.cfg.Step.Field { index }, ty))
+        VStep.UnionField { index, ty } => Option.Some(s.b.step(place, blood.cfg.Step.UnionField { index }, ty))
+        VStep.VariantField { variant, index, ty } => Option.Some(s.b.step(place, blood.cfg.Step.VariantField { variant, index }, ty))
+        VStep.Index { at, ty } => match v_value(env, mut s, at)? {
+            Option.None => Option.None
+            Option.Some(temp) => Option.Some(s.b.step(place, blood.cfg.Step.Element { at: temp }, ty))
+        }
+    }
+}
+
+priv fn v_path_of_val(env: Env, mut s: State, start: blood.cfg.PlaceId, p: u32, count: u64) -> Option<blood.cfg.PlaceId> fails { blood.Unsupported } {
+    let place = start
+    for k in 0..count {
+        let st = v_val_step(s, p, k) ?? fail v_bad(s, p)
+        let Option.Some(next) = v_step_one(env, mut s, place, st)? else { break Option.None }
+        place = next
+    } else { Option.Some(place) }
+}
+
+/// `start` extended by `steps`, each index evaluated in order. None when an index never arrives.
+pub fn v_path(env: Env, mut s: State, start: blood.cfg.PlaceId, steps: Vec<VStep>) -> Option<blood.cfg.PlaceId> fails { blood.Unsupported } {
+    let place = start
+    for st in steps {
+        let Option.Some(next) = v_step_one(env, mut s, place, st)? else { break Option.None }
+        place = next
+    } else { Option.Some(place) }
+}
+
+/// The place a Place or Project value names, read through a view to its own type.
+pub fn v_place_of(env: Env, mut s: State, p: u32, forming: VForming) -> Option<blood.cfg.PlaceId> fails { blood.Unsupported } {
+    if p.to_u64() >= s.vals.len() { fail v_bad(s, p) }
+    let built: Option<blood.cfg.PlaceId> = match v_shape_tag(s, p) {
+        VShapeTag.Place { local, path_len } => {
+            let root = v_local_place(mut s, local)?
+            if path_len == 0 { Option.Some(root) } else { v_path_of_val(env, mut s, root, p, path_len)? }
+        }
+        VShapeTag.Project { base, path_len } => match v_base(env, mut s, base, forming)? {
+            Option.None => Option.None
+            Option.Some(value) => if path_len == 0 { Option.Some(value) } else { v_path_of_val(env, mut s, value, p, path_len)? }
+        }
+        _ => fail v_bad(s, p)
+    }
+    match built {
+        Option.None => Option.None
+        Option.Some(value) => Option.Some(v_deref_to(env, mut s, value, v_ty(s, p)))
+    }
+}
+
+/// Where a projection starts: the place its base names, the element a read reads in place, or the
+/// temp holding a computed base.
+pub fn v_base(env: Env, mut s: State, base: u32, forming: VForming) -> Option<blood.cfg.PlaceId> fails { blood.Unsupported } {
+    let lent: Option<VGet> = if forming is VForming.Read { v_lent_get(s, base) } else { Option.None }
+    if lent is Option.Some(get) { return v_element(env, mut s, base, get)? }
+    let as_place = match s.vals[base.to_u64()].shape { VShape.Place => true, VShape.Project => !v_is_lend(env, s, base), _ => false }
+    if as_place { return v_place_of(env, mut s, base, forming)? }
+    match v_value(env, mut s, base)? {
+        Option.None => Option.None
+        Option.Some(temp) => Option.Some(s.b.root(blood.cfg.Root.Temp { temp }, v_ty(s, base)))
+    }
+}
+
+/// The element `get` names: the buffer's place, then its evaluated index.
+pub fn v_element_place(env: Env, mut s: State, get: VGet, elem_ty: blood.TyId) -> Option<blood.cfg.PlaceId> fails { blood.Unsupported } {
+    let Option.Some(buffer) = v_place_of(env, mut s, get.place, v_get_forming(s, get.at))? else { return Option.None }
+    match v_value(env, mut s, get.at)? {
+        Option.None => Option.None
+        Option.Some(temp) => Option.Some(s.b.step(buffer, blood.cfg.Step.Element { at: temp }, elem_ty))
+    }
+}
+pub fn v_element(env: Env, mut s: State, n: u32, get: VGet) -> Option<blood.cfg.PlaceId> fails { blood.Unsupported } { v_element_place(env, mut s, get, v_ty(s, n))? }
+
+/// A Lend of `place` into a `view_ty` temp.
+pub fn v_lend_site(mut s: State, place: blood.cfg.PlaceId, view_ty: blood.TyId) -> blood.cfg.TempId fails { blood.Unsupported } {
+    let site = s.b.next_use(place, blood.cfg.Use.View)
+    s.b.intrinsic(view_ty, blood.intrinsics.IntrinsicId.Lend, [blood.cfg.Arg.Site { site }], [])?
+}
+
+/// A field beyond the dereference of a computed view still lives in the lender.
+/// Keep the view as the root of the lend; spilling the field would copy its bytes.
+priv fn v_view_field(env: Env, s: State, value: u32) -> bool {
+    loop (cur: u32 = value, steps: u64 = 0) {
+        if steps >= s.vals.len() || cur.to_u64() >= s.vals.len() { break false }
+        let VShape.Project { base, path } = s.vals[cur.to_u64()].shape else { break false }
+        if path.len() == 0 {
+            break steps > 0 && base.to_u64() < s.vals.len()
+                && s.vals[base.to_u64()].shape is VShape.Temp
+                && v_view_elem(s, v_ty(s, base)) is .Some(elem)
+                && v_same_ty(env, s, elem, v_ty(s, cur))
+        }
+        if !path.all({ step => step is .Field }) { break false }
+        continue(base, steps + 1)
+    }
+}
+
+/// A `T -> view T` lend of `target`: in place when it addresses one, else of its value.
+pub fn v_lend(env: Env, mut s: State, target: u32, view_ty: blood.TyId) -> Option<blood.cfg.TempId> fails { blood.Unsupported } {
+    if v_addressable(s, target) || v_view_field(env, s, target) {
+        let named: Option<blood.cfg.PlaceId> = if v_lent_get(s, target) is Option.Some(get) { v_element(env, mut s, target, get)? }
+            else if s.vals[target.to_u64()].shape is VShape.Use { place } { v_place_of(env, mut s, place, VForming.Read)? }
+            else { v_place_of(env, mut s, target, VForming.Read)? }
+        return match named { Option.None => Option.None, Option.Some(place) => Option.Some(v_lend_site(mut s, place, view_ty)?) }
+    }
+    match v_value(env, mut s, target)? {
+        Option.None => Option.None
+        Option.Some(temp) => Option.Some(v_coerce_temp(env, mut s, temp, view_ty)?)
+    }
+}
+
+/// Value `n` read from place value `p` as `how`: one Read of the whole use.
+pub fn v_read(env: Env, mut s: State, n: u32, p: u32, how: blood.cfg.Use) -> Option<blood.cfg.TempId> fails { blood.Unsupported } {
+    let Option.Some(raw) = v_place_of(env, mut s, p, VForming.Read)? else { return Option.None }
+    let place = v_deref_to(env, mut s, raw, v_ty(s, n))
+    v_at_val(mut s, n)
+    Option.Some(s.b.read_as(place, how, v_ty(s, n))?)
+}
+

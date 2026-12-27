@@ -1,0 +1,984 @@
+/// Deterministic parser and layout adapter for Mermaid `stateDiagram` and `stateDiagram-v2`.
+/// Reuses the Sugiyama flowchart layout and edge router with compact UML pseudo-state geometry.
+namespace mermaid
+
+priv const ST_START_DIAM: f32 = 14.0
+priv const ST_END_DIAM: f32 = 18.0
+priv const ST_END_DOT_DIAM: f32 = 10.0
+priv const ST_CHOICE_DIAM: f32 = 24.0
+priv const ST_BAR_LONG: f32 = 64.0
+priv const ST_BAR_THICK: f32 = 6.0
+
+/// Parsed Mermaid `stateDiagram` / `stateDiagram-v2` AST, lowered onto `Flowchart` arenas.
+pub struct StateDiagram {
+    pub graph: Flowchart
+    priv start_nodes: Vec<NodeId>
+    priv end_nodes: Vec<NodeId>
+    priv choice_nodes: Vec<NodeId>
+    priv bar_nodes: Vec<NodeId>
+    priv note_nodes: Vec<NodeId>
+}
+
+@derive(Copy, Eq)
+priv enum StateNodeKind {
+    Regular
+    Start
+    End
+    Choice
+    Bar
+    Note
+}
+
+priv struct StParser {
+    priv nodes: Vec<FlowNode>
+    priv node_described: Vec<bool>
+    priv node_kinds: Vec<StateNodeKind>
+    priv node_map: std.BTreeMap<str, u64>
+    priv edges: Vec<FlowEdge>
+    priv subgraphs: Vec<Subgraph>
+    priv sub_map: std.BTreeMap<str, u64>
+    priv sub_stack: Vec<SubgraphId>
+    priv sub_lines: Vec<u32>
+    priv sub_cols: Vec<u32>
+    priv sub_regions: Vec<u64>
+    priv root_region: u64
+    priv classes: Vec<ClassDef>
+    priv class_map: std.BTreeMap<str, u64>
+    priv pseudo_seq: u64
+    priv dir: Dir
+    priv title: Option<str>
+    priv note_target: Option<str>
+    priv note_buf: str
+    priv note_line: u32
+    priv note_col: u32
+    priv acc_open: Option<(u32, u32)>
+    priv limits: Limits
+    priv budget: ParseBudget
+}
+
+priv fn StParser.attach_state_class(mut p: StParser, node_id: NodeId, class_name: str, line: u32, col: u32) fails { Error } {
+    let node_index = node_id.index()
+    if !p.nodes[node_index].declared && p.sub_map.get_cloned(p.nodes[node_index].key) is .Some(subgraph_index) {
+        attach_class(mut p.budget, mut p.subgraphs[subgraph_index].classes, class_name, line, col)?
+        return
+    }
+    attach_class(mut p.budget, mut p.nodes[node_index].classes, class_name, line, col)?
+}
+
+priv fn st_cur_sub(p: StParser) -> Option<SubgraphId> {
+    if p.sub_stack.len() == 0 { .None } else { .Some(p.sub_stack[p.sub_stack.len() - 1]) }
+}
+
+priv fn st_cur_scope_tag(p: StParser) -> str {
+    if p.sub_stack.len() == 0 {
+        "0_${p.root_region}"
+    } else {
+        let top = p.sub_stack.len() - 1
+        let sid = p.sub_stack[top].index() + 1
+        let reg = p.sub_regions[top]
+        "${sid}_${reg}"
+    }
+}
+
+priv fn st_push_node(mut p: StParser, key: str, label: str, shape: NodeShape, declared: bool, line: u32, col: u32) -> NodeId fails { Error } {
+    if p.nodes.len() >= p.limits.max_nodes.to_u64() {
+        fail .LimitExceeded { kind: .Nodes, limit: p.limits.max_nodes.to_u64(), line, col }
+    }
+    let id = NodeId.of(p.nodes.len())
+    let sub = st_cur_sub(p)
+    p.nodes.push(FlowNode { id, key: key.clone(), label: label.clone(), shape, declared, subgraph: sub })
+    p.node_described.push(false)
+    p.node_kinds.push(.Regular)
+    id
+}
+
+priv fn st_intern(mut p: StParser, raw: str, is_target: bool, line: u32, col: u32) -> NodeId fails { Error } {
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0 {
+        fail .Syntax { line, col, message: "expected state identifier" }
+    }
+    if trimmed.len() > MAX_LABEL_BYTES {
+        fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_BYTES, line, col }
+    }
+    let key = trimmed.to_owned()
+    if key == "[*]" {
+        let scope = st_cur_scope_tag(p)
+        let tag = if is_target { "__st_end_$scope" } else { "__st_start_$scope" }
+        let expected: StateNodeKind = if is_target { .End } else { .Start }
+        if p.node_map.get_cloned(tag) is .Some(index) {
+            if p.node_kinds[index] != expected {
+                fail .Syntax { line, col, message: "conflicting stereotype on state" }
+            }
+            return NodeId.of(index)
+        }
+        let id = st_push_node(mut p, tag, "", .Circle, true, line, col)?
+        p.node_map.insert(tag, id.index())
+        p.node_kinds[id.index()] = expected
+        return id
+    }
+    if p.node_map.get_cloned(key) is .Some(index) {
+        if p.node_kinds[index] is .Start | .End {
+            fail .Syntax { line, col, message: "conflicting stereotype on state" }
+        }
+        if p.nodes[index].subgraph is .None && st_cur_sub(p) is .Some(subgraph) {
+            p.nodes[index].subgraph = .Some(subgraph)
+        }
+        return NodeId.of(index)
+    }
+    let lbl = flw_decode_checked(key, line, col)?
+    charge_label(mut p.budget, lbl, line, col)?
+    let id = st_push_node(mut p, key, lbl, .Rounded, false, line, col)?
+    p.node_map.insert(key, id.index())
+    id
+}
+
+priv fn st_add_edge(mut p: StParser, from: NodeId, to: NodeId, line_kind: EdgeLine, head_to: ArrowHead, label: Option<str>, line: u32, col: u32) fails { Error } {
+    if p.edges.len() >= p.limits.max_edges.to_u64() {
+        fail .LimitExceeded { kind: .Edges, limit: p.limits.max_edges.to_u64(), line, col }
+    }
+    if label is .Some(lbl) {
+        charge_label(mut p.budget, lbl, line, col)?
+    }
+    let id = EdgeId.of(p.edges.len())
+    let owned_label: Option<str> = match label { .Some(lbl) => .Some(lbl.clone()), .None => .None }
+    p.edges.push(FlowEdge { id, from, to, line: line_kind, head_from: .None, head_to, label: move owned_label })
+}
+
+priv fn st_find_str(s: str, pat: str) -> Option<u64> {
+    let n = s.len()
+    let k = pat.len()
+    if k == 0 || n < k { return .None }
+    let i: u64 = 0
+    while i + k <= n {
+        if ent_eq_ascii_at(s, i, pat) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Finds the first single `:` that is not part of `:::`.
+priv fn st_find_single_colon(s: str) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == ':' {
+            if seq_is_class_marker(s, i) {
+                i += 3
+                continue
+            }
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn st_strip_class(raw: str) -> (str, Option<str>) {
+    let t = raw.trim_view().to_owned()
+    if st_find_str(t, ":::") is .Some(at) {
+        let id = t[0..at].trim_view().to_owned()
+        let cls = t[at + 3..t.len()].trim_view().to_owned()
+        let opt: Option<str> = if cls.len() > 0 { .Some(move cls) } else { .None }
+        return (move id, move opt)
+    }
+    (move t, .None)
+}
+
+priv fn st_valid_ident(s: str) -> bool {
+    if s.len() == 0 { return false }
+    if s == "[*]" { return true }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if ent_is_hspace(b) || b == '{' || b == '}' || b == ':' || b == '"' || b == '<' || b == '>' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn st_open_composite(mut p: StParser, id: str, title: str, line: u32, col: u32) -> SubgraphId fails { Error } {
+    if p.sub_stack.len() >= p.limits.max_depth.to_u64() {
+        fail .LimitExceeded { kind: .Depth, limit: p.limits.max_depth.to_u64(), line, col }
+    }
+    if id.len() > MAX_LABEL_BYTES {
+        fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_BYTES, line, col }
+    }
+    if p.sub_map.get_cloned(id) is .Some(existing) {
+        let sid = SubgraphId.of(existing)
+        p.sub_stack.push(sid)
+        p.sub_lines.push(line)
+        p.sub_cols.push(col)
+        p.sub_regions.push(0)
+        return sid
+    }
+    if p.subgraphs.len() >= p.limits.max_subgraphs.to_u64() {
+        fail .LimitExceeded { kind: .Subgraphs, limit: p.limits.max_subgraphs.to_u64(), line, col }
+    }
+    charge_label(mut p.budget, title, line, col)?
+    let sid = SubgraphId.of(p.subgraphs.len())
+    let parent = st_cur_sub(p)
+    p.sub_map.insert(id.clone(), sid.index())
+    p.subgraphs.push(Subgraph { id: sid, key: id.clone(), title: title.clone(), parent })
+    p.sub_stack.push(sid)
+    p.sub_lines.push(line)
+    p.sub_cols.push(col)
+    p.sub_regions.push(0)
+    sid
+}
+
+priv fn st_close_composite(mut p: StParser, line: u32, col: u32) fails { Error } {
+    let n = p.sub_stack.len()
+    if n == 0 {
+        fail .Syntax { line, col, message: "unexpected '}' outside composite state" }
+    }
+    p.sub_stack.truncate(n - 1)
+    p.sub_lines.truncate(n - 1)
+    p.sub_cols.truncate(n - 1)
+    p.sub_regions.truncate(n - 1)
+}
+
+priv fn st_apply_stereotype(mut p: StParser, id_raw: str, tag_raw: str, line: u32, col: u32) fails { Error } {
+    let (id, cls) = st_strip_class(id_raw)
+    if !st_valid_ident(id) || id == "[*]" {
+        fail .Syntax { line, col, message: "expected state identifier before stereotype" }
+    }
+    let tag = tag_raw.trim_view().to_owned()
+    let (kind, shape) = if std.text.eq_ignore_ascii_case(tag, "choice") {
+        (StateNodeKind.Choice, NodeShape.Diamond)
+    } else if std.text.eq_ignore_ascii_case(tag, "fork") || std.text.eq_ignore_ascii_case(tag, "join") {
+        (StateNodeKind.Bar, NodeShape.Rect)
+    } else {
+        fail .Syntax { line, col, message: "unknown state stereotype" }
+    }
+    let nid = st_intern(mut p, id, false, line, col)?
+    let idx = nid.index()
+    let existing = p.node_kinds[idx]
+    if existing != .Regular && existing != kind {
+        fail .Syntax { line, col, message: "conflicting stereotype on state" }
+    }
+    p.nodes[idx].declared = true
+    p.nodes[idx].shape = shape
+    p.nodes[idx].label = ""
+    p.node_kinds[idx] = kind
+    if cls is .Some(c) { p.attach_state_class(nid, c, line, col)? }
+}
+
+priv fn st_parse_state_decl(mut p: StParser, rest: str, line: u32, col: u32) fails { Error } {
+    let t = rest.trim_view().to_owned()
+    let opens_block = t.len() > 0 && t.byte(t.len() - 1) == '{'
+    let head = if opens_block { t[0..t.len() - 1].trim_view().to_owned() } else { t.clone() }
+    // `state "Description" as id` (optionally followed by `{`).
+    if head.len() > 0 && head.byte(0) == '"' {
+        let j: u64 = 1
+        while j < head.len() && head.byte(j) != '"' { j += 1 }
+        if j >= head.len() {
+            fail .Syntax { line, col, message: "unterminated quoted state description" }
+        }
+        let desc = flw_decode_checked(head[1..j], line, col)?
+        let after = head[j + 1..head.len()].trim_view().to_owned()
+        let .Some(id_raw) = kw_tail(after, "as") else {
+            fail .Syntax { line, col, message: "expected 'as <id>' after quoted state description" }
+        }
+        let (id, cls) = st_strip_class(id_raw)
+        if !st_valid_ident(id) || id == "[*]" {
+            fail .Syntax { line, col, message: "expected state identifier after 'as'" }
+        }
+        if opens_block {
+            let subgraph_id = st_open_composite(mut p, id, desc, line, col)?
+            if cls is .Some(class_name) { attach_class(mut p.budget, mut p.subgraphs[subgraph_id.index()].classes, class_name, line, col)? }
+            return
+        }
+        let nid = st_intern(mut p, id, false, line, col)?
+        charge_label(mut p.budget, desc, line, col)?
+        p.nodes[nid.index()].label = desc
+        p.nodes[nid.index()].declared = true
+        p.node_described[nid.index()] = true
+        if cls is .Some(c) { p.attach_state_class(nid, c, line, col)? }
+        return
+    }
+    if opens_block {
+        let (id, cls) = st_strip_class(head)
+        if !st_valid_ident(id) || id == "[*]" {
+            fail .Syntax { line, col, message: "expected composite state identifier" }
+        }
+        let title = flw_decode_checked(id, line, col)?
+        let subgraph_id = st_open_composite(mut p, id, title, line, col)?
+        if cls is .Some(class_name) { attach_class(mut p.budget, mut p.subgraphs[subgraph_id.index()].classes, class_name, line, col)? }
+        return
+    }
+    // `state id <<choice|fork|join>>` or `state id [[choice|fork|join]]`.
+    if st_find_str(head, "<<") is .Some(at) {
+        let tail = head[at + 2..head.len()].trim_view().to_owned()
+        if !tail.ends_with(">>") {
+            fail .Syntax { line, col, message: "unterminated '<<...>>' stereotype" }
+        }
+        st_apply_stereotype(mut p, head[0..at].clone(), tail[0..tail.len() - 2].clone(), line, col)?
+        return
+    }
+    if st_find_str(head, "[[") is .Some(at) {
+        let tail = head[at + 2..head.len()].trim_view().to_owned()
+        if !tail.ends_with("]]") {
+            fail .Syntax { line, col, message: "unterminated '[[...]]' stereotype" }
+        }
+        st_apply_stereotype(mut p, head[0..at].clone(), tail[0..tail.len() - 2].clone(), line, col)?
+        return
+    }
+    let (id, cls) = st_strip_class(head)
+    if !st_valid_ident(id) || id == "[*]" {
+        fail .Syntax { line, col, message: "expected state identifier after 'state'" }
+    }
+    let nid = st_intern(mut p, id, false, line, col)?
+    p.nodes[nid.index()].declared = true
+    if cls is .Some(c) { p.attach_state_class(nid, c, line, col)? }
+}
+
+priv fn st_add_note(mut p: StParser, target: str, text: str, line: u32, col: u32) fails { Error } {
+    let tid = st_intern(mut p, target, false, line, col)?
+    let dec = flw_decode_checked(text, line, col)?
+    charge_label(mut p.budget, dec, line, col)?
+    p.pseudo_seq += 1
+    let key = "__st_note_${p.pseudo_seq}"
+    let nid = st_push_node(mut p, key, dec, .Rect, true, line, col)?
+    p.node_kinds[nid.index()] = .Note
+    st_add_edge(mut p, tid, nid, .Dotted, .None, .None, line, col)?
+}
+
+priv fn st_parse_note(mut p: StParser, rest: str, line: u32, col: u32) fails { Error } {
+    let after_side = if kw_tail(rest, "right") is .Some(r) {
+        r
+    } else if kw_tail(rest, "left") is .Some(l) {
+        l
+    } else {
+        fail .Syntax { line, col, message: "expected 'left of' or 'right of' after 'note'" }
+    }
+    let .Some(after_of) = kw_tail(after_side, "of") else {
+        fail .Syntax { line, col, message: "expected 'of' in note declaration" }
+    }
+    if st_find_single_colon(after_of) is .Some(colon) {
+        let target = after_of[0..colon].trim_view().to_owned()
+        if !st_valid_ident(target) || target == "[*]" {
+            fail .Syntax { line, col, message: "expected state identifier in note" }
+        }
+        let body = after_of[colon + 1..after_of.len()].trim_view().to_owned()
+        st_add_note(mut p, target, body, line, col)?
+        return
+    }
+    let target = after_of.trim_view().to_owned()
+    if !st_valid_ident(target) || target == "[*]" {
+        fail .Syntax { line, col, message: "expected state identifier in note" }
+    }
+    p.note_target = .Some(move target)
+    p.note_buf = ""
+    p.note_line = line
+    p.note_col = col
+}
+
+priv fn st_split_first_ws(s: str) -> (str, str) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && !ent_is_hspace(s.byte(i)) { i += 1 }
+    (s[0..i].trim_view().to_owned(), s[i..n].trim_view().to_owned())
+}
+
+priv fn st_parse_class_def(mut p: StParser, rest: str, line: u32, col: u32) fails { Error } {
+    let (names_raw, decls) = st_split_first_ws(rest)
+    if names_raw.len() == 0 {
+        fail .Syntax { line, col, message: "expected class name after 'classDef'" }
+    }
+    let st = ent_parse_style_decls(decls)
+    let n = names_raw.len()
+    let at: u64 = 0
+    while at <= n {
+        let end = at
+        while end < n && names_raw.byte(end) != ',' { end += 1 }
+        let name = names_raw[at..end].trim_view().to_owned()
+        if !st_valid_ident(name) || name == "[*]" {
+            fail .Syntax { line, col, message: "expected class identifier in 'classDef' statement" }
+        }
+        if p.class_map.get_cloned(name) is .Some(index) {
+            p.classes[index].style = NodeStyle.merge(p.classes[index].style, st)
+        } else {
+            if p.classes.len().to_u32() >= MAX_CLASS_DEFS {
+                fail .LimitExceeded { kind: .Classes, limit: MAX_CLASS_DEFS.to_u64(), line, col }
+            }
+            flw_check_class_name(name, line, col)?
+            charge_class_bytes(mut p.budget, name.len(), line, col)?
+            let class_id = ClassId.of(p.classes.len())
+            p.class_map.insert(name.clone(), class_id.index())
+            p.classes.push(ClassDef { id: class_id, name: move name, style: st.clone() })
+        }
+        at = end + 1
+    }
+}
+
+priv fn st_parse_class_assign(mut p: StParser, rest: str, line: u32, col: u32) fails { Error } {
+    let (ids_raw, cls_raw) = st_split_first_ws(rest)
+    let cls = cls_raw.trim_view().to_owned()
+    if ids_raw.len() == 0 || cls.len() == 0 {
+        fail .Syntax { line, col, message: "expected '<states> <class>' after 'class'" }
+    }
+    if !st_valid_ident(cls) || cls == "[*]" {
+        fail .Syntax { line, col, message: "expected class identifier in 'class' statement" }
+    }
+    let n = ids_raw.len()
+    let at: u64 = 0
+    while at <= n {
+        let end = at
+        while end < n && ids_raw.byte(end) != ',' { end += 1 }
+        let id = ids_raw[at..end].trim_view().to_owned()
+        if !st_valid_ident(id) || id == "[*]" {
+            fail .Syntax { line, col, message: "expected state identifier in 'class' statement" }
+        }
+        if p.sub_map.get_cloned(id) is .Some(si) {
+            attach_class(mut p.budget, mut p.subgraphs[si].classes, cls, line, col)?
+        } else {
+            let nid = st_intern(mut p, id, false, line, col)?
+            p.attach_state_class(nid, cls, line, col)?
+        }
+        at = end + 1
+    }
+}
+
+priv fn st_parse_style_stmt(mut p: StParser, rest: str, line: u32, col: u32) fails { Error } {
+    let (id, decls) = st_split_first_ws(rest)
+    if !st_valid_ident(id) || id == "[*]" {
+        fail .Syntax { line, col, message: "expected state identifier after 'style'" }
+    }
+    let st = ent_parse_style_decls(decls)
+    if p.sub_map.get_cloned(id) is .Some(si) {
+        p.subgraphs[si].style = NodeStyle.merge(p.subgraphs[si].style, st)
+    } else {
+        let nid = st_intern(mut p, id, false, line, col)?
+        p.nodes[nid.index()].style = NodeStyle.merge(p.nodes[nid.index()].style, st)
+    }
+}
+
+/// True when `rest` matches Mermaid's `scale <number> [width|height]` directive argument.
+priv fn StParser.is_scale_arg(rest: str) -> bool {
+    let (amount, unit) = st_split_first_ws(rest)
+    if amount.len() == 0 { return false }
+    let saw_digit = false
+    let saw_dot = false
+    for index in 0..amount.len() {
+        let byte = amount.byte(index)
+        if ent_is_digit(byte) {
+            saw_digit = true
+        } else if byte == '.' && !saw_dot {
+            saw_dot = true
+        } else {
+            return false
+        }
+    }
+    if !saw_digit { return false }
+    unit.len() == 0
+        || std.text.eq_ignore_ascii_case(unit, "width")
+        || std.text.eq_ignore_ascii_case(unit, "height")
+}
+
+/// True when `src` starts at `at` with `keyword` not followed (past horizontal space) by `:`,
+/// leaving `kw : desc` and `kw :::cls` to be parsed as keyword-named states.
+priv fn StParser.starts_directive(src: str, at: u64, keyword: str) -> bool {
+    if !ent_starts_keyword(src, at, keyword) { return false }
+    let cursor = at + keyword.len()
+    while cursor < src.len() && ent_is_hspace(src.byte(cursor)) { cursor += 1 }
+    cursor >= src.len() || src.byte(cursor) != ':'
+}
+
+/// Strips a directive keyword unless its remainder starts with `:` (a description or `:::`).
+priv fn StParser.take_directive(stmt: str, keyword: str) -> Option<view str> from { stmt } {
+    if !StParser.starts_directive(stmt, 0, keyword) { return .None }
+    kw_tail(stmt, keyword)
+}
+
+priv fn st_parse_stmt(
+    mut p: StParser,
+    raw: str,
+    arrow: Option<(u64, u64)>,
+    line: u32,
+    col: u32,
+) fails { Error } {
+    let stmt = raw.trim_view().to_owned()
+    if stmt.len() == 0 { return }
+
+    if p.acc_open is .Some {
+        if st_find_str(stmt, "}") is .Some { p.acc_open = .None }
+        return
+    }
+
+    if p.note_target is .Some(target_ref) {
+        if std.text.eq_ignore_ascii_case(stmt, "end note") {
+            let target = target_ref.clone()
+            let body = p.note_buf.clone()
+            let nl = p.note_line
+            let nc = p.note_col
+            p.note_target = .None
+            p.note_buf = ""
+            st_add_note(mut p, target, body, nl, nc)?
+            return
+        }
+        if p.note_buf.len() + stmt.len() + 1 > MAX_LABEL_BYTES {
+            fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_BYTES, line, col }
+        }
+        if p.note_buf.len() > 0 { p.note_buf.push("\n") }
+        p.note_buf.push(stmt)
+        return
+    }
+
+    if stmt == "}" {
+        st_close_composite(mut p, line, col)?
+        return
+    }
+    if stmt == "--" {
+        if p.sub_stack.len() == 0 {
+            p.root_region += 1
+        } else {
+            let top = p.sub_stack.len() - 1
+            p.sub_regions[top] += 1
+        }
+        return
+    }
+
+    if colon_kw_tail_start(stmt, "accTitle") is .Some { return }
+    if colon_kw_tail_start(stmt, "accDescr") is .Some { return }
+    if colon_kw_tail_start(stmt, "title") is .Some(offset) {
+        let raw_title: view str = std.text.trim_view(stmt[offset..stmt.len()])
+        let dec = flw_decode_checked(raw_title, line, col)?
+        charge_label(mut p.budget, dec, line, col)?
+        p.title = .Some(move dec)
+        return
+    }
+
+    if kw_tail(stmt, "accDescr") is .Some(rest) && rest.starts_with("{") {
+        if st_find_str(rest, "}") is .None {
+            p.acc_open = .Some((line, col))
+        }
+        return
+    }
+    if StParser.take_directive(stmt, "title") is .Some(t) && t.len() > 0 {
+        let is_title_source = if arrow is .Some((at, _)) {
+            let (from_id, _) = st_strip_class(raw[0..at])
+            st_valid_ident(from_id)
+        } else {
+            false
+        }
+        if !is_title_source {
+            let dec = flw_decode_checked(t, line, col)?
+            charge_label(mut p.budget, dec, line, col)?
+            p.title = .Some(move dec)
+            return
+        }
+    }
+
+    // Check transitions before remaining keyword statements so keyword-named states (such as
+    // `state --> next`) are not hijacked; `arrow` is recorded as a byte offset into `raw` by the
+    // statement scanner, ignoring quoted strings and anything after an unquoted `:`.
+    if arrow is .Some((at, alen)) {
+        let lhs_raw = raw[0..at].trim_view().to_owned()
+        let rhs_all = raw[at + alen..raw.len()].trim_view().to_owned()
+        let (rhs_raw, lbl_opt) = if st_find_single_colon(rhs_all) is .Some(colon) {
+            let r = rhs_all[0..colon].trim_view().to_owned()
+            let raw_lbl = rhs_all[colon + 1..rhs_all.len()].trim_view().to_owned()
+            let dec = flw_decode_checked(raw_lbl, line, col)?
+            let opt: Option<str> = if dec.len() > 0 { .Some(move dec) } else { .None }
+            (move r, move opt)
+        } else {
+            let none: Option<str> = .None
+            (move rhs_all, move none)
+        }
+        let (from_id, from_cls) = st_strip_class(lhs_raw)
+        let (to_id, to_cls) = st_strip_class(rhs_raw)
+        if !st_valid_ident(from_id) || !st_valid_ident(to_id) {
+            fail .Syntax { line, col, message: "invalid state identifier in transition" }
+        }
+        let from = st_intern(mut p, from_id, false, line, col)?
+        let to = st_intern(mut p, to_id, true, line, col)?
+        if from_cls is .Some(c) { p.attach_state_class(from, c, line, col)? }
+        if to_cls is .Some(c) { p.attach_state_class(to, c, line, col)? }
+        st_add_edge(mut p, from, to, .Solid, .Normal, lbl_opt, line, col)?
+        return
+    }
+
+    if kw_tail(stmt, "hide") is .Some(after_hide)
+        && kw_tail(after_hide, "empty") is .Some(after_empty)
+        && std.text.eq_ignore_ascii_case(after_empty, "description")
+    {
+        return
+    }
+    if kw_tail(stmt, "scale") is .Some(rest) && StParser.is_scale_arg(rest) { return }
+    if StParser.take_directive(stmt, "direction") is .Some(tok) {
+        let .Some(d) = ent_parse_dir(tok) else {
+            fail .Syntax { line, col, message: "expected direction (TB, TD, BT, LR, or RL)" }
+        }
+        if st_cur_sub(p) is .Some(sid) {
+            p.subgraphs[sid.index()].dir = .Some(d)
+        } else {
+            p.dir = d
+        }
+        return
+    }
+    if StParser.take_directive(stmt, "classDef") is .Some(rest) {
+        st_parse_class_def(mut p, rest, line, col)?
+        return
+    }
+    if StParser.take_directive(stmt, "class") is .Some(rest) {
+        st_parse_class_assign(mut p, rest, line, col)?
+        return
+    }
+    if StParser.take_directive(stmt, "style") is .Some(rest) {
+        st_parse_style_stmt(mut p, rest, line, col)?
+        return
+    }
+    if StParser.take_directive(stmt, "note") is .Some(rest) {
+        st_parse_note(mut p, rest, line, col)?
+        return
+    }
+    if StParser.take_directive(stmt, "state") is .Some(rest) {
+        st_parse_state_decl(mut p, rest, line, col)?
+        return
+    }
+
+    // State description: `s1 : Description`.
+    if st_find_single_colon(stmt) is .Some(colon) {
+        let (id, cls) = st_strip_class(stmt[0..colon].clone())
+        if !st_valid_ident(id) || id == "[*]" {
+            fail .Syntax { line, col, message: "expected state identifier before ':'" }
+        }
+        let desc = flw_decode_checked(std.text.trim_view(stmt[colon + 1..stmt.len()]), line, col)?
+        let nid = st_intern(mut p, id, false, line, col)?
+        let idx = nid.index()
+        if p.node_described[idx] {
+            let (desc_bytes, desc_lines) = flw_check_label(desc, line, col)?
+            let old_bytes = p.nodes[idx].label.len()
+            if desc_bytes >= MAX_LABEL_BYTES || old_bytes > MAX_LABEL_BYTES - 1 - desc_bytes {
+                fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_BYTES, line, col }
+            }
+            let old_lines = flw_count_lines(p.nodes[idx].label)
+            let old_part = if old_lines == 0 { 1u64 } else { old_lines }
+            let desc_part = if desc_lines == 0 { 1u64 } else { desc_lines }
+            let new_lines = old_part + desc_part
+            if new_lines > MAX_LABEL_LINES {
+                fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_LINES, line, col }
+            }
+            charge_label_counts(mut p.budget, desc_bytes + 1, new_lines - old_lines, line, col)?
+            p.nodes[idx].label.push("\n")
+            p.nodes[idx].label.push(desc)
+        } else {
+            charge_label(mut p.budget, desc, line, col)?
+            p.nodes[idx].label = desc
+            p.node_described[idx] = true
+        }
+        p.nodes[idx].declared = true
+        if cls is .Some(c) { p.attach_state_class(nid, c, line, col)? }
+        return
+    }
+
+    // Bare state declaration (e.g. `Idle` or `Idle:::hot`).
+    let (id, cls) = st_strip_class(stmt)
+    if st_valid_ident(id) && id != "[*]" {
+        let nid = st_intern(mut p, id, false, line, col)?
+        if cls is .Some(c) { p.attach_state_class(nid, c, line, col)? }
+        return
+    }
+
+    fail .Syntax { line, col, message: "unrecognized state diagram statement" }
+}
+
+priv fn st_parse_state(src: str, limits: Limits, header: HeaderInfo) -> StateDiagram fails { Error } {
+    let p = StParser {
+        nodes: [],
+        node_described: [],
+        node_kinds: [],
+        node_map: std.BTreeMap.new(),
+        edges: [],
+        subgraphs: [],
+        sub_map: std.BTreeMap.new(),
+        sub_stack: [],
+        sub_lines: [],
+        sub_cols: [],
+        sub_regions: [],
+        root_region: 0,
+        classes: [],
+        class_map: std.BTreeMap.new(),
+        pseudo_seq: 0,
+        dir: .Down,
+        title: header.title.clone(),
+        note_target: .None,
+        note_buf: "",
+        note_line: 1,
+        note_col: 1,
+        acc_open: .None,
+        limits,
+        budget: ParseBudget {},
+    }
+    if header.title is .Some(header_title) {
+        charge_label(mut p.budget, header_title, 1, 1)?
+    }
+
+    let n = src.len()
+    let i = header.body_start
+    let line = header.body_line
+    let line_start = header.body_line_start
+    while i < n {
+        let b = src.byte(i)
+        if ent_is_hspace(b) || b == 0x0cu8 || b == ';' {
+            i += 1
+            continue
+        }
+        if ent_is_nl(b) {
+            i = ent_advance_nl(src, i)
+            line += 1
+            line_start = i
+            continue
+        }
+        let in_acc = p.acc_open is .Some
+        if !in_acc && b == '%' && i + 1 < n && src.byte(i + 1) == '%' {
+            if i + 2 < n && src.byte(i + 2) == '{' {
+                let col = (i - line_start).to_u32() + 1
+                let (ni, nl, nls) = ent_skip_directive(src, i, line, col, line_start)?
+                i = ni
+                line = nl
+                line_start = nls
+            } else {
+                while i < n && !ent_is_nl(src.byte(i)) { i += 1 }
+            }
+            continue
+        }
+        let stmt_start = i
+        let stmt_col = (i - line_start).to_u32() + 1
+        let in_quote = false
+        let saw_colon = false
+        let label_braces: u64 = 0
+        let first_arrow: Option<(u64, u64)> = .None
+        let is_style_stmt = StParser.starts_directive(src, stmt_start, "classDef")
+            || StParser.starts_directive(src, stmt_start, "style")
+        let in_note = p.note_target is .Some
+        if !in_note && !in_acc && b == '}' {
+            i += 1
+            st_parse_stmt(mut p, "}", .None, line, stmt_col)?
+            continue
+        }
+        while i < n {
+            let cb = src.byte(i)
+            if ent_is_nl(cb) { break }
+            if in_acc {
+                if cb == '}' {
+                    i += 1
+                    break
+                }
+            } else if cb == '%' && i + 1 < n && src.byte(i + 1) == '%' && !in_quote {
+                break
+            } else if !in_note {
+                if cb == '"' { in_quote = !in_quote }
+                if !in_quote {
+                    if cb == ':' {
+                        if seq_is_class_marker(src, i) {
+                            i += 3
+                            continue
+                        }
+                        saw_colon = true
+                    } else if cb == '-' && !saw_colon && first_arrow is .None {
+                        if i + 3 <= n && src.byte(i + 1) == '-' && src.byte(i + 2) == '>' {
+                            first_arrow = .Some((i - stmt_start, 3))
+                        } else if i + 2 <= n && src.byte(i + 1) == '>' {
+                            first_arrow = .Some((i - stmt_start, 2))
+                        }
+                    }
+                    if cb == ';' {
+                        let allow_entity_semi = !is_style_stmt || first_arrow is .Some
+                        if !(allow_entity_semi && ent_is_entity_semi(src, i, stmt_start)) { break }
+                    }
+                    if cb == '{' {
+                        if saw_colon {
+                            label_braces += 1
+                        } else {
+                            i += 1
+                            break
+                        }
+                    }
+                    if cb == '}' {
+                        if !saw_colon { break }
+                        if label_braces > 0 {
+                            label_braces -= 1
+                        } else if p.sub_stack.len() > 0 {
+                            break
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        st_parse_stmt(mut p, src[stmt_start..i].clone(), first_arrow, line, stmt_col)?
+    }
+
+    if p.acc_open is .Some((acc_line, acc_col)) {
+        fail .Syntax { line: acc_line, col: acc_col, message: "unclosed 'accDescr' block (expected '}')" }
+    }
+    if p.note_target is .Some {
+        fail .Syntax { line: p.note_line, col: p.note_col, message: "unclosed 'note' block (expected 'end note')" }
+    }
+    if p.sub_stack.len() > 0 {
+        let top = p.sub_stack.len() - 1
+        fail .Syntax { line: p.sub_lines[top], col: p.sub_cols[top], message: "unclosed composite state block" }
+    }
+
+    if resolve_subgraph_refs(mut p.nodes, mut p.subgraphs, mut p.edges, p.sub_map)? is .Some(remapped) {
+        let kept_kinds: Vec<StateNodeKind> = Vec.with_capacity(p.nodes.len())
+        for node_index in 0..remapped.len() {
+            if remapped[node_index] is .None {
+                kept_kinds.push(p.node_kinds[node_index])
+            }
+        }
+        p.node_kinds = move kept_kinds
+    }
+    if p.nodes.len() == 0 && p.subgraphs.len() == 0 {
+        fail .Syntax { line: header.header_line, col: header.header_col, message: "state diagram has no states" }
+    }
+
+    let start_nodes: Vec<NodeId> = []
+    let end_nodes: Vec<NodeId> = []
+    let choice_nodes: Vec<NodeId> = []
+    let bar_nodes: Vec<NodeId> = []
+    let note_nodes: Vec<NodeId> = []
+    for index in 0..p.node_kinds.len() {
+        let id = NodeId.of(index)
+        match p.node_kinds[index] {
+            .Regular => {}
+            .Start => start_nodes.push(id)
+            .End => end_nodes.push(id)
+            .Choice => choice_nodes.push(id)
+            .Bar => bar_nodes.push(id)
+            .Note => note_nodes.push(id)
+        }
+    }
+
+    let graph = Flowchart {
+        dir: p.dir,
+        title: move p.title,
+        nodes: std.arena.Arena.from_vec(move p.nodes),
+        edges: std.arena.Arena.from_vec(move p.edges),
+        subgraphs: std.arena.Arena.from_vec(move p.subgraphs),
+        classes: std.arena.Arena.from_vec(move p.classes),
+    }
+    StateDiagram {
+        graph: move graph,
+        start_nodes: move start_nodes,
+        end_nodes: move end_nodes,
+        choice_nodes: move choice_nodes,
+        bar_nodes: move bar_nodes,
+        note_nodes: move note_nodes,
+    }
+}
+
+/// Merges explicit user overrides over a pseudo-state's default style without applying
+/// `classDef default` (`lay_resolve_style` only applies `default` when `node.classes` is empty).
+priv fn StateDiagram.pseudo_style(sd: StateDiagram, resolved: NodeStyle, id: NodeId, base: NodeStyle) -> NodeStyle {
+    let .Some(node) = sd.graph.nodes.get_view(id) else { return base.clone() }
+    if node.classes.len() > 0 {
+        NodeStyle.merge(base, resolved)
+    } else {
+        NodeStyle.merge(base, node.style)
+    }
+}
+
+priv fn st_layout_state<M: TextMeasure>(sd: StateDiagram, style: Style, m: M) -> Scene fails { Error } {
+    let met = lay_collect_metrics(sd.graph, style, m)?
+    let n_nodes = met.node_w.len()
+    let horiz = sd.graph.dir is .Right || sd.graph.dir is .Left
+    for id in sd.start_nodes {
+        let i = id.index()
+        if i < n_nodes {
+            met.node_w[i] = ST_START_DIAM
+            met.node_h[i] = ST_START_DIAM
+            let base = NodeStyle { fill: .Some(style.text), stroke: .Some(style.text), stroke_width: .Some(1.0) }
+            met.node_styles[i] = sd.pseudo_style(met.node_styles[i], id, base)
+        }
+    }
+    for id in sd.end_nodes {
+        let i = id.index()
+        if i < n_nodes {
+            met.node_w[i] = ST_END_DIAM
+            met.node_h[i] = ST_END_DIAM
+            let base = NodeStyle { fill: .Some(style.node_fill), stroke: .Some(style.text), stroke_width: .Some(1.5) }
+            met.node_styles[i] = sd.pseudo_style(met.node_styles[i], id, base)
+        }
+    }
+    for id in sd.choice_nodes {
+        let i = id.index()
+        if i < n_nodes {
+            met.node_w[i] = ST_CHOICE_DIAM
+            met.node_h[i] = ST_CHOICE_DIAM
+            met.node_styles[i] = sd.pseudo_style(met.node_styles[i], id, NodeStyle {})
+        }
+    }
+    for id in sd.bar_nodes {
+        let i = id.index()
+        if i < n_nodes {
+            met.node_w[i] = if horiz { ST_BAR_THICK } else { ST_BAR_LONG }
+            met.node_h[i] = if horiz { ST_BAR_LONG } else { ST_BAR_THICK }
+            let base = NodeStyle { fill: .Some(style.text), stroke: .Some(style.text), stroke_width: .Some(1.0) }
+            met.node_styles[i] = sd.pseudo_style(met.node_styles[i], id, base)
+        }
+    }
+    for id in sd.note_nodes {
+        let i = id.index()
+        if i < n_nodes {
+            met.node_styles[i] = NodeStyle { fill: .Some(style.cluster_fill), stroke: .Some(style.cluster_border) }
+        }
+    }
+
+    let placed = lay_run_dir(met, sd.graph.dir, false, 0)?
+    let scene = rte_build_scene(placed, style)?
+
+    let sub_count = scene.subgraphs.len()
+    for id in sd.start_nodes {
+        for node_pos in 0..scene.nodes.len() {
+            if scene.nodes[node_pos].id == id {
+                let c = scene.nodes[node_pos].rect.center()
+                let col = scene.nodes[node_pos].style.fill ?? style.text
+                let (from, len) = st_node_stroke_span(scene.strokes, node_group_id(sub_count, node_pos))
+                scene.markers.push(Scene.Marker { kind: .StartDot, at: c, color: col, from, len })
+                break
+            }
+        }
+    }
+
+    // Add the filled inner bullseye dot for each `[*]` end pseudo-state.
+    let dot_r = ST_END_DOT_DIAM * 0.5
+    for id in sd.end_nodes {
+        for node_pos in 0..scene.nodes.len() {
+            if scene.nodes[node_pos].id == id {
+                let c = scene.nodes[node_pos].rect.center()
+                let (from, len) = st_node_stroke_span(scene.strokes, node_group_id(sub_count, node_pos))
+                scene.fills.push(Fill.Rect {
+                    x: c.x - dot_r,
+                    y: c.y - dot_r,
+                    w: ST_END_DOT_DIAM,
+                    h: ST_END_DOT_DIAM,
+                    radius: dot_r,
+                    corners: .Circle,
+                    color: style.text,
+                    layer: 2,
+                })
+                scene.markers.push(Scene.Marker { kind: .EndBullseye, at: c, color: style.text, from, len })
+                break
+            }
+        }
+    }
+    scene.kind = .State
+    scene
+}
+
+priv fn st_node_stroke_span(strokes: Vec<Stroke>, grp: u32) -> (u32, u32) {
+    let from: u32 = 0u32
+    let len: u32 = 0u32
+    for i in 0..strokes.len() {
+        let st = strokes[i]
+        if st.layer == 2u8 && st.group == grp {
+            if len == 0u32 { from = i.to_u32() }
+            if from.to_u64() + len.to_u64() == i { len += 1u32 }
+        } else if len > 0u32 {
+            break
+        }
+    }
+    (from, len)
+}

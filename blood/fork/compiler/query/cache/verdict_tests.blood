@@ -1,0 +1,479 @@
+namespace blood.query;
+
+test "verdict: bare close target params strips prove-only root mode" {
+    let params = Map.new<blood_core.InputKey, Vec<u8>>()
+    let target = CloseTarget { triple: "x86_64-unknown-linux-gnu" }
+    params.insert(close_target_key(), blood_core.packed(target))
+    params.insert(close_root_mode_key(), blood_core.packed<LinkRootMode>(.FunctionCone))
+    let .Some((bare, dev_image)) = bare_close_target_params(params) else {
+        assert false
+        return
+    }
+    assert !dev_image
+    assert bare.len() == 1u64
+    assert !bare.contains(close_root_mode_key())
+    let raw = bare.get_cloned(close_target_key()) ?? fail NotFound {}
+    let stripped = blood_core.unpacked<CloseTarget>(raw) ?? fail NotFound {}
+    assert stripped.triple == "x86_64-unknown-linux-gnu"
+    let _ = params.remove(close_root_mode_key())
+    assert bare_close_target_params(params) is .None
+}
+
+test "verdict: pinned seal.catalog is checked in admits_parent, reusable, and repeat_check, and selection domain stays lockstep" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cat_a = blood_core.digest("test.catalog", b"a")
+            let cat_b = blood_core.digest("test.catalog", b"b")
+            let request = cutoff_request()
+            request.checkout = .Some(blood_core.input_digest(b"source"))
+            request.catalog = .Some(cat_a)
+            let initial = cutoff_start(request)?
+            let seal = read_seal(request.cache_dir)?
+            assert seal.catalog == .Some(cat_a)
+
+            // Exact match succeeds everywhere.
+            assert admits_parent(seal, initial.evaluated, request)
+            assert reusable(seal, initial.evaluated, request)
+            assert repeat_check(initial.evaluated, request)
+
+            // Different pinned catalog is rejected everywhere.
+            let wrong = QueryRequest { catalog: .Some(cat_b), ..request.clone() }
+            assert !admits_parent(seal, initial.evaluated, wrong)
+            assert !reusable(seal, initial.evaluated, wrong)
+            assert !repeat_check(initial.evaluated, wrong)
+
+            // Unpinned caller (`catalog: .None`, e.g. workspace seal borrow) still admits a sealed catalog.
+            let unpinned = QueryRequest { catalog: .None, ..request.clone() }
+            assert admits_parent(seal, initial.evaluated, unpinned)
+            assert reusable(seal, initial.evaluated, unpinned)
+
+            // A seal minted without a catalog rejects a caller that pins one.
+            let no_cat_seal = QueryIndex { catalog: .None, ..seal }
+            assert !admits_parent(no_cat_seal, initial.evaluated, request)
+            assert !reusable(no_cat_seal, initial.evaluated, request)
+            let no_cat_bytes = seal_bytes(no_cat_seal, .BranchGreen, .None)
+            std.sys.Fs.write_atomic(seal_path(request.cache_dir, .BranchGreen), no_cat_bytes.view_of())?
+            assert !repeat_check(initial.evaluated, request)
+
+            // Seal domains match `SEAL_DOMAIN` / `SELECTION_SEAL_DOMAIN` and reject prior trailers.
+            assert index_domain(.BranchGreen) == SEAL_DOMAIN
+            assert index_domain(.Selection) == SELECTION_SEAL_DOMAIN
+            assert SEAL_DOMAIN == "b2.query.seal.v35"
+            assert SELECTION_SEAL_DOMAIN == "b2.query.selection.v29"
+            assert index_domain(.Selection) != index_domain(.BranchGreen)
+
+            let raw_green = blood_core.packed(seal)
+            let legacy_green = std.bytes.Bytes.with_capacity(raw_green.len() + SEAL_TRAILER)
+            legacy_green.push_bytes(raw_green.view_of())
+            blood_core.digest("b2.query.seal.v34", raw_green.view_of()).append_le(mut legacy_green)
+            std.sys.Fs.write_atomic(seal_path(request.cache_dir, .BranchGreen), legacy_green.view_of())?
+            assert (try read_index(request.cache_dir, .BranchGreen)) is .Err(.Damaged)
+
+            let shared = shared_question(request)
+            let raw = blood_core.packed((seal, shared))
+            let legacy = std.bytes.Bytes.with_capacity(raw.len() + SEAL_TRAILER)
+            legacy.push_bytes(raw.view_of())
+            blood_core.digest("b2.query.selection.v28", raw.view_of()).append_le(mut legacy)
+            std.sys.Fs.write_atomic(seal_path(request.cache_dir, .Selection), legacy.view_of())?
+            assert (try read_index(request.cache_dir, .Selection)) is .Err(.Damaged)
+
+            let current = seal_bytes(seal, .Selection, .Some(shared))
+            std.sys.Fs.write_atomic(seal_path(request.cache_dir, .Selection), current.view_of())?
+            assert read_index(request.cache_dir, .Selection)? == seal
+
+            // The pre-AssertMessage cache format is absent on open even with current seal tags.
+            let old_space = blood_core.CacheSpace { format: 33, ..request.domains.check.space }
+            let old_domain = blood_core.DomainDigest { space: old_space, ..request.domains.check }
+            let old_seal = QueryIndex {
+                domains: StageDomains {
+                    expand: old_domain, contract: old_domain, check: old_domain, access: old_domain,
+                    emit: old_domain, bake: old_domain, instance: old_domain, link: old_domain, tests: old_domain
+                }
+                opened: BanFence { space: old_space, ..seal.opened }
+                ..seal
+            }
+            let kinds: Vec<IndexKind> = [.BranchGreen, .Selection]
+            for kind in kinds {
+                let old = seal_bytes(old_seal, kind, if kind is .Selection { .Some(shared) } else { .None })
+                std.sys.Fs.write_atomic(seal_path(request.cache_dir, kind), old.view_of())?
+                assert (try read_index(request.cache_dir, kind)) is .Err(.Damaged)
+                let cold = open_cache(initial.evaluated, QueryRequest { index: kind, ..request.clone() })?
+                defer cold.close()
+                assert cold.parent is .None && cold.opened is .None && cold.stats.rebuilds == 1
+            }
+        }
+    }
+}
+
+test "a staged delta under a new catalog replays the prior seal instead of rebuilding" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cat_a = blood_core.digest("test.catalog", b"a")
+            let cat_b = blood_core.digest("test.catalog", b"b")
+            let request = cutoff_request()
+            request.checkout = .Some(blood_core.input_digest(b"source"))
+            request.catalog = .Some(cat_a)
+            let _ = cutoff_start(request)?
+            assert read_seal(request.cache_dir)?.catalog == .Some(cat_a)
+
+            // One added definition: the cursor holds an unpublished candidate whose checkout and
+            // catalog differ from the accepted seal's.
+            let owner = blood.store_v2.recover_tip("/store")?
+            let extra = draft_definition(cutoff_member("", "m", "u64", "m + 3", []))?
+            let birth = blood_core.Birth.Fresh(blood_core.DraftId { index: 1 })
+            let _ = ingest_k2(mut owner, [.CreateDef { birth, name: blood.store_v2.named("main", "sample", "extra"), body: extra }])?
+            assert owner.current().id() != owner.owner().head
+            let next_req = QueryRequest { checkout: .Some(blood_core.input_digest(b"added")), catalog: .Some(cat_b), ..request.clone() }
+            let res = run_query(move owner, CutoffStage<WaveRecorder> {}, next_req, .WhenClean)?
+            assert res.result.issues.len() == 0
+            assert res.result.stats.rebuilds == 0
+            assert !res.result.stats.seal_hit
+            assert read_seal(next_req.cache_dir)?.catalog == .Some(cat_b)
+
+            // The new seal answers the new catalog only.
+            let old_cat_req = QueryRequest { catalog: .Some(cat_a), ..next_req.clone() }
+            assert repeat_check(res.result.evaluated, next_req)
+            assert !repeat_check(res.result.evaluated, old_cat_req)
+        }
+    }
+}
+
+test "verdict: seal coverage matches the untagged SealQuestion digest" {
+    let request = cutoff_request()
+    let cov = question_coverage(request, request.parameters)
+    // Independently pack the untagged SealQuestion so any extra tag byte is caught.
+    let raw_params: Vec<SealParameter> = []
+    for key in request.parameters.keys_view() {
+        let .Some(raw) = request.parameters.get_cloned(key) else { continue }
+        raw_params.push(SealParameter { key, value: raw })
+    }
+    raw_params.sort_by_key(|p: SealParameter| -> Vec<u8> { blood_core.packed(p.key) })
+    let raw_body = blood_core.packed(SealQuestion {
+        scope: request.scope.clone(), parameters: raw_params, durable: request.durable.clone(), upstream: request.upstream,
+    })
+    let untagged = blood_core.digest(SEAL_COVERAGE_DOMAIN, raw_body.view_of())
+    assert cov == untagged && seal_coverage(request) == cov
+}
+
+test "restore_operands: skips target_affected providers and rejects mismatched facet_digest" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let request = cutoff_request()
+            let cache = engine_fresh(log_pin()?, request)
+            let wave = Wave { domains: request.domains, parameters: Map.new() }
+
+            let link_prod = member_product(blood_core.DefId { hi: 7, lo: 1 }, .Link)
+            let p_stale = member_product(blood_core.DefId { hi: 7, lo: 2 }, .Instance)
+            let p_keep = member_product(blood_core.DefId { hi: 7, lo: 3 }, .Instance)
+            let k_stale = output_key(p_stale, .Calls)
+            let k_keep = output_key(p_keep, .Calls)
+
+            let bytes_stale = std.bytes.of_str("stale-calls")
+            let bytes_keep = std.bytes.of_str("keep-calls")
+            let out_stale = blood_core.Output { facet: .Calls, answer: .Ready(bytes_stale.clone()) }
+            let out_keep = blood_core.Output { facet: .Calls, answer: .Ready(bytes_keep.clone()) }
+            let dig_stale = blood_core.facet_digest(blood_core.packed(out_stale))
+            let dig_keep = blood_core.facet_digest(blood_core.packed(out_keep))
+
+            let t_stale = cache.ordinals.task(p_stale)?.to_u32()
+            let t_keep = cache.ordinals.task(p_keep)?.to_u32()
+            let r_stale = cache.ordinals.intern(.Observation { node: .Output { task: t_stale, facet: .Calls, seen: .Present(dig_stale) }, foreign: false })?
+            let r_keep = cache.ordinals.intern(.Observation { node: .Output { task: t_keep, facet: .Calls, seen: .Present(dig_keep) }, foreign: false })?
+
+            let _ = wave.target_affected.insert(p_stale)
+            let memo = Memo {
+                operands: [bytes_stale, bytes_keep]
+                probe: blood_core.Probe { domain: request.domains.link, product: link_prod }
+                reads: [r_stale, r_keep]
+                peers: []
+                outputs: []
+            }
+            let saved = Map.new<blood_core.OutputKey, Option<blood_core.Answer>>()
+            restore_operands(mut cache, mut wave, mut saved, memo)?
+
+            // `p_stale` is in `target_affected` and skipped; `p_keep` stays aligned and is restored.
+            assert !cache.objects.contains(k_stale) && !wave.memo.digests.contains(k_stale) && !saved.contains(k_stale)
+            assert cache.objects.contains(k_keep) && wave.memo.digests.get_cloned(k_keep) == .Some(dig_keep) && saved.contains(k_keep)
+
+            // A corrupted operand whose `facet_digest` disagrees with `seen` fails closed without caching.
+            let p_bad = member_product(blood_core.DefId { hi: 7, lo: 4 }, .Instance)
+            let k_bad = output_key(p_bad, .Calls)
+            let t_bad = cache.ordinals.task(p_bad)?.to_u32()
+            let r_bad = cache.ordinals.intern(.Observation { node: .Output { task: t_bad, facet: .Calls, seen: .Present(dig_keep) }, foreign: false })?
+            let bad_memo = Memo {
+                operands: [std.bytes.of_str("tampered-calls")]
+                probe: blood_core.Probe { domain: request.domains.link, product: link_prod }
+                reads: [r_bad]
+                peers: []
+                outputs: []
+            }
+            let bad_saved = Map.new<blood_core.OutputKey, Option<blood_core.Answer>>()
+            assert (try restore_operands(mut cache, mut wave, mut bad_saved, bad_memo)) is .Err(.Damaged)
+            assert !cache.objects.contains(k_bad) && !wave.memo.digests.contains(k_bad) && !bad_saved.contains(k_bad)
+        }
+    }
+}
+
+test "accept_task: Subject.Group refusal emits structured GroupRefusal instead of sentinel DefId" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let request = cutoff_request()
+            let pin = log_pin()?
+            let cache = engine_fresh(pin, request)
+            let wave = Wave { domains: request.domains, parameters: Map.new() }
+
+            let digest = blood_core.digest("test.cohort", b"roster")
+            let group_prod = blood_core.Product { subject: .Group(digest), phase: .Link }
+            let group_prop = blood_core.Proposal {
+                fence: pin.fence
+                outputs: [blood_core.Output { facet: .LinkInputs, answer: .Rejected(std.bytes.of_str("bad-group")) }]
+                evidence: .RunOnly(.Unsealed)
+            }
+            accept_task(mut cache, mut wave, group_prod, move group_prop)?
+            assert wave.issues.len() == 1
+            assert wave.issues[0].group == .Some(GroupRefusal { digest, phase: .Link })
+            assert wave.issues[0].member_id() is .None
+            assert !wave.issues[0].blocked
+
+            let zero_id = blood_core.DefId { hi: 0, lo: 0 }
+            let member_issue = QueryIssue.for_member(zero_id, false, [])
+            assert member_issue.group is .None && member_issue.member_id() == .Some(zero_id)
+        }
+    }
+}
+
+test "verdict: resealable matches strictly on catalog, pin, domains, ban, coverage, library, verification, and selection envelope" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cat_a = blood_core.digest("test.catalog", b"a")
+            let cat_b = blood_core.digest("test.catalog", b"b")
+            let req = QueryRequest {
+                checkout: .Some(blood_core.input_digest(b"co-a")),
+                catalog: .Some(cat_a),
+                ..cutoff_request()
+            }
+            let pin = cutoff_start(req.clone())?.evaluated
+            let seal = read_seal(req.cache_dir)?
+            let wave = Wave { domains: req.domains, parameters: Map.new() }
+
+            // Identical checkout fails closed (direct maintenance installs reach `plan_writer`);
+            // a checkout-only change is resealable.
+            assert !resealable(seal, pin, seal.library, req, wave, .None)
+            let co_b = QueryRequest { checkout: .Some(blood_core.input_digest(b"co-b")), ..req.clone() }
+            assert resealable(seal, pin, seal.library, co_b, wave, .None)
+
+            // Catalog is strictly equal: neither a different digest nor unpinned `.None` passes.
+            assert !resealable(seal, pin, seal.library, QueryRequest { catalog: .Some(cat_b), ..co_b.clone() }, wave, .None)
+            assert !resealable(seal, pin, seal.library, QueryRequest { catalog: .None, ..co_b.clone() }, wave, .None)
+            assert !resealable(QueryIndex { catalog: .None, ..seal }, pin, seal.library, co_b, wave, .None)
+            assert resealable(QueryIndex { catalog: .None, ..seal }, pin, seal.library, QueryRequest { catalog: .None, ..co_b.clone() }, wave, .None)
+
+            // Pin generation, domains (request or wave), ban epoch, ban state, coverage, and library must match.
+            let next_pin = pin
+            next_pin.fence.generation.value += 1u64
+            assert !resealable(seal, next_pin, seal.library, co_b, wave, .None)
+            let bad_dom = StageDomains { check: blood_core.DomainDigest { policy: blood_core.input_digest(b"other-dom"), ..co_b.domains.check }, ..co_b.domains }
+            assert !resealable(seal, pin, seal.library, QueryRequest { domains: bad_dom, ..co_b.clone() }, wave, .None)
+            assert !resealable(seal, pin, seal.library, co_b, Wave { domains: bad_dom, parameters: Map.new() }, .None)
+            assert !resealable(seal, pin, seal.library, QueryRequest { ban: BanFence { epoch: co_b.ban.epoch + 1u64, ..co_b.ban }, ..co_b.clone() }, wave, .None)
+            assert !resealable(seal, pin, seal.library, QueryRequest { ban: BanFence { state: .Banned, ..co_b.ban }, ..co_b.clone() }, wave, .None)
+            let bad_cov = co_b.clone()
+            bad_cov.parameters.insert(pkg_meta_key("app"), [1u8])
+            assert !resealable(seal, pin, seal.library, bad_cov, wave, .None)
+            assert !resealable(seal, pin, seal.library + 1u32, co_b, wave, .None)
+
+            // Unverified roots on either parent seal or wave fail closed.
+            assert !resealable(QueryIndex { unverified_roots: true, ..seal }, pin, seal.library, co_b, wave, .None)
+            assert !resealable(seal, pin, seal.library, co_b, Wave { domains: co_b.domains, parameters: Map.new(), unverified_roots: true }, .None)
+            assert !resealable(QueryIndex { unverified_ranks: true, ..seal }, pin, seal.library, co_b, wave, .None)
+            assert !resealable(QueryIndex { unverified_ranks: false, ..seal }, pin, seal.library, co_b, Wave { domains: co_b.domains, parameters: Map.new(), unverified_ranks: true }, .None)
+            assert resealable(QueryIndex { unverified_ranks: true, ..seal }, pin, seal.library, co_b, Wave { domains: co_b.domains, parameters: Map.new(), unverified_ranks: true }, .None)
+
+            // Envelope shared-question digest must match the index kind.
+            let shared = shared_question(co_b)
+            let wrong_shared = blood_core.ContentDigest { a: shared.a ^ 1u64, ..shared }
+            assert !resealable(seal, pin, seal.library, co_b, wave, .Some(shared))
+            let sel_req = QueryRequest { index: .Selection, ..co_b.clone() }
+            assert resealable(seal, pin, seal.library, sel_req, wave, .Some(shared))
+            assert !resealable(seal, pin, seal.library, sel_req, wave, .None)
+            assert !resealable(seal, pin, seal.library, sel_req, wave, .Some(wrong_shared))
+        }
+    }
+}
+
+priv fn make_verdict_symlink_fs() -> std.sim.SimFs {
+    let init: std.sim.SimFs = std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let _ = (try std.sim.mem_tree_create_dir(mut init.live, "/target")).ok()
+    let _ = (try std.sim.mem_tree_create_dir(mut init.live, "/link-cache")).ok()
+    let _ = (try std.sim.mem_tree_create_dir(mut init.live, "/dangling-cache")).ok()
+    let _ = (try std.sim.mem_tree_symlink(mut init.live, "/link-cache/HEAD", "/target/HEAD")).ok()
+    let _ = (try std.sim.mem_tree_symlink(mut init.live, "/dangling-cache/HEAD", "/target/missing")).ok()
+    init
+}
+
+priv layer VerdictSymlinkDisk(): std.sim.Disk {
+    let fs: std.sync.Shared<std.sync.Mutex<std.sim.SimFs>> =
+        std.sync.Shared.new_mutex<std.sim.SimFs>(make_verdict_symlink_fs())
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = Result.Err {
+            error: std.sys.io(std.sys.IoKind.Invalid, ""),
+        }
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            got = try {
+                Result.Ok(std.sim.sim_fs_run(mut m, op)?)
+            } catch { e => Result.Err(e) }
+        })
+        match move got {
+            Result.Ok(value) => value
+            Result.Err(error) => fail error
+        }
+    }
+    fn crash(seed: u64) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            std.sim.sim_fs_crash(mut m, seed)
+        })
+    }
+    fn crash_from(mut t: std.Tape) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            std.sim.sim_fs_crash_from(mut m, mut t)
+        })
+    }
+    fn faults(f: std.sim.SimFsFaults) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            m.faults = f
+        })
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let eio: u64 = t.pick(max_eio_op + 1)
+        let sp: u64 = t.pick(max_space + 1)
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            m.faults = std.sim.SimFsFaults { eio_at: eio, space: sp }
+        })
+    }
+}
+
+test "verdict: read_envelope rejects missing, non-regular, symlinked, and oversized seals" {
+    let valid_bytes: Vec<u8> = []
+    let expected: Option<QueryIndex> = .None
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            assert (try read_seal("/no-such-cache")) is .Err(.Missing)
+            std.sys.Fs.make_dir_all("/empty-cache")?
+            assert (try read_seal("/empty-cache")) is .Err(.Missing)
+            std.sys.Fs.write("/file-parent", [1u8])?
+            assert (try read_seal("/file-parent")) is .Err(.Missing)
+            std.sys.Fs.make_dir_all("/dir-cache/HEAD")?
+            assert (try read_seal("/dir-cache")) is .Err(.Damaged)
+            std.sys.Fs.make_dir_all("/size-cache")?
+            let small: Vec<u8> = []
+            for _ in 0..SEAL_TRAILER { small.push(0u8) }
+            std.sys.Fs.write_atomic("/size-cache/HEAD", small.view_of())?
+            assert (try read_seal("/size-cache")) is .Err(.Damaged)
+            let huge: Vec<u8> = []
+            for _ in 0..(SEAL_LIMIT + 1u64) { huge.push(0u8) }
+            std.sys.Fs.write_atomic("/size-cache/HEAD", huge.view_of())?
+            assert (try read_seal("/size-cache")) is .Err(.Damaged)
+            let request = cutoff_request()
+            let _ = cutoff_start(request)?
+            expected = .Some(read_seal(request.cache_dir)?)
+            valid_bytes = std.sys.Fs.read(seal_path(request.cache_dir, .BranchGreen))?
+        }
+    }
+    let .Some(seal) = expected else { fail CacheFault.Missing }
+    provide { VerdictSymlinkDisk, std.sys.SimFs } {
+        std.sys.Fs.write_atomic("/target/HEAD", valid_bytes.view_of())?
+        assert read_seal("/target")? == seal
+        assert (try read_seal("/link-cache")) is .Err(.Damaged)
+        assert (try read_seal("/dangling-cache")) is .Err(.Damaged)
+    }
+}
+
+test "verdict: repeat_check rejects seals with unverified_roots" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let request = cutoff_request()
+            request.checkout = .Some(blood_core.input_digest(b"source"))
+            let initial = cutoff_start(request)?
+            let seal = read_seal(request.cache_dir)?
+            assert !seal.unverified_roots
+            assert repeat_check(initial.evaluated, request)
+
+            let unverified = QueryIndex { unverified_roots: true, ..seal }
+            let raw = seal_bytes(unverified, .BranchGreen, .None)
+            std.sys.Fs.write_atomic(seal_path(request.cache_dir, .BranchGreen), raw.view_of())?
+            assert read_seal(request.cache_dir)?.unverified_roots
+            assert !repeat_check(initial.evaluated, request)
+        }
+    }
+}
+
+test "restore_operands and scan_link_prior skip removed members while keeping operand alignment" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let request = cutoff_request()
+            let cache = engine_fresh(log_pin()?, request)
+            defer cache.close()
+            let wave = Wave { domains: request.domains, parameters: Map.new() }
+
+            let link_prod = member_product(blood_core.DefId { hi: 7, lo: 11 }, .Link)
+            let removed_id = blood_core.DefId { hi: 7, lo: 12 }
+            let p_removed = member_product(removed_id, .Instance)
+            let p_keep = member_product(blood_core.DefId { hi: 7, lo: 13 }, .Instance)
+            let k_removed = output_key(p_removed, .Calls)
+            let k_keep = output_key(p_keep, .Calls)
+
+            let bytes_removed = std.bytes.of_str("removed-calls")
+            let bytes_keep = std.bytes.of_str("keep-calls")
+            let out_removed = blood_core.Output { facet: .Calls, answer: .Ready(bytes_removed.clone()) }
+            let out_keep = blood_core.Output { facet: .Calls, answer: .Ready(bytes_keep.clone()) }
+            let dig_removed = blood_core.facet_digest(blood_core.packed(out_removed))
+            let dig_keep = blood_core.facet_digest(blood_core.packed(out_keep))
+
+            let t_removed = cache.ordinals.task(p_removed)?.to_u32()
+            let t_keep = cache.ordinals.task(p_keep)?.to_u32()
+            let r_removed = cache.ordinals.intern(.Observation { node: .Output { task: t_removed, facet: .Calls, seen: .Present(dig_removed) }, foreign: false })?
+            let r_removed_abi = cache.ordinals.intern(.Observation { node: .Output { task: t_removed, facet: .Abi, seen: .Present(dig_removed) }, foreign: false })?
+            let r_keep = cache.ordinals.intern(.Observation { node: .Output { task: t_keep, facet: .Calls, seen: .Present(dig_keep) }, foreign: false })?
+
+            let _ = wave.removed.insert(removed_id)
+            let memo = Memo {
+                operands: [bytes_removed, bytes_keep]
+                probe: blood_core.Probe { domain: request.domains.link, product: link_prod }
+                reads: [r_removed, r_removed_abi, r_keep]
+                peers: []
+                outputs: []
+            }
+            let saved: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
+            restore_operands(mut cache, mut wave, mut saved, memo.clone())?
+            assert !cache.objects.contains(k_removed) && !wave.memo.digests.contains(k_removed) && !saved.contains(k_removed)
+            assert cache.objects.contains(k_keep) && wave.memo.digests.get_cloned(k_keep) == .Some(dig_keep) && saved.contains(k_keep)
+
+            // Same memo via `scan_link_prior`: neither restored nor queued into `missed_out`, while `p_keep` stays aligned.
+            let cache2 = engine_fresh(log_pin()?, cutoff_request())
+            defer cache2.close()
+            let wave2 = Wave { domains: request.domains, parameters: Map.new() }
+            let _ = wave2.removed.insert(removed_id)
+            let t_link2 = cache2.ordinals.task(link_prod)?
+            let t_rem2 = cache2.ordinals.task(p_removed)?.to_u32()
+            let t_keep2 = cache2.ordinals.task(p_keep)?.to_u32()
+            let r_rem2 = cache2.ordinals.intern(.Observation { node: .Output { task: t_rem2, facet: .Calls, seen: .Present(dig_removed) }, foreign: false })?
+            let r_rem_abi2 = cache2.ordinals.intern(.Observation { node: .Output { task: t_rem2, facet: .Abi, seen: .Present(dig_removed) }, foreign: false })?
+            let r_keep2 = cache2.ordinals.intern(.Observation { node: .Output { task: t_keep2, facet: .Calls, seen: .Present(dig_keep) }, foreign: false })?
+            replace_memo(mut cache2, t_link2, .Some(Memo {
+                operands: memo.operands
+                probe: memo.probe
+                reads: [r_rem2, r_rem_abi2, r_keep2]
+                peers: []
+                outputs: []
+            }))?
+            let (row, slot) = read_memo_slot(mut cache2, memo.probe)? ?? fail NotFound {}
+            let saved2: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
+            let missed_in: Vec<blood_core.InputKey> = []
+            let missed_out: Vec<blood_core.OutputKey> = []
+            scan_link_prior(mut cache2, mut wave2, mut saved2, row, slot, true, mut missed_in, mut missed_out)?
+            assert !cache2.objects.contains(k_removed) && !wave2.memo.digests.contains(k_removed) && !saved2.contains(k_removed)
+            assert cache2.objects.contains(k_keep) && wave2.memo.digests.get_cloned(k_keep) == .Some(dig_keep) && saved2.contains(k_keep)
+            assert missed_in.is_empty() && missed_out.is_empty()
+        }
+    }
+}

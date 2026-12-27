@@ -1,0 +1,273 @@
+/// Atomic completion flag with 0-FD kernel parking (`os_sync_wait_on_address` / `futex`): a timed
+/// wait ([[WaitFlag.wait_timeout]]) and one the caller's task scope can end
+/// ([[WaitFlag.wait_cancel]]).
+///
+/// `state` holds three sticky bits, and `wait_timeout` (like `std.sync.Latch`, plus `wait_cancel`
+/// outside a scope or in its sliced fallback) parks on it: [[WAIT_FLAG_SET]] says whether the flag
+/// is set, [[WAIT_FLAG_HAS_WAKE]] that a VM-fiber `wait_cancel` waiter uses `wake`, and
+/// [[WAIT_FLAG_HAS_LINE]] that a native cancellable waiter has linked onto `line`. In a trackable
+/// native scope, `wait_cancel` enrolls a two-arm `WaitRound` on `line` and
+/// `CancelHub.coop_waiters` and parks on its private `bell`. `wake` is the sequence word VM-fiber
+/// `wait_cancel` parks on: a notify or a cancelled scope bumps it, and every value is an ordinary
+/// sequence number, so wrapping through `0` loses no notify.
+///
+/// Its private `Atomic<u32>` fields keep it non-Copy, and `Atomic`'s crossing rule lets the compiler
+/// derive `Portable + Shareable` structurally across `fork`. It owns no heap or descriptor, so a
+/// scope may drop one; `WaitFlag.close` consumes it explicitly.
+namespace std.sync;
+
+pub struct WaitFlag {
+    priv state: Atomic<u32>,
+    priv wake: Atomic<u32>,
+    /// Circular `WaitLine` (`8 B` tail) for native cancellable waiters (eliminates
+    /// per-cancel `wake_all_u32` broadcasts on `wake`).
+    priv line: Atomic<u64>,
+    /// Untracked 4 B leaf spin/futex lock guarding `line` (no lockdep key to retire on drop/move).
+    priv line_lock: Atomic<u32>,
+}
+
+/// `state` bit [[WaitFlag.notify_all]] sets: the flag is set.
+priv const WAIT_FLAG_SET: u32 = std.rt.WAIT_FLAG_STATE_SET;
+/// `state` bit [[wait_flag_wake_seq]] sets: a notify must bump and wake `wake` too.
+priv const WAIT_FLAG_HAS_WAKE: u32 = std.rt.WAIT_FLAG_STATE_HAS_WAKE;
+/// `state` bit set once a native cancellable waiter links onto `line`.
+priv const WAIT_FLAG_HAS_LINE: u32 = std.rt.WAIT_FLAG_STATE_HAS_LINE;
+
+/// Stack-resident `96 B` (`32 + 32 * 2`) two-arm `WaitRound` buffer for zero-allocation native
+/// cancellable waits (arm 0 = `WaitFlag.line`, arm 1 = `CancelHub.coop_waiters`).
+@repr(C) @align(32) @interior_mut
+priv struct WaitFlagRoundBuf {
+    w0: u64 = 0u64, w1: u64 = 0u64, w2: u64 = 0u64, w3: u64 = 0u64,
+    w4: u64 = 0u64, w5: u64 = 0u64, w6: u64 = 0u64, w7: u64 = 0u64,
+    w8: u64 = 0u64, w9: u64 = 0u64, w10: u64 = 0u64, w11: u64 = 0u64,
+}
+@inline priv fn wait_flag_round_addr(buf: WaitFlagRoundBuf) -> u64 = @intrinsic("atomic_addr");
+
+/// How long [[WaitFlag.wait_cancel]] parks inside an `@export` frame before it checks its scope
+/// again: a trap unwinding that frame skips the `defer` that would unlink a wait node.
+priv const WAIT_FLAG_EXPORT_CANCEL_SLICE_NS: u64 = 20_000_000u64;
+
+/// Creates an unset `WaitFlag` (`is_set() == false`) using zero heap bytes and zero FDs.
+pub fn WaitFlag.new() -> WaitFlag {
+    WaitFlag {
+        state: Atomic.new<u32>(0u32),
+        wake: Atomic.new<u32>(0u32),
+        line: Atomic.new<u64>(0u64),
+        line_lock: Atomic.new<u32>(MUTEX_UNLOCKED),
+    }
+}
+
+/// Consumes `f` once no sibling thread holds a borrow of it.
+pub fn WaitFlag.close(move f: WaitFlag) {
+    let WaitFlag { state, wake, line, line_lock } = move f;
+    let _ = Atomic.into_inner<u32>(move state);
+    let _ = Atomic.into_inner<u32>(move wake);
+    let _ = Atomic.into_inner<u64>(move line);
+    let _ = Atomic.into_inner<u32>(move line_lock);
+}
+
+/// Marks `f` set (`Release`/`SeqCst`) and wakes every thread parked in [[WaitFlag.wait_timeout]] or
+/// [[WaitFlag.wait_cancel]].
+pub fn WaitFlag.notify_all(f: WaitFlag) {
+    if (f.state.load(Ordering.Acquire) & WAIT_FLAG_SET) == 0u32 {
+        std.rt.wait_flag_notify_commit_uc(
+            atomic_addr_of(f.state),
+            atomic_addr_of(f.wake),
+            atomic_addr_of(f.line),
+            atomic_addr_of(f.line_lock),
+        );
+    }
+}
+
+/// Returns `true` once [[WaitFlag.notify_all]] has been called on `f`.
+@inline
+pub fn WaitFlag.is_set(f: WaitFlag) -> bool {
+    (f.state.load(Ordering.Acquire) & WAIT_FLAG_SET) != 0u32
+}
+
+/// Waits up to `timeout_ns` nanoseconds for `f` to be notified, returning `true` if set or
+/// `false` on timeout. Uses zero file descriptors natively (`SYS_futex` on Linux,
+/// `os_sync_wait_on_address_with_timeout` on Darwin); under VM fibers it parks on the flag word
+/// raced against a virtual-clock timer fiber so notifications wake promptly instead of sleeping
+/// the full timeout.
+/// Cancelling the caller's scope does not end the wait; see [[WaitFlag.wait_cancel]].
+pub fn WaitFlag.wait_timeout(f: WaitFlag, timeout_ns: u64) -> bool {
+    if f.is_set() { return true }
+    if timeout_ns == 0u64 { return false }
+    let addr: u64 = atomic_addr_of(f.state);
+    if std.rt.fibers_active() {
+        if f.is_set() { return true }
+        let timer: u64 = std.rt.vm_wait_arm(addr, timeout_ns);
+        defer std.rt.vm_wait_disarm(timer);
+        return loop {
+            let st: u32 = f.state.load(Ordering.Acquire);
+            if (st & WAIT_FLAG_SET) != 0u32 { break true }
+            if !std.rt.vm_wait_park(timer, addr, st) { break f.is_set() }
+        }
+    }
+    // On WASM, `park_u32_timeout` returns immediately and `monotonic_ns` stays 0.
+    if std.os.target_os() == 3u8 { return false }
+    let start: u64 = std.rt.monotonic_ns();
+    loop (left: Option<u64> = .Some(timeout_ns)) {
+        let st: u32 = f.state.load(Ordering.Acquire);
+        if (st & WAIT_FLAG_SET) != 0u32 { break true }
+        if left is .Some(0u64) { break false }
+        std.rt.park_point(addr, st, left);
+        let cur: u32 = f.state.load(Ordering.Acquire);
+        if (cur & WAIT_FLAG_SET) != 0u32 { break true }
+        // A timed park returns with the word unchanged only when its time is up. Otherwise a
+        // `wait_cancel` waiter set `WAIT_FLAG_HAS_WAKE` or `WAIT_FLAG_HAS_LINE`, both sticky, so
+        // even a stalled clock cannot make this wait again and again.
+        if cur == st { break false }
+        continue(wait_flag_left(.Some(timeout_ns), start, 0u64))
+    }
+}
+
+/// Waits for `f` to be notified, at most `timeout_ns` nanoseconds when given, and returns `true`
+/// once it is set. Returns `false` at the timeout, or as soon as the calling thread's task scope
+/// (or an enclosing one) is cancelled; `f` stays unset and its other waiters stay parked.
+///
+/// A set flag wins over a cancelled scope and an elapsed timeout. Outside a scope, or natively
+/// inside a `defer` (which masks cancellation), only the flag or the timeout ends the wait. Uses
+/// zero file descriptors and zero heap bytes natively. On WASM, which cannot block, an unset flag
+/// answers `false` at once.
+pub fn WaitFlag.wait_cancel(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
+    if f.is_set() { return true }
+    if timeout_ns is .Some(0u64) { return false }
+    if std.rt.fibers_active() { return f.wait_fiber(timeout_ns) }
+    if std.os.target_os() == 3u8 { return false }
+    let scope_state: u8 = std.rt.cancel_scope_state();
+    if scope_state == std.rt.CANCEL_SCOPE_CANCELLED { return f.is_set() }
+    if scope_state == std.rt.CANCEL_SCOPE_NONE {
+        if timeout_ns is .Some(ns) { return f.wait_timeout(ns) }
+        return loop {
+            let st: u32 = f.state.load(Ordering.Acquire);
+            if (st & WAIT_FLAG_SET) != 0u32 { break true }
+            std.rt.park_point(atomic_addr_of(f.state), st, .None);
+        }
+    }
+    if std.rt.cancel_poll_trackable() { f.wait_armed(timeout_ns) } else { f.wait_sliced(timeout_ns) }
+}
+
+/// Reads `f.wake` for the next park, then sets [[WAIT_FLAG_HAS_WAKE]] so [[WaitFlag.notify_all]]
+/// bumps it. The caller then reads `state` with `SeqCst`: either it sees the flag set or the notify
+/// changes the word it parks on.
+priv fn wait_flag_wake_seq(f: WaitFlag) -> u32 {
+    let seq: u32 = f.wake.load(Ordering.SeqCst);
+    if (f.state.load(Ordering.Acquire) & WAIT_FLAG_HAS_WAKE) == 0u32 {
+        let _ = f.state.fetch_or(WAIT_FLAG_HAS_WAKE, Ordering.SeqCst);
+    }
+    seq
+}
+
+priv fn wait_flag_unlink_arm(f: WaitFlag, arm_a: u64) {
+    if std.rt.wait_arm_is_detached(arm_a) { return }
+    let lock_a: u64 = atomic_addr_of(f.line_lock);
+    std.rt.mutex_lock_raw(lock_a);
+    let _ = std.rt.wait_line_unlink(atomic_addr_of(f.line), arm_a);
+    std.rt.mutex_unlock_raw(lock_a);
+}
+
+/// [[WaitFlag.wait_cancel]] in a trackable native scope: enrolls a stack-allocated 2-arm
+/// `WaitRound` on `f.line` and `CancelHub.coop_waiters` (`0 B` heap) so cancelling one waiter wakes
+/// only that waiter's private `bell` without waking sibling waiters. Never holds `f.line_lock`
+/// and `CancelHub.lock` simultaneously.
+priv fn WaitFlag.wait_armed_try(f: WaitFlag, timeout_ns: Option<u64>) -> Option<bool> {
+    let dl: u64 = if timeout_ns is .Some(ns) {
+        let now: u64 = std.rt.monotonic_ns();
+        if now == 0u64 { return .None }
+        std.rt.wait_deadline_from(now, ns)
+    } else {
+        std.rt.WAIT_DEADLINE_NONE
+    };
+    let buf = WaitFlagRoundBuf {};
+    let round_a: u64 = wait_flag_round_addr(buf);
+    std.rt.wait_round_init_at(round_a, 2u32, std.rt.WAIT_BACKEND_NATIVE, 0u64, 1u64, dl);
+    defer std.rt.wait_round_retire(round_a);
+    let arm0: u64 = std.rt.wait_round_arm_at(round_a, 0u32);
+    let arm1: u64 = std.rt.wait_round_arm_at(round_a, 1u32);
+    std.rt.wait_arm_set_kind(arm1, std.rt.WAIT_ARM_CANCEL);
+    let lock_a: u64 = atomic_addr_of(f.line_lock);
+    let line_a: u64 = atomic_addr_of(f.line);
+    std.rt.mutex_lock_raw(lock_a);
+    if (f.state.load(Ordering.Acquire) & WAIT_FLAG_SET) != 0u32 {
+        std.rt.mutex_unlock_raw(lock_a);
+        return .Some(true)
+    }
+    std.rt.wait_line_push_back(line_a, arm0);
+    if (f.state.load(Ordering.Acquire) & WAIT_FLAG_HAS_LINE) == 0u32 {
+        let _ = f.state.fetch_or(WAIT_FLAG_HAS_LINE, Ordering.SeqCst);
+    }
+    if (f.state.load(Ordering.SeqCst) & WAIT_FLAG_SET) != 0u32 {
+        let _ = std.rt.wait_line_unlink(line_a, arm0);
+        std.rt.mutex_unlock_raw(lock_a);
+        return .Some(true)
+    }
+    std.rt.mutex_unlock_raw(lock_a);
+    defer wait_flag_unlink_arm(f, arm0);
+    let (cst, hub_a): (u8, u64) = std.rt.cancel_coop_arm(arm1);
+    defer std.rt.cancel_coop_unregister(hub_a, arm1);
+    if cst == std.rt.CANCEL_COOP_CANCELLED { return .Some(f.is_set()) }
+    if cst == std.rt.CANCEL_COOP_SLICE { return .None }
+    let _ = std.rt.wait_round_park_native(round_a);
+    .Some(f.is_set())
+}
+
+priv fn WaitFlag.wait_armed(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
+    match f.wait_armed_try(timeout_ns) {
+        .Some(v) => v,
+        .None => f.wait_sliced(timeout_ns),
+    }
+}
+
+/// [[WaitFlag.wait_cancel]] inside an `@export` frame: parks on `state` in short slices.
+priv fn WaitFlag.wait_sliced(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
+    let start: u64 = if timeout_ns is .Some { std.rt.monotonic_ns() } else { 0u64 };
+    loop (left: Option<u64> = timeout_ns, spent: u64 = 0u64) {
+        let st: u32 = f.state.load(Ordering.Acquire);
+        if (st & WAIT_FLAG_SET) != 0u32 { break true }
+        if left is .Some(0u64) || std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { break f.is_set() }
+        let slice: u64 = if left is .Some(ns) && ns < WAIT_FLAG_EXPORT_CANCEL_SLICE_NS { ns } else { WAIT_FLAG_EXPORT_CANCEL_SLICE_NS };
+        std.rt.park_point(atomic_addr_of(f.state), st, .Some(slice));
+        // Only a park that left `state` unchanged ran its whole slice.
+        let parked: u64 = if timeout_ns is .Some && f.state.load(Ordering.Acquire) == st { spent + slice } else { spent };
+        continue(wait_flag_left(timeout_ns, start, parked), parked)
+    }
+}
+
+/// What is left of `timeout_ns` once the clock ran from `start` and `parked` nanoseconds of parks
+/// went by, whichever is longer (so a stalled clock cannot extend a sliced wait).
+priv fn wait_flag_left(timeout_ns: Option<u64>, start: u64, parked: u64) -> Option<u64> {
+    let .Some(ns) = timeout_ns else { return .None };
+    let now: u64 = std.rt.monotonic_ns();
+    let ran: u64 = if start != 0u64 && now > start { now - start } else { 0u64 };
+    let used = if ran > parked { ran } else { parked }
+    .Some(if ns > used { ns - used } else { 0u64 })
+}
+
+/// [[WaitFlag.wait_cancel]] under VM fibers: one virtual-clock timer covers the whole wait.
+priv fn WaitFlag.wait_fiber(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
+    if f.is_set() { return true }
+    // An already cancelled scope answers here, before a timer fiber starts or `wait_flag_wake_seq` arms `wake`.
+    let probe = std.rt.cancel_wait_futex_node(atomic_addr_of(f.wake));
+    if !std.rt.cancel_poll_arm(probe) { return f.is_set() }
+    std.rt.cancel_wait_unregister(probe);
+    let timer: u64 = if timeout_ns is .Some(ns) { std.rt.vm_wait_arm(atomic_addr_of(f.wake), ns) } else { 0u64 };
+    defer std.rt.vm_wait_disarm(timer);
+    loop {
+        let seq: u32 = wait_flag_wake_seq(f);
+        if (f.state.load(Ordering.SeqCst) & WAIT_FLAG_SET) != 0u32 { break true }
+        if !f.park_fiber(seq, timer, timeout_ns is .Some) { break f.is_set() }
+    }
+}
+
+/// Arms cancellation on `f.wake` and parks a VM fiber once against `seq` (bounded by `timer` when `timed`).
+priv fn WaitFlag.park_fiber(f: WaitFlag, seq: u32, timer: u64, timed: bool) -> bool {
+    let addr: u64 = atomic_addr_of(f.wake);
+    let node = std.rt.cancel_wait_futex_node(addr);
+    if !std.rt.cancel_poll_arm(node) { return false }
+    defer std.rt.cancel_wait_unregister(node);
+    if timed { return std.rt.vm_wait_park(timer, addr, seq) }
+    std.rt.park_point(addr, seq, .None);
+    true
+}

@@ -1,0 +1,417 @@
+namespace bsqlite;
+
+priv fn layout_scratch() -> LayoutScratch { LayoutScratch { occupied: [], starts: [], ends: [] } }
+
+priv fn layout_tree(root: u32, kind: TreeKind) -> TreeSpec {
+    TreeSpec { id: TreeId { raw: 0 }, root: pg(root), kind, slots: [], order: [], unique: .None }
+}
+
+test "node only schema page one may hold a zero-cell table interior with exactly one child" {
+    let g = geometry(512, 0)?
+    let schema = layout_tree(1, .Schema)
+    let scratch = layout_scratch()
+    let bytes = std.bytes.Bytes.zeroed(512)
+    bytes.set(100, PAGE_INTERIOR_TABLE)
+    bytes.set(105, 2)
+    bytes.set(111, 3)
+    let h = check_node(bytes.view_of(), pg(1), g, schema, mut scratch)?
+    assert h.kind is .TableBranch && h.count == 0 && h.right == .Some(pg(3)) && h.free_bytes == 400
+    assert count_ok(.Root(pg(1)), .TableBranch, 0) && !count_ok(.Child, .TableBranch, 0)
+    assert !count_ok(.Root(pg(1)), .IndexBranch, 0) && !count_ok(.Root(pg(2)), .TableBranch, 0)
+    assert count_ok(.Root(pg(2)), .IndexLeaf, 0) && !count_ok(.Child, .IndexLeaf, 0)
+    for child in [0u32, 1, 2097153] {
+        bytes.put_u32_le(108, child.swap_bytes())
+        assert try { let _ = check_node(bytes.view_of(), pg(1), g, schema, mut scratch)?; false } catch { e => e is .Corrupt }
+    }
+    let table = layout_tree(2, .Rowids(TableId { raw: 0 }))
+    bytes.set(0, PAGE_INTERIOR_TABLE)
+    bytes.set(5, 2)
+    bytes.set(11, 3)
+    assert try { let _ = check_node(bytes.view_of(), pg(2), g, table, mut scratch)?; false } catch { e => e is .Corrupt }
+}
+
+test "node layout accounts for every cell, freeblock and fragment with one scratch bitmap" {
+    let table = layout_tree(2, .Rowids(TableId { raw: 0 }))
+    let g = geometry(512, 0)?
+    let scratch = layout_scratch()
+    let b = std.bytes.Bytes.zeroed(512)
+    // Content from 496: two fragments, the [498,502) freeblock, two more
+    // fragments at 502, then two 4-byte table cells.
+    b.copy_from_slice(0, b"\x0d\x01\xf2\x00\x02\x01\xf0\x04\x01\xf8\x01\xfc", 0, 12)
+    b.set(501, 4)
+    b.copy_from_slice(504, b"\x02\x01\x02\x09\x02\x02\x02\x08", 0, 8)
+    let h = check_node(b.view_of(), pg(2), g, table, mut scratch)?
+    assert h.free_bytes == 492 && h.content == 496 && h.count == 2
+    b.set(7, 1)
+    assert try { let _ = check_node(b.view_of(), pg(2), g, table, mut scratch)?; false } catch { e => e is .Corrupt }
+    b.set(7, 4)
+    b.set(11, 248)
+    assert try { let _ = check_node(b.view_of(), pg(2), g, table, mut scratch)?; false } catch { e => e is .Corrupt }
+    b.set(11, 252)
+    b.set(501, 8)
+    assert try { let _ = check_node(b.view_of(), pg(2), g, table, mut scratch)?; false } catch { e => e is .Corrupt }
+    b.set(501, 4)
+    b.set(498, 1)
+    b.set(499, 242)
+    assert try { let _ = check_node(b.view_of(), pg(2), g, table, mut scratch)?; false } catch { e => e is .Corrupt }
+}
+
+test "node interior index record with a one-byte length can still require overflow" {
+    let g = geometry(512, 32)?
+    let b = std.bytes.Bytes.zeroed(480)
+    b.set(439, 4)
+    b.set(440, 95)
+    b.set(479, 5)
+    let (cell, record) = checked_cell(b.view_of(), pg(3), g, .IndexBranch, 436)?
+    let .Some(data) = record else { fail Error.Corrupt }
+    assert cell.begin == 436 && cell.end == 480 && cell.left == .Some(pg(4)) && cell.rowid is .None
+    assert data.off == 441 && data.total == 95 && data.local == 35 && data.first == .Some(pg(5))
+    b.set(479, 0)
+    assert try { let _ = checked_cell(b.view_of(), pg(3), g, .IndexBranch, 436)?; false } catch { e => e is .Corrupt }
+}
+
+test "node 65536 is a valid exclusive content boundary only at full usable size" {
+    let spec = layout_tree(2, .Secondary(IndexId { raw: 0 }))
+    let b = std.bytes.Bytes.zeroed(65536)
+    b.set(0, PAGE_LEAF_INDEX)
+    let scratch = layout_scratch()
+    let h = check_node(b.view_of(), pg(2), geometry(65536, 0)?, spec, mut scratch)?
+    assert h.content == 65536 && h.count == 0 && h.free_bytes == 65528
+    assert try {
+        let _ = check_node(b.view_range(0, 65535), pg(2), geometry(65536, 1)?, spec, mut scratch)?
+        false
+    } catch { e => e is .Corrupt }
+}
+
+test "node prefix decoder proves the trailing serial widths even when the body is on overflow" {
+    let rec = Rec { types: [], offs: [], body: 0 }
+    checked_record(b"\x04\x01\x07\x0d", 13, mut rec)?
+    assert rec.body == 4 && rec.types.len() == 3 && rec.types[1] == 7 && rec.offs[2] == 13
+    assert try { checked_record(b"\x04\x01\x07\x0d", 12, mut rec)?; false } catch { e => e is .Corrupt }
+    assert try { checked_record(b"\x04\x01\x07\x0d", 14, mut rec)?; false } catch { e => e is .Corrupt }
+    assert try { checked_record(b"\x02\x0a", 2, mut rec)?; false } catch { e => e is .Unsupported }
+}
+
+test "node branch ordering separates a table fence from a promoted index payload" {
+    let g = geometry(512, 0)?
+    let data = branch_seed(3)?
+    let table = layout_tree(2, .Rowids(TableId { raw: 0 }))
+    let ix = layout_tree(3, .Secondary(IndexId { raw: 0 }))
+    let scratch = layout_scratch()
+    let page = data.view_of()[512..1024]
+    let h = check_node(page, pg(2), g, table, mut scratch)?
+    let (c, none) = checked_cell(page, pg(2), g, h.kind, scratch.starts[0])?
+    assert h.right == .Some(pg(5)) && c.left == .Some(pg(4)) && c.rowid == .Some(3) && none is .None
+    let idx = data.view_of()[1024..1536]
+    let branch = check_node(idx, pg(3), g, ix, mut scratch)?
+    let (divider, value) = checked_cell(idx, pg(3), g, branch.kind, scratch.starts[0])?
+    let .Some(v) = value else { fail Error.Corrupt }
+    assert branch.right == .Some(pg(7)) && divider.left == .Some(pg(6)) && divider.rowid is .None
+    assert v.total == 605 && v.local == 97 && v.first == .Some(pg(8)) && divider.end == 512
+}
+
+test "node fragment accounting charges unlinked bytes by their total like SQLite and accepts a cell crossing a bitmap word" {
+    let spec = layout_tree(2, .Rowids(TableId { raw: 0 }))
+    let g = geometry(512, 0)?
+    let bytes = std.bytes.Bytes.zeroed(512)
+    let tmp = layout_scratch()
+    // One 68-byte cell covers [444,512), including bit 63 of both words.
+    bytes.copy_from_slice(0, b"\x0d\x00\x00\x00\x01\x01\xbc\x00\x01\xbc", 0, 10)
+    bytes.set(444, 66)
+    bytes.set(445, 1)
+    bytes.set(446, 3)
+    bytes.set(447, 129)
+    bytes.set(448, 10)
+    let h = check_node(bytes.view_of(), pg(2), g, spec, mut tmp)?
+    assert h.count == 1 && tmp.starts[0] == 444 && tmp.ends[0] == 512 && tmp.occupied[7] == std.u64.MAX
+    // Four contiguous unlinked bytes are four fragments when the header says
+    // so (stock SQLite writes such runs); any other count is Corrupt.
+    bytes.set(6, 184)
+    bytes.set(7, 4)
+    assert check_node(bytes.view_of(), pg(2), g, spec, mut tmp)?.free_bytes == h.free_bytes
+    bytes.set(7, 3)
+    assert try { let _ = check_node(bytes.view_of(), pg(2), g, spec, mut tmp)?; false } catch { e => e is .Corrupt }
+    bytes.set(7, 5)
+    assert try { let _ = check_node(bytes.view_of(), pg(2), g, spec, mut tmp)?; false } catch { e => e is .Corrupt }
+    // The same four bytes as a freeblock, with a fragment run below it.
+    bytes.set(6, 180)
+    bytes.set(7, 4)
+    bytes.set(1, 1)
+    bytes.set(2, 184)
+    bytes.set(443, 4)
+    assert check_node(bytes.view_of(), pg(2), g, spec, mut tmp)?.free_bytes == h.free_bytes
+    // A freeblock covering a byte at the high end of the first bitmap
+    // word must conflict even though almost all the cell is in the next.
+    bytes.set(443, 8)
+    assert try { let _ = check_node(bytes.view_of(), pg(2), g, spec, mut tmp)?; false } catch { e => e is .Corrupt }
+}
+
+test "node a truncated varint inside a complete page is structural corruption" {
+    let g = geometry(512, 0)?
+    let b = std.bytes.Bytes.zeroed(512)
+    b.set(511, 0x80)
+    assert try { let _ = checked_cell(b.view_of(), pg(4), g, .TableLeaf, 511)?; false }
+        catch { e => e is .Corrupt }
+    let rec = Rec { types: [], offs: [], body: 0 }
+    assert try { checked_record(b"\x02\x80", 2, mut rec)?; false } catch { e => e is .Corrupt }
+}
+
+test "node a stock SQLite 3.55.0 index leaf with a five-byte fragment run is admitted" {
+    // Page 104 of oracle/w2/witness/stock-frag-run5.db, written by stock
+    // SQLite: 10 cells, 7 fragment bytes, five of them contiguous at 230.
+    let g = geometry(512, 0)?
+    let spec = tt_index(2)
+    let tmp = layout_scratch()
+    let page = b"\x0a\x01\x14\x00\x0a\x00\x39\x07\x01\xe3\x01\xc5\x01\xa4\x01\x5f\x01\x3b\x00\xc1\x00\xeb\x00\x39\x00\x65\x00\x92\x00\x92\x00\x92\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x2b\x03\x59\x02\x30\x31\x38\x35\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x00\xb9\x2c\x03\x5b\x02\x30\x31\x38\x36\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x00\xba\x2e\x03\x5f\x02\x30\x31\x38\x38\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x00\xbc\x24\x03\x4b\x02\x30\x31\x37\x38\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x00\xb2\x78\x00\xb5\x78\x00\x28\x03\x53\x02\x30\x31\x38\x32\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x00\xb6\x01\x82\x00\x25\x30\x31\x37\x38\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x00\xb2\x00\xb4\x23\x03\x49\x02\x30\x31\x37\x37\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x00\xb1\x22\x03\x47\x02\x30\x31\x37\x36\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x00\xb0\x00\x00\x00\x22\x30\x31\x37\x35\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x00\xaf\x20\x03\x43\x02\x30\x31\x37\x34\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x00\xae\x1d\x03\x3d\x02\x30\x31\x37\x31\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x00\xab\x1c\x03\x3b\x02\x30\x31\x37\x30\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x00\xaa"
+    assert page.len == 512 && page[0] == 10 && page[7] == 7
+    let h = check_node(page, pg(104), g, spec, mut tmp)?
+    assert h.count == 10 && h.content == 57
+}
+
+test "node admission rejects a late overlap with the packed suffix even when byte totals match" {
+    let g = geometry(512, 0)?
+    let spec = tt_table(2)
+    let page = ne_table(2, 512, 0, [(1i64, 30u64), (2, 30), (3, 30)])?
+    let scratch = layout_new()
+    // Account for three equal-size cells but point slot 2 back into slot 0.
+    // Only overlap detection, not the byte total, distinguishes this layout.
+    let first = be16(page.view_of(), 8)?
+    page.put_u16_le(12, first.swap_bytes())
+    let pass = begin_layout(page.view_of(), pg(2), g, spec, mut scratch)?
+    let leaf = LocalLeaf { rowid: 0, body: 0, total: 0 }
+    for _ in 0..2u64 { assert layout_local(page.view_of(), mut scratch, mut pass, mut leaf)? }
+    assert try { let _ = layout_local(page.view_of(), mut scratch, mut pass, mut leaf)?; false } catch { e => e is .Corrupt }
+}
+
+priv fn ref_diff_ops(page: [u8], low: u64, usable: u64, img: [u8]) -> Vec<(u32, u32, u32)> {
+    let want: Vec<(u32, u32, u32)> = []
+    let k = low
+    while k < usable {
+        if img[k - low] == page[k] { k += 1; continue }
+        let s = k
+        k += 1
+        while k < usable && img[k - low] != page[k] { k += 1 }
+        want.push((s.to_u32(), (s - low).to_u32(), (k - s).to_u32()))
+    }
+    want
+}
+
+priv fn assert_ne_diff_eq(page: [u8], low: u64, usable: u64, mut out: Encoded) {
+    out.ops.clear()
+    ne_diff(page, low, usable, mut out)
+    let want = ref_diff_ops(page, low, usable, out.bytes.view_of())
+    assert out.ops.len() == want.len()
+    for i in 0..want.len() {
+        let .Copy(d, s, n) = out.ops[i] else { assert false; break }
+        assert d == want[i].0 && s == want[i].1 && n == want[i].2
+    }
+}
+
+test "ne_diff word-skipping matches scalar scan on aligned, unaligned and tail edits" {
+    for (low, usable) in [(0u64, 512u64), (100u64, 512u64), (100u64, 509u64)] {
+        let base = std.bytes.Bytes.zeroed(512)
+        for i in 0..512u64 { base.set(i, ((i * 31 + 7) & 0xff).to_u8()) }
+        let out = encoded_new()
+        out.bytes.push_bytes(base.view_of()[low..usable])
+        assert_ne_diff_eq(base.view_of(), low, usable, mut out)
+        assert out.ops.len() == 0
+        // Single-byte mutations across first 10 bytes, mid-page and final byte.
+        for off in [low, low + 1, low + 2, low + 3, low + 4, low + 5, low + 6, low + 7, low + 8, low + 9, usable - 9, usable - 8, usable - 2, usable - 1] {
+            out.bytes.clear()
+            out.bytes.push_bytes(base.view_of()[low..usable])
+            out.bytes.set(off - low, base.byte(off) ^ 0xff)
+            assert_ne_diff_eq(base.view_of(), low, usable, mut out)
+            assert out.ops.len() == 1
+        }
+        // Multi-byte runs straddling 8-byte boundaries separated by varying equal gaps.
+        out.bytes.clear()
+        out.bytes.push_bytes(base.view_of()[low..usable])
+        for off in [low + 5, low + 6, low + 7, low + 8, low + 9, low + 18, low + 19, low + 36, usable - 3, usable - 2, usable - 1] {
+            out.bytes.set(off - low, base.byte(off) ^ 0x5a)
+        }
+        assert_ne_diff_eq(base.view_of(), low, usable, mut out)
+    }
+}
+
+test "slab_check_remove_counted honors exact 2/3 quiet boundary, corrupt chains and forged FreePlan" {
+    let g = geometry(512, 0)?
+    let child_spec = layout_tree(2, .Rowids(TableId { raw: 0 }))
+    let root_spec = layout_tree(3, .Rowids(TableId { raw: 0 }))
+    // Build a 2-cell leaf at content=200 (gap=12, gap_free=188), cell 0 at [200, 220) (len 20),
+    // freeblock A at [222, 300) (2-byte frag gap after cell 0, size 78),
+    // freeblock B at [340, 391) (size 51) -> total free = 188 + 2 + 78 + 51 = 319.
+    // cap = (512 * 2) / 3 = 341; limit = 341 - 20 - 1 = 320. So 319 is quiet, 320 is not.
+    let b = std.bytes.Bytes.zeroed(512)
+    b.set(0, PAGE_LEAF_TABLE)
+    b.put_u16_be(1, 222)
+    b.put_u16_be(3, 2)
+    b.put_u16_be(5, 200)
+    b.set(7, 2)
+    b.put_u16_be(8, 200)
+    b.put_u16_be(10, 400)
+    b.set(200, 18); b.set(201, 1)
+    b.put_u16_be(222, 340); b.put_u16_be(224, 78)
+    b.put_u16_be(340, 0); b.put_u16_be(342, 51)
+    b.set(400, 18); b.set(401, 2)
+    let n = Node { kind: .TableLeaf, first: 8, count: 2, content: 200, right: .None, free_bytes: 0 }
+    let out_free: Option<u32> = .None
+    let fp = slab_check_remove_counted(b.view_of(), pg(3), g, child_spec, n, 0, 200, 20, .None, mut out_free)?
+    assert fp is .Some
+    // Applying the plan matches node_free_space + ne_drop_slot byte for byte (absorbs 2 frags + block A, raises content to 300).
+    let ref_img = std.bytes.Bytes.new()
+    ref_img.push_bytes(b.view_of())
+    node_free_space(mut ref_img, b"", 0, 512, 200, 20)?
+    ne_drop_slot(mut ref_img, 0, 512, 8, 0)?
+    let got = std.bytes.Bytes.new()
+    got.push_bytes(b.view_of())
+    let .Some(plan) = fp else { assert false; return }
+    slab_remove(mut got, 0, 0, 512, 8, 2, 0, plan)?
+    assert std.slice.cmp<u8>(got.view_of(), ref_img.view_of()) is .Equal
+    assert be16(got.view_of(), 1)? == 340 && be16(got.view_of(), 5)? == 300 && got.byte(7) == 0
+    // Bumping tail block B from 51 to 52 pushes free to 320 == limit -> must rebalance for non-root, still quiet for root.
+    b.put_u16_be(342, 52)
+    assert slab_check_remove_counted(b.view_of(), pg(3), g, child_spec, n, 0, 200, 20, .None, mut out_free)? is .None
+    assert slab_check_remove_counted(b.view_of(), pg(3), g, root_spec, n, 0, 200, 20, .None, mut out_free)? is .Some
+    // Corrupt descending tail pointer is rejected.
+    b.put_u16_be(342, 40)
+    b.put_u16_be(340, 222)
+    assert try { let _ = slab_check_remove_counted(b.view_of(), pg(3), g, child_spec, n, 0, 200, 20, .None, mut out_free)?; false } catch { e => e is .Corrupt }
+    // Frags > 60 after absorption is rejected.
+    b.put_u16_be(340, 0)
+    b.set(7, 63)
+    assert try { let _ = slab_check_remove_counted(b.view_of(), pg(3), g, root_spec, n, 0, 200, 20, .None, mut out_free)?; false } catch { e => e is .Corrupt }
+    // Forged FreePlan fails Corrupt with zero bytes written.
+    let before = std.bytes.Bytes.new()
+    before.push_bytes(got.view_of())
+    let bad = FreePlan { link: 1, first: 510, after: 0, size: 12, frags: 0, write_frags: true }
+    assert try { slab_remove(mut got, 0, 0, 512, 8, 1, 0, bad)?; false } catch { e => e is .Corrupt }
+    assert std.slice.cmp<u8>(got.view_of(), before.view_of()) is .Equal
+}
+
+test "slab_check_edit and slab_apply Leaf payload match Raw cell_body across DirectGap, Swap and Remove" {
+    for (pid_raw, usable) in [(3u32, 512u64), (1u32, 512u64)] {
+        let g = geometry(usable, 0)?
+        let pid = pg(pid_raw)
+        let low = page_header_off(pid_raw)
+        let spec = layout_tree(pid_raw, if pid_raw == 1 { .Schema } else { .Rowids(TableId { raw: 0 }) })
+        let page = fd_leaf(pid_raw, usable)
+        let img = std.bytes.Bytes.new()
+        let cell = std.bytes.Bytes.new()
+        let payload = std.bytes.Bytes.new()
+        let check = layout_scratch()
+        let x = 0x517cc1b727220a95u64 ^ pid_raw.to_u64()
+        let hits_gap = 0u64
+        let hits_swap = 0u64
+        let hits_rem = 0u64
+        for step in 0..800u64 {
+            let n = check_node(page.view_of(), pid, g, spec, mut check)?
+            x = fd_next(x)
+            let pick = x % 10
+            let slot = if n.count == 0 { 0u32 } else { ((x >> 8) % n.count.to_u64()).to_u32() }
+            x = fd_next(x)
+            let size = if step % 19 == 0 { 1u64 } else { 1 + x % 36 }
+            payload.clear()
+            for k in 0..size { payload.push_byte((k * 13 + step).to_u8()) }
+            let rowid = if step % 17 == 0 { -(step.to_i64() + 1) } else { (step + 1).to_i64() }
+            cell_body(.TableLeaf, .Some(rowid), payload.view_of(), .None, usable, mut cell)?
+            let edit: LocalEdit = if n.count == 0 || pick < 4 { .Insert(if n.count == 0 { 0 } else { slot }) }
+                else if pick < 7 { .Remove(slot) } else { .Swap(slot) }
+            let want = fd_image(page.view_of(), low, usable, n, edit, cell.view_of(), mut img)?
+            let sc = slab_check_edit(page.view_of(), pid, g, spec, n, edit, .Leaf(rowid), payload.view_of())?
+            match sc {
+                .Noop => assert want && std.slice.cmp<u8>(page.view_of()[low..usable], img.view_of()) is .Equal,
+                .Reject => assert !want,
+                .Fallback => (),
+                .DirectGap(pos, clen) => {
+                    assert want
+                    let .Insert(s) = edit else { assert false; break }
+                    slab_insert_gap(mut page, 0, low, usable, pos, ne_width(n.kind), n.count.to_u64(), s.to_u64(), clen, .Leaf(rowid), payload.view_of())?
+                    assert std.slice.cmp<u8>(page.view_of()[low..usable], img.view_of()) is .Equal
+                    hits_gap += 1
+                }
+                .Direct(begin, same_span, fp) => {
+                    assert want
+                    if edit is .Remove(s) {
+                        slab_remove(mut page, 0, low, usable, ne_width(n.kind), n.count.to_u64(), s.to_u64(), fp)?
+                        hits_rem += 1
+                    } else {
+                        let io = SlabBytes { bytes: std.mem.replace(mut page, std.bytes.Bytes.new()), base: 0 }
+                        slab_apply(mut io, low, usable, .Local(n, edit, begin, same_span, fp, .Leaf(rowid)), payload.view_of())?
+                        let _ = std.mem.replace(mut page, move io.bytes)
+                        if edit is .Swap { hits_swap += 1 }
+                    }
+                    assert std.slice.cmp<u8>(page.view_of()[low..usable], img.view_of()) is .Equal
+                }
+            }
+        }
+        assert hits_gap > 10 && hits_swap > 20 && hits_rem > 50
+    }
+}
+
+test "page_leaf_count_fast matches page_layout on freeblock-free table leaves and rejects edge headers" {
+    let buf: Vec<u8> = Vec.filled(512, 0)
+    buf[0] = PAGE_LEAF_TABLE
+    buf[5] = 0x02; buf[6] = 0x00
+    assert page_leaf_count_fast(buf.view_of(), 512) == .Some(0)
+    buf[4] = 3; buf[5] = 0x01; buf[6] = 0xf4; buf[7] = 60
+    assert page_leaf_count_fast(buf.view_of(), 512) == .Some(3)
+    assert page_layout(buf.view_of(), 0)?.count == 3
+    // start=0 encodes MAX_PAGE_SIZE (65536): rejected on 512 B, accepted on 65536 B when count=0.
+    buf[4] = 0; buf[5] = 0; buf[6] = 0; buf[7] = 0
+    assert page_leaf_count_fast(buf.view_of(), 512) is .None
+    assert (try page_layout(buf.view_of(), 0)) is .Err(.Corrupt)
+    let big: Vec<u8> = Vec.filled(65_536, 0)
+    big[0] = PAGE_LEAF_TABLE
+    assert page_leaf_count_fast(big.view_of(), 65_536) == .Some(0)
+    assert page_layout(big.view_of(), 0)?.content == MAX_PAGE_SIZE
+    // Multi-byte cell count (258 = 0x0102) checks the high byte of count.
+    big[3] = 0x01; big[4] = 0x02; big[5] = 0x80; big[6] = 0x00
+    assert page_leaf_count_fast(big.view_of(), 65_536) == .Some(258)
+    assert page_layout(big.view_of(), 0)?.count == 258
+    // Valid non-leaf kinds defer to page_layout and keep their kind.
+    for kind in [PAGE_INTERIOR_TABLE, PAGE_LEAF_INDEX, PAGE_INTERIOR_INDEX] {
+        buf[0] = kind; buf[1] = 0; buf[2] = 0; buf[3] = 0; buf[4] = 0
+        buf[5] = 0x02; buf[6] = 0x00; buf[7] = 0
+        assert page_leaf_count_fast(buf.view_of(), 512) is .None
+        assert page_layout(buf.view_of(), 0)?.kind == kind
+    }
+    // Valid freeblocks (low byte only at 0x00f0, high byte only at 0x0100) defer to page_layout.
+    buf[0x00f3] = 4; buf[0x0103] = 4
+    let valid_freeblocks: [(u8, u8); 2] = [(0x00, 0xf0), (0x01, 0x00)]
+    for (freeblock_hi, freeblock_lo) in valid_freeblocks {
+        buf[0] = PAGE_LEAF_TABLE; buf[1] = freeblock_hi; buf[2] = freeblock_lo; buf[3] = 0; buf[4] = 1
+        buf[5] = 0x00; buf[6] = 0xf0; buf[7] = 0
+        assert page_leaf_count_fast(buf.view_of(), 512) is .None
+        let h = page_layout(buf.view_of(), 0)?
+        assert h.kind == PAGE_LEAF_TABLE && h.count == 1
+    }
+    // Corrupt headers: freeblock below content, frags > MAX_FRAG_BYTES,
+    // pointer/content overlap, insufficient 4-byte-per-cell space, and short usable_len.
+    let corrupt: [(u8, u8, u8, u8, u8, u8, u64); 6] = [
+        (0, 1, 1, 0x01, 0xf0, 0, 512),
+        (1, 0, 1, 0x01, 0xf0, 0, 512),
+        (0, 0, 1, 0x01, 0xf0, 61, 512),
+        (0, 0, 4, 0x00, 0x0f, 0, 512),
+        (0, 0, 3, 0x01, 0xf5, 0, 512),
+        (0, 0, 0, 0x00, 0x08, 0, 7),
+    ]
+    for (freeblock_hi, freeblock_lo, count, start_hi, start_lo, frags, usable_len) in corrupt {
+        buf[0] = PAGE_LEAF_TABLE; buf[1] = freeblock_hi; buf[2] = freeblock_lo; buf[3] = 0; buf[4] = count
+        buf[5] = start_hi; buf[6] = start_lo; buf[7] = frags
+        assert page_leaf_count_fast(buf.view_of(), usable_len) is .None
+        assert (try page_layout(buf.view_of()[0..usable_len], 0)) is .Err(.Corrupt)
+    }
+    buf[0] = PAGE_LEAF_TABLE; buf[1] = 0; buf[2] = 0; buf[4] = 0; buf[5] = 0x02; buf[6] = 0; buf[7] = 0
+    assert page_leaf_count_fast(buf.view_of(), 1024) is .None
+    // page_interior_child reads cell-0 and right-most child, and rejects bad offsets/indices.
+    buf[0] = PAGE_INTERIOR_TABLE; buf[4] = 1; buf[5] = 0x01; buf[6] = 0xf0
+    buf[11] = 9; buf[12] = 0x01; buf[13] = 0xf0; buf[0x01f3] = 7
+    let ih = page_layout(buf.view_of(), 0)?
+    assert page_interior_child(ih, buf.view_of(), 0, 0) == .Some(7)
+    assert page_interior_child(ih, buf.view_of(), 0, 1) == .Some(9)
+    assert page_interior_child(ih, buf.view_of(), 0, 2) is .None
+    buf[12] = 0x01; buf[13] = 0xef
+    assert page_interior_child(ih, buf.view_of(), 0, 0) is .None
+    buf[12] = 0x01; buf[13] = 0xfd
+    assert page_interior_child(ih, buf.view_of(), 0, 0) is .None
+}

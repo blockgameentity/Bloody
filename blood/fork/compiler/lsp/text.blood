@@ -1,0 +1,712 @@
+/// Line indexing, UTF-16/UTF-8 position conversion, `file://` URI mapping, and open documents.
+namespace blood.lsp;
+
+priv const LSP_SLASH: u8 = 47
+priv const LSP_BACKSLASH: u8 = 92
+priv const LSP_NUL: u8 = 0
+
+/// Negotiated column unit for LSP `Position.character`.
+@derive(std.Eq, std.Show, Copy)
+pub enum PositionEncoding {
+    Utf16,
+    Utf8,
+}
+
+/// Wire string for `enc` (`"utf-16"` or `"utf-8"`).
+pub fn PositionEncoding.as_str(enc: PositionEncoding) -> str {
+    match enc {
+        PositionEncoding.Utf16 => ENCODING_UTF16,
+        PositionEncoding.Utf8 => ENCODING_UTF8,
+    }
+}
+
+/// Picks the first encoding in `client_encodings` supported by `blood lsp`, defaulting to UTF-16.
+pub fn negotiate_encoding(client_encodings: Vec<str>) -> PositionEncoding {
+    for enc in client_encodings {
+        if enc == ENCODING_UTF8 {
+            return PositionEncoding.Utf8
+        }
+        if enc == ENCODING_UTF16 {
+            return PositionEncoding.Utf16
+        }
+    }
+    PositionEncoding.Utf16
+}
+
+fn clamp_u32(v: u64) -> u32 {
+    let cap: u64 = std.u32.MAX.to_u64()
+    if v > cap { cap.to_u32() } else { v.to_u32() }
+}
+
+/// Byte offsets of every line start in a UTF-8 document (`\r\n`, `\n`, and lone `\r`).
+pub struct LineIndex {
+    line_starts: Vec<u64>,
+    text_len: u64,
+}
+
+/// Builds a `LineIndex` for `text`. Always contains at least line 0 at byte 0.
+pub fn LineIndex.build(text: str) -> LineIndex {
+    let n: u64 = text.len()
+    let starts: Vec<u64> = [0u64]
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b == LSP_LF {
+            starts.push(i + 1u64)
+            i += 1u64
+        } else if b == LSP_CR {
+            if i + 1 < n && text.byte(i + 1) == LSP_LF {
+                starts.push(i + 2u64)
+                i += 2u64
+            } else {
+                starts.push(i + 1u64)
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    LineIndex { line_starts: starts, text_len: n }
+}
+
+/// Total number of lines in `idx` (at least 1).
+pub fn LineIndex.line_count(idx: LineIndex) -> u64 {
+    idx.line_starts.len()
+}
+
+/// Starting byte offset of 0-based `line`, clamped to `text_len` when out of range.
+pub fn LineIndex.line_start(idx: LineIndex, line: u64) -> u64 {
+    if line >= idx.line_starts.len() { idx.text_len } else { idx.line_starts[line] }
+}
+
+/// Exclusive ending byte offset of 0-based `line`, excluding its trailing `\r\n`, `\n`, or `\r`.
+pub fn LineIndex.line_end(idx: LineIndex, text: str, line: u64) -> u64 {
+    let n: u64 = text.len()
+    let count: u64 = idx.line_starts.len()
+    if line >= count {
+        return n
+    }
+    let start: u64 = idx.line_starts[line]
+    let raw_end: u64 = if line + 1u64 < count { idx.line_starts[line + 1u64] } else { n }
+    let end: u64 = if raw_end > n { n } else { raw_end }
+    if end > start && text.byte(end - 1) == LSP_LF {
+        end -= 1u64
+        if end > start && text.byte(end - 1) == LSP_CR {
+            end -= 1u64
+        }
+    } else if end > start && text.byte(end - 1) == LSP_CR {
+        end -= 1u64
+    }
+    end
+}
+
+/// Converts a UTF-8 byte offset in `text` to an LSP `Position` using `enc`.
+///
+/// Offsets past EOF clamp to EOF; offsets between `\r` and `\n` clamp to line end; offsets inside
+/// a multi-byte UTF-8 scalar floor to that scalar's starting byte.
+pub fn LineIndex.offset_to_position(idx: LineIndex, text: str, byte_offset: u64, enc: PositionEncoding) -> Position {
+    let n: u64 = text.len()
+    let off: u64 = if byte_offset > n { n } else { byte_offset }
+    let count: u64 = idx.line_starts.len()
+    if count == 0u64 {
+        return Position { line: 0u32, character: 0u32 }
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo + 1u64 < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if idx.line_starts[mid] <= off {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let start: u64 = idx.line_starts[lo]
+    let end: u64 = idx.line_end(text, lo)
+    let limit: u64 = if off > end { end } else { off }
+    let col: u64 = match enc {
+        PositionEncoding.Utf8 => {
+            let floored: u64 = text.floor_char_boundary(limit)
+            if floored < start { 0u64 } else { floored - start }
+        },
+        PositionEncoding.Utf16 => {
+            let p: u64 = start
+            let units: u64 = 0u64
+            while p < limit {
+                let step: u64 = std.text.scalar_len(text.byte(p))
+                if p + step > limit {
+                    break
+                }
+                units += if step == 4u64 { 2u64 } else { 1u64 }
+                p += step
+            }
+            units
+        },
+    }
+    Position { line: clamp_u32(lo), character: clamp_u32(col) }
+}
+
+/// Converts an LSP `Position` in `text` to a UTF-8 byte offset using `enc`.
+///
+/// Out-of-range lines clamp to EOF, out-of-range columns clamp to line end, and positions landing
+/// inside a UTF-16 surrogate pair or multi-byte scalar floor to the scalar boundary.
+pub fn LineIndex.position_to_offset(idx: LineIndex, text: str, pos: Position, enc: PositionEncoding) -> u64 {
+    let n: u64 = text.len()
+    let line: u64 = pos.line.to_u64()
+    if line >= idx.line_starts.len() {
+        return n
+    }
+    let start: u64 = idx.line_starts[line]
+    if start >= n {
+        return n
+    }
+    let end: u64 = idx.line_end(text, line)
+    let want: u64 = pos.character.to_u64()
+    match enc {
+        PositionEncoding.Utf8 => {
+            let raw: u64 = if want >= end - start { end } else { start + want }
+            text.floor_char_boundary(raw)
+        },
+        PositionEncoding.Utf16 => {
+            let p: u64 = start
+            let units: u64 = 0u64
+            while p < end {
+                let step: u64 = std.text.scalar_len(text.byte(p))
+                let width: u64 = if step == 4u64 { 2u64 } else { 1u64 }
+                if p + step > end || units + width > want {
+                    break
+                }
+                units += width
+                p += step
+            }
+            p
+        },
+    }
+}
+
+/// Converts a half-open byte span `[lo, hi)` to an LSP `Range` using `enc`.
+pub fn LineIndex.span_to_range(idx: LineIndex, text: str, lo: u64, hi: u64, enc: PositionEncoding) -> Range {
+    let end_off: u64 = if hi < lo { lo } else { hi }
+    Range {
+        start: idx.offset_to_position(text, lo, enc),
+        end: idx.offset_to_position(text, end_off, enc),
+    }
+}
+
+/// Why a `file://` URI could not be converted to or from a filesystem path.
+@derive(std.Eq, std.Show)
+pub struct UriError {
+    message: str,
+}
+
+fn uri_err(message: str) -> UriError {
+    UriError { message: message.clone() }
+}
+
+fn has_nul_byte(s: str) -> bool {
+    let n: u64 = s.len()
+    std.bytes.find_byte(s, 0u64, n, LSP_NUL) < n
+}
+
+fn replace_backslashes(move s: str) -> str {
+    let n: u64 = s.len()
+    if std.bytes.find_byte(s, 0u64, n, LSP_BACKSLASH) == n {
+        return s
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        out.push_byte(if b == LSP_BACKSLASH { LSP_SLASH } else { b })
+    }
+    out.to_str() ?? s
+}
+
+/// Converts a `file://` URI to a normalized filesystem path under `flavor`.
+pub fn uri_to_path_in(uri: str, flavor: std.path.PathFlavor) -> str fails { UriError } {
+    let parsed: std.url.View = try {
+        std.url.parse_view(uri)?
+    } catch {
+        std.Malformed { .. } => fail uri_err("malformed URI"),
+    }
+    if !std.text.eq_ignore_ascii_case(parsed.scheme, "file") {
+        fail uri_err("expected file:// URI scheme")
+    }
+    if uri.len() < 7u64 || uri.byte(5u64) != LSP_SLASH || uri.byte(6u64) != LSP_SLASH {
+        fail uri_err("file:// URI must include '//' authority prefix")
+    }
+    if parsed.userinfo != "" {
+        fail uri_err("file:// URI must not contain userinfo")
+    }
+    if parsed.port is .Some(_) {
+        fail uri_err("file:// URI must not contain a port")
+    }
+    if parsed.query is .Some(_) || parsed.fragment is .Some(_) {
+        fail uri_err("file:// URI must not contain query or fragment")
+    }
+    let decoded: str = ""
+    let _ = try {
+        std.url.decode_segment(parsed.path, mut decoded)?
+    } catch {
+        std.Malformed { .. } => fail uri_err("invalid percent-encoding in file:// URI"),
+    }
+    if has_nul_byte(decoded) {
+        fail uri_err("file:// URI path contains NUL byte")
+    }
+    let is_local: bool = parsed.host == "" || std.text.eq_ignore_ascii_case(parsed.host, "localhost")
+    match flavor {
+        std.path.PathFlavor.Posix => {
+            if !is_local {
+                fail uri_err("POSIX file:// URI cannot specify a remote host")
+            }
+            if !decoded.starts_with("/") {
+                fail uri_err("POSIX file:// URI path must be absolute")
+            }
+            std.path.normalize_in(std.path.PathFlavor.Posix, decoded)
+        },
+        std.path.PathFlavor.Windows => {
+            if !is_local {
+                let unc: str = "//${std.text.lower(parsed.host)}${decoded}"
+                return std.path.normalize_in(std.path.PathFlavor.Windows, unc)
+            }
+            if decoded.len() >= 3u64
+                && decoded.byte(0u64) == LSP_SLASH
+                && std.text.is_ascii_alpha(decoded.byte(1u64))
+                && decoded.byte(2) == LSP_COLON
+            {
+                if decoded.len() > 3u64 && decoded.byte(3u64) != LSP_SLASH {
+                    fail uri_err("Windows file:// URI path must not be drive-relative")
+                }
+                let drive_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(decoded.len())
+                drive_buf.push_byte(std.text.ascii_upper(decoded.byte(1u64)))
+                drive_buf.push_str_range(decoded, 2u64, decoded.len() - 2u64)
+                if decoded.len() == 3u64 {
+                    drive_buf.push_byte(LSP_SLASH)
+                }
+                let drive_path: str = try {
+                    drive_buf.to_str()?
+                } catch {
+                    std.Malformed { .. } => fail uri_err("invalid UTF-8 in Windows file:// URI"),
+                }
+                return std.path.normalize_in(std.path.PathFlavor.Windows, drive_path)
+            }
+            std.path.normalize_in(std.path.PathFlavor.Windows, decoded)
+        },
+    }
+}
+
+/// Converts a `file://` URI to a normalized path using the host platform's path flavor.
+pub fn uri_to_path(uri: str) -> str fails { UriError } {
+    uri_to_path_in(uri, std.path.host_flavor())?
+}
+
+priv fn abs_to_rel_in(abs: str, norm_root: str, flavor: std.path.PathFlavor) -> Option<str> {
+    let rel: str = std.path.relative_in(flavor, norm_root, abs)
+    if std.path.is_abs_in(flavor, rel) {
+        return .None
+    }
+    let slashed = if flavor is .Windows { replace_backslashes(move rel) } else { move rel }
+    if slashed == ".." || slashed.starts_with("../") {
+        return .None
+    }
+    Option.Some(slashed)
+}
+
+/// Resolves `uri` to a forward-slash checkout-relative path inside `root`, or `None` if outside.
+pub fn uri_to_rel_path_in(uri: str, root: str, flavor: std.path.PathFlavor) -> Option<str> fails { UriError } {
+    let abs: str = uri_to_path_in(uri, flavor)?
+    let norm_root: str = std.path.normalize_in(flavor, root)
+    abs_to_rel_in(abs, norm_root, flavor)
+}
+
+/// Resolves `uri` to a forward-slash checkout-relative path inside `root` using the host flavor.
+pub fn uri_to_rel_path(uri: str, root: str) -> Option<str> fails { UriError } {
+    uri_to_rel_path_in(uri, root, std.path.host_flavor())?
+}
+
+/// Converts an absolute filesystem path under `flavor` to a percent-encoded `file://` URI.
+pub fn path_to_uri_in(path: str, flavor: std.path.PathFlavor) -> str fails { UriError } {
+    if has_nul_byte(path) {
+        fail uri_err("path contains NUL byte")
+    }
+    let norm: str = std.path.normalize_in(flavor, path)
+    match flavor {
+        std.path.PathFlavor.Posix => {
+            if !norm.starts_with("/") {
+                fail uri_err("POSIX path must be absolute")
+            }
+            let out: str = "file://"
+            std.enc.push_percent(mut out, norm, std.enc.PercentSet.Path)
+            out
+        },
+        std.path.PathFlavor.Windows => {
+            let slashed: str = replace_backslashes(move norm)
+            if slashed.starts_with("//") {
+                let out: str = "file:"
+                std.enc.push_percent(mut out, slashed, std.enc.PercentSet.Path)
+                return out
+            }
+            if slashed.len() >= 3u64
+                && std.text.is_ascii_alpha(slashed.byte(0u64))
+                && slashed.byte(1) == LSP_COLON
+                && slashed.byte(2u64) == LSP_SLASH
+            {
+                let out: str = "file:///"
+                let drive: u8 = std.text.ascii_upper(slashed.byte(0u64))
+                if drive < 128u8 {
+                    out.push_byte(drive)
+                }
+                std.enc.push_percent(mut out, slashed[1u64..slashed.len()], std.enc.PercentSet.Path)
+                return out
+            }
+            fail uri_err("Windows path must be drive-absolute or UNC")
+        },
+    }
+}
+
+/// Converts an absolute path to a `file://` URI using the host platform's path flavor.
+pub fn path_to_uri(path: str) -> str fails { UriError } {
+    path_to_uri_in(path, std.path.host_flavor())?
+}
+
+/// One in-memory text document synchronized from the editor.
+pub struct OpenDoc {
+    uri: str,
+    language_id: str,
+    version: i64,
+    text: str,
+    index: LineIndex,
+}
+
+/// Map of currently open editor documents keyed by URI.
+pub struct OpenDocs {
+    docs: Map<str, OpenDoc>,
+}
+
+/// Creates an empty open-document store.
+pub fn OpenDocs.new() -> OpenDocs {
+    OpenDocs { docs: Map.new<str, OpenDoc>() }
+}
+
+/// Inserts or replaces an open document and builds its `LineIndex`.
+pub fn OpenDocs.open(mut store: OpenDocs, move uri: str, move language_id: str, version: i64, move text: str) {
+    let key: str = uri.clone()
+    let index: LineIndex = LineIndex.build(text)
+    store.docs.insert(key, OpenDoc { uri, language_id, version, text, index })
+}
+
+priv fn empty_line_index() -> LineIndex {
+    LineIndex { line_starts: [], text_len: 0u64 }
+}
+
+priv fn apply_ranged_change(text: str, index: LineIndex, r: Range, replacement: str, enc: PositionEncoding) -> str fails { std.Malformed } {
+    let lo: u64 = index.position_to_offset(text, r.start, enc)
+    let hi: u64 = index.position_to_offset(text, r.end, enc)
+    let end_off: u64 = if hi < lo { lo } else { hi }
+    let tail_len: u64 = text.len() - end_off
+    let next_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(lo + replacement.len() + tail_len)
+    next_buf.push_str_range(text, 0u64, lo)
+    next_buf.push_str(replacement)
+    next_buf.push_str_range(text, end_off, tail_len)
+    next_buf.to_str()?
+}
+
+/// Applies `didChange` content changes (full or ranged) to an already-open document.
+///
+/// Returns `false` when the document is not currently open.
+pub fn OpenDocs.apply_changes(mut store: OpenDocs, move params: DidChangeTextDocumentParams, enc: PositionEncoding) -> bool {
+    let DidChangeTextDocumentParams { text_document, content_changes } = move params
+    let idx: u64 = match store.docs.index_of_str_opt(text_document.uri) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let version: i64 = text_document.version
+    // Stage updates locally so a `Malformed` failure mid-batch leaves `store.docs[idx]` untouched.
+    // Defer `LineIndex.build` until a subsequent ranged change or final commit needs it.
+    let staged_text: str = ""
+    let has_staged: bool = false
+    for change in move content_changes {
+        let TextDocumentContentChangeEvent { range, text } = move change
+        let next_text: str = match range {
+            .None => move text,
+            .Some(r) => try {
+                if has_staged {
+                    let staged_index: LineIndex = LineIndex.build(staged_text)
+                    apply_ranged_change(staged_text, staged_index, r, text, enc)?
+                } else {
+                    let doc = store.docs.values_view()[idx]
+                    apply_ranged_change(doc.text, doc.index, r, text, enc)?
+                }
+            } catch {
+                std.Malformed { .. } => return false,
+            },
+        }
+        staged_text = move next_text
+        has_staged = true
+    }
+    let staged_index: LineIndex = if has_staged { LineIndex.build(staged_text) } else { empty_line_index() }
+    store.docs.with_value_mut(idx, |mut doc| {
+        doc.version = version
+        if has_staged {
+            doc.text = std.mem.replace(mut staged_text, "")
+            doc.index = std.mem.replace(mut staged_index, empty_line_index())
+        }
+    })
+    true
+}
+
+/// Removes `uri` from the open-document store. Returns `true` if it was present.
+pub fn OpenDocs.close(mut store: OpenDocs, uri: str) -> bool {
+    store.docs.remove(uri) is .Some(_)
+}
+
+/// Returns a cloned snapshot of `uri` if currently open.
+pub fn OpenDocs.get_cloned(store: OpenDocs, uri: str) -> Option<OpenDoc> {
+    store.docs.get_cloned_str(uri)
+}
+
+/// Returns a cloned copy of `uri`'s current text if open.
+pub fn OpenDocs.get_text_cloned(store: OpenDocs, uri: str) -> Option<str> {
+    match store.docs.get_view_str(uri) {
+        .Some(doc) => Option.Some(doc.text.clone()),
+        .None => Option.None,
+    }
+}
+
+/// Returns the current version of `uri` if open.
+pub fn OpenDocs.version(store: OpenDocs, uri: str) -> Option<i64> {
+    match store.docs.get_view_str(uri) {
+        .Some(doc) => Option.Some(doc.version),
+        .None => Option.None,
+    }
+}
+
+/// Returns the currently open document URIs sorted lexicographically.
+pub fn OpenDocs.uris(store: OpenDocs) -> Vec<str> {
+    let out: Vec<str> = store.docs.keys()
+    if out.len() > 1u64 {
+        out.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+    }
+    out
+}
+
+/// Maps a UTF-8 byte offset `new_offset` in `new_text` back to the matching byte offset in
+/// `old_text` using their longest common byte prefix and suffix, floored to a UTF-8 boundary.
+///
+/// When a nonempty suffix starts right at `pref` (after a pure deletion), that boundary prefers
+/// the suffix so the first surviving byte does not map back onto deleted text.
+pub fn map_offset_to_old(old_text: str, new_text: str, new_offset: u64) -> u64 {
+    let pref = std.bytes.common_prefix_len(old_text, new_text)
+    let suff = common_suffix_len(old_text, new_text, pref)
+    map_offset_with_affixes(old_text, new_text.len(), pref, suff, new_offset)
+}
+
+/// Maps `new_offset` from a buffer of length `new_len` into `old_text` using precomputed
+/// non-overlapping common byte prefix and suffix lengths, floored to a UTF-8 boundary.
+priv fn map_offset_with_affixes(
+    old_text: str,
+    new_len: u64,
+    pref: u64,
+    suff: u64,
+    new_offset: u64,
+) -> u64 {
+    let old_len = old_text.len()
+    let off = if new_offset > new_len { new_len } else { new_offset }
+    let suff_start = new_len - suff
+    let raw = if off < pref {
+        off
+    } else if off >= suff_start && (suff > 0 || off > pref) {
+        old_len - (new_len - off)
+    } else {
+        pref
+    }
+    old_text.floor_char_boundary(raw)
+}
+
+/// Returns the longest common byte suffix length of `old_text` and `new_text` that does not
+/// overlap the first `prefix_len` bytes of either string.
+priv fn common_suffix_len(old_text: str, new_text: str, prefix_len: u64) -> u64 {
+    let old_len = old_text.len()
+    let new_len = new_text.len()
+    let rem_old = old_len - prefix_len
+    let rem_new = new_len - prefix_len
+    let max_suff = if rem_old < rem_new { rem_old } else { rem_new }
+    let suff = 0u64
+    while suff < max_suff && old_text.byte(old_len - 1 - suff) == new_text.byte(new_len - 1 - suff) {
+        suff += 1
+    }
+    suff
+}
+
+/// Returns UTF-8-aligned, non-overlapping common prefix and suffix byte lengths of `old_text` and
+/// `new_text`. Floors the prefix before scanning the suffix and trims the suffix start to a scalar
+/// boundary so multi-byte scalars sharing leading or trailing bytes neither mask a surviving suffix
+/// scalar nor leak as unchanged.
+priv fn utf8_common_affixes(old_text: str, new_text: str) -> (u64, u64) {
+    let new_len = new_text.len()
+    let pref = old_text.floor_char_boundary(std.bytes.common_prefix_len(old_text, new_text))
+    let suff = common_suffix_len(old_text, new_text, pref)
+    // Both texts share the byte at `len - suff`, so one UTF-8 boundary check covers both.
+    while suff > 0 && !new_text.is_char_boundary(new_len - suff) {
+        suff -= 1
+    }
+    (pref, suff)
+}
+
+/// Maps `new_offset` in `new_text` back to `old_text` only when it falls in the unchanged prefix
+/// or suffix, returning `.None` inside a non-empty edited span (including EOF after a trailing
+/// edit so appended text does not boundary-touch the previous final definition).
+///
+/// The prefix is floored to a UTF-8 scalar boundary before scanning the suffix, and the suffix
+/// start is trimmed to a UTF-8 scalar boundary, so multi-byte scalars sharing leading or trailing
+/// bytes neither mask a surviving suffix scalar nor leak as unchanged.
+pub fn map_unchanged_offset_to_old(old_text: str, new_text: str, new_offset: u64) -> Option<u64> {
+    let old_len = old_text.len()
+    let new_len = new_text.len()
+    let off = if new_offset > new_len { new_len } else { new_offset }
+    let (pref, suff) = utf8_common_affixes(old_text, new_text)
+    let suff_start = new_len - suff
+    if off < pref {
+        return .Some(old_text.floor_char_boundary(off))
+    }
+    if off >= suff_start && (suff > 0 || pref == suff_start) {
+        let raw = if suff > 0 { old_len - (new_len - off) } else { pref }
+        return .Some(old_text.floor_char_boundary(raw))
+    }
+    .None
+}
+
+priv fn is_line_start(text: str, off: u64) -> bool {
+    off == 0u64 || text.byte(off - 1u64) == 10u8
+}
+
+/// Computes UTF-8-aligned, non-overlapping common prefix and suffix byte lengths between
+/// `snap_text` and `live_text`. When an ambiguous edit hunk starts mid-line and can slide back so
+/// the prefix end and both suffix starts sit at line starts (for example inserting
+/// `pub fn broken(` before `pub fn foo`), shifts the shared line prefix into the suffix so
+/// following declarations stay intact without sliding across same-line repeats.
+priv fn live_diff_affixes(snap_text: str, live_text: str) -> (u64, u64) {
+    let snap_len = snap_text.len()
+    let live_len = live_text.len()
+    let (pref, suff) = utf8_common_affixes(snap_text, live_text)
+    let slide: u64 = 0u64
+    while slide < pref && !is_line_start(snap_text, pref - slide) {
+        if snap_text.byte(snap_len - suff - slide - 1u64)
+            != live_text.byte(live_len - suff - slide - 1u64)
+        {
+            break
+        }
+        slide += 1u64
+    }
+    if slide > 0u64
+        && is_line_start(snap_text, pref - slide)
+        && is_line_start(snap_text, snap_len - suff - slide)
+        && is_line_start(live_text, live_len - suff - slide)
+    {
+        pref -= slide
+        suff += slide
+    }
+    (pref, suff)
+}
+
+priv fn map_span_with_affixes(
+    snap_len: u64,
+    live_text: str,
+    pref: u64,
+    suff: u64,
+    span: ByteSpan,
+) -> ByteSpan {
+    let lo = if span.lo > snap_len { snap_len } else { span.lo }
+    let hi = if span.hi > snap_len { snap_len } else { span.hi }
+    if hi <= pref {
+        return ByteSpan.new(live_text.floor_char_boundary(lo), live_text.floor_char_boundary(hi))
+    }
+    let new_lo = map_offset_with_affixes(live_text, snap_len, pref, suff, lo)
+    let new_hi = map_offset_with_affixes(live_text, snap_len, pref, suff, hi)
+    ByteSpan.new(new_lo, new_hi)
+}
+
+priv fn span_unchanged(span: ByteSpan, snap_len: u64, pref: u64, suff: u64) -> bool {
+    let lo = if span.lo > snap_len { snap_len } else { span.lo }
+    let hi = if span.hi > snap_len { snap_len } else { span.hi }
+    hi <= pref || (suff > 0u64 && lo >= snap_len - suff)
+}
+
+/// Precomputed single-hunk diff between a snapshot buffer and a live buffer, so callers mapping
+/// many spans in one file (such as `workspace/symbol`) compute common affixes once.
+@derive(Copy)
+pub struct LiveSpanMap {
+    priv snap_len: u64,
+    priv pref: u64,
+    priv suff: u64,
+    priv unchanged: bool,
+}
+
+/// Computes a reusable `LiveSpanMap` from `snap_text` to `live_text`.
+pub fn LiveSpanMap.new(snap_text: str, live_text: str) -> LiveSpanMap {
+    if snap_text == live_text {
+        return LiveSpanMap { snap_len: snap_text.len(), pref: 0, suff: 0, unchanged: true }
+    }
+    let (pref, suff) = live_diff_affixes(snap_text, live_text)
+    LiveSpanMap { snap_len: snap_text.len(), pref, suff, unchanged: false }
+}
+
+/// Whether the snapshot and live buffers were byte-identical.
+pub fn LiveSpanMap.is_unchanged(m: LiveSpanMap) -> bool { m.unchanged }
+
+/// Maps `span` from the snapshot buffer into `live_text` when it lies wholly inside the unchanged
+/// prefix or suffix, returning `.None` when edits touch or bracket `span`.
+pub fn LiveSpanMap.map_unchanged(
+    m: LiveSpanMap,
+    live_text: str,
+    span: ByteSpan,
+) -> Option<ByteSpan> {
+    if m.unchanged { return .Some(span) }
+    if !span_unchanged(span, m.snap_len, m.pref, m.suff) { return .None }
+    .Some(map_span_with_affixes(m.snap_len, live_text, m.pref, m.suff, span))
+}
+
+/// Maps a half-open `ByteSpan` recorded in `snap_text` forward into `live_text` using their
+/// UTF-8-aligned longest common prefix and suffix (preserving unchanged prefix spans and shifting
+/// unchanged suffix spans by the edit delta, aligned to line starts when ambiguous).
+pub fn map_span_to_live(snap_text: str, live_text: str, span: ByteSpan) -> ByteSpan {
+    let (pref, suff) = live_diff_affixes(snap_text, live_text)
+    map_span_with_affixes(snap_text.len(), live_text, pref, suff, span)
+}
+
+/// Maps last-good snapshot `SymbolDraft` rows forward into `live_text` in one pass over the
+/// buffers, dropping symbols whose full span lies wholly inside the edited region or whose
+/// `selection_span` is no longer wholly inside the unchanged prefix or suffix (so deleted or
+/// replaced declarations sharing a leading keyword or trailing `}` do not linger as ghosts).
+pub fn map_symbol_drafts_to_live(
+    snap_text: str,
+    live_text: str,
+    move drafts: Vec<SymbolDraft>,
+) -> Vec<SymbolDraft> {
+    if drafts.len() == 0u64 { return drafts }
+    let snap_len = snap_text.len()
+    let (pref, suff) = live_diff_affixes(snap_text, live_text)
+    let snap_edit_hi = snap_len - suff
+    let out: Vec<SymbolDraft> = Vec.with_capacity(drafts.len())
+    for d in move drafts {
+        let lo = if d.span.lo > snap_len { snap_len } else { d.span.lo }
+        let hi = if d.span.hi > snap_len { snap_len } else { d.span.hi }
+        let full_deleted = !span_unchanged(d.span, snap_len, pref, suff)
+            && lo >= pref
+            && hi <= snap_edit_hi
+        if full_deleted || !span_unchanged(d.selection_span, snap_len, pref, suff) {
+            continue
+        }
+        let span = map_span_with_affixes(snap_len, live_text, pref, suff, d.span)
+        let sel = map_span_with_affixes(snap_len, live_text, pref, suff, d.selection_span)
+        out.push(SymbolDraft {
+            id: d.id,
+            parent_id: d.parent_id,
+            name: d.name,
+            detail: d.detail,
+            kind: d.kind,
+            span,
+            selection_span: sel,
+        })
+    }
+    out
+}

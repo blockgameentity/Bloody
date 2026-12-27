@@ -1,0 +1,551 @@
+/// Compiler identity resolution, CPU/target/LTO/PGO flag policy, build-knob validation,
+/// and content-addressed PGO profile snapshots for `cc.blood`.
+namespace blood.emit;
+
+/// Whether `cc` carries every profile flag added by `emit_cc_profile_identity`
+/// (`EMIT_CC_PROFILE_FLAGS`).
+priv fn cc_is_profile(cc: CcIdentity) -> bool {
+    for f in EMIT_CC_PROFILE_FLAGS {
+        if !cc.flags.contains(f) { return false }
+    }
+    true
+}
+
+/// `cc` with `EMIT_CC_PROFILE_FLAGS` folded into `CcIdentity.flags`, so the object key and the
+/// argv `emit_cc_argv` builds for it are one bijection: a profile object can never be read as a
+/// clean one, and no flag reaches clang outside `CcIdentity.flags`. Only clang writes remarks, so
+/// the identity names clang (`emit_cc_digest_clang` probes the one it takes).
+priv fn emit_cc_profile_identity(cc: CcIdentity) -> CcIdentity {
+    let flags = cc.flags.clone()
+    for f in EMIT_CC_PROFILE_FLAGS {
+        if !flags.contains(f) { flags.push(f.clone()) }
+    }
+    CcIdentity { version: cc.version.clone(), target: cc.target.clone(), flags, backend: CcBackend.Clang, trust: cc.trust }
+}
+
+/// Optional target CPU flag for builds: honors `cpu_override` (`BLOOD_CPU`: `"generic"`/
+/// `"none"` omits, a leading `"-"` passes verbatim, else `-march=` on x86_64, `-mcpu=` on
+/// arm64, or `-m<feature>` on WebAssembly), otherwise `-march=x86-64-v3` on every x86-64
+/// target (Linux, Windows and macOS, the one AVX2 baseline the three share),
+/// `-march=armv8.2-a+dotprod+lse` on Linux arm64 (dot-product and LSE atomics are the one
+/// post-8.0 step the distribution kernels already assume, and `std.simd`'s dot products lower
+/// to `udot`/`sdot` there), `-march=armv8-a+lse+crypto` on Windows 11 arm64,
+/// `-mcpu=apple-m1` on macOS arm64, and `-msimd128` on wasm32, where 128-bit vectors are one
+/// target feature and nothing is baseline before it.
+priv fn emit_cc_cpu_flag_for(target: str, cpu_override: str) -> Option<str> {
+    let ov = std.text.trim(cpu_override)
+    let t = std.text.trim(target)
+    let pt_opt = cc_parsed_target(t)
+    let is_x86_64 = t.starts_with("x86_64") || (pt_opt is Option.Some { value: pt } && pt.arch() is compiler.TargetArch.X86_64)
+    let is_arm64 = t.starts_with("aarch64") || t.starts_with("arm64") || (pt_opt is Option.Some { value: pt } && pt.arch() is compiler.TargetArch.Aarch64)
+    let is_wasm = cc_target_is_wasm(t)
+    if ov != "" {
+        if ov == "generic" || ov == "none" { return Option<str>.None }
+        if ov.starts_with("-") { return Option<str>.Some { value: ov } }
+        if is_x86_64 { return Option<str>.Some { value: "-march=$ov" } }
+        if is_arm64 { return Option<str>.Some { value: "-mcpu=$ov" } }
+        if is_wasm { return Option<str>.Some { value: "-m$ov" } }
+        return Option<str>.None
+    }
+    if is_wasm { return Option<str>.Some { value: "-msimd128" } }
+    if is_x86_64 && (std.text.contains(t, "linux") || std.text.contains(t, "windows") || std.text.contains(t, "apple")) { return Option<str>.Some { value: "-march=x86-64-v3" } }
+    if is_arm64 {
+        // Select the Linux arm64 baseline by parsed OS so Android triples stay on ARMv8.0-A
+        // (matching `arm64-v8a` and avoiding unconditional dotprod/LSE codegen).
+        if cc_parsed_target(t) is Option.Some { value: pt } {
+            if pt.os() is compiler.TargetOsKind.Linux { return Option<str>.Some { value: "-march=armv8.2-a+dotprod+lse" } }
+            if pt.os() is compiler.TargetOsKind.Android { return Option<str>.None }
+        } else if std.text.contains(t, "linux") && !std.text.contains(t, "android") {
+            return Option<str>.Some { value: "-march=armv8.2-a+dotprod+lse" }
+        }
+    }
+    if is_arm64 && std.text.contains(t, "windows") { return Option<str>.Some { value: "-march=armv8-a+lse+crypto" } }
+    if is_arm64 {
+        if cc_parsed_target(t) is Option.Some { value: pt } && blood.drive_core.link_apple_os(pt) is Option.Some { value: os } {
+            // A device app may run on any arm64 device of its platform: keep the toolchain's
+            // generic device baseline. macOS, Mac Catalyst and every simulator slice run on an
+            // Apple Silicon Mac, so the host CPU is their floor.
+            if compiler.apple_os_runs_on_mac(os) { return Option<str>.Some { value: "-mcpu=apple-m1" } }
+            return Option<str>.None
+        }
+    }
+    if is_arm64 && std.text.contains(t, "apple") { return Option<str>.Some { value: "-mcpu=apple-m1" } }
+    Option<str>.None
+}
+
+priv fn cc_parsed_target(target: str) -> Option<blood.drive_core.Target> {
+    (try blood.drive_core.Target.parse(target)).ok()
+}
+
+/// `target` resolved the way a plan resolves it: blank selects the host (honoring
+/// `BLOOD_NATIVE_TARGET`), and a non-blank spelling that names no supported target answers `None`
+/// so each caller fails closed (no LTO, no PGO, no ELF-only flags) instead of borrowing the host's
+/// object format.
+priv fn cc_target_resolved(target: str) -> Option<blood.drive_core.Target> {
+    (try blood.drive_core.Target.parse_or_host(target)).ok()
+}
+
+/// `target` as a concrete `Target` where one is required (a process boundary, a toolchain pick):
+/// [[cc_target_resolved]], else the host.
+priv fn cc_target_or_host(target: str) -> blood.drive_core.Target {
+    cc_target_resolved(target) ?? blood.drive_core.host_target()
+}
+
+/// The `Target` a compiler identity compiles for: `cc.target` (the probe's normalized
+/// `clang -dumpmachine`, distribution vendors included) parsed, blank selecting the host.
+pub fn cc_identity_target(cc: CcIdentity) -> blood.drive_core.Target {
+    cc_target_or_host(cc.target)
+}
+
+/// `cc` as the identity a C compile for `target` runs under: unchanged when `cc` already compiles
+/// for `target`, else renamed to `target`'s triple with every host-bound flag dropped (CPU
+/// `-march=`/`-mcpu=`, `-Xclang -target-feature -Xclang <feat>`, `-m<feature>` and TLS dialect,
+/// `COFF_NATIVE_FORWARD_FLAGS`, `-isysroot`/`--sysroot` and their operands, ELF `-fPIC`, and
+/// target/arch selectors `--target=`, `--target <triple>`, `-target <triple>`, `-arch <arch>`,
+/// `-target-arch-variant`, `-darwin-target-variant*`, and `-Xarch_*`).
+/// Separate-argument flags (`np_flag_takes_next_arg`, such as `-mllvm <arg>`) are dropped or kept
+/// together with their operand so sysroot paths are never orphaned and `-mllvm` pairs never dangle; a
+/// dangling trailing separate-argument flag with no operand is dropped so appended COFF flags
+/// are never swallowed as its operand. The result takes `target`'s own [[coff_target_flags]],
+/// the ones a direct probe for it carries, and the object key names the target it built.
+priv fn cc_identity_for_target(cc: CcIdentity, target: blood.drive_core.Target) -> CcIdentity {
+    if cc_target_resolved(cc.target) is Option.Some { value: own } && own == target { return cc.clone() }
+    let flags: Vec<str> = []
+    let i: u64 = 0u64
+    while i < cc.flags.len() {
+        if i + 1u64 < cc.flags.len() && cc.flags[i] == "-Xclang" && cc.flags[i + 1u64] == "-target-feature" {
+            if i + 2u64 < cc.flags.len() && cc.flags[i + 2u64] == "-Xclang" {
+                i += if i + 3u64 < cc.flags.len() { 4u64 } else { 3u64 }
+            } else {
+                i += 2u64
+            }
+            continue
+        }
+        if cc.flags[i] == "-target-feature" {
+            i += if i + 1u64 < cc.flags.len() { 2u64 } else { 1u64 }
+            continue
+        }
+        let f = cc.flags[i]
+        let drop = cc_flag_is_target_bound(f)
+        if np_flag_takes_next_arg(f) {
+            if i + 1u64 < cc.flags.len() {
+                if !drop {
+                    flags.push(f.clone())
+                    flags.push(cc.flags[i + 1u64].clone())
+                }
+                i += 2u64
+            } else {
+                // Drop dangling trailing separate-argument flags before appending defaults below.
+                i += 1u64
+            }
+        } else {
+            if !drop { flags.push(f.clone()) }
+            i += 1u64
+        }
+    }
+    for f in coff_target_flags(target.profile()) {
+        if !native_flags_has_option(flags, f) { flags.push(f.clone()) }
+    }
+    CcIdentity { version: cc.version.clone(), target: target.triple(), flags, backend: cc.backend, trust: cc.trust }
+}
+
+/// Whether `f` in `CcIdentity.flags` only holds for the identity's own target (see
+/// [[cc_identity_for_target]]).
+priv fn cc_flag_is_target_bound(f: str) -> bool {
+    for wf in COFF_NATIVE_FORWARD_FLAGS { if f == wf { return true } }
+    native_is_cpu_flag(f) || native_is_wasm_feature_flag(f)
+        || f.starts_with("-isysroot") || f == "--sysroot" || f.starts_with("--sysroot=")
+        || f == "-target" || f == "--target" || f.starts_with("--target=")
+        || f == "-arch" || f == "-target-arch-variant"
+        || f == "-darwin-target-variant" || f == "-darwin-target-variant-triple"
+        || f.starts_with("-Xarch_")
+        || f == "-fPIC"
+}
+
+/// The flags `p`'s OS and object format require of every `.ll` and C compile, in argv order:
+/// [[WINDOWS_UCRT_FLAG]] on Windows, then [[COFF_REPRO_FLAGS]] on COFF. Empty for ELF, Mach-O and
+/// WebAssembly. Probed and retargeted identities both read it, so they cannot disagree.
+priv fn coff_target_flags(p: compiler.TargetProfile) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.is_windows() { out.push(WINDOWS_UCRT_FLAG.clone()) }
+    if p.is_coff() { for f in COFF_REPRO_FLAGS { out.push(f.clone()) } }
+    out
+}
+
+/// Baseline WebAssembly target features pinned explicitly so older distro toolchains never drift.
+priv const WASM_BASE_FEATURE_FLAGS: [str; 4] = ["-mbulk-memory", "-mmutable-globals", "-msign-ext", "-mnontrapping-fptoint"]
+
+/// Append the target CPU flag (and, for a native probe with `-target-feature` tokens, each
+/// ordered `-Xclang -target-feature -Xclang <feat>` tuple) to `out`.
+priv fn emit_cc_cpu_flags(target: str, resolved: ResolvedCpu, mut out: Vec<str>) {
+    match resolved {
+        ResolvedCpu.Override { value } => {
+            if emit_cc_cpu_flag_for(target, value) is .Some(cpu) { out.push(cpu) }
+        }
+        ResolvedCpu.Native { spec } => {
+            let cpu = std.text.trim(spec.cpu)
+            if spec.features.len() == 0u64 {
+                if emit_cc_cpu_flag_for(target, cpu) is .Some(flag) { out.push(flag) }
+                return
+            }
+            let t = std.text.trim(target)
+            let is_x86_64 = t.starts_with("x86_64")
+            let is_arm64 = t.starts_with("aarch64") || t.starts_with("arm64")
+            if is_x86_64 {
+                // Clang's x86-64 backend rejects `-march=generic`; pin baseline `x86-64` so the
+                // probed `-target-feature` list applies on top of the right base ISA.
+                let eff = if cpu == "" || std.text.eq_ignore_ascii_case(cpu, "generic") || std.text.eq_ignore_ascii_case(cpu, "none") { "x86-64" } else { cpu }
+                out.push("-march=$eff")
+            } else if is_arm64 {
+                let eff = if cpu == "" || std.text.eq_ignore_ascii_case(cpu, "none") { "generic" } else { cpu }
+                out.push("-mcpu=$eff")
+            } else {
+                // Only x86-64 and arm64 run native CPU probes; skip orphan `-target-feature`
+                // tuples when `target` is empty or names an unsupported architecture.
+                return
+            }
+            for feat: str in spec.features {
+                out.push("-Xclang")
+                out.push("-target-feature")
+                out.push("-Xclang")
+                out.push(feat.clone())
+            }
+        }
+    }
+}
+
+/// `purpose`'s flags for `target`: `Release` asks clang for `-flto=thin` or `-flto=full` when
+/// `lto` says this compile links through a bitcode-reading linker (including WebAssembly, whose
+/// `wasm-ld` reads both), while honoring explicit `LtoMode.Off` so portable `--emit-ir` exports
+/// stay free of `-flto`. `Dev`/`Test` never pass it, so the 29 ms inner loop
+/// keeps native `-O0` objects a plain `ld`/debugger can read.
+priv fn emit_cc_flags_for_cpu(purpose: blood.drive_core.EmitPurpose, target: str, cpu_override: str, lto: blood.drive_core.LtoMode) -> Vec<str> {
+    emit_cc_flags_for_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto)
+}
+
+priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode) -> Vec<str> {
+    let wasm = match cc_parsed_target(target) {
+        Option.Some { value: pt } => pt.is_wasm()
+        Option.None => false
+    }
+    let apple = match cc_target_resolved(target) {
+        Option.Some { value: pt } => blood.drive_core.link_apple_os(pt) is Option.Some
+        Option.None => false
+    }
+    let out: Vec<str> = match purpose {
+        .Test | .Dev => {
+            let v: Vec<str> = ["-O0", "-gline-tables-only"]
+            emit_cc_cpu_flags(target, resolved, mut v)
+            v
+        }
+        .Release => {
+            let v: Vec<str> = ["-O3"]
+            if blood.drive_core.lto_clang_flag(lto) is .Some(flag) { v.push(flag) }
+            emit_cc_cpu_flags(target, resolved, mut v)
+            v
+        }
+    }
+    if wasm {
+        for wf in WASM_BASE_FEATURE_FLAGS {
+            if !out.contains(wf) { out.push(wf.clone()) }
+        }
+    }
+    for f in EMIT_CC_BASE_FLAGS {
+        // Apple ld does not consume __DATA,__llvm_addrsig (only ELF ld.lld uses --icf=safe)
+        // and warns on its align-1 atoms; omit -faddrsig on Mach-O targets alongside wasm.
+        if (wasm || apple) && f == "-faddrsig" { continue }
+        out.push(f.clone())
+    }
+    out
+}
+
+/// `BLOOD_CPU` as given, or `""` when unset.
+priv fn cc_cpu_override() -> str {
+    provide { std.os.Libc } { blood.drive_core.env_text("BLOOD_CPU") }
+}
+
+/// The LTO a Release compile with `cc_path` for `target` emits bitcode for, given the `requested`
+/// mode: only a Clang driver can (`gcc` and other drivers never read the bitcode), and an ELF link
+/// needs an `ld.lld` because GNU `ld` cannot read bitcode. WebAssembly's `wasm-ld`, Apple's
+/// `ld64`, and Windows' `lld-link` read thin and full bitcode, so those targets need no extra
+/// probe. A blank `target` is the host; a non-blank one naming no supported target is `Off`.
+pub fn cc_lto_mode_for(cc_path: str, target: str, requested: blood.drive_core.LtoMode, elf_lld: blood.drive_core.LinkLld) -> blood.drive_core.LtoMode {
+    if requested is blood.drive_core.LtoMode.Off || !blood.drive_core.link_cc_is_clang(cc_path) { return blood.drive_core.LtoMode.Off }
+    let Option.Some { value: pt } = cc_target_resolved(target) else { return blood.drive_core.LtoMode.Off }
+    match pt.obj_format() {
+        .Wasm | .MachO | .Coff => requested
+        .Elf => if elf_lld is .Absent { .Off } else { requested }
+    }
+}
+
+/// The LTO this `kind` build's Release compile emits for `target`: `cc_lto_policy_with` with no
+/// explicit override (`BLOOD_LTO` overrides; a Release `--cdylib` defaults to ThinLTO).
+pub fn cc_lto_policy_for(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind) -> blood.drive_core.LtoMode needs { std.os.Libc } {
+    cc_lto_policy_with(cc_path, target, purpose, kind, Option<blood.drive_core.LtoMode>.None)
+}
+
+/// `cc_lto_policy_for` with an explicit CLI `--lto` override that beats env vars and the `--cdylib`
+/// default. WebAssembly `Release` compiles with a Clang driver default to ThinLTO when
+/// `override_lto` is omitted (`None`), while explicit `Some` overrides (`Off`, `Thin`, `Full`)
+/// are honored.
+pub fn cc_lto_policy_with(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, override_lto: Option<blood.drive_core.LtoMode>) -> blood.drive_core.LtoMode needs { std.os.Libc } {
+    let Option.Some { value: pt } = cc_target_resolved(target) else { return blood.drive_core.LtoMode.Off }
+    if pt.is_wasm() && purpose is blood.drive_core.EmitPurpose.Release && override_lto is Option.None && blood.drive_core.link_cc_is_clang(cc_path) {
+        return blood.drive_core.LtoMode.Thin
+    }
+    let requested = blood.drive_core.lto_mode_for_override(override_lto, purpose, kind, pt)
+    if requested is blood.drive_core.LtoMode.Off || !blood.drive_core.link_cc_is_clang(cc_path) { return blood.drive_core.LtoMode.Off }
+    let elf_lld: blood.drive_core.LinkLld = if pt.is_elf() { blood.drive_core.link_elf_lld_for(pt, cc_path) } else { blood.drive_core.LinkLld.Absent }
+    cc_lto_mode_for(cc_path, target, requested, elf_lld)
+}
+
+/// `cc_lto_policy_with` for a caller holding both the raw pre-resolution compiler spelling
+/// `raw_cc` (checked by the Android bare-default guard) and the resolved `resolved_cc` driver
+/// (checked for Clang identity and paired with its sibling `ld.lld`), so compile and link agree
+/// on whether an Android host clang has an `ld.lld` and may emit LTO.
+pub fn cc_lto_policy_with_raw(raw_cc: str, resolved_cc: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, override_lto: Option<blood.drive_core.LtoMode>) -> blood.drive_core.LtoMode needs { std.os.Libc } {
+    let Option.Some { value: pt } = cc_target_resolved(target) else { return blood.drive_core.LtoMode.Off }
+    if raw_cc == resolved_cc || !pt.is_elf() {
+        return cc_lto_policy_with(resolved_cc, target, purpose, kind, override_lto)
+    }
+    let requested = blood.drive_core.lto_mode_for_override(override_lto, purpose, kind, pt)
+    if requested is blood.drive_core.LtoMode.Off || !blood.drive_core.link_cc_is_clang(resolved_cc) { return blood.drive_core.LtoMode.Off }
+    let elf_lld = blood.drive_core.link_elf_lld(blood.drive_core.ElfLldRequest {
+        target: pt, cc_path: resolved_cc.clone(), raw_cc: .Some(raw_cc.clone()),
+    })
+    cc_lto_mode_for(resolved_cc, target, requested, elf_lld)
+}
+
+/// What a `PgoMode.Use` compile adds beside `-fprofile-use=`: keeps stale-profile warnings
+/// non-fatal (even under `-Werror`) without silencing them, and asks LLVM's IR PGO pass to warn
+/// about every missing function profile with `-mllvm -pgo-warn-missing-function`. Blood compiles
+/// `.ll` files, so LLVM's IR PGO pass emits `DiagnosticInfoPGOProfile` hash mismatches under
+/// `-Wbackend-plugin` (while frontend PGO emits `-Wprofile-instr-*`). `cc/pgo_note.blood` parses
+/// each object's stderr into a sealed `.pgo` note and aggregates one report per build.
+priv const CC_PGO_USE_FLAGS: [str; 5] = [
+    "-Wno-error=profile-instr-out-of-date",
+    "-Wno-error=profile-instr-unprofiled",
+    "-Wno-error=backend-plugin",
+    "-mllvm",
+    "-pgo-warn-missing-function",
+]
+
+/// The PGO a compile of `purpose` with `cc_path` for `target` runs, given the `requested` mode:
+/// only a native (non-WebAssembly) `Release` compile through a Clang driver, for a `kind` a
+/// linker turns into an image or a `StaticLib` archive under `Use`. Dev and Test stay
+/// uninstrumented so the inner loop and its objects never change with a profiling session. A
+/// `StaticLib` archive applies `Use` per object while clang optimizes (`-fprofile-use=` needs no
+/// link step or runtime), but stays plain under `Generate`: no link of ours adds the profile
+/// runtime its instrumented objects would need, the same rule `link_pgo_args_for` keeps on the
+/// link side.
+pub fn cc_pgo_mode_for(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, requested: blood.drive_core.PgoMode) -> blood.drive_core.PgoMode {
+    if !(purpose is blood.drive_core.EmitPurpose.Release) { return blood.drive_core.PgoMode.Off }
+    let archive_use = blood.drive_core.link_is_archive(kind) && requested is blood.drive_core.PgoMode.Use { .. }
+    if !blood.drive_core.link_is_image(kind) && !archive_use { return blood.drive_core.PgoMode.Off }
+    let Option.Some { value: pt } = cc_target_resolved(target) else { return blood.drive_core.PgoMode.Off }
+    if pt.is_wasm() || !blood.drive_core.link_cc_is_clang(cc_path) { return blood.drive_core.PgoMode.Off }
+    requested.clone()
+}
+
+/// The PGO this host's compile of `purpose` runs for a `kind` build of `target`:
+/// `cc_pgo_mode_for` fed from an explicit CLI `--pgo` override that beats `BLOOD_PGO_*`.
+pub fn cc_pgo_policy_with(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, override_pgo: Option<blood.drive_core.PgoMode>) -> blood.drive_core.PgoMode needs { std.os.Libc } {
+    cc_pgo_mode_for(cc_path, target, purpose, kind, blood.drive_core.pgo_mode_or_env(override_pgo))
+}
+
+/// Reject explicit `--lto` or `--pgo` overrides in `knobs` that WebAssembly cannot honor for
+/// `target` and `purpose`, instead of silently forcing ThinLTO or dropping PGO (including missing
+/// profiles). Omitted overrides (`None`) stay untouched so `BLOOD_LTO`/`BLOOD_PGO_*` and default
+/// Wasm behavior remain identical.
+pub fn cc_validate_build_knobs(target: str, purpose: blood.drive_core.EmitPurpose, knobs: blood.drive_core.BuildKnobs) fails { EmitFault } {
+    if knobs.lto is Option.None && knobs.pgo is Option.None { return }
+    let norm = cc_target_normalized(target)
+    let resolved_wasm = cc_target_resolved(norm) is Option.Some(pt) && pt.is_wasm()
+    if !resolved_wasm && !cc_target_is_wasm(norm) { return }
+    if blood.drive_core.wasm_build_knob_error(purpose, resolved_wasm, knobs) is Option.Some { value: (flag, reason) } {
+        fail EmitFault.BodyGap { item: flag, reason }
+    }
+}
+
+/// Replace any `-O0`..`-O3`, `-Os`, or `-Oz` switch in `flags` with `opt` when supplied; leaves
+/// `flags` unchanged when `opt` is `None`, and appends `opt` if no such switch is present.
+pub fn emit_cc_flags_with_opt(flags: Vec<str>, opt: Option<blood.drive_core.OptLevel>) -> Vec<str> {
+    let Option.Some(level) = opt else { return flags.clone() }
+    let out: Vec<str> = []
+    let replaced = false
+    for f in flags {
+        if f == "-O0" || f == "-O1" || f == "-O2" || f == "-O3" || f == "-Os" || f == "-Oz" {
+            if !replaced {
+                out.push(blood.drive_core.opt_level_clang_flag(level))
+                replaced = true
+            }
+        } else {
+            out.push(f.clone())
+        }
+    }
+    if !replaced { out.push(blood.drive_core.opt_level_clang_flag(level)) }
+    out
+}
+
+/// The compile switches `mode` adds: `-fprofile-generate[=dir]`, or `-fprofile-use=<profdata>`
+/// and `CC_PGO_USE_FLAGS`. They live in `CcIdentity.flags`, so instrumented, optimized and
+/// plain objects never share a key.
+priv fn cc_pgo_flags(mode: blood.drive_core.PgoMode) -> Vec<str> {
+    let out: Vec<str> = []
+    if blood.drive_core.pgo_clang_flag(mode) is .Some(flag) { out.push(flag) }
+    if mode is blood.drive_core.PgoMode.Use { .. } {
+        for f in CC_PGO_USE_FLAGS { out.push(f.clone()) }
+    }
+    out
+}
+
+priv const CC_PGO_USE_PREFIX: str = "-fprofile-use="
+
+/// Whether `cc` compiles with LLVM profile-guided optimization use (`-fprofile-use=<path>`,
+/// non-empty) through Clang. Skips operands of two-argument driver flags and uses
+/// last-flag-wins across `-fprofile-generate[=...]` and `-fprofile-use=...`. Distinct from
+/// `cc_is_profile`, which gates `blood profile` remarks/DWARF locations.
+priv fn cc_is_pgo_use(cc: CcIdentity) -> bool {
+    if !(cc.backend is CcBackend.Clang) { return false }
+    let is_use = false
+    let i: u64 = 0u64
+    while i < cc.flags.len() {
+        let f = cc.flags[i]
+        if f == "-fprofile-generate" || f.starts_with("-fprofile-generate=") {
+            is_use = false
+            i += 1u64
+        } else if f.starts_with(CC_PGO_USE_PREFIX) {
+            is_use = f.len() > CC_PGO_USE_PREFIX.len()
+            i += 1u64
+        } else if blood.drive_core.cc_driver_flag_takes_next_arg(f) {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    is_use
+}
+
+/// The BLAKE3 derive-key context a `.profdata` snapshot is named by.
+priv const CC_PGO_PROFDATA_DOMAIN: str = "b2.pgo.profdata.v1"
+
+/// One streamed read of a profile: 256 KiB, the chunk `tool_content` hashes compilers with.
+priv const CC_PGO_CHUNK: u64 = 262144
+/// Subdirectory beneath the toolchain cache root holding immutable PGO profile snapshots.
+pub const PGO_CACHE_LEAF: str = "pgo"
+
+/// Where `cc_pgo_snapshot` keeps the profile whose bytes hash to `content`.
+priv fn cc_pgo_snapshot_path(store_dir: str, content: blood.Hash) -> str {
+    "${store_dir}/$PGO_CACHE_LEAF/${content.hex()}.profdata"
+}
+
+/// `mode` with a `Use` profile swapped for its immutable content-addressed snapshot,
+/// `<store_dir>/pgo/<hash>.profdata` (`CC_PGO_PROFDATA_DOMAIN` over the bytes). Clang reads the
+/// snapshot, never the caller's path, and its name reaches `CcIdentity.flags` through
+/// `-fprofile-use=`, so the bytes every object key names are the bytes clang optimizes with, even
+/// when `llvm-profdata merge` rewrites the original mid-build. The profile streams on one
+/// descriptor through the hash and into the snapshot in `CC_PGO_CHUNK` reads (no whole-file
+/// buffer); a missing profile, a directory, FIFO or device, or a file that changes while it is
+/// read (`EAGAIN`) fails here, before any clang child starts. A memo keyed by the file's
+/// generation skips the read when an unchanged profile already has a snapshot of its length
+/// (`cc_pgo_snapshot_present`); every fresh read instead re-hashes an existing snapshot
+/// (`cc_pgo_snapshot_whole`) and replaces one whose bytes are not the profile's. Every other mode
+/// is returned as it is.
+pub fn cc_pgo_snapshot(store_dir: str, mode: blood.drive_core.PgoMode) -> blood.drive_core.PgoMode needs { std.os.Libc } fails { EmitFault } {
+    let blood.drive_core.PgoMode.Use { profdata } = mode else { return mode.clone() }
+    let fd: std.os.Fd = try { std.os.open(profdata, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)? } catch {
+        std.os.Errno { code } => fail EmitFault.StoreIo { path: profdata.clone(), code }
+    }
+    defer { std.os.close_quiet(move fd) }
+    let before: std.sys.CStat = try { fd.fstat()? } catch { std.os.Errno { code } => fail EmitFault.StoreIo { path: profdata.clone(), code } }
+    let kind = std.sys.stat_meta(before).kind
+    if !(kind is std.sys.FileKind.File) {
+        fail EmitFault.StoreIo { path: profdata.clone(), code: if kind is std.sys.FileKind.Dir { std.os.EISDIR } else { std.os.EINVAL } }
+    }
+    let generation = tool_generation(before)
+    let memo = "$store_dir/${blood.drive_core.TOOLCHAIN_DERIVED_LEAF}/pgo-profdata.blake3"
+    let reusable = tool_generation_reusable(generation)
+    if reusable && tool_cached<ToolMemo>(memo) is .Some(hit) && hit.generation == generation {
+        let snap = cc_pgo_snapshot_path(store_dir, hit.content)
+        if cc_pgo_snapshot_present(snap, generation.len) { return blood.drive_core.PgoMode.Use { profdata: snap } }
+    }
+    let dir = "${store_dir}/$PGO_CACHE_LEAF"
+    try { std.os.mkdir_all(dir)? } catch { std.os.Errno { code } => fail EmitFault.StoreIo { path: dir.clone(), code } }
+    let pid = std.os.current_pid().to_i32()
+    let tmp = "${dir}/.tmp.${pid.to_i64()}.${std.rt.temp_nonce(pid, "pgo")}"
+    // A no-op once the rename below has moved it; otherwise no partial snapshot stays behind.
+    defer { std.os.unlink_quiet(tmp) }
+    let streamed: Option<blood.Hash> = try { cc_pgo_stream(fd, tmp, generation.len)? } catch {
+        std.os.Errno { code } => fail EmitFault.StoreIo { path: profdata.clone(), code }
+    }
+    let after: std.sys.CStat = try { fd.fstat()? } catch { std.os.Errno { code } => fail EmitFault.StoreIo { path: profdata.clone(), code } }
+    let Option.Some { value: content } = streamed else { fail EmitFault.StoreIo { path: profdata.clone(), code: std.os.EAGAIN } }
+    if !(generation == tool_generation(after)) { fail EmitFault.StoreIo { path: profdata.clone(), code: std.os.EAGAIN } }
+    let snap = cc_pgo_snapshot_path(store_dir, content)
+    // An existing snapshot whose bytes hash to its name (another build's, or one a clang child
+    // holds open) is left alone rather than renamed over; a corrupt one is replaced. A rename that
+    // fails because a concurrent build published the same snapshot first (Windows refuses to
+    // replace a file another process holds open) is fine once that snapshot checks out whole.
+    if !cc_pgo_snapshot_whole(snap, generation.len, content) {
+        try { std.os.rename(tmp, snap)? } catch {
+            std.os.Errno { code } => if !cc_pgo_snapshot_whole(snap, generation.len, content) { fail EmitFault.StoreIo { path: snap.clone(), code } }
+        }
+    }
+    if reusable { tool_save(store_dir, memo, blood.codec.pack(ToolMemo { generation, content })) }
+    blood.drive_core.PgoMode.Use { profdata: snap }
+}
+
+/// Copy `len` bytes of the open profile `fd` into the new file `tmp` while hashing them, or
+/// `None` when the file came up short or grew (a writer is still at it).
+priv fn cc_pgo_stream(fd: std.os.Fd, tmp: str, len: u64) -> Option<blood.Hash> needs { std.os.Libc } fails { std.os.Errno } {
+    let out: std.os.Fd = std.os.open(tmp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 420u32)?
+    defer { std.os.close_quiet(move out) }
+    let h = std.hash.Blake3.derive_key(CC_PGO_PROFDATA_DOMAIN)
+    let chunk = std.bytes.Bytes.with_capacity(CC_PGO_CHUNK)
+    let off: u64 = 0
+    while off < len {
+        chunk.clear()
+        let got: u64 = chunk.read_at(fd.raw, off, CC_PGO_CHUNK)?
+        if got == 0 || got > len - off { return Option.None }
+        h.update(chunk.view_of())
+        std.os.write_all(out, chunk.view_of())?
+        off = off + got
+    }
+    Option.Some { value: blood.hash_from_bytes(h.finish()) }
+}
+
+/// Whether `snap` is a regular file of `len` bytes: the memo's cheap check that a snapshot this
+/// store already verified is still in place, never a stray directory or a short file.
+priv fn cc_pgo_snapshot_present(snap: str, len: u64) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = try { std.os.lstat(snap)? } catch { std.os.Errno { .. } => return false }
+    let meta = std.sys.stat_meta(st)
+    meta.kind is std.sys.FileKind.File && meta.len == len
+}
+
+/// Whether `snap` is a regular file of `len` bytes that hash to `want` under
+/// `CC_PGO_PROFDATA_DOMAIN`, streamed in `CC_PGO_CHUNK` reads: a published snapshot whose name
+/// still tells the truth, never a same-length file someone overwrote.
+priv fn cc_pgo_snapshot_whole(snap: str, len: u64, want: blood.Hash) -> bool needs { std.os.Libc } {
+    let Option.Some { value: (fd, _, actual_len) } = emit_open_regular_file(snap) else { return false }
+    let raw_fd: i32 = fd.raw
+    defer { std.os.close_quiet(move fd) }
+    if actual_len != len { return false }
+    cc_pgo_snapshot_whole_fd(raw_fd, len, want)
+}
+
+priv fn cc_pgo_snapshot_whole_fd(raw_fd: i32, len: u64, want: blood.Hash) -> bool needs { std.os.Libc } {
+    let h = std.hash.Blake3.derive_key(CC_PGO_PROFDATA_DOMAIN)
+    let chunk = std.bytes.Bytes.with_capacity(CC_PGO_CHUNK)
+    let off: u64 = 0u64
+    while off < len {
+        chunk.clear()
+        let got: u64 = try { chunk.read_at(raw_fd, off, CC_PGO_CHUNK)? } catch { std.os.Errno { .. } => return false }
+        if got == 0u64 || got > len - off { return false }
+        h.update(chunk.view_of())
+        off = off + got
+    }
+    chunk.clear()
+    let extra: u64 = try { chunk.read_at(raw_fd, off, 1u64)? } catch { std.os.Errno { .. } => return false }
+    if extra != 0u64 { return false }
+    blood.hash_from_bytes(h.finish()) == want
+}

@@ -1,0 +1,432 @@
+/// On-disk bare Git mirror cache layout, advisory `flock` locking, tree removal,
+/// isolated Git environments, allowlisted user-config forwarding, and hardened argv/env helpers.
+namespace blood.drive;
+
+priv fn pkg_git_cache_dir(cache: str) -> str {
+    let flavor = std.path.host_flavor()
+    let clean = std.path.trim_dir_in(flavor, cache)
+    if clean == "" { "git" } else { std.path.join_in(flavor, clean, "git") }
+}
+
+/// Canonical 64-character lowercase BLAKE3 mirror key for `url`.
+priv fn pkg_git_mirror_key(url: str) -> str {
+    blood.digest(PKG_GIT_MIRROR_DOMAIN, url).hex()
+}
+
+/// Persistent bare Git mirror directory for `url`: `<cache>/git/<64hex>.git`.
+priv fn pkg_git_mirror_dir(cache: str, url: str) -> str {
+    "${pkg_git_cache_dir(cache)}/${pkg_git_mirror_key(url)}.git"
+}
+
+/// Sibling advisory `flock` lock file for `url`'s bare Git mirror: `<cache>/git/<64hex>.lock`.
+///
+/// Protocol shared with `blood cache prune` (`hc_remove_pkg_git`):
+/// - Writers creating, fetching into, or deleting `<64hex>.git` (including online exports that may
+///   prefetch promisor blobs) hold `FlockMode.Exclusive` on this sibling file (opened
+///   `ReadWriteCreateNoFollow` to refuse symlinks and checked regular via `stat_fd`).
+/// - Offline readers exporting from `<64hex>.git` hold `FlockMode.Shared` across mirror readiness,
+///   `ls-tree`, and staging checkout so prune and writers cannot race them while concurrent offline
+///   readers stay parallel (when no `.lock` exists and the cache directory is read-only or
+///   `access` is `.ReadOnly`, offline reads proceed unlocked).
+/// - A prune pass probes `FlockMode.ExclusiveNonBlocking` and skips any locked mirror without
+///   unlinking the lock file while active processes may hold it.
+priv fn pkg_git_mirror_lock(cache: str, url: str) -> str {
+    "${pkg_git_cache_dir(cache)}/${pkg_git_mirror_key(url)}.lock"
+}
+
+priv fn pkg_git_sibling_lock(mirror: str) -> Option<str> {
+    let clean = blood.drive_core.trim_trailing_seps(mirror)
+    if clean.ends_with(".git") && clean.len() > 4 {
+        .Some("${clean[0..clean.len() - 4]}.lock")
+    } else {
+        .None
+    }
+}
+
+priv fn pkg_git_lock_write_denied(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Denied | .NotPermitted => true
+        .Other { code } => blood.drive_core.store_readonly_errno(code)
+        _ => false
+    }
+}
+
+priv fn pkg_git_lock_fd(move fd: std.os.Fd, lock_path: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs } fails { PkgFault } {
+    let reg_err: Option<str> = try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind is std.sys.FileKind.File {
+            .None
+        } else {
+            .Some("Git mirror lock is not a regular file: $lock_path")
+        }
+    } catch {
+        err => .Some("cannot stat Git mirror lock $lock_path: ${err.kind}")
+    }
+    if reg_err is .Some(why) {
+        std.sys.Fs.close_quiet(move fd)
+        fail PkgFault { why }
+    }
+    let locked: Option<std.sys.IoError> = try {
+        std.sys.Fs.lock(fd, mode)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    if locked is .Some(err) {
+        std.sys.Fs.close_quiet(move fd)
+        fail PkgFault { why: "cannot lock Git mirror $lock_path: ${err.kind}" }
+    }
+    move fd
+}
+
+priv fn pkg_git_lock_acquire(lock_path: str) -> std.os.Fd needs { std.sys.Fs } fails { PkgFault } {
+    let fd = try { std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)? } catch {
+        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot open Git mirror lock $path: $kind" }
+    }
+    pkg_git_lock_fd(move fd, lock_path, .Exclusive)?
+}
+
+priv fn pkg_git_lock_open_ro_opt(lock_path: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { PkgFault } {
+    try {
+        .Some(std.sys.Fs.open(lock_path, .ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { kind, path } => if kind is std.sys.IoKind.NotFound {
+            .None
+        } else {
+            fail PkgFault { why: "cannot open Git mirror lock $path: $kind" }
+        }
+    }
+}
+
+priv fn pkg_git_lock_acquire_shared_opt(
+    lock_path: str,
+    access: blood.host.CacheAccess = .ReadWrite,
+) -> Option<std.os.Fd> needs { std.sys.Fs } fails { PkgFault } {
+    match pkg_git_lock_open_ro_opt(lock_path)? {
+        .Some(fd) => return .Some(pkg_git_lock_fd(move fd, lock_path, .Shared)?)
+        .None => ()
+    }
+    if access is .ReadOnly { return .None }
+    let created: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?)
+    } catch {
+        std.sys.IoError { kind, path } => if pkg_git_lock_write_denied(kind) {
+            .None
+        } else {
+            fail PkgFault { why: "cannot open Git mirror lock $path: $kind" }
+        }
+    }
+    match move created {
+        .Some(fd) => return .Some(pkg_git_lock_fd(move fd, lock_path, .Shared)?)
+        .None => ()
+    }
+    // Re-probe once in case a read-only sibling lock appeared between `NotFound` and write-denied.
+    match pkg_git_lock_open_ro_opt(lock_path)? {
+        .Some(fd) => .Some(pkg_git_lock_fd(move fd, lock_path, .Shared)?)
+        .None => .None
+    }
+}
+
+priv fn pkg_git_lock_release(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.lock(fd, .Unlock)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn pkg_git_lock_release_opt(move fd_opt: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move fd_opt {
+        .Some(fd) => pkg_git_lock_release(move fd)
+        .None => ()
+    }
+}
+
+priv fn pkg_git_export_lock_acquire(
+    mirror_abs: str,
+    offline: bool,
+    access: blood.host.CacheAccess = .ReadWrite,
+) -> Option<std.os.Fd> needs { std.sys.Fs } fails { PkgFault } {
+    let .Some(lock_path) = pkg_git_sibling_lock(mirror_abs) else { return .None }
+    if offline {
+        pkg_git_lock_acquire_shared_opt(lock_path, access)?
+    } else {
+        .Some(pkg_git_lock_acquire(lock_path)?)
+    }
+}
+
+priv fn pkg_git_export_recheck_mirror(mirror_clean: str, mirror_abs: str) needs { std.sys.Fs } fails { PkgFault } {
+    let (_, now_abs) = pkg_git_resolve_export_mirror(mirror_clean)?
+    if now_abs != mirror_abs {
+        fail PkgFault { why: "Git mirror changed while acquiring lock: $mirror_clean" }
+    }
+}
+
+priv fn pkg_git_remove_tree(path: str) needs { std.os.Libc } {
+    if path == "" { return }
+    if (try std.os.remove_all(path)).is_ok() { return }
+    if !std.os.windows() {
+        // Only directories need write/search permission for removal. Never chmod files here:
+        // a cache entry may share an inode with a file outside this tree.
+        let _ = try pkg_seal(path, true)
+        let _ = try std.os.remove_all(path)
+    }
+}
+
+priv fn pkg_git_env_key_eq(key: str, target: str, is_win: bool) -> bool {
+    if is_win { blood.drive_core.ascii_eq_ignore_case(key, target) } else { key == target }
+}
+
+priv fn pkg_git_env_key_prefix(key: str, prefix: str, is_win: bool) -> bool {
+    if is_win { blood.drive_core.ascii_starts_with_ignore_case(key, prefix) } else { key.starts_with(prefix) }
+}
+
+/// Strip `SSH_ASKPASS` and every ambient `GIT_*` variable except TLS CA trust bundle selectors
+/// (`GIT_SSL_CAINFO`, `GIT_SSL_CAPATH`), closing overrides like `GIT_ALLOW_PROTOCOL` and
+/// `GIT_REDIRECT_*` without maintaining an incomplete blocklist.
+priv fn pkg_git_env_entry_blocked(entry: str, is_win: bool) -> bool {
+    let eq = std.text.find_byte_in(entry, 0, entry.len(), '=')
+    if eq >= entry.len() { return false }
+    let key = entry[0..eq]
+    if pkg_git_env_key_eq(key, "SSH_ASKPASS", is_win) { return true }
+    if !pkg_git_env_key_prefix(key, "GIT_", is_win) { return false }
+    !(pkg_git_env_key_eq(key, "GIT_SSL_CAINFO", is_win) || pkg_git_env_key_eq(key, "GIT_SSL_CAPATH", is_win))
+}
+
+/// Build an isolated environment for Git child processes, stripping ambient Git override
+/// variables, disabling system/global config, interactive prompts, implicit lazy partial-clone
+/// fetches (`GIT_NO_LAZY_FETCH=1`), and replace refs (`GIT_NO_REPLACE_OBJECTS=1`, so every object
+/// reads as itself), and optionally pinning `GIT_INDEX_FILE`.
+/// Missing blobs on promisor mirrors are fetched explicitly in batches by
+/// `pkg_git_prefetch_missing_blobs`; leaving lazy fetch enabled during `clone` or `fetch` lets
+/// Git spawn recursive `git fetch` subprocesses against shallow sources.
+priv fn pkg_git_isolated_env(index_file: Option<str>) -> Vec<str> {
+    let is_win = blood.drive_core.host_path_style() is blood.drive_core.PathStyle.Windows
+    let null_dev = if is_win { "NUL" } else { "/dev/null" }
+    let out: Vec<str> = []
+    loop (i: u64 = 0) {
+        let .Some(entry) = std.rt.env_at(i) else { break }
+        if pkg_git_env_entry_blocked(entry, is_win) { continue(i + 1) }
+        out.push(move entry)
+        continue(i + 1)
+    }
+    out.push("GIT_CONFIG_NOSYSTEM=1")
+    out.push("GIT_CONFIG_GLOBAL=$null_dev")
+    out.push("GIT_TERMINAL_PROMPT=0")
+    out.push("GIT_NO_LAZY_FETCH=1")
+    out.push("GIT_NO_REPLACE_OBJECTS=1")
+    if index_file is .Some(idx) { out.push("GIT_INDEX_FILE=$idx") }
+    out
+}
+
+/// Whether `key` belongs to the explicit HTTPS credential, proxy, and TLS CA or backend
+/// allowlist forwarded from the caller's system and global Git config into isolated remote
+/// Git invocations. Verification toggles such as `http.sslverify` and
+/// `http.schannelcheckrevoke` stay excluded.
+priv fn pkg_git_user_config_key_allowed(key: str) -> bool {
+    if key == "" { return false }
+    if std.text.find_byte_in(key, 0, key.len(), 0u8) < key.len() { return false }
+    if std.text.find_byte_in(key, 0, key.len(), '\n') < key.len() { return false }
+    if std.text.find_byte_in(key, 0, key.len(), '\r') < key.len() { return false }
+    if std.text.find_byte_in(key, 0, key.len(), '=') < key.len() { return false }
+    let lower = blood.drive_core.ascii_lower(key)
+    if lower == "credential.helper"
+        || lower == "credential.usehttppath"
+        || lower == "http.proxy"
+        || lower == "http.sslcainfo"
+        || lower == "http.sslcapath"
+        || lower == "http.sslbackend"
+        || lower == "http.schannelusesslcainfo"
+    {
+        return true
+    }
+    if lower.starts_with("credential.") && lower.ends_with(".helper") && lower.len() > 18u64 { return true }
+    if lower.starts_with("http.") && lower.ends_with(".proxy") && lower.len() > 11u64 { return true }
+    if lower.starts_with("http.") && lower.ends_with(".sslcainfo") && lower.len() > 15u64 { return true }
+    if lower.starts_with("http.") {
+        if lower.ends_with(".sslbackend") && lower.len() > 16u64 { return true }
+        if lower.ends_with(".schannelusesslcainfo") && lower.len() > 26u64 { return true }
+    }
+    false
+}
+
+/// Environment for reading the caller's system and global Git config (`GIT_CONFIG_SYSTEM`,
+/// `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`, `HOME`, `XDG_CONFIG_HOME`) while keeping `GIT_DIR`,
+/// `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_CONFIG`, `GIT_CONFIG_COUNT`/`PARAMETERS`,
+/// `GIT_CEILING_DIRECTORIES`, `SSH_ASKPASS`, and terminal prompts stripped.
+priv fn pkg_git_user_config_env() -> Vec<str> {
+    let is_win = blood.drive_core.host_path_style() is blood.drive_core.PathStyle.Windows
+    let out: Vec<str> = []
+    loop (i: u64 = 0) {
+        let .Some(entry) = std.rt.env_at(i) else { break }
+        let eq = std.text.find_byte_in(entry, 0, entry.len(), '=')
+        if eq < entry.len() {
+            let key = entry[0..eq]
+            if pkg_git_env_key_eq(key, "GIT_CONFIG_SYSTEM", is_win)
+                || pkg_git_env_key_eq(key, "GIT_CONFIG_GLOBAL", is_win)
+                || pkg_git_env_key_eq(key, "GIT_CONFIG_NOSYSTEM", is_win)
+            {
+                out.push(move entry)
+                continue(i + 1)
+            }
+        }
+        if pkg_git_env_entry_blocked(entry, is_win) { continue(i + 1) }
+        out.push(move entry)
+        continue(i + 1)
+    }
+    out.push("GIT_TERMINAL_PROMPT=0")
+    out
+}
+
+priv fn pkg_git_user_config_scope_allowed(scope: str) -> bool {
+    scope == "unknown" || scope == "system" || scope == "global"
+}
+
+/// Parse `git config --null --show-scope --get-regexp` output, where each record is two
+/// NUL-terminated fields: `scope\0key\nvalue\0` (or `scope\0key\0` for implicit boolean `true`).
+/// Keeps only `unknown` (used by Apple Git's default Xcode/CLT gitconfig), `system`, and `global`
+/// scopes in Git's exact emitted order (including explicit empty resets as `(key, "")`), dropping
+/// `local`, `worktree`, `command`, `submodule`, and any key outside `pkg_git_user_config_key_allowed`.
+priv fn pkg_git_parse_user_config(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let pos: u64 = 0
+    let total = raw.len()
+    while pos < total {
+        let scope_end = std.text.find_byte_in(raw, pos, total, 0u8)
+        if scope_end >= total { break }
+        let rec_start = scope_end + 1u64
+        let rec_end = std.text.find_byte_in(raw, rec_start, total, 0u8)
+        if rec_end >= total { break }
+        let scope = raw[pos..scope_end]
+        let rec = raw[rec_start..rec_end]
+        pos = rec_end + 1u64
+        if !pkg_git_user_config_scope_allowed(scope) || rec == "" { continue }
+        let nl = std.text.find_byte_in(rec, 0, rec.len(), '\n')
+        if nl < rec.len() {
+            let key = rec[0..nl]
+            if !pkg_git_user_config_key_allowed(key) { continue }
+            let val = rec[nl + 1..rec.len()]
+            out.push((key.clone(), val.clone()))
+        } else {
+            if !pkg_git_user_config_key_allowed(rec) { continue }
+            out.push((rec.clone(), "true"))
+        }
+    }
+    out
+}
+
+/// Read allowlisted HTTPS credential, proxy, and TLS CA or backend keys from the caller's config
+/// via a single unscoped `git config --includes --null --show-scope --get-regexp` call from a
+/// non-repository directory. Preserves Git's exact precedence across Apple Git's `unknown` default
+/// config, `system`, `$XDG_CONFIG_HOME/git/config`, and `~/.gitconfig` (plus `[include]` and
+/// `GIT_CONFIG_SYSTEM`/`GIT_CONFIG_GLOBAL`/`GIT_CONFIG_NOSYSTEM`), while keeping only `unknown`,
+/// `system`, and `global` scopes so repo-local, worktree, command, and submodule entries are
+/// excluded and `gitdir`/`onbranch` conditional includes are never consulted.
+priv fn pkg_git_collect_user_config(exe: str) -> Vec<(str, str)> needs { std.os.Libc } fails { PkgFault } {
+    let is_win = blood.drive_core.host_path_style() is blood.drive_core.PathStyle.Windows
+    let env = pkg_git_user_config_env()
+    let safe_cwd = "/"
+    let tmp_cwd = ""
+    if is_win {
+        let base = blood.drive_core.host_temp_dir()
+        if (try std.os.temp_dir(base, "git-cfg")).ok() is .Some(d) {
+            tmp_cwd = d.clone()
+            safe_cwd = d
+            env.push("GIT_CEILING_DIRECTORIES=$base")
+        } else {
+            fail PkgFault { why: "cannot create temporary directory for Git config lookup" }
+        }
+    } else {
+        env.push("GIT_CEILING_DIRECTORIES=/")
+    }
+    defer { if tmp_cwd != "" { pkg_git_remove_tree(tmp_cwd) } }
+    let cmd = std.sys.command(exe)
+    cmd.cwd = safe_cwd
+    cmd.args = pkg_git_hardened_args_with(
+        ["config", "--includes", "--null", "--show-scope", "--get-regexp", "--", PKG_GIT_USER_CONFIG_REGEX],
+        PkgGitProto.None,
+        true,
+    )
+    cmd.timeout_ns = PKG_GIT_TIMEOUT_NS
+    cmd.env = .Some(env)
+    let raw = provide { std.sys.SystemProcess } {
+        try { std.sys.Process.run(cmd)?.stdout } catch {
+            // In unscoped mode, absent system/global config files do not error; exit 1 means no
+            // keys matched. Surface other failures (such as malformed config syntax or exit 128).
+            std.sys.Nonzero { output } => match output.status {
+                std.sys.Exit.Code { code } if code == 1 => ""
+                _ => fail PkgFault { why: "$exe: ${output.stderr.trim()}" }
+            }
+            std.sys.IoError { .. } => fail PkgFault { why: "$exe failed" }
+        }
+    }
+    pkg_git_parse_user_config(raw)
+}
+
+priv fn pkg_git_hardened_args_with(args: Vec<str>, proto: PkgGitProto, reset_cred_helper: bool) -> Vec<str> {
+    let style = blood.drive_core.host_path_style()
+    let null_dev = if style is .Windows { "NUL" } else { "/dev/null" }
+    let https_allow = if proto is PkgGitProto.Https { "protocol.https.allow=always" } else { "protocol.https.allow=never" }
+    let file_allow = if proto is PkgGitProto.File { "protocol.file.allow=always" } else { "protocol.file.allow=never" }
+    let safe: Vec<str> = [
+        "-c", "core.hooksPath=$null_dev",
+        "-c", "core.attributesFile=$null_dev",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.symlinks=false",
+        "-c", "core.autocrlf=false",
+        "-c", "core.eol=lf",
+        "-c", "core.sshCommand=false",
+        "-c", "submodule.recurse=false",
+        "-c", "credential.interactive=never",
+    ]
+    // When forwarding user config via `GIT_CONFIG_COUNT`, reset `credential.helper=` at index 0
+    // of the env list instead of argv because Git evaluates `-c` after `GIT_CONFIG_COUNT`.
+    if reset_cred_helper {
+        safe.push("-c")
+        safe.push("credential.helper=")
+    }
+    let tail: Vec<str> = [
+        "-c", "clone.defaultRemoteName=origin",
+        "-c", "init.templateDir=",
+        "-c", "gc.auto=0",
+        "-c", "filter.lfs.clean=",
+        "-c", "filter.lfs.smudge=",
+        "-c", "filter.lfs.process=",
+        "-c", "filter.lfs.required=false",
+        "-c", "http.followRedirects=false",
+        "-c", "protocol.allow=never",
+        "-c", https_allow,
+        "-c", "protocol.http.allow=never",
+        "-c", file_allow,
+        "-c", "protocol.ssh.allow=never",
+        "-c", "protocol.git.allow=never",
+        "-c", "protocol.ext.allow=never",
+    ]
+    for t in move tail { safe.push(move t) }
+    pkg_git_append_platform_args(mut safe, style)
+    for a in args { safe.push(a.clone()) }
+    safe
+}
+
+/// Append host-specific Git config overrides needed for isolated cache operations (on Windows,
+/// lift the 260-character path limit on every invocation, including `checkout-index`).
+priv fn pkg_git_append_platform_args(mut safe: Vec<str>, style: blood.drive_core.PathStyle) {
+    if style is .Windows {
+        safe.push("-c")
+        safe.push("core.longpaths=true")
+    }
+}
+
+/// Forward allowlisted `(key, value)` config pairs through Git's `GIT_CONFIG_COUNT`/`KEY_<i>`/
+/// `VALUE_<i>` environment variables (keeping proxy credentials and inline helpers off argv/`ps`),
+/// preceded by `credential.helper=` at index 0 to clear any repository-local helper first.
+priv fn pkg_git_append_config_env(mut env: Vec<str>, extra_cfg: Vec<(str, str)>) {
+    if extra_cfg.len() == 0u64 { return }
+    let total = extra_cfg.len() + 1u64
+    env.push("GIT_CONFIG_COUNT=$total")
+    env.push("GIT_CONFIG_KEY_0=credential.helper")
+    env.push("GIT_CONFIG_VALUE_0=")
+    for i in 0u64..extra_cfg.len() {
+        let (k, v) = extra_cfg[i]
+        let idx = i + 1u64
+        env.push("GIT_CONFIG_KEY_${idx}=${k}")
+        env.push("GIT_CONFIG_VALUE_${idx}=${v}")
+    }
+}

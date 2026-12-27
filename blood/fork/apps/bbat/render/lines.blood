@@ -1,0 +1,635 @@
+/// Scratch buffer helpers, `PanelCache`, styled span emission, and fast/plain/decorated line renderers.
+namespace bbat
+
+/// `true` when `src[from..to]` is nothing but ASCII spaces and tabs: no pixels, no background,
+/// so a foreground color already selected renders exactly the same across them.
+@inline(always)
+@overflow(wrap)
+priv fn is_ascii_hspace(src: [u8], from: u64, to: u64) -> bool {
+    let i: u64 = from
+    while i < to {
+        let b: u8 = src[i]
+        if b != ' ' && b != '\t' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn scratch_flush(mut dst: [u8], mut at: u64, mut out: std.bytes.Bytes) {
+    if at > 0 {
+        out.push_bytes(dst[0..at])
+        at = 0
+    }
+}
+
+/// Cold exact copy / spill helper for chunks `> 32` bytes or within 31 bytes of buffer/EOF end.
+/// Returns the updated scratch cursor so callers keep `sat` in a register.
+@cold
+@overflow(trap)
+priv fn scratch_push_slow(mut dst: [u8], at: u64, mut out: std.bytes.Bytes, src: [u8], from: u64, count: u64) -> u64 {
+    let cap: u64 = dst.len()
+    let sat: u64 = at
+    if count > cap - sat {
+        if sat > 0 {
+            out.push_bytes(dst[0..sat])
+            sat = 0
+        }
+        if count > cap {
+            out.push_bytes(src[from..from + count])
+            return 0
+        }
+    }
+    if count > 0 {
+        let _ = std.slice.copy_bytes(mut dst[sat..sat + count], src[from..from + count])
+    }
+    sat + count
+}
+
+/// Branchless 32-byte wild copy from a padded 32-byte slot; caller ensures `off + 32 <= src.len()`.
+@inline(always)
+@overflow(wrap)
+priv fn scratch_put_slot32(mut dst: [u8], at: u64, mut out: std.bytes.Bytes, src: [u8], off: u64, count: u64) -> u64 {
+    let dlen: u64 = dst.len()
+    if at <= dlen && 32 <= dlen - at && off <= src.len() && 32 <= src.len() - off {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(src, off), mut dst, at)
+        return at + count
+    }
+    scratch_push_slow(mut dst, at, mut out, src, off, count)
+}
+
+/// Copy `count <= 64` bytes from a padded 64-byte buffer into `dst[at..]`.
+@inline(always)
+@overflow(wrap)
+priv fn scratch_put_slot64(mut dst: [u8], at: u64, mut out: std.bytes.Bytes, src: [u8], count: u64) -> u64 {
+    let dlen: u64 = dst.len()
+    if count <= 32 && at <= dlen && 32 <= dlen - at && 32 <= src.len() {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(src, 0), mut dst, at)
+        return at + count
+    }
+    if at <= dlen && 64 <= dlen - at && 64 <= src.len() {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(src, 0), mut dst, at)
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(src, 32), mut dst, at + 32)
+        return at + count
+    }
+    scratch_push_slow(mut dst, at, mut out, src, 0, count)
+}
+
+/// Copy `src[from..from + count]` via one 32-byte wild store whenever `count <= 32` and both
+/// slices have at least 32 bytes remaining (the common case when `src` is the file-tail window).
+@inline(always)
+@overflow(wrap)
+priv fn scratch_push(mut dst: [u8], at: u64, mut out: std.bytes.Bytes, src: [u8], from: u64, count: u64) -> u64 {
+    let dlen: u64 = dst.len()
+    let slen: u64 = src.len()
+    if count <= 32 && at <= dlen && 32 <= dlen - at && from <= slen && 32 <= slen - from {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(src, from), mut dst, at)
+        return at + count
+    }
+    scratch_push_slow(mut dst, at, mut out, src, from, count)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scratch_push_reset(mut dst: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    let dlen: u64 = dst.len()
+    if at <= dlen && 4 <= dlen - at {
+        std.bytes.store_u32_le_slice(mut dst, at, 0x6d305b1bu32)
+        return at + 4
+    }
+    scratch_push_slow(mut dst, at, mut out, b"\x1b[0m", 0, 4)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scratch_push_nl(mut dst: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    if at < dst.len() {
+        dst[at] = '\n'
+        return at + 1
+    }
+    scratch_push_slow(mut dst, at, mut out, b"\n", 0, 1)
+}
+
+/// Pre-baked gutter escapes, per-file wrap flags, and incremental ASCII line-number buffer.
+priv struct PanelCache {
+    priv open: [u8; 32] = [0; 32],
+    priv open_len: u64 = 0,
+    priv mid: [u8; 64] = [0; 64],
+    priv mid_len: u64 = 0,
+    priv cont: [u8; 64] = [0; 64],
+    priv cont_len: u64 = 0,
+    priv num: [u8; 32] = [0; 32],
+    priv num_width: u64 = 0,
+    priv num_cur: u64 = 0,
+    priv content: u64 = 0,
+    priv tabw: u64 = 8,
+    priv row_start: u64 = 0,
+    priv lang: Lang = .Plaintext,
+    priv can_wrap: bool = false,
+    priv file_has_tab: bool = false,
+    priv force_nl: bool = false,
+    priv end_reset: bool = false,
+    priv is_plain: bool = false,
+}
+
+priv fn panel_cache_build(opts: RenderOpts, geom: PanelGeom, sgr: ThemeSgr, can_wrap: bool, file_has_tab: bool) -> PanelCache {
+    let colored: bool = opts.color_enabled
+    let pc = PanelCache {
+        content: geom.content,
+        tabw: render_tab_width(opts),
+        row_start: render_row_start(opts, geom),
+        lang: opts.lang,
+        can_wrap,
+        file_has_tab,
+        force_nl: render_style_decorates(opts.style),
+        end_reset: colored && geom.width > 0,
+        is_plain: !colored || (opts.lang is .Plaintext),
+    }
+    if geom.width == 0 { return pc }
+    let mp: u64 = 0
+    let rst: [u8; 4] = b"\x1b[0m"
+    if colored {
+        let ln: u64 = sgr.ln_len.to_u64()
+        for k in 0..ln { pc.open[k] = sgr.ln_bytes[k] }
+        pc.open_len = ln
+        for k in 0..4u64 { pc.mid[mp] = rst[k]; mp += 1 }
+    }
+    let cp: u64 = 0
+    for _k in 0..geom.width { pc.cont[cp] = ' '; cp += 1 }
+    if geom.grid {
+        if colored {
+            let gn: u64 = sgr.gut_len.to_u64()
+            for k in 0..gn { pc.mid[mp] = sgr.gut_bytes[k]; mp += 1; pc.cont[cp] = sgr.gut_bytes[k]; cp += 1 }
+        }
+        for k in 0..3u64 { pc.mid[mp] = GLYPH_V[k]; mp += 1; pc.cont[cp] = GLYPH_V[k]; cp += 1 }
+        if colored {
+            for k in 0..4u64 { pc.mid[mp] = rst[k]; mp += 1; pc.cont[cp] = rst[k]; cp += 1 }
+        }
+        pc.mid[mp] = ' '; mp += 1
+        pc.cont[cp] = ' '; cp += 1
+    }
+    pc.mid_len = mp
+    pc.cont_len = cp
+    pc.num_width = geom.number_width
+    pc
+}
+
+@cold
+priv fn panel_fmt_line_no_full(mut pc: PanelCache, width: u64, line_no: u64) {
+    let v: u64 = line_no
+    let i: u64 = width
+    while i > 0 {
+        i -= 1
+        pc.num[i] = (v % 10).to_u8() + '0'
+        v = v / 10
+        if v == 0 { break }
+    }
+    while i > 0 {
+        i -= 1
+        pc.num[i] = ' '
+    }
+    pc.num[width] = ' '
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn panel_push_prefix(mut pc: PanelCache, line_no: u64, mut dst: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    let sat: u64 = at
+    if pc.open_len > 0 {
+        sat = scratch_put_slot32(mut dst, sat, mut out, pc.open, 0, pc.open_len)
+    }
+    let w: u64 = pc.num_width
+    if w > 0 {
+        if pc.num_cur > 0 && line_no == pc.num_cur + 1 {
+            pc.num_cur = line_no
+            let d: u64 = w - 1
+            let b: u8 = pc.num[d]
+            if b < '9' {
+                pc.num[d] = b + 1
+            } else {
+                pc.num[d] = '0'
+                let done: bool = false
+                while d > 0 {
+                    d -= 1
+                    let c: u8 = pc.num[d]
+                    if c == ' ' { pc.num[d] = '1'; done = true; break }
+                    if c < '9' { pc.num[d] = c + 1; done = true; break }
+                    pc.num[d] = '0'
+                }
+                if !done { panel_fmt_line_no_full(mut pc, w, line_no) }
+            }
+        } else {
+            pc.num_cur = line_no
+            panel_fmt_line_no_full(mut pc, w, line_no)
+        }
+        sat = scratch_put_slot32(mut dst, sat, mut out, pc.num, 0, w + 1)
+    }
+    if pc.mid_len > 0 {
+        sat = scratch_put_slot64(mut dst, sat, mut out, pc.mid, pc.mid_len)
+    }
+    sat
+}
+
+/// Emit `src[from..to]` (escape-free, tab-free, unhighlighted) straight into `dst[at..]`,
+/// returning the live `TokenKind` index (`255` when none is open). `src` may extend past `to`
+/// (e.g. to EOF) so short spans copy with a single 32-byte wild store.
+@overflow(wrap)
+priv fn render_emit_spans_fast(mut out: std.bytes.Bytes, mut dst: [u8], mut at: u64, src: [u8], from: u64, to: u64, sgr: ThemeSgr, spans: [TokenSpan], mut span_idx: u64, cur_init: u64) -> u64 {
+    let sat: u64 = at
+    let nspans: u64 = spans.len()
+    let sgr_bytes: [u8] = sgr.bytes
+    let ul_mask: u32 = sgr.underline_mask
+    let prev: u64 = from
+    let cur_idx: u64 = cur_init
+    let i: u64 = span_idx
+    while i < nspans {
+        let sp: TokenSpan = spans[i]
+        let send: u64 = sp.end.to_u64()
+        if send <= from {
+            i += 1
+            continue
+        }
+        let end: u64 = if send < to { send } else { to }
+        if end > prev {
+            let kidx: u64 = if sp.kidx < 21u8 { sp.kidx.to_u64() } else { 0u64 }
+            if cur_idx != 255 {
+                if kidx == 0 && (ul_mask & (1u32 << cur_idx.to_u32())) == 0u32 && is_ascii_hspace(src, prev, end) {
+                    sat = scratch_push(mut dst, sat, mut out, src, prev, end - prev)
+                    prev = end
+                    if send <= to { i += 1 }
+                    if send >= to { break }
+                    continue
+                }
+                if sgr.color_id[kidx] == sgr.color_id[cur_idx] {
+                    if kidx == 0 { cur_idx = 0 }
+                } else if kidx == 0 {
+                    sat = scratch_push_reset(mut dst, sat, mut out)
+                    cur_idx = 255
+                } else {
+                    sat = scratch_put_slot32(mut dst, sat, mut out, sgr_bytes, kidx << 5, sgr.len[kidx].to_u64())
+                    cur_idx = kidx
+                }
+            } else if kidx != 0 {
+                sat = scratch_put_slot32(mut dst, sat, mut out, sgr_bytes, kidx << 5, sgr.len[kidx].to_u64())
+                cur_idx = kidx
+            }
+            sat = scratch_push(mut dst, sat, mut out, src, prev, end - prev)
+            prev = end
+        }
+        if send <= to { i += 1 }
+        if send >= to { break }
+    }
+    if prev < to {
+        if cur_idx != 255 && !((ul_mask & (1u32 << cur_idx.to_u32())) == 0u32 && is_ascii_hspace(src, prev, to)) {
+            if sgr.color_id[0] == sgr.color_id[cur_idx] {
+                cur_idx = 0
+            } else {
+                sat = scratch_push_reset(mut dst, sat, mut out)
+                cur_idx = 255
+            }
+        }
+        sat = scratch_push(mut dst, sat, mut out, src, prev, to - prev)
+    }
+    at = sat
+    span_idx = i
+    cur_idx
+}
+
+/// Paint a token, keeping the current escape across adjacent spans of the same color.
+/// `None` means the terminal's own foreground, distinct from the theme's plain color.
+@inline
+priv fn render_emit_run(mut out: std.bytes.Bytes, src: [u8], from: u64, to: u64, opts: RenderOpts, sgr: ThemeSgr, kind: TokenKind, is_hl: bool, open: Option<TokenKind>, mut col: u64, has_tab: bool) -> Option<TokenKind> {
+    let cur: Option<TokenKind> = open
+    if is_hl {
+        let same: bool = open is .Some(prev) && token_kind_eq(prev, kind)
+        if !same {
+            push_baked_token_hl(mut out, sgr, kind)
+            cur = .Some(kind)
+        }
+    } else if open is .Some(prev) {
+        let idx: u64 = token_kind_idx(prev)
+        // Keep the foreground across invisible spacing. Underlined spaces are visible.
+        if (kind is .Plain) && !opts.show_all && !sgr.has_underline[idx] && is_ascii_hspace(src, from, to) {
+            render_push_content(mut out, src, from, to, opts, mut col, has_tab)
+            return open
+        }
+        if sgr.color_id[token_kind_idx(kind)] == sgr.color_id[idx] {
+            if kind is .Plain { cur = .Some(TokenKind.Plain) }
+        } else if kind is .Plain {
+            push_sgr_reset(mut out)
+            cur = .None
+        } else {
+            push_baked_token(mut out, sgr, kind)
+            cur = .Some(kind)
+        }
+    } else if !(kind is .Plain) {
+        push_baked_token(mut out, sgr, kind)
+        cur = .Some(kind)
+    }
+    render_push_content(mut out, src, from, to, opts, mut col, has_tab)
+    cur
+}
+
+/// Emit `src[from..to]` span by span, clipped to that slice, with the bytes no span claims left
+/// plain. `span_idx` advances monotonically across wrap segments so each span is visited O(1) times
+/// across the entire line. `cur` is the kind whose escape is live (`None` when none) and is the
+/// answer too.
+priv fn render_emit_spans(mut out: std.bytes.Bytes, src: [u8], from: u64, to: u64, opts: RenderOpts, sgr: ThemeSgr, spans: [TokenSpan], mut span_idx: u64, is_hl: bool, open: Option<TokenKind>, may_have_esc: bool, has_tab: bool) -> Option<TokenKind> {
+    let cur: Option<TokenKind> = open
+    let prev: u64 = from
+    let col: u64 = 0
+    let nspans: u64 = spans.len()
+    // A lexer can split a retained control sequence across several tokens. Never
+    // insert a color change inside it or count its later fragments as text.
+    let esc: u64 = if !may_have_esc || opts.show_all { to } else { ansi.find_control(src, from, to) }
+    while span_idx < nspans {
+        let sp: TokenSpan = spans[span_idx]
+        let send: u64 = sp.end.to_u64()
+        if send <= from {
+            span_idx += 1
+            continue
+        }
+        let end: u64 = if send < to { send } else { to }
+        while esc < end {
+            let after = ansi.sequence_end(src, esc)
+            if after > end { end = after }
+            esc = ansi.find_control(src, after, to)
+        }
+        if end > prev {
+            cur = render_emit_run(mut out, src, prev, end, opts, sgr, sp.kind, is_hl, cur, mut col, has_tab)
+            prev = end
+        }
+        if send <= to {
+            span_idx += 1
+        }
+        if send >= to { break }
+    }
+    if prev < to {
+        cur = render_emit_run(mut out, src, prev, to, opts, sgr, .Plain, is_hl, cur, mut col, has_tab)
+    }
+    cur
+}
+
+/// Emit one physical row: panel prefix, styled content, then optional highlight padding, reset and
+/// end-of-line. `is_last` distinguishes the final wrap segment from its continuations; `carry` is
+/// the token kind the previous segment left open (`None` when none), so a wrap never leaks an SGR
+/// across the line break: the row ends with a reset and the next row re-opens the span after its
+/// panel. Returns the kind still open at the end of this row (when `is_last`, only `.is_some()` is guaranteed).
+priv fn render_segment(src: [u8], from: u64, to: u64, line_no: u64, is_first: bool, is_last: bool, had_nl: bool, pad: u64, carry: Option<TokenKind>, opts: RenderOpts, sgr: ThemeSgr, geom: PanelGeom, changes: [ChangeKind], spans: [TokenSpan], mut span_idx: u64, is_hl: bool, may_have_esc: bool, mut out: std.bytes.Bytes, mut dst: [u8]) -> Option<TokenKind> {
+    if is_first {
+        render_panel_prefix(mut out, opts, geom, line_no, changes)
+    } else {
+        render_continuation(mut out, opts, geom)
+    }
+    let open_kind: Option<TokenKind> = carry
+    if opts.color_enabled {
+        // A wrapped row re-opens the color the previous one closed, after its own panel.
+        if carry is .Some(kind) {
+            if is_hl {
+                push_baked_token_hl(mut out, sgr, kind)
+            } else {
+                push_baked_token(mut out, sgr, kind)
+            }
+        }
+        let has_tab: bool = !opts.show_all && opts.tabs > 0 && std.bytes.find_byte(src, from, to, '\t') < to
+        if !opts.show_all && !is_hl && (!may_have_esc || (opts.lang is .Plaintext)) && !has_tab && is_last && from == 0 && to == src.len() && carry.is_none() {
+            let sat: u64 = 0
+            let si: u64 = span_idx
+            if render_emit_spans_fast(mut out, mut dst, mut sat, src, 0, src.len(), sgr, spans, mut si, 255) != 255 {
+                open_kind = .Some(.Plain)
+            }
+            span_idx = si
+            scratch_flush(mut dst, mut sat, mut out)
+        } else {
+            open_kind = render_emit_spans(mut out, src, from, to, opts, sgr, spans, mut span_idx, is_hl, open_kind, may_have_esc, has_tab)
+        }
+    } else {
+        let col: u64 = 0
+        let has_tab: bool = !opts.show_all && opts.tabs > 0 && std.bytes.find_byte(src, from, to, '\t') < to
+        render_push_content(mut out, src, from, to, opts, mut col, has_tab)
+    }
+    if !is_last {
+        if opts.color_enabled && open_kind.is_some() {
+            push_sgr_reset(mut out)
+        }
+        out.push_byte('\n')
+        return open_kind
+    }
+    if is_hl && opts.color_enabled && pad > 0 {
+        push_sgr_bg(mut out, opts.palette.highlight_bg, opts.color_depth)
+        render_spaces(mut out, pad)
+    }
+    // Whatever the panel, a color or the highlight padding left open is closed here, so every
+    // physical row is SGR-balanced; a decorated row also closes a panel that balanced itself.
+    if opts.color_enabled && (open_kind.is_some() || geom.width > 0 || (is_hl && pad > 0)) {
+        push_sgr_reset(mut out)
+    }
+    if had_nl && opts.show_all {
+        if opts.show_all_notation is .Caret {
+            out.push_byte('^')
+            out.push_byte('J')
+        } else {
+            out.push_bytes(GLYPH_LF)
+        }
+    }
+    // A decorated row is always terminated; `--style=plain` with `--decorations=always` copies the
+    // input's own line endings, so an unterminated last line stays unterminated.
+    if had_nl || (opts.deco_enabled && render_style_decorates(opts.style)) {
+        out.push_byte('\n')
+    }
+    open_kind
+}
+
+/// Lex, wrap and paint one normalized input row. `src` is printed whole; `lex_src` is the same
+/// row without a trailing carriage return, which only a lexer would mistake for syntax.
+priv fn render_line(src: [u8], lex_src: [u8], line_no: u64, had_nl: bool, opts: RenderOpts, sgr: ThemeSgr, geom: PanelGeom, changes: [ChangeKind], is_hl: bool, may_have_esc: bool, mut out: std.bytes.Bytes, mut dst: [u8], mut spans: Vec<TokenSpan>, mut lex: LexState) {
+    spans.clear()
+    let n: u64 = src.len()
+    if opts.color_enabled && !(opts.lang is .Plaintext) {
+        lex_line(opts.lang, lex_src, mut lex, mut spans)
+    } else if opts.color_enabled {
+        push_span(mut spans, n, .Plain)
+    }
+    let tabw: u64 = render_tab_width(opts)
+    let base: u64 = render_row_start(opts, geom)
+    let caret: bool = opts.show_all_notation is .Caret
+    let can_wrap: bool = render_wrap_enabled(opts) && geom.content >= 4
+    let first_end: u64 = if can_wrap {
+        render_wrap_end_fast(src, 0, geom.content, tabw, opts.show_all, caret, base)
+    } else {
+        n
+    }
+    let wrap_on: bool = first_end < n
+    let line_width: u64 = if is_hl && opts.color_enabled && !wrap_on {
+        render_width(src, tabw, opts.show_all, caret, base)
+    } else {
+        0
+    }
+    let pad: u64 = if is_hl && geom.content > line_width { geom.content - line_width } else { 0 }
+    let span_idx: u64 = 0
+    if !wrap_on {
+        let _open: Option<TokenKind> = render_segment(src, 0, n, line_no, true, true, had_nl, pad, .None, opts, sgr, geom, changes, spans, mut span_idx, is_hl, may_have_esc, mut out, mut dst)
+        return
+    }
+    let start: u64 = 0
+    let first: bool = true
+    let carry: Option<TokenKind> = .None
+    while start < n {
+        let end: u64 = if first { first_end } else { render_wrap_end_fast(src, start, geom.content, tabw, opts.show_all, caret, base) }
+        let last: bool = end >= n
+        // `-H` pads the last physical row out to the content width, as `bat` does.
+        let last_pad: u64 = if last && is_hl && opts.color_enabled {
+            let shown: u64 = render_width(src[start..n], tabw, opts.show_all, caret, base)
+            if geom.content > shown { geom.content - shown } else { 0 }
+        } else {
+            0
+        }
+        carry = render_segment(src, start, end, line_no, first, last, had_nl, last_pad, carry, opts, sgr, geom, changes, spans, mut span_idx, is_hl, may_have_esc, mut out, mut dst)
+        first = false
+        start = end
+    }
+}
+
+/// Render one colored, undecorated, unwrapped row: lex, one pass of baked escapes over the
+/// spans, a reset only when a color is still open, and the row's own newline. No panel, highlight,
+/// width, wrap or tab work happens here at all, which is the whole cost of `--color=always
+/// --plain` and of a colored pipe run.
+priv fn render_line_fast_plain(src: [u8], src_win: [u8], lex_src: [u8], had_nl: bool, opts: RenderOpts, sgr: ThemeSgr, may_have_esc: bool, mut out: std.bytes.Bytes, mut dst: [u8], mut sat: u64, mut spans: Vec<TokenSpan>, mut lex: LexState) {
+    let n: u64 = src.len()
+    if opts.lang is .Plaintext {
+        sat = scratch_push(mut dst, sat, mut out, src_win, 0, n)
+        if had_nl { sat = scratch_push_nl(mut dst, sat, mut out) }
+        return
+    }
+    lex_line(opts.lang, lex_src, mut lex, mut spans)
+    if !may_have_esc {
+        let si: u64 = 0
+        let at: u64 = sat
+        let cur: u64 = render_emit_spans_fast(mut out, mut dst, mut at, src_win, 0, n, sgr, spans, mut si, 255)
+        if cur != 255 { at = scratch_push_reset(mut dst, at, mut out) }
+        if had_nl { at = scratch_push_nl(mut dst, at, mut out) }
+        sat = at
+        return
+    }
+    scratch_flush(mut dst, mut sat, mut out)
+    let span_idx: u64 = 0
+    let cur: Option<TokenKind> = render_emit_spans(mut out, src, 0, n, opts, sgr, spans, mut span_idx, false, .None, true, false)
+    if cur.is_some() { push_sgr_reset(mut out) }
+    if had_nl { out.push_byte('\n') }
+}
+
+/// Render one colored, decorated, highlight-free, tab-free, escape-free, diff-marker-free row
+/// straight into `dst[sat..]` using pre-baked panel escapes and incremental ASCII line numbers.
+@overflow(wrap)
+priv fn render_line_fast_deco(src: [u8], src_win: [u8], lex_src: [u8], line_no: u64, had_nl: bool, sgr: ThemeSgr, mut pc: PanelCache, mut out: std.bytes.Bytes, mut dst: [u8], mut sat: u64, mut spans: Vec<TokenSpan>, mut lex: LexState) {
+    let n: u64 = src.len()
+    let is_plain: bool = pc.is_plain
+    if !is_plain {
+        lex_line(pc.lang, lex_src, mut lex, mut spans)
+    }
+    let first_end: u64 = if !pc.can_wrap || (!pc.file_has_tab && n <= pc.content) {
+        n
+    } else {
+        render_wrap_end_fast(src, 0, pc.content, pc.tabw, false, false, pc.row_start)
+    }
+    let at: u64 = panel_push_prefix(mut pc, line_no, mut dst, sat, mut out)
+    let si: u64 = 0
+    if first_end >= n {
+        let cur: u64 = if is_plain {
+            at = scratch_push(mut dst, at, mut out, src_win, 0, n)
+            255
+        } else {
+            render_emit_spans_fast(mut out, mut dst, mut at, src_win, 0, n, sgr, spans, mut si, 255)
+        }
+        if cur != 255 || pc.end_reset { at = scratch_push_reset(mut dst, at, mut out) }
+        if had_nl || pc.force_nl { at = scratch_push_nl(mut dst, at, mut out) }
+        sat = at
+        return
+    }
+    sat = render_emit_wrapped_spans(src, src_win, n, first_end, is_plain, false, had_nl || pc.force_nl, sgr, spans, pc, mut out, mut dst, at)
+}
+
+/// Emit wrapped segments of `src[0..n]` starting at `at_init` (panel prefix already emitted).
+@overflow(wrap)
+priv fn render_emit_wrapped_spans(src: [u8], src_win: [u8], n: u64, first_end: u64, is_plain: bool, ascii: bool, add_nl: bool, sgr: ThemeSgr, spans: [TokenSpan], pc: PanelCache, mut out: std.bytes.Bytes, mut dst: [u8], at_init: u64) -> u64 {
+    let at: u64 = at_init
+    let start: u64 = 0
+    let end: u64 = first_end
+    let carry: u64 = 255
+    let si: u64 = 0
+    while start < n {
+        if start > 0 {
+            if pc.cont_len > 0 { at = scratch_put_slot64(mut dst, at, mut out, pc.cont, pc.cont_len) }
+            if carry != 255 { at = scratch_put_slot32(mut dst, at, mut out, sgr.bytes, carry << 5, sgr.len[carry].to_u64()) }
+        }
+        let cur: u64 = if is_plain {
+            at = scratch_push(mut dst, at, mut out, src_win, start, end - start)
+            255
+        } else {
+            render_emit_spans_fast(mut out, mut dst, mut at, src_win, start, end, sgr, spans, mut si, carry)
+        }
+        if end < n {
+            if cur != 255 { at = scratch_push_reset(mut dst, at, mut out) }
+            at = scratch_push_nl(mut dst, at, mut out)
+            carry = cur
+            start = end
+            end = if ascii { if start + pc.content < n { start + pc.content } else { n } }
+                else { render_wrap_end_fast(src, start, pc.content, pc.tabw, false, false, pc.row_start) }
+        } else {
+            if cur != 255 || pc.end_reset { at = scratch_push_reset(mut dst, at, mut out) }
+            if add_nl { at = scratch_push_nl(mut dst, at, mut out) }
+            break
+        }
+    }
+    at
+}
+
+/// Sentinel returned by fused line emitters when a line needs the general span-based fallback.
+priv const EMIT_BAIL: u64 = std.u64.MAX
+
+/// Bitmask of single-byte C-family/JS ASCII operators below 64: `! $ % & * + - < = > ?`.
+priv const CFAM_OP_LO: u64 = 0xF0002C7200000000u64
+
+/// Unchecked 32-byte wild copy loop. Caller guarantees `at + len + 32 <= dst.len()` and
+/// `from + len + 32 <= src.len()`.
+@inline(always)
+@overflow(wrap)
+priv fn wild_copy(mut dst: [u8], at: u64, src: [u8], from: u64, len: u64) -> u64 {
+    if len <= 32 {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(src, from), mut dst, at)
+        return at + len
+    }
+    let k: u64 = 0
+    while k < len {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(src, from + k), mut dst, at + k)
+        k += 32
+    }
+    at + len
+}
+
+/// Transition active SGR state `cur` (`255` = none, else `0..20`) to non-plain `kidx` (`1..20`).
+@inline(always)
+@overflow(wrap)
+priv fn emit_sgr_nonplain(mut dst: [u8], at: u64, kidx: u64, sgr: ThemeSgr, mut cur: u64) -> u64 {
+    if cur == 255 || sgr.color_id[kidx] != sgr.color_id[cur] {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(sgr.bytes, kidx << 5), mut dst, at)
+        cur = kidx
+        return at + sgr.len[kidx].to_u64()
+    }
+    at
+}
+
+/// Transition active SGR state `cur` to `Plain` (0) for a non-hspace run.
+@inline(always)
+@overflow(wrap)
+priv fn emit_sgr_plain(mut dst: [u8], at: u64, sgr: ThemeSgr, mut cur: u64) -> u64 {
+    if cur != 255 {
+        if sgr.color_id[0] == sgr.color_id[cur] {
+            cur = 0
+        } else {
+            std.bytes.store_u32_le_slice(mut dst, at, 0x6d305b1bu32)
+            cur = 255
+            return at + 4
+        }
+    }
+    at
+}

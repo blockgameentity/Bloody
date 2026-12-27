@@ -1,0 +1,2270 @@
+/// Tests for `test_exec.blood`: VM entry mapping, trap classification, gap reachability, cutover
+/// limits, native budgets, worker count, failure detail, exit decoding, and child environments.
+namespace blood.runner;
+
+/// Test `k`'s symbol, the one its unit's `LinkUnit.symbol` hashes to.
+priv fn tre_sym(k: u64) -> Option<compiler.SymbolHash> { Option.Some { value: compiler.symbol_hash(compiler.public_symbol("demo.t$k")) } }
+
+test "the VM test caps are raised so a medium test finishes on the VM, not in a native rebuild" {
+    assert VM_TEST_STEPS == 200000000 && VM_TEST_ALLOCS == 1000000
+    assert vm_test_steps(0u64, false) == 5000000u64
+    assert vm_test_steps(100u64, false) == 5000000u64
+    assert vm_test_steps(200u64, false) == 5000000u64
+    assert vm_test_steps(500u64, false) == 12500000u64
+    assert vm_test_steps(500u64, true) == 12500000u64
+    assert vm_test_steps(1999u64, false) == 49975000u64
+    assert vm_test_steps(2000u64, false) == 50000000u64
+    assert vm_test_steps(3999u64, false) == 50000000u64
+    assert vm_test_steps(4000u64, false) == 100000000u64
+    assert vm_test_steps(4000u64, true) == 50000000u64
+    assert vm_test_steps(6000u64, false) == 150000000u64
+    assert vm_test_steps(8000u64, false) == 200000000u64
+    assert vm_test_steps(19000u64, false) == 200000000u64
+    assert vm_test_steps(19000u64, true) == 50000000u64
+    assert vm_test_steps(std.u64.MAX, false) == 200000000u64
+    assert vm_test_steps(std.u64.MAX, true) == 50000000u64
+}
+
+/// `dispatch(idx)` calling the test whose def key is `idx + 1`, trapping on any other index.
+priv fn tre_dispatch(n: u64) -> compiler.BirFunctionEntry {
+    let cases: Vec<compiler.BirSwitchCase> = [compiler.BirSwitchCase { case: i, block: (i + 1).to_u32() } for i: u64 in 0..n]
+    let head = blood.eval.interp_block(0, [compiler.BirOp.LoadPlace { dst: 0, place: blood.eval.interp_root(0) }], compiler.BirTerminator.Switch { discr: 0, discr_ty: compiler.BirScalar.U64, cases, default_bb: (n + 2).to_u32() })
+    let blocks: Vec<compiler.BirBlock> = [head]
+    for i: u64 in 0..n {
+        blocks.push(blood.eval.interp_block((i + 1).to_u32(), [compiler.BirOp.Call { dst: 1, callee: (i + 1).to_u32(), args: [] }], compiler.BirTerminator.Jump { target: (n + 1).to_u32() }))
+    }
+    blocks.push(blood.eval.interp_block((n + 1).to_u32(), [compiler.BirOp.Const { dst: 2, value: compiler.BirLiteral.Unit }], blood.eval.interp_ret(2)))
+    blocks.push(blood.eval.interp_block((n + 2).to_u32(), [], compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.BoundsCheck, origin: Option.None }))
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "idx", slot: 0, ty: 0, convention: compiler.ParamConvention.Read }]
+    blood.eval.interp_function(0, blocks, [0, 0, 0], [blood.eval.interp_slot(0, 0)], params)
+}
+
+priv fn tre_test(def: u32, ops: Vec<compiler.BirOp>) -> compiler.BirFunctionEntry {
+    let n = ops.len().to_u32()
+    let body = ops.clone()
+    body.push(compiler.BirOp.Const { dst: n, value: compiler.BirLiteral.Unit })
+    blood.eval.interp_function(def, [blood.eval.interp_block(0, body, blood.eval.interp_ret(n))], Vec.filled((n + 1).to_u64(), 0u32), [], [])
+}
+
+/// Tests 1..5 in dispatch order: pure pass, impure (a clock read), overflow trap, failed check `41 == 42` at site 77, a dead clock branch.
+priv fn tre_module() -> compiler.BirModule {
+    let pass = tre_test(1, [blood.eval.interp_u(0, 20), blood.eval.interp_u(1, 22), compiler.BirOp.Binary { dst: 2, operand_ty: 0, op: compiler.BirBinOp.IntAddChecked, lhs: 0, rhs: 1 }, blood.eval.interp_u(3, 42), compiler.BirOp.Binary { dst: 4, operand_ty: 0, op: compiler.BirBinOp.Eq, lhs: 2, rhs: 3 }, blood.eval.interp_u(5, 10), compiler.BirOp.TestCheck { site: 5, ok: 4 }])
+    let impure = tre_test(2, [compiler.BirOp.MonotonicNs { dst: 0 }])
+    let trap = tre_test(3, [blood.eval.interp_u(0, std.u64.MAX), blood.eval.interp_u(1, 1), compiler.BirOp.Binary { dst: 2, operand_ty: 0, op: compiler.BirBinOp.IntAddChecked, lhs: 0, rhs: 1 }])
+    let failing = tre_test(4, [blood.eval.interp_u(0, 41), blood.eval.interp_u(1, 42), compiler.BirOp.Binary { dst: 2, operand_ty: 0, op: compiler.BirBinOp.Eq, lhs: 0, rhs: 1 }, blood.eval.interp_u(3, 77), compiler.BirOp.TestCheck { site: 3, ok: 2 }])
+    let dead_head = blood.eval.interp_block(0, [compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Bool { value: true } }], compiler.BirTerminator.Branch { cond: 0, then_bb: 1, else_bb: 2, weights: Option.None })
+    let dead = blood.eval.interp_function(5, [dead_head, blood.eval.interp_block(1, [compiler.BirOp.Const { dst: 1, value: compiler.BirLiteral.Unit }], blood.eval.interp_ret(1)), blood.eval.interp_block(2, [compiler.BirOp.MonotonicNs { dst: 1 }], blood.eval.interp_ret(1))], [1, 0], [], [])
+    let m = blood.eval.interp_module([tre_dispatch(5), pass, impure, trap, failing, dead])
+    m.entry = 0
+    m.refs = [blood.eval.interp_callee("demo.t$k") for k: u64 in 0..6]
+    m
+}
+
+test "each test symbol maps to the function holding it, and a symbol the module lacks or none maps to none" {
+    let entries = vm_test_entries(tre_module(), [tre_sym(4), tre_sym(1), tre_sym(9), Option<compiler.SymbolHash>.None])
+    assert entries.len() == 4
+    assert entries[0] is Option.Some { value: 4 }
+    assert entries[1] is Option.Some { value: 1 }
+    assert entries[2] is Option.None
+    assert entries[3] is Option.None
+}
+
+test "a heap budget spent on the VM falls back: the VM charges allocations native code does not" {
+    assert !vm_trap_final(compiler.BirTrapKind.HeapBudgetExceeded) && vm_trap_final(compiler.BirTrapKind.AssertionFailed) && vm_trap_final(compiler.BirTrapKind.Deadlock)
+    assert vm_trap_final(compiler.BirTrapKind.RequiresViolation) && vm_trap_final(compiler.BirTrapKind.EnsuresViolation) && vm_trap_final(compiler.BirTrapKind.ShiftOutOfBounds)
+}
+
+/// 0 calls 1 calls 2 (the gap), 3 calls 4, and 5 calls out of the program.
+test "vm_gap_reach: a case reaching a gapped unit runs natively, its caller too, and an unreached one stays on the VM" {
+    let succ: Vec<Vec<Option<u64>>> = [[.Some(1u64)], [.Some(2u64)], [], [.Some(4u64)], [], [.None]]
+    let got = vm_gap_reach(succ, [.Some(2u64)], [4u64], [.Some(0u64), .Some(1u64), .Some(3u64), .Some(5u64), .None])
+    assert got == [true, true, false, false, true]
+}
+
+test "vm_gap_reach: a gap with no unit, or one in the runtime, sends every case native" {
+    let succ: Vec<Vec<Option<u64>>> = [[.Some(1u64)], [], []]
+    assert vm_gap_reach(succ, [.None], [], [.Some(0u64), .Some(2u64)]) == [true, true]
+    assert vm_gap_reach(succ, [.Some(2u64)], [2u64], [.Some(0u64), .Some(1u64)]) == [true, true]
+    assert vm_gap_reach(succ, [], [2u64], [.Some(0u64), .Some(1u64)]) == [false, false]
+}
+
+test "vm_gap_reach and native_trap_site distinguish Some(0) from None and vm_target_os matches typed tags" {
+    let clean_zero: Vec<Vec<Option<u64>>> = [[], [.Some(0u64)], [.None]]
+    assert vm_gap_reach(clean_zero, [], [], [.Some(0u64), .None]) == [false, true]
+    assert vm_gap_reach(clean_zero, [.Some(0u64)], [], [.Some(0u64), .Some(1u64), .Some(2u64), .None]) == [true, true, false, true]
+    let empty: Vec<Vec<Option<u64>>> = []
+    assert vm_gap_reach(empty, [], [], [.Some(0u64), .None]) == [true, true]
+
+    assert native_trap_site("blood failure: assert failed in t (site 0)") is .Some(0u32)
+    assert native_trap_site("blood failure: assert failed in t (site 753)") is .Some(753u32)
+    assert native_trap_site("blood failure: assert failed in t") is .None
+    assert native_trap_site("blood failure: assert failed in t (site 4294967295)") is .None
+
+    assert vm_target_os("custom-linux") == .Some(compiler.target_os_tag(compiler.LlvmTarget.X86_64Linux))
+    assert vm_target_os("custom-windows") == .Some(compiler.target_os_tag(compiler.LlvmTarget.X86_64Windows))
+    assert vm_target_os("custom-wasm") == .Some(compiler.target_os_tag(compiler.LlvmTarget.Wasm32Unknown))
+    assert vm_target_os("custom-darwin") == .Some(compiler.target_os_tag(compiler.LlvmTarget.Aarch64MacOs))
+}
+
+test "vm_cutover_limit_ms bounds non-zero deadlines at VM_TEST_CUTOVER_MS" {
+    assert vm_cutover_limit_ms(0u64) == 0u64
+    assert vm_cutover_limit_ms(1u64) == 1u64
+    assert vm_cutover_limit_ms(VM_TEST_CUTOVER_MS) == VM_TEST_CUTOVER_MS
+    assert vm_cutover_limit_ms(30000u64) == VM_TEST_CUTOVER_MS
+}
+
+test "drive test_runner: budgets default to 30 s and yield to env, flag and per-test overrides" {
+    assert TimeoutConfig.defaults().default_ms() == 30000
+    assert TimeoutConfig.parse_ms("1200") is Option.Some
+    assert TimeoutConfig.parse_ms("abc") is Option.None
+    assert TimeoutConfig.parse_ms("") is Option.None
+    let env = TimeoutConfig.with_env_raw(TimeoutConfig.defaults(), "1500", false)
+    let bad_env = TimeoutConfig.with_env_raw(TimeoutConfig.defaults(), "soon", false)
+    let no_env = TimeoutConfig.with_env_raw(TimeoutConfig.defaults(), "", false)
+    assert TimeoutConfig.limit_for(env, "t.any") is TimeoutPolicy.Default { ms: 1500 }
+    assert TimeoutConfig.limit_for(bad_env, "t.any") is TimeoutPolicy.Implicit
+    assert TimeoutConfig.limit_for(no_env, "t.any") is TimeoutPolicy.Implicit
+    assert TimeoutConfig.with_env_raw(TimeoutConfig.defaults(), "", true).default_ms() == 60000
+    assert TimeoutConfig.with_env_raw(TimeoutConfig.defaults(), "soon", true).default_ms() == 60000
+    assert TimeoutConfig.with_env_raw(TimeoutConfig.defaults(), "1500", true).default_ms() == 1500
+    let flagged = TimeoutConfig.with_default_ms(TimeoutConfig.defaults(), 900)
+    assert TimeoutConfig.limit_for(flagged, "t.any") is TimeoutPolicy.Default { ms: 900 }
+    let budgeted = TimeoutConfig.with_budget_ms(flagged, "t.slow", 120000)
+    assert TimeoutConfig.limit_for(budgeted, "t.slow") is TimeoutPolicy.Budget { ms: 120000 }
+    assert TimeoutConfig.limit_for(budgeted, "t.other") is TimeoutPolicy.Default { ms: 900 }
+    assert TimeoutPolicy.ms(TimeoutPolicy.Budget { ms: 42 }) == 42
+}
+
+test "drive test_runner: a CLI --timeout replaces the run default, keeps per-test budgets, and outranks a sanitizer doubling" {
+    let env = TimeoutConfig.with_env_raw(TimeoutConfig.defaults(), "", true)
+    assert env.default_ms() == 60000
+    let cli = TimeoutConfig.with_cli(env.clone(), TestTimeouts { default_ms: Option.Some { value: 4000u64 } })
+    assert TimeoutConfig.limit_for(cli, "t.any") is TimeoutPolicy.Default { ms: 4000 }
+    let budgeted = TimeoutConfig.with_cli(env.clone(), TestTimeouts { default_ms: Option.Some { value: 4000u64 }, per_test: [("t.slow", 90000u64)] })
+    assert TimeoutConfig.limit_for(budgeted, "t.slow") is TimeoutPolicy.Budget { ms: 90000 }
+    assert TimeoutConfig.limit_for(budgeted, "t.other") is TimeoutPolicy.Default { ms: 4000 }
+    assert TimeoutConfig.with_cli(env.clone(), TestTimeouts {}).default_ms() == 60000
+    let only_one = TimeoutConfig.with_cli(TimeoutConfig.defaults(), TestTimeouts { per_test: [("t.slow", 250u64)] })
+    assert TimeoutConfig.limit_for(only_one, "t.slow") is TimeoutPolicy.Budget { ms: 250 }
+    assert TimeoutConfig.limit_for(only_one, "t.other") is TimeoutPolicy.Implicit
+}
+
+test "only the implicit sanitizer deadline has a smaller contradiction budget" {
+    let env = TimeoutConfig.with_env_raw(TimeoutConfig.defaults(), "", true)
+    let scoped = TimeoutConfig.with_cli(env.clone(), TestTimeouts { per_test: [("t.slow", 60000u64)] })
+    let implicit = scoped.limit_for("t.other")
+    assert implicit.ms() == 60000 && implicit.input_ms() == 30000
+    let cli = TimeoutConfig.with_cli(env, TestTimeouts { default_ms: .Some(60000u64) })
+    let explicit = TimeoutConfig.with_env_raw(TimeoutConfig.defaults(), "60000", true)
+    for policy in [cli.limit_for("t.any"), explicit.limit_for("t.any"), scoped.limit_for("t.slow")] {
+        assert policy.ms() == 60000 && policy.input_ms() == 60000
+    }
+}
+
+test "drive test_runner: BLOOD_JOBS parses positive integers, clamps to max, and falls back on bad input" {
+    assert parse_test_jobs("", 8) == 8
+    assert parse_test_jobs("0", 8) == 8
+    assert parse_test_jobs("nope", 8) == 8
+    assert parse_test_jobs("1", 8) == 1
+    assert parse_test_jobs("4", 8) == 4
+    assert parse_test_jobs("999", 8) == TEST_JOBS_MAX
+    assert parse_test_jobs("+4", 8) == 4
+    assert parse_test_jobs("99999999999999999999999", 8) == TEST_JOBS_MAX
+    assert parse_test_jobs("4x", 8) == 8
+    assert parse_test_jobs("", 0) == 1
+}
+
+/// POSIX `setenv`/`unsetenv` and Windows `_putenv_s` helpers used by host-env runner tests below.
+@target(os: "linux", os: "macos")
+pub extern service TestEnv {
+    fn setenv(name: str, value: str, overwrite: i32) -> i32 = "setenv";
+    fn unsetenv(name: str) -> i32 = "unsetenv";
+}
+
+@target(os: "windows")
+pub extern service TestEnvWin {
+    fn putenv_s(name: str, value: str) -> i32 = "_putenv_s";
+}
+
+pub fn tr_env_set(name: str, value: str) {
+    if std.os.target() is .Windows {
+        provide { TestEnvWin } { let _rc: i32 = TestEnvWin.putenv_s(name, value) }
+    } else {
+        provide { TestEnv } { let _rc: i32 = TestEnv.setenv(name, value, 1) }
+    }
+}
+
+pub fn tr_env_clear(name: str) {
+    if std.os.target() is .Windows {
+        provide { TestEnvWin } { let _rc: i32 = TestEnvWin.putenv_s(name, "") }
+    } else {
+        provide { TestEnv } { let _rc: i32 = TestEnv.unsetenv(name) }
+    }
+}
+
+priv fn tr_env_dump_cmd() -> std.sys.Command {
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("cmd.exe")
+        std.sys.arg(mut cmd, "/c")
+        std.sys.arg(mut cmd, "set")
+        cmd
+    } else {
+        std.sys.command("/usr/bin/env")
+    }
+}
+
+priv fn tr_env_output_has(stdout: str, name: str, want: str, os: ChildEnvOs) -> bool {
+    for line in stdout.split("\n") {
+        let trimmed = if line.len > 0u64 && line.byte(line.len - 1u64) == 13u8 { line[0u64..line.len - 1u64] } else { line }
+        if env_entry_match_eq(trimmed, name, os) is .Some(eq) && trimmed[eq + 1u64..trimmed.len] == want { return true }
+    }
+    false
+}
+
+priv fn tr_opt_bytes_eq(a: Option<std.bytes.Bytes>, b: Option<std.bytes.Bytes>) -> bool {
+    match a {
+        .Some(ab) => match b {
+            .Some(bb) => std.bytes.eq(ab.view_of(), bb.view_of())
+            .None => false
+        }
+        .None => b is .None
+    }
+}
+
+/// A spawned test child inherits the run's store and branch via `test_host_env_for_store`, which
+/// injects per-child [[TestStoreEnv]] defaults without mutating the parent environment; strict
+/// non-empty parent values (read via `blood.drive_core.env_text`) win over supplied defaults.
+test "drive test_runner: a test child inherits the run's store and branch" {
+    provide { std.os.Libc } {
+        let saved_db_raw = provide { std.sys.SystemEnv } { std.sys.Env.var_bytes(WS_TEST_DB_ENV) }
+        let saved_br_raw = provide { std.sys.SystemEnv } { std.sys.Env.var_bytes(WS_TEST_BRANCH_ENV) }
+        let saved_cc_raw = provide { std.sys.SystemEnv } { std.sys.Env.var_bytes(WS_TEST_COMPILER_ENV) }
+        let saved_db = blood.drive_core.env_text(WS_TEST_DB_ENV)
+        let saved_br = blood.drive_core.env_text(WS_TEST_BRANCH_ENV)
+        let saved_cc = blood.drive_core.env_text(WS_TEST_COMPILER_ENV)
+        let cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
+        let store = TestStoreEnv { db: "/proof/store", branch: "proof-branch", compiler: "/proof/blood" }
+        let env = test_host_env_for_store(.Some(store), cwd)
+        let cmd = tr_env_dump_cmd()
+        cmd.env = .Some(env)
+        let env_out: std.sys.Output = provide { std.sys.SystemProcess } {
+            std.sys.Process.run_status(cmd)?
+        }
+        let os = host_child_env_os()
+        let want_db = if saved_db != "" { abs_against(saved_db, cwd) } else { "/proof/store" }
+        let want_br = if saved_br != "" { saved_br } else { "proof-branch" }
+        let want_cc = if saved_cc != "" { abs_against(saved_cc, cwd) } else { "/proof/blood" }
+        assert tr_env_output_has(env_out.stdout, WS_TEST_DB_ENV, want_db, os)
+        assert tr_env_output_has(env_out.stdout, WS_TEST_BRANCH_ENV, want_br, os)
+        assert tr_env_output_has(env_out.stdout, WS_TEST_COMPILER_ENV, want_cc, os)
+        assert tr_opt_bytes_eq(saved_db_raw, provide { std.sys.SystemEnv } { std.sys.Env.var_bytes(WS_TEST_DB_ENV) })
+        assert tr_opt_bytes_eq(saved_br_raw, provide { std.sys.SystemEnv } { std.sys.Env.var_bytes(WS_TEST_BRANCH_ENV) })
+        assert tr_opt_bytes_eq(saved_cc_raw, provide { std.sys.SystemEnv } { std.sys.Env.var_bytes(WS_TEST_COMPILER_ENV) })
+        let merged = apply_test_store_env_entries(
+            ["BLOOD_WS_TEST_DB=/kept", "BLOOD_WS_TEST_BRANCH=proof-branch"],
+            TestStoreEnv { db: "/kept", branch: "proof-branch", compiler: "" },
+            TestStoreEnv { db: "/ignored", branch: "ignored-branch", compiler: "/proof/blood" },
+            "/w", .Posix,
+        )
+        assert merged.contains("BLOOD_WS_TEST_DB=/kept")
+        assert merged.contains("BLOOD_WS_TEST_BRANCH=proof-branch")
+        assert merged.contains("BLOOD_WS_TEST_COMPILER=/proof/blood")
+        assert merged.len() == 3u64
+    }
+}
+
+/// Put `name` back exactly as it was: cleared when it was unset, its old value otherwise.
+pub fn tr_env_restore(name: str, saved: str) {
+    if saved.len == 0 { tr_env_clear(name) } else { tr_env_set(name, saved) }
+}
+
+/// The batch runner sets no env of its own, so the sanitizer flags a run's receipt key was computed
+/// from are the flags the child's allocator reads: a `BLOOD_RT_SCRUB` run can never execute
+/// unscrubbed and pass behind a plain key.
+test "drive test_runner: a batch child inherits the run's sanitizer flags" {
+    provide { std.os.Libc } {
+        let saved_p = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_RT_SCRUB") } ?? ""
+        let saved_n = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_RT_NOCACHE") } ?? ""
+        tr_env_clear("BLOOD_RT_SCRUB")
+        tr_env_clear("BLOOD_RT_NOCACHE")
+        let plain: Vec<std.sys.Output> = provide { std.sys.SystemProcess } { std.sys.run_batch([tr_env_dump_cmd()], 1u64)? }
+        tr_env_set("BLOOD_RT_SCRUB", "1")
+        tr_env_set("BLOOD_RT_NOCACHE", "1")
+        let flagged: Vec<std.sys.Output> = provide { std.sys.SystemProcess } { std.sys.run_batch([tr_env_dump_cmd()], 1u64)? }
+        tr_env_restore("BLOOD_RT_SCRUB", saved_p)
+        tr_env_restore("BLOOD_RT_NOCACHE", saved_n)
+        assert plain.len() == 1 && plain[0].status is std.sys.Exit.Code { code: 0 }
+        assert !plain[0].stdout.contains("BLOOD_RT_SCRUB=1") && !plain[0].stdout.contains("BLOOD_RT_NOCACHE=1")
+        assert flagged.len() == 1 && flagged[0].status is std.sys.Exit.Code { code: 0 }
+        assert flagged[0].stdout.contains("BLOOD_RT_SCRUB=1") && flagged[0].stdout.contains("BLOOD_RT_NOCACHE=1")
+    }
+}
+
+test "drive test_runner: apply_test_store_env_entries absolutizes relative paths and Pure scrubs env" {
+    let merged = apply_test_store_env_entries(
+        ["BLOOD_TEST_CUSTOM_HOST_VAR=keep-me", "BLOOD_WS_TEST_DB="],
+        TestStoreEnv {},
+        TestStoreEnv { db: "./rel-store", branch: "rel-branch", compiler: "" },
+        "/work", .Posix,
+    )
+    let merged_db: Vec<str> = [e.clone() for e in merged if e.starts_with("BLOOD_WS_TEST_DB=")]
+    assert merged_db.len() == 1u64 && merged_db[0] == "BLOOD_WS_TEST_DB=/work/rel-store"
+    assert merged.contains("BLOOD_WS_TEST_BRANCH=rel-branch")
+    assert merged.contains("BLOOD_TEST_CUSTOM_HOST_VAR=keep-me")
+    let has_cc = for e in merged { if e.starts_with("BLOOD_WS_TEST_COMPILER=") { break true } } else { false }
+    assert !has_cc
+    let inherited: Vec<str> = ["BLOOD_TEST_CUSTOM_HOST_VAR=keep-me", "BLOOD_WS_TEST_DB=/work/rel-store"]
+    let os = host_child_env_os()
+    let pure_env = test_child_env_for(blood.query.TestTier.Pure, "/tmp/case-0", inherited.clone(), os)
+    let home_ok = if std.os.target() is .Windows { pure_env.contains("USERPROFILE=/tmp/case-0") } else { pure_env.contains("HOME=/nonexistent") }
+    assert home_ok && pure_env.contains("TZ=UTC") && pure_env.contains("TMPDIR=/tmp/case-0")
+    assert !pure_env.contains("BLOOD_TEST_CUSTOM_HOST_VAR=keep-me")
+    assert !pure_env.contains("BLOOD_WS_TEST_DB=/work/rel-store")
+    let host_env = test_child_env_for(blood.query.TestTier.HostEffectful, "/tmp/case-0", inherited.clone(), os)
+    assert host_env.contains("BLOOD_TEST_CUSTOM_HOST_VAR=keep-me")
+    assert host_env.contains("BLOOD_WS_TEST_DB=/work/rel-store")
+}
+
+test "drive test_runner: apply_test_store_env_entries absolutizes pre-set paths, handles duplicates, and folds ASCII on Windows" {
+    provide { std.os.Libc } {
+        let preset = apply_test_store_env_entries(
+            ["BLOOD_WS_TEST_DB=./preset-store", "BLOOD_WS_TEST_COMPILER=bin/blood-rel"],
+            TestStoreEnv { db: "./preset-store", branch: "", compiler: "bin/blood-rel" },
+            TestStoreEnv { db: "/ignored-store", branch: "b", compiler: "/ignored-cc" },
+            "/work", .Posix,
+        )
+        assert preset.contains("BLOOD_WS_TEST_DB=/work/preset-store")
+        assert preset.contains("BLOOD_WS_TEST_COMPILER=/work/bin/blood-rel")
+        assert preset.contains("BLOOD_WS_TEST_BRANCH=b")
+        assert preset.len() == 3u64
+        let dotted = apply_test_store_env_entries(
+            ["BLOOD_WS_TEST_DB=.", "BLOOD_WS_TEST_COMPILER=/abs/blood"],
+            TestStoreEnv { db: ".", branch: "", compiler: "/abs/blood" },
+            TestStoreEnv { db: "/ignored-store", branch: "", compiler: "/ignored-cc" },
+            "/work", .Posix,
+        )
+        assert dotted.contains("BLOOD_WS_TEST_DB=/work")
+        assert dotted.contains("BLOOD_WS_TEST_COMPILER=/abs/blood")
+        assert dotted.contains("BLOOD_WS_TEST_BRANCH=")
+        assert dotted.len() == 3u64
+        let dup = apply_test_store_env_entries(
+            ["BLOOD_WS_TEST_DB=./first", "BLOOD_WS_TEST_DB=./second"],
+            TestStoreEnv { db: "./first", branch: "", compiler: "" },
+            TestStoreEnv {},
+            "/work", .Posix,
+        )
+        let dup_db: Vec<str> = [e.clone() for e in dup if e.starts_with("BLOOD_WS_TEST_DB=")]
+        assert dup_db.len() == 1u64 && dup_db[0] == "BLOOD_WS_TEST_DB=/work/first"
+        assert dup.contains("BLOOD_WS_TEST_BRANCH=")
+        let win = apply_test_store_env_entries(
+            ["blood_ws_test_db=./win-rel", "BLOOD_WS_TEST_BRANCH=custom"],
+            TestStoreEnv { db: "./win-rel", branch: "custom", compiler: "" },
+            TestStoreEnv { db: "/ignored-store", branch: "ignored-branch", compiler: "" },
+            "/work", .Windows,
+        )
+        assert win.len() == 2u64
+        assert win.contains("BLOOD_WS_TEST_DB=/work/win-rel")
+        assert !win.contains("blood_ws_test_db=./win-rel")
+        assert win.contains("BLOOD_WS_TEST_BRANCH=custom")
+        assert !win.contains("BLOOD_WS_TEST_BRANCH=ignored-branch")
+        let lossy = apply_test_store_env_entries(
+            ["BLOOD_WS_TEST_COMPILER=\u{FFFD}"],
+            TestStoreEnv {},
+            TestStoreEnv { db: "", branch: "main", compiler: "./bin/blood" },
+            "/work", .Posix,
+        )
+        let lossy_cc: Vec<str> = [e.clone() for e in lossy if e.starts_with("BLOOD_WS_TEST_COMPILER=")]
+        assert lossy_cc.len() == 1u64 && lossy_cc[0] == "BLOOD_WS_TEST_COMPILER=/work/bin/blood"
+        assert lossy.contains("BLOOD_WS_TEST_BRANCH=main")
+        let no_env_posix: Vec<str> = []
+        let empty_br_posix = apply_test_store_env_entries(move no_env_posix, TestStoreEnv {}, TestStoreEnv {}, "/work", .Posix)
+        assert empty_br_posix.len() == 1u64 && empty_br_posix.contains("BLOOD_WS_TEST_BRANCH=")
+        let empty_br_win = apply_test_store_env_entries(
+            ["blood_ws_test_branch=old"],
+            TestStoreEnv {},
+            TestStoreEnv {},
+            "/work", .Windows,
+        )
+        assert empty_br_win.len() == 0u64
+        let empty_first = apply_test_store_env_entries(
+            ["BLOOD_WS_TEST_DB=", "BLOOD_WS_TEST_DB=/second"],
+            TestStoreEnv {},
+            TestStoreEnv { db: "./fb", branch: "m", compiler: "" },
+            "/work", .Posix,
+        )
+        let empty_first_db: Vec<str> = [e.clone() for e in empty_first if e.starts_with("BLOOD_WS_TEST_DB=")]
+        assert empty_first_db.len() == 1u64 && empty_first_db[0] == "BLOOD_WS_TEST_DB=/work/fb"
+        let matching_first = apply_test_store_env_entries(
+            ["BLOOD_WS_TEST_DB=/same", "BLOOD_WS_TEST_DB=/other"],
+            TestStoreEnv { db: "/same", branch: "m", compiler: "" },
+            TestStoreEnv {},
+            "/work", .Posix,
+        )
+        let matching_first_db: Vec<str> = [e.clone() for e in matching_first if e.starts_with("BLOOD_WS_TEST_DB=")]
+        assert matching_first_db.len() == 1u64 && matching_first_db[0] == "BLOOD_WS_TEST_DB=/same"
+        let win_case = apply_test_store_env_entries(
+            ["blood_ws_test_branch=custom"],
+            TestStoreEnv { db: "", branch: "custom", compiler: "" },
+            TestStoreEnv {},
+            "/work", .Windows,
+        )
+        assert win_case == ["blood_ws_test_branch=custom"]
+        assert tr_env_output_has("blood_ws_test_branch=custom\r\n", WS_TEST_BRANCH_ENV, "custom", .Windows)
+        assert !tr_env_output_has("blood_ws_test_branch=custom\r\n", WS_TEST_BRANCH_ENV, "custom", .Posix)
+        let saved_db = blood.drive_core.env_text(WS_TEST_DB_ENV)
+        let base = test_host_env()
+        let plain = test_host_env_for_store(.None, "/work")
+        assert plain.eq(base)
+        let os = host_child_env_os()
+        if saved_db != "" {
+            let db_seen = for e in plain {
+                if env_entry_match_eq(e, WS_TEST_DB_ENV, os) is .Some(eq) && e[eq + 1u64..e.len] == saved_db { break true }
+            } else { false }
+            assert db_seen
+        }
+        assert blood.drive_core.env_text(WS_TEST_DB_ENV) == saved_db
+    }
+}
+
+test "c3_exit_outcome reports non-UTF-8 assertion operands without trapping" {
+    let out = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "", timed_out: false }
+    let head = "blood failure: assert failed in paths (site 17)\n"
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(head)
+    // A stray continuation byte directly after the opening quote used to trap on slicing.
+    raw.push_bytes(b"\"\x80a\xff.txt\" != \"other\"")
+    assert match c3_exit_outcome(out, raw.view_of(), 1, 1000) {
+        .Fail { site, message, .. } => site == 17 && message == "$head\"\\x80a\\xff.txt\" != \"other\""
+        _ => false
+    }
+    let long = std.bytes.Bytes.new()
+    long.push_str(head)
+    long.push_bytes(b"\"\x80a\xff.txt\" != \"")
+    for _ in 0..26 { long.push_str("0123456789") }
+    long.push_str("\"\n")
+    assert match c3_exit_outcome(out, long.view_of(), 1, 1000) {
+        .Fail { site, message, .. } => site == 17 && message.contains("\\x80a") && message.contains("(len 260)") && !message.contains("first diff at byte")
+        _ => false
+    }
+}
+
+test "c3_exit_outcome bounds >200B native string assertion lines while preserving short ones" {
+    let short_msg = "blood failure: assert failed in t.short (site 5)\n\"left\" != \"right\"\n"
+    let short_out = std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: short_msg.clone(), timed_out: false }
+    assert match c3_exit_outcome(short_out, short_msg, 1u64, 1000u64) {
+        blood.drive_core.TestOutcome.Fail { message, site, .. } => site == 5u32 && message == short_msg
+        _ => false
+    }
+
+    let big_l = ""
+    let big_r = ""
+    for _i: u64 in 0..26 {
+        big_l = "${big_l}aaaaaaaaaa"
+        big_r = "${big_r}bbbbbbbbbb"
+    }
+    let raw_big = "blood failure: assert failed in t.big (site 9)\n\"${big_l}\" != \"${big_r}\"\n"
+    let big_out = std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: raw_big.clone(), timed_out: false }
+    assert match c3_exit_outcome(big_out, raw_big, 1u64, 1000u64) {
+        blood.drive_core.TestOutcome.Fail { message, site, .. } => {
+            site == 9u32
+                && message.contains("… (len 260) != ")
+                && message.ends_with("first diff at byte 0 (line 1, col 1)\n")
+                && message.len < 600u64
+        }
+        _ => false
+    }
+}
+
+test "windows runner: abs_against preserves drive-letter and UNC paths without cwd mangling" {
+    assert abs_against("C:\\foo\\tbin.exe", "D:\\work") == "C:\\foo\\tbin.exe"
+    assert abs_against("C:/foo/tbin.exe", "D:/work") == "C:/foo/tbin.exe"
+    assert abs_against("\\\\server\\share\\tbin.exe", "D:\\work") == "\\\\server\\share\\tbin.exe"
+    assert abs_against("/tmp/tbin.bin", "/work") == "/tmp/tbin.bin"
+    assert abs_against("rel/tbin.exe", "D:\\work") == "D:\\work/rel/tbin.exe"
+    assert abs_against("./rel/tbin.exe", "D:\\work") == "D:\\work/rel/tbin.exe"
+    assert abs_against(".\\rel\\tbin.exe", "D:\\work") == "D:\\work/rel\\tbin.exe"
+    assert abs_against(".", "D:\\work") == "D:\\work"
+}
+
+test "windows runner: test_child_env_for preserves Win32 system vars and per-case temp/profile dirs" {
+    let inherited: Vec<str> = [
+        "SystemRoot=C:\\Windows",
+        "windir=C:\\Windows",
+        "ComSpec=C:\\Windows\\system32\\cmd.exe",
+        "PATHEXT=.COM;.EXE;.BAT;.CMD",
+        "OS=Windows_NT",
+        "PROCESSOR_ARCHITECTURE=AMD64",
+        "BLOOD_RT_SCRUB=1",
+        "SECRET_TOKEN=must_be_scrubbed",
+        "USERPROFILE=C:\\Users\\real",
+        "LOCALAPPDATA=C:\\Users\\real\\AppData\\Local",
+        "APPDATA=C:\\Users\\real\\AppData\\Roaming",
+    ]
+    let case_dir = "C:\\Temp\\b2-test\\c-0"
+    let env = test_child_env_for(blood.query.TestTier.Pure, case_dir, move inherited.clone(), ChildEnvOs.Windows)
+    assert env.contains("SystemRoot=C:\\Windows")
+    assert env.contains("windir=C:\\Windows")
+    assert env.contains("ComSpec=C:\\Windows\\system32\\cmd.exe")
+    assert env.contains("PATHEXT=.COM;.EXE;.BAT;.CMD")
+    assert env.contains("OS=Windows_NT")
+    assert env.contains("PROCESSOR_ARCHITECTURE=AMD64")
+    assert env.contains("BLOOD_RT_SCRUB=1")
+    assert env.contains("TEMP=C:\\Temp\\b2-test\\c-0")
+    assert env.contains("TMP=C:\\Temp\\b2-test\\c-0")
+    assert env.contains("TMPDIR=C:\\Temp\\b2-test\\c-0")
+    assert env.contains("USERPROFILE=C:\\Temp\\b2-test\\c-0")
+    assert env.contains("LOCALAPPDATA=C:\\Temp\\b2-test\\c-0")
+    assert env.contains("APPDATA=C:\\Temp\\b2-test\\c-0")
+    assert env.contains("PATH=C:\\Windows\\System32;C:\\Windows")
+    assert !env.contains("SECRET_TOKEN=must_be_scrubbed")
+    assert !env.contains("USERPROFILE=C:\\Users\\real")
+    assert !env.contains("LOCALAPPDATA=C:\\Users\\real\\AppData\\Local")
+    assert !env.contains("APPDATA=C:\\Users\\real\\AppData\\Roaming")
+
+    let host_env = test_child_env_for(blood.query.TestTier.HostEffectful, case_dir, move inherited, ChildEnvOs.Windows)
+    assert host_env.contains("SECRET_TOKEN=must_be_scrubbed")
+
+    // Mixed-case BLOOD_RT_* sanitizer flags on Windows are canonicalized to uppercase in child env
+    // so driver cache keys and child allocator env parsing never diverge; POSIX remains case-sensitive.
+    let mixed: Vec<str> = [
+        "SystemRoot=C:\\Windows",
+        "blood_rt_scrub=1",
+        "Blood_Rt_Nocache=1",
+    ]
+    let win_mixed = test_child_env_for(blood.query.TestTier.Pure, case_dir, move mixed.clone(), ChildEnvOs.Windows)
+    assert win_mixed.contains("BLOOD_RT_SCRUB=1")
+    assert win_mixed.contains("BLOOD_RT_NOCACHE=1")
+    assert !win_mixed.contains("blood_rt_scrub=1")
+    assert !win_mixed.contains("Blood_Rt_Nocache=1")
+    let posix_mixed = test_child_env_for(blood.query.TestTier.Pure, "/tmp/c-0", move mixed, ChildEnvOs.Posix)
+    assert !posix_mixed.contains("BLOOD_RT_SCRUB=1") && !posix_mixed.contains("blood_rt_scrub=1")
+}
+
+priv fn tr_run_probe(t: SelectedTest, p: TestPolicy, v: ValidatedNativeCase, bin: str) -> TestObservation needs { std.os.Libc } {
+    run_tests_batch(t, p, v, NativeExec.Binary(bin.clone()))
+}
+
+test "native run_tests_batch rings all 8 seeds, preserves Single 1-arg ABI, and refuses VM-only plans" {
+    if std.os.target() is .Windows { return () }
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let dir = std.os.temp_dir("/tmp", "te-native-seed-ring")?
+        defer { let _ = (try std.os.remove_all(dir.clone())).ok() }
+        let disk = blood.drive_core.system_disk()
+        let log_file = "${dir}/visits.log"
+        let bin = "${dir}/probe.sh"
+        let script = std.text.join([
+            "#!/bin/sh",
+            "printf '%s\\n' \"$*\" >> '${log_file}'",
+            "printf 'out:%s\\n' \"$*\"",
+            "if [ \"$1\" = \"0\" ]; then",
+            "  [ \"$#\" -eq 1 ] || exit 9",
+            "  printf 'BLOOD_TEST_DONE1' >\"$$BLOOD_TEST_DONE\"",
+            "  exit 0",
+            "fi",
+            "if [ -f '${dir}/fail_seed' ] && [ \"$2\" = \"$(cat '${dir}/fail_seed')\" ]; then",
+            "  echo 'blood trap: division_by_zero' >&2",
+            "  exit 101",
+            "fi",
+            "printf 'BLOOD_TEST_DONE1' >\"$$BLOOD_TEST_DONE\"",
+            "exit 0",
+            "",
+        ], "\n")
+        blood.drive_core.disk_replace(mut disk, bin.clone(), std.bytes.of_str(script))?
+        let _ = provide { CdFastMode } { CdFastMode.chmod(bin.clone(), 493u32)? }
+
+        let widths: Vec<u64> = [1u64 << 16, 2u64, 1u64 << 24]
+        let cone_single = blood.query.TestConeSpec.of(blood.query.TestTier.Pure, "", blood.query.cd_lin(9101), blood.query.cd_hash(9101))
+        let cone_seeded = blood.query.TestConeSpec.of(blood.query.TestTier.Pure, "", blood.query.cd_lin(9102), blood.query.cd_hash(9102))
+        let pol = TestPolicy { engine: .Native, jobs: 4u64, output: true }
+        let t_single = SelectedTest {
+            name: "app.plain",
+            target: "",
+            cone: cone_single,
+            abi: blood.query.TestCasePlan.single(),
+            limit_ms: 5000u64,
+            engine: .Native,
+            span: SimSpan { start: 0u64, count: 1u64 },
+            process: false,
+        }
+        let t_seeded = SelectedTest {
+            name: "app.seeded space",
+            target: "",
+            cone: cone_seeded,
+            abi: blood.query.TestCasePlan.seeded(widths.clone(), false),
+            limit_ms: 5000u64,
+            engine: .Native,
+            span: SimSpan { start: 0u64, count: TEST_SEED_RING },
+            process: false,
+        }
+        let v_single = ValidatedNativeCase { test_def: cone_single.test_def, dispatch: 0u32 }
+        let v_seeded = ValidatedNativeCase { test_def: cone_seeded.test_def, dispatch: 1u32 }
+
+        // 1. Clean 8-seed ring + Single sibling: Single gets zero extra words ("0"), Seeded visits 0..7 with exact tape draws and concatenates stdout.
+        let out_single = tr_run_probe(t_single, pol, v_single, bin)
+        assert out_single.stop is .Complete && out_single.ran == 1u64 && out_single.stdout == "out:0\n"
+        let out_seeded = tr_run_probe(t_seeded, pol, v_seeded, bin)
+        let want_out = ""
+        let want_lines: Vec<str> = ["0"]
+        for s: u64 in 0u64..TEST_SEED_RING {
+            let t = std.tape.fresh(s)
+            let w0 = t.pick(1u64 << 16)
+            let w1 = t.pick(2u64)
+            let w2 = t.pick(1u64 << 24)
+            let line = "1 ${s} ${w0} ${w1} ${w2}"
+            want_lines.push(line.clone())
+            want_out.push("out:${line}\n")
+        }
+        assert out_seeded.stop is .Complete && out_seeded.ran == TEST_SEED_RING && out_seeded.stdout == want_out
+        let raw_visits = blood.drive_core.disk_read(mut disk, log_file.clone())?
+        let visit_text = std.text.from_utf8_lossy(raw_visits.view_of())
+        for wl in want_lines { assert visit_text.contains("${wl}\n") }
+
+        // 2. Force each seed 0..7 to fail in turn: must report the exact failing seed and shell-quoted `bt1_` replay token.
+        for bad_s: u64 in 0u64..TEST_SEED_RING {
+            blood.drive_core.disk_replace(mut disk, "${dir}/fail_seed", std.bytes.of_str("${bad_s}"))?
+            let fail_obs = tr_run_probe(t_seeded, pol, v_seeded, bin)
+            let t = std.tape.fresh(bad_s)
+            let d0 = t.pick(1u64 << 16)
+            let d1 = t.pick(2u64)
+            let d2 = t.pick(1u64 << 24)
+            let want_tok = std.tape.replay_token("app.seeded space", bad_s, [d0, d1, d2])
+            assert fail_obs.stop is .Failed
+                && fail_obs.ran == bad_s + 1u64
+                && fail_obs.seed == .Some(bad_s)
+                && fail_obs.detail.contains("division_by_zero")
+                && fail_obs.original == want_tok
+                && fail_obs.rerun.contains("blood test --replay ${sim_shell_arg(want_tok)}")
+        }
+        std.os.unlink_quiet("${dir}/fail_seed")
+
+        // 3. VM-only (wide tape / fiber) and 0-count spans refuse natively instead of silently passing.
+        let bad_cases: Vec<SelectedTest> = [
+            SelectedTest { abi: blood.query.TestCasePlan.seeded([256u64], true), ..t_seeded.clone() },
+            SelectedTest { abi: blood.query.TestCasePlan { kind: blood.query.TestCaseKind.Single, uses_fibers: true }, ..t_seeded.clone() },
+            SelectedTest { span: SimSpan { start: 0u64, count: 0u64 }, ..t_seeded.clone() },
+        ]
+        for bad in bad_cases {
+            let obs = tr_run_probe(bad, pol, v_seeded, bin)
+            assert obs.stop is .Gap
+        }
+        // Width-0 taped plans (both non-prop and prop) enter the native `-p` lane, where a plain
+        // seed-ring stub binary that writes no Done slot fails rather than running as a normal ring.
+        let nonprop_taped = SelectedTest { abi: blood.query.TestCasePlan.seeded([], true), ..t_seeded.clone() }
+        let nonprop_obs = tr_run_probe(nonprop_taped, pol, v_seeded, bin.clone())
+        assert nonprop_obs.stop is .Failed && nonprop_obs.detail.contains("Done")
+        // Same for a width-0 taped prop plan, where a plain seed-ring stub
+        // binary that writes no Done slot fails rather than running as a normal ring.
+        let taped = SelectedTest { abi: blood.query.TestCasePlan.seeded([], true), prop: .Some(blood.PropMeta {}), ..t_seeded.clone() }
+        let taped_obs = tr_run_probe(taped, pol, v_seeded, bin)
+        assert taped_obs.stop is .Failed && taped_obs.detail.contains("Done")
+    }
+}
+
+/// A host case is handed an env too, so `cmd.env` can no longer say which sub-batch a case
+/// belongs to: its case directory does. A batch holding both kinds stays mixed, and both
+/// sub-batches come back in submission order rather than grouped by kind.
+test "drive test_runner: isolation is the case directory, not the child env" {
+    let isolated = std.sys.command("tool")
+    std.sys.in_dir(mut isolated, "/proof/case")
+    let host = std.sys.command("tool")
+    host.env = Option.Some { value: ["PATH=/usr/bin:/bin"] }
+    assert case_isolated(isolated) && !case_isolated(host)
+    assert batch_has_host([isolated.clone(), host.clone()])
+    assert !batch_has_host([isolated.clone()])
+    assert batch_has_host([host.clone()])
+
+    let rows = merge_native_rows(
+        [isolated.clone(), host.clone(), isolated.clone(), host.clone()],
+        move [
+            std.sys.BytesOutput { status: std.sys.Exit.Unknown, stdout: std.bytes.of_str("a") },
+            std.sys.BytesOutput { status: std.sys.Exit.Unknown, stdout: std.bytes.of_str("c") },
+        ],
+        move [
+            std.sys.BytesOutput { status: std.sys.Exit.Unknown, stdout: std.bytes.of_str("b") },
+            std.sys.BytesOutput { status: std.sys.Exit.Unknown, stdout: std.bytes.of_str("d") },
+        ],
+    )
+    assert rows.len() == 4
+    assert std.text.from_utf8_lossy(rows[0].stdout.view_of()) == "a"
+    assert std.text.from_utf8_lossy(rows[1].stdout.view_of()) == "b"
+    assert std.text.from_utf8_lossy(rows[2].stdout.view_of()) == "c"
+    assert std.text.from_utf8_lossy(rows[3].stdout.view_of()) == "d"
+}
+
+test "runner: build_native_case_cmd absolutizes relative TMPDIR and propagates mkdir failure" {
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "p8-f6")?
+        defer { let _ = (try std.os.remove_all(root.clone())).ok() }
+        let cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
+        assert cwd != ""
+
+        // 1. Failing mkdir_all (regular file as batch_dir parent) returns None instead of continuing.
+        let blocker = "${root}/not-a-dir"
+        std.os.replace_file(blocker.clone(), std.bytes.of_str("x"), std.os.Durability.RenameOnly)?
+        let bad_dir = blocker.clone()
+        let host_env: Option<Vec<str>> = Option<Vec<str>>.None
+        assert build_native_case_cmd("/bin/true", 0u32, [], blood.query.TestTier.Pure, 250u64, "case-0", "b2-test", cwd, mut bad_dir, mut host_env) is Option.None
+
+        // 2. HostEffectful leaves batch_dir untouched and caches host_env across calls.
+        let untouched = ""
+        let Option.Some { value: h0 } = build_native_case_cmd("/bin/true", 2u32, [7u64], blood.query.TestTier.HostEffectful, 250u64, "case-0", "b2-test", cwd, mut untouched, mut host_env) else { assert false; return }
+        assert untouched == "" && h0.cwd == "" && h0.args == ["2", "7"] && h0.timeout_ns == 250_000_000u64
+        assert host_env is Option.Some
+        let Option.Some { value: h1 } = build_native_case_cmd("/bin/true", 3u32, [], blood.query.TestTier.HostEffectful, std.u64.MAX, "case-1", "b2-test", cwd, mut untouched, mut host_env) else { assert false; return }
+        assert untouched == "" && h1.timeout_ns == std.u64.MAX && h1.env == h0.env
+
+        // 3. On POSIX, relative TMPDIR and relative pre-existing batch_dir are both absolutized against cwd.
+        if !(std.os.target() is .Windows) && root.starts_with("/") && cwd.starts_with("/") {
+            let depth: u64 = 0u64
+            let in_seg = false
+            for i: u64 in 0u64..cwd.len {
+                let b = cwd.byte(i)
+                if b == 47u8 { in_seg = false }
+                else if !in_seg { depth += 1u64; in_seg = true }
+            }
+            let up = ""
+            for _: u64 in 0u64..depth { up.push("../") }
+            let rel_root = "${up}${root[1u64..root.len]}"
+            let saved_tmp = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
+            defer { tr_env_restore("TMPDIR", saved_tmp) }
+            tr_env_set("TMPDIR", rel_root.clone())
+
+            let batch_dir = ""
+            defer { if batch_dir != "" { let _ = (try std.os.remove_all(batch_dir.clone())).ok() } }
+            let Option.Some { value: c0 } = build_native_case_cmd("/bin/true", 1u32, [9u64], blood.query.TestTier.Pure, 100u64, "case-0", "k2-batch", cwd, mut batch_dir, mut host_env) else { assert false; return }
+            assert batch_dir.starts_with("/") && blood.drive_core.path_is_abs(batch_dir)
+            let expected0 = "${batch_dir}/case-0"
+            assert c0.cwd == expected0 && c0.cwd.starts_with("/")
+            assert (try std.os.lstat(expected0.clone())).is_ok()
+            if c0.env is Option.Some { value: env0 } {
+                assert env0.contains("TMPDIR=$expected0")
+            } else { assert false }
+
+            // Subsequent call reuses the exact same absolute batch_dir.
+            let prev_dir = batch_dir.clone()
+            let Option.Some { value: c1 } = build_native_case_cmd("/bin/true", 1u32, [], blood.query.TestTier.Pure, 100u64, "case-1", "k2-batch", cwd, mut batch_dir, mut host_env) else { assert false; return }
+            assert batch_dir == prev_dir && c1.cwd == "${prev_dir}/case-1"
+            assert (try std.os.lstat("${prev_dir}/case-1")).is_ok()
+
+            // Relative pre-existing batch_dir is also absolutized before mkdir_all/in_dir.
+            let pre_abs = "${root}/pre"
+            std.os.mkdir_all(pre_abs.clone())?
+            let rel_pre = "${rel_root}/pre"
+            let Option.Some { value: c2 } = build_native_case_cmd("/bin/true", 0u32, [], blood.query.TestTier.Pure, 50u64, "case-0", "b2-test", cwd, mut rel_pre, mut host_env) else { assert false; return }
+            assert rel_pre.starts_with("/") && c2.cwd == "${rel_pre}/case-0"
+            assert (try std.os.lstat(c2.cwd.clone())).is_ok()
+
+            // Uncreatable TMPDIR parent fails cleanly with None.
+            tr_env_set("TMPDIR", "${rel_root}/missing/nope")
+            let empty_dir = ""
+            assert build_native_case_cmd("/bin/true", 0u32, [], blood.query.TestTier.Pure, 50u64, "case-0", "b2-test", cwd, mut empty_dir, mut host_env) is Option.None
+            assert empty_dir == ""
+        }
+    }
+}
+
+priv extern service CdFastMode {
+    fn chmod(path: str, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+}
+
+priv fn tr_put(mut disk: blood.drive_core.Disk, path: str, text: str) needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    blood.drive_core.disk_replace(mut disk, path, [text.byte(i) for i: u64 in 0..text.len])?
+}
+
+/// Each cohort has a single HEAD. Give every roster its own probe directory so other
+/// probes and the test runner cannot overwrite it. Seed from the workspace, then require
+/// the exact pre-edit seal to catch stale cone_obj_digest values on incremental replay.
+priv fn runner_k2_close_db_tests(db: str, root: str, id: blood.emit.BinaryIdentity, names: Vec<str>, prior: Option<blood.query.CacheStamp>) -> (blood.query.ClosedBundle, Vec<blood.ingest.Lineage>, blood.query.CacheStamp) needs { std.os.Libc } fails { std.sys.IoError, blood.store_v2.DiskFault, blood.query.QueryFault, blood.drive.HostRefusal, std.NotFound } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let inv = blood.drive.CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: blood.drive.Command.Test { req: blood.drive.TestRequest {} } }
+        let lib = blood.drive.QueryStd {}
+        let prep = match blood.drive.qv2_prepare(inv, root, mut lib, id) {
+            std.Result.Ok { value } => value
+            std.Result.Err { .. } => fail std.NotFound {}
+        }
+        let owner = blood.store_v2.recover_tip("$db/k2")?
+        let decls = blood.drive.k2_prepared_decls(mut owner, prep.request.cache_dir.clone(), move prep.decls, prep.sites)
+        let roots = blood.drive.k2_roots(mut owner, decls, .Default)?
+        let by_name = Map.new<str, blood_core.DefId>()
+        for r in roots { by_name.insert(r.name.clone(), r.id) }
+        let ids: Vec<blood_core.DefId> = []
+        for nm in names { ids.push(by_name.get_cloned(nm) ?? fail std.NotFound {}) }
+        let (_, digest, raw) = blood.query.test_cohort_roster(ids.clone())
+        let prod = blood.query.test_cohort_product(digest)
+        let ws_cache = prep.request.cache_dir.clone()
+        let probe_cache = "$db/k2-tests/probe/${blood.drive.qv2_hex(digest)}"
+        std.sys.Fs.make_dir_all(probe_cache.clone())?
+        let q = prep.request
+        q.mode = .Incremental
+        q.index = .BranchGreen
+        q.copy_answers = false
+        q.cache_dir = probe_cache
+        q.borrow_dir = Option.Some(ws_cache)
+        q.scope = .Roots([prod])
+        q.parameters.insert(blood.query.test_cohort_param_key(digest), move raw)
+        let cs = blood.query.QuerySession.check(move owner, q)?
+        defer cs.close()
+        assert cs.is_clean()
+        if prior is .Some(replayed) {
+            assert cs.result.replayed_from == .Some(replayed)
+            assert replayed.fence.generation.value < cs.result.evaluated.fence.generation.value
+        } else {
+            assert cs.result.replayed_from == .Some(cs.result.evaluated)
+        }
+        let batch = cs.selected_test_batch(prod, ids.clone())?
+        let closed = cs.closed_test_batch(batch)?
+        let lins = [blood.query.as_lineage(tid) for tid in ids]
+        (closed, lins, cs.result.evaluated)
+    }
+}
+
+/// One finished batch child's `Output` as a `TestOutcome`: a budget kill is a timeout, not a crash.
+test "batch outcome: a child this run killed for its budget is Timeout, and a real signal stays a crash" {
+    let timed = c3_exit_outcome(std.sys.Output { status: std.sys.Exit.Signal { number: 9 }, stdout: "", stderr: "", timed_out: true }, "", 0u64, 30000u64)
+    let crashed = c3_exit_outcome(std.sys.Output { status: std.sys.Exit.Signal { number: 9 }, stdout: "", stderr: "", timed_out: false }, "", 0u64, 30000u64)
+    let passed = c3_exit_outcome(std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "", timed_out: false }, "", 3u64, 30000u64, .Returned)
+    let early = c3_exit_outcome(std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "", timed_out: false }, "", 3u64, 30000u64)
+    let early_msg = c3_exit_outcome(std.sys.Output { status: .Code { code: 0 }, stdout: "bye\n", stderr: "", timed_out: false }, "bye\n", 4u64, 30000u64, .Missing)
+    match timed { blood.drive_core.TestOutcome.Timeout { elapsed_ms, limit_ms } => assert elapsed_ms == 30000u64 && limit_ms == 30000u64, _ => assert false }
+    match crashed { blood.drive_core.TestOutcome.Crash { signal, .. } => assert signal == 9u8, _ => assert false }
+    match passed { blood.drive_core.TestOutcome.Pass { elapsed_ms } => assert elapsed_ms == 3u64, _ => assert false }
+    match early { .Fail { exit_code, site, elapsed_ms, message } => assert exit_code == 0u32 && site == blood.drive_core.NO_TEST_SITE && elapsed_ms == 3u64 && message == TEST_EARLY_EXIT_MSG, _ => assert false }
+    match early_msg { .Fail { exit_code, message, .. } => assert exit_code == 0u32 && message == "${TEST_EARLY_EXIT_MSG}\nbye\n", _ => assert false }
+    // Valid multi-byte UTF-8 ('é' = 0xc3 0xa9) straddling byte 480 steps back to byte 479.
+    let utf8_big: Vec<u8> = Vec.filled(2000, 'a')
+    utf8_big[479] = 0xc3u8
+    utf8_big[480] = 0xa9u8
+    let early_utf8 = c3_exit_outcome(std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "", timed_out: false }, utf8_big.view_of(), 5, 30000)
+    match early_utf8 {
+        .Fail { exit_code, message, .. } => {
+            let want_prefix = "a".repeat(479)
+            assert exit_code == 0u32 && message == "${TEST_EARLY_EXIT_MSG}\n${want_prefix}… (len 2000)"
+        }
+        _ => assert false
+    }
+    // Invalid UTF-8 byte is escaped via `display_safe()` and still bounded cleanly.
+    let raw_big: Vec<u8> = Vec.filled(2000, 'a')
+    raw_big[10] = 0xffu8
+    let early_raw = c3_exit_outcome(std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "", timed_out: false }, raw_big.view_of(), 5, 30000)
+    match early_raw {
+        .Fail { exit_code, message, .. } => {
+            assert exit_code == 0u32 && message.starts_with("${TEST_EARLY_EXIT_MSG}\n")
+            assert message.ends_with("… (len 2000)") && message.len() < 600
+        }
+        _ => assert false
+    }
+}
+
+test "batch outcome: a signal crash keeps the child's captured stderr as its message" {
+    let o = std.sys.Output { status: std.sys.Exit.Signal { number: 11 }, stdout: "out\n", stderr: "Segmentation fault: 11\n", timed_out: false }
+    let msg = "${o.stdout}${o.stderr}"
+    match c3_exit_outcome(o, msg, 0u64, 30000u64) {
+        blood.drive_core.TestOutcome.Crash { signal, message, .. } => {
+            assert signal == 11u8
+            assert message.contains("Segmentation fault: 11")
+            assert message.contains("out\n")
+        }
+        _ => assert false
+    }
+}
+
+
+priv fn test_cone_units(prog: blood.query.ClosedBundle, picks: Vec<u64>) -> u64 {
+    let blood.query.BundleEntry.Tests { cases, .. } = prog.entry else {
+        return prog.units.len()
+    }
+    let seen: Vec<bool> = Vec.filled(prog.units.len(), false)
+    let work: Vec<u64> = [r.unit_index for r in prog.runtime]
+    for i in picks { if i < cases.len() && prog.unit_by_id.get_cloned(cases[i].unit_id) is .Some(value) { work.push(value) } }
+    let n: u64 = 0u64
+    let qi: u64 = 0u64
+    while qi < work.len() {
+        let u = work[qi]
+        qi = qi + 1
+        if u >= seen.len() || seen[u] { continue }
+        seen[u] = true
+        n = n + 1
+        for r in prog.units[u].unit.refs { if r is .Some(h) && prog.unit_by_hash.get_cloned(h) is .Some(j) && j < seen.len() && !seen[j] { work.push(j) } }
+    }
+    n
+}
+
+/// Negative-control end-to-end proof: editing only a direct const, transitive const, or struct
+/// layout must move cone_obj_digest and fail the newly broken test instead of replaying Pass.
+test "conduct_driver: editing only a direct const, transitive const, or struct layout invalidates cone_obj_digest and fails stale cached test" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let saved_std = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_STD_STORE") }
+        let dir = std.os.temp_dir("/tmp", "cd-const-cone")?
+        defer {
+            match saved_std {
+                Option.Some { value } => tr_env_set("BLOOD_STD_STORE", value)
+                Option.None => tr_env_clear("BLOOD_STD_STORE")
+            }
+            tr_env_clear("BLOOD_RT_NOCACHE")
+            let _ = (try std.os.remove_all(dir.clone())).ok()
+        }
+        tr_env_set("BLOOD_STD_STORE", "")
+        tr_env_clear("BLOOD_RT_SCRUB")
+        tr_env_clear("BLOOD_RT_NOCACHE")
+        tr_env_clear("BLOOD_TEST_VM")
+        tr_env_clear("BLOOD_VERIFY")
+        let db = "$dir/store"
+        let proj = "$dir/proj"
+        let disk = blood.drive_core.system_disk()
+        blood.drive_core.disk_make_dir(mut disk, proj.clone())?
+        blood.drive_core.disk_make_dir(mut disk, "$proj/seed")?
+        blood.drive_core.disk_make_dir(mut disk, "$proj/std")?
+        blood.drive_core.disk_make_dir(mut disk, "$proj/src")?
+        tr_put(mut disk, "$proj/workspace.blood", "Workspace { members: [\"std\", \".\"] }\n")?
+        tr_put(mut disk, "$proj/package.blood", "Package { name: \"mini\" }\n")?
+        tr_put(mut disk, "$proj/std/package.blood", "Package { name: \"std\", trust: .Std }\n")?
+        tr_put(mut disk, "$proj/std/rt.blood", "namespace std;\nservice std.r#test.Asserts { fn check(site: u64, ok: bool); }\nlayer std.r#test.RecordAsserts: std.r#test.Asserts { fn check(site: u64, ok: bool) = @intrinsic(\"test_check\"); }\nfn std.text.byte(s: str, i: u64) -> u8 = @intrinsic(\"str_byte\");\nfn std.mem.size_of<T>() -> u64 = @intrinsic(\"size_of\");\n")?
+        tr_put(mut disk, "$proj/std/rt_str.blood", "namespace std.rt;\nfn buf_flush() {}\nfn str_clone_val(data: u64, len: u64, cap: u64) -> (u64, u64, u64) { (0u64, 0u64, 0u64) }\nfn str_free_val(data: u64, cap: u64) {}\nfn str_equal(a: str, b: str) -> bool { a.len == b.len && (for i: u64 in 0u64..a.len { if std.text.byte(a, i) != std.text.byte(b, i) { break false } } else { true }) }\n")?
+        tr_put(mut disk, "$proj/src/const_want.blood", "namespace t;\nconst WANT: str = \"a\"\n")?
+        tr_put(mut disk, "$proj/src/const_inner.blood", "namespace t;\nconst INNER: u64 = 1\n")?
+        tr_put(mut disk, "$proj/src/layout_inner.blood", "namespace t;\nstruct Inner { a: u64 }\n")?
+        tr_put(mut disk, "$proj/src/app.blood", "namespace t;\nconst OUTER: u64 = INNER + 1\nstruct Outer { inner: Inner }\nfn make_outer() -> Outer { Outer { inner: Inner { a: 7 } } }\nfn trap() { let z: u64 = 0; let _ = 1u64 / z; () }\ntest \"reads_want\" { assert WANT == \"a\" }\ntest \"reads_want_pure\" { if std.text.byte(WANT, 0) != 97u8 { trap() } }\ntest \"reads_outer\" { if OUTER != 2 { trap() } }\ntest \"checks_size\" { let x = make_outer(); if x.inner.a != 7 || std.mem.size_of<Outer>() != 8 { trap() } }\ntest \"reads_layout\" { let x = make_outer(); if x.inner.a != 7 { trap() } }\n")?
+
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(981), "")?
+        let ld = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "load", proj.clone()], db.clone(), id.clone())
+        assert ld.code == 0u8 && ld.text.contains("\"ok\":true")
+
+        let r_want1 = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "test", "t.reads_want", "t.reads_want_pure"], db.clone(), id.clone())
+        assert r_want1.code == 0u8 && r_want1.text.contains("\"passed\":2")
+        tr_env_set("BLOOD_RT_NOCACHE", "1")
+        let r_want1_nc = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "test", "t.reads_want", "t.reads_want_pure"], db.clone(), id.clone())
+        tr_env_clear("BLOOD_RT_NOCACHE")
+        assert r_want1_nc.code == 0u8 && r_want1_nc.text.contains("\"passed\":2")
+        let (c_want1, _, want_stamp) = runner_k2_close_db_tests(db.clone(), proj.clone(), id.clone(), ["t.reads_want"], .None)?
+        let (c_want_pure1, _, want_pure_stamp) = runner_k2_close_db_tests(db.clone(), proj.clone(), id.clone(), ["t.reads_want_pure"], .None)?
+        let (c_pair, pair_lins, _) = runner_k2_close_db_tests(db.clone(), proj.clone(), id.clone(), ["t.checks_size", "t.reads_want"], .None)?
+        let blood.query.BundleEntry.Tests { cases: pair_cases, .. } = c_pair.entry else { fail std.NotFound {} }
+        let pair_want_i = for i: u64 in 0u64..pair_cases.len() { if pair_cases[i].lin == pair_lins[1] { break i } } else { fail std.NotFound {} }
+        assert test_cone_units(c_pair, [pair_want_i]) + 1u64 == c_want1.units.len() && test_cone_units(c_pair, [pair_want_i]) < test_cone_units(c_pair, [0u64, 1u64])
+
+        tr_put(mut disk, "$proj/src/const_want.blood", "namespace t;\nconst WANT: str = \"b\"\n")?
+        let ed_w = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "load", proj.clone()], db.clone(), id.clone())
+        assert ed_w.code == 0u8 && ed_w.text.contains("\"ok\":true")
+        let (c_want2, _, _) = runner_k2_close_db_tests(db.clone(), proj.clone(), id.clone(), ["t.reads_want"], .Some(want_stamp))?
+        let (c_want_pure2, _, _) = runner_k2_close_db_tests(db.clone(), proj.clone(), id.clone(), ["t.reads_want_pure"], .Some(want_pure_stamp))?
+        tr_env_set("BLOOD_RT_NOCACHE", "1")
+        let r_want2_nc = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "test", "t.reads_want", "t.reads_want_pure"], db.clone(), id.clone())
+        tr_env_clear("BLOOD_RT_NOCACHE")
+        assert r_want2_nc.code != 0u8 && r_want2_nc.text.contains("\"failed\":2") && r_want2_nc.text.contains("\"passed\":0")
+        let r_want2 = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "test", "t.reads_want", "t.reads_want_pure"], db.clone(), id.clone())
+        assert r_want2.code != 0u8 && r_want2.text.contains("\"failed\":2") && r_want2.text.contains("\"passed\":0")
+        assert c_want_pure1.test_cones[0].purity is blood.query.TestPurity.Pure
+        assert !c_want2.test_cones[0].cone_obj_digest.eq(c_want1.test_cones[0].cone_obj_digest)
+        assert !c_want_pure2.test_cones[0].cone_obj_digest.eq(c_want_pure1.test_cones[0].cone_obj_digest)
+
+        let r_tr1 = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "test", "t.reads_outer"], db.clone(), id.clone())
+        assert r_tr1.code == 0u8 && r_tr1.text.contains("\"passed\":1")
+        tr_env_set("BLOOD_RT_NOCACHE", "1")
+        let r_tr1_nc = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "test", "t.reads_outer"], db.clone(), id.clone())
+        tr_env_clear("BLOOD_RT_NOCACHE")
+        assert r_tr1_nc.code == 0u8 && r_tr1_nc.text.contains("\"passed\":1")
+        let (c_tr1, _, outer_stamp) = runner_k2_close_db_tests(db.clone(), proj.clone(), id.clone(), ["t.reads_outer"], .None)?
+        tr_put(mut disk, "$proj/src/const_inner.blood", "namespace t;\nconst INNER: u64 = 10\n")?
+        let ed_t = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "load", proj.clone()], db.clone(), id.clone())
+        assert ed_t.code == 0u8 && ed_t.text.contains("\"ok\":true")
+        let (c_tr2, _, _) = runner_k2_close_db_tests(db.clone(), proj.clone(), id.clone(), ["t.reads_outer"], .Some(outer_stamp))?
+        let r_tr2 = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "test", "t.reads_outer"], db.clone(), id.clone())
+        assert r_tr2.code != 0u8 && r_tr2.text.contains("\"failed\":1") && r_tr2.text.contains("\"passed\":0")
+        tr_env_set("BLOOD_RT_NOCACHE", "1")
+        let r_tr2_nc = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "test", "t.reads_outer"], db.clone(), id.clone())
+        tr_env_clear("BLOOD_RT_NOCACHE")
+        assert r_tr2_nc.code != 0u8 && r_tr2_nc.text.contains("\"failed\":1") && r_tr2_nc.text.contains("\"passed\":0")
+        assert !c_tr2.test_cones[0].cone_obj_digest.eq(c_tr1.test_cones[0].cone_obj_digest)
+
+        let r_lay1 = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "test", "t.checks_size", "t.reads_layout"], db.clone(), id.clone())
+        assert r_lay1.code == 0u8 && r_lay1.text.contains("\"passed\":2")
+        tr_env_set("BLOOD_RT_NOCACHE", "1")
+        let r_lay1_nc = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "test", "t.checks_size", "t.reads_layout"], db.clone(), id.clone())
+        tr_env_clear("BLOOD_RT_NOCACHE")
+        assert r_lay1_nc.code == 0u8 && r_lay1_nc.text.contains("\"passed\":2")
+        let (c_lay1_sz, _, size_stamp) = runner_k2_close_db_tests(db.clone(), proj.clone(), id.clone(), ["t.checks_size"], .None)?
+        let (c_lay1_rd, _, layout_stamp) = runner_k2_close_db_tests(db.clone(), proj.clone(), id.clone(), ["t.reads_layout"], .None)?
+        assert c_lay1_sz.test_cones[0].purity is blood.query.TestPurity.Pure
+        let reads_layout = for e in c_lay1_rd.graph_nodes { if e.summary.layouts.len() > 0 { break true } } else { false }
+        assert reads_layout
+
+        tr_put(mut disk, "$proj/src/layout_inner.blood", "namespace t;\nstruct Inner { a: u64, b: u64 = 99 }\n")?
+        let ed_l = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "load", proj.clone()], db.clone(), id.clone())
+        assert ed_l.code == 0u8 && ed_l.text.contains("\"ok\":true")
+        let (c_lay2_sz, _, _) = runner_k2_close_db_tests(db.clone(), proj.clone(), id.clone(), ["t.checks_size"], .Some(size_stamp))?
+        let (c_lay2_rd, _, _) = runner_k2_close_db_tests(db.clone(), proj, id.clone(), ["t.reads_layout"], .Some(layout_stamp))?
+        let r_lay2 = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "test", "t.checks_size", "t.reads_layout"], db.clone(), id.clone())
+        assert r_lay2.code != 0u8 && r_lay2.text.contains("\"failed\":1") && r_lay2.text.contains("\"passed\":1")
+        tr_env_set("BLOOD_RT_NOCACHE", "1")
+        let r_lay2_nc = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "--json", "test", "t.checks_size", "t.reads_layout"], db, id)
+        tr_env_clear("BLOOD_RT_NOCACHE")
+        assert r_lay2_nc.code != 0u8 && r_lay2_nc.text.contains("\"failed\":1") && r_lay2_nc.text.contains("\"passed\":1")
+        assert !c_lay2_sz.test_cones[0].cone_obj_digest.eq(c_lay1_sz.test_cones[0].cone_obj_digest)
+        assert !c_lay2_rd.test_cones[0].cone_obj_digest.eq(c_lay1_rd.test_cones[0].cone_obj_digest)
+    }
+}
+
+test "drive test_runner: BLOOD_TEST_TIMEOUT_MS overrides the default timeout" {
+    provide { std.os.Libc } {
+        let names: [str; 4] = [
+            "BLOOD_TEST_TIMEOUT_MS",
+            "BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE", "BLOOD_RT_GUARD",
+        ]
+        let saved: Vec<str> = [provide { std.sys.SystemEnv } { std.sys.Env.var(n) } ?? "" for n in names]
+        defer {
+            for i: u64 in 0u64..4u64 { tr_env_restore(names[i], saved[i]) }
+        }
+        for n in names { tr_env_clear(n) }
+        assert TimeoutConfig.from_env().policy is TimeoutPolicy.Implicit
+        tr_env_set("BLOOD_TEST_TIMEOUT_MS", "12345")
+        assert TimeoutConfig.from_env().policy is TimeoutPolicy.Default { ms: 12345 }
+    }
+}
+
+test "bare sanitizer env rejects GUARD=1 and GUARD_UNDERFLOW=1 without BLOOD_RT_ twin" {
+    provide { std.os.Libc } {
+        let names: [str; 8] = [
+            "NOCACHE", "BLOOD_RT_NOCACHE", "SCRUB", "BLOOD_RT_SCRUB",
+            "GUARD", "BLOOD_RT_GUARD", "GUARD_UNDERFLOW", "BLOOD_RT_GUARD_UNDERFLOW",
+        ]
+        let saved: Vec<str> = [provide { std.sys.SystemEnv } { std.sys.Env.var(n) } ?? "" for n in names]
+        defer {
+            for i: u64 in 0u64..8u64 { tr_env_restore(names[i], saved[i]) }
+        }
+        for n in names { tr_env_clear(n) }
+        assert bare_sanitizer_env() is .None
+        assert !sanitizer_run()
+
+        for bare: str in ["NOCACHE", "SCRUB", "GUARD"] {
+            let full = "BLOOD_RT_$bare"
+            tr_env_set(bare, "1")
+            assert bare_sanitizer_env() == .Some(bare.clone())
+            let msg = bare_sanitizer_notice(bare)
+            assert msg.contains("$bare=1") && msg.contains("$full=1") && msg.contains("guarded/scrubbed allocations")
+            if bare == "GUARD" { assert msg.contains("--guard") }
+            tr_env_set(full, "1")
+            assert bare_sanitizer_env() is .None
+            assert sanitizer_run()
+            tr_env_clear(bare)
+            tr_env_clear(full)
+        }
+
+        // GUARD_UNDERFLOW=1 alone is rejected with notice naming --guard=underflow and both BLOOD_RT_ vars.
+        tr_env_set("GUARD_UNDERFLOW", "1")
+        assert bare_sanitizer_env() == .Some("GUARD_UNDERFLOW")
+        let uf_msg = bare_sanitizer_notice("GUARD_UNDERFLOW")
+        assert uf_msg.contains("--guard=underflow") && uf_msg.contains("BLOOD_RT_GUARD=1 BLOOD_RT_GUARD_UNDERFLOW=1")
+
+        // Setting BLOOD_RT_GUARD_UNDERFLOW=1 without BLOOD_RT_GUARD=1 leaves guards off: still rejected and does not bump timeout.
+        tr_env_set("BLOOD_RT_GUARD_UNDERFLOW", "1")
+        assert bare_sanitizer_env() == .Some("GUARD_UNDERFLOW")
+        assert !sanitizer_run()
+
+        // Setting both BLOOD_RT_GUARD=1 and BLOOD_RT_GUARD_UNDERFLOW=1 is accepted and activates sanitizer timeout.
+        tr_env_set("BLOOD_RT_GUARD", "1")
+        assert bare_sanitizer_env() is .None
+        assert sanitizer_run()
+        let saved_to = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_TEST_TIMEOUT_MS") } ?? ""
+        defer {
+            tr_env_restore("BLOOD_TEST_TIMEOUT_MS", saved_to)
+        }
+        tr_env_clear(TEST_TIMEOUT_ENV)
+        assert TimeoutConfig.from_env().policy is TimeoutPolicy.SanitizerDefault
+        tr_env_set("BLOOD_TEST_TIMEOUT_MS", "4321")
+        assert TimeoutConfig.from_env().policy is TimeoutPolicy.Default { ms: 4321 }
+        tr_env_clear(TEST_TIMEOUT_ENV)
+        tr_env_clear("GUARD_UNDERFLOW")
+        tr_env_clear("BLOOD_RT_GUARD")
+        tr_env_clear("BLOOD_RT_GUARD_UNDERFLOW")
+    }
+}
+
+test "native_trap_site and bound_native_assert_message handle file:line headers and (site N) fallback" {
+    // Unlocated (site N) headers still resolve their expression id; u32::MAX (NO_TEST_SITE) stays None.
+    assert native_trap_site("blood failure: assert failed in t (site 7)") is .Some(7u32)
+    assert native_trap_site("blood failure: assert failed in t (site 7)\n") is .Some(7u32)
+    assert native_trap_site("blood failure: assert failed in t (site 7)\r\n") is .Some(7u32)
+    assert native_trap_site("stdout line\nblood failure: assert failed in t (site 17)\n\"a\" != \"b\"\n") is .Some(17u32)
+    assert native_trap_site("blood failure: assert failed in t (site 4294967294)") is .Some(4294967294u32)
+    assert native_trap_site("blood failure: assert failed in t (site 4294967295)") is .None
+    assert native_trap_site("blood failure: assert failed in t (site 4294967296)") is .None
+    assert native_trap_site("blood failure: assert failed in t (site )") is .None
+    assert native_trap_site("(site 12x) (site ") is .None
+    assert native_trap_site("(site 7)") is .Some(7u32)
+
+    // Located headers carry a source line rather than an expression id, so native_trap_site returns None
+    // even when a path contains `:` or `(site N)` or an assertion operand prints `(site N)`.
+    assert native_trap_site("blood failure: assert failed in t (foo.blood:42)\n") is .None
+    assert native_trap_site("blood failure: assert failed in helper (dir/a:b/foo.blood:123)\n") is .None
+    assert native_trap_site("blood failure: assert failed in helper (dir/(site 7)/foo.blood:42)\n") is .None
+    assert native_trap_site("blood failure: assert failed in t (foo.blood:42)\n\"(site 9)\" != \"other\"\n") is .None
+
+    let out = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "", timed_out: false }
+    let short_loc = "blood failure: assert failed in helper (dir/a:b/foo.blood:42)\n\"left\" != \"right\"\n"
+    assert match c3_exit_outcome(out, short_loc, 1u64, 1000u64) {
+        .Fail { site, message, .. } => site == blood.drive_core.NO_TEST_SITE && message == short_loc
+        _ => false
+    }
+
+    // Overlong (>240 B) multi-byte UTF-8 file:line headers stay intact both alone and beside bounded operands.
+    let seg = "日本語ディレクトリ/"
+    let deep = ""
+    for _ in 0..12 { deep = "${deep}${seg}" }
+    let long_head = "blood failure: assert failed in pkg.helper (${deep}check.blood:199)\n"
+    assert long_head.len > 240u64
+    assert match c3_exit_outcome(out, long_head, 1u64, 1000u64) {
+        .Fail { site, message, .. } => site == blood.drive_core.NO_TEST_SITE && message == long_head
+        _ => false
+    }
+    let big = ""
+    for _ in 0..26 { big = "${big}0123456789" }
+    let long_both = "${long_head}\"${big}\" != \"other\"\n"
+    assert match c3_exit_outcome(out, long_both, 1u64, 1000u64) {
+        .Fail { site, message, .. } => {
+            site == blood.drive_core.NO_TEST_SITE
+                && message.starts_with(long_head)
+                && message.contains("… (len 260) != \"other\"\n")
+        }
+        _ => false
+    }
+
+    // Malformed raw bytes inside a file:line header path are escaped without trapping on slicing.
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("blood failure: assert failed in paths (dir/")
+    raw.push_bytes(b"\x80\xff")
+    raw.push_str("/a.blood:12)\n\"${big}\" != \"other\"\n")
+    assert match c3_exit_outcome(out, raw.view_of(), 1u64, 1000u64) {
+        .Fail { site, message, .. } => {
+            site == blood.drive_core.NO_TEST_SITE
+                && message.starts_with("blood failure: assert failed in paths (dir/\\x80\\xff/a.blood:12)\n")
+                && message.contains("… (len 260)")
+        }
+        _ => false
+    }
+}
+
+test "format_assert_str_cmp reports first diff windows for long strings and keeps short ones unchanged" {
+    // Two 401-byte strings differing only in the last byte: the old 200-byte prefix hid it.
+    let base = ""
+    for _i: u64 in 0..400 { base = "${base}a" }
+    let lhs = "${base}x"
+    let rhs = "${base}y"
+    let tail = blood.format_assert_str_cmp(lhs, rhs, "!=")
+    assert tail.starts_with("…\"")
+    assert tail.contains("x\" (len 401) != …\"")
+    assert tail.contains("y\" (len 401)")
+    assert tail.ends_with("first diff at byte 400 (line 1, col 401)")
+
+    // Short operands stay exactly as before: quoted Json strings, no first-diff line.
+    let short = blood.format_assert_str_cmp("abc", "abd", "!=")
+    assert short == "\"abc\" != \"abd\""
+    assert !short.contains("first diff")
+    assert blood.format_assert_str_cmp("abc", "abc", "==") == "\"abc\" == \"abc\""
+
+    // A pure prefix mismatch points at the shorter string's end and shows the appended tail.
+    let pref = ""
+    for _i: u64 in 0..250 { pref = "${pref}a" }
+    let prefix_mismatch = blood.format_assert_str_cmp(pref, "${pref}tail", "!=")
+    assert prefix_mismatch.contains("tail")
+    assert prefix_mismatch.ends_with("first diff at byte 250 (line 1, col 251)")
+
+    // Multiline mismatch past byte 200 reports 1-based line and scalar column.
+    let line1 = ""
+    for _i: u64 in 0..100 { line1 = "${line1}a" }
+    let line2 = ""
+    for _i: u64 in 0..100 { line2 = "${line2}b" }
+    let line3 = ""
+    for _i: u64 in 0..50 { line3 = "${line3}c" }
+    let ml_l = "${line1}\n${line2}\n${line3}x"
+    let ml_r = "${line1}\n${line2}\n${line3}y"
+    let multi = blood.format_assert_str_cmp(ml_l, ml_r, "!=")
+    assert multi.ends_with("first diff at byte 252 (line 3, col 51)")
+
+    // Multi-byte UTF-8 differing only in a continuation byte snaps back to the scalar start.
+    let ascii220 = ""
+    for _i: u64 in 0..220 { ascii220 = "${ascii220}a" }
+    let utf_l = "${ascii220}é"
+    let utf_r = "${ascii220}è"
+    let cont = blood.format_assert_str_cmp(utf_l, utf_r, "!=")
+    assert cont.contains("é\" (len 222)")
+    assert cont.contains("è\" (len 222)")
+    assert cont.ends_with("first diff at byte 220 (line 1, col 221)")
+
+    // A multi-byte scalar straddling start = diff_at - 40 stays whole and keeps scalar col.
+    let lead = ""
+    for _i: u64 in 0..199 { lead = "${lead}a" }
+    let mid = ""
+    for _i: u64 in 0..38 { mid = "${mid}a" }
+    let straddle_l = "${lead}€${mid}x"
+    let straddle_r = "${lead}€${mid}y"
+    let strad = blood.format_assert_str_cmp(straddle_l, straddle_r, "!=")
+    assert strad.contains("€")
+    assert strad.ends_with("first diff at byte 240 (line 1, col 239)")
+
+    // Equal long strings under == keep the bounded prefix form without a diff line.
+    let long_eq = ""
+    for _i: u64 in 0..260 { long_eq = "${long_eq}d" }
+    let eq = blood.format_assert_str_cmp(long_eq, long_eq, "==")
+    assert eq.contains("… (len 260) == ")
+    assert !eq.contains("first diff at byte")
+}
+
+test "c3_exit_outcome uses the shared diff window for long native string assertions" {
+    let head = "blood failure: assert failed in t.tail (site 21)\n"
+    let base = ""
+    for _i: u64 in 0..400 { base = "${base}a" }
+    let raw = "${head}\"${base}x\" != \"${base}y\"\n"
+    let out = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "", timed_out: false }
+    assert match c3_exit_outcome(out, raw, 1u64, 1000u64) {
+        blood.drive_core.TestOutcome.Fail { site, message, .. } => {
+            site == 21u32
+                && message.starts_with(head)
+                && message.contains("…\"")
+                && message.contains("x\" (len 401) != …\"")
+                && message.contains("y\" (len 401)\n")
+                && message.ends_with("first diff at byte 400 (line 1, col 401)\n")
+        }
+        _ => false
+    }
+}
+/// Native `CheckState.Full` message from already-emitted (escaped) operand text.
+priv fn tre_native_msg(lhs_escaped: str, rhs_escaped: str) -> str {
+    let head = "blood failure: assert failed in t.diff (site 5)\n"
+    "${head}\"${lhs_escaped}\" != \"${rhs_escaped}\"\n"
+}
+
+priv fn tre_repeat(n: u64, c: str) -> str {
+    let s = ""
+    for _i: u64 in 0..n { s.push(c) }
+    s
+}
+
+test "native diff decodes shared CR before mismatch to the VM window" {
+    let p = tre_repeat(220u64, "a")
+    let lhs = "${p}\rx"
+    let rhs = "${p}\ry"
+    let vm = blood.format_assert_str_cmp(lhs, rhs, "!=")
+    assert vm.contains("(len 222)")
+    assert vm.ends_with("first diff at byte 221 (line 1, col 222)")
+    let head = "blood failure: assert failed in t.diff (site 5)\n"
+    let raw = tre_native_msg("${p}\\x0dx", "${p}\\x0dy")
+    let out = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "", timed_out: false }
+    assert match c3_exit_outcome(out, raw, 1u64, 1000u64) {
+        .Fail { message, .. } => message == "${head}${vm}\n",
+        _ => false,
+    }
+}
+
+test "native diff decodes shared ESC before mismatch to the VM window" {
+    let p = tre_repeat(200u64, "a")
+    let lhs = "${p}\x1b[31m"
+    let rhs = "${p}\x1b[32m"
+    let vm = blood.format_assert_str_cmp(lhs, rhs, "!=")
+    assert vm.ends_with("first diff at byte 203 (line 1, col 204)")
+    let head = "blood failure: assert failed in t.diff (site 5)\n"
+    let raw = tre_native_msg("${p}\\x1b[31m", "${p}\\x1b[32m")
+    let out = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "", timed_out: false }
+    assert match c3_exit_outcome(out, raw, 1u64, 1000u64) {
+        .Fail { message, .. } => message == "${head}${vm}\n",
+        _ => false,
+    }
+}
+
+test "native diff decodes shared C1 scalar before mismatch to the VM window" {
+    let p = tre_repeat(220u64, "a")
+    let lhs = "${p}\u{9b}x"
+    let rhs = "${p}\u{9b}y"
+    let vm = blood.format_assert_str_cmp(lhs, rhs, "!=")
+    assert vm.contains("(len 223)")
+    assert vm.ends_with("first diff at byte 222 (line 1, col 222)")
+    let head = "blood failure: assert failed in t.diff (site 5)\n"
+    let raw = tre_native_msg("${p}\\x9bx", "${p}\\x9by")
+    let out = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "", timed_out: false }
+    assert match c3_exit_outcome(out, raw, 1u64, 1000u64) {
+        .Fail { message, .. } => message == "${head}${vm}\n",
+        _ => false,
+    }
+}
+
+test "native diff decodes CR versus 0x0e at the decoded byte offset not the escape tail" {
+    let p = tre_repeat(200u64, "a")
+    let lhs = "${p}\r"
+    let rhs = "${p}\x0e"
+    let vm = blood.format_assert_str_cmp(lhs, rhs, "!=")
+    assert vm.ends_with("first diff at byte 200 (line 1, col 201)")
+    let head = "blood failure: assert failed in t.diff (site 5)\n"
+    let raw = tre_native_msg("${p}\\x0d", "${p}\\x0e")
+    let out = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "", timed_out: false }
+    assert match c3_exit_outcome(out, raw, 1u64, 1000u64) {
+        .Fail { message, .. } => message == "${head}${vm}\n" && !message.contains("first diff at byte 203"),
+        _ => false,
+    }
+}
+
+test "native diff decodes CR straddling the window lead without fabricating escaped bytes" {
+    let p = tre_repeat(160u64, "a")
+    let mid = tre_repeat(39u64, "b")
+    let lhs = "${p}\r${mid}x"
+    let rhs = "${p}\r${mid}y"
+    let vm = blood.format_assert_str_cmp(lhs, rhs, "!=")
+    assert vm.ends_with("first diff at byte 200 (line 1, col 201)")
+    assert !vm.contains("dbbb")
+    let head = "blood failure: assert failed in t.diff (site 5)\n"
+    let raw = tre_native_msg("${p}\\x0d${mid}x", "${p}\\x0d${mid}y")
+    let out = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "", timed_out: false }
+    assert match c3_exit_outcome(out, raw, 1u64, 1000u64) {
+        .Fail { message, .. } => message == "${head}${vm}\n" && !message.contains("dbbb"),
+        _ => false,
+    }
+}
+
+test "native diff decodes literal backslash and literal x0d text distinct from CR" {
+    let p = tre_repeat(220u64, "a")
+    let bs = "${p}\\"
+    let lit = "${p}\\x0d"
+    let cr = "${p}\r"
+    let vm_bs = blood.format_assert_str_cmp(bs, cr, "!=")
+    let vm_lit = blood.format_assert_str_cmp(lit, cr, "!=")
+    assert vm_bs.ends_with("first diff at byte 220 (line 1, col 221)")
+    assert vm_lit.contains("(len 224)")
+    assert vm_lit.ends_with("first diff at byte 220 (line 1, col 221)")
+    let head = "blood failure: assert failed in t.diff (site 5)\n"
+    let raw_bs = tre_native_msg("${p}\\\\", "${p}\\x0d")
+    let raw_lit = tre_native_msg("${p}\\\\x0d", "${p}\\x0d")
+    let out = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "", timed_out: false }
+    assert match c3_exit_outcome(out, raw_bs, 1u64, 1000u64) {
+        .Fail { message, .. } => message == "${head}${vm_bs}\n",
+        _ => false,
+    }
+    assert match c3_exit_outcome(out, raw_lit, 1u64, 1000u64) {
+        .Fail { message, .. } => message == "${head}${vm_lit}\n" && message.contains("(len 224)"),
+        _ => false,
+    }
+}
+
+test "native diff escapes malformed header bytes and decodes a valid CR body" {
+    let p = tre_repeat(220u64, "a")
+    let vm = blood.format_assert_str_cmp("${p}\rx", "${p}\ry", "!=")
+    assert vm.ends_with("first diff at byte 221 (line 1, col 222)")
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("blood failure: assert failed in paths (dir/")
+    raw.push_bytes(b"\x80\xff")
+    raw.push_str("/a.blood:12)\n")
+    raw.push_str("\"${p}\\x0dx\" != \"${p}\\x0dy\"\n")
+    let head = "blood failure: assert failed in paths (dir/\\x80\\xff/a.blood:12)\n"
+    let out = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "", timed_out: false }
+    assert match c3_exit_outcome(out, raw.view_of(), 1u64, 1000u64) {
+        .Fail { message, .. } => message == "${head}${vm}\n",
+        _ => false,
+    }
+}
+
+test "native diff fails closed without a diff line for malformed UTF-8 or non-reversible escapes" {
+    let p = tre_repeat(220u64, "a")
+    let q = tre_repeat(220u64, "b")
+    let out = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "", timed_out: false }
+    let raw_bad = std.bytes.Bytes.new()
+    raw_bad.push_str("blood failure: assert failed in t.bad (site 5)\n\"")
+    raw_bad.push_str(p)
+    raw_bad.push_bytes(b"\x80\xff")
+    raw_bad.push_str("\" != \"")
+    raw_bad.push_str(q)
+    raw_bad.push_str("\"\n")
+    assert match c3_exit_outcome(out, raw_bad.view_of(), 1u64, 1000u64) {
+        .Fail { message, .. } => message.contains("(len 228)") && message.contains("(len 220)") && message.contains(" != ") && !message.contains("first diff at byte"),
+        _ => false,
+    }
+    let raw_q = "blood failure: assert failed in t.bad (site 5)\n\"${p}\\q\" != \"${q}\"\n"
+    assert match c3_exit_outcome(out, raw_q, 1u64, 1000u64) {
+        .Fail { message, .. } => message.contains("(len 222)") && message.contains("(len 220)") && !message.contains("first diff at byte"),
+        _ => false,
+    }
+    let raw_hex = "blood failure: assert failed in t.bad (site 5)\n\"${p}\" != \"${p}\\x41\"\n"
+    assert match c3_exit_outcome(out, raw_hex, 1u64, 1000u64) {
+        .Fail { message, .. } => message.contains("(len 224)") && !message.contains("first diff at byte"),
+        _ => false,
+    }
+}
+
+test "format_assert_str_cmp escapes DEL and C1 while keeping printable UTF-8 literal" {
+    let c1 = blood.format_assert_str_cmp("x\u{9b}y", "x\u{9b}z", "!=")
+    assert !c1.contains("\u{9b}")
+    assert c1.contains("\\u009b")
+    let del = blood.format_assert_str_cmp("x\x7fy", "x\x7fz", "!=")
+    assert !del.contains("\x7f")
+    assert del.contains("\\u007f")
+    let plain = blood.format_assert_str_cmp("é€🚀", "é€🚀!", "!=")
+    assert plain.contains("é€🚀")
+    assert !plain.contains("\\u00e9") && !plain.contains("\\u20ac") && !plain.contains("\\ud83d")
+}
+
+test "native diff escapes decoded DEL and C1 controls while keeping printable UTF-8" {
+    let out = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "", timed_out: false }
+    let p = tre_repeat(220u64, "a")
+    let raw_c1 = tre_native_msg("${p}\\x9bx", "${p}\\x9by")
+    assert match c3_exit_outcome(out, raw_c1, 1u64, 1000u64) {
+        .Fail { message, .. } => {
+            !message.contains("\u{9b}") && message.contains("\\u009b")
+                && message.ends_with("first diff at byte 222 (line 1, col 222)\n")
+        }
+        _ => false,
+    }
+    let raw_del = tre_native_msg("${p}\\x7fx", "${p}\\x7fy")
+    assert match c3_exit_outcome(out, raw_del, 1u64, 1000u64) {
+        .Fail { message, .. } => {
+            !message.contains("\x7f") && message.contains("\\u007f")
+                && message.ends_with("first diff at byte 221 (line 1, col 222)\n")
+        }
+        _ => false,
+    }
+    let raw_utf = tre_native_msg("${p}éx", "${p}éy")
+    assert match c3_exit_outcome(out, raw_utf, 1u64, 1000u64) {
+        .Fail { message, .. } => message.contains("é") && !message.contains("\\u00e9")
+                && message.ends_with("first diff at byte 222 (line 1, col 222)\n"),
+        _ => false,
+    }
+}
+
+test "native diff decodes short operands from overlong escaped wire text" {
+    let out = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "", timed_out: false }
+    let del51 = tre_repeat(51u64, "\\x7f")
+    let raw = tre_native_msg("${del51}x", "${del51}y")
+    assert del51.len == 204u64
+    assert match c3_exit_outcome(out, raw, 1u64, 1000u64) {
+        .Fail { message, .. } => {
+            !message.contains("\x7f") && message.contains("\\u007f")
+                && message.contains(" != ") && !message.contains("first diff at byte")
+        }
+        _ => false,
+    }
+}
+
+test "native diff fails closed without a diff line for raw controls in body operands" {
+    let p = tre_repeat(220u64, "a")
+    let out = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "", timed_out: false }
+    for ctrl in ["\r", "\x1b", "\x7f", "\u{9b}"] {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("blood failure: assert failed in t.raw (site 5)\n\"")
+        raw.push_str(p)
+        raw.push_str(ctrl)
+        raw.push_str("x\" != \"")
+        raw.push_str(p)
+        raw.push_str(ctrl)
+        raw.push_str("y\"\n")
+        let expect_len = p.len + ctrl.len + 1u64
+        assert match c3_exit_outcome(out, raw.view_of(), 1u64, 1000u64) {
+            .Fail { message, .. } => message.contains("(len ${expect_len})") && message.contains(" != ") && !message.contains("first diff at byte"),
+            _ => false,
+        }
+    }
+}
+
+test "format_timeout_rerun_flag, scoped and env double safely without overflow or zero" {
+    let max_secs = std.u64.MAX / 1000u64
+    assert next_timeout_secs(0u64) == 1u64
+    assert next_timeout_secs(1u64) == 1u64
+    assert next_timeout_secs(500u64) == 1u64
+    assert next_timeout_secs(501u64) == 2u64
+    assert next_timeout_secs(1000u64) == 2u64
+    assert next_timeout_secs(1200u64) == 3u64
+    assert next_timeout_secs(1500u64) == 3u64
+    assert next_timeout_secs(30000u64) == 60u64
+    assert next_timeout_secs(60000u64) == 120u64
+    assert next_timeout_secs(max_secs * 1000u64) == max_secs
+    assert next_timeout_secs(std.u64.MAX) == max_secs
+
+    assert format_timeout_rerun_flag("blood test a", "", 0u64) == "blood test a --timeout 1"
+    assert format_timeout_rerun_flag("blood test a", "", 1u64) == "blood test a --timeout 1"
+    assert format_timeout_rerun_flag("blood test a", "", 500u64) == "blood test a --timeout 1"
+    assert format_timeout_rerun_flag("blood test a", "", 1000u64) == "blood test a --timeout 2"
+    assert format_timeout_rerun_flag("blood test a", "", 1200u64) == "blood test a --timeout 3"
+    assert format_timeout_rerun_flag("blood test a", "", 1500u64) == "blood test a --timeout 3"
+    assert format_timeout_rerun_flag("blood test a", "", 30000u64) == "blood test a --timeout 60"
+    assert format_timeout_rerun_flag("blood test a", "", 60000u64) == "blood test a --timeout 120"
+    assert format_timeout_rerun_flag("blood test a", "", max_secs * 1000u64) == "blood test a --timeout $max_secs"
+    assert format_timeout_rerun_flag("blood test a", "", std.u64.MAX) == "blood test a --timeout $max_secs"
+    assert format_timeout_rerun_flag("blood test a", "a", 0u64) == "blood test a --timeout='a=1'"
+    assert format_timeout_rerun_flag("blood test a", "a", 1000u64) == "blood test a --timeout='a=2'"
+    assert format_timeout_rerun_flag("blood test a", "-", 1000u64) == "blood test a --timeout='-=2'"
+    assert format_timeout_rerun_flag("blood test a", "app.a=b", 1200u64) == "blood test a --timeout='app.a=b=3'"
+    assert format_timeout_rerun_flag("blood test a", "app.with space", 30000u64) == "blood test a --timeout='app.with space=60'"
+    assert format_timeout_rerun_flag("blood test a", "a", std.u64.MAX) == "blood test a --timeout='a=$max_secs'"
+
+    assert format_timeout_rerun_scoped("blood test a --seeds 0:1", "a", 1000u64) == "blood test a --seeds 0:1 --timeout='a=2'"
+    assert format_timeout_rerun_scoped("blood test a --seeds 0:1", "", 1000u64) == "BLOOD_TEST_TIMEOUT_MS=2000 blood test a --seeds 0:1"
+    assert format_timeout_rerun_scoped("blood test a --trace", "app.a=b", 30000u64) == "blood test a --trace --timeout='app.a=b=60'"
+
+    let half = std.u64.MAX / 2u64
+    assert format_timeout_rerun_env("blood test a", 0u64) == "BLOOD_TEST_TIMEOUT_MS=1 blood test a"
+    assert format_timeout_rerun_env("blood test a", 1u64) == "BLOOD_TEST_TIMEOUT_MS=2 blood test a"
+    assert format_timeout_rerun_env("blood test a", 30000u64) == "BLOOD_TEST_TIMEOUT_MS=60000 blood test a"
+    assert format_timeout_rerun_env("blood test a", half) == "BLOOD_TEST_TIMEOUT_MS=${half * 2u64} blood test a"
+    assert format_timeout_rerun_env("blood test a", half + 1u64) == "BLOOD_TEST_TIMEOUT_MS=${std.u64.MAX} blood test a"
+    assert format_timeout_rerun_env("blood test a", std.u64.MAX) == "BLOOD_TEST_TIMEOUT_MS=${std.u64.MAX} blood test a"
+}
+
+test "dev_stats runner sidecar guards reject trailing-slash, dot-leaf, symlink, hardlink, and directory paths" {
+    if std.os.windows() { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp", "blood-runner-stats")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let trail = "$root/trail"
+        let dot = "$root/dot"
+        std.sys.Fs.make_dir_all(trail)?
+        std.sys.Fs.make_dir_all(dot)?
+
+        // 1. Path shape guard.
+        assert !blood.drive_core.dev_stats_path_ok("")
+        assert !blood.drive_core.dev_stats_path_ok("$trail/")
+        assert !blood.drive_core.dev_stats_path_ok("$dot/.")
+        assert !blood.drive_core.dev_stats_path_ok("$dot/..")
+        assert !blood.drive_core.dev_stats_path_ok(".")
+        assert !blood.drive_core.dev_stats_path_ok("..")
+        assert blood.drive_core.dev_stats_path_ok("$root/stats.log")
+
+        // 2. Trailing-slash and dot-leaf paths skip the write and create no sidecar.
+        let rider = "runner=x64\n"
+        assert blood.drive_core.dev_stats_write_runner("$trail/", rider, true)
+        assert blood.drive_core.dev_stats_write_runner("$trail/", rider, false)
+        assert blood.drive_core.dev_stats_write_runner("$dot/.", rider, true)
+        assert blood.drive_core.dev_stats_write_runner("$dot/.", rider, false)
+        assert blood.drive_core.dev_stats_write_runner("$dot/..", rider, true)
+        assert blood.drive_core.dev_stats_write_runner("$dot/..", rider, false)
+        assert !(std.os.exists("$trail/.runner")?)
+        assert !(std.os.exists("$dot/..runner")?)
+        assert !(std.os.exists("$dot/.runner")?)
+        assert !(std.os.exists("$dot/...runner")?)
+
+        // 3. Regular file appends, replaces, and logs event lines.
+        let stats = "$root/stats.log"
+        assert blood.drive_core.dev_stats_write_runner(stats, "a\n", true)
+        assert blood.drive_core.dev_stats_write_runner(stats, "b\n", true)
+        assert std.sys.Fs.read_text("$stats.runner")? == "a\nb\n"
+        assert blood.drive_core.dev_stats_write_runner(stats, "c\n", false)
+        assert std.sys.Fs.read_text("$stats.runner")? == "c\n"
+        assert blood.drive_core.dev_stats_append("$root/lines.log", "x")
+        assert std.sys.Fs.read_text("$root/lines.log")? == "x\n"
+
+        // 4. Symlinked sidecar: append refuses, replace swaps the link and leaves the target alone.
+        let sym_target = "$root/sym-target"
+        std.sys.Fs.write(sym_target, std.bytes.of_str("untouched"))?
+        let sym = "$root/sym-stats.log"
+        std.os.symlink(sym_target, "$sym.runner")?
+        assert !blood.drive_core.dev_stats_write_runner(sym, "evil\n", true)
+        assert std.sys.Fs.read_text(sym_target)? == "untouched"
+        assert blood.drive_core.dev_stats_write_runner(sym, "fresh\n", false)
+        assert std.sys.Fs.read_text(sym_target)? == "untouched"
+        assert std.sys.Fs.read_text("$sym.runner")? == "fresh\n"
+        assert std.sys.stat_meta(std.os.lstat("$sym.runner")?).kind is std.sys.FileKind.File
+
+        // 5. Hard-linked sidecar: append refuses, replace splits the link and leaves the other name.
+        let hl_target = "$root/hl-target"
+        std.sys.Fs.write(hl_target, std.bytes.of_str("seed"))?
+        let hl = "$root/hl-stats.log"
+        std.os.link(hl_target, "$hl.runner")?
+        assert std.sys.stat_nlink(std.os.lstat("$hl.runner")?) == 2u64
+        assert !blood.drive_core.dev_stats_write_runner(hl, "evil\n", true)
+        assert std.sys.Fs.read_text(hl_target)? == "seed"
+        assert blood.drive_core.dev_stats_write_runner(hl, "fresh\n", false)
+        assert std.sys.Fs.read_text(hl_target)? == "seed"
+        assert std.sys.Fs.read_text("$hl.runner")? == "fresh\n"
+        assert std.sys.stat_nlink(std.os.lstat("$hl.runner")?) == 1u64
+
+        // 6. A directory at the sidecar path is refused.
+        let dir_stats = "$root/dir-stats.log"
+        std.sys.Fs.make_dir_all("$dir_stats.runner")?
+        assert !blood.drive_core.dev_stats_write_runner(dir_stats, "evil\n", true)
+    }
+}
+
+test "format_assert_str_cmp and c3_exit_outcome format fail_msg cleanly with bounded cap and safe fallbacks" {
+    let pfx = blood.FAIL_MSG_PREFIX
+    let sfx = blood.FAIL_MSG_SUFFIX
+
+    // 1. Short framed fail_msg prints message alone (no != "", no quotes, no first diff).
+    let short_vm = blood.format_assert_str_cmp("${pfx}custom reason${sfx}", "", "!=")
+    assert short_vm == "custom reason"
+    assert !short_vm.contains("!= \"\"") && !short_vm.contains("BLOOD_FAIL_MSG_V1")
+
+    // Ordinary empty-string comparison (and prefix-only spoof without closing RS) keeps comparison format.
+    assert blood.format_assert_str_cmp("custom reason", "", "!=") == "\"custom reason\" != \"\""
+    let spoof_vm = blood.format_assert_str_cmp("${pfx}spoofed without suffix", "", "!=")
+    assert spoof_vm.contains("!= \"\"") && spoof_vm.contains("spoofed without suffix")
+
+    // 2. Long >512B, >2KiB, and >4KiB messages with UTF-8, newlines, and literal `" != ""\n` stay complete.
+    let rep_500 = "--include some/folder ".repeat(24u64)
+    let rep_2k = "café-🚀-日本語-0123456789 ".repeat(75u64)
+    let rep_4k = "0123456789abcdef".repeat(260u64)
+    let long_500 = "${rep_500}TAIL_500"
+    let long_2k = "${rep_2k}TAIL_2K"
+    let long_4k = "header \" != \"\"\nmiddle \" != \" quoted\n${rep_4k}TAIL_4K"
+    assert long_500.len > 512u64 && long_2k.len > 2048u64 && long_4k.len > 4096u64
+    assert blood.format_assert_str_cmp("${pfx}${long_500}${sfx}", "", "!=") == long_500
+    assert blood.format_assert_str_cmp("${pfx}${long_2k}${sfx}", "", "!=") == long_2k
+    assert blood.format_assert_str_cmp("${pfx}${long_4k}${sfx}", "", "!=") == long_4k
+
+    // 3. Control bytes (CR, ESC, DEL, C1) are escaped while tabs, newlines, quotes, backslashes, UTF-8 stay literal.
+    let ctrl = "ok\tline1\nline2\r\x1b[31m\x7f\u{0085}café\"\\"
+    let ctrl_fmt = blood.format_assert_str_cmp("${pfx}${ctrl}${sfx}", "", "!=")
+    assert ctrl_fmt == "ok\tline1\nline2\\x0d\\x1b[31m\\x7f\\x85café\"\\"
+
+    // 4. Native c3_exit_outcome unwraps short (<=240B total) and long (>512B, >2KiB, >4KiB) fail_msg stderr.
+    let hdr = "blood failure: assert failed in repro.short (main_tests.blood:3)\n"
+    let raw_short = "${hdr}\"\\x1eBLOOD_FAIL_MSG_V1\\x1fexit code was 1\\x1e\" != \"\"\n"
+    assert raw_short.len <= 240u64
+    let out_short = std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: raw_short.clone(), timed_out: false }
+    assert match c3_exit_outcome(out_short, raw_short, 1u64, 1000u64) {
+        blood.drive_core.TestOutcome.Fail { message, .. } =>
+            message == "${hdr}exit code was 1\n" && !message.contains("!= \"\"") && !message.contains("BLOOD_FAIL_MSG_V1")
+        _ => false
+    }
+
+    // Native prefix-only spoof (missing closing \x1e) stays a normal comparison.
+    let raw_spoof = "${hdr}\"\\x1eBLOOD_FAIL_MSG_V1\\x1fspoofed\" != \"\"\n"
+    let out_spoof = std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: raw_spoof.clone(), timed_out: false }
+    assert match c3_exit_outcome(out_spoof, raw_spoof, 1u64, 1000u64) {
+        blood.drive_core.TestOutcome.Fail { message, .. } => message.contains("!= \"\"")
+        _ => false
+    }
+
+    let hdr_long = "blood failure: assert failed in repro.long (main_tests.blood:9)\n"
+    for body in [long_500, long_2k, long_4k] {
+        let escaped = body.replace("\\", "\\\\")
+        let raw = "${hdr_long}\"\\x1eBLOOD_FAIL_MSG_V1\\x1f${escaped}\\x1e\" != \"\"\n"
+        let out = std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: raw.clone(), timed_out: false }
+        assert match c3_exit_outcome(out, raw, 1u64, 1000u64) {
+            blood.drive_core.TestOutcome.Fail { message, .. } =>
+                message == "${hdr_long}${body}\n"
+                    && !message.ends_with("!= \"\"\n")
+                    && !message.contains("first diff at byte")
+                    && !message.contains("… (len ")
+            _ => false
+        }
+    }
+
+    // 5. Huge 64 KiB plain/UTF-8 message (with 4-byte 🚀 straddling the 16 KiB boundary) caps cleanly in VM and native.
+    let lead_16382 = "a".repeat(16_382u64)
+    let huge_pad = "b".repeat(50_000u64)
+    let huge_msg = "${lead_16382}🚀${huge_pad}"
+    let huge_vm = blood.format_assert_str_cmp("${pfx}${huge_msg}${sfx}", "", "!=")
+    assert huge_vm == "${lead_16382}… (truncated, ${huge_msg.len} bytes total)"
+    assert huge_vm.len <= blood.FAIL_MSG_MAX_OUT_BYTES + 64u64
+    let raw_huge = "${hdr_long}\"\\x1eBLOOD_FAIL_MSG_V1\\x1f${huge_msg}\\x1e\" != \"\"\n"
+    let out_huge = std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: raw_huge.clone(), timed_out: false }
+    assert match c3_exit_outcome(out_huge, raw_huge, 1u64, 1000u64) {
+        blood.drive_core.TestOutcome.Fail { message, .. } => message == "${hdr_long}${huge_vm}\n"
+        _ => false
+    }
+
+    // 6. Huge 64 KiB of ESC (\x1b) bytes enforces the 16 KiB emitted budget (no 4x blowup) in VM and native.
+    let huge_esc = "\x1b".repeat(65_536u64)
+    let esc_vm = blood.format_assert_str_cmp("${pfx}${huge_esc}${sfx}", "", "!=")
+    let want_esc = "\\x1b".repeat(4096u64)
+    assert esc_vm == "${want_esc}… (truncated, 65536 bytes total)"
+    assert esc_vm.len <= blood.FAIL_MSG_MAX_OUT_BYTES + 64u64
+    let raw_esc_inner = "\\x1b".repeat(65_536u64)
+    let raw_huge_esc = "${hdr_long}\"\\x1eBLOOD_FAIL_MSG_V1\\x1f${raw_esc_inner}\\x1e\" != \"\"\n"
+    let out_huge_esc = std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: raw_huge_esc.clone(), timed_out: false }
+    assert match c3_exit_outcome(out_huge_esc, raw_huge_esc, 1u64, 1000u64) {
+        blood.drive_core.TestOutcome.Fail { message, .. } => message == "${hdr_long}${esc_vm}\n"
+        _ => false
+    }
+
+    // 7. Fallback native decode (invalid escape / raw ESC / raw C1) STILL sanitizes controls and caps output.
+    let raw_fallback = "${hdr}\"\\x1eBLOOD_FAIL_MSG_V1\\x1fbad\\zraw\x1b[31m\u{0085}end\\x1e\" != \"\"\n"
+    let out_fb = std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: raw_fallback.clone(), timed_out: false }
+    assert match c3_exit_outcome(out_fb, raw_fallback, 1u64, 1000u64) {
+        blood.drive_core.TestOutcome.Fail { message, .. } =>
+            message == "${hdr}bad\\zraw\\x1b[31m\\x85end\n"
+                && !message.contains("\x1b")
+                && !message.contains("\u{0085}")
+        _ => false
+    }
+    let fb_huge_esc = "\x1b".repeat(20_000u64)
+    let raw_fb_huge = "${hdr_long}\"\\x1eBLOOD_FAIL_MSG_V1\\x1f\\z${fb_huge_esc}\\x1e\" != \"\"\n"
+    let out_fb_huge = std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: raw_fb_huge.clone(), timed_out: false }
+    assert match c3_exit_outcome(out_fb_huge, raw_fb_huge, 1u64, 1000u64) {
+        blood.drive_core.TestOutcome.Fail { message, .. } =>
+            !message.contains("\x1b")
+                && message.contains("… (truncated, ")
+                && message.len <= hdr_long.len + blood.FAIL_MSG_MAX_OUT_BYTES + 64u64
+        _ => false
+    }
+}
+
+test "runner: test_env_with_temp_dir_for replaces TMPDIR on POSIX and TEMP/TMP/TMPDIR on Windows" {
+    let posix_in: Vec<str> = ["PATH=/usr/bin", "HOME=/home/user", "TMPDIR=/old/tmp", "KEEP=1"]
+    let posix_out = test_env_with_temp_dir_for(posix_in.clone(), "/priv/bt-1", ChildEnvOs.Posix)
+    assert posix_out.contains("PATH=/usr/bin")
+    assert posix_out.contains("HOME=/home/user")
+    assert posix_out.contains("KEEP=1")
+    assert !posix_out.contains("TMPDIR=/old/tmp")
+    assert posix_out.contains("TMPDIR=/priv/bt-1")
+    assert test_env_with_temp_dir_for(posix_in.clone(), "", ChildEnvOs.Posix) == posix_in
+
+    let win_in: Vec<str> = ["Path=C:\\Windows", "temp=C:\\Old1", "Tmp=C:\\Old2", "TMPDIR=C:\\Old3", "USERPROFILE=C:\\Users\\u"]
+    let win_out = test_env_with_temp_dir_for(win_in.clone(), "C:\\Priv\\bt-1", ChildEnvOs.Windows)
+    assert win_out.contains("Path=C:\\Windows")
+    assert win_out.contains("USERPROFILE=C:\\Users\\u")
+    assert !win_out.contains("temp=C:\\Old1")
+    assert !win_out.contains("Tmp=C:\\Old2")
+    assert !win_out.contains("TMPDIR=C:\\Old3")
+    assert win_out.contains("TEMP=C:\\Priv\\bt-1")
+    assert win_out.contains("TMP=C:\\Priv\\bt-1")
+    assert win_out.contains("TMPDIR=C:\\Priv\\bt-1")
+    assert test_env_with_temp_dir_for(win_in.clone(), "", ChildEnvOs.Windows) == win_in
+}
+
+test "runner: test_host_temp_needed selects strictly HostEffectful and skips RunDependent and cacheable tiers" {
+    assert test_host_temp_needed(blood.query.TestTier.HostEffectful)
+    assert !test_host_temp_needed(blood.query.TestTier.RunDependent)
+    assert !test_host_temp_needed(blood.query.TestTier.Pure)
+    assert !test_host_temp_needed(blood.query.TestTier.TargetPure)
+    assert !test_host_temp_needed(blood.query.TestTier.Sandboxed)
+}
+
+test "runner: HostTempScope clears through retained DirFd, fails closed without FileId, and never follows symlinks or swapped targets" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
+        let root_raw = std.os.temp_dir(blood.drive_core.host_temp_dir(), "runner-host-tmp-guard")?
+        defer { std.os.remove_all(root_raw) ?? () }
+        let flavor = std.path.host_flavor()
+
+        let base_tmp = std.path.join_in(flavor, root_raw, "base-tmp")
+        let victim_dir = std.path.join_in(flavor, root_raw, "victim-dir")
+        let victim_keep = std.path.join_in(flavor, victim_dir, "keep.txt")
+        let victim_file = std.path.join_in(flavor, root_raw, "victim-file.txt")
+        std.sys.Fs.make_dir_all(base_tmp)?
+        std.sys.Fs.make_dir_all(victim_dir)?
+        std.sys.write_text(victim_keep, "untouched-dir")?
+        std.sys.write_text(victim_file, "untouched-file")?
+
+        let saved_tmp = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
+        defer { tr_env_restore("TMPDIR", saved_tmp) }
+        if !std.os.windows() { tr_env_set("TMPDIR", base_tmp) }
+
+        // 1. Fresh 0o700 dir with nested files + planted symlinks pointing outside.
+        let p1 = {
+            let .Some(scope1) = test_host_temp_begin(cwd) else { assert false; return }
+            defer test_host_temp_finish(move scope1)
+            let p = HostTempScope.path(scope1)
+            let st1 = std.sys.stat_meta(std.os.lstat(p)?)
+            assert st1.kind is std.sys.FileKind.Dir
+            if !std.os.windows() {
+                assert (st1.mode & 511u16) == 448u16
+            }
+            let nested = std.path.join_in(flavor, p, "sub/deep")
+            std.sys.Fs.make_dir_all(nested)?
+            std.sys.write_text(std.path.join_in(flavor, nested, "leaf.txt"), "leaf")?
+            if !std.os.windows() {
+                std.os.symlink(victim_dir, std.path.join_in(flavor, p, "link-to-dir"))?
+                std.os.symlink(victim_file, std.path.join_in(flavor, p, "link-to-file"))?
+            }
+            p
+        }
+        assert !std.sys.Fs.exists(p1)?
+        assert std.sys.Fs.read_text(victim_keep)? == "untouched-dir"
+        assert std.sys.Fs.read_text(victim_file)? == "untouched-file"
+
+        // 2. POSIX retained DirFd clears children strictly through the open dir_fd even if the
+        //    original path was renamed away and replaced by a symlink or decoy directory; the
+        //    replacement at the old path is never unlinked or modified.
+        if !std.os.windows() {
+            let moved_p2 = std.path.join_in(flavor, root_raw, "moved-scope2")
+            let p2 = {
+                let .Some(scope2) = test_host_temp_begin(cwd) else { assert false; return }
+                defer test_host_temp_finish(move scope2)
+                let p = HostTempScope.path(scope2)
+                std.sys.Fs.make_dir_all(std.path.join_in(flavor, p, "inside"))?
+                std.sys.write_text(std.path.join_in(flavor, p, "inside/junk.txt"), "junk")?
+                std.os.rename(p, moved_p2)?
+                std.os.symlink(victim_dir, p)?
+                p
+            }
+            // Children inside the renamed original dir were cleared strictly via retained dir_fd.
+            assert !std.sys.Fs.exists(std.path.join_in(flavor, moved_p2, "inside"))?
+            // The symlink standing at p2 and its target were never touched.
+            assert std.sys.Fs.stat(p2)?.kind is std.sys.FileKind.Symlink
+            assert std.sys.Fs.read_text(victim_keep)? == "untouched-dir"
+            std.os.unlink(p2)?
+            std.os.remove_all(moved_p2)?
+        }
+
+        // 3. If scope.path is replaced by another directory (different FileId), teardown refuses.
+        let p3 = {
+            let .Some(scope3) = test_host_temp_begin(cwd) else { assert false; return }
+            defer test_host_temp_finish(move scope3)
+            let p = HostTempScope.path(scope3)
+            let decoy = std.path.join_in(flavor, root_raw, "decoy-dir")
+            let decoy_file = std.path.join_in(flavor, decoy, "stay.txt")
+            std.sys.Fs.make_dir_all(decoy)?
+            std.sys.write_text(decoy_file, "keep-me")?
+            std.os.remove_all(p)?
+            std.os.rename(decoy, p)?
+            p
+        }
+        assert std.sys.Fs.read_text(std.path.join_in(flavor, p3, "stay.txt"))? == "keep-me"
+        std.os.remove_all(p3)?
+
+        // 4. Fail closed when FileId is absent (None): teardown leaves the directory intact.
+        let unpinned = std.path.join_in(flavor, root_raw, "unpinned-dir")
+        let unpinned_file = std.path.join_in(flavor, unpinned, "stay.txt")
+        std.sys.Fs.make_dir_all(unpinned)?
+        std.sys.write_text(unpinned_file, "still-here")?
+        let no_id_scope = HostTempScope { path: unpinned.clone(), file_id: .None, posix: .None }
+        test_host_temp_finish(move no_id_scope)
+        assert std.sys.Fs.read_text(unpinned_file)? == "still-here"
+    }
+}
+
+test "consume_test_done_file verifies exact regular sentinel payload, rejects symlinks and bad sizes, and always unlinks" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "te-done-file")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        let ok_p = "$dir/ok"
+        std.sys.Fs.write(ok_p, std.bytes.of_str(compiler.TEST_DONE_MAGIC))?
+        assert consume_test_done_file(ok_p) is .Returned && !(std.sys.Fs.exists(ok_p) ?? true)
+
+        let empty_p = "$dir/empty"
+        std.sys.Fs.write(empty_p, [])?
+        assert consume_test_done_file(empty_p) is .Missing && !(std.sys.Fs.exists(empty_p) ?? true)
+
+        let bad_p = "$dir/bad"
+        std.sys.Fs.write(bad_p, std.bytes.of_str("BLOOD_TEST_DONE2"))?
+        assert consume_test_done_file(bad_p) is .Missing && !(std.sys.Fs.exists(bad_p) ?? true)
+
+        let big_p = "$dir/big"
+        std.sys.Fs.write(big_p, std.bytes.of_str("${compiler.TEST_DONE_MAGIC}!"))?
+        assert consume_test_done_file(big_p) is .Missing && !(std.sys.Fs.exists(big_p) ?? true)
+
+        assert consume_test_done_file("$dir/missing") is .Missing
+        assert consume_test_done_file("") is .Missing
+
+        let sub_d = "$dir/sub"
+        std.os.mkdir(sub_d, 448u32)?
+        assert consume_test_done_file(sub_d) is .Missing
+
+        if !(std.os.target() is .Windows) {
+            let tgt = "$dir/target"
+            let sym = "$dir/sym"
+            std.sys.Fs.write(tgt, std.bytes.of_str(compiler.TEST_DONE_MAGIC))?
+            std.os.symlink(tgt, sym)?
+            assert consume_test_done_file(sym) is .Missing
+            assert (try std.os.lstat(sym)).is_err() && (std.sys.Fs.exists(tgt) ?? false)
+        }
+    }
+}
+
+test "native run_tests_batch fails early exit(0) without sentinel file, cleans up sentinels, and allows closed stdout" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "te-early-exit")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let disk = blood.drive_core.system_disk()
+        let bin = "${dir}/probe.sh"
+        let script = std.text.join([
+            "#!/bin/sh",
+            "case \"$1\" in",
+            "  0) printf 'ok-body\\n'; printf 'BLOOD_TEST_DONE1' >\"$$BLOOD_TEST_DONE\"; exit 0 ;;",
+            "  1) exit 0 ;;",
+            "  2) printf '()\\n'; exit 0 ;;",
+            "  3) printf 'BLOOD_TEST_DONE1'; exit 0 ;;",
+            "  4) printf 'WRONG' >\"$$BLOOD_TEST_DONE\"; exit 0 ;;",
+            "  5) printf 'fail-body\\n'; exit 3 ;;",
+            "  6) printf 'done-then-fail\\n'; printf 'BLOOD_TEST_DONE1' >\"$$BLOOD_TEST_DONE\"; exit 7 ;;",
+            "  7) exec 1>&-; printf 'BLOOD_TEST_DONE1' >\"$$BLOOD_TEST_DONE\"; exit 0 ;;",
+            "esac",
+            "",
+        ], "\n")
+        blood.drive_core.disk_replace(mut disk, bin, std.bytes.of_str(script))?
+        let _ = provide { CdFastMode } { CdFastMode.chmod(bin, 493u32)? }
+
+        let cone = blood.query.TestConeSpec.of(blood.query.TestTier.Pure, "", blood.query.cd_lin(9190), blood.query.cd_hash(9190))
+        let base = SelectedTest {
+            name: "app.case", target: "", cone, abi: blood.query.TestCasePlan.single(),
+            limit_ms: 5000u64, engine: .Native, span: SimSpan { start: 0u64, count: 1u64 }, process: false,
+        }
+        let pol = TestPolicy { engine: .Native, jobs: 1u64, output: true }
+
+        let o0 = tr_run_probe(base, pol, ValidatedNativeCase { test_def: cone.test_def, dispatch: 0u32 }, bin)
+        assert o0.stop is .Complete && o0.stdout == "ok-body\n" && !o0.stdout.contains("BLOOD_TEST_DONE")
+
+        let o1 = tr_run_probe(base, pol, ValidatedNativeCase { test_def: cone.test_def, dispatch: 1u32 }, bin)
+        assert o1.stop is .Failed && o1.detail == TEST_EARLY_EXIT_MSG
+
+        let o2 = tr_run_probe(base, pol, ValidatedNativeCase { test_def: cone.test_def, dispatch: 2u32 }, bin)
+        assert o2.stop is .Failed && o2.detail.contains(TEST_EARLY_EXIT_MSG) && o2.detail.contains("()\n")
+
+        let o3 = tr_run_probe(base, pol, ValidatedNativeCase { test_def: cone.test_def, dispatch: 3u32 }, bin)
+        assert o3.stop is .Failed && o3.detail.contains(TEST_EARLY_EXIT_MSG)
+
+        let o4 = tr_run_probe(base, pol, ValidatedNativeCase { test_def: cone.test_def, dispatch: 4u32 }, bin)
+        assert o4.stop is .Failed && o4.detail == TEST_EARLY_EXIT_MSG
+
+        let o5 = tr_run_probe(base, pol, ValidatedNativeCase { test_def: cone.test_def, dispatch: 5u32 }, bin)
+        assert o5.stop is .Failed && !o5.detail.contains(TEST_EARLY_EXIT_MSG) && o5.detail.contains("fail-body")
+
+        let o6 = tr_run_probe(base, pol, ValidatedNativeCase { test_def: cone.test_def, dispatch: 6u32 }, bin)
+        assert o6.stop is .Failed && !o6.detail.contains(TEST_EARLY_EXIT_MSG) && !o6.stdout.contains("BLOOD_TEST_DONE")
+
+        let o7 = tr_run_probe(base, pol, ValidatedNativeCase { test_def: cone.test_def, dispatch: 7u32 }, bin)
+        assert o7.stop is .Complete
+
+        // Seeded early exit(0) on seed 2 stops and reports seed 2 with the early-exit detail.
+        let sbin = "${dir}/seed_probe.sh"
+        let sscript = std.text.join([
+            "#!/bin/sh",
+            "if [ \"$2\" = \"2\" ]; then exit 0; fi",
+            "printf 'BLOOD_TEST_DONE1' >\"$$BLOOD_TEST_DONE\"",
+            "exit 0",
+            "",
+        ], "\n")
+        blood.drive_core.disk_replace(mut disk, sbin, std.bytes.of_str(sscript))?
+        let _ = provide { CdFastMode } { CdFastMode.chmod(sbin, 493u32)? }
+        let t_seed = SelectedTest {
+            name: "app.seed_early", target: "", cone, abi: blood.query.TestCasePlan.seeded([16u64], false),
+            limit_ms: 5000u64, engine: .Native, span: SimSpan { start: 0u64, count: 8u64 }, process: false,
+        }
+        let os = tr_run_probe(t_seed, TestPolicy { engine: .Native, jobs: 4u64 }, ValidatedNativeCase { test_def: cone.test_def, dispatch: 0u32 }, sbin)
+        assert os.stop is .Failed && os.seed == .Some(2u64) && os.ran == 3u64 && os.detail == TEST_EARLY_EXIT_MSG
+
+        // `arm_native_test_cmds` strips stale BLOOD_TEST_DONE, allocates private `done/`, and cleans up.
+        let cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
+        let batch_dir = ""
+        defer { if batch_dir != "" { std.os.remove_all(batch_dir) ?? () } }
+        let c0 = std.sys.command("/bin/true")
+        c0.env = .Some(["${compiler.TEST_DONE_ENV}=stale", "KEEP=1"])
+        let c1 = std.sys.command("/bin/true")
+        c1.env = .Some(["KEEP=2"])
+        let armed: Vec<std.sys.Command> = [c0, c1]
+        let .Some(paths) = arm_native_test_cmds(mut armed, cwd, "te-arm", mut batch_dir) else { assert false; return }
+        assert batch_dir != "" && paths.len() == 2u64 && paths[0] != paths[1]
+        assert paths[0].starts_with("${batch_dir}/done/") && paths[1].starts_with("${batch_dir}/done/")
+        let .Some(e0) = armed[0].env else { assert false; return }
+        assert e0.contains("KEEP=1") && e0.contains("${compiler.TEST_DONE_ENV}=${paths[0]}") && !e0.contains("${compiler.TEST_DONE_ENV}=stale")
+        let p0 = paths[0].clone()
+        let p1 = paths[1].clone()
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.write(p0, std.bytes.of_str("x"))?
+            std.sys.Fs.write(p1, std.bytes.of_str(compiler.TEST_DONE_MAGIC))?
+        }
+        assert consume_test_done_slot(mut paths, 1) is .Returned && paths[1] == ""
+        cleanup_test_done_paths(paths)
+        assert (try std.os.lstat(p0)).is_err() && (try std.os.lstat(p1)).is_err()
+
+        // Fails closed when `batch_dir/done` is a symlink.
+        let bad_batch = "$dir/bad-batch"
+        std.os.mkdir(bad_batch, 448u32)?
+        let real_d = "$dir/real-d"
+        std.os.mkdir(real_d, 448u32)?
+        std.os.symlink(real_d, "$bad_batch/done")?
+        let sym_cmds: Vec<std.sys.Command> = [std.sys.command("/bin/true")]
+        assert arm_native_test_cmds(mut sym_cmds, cwd, "te-arm", mut bad_batch) is .None
+
+        // `test_host_env` strips any ambient BLOOD_TEST_DONE from the inherited environment.
+        let saved_done = provide { std.sys.SystemEnv } { std.sys.Env.var(compiler.TEST_DONE_ENV) } ?? ""
+        defer { tr_env_restore(compiler.TEST_DONE_ENV, saved_done) }
+        tr_env_set(compiler.TEST_DONE_ENV, "ambient-stale")
+        let host_e = test_host_env()
+        let has_done = for kv in host_e {
+            if env_entry_match_eq(kv, compiler.TEST_DONE_ENV, host_child_env_os()) is .Some { break true }
+        } else { false }
+        assert !has_done
+    }
+}
+
+test "native runner spawn failures report path and OS error with TMPDIR hint only on permission denied" {
+    let eacces = std.os.EACCES
+    let window_denied = native_window_error_detail(std.sys.io(.Denied, "waitpid"))
+    let want = "native child window failed: waitpid: Permission denied (EACCES, errno $eacces)"
+    assert window_denied == want
+    assert !window_denied.contains("failed to start")
+    assert !window_denied.contains("TMPDIR")
+
+    let empty_denied = native_spawn_error_detail(std.sys.io(.Denied, ""))
+    assert empty_denied.contains("Permission denied")
+    assert !empty_denied.contains("TMPDIR")
+
+    let enosys = native_spawn_error_detail(std.sys.io_of(std.os.ENOSYS, "/tmp/runner"))
+    assert enosys.contains("/tmp/runner")
+    assert enosys.contains("ENOSYS")
+    assert !enosys.contains("TMPDIR")
+
+    let fallback_denied = native_spawn_error_detail(std.sys.io(.Denied, ""), "/tmp/runner")
+    assert fallback_denied.contains("/tmp/runner: Permission denied")
+    assert fallback_denied.contains("TMPDIR") == !std.os.windows()
+
+    if std.os.target() is .Windows { return }
+
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "te-spawn-err")?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.system_disk()
+        let denied_bin = "$dir/noexec-runner"
+        blood.drive_core.disk_replace(mut disk, denied_bin, std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        let _ = provide { CdFastMode } { CdFastMode.chmod(denied_bin, 0o644u32)? }
+        let missing_bin = "$dir/missing-runner"
+
+        let cone = blood.query.TestConeSpec.of(.Pure, "", blood.query.cd_lin(9191), blood.query.cd_hash(9191))
+        let base = SelectedTest {
+            name: "app.case", target: "", cone, abi: blood.query.TestCasePlan.single(),
+            limit_ms: 5000, engine: .Native, span: SimSpan { start: 0, count: 1 }, process: false,
+        }
+        let pol = TestPolicy { engine: .Native, jobs: 1, output: false }
+        let validated = ValidatedNativeCase { test_def: cone.test_def, dispatch: 0 }
+
+        let denied = tr_run_probe(base, pol, validated, denied_bin)
+        assert denied.stop is .Gap
+        assert denied.detail.contains("$denied_bin: Permission denied")
+        assert denied.detail.contains("TMPDIR")
+        assert !denied.detail.contains("incomplete native child window")
+
+        let missing = tr_run_probe(base, pol, validated, missing_bin)
+        assert missing.stop is .Gap
+        assert missing.detail.contains("$missing_bin: No such file or directory")
+        assert missing.detail.contains("ENOENT")
+        assert !missing.detail.contains("TMPDIR")
+        assert !missing.detail.contains("incomplete native child window")
+
+        let cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
+        let batch_dir = ""
+        defer { if batch_dir != "" { std.os.remove_all(batch_dir) ?? () } }
+        let cap_denied = try run_native_capture([std.sys.command(denied_bin)], 1, 1, cwd, mut batch_dir)
+        let .Err(denied_fault) = cap_denied else { assert false; return }
+        let denied_text = native_window_fault_detail(denied_fault)
+        assert denied_text.contains("$denied_bin: Permission denied") && denied_text.contains("TMPDIR")
+
+        let cap_missing = try run_native_capture([std.sys.command(missing_bin)], 1, 1, cwd, mut batch_dir)
+        let .Err(missing_fault) = cap_missing else { assert false; return }
+        let missing_text = native_window_fault_detail(missing_fault)
+        assert missing_text.contains("$missing_bin: No such file or directory") && !missing_text.contains("TMPDIR")
+
+        // Native property-test launch and single-seed bisection preserve spawn-error details.
+        let prop_case = SelectedTest { abi: blood.query.TestCasePlan.seeded([], true), prop: .Some(blood.PropMeta {}), ..base.clone() }
+        let prop_denied = tr_run_probe(prop_case, pol, validated, denied_bin)
+        assert prop_denied.stop is .Gap && prop_denied.detail.contains("$denied_bin: Permission denied") && prop_denied.detail.contains("TMPDIR")
+        let prop_missing = tr_run_probe(prop_case, pol, validated, missing_bin)
+        assert prop_missing.stop is .Gap && prop_missing.detail.contains("$missing_bin: No such file or directory") && prop_missing.detail.contains("ENOENT") && !prop_missing.detail.contains("TMPDIR")
+
+        let seeded_case = SelectedTest { abi: blood.query.TestCasePlan.seeded([], false), span: SimSpan { start: 0, count: 2 }, ..base.clone() }
+        let host_env: Option<Vec<str>> = .None
+        let bis_denied = TestObservation { engine: .Native, stop: .Complete }
+        assert bisect_native_range(mut bis_denied, seeded_case, pol, 0, denied_bin, .Pure, 0, 2, .Timeout { elapsed_ms: 1, limit_ms: 5000 }, cwd, mut batch_dir, mut host_env)
+        assert bis_denied.stop is .Gap && bis_denied.detail.contains("$denied_bin: Permission denied") && bis_denied.detail.contains("TMPDIR") && !bis_denied.detail.contains("cannot isolate native test")
+        let bis_missing = TestObservation { engine: .Native, stop: .Complete }
+        assert bisect_native_range(mut bis_missing, seeded_case, pol, 0, missing_bin, .Pure, 0, 2, .Timeout { elapsed_ms: 1, limit_ms: 5000 }, cwd, mut batch_dir, mut host_env)
+        assert bis_missing.stop is .Gap && bis_missing.detail.contains("$missing_bin: No such file or directory") && bis_missing.detail.contains("ENOENT") && !bis_missing.detail.contains("TMPDIR")
+    }
+}
+
+test "test_done_dir_for normalizes Windows drive, UNC, long, and Unicode paths to verbatim and rejects relative/dot/device spellings" {
+    let w = ChildEnvOs.Windows
+    // Drive-absolute, mixed slashes, dot segments, trailing slash, and root.
+    assert test_done_dir_for("C:\\Temp\\b2", "", w) == .Some("\\\\?\\C:\\Temp\\b2\\done")
+    assert test_done_dir_for("c:/Users/me/./sub/../b2", "", w) == .Some("\\\\?\\c:\\Users\\me\\b2\\done")
+    assert test_done_dir_for("C:\\Temp\\b2\\", "", w) == .Some("\\\\?\\C:\\Temp\\b2\\done")
+    assert test_done_dir_for("C:\\", "", w) == .Some("\\\\?\\C:\\done")
+    assert test_done_dir_for("C:\\a\\..\\..\\b", "", w) == .Some("\\\\?\\C:\\b\\done")
+
+    // Relative path anchored against cwd (including mixed slashes).
+    assert test_done_dir_for("sub/./b2", "C:\\work\\repo", w) == .Some("\\\\?\\C:\\work\\repo\\sub\\b2\\done")
+    assert test_done_dir_for("sub\\b2", "C:\\work\\", w) == .Some("\\\\?\\C:\\work\\sub\\b2\\done")
+
+    // UNC paths (backslash and forward-slash) -> verbatim \\?\UNC\...
+    assert test_done_dir_for("\\\\server\\share\\tmp\\b2", "", w) == .Some("\\\\?\\UNC\\server\\share\\tmp\\b2\\done")
+    assert test_done_dir_for("//server/share/./a/../tmp", "", w) == .Some("\\\\?\\UNC\\server\\share\\tmp\\done")
+    assert test_done_dir_for("\\\\server\\share", "", w) == .Some("\\\\?\\UNC\\server\\share\\done")
+
+    // Already-verbatim drive/UNC paths stay verbatim without double-prefixing.
+    assert test_done_dir_for("\\\\?\\C:\\Temp\\b2", "", w) == .Some("\\\\?\\C:\\Temp\\b2\\done")
+    assert test_done_dir_for("\\\\?\\C:\\", "", w) == .Some("\\\\?\\C:\\done")
+    assert test_done_dir_for("\\\\?\\UNC\\srv\\sh\\b2", "", w) == .Some("\\\\?\\UNC\\srv\\sh\\b2\\done")
+    assert test_done_dir_for("\\\\?\\unc\\srv\\sh\\b2", "", w) == .Some("\\\\?\\unc\\srv\\sh\\b2\\done")
+
+    // Long paths (>= 248 and > 260 chars, drive and UNC) carry \\?\ / \\?\UNC\.
+    let seg = ""
+    for _ in 0u64..15u64 { seg.push("nested_dir_0123456789\\") }
+    let long_drv = "C:\\${seg}b2"
+    assert long_drv.len() > 260u64
+    assert test_done_dir_for(long_drv, "", w) == .Some("\\\\?\\${long_drv}\\done")
+    let long_unc = "\\\\filesrv\\share\\${seg}b2"
+    assert long_unc.len() > 260u64
+    assert test_done_dir_for(long_unc, "", w) == .Some("\\\\?\\UNC\\filesrv\\share\\${seg}b2\\done")
+
+    // Unicode paths (Latin accented, CJK, and 4-byte emoji surrogate pair in UTF-16) preserved verbatim.
+    let uni = "C:/Users/Jöhn/日本語/テスト/🚀/b2"
+    assert test_done_dir_for(uni, "", w) == .Some("\\\\?\\C:\\Users\\Jöhn\\日本語\\テスト\\🚀\\b2\\done")
+
+    // Reject empty, unanchored relative, drive-relative, rooted, incomplete, device, dot/slash verbatim, and NUL.
+    let bad: Vec<(str, str)> = [
+        ("", ""),
+        ("rel\\b2", ""),
+        ("C:rel\\b2", "C:\\work"),
+        ("C:", "C:\\work"),
+        ("\\rooted\\b2", "C:\\work"),
+        ("/rooted/b2", "C:\\work"),
+        ("\\\\server", ""),
+        ("\\\\server\\", ""),
+        ("\\\\.\\COM1", ""),
+        ("\\\\.\\pipe\\x", ""),
+        ("\\\\?\\", ""),
+        ("\\\\?\\C:", ""),
+        ("\\\\?\\C:/Temp", ""),
+        ("\\\\?\\C:\\a/b", ""),
+        ("\\\\?\\C:\\a\\..\\b", ""),
+        ("\\\\?\\C:\\.\\b", ""),
+        ("\\\\?\\UNC\\", ""),
+        ("\\\\?\\UNC\\srv", ""),
+        ("\\\\?\\UNC\\srv\\", ""),
+        ("\\\\?\\UNC\\.\\sh", ""),
+        ("\\\\?\\UNC\\srv\\..", ""),
+        ("C:\\a\0b", ""),
+    ]
+    for pair in bad {
+        let (raw, cwd) = pair
+        assert test_done_dir_for(raw, cwd, w) is .None
+    }
+
+    // POSIX normalization keeps absolute root and rejects empty/relative/NUL.
+    let p = ChildEnvOs.Posix
+    assert test_done_dir_for("/tmp/b2", "", p) == .Some("/tmp/b2/done")
+    assert test_done_dir_for("/tmp/b2/", "", p) == .Some("/tmp/b2/done")
+    assert test_done_dir_for("b2", "/tmp", p) == .Some("/tmp/b2/done")
+    assert test_done_dir_for("b2", "", p) is .None
+    assert test_done_dir_for("", "/tmp", p) is .None
+    assert test_done_dir_for("/tmp/a\0b", "", p) is .None
+}
+
+test "runner: HostTempScope plus TempDir fits a Unix socket under a Nix-length TMPDIR and cleans it up" {
+    assert host_temp_leaf(0) == ".bt-0"
+    assert host_temp_leaf(35) == ".bt-z"
+    assert host_temp_leaf(36) == ".bt-10"
+    let max_leaf = host_temp_leaf(std.u64.MAX)
+    assert max_leaf == ".bt-3w5e11264sgsf" && max_leaf.len() == 17
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
+        let pid = std.os.current_pid().to_i32()
+        let seed = std.rt.temp_nonce(pid, "nix-sock")
+        let base_tmp = ""
+        for attempt in 0..64 {
+            let v = std.u64.wrapping_add(seed, attempt)
+            let tag = std.text.fmt_hex_u64(v & 0xffffff, 6)
+            let cand = "/tmp/bt-nix-sh.$tag"
+            let made = try {
+                std.os.mkdir(cand, 448)?
+                true
+            } catch {
+                std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail std.os.Errno { code } }
+            }
+            if made {
+                base_tmp = cand
+                break
+            }
+        }
+        assert base_tmp.len() == 21
+        defer { std.os.remove_all(base_tmp) ?? () }
+
+        let saved_tmp = std.sys.Env.var("TMPDIR") ?? ""
+        defer { tr_env_restore("TMPDIR", saved_tmp) }
+        tr_env_set("TMPDIR", base_tmp)
+
+        let prefix = if std.os.target() is .Linux { "ui_linux_wayland" } else { "tmp" }
+        let (scope_path, kept_dir, sock_path) = {
+            let .Some(scope) = test_host_temp_begin(cwd) else { assert false; return }
+            defer test_host_temp_finish(move scope)
+            let sp = HostTempScope.path(scope)
+            tr_env_set("TMPDIR", sp)
+            // Keep each TempDir unclosed to simulate a failed assertion skipping defer.
+            let kd = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix(prefix)?)
+            let sock = std.path.join(kd, "wayland-0")
+            assert sock.len() <= std.os.UNIX_PATH_MAX
+            let fd = std.os.unix_listen(sock, 1)?
+            std.os.close_quiet(move fd)
+            assert std.sys.Fs.exists(sock)?
+            if std.os.target() is .Linux {
+                let nested_kd = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("argos-k")?)
+                let nested_dir = std.path.join(nested_kd, "argos/cli")
+                std.sys.Fs.make_dir_all(nested_dir)?
+                let nested_sock = std.path.join(nested_kd, "argos/cli/agent.sock")
+                assert nested_sock.len() <= std.os.UNIX_PATH_MAX
+                let nfd = std.os.unix_listen(nested_sock, 1)?
+                std.os.close_quiet(move nfd)
+            }
+            (sp, kd, sock)
+        }
+        assert !std.sys.Fs.exists(sock_path)?
+        assert !std.sys.Fs.exists(kept_dir)?
+        assert !std.sys.Fs.exists(scope_path)?
+        assert std.sys.Fs.list(base_tmp)?.len() == 0
+    }
+}
+
+test "native timeout detail keeps bounded sanitized stderr without dumping raw streams" {
+    assert format_timeout_detail(500, "") == "case timed out after 500 ms"
+    assert format_timeout_detail(500, " \t\r\n") == "case timed out after 500 ms"
+    let big_hex = std.text.repeat("61", blood.FAIL_MSG_MAX_OUT_BYTES)
+    let marker_only = "${EXPECT_LEAD}\na.blood:10: ${EXPECT_MARKER}3\x1f6e6577\x1f0\x1f\x1e\n"
+    assert format_timeout_detail(500, marker_only) == "case timed out after 500 ms"
+    let marker_plus = "${EXPECT_LEAD}\na.blood:10: ${EXPECT_MARKER}16384\x1f${big_hex}\x1f0\x1f\x1e\nafter\n"
+    assert format_timeout_detail(500, marker_plus) == "case timed out after 500 ms\nafter"
+    let huge = std.text.repeat("a", blood.FAIL_MSG_MAX_OUT_BYTES + 64)
+    let bounded = format_timeout_detail(500, "$huge\n")
+    assert bounded == "case timed out after 500 ms\n${blood.format_fail_msg(huge)}"
+    assert bounded.contains("truncated")
+    let selected = SelectedTest {
+        name: "app.slow", target: "x86_64-unknown-linux-gnu",
+        cone: blood.query.TestConeSpec.of(.Pure, "x86_64-unknown-linux-gnu", blood.ingest.zero_lineage(), blood.zero_hash()),
+        abi: blood.query.TestCasePlan.single(), span: SimSpan { start: 0, count: 1 },
+        engine: .Native, process: false, limit_ms: 500,
+    }
+    let row = std.sys.Output { status: .Signal { number: 9 }, stdout: "out", stderr: "seed 7 \x1b[31m!\n", timed_out: true, elapsed_ms: 500 }
+    let outcome = c3_exit_outcome(row, row.stderr, 500, 500)
+    let quiet = TestObservation { engine: .Native, stop: .Complete }
+    observe_child(mut quiet, selected, 0, outcome, row, false, .Off, .None)
+    assert quiet.stop is .Timeout
+    assert quiet.detail == "case timed out after 500 ms\nseed 7 \\x1b[31m!"
+    assert quiet.stdout == ""
+    assert quiet.stderr == ""
+    let loud = TestObservation { engine: .Native, stop: .Complete }
+    observe_child(mut loud, selected, 0, outcome, row, true, .Off, .None)
+    assert loud.stderr == "seed 7 \x1b[31m!\n"
+}
+
+test "native fail_msg decoding stops at scalar boundaries and validates past the cap" {
+    let open = FAIL_MSG_NATIVE_OPEN
+    let close = FAIL_MSG_NATIVE_CLOSE
+    let lead = "a".repeat(16_383)
+    let split_raw = "${lead}éb"
+    let split_got = decode_native_fail_msg_body("${open}${split_raw}${close}", true) ?? ""
+    assert split_got == blood.format_fail_msg(split_raw)
+    assert split_got == "${lead}… (truncated, 16386 bytes total)"
+
+    let c0_got = decode_native_fail_msg_body("${open}${lead}\\x01${close}", true) ?? ""
+    assert c0_got == blood.format_fail_msg("${lead}\x01")
+    assert c0_got == "${lead}… (truncated, 16384 bytes total)"
+
+    let c1_got = decode_native_fail_msg_body("${open}${lead}\\x80${close}", true) ?? ""
+    assert c1_got == blood.format_fail_msg("${lead}\u{0080}")
+    assert c1_got == "${lead}… (truncated, 16385 bytes total)"
+
+    let pad = "a".repeat(16_384)
+    let bad_esc = "\\\\${pad}\\z"
+    let bad_esc_got = decode_native_fail_msg_body("${open}${bad_esc}${close}", true) ?? ""
+    assert bad_esc_got == blood.format_fail_msg(bad_esc)
+    assert bad_esc_got.starts_with("\\\\a")
+
+    let bad_ctrl = "\\\\${pad}\x1b"
+    let bad_ctrl_got = decode_native_fail_msg_body("${open}${bad_ctrl}${close}", true) ?? ""
+    assert bad_ctrl_got == blood.format_fail_msg(bad_ctrl)
+    assert bad_ctrl_got.starts_with("\\\\a")
+    assert !bad_ctrl_got.contains("\x1b")
+
+    let first = "${open}one\\\\two${close}"
+    let second = "${open}three\\x85four${close}"
+    let adj = strip_fail_msg_markers("pre\n${first}${second}\npost")
+    assert adj == "pre\none\\twothree\\x85four\npost"
+    let sep = strip_fail_msg_markers("pre\n${first}\nmid\n${second}\npost")
+    assert sep == "pre\none\\two\nmid\nthree\\x85four\npost"
+}

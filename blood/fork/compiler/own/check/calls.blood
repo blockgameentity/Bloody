@@ -1,0 +1,1260 @@
+/// Call-site checking (`check_call`, `check_spliced_call`), foreign noalias, opaque/slice
+/// alias and overlap predicates, signature tracking, and use-site checks (`check_use`) for `check.blood`.
+namespace blood.own;
+
+priv fn check_call_paths(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, oracle: CalleeOracle, id: blood.cfg.OpId, args: Vec<blood.cfg.Arg>, ai: u64, write: bool) -> Vec<OwnPathId> {
+    let base = flow_arg_path(g, d, args[ai]) ?? return Vec.new<OwnPathId>()
+    if check_oracle_summary_idx(oracle, blood.Ordinal.index(id)) is .Some(si) {
+        let sig = oracle.summaries[si]
+        let out: Vec<OwnPathId> = []
+        let rows = if write { sig.changes } else { sig.reads }
+        if ai < rows.len() {
+            for cp in rows[ai] {
+                // A generic callee's open position writes whatever its instance reaches here
+                // (`callee_instance_paths`); a read names the place it reads.
+                // A path the tree does not hold is answered for by its base.
+                let at = if write && callee_instance_paths(g, env, id, args, cp) is Option.Some(xp) {
+                    flow_extend(d, base, xp.steps) ?? base
+                } else {
+                    flow_extend(d, base, cp.steps) ?? base
+                }
+                if !out.contains(at) { out.push(at) }
+            }
+        }
+        return out
+    }
+    let mutable = match args[ai] {
+        .Site(site) => g.use_site(site).how is .Mut
+        .Temp => check_arg_binder(g, oracle, id, ai, args.len()) is .Mut
+    }
+    if write && !mutable { [] } else { [base] }
+}
+
+priv fn check_paths_apart(d: BodyDomains, root: OwnPathId, paths: Vec<OwnPathId>, writes_j: Vec<OwnPathId>) -> bool {
+    for p in paths {
+        if !own_path_overlaps(d.tree, root, p) { continue }
+        if p == root || !own_path_covers(d.tree, root, p) || writes_j.any(|w| own_path_overlaps(d.tree, w, p)) { return false }
+    }
+    true
+}
+
+/// The `mut` use loans of this call's other arguments that argument `ai` may sit beside: an
+/// owned `mut` argument's `noalias` covers only what the callee changes through it, so a
+/// non-moving `ai` that reaches only parts of that argument the callee never writes never meets
+/// it (`names_function(mut d, f)` with `f` viewing `d.kind` and only `d.exprs` written). The
+/// whole argument, or more, is never shared beside it (`aux(s, mut s)`). `check_call_aliases`
+/// judges the written paths. A handle's referent is its storage, never this.
+priv fn check_heap_args(g: blood.cfg.Cfg, d: BodyDomains, oracle: CalleeOracle, flow: FlowResult, id: blood.cfg.OpId, args: Vec<blood.cfg.Arg>, reads: Vec<Vec<OwnPathId>>, writes: Vec<Vec<OwnPathId>>, ai: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if g.ops.rows[blood.Ordinal.index(id)] is blood.cfg.Op.Call { callee: blood.Callee.Local } { return out }
+    if check_arg_binder(g, oracle, id, ai, args.len()) == blood.Binder.Move { return out }
+    for aj in 0..args.len() {
+        if aj == ai || check_arg_binder(g, oracle, id, aj, args.len()) != blood.Binder.Mut { continue }
+        let blood.cfg.Arg.Site { site } = args[aj] else { continue }
+        let loan = flow.loans.use_loan[blood.Ordinal.index(site)] ?? continue
+        let root = flow_arg_path(g, d, args[aj]) ?? continue
+        if path_handle(d, root) != HandleKind.Storage { continue }
+        if check_paths_apart(d, root, reads[ai], writes[aj]) && check_paths_apart(d, root, writes[ai], writes[aj]) {
+            compiler.ensure_vec(mut out, flow.slabs.loan_words_stride.to_u64(), 0u64)
+            own_set(mut out, 0, blood.Ordinal.index(loan))
+        }
+    }
+    out
+}
+
+priv fn spliced_base(g: blood.cfg.Cfg, d: BodyDomains, a: blood.cfg.SplicedArg) -> Option<OwnPathId> {
+    if a.place is Option.Some(value) { return .Some(flow_path(g, d, value)) }
+    let temp = a.temp ?? return Option.None
+    flow_root(d, blood.cfg.Root.Temp { temp })
+}
+
+/// Spliced call argument and capture rows populated unresolved first, then resolved in place by
+/// `check_spliced_call`. When `track_opaque` is set, `opaque_writes` collects the subset of writes
+/// that may reach memory behind a handle (or come from an unsummarized call/capture); `all_opaque[i]`
+/// stays `true` only when every entry written to `writes[i]` was also recorded in `opaque_writes[i]`,
+/// in which case `opaque_writes[i]` is deliberately left unresolved and unread and callers must read
+/// `writes[i]` instead.
+priv struct SplicedRows {
+    priv reads: Vec<Vec<OwnPathId>>
+    priv writes: Vec<Vec<OwnPathId>>
+    priv opaque_writes: Vec<Vec<OwnPathId>>
+    priv all_opaque: Vec<bool>
+    priv track_opaque: bool
+}
+
+/// Whether a write landing at `at` via `steps` can reach memory behind a handle (`Element` or
+/// `Deref`), checking `steps` too in case `flow_extend_catch` stopped above an untracked step.
+/// Canonical `changes` rows never subsume an `Element`/`Deref` write under a plain prefix
+/// (`sg_canonicalize_paths(..., true)`).
+priv fn check_write_reaches_opaque(d: BodyDomains, at: OwnPathId, steps: Vec<blood.PathStep>) -> bool {
+    check_store_reaches_opaque(d, at) || steps.any(|s| s is blood.PathStep.Element || s is blood.PathStep.Deref)
+}
+
+/// Whether any `changes` row in `s` writes through a handle (`Element` or `Deref`).
+priv fn check_sig_has_opaque_write(s: blood.FactsSig) -> bool {
+    s.changes.any(|row| row.any(|cp| cp.steps.any(|st| st is blood.PathStep.Element || st is blood.PathStep.Deref)))
+}
+
+/// Whether a slot-only write at `base` extended by `steps` writes storage that may hold a borrow,
+/// callable, scope-bound origin, or non-`Storable` type parameter (failing closed on unprojectable
+/// roots or types). Retained in `opaque_writes` when the same summary also performs an
+/// `Element`/`Deref` write, so non-inline callees that swap handle fields before writing through
+/// the destination field (`h.x = h.y; h.y = t; h.y[0] = 2`) keep the overwritten handle slot.
+priv fn check_write_may_borrow(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, base: OwnPathId, steps: Vec<blood.PathStep>) -> bool {
+    let bx = blood.Ordinal.index(base)
+    let ty = flow_root_ty(g, d.tree.paths[bx].root) ?? return true
+    if d.tree.paths[bx].steps.len() == 0 && steps.len() == 0 {
+        return sg_ty_may_borrow(g, env, d, ty)
+    }
+    let full = d.tree.paths[bx].steps.clone()
+    for s in steps { full.push(s) }
+    let memo = type_memo_new()
+    let key = own_project_key(g.header.hash, g.types, env, mut memo, ty, full) ?? return true
+    let seen: Vec<u32> = []
+    let visits: u64 = 0u64
+    sg_key_has_unstorable_param(g, env, mut memo, key, mut seen, 0u32, mut visits)
+}
+
+/// The rows a spliced call's arguments are judged by: each argument's base place (or temp)
+/// extended by the callee's own `reads`/`changes`, appended past the captures'`.
+priv fn check_spliced_rows(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, oracle: CalleeOracle, sc: blood.cfg.SplicedCallSite, mut rows: SplicedRows) {
+    // Only a `Callee.Slot` site's slot holds a body's own facts row. A `Callee.Op` site names the
+    // trait/service slot, whose body is bodiless, so its rows are not here (the op's own sig is
+    // built past evidence the splice no longer records): no summary, and the whole-place rows
+    // below are what a direct call with no summary gets (`check_call_paths`).
+    let sig: Option<blood.FactsSig> = match sc.callee {
+        blood.Callee.Slot { slot } => if slot.to_u64() < oracle.slot_sigs.len() { oracle.slot_sigs[slot.to_u64()].clone() } else { Option<blood.FactsSig>.None }
+        _ => Option<blood.FactsSig>.None,
+    }
+    let sig_opaque = rows.track_opaque && match sig { Option.Some(s) => check_sig_has_opaque_write(s), Option.None => false }
+    for ai in 0..sc.args.len() {
+        let a = sc.args[ai]
+        let rp: Vec<OwnPathId> = []
+        let wp: Vec<OwnPathId> = []
+        let owp: Vec<OwnPathId> = []
+        let all_op = true
+        let base = spliced_base(g, d, a)
+        if base is Option.Some(b) {
+            let row_reads: Vec<blood.ParamPath> = if sig is Option.Some(s) && ai < s.reads.len() { s.reads[ai].clone() } else { [] }
+            let row_changes: Vec<blood.ParamPath> = if sig is Option.Some(s) && ai < s.changes.len() { s.changes[ai].clone() } else { [] }
+            // A summary's own empty row is a real answer (the callee neither reads nor writes that
+            // argument), so only a missing summary falls back to the whole place.
+            if sig is Option.None { rp.push(b) }
+            for cp in row_reads { rp.push(flow_extend_catch(d, b, cp.steps, 0)) }
+            for cp in row_changes {
+                let at = flow_extend_catch(d, b, cp.steps, 0)
+                wp.push(at)
+                if rows.track_opaque {
+                    if check_write_reaches_opaque(d, at, cp.steps) || (sig_opaque && check_write_may_borrow(g, env, d, b, cp.steps)) { owp.push(at) }
+                    else { all_op = false }
+                }
+            }
+            // With no summary of its own, a `mut` argument is written whole (check_call_paths).
+            if a.binder is blood.Binder.Mut {
+                if sig is Option.None {
+                    wp.push(b)
+                    if rows.track_opaque { owp.push(b) }
+                }
+                // A borrowed handle grants writes to its referent even for an empty changes row.
+                if a.place is Option.Some(place) && mut_formal_handle_step(g, env, g.places.rows[blood.Ordinal.index(place)].ty) is Option.Some(step) {
+                    let at = flow_extend_catch(d, b, [step], 0)
+                    wp.push(at)
+                    if rows.track_opaque { owp.push(at) }
+                }
+            }
+        }
+        rows.reads.push(rp)
+        rows.writes.push(wp)
+        if rows.track_opaque {
+            rows.opaque_writes.push(owp)
+            rows.all_opaque.push(all_op)
+        }
+    }
+}
+
+/// Whether kept literal body `cf` can change its capture `row`: a fill of a place rooted at the
+/// captured local, or a `mut` or `move` use of one, in its body or a closure of its own table (a
+/// closure that captures it `mut` is such a use where it is made). Nothing else in a body writes a
+/// local, so a capture with none of these is only read.
+priv fn check_capture_may_change(cf: blood.cfg.CfgClosure, row: u64) -> bool {
+    if row >= cf.captures.len() { return true }
+    let local = cf.captures[row]
+    if check_body_may_change(cf.body, local) { return true }
+    for inner in cf.body.closures.rows { if check_body_may_change(inner.body, local) { return true } }
+    false
+}
+
+/// The local an intrinsic operand names: its site's place root, or the place a temp's defining
+/// read took (as `x_arg_root_local` reads an expansion's operand).
+priv fn check_arg_root_local(g: blood.cfg.Cfg, arg: blood.cfg.Arg) -> Option<blood.LocalId> {
+    match arg {
+        blood.cfg.Arg.Site { site } => match g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)].root {
+            blood.cfg.Root.Local { local } => Option.Some(local)
+            _ => Option.None
+        }
+        blood.cfg.Arg.Temp { temp } => {
+            for op in g.ops.rows {
+                if op is blood.cfg.Op.Read { dst, site } && dst == temp {
+                    return match g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)].root {
+                        blood.cfg.Root.Local { local } => Option.Some(local)
+                        _ => Option.None
+                    }
+                }
+            }
+            Option.None
+        }
+    }
+}
+
+priv fn check_body_may_change(g: blood.cfg.Cfg, local: blood.LocalId) -> bool {
+    let root = blood.cfg.Root.Local { local }
+    for site in g.uses.rows {
+        if g.places.rows[blood.Ordinal.index(site.place)].root != root { continue }
+        if site.how is blood.cfg.Use.Mut || site.how is blood.cfg.Use.Move { return true }
+        // A `Value` use reads as written: a type that is not surely a copy may move it.
+        if site.how is blood.cfg.Use.Value && blood.check.v_value_may_move(g.types, g, site.place) { return true }
+    }
+    for op in g.ops.rows {
+        match op {
+            blood.cfg.Op.Fill { dst } => if g.places.rows[blood.Ordinal.index(dst)].root == root { return true }
+            // A view use need not advertise the write through a lent slice.
+            blood.cfg.Op.Intrinsic { row, args } => {
+                let spec = blood.intrinsics.row_at(row)
+                for i in 0..args.len() {
+                    if blood.intrinsics.writes_elements_at(spec, i) && check_arg_root_local(g, args[i]) == .Some(local) { return true }
+                }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// The rows a spliced call's captures are judged by: capture `i`'s place extended by its literal
+/// body's reads/changes row for it, the rows a call of the literal itself keeps (a capture is the
+/// closure's own first parameter, `sg_closure_sig_in`). A literal whose facts cannot be built reads
+/// the whole place, and changes it wherever its body can (`check_capture_may_change`): a block
+/// literal lends every capture as a view (`BodyKind.Inline`) even where its body writes through
+/// it, so how it captured says nothing. `owner` and `self_row` identify the enclosing definition
+/// so `SelfRef`/`Member` crossing checks keep its `Sig.generics` and header instead of falling back.
+priv fn check_spliced_capture_rows(owner: blood.cfg.Cfg, self_row: Option<u32>, g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, oracle: CalleeOracle, sc: blood.cfg.SplicedCallSite, mut rows: SplicedRows) {
+    if sc.captures.len() == 0 { return }
+    let known: Vec<bool> = Vec.filled(g.capture_facts.len(), false)
+    let sigs: Vec<Option<blood.FactsSig>> = Vec.filled(g.capture_facts.len(), Option.None)
+    let sig_opaque: Vec<bool> = if rows.track_opaque { Vec.filled(g.capture_facts.len(), false) } else { [] }
+    for c in sc.captures {
+        let base = flow_path(g, d, c.place)
+        let rp: Vec<OwnPathId> = []
+        let wp: Vec<OwnPathId> = []
+        let owp: Vec<OwnPathId> = []
+        let all_op = true
+        let fi = c.facts.to_u64()
+        let known_here = false
+        if fi < g.capture_facts.len() {
+            if !known[fi] {
+                known[fi] = true
+                let facts: Option<blood.FactsSig> = try {
+                    Option.Some(sg_spliced_closure_sig_in(g, g.capture_facts[fi].clone(), owner, self_row, env, oracle.slot_sigs, oracle.self_sig, oracle.group_sigs)?)
+                } catch { blood.Unsupported => Option.None }
+                sigs[fi] = facts
+                if rows.track_opaque { sig_opaque[fi] = match sigs[fi] { Option.Some(s) => check_sig_has_opaque_write(s), Option.None => false } }
+            }
+            if sigs[fi] is Option.Some(s) {
+                let row = c.row.to_u64()
+                if row < s.reads.len() { for cp in s.reads[row] { rp.push(flow_extend_catch(d, base, cp.steps, 0)) } }
+                if row < s.changes.len() {
+                    for cp in s.changes[row] {
+                        let at = flow_extend_catch(d, base, cp.steps, 0)
+                        wp.push(at)
+                        if rows.track_opaque {
+                            if check_write_reaches_opaque(d, at, cp.steps) || (sig_opaque[fi] && check_write_may_borrow(g, env, d, base, cp.steps)) { owp.push(at) }
+                            else { all_op = false }
+                        }
+                    }
+                }
+                known_here = true
+            }
+        }
+        if !known_here {
+            rp.push(base)
+            if fi >= g.capture_facts.len() || check_capture_may_change(g.capture_facts[fi], c.row.to_u64()) {
+                for cp in mut_formal_changes(g, env, c.row.to_u64(), g.places.rows[blood.Ordinal.index(c.place)].ty) {
+                    let at = flow_extend_catch(d, base, cp.steps, 0)
+                    if !wp.contains(at) {
+                        wp.push(at)
+                        if rows.track_opaque { owp.push(at) }
+                    }
+                }
+            }
+        }
+        rows.reads.push(rp)
+        rows.writes.push(wp)
+        if rows.track_opaque {
+            rows.opaque_writes.push(owp)
+            rows.all_opaque.push(all_op)
+        }
+    }
+}
+
+/// A spliced `@inline` call's frame, judged where the call was written: expansion copied the
+/// callee's ops (and each block literal's) into this graph, so the call's arguments now stand in
+/// sequence rather than across one call. The callee's own reads/changes rows meet the same
+/// predicate an unexpanded call gets, including the lenders at call entry, so
+/// `two(mut x, mut x, ..)` is `AliasedCallArguments` after its body was spliced away.
+/// A block literal's captures stand first, as `call_captures` puts them before a call's own
+/// arguments: `touch(mut x, || x)` is `CallAliases` because the literal's body reads `x` while the
+/// callee writes it, though neither explicit argument names the other. A capture's body is not
+/// spliced apart from the call: its write lands in this graph, but the callee holds the argument
+/// alone for the whole body, so a disagreement is the same one a kept call refuses.
+priv fn check_spliced_call(owner: blood.cfg.Cfg, self_row: Option<u32>, g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, oracle: CalleeOracle, flow: FlowResult, cur: StateCursor, sc: blood.cfg.SplicedCallSite, mut memo: Option<TypeMemo>, mut out: CheckResult) {
+    let cc = sc.captures.len()
+    let n = cc + sc.args.len()
+    if n < 2 { return }
+    let track_opaque = flow.has_opaque || flow.has_split_half
+    let rows = SplicedRows {
+        reads: Vec.with_capacity(n),
+        writes: Vec.with_capacity(n),
+        opaque_writes: if track_opaque { Vec.with_capacity(n) } else { [] },
+        all_opaque: if track_opaque { Vec.with_capacity(n) } else { [] },
+        track_opaque,
+    }
+    check_spliced_capture_rows(owner, self_row, g, env, d, oracle, sc, mut rows)
+    check_spliced_rows(g, env, d, oracle, sc, mut rows)
+    let write = ResolveAccess.Write { g, env }
+    for i in 0..n {
+        rows.reads[i] = check_resolved_paths_in(d, flow.loans, cur, rows.reads[i], .Read, mut memo)
+        for at in check_open_writes(g, env, d, rows.writes[i], mut memo) { rows.writes[i].push(at) }
+        rows.writes[i] = check_resolved_paths_in(d, flow.loans, cur, rows.writes[i], write, mut memo)
+        if track_opaque && !rows.all_opaque[i] {
+            for at in check_open_writes(g, env, d, rows.opaque_writes[i], mut memo) {
+                rows.opaque_writes[i].push(at)
+            }
+            rows.opaque_writes[i] = check_resolved_paths_in(
+                d, flow.loans, cur, rows.opaque_writes[i], write, mut memo,
+            )
+        }
+    }
+    let pair_reads: Vec<Vec<OwnPathId>> = []
+    let indirect_writes: Vec<Vec<OwnPathId>> = []
+    let split_reads: Vec<Vec<SplitLender>> = []
+    let split_writes: Vec<Vec<SplitLender>> = []
+    let split_all_writes: Vec<Vec<OwnPathId>> = []
+    if track_opaque {
+        for i in 0..n {
+            let pr = check_widen_open_paths(g, env, d, rows.reads[i], mut memo)
+            let ow = if rows.all_opaque[i] { rows.writes[i] } else { rows.opaque_writes[i] }
+            let pw = check_widen_open_paths(g, env, d, ow, mut memo)
+            let iw = check_indirect_writes(g, env, d, pw, mut memo)
+            pair_reads.push(pr)
+            indirect_writes.push(iw)
+            if flow.has_split_half {
+                split_reads.push(
+                    check_split_lender_paths(g, d, flow.loans, cur, pair_reads[i], false),
+                )
+                split_writes.push(
+                    check_split_lender_paths(g, d, flow.loans, cur, indirect_writes[i], true),
+                )
+                split_all_writes.push(check_widen_open_paths(g, env, d, rows.writes[i], mut memo))
+            }
+        }
+    }
+    let site: blood.Site = match sc.span { Option.Some(value) => blood.Site.Expr { id: value }, Option.None => blood.Site.Whole }
+    for ai in 0..n {
+        for aj in (ai + 1)..n {
+            let alias = check_call_aliases(d, rows.reads, rows.writes, ai, aj)
+            let rw = (rows.writes[ai].len() > 0 && (rows.reads[aj].len() > 0 || rows.writes[aj].len() > 0)) || (rows.writes[aj].len() > 0 && rows.reads[ai].len() > 0)
+            if !alias && flow.has_opaque && rw {
+                alias = check_opaque_rw_overlap(
+                    d, flow, cur, indirect_writes[ai], pair_reads[ai],
+                    indirect_writes[aj], pair_reads[aj],
+                )
+            }
+            if !alias && flow.has_split_half && rw {
+                alias = check_split_rw_overlap(d.tree, flow.loans, split_reads, split_writes, pair_reads, split_all_writes, ai, aj)
+            }
+            if !alias && ai >= cc && sc.args[ai - cc].binder is blood.Binder.Mut && sc.args[aj - cc].binder is blood.Binder.Mut {
+                let a = spliced_base(g, d, sc.args[ai - cc]) ?? continue
+                let b = spliced_base(g, d, sc.args[aj - cc]) ?? continue
+                alias = check_mut_paths_overlap(g, env, d, flow, cur, a, b)
+            }
+            if !alias { continue }
+            out.diags.push(CheckDiag { code: if ai < cc { blood.Code.CallAliases } else { blood.Code.AliasedCallArguments }, site, why: Why.Args { first: ai.to_u32(), second: aj.to_u32() } })
+            return
+        }
+    }
+}
+
+priv fn check_call(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, actuals: Vec<blood.cfg.Arg>, mut memo: Option<TypeMemo>, mut out: CheckResult) {
+    let oi = blood.Ordinal.index(id)
+    let args = oracle_call_args(ctx.oracle, oi, actuals)
+    if check_foreign_noalias(ctx.g, ctx.env, ctx.domains, ctx.flow, cur, id, args, mut out) { return }
+    let capture_count = if oi < ctx.oracle.call_captures.len() { ctx.oracle.call_captures[oi].len() } else { 0 }
+    let reads: Vec<Vec<OwnPathId>> = []
+    let writes: Vec<Vec<OwnPathId>> = []
+    // How many of `writes[ai]` the callee names directly. The rest are what its open positions
+    // reach, whose handles `check_handles_writable` judges at the position (`ElementAt.Open`).
+    let named: Vec<u64> = []
+    let write = ResolveAccess.Write { g: ctx.g, env: ctx.env }
+    for ai in 0..args.len() {
+        let rp = check_call_paths(ctx.g, ctx.env, ctx.domains, ctx.oracle, id, args, ai, false)
+        let wp = check_call_paths(ctx.g, ctx.env, ctx.domains, ctx.oracle, id, args, ai, true)
+        // Law M1: a borrowed handle passed as the argument itself reaches LLVM as
+        // `ptr writable noalias`. Even a callee that only reads its length needs a
+        // writable borrow. The summary names any writes to handles inside a value.
+        if check_arg_binder(ctx.g, ctx.oracle, id, ai, args.len()) == blood.Binder.Mut {
+            if flow_arg_path(ctx.g, ctx.domains, args[ai]) is Option.Some(base) {
+                if mut_formal_handle_step(ctx.g, ctx.env, sg_arg_ty(ctx.g, args[ai])) is .Some(step) {
+                    let at = flow_extend(ctx.domains, base, [step]) ?? base
+                    if !wp.contains(at) { wp.push(at) }
+                }
+            }
+        }
+        // A `mut` argument is written where its callee's summary says (`changes`): a live borrow
+        // of a part it leaves alone survives, and every write through a slice or `mut` handle
+        // (`mut_formal_changes`) needs that handle lent `mut` (`check_call_authority`). A callable
+        // value's summary is a ceiling, and with no summary at all (`check_call_paths`) the whole
+        // argument is written.
+        if check_arg_binder(ctx.g, ctx.oracle, id, ai, args.len()) == blood.Binder.Mut && ctx.g.ops.rows[blood.Ordinal.index(id)] is blood.cfg.Op.Call { callee: blood.Callee.Local } {
+            if flow_arg_path(ctx.g, ctx.domains, args[ai]) is Option.Some(path) && !wp.contains(path) { wp.push(path) }
+        }
+        reads.push(check_resolved_paths_in(ctx.domains, ctx.flow.loans, cur, rp, .Read, mut memo))
+        writes.push(check_resolved_paths_in(ctx.domains, ctx.flow.loans, cur, wp, write, mut memo))
+        named.push(writes[ai].len())
+        let open_wp = check_open_writes(ctx.g, ctx.env, ctx.domains, wp, mut memo)
+        for path in check_resolved_paths_in(ctx.domains, ctx.flow.loans, cur, open_wp, write, mut memo) {
+            if !writes[ai].contains(path) { writes[ai].push(path) }
+        }
+    }
+    for ci in 0..capture_count {
+        for ai in capture_count..args.len() {
+            if check_call_aliases(ctx.domains, reads, writes, ci, ai) {
+                out.diags.push(CheckDiag { code: blood.Code.CallAliases, site: ctx.g.op_site(id) })
+                return
+            }
+        }
+    }
+    // Name conflicting arguments before judging either operand alone. Two
+    // copies of one writable handle may have different roots; an unread
+    // sibling still opens no pair and cannot hide a live view from the write.
+    let pair_reads: Vec<Vec<OwnPathId>> = []
+    let pair_writes: Vec<Vec<OwnPathId>> = []
+    let indirect_writes: Vec<Vec<OwnPathId>> = []
+    let split_reads: Vec<Vec<SplitLender>> = []
+    let split_writes: Vec<Vec<SplitLender>> = []
+    let track_pair = (ctx.flow.has_opaque || ctx.flow.has_split_half) && args.len() >= 2
+    if track_pair {
+        for i in 0..args.len() {
+            let pr = check_widen_open_paths(ctx.g, ctx.env, ctx.domains, reads[i], mut memo)
+            let pw = check_widen_open_paths(ctx.g, ctx.env, ctx.domains, writes[i], mut memo)
+            let iw = check_indirect_writes(ctx.g, ctx.env, ctx.domains, pw, mut memo)
+            pair_reads.push(pr)
+            pair_writes.push(pw)
+            indirect_writes.push(iw)
+            if ctx.flow.has_split_half {
+                split_reads.push(check_split_lender_paths(
+                    ctx.g, ctx.domains, ctx.flow.loans, cur, pair_reads[i], false,
+                ))
+                split_writes.push(check_split_lender_paths(
+                    ctx.g, ctx.domains, ctx.flow.loans, cur, indirect_writes[i], true,
+                ))
+            }
+        }
+    }
+    for ai in 0..args.len() {
+        let pi = flow_arg_path(ctx.g, ctx.domains, args[ai]) ?? continue
+        for aj in (ai + 1)..args.len() {
+            let pj = flow_arg_path(ctx.g, ctx.domains, args[aj]) ?? continue
+            let rw = (writes[ai].len() > 0 && (reads[aj].len() > 0 || writes[aj].len() > 0)) || (writes[aj].len() > 0 && reads[ai].len() > 0)
+            let shared = track_pair && rw && (check_opaque_rw_overlap(
+                    ctx.domains, ctx.flow, cur, indirect_writes[ai], pair_reads[ai],
+                    indirect_writes[aj], pair_reads[aj],
+                ) || (ctx.flow.has_split_half && check_split_rw_overlap(
+                    ctx.domains.tree, ctx.flow.loans, split_reads, split_writes,
+                    pair_reads, pair_writes, ai, aj,
+                )))
+            let direct = ai >= capture_count && own_path_overlaps(ctx.domains.tree, pi, pj)
+            let mut_alias = direct && (check_call_aliases(ctx.domains, reads, writes, ai, aj)
+                || check_mut_args_overlap(
+                    ctx.g, ctx.env, ctx.domains, ctx.oracle, ctx.flow, cur, id, args, ai, aj,
+                ))
+            if shared || mut_alias {
+                out.diags.push(CheckDiag { code: if ai < capture_count { blood.Code.CallAliases } else { blood.Code.AliasedCallArguments }, site: ctx.g.op_site(id), why: Why.Args { first: ai.to_u32(), second: aj.to_u32() } })
+                return
+            }
+        }
+    }
+    let has_deferred_mut = check_has_deferred_mut(ctx, id, capture_count, args)
+    for ai in 0..args.len() {
+        let binder = check_arg_binder(ctx.g, ctx.oracle, id, ai, args.len())
+        if binder is .Move {
+            match args[ai] {
+                .Temp(temp) => check_owned_value(ctx.g, ctx.domains, ctx.flow, cur, id, temp, false, mut out)
+                .Site(site) => {
+                    let u = ctx.g.uses.rows[blood.Ordinal.index(site)]
+                    let uop = blood.Ordinal.index(u.op)
+                    if uop < ctx.g.ops.rows.len() && ctx.g.ops.rows[uop] is .Read { dst, site: acquired } && acquired == site {
+                        check_owned_value(ctx.g, ctx.domains, ctx.flow, cur, id, dst, false, mut out)
+                    } else {
+                        let ui = blood.Ordinal.index(site)
+                        let place = ctx.g.places.rows[blood.Ordinal.index(u.place)]
+                        let sp = flow_path(ctx.g, ctx.domains, u.place)
+                        let direct_mut_take = ui < ctx.mode.releases.len() && ctx.mode.releases[ui] is .Take
+                            && place.steps.len() == 0 && place.root is .Local(local)
+                            && blood.Ordinal.index(local) < ctx.g.header.param_count.to_u64()
+                            && blood.Ordinal.index(local) < ctx.g.locals.rows.len()
+                            && ctx.g.locals.rows[blood.Ordinal.index(local)].binder is .Mut
+                        let sink: OwnedSink = if direct_mut_take { .MutRefill { env: ctx.env } } else { .Move }
+                        check_owned_path(ctx.g, ctx.domains, ctx.flow, cur, id, sp, place.ty, .None, sink, mut out)
+                    }
+                }
+            }
+        }
+        let site: Option<blood.cfg.UseId> = match args[ai] { blood.cfg.Arg.Site { site } => Option.Some(site), _ => Option.None }
+        let also = check_heap_args(ctx.g, ctx.domains, ctx.oracle, ctx.flow, id, args, reads, writes, ai)
+        // A value read or written through a temp is reached by the loans the temp holds, and those
+        // loans' parents are only lent onward to it (`tail[0..n]` of a `mut` slice of a local).
+        if args[ai] is blood.cfg.Arg.Temp { temp } && flow_root(ctx.domains, blood.cfg.Root.Temp { temp }) is Option.Some(held_at) {
+            let held = flow_path_words(ctx.domains, cur.origins, held_at, true)
+            live_expand(ctx.flow.loans, mut held)
+            if also.len() == 0 { also = held } else { live_or(mut also, 0, held, 0, also.len()) }
+        }
+        // A single mut operand can resolve to its header, elements and lenders.
+        // Permission on every projection precedes exclusivity on any one of them.
+        for k in 0..named[ai] {
+            check_call_authority(
+                ctx.g, ctx.env, ctx.domains, ctx.mode, ctx.flow, cur, id, args[ai], writes[ai][k], mut memo, mut out,
+            )
+        }
+        if binder is .Mut && args[ai] is .Temp(temp) && flow_root(ctx.domains, .Temp(temp)) is .Some(tpath) {
+            let checked_tpath = for k in 0..named[ai] { if writes[ai][k] == tpath { break true } } else { false }
+            if !checked_tpath {
+                check_in_place_authority(ctx.g, ctx.domains, ctx.mode, ctx.flow, cur, tpath, .Write, id, mut out)
+            }
+        }
+        if binder != .View && flow_arg_path(ctx.g, ctx.domains, args[ai]) is .Some(whole) {
+            let to = HandOver.Callee { env: ctx.env, oracle: ctx.oracle, args, ai }
+            check_handle_once(ctx.g, ctx.domains, ctx.flow, cur, id, whole, to, mut out)
+        }
+        for path in writes[ai] {
+            let before = out.diags.len()
+            check_exclusive(ctx, cur, ExclusiveCheck { id, path, exclusive: true, site, refill: Option<blood.cfg.PlaceId>.None }, also.clone(), mut out)
+            if has_deferred_mut && out.diags.len() == before { check_deferred_mut_siblings(ctx, cur, id, capture_count, args, ai, path, site, also, mut out) }
+        }
+        for path in reads[ai] {
+            let covered = writes[ai].any(|w| own_path_covers(ctx.domains.tree, w, path))
+            if !covered {
+                let before = out.diags.len()
+                check_exclusive(ctx, cur, ExclusiveCheck { id, path, exclusive: false, site, refill: Option<blood.cfg.PlaceId>.None }, also.clone(), mut out)
+                if has_deferred_mut && out.diags.len() == before { check_deferred_mut_siblings(ctx, cur, id, capture_count, args, ai, path, site, also, mut out) }
+            }
+        }
+        if has_deferred_mut && ai >= capture_count && binder == blood.Binder.Mut {
+            check_deferred_mut_acquire(ctx, cur, id, args[ai], reads[ai], writes[ai], mut out)
+        }
+        for aj in (ai + 1)..args.len() {
+            let alias = check_call_aliases(ctx.domains, reads, writes, ai, aj)
+                || check_mut_args_overlap(
+                    ctx.g, ctx.env, ctx.domains, ctx.oracle, ctx.flow, cur, id, args, ai, aj,
+                )
+            if alias { out.diags.push(CheckDiag { code: if ai < capture_count { blood.Code.CallAliases } else { blood.Code.AliasedCallArguments }, site: ctx.g.op_site(id), why: Why.Args { first: ai.to_u32(), second: aj.to_u32() } }) }
+        }
+    }
+    if check_oracle_summary_idx(ctx.oracle, blood.Ordinal.index(id)) is .Some(si) {
+        let sig = ctx.oracle.summaries[si]
+        for ai in 0..args.len() {
+            if check_arg_binder(ctx.g, ctx.oracle, id, ai, args.len()) != blood.Binder.View || sig.transient.contains(ai.to_u32()) || check_sig_tracks(ctx.g, ctx.domains, ctx.oracle, sig, id, ai, args) { continue }
+            if ai >= capture_count && ctx.g.ops.rows[blood.Ordinal.index(id)] is blood.cfg.Op.Call { callee } {
+                let formal = check_formal_node(ctx.g, ctx.env, callee, ai - capture_count)
+                if formal is Option.Some(blood.TyNode.View) || formal is Option.Some(blood.TyNode.Mut) || formal is Option.Some(blood.TyNode.Slice) { continue }
+            }
+            let ty = sg_arg_ty(ctx.g, args[ai])
+            let text = ctx.domains.type_own[blood.Ordinal.index(ty)].is_str || ctx.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.Param
+            if ctx.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.View { elem } { text = ctx.domains.type_own[blood.Ordinal.index(elem)].is_str }
+            if !text { continue }
+            if flow_arg_path(ctx.g, ctx.domains, args[ai]) is Option.Some(path) {
+                let bits = flow_path_words(ctx.domains, cur.origins, path, true)
+                let n = ctx.flow.loans.metas.len()
+                let borrowed_li: Option<u64> = Option.None
+                for wi in 0..bits.len() {
+                    let word = bits[wi]
+                    while word != 0 {
+                        let li = wi * 64 + word.trailing_zeros()
+                        word = word & (word - 1)
+                        if li >= n { break }
+                        let loan = ctx.flow.loans.metas[li]
+                        if !(loan.source is LoanSource.Static || loan.source is LoanSource.CopiedStrParam || check_counted_origin(ctx.g, ctx.flow.loans, blood.Ordinal.of(li), [])) && (ctx.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.View || check_text_origin_or(ctx.g, ctx.flow.loans, blood.Ordinal.of(li), [], true)) {
+                            borrowed_li = Option.Some(li)
+                            break
+                        }
+                    }
+                    if borrowed_li is Option.Some { break }
+                }
+                if borrowed_li is Option.Some(li) {
+                    let holder = match check_path_local(ctx.domains, path) {
+                        Option.Some(value) => Option.Some(value)
+                        Option.None => match args[ai] { blood.cfg.Arg.Temp { temp } => check_temp_local(ctx.g, ctx.domains, temp), _ => Option<u32>.None }
+                    }
+                    out.diags.push(CheckDiag { code: blood.Code.ViewEscapes, site: ctx.g.op_site(id), why: check_escape_why(ctx.g, ctx.domains, ctx.flow, cur, holder, li) })
+                }
+            }
+        }
+    }
+}
+
+/// Returns `site` when `arg` is a deferred `Use.Mut` attached directly to `id` rather than
+/// acquired by an earlier `Op.Read` (`u.op == id == mode.rpo.use_consumer[ui]`).
+priv fn is_deferred_mut_site(g: blood.cfg.Cfg, mode: ModeResult, id: blood.cfg.OpId, arg: blood.cfg.Arg) -> Option<blood.cfg.UseId> {
+    let blood.cfg.Arg.Site { site } = arg else { return Option.None }
+    let ui = blood.Ordinal.index(site)
+    let u = g.use_site(site)
+    if u.how == blood.cfg.Use.Mut && u.op == id && mode.rpo.use_consumer[ui] == id { Option.Some(site) } else { Option.None }
+}
+
+priv fn check_has_deferred_mut(ctx: CheckBodyCtx, id: blood.cfg.OpId, capture_count: u64, args: Vec<blood.cfg.Arg>) -> bool {
+    for aj in capture_count..args.len() {
+        if check_arg_binder(ctx.g, ctx.oracle, id, aj, args.len()) == blood.Binder.Mut
+            && is_deferred_mut_site(ctx.g, ctx.mode, id, args[aj]) is Option.Some {
+            return true
+        }
+    }
+    false
+}
+
+/// Restores the non-exclusive acquisition check `check_use` performs for `Op.Read`-acquired `mut`
+/// operands when a deferred `mut` argument is attached directly to the call (`is_call == true`),
+/// whenever the callee summary's `reads` and `writes` do not already cover `base`.
+priv fn check_deferred_mut_acquire(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, arg: blood.cfg.Arg, arg_reads: Vec<OwnPathId>, arg_writes: Vec<OwnPathId>, mut out: CheckResult) {
+    let Option.Some(mut_site) = is_deferred_mut_site(ctx.g, ctx.mode, id, arg) else { return }
+    let Option.Some(base) = flow_arg_path(ctx.g, ctx.domains, arg) else { return }
+    let covered = arg_writes.any(|w| own_path_covers(ctx.domains.tree, w, base)) || arg_reads.any(|r| own_path_covers(ctx.domains.tree, r, base))
+    if !covered {
+        check_exclusive(ctx, cur, ExclusiveCheck { id, path: base, exclusive: false, site: Option.Some(mut_site), refill: Option<blood.cfg.PlaceId>.None }, [], mut out)
+    }
+}
+
+/// Checks `path` (from sibling `ai`) against every deferred `mut` argument's `use_loan`, which
+/// `live_reverse_reserved` gens and immediately kills at `id` when `u.op == id`, so it is absent
+/// from `before_op_active`. Honors `also` (`check_heap_args` strict-child exemptions).
+priv fn check_deferred_mut_siblings(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, capture_count: u64, args: Vec<blood.cfg.Arg>, ai: u64, path: OwnPathId, site: Option<blood.cfg.UseId>, also: Vec<u64>, mut out: CheckResult) {
+    for aj in capture_count..args.len() {
+        if aj == ai || check_arg_binder(ctx.g, ctx.oracle, id, aj, args.len()) != blood.Binder.Mut { continue }
+        let Option.Some(mut_site) = is_deferred_mut_site(ctx.g, ctx.mode, id, args[aj]) else { continue }
+        let Option.Some(lb) = ctx.flow.loans.use_loan[blood.Ordinal.index(mut_site)] else { continue }
+        let li = blood.Ordinal.index(lb)
+        if li < also.len() * 64u64 && own_bit(also, 0, li) { continue }
+        if check_deferred_mut_loan(ctx, cur, id, path, site, li, mut out) { break }
+    }
+}
+
+priv fn check_deferred_mut_loan(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, path: OwnPathId, site: Option<blood.cfg.UseId>, li: u64, mut out: CheckResult) -> bool {
+    if li >= ctx.flow.loans.metas.len() { return false }
+    let meta = ctx.flow.loans.metas[li]
+    if meta.starts is blood.cfg.Point.BlockEntry { return false }
+    let exempt = check_exempt(ctx.g, ctx.domains, ctx.flow, cur, path, site)
+    if li < exempt.len() * 64u64 && own_bit(exempt, 0, li) { return false }
+    let overlaps = check_overlap(ctx.domains, ctx.flow, li, path)
+        || (ctx.flow.has_opaque && check_opaque_conflict(ctx.domains, ctx.flow, cur, li, path))
+    if !overlaps { return false }
+    let lender: Option<u32> = if meta.lender_len > 0 {
+        match ctx.domains.tree.paths[blood.Ordinal.index(ctx.flow.loans.lender_pool[meta.lender_off.to_u64()])].root {
+            blood.cfg.Root.Local { local } => Option.Some(blood.Ordinal.index(local).to_u32())
+            _ => Option.None
+        }
+    } else { Option.None }
+    let owner = check_path_local(ctx.domains, path)
+    let active_base = check_live_row_base(
+        ctx.live.before_op_active, blood.Ordinal.index(id), ctx.live.loan_stride.to_u64(),
+    )
+    let held = check_live_view_holder(ctx, cur, active_base, li, owner, lender)
+    let holder_is_owner = held is Option.Some && held == owner
+    let view_holder = if holder_is_owner { Option<u32>.None } else { held }
+    let named_lender = if holder_is_owner && lender != owner { lender } else { Option<u32>.None }
+    out.diags.push(CheckDiag { code: blood.Code.LiveView, site: ctx.g.op_site(id), why: Why.Loan { local: owner, lender: named_lender, view_holder, borrow_op: Option.Some(meta.site) } })
+    true
+}
+
+/// LLVM `ptr noalias` across a foreign C call: an argument C takes as a `noalias` pointer reaches
+/// storage no other pointer argument reaches, through any view it holds, whatever the callee's
+/// summary narrows its writes to. Asked before the general alias rule so the overlap is named once.
+priv fn check_foreign_noalias(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, flow: FlowResult, cur: StateCursor, id: blood.cfg.OpId, args: Vec<blood.cfg.Arg>, mut out: CheckResult) -> bool {
+    let blood.cfg.Op.Call { callee: blood.Callee.Op { slot, op: which } } = g.ops.rows[blood.Ordinal.index(id)] else { return false }
+    if slot.to_u64() >= env.slot.len() { return false }
+    let row = env.slot[slot.to_u64()]
+    if row.to_u64() >= env.sig_count() { return false }
+    let sig = env.sig_view(row.to_u64())
+    let blood.SigNode.Service { ops, foreign: true } = sig.node else { return false }
+    if which.to_u64() >= ops.len() { return false }
+    let f = try { blood.check.foreign_signature(env, row, ops[which.to_u64()])? } catch { blood.check.ForeignRefused {} => return false }
+    if f.params.len() != args.len() { return false }
+    let reach: Vec<Vec<OwnPathId>> = []
+    let split_reach: Vec<Vec<SplitLender>> = []
+    let track_split = flow.has_split_half && args.len() >= 2
+    for arg in args {
+        let paths = match flow_arg_path(g, d, arg) {
+            .Some(p) => check_resolved_paths(d, flow.loans, cur, [p], .Read)
+            .None => []
+        }
+        if track_split { split_reach.push(check_split_lender_paths(g, d, flow.loans, cur, paths, false)) }
+        reach.push(paths)
+    }
+    for (i, j) in blood.check.foreign_noalias_pairs(f) {
+        let iu = i.to_u64()
+        let ju = j.to_u64()
+        let scoped = match (flow_arg_path(g, d, args[iu]), flow_arg_path(g, d, args[ju])) {
+            (.Some(pa), .Some(pb)) => check_opaque_overlap(d, flow, cur, pa, pb)
+            _ => false
+        }
+        let overlaps = scoped || check_paths_overlap_any(d.tree, reach[iu], reach[ju])
+            || (track_split && check_split_overlap(d.tree, flow.loans, split_reach[iu], reach[iu], split_reach[ju], reach[ju]))
+        if overlaps {
+            out.diags.push(CheckDiag { code: blood.Code.AliasedCallArguments, site: g.op_site(id), why: Why.Args { first: i, second: j } })
+            return true
+        }
+    }
+    false
+}
+/// A pair may reach the same writable handle through different copies, including a
+/// handle packed into a field or variant. A holder's unrelated siblings lend nothing.
+priv fn check_opaque_overlap(d: BodyDomains, flow: FlowResult, cur: StateCursor, a: OwnPathId, b: OwnPathId) -> bool {
+    check_opaque_alias(d, flow, cur, a, b, Option.None)
+}
+
+/// Field numbers are comparable only in copies of the same slice. A slice
+/// borrowed from an element can share its ancestor's loan, even for recursive
+/// element types. Compare the immediate handle origins before expanding parents.
+priv fn check_same_slice(d: BodyDomains, flow: FlowResult, cur: StateCursor, a: OwnPathId, b: OwnPathId, borrow: Option<u64>) -> bool {
+    let elem = d.tree.paths[blood.Ordinal.index(a)].slice_elem ?? return false
+    let other = d.tree.paths[blood.Ordinal.index(b)].slice_elem ?? return false
+    if elem != other { return false }
+    let left = flow_path_words(d, cur.origins, a, false)
+    let right = flow_path_words(d, cur.origins, b, false)
+    // Copying a slice of text-bearing elements adds a kept-text marker. It
+    // tracks the parameter's retention, not the address of the slice.
+    for copy in flow.loans.copy_loans {
+        own_clear(mut left, 0, blood.Ordinal.index(copy))
+        own_clear(mut right, 0, blood.Ordinal.index(copy))
+    }
+    if left != right { return false }
+    let origins = own_bits(left, flow.loans.metas.len())
+    if origins.len() == 0 { return false }
+    // One slice result may name several lenders (v and v.items). A join of
+    // distinct acquisitions, even if both slots contain it, proves no level.
+    for li in origins {
+        if !flow_opaque_loan(d, flow.loans, li) { return false }
+        if origins.len() > 1 && (flow.loans.metas[li].role != LoanRole.Result || flow.loans.metas[li].site != flow.loans.metas[origins[0]].site) { return false }
+    }
+    // A rebind must not make an older loan appear to come from the new slice.
+    if borrow is .Some(li) {
+        for parent in flow.loans.metas[li].parents {
+            let pi = blood.Ordinal.index(parent)
+            if !own_bit(left, 0, pi) && flow_opaque_loan(d, flow.loans, pi) { return false }
+        }
+    }
+    true
+}
+
+/// Compare field paths only at the level where both accesses enter the same slice.
+priv fn check_slice_split(d: BodyDomains, flow: FlowResult, cur: StateCursor, a: OwnPathId, ha: OwnPathId, b: OwnPathId, hb: OwnPathId, borrow: Option<u64>) -> bool {
+    if ha == a || hb == b || path_handle(d, ha) != HandleKind.Slice || path_handle(d, hb) != HandleKind.Slice { return false }
+    let sa = d.tree.paths[blood.Ordinal.index(a)].steps.view_of()
+    let sb = d.tree.paths[blood.Ordinal.index(b)].steps.view_of()
+    let ia = d.tree.paths[blood.Ordinal.index(ha)].steps.len()
+    let ib = d.tree.paths[blood.Ordinal.index(hb)].steps.len()
+    !blood.place.steps_alias(sa[ia..sa.len], sb[ib..sb.len]) && check_same_slice(d, flow, cur, ha, hb, borrow)
+}
+
+/// Reading a slice returned from s[i].a while s[i].b is lent must compare
+/// the two lenders before expanding both loans to s. Every origin of the
+/// accessed handle must prove the split, including its acquisition-time parent.
+priv fn check_sibling_slice(d: BodyDomains, flow: FlowResult, cur: StateCursor, a: OwnPathId, ha: OwnPathId, hb: OwnPathId, borrow: u64) -> bool {
+    if ha == a || path_handle(d, ha) != HandleKind.Slice || path_handle(d, hb) != HandleKind.Slice { return false }
+    let found = false
+    for li in own_bits(flow_path_words(d, cur.origins, hb, false), flow.loans.metas.len()) {
+        let loan = flow.loans.metas[li]
+        if loan.source is LoanSource.CopiedStrParam { continue }
+        if loan.role != LoanRole.Result || loan.lender_len == 0 { return false }
+        for k in 0..loan.lender_len.to_u64() {
+            let lender = flow.loans.lender_pool[loan.lender_off.to_u64() + k]
+            let base = flow_holder_base(d, lender)
+            if !check_slice_split(d, flow, cur, a, ha, lender, base, .Some(borrow)) || !check_same_slice(d, flow, cur, ha, base, .Some(li)) { return false }
+            found = true
+        }
+    }
+    found
+}
+
+priv fn check_opaque_alias(d: BodyDomains, flow: FlowResult, cur: StateCursor, a: OwnPathId, b: OwnPathId, borrow: Option<u64>) -> bool {
+    if !flow.has_opaque { return false }
+    let ha = flow_holder_base(d, a)
+    let hb = flow_holder_base(d, b)
+    let ba = flow_read_words(d, cur.origins, flow_read_path(d, a))
+    let bb = flow_read_words(d, cur.origins, flow_read_path(d, b))
+    // Separate fields below a slice remain separate even through a copied header.
+    // The fields can themselves hold aliases, so still compare their contents.
+    let split = check_slice_split(d, flow, cur, a, ha, b, hb, borrow)
+        || (borrow is .Some(li) && check_sibling_slice(d, flow, cur, a, ha, hb, li))
+    if !split {
+        // Preserve the handle at acquisition even after a rebind.
+        if borrow is .Some(li) {
+            for parent in flow.loans.metas[li].parents { own_set(mut ba, 0, blood.Ordinal.index(parent)) }
+        }
+        if ha != a { live_or(mut ba, 0, flow_inherited_words(d, cur.origins, ha), 0, ba.len()) }
+        if hb != b { live_or(mut bb, 0, flow_inherited_words(d, cur.origins, hb), 0, bb.len()) }
+    }
+    if borrow is .Some(child) {
+        // Live already includes every parent. Judge a read reborrow at its own
+        // lender: expanding a spill of t[i].a back to t here would erase .a
+        // and conflict with s[i].b. Pairs still need the full ancestry on both sides.
+        for li in own_bits(ba, flow.loans.metas.len()) {
+            let meta = flow.loans.metas[li]
+            if meta.kind == .View && !meta.handed_out && meta.lender_len != 0
+                && own_bit(flow.loans.parent_words, child * ba.len(), li) {
+                own_clear(mut ba, 0, li)
+            }
+        }
+    }
+    let ba_raw = if flow.has_split_half { ba.clone() } else { Vec.new<u64>() }
+    let bb_raw = if flow.has_split_half { bb.clone() } else { Vec.new<u64>() }
+    live_expand(flow.loans, mut ba)
+    live_expand(flow.loans, mut bb)
+    for k in 0..ba.len() { ba[k] = ba[k] & bb[k] }
+    if !flow.has_split_half {
+        for li in own_bits(ba, flow.loans.metas.len()) {
+            if flow_opaque_loan(d, flow.loans, li) { return true }
+        }
+        return false
+    }
+    let any_opaque = false
+    for li in own_bits(ba, flow.loans.metas.len()) {
+        if flow_opaque_loan(d, flow.loans, li) { any_opaque = true }
+        else { own_clear(mut ba, 0, li) }
+    }
+    if !any_opaque { return false }
+    !check_split_disjoint(flow.loans, flow.slabs.loan_words_stride.to_u64(), ba_raw, bb_raw, ba)
+}
+@inline
+priv fn check_loan_reaches(loans: LoanTable, w: u64, li: u64, target: u64) -> bool {
+    li == target || (w > 0 && own_bit(loans.parent_words, li * w, target))
+}
+/// Whether `start` can reach `target` via `metas[_].parents` without visiting `blocked`.
+/// Fails closed (`true`) on out-of-range loan indices; callers validate `n` and `w` via
+/// `check_parent_words_valid`.
+priv fn check_reaches_without(loans: LoanTable, n: u64, w: u64, start: u64, target: u64, blocked: u64) -> bool {
+    if start == blocked { return false }
+    if start >= n || target >= n { return true }
+    if start == target { return true }
+    let seen = Vec.filled(w, 0u64)
+    own_set(mut seen, 0, start)
+    let stack: Vec<u64> = [start]
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? break
+        for p in loans.metas[cur].parents {
+            let pi = blood.Ordinal.index(p)
+            if pi == blocked { continue }
+            if pi >= n { return true }
+            if pi == target { return true }
+            if own_bit(seen, 0, pi) { continue }
+            own_set(mut seen, 0, pi)
+            stack.push(pi)
+        }
+    }
+    false
+}
+/// Collects `(side 0, side 1)` loan index pairs produced by each `slice_split_at_mut` op.
+priv fn check_split_pairs(loans: LoanTable, n: u64) -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = []
+    for li in 0..n {
+        let .SplitHalf { op, side: 0 } = loans.metas[li].source else { continue }
+        let oi = blood.Ordinal.index(op)
+        if oi >= loans.op_loans.len() { continue }
+        for other in loans.op_loans[oi] {
+            let ri = blood.Ordinal.index(other)
+            if ri < n && loans.metas[ri].source is .SplitHalf { op: op2, side: 1 } && op2 == op {
+                pairs.push((li, ri))
+                break
+            }
+        }
+    }
+    pairs
+}
+
+/// Whether one `SplitHalf` pair inherits both `sh_a` and `sh_b` and strictly cuts `la` from
+/// `lb` without bypass.
+priv fn check_split_cut_pair(loans: LoanTable, n: u64, w: u64, pairs: Vec<(u64, u64)>, la: u64, lb: u64, sh_a: u64, sh_b: u64) -> bool {
+    for (s0, s1) in pairs {
+        if !own_bit(loans.parent_words, s0 * w, sh_a) || !own_bit(loans.parent_words, s1 * w, sh_a) { continue }
+        if sh_b != sh_a && (!own_bit(loans.parent_words, s0 * w, sh_b) || !own_bit(loans.parent_words, s1 * w, sh_b)) { continue }
+        let a0 = check_loan_reaches(loans, w, la, s0)
+        let a1 = check_loan_reaches(loans, w, la, s1)
+        let b0 = check_loan_reaches(loans, w, lb, s0)
+        let b1 = check_loan_reaches(loans, w, lb, s1)
+        let (cut_a, cut_b) = if a0 && !a1 && b1 && !b0 { (s0, s1) }
+            else if a1 && !a0 && b0 && !b1 { (s1, s0) }
+            else { continue }
+        if !check_reaches_without(loans, n, w, la, sh_a, cut_a)
+            && !check_reaches_without(loans, n, w, lb, sh_b, cut_b)
+            && (sh_b == sh_a || (!check_reaches_without(loans, n, w, la, sh_b, cut_a)
+                && !check_reaches_without(loans, n, w, lb, sh_a, cut_b))) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether every shared opaque ancestor reached by both an immediate loan in `ba_raw` and an
+/// immediate loan in `bb_raw` is strictly separated by some `slice_split_at_mut` op whose
+/// `side: 0` and `side: 1` halves both inherit that ancestor, appear on opposite sides, and cut
+/// every parent path from each side to that ancestor (never both sides on the same loan and never
+/// a bypass edge such as `{ s0, L_arena }` vs `{ s1, L_arena }`).
+priv fn check_split_disjoint(loans: LoanTable, w: u64, ba_raw: Vec<u64>, bb_raw: Vec<u64>, shared_opaque: Vec<u64>) -> bool {
+    let n = loans.metas.len()
+    if w == 0 || n == 0 || !check_parent_words_valid(n, w, loans.parent_words.len()) { return false }
+    let pairs = check_split_pairs(loans, n)
+    if pairs.len() == 0 { return false }
+    let shared_list = own_bits(shared_opaque, n)
+    let left_list = own_bits(ba_raw, n)
+    let right_list = own_bits(bb_raw, n)
+    for la in left_list {
+        for lb in right_list {
+            for sh in shared_list {
+                if !check_loan_reaches(loans, w, la, sh) || !check_loan_reaches(loans, w, lb, sh) { continue }
+                if !check_split_cut_pair(loans, n, w, pairs, la, lb, sh, sh) { return false }
+            }
+        }
+    }
+    true
+}
+/// Whether a store at `path` can land in the memory an opaque handle points to: only through an
+/// element or a deref step (`b[0] = x`). A store to the handle's own slot (`le = buf[0..n]` on a
+/// loop's next turn, `p.x = s`) changes which allocation the slot names and writes none of it, so it
+/// conflicts with no other copy's live view of that allocation (`check_opaque_conflict`).
+priv fn check_store_reaches_opaque(d: BodyDomains, path: OwnPathId) -> bool {
+    d.tree.paths[blood.Ordinal.index(path)].steps.any(|s| s is blood.PathStep.Element || s is blood.PathStep.Deref)
+}
+/// A write conflicts with any live borrow through a copy of the handle; a read
+/// conflicts with a mutable one. check_exclusive handles reservation versus
+/// activation, and check_call diagnoses argument pairs before individual accesses.
+priv fn check_opaque_conflict(d: BodyDomains, flow: FlowResult, cur: StateCursor, li: u64, path: OwnPathId) -> bool {
+    let meta = flow.loans.metas[li]
+    for k in 0..meta.lender_len.to_u64() {
+        let lender = flow.loans.lender_pool[meta.lender_off.to_u64() + k]
+        if check_opaque_alias(d, flow, cur, lender, path, .Some(li)) { return true }
+    }
+    false
+}
+/// Two `mut` arguments are `noalias`: the storage they stand for never overlaps, whether or not
+/// the callee writes them.
+priv fn check_mut_args_overlap(
+    g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, oracle: CalleeOracle, flow: FlowResult,
+    cur: StateCursor, id: blood.cfg.OpId, args: Vec<blood.cfg.Arg>, ai: u64, aj: u64,
+) -> bool {
+    if check_arg_binder(g, oracle, id, ai, args.len()) != blood.Binder.Mut || check_arg_binder(g, oracle, id, aj, args.len()) != blood.Binder.Mut { return false }
+    let a = flow_arg_path(g, d, args[ai]) ?? return false
+    let b = flow_arg_path(g, d, args[aj]) ?? return false
+    check_mut_paths_overlap(g, env, d, flow, cur, a, b)
+}
+
+priv fn check_paths_overlap_any(tree: OwnPathTree, xs: Vec<OwnPathId>, ys: Vec<OwnPathId>) -> bool {
+    for x in xs {
+        for y in ys { if own_path_overlaps(tree, x, y) { return true } }
+    }
+    false
+}
+
+priv fn check_opaque_overlap_any(d: BodyDomains, flow: FlowResult, cur: StateCursor, xs: Vec<OwnPathId>, ys: Vec<OwnPathId>) -> bool {
+    for x in xs {
+        for y in ys { if check_opaque_overlap(d, flow, cur, x, y) { return true } }
+    }
+    false
+}
+
+/// Widens a projected access path at its first synthetic step to the enclosing place, reusing
+/// `check_element_at` and `check_handles_writable`'s truncated-`Deref` rule. A `Deref` on a
+/// non-`view`/`mut` place (a truncated handle-crossing write) or an `Element` on a non-slice
+/// place that is not a physical `Slot` (a generic callee's open `Element` on a struct, tuple,
+/// enum, or `Param`) stands for every handle the enclosing value holds, not a separate child.
+priv fn check_widen_open_path(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, path: OwnPathId, mut memo: Option<TypeMemo>) -> OwnPathId {
+    let ix = blood.Ordinal.index(path)
+    if ix >= d.tree.paths.len() { return path }
+    if !d.tree.paths[ix].has_element && !d.tree.paths[ix].has_deref { return path }
+    let at = flow_root(d, d.tree.paths[ix].root) ?? return path
+    for step in d.tree.paths[ix].steps {
+        let hk = path_handle(d, at)
+        if step is .Deref && !(hk is .View | .Mut) { return at }
+        if step is .Element && !(hk is .Slice) {
+            let m = std.mem.take(mut memo) ?? type_memo_new()
+            let is_slot = check_element_at_in(g, env, d, mut m, at) is .Slot
+            memo = .Some(move m)
+            if !is_slot { return at }
+        }
+        at = flow_child(d, at, step) ?? return at
+    }
+    path
+}
+
+priv fn check_widen_open_paths(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, paths: Vec<OwnPathId>, mut memo: Option<TypeMemo>) -> Vec<OwnPathId> {
+    let out: Vec<OwnPathId> = Vec.with_capacity(paths.len())
+    for p in paths {
+        let w = check_widen_open_path(g, env, d, p, mut memo)
+        if !out.contains(w) { out.push(w) }
+    }
+    out
+}
+
+/// What the open positions among a callee's written `paths` reach (`check_widen_open_path`): past
+/// each handle the value there holds (`check_open_slots`), as a callee that saw its concrete type
+/// would have named it. `y.value[]` of `Counted<Held>` writes `y.value.xs[]`, so a live view of
+/// that slice conflicts with the expanded path.
+priv fn check_open_writes(
+    g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, paths: Vec<OwnPathId>,
+    mut memo: Option<TypeMemo>,
+) -> Vec<OwnPathId> {
+    let out: Vec<OwnPathId> = []
+    for p in paths {
+        let at = check_widen_open_path(g, env, d, p, mut memo)
+        if at == p { continue }
+        let m = std.mem.take(mut memo) ?? type_memo_new()
+        let slots = check_open_slots(g, env, d, at, mut m)
+        memo = .Some(move m)
+        for sp in slots {
+            if check_slot_reach(g, env, d, sp) is .Contents { continue }
+            let step: blood.PathStep = if path_handle(d, sp) == .Mut { .Deref } else { .Element }
+            let through = flow_child(d, sp, step) ?? sp
+            if !paths.contains(through) && !out.contains(through) { out.push(through) }
+        }
+    }
+    out
+}
+
+/// Whether any projected write of either argument shares an opaque loan with a projected read or
+/// write of the other.
+priv fn check_opaque_rw_overlap(
+    d: BodyDomains, flow: FlowResult, cur: StateCursor,
+    writes_i: Vec<OwnPathId>, reads_i: Vec<OwnPathId>,
+    writes_j: Vec<OwnPathId>, reads_j: Vec<OwnPathId>,
+) -> bool {
+    if !flow.has_opaque || (writes_i.len() == 0 && writes_j.len() == 0) { return false }
+    check_opaque_overlap_any(d, flow, cur, writes_i, reads_j)
+        || check_opaque_overlap_any(d, flow, cur, writes_i, writes_j)
+        || check_opaque_overlap_any(d, flow, cur, writes_j, reads_i)
+}
+
+/// One ancestor lender reachable through `LoanSource.SplitHalf`, paired with its ancestor loan
+/// id and the raw split-reaching seed bits that produced it (for `check_split_cut_pair`).
+priv struct SplitLender {
+    priv path: OwnPathId
+    priv loan: u64
+    priv raw: Vec<u64>
+}
+/// Ancestor lenders reachable through `LoanSource.SplitHalf` loans held by or enclosing `paths`
+/// (`check_resolved_paths` stops at `SplitHalf` because it has no direct lender), paired with
+/// each ancestor loan id and the raw split-reaching seed bits that produced it.
+priv fn check_split_lender_paths(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, cur: StateCursor, paths: Vec<OwnPathId>, write: bool) -> Vec<SplitLender> {
+    let n_loans = loans.metas.len()
+    let w = cur.origins.word_stride.to_u64()
+    if w == 0 || n_loans == 0 || paths.len() == 0 || !check_parent_words_valid(n_loans, w, loans.parent_words.len()) { return [] }
+    let split_mask = Vec.filled(w, 0u64)
+    let any_split = false
+    for li in 0..n_loans {
+        if loans.metas[li].source is LoanSource.SplitHalf { own_set(mut split_mask, 0, li); any_split = true }
+    }
+    if !any_split { return [] }
+    let out: Vec<SplitLender> = []
+    let seed = Vec.filled(w, 0u64)
+    for path in paths {
+        let steps = d.tree.paths[blood.Ordinal.index(path)].steps
+        let at = Option<OwnPathId>.Some(path)
+        while at is Option.Some(level) {
+            if path_is_scope_frame(d, level) { break }
+            let bits = if level == path { flow_read_words(d, cur.origins, flow_read_path(d, level)) }
+                else { flow_path_words(d, cur.origins, level, false) }
+            if bits.any(|word| word != 0) {
+                for k in 0..w { seed[k] = 0u64 }
+                let has_seed = false
+                for li in own_bits(bits, n_loans) {
+                    if write && loans.metas[li].kind != .Mut && !loans.metas[li].handed_out {
+                        continue
+                    }
+                    let hits = own_bit(split_mask, 0, li)
+                    if !hits {
+                        let pbase = li * w
+                        for k in 0..w {
+                            if (loans.parent_words[pbase + k] & split_mask[k]) != 0 { hits = true; break }
+                        }
+                    }
+                    if hits { own_set(mut seed, 0, li); has_seed = true }
+                }
+                if has_seed {
+                    let seed_raw = seed.clone()
+                    let first = d.tree.paths[blood.Ordinal.index(level)].steps.len()
+                    live_expand(loans, mut seed)
+                    for li in own_bits(seed, n_loans) {
+                        let loan = loans.metas[li]
+                        let off = loan.lender_off.to_u64()
+                        let len = loan.lender_len.to_u64()
+                        if len == 0 || !check_lender_paths_valid(loans, d, off, len, LenderPathCheck.PathsOnly) { continue }
+                        for k in 0..len {
+                            let lender = loans.lender_pool[off + k]
+                            // Skip a local reborrow handle lender only when its slice header has
+                            // actually been rebound away from `loan.parents` (or separated from
+                            // `seed_raw` by `check_split_disjoint`); an unrebound non-opaque
+                            // `Reborrow` (e.g. an open generic or read-only reborrow) must stay
+                            // visible.
+                            if loan.source is LoanSource.Reborrow && handle_is_ref(path_handle(d, lender))
+                                && check_split_reborrow_lender_rebound(g, d, loans, cur, w, li, lender, seed_raw) {
+                                continue
+                            }
+                            if own_path_covers(d.tree, lender, level) { continue }
+                            let value = lender
+                            if !loan.lender_truncated {
+                                for si in first..steps.len() { value = flow_child(d, value, steps[si]) ?? break }
+                            }
+                            let merged = for ei in 0..out.len() {
+                                if out[ei].path == value && out[ei].loan == li {
+                                    live_or(mut out[ei].raw, 0, seed_raw, 0, w)
+                                    break true
+                                }
+                            } else { false }
+                            if !merged { out.push(SplitLender { path: value, loan: li, raw: seed_raw.clone() }) }
+                        }
+                    }
+                }
+            }
+            at = d.tree.paths[blood.Ordinal.index(level)].up
+        }
+    }
+    out
+}
+
+/// Whether two split-expanded lender sets conflict: either side's split ancestors overlap the
+/// other side's unexpanded resolved paths, or both sides reach overlapping split ancestors that
+/// are not strictly cut by one `SplitHalf` pair for every reaching raw seed loan pair.
+priv fn check_split_overlap(tree: OwnPathTree, loans: LoanTable, sa: Vec<SplitLender>, ra: Vec<OwnPathId>, sb: Vec<SplitLender>, rb: Vec<OwnPathId>) -> bool {
+    if sa.any({ e => rb.any({ y => own_path_overlaps(tree, e.path, y) }) }) { return true }
+    if sb.any({ e => ra.any({ x => own_path_overlaps(tree, e.path, x) }) }) { return true }
+    if sa.len() == 0 || sb.len() == 0 { return false }
+    let n = loans.metas.len()
+    if n == 0 { return true }
+    let pairs: Vec<(u64, u64)> = []
+    for ea in sa {
+        for eb in sb {
+            if !own_path_overlaps(tree, ea.path, eb.path) { continue }
+            let w = ea.raw.len()
+            if ea.loan >= n || eb.loan >= n || w == 0 || eb.raw.len() != w || !check_parent_words_valid(n, w, loans.parent_words.len()) { return true }
+            if pairs.len() == 0 {
+                pairs = check_split_pairs(loans, n)
+                if pairs.len() == 0 { return true }
+            }
+            let right_list = own_bits(eb.raw, n)
+            let saw = false
+            for la in own_bits(ea.raw, n) {
+                if !check_loan_reaches(loans, w, la, ea.loan) { continue }
+                for lb in right_list {
+                    if !check_loan_reaches(loans, w, lb, eb.loan) { continue }
+                    saw = true
+                    if !check_split_cut_pair(loans, n, w, pairs, la, lb, ea.loan, eb.loan) { return true }
+                }
+            }
+            if !saw { return true }
+        }
+    }
+    false
+}
+
+/// Pairwise read/write `SplitHalf` ancestor overlap between argument slots `ai` and `aj`.
+priv fn check_split_rw_overlap(tree: OwnPathTree, loans: LoanTable, sr: Vec<Vec<SplitLender>>, sw: Vec<Vec<SplitLender>>, reads: Vec<Vec<OwnPathId>>, writes: Vec<Vec<OwnPathId>>, ai: u64, aj: u64) -> bool {
+    check_split_overlap(tree, loans, sw[ai], writes[ai], sr[aj], reads[aj])
+        || check_split_overlap(tree, loans, sw[ai], writes[ai], sw[aj], writes[aj])
+        || check_split_overlap(tree, loans, sr[ai], reads[ai], sw[aj], writes[aj])
+}
+
+priv fn check_mut_paths_overlap(
+    g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, flow: FlowResult, cur: StateCursor,
+    a: OwnPathId, b: OwnPathId,
+) -> bool {
+    let own_a = check_own_place(g, env, d, a)
+    let own_b = check_own_place(g, env, d, b)
+    if !own_a && !own_b && check_opaque_overlap(d, flow, cur, a, b) { return true }
+    let ra: Vec<OwnPathId> = if own_a { [a] }
+        else { check_resolved_paths(d, flow.loans, cur, [a], .Read) }
+    let rb: Vec<OwnPathId> = if own_b { [b] }
+        else { check_resolved_paths(d, flow.loans, cur, [b], .Read) }
+    if check_paths_overlap_any(d.tree, ra, rb) { return true }
+    if !flow.has_split_half { return false }
+    let sa: Vec<SplitLender> = if own_a { [] }
+        else { check_split_lender_paths(g, d, flow.loans, cur, ra, false) }
+    let sb: Vec<SplitLender> = if own_b { [] }
+        else { check_split_lender_paths(g, d, flow.loans, cur, rb, false) }
+    check_split_overlap(d.tree, flow.loans, sa, ra, sb, rb)
+}
+/// The callee states where formal `ai` goes as a borrow (a result origin), so flow carries it
+/// there, and no copy of it can land where flow does not look: the result's owned text, if any,
+/// is the very result that row names, and no `mut` argument holds owned text. A formal kept any
+/// other way needs an unborrowed argument.
+priv fn check_sig_tracks(g: blood.cfg.Cfg, d: BodyDomains, oracle: CalleeOracle, sig: blood.FactsSig, id: blood.cfg.OpId, ai: u64, args: Vec<blood.cfg.Arg>) -> bool {
+    let named = false
+    let whole = false
+    for exit in sig.result_origins { for row in exit { if sg_sources_name(row.sources, ai) { named = true; if row.out_steps.len() == 0 { whole = true } } } }
+    if !named { return false }
+    let dt = d.op_def_temp[blood.Ordinal.index(id)]
+    if dt != std.u32.MAX {
+        let own = d.type_own[blood.Ordinal.index(g.temps.rows[dt.to_u64()])]
+        if (own.has_str || own.has_param) && !own_is_bits(own) && !(own.is_str && whole) { return false }
+    }
+    for aj in 0..args.len() {
+        if check_arg_binder(g, oracle, id, aj, args.len()) != blood.Binder.Mut { continue }
+        let own = d.type_own[blood.Ordinal.index(sg_arg_ty(g, args[aj]))]
+        if (own.has_str || own.has_param) && !own_is_bits(own) { return false }
+    }
+    true
+}
+priv fn check_use(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, site: blood.cfg.UseId, is_call: bool, mut out: CheckResult) fails { blood.Unsupported } {
+    let ui = blood.Ordinal.index(site)
+    let u = ctx.g.use_site(site)
+    let path = flow_path(ctx.g, ctx.domains, u.place)
+    let take = ctx.mode.releases[ui] == blood.Release.Take && ctx.mode.rpo.use_consumer[ui] == id
+    let write = u.how == blood.cfg.Use.Mut && ctx.mode.rpo.use_consumer[ui] == id
+    if !check_full(ctx.g, ctx.domains, cur, path) {
+        out.diags.push(CheckDiag { code: blood.Code.UseAfterMove, site: ctx.g.op_site(id), why: check_moved(ctx.g, ctx.env, ctx.domains, ctx.mode, cur, path, id) })
+    }
+    // A `mut` projection reaches the callee as a borrow, so a call that writes through it keeps
+    // the value in place; an intrinsic (a `buf` push, set or truncate) moves or drops elements
+    // in place, and a store replaces the value, so neither is a borrow (Pain #136).
+    let borrowing = write && !take && (ctx.g.ops.rows[blood.Ordinal.index(id)] is blood.cfg.Op.Call | blood.cfg.Op.SpliceMut)
+    check_authority(ctx, cur, u.place, write, take, borrowing, id, mut out)?
+    {
+        let steps = ctx.domains.tree.paths[blood.Ordinal.index(path)].steps
+        for si in 0..steps.len() {
+            if steps[si] is blood.PathStep.VariantField && !check_variant_arm(ctx.g, ctx.domains, ctx.mode, id, path, si) { fail own_ownership_gap(ctx.g.op_site(id), blood.PartialGap.BranchFieldState, check_path_local(ctx.domains, path)) }
+        }
+    }
+    for v in cur.vacancies {
+        if own_path_overlaps(ctx.domains.tree, flow_holder_base(ctx.domains, v.path), path) { check_note(ctx.g, mut out, id, blood.Code.LiveView, Option.Some(path), ctx.domains); break }
+    }
+    let own = ctx.domains.type_own[blood.Ordinal.index(ctx.g.places.rows[blood.Ordinal.index(u.place)].ty)]
+    if ctx.flow.has_opaque && (own.holds_ref || own.has_param) {
+        check_package(ctx.g, ctx.domains, ctx.flow, cur, id, flow_read_path(ctx.domains, path), ctx.live.before_op_active, mut out)
+    }
+    // A by-place call argument can have an earlier Read for acquisition. Its
+    // consumer is the call, so it never materializes a snapshot of the cell.
+    if own.inline_cell && !take && ctx.mode.rpo.use_consumer[ui] == id && (match ctx.g.ops.rows[blood.Ordinal.index(id)] {
+        blood.cfg.Op.Read { dst } => ctx.domains.type_own[blood.Ordinal.index(ctx.g.temp_ty(dst))].inline_cell
+        blood.cfg.Op.Bind => !mode_bind_moves(ctx.g, ctx.mode.temp_mode, site)
+        _ => false
+    }) {
+        check_note(ctx.g, mut out, id, blood.Code.NotCopyable, .Some(path), ctx.domains)
+    } else if u.how == blood.cfg.Use.Copy && !own.copyable {
+        if !own.holds_ref && ctx.g.types.nodes[blood.Ordinal.index(ctx.g.places.rows[blood.Ordinal.index(u.place)].ty)] is blood.TyNode.Param {
+            out.diags.push(CheckDiag { code: blood.Code.NotCopyable, site: ctx.g.op_site(id), why: Why.CloneBound })
+        } else { check_note(ctx.g, mut out, id, if own.holds_ref { blood.Code.CopyOfHandle } else { blood.Code.NotCopyable }, Option.Some(path), ctx.domains) }
+    }
+    if !is_call {
+        // mut_slice_args upgrades the read feeding a cut before the eventual call.
+        // Check permission on the source handle before its exclusive acquisition.
+        if write && path_handle(ctx.domains, path) == HandleKind.Slice && !check_handle_lent_mut(ctx.g, ctx.domains, ctx.flow, cur, path) {
+            check_note(ctx.g, mut out, id, blood.Code.CannotMutateImmutableBorrow, .Some(path), ctx.domains)
+            return
+        }
+        check_exclusive(ctx, cur, ExclusiveCheck { id, path, exclusive: write || take, site: Option.Some(site), refill: Option<blood.cfg.PlaceId>.None }, [], mut out)
+    }
+}

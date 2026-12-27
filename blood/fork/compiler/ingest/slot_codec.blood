@@ -1,0 +1,466 @@
+/// The `Kind.SlotForm` wire codec and its pure hydration, owned by ingest rather than the V1 store:
+/// `[u32le SLOT_FORM_MAGIC][u8 SLOT_FORM_VERSION][pack(SlotForm)]`, the 32-byte slot handle a
+/// `Target` widens to, a live row's `slot_def_stamp`, and `blood.Def`/`blood.Draft` hydration from
+/// `(SlotForm, targets)` with zero store I/O.
+namespace blood.ingest;
+
+pub const SLOT_FORM_MAGIC: u32 = 0x33464C53u32
+/// v3: canonical exact-companion buckets determine the order of dot-only slots.
+/// v4: `Open.ClosureOpen` replaces `Open.LetType` on closures and records omitted `-> R` explicitly.
+pub const SLOT_FORM_VERSION: u8 = 4u8
+
+/// The domain of a live row's `Binding.def` stamp (`slot_def_stamp`), named by `store_vintage` too,
+/// so a new stamp rule moves both in the same edit.
+pub const SLOT_DEF_DOMAIN: str = "b2.store.slot_def.v1"
+
+/// Compile-time BLAKE3 `derive_key` context chaining value for `SLOT_DEF_DOMAIN` (20 bytes,
+/// within `derive_key_cv_short`'s 64-byte single block), matching `RECORD_KEY_CV`.
+priv const SLOT_DEF_CV: [u32; 8] = std.hash.derive_key_cv_short(SLOT_DEF_DOMAIN)
+
+priv const SLOT_STAMP_CHUNK: u64 = 4096u64
+/// Worst-case packed size of one `blood.Hash` (4 ULEB128 `u64` lanes * 10 bytes).
+priv const SLOT_STAMP_MAX_HASH: u64 = 40u64
+
+@inline
+@overflow(wrap)
+priv fn sc_swar_spread7_56(x: u64) -> u64 {
+    let a: u64 = (x & 0x0fff_ffffu64) | ((x >> 28u64) << 32u64)
+    let b: u64 = (a & 0x0000_3fff_0000_3fffu64) + ((a & 0x0fff_c000_0fff_c000u64) << 2u64)
+    (b & 0x007f_007f_007f_007fu64) + ((b & 0x3f80_3f80_3f80_3f80u64) << 1u64)
+}
+
+priv const SLOT_FOLLOW_SAMPLE: blood.Hash = blood.slot_lineage_handle(0u64, 0u64)
+priv const SLOT_FOLLOW_TAIL_FAST: bool = SLOT_FOLLOW_SAMPLE.c >= (1u64 << 56u64) && SLOT_FOLLOW_SAMPLE.c < (1u64 << 63u64) && SLOT_FOLLOW_SAMPLE.d == 0u64
+priv const SLOT_FOLLOW_C_LO: u64 = sc_swar_spread7_56(SLOT_FOLLOW_SAMPLE.c & 0x00ff_ffff_ffff_ffffu64) | 0x8080_8080_8080_8080u64
+priv const SLOT_FOLLOW_C_B8: u8 = (SLOT_FOLLOW_SAMPLE.c >> 56u64).to_u8()
+
+/// Encode `x` as unsigned LEB128 into `buf[pos..]`, matching `std.bind.Pack` for `u64`,
+/// checking `x >= 2^56` first and writing directly without a growable `buf<u8>`.
+@inline
+@overflow(wrap)
+priv fn sc_put_varint_u64(mut buf: [u8; 4096], pos: u64, x: u64) -> u64 {
+    if x >= (1u64 << 56u64) {
+        let lo: u64 = sc_swar_spread7_56(x & 0x00ff_ffff_ffff_ffffu64) | 0x8080_8080_8080_8080u64
+        std.bytes.store_u64_le_slice(mut buf, pos, lo)
+        let hi: u64 = x >> 56u64
+        if hi < 128u64 {
+            buf[pos + 8u64] = hi.to_u8()
+            return pos + 9u64
+        }
+        buf[pos + 8u64] = ((hi & 127u64) | 128u64).to_u8()
+        buf[pos + 9u64] = (hi >> 7u64).to_u8()
+        return pos + 10u64
+    }
+    let v: u64 = x
+    let p: u64 = pos
+    while v >= 128u64 {
+        buf[p] = ((v & 127u64) | 128u64).to_u8()
+        v = v >> 7u64
+        p = p + 1u64
+    }
+    buf[p] = v.to_u8()
+    p + 1u64
+}
+
+@inline
+priv fn sc_put_hash(mut buf: [u8; 4096], pos: u64, h: blood.Hash) -> u64 {
+    let p = sc_put_varint_u64(mut buf, pos, h.a)
+    let p = sc_put_varint_u64(mut buf, p, h.b)
+    let p = sc_put_varint_u64(mut buf, p, h.c)
+    sc_put_varint_u64(mut buf, p, h.d)
+}
+
+/// Lossless 32-byte slot target handle: embeds `Lineage` for `Follow`, keeps `def` for `Pinned`.
+pub fn slot_target_handle(t: Target) -> blood.Hash {
+    match t {
+        Target.Follow { lineage } => blood.slot_lineage_handle(lineage.hi, lineage.lo)
+        Target.Pinned { def } => def
+    }
+}
+
+/// Extract the embedded `Lineage` from a handle produced by `slot_target_handle`, or `None`.
+pub fn slot_handle_lineage(h: blood.Hash) -> Option<Lineage> {
+    let .Some((hi, lo)) = blood.slot_lineage_words(h) else { return .None }
+    .Some(Lineage { hi, lo })
+}
+
+/// The target a resolved slot handle names: `Follow` for a lineage handle, else `Pinned`.
+pub fn target_of_handle(h: blood.Hash) -> Target {
+    match slot_handle_lineage(h) {
+        .Some(lineage) => Target.Follow { lineage }
+        .None => Target.Pinned { def: h }
+    }
+}
+
+/// Reusable `Blake3` hasher and 4 KiB staging chunk for [[slot_def_stamp_with]], avoiding per-item
+/// ~6 KiB stack zero-initialization across a file or batch.
+pub struct SlotStampScratch {
+    priv hasher: std.hash.Blake3
+    priv chunk: [u8; 4096]
+}
+
+/// Allocate a fresh [[SlotStampScratch]] keyed with `SLOT_DEF_CV`.
+pub fn slot_stamp_scratch_new() -> SlotStampScratch {
+    SlotStampScratch {
+        hasher: std.hash.Blake3.derive_key_from_cv(SLOT_DEF_CV),
+        chunk: [0u8; 4096],
+    }
+}
+
+/// Like [[slot_def_stamp]], resetting and reusing `sc`'s `Blake3` state and staging chunk.
+pub fn slot_def_stamp_with(mut sc: SlotStampScratch, form: blood.Hash, targets: Vec<Target>) -> blood.Hash {
+    std.hash.Blake3.reset(mut sc.hasher)
+    let pos: u64 = sc_put_hash(mut sc.chunk, 0u64, form)
+    for t in targets.view_of() {
+        if pos > SLOT_STAMP_CHUNK - SLOT_STAMP_MAX_HASH {
+            sc.hasher.update(sc.chunk[0u64..pos])
+            pos = 0u64
+        }
+        match t {
+            Target.Follow { lineage } => {
+                let sh = blood.slot_lineage_handle(lineage.hi, lineage.lo)
+                if SLOT_FOLLOW_TAIL_FAST {
+                    pos = sc_put_varint_u64(mut sc.chunk, pos, sh.a)
+                    pos = sc_put_varint_u64(mut sc.chunk, pos, sh.b)
+                    std.bytes.store_u64_le_slice(mut sc.chunk, pos, SLOT_FOLLOW_C_LO)
+                    sc.chunk[pos + 8u64] = SLOT_FOLLOW_C_B8
+                    sc.chunk[pos + 9u64] = 0u8
+                    pos = pos + 10u64
+                } else {
+                    pos = sc_put_hash(mut sc.chunk, pos, sh)
+                }
+            }
+            Target.Pinned { def } => {
+                pos = sc_put_hash(mut sc.chunk, pos, def)
+            }
+        }
+    }
+    sc.hasher.update(sc.chunk[0u64..pos])
+    blood.hash_from_bytes(sc.hasher.finish())
+}
+
+/// A live row's `Binding.def` stamp for slot form `form` with `targets`:
+/// `blood.digest(SLOT_DEF_DOMAIN, pack(form) ‖ pack(slot_target_handle(t))…)`, not a store record.
+pub fn slot_def_stamp(form: blood.Hash, targets: Vec<Target>) -> blood.Hash {
+    let sc = slot_stamp_scratch_new()
+    slot_def_stamp_with(mut sc, form, targets)
+}
+
+/// Ceiling on the reusable per-worker scratch buffer held by [[slot_form_encode_exact]].
+priv const SLOT_FORM_SCRATCH_MAX: u64 = 262144u64
+
+/// Upper-bound estimate of `slot_form_encode(sf)`'s packed byte length.
+/// `bind.Pack` for `buf<T>` may still reserve extra transient headroom on compact element types;
+/// [[slot_form_encode_exact]] absorbs that in a reusable scratch buffer instead of copying `Pack`'s
+/// reservation heuristic here.
+priv fn slot_form_encode_cap(sf: SlotForm) -> u64 {
+    // Header (5) + `stem` and `iface_stem` (<= 40 each) + 6 vector lengths (<= 10 each).
+    let cap: u64 = 145u64 + sf.canon.len() + sf.uses.len() * 8u64 + sf.slots.len() * 3u64
+    for io in sf.init_orders {
+        cap += bind.varint_len(io.expr) + bind.varint_len(io.positions.len())
+        for p in io.positions { cap += bind.varint_len(p) }
+    }
+    for o in sf.open {
+        cap += match o {
+            blood.Open.DotCall { member, .. } => 6u64 + bind.varint_len(member.len) + member.len
+            blood.Open.Interpolator { tag, .. } => 6u64 + bind.varint_len(tag.len) + tag.len
+            blood.Open.ClosureOpen { open_params, .. } => 7u64 + bind.varint_len(open_params.len()) + open_params.len() * 5u64
+            blood.Open.LoopInitType { .. } => 11u64
+            blood.Open.LetType { .. }
+            | blood.Open.TypeArgs { .. }
+            | blood.Open.ForType { .. }
+            | blood.Open.ResultType { .. }
+            | blood.Open.ImplicitVariant { .. }
+            | blood.Open.PatternRest { .. }
+            | blood.Open.PatternOwner { .. } => 6u64
+        }
+    }
+    for d in sf.dots {
+        // member + owner tag (1) + max DotBuiltin.Simd (1 + 1 + 5) + target_slot u16 (<= 3).
+        cap += bind.varint_len(d.member.len) + d.member.len + 11u64
+    }
+    cap
+}
+
+/// Append `sf` encoded as `[u32le SLOT_FORM_MAGIC][u8 SLOT_FORM_VERSION][pack(sf)]` to `out`
+/// without clearing `out` first.
+/// Contract: deterministic byte-for-byte; matches [[slot_form_encode]] and round-trips through
+/// [[slot_form_decode]].
+pub fn slot_form_encode_into(sf: SlotForm, mut out: Vec<u8>) {
+    blood.codec.put_le(mut out, SLOT_FORM_MAGIC.to_u64(), 4)
+    out.push(SLOT_FORM_VERSION)
+    bind.Pack.pack(sf, mut out.items)
+}
+
+/// Encode `sf` into `scratch` (letting `scratch` absorb `bind.Pack` growth) and return a `Vec<u8>`
+/// sized to `scratch.len()` (up to the allocator's size class), so retained M2 payloads do not keep
+/// transient reservation slack.
+priv fn slot_form_encode_exact(sf: SlotForm, mut scratch: Vec<u8>) -> Vec<u8> {
+    scratch.clear()
+    slot_form_encode_into(sf, mut scratch)
+    let out = std.bytes.Bytes.with_capacity(scratch.len())
+    out.push_bytes(scratch.view_of())
+    scratch.clear()
+    if scratch.cap() > SLOT_FORM_SCRATCH_MAX { scratch = [] }
+    out.into_vec()
+}
+
+/// Encode `sf` into `[u32le SLOT_FORM_MAGIC][u8 SLOT_FORM_VERSION][pack(sf)]`.
+/// Contract: deterministic byte-for-byte; round-trips through `slot_form_decode`.
+pub fn slot_form_encode(sf: SlotForm) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(slot_form_encode_cap(sf))
+    slot_form_encode_into(sf, mut out)
+    out
+}
+
+/// Decode and validate a `Kind.SlotForm` payload produced by `slot_form_encode`.
+/// Contract: fails `Corrupt` if `bytes.len() < 5`, magic/version mismatch, malformed/trailing
+/// pack bytes, or any `u.slot.to_u64() >= sf.slots.len()`.
+pub fn slot_form_decode(bytes: Vec<u8>) -> SlotForm fails { blood.drive_core.Corrupt } { slot_form_decode_view(bytes.view_of())? }
+
+/// `slot_form_decode` over borrowed bytes, so a worker decodes a form straight out of a shared slab.
+pub fn slot_form_decode_view(bytes: [u8]) -> SlotForm fails { blood.drive_core.Corrupt } {
+    if bytes.len < 5 { fail blood.drive_core.Corrupt { what: "slot form header", at: 0 } }
+    let magic: u32 = bytes[0].to_u32() | (bytes[1].to_u32() << 8) | (bytes[2].to_u32() << 16) | (bytes[3].to_u32() << 24)
+    if magic != SLOT_FORM_MAGIC { fail blood.drive_core.Corrupt { what: "slot form magic", at: 0 } }
+    if bytes[4] != SLOT_FORM_VERSION { fail blood.drive_core.Corrupt { what: "slot form version", at: 4 } }
+    let sf_res: Result<SlotForm, u64> = {
+        let input: [u8] = bytes[5..bytes.len]
+        try {
+            let r = bind.reader(input)?; let value: SlotForm = bind.Pack.unpack(input, mut r)?
+            bind.finished(input, r)?; Result<SlotForm, u64>.Ok(value)
+        } catch {
+            std.Malformed { at } => Result<SlotForm, u64>.Err(at),
+            bind.TooLarge { .. } => Result<SlotForm, u64>.Err(0),
+        }
+    }
+    let sf = match sf_res { Result.Ok(value) => value, Result.Err(error) => fail blood.drive_core.Corrupt { what: "record payload", at: error } }
+    for u in sf.uses {
+        if u.slot.to_u64() >= sf.slots.len() { fail blood.drive_core.Corrupt { what: "slot form use slot", at: u.at.to_u64() } }
+    }
+    for sd in sf.dots {
+        if sd.target_slot.to_u64() >= sf.slots.len() { fail blood.drive_core.Corrupt { what: "slot form dot target", at: sd.target_slot.to_u64() } }
+        if sd.owner is StoredDotOwner.Nominal { slot } && slot.to_u64() >= sf.slots.len() {
+            fail blood.drive_core.Corrupt { what: "slot form dot owner", at: slot.to_u64() }
+        }
+    }
+    sf
+}
+
+/// Validate `u` (index `idx`) against `canon` and `n` slots, returning its compact offset and slot.
+@inline
+priv fn slot_form_use_at(canon: [u8], u: Use, idx: u64, cursor: u64, n: u64) -> (u64, u64) fails { blood.drive_core.Corrupt } {
+    if u.at.to_u64() < idx * 30 { fail blood.drive_core.Corrupt { what: "slot form use offset", at: u.at.to_u64() } }
+    let at = u.at.to_u64() - idx * 30
+    let k = u.slot.to_u64()
+    if at < cursor || at + 2 > canon.len || k >= n { fail blood.drive_core.Corrupt { what: "slot form use", at } }
+    let raw = canon[at].to_u64() | (canon[at + 1].to_u64() << 8)
+    if raw != k { fail blood.drive_core.Corrupt { what: "slot form use", at } }
+    (at, k)
+}
+
+/// Validate that every entry in `sf.uses` is strictly ascending and non-overlapping, maps to a
+/// compact byte offset at or after the compact byte offset `start`, stays in bounds of `sf.canon`,
+/// and has a slot index below `sf.slots.len()` matching its inline `u16le` bytes. Succeeds when
+/// `sf.uses` is empty; fails `Corrupt` on the first invalid entry.
+pub fn slot_form_check_uses(sf: SlotForm, start: u64) fails { blood.drive_core.Corrupt } {
+    let canon: [u8] = sf.canon.view_of()
+    let n = sf.slots.len()
+    let cursor = start
+    let idx: u64 = 0
+    for u in sf.uses {
+        let (at, _) = slot_form_use_at(canon, u, idx, cursor, n)?
+        cursor = at + 2
+        idx = idx + 1
+    }
+}
+
+/// `sf` resolved against `handles` (slot `i`'s 32-byte handle at `32 * i` in wire order) in one
+/// O(|canon|) pass with zero store I/O: the patched definition bytes, each 2-byte `u16le` use widened
+/// to its handle, and the `blood.Def` they decode to with every codec slot's target and flags and
+/// `sf.init_orders` restored. Fails `Corrupt` on a handle count other than `sf.slots.len()`, a bad
+/// or mismatched `Use` (including its inline `u16le` slot index), or a decoded use/slot table or
+/// slot-use flag mismatch. Codec slots require distinct handles (duplicate handles across distinct
+/// codec slots fail as `Corrupt`).
+pub fn slot_form_resolve(sf: SlotForm, handles: [u8]) -> (Vec<u8>, blood.Def) fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let n = sf.slots.len()
+    if handles.len != n * 32 { fail blood.drive_core.Corrupt { what: "slot form target count", at: handles.len / 32 } }
+    let canon: [u8] = sf.canon.view_of()
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(sf.canon.len() + sf.uses.len() * 30)
+    let cursor: u64 = 0; let idx: u64 = 0
+    for u in sf.uses {
+        let (at, k) = slot_form_use_at(canon, u, idx, cursor, n)?
+        if at > cursor { bytes.push_bytes(canon[cursor..at]) }
+        bytes.push_bytes(handles[k * 32..k * 32 + 32])
+        cursor = at + 2; idx = idx + 1
+    }
+    if sf.canon.len() > cursor { bytes.push_bytes(canon[cursor..sf.canon.len()]) }
+    let d = slot_form_decode_def(sf, bytes.view_of(), handles)?
+    (bytes, d)
+}
+
+@inline
+priv fn check_slot_use_bits(want: blood.SlotUse, got: blood.SlotUse, at: u64) fails { blood.drive_core.Corrupt } {
+    let use_bits = want.pack_bits()
+    if use_bits == 0 || use_bits != got.pack_bits() {
+        fail blood.drive_core.Corrupt { what: "slot form slot use", at }
+    }
+}
+
+fn slot_form_decode_def(sf: SlotForm, patched: [u8], handles: [u8]) -> blood.Def fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let n = sf.slots.len()
+    let blood.codec.Decoded { def: d, uses, .. } = try {
+        blood.codec.decode_order_with_uses(patched, blood.codec.OrderCheck.RelaxPatched)?
+    } catch {
+        std.Malformed { at } => fail blood.drive_core.Corrupt { what: "slot form definition", at }
+        blood.codec.Unsupported { .. } => fail blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.Malformed }, site: blood.Site.Whole }
+    }
+    if uses.len() != sf.uses.len() { fail blood.drive_core.Corrupt { what: "slot form uses", at: uses.len() } }
+    for i in 0..uses.len() {
+        if uses[i].at != sf.uses[i].at.to_u64() || uses[i].slot != sf.uses[i].slot {
+            fail blood.drive_core.Corrupt { what: "slot form use", at: uses[i].at }
+        }
+    }
+    let n_def = d.slots.len()
+    if n_def > n { fail blood.drive_core.Corrupt { what: "slot form codec slots", at: n_def } }
+    let slots: Vec<blood.Slot> = Vec.with_capacity<blood.Slot>(n_def)
+    for i in 0..n_def {
+        let h = try { blood.codec.slice_hash_at_checked(handles, i * 32)? } catch { std.Malformed { at } => fail blood.drive_core.Corrupt { what: "slot form handle", at } }
+        if d.slots[i].target != h { fail blood.drive_core.Corrupt { what: "slot form slot target", at: i } }
+        check_slot_use_bits(sf.slots[i], d.slots[i].use_of(), i)?
+        slots.push(blood.Slot.of_use(h, sf.slots[i]))
+    }
+    // Slots past `n_def` are trailing dot-only or companion slots (`SlotUse.none()`).
+    for i in n_def..n {
+        if sf.slots[i].pack_bits() != 0 { fail blood.drive_core.Corrupt { what: "slot form codec slots", at: i } }
+    }
+    d.slots = slots
+    d.init_orders = [blood.InitOrder { expr: o.expr, positions: o.positions.clone() } for o in sf.init_orders]
+    d
+}
+
+priv const SLOT_DUP_LINEAR_MAX: u64 = 12
+
+priv fn targets_have_dup_handle(targets: Vec<Target>, count: u64) -> bool {
+    if count <= 1 { return false }
+    if count <= SLOT_DUP_LINEAR_MAX {
+        for i in 1..count {
+            let hi = slot_target_handle(targets[i])
+            for j in 0..i {
+                if slot_target_handle(targets[j]) == hi { return true }
+            }
+        }
+        return false
+    }
+    let seen: Set<blood.Hash> = Set.with_capacity<blood.Hash>(count)
+    for i in 0..count {
+        if !seen.insert(slot_target_handle(targets[i])) { return true }
+    }
+    false
+}
+
+priv fn hydrate_slot_def_expanded(sf: SlotForm, targets: Vec<Target>) -> blood.Def fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let handles: Vec<u8> = Vec.with_capacity<u8>(targets.len() * 32)
+    for t in targets { blood.codec.put_hash(mut handles, slot_target_handle(t)) }
+    let (_, d) = slot_form_resolve(sf, handles.view_of())?
+    d
+}
+
+/// O(|canon|) `blood.Def` hydration from `(sf, targets)`, zero store I/O.
+/// Validates every `sf.uses` site and its inline `u16le` slot index first, then decodes `sf.canon`
+/// directly (deriving `stem` and `iface_stem` from `sf.canon` rather than trusting the stored
+/// fields) when referenced external target handles are distinct and
+/// `sf.uses` follows canonical first-encounter numbering; falls back to `slot_form_resolve`
+/// otherwise and whenever projected decoding fails so duplicate handles, non-canonical slot
+/// numbering, and malformed or unsupported inputs report identical diagnostics. Verifies decoded
+/// codec slot targets, observed `SlotUse` flags, and trailing `SlotUse.none()` entries identically
+/// to `slot_form_decode_def`.
+pub fn hydrate_slot_def(sf: SlotForm, targets: Vec<Target>) -> blood.Def fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let n = sf.slots.len()
+    if targets.len() != n { fail blood.drive_core.Corrupt { what: "slot form target count", at: targets.len() } }
+    let canon: [u8] = sf.canon.view_of()
+    let sites: Vec<blood.codec.SlotSite> = Vec.with_capacity<blood.codec.SlotSite>(sf.uses.len())
+    let cursor: u64 = 0
+    let idx: u64 = 0
+    let n_ext: u64 = 0
+    let need_expand = false
+    for u in sf.uses {
+        let (at, k) = slot_form_use_at(canon, u, idx, cursor, n)?
+        if !need_expand {
+            if k > n_ext {
+                need_expand = true
+            } else {
+                if k == n_ext { n_ext = n_ext + 1 }
+                sites.push(blood.codec.SlotSite { at, slot: u.slot })
+            }
+        }
+        cursor = at + 2
+        idx = idx + 1
+    }
+    if need_expand || targets_have_dup_handle(targets, n_ext) {
+        return hydrate_slot_def_expanded(sf, targets)?
+    }
+    let is_member = canon.len > 0 && canon[0] == blood.codec.MEMBER_PREFIX
+    let cap = if is_member {
+        let n_codec = n
+        while n_codec > n_ext && sf.slots[n_codec - 1].pack_bits() == 0u8 { n_codec = n_codec - 1 }
+        n_codec
+    } else { n_ext }
+    let slots: Vec<blood.Slot> = Vec.with_capacity<blood.Slot>(cap)
+    for i in 0..n_ext {
+        slots.push(blood.Slot.of_use(slot_target_handle(targets[i]), blood.SlotUse.none()))
+    }
+    let d = try { blood.codec.decode_projected(canon, move slots, move sites)? } catch {
+        std.Malformed { .. } => return hydrate_slot_def_expanded(sf, targets)?
+        blood.codec.Unsupported { .. } => return hydrate_slot_def_expanded(sf, targets)?
+    }
+    let n_def = d.slots.len()
+    if n_def > n { fail blood.drive_core.Corrupt { what: "slot form codec slots", at: n_def } }
+    for i in 0..n_def {
+        if i >= n_ext && d.slots[i].target != slot_target_handle(targets[i]) {
+            fail blood.drive_core.Corrupt { what: "slot form slot target", at: i }
+        }
+        check_slot_use_bits(sf.slots[i], d.slots[i].use_of(), i)?
+    }
+    // Slots past `n_def` are trailing dot-only or companion slots (`SlotUse.none()`).
+    for i in n_def..n {
+        if sf.slots[i].pack_bits() != 0 { fail blood.drive_core.Corrupt { what: "slot form codec slots", at: i } }
+    }
+    d.init_orders = [blood.InitOrder { expr: o.expr, positions: o.positions.clone() } for o in sf.init_orders]
+    d
+}
+
+fn hydrate_slot_dots(stored: Vec<StoredDot>, targets: Vec<Target>) -> Vec<blood.DotCandidate> fails { blood.drive_core.Corrupt } {
+    let dots: Vec<blood.DotCandidate> = Vec.with_capacity<blood.DotCandidate>(stored.len())
+    for sd in stored {
+        let owner: blood.DotOwner = match sd.owner {
+            StoredDotOwner.Nominal { slot } => {
+                if slot.to_u64() >= targets.len() { fail blood.drive_core.Corrupt { what: "slot form dot owner", at: slot.to_u64() } }
+                blood.DotOwner.Nominal { hash: slot_target_handle(targets[slot.to_u64()]) }
+            }
+            StoredDotOwner.Builtin { head } => blood.DotOwner.Builtin { head }
+        }
+        if sd.target_slot.to_u64() >= targets.len() { fail blood.drive_core.Corrupt { what: "slot form dot target", at: sd.target_slot.to_u64() } }
+        dots.push(blood.DotCandidate {
+            member: sd.member.clone(),
+            owner,
+            target: slot_target_handle(targets[sd.target_slot.to_u64()]),
+        })
+    }
+    dots
+}
+
+/// Hydrate a full `blood.Draft` (`def`, `open`, and `dots`) from `(sf, targets)` in O(|canon| + |dots|).
+pub fn hydrate_slot_draft(move sf: SlotForm, targets: Vec<Target>) -> blood.Draft fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let def = hydrate_slot_def(sf, targets)?
+    let dots = hydrate_slot_dots(sf.dots, targets)?
+    blood.Draft { def, open: sf.open, dots }
+}
+
+/// Hydrate a full `blood.Draft` while borrowing `sf`, leaving `sf` intact and cloning only
+/// `sf.open` and dot member names instead of the whole `SlotForm`.
+pub fn hydrate_slot_draft_borrowed(sf: SlotForm, targets: Vec<Target>) -> blood.Draft fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let def = hydrate_slot_def(sf, targets)?
+    let dots = hydrate_slot_dots(sf.dots, targets)?
+    blood.Draft { def, open: sf.open.clone(), dots }
+}

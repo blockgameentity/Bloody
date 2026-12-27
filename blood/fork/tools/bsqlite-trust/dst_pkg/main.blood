@@ -1,0 +1,521 @@
+namespace bsqlite_dst;
+
+// CLI entry point for the standalone bsqlite deterministic simulation runner.
+
+@derive(std.Eq, Copy, cli.Value)
+priv enum Suite { All, Dst2, Dst3 }
+
+@derive(std.Eq, Copy)
+priv enum RunMode { Primary, ReplaySilent }
+
+@derive(Copy)
+priv struct StrictU64 {
+    priv value: u64,
+}
+
+impl cli.Value for StrictU64 {
+    fn kind() -> cli.Kind { cli.Kind.One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        if texts.len() == 0u64 { fail cli.ValueError { text: "", expected: "a non-negative integer" } }
+        let out: u64 = 0u64
+        for t in texts {
+            match parse_u64(t) {
+                .Some(n) => { out = n }
+                .None => fail cli.ValueError { text: t.clone(), expected: "a non-negative integer" }
+            }
+        }
+        StrictU64 { value: out }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+@derive(cli.Command)
+priv struct DstArgs {
+    @cli.Command(default: "all", last_wins: true, value_name: "SUITE", help: "Simulation suite to run (dst2|dst3|all)")
+    priv suite: Suite,
+    @cli.Command(default: "100", last_wins: true, value_name: "N", help: "Number of simulation epochs")
+    priv epochs: StrictU64,
+    @cli.Command(default: "80", last_wins: true, value_name: "N", help: "Steps per epoch")
+    priv steps: StrictU64,
+    @cli.Command(default: "1", last_wins: true, value_name: "U64", help: "Base RNG seed")
+    priv seed: StrictU64,
+    @cli.Command(default: "", last_wins: true, value_name: "DIR", help: "Directory to dump sampled crashed databases")
+    priv dump_dir: str,
+    @cli.Command(default: "25", last_wins: true, value_name: "N", help: "Dump a crashed database every N epochs")
+    priv dump_every: StrictU64,
+    @cli.Command(default: "1", last_wins: true, value_name: "N", help: "Stop after N failures")
+    priv max_failures: StrictU64,
+    @cli.Command(last_wins: true, value_name: "N", help: "Run only the given zero-based epoch")
+    priv only_epoch: Option<StrictU64>,
+    @cli.Command(help: "Run the drop-sync durability self-test")
+    priv selftest_drop_sync: bool,
+    @cli.Command(help: "Re-run silently and verify deterministic digest equality")
+    priv replay_check: bool,
+}
+
+priv struct CliOpts {
+    priv suite: Suite,
+    priv epochs: u64,
+    priv steps: u64,
+    priv seed: u64,
+    priv dump_dir: str,
+    priv dump_every: u64,
+    priv max_failures: u64,
+    priv only_epoch: Option<u64>,
+    priv selftest_drop_sync: bool,
+    priv replay_check: bool,
+}
+
+priv fn usage_text() -> str {
+    "usage: bsqlite_dst [--suite dst2|dst3|all] [--epochs N] [--steps N] [--seed U64] [--dump-dir DIR] [--dump-every N] [--max-failures N] [--only-epoch N] [--selftest-drop-sync] [--replay-check]"
+}
+
+priv fn format_cli_error(err: cli.ParseError, fallback: str) -> str {
+    match err {
+        cli.ParseError.UnknownFlag { flag, .. } => "unknown option '${flag}'",
+        cli.ParseError.UnexpectedArgument { token, .. } => "unknown option '${token}'",
+        cli.ParseError.UnexpectedValue { flag, value, .. } => "unknown option '${flag}=${value}'",
+        cli.ParseError.MissingValue { flag, .. } => "${flag} requires a value",
+        cli.ParseError.InvalidValue { flag, raw, .. } => {
+            if flag == "--suite" {
+                "invalid --suite '${raw}' (expected dst2|dst3|all)"
+            } else {
+                "invalid ${flag} '${raw}'"
+            }
+        },
+        _ => fallback.trim_end(),
+    }
+}
+
+priv fn parse_cli(args: Vec<str>) -> Result<Option<CliOpts>, str> {
+    let spec: cli.Spec = cli.with_error_style(
+        cli.describe<DstArgs>("bsqlite_dst"),
+        cli.ErrorStyle.Compact { prefix: "" },
+    )
+    let raw: DstArgs = try {
+        cli.parse_spec<DstArgs>(move spec, args.view_of())?
+    } catch {
+        cli.Usage { kind, message, .. } => match kind {
+            cli.UsageKind.Help { .. } => return .Ok(.None),
+            cli.UsageKind.Completion { .. } => return .Err("unknown option '--completions'"),
+            cli.UsageKind.Version => return .Err("unknown option '--version'"),
+            cli.UsageKind.Error { err } => return .Err(format_cli_error(err, message)),
+        },
+    }
+    let only_epoch: Option<u64> = match raw.only_epoch {
+        .Some(n) => .Some(n.value)
+        .None => .None
+    }
+    if raw.epochs.value == 0u64 { return .Err("--epochs must be at least 1") }
+    if raw.steps.value == 0u64 { return .Err("--steps must be at least 1") }
+    if raw.max_failures.value == 0u64 { return .Err("--max-failures must be at least 1") }
+    if only_epoch is .Some(n) && n >= raw.epochs.value {
+        return .Err("--only-epoch ${n} is out of range for --epochs ${raw.epochs.value}")
+    }
+    .Ok(.Some(CliOpts {
+        suite: raw.suite,
+        epochs: raw.epochs.value,
+        steps: raw.steps.value,
+        seed: raw.seed.value,
+        dump_dir: raw.dump_dir,
+        dump_every: raw.dump_every.value,
+        max_failures: raw.max_failures.value,
+        only_epoch,
+        selftest_drop_sync: raw.selftest_drop_sync,
+        replay_check: raw.replay_check,
+    }))
+}
+
+@derive(std.Eq, Copy)
+priv enum WriteOutStatus { Ok, BrokenPipe, Failed }
+
+priv fn write_out_checked(bytes: [u8]) -> WriteOutStatus needs { std.sys.Stdio } {
+    if bytes.len == 0u64 { return .Ok }
+    try {
+        std.sys.Stdio.write_out(bytes)?
+        .Ok
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.BrokenPipe {
+                .BrokenPipe
+            } else {
+                std.sys.Stdio.eprintln("bsqlite_dst: stdout write failed: ${kind.message()}")
+                .Failed
+            }
+        }
+    }
+}
+
+priv layer ReachStatusStdio(status: std.sync.Shared<std.sync.Mutex<WriteOutStatus>>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        try {
+            std.sys.Stdio.write_out(bytes)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                let next: WriteOutStatus = if kind is std.sys.IoKind.BrokenPipe { .BrokenPipe } else { .Failed }
+                std.sync.Shared.with_mutex<WriteOutStatus, ()>(status, |mut s: WriteOutStatus| { s = next })
+                fail std.sys.IoError { kind, path }
+            }
+        }
+    }
+    ..
+}
+
+priv fn print_reach_checked(label: str, report: str) -> WriteOutStatus needs { std.sys.Stdio } {
+    let status: std.sync.Shared<std.sync.Mutex<WriteOutStatus>> = std.sync.Shared.new_mutex<WriteOutStatus>(.Ok)
+    provide { ReachStatusStdio(status) } {
+        print_reach(label, report)
+    }
+    let out: WriteOutStatus = std.sync.Shared.with_mutex<WriteOutStatus, WriteOutStatus>(status, |mut s: WriteOutStatus| -> WriteOutStatus { s })
+    std.sync.Shared.release_mutex<WriteOutStatus>(move status)
+    out
+}
+
+priv fn print_reach(label: str, report: str) needs { std.sys.Stdio } {
+    let header: str = "${label}:\n"
+    match write_out_checked(header) {
+        .Ok => { let _ = write_out_checked(report) }
+        _ => ()
+    }
+}
+
+priv fn run_once(o: CliOpts, mode: RunMode) -> (u8, u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let write_files = mode == .Primary
+    let quiet = mode == .ReplaySilent
+    let stdout_closed: bool = false
+    let want_dumps = write_files && o.dump_dir.len > 0u64 && o.dump_every > 0u64
+    let overall_digest: u64 = mix_digest(0x2545f4914f6cdd1du64, o.seed)
+    let exit_code: u8 = 0u8
+    let total_dumps: u64 = 0u64
+
+    if o.selftest_drop_sync {
+        let t0 = std.perf.now_ns()
+        let st_epochs = if o.epochs < 30u64 { 30u64 } else { o.epochs }
+        let st_steps = if o.steps < 20u64 { 20u64 } else { o.steps }
+        let cfg = Dst2Cfg {
+            epochs: st_epochs,
+            steps: st_steps,
+            seed: o.seed,
+            dump_every: 0u64,
+            want_dumps: false,
+            drop_sync: true,
+            check_reach: false,
+            max_failures: 1u64,
+        }
+        let s = run_dst2(cfg)
+        let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        overall_digest = mix_digest(overall_digest, s.digest)
+        let real_dur = s.failed && (s.fail_kind == "durability" || s.fail_kind == "integrity")
+        if real_dur {
+            if !quiet {
+                println_out("selftest-drop-sync: ok caught=${s.fail_kind} epoch=${s.fail_epoch} seed=${s.fail_seed} min_steps=${s.fail_min_steps} shrink=${s.shrink_before}->${s.shrink_after} (${s.shrink_replays} replays) digest=${hex_u64(overall_digest)} elapsed_ms=${ms}")
+                println_out("  detail: ${s.fail_detail}")
+            }
+            return (0u8, overall_digest)
+        } else {
+            if !quiet {
+                std.sys.Stdio.eprintln("selftest-drop-sync: FAIL expected durability/integrity violation across ${s.epochs} epochs (got kind=${s.fail_kind}: ${s.fail_detail})")
+            }
+            return (1u8, overall_digest)
+        }
+    }
+
+    if o.suite is .All | .Dst2 {
+        let t0 = std.perf.now_ns()
+        let cfg = Dst2Cfg {
+            epochs: o.epochs,
+            steps: o.steps,
+            seed: o.seed,
+            dump_every: o.dump_every,
+            want_dumps,
+            drop_sync: false,
+            check_reach: true,
+            max_failures: o.max_failures,
+            only_epoch: o.only_epoch,
+        }
+        let s = run_dst2(cfg)
+        let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        overall_digest = mix_digest(overall_digest, s.digest)
+        if write_files && o.dump_dir.len > 0u64 && s.dumps.len() > 0u64 {
+            match write_dumps(o.dump_dir, s.dumps) {
+                .Ok(n) => { total_dumps = total_dumps + n }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("bsqlite_dst: dump write failed: ${msg}")
+                    return (1u8, overall_digest)
+                }
+            }
+        }
+        if s.failed {
+            exit_code = 1u8
+            if !quiet {
+                std.sys.Stdio.eprintln("dst2: FAIL count=${s.fail_count} kind=${s.fail_kind} epoch=${s.fail_epoch} seed=${s.fail_seed} epochs=${s.epochs} steps=${s.steps} crashes=${s.crashes} faults=${s.faults} dumps=${total_dumps} reach_hits=${s.reach_passed}/${s.reach_total} digest=${hex_u64(s.digest)} elapsed_ms=${ms}")
+                std.sys.Stdio.eprintln("  detail: ${s.fail_detail}")
+                if s.fail_token.len > 0u64 {
+                    std.sys.Stdio.eprintln("  token: ${s.fail_token}")
+                    std.sys.Stdio.eprintln("  shrink: draws ${s.shrink_before} -> ${s.shrink_after} (${s.shrink_replays} replays), min_steps=${s.fail_min_steps}")
+                }
+                for line in s.fail_min_log {
+                    std.sys.Stdio.eprintln("  op ${line}")
+                }
+                if s.fail_notes.len() > 1u64 {
+                    std.sys.Stdio.eprintln("  all_failures (${s.fail_notes.len()}):")
+                    for note in s.fail_notes {
+                        std.sys.Stdio.eprintln("    ${note}")
+                    }
+                }
+                match print_reach_checked("dst2_reach", s.reach_report) {
+                    .Ok => ()
+                    .BrokenPipe => { stdout_closed = true }
+                    .Failed => return (1u8, overall_digest)
+                }
+            }
+        } else if !quiet {
+            println_out("dst2: ok epochs=${s.epochs} steps=${s.steps} crashes=${s.crashes} faults=${s.faults} dumps=${total_dumps} reach_hits=${s.reach_passed}/${s.reach_total} digest=${hex_u64(s.digest)} elapsed_ms=${ms}")
+            match print_reach_checked("dst2_reach", s.reach_report) {
+                .Ok => ()
+                .BrokenPipe => { stdout_closed = true }
+                .Failed => return (1u8, overall_digest)
+            }
+        }
+    }
+
+    if (o.suite is .All | .Dst3) && (exit_code == 0u8 || o.max_failures > 1u64) {
+        let t0 = std.perf.now_ns()
+        let cfg = Dst3Cfg {
+            epochs: o.epochs,
+            steps: o.steps,
+            seed: o.seed,
+            dump_every: o.dump_every,
+            want_dumps,
+            check_reach: o.only_epoch.is_none(),
+            max_failures: o.max_failures,
+            only_epoch: o.only_epoch,
+        }
+        let s = run_dst3(cfg)
+        let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        overall_digest = mix_digest(overall_digest, s.digest)
+        let d3_dumps: u64 = 0u64
+        if write_files && o.dump_dir.len > 0u64 && s.dumps.len() > 0u64 {
+            match write_dumps(o.dump_dir, s.dumps) {
+                .Ok(n) => { d3_dumps = n; total_dumps = total_dumps + n }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("bsqlite_dst: dump write failed: ${msg}")
+                    return (1u8, overall_digest)
+                }
+            }
+        }
+        if s.failed {
+            exit_code = 1u8
+            if !quiet {
+                std.sys.Stdio.eprintln("dst3: FAIL count=${s.fail_count} epoch=${s.fail_epoch} seed=${s.fail_seed} epochs=${s.epochs} steps=${s.steps} calls=${s.calls} crashes=${s.crashes} unknowns=${s.unknowns} dumps=${d3_dumps} reach_hits=${s.reach_passed}/${s.reach_total} digest=${hex_u64(s.digest)} elapsed_ms=${ms}")
+                std.sys.Stdio.eprintln(s.fail_detail)
+                if s.fail_notes.len() > 1u64 {
+                    std.sys.Stdio.eprintln("  all_failures (${s.fail_notes.len()}):")
+                    for note in s.fail_notes {
+                        std.sys.Stdio.eprintln("    ${note}")
+                    }
+                }
+                if !stdout_closed {
+                    match print_reach_checked("dst3_reach", s.reach_report) {
+                        .Ok => ()
+                        .BrokenPipe => { stdout_closed = true }
+                        .Failed => return (1u8, overall_digest)
+                    }
+                }
+            }
+        } else if !quiet && !stdout_closed {
+            println_out("dst3: ok epochs=${s.epochs} steps=${s.steps} calls=${s.calls} crashes=${s.crashes} unknowns=${s.unknowns} dumps=${d3_dumps} reach_hits=${s.reach_passed}/${s.reach_total} digest=${hex_u64(s.digest)} elapsed_ms=${ms}")
+            match print_reach_checked("dst3_reach", s.reach_report) {
+                .Ok => ()
+                .BrokenPipe => { stdout_closed = true }
+                .Failed => return (1u8, overall_digest)
+            }
+        }
+    }
+
+    if exit_code == 0u8 && !quiet && !stdout_closed {
+        println_out("digest=${hex_u64(overall_digest)}")
+    }
+    (exit_code, overall_digest)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        let o = match parse_cli(args) {
+            .Ok(.Some(v)) => v
+            .Ok(.None) => {
+                println_out(usage_text())
+                return 0u8
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bsqlite_dst: ${msg}")
+                std.sys.Stdio.eprintln(usage_text())
+                return 2u8
+            }
+        }
+        let (rc, d1) = run_once(o, .Primary)
+        if rc != 0u8 { return rc }
+        if o.replay_check {
+            let (rc2, d2) = run_once(o, .ReplaySilent)
+            if rc2 != 0u8 || d1 != d2 {
+                std.sys.Stdio.eprintln("bsqlite_dst: replay mismatch rc2=${rc2} digest1=${hex_u64(d1)} digest2=${hex_u64(d2)}")
+                return 1u8
+            }
+            println_out("replay_check: ok digest=${hex_u64(d2)}")
+        }
+        0u8
+    }
+}
+
+test "parse_cli validates --only-epoch against --epochs after parsing all args" {
+    assert parse_cli(["--only-epoch", "99"]) is .Ok(.Some(_))
+    assert parse_cli(["--only-epoch", "100"]).is_err()
+    assert parse_cli(["--only-epoch", "150", "--epochs", "200"]) is .Ok(.Some(_))
+    assert parse_cli(["--only-epoch", "150", "--epochs", "100"]).is_err()
+    assert parse_cli(["--epochs", "0", "--only-epoch", "0"]).is_err()
+    assert parse_cli(["--epochs", "0"]).is_err()
+    assert parse_cli(["--steps", "0"]).is_err()
+    assert parse_cli(["--max-failures", "0"]) is .Err("--max-failures must be at least 1")
+    assert parse_cli(["--epochs", "0", "--epochs", "2", "--steps", "0", "--steps", "1", "--max-failures", "0", "--max-failures", "2"]) is .Ok(.Some(_))
+    match parse_cli(["--steps", "18446744073709551615"]) {
+        .Ok(.Some(o)) => assert o.steps == std.u64.MAX,
+        _ => assert false,
+    }
+    assert parse_cli(["--only-epoch", "999", "--help"]) is .Ok(.None)
+}
+
+test "parse_cli parses flags, inline values, last-wins overrides, and usage errors" {
+    match parse_cli([]) {
+        .Ok(.Some(o)) => {
+            assert o.suite == .All && o.epochs == 100u64 && o.steps == 80u64 && o.seed == 1u64
+            assert o.dump_dir == "" && o.dump_every == 25u64 && o.max_failures == 1u64
+            assert o.only_epoch is .None && !o.selftest_drop_sync && !o.replay_check
+        }
+        _ => assert false
+    }
+    match parse_cli(["--suite=dst2", "--epochs", "10", "--epochs=20", "--steps=5", "--seed", "7", "--dump-dir=", "--dump-every", "0", "--max-failures=3", "--selftest-drop-sync", "--replay-check"]) {
+        .Ok(.Some(o)) => {
+            assert o.suite == .Dst2 && o.epochs == 20u64 && o.steps == 5u64 && o.seed == 7u64
+            assert o.dump_dir == "" && o.dump_every == 0u64 && o.max_failures == 3u64
+            assert o.selftest_drop_sync && o.replay_check
+        }
+        _ => assert false
+    }
+    match parse_cli(["--suite", "dst3", "--epochs", "18446744073709551615"]) {
+        .Ok(.Some(o)) => assert o.suite == .Dst3 && o.epochs == std.u64.MAX
+        _ => assert false
+    }
+    assert parse_cli(["-h"]) is .Ok(.None)
+    assert parse_cli(["--suite", "bogus"]) is .Err("invalid --suite 'bogus' (expected dst2|dst3|all)")
+    assert parse_cli(["--epochs"]) is .Err("--epochs requires a value")
+    assert parse_cli(["--epochs", "abc"]) is .Err("invalid --epochs 'abc'")
+    assert parse_cli(["--epochs", "+1"]) is .Err("invalid --epochs '+1'")
+    assert parse_cli(["--seed=+42"]) is .Err("invalid --seed '+42'")
+    assert parse_cli(["--epochs", "+1", "--epochs", "2"]) is .Err("invalid --epochs '+1'")
+    assert parse_cli(["--epochs", "18446744073709551616"]) is .Err("invalid --epochs '18446744073709551616'")
+    assert parse_cli(["--bogus"]) is .Err("unknown option '--bogus'")
+    assert parse_cli(["--replay-check=1"]) is .Err("unknown option '--replay-check=1'")
+}
+
+priv struct MockStdioState {
+    priv calls: u64,
+    priv fail_at: Option<u64>,
+    priv fail_kind: std.sys.IoKind,
+    priv out: str,
+    priv err: str,
+}
+
+priv fn new_mock_stdio(fail_at: Option<u64>, fail_kind: std.sys.IoKind) -> std.sync.Shared<std.sync.Mutex<MockStdioState>> {
+    std.sync.Shared.new_mutex<MockStdioState>(MockStdioState { calls: 0u64, fail_at, fail_kind, out: "", err: "" })
+}
+
+priv fn take_mock_stdio_output(move state: std.sync.Shared<std.sync.Mutex<MockStdioState>>) -> (str, str) {
+    let out: (str, str) = std.sync.Shared.with_mutex<MockStdioState, (str, str)>(state, |mut s: MockStdioState| -> (str, str) {
+        (s.out.clone(), s.err.clone())
+    })
+    std.sync.Shared.release_mutex<MockStdioState>(move state)
+    out
+}
+
+priv layer MockReachStdio(state: std.sync.Shared<std.sync.Mutex<MockStdioState>>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let chunk: str = bytes_to_str_or(bytes, "")
+        let fail_err: Option<std.sys.IoKind> = std.sync.Shared.with_mutex<MockStdioState, Option<std.sys.IoKind>>(state, |mut s: MockStdioState| -> Option<std.sys.IoKind> {
+            let idx: u64 = s.calls
+            s.calls = idx + 1u64
+            if s.fail_at == .Some(idx) { return .Some(s.fail_kind) }
+            s.out.push(chunk)
+            .None
+        })
+        if fail_err is .Some(kind) { fail std.sys.io(kind, "<stdout>") }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn eprintln(s: str) {
+        let line: str = s.clone()
+        std.sync.Shared.with_mutex<MockStdioState, ()>(state, |mut st: MockStdioState| {
+            st.err.push(line)
+            st.err.push("\n")
+        })
+    }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "print_reach exits quietly only on BrokenPipe and surfaces other stdout IoErrors" {
+    let ok_st = new_mock_stdio(.None, std.sys.IoKind.BrokenPipe)
+    let ok_res: WriteOutStatus = provide { MockReachStdio(ok_st) } { print_reach_checked("dst2_reach", "hit 1/1\n") }
+    let ok_out: (str, str) = take_mock_stdio_output(move ok_st)
+    assert ok_res == .Ok && ok_out == ("dst2_reach:\nhit 1/1\n", "")
+
+    let bp0_st = new_mock_stdio(.Some(0u64), std.sys.IoKind.BrokenPipe)
+    let bp0_res: WriteOutStatus = provide { MockReachStdio(bp0_st) } { print_reach_checked("dst2_reach", "hit 1/1\n") }
+    let bp0_out: (str, str) = take_mock_stdio_output(move bp0_st)
+    assert bp0_res == .BrokenPipe && bp0_out == ("", "")
+
+    let bp1_st = new_mock_stdio(.Some(1u64), std.sys.IoKind.BrokenPipe)
+    let bp1_res: WriteOutStatus = provide { MockReachStdio(bp1_st) } { print_reach_checked("dst2_reach", "hit 1/1\n") }
+    let bp1_out: (str, str) = take_mock_stdio_output(move bp1_st)
+    assert bp1_res == .BrokenPipe && bp1_out == ("dst2_reach:\n", "")
+
+    let full0_st = new_mock_stdio(.Some(0u64), std.sys.IoKind.Other { code: std.os.ENOSPC })
+    let full0_res: WriteOutStatus = provide { MockReachStdio(full0_st) } { print_reach_checked("dst2_reach", "hit 1/1\n") }
+    let (full0_out, full0_err) = take_mock_stdio_output(move full0_st)
+    assert full0_res == .Failed && full0_out == "" && full0_err.contains("stdout write failed: No space left on device")
+
+    let full1_st = new_mock_stdio(.Some(1u64), std.sys.IoKind.Other { code: std.os.ENOSPC })
+    let full1_res: WriteOutStatus = provide { MockReachStdio(full1_st) } { print_reach_checked("dst2_reach", "hit 1/1\n") }
+    let (full1_out, full1_err) = take_mock_stdio_output(move full1_st)
+    assert full1_res == .Failed && full1_out == "dst2_reach:\n" && full1_err.contains("stdout write failed: No space left on device")
+
+    let direct_bp = new_mock_stdio(.Some(1u64), std.sys.IoKind.BrokenPipe)
+    provide { MockReachStdio(direct_bp) } { print_reach("dst3_reach", "body\n") }
+    assert take_mock_stdio_output(move direct_bp).1 == ""
+
+    let direct_full = new_mock_stdio(.Some(1u64), std.sys.IoKind.Other { code: std.os.ENOSPC })
+    provide { MockReachStdio(direct_full) } { print_reach("dst3_reach", "body\n") }
+    assert take_mock_stdio_output(move direct_full).1.contains("stdout write failed: No space left on device")
+
+    let empty_st = new_mock_stdio(.Some(1u64), std.sys.IoKind.Other { code: std.os.ENOSPC })
+    let empty_res: WriteOutStatus = provide { MockReachStdio(empty_st) } { print_reach_checked("dst2_reach", "") }
+    let empty_out: (str, str) = take_mock_stdio_output(move empty_st)
+    assert empty_res == .Ok && empty_out == ("dst2_reach:\n", "")
+}
+
+test "run_dst2_trial handles cfg.steps == u64.MAX without overflowing" {
+    let cfg = Dst2Cfg {
+        epochs: 1u64,
+        steps: std.u64.MAX,
+        seed: 1u64,
+        dump_every: 0u64,
+        want_dumps: false,
+        drop_sync: false,
+        check_reach: false,
+    }
+    let tape = fresh_epoch_tape(1u64, 1u64)
+    let rt = verify.ReachTracker.new()
+    init_reach(mut rt)
+    let tr = run_dst2_trial(mut tape, 0u64, cfg, mut rt, false, 0u64)
+    assert !tr.failed && tr.steps_run == 1u64
+}

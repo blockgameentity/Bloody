@@ -1,0 +1,828 @@
+/// Deterministic concurrency and boundary tests for `std/rt/blocking.blood`:
+/// - `blocking_done` / `blocking_done_at` when `ROOT_POOL_PAGE == 0`
+/// - `blocking_wake_waiters_at` u32 wraparound and zero-waiter skip
+/// - `blocking_abort_spawn_at` single wake on unlink/starvation and `BLK_SPAWN_FAIL_OFF` clear
+/// - `unwind_drain_blk` wake-once, `SeqCst` live decrement, and `BLK_SPAWN_FAIL_OFF` clear
+/// - `blocking_take_own_at` / `blocking_help_own` external-only wake before inline execution
+/// - `blocking_finish_spawn_at` unlocked fast path and conditional `BLK_SPAWN_FAIL_OFF` clear
+/// - `blocking_set_cap_at` / `blocking_reserve_at` admission, and `blocking_fork` producer progress
+namespace std.rt;
+
+priv fn rtb_zero_buf(bytes: u64) -> u64 {
+    let p: u64 = rt_alloc(bytes)
+    assert p != 0u64
+    for i in 0..(bytes >> 3u64) { rt_store_u64(p, i << 3u64, 0u64) }
+    p
+}
+
+priv fn rtb_make_node(next: u64, live: u64, gen: u64) -> u64 {
+    let n: u64 = rtb_zero_buf(BLK_NODE_ENV + JOB_INLINE)
+    rt_store_u64(n, BLK_NODE_NEXT, next)
+    rt_store_u64(n, BLK_NODE_LIVE, live)
+    rt_store_u64(n, BLK_NODE_GEN, gen)
+    n
+}
+
+priv fn rtb_done_wake(page: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(page + BLK_DONE_WAKE_OFF, std.sync.Ordering.SeqCst)
+}
+
+priv fn rtb_waiters(page: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(page + BLK_WAITERS_OFF, std.sync.Ordering.SeqCst)
+}
+
+priv fn rtb_lock_clean(page: u64) -> bool {
+    std.rt.atomic_load_at<u32>(page + BLK_LOCK_OFF, std.sync.Ordering.Acquire) == 0u32
+        && pool_ld(page + BLK_OWNER_OFF) == 0u64
+}
+
+priv fn rtb_exited_zero(status: i32) -> bool {
+    (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 0i32
+}
+
+priv fn rtb_child_fail(code: i32) {
+    provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+}
+
+test "blocking_done: decrements live without mapping pool page when ROOT_POOL_PAGE is zero" {
+    let live: u64 = rtb_zero_buf(8u64)
+    defer rt_free(live)
+    std.rt.atomic_store_at<u64>(live, (7u64 << 32u64) | 2u64, std.sync.Ordering.SeqCst)
+    blocking_done_at(0u64, live)
+    assert std.rt.atomic_load_at<u64>(live, std.sync.Ordering.SeqCst) == ((7u64 << 32u64) | 1u64)
+
+    if std.os.target_os() >= 2u8 { return }
+    std.rt.atomic_store_at<u64>(live, (5u64 << 32u64) | 2u64, std.sync.Ordering.SeqCst)
+    let status: i32 = provide { std.test.TrapChild } {
+        std.test.run_child(|| -> () {
+            if std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) != 0u64 {
+                std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
+                tls_set(TLS_POOL_SLOT_PAGE, 0u64)
+            }
+            blocking_done(live)
+            if std.rt.atomic_load_at<u64>(live, std.sync.Ordering.SeqCst) != ((5u64 << 32u64) | 1u64) {
+                rtb_child_fail(81i32)
+            }
+            if std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.SeqCst) != 0u64 {
+                rtb_child_fail(82i32)
+            }
+        })?
+    }
+    assert rtb_exited_zero(status)
+}
+
+test "blocking_wake_waiters_at: wraps u32::MAX without trapping and skips when no waiters" {
+    let page: u64 = rtb_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    std.rt.atomic_store_at<u32>(page + BLK_WAITERS_OFF, 0u32, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u32>(page + BLK_DONE_WAKE_OFF, 0xFFFF_FFFFu32, std.sync.Ordering.SeqCst)
+    blocking_wake_waiters_at(page)
+    assert rtb_done_wake(page) == 0xFFFF_FFFFu32
+
+    std.rt.atomic_store_at<u32>(page + BLK_WAITERS_OFF, 1u32, std.sync.Ordering.SeqCst)
+    blocking_wake_waiters_at(page)
+    assert rtb_done_wake(page) == 0u32
+
+    blocking_wake_waiters_at(page)
+    assert rtb_done_wake(page) == 1u32
+}
+
+test "blocking_abort_spawn_at: wakes once on unlink without starvation and clears spawn-fail when q <= idle" {
+    let page: u64 = rtb_zero_buf(POOL_PAGE_BYTES)
+    let live: u64 = rtb_zero_buf(8u64)
+    defer { rt_free(live); rt_free(page) }
+    std.rt.atomic_store_at<u32>(page + BLK_WAITERS_OFF, 1u32, std.sync.Ordering.SeqCst)
+
+    // Unlink last queued node (`q: 1 -> 0 == idle`): clears stale spawn-fail and wakes once even when !starved.
+    let n1: u64 = rtb_make_node(0u64, live, 1u64)
+    pool_st(page + BLK_HEAD_OFF, n1)
+    pool_st(page + BLK_TAIL_OFF, n1)
+    pool_st(page + BLK_QUEUED_OFF, 1u64)
+    pool_st(page + BLK_TOTAL_OFF, 2u64)
+    pool_st(page + BLK_IDLE_OFF, 0u64)
+    pool_st(page + BLK_SPAWN_FAIL_OFF, 1u64)
+    let done0: u32 = rtb_done_wake(page)
+    assert !blocking_abort_spawn_at(page, n1, 1u64)
+    assert pool_ld(page + BLK_QUEUED_OFF) == 0u64
+    assert pool_ld(page + BLK_SPAWN_FAIL_OFF) == 0u64 && !blocking_starved_at_locked(page)
+    assert rtb_done_wake(page) == done0 + 1u32
+    assert rtb_lock_clean(page)
+
+    // Unlink drops `q: 2 -> 1 == idle`: clears stale spawn-fail and wakes once.
+    let n_sib: u64 = rtb_make_node(0u64, live, 3u64)
+    defer rt_free(n_sib)
+    let n2: u64 = rtb_make_node(n_sib, live, 2u64)
+    pool_st(page + BLK_HEAD_OFF, n2)
+    pool_st(page + BLK_TAIL_OFF, n_sib)
+    pool_st(page + BLK_QUEUED_OFF, 2u64)
+    pool_st(page + BLK_TOTAL_OFF, 2u64)
+    pool_st(page + BLK_IDLE_OFF, 1u64)
+    pool_st(page + BLK_SPAWN_FAIL_OFF, 1u64)
+    let done1: u32 = rtb_done_wake(page)
+    assert !blocking_abort_spawn_at(page, n2, 2u64)
+    assert pool_ld(page + BLK_QUEUED_OFF) == 1u64 && pool_ld(page + BLK_HEAD_OFF) == n_sib
+    assert pool_ld(page + BLK_SPAWN_FAIL_OFF) == 0u64 && !blocking_starved_at_locked(page)
+    assert rtb_done_wake(page) == done1 + 1u32
+    assert rtb_lock_clean(page)
+
+    // Both `starved` and `unlinked` (`q: 2 -> 1 > idle`): keeps spawn-fail = 1 and wakes once, not twice.
+    let n3: u64 = rtb_make_node(n_sib, live, 4u64)
+    pool_st(page + BLK_HEAD_OFF, n3)
+    pool_st(page + BLK_TAIL_OFF, n_sib)
+    pool_st(page + BLK_QUEUED_OFF, 2u64)
+    pool_st(page + BLK_TOTAL_OFF, BLOCKING_DEFAULT_CAP)
+    pool_st(page + BLK_IDLE_OFF, 0u64)
+    pool_st(page + BLK_SPAWN_FAIL_OFF, 1u64)
+    let done2: u32 = rtb_done_wake(page)
+    assert !blocking_abort_spawn_at(page, n3, 4u64)
+    assert pool_ld(page + BLK_QUEUED_OFF) == 1u64 && pool_ld(page + BLK_HEAD_OFF) == n_sib
+    assert pool_ld(page + BLK_SPAWN_FAIL_OFF) == 1u64 && blocking_starved_at_locked(page)
+    assert rtb_done_wake(page) == done2 + 1u32
+    assert rtb_lock_clean(page)
+
+    // Empty queue (`q0 == 0 == idle`, already popped): clears stale spawn-fail without spurious wake.
+    pool_st(page + BLK_HEAD_OFF, 0u64)
+    pool_st(page + BLK_TAIL_OFF, 0u64)
+    pool_st(page + BLK_QUEUED_OFF, 0u64)
+    pool_st(page + BLK_TOTAL_OFF, 2u64)
+    pool_st(page + BLK_IDLE_OFF, 0u64)
+    pool_st(page + BLK_SPAWN_FAIL_OFF, 1u64)
+    let done3: u32 = rtb_done_wake(page)
+    assert blocking_abort_spawn_at(page, n_sib, 99u64)
+    assert pool_ld(page + BLK_SPAWN_FAIL_OFF) == 0u64
+    assert rtb_done_wake(page) == done3
+    assert rtb_lock_clean(page)
+}
+
+test "unwind_drain_blk: wakes once when draining and clears spawn-fail only when q <= idle" {
+    let page: u64 = rtb_zero_buf(POOL_PAGE_BYTES)
+    let live_a: u64 = rtb_zero_buf(8u64)
+    let live_b: u64 = rtb_zero_buf(8u64)
+    defer { rt_free(live_b); rt_free(live_a); rt_free(page) }
+    std.rt.atomic_store_at<u32>(page + BLK_WAITERS_OFF, 1u32, std.sync.Ordering.SeqCst)
+    let me: u64 = pool_tid()
+
+    let f2: u64 = rtb_make_node(0u64, live_b, 2u64)
+    let f1: u64 = rtb_make_node(f2, live_b, 1u64)
+    pool_st(page + BLK_HEAD_OFF, f1)
+    pool_st(page + BLK_TAIL_OFF, f2)
+    pool_st(page + BLK_QUEUED_OFF, 2u64)
+    pool_st(page + BLK_IDLE_OFF, 0u64)
+    pool_st(page + BLK_SPAWN_FAIL_OFF, 1u64)
+    std.rt.atomic_store_at<u64>(live_a, 1u64, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(live_b, 2u64, std.sync.Ordering.SeqCst)
+
+    // No matching nodes: no wake and spawn-fail stays set.
+    let done0: u32 = rtb_done_wake(page)
+    unwind_drain_blk(page, me, live_a)
+    assert pool_ld(page + BLK_QUEUED_OFF) == 2u64
+    assert pool_ld(page + BLK_SPAWN_FAIL_OFF) == 1u64
+    assert std.rt.atomic_load_at<u64>(live_a, std.sync.Ordering.SeqCst) == 1u64
+    assert rtb_done_wake(page) == done0
+    assert rtb_lock_clean(page)
+
+    // Partial drain (`q: 3 -> 2 > idle`): wakes once, decrements `live_a`, preserves spawn-fail.
+    let a1: u64 = rtb_make_node(f1, live_a, 3u64)
+    pool_st(page + BLK_HEAD_OFF, a1)
+    pool_st(page + BLK_QUEUED_OFF, 3u64)
+    let done1: u32 = rtb_done_wake(page)
+    unwind_drain_blk(page, me, live_a)
+    assert pool_ld(page + BLK_QUEUED_OFF) == 2u64 && pool_ld(page + BLK_HEAD_OFF) == f1 && pool_ld(page + BLK_TAIL_OFF) == f2
+    assert std.rt.atomic_load_at<u64>(live_a, std.sync.Ordering.SeqCst) == 0u64
+    assert pool_ld(page + BLK_SPAWN_FAIL_OFF) == 1u64
+    assert rtb_done_wake(page) == done1 + 1u32
+    assert rtb_lock_clean(page)
+
+    // Drain two nodes (`q: 2 -> 0 == idle`): decrements `live_b` by 2, clears spawn-fail, wakes once.
+    let done2: u32 = rtb_done_wake(page)
+    unwind_drain_blk(page, me, live_b)
+    assert pool_ld(page + BLK_QUEUED_OFF) == 0u64 && pool_ld(page + BLK_HEAD_OFF) == 0u64 && pool_ld(page + BLK_TAIL_OFF) == 0u64
+    assert std.rt.atomic_load_at<u64>(live_b, std.sync.Ordering.SeqCst) == 0u64
+    assert pool_ld(page + BLK_SPAWN_FAIL_OFF) == 0u64
+    assert rtb_done_wake(page) == done2 + 1u32
+    assert rtb_lock_clean(page)
+
+    // Drain drops `q: 2 -> 1 == idle`: clears spawn-fail and wakes once.
+    let f3: u64 = rtb_make_node(0u64, live_b, 5u64)
+    defer rt_free(f3)
+    let a2: u64 = rtb_make_node(f3, live_a, 4u64)
+    pool_st(page + BLK_HEAD_OFF, a2)
+    pool_st(page + BLK_TAIL_OFF, f3)
+    pool_st(page + BLK_QUEUED_OFF, 2u64)
+    pool_st(page + BLK_IDLE_OFF, 1u64)
+    pool_st(page + BLK_SPAWN_FAIL_OFF, 1u64)
+    std.rt.atomic_store_at<u64>(live_a, 1u64, std.sync.Ordering.SeqCst)
+    let done3: u32 = rtb_done_wake(page)
+    unwind_drain_blk(page, me, live_a)
+    assert pool_ld(page + BLK_QUEUED_OFF) == 1u64 && pool_ld(page + BLK_HEAD_OFF) == f3
+    assert std.rt.atomic_load_at<u64>(live_a, std.sync.Ordering.SeqCst) == 0u64
+    assert pool_ld(page + BLK_SPAWN_FAIL_OFF) == 0u64
+    assert rtb_done_wake(page) == done3 + 1u32
+    assert rtb_lock_clean(page)
+}
+
+test "blocking_take_own_at: wakes only external waiters and clears spawn-fail only when q <= idle" {
+    let page: u64 = rtb_zero_buf(POOL_PAGE_BYTES)
+    let live: u64 = rtb_zero_buf(8u64)
+    let n1: u64 = rtb_make_node(0u64, live, 1u64)
+    let n2: u64 = rtb_make_node(0u64, live, 2u64)
+    let n3: u64 = rtb_make_node(0u64, live, 3u64)
+    defer { rt_free(n3); rt_free(n2); rt_free(n1); rt_free(live); rt_free(page) }
+
+    // Not starved: returns 0 without dropping waiter registration or waking.
+    pool_st(page + BLK_HEAD_OFF, n1)
+    pool_st(page + BLK_TAIL_OFF, n1)
+    pool_st(page + BLK_QUEUED_OFF, 1u64)
+    pool_st(page + BLK_TOTAL_OFF, 1u64)
+    pool_st(page + BLK_IDLE_OFF, 0u64)
+    pool_st(page + BLK_SPAWN_FAIL_OFF, 0u64)
+    std.rt.atomic_store_at<u32>(page + BLK_WAITERS_OFF, 2u32, std.sync.Ordering.SeqCst)
+    let done0: u32 = rtb_done_wake(page)
+    assert blocking_take_own_at(page, live) == 0u64
+    assert rtb_waiters(page) == 2u32 && rtb_done_wake(page) == done0 && pool_ld(page + BLK_QUEUED_OFF) == 1u64
+
+    // Lone helper (`waiters: 1 -> 0`): no self-wake; clears spawn-fail since `q: 1 -> 0 == idle`.
+    pool_st(page + BLK_TOTAL_OFF, BLOCKING_DEFAULT_CAP)
+    pool_st(page + BLK_SPAWN_FAIL_OFF, 1u64)
+    std.rt.atomic_store_at<u32>(page + BLK_WAITERS_OFF, 1u32, std.sync.Ordering.SeqCst)
+    assert blocking_take_own_at(page, live) == n1
+    assert rtb_waiters(page) == 0u32 && rtb_done_wake(page) == done0
+    assert pool_ld(page + BLK_QUEUED_OFF) == 0u64 && pool_ld(page + BLK_SPAWN_FAIL_OFF) == 0u64
+    assert rtb_lock_clean(page)
+
+    // External waiter (`waiters: 2 -> 1`), `q: 2 -> 1 > idle`: wakes once, keeps spawn-fail = 1.
+    rt_store_u64(n1, BLK_NODE_NEXT, n2)
+    rt_store_u64(n2, BLK_NODE_NEXT, 0u64)
+    pool_st(page + BLK_HEAD_OFF, n1)
+    pool_st(page + BLK_TAIL_OFF, n2)
+    pool_st(page + BLK_QUEUED_OFF, 2u64)
+    pool_st(page + BLK_IDLE_OFF, 0u64)
+    pool_st(page + BLK_SPAWN_FAIL_OFF, 1u64)
+    std.rt.atomic_store_at<u32>(page + BLK_WAITERS_OFF, 2u32, std.sync.Ordering.SeqCst)
+    assert blocking_take_own_at(page, live) == n1
+    assert rtb_waiters(page) == 1u32 && rtb_done_wake(page) == done0 + 1u32
+    assert pool_ld(page + BLK_QUEUED_OFF) == 1u64 && pool_ld(page + BLK_SPAWN_FAIL_OFF) == 1u64
+    assert rtb_lock_clean(page)
+
+    // External waiter (`waiters: 2 -> 1`), `q: 2 -> 1 == idle`: wakes once and clears spawn-fail.
+    rt_store_u64(n2, BLK_NODE_NEXT, n3)
+    rt_store_u64(n3, BLK_NODE_NEXT, 0u64)
+    pool_st(page + BLK_HEAD_OFF, n2)
+    pool_st(page + BLK_TAIL_OFF, n3)
+    pool_st(page + BLK_QUEUED_OFF, 2u64)
+    pool_st(page + BLK_IDLE_OFF, 1u64)
+    pool_st(page + BLK_SPAWN_FAIL_OFF, 1u64)
+    std.rt.atomic_store_at<u32>(page + BLK_WAITERS_OFF, 2u32, std.sync.Ordering.SeqCst)
+    assert blocking_take_own_at(page, live) == n2
+    assert rtb_waiters(page) == 1u32 && rtb_done_wake(page) == done0 + 2u32
+    assert pool_ld(page + BLK_QUEUED_OFF) == 1u64 && pool_ld(page + BLK_SPAWN_FAIL_OFF) == 0u64
+    assert rtb_lock_clean(page)
+}
+
+priv fn rtb_help_own_probe(page: u64) -> (u32, u32, u64) {
+    (rtb_waiters(page), rtb_done_wake(page), pool_ld(page + BLK_SPAWN_FAIL_OFF))
+}
+
+priv fn rtb_help_own_child() {
+    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
+    tls_set(TLS_POOL_SLOT_PAGE, 0u64)
+    let page: u64 = pool_page()
+    if page == 0u64 { rtb_child_fail(80i32) }
+
+    std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    pool_st(page + BLK_TOTAL_OFF, BLOCKING_DEFAULT_CAP)
+    pool_st(page + BLK_IDLE_OFF, 0u64)
+    pool_st(page + BLK_SPAWN_FAIL_OFF, 1u64)
+    std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+
+    // 1. Lone helper: no wake bump inside inline job body, spawn-fail cleared.
+    let done_after_lone: u32 = 0u32
+    let lone: (u32, u32, u64) = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let t = fork { rtb_help_own_probe(page) }
+            done_after_lone = rtb_done_wake(page)
+            match std.tasks.Task.join(move t) {
+                .Ok(v) => v,
+                .Err(_) => (99u32, 99u32, 99u64),
+            }
+        }
+    }
+    if lone.0 != 0u32 || lone.1 != done_after_lone || lone.2 != 0u64 {
+        rtb_child_fail(81i32)
+    }
+
+    // 2. External waiter registered: wake bump already happened before job body starts.
+    std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    pool_st(page + BLK_SPAWN_FAIL_OFF, 1u64)
+    std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    std.rt.atomic_store_at<u32>(page + BLK_WAITERS_OFF, 1u32, std.sync.Ordering.SeqCst)
+    let done_after_ext: u32 = 0u32
+    let ext: (u32, u32, u64) = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let t = fork { rtb_help_own_probe(page) }
+            done_after_ext = rtb_done_wake(page)
+            match std.tasks.Task.join(move t) {
+                .Ok(v) => v,
+                .Err(_) => (99u32, 99u32, 99u64),
+            }
+        }
+    }
+    std.rt.atomic_store_at<u32>(page + BLK_WAITERS_OFF, 0u32, std.sync.Ordering.SeqCst)
+    std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    pool_st(page + BLK_TOTAL_OFF, 0u64)
+    std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    if ext.0 != 1u32 || ext.1 != done_after_ext + 1u32 || ext.2 != 0u64 {
+        rtb_child_fail(82i32)
+    }
+}
+
+test "blocking_help_own: wakes external waiter before executing inline job" {
+    if std.os.target_os() >= 2u8 { return }
+    let status: i32 = provide { std.test.TrapChild } {
+        std.test.run_child(|| -> () { rtb_help_own_child() })?
+    }
+    assert rtb_exited_zero(status)
+}
+
+test "blocking_finish_spawn_at: clears spawn-fail only when queued <= idle and skips lock when zero" {
+    let page: u64 = rtb_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+
+    // Fast path: returns without acquiring `BLK_LOCK_OFF` when `BLK_SPAWN_FAIL_OFF == 0`.
+    std.rt.atomic_store_at<u64>(page + BLK_SPAWN_FAIL_OFF, 0u64, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(page + BLK_LOCK_OFF, 1u32, std.sync.Ordering.SeqCst)
+    pool_st(page + BLK_OWNER_OFF, 0xDEADu64)
+    blocking_finish_spawn_at(page)
+    std.rt.atomic_store_at<u32>(page + BLK_LOCK_OFF, 0u32, std.sync.Ordering.SeqCst)
+    pool_st(page + BLK_OWNER_OFF, 0u64)
+    assert pool_ld(page + BLK_SPAWN_FAIL_OFF) == 0u64
+
+    // `queued > idle`: preserves `BLK_SPAWN_FAIL_OFF == 1`.
+    std.rt.atomic_store_at<u64>(page + BLK_SPAWN_FAIL_OFF, 1u64, std.sync.Ordering.Release)
+    pool_st(page + BLK_QUEUED_OFF, 2u64)
+    pool_st(page + BLK_IDLE_OFF, 1u64)
+    blocking_finish_spawn_at(page)
+    assert pool_ld(page + BLK_SPAWN_FAIL_OFF) == 1u64 && rtb_lock_clean(page)
+
+    // `queued == idle > 0`: clears `BLK_SPAWN_FAIL_OFF`.
+    pool_st(page + BLK_QUEUED_OFF, 1u64)
+    pool_st(page + BLK_IDLE_OFF, 1u64)
+    blocking_finish_spawn_at(page)
+    assert pool_ld(page + BLK_SPAWN_FAIL_OFF) == 0u64 && rtb_lock_clean(page)
+
+    // `queued < idle`: clears `BLK_SPAWN_FAIL_OFF`.
+    std.rt.atomic_store_at<u64>(page + BLK_SPAWN_FAIL_OFF, 1u64, std.sync.Ordering.Release)
+    pool_st(page + BLK_QUEUED_OFF, 0u64)
+    pool_st(page + BLK_IDLE_OFF, 2u64)
+    blocking_finish_spawn_at(page)
+    assert pool_ld(page + BLK_SPAWN_FAIL_OFF) == 0u64 && rtb_lock_clean(page)
+
+    // `queued == 0 && idle == 0`: clears `BLK_SPAWN_FAIL_OFF`.
+    std.rt.atomic_store_at<u64>(page + BLK_SPAWN_FAIL_OFF, 1u64, std.sync.Ordering.Release)
+    pool_st(page + BLK_QUEUED_OFF, 0u64)
+    pool_st(page + BLK_IDLE_OFF, 0u64)
+    blocking_finish_spawn_at(page)
+    assert pool_ld(page + BLK_SPAWN_FAIL_OFF) == 0u64 && rtb_lock_clean(page)
+}
+
+test "blocking_done_trap records trap without mapping page, blocking_wait re-traps, and blocking_run_node links TLS_POOL_RUN_HEAD" {
+    let live: u64 = rtb_zero_buf(8u64)
+    let cell: u64 = rtb_zero_buf(8u64)
+    defer { rt_free(cell); rt_free(live) }
+
+    if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 {
+        std.rt.atomic_store_at<u64>(live, 1u64, std.sync.Ordering.SeqCst)
+        let st_nomap: i32 = provide { std.test.TrapChild } {
+            std.test.run_child(|| -> () {
+                if std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) != 0u64 {
+                    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
+                    tls_set(TLS_POOL_SLOT_PAGE, 0u64)
+                }
+                blocking_done_trap(live, TRAP_ASSERTION_FAILED)
+                let cv: u64 = std.rt.atomic_load_at<u64>(live, std.sync.Ordering.SeqCst)
+                if (cv & LIVE_COUNT) != 0u64 || live_trap_code(live) != TRAP_ASSERTION_FAILED {
+                    rtb_child_fail(83i32)
+                }
+                if std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.SeqCst) != 0u64 {
+                    rtb_child_fail(84i32)
+                }
+            })?
+        }
+        assert rtb_exited_zero(st_nomap)
+    }
+
+    std.rt.atomic_store_at<u64>(live, 1u64, std.sync.Ordering.SeqCst)
+    blocking_done_trap(live, TRAP_ASSERTION_FAILED)
+    let v: u64 = std.rt.atomic_load_at<u64>(live, std.sync.Ordering.SeqCst)
+    assert (v & LIVE_COUNT) == 0u64 && live_trap_code(live) == TRAP_ASSERTION_FAILED
+
+    // Completed boxed sibling returns normally even when `live` recorded a sibling trap.
+    std.rt.atomic_store_at<u64>(cell, 1u64, std.sync.Ordering.SeqCst)
+    blocking_wait(live, cell, 1u64)
+
+    // Unfinished boxed join re-traps instead of waiting forever (exit 101 in Program mode).
+    std.rt.atomic_store_at<u64>(cell, 0u64, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(live, 1u64 | (TRAP_ASSERTION_FAILED.to_u64() << LIVE_TRAP_SHIFT), std.sync.Ordering.SeqCst)
+    if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 {
+        let st: i32 = provide { std.test.TrapChild } {
+            std.test.run_child(|| -> () { blocking_wait(live, cell, 1u64) })?
+        }
+        assert (st & 127i32) == 0i32 && ((st >> 8i32) & 255i32) == 101i32
+    }
+
+    // Real OffPoolTasks job always observes a linked TLS_POOL_RUN_HEAD (even under BLOOD_RT_SCRUB/NOCACHE).
+    let head_seen: u64 = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let t = fork { tls_get(TLS_POOL_RUN_HEAD) }
+            match std.tasks.Task.join(move t) { .Ok(h) => h, .Err(_) => 0u64 }
+        }
+    }
+    assert head_seen != 0u64
+}
+
+test "blocking_run_node sanitized arena OOM records trap, frees node, restores TLS, and wakes cancel domain" {
+    let saved_base: u64 = rt_state_get(STATE_ARENA_BASE)
+    let saved_wm: u64 = rt_state_get(STATE_ARENA_WM)
+    let saved_flags: u64 = tls_get(TLS_FLAGS)
+    let saved_head: u64 = tls_get(TLS_POOL_RUN_HEAD)
+    let saved_cc: u64 = tls_get(TLS_CANCEL_CELL)
+    let saved_ch: u64 = tls_get(TLS_CANCEL_HUB)
+    let saved_pb: u64 = tls_get(TLS_PENDING_BOX)
+    let saved_pd: u64 = tls_get(TLS_PENDING_DROP)
+    let saved_trap: u64 = tls_get(TLS_JOB_TRAP_CODE)
+    defer {
+        rt_state_set(STATE_ARENA_BASE, saved_base)
+        rt_state_set(STATE_ARENA_WM, saved_wm)
+        tls_set(TLS_FLAGS, saved_flags)
+        tls_set(TLS_POOL_RUN_HEAD, saved_head)
+        tls_set(TLS_CANCEL_CELL, saved_cc)
+        tls_set(TLS_CANCEL_HUB, saved_ch)
+        tls_set(TLS_PENDING_BOX, saved_pb)
+        tls_set(TLS_PENDING_DROP, saved_pd)
+        tls_set(TLS_JOB_TRAP_CODE, saved_trap)
+    }
+    let page: u64 = pool_page()
+    assert page != 0u64
+    let live: u64 = rtb_zero_buf(8u64)
+    let cancel: u64 = rtb_zero_buf(8u64)
+    let meta: u64 = rtb_zero_buf(SMETA_BYTES)
+    defer { rt_free(meta); rt_free(cancel); rt_free(live) }
+
+    // Unallocatable cap forces worker_try_enter_cap to return false; sentinel 0xDEAD would fault if run.
+    for pay in [8u64, 64u64] {
+        std.rt.atomic_store_at<u64>(live, 1u64, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u64>(cancel, 0u64, std.sync.Ordering.SeqCst)
+        scope_meta_register_at(page, meta, live, cancel, 0u64)
+        let alloc_pay: u64 = if pay <= JOB_INLINE { JOB_INLINE } else { pay }
+        let node: u64 = rt_alloc(BLK_NODE_ENV + alloc_pay)
+        assert node != 0u64
+        rt_store_u64(node, BLK_NODE_NEXT, 0u64)
+        rt_store_u64(node, BLK_NODE_CODE, 0xDEADu64)
+        rt_store_u64(node, BLK_NODE_LIVE, live)
+        rt_store_u64(node, BLK_NODE_PAY, pay)
+        rt_store_u64(node, BLK_NODE_GEN, 1u64)
+        rt_state_set(STATE_ARENA_BASE, 0u64)
+        rt_state_set(STATE_ARENA_WM, 0u64)
+        tls_set(TLS_FLAGS, saved_flags | POOL_WORKER_BIT | BLK_WORKER_BIT)
+        pool_arena_cap_set(0u64)
+        tls_set(TLS_CANCEL_CELL, 0x1111u64)
+        tls_set(TLS_CANCEL_HUB, 0x2222u64)
+        tls_set(TLS_PENDING_BOX, 0x3333u64)
+        tls_set(TLS_PENDING_DROP, 0x4444u64)
+        blocking_run_node_with_cap(node, true, 0x7FFF_FFFF_FFFF_F000u64)
+        let lv: u64 = std.rt.atomic_load_at<u64>(live, std.sync.Ordering.SeqCst)
+        assert (lv & LIVE_COUNT) == 0u64 && live_trap_code(live) == TRAP_ARENA_OUT_OF_MEMORY
+        assert std.rt.atomic_load_at<u64>(cancel, std.sync.Ordering.SeqCst) == 1u64
+        assert rt_state_get(STATE_ARENA_BASE) == 0u64
+        assert tls_get(TLS_POOL_RUN_HEAD) == saved_head
+        assert tls_get(TLS_CANCEL_CELL) == 0x1111u64 && tls_get(TLS_CANCEL_HUB) == 0x2222u64
+        assert tls_get(TLS_PENDING_BOX) == 0x3333u64 && tls_get(TLS_PENDING_DROP) == 0x4444u64
+        scope_meta_finish_at(page, live)
+    }
+}
+
+priv fn blocking_cancel_wake_child() {
+    let saved_depth: u64 = tls_get(std.sync.TLS_EXPORT_DEPTH)
+    defer tls_set(std.sync.TLS_EXPORT_DEPTH, saved_depth)
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64)
+    let ready = std.sync.Atomic.new<u64>(0u64)
+    let woke = std.sync.Atomic.new<u64>(0u64)
+    let _ = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let tok = std.tasks.scope_token()
+            let tb = fork {
+                ready.store(1u64, std.sync.Ordering.Release)
+                std.tasks.CancelToken.wait(tok)
+                woke.store(if tok.is_cancelled() { 1u64 } else { 2u64 }, std.sync.Ordering.Release)
+                1u64
+            }
+            let live_addr: u64 = std.tasks.Task.id(tb)
+            while ready.load(std.sync.Ordering.Acquire) == 0u64 { pool_yield() }
+            let fut: u64 = rtb_zero_buf(4u64)
+            std.rt.park_u32_timeout(fut, 0u32, 2_000_000u64)
+            rt_free(fut)
+            if woke.load(std.sync.Ordering.Acquire) != 0u64 { rtb_child_fail(87i32) }
+            // Simulate two trapping detached siblings while B stays parked in CancelToken.wait.
+            let _ = std.rt.atomic_fetch_add_at<u64>(live_addr, 2u64, std.sync.Ordering.SeqCst)
+            blocking_done_trap(live_addr, TRAP_BOUNDS_CHECK)
+            while woke.load(std.sync.Ordering.Acquire) == 0u64 { pool_yield() }
+            blocking_done_trap(live_addr, TRAP_ASSERTION_FAILED)
+            if woke.load(std.sync.Ordering.Acquire) != 1u64 { rtb_child_fail(86i32) }
+            if live_trap_code(live_addr) != TRAP_BOUNDS_CHECK { rtb_child_fail(85i32) }
+            // `tb`'s box was stamped TASK_BOX_TRAPPED_MARK on the first trap, so joining must
+            // re-trap (exit 101 in Program mode) instead of returning a dropped box.
+            let _ = std.tasks.Task.join(move tb)
+            rtb_child_fail(88i32)
+            true
+        }
+    }
+    let _ = std.sync.Atomic.into_inner<u64>(move ready)
+    let _ = std.sync.Atomic.into_inner<u64>(move woke)
+}
+
+test "blocking_done_trap wakes CancelToken.wait on first trap before live reaches zero" {
+    if std.os.target_os() >= 2u8 { return }
+    let status: i32 = provide { std.test.TrapChild } {
+        std.test.run_child(|| -> () { blocking_cancel_wake_child() })?
+    }
+    assert (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 101i32
+}
+
+test "R4: blocking_worker_recover retires claimed live once and restores TLS without double-free" {
+    let saved_ctx: u64 = tls_get(TLS_WORKER_CTX)
+    let saved_run: u64 = tls_get(TLS_POOL_RUN_HEAD)
+    let saved_pb: u64 = tls_get(TLS_PENDING_BOX)
+    let saved_pd: u64 = tls_get(TLS_PENDING_DROP)
+    defer {
+        tls_set(TLS_PENDING_DROP, saved_pd)
+        tls_set(TLS_PENDING_BOX, saved_pb)
+        tls_set(TLS_POOL_RUN_HEAD, saved_run)
+        tls_set(TLS_WORKER_CTX, saved_ctx)
+    }
+    let live: u64 = rtb_zero_buf(8u64)
+    defer rt_free(live)
+    std.rt.atomic_store_at<u64>(live, 1u64, std.sync.Ordering.SeqCst)
+    let wctx = WorkerCtx { slot: BLOCKING_ENTRY_ARG, is_blk: 1u64, live, heap: 0u64, trap: 0u64 }
+    let wctx_a: u64 = worker_ctx_addr(wctx)
+    tls_set(TLS_WORKER_CTX, wctx_a)
+    tls_set(TLS_POOL_RUN_HEAD, 0xABCDu64)
+    tls_set(TLS_PENDING_BOX, 0xEFEFu64)
+    blocking_worker_recover(wctx_a, TRAP_BOUNDS_CHECK)
+    assert (std.rt.atomic_load_at<u64>(live, std.sync.Ordering.SeqCst) & LIVE_COUNT) == 0u64
+    assert live_trap_code(live) == TRAP_BOUNDS_CHECK
+    assert tls_get(TLS_POOL_RUN_HEAD) == 0u64 && tls_get(TLS_PENDING_BOX) == 0u64
+    assert rt_load_u64(wctx_a, WCTX_LIVE) == 0u64
+    let _ = std.u64.black_box(wctx_a)
+}
+
+test "blocking_set_cap_at: sets the thread cap only while no thread, queued or reserved job exists; 0 restores the default" {
+    let page: u64 = rtb_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    assert blocking_cap_at(page) == BLOCKING_DEFAULT_CAP
+    assert blocking_set_cap_at(page, 8u64) && blocking_cap_at(page) == 8u64 && rtb_lock_clean(page)
+
+    // The starvation predicate reads the configured cap, not the default.
+    pool_st(page + BLK_TOTAL_OFF, 8u64)
+    pool_st(page + BLK_QUEUED_OFF, 1u64)
+    assert blocking_starved_at_locked(page)
+
+    // Refused while any thread, queued job or reserved job is counted; the cap stays put.
+    assert !blocking_set_cap_at(page, 0u64) && blocking_cap_at(page) == 8u64
+    pool_st(page + BLK_TOTAL_OFF, 0u64)
+    assert !blocking_set_cap_at(page, 0u64) && blocking_cap_at(page) == 8u64
+    pool_st(page + BLK_QUEUED_OFF, 0u64)
+    pool_st(page + BLK_RESERVED_OFF, 1u64)
+    assert !blocking_set_cap_at(page, 0u64) && blocking_cap_at(page) == 8u64
+    pool_st(page + BLK_RESERVED_OFF, 0u64)
+
+    // `0` restores the default once the pool is empty again.
+    assert blocking_set_cap_at(page, 0u64) && blocking_cap_at(page) == BLOCKING_DEFAULT_CAP
+    pool_st(page + BLK_TOTAL_OFF, 8u64)
+    pool_st(page + BLK_QUEUED_OFF, 1u64)
+    assert !blocking_starved_at_locked(page)
+    assert rtb_lock_clean(page)
+}
+
+test "blocking_reserve_at: admits below BLOCKING_QUEUE_CAP counting reservations and refuses at it without parking or waking" {
+    let page: u64 = rtb_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    std.rt.atomic_store_at<u32>(page + BLK_WAITERS_OFF, 1u32, std.sync.Ordering.SeqCst)
+    let done0: u32 = rtb_done_wake(page)
+    let wake0: u32 = std.rt.atomic_load_at<u32>(page + BLK_WAKE_OFF, std.sync.Ordering.SeqCst)
+    pool_st(page + BLK_QUEUED_OFF, BLOCKING_QUEUE_CAP - 2u64)
+    assert blocking_reserve_at(page) && pool_ld(page + BLK_RESERVED_OFF) == 1u64
+    assert blocking_reserve_at(page) && pool_ld(page + BLK_RESERVED_OFF) == 2u64
+    // Queued plus reserved reached the cap: refused at once, nothing counted.
+    assert !blocking_reserve_at(page) && pool_ld(page + BLK_RESERVED_OFF) == 2u64
+    pool_st(page + BLK_RESERVED_OFF, 0u64)
+    pool_st(page + BLK_QUEUED_OFF, BLOCKING_QUEUE_CAP)
+    assert !blocking_reserve_at(page) && pool_ld(page + BLK_RESERVED_OFF) == 0u64
+    assert pool_ld(page + BLK_QUEUED_OFF) == BLOCKING_QUEUE_CAP
+    assert rtb_waiters(page) == 1u32 && rtb_done_wake(page) == done0
+    assert std.rt.atomic_load_at<u32>(page + BLK_WAKE_OFF, std.sync.Ordering.SeqCst) == wake0
+    assert rtb_lock_clean(page)
+}
+
+test "blocking_abort_spawn_at: rolls back only an unclaimed job and never drops a claimed one" {
+    let page: u64 = rtb_zero_buf(POOL_PAGE_BYTES)
+    let live: u64 = rtb_zero_buf(8u64)
+    let other: u64 = rtb_make_node(0u64, live, 7u64)
+    let claimed: u64 = rtb_make_node(0u64, live, 6u64)
+    defer { rt_free(claimed); rt_free(other); rt_free(live); rt_free(page) }
+
+    // A worker already popped `claimed`: the thread count rolls back, the job stays claimed,
+    // its node and the sibling still queued are left alone, and reservations are untouched.
+    pool_st(page + BLK_HEAD_OFF, other)
+    pool_st(page + BLK_TAIL_OFF, other)
+    pool_st(page + BLK_QUEUED_OFF, 1u64)
+    pool_st(page + BLK_TOTAL_OFF, 2u64)
+    pool_st(page + BLK_RESERVED_OFF, 3u64)
+    assert blocking_abort_spawn_at(page, claimed, 6u64)
+    assert pool_ld(page + BLK_TOTAL_OFF) == 1u64 && pool_ld(page + BLK_QUEUED_OFF) == 1u64
+    assert pool_ld(page + BLK_HEAD_OFF) == other && pool_ld(page + BLK_RESERVED_OFF) == 3u64
+    assert rt_load_u64(claimed, BLK_NODE_GEN) == 6u64 && rt_load_u64(claimed, BLK_NODE_LIVE) == live
+
+    // Still unclaimed: unlinked and freed (`false`), so the caller rolls back its own count.
+    let mine: u64 = rtb_make_node(0u64, live, 8u64)
+    rt_store_u64(other, BLK_NODE_NEXT, mine)
+    pool_st(page + BLK_TAIL_OFF, mine)
+    pool_st(page + BLK_QUEUED_OFF, 2u64)
+    pool_st(page + BLK_TOTAL_OFF, 2u64)
+    assert !blocking_abort_spawn_at(page, mine, 8u64)
+    assert pool_ld(page + BLK_TOTAL_OFF) == 1u64 && pool_ld(page + BLK_QUEUED_OFF) == 1u64
+    assert pool_ld(page + BLK_HEAD_OFF) == other && pool_ld(page + BLK_TAIL_OFF) == other
+    assert rt_load_u64(other, BLK_NODE_NEXT) == 0u64 && pool_ld(page + BLK_RESERVED_OFF) == 3u64
+    assert rtb_lock_clean(page)
+}
+
+priv fn rtb_fork_probe() -> u64 { pool_tid() }
+
+/// The `live` of the job this thread runs inline, when [[blocking_runs_job_on]] finds it; else `0`.
+priv fn rtb_inline_live() -> u64 {
+    let f: u64 = tls_get(TLS_POOL_RUN_HEAD)
+    if f == 0u64 { return 0u64 }
+    let live: u64 = rt_load_u64(f, RUN_FRAME_LIVE)
+    if live != 0u64 && blocking_runs_job_on(live) { live } else { 0u64 }
+}
+
+priv fn rtb_producer_progress_child() {
+    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
+    tls_set(TLS_POOL_SLOT_PAGE, 0u64)
+    let page: u64 = pool_page()
+    if page == 0u64 { rtb_child_fail(80i32) }
+    let me: u64 = pool_tid()
+
+    // 1. A fresh pool takes a cap of 2; one thread later, a new cap is refused.
+    if !blocking_set_cap(2u64) || blocking_width() != 2u64 { rtb_child_fail(81i32) }
+    let off: u64 = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let t = fork { rtb_fork_probe() }
+            match std.tasks.Task.join(move t) { .Ok(v) => v, .Err(_) => 0u64 }
+        }
+    }
+    if off == 0u64 || off == me { rtb_child_fail(82i32) }
+    if blocking_set_cap(4u64) || blocking_cap_at(page) != 2u64 { rtb_child_fail(83i32) }
+    let fan: u64 = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let a = fork { 1u64 }
+            let b = fork { 2u64 }
+            let c = fork { 3u64 }
+            let d = fork { 4u64 }
+            let va = match std.tasks.Task.join(move a) { .Ok(v) => v, .Err(_) => 0u64 }
+            let vb = match std.tasks.Task.join(move b) { .Ok(v) => v, .Err(_) => 0u64 }
+            let vc = match std.tasks.Task.join(move c) { .Ok(v) => v, .Err(_) => 0u64 }
+            let vd = match std.tasks.Task.join(move d) { .Ok(v) => v, .Err(_) => 0u64 }
+            va + vb + vc + vd
+        }
+    }
+    let (total, _, _) = blocking_counts()
+    if fan != 10u64 || total > 2u64 { rtb_child_fail(84i32) }
+
+    // 2. A full queue whose jobs no thread will pop: `blocking_fork` refuses at once with
+    //    `.Overloaded` and leaves `live` alone, and a `OffPoolTasks` fork runs its job on the
+    //    producer instead of parking for queue depth that never comes back.
+    std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    let depth0: u64 = pool_ld(page + BLK_QUEUED_OFF)
+    pool_st(page + BLK_QUEUED_OFF, BLOCKING_QUEUE_CAP)
+    std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    let live: u64 = rtb_zero_buf(8u64)
+    let refused: bool = blocking_fork(live, 0u64, 0u64, 0u64) is .Err(.Overloaded)
+    if !refused || pool_ld(live) != 0u64 { rtb_child_fail(85i32) }
+    rt_free(live)
+    let ran_on: u64 = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let t = fork { rtb_fork_probe() }
+            match std.tasks.Task.join(move t) { .Ok(v) => v, .Err(_) => 0u64 }
+        }
+    }
+    if ran_on != me { rtb_child_fail(86i32) }
+    // That inline job sits on this thread's run-frame chain under its scope's `live`, so a fork it
+    // makes into its own `max_concurrency` scope takes a slot instead of waiting on itself.
+    let inline_live: u64 = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let t = fork { rtb_inline_live() }
+            match std.tasks.Task.join(move t) { .Ok(v) => v, .Err(_) => 0u64 }
+        }
+    }
+    if inline_live == 0u64 || blocking_runs_job_on(inline_live) { rtb_child_fail(89i32) }
+    if pool_ld(page + BLK_RESERVED_OFF) != 0u64 || pool_ld(page + BLK_QUEUED_OFF) != BLOCKING_QUEUE_CAP {
+        rtb_child_fail(87i32)
+    }
+
+    // 3. Depth back below the cap: jobs are admitted to the pool again (a starved join may still
+    //    run its own child, so the thread it ran on is not asserted).
+    std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    pool_st(page + BLK_QUEUED_OFF, depth0)
+    std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    let back: u64 = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let t = fork { rtb_fork_probe() }
+            match std.tasks.Task.join(move t) { .Ok(v) => v, .Err(_) => 0u64 }
+        }
+    }
+    // Admitted again (no `.Overloaded`): nothing reserved is left, and the queue is back at its depth.
+    if back == 0u64 || pool_ld(page + BLK_RESERVED_OFF) != 0u64 || pool_ld(page + BLK_QUEUED_OFF) != depth0 {
+        rtb_child_fail(88i32)
+    }
+}
+
+test "blocking_fork: a configurable cap, and a full queue refuses with Overloaded so the producer runs its job instead of parking" {
+    if std.os.target_os() >= 2u8 { return }
+    let status: i32 = provide { std.test.TrapChild } {
+        std.test.run_child(|| -> () { rtb_producer_progress_child() })?
+    }
+    assert rtb_exited_zero(status)
+}
+
+priv fn rtb_abort_exit_progress_child() {
+    let page: u64 = rtb_zero_buf(POOL_PAGE_BYTES)
+    let fake_node1: u64 = rtb_zero_buf(BLK_NODE_ENV)
+    let fake_node2: u64 = rtb_zero_buf(BLK_NODE_ENV)
+    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page, std.sync.Ordering.SeqCst)
+    pool_st(page + BLK_CAP_OFF, 8u64)
+
+    // Case A: q=1, idle=0, total=1, self holds BLK_LOCK_OFF -> recovers lock, sets SPAWN_FAIL, wakes waiter.
+    rt_store_u64(fake_node1, BLK_NODE_NEXT, 0u64)
+    pool_st(page + BLK_HEAD_OFF, fake_node1)
+    pool_st(page + BLK_TAIL_OFF, fake_node1)
+    pool_st(page + BLK_QUEUED_OFF, 1u64)
+    pool_st(page + BLK_IDLE_OFF, 0u64)
+    pool_st(page + BLK_TOTAL_OFF, 1u64)
+    pool_st(page + BLK_SPAWN_FAIL_OFF, 0u64)
+    std.rt.atomic_store_at<u32>(page + BLK_WAITERS_OFF, 1u32, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u32>(page + BLK_DONE_WAKE_OFF, 5u32, std.sync.Ordering.SeqCst)
+    std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    let ctx_a = WorkerCtx { slot: BLOCKING_ENTRY_ARG, is_blk: 1u64 }
+    let pa: u64 = worker_ctx_addr(ctx_a)
+    blocking_worker_abort_exit(pa)
+    let _ = std.u64.black_box(pa)
+    if std.rt.atomic_load_at<u32>(page + BLK_LOCK_OFF, std.sync.Ordering.Acquire) != 0u32 { rtb_child_fail(11i32) }
+    if pool_ld(page + BLK_TOTAL_OFF) != 0u64 { rtb_child_fail(12i32) }
+    if pool_ld(page + BLK_SPAWN_FAIL_OFF) != 1u64 { rtb_child_fail(13i32) }
+    if std.rt.atomic_load_at<u32>(page + BLK_DONE_WAKE_OFF, std.sync.Ordering.Acquire) != 6u32 { rtb_child_fail(14i32) }
+    std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    let st_a: bool = blocking_starved_at_locked(page)
+    std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    if !st_a { rtb_child_fail(15i32) }
+
+    // Case B: q=1, idle=2 (self is idle), total=2 -> decrements idle & total, clears SPAWN_FAIL, wakes 1 idle worker.
+    pool_st(page + BLK_QUEUED_OFF, 1u64)
+    pool_st(page + BLK_IDLE_OFF, 2u64)
+    pool_st(page + BLK_TOTAL_OFF, 2u64)
+    std.rt.atomic_store_at<u32>(page + BLK_WAKE_OFF, 10u32, std.sync.Ordering.SeqCst)
+    let ctx_b = WorkerCtx { slot: BLOCKING_ENTRY_ARG, is_blk: 1u64, idle: 1u64 }
+    let pb: u64 = worker_ctx_addr(ctx_b)
+    blocking_worker_abort_exit(pb)
+    let _ = std.u64.black_box(pb)
+    if pool_ld(page + BLK_TOTAL_OFF) != 1u64 || pool_ld(page + BLK_IDLE_OFF) != 1u64 { rtb_child_fail(21i32) }
+    if pool_ld(page + BLK_SPAWN_FAIL_OFF) != 0u64 { rtb_child_fail(22i32) }
+    if std.rt.atomic_load_at<u32>(page + BLK_WAKE_OFF, std.sync.Ordering.Acquire) != 11u32 { rtb_child_fail(23i32) }
+
+    // Case C: q=2, idle=1 (self busy), total=2 -> sets SPAWN_FAIL, wakes both idle worker and parked waiter.
+    rt_store_u64(fake_node1, BLK_NODE_NEXT, fake_node2)
+    rt_store_u64(fake_node2, BLK_NODE_NEXT, 0u64)
+    pool_st(page + BLK_TAIL_OFF, fake_node2)
+    pool_st(page + BLK_QUEUED_OFF, 2u64)
+    pool_st(page + BLK_IDLE_OFF, 1u64)
+    pool_st(page + BLK_TOTAL_OFF, 2u64)
+    std.rt.atomic_store_at<u32>(page + BLK_WAKE_OFF, 20u32, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u32>(page + BLK_DONE_WAKE_OFF, 30u32, std.sync.Ordering.SeqCst)
+    let ctx_c = WorkerCtx { slot: BLOCKING_ENTRY_ARG, is_blk: 1u64 }
+    let pc: u64 = worker_ctx_addr(ctx_c)
+    blocking_worker_abort_exit(pc)
+    let _ = std.u64.black_box(pc)
+    if pool_ld(page + BLK_TOTAL_OFF) != 1u64 || pool_ld(page + BLK_SPAWN_FAIL_OFF) != 1u64 { rtb_child_fail(31i32) }
+    if std.rt.atomic_load_at<u32>(page + BLK_WAKE_OFF, std.sync.Ordering.Acquire) != 21u32 { rtb_child_fail(32i32) }
+    if std.rt.atomic_load_at<u32>(page + BLK_DONE_WAKE_OFF, std.sync.Ordering.Acquire) != 31u32 { rtb_child_fail(33i32) }
+    provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0i32) }
+}
+
+test "R5 P1-1: blocking_worker_abort_exit marks BLK_SPAWN_FAIL_OFF and wakes waiters when queued exceeds idle" {
+    if std.os.target_os() >= 2u8 { return }
+    let status: i32 = provide { std.test.TrapChild } {
+        std.test.run_child(|| -> () { rtb_abort_exit_progress_child() })?
+    }
+    assert rtb_exited_zero(status)
+}
+
+namespace std;

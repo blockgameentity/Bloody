@@ -1,0 +1,508 @@
+/// Git subprocess invocation, auth and nonzero-exit fault classification, bare mirror
+/// creation and verification, `ls-remote` parsing, and revision resolution.
+namespace blood.drive;
+
+priv fn pkg_git_looks_like_auth_error(stderr: str) -> bool {
+    let lower = blood.drive_core.ascii_lower(stderr)
+    lower.contains("authentication failed")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+        || lower.contains("terminal prompts disabled")
+        || lower.contains("invalid username or token")
+        || lower.contains("invalid username or password")
+        || lower.contains("returned error: 401")
+        || lower.contains("returned error: 403")
+        || lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("401 unauthorized")
+        || lower.contains("403 forbidden")
+}
+
+priv fn pkg_git_nonzero_fault(exe: str, stderr: str, proto: PkgGitProto) -> PkgFault {
+    let msg = stderr.trim()
+    let base = "$exe: $msg"
+    if (proto is PkgGitProto.Https) && pkg_git_looks_like_auth_error(msg) {
+        PkgFault { why: "$base\nhint: check your Git credential.helper (for example `osxkeychain` or `gh auth git-credential`), ~/.netrc, or HTTPS_PROXY/GIT_SSL_CAINFO" }
+    } else if (proto is PkgGitProto.Https) && blood.drive_core.ascii_lower(msg).contains("returned error: 30") {
+        PkgFault { why: "$base\nhint: remote redirected; use the final repository URL (for example, add .git)" }
+    } else {
+        PkgFault { why: base }
+    }
+}
+
+priv fn pkg_cache_git_command(exe: str, args: Vec<str>, proto: PkgGitProto, index_file: Option<str>) -> std.sys.Command needs { std.os.Libc } fails { PkgFault } {
+    let extra_cfg: Vec<(str, str)> = if proto is PkgGitProto.Https {
+        pkg_git_collect_user_config(exe)?
+    } else {
+        []
+    }
+    let cmd = std.sys.command(exe)
+    cmd.args = pkg_git_hardened_args_with(args, proto, extra_cfg.len() == 0u64)
+    cmd.timeout_ns = PKG_GIT_TIMEOUT_NS
+    let env = pkg_git_isolated_env(index_file)
+    pkg_git_append_config_env(mut env, extra_cfg)
+    cmd.env = .Some(env)
+    cmd
+}
+
+priv fn pkg_cache_git(args: Vec<str>, proto: PkgGitProto) -> str needs { std.os.Libc } fails { PkgFault } {
+    pkg_cache_git_raw(args, proto, .None)?.trim().clone()
+}
+
+priv fn pkg_cache_git_raw(args: Vec<str>, proto: PkgGitProto, index_file: Option<str>) -> str needs { std.os.Libc } fails { PkgFault } {
+    let exe = pkg_git_exe()?
+    let cmd = pkg_cache_git_command(exe, args, proto, index_file)?
+    let out = provide { std.sys.SystemProcess } {
+        try { std.sys.Process.run(cmd)? } catch {
+            std.sys.Nonzero { output } => fail pkg_git_nonzero_fault(exe, output.stderr, proto)
+            _ => fail PkgFault { why: "$exe failed" }
+        }
+    }
+    out.stdout
+}
+
+priv fn pkg_cache_git_stdin_bytes(args: Vec<str>, proto: PkgGitProto, index_file: Option<str>, stdin_text: str) -> Vec<u8> needs { std.os.Libc } fails { PkgFault } {
+    let exe = pkg_git_exe()?
+    let cmd = pkg_cache_git_command(exe, args, proto, index_file)?
+    let payload = std.bytes.of_str(stdin_text)
+    let (closed, raw_out) = provide { std.sys.SystemProcess } {
+        let child = try { std.sys.spawn_stdin(cmd)? } catch { _ => fail PkgFault { why: "$exe failed" } }
+        let write_err: Option<std.sys.IoError> = {
+            let sig_res: Result<std.sys.SigpipeGuard, std.os.Errno> = try {
+                Result.Ok { value: std.sys.ignore_sigpipe_scoped()? }
+            } catch { e => Result.Err { error: e } }
+            match sig_res {
+                Result.Err { error } => .Some(std.sys.io_of(error.code, exe))
+                Result.Ok { value: sig_guard } => {
+                    defer std.sys.SigpipeGuard.restore(move sig_guard)
+                    let res: Option<std.sys.IoError> = try {
+                        std.sys.PipeChild.write_all(mut child, payload.view_of())?
+                        .None
+                    } catch { e => .Some(e) }
+                    std.sys.PipeChild.close_stdin(mut child)
+                    res
+                }
+            }
+        }
+        if write_err is .Some(e) && !(e.kind is std.sys.IoKind.BrokenPipe) {
+            std.sys.PipeChild.abort(move child)
+            fail PkgFault { why: "$exe failed" }
+        }
+        let out_buf = std.bytes.Bytes.new()
+        let read_err: Option<std.sys.IoError> = if write_err is .None {
+            try {
+                loop {
+                    let n = std.sys.PipeChild.read_some(mut child, mut out_buf)?
+                    if n == 0u64 { break }
+                    if out_buf.len() > std.sys.MAX_CAPTURE_BYTES {
+                        fail std.sys.io_of(27i32, exe)
+                    }
+                }
+                .None
+            } catch { e => .Some(e) }
+        } else {
+            .None
+        }
+        if read_err is .Some(_) {
+            std.sys.PipeChild.abort(move child)
+            fail PkgFault { why: "$exe failed" }
+        }
+        let done = try { std.sys.PipeChild.close(move child)? } catch { _ => fail PkgFault { why: "$exe failed" } }
+        if write_err is .Some(_) {
+            fail pkg_git_nonzero_fault(exe, done.stderr, proto)
+        }
+        (done, out_buf.into_vec())
+    }
+    match closed.status {
+        std.sys.Exit.Code { code } if code == 0 => raw_out
+        _ => fail pkg_git_nonzero_fault(exe, closed.stderr, proto)
+    }
+}
+
+priv fn pkg_git_url_proto(url: str, local: PkgGitLocal) -> PkgGitProto needs { std.os.Libc } fails { PkgFault } {
+    if !pkg_arg_ok(url) { fail PkgFault { why: "unsafe or missing Git URL" } }
+    let local_ok = local is PkgGitLocal.Allow || pkg_allow_local()
+    if !pkg_url_ok(url, local_ok) { fail PkgFault { why: "unsafe or disallowed Git URL: $url" } }
+    if local_ok && pkg_local_target(url) { PkgGitProto.File } else { PkgGitProto.Https }
+}
+
+priv fn pkg_git_lstat_opt(path: str, label: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { PkgFault } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is std.sys.IoKind.NotFound { return .None }
+            fail PkgFault { why: "cannot inspect $label $err_path: $kind" }
+        }
+    }
+}
+
+priv fn pkg_git_check_dir_not_symlink(st: std.sys.Stat, path: str, label: str) fails { PkgFault } {
+    if st.kind is std.sys.FileKind.Symlink {
+        fail PkgFault { why: "refusing symlinked $label: $path" }
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail PkgFault { why: "$label path is not a directory: $path" }
+    }
+}
+
+/// Verify `git_root` (`<cache>/git`) is not a symlink via `lstat`, allowing ancestor symlinks
+/// of `cache` itself (such as `/var -> /private/var`). When `create` is true, ensures `cache`
+/// exists, creates `git_root` if missing, and re-checks it with `lstat`.
+priv fn pkg_git_ensure_root(cache: str, git_root: str, create: bool) needs { std.sys.Fs } fails { PkgFault } {
+    if !create {
+        if pkg_git_lstat_opt(git_root, "Git cache directory")? is .Some(st) {
+            pkg_git_check_dir_not_symlink(st, git_root, "Git cache directory")?
+        }
+        return
+    }
+    let cache_clean = std.path.trim_dir_in(std.path.host_flavor(), cache)
+    try { blood.host.make_cache_dir_all(cache_clean)? } catch {
+        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create package cache directory $path: $kind" }
+    }
+    if pkg_git_lstat_opt(git_root, "Git cache directory")? is .Some(st) {
+        pkg_git_check_dir_not_symlink(st, git_root, "Git cache directory")?
+        return
+    }
+    try { std.sys.Fs.create_dir_mode(git_root, 0o700)? } catch {
+        std.sys.IoError { kind, path } => {
+            if !(kind is std.sys.IoKind.Exists) {
+                fail PkgFault { why: "cannot create Git cache directory $path: $kind" }
+            }
+        }
+    }
+    let .Some(created) = pkg_git_lstat_opt(git_root, "Git cache directory")? else {
+        fail PkgFault { why: "Git cache directory vanished after creation: $git_root" }
+    }
+    pkg_git_check_dir_not_symlink(created, git_root, "Git cache directory")?
+}
+
+priv fn pkg_git_mirror_ready(mirror: str) -> bool needs { std.sys.Fs } fails { PkgFault } {
+    let clean = blood.drive_core.trim_trailing_seps(mirror)
+    let .Some(st) = pkg_git_lstat_opt(clean, "Git mirror")? else { return false }
+    pkg_git_check_dir_not_symlink(st, clean, "Git mirror")?
+    let head_path = "$clean/HEAD"
+    let .Some(head_st) = pkg_git_lstat_opt(head_path, "Git mirror HEAD")? else {
+        fail PkgFault { why: "Git mirror directory is incomplete (missing HEAD): $clean" }
+    }
+    if head_st.kind is std.sys.FileKind.Symlink {
+        fail PkgFault { why: "refusing symlinked Git mirror HEAD: $head_path" }
+    }
+    if !(head_st.kind is std.sys.FileKind.File) {
+        fail PkgFault { why: "Git mirror HEAD is not a regular file: $head_path" }
+    }
+    true
+}
+
+priv fn pkg_git_clone_mirror_locked(git_root: str, mirror: str, url: str, proto: PkgGitProto) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
+    if pkg_git_mirror_ready(mirror)? { return }
+    let tmp = try { std.os.temp_dir(git_root, "mirror")? } catch {
+        std.os.Errno { code } => fail PkgFault { why: "cannot create Git mirror staging directory: errno $code" }
+    }
+    defer pkg_git_remove_tree(tmp)
+    let staged = "$tmp/repo.git"
+    let partial_ok = (try pkg_cache_git(["clone", "--bare", "--no-hardlinks", "--no-local", "--filter=blob:none", "--", url.clone(), staged.clone()], proto)).is_ok()
+    if !partial_ok {
+        pkg_git_remove_tree(staged)
+        let _ = pkg_cache_git(["clone", "--bare", "--no-hardlinks", "--no-local", "--", url.clone(), staged.clone()], proto)?
+    }
+    try { std.sys.Fs.rename(staged, mirror)? } catch {
+        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot publish Git mirror $path: $kind" }
+    }
+}
+
+/// Ensure the persistent bare Git mirror for `url` exists under `<cache>/git/<64hex>.git`,
+/// returning its path. When `offline` is true, never clones or touches the network and fails if
+/// the mirror is absent. Mutations are serialized via an exclusive `flock` on the sibling `.lock`
+/// file and staged into a temporary sibling before atomic rename.
+priv fn pkg_git_ensure_mirror(cache: str, url: str, offline: bool, local: PkgGitLocal) -> str needs { std.os.Libc } fails { PkgFault } {
+    if cache == "" { fail PkgFault { why: "package cache root is empty" } }
+    let proto = pkg_git_url_proto(url, local)?
+    let git_root = pkg_git_cache_dir(cache)
+    let mirror = pkg_git_mirror_dir(cache, url)
+    provide { std.sys.SystemFs } {
+        if offline {
+            pkg_git_ensure_root(cache, git_root, false)?
+            if pkg_git_mirror_ready(mirror)? { return mirror }
+            fail PkgFault { why: "Git mirror unavailable offline for $url" }
+        }
+        pkg_git_ensure_root(cache, git_root, true)?
+        let lock_fd = pkg_git_lock_acquire(pkg_git_mirror_lock(cache, url))?
+        defer pkg_git_lock_release(move lock_fd)
+        pkg_git_clone_mirror_locked(git_root, mirror, url, proto)?
+        mirror
+    }
+}
+
+priv fn pkg_git_local_commit(mirror: str, spec: str) -> Option<str> needs { std.os.Libc } {
+    let out = try {
+        pkg_cache_git(["--git-dir", mirror.clone(), "rev-parse", "--verify", "--quiet", "--end-of-options", "${spec}^{commit}"], PkgGitProto.None)?
+    } catch {
+        PkgFault { .. } => return .None
+    }
+    if pkg_git_is_commit_sha(out) { .Some(out) } else { .None }
+}
+
+priv fn pkg_git_local_resolve_ref(mirror: str, rev: str) -> Option<str> needs { std.os.Libc } {
+    if pkg_git_is_commit_sha(rev) || rev == "HEAD" || rev.starts_with("refs/") {
+        return pkg_git_local_commit(mirror, rev)
+    }
+    if pkg_git_local_commit(mirror, "refs/tags/$rev") is .Some(sha) { return .Some(sha) }
+    if pkg_git_local_commit(mirror, "refs/heads/$rev") is .Some(sha) { return .Some(sha) }
+    pkg_git_local_commit(mirror, rev)
+}
+
+priv enum PkgGitMirrorQuery {
+    Ref(str),
+    Commit(str),
+}
+
+priv enum PkgGitMirrorLookup {
+    Absent,
+    Miss,
+    Hit(str),
+}
+
+/// Look up a ref or commit in an existing bare mirror under an optional shared mirror lock.
+/// Performs a single `lstat` on `<cache>/git` (rejecting symlinks and non-directories without
+/// creating `<cache>/git` or `.lock` when `<cache>/git` is absent; when `<cache>/git` exists, is
+/// writable, and `access` is `.ReadWrite`, acquiring the optional sibling lock before
+/// `pkg_git_mirror_ready` may create an empty `.lock` even if the mirror is absent, while
+/// `.ReadOnly` never creates `.lock`), treats concurrent removal of `<cache>/git` before opening
+/// `.lock` as `Absent`, and releases any acquired shared lock before returning.
+priv fn pkg_git_lookup_mirror_shared(
+    cache: str,
+    url: str,
+    query: PkgGitMirrorQuery,
+    access: blood.host.CacheAccess = .ReadWrite,
+) -> PkgGitMirrorLookup needs { std.sys.Fs, std.os.Libc } fails { PkgFault } {
+    if cache == "" { return PkgGitMirrorLookup.Absent }
+    let git_root = pkg_git_cache_dir(cache)
+    let .Some(st) = pkg_git_lstat_opt(git_root, "Git cache directory")? else {
+        return PkgGitMirrorLookup.Absent
+    }
+    pkg_git_check_dir_not_symlink(st, git_root, "Git cache directory")?
+    let mirror = pkg_git_mirror_dir(cache, url)
+    let lock_path = pkg_git_mirror_lock(cache, url)
+    let mirror_lock: Option<std.os.Fd> = try {
+        pkg_git_lock_acquire_shared_opt(lock_path, access)?
+    } catch {
+        PkgFault { why } => {
+            if pkg_git_lstat_opt(git_root, "Git cache directory")? is Option.None {
+                return PkgGitMirrorLookup.Absent
+            }
+            fail PkgFault { why }
+        }
+    }
+    defer { pkg_git_lock_release_opt(move mirror_lock) }
+    if !pkg_git_mirror_ready(mirror)? {
+        return PkgGitMirrorLookup.Absent
+    }
+    let found: Option<str> = match query {
+        .Ref(r) => pkg_git_local_resolve_ref(mirror, r)
+        .Commit(c) => pkg_git_local_commit(mirror, c)
+    }
+    match found {
+        .Some(sha) => PkgGitMirrorLookup.Hit(sha)
+        .None => PkgGitMirrorLookup.Miss
+    }
+}
+
+/// Parse `git ls-remote` output (`<sha>\t<refname>`) and pick the best match for `want_ref`,
+/// preferring peeled annotated tags (`^{}`) over tag objects and tags over branches.
+/// Returns `(fetch_ref, commit_sha)`.
+priv fn pkg_git_parse_ls_remote(output: str, want_ref: str) -> Option<(str, str)> {
+    let best_rank: u64 = 99
+    let best_kind = LsRemoteRefKind.Empty
+    let best_sha = ""
+    let is_head = want_ref == "HEAD"
+    let is_full = want_ref.starts_with("refs/")
+    let want_peeled = "${want_ref}^{}"
+    let tag_ref = "refs/tags/$want_ref"
+    let tag_peeled = "refs/tags/${want_ref}^{}"
+    let head_ref = "refs/heads/$want_ref"
+    for raw_line in output.split("\n") {
+        let line = raw_line.trim()
+        if line == "" { continue }
+        let tab = std.text.find_byte_in(line, 0, line.len(), '\t')
+        if tab >= line.len() { continue }
+        let sha = line[0..tab]
+        let name = line[tab + 1..line.len()]
+        if !pkg_git_is_commit_sha(sha) { continue }
+        let (rank, kind): (u64, LsRemoteRefKind) = if is_head {
+            if name == "HEAD" { (1, .Head) } else { (99, .Empty) }
+        } else if is_full {
+            if name == want_peeled { (1, .Exact) }
+            else if name == want_ref { (2, .Exact) }
+            else { (99, .Empty) }
+        } else {
+            if name == tag_peeled { (1, .Tag) }
+            else if name == tag_ref { (2, .Tag) }
+            else if name == head_ref { (3, .Branch) }
+            else if name == want_peeled { (4, .Exact) }
+            else if name == want_ref { (5, .Exact) }
+            else { (99, .Empty) }
+        }
+        if rank < best_rank {
+            best_rank = rank
+            best_kind = kind
+            best_sha = sha.clone()
+        }
+    }
+    match best_kind {
+        .Empty => .None
+        .Head => .Some(("HEAD", best_sha))
+        .Exact => .Some((want_ref.clone(), best_sha))
+        .Tag => .Some((tag_ref, best_sha))
+        .Branch => .Some((head_ref, best_sha))
+    }
+}
+
+priv fn pkg_git_verify_origin(mirror: str, url: str) needs { std.os.Libc } fails { PkgFault } {
+    let origin = pkg_cache_git(["--git-dir", mirror.clone(), "config", "--get", "--", "remote.origin.url"], PkgGitProto.None)?
+    if origin != url {
+        fail PkgFault { why: "Git mirror origin mismatch for $mirror" }
+    }
+}
+
+/// Refuse HTTPS operations when `mirror`'s local Git config (including `[include]`) rewrites `url`
+/// or `origin` (for example via `url.<base>.insteadOf` or duplicate `remote.origin.url` entries) or
+/// overrides `http.followRedirects` for `url` via a URL-specific `http.<url>.followRedirects` entry,
+/// which Git's `urlmatch` precedence applies ahead of the unscoped `-c http.followRedirects=false`.
+priv fn pkg_git_check_no_redirect_override(mirror: str, url: str) needs { std.os.Libc } fails { PkgFault } {
+    for target in [url.clone(), "origin"] {
+        let resolved = pkg_cache_git(
+            ["--git-dir", mirror.clone(), "ls-remote", "--get-url", "--", target.clone()],
+            PkgGitProto.None,
+        )?
+        if resolved != url {
+            fail PkgFault { why: "Git mirror $mirror effective URL mismatch (refusing redirect or rewrite override)" }
+        }
+    }
+    let val = try {
+        pkg_cache_git(
+            ["--git-dir", mirror.clone(), "config", "--includes", "--type=bool", "--get-urlmatch", "--", "http.followRedirects", url.clone()],
+            PkgGitProto.None,
+        )?
+    } catch {
+        PkgFault { why } => fail PkgFault { why: "Git mirror $mirror overrides http.followRedirects (expected false): $why" }
+    }
+    if val != "false" {
+        fail PkgFault { why: "Git mirror $mirror overrides http.followRedirects (expected false)" }
+    }
+}
+
+/// Persist only `HEAD`, `refs/heads/*`, and `refs/tags/*` in the shared bare mirror. Other full
+/// ref names (such as `refs/pull/*` or `refs/replace/*`) still resolve online without writing into
+/// the mirror's ref namespaces.
+priv fn pkg_git_update_cached_ref(mirror: str, fetch_ref: str, sha: str) needs { std.os.Libc } fails { PkgFault } {
+    if fetch_ref == "HEAD" {
+        let _ = pkg_cache_git(["--git-dir", mirror.clone(), "update-ref", "--no-deref", "HEAD", sha.clone()], PkgGitProto.None)?
+        return
+    }
+    if fetch_ref.starts_with("refs/heads/") || fetch_ref.starts_with("refs/tags/") {
+        if pkg_git_local_commit(mirror, fetch_ref) is .Some(cur) && cur == sha { return }
+        let _ = pkg_cache_git(["--git-dir", mirror.clone(), "update-ref", "--no-deref", fetch_ref.clone(), sha.clone()], .None)?
+    }
+}
+
+/// Whether `rev` is 4..=40 ASCII hex digits (an abbreviated or non-lowercase commit SHA when
+/// [[pkg_git_is_commit_sha]] is false).
+priv fn pkg_git_looks_like_sha(rev: str) -> bool {
+    let n = rev.len()
+    if n < 4 || n > 40 { return false }
+    for i in 0..n {
+        let b = rev.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pkg_git_missing_rev_why(rev: str, url: str) -> str {
+    if pkg_git_looks_like_sha(rev) {
+        if rev.len() == 40 {
+            return "Git revision '$rev' not found as a ref in $url; commit SHAs must be 40 lowercase hexadecimal characters"
+        }
+        return "Git revision '$rev' not found as a ref in $url; if it is an abbreviated commit hash, pass the full 40-character lowercase commit SHA"
+    }
+    "Git revision '$rev' not found in $url"
+}
+
+/// Resolve `rev` (a 40-char commit SHA, tag, branch, `HEAD`, or `refs/...`) for `url` to an exact
+/// 40-character lowercase hex commit SHA present in the mirror.
+/// - When `offline` is true, never invokes `clone`, `fetch`, or `ls-remote`; returns the cached
+///   commit or fails cleanly (and never creates a missing `.lock` when `access` is `.ReadOnly`).
+/// - When `offline` is false and `rev` is already a local 40-char commit SHA, returns it with zero
+///   network calls.
+/// - For named refs, runs `git ls-remote` first and skips `git fetch` when the resolved commit is
+///   already present locally.
+priv fn pkg_git_resolve_rev(
+    cache: str,
+    url: str,
+    rev: str,
+    offline: bool,
+    local: PkgGitLocal,
+    access: blood.host.CacheAccess = .ReadWrite,
+) -> str needs { std.os.Libc } fails { PkgFault } {
+    if cache == "" { fail PkgFault { why: "package cache root is empty" } }
+    let proto = pkg_git_url_proto(url, local)?
+    if !pkg_git_ref_ok(rev) { fail PkgFault { why: "unsafe or invalid Git revision: $rev" } }
+    let git_root = pkg_git_cache_dir(cache)
+    let mirror = pkg_git_mirror_dir(cache, url)
+    provide { std.sys.SystemFs } {
+        if offline {
+            match pkg_git_lookup_mirror_shared(cache, url, .Ref(rev.clone()), access)? {
+                .Hit(sha) => return sha
+                .Absent => fail PkgFault { why: "Git revision '$rev' for $url is unavailable offline (mirror absent)" }
+                .Miss => fail PkgFault { why: "Git revision '$rev' for $url is unavailable offline" }
+            }
+        }
+        if pkg_git_is_commit_sha(rev) {
+            let hit = pkg_git_lookup_mirror_shared(cache, url, .Commit(rev.clone()), access)?
+            if hit is .Hit(sha) {
+                return sha
+            }
+        }
+        pkg_git_ensure_root(cache, git_root, true)?
+        let lock_fd = pkg_git_lock_acquire(pkg_git_mirror_lock(cache, url))?
+        defer pkg_git_lock_release(move lock_fd)
+        pkg_git_clone_mirror_locked(git_root, mirror, url, proto)?
+        if pkg_git_is_commit_sha(rev) {
+            if pkg_git_local_commit(mirror, rev) is .Some(sha) { return sha }
+            pkg_git_verify_origin(mirror, url)?
+            if proto is PkgGitProto.Https { pkg_git_check_no_redirect_override(mirror, url)? }
+            let _ = pkg_cache_git(["--git-dir", mirror.clone(), "fetch", "--no-tags", "--refmap=", "--", "origin", rev.clone()], proto)?
+            if pkg_git_local_commit(mirror, "FETCH_HEAD") is .Some(sha) && sha == rev { return sha }
+            fail PkgFault { why: "Git commit '$rev' not found in $url" }
+        }
+        let ls_args: Vec<str> = ["--git-dir", mirror.clone(), "ls-remote", "--", url.clone()]
+        if rev == "HEAD" {
+            ls_args.push("HEAD")
+        } else if rev.starts_with("refs/") {
+            ls_args.push(rev.clone())
+            ls_args.push("${rev}^{}")
+        } else {
+            ls_args.push(rev.clone())
+            ls_args.push("${rev}^{}")
+            ls_args.push("refs/tags/$rev")
+            ls_args.push("refs/tags/${rev}^{}")
+            ls_args.push("refs/heads/$rev")
+        }
+        if proto is PkgGitProto.Https { pkg_git_check_no_redirect_override(mirror, url)? }
+        let ls_out = pkg_cache_git(ls_args, proto)?
+        let .Some((fetch_ref, remote_sha)) = pkg_git_parse_ls_remote(ls_out, rev) else {
+            fail PkgFault { why: pkg_git_missing_rev_why(rev, url) }
+        }
+        if pkg_git_local_commit(mirror, remote_sha) is .Some(sha) && sha == remote_sha {
+            pkg_git_update_cached_ref(mirror, fetch_ref, sha)?
+            return sha
+        }
+        pkg_git_verify_origin(mirror, url)?
+        let _ = pkg_cache_git(["--git-dir", mirror.clone(), "fetch", "--no-tags", "--refmap=", "--", "origin", fetch_ref.clone()], proto)?
+        if pkg_git_local_commit(mirror, "FETCH_HEAD") is .Some(sha) && sha == remote_sha {
+            pkg_git_update_cached_ref(mirror, fetch_ref, sha)?
+            return sha
+        }
+        fail PkgFault { why: "Git revision '$rev' moved or could not be fetched at expected commit $remote_sha in $url" }
+    }
+}

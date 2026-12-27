@@ -1,0 +1,886 @@
+/// Independent, always-on BIR rewrite validator for `blood.emit`'s quick dev-backend
+/// optimizer (`quick_opt`).
+///
+/// Validates a candidate `(before, after)` pair strictly against explicit
+/// [[RewriteWitness]] records:
+/// 1. Exact signature, register-type, metadata/contract, block-count, and block-metadata equality
+///    (plus terminator equality for every non-threaded block).
+/// 2. Single-pass witness soundness: either all `Sroa` witnesses (in-range, disjoint, pure-scalar
+///    `Struct`/`Tuple` slots with matching appended `field_slots`, zero leftover references) or all
+///    `JumpToMatch` witnesses (each `pred_bb`'s unconditional `Jump` to `join_bb` threaded to the
+///    exact resolved `target_bb` for a proven plain-enum `variant_idx`, either via a pure
+///    register/`LoadPlace` dispatch or a K2 `TakeSlot` move chain with optional payload-extraction
+///    trampoline forwarding), or all `ByteLoadMerge` witnesses (single-block 4/8-byte LE shift-or
+///    trees of proved byte loads replaced by `LoadLe { bounds: .Proved }`).
+/// 3. Lockstep per-block instruction and `FnOwnership` correspondence (allowing only witnessed
+///    rewrites and monotonic `Maybe` -> `Init`/`Uninit` entry narrowing on reachable plain slots).
+/// 4. Full layered BIR verification via [[blood.prove.VerifiedModule.check_unit]].
+namespace blood.emit;
+
+/// Closed witness enum describing one verified rewrite step.
+priv enum RewriteWitness {
+    Sroa(SroaWitness)
+    JumpToMatch(JumpToMatchWitness)
+    ByteLoadMerge(ByteLoadMergeWitness)
+    Inline(InlineWitness)
+}
+
+/// Witness that the direct `BirOp.Call` at `(call_block, call_inst)` invoking `callee_def` was
+/// inlined from `leaves[leaf_idx]` into `entry_block..cont_block`, continuing in `cont_block`,
+/// with freshly appended non-aliased callee slots starting at `slot_base`, freshly appended callee
+/// registers starting at `reg_base`, and optional multi-return/aggregate join slot `res_slot`.
+@derive(Copy)
+priv struct InlineWitness {
+    call_block: u32
+    call_inst: u32
+    callee_def: u32
+    leaf_idx: u32
+    entry_block: u32
+    cont_block: u32
+    slot_base: u32
+    reg_base: u32
+    res_slot: Option<u32>
+}
+
+/// Witness that a single-block 4-byte (`u32`) or 8-byte (`u64`) little-endian byte-load `BitOr`
+/// tree rooted at `(block, root_inst)` was merged into `LoadLe { bounds: .Proved }` reading
+/// `src_reg` at `index_reg`. For indexed `LoadPlace` slice loads, `src_reg` names the freshly
+/// appended register holding the slice slot loaded immediately before `LoadLe`.
+@derive(Copy)
+priv struct ByteLoadMergeWitness {
+    block: u32
+    root_inst: u32
+    is_u64: bool
+    src_reg: u32
+    index_reg: u32
+}
+
+/// Witness that `pred_bb`'s unconditional `Jump` to `join_bb` was threaded directly to
+/// `target_bb` using the known enum `variant_idx` produced in `pred_bb`.
+@derive(Copy)
+priv struct JumpToMatchWitness {
+    pred_bb: u32
+    join_bb: u32
+    target_bb: u32
+    variant_idx: u32
+}
+
+/// Witness that `old_slot` (a pure-scalar `Struct` or `Tuple` local/temp) was split into the
+/// appended scalar slots `field_slots`, one per field in declaration order.
+priv struct SroaWitness {
+    old_slot: u32
+    field_slots: Vec<u32>
+}
+
+/// Reason [[check_bir_rewrite_vm]] rejected a candidate rewrite.
+@derive(Copy, Eq)
+priv enum RewriteRefusal {
+    VerifierFailed
+    SignatureMismatch
+    ContractMismatch
+    BlockCountMismatch
+    TerminatorMismatch
+    InvalidWitness
+    SlotMismatch
+    OwnershipMismatch
+    SideEffectMismatch
+}
+
+priv const CBR_MAX_SROA_FIELDS: u64 = 8u64
+priv const CBR_MAX_SROA_ALIGN: u32 = 16u32
+
+priv struct CbrAggShape {
+    priv agg_ty: u32
+    priv is_struct: bool
+    priv struct_def: u32
+    priv field_tys: Vec<u32>
+}
+
+priv fn cbr_is_trap_filler(blk: compiler.BirBlock, entry: Vec<compiler.SlotState>) -> bool {
+    if blk.insts.len() != 0u64 || !(blk.term is .Trap) { return false }
+    for st in entry {
+        if !(st is .Maybe) { break false }
+    } else { true }
+}
+
+priv fn cbr_scalar_field_ok(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let ti = ty.to_u64()
+    if ti >= types.len() { return false }
+    match types[ti] {
+        .Bool => true
+        .Scalar { scalar } => !(scalar is .F16) && compiler.bit_width(scalar) <= 64u64
+        _ => false
+    }
+}
+
+priv fn cbr_sroa_shape(m: compiler.BirModule, vm: blood.prove.VerifiedModule, ty: u32) -> Option<CbrAggShape> {
+    let ti = ty.to_u64()
+    if ti >= m.types.len() { return .None }
+    match m.types[ti] {
+        .Struct { def } => {
+            let si = vm.struct_row(def)?
+            if si.to_u64() >= m.structs.len() { return .None }
+            let st = m.structs[si.to_u64()]
+            if st.linear || st.interior_mut || st.align > CBR_MAX_SROA_ALIGN { return .None }
+            match st.repr {
+                .Default | .Transparent => ()
+                .C { nopad } => if nopad { return .None }
+                .Union | .Tag | .TargetInt => return .None
+            }
+            let nf = st.fields.len()
+            if nf == 0u64 || nf > CBR_MAX_SROA_FIELDS { return .None }
+            let field_tys: Vec<u32> = Vec.with_capacity(nf)
+            for f in st.fields {
+                if f.align > CBR_MAX_SROA_ALIGN || !cbr_scalar_field_ok(m.types, f.ty) { return .None }
+                field_tys.push(f.ty)
+            }
+            .Some(CbrAggShape { agg_ty: ty, is_struct: true, struct_def: def, field_tys })
+        }
+        .Tuple { items } => {
+            let nf = items.len()
+            if nf == 0u64 || nf > CBR_MAX_SROA_FIELDS { return .None }
+            for ft in items {
+                if !cbr_scalar_field_ok(m.types, ft) { return .None }
+            }
+            .Some(CbrAggShape { agg_ty: ty, is_struct: false, struct_def: 0u32, field_tys: items.clone() })
+        }
+        _ => .None
+    }
+}
+
+priv fn cbr_inst_meta_eq(a: compiler.BirInst, b: compiler.BirInst) -> bool {
+    a.origin == b.origin && a.body_start == b.body_start && a.body_len == b.body_len
+}
+
+priv fn cbr_load_copy_matches(
+    own: Option<compiler.OwnershipOp>,
+    dst: u32,
+    root: u32,
+    field_idx: u64,
+    field_ty: u32,
+) -> bool {
+    let .Some(.Copy { dst: cdst, access: .Root { at } }) = own else { return false }
+    if cdst != dst || at.root != root || at.projections.len() != 1u64 { return false }
+    match at.projections[0] {
+        .Field { field_idx: cfi, field_ty: cft } => cfi == field_idx && cft == field_ty
+        _ => false
+    }
+}
+
+priv fn cbr_after_load_own_ok(
+    before_is_copy: bool,
+    after_own: Option<compiler.OwnershipOp>,
+    dst: u32,
+    field_slot: u32,
+) -> bool {
+    if !before_is_copy { return after_own is .None }
+    let .Some(.Copy { dst: adst, access: .Root { at } }) = after_own else { return false }
+    adst == dst && at.root == field_slot && at.projections.len() == 0u64
+}
+
+priv fn cbr_unreach_store_changes_ok(
+    changes: Vec<compiler.SlotChange>,
+    fs: u32,
+    old_ns: u64,
+    mut unreach_init: Vec<bool>,
+) -> bool {
+    let k = fs.to_u64() - old_ns
+    if !unreach_init[k] {
+        unreach_init[k] = true
+        changes.len() == 1u64 && changes[0].slot == fs && changes[0].state is .Init
+    } else {
+        changes.len() == 0u64
+    }
+}
+
+priv fn cbr_changes_only_slot(changes: Vec<compiler.SlotChange>, slot: u32) -> bool {
+    for ch in changes {
+        if ch.slot != slot { break false }
+    } else { true }
+}
+
+priv fn cbr_changes_touch_any_old(changes: Vec<compiler.SlotChange>, old_to_w: Vec<u32>) -> bool {
+    let old_ns = old_to_w.len()
+    for ch in changes {
+        let su = ch.slot.to_u64()
+        if su < old_ns && old_to_w[su] != std.u32.MAX { break true }
+    } else { false }
+}
+
+priv fn cbr_changes_init_or_empty(changes: Vec<compiler.SlotChange>, slot: u32) -> bool {
+    if changes.len() == 0u64 { return true }
+    if changes.len() != 1u64 { return false }
+    changes[0].slot == slot && changes[0].state is .Init
+}
+
+priv fn cbr_make_fields(op: compiler.BirOp, dst_want: u32, shape: CbrAggShape) -> Option<Vec<u32>> {
+    match op {
+        .MakeStruct { dst, struct_hash, fields } if shape.is_struct && dst == dst_want && struct_hash == shape.struct_def && fields.len() == shape.field_tys.len() => .Some(fields.clone())
+        .MakeTuple { dst, ty, elems } if !shape.is_struct && dst == dst_want && ty == shape.agg_ty && elems.len() == shape.field_tys.len() => .Some(elems.clone())
+        _ => .None
+    }
+}
+
+priv fn cbr_check_counted_entries(
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    old_to_w: Vec<u32>,
+    reached: Vec<bool>,
+) -> Option<RewriteRefusal> {
+    let .Some(bo) = before.counted else { return .None }
+    let .Some(ao) = after.counted else { return .Some(.OwnershipMismatch) }
+    let old_ns = before.slots.len()
+    let new_ns = after.slots.len()
+    let nb = before.blocks.len()
+    for bi in 0..nb {
+        let bblk = bo.blocks[bi]
+        let ablk = ao.blocks[bi]
+        if !cbr_u32_vec_eq(bblk.dead_on_entry, ablk.dead_on_entry) {
+            return .Some(.OwnershipMismatch)
+        }
+        if cbr_is_trap_filler(before.blocks[bi], bblk.entry) {
+            for st in ablk.entry {
+                if !(st is .Maybe) { return .Some(.OwnershipMismatch) }
+            }
+        } else {
+            for s in 0..old_ns {
+                if old_to_w[s] != std.u32.MAX {
+                    if !(ablk.entry[s] is .Uninit) { return .Some(.OwnershipMismatch) }
+                } else if !cbr_slot_state_eq(bblk.entry[s], ablk.entry[s]) {
+                    return .Some(.OwnershipMismatch)
+                }
+            }
+            if !reached[bi] {
+                for s in old_ns..new_ns {
+                    if !(ablk.entry[s] is .Uninit) { return .Some(.OwnershipMismatch) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn cbr_after_mentions_old(after: compiler.BirFunction, old_to_w: Vec<u32>, mut loc: compiler.LocalOperands) -> bool {
+    let old_ns = old_to_w.len()
+    for blk in after.blocks {
+        for inst in blk.insts {
+            cbr_clear_locals(mut loc)
+            compiler.BirIds.push_locals(inst.op, mut loc)
+            if inst.ownership is .Some(own_op) {
+                compiler.BirIds.push_locals(own_op, mut loc)
+            }
+            for s in loc.slots {
+                if s.to_u64() < old_ns && old_to_w[s.to_u64()] != std.u32.MAX { return true }
+            }
+            for s in loc.writes {
+                if s.to_u64() < old_ns && old_to_w[s.to_u64()] != std.u32.MAX { return true }
+            }
+        }
+        cbr_clear_locals(mut loc)
+        compiler.BirIds.push_locals(blk.term, mut loc)
+        for s in loc.slots {
+            if s.to_u64() < old_ns && old_to_w[s.to_u64()] != std.u32.MAX { return true }
+        }
+        for s in loc.writes {
+            if s.to_u64() < old_ns && old_to_w[s.to_u64()] != std.u32.MAX { return true }
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv enum CbrWitnessKind {
+    Sroa
+    JumpToMatch
+    ByteLoadMerge
+    Inline
+    Mixed
+}
+
+priv struct CbrSroaPlan {
+    priv old_to_w: Vec<u32>
+    priv shapes: Vec<CbrAggShape>
+}
+
+priv fn cbr_check_counted_header(
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    allow_appended_regs: bool,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    let .Some(bo) = before.counted else {
+        if after.counted is .Some { return .Some(.OwnershipMismatch) }
+        return .None
+    }
+    let .Some(ao) = after.counted else { return .Some(.OwnershipMismatch) }
+    if !compiler.counted_bounds_ok(bo, before) || !compiler.counted_bounds_ok(ao, after) {
+        return .Some(.OwnershipMismatch)
+    }
+    if allow_appended_regs {
+        if ao.regs.len() < bo.regs.len() { return .Some(.OwnershipMismatch) }
+        for ri in 0..bo.regs.len() {
+            if !cbr_rc_eq(bo.regs[ri], ao.regs[ri]) { return .Some(.OwnershipMismatch) }
+        }
+    } else if !cbr_pack_eq(bo.regs, ao.regs, mut sc) {
+        return .Some(.OwnershipMismatch)
+    }
+    .None
+}
+
+priv fn cbr_classify_witnesses(witnesses: Vec<RewriteWitness>) -> CbrWitnessKind {
+    let kinds: u8 = 0u8
+    for w in witnesses {
+        kinds = kinds | match w {
+            .Sroa => 1u8
+            .JumpToMatch => 2u8
+            .ByteLoadMerge => 4u8
+            .Inline => 8u8
+        }
+    }
+    if kinds == 0u8 || kinds == 1u8 { return .Sroa }
+    if kinds == 2u8 { return .JumpToMatch }
+    if kinds == 4u8 { return .ByteLoadMerge }
+    if kinds == 8u8 { return .Inline }
+    .Mixed
+}
+
+priv fn cbr_sroa_blocked_slots(
+    old_ns: u64,
+    params: Vec<compiler.BirParam>,
+    wired: Vec<compiler.BirWiredEntry>,
+) -> Vec<bool> {
+    let blocked: Vec<bool> = Vec.filled(old_ns, false)
+    for p in params {
+        let su = p.slot.to_u64()
+        if su < old_ns { blocked[su] = true }
+    }
+    for entry in wired {
+        for lvl in entry.wired.levels {
+            for (a, b) in lvl.slots {
+                let au = a.to_u64()
+                if au < old_ns { blocked[au] = true }
+                let bu = b.to_u64()
+                if bu < old_ns { blocked[bu] = true }
+            }
+            for st in lvl.states {
+                let su = st.state.place.root.to_u64()
+                if su < old_ns { blocked[su] = true }
+            }
+        }
+    }
+    blocked
+}
+
+priv fn cbr_check_sroa_slots(
+    m: compiler.BirModule, before: compiler.BirFunction, after: compiler.BirFunction,
+    witnesses: Vec<RewriteWitness>, vm: blood.prove.VerifiedModule, mut sc: CbrPackScratch, mut plan: CbrSroaPlan,
+) -> Option<RewriteRefusal> {
+    let old_ns = before.slots.len()
+    let new_ns = after.slots.len()
+    let nw = witnesses.len()
+    let new_claimed: Vec<bool> = Vec.filled(new_ns - old_ns, false)
+    let blocked: Vec<bool> = if nw > 0u64 && old_ns > 0u64 && (before.params.len() > 0u64 || before.wired.len() > 0u64) {
+        cbr_sroa_blocked_slots(old_ns, before.params, before.wired)
+    } else {
+        []
+    }
+    let total_new: u64 = 0u64
+
+    for wi in 0..nw {
+        let .Sroa(w) = witnesses[wi] else { return .Some(.InvalidWitness) }
+        let os = w.old_slot.to_u64()
+        if os >= old_ns || plan.old_to_w[os] != std.u32.MAX { return .Some(.InvalidWitness) }
+        let slot = before.slots[os]
+        if slot.id != w.old_slot || !(slot.kind is .Local | .Temp) || slot.guarded
+            || !(slot.ownership is .Ordinary)
+            || (os < blocked.len() && blocked[os])
+        {
+            return .Some(.InvalidWitness)
+        }
+        if before.counted is .Some(bo) {
+            if bo.slots[os].borrowed || bo.slots[os].needs_zero { return .Some(.InvalidWitness) }
+        }
+        let .Some(shape) = cbr_sroa_shape(m, vm, slot.ty) else { return .Some(.InvalidWitness) }
+        let nf = shape.field_tys.len()
+        if w.field_slots.len() != nf { return .Some(.InvalidWitness) }
+        for fi in 0..nf {
+            let fs = w.field_slots[fi]
+            let fsu = fs.to_u64()
+            if fsu < old_ns || fsu >= new_ns || new_claimed[fsu - old_ns] {
+                return .Some(.InvalidWitness)
+            }
+            new_claimed[fsu - old_ns] = true
+            let fslot = after.slots[fsu]
+            if fslot.id != fs || !(fslot.kind is .Local | .Temp) || fslot.guarded
+                || !(fslot.ownership is .Ordinary) || fslot.ty != shape.field_tys[fi]
+            {
+                return .Some(.SlotMismatch)
+            }
+            if after.counted is .Some(ao) {
+                if ao.slots[fsu].borrowed || ao.slots[fsu].needs_zero { return .Some(.OwnershipMismatch) }
+            }
+        }
+        plan.old_to_w[os] = wi.to_u32()
+        total_new += nf
+        plan.shapes.push(shape)
+    }
+
+    if total_new != new_ns - old_ns { return .Some(.SlotMismatch) }
+    let nt = m.types.len()
+    for s in 0..old_ns {
+        if before.slots[s].id.to_u64() != s || before.slots[s].ty.to_u64() >= nt { return .Some(.SlotMismatch) }
+        if !cbr_pack_eq(before.slots[s], after.slots[s], mut sc) { return .Some(.SlotMismatch) }
+        if before.counted is .Some(bo) {
+            if after.counted is .Some(ao) {
+                if !cbr_rc_eq(bo.slots[s], ao.slots[s]) { return .Some(.OwnershipMismatch) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn cbr_mark_elided_makes(
+    before: compiler.BirFunction, bi: u64, plan: CbrSroaPlan, stats: CbrRegStats,
+    mut elided_make: Vec<bool>, mut store_make: Vec<u32>, mut deaths: CbrBlockDeaths,
+) -> Option<RewriteRefusal> {
+    let old_ns = before.slots.len()
+    let nr = before.reg_types.len()
+    let b_insts = before.blocks[bi].insts
+    let b_len = b_insts.len()
+    let deaths_loaded = false
+    for ii in 0..b_len {
+        let inst = b_insts[ii]
+        if !(inst.ownership is .None) { continue }
+        let .StorePlace { place, src } = inst.op else { continue }
+        if place.projections.len() != 0u64 { continue }
+        let su = place.root.to_u64()
+        if su >= old_ns || plan.old_to_w[su] == std.u32.MAX { continue }
+        let shape = plan.shapes[plan.old_to_w[su].to_u64()]
+        let sru = src.to_u64()
+        if sru >= nr || before.reg_types[sru] != shape.agg_ty
+            || stats.def_count[sru] != 1u32 || stats.use_count[sru] != 1u32
+            || stats.def_block[sru] != bi.to_u32() || stats.own_reg_used[sru]
+        {
+            return .Some(.SlotMismatch)
+        }
+        let mi = stats.def_inst[sru].to_u64()
+        if mi >= ii { return .Some(.SlotMismatch) }
+        let minst = b_insts[mi]
+        if !(minst.ownership is .None) { return .Some(.SlotMismatch) }
+        let .Some(fields) = cbr_make_fields(minst.op, src, shape) else { return .Some(.SlotMismatch) }
+        let nf = shape.field_tys.len()
+        for fi in 0..nf {
+            let fru = fields[fi].to_u64()
+            if fru >= nr || before.reg_types[fru] != shape.field_tys[fi] || stats.def_count[fru] != 1u32 {
+                return .Some(.SlotMismatch)
+            }
+        }
+        if before.counted is .Some(bo) {
+            if bo.regs[sru].borrowed || bo.regs[sru].needs_zero { return .Some(.OwnershipMismatch) }
+            if !cbr_io_empty(bo.blocks[bi].insts[mi]) { return .Some(.OwnershipMismatch) }
+            if mi + 1u64 < ii {
+                if !deaths_loaded {
+                    cbr_load_block_deaths(mut deaths, bo.blocks[bi].insts, nr)
+                    deaths_loaded = true
+                }
+                if cbr_field_regs_dead_between(deaths, mi, ii, fields) {
+                    return .Some(.OwnershipMismatch)
+                }
+            }
+        }
+        elided_make[mi] = true
+        store_make[ii] = mi.to_u32()
+    }
+    .None
+}
+
+/// Lockstep instruction-pair cursor shared by the SROA rewrite validators.
+@derive(Copy)
+priv struct CbrSroaInstCtx {
+    priv before: view compiler.BirFunction
+    priv after: view compiler.BirFunction
+    priv bi: u64
+    priv ii: u64
+    priv ai: u64
+    priv bi_inst: view compiler.BirInst
+}
+
+/// Witnessed aggregate target metadata shared by SROA field- and whole-store checks.
+@derive(Copy)
+priv struct CbrSroaStore {
+    priv shape: view CbrAggShape
+    priv field_slots: view Vec<u32>
+    priv track_unreach: bool
+}
+
+/// Shared immutable SROA validation corpus for one block's lockstep check.
+priv struct CbrSroaBlockCtx {
+    priv before: view compiler.BirFunction
+    priv after: view compiler.BirFunction
+    priv witnesses: view Vec<RewriteWitness>
+    priv plan: view CbrSroaPlan
+    priv stats: view CbrRegStats
+    priv reached: view Vec<bool>
+}
+
+priv fn cbr_check_sroa_load(
+    ctx: CbrSroaInstCtx, dst: u32, place: compiler.BirPlace,
+    shape: CbrAggShape, witness: RewriteWitness, mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    if place.projections.len() != 1u64 { return .Some(.SlotMismatch) }
+    let .Field { field_idx, field_ty } = place.projections[0] else { return .Some(.SlotMismatch) }
+    let is_copy_own = !(ctx.bi_inst.ownership is .None)
+    if is_copy_own && !cbr_load_copy_matches(ctx.bi_inst.ownership, dst, place.root, field_idx, field_ty) {
+        return .Some(.SlotMismatch)
+    }
+    let .Sroa(w) = witness else { return .Some(.InvalidWitness) }
+    if field_idx >= shape.field_tys.len() || field_ty != shape.field_tys[field_idx]
+        || dst.to_u64() >= ctx.before.reg_types.len() || ctx.before.reg_types[dst.to_u64()] != shape.field_tys[field_idx]
+    {
+        return .Some(.SlotMismatch)
+    }
+    let a_insts = ctx.after.blocks[ctx.bi].insts
+    if ctx.ai >= a_insts.len() { return .Some(.SideEffectMismatch) }
+    let ai_inst = a_insts[ctx.ai]
+    let .LoadPlace { dst: adst, place: aplace } = ai_inst.op else { return .Some(.SideEffectMismatch) }
+    let fs = w.field_slots[field_idx]
+    if !cbr_after_load_own_ok(is_copy_own, ai_inst.ownership, dst, fs)
+        || !cbr_inst_meta_eq(ctx.bi_inst, ai_inst)
+        || adst != dst || aplace.root != fs || aplace.projections.len() != 0u64
+    {
+        return .Some(.SlotMismatch)
+    }
+    if ctx.before.counted is .Some(bo) {
+        if ctx.after.counted is .Some(ao) {
+            let bo_io = bo.blocks[ctx.bi].insts[ctx.ii]
+            let ao_io = ao.blocks[ctx.bi].insts[ctx.ai]
+            if bo_io.changes.len() != 0u64 || !cbr_pack_eq(bo_io, ao_io, mut sc) {
+                return .Some(.OwnershipMismatch)
+            }
+        }
+    }
+    .None
+}
+
+priv fn cbr_check_sroa_field_store(
+    ctx: CbrSroaInstCtx, place: compiler.BirPlace, src: u32,
+    store: CbrSroaStore, mut unreach_init: Vec<bool>,
+) -> Option<RewriteRefusal> {
+    let .Field { field_idx, field_ty } = place.projections[0] else { return .Some(.SlotMismatch) }
+    if field_idx >= store.shape.field_tys.len() || field_ty != store.shape.field_tys[field_idx]
+        || src.to_u64() >= ctx.before.reg_types.len() || ctx.before.reg_types[src.to_u64()] != store.shape.field_tys[field_idx]
+    {
+        return .Some(.SlotMismatch)
+    }
+    let a_insts = ctx.after.blocks[ctx.bi].insts
+    if ctx.ai >= a_insts.len() { return .Some(.SideEffectMismatch) }
+    let ai_inst = a_insts[ctx.ai]
+    let .StorePlace { place: aplace, src: asrc } = ai_inst.op else { return .Some(.SideEffectMismatch) }
+    let fs = store.field_slots[field_idx]
+    if !(ai_inst.ownership is .None) || !cbr_inst_meta_eq(ctx.bi_inst, ai_inst)
+        || aplace.root != fs || aplace.projections.len() != 0u64 || asrc != src
+    {
+        return .Some(.SlotMismatch)
+    }
+    let old_ns = ctx.before.slots.len()
+    if ctx.before.counted is .Some(bo) {
+        if ctx.after.counted is .Some(ao) {
+            let bo_io = bo.blocks[ctx.bi].insts[ctx.ii]
+            let ao_io = ao.blocks[ctx.bi].insts[ctx.ai]
+            if !cbr_u32_vec_eq(bo_io.dead_uses, ao_io.dead_uses)
+                || !cbr_u32_vec_eq(bo_io.single_use_dead, ao_io.single_use_dead)
+                || bo_io.unused_def != ao_io.unused_def
+                || !cbr_changes_only_slot(bo_io.changes, place.root)
+                || !cbr_changes_init_or_empty(ao_io.changes, fs)
+                || (store.track_unreach && !cbr_unreach_store_changes_ok(ao_io.changes, fs, old_ns, mut unreach_init))
+            {
+                return .Some(.OwnershipMismatch)
+            }
+        }
+    }
+    .None
+}
+
+priv fn cbr_check_sroa_whole_store(
+    ctx: CbrSroaInstCtx, root: u32, src: u32,
+    store: CbrSroaStore, store_make: Vec<u32>, mut unreach_init: Vec<bool>,
+) -> Option<RewriteRefusal> {
+    let mi32 = store_make[ctx.ii]
+    if mi32 == std.u32.MAX { return .Some(.SlotMismatch) }
+    let .Some(fields) = cbr_make_fields(ctx.before.blocks[ctx.bi].insts[mi32.to_u64()].op, src, store.shape) else {
+        return .Some(.SlotMismatch)
+    }
+    if ctx.before.counted is .Some(bo) {
+        let bo_io = bo.blocks[ctx.bi].insts[ctx.ii]
+        if bo_io.dead_uses.len() != 0u64 || bo_io.single_use_dead.len() != 0u64
+            || !(bo_io.unused_def is .None) || !cbr_changes_only_slot(bo_io.changes, root)
+        {
+            return .Some(.OwnershipMismatch)
+        }
+    }
+    let nf = store.shape.field_tys.len()
+    let a_insts = ctx.after.blocks[ctx.bi].insts
+    if ctx.ai + nf > a_insts.len() { return .Some(.SideEffectMismatch) }
+    let old_ns = ctx.before.slots.len()
+    for fi in 0..nf {
+        let ai_inst = a_insts[ctx.ai + fi]
+        let .StorePlace { place: aplace, src: asrc } = ai_inst.op else { return .Some(.SideEffectMismatch) }
+        let fs = store.field_slots[fi]
+        if !(ai_inst.ownership is .None) || !cbr_inst_meta_eq(ctx.bi_inst, ai_inst)
+            || aplace.root != fs || aplace.projections.len() != 0u64 || asrc != fields[fi]
+        {
+            return .Some(.SlotMismatch)
+        }
+        if ctx.after.counted is .Some(ao) {
+            let ao_io = ao.blocks[ctx.bi].insts[ctx.ai + fi]
+            if ao_io.dead_uses.len() != 0u64 || ao_io.single_use_dead.len() != 0u64
+                || !(ao_io.unused_def is .None) || !cbr_changes_init_or_empty(ao_io.changes, fs)
+                || (store.track_unreach && !cbr_unreach_store_changes_ok(ao_io.changes, fs, old_ns, mut unreach_init))
+            {
+                return .Some(.OwnershipMismatch)
+            }
+        }
+    }
+    .None
+}
+
+priv fn cbr_check_unchanged_inst(
+    ctx: CbrSroaInstCtx, old_to_w: Vec<u32>, has_witnesses: bool,
+    mut loc: compiler.LocalOperands, mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    if has_witnesses {
+        let old_ns = ctx.before.slots.len()
+        cbr_clear_locals(mut loc)
+        compiler.BirIds.push_locals(ctx.bi_inst.op, mut loc)
+        if ctx.bi_inst.ownership is .Some(own_op) { compiler.BirIds.push_locals(own_op, mut loc) }
+        for s in loc.slots {
+            if s.to_u64() < old_ns && old_to_w[s.to_u64()] != std.u32.MAX { return .Some(.SlotMismatch) }
+        }
+        for s in loc.writes {
+            if s.to_u64() < old_ns && old_to_w[s.to_u64()] != std.u32.MAX { return .Some(.SlotMismatch) }
+        }
+    }
+    let a_insts = ctx.after.blocks[ctx.bi].insts
+    if ctx.ai >= a_insts.len() || !cbr_pack_eq(ctx.bi_inst, a_insts[ctx.ai], mut sc) { return .Some(.SideEffectMismatch) }
+    if ctx.before.counted is .Some(bo) {
+        if ctx.after.counted is .Some(ao) {
+            let bo_io = bo.blocks[ctx.bi].insts[ctx.ii]
+            let ao_io = ao.blocks[ctx.bi].insts[ctx.ai]
+            if (has_witnesses && cbr_changes_touch_any_old(bo_io.changes, old_to_w))
+                || !cbr_pack_eq(bo_io, ao_io, mut sc)
+            {
+                return .Some(.OwnershipMismatch)
+            }
+        }
+    }
+    .None
+}
+
+priv fn cbr_check_sroa_block(
+    blk: CbrSroaBlockCtx, bi: u64,
+    mut loc: compiler.LocalOperands, mut sc: CbrPackScratch, mut deaths: CbrBlockDeaths,
+) -> Option<RewriteRefusal> {
+    let old_ns = blk.before.slots.len()
+    let new_ns = blk.after.slots.len()
+    let nw = blk.witnesses.len()
+    let b_insts = blk.before.blocks[bi].insts
+    let b_len = b_insts.len()
+    let a_len = blk.after.blocks[bi].insts.len()
+    let elided_make: Vec<bool> = if nw > 0u64 { Vec.filled(b_len, false) } else { [] }
+    let store_make: Vec<u32> = if nw > 0u64 { Vec.filled(b_len, std.u32.MAX) } else { [] }
+    if nw > 0u64 {
+        if cbr_mark_elided_makes(blk.before, bi, blk.plan, blk.stats, mut elided_make, mut store_make, mut deaths) is .Some(r) {
+            return .Some(r)
+        }
+    }
+
+    let has_counted = blk.before.counted is .Some
+    let track_unreach = has_counted && nw > 0u64 && !blk.reached[bi]
+    let unreach_init: Vec<bool> = if track_unreach { Vec.filled(new_ns - old_ns, false) } else { [] }
+    let ai: u64 = 0u64
+    for ii in 0..b_len {
+        if nw > 0u64 && elided_make[ii] { continue }
+        let bi_inst = b_insts[ii]
+        let handled = false
+        if nw > 0u64 {
+            if bi_inst.op is .LoadPlace { dst, place } {
+                let ru = place.root.to_u64()
+                if ru < old_ns && blk.plan.old_to_w[ru] != std.u32.MAX {
+                    let wi = blk.plan.old_to_w[ru].to_u64()
+                    let ctx = CbrSroaInstCtx { before: blk.before, after: blk.after, bi, ii, ai, bi_inst }
+                    let res = cbr_check_sroa_load(ctx, dst, place, blk.plan.shapes[wi], blk.witnesses[wi], mut sc)
+                    if res is .Some(r) { return .Some(r) }
+                    ai += 1u64
+                    handled = true
+                }
+            } else if bi_inst.op is .StorePlace { place, src } {
+                let ru = place.root.to_u64()
+                if ru < old_ns && blk.plan.old_to_w[ru] != std.u32.MAX {
+                    if !(bi_inst.ownership is .None) { return .Some(.SlotMismatch) }
+                    let wi = blk.plan.old_to_w[ru].to_u64()
+                    let shape = blk.plan.shapes[wi]
+                    let .Sroa(w) = blk.witnesses[wi] else { return .Some(.InvalidWitness) }
+                    let ctx = CbrSroaInstCtx { before: blk.before, after: blk.after, bi, ii, ai, bi_inst }
+                    let store = CbrSroaStore { shape, field_slots: w.field_slots, track_unreach }
+                    if place.projections.len() == 1u64 {
+                        let res = cbr_check_sroa_field_store(ctx, place, src, store, mut unreach_init)
+                        if res is .Some(r) { return .Some(r) }
+                        ai += 1u64
+                    } else if place.projections.len() == 0u64 {
+                        let res = cbr_check_sroa_whole_store(ctx, place.root, src, store, store_make, mut unreach_init)
+                        if res is .Some(r) { return .Some(r) }
+                        ai += shape.field_tys.len()
+                    } else {
+                        return .Some(.SlotMismatch)
+                    }
+                    handled = true
+                }
+            }
+        }
+        if !handled {
+            let res = cbr_check_unchanged_inst(
+                CbrSroaInstCtx { before: blk.before, after: blk.after, bi, ii, ai, bi_inst },
+                blk.plan.old_to_w, nw > 0u64, mut loc, mut sc,
+            )
+            if res is .Some(r) { return .Some(r) }
+            ai += 1u64
+        }
+    }
+    if ai != a_len { return .Some(.SideEffectMismatch) }
+    .None
+}
+
+/// Open `m`'s verified-module handle once, returning `.None` on a table fault or invalid SIMD width.
+priv fn cbr_open_vm(m: compiler.BirModule) -> Option<blood.prove.VerifiedModule> {
+    let vm = try { blood.prove.VerifiedModule.new(m)? } catch {
+        blood.prove.BirFault { .. } => return .None
+    }
+    if !vm.simd_widths_ok() { return .None }
+    .Some(vm)
+}
+
+/// Classify the witness set and check the shared signature/contract/ownership headers.
+priv fn cbr_check_rewrite_prefix(
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    witnesses: Vec<RewriteWitness>,
+    has_leaves: bool,
+    mut sc: CbrPackScratch,
+) -> Result<CbrWitnessKind, RewriteRefusal> {
+    let kind = cbr_classify_witnesses(witnesses)
+    if kind is .Mixed { return .Err(.InvalidWitness) }
+    let is_inline = kind is .Inline
+    if is_inline && !has_leaves { return .Err(.InvalidWitness) }
+    let allow_regs = is_inline || kind is .ByteLoadMerge
+    if cbr_check_headers(before, after, allow_regs, is_inline, mut sc) is .Some(refusal) { return .Err(refusal) }
+    if cbr_check_counted_header(before, after, allow_regs, mut sc) is .Some(refusal) { return .Err(refusal) }
+    .Ok(kind)
+}
+
+priv fn check_bir_rewrite_in_vm(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    witnesses: Vec<RewriteWitness>,
+    callees: Vec<compiler.UnitCallee>,
+    leaves: Vec<compiler.UnitLeaf>,
+    has_leaves: bool,
+) -> Option<RewriteRefusal> {
+    let sc = CbrPackScratch {}
+    let kind = match cbr_check_rewrite_prefix(before, after, witnesses, has_leaves, mut sc) {
+        .Ok(kind) => kind
+        .Err(refusal) => return .Some(refusal)
+    }
+    match kind {
+        .Mixed => return .Some(.InvalidWitness)
+        .JumpToMatch => return cbr_check_jump_to_match_vm(m, mut vm, before, after, witnesses, mut sc)
+        .ByteLoadMerge => return cbr_check_byte_load_merge_vm(m, mut vm, before, after, witnesses, mut sc)
+        .Inline => return cbr_check_inline_vm(m, mut vm, before, after, witnesses, callees, leaves, mut sc)
+        .Sroa => ()
+    }
+    if cbr_check_all_terms_eq(before, after, mut sc) is .Some(refusal) { return .Some(refusal) }
+    let old_ns = before.slots.len()
+    let new_ns = after.slots.len()
+    if new_ns < old_ns { return .Some(.SlotMismatch) }
+    cbr_check_sroa_vm(m, mut vm, before, after, witnesses, old_ns, mut sc)
+}
+
+/// Independently verify that `after` is a semantics- and contract-preserving rewrite of `before`
+/// justified strictly by `witnesses`, and that `after` passes
+/// [[blood.prove.VerifiedModule.check_unit]] using an already-opened `vm`.
+///
+/// Precondition: `before` is already well-typed and in-bounds with respect to `m` (e.g. checked
+/// upstream by `verify_direct_unit`). Slot IDs and type indices on `before.slots` are still
+/// bounds-checked defensively before indexing.
+priv fn check_bir_rewrite_vm(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    witnesses: Vec<RewriteWitness>,
+) -> Option<RewriteRefusal> {
+    check_bir_rewrite_in_vm(m, mut vm, before, after, witnesses, [], [], false)
+}
+
+/// Same as [[check_bir_rewrite_vm]], additionally supplying `callees` and `leaves` so
+/// [[RewriteWitness.Inline]] witnesses can be verified against their source leaf bodies.
+priv fn check_bir_rewrite_with_leaves_vm(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    witnesses: Vec<RewriteWitness>,
+    callees: Vec<compiler.UnitCallee>,
+    leaves: Vec<compiler.UnitLeaf>,
+) -> Option<RewriteRefusal> {
+    check_bir_rewrite_in_vm(m, mut vm, before, after, witnesses, callees, leaves, true)
+}
+
+priv fn cbr_check_sroa_vm(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    witnesses: Vec<RewriteWitness>,
+    old_ns: u64,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    let nw = witnesses.len()
+    let plan = CbrSroaPlan { old_to_w: Vec.filled(old_ns, std.u32.MAX), shapes: Vec.with_capacity(nw) }
+    if cbr_check_sroa_slots(m, before, after, witnesses, vm, mut sc, mut plan) is .Some(refusal) {
+        return .Some(refusal)
+    }
+
+    let loc = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    if nw > 0u64 && cbr_after_mentions_old(after, plan.old_to_w, mut loc) { return .Some(.SlotMismatch) }
+    let has_counted = before.counted is .Some
+    let reached: Vec<bool> = if has_counted { cbr_reachable_blocks(before) } else { [] }
+    if cbr_check_counted_entries(before, after, plan.old_to_w, reached) is .Some(refusal) {
+        return .Some(refusal)
+    }
+
+    // Collect global register def/use facts in `before` for validating elided single-use constructors.
+    let stats = if nw > 0u64 {
+        cbr_collect_reg_stats(before, mut loc)
+    } else {
+        CbrRegStats { def_count: [], use_count: [], def_block: [], def_inst: [], own_reg_used: [] }
+    }
+
+    // Verify each block's instructions and ownership rows in lockstep.
+    let deaths = cbr_new_block_deaths()
+    let nb = before.blocks.len()
+    let blk = CbrSroaBlockCtx { before, after, witnesses, plan, stats, reached }
+    for bi in 0..nb {
+        if cbr_check_sroa_block(blk, bi, mut loc, mut sc, mut deaths) is .Some(refusal) {
+            return .Some(refusal)
+        }
+    }
+
+    try {
+        vm.check_unit(after)?
+    } catch {
+        blood.prove.BirFault { .. } => return .Some(.VerifierFailed)
+    }
+    .None
+}

@@ -1,0 +1,792 @@
+/// Compile driver, jobserver-leased batch execution, stage-job planning, in-process
+/// libLLVM emission and option resolution, and `compile_objects_backed` for `cc.blood`.
+namespace blood.emit;
+
+/// Most clang processes one emit batch runs at once.
+pub const EMIT_CC_MAX_WIDTH: u64 = 64
+
+/// Default per-worker RAM cost (GiB) for cross-process jobserver sizing on clang/LLVM batches.
+priv const EMIT_JOBSERVER_GIB_PER_WORKER: u64 = 3u64
+
+priv fn emit_cc_width() -> std.sys.Width needs { std.os.Libc } {
+    let jobs = blood.drive_core.llvm_jobs()
+    std.sys.width(if jobs > EMIT_CC_MAX_WIDTH { EMIT_CC_MAX_WIDTH } else { jobs })
+}
+
+priv fn emit_clamped_width(count: u64, width: u64) -> u64 {
+    if count < width { count } else { width }
+}
+
+/// Runs `cmds` via `std.sys.run_batch` while holding a jobserver lease capped at
+/// `min(cmds.len(), width)`, releasing every held slot descriptor before returning.
+priv fn emit_run_batch_leased(cmds: Vec<std.sys.Command>, width: u64) -> Vec<std.sys.Output> needs { std.os.Libc } fails { std.sys.IoError } {
+    if cmds.len() == 0u64 { return [] }
+    let wanted = emit_clamped_width(cmds.len(), width)
+    let js_pool = blood.drive_core.jobserver_open(EMIT_JOBSERVER_GIB_PER_WORKER)
+    defer blood.drive_core.jobserver_close(js_pool)
+    let js_lease = blood.drive_core.jobserver_acquire(js_pool, wanted)
+    defer blood.drive_core.jobserver_release(mut js_lease)
+    provide { std.sys.SystemProcess } { std.sys.run_batch(cmds, js_lease.width(wanted))? }
+}
+
+priv fn emit_cc_argv(cc_path: str, cc: CcIdentity, ll_path: str, tmp_obj: str, remarks: Option<str>) -> Vec<str> {
+    let argv: Vec<str> = [cc_path.clone(), "-c"]
+    for f in cc.flags { argv.push(f.clone()) }
+    if remarks is Option.Some { value } { argv.push("-foptimization-record-file=$value") }
+    // `-o` and its object come before `--`: a staging path that begins with `-` is then the file
+    // to compile, never a flag clang reads.
+    argv.push("-o"); argv.push(tmp_obj.clone()); argv.push("--"); argv.push(ll_path.clone())
+    argv
+}
+
+/// Mirrors [[emit_unit_opt_level]] with `plan_level` (`emit_llvm_options(cc).level`) hoisted onto
+/// the caller thread so `PoolTasks` workers never reach `verify_knob_on`'s non-`shareable`
+/// `EnvRawSys` (`getenv`).
+priv fn emit_unit_opt_level_for(u: EmittedUnit, is_libllvm: bool, plan_level: i32) -> i32 {
+    if !is_libllvm || plan_level <= 0 { return plan_level }
+    if std.text.starts_with(u.name, "const_shard_") { return 0 }
+    if u.name == "stage_ids" { return 0 }
+    if libllvm_level_is_size(plan_level) { return plan_level }
+    if u.name == "entry" { return LIBLLVM_LEVEL_COLD }
+    if std.text.starts_with(u.name, "glue_shard_") { return 1 }
+    if std.text.starts_with(u.name, "shard_") && emit_ir_all_cold(u.ir) { return LIBLLVM_LEVEL_COLD }
+    plan_level
+}
+
+/// Verifies one unit's `bytes_hex` against `u.ir` and computes its tiered opt level
+/// (`(bytes_ok, opt_level)`) without touching non-`shareable` services.
+priv fn emit_stage_scan_unit(u: EmittedUnit, is_libllvm: bool, plan_level: i32) -> (bool, i32) {
+    if u.bytes_hex != emit_bytes_hex(u.ir) { return (false, 0i32) }
+    (true, emit_unit_opt_level_for(u, is_libllvm, plan_level))
+}
+
+/// Return the eligible portable backing-object spec when `backing_objs` is present and the build
+/// is neither remarks-enabled, profiling, nor PGO-use, and `cc` is trusted. Verified `.Hashed`
+/// default configs remain eligible because portable keys intentionally omit `CcIdentity.version`
+/// so benign distro configs (such as `-isysroot`) still share prebuilt objects; ABI-affecting
+/// default configs are a separate policy decision. Shared by [[emit_stage_jobs]] and
+/// `BLOOD_VERIFY_INCREMENTAL` hit verification.
+priv fn emit_backing_spec_active(
+    cc: CcIdentity,
+    purpose: blood.drive_core.EmitPurpose,
+    remarks: bool,
+    backing_objs: Option<str>,
+) -> Option<BackingObjSpec> {
+    if remarks || cc_is_profile(cc) || cc_is_pgo_use(cc) || backing_objs is .None || cc.trust is .Unverified { return .None }
+    let spec = emit_backing_spec_from_cc(cc, purpose, remarks)
+    if emit_backing_spec_eligible(spec) { .Some(spec) } else { .None }
+}
+
+/// One job per unit whose object (and, with `cfg.remarks`, its `.opt.yaml`) is missing, its IR
+/// staged as a `.ll` only when `write_ll` (clang reads files; libLLVM reads memory). When the plan
+/// has more than one unit, IR digest verification and tier selection run in parallel across
+/// `PoolTasks` and report the lowest failing `bytes_hex` index before touching `st.seen` or
+/// staging any `.ll`. The host cache holds objects only, so a remarks build never takes an object
+/// from it; a `ReadOnly` one leaves a miss's `cached` empty, so nothing is ever published back into
+/// it.
+priv fn emit_stage_jobs(
+    plan: EmitPlan,
+    cfg: EmitConfig,
+    objs_dir: str,
+    pid: i32,
+    nonce: u64,
+    mut stage_dir: str,
+    host_cache: Option<str>,
+    backing_objs: Option<str>,
+    write_ll: bool,
+    pgo_use: bool,
+    mut pgo_builder: PgoReportBuilder,
+    host_pub: Option<str> = .None,
+) -> CcStage needs { std.os.Libc } fails { EmitFault } {
+    let n: u64 = plan.units.len()
+    let st = CcStage { jobs: [], staged: [], seen: Set.with_capacity<blood.Hash>(n), reused: 0 }
+    let dir_ready: bool = false
+    let unverified = cfg.cc.trust is .Unverified
+    let bypass = cfg.remarks || cc_is_profile(cfg.cc) || unverified
+    let can_touch_host = !bypass && cfg.host_cache_access is HostCacheAccess.ReadWrite
+        && match host_cache { .Some(d) => emit_host_dir_writable(d), .None => false }
+    let backing_spec_opt: Option<BackingObjSpec> = if pgo_use || unverified {
+        .None
+    } else {
+        emit_backing_spec_active(cfg.cc, cfg.purpose, cfg.remarks, backing_objs)
+    }
+    let scans: Vec<(bool, i32)> = if n > 1u64 {
+        let is_libllvm: bool = cfg.cc.backend is CcBackend.LibLlvm
+        let plan_level: i32 = emit_llvm_options(cfg.cc).level
+        let out: Vec<(bool, i32)> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map(plan.units.view_of(), |u: EmittedUnit| -> (bool, i32) {
+                emit_stage_scan_unit(u, is_libllvm, plan_level)
+            })
+        }
+        for i: u64 in 0..out.len() {
+            if !out[i].0 {
+                let u = plan.units[i]
+                fail EmitFault.StoreCorrupt { what: "unit bytes_hex mismatch: ${u.name}", at: i }
+            }
+        }
+        out
+    } else {
+        []
+    }
+    for i: u64 in 0..n {
+        let u = plan.units[i]
+        if n <= 1u64 && u.bytes_hex != emit_bytes_hex(u.ir) {
+            fail EmitFault.StoreCorrupt { what: "unit bytes_hex mismatch: ${u.name}", at: i }
+        }
+        let key_hash = blood.Hash.of_def(emit_obj_key(cfg.cc, u.bytes_hex))
+        if !st.seen.insert(key_hash) { continue }
+        let obj_name = blob_name(BlobKind.Obj, key_hash)
+        let obj = blob_path(objs_dir, BlobKind.Obj, key_hash)
+        let have_obj = emit_obj_present(obj)?
+        let remarks_path: Option<str> = if cfg.remarks { Option<str>.Some { value: "${obj}.opt.yaml" } } else { Option<str>.None }
+        let have_remarks: bool = match remarks_path {
+            Option.Some { value: yaml } => have_obj && emit_regular_file_present(yaml, false)
+            Option.None => true
+        }
+        if !unverified && have_obj && have_remarks {
+            if pgo_use {
+                if emit_pgo_note_read(blob_path(objs_dir, BlobKind.Pgo, key_hash), key_hash) is Option.Some { value: note } {
+                    PgoReportBuilder.add_note(mut pgo_builder, note)
+                    st.reused = st.reused + 1
+                    st.local_hits = st.local_hits + 1
+                    continue
+                }
+            } else {
+                st.reused = st.reused + 1
+                st.local_hits = st.local_hits + 1
+                continue
+            }
+        }
+        if backing_spec_opt is Option.Some { value: bspec } {
+            let bname = backing_obj_name_with_spec(bspec, cfg.emitter, u.bytes_hex)
+            if emit_backing_obj("", bname, backing_objs, cfg.remarks) is Option.Some { value: backed } {
+                st.backing_paths.insert(move obj_name, backed)
+                st.reused = st.reused + 1
+                st.backing_hits = st.backing_hits + 1
+                continue
+            }
+        }
+        if !bypass && host_cache is Option.Some { value: cache_dir } {
+            let cached = blob_path(cache_dir, BlobKind.Obj, key_hash)
+            let hit: bool = false
+            if emit_host_obj_ok(cached) {
+                if pgo_use {
+                    let cached_note = blob_path(cache_dir, BlobKind.Pgo, key_hash)
+                    if emit_pgo_note_read(cached_note, key_hash) is .Some(note) {
+                        PgoReportBuilder.add_note(mut pgo_builder, note)
+                        hit = true
+                    }
+                } else {
+                    hit = true
+                }
+            }
+            if hit {
+                if can_touch_host {
+                    emit_touch_host_hit(cached)
+                    if pgo_use { emit_touch_host_hit(blob_path(cache_dir, BlobKind.Pgo, key_hash)) }
+                }
+                st.host_paths.insert(move obj_name, cached)
+                st.reused = st.reused + 1
+                st.host_hits = st.host_hits + 1
+                continue
+            }
+            st.host_misses = st.host_misses + 1
+        }
+        let cached_opt: Option<str> = if !bypass && u.rendered_in_process {
+            match host_pub {
+                .Some(pub_dir) => .Some(blob_path(pub_dir, BlobKind.Obj, key_hash))
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        let stage_level: i32 = if n > 1u64 { scans[i].1 } else { emit_unit_opt_level(u, cfg.cc) }
+        let tmp_ll: str = if write_ll {
+            if !dir_ready { stage_dir = emit_make_stage_dir(objs_dir, pid, nonce)?; dir_ready = true }
+            let path = "$stage_dir/${u.bytes_hex}.ll"
+            try {
+                if libllvm_level_is_size(stage_level) {
+                    let patched = emit_ir_with_size_attr(u.ir, stage_level)
+                    emit_write_exclusive(path, patched)?
+                } else {
+                    emit_write_exclusive(path, u.ir)?
+                }
+            } catch {
+                err => { emit_unlink_all(st.staged); std.os.remove_all(stage_dir) ?? (); fail err }
+            }
+            st.staged.push(path.clone())
+            path
+        } else {
+            ""
+        }
+        st.jobs.push(CcJob { unit: i, ll: tmp_ll, obj, obj_name, cached: cached_opt, label: u.name.clone(), size: u.ir.len, level: stage_level, remarks: remarks_path })
+    }
+    st
+}
+
+/// Compiles `jobs` in parallel across `PoolTasks` via in-process libLLVM to in-memory object
+/// bytes (zero `.ll` write, zero `.o.tmp` re-read), returning results strictly in `jobs` index
+/// order (never completion order). [[libllvm_compile_units_tiered]] sorts tiles itself by
+/// [[libllvm_tile_weight]] via [[libllvm_lpt_order]], so callers do not pre-sort by raw IR size.
+/// Each job carries the optimization level its shard earns, so a data or all-cold shard never
+/// pays for the plan's level.
+priv fn emit_libllvm_objs(plan: EmitPlan, cc: CcIdentity, jobs: Vec<CcJob>) -> Vec<LlvmEmitResult> needs { std.os.Libc } fails { LlvmFault } {
+    let l = libllvm_load()?
+    let o = emit_llvm_options(cc)
+    let n: u64 = jobs.len()
+    let unit_indices: Vec<u64> = Vec.with_capacity(n)
+    let levels: Vec<i32> = Vec.with_capacity(n)
+    for k: u64 in 0..n {
+        unit_indices.push(jobs[k].unit)
+        levels.push(jobs[k].level)
+    }
+    libllvm_compile_units_tiered(l, plan.units.view_of(), unit_indices.view_of(), levels.view_of(), o)?
+}
+
+priv fn emit_finish_stage(stage_dir: str, keep_stage: bool) needs { std.os.Libc } {
+    if keep_stage {
+        provide { std.sys.Host } { std.sys.Stdio.eprintln("cc-stage kept $stage_dir") }
+    } else {
+        std.os.remove_all(stage_dir) ?? ()
+    }
+}
+
+/// Remove unpublished scratch objects `tmps[from..]` and drop the staging directory unless the
+/// caller asked to keep it, so an aborted publish leaves neither `.o.tmp` nor staged IR behind.
+priv fn emit_abort_stage_publish(tmps: Vec<str>, from: u64, stage_dir: str, keep_stage: bool) needs { std.os.Libc } {
+    for rem: u64 in from..tmps.len() { std.os.unlink_quiet(tmps[rem]) }
+    if !keep_stage { std.os.remove_all(stage_dir) ?? () }
+}
+
+/// libLLVM options read from `cc`'s flags, so key and object agree: the target's triple or the
+/// `--target=` flag's (Darwin's deployment pin), `-march=`/`-mcpu=`'s CPU or clang's default for
+/// the target, `-msimd128`'s `+simd128` target feature (a wasm32 object without it silently
+/// scalarizes every 128-bit vector), `-O3` or `-O0`, and a section per definition on ELF (never
+/// on Mach-O, COFF or WebAssembly, whose backends place sections themselves).
+priv fn emit_wasm_feature_attr(flag: str) -> Option<str> {
+    if flag == "-msimd128" { return Option.Some { value: "+simd128" } }
+    if flag == "-mno-simd128" { return Option.Some { value: "-simd128" } }
+    if flag == "-mbulk-memory" { return Option.Some { value: "+bulk-memory" } }
+    if flag == "-mmutable-globals" { return Option.Some { value: "+mutable-globals" } }
+    if flag == "-msign-ext" { return Option.Some { value: "+sign-ext" } }
+    if flag == "-mnontrapping-fptoint" { return Option.Some { value: "+nontrapping-fptoint" } }
+    Option.None
+}
+
+priv fn emit_armv_feature_attrs(flag: str) -> Option<str> {
+    compiler.arm_march_feature_attrs(flag)
+}
+
+priv fn emit_push_feature(mut out: str, feat: str) {
+    if feat == "" { return }
+    if out != "" { out.push(",") }
+    out.push(feat)
+}
+
+/// Map one standalone compiler driver optimization flag (`-O0`..`-O3`, `-Os`, `-Oz`) to its
+/// numeric [[ObjOptions.level]], or `.None` for any other flag.
+priv fn emit_opt_level_flag(f: str) -> Option<i32> {
+    if f == "-O0" { .Some(0i32) }
+    else if f == "-O1" { .Some(1i32) }
+    else if f == "-O2" { .Some(2i32) }
+    else if f == "-O3" { .Some(3i32) }
+    else if f == "-Os" { .Some(LIBLLVM_LEVEL_OS) }
+    else if f == "-Oz" { .Some(LIBLLVM_LEVEL_OZ) }
+    else { .None }
+}
+
+/// Effective optimization level of `flags`, walking with [[compiler.step_cc_flag]] so operand-taking
+/// flags (such as `-mllvm -O2`, `-I -O2`, or `-Xclang -Os`) are never mistaken for driver flags.
+/// Shared by [[emit_llvm_options_at]] and [[emit_obj_key]].
+priv fn emit_flags_opt_level(flags: [str]) -> i32 {
+    let level = 0i32
+    let i = 0u64
+    while i < flags.len() {
+        match compiler.step_cc_flag(flags, i) {
+            .Driver { flag, next } => {
+                if emit_opt_level_flag(flag) is .Some(lv) { level = lv }
+                i = next
+            }
+            .FeatureList { next, .. } | .Skip { next } => { i = next }
+        }
+    }
+    level
+}
+
+priv fn emit_llvm_options(cc: CcIdentity) -> ObjOptions {
+    emit_llvm_options_at(cc, Option<i32>.None)
+}
+
+/// `emit_llvm_options` with the shard's own optimization level: `-O0` for a function-less
+/// `ConstShard`, `-O1` or [[LIBLLVM_LEVEL_COLD]] for a code shard ([[emit_unit_opt_level]]),
+/// `None` for the level `cc.flags` names. The triple, CPU, features and ELF lowering stay the
+/// plan's, so a tiered shard targets exactly what every other shard targets.
+priv fn emit_llvm_options_at(cc: CcIdentity, forced: Option<i32>) -> ObjOptions {
+    // Parse `--target=` from `cc.flags` FIRST so cross-targeting (e.g. `aarch64-pc-windows-msvc`
+    // from an x64 host) never chooses `cpu = "x86-64"` for an AArch64 LLVMTargetMachine,
+    // skipping operands of flags that consume the next argv element.
+    let flags_view = cc.flags.view_of()
+    let target_idx: Option<u64> = Option.None
+    let ti: u64 = 0u64
+    while ti < flags_view.len() {
+        match compiler.step_cc_flag(flags_view, ti) {
+            compiler.CcFlagStep.Driver { flag: tf, next } => {
+                if tf.starts_with("--target=") { target_idx = Option.Some { value: ti } }
+                ti = next
+            }
+            compiler.CcFlagStep.FeatureList { next, .. } | compiler.CcFlagStep.Skip { next } => ti = next
+        }
+    }
+    let triple = match target_idx {
+        Option.Some { value: idx } => flags_view[idx][9u64..flags_view[idx].len()].clone()
+        Option.None => cc.target.clone()
+    }
+    // A blank triple is the host LLVM defaults to; one naming no supported target takes no Apple
+    // or ELF lowering, as `cc_pre_target_flags` adds no format flag for it.
+    let pt_opt = cc_target_resolved(triple)
+    let apple = match pt_opt {
+        Option.Some { value: pt } => pt.is_apple()
+        Option.None => false
+    }
+    // An Apple device archive must run on every arm64 device of its platform; the simulator,
+    // Mac Catalyst and macOS run on the Mac's Apple Silicon floor.
+    let apple_device = match pt_opt {
+        Option.Some { value: pt } => match blood.drive_core.link_apple_os(pt) {
+            Option.Some { value: os } => !compiler.apple_os_runs_on_mac(os),
+            Option.None => false,
+        }
+        Option.None => false,
+    }
+    let is_x86_64 = triple.starts_with("x86_64")
+    let is_arm64 = triple.starts_with("aarch64") || triple.starts_with("arm64")
+    let is_wasm = triple.starts_with("wasm32") || triple.starts_with("wasm64")
+    let default_cpu: str = if is_x86_64 { "x86-64" } else if apple_device { "generic" } else if apple { "apple-m1" } else { "generic" }
+    let cpu: str = default_cpu.clone()
+    let driver_features: str = ""
+    let xclang_features: str = ""
+    let level: i32 = emit_flags_opt_level(flags_view)
+    let i: u64 = 0u64
+    while i < flags_view.len() {
+        let f: str = match compiler.step_cc_flag(flags_view, i) {
+            compiler.CcFlagStep.FeatureList { raw, next } => {
+                emit_push_feature(mut xclang_features, compiler.normalize_target_feature_list(raw))
+                i = next
+                continue
+            }
+            compiler.CcFlagStep.Skip { next } => {
+                i = next
+                continue
+            }
+            compiler.CcFlagStep.Driver { flag, next } => {
+                i = next
+                flag
+            }
+        }
+        if f.starts_with("--target=") {
+            continue
+        }
+        else if f.starts_with("-march=") && !std.text.contains(f, "+") && !compiler.arm_is_armv_march(f) {
+            let val = std.text.trim(f[7u64..f.len()])
+            cpu = if val == "" || std.text.eq_ignore_ascii_case(val, "native") { default_cpu.clone() } else { val }
+        }
+        else if f.starts_with("-mcpu=") {
+            if is_arm64 {
+                cpu = compiler.arm_parse_mcpu(f, default_cpu).0
+            } else {
+                let val = std.text.trim(f[6u64..f.len()])
+                cpu = if val == "" || std.text.eq_ignore_ascii_case(val, "native") { default_cpu.clone() } else { val }
+            }
+        }
+        else if is_wasm && emit_wasm_feature_attr(f) is Option.Some { value: feat } {
+            emit_push_feature(mut driver_features, feat)
+        }
+    }
+    if is_x86_64 {
+        emit_push_feature(mut driver_features, compiler.x86_driver_feature_attrs(flags_view))
+    }
+    if is_arm64 {
+        emit_push_feature(mut driver_features, compiler.arm_driver_feature_attrs(flags_view))
+    }
+    let features = driver_features
+    emit_push_feature(mut features, xclang_features)
+    if forced is Option.Some { value: f } { level = f }
+    let elf = match pt_opt {
+        Option.Some { value: pt } => pt.is_elf()
+        Option.None => false
+    }
+    // LibLLVM trusts IR the front end already checked across all optimization levels (including
+    // -O0), matching Release LibLLVM's path; LLVM's verifier runs only when verify_knob_on() is set.
+    // Leaving verify false also lets `libllvm_should_discard_value_names` drop non-global names
+    // during object emission.
+    let verify = if cc.backend is CcBackend.LibLlvm { verify_knob_on() } else { true }
+    ObjOptions { triple, cpu, features, elf, level, verify }
+}
+
+/// `cc_start_ns` and `cc_ns` bound one object batch on the profiler's clock.
+/// Cache hits (`reused`) skip that batch; `compiled` counts only real jobs. `local_hits`,
+/// `backing_hits` and `host_hits` split `reused` by source; `host_misses` counts host-cache asks
+/// that compiled.
+/// The staging directory survives only under `BLOOD_KEEP_STAGE=1`.
+pub struct CompileObjectsResult {
+    compiled: u64
+    cc_start_ns: u64 = 0
+    cc_ns: u64 = 0
+    reused: u64 = 0
+    local_hits: u64 = 0
+    backing_hits: u64 = 0
+    host_hits: u64 = 0
+    host_misses: u64 = 0
+    staged_dir: str = ""
+    /// `(byte length, CAS digest)` by object basename for every object this batch freshly wrote in
+    /// process and no other name links: absent for clang outputs and reused objects (host-cache
+    /// hits included). Host-cache publishes from this batch write in-RAM bytes onto their own inode
+    /// rather than hard-linking the scratch object, and on POSIX each owned object is re-verified
+    /// after host-cache publish as a single-link regular file of matching length via
+    /// `emit_unshared_obj_len` before keeping its digest, so a receipt move renames only unshared
+    /// objects without re-reading them.
+    obj_digests: Map<str, (u64, blood.Hash)> = Map.new()
+    /// Resolved portable backing object paths (`.../b<hex>.o`) keyed by the local `o<hex>.o`
+    /// basename. Backing hits are never copied into `objs_dir` or `host_cache` under the host
+    /// `CcIdentity` hash; callers read the backing path directly or keep it under its `b<hex>.o`
+    /// backing name.
+    backing_paths: Map<str, str> = Map.new()
+    /// Resolved shared host-cache object paths (`.../o<hex>.o`) keyed by the `o<hex>.o` basename
+    /// for hits and direct publishes linked in place from `objs/` instead of `objs_dir`.
+    priv host_paths: Map<str, str> = Map.new()
+    /// Aggregated PGO staleness findings from this batch's notes; empty unless the compile used a
+    /// Clang `-fprofile-use=` identity.
+    pgo: PgoReport = PgoReport {}
+}
+
+/// On POSIX, removes any `obj_digests` entry whose owned scratch object is no longer a
+/// single-link regular file of the recorded length (rejecting `nlink != 1`, symlinks, missing
+/// files, empty or oversized files, and length mismatches via `emit_unshared_obj_len`). Unowned
+/// entries are left untouched. On Windows `emit_unshared_obj_len` returns `None` and receipt moves
+/// never take the rename fast path, so recorded entries are preserved.
+priv fn emit_drop_shared_obj_digests(
+    jobs: Vec<CcJob>,
+    owned: Vec<bool>,
+    mut obj_digests: Map<str, (u64, blood.Hash)>,
+    host_paths: Map<str, str> = Map.new(),
+) needs { std.os.Libc } {
+    if std.os.windows() { return }
+    for j: u64 in 0..jobs.len() {
+        if j >= owned.len() || !owned[j] { continue }
+        let .Some((expected, _)) = obj_digests.lookup(jobs[j].obj_name) else { continue }
+        let keep: bool = match host_paths.get_view(jobs[j].obj_name) {
+            .Some(hp) => emit_host_obj_len_ok(hp.to_owned(), expected)
+            .None => match emit_unshared_obj_len(jobs[j].obj) {
+                .Some(n) => n == expected
+                .None => false
+            }
+        }
+        if !keep { let _ = obj_digests.remove(jobs[j].obj_name) }
+    }
+}
+
+/// Compile every missing object in `plan` into `objs_dir`, heaviest first: in parallel across
+/// `PoolTasks` via in-process libLLVM to in-memory object bytes when `cfg.cc` names it (a Test
+/// build without remarks; no `.ll` is written, objects are written once atomically across
+/// `PoolTasks` with zero `.o.tmp` re-read, faults reported in deterministic shard-index order), else `width` at a time by one rolling queue of
+/// clang children over staged `.ll` files (deterministic `<hash>.ll` basenames keep ELF
+/// `STT_FILE` bit-identical). Safe under concurrent multi-process builds. `BLOOD_KEEP_STAGE=1`
+/// writes and keeps the staged `.ll` directory either way and prints its path.
+priv fn compile_objects(plan: EmitPlan, cfg: EmitConfig, objs_dir: str) -> CompileObjectsResult needs { std.os.Libc } fails { EmitFault } {
+    compile_objects_keeping(plan, cfg, objs_dir, blood.drive_core.env_is_one("BLOOD_KEEP_STAGE"))?
+}
+
+/// `compile_objects` with the kept-stage choice given, so a test can say which way it ran.
+priv fn compile_objects_keeping(plan: EmitPlan, cfg: EmitConfig, objs_dir: str, keep_stage: bool) -> CompileObjectsResult needs { std.os.Libc } fails { EmitFault } {
+    compile_objects_backed(plan, cfg, objs_dir, keep_stage, Option.None)?
+}
+
+priv fn compile_objects_backed(
+    plan: EmitPlan,
+    cfg: EmitConfig,
+    objs_dir: str,
+    keep_stage: bool,
+    backing_objs: Option<str>,
+    host_publish: HostPublish = .FromConfig,
+) -> CompileObjectsResult needs { std.os.Libc } fails { EmitFault } {
+    let started = std.rt.monotonic_ns()
+    let objs_fd: std.os.DirFd = emit_ensure_real_dir(objs_dir)?
+    defer std.os.DirFd.close_quiet(move objs_fd)
+    let norm_objs = emit_trim_slash(objs_dir)
+    let host_cache: Option<str> = match cfg.host_cache {
+        Option.Some { value: dir } => emit_host_cache_guard(dir, norm_objs)
+        Option.None => Option<str>.None
+    }
+    let rw_access = cfg.host_cache_access is HostCacheAccess.ReadWrite
+    let host_pub_cfg: Option<(str, HostReplace)> = if !rw_access {
+        .None
+    } else {
+        match host_publish {
+            .FromConfig => match host_cache {
+                .Some(d) => .Some((d.clone(), .KeepIdentical))
+                .None => .None
+            }
+            .To { dir, replace } => match emit_host_cache_guard(dir, norm_objs) {
+                .Some(d) => .Some((d, replace))
+                .None => .None
+            }
+            .Disabled => .None
+        }
+    }
+    let host_pub: Option<str> = match host_pub_cfg {
+        .Some((d, _)) => .Some(d.clone())
+        .None => .None
+    }
+    let backing_guard: Option<str> = match backing_objs {
+        Option.Some { value: dir } => emit_host_cache_guard(dir, norm_objs)
+        Option.None => Option<str>.None
+    }
+    let pid: i32 = std.os.current_pid().to_i32()
+    let nonce: u64 = std.rt.temp_nonce(pid, "cc")
+    let stage_dir = "$objs_dir/tmp-${pid.to_i64()}-$nonce"
+    let in_process = cfg.cc.backend is CcBackend.LibLlvm && !cfg.remarks
+    // One driver and resolved target for both the preflight check and the compile batch: the
+    // identity's own target picks it once, and a target naming no supported machine keeps the
+    // configured driver rather than borrowing the host's.
+    let cc_target = cc_target_resolved(if cfg.cc.target != "" { cfg.cc.target } else { plan.target })
+    let eff_cc: str = match cc_target_resolved(cfg.cc.target) {
+        .Some(pt) => blood.drive_core.cc_resolve_for_target(cfg.cc_path, pt)
+        .None => cfg.cc_path.clone()
+    }
+    if !in_process && cc_target is .Some(pt) && pt.is_wasm() {
+        if blood.drive_core.check_cc_supports_target(emit_toolchain_cache_dir(), eff_cc, pt) is .Some(diag) {
+            fail .BodyGap { item: pt.triple(), reason: diag }
+        }
+    }
+    let pgo_use = cc_is_pgo_use(cfg.cc)
+    let pgo_builder = PgoReportBuilder.new()
+    let st = emit_stage_jobs(
+        plan, cfg, objs_dir, pid, nonce, mut stage_dir, host_cache, backing_guard,
+        keep_stage || !in_process, pgo_use, mut pgo_builder, host_pub,
+    )?
+    let total = st.jobs.len()
+    blood.drive_core.test_phase_trace("clang_stage jobs=$total reused=${st.reused}", started)
+    if total == 0 {
+        return CompileObjectsResult {
+            compiled: 0u64, reused: st.reused, local_hits: st.local_hits,
+            backing_hits: st.backing_hits, host_hits: st.host_hits, host_misses: st.host_misses,
+            backing_paths: move st.backing_paths, host_paths: move st.host_paths,
+            pgo: PgoReportBuilder.finish(move pgo_builder),
+        }
+    }
+    let any_host_job = for job in st.jobs {
+        if job.cached is .Some { break true }
+    } else { false }
+    let host_write: HostObjWrite = if any_host_job
+        && host_pub_cfg is .Some((d, replace))
+        && emit_host_pub_dir_ready(d) {
+        .Host { replace }
+    } else {
+        .LocalOnly
+    }
+    if in_process {
+        let cc_start_ns = blood.drive_core.clock_now_ns()
+        let raw: Vec<LlvmEmitResult> = try {
+            emit_libllvm_objs(plan, cfg.cc, st.jobs)?
+        } catch {
+            LlvmFault { msg } => {
+                emit_finish_stage(stage_dir, keep_stage)
+                fail EmitFault.CcFailed { at: st.jobs[0].label.clone(), exit: 1u32, stderr: msg }
+            }
+        }
+        // `emit_libllvm_objs` already returns results strictly in shard index order (`0..total`),
+        // never completion order, preserving `B1 == B2`.
+        for j: u64 in 0..total {
+            if raw[j] is LlvmEmitResult.Err { msg } {
+                emit_finish_stage(stage_dir, keep_stage)
+                fail EmitFault.CcFailed { at: st.jobs[j].label.clone(), exit: 1u32, stderr: msg.clone() }
+            }
+        }
+        let slot_of_job: Vec<u64> = [j for j: u64 in 0..total]
+        // Write and hash every object across `PoolTasks` (each job owns a distinct `obj`), then
+        // record digests and report the first write fault strictly in shard index order.
+        let writes = try {
+            emit_write_objs_par(st.jobs, raw, slot_of_job, host_write)?
+        } catch {
+            f => {
+                emit_finish_stage(stage_dir, keep_stage)
+                fail f
+            }
+        }
+        let obj_digests: Map<str, (u64, blood.Hash)> = Map.with_capacity(total)
+        let owned: Vec<bool> = Vec.filled<bool>(total, false)
+        let j: u64 = 0u64
+        for w in move writes {
+            match w {
+                .Ok(done) => {
+                    if done.in_host && st.jobs[j].cached is .Some(cp) {
+                        st.host_paths.insert(st.jobs[j].obj_name.clone(), cp.clone())
+                    }
+                    if done.digest is .Some(dig) && raw[j] is LlvmEmitResult.Ok { bytes } {
+                        obj_digests.insert(st.jobs[j].obj_name.clone(), (bytes.len(), dig))
+                        owned[j] = true
+                    }
+                }
+                .Err(err) => {
+                    emit_finish_stage(stage_dir, keep_stage)
+                    fail err
+                }
+            }
+            j += 1u64
+        }
+        let cc_ns = blood.drive_core.profile_since_ns(cc_start_ns, blood.drive_core.clock_now_ns())
+        if host_write is .Host { .. } {
+            emit_drop_shared_obj_digests(st.jobs, owned, mut obj_digests, st.host_paths)
+        }
+        emit_finish_stage(stage_dir, keep_stage)
+        return CompileObjectsResult {
+            compiled: total, cc_start_ns, cc_ns, reused: st.reused, local_hits: st.local_hits,
+            backing_hits: st.backing_hits, host_hits: st.host_hits, host_misses: st.host_misses,
+            staged_dir: stage_dir, obj_digests, backing_paths: move st.backing_paths,
+            host_paths: move st.host_paths, pgo: PgoReportBuilder.finish(move pgo_builder),
+        }
+    }
+    let sizes: Vec<u64> = [j.size for j in st.jobs]
+    let order = emit_sort_indices_desc(sizes)
+    let width: u64 = emit_cc_width()
+    let tmps: Vec<str> = []
+    let cc_env = native_cc_env()
+    let cmds: Vec<std.sys.Command> = Vec.with_capacity(total)
+    for k: u64 in 0..total {
+        let job = st.jobs[order[k]]
+        // Always stage inside `objs_dir` so host-cache write failures (full volume or write-denied
+        // ACL) fall back to `job.obj` and interrupted builds never leave `*.tmp.*` in `objs/`.
+        let tmp_o = "${job.obj}.tmp.${pid.to_i64()}.$nonce.$k"
+        tmps.push(tmp_o.clone())
+        let rec_tmp: Option<str> = if job.remarks is Option.Some { Option<str>.Some { value: "$stage_dir/$k.opt.yaml" } } else { Option<str>.None }
+        cmds.push(native_cc_command(emit_cc_argv(eff_cc, cfg.cc, job.ll, tmp_o, rec_tmp), cc_env))
+    }
+    let cc_start_ns = blood.drive_core.clock_now_ns()
+    let codes: Vec<u32> = []
+    let errs: Vec<str> = []
+    let outs: Vec<std.sys.Output> = try { emit_run_batch_leased(cmds, width)? } catch {
+        std.sys.IoError { path, .. } => {
+            if !keep_stage { emit_unlink_remaining_ll(st.jobs, order, 0) }
+            emit_unlink_all(tmps)
+            emit_finish_stage(stage_dir, keep_stage)
+            fail EmitFault.CcSpawn { at: "compile", path }
+        }
+    }
+    for o in outs { codes.push(blood.drive_core.exit_code(o.status)); errs.push(o.stderr.clone()) }
+    let cc_ns = blood.drive_core.profile_since_ns(cc_start_ns, blood.drive_core.clock_now_ns())
+    if !keep_stage { emit_unlink_remaining_ll(st.jobs, order, 0) }
+    for k: u64 in 0..total {
+        let code = codes[k]
+        if code != 0 || blood.drive_core.stderr_has_stack_frame_overflow(errs[k]) {
+            let job = st.jobs[order[k]]
+            emit_unlink_all(tmps)
+            emit_finish_stage(stage_dir, keep_stage)
+            let raw_err = errs[k].clone()
+            let decorated = match blood.drive_core.diagnose_cc_failure(eff_cc, cc_target, raw_err, false) {
+                Option.Some { value: hint } => "${std.text.trim_end(raw_err)}\n$hint"
+                Option.None => raw_err
+            }
+            fail EmitFault.CcFailed { at: job.label.clone(), exit: if code != 0 { code } else { 1u32 }, stderr: decorated }
+        }
+    }
+    for k: u64 in 0..total {
+        let job = st.jobs[order[k]]
+        if job.remarks is Option.Some { value: yaml } {
+            let rec_ren: i32 = try { std.os.rename("$stage_dir/$k.opt.yaml", yaml)?; 0 } catch { std.os.Errno { code } => code }
+            if rec_ren != 0 {
+                std.os.unlink_quiet("$stage_dir/$k.opt.yaml")
+                // A racing builder may already have published this content-addressed record; a
+                // missing staged record (`ENOENT`), an obstructing path, or a symlink never counts.
+                if rec_ren == std.os.ENOENT || !emit_regular_file_present(yaml, false) {
+                    emit_abort_stage_publish(tmps, k, stage_dir, keep_stage)
+                    fail EmitFault.Io { op: .Rename, code: rec_ren, path: "$stage_dir/$k.opt.yaml -> $yaml" }
+                }
+            }
+        }
+        let pgo_pk: blood.Hash = blood.zero_hash()
+        let pgo_local_note: str = ""
+        let pgo_note: PgoNote = PgoNote { obj_key: blood.zero_hash() }
+        let pgo_frame: Vec<u8> = []
+        if pgo_use {
+            let Option.Some { value: pk } = emit_pgo_obj_key(job.obj_name) else {
+                emit_abort_stage_publish(tmps, k, stage_dir, keep_stage)
+                fail EmitFault.BodyGap { item: job.label.clone(), reason: "invalid PGO object name" }
+            }
+            pgo_pk = pk
+            pgo_local_note = blob_path(objs_dir, BlobKind.Pgo, pk)
+            pgo_note = emit_parse_pgo_note(pk, errs[k])
+            pgo_frame = emit_pgo_note_seal(pgo_note)
+        }
+        if host_write is .Host { replace }
+            && host_pub is .Some(pub_dir)
+            && job.cached is .Some(cached) {
+            let host_pgo_ok = true
+            let host_pgo_winner: Option<PgoNote> = .None
+            if pgo_use {
+                let cached_note = blob_path(pub_dir, BlobKind.Pgo, pgo_pk)
+                match emit_pgo_note_write_verified(
+                    cached_note, pgo_frame.view_of(), pgo_pk, EMIT_HOST_BLOB_MODE,
+                ) {
+                    .Ok(.None) => ()
+                    .Ok(.Some((wn, _))) => host_pgo_winner = .Some(wn)
+                    .Err(_) => host_pgo_ok = false
+                }
+            }
+            if host_pgo_ok && emit_promote_host_tmp_obj(tmps[k], cached, replace) {
+                if pgo_use {
+                    let eff_note = match move host_pgo_winner {
+                        .Some(wn) => wn
+                        .None => pgo_note
+                    }
+                    PgoReportBuilder.add_note(mut pgo_builder, eff_note)
+                }
+                st.host_paths.insert(job.obj_name.clone(), cached.clone())
+                continue
+            }
+        }
+        if pgo_use {
+            match emit_pgo_note_write_verified(pgo_local_note, pgo_frame.view_of(), pgo_pk) {
+                .Ok(.None) => ()
+                .Ok(.Some((winner_note, _))) => pgo_note = winner_note
+                .Err(code) => {
+                    emit_abort_stage_publish(tmps, k, stage_dir, keep_stage)
+                    fail EmitFault.Io { op: .Write, code, path: pgo_local_note }
+                }
+            }
+        }
+        let ren: i32 = try { std.os.rename(tmps[k], job.obj)?; 0 } catch {
+            std.os.Errno { code } => code
+        }
+        if ren != 0 {
+            std.os.unlink_quiet(tmps[k])
+            let fault: Option<EmitFault> = try {
+                if emit_obj_present(job.obj)? { .None }
+                else {
+                    let path = "${tmps[k]} -> ${job.obj}"
+                    .Some(EmitFault.Io { op: .Rename, code: ren, path })
+                }
+            } catch { err => .Some(err) }
+            if fault is Option.Some { value: err } {
+                emit_abort_stage_publish(tmps, k + 1u64, stage_dir, keep_stage)
+                fail err
+            }
+            if pgo_use {
+                if emit_pgo_note_read(pgo_local_note, pgo_pk) is Option.Some { value: winner_note } {
+                    pgo_note = winner_note
+                } else {
+                    emit_abort_stage_publish(tmps, k + 1u64, stage_dir, keep_stage)
+                    fail EmitFault.Io { op: .Rename, code: ren, path: "${tmps[k]} -> ${job.obj}" }
+                }
+            }
+        }
+        if pgo_use {
+            PgoReportBuilder.add_note(mut pgo_builder, pgo_note)
+        }
+    }
+    emit_finish_stage(stage_dir, keep_stage)
+    CompileObjectsResult {
+        compiled: total, cc_start_ns, cc_ns, reused: st.reused, local_hits: st.local_hits,
+        backing_hits: st.backing_hits, host_hits: st.host_hits, host_misses: st.host_misses,
+        staged_dir: stage_dir, backing_paths: move st.backing_paths,
+        host_paths: move st.host_paths, pgo: PgoReportBuilder.finish(move pgo_builder),
+    }
+}

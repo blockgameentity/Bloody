@@ -1,0 +1,1814 @@
+/// Unit, contract, and seeded tests for `TSQuery` (`query.blood` and `query_cursor.blood`).
+/// Reuses shared `.bstb` builders and helpers from `tree_sitter_tests.blood`. Pure throughout
+/// except the dedicated `std.sys.Random` wiring test for `query_new` and `query_new_bytes`.
+/// - Helper types, fixture tables, zero-allocation `@budget` guards, and shared builders.
+/// - Language/tree inspection, symbol canonicalization, parsing errors, and compile budgets.
+/// - Keyed SipHash independence and `std.sys.Random` constructor wiring.
+/// - Matching across parsed trees, aliases, fields, supertypes, wildcards, `MISSING`, and `ERROR`.
+/// - Alternations, quantifiers, anchors, bridged trampolines, and wildcard-root invariants.
+/// - Cursor ordering, ranges, depth, `match_limit` eviction, overflow guards, and `CapPool`.
+/// - Built-in, cross-product, fast-path, and custom-hook predicate evaluation.
+/// - Pure native seeded differential and invariant tests.
+namespace tree_sitter
+
+// Helper types and test doubles
+@derive(Copy)
+priv enum NameKind { Named, Anon }
+
+@derive(Copy)
+priv enum SingleProp.State { Absent, Present }
+
+@derive(Copy)
+priv enum SpanMode { Matches, Captures }
+
+@derive(Copy)
+priv enum RangeKind { Included, Containing }
+
+@derive(Copy)
+priv enum PoolOp { Acquire, Push, AdvanceRead, Materialize, CopyInto, Clear, Release }
+
+@derive(Copy)
+priv struct CapSpan { priv pat: u16, priv cap: u32, priv from: u32, priv to: u32 }
+
+@derive(Copy)
+priv enum PredOperands { Distinct, Same }
+
+@derive(Copy)
+priv struct PredQuad { priv eq: bool, priv neq: bool, priv any_eq: bool, priv any_neq: bool }
+
+priv struct PredQueries { priv eq: Query, priv neq: Query, priv any_eq: Query, priv any_neq: Query }
+
+@derive(Copy)
+priv struct LeafRec { priv pat: u16, priv from: u32, priv to: u32, priv start_pt: Point, priv end_pt: Point }
+
+@derive(Copy)
+priv struct TreeCounts { priv id_at_depth: [u32; 5] = [0; 5], priv nums: u32 = 0, priv commas: u32 = 0, priv name_ids: u32 = 0, priv body_nums: u32 = 0, priv opt_ids: u32 = 0 }
+
+priv struct PoolSlot { priv id: u32, priv items: Vec<u32>, priv read_pos: u32, priv gen: u64 }
+
+@derive(Copy)
+priv struct PrefixMatcher { priv prefix: u8 }
+
+impl TextMatcher for PrefixMatcher {
+    fn is_match(mut s: PrefixMatcher, _regex_id: StringId, text: [u8]) -> bool { !text.is_empty() && text[0] == s.prefix }
+}
+
+@derive(Copy)
+priv struct SingleProp { priv state: SingleProp.State }
+
+impl PropertyProvider for SingleProp {
+    fn has_property(s: SingleProp, _capture: Option<CaptureId>, key: [u8], _value: Option<[u8]>) -> bool { s.state is .Present && key.eq("local") }
+}
+
+@derive(Copy)
+priv struct CapProp { priv want_cap: CaptureId }
+
+impl PropertyProvider for CapProp {
+    fn has_property(s: CapProp, capture: Option<CaptureId>, key: [u8], _value: Option<[u8]>) -> bool {
+        key.eq("local") && capture == .Some(s.want_cap)
+    }
+}
+
+priv layer FailRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: std.os.EIO } }
+}
+
+// Fixture constants and data tables
+priv const RICH_ID: u16 = 1
+priv const RICH_NUM: u16 = 2
+priv const RICH_COMMENT: u16 = 3
+priv const RICH_COMMA: u16 = 4
+priv const RICH_SEMI: u16 = 5
+priv const RICH_ID_DUP: u16 = 8
+priv const RICH_COMMA_DUP: u16 = 9
+priv const RICH_WRAP: u16 = 10
+priv const RICH_EXPR: u16 = 11
+priv const RICH_PROG: u16 = 12
+priv const RICH_PROP_ID: u16 = 13
+priv const RICH_COLON2: u16 = 14
+
+/// `(symbol_meta, name)` rows for `load_rich_lang` (`symbol_count = 13`, `alias_count = 2`).
+priv const RICH_SYMBOLS: [(u8, str); 15] = [
+    (0, "end"), (META_VIS_NAMED, "id"), (META_VIS_NAMED, "num"), (META_VIS_NAMED, "comment"),
+    (META_VISIBLE, ","), (META_VISIBLE, ";"), (META_VISIBLE, "\n"), (META_VISIBLE, "a\"b"),
+    (META_VIS_NAMED, "id"), (META_VISIBLE, ","), (0, "_wrap"), (META_SUPERTYPE | META_NAMED, "expr"),
+    (META_VIS_NAMED, "prog"), (META_VIS_NAMED, "prop_id"), (META_VISIBLE, "::"),
+]
+
+/// `(field_id, child_index, inherited)` entries for `load_rich_lang` productions 1..=3.
+priv const RICH_FIELD_ENTRIES: [(u16, u8, u8); 4] = [(1, 0, 0), (2, 1, 0), (3, 0, 1), (3, 0, 0)]
+
+priv const RICH_SYMBOL_TYPES: [(u16, SymbolType); 8] = [
+    (0, .Auxiliary), (RICH_ID, .Regular), (RICH_COMMA, .Anonymous), (RICH_EXPR, .Supertype),
+    (RICH_PROP_ID, .Regular), (RICH_COLON2, .Anonymous), (SYM_ERROR, .Regular), (SYM_ERROR_REPEAT, .Auxiliary),
+]
+
+priv const RICH_SYMBOL_NAMES: [(u16, str); 4] = [(RICH_ID, "id"), (RICH_PROP_ID, "prop_id"), (SYM_ERROR, "ERROR"), (SYM_ERROR_REPEAT, "_ERROR")]
+
+priv const RICH_SYMBOL_LOOKUPS: [(str, NameKind, Option<u16>); 7] = [
+    ("id", .Named, .Some(RICH_ID)), ("id", .Anon, .None), (",", .Anon, .Some(RICH_COMMA)),
+    ("expr", .Named, .Some(RICH_EXPR)), ("ERROR", .Named, .Some(SYM_ERROR)), ("ERROR", .Anon, .None),
+    ("_wrap", .Named, .None),
+]
+
+priv const RICH_FIELD_NAMES: [(u16, str); 2] = [(1, "name"), (3, "opt")]
+
+priv const RICH_PUBLIC_SYMS: [(u16, u16); 7] = [
+    (RICH_ID, RICH_ID), (RICH_ID_DUP, RICH_ID), (RICH_COMMA, RICH_COMMA), (RICH_COMMA_DUP, RICH_COMMA),
+    (RICH_WRAP, RICH_WRAP), (RICH_EXPR, RICH_EXPR), (SYM_ERROR, SYM_ERROR),
+]
+
+priv const QUERY_ERROR_CASES: [(str, QueryErrorKind, Option<u32>); 23] = [
+    ("(id", .Syntax, .None), ("[]", .Syntax, .None), ("\"unterminated", .Syntax, .Some(0)),
+    ("\"line\nbreak\"", .Syntax, .None), ("((id) (#a))", .Syntax, .None), ("((id) (#a?)", .Syntax, .None),
+    ("(prog .)", .Syntax, .Some(7)), ("((id) .)", .Syntax, .Some(6)), ("(id @)", .Syntax, .None),
+    ("(expr / id)", .Syntax, .None), ("(MISSING id id)", .Syntax, .None), (")", .Syntax, .None),
+    ("(prog _foo)", .Syntax, .Some(6)), ("(nope)", .NodeType, .Some(1)), ("\"nope\"", .NodeType, .Some(1)),
+    ("(MISSING nope)", .NodeType, .None), ("(expr/nope)", .NodeType, .None), ("(prog nope: (id))", .Field, .Some(6)),
+    ("(prog !nope)", .Field, .Some(7)), ("(prog _foo: (id))", .Field, .Some(6)), ("(prog _: (id))", .Field, .Some(6)),
+    ("((id) @a (#eq? @a @missing))", .Capture, .Some(19)), ("(id/num)", .Structure, .Some(0)),
+]
+
+priv const NULLABLE_PLUS_PATTERNS: [str; 6] = [
+    "(prog ((id)?)+) @p", "(prog ((id)*)+) @p", "(prog ((id)? (num)?)+) @p",
+    "(prog (((id)?)+)+) @p", "((id)?)+ @x", "[(id)? (num)]+ @x",
+]
+
+priv const MALFORMED_PREDICATES: [str; 6] = [
+    "((id) @a (#eq? @a))", "((id) @a (#eq? \"a\" \"b\"))", "((id) @a (#match? @a @a))",
+    "((id) @a (#any-of? @a @a \"x\"))", "((id) @a (#is? @a @a local))", "((id) @a (#is? k v extra))",
+]
+
+priv const BRIDGED_PATTERNS: [str; 4] = [
+    "(prog [[[(id)? (num)] (comment)]+ \",\"])", "(prog [[[(id)* (num)] (comment)]+ \",\"])",
+    "(prog [\",\" [[(id)? (num)] (comment)]*])", "(prog [[[(id)? (num)] (comment)]*])",
+]
+
+priv const BRIDGED_CAP_PATTERNS: [str; 4] = [
+    "(prog [[[(id)? @i (num) @n] (comment) @c]+ \",\" @k])", "(prog [[[(id)* @i (num) @n] (comment) @c]+ \",\" @k])",
+    "(prog [\",\" @k [[(id)? @i (num) @n] (comment) @c]*])", "(prog [[[(id)? @i (num) @n] (comment) @c]*])",
+]
+
+priv const U32_EDGE_POOL: [u32; 8] = [0, 1, 2, 7, 100, std.u32.MAX - 2, std.u32.MAX - 1, std.u32.MAX]
+
+// Bounds repeated CopyInto doubling so 80 seeded steps stay small and fast.
+priv const POOL_COPY_CAP: u64 = 256
+
+priv const POOL_SCHEDULE: [PoolOp; 10] = [.Acquire, .Acquire, .Push, .Push, .AdvanceRead, .Materialize, .CopyInto, .Clear, .Release, .Acquire]
+
+priv const MALFORMED_SEEDS: [(str, QueryErrorKind, u32); 5] = [
+    ("(prog .)", .Syntax, 7), ("(missing_sym)", .NodeType, 1), ("(prog no_field: (id))", .Field, 6),
+    ("((id) @a (#eq? @a @ghost))", .Capture, 19), ("(num/id)", .Structure, 0),
+]
+
+priv const FUZZ_TOKENS: [str; 18] = ["(", ")", "[", "]", " ", "\n", ";c\n", "@", "#", ":", "!", ".", "/", "\"", "\\", "id", "num", "nope"]
+
+priv const SEED_PAT_NODES: [str; 5] = ["(id)", "(num)", "\",\"", "(prop_id)", "\"::\""]
+
+priv const PRED_TOKENS: [str; 6] = ["a", "b", "aa", "ab", "foo", "bar"]
+
+// Zero-allocation budget wrappers
+@budget(max_heap_allocs: 0)
+priv fn budget_lang_symbol_type(lang: Language, sym: u16) -> SymbolType { lang_symbol_type(lang, sym) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_lang_symbol_for_name(lang: Language, name: [u8], kind: NameKind) -> Option<u16> { lang_symbol_for_name(lang, name, kind is .Named) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_lang_field_id_for_name(lang: Language, name: [u8]) -> Option<u16> { lang_field_id_for_name(lang, name) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_query_capture_index_for_name(q: Query, name: [u8]) -> Option<CaptureId> { query_capture_index_for_name(q, name) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_query_capture_quantifier(q: Query, pat: PatternId, cap: CaptureId) -> Quantifier { query_capture_quantifier(q, pat, cap) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_qc_point_sat_add(a: Point, b: Point) -> Point { qc_point_sat_add(a, b) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_qc_range_intersects(a: QcRange, b: QcRange) -> bool { qc_range_intersects(a, b) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_qc_compare_nodes(left: QueryNode, right: QueryNode) -> i32 { qc_compare_nodes(left, right) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_qc_pool_get(pool: CapPool, list_id: u32, index: u32) -> QueryCapture { qc_pool_get(pool, list_id, index) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_qc_caps_all_equal(captures: [QueryCapture], src: [u8], c1: CaptureId, c2: CaptureId) -> (bool, bool) { qc_caps_all_equal(captures, src, c1, c2) }
+
+// Grammar, tree, and query builders
+/// Builds a synthetic ABI 15 grammar covering duplicate visible symbols (8 -> 1, 9 -> 4),
+/// hidden `_wrap` (10), supertype `expr` (11), aliases below and above `symbol_count`
+/// (prod 4: `num`, `prop_id`; prod 5: `"::"`), and direct/inherited fields (`name`, `body`, `opt`).
+priv fn load_rich_lang() -> Language fails { BadTable } {
+    let out = new_header(15)
+    set_counts(13, 10, 2, 2, 1, 1, mut out)
+    set_u32s([(HDR_ALIASES, 2), (HDR_FIELDS, 3), (HDR_PROD_IDS, 6), (HDR_MAX_ALIAS, 2), (HDR_FME, 4), (HDR_RLE_LEN, 2)], mut out)
+    push_len_str(mut out, "rich")
+    push_u16s(mut out, [0, 26])
+    for (meta, _name) in RICH_SYMBOLS { out.push_byte(meta) }
+    for (_meta, name) in RICH_SYMBOLS { push_len_str(mut out, name) }
+    push_len_strs(mut out, ["", "name", "body", "opt"])
+    push_u16s(mut out, [0, 0, 0, 2, 2, 1, 3, 1, 0, 0, 0, 0])
+    for (fid, child, inherited) in RICH_FIELD_ENTRIES {
+        out.push_u16_le(fid)
+        out.push_bytes([child, inherited])
+    }
+    push_u16s(mut out, [0, 0, 0, 0, 0, 0, 0, 0, RICH_NUM, RICH_PROP_ID, RICH_COLON2, 0])
+    push_zero_lex_modes(mut out, 2)
+    push_action_entry(mut out, 0, 0, 0)
+    push_eof_lex(mut out)
+    load_language(out.view_of())?
+}
+
+priv fn add_leaf(mut tree: Tree, lang: Language, sym: u16, pad: u32, size: u32, flags: u16 = 0) -> u32 { tree_new_leaf(mut tree, lang, sym, 0, pad, size, 0, extent(0, pad, 0, size), flags, NODE_NONE) }
+
+priv fn add_node(mut tree: Tree, lang: Language, sym: u16, prod: u16, kids: [u32]) -> u32 { new_node_with(sym, prod, 0, kids, 0, 0, lang, mut tree) }
+
+priv fn build_prog(lang: Language, leaves: [(u16, u32, u32)]) -> Tree {
+    let cap = leaves.len() + 4
+    let tree = tree_new(cap, cap, false)
+    let kids: Vec<u32> = Vec.with_capacity(leaves.len())
+    for (sym, pad, size) in leaves { kids.push(add_leaf(mut tree, lang, sym, pad, size)) }
+    tree.root = add_node(mut tree, lang, RICH_PROG, 0, kids.view_of())
+    tree
+}
+
+priv fn build_repeated_prog(lang: Language, sym: u16, pad: u32, size: u32, count: u64) -> Tree {
+    let tree = tree_new(count + 8, count + 8, false)
+    let kids: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count { kids.push(add_leaf(mut tree, lang, sym, pad, size)) }
+    tree.root = add_node(mut tree, lang, RICH_PROG, 0, kids.view_of())
+    tree
+}
+
+priv fn make_node(id: u32, from: u32, to: u32) -> QueryNode {
+    QueryNode { id, start_byte: from, end_byte: to, start_point: Point { row: 0, col: from }, end_point: Point { row: 0, col: to }, symbol: RICH_ID, alias_symbol: 0, flags: 0, resolved_flags: QC_RES_NAMED, _pad: 0 }
+}
+
+priv fn make_syn_root(tree: Tree, from: u32, to: u32, start_point: Point, end_point: Point) -> QueryNode {
+    QueryNode { id: tree.root, start_byte: from, end_byte: to, start_point, end_point, symbol: RICH_PROG, alias_symbol: 0, flags: tree.nodes[tree.root.to_u64()].flags, resolved_flags: QC_RES_NAMED, _pad: 0 }
+}
+
+priv fn make_cap(capture: CaptureId, from: u32, to: u32, id: u32 = 0) -> QueryCapture { QueryCapture { node: make_node(id, from, to), capture } }
+
+priv fn cap_of(node: QueryNode, capture: CaptureId) -> QueryCapture { QueryCapture { node, capture } }
+
+priv fn make_line_range(from: u32, to: u32) -> QcRange { QcRange { start_byte: from, end_byte: to, start_point: Point { row: 0, col: from }, end_point: Point { row: 0, col: to } } }
+
+priv fn sip_key(fill: u8) -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([fill; 16]) }
+
+priv fn compile_query(lang: Language, src: str, key_byte: u8 = 0) -> Query fails { BadQuery } { query_new_with_key(lang, src, sip_key(key_byte))? }
+
+priv fn build_intern_stress_query(count: u64) -> std.bytes.Bytes {
+    let src = std.bytes.Bytes.with_capacity(2048)
+    for i in 0..count { src.push_str("((id) @cap_${i} (#eq? @cap_${i} \"val_${i}\"))\n") }
+    src.push_str("((id) @cap_7 (#eq? @cap_7 \"val_19\"))\n")
+    src
+}
+
+priv fn push_numbered_caps(mut out: std.bytes.Bytes, prefix: str, count: u64) { for i in 0..count { out.push_str("${prefix}${i}") } }
+
+priv fn collect_spans(mut cur: QueryCursor, q: Query, tree: Tree, lang: Language, mode: SpanMode = .Matches) -> Vec<CapSpan> {
+    let out: Vec<CapSpan> = []
+    match mode {
+        .Matches => while query_cursor_next_match(mut cur, q, tree, lang) is .Some(m) {
+            for cap in query_cursor_captures(cur, m) {
+                out.push(CapSpan { pat: m.pattern.raw_u16(), cap: cap.capture.raw_u32(), from: cap.node.start_byte, to: cap.node.end_byte })
+            }
+        },
+        .Captures => while query_cursor_next_capture(mut cur, q, tree, lang) is .Some(hit) {
+            let cap = query_cursor_captures(cur, hit.info)[hit.capture_index.to_u64()]
+            out.push(CapSpan { pat: hit.info.pattern.raw_u16(), cap: cap.capture.raw_u32(), from: cap.node.start_byte, to: cap.node.end_byte })
+        },
+    }
+    out
+}
+
+priv fn run_root_spans(mut cur: QueryCursor, q: Query, tree: Tree, lang: Language, mode: SpanMode = .Matches) -> Vec<CapSpan> {
+    query_cursor_exec_root(mut cur, tree)
+    collect_spans(mut cur, q, tree, lang, mode)
+}
+
+priv fn count_matches(mut cur: QueryCursor, q: Query, tree: Tree, lang: Language) -> u64 {
+    query_cursor_exec_root(mut cur, tree)
+    let count: u64 = 0
+    while query_cursor_next_match(mut cur, q, tree, lang) is .Some(_) { count += 1 }
+    count
+}
+
+priv fn count_exact_pred_hits(mut cur: QueryCursor, q: Query, tree: Tree, lang: Language, src: [u8]) -> u32 {
+    query_cursor_exec_root(mut cur, tree)
+    let hits: u32 = 0
+    while query_cursor_next_match(mut cur, q, tree, lang) is .Some(m) {
+        if query_eval_exact_predicates(q, m.pattern, query_cursor_captures(cur, m), src) { hits += 1 }
+    }
+    hits
+}
+
+priv fn has_match_starts(mut cur: QueryCursor, q: Query, tree: Tree, lang: Language, want: [u32]) -> bool {
+    query_cursor_exec_root(mut cur, tree)
+    while query_cursor_next_match(mut cur, q, tree, lang) is .Some(m) {
+        let cs = query_cursor_captures(cur, m)
+        if cs.len() == want.len() {
+            let same = true
+            let i: u64 = 0
+            for w in want {
+                if cs[i].node.start_byte != w { same = false }
+                i += 1
+            }
+            if same { return true }
+        }
+    }
+    false
+}
+
+priv fn eval_pred(q: Query, caps: [QueryCapture], src: [u8]) -> bool {
+    let tm = NoRegexMatcher {}
+    query_eval_predicates(q, PatternId.from_u16(0), caps, src, mut tm, NoProperties {})
+}
+
+priv fn compile_pred_queries(lang: Language, ops: PredOperands) -> PredQueries fails { BadQuery } {
+    let (head, rhs) = match ops {
+        .Distinct => ("(id)* @a (num)* @b", "@b"),
+        .Same => ("(id)* @a", "@a"),
+    }
+    PredQueries {
+        eq: compile_query(lang, "(${head} (#eq? @a ${rhs}))")?,
+        neq: compile_query(lang, "(${head} (#not-eq? @a ${rhs}))")?,
+        any_eq: compile_query(lang, "(${head} (#any-eq? @a ${rhs}))")?,
+        any_neq: compile_query(lang, "(${head} (#any-not-eq? @a ${rhs}))")?,
+    }
+}
+
+// Assertion and expectation helpers
+priv fn expect_next_match(mut cur: QueryCursor, q: Query, tree: Tree, lang: Language, label: str) -> QueryMatch needs { std.r#test.Asserts } fails { NotFound } {
+    let .Some(m) = query_cursor_next_match(mut cur, q, tree, lang) else {
+        std.r#test.fail_msg("${label}: expected next_match, got None")
+        fail NotFound {}
+    }
+    m
+}
+
+priv fn expect_sum_match(
+    mut cur: QueryCursor, q: Query, tree: Tree, lang: Language,
+    lhs: (u32, u32), op: (u32, u32), rhs: (u32, u32), label: str,
+) -> QueryNode needs { std.r#test.Asserts } fails { NotFound } {
+    let m = expect_next_match(mut cur, q, tree, lang, label)?
+    let cs = query_cursor_captures(cur, m)
+    assert cs.len() == 3
+    assert_node_span(cs[0].node, lhs.0, lhs.1, "${label} lhs")
+    assert_node_span(cs[1].node, op.0, op.1, "${label} op")
+    assert !cs[1].node.is_named()
+    assert_node_span(cs[2].node, rhs.0, rhs.1, "${label} rhs")
+    assert cs[2].node.is_named()
+    cs[0].node
+}
+
+priv fn expect_next_capture(mut cur: QueryCursor, q: Query, tree: Tree, lang: Language, label: str) -> QueryCaptureHit needs { std.r#test.Asserts } fails { NotFound } {
+    let .Some(hit) = query_cursor_next_capture(mut cur, q, tree, lang) else {
+        std.r#test.fail_msg("${label}: expected next_capture, got None")
+        fail NotFound {}
+    }
+    hit
+}
+
+priv fn expect_query_error(src: [u8], lang: Language, label: str) -> BadQuery needs { std.r#test.Asserts } fails { NotFound } {
+    match (try query_new_bytes_with_key(lang, src, sip_key(0))) {
+        .Err(e) => e,
+        .Ok(_) => {
+            std.r#test.fail_msg("${label}: expected BadQuery, got Ok")
+            fail NotFound {}
+        },
+    }
+}
+
+priv fn assert_query_error(src: str, lang: Language, want_kind: QueryErrorKind, want_off: Option<u32>, row: u64) needs { std.r#test.Asserts } {
+    match (try query_new_with_key(lang, src, sip_key(0))) {
+        .Ok(_) => std.r#test.fail_msg("row ${row} (${src}): expected ${want_kind}, got Ok"),
+        .Err(e) => {
+            std.r#test.assert_msg(e.kind == want_kind, "row ${row} (${src}): expected kind ${want_kind}, got ${e.kind}")
+            if want_off is .Some(off) { std.r#test.assert_msg(e.offset == off, "row ${row} (${src}): expected offset ${off}, got ${e.offset}") }
+        },
+    }
+}
+
+priv fn assert_opt_bytes(got: Option<[u8]>, want: str, label: str) needs { std.r#test.Asserts } {
+    match got {
+        .Some(bytes) => std.r#test.assert_msg(std.bytes.eq(bytes, want), "${label}: expected '${want}'"),
+        .None => std.r#test.fail_msg("${label}: expected Some('${want}'), got None"),
+    }
+}
+
+priv fn assert_spans(got: [CapSpan], want: [(u16, u32, u32)], label: str) needs { std.r#test.Asserts } {
+    std.r#test.assert_msg(got.len() == want.len(), "${label}: expected ${want.len()} spans, got ${got.len()}")
+    if got.len() != want.len() { return }
+    let i: u64 = 0
+    for (pat, from, to) in want {
+        std.r#test.assert_msg(got[i].pat == pat, "${label}[${i}]: expected pat ${pat}, got ${got[i].pat}")
+        std.r#test.assert_msg(got[i].from == from, "${label}[${i}]: expected from ${from}, got ${got[i].from}")
+        std.r#test.assert_msg(got[i].to == to, "${label}[${i}]: expected to ${to}, got ${got[i].to}")
+        i += 1
+    }
+}
+
+priv fn assert_starts(got: [CapSpan], want: [u32], label: str) needs { std.r#test.Asserts } {
+    std.r#test.assert_msg(got.len() == want.len(), "${label}: expected ${want.len()} spans, got ${got.len()}")
+    if got.len() != want.len() { return }
+    let i: u64 = 0
+    for from in want {
+        std.r#test.assert_msg(got[i].from == from, "${label}[${i}]: expected from ${from}, got ${got[i].from}")
+        i += 1
+    }
+}
+
+priv fn assert_node_span(got: QueryNode, want_from: u32, want_to: u32, label: str) needs { std.r#test.Asserts } {
+    std.r#test.assert_msg(got.start_byte == want_from, "${label}: expected start ${want_from}, got ${got.start_byte}")
+    std.r#test.assert_msg(got.end_byte == want_to, "${label}: expected end ${want_to}, got ${got.end_byte}")
+}
+
+priv fn assert_pred_quad(caps: [QueryCapture], src: [u8], qs: PredQueries, want: PredQuad, label: str) needs { std.r#test.Asserts } {
+    std.r#test.assert_msg(eval_pred(qs.eq, caps, src) == want.eq, "${label}: #eq? mismatch")
+    std.r#test.assert_msg(eval_pred(qs.neq, caps, src) == want.neq, "${label}: #not-eq? mismatch")
+    std.r#test.assert_msg(eval_pred(qs.any_eq, caps, src) == want.any_eq, "${label}: #any-eq? mismatch")
+    std.r#test.assert_msg(eval_pred(qs.any_neq, caps, src) == want.any_neq, "${label}: #any-not-eq? mismatch")
+}
+
+priv fn assert_queries_equivalent(qa: Query, qb: Query, lang: Language, label: str) needs { std.r#test.Asserts } {
+    let pats = query_pattern_count(qa)
+    let caps = query_capture_count(qa)
+    let strs = query_string_count(qa)
+    std.r#test.assert_msg(query_pattern_count(qb) == pats, "${label}: pattern_count mismatch")
+    std.r#test.assert_msg(query_capture_count(qb) == caps, "${label}: capture_count mismatch")
+    std.r#test.assert_msg(query_string_count(qb) == strs, "${label}: string_count mismatch")
+    for p in 0..pats {
+        let pid = PatternId.from_u16(p.to_u16())
+        let (sa, ea) = query_pattern_byte_range(qa, pid)
+        let (sb, eb) = query_pattern_byte_range(qb, pid)
+        std.r#test.assert_msg(sa == sb, "${label}: pattern ${p} start mismatch")
+        std.r#test.assert_msg(ea == eb, "${label}: pattern ${p} end mismatch")
+    }
+    for i in 0..caps {
+        let cid = CaptureId.from_u32(i)
+        let na = query_capture_name(qa, cid)
+        std.r#test.assert_msg(std.bytes.eq(na, query_capture_name(qb, cid)), "${label}: capture ${i} name mismatch")
+        std.r#test.assert_msg(query_capture_index_for_name(qb, na) == .Some(cid), "${label}: capture ${i} lookup mismatch")
+    }
+    for i in 0..strs {
+        let sid = StringId.from_u32(i)
+        std.r#test.assert_msg(std.bytes.eq(query_string_value(qa, sid), query_string_value(qb, sid)), "${label}: string ${i} mismatch")
+    }
+    for s in 0..lang_symbol_count(lang) {
+        let sym = s.to_u16()
+        std.r#test.assert_msg(query_public_symbol(qa, sym) == query_public_symbol(qb, sym), "${label}: public_symbol ${s} mismatch")
+    }
+}
+
+// Zero-allocation budget test
+test "query inspection and cursor helpers stay within zero heap allocations" {
+    let lang = load_rich_lang()?
+    let q = compile_query(lang, "((comment)* @doc . (id) @target)")?
+    let p0 = PatternId.from_u16(0)
+    let c0 = CaptureId.from_u32(0)
+    let c1 = CaptureId.from_u32(1)
+    assert budget_lang_symbol_type(lang, RICH_EXPR) == .Supertype
+    assert budget_lang_symbol_type(lang, RICH_COLON2) == .Anonymous
+    assert budget_lang_symbol_for_name(lang, "id", .Named) == .Some(RICH_ID)
+    assert budget_lang_symbol_for_name(lang, "id", .Anon) is .None
+    assert budget_lang_field_id_for_name(lang, "body") == .Some(2)
+    assert budget_lang_field_id_for_name(lang, "absent") is .None
+    assert budget_query_capture_index_for_name(q, "target") == .Some(c1)
+    assert budget_query_capture_index_for_name(q, "absent") is .None
+    assert budget_query_capture_quantifier(q, p0, c0) == .ZeroOrMore
+    assert budget_query_capture_quantifier(q, p0, c1) == .One
+    assert_point_eq(budget_qc_point_sat_add(Point { row: std.u32.MAX, col: 4 }, Point { row: 1, col: 0 }), QC_POINT_MAX)
+    assert_point_eq(budget_qc_point_sat_add(Point { row: 3, col: 10 }, Point { row: 0, col: 5 }), Point { row: 3, col: 15 })
+    assert budget_qc_range_intersects(make_line_range(2, 5), make_line_range(4, 8))
+    assert !budget_qc_range_intersects(make_line_range(2, 4), make_line_range(4, 8))
+    assert budget_qc_range_intersects(make_line_range(4, 4), make_line_range(4, 8))
+    let wide = make_node(1, 2, 8)
+    let narrow = make_node(2, 2, 5)
+    let later = make_node(3, 4, 6)
+    assert budget_qc_compare_nodes(wide, later) == -1
+    assert budget_qc_compare_nodes(later, wide) == 1
+    assert budget_qc_compare_nodes(wide, narrow) == -1
+    assert budget_qc_compare_nodes(wide, wide) == 0
+    let cur = query_cursor_new()
+    let lid = qc_pool_acquire(mut cur.pool)
+    let count: u32 = 6
+    for i in 0..count { qc_pool_push(mut cur.pool, lid, make_cap(c0, i * 2, i * 2 + 1, i + 10)) }
+    assert budget_qc_pool_get(cur.pool, lid, 0).node.id == 10
+    assert budget_qc_pool_get(cur.pool, lid, 5).node.id == 15
+    let src: [u8] = "aba"
+    let (same_both, same_all_eq) = budget_qc_caps_all_equal([make_cap(c0, 0, 1), make_cap(c1, 2, 3)], src, c0, c1)
+    assert same_both
+    assert same_all_eq
+    let (diff_both, diff_all_eq) = budget_qc_caps_all_equal([make_cap(c0, 0, 1), make_cap(c1, 1, 2)], src, c0, c1)
+    assert diff_both
+    assert !diff_all_eq
+    let (one_side_both, one_side_all_eq) = budget_qc_caps_all_equal([make_cap(c0, 0, 1)], src, c0, c1)
+    assert !one_side_both
+    assert one_side_all_eq
+}
+
+// Language inspection, canonicalization, parsing, and compile budgets
+test "language and tree inspection getters report symbols, fields, visibility precedence, and root" {
+    let lang = load_rich_lang()?
+    assert lang_abi_version(lang) == 15
+    assert std.bytes.eq(lang_name(lang), "rich")
+    assert lang_symbol_count(lang) == 15
+    assert lang_field_count(lang) == 3
+    let row: u64 = 0
+    for (sym, want) in RICH_SYMBOL_TYPES {
+        let got = lang_symbol_type(lang, sym)
+        std.r#test.assert_msg(got == want, "symbol_type row ${row} (sym ${sym}): expected ${want}, got ${got}")
+        row += 1
+    }
+    row = 0
+    for (sym, want) in RICH_SYMBOL_NAMES {
+        assert_opt_bytes(lang_symbol_name(lang, sym), want, "symbol_name row ${row} (sym ${sym})")
+        row += 1
+    }
+    assert lang_symbol_name(lang, 999) is .None
+    row = 0
+    for (name, kind, want) in RICH_SYMBOL_LOOKUPS {
+        std.r#test.assert_msg(lang_symbol_for_name(lang, name, kind is .Named) == want, "symbol_for_name row ${row} (${name}): mismatch")
+        row += 1
+    }
+    assert lang_field_name(lang, 0) is .None
+    row = 0
+    for (fid, want) in RICH_FIELD_NAMES {
+        assert_opt_bytes(lang_field_name(lang, fid), want, "field_name row ${row} (id ${fid})")
+        row += 1
+    }
+    assert lang_field_name(lang, 4) is .None
+    assert lang_field_id_for_name(lang, "body") == .Some(2)
+    assert lang_field_id_for_name(lang, "missing") is .None
+
+    // Visible symbols take precedence over META_SUPERTYPE (matches ts_language_symbol_type).
+    let vis_sup = load_rich_lang()?
+    vis_sup.symbol_meta[RICH_ID.to_u64()] = META_VIS_NAMED | META_SUPERTYPE
+    vis_sup.symbol_meta[RICH_COMMA.to_u64()] = META_VISIBLE | META_SUPERTYPE
+    assert lang_symbol_type(vis_sup, RICH_ID) == .Regular
+    assert lang_symbol_type(vis_sup, RICH_COMMA) == .Anonymous
+    assert lang_symbol_type(vis_sup, RICH_EXPR) == .Supertype
+    assert lang_symbol_type(vis_sup, 0) == .Auxiliary
+    let empty = tree_new(4, 4, false)
+    assert tree_root(empty) is .None
+    let leaf = add_leaf(mut empty, lang, RICH_ID, 0, 1)
+    empty.root = leaf
+    assert tree_root(empty) == .Some(leaf)
+}
+
+test "duplicate visible symbols canonicalize to the lowest symbol id without conflating named and anonymous" {
+    let lang = load_rich_lang()?
+    let q = compile_query(lang, "(id) @i \",\" @c")?
+    let row: u64 = 0
+    for (sym, want) in RICH_PUBLIC_SYMS {
+        let got = query_public_symbol(q, sym)
+        std.r#test.assert_msg(got == want, "public_sym row ${row} (sym ${sym}): expected ${want}, got ${got}")
+        row += 1
+    }
+    let tree = build_prog(lang, [(RICH_ID_DUP, 0, 2), (RICH_COMMA_DUP, 0, 1), (RICH_ID, 1, 2)])
+    let cur = query_cursor_new()
+    assert_spans(run_root_spans(mut cur, q, tree, lang).view_of(), [(0, 0, 2), (1, 2, 3), (0, 4, 6)], "public_sym")
+    let dup = load_rich_lang()?
+    dup.symbol_meta[RICH_PROP_ID.to_u64()] = META_VIS_NAMED
+    dup.sym_names[RICH_PROP_ID.to_u64()] = dup.sym_names[RICH_ID.to_u64()]
+    dup.symbol_meta[RICH_COLON2.to_u64()] = META_VISIBLE
+    dup.sym_names[RICH_COLON2.to_u64()] = dup.sym_names[RICH_ID.to_u64()]
+    let qda = compile_query(dup, "(id) @a", 0x71)?
+    let qdb = compile_query(dup, "(id) @a", 0x72)?
+    assert query_public_symbol(qda, RICH_PROP_ID) == RICH_ID
+    assert query_public_symbol(qdb, RICH_PROP_ID) == RICH_ID
+    assert query_public_symbol(qda, RICH_COLON2) == RICH_COLON2
+    assert query_public_symbol(qdb, RICH_COLON2) == RICH_COLON2
+}
+
+test "query parser handles comments, escapes, underscore fields, and reports exact error kinds and offsets" {
+    let lang = load_rich_lang()?
+    let q = compile_query(lang, "; leading comment\n\"\\n\" @nl ; trailing\n\"a\\\"b\" @q\n")?
+    assert query_pattern_count(q) == 2
+    assert query_capture_count(q) == 2
+    assert std.bytes.eq(query_capture_name(q, CaptureId.from_u32(0)), "nl")
+    assert std.bytes.eq(query_capture_name(q, CaptureId.from_u32(1)), "q")
+    assert query_capture_index_for_name(q, "q") == .Some(CaptureId.from_u32(1))
+    assert query_capture_index_for_name(q, "nope") is .None
+    let (sb, eb) = query_pattern_byte_range(q, PatternId.from_u16(0))
+    assert sb == 18
+    assert eb > sb
+    let row: u64 = 0
+    for (src, kind, off) in QUERY_ERROR_CASES {
+        assert_query_error(src, lang, kind, off, row)
+        row += 1
+    }
+
+    // `_.` and `_.(num)` remain bare wildcard + anchor, not underscore field names.
+    let tree = build_prog(lang, [(RICH_ID, 0, 1), (RICH_NUM, 1, 1)])
+    let cur = query_cursor_new()
+    assert run_root_spans(mut cur, compile_query(lang, "(prog _.) @p")?, tree, lang).len() == 1
+    assert run_root_spans(mut cur, compile_query(lang, "(prog _.(num)) @p")?, tree, lang).len() == 1
+
+    // Invalid UTF-8 lead byte after `\` does not swallow the closing quote.
+    let bad_utf8: [u8] = ['(', 'p', 'r', 'o', 'g', ' ', '"', '\\', 0xC3, '"', ')']
+    assert expect_query_error(bad_utf8, lang, "invalid utf8 escape")?.kind == .NodeType
+
+    // Pin upstream MAX_QUERY_PATTERN_DEPTH contract and reject deeper nesting with .Structure.
+    assert Q_MAX_DEPTH == 100
+    let depth = Q_MAX_DEPTH.to_u64() + 50
+    let deep = "${std.text.repeat("(_ ", depth)}_${std.text.repeat(")", depth)}"
+    assert expect_query_error(deep, lang, "deep nesting")?.kind == .Structure
+    let bad_lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    bad_lang.abi_version = 13
+    assert_query_error("(num)", bad_lang, .Language, .None, 0)
+}
+
+test "query compiler enforces capture budgets and handles large deduplicated and distinct capture sets" {
+    let lang = load_rich_lang()?
+    // Pin compile-time per-step and total step-capture budget contracts.
+    assert Q_MAX_STEP_CAPS == 255
+    assert Q_MAX_TOTAL_STEP_CAPS == 1_048_576
+    let dedup_src = "[${std.text.repeat("(id)", 2000)}]${std.text.repeat(" @a", 2000)}"
+    assert query_capture_count(compile_query(lang, dedup_src)?) == 1
+    let q_over_step = std.bytes.Bytes.with_capacity(2048)
+    q_over_step.push_str("(id)")
+    push_numbered_caps(mut q_over_step, " @c", Q_MAX_STEP_CAPS + 1)
+    assert expect_query_error(q_over_step.view_of(), lang, "over Q_MAX_STEP_CAPS")?.kind == .Structure
+    let branches = Q_MAX_TOTAL_STEP_CAPS / Q_MAX_STEP_CAPS + 1
+    let q_over_total = std.bytes.Bytes.with_capacity(32768)
+    q_over_total.push_byte('[')
+    q_over_total.push_str(std.text.repeat("(id)", branches))
+    q_over_total.push_byte(']')
+    push_numbered_caps(mut q_over_total, " @c", Q_MAX_STEP_CAPS)
+    assert expect_query_error(q_over_total.view_of(), lang, "over Q_MAX_TOTAL_STEP_CAPS")?.kind == .Structure
+    let qseq = std.bytes.Bytes.with_capacity(32768)
+    let qalt = std.bytes.Bytes.with_capacity(32768)
+    qseq.push_str("(prog")
+    qalt.push_byte('[')
+    push_numbered_caps(mut qseq, " (id) @k", 2048)
+    push_numbered_caps(mut qalt, " (id) @k", 2048)
+    qseq.push_byte(')')
+    qalt.push_byte(']')
+    assert query_capture_count(query_new_bytes_with_key(lang, qseq.view_of(), sip_key(0))?) == 2048
+    assert query_capture_count(query_new_bytes_with_key(lang, qalt.view_of(), sip_key(0))?) == 2048
+}
+
+// Keyed hashing and std.sys.Random wiring
+test "keyed query compilation produces identical interned tables and public symbols across SipKeys" {
+    let lang = load_rich_lang()?
+    let src = build_intern_stress_query(40)
+    let qa = query_new_bytes_with_key(lang, src.view_of(), sip_key(0x11))?
+    let qb = query_new_bytes_with_key(lang, src.view_of(), sip_key(0x22))?
+    assert query_capture_count(qa) == 40
+    assert query_string_count(qa) == 41
+    assert_queries_equivalent(qa, qb, lang, "intern stress")
+    let qs1 = compile_query(lang, "((id) @x (#eq? @x \"foo\"))", 0x33)?
+    let qs2 = compile_query(lang, "((id) @x (#eq? @x \"foo\"))", 0x44)?
+    assert query_capture_count(qs1) == 1
+    assert query_capture_count(qs2) == 1
+    assert std.bytes.eq(query_capture_name(qs1, CaptureId.from_u32(0)), "x")
+    assert std.bytes.eq(query_capture_name(qs2, CaptureId.from_u32(0)), "x")
+}
+
+test "query_new and query_new_bytes use std.sys.Random and propagate entropy failures as IoError" {
+    let lang = load_rich_lang()?
+    let src = build_intern_stress_query(40)
+    provide { std.sys.Random.Fixed } {
+        assert query_capture_count(query_new(lang, "(id) @fixed")?) == 1
+        assert query_capture_count(query_new_bytes(lang, src.view_of())?) == 40
+    }
+    provide { std.sys.Random.Live } {
+        assert query_capture_count(query_new(lang, "(id) @sys")?) == 1
+    }
+    provide { FailRandom } {
+        let str_io_err = try {
+            let _ = query_new(lang, "(id) @x")?
+            false
+        } catch { BadQuery { .. } => false, std.sys.IoError { .. } => true }
+        assert str_io_err
+        let bytes_io_err = try {
+            let _ = query_new_bytes(lang, src.view_of())?
+            false
+        } catch { BadQuery { .. } => false, std.sys.IoError { .. } => true }
+        assert bytes_io_err
+    }
+}
+
+// Tree matching: parsed trees, aliases, fields, supertypes, wildcards, and errors
+test "parsed sum tree matches nested fields and clears all-zero alias_sequences" {
+    // All-zero alias sequences (max_alias_seq_len = 2) exercise load_language's empty-alias clearing path.
+    let lang = load_language(build_sum_grammar(15, .Large, .ZeroPair).view_of())?
+    assert lang.alias_sequences.len() == 0
+    let p = parser_new()
+    let tree = parse_fresh(mut p, lang, "1 + 22 + 333")
+    assert tree_root(tree) is .Some(_)
+    let q = compile_query(lang, "(sum left: (sum) @lhs \"+\" @op right: (num) @rhs)")?
+    let cur = query_cursor_new()
+    query_cursor_exec_root(mut cur, tree)
+    let _ = expect_sum_match(mut cur, q, tree, lang, (0, 1), (2, 3), (4, 6), "inner")?
+    let lhs_node = expect_sum_match(mut cur, q, tree, lang, (0, 6), (7, 8), (9, 12), "outer")?
+    assert query_cursor_next_match(mut cur, q, tree, lang) is .None
+    let q2 = compile_query(lang, "(num) @n")?
+    query_cursor_exec_at(mut cur, tree, lhs_node)
+    assert_spans(collect_spans(mut cur, q2, tree, lang).view_of(), [(0, 0, 1), (0, 4, 6)], "lhs nums")
+}
+
+test "aliases below and above symbol_count match while extra nodes stay unaliased" {
+    let lang = load_rich_lang()?
+    let tree = tree_new(16, 16, false)
+    let cmt = add_leaf(mut tree, lang, RICH_COMMENT, 0, 2, FLAG_EXTRA)
+    let k0 = add_leaf(mut tree, lang, RICH_ID, 1, 1)
+    let k1 = add_leaf(mut tree, lang, RICH_ID, 1, 3)
+    let p4 = add_node(mut tree, lang, RICH_PROG, 4, [cmt, k0, k1])
+    let k2 = add_leaf(mut tree, lang, RICH_ID, 1, 2)
+    let p5 = add_node(mut tree, lang, RICH_PROG, 5, [k2])
+    tree.root = add_node(mut tree, lang, RICH_PROG, 0, [p4, p5])
+    let q = compile_query(lang, "(comment) @c (num) @n (prop_id) @p \"::\" @s")?
+    let cur = query_cursor_new()
+    assert_spans(run_root_spans(mut cur, q, tree, lang).view_of(), [(0, 0, 2), (1, 3, 4), (2, 5, 8), (3, 9, 11)], "aliases")
+}
+
+test "direct, inherited, and negated fields match alongside supertype patterns" {
+    let lang = load_rich_lang()?
+    let tree = tree_new(16, 16, false)
+    let a_id = add_leaf(mut tree, lang, RICH_ID, 0, 1)
+    let a_wrap = add_node(mut tree, lang, RICH_WRAP, 3, [a_id])
+    let a_prog = add_node(mut tree, lang, RICH_PROG, 2, [a_wrap])
+    let b_id = add_leaf(mut tree, lang, RICH_ID, 1, 1)
+    let b_num = add_leaf(mut tree, lang, RICH_NUM, 1, 2)
+    let b_expr = add_node(mut tree, lang, RICH_EXPR, 0, [b_num])
+    let b_prog = add_node(mut tree, lang, RICH_PROG, 1, [b_id, b_expr])
+    tree.root = add_node(mut tree, lang, RICH_PROG, 0, [a_prog, b_prog])
+    let cur = query_cursor_new()
+    assert_spans(run_root_spans(mut cur, compile_query(lang, "opt: (id) @o")?, tree, lang).view_of(), [(0, 0, 1)], "inherited opt")
+    assert_spans(run_root_spans(mut cur, compile_query(lang, "(prog !opt !body) @only_root")?, tree, lang).view_of(), [(0, 0, 6)], "negated")
+    let q_sup = compile_query(lang, "(expr/num) @sn (expr) @se (expr/id) @none")?
+    assert_spans(run_root_spans(mut cur, q_sup, tree, lang).view_of(), [(0, 4, 6), (1, 4, 6)], "supertypes")
+}
+
+test "wildcards, MISSING, and ERROR patterns distinguish named, anonymous, and error nodes" {
+    let lang = load_rich_lang()?
+    let tree = tree_new(12, 12, false)
+    let k_id = add_leaf(mut tree, lang, RICH_ID, 0, 1)
+    let k_comma = add_leaf(mut tree, lang, RICH_COMMA, 0, 1)
+    let k_miss = add_leaf(mut tree, lang, RICH_SEMI, 0, 0, FLAG_IS_MISSING)
+    let k_err = tree_new_error_leaf(mut tree, 0, 0, 1, 0, '?', extent(0, 0, 0, 1))
+    tree.root = add_node(mut tree, lang, RICH_PROG, 0, [k_id, k_comma, k_miss, k_err])
+    let cur = query_cursor_new()
+    assert run_root_spans(mut cur, compile_query(lang, "(prog _ @x)")?, tree, lang).len() == 3
+    assert run_root_spans(mut cur, compile_query(lang, "(prog (_) @x)")?, tree, lang).len() == 1
+    assert_spans(run_root_spans(mut cur, compile_query(lang, "(_ (id)) @parent")?, tree, lang).view_of(), [(0, 0, 3)], "wildcard parent")
+    assert run_root_spans(mut cur, compile_query(lang, "(MISSING) @m (MISSING \";\") @ms (MISSING \",\") @mc")?, tree, lang).len() == 2
+    assert_spans(run_root_spans(mut cur, compile_query(lang, "(ERROR) @e")?, tree, lang).view_of(), [(0, 2, 3)], "error leaf")
+}
+
+test "containing byte ranges support multi-capture and exec_at preserves a non-zero root alias" {
+    let lang = load_rich_lang()?
+    let tree = tree_new(16, 16, false)
+    let a = add_leaf(mut tree, lang, RICH_ID, 2, 2)
+    let b = add_leaf(mut tree, lang, RICH_ID, 1, 2)
+    let c = add_leaf(mut tree, lang, RICH_ID, 1, 2)
+    let mid = add_node(mut tree, lang, RICH_PROG, 4, [a, b, c])
+    tree.root = add_node(mut tree, lang, RICH_PROG, 0, [mid])
+    let cur = query_cursor_new()
+    let q_multi = compile_query(lang, "(id) @x @y")?
+    assert !query_cursor_set_containing_byte_range(mut cur, 9, 3)
+    assert query_cursor_set_containing_byte_range(mut cur, 8, 10)
+    let gm = run_root_spans(mut cur, q_multi, tree, lang)
+    assert_spans(gm.view_of(), [(0, 8, 10), (0, 8, 10)], "multi-capture")
+    assert gm[0].cap == 0
+    assert gm[1].cap == 1
+    assert query_cursor_set_containing_byte_range(mut cur, 0, 0)
+    let q_prop = compile_query(lang, "(prop_id) @p")?
+    query_cursor_exec_root(mut cur, tree)
+    let pm = expect_next_match(mut cur, q_prop, tree, lang, "aliased prop_id")?
+    let pnode = query_cursor_captures(cur, pm)[0].node
+    assert_node_span(pnode, 5, 7, "prop_id node")
+    assert pnode.alias_symbol == RICH_PROP_ID
+    query_cursor_exec_at(mut cur, tree, pnode)
+    assert_spans(collect_spans(mut cur, q_prop, tree, lang).view_of(), [(0, 5, 7)], "exec_at aliased")
+}
+
+// Alternations, quantifiers, anchors, and wildcard roots
+test "alternations, quantifiers, and anchors match expected spans and report static capture quantifiers" {
+    let lang = load_rich_lang()?
+    let tree = build_prog(lang, [(RICH_COMMENT, 0, 2), (RICH_COMMENT, 1, 2), (RICH_ID, 1, 1), (RICH_COMMA, 0, 1), (RICH_NUM, 1, 1)])
+    let p0 = PatternId.from_u16(0)
+    let c0 = CaptureId.from_u32(0)
+    let c1 = CaptureId.from_u32(1)
+    let q_doc = compile_query(lang, "((comment)* @doc . (id) @target)")?
+    assert !query_is_pattern_rooted(q_doc, p0)
+    assert query_is_pattern_non_local(q_doc, p0)
+    assert query_capture_quantifier(q_doc, p0, c0) == .ZeroOrMore
+    assert query_capture_quantifier(q_doc, p0, c1) == .One
+    let cur = query_cursor_new()
+    query_cursor_exec_root(mut cur, tree)
+    let mm = expect_next_match(mut cur, q_doc, tree, lang, "doc comments")?
+    let caps = query_cursor_captures(cur, mm)
+    assert caps.len() == 3
+    assert caps[0].node.start_byte == 0
+    assert caps[1].node.start_byte == 3
+    assert caps[2].node.start_byte == 6
+    assert query_cursor_next_match(mut cur, q_doc, tree, lang) is .None
+    assert_starts(run_root_spans(mut cur, compile_query(lang, "(prog . (comment) @c)")?, tree, lang).view_of(), [0], "first")
+    assert_starts(run_root_spans(mut cur, compile_query(lang, "(prog (num) @n .)")?, tree, lang).view_of(), [9], "last")
+    assert run_root_spans(mut cur, compile_query(lang, "(prog (id) @i .)")?, tree, lang).len() == 0
+    assert_starts(run_root_spans(mut cur, compile_query(lang, "(prog (id) . (num) @n)")?, tree, lang).view_of(), [9], "adj")
+    let q_alt = compile_query(lang, "[(id) @a (num) @b]")?
+    assert query_is_pattern_rooted(q_alt, p0)
+    assert query_capture_quantifier(q_alt, p0, c0) == .ZeroOrOne
+    assert query_capture_quantifier(q_alt, p0, c1) == .ZeroOrOne
+    assert query_capture_quantifier(compile_query(lang, "[(id) @a]+")?, p0, c0) == .OneOrMore
+    assert query_capture_quantifier(compile_query(lang, "(prog (id) @i (num)? @n)")?, p0, c1) == .ZeroOrOne
+}
+
+test "nested, optional, predicate, and looped alternations preserve every reachable branch" {
+    let lang = load_rich_lang()?
+    let tree = build_prog(lang, [(RICH_ID, 0, 1), (RICH_NUM, 1, 1), (RICH_COMMA, 1, 1), (RICH_SEMI, 1, 1)])
+    let only_semi = build_prog(lang, [(RICH_SEMI, 0, 1)])
+    let only_num = build_prog(lang, [(RICH_NUM, 0, 1)])
+    let only_id = build_prog(lang, [(RICH_ID, 0, 1)])
+    let cur = query_cursor_new()
+    assert_starts(run_root_spans(mut cur, compile_query(lang, "[[(id) (num)] \",\"] @x")?, tree, lang).view_of(), [0, 2, 4], "nested")
+    let q_opt = compile_query(lang, "(prog [(id)? (num)] @x) @p")?
+    assert run_root_spans(mut cur, q_opt, only_semi, lang).len() == 1
+    assert run_root_spans(mut cur, q_opt, only_num, lang).len() == 2
+    assert run_root_spans(mut cur, compile_query(lang, "(prog [(id)* (num)] @x) @p")?, only_num, lang).len() == 2
+    let pm = run_root_spans(mut cur, compile_query(lang, "(prog (id) @a [(#eq? @a \"x\") (num) @b])")?, tree, lang)
+    let saw_b = std.slice.any(pm.view_of(), { s => s.cap == 1 && s.from == 2 })
+    assert saw_b
+    let lm = run_root_spans(mut cur, compile_query(lang, "(prog [[(id) (num)]+ \",\"] @x)")?, tree, lang)
+    let saw_num = std.slice.any(lm.view_of(), { s => s.from == 2 && s.to == 3 })
+    assert saw_num
+    assert run_root_spans(mut cur, compile_query(lang, "(prog ((id)? (num))?) @p")?, only_id, lang).len() == 1
+}
+
+test "bridged quantified alternations preserve inner arms and anchors without crossing outer siblings" {
+    let lang = load_rich_lang()?
+    let cur = query_cursor_new()
+    let full = build_prog(lang, [(RICH_ID, 0, 1), (RICH_COMMENT, 1, 1), (RICH_COMMENT, 1, 1), (RICH_NUM, 1, 1), (RICH_COMMENT, 1, 1), (RICH_COMMA, 1, 1)])
+    let row: u64 = 0
+    for pat in BRIDGED_PATTERNS {
+        let q = compile_query(lang, pat)?
+        query_cursor_exec_root(mut cur, full)
+        std.r#test.assert_msg(query_cursor_next_match(mut cur, q, full, lang) is .Some(_), "bridged row ${row} (${pat}): expected match")
+        row += 1
+    }
+    let id_cmt = build_prog(lang, [(RICH_ID, 0, 1), (RICH_COMMENT, 1, 1)])
+    let cmt_cmt = build_prog(lang, [(RICH_COMMENT, 0, 1), (RICH_COMMENT, 1, 1)])
+    let id_comma = build_prog(lang, [(RICH_ID, 0, 1), (RICH_COMMA, 1, 1)])
+    row = 0
+    for pat in BRIDGED_CAP_PATTERNS {
+        let qa = compile_query(lang, pat)?
+        std.r#test.assert_msg(has_match_starts(mut cur, qa, id_cmt, lang, [0, 2]), "bridged_cap row ${row} (${pat}): missing id+comment")
+        std.r#test.assert_msg(has_match_starts(mut cur, qa, cmt_cmt, lang, [0, 2]), "bridged_cap row ${row} (${pat}): missing comment+comment")
+        query_cursor_exec_root(mut cur, id_comma)
+        while query_cursor_next_match(mut cur, qa, id_comma, lang) is .Some(m) {
+            std.r#test.assert_msg(query_cursor_captures(cur, m).len() <= 1, "bridged_cap row ${row} (${pat}): crossed into outer comma")
+        }
+        row += 1
+    }
+    let q_pred_loop = compile_query(lang, "(prog (id) @a [[[(#eq? @a \"x\") (id) @i] (num) @n]+ (comment) @c])")?
+    let id_id_num = build_prog(lang, [(RICH_ID, 0, 1), (RICH_ID, 1, 1), (RICH_NUM, 1, 1)])
+    assert has_match_starts(mut cur, q_pred_loop, id_id_num, lang, [0, 2, 4])
+    let open = std.text.repeat("[", 12)
+    let close = std.text.repeat(" \",\"]+", 11)
+    let qd = compile_query(lang, "(prog ${open}[(id)? (num)] (comment)]+${close})")?
+    query_cursor_exec_root(mut cur, id_cmt)
+    assert query_cursor_next_match(mut cur, qd, id_cmt, lang) is .Some(_)
+    let only_num = build_prog(lang, [(RICH_NUM, 0, 1)])
+    let cmt_num = build_prog(lang, [(RICH_COMMENT, 0, 1), (RICH_NUM, 1, 1)])
+    let num_cmt = build_prog(lang, [(RICH_NUM, 0, 1), (RICH_COMMENT, 1, 1)])
+    let q_imm = compile_query(lang, "(prog . [(id)? \",\"] (num)) @p")?
+    query_cursor_exec_root(mut cur, cmt_num)
+    assert query_cursor_next_match(mut cur, q_imm, cmt_num, lang) is .None
+    query_cursor_exec_root(mut cur, only_num)
+    assert query_cursor_next_match(mut cur, q_imm, only_num, lang) is .Some(_)
+    let q_last = compile_query(lang, "(prog (num) [(id)? \",\"] .) @p")?
+    query_cursor_exec_root(mut cur, num_cmt)
+    assert query_cursor_next_match(mut cur, q_last, num_cmt, lang) is .None
+    query_cursor_exec_root(mut cur, only_num)
+    assert query_cursor_next_match(mut cur, q_last, only_num, lang) is .Some(_)
+}
+
+test "wildcard-root patterns preserve skip invariants, rootedness, depth, and containing ranges" {
+    let lang = load_rich_lang()?
+    let tree = build_prog(lang, [(RICH_NUM, 0, 1), (RICH_COMMA, 1, 1)])
+    let cur = query_cursor_new()
+    assert run_root_spans(mut cur, compile_query(lang, "(_ (id)?) @p")?, tree, lang).len() == 2
+    assert run_root_spans(mut cur, compile_query(lang, "((_ (id)?) (num) @n)")?, tree, lang).len() == 0
+    for sp in run_root_spans(mut cur, compile_query(lang, "[(_ (id)?) (num)] @x")?, tree, lang) { assert sp.from != 2 }
+    let padded = build_prog(lang, [(RICH_COMMA, 0, 1), (RICH_ID, 1, 2), (RICH_COMMA, 1, 1)])
+    let q_wi = compile_query(lang, "(_ (id)) @p")?
+    assert query_is_pattern_rooted(q_wi, PatternId.from_u16(0))
+    query_cursor_set_max_start_depth(mut cur, .Some(0))
+    assert run_root_spans(mut cur, q_wi, padded, lang).len() == 1
+    query_cursor_set_max_start_depth(mut cur, .None)
+    assert query_cursor_set_containing_byte_range(mut cur, 1, 5)
+    assert run_root_spans(mut cur, q_wi, padded, lang).len() == 0
+    assert query_cursor_set_containing_byte_range(mut cur, 0, 6)
+    assert run_root_spans(mut cur, q_wi, padded, lang).len() == 1
+}
+
+// Cursor ordering, ranges, limits, overflow guards, and CapPool
+test "cursor orders captures by start_byte and honors remove_match, ranges, depth, limit, and disable" {
+    let lang = load_rich_lang()?
+    let tree = tree_new(16, 16, false)
+    let a = add_leaf(mut tree, lang, RICH_ID, 0, 2)
+    let b = add_leaf(mut tree, lang, RICH_NUM, 1, 2)
+    let inner = add_node(mut tree, lang, RICH_PROG, 0, [a, b])
+    let c = add_leaf(mut tree, lang, RICH_ID, 1, 4)
+    tree.root = add_node(mut tree, lang, RICH_PROG, 0, [inner, c])
+    let q = compile_query(lang, "(prog (id) @first (num) @second) (id) @solo")?
+    let cur = query_cursor_new()
+    assert_starts(run_root_spans(mut cur, q, tree, lang, .Captures).view_of(), [0, 0, 3, 6], "capture order")
+    query_cursor_exec_root(mut cur, tree)
+    let kept: u32 = 0
+    while query_cursor_next_capture(mut cur, q, tree, lang) is .Some(hit) {
+        if hit.info.pattern.index() == 0 { query_cursor_remove_match(mut cur, hit.info.id) } else { kept += 1 }
+    }
+    assert kept == 2
+    assert !query_cursor_set_byte_range(mut cur, 10, 5)
+    assert query_cursor_set_byte_range(mut cur, 6, 10)
+    assert_starts(run_root_spans(mut cur, q, tree, lang, .Captures).view_of(), [6], "byte range")
+    assert query_cursor_set_byte_range(mut cur, 0, 0)
+    assert !query_cursor_set_point_range(mut cur, Point { row: 1, col: 0 }, Point { row: 0, col: 5 })
+    assert query_cursor_set_point_range(mut cur, Point { row: 0, col: 3 }, Point { row: 0, col: 5 })
+    assert_starts(run_root_spans(mut cur, q, tree, lang, .Captures).view_of(), [3], "point range")
+    assert query_cursor_set_point_range(mut cur, point_zero(), point_zero())
+    let q_id = compile_query(lang, "(id) @i")?
+    query_cursor_set_max_start_depth(mut cur, .Some(1))
+    assert_starts(run_root_spans(mut cur, q_id, tree, lang).view_of(), [6], "max_start_depth")
+    query_cursor_set_max_start_depth(mut cur, .None)
+    query_cursor_set_match_limit(mut cur, 0)
+    assert query_cursor_match_limit(cur) == 0
+    assert run_root_spans(mut cur, q_id, tree, lang).len() == 0
+    assert query_cursor_did_exceed_match_limit(cur)
+    query_cursor_set_match_limit(mut cur, std.u32.MAX)
+    let p0 = PatternId.from_u16(0)
+    query_disable_capture(mut q, "first")
+    assert run_root_spans(mut cur, q, tree, lang, .Captures).len() == 3
+    query_disable_pattern(mut q, p0)
+    assert run_root_spans(mut cur, q, tree, lang).len() == 2
+    let pair = build_prog(lang, [(RICH_ID, 0, 1), (RICH_NUM, 1, 1)])
+    query_cursor_exec_root(mut cur, pair)
+    query_cursor_remove_match(mut cur, std.u32.MAX)
+    assert collect_spans(mut cur, compile_query(lang, "(id) @a (num) @b")?, pair, lang).len() == 2
+    assert query_cursor_captures(cur, QueryMatch { id: 0, pattern: p0, cap_start: 0, capture_count: 99 }).len() == 0
+    let empty_prog = build_prog(lang, [])
+    let q_zw = compile_query(lang, "(prog) @p")?
+    assert run_root_spans(mut cur, q_zw, empty_prog, lang).len() == 1
+    assert run_root_spans(mut cur, q_zw, empty_prog, lang, .Captures).len() == 0
+    let q_nl = compile_query(lang, "((id) (num))")?
+    assert query_is_pattern_non_local(q_nl, p0)
+    query_disable_pattern(mut q_nl, p0)
+    assert query_is_pattern_non_local(q_nl, p0)
+}
+
+test "match_limit evicts the earliest state and flags eviction in next_match and next_capture" {
+    let lang = load_rich_lang()?
+    let tree = build_prog(lang, [(RICH_ID, 0, 1), (RICH_ID, 1, 1), (RICH_ID, 1, 1), (RICH_NUM, 1, 1)])
+    let cur = query_cursor_new()
+    let q_ev = compile_query(lang, "(prog (id) @a (id) @b (num) @c)")?
+    query_cursor_set_match_limit(mut cur, 1)
+    let _ = count_matches(mut cur, q_ev, tree, lang)
+    assert query_cursor_did_exceed_match_limit(cur)
+    query_cursor_set_match_limit(mut cur, 2)
+    let spans = run_root_spans(mut cur, q_ev, tree, lang)
+    assert query_cursor_did_exceed_match_limit(cur)
+    assert spans.len() > 0
+    let saw_zero = std.slice.any(spans.view_of(), { s => s.from == 0 })
+    let saw_two = std.slice.any(spans.view_of(), { s => s.from == 2 })
+    assert !saw_zero
+    assert saw_two
+    let pair = build_prog(lang, [(RICH_ID, 0, 1), (RICH_NUM, 1, 1)])
+    let q_evict_cap = compile_query(lang, "(prog (id) @a (num) @b) (id)")?
+    query_cursor_set_match_limit(mut cur, 1)
+    query_cursor_exec_root(mut cur, pair)
+    while query_cursor_next_capture(mut cur, q_evict_cap, pair, lang) is .Some(_) {}
+    assert query_cursor_did_exceed_match_limit(cur)
+    query_cursor_set_match_limit(mut cur, std.u32.MAX)
+}
+
+test "nullable plus groups terminate and uncaptured branching and root states respect the match_limit cap" {
+    let lang = load_rich_lang()?
+    let tree = build_prog(lang, [(RICH_ID, 0, 1), (RICH_NUM, 1, 1)])
+    let empty_tree = build_prog(lang, [])
+    let cur = query_cursor_new()
+    for pat in NULLABLE_PLUS_PATTERNS {
+        let q = compile_query(lang, pat)?
+        let _ = count_matches(mut cur, q, tree, lang)
+        let _ = count_matches(mut cur, q, empty_tree, lang)
+    }
+    // `((id)?)+ @x` must not leak PASS_THROUGH into wildcard bucket 0 (must not match `num`).
+    assert_spans(run_root_spans(mut cur, compile_query(lang, "((id)?)+ @x")?, tree, lang).view_of(), [(0, 0, 1)], "nullable plus top")
+
+    // Pin documented uncaptured state cap contracts from query_cursor_set_match_limit.
+    assert QC_MAX_STATES == 1_048_576
+    let zero_cap = qc_uncaptured_state_cap(0)
+    assert zero_cap == 64
+    let over_cap = zero_cap + 16
+    query_cursor_set_match_limit(mut cur, 0)
+    // Distinct alternation arms prevent longest-match dedup from merging the uncaptured states.
+    let q_uncap = compile_query(lang, "(prog [${std.text.repeat(" (id)", over_cap)}] (num))")?
+    let _ = count_matches(mut cur, q_uncap, tree, lang)
+    assert query_cursor_did_exceed_match_limit(cur)
+    let q_roots = compile_query(lang, std.text.repeat("(id) ", over_cap))?
+    let _ = count_matches(mut cur, q_roots, tree, lang)
+    assert query_cursor_did_exceed_match_limit(cur)
+    query_cursor_set_match_limit(mut cur, std.u32.MAX)
+}
+
+test "DONE step at depth past u16 max and single-match captures past u16 max do not overflow" {
+    let lang = load_rich_lang()?
+    assert Q_STEP_DONE == std.u16.MAX
+    let depth = Q_STEP_DONE.to_u64() + 5
+    let deep = tree_new(depth + 8, depth + 8, false)
+    // Nest `num` instead of `prog` so `(prog)+ @a` keeps one DONE state alive at start_depth = 1
+    // while cursor depth sweeps past 65,536 in O(depth) time.
+    let cur_id = add_leaf(mut deep, lang, RICH_ID, 0, 1)
+    for _ in 0..depth { cur_id = add_node(mut deep, lang, RICH_NUM, 0, [cur_id]) }
+    let first = add_node(mut deep, lang, RICH_PROG, 0, [])
+    let second = add_node(mut deep, lang, RICH_PROG, 0, [cur_id])
+    let third = add_node(mut deep, lang, RICH_PROG, 0, [])
+    deep.root = add_node(mut deep, lang, RICH_PROG, 0, [first, second, third])
+    let cur = query_cursor_new()
+    assert count_matches(mut cur, compile_query(lang, "(prog)+ @a")?, deep, lang) >= 1
+    let wide = build_repeated_prog(lang, RICH_ID, 0, 1, 260)
+    let qbuf = std.bytes.Bytes.with_capacity(2048)
+    qbuf.push_str("(prog (id)+")
+    push_numbered_caps(mut qbuf, " @c", Q_MAX_STEP_CAPS)
+    qbuf.push_byte(')')
+    let q_wide = query_new_bytes_with_key(lang, qbuf.view_of(), sip_key(0))?
+    query_cursor_exec_root(mut cur, wide)
+    let max_seen: u16 = 0
+    while query_cursor_next_match(mut cur, q_wide, wide, lang) is .Some(m) {
+        max_seen = std.num.max(max_seen, m.capture_count)
+        assert query_cursor_captures(cur, m).len() == m.capture_count.to_u64()
+    }
+    assert max_seen == std.u16.MAX
+}
+
+test "next_finished_id crosses u32.MAX and saturates at u64.MAX while synthetic QueryNodes saturate at u32.MAX" {
+    let lang = load_rich_lang()?
+    let q = compile_query(lang, "(id) @a (id) @b", 0x55)?
+    let tree = build_prog(lang, [(RICH_ID, 0, 2)])
+    let cur = query_cursor_new()
+    query_cursor_exec_root(mut cur, tree)
+    cur.next_finished_id = std.u32.MAX.to_u64()
+    assert expect_next_match(mut cur, q, tree, lang, "cross u32.MAX m0")?.pattern.raw == 0
+    assert expect_next_match(mut cur, q, tree, lang, "cross u32.MAX m1")?.pattern.raw == 1
+    assert cur.next_finished_id == std.u32.MAX.to_u64() + 2
+    assert query_cursor_next_match(mut cur, q, tree, lang) is .None
+    cur.next_finished_id = std.u64.MAX
+    qc_push_finished(mut cur, QueryState {
+        id: 0, capture_list_id: QC_NONE, heap_insert_order: QC_NONE_U64, start_depth: 0,
+        step_index: 0, pattern_index: 0, consumed_capture_count: 0, flags: 0, _pad: 0, _pad2: 0,
+    })
+    assert cur.next_finished_id == std.u64.MAX
+    assert qc_point_eq(qc_point_sat_add(Point { row: std.u32.MAX, col: 100 }, Point { row: 1, col: 2 }), QC_POINT_MAX)
+    assert qc_point_eq(qc_point_sat_add(Point { row: std.u32.MAX - 1, col: 100 }, Point { row: 1, col: 7 }), Point { row: std.u32.MAX, col: 7 })
+    assert qc_point_eq(qc_point_sat_add(Point { row: 5, col: std.u32.MAX - 1 }, Point { row: 0, col: 10 }), Point { row: 5, col: std.u32.MAX })
+    let mtree = tree_new(8, 8, false)
+    let first = tree_new_leaf(mut mtree, lang, RICH_ID, 0, 0, 5, 0, extent(0, 0, 2, 3), FLAG_HAS_NEWLINE, NODE_NONE)
+    let second = tree_new_leaf(mut mtree, lang, RICH_NUM, 0, 4, 6, 0, extent(2, 1, 1, 2), FLAG_HAS_NEWLINE, NODE_NONE)
+    mtree.root = add_node(mut mtree, lang, RICH_PROG, 0, [first, second])
+    let q_id = compile_query(lang, "(id) @x (num) @y", 0x66)?
+    query_cursor_exec_at(mut cur, mtree, make_syn_root(mtree, std.u32.MAX - 1, std.u32.MAX, Point { row: std.u32.MAX - 1, col: 50 }, QC_POINT_MAX))
+    let hm = expect_next_match(mut cur, q_id, mtree, lang, "multiline synthetic root")?
+    let caps = query_cursor_captures(cur, hm)
+    assert caps.len() == 1
+    assert_node_span(caps[0].node, std.u32.MAX - 1, std.u32.MAX, "multiline sat")
+    assert qc_point_eq(caps[0].node.end_point, QC_POINT_MAX)
+    assert query_cursor_next_match(mut cur, q_id, mtree, lang) is .None
+    let stree = build_prog(lang, [(RICH_ID, 0, 5), (RICH_NUM, 3, 4)])
+    query_cursor_exec_at(mut cur, stree, make_syn_root(stree, std.u32.MAX - 2, std.u32.MAX, Point { row: 10, col: std.u32.MAX - 2 }, Point { row: 10, col: std.u32.MAX }))
+    let hc = expect_next_capture(mut cur, q_id, stree, lang, "single-line synthetic root")?
+    let c0 = query_cursor_captures(cur, hc.info)[hc.capture_index.to_u64()]
+    assert_node_span(c0.node, std.u32.MAX - 2, std.u32.MAX, "single-line sat")
+    assert qc_point_eq(c0.node.end_point, Point { row: 10, col: std.u32.MAX })
+    assert query_cursor_next_capture(mut cur, q_id, stree, lang) is .None
+}
+
+test "CapList read cursor and out_captures cache stay consistent across streaming, clear, reuse, and interleaving" {
+    let cur = query_cursor_new()
+    let cap0 = CaptureId.from_u32(0)
+    let lid = qc_pool_acquire(mut cur.pool)
+    assert lid != QC_NONE
+    let gen1 = cur.pool.lists[lid.to_u64()].gen
+    assert gen1 >= 1
+    assert qc_materialize_for(mut cur, lid).1 == 0
+    assert cur.out_list_id == lid
+    assert cur.out_list_gen == gen1
+    assert cur.out_tail_chunk == QC_NONE
+    let push_count: u32 = 9
+    for i in 0..push_count {
+        qc_pool_push(mut cur.pool, lid, make_cap(cap0, i * 2, i * 2 + 1, i))
+        if i == 1 || i == 3 || i == 4 || i == 8 {
+            let (cs, cc) = qc_materialize_for(mut cur, lid)
+            assert cs == 0
+            assert cc == (i + 1).to_u16()
+            assert cur.out_list_id == lid
+            assert cur.out_list_gen == gen1
+            for k in 0..=i { assert cur.out_captures[k.to_u64()].node.id == k }
+        }
+        // At i == 3 the read cursor hits the 4-capture chunk-0 end boundary (read_chunk = QC_NONE,
+        // read_base = 4); pushing i == 4 must snap read_chunk directly to the new chunk.
+        qc_pool_advance_read(mut cur.pool, lid, i + 1)
+        if i == 3 {
+            assert cur.pool.lists[lid.to_u64()].read_chunk == QC_NONE
+            assert cur.pool.lists[lid.to_u64()].read_base == 4
+        } else if i == 4 {
+            assert cur.pool.lists[lid.to_u64()].read_chunk != QC_NONE
+            assert cur.pool.lists[lid.to_u64()].read_base == 4
+        }
+        assert qc_pool_get(cur.pool, lid, i).node.id == i
+        assert qc_pool_get(cur.pool, lid, 0).node.id == 0
+    }
+    assert qc_materialize_for(mut cur, lid).1 == 9
+    qc_pool_clear_list(mut cur.pool, lid)
+    let gen_cleared = cur.pool.lists[lid.to_u64()].gen
+    assert gen_cleared > gen1
+    assert qc_materialize_for(mut cur, lid).1 == 0
+    assert cur.out_captures.len() == 0
+    qc_pool_release(mut cur.pool, lid)
+    let lid2 = qc_pool_acquire(mut cur.pool)
+    assert lid2 == lid
+    assert cur.pool.lists[lid2.to_u64()].gen > gen_cleared
+    qc_pool_push(mut cur.pool, lid2, make_cap(cap0, 10, 11, 99))
+    assert qc_materialize_for(mut cur, lid2).1 == 1
+    assert cur.out_captures[0].node.id == 99
+    let lang = load_rich_lang()?
+    let q = compile_query(lang, "(prog (id)+ @x)")?
+    let n: u32 = 1024
+    let tree = build_repeated_prog(lang, RICH_ID, 1, 1, n.to_u64())
+    query_cursor_exec_root(mut cur, tree)
+    assert cur.out_list_id == QC_NONE
+    let seen: u32 = 0
+    while query_cursor_next_capture(mut cur, q, tree, lang) is .Some(hit) {
+        assert hit.capture_index == seen.to_u16()
+        let caps = query_cursor_captures(cur, hit.info)
+        assert caps.len() == n.to_u64()
+        assert caps[hit.capture_index.to_u64()].node.start_byte == seen * 2 + 1
+        if seen == 0 { assert cur.out_list_id != QC_NONE }
+        seen += 1
+    }
+    assert seen == n
+    assert query_cursor_set_byte_range(mut cur, 1001, std.u32.MAX)
+    query_cursor_exec_root(mut cur, tree)
+    let skipped_seen: u32 = 0
+    while query_cursor_next_capture(mut cur, q, tree, lang) is .Some(hit) {
+        assert hit.capture_index == (500 + skipped_seen).to_u16()
+        skipped_seen += 1
+    }
+    assert skipped_seen == 524
+    assert query_cursor_set_byte_range(mut cur, 0, std.u32.MAX)
+    let q2 = compile_query(lang, "(prog (id)+ @a) (prog (id)+ @b)")?
+    let small = build_repeated_prog(lang, RICH_ID, 1, 1, 6)
+    query_cursor_exec_root(mut cur, small)
+    let h0 = expect_next_capture(mut cur, q2, small, lang, "interleave h0")?
+    let h1 = expect_next_capture(mut cur, q2, small, lang, "interleave h1")?
+    assert h0.info.pattern.raw == 0
+    assert h1.info.pattern.raw == 1
+    assert h0.capture_index == 0
+    assert h1.capture_index == 0
+    query_cursor_remove_match(mut cur, h0.info.id)
+    let rem_m = expect_next_match(mut cur, q2, small, lang, "remaining match")?
+    assert rem_m.id == h1.info.id
+    assert query_cursor_captures(cur, rem_m).len() == 6
+    assert cur.out_list_id == QC_NONE
+    assert query_cursor_next_capture(mut cur, q2, small, lang) is .None
+}
+
+// Predicates and properties
+test "built-in predicates, pattern properties, and custom TextMatcher evaluate against captured text" {
+    let lang = load_rich_lang()?
+    let sb: [u8] = "foo bar foo"
+    let tree = build_prog(lang, [(RICH_ID, 0, 3), (RICH_ID, 1, 3), (RICH_ID, 1, 3)])
+    let cur = query_cursor_new()
+    let q_eq = compile_query(lang, "((id) @x (#eq? @x \"foo\")) ((id) @y (#not-eq? @y \"foo\"))")?
+    query_cursor_exec_root(mut cur, tree)
+    let eq_hits: u32 = 0
+    let neq_hits: u32 = 0
+    while query_cursor_next_match(mut cur, q_eq, tree, lang) is .Some(m) {
+        if query_eval_exact_predicates(q_eq, m.pattern, query_cursor_captures(cur, m), sb) {
+            if m.pattern.index() == 0 { eq_hits += 1 } else { neq_hits += 1 }
+        }
+    }
+    assert eq_hits == 2
+    assert neq_hits == 1
+    assert count_exact_pred_hits(mut cur, compile_query(lang, "(prog (id) @a (id) @b (#eq? @a @b))")?, tree, lang, sb) == 1
+    let q_ao = compile_query(lang, "((id) @x (#any-of? @x \"bar\" \"baz\")) ((id) @y (#not-any-of? @y \"foo\"))")?
+    assert count_exact_pred_hits(mut cur, q_ao, tree, lang, sb) == 2
+    let q_any = compile_query(lang, "((id)+ @xs (#any-eq? @xs \"bar\")) ((id)+ @ys (#eq? @ys \"bar\")) ((id)+ @zs (#any-eq? @zs \"zzz\"))")?
+    query_cursor_exec_root(mut cur, tree)
+    let ok = [false, false, false]
+    while query_cursor_next_match(mut cur, q_any, tree, lang) is .Some(m) {
+        if query_eval_exact_predicates(q_any, m.pattern, query_cursor_captures(cur, m), sb) { ok[m.pattern.index()] = true }
+    }
+    assert ok[0]
+    assert !ok[1]
+    assert !ok[2]
+    let q_mp = compile_query(lang, "((id) @x (#match? @x \"^b\") (#is-not? local) (#set! injection.language \"js\"))")?
+    let props: Vec<QueryProperty> = []
+    query_pattern_properties_into(q_mp, PatternId.from_u16(0), mut props)
+    assert props.len() == 2
+    assert props[0].kind == .AssertFalse
+    assert std.bytes.eq(query_string_value(q_mp, props[0].key), "local")
+    assert props[1].kind == .Set
+    assert std.bytes.eq(query_string_value(q_mp, props[1].key), "injection.language")
+    let .Some(vid) = props[1].value else {
+        std.r#test.fail_msg("expected #set! value for injection.language")
+        fail NotFound {}
+    }
+    assert std.bytes.eq(query_string_value(q_mp, vid), "js")
+    let tm = PrefixMatcher { prefix: 'b' }
+    let cases: [(SingleProp.State, u32); 2] = [(.Absent, 1), (.Present, 0)]
+    for (state, want) in cases {
+        query_cursor_exec_root(mut cur, tree)
+        let hits: u32 = 0
+        while query_cursor_next_match(mut cur, q_mp, tree, lang) is .Some(m) {
+            if query_eval_predicates(q_mp, m.pattern, query_cursor_captures(cur, m), sb, mut tm, SingleProp { state }) { hits += 1 }
+        }
+        assert hits == want
+    }
+}
+
+test "cross-product capture predicates and scoped properties evaluate accurately and malformed ones fail closed" {
+    let lang = load_rich_lang()?
+    let sb: [u8] = "x y z foo foo bar"
+    let pt = build_prog(lang, [(RICH_ID, 0, 1), (RICH_ID, 1, 1), (RICH_ID, 1, 1), (RICH_ID, 1, 3), (RICH_ID, 1, 3), (RICH_ID, 1, 3)])
+    let pc = query_cursor_new()
+    let pq = compile_query(lang, "(id) @n")?
+    query_cursor_exec_root(mut pc, pt)
+    let nodes: Vec<QueryNode> = Vec.with_capacity(6)
+    while query_cursor_next_match(mut pc, pq, pt, lang) is .Some(m) { nodes.push(query_cursor_captures(pc, m)[0].node) }
+    assert nodes.len() == 6
+    let ca = CaptureId.from_u32(0)
+    let cb = CaptureId.from_u32(1)
+    let p0 = PatternId.from_u16(0)
+    let c_x_yz = [cap_of(nodes[0], ca), cap_of(nodes[1], cb), cap_of(nodes[2], cb)]
+    let c_x_empty = [cap_of(nodes[0], ca)]
+    let q_neq = compile_query(lang, "((id) @a (id)* @b (#not-eq? @a @b))")?
+    assert query_eval_exact_predicates(q_neq, p0, c_x_yz, sb)
+    assert query_eval_exact_predicates(q_neq, p0, c_x_empty, sb)
+    let q_eq = compile_query(lang, "((id)+ @a (id) @b (#eq? @a @b))")?
+    assert query_eval_exact_predicates(q_eq, p0, [cap_of(nodes[3], ca), cap_of(nodes[4], ca), cap_of(nodes[3], cb)], sb)
+    let q_aeq = compile_query(lang, "((id)+ @a (id) @b (#any-eq? @a @b))")?
+    assert query_eval_exact_predicates(q_aeq, p0, [cap_of(nodes[5], ca), cap_of(nodes[3], ca), cap_of(nodes[4], cb)], sb)
+    assert !query_eval_exact_predicates(q_aeq, p0, [cap_of(nodes[0], ca), cap_of(nodes[1], ca), cap_of(nodes[3], cb)], sb)
+    let q_aneq = compile_query(lang, "((id)+ @a (id) @b (#any-not-eq? @a @b))")?
+    assert query_eval_exact_predicates(q_aneq, p0, [cap_of(nodes[3], ca), cap_of(nodes[5], ca), cap_of(nodes[4], cb)], sb)
+    assert !query_eval_exact_predicates(q_aneq, p0, c_x_empty, sb)
+    let q_isp = compile_query(lang, "((id) @a (id) @b (#is? @b local))")?
+    let nr = NoRegexMatcher {}
+    assert !query_eval_predicates(q_isp, p0, c_x_yz, sb, mut nr, CapProp { want_cap: ca })
+    assert query_eval_predicates(q_isp, p0, c_x_yz, sb, mut nr, CapProp { want_cap: cb })
+    let row: u64 = 0
+    for pat in MALFORMED_PREDICATES {
+        std.r#test.assert_msg(!query_eval_exact_predicates(compile_query(lang, pat)?, p0, c_x_empty, sb), "malformed pred row ${row} (${pat}): expected false")
+        row += 1
+    }
+    let props: Vec<QueryProperty> = []
+    query_pattern_properties_into(compile_query(lang, "((id) @a (#set! k v extra) (#set! ok \"1\"))")?, p0, mut props)
+    assert props.len() == 1
+}
+
+test "capture-to-capture predicate fast paths handle empty, same-capture, tiny, large, and out-of-bounds sets" {
+    let lang = load_rich_lang()?
+    let qs = compile_pred_queries(lang, .Distinct)?
+    let same_qs = compile_pred_queries(lang, .Same)?
+    let ca = CaptureId.from_u32(0)
+    let cb = CaptureId.from_u32(1)
+    let tiny_src: [u8] = "abaa"
+    let empty: [QueryCapture] = []
+    let two_a = [make_cap(ca, 0, 1), make_cap(ca, 1, 2)]
+    let vacuous = PredQuad { eq: true, neq: true, any_eq: false, any_neq: false }
+    assert_pred_quad(empty, tiny_src, qs, vacuous, "empty")
+    assert_pred_quad([make_cap(ca, 0, 1)], tiny_src, qs, vacuous, "one_a")
+    assert_pred_quad(empty, tiny_src, same_qs, vacuous, "same_empty")
+    assert_pred_quad(two_a, tiny_src, same_qs, PredQuad { eq: false, neq: false, any_eq: true, any_neq: true }, "same_diff")
+    assert_pred_quad([make_cap(ca, 0, 1), make_cap(ca, 2, 3)], tiny_src, same_qs, PredQuad { eq: true, neq: false, any_eq: true, any_neq: false }, "same_eq")
+    assert_pred_quad([make_cap(ca, 0, 1), make_cap(cb, 1, 2), make_cap(cb, 2, 3)], tiny_src, qs, PredQuad { eq: false, neq: false, any_eq: true, any_neq: true }, "one_hit")
+    assert_pred_quad([make_cap(ca, 0, 1), make_cap(cb, 1, 2), make_cap(cb, 1, 2)], tiny_src, qs, PredQuad { eq: false, neq: true, any_eq: false, any_neq: true }, "one_miss")
+    assert_pred_quad([make_cap(ca, 0, 1), make_cap(cb, 2, 3), make_cap(cb, 3, 4)], tiny_src, qs, PredQuad { eq: true, neq: false, any_eq: true, any_neq: false }, "all_same")
+    let pair_hit = [make_cap(ca, 0, 1), make_cap(ca, 1, 2), make_cap(cb, 0, 2), make_cap(cb, 2, 3)]
+    let pair_miss = [make_cap(ca, 0, 1), make_cap(ca, 1, 2), make_cap(cb, 0, 2), make_cap(cb, 1, 3)]
+    assert !eval_pred(qs.neq, pair_hit, tiny_src)
+    assert eval_pred(qs.any_eq, pair_hit, tiny_src)
+    assert eval_pred(qs.neq, pair_miss, tiny_src)
+    assert !eval_pred(qs.any_eq, pair_miss, tiny_src)
+
+    // Large sort + binary-search path (250 x 250): disjoint, overlapping lengths, and OOB "".
+    let src = std.bytes.Bytes.with_capacity(4096)
+    let caps: Vec<QueryCapture> = Vec.with_capacity(512)
+    let sides: [(str, CaptureId); 2] = [("a_", ca), ("b_", cb)]
+    for (prefix, cid) in sides {
+        for i in 0..250 {
+            let s = src.len().to_u32()
+            src.push_str("${prefix}${i}")
+            caps.push(make_cap(cid, s, src.len().to_u32()))
+        }
+    }
+    assert_pred_quad(caps.view_of(), src.view_of(), qs, PredQuad { eq: false, neq: true, any_eq: false, any_neq: true }, "large disjoint")
+    for dup in ["a_249", "a_0"] {
+        let ms = src.len().to_u32()
+        src.push_str(dup)
+        caps.push(make_cap(cb, ms, src.len().to_u32()))
+        assert !eval_pred(qs.neq, caps.view_of(), src.view_of())
+        assert eval_pred(qs.any_eq, caps.view_of(), src.view_of())
+        assert eval_pred(qs.any_neq, caps.view_of(), src.view_of())
+        let _ = caps.pop()?
+    }
+    caps.push(make_cap(ca, 99999, 100000))
+    caps.push(make_cap(cb, 88888, 88889))
+    assert !eval_pred(qs.neq, caps.view_of(), src.view_of())
+    assert eval_pred(qs.any_eq, caps.view_of(), src.view_of())
+}
+
+// Seeded test helpers
+priv fn point_key(p: Point) -> u64 { (p.row.to_u64() << 32) | p.col.to_u64() }
+
+priv fn pick_u32_edge(mut t: std.Tape) -> u32 {
+    if t.pick(2) == 0 { U32_EDGE_POOL[t.pick(U32_EDGE_POOL.len())] } else { t.uint_span(0, std.u32.MAX.to_u64()).to_u32() }
+}
+
+priv fn pick_small_point(mut t: std.Tape, row_bound: u64, col_bound: u64) -> Point {
+    let row = t.pick(row_bound).to_u32()
+    let col = t.pick(col_bound).to_u32()
+    Point { row, col }
+}
+
+priv fn pick_distinct_keys(mut t: std.Tape) -> (std.crypto.SipKey, std.crypto.SipKey) {
+    let a: [u8; 16] = [0; 16]
+    let b: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        a[i] = t.pick(256).to_u8()
+        b[i] = t.pick(256).to_u8()
+    }
+    if std.bytes.eq(a, b) { b[0] = b[0] ^ 0x5A }
+    (std.crypto.SipKey.from_bytes(a), std.crypto.SipKey.from_bytes(b))
+}
+
+priv fn ref_point_sat_add(a: Point, b: Point) -> Point {
+    let umax = std.u32.MAX.to_u64()
+    if b.row > 0 {
+        let rsum = a.row.to_u64() + b.row.to_u64()
+        if rsum > umax { Point { row: std.u32.MAX, col: std.u32.MAX } } else { Point { row: rsum.to_u32(), col: b.col } }
+    } else {
+        Point { row: a.row, col: std.num.min(a.col.to_u64() + b.col.to_u64(), umax).to_u32() }
+    }
+}
+
+/// Brute-force cross-product over generator-recorded `PRED_TOKENS` indices (`.None` for OOB
+/// spans, which decode as `""`), independent of `QueryNode` coordinates and `qc_node_slice`.
+priv fn ref_pred_quad(left: [Option<u64>], right: [Option<u64>]) -> PredQuad {
+    let eq = true
+    let neq = true
+    let any_eq = false
+    let any_neq = false
+    for a in left {
+        let ta = match a { .Some(i) => PRED_TOKENS[i], .None => "" }
+        for b in right {
+            let tb = match b { .Some(i) => PRED_TOKENS[i], .None => "" }
+            if ta == tb {
+                neq = false
+                any_eq = true
+            } else {
+                eq = false
+                any_neq = true
+            }
+        }
+    }
+    PredQuad { eq, neq, any_eq, any_neq }
+}
+
+priv fn gen_nested_leaf(mut t: std.Tape, mut tree: Tree, mut counts: TreeCounts, lang: Language, depth: u64) -> (u32, u16) {
+    let syms = [RICH_ID, RICH_ID_DUP, RICH_NUM, RICH_COMMA, RICH_COMMA_DUP]
+    let sym = syms[t.pick(syms.len())]
+    if sym == RICH_ID || sym == RICH_ID_DUP { counts.id_at_depth[depth] += 1 }
+    else if sym == RICH_NUM { counts.nums += 1 }
+    else { counts.commas += 1 }
+    (add_leaf(mut tree, lang, sym, 1, 1), sym)
+}
+
+priv fn gen_nested_node(mut t: std.Tape, mut tree: Tree, mut counts: TreeCounts, lang: Language, depth: u64, max_depth: u64) -> (u32, u16) {
+    if depth >= max_depth { return gen_nested_leaf(mut t, mut tree, mut counts, lang, depth) }
+    match t.pick(6) {
+        0 | 1 | 2 => gen_nested_leaf(mut t, mut tree, mut counts, lang, depth),
+        3 => {
+            let nkids = 1 + t.pick(3)
+            let kids: Vec<u32> = Vec.with_capacity(nkids)
+            for _ in 0..nkids {
+                let (kid, _ksym) = gen_nested_node(mut t, mut tree, mut counts, lang, depth + 1, max_depth)
+                kids.push(kid)
+            }
+            (add_node(mut tree, lang, RICH_PROG, 0, kids.view_of()), RICH_PROG)
+        },
+        4 => {
+            let (k0, s0) = gen_nested_node(mut t, mut tree, mut counts, lang, depth + 1, max_depth)
+            let (k1, s1) = gen_nested_node(mut t, mut tree, mut counts, lang, depth + 1, max_depth)
+            if s0 == RICH_ID || s0 == RICH_ID_DUP { counts.name_ids += 1 }
+            if s1 == RICH_NUM { counts.body_nums += 1 }
+            (add_node(mut tree, lang, RICH_PROG, 1, [k0, k1]), RICH_PROG)
+        },
+        _ => {
+            let (k0, s0) = gen_nested_node(mut t, mut tree, mut counts, lang, depth + 1, max_depth)
+            if s0 == RICH_ID || s0 == RICH_ID_DUP { counts.opt_ids += 1 }
+            let wrap = add_node(mut tree, lang, RICH_WRAP, 3, [k0])
+            (add_node(mut tree, lang, RICH_PROG, 2, [wrap]), RICH_PROG)
+        },
+    }
+}
+
+priv fn assert_pool_slot(pool: CapPool, slot: PoolSlot, step: u64) needs { std.r#test.Asserts } {
+    let len = slot.items.len()
+    std.r#test.assert_msg(qc_pool_len(pool, slot.id).to_u64() == len, "step ${step}: len mismatch for list ${slot.id}")
+    if len == 0 { return }
+    let last = len - 1
+    std.r#test.assert_msg(qc_pool_get(pool, slot.id, 0).node.id == slot.items[0], "step ${step}: head mismatch")
+    std.r#test.assert_msg(qc_pool_get(pool, slot.id, last.to_u32()).node.id == slot.items[last], "step ${step}: tail mismatch")
+    std.r#test.assert_msg(qc_pool_last_node(pool, slot.id).id == slot.items[last], "step ${step}: last_node mismatch")
+    let rp = slot.read_pos.to_u64()
+    if rp < len { std.r#test.assert_msg(qc_pool_get(pool, slot.id, slot.read_pos).node.id == slot.items[rp], "step ${step}: read_pos mismatch") }
+}
+
+priv fn assert_dual_key_error(src: [u8], lang: Language, ka: std.crypto.SipKey, kb: std.crypto.SipKey, want_kind: QueryErrorKind, want_off: u32, label: str) needs { std.r#test.Asserts } fails { NotFound } {
+    let .Err(ea) = (try query_new_bytes_with_key(lang, src, ka)) else {
+        std.r#test.fail_msg("${label}: key a expected ${want_kind}, got Ok")
+        fail NotFound {}
+    }
+    let .Err(eb) = (try query_new_bytes_with_key(lang, src, kb)) else {
+        std.r#test.fail_msg("${label}: key b expected ${want_kind}, got Ok")
+        fail NotFound {}
+    }
+    std.r#test.assert_msg(ea.kind == want_kind, "${label}: expected ${want_kind}, got ${ea.kind}")
+    std.r#test.assert_msg(ea.offset == want_off, "${label}: expected offset ${want_off}, got ${ea.offset}")
+    std.r#test.assert_msg(ea == eb, "${label}: SipKeys disagreed on BadQuery")
+    std.r#test.assert_msg(ea.offset.to_u64() <= src.len(), "${label}: offset ${ea.offset} exceeds len ${src.len()}")
+}
+
+// Seeded property tests
+test "seeded qc_point_sat_add and point ordering match u64-widened reference math" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..96 {
+        let ar = pick_u32_edge(mut t)
+        let ac = pick_u32_edge(mut t)
+        let br = pick_u32_edge(mut t)
+        let bc = pick_u32_edge(mut t)
+        let a = Point { row: ar, col: ac }
+        let b = Point { row: br, col: bc }
+        let ka = point_key(a)
+        let kb = point_key(b)
+        assert qc_point_eq(a, b) == (ka == kb)
+        assert qc_point_lt(a, b) == (ka < kb)
+        assert qc_point_lte(a, b) == (ka <= kb)
+        assert qc_point_gt(a, b) == (ka > kb)
+        assert qc_point_gte(a, b) == (ka >= kb)
+        let got = qc_point_sat_add(a, b)
+        assert_point_eq(got, ref_point_sat_add(a, b))
+        assert point_key(got) >= ka
+        assert_point_eq(qc_point_sat_add(a, point_zero()), a)
+    }
+}
+
+test "seeded CapPool and incremental materialization match a reference list model" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let cur = query_cursor_new()
+    let max_lists: u32 = 5
+    query_cursor_set_match_limit(mut cur, max_lists)
+    let slots: Vec<PoolSlot> = Vec.with_capacity(max_lists.to_u64())
+    let scratch: Vec<u32> = Vec.with_capacity(32)
+    let cap0 = CaptureId.from_u32(0)
+    let next_val: u32 = 1
+    let max_gen: u64 = 0
+    let total_steps: u64 = 80
+    for step in 0..total_steps {
+        let op: PoolOp = if step < POOL_SCHEDULE.len() { POOL_SCHEDULE[step] } else {
+            match t.pick(7) { 0 => .Acquire, 1 => .Push, 2 => .AdvanceRead, 3 => .Materialize, 4 => .CopyInto, 5 => .Clear, _ => .Release }
+        }
+        match op {
+            .Acquire => {
+                let lid = qc_pool_acquire(mut cur.pool)
+                if slots.len() >= max_lists.to_u64() {
+                    assert lid == QC_NONE
+                } else {
+                    assert lid != QC_NONE
+                    let g = cur.pool.lists[lid.to_u64()].gen
+                    assert g > max_gen
+                    max_gen = g
+                    slots.push(PoolSlot { id: lid, items: [], read_pos: 0, gen: g })
+                }
+            },
+            .Push => if !slots.is_empty() {
+                let idx = t.pick(slots.len())
+                let burst = 1 + t.pick(5)
+                let lid = slots[idx].id
+                for _ in 0..burst {
+                    let v = next_val
+                    next_val += 1
+                    qc_pool_push(mut cur.pool, lid, make_cap(cap0, v, v + 1, v))
+                    slots[idx].items.push(v)
+                }
+                assert_pool_slot(cur.pool, slots[idx], step)
+            },
+            .AdvanceRead => if !slots.is_empty() {
+                let idx = t.pick(slots.len())
+                let target = t.pick(slots[idx].items.len() + 1).to_u32()
+                qc_pool_advance_read(mut cur.pool, slots[idx].id, target)
+                slots[idx].read_pos = std.num.max(slots[idx].read_pos, target)
+                assert_pool_slot(cur.pool, slots[idx], step)
+            },
+            .Materialize => if !slots.is_empty() {
+                let idx = t.pick(slots.len())
+                let lid = slots[idx].id
+                let (cs, cc) = qc_materialize_for(mut cur, lid)
+                assert cs == 0
+                assert cc.to_u64() == slots[idx].items.len()
+                assert cur.out_list_id == lid
+                assert cur.out_list_gen == slots[idx].gen
+                let k: u64 = 0
+                for want_id in slots[idx].items.view_of() {
+                    assert cur.out_captures[k].node.id == want_id
+                    k += 1
+                }
+            },
+            .CopyInto => if slots.len() >= 2 {
+                let si = t.pick(slots.len())
+                let di = (si + 1 + t.pick(slots.len() - 1)) % slots.len()
+                scratch.clear()
+                for v in slots[si].items.view_of() { scratch.push(v) }
+                if slots[di].items.len() + scratch.len() <= POOL_COPY_CAP {
+                    qc_pool_copy_into(mut cur.pool, slots[di].id, slots[si].id)
+                    for v in scratch.view_of() { slots[di].items.push(v) }
+                    assert_pool_slot(cur.pool, slots[di], step)
+                }
+            },
+            .Clear => if !slots.is_empty() {
+                let idx = t.pick(slots.len())
+                let lid = slots[idx].id
+                qc_pool_clear_list(mut cur.pool, lid)
+                let g = cur.pool.lists[lid.to_u64()].gen
+                assert g > slots[idx].gen
+                max_gen = std.num.max(max_gen, g)
+                slots[idx].items.clear()
+                slots[idx].read_pos = 0
+                slots[idx].gen = g
+                assert_pool_slot(cur.pool, slots[idx], step)
+            },
+            .Release => if !slots.is_empty() {
+                let idx = t.pick(slots.len())
+                let removed = slots.swap_remove(idx)?
+                qc_pool_release(mut cur.pool, removed.id)
+                max_gen = std.num.max(max_gen, cur.pool.lists[removed.id.to_u64()].gen)
+            },
+        }
+        assert cur.pool.live_lists.to_u64() == slots.len()
+        assert qc_pool_is_empty(cur.pool) == (slots.len() >= max_lists.to_u64())
+    }
+}
+
+test "seeded byte and point range filters match exact leaf-span filtering" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let lang = load_rich_lang()?
+    let q = compile_query(lang, "(id) @i (num) @n")?
+    let cur = query_cursor_new()
+    let recs: Vec<LeafRec> = Vec.with_capacity(12)
+    let kids: Vec<u32> = Vec.with_capacity(12)
+    let want: Vec<(u16, u32, u32)> = Vec.with_capacity(12)
+    for trial in 0..24 {
+        recs.clear()
+        kids.clear()
+        let nleaves = 1 + t.pick(12)
+        let tree = tree_new(nleaves + 4, nleaves * 6 + 4, false)
+        let cur_b: u32 = 0
+        let cur_p = point_zero()
+        for _ in 0..nleaves {
+            let is_num = t.pick(2) == 1
+            let sym = if is_num { RICH_NUM } else { RICH_ID }
+            let pat: u16 = if is_num { 1 } else { 0 }
+            let pad_row = t.pick(3).to_u32()
+            let pad_col = t.pick(4).to_u32()
+            let size_row = t.pick(2).to_u32()
+            let size_col = (1 + t.pick(4)).to_u32()
+            let pad_b = pad_row + pad_col
+            let size_b = size_row + size_col
+            let start_b = cur_b + pad_b
+            let start_p = ref_point_sat_add(cur_p, Point { row: pad_row, col: pad_col })
+            let end_b = start_b + size_b
+            let end_p = ref_point_sat_add(start_p, Point { row: size_row, col: size_col })
+            kids.push(tree_new_leaf(mut tree, lang, sym, 0, pad_b, size_b, 0, extent(pad_row, pad_col, size_row, size_col), 0, NODE_NONE))
+            recs.push(LeafRec { pat, from: start_b, to: end_b, start_pt: start_p, end_pt: end_p })
+            cur_b = end_b
+            cur_p = end_p
+        }
+        tree.root = add_node(mut tree, lang, RICH_PROG, 0, kids.view_of())
+        assert query_cursor_set_byte_range(mut cur, 0, 0)
+        assert query_cursor_set_point_range(mut cur, point_zero(), point_zero())
+        assert query_cursor_set_containing_byte_range(mut cur, 0, 0)
+        assert query_cursor_set_containing_point_range(mut cur, point_zero(), point_zero())
+        want.clear()
+        for r in recs.view_of() { want.push((r.pat, r.from, r.to)) }
+        assert_spans(run_root_spans(mut cur, q, tree, lang, .Captures).view_of(), want.view_of(), "trial ${trial} full")
+        let span_hi = cur_b.to_u64() + 3
+        let row_hi = cur_p.row.to_u64() + 2
+        let kinds: [RangeKind; 2] = [.Included, .Containing]
+        for kind in kinds {
+            let kname = if kind is .Included { "included" } else { "containing" }
+            let fb = t.pick(span_hi).to_u32()
+            let tb = t.pick(span_hi).to_u32()
+            let eff_tb = if tb == 0 { std.u32.MAX } else { tb }
+            let ok_b = if kind is .Included { query_cursor_set_byte_range(mut cur, fb, tb) } else { query_cursor_set_containing_byte_range(mut cur, fb, tb) }
+            assert ok_b == (fb <= eff_tb)
+            if ok_b {
+                want.clear()
+                for r in recs.view_of() {
+                    let keep = if kind is .Included { r.to > fb && r.from < eff_tb } else { r.from >= fb && r.to <= eff_tb }
+                    if keep { want.push((r.pat, r.from, r.to)) }
+                }
+                assert_spans(run_root_spans(mut cur, q, tree, lang, .Captures).view_of(), want.view_of(), "trial ${trial} ${kname} byte")
+            }
+            assert query_cursor_set_byte_range(mut cur, 0, 0)
+            assert query_cursor_set_containing_byte_range(mut cur, 0, 0)
+            let fp = pick_small_point(mut t, row_hi, 8)
+            let tp = pick_small_point(mut t, row_hi, 8)
+            let eff_tp = if tp.row == 0 && tp.col == 0 { QC_POINT_MAX } else { tp }
+            let ok_p = if kind is .Included { query_cursor_set_point_range(mut cur, fp, tp) } else { query_cursor_set_containing_point_range(mut cur, fp, tp) }
+            assert ok_p == (point_key(fp) <= point_key(eff_tp))
+            if ok_p {
+                want.clear()
+                for r in recs.view_of() {
+                    let keep = if kind is .Included { point_key(r.end_pt) > point_key(fp) && point_key(r.start_pt) < point_key(eff_tp) } else { point_key(r.start_pt) >= point_key(fp) && point_key(r.end_pt) <= point_key(eff_tp) }
+                    if keep { want.push((r.pat, r.from, r.to)) }
+                }
+                assert_spans(run_root_spans(mut cur, q, tree, lang, .Captures).view_of(), want.view_of(), "trial ${trial} ${kname} point")
+            }
+            assert query_cursor_set_point_range(mut cur, point_zero(), point_zero())
+            assert query_cursor_set_containing_point_range(mut cur, point_zero(), point_zero())
+        }
+    }
+}
+
+test "seeded nested trees match exact symbol, field, and max_start_depth counts" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let lang = load_rich_lang()?
+    let q_id = compile_query(lang, "(id) @i")?
+    let q_num = compile_query(lang, "(num) @n")?
+    let q_comma = compile_query(lang, "\",\" @c")?
+    let q_name = compile_query(lang, "name: (id) @nm")?
+    let q_body = compile_query(lang, "body: (num) @bd")?
+    let q_opt = compile_query(lang, "opt: (id) @op")?
+    let cur = query_cursor_new()
+    for _ in 0..24 {
+        let tree = tree_new(64, 64, false)
+        let counts = TreeCounts {}
+        let depth_levels = counts.id_at_depth.len()
+        let (root, _rsym) = gen_nested_node(mut t, mut tree, mut counts, lang, 0, depth_levels - 1)
+        tree.root = root
+        query_cursor_set_max_start_depth(mut cur, .None)
+        assert count_matches(mut cur, q_num, tree, lang) == counts.nums.to_u64()
+        assert count_matches(mut cur, q_comma, tree, lang) == counts.commas.to_u64()
+        assert count_matches(mut cur, q_name, tree, lang) == counts.name_ids.to_u64()
+        assert count_matches(mut cur, q_body, tree, lang) == counts.body_nums.to_u64()
+        assert count_matches(mut cur, q_opt, tree, lang) == counts.opt_ids.to_u64()
+        let prefix: u64 = 0
+        for d in 0..depth_levels {
+            prefix += counts.id_at_depth[d].to_u64()
+            query_cursor_set_max_start_depth(mut cur, .Some(d.to_u32()))
+            assert count_matches(mut cur, q_id, tree, lang) == prefix
+        }
+        query_cursor_set_max_start_depth(mut cur, .None)
+        assert count_matches(mut cur, q_id, tree, lang) == prefix
+    }
+}
+
+test "seeded query_new_bytes_with_key compiles identically across distinct SipKeys" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let lang = load_rich_lang()?
+    let src = std.bytes.Bytes.with_capacity(2048)
+    let seen_caps: Vec<u64> = Vec.with_capacity(32)
+    let seen_vals: Vec<u64> = Vec.with_capacity(32)
+    for trial in 0..24 {
+        src.clear()
+        seen_caps.clear()
+        seen_vals.clear()
+        let saw_eq = false
+        let saw_neq = false
+        let npats = 1 + t.pick(28)
+        for _ in 0..npats {
+            let nidx = t.pick(SEED_PAT_NODES.len())
+            let cid = t.pick(24)
+            let vid = t.pick(24)
+            let use_neq = t.pick(2) == 1
+            if !seen_caps.contains(cid) { seen_caps.push(cid) }
+            if !seen_vals.contains(vid) { seen_vals.push(vid) }
+            src.push_byte('(')
+            src.push_str(SEED_PAT_NODES[nidx])
+            if use_neq {
+                saw_neq = true
+                src.push_str(" @c_${cid} (#not-eq? @c_${cid} \"v_${vid}\"))\n")
+            } else {
+                saw_eq = true
+                src.push_str(" @c_${cid} (#eq? @c_${cid} \"v_${vid}\"))\n")
+            }
+        }
+        let op_count: u64 = 0
+        if saw_eq { op_count += 1 }
+        if saw_neq { op_count += 1 }
+        let (ka, kb) = pick_distinct_keys(mut t)
+        let qa = query_new_bytes_with_key(lang, src.view_of(), ka)?
+        let qb = query_new_bytes_with_key(lang, src.view_of(), kb)?
+        assert query_pattern_count(qa).to_u64() == npats
+        assert query_capture_count(qa).to_u64() == seen_caps.len()
+        assert query_string_count(qa).to_u64() == seen_vals.len() + op_count
+        assert_queries_equivalent(qa, qb, lang, "sipkey trial ${trial}")
+    }
+}
+
+test "seeded malformed queries report expected error kinds and match across distinct SipKeys" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let lang = load_rich_lang()?
+    let buf = std.bytes.Bytes.with_capacity(128)
+    let row: u64 = 0
+    for (src, want_kind, want_off) in MALFORMED_SEEDS {
+        let (ka, kb) = pick_distinct_keys(mut t)
+        assert_dual_key_error(src, lang, ka, kb, want_kind, want_off, "seed row ${row} (${src})")?
+        row += 1
+    }
+    for trial in 0..40 {
+        buf.clear()
+        let (ka, kb) = pick_distinct_keys(mut t)
+        let tag = t.pick(100)
+        let choice = t.pick(6)
+        match choice {
+            0 => assert_dual_key_error("(prog (id)", lang, ka, kb, .Syntax, 10, "trial ${trial}")?,
+            1 => assert_dual_key_error("(unknown_${tag})", lang, ka, kb, .NodeType, 1, "trial ${trial}")?,
+            2 => assert_dual_key_error("(prog fld_${tag}: (id))", lang, ka, kb, .Field, 6, "trial ${trial}")?,
+            3 => assert_dual_key_error("((id) @a (#eq? @a @miss_${tag}))", lang, ka, kb, .Capture, 19, "trial ${trial}")?,
+            4 => assert_dual_key_error(if tag % 2 == 0 { "(id/num)" } else { "(num/id)" }, lang, ka, kb, .Structure, 0, "trial ${trial}")?,
+            _ => {
+                let ntoks = 1 + t.pick(14)
+                for _ in 0..ntoks {
+                    if t.pick(8) == 0 { buf.push_byte(0xC3) } else { buf.push_str(FUZZ_TOKENS[t.pick(FUZZ_TOKENS.len())]) }
+                }
+                let view = buf.view_of()
+                match (try query_new_bytes_with_key(lang, view, ka)) {
+                    .Err(ea) => match (try query_new_bytes_with_key(lang, view, kb)) {
+                        .Err(eb) => {
+                            assert ea == eb
+                            assert ea.offset.to_u64() <= view.len()
+                        },
+                        .Ok(_) => std.r#test.fail_msg("trial ${trial}: key a failed, key b succeeded"),
+                    },
+                    .Ok(qa) => match (try query_new_bytes_with_key(lang, view, kb)) {
+                        .Ok(qb) => assert_queries_equivalent(qa, qb, lang, "fuzz trial ${trial}"),
+                        .Err(_) => std.r#test.fail_msg("trial ${trial}: key a succeeded, key b failed"),
+                    },
+                }
+            },
+        }
+    }
+}
+
+test "seeded capture-to-capture predicates match a brute-force cross-product oracle" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let lang = load_rich_lang()?
+    let qs = compile_pred_queries(lang, .Distinct)?
+    let same_qs = compile_pred_queries(lang, .Same)?
+    let ca = CaptureId.from_u32(0)
+    let cb = CaptureId.from_u32(1)
+    let src = std.bytes.Bytes.with_capacity(256)
+    let caps: Vec<QueryCapture> = Vec.with_capacity(32)
+    let toks_a: Vec<Option<u64>> = Vec.with_capacity(16)
+    let toks_b: Vec<Option<u64>> = Vec.with_capacity(16)
+    for trial in 0..32 {
+        src.clear()
+        caps.clear()
+        toks_a.clear()
+        toks_b.clear()
+        let na = t.pick(13)
+        let nb = t.pick(13)
+        for i in 0..(na + nb) {
+            let cid = if i < na { ca } else { cb }
+            let tok: Option<u64> = if t.pick(10) == 0 {
+                let oob = 50_000 + t.pick(1000).to_u32()
+                caps.push(make_cap(cid, oob, oob + 1))
+                .None
+            } else {
+                let tidx = t.pick(PRED_TOKENS.len())
+                let from = src.len().to_u32()
+                src.push_str(PRED_TOKENS[tidx])
+                caps.push(make_cap(cid, from, src.len().to_u32()))
+                .Some(tidx)
+            }
+            if i < na { toks_a.push(tok) } else { toks_b.push(tok) }
+        }
+        let sv = src.view_of()
+        let cv = caps.view_of()
+        let av = toks_a.view_of()
+        assert_pred_quad(cv, sv, qs, ref_pred_quad(av, toks_b.view_of()), "trial ${trial}")
+        assert_pred_quad(cv, sv, same_qs, ref_pred_quad(av, av), "trial ${trial} same")
+    }
+}

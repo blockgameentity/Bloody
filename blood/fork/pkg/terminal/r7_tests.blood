@@ -1,0 +1,3039 @@
+/// Regression tests for `pkg/terminal` input, framing, palette, inline, cell, and
+/// Windows surrogate fixes.
+namespace terminal;
+
+priv fn r7_decode(mut s: InputStream, buf: std.bytes.Bytes, now: u64) -> Event {
+    decode(mut s, buf.view_of(), now)
+}
+
+priv fn r7_decode_report(mut s: InputStream, buf: std.bytes.Bytes, now: u64) -> Event {
+    decode_host_report(mut s, buf.view_of(), now)
+}
+
+priv fn r7_keys_report(mut u: Screen, mut h: Host) {
+    h.last_read_synthetic = true
+    u.keys_from_host(h)
+    h.last_read_synthetic = false
+}
+
+priv fn r7_reset_host_frame(mut h: Host) {
+    h.frame_stream = input_stream()
+    h.frame_buf.clear()
+}
+
+priv fn r7_set_host_deadline(mut h: Host, dl: u64) {
+    h.frame_stream.deadline = dl
+    let d: Decoder = h.frame_stream.cursor
+    d.mode = match d.mode {
+        InputMode.Key => InputMode.Key,
+        InputMode.Paste { body, deadline: _, seen } => InputMode.Paste { body, deadline: dl, seen },
+        InputMode.String { kind, deadline: _ } => InputMode.String { kind, deadline: dl },
+        InputMode.CsiDrain { deadline: _ } => InputMode.CsiDrain { deadline: dl },
+    }
+    h.frame_stream.cursor = d
+}
+
+priv fn r7_host_is_osc(h: Host) -> bool {
+    match h.frame_stream.cursor.mode {
+        InputMode.String { kind, deadline: _ } => kind == ReplyKind.Foreground
+            || kind == ReplyKind.Background
+            || kind == ReplyKind.Palette
+            || kind == ReplyKind.UnknownOsc,
+        _ => false,
+    }
+}
+
+priv fn r7_host_is_st(h: Host) -> bool {
+    match h.frame_stream.cursor.mode {
+        InputMode.String { kind, deadline: _ } => !(kind == ReplyKind.Foreground
+            || kind == ReplyKind.Background
+            || kind == ReplyKind.Palette
+            || kind == ReplyKind.UnknownOsc),
+        _ => false,
+    }
+}
+
+priv fn r7_host_is_idle(h: Host) -> bool {
+    h.frame_stream.cursor.mode is InputMode.Key
+        && h.frame_buf.len() == 0u64
+        && h.frame_stream.cursor.saved_len == 0u64
+}
+
+priv fn r7_paste_eq(buf: std.bytes.Bytes, ev: Event, want: [u8]) -> bool {
+    match ev {
+        Event.Paste { span } => {
+            let off: u64 = span.off.to_u64()
+            let end: u64 = off + span.len.to_u64()
+            end <= buf.len() && std.bytes.eq(buf.view_of()[off..end], want)
+        },
+        _ => false,
+    }
+}
+
+priv fn r7_define(mut e: Encoder, colors: Vec<u32>) -> u64 {
+    let b: buf<u32> = std.buf.filled<u32>(colors.len(), 0u32)
+    for i in 0..colors.len() { b.set(i, colors[i]) }
+    palette_define(mut e, std.buf.slice(b, 0u64, b.len()))
+}
+
+priv fn r7_bytes_str(b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn r7_count_sub(hay: str, needle: str) -> u64 {
+    let hlen: u64 = hay.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 || nlen > hlen { return 0u64 }
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i + nlen <= hlen {
+        let matched: bool = true
+        for j in 0u64..nlen {
+            if hay.byte(i + j) != needle.byte(j) { matched = false; break }
+        }
+        if matched {
+            hits = hits + 1u64
+            i = i + nlen
+        } else {
+            i = i + 1u64
+        }
+    }
+    hits
+}
+
+priv fn r7_close_fd(fd: i32) needs { std.os.Libc } {
+    if fd >= 0i32 {
+        let _ = try { std.os.close(move std.os.from_raw(fd))?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+    }
+}
+
+priv fn r7_win_raw_key(vk: u16, rep: u16, ch: u16, ctrl: u32) -> std.sys.WinInputRecord {
+    std.sys.WinInputRecord {
+        event_type: std.sys.WIN_KEY_EVENT,
+        pad: 0u16,
+        d0: 1u32,
+        d1: (vk.to_u32() << 16u32) | rep.to_u32(),
+        d2: ch.to_u32() << 16u32,
+        d3: ctrl,
+    }
+}
+
+test "r7 key before split paste, string, or CsiDrain updates InputStream deadline without extending Key ESC timer" {
+    // 1. Key before split bracketed paste replaces the 25 ms ESC timer with PASTE_TIMEOUT_NS.
+    let s1: InputStream = input_stream()
+    let b1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b1.push_str("a\u{1b}[200~abc")
+    let e1a: Event = r7_decode(mut s1, b1, 100u64)
+    let dl1a: u64 = s1.wait_deadline(0u64)
+    let e1b: Event = r7_decode(mut s1, b1, 100u64)
+    let dl1b: u64 = s1.wait_deadline(0u64)
+    let e1_esc: Event = r7_decode(mut s1, b1, 100u64 + ESC_TIMEOUT_NS)
+    let still_paste: bool = s1.cursor.mode is InputMode.Paste && s1.wait_deadline(0u64) == 100u64 + PASTE_TIMEOUT_NS
+    b1.push_str("def\u{1b}[201~")
+    let e1_done: Event = r7_decode(mut s1, b1, 100u64 + ESC_TIMEOUT_NS + 5_000_000u64)
+    let paste_ok: bool = r7_paste_eq(b1, e1_done, b"abcdef") && s1.cursor.mode is InputMode.Key && s1.deadline == 0u64
+
+    assert e1a == ti_typed('a', 0u8)
+    assert dl1a == 100u64 + ESC_TIMEOUT_NS
+    assert e1b is Event.None
+    assert dl1b == 100u64 + PASTE_TIMEOUT_NS
+    assert e1_esc is Event.None
+    assert still_paste
+    assert paste_ok
+
+    // 2. Key before split OSC string replaces the 25 ms ESC timer with REPLY_TIMEOUT_NS.
+    let s2: InputStream = input_stream()
+    let b2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b2.push_str("a\u{1b}]11;rgb:aa/")
+    let e2a: Event = r7_decode(mut s2, b2, 100u64)
+    let e2b: Event = r7_decode(mut s2, b2, 100u64)
+    let dl2b: u64 = s2.wait_deadline(0u64)
+    let e2_esc: Event = r7_decode(mut s2, b2, 100u64 + ESC_TIMEOUT_NS)
+    let still_str: bool = s2.cursor.mode is InputMode.String && s2.wait_deadline(0u64) == 100u64 + REPLY_TIMEOUT_NS
+
+    assert e2a == ti_typed('a', 0u8)
+    assert e2b is Event.None
+    assert dl2b == 100u64 + REPLY_TIMEOUT_NS
+    assert e2_esc is Event.None
+    assert still_str
+
+    // 3. Key before overlong CSI entering CsiDrain replaces the 25 ms ESC timer with REPLY_TIMEOUT_NS.
+    let s3: InputStream = input_stream()
+    let b3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(280u64)
+    b3.push_str("a\u{1b}[")
+    for _i in 0u64..260u64 { b3.push_byte('9') }
+    let e3a: Event = r7_decode(mut s3, b3, 100u64)
+    let e3b: Event = r7_decode(mut s3, b3, 100u64)
+    assert e3a == ti_typed('a', 0u8)
+    assert e3b is Event.None
+    assert s3.cursor.mode is InputMode.CsiDrain
+    assert s3.wait_deadline(0u64) == 100u64 + REPLY_TIMEOUT_NS
+
+    // 4. Staying in Key mode with unchanged length and Event.None preserves the existing ESC timer.
+    let s4: InputStream = input_stream()
+    let b4: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    b4.push_str("a\u{1b}[1;5")
+    let e4a: Event = r7_decode(mut s4, b4, 100u64)
+    let e4b: Event = r7_decode(mut s4, b4, 10_000_100u64)
+    assert e4a == ti_typed('a', 0u8)
+    assert e4b is Event.None
+    assert s4.cursor.mode is InputMode.Key
+    assert s4.wait_deadline(0u64) == 100u64 + ESC_TIMEOUT_NS
+}
+
+test "r7 Kitty associated text preserves all scalars up to TI_CSI_MAX without truncating at 32" {
+    assert TI_TEXT_MAX == TI_CSI_MAX / 2u64
+    assert TI_TEXT_MAX == 128u64
+
+    // 1. Exact reproducer: ESC[0;; + 34 copies of 97 separated by ':' + u (107 bytes < 256).
+    let b1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b1.push_str("\u{1b}[0;;")
+    for i in 0u64..34u64 {
+        if i > 0u64 { b1.push_byte(':') }
+        b1.push_str("97")
+    }
+    b1.push_byte('u')
+    assert b1.len() == 107u64
+    let d1: Decoder = decoder()
+    let count1: u64 = 0u64
+    let all_a1: bool = true
+    loop {
+        let ev: Event = next_event_at(b1.view_of(), mut d1, false, 10u64)
+        if ev is Event.None { break }
+        if !ev.types('a') { all_a1 = false }
+        count1 = count1 + 1u64
+    }
+    assert count1 == 34u64
+    assert all_a1
+
+    // 2. Maximum 2-digit scalar run fitting inside TI_CSI_MAX: 83 copies of 97 (254 bytes <= 256) + 'z'.
+    let b2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(264u64)
+    b2.push_str("\u{1b}[0;;")
+    for i in 0u64..83u64 {
+        if i > 0u64 { b2.push_byte(':') }
+        b2.push_str("97")
+    }
+    b2.push_str("uz")
+    assert b2.len() == 255u64
+    let d2: Decoder = decoder()
+    let count2: u64 = 0u64
+    let all_a2: bool = true
+    let saw_z: bool = false
+    loop {
+        let ev: Event = next_event_at(b2.view_of(), mut d2, false, 10u64)
+        if ev is Event.None { break }
+        if count2 < 83u64 {
+            if !ev.types('a') { all_a2 = false }
+        } else if count2 == 83u64 && ev == ti_typed('z', 0u8) {
+            saw_z = true
+        }
+        count2 = count2 + 1u64
+    }
+    assert count2 == 84u64
+    assert all_a2
+    assert saw_z
+}
+
+test "r7 invalid Linux F-key suffix leaves control, ESC, and DEL unread" {
+    // 1. ESC[[ followed by Ctrl-C and 'x'.
+    let d1: Decoder = decoder()
+    let p1: [u8; 5] = b"\x1b[[\x03x"
+    assert next_event_at(p1[0u64..5u64], mut d1, false, 1u64) == Event.Unknown { span: ti_span(0u64, 3u64) }
+    assert next_event_at(p1[0u64..5u64], mut d1, false, 1u64) == ti_key('c', MOD_CTRL)
+    assert next_event_at(p1[0u64..5u64], mut d1, false, 1u64) == ti_typed('x', 0u8)
+
+    // 2. ESC[[ followed by ESC[A (Up).
+    let d2: Decoder = decoder()
+    let p2: [u8; 6] = b"\x1b[[\x1b[A"
+    assert next_event_at(p2[0u64..6u64], mut d2, false, 1u64) == Event.Unknown { span: ti_span(0u64, 3u64) }
+    assert next_event_at(p2[0u64..6u64], mut d2, false, 1u64) == ti_key(KEY_UP, 0u8)
+
+    // 3. ESC[[ followed by DEL (0x7f).
+    let d3: Decoder = decoder()
+    let p3: [u8; 4] = b"\x1b[[\x7f"
+    assert next_event_at(p3[0u64..4u64], mut d3, false, 1u64) == Event.Unknown { span: ti_span(0u64, 3u64) }
+    assert next_event_at(p3[0u64..4u64], mut d3, false, 1u64) == ti_key(KEY_BACKSPACE, 0u8)
+
+    // 4. Non-control invalid suffix 'F' stays consumed as a 4-byte Unknown so it does not leak.
+    let d4: Decoder = decoder()
+    let p4: [u8; 5] = b"\x1b[[Fz"
+    assert next_event_at(p4[0u64..5u64], mut d4, false, 1u64) == Event.Unknown { span: ti_span(0u64, 4u64) }
+    assert next_event_at(p4[0u64..5u64], mut d4, false, 1u64) == ti_typed('z', 0u8)
+
+    // 5. Valid Linux F1..F5 still decode intact.
+    let d5: Decoder = decoder()
+    let p5: [u8; 8] = b"\x1b[[A\x1b[[E"
+    assert next_event_at(p5[0u64..8u64], mut d5, false, 1u64) == ti_key(KEY_F1, 0u8)
+    assert next_event_at(p5[0u64..8u64], mut d5, false, 1u64) == ti_key(KEY_F1 + 4u32, 0u8)
+}
+
+test "r7 malformed short UTF-8 prefix rejects only lead byte without swallowing Ctrl-C or ESC" {
+    // 1. E2 03 at final=false and final=true preserves Ctrl-C.
+    let p1: [u8; 2] = [0xe2u8, 0x03u8]
+    let d1f: Decoder = decoder()
+    assert next_event_at(p1[0u64..2u64], mut d1f, false, 1u64) == Event.Unknown { span: ti_span(0u64, 1u64) }
+    assert next_event_at(p1[0u64..2u64], mut d1f, false, 1u64) == ti_key('c', MOD_CTRL)
+    let d1t: Decoder = decoder()
+    assert next_event_at(p1[0u64..2u64], mut d1t, true, 1u64) == Event.Unknown { span: ti_span(0u64, 1u64) }
+    assert next_event_at(p1[0u64..2u64], mut d1t, true, 1u64) == ti_key('c', MOD_CTRL)
+
+    // 2. E2 1B at final=true preserves ESC.
+    let p2: [u8; 2] = [0xe2u8, 0x1bu8]
+    let d2: Decoder = decoder()
+    assert next_event_at(p2[0u64..2u64], mut d2, true, 1u64) == Event.Unknown { span: ti_span(0u64, 1u64) }
+    assert next_event_at(p2[0u64..2u64], mut d2, true, 1u64) == ti_key(KEY_ESCAPE, 0u8)
+
+    // 3. RFC 3629 invalid first-continuation prefixes emit 1-byte Unknown immediately at final=false.
+    let over3: [u8; 2] = [0xe0u8, 0x80u8]
+    let d3: Decoder = decoder()
+    assert next_event_at(over3[0u64..2u64], mut d3, false, 1u64) == Event.Unknown { span: ti_span(0u64, 1u64) }
+    let surr: [u8; 2] = [0xedu8, 0xa0u8]
+    let d4: Decoder = decoder()
+    assert next_event_at(surr[0u64..2u64], mut d4, false, 1u64) == Event.Unknown { span: ti_span(0u64, 1u64) }
+    let over4: [u8; 2] = [0xf0u8, 0x8fu8]
+    let d5: Decoder = decoder()
+    assert next_event_at(over4[0u64..2u64], mut d5, false, 1u64) == Event.Unknown { span: ti_span(0u64, 1u64) }
+    let hi4: [u8; 2] = [0xf4u8, 0x90u8]
+    let d6: Decoder = decoder()
+    assert next_event_at(hi4[0u64..2u64], mut d6, false, 1u64) == Event.Unknown { span: ti_span(0u64, 1u64) }
+
+    // 4. 4-byte lead with valid byte 1 and Ctrl-C at byte 2 yields 1-byte Unknowns then Ctrl-C.
+    let p7: [u8; 3] = [0xf0u8, 0x9fu8, 0x03u8]
+    let d7: Decoder = decoder()
+    assert next_event_at(p7[0u64..3u64], mut d7, true, 1u64) == Event.Unknown { span: ti_span(0u64, 1u64) }
+    assert next_event_at(p7[0u64..3u64], mut d7, true, 1u64) == Event.Unknown { span: ti_span(1u64, 2u64) }
+    assert next_event_at(p7[0u64..3u64], mut d7, true, 1u64) == ti_key('c', MOD_CTRL)
+
+    // 5. Valid truncated 3-byte prefix still waits at final=false and consumes both at final=true.
+    let ok_cut: [u8; 2] = [0xe6u8, 0x9du8]
+    let d8: Decoder = decoder()
+    assert next_event_at(ok_cut[0u64..2u64], mut d8, false, 1u64) is Event.None
+    assert next_event_at(ok_cut[0u64..2u64], mut d8, true, 1u64) == Event.Unknown { span: ti_span(0u64, 2u64) }
+}
+
+test "r7 Host defers synthetic resize and resume during open control strings and CsiDrain until close or timeout" {
+    let state_ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+
+        // 1. Split OSC reply defers with REPLY_TIMEOUT_NS cap when resize/resume pending, closes on ST/BEL/ETX.
+        host_note_input_bytes_at(mut h, b"\x1b]11;rgb:aa/", 100u64, false)
+        let osc_open: bool = host_defer_report(h) && !host_in_paste(h) && host_effective_deadline(h, 0u64) == 0u64
+        h.pending_resize = true
+        let osc_cap: u64 = 100u64 + REPLY_TIMEOUT_NS
+        let osc_dl_ok: bool = host_effective_deadline(h, 0u64) == osc_cap && host_effective_deadline(h, 50u64) == 50u64
+        h.pending_resize = false
+        h.pending_resume = true
+        let osc_res_dl: bool = host_effective_deadline(h, 0u64) == osc_cap
+        h.pending_resume = false
+        // ESC[200~ inside an OSC string must not enter paste mode.
+        host_note_input_bytes_at(mut h, b"\x1b[200~", 105u64, false)
+        let no_nested_paste: bool = !host_in_paste(h) && host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"bb/cc\x1b\\", 110u64, false)
+        let osc_st_closed: bool = !host_defer_report(h)
+
+        host_note_input_bytes_at(mut h, b"\x1b]0;title", 200u64, false)
+        let osc_bel_open: bool = host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x07", 205u64, false)
+        let osc_bel_closed: bool = !host_defer_report(h)
+
+        host_note_input_bytes_at(mut h, b"\x1b]11;rgb:aa/", 300u64, false)
+        host_note_input_bytes_at(mut h, b"\x03", 305u64, false)
+        let osc_etx_closed: bool = !host_defer_report(h)
+
+        // 2. Unterminated OSC expires at REPLY_TIMEOUT_NS (not 1 ns before).
+        host_note_input_bytes_at(mut h, b"\x1b]11;rgb:aa/", 400u64, false)
+        host_expire_framing_at(mut h, 400u64 + REPLY_TIMEOUT_NS - 1u64)
+        let osc_before_exp: bool = host_defer_report(h)
+        host_expire_framing_at(mut h, 400u64 + REPLY_TIMEOUT_NS)
+        let osc_after_exp: bool = !host_defer_report(h)
+
+        // 3. DCS/APC/PM/SOS defer; BEL does not close DCS; ST closes each.
+        host_note_input_bytes_at(mut h, b"\x1bP>|foo\x07", 500u64, false)
+        let dcs_open: bool = host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x1b\\", 501u64, false)
+        let dcs_closed: bool = !host_defer_report(h)
+
+        host_note_input_bytes_at(mut h, b"\x1b_Gok", 510u64, false)
+        let apc_open: bool = host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x1b\\", 511u64, false)
+        host_note_input_bytes_at(mut h, b"\x1b^pm", 520u64, false)
+        let pm_open: bool = host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x1b\\", 521u64, false)
+        host_note_input_bytes_at(mut h, b"\x1bXsos", 530u64, false)
+        let sos_open: bool = host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x1b\\", 531u64, false)
+        let st_all_closed: bool = !host_defer_report(h)
+
+        // 4. Bare 2-byte ESC] defers briefly (ESC_TIMEOUT_NS); ESC] ESC\ closes; ESC] ESC[200~ opens paste.
+        host_note_input_bytes_at(mut h, b"\x1b]", 600u64, false)
+        let pend_open: bool = host_defer_report(h)
+        host_expire_framing_at(mut h, 600u64 + ESC_TIMEOUT_NS)
+        let pend_exp: bool = !host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x1b]\x1b\\", 700u64, false)
+        let empty_osc_closed: bool = !host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x1b]\x1b[200~", 800u64, false)
+        let alt_then_paste: bool = host_in_paste(h) && host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x1b[201~", 801u64, false)
+        let paste_closed: bool = !host_in_paste(h) && !host_defer_report(h)
+
+        // 5. Overlong CSI (> TI_CSI_MAX = 256 bytes) enters CsiDrain, defers, and closes on final byte or expiry.
+        let csi: std.bytes.Bytes = std.bytes.Bytes.with_capacity(260u64)
+        csi.push_str("\u{1b}[")
+        for _i in 0u64..254u64 { csi.push_byte('9') }
+        host_note_input_bytes_at(mut h, csi.view_of(), 900u64, false)
+        let csi_256_not_drain: bool = host_defer_report(h) && h.frame_stream.cursor.mode is InputMode.Key && host_frame_deadline(h) == 900u64 + ESC_TIMEOUT_NS
+        host_note_input_bytes_at(mut h, b"9", 900u64, false)
+        let csi_257_drain: bool = host_defer_report(h) && h.frame_stream.cursor.mode is InputMode.CsiDrain
+        host_note_input_bytes_at(mut h, b"m", 901u64, false)
+        let csi_drain_closed: bool = !host_defer_report(h)
+        // Interrupted CsiDrain followed by OSC transitions cleanly into OSC deferral.
+        host_note_input_bytes_at(mut h, csi.view_of(), 1000u64, false)
+        host_note_input_bytes_at(mut h, b"9\x1b]11;rgb:aa/", 1000u64, false)
+        let drain_to_osc: bool = host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x07", 1001u64, false)
+        let drain_osc_closed: bool = !host_defer_report(h)
+
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+
+        osc_open && osc_dl_ok && osc_res_dl && no_nested_paste && osc_st_closed
+            && osc_bel_open && osc_bel_closed && osc_etx_closed
+            && osc_before_exp && osc_after_exp
+            && dcs_open && dcs_closed && apc_open && pm_open && sos_open && st_all_closed
+            && pend_open && pend_exp && empty_osc_closed && alt_then_paste && paste_closed
+            && csi_256_not_drain && csi_257_drain && csi_drain_closed && drain_to_osc && drain_osc_closed
+    }
+    assert state_ok
+
+    let pipe_ok: bool = if std.os.target_os() >= 2u8 {
+        true
+    } else {
+        provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+            let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            let made: bool = try { let _ = std.sys.ProcSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false }
+            let res: bool = if !made { false } else {
+                let h: Host = host_from_fds(fds.read, -1i32)
+                let buf: [u8; 64] = [0u8; 64]
+                let w1: bool = try { std.os.Libc.write(fds.write, b"\x1b]11;rgb:aa/")? == 12i64 } catch { std.os.Errno { .. } => false }
+                let n1: i64 = h.read(h.now() + 1_000_000_000u64, mut buf)
+                h.pending_resume = true
+                let n_def: i64 = h.read(h.now() + 2_000_000u64, mut buf)
+                let deferred: bool = w1 && n1 == 12i64 && n_def == 0i64 && host_defer_report(h) && h.pending_resume
+                let w2: bool = try { std.os.Libc.write(fds.write, b"bb/cc\x1b\\")? == 7i64 } catch { std.os.Errno { .. } => false }
+                let n2: i64 = h.read(h.now() + 1_000_000_000u64, mut buf)
+                let tail_ok: bool = w2 && n2 == 7i64 && !host_defer_report(h)
+                let n3: i64 = h.read(h.now() + 1_000_000_000u64, mut buf)
+                let resume_ok: bool = n3 >= 6i64 && std.bytes.eq(buf[0u64..6u64], b"\x1b[=49;") && !h.pending_resume
+                // Expired unterminated OSC releases pending resize on the next read.
+                let w3: bool = try { std.os.Libc.write(fds.write, b"\x1b]11;rgb:cc/")? == 12i64 } catch { std.os.Errno { .. } => false }
+                let n4: i64 = h.read(h.now() + 1_000_000_000u64, mut buf)
+                h.pending_resize = true
+                r7_set_host_deadline(mut h, 1u64)
+                let n5: i64 = h.read(h.now() + 1_000_000_000u64, mut buf)
+                let exp_ok: bool = w3 && n4 == 12i64 && n5 >= 6i64 && std.bytes.eq(buf[0u64..6u64], b"\x1b[=48;") && !h.pending_resize && !host_defer_report(h)
+                host_disarm(mut h)
+                let _ = Host.close(move h)
+                deferred && tail_ok && resume_ok && exp_ok
+            }
+            r7_close_fd(fds.read)
+            r7_close_fd(fds.write)
+            res
+        }
+    }
+    assert pipe_ok
+}
+
+test "r7 palette_heard refuses to confirm an unsent palette once sends are tracked" {
+    // 1. Direct encoder-only callers (no Host.set_palette / palette_note_sent, pal_gen == 0) still confirm.
+    let ed: Encoder = new_encoder(false)
+    ed.depth = ColorDepth.C256
+    let _ = r7_define(mut ed, [0xff0000u32])
+    assert ed.pal_gen == 0u64 && ed.pal_wait.len() == 0u64 && !ed.pal_sent
+    palette_heard(mut ed, Event.Palette { slot: 16u8, rgb: 0xff0000u32 })
+    assert ed.pal_on && ed.pal_pending_to == 0u64 && td_color_nearest(mut ed, 0xff0000u32, false) == 16u8
+
+    // 2. Send and confirm [red, blue], draining pal_wait; a duplicate reply must not re-dirty or confirm [green, blue].
+    let ec: Encoder = new_encoder(false)
+    ec.depth = ColorDepth.C256
+    let _ = r7_define(mut ec, [0xff0000u32, 0x0000ffu32])
+    ec.pal_sent = true
+    palette_note_sent(mut ec)
+    assert ec.pal_gen == 1u64 && ec.pal_wait.len() == 1u64 && ec.pal_pending_to == 18u64
+    palette_heard(mut ec, Event.Palette { slot: 17u8, rgb: 0x0000ffu32 })
+    assert ec.pal_on && ec.pal_wait.len() == 0u64 && ec.pal_pending_to == 0u64
+
+    ec.pal_dirty = false
+    ec.pen_known = true
+    palette_heard(mut ec, Event.Palette { slot: 17u8, rgb: 0x0000ffu32 })
+    assert ec.pal_on && !ec.pal_dirty && ec.pen_known
+
+    let _ = r7_define(mut ec, [0x00ff00u32, 0x0000ffu32])
+    assert ec.pal_wait.len() == 0u64 && !ec.pal_sent && !ec.pal_on && ec.pal_pending_to == 18u64
+    palette_heard(mut ec, Event.Palette { slot: 17u8, rgb: 0x0000ffu32 })
+    assert !ec.pal_on && ec.pal_pending_to == 18u64
+    assert td_color_nearest(mut ec, 0x00ff00u32, false) == 46u8
+
+    // 3. Queueing the replacement send lets the matching reply confirm and sync C256 quantization.
+    ec.pal_sent = true
+    palette_note_sent(mut ec)
+    assert ec.pal_wait.len() == 1u64
+    palette_heard(mut ec, Event.Palette { slot: 17u8, rgb: 0x0000ffu32 })
+    assert ec.pal_on && ec.pal_wait.len() == 0u64 && ec.pal_pending_to == 0u64
+    assert td_color_nearest(mut ec, 0x00ff00u32, false) == 16u8
+
+    // 4. End-to-end Host.set_palette: duplicate tail reply is rejected after confirm and after retire.
+    let pipe_ok: bool = if std.os.target_os() >= 2u8 {
+        true
+    } else {
+        provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.mem.Arena } {
+            let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            let made: bool = try { let _ = std.sys.ProcSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false }
+            let reg_ok: bool = made && (try { let _ = std.os.ExitCleanup.register(fds.write, b"", -1i32, 0i32)?; true } catch { std.os.Errno { .. } => false })
+            let res: bool = if !reg_ok { false } else {
+                let eh: Encoder = new_encoder(false)
+                eh.depth = ColorDepth.C256
+                let _ = r7_define(mut eh, [0xff0000u32, 0x0000ffu32])
+                let h = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: fds.write, active: true, status: 0i32, owns_cleanup: true }
+                let s1: bool = h.set_palette(mut eh)
+                let _ = ot_read_avail(fds.read)
+                palette_heard(mut eh, Event.Palette { slot: 17u8, rgb: 0x0000ffu32 })
+                let c1: bool = s1 && eh.pal_on && eh.pal_wait.len() == 0u64 && eh.pal_gen == 1u64
+                let _ = r7_define(mut eh, [0x00ff00u32, 0x0000ffu32])
+                palette_heard(mut eh, Event.Palette { slot: 17u8, rgb: 0x0000ffu32 })
+                let rej_dup: bool = !eh.pal_on && eh.pal_pending_to == 18u64 && td_color_nearest(mut eh, 0x00ff00u32, false) == 46u8
+                let empty: buf<u32> = std.buf.new<u32>()
+                let _ = palette_define(mut eh, std.buf.slice(empty, 0u64, 0u64))
+                let ret: bool = h.set_palette(mut eh)
+                let _ = ot_read_avail(fds.read)
+                let _ = r7_define(mut eh, [0x0000ffu32])
+                palette_heard(mut eh, Event.Palette { slot: 16u8, rgb: 0x0000ffu32 })
+                let rej_ret: bool = ret && eh.pal_gen == 2u64 && !eh.pal_on && eh.pal_pending_to == 17u64
+                let s2: bool = h.set_palette(mut eh)
+                let _ = ot_read_avail(fds.read)
+                palette_heard(mut eh, Event.Palette { slot: 16u8, rgb: 0x0000ffu32 })
+                let c2: bool = s2 && eh.pal_on && eh.pal_wait.len() == 0u64 && eh.pal_pending_to == 0u64
+                    && td_color_nearest(mut eh, 0x0000ffu32, false) == 16u8
+                let _ = Host.close(move h)
+                let _ = ot_read_avail(fds.read)
+                c1 && rej_dup && rej_ret && c2
+            }
+            if !res && reg_ok { let _ = std.os.ExitCleanup.clear(); }
+            r7_close_fd(fds.read)
+            r7_close_fd(fds.write)
+            res
+        }
+    }
+    assert pipe_ok
+}
+
+test "r7 inline_area repaints unchanged retained cells and stays balanced under sync" {
+    let g: Grid = new_grid(6u64, 2u64)
+    let e: Encoder = new_encoder(true)
+    encoder_inline(mut e)
+    let _ = put_str(mut g, 0u64, 0u64, "Hello!", default_style())
+    let _ = put_str(mut g, 0u64, 1u64, "World!", default_style())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let n1: u64 = diff(mut g, mut e, mut out)
+    assert n1 > 0u64
+
+    // Diff the unchanged grid after inline_area(2): ED must be followed by repainted retained text.
+    out.clear()
+    inline_area(mut e, 2u64)
+    let n2: u64 = diff(mut g, mut e, mut out)
+    let wire: str = r7_bytes_str(out)
+    assert n2 > 0u64
+    assert e.area == 0u64
+    assert wire.contains("\u{1b}[J")
+    assert wire.contains("\u{1b}7")
+    assert wire.contains("Hello!")
+    assert wire.contains("World!")
+    assert r7_count_sub(wire, "\u{1b}[?2026h") == 1u64
+    assert r7_count_sub(wire, "\u{1b}[?2026l") == 1u64
+    assert stats_accounted(e.stats) == e.stats.bytes
+
+    // Next unchanged diff without inline_area emits nothing.
+    out.clear()
+    assert diff(mut g, mut e, mut out) == 0u64
+
+    // Even when hard_scroll is enabled, inline_area skips scroll_if_cheaper and repaints all rows.
+    let g2: Grid = new_grid(4u64, 4u64)
+    let e2: Encoder = new_encoder(false)
+    let _ = put_str(mut g2, 0u64, 0u64, "row0", default_style())
+    let _ = put_str(mut g2, 0u64, 3u64, "row3", default_style())
+    out.clear()
+    let _ = diff(mut g2, mut e2, mut out)
+    let searches_before: u64 = e2.stats.scroll_searches
+    out.clear()
+    inline_area(mut e2, 4u64)
+    let _ = diff(mut g2, mut e2, mut out)
+    let wire2: str = r7_bytes_str(out)
+    assert e2.stats.scroll_searches == searches_before
+    assert wire2.contains("row0") && wire2.contains("row3")
+    assert stats_accounted(e2.stats) == e2.stats.bytes
+}
+
+test "r7 cell lane masks and SGR derive from ui_tokens including blink hidden and overline" {
+    assert GLYPH_POOL_INDEX_MASK == 0x7fff_ffffu32
+    assert (GLYPH_POOL_INDEX_MASK & GLYPH_POOL_BIT) == 0u32
+    assert pooled_glyph_index(GLYPH_POOL_BIT | 0x1234_5678u32) == 0x1234_5678u32
+
+    assert ATTR_BLINK.bits == 16
+    assert ATTR_HIDDEN.bits == 64
+    assert ATTR_OVERLINE.bits == 512
+
+    let attr_union = (ui.tokens.ATTR_BOLD
+        | ui.tokens.ATTR_DIM
+        | ui.tokens.ATTR_ITALIC
+        | ui.tokens.ATTR_UNDERLINE
+        | ui.tokens.ATTR_BLINK
+        | ui.tokens.ATTR_REVERSE
+        | ui.tokens.ATTR_HIDDEN
+        | ui.tokens.ATTR_STRIKE
+        | ui.tokens.ATTR_UNDERCURL
+        | ui.tokens.ATTR_OVERLINE).to_u64()
+    assert ATTR_SGR == attr_union
+    assert ATTR_SGR == 0x03ff
+    assert (ATTR_SGR & ATTR_BLINK.bits.to_u64()) != 0
+    assert (ATTR_SGR & ATTR_HIDDEN.bits.to_u64()) != 0
+    assert (ATTR_SGR & ATTR_OVERLINE.bits.to_u64()) != 0
+
+    assert BLANK_ATTR_MASK == (ui.tokens.ATTR_UNDERLINE
+        | ui.tokens.ATTR_REVERSE
+        | ui.tokens.ATTR_STRIKE
+        | ui.tokens.ATTR_UNDERCURL
+        | ui.tokens.ATTR_OVERLINE).to_u64()
+    assert BLANK_ATTR_MASK == 0x03a8
+
+    assert LINK_MASK == 0x3fffu64
+    assert unpack_flags(pack_cell_a_flags(65u32, ATTR_NONE, 1u8, 0xffffu16)) == 0x3fffu16
+
+    // SGR 5/8/53 are emitted for blink, hidden, and overline, and unassigned bits emit nothing.
+    let e = new_encoder(false)
+    let out = std.bytes.Bytes.with_capacity(32)
+    write_sgr(mut e, pack_cell_a('A', Attr { bits: ATTR_BLINK.bits | ATTR_HIDDEN.bits | ATTR_OVERLINE.bits }, 1), BLANK_B, mut out)
+    assert r7_bytes_str(out) == "\u{1b}[0;5;8;53m"
+    out.clear()
+    write_sgr(mut e, pack_cell_a('A', ATTR_NONE, 1), BLANK_B, mut out)
+    assert r7_bytes_str(out) == "\u{1b}[0m"
+    let e_unassigned = new_encoder(false)
+    out.clear()
+    write_sgr(mut e_unassigned, pack_cell_a('A', Attr { bits: 0xfc00 }, 1), BLANK_B, mut out)
+    assert r7_bytes_str(out) == "\u{1b}[0m"
+}
+
+test "r7 Win32 input decoding preserves repeat counts on high and paired low UTF-16 surrogates" {
+    // 1. Repeated high surrogate (reps=2) followed by low surrogate -> U+FFFD then U+1F600.
+    let hi1: u16 = 0u16
+    let out1: Vec<u8> = Vec.new<u8>()
+    let r1: [std.sys.WinInputRecord; 2] = [
+        win_key_record(1u32, 2u16, 0xD83Du16),
+        win_key_record(1u32, 1u16, 0xDE00u16),
+    ]
+    assert !win_decode_input_records(r1, r1.len(), mut hi1, mut out1)
+    assert hi1 == 0u16
+    assert std.bytes.eq(out1.view_of(), b"\xef\xbf\xbd\xf0\x9f\x98\x80")
+
+    // 2. Pending high surrogate + repeated high surrogate (reps=3) + low surrogate -> 3x U+FFFD then U+1F600.
+    let hi2: u16 = 0u16
+    let out2: Vec<u8> = Vec.new<u8>()
+    let r2: [std.sys.WinInputRecord; 3] = [
+        win_key_record(1u32, 1u16, 0xD800u16),
+        win_key_record(1u32, 3u16, 0xD83Du16),
+        win_key_record(1u32, 1u16, 0xDE00u16),
+    ]
+    assert !win_decode_input_records(r2, r2.len(), mut hi2, mut out2)
+    assert hi2 == 0u16
+    assert std.bytes.eq(out2.view_of(), b"\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xf0\x9f\x98\x80")
+
+    // 3. Repeat count 0 on high surrogate normalizes to 1 (stores pending, emits nothing).
+    let hi3: u16 = 0u16
+    let out3: Vec<u8> = Vec.new<u8>()
+    let r3: [std.sys.WinInputRecord; 1] = [win_key_record(1u32, 0u16, 0xD83Du16)]
+    assert !win_decode_input_records(r3, r3.len(), mut hi3, mut out3)
+    assert hi3 == 0xD83Du16
+    assert out3.len() == 0u64
+
+    // 4. High surrogate + repeated low surrogate (reps=3) -> U+1F600 then 2x U+FFFD.
+    let hi4: u16 = 0u16
+    let out4: Vec<u8> = Vec.new<u8>()
+    let r4: [std.sys.WinInputRecord; 2] = [
+        win_key_record(1u32, 1u16, 0xD83Du16),
+        win_key_record(1u32, 3u16, 0xDE00u16),
+    ]
+    assert !win_decode_input_records(r4, r4.len(), mut hi4, mut out4)
+    assert hi4 == 0u16
+    assert std.bytes.eq(out4.view_of(), b"\xf0\x9f\x98\x80\xef\xbf\xbd\xef\xbf\xbd")
+
+    // 5. Alt-modified paired low surrogate with reps=2 applies Alt only to the paired scalar.
+    let hi5: u16 = 0u16
+    let out5: Vec<u8> = Vec.new<u8>()
+    let r5: [std.sys.WinInputRecord; 2] = [
+        r7_win_raw_key(0x41u16, 1u16, 0xD83Du16, WIN_LEFT_ALT_PRESSED),
+        r7_win_raw_key(0x41u16, 2u16, 0xDE00u16, WIN_LEFT_ALT_PRESSED),
+    ]
+    assert !win_decode_input_records(r5, r5.len(), mut hi5, mut out5)
+    assert hi5 == 0u16
+    assert std.bytes.eq(out5.view_of(), b"\x1b\xf0\x9f\x98\x80\xef\xbf\xbd")
+}
+
+test "r7 Host aligns OSC and DCS string timeout with completed ti_lead_one prefix" {
+    assert ti_reply_prefix(ReplyKind.Rgb).len <= TI_SAVED_CAP
+
+    let osc_split_ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        let pend: bool = host_defer_report(h) && h.frame_stream.cursor.mode is InputMode.Key && host_has_committed_frame(h) && host_frame_deadline(h) == ESC_TIMEOUT_NS
+        host_note_input_bytes_at(mut h, b"1;", 15_000_000u64, false)
+        let due: u64 = 15_000_000u64 + REPLY_TIMEOUT_NS
+        let entered: bool = host_defer_report(h) && r7_host_is_osc(h) && host_frame_deadline(h) == due
+        h.pending_resize = true
+        host_expire_framing_at(mut h, 255_000_000u64)
+        let at_255: bool = host_defer_report(h) && host_effective_deadline(h, 0u64) == due
+        host_expire_framing_at(mut h, due - 1u64)
+        let before_due: bool = host_defer_report(h)
+        host_expire_framing_at(mut h, due)
+        let at_due: bool = !host_defer_report(h)
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+        pend && entered && at_255 && before_due && at_due
+    }
+    assert osc_split_ok
+
+    let s: InputStream = input_stream()
+    let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    sb.push_str("\u{1b}]1")
+    assert r7_decode(mut s, sb, 0u64) is Event.None
+    assert s.wait_deadline(0u64) == ESC_TIMEOUT_NS
+    sb.push_str("1;")
+    assert r7_decode(mut s, sb, 15_000_000u64) is Event.None
+    assert s.cursor.mode is InputMode.String
+    assert s.wait_deadline(0u64) == 15_000_000u64 + REPLY_TIMEOUT_NS
+    assert r7_decode(mut s, sb, 255_000_000u64) is Event.None
+    assert s.cursor.mode is InputMode.String
+
+    let dcs_split_ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+        host_note_input_bytes_at(mut h, b"\x1bP1+r524", 0u64, false)
+        let pend: bool = host_defer_report(h) && h.frame_stream.cursor.mode is InputMode.Key && host_has_committed_frame(h) && host_frame_deadline(h) == ESC_TIMEOUT_NS
+        host_note_input_bytes_at(mut h, b"742", 15_000_000u64, false)
+        let due: u64 = 15_000_000u64 + REPLY_TIMEOUT_NS
+        let entered: bool = host_defer_report(h) && r7_host_is_st(h) && host_frame_deadline(h) == due
+        host_expire_framing_at(mut h, 255_000_000u64)
+        let at_255: bool = host_defer_report(h)
+        host_expire_framing_at(mut h, due)
+        let at_due: bool = !host_defer_report(h)
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+        pend && entered && at_255 && at_due
+    }
+    assert dcs_split_ok
+
+    let osc_edge_ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+        // Mismatching prefix commits as an unknown OSC string starting at the resolving byte.
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        host_note_input_bytes_at(mut h, b"x", 15_000_000u64, false)
+        let mis_due: u64 = 15_000_000u64 + REPLY_TIMEOUT_NS
+        host_expire_framing_at(mut h, 255_000_000u64)
+        let mis_hold: bool = host_defer_report(h)
+        host_expire_framing_at(mut h, mis_due)
+        let mis_end: bool = !host_defer_report(h)
+
+        // Abandoned partial OSC prefix promotes once on ESC_TIMEOUT_NS and stays bounded.
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        host_expire_framing_at(mut h, ESC_TIMEOUT_NS)
+        let ab_due: u64 = ESC_TIMEOUT_NS + REPLY_TIMEOUT_NS
+        let ab_prom: bool = host_defer_report(h) && r7_host_is_osc(h) && host_frame_deadline(h) == ab_due
+        host_expire_framing_at(mut h, 255_000_000u64)
+        let ab_hold: bool = host_defer_report(h)
+        host_expire_framing_at(mut h, ab_due)
+        let ab_end: bool = !host_defer_report(h)
+
+        // Mid-prefix BEL, ETX, and ST close cleanly.
+        host_note_input_bytes_at(mut h, b"\x1b]1\x07", 0u64, false)
+        let c_bel: bool = !host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x1b]1\x03", 0u64, false)
+        let c_etx: bool = !host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x1bP1+r\x1b\\", 0u64, false)
+        let c_st: bool = !host_defer_report(h)
+
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+        mis_hold && mis_end && ab_prom && ab_hold && ab_end && c_bel && c_etx && c_st
+    }
+    assert osc_edge_ok
+}
+
+test "r7 Host tracks SS3 CsiDrain and clears paste_match on expired partial CSI" {
+    let ss3_colon_ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+        host_note_input_bytes_at(mut h, b"\x1bO", 100u64, false)
+        let before: bool = host_defer_report(h) && h.frame_stream.cursor.mode is InputMode.Key && host_frame_deadline(h) == 100u64 + ESC_TIMEOUT_NS
+        host_note_input_bytes_at(mut h, b":", 100u64, false)
+        let draining: bool = host_defer_report(h) && h.frame_stream.cursor.mode is InputMode.CsiDrain && host_frame_deadline(h) == 100u64 + REPLY_TIMEOUT_NS
+        host_note_input_bytes_at(mut h, b"A", 101u64, false)
+        let closed: bool = !host_defer_report(h)
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+        before && draining && closed
+    }
+    assert ss3_colon_ok
+
+    let ss3_len_ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+        host_note_input_bytes_at(mut h, b"\x1bO123456789012345", 200u64, false)
+        let d15: bool = host_defer_report(h) && h.frame_stream.cursor.mode is InputMode.Key && host_frame_deadline(h) == 200u64 + ESC_TIMEOUT_NS
+        host_note_input_bytes_at(mut h, b"6", 200u64, false)
+        let d16: bool = host_defer_report(h) && h.frame_stream.cursor.mode is InputMode.CsiDrain && host_frame_deadline(h) == 200u64 + REPLY_TIMEOUT_NS
+        host_note_input_bytes_at(mut h, b"\x1b[200~", 201u64, false)
+        let to_paste: bool = host_in_paste(h) && host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x1b[201~", 202u64, false)
+        let closed: bool = !host_in_paste(h) && !host_defer_report(h)
+
+        host_note_input_bytes_at(mut h, b"\x1bO1;2", 300u64, false)
+        let mod_ok: bool = host_defer_report(h) && h.frame_stream.cursor.mode is InputMode.Key && host_frame_deadline(h) == 300u64 + ESC_TIMEOUT_NS
+        host_note_input_bytes_at(mut h, b"P", 300u64, false)
+        let mod_done: bool = !host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x1bO1;2;", 301u64, false)
+        let semi2: bool = host_defer_report(h) && h.frame_stream.cursor.mode is InputMode.CsiDrain
+        host_note_input_bytes_at(mut h, b"P", 302u64, false)
+        host_note_input_bytes_at(mut h, b"\x1bO123456789012345;", 303u64, false)
+        let semi16: bool = host_defer_report(h) && h.frame_stream.cursor.mode is InputMode.CsiDrain
+        host_expire_framing_at(mut h, 303u64 + REPLY_TIMEOUT_NS)
+        let exp_ok: bool = !host_defer_report(h)
+
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+        d15 && d16 && to_paste && closed && mod_ok && mod_done && semi2 && semi16 && exp_ok
+    }
+    assert ss3_len_ok
+
+    let paste_exp_ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+        host_note_input_bytes_at(mut h, b"\x1b[20", 1_000u64, false)
+        let partial: bool = h.frame_buf.len() == 4u64 && !host_in_paste(h) && host_defer_report(h)
+        host_expire_framing_at(mut h, 1_000u64 + ESC_TIMEOUT_NS)
+        let cleared: bool = h.frame_buf.len() == 0u64 && !host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"0~", 1_000u64 + ESC_TIMEOUT_NS, false)
+        let no_paste: bool = !host_in_paste(h) && !host_defer_report(h) && host_frame_deadline(h) == 0u64
+
+        // Empty timeout tick clears stale partial opener; without a tick, delayed bytes probe first and enter paste (matching decode).
+        host_note_input_bytes_at(mut h, b"\x1b[20", 20_000_000u64, false)
+        host_note_input_bytes_at(mut h, b"", 20_000_000u64 + ESC_TIMEOUT_NS, false)
+        let empty_cleared: bool = h.frame_buf.len() == 0u64 && !host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"0~", 20_000_000u64 + ESC_TIMEOUT_NS, false)
+        let no_paste_after_empty: bool = !host_in_paste(h) && host_frame_deadline(h) == 0u64
+        let t_late: u64 = 50_000_000u64 + ESC_TIMEOUT_NS
+        host_note_input_bytes_at(mut h, b"\x1b[20", 50_000_000u64, false)
+        host_note_input_bytes_at(mut h, b"0~", t_late, false)
+        let paste_direct: bool = host_in_paste(h) && host_defer_report(h) && host_frame_deadline(h) == t_late + PASTE_TIMEOUT_NS
+        host_note_input_bytes_at(mut h, b"\x1b[201~", t_late + 1_000_000u64, false)
+        host_note_input_bytes_at(mut h, b"\x1b[20", 100_000_000u64, false)
+        host_note_input_bytes_at(mut h, b"0~", 110_000_000u64, false)
+        let in_window: bool = host_in_paste(h) && host_defer_report(h)
+
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+        partial && cleared && no_paste && empty_cleared && no_paste_after_empty && paste_direct && in_window
+    }
+    assert paste_exp_ok
+}
+
+test "r7 InputStream delayed second decode enters Paste without prematurely flushing" {
+    let t2: u64 = 100u64 + ESC_TIMEOUT_NS
+
+    // 1. Delayed second decode at exactly ESC_TIMEOUT_NS enters Paste and waits for CSI 201 ~.
+    let s1: InputStream = input_stream()
+    let b1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b1.push_str("a\u{1b}[200~abc")
+    assert r7_decode(mut s1, b1, 100u64) == ti_typed('a', 0u8)
+    assert s1.wait_deadline(0u64) == t2
+    assert r7_decode(mut s1, b1, t2) is Event.None
+    assert s1.cursor.mode is InputMode.Paste
+    assert s1.wait_deadline(0u64) == t2 + PASTE_TIMEOUT_NS
+    b1.push_str("def\u{1b}[201~")
+    let e1_done: Event = r7_decode(mut s1, b1, t2 + 5_000_000u64)
+    assert r7_paste_eq(b1, e1_done, b"abcdef")
+    assert s1.cursor.mode is InputMode.Key
+    assert s1.deadline == 0u64
+
+    // 2. Delayed second decode past ESC_TIMEOUT_NS still expires Paste at PASTE_TIMEOUT_NS without leaking.
+    let t2b: u64 = t2 + 10_000_000u64
+    let s2: InputStream = input_stream()
+    let b2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b2.push_str("a\u{1b}[200~abc")
+    assert r7_decode(mut s2, b2, 100u64) == ti_typed('a', 0u8)
+    assert r7_decode(mut s2, b2, t2b) is Event.None
+    assert s2.cursor.mode is InputMode.Paste
+    assert s2.wait_deadline(0u64) == t2b + PASTE_TIMEOUT_NS
+    assert r7_decode(mut s2, b2, t2b + PASTE_TIMEOUT_NS - 1u64) is Event.None
+    assert s2.cursor.mode is InputMode.Paste
+    assert r7_decode(mut s2, b2, t2b + PASTE_TIMEOUT_NS) is Event.None
+    assert s2.cursor.mode is InputMode.Key
+    assert s2.deadline == 0u64
+
+    // 3. Bare ESC (after a key or alone) still flushes to Escape at ESC_TIMEOUT_NS.
+    let s3: InputStream = input_stream()
+    let b3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    b3.push_str("a\u{1b}")
+    assert r7_decode(mut s3, b3, 100u64) == ti_typed('a', 0u8)
+    assert r7_decode(mut s3, b3, t2) == ti_key(KEY_ESCAPE, 0u8)
+    assert s3.deadline == 0u64
+
+    let s4: InputStream = input_stream()
+    let b4: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    b4.push_str("\u{1b}")
+    assert r7_decode(mut s4, b4, 100u64) is Event.None
+    assert r7_decode(mut s4, b4, t2) == ti_key(KEY_ESCAPE, 0u8)
+    assert s4.deadline == 0u64
+
+    // 4. Delayed second decode before overlong CSI enters CsiDrain instead of flushing early Unknown.
+    let s5: InputStream = input_stream()
+    let b5: std.bytes.Bytes = std.bytes.Bytes.with_capacity(280u64)
+    b5.push_str("a\u{1b}[")
+    for _i in 0u64..260u64 { b5.push_byte('9') }
+    assert r7_decode(mut s5, b5, 100u64) == ti_typed('a', 0u8)
+    assert r7_decode(mut s5, b5, t2) is Event.None
+    assert s5.cursor.mode is InputMode.CsiDrain
+    assert s5.wait_deadline(0u64) == t2 + REPLY_TIMEOUT_NS
+}
+
+test "r7 Host.sync_input_deadline extends active defer deadline for delayed decode" {
+    let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    sb.push_str("a\u{1b}]11;")
+    let s: InputStream = input_stream()
+    assert r7_decode(mut s, sb, 0u64) == ti_typed('a', 0u8)
+    assert s.deadline == ESC_TIMEOUT_NS
+    assert r7_decode(mut s, sb, 25_000_000u64) is Event.None
+    assert s.cursor.mode is InputMode.String
+    assert s.deadline == 275_000_000u64
+
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+
+        // 1. Idle `None` remains untouched; pending `Esc` prefixes defer and extend cleanly.
+        h.sync_input_deadline(999_000_000u64)
+        let none_untouched: bool = !host_defer_report(h) && host_frame_deadline(h) == 0u64 && !host_in_paste(h)
+        host_note_input_bytes_at(mut h, b"\x1b", 0u64, false)
+        h.pending_resize = true
+        h.sync_input_deadline(0u64)
+        let esc_zero_ok: bool = host_frame_deadline(h) == ESC_TIMEOUT_NS
+        h.sync_input_deadline(10_000_000u64)
+        let esc_no_shrink: bool = host_frame_deadline(h) == ESC_TIMEOUT_NS
+        h.sync_input_deadline(45_000_000u64)
+        let esc_extended: bool = host_defer_report(h)
+            && host_effective_deadline(h, 0u64) == 45_000_000u64
+            && host_frame_deadline(h) == 45_000_000u64
+        host_expire_framing_at(mut h, ESC_TIMEOUT_NS)
+        let esc_kept_at_25: bool = h.frame_stream.cursor.mode is InputMode.Key && h.frame_buf.len() == 1u64 && host_defer_report(h)
+        host_expire_framing_at(mut h, 45_000_000u64)
+        let esc_exp_at_45: bool = r7_host_is_idle(h) && host_frame_deadline(h) == 0u64
+        h.pending_resize = false
+
+        // 2. `a ESC ] 11;` read at t = 0: due == 0 and smaller due keep the 250 ms deadline;
+        //    syncing to 275 ms keeps a pending resize deferred at 255 ms and injects it at 275 ms.
+        host_note_input_bytes_at(mut h, b"a\x1b]11;", 0u64, false)
+        let osc_due0: u64 = host_frame_deadline(h)
+        h.pending_resize = true
+        h.sync_input_deadline(0u64)
+        let zero_before_ok: bool = host_defer_report(h) && host_frame_deadline(h) == REPLY_TIMEOUT_NS
+        h.sync_input_deadline(100_000_000u64)
+        let shrink_before_ok: bool = host_frame_deadline(h) == REPLY_TIMEOUT_NS
+        h.sync_input_deadline(275_000_000u64)
+        let ext_due: u64 = host_frame_deadline(h)
+        let ext_cap: u64 = host_effective_deadline(h, 0u64)
+        h.sync_input_deadline(0u64)
+        let zero_after_ok: bool = host_defer_report(h) && host_frame_deadline(h) == 275_000_000u64
+        h.sync_input_deadline(260_000_000u64)
+        let shrink_after_ok: bool = host_frame_deadline(h) == 275_000_000u64
+
+        host_expire_framing_at(mut h, 255_000_000u64)
+        let def_at_255: bool = host_defer_report(h) && h.pending_resize && host_frame_deadline(h) == 275_000_000u64
+        host_expire_framing_at(mut h, 274_999_999u64)
+        let def_before_275: bool = host_defer_report(h)
+        host_expire_framing_at(mut h, 275_000_000u64)
+        let open_at_275: bool = !host_defer_report(h) && host_frame_deadline(h) == 0u64
+        let inj_at_275: bool = if std.os.target_os() >= 2u8 {
+            h.pending_resize = false
+            true
+        } else {
+            let big: [u8; 64] = [0u8; 64]
+            let n: i64 = h.read_from(-1i32, 0u64, mut big)
+            n >= 6i64 && std.bytes.eq(big[0u64..6u64], b"\x1b[=48;") && !h.pending_resize
+        }
+
+        // 3. Delayed paste and CsiDrain deadlines also extend without shrinking or clearing on 0.
+        host_note_input_bytes_at(mut h, b"a\x1b[200~hi", 0u64, false)
+        let paste_ext: u64 = 25_000_000u64 + PASTE_TIMEOUT_NS
+        h.sync_input_deadline(0u64)
+        let paste_zero_ok: bool = host_in_paste(h) && host_frame_deadline(h) == PASTE_TIMEOUT_NS
+        h.sync_input_deadline(PASTE_TIMEOUT_NS - 1u64)
+        let paste_no_shrink: bool = host_frame_deadline(h) == PASTE_TIMEOUT_NS
+        h.sync_input_deadline(paste_ext)
+        host_expire_framing_at(mut h, PASTE_TIMEOUT_NS + 5_000_000u64)
+        let paste_def: bool = host_in_paste(h) && host_defer_report(h)
+        host_expire_framing_at(mut h, paste_ext)
+        let paste_exp: bool = !host_in_paste(h) && !host_defer_report(h)
+
+        host_note_input_bytes_at(mut h, b"a\x1bO:", 0u64, false)
+        h.sync_input_deadline(275_000_000u64)
+        host_expire_framing_at(mut h, 255_000_000u64)
+        let csi_def: bool = h.frame_stream.cursor.mode is InputMode.CsiDrain && host_defer_report(h)
+        host_expire_framing_at(mut h, 275_000_000u64)
+        let csi_exp: bool = !host_defer_report(h)
+
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+
+        assert none_untouched
+        assert esc_zero_ok
+        assert esc_no_shrink
+        assert esc_extended
+        assert esc_kept_at_25
+        assert esc_exp_at_45
+        assert osc_due0 == REPLY_TIMEOUT_NS
+        assert zero_before_ok
+        assert shrink_before_ok
+        assert ext_due == 275_000_000u64
+        assert ext_cap == 275_000_000u64
+        assert zero_after_ok
+        assert shrink_after_ok
+        assert def_at_255
+        assert def_before_275
+        assert open_at_275
+        assert inj_at_275
+        assert paste_zero_ok
+        assert paste_no_shrink
+        assert paste_def
+        assert paste_exp
+        assert csi_def
+        assert csi_exp
+
+        // 4. On POSIX, Host.read_from holds back a pending resize while extended and emits once expired.
+        if std.os.target_os() < 2u8 {
+            let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            let made: bool = try { let _ = std.sys.ProcSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false }
+            let n_def: i64 = -1i64
+            let kept: bool = false
+            let injected: bool = false
+            if made {
+                let hp: Host = host_from_fds(fds.read, -1i32)
+                let now: u64 = hp.now()
+                let buf: [u8; 64] = [0u8; 64]
+                host_note_input_bytes_at(mut hp, b"a\x1b]11;", now, false)
+                hp.pending_resize = true
+                r7_set_host_deadline(mut hp, 1u64)
+                hp.sync_input_deadline(now + 5_000_000_000u64)
+                n_def = hp.read_from(fds.read, now + 2_000_000u64, mut buf)
+                kept = hp.pending_resize && host_defer_report(hp)
+                r7_set_host_deadline(mut hp, 1u64)
+                let n_inj: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut buf)
+                injected = n_inj >= 6i64 && std.bytes.eq(buf[0u64..6u64], b"\x1b[=48;") && !hp.pending_resize
+                host_disarm(mut hp)
+                let _ = Host.close(move hp)
+            }
+            r7_close_fd(fds.read)
+            r7_close_fd(fds.write)
+            assert made
+            assert n_def == 0i64
+            assert kept
+            assert injected
+        }
+    }
+}
+
+priv fn r7_screen() -> Screen {
+    Screen.new(Look { theme: ui.tokens.Theme.Dark, depth: ColorDepth.C256 }, 80u16, 24u16)
+}
+
+test "r7 Host defers synthetic reports across incomplete prefixes and keeps decoder lockstep" {
+    let t20: u64 = 20_000_000u64
+    let t23: u64 = 23_000_000u64
+    let t25: u64 = ESC_TIMEOUT_NS
+    let t30: u64 = 30_000_000u64
+    let t35: u64 = 35_000_000u64
+    let t40: u64 = 40_000_000u64
+    let t45: u64 = 45_000_000u64
+    let t46: u64 = 46_000_000u64
+    let t50: u64 = 50_000_000u64
+    let t65: u64 = 65_000_000u64
+    let t275: u64 = ESC_TIMEOUT_NS + REPLY_TIMEOUT_NS
+    let t280: u64 = 280_000_000u64
+    let rep: [u8] = b"\x1b[=48;30;100;0;0t"
+    let rep_res: [u8] = b"\x1b[=49;30;100;0;0t"
+    let want_resize: Event = Event.Resize { cols: 100u32, rows: 30u32, width: 0u32, height: 0u32, inband: false }
+    let esc_key: Event = ti_key(KEY_ESCAPE, 0u8)
+
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+        let big: [u8; 64] = [0u8; 64]
+
+        // 1. `ESC[20` at 0 ms, pending resize at 20 ms -> deferred until 25 ms; `0~` at 23 ms opens
+        //    paste on Host, InputStream, and Screen and keeps deferring until `ESC[201~`.
+        let s1: InputStream = input_stream()
+        let b1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let u1: Screen = r7_screen()
+        host_note_input_bytes_at(mut h, b"\x1b[20", 0u64, false)
+        b1.push_bytes(b"\x1b[20")
+        let s1_p: bool = r7_decode(mut s1, b1, 0u64) is Event.None && s1.wait_deadline(0u64) == t25
+        u1.keys_from_start()
+        let u1_p: bool = u1.read_event_at(b"\x1b[20", 0u64) is Event.None && u1.wait_deadline(0u64) == t25
+        h.pending_resize = true
+        host_expire_framing_at(mut h, t20)
+        let def_at_20: bool = host_defer_report(h)
+            && h.frame_stream.cursor.mode is InputMode.Key
+            && host_frame_deadline(h) == t25
+            && host_effective_deadline(h, 0u64) == t25
+            && !host_continue_after_timeout_at(mut h, t20, true, t20)
+            && h.pending_resize
+        host_expire_framing_at(mut h, t25 - 1u64)
+        let def_before_25: bool = host_defer_report(h) && h.frame_stream.cursor.mode is InputMode.Key
+        host_note_input_bytes_at(mut h, b"0~", t23, false)
+        b1.push_bytes(b"0~")
+        let s1_in: bool = r7_decode(mut s1, b1, t23) is Event.None && s1.cursor.mode is InputMode.Paste && s1.cursor.saved_len == 0u64
+        u1.keys_from_start()
+        let u1_in: bool = u1.read_event_at(b"0~", t23) is Event.None && u1.keys.mode is InputMode.Paste && u1.keys.saved_len == 0u64
+        let h1_in: bool = host_in_paste(h) && host_defer_report(h) && h.pending_resize && host_frame_deadline(h) == t23 + PASTE_TIMEOUT_NS
+        host_expire_framing_at(mut h, t30)
+        let h1_still_def: bool = host_in_paste(h) && host_defer_report(h) && h.pending_resize
+        host_note_input_bytes_at(mut h, b"payload\x1b[201~", t40, false)
+        b1.push_bytes(b"payload\x1b[201~")
+        let s1_paste: bool = r7_paste_eq(b1, r7_decode(mut s1, b1, t40), b"payload") && s1.cursor.mode is InputMode.Key
+        u1.keys_from_start()
+        let u1_paste_ev: Event = u1.read_event_at(b"payload\x1b[201~", t40)
+        let u1_paste: bool = r7_paste_eq(u1.rx, u1_paste_ev, b"payload") && u1.keys.mode is InputMode.Key
+        let h1_rel: bool = !host_in_paste(h) && !host_defer_report(h) && h.pending_resize
+        h.pending_resize = false
+        b1.push_bytes(rep)
+        let s1_res: bool = r7_decode_report(mut s1, b1, t40) == want_resize && s1.cursor.saved_len == 0u64
+        r7_keys_report(mut u1, mut h)
+        let u1_res: bool = u1.read_event_at(rep, t40) == want_resize && u1.cols == 100u16 && u1.rows == 30u16
+
+        // 2. `ESC[20` at 0 ms, `0~` at 46 ms with NO intervening tick -> all three enter paste;
+        //    Windows `win_host_read_loop` polls with 0 ms and drains `0~` instead of emitting resize.
+        let s2: InputStream = input_stream()
+        let b2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let u2: Screen = r7_screen()
+        host_note_input_bytes_at(mut h, b"\x1b[20", 0u64, false)
+        b2.push_bytes(b"\x1b[20")
+        let _ = r7_decode(mut s2, b2, 0u64)
+        u2.keys_from_start()
+        let _ = u2.read_event_at(b"\x1b[20", 0u64)
+        h.pending_resize = true
+        let st_w: WinConsoleState = win_console_empty()
+        let pr_w: bool = h.pending_resize
+        let rep_w: bool = false
+        let w_ms: Vec<u32> = Vec.new()
+        let rc_w: i64 = win_host_read_loop(
+            mut st_w, mut pr_w, mut rep_w, host_defer_report(h), t46, host_effective_deadline(h, 0u64), host_defer_cap_ns(h), mut big,
+            |ms: u32| -> (u32, u64) { w_ms.push(ms); (WIN_WAIT_OBJECT_0, t46) },
+            || -> i64 { 2i64 },
+            |mut batch: WinInputBatch, _want: u32| -> i64 {
+                batch.items[0] = win_key_record(1u32, 1u16, 48u16)
+                batch.items[1] = win_key_record(1u32, 1u16, 126u16)
+                2i64
+            },
+            || -> Winsize { winsize_cells(100u16, 30u16) },
+        )
+        let win_late_ok: bool = rc_w == 2i64 && !rep_w && pr_w && w_ms.len() == 1u64 && w_ms[0u64] == 0u32 && std.bytes.eq(big[0u64..2u64], b"0~")
+        host_note_input_bytes_at(mut h, b"0~", t46, false)
+        let h2_in: bool = host_in_paste(h) && host_defer_report(h) && h.pending_resize && host_frame_deadline(h) == t46 + PASTE_TIMEOUT_NS
+        b2.push_bytes(b"0~")
+        let s2_in: bool = r7_decode(mut s2, b2, t46) is Event.None && s2.cursor.mode is InputMode.Paste && s2.wait_deadline(0u64) == t46 + PASTE_TIMEOUT_NS
+        u2.keys_from_start()
+        let u2_in: bool = u2.read_event_at(b"0~", t46) is Event.None && u2.keys.mode is InputMode.Paste && u2.wait_deadline(0u64) == t46 + PASTE_TIMEOUT_NS
+        // Committed paste still expires before scanning bytes arriving at/after its deadline (matching decoder_expire).
+        let t_pexp: u64 = t46 + PASTE_TIMEOUT_NS
+        host_note_input_bytes_at(mut h, b"\x1b]11;rgb:aa/", t_pexp, false)
+        b2.push_bytes(b"\x1b]11;rgb:aa/")
+        let _ = r7_decode(mut s2, b2, t_pexp)
+        let h2_comm_exp: bool = !host_in_paste(h) && r7_host_is_osc(h) && host_frame_deadline(h) == t_pexp + REPLY_TIMEOUT_NS && s2.cursor.mode is InputMode.String
+        host_note_input_bytes_at(mut h, b"\x07", t_pexp + 1u64, false)
+        h.pending_resize = false
+
+        // Contrast: when `ESC[20` times out at 25 ms and emits resize at 30 ms, decoder flushes Unknown
+        // then Resize with `saved_len == 0`, so a later `0~` at 35 ms does not open paste.
+        let s2c: InputStream = input_stream()
+        let b2c: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let u2c: Screen = r7_screen()
+        host_note_input_bytes_at(mut h, b"\x1b[20", 0u64, false)
+        b2c.push_bytes(b"\x1b[20")
+        let _ = r7_decode(mut s2c, b2c, 0u64)
+        u2c.keys_from_start()
+        let _ = u2c.read_event_at(b"\x1b[20", 0u64)
+        h.pending_resize = true
+        let h2c_cont: bool = host_continue_after_timeout_at(mut h, 0u64, true, t30) && !host_defer_report(h) && r7_host_is_idle(h)
+        h.pending_resize = false
+        b2c.push_bytes(rep)
+        let s2c_u: bool = r7_decode_report(mut s2c, b2c, t30) is Event.Unknown && s2c.cursor.saved_len == 0u64
+        let s2c_r: bool = r7_decode_report(mut s2c, b2c, t30) == want_resize && s2c.deadline == 0u64
+        r7_keys_report(mut u2c, mut h)
+        let u2c_u: bool = u2c.read_event_at(rep, t30) is Event.Unknown && u2c.keys.saved_len == 0u64
+        let u2c_r: bool = u2c.read_event_at(b"", t30) == want_resize && u2c.esc_due == 0u64
+        host_note_input_bytes_at(mut h, b"0~", t35, false)
+        b2c.push_bytes(b"0~")
+        let s2c_plain: bool = r7_decode(mut s2c, b2c, t35) == ti_typed('0', 0u8) && r7_decode(mut s2c, b2c, t35) == ti_typed('~', 0u8)
+        let h2c_plain: bool = !host_in_paste(h) && !host_defer_report(h)
+
+        // 3. `ESC` at 0 ms, pending resize at 20 ms, `]x\x1b[200~\x07` at 23 ms -> deferred until BEL,
+        //    no Alt+], no nested paste on Host, InputStream, or Screen.
+        let s3: InputStream = input_stream()
+        let b3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let u3: Screen = r7_screen()
+        host_note_input_bytes_at(mut h, b"\x1b", 0u64, false)
+        b3.push_bytes(b"\x1b")
+        let _ = r7_decode(mut s3, b3, 0u64)
+        u3.keys_from_start()
+        let _ = u3.read_event_at(b"\x1b", 0u64)
+        h.pending_resize = true
+        host_expire_framing_at(mut h, t20)
+        let h3_def: bool = host_defer_report(h) && h.frame_stream.cursor.mode is InputMode.Key && h.pending_resize
+        host_note_input_bytes_at(mut h, b"]x\x1b[200~", t23, false)
+        let h3_osc: bool = host_defer_report(h) && !host_in_paste(h) && r7_host_is_osc(h)
+        host_note_input_bytes_at(mut h, b"\x07", t23, false)
+        let h3_done: bool = !host_defer_report(h) && !host_in_paste(h) && h.pending_resize
+        h.pending_resize = false
+        b3.push_bytes(b"]x\x1b[200~\x07")
+        let s3_ev: Event = r7_decode(mut s3, b3, t23)
+        let s3_ok: bool = s3_ev is Event.Unknown && r7_decode(mut s3, b3, t23) is Event.None && s3.cursor.mode is InputMode.Key && s3.cursor.saved_len == 0u64
+        u3.keys_from_start()
+        let u3_ev: Event = u3.read_event_at(b"]x\x1b[200~\x07", t23)
+        let u3_ok: bool = u3_ev is Event.Unknown && u3.read_event_at(b"", t23) is Event.None && u3.keys.mode is InputMode.Key && u3.keys.saved_len == 0u64
+
+        // 4. Sustained synthetic resizes every 20 ms on lone `ESC` never postpone expiry past 25 ms.
+        let s4: InputStream = input_stream()
+        let b4: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+        let u4: Screen = r7_screen()
+        host_note_input_bytes_at(mut h, b"\x1b", 0u64, false)
+        b4.push_bytes(b"\x1b")
+        let _ = r7_decode(mut s4, b4, 0u64)
+        u4.keys_from_start()
+        let _ = u4.read_event_at(b"\x1b", 0u64)
+        h.pending_resize = true
+        host_note_read_bytes(mut h, rep, true)
+        let h4_pinned: bool = h.frame_stream.cursor.mode is InputMode.Key && h.frame_buf.len() == 1u64 && host_frame_deadline(h) == t25 && host_defer_cap_ns(h) == t25 && host_effective_deadline(h, 0u64) == t25 && host_defer_report(h)
+        let h4_no_early: bool = !host_continue_after_timeout_at(mut h, 0u64, true, t20) && host_frame_deadline(h) == t25 && host_effective_deadline(h, 0u64) == t25
+        let h4_exp_25: bool = host_continue_after_timeout_at(mut h, 0u64, true, t25) && r7_host_is_idle(h) && !host_defer_report(h)
+        h.pending_resize = false
+        b4.push_bytes(rep)
+        let s4_esc: bool = r7_decode_report(mut s4, b4, t25) == esc_key && s4.cursor.saved_len == 0u64
+        let s4_r1: bool = r7_decode_report(mut s4, b4, t25) == want_resize && s4.deadline == 0u64
+        b4.push_bytes(rep)
+        let s4_r2: bool = r7_decode_report(mut s4, b4, t45) == want_resize && s4.deadline == 0u64
+        b4.push_bytes(rep)
+        let s4_r3: bool = r7_decode_report(mut s4, b4, t65) == want_resize && s4.deadline == 0u64
+        r7_keys_report(mut u4, mut h)
+        let u4_esc: bool = u4.read_event_at(rep, t25) == esc_key && u4.keys.saved_len == 0u64
+        let u4_r1: bool = u4.read_event_at(b"", t25) == want_resize && u4.esc_due == 0u64
+        r7_keys_report(mut u4, mut h)
+        let u4_r2: bool = u4.read_event_at(rep, t45) == want_resize && u4.esc_due == 0u64
+
+        // SS3 and Ss3Semi also defer and cap directly at ESC_TIMEOUT_NS (no slack).
+        host_note_input_bytes_at(mut h, b"\x1bO1", 0u64, false)
+        h.pending_resize = true
+        let ss3_def: bool = host_defer_report(h) && host_effective_deadline(h, 0u64) == t25
+        host_note_input_bytes_at(mut h, b";", 0u64, false)
+        let ss3s_def: bool = host_defer_report(h) && h.frame_stream.cursor.mode is InputMode.Key && host_effective_deadline(h, 0u64) == t25
+        host_note_input_bytes_at(mut h, b"P", 0u64, false)
+        let ss3_done: bool = !host_defer_report(h)
+        h.pending_resize = false
+
+        // 5. `ESC]1` (and `ESC P 1`) at 0 ms with pending resize + `read(0)` promotes at 25 ms,
+        //    emits at 275 ms, and is decoded as Event.Resize (not swallowed into UnknownOsc/UnknownSt).
+        let s5: InputStream = input_stream()
+        let b5: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let u5: Screen = r7_screen()
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        b5.push_bytes(b"\x1b]1")
+        let _ = r7_decode(mut s5, b5, 0u64)
+        u5.keys_from_start()
+        let _ = u5.read_event_at(b"\x1b]1", 0u64)
+        h.pending_resize = true
+        let h5_prom: bool = host_continue_after_timeout_at(mut h, 0u64, true, t25) && r7_host_is_osc(h) && host_defer_report(h) && host_effective_deadline(h, 0u64) == t275
+        let h5_emit: bool = host_continue_after_timeout_at(mut h, 0u64, true, t275) && r7_host_is_idle(h) && !host_defer_report(h)
+        h.pending_resize = false
+        b5.push_bytes(rep)
+        let s5_res: bool = r7_decode_report(mut s5, b5, t275) == want_resize && s5.cursor.mode is InputMode.Key && s5.deadline == 0u64
+        b5.push_bytes(b"k")
+        let s5_key: bool = r7_decode(mut s5, b5, t275 + 1u64) == ti_typed('k', 0u8)
+        r7_keys_report(mut u5, mut h)
+        let u5_res: bool = u5.read_event_at(rep, t275) == want_resize && u5.keys.mode is InputMode.Key && u5.esc_due == 0u64 && u5.cols == 100u16 && u5.rows == 30u16
+        u5.keys_from_start()
+        let u5_key: bool = u5.read_event_at(b"k", t275 + 1u64) == ti_typed('k', 0u8)
+
+        // DCS `ESC P 1` with resume report (`CSI = 49`) and partially drained `"ab\x1b"` fence across compact_input.
+        let s5d: InputStream = input_stream()
+        let b5d: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        b5d.push_bytes(b"\x1bP1")
+        let _ = r7_decode(mut s5d, b5d, 0u64)
+        b5d.push_bytes(rep_res)
+        let s5d_ok: bool = r7_decode_report(mut s5d, b5d, t280) == want_resize && s5d.cursor.resumed && s5d.cursor.mode is InputMode.Key
+
+        let s5f: InputStream = input_stream()
+        let b5f: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        b5f.push_bytes(b"ab\x1b")
+        let f_a: bool = r7_decode(mut s5f, b5f, 0u64) == ti_typed('a', 0u8)
+        b5f.push_bytes(rep)
+        let f_b: bool = r7_decode_report(mut s5f, b5f, t50) == ti_typed('b', 0u8)
+        compact_input(mut s5f, mut b5f)
+        let f_esc: bool = r7_decode_report(mut s5f, b5f, t50) == esc_key && s5f.cursor.saved_len == 0u64
+        let f_res: bool = r7_decode_report(mut s5f, b5f, t50) == want_resize && s5f.deadline == 0u64
+
+        // Partially drained `"a\x1b]1"` with only `'a'` consumed still emits resize at 280 ms.
+        let s5p: InputStream = input_stream()
+        let b5p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        b5p.push_bytes(b"a\x1b]1")
+        let _ = r7_decode(mut s5p, b5p, 0u64)
+        b5p.push_bytes(rep)
+        let s5p_ok: bool = r7_decode_report(mut s5p, b5p, t280) == want_resize && s5p.cursor.mode is InputMode.Key
+
+        // 6. POSIX real-pipe end-to-end checks for deferral, late readable `0~` before expiry,
+        //    lone `ESC` flush, and `ESC]1` `read(0)` decode on both InputStream and Screen.
+        let p_made: bool = true
+        let p_def: bool = true
+        let p_late_paste: bool = true
+        let p_rel: bool = true
+        let p_esc: bool = true
+        let p_osc: bool = true
+        if std.os.target_os() < 2u8 {
+            let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            p_made = try { let _ = std.sys.ProcSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false }
+            if p_made {
+                let hp: Host = host_from_fds(fds.read, -1i32)
+
+                let w1: bool = try { std.os.Libc.write(fds.write, b"\x1b[20")? == 4i64 } catch { std.os.Errno { .. } => false }
+                let n1: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut big)
+                r7_set_host_deadline(mut hp, hp.now() + 5_000_000_000u64)
+                hp.pending_resize = true
+                let n_def: i64 = hp.read_from(fds.read, hp.now() + 1_000_000u64, mut big)
+                p_def = w1 && n1 == 4i64 && n_def == 0i64 && hp.frame_stream.cursor.mode is InputMode.Key && host_defer_report(hp) && hp.pending_resize
+
+                // Expired provisional CSI with `0~` already readable in pipe reads `0~` before expiring.
+                r7_set_host_deadline(mut hp, 1u64)
+                let w2: bool = try { std.os.Libc.write(fds.write, b"0~")? == 2i64 } catch { std.os.Errno { .. } => false }
+                let n2: i64 = hp.read_from(fds.read, 0u64, mut big)
+                p_late_paste = w2 && n2 == 2i64 && std.bytes.eq(big[0u64..2u64], b"0~") && host_in_paste(hp) && hp.pending_resize
+
+                let w3: bool = try { std.os.Libc.write(fds.write, b"hi\x1b[201~")? == 8i64 } catch { std.os.Errno { .. } => false }
+                let n3: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut big)
+                let n4: i64 = hp.read_from(fds.read, 0u64, mut big)
+                p_rel = w3 && n3 == 8i64 && !host_in_paste(hp) && n4 >= 6i64 && std.bytes.eq(big[0u64..6u64], b"\x1b[=48;") && !hp.pending_resize
+
+                // Lone ESC + pending resize on `read(0)` yields Escape then Resize with saved_len == 0.
+                let we: bool = try { std.os.Libc.write(fds.write, b"\x1b")? == 1i64 } catch { std.os.Errno { .. } => false }
+                let ne1: i64 = hp.read(hp.now() + 1_000_000_000u64, mut big)
+                let te0: u64 = hp.now()
+                let se: InputStream = input_stream()
+                let sbe: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                let ue: Screen = r7_screen()
+                sbe.push_bytes(b"\x1b")
+                let _ = r7_decode(mut se, sbe, te0)
+                ue.keys_from_start()
+                let _ = ue.read_event_at(b"\x1b", te0)
+                hp.sync_input_deadline(se.wait_deadline(0u64))
+                hp.pending_resize = true
+                let ne2: i64 = hp.read(0u64, mut big)
+                let te2: u64 = hp.now()
+                p_esc = false
+                if we && ne1 == 1i64 && ne2 >= 6i64 && std.bytes.eq(big[0u64..6u64], b"\x1b[=48;") && !hp.pending_resize && hp.last_read_was_report() {
+                    let got: [u8] = big[0u64..ne2.to_u64()]
+                    sbe.push_bytes(got)
+                    let se_k: bool = r7_decode_report(mut se, sbe, te2) == esc_key && se.cursor.saved_len == 0u64
+                    let se_r: bool = r7_decode_report(mut se, sbe, te2) is Event.Resize && se.deadline == 0u64
+                    ue.keys_from_host(hp)
+                    let ue_k: bool = ue.read_event_at(got, te2) == esc_key && ue.keys.saved_len == 0u64
+                    let ue_r: bool = ue.read_event_at(b"", te2) is Event.Resize && ue.esc_due == 0u64
+                    p_esc = se_k && se_r && ue_k && ue_r
+                }
+
+                // `ESC]1` + pending resize on `read(0)` emits resize past promotion and decodes cleanly.
+                let wo: bool = try { std.os.Libc.write(fds.write, b"\x1b]1")? == 3i64 } catch { std.os.Errno { .. } => false }
+                let no1: i64 = hp.read(hp.now() + 1_000_000_000u64, mut big)
+                let to0: u64 = hp.now()
+                let so: InputStream = input_stream()
+                let sbo: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                let uo: Screen = r7_screen()
+                sbo.push_bytes(b"\x1b]1")
+                let _ = r7_decode(mut so, sbo, to0)
+                uo.keys_from_start()
+                let _ = uo.read_event_at(b"\x1b]1", to0)
+                hp.sync_input_deadline(so.wait_deadline(0u64))
+                hp.pending_resize = true
+                let no2: i64 = hp.read(0u64, mut big)
+                let to2: u64 = hp.now()
+                p_osc = false
+                if wo && no1 == 3i64 && no2 >= 6i64 && std.bytes.eq(big[0u64..6u64], b"\x1b[=48;") && !hp.pending_resize && hp.last_read_was_report() {
+                    let got: [u8] = big[0u64..no2.to_u64()]
+                    sbo.push_bytes(got)
+                    let so_r: bool = r7_decode_report(mut so, sbo, to2) is Event.Resize && so.cursor.mode is InputMode.Key && so.deadline == 0u64
+                    sbo.push_bytes(b"k")
+                    let so_k: bool = r7_decode(mut so, sbo, to2 + 1u64) == ti_typed('k', 0u8)
+                    uo.keys_from_host(hp)
+                    let uo_r: bool = uo.read_event_at(got, to2) is Event.Resize && uo.keys.mode is InputMode.Key && uo.esc_due == 0u64
+                    uo.keys_from_start()
+                    let uo_k: bool = uo.read_event_at(b"k", to2 + 1u64) == ti_typed('k', 0u8)
+                    p_osc = so_r && so_k && uo_r && uo_k
+                }
+
+                host_disarm(mut hp)
+                let _ = Host.close(move hp)
+            }
+            r7_close_fd(fds.read)
+            r7_close_fd(fds.write)
+        }
+
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+
+        assert s1_p
+        assert u1_p
+        assert def_at_20
+        assert def_before_25
+        assert s1_in
+        assert u1_in
+        assert h1_in
+        assert h1_still_def
+        assert s1_paste
+        assert u1_paste
+        assert h1_rel
+        assert s1_res
+        assert u1_res
+        assert win_late_ok
+        assert h2_in
+        assert s2_in
+        assert u2_in
+        assert h2_comm_exp
+        assert h2c_cont
+        assert s2c_u
+        assert s2c_r
+        assert u2c_u
+        assert u2c_r
+        assert s2c_plain
+        assert h2c_plain
+        assert h3_def
+        assert h3_osc
+        assert h3_done
+        assert s3_ok
+        assert u3_ok
+        assert h4_pinned
+        assert h4_no_early
+        assert h4_exp_25
+        assert s4_esc
+        assert s4_r1
+        assert s4_r2
+        assert s4_r3
+        assert u4_esc
+        assert u4_r1
+        assert u4_r2
+        assert ss3_def
+        assert ss3s_def
+        assert ss3_done
+        assert h5_prom
+        assert h5_emit
+        assert s5_res
+        assert s5_key
+        assert u5_res
+        assert u5_key
+        assert s5d_ok
+        assert f_a
+        assert f_b
+        assert f_esc
+        assert f_res
+        assert s5p_ok
+        assert p_made
+        assert p_def
+        assert p_late_paste
+        assert p_rel
+        assert p_esc
+        assert p_osc
+    }
+}
+
+test "r7 Host.read_from continues waiting when OscPend or StPend promotes on internal cap" {
+    let cap1: u64 = ESC_TIMEOUT_NS
+    let str_due: u64 = ESC_TIMEOUT_NS + REPLY_TIMEOUT_NS
+    let cap2: u64 = str_due
+
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+
+        // 1. Indefinite wait (`deadline == 0`): `ESC]1` promotes to `Osc` at 25 ms and keeps waiting
+        //    until 275 ms (never returning 0 or spinning on unchanged `Osc`), then unblocks resize.
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        h.pending_resize = true
+        let inf_eff1: u64 = host_effective_deadline(h, 0u64)
+        let inf_cont1: bool = host_continue_after_timeout_at(mut h, 0u64, true, cap1)
+        let inf_prom: bool = r7_host_is_osc(h) && host_frame_deadline(h) == str_due && host_defer_report(h) && h.pending_resize
+        let inf_eff2: u64 = host_effective_deadline(h, 0u64)
+        let inf_no_spin: bool = !host_continue_after_timeout_at(mut h, 0u64, true, 100_000_000u64)
+        let inf_cont2: bool = host_continue_after_timeout_at(mut h, 0u64, true, cap2)
+        let inf_done: bool = r7_host_is_idle(h) && !host_defer_report(h) && h.pending_resize
+        h.pending_resize = false
+
+        // 2. Indefinite wait where BEL closes `Osc` after promotion leaves resize ready.
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        h.pending_resize = true
+        let bel_cont: bool = host_continue_after_timeout_at(mut h, 0u64, true, cap1)
+        host_note_input_bytes_at(mut h, b"\x07", 100_000_000u64, false)
+        let bel_closed: bool = r7_host_is_idle(h) && !host_defer_report(h) && h.pending_resize
+        h.pending_resize = false
+
+        // 3. Finite deadline between 25 ms and 275 ms continues after promotion and stops at caller deadline.
+        let dl_mid: u64 = 100_000_000u64
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        h.pending_resize = true
+        let mid_eff1: u64 = host_effective_deadline(h, dl_mid)
+        let mid_cont1: bool = host_continue_after_timeout_at(mut h, dl_mid, true, cap1)
+        let mid_eff2: u64 = host_effective_deadline(h, dl_mid)
+        let mid_stop: bool = !host_continue_after_timeout_at(mut h, dl_mid, true, dl_mid)
+        let mid_still_osc: bool = r7_host_is_osc(h) && h.pending_resize
+        r7_reset_host_frame(mut h)
+        h.pending_resize = false
+
+        // 4. Finite deadline past 275 ms continues at 25 ms and clamps the next wait to 275 ms.
+        let dl_far: u64 = 300_000_000u64
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        h.pending_resize = true
+        let far_cont1: bool = host_continue_after_timeout_at(mut h, dl_far, true, cap1)
+        let far_eff2: u64 = host_effective_deadline(h, dl_far)
+        let far_cont2: bool = host_continue_after_timeout_at(mut h, dl_far, true, cap2)
+        let far_done: bool = r7_host_is_idle(h) && !host_defer_report(h)
+        h.pending_resize = false
+
+        // 5. Deadlines at/before the 25 ms cap do not continue past caller expiry.
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        h.pending_resize = true
+        let eq_stop: bool = !host_continue_after_timeout_at(mut h, cap1, true, cap1) && r7_host_is_osc(h)
+        r7_reset_host_frame(mut h)
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        let btwn_stop: bool = !host_continue_after_timeout_at(mut h, 26_000_000u64, true, 26_000_000u64) && r7_host_is_osc(h)
+        r7_reset_host_frame(mut h)
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        let early_stop: bool = !host_continue_after_timeout_at(mut h, 20_000_000u64, true, 20_000_000u64) && h.frame_stream.cursor.mode is InputMode.Key && host_has_committed_frame(h)
+        r7_reset_host_frame(mut h)
+        h.pending_resize = false
+
+        // 6. Stall straight past `str_due`, `StPend` (`ESC P 1`) with resume, Windows `has_pending = false`, and bare `ESC]`.
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        h.pending_resize = true
+        let stall_ok: bool = host_continue_after_timeout_at(mut h, 0u64, true, cap2) && r7_host_is_idle(h) && !host_defer_report(h)
+        h.pending_resize = false
+
+        host_note_input_bytes_at(mut h, b"\x1bP1", 0u64, false)
+        h.pending_resume = true
+        let st_cont1: bool = host_continue_after_timeout_at(mut h, 0u64, true, cap1)
+        let st_prom: bool = r7_host_is_st(h) && host_frame_deadline(h) == str_due && host_effective_deadline(h, 0u64) == cap2
+        let st_cont2: bool = host_continue_after_timeout_at(mut h, 0u64, true, cap2) && r7_host_is_idle(h)
+        h.pending_resume = false
+
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        h.pending_resume = true
+        let win_prom_cont: bool = host_continue_after_timeout_at(mut h, 0u64, false, cap1) && r7_host_is_osc(h)
+        let win_exp_stop: bool = !host_continue_after_timeout_at(mut h, 0u64, false, cap2) && r7_host_is_idle(h)
+        h.pending_resume = false
+
+        host_note_input_bytes_at(mut h, b"\x1b]", 0u64, false)
+        h.pending_resize = true
+        let bare_ok: bool = host_continue_after_timeout_at(mut h, 0u64, true, cap1) && r7_host_is_idle(h) && !host_defer_report(h)
+        h.pending_resize = false
+
+        // 7. On POSIX, real-pipe Host.read_from waits past the internal promotion cap for both a
+        //    finite deadline and an indefinite `read(0)` wait.
+        let p_made: bool = true
+        let p_fin_ok: bool = true
+        let p_bel_ok: bool = true
+        let p_inf_ok: bool = true
+        if std.os.target_os() < 2u8 {
+            let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            p_made = try { let _ = std.sys.ProcSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false }
+            if p_made {
+                let hp: Host = host_from_fds(fds.read, -1i32)
+                let buf: [u8; 64] = [0u8; 64]
+
+                let t0: u64 = hp.now()
+                let pend_due0: u64 = t0 + 5_000_000u64
+                host_note_input_bytes_at(mut hp, b"\x1b]1", t0, false)
+                r7_set_host_deadline(mut hp, pend_due0)
+                hp.pending_resize = true
+                let dl_fin: u64 = t0 + 25_000_000u64
+                let rc_fin: i64 = hp.read_from(fds.read, dl_fin, mut buf)
+                let after_fin: u64 = hp.now()
+                p_fin_ok = rc_fin == 0i64
+                    && after_fin >= dl_fin
+                    && r7_host_is_osc(hp)
+                    && hp.pending_resize
+                    && host_frame_deadline(hp) == pend_due0 + REPLY_TIMEOUT_NS
+
+                let wrote_bel: bool = try { std.os.Libc.write(fds.write, b"\x07")? == 1i64 } catch { std.os.Errno { .. } => false }
+                let rc_bel: i64 = hp.read_from(fds.read, 0u64, mut buf)
+                let got_bel: u8 = buf[0u64]
+                let rc_emit: i64 = hp.read_from(fds.read, 0u64, mut buf)
+                p_bel_ok = wrote_bel
+                    && rc_bel == 1i64
+                    && got_bel == 7u8
+                    && rc_emit >= 6i64
+                    && std.bytes.eq(buf[0u64..6u64], b"\x1b[=48;")
+                    && !hp.pending_resize
+                    && !host_defer_report(hp)
+
+                let t1: u64 = hp.now()
+                let pend_due1: u64 = t1 + 5_000_000u64
+                host_note_input_bytes_at(mut hp, b"\x1b]1", t1, false)
+                r7_set_host_deadline(mut hp, pend_due1)
+                hp.pending_resize = true
+                let rc_inf: i64 = hp.read(0u64, mut buf)
+                let after_inf: u64 = hp.now()
+                p_inf_ok = rc_inf >= 6i64
+                    && std.bytes.eq(buf[0u64..6u64], b"\x1b[=48;")
+                    && !hp.pending_resize
+                    && !host_defer_report(hp)
+                    && after_inf >= pend_due1 + REPLY_TIMEOUT_NS
+
+                host_disarm(mut hp)
+                let _ = Host.close(move hp)
+            }
+            r7_close_fd(fds.read)
+            r7_close_fd(fds.write)
+        }
+
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+
+        assert inf_eff1 == cap1
+        assert inf_cont1
+        assert inf_prom
+        assert inf_eff2 == cap2
+        assert inf_no_spin
+        assert inf_cont2
+        assert inf_done
+        assert bel_cont
+        assert bel_closed
+        assert mid_eff1 == cap1
+        assert mid_cont1
+        assert mid_eff2 == dl_mid
+        assert mid_stop
+        assert mid_still_osc
+        assert far_cont1
+        assert far_eff2 == cap2
+        assert far_cont2
+        assert far_done
+        assert eq_stop
+        assert btwn_stop
+        assert early_stop
+        assert stall_ok
+        assert st_cont1
+        assert st_prom
+        assert st_cont2
+        assert win_prom_cont
+        assert win_exp_stop
+        assert bare_ok
+        assert p_made
+        assert p_fin_ok
+        assert p_bel_ok
+        assert p_inf_ok
+    }
+}
+
+test "r7 promoted string aligns deadline with decoder and expires on host report without tick" {
+    let t5: u64 = 5_000_000u64
+    let t10: u64 = 10_000_000u64
+    let t25: u64 = ESC_TIMEOUT_NS
+    let t30: u64 = 30_000_000u64
+    let t35: u64 = 35_000_000u64
+    let t100: u64 = 100_000_000u64
+    let t200: u64 = 200_000_000u64
+    let t250: u64 = REPLY_TIMEOUT_NS
+    let t275: u64 = ESC_TIMEOUT_NS + REPLY_TIMEOUT_NS
+    let t280: u64 = 280_000_000u64
+    let t285: u64 = t10 + ESC_TIMEOUT_NS + REPLY_TIMEOUT_NS
+    let t300: u64 = 300_000_000u64
+    let t350: u64 = t100 + REPLY_TIMEOUT_NS
+    let rep: [u8] = b"\x1b[=48;30;100;0;0t"
+    let want_resize: Event = Event.Resize { cols: 100u32, rows: 30u32, width: 0u32, height: 0u32, inband: false }
+    let esc_key: Event = ti_key(KEY_ESCAPE, 0u8)
+
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+
+        // 1. Un-ticked decoder: `ESC]1` at 0 ms -> promoted at 30 ms -> `ESC[200~` at 100 ms:
+        //    Host, InputStream, and Screen all stay in OSC anchored at `25 + 250 = 275 ms` (NOT
+        //    350 ms). Extra payload at 200 ms does not slide past 275 ms. Resize stays deferred
+        //    until 275 ms and emits at 275 ms; decoding resize + `'a'` yields both cleanly.
+        let s1: InputStream = input_stream()
+        let b1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let u1: Screen = r7_screen()
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        b1.push_bytes(b"\x1b]1")
+        let _ = r7_decode(mut s1, b1, 0u64)
+        u1.keys_from_start()
+        let _ = u1.read_event_at(b"\x1b]1", 0u64)
+        h.pending_resize = true
+        let prom_30: bool = host_continue_after_timeout_at(mut h, 0u64, true, t30)
+            && r7_host_is_osc(h)
+            && host_frame_deadline(h) == t275
+            && h.frame_stream.cursor.saved_len == 0u64
+        host_note_input_bytes_at(mut h, b"\x1b[200~", t100, false)
+        b1.push_bytes(b"\x1b[200~")
+        let s1_100: bool = r7_decode(mut s1, b1, t100) is Event.None
+            && s1.cursor.mode is InputMode.String
+            && s1.wait_deadline(0u64) == t275
+        u1.keys_from_start()
+        let u1_100: bool = u1.read_event_at(b"\x1b[200~", t100) is Event.None
+            && u1.keys.mode is InputMode.String
+            && u1.wait_deadline(0u64) == t275
+        let h1_100: bool = r7_host_is_osc(h)
+            && !host_in_paste(h)
+            && host_frame_deadline(h) == t275
+            && host_defer_cap_ns(h) == t275
+            && host_effective_deadline(h, 0u64) == t275
+        host_note_input_bytes_at(mut h, b"x", t200, false)
+        b1.push_bytes(b"x")
+        let _ = r7_decode(mut s1, b1, t200)
+        u1.keys_from_start()
+        let _ = u1.read_event_at(b"x", t200)
+        let h1_no_slide: bool = r7_host_is_osc(h)
+            && host_frame_deadline(h) == t275
+            && s1.wait_deadline(0u64) == t275
+            && u1.wait_deadline(0u64) == t275
+        let h1_hold_before: bool = !host_continue_after_timeout_at(mut h, 0u64, true, t275 - 1u64)
+            && host_defer_report(h)
+        let h1_emit_275: bool = host_continue_after_timeout_at(mut h, 0u64, true, t275)
+            && r7_host_is_idle(h)
+            && !host_defer_report(h)
+        h.pending_resize = false
+        b1.push_bytes(rep)
+        let s1_res: bool = r7_decode_report(mut s1, b1, t275) == want_resize
+            && s1.cursor.mode is InputMode.Key
+            && s1.deadline == 0u64
+            && s1.cursor.saved_len == 0u64
+        b1.push_bytes(b"a")
+        let s1_key: bool = r7_decode(mut s1, b1, t275) == ti_typed('a', 0u8) && s1.deadline == 0u64
+        r7_keys_report(mut u1, mut h)
+        let u1_res: bool = u1.read_event_at(rep, t275) == want_resize
+            && u1.keys.mode is InputMode.Key
+            && u1.esc_due == 0u64
+            && u1.keys.saved_len == 0u64
+            && u1.cols == 100u16
+            && u1.rows == 30u16
+        u1.keys_from_start()
+        let u1_key: bool = u1.read_event_at(b"a", t275) == ti_typed('a', 0u8) && u1.esc_due == 0u64
+
+        // Un-ticked Host matches un-ticked decoder at both 100 ms (stays OSC until 275 ms) and
+        // 300 ms (past 275 ms: expires orphaned `ESC]1` and enters paste on `ESC[200~`).
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        host_note_input_bytes_at(mut h, b"\x1b[200~", t100, false)
+        let h_untick_100: bool = r7_host_is_osc(h) && !host_in_paste(h) && host_frame_deadline(h) == t275
+        r7_reset_host_frame(mut h)
+
+        let s1l: InputStream = input_stream()
+        let b1l: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let u1l: Screen = r7_screen()
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        b1l.push_bytes(b"\x1b]1")
+        let _ = r7_decode(mut s1l, b1l, 0u64)
+        u1l.keys_from_start()
+        let _ = u1l.read_event_at(b"\x1b]1", 0u64)
+        host_note_input_bytes_at(mut h, b"\x1b[200~", t300, false)
+        b1l.push_bytes(b"\x1b[200~")
+        let _ = r7_decode(mut s1l, b1l, t300)
+        u1l.keys_from_start()
+        let _ = u1l.read_event_at(b"\x1b[200~", t300)
+        let untick_300_paste: bool = host_in_paste(h)
+            && host_frame_deadline(h) == t300 + PASTE_TIMEOUT_NS
+            && s1l.cursor.mode is InputMode.Paste
+            && s1l.wait_deadline(0u64) == t300 + PASTE_TIMEOUT_NS
+            && u1l.keys.mode is InputMode.Paste
+            && u1l.wait_deadline(0u64) == t300 + PASTE_TIMEOUT_NS
+        r7_reset_host_frame(mut h)
+
+        // 2. Same alignment when `ESC P 1` promotes to `St` at exact `ESC_TIMEOUT_NS` (25 ms).
+        let s2: InputStream = input_stream()
+        let b2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        host_note_input_bytes_at(mut h, b"\x1bP1", 0u64, false)
+        b2.push_bytes(b"\x1bP1")
+        let _ = r7_decode(mut s2, b2, 0u64)
+        h.pending_resize = true
+        let prom_st: bool = host_continue_after_timeout_at(mut h, 0u64, true, t25)
+            && r7_host_is_st(h)
+            && host_frame_deadline(h) == t275
+            && h.frame_stream.cursor.saved_len == 0u64
+        host_note_input_bytes_at(mut h, b"\x1b[200~", t100, false)
+        b2.push_bytes(b"\x1b[200~")
+        let s2_100: bool = r7_decode(mut s2, b2, t100) is Event.None && s2.wait_deadline(0u64) == t275
+        let h2_100: bool = r7_host_is_st(h) && !host_in_paste(h) && host_frame_deadline(h) == t275
+        let h2_emit_275: bool = host_continue_after_timeout_at(mut h, 0u64, true, t275) && !host_defer_report(h)
+        h.pending_resize = false
+        b2.push_bytes(rep)
+        let s2_res: bool = r7_decode_report(mut s2, b2, t275) == want_resize && s2.cursor.mode is InputMode.Key
+
+        // 3. Directly committed live `OSC 11` keeps its absolute deadline on `ESC[200~` (no paste,
+        //    no extension past `REPLY_TIMEOUT_NS`).
+        let s3: InputStream = input_stream()
+        let b3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        host_note_input_bytes_at(mut h, b"\x1b]11;rgb:aa/", 0u64, false)
+        b3.push_bytes(b"\x1b]11;rgb:aa/")
+        let _ = r7_decode(mut s3, b3, 0u64)
+        host_note_input_bytes_at(mut h, b"\x1b[200~", t100, false)
+        b3.push_bytes(b"\x1b[200~")
+        let _ = r7_decode(mut s3, b3, t100)
+        let live_osc_ok: bool = r7_host_is_osc(h)
+            && !host_in_paste(h)
+            && host_frame_deadline(h) == t250
+            && s3.cursor.mode is InputMode.String
+            && s3.wait_deadline(0u64) == t250
+        r7_reset_host_frame(mut h)
+
+        // 4. Multi-byte promoted prefix: `ESC]1` -> promote at 25 ms -> `'0'` at 100 ms on an
+        //    un-ticked decoder promotes at 25 ms so both Host and decoder stay on 275 ms (NOT 375),
+        //    and `ESC[200~` at 280 ms enters paste on both.
+        let s4: InputStream = input_stream()
+        let b4: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        b4.push_bytes(b"\x1b]1")
+        let _ = r7_decode(mut s4, b4, 0u64)
+        h.pending_resize = true
+        let _ = host_continue_after_timeout_at(mut h, 0u64, true, t25)
+        host_note_input_bytes_at(mut h, b"0", t100, false)
+        b4.push_bytes(b"0")
+        let _ = r7_decode(mut s4, b4, t100)
+        let h4_wait: bool = r7_host_is_osc(h)
+            && host_frame_deadline(h) == t275
+            && s4.cursor.mode is InputMode.String
+            && s4.wait_deadline(0u64) == t275
+            && !host_continue_after_timeout_at(mut h, 0u64, true, t275 - 1u64)
+        let h4_emit: bool = host_continue_after_timeout_at(mut h, 0u64, true, t275) && !host_defer_report(h)
+        h.pending_resize = false
+        host_note_input_bytes_at(mut h, b"\x1b[200~", t280, false)
+        b4.push_bytes(b"\x1b[200~")
+        let _ = r7_decode(mut s4, b4, t280)
+        let s4_paste: bool = host_in_paste(h) && s4.cursor.mode is InputMode.Paste
+        r7_reset_host_frame(mut h)
+
+        // 5. Expired `InputMode.String` with a saved leading key prefix flushes the saved key
+        //    before the arriving host report on both InputStream and Screen.
+        let s5: InputStream = input_stream()
+        let b5: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let u5: Screen = r7_screen()
+        b5.push_bytes(b"\x1b\x1b]1")
+        let _ = r7_decode(mut s5, b5, 0u64)
+        b5.push_bytes(b"\x1b[200~")
+        let s5_armed: bool = r7_decode(mut s5, b5, t100) is Event.None
+            && s5.cursor.mode is InputMode.String
+            && s5.cursor.saved_len == 1u64
+            && s5.wait_deadline(0u64) == t275
+        b5.push_bytes(rep)
+        let s5_esc: bool = r7_decode_report(mut s5, b5, t275) == esc_key && s5.cursor.saved_len == 0u64
+        let s5_res: bool = r7_decode_report(mut s5, b5, t275) == want_resize && s5.deadline == 0u64
+        u5.keys_from_start()
+        let _ = u5.read_event_at(b"\x1b\x1b]1", 0u64)
+        u5.keys_from_start()
+        let u5_armed: bool = u5.read_event_at(b"\x1b[200~", t100) is Event.None
+            && u5.keys.mode is InputMode.String
+            && u5.keys.saved_len == 1u64
+            && u5.wait_deadline(0u64) == t275
+        r7_keys_report(mut u5, mut h)
+        let u5_esc: bool = u5.read_event_at(rep, t275) == esc_key && u5.keys.saved_len == 0u64
+        let u5_res: bool = u5.read_event_at(b"", t275) == want_resize && u5.esc_due == 0u64
+
+        // 6. Ticked decoder: `ESC]1` at 0 ms -> tick at 25 ms (due 275 ms) -> byte `'x'` at 100 ms
+        //    -> `ESC[200~` at 280 ms: BOTH Host and decoder enter paste (neither stuck until 350).
+        let s6: InputStream = input_stream()
+        let b6: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let u6: Screen = r7_screen()
+        host_note_input_bytes_at(mut h, b"\x1b]1", 0u64, false)
+        b6.push_bytes(b"\x1b]1")
+        let _ = r7_decode(mut s6, b6, 0u64)
+        u6.keys_from_start()
+        let _ = u6.read_event_at(b"\x1b]1", 0u64)
+        host_expire_framing_at(mut h, t25)
+        let _ = r7_decode(mut s6, b6, t25)
+        let _ = u6.read_event_at(b"", t25)
+        let t6_at_25: bool = r7_host_is_osc(h)
+            && host_frame_deadline(h) == t275
+            && s6.cursor.mode is InputMode.String
+            && s6.wait_deadline(0u64) == t275
+            && u6.keys.mode is InputMode.String
+            && u6.wait_deadline(0u64) == t275
+        host_note_input_bytes_at(mut h, b"x", t100, false)
+        b6.push_bytes(b"x")
+        let _ = r7_decode(mut s6, b6, t100)
+        u6.keys_from_start()
+        let _ = u6.read_event_at(b"x", t100)
+        let t6_at_100: bool = host_frame_deadline(h) == t275
+            && s6.wait_deadline(0u64) == t275
+            && u6.wait_deadline(0u64) == t275
+        host_note_input_bytes_at(mut h, b"\x1b[200~", t280, false)
+        b6.push_bytes(b"\x1b[200~")
+        let _ = r7_decode(mut s6, b6, t280)
+        u6.keys_from_start()
+        let _ = u6.read_event_at(b"\x1b[200~", t280)
+        let t6_paste: bool = host_in_paste(h)
+            && s6.cursor.mode is InputMode.Paste
+            && u6.keys.mode is InputMode.Paste
+        r7_reset_host_frame(mut h)
+
+        // 7. Clock skew (10 ms): Host expires `ESC]1` at 275 ms while decoder stamped at 10 ms
+        //    (due 285 ms), both ticked and un-ticked; coalesced `rep + 'a'` at 275 ms emits
+        //    `Event.Resize` and `'a'` (not swallowed) on both InputStream and Screen.
+        let s7t: InputStream = input_stream()
+        let b7t: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let u7t: Screen = r7_screen()
+        b7t.push_bytes(b"\x1b]1")
+        let _ = r7_decode(mut s7t, b7t, t10)
+        let _ = r7_decode(mut s7t, b7t, t35)
+        u7t.keys_from_start()
+        let _ = u7t.read_event_at(b"\x1b]1", t10)
+        let _ = u7t.read_event_at(b"", t35)
+        let s7t_due: bool = s7t.wait_deadline(0u64) == t285 && u7t.wait_deadline(0u64) == t285
+        let rep_a: [u8] = b"\x1b[=48;30;100;0;0ta"
+        b7t.push_bytes(rep_a)
+        let s7t_ok: bool = r7_decode_report(mut s7t, b7t, t275) == want_resize
+            && r7_decode(mut s7t, b7t, t275) == ti_typed('a', 0u8)
+            && s7t.cursor.mode is InputMode.Key
+            && s7t.deadline == 0u64
+        r7_keys_report(mut u7t, mut h)
+        let u7t_ok: bool = u7t.read_event_at(rep_a, t275) == want_resize
+            && u7t.read_event_at(b"", t275) == ti_typed('a', 0u8)
+            && u7t.keys.mode is InputMode.Key
+            && u7t.esc_due == 0u64
+
+        let s7u: InputStream = input_stream()
+        let b7u: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let u7u: Screen = r7_screen()
+        b7u.push_bytes(b"\x1b]1")
+        let _ = r7_decode(mut s7u, b7u, t10)
+        u7u.keys_from_start()
+        let _ = u7u.read_event_at(b"\x1b]1", t10)
+        b7u.push_bytes(rep_a)
+        let s7u_ok: bool = r7_decode_report(mut s7u, b7u, t275) == want_resize
+            && r7_decode(mut s7u, b7u, t275) == ti_typed('a', 0u8)
+            && s7u.cursor.mode is InputMode.Key
+            && s7u.deadline == 0u64
+        r7_keys_report(mut u7u, mut h)
+        let u7u_ok: bool = u7u.read_event_at(rep_a, t275) == want_resize
+            && u7u.read_event_at(b"", t275) == ti_typed('a', 0u8)
+            && u7u.keys.mode is InputMode.Key
+            && u7u.esc_due == 0u64
+
+        // Direct OSC 11, saved key prefix, and `ESC[20` under 10 ms skew all flush cleanly;
+        // split UTF-8 (not deferred by Host) still survives an intervening report before 25 ms;
+        // non-promotable `ESC` + `]x` at 100 ms stays on 350 ms on both Host and decoder.
+        let s7d: InputStream = input_stream()
+        let b7d: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        b7d.push_bytes(b"\x1b]11;rgb:aa/")
+        let _ = r7_decode(mut s7d, b7d, t10)
+        b7d.push_bytes(rep_a)
+        let s7d_ok: bool = r7_decode_report(mut s7d, b7d, t250) == want_resize
+            && r7_decode(mut s7d, b7d, t250) == ti_typed('a', 0u8)
+
+        let s7k: InputStream = input_stream()
+        let b7k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        b7k.push_bytes(b"\x1b\x1b]1")
+        let _ = r7_decode(mut s7k, b7k, t10)
+        let _ = r7_decode(mut s7k, b7k, t35)
+        b7k.push_bytes(rep)
+        let s7k_ok: bool = r7_decode_report(mut s7k, b7k, t275) == esc_key
+            && s7k.cursor.saved_len == 0u64
+            && r7_decode_report(mut s7k, b7k, t275) == want_resize
+
+        let s7p: InputStream = input_stream()
+        let b7p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        b7p.push_bytes(b"\x1b[20")
+        let _ = r7_decode(mut s7p, b7p, t10)
+        b7p.push_bytes(rep)
+        let s7p_u: bool = r7_decode_report(mut s7p, b7p, t25) is Event.Unknown && s7p.cursor.saved_len == 0u64
+        let s7p_r: bool = r7_decode_report(mut s7p, b7p, t25) == want_resize
+        b7p.push_bytes(b"0~")
+        let s7p_ok: bool = s7p_u && s7p_r
+            && r7_decode(mut s7p, b7p, t25) == ti_typed('0', 0u8)
+            && r7_decode(mut s7p, b7p, t25) == ti_typed('~', 0u8)
+
+        let s7utf: InputStream = input_stream()
+        let b7utf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        b7utf.push_byte(0xc3u8)
+        let _ = r7_decode(mut s7utf, b7utf, 0u64)
+        b7utf.push_bytes(rep)
+        b7utf.push_byte(0xa9u8)
+        let s7utf_ok: bool = r7_decode_report(mut s7utf, b7utf, t5) == want_resize
+            && r7_decode(mut s7utf, b7utf, t5) == ti_typed(0xe9u32, 0u8)
+
+        let s7esc: InputStream = input_stream()
+        let b7esc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        host_note_input_bytes_at(mut h, b"\x1b", 0u64, false)
+        b7esc.push_bytes(b"\x1b")
+        let _ = r7_decode(mut s7esc, b7esc, 0u64)
+        host_note_input_bytes_at(mut h, b"]x", t100, false)
+        b7esc.push_bytes(b"]x")
+        let _ = r7_decode(mut s7esc, b7esc, t100)
+        let non_prom_ok: bool = r7_host_is_osc(h)
+            && host_frame_deadline(h) == t350
+            && s7esc.cursor.mode is InputMode.String
+            && s7esc.wait_deadline(0u64) == t350
+        r7_reset_host_frame(mut h)
+
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+
+        assert prom_30
+        assert s1_100
+        assert u1_100
+        assert h1_100
+        assert h1_no_slide
+        assert h1_hold_before
+        assert h1_emit_275
+        assert s1_res
+        assert s1_key
+        assert u1_res
+        assert u1_key
+        assert h_untick_100
+        assert untick_300_paste
+        assert prom_st
+        assert s2_100
+        assert h2_100
+        assert h2_emit_275
+        assert s2_res
+        assert live_osc_ok
+        assert h4_wait
+        assert h4_emit
+        assert s4_paste
+        assert s5_armed
+        assert s5_esc
+        assert s5_res
+        assert u5_armed
+        assert u5_esc
+        assert u5_res
+        assert t6_at_25
+        assert t6_at_100
+        assert t6_paste
+        assert s7t_due
+        assert s7t_ok
+        assert u7t_ok
+        assert s7u_ok
+        assert u7u_ok
+        assert s7d_ok
+        assert s7k_ok
+        assert s7p_ok
+        assert s7utf_ok
+        assert non_prom_ok
+    }
+}
+
+priv fn r7_win_wait_at_20(eff: u64, cap: u64, t20: u64, t25: u64) -> bool {
+    let st: WinConsoleState = win_console_empty()
+    let pr: bool = true
+    let rep_flag: bool = false
+    let big: [u8; 64] = [0u8; 64]
+    let w_ms: Vec<u32> = Vec.new()
+    let rc: i64 = win_host_read_loop(
+        mut st, mut pr, mut rep_flag, true, t20, eff, cap, mut big,
+        |ms: u32| -> (u32, u64) { w_ms.push(ms); (WIN_WAIT_TIMEOUT, t25) },
+        || -> i64 { 0i64 },
+        |mut _batch: WinInputBatch, _want: u32| -> i64 { 0i64 },
+        || -> Winsize { winsize_cells(100u16, 30u16) },
+    )
+    rc == 0i64 && !rep_flag && pr && w_ms.len() == 1u64 && w_ms[0u64] == 5u32
+}
+
+test "r7 Windows expired drain keeps reading past 32 non-text records and Host caps read(0) at 25 ms" {
+    assert win_should_continue_zero_byte_batch(34u64, 32u64, 0u32)
+    assert win_should_continue_zero_byte_batch(32u64, 32u64, 0u32)
+    assert win_should_continue_zero_byte_batch(10u64, 4u64, 0u32)
+    assert !win_should_continue_zero_byte_batch(1u64, 1u64, 0u32)
+    assert !win_should_continue_zero_byte_batch(34u64, 0u64, 0u32)
+    assert !win_should_continue_zero_byte_batch(34u64, 32u64, WIN_EXPIRED_DRAIN_CAP)
+
+    let t20: u64 = 20_000_000u64
+    let t25: u64 = ESC_TIMEOUT_NS
+    let t46: u64 = 46_000_000u64
+    let focus_rec: std.sys.WinInputRecord = std.sys.WinInputRecord {
+        event_type: std.sys.WIN_FOCUS_EVENT, pad: 0u16, d0: 1u32, d1: 0u32, d2: 0u32, d3: 0u32,
+    }
+    let big: [u8; 64] = [0u8; 64]
+
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+
+        // 1. At 46 ms, 32 non-text records followed by `0~` (34 queued) past an expired 25 ms CSI
+        //    deadline drains both batches with 0 ms waits and enters paste without emitting resize.
+        host_note_input_bytes_at(mut h, b"\x1b[20", 0u64, false)
+        h.pending_resize = true
+        let st1: WinConsoleState = win_console_empty()
+        let pr1: bool = h.pending_resize
+        let rep1: bool = false
+        let w1_ms: Vec<u32> = Vec.new()
+        let p1_step: u32 = 0u32
+        let r1_step: u32 = 0u32
+        let rc1: i64 = win_host_read_loop(
+            mut st1, mut pr1, mut rep1, host_defer_report(h), t46, host_effective_deadline(h, 0u64), host_defer_cap_ns(h), mut big,
+            |ms: u32| -> (u32, u64) { w1_ms.push(ms); (WIN_WAIT_OBJECT_0, t46) },
+            || -> i64 { p1_step = p1_step + 1u32; if p1_step == 1u32 { 34i64 } else { 2i64 } },
+            |mut batch: WinInputBatch, _want: u32| -> i64 {
+                r1_step = r1_step + 1u32
+                if r1_step == 1u32 {
+                    for i in 0u64..32u64 { batch.items[i] = focus_rec; }
+                    32i64
+                } else {
+                    batch.items[0] = win_key_record(1u32, 1u16, 48u16)
+                    batch.items[1] = win_key_record(1u32, 1u16, 126u16)
+                    2i64
+                }
+            },
+            || -> Winsize { winsize_cells(100u16, 30u16) },
+        )
+        let drained_ok: bool = rc1 == 2i64
+            && !rep1
+            && pr1
+            && std.bytes.eq(big[0u64..2u64], b"0~")
+            && w1_ms.len() == 2u64
+            && w1_ms[0u64] == 0u32
+            && w1_ms[1u64] == 0u32
+            && p1_step == 2u32
+            && r1_step == 2u32
+        host_note_input_bytes_at(mut h, b"0~", t46, false)
+        let entered_paste: bool = host_in_paste(h) && host_defer_report(h) && h.pending_resize
+        r7_reset_host_frame(mut h)
+
+        // 2. Exactly 32 non-text records with nothing queued after probes once more at 0 ms and
+        //    returns 0 cleanly once the console reports timeout.
+        host_note_input_bytes_at(mut h, b"\x1b[20", 0u64, false)
+        let st2: WinConsoleState = win_console_empty()
+        let pr2: bool = true
+        let rep2: bool = false
+        let w2_ms: Vec<u32> = Vec.new()
+        let rc2: i64 = win_host_read_loop(
+            mut st2, mut pr2, mut rep2, host_defer_report(h), t46, host_effective_deadline(h, 0u64), host_defer_cap_ns(h), mut big,
+            |ms: u32| -> (u32, u64) {
+                w2_ms.push(ms)
+                if w2_ms.len() == 1u64 { (WIN_WAIT_OBJECT_0, t46) } else { (WIN_WAIT_TIMEOUT, t46) }
+            },
+            || -> i64 { 32i64 },
+            |mut batch: WinInputBatch, _want: u32| -> i64 {
+                for i in 0u64..32u64 { batch.items[i] = focus_rec; }
+                32i64
+            },
+            || -> Winsize { winsize_cells(100u16, 30u16) },
+        )
+        let empty_tail_ok: bool = rc2 == 0i64
+            && !rep2
+            && pr2
+            && w2_ms.len() == 2u64
+            && w2_ms[0u64] == 0u32
+            && w2_ms[1u64] == 0u32
+        r7_reset_host_frame(mut h)
+        h.pending_resize = false
+
+        // 3. `ESC`, CSI (`ESC[20`), and SS3 (`ESC O 1`) at 0 ms with pending resizes at 20 ms pass
+        //    5 ms remaining (exact `ESC_TIMEOUT_NS` = 25 ms, NOT 10 ms / 30 ms) to both the POSIX
+        //    nanosecond wait helper (`host_wait_timeout_ns`) and the Windows wait loop
+        //    (`win_wait_timeout_ms` / `win_host_read_loop`), and unblock on timeout at 25 ms.
+        assert host_wait_timeout_ns(t20, 0u64) == -1i64
+        assert host_wait_timeout_ns(t25, t25) == 0i64
+
+        host_note_input_bytes_at(mut h, b"\x1b", 0u64, false)
+        host_expire_framing_at(mut h, t20)
+        h.pending_resize = true
+        let esc_cap: u64 = host_defer_cap_ns(h)
+        let esc_eff: u64 = host_effective_deadline(h, 0u64)
+        let esc_wait_ok: bool = esc_cap == t25
+            && esc_eff == t25
+            && host_effective_deadline(h, t20) == t20
+            && host_wait_timeout_ns(t20, esc_eff) == 5_000_000i64
+            && host_wait_timeout_ns(t20, host_effective_deadline(h, t20)) == 0i64
+            && win_wait_timeout_ms(t20, esc_eff) == 5u32
+            && r7_win_wait_at_20(esc_eff, esc_cap, t20, t25)
+            && host_continue_after_timeout_at(mut h, 0u64, true, t25)
+            && !host_defer_report(h)
+
+        host_note_input_bytes_at(mut h, b"\x1b[20", 0u64, false)
+        host_expire_framing_at(mut h, t20)
+        h.pending_resize = true
+        let csi_cap: u64 = host_defer_cap_ns(h)
+        let csi_eff: u64 = host_effective_deadline(h, 0u64)
+        let csi_wait_ok: bool = csi_cap == t25
+            && csi_eff == t25
+            && host_wait_timeout_ns(t20, csi_eff) == 5_000_000i64
+            && win_wait_timeout_ms(t20, csi_eff) == 5u32
+            && r7_win_wait_at_20(csi_eff, csi_cap, t20, t25)
+            && host_continue_after_timeout_at(mut h, 0u64, true, t25)
+            && !host_defer_report(h)
+
+        host_note_input_bytes_at(mut h, b"\x1bO1", 0u64, false)
+        host_expire_framing_at(mut h, t20)
+        h.pending_resize = true
+        let ss3_cap: u64 = host_defer_cap_ns(h)
+        let ss3_eff: u64 = host_effective_deadline(h, 0u64)
+        let ss3_wait_ok: bool = ss3_cap == t25
+            && ss3_eff == t25
+            && host_wait_timeout_ns(t20, ss3_eff) == 5_000_000i64
+            && win_wait_timeout_ms(t20, ss3_eff) == 5u32
+            && r7_win_wait_at_20(ss3_eff, ss3_cap, t20, t25)
+            && host_continue_after_timeout_at(mut h, 0u64, true, t25)
+            && !host_defer_report(h)
+        h.pending_resize = false
+
+        // Mid-wait Windows resize arriving at 20 ms while `ESC` is open clamps the remaining wait
+        // to exact 5 ms (NOT 10 ms).
+        let st_mid: WinConsoleState = win_console_empty()
+        let pr_mid: bool = false
+        let rep_mid: bool = false
+        let w_mid: Vec<u32> = Vec.new()
+        let rc_mid: i64 = win_host_read_loop(
+            mut st_mid, mut pr_mid, mut rep_mid, true, 0u64, 0u64, t25, mut big,
+            |ms: u32| -> (u32, u64) {
+                w_mid.push(ms)
+                if w_mid.len() == 1u64 { (WIN_WAIT_OBJECT_0, t20) } else { (WIN_WAIT_TIMEOUT, t25) }
+            },
+            || -> i64 { 1i64 },
+            |mut batch: WinInputBatch, _want: u32| -> i64 {
+                batch.items[0] = win_resize_record(100i16, 30i16)
+                1i64
+            },
+            || -> Winsize { winsize_cells(100u16, 30u16) },
+        )
+        let win_mid_ok: bool = rc_mid == 0i64
+            && pr_mid
+            && !rep_mid
+            && w_mid.len() == 2u64
+            && w_mid[0u64] == WIN_INFINITE_WAIT
+            && w_mid[1u64] == 5u32
+
+        // 4. On POSIX, real-pipe `Host.read_from(fd, 0)` with lone `ESC` and pending resize
+        //    emits the synthetic resize report once `ESC_TIMEOUT_NS` elapses (both when called
+        //    20 ms into the window with 5 ms remaining and immediately after reading `ESC`).
+        let p_made: bool = true
+        let p_20ms_ok: bool = true
+        let p_full_ok: bool = true
+        if std.os.target_os() < 2u8 {
+            let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            p_made = try { let _ = std.sys.ProcSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false }
+            if p_made {
+                let hp: Host = host_from_fds(fds.read, -1i32)
+
+                let now0: u64 = hp.now()
+                let base0: u64 = if now0 > t20 { now0 - t20 } else { 0u64 }
+                host_note_input_bytes_at(mut hp, b"\x1b", base0, false)
+                let due0: u64 = host_frame_deadline(hp)
+                hp.pending_resize = true
+                let rc_p0: i64 = hp.read_from(fds.read, 0u64, mut big)
+                let after0: u64 = hp.now()
+                p_20ms_ok = due0 == base0 + t25
+                    && rc_p0 >= 6i64
+                    && std.bytes.eq(big[0u64..6u64], b"\x1b[=48;")
+                    && !hp.pending_resize
+                    && !host_defer_report(hp)
+                    && after0 >= due0
+
+                let t_start: u64 = hp.now()
+                let w_esc: bool = try { std.os.Libc.write(fds.write, b"\x1b")? == 1i64 } catch { std.os.Errno { .. } => false }
+                let n_esc: i64 = hp.read_from(fds.read, t_start + 1_000_000_000u64, mut big)
+                let due1: u64 = host_frame_deadline(hp)
+                hp.pending_resize = true
+                let rc_p1: i64 = hp.read_from(fds.read, 0u64, mut big)
+                let after1: u64 = hp.now()
+                p_full_ok = w_esc
+                    && n_esc == 1i64
+                    && due1 >= t_start + t25
+                    && rc_p1 >= 6i64
+                    && std.bytes.eq(big[0u64..6u64], b"\x1b[=48;")
+                    && !hp.pending_resize
+                    && !host_defer_report(hp)
+                    && after1 >= due1
+
+                host_disarm(mut hp)
+                let _ = Host.close(move hp)
+            }
+            r7_close_fd(fds.read)
+            r7_close_fd(fds.write)
+        }
+
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+
+        assert drained_ok
+        assert entered_paste
+        assert empty_tail_ok
+        assert esc_wait_ok
+        assert csi_wait_ok
+        assert ss3_wait_ok
+        assert win_mid_ok
+        assert p_made
+        assert p_20ms_ok
+        assert p_full_ok
+    }
+}
+
+test "r7 raw CSI =48 payload stays untrusted while Host synthetic reports flush across skew" {
+    let t5: u64 = 5_000_000u64
+    let t6: u64 = 6_000_000u64
+    let t10: u64 = 10_000_000u64
+    let t35: u64 = 35_000_000u64
+    let t275: u64 = ESC_TIMEOUT_NS + REPLY_TIMEOUT_NS
+    let t285: u64 = t10 + ESC_TIMEOUT_NS + REPLY_TIMEOUT_NS
+    let osc: [u8] = b"\x1b]0;title"
+    let rep: [u8] = b"\x1b[=48;30;100;0;0t"
+    let rep_res: [u8] = b"\x1b[=49;30;100;0;0t"
+    let paste: [u8] = b"\x1b[200~"
+    let joined: [u8] = b"\x1b]0;title\x1b[=48;30;100;0;0t\x1b[200~"
+
+    let one_ok: bool = false
+    let raw_ok: bool = false
+    let raw_res_ok: bool = false
+    let pre_drain_ok: bool = false
+    let inactive_reset_ok: bool = false
+    let pipe_made: bool = true
+    let pipe_raw_flag_ok: bool = true
+    let pipe_raw_ok: bool = true
+    let pipe_synth_flag_ok: bool = true
+    let pipe_synth_unticked_ok: bool = true
+    let pipe_synth_ticked_ok: bool = true
+    let pipe_synth_stream_ok: bool = true
+    let pipe_no_leak_ok: bool = true
+    let pipe_timeout_reset_ok: bool = true
+    let pipe_short_reset_ok: bool = true
+
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        // 1. Single-chunk baseline: OSC containing raw `CSI =48;...t` and `ESC[200~` stays in OSC.
+        let h_one: Host = host_from_fds(-1i32, -1i32)
+        let s_one: InputStream = input_stream()
+        let b_one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let u_one: Screen = r7_screen()
+        host_note_input_bytes_at(mut h_one, joined, 0u64, false)
+        b_one.push_bytes(joined)
+        let so_ev: bool = r7_decode(mut s_one, b_one, 0u64) is Event.None
+        u_one.keys_from_start()
+        let uo_ev: bool = u_one.read_event_at(joined, 0u64) is Event.None
+        one_ok = so_ev && uo_ev
+            && !host_in_paste(h_one)
+            && r7_host_is_osc(h_one)
+            && s_one.cursor.mode is InputMode.String
+            && u_one.keys.mode is InputMode.String
+            && !(u_one.keys.mode is InputMode.Paste)
+        host_disarm(mut h_one)
+        let _ = Host.close(move h_one)
+
+        // 2. Split raw chunks at 0 ms / 5 ms / 6 ms stay in OSC identically to single-chunk input.
+        let h_raw: Host = host_from_fds(-1i32, -1i32)
+        let s_raw: InputStream = input_stream()
+        let b_raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let u_raw: Screen = r7_screen()
+        host_note_input_bytes_at(mut h_raw, osc, 0u64, false)
+        b_raw.push_bytes(osc)
+        let sr1: bool = r7_decode(mut s_raw, b_raw, 0u64) is Event.None
+        u_raw.keys_from_start()
+        let ur1: bool = u_raw.read_event_at(osc, 0u64) is Event.None
+        host_note_input_bytes_at(mut h_raw, rep, t5, false)
+        b_raw.push_bytes(rep)
+        let sr2: bool = r7_decode(mut s_raw, b_raw, t5) is Event.None
+        u_raw.keys_from_start()
+        let ur2: bool = u_raw.read_event_at(rep, t5) is Event.None
+        host_note_input_bytes_at(mut h_raw, paste, t6, false)
+        b_raw.push_bytes(paste)
+        let sr3: bool = r7_decode(mut s_raw, b_raw, t6) is Event.None
+        u_raw.keys_from_start()
+        let ur3: bool = u_raw.read_event_at(paste, t6) is Event.None
+        raw_ok = sr1 && sr2 && sr3 && ur1 && ur2 && ur3
+            && !host_in_paste(h_raw)
+            && r7_host_is_osc(h_raw)
+            && s_raw.cursor.mode is InputMode.String
+            && u_raw.keys.mode is InputMode.String
+            && !(u_raw.keys.mode is InputMode.Paste)
+            && !u_raw.pending_report
+
+        // Raw `CSI =49;...t` inside OSC also remains untrusted.
+        let s_res: InputStream = input_stream()
+        let b_res: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let u_res: Screen = r7_screen()
+        b_res.push_bytes(osc)
+        let rr1: bool = r7_decode(mut s_res, b_res, 0u64) is Event.None
+        u_res.keys_from_start()
+        let urr1: bool = u_res.read_event_at(osc, 0u64) is Event.None
+        b_res.push_bytes(rep_res)
+        let rr2: bool = r7_decode(mut s_res, b_res, t5) is Event.None
+        u_res.keys_from_start()
+        let urr2: bool = u_res.read_event_at(rep_res, t5) is Event.None
+        b_res.push_bytes(paste)
+        let rr3: bool = r7_decode(mut s_res, b_res, t6) is Event.None
+        u_res.keys_from_start()
+        let urr3: bool = u_res.read_event_at(paste, t6) is Event.None
+        raw_res_ok = rr1 && rr2 && rr3 && urr1 && urr2 && urr3
+            && s_res.cursor.mode is InputMode.String
+            && !s_res.cursor.resumed
+            && u_res.keys.mode is InputMode.String
+            && !u_res.keys.resumed
+
+        // 3. `Screen.pending_report` stays active across a buffered pre-report prefix drain until
+        //    the synthetic report itself is decoded (or the buffer finishes / returns None).
+        let u_pre: Screen = r7_screen()
+        u_pre.keys_from_start()
+        let up1: bool = u_pre.read_event_at(b"ab\x1b", 0u64) == ti_typed('a', 0u8)
+        r7_keys_report(mut u_pre, mut h_raw)
+        let up2: bool = u_pre.read_event_at(rep, t35) == ti_typed('b', 0u8) && u_pre.pending_report
+        let up3: bool = u_pre.read_event_at(b"", t35) == ti_key(KEY_ESCAPE, 0u8) && u_pre.pending_report
+        let up4: bool = u_pre.read_event_at(b"", t35) is Event.Resize && !u_pre.pending_report
+        u_pre.keys_from_start()
+        let up5: bool = u_pre.read_event_at(b"\x1b]0;x", t35 + 1u64) is Event.None
+        u_pre.keys_from_start()
+        let up6: bool = u_pre.read_event_at(rep, t35 + 2u64) is Event.None && u_pre.keys.mode is InputMode.String && !u_pre.pending_report
+        r7_keys_report(mut u_pre, mut h_raw)
+        let up7: bool = u_pre.read_event_at(b"", t35 + 3u64) is Event.None && !u_pre.pending_report
+        pre_drain_ok = up1 && up2 && up3 && up4 && up5 && up6 && up7
+
+        // Inactive `Host.read_from` clears `last_read_was_report`.
+        let buf_in: [u8; 64] = [0u8; 64]
+        h_raw.active = false
+        h_raw.last_read_synthetic = true
+        let n_in: i64 = h_raw.read_from(-1i32, 0u64, mut buf_in)
+        inactive_reset_ok = n_in == -1i64 && !h_raw.last_read_was_report()
+        host_disarm(mut h_raw)
+        let _ = Host.close(move h_raw)
+
+        // 4. POSIX real-pipe checks: raw `CSI =48;...t` via `keys_from_host`, genuine synthetic
+        //    report flushing `ESC]1` under 10 ms skew, and timeout/short-buf resetting the flag.
+        if std.os.target_os() < 2u8 {
+            let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            pipe_made = try { let _ = std.sys.ProcSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false }
+            pipe_raw_flag_ok = false
+            pipe_raw_ok = false
+            pipe_synth_flag_ok = false
+            pipe_synth_unticked_ok = false
+            pipe_synth_ticked_ok = false
+            pipe_synth_stream_ok = false
+            pipe_no_leak_ok = false
+            pipe_timeout_reset_ok = false
+            pipe_short_reset_ok = false
+            if pipe_made {
+                let hp: Host = host_from_fds(fds.read, -1i32)
+                let buf: [u8; 64] = [0u8; 64]
+                let up: Screen = r7_screen()
+
+                let w1: bool = try { std.os.Libc.write(fds.write, osc)? == osc.len.to_i64() } catch { std.os.Errno { .. } => false }
+                let n1: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut buf)
+                let f1: bool = !hp.last_read_was_report()
+                let e1_ok: bool = if w1 && n1 == osc.len.to_i64() {
+                    up.keys_from_host(hp)
+                    up.read_event_at(buf[0u64..n1.to_u64()], 0u64) is Event.None
+                } else {
+                    false
+                }
+
+                let w2: bool = try { std.os.Libc.write(fds.write, rep)? == rep.len.to_i64() } catch { std.os.Errno { .. } => false }
+                let n2: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut buf)
+                let f2: bool = !hp.last_read_was_report()
+                let e2_ok: bool = if w2 && n2 == rep.len.to_i64() {
+                    up.keys_from_host(hp)
+                    up.read_event_at(buf[0u64..n2.to_u64()], t5) is Event.None
+                } else {
+                    false
+                }
+
+                let w3: bool = try { std.os.Libc.write(fds.write, paste)? == paste.len.to_i64() } catch { std.os.Errno { .. } => false }
+                let n3: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut buf)
+                let f3: bool = !hp.last_read_was_report()
+                let e3_ok: bool = if w3 && n3 == paste.len.to_i64() {
+                    up.keys_from_host(hp)
+                    up.read_event_at(buf[0u64..n3.to_u64()], t6) is Event.None
+                } else {
+                    false
+                }
+
+                pipe_raw_flag_ok = f1 && f2 && f3
+                pipe_raw_ok = e1_ok && e2_ok && e3_ok
+                    && !host_in_paste(hp)
+                    && r7_host_is_osc(hp)
+                    && up.keys.mode is InputMode.String
+                    && !(up.keys.mode is InputMode.Paste)
+                    && !up.pending_report
+                r7_reset_host_frame(mut hp)
+
+                // `ESC]1` promotes and expires with pending resize -> synthetic report sets flag.
+                let wo: bool = try { std.os.Libc.write(fds.write, b"\x1b]1")? == 3i64 } catch { std.os.Errno { .. } => false }
+                let no: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut buf)
+                let no_raw: bool = !hp.last_read_was_report()
+                let prom_due: u64 = host_frame_deadline(hp)
+                host_expire_framing_at(mut hp, prom_due)
+                let promoted: bool = r7_host_is_osc(hp)
+                r7_set_host_deadline(mut hp, 1u64)
+                hp.pending_resize = true
+                let n_rep: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut buf)
+                pipe_synth_flag_ok = wo && no == 3i64 && no_raw && promoted
+                    && n_rep >= 6i64
+                    && std.bytes.eq(buf[0u64..6u64], b"\x1b[=48;")
+                    && !hp.pending_resize
+                    && hp.last_read_was_report()
+
+                if n_rep >= 6i64 {
+                    let got: [u8] = buf[0u64..n_rep.to_u64()]
+                    let uu: Screen = r7_screen()
+                    uu.keys_from_start()
+                    let _ = uu.read_event_at(b"\x1b]1", t10)
+                    uu.keys_from_host(hp)
+                    pipe_synth_unticked_ok = uu.read_event_at(got, t275) is Event.Resize
+                        && uu.keys.mode is InputMode.Key
+                        && uu.esc_due == 0u64
+                        && !uu.pending_report
+
+                    let ut: Screen = r7_screen()
+                    ut.keys_from_start()
+                    let _ = ut.read_event_at(b"\x1b]1", t10)
+                    let _ = ut.read_event_at(b"", t35)
+                    let ut_due: bool = ut.wait_deadline(0u64) == t285
+                    ut.keys_from_host(hp)
+                    pipe_synth_ticked_ok = ut_due
+                        && ut.read_event_at(got, t275) is Event.Resize
+                        && ut.keys.mode is InputMode.Key
+                        && ut.esc_due == 0u64
+                        && !ut.pending_report
+
+                    let st: InputStream = input_stream()
+                    let bt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                    bt.push_bytes(b"\x1b]1")
+                    let _ = r7_decode(mut st, bt, t10)
+                    let _ = r7_decode(mut st, bt, t35)
+                    bt.push_bytes(got)
+                    pipe_synth_stream_ok = st.wait_deadline(0u64) == t285
+                        && r7_decode_report(mut st, bt, t275) is Event.Resize
+                        && st.cursor.mode is InputMode.Key
+                        && st.deadline == 0u64
+
+                    uu.keys_from_start()
+                    let nl1: bool = uu.read_event_at(b"\x1b]0;x", t275 + 1u64) is Event.None
+                    uu.keys_from_start()
+                    let nl2: bool = uu.read_event_at(rep, t275 + 2u64) is Event.None
+                        && uu.keys.mode is InputMode.String
+                        && !uu.pending_report
+                    ut.keys_from_start()
+                    let nl3: bool = ut.read_event_at(b"\x1b]0;x", t275 + 1u64) is Event.None
+                    ut.keys_from_start()
+                    let nl4: bool = ut.read_event_at(rep, t275 + 2u64) is Event.None
+                        && ut.keys.mode is InputMode.String
+                        && !ut.pending_report
+                    pipe_no_leak_ok = nl1 && nl2 && nl3 && nl4
+                }
+
+                // Timeout (`0`) resets `last_read_was_report` to `false`.
+                let was_rep: bool = hp.last_read_was_report()
+                let n_to: i64 = hp.read_from(fds.read, hp.now() + 1_000_000u64, mut buf)
+                pipe_timeout_reset_ok = was_rep && n_to == 0i64 && !hp.last_read_was_report()
+
+                // Short buffer (`HOST_READ_SHORT_BUF`) resets `last_read_was_report` to `false`.
+                hp.pending_resize = true
+                let n_rep2: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut buf)
+                let was_rep2: bool = n_rep2 >= 6i64 && hp.last_read_was_report()
+                hp.pending_resize = true
+                let tiny: [u8; 4] = [0u8; 4]
+                let n_short: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut tiny)
+                pipe_short_reset_ok = was_rep2 && n_short == HOST_READ_SHORT_BUF && !hp.last_read_was_report()
+
+                host_disarm(mut hp)
+                let _ = Host.close(move hp)
+            }
+            r7_close_fd(fds.read)
+            r7_close_fd(fds.write)
+        }
+    }
+
+    assert one_ok
+    assert raw_ok
+    assert raw_res_ok
+    assert pre_drain_ok
+    assert inactive_reset_ok
+    assert pipe_made
+    assert pipe_raw_flag_ok
+    assert pipe_raw_ok
+    assert pipe_synth_flag_ok
+    assert pipe_synth_unticked_ok
+    assert pipe_synth_ticked_ok
+    assert pipe_synth_stream_ok
+    assert pipe_no_leak_ok
+    assert pipe_timeout_reset_ok
+    assert pipe_short_reset_ok
+}
+
+test "r7 queued Kitty text scalar preserves observed boundary and pending_report across skew" {
+    let t10: u64 = 10_000_000u64
+    let t250: u64 = REPLY_TIMEOUT_NS
+    let payload: [u8] = b"\x1b[101;3:2;101:769u\x1b]0;title"
+    let rep: [u8] = b"\x1b[=48;30;100;0;0t"
+    let k1: Event = Event.Key { code: 101u32, mods: MOD_ALT, kind: KEY_REPEAT, key: 101u32, us_key: Option<u32>.None }
+    let k2: Event = Event.Key { code: 769u32, mods: MOD_ALT, kind: KEY_REPEAT, key: 0u32, us_key: Option<u32>.None }
+
+    let screen_ok: bool = false
+    let stream_ok: bool = false
+    let pre_kitty_ok: bool = false
+    let pipe_made: bool = true
+    let pipe_ok: bool = true
+
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        // 1. Screen: consume only the first Kitty key, expire Host OSC, inject report with 10 ms skew.
+        let h: Host = host_from_fds(-1i32, -1i32)
+        host_note_input_bytes_at(mut h, payload, 0u64, false)
+        let host_osc: bool = r7_host_is_osc(h)
+        let u: Screen = r7_screen()
+        u.keys_from_start()
+        let u1: bool = u.read_event_at(payload, t10) == k1 && u.keys.text_i < u.keys.text_n
+        let osc_due: u64 = host_frame_deadline(h)
+        host_expire_framing_at(mut h, osc_due)
+        let host_done: bool = r7_host_is_idle(h)
+        r7_keys_report(mut u, mut h)
+        let u2: bool = u.read_event_at(rep, t250) == k2
+            && u.pending_report
+            && u.rx_observed < u.rx.len()
+        let u3: bool = u.read_event_at(b"", t250) is Event.Resize
+            && u.keys.mode is InputMode.Key
+            && u.esc_due == 0u64
+            && !u.pending_report
+        u.keys_from_start()
+        let u4: bool = u.read_event_at(b"\x1b]0;x", t250 + 1u64) is Event.None
+            && u.keys.mode is InputMode.String
+        u.keys_from_start()
+        let u5: bool = u.read_event_at(rep, t250 + 2u64) is Event.None
+            && u.keys.mode is InputMode.String
+            && !u.pending_report
+        screen_ok = host_osc && host_done && u1 && u2 && u3 && u4 && u5
+
+        // 2. InputStream: same repro via decode_host_report keeps observed intact while draining k2.
+        let s: InputStream = input_stream()
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        b.push_bytes(payload)
+        let s1: bool = r7_decode(mut s, b, t10) == k1 && s.cursor.text_i < s.cursor.text_n
+        let obs0: u64 = s.observed
+        b.push_bytes(rep)
+        let s2: bool = r7_decode_report(mut s, b, t250) == k2 && s.observed == obs0
+        let s3: bool = r7_decode_report(mut s, b, t250) is Event.Resize
+            && s.cursor.mode is InputMode.Key
+            && s.deadline == 0u64
+            && s.observed == b.len()
+        compact_input(mut s, mut b)
+        b.push_bytes(b"\x1b]0;x")
+        let s4: bool = r7_decode(mut s, b, t250 + 1u64) is Event.None
+            && s.cursor.mode is InputMode.String
+        b.push_bytes(rep)
+        let s5: bool = r7_decode(mut s, b, t250 + 2u64) is Event.None
+            && s.cursor.mode is InputMode.String
+        stream_ok = s1 && s2 && s3 && s4 && s5
+
+        // 3. ev_pre decoding a multi-scalar Kitty key ending at observed keeps pending_report until
+        //    the queued scalar drains.
+        let up: Screen = r7_screen()
+        up.keys_from_start()
+        let p1: bool = up.read_event_at(b"a\x1b[101;3:2;101:769u", t10) == ti_typed('a', 0u8)
+        r7_keys_report(mut up, mut h)
+        let p2: bool = up.read_event_at(rep, t250) == k1
+            && up.keys.text_i < up.keys.text_n
+            && up.pending_report
+            && up.rx_observed < up.rx.len()
+        let p3: bool = up.read_event_at(b"", t250) == k2
+            && up.pending_report
+            && up.rx_observed < up.rx.len()
+        let p4: bool = up.read_event_at(b"", t250) is Event.Resize
+            && up.keys.mode is InputMode.Key
+            && !up.pending_report
+        pre_kitty_ok = p1 && p2 && p3 && p4
+
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+
+        // 4. POSIX real-pipe Host: read payload, expire OSC, emit synthetic resize via keys_from_host.
+        if std.os.target_os() < 2u8 {
+            let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            pipe_made = try { let _ = std.sys.ProcSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false }
+            pipe_ok = false
+            if pipe_made {
+                let hp: Host = host_from_fds(fds.read, -1i32)
+                let buf: [u8; 64] = [0u8; 64]
+                let wp: bool = try { std.os.Libc.write(fds.write, payload)? == payload.len.to_i64() } catch { std.os.Errno { .. } => false }
+                let np: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut buf)
+                let raw_ok: bool = wp && np == payload.len.to_i64() && !hp.last_read_was_report() && r7_host_is_osc(hp)
+                let uh: Screen = r7_screen()
+                let sh: InputStream = input_stream()
+                let bh: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                let first_ok: bool = if raw_ok {
+                    let chunk: [u8] = buf[0u64..np.to_u64()]
+                    uh.keys_from_host(hp)
+                    bh.push_bytes(chunk)
+                    uh.read_event_at(chunk, t10) == k1 && r7_decode(mut sh, bh, t10) == k1
+                } else {
+                    false
+                }
+                r7_set_host_deadline(mut hp, 1u64)
+                hp.pending_resize = true
+                let nr: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut buf)
+                let synth_ok: bool = nr >= 6i64 && hp.last_read_was_report() && std.bytes.eq(buf[0u64..6u64], b"\x1b[=48;")
+                if first_ok && synth_ok {
+                    let got: [u8] = buf[0u64..nr.to_u64()]
+                    uh.keys_from_host(hp)
+                    let hu2: bool = uh.read_event_at(got, t250) == k2 && uh.pending_report
+                    let hu3: bool = uh.read_event_at(b"", t250) is Event.Resize && uh.keys.mode is InputMode.Key && !uh.pending_report
+                    uh.keys_from_start()
+                    let hu4: bool = uh.read_event_at(b"\x1b]0;x", t250 + 1u64) is Event.None && uh.keys.mode is InputMode.String
+                    uh.keys_from_start()
+                    let hu5: bool = uh.read_event_at(got, t250 + 2u64) is Event.None && uh.keys.mode is InputMode.String
+                    let obs_h: u64 = sh.observed
+                    bh.push_bytes(got)
+                    let hs2: bool = r7_decode_report(mut sh, bh, t250) == k2 && sh.observed == obs_h
+                    let hs3: bool = r7_decode_report(mut sh, bh, t250) is Event.Resize && sh.cursor.mode is InputMode.Key
+                    pipe_ok = hu2 && hu3 && hu4 && hu5 && hs2 && hs3
+                }
+                host_disarm(mut hp)
+                let _ = Host.close(move hp)
+            }
+            r7_close_fd(fds.read)
+            r7_close_fd(fds.write)
+        }
+    }
+
+    assert screen_ok
+    assert stream_ok
+    assert pre_kitty_ok
+    assert pipe_made
+    assert pipe_ok
+}
+
+test "r7 Host tracks interrupted paste opener ESC[20 ESC[?1u 0~abc via InputStream" {
+    let t5: u64 = 5_000_000u64
+    let t10: u64 = 10_000_000u64
+    let t15: u64 = 15_000_000u64
+    let t25: u64 = ESC_TIMEOUT_NS
+    let t30: u64 = 30_000_000u64
+    let t45: u64 = 45_000_000u64
+    let kitty_ev: Event = Event.KittyFlags { flags: 1u32 }
+    let rep: [u8] = b"\x1b[=48;30;100;0;0t"
+    let want_resize: Event = Event.Resize { cols: 100u32, rows: 30u32, width: 0u32, height: 0u32, inband: false }
+    let single_ok: bool = false
+    let etx_ok: bool = false
+    let split_ok: bool = false
+    let alone_ok: bool = false
+    let bounded_ok: bool = false
+    let pipe_made: bool = true
+    let pipe_ok: bool = true
+
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+
+        // 1. Single read: ESC[20 ESC[?1u 0~abc opens Paste on both Host and InputStream, defers
+        //    pending resize past ESC_TIMEOUT_NS, and preserves the full paste payload on ESC[201~.
+        let s1: InputStream = input_stream()
+        let b1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let open_chunk: [u8] = b"\x1b[20\x1b[?1u0~abc"
+        host_note_input_bytes_at(mut h, open_chunk, 0u64, false)
+        b1.push_bytes(open_chunk)
+        let s1_k: bool = r7_decode(mut s1, b1, 0u64) == kitty_ev
+        let s1_p: bool = r7_decode(mut s1, b1, 0u64) is Event.None
+            && s1.cursor.mode is InputMode.Paste
+            && s1.cursor.saved_len == 0u64
+            && s1.wait_deadline(0u64) == PASTE_TIMEOUT_NS
+        let h1_p: bool = host_in_paste(h)
+            && host_defer_report(h)
+            && h.frame_stream.cursor.saved_len == 0u64
+            && h.frame_buf.len() == 0u64
+            && host_frame_deadline(h) == PASTE_TIMEOUT_NS
+        h.pending_resize = true
+        let h1_def: bool = !host_continue_after_timeout_at(mut h, 0u64, true, t25)
+            && host_in_paste(h)
+            && host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"def\x1b[201~", t30, false)
+        b1.push_bytes(b"def\x1b[201~")
+        let s1_done: bool = r7_paste_eq(b1, r7_decode(mut s1, b1, t30), b"abcdef")
+            && r7_decode(mut s1, b1, t30) is Event.None
+            && s1.cursor.mode is InputMode.Key
+        let h1_rel: bool = !host_in_paste(h) && !host_defer_report(h) && r7_host_is_idle(h)
+        h.pending_resize = false
+        b1.push_bytes(rep)
+        let s1_res: bool = r7_decode_report(mut s1, b1, t30) == want_resize
+        single_ok = s1_k && s1_p && h1_p && h1_def && s1_done && h1_rel && s1_res
+
+        // 2. ETX inside an interrupted paste keeps both Host and InputStream draining in Paste,
+        //    and the closing ESC[201~ exits cleanly without a Paste event or leaked keys.
+        let s2: InputStream = input_stream()
+        let b2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        host_note_input_bytes_at(mut h, open_chunk, 0u64, false)
+        b2.push_bytes(open_chunk)
+        let _ = r7_decode(mut s2, b2, 0u64)
+        let _ = r7_decode(mut s2, b2, 0u64)
+        h.pending_resize = true
+        let h2_open: bool = host_in_paste(h) && host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x03", t30, false)
+        b2.push_bytes(b"\x03")
+        let h2_stay: bool = host_in_paste(h) && host_defer_report(h)
+        let s2_stay: bool = r7_decode(mut s2, b2, t30) is Event.None && s2.cursor.mode is InputMode.Paste && s2.cursor.overflow
+        host_note_input_bytes_at(mut h, b"rm\x1b[201~", t30, false)
+        b2.push_bytes(b"rm\x1b[201~")
+        let h2_closed: bool = !host_in_paste(h) && !host_defer_report(h) && r7_host_is_idle(h)
+        let s2_closed: bool = r7_decode(mut s2, b2, t30) is Event.Unknown && r7_decode(mut s2, b2, t30) is Event.None && s2.cursor.mode is InputMode.Key && !s2.cursor.overflow
+        h.pending_resize = false
+        etx_ok = h2_open && h2_stay && s2_stay && h2_closed && s2_closed
+
+        // 3. Three split reads (ESC[20, ESC[?1u, 0~abc) with pending resize deferred throughout.
+        let s3: InputStream = input_stream()
+        let b3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        host_note_input_bytes_at(mut h, b"\x1b[20", 0u64, false)
+        b3.push_bytes(b"\x1b[20")
+        let _ = r7_decode(mut s3, b3, 0u64)
+        let sp1: bool = host_defer_report(h) && !host_in_paste(h)
+        host_note_input_bytes_at(mut h, b"\x1b[?1u", t5, false)
+        b3.push_bytes(b"\x1b[?1u")
+        let s3_k: bool = r7_decode(mut s3, b3, t5) == kitty_ev
+        let s3_saved: bool = r7_decode(mut s3, b3, t5) is Event.None
+            && s3.cursor.saved_len == 4u64
+            && s3.wait_deadline(0u64) == t5 + t25
+        let sp2: bool = host_defer_report(h)
+            && !host_in_paste(h)
+            && h.frame_stream.cursor.saved_len == 4u64
+            && h.frame_buf.len() == 0u64
+            && host_frame_deadline(h) == t5 + t25
+        h.pending_resize = true
+        let sp_def_mid: bool = !host_continue_after_timeout_at(mut h, t10, true, t10) && host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"0~abc", t15, false)
+        b3.push_bytes(b"0~abc")
+        let s3_p: bool = r7_decode(mut s3, b3, t15) is Event.None
+            && s3.cursor.mode is InputMode.Paste
+            && s3.cursor.saved_len == 0u64
+            && s3.wait_deadline(0u64) == t15 + PASTE_TIMEOUT_NS
+        let sp3: bool = host_in_paste(h)
+            && host_defer_report(h)
+            && h.frame_stream.cursor.saved_len == 0u64
+            && host_frame_deadline(h) == t15 + PASTE_TIMEOUT_NS
+        let sp_def_paste: bool = !host_continue_after_timeout_at(mut h, 0u64, true, t15 + t25)
+            && host_in_paste(h)
+            && host_defer_report(h)
+        host_note_input_bytes_at(mut h, b"\x1b[201~", t45, false)
+        b3.push_bytes(b"\x1b[201~")
+        let s3_done: bool = r7_paste_eq(b3, r7_decode(mut s3, b3, t45), b"abc")
+            && r7_decode(mut s3, b3, t45) is Event.None
+            && s3.cursor.mode is InputMode.Key
+        let sp_rel: bool = !host_in_paste(h) && !host_defer_report(h) && r7_host_is_idle(h)
+        h.pending_resize = false
+        b3.push_bytes(rep)
+        let s3_res: bool = r7_decode_report(mut s3, b3, t45) == want_resize
+        split_ok = sp1 && s3_k && s3_saved && sp2 && sp_def_mid && s3_p && sp3 && sp_def_paste && s3_done && sp_rel && s3_res
+
+        // 4. ESC[20 ESC[?1u alone keeps host_defer_report true until exact 25 ms expiry.
+        host_note_input_bytes_at(mut h, b"\x1b[20\x1b[?1u", 0u64, false)
+        let al_open: bool = host_defer_report(h)
+            && !host_in_paste(h)
+            && h.frame_stream.cursor.saved_len == 4u64
+            && h.frame_buf.len() == 0u64
+            && host_frame_deadline(h) == t25
+        host_expire_framing_at(mut h, t25 - 1u64)
+        let al_before: bool = host_defer_report(h) && h.frame_stream.cursor.saved_len == 4u64
+        host_expire_framing_at(mut h, t25)
+        let al_after: bool = !host_defer_report(h) && r7_host_is_idle(h) && host_frame_deadline(h) == 0u64
+        host_note_input_bytes_at(mut h, b"0~", t25, false)
+        let al_no_paste: bool = !host_in_paste(h) && !host_defer_report(h)
+        alone_ok = al_open && al_before && al_after && al_no_paste
+
+        // 5. Large paste keeps Host.frame_buf bounded (0 bytes without tail prefix, <= 5 with split close).
+        let big_paste: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2060u64)
+        big_paste.push_bytes(b"\x1b[200~")
+        for _i in 0u64..2048u64 { big_paste.push_byte('a') }
+        host_note_input_bytes_at(mut h, big_paste.view_of(), 0u64, false)
+        let bp_mid: bool = host_in_paste(h) && h.frame_buf.len() == 0u64
+        host_note_input_bytes_at(mut h, b"xyz\x1b[20", t5, false)
+        let bp_tail: bool = host_in_paste(h) && h.frame_buf.len() == 4u64
+        host_note_input_bytes_at(mut h, b"1~", t10, false)
+        let bp_done: bool = !host_in_paste(h) && r7_host_is_idle(h)
+        bounded_ok = bp_mid && bp_tail && bp_done
+
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+
+        // 6. POSIX real-pipe check: pending resize is deferred after reading ESC[20 ESC[?1u 0~abc.
+        if std.os.target_os() < 2u8 {
+            let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            pipe_made = try { let _ = std.sys.ProcSys.pipe(mut fds)?; true } catch { std.os.Errno { .. } => false }
+            pipe_ok = false
+            if pipe_made {
+                let hp: Host = host_from_fds(fds.read, -1i32)
+                let buf: [u8; 64] = [0u8; 64]
+                let w1: bool = try { std.os.Libc.write(fds.write, open_chunk)? == 14i64 } catch { std.os.Errno { .. } => false }
+                let n1: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut buf)
+                hp.pending_resize = true
+                let n_def: i64 = hp.read_from(fds.read, hp.now() + 2_000_000u64, mut buf)
+                let w2: bool = try { std.os.Libc.write(fds.write, b"\x1b[201~")? == 6i64 } catch { std.os.Errno { .. } => false }
+                let n2: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut buf)
+                let n3: i64 = hp.read_from(fds.read, hp.now() + 1_000_000_000u64, mut buf)
+                pipe_ok = w1 && n1 == 14i64 && n_def == 0i64 && w2 && n2 == 6i64
+                    && n3 >= 6i64 && hp.last_read_was_report()
+                    && std.bytes.eq(buf[0u64..6u64], b"\x1b[=48;")
+                    && !host_in_paste(hp) && !hp.pending_resize
+                host_disarm(mut hp)
+                let _ = Host.close(move hp)
+            }
+            r7_close_fd(fds.read)
+            r7_close_fd(fds.write)
+        }
+    }
+
+    assert single_ok
+    assert etx_ok
+    assert split_ok
+    assert alone_ok
+    assert bounded_ok
+    assert pipe_made
+    assert pipe_ok
+}
+
+test "r7 Host defers partial Alt+UTF-8, Linux F1, X10 mouse, and UTF-8 until complete or 25 ms" {
+    let t10: u64 = 10_000_000u64
+    let t20: u64 = 20_000_000u64
+    let t25: u64 = ESC_TIMEOUT_NS
+    let alt_utf_head: [u8; 2] = [0x1bu8, 0xc3u8]
+    let utf_head: [u8; 1] = [0xc3u8]
+    let utf_tail: [u8; 1] = [0xa9u8]
+    let mix_utf: [u8; 2] = [0x61u8, 0xc3u8]
+    let ascii_ok: bool = false
+    let alt_utf_ok: bool = false
+    let linux_f1_ok: bool = false
+    let x10_ok: bool = false
+    let utf8_ok: bool = false
+
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+
+        // Plain ASCII stays on the zero-allocation fast path (never grows or fills frame_buf).
+        let cap0: u64 = h.frame_buf.cap()
+        host_note_input_bytes_at(mut h, b"hello world", 0u64, false)
+        ascii_ok = !host_defer_report(h) && r7_host_is_idle(h)
+            && cap0 == HOST_FRAME_CAP && h.frame_buf.cap() == cap0 && h.frame_buf.len() == 0u64
+
+        // 1. Partial Alt+UTF-8 (ESC C3).
+        let sa: InputStream = input_stream()
+        let ba: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        host_note_input_bytes_at(mut h, alt_utf_head[0u64..2u64], 0u64, false)
+        ba.push_bytes(alt_utf_head[0u64..2u64])
+        h.pending_resize = true
+        let a_open: bool = host_defer_report(h)
+            && host_frame_deadline(h) == t25
+            && host_effective_deadline(h, 0u64) == t25
+            && r7_decode(mut sa, ba, 0u64) is Event.None
+            && !host_continue_after_timeout_at(mut h, 0u64, true, t20)
+        host_note_input_bytes_at(mut h, utf_tail[0u64..1u64], t20, false)
+        ba.push_bytes(utf_tail[0u64..1u64])
+        let a_done: bool = !host_defer_report(h)
+            && r7_host_is_idle(h)
+            && host_frame_deadline(h) == 0u64
+            && r7_decode(mut sa, ba, t20) == ti_typed(0xe9u32, MOD_ALT)
+        host_note_input_bytes_at(mut h, alt_utf_head[0u64..2u64], 0u64, false)
+        host_expire_framing_at(mut h, t25 - 1u64)
+        let a_hold: bool = host_defer_report(h)
+        host_expire_framing_at(mut h, t25)
+        let a_exp: bool = !host_defer_report(h) && r7_host_is_idle(h)
+        h.pending_resize = false
+        alt_utf_ok = a_open && a_done && a_hold && a_exp
+
+        // 2. Partial Linux console F1 (ESC [ [).
+        let sf: InputStream = input_stream()
+        let bf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        host_note_input_bytes_at(mut h, b"\x1b[[", 0u64, false)
+        bf.push_bytes(b"\x1b[[")
+        h.pending_resize = true
+        let f_open: bool = host_defer_report(h)
+            && host_frame_deadline(h) == t25
+            && host_effective_deadline(h, 0u64) == t25
+            && r7_decode(mut sf, bf, 0u64) is Event.None
+            && !host_continue_after_timeout_at(mut h, 0u64, true, t20)
+        host_note_input_bytes_at(mut h, b"A", t20, false)
+        bf.push_bytes(b"A")
+        let f_done: bool = !host_defer_report(h)
+            && r7_host_is_idle(h)
+            && host_frame_deadline(h) == 0u64
+            && r7_decode(mut sf, bf, t20) == ti_key(KEY_F1, 0u8)
+        host_note_input_bytes_at(mut h, b"\x1b[[", 0u64, false)
+        host_expire_framing_at(mut h, t25 - 1u64)
+        let f_hold: bool = host_defer_report(h)
+        host_expire_framing_at(mut h, t25)
+        let f_exp: bool = !host_defer_report(h) && r7_host_is_idle(h)
+        h.pending_resize = false
+        linux_f1_ok = f_open && f_done && f_hold && f_exp
+
+        // 3. Partial X10 mouse (ESC [ M and ESC [ M SP !).
+        let sx: InputStream = input_stream()
+        let bx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        host_note_input_bytes_at(mut h, b"\x1b[M", 0u64, false)
+        bx.push_bytes(b"\x1b[M")
+        h.pending_resize = true
+        let x_open: bool = host_defer_report(h)
+            && host_frame_deadline(h) == t25
+            && r7_decode(mut sx, bx, 0u64) is Event.None
+            && !host_continue_after_timeout_at(mut h, 0u64, true, t10)
+        host_note_input_bytes_at(mut h, b" !", t10, false)
+        bx.push_bytes(b" !")
+        let x_mid: bool = host_defer_report(h)
+            && host_frame_deadline(h) == t10 + t25
+            && r7_decode(mut sx, bx, t10) is Event.None
+        host_note_input_bytes_at(mut h, b"!", t20, false)
+        bx.push_bytes(b"!")
+        let x_done: bool = !host_defer_report(h)
+            && r7_host_is_idle(h)
+            && r7_decode(mut sx, bx, t20) is Event.Mouse
+        host_note_input_bytes_at(mut h, b"\x1b[M", 0u64, false)
+        host_expire_framing_at(mut h, t25 - 1u64)
+        let x_hold1: bool = host_defer_report(h)
+        host_expire_framing_at(mut h, t25)
+        let x_exp1: bool = !host_defer_report(h) && r7_host_is_idle(h)
+        host_note_input_bytes_at(mut h, b"\x1b[M !", 0u64, false)
+        let x_open2: bool = host_defer_report(h) && host_frame_deadline(h) == t25
+        host_expire_framing_at(mut h, t25)
+        let x_exp2: bool = !host_defer_report(h) && r7_host_is_idle(h)
+        h.pending_resize = false
+        x10_ok = x_open && x_mid && x_done && x_hold1 && x_exp1 && x_open2 && x_exp2
+
+        // 4. Standalone partial UTF-8 (C3) and ASCII + trailing UTF-8 lead (a C3).
+        let su: InputStream = input_stream()
+        let bu: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        host_note_input_bytes_at(mut h, utf_head[0u64..1u64], 0u64, false)
+        bu.push_bytes(utf_head[0u64..1u64])
+        h.pending_resize = true
+        let u_open: bool = host_defer_report(h)
+            && host_frame_deadline(h) == t25
+            && host_effective_deadline(h, 0u64) == t25
+            && r7_decode(mut su, bu, 0u64) is Event.None
+            && !host_continue_after_timeout_at(mut h, 0u64, true, t20)
+        host_note_input_bytes_at(mut h, utf_tail[0u64..1u64], t20, false)
+        bu.push_bytes(utf_tail[0u64..1u64])
+        let u_done: bool = !host_defer_report(h)
+            && r7_host_is_idle(h)
+            && host_frame_deadline(h) == 0u64
+            && r7_decode(mut su, bu, t20) == ti_typed(0xe9u32, 0u8)
+        host_note_input_bytes_at(mut h, mix_utf[0u64..2u64], 0u64, false)
+        let u_mix: bool = host_defer_report(h) && h.frame_buf.len() == 1u64 && host_frame_deadline(h) == t25
+        host_expire_framing_at(mut h, t25 - 1u64)
+        let u_hold: bool = host_defer_report(h)
+        host_expire_framing_at(mut h, t25)
+        let u_exp: bool = !host_defer_report(h) && r7_host_is_idle(h)
+        h.pending_resize = false
+        utf8_ok = u_open && u_done && u_mix && u_hold && u_exp
+
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+    }
+
+    assert ascii_ok
+    assert alt_utf_ok
+    assert linux_f1_ok
+    assert x10_ok
+    assert utf8_ok
+}
+
+test "r7 host_continue_after_timeout_at keeps waiting when ESC ] ESC rearms trailing ESC" {
+    let t25: u64 = ESC_TIMEOUT_NS
+    let ok: bool = false
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let h: Host = host_from_fds(-1i32, -1i32)
+        host_note_input_bytes_at(mut h, b"\x1b]\x1b", 0u64, false)
+        h.pending_resize = true
+        let open_ok: bool = host_defer_report(h) && host_frame_deadline(h) == t25
+        // At 25 ms, ESC ] flushes and trailing ESC rearms for 50 ms; must continue while deadline is open.
+        let cont1: bool = host_continue_after_timeout_at(mut h, 0u64, true, t25)
+        let rearm_ok: bool = host_defer_report(h) && host_frame_deadline(h) == t25 + t25
+        // Caller deadline already elapsed -> must stop instead of continuing.
+        let stop_early: bool = !host_continue_after_timeout_at(mut h, t25 + t25, true, t25 + 1u64)
+        // At 50 ms, trailing ESC expires and pending resize is unblocked.
+        let cont2: bool = host_continue_after_timeout_at(mut h, 0u64, true, t25 + t25)
+        let done_ok: bool = !host_defer_report(h) && host_frame_deadline(h) == 0u64
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+        ok = open_ok && cont1 && rearm_ok && stop_early && cont2 && done_ok
+    }
+    assert ok
+}

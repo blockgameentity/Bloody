@@ -1,0 +1,216 @@
+/// Pre-allocated zero-allocation studio console (`Studio`): the hybrid drum, sub-bass, 24-voice FM,
+/// 12-voice modal (including inharmonic cathedral `Bell`), 16-voice formant `VocalVoice` choir,
+/// 16-voice Karplus-Strong `PluckVoice`, 16-voice 8-bit `ChipVoice`, Reese, 4-voice polyphonic
+/// `CinemaDrum` and `BraamHorn` rack with shared FDN/delay/sidechain/grit/glue master chain, plus
+/// the event loader that time-sorts a `Score` and pre-renders its reverse swells.
+namespace audio
+
+pub const FM_POOL_MAX: u64 = 24
+pub const MODAL_POOL_MAX: u64 = 12
+pub const VOCAL_POOL_MAX: u64 = 16
+pub const PLUCK_POOL_MAX: u64 = 16
+pub const CHIP_POOL_MAX: u64 = 16
+
+/// Per-event drum macros, in the same order as the drum shaper and tape controls.
+const DRUM_DEFAULTS: [f32; 4] = [0.70, 0.78, 0.16, 0.35]
+
+/// Rewind restores event-driven controls but keeps the user-configured bus gains.
+@derive(Copy)
+pub struct StudioControls {
+    drum: [f32; 4] = DRUM_DEFAULTS
+    drum_target: [f32; 4] = DRUM_DEFAULTS
+    sub_warm: f32 = 0.68
+    sub_grit: f32 = 0.24
+    sub_bright: f32 = 0.55
+    fm_rev_send: f32 = 0.44
+    fm_dly_send: f32 = 0.32
+    modal_rev_send: f32 = 0.22
+    reese_rev_send: f32 = 0.10
+    send_mul: f32 = 1.0
+    glass_mul: f32 = 1.0
+}
+
+priv fn studio_sub_ladder() -> LadderFilter {
+    LadderFilter.new(260.0, 0.24, 1.35)
+}
+
+/// The voice rack plus the FDN, ping-pong delay, sidechain, optional grit FX and glue bus.
+pub struct Studio {
+    priv ctl: StudioControls = StudioControls {}
+    priv drums: HybridDrumRack
+    priv drum_shaper: TransientShaper
+    priv drum_sat: TapeSaturator
+
+    priv sub: WarmSubOsc
+    priv sub_ladder: LadderFilter
+    priv sub_sat: TapeSaturator
+    pub sub_gain: f32
+
+    priv fm_voices: Vec<FmVoice>
+    pub fm_gain: f32
+
+    priv modal_voices: Vec<ModalVoice>
+
+    priv vocal_voices: Vec<VocalVoice>
+    pub vocal_gain: f32
+
+    priv pluck_voices: Vec<PluckVoice>
+    pub pluck_gain: f32
+
+    priv chip_voices: Vec<ChipVoice>
+    pub chip_gain: f32
+
+    priv reese: ReeseBass
+    pub reese_gain: f32
+    priv cinema_drum: CinemaDrum
+    priv braam: BraamHorn
+    priv autos: AutoLanes
+    priv swells: SwellBank
+
+    priv riser: TensionRiser
+    priv ducker: SidechainDucker
+    priv pump_db: f32
+    priv reverb: HouseholderFdnReverb
+    priv delay: PingPongDelay
+    /// Kept writable so `Score.compile_studio` can call `set_chorus`; `GritFx` itself is sealed.
+    pub grit_fx: GritFx
+    priv grit_enabled: bool
+    priv mono_low: MonoBassCrossover
+    priv glue: GlueCompressor
+
+    priv events: Vec<ScheduledEvent>
+    priv ev_cursor: u64
+    /// Frame the next contiguous `render_block` starts at; any other start is a seek.
+    priv next_frame: u64
+}
+
+pub fn Studio.new(pump_db: f32, bpm: f64) -> Studio {
+    let beat_ms = (BeatGrid.new(bpm).beat_s() * 1000.0).to_f32()
+    // Dotted-8th stereo ping-pong delay (`0.75 * beat_ms`, e.g. 360 ms at 125 BPM).
+    Studio {
+        drums: HybridDrumRack.new()
+        drum_shaper: TransientShaper.new()
+        drum_sat: TapeSaturator.new()
+
+        sub: WarmSubOsc.new()
+        sub_ladder: studio_sub_ladder()
+        sub_sat: TapeSaturator.new()
+        sub_gain: 0.50
+
+        fm_voices: Vec.filled(FM_POOL_MAX, FmVoice.new())
+        fm_gain: 0.82
+
+        modal_voices: Vec.filled(MODAL_POOL_MAX, ModalVoice.new())
+
+        vocal_voices: Vec.filled(VOCAL_POOL_MAX, VocalVoice.new())
+        vocal_gain: 0.78
+
+        pluck_voices: new_pluck_pool(PLUCK_POOL_MAX)
+        pluck_gain: 0.80
+
+        chip_voices: Vec.filled(CHIP_POOL_MAX, ChipVoice.new())
+        chip_gain: 0.76
+
+        reese: ReeseBass.new()
+        reese_gain: 0.72
+        cinema_drum: CinemaDrum.new()
+        braam: BraamHorn.new()
+        autos: AutoLanes.new()
+        swells: SwellBank.new()
+
+        riser: TensionRiser.new()
+        ducker: SidechainDucker.new(pump_db)
+        pump_db
+        reverb: HouseholderFdnReverb.new(1.35, 14.0, 0.48)
+        delay: PingPongDelay.new(beat_ms * 0.75, 0.30)
+        grit_fx: GritFx.default()
+        grit_enabled: false
+        mono_low: MonoBassCrossover.new(MONO_CROSSOVER_DEFAULT_HZ)
+        glue: GlueCompressor.new(-10.5, 4.0, 1.4, 0.68)
+
+        events: []
+        ev_cursor: 0
+        next_frame: 0
+    }
+}
+
+/// Reshapes the shared FDN space: `t60_s` decay, `predelay_ms`, `damp` (HF absorption), `size` (0.5..1.35).
+pub fn Studio.set_space(mut st: Studio, t60_s: f32, predelay_ms: f32, damp: f32, size: f32) {
+    st.reverb.set_params(t60_s, predelay_ms, damp)
+    st.reverb.set_size(size)
+}
+
+/// Configures the zero-allocation `GritFx` bus processor (decimator, bitcrusher, tape drive, 2-tap chorus).
+pub fn Studio.set_grit(mut st: Studio, bits: f32, downsample: f32, drive: f32, chorus_mix: f32) {
+    st.grit_fx.set_params(bits, downsample, drive, chorus_mix)
+    // Once configured, keep the linear filters running even when every macro is neutral.
+    st.grit_enabled = true
+}
+
+/// Sets the mono-bass crossover frequency (side content below it is removed with 48 dB/oct).
+pub fn Studio.set_mono_below(mut st: Studio, hz: f32) {
+    st.mono_low = MonoBassCrossover.new(hz)
+}
+
+/// Resets voice states and rewinds the pre-sorted event cursor so a warm `Studio` bounces again with 0 allocs.
+pub fn Studio.rewind(mut st: Studio) {
+    st.ev_cursor = 0
+    st.next_frame = 0
+    st.ctl = StudioControls {}
+    st.drums.reset()
+    st.drum_shaper = TransientShaper.new()
+    st.drum_sat = TapeSaturator.new()
+    st.sub = WarmSubOsc.new()
+    st.sub_ladder = studio_sub_ladder()
+    st.sub_sat = TapeSaturator.new()
+    for i in 0..FM_POOL_MAX { st.fm_voices[i].active = false }
+    for i in 0..MODAL_POOL_MAX { st.modal_voices[i].reset() }
+    for i in 0..VOCAL_POOL_MAX { st.vocal_voices[i].reset() }
+    for i in 0..PLUCK_POOL_MAX { st.pluck_voices[i].reset() }
+    for i in 0..CHIP_POOL_MAX { st.chip_voices[i].reset() }
+    st.riser = TensionRiser.new()
+    st.reese = ReeseBass.new()
+    st.cinema_drum.reset()
+    st.braam.reset()
+    st.autos.reset()
+    st.swells.stop_all()
+    st.ducker = SidechainDucker.new(st.pump_db)
+    st.reverb.reset()
+    st.delay.reset()
+    st.grit_fx.reset()
+    st.mono_low.reset_state()
+    st.glue.sc_hp_l.ic1eq = 0.0
+    st.glue.sc_hp_l.ic2eq = 0.0
+    st.glue.sc_hp_r.ic1eq = 0.0
+    st.glue.sc_hp_r.ic2eq = 0.0
+    st.glue.env_lin = 0.0
+}
+
+/// First-touch glides read the note's tone and release; kicks and booms latch the resulting duck depth.
+priv fn event_rank(ev: ScheduledEvent) -> u8 {
+    match ev {
+        .Reese { .. } => 0
+        .Automate { .. } => 1
+        _ => 2
+    }
+}
+
+/// Loads and time-sorts events prior to zero-allocation `render_block` calls.
+pub fn Studio.set_events(mut st: Studio, move evs: Vec<ScheduledEvent>) {
+    let sorted = move evs
+    let n = sorted.len()
+    // `sort_by` is stable, preserving insertion order within each same-frame rank in O(n log n).
+    sorted.sort_by { (a: ScheduledEvent, b: ScheduledEvent) -> std.Ordering =>
+        a.frame().cmp(b.frame()).then(event_rank(a).cmp(event_rank(b)))
+    }
+    st.rewind()
+    // Pre-render every reverse swell now (allocating), so playback inside `render_block` is a read.
+    st.swells.clear()
+    for i in 0..n {
+        if sorted[i] is .ReverseSwell { frame, spec, .. } {
+            let slot = st.swells.add(spec)
+            sorted[i] = .ReverseSwell { frame, spec, slot: .Some(slot) }
+        }
+    }
+    st.events = move sorted
+}

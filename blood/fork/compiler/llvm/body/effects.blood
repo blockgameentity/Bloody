@@ -1,0 +1,834 @@
+/// Function effect and memory-class analysis, return/no-unwind checks, and attribute rendering.
+/// Tracks parameter-pointer provenance, frame/local place accesses, and trap-free predicates.
+namespace compiler;
+
+/// The attributes a definition's body earns: `memory(none)` for one that touches no memory at
+/// all, `nofree nosync memory(argmem: read)` or `memory(read)` for one that only reads, and
+/// nothing for one that may write memory, allocate, free, synchronise, trap or call something that
+/// might. A body that only reads also cannot trap, block or free, so `willreturn mustprogress`
+/// follows once its block order proves it cannot loop; a body that can trap or reach FFI, an
+/// indirect call or a park keeps both away. The text is empty or ends in one space, ready to sit
+/// before `#0`.
+pub fn fn_effect_attrs(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ownership: FnOwnership, bounds: BoundsPolicy, steps: StepCount, linkage: IrLinkage) -> str {
+    let effect = fn_effect_summary(m, mut memo, f, abi, ownership, bounds, steps)
+    let out: str = render_memory_attrs(effect.memory)
+    // An `available_externally` copy is emitted into another unit's shard so its inliner sees the
+    // body, and the linker drops it: what the program promises is the owning definition's line.
+    if linkage is IrLinkage.AvailableExternally { return out }
+    if effect.willreturn { out.push("willreturn mustprogress ") }
+    out
+}
+
+/// The sound effect summary [[fn_effect_attrs]] proves for one body: its memory class and whether
+/// every path returns. The same proof feeds a definition's line and the cross-unit summary a
+/// caller reads from its callee record.
+pub fn fn_effect_summary(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ownership: FnOwnership, bounds: BoundsPolicy, steps: StepCount) -> FnEffect {
+    let seen: Vec<u32> = Vec.new()
+    // Share `ok_mem` (only proved non-impure callees are cached) with the returnability walk.
+    let ok_mem = Map.new<u32, FnMemory>()
+    let class = fn_memory_class_in(m, mut memo, f, abi, ownership, bounds, steps, mut seen, mut ok_mem)
+    if class is FnMemory.Impure { return FnEffect {} }
+    let ok = Set.new<u32>()
+    let returns = fn_returns_in(FnReturnsCtx { m, bounds, steps }, mut memo, f, class, mut seen, mut ok, mut ok_mem)
+    FnEffect { memory: class, willreturn: returns }
+}
+
+/// The effect summary of `f` in `m`, with its own ABI and ownership record, evaluated for both
+/// 64-bit and 32-bit targets and intersected. A body with no ownership record, a `requires`
+/// caller-site trap, or a `@target` restriction (`target_mask != 255u8`, since
+/// `prune_target_blocks` cuts excluded targets to a `noreturn` stderr trap) claims nothing.
+pub fn fn_effect_of_module(m: BirModule, f: BirFunction, bounds: BoundsPolicy, steps: StepCount) -> FnEffect {
+    if f.counted is Option.None || checks_requires(f) || f.target_mask != 255u8 { return FnEffect {} }
+    let own = match f.counted { Option.Some(value) => value, Option.None => return FnEffect {} }
+    let memo64 = emit_memo_at(m, PtrWidth.B64)
+    let abi64 = for_function(m, mut memo64.abi, f)
+    let e64 = fn_effect_summary(m, mut memo64, f, abi64, own, bounds, steps)
+    // `Impure` absorbs `fn_memory_join` and fixes `willreturn` to `false`, so B32 cannot change it.
+    if e64.memory is FnMemory.Impure { return FnEffect {} }
+    let memo32 = emit_memo_at(m, PtrWidth.B32)
+    let abi32 = for_function(m, mut memo32.abi, f)
+    let e32 = fn_effect_summary(m, mut memo32, f, abi32, own, bounds, steps)
+    FnEffect { memory: fn_memory_join(e64.memory, e32.memory), willreturn: e64.willreturn && e32.willreturn }
+}
+
+/// The conservative summary of a decoded body's own unit, built from its local type table alone.
+/// A body that reaches a nominal type ([[compiler.body_reaches_nominal]]) or calls a function this
+/// module does not hold keeps the summary `Impure`: a module without nominal rows cannot size a
+/// struct's `sret` return or answer whether a value owns a buffer, and a call to another unit needs
+/// that unit's summary. A nominal the table holds but `f` never reaches changes neither answer.
+/// Callers with the whole module use [[fn_effect_of_module]] instead.
+pub fn body_effect_summary(f: BirFunction, types: Vec<BirTypeNode>) -> FnEffect {
+    if f.counted is Option.None || checks_requires(f) || f.target_mask != 255u8 { return FnEffect {} }
+    if body_reaches_nominal(f, types) { return FnEffect {} }
+    let m = empty_module()
+    m.types = types.clone()
+    fn_effect_of_module(m, f, BoundsPolicy.Checked, StepCount.Off)
+}
+
+/// Whether `f` can reach a struct or enum through `types`: from its return type, parameters, slots,
+/// registers or any op's type operand (projections included), through every structural child. An
+/// op naming a layout, a failure enum or a type index outside the table counts as reaching one.
+pub fn body_reaches_nominal(f: BirFunction, types: Vec<BirTypeNode>) -> bool {
+    if f.fails is Option.Some { return true }
+    let todo: Vec<u32> = [f.return_type]
+    for p in f.params { todo.push(p.ty) }
+    for s in f.slots { todo.push(s.ty) }
+    for t in f.reg_types { todo.push(t) }
+    let ops: Vec<OpOperand> = Vec.new()
+    for b in f.blocks { for inst in b.insts {
+        bir_op_operands(inst.op, mut ops)
+        for o in ops {
+            match o {
+                OpOperand.Type { id } => todo.push(id)
+                OpOperand.Layout { .. } => return true
+                _ => ()
+            }
+        }
+    } }
+    let seen: Vec<bool> = Vec.filled(types.len(), false)
+    while todo.len() > 0 {
+        let ty = todo.pop() ?? break
+        let at = ty.to_u64()
+        if at >= types.len() { return true }
+        if seen[at] { continue }
+        seen[at] = true
+        match types[at] {
+            BirTypeNode.Struct { .. } | BirTypeNode.Enum { .. } => return true
+            BirTypeNode.Tuple { items } => { for item in items { todo.push(item) } }
+            BirTypeNode.Array { elem, .. } | BirTypeNode.Slice { elem } | BirTypeNode.Buf { elem }
+            | BirTypeNode.View { elem } | BirTypeNode.Mut { elem } | BirTypeNode.RuntimeCell { elem, .. } => todo.push(elem)
+            BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret } => {
+                for p in params { todo.push(p.ty) }
+                todo.push(ret)
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+pub fn render_memory_attrs(class: FnMemory) -> str {
+    match class {
+        FnMemory.None => "memory(none) "
+        FnMemory.ArgRead => "nofree nosync memory(argmem: read) "
+        FnMemory.Reads => "nofree nosync memory(read) "
+        FnMemory.Impure => ""
+    }
+}
+
+priv fn fn_memory_rank(memory: FnMemory) -> u8 {
+    match memory {
+        FnMemory.Impure => 0u8
+        FnMemory.Reads => 1u8
+        FnMemory.ArgRead => 2u8
+        FnMemory.None => 3u8
+    }
+}
+
+/// The sound memory class for a summary that must hold on every target: the weaker of the two
+/// target-specific answers.
+pub fn fn_memory_join(a: FnMemory, b: FnMemory) -> FnMemory {
+    if fn_memory_rank(a) <= fn_memory_rank(b) { a } else { b }
+}
+
+/// The declaration attributes a proved effect summary states: the memory class plus
+/// `willreturn mustprogress` when the body is proved to return. Empty or ends in one space.
+pub fn render_effect_attrs(effect: FnEffect) -> str {
+    let out: str = render_memory_attrs(effect.memory)
+    if effect.memory is FnMemory.Impure { return out }
+    if effect.willreturn { out.push("willreturn mustprogress ") }
+    out
+}
+
+/// Whether a function's proved `define` and cross-unit `declare` effect attributes permit
+/// emitting `@llvm.experimental.noalias.scope.decl` (which LLVM models as writing
+/// `inaccessiblemem`, incompatible with `memory(none)` and read-only `memory(...)` summaries).
+pub fn effect_allows_noalias_decl(mem_attrs: view str, decl_attrs: view str) -> bool {
+    mem_attrs.len() == 0u64 && decl_attrs.len() == 0u64
+}
+
+/// Shared module and policy inputs threaded unchanged across [[fn_returns_in]] recursion.
+@derive(Copy)
+priv struct FnReturnsCtx { m: view BirModule, bounds: BoundsPolicy, steps: StepCount }
+
+/// Whether `f` is certain to return. A body that only reads has no trap path (`fn_memory_class`
+/// refuses one that could trap, block or allocate), so what is left is its block order: any cycle
+/// in a body emitted in index order shows up as a branch whose target was written at or before its
+/// own block, so no such branch means the CFG is a DAG. Every direct callee is then asked the same
+/// question, which keeps a body that calls a loop or a trap out, and a cycle of calls answers no.
+priv fn fn_returns_in(ctx: FnReturnsCtx, mut memo: EmitMemo, f: BirFunction, class: FnMemory, mut seen: Vec<u32>, mut ok: Set<u32>, mut ok_mem: Map<u32, FnMemory>) -> bool {
+    let FnReturnsCtx { m, bounds, steps } = ctx
+    if class is FnMemory.Impure { return false }
+    if ok.contains(f.def) { return true }
+    if seen.len() >= 16 || has_index(seen, f.def) { return false }
+    for bi in 0..f.blocks.len() { if term_branches_back(f.blocks[bi].term, f.blocks[bi].id) { return false } }
+    let prev = seen.len(); seen.push(f.def); defer { seen.truncate(prev) }
+    for b in f.blocks { for inst in b.insts {
+        let BirOp.Call { callee, .. } = inst.op else { continue }
+        if ok.contains(callee) { continue }
+        if fn_row(memo.abi.functions, callee) is Option.Some(row) && m.functions[row].function.counted is Option.Some(callee_own) {
+            let callee_fn = m.functions[row].function
+            let callee_class = ok_mem.lookup(callee) ?? {
+                let cs: Vec<u32> = Vec.new()
+                let callee_sign = callee_abi(m, mut memo.abi, callee, callee_fn)
+                let cc = fn_memory_class_in(m, mut memo, callee_fn, callee_sign, callee_own, bounds, steps, mut cs, mut ok_mem)
+                if !(cc is FnMemory.Impure) { ok_mem.insert(callee, cc) }; cc
+            }
+            if !fn_returns_in(ctx, mut memo, callee_fn, callee_class, mut seen, mut ok, mut ok_mem) { return false }
+        } else {
+            let e = m.callee_effects.lookup(callee) ?? return false
+            if e.memory is FnMemory.Impure || !e.willreturn { return false }
+        }
+    } }
+    let _ = ok.insert(f.def); true
+}
+
+/// One body's memory class: a definition whose budget writes a thread deadline, one compiled with the
+/// step counter writes it at every instruction and traps, one that owns a counted value retains or
+/// drops it, one with a mutable parameter writes the caller's place, and one that can trap calls a
+/// handler that writes. Every remaining op must then earn its place.
+priv fn fn_memory_class(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ownership: FnOwnership, bounds: BoundsPolicy, steps: StepCount, mut seen: Vec<u32>) -> FnMemory {
+    let ok = Map.new<u32, FnMemory>(); fn_memory_class_in(m, mut memo, f, abi, ownership, bounds, steps, mut seen, mut ok)
+}
+
+priv fn fn_memory_class_in(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ownership: FnOwnership, bounds: BoundsPolicy, steps: StepCount, mut seen: Vec<u32>, mut ok: Map<u32, FnMemory>) -> FnMemory {
+    if budget_saves_deadline(m, mut memo, f) { return FnMemory.Impure }
+    if !(steps is StepCount.Off) { return FnMemory.Impure }
+    if abi.ret is RetAbi.Sret { return FnMemory.Impure }
+    for p in abi.params {
+        match p {
+            ParamAbi.RefPtr { access, .. } => if access.is_writable() { return FnMemory.Impure }
+            ParamAbi.UnpackedSlice { access, .. } => if access.is_writable() { return FnMemory.Impure }
+            _ => ()
+        }
+    }
+    if owns_counted_value(m, mut memo.abi, f, ownership) { return FnMemory.Impure }
+    for b in 0..f.blocks.len() {
+        if f.blocks[b].term is .Trap | .Interrupt { return .Impure }
+    }
+    let class = FnMemory.None
+    let param_ptrs = ParamPtrState.Unbuilt
+    for b in f.blocks { for inst in b.insts {
+        let c = match inst.op {
+            .Call { callee, args, .. } =>
+                if inst.ownership is .Some(_) {
+                    FnMemory.Impure
+                } else {
+                    call_memory_class_in(
+                        m, mut memo, f, abi, bounds, steps, callee, args,
+                        mut param_ptrs, mut seen, mut ok,
+                    )
+                }
+            _ => {
+                let raw = op_memory_class(
+                    m, mut memo, f, abi, ownership, bounds, steps, inst.op,
+                    inst.ownership, mut seen,
+                )
+                if raw is .ArgRead | .Reads {
+                    if !(class is .Reads)
+                        && op_reads_argmem_in(m, memo.abi, f, abi, inst.op, mut param_ptrs)
+                    {
+                        FnMemory.ArgRead
+                    } else {
+                        FnMemory.Reads
+                    }
+                } else {
+                    raw
+                }
+            }
+        }
+        if c is .Impure { return .Impure }
+        class = fn_memory_join(class, c)
+    } }
+    // Binding a `move` parameter touches no memory at all: its slot is the caller's own pointer
+    // (no entry `memcpy`), so a body that reads and writes nothing is `memory(none)`. A body that
+    // does write one reaches the caller's place, which `place_writes_local` refuses to call local.
+    class
+}
+
+/// Whether a non-call read reaches only memory `memory(argmem: read)` names: this frame's own
+/// slots and the places its parameters point at, reached without loading a pointer out of memory
+/// first (a local thin view, recursive enum cell, `view buf<T>`, slice/string element, or
+/// `.rodata` literal keeps `memory(read)`). Direct calls are classified in one pass by
+/// [[call_memory_class_in]].
+priv fn op_reads_argmem_in(
+    m: BirModule, memo: AbiMemo, f: BirFunction, abi: FnAbi, op: BirOp, mut pt: ParamPtrState,
+) -> bool {
+    match op {
+        .ExtractField | .StrConst => true
+        // A recursive variant's payload sits behind the cell pointer the emitter loads out of the
+        // enum, so the field read is a read through a loaded pointer.
+        .ExtractEnumField { enum_hash, variant_idx, .. } =>
+            !enum_variant_reads_a_cell(m, memo, enum_hash, variant_idx)
+        .ExtractEnumTag { src, .. } => tag_reads_a_param_ptr_in(m, f, abi, src, mut pt)
+        .ReadRecTag { place, .. } | .LoadPlace { place, .. } | .SliceLen { place, .. }
+        | .StorePlace { place, .. } => place_reads_frame_or_args(m, memo, f, abi, place)
+        .BufLen { source } => match source {
+            .Const => true
+            // `deref_thin_view_ptr` reads the buffer's address out of a `view buf<T>` and the
+            // handle through that: a read through a loaded pointer, never `argmem`.
+            .Place { place } => place_reads_frame_or_args(m, memo, f, abi, place)
+                && !place_names_a_thin_view(m, f, place)
+        }
+        _ => false
+    }
+}
+
+/// Cached per-function `reg -> first matching LoadPlace/Copy` table used by `fn_memory_class`
+/// so repeated `reg_is_arg_ptr` queries stay O(1) (at most 8 copy hops) without rescanning `f`.
+priv enum ParamPtrState {
+    Unbuilt
+    NoThinParams
+    Built { state: buf<u8>, copy_src: buf<u32> }
+}
+
+priv const PARAM_PTR_NONE: u8 = 0u8
+priv const PARAM_PTR_DIRECT: u8 = 1u8
+priv const PARAM_PTR_COPY: u8 = 2u8
+
+priv fn build_param_ptr_state(f: BirFunction, abi: FnAbi) -> ParamPtrState {
+    let any_thin = for p in abi.params {
+        if p is ParamAbi.RefPtr { via: RefVia.ThinView, .. } { break true }
+    } else { false }
+    if !any_thin { return ParamPtrState.NoThinParams }
+    let nslots = f.slots.len()
+    let thin_slots = std.buf.filled(nslots, false)
+    let seen_param = std.buf.filled(nslots, false)
+    let p: u64 = 0
+    for i in 0..nslots {
+        let s: BirSlot = f.slots[i]
+        if s.kind is BirSlotKind.ParamValue || s.kind is BirSlotKind.ParamSink || s.kind is BirSlotKind.ParamBorrow || s.kind is BirSlotKind.ParamInout {
+            let id = s.id.to_u64()
+            if id < nslots && !seen_param.get(id) {
+                seen_param.set(id, true)
+                if f.slots[id].kind is BirSlotKind.ParamBorrow && p < abi.params.len() && abi.params[p] is ParamAbi.RefPtr { via: RefVia.ThinView, .. } {
+                    thin_slots.set(id, true)
+                }
+            }
+            p = p + 1
+        }
+    }
+    let nregs = f.reg_types.len()
+    let state = std.buf.filled(nregs, PARAM_PTR_NONE)
+    let copy_src = std.buf.filled(nregs, 0u32)
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            match f.blocks[bi].insts[ii].op {
+                BirOp.LoadPlace { dst, place } => {
+                    let d = dst.to_u64()
+                    if d < nregs && state.get(d) == PARAM_PTR_NONE && place.projections.len() == 0 && place.root.to_u64() < nslots && thin_slots.get(place.root.to_u64()) {
+                        state.set(d, PARAM_PTR_DIRECT)
+                    }
+                }
+                BirOp.Copy { dst, src } => {
+                    let d = dst.to_u64()
+                    if d < nregs && state.get(d) == PARAM_PTR_NONE {
+                        state.set(d, PARAM_PTR_COPY)
+                        copy_src.set(d, src)
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    ParamPtrState.Built { state, copy_src }
+}
+
+priv fn reg_is_arg_ptr_in(f: BirFunction, abi: FnAbi, reg: u32, mut pt: ParamPtrState) -> bool {
+    if pt is ParamPtrState.Unbuilt { pt = build_param_ptr_state(f, abi) }
+    let ParamPtrState.Built { state, copy_src } = pt else { return false }
+    let nregs = state.len()
+    let cur = reg
+    let depth: u32 = 0
+    while depth < 8 {
+        let d = cur.to_u64()
+        if d >= nregs { return reg_holds_a_param_ptr(f, abi, cur, depth) }
+        let st = state.get(d)
+        if st == PARAM_PTR_DIRECT { return true }
+        if st == PARAM_PTR_NONE { return false }
+        cur = copy_src.get(d)
+        depth = depth + 1
+    }
+    false
+}
+
+/// Whether an `ExtractEnumTag` reads its tag through the pointer parameter `src` arrived as. A tag
+/// the register holds in place is a frame read; a `view E` register is a pointer, and the read is
+/// `argmem` only when that pointer is the parameter's own `%arg_N`, never one loaded from a slot.
+priv fn tag_reads_a_param_ptr_in(m: BirModule, f: BirFunction, abi: FnAbi, src: u32, mut pt: ParamPtrState) -> bool {
+    if src.to_u64() >= f.reg_types.len() { return false }
+    if !is_thin_view(m, f.reg_types[src.to_u64()]) { return true }
+    reg_is_arg_ptr_in(f, abi, src, mut pt)
+}
+
+/// Whether register `reg` holds the pointer a thin `view T` borrow parameter arrived as: a whole-slot
+/// read of that parameter, which the emitter copies rather than loads, carried on unchanged by `Copy`.
+/// A `view T` the program stored in a local comes back through a `load`, so it is not this.
+pub fn reg_holds_a_param_ptr(f: BirFunction, abi: FnAbi, reg: u32, depth: u32) -> bool {
+    if depth >= 8 { return false }
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            match f.blocks[bi].insts[ii].op {
+                BirOp.LoadPlace { dst, place } => if dst == reg && place.projections.len() == 0 && slot_is_a_thin_view_param(f, abi, place.root) { return true }
+                BirOp.Copy { dst, src } => if dst == reg { return reg_holds_a_param_ptr(f, abi, src, depth + 1) }
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+/// Whether `slot` is a thin `view T` borrow parameter: its storage is the `%arg_N` the parameter
+/// arrived as, and its leading `Deref` costs no load.
+pub fn slot_is_a_thin_view_param(f: BirFunction, abi: FnAbi, slot: u32) -> bool {
+    if slot.to_u64() >= f.slots.len() { return false }
+    if !(f.slots[slot.to_u64()].kind is BirSlotKind.ParamBorrow) { return false }
+    let p: u64 = match slot_param_index(f, slot) { Option.Some(value) => value, Option.None => return false }
+    if p >= abi.params.len() { return false }
+    abi.params[p] is ParamAbi.RefPtr { via: RefVia.ThinView, .. }
+}
+
+/// The parameter `slot` binds: `fn_allocas` counts parameter slots in slot order and indexes
+/// `abi.params` in parameter order, so both read one list while `params_in_slot_order` holds.
+pub fn slot_param_index(f: BirFunction, slot: u32) -> Option<u64> {
+    let p: u64 = 0
+    for i in 0..f.slots.len() {
+        let s: BirSlot = f.slots[i]
+        if s.kind is BirSlotKind.ParamValue || s.kind is BirSlotKind.ParamSink || s.kind is BirSlotKind.ParamBorrow || s.kind is BirSlotKind.ParamInout {
+            if s.id == slot { return Option<u64>.Some(p) }
+            p = p + 1
+        }
+    }
+    Option<u64>.None
+}
+
+/// Whether `place` names a thin `view T`, which a consumer that wants the `T` reads a pointer out of
+/// before it reads the `T` (`deref_thin_view_ptr`).
+pub fn place_names_a_thin_view(m: BirModule, f: BirFunction, place: BirPlace) -> bool {
+    if place.root.to_u64() >= f.slots.len() { return false }
+    let ty = place_type(f, place)
+    ty.to_u64() < m.types.len() && is_thin_view(m, ty)
+}
+
+priv fn place_projs_inline(m: BirModule, memo: AbiMemo, f: BirFunction, place: BirPlace, allow_first_deref: bool) -> bool {
+    let ty = f.slots[place.root.to_u64()].ty
+    for i in 0..place.projections.len() {
+        match place.projections[i] {
+            BirProj.Deref { elem_ty, .. } => if i == 0 && allow_first_deref { ty = elem_ty } else { return false }
+            BirProj.Index { .. } => return false
+            BirProj.Variant { variant_idx, field_ty, .. } => {
+                if variant_reads_a_cell(m, memo, ty, variant_idx) { return false }
+                ty = field_ty
+            }
+            BirProj.Field { field_ty, .. } | BirProj.UnionField { field_ty, .. } => ty = field_ty
+        }
+    }
+    true
+}
+
+/// Whether a place is reached by fields and variants alone, where no variant is a heap cell: a deref
+/// or an index follows a pointer the frame holds, a recursive variant's payload sits behind the cell
+/// pointer the emitter loads out of the enum, and a pointer either of them names may be a literal or
+/// the caller's memory, which `argmem` does not name. A thin `view T` parameter's leading `Deref` is
+/// the exception: it is the `T*` the parameter arrived as, so it costs no load.
+pub fn place_reads_frame_or_args(m: BirModule, memo: AbiMemo, f: BirFunction, abi: FnAbi, place: BirPlace) -> bool {
+    let root = place.root.to_u64()
+    if root >= f.slots.len() { return false }
+    place_projs_inline(m, memo, f, place, slot_is_a_thin_view_param(f, abi, place.root))
+}
+
+/// Whether any slot or register owns a counted value, whose retain or drop glue writes reference
+/// counts, clones a buffer or frees memory. A borrowed parameter owns nothing.
+pub fn owns_counted_value(m: BirModule, mut memo: AbiMemo, f: BirFunction, ownership: FnOwnership) -> bool {
+    for i in 0..f.slots.len() {
+        let s = f.slots[i]
+        let at = s.id.to_u64()
+        if at < ownership.slots.len() && !ownership.slots[at].borrowed && owns_buf(m, s.ty, mut memo) { return true }
+    }
+    for i in 0..f.reg_types.len() {
+        if i < ownership.regs.len() && !ownership.regs[i].borrowed && owns_buf(m, f.reg_types[i], mut memo) { return true }
+    }
+    false
+}
+
+/// Whether a register's type owns a heap buffer, so a copy of it must retain. An unknown register
+/// counts as owning one.
+pub fn reg_owns_buffer(m: BirModule, mut memo: AbiMemo, f: BirFunction, reg: u32) -> bool {
+    if reg.to_u64() >= f.reg_types.len() { return true }
+    owns_buf(m, f.reg_types[reg.to_u64()], mut memo)
+}
+
+/// Whether `slot` is out of range or its type owns a heap buffer or reaches an unresolved type or
+/// nominal row. Fails closed via [[owns_buf_or_unknown]].
+priv fn slot_owns_buffer(m: BirModule, mut memo: AbiMemo, f: BirFunction, slot: u32) -> bool {
+    let at = slot.to_u64()
+    if at >= f.slots.len() { return true }
+    owns_buf_or_unknown(m, f.slots[at].ty, mut memo)
+}
+
+/// Whether `own`, when present, is an unprojected whole-slot `Drop` matching `slot` with no reuse,
+/// so `emit_solved_op` executes this `DropSlot` rather than another slot, projection, or op.
+priv fn drop_slot_own_ok(slot: u32, own: Option<OwnershipOp>) -> bool {
+    match own {
+        Option.None => true
+        Option.Some(OwnershipOp.Drop { access: BirMem.Root { at }, reuse: Option.None, .. }) =>
+            at.root == slot && at.projections.len() == 0
+        Option.Some { .. } => false
+    }
+}
+
+/// Whether `ty` resolves in `m.types` and is known to own no heap buffer (failing closed).
+priv fn type_plain_no_buf(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    ty.to_u64() < m.types.len() && !owns_buf_or_unknown(m, ty, mut memo)
+}
+
+/// Whether `reg` is in range and its type is known to own no heap buffer (failing closed).
+priv fn reg_plain_no_buf(m: BirModule, mut memo: AbiMemo, f: BirFunction, reg: u32) -> bool {
+    let at = reg.to_u64()
+    at < f.reg_types.len() && type_plain_no_buf(m, mut memo, f.reg_types[at])
+}
+
+/// Whether `ty` is `[T]` or `mut [T]`, or names an out-of-range type node (failing closed).
+priv fn is_slice_or_invalid_ty(m: BirModule, ty: u32) -> bool {
+    let tu = ty.to_u64()
+    if tu >= m.types.len() { return true }
+    if m.types[tu] is .Mut { elem } && elem.to_u64() >= m.types.len() { return true }
+    writable_slice_elem(m, ty) is .Some(_)
+}
+
+/// Whether a callee `ParamAbi` allows writing through the passed argument pointer (via `mut`,
+/// interior mutability, or a moved aggregate's caller slot).
+priv fn param_abi_is_writable(pa: ParamAbi) -> bool {
+    match pa {
+        .RefPtr { access, .. } => access.is_writable()
+        .UnpackedSlice { access, .. } => access.is_writable()
+        .AggregateByMovePtr => true
+        .Scalar | .Coerced => false
+    }
+}
+
+/// Whether a callee `ParamAbi` receiving a `ByValue` `Read` argument cannot introduce a raw or
+/// loaded LLVM `ptr` (such as an unpacked slice's data pointer or raw `Pointer`) into a callee
+/// that reads its argument pointers.
+priv fn by_value_param_safe_for_argmem(pa: ParamAbi) -> bool {
+    match pa {
+        .Scalar { value: .Bool | .Scalar | .Words } | .Coerced | .RefPtr { access: .Read, .. } =>
+            true
+        .Scalar { value: .Pointer | .Slice | .Function | .Handle | .Str32 }
+        | .RefPtr { access: .SharedInteriorMut | .ExclusiveMut, .. }
+        | .UnpackedSlice | .AggregateByMovePtr => false
+    }
+}
+
+/// Whether storing `src` into `place` touches no buffer-owning or unresolved type on either side,
+/// so neither `push_store` nor `emit_solved_op` emits retain, clone, drop, or rehome calls.
+priv fn store_place_value_plain(
+    m: BirModule, mut memo: AbiMemo, f: BirFunction, place: BirPlace, src: u32,
+) -> bool {
+    if place.root.to_u64() >= f.slots.len() || !reg_plain_no_buf(m, mut memo, f, src) {
+        return false
+    }
+    type_plain_no_buf(m, mut memo, place_type(f, place))
+}
+
+/// Whether `own`, when present, is a `Fill` or `Replace` targeting `place` directly with `src`,
+/// so `emit_solved_op` executes the same store without diverting to another slot or value.
+priv fn store_place_own_ok(place: BirPlace, src: u32, own: Option<OwnershipOp>) -> bool {
+    match own {
+        .None => true
+        .Some(.Fill { access: .Root { at }, src: su })
+        | .Some(.Replace { access: .Root { at }, src: su }) =>
+            operand_reg(su) == src && at == place
+        .Some(_) => false
+    }
+}
+
+/// Whether `own`, when present on a `LoadPlace`, stays a pure read of `place` into `dst`.
+/// `Copy` requires a plain non-buffer `dst` so `push_ownership_load` never retains a borrowed
+/// buffer-owning register; whole-slot `Take` bounds-checks `ownership.slots` and rejects zeroing
+/// writes to caller-owned parameter storage while permitting non-zeroing plain takes.
+priv fn load_place_own_ok(
+    m: BirModule, mut memo: AbiMemo, f: BirFunction, abi: FnAbi, ownership: FnOwnership,
+    dst: u32, place: BirPlace, own: Option<OwnershipOp>,
+) -> bool {
+    match own {
+        .None => true
+        .Some(.Read { dst: od, access: .Root { at }, .. }) => od == dst && at == place
+        .Some(.Copy { dst: od, access: .Root { at } }) =>
+            od == dst && at == place && reg_plain_no_buf(m, mut memo, f, dst)
+        .Some(.Take { dst: od, access: .Root { at } }) => {
+            let ru = place.root.to_u64()
+            if od != dst || at != place || place.projections.len() != 0 { return false }
+            if ru >= f.slots.len() || ru >= ownership.slots.len() { return false }
+            let slot = f.slots[ru]
+            let flags = ownership.slots[ru]
+            let caller_slot = slot.kind is .ParamBorrow | .ParamInout
+                || moves_by_ptr(f, abi, place.root)
+            if caller_slot && !(slot.ownership is .Lexical) && !flags.borrowed && flags.needs_zero {
+                return false
+            }
+            !slot_owns_buffer(m, mut memo, f, place.root) && reg_plain_no_buf(m, mut memo, f, dst)
+        }
+        .Some(_) => false
+    }
+}
+
+/// Whether a written place is this function's own local: a local, temporary or parameter-value
+/// slot reached only by fields and inline (non-cell) variants. A deref or any index writes memory
+/// the body may not own — a `Local` `mut [T]` slice writes its heap buffer through its first index
+/// — and a recursive enum's heap cell variant loads a pointer out of the enum (`row_data_ptr`), so
+/// none of them claims to write only this frame. A `move` aggregate's slot is the caller's own
+/// place ([[compiler.ParamAbi]]), so a write or a volatile wipe through it is the caller's memory
+/// to see, never this frame's.
+pub fn place_writes_local(m: BirModule, memo: AbiMemo, f: BirFunction, abi: FnAbi, place: BirPlace) -> bool {
+    let root = place.root.to_u64()
+    if root >= f.slots.len() { return false }
+    if moves_by_ptr(f, abi, place.root) { return false }
+    let kind = f.slots[root].kind
+    if !(kind is BirSlotKind.Local || kind is BirSlotKind.Temp || kind is BirSlotKind.ParamValue) { return false }
+    place_projs_inline(m, memo, f, place, false)
+}
+
+/// Whether a whole `Take` of `place` zeroes a `move` parameter's cell: the slot is the caller's own
+/// memory ([[compiler.moves_by_ptr]]) and ownership `needs_zero`, so the take's consumption emits a
+/// `memset` of argmem — a write no read-only memory class may promise away.
+pub fn take_zeroes_move_param(f: BirFunction, abi: FnAbi, ownership: FnOwnership, place: BirPlace, own: Option<OwnershipOp>) -> bool {
+    if place.projections.len() != 0 { return false }
+    if !(own is Option.Some { value: OwnershipOp.Take { .. } }) { return false }
+    let s = place.root
+    if !moves_by_ptr(f, abi, s) { return false }
+    s.to_u64() < ownership.slots.len() && ownership.slots[s.to_u64()].needs_zero
+}
+
+/// Whether `slot` is a `move` parameter bound to the caller's place: `fn_allocas` gives it no entry
+/// cell, its storage being the `%arg_N` pointer itself.
+pub fn moves_by_ptr(f: BirFunction, abi: FnAbi, slot: u32) -> bool {
+    if slot.to_u64() >= f.slots.len() { return false }
+    let kind = f.slots[slot.to_u64()].kind
+    if !(kind is BirSlotKind.ParamValue || kind is BirSlotKind.ParamSink) { return false }
+    match slot_param_index(f, slot) {
+        Option.Some(p) => p < abi.params.len() && abi.params[p] is ParamAbi.AggregateByMovePtr { .. }
+        Option.None => false
+    }
+}
+
+/// Whether a read through a place can trap: the walk emits a bounds branch for every index it has
+/// not proved, and that branch's handler writes. Only a proved index, or a module that reads
+/// unchecked, reads without one.
+pub fn place_reads_trap_free(place: BirPlace, bounds: BoundsPolicy) -> bool {
+    for i in 0..place.projections.len() {
+        match place.projections[i] {
+            BirProj.Index { bounds: b, .. } => if !(b is Bounds.Proved) && !(bounds is BoundsPolicy.Unchecked) { return false }
+            BirProj.Deref { .. } => if !(bounds is BoundsPolicy.Unchecked) { return false }
+            _ => ()
+        }
+    }
+    true
+}
+
+/// Whether the emitter guards this operation with a trap branch whose handler writes and exits.
+pub fn bin_op_traps(op: BirBinOp) -> bool {
+    match op {
+        BirBinOp.IntAddChecked | BirBinOp.IntSubChecked | BirBinOp.IntMulChecked | BirBinOp.IntDivChecked
+        | BirBinOp.IntRemChecked | BirBinOp.ShlChecked | BirBinOp.ShrChecked => true
+        _ => false
+    }
+}
+
+/// Whether a bounds-carrying operation still branches to a trap. Only a proved index, or a module
+/// that reads unchecked, lets it read without a handler.
+pub fn bounds_trap_free(b: Bounds, bounds: BoundsPolicy) -> bool {
+    b is Bounds.Proved || bounds is BoundsPolicy.Unchecked
+}
+
+/// One op's memory class. `Impure` is the default, so a new op keeps its definition conservative
+/// until it is taught here that it only reads. Attached `OwnershipOp` rows are accepted only on
+/// `LoadPlace`, `StorePlace`, and `DropSlot` when they match the op and cannot retain, drop, or
+/// zero caller storage.
+pub fn op_memory_class(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ownership: FnOwnership, bounds: BoundsPolicy, steps: StepCount, op: BirOp, own: Option<OwnershipOp>, mut seen: Vec<u32>) -> FnMemory {
+    if own is .Some(_) && !(op is .LoadPlace | .StorePlace | .DropSlot) { return .Impure }
+    match op {
+        BirOp.Const { .. } | BirOp.Cast { .. } | BirOp.MathUnary { .. }
+        | BirOp.LaneSplat { .. } | BirOp.SiteHere { .. } | BirOp.TargetLinux { .. } | BirOp.TypeSize { .. }
+        | BirOp.TargetOs { .. } | BirOp.RtCellAddr { .. } | BirOp.CurrentTid { .. } | BirOp.RtSlicePtr { .. } => FnMemory.None
+        BirOp.BlackBox { .. } => FnMemory.Impure
+        BirOp.Unary { op: inst, .. } => if inst is BirUnaryOp.IntNegChecked { FnMemory.Impure } else { FnMemory.None }
+        BirOp.Binary { op: inst, .. } => if bin_op_traps(inst) || inst is BirBinOp.Clmul { FnMemory.Impure } else { FnMemory.None }
+        BirOp.LaneBinary { op: inst, .. } => if bin_op_traps(inst) { FnMemory.Impure } else { FnMemory.None }
+        BirOp.LaneOp { kind, bounds: b, .. } => match kind {
+            LaneOpKind.Store | LaneOpKind.StoreSlice => FnMemory.Impure
+            LaneOpKind.Load | LaneOpKind.LoadSlice => if bounds_trap_free(b, bounds) { FnMemory.Reads } else { FnMemory.Impure }
+            LaneOpKind.Alignr => if bounds_trap_free(b, bounds) { FnMemory.None } else { FnMemory.Impure }
+            LaneOpKind.Movemask | LaneOpKind.Select | LaneOpKind.Swizzle | LaneOpKind.Fma
+            | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.ReduceAdd | LaneOpKind.PopCount
+            | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8
+            | LaneOpKind.WidenI8 | LaneOpKind.UsDot | LaneOpKind.Compress => FnMemory.None
+        }
+        BirOp.StrConst { .. } | BirOp.StrLen { .. } | BirOp.StrEq { .. } | BirOp.ExtractEnumTag { .. }
+        | BirOp.RtLoadU8 { .. } | BirOp.RtLoadU64 { .. } | BirOp.RtStrParts { .. } | BirOp.RtJobParts { .. } => FnMemory.Reads
+        // On `PtrWidth.B32`, `RtMemcmp` traps via `@llvm.trap` when `len > i32::MAX`, so a body
+        // that can reach it is neither read-only (`memory(read)`) nor `willreturn`.
+        BirOp.RtMemcmp { .. } => if memo.abi.ptr is PtrWidth.B32 { FnMemory.Impure } else { FnMemory.Reads }
+        BirOp.ExtractField { dst, .. } | BirOp.ExtractEnumField { dst, .. } =>
+            if reg_owns_buffer(m, mut memo.abi, f, dst) { FnMemory.Impure } else { FnMemory.Reads }
+        // A whole `Take` of a `needs_zero` `move` parameter zeroes the caller's own memory: the
+        // emitter's `memset` writes argmem, so this body is neither `memory(argmem: read)` nor
+        // `memory(read)`, whatever the rest of it reads.
+        .LoadPlace { dst, place } =>
+            if !take_zeroes_move_param(f, abi, ownership, place, own)
+                && load_place_own_ok(m, mut memo.abi, f, abi, ownership, dst, place, own)
+                && place_reads_trap_free(place, bounds)
+            {
+                .Reads
+            } else {
+                .Impure
+            }
+        BirOp.ReadRecTag { place, .. } | BirOp.SliceLen { place, .. } =>
+            if place_reads_trap_free(place, bounds) { FnMemory.Reads } else { FnMemory.Impure }
+        BirOp.BufLen { source } => match source {
+            BirBufRead.Place { place } => if place_reads_trap_free(place, bounds) { FnMemory.Reads } else { FnMemory.Impure }
+            BirBufRead.Const { .. } => FnMemory.Reads
+        }
+        BirOp.StrByte { bounds: b, .. } | BirOp.LoadLe { bounds: b, .. }
+        | BirOp.SliceSub { bounds: b, .. }
+        | BirOp.LaneGet { bounds: b, .. } => if bounds_trap_free(b, bounds) { FnMemory.Reads } else { FnMemory.Impure }
+        // `RtSliceFromParts` refuses a null or misaligned `data` with a non-empty length by calling
+        // `@llvm.trap`, which writes stderr and never returns, so a body that can reach one is
+        // neither read-only (`memory(argmem: read)` forbids the write) nor `willreturn`.
+        BirOp.RtSliceFromParts { .. } => FnMemory.Impure
+        BirOp.BufSlice { writable, place, bounds: b, .. } =>
+            if !writable && place_reads_trap_free(place, bounds) && bounds_trap_free(b, bounds) { FnMemory.Reads } else { FnMemory.Impure }
+        BirOp.StrSlice { .. } | BirOp.BufStrView { .. } | BirOp.StoreLe { .. } | BirOp.VolatileZero { .. } => FnMemory.Impure
+        .StorePlace { place, src } =>
+            if !compact_place(m, memo.abi, f, place)
+                && store_place_value_plain(m, mut memo.abi, f, place, src)
+                && store_place_own_ok(place, src, own)
+                && place_writes_local(m, memo.abi, f, abi, place)
+            {
+                .Reads
+            } else {
+                .Impure
+            }
+        // Dropping a resolved non-owning whole slot emits no glue call, zeroing, or external write
+        // (`glue_drop` and `drop_slot` both no-op when `!owns_buf`; any `Lexical` `%full_` guard or
+        // `llvm.lifetime.end` touches only this frame's own non-escaping `alloca`). Owning,
+        // unresolved, out-of-range, and mismatched or projected drops stay `Impure`.
+        BirOp.DropSlot { slot } =>
+            if drop_slot_own_ok(slot, own) && !slot_owns_buffer(m, mut memo.abi, f, slot) { FnMemory.None } else { FnMemory.Impure }
+        .Call { callee, args, .. } => {
+            let pt = ParamPtrState.Unbuilt
+            let ok = Map.new<u32, FnMemory>()
+            call_memory_class_in(
+                m, mut memo, f, abi, bounds, steps, callee, args, mut pt, mut seen, mut ok,
+            )
+        }
+        // CpuHas writes the atomic cache global on first call and blocks speculative hoisting of guarded SIMD.
+        BirOp.CpuHas { .. } => FnMemory.Impure
+        // A device read is a side effect. `memory(read)` on its body would let LLVM fold two calls into
+        // one, so both volatile ops stay `Impure` (omitting `memory(...)`, `nofree`, `nosync`,
+        // `willreturn`, and `mustprogress`).
+        .VolatileLoad | .VolatileStore => .Impure
+        _ => FnMemory.Impure
+    }
+}
+
+/// One-pass memory class of a direct call, matching [[fn_memory_class_in]] and kept `priv`
+/// alongside [[fn_memory_class]] because production callers pass their existing `FnAbi` into
+/// [[call_memory_class_in]].
+priv fn call_memory_class(
+    m: BirModule, mut memo: EmitMemo, f: BirFunction, bounds: BoundsPolicy, steps: StepCount,
+    key: u32, args: Vec<BirCallArg>, mut seen: Vec<u32>,
+) -> FnMemory {
+    let abi = for_function(m, mut memo.abi, f)
+    let pt = ParamPtrState.Unbuilt
+    let ok = Map.new<u32, FnMemory>()
+    call_memory_class_in(m, mut memo, f, abi, bounds, steps, key, args, mut pt, mut seen, mut ok)
+}
+
+/// Resolves the callee, its summary, and its ABI once and classifies every call argument in a
+/// single pass: `Read` `ByPlace` requires a trap-free place and a non-writable callee `ParamAbi`
+/// (demoting to `Reads`), `ByValue` requires a plain `Read` value matching a non-writable,
+/// in-range callee parameter, and thin-view peels or pointer-carrying `ByValue` ABI shapes keep
+/// `ArgRead` strictly limited to a single direct dereference of a caller parameter pointer.
+priv fn call_memory_class_in(
+    m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, bounds: BoundsPolicy,
+    steps: StepCount, key: u32, args: Vec<BirCallArg>, mut pt: ParamPtrState,
+    mut seen: Vec<u32>, mut ok: Map<u32, FnMemory>,
+) -> FnMemory {
+    let r = fn_row(memo.abi.functions, key) ?? return .Impure
+    let callee = m.functions[r].function
+    if callee.return_type.to_u64() >= m.types.len() || args.len() > callee.params.len() {
+        return .Impure
+    }
+    for p in callee.params {
+        if p.ty.to_u64() >= m.types.len() { return .Impure }
+    }
+    if args.len() == 0 {
+        return callee_memory_class_in(m, mut memo, bounds, steps, key, mut seen, mut ok)
+    }
+    let cabi = callee_abi(m, mut memo.abi, key, callee)
+    let out = FnMemory.None
+    let argmem_for_callee = true
+    for i in 0..args.len() {
+        if i >= cabi.params.len() { return .Impure }
+        let pa = cabi.params[i]
+        let pty = callee.params[i].ty
+        if param_abi_is_writable(pa) { return .Impure }
+        match args[i] {
+            .ByPlace { place, convention } => {
+                if !(convention is .Read) || !place_reads_trap_free(place, bounds)
+                    || (pa is .UnpackedSlice && want_is_mut(m, .Some(pty)))
+                {
+                    return .Impure
+                }
+                out = .Reads
+                argmem_for_callee = false
+            }
+            .ByValue { reg, convention } => {
+                if !(convention is .Read) || !reg_plain_no_buf(m, mut memo.abi, f, reg) {
+                    return .Impure
+                }
+                let aty = f.reg_types[reg.to_u64()]
+                if is_slice_or_invalid_ty(m, aty) && want_is_mut(m, .Some(pty)) { return .Impure }
+                if out is .Reads { continue }
+                if !by_value_param_safe_for_argmem(pa) { argmem_for_callee = false }
+                let ad = thin_depth(m, aty)
+                let pd = thin_depth(m, pty)
+                if ad > pd {
+                    // Peeling `view (view T) -> view T` yields a loaded pointer; forwarding it to
+                    // an `ArgRead` callee allows a second-hop read outside caller argmem.
+                    if ad - pd == 1 && reg_is_arg_ptr_in(f, abi, reg, mut pt) {
+                        out = .ArgRead
+                        if pd > 0 { argmem_for_callee = false }
+                    } else {
+                        out = .Reads
+                        argmem_for_callee = false
+                    }
+                } else if (ad > 0 || pd > 0) && !reg_is_arg_ptr_in(f, abi, reg, mut pt) {
+                    argmem_for_callee = false
+                }
+            }
+        }
+    }
+    let cclass = callee_memory_class_in(m, mut memo, bounds, steps, key, mut seen, mut ok)
+    if cclass is .Impure { return .Impure }
+    let eff_callee = if cclass is .ArgRead && !argmem_for_callee { FnMemory.Reads } else { cclass }
+    fn_memory_join(out, eff_callee)
+}
+
+/// The memory class of one direct callee, over the module and frozen callee summaries currently
+/// in hand. `seen` tracks only the active call chain (capped at sixteen); `ok` caches proved
+/// non-impure callees so repeated calls and diamonds stay linear without losing precision.
+priv fn callee_memory_class_in(m: BirModule, mut memo: EmitMemo, bounds: BoundsPolicy, steps: StepCount, key: u32, mut seen: Vec<u32>, mut ok: Map<u32, FnMemory>) -> FnMemory {
+    if ok.lookup(key) is Option.Some { value: cached } { return cached }
+    if seen.len() >= 16 || has_index(seen, key) { return FnMemory.Impure }
+    let prev = seen.len(); seen.push(key); defer { seen.truncate(prev) }
+    let row = fn_row(memo.abi.functions, key) ?? return FnMemory.Impure
+    let callee = m.functions[row].function
+    let res = match callee.counted {
+        Option.None => match m.callee_effects.lookup(key) { Option.Some { value: e } => e.memory, Option.None => FnMemory.Impure }
+        Option.Some(own) => { let abi = callee_abi(m, mut memo.abi, key, callee); fn_memory_class_in(m, mut memo, callee, abi, own, bounds, steps, mut seen, mut ok) }
+    }
+    if !(res is FnMemory.Impure) { ok.insert(key, res) }
+    res
+}

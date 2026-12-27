@@ -1,0 +1,306 @@
+/// True reverse-reverb pre-swells (`SwellBank`). Each swell is rendered once, before playback, by
+/// exciting a dark cavernous Householder FDN with a short dark tone (root + minor-2nd rub + octave) and
+/// formant-filtered breath noise, trimming the FDN's initial line delay, and time-reversing the tail.
+/// The reversed tail swells from silence, darkens-to-bright as reverse damping would, crests on its last
+/// samples, and ends in a 2 ms raised-cosine cut that lands exactly on the target downbeat frame.
+/// Rendering allocates (call it from `Studio.set_events`); playback (`SwellBank.step`) is
+/// zero-allocation sample reads. Every swell renders through one shared scratch FDN and one pair of
+/// grow-only wet/dry buffers (reset between swells, so each render is still exactly what a fresh
+/// FDN would give) instead of allocating ~168 KiB + 2 x `len` stereo buffers per swell.
+namespace audio
+
+/// One pre-swell: pitch of its tone, length, cavern T60, tail brightness, breath vs tone, and peak gain.
+@derive(Copy)
+pub struct SwellSpec {
+    freq_hz: f32 = 146.83
+    len_frames: u64 = 24000
+    t60_s: f32 = 2.6
+    bright: f32 = 0.4
+    breath: f32 = 0.4
+    gain: f32 = 0.5
+    seed: u64 = 0x5E11_0001u64
+}
+
+@derive(Copy)
+pub struct SwellSlot {
+    priv offset: u64 = 0
+    priv len: u64 = 0
+}
+
+@derive(Copy)
+pub struct SwellVoice {
+    priv active: bool = false
+    priv pos: u64 = 0
+    priv end: u64 = 0
+}
+
+priv fn SwellVoice.start(pos: u64, end: u64) -> SwellVoice {
+    SwellVoice { active: true, pos, end }
+}
+
+priv fn SwellVoice.stop(mut v: SwellVoice) {
+    v.active = false
+}
+
+priv fn SwellVoice.advance(mut v: SwellVoice) {
+    let next = v.pos + 1
+    v.pos = next
+    if next >= v.end {
+        v.active = false
+    }
+}
+
+pub const SWELL_MIN_FRAMES: u64 = 512
+/// Maximum swell duration (`10.0 s` at `48 kHz`).
+pub const SWELL_MAX_FRAMES: u64 = 480_000
+
+pub fn swell_length(frames: u64) -> u64 {
+    if frames < SWELL_MIN_FRAMES { return SWELL_MIN_FRAMES }
+    if frames > SWELL_MAX_FRAMES { return SWELL_MAX_FRAMES }
+    frames
+}
+
+/// Number of concurrent overlapping reverse-swell playback voices.
+pub const SWELL_VOICES: u64 = 6
+priv const SWELL_CUT_FRAMES: u64 = 96
+
+pub struct SwellBank {
+    priv buf: Vec<f32>
+    priv slots: Vec<SwellSlot>
+    priv voices: Vec<SwellVoice>
+    priv cursor: u64
+    priv rev: HouseholderFdnReverb
+    priv wet: Vec<f32>
+    priv dry: Vec<f32>
+}
+
+pub fn SwellBank.new() -> SwellBank {
+    let voices: Vec<SwellVoice> = Vec.with_capacity(SWELL_VOICES)
+    for _ in 0..SWELL_VOICES {
+        voices.push(SwellVoice {})
+    }
+    SwellBank {
+        buf: []
+        slots: []
+        voices
+        cursor: 0
+        rev: HouseholderFdnReverb.new(2.6, 0.0, 0.72)
+        wet: []
+        dry: []
+    }
+}
+
+/// Drops every rendered swell and stops playback, keeping the scratch FDN and buffers for reuse.
+pub fn SwellBank.clear(mut bank: SwellBank) {
+    bank.buf.clear()
+    bank.slots.clear()
+    bank.stop_all()
+}
+
+/// Renders `spec` into the bank and returns its slot index (allocates; never call while rendering).
+pub fn SwellBank.add(mut bank: SwellBank, spec: SwellSpec) -> u32 {
+    let len = swell_length(spec.len_frames)
+    let freq_hz = if std.f32.is_finite(spec.freq_hz) {
+        clamp_f32(spec.freq_hz, 20.0, 12000.0)
+    } else {
+        let defaults = SwellSpec {}
+        defaults.freq_hz
+    }
+    let gain = finite_clamp_f32(spec.gain, 0.0, 1.5, 0.0)
+    // Allow 50 ms at 48 kHz to find and trim the FDN's first-arrival gap.
+    let lead: u64 = 2400
+    let total = len + lead
+    bank.rev.reset()
+    bank.rev.set_params(spec.t60_s, 0.0, 0.72)
+    bank.rev.set_size(1.3)
+    let tone_a = PolyBlepOsc.new(0.0)
+    let tone_b = PolyBlepOsc.new(0.31)
+    let tone_c = PolyBlepOsc.new(0.67)
+    let tone_lp = CytomicSvf.new(freq_hz * 5.0, 0.8)
+    let f1_l = CytomicSvf.new(640.0, 2.4)
+    let f2_l = CytomicSvf.new(1180.0, 2.8)
+    let f1_r = CytomicSvf.new(700.0, 2.4)
+    let f2_r = CytomicSvf.new(1090.0, 2.8)
+    let out_lp_l = CytomicSvf.new(900.0 + 5200.0 * clamp_f32(spec.bright, 0.0, 1.0), 0.6)
+    let out_lp_r = CytomicSvf.new(940.0 + 5200.0 * clamp_f32(spec.bright, 0.0, 1.0), 0.6)
+    let rng_l = spec.seed
+    let rng_r = spec.seed ^ 0x9E37_79B9u64
+    let br = clamp_f32(spec.breath, 0.0, 1.0)
+    let rub = freq_hz * 1.0594631
+
+    while bank.wet.len() < total * 2 {
+        bank.wet.push(0.0)
+        bank.dry.push(0.0)
+    }
+    let exc_len: u64 = 9600
+    for i in 0..total {
+        let src_l: f32 = 0.0
+        let src_r: f32 = 0.0
+        if i < exc_len {
+            let t = i.to_f32()
+            let env = (1.0 - fast_exp(-t / 240.0)) * fast_exp(-t / (0.085 * SR_F32))
+            let tone_raw = tone_a.step(OscShape.Saw, freq_hz, 0.5) * 0.5
+                + tone_b.step(OscShape.Saw, rub, 0.5) * 0.4
+                + tone_c.step(OscShape.Tri, freq_hz * 2.0, 0.5) * 0.3
+            let tone = tone_lp.step(SvfMode.LowPass, tone_raw)
+            let nl = rng_bipolar(mut rng_l)
+            let nr = rng_bipolar(mut rng_r)
+            let bl = f1_l.step(SvfMode.BandPass, nl) + 0.7 * f2_l.step(SvfMode.BandPass, nl)
+            let brr = f1_r.step(SvfMode.BandPass, nr) + 0.7 * f2_r.step(SvfMode.BandPass, nr)
+            src_l = (tone * (1.0 - br) + bl * br * 1.6) * env
+            src_r = (tone * (1.0 - br) + brr * br * 1.6) * env
+        }
+        let (wl, wr) = bank.rev.step(src_l, src_r, (i & 63) == 0)
+        bank.wet[i * 2] = out_lp_l.step(SvfMode.LowPass, wl)
+        bank.wet[i * 2 + 1] = out_lp_r.step(SvfMode.LowPass, wr)
+        bank.dry[i * 2] = src_l
+        bank.dry[i * 2 + 1] = src_r
+    }
+
+    // Trim the wet's silent first-arrival gap: the crest must sit on the swell's final samples.
+    let wet_pk: f32 = 0.0
+    for i in 0..(total * 2) {
+        if bank.wet[i].abs() > wet_pk { wet_pk = bank.wet[i].abs() }
+    }
+    let first: u64 = 0
+    while first < lead && bank.wet[first * 2].abs() < wet_pk * 0.02 && bank.wet[first * 2 + 1].abs() < wet_pk * 0.02 {
+        first += 1
+    }
+
+    let offset = bank.buf.len() / 2
+    let pk: f32 = 0.0
+    for k in 0..len {
+        // Reversed: output frame k reads source frame `first + len - 1 - k`.
+        let src = first + len - 1 - k
+        // A squared swell ride on top of the reversed decay (the fader move every mixer makes on a
+        // reverse reverb), so even a long cavern T60 rises ~30 dB into the cut.
+        let g = swell_env_gain(k, len)
+        let l = (bank.wet[src * 2] + bank.dry[src * 2] * 0.22 * (1.0 - br)) * g
+        let r = (bank.wet[src * 2 + 1] + bank.dry[src * 2 + 1] * 0.22 * (1.0 - br)) * g
+        bank.buf.push(l)
+        bank.buf.push(r)
+        if l.abs() > pk { pk = l.abs() }
+        if r.abs() > pk { pk = r.abs() }
+    }
+    let norm = if pk > 1.0e-6 { gain / pk } else { 0.0 }
+    for k in 0..(len * 2) {
+        bank.buf[offset * 2 + k] = bank.buf[offset * 2 + k] * norm
+    }
+    bank.slots.push(SwellSlot { offset, len })
+    (bank.slots.len() - 1).to_u32()
+}
+
+/// Squared swell ride with a 2 ms raised-cosine cut at the final `SWELL_CUT_FRAMES` frames.
+@inline
+priv fn swell_env_gain(k: u64, len: u64) -> f32 {
+    let u = k.to_f32() / len.to_f32()
+    let rem = len - 1 - k
+    let g_out = if rem < SWELL_CUT_FRAMES {
+        0.5 - 0.5 * fast_sin01(wrap01(rem.to_f32() / (2.0 * SWELL_CUT_FRAMES.to_f32()) + 0.25))
+    } else {
+        1.0
+    }
+    u * u * g_out
+}
+
+/// Reverses `source` (an interleaved stereo [[Buffer]], resampled from `source.sample_rate`
+/// to `48 kHz` `SR` when they differ, treating `0` as `SR`) so its opening transient lands on the
+/// crest, shapes it with the squared swell ride and 2 ms raised-cosine cut, normalizes its peak to
+/// `gain` (`[0.0, 1.5]`; non-finite mutes), and stores it in the bank (allocates; call before
+/// rendering). Pass `len_frames == 0` to match the resampled `48 kHz` frame count, clamped to
+/// `[SWELL_MIN_FRAMES, SWELL_MAX_FRAMES]`.
+pub fn SwellBank.add_from_buffer(mut bank: SwellBank, source: Buffer, len_frames: u64, gain: f32) -> u32 {
+    let src_frames = source.frames()
+    let src_sr = if source.sample_rate == 0u32 { SR } else { source.sample_rate }
+    let needs_resample = src_sr != SR
+    let out_src_frames = if needs_resample { resampled_frames(src_frames, src_sr, SR) } else { src_frames }
+    let want = if len_frames == 0 { out_src_frames } else { len_frames }
+    let len = swell_length(want)
+    let g_safe = finite_clamp_f32(gain, 0.0, 1.5, 0.0)
+    let resampler = if needs_resample && src_frames > 0 && out_src_frames > 0 {
+        PolyphaseResampler.new(src_sr, SR)
+    } else {
+        PolyphaseResampler.new(SR, SR)
+    }
+    let src_view = source.samples.view_of()
+    let offset = bank.buf.len() / 2
+    let pk: f32 = 0.0
+    for k in 0..len {
+        let rev_idx = len - 1 - k
+        let (sl, sr) = if rev_idx >= out_src_frames || src_frames == 0 {
+            (0.0f32, 0.0f32)
+        } else if needs_resample {
+            resampler.sample_stereo(src_view, 0, src_frames, rev_idx)
+        } else {
+            (finite_f32_or_zero(src_view[rev_idx * 2]), finite_f32_or_zero(src_view[rev_idx * 2 + 1]))
+        }
+        let g = swell_env_gain(k, len)
+        let l = sl * g
+        let r = sr * g
+        bank.buf.push(l)
+        bank.buf.push(r)
+        if l.abs() > pk { pk = l.abs() }
+        if r.abs() > pk { pk = r.abs() }
+    }
+    let norm = if pk > 1.0e-6 { g_safe / pk } else { 0.0 }
+    for k in 0..(len * 2) {
+        bank.buf[offset * 2 + k] = bank.buf[offset * 2 + k] * norm
+    }
+    bank.slots.push(SwellSlot { offset, len })
+    (bank.slots.len() - 1).to_u32()
+}
+
+/// Number of currently playing swell voices (`0..=SWELL_VOICES`).
+pub fn SwellBank.active_count(bank: SwellBank) -> u64 {
+    let n: u64 = 0
+    for i in 0..bank.voices.len() {
+        if bank.voices[i].active { n += 1 }
+    }
+    n
+}
+
+/// Starts playback of `slot` (zero-allocation), picking the first idle voice before round-robin stealing.
+pub fn SwellBank.trigger(mut bank: SwellBank, slot: u32) {
+    let si = slot.to_u64()
+    let nv = bank.voices.len()
+    if si >= bank.slots.len() || nv == 0 { return }
+    let s = bank.slots[si]
+    if s.len == 0 { return }
+    let vi: u64 = nv
+    for i in 0..nv {
+        if !bank.voices[i].active {
+            vi = i
+            break
+        }
+    }
+    if vi == nv {
+        vi = bank.cursor % nv
+        bank.cursor = (vi + 1) % nv
+    }
+    bank.voices[vi] = SwellVoice.start(s.offset, s.offset + s.len)
+}
+
+pub fn SwellBank.stop_all(mut bank: SwellBank) {
+    for i in 0..bank.voices.len() { bank.voices[i].stop() }
+    bank.cursor = 0
+}
+
+/// Steps all playing swells one frame and returns their stereo sum.
+pub fn SwellBank.step(mut bank: SwellBank) -> (f32, f32) {
+    let l: f32 = 0.0
+    let r: f32 = 0.0
+    let nv = bank.voices.len()
+    for i in 0..nv {
+        if bank.voices[i].active {
+            let p = bank.voices[i].pos
+            if p >= bank.voices[i].end {
+                bank.voices[i].stop()
+            } else {
+                l = l + bank.buf[p * 2]
+                r = r + bank.buf[p * 2 + 1]
+                bank.voices[i].advance()
+            }
+        }
+    }
+    (l, r)
+}

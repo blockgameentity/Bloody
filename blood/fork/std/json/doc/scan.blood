@@ -1,0 +1,233 @@
+/// Tape capacity hints, SWAR classifiers and UTF-8 string-stop scanners.
+namespace std.json;
+
+/// Peeks at the first 16 bytes after the root `{`/`[` to detect pretty-printed input
+/// (`\n`, `\t`, `\r`, or a run of two or more spaces).
+priv fn doc_detect_pretty(bytes: [u8], from: u64) -> bool {
+    let n: u64 = bytes.len
+    if from >= n { return false }
+    let lim: u64 = if n - from > 16u64 { from + 16u64 } else { n }
+    let i: u64 = from
+    let prev_sp: bool = false
+    while i < lim {
+        let c: u8 = bytes[i]
+        if c == '\n' || c == '\t' || c == '\r' { return true }
+        if c == ' ' {
+            if prev_sp { return true }
+            prev_sp = true
+        } else {
+            prev_sp = false
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// SWAR mask with 0x80 set at each byte that is a JSON string stop (`"", `\`, or `< 0x20`)
+/// without false positives on UTF-8 bytes `>= 0x80`.
+@inline(always)
+priv fn doc_swar_str_ascii_stop(w: u64) -> u64 {
+    let q: u64 = w ^ 0x2222_2222_2222_2222u64
+    let b: u64 = w ^ 0x5c5c_5c5c_5c5c_5c5cu64
+    let ctrl: u64 = w.wrapping_sub(0x2020_2020_2020_2020u64) & (~w)
+    ((q.wrapping_sub(0x0101_0101_0101_0101u64) & (~q))
+        | (b.wrapping_sub(0x0101_0101_0101_0101u64) & (~b))
+        | ctrl) & DOC_HIGH_BITS
+}
+
+/// Validates `bytes[from..stop]` once the stop scanner has seen a byte `>= 0x80`, delegating to
+/// [[std.bytes.is_valid_utf8_range]] (which reads at most 31 bytes past `stop` on the 32-byte SIMD
+/// fast path). Returns `stop` when valid, or `first_hi` so callers reject the string.
+priv fn doc_utf8_validate_span(bytes: [u8], from: u64, stop: u64, first_hi: u64) -> u64 {
+    if std.bytes.is_valid_utf8_range(bytes, from, stop) { stop } else { first_hi }
+}
+
+/// Finishes scanning a validated string starting at its first byte `>= 0x80`. Every preceding byte
+/// was ASCII, so UTF-8 validation begins at `first_hi` once a closing quote (or EOF) is reached;
+/// backslashes and raw control bytes return immediately so callers preserve `.Other` precedence.
+priv fn doc_str_stop_after_hi(bytes: [u8], first_hi: u64) -> u64 {
+    let stop: u64 = doc_str_stop_syntax(bytes, first_hi + 1u64)
+    if stop == bytes.len || bytes[stop] == '"' {
+        return doc_utf8_validate_span(bytes, first_hi, stop, first_hi)
+    }
+    stop
+}
+
+/// Bitmask of lanes that are a JSON string stop (`< 0x20`, `"`, `\`) or non-ASCII (`>= 0x80`).
+@inline(always) @overflow(wrap)
+priv fn doc_u8x32_validate_mask(x: simd<u8, 32>) -> u32 {
+    ((((x - std.simd.u8x32.splat(32u8)) | x) >= std.simd.u8x32.splat(128u8))
+        | (x == std.simd.u8x32.splat(34u8))
+        | (x == std.simd.u8x32.splat(92u8))).bitmask()
+}
+
+/// Bitmask of lanes that are a JSON string stop (`< 0x20`, `"`, `\`), ignoring bytes `>= 0x80`.
+@inline(always)
+priv fn doc_u8x32_syntax_mask(x: simd<u8, 32>) -> u32 {
+    ((x < std.simd.u8x32.splat(32u8))
+        | (x == std.simd.u8x32.splat(34u8))
+        | (x == std.simd.u8x32.splat(92u8))).bitmask()
+}
+
+/// Finds the first `'"'`, `'\\'`, control byte `< 0x20`, or byte `>= 0x80` at or after `from`,
+/// without validating UTF-8 on non-ASCII hits.
+// Guarded against wraparound by `p < n` and the remaining-length checks (`64`, `32`, `8`, `1`).
+@overflow(wrap)
+priv fn doc_str_stop_validate_raw(bytes: [u8], from: u64) -> u64 {
+    let n: u64 = bytes.len
+    let p: u64 = from
+    if p >= n { return n }
+    while n - p >= 64u64 {
+        let m0: u32 = doc_u8x32_validate_mask(std.simd.u8x32.load(bytes, p))
+        let m1: u32 = doc_u8x32_validate_mask(std.simd.u8x32.load(bytes, p + 32u64))
+        if (m0 | m1) != 0u32 {
+            if m0 != 0u32 { return p + m0.trailing_zeros().to_u64() }
+            return p + 32u64 + m1.trailing_zeros().to_u64()
+        }
+        p += 64u64
+    }
+    if n - p >= 32u64 {
+        let m: u32 = doc_u8x32_validate_mask(std.simd.u8x32.load(bytes, p))
+        if m != 0u32 { return p + m.trailing_zeros().to_u64() }
+        p += 32u64
+    }
+    while n - p >= 8u64 {
+        let w: u64 = std.bytes.load_u64_le(bytes, p)
+        let ev: u64 = doc_swar_str_ascii_stop(w) | (w & DOC_HIGH_BITS)
+        if ev != 0u64 { return p + (ev.trailing_zeros() >> 3u64) }
+        p += 8u64
+    }
+    while p < n {
+        let c: u8 = bytes[p]
+        if c >= 128u8 || c < ' ' || c == '"' || c == '\\' { return p }
+        p += 1u64
+    }
+    n
+}
+
+// Guarded against wraparound by `n >= 8 && from <= n - 8`.
+@inline(always) @overflow(wrap)
+priv fn doc_str_stop_validate_raw_short(bytes: [u8], from: u64) -> u64 {
+    let n: u64 = bytes.len
+    if n >= 8u64 && from <= n - 8u64 {
+        let w: u64 = std.bytes.load_u64_le(bytes, from)
+        let ev: u64 = doc_swar_str_ascii_stop(w) | (w & DOC_HIGH_BITS)
+        if ev != 0u64 { return from + (ev.trailing_zeros() >> 3u64) }
+        return doc_str_stop_validate_raw(bytes, from + 8u64)
+    }
+    doc_str_stop_validate_raw(bytes, from)
+}
+
+/// String stop scanner with deferred UTF-8 validation: scans for `'"'`, `'\\'`, control bytes
+/// `< 0x20`, and non-ASCII bytes `>= 0x80` via [[doc_str_stop_validate_raw]], delegating the
+/// first non-ASCII hit to [[doc_str_stop_after_hi]].
+@inline
+priv fn doc_str_stop_validate(bytes: [u8], from: u64) -> u64 {
+    let first: u64 = doc_str_stop_validate_raw(bytes, from)
+    if first >= bytes.len || bytes[first] < 128u8 { return first }
+    doc_str_stop_after_hi(bytes, first)
+}
+
+/// Syntax-only string stop scanner: finds the first '"', '\\', or control byte < 0x20 and skips
+/// bytes >= 0x80 without UTF-8 checks (same 64-byte SIMD / 16-byte SWAR / cold-tail bounds).
+/// Callers either hold `Utf8Check.Trusted` provenance (a Blood `str` from [[Doc.parse]]) or
+/// validate the whole span afterwards ([[doc_parse_string_slow]]).
+priv fn doc_str_stop_syntax(bytes: [u8], from: u64) -> u64 {
+    let n: u64 = bytes.len
+    let p: u64 = from
+    if p >= n { return n }
+    if n - p >= 32u64 {
+        let v32: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+        let vq: simd<u8, 32> = std.simd.u8x32.splat(34u8)
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(92u8)
+        while n - p >= 64u64 {
+            let x0: simd<u8, 32> = std.simd.u8x32.load(bytes, p)
+            let x1: simd<u8, 32> = std.simd.u8x32.load(bytes, p + 32u64)
+            let h0: simd<bool, 32> = (x0 < v32) | (x0 == vq) | (x0 == vb)
+            let h1: simd<bool, 32> = (x1 < v32) | (x1 == vq) | (x1 == vb)
+            let m0: u32 = h0.bitmask()
+            let m1: u32 = h1.bitmask()
+            if (m0 | m1) != 0u32 {
+                if m0 != 0u32 { return p + m0.trailing_zeros().to_u64() }
+                return p + 32u64 + m1.trailing_zeros().to_u64()
+            }
+            p += 64u64
+        }
+        while n - p >= 32u64 {
+            let x: simd<u8, 32> = std.simd.u8x32.load(bytes, p)
+            let m: u32 = ((x < v32) | (x == vq) | (x == vb)).bitmask()
+            if m != 0u32 { return p + m.trailing_zeros().to_u64() }
+            p += 32u64
+        }
+    }
+    while n - p >= 16u64 {
+        let h0: u64 = doc_swar_str_ascii_stop(std.bytes.load_u64_le(bytes, p))
+        let h1: u64 = doc_swar_str_ascii_stop(std.bytes.load_u64_le(bytes, p + 8u64))
+        if (h0 | h1) != 0u64 {
+            if h0 != 0u64 { return p + (h0.trailing_zeros() >> 3u64) }
+            return p + 8u64 + (h1.trailing_zeros() >> 3u64)
+        }
+        p += 16u64
+    }
+    while n - p >= 8u64 {
+        let h: u64 = doc_swar_str_ascii_stop(std.bytes.load_u64_le(bytes, p))
+        if h != 0u64 { return p + (h.trailing_zeros() >> 3u64) }
+        p += 8u64
+    }
+    while p < n {
+        let c: u8 = bytes[p]
+        if c < ' ' || c == '"' || c == '\\' { return p }
+        p += 1u64
+    }
+    n
+}
+
+/// Inline single-vector `u8x32` stop check dispatching to the wider SIMD scanners; keys and
+/// strings with a stop byte in the first 32 bytes finish in one load and bitmask.
+@inline(always)
+priv fn doc_str_stop_mode(bytes: [u8], from: u64, utf8: Utf8Check) -> u64 {
+    let n: u64 = bytes.len
+    if from >= n { return n }
+    if n - from >= 32u64 {
+        let x: simd<u8, 32> = std.simd.u8x32.load(bytes, from)
+        if utf8 is .Trusted {
+            let m: u32 = doc_u8x32_syntax_mask(x)
+            if m != 0u32 { return from + m.trailing_zeros().to_u64() }
+            return doc_str_stop_syntax(bytes, from + 32u64)
+        }
+        let m: u32 = doc_u8x32_validate_mask(x)
+        if m != 0u32 {
+            let pos: u64 = from + m.trailing_zeros().to_u64()
+            if bytes[pos] < 128u8 { return pos }
+            let sm: u32 = doc_u8x32_syntax_mask(x)
+            if sm != 0u32 {
+                let sp: u64 = from + sm.trailing_zeros().to_u64()
+                if bytes[sp] == '"' { return doc_utf8_validate_span(bytes, pos, sp, pos) }
+                return sp
+            }
+            return doc_str_stop_after_hi(bytes, pos)
+        }
+        return doc_str_stop_validate(bytes, from + 32u64)
+    }
+    if utf8 is .Trusted { return doc_str_stop_syntax(bytes, from) }
+    doc_str_stop_validate(bytes, from)
+}
+
+@cold priv fn doc_bad(bytes: [u8], pos: u64, expected: str) -> std.json.Bad {
+    let at: u64 = pos
+    std.json.Bad { at: pos, field: .None, expected: expected.clone(), found: std.json.lex(bytes, mut at) }
+}
+@cold priv fn doc_bad_val(bytes: [u8], pos: u64, expected: str) -> std.json.Bad {
+    let at = pos
+    doc_bad_tok(pos, expected, lex_value_token(bytes, mut at))
+}
+@cold priv fn doc_bad_tok(pos: u64, expected: str, found: std.json.Token) -> std.json.Bad {
+    std.json.Bad { at: pos, field: .None, expected: expected.clone(), found: found }
+}
+@cold priv fn doc_bad_depth(pos: u64, is_obj: bool, cap: u64) -> std.json.Bad {
+    std.json.Bad { at: pos, field: .None, expected: "at most ${cap} levels of nesting", found: if is_obj { .Open } else { .OpenList } }
+}
+
+// ---------------------------------------------------------------------------
+// Shape table helpers
+// ---------------------------------------------------------------------------

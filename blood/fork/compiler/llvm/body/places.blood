@@ -1,0 +1,2019 @@
+namespace compiler;
+
+pub fn pos_origin(fe: FnEmitter) -> Option<u32> {
+    match fe.at { Option.None => Option<u32>.None, Option.Some(value) => value.origin }
+}
+
+/// A staging slot that holds one copy of a baked fixed array or stageable struct: filled once,
+/// whole, from register `reg` (bound by a `LoadConstDef` of `def`).
+@derive(Copy)
+pub struct StagedConst { pub slot: u32, pub reg: u32, pub def: u32 }
+
+/// A register backed directly by a baked `const` struct's immutable `.rodata` global at byte
+/// offset `offset`: either a `LoadConstDef` root (`offset == 0`) or a chained `ExtractField`
+/// through non-compact fields of stageable non-union, non-`std.Box`, non-interior-mutable structs.
+@derive(Copy)
+pub struct StagedConstReg { pub reg: u32, pub def: u32, pub offset: u64 }
+
+@derive(Copy)
+priv enum StagedConstKind { Array, Struct }
+
+@derive(Copy)
+priv struct ExtractStep { priv base: u32, priv off: u64 }
+
+@derive(Copy)
+priv enum ExtractResolve { Unseen, Visiting, Bad, Ok { def: u32, off: u64 } }
+
+/// An explicit trap takes precedence over any unit metadata. A header without
+/// a local pool needs the backing proof from the constant shard.
+priv fn has_baked_const(cd: BirConstDef, memo: EmitMemo, kind: StagedConstKind) -> bool {
+    match cd.baked {
+        .Some(value) => value is .Value { .. }
+        .None => memo.mode is .Unit && match kind {
+            .Array => memo.syms.baked_arrays.contains(cd.def)
+            .Struct => memo.syms.baked_structs.contains(cd.def)
+        }
+    }
+}
+
+/// Whether `ty` is a non-union, non-`std.Box`, non-interior-mutable struct held in a register
+/// cell (`uses_reg_cell`) that reaches no headerless recursive-enum cell or nested `std.Box` on an
+/// owning path (`type_has_rec_cell_in`, fail-closed on missing rows).
+///
+/// Excluding `type_has_rec_cell_in` guarantees VM/native `@budget(max_heap_allocs)` parity:
+/// baked `str`, `buf<T>` (without recursive cells), and plain/non-recursive-enum payloads stay
+/// shared at `LoadConstDef` (0 heap allocs) in both LLVM and `eval_clone_const_cells`, whereas
+/// structs reaching recursive enum cells or `std.Box` allocate on `LoadConstDef` clone and must
+/// keep cloning uniformly until the VM mirrors struct staging.
+priv fn stageable_struct_ty(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    let tu = ty.to_u64()
+    if tu >= m.types.len() { return false }
+    let BirTypeNode.Struct { def } = m.types[tu] else { return false }
+    let Option.Some(row) = memo_struct_row(memo, def) else { return false }
+    let s = m.structs[row.to_u64()]
+    if s.repr is BirRepr.Union || s.interior_mut || is_std_box_struct(s.fields, s.field_ranges, m.types) {
+        return false
+    }
+    !interior_mut(m, mut memo, ty) && !type_has_rec_cell_in(m, memo, ty) && uses_reg_cell(m, mut memo, ty)
+}
+
+/// Whether `place` reads `slot` through a leading struct field projection.
+priv fn staged_struct_place_projects(place: BirPlace, slot: u32) -> bool {
+    place.root == slot && place.projections.len() > 0u64 && (place.projections[0] is BirProj.Field { .. })
+}
+
+/// Whether `place` names `slot` whole or through a leading struct field projection.
+priv fn staged_struct_place_reads(place: BirPlace, slot: u32) -> bool {
+    place.root == slot && (place.projections.len() == 0u64 || (place.projections[0] is BirProj.Field { .. }))
+}
+
+/// Whether `args` names `slot` at least once and every argument naming it passes it as a
+/// read-only place (whole or through a leading struct field projection).
+priv fn staged_struct_reads_by_call(args: Vec<BirCallArg>, slot: u32) -> bool {
+    let named = false
+    for a in args {
+        if a is BirCallArg.ByPlace { place, convention } && place.root == slot {
+            named = true
+            if !(convention is ParamConvention.Read) || !staged_struct_place_reads(place, slot) { return false }
+        }
+    }
+    named
+}
+
+/// How `inst` uses a candidate baked-struct staging `slot`. Enforces strict ownership and
+/// `BirValueUse.Consume`-only fill guards before delegating `BirOp.StorePlace` to
+/// `staged_const_slot_use` so `SlotUse.Fill` construction stays owned by the shared classifier.
+/// Rejects `Acquire`/`Inspect` fills, whole-slot `LoadPlace`, `Take`, `Replace`, `Lend`,
+/// `ScopeEnd`, mutable loans, writable slices, `BufGet { take: true }`, and non-`Read` call
+/// arguments.
+priv fn staged_const_struct_slot_use(f: BirFunction, m: BirModule, inst: BirInst, slot: u32) -> SlotUse {
+    if inst.ownership is Option.Some(value) {
+        match value {
+            OwnershipOp.Read { access, .. } | OwnershipOp.Copy { access, .. } => {
+                if !(inst.op is .LoadPlace { .. }) { return .Other }
+                if !staged_struct_place_projects(access_place(access), slot) { return SlotUse.Other }
+            }
+            .Fill { .. } => {
+                if !(matching_const_fill(inst, .ConsumeOnly) is .Some(fill) && fill.slot == slot) {
+                    return .Other
+                }
+            }
+            OwnershipOp.Drop { access, .. } => {
+                let ap = access_place(access)
+                return if ap.root == slot && ap.projections.len() == 0u64 { SlotUse.Drop } else { SlotUse.Other }
+            }
+            _ => return SlotUse.Other
+        }
+    }
+    match inst.op {
+        BirOp.StorePlace { .. } => staged_const_slot_use(f, m, inst, slot)
+        BirOp.LoadPlace { place, .. } => if staged_struct_place_projects(place, slot) { SlotUse.Indexed } else { SlotUse.Other }
+        BirOp.LendPlace { dst, place } => {
+            if staged_struct_place_reads(place, slot) && dst.to_u64() < f.reg_types.len() {
+                let lt = f.reg_types[dst.to_u64()].to_u64()
+                if lt < m.types.len() && m.types[lt] is .View { .. } { .Indexed } else { .Other }
+            } else { SlotUse.Other }
+        }
+        BirOp.BufLen { source, .. } => if source is BirBufRead.Place { place } && staged_struct_place_projects(place, slot) { SlotUse.Indexed } else { SlotUse.Other }
+        BirOp.BufGet { source, take, .. } => if !take && source is BirBufRead.Place { place } && staged_struct_place_projects(place, slot) { SlotUse.Indexed } else { SlotUse.Other }
+        BirOp.BufSlice { place, writable, .. } => if !writable && inst.ownership is Option.None && staged_struct_place_projects(place, slot) { SlotUse.Indexed } else { SlotUse.Other }
+        BirOp.SliceLen { place, .. } => if inst.ownership is Option.None && staged_struct_place_projects(place, slot) { SlotUse.Indexed } else { SlotUse.Other }
+        BirOp.Call { args, .. } | BirOp.CallFn { args, .. } => if staged_struct_reads_by_call(args, slot) { SlotUse.Indexed } else { SlotUse.Other }
+        _ => SlotUse.Other
+    }
+}
+
+/// Plans baked `const` fixed-array and struct staging for `f` in a single pre-scan and single
+/// instruction pass (allocating array- and struct-only tracking vectors only when `f` loads that
+/// kind of `const`):
+/// - **Fixed-array slots (`StagedConst`):** single-fill temp or local slots copied whole once from
+///   a single-def `LoadConstDef` of a baked, non-interior-mutable array whose every read fills such
+///   a slot (including multi-fill `Acquire` + `Consume` reservation/call chains such as
+///   `TABLE[i].0 == group`, `ITEMS[i] == want`, or `f(ITEMS[i], ITEMS[j])`, as well as `Acquire`
+///   fills terminated by `DropValue(Consume)` on early exits) and whose every other slot mention is
+///   a read-only index/view/buffer/call use accepted by `staged_const_slot_use` or its own whole
+///   drop (matching `eval_is_staged_const_array`). Index reads and read-only slices read the
+///   immutable `.rodata` global directly; the load, fills, drops, and stack slots emit nothing.
+///   Mutated locals, unconsumed `Acquire` chains, registers with any non-staged consumer, and
+///   interior-mutable arrays keep their stack copies.
+/// - **Struct registers (`StagedConstReg`):** single-def `LoadConstDef` of a baked stageable
+///   struct (plus chained `ExtractField` through non-compact fields of stageable structs) whose
+///   only reads are `ExtractField` (`ownership: None`), `DropValue(Consume)`, and at most one
+///   whole-slot `Consume` fill into an eligible staged struct slot.
+/// - **Struct slots (`StagedConst`):** single-fill temp or local slots filled from such a
+///   `LoadConstDef` and used only through field reads, read-only `ByPlace` calls (whole or
+///   field-projected), read-only `BufLen`/`BufGet`/`BufSlice`/`SliceLen`/`LendPlace` views, or
+///   their own whole drop. Multi-fill `Acquire` chains and structs reaching recursive enum cells
+///   or nested `std.Box` (`type_has_rec_cell_in`) stay excluded so allocation budgets match the
+///   BIR VM.
+///
+/// Array slots are emitted before struct slots, matching their prior combined ordering.
+pub fn plan_staged_consts(f: BirFunction, m: BirModule, mut memo: EmitMemo) -> (Vec<StagedConst>, Vec<StagedConstReg>) fails { BodyGap } {
+    let nslots = f.slots.len()
+    let nregs = f.reg_types.len()
+    if m.consts.len() == 0 || nregs == 0 { return ([], []) }
+    let is_mod = memo.mode is .Module
+    if is_mod && memo.module_consts.trap is .Some(_) { return ([], []) }
+    let has_arr = false
+    let has_struct = false
+    for bi in 0..f.blocks.len() {
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            if f.blocks[bi].insts[ii].op is .LoadConstDef { dst, .. } {
+                let du = dst.to_u64()
+                if du < nregs {
+                    let tu = f.reg_types[du].to_u64()
+                    if tu < m.types.len() {
+                        match m.types[tu] {
+                            .Array { .. } => if nslots > 0 { has_arr = true }
+                            .Struct { .. } => has_struct = true
+                            _ => ()
+                        }
+                        if has_struct && (has_arr || nslots == 0) { break }
+                    }
+                }
+            }
+        }
+        if has_struct && (has_arr || nslots == 0) { break }
+    }
+    if !has_arr && !has_struct { return ([], []) }
+    if !is_mod && const_trap(m) is .Some(_) { return ([], []) }
+
+    let fills: Vec<u64> = Vec.filled(nslots, 0)
+    let srcs: Vec<u32> = Vec.filled(nslots, 0)
+    let ok: Vec<bool> = Vec.filled(nslots, true)
+    let used: Vec<bool> = Vec.filled(nslots, false)
+    let defs: Vec<u64> = Vec.filled(nregs, 0)
+    let reads: Vec<u64> = Vec.filled(nregs, 0)
+    let consts: Vec<Option<u32>> = Vec.filled(nregs, .None)
+    let reg_bad: Vec<bool> = Vec.filled(nregs, false)
+    let arr_saw_acquire: Vec<bool> = if has_arr { Vec.filled(nregs, false) } else { [] }
+    let arr_saw_consume: Vec<bool> = if has_arr { Vec.filled(nregs, false) } else { [] }
+    let extract_reads: Vec<u64> = if has_struct { Vec.filled(nregs, 0) } else { [] }
+    let fill_count: Vec<u64> = if has_struct { Vec.filled(nregs, 0) } else { [] }
+    let fill_slot: Vec<u32> = if has_struct { Vec.filled(nregs, 0) } else { [] }
+    let parents: Vec<Option<ExtractStep>> = if has_struct { Vec.filled(nregs, .None) } else { [] }
+    let sc_defs: Vec<u32> = Vec.new()
+    let sc_reads: Vec<u32> = Vec.new()
+    let sc_slots: Vec<u32> = Vec.new()
+    let sc_own_slots: Vec<u32> = Vec.new()
+
+    for b in f.blocks {
+        for inst in b.insts {
+            sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
+            home_push_operands(inst.op, mut sc_defs, mut sc_reads, mut sc_slots)
+            for d in sc_defs {
+                let du = d.to_u64()
+                if du >= nregs { continue }
+                defs[du] += 1
+                if inst.op is .LoadConstDef { def_hash, .. } {
+                    consts[du] = .Some(def_hash)
+                    if inst.ownership is .Some(_) { reg_bad[du] = true }
+                }
+            }
+            for r in sc_reads {
+                if r.to_u64() < nregs { reads[r.to_u64()] += 1 }
+            }
+            if inst.ownership is .Some(_) {
+                if own_def_reg(inst.ownership) is .Some(od) && od.to_u64() < nregs {
+                    reg_bad[od.to_u64()] = true
+                }
+                if own_read_reg(inst.ownership) is .Some(or) {
+                    let oru = or.to_u64()
+                    if oru < nregs {
+                        let orty = f.reg_types[oru].to_u64()
+                        if orty < m.types.len() {
+                            match m.types[orty] {
+                                .Array { .. } if has_arr => match staged_const_own_read(inst, or, .Owning) {
+                                    .Fill => ()
+                                    .ConsumeDrop => arr_saw_consume[oru] = true
+                                    .Reject => reg_bad[oru] = true
+                                }
+                                .Struct { .. } if has_struct => {
+                                    if staged_const_own_read(inst, or, .ConsumeOnly) is .Reject {
+                                        reg_bad[oru] = true
+                                    }
+                                }
+                                _ => reg_bad[oru] = true
+                            }
+                        } else {
+                            reg_bad[oru] = true
+                        }
+                    }
+                }
+                sc_own_slots.clear()
+                own_slots(inst.ownership, mut sc_own_slots)
+                for os in sc_own_slots {
+                    let osu = os.to_u64()
+                    if osu < nslots && f.slots[osu].id == os {
+                        let osty = f.slots[osu].ty.to_u64()
+                        if osty < m.types.len() {
+                            let relevant = match m.types[osty] {
+                                .Array { .. } => has_arr
+                                .Struct { .. } => has_struct
+                                _ => false
+                            }
+                            if relevant && !sc_slots.contains(os) { sc_slots.push(os) }
+                        }
+                    }
+                }
+            }
+            if has_struct && inst.op is .ExtractField { dst, base_ty, base, field_idx } {
+                let bu = base.to_u64()
+                let du = dst.to_u64()
+                if inst.ownership is .None && dst != base && bu < nregs && du < nregs && base_ty == f.reg_types[bu] && stageable_struct_ty(m, mut memo.abi, base_ty) {
+                    let valid_field = match m.types[base_ty.to_u64()] {
+                        .Struct { def: sdef } => match memo_struct_row(memo.abi, sdef) {
+                            .Some(row) => {
+                                let fs = m.structs[row.to_u64()].fields
+                                field_idx < fs.len() && same_bir_ty(m, fs[field_idx].ty, f.reg_types[du])
+                            }
+                            .None => false
+                        }
+                        _ => false
+                    }
+                    if valid_field {
+                        extract_reads[bu] += 1
+                        let dty = f.reg_types[du]
+                        // Compact 32-bit C handle fields are narrower in `.rodata` than in Blood
+                        // cells, so stop chaining and let `push_extract_field` widen the load.
+                        if compact_field(m, memo.abi, base_ty, dty) is .None && stageable_struct_ty(m, mut memo.abi, dty) {
+                            if field_offset(m, mut memo.abi, base_ty, field_idx) is .Some(off) {
+                                parents[du] = .Some(ExtractStep { base, off })
+                            }
+                        }
+                    } else {
+                        reg_bad[bu] = true
+                    }
+                } else if bu < nregs {
+                    reg_bad[bu] = true
+                }
+            }
+            for si in 0..sc_slots.len() {
+                let s = sc_slots[si]
+                let dup = for pi in 0..si { if sc_slots[pi] == s { break true } } else { false }
+                if dup { continue }
+                let su = s.to_u64()
+                if su >= nslots || f.slots[su].id != s { continue }
+                let sty = f.slots[su].ty.to_u64()
+                if sty >= m.types.len() { continue }
+                let (is_struct_slot, use_kind): (bool, SlotUse) = match m.types[sty] {
+                    .Struct { .. } if has_struct => (true, staged_const_struct_slot_use(f, m, inst, s))
+                    .Array { .. } if has_arr => (false, staged_const_slot_use(f, m, inst, s))
+                    _ => continue
+                }
+                match use_kind {
+                    .Fill { src, mode } => {
+                        fills[su] += 1
+                        srcs[su] = src
+                        if src.to_u64() < nregs {
+                            let ru = src.to_u64()
+                            if is_struct_slot {
+                                fill_count[ru] += 1
+                                fill_slot[ru] = s
+                            } else {
+                                match mode {
+                                    .Acquire => arr_saw_acquire[ru] = true
+                                    .Consume => arr_saw_consume[ru] = true
+                                }
+                            }
+                        }
+                    }
+                    .Indexed => used[su] = true
+                    .Drop => ()
+                    .Other => ok[su] = false
+                }
+            }
+        }
+        if term_read(b.term) is .Some(r) && r.to_u64() < nregs {
+            reads[r.to_u64()] += 1
+            reg_bad[r.to_u64()] = true
+        }
+    }
+
+    let staged: Vec<StagedConst> = []
+    let staged_regs: Vec<StagedConstReg> = []
+    if has_arr {
+        let reg_staged_fills: Vec<u64> = Vec.filled(nregs, 0)
+        let arr_cands: Vec<u64> = []
+        for i in 0..nslots {
+            let s = f.slots[i]
+            let r = srcs[i].to_u64()
+            if r >= nregs { continue }
+            let sty = s.ty.to_u64()
+            if sty >= m.types.len() { continue }
+            let slot_state = StagedArraySlot { slot_idx: i, fills: fills[i], ok: ok[i], used: used[i] }
+            if staged_array_slot_eligible(s, slot_state, f.reg_types[r])
+                && consts[r] is .Some(_) && m.types[sty] is .Array { .. } {
+                reg_staged_fills[r] += 1
+                arr_cands.push(i)
+            }
+        }
+        for i in arr_cands {
+            let s = f.slots[i]
+            let r = srcs[i].to_u64()
+            let .Some(def) = consts[r] else { continue }
+            let reg_state = StagedArrayReg {
+                defs: defs[r],
+                reads: reads[r],
+                staged_fills: reg_staged_fills[r],
+                bad: reg_bad[r],
+                saw_acquire: arr_saw_acquire[r],
+                saw_consume: arr_saw_consume[r],
+            }
+            if staged_array_reg_eligible(reg_state) && !has_interior_mut(m, memo.abi, s.ty) {
+                let crow = memo_const_row_or_gap(m, memo, def)?
+                let cd = m.consts[crow]
+                if s.ty == cd.ty && has_baked_const(cd, memo, .Array) {
+                    staged.push(StagedConst { slot: s.id, reg: srcs[i], def })
+                }
+            }
+        }
+    }
+    if has_struct {
+        let resolved: Vec<ExtractResolve> = Vec.filled(nregs, .Unseen)
+        for ru in 0..nregs {
+            let .Some(def) = consts[ru] else { continue }
+            if defs[ru] != 1u64 || reg_bad[ru] || fill_count[ru] > 1u64 { continue }
+            if reads[ru] != extract_reads[ru] + fill_count[ru] { continue }
+            if extract_reads[ru] == 0u64 && fill_count[ru] == 0u64 { continue }
+            let rty = f.reg_types[ru]
+            if !stageable_struct_ty(m, mut memo.abi, rty) { continue }
+            let crow = memo_const_row_or_gap(m, memo, def)?
+            let cd = m.consts[crow]
+            if rty != cd.ty || !has_baked_const(cd, memo, .Struct) || memo_static_const_text(m, memo, def) is .Some(_) { continue }
+            if fill_count[ru] == 1u64 {
+                let sid = fill_slot[ru]
+                let su = sid.to_u64()
+                if su >= nslots { continue }
+                let slot = f.slots[su]
+                if slot.id != sid || !staged_const_slot_eligible(slot) || !ok[su] || !used[su] || fills[su] != 1u64 || srcs[su].to_u64() != ru || slot.ty != rty {
+                    continue
+                }
+                staged.push(StagedConst { slot: sid, reg: ru.to_u32(), def })
+            }
+            resolved[ru] = .Ok { def, off: 0u64 }
+            if extract_reads[ru] > 0u64 {
+                staged_regs.push(StagedConstReg { reg: ru.to_u32(), def, offset: 0u64 })
+            }
+        }
+        if staged_regs.len() > 0u64 {
+            for du in 0..nregs {
+                if !(resolved[du] is .Unseen) || parents[du] is .None { continue }
+                let cur = du
+                let chain: Vec<u64> = []
+                let outcome: ExtractResolve = .Bad
+                for _ in 0..(nregs + 1u64) {
+                    match resolved[cur] {
+                        .Ok { def, off } => { outcome = .Ok { def, off }; break }
+                        .Bad | .Visiting => { outcome = .Bad; break }
+                        .Unseen => {
+                            let can_chain = defs[cur] == 1u64 && !reg_bad[cur] && fill_count[cur] == 0u64
+                                && extract_reads[cur] > 0u64 && reads[cur] == extract_reads[cur]
+                            if !can_chain { outcome = .Bad; break }
+                            let .Some(step) = parents[cur] else { outcome = .Bad; break }
+                            resolved[cur] = .Visiting
+                            chain.push(cur)
+                            cur = step.base.to_u64()
+                        }
+                    }
+                }
+                while chain.len() > 0u64 {
+                    let node = chain.pop() ?? break
+                    match (outcome, parents[node]) {
+                        (.Ok { def, off }, .Some(step)) => match checked_add(off, step.off) {
+                            .Some(total) => {
+                                outcome = .Ok { def, off: total }
+                                resolved[node] = outcome
+                                staged_regs.push(StagedConstReg { reg: node.to_u32(), def, offset: total })
+                            }
+                            .None => {
+                                outcome = .Bad
+                                resolved[node] = .Bad
+                            }
+                        }
+                        _ => {
+                            outcome = .Bad
+                            resolved[node] = .Bad
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (staged, staged_regs)
+}
+
+/// The staged baked-struct entry backing register `reg`, if any.
+pub fn staged_const_reg_of(c: FnCtx, reg: u32) -> Option<StagedConstReg> {
+    for sr in c.staged_regs { if sr.reg == reg { break Option<StagedConstReg>.Some(sr) } } else { Option<StagedConstReg>.None }
+}
+
+/// The baked `const` the staged copy in `slot` stands for, if it is one.
+pub fn staged_def(c: FnCtx, slot: u32) -> Option<u32> {
+    for s in c.staged { if s.slot == slot { break Option<u32>.Some(s.def) } } else { Option<u32>.None }
+}
+
+/// Whether `reg` is backed by a staged constant: its `LoadConstDef` emits nothing.
+pub fn staged_reg(c: FnCtx, reg: u32) -> bool {
+    for s in c.staged { if s.reg == reg { return true } }
+    for sr in c.staged_regs { if sr.reg == reg { return true } }
+    false
+}
+
+/// Whether `place` is a staged copy's whole slot: its fill and drop emit nothing.
+pub fn staged_whole(c: FnCtx, place: BirPlace) -> bool {
+    place.projections.len() == 0 && staged_def(c, place.root) is Option.Some
+}
+
+/// The `.rodata` global an index/field read, read-only slice, or read-only whole-struct borrow of
+/// a staged copy reads in place of the slot.
+pub fn staged_const_base(c: FnCtx, m: BirModule, memo: EmitMemo, place: BirPlace) -> Option<str> fails { BodyGap } {
+    let root = place.root.to_u64()
+    if root >= c.f.slots.len() { return Option<str>.None }
+    let ty = c.f.slots[root].ty.to_u64()
+    if ty >= m.types.len() { return Option<str>.None }
+    let ok = match m.types[ty] {
+        BirTypeNode.Struct { .. } => staged_struct_place_reads(place, place.root)
+        _ => staged_reads_const_place(place, place.root)
+    }
+    if !ok { return Option<str>.None }
+    match staged_def(c, place.root) {
+        Option.Some(def) => Option<str>.Some(memo_const_symbol(m, memo, def)?),
+        Option.None => Option<str>.None
+    }
+}
+
+/// Whether `place` reads strictly inside a staged baked `.rodata` constant without crossing a
+/// pointer dereference or union field: every `str` baked into a constant blob
+/// (`compiler/llvm/ir/consts.blood`) has `cap == 0` (never heap-owned, SSO, or
+/// `STR_CAP_BORROWED`), so loading
+/// its `(ptr, len)` pair with literal `cap = 0` skips `@__blood_retain_*` and `str_rehome_insts`
+/// and lets LLVM fold downstream `cap`-guarded retain/drop checks away.
+priv fn staged_const_read_only_place(c: FnCtx, fe: FnEmitter, m: BirModule, place: BirPlace) -> bool {
+    if place.projections.len() == 0 { return false }
+    let root = place.root.to_u64()
+    if root >= fe.frame.slots.len() || root >= c.f.slots.len() || !(fe.frame.slots[root] is SlotStorage.Ptr) { return false }
+    let ty = c.f.slots[root].ty.to_u64()
+    if ty >= m.types.len() { return false }
+    let ok = match m.types[ty] {
+        BirTypeNode.Struct { .. } => staged_struct_place_projects(place, place.root)
+        _ => staged_reads_const_place(place, place.root)
+    }
+    if !ok || staged_def(c, place.root) is Option.None { return false }
+    for pr in place.projections { if pr is BirProj.Deref | BirProj.UnionField { return false } }
+    true
+}
+
+/// Loads a `str` directly from a baked `.rodata` constant address `ptr` with literal `cap = 0`.
+priv fn emit_staged_const_str_load(mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: EmitMemo, dst: u32, ptr: str, dst_ty: u32) {
+    let n = fresh_tmp(mut fe)
+    emit_slice_pair_load(mut out, fe, m, mut memo.abi, "lcs", "lcs", n, ptr, dst_ty)
+    push_str_handle(mut out, mut fe, dst, ir_id("%lcsp_", n), ir_id("%lcsl_", n), "0")
+}
+
+/// The bounds guard at a temp the surrounding arm already allocated, so the guard's names share
+/// its number.
+/// Emit `@__blood_trap_bounds(site, idx, len)` on 64-bit targets, keeping compact 32-bit Wasm
+/// `@__blood_trap_bounds_check(site)` untouched.
+pub fn rt_bounds_trap_idx(mut out: str, mut fe: FnEmitter, idx: str, len: str) {
+    if fe.bounds is BoundsPolicy.Unchecked {
+        inst_push(mut out, fe, "  unreachable")
+    } else if fe.signal_safe {
+        emit_ir0(mut out, fe, SIGNAL_TRAP_IR, 0)
+    } else if fe.ptr_width is PtrWidth.B32 {
+        rt_bounds_trap(mut out, mut fe)
+    } else {
+        let site = emitter_site(mut fe, pos_origin(fe))
+        emit_ir3(mut out, fe, "  call void @__blood_trap_bounds(ptr ~0, i64 ~1, i64 ~2) #1\n  unreachable\n", 0, site, idx, len)
+    }
+}
+
+pub fn bounds_branch_at(mut out: str, mut fe: FnEmitter, n: u64, idx: str, len: str) {
+    emit_ir2(mut out, fe, "  %oob_~n = icmp uge i64 ~0, ~1\n  br i1 %oob_~n, label %idx_trap_~n, label %idx_ok_~n~T\nidx_trap_~:", n, idx, len)
+    rt_bounds_trap_idx(mut out, mut fe, idx, len)
+    emit_ir0(mut out, fe, "idx_ok_~:", n)
+}
+
+pub fn bounds_branch(mut out: str, mut fe: FnEmitter, idx: str, len: str) {
+    let n = fresh_tmp(mut fe)
+    bounds_branch_at(mut out, mut fe, n, idx, len)
+}
+
+/// Whether a container length loaded on `PtrWidth.B32` is strictly below `2^32`.
+/// Non-ZST elements occupy at least one byte each in 32-bit linear memory; zero-sized elements
+/// keep unbounded `i64` lengths.
+@derive(Copy)
+pub enum B32LenRange {
+    Under2Pow32
+    Unbounded
+}
+
+priv fn b32_len_range_for(m: BirModule, mut memo: AbiMemo, ty: u32) -> B32LenRange {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Slice { elem } | BirTypeNode.Buf { elem } =>
+            if type_size_align(m, mut memo, elem).size > 0 { B32LenRange.Under2Pow32 } else { B32LenRange.Unbounded }
+        BirTypeNode.Str => B32LenRange.Under2Pow32
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => b32_len_range_for(m, mut memo, elem)
+        _ => B32LenRange.Unbounded
+    }
+}
+
+priv fn ptr_idx_ty(w: PtrWidth) -> str {
+    if w is PtrWidth.B32 { "i32" } else { "i64" }
+}
+
+/// `base` advanced `off` bytes: `base` itself at byte 0, else `name` defined as one `i8` GEP. A
+/// typed GEP through a `%S_`/`%E_` typedef repeats the type's name on every line for the same
+/// address, which InstCombine rewrites to this byte offset anyway.
+pub fn byte_gep(mut out: str, fe: FnEmitter, name: str, base: str, off: u64) -> str {
+    if off == 0 { return base.clone() }
+    out.push("  "); out.push(name); out.push(" = getelementptr inbounds i8, ptr "); out.push(base); out.push(", "); out.push(ptr_idx_ty(fe.ptr_width)); out.push(" "); out.push_u64(off); push_inst_end(mut out, fe)
+    name.clone()
+}
+
+/// A pointer to field `i` of the struct or tuple `ty` at `base`: [[compiler.byte_gep]] at the
+/// field's layout offset, or the typedef's member when the layout has no answer.
+pub fn field_gep(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo, ty: u32, i: u64, name: str, base: str) -> str {
+    match field_offset(m, mut memo.abi, ty, i) {
+        .Some(off) => byte_gep(mut out, fe, name, base, off)
+        .None => {
+            out.push("  "); out.push(name); out.push(" = getelementptr inbounds "); push_ty_fast(mut out, m, mut memo, ty); out.push(", ptr "); out.push(base); out.push(", "); out.push(ptr_idx_ty(fe.ptr_width)); out.push(" 0, i32 "); out.push_u64(field_slot(m, mut memo.abi, ty, i)); push_inst_end(mut out, fe)
+            name.clone()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct B32LenLoadSpec { priv gep_dst: view str, priv dst: view str, priv agg_ty: view str, priv base_ptr: view str }
+
+priv fn emit_b32_len_load(mut out: str, fe: FnEmitter, spec: B32LenLoadSpec, range: B32LenRange) {
+    match range {
+        B32LenRange.Under2Pow32 => emit_ir4(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr ~2, i32 0, i32 1\n  ~3 = load i64, ptr ~0, align 8, !range !{i64 0, i64 4294967296}\n", 0, spec.gep_dst, spec.agg_ty, spec.base_ptr, spec.dst)
+        B32LenRange.Unbounded => emit_ir4(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr ~2, i32 0, i32 1\n  ~3 = load i64, ptr ~0, align 8\n", 0, spec.gep_dst, spec.agg_ty, spec.base_ptr, spec.dst)
+    }
+}
+
+priv fn emit_slice_len_load(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMemo, gep_dst: str, dst: str, base_ptr: str, ty: u32) {
+    if fe.ptr_width is PtrWidth.B32 {
+        emit_b32_len_load(mut out, fe, B32LenLoadSpec { gep_dst, dst, agg_ty: "{ ptr, i64 }", base_ptr }, b32_len_range_for(m, mut memo, ty))
+    } else {
+        emit_ir3(mut out, fe, "  ~0 = getelementptr inbounds { ptr, i64 }, ptr ~1, i64 0, i32 1\n  ~2 = load i64, ptr ~0, align 8\n", 0, gep_dst, base_ptr, dst)
+    }
+}
+
+priv fn emit_slice_pair_load(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMemo, prefix: str, agg: str, n: u64, base_ptr: str, ty: u32) {
+    if fe.ptr_width is PtrWidth.B32 {
+        emit_ir2(mut out, fe, "  %~0p_~n = load ptr, ptr ~1, align 4\n", n, prefix, base_ptr)
+        emit_slice_len_load(mut out, fe, m, mut memo, "%${prefix}lp_$n", "%${prefix}l_$n", base_ptr, ty)
+    } else {
+        emit_ir3(mut out, fe, "  %~0_~n = load { ptr, i64 }, ptr ~2, align 8\n  %~1p_~n = extractvalue { ptr, i64 } %~0_~n, 0\n  %~1l_~n = extractvalue { ptr, i64 } %~0_~n, 1\n", n, agg, prefix, base_ptr)
+    }
+}
+
+/// Name the element pointer and its optional narrow index after the place projection.
+priv fn emit_index_gep(mut out: str, fe: FnEmitter, tag: str, n: u64, elem_llvm: str, base: str, idx: str) -> str {
+    let dst = "%gep_${tag}_$n"
+    emit_unsigned_gep(mut out, fe, dst, "%gepi_${tag}_$n", elem_llvm, base, idx)
+    dst
+}
+
+pub fn place_ptr(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace) -> (str, u32) fails { BodyGap } {
+    walk_place(mut out, mut fe, c, m, mut memo, place, false)?
+}
+
+/// Follow a thin `view T` (`ptr`) when a consumer expects the underlying `T` place directly.
+pub fn deref_thin_view_ptr(mut out: str, mut fe: FnEmitter, m: BirModule, move ptr: str, ty: u32) -> (str, u32) {
+    if m.types[ty.to_u64()] is BirTypeNode.View { elem } && !view_is_pair(m, elem) {
+        let n = fresh_tmp(mut fe)
+        let dst = ir_id("%vderef_", n)
+        push_ir_load(mut out, fe, dst, "ptr", ptr, ptr_bytes(fe.ptr_width))
+        (dst, elem)
+    } else { (ptr, ty) }
+}
+
+/// Only an actual C field (or an indexed element of it) uses compact storage.
+/// In particular, an ordinary [Ptr; N] and a local Ptr still have 8-byte strides.
+priv fn compact_field(m: BirModule, memo: AbiMemo, parent: u32, ty: u32) -> Option<u64> {
+    if memo.ptr is .B64 || parent.to_u64() >= m.types.len() { return .None }
+    let .Struct { def } = m.types[parent.to_u64()] else { return .None }
+    let row = memo_struct_row(memo, def) ?? return .None
+    compact_c_words(m, memo, m.structs[row.to_u64()].repr, ty)
+}
+
+/// Compact C pointer slot count for a field of enum `def`'s `variant`, or
+/// `.None` for non-C, recursive cell, or 64-bit storage.
+priv fn compact_variant_field(
+    m: BirModule, memo: AbiMemo, def: u32, variant: u32, ty: u32,
+) -> Option<u64> {
+    if memo.ptr is .B64 { return .None }
+    let row = memo_enum_row(memo, def) ?? return .None
+    let e = m.enums[row.to_u64()]
+    if variant.to_u64() >= e.variants.len() { return .None }
+    compact_c_words(m, memo, variant_layout_repr(m, e, variant), ty)
+}
+
+/// Whether storing `fields` under layout `repr` cannot trap narrowing a compact
+/// C pointer field on 32-bit targets. Fails closed on out-of-range registers or types.
+priv fn fields_narrow_trap_free(
+    m: BirModule, memo: AbiMemo, f: BirFunction, repr: BirRepr, fields: Vec<u32>,
+) -> bool {
+    for r in fields {
+        let ru = r.to_u64()
+        if ru >= f.reg_types.len() { return false }
+        let rty = f.reg_types[ru]
+        if rty.to_u64() >= m.types.len() { return false }
+        if compact_c_words(m, memo, repr, rty) is .Some(n) && n > 0 { return false }
+    }
+    true
+}
+
+/// Whether `MakeStruct` into `dst` cannot trap narrowing a compact C pointer
+/// field on 32-bit targets. Fails closed on non-struct or unknown destinations,
+/// mismatched field counts (unions take at most one initializer), or bad regs/types.
+priv fn make_struct_narrow_trap_free(
+    m: BirModule, memo: AbiMemo, f: BirFunction, dst: u32, fields: Vec<u32>,
+) -> bool {
+    if memo.ptr is .B64 { return true }
+    let du = dst.to_u64()
+    if du >= f.reg_types.len() { return false }
+    let dty = f.reg_types[du].to_u64()
+    if dty >= m.types.len() { return false }
+    let .Struct { def } = m.types[dty] else { return false }
+    let row = memo_struct_row(memo, def) ?? return false
+    let s = m.structs[row.to_u64()]
+    let count_ok = if s.repr is .Union { fields.len() <= 1 } else { fields.len() == s.fields.len() }
+    if !count_ok { return false }
+    fields_narrow_trap_free(m, memo, f, s.repr, fields)
+}
+
+/// Whether `MakeEnum` for `def`'s `variant` cannot trap narrowing a compact C
+/// pointer field on 32-bit targets. Fails closed on unknown enums, out-of-range
+/// variants, mismatched field counts, or out-of-range registers and types.
+priv fn make_enum_narrow_trap_free(
+    m: BirModule, memo: AbiMemo, f: BirFunction, def: u32, variant: u32, fields: Vec<u32>,
+) -> bool {
+    if memo.ptr is .B64 { return true }
+    let row = memo_enum_row(memo, def) ?? return false
+    let e = m.enums[row.to_u64()]
+    let vi = variant.to_u64()
+    if vi >= e.variants.len() || fields.len() != e.variants[vi].fields.len() { return false }
+    fields_narrow_trap_free(m, memo, f, variant_layout_repr(m, e, variant), fields)
+}
+
+/// A register whose source has a narrower representation must own a copy.
+priv fn compact_place(m: BirModule, memo: AbiMemo, f: BirFunction, place: BirPlace) -> bool {
+    if memo.ptr is .B64 { return false }
+    if place.root.to_u64() >= f.slots.len() { return false }
+    let ty = f.slots[place.root.to_u64()].ty
+    for proj in place.projections {
+        let next = projection_ty(proj)
+        let is_compact = match proj {
+            .Field | .UnionField => compact_field(m, memo, ty, next) is .Some
+            .Variant { variant_idx, .. } => ty.to_u64() < m.types.len()
+                && m.types[ty.to_u64()] is .Enum { def }
+                && compact_variant_field(m, memo, def, variant_idx, next) is .Some
+            .Index | .Deref => false
+        }
+        if is_compact { return true }
+        ty = next
+    }
+    false
+}
+
+@derive(Copy)
+priv enum CWordCopy { Load, Store }
+
+/// Convert one handle or a fixed array between the record and a Blood cell.
+/// Use a loop for arrays so the amount of IR is independent of the extent.
+priv fn copy_c_words(mut out: str, mut fe: FnEmitter, direction: CWordCopy, count: u64, field: str, cell: str) {
+    if count == 0 { return }
+    let n = fresh_tmp(mut fe)
+    let narrow = field.clone()
+    let wide = cell.clone()
+    if count > 1 {
+        fe.looped = true
+        emit_ir0(mut out, fe, "  br label %cw_pre_~n\ncw_pre_~:  br label %cw_loop_~n\ncw_loop_~:  %cw_i_~n = phi i32 [ 0, %cw_pre_~n ], [ %cw_next_~n, %cw_step_~n ]\n", n)
+        emit_ir2(mut out, fe, "  %cw32_~n = getelementptr i32, ptr ~0, i32 %cw_i_~n\n  %cw64_~n = getelementptr i64, ptr ~1, i32 %cw_i_~n\n", n, field, cell)
+        narrow = ir_id("%cw32_", n)
+        wide = ir_id("%cw64_", n)
+    }
+    match direction {
+        CWordCopy.Load => emit_ir2(mut out, fe, "  %cw_raw_~n = load i32, ptr ~0, align 4\n  %cw_bits_~n = freeze i32 %cw_raw_~n\n  %cw_addr_~n = zext i32 %cw_bits_~n to i64\n  store i64 %cw_addr_~n, ptr ~1, align 8\n", n, narrow, wide)
+        CWordCopy.Store => {
+            emit_ir1(mut out, fe, "  %cw_addr_~n = load i64, ptr ~0, align 8\n  %cw_bad_~n = icmp ugt i64 %cw_addr_~n, 4294967295\n", n, wide)
+            emit_ir0(mut out, fe, "  br i1 %cw_bad_~n, label %cw_trap_~n, label %cw_ok_~n~T\ncw_trap_~:  call void @llvm.trap()\n  unreachable\ncw_ok_~:", n)
+            emit_ir1(mut out, fe, "  %cw_bits_~n = trunc i64 %cw_addr_~n to i32\n  store i32 %cw_bits_~n, ptr ~0, align 4\n", n, narrow)
+        }
+    }
+    if count > 1 {
+        emit_ir1(mut out, fe, "  br label %cw_step_~n\ncw_step_~:  %cw_next_~n = add nuw i32 %cw_i_~n, 1\n  %cw_done_~n = icmp eq i32 %cw_next_~n, ~0\n  br i1 %cw_done_~n, label %cw_end_~n, label %cw_loop_~n\ncw_end_~:", n, ir_id("", count))
+    }
+}
+
+/// A call reading a C field by place needs a Blood-sized argument cell. A
+/// mutable or escaping borrow cannot point into a temporary copy.
+priv fn read_call_place(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace) -> (str, u32) fails { BodyGap } {
+    let (ptr, ty, compact) = walk_storage(mut out, mut fe, c, m, mut memo, place, false)?
+    let .Some(count) = compact else { return (ptr, ty) }
+    let cell = ir_id("%cw_arg_", fresh_tmp(mut fe))
+    c_push_entry_alloca(mut fe, cell, mem_ty(m, mut memo, ty), 8)
+    copy_c_words(mut out, mut fe, CWordCopy.Load, count, ptr, cell)
+    (cell, ty)
+}
+
+pub fn walk_place(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace, mutable: bool) -> (str, u32) fails { BodyGap } {
+    let (ptr, ty, compact) = walk_storage(mut out, mut fe, c, m, mut memo, place, mutable)?
+    if compact is .Some { fail BodyGap { reason: "cannot borrow a 32-bit C pointer field as a 64-bit Blood handle; copy it to a local first" } }
+    (ptr, ty)
+}
+
+/// A niche enum has no `%E_` struct: its one dataful field sits at offset 0, so a variant
+/// projection through it is the enum's own pointer. `variant_idx` and `field_idx` are in range
+/// because `verify_fn` checks every `BirProj.Variant` against the module's enum table
+/// (`VerifyRule.VariantRange`, `VerifyRule.FieldRange`).
+priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace, mutable: bool) -> (str, u32, Option<u64>) fails { BodyGap } {
+    let compact: Option<u64> = .None
+    let root = place.root.to_u64()
+    let ty = c.f.slots[root].ty
+    let first: u64 = 0
+    let ptr: str = match fe.frame.slots[root] {
+        SlotStorage.Ptr { name } => {
+            let resolved: str = if mutable { name.clone() } else { match staged_const_base(c, m, memo, place)? {
+                Option.Some(value) => value,
+                Option.None => name.clone()
+            } }
+            if resolved.len() == 0u64 { fail BodyGap { reason: "staged const slot has no writable storage" } }
+            resolved
+        }
+        .Dead => fail BodyGap { reason: "dead slot ${place.root} has no storage" }
+        SlotStorage.IndirectPtr { cell } => {
+            if mutable { fail BodyGap { reason: "mutable walk of a borrowed pointer slot" } }
+            let ln = fresh_tmp(mut fe)
+            emit_ir1(mut out, fe, "  %lp_~n = load ptr, ptr ~0, align ~p\n", ln, cell)
+            ir_id("%lp_", ln)
+        }
+        // A thin view parameter's leading `Deref` is the `T*` it arrived as: no load.
+        SlotStorage.SsaView { ptr: vp, cell } => if place.projections.len() > 0 && place.projections[0] is BirProj.Deref { elem_ty, .. } {
+            first = 1
+            ty = elem_ty
+            vp.clone()
+        } else { cell.clone() }
+        SlotStorage.SsaSlice { ptr: base, len } => {
+            if place.projections.len() == 0 { fail BodyGap { reason: "SSA slice is not addressable" } }
+            let (index, elem_ty, bounds, step): (u32, u32, Bounds, u64) = match place.projections[0] {
+                BirProj.Index { index, elem_ty, bounds } => (index, elem_ty, bounds, 1u64)
+                BirProj.Deref { elem_ty: _, mutable: _ } => {
+                    if place.projections.len() >= 2 && place.projections[1] is BirProj.Index { index, elem_ty, bounds } {
+                        (index, elem_ty, bounds, 2u64)
+                    } else { fail BodyGap { reason: "a deref of an unpacked view is not a place" } }
+                }
+                _ => fail BodyGap { reason: "invalid slice projection" }
+            }
+            let idx = reg_ssa(fe, index)
+            if !(bounds is Bounds.Proved) { bounds_branch(mut out, mut fe, idx, len) }
+            let n = fresh_tmp(mut fe)
+            first = step
+            ty = elem_ty
+            emit_index_gep(mut out, fe, "s", n, mem_ty(m, mut memo, elem_ty), base, idx)
+        }
+    }
+    for i in first..place.projections.len() {
+        let n = fresh_tmp(mut fe)
+        if compact is .Some(words) {
+            let through_wrapper = words == 1
+                && ty.to_u64() < m.types.len()
+                && m.types[ty.to_u64()] is .Struct { def }
+                && memo_struct_row(memo.abi, def) is .Some(row)
+                && bir_transparent_single_field(m, m.structs[row.to_u64()]) is .Some(actual)
+                && place.projections[i] is .Field { field_idx: 0, field_ty }
+                && same_bir_ty(m, actual, field_ty)
+                && m.types[actual.to_u64()] is .Struct
+                && compact_c_words(m, memo.abi, .C { nopad: false }, actual) == .Some(1u64)
+            if through_wrapper {
+                ty = projection_ty(place.projections[i])
+                continue
+            }
+            if !(place.projections[i] is .Index) {
+                fail BodyGap {
+                    reason: "cannot project through a compact C pointer; copy the handle first",
+                }
+            }
+        }
+        match place.projections[i] {
+            BirProj.Field { field_idx, field_ty } => {
+                compact = compact_field(m, memo.abi, ty, field_ty)
+                ptr = field_gep(mut out, fe, m, mut memo, ty, field_idx, ir_id("%gep_f_", n), ptr)
+                ty = field_ty
+            }
+            BirProj.UnionField { field_ty, .. } => {
+                compact = compact_field(m, memo.abi, ty, field_ty)
+                ty = field_ty
+            }
+            BirProj.Variant { variant_idx, field_idx, field_ty } => match m.types[ty.to_u64()] {
+                BirTypeNode.Enum { def } => {
+                    let layout = body_layout(m, mut memo.abi, def)?
+                    if is_cell_niche(m, memo.abi, def, layout) {
+                        let row = body_enum_row(memo.abi, def)?
+                        if !is_cell(m.enums[row], m, variant_idx) { fail BodyGap { reason: "a cell-niche variant place must name the cell variant" } }
+                        let off = variant_field_byte_offset(m, mut memo.abi, def, variant_idx, field_idx) ?? fail BodyGap { reason: "a variant place names a field its variant's layout lacks" }
+                        let data = row_data_ptr(mut out, fe, m, mut memo.abi, row, variant_idx, ptr, n)
+                        ptr = byte_gep(mut out, fe, ir_id("%vfield_", n), data, off)
+                        ty = field_ty
+                    } else if layout_is_niche(layout) { ty = field_ty
+                    } else if enum_abi_kind(m, mut memo.abi, def) is Option.Some(EnumAbiKind.Fieldless { .. }) {
+                        let fsa = layout_or_gap(m, mut memo.abi, field_ty, "a fieldless variant place")?
+                        if fsa.size != 0 { fail BodyGap { reason: "a fieldless variant place must be zero-sized" } }
+                        let voff = require_variant_payload_offset(m, mut memo.abi, def, variant_idx)?
+                        let off = variant_field_byte_offset(m, mut memo.abi, def, variant_idx, field_idx) ?? fail BodyGap { reason: "a variant place names a field its variant's layout lacks" }
+                        ptr = byte_gep(mut out, fe, ir_id("%vfield_", n), ptr, voff + off)
+                        ty = field_ty
+                    } else {
+                        let _ = require_tagged(m, mut memo, def, "a variant place")?
+                        let voff = require_variant_payload_offset(m, mut memo.abi, def, variant_idx)?
+                        let off = variant_field_byte_offset(m, mut memo.abi, def, variant_idx, field_idx) ?? fail BodyGap { reason: "a variant place names a field its variant's layout lacks" }
+                        let row = body_enum_row(memo.abi, def)?
+                        let cell = is_cell(m.enums[row], m, variant_idx)
+                        let vrepr = variant_layout_repr(m, m.enums[row], variant_idx)
+                        compact = compact_c_words(m, memo.abi, vrepr, field_ty)
+                        ptr = if cell {
+                            let pay = byte_gep(mut out, fe, ir_id("%variant_", n), ptr, voff)
+                            let data = row_data_ptr(mut out, fe, m, mut memo.abi, row, variant_idx, pay, n)
+                            byte_gep(mut out, fe, ir_id("%vfield_", n), data, off)
+                        } else { byte_gep(mut out, fe, ir_id("%vfield_", n), ptr, voff + off) }
+                        ty = field_ty
+                    }
+                }
+                _ => fail BodyGap { reason: "non-enum variant" }
+            }
+            BirProj.Index { index, elem_ty, bounds } => {
+                let idx = reg_ssa(fe, index)
+                match m.types[ty.to_u64()] {
+                    BirTypeNode.Array { elem: _, len } => {
+                        if !(bounds is Bounds.Proved) { bounds_branch(mut out, mut fe, idx, ir_id("", len.to_u64())) }
+                        if compact is .Some {
+                            let words = compact_c_words(m, memo.abi, BirRepr.C { nopad: false }, elem_ty) ?? fail BodyGap { reason: "invalid C pointer array element" }
+                            compact = .Some(words)
+                            emit_ir3(mut out, fe, "  %gepi_a_~n = trunc i64 ~0 to i32\n  %gep_a_~n = getelementptr [~2 x i32], ptr ~1, i32 %gepi_a_~n\n", n, idx, ptr, ir_id("", words))
+                        } else {
+                            let idx_val: str = if fe.ptr_width is .B32 {
+                                emit_ir1(mut out, fe, "  %gepi_a_~n = trunc i64 ~0 to i32\n", n, idx)
+                                ir_id("%gepi_a_", n)
+                            } else { idx }
+                            let idx_ty = ptr_idx_ty(fe.ptr_width)
+                            out.push("  %gep_a_"); out.push_u64(n); out.push(" = "); out.push(unsigned_gep_op(fe.ptr_width)); push_ty_fast(mut out, m, mut memo, ty); out.push(", ptr "); out.push(ptr); out.push(", "); out.push(idx_ty); out.push(" 0, "); out.push(idx_ty); out.push(" "); out.push(idx_val); push_inst_end(mut out, fe)
+                        }
+                        ptr = ir_id("%gep_a_", n)
+                    }
+                    BirTypeNode.Slice { elem: _ } => {
+                        if !(bounds is Bounds.Proved) {
+                            emit_slice_pair_load(mut out, fe, m, mut memo.abi, "sl", "slv", n, ptr, ty)
+                            bounds_branch(mut out, mut fe, idx, ir_id("%sll_", n))
+                        } else { emit_ir1(mut out, fe, "  %slp_~n = load ptr, ptr ~0, align ~p\n", n, ptr) }
+                        ptr = emit_index_gep(mut out, fe, "s", n, mem_ty(m, mut memo, elem_ty), ir_id("%slp_", n), idx)
+                    }
+                    BirTypeNode.Buf { elem: _ } => {
+                        let need_cow = mutable && !buf_is_non_static_at(fe, c, place, i)
+                        let (hdr, len, cap): (str, str, str) = if fe.ptr_width is PtrWidth.B32 {
+                            emit_ir1(mut out, fe, "  %bf~n_h = load ptr, ptr ~0, align 4\n", n, ptr)
+                            let l: str = if !(bounds is Bounds.Proved) || need_cow {
+                                let spec_gep_dst = "%bf${n}_lp"
+                                let spec_dst = "%bf${n}_l"
+                                let spec_agg_ty = handle_ty()
+                                emit_b32_len_load(mut out, fe, B32LenLoadSpec { gep_dst: spec_gep_dst, dst: spec_dst, agg_ty: spec_agg_ty, base_ptr: ptr }, b32_len_range_for(m, mut memo.abi, ty))
+                                "%bf${n}_l"
+                            } else { "" }
+                            let cp: str = if need_cow {
+                                emit_ir1(mut out, fe, "  %bf~n_cp = getelementptr inbounds ~h, ptr ~0, i32 0, i32 2\n  %bf~n_c = load i64, ptr %bf~n_cp, align 8\n", n, ptr)
+                                "%bf${n}_c"
+                            } else { "" }
+                            ("%bf${n}_h", l, cp)
+                        } else {
+                            buf_handle_load(mut out, fe, ir_id("bf", n), ptr)
+                        }
+                        if !(bounds is Bounds.Proved) { bounds_branch_at(mut out, mut fe, n, idx, len) }
+                        if need_cow {
+                            let (sym, site): (str, str) = buf_cow_at(mut fe, c, m, mut memo, ty)?
+                            hdr = buf_static_guard(mut out, mut fe, "bf", n, ptr, hdr, len, cap, sym, site, ir_id("bf_pre_", n), ir_id("bf_wr_", n), true)
+                        }
+                        ptr = emit_index_gep(mut out, fe, "b", n, mem_ty(m, mut memo, elem_ty), hdr, idx)
+                    }
+                    _ => fail BodyGap { reason: "not indexable" }
+                }
+                ty = elem_ty
+            }
+            BirProj.Deref { elem_ty, mutable: _ } => {
+                if !view_is_pair(m, elem_ty) {
+                    emit_ir1(mut out, fe, "  %deref_~n = load ptr, ptr ~0, align ~p\n", n, ptr)
+                    ptr = ir_id("%deref_", n)
+                }
+                ty = elem_ty
+            }
+        }
+    }
+    (ptr, ty, compact)
+}
+
+pub fn ssa_slice(fe: FnEmitter, place: BirPlace) -> Option<SlotStorage> {
+    if place_is_whole_or_deref(place) && fe.frame.slots[place.root.to_u64()] is SlotStorage.SsaSlice { ptr, len } {
+        Option<SlotStorage>.Some(SlotStorage.SsaSlice { ptr: ptr.clone(), len: len.clone() })
+    } else { Option<SlotStorage>.None }
+}
+
+/// A slice place's `{ ptr, len }`: its SSA pair, or the pair loaded from the slot it lives in.
+pub fn slice_slot_parts(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace) -> (str, str) fails { BodyGap } {
+    if place_is_whole_or_deref(place) && fe.frame.slots[place.root.to_u64()] is SlotStorage.SsaSlice { ptr, len } {
+        (ptr.clone(), len.clone())
+    } else {
+        let (sptr, pty): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
+        let n = fresh_tmp(mut fe)
+        emit_slice_pair_load(mut out, fe, m, mut memo.abi, "csl", "csl", n, sptr, pty)
+        (ir_id("%cslp_", n), ir_id("%csll_", n))
+    }
+}
+
+/// Whether `ty` is a `@repr(C, union)` struct, whose inactive bytes may be `undef` or `poison`.
+pub fn ty_is_union(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Struct { def } => match memo_struct_row(memo, def) {
+            Option.Some(at) => m.structs[at.to_u64()].repr is BirRepr.Union
+            Option.None => false
+        }
+        _ => false
+    }
+}
+
+/// Whether `place` projects through any `@repr(C, union)` member, including before trailing
+/// field, index or variant steps such as `u.pair.x` or `u.arr[i]`.
+pub fn place_has_union_field(place: BirPlace) -> bool {
+    for i in 0..place.projections.len() {
+        if place.projections[i] is BirProj.UnionField { .. } { break true }
+    } else { false }
+}
+
+priv const UNION_WALK_DEPTH: u32 = 32
+
+/// Strips a single outer `view` or `mut` wrapper from `ty`.
+pub fn peel_ref_ty(m: BirModule, ty: u32) -> u32 {
+    if ty.to_u64() >= m.types.len() { return ty }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => elem,
+        _ => ty,
+    }
+}
+
+priv fn struct_contains_union_seen(m: BirModule, memo: AbiMemo, def: u32, depth: u32, mut seen: Vec<u32>, mut spill: SpillU32Set) -> bool {
+    if depth > UNION_WALK_DEPTH { return true }
+    if spill_u32_has(seen, mut spill, def) { return false }
+    spill_u32_push(mut seen, mut spill, def)
+    if memo_struct_row(memo, def) is Option.Some(row) {
+        if m.structs[row.to_u64()].repr is BirRepr.Union { return true }
+        for f in m.structs[row.to_u64()].fields {
+            if ty_contains_union_seen(m, memo, f.ty, depth + 1, mut seen, mut spill) { return true }
+        }
+        return false
+    }
+    let Option.Some(row) = memo_enum_row(memo, def) else { return false }
+    for v in m.enums[row.to_u64()].variants {
+        for f in v.fields {
+            if ty_contains_union_seen(m, memo, f.ty, depth + 1, mut seen, mut spill) { return true }
+        }
+    }
+    false
+}
+
+priv fn ty_contains_union_seen(m: BirModule, memo: AbiMemo, ty: u32, depth: u32, mut seen: Vec<u32>, mut spill: SpillU32Set) -> bool {
+    if depth > UNION_WALK_DEPTH { return true }
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Struct { def } | BirTypeNode.Enum { def } => struct_contains_union_seen(m, memo, def, depth, mut seen, mut spill),
+        BirTypeNode.Array { elem, len } => len != 0 && ty_contains_union_seen(m, memo, elem, depth + 1, mut seen, mut spill),
+        BirTypeNode.Tuple { items } => {
+            for it in items {
+                if ty_contains_union_seen(m, memo, it, depth + 1, mut seen, mut spill) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Whether struct or enum `def` is a `@repr(C, union)` or contains one inline (directly or
+/// through nested structs, enums, tuples or non-empty fixed arrays). Cycle-safe; returns `false`
+/// for non-union records within `UNION_WALK_DEPTH`, and fails closed (`true`) past the cap.
+pub fn struct_contains_union(m: BirModule, memo: AbiMemo, def: u32, depth: u32) -> bool {
+    let seen: Vec<u32> = Vec.new()
+    let spill = SpillU32Set {}
+    struct_contains_union_seen(m, memo, def, depth, mut seen, mut spill)
+}
+
+/// Whether `ty` is or contains a `@repr(C, union)` inline. Cycle-safe; returns `false` for
+/// non-union types within `UNION_WALK_DEPTH`, and fails closed (`true`) past the cap.
+pub fn ty_contains_union(m: BirModule, memo: AbiMemo, ty: u32, depth: u32) -> bool {
+    let seen: Vec<u32> = Vec.new()
+    let spill = SpillU32Set {}
+    ty_contains_union_seen(m, memo, ty, depth, mut seen, mut spill)
+}
+
+/// Size and alignment of struct or enum definition `def`.
+pub fn def_size_align(m: BirModule, mut memo: AbiMemo, def: u32) -> TypeLayout {
+    if memo_struct_row(memo, def) is Option.Some {
+        return match struct_plan(m, mut memo, def) {
+            Option.Some { value } => value.total,
+            Option.None => TypeLayout { size: 0, align: 1 },
+        }
+    }
+    match enum_layout(m, mut memo, def) {
+        Option.Some(value) => value.total,
+        Option.None => TypeLayout { size: 0, align: 1 },
+    }
+}
+
+priv fn ty_may_have_padding_seen(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32, mut seen: Vec<u32>, mut spill: SpillU32Set) -> bool {
+    if depth > UNION_WALK_DEPTH { return true }
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. } => false,
+        BirTypeNode.Array { elem, len } => len != 0 && ty_may_have_padding_seen(m, mut memo, elem, depth + 1, mut seen, mut spill),
+        BirTypeNode.Tuple { items } => {
+            if items.len() == 0 { return true }
+            let no_align: Vec<u32> = Vec.new()
+            match plan_layout(m, mut memo, items, no_align, 0) {
+                Option.Some(plan) => { if plan.holes > 0 { return true } }
+                Option.None => { return true }
+            }
+            for it in items {
+                if ty_may_have_padding_seen(m, mut memo, it, depth + 1, mut seen, mut spill) { return true }
+            }
+            false
+        }
+        BirTypeNode.Struct { def } => {
+            if spill_u32_has(seen, mut spill, def) { return false }
+            spill_u32_push(mut seen, mut spill, def)
+            let Option.Some(row) = memo_struct_row(memo, def) else { return true }
+            if m.structs[row.to_u64()].fields.len() == 0 { return true }
+            let Option.Some(plan) = struct_plan(m, mut memo, def) else { return true }
+            if plan.holes > 0 { return true }
+            if m.structs[row.to_u64()].repr is BirRepr.Union { return false }
+            for f in m.structs[row.to_u64()].fields {
+                if ty_may_have_padding_seen(m, mut memo, f.ty, depth + 1, mut seen, mut spill) { return true }
+            }
+            false
+        }
+        BirTypeNode.Enum { def } => match enum_layout(m, mut memo, def) {
+            Option.Some(el) => match el.encoding {
+                EnumEncoding.Fieldless | EnumEncoding.Uninhabited => false,
+                EnumEncoding.Tagged | EnumEncoding.Niche { .. } => true,
+            },
+            Option.None => true,
+        },
+        _ => uses_reg_cell(m, mut memo, ty),
+    }
+}
+
+/// Whether writing a value of `ty` into a `@repr(C, union)` may copy unwritten padding or
+/// inactive variant bytes (`undef`/`poison`) into the union's storage.
+pub fn ty_may_have_padding(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32) -> bool {
+    let seen: Vec<u32> = Vec.new()
+    let spill = SpillU32Set {}
+    ty_may_have_padding_seen(m, mut memo, ty, depth, mut seen, mut spill)
+}
+
+@derive(Copy)
+priv enum X86CvttMode { Sse2, Avx }
+
+/// Returns the native lane width and LLVM intrinsic name for `mode`.
+priv fn X86CvttMode.spec(mode: X86CvttMode) -> (u32, str) {
+    match mode {
+        .Sse2 => (4, "llvm.x86.sse2.cvttps2dq")
+        .Avx => (8, "llvm.x86.avx.cvtt.ps2dq.256")
+    }
+}
+
+@derive(Copy)
+priv enum VecCastTarget { ToF32, X86F32ToI32(X86CvttMode), X86F32ToU32(X86CvttMode) }
+
+/// Selects the x86-64 `cvttps2dq` intrinsic width for saturating `f32 -> i32`/`u32` vector casts.
+/// Fails closed to `.None` on non-x86-64 targets, malformed `target_attrs`, `+soft-float`,
+/// disabled SSE2, or empty `target_attrs` paired with `SimdIsa.Generic`.
+priv fn x86_cvtt_mode(c: FnCtx, len: u32) -> Option<X86CvttMode> {
+    if !is_x86_64_target(c.target) { return .None }
+    let cpu = c.target_attrs.cpu.trim()
+    let feats = c.target_attrs.features.trim()
+    if cpu == "" && feats == "" {
+        return match fn_simd_isa(c.simd_isa, c.simd_features) {
+            .X86Avx2 | .X86Avx512Bw => if len >= 8 { .Some(.Avx) } else { .Some(.Sse2) }
+            .X86Ssse3 => .Some(.Sse2)
+            .Generic | .Neon | .NeonCrypto | .WasmSimd128 => .None
+        }
+    }
+    if split_cpu_spec(cpu).1 is .Some { return .None }
+    let .Some(entries) = parse_strict_attr_features(feats) else { return .None }
+    let st = x86_cpu_init_state(cpu)
+    for e in entries { x86_apply_feature(mut st, e.feat, e.toggle) }
+    if st.soft_float { return .None }
+    // A non-zero effective `@target_feature` mask appends `+avx512f,...` after
+    // `target_attrs.features`, guaranteeing AVX and SSE2 on this function.
+    if c.simd_features != 0 {
+        return if len >= 8 { .Some(.Avx) } else { .Some(.Sse2) }
+    }
+    if !st.sse2 { return .None }
+    if len >= 8 && st.avx { .Some(.Avx) } else { .Some(.Sse2) }
+}
+
+/// Converts `<len x float>` `sv` (`len` a power of two >= intrinsic width) using x86 `cvttps2dq`
+/// chunks, returning the `<len x i32>` SSA name whose out-of-range and NaN lanes hold `0x80000000`.
+/// Optional `range_attr` (e.g. `"range(i32 0, 256) "`) attaches proven integer lane bounds so
+/// LLVM 23 lowers downstream narrowing (`trunc` to `i8`/`i16`) to `vpackusdw`/`vpackuswb`.
+priv fn emit_x86_cvtt_chunks(
+    mut out: str, mut fe: FnEmitter, mode: X86CvttMode, len: u32, sv: str, range_attr: str,
+) -> str {
+    let (chunk, intr) = mode.spec()
+    let fvt = lane_ty_text("<", ">", "float", len)
+    let ivt = lane_ty_text("<", ">", "i32", len)
+    let k = fresh_tmp(mut fe)
+    if len == chunk {
+        let r = ir_id("%vcr_", k)
+        emit_ir4(mut out, fe, "  ~0 = call ~1~2 @~3(", 0, r, range_attr, ivt, intr)
+        emit_ir2(mut out, fe, "~0 ~1)\n", 0, fvt, sv)
+        return r
+    }
+    let half = len / 2
+    let hw = half.to_u64()
+    let mvt = lane_ty_text("<", ">", "i32", half)
+    let lo_in = ir_id("%vcl_", k)
+    let hi_in = ir_id("%vch_", k)
+    let lo_mask = lane_range_mask(0, hw)
+    let hi_mask = lane_range_mask(hw, hw)
+    emit_ir4(mut out, fe, "  ~0 = shufflevector ~1 ~2, ~1 poison, ~3 ", 0, lo_in, fvt, sv, mvt)
+    emit_ir1(mut out, fe, "~0\n", 0, lo_mask)
+    emit_ir4(mut out, fe, "  ~0 = shufflevector ~1 ~2, ~1 poison, ~3 ", 0, hi_in, fvt, sv, mvt)
+    emit_ir1(mut out, fe, "~0\n", 0, hi_mask)
+    let lo_out = emit_x86_cvtt_chunks(mut out, mut fe, mode, half, lo_in, range_attr)
+    let hi_out = emit_x86_cvtt_chunks(mut out, mut fe, mode, half, hi_in, range_attr)
+    let r = ir_id("%vcm_", k)
+    let full_mask = lane_range_mask(0, len.to_u64())
+    emit_ir4(mut out, fe, "  ~0 = shufflevector ~1 ~2, ~1 ~3, ", 0, r, mvt, lo_out, hi_out)
+    emit_ir2(mut out, fe, "~0 ~1\n", 0, ivt, full_mask)
+    r
+}
+
+priv fn x86_cvtt_range_attr(bounds: F32VecBounds) -> str {
+    if !bounds.no_nan { return "" }
+    let (.Some(l), .Some(h)) = (bounds.lo, bounds.hi) else { return "" }
+    if l < -2147483648.0f32 || h > 2147483520.0f32 || l > h { return "" }
+    let lo_i = l.to_i32()
+    let hi_i = h.to_i32()
+    if lo_i > hi_i || hi_i >= 2147483647i32 { return "" }
+    "range(i32 ${lo_i}, ${hi_i + 1i32}) "
+}
+
+priv fn emit_x86_cvtt_decl(mut fe: FnEmitter, mode: X86CvttMode) {
+    let (chunk, intr) = mode.spec()
+    let decl = "declare <$chunk x i32> @$intr(<$chunk x float>) nounwind readnone"
+    fe.traps.sites.push(c_decl(intr, decl))
+}
+
+@derive(Copy)
+priv struct F32VecBounds {
+    priv lo: Option<f32> = .None
+    priv hi: Option<f32> = .None
+    priv no_nan: bool = false
+}
+
+priv fn f32_vec_bounds_unknown() -> F32VecBounds { F32VecBounds {} }
+
+/// Finds the latest whole-slot `StorePlace` to `slot` strictly before `before_idx` in `insts`,
+/// failing closed on any partial write, call, swap, lend, or take of `slot`.
+priv fn f32_slot_last_store(insts: Vec<BirInst>, before_idx: u64, slot: u32) -> Option<(u64, u32)> {
+    let i = before_idx
+    while i > 0u64 {
+        i -= 1u64
+        match insts[i].op {
+            .StorePlace { place, src } => if place.root == slot {
+                return if place.projections.len() == 0u64 { .Some((i, src)) } else { .None }
+            }
+            .TakeSlot { slot: ts, .. } => if ts == slot { return .None }
+            .SwapPlaces { .. } | .LendPlace { .. } | .Call { .. } => return .None
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// Resolves a register through same-block `Copy` and whole-slot `LoadPlace` chains, returning
+/// `(def_idx, reg)` at the underlying producing instruction.
+priv fn f32_resolve_reg(
+    c: FnCtx, mut fe: FnEmitter, insts: Vec<BirInst>, at_idx: u64, reg: u32,
+) -> Option<(u64, u32)> {
+    let cur = reg
+    let limit = at_idx
+    let hops: u32 = 0u32
+    while hops < 8u32 {
+        hops += 1u32
+        let .Some(pos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, cur) else {
+            return .None
+        }
+        if pos.index >= limit { return .None }
+        match insts[pos.index].op {
+            .Copy { dst, src } if dst == cur => { cur = src; limit = pos.index }
+            .LoadPlace { dst, place } if dst == cur && place.projections.len() == 0u64 => {
+                let .Some((si, ssrc)) = f32_slot_last_store(insts, pos.index, place.root) else {
+                    return .Some((pos.index, cur))
+                }
+                cur = ssrc
+                limit = si
+            }
+            _ => return .Some((pos.index, cur))
+        }
+    }
+    .None
+}
+
+/// Extracts a finite `f32` scalar constant from `reg` (including `Unary.FloatNeg` and slot copies).
+priv fn f32_const_scalar(
+    c: FnCtx, mut fe: FnEmitter, insts: Vec<BirInst>, at_idx: u64, reg: u32, depth: u32,
+) -> Option<f32> {
+    if depth == 0u32 { return .None }
+    let (idx, r) = f32_resolve_reg(c, mut fe, insts, at_idx, reg)?
+    match insts[idx].op {
+        .Const { dst, value: .Scalar { scalar: .F32, bits } } if dst == r => {
+            let b = bits.to_u32()
+            if (b & 0x7f80_0000u32) == 0x7f80_0000u32 { return .None }
+            .Some(std.f32.from_bits(b))
+        }
+        .Unary { dst, op: .FloatNeg, src, .. } if dst == r => {
+            let v = f32_const_scalar(c, mut fe, insts, idx, src, depth - 1u32)?
+            .Some(-v)
+        }
+        _ => .None
+    }
+}
+
+/// Extracts a finite `f32` constant splat from vector register `reg`.
+priv fn f32_splat_const(
+    c: FnCtx, mut fe: FnEmitter, insts: Vec<BirInst>, at_idx: u64, reg: u32,
+) -> Option<f32> {
+    let (idx, r) = f32_resolve_reg(c, mut fe, insts, at_idx, reg)?
+    match insts[idx].op {
+        .LaneSplat { dst, src, .. } if dst == r => f32_const_scalar(c, mut fe, insts, idx, src, 4u32)
+        .Unary { dst, op: .FloatNeg, src, .. } if dst == r => {
+            let v = f32_splat_const(c, mut fe, insts, idx, src)?
+            .Some(-v)
+        }
+        _ => .None
+    }
+}
+
+priv fn f32_same_origin(
+    c: FnCtx, mut fe: FnEmitter, insts: Vec<BirInst>, at_idx: u64, a: u32, b: u32,
+) -> bool {
+    if a == b { return true }
+    match (f32_resolve_reg(c, mut fe, insts, at_idx, a), f32_resolve_reg(c, mut fe, insts, at_idx, b)) {
+        (.Some((ia, ra)), .Some((ib, rb))) => ia == ib && ra == rb
+        _ => false
+    }
+}
+
+/// Sound same-block lane bounds for an `f32` SIMD vector register, used on x86-64 to elide
+/// provably-dead overflow and NaN repair masks around `cvttps2dq`.
+priv fn x86_f32_reg_bounds(
+    c: FnCtx, mut fe: FnEmitter, insts: Vec<BirInst>, at_idx: u64, reg: u32, depth: u32,
+) -> F32VecBounds {
+    if depth == 0u32 { return f32_vec_bounds_unknown() }
+    let .Some((idx, r)) = f32_resolve_reg(c, mut fe, insts, at_idx, reg) else {
+        return f32_vec_bounds_unknown()
+    }
+    if f32_splat_const(c, mut fe, insts, idx + 1u64, r) is .Some(v) {
+        return F32VecBounds { lo: .Some(v), hi: .Some(v), no_nan: true }
+    }
+    match insts[idx].op {
+        .LaneOp { dst: .Some(d), kind: .Select, args, .. } if d == r && args.len() == 3u64 => {
+            let cond = args[0]; let tv = args[1]; let fv = args[2]
+            if f32_resolve_reg(c, mut fe, insts, idx, cond) is .Some((ci, cr)) {
+                if insts[ci].op is .LaneBinary { dst: cd, op, lhs, rhs, .. } && cd == cr {
+                    if f32_splat_const(c, mut fe, insts, ci, rhs) is .Some(k) {
+                        // `select(x < k, x, k)` (`min(x, k)`): ordered `<` maps NaN -> `k`.
+                        if (op is .Lt | .Le) && f32_same_origin(c, mut fe, insts, idx, tv, lhs)
+                            && f32_splat_const(c, mut fe, insts, idx, fv) is .Some(kf) && kf == k
+                        {
+                            let xb = x86_f32_reg_bounds(c, mut fe, insts, ci, lhs, depth - 1u32)
+                            let hi: Option<f32> = match xb.hi { .Some(h) if h < k => .Some(h), _ => .Some(k) }
+                            let lo: Option<f32> = match xb.lo { .Some(l) => .Some(if l < k { l } else { k }), .None => .None }
+                            return F32VecBounds { lo, hi, no_nan: true }
+                        }
+                        // `select(x > k, x, k)` (`max(x, k)`): ordered `>` maps NaN -> `k`.
+                        if (op is .Gt | .Ge) && f32_same_origin(c, mut fe, insts, idx, tv, lhs)
+                            && f32_splat_const(c, mut fe, insts, idx, fv) is .Some(kf) && kf == k
+                        {
+                            let xb = x86_f32_reg_bounds(c, mut fe, insts, ci, lhs, depth - 1u32)
+                            let lo: Option<f32> = match xb.lo { .Some(l) if l > k => .Some(l), _ => .Some(k) }
+                            let hi: Option<f32> = match xb.hi { .Some(h) => .Some(if h > k { h } else { k }), .None => .None }
+                            return F32VecBounds { lo, hi, no_nan: true }
+                        }
+                        // `select(x > k, k, x)`: clamps finite lanes <= `k`, preserves NaN.
+                        if (op is .Gt | .Ge) && f32_same_origin(c, mut fe, insts, idx, fv, lhs)
+                            && f32_splat_const(c, mut fe, insts, idx, tv) is .Some(kt) && kt == k
+                        {
+                            let xb = x86_f32_reg_bounds(c, mut fe, insts, ci, lhs, depth - 1u32)
+                            let hi: Option<f32> = match xb.hi { .Some(h) if h < k => .Some(h), _ => .Some(k) }
+                            let lo: Option<f32> = match xb.lo { .Some(l) => .Some(if l < k { l } else { k }), .None => .None }
+                            return F32VecBounds { lo, hi, no_nan: xb.no_nan }
+                        }
+                        // `select(x < k, k, x)`: clamps finite lanes >= `k`, preserves NaN.
+                        if (op is .Lt | .Le) && f32_same_origin(c, mut fe, insts, idx, fv, lhs)
+                            && f32_splat_const(c, mut fe, insts, idx, tv) is .Some(kt) && kt == k
+                        {
+                            let xb = x86_f32_reg_bounds(c, mut fe, insts, ci, lhs, depth - 1u32)
+                            let lo: Option<f32> = match xb.lo { .Some(l) if l > k => .Some(l), _ => .Some(k) }
+                            let hi: Option<f32> = match xb.hi { .Some(h) => .Some(if h > k { h } else { k }), .None => .None }
+                            return F32VecBounds { lo, hi, no_nan: xb.no_nan }
+                        }
+                    }
+                }
+            }
+            let tb = x86_f32_reg_bounds(c, mut fe, insts, idx, tv, depth - 1u32)
+            let fb = x86_f32_reg_bounds(c, mut fe, insts, idx, fv, depth - 1u32)
+            let lo: Option<f32> = match (tb.lo, fb.lo) {
+                (.Some(a), .Some(b)) => .Some(if a < b { a } else { b })
+                _ => .None
+            }
+            let hi: Option<f32> = match (tb.hi, fb.hi) {
+                (.Some(a), .Some(b)) => .Some(if a > b { a } else { b })
+                _ => .None
+            }
+            F32VecBounds { lo, hi, no_nan: tb.no_nan && fb.no_nan }
+        }
+        .LaneBinary { dst: d, op: .FloatAdd, lhs, rhs, .. } if d == r => {
+            let ab = x86_f32_reg_bounds(c, mut fe, insts, idx, lhs, depth - 1u32)
+            let bb = x86_f32_reg_bounds(c, mut fe, insts, idx, rhs, depth - 1u32)
+            // Compute in f64 and require <= 2147483520.0 (largest f32 < 2^31) so IEEE f32 rounding
+            // cannot cross 2^31.
+            let hi: Option<f32> = match (ab.hi, bb.hi) {
+                (.Some(a), .Some(b)) => {
+                    let s = a.to_f64() + b.to_f64()
+                    if s <= 2147483520.0 && s >= -2147483648.0 { .Some(s.to_f32()) } else { .None }
+                }
+                _ => .None
+            }
+            let lo: Option<f32> = match (ab.lo, bb.lo) {
+                (.Some(a), .Some(b)) => {
+                    let s = a.to_f64() + b.to_f64()
+                    if s >= -2147483648.0 && s <= 2147483520.0 { .Some(s.to_f32()) } else { .None }
+                }
+                _ => .None
+            }
+            F32VecBounds { lo, hi, no_nan: ab.no_nan && bb.no_nan }
+        }
+        _ => f32_vec_bounds_unknown()
+    }
+}
+
+/// Recovers a shared source `<len x float>` vector from `srcs[0..len]` when every scalar lane
+/// was extracted from the same `f32` vector (via `LaneGet` or an unbroken `to_array` slot load),
+/// returning its proven [[F32VecBounds]].
+priv fn x86_f32_srcs_bounds(
+    c: FnCtx, mut fe: FnEmitter, insts: Vec<BirInst>, cur_idx: u64, srcs: Vec<u32>,
+) -> F32VecBounds {
+    if srcs.len() == 0u64 { return f32_vec_bounds_unknown() }
+    let vec_reg: Option<(u64, u32)> = .None
+    for k in 0..srcs.len() {
+        let s = srcs[k]
+        let .Some(spos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, s) else {
+            return f32_vec_bounds_unknown()
+        }
+        if spos.index >= cur_idx { return f32_vec_bounds_unknown() }
+        let origin: (u64, u32) = match insts[spos.index].op {
+            .LaneGet { dst, src, .. } if dst == s => (spos.index, src)
+            .LoadPlace { dst, place } if dst == s && place.projections.len() == 1u64 => {
+                let .Some((si, ssrc)) = f32_slot_last_store(insts, spos.index, place.root) else {
+                    return f32_vec_bounds_unknown()
+                }
+                (si, ssrc)
+            }
+            _ => return f32_vec_bounds_unknown()
+        }
+        match vec_reg {
+            .None => { vec_reg = .Some(origin) }
+            .Some((pi, pr)) => {
+                if pi != origin.0 || pr != origin.1 {
+                    if !f32_same_origin(c, mut fe, insts, cur_idx, pr, origin.1) {
+                        return f32_vec_bounds_unknown()
+                    }
+                }
+            }
+        }
+    }
+    let .Some((vi, vr)) = vec_reg else { return f32_vec_bounds_unknown() }
+    x86_f32_reg_bounds(c, mut fe, insts, vi, vr, 6u32)
+}
+
+/// Emits saturating truncating `f32 -> i32` for `<len x float>` `sv` into `dst` on x86-64.
+/// Matches `std.f32.to_i32` for every `f32` bit pattern without `fptosi` poison: `cvttps2dq` yields
+/// `0x80000000` (`i32.MIN`) for `< -2^31`, `>= 2^31`, and NaN; XORing with `x >= 2^31` flips
+/// positive overflow to `0x7fffffff` (`i32.MAX`), and clearing NaN turns `0x80000000` into `0`.
+/// When `bounds` proves `x < 2^31` and/or non-NaN, dead masks are omitted; when only `x < 2^31`
+/// is proven, NaN repair uses `xor (uno ? 0x80000000 : 0)` so LLVM `DemandedBits` drops it
+/// automatically whenever bit 31 is truncated or masked off (e.g. `to_i16`, `to_u8`, `& 0xffff`).
+priv fn emit_x86_f32_to_i32_sat(
+    mut out: str, mut fe: FnEmitter, mode: X86CvttMode, len: u32, n: u64, sv: str, dst: str,
+    bounds: F32VecBounds,
+) {
+    emit_x86_cvtt_decl(mut fe, mode)
+    let raw = emit_x86_cvtt_chunks(mut out, mut fe, mode, len, sv, x86_cvtt_range_attr(bounds))
+    let fvt = lane_ty_text("<", ">", "float", len)
+    let ivt = lane_ty_text("<", ">", "i32", len)
+    let bvt = lane_ty_text("<", ">", "i1", len)
+    let no_pos_ovf: bool = match bounds.hi { .Some(h) => h < 2147483648.0f32, .None => false }
+    if no_pos_ovf && bounds.no_nan {
+        emit_ir3(mut out, fe, "  ~0 = bitcast ~1 ~2 to ~1\n", n, dst, ivt, raw)
+        return
+    }
+    if no_pos_ovf {
+        let sign = lane_splat_const("i32", len.to_u64(), "-2147483648")
+        emit_ir2(mut out, fe, "  %vcu_~n = fcmp uno ~0 ~1, ~1\n", n, fvt, sv)
+        emit_ir3(
+            mut out, fe, "  %vcum_~n = select ~0 %vcu_~n, ~1 ~2, ~1 zeroinitializer\n",
+            n, bvt, ivt, sign,
+        )
+        emit_ir3(mut out, fe, "  ~0 = xor ~1 ~2, %vcum_~n\n", n, dst, ivt, raw)
+        return
+    }
+    // 0x41E0000000000000 is exact +2^31 (2147483648.0f32), the first f32 above i32.MAX.
+    let lim = lane_splat_const("float", len.to_u64(), "0x41E0000000000000")
+    emit_ir3(mut out, fe, "  %vcg_~n = fcmp oge ~0 ~1, ~2\n", n, fvt, sv, lim)
+    emit_ir2(mut out, fe, "  %vcgm_~n = sext ~0 %vcg_~n to ~1\n", n, bvt, ivt)
+    if bounds.no_nan {
+        emit_ir3(mut out, fe, "  ~0 = xor ~1 ~2, %vcgm_~n\n", n, dst, ivt, raw)
+        return
+    }
+    emit_ir2(mut out, fe, "  %vco_~n = fcmp ord ~0 ~1, ~1\n", n, fvt, sv)
+    emit_ir2(mut out, fe, "  %vcom_~n = sext ~0 %vco_~n to ~1\n", n, bvt, ivt)
+    emit_ir2(mut out, fe, "  %vcx_~n = xor ~0 ~1, %vcgm_~n\n", n, ivt, raw)
+    emit_ir2(mut out, fe, "  ~0 = and ~1 %vcx_~n, %vcom_~n\n", n, dst, ivt)
+}
+
+/// Emits saturating truncating `f32 -> u32` for `<len x float>` `sv` into `dst` on x86-64.
+/// Matches `std.f32.to_u32` for every `f32` bit pattern without `fptoui` poison: clamping via
+/// `ogt(x, 0.0)` maps `<= 0` and NaN to `+0.0` (folding to `maxps`); subtracting `2^31` when
+/// `x >= 2^31` is exact on `[2^31, 2^32)` (Sterbenz) and stays `>= 2^31` on `[2^32, +inf]`;
+/// `cvttps2dq` converts `[0, 2^31)` cleanly, ORing `0x80000000` restores bit 31 for `x >= 2^31`,
+/// and ORing `sext(x >= 2^32)` saturates `[2^32, +inf]` to `0xffffffff` (`u32.MAX`).
+/// When `bounds` proves finite `[0.0, 2^31)` (non-NaN), `cvttps2dq` alone is exact.
+priv fn emit_x86_f32_to_u32_sat(
+    mut out: str, mut fe: FnEmitter, mode: X86CvttMode, len: u32, n: u64, sv: str, dst: str,
+    bounds: F32VecBounds,
+) {
+    emit_x86_cvtt_decl(mut fe, mode)
+    let fvt = lane_ty_text("<", ">", "float", len)
+    let ivt = lane_ty_text("<", ">", "i32", len)
+    let bvt = lane_ty_text("<", ">", "i1", len)
+    let no_pos_ovf: bool = match bounds.hi { .Some(h) => h < 2147483648.0f32, .None => false }
+    let no_neg: bool = match bounds.lo { .Some(l) => l >= 0.0f32, .None => false }
+    if no_pos_ovf && no_neg && bounds.no_nan {
+        let raw = emit_x86_cvtt_chunks(mut out, mut fe, mode, len, sv, x86_cvtt_range_attr(bounds))
+        emit_ir3(mut out, fe, "  ~0 = bitcast ~1 ~2 to ~1\n", n, dst, ivt, raw)
+        return
+    }
+    let w = len.to_u64()
+    // 0x41E0000000000000 is exact +2^31; 0x41F0000000000000 is exact +2^32 (first f32 > u32.MAX).
+    let half = lane_splat_const("float", w, "0x41E0000000000000")
+    let top = lane_splat_const("float", w, "0x41F0000000000000")
+    let sign = lane_splat_const("i32", w, "-2147483648")
+    let adj = ir_id("%vcua_", n)
+    emit_ir2(mut out, fe, "  %vcup_~n = fcmp ogt ~0 ~1, zeroinitializer\n", n, fvt, sv)
+    emit_ir3(
+        mut out, fe, "  %vcux_~n = select ~0 %vcup_~n, ~1 ~2, ~1 zeroinitializer\n",
+        n, bvt, fvt, sv,
+    )
+    emit_ir2(mut out, fe, "  %vcuh_~n = fcmp oge ~0 %vcux_~n, ~1\n", n, fvt, half)
+    emit_ir2(mut out, fe, "  %vcum_~n = fcmp oge ~0 %vcux_~n, ~1\n", n, fvt, top)
+    emit_ir3(
+        mut out, fe, "  %vcub_~n = select ~0 %vcuh_~n, ~1 ~2, ~1 zeroinitializer\n",
+        n, bvt, fvt, half,
+    )
+    emit_ir2(mut out, fe, "  ~0 = fsub ~1 %vcux_~n, %vcub_~n\n", n, adj, fvt)
+    let raw = emit_x86_cvtt_chunks(mut out, mut fe, mode, len, adj, "")
+    emit_ir2(mut out, fe, "  %vcuhm_~n = sext ~0 %vcuh_~n to ~1\n", n, bvt, ivt)
+    emit_ir2(mut out, fe, "  %vcumm_~n = sext ~0 %vcum_~n to ~1\n", n, bvt, ivt)
+    emit_ir2(mut out, fe, "  %vcus_~n = and ~0 %vcuhm_~n, ~1\n", n, ivt, sign)
+    emit_ir2(mut out, fe, "  %vcuo_~n = or ~0 ~1, %vcus_~n\n", n, ivt, raw)
+    emit_ir2(mut out, fe, "  ~0 = or ~1 %vcuo_~n, %vcumm_~n\n", n, dst, ivt)
+}
+
+/// Validates one scalar `BirOp.Cast` lane against `target`, returning its `(kind, src_scalar)`.
+priv fn vec_cast_src(
+    m: BirModule, fe: FnEmitter, target: VecCastTarget, kind: BirCastKind, src_ty: u32, dst_ty: u32,
+) -> Option<(BirCastKind, BirScalar)> {
+    if src_ty.to_u64() >= m.types.len() || dst_ty.to_u64() >= m.types.len() { return .None }
+    match target {
+        .ToF32 => {
+            if !(m.types[dst_ty.to_u64()] is .Scalar { scalar: .F32 }) { return .None }
+            match (kind, m.types[src_ty.to_u64()]) {
+                (.IntToFloatSigned, .Scalar { scalar: .I32 }) => .Some((kind, .I32))
+                (.IntToFloatUnsigned, .Scalar { scalar: .U32 }) => .Some((kind, .U32))
+                (.FloatExtend, .Scalar { scalar: .F16 }) if !fe.monotonic_contracts =>
+                    .Some((kind, .F16))
+                _ => .None
+            }
+        }
+        .X86F32ToI32 => {
+            if !(m.types[dst_ty.to_u64()] is .Scalar { scalar: .I32 }) { return .None }
+            match (kind, m.types[src_ty.to_u64()]) {
+                (.FloatToIntSatSigned, .Scalar { scalar: .F32 }) => .Some((kind, .F32))
+                _ => .None
+            }
+        }
+        .X86F32ToU32 => {
+            if !(m.types[dst_ty.to_u64()] is .Scalar { scalar: .U32 }) { return .None }
+            match (kind, m.types[src_ty.to_u64()]) {
+                (.FloatToIntSatUnsigned, .Scalar { scalar: .F32 }) => .Some((kind, .F32))
+                _ => .None
+            }
+        }
+    }
+}
+
+/// Fold an `[f32; N]` or (on x86-64) `[i32; N]`/`[u32; N]` (`N` in `{4, 8, 16}`) built
+/// element-by-element from same-block scalar casts into one vector conversion.
+///
+/// For `[f32; N]`, emitting `sitofp`/`uitofp`/`fpext` directly lets `InstCombine` fold
+/// `insertelement(extractelement)` back to the source vector and avoids LLVM 23's
+/// `WebAssemblyISelLowering::LowerConvertLow` bug (`llvm/llvm-project#129786`). For `[i32; N]` and
+/// `[u32; N]` on x86-64, LLVM 18-23 scalarize `fptosi.sat`/`fptoui.sat`, so this lowers `f32` to
+/// `i32`/`u32` via `cvttps2dq` plus mask repair while leaving earlier dead scalar casts to DCE.
+priv fn maybe_push_vec_cast_array(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
+    dst: u32, elems: Vec<u32>,
+) -> bool {
+    let dty = body_reg_ty(c, dst)
+    if dty.to_u64() >= m.types.len() { return false }
+    let .Array { elem, len } = m.types[dty.to_u64()] else { return false }
+    if len < 4 || len > 16 || !lane_is_pow2(len) || len.to_u64() != elems.len() { return false }
+    if elem.to_u64() >= m.types.len() { return false }
+    let target: VecCastTarget = match m.types[elem.to_u64()] {
+        .Scalar { scalar: .F32 } => .ToF32
+        .Scalar { scalar: .I32 } => .X86F32ToI32(x86_cvtt_mode(c, len) ?? return false)
+        .Scalar { scalar: .U32 } => .X86F32ToU32(x86_cvtt_mode(c, len) ?? return false)
+        _ => return false
+    }
+    let .Some(pos) = fe.at else { return false }
+    let bi = pos.block
+    if bi.to_u64() >= c.f.blocks.len() || c.f.blocks[bi.to_u64()].id != bi { return false }
+    let insts = c.f.blocks[bi.to_u64()].insts
+
+    let srcs: Vec<u32> = Vec.with_capacity(elems.len())
+    let want: Option<(BirCastKind, BirScalar)> = .None
+    for k in 0..elems.len() {
+        let r = elems[k]
+        if reg_is_dest_field(fe, r, dst, k) { return false }
+        let .Some(cast_pos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, r) else { return false }
+        let .Cast { dst: cdst, src_ty, dst_ty, kind, src } = insts[cast_pos.index].op else { return false }
+        if cdst != r { return false }
+        let .Some((ck, sc)) = vec_cast_src(m, fe, target, kind, src_ty, dst_ty) else {
+            return false
+        }
+        match want {
+            .None => { want = .Some((ck, sc)) }
+            .Some((_, prev_sc)) => if prev_sc != sc { return false }
+        }
+        if src.to_u64() >= fe.frame.regs.len() || fe.frame.regs[src.to_u64()].len() == 0 { return false }
+        if lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, src) is .Some(src_pos) && src_pos.index > cast_pos.index {
+            return false
+        }
+        srcs.push(src)
+    }
+
+    let .Some((kind, src_sc)) = want else { return false }
+    let src_sc_text = llvm_scalar(src_sc)
+    let n = fresh_tmp(mut fe)
+    let svt = lane_ty_text("<", ">", src_sc_text, len)
+    let dst_sc_text = match target { .ToF32 => "float", .X86F32ToI32 | .X86F32ToU32 => "i32" }
+    let dvt = lane_ty_text("<", ">", dst_sc_text, len)
+    let prev = "poison"
+    for k in 0..srcs.len() {
+        let cur = "%vci_${n}_${k}"
+        out.push("  "); out.push(cur); out.push(" = insertelement "); out.push(svt); out.push(" "); out.push(prev)
+        out.push(", "); out.push(src_sc_text); out.push(" "); out.push(fe.frame.regs[srcs[k].to_u64()]); out.push(", i32 "); out.push_u64(k)
+        push_inst_end(mut out, fe)
+        prev = cur
+    }
+    let fv = ir_id("%vcf_", n)
+    match target {
+        .ToF32 => emit_cast(
+            mut out, fe, kind, src_sc, CastOperands { sty: svt, dty: dvt, s: prev, d: fv },
+        )
+        .X86F32ToI32(mode) => {
+            let bounds = x86_f32_srcs_bounds(c, mut fe, insts, pos.index, srcs)
+            emit_x86_f32_to_i32_sat(mut out, mut fe, mode, len, n, prev, fv, bounds)
+        }
+        .X86F32ToU32(mode) => {
+            let bounds = x86_f32_srcs_bounds(c, mut fe, insts, pos.index, srcs)
+            emit_x86_f32_to_u32_sat(mut out, mut fe, mode, len, n, prev, fv, bounds)
+        }
+    }
+    let da = type_size_align(m, mut memo.abi, dty).align
+    store_lane_vec(mut out, fe, dst, dvt, fv, da)
+    true
+}
+
+pub fn push_fields(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, regs: Vec<u32>, prefix: str) fails { BodyGap } {
+    let dty = body_reg_ty(c, dst)
+    for i in 0..regs.len() {
+        if reg_is_dest_field(fe, regs[i], dst, i) {
+            finish_copy(mut out, mut fe, c, m, mut memo, regs[i], ir_id("%areg_", regs[i].to_u64()), CopyMode.Move)?
+            continue
+        }
+        let name: str = "%"; name.push(prefix); name.push("_"); name.push_u64(fresh_tmp(mut fe))
+        let ptr = field_gep(mut out, fe, m, mut memo, dty, i, name, ir_id("%areg_", dst.to_u64()))
+        if compact_field(m, memo.abi, dty, body_reg_ty(c, regs[i])) is .Some(count) {
+            copy_c_words(mut out, mut fe, CWordCopy.Store, count, ptr, ir_id("%areg_", regs[i].to_u64()))
+        } else { init_value(mut out, mut fe, c, m, mut memo, regs[i], ptr, CopyMode.Move)? }
+    }
+}
+
+pub fn push_take_slot(mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, slot: u32) fails { BodyGap } {
+    invalidate_union_caps_slot(mut out, fe, slot)
+    // A moved slice parameter kept as its SSA `{ ptr, len }` pair has no storage to load from or
+    // clear: the new owner takes the pair itself, and a slice owns nothing the frame would drop.
+    if slot.to_u64() >= fe.frame.slots.len() { fail BodyGap { reason: "take slot out of range" } }
+    if slot_ssa_slice(fe, slot) is Option.Some((ptr, len)) {
+        let dty = body_reg_ty(c, dst).to_u64()
+        if dty >= m.types.len() { fail BodyGap { reason: "take slot type out of range" } }
+        if m.types[dty] is BirTypeNode.Str { fail BodyGap { reason: "moved str view parameter" } }
+        emit_ir3(mut out, fe, "  %tksl_~n = insertvalue { ptr, i64 } poison, ptr ~0, 0\n  ~1 = insertvalue { ptr, i64 } %tksl_~n, i64 ~2, 1\n", dst.to_u64(), ptr, reg_ssa(fe, dst), len)
+        return
+    }
+    let ptr = slot_ptr(fe, slot)?
+    push_load(mut out, fe, c, m, mut memo, dst, ptr)?
+    consume_slot_place(mut out, fe, c, m, mut memo, slot, body_reg_ty(c, dst), ptr)
+}
+
+/// `slot` gave its whole value of type `ty` at `ptr` away (`TakeSlot`, or an escaping block's owning
+/// capture): a guarded slot clears its occupancy flag and an ordinary one that `needs_zero` zeroes
+/// the value, so the scope-exit drop never frees what the new owner holds. A borrowed slot is the
+/// caller's storage and is never written.
+pub fn consume_slot_place(mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, slot: u32, ty: u32, ptr: str) {
+    let s = c.f.slots[slot.to_u64()]
+    let flags = c.ownership.slots[slot.to_u64()]
+    if s.guarded { emit_ir1(mut out, fe, "  store i1 false, ptr %full_~0, align 1\n", 0, ir_id("", slot.to_u64())) }
+    else if !(s.ownership is BirSlotOwn.Lexical) && !flags.borrowed && flags.needs_zero { zero_value(mut out, fe, c, m, mut memo, ty, ptr, ValueStorage.Slot) }
+}
+
+pub fn place_is_str(m: BirModule, place: BirPlace, pty: u32) -> bool {
+    pty.to_u64() < m.types.len() && m.types[pty.to_u64()] is BirTypeNode.Str && !(place.projections.len() > 0 && place.projections[place.projections.len() - 1] is BirProj.Deref)
+}
+
+priv fn push_str_handle(mut out: str, mut fe: FnEmitter, dst: u32, ptr: str, len: str, cap: str) {
+    let n = fresh_tmp(mut fe)
+    if fe.ptr_width is PtrWidth.B32 {
+        emit_ir3(mut out, fe, "  %lvs0_~n = insertvalue ~s poison, ptr ~0, 0\n  %lvs0b_~n = insertvalue ~s %lvs0_~n, i32 0, 1\n  %lvs1_~n = insertvalue ~s %lvs0b_~n, i64 ~1, 2\n  %lvs2_~n = insertvalue ~s %lvs1_~n, i64 ~2, 3\n", n, ptr, len, cap)
+    } else {
+        emit_ir3(mut out, fe, "  %lvs0_~n = insertvalue ~s poison, ptr ~0, 0\n  %lvs1_~n = insertvalue ~s %lvs0_~n, i64 ~1, 1\n  %lvs2_~n = insertvalue ~s %lvs1_~n, i64 ~2, 2\n", n, ptr, len, cap)
+    }
+    emit_ir1(mut out, fe, "  store ~s %lvs2_~n, ptr ~0, align 8\n", n, ir_id("%areg_", dst.to_u64()))
+}
+
+pub fn push_view_str_as_owned(mut out: str, mut fe: FnEmitter, dst: u32, ptr: str, len: str) {
+    push_str_handle(mut out, mut fe, dst, ptr, len, str_cap_borrowed_word())
+}
+
+/// A borrowed read's copy borrows its lender's bytes: every inline `str` it holds (directly, in a
+/// field, an element or a live variant, never behind a buffer or a cell) is rewritten by the type's
+/// `__blood_rehome_<t>` to point at `src`'s storage as `STR_CAP_BORROWED`, so a view taken of the
+/// copy names the lender (which outlives the loan), not a register cell, and a clone copies deeply.
+pub fn rehome_borrowed_strs(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, src: str) fails { BodyGap } {
+    if !c.ownership.regs[dst.to_u64()].borrowed { return }
+    let ty = body_reg_ty(c, dst)
+    if !uses_reg_cell(m, mut memo.abi, ty) || !holds_inline_str(m, ty, mut memo.abi) { return }
+    rehome_strs_at(mut out, mut fe, c, m, mut memo, ty, "%areg_$dst", src)?
+}
+
+/// Rewrites the `ty` copy at `d` to borrow the inline `str`s of the value at `s`; `d` and `s` are
+/// never the same storage, or the rewrite would overwrite the very bytes it points at.
+pub fn rehome_strs_at(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, d: str, s: str) fails { BodyGap } {
+    if ty.to_u64() >= m.types.len() { fail BodyGap { reason: "rehome type out of range" } }
+    if m.types[ty.to_u64()] is BirTypeNode.Str {
+        let n = fresh_tmp(mut fe)
+        for line in str_rehome_insts(d, s, "rh${n}_", fe.ptr_width).split("\n") { if line.len() > 0 { inst_push(mut out, fe, line) } }
+    } else { glue_rehome(mut out, mut fe, c, m, mut memo, ty, d, s)? }
+}
+
+@derive(Copy)
+priv enum PlaceLoadHome {
+    None,
+    BorrowPlace { slot: u32 },
+    InlinePlace,
+    BorrowedIndirect { slot: u32 },
+}
+
+priv fn place_load_home(fe: FnEmitter, dst: u32) -> PlaceLoadHome {
+    let du = dst.to_u64()
+    if du >= fe.frame.homes.len() { return PlaceLoadHome.None }
+    match fe.frame.homes[du] {
+        RegHome.BorrowPlace { slot } => PlaceLoadHome.BorrowPlace { slot }
+        RegHome.InlinePlace => PlaceLoadHome.InlinePlace
+        RegHome.BorrowedPtr { slot } => {
+            let su = slot.to_u64()
+            if su < fe.frame.slots.len() && fe.frame.slots[su] is SlotStorage.IndirectPtr { .. } {
+                PlaceLoadHome.BorrowedIndirect { slot }
+            } else { PlaceLoadHome.None }
+        }
+        _ => PlaceLoadHome.None
+    }
+}
+
+priv fn place_load_ssa_view(fe: FnEmitter, place: BirPlace) -> Option<str> {
+    let ru = place.root.to_u64()
+    if place.projections.len() == 0 && ru < fe.frame.slots.len()
+        && fe.frame.slots[ru] is SlotStorage.SsaView { ptr, .. }
+    {
+        Option.Some(ptr.clone())
+    } else { Option.None }
+}
+
+priv fn slot_ssa_slice(fe: FnEmitter, slot: u32) -> Option<(str, str)> {
+    let su = slot.to_u64()
+    if su < fe.frame.slots.len() && fe.frame.slots[su] is SlotStorage.SsaSlice { ptr, len } {
+        Option.Some((ptr.clone(), len.clone()))
+    } else { Option.None }
+}
+
+priv fn place_load_ssa_slice(fe: FnEmitter, place: BirPlace) -> Option<(str, str)> {
+    if place_is_whole_or_deref(place) { slot_ssa_slice(fe, place.root) } else { Option.None }
+}
+
+/// Exact SSA operand text `push_place_load` writes via `push_select` when `dst` needs no new LLVM
+/// value. Callers still emit `push_place_load` so bounds checks and union-cap invalidation run.
+priv fn place_load_identity(
+    fe: FnEmitter, f: BirFunction, m: BirModule, mut abi: AbiMemo, dst: u32, place: BirPlace,
+) -> Option<str> {
+    if !(place_load_home(fe, dst) is PlaceLoadHome.None) { return Option.None }
+    if place_load_ssa_view(fe, place) is Option.Some(ptr) { return Option.Some(ptr) }
+    if !reg_load_is_unit_zero(f, m, mut abi, dst) { return Option.None }
+    if place_load_ssa_slice(fe, place) is Option.Some { Option.None } else { Option.Some("0") }
+}
+
+/// Exact SSA operand text `OwnershipOp.Take` writes via `push_select`. Whole-slot `SsaView` is
+/// excluded because `push_take_slot` loads from its backing `%vcell_` via `slot_ptr`.
+priv fn take_place_identity(
+    fe: FnEmitter, f: BirFunction, m: BirModule, mut abi: AbiMemo, dst: u32, access: BirMem,
+) -> Option<str> {
+    let BirMem.Root { at: place } = access else { return Option.None }
+    if !reg_load_is_unit_zero(f, m, mut abi, dst) { return Option.None }
+    if place.projections.len() == 0 && slot_ssa_slice(fe, place.root) is Option.Some {
+        Option.None
+    } else { Option.Some("0") }
+}
+
+pub fn push_place_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, place: BirPlace, retain: bool) fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, place)
+    match place_load_home(fe, dst) {
+        PlaceLoadHome.BorrowPlace { slot } => {
+            if retain { fail BodyGap { reason: "retained load into a borrow-place register" } }
+            let cell: str = match fe.frame.slots[slot.to_u64()] {
+                SlotStorage.IndirectPtr { cell } => cell.clone()
+                _ => fail BodyGap { reason: "borrow-place register without indirect slot" }
+            }
+            let (ptr, _): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
+            push_ir_store(mut out, fe, "ptr", ptr, cell, ptr_bytes(fe.ptr_width))
+            return
+        }
+        PlaceLoadHome.InlinePlace => {
+            if retain { fail BodyGap { reason: "retained load into an inline-place register" } }
+            let (ptr, _): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
+            inst_ir3(mut out, fe, "  %areg_~0 = getelementptr inbounds i8, ptr ~1, ~2 0", ir_id("", dst.to_u64()), ptr, ptr_idx_ty(fe.ptr_width))
+            return
+        }
+        PlaceLoadHome.BorrowedIndirect { slot } => {
+            if retain { fail BodyGap { reason: "retained load into a borrowed indirect register" } }
+            let SlotStorage.IndirectPtr { cell } = fe.frame.slots[slot.to_u64()] else {
+                fail BodyGap { reason: "borrowed indirect register without indirect slot" }
+            }
+            emit_ir2(mut out, fe, "  %areg_~0 = load ptr, ptr ~1, align ~p\n", 0, ir_id("", dst.to_u64()), cell)
+            return
+        }
+        PlaceLoadHome.None => ()
+    }
+    if place_load_ssa_view(fe, place) is Option.Some(ptr) { push_select(mut out, fe, reg_ssa(fe, dst), "ptr", ptr); return }
+    if place.projections.len() == 0 && fe.frame.slots[place.root.to_u64()] is SlotStorage.Ptr { name } {
+        if retain { retained_load(mut out, mut fe, c, m, mut memo, dst, name)?; return }
+        push_load(mut out, fe, c, m, mut memo, dst, name)?; rehome_borrowed_strs(mut out, mut fe, c, m, mut memo, dst, name)?; return
+    }
+    let dst_is_str = m.types[body_reg_ty(c, dst).to_u64()] is BirTypeNode.Str
+    if place_load_ssa_slice(fe, place) is Option.Some((ptr, len)) {
+        if dst_is_str {
+            push_view_str_as_owned(mut out, mut fe, dst, ptr, len)
+            if retain { glue_retain(mut out, mut fe, c, m, mut memo, body_reg_ty(c, dst), ir_id("%areg_", dst.to_u64()))? }
+        } else {
+            let n = fresh_tmp(mut fe)
+            emit_ir3(mut out, fe, "  %lsl0_~n = insertvalue { ptr, i64 } poison, ptr ~0, 0\n  ~1 = insertvalue { ptr, i64 } %lsl0_~n, i64 ~2, 1\n", n, ptr, reg_ssa(fe, dst), len)
+        }
+    } else {
+        let (ptr, _, compact) = walk_storage(mut out, mut fe, c, m, mut memo, place, false)?
+        if compact is .Some(count) {
+            copy_c_words(mut out, mut fe, CWordCopy.Load, count, ptr, ir_id("%areg_", dst.to_u64()))
+            return
+        }
+        let deref_str = dst_is_str && place.projections.len() > 0 && place.projections[place.projections.len() - 1] is BirProj.Deref
+        if deref_str {
+            let n = fresh_tmp(mut fe)
+            emit_slice_pair_load(mut out, fe, m, mut memo.abi, "lvp", "lvp", n, ptr, body_reg_ty(c, dst))
+            push_view_str_as_owned(mut out, mut fe, dst, ir_id("%lvpp_", n), ir_id("%lvpl_", n))
+            if retain { glue_retain(mut out, mut fe, c, m, mut memo, body_reg_ty(c, dst), ir_id("%areg_", dst.to_u64()))? }
+        } else if place_has_union_field(place) {
+            push_frozen_load(mut out, mut fe, c, m, mut memo, dst, ptr)?
+            if retain && owns_buf(m, body_reg_ty(c, dst), mut memo.abi) { glue_retain(mut out, mut fe, c, m, mut memo, body_reg_ty(c, dst), ir_id("%areg_", dst.to_u64()))? }
+            else if !retain { rehome_borrowed_strs(mut out, mut fe, c, m, mut memo, dst, ptr)? }
+        } else if dst_is_str && staged_const_read_only_place(c, fe, m, place) {
+            emit_staged_const_str_load(mut out, mut fe, m, mut memo, dst, ptr, body_reg_ty(c, dst))
+        } else if retain { retained_load(mut out, mut fe, c, m, mut memo, dst, ptr)? }
+        else { push_load(mut out, fe, c, m, mut memo, dst, ptr)?; rehome_borrowed_strs(mut out, mut fe, c, m, mut memo, dst, ptr)? }
+    }
+}
+
+/// Extracts a constant lane index `< len` from an integer register in the same block.
+priv fn vec_shuffle_const_idx(
+    c: FnCtx, mut fe: FnEmitter, insts: Vec<BirInst>, at_idx: u64, reg: u32, len: u64,
+) -> Option<u64> {
+    let (idx, r) = f32_resolve_reg(c, mut fe, insts, at_idx, reg)?
+    match insts[idx].op {
+        .Const { dst, value: .Scalar { bits, .. } } if dst == r && bits < len => .Some(bits)
+        _ => .None
+    }
+}
+
+/// Folds `[T; N]` (`N` in `{4, 8, 16}`, 32/64-bit numeric `T`) built from constant-index lanes of
+/// 1 or 2 same-type SIMD vectors (via `LaneGet` or unbroken `to_array` slot loads) into one LLVM
+/// `shufflevector <N x T> %v0, <N x T> %v1, <N x i32> <...>`. Eliminates 4-way extract/insert
+/// scalarization on 4x4 `f64` transposes (`vunpcklpd`/`vunpckhpd`/`vinsertf128`/`vperm2f128`).
+priv fn maybe_push_vec_shuffle_array(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
+    dst: u32, elems: Vec<u32>,
+) -> bool {
+    let dty = body_reg_ty(c, dst)
+    if dty.to_u64() >= m.types.len() { return false }
+    let .Array { elem, len } = m.types[dty.to_u64()] else { return false }
+    if len != 4 && len != 8 && len != 16 { return false }
+    if len.to_u64() != elems.len() || elem.to_u64() >= m.types.len() { return false }
+    let .Scalar { scalar } = m.types[elem.to_u64()] else { return false }
+    if !(scalar is .F64 | .F32 | .I64 | .U64 | .I32 | .U32) { return false }
+    let .Some(pos) = fe.at else { return false }
+    let bi = pos.block
+    if bi.to_u64() >= c.f.blocks.len() || c.f.blocks[bi.to_u64()].id != bi { return false }
+    let insts = c.f.blocks[bi.to_u64()].insts
+    let w = len.to_u64()
+
+    let src0: Option<u32> = .None
+    let src1: Option<u32> = .None
+    let mask_lanes: Vec<u64> = Vec.with_capacity(w)
+    for k in 0..w {
+        let r = elems[k]
+        if reg_is_dest_field(fe, r, dst, k) { return false }
+        let .Some(epos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, r) else { return false }
+        if epos.index >= pos.index { return false }
+        let (vreg, lane_idx): (u32, u64) = match insts[epos.index].op {
+            .LaneGet { dst: ld, src, index, .. } if ld == r => {
+                let .Some(li) = vec_shuffle_const_idx(c, mut fe, insts, epos.index, index, w) else {
+                    return false
+                }
+                (src, li)
+            }
+            .LoadPlace { dst: ld, place } if ld == r && place.projections.len() == 1u64 => {
+                let .Index { index, .. } = place.projections[0] else { return false }
+                let .Some(li) = vec_shuffle_const_idx(c, mut fe, insts, epos.index, index, w) else {
+                    return false
+                }
+                let .Some((_, ssrc)) = f32_slot_last_store(insts, epos.index, place.root) else {
+                    return false
+                }
+                (ssrc, li)
+            }
+            _ => return false
+        }
+        // Unwrap simple `Copy` (`to_array`) to reach the underlying `Simd { lane: scalar, width: len }`.
+        let vcur = vreg
+        let v_ok = false
+        for _ in 0..4 {
+            let vty = body_reg_ty(c, vcur)
+            if vty.to_u64() < m.types.len() && (m.types[vty.to_u64()] is .Simd { lane: ls, width: lw } && ls == scalar && lw == len) {
+                v_ok = true
+                break
+            }
+            let .Some(vpos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, vcur) else { break }
+            if vpos.index >= pos.index { break }
+            match insts[vpos.index].op {
+                .Copy { dst: cd, src: cs } if cd == vcur => { vcur = cs }
+                _ => break
+            }
+        }
+        if !v_ok { return false }
+        if lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, vcur) is .Some(vdef) && vdef.index > epos.index {
+            return false
+        }
+        match src0 {
+            .None => {
+                src0 = .Some(vcur)
+                mask_lanes.push(lane_idx)
+            }
+            .Some(v0) if v0 == vcur => {
+                mask_lanes.push(lane_idx)
+            }
+            .Some(_) => match src1 {
+                .None => {
+                    src1 = .Some(vcur)
+                    mask_lanes.push(w + lane_idx)
+                }
+                .Some(v1) if v1 == vcur => {
+                    mask_lanes.push(w + lane_idx)
+                }
+                .Some(_) => return false
+            }
+        }
+    }
+    let .Some(v0_reg) = src0 else { return false }
+    let sc_text = llvm_scalar(scalar)
+    let vt = lane_ty_text("<", ">", sc_text, len)
+    let al = simd_align(scalar, len)
+    let v0_val = load_lane_value(mut out, mut fe, c.f, v0_reg, vt, al)
+    let v1_val: str = match src1 {
+        .Some(v1_reg) => load_lane_value(mut out, mut fe, c.f, v1_reg, vt, al)
+        .None => "poison"
+    }
+    let n = fresh_tmp(mut fe)
+    let sv = ir_id("%vcs_", n)
+    let mask_s: str = "<"
+    for k in 0..w {
+        if k > 0u64 { mask_s.push(", ") }
+        mask_s.push("i32 "); mask_s.push_u64(mask_lanes[k])
+    }
+    mask_s.push(">")
+    emit_ir4(mut out, fe, "  ~0 = shufflevector ~1 ~2, ~1 ~3, ", 0, sv, vt, v0_val, v1_val)
+    emit_ir2(mut out, fe, "<~0 x i32> ~1\n", 0, "${len}", mask_s)
+    let da = type_size_align(m, mut memo.abi, dty).align
+    store_lane_vec(mut out, fe, dst, vt, sv, da)
+    true
+}
+
+pub fn push_place_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, op: BirOp) fails { BodyGap } {
+    let ctx = PlaceCtx { c, m }
+    match op {
+        BirOp.StorePlace { place, src } => push_store_place(mut out, mut fe, ctx, mut memo, place, src)?
+        BirOp.LendPlace { dst, place } => push_lend_place(mut out, mut fe, ctx, mut memo, dst, place)?
+        BirOp.SliceLen { dst, place } => push_slice_len(mut out, mut fe, ctx, mut memo, dst, place)?
+        BirOp.ExtractField { dst, base_ty, base, field_idx } => push_extract_field(mut out, mut fe, ctx, mut memo, dst, base_ty, base, field_idx)?
+        BirOp.CheckBounds { place, index } => push_check_bounds(mut out, mut fe, ctx, mut memo, place, index)?
+        BirOp.SwapPlaces { a, b } => push_swap_places(mut out, mut fe, ctx, mut memo, a, b)?
+        BirOp.ReadRecTag { dst, enum_hash, place } => push_read_rec_tag(mut out, mut fe, ctx, mut memo, dst, enum_hash, place)?
+        .MakeTuple { dst, elems, .. } =>
+            if !maybe_push_vec_cast_array(mut out, mut fe, c, m, mut memo, dst, elems)
+                && !maybe_push_vec_shuffle_array(mut out, mut fe, c, m, mut memo, dst, elems)
+            {
+                push_fields(mut out, mut fe, c, m, mut memo, dst, elems, "mtf")?
+            }
+        BirOp.MakeStruct { dst, struct_hash: _, fields } => push_make_struct(mut out, mut fe, ctx, mut memo, dst, fields)?
+        BirOp.MakeArrayRepeat { dst, elem_ty: _, len, elem } => push_make_array_repeat(mut out, mut fe, ctx, mut memo, dst, len, elem)?
+        _ => fail BodyGap { reason: "place emitter received a foreign op" }
+    }
+}

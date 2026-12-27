@@ -1,0 +1,441 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change. Upstream `bitcoin-core/secp256k1` is maintained separately; these Blood bindings are unaudited.
+///
+/// Safe idiomatic Blood API over bitcoin-core `libsecp256k1` (`namespace secp256k1`).
+///
+/// Scope:
+/// - Public key decoding (compressed, uncompressed, and general SEC1), canonical comparison, and
+///   serialization.
+/// - ECDSA signature decoding/serialization (compact 64-byte and strict ASN.1 DER), low-S
+///   normalization, and strict low-S verification.
+/// - ECDSA recoverable signature decoding/serialization, conversion to standard signatures, and
+///   public key recovery (`recid` in `0..=3`).
+///
+/// Representation:
+/// - [[PublicKey]], [[Signature]], and [[RecoverableSignature]] retain `libsecp256k1`'s validated
+///   parsed opaque structs (`64`, `64`, and `65` bytes) directly so [[Context.verify]],
+///   [[Context.recover]], [[PublicKey.to_uncompressed]], [[Signature.normalized]], and
+///   [[Signature.to_der]] execute in a single native call without re-parsing or recomputing field
+///   square roots.
+/// - Per `secp256k1.h`, internal bytes of `secp256k1_pubkey` and `secp256k1_ecdsa_signature` are
+///   opaque and implementation-defined; compare and serialize them through [[PublicKey.compare]],
+///   [[PublicKey.equals]], [[PublicKey.to_compressed]], [[Signature.equals]], and
+///   [[Signature.to_compact]].
+///
+/// All curve validation, scalar range checks, verification, and recovery execute inside the linked
+/// bitcoin-core `libsecp256k1` library. Blood wrappers enforce non-null buffer sizes, exact lengths,
+/// and `RecoveryId` bounds before crossing the C boundary so `libsecp256k1`'s aborting illegal-arg
+/// callback cannot be triggered through this API.
+namespace secp256k1;
+
+/// Length in bytes of a pre-hashed 32-byte ECDSA message digest.
+pub const MESSAGE_LEN: u64 = 32
+
+/// Length in bytes of a SEC1 compressed secp256k1 public key (`0x02`/`0x03 || X`).
+pub const PUBLIC_KEY_COMPRESSED_LEN: u64 = 33
+
+/// Length in bytes of a SEC1 uncompressed secp256k1 public key (`0x04 || X || Y`).
+pub const PUBLIC_KEY_UNCOMPRESSED_LEN: u64 = 65
+
+/// Length in bytes of a compact ECDSA signature (`R || S`, big-endian).
+pub const SIGNATURE_COMPACT_LEN: u64 = 64
+
+/// Maximum length in bytes of a strict ASN.1 DER-encoded secp256k1 ECDSA signature.
+pub const SIGNATURE_DER_MAX_LEN: u64 = 72
+
+/// Errors returned by `pkg/secp256k1` parsing, initialization, and recovery operations.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum Error {
+    /// `secp256k1_context_create` returned `NULL`.
+    ContextInitFailed,
+    /// Input byte slice had an unexpected length for the requested representation.
+    InvalidLength,
+    /// Input bytes did not decode to a valid non-infinity point on secp256k1.
+    InvalidPublicKey,
+    /// Input bytes did not decode to a valid ECDSA signature (compact scalar overflow or invalid DER).
+    InvalidSignature,
+    /// Recovery identifier was outside the valid secp256k1 range `0..=3`.
+    InvalidRecoveryId,
+    /// Public key recovery failed for the supplied `(message, recoverable_signature)` pair.
+    RecoveryFailed,
+}
+
+/// 32-byte pre-hashed message digest for ECDSA verification and public key recovery.
+///
+/// Callers must hash application messages with a cryptographic hash function (for example
+/// `std.crypto.sha256`) before constructing a `Message`; verifying raw unhashed digests allows
+/// existential forgery. Matching SEC 1 and `libsecp256k1`, [[Context.verify]] and
+/// [[Context.recover]] interpret the 32-byte big-endian digest modulo the curve order `n`.
+@derive(std.Eq, std.Hash, std.Ord, Copy)
+pub struct Message {
+    priv bytes: [u8; 32],
+}
+
+/// Construct a `Message` from a 32-byte slice, failing `Error.InvalidLength` if `bytes.len != 32`.
+pub fn Message.from_bytes(bytes: [u8]) -> Message fails { Error } {
+    if bytes.len != MESSAGE_LEN { fail Error.InvalidLength }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    Message { bytes: out }
+}
+
+/// Construct a `Message` from a fixed 32-byte digest array.
+pub fn Message.from_array(bytes: [u8; 32]) -> Message {
+    Message { bytes }
+}
+
+/// Return the 32 digest bytes of `msg`.
+pub fn Message.to_bytes(msg: Message) -> [u8; 32] {
+    msg.bytes
+}
+
+/// ECDSA public key recovery identifier (`0..=3`), encoding `R.y` parity (bit 0) and
+/// x-coordinate overflow `R.x >= n` (bit 1) in standard secp256k1 convention.
+@derive(std.Eq, std.Hash, std.Ord, std.Show, Copy)
+pub enum RecoveryId {
+    /// Even `R.y`, `R.x < n` (`0`).
+    Id0,
+    /// Odd `R.y`, `R.x < n` (`1`).
+    Id1,
+    /// Even `R.y`, `R.x >= n` (`2`).
+    Id2,
+    /// Odd `R.y`, `R.x >= n` (`3`).
+    Id3,
+}
+
+/// Validate a raw recovery identifier in `0..=3`, failing `Error.InvalidRecoveryId` otherwise.
+pub fn RecoveryId.from_u8(value: u8) -> RecoveryId fails { Error } {
+    match value {
+        0u8 => .Id0,
+        1u8 => .Id1,
+        2u8 => .Id2,
+        3u8 => .Id3,
+        _ => fail Error.InvalidRecoveryId,
+    }
+}
+
+/// Return the numeric recovery identifier in `0..=3`.
+pub fn RecoveryId.to_u8(id: RecoveryId) -> u8 {
+    match id {
+        .Id0 => 0u8,
+        .Id1 => 1u8,
+        .Id2 => 2u8,
+        .Id3 => 3u8,
+    }
+}
+
+priv fn recovery_id_to_i32(id: RecoveryId) -> i32 {
+    id.to_u8().to_i32()
+}
+
+/// Validated non-infinity public key on secp256k1, holding `libsecp256k1`'s opaque 64-byte
+/// `secp256k1_pubkey` representation directly so verification and serialization avoid repeated
+/// curve-point decompression.
+///
+/// Construction is sealed to this package and always validates point decoding and curve membership
+/// through `libsecp256k1`. Values may be reused across distinct [[Context]] instances within the
+/// same process, but their internal bytes are opaque and not portable across processes, platforms,
+/// or `libsecp256k1` versions. Per `secp256k1.h`, compare keys via [[PublicKey.equals]] or
+/// [[PublicKey.compare]], or serialize with [[PublicKey.to_compressed]] / [[PublicKey.to_uncompressed]].
+@derive(Copy)
+pub struct PublicKey {
+    priv raw: [u8; 64],
+}
+
+/// Parsed secp256k1 ECDSA signature holding `libsecp256k1`'s opaque 64-byte
+/// `secp256k1_ecdsa_signature` representation directly.
+///
+/// Note that, matching `libsecp256k1`, parsing permits `R == 0` or `S == 0`. Strict DER
+/// components are clamped independently: a negative integer, an integer `>= n` (including
+/// `== n` and `> n`), or a component with more than 32 significant bytes is accepted with only
+/// that component set to `0` (for example, a 40-byte strict DER encoding with a
+/// 33-significant-byte component and `1` clamps only the wide component). Component width is not
+/// equivalent to total encoding length: any strict two-integer DER encoding longer than 72 bytes
+/// has at least one out-of-range component that is clamped, and 72 bytes is also the maximum
+/// serialized DER length ([[SIGNATURE_DER_MAX_LEN]]). Distinct invalid DER inputs can therefore
+/// collapse to the same signature under [[Signature.equals]] and [[Signature.to_compact]]. Any
+/// signature with `R == 0` or `S == 0` is guaranteed to return `SignatureCheck.Invalid` from
+/// [[Context.verify]]. Compare signatures via [[Signature.equals]] or [[Signature.to_compact]].
+@derive(Copy)
+pub struct Signature {
+    priv raw: [u8; 64],
+}
+
+/// Result of normalizing an ECDSA signature to lower-S form (`[[Signature.normalized]]`).
+///
+/// Deliberately non-`Copy` because its representation exceeds 64 bytes; parameters borrow by default
+/// and `.clone()` creates an independent copy when needed.
+pub struct NormalizedSignature {
+    /// Signature in canonical lower-S form (`S <= floor(n / 2)`).
+    pub signature: Signature,
+    /// `true` when the input signature had high-S and was negated modulo `n`; `false` if already
+    /// lower-S.
+    pub was_high_s: bool,
+}
+
+/// Parsed recoverable secp256k1 ECDSA signature holding `libsecp256k1`'s opaque 65-byte
+/// `secp256k1_ecdsa_recoverable_signature` plus its validated [[RecoveryId]].
+///
+/// Per `secp256k1_recovery.h`, identical recoverable signatures (including recoverability) are
+/// guaranteed to have identical internal representation, so `std.Eq` and `std.Hash` are canonical.
+/// Deliberately non-`Copy` because its representation exceeds 64 bytes; use `.clone()` when an
+/// independent copy is needed.
+@derive(std.Eq, std.Hash)
+pub struct RecoverableSignature {
+    priv raw: [u8; 65],
+    priv recovery_id: RecoveryId,
+}
+
+/// Open a new `libsecp256k1` verification/recovery context.
+///
+/// Release the returned linear `Context` once with [[Context.close]].
+pub fn Context.open() -> Context needs { Native } fails { Error } {
+    match Native.context_create(CONTEXT_FLAG_VERIFY) {
+        .Some(ctx) => ctx,
+        .None => fail Error.ContextInitFailed,
+    }
+}
+
+/// Destroy a `libsecp256k1` context opened with [[Context.open]].
+pub fn Context.close(move ctx: Context) needs { Native } {
+    Native.context_destroy(ctx)
+    let Context { raw } = ctx
+    let _ = raw
+}
+
+/// Parse an opaque `secp256k1_pubkey` (64 bytes) from a non-empty SEC1 byte slice.
+priv fn decode_pubkey_raw(ctx: Context, bytes: [u8]) -> PublicKey needs { Native } fails { Error } {
+    let raw: [u8; 64] = [0u8; 64]
+    if Native.ec_pubkey_parse(ctx, mut raw[0..64], bytes) != 1i32 {
+        fail Error.InvalidPublicKey
+    }
+    PublicKey { raw }
+}
+
+/// Decode a SEC1-encoded secp256k1 public key in any format supported by `libsecp256k1`:
+/// compressed (33 bytes, `0x02`/`0x03`), uncompressed (65 bytes, `0x04`), or hybrid (65 bytes,
+/// `0x06`/`0x07` with matching y-parity).
+///
+/// Fails `Error.InvalidLength` if `bytes.len` is neither 33 nor 65, and `Error.InvalidPublicKey`
+/// if the encoding or curve point is invalid.
+pub fn PublicKey.decode(ctx: Context, bytes: [u8]) -> PublicKey needs { Native } fails { Error } {
+    if bytes.len != PUBLIC_KEY_COMPRESSED_LEN && bytes.len != PUBLIC_KEY_UNCOMPRESSED_LEN {
+        fail Error.InvalidLength
+    }
+    decode_pubkey_raw(ctx, bytes)?
+}
+
+/// Decode a strict 33-byte SEC1 compressed public key (`0x02` or `0x03` prefix).
+pub fn PublicKey.decode_compressed(ctx: Context, bytes: [u8]) -> PublicKey needs { Native } fails { Error } {
+    if bytes.len != PUBLIC_KEY_COMPRESSED_LEN {
+        fail Error.InvalidLength
+    }
+    let tag = bytes[0]
+    if tag != 0x02u8 && tag != 0x03u8 {
+        fail Error.InvalidPublicKey
+    }
+    decode_pubkey_raw(ctx, bytes)?
+}
+
+/// Decode a strict 65-byte SEC1 uncompressed public key (`0x04` prefix; rejects hybrid `0x06`/`0x07`).
+pub fn PublicKey.decode_uncompressed(ctx: Context, bytes: [u8]) -> PublicKey needs { Native } fails { Error } {
+    if bytes.len != PUBLIC_KEY_UNCOMPRESSED_LEN {
+        fail Error.InvalidLength
+    }
+    if bytes[0] != 0x04u8 {
+        fail Error.InvalidPublicKey
+    }
+    decode_pubkey_raw(ctx, bytes)?
+}
+
+/// Serialize `key` to its canonical 33-byte SEC1 compressed encoding (`0x02`/`0x03 || X`).
+pub fn PublicKey.to_compressed(key: PublicKey, ctx: Context) -> [u8; 33] needs { Native } {
+    let out: [u8; 33] = [0u8; 33]
+    let out_len: std.ffi.CSize = std.ffi.CSize.from_u64(PUBLIC_KEY_COMPRESSED_LEN)
+    let rc = Native.ec_pubkey_serialize(ctx, mut out[0..33], mut out_len, key.raw[0..64], EC_FLAG_COMPRESSED)
+    assert rc == 1i32 && out_len.to_u64() == PUBLIC_KEY_COMPRESSED_LEN
+    out
+}
+
+/// Serialize `key` to its 65-byte SEC1 uncompressed encoding (`0x04 || X || Y`).
+pub fn PublicKey.to_uncompressed(key: PublicKey, ctx: Context) -> [u8; 65] needs { Native } {
+    let out: [u8; 65] = [0u8; 65]
+    let out_len: std.ffi.CSize = std.ffi.CSize.from_u64(PUBLIC_KEY_UNCOMPRESSED_LEN)
+    let rc = Native.ec_pubkey_serialize(ctx, mut out[0..65], mut out_len, key.raw[0..64], EC_FLAG_UNCOMPRESSED)
+    assert rc == 1i32 && out_len.to_u64() == PUBLIC_KEY_UNCOMPRESSED_LEN
+    out
+}
+
+/// Compare two public keys in canonical lexicographic order of their 33-byte SEC1 compressed
+/// serialization (matching `secp256k1_ec_pubkey_cmp`).
+pub fn PublicKey.compare(a: PublicKey, b: PublicKey, ctx: Context) -> std.Ordering needs { Native } {
+    let ca = a.to_compressed(ctx)
+    let cb = b.to_compressed(ctx)
+    for i in 0..33 {
+        if ca[i] < cb[i] { return std.Ordering.Less }
+        if ca[i] > cb[i] { return std.Ordering.Greater }
+    }
+    std.Ordering.Equal
+}
+
+/// Return `true` if `a` and `b` represent the same secp256k1 public key point.
+pub fn PublicKey.equals(a: PublicKey, b: PublicKey, ctx: Context) -> bool needs { Native } {
+    a.compare(b, ctx) is std.Ordering.Equal
+}
+
+/// Decode a 64-byte compact ECDSA signature (`R || S`, big-endian).
+///
+/// Fails `Error.InvalidLength` if `bytes.len != 64`, and `Error.InvalidSignature` if `R >= n` or
+/// `S >= n`.
+pub fn Signature.decode_compact(ctx: Context, bytes: [u8]) -> Signature needs { Native } fails { Error } {
+    if bytes.len != SIGNATURE_COMPACT_LEN {
+        fail Error.InvalidLength
+    }
+    let raw: [u8; 64] = [0u8; 64]
+    if Native.ecdsa_signature_parse_compact(ctx, mut raw[0..64], bytes) != 1i32 {
+        fail Error.InvalidSignature
+    }
+    Signature { raw }
+}
+
+/// Decode a strict ASN.1 DER-encoded ECDSA signature via `secp256k1_ecdsa_signature_parse_der`.
+///
+/// Fails `Error.InvalidLength` on empty input and `Error.InvalidSignature` on malformed or
+/// non-canonical DER syntax. Matching `libsecp256k1`, syntactically valid strict DER with a
+/// negative integer, an integer `>= n` (including `== n` and `> n`), or a component with more
+/// than 32 significant bytes is accepted and clamps each offending component independently to
+/// `0` instead of failing; any strict two-integer DER encoding longer than 72 bytes necessarily
+/// has at least one such component (72 bytes is also the maximum serialized DER length). See
+/// [[Signature]].
+pub fn Signature.decode_der(ctx: Context, bytes: [u8]) -> Signature needs { Native } fails { Error } {
+    if bytes.len == 0u64 {
+        fail Error.InvalidLength
+    }
+    let raw: [u8; 64] = [0u8; 64]
+    if Native.ecdsa_signature_parse_der(ctx, mut raw[0..64], bytes) != 1i32 {
+        fail Error.InvalidSignature
+    }
+    Signature { raw }
+}
+
+/// Serialize `sig` to its canonical 64-byte compact encoding (`R || S`, big-endian).
+pub fn Signature.to_compact(sig: Signature, ctx: Context) -> [u8; 64] needs { Native } {
+    let out: [u8; 64] = [0u8; 64]
+    let rc = Native.ecdsa_signature_serialize_compact(ctx, mut out[0..64], sig.raw[0..64])
+    assert rc == 1i32
+    out
+}
+
+/// Return `true` if `a` and `b` have identical canonical compact `(R, S)` encodings.
+pub fn Signature.equals(a: Signature, b: Signature, ctx: Context) -> bool needs { Native } {
+    let ca = a.to_compact(ctx)
+    let cb = b.to_compact(ctx)
+    for i in 0..64 {
+        if ca[i] != cb[i] { return false }
+    }
+    true
+}
+
+/// Serialize `sig` to strict ASN.1 DER format (at most [[SIGNATURE_DER_MAX_LEN]] = 72 bytes).
+pub fn Signature.to_der(sig: Signature, ctx: Context) -> Vec<u8> needs { Native } {
+    let buf: [u8; 72] = [0u8; 72]
+    let out_len: std.ffi.CSize = std.ffi.CSize.from_u64(SIGNATURE_DER_MAX_LEN)
+    let rc = Native.ecdsa_signature_serialize_der(ctx, mut buf[0..72], mut out_len, sig.raw[0..64])
+    let n = out_len.to_u64()
+    assert rc == 1i32 && n > 0u64 && n <= SIGNATURE_DER_MAX_LEN
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push(buf[i]) }
+    out
+}
+
+/// Normalize `sig` to canonical lower-S form (`S <= floor(n / 2)`), reporting whether the input
+/// had high-S via `NormalizedSignature.was_high_s`.
+///
+/// [[Context.verify]] enforces lower-S strictly; call `normalized` before `verify` only when a
+/// protocol explicitly requires accepting malleable high-S signatures.
+pub fn Signature.normalized(sig: Signature, ctx: Context) -> NormalizedSignature needs { Native } {
+    let raw_out: [u8; 64] = [0u8; 64]
+    let was_high = Native.ecdsa_signature_normalize(ctx, mut raw_out[0..64], sig.raw[0..64]) != 0i32
+    NormalizedSignature { signature: Signature { raw: raw_out }, was_high_s: was_high }
+}
+
+/// Decode a recoverable ECDSA signature from a 64-byte compact `R || S` slice and a validated
+/// [[RecoveryId]] (`0..=3`).
+///
+/// Fails `Error.InvalidLength` if `bytes.len != 64`, and `Error.InvalidSignature` if `R >= n` or
+/// `S >= n`.
+pub fn RecoverableSignature.decode_compact(
+    ctx: Context,
+    bytes: [u8],
+    recovery_id: RecoveryId,
+) -> RecoverableSignature needs { Native } fails { Error } {
+    if bytes.len != SIGNATURE_COMPACT_LEN {
+        fail Error.InvalidLength
+    }
+    let raw: [u8; 65] = [0u8; 65]
+    if Native.ecdsa_recoverable_signature_parse_compact(ctx, mut raw[0..65], bytes, recovery_id_to_i32(recovery_id)) != 1i32 {
+        fail Error.InvalidSignature
+    }
+    RecoverableSignature { raw, recovery_id }
+}
+
+/// Serialize `sig` to its 64-byte compact encoding (`R || S`, big-endian).
+pub fn RecoverableSignature.to_compact(sig: RecoverableSignature, ctx: Context) -> [u8; 64] needs { Native } {
+    let out: [u8; 64] = [0u8; 64]
+    let out_recid: i32 = -1i32
+    let rc = Native.ecdsa_recoverable_signature_serialize_compact(ctx, mut out[0..64], mut out_recid, sig.raw[0..65])
+    assert rc == 1i32 && out_recid == recovery_id_to_i32(sig.recovery_id)
+    out
+}
+
+/// Return the [[RecoveryId]] (`0..=3`) attached to `sig`.
+pub fn RecoverableSignature.recovery_id(sig: RecoverableSignature) -> RecoveryId {
+    sig.recovery_id
+}
+
+/// Drop the recovery identifier and convert `sig` to a standard [[Signature]] via
+/// `secp256k1_ecdsa_recoverable_signature_convert`.
+///
+/// Matching `libsecp256k1`, a recoverable signature that passes [[Context.recover]] is not
+/// guaranteed to be lower-S; call [[Signature.normalized]] if normalization is required before
+/// [[Context.verify]].
+pub fn RecoverableSignature.to_signature(sig: RecoverableSignature, ctx: Context) -> Signature needs { Native } {
+    let raw: [u8; 64] = [0u8; 64]
+    let rc = Native.ecdsa_recoverable_signature_convert(ctx, mut raw[0..64], sig.raw[0..65])
+    assert rc == 1i32
+    Signature { raw }
+}
+
+/// Verify an ECDSA signature against a 32-byte pre-hashed [[Message]] and [[PublicKey]].
+///
+/// Enforces strict lower-S non-malleability via `secp256k1_ecdsa_verify`: high-S signatures and
+/// signatures with `R == 0` or `S == 0` return `std.crypto.SignatureCheck.Invalid`. The 32-byte
+/// big-endian digest in `message` is reduced modulo the secp256k1 group order `n`.
+pub fn Context.verify(
+    ctx: Context,
+    message: Message,
+    signature: Signature,
+    key: PublicKey,
+) -> std.crypto.SignatureCheck needs { Native } {
+    let rc = Native.ecdsa_verify(ctx, signature.raw[0..64], message.bytes[0..32], key.raw[0..64])
+    if rc == 1i32 { std.crypto.SignatureCheck.Valid } else { std.crypto.SignatureCheck.Invalid }
+}
+
+/// Recover the signer's [[PublicKey]] from a 32-byte pre-hashed [[Message]] and
+/// [[RecoverableSignature]] via `secp256k1_ecdsa_recover`.
+///
+/// Fails `Error.RecoveryFailed` if recovery fails (for example `R == 0`, `S == 0`, `R >= p - n`
+/// with `Id2`/`Id3`, or no valid curve point exists for the signature). Note that, matching
+/// `libsecp256k1`, recovery accepts both lower-S and high-S signatures; normalize and check
+/// `was_high_s` on `signature.to_signature(ctx).normalized(ctx)` if your protocol forbids high-S.
+pub fn Context.recover(
+    ctx: Context,
+    message: Message,
+    signature: RecoverableSignature,
+) -> PublicKey needs { Native } fails { Error } {
+    let raw: [u8; 64] = [0u8; 64]
+    if Native.ecdsa_recover(ctx, mut raw[0..64], signature.raw[0..65], message.bytes[0..32]) != 1i32 {
+        fail Error.RecoveryFailed
+    }
+    PublicKey { raw }
+}

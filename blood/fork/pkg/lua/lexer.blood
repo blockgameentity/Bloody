@@ -1,0 +1,513 @@
+/// Lua 5.1 lexer (binary-safe strings, long brackets, numeric scanner, line tracking).
+namespace lua
+
+@derive(Copy, Eq)
+priv enum TokKind {
+    // Keywords
+    KwAnd
+    KwBreak
+    KwDo
+    KwElse
+    KwElseif
+    KwEnd
+    KwFalse
+    KwFor
+    KwFunction
+    KwIf
+    KwIn
+    KwLocal
+    KwNil
+    KwNot
+    KwOr
+    KwRepeat
+    KwReturn
+    KwThen
+    KwTrue
+    KwUntil
+    KwWhile
+    // Punctuation & operators
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Caret
+    Hash
+    EqEq
+    TildeEq
+    LtEq
+    GtEq
+    Lt
+    Gt
+    Eq
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Semi
+    Colon
+    Comma
+    Dot
+    DotDot
+    DotDotDot
+    // Literals & identifiers
+    Ident
+    Number
+    String
+    Eof
+}
+
+priv struct Token {
+    pub kind: TokKind
+    pub line: u32
+    pub end_line: u32
+    pub num: f64
+    pub bytes: Vec<u8>
+}
+
+priv fn Token.simple(kind: TokKind, line: u32) -> Token {
+    Token { kind, line, end_line: line, num: 0.0, bytes: [] }
+}
+
+@derive(Copy, Eq)
+priv enum LongMode {
+    Comment
+    Str
+}
+
+@derive(Copy)
+priv struct LexCursor {
+    pub pos: u64
+    pub line: u32
+    pub budget: Budget
+}
+
+priv fn LexCursor.err(c: LexCursor, detail: str) -> LuaErr {
+    LuaErr { kind: .Syntax, msg: "[string]:${c.line}: $detail" }
+}
+
+priv fn LexCursor.err_at(line: u32, detail: str) -> LuaErr {
+    LuaErr { kind: .Syntax, msg: "[string]:${line}: $detail" }
+}
+
+priv fn LexCursor.skip_newline(mut c: LexCursor, src: [u8]) {
+    let first: u8 = src[c.pos]
+    c.pos += 1
+    if c.pos < src.len() {
+        let second: u8 = src[c.pos]
+        if (second == '\n' || second == '\r') && second != first {
+            c.pos += 1
+        }
+    }
+    c.line += 1
+}
+
+priv fn LexCursor.push_token(
+    mut c: LexCursor,
+    mut out: Vec<Token>,
+    move tok: Token,
+) fails { LuaErr } {
+    budget_charge_mem(mut c.budget, std.u64.saturating_add(TOKEN_BYTES, tok.bytes.len()))?
+    out.push(move tok)
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || std.text.is_ascii_digit(b)
+}
+
+priv fn keyword_of(bs: [u8]) -> Option<TokKind> {
+    if std.bytes.eq(bs, b"and") { return .Some(.KwAnd) }
+    if std.bytes.eq(bs, b"break") { return .Some(.KwBreak) }
+    if std.bytes.eq(bs, b"do") { return .Some(.KwDo) }
+    if std.bytes.eq(bs, b"else") { return .Some(.KwElse) }
+    if std.bytes.eq(bs, b"elseif") { return .Some(.KwElseif) }
+    if std.bytes.eq(bs, b"end") { return .Some(.KwEnd) }
+    if std.bytes.eq(bs, b"false") { return .Some(.KwFalse) }
+    if std.bytes.eq(bs, b"for") { return .Some(.KwFor) }
+    if std.bytes.eq(bs, b"function") { return .Some(.KwFunction) }
+    if std.bytes.eq(bs, b"if") { return .Some(.KwIf) }
+    if std.bytes.eq(bs, b"in") { return .Some(.KwIn) }
+    if std.bytes.eq(bs, b"local") { return .Some(.KwLocal) }
+    if std.bytes.eq(bs, b"nil") { return .Some(.KwNil) }
+    if std.bytes.eq(bs, b"not") { return .Some(.KwNot) }
+    if std.bytes.eq(bs, b"or") { return .Some(.KwOr) }
+    if std.bytes.eq(bs, b"repeat") { return .Some(.KwRepeat) }
+    if std.bytes.eq(bs, b"return") { return .Some(.KwReturn) }
+    if std.bytes.eq(bs, b"then") { return .Some(.KwThen) }
+    if std.bytes.eq(bs, b"true") { return .Some(.KwTrue) }
+    if std.bytes.eq(bs, b"until") { return .Some(.KwUntil) }
+    if std.bytes.eq(bs, b"while") { return .Some(.KwWhile) }
+    .None
+}
+
+/// Checks if `src[i..]` starts with `delim` followed by `level` `=` signs and `delim` again.
+/// Returns `.Some((level, next_i))` with `next_i` past the closing bracket without mutating `i`.
+priv fn long_separator(src: [u8], i: u64, delim: u8) -> Option<(u64, u64)> {
+    if i >= src.len() || src[i] != delim {
+        return .None
+    }
+    let j: u64 = i + 1
+    let level: u64 = 0
+    while j < src.len() && src[j] == '=' {
+        level += 1
+        j += 1
+    }
+    if j < src.len() && src[j] == delim {
+        .Some((level, j + 1))
+    } else {
+        .None
+    }
+}
+
+priv fn LexCursor.read_long(
+    mut c: LexCursor,
+    src: [u8],
+    level: u64,
+    mode: LongMode,
+    start_line: u32,
+) -> Vec<u8> fails { LuaErr } {
+    let keep: bool = mode is .Str
+    let out: Vec<u8> = []
+    if c.pos < src.len() && (src[c.pos] == '\n' || src[c.pos] == '\r') {
+        c.skip_newline(src)
+    }
+    let rem: u64 = budget_remaining_mem(c.budget)
+    let max_payload: u64 = std.u64.saturating_sub(rem, TOKEN_BYTES)
+    while c.pos < src.len() {
+        budget_charge_steps(mut c.budget, 1)?
+        let b: u8 = src[c.pos]
+        if b == ']' {
+            if long_separator(src, c.pos, ']') is .Some((cl, next_i)) {
+                if cl == level {
+                    c.pos = next_i
+                    return out
+                }
+            }
+            if keep {
+                if out.len() >= max_payload {
+                    fail limit_err("script exceeded maximum memory limit")
+                }
+                out.push(b)
+            }
+            c.pos += 1
+        } else if b == '\n' || b == '\r' {
+            if keep {
+                if out.len() >= max_payload {
+                    fail limit_err("script exceeded maximum memory limit")
+                }
+                out.push('\n')
+            }
+            c.skip_newline(src)
+        } else {
+            if keep {
+                if out.len() >= max_payload {
+                    fail limit_err("script exceeded maximum memory limit")
+                }
+                out.push(b)
+            }
+            c.pos += 1
+        }
+    }
+    if keep {
+        fail LexCursor.err_at(start_line, "unfinished long string near <eof>")
+    }
+    fail LexCursor.err_at(start_line, "unfinished long comment near <eof>")
+}
+
+priv fn LexCursor.read_short_string(
+    mut c: LexCursor,
+    src: [u8],
+    quote: u8,
+) -> Vec<u8> fails { LuaErr } {
+    let out: Vec<u8> = []
+    let rem: u64 = budget_remaining_mem(c.budget)
+    let max_payload: u64 = std.u64.saturating_sub(rem, TOKEN_BYTES)
+    c.pos += 1
+    while c.pos < src.len() {
+        budget_charge_steps(mut c.budget, 1)?
+        let b: u8 = src[c.pos]
+        if b == quote {
+            c.pos += 1
+            return out
+        }
+        if b == '\n' || b == '\r' {
+            fail c.err("unfinished string near <eof>")
+        }
+        if out.len() >= max_payload {
+            fail limit_err("script exceeded maximum memory limit")
+        }
+        if b == '\\' {
+            c.pos += 1
+            if c.pos >= src.len() {
+                fail c.err("unfinished string near <eof>")
+            }
+            let e: u8 = src[c.pos]
+            if e == '\n' || e == '\r' {
+                out.push('\n')
+                c.skip_newline(src)
+            } else if e == 'a' || e == 'b' || e == 'f' || e == 'n' || e == 'r'
+                || e == 't' || e == 'v' || e == '\\' || e == '"' || e == '\''
+            {
+                let ch: u8 = if e == 'a' { 7 }
+                    else if e == 'b' { 8 }
+                    else if e == 'f' { 12 }
+                    else if e == 'n' { 10 }
+                    else if e == 'r' { 13 }
+                    else if e == 't' { 9 }
+                    else if e == 'v' { 11 }
+                    else { e }
+                out.push(ch)
+                c.pos += 1
+            }
+            else if std.text.is_ascii_digit(e) {
+                let acc: u64 = 0
+                let count: u64 = 0
+                while count < 3 && c.pos < src.len() && std.text.is_ascii_digit(src[c.pos]) {
+                    acc = acc * 10 + (src[c.pos] - '0').to_u64()
+                    c.pos += 1
+                    count += 1
+                }
+                if acc > 255 {
+                    fail c.err("escape sequence too large")
+                }
+                out.push(acc.to_u8())
+            } else {
+                out.push(e)
+                c.pos += 1
+            }
+        } else {
+            out.push(b)
+            c.pos += 1
+        }
+    }
+    fail c.err("unfinished string near <eof>")
+}
+
+/// Scan an unsigned Lua 5.1 numeric literal (hex `0x...` or decimal float, stopping before `..`)
+/// starting at `start` within `bs[..end]`. Returns `.Some((value, next_index))` on success.
+/// Whitespace, sign, and trailing-delimiter checks stay with callers.
+priv fn scan_lua_num(bs: [u8], start: u64, end: u64) -> Option<(f64, u64)> {
+    if start >= end {
+        return .None
+    }
+    if end - start >= 2 && bs[start] == '0' && (bs[start + 1] == 'x' || bs[start + 1] == 'X') {
+        return scan_radix_uint(bs, start + 2, end, 16)
+    }
+    let first: u8 = bs[start]
+    if !std.text.is_ascii_digit(first) && first != '.' {
+        return .None
+    }
+    let k: u64 = start
+    let has_digit: bool = false
+    while k < end && std.text.is_ascii_digit(bs[k]) {
+        has_digit = true
+        k += 1
+    }
+    if k < end && bs[k] == '.' {
+        if !(k + 1 < end && bs[k + 1] == '.') {
+            k += 1
+            while k < end && std.text.is_ascii_digit(bs[k]) {
+                has_digit = true
+                k += 1
+            }
+        }
+    }
+    if !has_digit {
+        return .None
+    }
+    if k < end && (bs[k] == 'e' || bs[k] == 'E') {
+        k += 1
+        if k < end && (bs[k] == '+' || bs[k] == '-') {
+            k += 1
+        }
+        let ed: u64 = 0
+        while k < end && std.text.is_ascii_digit(bs[k]) {
+            ed += 1
+            k += 1
+        }
+        if ed == 0 { return .None }
+    }
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64_bytes(bs[start..k])?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => .Some((v, k)),
+        .None => .None,
+    }
+}
+
+priv fn LexCursor.read_number(mut c: LexCursor, src: [u8]) -> f64 fails { LuaErr } {
+    let .Some((val, next_i)) = scan_lua_num(src, c.pos, src.len()) else {
+        fail c.err("malformed number")
+    }
+    if next_i < src.len() && is_ident_cont(src[next_i]) {
+        fail c.err("malformed number")
+    }
+    c.pos = next_i
+    val
+}
+
+priv fn single_char_token(b: u8) -> Option<TokKind> {
+    if b == '+' { .Some(.Plus) }
+    else if b == '*' { .Some(.Star) }
+    else if b == '/' { .Some(.Slash) }
+    else if b == '%' { .Some(.Percent) }
+    else if b == '^' { .Some(.Caret) }
+    else if b == '#' { .Some(.Hash) }
+    else if b == '(' { .Some(.LParen) }
+    else if b == ')' { .Some(.RParen) }
+    else if b == '{' { .Some(.LBrace) }
+    else if b == '}' { .Some(.RBrace) }
+    else if b == ']' { .Some(.RBracket) }
+    else if b == ';' { .Some(.Semi) }
+    else if b == ':' { .Some(.Colon) }
+    else if b == ',' { .Some(.Comma) }
+    else { .None }
+}
+
+priv fn lex_all(src: [u8], mut budget: Budget) -> Vec<Token> fails { LuaErr } {
+    if src.len() > budget_remaining_mem(budget) {
+        fail limit_err("script exceeded maximum memory limit")
+    }
+    budget_charge_steps(mut budget, src.len() / STEP_BYTES_STRIDE)?
+    let out: Vec<Token> = []
+    let n: u64 = src.len()
+    let c: LexCursor = LexCursor { pos: 0, line: 1, budget }
+    // Skip Unix shebang on line 1.
+    if n >= 2 && src[0] == '#' && src[1] == '!' {
+        c.pos = 2
+        while c.pos < n && src[c.pos] != '\n' && src[c.pos] != '\r' {
+            c.pos += 1
+        }
+    }
+    while c.pos < n {
+        budget_charge_steps(mut c.budget, 1)?
+        let b: u8 = src[c.pos]
+        if b == ' ' || b == '\t' || b == 11u8 || b == 12u8 {
+            c.pos += 1
+        } else if b == '\n' || b == '\r' {
+            c.skip_newline(src)
+        } else if b == '-' {
+            if c.pos + 1 < n && src[c.pos + 1] == '-' {
+                c.pos += 2
+                if c.pos < n && src[c.pos] == '[' {
+                    if long_separator(src, c.pos, '[') is .Some((level, next_i)) {
+                        let start_line: u32 = c.line
+                        c.pos = next_i
+                        let _ = c.read_long(src, level, .Comment, start_line)?
+                    } else {
+                        while c.pos < n && src[c.pos] != '\n' && src[c.pos] != '\r' {
+                            c.pos += 1
+                        }
+                    }
+                } else {
+                    while c.pos < n && src[c.pos] != '\n' && src[c.pos] != '\r' {
+                        c.pos += 1
+                    }
+                }
+            } else {
+                c.push_token(mut out, Token.simple(.Minus, c.line))?
+                c.pos += 1
+            }
+        } else if b == '[' {
+            if long_separator(src, c.pos, '[') is .Some((level, next_i)) {
+                let start_line: u32 = c.line
+                c.pos = next_i
+                let bs: Vec<u8> = c.read_long(src, level, .Str, start_line)?
+                let tok = Token { kind: .String, line: start_line, end_line: c.line, num: 0.0, bytes: move bs }
+                c.push_token(mut out, move tok)?
+            } else {
+                c.push_token(mut out, Token.simple(.LBracket, c.line))?
+                c.pos += 1
+            }
+        } else if b == '=' {
+            if c.pos + 1 < n && src[c.pos + 1] == '=' {
+                c.push_token(mut out, Token.simple(.EqEq, c.line))?
+                c.pos += 2
+            } else {
+                c.push_token(mut out, Token.simple(.Eq, c.line))?
+                c.pos += 1
+            }
+        } else if b == '<' {
+            if c.pos + 1 < n && src[c.pos + 1] == '=' {
+                c.push_token(mut out, Token.simple(.LtEq, c.line))?
+                c.pos += 2
+            } else {
+                c.push_token(mut out, Token.simple(.Lt, c.line))?
+                c.pos += 1
+            }
+        } else if b == '>' {
+            if c.pos + 1 < n && src[c.pos + 1] == '=' {
+                c.push_token(mut out, Token.simple(.GtEq, c.line))?
+                c.pos += 2
+            } else {
+                c.push_token(mut out, Token.simple(.Gt, c.line))?
+                c.pos += 1
+            }
+        } else if b == '~' {
+            if c.pos + 1 < n && src[c.pos + 1] == '=' {
+                c.push_token(mut out, Token.simple(.TildeEq, c.line))?
+                c.pos += 2
+            } else {
+                fail c.err("unexpected symbol near '~'")
+            }
+        } else if b == '"' || b == '\'' {
+            let start_line: u32 = c.line
+            let bs: Vec<u8> = c.read_short_string(src, b)?
+            let tok = Token { kind: .String, line: start_line, end_line: c.line, num: 0.0, bytes: move bs }
+            c.push_token(mut out, move tok)?
+        } else if b == '.' {
+            if c.pos + 1 < n && src[c.pos + 1] == '.' {
+                if c.pos + 2 < n && src[c.pos + 2] == '.' {
+                    c.push_token(mut out, Token.simple(.DotDotDot, c.line))?
+                    c.pos += 3
+                } else {
+                    c.push_token(mut out, Token.simple(.DotDot, c.line))?
+                    c.pos += 2
+                }
+            } else if c.pos + 1 < n && std.text.is_ascii_digit(src[c.pos + 1]) {
+                let start_line: u32 = c.line
+                let v: f64 = c.read_number(src)?
+                c.push_token(mut out, Token { kind: .Number, line: start_line, end_line: start_line, num: v, bytes: [] })?
+            } else {
+                c.push_token(mut out, Token.simple(.Dot, c.line))?
+                c.pos += 1
+            }
+        } else if std.text.is_ascii_digit(b) {
+            let start_line: u32 = c.line
+            let v: f64 = c.read_number(src)?
+            c.push_token(mut out, Token { kind: .Number, line: start_line, end_line: start_line, num: v, bytes: [] })?
+        } else if is_ident_start(b) {
+            let start: u64 = c.pos
+            c.pos += 1
+            while c.pos < n && is_ident_cont(src[c.pos]) {
+                c.pos += 1
+            }
+            let slice: [u8] = src[start..c.pos]
+            match keyword_of(slice) {
+                .Some(kw) => c.push_token(mut out, Token.simple(kw, c.line))?,
+                .None => {
+                    let id_len: u64 = c.pos - start
+                    budget_check_mem(c.budget, std.u64.saturating_add(TOKEN_BYTES, id_len))?
+                    let bs: Vec<u8> = slice_bytes(src, start, c.pos)
+                    let tok = Token { kind: .Ident, line: c.line, end_line: c.line, num: 0.0, bytes: move bs }
+                    c.push_token(mut out, move tok)?
+                },
+            }
+        } else if single_char_token(b) is .Some(kind) {
+            c.push_token(mut out, Token.simple(kind, c.line))?
+            c.pos += 1
+        } else {
+            fail c.err("unexpected symbol")
+        }
+    }
+    c.push_token(mut out, Token.simple(.Eof, c.line))?
+    budget = c.budget
+    out
+}

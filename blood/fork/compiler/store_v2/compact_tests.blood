@@ -1,0 +1,1108 @@
+namespace blood.store_v2;
+
+priv fn ct_format(s: Session) -> u64 { s.anchor.format }
+
+priv fn ct_incarnation(s: Session) -> u64 {
+    if s.anchor.format == WAL_FORMAT { 0 } else { s.anchor.format - BASE_FORMAT }
+}
+
+priv fn ct_tail_frames(s: Session) -> u64 { session_tail_frames(s) }
+
+priv fn ct_no_stray_temps(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        assert !entry.name.starts_with(".HEAD")
+        assert !entry.name.starts_with(".objects")
+        assert !entry.name.starts_with(".journal")
+        assert entry.name != "HEAD.next"
+    }
+}
+
+priv fn ct_dir_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? { out.push(entry.name.clone()) }
+    out.sort_unstable_by(|a: str, b: str| -> Ordering { a.cmp(b) })
+    out
+}
+
+priv fn ct_ref_page(mut pack: std.bytes.Bytes, raw: [u8]) -> Locator {
+    let loc = Locator { address: blood_core.blob_id(raw), at: pack.len(), len: raw.len }
+    pack.push_bytes(raw)
+    loc
+}
+
+priv fn ct_ref_finish_tree(mut pack: std.bytes.Bytes, move leaves: Vec<IndexPage>) -> IndexTree {
+    if leaves.len() == 0 { return IndexTree {} }
+    let height = 0u64
+    while leaves.len() > 1 {
+        let upper: Vec<IndexPage> = []
+        let i = 0u64
+        while i < leaves.len() {
+            let stop = if leaves.len() - i < FANOUT { leaves.len() } else { i + FANOUT }
+            let raw = blood_core.packed(leaves.view_of()[i..stop].to_vec())
+            let index = ct_ref_page(mut pack, raw)
+            upper.push(IndexPage { first: leaves[i].first, last: leaves[stop - 1].last, start: leaves[i].start, index })
+            i = stop
+        }
+        leaves = move upper
+        height += 1
+    }
+    IndexTree { height, root: (try leaves.pop()).ok() }
+}
+
+priv fn ct_ref_pack_bytes(store: Store, owner: Anchor, ledger: std.bytes.Bytes) -> (Vec<u8>, Vec<u8>) fails { DiskFault } {
+    let format = if owner.format == WAL_FORMAT { BASE_FORMAT + 1 } else { owner.format + 1 }
+    let rows = store.history()
+    let pack = std.bytes.Bytes.new()
+    let addresses = ordered_addresses(store.pages.objects.keys_view())
+    let directory = pack_sorted(mut pack, store.pages, 0, addresses.clone())?
+    let obj_leaves: Vec<IndexPage> = []
+    let start = 0u64
+    let pos = 0u64
+    for block in directory {
+        let index = block.index
+        let first = addresses[pos]
+        pos = if addresses.len() - pos < BLOCK_WIDTH { addresses.len() } else { pos + BLOCK_WIDTH }
+        obj_leaves.push(IndexPage { first, last: addresses[pos - 1], start, index })
+        start = index.at + index.len
+    }
+    let objects = ct_ref_finish_tree(mut pack, move obj_leaves)
+    let order = Vec.with_capacity<OrderedId>(rows.len)
+    for position in 0..rows.len { order.push(OrderedId { key: rows[position].id().root, position }) }
+    order.sort_unstable_by(|a: OrderedId, b: OrderedId| -> Ordering { digest_order(a.key, b.key) })
+    let hist_leaves: Vec<IndexPage> = []
+    let i = 0u64
+    while i < order.len() {
+        let first = order[i].key
+        let saved: Vec<SavedRevision> = []
+        while i < order.len() && saved.len() < FANOUT {
+            let position = order[i].position
+            saved.push(SavedRevision { position, at: rows[position] })
+            i += 1
+        }
+        let index = ct_ref_page(mut pack, blood_core.packed(saved))
+        hist_leaves.push(IndexPage { first, last: order[i - 1].key, start: index.at, index })
+    }
+    let history = ct_ref_finish_tree(mut pack, move hist_leaves)
+    let tickets = ct_ref_page(mut pack, ledger.view_of())
+    let base = Base {
+        format, serial: owner.serial, fence: owner.fence, writer: store.writer, issued: store.issued,
+        count: rows.len, tip: store.head(), last: rows[rows.len - 1], objects, history, tickets
+    }
+    let header = envelope(BASE_HEADER_DOMAIN, blood_core.packed(base))
+    let _ = base_anchor(base, header)?
+    (pack.into_vec(), header)
+}
+
+test "should_compact follows L0=8, base/4, and 512-frame cap without overflow" {
+    assert COMPACT_L0_LIMIT == 8 && COMPACT_TAIL_CAP == 512 && COMPACT_RATIO_DIV == 4
+    for n in 0..8u64 {
+        assert !should_compact(false, n, 0, 0)
+        assert !should_compact(true, n, 1000, 1000)
+    }
+    assert should_compact(false, 8, 0, 0)
+    assert should_compact(false, 9, 0, 0)
+    // With a base: below base / 4 waits for the 512-frame safety cap.
+    assert !should_compact(true, 8, 1000, 249)
+    assert should_compact(true, 8, 1000, 250)
+    // Only fires early on L0 multiples.
+    assert !should_compact(true, 9, 1000, 500)
+    assert !should_compact(true, 15, 1000, 500)
+    assert should_compact(true, 16, 1000, 250)
+    // Non-divisible base rounds threshold up: ceil(1001 / 4) = 251.
+    assert !should_compact(true, 8, 1001, 250)
+    assert should_compact(true, 8, 1001, 251)
+    // 100 MiB base: 64 tiny 100 B edits do not rewrite the base; >= 25 MiB on an L0 multiple does.
+    let big_base = 100u64 * 1024 * 1024
+    let quarter = 25u64 * 1024 * 1024
+    assert !should_compact(true, 64, big_base, 64 * 100)
+    assert !should_compact(true, 64, big_base, quarter - 1)
+    assert !should_compact(true, 9, big_base, quarter)
+    assert should_compact(true, 8, big_base, quarter)
+    assert should_compact(true, 64, big_base, quarter)
+    // 512 tiny frames hit the safety cap.
+    assert !should_compact(true, 511, big_base, 511 * 100)
+    assert should_compact(true, 512, big_base, 512 * 100)
+    // Empty base waits for the hard cap instead of thrashing.
+    assert !should_compact(true, 8, 0, 0)
+    assert !should_compact(true, 504, 0, 0)
+    assert should_compact(true, 512, 0, 0)
+    // Near u64::MAX must not overflow.
+    assert !should_compact(true, 8, std.u64.MAX, 100)
+    assert should_compact(true, 8, std.u64.MAX, std.u64.MAX)
+}
+
+test "tiered compaction runs across gen 0 -> 1 -> 2, keeps backing pinned, and stays read-only on open" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/k2", 7, "main", mut cuts)?
+            let s = recover_tip("/k2")?
+            let lib_draft = blood_core.DraftId { index: 1 }
+            let shared: Set<blood_core.DraftId> = []
+            let _ = shared.insert(lib_draft)
+            let lib_payload = Vec.filled(16_384, 0x42u8)
+            let seed_ops: Vec<blood_core.EditOp> = [
+                k2_create(0, "app0", b"app0", [.Local(lib_draft)])
+                k2_create(1, "stdlib_big", lib_payload.clone(), [])
+            ]
+            let .Ok(first) = s.prepare_layers(seed_ops, shared, 29)? else { fail damaged() }
+            s.seal_backing_in(blood_core.digest("test.seal", b"tiered-pin"), .Some("/cache/blood"))
+            s.publish(mut cuts)?
+            assert ct_incarnation(s) == 0 && ct_tail_frames(s) == 1
+            assert std.sys.Fs.exists("/k2/backing")?
+            let backing_len = std.sys.Fs.stat("/k2/backing")?.len
+            assert backing_len >= 16_384
+
+            // Commits 2..7 stay on WAL_FORMAT (incarnation 0), reopening each turn.
+            let tips: Vec<blood_core.Snapshot> = [first]
+            for i in 2..8u64 {
+                let cur = recover_tip("/k2")?
+                let .Ok(next) = cur.prepare(cur.current(), [k2_create(0, "d$i", Vec.filled(128, i.to_u8()), [])])? else { fail damaged() }
+                cur.publish(mut cuts)?
+                assert ct_incarnation(cur) == 0 && ct_format(cur) == WAL_FORMAT
+                assert ct_tail_frames(cur) == i
+                tips.push(next)
+            }
+            // Read-only opens must not trigger compaction or alter directory entries.
+            let before_ro = ct_dir_names("/k2")?
+            let ro_head = std.sys.Fs.read("/k2/HEAD")?
+            let _ = recover_tip("/k2")?
+            let full_ro = recover("/k2")?
+            full_ro.audit()?
+            assert ct_dir_names("/k2")? == before_ro
+            assert std.sys.Fs.read("/k2/HEAD")? == ro_head
+
+            // Commit 8 hits L0=8 with no base -> compacts to incarnation 1 (BASE_FORMAT + 1).
+            let c8 = recover_tip("/k2")?
+            let .Ok(t8) = c8.prepare(c8.current(), [k2_create(0, "d8", Vec.filled(128, 8u8), [])])? else { fail damaged() }
+            c8.publish(mut cuts)?
+            tips.push(t8)
+            assert ct_incarnation(c8) == 1 && ct_format(c8) == BASE_FORMAT + 1 && ct_tail_frames(c8) == 0
+            assert std.sys.Fs.exists("/k2/objects.1")? && std.sys.Fs.exists("/k2/journal.1")?
+            assert !(std.sys.Fs.exists("/k2/objects")?) && !(std.sys.Fs.exists("/k2/journal")?)
+            assert std.sys.Fs.exists("/k2/backing")?
+            // Pinned backing stays external (D8) and is not duplicated into objects.1.
+            assert std.sys.Fs.stat("/k2/objects.1")?.len < backing_len
+            ct_no_stray_temps("/k2")?
+
+            // Commits 9..16 grow the tail past base / 4 -> commit 16 compacts to incarnation 2.
+            for i in 9..16u64 {
+                let cur = recover_tip("/k2")?
+                let .Ok(next) = cur.prepare(cur.current(), [k2_create(0, "d$i", Vec.filled(1024, i.to_u8()), [])])? else { fail damaged() }
+                cur.publish(mut cuts)?
+                assert ct_incarnation(cur) == 1 && ct_tail_frames(cur) == i - 8
+                tips.push(next)
+            }
+            let c16 = recover_tip("/k2")?
+            let .Ok(t16) = c16.prepare(c16.current(), [k2_create(0, "d16", Vec.filled(1024, 16u8), [])])? else { fail damaged() }
+            c16.publish(mut cuts)?
+            tips.push(t16)
+            assert ct_incarnation(c16) == 2 && ct_format(c16) == BASE_FORMAT + 2 && ct_tail_frames(c16) == 0
+            assert std.sys.Fs.exists("/k2/objects.2")? && std.sys.Fs.exists("/k2/journal.2")?
+            assert !(std.sys.Fs.exists("/k2/objects.1")?) && !(std.sys.Fs.exists("/k2/journal.1")?)
+            assert std.sys.Fs.exists("/k2/backing")?
+            ct_no_stray_temps("/k2")?
+
+            // Verify every definition, every historical revision, delta, audit, and backing lookup.
+            let back = recover("/k2")?
+            assert back.current() == t16 && ct_incarnation(back) == 2
+            back.audit()?
+            for snap in tips { assert back.view().knows(snap) }
+            let catalog = back.admit_catalog()?
+            assert catalog.len() == 17
+            let lib_key = member(blood_core.DefId { hi: 29, lo: 1 }, .Form)
+            back.admit_input(lib_key)?
+            let .Some(lib_held) = k2_fetch<blood_core.DefContent>(back.view(), t16.id(), lib_key)? else { fail damaged() }
+            assert lib_held.form == lib_payload
+
+            // Thin reopen + delta across the checkpoint.
+            let thin = recover_tip("/k2")?
+            thin.admit_delta(first.id())?
+            let pin = blood_core.SnapshotSource.pin(thin.view(), .Some(first.id()))?
+            let .Changes { events, .. } = pin.delta else { fail damaged() }
+            assert events.len() == 15
+
+            // Removing backing after inc 2 still fails closed.
+            let gone = recover_tip("/k2")?
+            std.sys.Fs.remove("/k2/backing")?
+            assert try { gone.audit()?; false } catch { DiskFault.Corrupt => true, _ => ? }
+        }
+    }
+}
+
+test "large base defers re-checkpoint past L0=8 and 64 frames; tail-cap predicate and swap_checkpoint cover 512-frame cap" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let tail_cap = 72u64
+            let cuts = Cuts {}
+            initialize("/big", 3, "main", mut cuts)?
+            let s = recover_tip("/big")?
+            let path = blood_core.WorkspacePath.parse("seed.bin") ?? fail damaged()
+            let spec = blood_core.AssetSpec { path, kind: .Binary, mode: .Regular, stability: .Sealed }
+            let seed_ops: Vec<blood_core.EditOp> = [
+                .PutAsset { spec, bytes: Vec.filled(655_360, 0x33u8) }
+                k2_create(0, "target", b"v0", [])
+            ]
+            let .Ok(_) = s.prepare(s.current(), move seed_ops)? else { fail damaged() }
+            s.publish(mut cuts)?
+            let target_id = s.admit_catalog()?[0].id
+            for i in 2..9u64 {
+                let .Ok(_) = s.prepare(s.current(), [k2_update(target_id, std.bytes.of_str("init$i"))])? else { fail damaged() }
+                if i == 8 { assert !session_should_compact(s, 0) && session_should_compact(s, 1) }
+                s.publish(mut cuts)?
+                if i < 8 { assert ct_incarnation(s) == 0 && ct_tail_frames(s) == i }
+            }
+            assert ct_incarnation(s) == 1 && ct_tail_frames(s) == 0
+            // 71 tiny updates via `s.publish` stay on incarnation 1 (including past 8 and 64 frames).
+            for i in 1..tail_cap {
+                let .Ok(_) = s.prepare(s.current(), [k2_update(target_id, std.bytes.of_str("t$i"))])? else { fail damaged() }
+                s.publish(mut cuts)?
+                assert ct_incarnation(s) == 1 && ct_tail_frames(s) == i
+            }
+            // Check the tail-cap predicate and `swap_checkpoint` separately: `s.publish` calls
+            // `session_should_compact` with `COMPACT_TAIL_CAP` (512) in `disk.blood`, so running
+            // 512 commits over a 4 MB base through `SimFs` would clone the base on every write.
+            // Verify `session_should_compact` stays false at 71/72/504/511 and fires at 512 and
+            // 513 (confirming the hard tail cap runs before `frames % COMPACT_L0_LIMIT != 0`),
+            // then compact `final_tip` directly via `swap_checkpoint`.
+            let .Ok(final_tip) = s.prepare(s.current(), [k2_update(target_id, std.bytes.of_str("t$tail_cap"))])? else { fail damaged() }
+            assert !session_should_compact(s, 0) && !session_should_compact(s, 1)
+            let rem_to_cap = COMPACT_TAIL_CAP - (tail_cap - 1)
+            assert !session_should_compact(s, rem_to_cap - COMPACT_L0_LIMIT)
+            assert !session_should_compact(s, rem_to_cap - 1)
+            assert session_should_compact(s, rem_to_cap)
+            assert session_should_compact(s, rem_to_cap + 1)
+            swap_checkpoint(mut s, true, mut cuts)?
+            assert ct_incarnation(s) == 2 && ct_tail_frames(s) == 0
+            ct_no_stray_temps("/big")?
+            let back = recover_tip("/big")?
+            assert back.current() == final_tip
+            back.audit()?
+        }
+    }
+}
+
+test "streamed replacement matches contiguous reference byte-for-byte, bounds buffer, and forbids truncate" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test, ForbidTruncate } {
+            provide { TamperedPinFs } {
+                let cuts = Cuts {}
+                initialize("/stream", 11, "main", mut cuts)?
+                let s = recover_tip("/stream")?
+                let path_big = blood_core.WorkspacePath.parse("blob.bin") ?? fail damaged()
+                let spec_big = blood_core.AssetSpec { path: path_big, kind: .Binary, mode: .Regular, stability: .Sealed }
+                let path_mid = blood_core.WorkspacePath.parse("mid.bin") ?? fail damaged()
+                let spec_mid = blood_core.AssetSpec { path: path_mid, kind: .Binary, mode: .Regular, stability: .Sealed }
+                let ops: Vec<blood_core.EditOp> = [
+                    k2_create(0, "alpha", b"alpha-body", [])
+                    k2_create(1, "beta", b"beta-body", [])
+                    .PutAsset { spec: spec_big, bytes: Vec.filled(PACK_STREAM_BUF * 2 + 123, 0x5au8) }
+                    .PutAsset { spec: spec_mid, bytes: Vec.filled(PACK_STREAM_BUF / 2 + 7, 0x2cu8) }
+                ]
+                let .Ok(tip) = s.prepare(s.current(), move ops)? else { fail damaged() }
+                s.publish(mut cuts)?
+
+                let ledger = std.bytes.Bytes.new()
+                let live = session_at("/stream", disk_anchor("/stream")?, false, .None, mut ledger)?
+                live.audit()?
+                let (ref_pack, ref_header) = ct_ref_pack_bytes(live.store, disk_anchor("/stream")?, ledger)?
+
+                let staged = stage_checkpoint(s, false, .None, mut cuts)?
+                assert staged.peak_buf <= PACK_STREAM_BUF
+                let streamed_pack = std.sys.Fs.read(staged.objects_tmp)?
+                assert streamed_pack.len() > PACK_STREAM_BUF * 2
+                assert streamed_pack == ref_pack
+                assert staged.meta.header == ref_header
+                std.sys.Fs.remove(staged.objects_tmp)?
+
+                // Full swap_checkpoint runs under ForbidTruncate (exclusive CreateNew + rename only).
+                s.compact(mut cuts)?
+                assert ct_incarnation(s) == 1
+                assert std.sys.Fs.read("/stream/objects.1")? == ref_pack
+                assert std.sys.Fs.read("/stream/journal.1")? == ref_header
+                ct_no_stray_temps("/stream")?
+                let back = recover_tip("/stream")?
+                assert back.current() == tip
+                back.audit()?
+            }
+        }
+    }
+}
+
+test "interrupted swap_checkpoint leaves no stray temp files and recovers cleanly" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            for mode in 0..2u64 {
+                let publish_in = mode == 1
+                for stop in 1..26u64 {
+                    let dir = "/cut-$mode-$stop"
+                    let boot = Cuts {}
+                    initialize(dir, 13, "main", mut boot)?
+                    let s = recover_tip(dir)?
+                    let .Ok(first) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+                    s.publish(mut boot)?
+                    let expected_new = first
+                    if publish_in {
+                        let .Ok(second) = s.prepare(first, [k2_create(0, "two", b"two", [])])? else { fail damaged() }
+                        expected_new = second
+                    }
+                    let cut = Cuts { stop }
+                    let _: Option<()> = try swap_checkpoint(mut s, publish_in, mut cut)
+                    ct_no_stray_temps(dir)?
+                    let back = recover_tip(dir)?
+                    assert back.current() == first || back.current() == expected_new
+                    back.audit()?
+                }
+            }
+        }
+    }
+}
+
+test "Session.publish re-anchors across concurrent pure compaction and keeps its exact fence" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/race", 7, "main", mut cuts)?
+            let seed = recover_tip("/race")?
+            let .Ok(_) = seed.prepare(seed.current(), [k2_create(0, "shared", b"v0", [])])? else { fail damaged() }
+            seed.publish(mut cuts)?
+
+            // Concurrent pure compaction race: B.publish re-anchors and keeps its exact fence.
+            let pa = recover_tip("/race")?
+            let pb = recover_tip("/race")?
+            let .Ok(_) = pb.prepare(pb.current(), [k2_create(0, "after_compact", b"ok", [])])? else { fail damaged() }
+            let wanted_fence = pb.view().fence()
+            pa.compact(mut cuts)?
+            assert ct_incarnation(pa) == 1
+            pb.publish(mut cuts)?
+            assert pb.owner() == wanted_fence && ct_incarnation(pb) == 1
+            let final_back = recover_tip("/race")?
+            assert final_back.admit_catalog()?.len() == 2
+            final_back.audit()?
+        }
+    }
+}
+
+test "synthetic 256-commit replay keeps total write amplification (including journal) under 8x" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/rep", 5, "main", mut cuts)?
+            let s = recover_tip("/rep")?
+            let logical = 0u64
+            let physical = 0u64
+            let prev_extent = s.anchor.extent
+            let prev_journal = s.anchor.journal
+            let prev_fmt = ct_format(s)
+            let compactions = 0u64
+            for i in 1..257u64 {
+                let .Ok(_) = s.prepare(s.current(), [k2_create(0, "r$i", Vec.filled(2048, (i & 255u64).to_u8()), [])])? else { fail damaged() }
+                let staged_bytes = 0u64
+                for h in s.store.pages.staged() {
+                    if (try s.store.pages.bytes(h)).ok() is .Some(raw) { staged_bytes += raw.len }
+                }
+                logical += staged_bytes
+                s.publish(mut cuts)?
+                let fmt = ct_format(s)
+                if fmt != prev_fmt {
+                    physical += s.anchor.extent + s.anchor.journal
+                    compactions += 1
+                    prev_fmt = fmt
+                } else {
+                    physical += (s.anchor.extent - prev_extent) + (s.anchor.journal - prev_journal)
+                }
+                prev_extent = s.anchor.extent
+                prev_journal = s.anchor.journal
+                assert ct_tail_frames(s) < COMPACT_TAIL_CAP
+                let _ = recover_tip("/rep")?
+            }
+            assert compactions >= 4
+            assert physical <= logical * 8
+            let back = recover_tip("/rep")?
+            assert back.admit_catalog()?.len() == 256
+            back.audit()?
+        }
+    }
+}
+
+/// Wrapper `Fs` that fails `open("/failhead/HEAD", .Read)` whenever `/deny-head`
+/// exists, so `commit_checkpoint_parts` cleanup can be tested under a HEAD read
+/// failure after `sync_directory` fails (fail-closed contract).
+priv layer DenyHeadReadFs: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "/failhead/HEAD" && (how is std.sys.OpenHow.Read | std.sys.OpenHow.ReadNonBlockNoFollow) && std.sys.Fs.exists("/deny-head")? {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/fail-sync-dir")? {
+            std.sys.Fs.write("/deny-head", [1u8])?
+            fail std.sys.io(std.sys.IoKind.Denied, "/failhead")
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "commit_checkpoint_parts fails closed when HEAD is unreadable and reanchor rejects same-format drift" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/failhead", 17, "main", mut cuts)?
+            let s = recover_tip("/failhead")?
+            let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+            s.publish(mut cuts)?
+
+            // When sync_dir fails AND HEAD is unreadable during errdefer, keep the staged files (fail closed).
+            let obj_path = part_path("/failhead", BASE_FORMAT + 1, "objects")
+            let wal_path = part_path("/failhead", BASE_FORMAT + 1, "journal")
+            std.sys.Fs.write(obj_path, b"staged-obj")?
+            std.sys.Fs.write("/fail-sync-dir", [1u8])?
+            let fake_anchor = Anchor { format: BASE_FORMAT + 1, ..s.anchor }
+            let erred = provide { DenyHeadReadFs } {
+                let c = Cuts {}
+                try {
+                    commit_checkpoint_parts("/failhead", WAL_FORMAT, false, fake_anchor, b"hdr", obj_path, wal_path, mut c)?
+                    false
+                } catch {
+                    std.sys.IoError { .. } => true
+                    _ => ?
+                }
+            }
+            assert erred
+            assert std.sys.Fs.exists(obj_path)? && std.sys.Fs.exists(wal_path)?
+
+            // Clear faults: reanchor_if_same_fence must reject same format/fence/serial with drifted anchor fields.
+            std.sys.Fs.remove("/fail-sync-dir")?
+            std.sys.Fs.remove("/deny-head")?
+            let drifted = recover_tip("/failhead")?
+            drifted.anchor.extent = drifted.anchor.extent + 1
+            assert !(reanchor_if_same_fence(mut drifted)?)
+        }
+    }
+}
+
+test "publish_nested rejects aliased owner lock on compacting publish" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/nest", 19, "main", mut cuts)?
+            for i in 1..COMPACT_L0_LIMIT {
+                let cur = recover_tip("/nest")?
+                let .Ok(_) = cur.prepare(cur.current(), [k2_create(0, "n$i", [i.to_u8()], [])])? else { fail damaged() }
+                cur.publish(mut cuts)?
+            }
+            let s = recover_tip("/nest")?
+            assert ct_incarnation(s) == 0 && session_should_compact(s, 1)
+            let .Ok(_) = s.prepare(s.current(), [k2_create(0, "n$COMPACT_L0_LIMIT", [COMPACT_L0_LIMIT.to_u8()], [])])? else { fail damaged() }
+            let before = disk_anchor("/nest")?
+            let outer_fd = std.sys.Fs.open("/outer.lock", .ReadWriteCreateNoFollow)?
+            defer std.sys.close_quiet(move outer_fd)
+            std.sys.Fs.lock(outer_fd, .Exclusive)?
+            let .Some(outer_id) = std.sys.Fs.stat_fd(outer_fd)?.file_id() else { fail damaged() }
+            std.sys.Fs.remove("/nest/owner")?
+            std.sys.Fs.link_os(std.path.OsPath.from_str("/outer.lock"), std.path.OsPath.from_str("/nest/owner"))?
+            let invalid = try {
+                s.publish_nested(outer_id, mut cuts)?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Invalid
+                _ => ?
+            }
+            assert invalid
+            assert disk_anchor("/nest")? == before
+            ct_no_stray_temps("/nest")?
+        }
+    }
+}
+
+priv const CT_OPEN_READ_NB_NOFOLLOW: u8 = 1u8
+priv const CT_OPEN_READ_NB: u8 = 2u8
+priv const CT_OPEN_READ: u8 = 3u8
+priv const CT_OPEN_RW_CREATE_NOFOLLOW: u8 = 4u8
+priv const CT_OPEN_OTHER: u8 = 9u8
+
+priv fn ct_append_byte(path: str, byte: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf: Vec<u8> = if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)? } else { [] }
+    buf.push(byte)
+    std.sys.Fs.write(path, buf)?
+}
+
+priv fn ct_is_tracked_owner_fd(raw: i32) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists("/owner-fd")?) { return false }
+    std.sys.Fs.read("/owner-fd")? == std.bytes.of_str("$raw")
+}
+
+/// Forwarding `Fs` recording `OpenHow` tags, `lock` attempts, and `close` calls for `/nb/owner`.
+/// When `/owner-as-fifo` exists, a blocking `.Read` fails `TimedOut` (modeling a writerless FIFO
+/// hang) and `stat_fd` reports `FileKind.Other`.
+priv layer RecordOwnerOpenFs: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if std.sys.Fs.exists("/owner-as-fifo")? && ct_is_tracked_owner_fd(fd.raw)? {
+            st.kind = std.sys.FileKind.Other
+        }
+        st
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "/nb/owner" {
+            let tag = match how {
+                std.sys.OpenHow.ReadNonBlockNoFollow => CT_OPEN_READ_NB_NOFOLLOW
+                std.sys.OpenHow.ReadNonBlock => CT_OPEN_READ_NB
+                std.sys.OpenHow.Read => CT_OPEN_READ
+                std.sys.OpenHow.ReadWriteCreateNoFollow => CT_OPEN_RW_CREATE_NOFOLLOW
+                _ => CT_OPEN_OTHER
+            }
+            ct_append_byte("/owner-opens", tag)?
+            if how is std.sys.OpenHow.Read && std.sys.Fs.exists("/owner-as-fifo")? {
+                fail std.sys.io(std.sys.IoKind.TimedOut, path)
+            }
+            let fd = std.sys.Fs.open(path, how)?
+            {
+                errdefer std.sys.close_quiet(move fd)
+                std.sys.Fs.write("/owner-fd", std.bytes.of_str("${fd.raw}"))?
+                ct_append_byte("/owner-open-n", 1u8)?
+            }
+            move fd
+        } else {
+            std.sys.Fs.open(path, how)?
+        }
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if ct_is_tracked_owner_fd(fd.raw)? { ct_append_byte("/owner-locks", 1u8)? }
+        std.sys.Fs.lock(fd, how)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.raw
+        std.sys.Fs.close(move fd)?
+        if ct_is_tracked_owner_fd(raw)? { ct_append_byte("/owner-close-n", 1u8)? }
+    }
+    ..
+}
+
+priv fn ct_reset_owner_log() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for p in ["/owner-opens", "/owner-locks", "/owner-open-n", "/owner-close-n", "/owner-fd"] {
+        let _ = try std.sys.Fs.remove(p)
+    }
+}
+
+priv fn ct_read_log(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)? } else { [] }
+}
+
+priv fn ct_stage_err_kind(s: Session, outer: Option<std.sys.FileId>) -> Option<std.sys.IoKind> needs { std.sys.Fs, std.sys.Process } fails { DiskFault } {
+    let cuts = Cuts {}
+    try {
+        let staged = stage_checkpoint(s, false, outer, mut cuts)?
+        let _ = try std.sys.Fs.remove(staged.objects_tmp)
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind)
+        _ => ?
+    }
+}
+
+priv fn ct_reanchor_err_kind(mut s: Session, outer: Option<std.sys.FileId>) -> Option<std.sys.IoKind> needs { std.sys.Fs } fails { DiskFault } {
+    try {
+        let _ = reanchor_if_same_fence_with(mut s, outer)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind)
+        _ => ?
+    }
+}
+
+test "stage_checkpoint and reanchor_if_same_fence_with open owner ReadNonBlockNoFollow and reject non-regular owner" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/nb", 21, "main", mut cuts)?
+            let s = recover_tip("/nb")?
+            let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+            s.publish(mut cuts)?
+
+            let stale_a = recover_tip("/nb")?
+            let stale_b = recover_tip("/nb")?
+            let compactor = recover_tip("/nb")?
+            compactor.compact(mut cuts)?
+
+            let outer_fd = std.sys.Fs.open("/nb-outer.lock", .ReadWriteCreateNoFollow)?
+            defer std.sys.close_quiet(move outer_fd)
+            let .Some(outer_id) = std.sys.Fs.stat_fd(outer_fd)?.file_id() else { fail damaged() }
+
+            // 1. Regular owner: stage_checkpoint and reanchor_if_same_fence_with use ReadNonBlockNoFollow.
+            ct_reset_owner_log()?
+            provide { RecordOwnerOpenFs } {
+                let st1 = stage_checkpoint(compactor, false, .None, mut cuts)?
+                std.sys.Fs.remove(st1.objects_tmp)?
+                let st2 = stage_checkpoint(compactor, false, .Some(outer_id), mut cuts)?
+                std.sys.Fs.remove(st2.objects_tmp)?
+                assert reanchor_if_same_fence_with(mut stale_a, .None)?
+                assert reanchor_if_same_fence_with(mut stale_b, .Some(outer_id))?
+                let ex = lock_owner("/nb", .Exclusive, .None)?
+                std.sys.Fs.close(move ex)?
+            }
+            assert ct_read_log("/owner-opens")? == [
+                CT_OPEN_READ_NB_NOFOLLOW
+                CT_OPEN_READ_NB_NOFOLLOW
+                CT_OPEN_READ_NB_NOFOLLOW
+                CT_OPEN_READ_NB_NOFOLLOW
+                CT_OPEN_RW_CREATE_NOFOLLOW
+            ]
+            assert ct_read_log("/owner-open-n")?.len() == 5
+            assert ct_read_log("/owner-close-n")?.len() == 5
+
+            // 2. Non-regular owner (FIFO): rejected with Invalid before flock, fd closed, never blocking .Read.
+            ct_reset_owner_log()?
+            std.sys.Fs.write("/owner-as-fifo", [1u8])?
+            provide { RecordOwnerOpenFs } {
+                assert ct_stage_err_kind(compactor, .None)? is .Some(std.sys.IoKind.Invalid)
+                assert ct_stage_err_kind(compactor, .Some(outer_id))? is .Some(std.sys.IoKind.Invalid)
+                assert ct_reanchor_err_kind(mut stale_a, .None)? is .Some(std.sys.IoKind.Invalid)
+                assert ct_reanchor_err_kind(mut stale_b, .Some(outer_id))? is .Some(std.sys.IoKind.Invalid)
+                let ex_invalid = try {
+                    let fd = lock_owner("/nb", .Exclusive, .None)?
+                    std.sys.close_quiet(move fd)
+                    false
+                } catch {
+                    std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Invalid
+                }
+                assert ex_invalid
+            }
+            assert ct_read_log("/owner-opens")? == [
+                CT_OPEN_READ_NB_NOFOLLOW
+                CT_OPEN_READ_NB_NOFOLLOW
+                CT_OPEN_READ_NB_NOFOLLOW
+                CT_OPEN_READ_NB_NOFOLLOW
+                CT_OPEN_RW_CREATE_NOFOLLOW
+            ]
+            assert ct_read_log("/owner-locks")?.len() == 0
+            assert ct_read_log("/owner-open-n")?.len() == 5
+            assert ct_read_log("/owner-close-n")?.len() == 5
+            ct_no_stray_temps("/nb")?
+
+            // 3. Directory at owner: rejected with Invalid before flock and fd closed.
+            std.sys.Fs.remove("/owner-as-fifo")?
+            std.sys.Fs.remove("/nb/owner")?
+            std.sys.Fs.create_dir("/nb/owner")?
+            ct_reset_owner_log()?
+            provide { RecordOwnerOpenFs } {
+                assert ct_stage_err_kind(compactor, .None)? is .Some(std.sys.IoKind.Invalid)
+                assert ct_reanchor_err_kind(mut stale_a, .Some(outer_id))? is .Some(std.sys.IoKind.Invalid)
+            }
+            assert ct_read_log("/owner-locks")?.len() == 0
+            assert ct_read_log("/owner-open-n")?.len() == 2
+            assert ct_read_log("/owner-close-n")?.len() == 2
+            ct_no_stray_temps("/nb")?
+        }
+    }
+}
+
+priv extern service StoreOwnerPosix {
+    @target(os: "linux", os: "macos") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+    @target(os: "linux", os: "macos") fn symlink(target: str, linkpath: str) -> i32 fails { std.os.Errno } = "symlink";
+}
+
+priv fn ct_is_eloop(kind: Option<std.sys.IoKind>) -> bool {
+    kind is .Some(std.sys.IoKind.Other { code }) && code == std.os.ELOOP
+}
+
+test "stage_checkpoint and reanchor_if_same_fence_with reject a real POSIX FIFO and symlink at owner without blocking" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "k2-owner-nb")?
+        defer { std.os.remove_all(dir) ?? () }
+        let store = "$dir/k2"
+        let cuts = Cuts {}
+        initialize(store, 23, "main", mut cuts)?
+        let s = recover_tip(store)?
+        let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+        s.publish(mut cuts)?
+
+        let outer_fd = std.sys.Fs.open("$dir/outer.lock", .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move outer_fd)
+        let .Some(outer_id) = std.sys.Fs.stat_fd(outer_fd)?.file_id() else { fail damaged() }
+
+        let owner = "$store/owner"
+        std.sys.Fs.remove(owner)?
+        provide { StoreOwnerPosix } { let _ = StoreOwnerPosix.mkfifo(owner.clone(), 384u32)? }
+
+        assert ct_stage_err_kind(s, .None)? is .Some(std.sys.IoKind.Invalid)
+        assert ct_stage_err_kind(s, .Some(outer_id))? is .Some(std.sys.IoKind.Invalid)
+        assert ct_reanchor_err_kind(mut s, .None)? is .Some(std.sys.IoKind.Invalid)
+        assert ct_reanchor_err_kind(mut s, .Some(outer_id))? is .Some(std.sys.IoKind.Invalid)
+        ct_no_stray_temps(store)?
+
+        let decoy = "$dir/decoy"
+        std.sys.Fs.write(decoy, [0u8])?
+        std.sys.Fs.remove(owner)?
+        provide { StoreOwnerPosix } { let _ = StoreOwnerPosix.symlink(decoy, owner.clone())? }
+
+        assert ct_is_eloop(ct_stage_err_kind(s, .None)?)
+        assert ct_is_eloop(ct_stage_err_kind(s, .Some(outer_id))?)
+        assert ct_is_eloop(ct_reanchor_err_kind(mut s, .None)?)
+        assert ct_is_eloop(ct_reanchor_err_kind(mut s, .Some(outer_id))?)
+        ct_no_stray_temps(store)?
+    }
+}
+
+priv fn ct_reanchor_is_corrupt(mut s: Session) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    try {
+        let _ = reanchor_if_same_fence_with(mut s, .None)?
+        false
+    } catch {
+        DiskFault.Corrupt => true
+        _ => ?
+    }
+}
+
+priv fn ct_write_forged_base(dir: str, src_format: u64, forged: Base) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let objects = std.sys.Fs.read(part_path(dir, src_format, "objects"))?
+    std.sys.Fs.write(part_path(dir, forged.format, "objects"), objects)?
+    let hdr = envelope(BASE_HEADER_DOMAIN, blood_core.packed(forged))
+    let anchor = base_anchor(forged, hdr.view_of())?
+    std.sys.Fs.write(part_path(dir, forged.format, "journal"), hdr)?
+    std.sys.Fs.write("$dir/HEAD", head_bytes(anchor))?
+}
+
+test "reanchor_if_same_fence_with preserves full history across compaction and rejects metadata drift" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/reanchor-meta", 29, "main", mut cuts)?
+            let seed = recover("/reanchor-meta")?
+            let .Ok(v1) = seed.prepare(seed.current(), [k2_create(0, "r1", b"1", [])])? else { fail damaged() }
+            seed.publish(mut cuts)?
+            let .Ok(v2) = seed.prepare(v1, [k2_create(0, "r2", b"2", [])])? else { fail damaged() }
+            seed.publish(mut cuts)?
+            let .Ok(v3) = seed.prepare(v2, [k2_create(0, "r3", b"3", [])])? else { fail damaged() }
+            seed.publish(mut cuts)?
+            // Move tip behind last so `inv.latest` is false across the checkpoint.
+            seed.checkout(v1)?
+            seed.publish(mut cuts)?
+
+            let full = recover("/reanchor-meta")?
+            assert !full.sparse && full.history_len == 4 && full.durable_count == 4 && full.store.versions.len() == 4
+            let .Ok(v4) = full.prepare(v1, [k2_create(0, "r4", b"4", [])])? else { fail damaged() }
+            assert full.store.versions.len() == 5 && full.history_len == 4
+
+            let sparse = recover_tip("/reanchor-meta")?
+            assert sparse.sparse && sparse.history_len == 2 && sparse.durable_count == 4 && !sparse.latest
+
+            let compactor = recover_tip("/reanchor-meta")?
+            compactor.compact(mut cuts)?
+            assert compactor.anchor.format == BASE_FORMAT + 1
+
+            // Non-sparse reanchor keeps full `versions` (plus uncommitted `v4`) and syncs `latest`.
+            assert reanchor_if_same_fence_with(mut full, .None)?
+            assert full.anchor.format == BASE_FORMAT + 1
+            assert !full.sparse && full.history_len == 4 && full.durable_count == 4 && full.store.versions.len() == 5
+            assert !full.latest
+
+            // Sparse reanchor preserves its thin state and expands cleanly on `admit_history`.
+            assert reanchor_if_same_fence_with(mut sparse, .None)?
+            assert sparse.anchor.format == BASE_FORMAT + 1
+            assert sparse.sparse && sparse.history_len == 2 && sparse.durable_count == 4 && !sparse.latest
+            sparse.admit_history()?
+            assert !sparse.sparse && sparse.history_len == 4 && sparse.durable_count == 4 && sparse.store.versions.len() == 4
+
+            // `admit_history`, `publish_once`, and `compact` all succeed on the reanchored full session.
+            full.admit_history()?
+            assert !full.sparse && full.store.versions.len() == 5
+            publish_once(mut full, .None, mut cuts)?
+            assert full.current() == v4 && full.durable_count == 5 && full.history_len == 5 && full.store.versions.len() == 5
+            full.compact(mut cuts)?
+            assert full.anchor.format == BASE_FORMAT + 2 && full.durable_count == 5 && full.history_len == 5 && full.latest
+            assert full.view().knows(v1) && full.view().knows(v2) && full.view().knows(v3) && full.view().knows(v4)
+            let verified = recover("/reanchor-meta")?
+            verified.audit()?
+            assert verified.durable_count == 5 && verified.current() == v4
+
+            // Divergent `count` or sparse `latest` with identical fence/serial fails closed without mutating `s`.
+            initialize("/reanchor-drift", 31, "main", mut cuts)?
+            let ds = recover("/reanchor-drift")?
+            let .Ok(d1) = ds.prepare(ds.current(), [k2_create(0, "d1", b"1", [])])? else { fail damaged() }
+            ds.publish(mut cuts)?
+            let .Ok(d2) = ds.prepare(d1, [k2_create(0, "d2", b"2", [])])? else { fail damaged() }
+            ds.publish(mut cuts)?
+            let .Ok(_) = ds.prepare(d2, [k2_create(0, "d3", b"3", [])])? else { fail damaged() }
+            ds.publish(mut cuts)?
+            let dc = recover_tip("/reanchor-drift")?
+            dc.compact(mut cuts)?
+            let .Some(orig_base) = dc.base else { fail damaged() }
+
+            let full_d = recover("/reanchor-drift")?
+            let sparse_d = recover_tip("/reanchor-drift")?
+            let full_reads = full_d.reads.pages
+            assert sparse_d.sparse && sparse_d.latest
+
+            let drift_count = Base {
+                format: BASE_FORMAT + 2, count: orig_base.count - 1, ..orig_base.clone()
+            }
+            ct_write_forged_base("/reanchor-drift", BASE_FORMAT + 1, drift_count)?
+            assert ct_reanchor_is_corrupt(mut full_d)?
+            assert full_d.anchor.format == BASE_FORMAT + 1 && full_d.durable_count == 4 && full_d.history_len == 4 && !full_d.sparse
+            assert full_d.reads.pages == full_reads
+            assert ct_reanchor_is_corrupt(mut sparse_d)?
+            assert sparse_d.anchor.format == BASE_FORMAT + 1 && sparse_d.durable_count == 4 && sparse_d.latest
+
+            let drift_last = Base { format: BASE_FORMAT + 2, last: d1, ..orig_base.clone() }
+            ct_write_forged_base("/reanchor-drift", BASE_FORMAT + 1, drift_last)?
+            assert ct_reanchor_is_corrupt(mut sparse_d)?
+            assert sparse_d.anchor.format == BASE_FORMAT + 1 && sparse_d.latest
+
+            // Skipping past `next_incarnation` fails closed as superseded rather than reanchoring.
+            let skipped = Base { format: BASE_FORMAT + 3, ..orig_base.clone() }
+            ct_write_forged_base("/reanchor-drift", BASE_FORMAT + 1, skipped)?
+            assert !(reanchor_if_same_fence_with(mut sparse_d, .None)?)
+        }
+    }
+}
+
+priv fn ct_digest(n: u64) -> blood_core.ContentDigest {
+    blood_core.ContentDigest { a: n, b: 0, c: 0, d: 0 }
+}
+
+priv fn ct_page_eq(a: IndexPage, b: IndexPage) -> bool {
+    a.first == b.first && a.last == b.last && a.start == b.start && a.index == b.index
+}
+
+priv fn ct_locate_is_corrupt(mut d: Directory, fd: std.os.Fd, tree: IndexTree, h: blood_core.ContentDigest, mut reads: Reads) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    try {
+        let _ = locate_leaf(mut d, fd, tree, h, mut reads)?
+        false
+    } catch {
+        DiskFault.Corrupt => true
+        _ => ?
+    }
+}
+
+test "locate_leaf re-checks parent IndexPage bounds on Directory.pages cache hit" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let pack = std.bytes.Bytes.new()
+            pack.push_bytes(Vec.filled(64, 0u8).view_of())
+
+            let leaf0 = IndexPage {
+                first: ct_digest(10), last: ct_digest(20), start: 0,
+                index: Locator { address: ct_digest(100), at: 16, len: 16 },
+            }
+            let leaf1 = IndexPage {
+                first: ct_digest(30), last: ct_digest(40), start: 32,
+                index: Locator { address: ct_digest(101), at: 48, len: 16 },
+            }
+            let leaves: Vec<IndexPage> = [leaf0.clone(), leaf1.clone()]
+            let raw = blood_core.packed(leaves)
+            let root_loc = ct_ref_page(mut pack, raw.view_of())
+            let copy_loc = ct_ref_page(mut pack, raw.view_of())
+            assert root_loc.address == copy_loc.address && copy_loc.at == root_loc.at + root_loc.len
+
+            // Height-2 tree where a sibling internal page reuses the exact same cached address
+            // under disjoint, forged key bounds.
+            let mid_ok = IndexPage { first: ct_digest(10), last: ct_digest(40), start: 0, index: root_loc }
+            let mid_forged = IndexPage { first: ct_digest(50), last: ct_digest(60), start: 0, index: copy_loc }
+            let mids: Vec<IndexPage> = [mid_ok.clone(), mid_forged]
+            let top_raw = blood_core.packed(mids)
+            let top_loc = ct_ref_page(mut pack, top_raw.view_of())
+            let h2_tree = IndexTree {
+                height: 2,
+                root: .Some(IndexPage { first: ct_digest(10), last: ct_digest(60), start: 0, index: top_loc }),
+            }
+
+            std.sys.Fs.write("/dir-cache.pack", pack.into_vec())?
+            let fd = open_regular_read("/dir-cache.pack")?
+            defer std.sys.close_quiet(move fd)
+
+            let tree = IndexTree { height: 1, root: .Some(mid_ok.clone()) }
+            let d = Directory { pages: [] }
+            let reads = Reads {}
+
+            // Initial lookup populates Directory.pages from disk.
+            let .Some(got0) = locate_leaf(mut d, fd, tree, ct_digest(10), mut reads)? else { fail DiskFault.Corrupt }
+            assert ct_page_eq(got0, leaf0) && reads.pages == 1 && d.pages.contains(root_loc.address)
+
+            // Valid cache hits (match and internal gap) serve without additional disk reads.
+            let .Some(got1) = locate_leaf(mut d, fd, tree, ct_digest(35), mut reads)? else { fail DiskFault.Corrupt }
+            assert ct_page_eq(got1, leaf1) && reads.pages == 1
+            assert locate_leaf(mut d, fd, tree, ct_digest(25), mut reads)? is .None && reads.pages == 1
+
+            // A later-offset parent with identical matching bounds still hits the cache.
+            let shifted_ok = IndexTree {
+                height: 1,
+                root: .Some(IndexPage {
+                    index: Locator { at: copy_loc.at, ..mid_ok.index }, ..mid_ok.clone()
+                }),
+            }
+            let .Some(got_shift) = locate_leaf(mut d, fd, shifted_ok, ct_digest(15), mut reads)? else { fail DiskFault.Corrupt }
+            assert ct_page_eq(got_shift, leaf0) && reads.pages == 1
+
+            // Forged parent bounds (shrunk/widened first or last, shifted start, or overlapping index.at)
+            // all fail closed with DiskFault.Corrupt on cache hit without reading disk.
+            let bad_parents: Vec<IndexPage> = [
+                IndexPage { first: ct_digest(11), ..mid_ok.clone() },
+                IndexPage { first: ct_digest(5), ..mid_ok.clone() },
+                IndexPage { last: ct_digest(39), ..mid_ok.clone() },
+                IndexPage { last: ct_digest(50), ..mid_ok.clone() },
+                IndexPage { start: 1, ..mid_ok.clone() },
+                IndexPage { index: Locator { at: 63, ..mid_ok.index }, ..mid_ok.clone() },
+                IndexPage { index: Locator { at: 32, ..mid_ok.index }, ..mid_ok.clone() },
+                IndexPage { index: Locator { at: 0, ..mid_ok.index }, ..mid_ok.clone() },
+            ]
+            for bad in move bad_parents {
+                let bad_tree = IndexTree { height: 1, root: .Some(move bad) }
+                assert ct_locate_is_corrupt(mut d, fd, bad_tree, ct_digest(15), mut reads)?
+                assert reads.pages == 1
+            }
+
+            // Cache-miss parity: mismatched first/last/start against the real offset also returns Corrupt.
+            let miss_parents: Vec<IndexPage> = [
+                IndexPage { first: ct_digest(11), ..mid_ok.clone() },
+                IndexPage { last: ct_digest(39), ..mid_ok.clone() },
+                IndexPage { start: 1, ..mid_ok },
+            ]
+            for miss_bad in move miss_parents {
+                let cold = Directory { pages: [] }
+                let cold_reads = Reads {}
+                let miss_tree = IndexTree { height: 1, root: .Some(move miss_bad) }
+                assert ct_locate_is_corrupt(mut cold, fd, miss_tree, ct_digest(15), mut cold_reads)?
+                assert cold_reads.pages == 1 && !cold.pages.contains(root_loc.address)
+            }
+
+            // The cached entry remains intact for subsequent valid lookups.
+            let .Some(got_again) = locate_leaf(mut d, fd, tree, ct_digest(15), mut reads)? else { fail DiskFault.Corrupt }
+            assert ct_page_eq(got_again, leaf0) && reads.pages == 1
+
+            // Height-2 sibling sharing the same cached address under forged key bounds fails Corrupt
+            // instead of silently returning None from find_child.
+            let h2_dir = Directory { pages: [] }
+            let h2_reads = Reads {}
+            let .Some(h2_got) = locate_leaf(mut h2_dir, fd, h2_tree, ct_digest(12), mut h2_reads)? else { fail DiskFault.Corrupt }
+            assert ct_page_eq(h2_got, leaf0) && h2_reads.pages == 2
+            assert ct_locate_is_corrupt(mut h2_dir, fd, h2_tree, ct_digest(55), mut h2_reads)?
+            assert h2_reads.pages == 2
+            let h2_cold = Directory { pages: [] }
+            let h2_cold_reads = Reads {}
+            assert ct_locate_is_corrupt(mut h2_cold, fd, h2_tree, ct_digest(55), mut h2_cold_reads)?
+            assert h2_cold_reads.pages == 2
+
+            // Internally invalid pre-populated cache entries (empty or unsorted) also fail Corrupt.
+            let poisoned = Directory { pages: [] }
+            let p_reads = Reads {}
+            poisoned.pages.insert(root_loc.address, [])
+            assert ct_locate_is_corrupt(mut poisoned, fd, tree, ct_digest(15), mut p_reads)?
+            assert p_reads.pages == 0
+            poisoned.pages.insert(root_loc.address, [leaf0.clone(), leaf0])
+            let dup_parent = IndexPage { first: ct_digest(10), last: ct_digest(20), start: 0, index: root_loc }
+            assert ct_locate_is_corrupt(mut poisoned, fd, IndexTree { height: 1, root: .Some(dup_parent) }, ct_digest(15), mut p_reads)?
+            assert p_reads.pages == 0
+        }
+    }
+}
+
+/// Wrapper `Fs` injecting post-commit cleanup failures for `swap_checkpoint`:
+/// denies removing the second old part (`/pc-retire/journal`, after `objects`
+/// is already gone), denies removing `/pc-pure/objects`, and denies the
+/// trailing `sync_dir_os` on `/pc-sync` once `HEAD` has moved and `journal` is
+/// retired. Each trigger writes a sibling hit marker so tests verify it fired.
+priv layer PostCommitFailFs: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path == "/pc-retire/journal" && std.sys.Fs.exists("/pc-fail-retire")? {
+            std.sys.Fs.write("/pc-hit-retire", [1u8])?
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        if path == "/pc-pure/objects" && std.sys.Fs.exists("/pc-fail-pure")? {
+            std.sys.Fs.write("/pc-hit-pure", [1u8])?
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.remove(path)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/pc-fail-sync")?
+            && std.sys.Fs.exists(part_path("/pc-sync", BASE_FORMAT + 1, "journal"))?
+            && !(std.sys.Fs.exists("/pc-sync/journal")?)
+        {
+            std.sys.Fs.write("/pc-hit-sync", [1u8])?
+            fail std.sys.io(std.sys.IoKind.Denied, "/pc-sync")
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "swap_checkpoint updates session state before best-effort retire and sync_directory cleanup" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            // 1. Compacting publish: `retire` removes `objects`, then fails removing `journal`.
+            let cuts = Cuts {}
+            initialize("/pc-retire", 23, "main", mut cuts)?
+            let s = recover_tip("/pc-retire")?
+            let .Ok(v1) = s.prepare(s.current(), [k2_create(0, "a", b"1", [])])? else { fail damaged() }
+            s.publish(mut cuts)?
+            let .Ok(v2) = s.prepare(v1, [k2_create(0, "b", b"2", [])])? else { fail damaged() }
+            std.sys.Fs.write("/pc-fail-retire", [1u8])?
+            provide { PostCommitFailFs } { swap_checkpoint(mut s, true, mut cuts)? }
+            assert std.sys.Fs.exists("/pc-hit-retire")?
+            assert !(std.sys.Fs.exists("/pc-retire/objects")?)
+            assert std.sys.Fs.exists("/pc-retire/journal")?
+            assert s.anchor == disk_anchor("/pc-retire")?
+            assert s.anchor.format == BASE_FORMAT + 1
+            assert s.current() == v2 && s.owner() == s.view().fence()
+            assert s.base is .Some(_) && s.frames.len() == 0 && s.durable_count == 3
+            assert s.prefix == 0 && s.seal is .None && s.store.pages.staged().len() == 0
+
+            std.sys.Fs.remove("/pc-fail-retire")?
+            let .Ok(v3) = s.prepare(v2, [k2_create(0, "c", b"3", [])])? else { fail damaged() }
+            s.publish(mut cuts)?
+            assert s.current() == v3 && s.anchor == disk_anchor("/pc-retire")?
+            // Next checkpoint reaps the leftover old journal in `commit_checkpoint_parts`.
+            s.compact(mut cuts)?
+            assert s.anchor.format == BASE_FORMAT + 2
+            assert !(std.sys.Fs.exists("/pc-retire/journal")?)
+            let back_r = recover_tip("/pc-retire")?
+            assert back_r.current() == v3 && back_r.admit_catalog()?.len() == 3
+            back_r.audit()?
+
+            // 2. Compacting publish: `retire` removes both old files, then trailing `sync_dir_os` fails.
+            initialize("/pc-sync", 29, "main", mut cuts)?
+            let ss = recover_tip("/pc-sync")?
+            let .Ok(sv1) = ss.prepare(ss.current(), [k2_create(0, "x", b"1", [])])? else { fail damaged() }
+            ss.publish(mut cuts)?
+            let .Ok(sv2) = ss.prepare(sv1, [k2_create(0, "y", b"2", [])])? else { fail damaged() }
+            std.sys.Fs.write("/pc-fail-sync", [1u8])?
+            provide { PostCommitFailFs } { swap_checkpoint(mut ss, true, mut cuts)? }
+            assert std.sys.Fs.exists("/pc-hit-sync")?
+            assert !(std.sys.Fs.exists("/pc-sync/objects")?) && !(std.sys.Fs.exists("/pc-sync/journal")?)
+            assert ss.anchor == disk_anchor("/pc-sync")?
+            assert ss.anchor.format == BASE_FORMAT + 1
+            assert ss.current() == sv2 && ss.owner() == ss.view().fence()
+            assert ss.base is .Some(_) && ss.frames.len() == 0 && ss.store.pages.staged().len() == 0
+
+            std.sys.Fs.remove("/pc-fail-sync")?
+            let .Ok(sv3) = ss.prepare(sv2, [k2_create(0, "z", b"3", [])])? else { fail damaged() }
+            ss.publish(mut cuts)?
+            let back_s = recover_tip("/pc-sync")?
+            assert back_s.current() == sv3 && back_s.admit_catalog()?.len() == 3
+            back_s.audit()?
+
+            // 3. Pure checkpoint (`publish = false`): `retire` fails removing `objects`.
+            initialize("/pc-pure", 31, "main", mut cuts)?
+            let sp = recover_tip("/pc-pure")?
+            let .Ok(pv1) = sp.prepare(sp.current(), [k2_create(0, "p", b"1", [])])? else { fail damaged() }
+            sp.publish(mut cuts)?
+            std.sys.Fs.write("/pc-fail-pure", [1u8])?
+            provide { PostCommitFailFs } { swap_checkpoint(mut sp, false, mut cuts)? }
+            assert std.sys.Fs.exists("/pc-hit-pure")?
+            assert sp.anchor == disk_anchor("/pc-pure")? && sp.anchor.format == BASE_FORMAT + 1
+            std.sys.Fs.remove("/pc-fail-pure")?
+            let .Ok(pv2) = sp.prepare(pv1, [k2_create(0, "q", b"2", [])])? else { fail damaged() }
+            sp.publish(mut cuts)?
+            let back_p = recover_tip("/pc-pure")?
+            assert back_p.current() == pv2 && back_p.admit_catalog()?.len() == 2
+            back_p.audit()?
+        }
+    }
+}

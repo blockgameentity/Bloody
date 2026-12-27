@@ -1,0 +1,673 @@
+/// Child-process stdio/spawn helpers, measurement loops, and thread sweeps for `blood profile`.
+namespace blood.drive;
+
+/// Stdout and stderr redirect paths for a profiled child (`"/dev/null"` discards a stream).
+struct ProfStdio { stdout_path: str, stderr_path: str }
+
+priv fn prof_stdio_null() -> ProfStdio { ProfStdio { stdout_path: "/dev/null", stderr_path: "/dev/null" } }
+
+priv fn prof_stdio_out(stdout_path: str) -> ProfStdio { ProfStdio { stdout_path: stdout_path.clone(), stderr_path: "/dev/null" } }
+
+/// Formats a bounded, single-line, control-byte-sanitized preview of captured child stderr.
+priv fn prof_format_stderr_snippet(raw: str, truncated_read: bool) -> str {
+    let parts: Vec<str> = []
+    let used: u64 = 0
+    let clipped = false
+    for raw_ln in raw.split("\n") {
+        let line = prof_sanitize_ctrl(std.text.replace(prof_asm_trim_cr(raw_ln), "\t", " ")).trim()
+        if line == "" { continue }
+        let sep_len: u64 = if parts.len() > 0 { 3 } else { 0 }
+        if parts.len() >= PROFILE_STDERR_MAX_LINES || used + sep_len >= PROFILE_STDERR_MAX_BYTES {
+            clipped = true
+            break
+        }
+        let avail = PROFILE_STDERR_MAX_BYTES - used - sep_len
+        if line.len() > avail {
+            let cut = avail
+            while cut > 0 && (line.byte(cut) & 0xC0) == 0x80 { cut -= 1 }
+            if cut > 0 { parts.push(line[0..cut].clone()) }
+            clipped = true
+            break
+        }
+        parts.push(line.clone())
+        used += sep_len + line.len()
+    }
+    if parts.len() == 0 {
+        return if truncated_read { "..." } else { "" }
+    }
+    let out = std.text.join(parts, " | ")
+    if clipped || truncated_read { out.push("...") }
+    out
+}
+
+/// Reads at most [[PROFILE_STDERR_READ_BYTES]] from a regular stderr capture file and returns
+/// a sanitized, bounded preview, or `""` when empty or unreadable.
+priv fn prof_read_stderr_snippet(path: str) -> str needs { std.os.Libc } {
+    let got: Option<(std.bytes.Bytes, bool)> = provide { std.sys.SystemFs } {
+        try {
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let st = std.sys.Fs.stat_fd(fd)?
+            if !(st.kind is std.sys.FileKind.File) || st.len == 0 {
+                .None
+            } else {
+                let want = if st.len < PROFILE_STDERR_READ_BYTES { st.len } else { PROFILE_STDERR_READ_BYTES }
+                let buf = std.bytes.Bytes.with_capacity(want)
+                let _ = std.sys.Fs.read_at(fd, 0, want, mut buf)?
+                .Some((buf, st.len > PROFILE_STDERR_READ_BYTES))
+            }
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+    }
+    match got {
+        .Some((buf, truncated)) => prof_format_stderr_snippet(std.text.from_utf8_lossy(buf.view_of()), truncated)
+        .None => ""
+    }
+}
+
+priv fn prof_win_stream(path: str) -> std.sys.Stream {
+    if path == "" || path == "/dev/null" { std.sys.Stream.Null } else { std.sys.Stream.File { path: path.clone() } }
+}
+
+priv fn prof_posix_out_flags(path: str) -> i32 {
+    if path == "/dev/null" { std.os.O_WRONLY } else { std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC }
+}
+
+/// Windows child runner via `std.sys.SystemProcess`: `run_status` binds stdin to `NUL`
+/// unconditionally on Windows, so setting `stdout`/`stderr` here isolates all three streams.
+priv fn prof_spawn_win(bin: str, args: Vec<str>, io: ProfStdio, custom_env: Vec<str>) -> (u64, std.perf.RusageDelta, std.perf.HwExtended, std.sys.Exit) needs { std.os.Libc } fails { std.os.Errno } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if custom_env.len() > 0 { cmd.env = Option.Some(custom_env.clone()) }
+    cmd.stdout = prof_win_stream(io.stdout_path)
+    cmd.stderr = prof_win_stream(io.stderr_path)
+    let t0 = std.perf.now_ns()
+    let output = try { provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? } } catch { std.sys.IoError { .. } => fail std.os.Errno { code: std.os.ENOENT } }
+    let t1 = std.perf.now_ns()
+    let ru = std.perf.RusageDelta { peak_rss_bytes: Option.None, minor_faults: 0, major_faults: 0, voluntary_csw: 0, involuntary_csw: 0 }
+    (if t1 >= t0 { t1 - t0 } else { 0 }, ru, std.perf.HwExtended.empty(), output.status)
+}
+/// Spawns `bin` on POSIX with `stdin`/`stdout`/`stderr` isolated and, when `stats_path != ""`,
+/// creates `stats_path` (`O_CREAT | O_EXCL | O_NOFOLLOW`, mode `0o600`) directly on child fd
+/// `PROFILE_STATS_FD` (without `O_CLOEXEC`, never leaking an fd in the parent or deadlocking on
+/// a pipe) with `BLOOD_PROFILE_STATS_FD` (and optionally `BLOOD_PROFILE_ALLOC_SITES=1` / `BLOOD_PROFILE_HEAP_LIVE=1`) set.
+/// Always strips inherited `BLOOD_PROFILE_*` stats env vars when `stats_path == ""`.
+/// On Windows, `CreateProcessW` via `std.sys.SystemProcess` does not pass arbitrary POSIX FDs, so
+/// `stats_path` is ignored and callers receive no runtime stats record (static relocs still work).
+priv fn prof_spawn_env_stats(bin: str, args: Vec<str>, io: ProfStdio, custom_env: Vec<str>, stats_path: str, stats_sites: bool, stats_live: bool, hw: std.perf.HwCounters) -> (u64, std.perf.RusageDelta, std.perf.HwExtended, std.sys.Exit) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() == 2u8 { return prof_spawn_win(bin, args, io, custom_env)? }
+    let argv: Vec<str> = [bin.clone()]; for a in args { argv.push(a.clone()) }
+    let s0 = hw.snap_extended(); let t0 = std.perf.now_ns(); let act = std.sys.SpawnActions { words: [0u64; 12] }; let pid = std.sys.SpawnPid { value: 0i32 }
+    let out_fl = prof_posix_out_flags(io.stdout_path)
+    let err_fl = prof_posix_out_flags(io.stderr_path)
+    let err_mode: u16 = if io.stderr_path == "/dev/null" { 0 } else { 420 }
+    let rc: i32 = if std.os.target_os() >= 2u8 { std.os.ENOSYS } else {
+        provide { std.sys.ProcSys } {
+            let r0 = std.sys.ProcSys.actions_init(mut act)
+            if r0 != 0i32 { r0 } else {
+                let r1 = std.sys.ProcSys.actions_open(mut act, 0i32, "/dev/null", std.os.O_RDONLY, 0u16)
+                let r2 = if r1 == 0i32 { std.sys.ProcSys.actions_open(mut act, 1i32, io.stdout_path, out_fl, 420u16) } else { r1 }
+                let r3 = if r2 == 0i32 { std.sys.ProcSys.actions_open(mut act, 2i32, io.stderr_path, err_fl, err_mode) } else { r2 }
+                let r4 = if r3 == 0i32 && stats_path != "" {
+                    let sfl = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+                    std.sys.ProcSys.actions_open(mut act, PROFILE_STATS_FD, stats_path, sfl, 384u16)
+                } else { r3 }
+                let r = if r4 != 0i32 { r4 } else {
+                    let base = if custom_env.len() > 0 { custom_env } else { std.sys.inherited_env() }
+                    let envp = if stats_path != "" { prof_env_with_stats(base, PROFILE_STATS_FD, stats_sites, stats_live, std.os.current_pid()) } else { prof_env_without_stats(base) }
+                    try { std.sys.ProcSys.spawn_attrs(mut pid, bin, Option.Some(act), Option.None, argv, envp)? } catch { std.os.Errno { code } => code }
+                }
+                let _ = std.sys.ProcSys.actions_destroy(mut act)
+                r
+            }
+        }
+    }
+    let wres: Result<(std.sys.Exit, std.perf.RusageDelta), std.os.Errno> = if rc == 0i32 { provide { std.sys.SystemProcess } { try std.perf.wait4_rusage(pid.value) } } else { Result.Err(std.os.Errno { code: rc }) }
+    let t1 = std.perf.now_ns(); let s1 = hw.snap_extended()
+    let (status, ru) = match wres { Result.Ok(value) => value, Result.Err(error) => fail error }
+    (if t1 >= t0 { t1 - t0 } else { 0 }, ru, std.perf.HwExtended.diff(s1, s0), status)
+}
+priv fn prof_spawn_env(bin: str, args: Vec<str>, io: ProfStdio, custom_env: Vec<str>, hw: std.perf.HwCounters) -> (u64, std.perf.RusageDelta, std.perf.HwExtended, std.sys.Exit) needs { std.os.Libc } fails { std.os.Errno } {
+    prof_spawn_env_stats(bin, args, io, custom_env, "", false, false, hw)?
+}
+/// Runs one untimed pass on POSIX capturing exact cross-thread allocation totals, optional
+/// per-site runtime breakdown (`want_sites`), and optional exit live-heap breakdown (`want_live`)
+/// over `BLOOD_PROFILE_STATS_FD`.
+/// Returns `Option.None` on Windows/WASM, disallowed exit status, or missing/malformed stats file.
+priv fn prof_run_alloc_stats(bin: str, args: Vec<str>, rdir: str, custom_env: Vec<str>, want_sites: bool, want_live: bool, allow_exit: Vec<u8>, glue_labels: Map<str, ProfGlueLabel>) -> Option<ProfParsedStats> needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return Option<ProfParsedStats>.None }
+    let spath = "$rdir/profile_stats.tsv"
+    let _ = try { std.os.unlink(spath)?; true } catch { std.os.Errno { .. } => false }
+    defer { let _ = try { std.os.unlink(spath)?; true } catch { std.os.Errno { .. } => false } }
+    let hw = std.perf.HwCounters.none()
+    let ran = try prof_spawn_env_stats(bin, args, prof_stdio_null(), custom_env, spath, want_sites, want_live, hw)
+    std.perf.HwCounters.close(move hw)
+    let Result.Ok((_, _, _, status)) = ran else { return Option<ProfParsedStats>.None }
+    if !prof_status_allowed(status, allow_exit) { return Option<ProfParsedStats>.None }
+    let Option.Some(raw) = prof_read_stats_file(spath) else { return Option<ProfParsedStats>.None }
+    profile_parse_stats(raw, glue_labels)
+}
+/// Slack above the parent harness's own `peak_rss_bytes()` used on Linux to detect `wait4(2)`
+/// `ru_maxrss` readings clamped by the parent's `mm` hiwater RSS across `fork`/`posix_spawnp`
+/// (plus ~400 KiB spawn overhead). Children exceeding `parent + slack` are not clamped and skip
+/// the extra isolated probe run.
+priv const PROFILE_LINUX_RSS_SLACK_BYTES: u64 = 8_388_608u64
+
+priv enum ProfLinuxRssBackend {
+    Unchecked,
+    GnuTime { path: str },
+    Wrapper { path: str },
+    Unavailable,
+}
+
+priv struct ProfRssTarget {
+    priv bin: str,
+    priv args: Vec<str>,
+    priv rival_argv: Option<Vec<str>>,
+    priv rdir: str,
+    priv cc_path: str,
+    priv allow_exit: Vec<u8>,
+    priv sum_from_threads: bool,
+}
+
+/// Returns `true` when a Linux `wait4(2)` child RSS reading may be floored by the parent
+/// process's own peak RSS (Linux updates a direct child's `signal->maxrss` from the inherited
+/// `mm_struct` on `execve`, so a 400 MiB `blood` parent hides a 10 MiB child).
+priv fn prof_linux_rss_needs_probe(child_rss: Option<u64>, parent_peak_rss: Option<u64>) -> bool {
+    let Option.Some(child) = child_rss else { return false }
+    let Option.Some(parent) = parent_peak_rss else { return true }
+    child <= profile_sat_add_u64(parent, PROFILE_LINUX_RSS_SLACK_BYTES)
+}
+
+/// Strictly parses a Linux `ru_maxrss` / GNU `time -f %M` KiB count and converts it to bytes.
+priv fn prof_parse_linux_rss_kib(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    let Option.Some(kib) = prof_parse_u64_dec(trimmed) else { return Option<u64>.None }
+    if kib == 0u64 || kib > std.u64.MAX / 1024u64 { return Option<u64>.None }
+    Option.Some(kib * 1024u64)
+}
+
+priv fn prof_runs_have_allowed_exit(runs: Vec<ProfileRun>, allow_exit: Vec<u8>) -> bool {
+    for r in runs {
+        if r.signal is Option.None {
+            if r.exit_code is Option.Some(code) && profile_exit_allowed(code, allow_exit) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Runs `bin` as a grandchild of a tiny `wait4(2)` helper (GNU `time -q -o FILE -f %M --` when
+/// `is_gnu_time` is `true`, otherwise the scratch C trampoline taking `FILE` as `argv[1]`) so the
+/// child's `ru_maxrss` is measured from the tiny helper's address space instead of `blood`'s.
+priv fn prof_run_linux_rss_with_tool(
+    tool: str,
+    is_gnu_time: bool,
+    bin: str,
+    args: Vec<str>,
+    rdir: str,
+    custom_env: Vec<str>,
+    allow_exit: Vec<u8>,
+) -> Option<u64> needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return Option<u64>.None }
+    let rss_path = "$rdir/profile_rss.txt"
+    let _ = try { std.os.unlink(rss_path)?; true } catch { std.os.Errno { .. } => false }
+    defer { let _ = try { std.os.unlink(rss_path)?; true } catch { std.os.Errno { .. } => false } }
+    let targs: Vec<str> = []
+    if is_gnu_time {
+        targs.push("-q")
+        targs.push("-o")
+        targs.push(prof_sample_safe_path(rss_path))
+        targs.push("-f")
+        targs.push("%M")
+        targs.push("--")
+    } else {
+        targs.push(rss_path.clone())
+    }
+    targs.push(bin.clone())
+    for a in args { targs.push(a.clone()) }
+    let hw = std.perf.HwCounters.none()
+    let ran = try prof_spawn_env(tool, targs, prof_stdio_null(), custom_env, hw)
+    std.perf.HwCounters.close(move hw)
+    let Result.Ok((_, _, _, status)) = ran else { return Option<u64>.None }
+    if !prof_status_allowed(status, allow_exit) { return Option<u64>.None }
+    let Option.Some(raw) = prof_read_stats_file(rss_path) else { return Option<u64>.None }
+    prof_parse_linux_rss_kib(raw)
+}
+
+/// Compiles a minimal POSIX `wait4(2)` RSS trampoline into `rdir` when GNU `time` is absent or
+/// incompatible (e.g. BusyBox `time`). Uses `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`.
+priv fn prof_compile_linux_rss_wrapper(cc_path: str, rdir: str) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    if cc_path == "" { return Option<str>.None }
+    let src_path = "$rdir/rss_wrap.c"
+    let wrap_path = "$rdir/rss_wrap"
+    let src = "#define _GNU_SOURCE\n"
+    src.push("#include <errno.h>\n")
+    src.push("#include <fcntl.h>\n")
+    src.push("#include <spawn.h>\n")
+    src.push("#include <stdio.h>\n")
+    src.push("#include <sys/resource.h>\n")
+    src.push("#include <sys/wait.h>\n")
+    src.push("#include <unistd.h>\n")
+    src.push("extern char **environ;\n")
+    src.push("int main(int c, char **v) {\n")
+    src.push("  if (c < 3) return 126;\n")
+    src.push("  int fd = open(v[1], O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);\n")
+    src.push("  if (fd < 0) return 125;\n")
+    src.push("  pid_t pid = 0;\n")
+    src.push("  if (posix_spawnp(&pid, v[2], NULL, NULL, v + 2, environ) != 0) { close(fd); return 127; }\n")
+    src.push("  struct rusage ru; int st = 0;\n")
+    src.push("  while (wait4(pid, &st, 0, &ru) < 0) { if (errno != EINTR) { close(fd); return 124; } }\n")
+    src.push("  char buf[64];\n")
+    src.push("  int n = snprintf(buf, sizeof(buf), \"%ld\\n\", (long)ru.ru_maxrss);\n")
+    src.push("  if (n > 0) { ssize_t w = write(fd, buf, (size_t)n); (void)w; }\n")
+    src.push("  close(fd);\n")
+    src.push("  if (WIFEXITED(st)) return WEXITSTATUS(st);\n")
+    src.push("  if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);\n")
+    src.push("  return 1;\n")
+    src.push("}\n")
+    let wrote = try {
+        std.sys.Fs.write(src_path, std.bytes.of_str(src))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !wrote { return Option<str>.None }
+    defer { let _ = try { std.os.unlink(src_path)?; true } catch { std.os.Errno { .. } => false } }
+    let _ = try { std.os.unlink(wrap_path)?; true } catch { std.os.Errno { .. } => false }
+    let cargs: Vec<str> = ["-O1", "-x", "c", "-o", prof_sample_safe_path(wrap_path), prof_sample_safe_path(src_path)]
+    let hw = std.perf.HwCounters.none()
+    let ran = try prof_spawn_env(cc_path, cargs, prof_stdio_null(), [], hw)
+    std.perf.HwCounters.close(move hw)
+    let Result.Ok((_, _, _, status)) = ran else { return Option<str>.None }
+    if !(status is std.sys.Exit.Code { code: 0u8 }) { return Option<str>.None }
+    Option.Some(wrap_path)
+}
+
+/// Probes `bin`'s isolated peak RSS in bytes on Linux, caching the working backend across calls
+/// (GNU `time` first, then a scratch C `wait4` wrapper built with `cc_path`).
+priv fn prof_probe_linux_rss(
+    mut backend: ProfLinuxRssBackend,
+    cc_path: str,
+    rdir: str,
+    bin: str,
+    args: Vec<str>,
+    custom_env: Vec<str>,
+    allow_exit: Vec<u8>,
+) -> Option<u64> needs { std.os.Libc, std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return Option<u64>.None }
+    if backend is ProfLinuxRssBackend.Unchecked {
+        match blood.drive_core.find_host_tool("time", blood.drive_core.ToolKind.Plain) {
+            Option.Some(tp) => {
+                if prof_run_linux_rss_with_tool(tp, true, bin, args, rdir, custom_env, allow_exit) is Option.Some(bytes) {
+                    backend = ProfLinuxRssBackend.GnuTime { path: tp }
+                    return Option.Some(bytes)
+                }
+            }
+            Option.None => ()
+        }
+        match prof_compile_linux_rss_wrapper(cc_path, rdir) {
+            Option.Some(wp) => {
+                backend = ProfLinuxRssBackend.Wrapper { path: wp.clone() }
+                return prof_run_linux_rss_with_tool(wp, false, bin, args, rdir, custom_env, allow_exit)
+            }
+            Option.None => {
+                backend = ProfLinuxRssBackend.Unavailable
+                return Option<u64>.None
+            }
+        }
+    }
+    match backend {
+        ProfLinuxRssBackend.GnuTime { path } => prof_run_linux_rss_with_tool(path, true, bin, args, rdir, custom_env, allow_exit)
+        ProfLinuxRssBackend.Wrapper { path } => prof_run_linux_rss_with_tool(path, false, bin, args, rdir, custom_env, allow_exit)
+        ProfLinuxRssBackend.Unchecked => Option<u64>.None
+        ProfLinuxRssBackend.Unavailable => Option<u64>.None
+    }
+}
+
+/// Replaces parent-floored Linux `wait4(2)` `rss_bytes` values on `summary_opt`, `duel_opt`, and
+/// `thr_opt` with isolated grandchild readings without adding overhead to timed runs.
+/// Returns `true` when at least one probe was needed and no probe backend was available.
+priv fn prof_refresh_linux_rss(
+    t: ProfRssTarget,
+    mut summary_opt: Option<ProfileSummary>,
+    mut duel_opt: Option<ProfileDuel>,
+    mut thr_opt: Option<ProfileThreadSweep>,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return false }
+    let self_peak = std.perf.peak_rss_bytes()
+    let backend = ProfLinuxRssBackend.Unchecked
+    let base_bin_rss: Option<u64> = Option<u64>.None
+    let next_thr: Option<ProfileThreadSweep> = match thr_opt {
+        Option.Some(ts) => {
+            let base_env = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+            let rows = ts.rows.clone()
+            let changed = false
+            for i in 0..rows.len() {
+                if prof_linux_rss_needs_probe(rows[i].rss_bytes, self_peak) && prof_runs_have_allowed_exit(rows[i].run_results, t.allow_exit) {
+                    let row_env = profile_with_thread_env(base_env, rows[i].threads)
+                    if prof_probe_linux_rss(mut backend, t.cc_path, t.rdir, t.bin, t.args, row_env, t.allow_exit) is Option.Some(bytes) {
+                        rows[i].rss_bytes = Option.Some(bytes)
+                        changed = true
+                        if t.sum_from_threads && rows[i].threads == ts.base_threads {
+                            base_bin_rss = Option.Some(bytes)
+                        }
+                    }
+                }
+            }
+            if changed { Option.Some(ProfileThreadSweep { rows, ..ts.clone() }) } else { Option<ProfileThreadSweep>.None }
+        }
+        Option.None => Option<ProfileThreadSweep>.None
+    }
+    if next_thr is Option.Some { thr_opt = next_thr }
+    let next_sum: Option<ProfileSummary> = match summary_opt {
+        Option.Some(sm) => {
+            if base_bin_rss is Option.Some {
+                Option.Some(ProfileSummary { rss_bytes: base_bin_rss, ..sm.clone() })
+            } else if prof_linux_rss_needs_probe(sm.rss_bytes, self_peak) && prof_runs_have_allowed_exit(sm.run_results, t.allow_exit) {
+                let sum_env: Vec<str> = if t.sum_from_threads {
+                    match thr_opt {
+                        Option.Some(ts) => profile_with_thread_env(provide { std.sys.ProcSys } { std.sys.inherited_env() }, ts.base_threads)
+                        Option.None => []
+                    }
+                } else { [] }
+                match prof_probe_linux_rss(mut backend, t.cc_path, t.rdir, t.bin, t.args, sum_env, t.allow_exit) {
+                    Option.Some(bytes) => {
+                        if !t.sum_from_threads { base_bin_rss = Option.Some(bytes) }
+                        Option.Some(ProfileSummary { rss_bytes: Option.Some(bytes), ..sm.clone() })
+                    }
+                    Option.None => Option<ProfileSummary>.None
+                }
+            } else {
+                Option<ProfileSummary>.None
+            }
+        }
+        Option.None => Option<ProfileSummary>.None
+    }
+    if next_sum is Option.Some { summary_opt = next_sum }
+    let next_duel: Option<ProfileDuel> = match duel_opt {
+        Option.Some(dl) => {
+            let b_rss: Option<u64> = match base_bin_rss {
+                Option.Some(bytes) => Option.Some(bytes)
+                Option.None => if prof_linux_rss_needs_probe(dl.blood.rss_bytes, self_peak) && prof_runs_have_allowed_exit(dl.blood.run_results, t.allow_exit) {
+                    match prof_probe_linux_rss(mut backend, t.cc_path, t.rdir, t.bin, t.args, [], t.allow_exit) {
+                        Option.Some(bytes) => Option.Some(bytes)
+                        Option.None => dl.blood.rss_bytes
+                    }
+                } else {
+                    dl.blood.rss_bytes
+                }
+            }
+            let r_rss: Option<u64> = match t.rival_argv {
+                Option.Some(rargv) if rargv.len() > 0u64 && prof_linux_rss_needs_probe(dl.rival.rss_bytes, self_peak) && prof_runs_have_allowed_exit(dl.rival.run_results, t.allow_exit) => {
+                    let rbin = rargv[0].clone()
+                    let rargs = prof_rival_args(rargv, t.args)
+                    match prof_probe_linux_rss(mut backend, t.cc_path, t.rdir, rbin, rargs, [], t.allow_exit) {
+                        Option.Some(bytes) => Option.Some(bytes)
+                        Option.None => dl.rival.rss_bytes
+                    }
+                }
+                _ => dl.rival.rss_bytes
+            }
+            if b_rss != dl.blood.rss_bytes || r_rss != dl.rival.rss_bytes {
+                let bside = ProfileDuelSide { rss_bytes: b_rss, ..dl.blood.clone() }
+                let rside = ProfileDuelSide { rss_bytes: r_rss, ..dl.rival.clone() }
+                Option.Some(ProfileDuel { blood: bside, rival: rside, rss_ratio: prof_ratio_opt(r_rss, b_rss), ..dl.clone() })
+            } else {
+                Option<ProfileDuel>.None
+            }
+        }
+        Option.None => Option<ProfileDuel>.None
+    }
+    if next_duel is Option.Some { duel_opt = next_duel }
+    backend is ProfLinuxRssBackend.Unavailable
+}
+/// Execution phase rendered when a profiled run loop fails.
+@derive(Copy, Eq)
+priv enum ProfRunPhase {
+    Run,
+    Duel,
+    ThreadSweep,
+}
+
+/// Captured child stream whose byte cap was exceeded while collecting a checksum.
+@derive(Copy, Eq)
+priv enum ProfCaptureStream {
+    Stdout,
+    RivalStdout,
+}
+
+/// Failure returned while spawning a profiled child or reading its captured stdout.
+@derive(Copy, Eq)
+priv enum ProfRunError {
+    /// OS or filesystem error (`errno`), kept distinct from stdout-capture cap overflow.
+    Os { code: i32 },
+    /// Captured `stream` exceeded `limit` bytes while collecting a checksum.
+    OutputTooLarge { stream: ProfCaptureStream, limit: u64 },
+}
+
+priv fn prof_fmt_capture_limit(limit: u64) -> str {
+    let mib = limit / 1_048_576u64
+    if limit >= 1_048_576u64 && limit % 1_048_576u64 == 0u64 {
+        "$mib MiB ($limit bytes)"
+    } else {
+        "$limit bytes"
+    }
+}
+
+/// Renders a measurement loop or duel failure for [[prof_k2_error]], preserving `run_failed` for
+/// OS errors and naming stream, cap, and an optional `--no-checksum` hint on cap overflow.
+priv fn prof_run_error_rendered(
+    phase: ProfRunPhase,
+    error: ProfRunError,
+    allow_no_checksum_hint: bool,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered {
+    match error {
+        ProfRunError.Os { code } => {
+            let phase_name = match phase {
+                ProfRunPhase.Run => "run"
+                ProfRunPhase.Duel => "duel"
+                ProfRunPhase.ThreadSweep => "thread sweep"
+            }
+            prof_k2_error("run_failed", "$phase_name failed (errno $code)", fmt)
+        }
+        ProfRunError.OutputTooLarge { stream, limit } => {
+            let phase_prefix = match phase {
+                ProfRunPhase.Run => ""
+                ProfRunPhase.Duel => "duel "
+                ProfRunPhase.ThreadSweep => "thread sweep "
+            }
+            let stream_name = match stream {
+                ProfCaptureStream.Stdout => "stdout"
+                ProfCaptureStream.RivalStdout => "rival stdout"
+            }
+            let cap = prof_fmt_capture_limit(limit)
+            let hint = if allow_no_checksum_hint { "; pass --no-checksum to skip capturing stdout" } else { "" }
+            prof_k2_error("output_too_large", "${phase_prefix}${stream_name} exceeded capture limit of ${cap}${hint}", fmt)
+        }
+    }
+}
+
+/// Reads the regular child-stdout capture at `path` up to `max_bytes` from one open descriptor,
+/// keeping overflow distinct from unrelated `EINVAL` failures (such as a non-regular entry, an
+/// embedded NUL path, or an OS `open`/`stat_fd`/`read_at` error).
+priv fn prof_read_child_stdout(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { ProfRunError } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)? } catch {
+        std.sys.IoError { kind, .. } => fail .Os { code: blood.drive_core.fs_code(kind) }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { kind, .. } => fail .Os { code: blood.drive_core.fs_code(kind) }
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        let code = if st.kind is std.sys.FileKind.Dir { std.os.EISDIR } else { std.os.EINVAL }
+        fail ProfRunError.Os { code }
+    }
+    if st.len > max_bytes {
+        fail ProfRunError.OutputTooLarge { stream: ProfCaptureStream.Stdout, limit: max_bytes }
+    }
+    let stream_chunk: u64 = 65_536u64
+    let hint = if st.len > PROFILE_TEXT_MAX_BYTES { PROFILE_TEXT_MAX_BYTES } else { st.len }
+    let init_cap: u64 = if hint == 0u64 {
+        0u64
+    } else if hint < max_bytes && hint < PROFILE_TEXT_MAX_BYTES {
+        hint + 1u64
+    } else {
+        hint
+    }
+    let out = if init_cap == 0u64 { std.bytes.Bytes.new() } else { std.bytes.Bytes.with_capacity(init_cap) }
+    let total: u64 = 0u64
+    while total < max_bytes && total < std.sys.MAX_FILE_LEN {
+        let rem_allow = max_bytes - total
+        let spare = out.cap() - out.len()
+        let want: u64 = if total < hint {
+            hint - total
+        } else if spare > 0u64 && spare <= rem_allow {
+            spare
+        } else if rem_allow < stream_chunk {
+            rem_allow
+        } else {
+            stream_chunk
+        }
+        let rem_file = std.sys.MAX_FILE_LEN - total
+        let step = if want > rem_file { rem_file } else { want }
+        let n = try { std.sys.Fs.read_at(fd, total, step, mut out)? } catch {
+            std.sys.IoError { kind, .. } => fail .Os { code: blood.drive_core.fs_code(kind) }
+        }
+        if n == 0u64 { return out }
+        if n > rem_allow || out.len() > max_bytes {
+            fail ProfRunError.OutputTooLarge { stream: ProfCaptureStream.Stdout, limit: max_bytes }
+        }
+        total += n
+    }
+    if total == max_bytes && total < std.sys.MAX_FILE_LEN {
+        let probe = std.bytes.Bytes.with_capacity(1u64)
+        let extra = try { std.sys.Fs.read_at(fd, total, 1u64, mut probe)? } catch {
+            std.sys.IoError { kind, .. } => fail .Os { code: blood.drive_core.fs_code(kind) }
+        }
+        if extra > 0u64 {
+            fail ProfRunError.OutputTooLarge { stream: ProfCaptureStream.Stdout, limit: max_bytes }
+        }
+    }
+    out
+}
+
+priv fn prof_run_core_one(bin: str, args: Vec<str>, io: ProfStdio, custom_env: Vec<str>) -> (u64, std.perf.RusageDelta, std.perf.HwExtended, std.sys.Exit) needs { std.os.Libc } fails { ProfRunError } {
+    if std.os.target_os() == 2u8 {
+        return try { prof_spawn_win(bin, args, io, custom_env)? } catch { std.os.Errno { code } => fail ProfRunError.Os { code } }
+    }
+    let hw = provide { std.sys.SystemProcess } { std.perf.HwCounters.open_profile_core() }
+    let res = try prof_spawn_env(bin, args, io, custom_env, hw)
+    std.perf.HwCounters.close(move hw)
+    match res {
+        Result.Ok(value) => value
+        Result.Err(std.os.Errno { code }) => fail ProfRunError.Os { code }
+    }
+}
+priv fn prof_run_extra_banks(bin: str, args: Vec<str>, allow_exit: Vec<u8>) -> (std.perf.HwExtended, std.perf.HwExtended) needs { std.os.Libc } {
+    let mem_ext = std.perf.HwExtended.empty(); let aux_ext = std.perf.HwExtended.empty()
+    if std.os.target_os() == 0u8 {
+        let mh = provide { std.sys.SystemProcess } { std.perf.HwCounters.open_profile_mem() }; let mres = try prof_spawn_env(bin, args, prof_stdio_null(), [], mh); std.perf.HwCounters.close(move mh); if mres is Result.Ok((_, _, me, st)) && prof_status_allowed(st, allow_exit) { mem_ext = me }
+        let aux = provide { std.sys.SystemProcess } { std.perf.HwCounters.open_profile_aux() }; let ares = try prof_spawn_env(bin, args, prof_stdio_null(), [], aux); std.perf.HwCounters.close(move aux); if ares is Result.Ok((_, _, ae, st)) && prof_status_allowed(st, allow_exit) { aux_ext = ae }
+    }
+    (mem_ext, aux_ext)
+}
+priv struct ProfRunAcc {
+    priv run_results: Vec<ProfileRun> = [],
+    priv first: ProfChildMeta,
+    priv walls: Vec<u64> = [], priv users: Vec<u64> = [], priv syss: Vec<u64> = [], priv rsss: Vec<u64> = [], priv ins_v: Vec<u64> = [], priv cyc_v: Vec<u64> = [], priv br_v: Vec<u64> = [], priv minf: Vec<u64> = [], priv majf: Vec<u64> = [], priv vcsw: Vec<u64> = [], priv icsw: Vec<u64> = [] }
+priv fn prof_run_acc() -> ProfRunAcc { ProfRunAcc { first: ProfChildMeta { checksum: .None, heap_allocs: .None, heap_bytes: .None, buffer_copies: .None } } }
+priv fn prof_acc_push(mut a: ProfRunAcc, w: u64, ru: std.perf.RusageDelta, ext: std.perf.HwExtended) { a.walls.push(w); a.users.push(ru.user_ns); a.syss.push(ru.sys_ns); a.minf.push(ru.minor_faults); a.majf.push(ru.major_faults); a.vcsw.push(ru.voluntary_csw); a.icsw.push(ru.involuntary_csw); if ru.peak_rss_bytes is Option.Some(value) { a.rsss.push(value) }; if ext.instructions is Option.Some(value) { a.ins_v.push(value) }; if ext.cycles is Option.Some(value) { a.cyc_v.push(value) }; if ext.branch_misses is Option.Some(value) { a.br_v.push(value) } }
+/// Parse outside the timed interval, before the next child truncates this file.
+/// When `no_checksum` is `true`, stdout is discarded directly (preserving `io.stderr_path`) and
+/// neither buffered nor capped at [[PROFILE_TEXT_MAX_BYTES]].
+fn prof_measure(mut acc: ProfRunAcc, bin: str, args: Vec<str>, io: ProfStdio, env: Vec<str>, entry: str, no_checksum: bool) needs { std.os.Libc } fails { ProfRunError } {
+    let (w, ru, ext, status) = if no_checksum {
+        prof_run_core_one(bin, args, ProfStdio { stdout_path: "/dev/null", stderr_path: io.stderr_path.clone() }, env)?
+    } else {
+        prof_run_core_one(bin, args, io, env)?
+    }
+    let meta = if no_checksum {
+        ProfChildMeta { checksum: .None, heap_allocs: .None, heap_bytes: .None, buffer_copies: .None }
+    } else {
+        let buf = provide { std.sys.SystemFs } { prof_read_child_stdout(io.stdout_path, PROFILE_TEXT_MAX_BYTES)? }
+        try { prof_parse_child_stdout_opt(buf.to_str()?, entry, true) } catch {
+            std.Malformed { .. } => ProfChildMeta { checksum: .Some(std.hash.fnv1a(buf.view_of())), heap_allocs: .None, heap_bytes: .None, buffer_copies: .None }
+        }
+    }
+    let (exit_code, signal): (Option<u8>, Option<u8>) = match status {
+        std.sys.Exit.Code { code } => (Option<u8>.Some(code), Option<u8>.None)
+        std.sys.Exit.Signal { number } => (Option<u8>.None, Option<u8>.Some(number))
+        std.sys.Exit.Unknown => (Option<u8>.None, Option<u8>.None)
+    }
+    if acc.run_results.len() == 0 { acc.first = meta }
+    acc.run_results.push(ProfileRun { exit_code, signal, checksum: meta.checksum })
+    prof_acc_push(mut acc, w, ru, ext)
+}
+
+priv fn prof_build_summary(n: u64, warmup: u64, bytes: u64, sizes: ProfBinSizes, a: ProfRunAcc, mem_ext: std.perf.HwExtended, aux_ext: std.perf.HwExtended, meta: ProfChildMeta, loadavg_1m: Option<f64>, cpu_count: Option<u32>) -> ProfileSummary {
+    let wall_ns = prof_median_u64(a.walls) ?? 0u64; let wall_ms = wall_ns.to_f64() / 1_000_000.0
+    let (mad_pct, iqr_pct) = prof_spread_pct(a.walls, Option.None, Option.None)
+    let (_, load_elevated, _) = profile_load_gate(loadavg_1m, cpu_count)
+    let insns = prof_median_u64(a.ins_v); let cycles = prof_median_u64(a.cyc_v); let br = prof_median_u64(a.br_v); let fe = mem_ext.fe_stalls
+    let ipc: Option<f64> = match (insns, cycles) { (Option.Some(iv), Option.Some(cv)) if cv > 0 => Option.Some(iv.to_f64() / cv.to_f64()), _ => Option.None }
+    let fe_pct: Option<f64> = match (fe, cycles) { (Option.Some(fv), Option.Some(cv)) if cv > 0 => Option.Some(fv.to_f64() * 100.0 / cv.to_f64()), _ => Option.None }
+    let be_pct: Option<f64> = match (aux_ext.be_stall_slots, aux_ext.cycles) { (Option.Some(bv), Option.Some(cv)) if cv > 0 && aux_ext.be_dispatch_width > 0u8 => Option.Some(bv.to_f64() * 100.0 / (aux_ext.be_dispatch_width.to_u64().to_f64() * cv.to_f64())), _ => Option.None }
+    let mb_s: Option<f64> = if bytes > 0 && wall_ns > 0 { Option.Some(bytes.to_f64() * 1000.0 / wall_ns.to_f64()) } else { Option.None }
+    let bw_g: Option<f64> = match mb_s { Option.Some(m) => Option.Some(m / 1000.0), Option.None => Option.None }
+    let ipb: Option<f64> = match insns { Option.Some(iv) if bytes > 0 => Option.Some(iv.to_f64() / bytes.to_f64()), _ => Option.None }
+    let cpb: Option<f64> = match cycles { Option.Some(cv) if bytes > 0 => Option.Some(cv.to_f64() / bytes.to_f64()), _ => Option.None }
+    ProfileSummary { runs: n, run_results: a.run_results.clone(), bytes, wall_ns, wall_ms, rss_bytes: prof_median_u64(a.rsss), binary_bytes: sizes.binary_bytes, stripped_bytes: sizes.stripped_bytes, text_bytes: sizes.text_bytes, insns, cycles, ipc, branch_misses: br, cache_misses: aux_ext.cache_misses, l1d_misses: mem_ext.l1d_misses, dtlb_misses: mem_ext.dtlb_misses, llc_misses: aux_ext.llc_misses, fe_stall_pct: fe_pct, be_stall_pct: be_pct, stlf: aux_ext.stlf_stalls, minor_faults: prof_median_u64(a.minf) ?? 0, major_faults: prof_median_u64(a.majf) ?? 0, voluntary_csw: prof_median_u64(a.vcsw) ?? 0, involuntary_csw: prof_median_u64(a.icsw) ?? 0, heap_allocs: meta.heap_allocs, heap_bytes: meta.heap_bytes, buffer_copies: meta.buffer_copies, regime: profile_classify_regime(ipc, fe_pct, be_pct, insns, br, meta.heap_allocs, ipb, bw_g), mb_per_s: mb_s, bw_gbs: bw_g, insns_per_byte: ipb, cycles_per_byte: cpb, warmup, wall_samples: a.walls.clone(), user_ns: prof_median_u64(a.users) ?? 0, sys_ns: prof_median_u64(a.syss) ?? 0, mad_pct, iqr_pct, loadavg_1m, cpu_count, load_elevated }
+}
+priv fn prof_run_suite(bin: str, args: Vec<str>, entry: str, runs_req: u64, warmup: u64, bytes: u64, sizes: ProfBinSizes, rdir: str, allow_exit: Vec<u8>, no_checksum: bool) -> (ProfileSummary, Option<u64>) needs { std.os.Libc } fails { ProfRunError } {
+    let n = if runs_req == 0 { 1u64 } else { runs_req }; let acc = prof_run_acc(); let out_file = "$rdir/stdout.txt"
+    for _ in 0..warmup { let _ = prof_run_core_one(bin, args, prof_stdio_null(), [])? }
+    for _ in 0..n { prof_measure(mut acc, bin, args, prof_stdio_out(out_file), [], entry, no_checksum)? }
+    let (load1, cpus, _) = prof_sample_host_load()
+    let (mem_ext, aux_ext) = prof_run_extra_banks(bin, args, allow_exit)
+    (prof_build_summary(n, warmup, bytes, sizes, acc, mem_ext, aux_ext, acc.first, load1, cpus), acc.first.checksum)
+}
+priv fn prof_run_threads(bin: str, args: Vec<str>, counts: Vec<u64>, runs_req: u64, warmup: u64, bytes: u64, sizes: ProfBinSizes, entry: str, rdir: str, no_checksum: bool) -> (ProfileThreadSweep, Option<ProfileSummary>, Option<u64>) needs { std.os.Libc } fails { ProfRunError } {
+    let n = if runs_req == 0 { 1u64 } else { runs_req }
+    let base_env = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    let rows: Vec<ProfileThreadRow> = []
+    let .Some(bt) = profile_base_threads(counts) else { fail .Os { code: std.os.EINVAL } }
+    let bw: u64 = 0
+    let base_sum: Option<ProfileSummary> = Option.None
+    let base_ck: Option<u64> = Option.None
+    let has_base = false
+    for t in counts {
+        let envp = profile_with_thread_env(base_env, t)
+        for _ in 0..warmup { let _ = prof_run_core_one(bin, args, prof_stdio_null(), envp)? }
+        let acc = prof_run_acc()
+        for _ in 0..n { prof_measure(mut acc, bin, args, prof_stdio_out("$rdir/thread_stdout.txt"), envp, entry, no_checksum)? }
+        let w = prof_median_u64(acc.walls) ?? 0u64
+        let rss = prof_median_u64(acc.rsss)
+        let ins = prof_median_u64(acc.ins_v)
+        let cyc = prof_median_u64(acc.cyc_v)
+        let rr = acc.run_results.clone()
+        if !has_base && t == bt {
+            bw = w
+            has_base = true
+            base_ck = acc.first.checksum
+            base_sum = Option.Some(prof_build_summary(n, warmup, bytes, sizes, acc, std.perf.HwExtended.empty(), std.perf.HwExtended.empty(), acc.first, Option.None, Option.None))
+        }
+        rows.push(ProfileThreadRow {
+            threads: t, wall_ns: w, wall_ms: w.to_f64() / 1_000_000.0, speedup: 0.0, efficiency_pct: 0.0,
+            rss_bytes: rss, insns: ins, cycles: cyc,
+            run_results: rr,
+        })
+    }
+    for i in 0..rows.len() {
+        let (sp, eff) = profile_scale_metrics(bt, bw, rows[i].threads, rows[i].wall_ns)
+        rows[i].speedup = sp
+        rows[i].efficiency_pct = eff
+    }
+    let (load1, cpus, elev) = prof_sample_host_load()
+    let final_sum: Option<ProfileSummary> = match base_sum {
+        Option.Some(bs) => Option.Some { value: ProfileSummary { loadavg_1m: load1, cpu_count: cpus, load_elevated: elev, ..bs } }
+        Option.None => Option.None
+    }
+    (ProfileThreadSweep { runs: n, base_threads: bt, rows }, final_sum, base_ck)
+}

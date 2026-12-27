@@ -1,0 +1,287 @@
+/// Internal dialect-aware parameterized SQL buffer (`QueryBuf`) shared by `pkg/sql` helpers.
+namespace sql;
+
+priv const QMARK_CSV_64: str = ", ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+priv const DOLLAR_CSV_99: str = ", \u{24}1, \u{24}2, \u{24}3, \u{24}4, \u{24}5, \u{24}6, \u{24}7, \u{24}8, \u{24}9, \u{24}10, \u{24}11, \u{24}12, \u{24}13, \u{24}14, \u{24}15, \u{24}16, \u{24}17, \u{24}18, \u{24}19, \u{24}20, \u{24}21, \u{24}22, \u{24}23, \u{24}24, \u{24}25, \u{24}26, \u{24}27, \u{24}28, \u{24}29, \u{24}30, \u{24}31, \u{24}32, \u{24}33, \u{24}34, \u{24}35, \u{24}36, \u{24}37, \u{24}38, \u{24}39, \u{24}40, \u{24}41, \u{24}42, \u{24}43, \u{24}44, \u{24}45, \u{24}46, \u{24}47, \u{24}48, \u{24}49, \u{24}50, \u{24}51, \u{24}52, \u{24}53, \u{24}54, \u{24}55, \u{24}56, \u{24}57, \u{24}58, \u{24}59, \u{24}60, \u{24}61, \u{24}62, \u{24}63, \u{24}64, \u{24}65, \u{24}66, \u{24}67, \u{24}68, \u{24}69, \u{24}70, \u{24}71, \u{24}72, \u{24}73, \u{24}74, \u{24}75, \u{24}76, \u{24}77, \u{24}78, \u{24}79, \u{24}80, \u{24}81, \u{24}82, \u{24}83, \u{24}84, \u{24}85, \u{24}86, \u{24}87, \u{24}88, \u{24}89, \u{24}90, \u{24}91, \u{24}92, \u{24}93, \u{24}94, \u{24}95, \u{24}96, \u{24}97, \u{24}98, \u{24}99"
+
+@inline priv fn str_reserve_heap(cap: u64) -> str { if cap <= 23u64 { "" } else { std.text.with_capacity(cap) } }
+@inline priv fn sat_add_u64(a: u64, b: u64) -> u64 { std.u64.saturating_add(a, b) }
+@inline @overflow(wrap) priv fn dollar_csv_off(k: u64) -> u64 { if k <= 9u64 { (k - 1u64) << 2u64 } else { 36u64 + (k - 10u64) * 5u64 } }
+@inline(always) priv fn push_str_slice(mut buf: str, s: str, lo: u64, hi: u64) { let seg: view str = s[lo..hi]; std.text.push(mut buf, seg) }
+
+@cold priv fn clone_val_heap(v: Val) -> Val { v.clone() }
+
+@inline(always)
+priv fn clone_val_fast(v: Val) -> Val {
+    match v {
+        Val.Null => Val.Null,
+        Val.Bool(b) => Val.Bool(b),
+        Val.Int(i) => Val.Int(i),
+        Val.Real(f) => Val.Real(f),
+        _ => clone_val_heap(v),
+    }
+}
+
+@inline priv fn bytes_into_ascii_str(move b: std.bytes.Bytes) -> str {
+    match (try std.bytes.Bytes.into_str(move b)) { Result.Ok { value } => value, Result.Err { .. } => "" }
+}
+
+@overflow(wrap)
+priv fn placeholder_bytes_range(dialect: Dialect, start: u64, count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    if dialect is Dialect.Sqlite | Dialect.Mysql { return count }
+    let end: u64 = if count - 1u64 > U64_MAX - start { U64_MAX } else { start + count - 1u64 }
+    if end < 100u64 && start >= 1u64 {
+        if start >= 10u64 { return count * 3u64 }
+        if end < 10u64 { return count * 2u64 }
+        return (10u64 - start) * 2u64 + (end - 9u64) * 3u64
+    }
+    let total: u64 = count
+    let lo: u64 = if start == 0u64 { 0u64 } else { 1u64 }
+    let width: u64 = 1u64
+    loop {
+        let hi: u64 = if lo == 0u64 { 9u64 } else if lo > U64_MAX / 10u64 { U64_MAX } else { lo * 10u64 - 1u64 }
+        if start <= hi && end >= lo {
+            let a: u64 = if start > lo { start } else { lo }
+            let b: u64 = if end < hi { end } else { hi }
+            let span: u64 = b - a + 1u64
+            let add: u64 = if span > U64_MAX / width { U64_MAX } else { span * width }
+            total = sat_add_u64(total, add)
+        }
+        if hi >= end || hi == U64_MAX { break }
+        lo = hi + 1u64
+        width += 1u64
+    }
+    total
+}
+
+/// Accumulates a SQL string alongside its bound `Val` parameters in lockstep.
+/// Emits `?` for `Dialect.Sqlite` and `Dialect.Mysql`, and strictly 1-based monotonic `$1`,
+/// `$2`, ... for `Dialect.Postgres` and `Dialect.Duckdb`. Uses `0` in `next_param` as an exhausted sentinel so `u64` parameter
+/// indices never overflow or wrap.
+priv struct QueryBuf {
+    priv dialect: Dialect,
+    priv buf: str,
+    priv args: Vec<Val>,
+    priv next_param: u64,
+}
+
+@inline
+priv fn next_param_index(cur: u64) -> (u64, u64) fails { Error } {
+    if cur == 0u64 { fail Error.Usage }
+    let after = if cur == U64_MAX { 0u64 } else { cur + 1u64 }
+    (cur, after)
+}
+
+@inline
+priv fn check_param_headroom(cur: u64, count: u64) fails { Error } {
+    if count == 0u64 { return }
+    if cur == 0u64 { fail Error.Usage }
+    if count - 1u64 > U64_MAX - cur { fail Error.Usage }
+}
+
+/// Create a `QueryBuf` initialized with the SQL fragment `initial`.
+@inline
+priv fn qb_with_sql(dialect: Dialect, initial: str) -> QueryBuf {
+    QueryBuf { dialect, buf: initial.clone(), args: Vec.new<Val>(), next_param: 1u64 }
+}
+
+/// Create an empty `QueryBuf` with pre-allocated capacity for `sql_cap` SQL bytes and
+/// `param_cap` bound parameters.
+@inline
+priv fn qb_with_capacity(dialect: Dialect, sql_cap: u64, param_cap: u64) -> QueryBuf {
+    QueryBuf { dialect, buf: str_reserve_heap(sql_cap), args: Vec.with_capacity<Val>(param_cap), next_param: 1u64 }
+}
+
+/// Append a raw SQL fragment without rewriting placeholders.
+@inline
+priv fn qb_push_sql(mut q: QueryBuf, s: str) {
+    std.text.push(mut q.buf, s)
+}
+
+@inline
+priv fn push_placeholder(dialect: Dialect, mut buf: str, idx: u64) {
+    match dialect {
+        Dialect.Sqlite | Dialect.Mysql => std.text.push(mut buf, "?"),
+        Dialect.Postgres | Dialect.Duckdb => {
+            std.text.push_byte(mut buf, 36u8)
+            std.text.push_u64(mut buf, idx)
+        },
+    }
+}
+
+priv fn push_qmark_csv(mut buf: str, count: u64) {
+    let rem: u64 = count
+    let first: u64 = if rem > 64u64 { 64u64 } else { rem }
+    push_str_slice(mut buf, QMARK_CSV_64, 2u64, first * 3u64)
+    rem -= first
+    while rem >= 64u64 { std.text.push(mut buf, QMARK_CSV_64); rem -= 64u64 }
+    if rem > 0u64 { push_str_slice(mut buf, QMARK_CSV_64, 0u64, rem * 3u64) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn swar_pack4(v: u32) -> u32 {
+    let c: u32 = (v * 5243u32) >> 19u32
+    let p: u32 = (v << 16u32) - c * 6553599u32
+    let t: u32 = ((p * 103u32) >> 10u32) & 0x000f_000fu32
+    ((p << 8u32) - t * 2559u32) + 0x3030_3030u32
+}
+
+@overflow(wrap)
+priv fn fill_dollar_csv(mut dst: [u8], pos0: u64, start: u64, count: u64, leading_open: bool) -> u64 {
+    let pos: u64 = pos0
+    let end: u64 = if count == 0u64 { start } else { start + count - 1u64 }
+    let dlen: u64 = dst.len
+    if count > 0u64 && end < 10000u64 && start <= end && dlen >= 8u64 {
+        let lim: u64 = dlen - 8u64
+        let x0: u64 = start
+        let dl0: u64 = if x0 < 10u64 { 1u64 } else if x0 < 100u64 { 2u64 } else if x0 < 1000u64 { 3u64 } else { 4u64 }
+        let dig0: u64 = (swar_pack4(x0.to_u32()) >> ((4u64 - dl0).to_u32() << 3u32)).to_u64()
+        if pos <= lim {
+            std.bytes.store_u64_le_slice(mut dst, pos, if leading_open { 0x2428u64 | (dig0 << 16u64) } else { 0x24u64 | (dig0 << 8u64) })
+            pos += (if leading_open { 2u64 } else { 1u64 }) + dl0
+        }
+        for i in 1u64..count {
+            let x: u64 = start + i
+            let dl: u64 = if x < 10u64 { 1u64 } else if x < 100u64 { 2u64 } else if x < 1000u64 { 3u64 } else { 4u64 }
+            let dig: u64 = (swar_pack4(x.to_u32()) >> ((4u64 - dl).to_u32() << 3u32)).to_u64()
+            if pos <= lim { std.bytes.store_u64_le_slice(mut dst, pos, 0x24202Cu64 | (dig << 24u64)) }
+            pos += 3u64 + dl
+        }
+        return pos
+    }
+    if leading_open { dst[pos] = 40u8; pos += 1u64 }
+    for i in 0u64..count {
+        if i > 0u64 { dst[pos] = 44u8; dst[pos + 1u64] = 32u8; pos += 2u64 }
+        dst[pos] = 36u8
+        pos = std.text.write_decimal(mut dst, pos + 1u64, start + i)
+    }
+    pos
+}
+
+@overflow(wrap)
+priv fn build_bulk_values_sql(dialect: Dialect, prefix: str, count: u64, ncols: u64) -> str {
+    let binds: u64 = count * ncols
+    let tail: u64 = placeholder_bytes_range(dialect, 1u64, binds) + count * (ncols * 2u64) + (count - 1u64) * 2u64
+    let cap: u64 = prefix.len() + tail
+    if dialect is Dialect.Sqlite | Dialect.Mysql {
+        let buf: str = str_reserve_heap(cap)
+        std.text.push(mut buf, prefix)
+        let row_len: u64 = ncols * 3u64 + 2u64
+        let row: str = str_reserve_heap(row_len)
+        std.text.push(mut row, ", (")
+        push_qmark_csv(mut row, ncols)
+        std.text.push_byte(mut row, 41u8)
+        push_str_slice(mut buf, row, 2u64, row_len)
+        let rem: u64 = count - 1u64
+        if rem > 1u64 && row_len <= 1024u64 {
+            let bn: u64 = if rem < 16u64 { rem } else { 16u64 }
+            let blk: str = str_reserve_heap(row_len * bn)
+            for _k in 0u64..bn { std.text.push(mut blk, row) }
+            while rem >= bn { std.text.push(mut buf, blk); rem -= bn }
+        }
+        while rem > 0u64 { std.text.push(mut buf, row); rem -= 1u64 }
+        return buf
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap + 8u64)
+    let pbs: [u8] = prefix
+    let plen: u64 = pbs.len
+    out.push_bytes(pbs)
+    out.resize(cap + 8u64, 0u8)
+    let dst: [u8] = out.slice_mut(plen, cap + 8u64)
+    let pos: u64 = 0u64
+    let idx: u64 = 1u64
+    for r in 0u64..count {
+        if r > 0u64 { dst[pos] = 44u8; dst[pos + 1u64] = 32u8; pos += 2u64 }
+        pos = fill_dollar_csv(mut dst, pos, idx, ncols, true)
+        idx += ncols
+        dst[pos] = 41u8
+        pos += 1u64
+    }
+    out.truncate(cap)
+    bytes_into_ascii_str(move out)
+}
+
+@inline
+priv fn push_ident_raw(dialect: Dialect, mut buf: str, name: str) {
+    let quote: str = match dialect {
+        Dialect.Mysql => "`",
+        Dialect.Sqlite | Dialect.Postgres | Dialect.Duckdb => "\"",
+    }
+    std.text.push(mut buf, quote)
+    std.text.push(mut buf, name)
+    std.text.push(mut buf, quote)
+}
+
+/// Append the next dialect placeholder (`?` or `$N`) and bind `v`.
+/// Fails with `Error.Usage` without mutating `q` if the 1-based `u64` index would overflow.
+@inline
+priv fn qb_push_val(mut q: QueryBuf, move v: Val) fails { Error } {
+    let (idx, after) = next_param_index(q.next_param)?
+    push_placeholder(q.dialect, mut q.buf, idx)
+    q.next_param = after
+    q.args.push(move v)
+}
+
+/// Atomically append `prefix`, the next dialect placeholder, and bind `v`.
+/// Fails with `Error.Usage` without mutating `q` if the parameter index would overflow.
+priv fn qb_push_bound(mut q: QueryBuf, prefix: str, move v: Val) fails { Error } {
+    let (idx, after) = next_param_index(q.next_param)?
+    std.text.push(mut q.buf, prefix)
+    push_placeholder(q.dialect, mut q.buf, idx)
+    q.next_param = after
+    q.args.push(move v)
+}
+
+/// Validate `name` with `validate_ident` and append it as a dialect-quoted SQL identifier
+/// (`` `name` `` for MySQL, `"name"` for SQLite, PostgreSQL, and DuckDB). Fails with
+/// `Error.Usage` without mutating `q` if invalid.
+priv fn qb_push_ident(mut q: QueryBuf, name: str) fails { Error } {
+    validate_ident(name)?
+    std.text.reserve(mut q.buf, name.len() + 2u64)
+    push_ident_raw(q.dialect, mut q.buf, name)
+}
+
+/// Append `IN (?, ...)` (SQLite/MySQL) or `IN ($k, ...)` (PostgreSQL/DuckDB) for `vals`.
+/// Fails with `Error.Usage` without mutating `q` when `vals` is empty.
+priv fn qb_push_in(mut q: QueryBuf, vals: [Val]) fails { Error } {
+    let n: u64 = vals.len()
+    if n == 0u64 { fail Error.Usage }
+    let start: u64 = q.next_param
+    check_param_headroom(start, n)?
+    let sep_bytes: u64 = if n - 1u64 > U64_MAX / 2u64 { U64_MAX } else { (n - 1u64) * 2u64 }
+    let extra: u64 = sat_add_u64(sat_add_u64(sep_bytes, placeholder_bytes_range(q.dialect, start, n)), 5u64)
+    q.args.reserve(n)
+    if q.dialect is Dialect.Postgres | Dialect.Duckdb && !(start >= 1u64 && start <= 99u64 && n <= 100u64 - start) {
+        let plen: u64 = q.buf.len()
+        let total: u64 = sat_add_u64(plen, extra)
+        let alloc: u64 = sat_add_u64(total, 8u64)
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(alloc)
+        let prev: [u8] = q.buf
+        if plen > 0u64 { out.push_bytes(prev) }
+        out.resize(alloc, 0u8)
+        let dst: [u8] = out.slice_mut(plen, alloc)
+        dst[0u64] = 73u8; dst[1u64] = 78u8; dst[2u64] = 32u8; dst[3u64] = 40u8
+        let pos: u64 = fill_dollar_csv(mut dst, 4u64, start, n, false)
+        dst[pos] = 41u8
+        out.truncate(total)
+        q.buf = bytes_into_ascii_str(move out)
+    } else {
+        std.text.reserve(mut q.buf, extra)
+        std.text.push(mut q.buf, "IN (")
+        match q.dialect {
+            Dialect.Sqlite | Dialect.Mysql => push_qmark_csv(mut q.buf, n),
+            Dialect.Postgres | Dialect.Duckdb => push_str_slice(mut q.buf, DOLLAR_CSV_99, dollar_csv_off(start) + 2u64, dollar_csv_off(start + n)),
+        }
+        std.text.push_byte(mut q.buf, 41u8)
+    }
+    q.next_param = if n - 1u64 == U64_MAX - start { 0u64 } else { start + n }
+    for i in 0u64..n { q.args.push(clone_val_fast(vals[i])) }
+}
+
+/// Consume `q` and return the owned `(sql, params)` pair without cloning.
+@inline
+priv fn qb_finish(move q: QueryBuf) -> (str, Vec<Val>) {
+    let QueryBuf { buf, args, .. } = move q
+    (buf, args)
+}

@@ -1,0 +1,374 @@
+/// Shared tar types, limits, and the 512-byte USTAR block codec.
+///
+/// Numeric fields accept the POSIX octal form and the GNU/star base-256 form. Text fields must be
+/// UTF-8: a header whose name, prefix, link or user/group text is not UTF-8 fails
+/// `Error.PaxMalformed` so a reader never invents a lossy path. PAX record framing lives here too,
+/// shared by the entry reader and writer.
+namespace tar
+
+/// Bytes in a tar header or padding quantum.
+pub const BLOCK_SIZE: u64 = 512
+
+/// Largest value an 11-digit octal field (`size`, `mtime`) can hold.
+pub const MAX_OCTAL_SIZE: u64 = 8_589_934_591
+
+/// Largest value a 7-digit octal field (`uid`, `gid`) can hold.
+pub const MAX_OCTAL_UID: u64 = 2_097_151
+
+/// Output policy. PAX (the default) emits a USTAR header alone whenever
+/// lossless. The two whole-second formats refuse subsecond timestamps.
+@derive(Copy, Eq, Show)
+pub enum Format { Pax, Ustar, Gnu }
+
+/// Largest positive GNU uid/gid after the marker byte in an eight-byte field.
+priv const MAX_GNU_ID: u64 = 0x00ff_ffff_ffff_ffff
+
+/// Entry type as the codec sees it, independent of the on-disk typeflag spelling.
+@derive(Eq, Show, Copy)
+pub enum Kind {
+    Regular
+    Directory
+    Symlink
+    Hardlink
+}
+
+/// Numeric header field a `Error.BadNumber` or `Error.NumberOverflow` names.
+@derive(Eq, Show, Copy)
+pub enum Field {
+    Mode
+    Uid
+    Gid
+    Size
+    Mtime
+    Checksum
+}
+
+/// Out-of-band metadata blob a `Error.TooLarge` names.
+@derive(Eq, Show, Copy)
+pub enum Blob {
+    Pax
+    Global
+    LongName
+    LongLink
+    Path
+    Link
+    Entry
+    Keys
+    Owner
+}
+
+/// Why an archive cannot be read. Every variant carries the byte offset of the block it started
+/// at (except the entry-size mismatches, which carry the declared and written byte counts).
+@derive(Eq, Show, Copy)
+pub enum Error {
+    Truncated { at: u64 }
+    Checksum { at: u64 }
+    BadNumber { at: u64, field: Field }
+    NumberOverflow { at: u64, field: Field }
+    BadMagic { at: u64 }
+    UnsupportedType { at: u64, flag: u8 }
+    EntryOverrun { declared: u64, written: u64 }
+    EntryUnderrun { declared: u64, written: u64 }
+    TooLarge { at: u64, what: Blob, len: u64, cap: u64 }
+    PaxMalformed { at: u64 }
+    PathRejected { at: u64, fault: PathFault }
+    LinkRejected { at: u64, fault: PathFault }
+    WrongState { at: u64 }
+}
+
+/// One entry as the caller describes it, before it becomes a USTAR block or PAX records.
+pub struct Header {
+    pub path: str
+    pub link: str = ""
+    pub kind: Kind = Kind.Regular
+    pub size: u64 = 0
+    pub mode: u32 = 420
+    pub uid: u64 = 0
+    pub gid: u64 = 0
+    /// Whole seconds since the epoch, rounded down. `mtime_nsec` is always 0..999999999.
+    pub mtime: i64 = 0
+    pub mtime_nsec: u32 = 0
+    pub uname: str = ""
+    pub gname: str = ""
+}
+
+/// A regular file with mode 0644.
+pub fn Header.file(path: str, size: u64) -> Header { Header { path: path.clone(), size } }
+
+/// A directory with mode 0755 and no payload.
+pub fn Header.dir(path: str) -> Header { Header { path: path.clone(), kind: Kind.Directory, mode: 493 } }
+
+/// A symbolic link with mode 0777; `target` is the link text.
+pub fn Header.symlink(path: str, target: str) -> Header {
+    Header { path: path.clone(), link: target.clone(), kind: Kind.Symlink, mode: 511 }
+}
+
+/// A hard link with mode 0644; `target` is the archive-relative path it points at.
+pub fn Header.hardlink(path: str, target: str) -> Header {
+    Header { path: path.clone(), link: target.clone(), kind: Kind.Hardlink, mode: 420 }
+}
+
+/// Archive-wide defaults a global PAX header replaces for every following entry.
+pub struct Globals {
+    pub path: Option<str> = .None
+    pub linkpath: Option<str> = .None
+    pub size: Option<u64> = .None
+    pub uid: Option<u64> = Option.None
+    pub gid: Option<u64> = Option.None
+    pub uname: Option<str> = Option.None
+    pub gname: Option<str> = Option.None
+    pub mtime: Option<i64> = Option.None
+    pub mtime_nsec: u32 = 0
+}
+
+pub fn Globals.empty() -> Globals { Globals {} }
+
+/// PAX times use an optional sign on the entire decimal number; our pair is always
+/// floor seconds and a nonnegative subsecond remainder, like `timespec`.
+@derive(Copy)
+priv struct Timestamp {
+    priv sec: i64
+    priv nsec: u32 = 0
+}
+
+priv const NANOS: u32 = 1_000_000_000
+
+/// Stream admits updates and forward hardlinks. Extract proves the entire
+/// namespace in memory. DirectoryIndex retains only directories and symlinks:
+/// an extractor using it MUST enforce exclusive leaves and prove hardlink
+/// sources are existing regular files under the root, without following links.
+@derive(Copy, Eq, Show)
+pub enum Members { Stream, Extract, DirectoryIndex }
+
+/// Per-call codec knobs. Caps are byte counts; `validate_paths` makes the reader refuse invalid
+/// entry paths and link targets instead of returning them verbatim.
+@derive(Eq, Show, Copy)
+pub struct Options {
+    pub members: Members = Members.Stream
+    pub max_entry_bytes: u64 = 9_223_372_036_854_775_807
+    pub max_tracked_paths: u64 = 1_048_576
+    pub max_pax_bytes: u64 = 65_536
+    pub max_global_bytes: u64 = 1_048_576
+    pub max_pax_records: u64 = 128
+    pub max_longlink_bytes: u64 = 65_536
+    pub max_path_bytes: u64 = 4_096
+    pub max_link_bytes: u64 = 4_096
+    pub max_metadata_bytes: u64 = 4_096
+    /// Total path-byte budget, also charged for unretained regular file names
+    /// in DirectoryIndex mode. Covers cross-entry path-tracking keys (accepted
+    /// entry paths, their ancestors, symlink names and normalized hardlink targets). It is the
+    /// zip-bomb bound on path memory, not a limit on archive size or entry count: a 162k-entry
+    /// `node_modules` archive tracks roughly 20 MiB of keys, so the default keeps headroom and
+    /// stays overridable for archives that legitimately need more.
+    pub max_tracked_path_bytes: u64 = 67_108_864
+    pub validate_paths: bool = true
+    pub allow_backslash: bool = false
+    /// Track names with ASCII `A`-`Z` folded to `a`-`z`, so `x/A` and `x/a` are one node as
+    /// they are on APFS and NTFS. On by default on every host, so a case-sensitive host checking an
+    /// archive for a case-insensitive one refuses the same aliases and symlink ladders, and the
+    /// verdict does not depend on the OS. Unicode case folding and NFC/NFD normalization are not
+    /// covered: `É` and `é`, or precomposed and decomposed forms, stay distinct names.
+    pub fold_ascii_case: bool = true
+    pub allow_v7: bool = true
+    pub allow_signed_checksum: bool = true
+    pub skip_root_entry: bool = true
+}
+
+pub fn Options.standard() -> Options { Options {} }
+
+/// Safe streaming extraction: one assignment per path and only backward file hardlinks.
+pub fn Options.extract() -> Options { Options { members: .Extract } }
+
+/// Accept whatever bytes the archive carries: no path checks and no root-entry skipping.
+pub fn Options.raw() -> Options { Options { validate_paths: false, skip_root_entry: false } }
+
+/// The fixed part of a verified 512-byte header. No text allocation is needed
+/// for extension blocks, and superseded partial UTF-8 fallback fields are never
+/// decoded. The owning reader resolves text from the same block before advancing.
+@derive(Copy)
+priv struct RawHeader {
+    priv layout: Layout
+    priv kind_flag: u8
+    priv size: u64
+    priv mode: u32
+    priv uid: u64
+    priv gid: u64
+    priv mtime: i64
+}
+
+@derive(Copy)
+priv enum Layout { Ustar, Gnu, V7 }
+
+/// Parse an octal header field, skipping leading spaces; trailing padding must be NUL or space.
+///
+/// A NUL before the first digit ends the field: every following byte must also be NUL, so
+/// `\x000000001000\x00` is refused instead of reading as octal 512 while bsdtar reads zero.
+@cold
+priv fn parse_octal_u64(raw: [u8], at: u64, field: Field) -> u64 fails { Error } {
+    let i: u64 = 0
+    while i < raw.len && raw[i] == ' ' { i += 1 }
+    if i == raw.len { return 0u64 }
+    if raw[i] == 0u8 {
+        let j: u64 = i
+        while j < raw.len {
+            if raw[j] != 0u8 { fail Error.BadNumber { at, field } }
+            j += 1
+        }
+        return 0u64
+    }
+    let value: u64 = 0
+    while i < raw.len {
+        let c: u8 = raw[i]
+        if c == 0u8 || c == ' ' {
+            let j: u64 = i
+            while j < raw.len {
+                if raw[j] != 0u8 && raw[j] != ' ' { fail Error.BadNumber { at, field } }
+                j += 1
+            }
+            return value
+        }
+        if c < '0' || c > '7' { fail Error.BadNumber { at, field } }
+        let digit: u64 = (c - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 8u64 { fail Error.NumberOverflow { at, field } }
+        value = value * 8u64 + digit
+        i += 1
+    }
+    value
+}
+
+/// Index of a base-256 magnitude's first byte after its marker and `pad` fill;
+/// any non-`pad` byte there would lose precision.
+priv fn base256_magnitude_start(raw: [u8], at: u64, field: Field, pad: u8) -> u64 fails { Error } {
+    let extra: u64 = if raw.len > 9 { raw.len - 9 } else { 0 }
+    let i: u64 = 1
+    while i <= extra {
+        if raw[i] != pad { fail Error.NumberOverflow { at, field } }
+        i += 1
+    }
+    i
+}
+
+/// Parse a positive base-256 field: `0x80` marker, then big-endian magnitude.
+priv fn parse_base256_u64(raw: [u8], at: u64, field: Field) -> u64 fails { Error } {
+    let i: u64 = base256_magnitude_start(raw, at, field, 0u8)?
+    let value: u64 = 0
+    while i < raw.len {
+        value = (value << 8u64) | raw[i].to_u64()
+        i += 1
+    }
+    value
+}
+
+/// Parse a negative base-256 field: `0xFF` marker, then two's complement magnitude.
+priv fn parse_base256_i64(raw: [u8], at: u64, field: Field) -> i64 fails { Error } {
+    if raw.len < 2 { fail Error.BadNumber { at, field } }
+    if (raw[1] & 128u8) == 0 { fail Error.BadNumber { at, field } }
+    let payload: u64 = raw.len - 1
+    let i: u64 = base256_magnitude_start(raw, at, field, 255u8)?
+    let value: u64 = 0
+    while i < raw.len {
+        value = (value << 8u64) | raw[i].to_u64()
+        i += 1
+    }
+    if payload >= 8 {
+        if value == 9_223_372_036_854_775_808u64 {
+            std.i64.MIN
+        } else if value > 9_223_372_036_854_775_808u64 {
+            let mag: u64 = (value ^ std.u64.MAX) + 1u64
+            0i64 - mag.to_i64()
+        } else {
+            fail Error.NumberOverflow { at, field }
+        }
+    } else {
+        let modulus: u64 = 1u64 << (8u64 * payload)
+        let mag: u64 = modulus - value
+        0i64 - mag.to_i64()
+    }
+}
+
+/// Parse an unsigned header field as octal or positive base-256; `0xFF` is refused.
+@cold
+priv fn parse_header_num_u64(raw: [u8], at: u64, field: Field) -> u64 fails { Error } {
+    if raw.len == 0 { return 0u64 }
+    if raw[0] >= 128u8 {
+        if raw[0] == 128u8 { return parse_base256_u64(raw, at, field)? }
+        fail Error.BadNumber { at, field }
+    }
+    parse_octal_u64(raw, at, field)?
+}
+
+/// Parse a signed header field (only `mtime` may be negative) as octal or base-256.
+@cold
+priv fn parse_header_num_i64(raw: [u8], at: u64, field: Field) -> i64 fails { Error } {
+    if raw.len == 0 { return 0i64 }
+    if raw[0] >= 128u8 {
+        if raw[0] == 128u8 {
+            let value: u64 = parse_base256_u64(raw, at, field)?
+            if value > 9_223_372_036_854_775_807u64 { fail Error.NumberOverflow { at, field } }
+            return value.to_i64()
+        }
+        if raw[0] == 255u8 { return parse_base256_i64(raw, at, field)? }
+        fail Error.BadNumber { at, field }
+    }
+    let value: u64 = parse_octal_u64(raw, at, field)?
+    if value > 9_223_372_036_854_775_807u64 { fail Error.NumberOverflow { at, field } }
+    value.to_i64()
+}
+
+
+/// Write a positive base-256 field: `0x80`, zero fill, then big-endian magnitude in the low bytes.
+@cold
+priv fn put_base256_u64(mut block: [u8], at: u64, width: u64, value: u64) {
+    for i in 0..width { block[at + i] = 0u8 }
+    block[at] = 128u8
+    let j: u64 = 0
+    while j < 8 && j + 1 < width {
+        block[at + width - 1 - j] = ((value >> (8u64 * j)) & 255u64).to_u8()
+        j += 1
+    }
+}
+
+/// Write a negative base-256 field: `0xFF` fill, then the two's complement of `value`.
+@cold
+priv fn put_base256_i64(mut block: [u8], at: u64, width: u64, value: i64) {
+    for i in 0..width { block[at + i] = 255u8 }
+    let twos: u64 = value.to_u64()
+    let j: u64 = 0
+    while j < 8 && j + 1 < width {
+        block[at + width - 1 - j] = ((twos >> (8u64 * j)) & 255u64).to_u8()
+        j += 1
+    }
+}
+
+/// Whether any byte is non-ASCII (a UTF-8 sequence's lead byte is >= 128).
+@inline
+priv fn has_non_ascii(d: [u8]) -> bool {
+    !std.bytes.is_ascii(d)
+}
+
+/// The last `/` that splits `name` into a `prefix` <= 155 bytes and a `name` <= 100 bytes.
+@inline
+priv fn ustar_split_index(name: [u8]) -> Option<u64> {
+    let n: u64 = name.len
+    if n < 3u64 || n > 256u64 { return Option.None }
+    let hi: u64 = if n - 2u64 < 155u64 { n - 2u64 } else { 155u64 }
+    let lo: u64 = if n > 101u64 { n - 101u64 } else { 1u64 }
+    if lo > hi { return Option.None }
+    match std.bytes.rfind_byte(name[lo..hi + 1u64], '/') {
+        .Some(rel) => Option.Some(lo + rel),
+        .None => Option.None,
+    }
+}
+
+/// Whether USTAR can carry `path` without a PAX `path` record.
+priv fn path_needs_pax(path: str) -> bool {
+    let pb: [u8] = path
+    if pb.len > 256u64 || has_non_ascii(pb) { return true }
+    pb.len > 100u64 && (ustar_split_index(pb) is .None)
+}
+
+/// Whether USTAR can carry `link` without a PAX `linkpath` record.
+priv fn link_needs_pax(link: str) -> bool {
+    let lb: [u8] = link
+    has_non_ascii(lb) || lb.len > 100
+}

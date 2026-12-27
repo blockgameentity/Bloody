@@ -1,0 +1,565 @@
+namespace blood.query;
+
+/// Packs and frames `plans[slice]` in order on one zstd scratch and one raw buffer (cleared, not
+/// reallocated, between buckets), reading every unit from the borrowed `units`.
+priv fn close_encode_slice(units: [FinalUnit], plans: [CloseBucketPlan], slice: WorkSlice) -> Vec<Option<(u64, u32, Vec<u8>, blood_core.ContentDigest)>> {
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let raw: Vec<u8> = []
+    let out: Vec<Option<(u64, u32, Vec<u8>, blood_core.ContentDigest)>> = Vec.with_capacity(slice.hi - slice.lo)
+    for i in slice.lo..slice.hi {
+        let plan = plans[i]
+        raw.clear()
+        close_pack_bucket(units, plan.units.view_of(), mut raw)
+        let .Some((framed, digest)) = close_frame_encode_with(CLOSE_BUCKET_TAG, raw.view_of(), mut scratch) else {
+            out.push(.None)
+            continue
+        }
+        out.push(.Some((plan.bucket, plan.units.len().to_u32(), move framed, digest)))
+    }
+    out
+}
+
+/// Every plan's framed bucket, in `plans` order: one contiguous slice per worker across at most
+/// `max_workers` pool threads (this thread alone when `max_workers` is 1). Each frame reads only
+/// its own units, so the bytes and digests never depend on the split.
+priv fn close_encode_buckets(units: [FinalUnit], plans: [CloseBucketPlan], max_workers: u64) -> Vec<Option<(u64, u32, Vec<u8>, blood_core.ContentDigest)>> {
+    if max_workers <= 1u64 || plans.len() < 2u64 { return close_encode_slice(units, plans, WorkSlice { lo: 0, hi: plans.len() }) }
+    let parts: Vec<Vec<Option<(u64, u32, Vec<u8>, blood_core.ContentDigest)>>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let slices = work_slices(plans.len(), std.num.min<u64>(std.tasks.Tasks.width(), max_workers))
+        std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> Vec<Option<(u64, u32, Vec<u8>, blood_core.ContentDigest)>> { close_encode_slice(units, plans, s) })
+    }
+    join_slices(move parts, plans.len())
+}
+
+/// The framed `CloseTailWire` of `program`, packed from the borrowed bundle into one raw buffer.
+priv fn close_encode_tail(program: ClosedBundle, dispatch_idx: Option<u64>) -> Option<(Vec<u8>, blood_core.ContentDigest)> {
+    let raw: Vec<u8> = []
+    if !close_pack_tail(program, dispatch_idx, mut raw) { return .None }
+    close_frame_encode(CLOSE_TAIL_TAG, raw.view_of())
+}
+
+/// One job of `close_encode_all`: the tail, or one contiguous run of bucket plans.
+@derive(Copy)
+priv enum CloseEncodeJob {
+    Tail
+    Buckets { slice: WorkSlice }
+}
+
+/// A finished `CloseEncodeJob`, returned in job order.
+priv enum CloseEncodeOut {
+    Tail { framed: Option<(Vec<u8>, blood_core.ContentDigest)> }
+    Buckets { rows: Vec<Option<(u64, u32, Vec<u8>, blood_core.ContentDigest)>> }
+}
+
+/// The framed tail (`.None` when it cannot pack or frame) and every plan's framed bucket in `plans`
+/// order. Over at most `max_workers` pool threads, one `par_map` runs job 0 (the tail, one large
+/// single-threaded frame) beside the bucket slices on the other threads, so the tail no longer runs
+/// ahead of them. Each frame reads only its own rows, so the bytes and digests equal
+/// `close_encode_tail` then `close_encode_buckets` for any split; with `max_workers` 1 this is
+/// exactly that sequence, and a failed tail skips the buckets.
+priv fn close_encode_all(program: ClosedBundle, dispatch_idx: Option<u64>, plans: [CloseBucketPlan], max_workers: u64) -> (Option<(Vec<u8>, blood_core.ContentDigest)>, Vec<Option<(u64, u32, Vec<u8>, blood_core.ContentDigest)>>) {
+    if max_workers <= 1u64 || plans.len() == 0u64 {
+        let framed = close_encode_tail(program, dispatch_idx) ?? return (.None, Vec.new())
+        return (.Some(move framed), close_encode_buckets(program.units.view_of(), plans, 1u64))
+    }
+    let outs: Vec<CloseEncodeOut> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width = std.num.min<u64>(std.tasks.Tasks.width(), max_workers)
+        let slices = work_slices(plans.len(), if width > 2u64 { width - 1u64 } else { 1u64 })
+        let jobs: Vec<CloseEncodeJob> = Vec.with_capacity(slices.len() + 1u64)
+        jobs.push(CloseEncodeJob.Tail)
+        for s in slices { jobs.push(CloseEncodeJob.Buckets { slice: s }) }
+        std.tasks.par_map(jobs.view_of(), |job: CloseEncodeJob| -> CloseEncodeOut {
+            match job {
+                .Tail => CloseEncodeOut.Tail { framed: close_encode_tail(program, dispatch_idx) }
+                .Buckets { slice } => CloseEncodeOut.Buckets { rows: close_encode_slice(program.units.view_of(), plans, slice) }
+            }
+        })
+    }
+    let tail: Option<(Vec<u8>, blood_core.ContentDigest)> = .None
+    let parts: Vec<Vec<Option<(u64, u32, Vec<u8>, blood_core.ContentDigest)>>> = Vec.with_capacity(outs.len())
+    for out in move outs {
+        match move out {
+            .Tail { framed } => tail = move framed
+            .Buckets { rows } => parts.push(move rows)
+        }
+    }
+    let .Some(framed) = move tail else { return (.None, Vec.new()) }
+    (.Some(move framed), join_slices(move parts, plans.len()))
+}
+
+priv fn close_decode_bucket_job(job: CloseBucketDecodeJob) -> Option<(u64, Vec<CloseBucketItem>)> {
+    let plain = close_frame_decode(CLOSE_BUCKET_TAG, job.raw.view_of(), .Some(job.expected)) ?? return .None
+    let items = (try blood_core.unpacked_within<Vec<CloseBucketItem>>(plain.view_of(), QUERY_UNPACK_LIMIT)).ok() ?? return .None
+    .Some((job.bucket, move items))
+}
+
+priv fn close_write_manifest_atomic(path: str, manifest: CloseManifest) -> bool needs { std.sys.Fs } {
+    let raw = blood_core.packed(manifest)
+    let .Some((framed, _)) = close_frame_encode(CLOSE_MANIFEST_TAG, raw.view_of()) else { return false }
+    (try std.sys.Fs.write_atomic(path, framed.view_of())).ok() is .Some(_)
+}
+
+/// Whether the appended ordinal-intern tail frame chains `want_intern` to `cur_intern` using
+/// `INTERN_FRAME_TAG` and `INTERN_CHAIN_TAG` (returning `false` on any mismatch or read error).
+priv fn close_parent_intern_matches(cache: Cache, cur_intern: blood_core.ContentDigest, want_intern: blood_core.ContentDigest) -> bool needs { std.sys.Fs } {
+    let added = cache.stats.work.staged_ordinal_bytes
+    if added == 0u64 { return cur_intern == want_intern }
+    let frames = cache.ordinals.frames.len()
+    if frames < 2u64 { return false }
+    if frames == 2u64 { return cache.ordinals.base_digest == want_intern }
+    if cache.ordinals.base_path == cache.ordinals.path || added > cache.ordinals.size { return false }
+    let prev_at = cache.ordinals.size - added
+    if prev_at < INTERN_HEADER || cache.ordinals.size - prev_at < 8u64 { return false }
+    if !pack_map_is_open(cache.ordinals.tail_map) { return false }
+    let hdr = std.bytes.Bytes.new()
+    if (try pack_map_read_into(cache.ordinals.tail_map, prev_at, 8u64, mut hdr)).ok() is .None { return false }
+    let n = std.bytes.load_u64_le(hdr.view_of(), 0u64)
+    if n == 0u64 || n > INTERN_DIRECTORY_MAX || n > cache.ordinals.size - prev_at - 8u64 { return false }
+    let dir = std.bytes.Bytes.new()
+    if (try pack_map_read_into(cache.ordinals.tail_map, prev_at + 8u64, n, mut dir)).ok() is .None { return false }
+    let chunk = blood_core.digest(INTERN_FRAME_TAG, dir.view_of())
+    let pair = blood_core.packed((want_intern, chunk))
+    blood_core.digest(INTERN_CHAIN_TAG, pair.view_of()) == cur_intern
+}
+
+/// Proves that the parent seal `run_query_with` actually opened and replayed from equals `want`
+/// across all seven fields of `CloseSealRef`, derived solely from the pinned `Cache`, `Wave`, and
+/// `replayed_from` stamp (with no separate unlocked `read_index` before `run_query_with`).
+priv fn close_matches_opened_parent(cache: Cache, wave: Wave, replayed_from: Option<CacheStamp>, cur_seal: QueryIndex, cur_ref: CloseSealRef, want: CloseSealRef) -> bool needs { std.sys.Fs } {
+    if replayed_from != .Some(want.pin) { return false }
+    if cache.options_changed || cache.instance_changed || cache.stats.library_changed ||
+        cache.foreign || cache.ancestor || cache.stats.rebuilds != 0 ||
+        wave.reconcile || wave.gap is .Some(_) { return false }
+    // When no install committed, `cache.parent` is still the exact seal `run_query_with` opened.
+    if cache.stats.work.staged_segment_bytes == 0u64 || cache.stats.install_fault is .Some(_) {
+        return cur_ref == want
+    }
+    // Otherwise an install succeeded; only `.Append` records `old.root` in the appended run's
+    // `previous` link and guarantees `!cache.foreign` prior to install (so `reusable` matched the
+    // request's exact domains, ban fence, coverage, and library).
+    if cache.stats.work.staged_folds != 0u64 || cache.stats.work.staged_rebases != 0u64 { return false }
+    if cur_seal.domains != want.domains || cur_seal.domains != wave.domains ||
+        cur_seal.opened != want.opened || cur_seal.coverage != want.coverage ||
+        cur_seal.library != want.library { return false }
+    let n = cache.graph.runs.len()
+    if n == 0u64 || cache.graph.runs[n - 1u64].previous != .Some(want.root) { return false }
+    close_parent_intern_matches(cache, cur_seal.intern_digest, want.intern_digest)
+}
+
+/// Read-only snapshot lookup context shared across delta-snapshot entry and body validation.
+priv struct DeltaSnapshotEnv {
+    priv pin: blood_core.PublishFence
+    priv link: blood_core.Product
+    priv disk_dir: view str
+    priv writable: bool
+    priv index_kind: IndexKind
+    priv replayed_from: Option<CacheStamp>
+}
+
+/// Validated manifest header facts handed from `close_try_delta_snapshot_with_prior`
+/// into `close_try_delta_snapshot_body`.
+priv struct DeltaSnapshotHeader {
+    priv seal: QueryIndex
+    priv std_trusted: bool
+    priv key: str
+    priv dispatch_unit: Option<u64>
+    priv manifest_digest: blood_core.ContentDigest
+    priv manifest_stat: Option<std.sys.Stat>
+}
+
+priv fn close_effective_target_digest(raw_digest: blood_core.ContentDigest, prop_runtime: Vec<RuntimeRoot>) -> blood_core.ContentDigest {
+    if prop_runtime.len() == 0 { return raw_digest }
+    let bytes = blood_core.packed((raw_digest, prop_runtime.clone()))
+    blood_core.digest("b2.query.close-prop-rt.v1", bytes.view_of())
+}
+
+/// Try to reuse a persisted delta close snapshot for `link`, exporting the validated manifest's
+/// unit metadata in `prior_units` on a non-corrupt miss so a fallback full close can carry forward
+/// verified `content_digest` values for units whose `.CheckedUnit` digest is unchanged.
+priv fn close_try_delta_snapshot_with_prior(mut owner: blood.store_v2.Session, mut cache: Cache, mut wave: Wave, inputs: LinkInputs, env: DeltaSnapshotEnv, mut saw_corrupt: bool, mut prior_units: Vec<CloseUnitMeta>) -> Option<(ClosedBundle, Option<PendingCloseWrite>)> needs { std.sys.Fs } {
+    if env.disk_dir == "" || env.link.subject is .Group(_) || cache.seed is .Some(_) { return .None }
+    let .Some(cur_seal) = cache.parent else { return .None }
+    if cur_seal.domains != wave.domains || !(cur_seal.opened.state is .Clean) { return .None }
+    let cdir = "${env.disk_dir}/close-cache"
+    if !close_dir_is_dir(cdir) { return .None }
+    let (target_digest, target) = match wave.parameters.get_view(close_target_key()) {
+        .Some(target_bytes) => {
+            let td = blood_core.input_digest(target_bytes.view_of())
+            let t = (try decode_answer<CloseTarget>(target_bytes.view_of())).ok() ?? return .None
+            (close_effective_target_digest(td, inputs.prop_runtime), t)
+        }
+        .None => return .None
+    }
+    if target.triple == "" || compiler.target_from_triple(target.triple) is .None { return .None }
+    if !close_request_matches_state_and_exports(inputs.request, target) { return .None }
+    let (std_seen, std_trusted): (Option<blood_core.ContentDigest>, bool) = match wave.parameters.get_view(pkg_meta_key("std")) {
+        .Some(b) => {
+            let seen = blood_core.input_digest(b.view_of())
+            let trusted = match (try decode_answer<blood.PkgMeta>(b.view_of())).ok() {
+                .Some(meta) => meta.trust is .Std
+                .None => false
+            }
+            (.Some(seen), trusted)
+        }
+        .None => (.None, false)
+    }
+    let key = close_cache_key(env.link, inputs.request, target_digest, std_seen, cur_seal, env.index_kind)
+    let mpath = close_manifest_path(env.disk_dir, key)
+    if (try std.sys.Fs.lstat(mpath)).ok() is .None { return .None }
+    let .Some((manifest, manifest_digest, manifest_stat)) = close_read_manifest_with_digest(mpath) else {
+        saw_corrupt = true
+        return .None
+    }
+    // Unconditionally reject cross-domain, revoked/different ban-fence, or non-clean manifests
+    // before any digest check or manifest re-stamp (even when `same_base` is false).
+    if manifest.seal.domains != cur_seal.domains || manifest.seal.opened != cur_seal.opened ||
+        cur_seal.domains != wave.domains || !(cur_seal.opened.state is .Clean) {
+        saw_corrupt = true
+        return .None
+    }
+    if manifest.target_digest != target_digest || manifest.std_meta_seen != std_seen ||
+        manifest.request != inputs.request {
+        return .None
+    }
+    // Validate `total_units` and entry index before any capacity allocation on untrusted bytes.
+    let dispatch_unit_opt: Option<u64> = match manifest.entry {
+        .Main { entry_unit, .. } => {
+            if entry_unit >= manifest.total_units { saw_corrupt = true; return .None }
+            .None
+        }
+        .Tests { cases, dispatch_unit } => {
+            if cases.len() == 0 || dispatch_unit >= manifest.total_units { saw_corrupt = true; return .None }
+            .Some(dispatch_unit)
+        }
+        .Exports { .. } => .None
+    }
+    let dispatch_count: u64 = if dispatch_unit_opt is .Some(_) { 1u64 } else { 0u64 }
+    if manifest.units.len() > std.u64.MAX - dispatch_count ||
+        manifest.total_units != manifest.units.len() + dispatch_count ||
+        (dispatch_unit_opt is .Some(_)) != (manifest.dispatch_hash is .Some(_)) {
+        saw_corrupt = true
+        return .None
+    }
+    let header = DeltaSnapshotHeader {
+        seal: cur_seal,
+        std_trusted,
+        key: move key,
+        dispatch_unit: dispatch_unit_opt,
+        manifest_digest,
+        manifest_stat,
+    }
+    let res = close_try_delta_snapshot_body(mut owner, mut cache, mut wave, inputs, env, move header, mut manifest, mut saw_corrupt)
+    if res is .None && !saw_corrupt {
+        prior_units = std.mem.take(mut manifest.units)
+    }
+    move res
+}
+
+/// Whether a close of `link` could save a snapshot at all, before it walks: a cache directory, a
+/// non-group link, and a clean, root-verified parent seal on this wave's domains. A close does not
+/// change any of these, so one that fails here skips recording the reads only a snapshot keeps.
+priv fn close_snapshot_eligible(disk_dir: str, cache: Cache, wave: Wave, link: blood_core.Product) -> bool {
+    if disk_dir == "" || link.subject is .Group(_) { return false }
+    let .Some(cur_seal) = cache.parent else { return false }
+    cur_seal.domains == wave.domains && cur_seal.opened.state is .Clean && !cur_seal.unverified_roots
+}
+
+/// Prepares a sharded snapshot of `program` under `${disk_dir}/close-cache`, gated by a strict
+/// whitelist over the exact `WaveRecorder.reads` recorded by `conduct_close_full`. Performs no
+/// filesystem writes; `QuerySession.closed` commits the result only after `live_fence` succeeds.
+priv fn close_save_snapshot(disk_dir: str, index_kind: IndexKind, cache: Cache, wave: Wave, link: blood_core.Product, inputs: LinkInputs, recorder: WaveRecorder, program: ClosedBundle, nominal_key_digests: [blood_core.ContentDigest], force_rewrite: bool) -> Option<PendingCloseWrite> {
+    close_save_snapshot_with_workers(disk_dir, index_kind, cache, wave, link, inputs, recorder, program, nominal_key_digests, force_rewrite, std.u64.MAX)
+}
+
+priv fn close_save_snapshot_with_workers(disk_dir: str, index_kind: IndexKind, cache: Cache, wave: Wave, link: blood_core.Product, inputs: LinkInputs, recorder: WaveRecorder, program: ClosedBundle, nominal_key_digests: [blood_core.ContentDigest], force_rewrite: bool, max_workers: u64) -> Option<PendingCloseWrite> {
+    if nominal_key_digests.len() != program.units.len() { return .None }
+    if !close_snapshot_eligible(disk_dir, cache, wave, link) { return .None }
+    let .Some(cur_seal) = cache.parent else { return .None }
+    if recorder.gap is .Some(_) || recorder.invalid { return .None }
+    if !(program.rt_mode is .Program) || !(program.entry_abi is .Program) || !(program.const_trap is .None) { return .None }
+    if program.tracked.len() != 0 || !program.inst_head.eq(blood.zero_hash()) { return .None }
+    let target_key = close_target_key()
+    let raw_target_digest = match wave.parameters.get_view(target_key) {
+        .Some(b) => blood_core.input_digest(b.view_of())
+        .None => return .None
+    }
+    let target_digest = close_effective_target_digest(raw_target_digest, inputs.prop_runtime)
+    let std_key = pkg_meta_key("std")
+    let std_meta_seen: Option<blood_core.ContentDigest> = match wave.parameters.get_view(std_key) {
+        .Some(b) => .Some(blood_core.input_digest(b.view_of()))
+        .None => .None
+    }
+    let n_units = inputs.units.len()
+    let unit_reads = n_units * 2u64
+    let extra_reads = if recorder.reads.len() > unit_reads { recorder.reads.len() - unit_reads } else { 0u64 }
+    let bindings_map = Map.with_capacity<blood_core.DefId, blood_core.ContentDigest>(std.num.min<u64>(extra_reads, n_units))
+    let checked_map = Map.with_capacity<blood_core.Product, blood_core.ContentDigest>(n_units)
+    let calls_map = Map.with_capacity<blood_core.Product, blood_core.ContentDigest>(n_units)
+    let sig_map = Map.with_capacity<blood_core.DefId, blood_core.ContentDigest>(std.num.min<u64>(extra_reads / 2u64, n_units))
+    let fields_map = Map.with_capacity<blood_core.DefId, blood_core.ContentDigest>(std.num.min<u64>(extra_reads / 4u64, n_units / 4u64))
+    let bake_map = Map.with_capacity<blood_core.DefId, blood_core.ContentDigest>(std.num.min<u64>(extra_reads / 8u64, n_units / 8u64))
+    for read in recorder.reads {
+        match read.selector {
+            .Input(k) => {
+                if k == target_key {
+                    if read.seen != .Present(raw_target_digest) { return .None }
+                } else if k == std_key {
+                    let expected: blood_core.Presence = match std_meta_seen { .Some(d) => .Present(d), .None => .Absent }
+                    if read.seen != expected { return .None }
+                } else if k.kind is .Binding && k.subject is .Member(id) {
+                    let .Present(d) = read.seen else { return .None }
+                    if bindings_map.get_cloned(id) is .Some(prev) && prev != d { return .None }
+                    bindings_map.insert(id, d)
+                } else { return .None }
+            }
+            .Output(ok) => {
+                let .Present(d) = read.seen else { return .None }
+                match ok.provider.phase {
+                    .Instance => {
+                        if ok.facet is .CheckedUnit {
+                            if checked_map.get_cloned(ok.provider) is .Some(prev) && prev != d { return .None }
+                            checked_map.insert(ok.provider, d)
+                        } else if ok.facet is .Calls {
+                            if calls_map.get_cloned(ok.provider) is .Some(prev) && prev != d { return .None }
+                            calls_map.insert(ok.provider, d)
+                        } else { return .None }
+                    }
+                    .Contract => {
+                        let .Member(id) = ok.provider.subject else { return .None }
+                        if ok.facet is .Signature {
+                            if sig_map.get_cloned(id) is .Some(prev) && prev != d { return .None }
+                            sig_map.insert(id, d)
+                        } else if ok.facet is .Fields {
+                            if fields_map.get_cloned(id) is .Some(prev) && prev != d { return .None }
+                            fields_map.insert(id, d)
+                        } else { return .None }
+                    }
+                    .Bake => {
+                        let .Member(id) = ok.provider.subject else { return .None }
+                        if ok.facet is .BakedValue {
+                            if bake_map.get_cloned(id) is .Some(prev) && prev != d { return .None }
+                            bake_map.insert(id, d)
+                        } else { return .None }
+                    }
+                    _ => return .None
+                }
+            }
+        }
+    }
+    for fid in fields_map.keys_view() {
+        if !sig_map.contains(fid) { return .None }
+    }
+    if checked_map.len() != inputs.units.len() || calls_map.len() != inputs.units.len() { return .None }
+    let dispatch_idx: Option<u64> = match program.entry {
+        .Tests { dispatch_unit, .. } => .Some(dispatch_unit)
+        _ => .None
+    }
+    let expected_total = inputs.units.len() + (if dispatch_idx is .Some(_) { 1u64 } else { 0u64 })
+    if program.units.len() != expected_total { return .None }
+    let dispatch_hash: Option<blood.Hash> = .None
+    if dispatch_idx is .Some(di) {
+        if di >= program.units.len() { return .None }
+        if !program.units[di].content.eq(program.units[di].unit.id) { return .None }
+        dispatch_hash = .Some(program.units[di].content)
+    }
+    let unit_hashes = Set.with_capacity<blood.Hash>(program.units.len())
+    for fu in program.units { let _ = unit_hashes.insert(fu.content) }
+    let bucket_units: Vec<Vec<u64>> = [Vec.new<u64>() for _ in 0..CLOSE_BUCKETS]
+    let units_meta: Vec<CloseUnitMeta> = Vec.with_capacity(inputs.units.len())
+    let unit_indices: Vec<u64> = Vec.with_capacity(inputs.units.len())
+    let used_indices = Set.with_capacity<u64>(inputs.units.len())
+    let zero_digest = blood_core.ContentDigest.zero()
+    for row in inputs.units {
+        let p = row.key.instance()
+        let checked_digest = checked_map.get_cloned(p) ?? return .None
+        let calls_digest = calls_map.get_cloned(p) ?? return .None
+        let binding_digest = bindings_map.get_cloned(row.key.id) ?? return .None
+        let uidx = program.unit_by_hash.get_cloned(row.memo) ?? return .None
+        if dispatch_idx == .Some(uidx) || uidx >= program.units.len() || !used_indices.insert(uidx) { return .None }
+        let fu = program.units[uidx]
+        if !fu.content.eq(fu.unit.id) { return .None }
+        let b = close_unit_bucket(row.key)
+        bucket_units[b].push(uidx)
+        unit_indices.push(uidx)
+        units_meta.push(CloseUnitMeta {
+            key: row.key, row_id: row.id, name: row.name.clone()
+            unit_index: uidx, bucket: b.to_u8()
+            id: fu.id, content: fu.content, content_digest: fu.content_digest
+            checked_digest, calls_digest, binding_digest
+            const_refs_digest: zero_digest, nominal_keys_digest: nominal_key_digests[uidx], non_unit_sig_refs_digest: zero_digest
+        })
+    }
+    if used_indices.len() != inputs.units.len() { return .None }
+    let digests = close_unit_digests_all(program.units.view_of(), unit_indices.view_of(), unit_hashes, max_workers)
+    for i in 0..units_meta.len() {
+        let d = digests[i]
+        units_meta[i].const_refs_digest = d.const_refs
+        units_meta[i].non_unit_sig_refs_digest = d.non_unit_sig_refs
+    }
+    let bindings: Vec<(blood_core.DefId, blood_core.ContentDigest)> = Vec.with_capacity(bindings_map.len())
+    for id in bindings_map.keys_view() {
+        if bindings_map.get_cloned(id) is .Some(d) { bindings.push((id, d)) }
+    }
+    let contracts: Vec<CloseContractMeta> = Vec.with_capacity(sig_map.len())
+    for id in sig_map.keys_view() {
+        if sig_map.get_cloned(id) is .Some(sd) {
+            contracts.push(CloseContractMeta { id, sig_digest: sd, fields_digest: fields_map.get_cloned(id) })
+        }
+    }
+    let bakes: Vec<(blood_core.DefId, blood_core.ContentDigest)> = Vec.with_capacity(bake_map.len())
+    for id in bake_map.keys_view() {
+        if bake_map.get_cloned(id) is .Some(d) { bakes.push((id, d)) }
+    }
+    // The tail and every bucket pack straight from the borrowed `program`: no wire clone of a unit,
+    // const, layout or signature row is ever live. A wide close frames the tail on one pool thread
+    // while the buckets encode on the rest (`close_encode_all`).
+    let key = close_cache_key(link, inputs.request, target_digest, std_meta_seen, cur_seal, index_kind)
+    let plans: Vec<CloseBucketPlan> = Vec.with_capacity(CLOSE_BUCKETS)
+    while bucket_units.len() != 0 {
+        let b = bucket_units.len() - 1
+        let idxs = (try bucket_units.pop()).ok() ?? break
+        if idxs.len() == 0 { continue }
+        plans.push(CloseBucketPlan { bucket: b, units: move idxs })
+    }
+    let workers = if max_workers > 1u64 && plans.len() >= CLOSE_PAR_BUCKETS_MIN && program.units.len() >= CLOSE_PAR_UNITS_MIN { std.num.min<u64>(max_workers, CLOSE_ENCODE_WORKERS_MAX) } else { 1u64 }
+    let (tail, encoded) = close_encode_all(program, dispatch_idx, plans.view_of(), workers)
+    let .Some((tail_framed, tail_digest)) = move tail else { return .None }
+    let bucket_refs: Vec<CloseBucketRef> = [CloseBucketRef { digest: blood_core.ContentDigest.zero(), count: 0u32 } for _ in 0..CLOSE_BUCKETS]
+    let buckets_out: Vec<(u64, Vec<u8>, blood_core.ContentDigest)> = Vec.with_capacity(encoded.len())
+    for item in move encoded {
+        let .Some((b, count, framed, digest)) = move item else { return .None }
+        bucket_refs[b] = CloseBucketRef { digest, count }
+        buckets_out.push((b, move framed, digest))
+    }
+    let manifest = CloseManifest {
+        version: CLOSE_CACHE_VERSION
+        seal: close_seal_ref(cur_seal)
+        target_digest, std_meta_seen
+        request: inputs.request.clone()
+        entry: program.entry.clone()
+        total_units: program.units.len()
+        dispatch_hash, tail_digest
+        buckets: move bucket_refs
+        units: move units_meta
+        bindings: move bindings
+        contracts: move contracts
+        bakes: move bakes
+    }
+    .Some(PendingCloseWrite {
+        disk_dir: disk_dir.clone()
+        index_kind
+        key: move key
+        cur_seal
+        force_rewrite
+        is_delta: false
+        buckets: move buckets_out
+        tail: .Some((move tail_framed, tail_digest))
+        manifest: move manifest
+    })
+}
+
+priv fn close_cleanup_paths(paths: Vec<str>) needs { std.sys.Fs } {
+    for p in paths { let _ = try std.sys.Fs.remove(p) }
+}
+
+/// Serializes `close-cache` writes under `$cdir/close-cache.lock`, verifies `cdir` is a real
+/// directory (not a symlink), rechecks `live_fence` and that `cur_seal` is still current on disk,
+/// writes content-addressed bucket/tail files first, swaps `m-$key.bin` last atomically, and only
+/// then removes obsolete bucket/tail files from the prior manifest.
+priv fn close_commit_pending_write(move pending: PendingCloseWrite, owner: blood.store_v2.Session, cache_pin: CacheStamp, guard: CloseLiveGuard) needs { std.sys.Fs } {
+    let PendingCloseWrite {
+        disk_dir, index_kind, key, cur_seal, force_rewrite, is_delta, buckets, tail, manifest,
+        prior,
+    } = move pending
+    if !(cur_seal.opened.state is .Clean) || !close_live_fence_holds(owner, cache_pin, guard) { return }
+    let cdir = "$disk_dir/close-cache"
+    match (try std.sys.Fs.lstat(cdir)).ok() {
+        .Some(st) => if !(st.kind is .Dir) { return }
+        .None => {
+            if (try std.sys.Fs.make_dir_all(cdir)).ok() is .None { return }
+            if !close_dir_is_dir(cdir) { return }
+        }
+    }
+    let lock = (try std.sys.Fs.open("$cdir/close-cache.lock", std.sys.OpenHow.ReadWriteCreateNoFollow)).ok() ?? return
+    defer std.sys.close_quiet(move lock)
+    let lock_st = (try std.sys.Fs.stat_fd(lock)).ok() ?? return
+    if !(lock_st.kind is .File) { return }
+    if (try std.sys.Fs.lock(lock, .Exclusive)).ok() is .None { return }
+    if !close_dir_is_dir(cdir) || !close_live_fence_holds(owner, cache_pin, guard) { return }
+    if (try read_index(disk_dir, index_kind)).ok() != .Some(cur_seal) { return }
+    let mpath = close_manifest_path(disk_dir, key)
+    let old_manifest = close_read_manifest_head(mpath, move prior)
+    if is_delta {
+        let .Some(prev) = old_manifest else { return }
+        if prev.seal == manifest.seal && prev.tail_digest == manifest.tail_digest && prev.buckets == manifest.buckets {
+            return
+        }
+        if tail is .Some((_, td)) {
+            if td != manifest.tail_digest { return }
+        } else if prev.tail_digest != manifest.tail_digest {
+            let tpath = close_tail_path(disk_dir, key, manifest.tail_digest)
+            if !close_file_matches_frame(tpath, CLOSE_TAIL_TAG, manifest.tail_digest) { return }
+        }
+        let rewritten = Vec.filled<bool>(CLOSE_BUCKETS, false)
+        for (b, _, _) in buckets { rewritten[b] = true }
+        for b in 0..CLOSE_BUCKETS {
+            if rewritten[b] || manifest.buckets[b].count == 0u32 { continue }
+            if prev.buckets[b] != manifest.buckets[b] {
+                let bpath = close_bucket_path(disk_dir, key, b, manifest.buckets[b].digest)
+                if !close_file_matches_frame(bpath, CLOSE_BUCKET_TAG, manifest.buckets[b].digest) { return }
+            }
+        }
+    }
+    let newly_written: Vec<str> = []
+    for item in move buckets {
+        let (b, framed, digest) = move item
+        let bpath = close_bucket_path(disk_dir, key, b, digest)
+        let prev_same = match old_manifest {
+            .Some(prev) => prev.buckets[b].count == manifest.buckets[b].count && prev.buckets[b].digest == digest
+            .None => false
+        }
+        let unchanged = !force_rewrite && prev_same && close_file_matches_frame(bpath, CLOSE_BUCKET_TAG, digest)
+        if !unchanged {
+            if (try std.sys.Fs.write_atomic(bpath, framed.view_of())).ok() is .None {
+                close_cleanup_paths(newly_written)
+                return
+            }
+            if !prev_same { newly_written.push(move bpath) }
+        }
+    }
+    if move tail is .Some((tail_framed, tail_digest)) {
+        let tpath = close_tail_path(disk_dir, key, tail_digest)
+        let prev_same = match old_manifest {
+            .Some(prev) => prev.tail_digest == tail_digest
+            .None => false
+        }
+        let unchanged = !force_rewrite && prev_same && close_file_matches_frame(tpath, CLOSE_TAIL_TAG, tail_digest)
+        if !unchanged {
+            if (try std.sys.Fs.write_atomic(tpath, tail_framed.view_of())).ok() is .None {
+                close_cleanup_paths(newly_written)
+                return
+            }
+            if !prev_same { newly_written.push(move tpath) }
+        }
+    }
+    if !close_dir_is_dir(cdir) {
+        close_cleanup_paths(newly_written)
+        return
+    }
+    let new_tail_digest = manifest.tail_digest
+    let new_buckets = manifest.buckets.clone()
+    if !close_write_manifest_atomic(mpath, manifest) {
+        close_cleanup_paths(newly_written)
+        return
+    }
+    if old_manifest is .Some(prev) && close_dir_is_dir(cdir) {
+        for b in 0..CLOSE_BUCKETS {
+            if prev.buckets[b].count != 0u32 && (new_buckets[b].count == 0u32 || prev.buckets[b].digest != new_buckets[b].digest) {
+                let _ = try std.sys.Fs.remove(close_bucket_path(disk_dir, key, b, prev.buckets[b].digest))
+            }
+        }
+        if prev.tail_digest != new_tail_digest {
+            let _ = try std.sys.Fs.remove(close_tail_path(disk_dir, key, prev.tail_digest))
+        }
+    }
+}

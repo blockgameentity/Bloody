@@ -1,0 +1,1426 @@
+namespace bsqlite
+
+// Targeted regression tests for WAL/SHM crash-recovery and fault-handling fixes
+// in wal_write.blood and snapshot_guard.blood.
+
+priv fn dr_apply_faults(mut m: std.sim.SimFs, f: std.sim.SimFsFaults) {
+    let eio_at = if f.eio_at == 0 { 0u64 } else { m.ops + f.eio_at }
+    let read_eio_at = if f.read_eio_at == 0 { 0u64 } else { m.read_ops + f.read_eio_at }
+    let meta_eio_at = if f.meta_eio_at == 0 { 0u64 } else { m.meta_ops + f.meta_eio_at }
+    let short_write_at = if f.short_write_at == 0 { 0u64 } else { m.write_ops + f.short_write_at }
+    if f.eintr_mask != 0 || f.eintr_mask != m.faults.eintr_mask { m.eintr_ops = 0 }
+    m.faults = std.sim.SimFsFaults {
+        eio_at,
+        space: f.space,
+        eintr_mask: f.eintr_mask,
+        read_eio_at,
+        meta_eio_at,
+        short_write_at,
+        drop_dirty_on_sync_eio: f.drop_dirty_on_sync_eio,
+        ordered_volatile: f.ordered_volatile,
+        subsector_tear: f.subsector_tear,
+    }
+}
+
+priv layer DrDisk(): std.sim.Disk {
+    let fs: std.sync.Shared<std.sync.Mutex<std.sim.SimFs>> =
+        std.sync.Shared.new_mutex<std.sim.SimFs>(std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }))
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = .Err(std.sys.io(.Invalid, ""))
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            got = try std.sim.sim_fs_run(mut m, op)
+        })
+        match got { .Ok(v) => v, .Err(e) => fail e }
+    }
+    fn crash(seed: u64) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            std.sim.sim_fs_crash(mut m, seed)
+        })
+    }
+    fn crash_from(mut t: std.Tape) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            std.sim.sim_fs_crash_from(mut m, mut t)
+        })
+    }
+    fn faults(f: std.sim.SimFsFaults) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            dr_apply_faults(mut m, f)
+        })
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            dr_apply_faults(mut m, f)
+        })
+    }
+}
+
+/// Deterministic worst-case crash: `StrictReplay` over an empty tape yields 0
+/// on every `pick(2)`, dropping every unsynced directory entry instead of
+/// letting a seed's hash parity auto-sync `"/"`.
+priv fn dr_crash_drop_all() needs { std.sim.Disk } {
+    let tape = std.Tape.replaying_strict([])
+    std.sim.Disk.crash_from(mut tape)
+}
+
+priv fn dr_clear() -> std.sim.SimFsFaults {
+    std.sim.SimFsFaults { eio_at: 0, space: 0 }
+}
+
+priv fn dr_int(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rs = db.query(sql)?
+    if rs.rows.len() > 0 && rs.rows[0].vals.len() > 0 {
+        if rs.rows[0].vals[0] is .Int(n) { return n }
+    }
+    fail Error.Corrupt
+}
+
+priv fn dr_count(mut db: Database, sql: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let rs = db.query(sql)?
+    rs.rows.len()
+}
+
+priv fn dr_make_unsynced_zero_wal(path: str) -> bool needs { std.sys.Fs, std.sim.Disk } fails { Error } {
+    let wal_path = "${path}-wal"
+    for eio_at in 1u64..12 {
+        let failed = false
+        let skipped = false
+        {
+            let db = Database.open_writer(path, "/")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE IF NOT EXISTS t(k INTEGER PRIMARY KEY, v INTEGER)")?
+            let _ = db.exec("PRAGMA journal_mode=WAL")?
+            if (try std.sys.Fs.stat(wal_path)) is .Ok(_) {
+                skipped = true
+            } else {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at, space: 0 })
+                failed = (try db.exec("INSERT INTO t VALUES(15, 469137)")) is .Err(_)
+                std.sim.Disk.faults(dr_clear())
+            }
+        }
+        if skipped { return false }
+        if !failed { return false }
+        let left_zero = match (try std.sys.Fs.stat(wal_path)) {
+            .Ok(st) => st.len == 0,
+            .Err(_) => false,
+        }
+        if left_zero { return true }
+    }
+    false
+}
+
+priv fn dr_check_dirsync_after_eio(run_checkpoint: bool, explicit_full: bool) -> bool needs { std.sys.Fs, std.sim.Disk } fails { Error } {
+    let hit = false
+    for eio_at in 1u64..12 {
+        let path = "/db_${eio_at}"
+        let wal_path = "${path}-wal"
+        let failed = false
+        let skipped = false
+        {
+            let db = Database.open_writer(path, "/")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER)")?
+            let _ = db.exec("PRAGMA journal_mode=WAL")?
+            if (try std.sys.Fs.stat(wal_path)) is .Ok(_) {
+                skipped = true
+            } else {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at, space: 0 })
+                failed = (try db.exec("INSERT INTO t VALUES(15, 469137)")) is .Err(_)
+                std.sim.Disk.faults(dr_clear())
+            }
+        }
+        if skipped || !failed { continue }
+        let left_zero = match (try std.sys.Fs.stat(wal_path)) {
+            .Ok(st) => st.len == 0,
+            .Err(_) => false,
+        }
+        if !left_zero { continue }
+        hit = true
+        {
+            let db2 = Database.open_writer(path, "/")?
+            defer Database.close(move db2)
+            if explicit_full {
+                let _ = db2.exec("PRAGMA synchronous=FULL")?
+            }
+            if run_checkpoint {
+                let _ = db2.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+            }
+            let _ = db2.exec("INSERT INTO t VALUES(7, 521479)")?
+            dr_crash_drop_all()
+        }
+        {
+            let db3 = Database.open_writer(path, "/")?
+            defer Database.close(move db3)
+            let cnt = dr_count(mut db3, "SELECT v FROM t WHERE k = 7")?
+            let val = dr_int(mut db3, "SELECT v FROM t WHERE k = 7")?
+            if cnt != 1 || val != 521479 { fail Error.Corrupt }
+        }
+    }
+    hit
+}
+
+priv fn dr_open_wal_pager_no_log() -> Pager needs { std.sys.Fs } fails { Error } {
+    lp_seed("/db", FIXTURE_BASIC)?
+    {
+        let p0 = lp_open("/db", "/", 8)?
+        defer Pager.close(move p0)
+        let cfg = Settings {}
+        change_mode(mut p0, .Wal, mut cfg)?
+    }
+    lp_open("/db", "/", 8)?
+}
+
+priv fn dr_fail_adopt_dirsync(mut p: Pager) -> bool needs { std.sys.Fs, std.sim.Disk } {
+    for eio_at in 1u64..6 {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at, space: 0 })
+        let r = try { adopt(mut p, .Append)?; true }
+        std.sim.Disk.faults(dr_clear())
+        if r is .Err(_) && p.files.wal is .Some { return true }
+    }
+    false
+}
+
+priv fn dr_fail_begin_gen_dirsync(mut p: Pager) -> bool needs { std.sys.Fs, std.sim.Disk } fails { Error } {
+    adopt(mut p, .Keep)?
+    if p.files.wal is .Some || !(ww_log(p)?.handoff is .Adopted) { return false }
+    for eio_at in 1u64..6 {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at, space: 0 })
+        let r = try { begin_generation(mut p)?; true }
+        std.sim.Disk.faults(dr_clear())
+        if r is .Err(_) && p.files.wal is .Some { return true }
+    }
+    false
+}
+
+test "dst regress 1: reopened unsynced 0-byte WAL syncs parent before acknowledging FULL commit" {
+    // Negative control: dr_crash_drop_all drops the unsynced 0-byte WAL when no reopen commits.
+    provide { DrDisk } {
+        provide { std.sys.SimFs } {
+            let made = dr_make_unsynced_zero_wal("/db")?
+            assert made
+            dr_crash_drop_all()
+            let gone = (try std.sys.Fs.stat("/db-wal")) is .Err(_)
+            assert gone
+        }
+    }
+    provide { DrDisk } {
+        provide { std.sys.SimFs } {
+            assert dr_check_dirsync_after_eio(false, false)?
+        }
+    }
+    provide { DrDisk } {
+        provide { std.sys.SimFs } {
+            assert dr_check_dirsync_after_eio(true, false)?
+        }
+    }
+    provide { DrDisk } {
+        provide { std.sys.SimFs } {
+            assert dr_check_dirsync_after_eio(false, true)?
+        }
+    }
+}
+
+test "dst regress 1b: retrying adopt after sync_parent EIO on same handle still drains parent" {
+    // Negative control: without retrying adopt, worst-case crash drops /db-wal.
+    provide { DrDisk } {
+        provide { std.sys.SimFs } {
+            let p = dr_open_wal_pager_no_log()?
+            defer Pager.close(move p)
+            assert p.files.wal is .None
+            assert dr_fail_adopt_dirsync(mut p)
+            let log = ww_log(p)?
+            assert log.handoff is .Inherited
+            dr_crash_drop_all()
+            assert (try std.sys.Fs.stat("/db-wal")) is .Err(_)
+        }
+    }
+    // Positive case: retrying adopt on the same handle drains the parent directory.
+    provide { DrDisk } {
+        provide { std.sys.SimFs } {
+            let p = dr_open_wal_pager_no_log()?
+            defer Pager.close(move p)
+            assert dr_fail_adopt_dirsync(mut p)
+            let st1 = std.sys.Fs.stat("/db-wal")?
+            assert st1.len == 0
+            adopt(mut p, .Append)?
+            let log = ww_log(p)?
+            assert log.handoff is .Adopted
+            dr_crash_drop_all()
+            let st2 = std.sys.Fs.stat("/db-wal")?
+            assert st2.len == 0
+        }
+    }
+}
+
+test "dst regress 1c: begin_generation resets handoff on sync_parent EIO and drains on retry" {
+    // Negative control: without retry, worst-case crash drops /db-wal.
+    provide { DrDisk } {
+        provide { std.sys.SimFs } {
+            let p = dr_open_wal_pager_no_log()?
+            defer Pager.close(move p)
+            let injected = dr_fail_begin_gen_dirsync(mut p)?
+            assert injected
+            let log = ww_log(p)?
+            assert log.handoff is .Inherited
+            dr_crash_drop_all()
+            assert (try std.sys.Fs.stat("/db-wal")) is .Err(_)
+        }
+    }
+    // Positive case: retrying begin_generation on the same handle drains the parent directory.
+    provide { DrDisk } {
+        provide { std.sys.SimFs } {
+            let p = dr_open_wal_pager_no_log()?
+            defer Pager.close(move p)
+            let injected = dr_fail_begin_gen_dirsync(mut p)?
+            assert injected
+            let log0 = ww_log(p)?
+            assert log0.handoff is .Inherited
+            begin_generation(mut p)?
+            let log1 = ww_log(p)?
+            assert log1.handoff is .Adopted
+            dr_crash_drop_all()
+            let st = std.sys.Fs.stat("/db-wal")?
+            assert st.len == WAL_HEADER_LEN
+        }
+    }
+}
+
+test "dst regress 2: guard_recover treats torn, zeroed, and multi-page zeroed WAL as empty" {
+    provide { DrDisk } {
+        provide { std.sys.SimFs } {
+            {
+                let db = Database.open_writer("/db", "/")?
+                defer Database.close(move db)
+                let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10); PRAGMA wal_checkpoint(TRUNCATE)")?
+            }
+
+            // 32-byte all-zero WAL header.
+            let _ = try std.sys.Fs.remove("/db-shm")
+            std.sys.Fs.write("/db-wal", Vec.filled<u8>(WAL_HEADER_LEN, 0u8))?
+            {
+                let d1 = Database.open_writer("/db", "/")?
+                defer Database.close(move d1)
+                let p1 = sample_published(mut d1.session.pager)?
+                assert p1 is .Some(v1) && v1.end == 0
+                let r1 = dr_int(mut d1, "SELECT v FROM t WHERE k = 1")?
+                assert r1 == 10
+                let _ = d1.exec("INSERT INTO t VALUES(2, 20); PRAGMA wal_checkpoint(TRUNCATE)")?
+            }
+
+            // 32-byte torn WAL header (trailing bytes 27..31 zeroed).
+            let _ = try std.sys.Fs.remove("/db-shm")
+            let torn = std.bytes.Bytes.from_vec(
+                wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 4096, 1, 2))
+            for k in 27u64..32 { torn.set(k, 0u8) }
+            std.sys.Fs.write("/db-wal", std.bytes.Bytes.into_vec(move torn))?
+            {
+                let d2 = Database.open_writer("/db", "/")?
+                defer Database.close(move d2)
+                let p2 = sample_published(mut d2.session.pager)?
+                assert p2 is .Some(v2) && v2.end == 0
+                let r2 = dr_int(mut d2, "SELECT v FROM t WHERE k = 2")?
+                assert r2 == 20
+            }
+
+            // Multi-page zero-extended WAL (32-byte header + 1 frame = 4,152 bytes).
+            let _ = try std.sys.Fs.remove("/db-shm")
+            std.sys.Fs.write("/db-wal", Vec.filled<u8>(WAL_HEADER_LEN + WAL_FRAME_HEADER_LEN + 4096, 0u8))?
+            {
+                let d3 = Database.open_writer("/db", "/")?
+                defer close_database_with(move d3, .Keep)
+                let p3 = sample_published(mut d3.session.pager)?
+                assert p3 is .Some(v3) && v3.end == 0
+                let _ = d3.exec("INSERT INTO t VALUES(3, 30)")?
+                let r3 = dr_int(mut d3, "SELECT v FROM t WHERE k = 3")?
+                assert r3 == 30
+            }
+
+            // Valid WAL with a stale idle /db-shm present preserves committed frames.
+            std.sys.Fs.write("/db-shm", Vec.filled<u8>(GUARD_SHM_REGION, 0u8))?
+            assert std.sys.Fs.exists("/db-shm")?
+            {
+                let d3b = Database.open_writer("/db", "/")?
+                defer Database.close(move d3b)
+                let p3b = sample_published(mut d3b.session.pager)?
+                assert p3b is .Some(v3b) && v3b.end >= 1
+                let r3b = dr_int(mut d3b, "SELECT v FROM t WHERE k = 3")?
+                assert r3b == 30
+            }
+
+            // Checksum-valid mismatched WAL page_size still fails closed with Corrupt.
+            let _ = try std.sys.Fs.remove("/db-shm")
+            std.sys.Fs.write("/db-wal", wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 8192, 1, 2))?
+            let bad_ps: Result<bool, Error> = try {
+                let d4p = Database.open_writer("/db", "/")?
+                defer Database.close(move d4p)
+                true
+            }
+            assert bad_ps is .Err(.Corrupt)
+
+            // Checksum-valid unsupported WAL version still fails closed.
+            let _ = try std.sys.Fs.remove("/db-shm")
+            std.sys.Fs.write("/db-wal", wal_header(WAL_MAGIC_NATIVE, WAL_VERSION + 1, 4096, 7, 9))?
+            let bad: Result<bool, Error> = try {
+                let d4 = Database.open_writer("/db", "/")?
+                defer Database.close(move d4)
+                true
+            }
+            assert bad is .Err(.Unsupported)
+        }
+    }
+}
+
+test "dst regress 3: short write on fd-backed -shm aReadMark restores unused mark and does not wedge writer" {
+    let saw_restored_unused = false
+    for sw in 1u64..14 {
+        provide { DrDisk } {
+            provide { std.sys.SimFs } {
+                let db = Database.open_writer("/db", "/")?
+                defer Database.close(move db)
+                // Create table before enabling WAL so mxFrame == 0 and aReadMark[1] == 0xffff_ffff.
+                let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT, pad TEXT); PRAGMA journal_mode=WAL")?
+                let pre_shm = std.sys.Fs.read("/db-shm")?
+                let pre_m1 = le32(pre_shm.view_of(), GUARD_SHM_MARKS + 4)?
+                assert pre_m1 == GUARD_MARK_UNUSED
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: sw })
+                let res = try db.exec("INSERT OR REPLACE INTO t VALUES(27, 788781, 'bbbbbbbb')")
+                std.sim.Disk.faults(dr_clear())
+                if res is .Ok(_) {
+                    let shm = std.sys.Fs.read("/db-shm")?
+                    if shm.len() >= GUARD_SHM_PREFIX {
+                        let end = le32(shm.view_of(), 16)?
+                        let m1 = le32(shm.view_of(), GUARD_SHM_MARKS + 4)?
+                        if end >= 1 && m1 == GUARD_MARK_UNUSED { saw_restored_unused = true }
+                        for i in 1u64..GUARD_SHM_READERS {
+                            let mark = le32(shm.view_of(), GUARD_SHM_MARKS + i * 4)?
+                            assert mark == GUARD_MARK_UNUSED || mark <= end
+                        }
+                    }
+                    let _ = db.exec("INSERT OR REPLACE INTO t VALUES(28, 99, 'ok')")?
+                    let _ = db.exec("BEGIN DEFERRED")?
+                    let v27 = dr_int(mut db, "SELECT v FROM t WHERE k = 27")?
+                    let v28 = dr_int(mut db, "SELECT v FROM t WHERE k = 28")?
+                    assert v27 == 788781 && v28 == 99
+                    let _ = db.exec("COMMIT")?
+                }
+            }
+        }
+    }
+    assert saw_restored_unused
+}
+
+test "dst regress 3c: guard_take_slot restores prev_mark when upgrading a kept slot fails short write" {
+    provide { DrDisk } {
+        provide { std.sys.SimFs } {
+            let db = Database.open_writer("/db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); PRAGMA journal_mode=WAL; INSERT INTO t VALUES(1, 10); INSERT INTO t VALUES(2, 20)")?
+            release_read_lock(mut db.session.pager)
+            let .Some(shm) = db.session.pager.files.shm else { fail Error.Io }
+            let fd = std.os.from_raw(shm.raw)
+            defer { let _ = std.os.into_raw(move fd) }
+            // Set aReadMark[1] = 1 and hold a shared lock on slot 1 while mxFrame >= 2.
+            let prev = 1u32
+            assert guard_try_lock(fd, .RangeExclusive { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+            guard_write_u32(fd, GUARD_SHM_MARKS + 4, prev)?
+            assert guard_try_lock(fd, .RangeShared { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+            defer { let _ = try std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: 1 }) }
+            let none = no_shm_maps()
+            defer drop_shm_maps(move none)
+            let before = std.bytes.Bytes.new()
+            let idx = guard_read_index(fd, none.view_linear(), mut before)?
+            assert idx.published.end >= 2
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: 1 })
+            let got = try guard_take_slot(fd, none.view_linear(), before.view_of(), idx.published.end, true, .Some(1u32), .None)
+            std.sim.Disk.faults(dr_clear())
+            assert got is .Err(.Io)
+            let after_shm = std.sys.Fs.read("/db-shm")?
+            let m1 = le32(after_shm.view_of(), GUARD_SHM_MARKS + 4)?
+            assert m1 == prev
+        }
+    }
+}
+
+priv const DR_IO_PASS: u8 = 0
+priv const DR_IO_PARTIAL: u8 = 1
+priv const DR_IO_ZERO: u8 = 2
+priv const DR_IO_OVER: u8 = 3
+priv const DR_IO_WRITE_EINTR: u8 = 4
+priv const DR_IO_READ_EINTR: u8 = 5
+
+@derive(Copy)
+priv struct DrIoState {
+    priv mode: u8 = 0,
+    priv remaining: u64 = 0,
+    priv write_calls: u64 = 0,
+    priv read_calls: u64 = 0,
+}
+
+priv shareable service DrIoCtrl {
+    fn set(mode: u8, remaining: u64);
+    fn write_calls() -> u64;
+    fn read_calls() -> u64;
+    fn step_write(len: u64) -> u64 fails { std.sys.IoError };
+    fn step_read() fails { std.sys.IoError };
+}
+
+priv layer DrIoCtrlMem(): DrIoCtrl {
+    let st: std.sync.Shared<std.sync.Mutex<DrIoState>> = std.sync.Shared.new_mutex<DrIoState>(DrIoState {})
+    fn set(mode: u8, remaining: u64) {
+        std.sync.Shared.with_mutex<DrIoState, ()>(st, |mut s: DrIoState| {
+            s = DrIoState { mode, remaining, write_calls: 0, read_calls: 0 }
+        })
+    }
+    fn write_calls() -> u64 {
+        std.sync.Shared.with_mutex<DrIoState, u64>(st, |mut s: DrIoState| -> u64 { s.write_calls })
+    }
+    fn read_calls() -> u64 {
+        std.sync.Shared.with_mutex<DrIoState, u64>(st, |mut s: DrIoState| -> u64 { s.read_calls })
+    }
+    fn step_write(len: u64) -> u64 fails { std.sys.IoError } {
+        let out: Result<u64, std.sys.IoError> = .Ok(len)
+        std.sync.Shared.with_mutex<DrIoState, ()>(st, |mut s: DrIoState| {
+            s.write_calls += 1
+            if s.mode == DR_IO_PARTIAL {
+                out = .Ok(if len > 0 { 1u64 } else { 0u64 })
+            } else if s.mode == DR_IO_ZERO {
+                out = .Ok(0u64)
+            } else if s.mode == DR_IO_OVER {
+                out = .Ok(len + 1)
+            } else if s.mode == DR_IO_WRITE_EINTR && s.remaining > 0 {
+                s.remaining -= 1
+                out = .Err(std.sys.io_of(std.os.EINTR, ""))
+            }
+        })
+        match out { .Ok(n) => n, .Err(e) => fail e }
+    }
+    fn step_read() fails { std.sys.IoError } {
+        let eintr = false
+        std.sync.Shared.with_mutex<DrIoState, ()>(st, |mut s: DrIoState| {
+            s.read_calls += 1
+            if s.mode == DR_IO_READ_EINTR && s.remaining > 0 {
+                s.remaining -= 1
+                eintr = true
+            }
+        })
+        if eintr { fail std.sys.io_of(std.os.EINTR, "") }
+    }
+}
+
+priv layer DrIoFs: std.sys.Fs needs { std.sys.Fs, DrIoCtrl } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        DrIoCtrl.step_read()?
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let want = DrIoCtrl.step_write(bytes.len)?
+        if want == 0 || want > bytes.len { return want }
+        let _ = std.sys.Fs.write_at(fd, at, bytes[0..want])?
+        want
+    }
+    ..
+}
+
+test "dst regress 3b: guard_write_exact and guard_append_fd cover partial, zero, overflow, and EINTR limit" {
+    provide { std.sys.MemFs, DrIoCtrlMem } {
+        std.sys.Fs.write("/f", Vec.filled<u8>(8, 0u8))?
+        let fd = std.sys.Fs.open("/f", .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        provide { DrIoFs } {
+            // Partial writes (.Ok(1)) chain until all 4 bytes are written.
+            DrIoCtrl.set(DR_IO_PARTIAL, 0)
+            let payload: [u8] = b"\x11\x22\x33\x44"
+            guard_write_exact(fd, 2, payload)?
+            assert DrIoCtrl.write_calls() == 4
+            let got = std.sys.Fs.read("/f")?
+            assert got[2] == 0x11 && got[3] == 0x22 && got[4] == 0x33 && got[5] == 0x44
+
+            // Zero-byte write fails Error.Io.
+            DrIoCtrl.set(DR_IO_ZERO, 0)
+            let z = try { guard_write_exact(fd, 0, payload)?; true }
+            assert z is .Err(.Io)
+
+            // Over-length write return fails Error.Io.
+            DrIoCtrl.set(DR_IO_OVER, 0)
+            let ov = try { guard_write_exact(fd, 0, payload)?; true }
+            assert ov is .Err(.Io)
+
+            // EINTR retry below limit succeeds.
+            DrIoCtrl.set(DR_IO_WRITE_EINTR, 3)
+            let payload2: [u8] = b"\xaa\xbb\xcc\xdd"
+            guard_write_exact(fd, 0, payload2)?
+            assert DrIoCtrl.write_calls() == 4
+            let got2 = std.sys.Fs.read("/f")?
+            assert got2[0] == 0xaa && got2[1] == 0xbb && got2[2] == 0xcc && got2[3] == 0xdd
+
+            // Consecutive EINTR exceeding GUARD_EINTR_LIMIT fails Error.Io on write.
+            DrIoCtrl.set(DR_IO_WRITE_EINTR, GUARD_EINTR_LIMIT + 1)
+            let we = try { guard_write_exact(fd, 0, payload)?; true }
+            assert we is .Err(.Io) && DrIoCtrl.write_calls() == GUARD_EINTR_LIMIT + 1
+
+            // Consecutive EINTR exceeding GUARD_EINTR_LIMIT fails Error.Io (not Busy) on read.
+            DrIoCtrl.set(DR_IO_READ_EINTR, GUARD_EINTR_LIMIT + 1)
+            let dst = std.bytes.Bytes.new()
+            let re = try { guard_append_fd(fd, 0, 4, mut dst)?; true }
+            assert re is .Err(.Io) && DrIoCtrl.read_calls() == GUARD_EINTR_LIMIT + 1
+
+            DrIoCtrl.set(DR_IO_PASS, 0)
+        }
+    }
+}
+
+test "dst regress 4: sample_published retries EINTR, propagates EIO, and returns None on torn header" {
+    provide { DrDisk } {
+        provide { std.sys.SimFs } {
+            let db = Database.open_writer("/db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(k INT); INSERT INTO t VALUES(1)")?
+            let none = no_shm_maps()
+            defer drop_shm_maps(move none)
+            let base = sample_published(mut db.session.pager)?
+            let .Some(pub0) = base else { fail Error.Corrupt }
+            assert pub0.end >= 1
+
+            // EINTR is retried transparently in guard_append_fd.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, eintr_mask: 0x3f })
+            let after_eintr = sample_published(mut db.session.pager)?
+            std.sim.Disk.faults(dr_clear())
+            assert after_eintr == .Some(pub0)
+
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, eintr_mask: 0x3f })
+            let mapped_eintr = sample_published_mapped(mut db.session.pager, none.view_linear())?
+            std.sim.Disk.faults(dr_clear())
+            assert mapped_eintr == .Some(pub0)
+
+            // Genuine read EIO propagates as Error.Io, never Error.Busy.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 })
+            let got_io: Result<Option<Published>, Error> = try sample_published(mut db.session.pager)
+            std.sim.Disk.faults(dr_clear())
+            assert got_io is .Err(.Io)
+
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 })
+            let mapped_io: Result<Option<Published>, Error> = try sample_published_mapped(mut db.session.pager, none.view_linear())
+            std.sim.Disk.faults(dr_clear())
+            assert mapped_io is .Err(.Io)
+
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 })
+            let val_io: Result<bool, Error> = try {
+                validate_shm_frontier(mut db.session.pager, pub0.end, pub0.salt1, pub0.salt2)?
+                true
+            }
+            std.sim.Disk.faults(dr_clear())
+            assert val_io is .Err(.Io)
+
+            // Torn header (copy 1 != copy 2) still returns .None and maps to Error.Busy.
+            let shm_bytes = std.sys.Fs.read("/db-shm")?
+            shm_bytes[0] = shm_bytes[0] ^ 1u8
+            {
+                let fd = std.sys.Fs.open("/db-shm", .ReadWrite)?
+                defer std.sys.close_quiet(move fd)
+                let _ = std.sys.Fs.write_at(fd, 0, shm_bytes.view_of()[0..1])?
+            }
+            let torn = sample_published(mut db.session.pager)?
+            let torn_mapped = sample_published_mapped(mut db.session.pager, none.view_linear())?
+            assert torn is .None && torn_mapped is .None
+            let val_busy: Result<bool, Error> = try {
+                validate_shm_frontier(mut db.session.pager, pub0.end, pub0.salt1, pub0.salt2)?
+                true
+            }
+            assert val_busy is .Err(.Busy)
+        }
+    }
+}
+
+test "dst regress 4b: refresh_writer_locked_in propagates EIO and returns Busy on torn header" {
+    provide { DrDisk } {
+        provide { std.sys.SimFs } {
+            let db = Database.open_writer("/db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(k INT); INSERT INTO t VALUES(1)")?
+            assert db.session.pager.lease.access is .SharedWriter
+            assert !(db.session.pager.phase is .Poisoned)
+            let none = no_shm_maps()
+            defer drop_shm_maps(move none)
+            acquire_wal_write_lock(mut db.session.pager)?
+            defer release_wal_write_lock(mut db.session.pager)
+            assert !refresh_writer_locked_in(mut db.session.pager, none.view_linear())?
+
+            // Genuine -shm read EIO propagates as Error.Io, never Error.Busy.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 })
+            let got_io: Result<bool, Error> = try refresh_writer_locked_in(mut db.session.pager, none.view_linear())
+            std.sim.Disk.faults(dr_clear())
+            assert got_io is .Err(.Io)
+            assert !(db.session.pager.phase is .Poisoned)
+
+            // Genuine torn header (copy 1 != copy 2) still returns Error.Busy.
+            let shm_bytes = std.sys.Fs.read("/db-shm")?
+            shm_bytes[0] = shm_bytes[0] ^ 1u8
+            {
+                let fd = std.sys.Fs.open("/db-shm", .ReadWrite)?
+                defer std.sys.close_quiet(move fd)
+                let _ = std.sys.Fs.write_at(fd, 0, shm_bytes.view_of()[0..1])?
+            }
+            let got_busy: Result<bool, Error> = try refresh_writer_locked_in(mut db.session.pager, none.view_linear())
+            assert got_busy is .Err(.Busy)
+        }
+    }
+}
+
+test "dst regress: trace_faults preserves optional SimFsFaults fields and rebases counters" {
+    let st = trace_state()
+    st.sim.ops = 10
+    st.sim.read_ops = 20
+    st.sim.meta_ops = 30
+    st.sim.write_ops = 40
+    st.sim.eintr_ops = 5
+    trace_faults(mut st, std.sim.SimFsFaults {
+        eio_at: 2,
+        space: 4096,
+        eintr_mask: 0x5,
+        read_eio_at: 3,
+        meta_eio_at: 4,
+        short_write_at: 5,
+        drop_dirty_on_sync_eio: true,
+        ordered_volatile: true,
+        subsector_tear: true,
+    })
+    assert st.sim.faults.eio_at == 12
+    assert st.sim.faults.space == 4096
+    assert st.sim.faults.eintr_mask == 0x5
+    assert st.sim.faults.read_eio_at == 23
+    assert st.sim.faults.meta_eio_at == 34
+    assert st.sim.faults.short_write_at == 45
+    assert st.sim.faults.drop_dirty_on_sync_eio
+    assert st.sim.faults.ordered_volatile
+    assert st.sim.faults.subsector_tear
+    assert st.sim.eintr_ops == 0
+
+    // Zero counters stay disabled instead of rebasing to current op counts.
+    trace_faults(mut st, std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    assert st.sim.faults.eio_at == 0
+    assert st.sim.faults.read_eio_at == 0
+    assert st.sim.faults.meta_eio_at == 0
+    assert st.sim.faults.short_write_at == 0
+    assert !st.sim.faults.drop_dirty_on_sync_eio
+    assert !st.sim.faults.ordered_volatile
+    assert !st.sim.faults.subsector_tear
+
+    // End-to-end TraceDisk propagates and rebases read_eio_at after prior reads.
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            std.sys.Fs.write("/tf.bin", b"hello")?
+            let first = std.sys.Fs.read("/tf.bin")?
+            assert first.len() == 5
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 })
+            let failed = try std.sys.Fs.read("/tf.bin")
+            assert failed is .Err
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let after = std.sys.Fs.read("/tf.bin")?
+            assert after.len() == 5
+        }
+    }
+}
+
+priv fn open_shared_wal_no_log() -> Database needs { std.sys.Fs } fails { Error } {
+    try { wr_seed_wal_without_sidecars("/db")? } catch { std.sys.IoError { .. } => fail .Io, e => fail e }
+    // Persist the removal of the seed -wal/-shm entries so a later crash cannot resurrect them.
+    sync_parent("/db")?
+    let db = Database.open_writer("/db", "/")?
+    errdefer Database.close(move db)
+    if !(db.session.pager.lease.access is .SharedWriter) || !(db.session.pager.lease.guard is .Live(_)) ||
+        !(db.session.pager.files.wal is .None) || !(ww_log(db.session.pager)?.handoff is .Inherited) {
+        fail .Corrupt
+    }
+    db
+}
+
+priv fn touch_empty_wal(path: str) needs { std.sys.Fs } fails { Error } {
+    let fd = try { std.sys.Fs.open(path, .CreateNew)? } catch { _ => fail .Io }
+    std.sys.close_quiet(move fd)
+}
+
+priv fn prepare_shared_gen(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if !p.tx_write_lock { acquire_wal_write_lock(mut p)? }
+    if !prepare_generation(mut p, ww_log(p)?, guard_deadline(p))? { fail .Busy }
+}
+
+@derive(Copy, Eq)
+priv enum DirSyncPoint { PreWrite, PostHeader }
+
+@derive(Copy, Eq)
+priv enum DirSyncRecovery { CrashImmediately, RetryThenCrash }
+
+@derive(Copy, Eq)
+priv enum AdoptPath { AutocommitRefresh, DirectAdopt, AppendLogInTx }
+
+priv fn run_adopted_begin_gen_dirsync(point: DirSyncPoint, recovery: DirSyncRecovery) -> bool fails { Error } {
+    let header: HeaderDrain = if point is .PostHeader { .Drain } else { .Defer }
+    let want_len = if point is .PostHeader { WAL_HEADER_LEN } else { 0 }
+    for eio_at in 1u64..10u64 {
+        let matched = false
+        provide { TraceDisk } {
+            provide { std.sys.SimFs } {
+                let db = open_shared_wal_no_log()?
+                defer Database.close(move db)
+                adopt(mut db.session.pager, .Keep)?
+                if db.session.pager.files.wal is .Some(_) { fail .Corrupt }
+                let log_pre = ww_log(db.session.pager)?
+                if !(log_pre.handoff is .Adopted) || !(log_pre.stable is .Unknown) { fail .Corrupt }
+                touch_empty_wal("/db-wal")?
+                prepare_shared_gen(mut db.session.pager)?
+                let t0 = trace_lines()?.len()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at, space: 0 })
+                let r = try write_generation(mut db.session.pager, header)
+                std.sim.Disk.faults(dr_clear())
+                let lines = trace_lines()?
+                let tail = lines.view_of()[t0..lines.len()]
+                if r is .Err(_) && db.session.pager.files.wal is .Some(_) && lp_first(tail, "EIO sync /") < tail.len() {
+                    let st = try { std.sys.Fs.stat("/db-wal")? } catch { _ => fail .Io }
+                    if st.len != want_len { fail .Corrupt }
+                    let log0 = ww_log(db.session.pager)?
+                    if !(log0.handoff is .Inherited) || !(log0.stable is .Unknown) { fail .Corrupt }
+                    match recovery {
+                        .RetryThenCrash => {
+                            begin_generation(mut db.session.pager)?
+                            let log1 = ww_log(db.session.pager)?
+                            if !(log1.handoff is .Adopted) { fail .Corrupt }
+                            dr_crash_drop_all()
+                            let st2 = try { std.sys.Fs.stat("/db-wal")? } catch { _ => fail .Io }
+                            if st2.len != WAL_HEADER_LEN { fail .Corrupt }
+                        },
+                        .CrashImmediately => {
+                            dr_crash_drop_all()
+                            if !((try std.sys.Fs.stat("/db-wal")) is .Err(_)) { fail .Corrupt }
+                        },
+                    }
+                    matched = true
+                }
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+test "dst regress 5: peer-adopted -wal drains before write and reverts handoff on sync_parent EIO" {
+    if !shared_wal_supported() { return }
+    // 1. adopt(.Append) tolerates a peer-created -wal (no spurious Busy) and syncs -wal before parent.
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            let db = open_shared_wal_no_log()?
+            defer Database.close(move db)
+            touch_empty_wal("/db-wal")?
+            assert (try check_lease_names(db.session.pager)) is .Err(.Busy)
+            let t0 = trace_lines()?.len()
+            adopt(mut db.session.pager, .Append)?
+            assert db.session.pager.files.wal is .Some(_)
+            let log = ww_log(db.session.pager)?
+            assert log.handoff is .Adopted && log.stable is .Empty
+            let lines = trace_lines()?
+            let tail = lines.view_of()[t0..lines.len()]
+            let sw = lp_first(tail, "sync /db-wal")
+            let sp = lp_first(tail, "sync /")
+            assert sw < sp && sp < tail.len()
+            dr_crash_drop_all()
+            let st1 = std.sys.Fs.stat("/db-wal")?
+            assert st1.len == 0
+        }
+    }
+    // 2. adopt(.Keep) re-attempts adopt_live_wal_sidecar and drains -wal before parent;
+    //    adopt(.Retire) still rejects an unowned peer-created -wal with Busy.
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            let db = open_shared_wal_no_log()?
+            defer Database.close(move db)
+            touch_empty_wal("/db-wal")?
+            let t0 = trace_lines()?.len()
+            assert (try adopt(mut db.session.pager, .Keep)) is .Ok(_)
+            assert db.session.pager.files.wal is .Some(_)
+            let log = ww_log(db.session.pager)?
+            assert log.handoff is .Adopted && log.stable is .Empty
+            let lines = trace_lines()?
+            let tail = lines.view_of()[t0..lines.len()]
+            let sw = lp_first(tail, "sync /db-wal")
+            let sp = lp_first(tail, "sync /")
+            assert sw < sp && sp < tail.len()
+        }
+    }
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            let db = open_shared_wal_no_log()?
+            defer Database.close(move db)
+            touch_empty_wal("/db-wal")?
+            assert (try adopt(mut db.session.pager, .Retire)) is .Err(.Busy)
+            // check_lease_names_allow_new_wal tolerates a peer -wal, still rejects a spurious
+            // -journal (Busy), and rejects missing main / poisoned pager (Io) while files.wal is .None.
+            check_lease_names_allow_new_wal(db.session.pager)?
+            let jfd = std.sys.Fs.open("/db-journal", .CreateNew)?
+            std.sys.close_quiet(move jfd)
+            assert (try check_lease_names_allow_new_wal(db.session.pager)) is .Err(.Busy)
+            std.sys.Fs.remove("/db-journal")?
+            assert can_adopt_live_wal(db.session.pager)
+            let saved_main = db.session.pager.files.main
+            db.session.pager.files.main = .None
+            let no_main = try check_lease_names_allow_new_wal(db.session.pager)
+            db.session.pager.files.main = saved_main
+            assert no_main is .Err(.Io)
+            let saved_phase = db.session.pager.phase
+            db.session.pager.phase = .Poisoned
+            let poisoned = try check_lease_names_allow_new_wal(db.session.pager)
+            db.session.pager.phase = saved_phase
+            assert poisoned is .Err(.Io)
+            let cfg = Settings {}
+            assert (try change_mode_until(mut db.session.pager, .Wal, mut cfg, guard_deadline(db.session.pager))) is .Ok(_)
+        }
+    }
+    // 3. write_generation with HeaderDrain.Defer drains a peer-adopted 0-byte -wal
+    //    before writing the 32-byte header even when log was already .Adopted/.Unknown.
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            let db = open_shared_wal_no_log()?
+            defer Database.close(move db)
+            adopt(mut db.session.pager, .Keep)?
+            touch_empty_wal("/db-wal")?
+            prepare_shared_gen(mut db.session.pager)?
+            let t0 = trace_lines()?.len()
+            let bgr = try write_generation(mut db.session.pager, .Defer)
+            assert bgr is .Ok(_)
+            let lines = trace_lines()?
+            let tail = lines.view_of()[t0..lines.len()]
+            let sw = lp_first(tail, "sync /db-wal")
+            let wr = lp_first(tail, "write /db-wal 0 32")
+            assert sw < wr && wr < tail.len()
+        }
+    }
+    // 4. sync_parent EIO after peer-adopting -wal reverts handoff/stable so retry drains parent,
+    //    for both PreWrite (HeaderDrain.Defer) and PostHeader (HeaderDrain.Drain).
+    assert run_adopted_begin_gen_dirsync(.PreWrite, .CrashImmediately)?
+    assert run_adopted_begin_gen_dirsync(.PreWrite, .RetryThenCrash)?
+    assert run_adopted_begin_gen_dirsync(.PostHeader, .CrashImmediately)?
+    assert run_adopted_begin_gen_dirsync(.PostHeader, .RetryThenCrash)?
+    // 5. After PRAGMA wal_checkpoint(PASSIVE) leaves files.wal=.None with .Adopted/.Unknown,
+    //    a peer-created unsynced 0-byte -wal adopted via refresh_writer_locked_in, direct
+    //    adopt_live_wal_sidecar, or append_log (inside BEGIN IMMEDIATE) still drains -wal and
+    //    parent dir before writing the WAL header so a FULL commit survives worst-case crash.
+    let adopt_paths: [AdoptPath; 3] = [.AutocommitRefresh, .DirectAdopt, .AppendLogInTx]
+    for path_kind in adopt_paths {
+        provide { TraceDisk } {
+            provide { std.sys.SimFs } {
+                let want: i64 = match path_kind {
+                    .AutocommitRefresh => 7i64,
+                    .DirectAdopt => 11i64,
+                    .AppendLogInTx => 9i64,
+                }
+                {
+                    let db = open_shared_wal_no_log()?
+                    defer Database.close(move db)
+                    let _ = db.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+                    let _ = db.exec("PRAGMA synchronous=FULL")?
+                    if path_kind is .AppendLogInTx {
+                        let _ = db.exec("BEGIN IMMEDIATE")?
+                    }
+                    assert db.session.pager.files.wal is .None
+                    let log0 = ww_log(db.session.pager)?
+                    assert log0.handoff is .Adopted && log0.stable is .Unknown
+                    touch_empty_wal("/db-wal")?
+                    if path_kind is .DirectAdopt {
+                        adopt_live_wal_sidecar(mut db.session.pager)?
+                        assert db.session.pager.files.wal is .Some(_)
+                        let log1 = ww_log(db.session.pager)?
+                        assert log1.handoff is .Inherited && log1.stable is .Unknown
+                    }
+                    let t0 = trace_lines()?.len()
+                    if path_kind is .AppendLogInTx {
+                        let _ = db.exec("INSERT INTO t VALUES($want); COMMIT")?
+                    } else {
+                        let _ = db.exec("INSERT INTO t VALUES($want)")?
+                    }
+                    let lines = trace_lines()?
+                    let tail = lines.view_of()[t0..lines.len()]
+                    let sw = lp_first(tail, "sync /db-wal")
+                    let sp = lp_first(tail, "sync /")
+                    let wr = lp_first(tail, "write /db-wal 0 32")
+                    assert sw < sp && sp < wr && wr < tail.len()
+                    dr_crash_drop_all()
+                }
+                let reopened = Database.open_writer("/db", "/")?
+                defer Database.close(move reopened)
+                assert dr_int(mut reopened, "SELECT count(*) FROM t WHERE x = $want")? == 1i64
+            }
+        }
+    }
+}
+
+test "dst regress 6: refresh_writer_locked_in rejects -wal hard-linked to main or -shm on changed token" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-hl-adopt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        for case_i in 0u64..2u64 {
+            let path = "$dir/hl_$case_i.db"
+            let wal_path = "$path-wal"
+            let shm_path = "$path-shm"
+            wr_seed_wal_without_sidecars(path)?
+            let w = Database.open_rw(path)?
+            defer Database.close(move w)
+            assert w.session.pager.files.wal is .None
+            // Advance the published -shm token with end == 0 so refresh enters adopt_live_wal_for_refresh.
+            let peer = Database.open_rw(path)?
+            let pr = try { let _ = peer.exec("INSERT INTO t VALUES(2); PRAGMA wal_checkpoint(TRUNCATE);")? }
+            Database.close(move peer)
+            pr?
+            let _ = try std.sys.Fs.remove(wal_path)
+            let target = if case_i == 0 { path } else { shm_path }
+            let before = std.sys.Fs.read(target)?
+            acquire_wal_write_lock(mut w.session.pager)?
+            let cur = sample_published(mut w.session.pager)?
+            assert cur is .Some(pub_cur) && pub_cur.end == 0
+            assert w.session.pager.wal_token != cur
+            // Linking after the grant reaches refresh; a linked -shm would
+            // already be refused by the missing-WAL writer name proof.
+            std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(wal_path))?
+            let none = no_shm_maps()
+            defer drop_shm_maps(move none)
+            let r: Result<bool, Error> = try refresh_writer_locked_in(mut w.session.pager, none.view_linear())
+            assert r is .Err(.Io)
+            assert w.session.pager.files.wal is .None
+            assert w.session.pager.phase is .Poisoned
+            assert std.sys.Fs.read(target)? == before
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SwapWhen { OnStat, OnOpen, OnCreate, OnParentSync, OnStatMain }
+
+@derive(Copy, Eq)
+priv enum SwapMode { KeepSwapped, RestoreOnMainStat, LinkWalThenSwap }
+
+@derive(Copy, Eq)
+priv enum SwapAction { None, Swap, LinkWalAndSwap, Restore }
+
+@derive(Copy)
+priv enum SwapPhase {
+    Idle,
+    Armed(SwapWhen, SwapMode),
+    Swapped,
+    AwaitingRestore,
+    Restored,
+}
+
+@derive(Copy, Eq)
+priv enum RefreshKind { WriterLocked, Pager }
+
+@derive(Copy, Eq)
+priv enum SwapCase {
+    OnStatWithWal,
+    OnStatNoWalZeroEnd,
+    OnStatNoWalNonzeroEnd,
+    OnOpenWithWal,
+    OnOpenHardLinkedZeroEnd,
+    OnOpenHardLinkedNonzeroEnd,
+}
+
+@derive(Copy, Eq)
+priv enum CreateSwapPath { FullViaAdopt, NormalViaWriteGen }
+
+@derive(Copy, Eq)
+priv enum ParentSyncPath { AdoptAppend, AdoptKeep, WriteGenPreWrite, WriteGenPostHeader }
+
+@derive(Copy, Eq)
+priv enum WalLinkMode { Distinct, HardLinked }
+
+@derive(Copy)
+priv enum DirWatch { Off, Unsynced(std.sys.FileId), Synced }
+
+priv shareable service SwapCtrl {
+    fn arm(when: SwapWhen, mode: SwapMode);
+    fn step(when: SwapWhen) -> SwapAction;
+    fn fired() -> bool;
+    fn restored() -> bool;
+    fn watch_dir(id: std.sys.FileId);
+    fn watching_dir() -> bool;
+    fn note_dir_sync(id: std.sys.FileId);
+    fn watched_dir_synced() -> bool;
+}
+
+priv layer SwapCtrlMem(): SwapCtrl {
+    let st: std.sync.Shared<std.sync.Mutex<SwapPhase>> =
+        std.sync.Shared.new_mutex(SwapPhase.Idle)
+    let dw: std.sync.Shared<std.sync.Mutex<DirWatch>> =
+        std.sync.Shared.new_mutex(DirWatch.Off)
+    fn arm(when: SwapWhen, mode: SwapMode) {
+        std.sync.Shared.with_mutex<SwapPhase, ()>(st) { mut phase =>
+            phase = .Armed(when, mode)
+        }
+    }
+    fn step(when: SwapWhen) -> SwapAction {
+        let act: SwapAction = .None
+        std.sync.Shared.with_mutex<SwapPhase, ()>(st) { mut phase =>
+            match phase {
+                .Armed(target, mode) if target == when => {
+                    phase = if mode is .RestoreOnMainStat { .AwaitingRestore } else { .Swapped }
+                    act = if mode is .LinkWalThenSwap { .LinkWalAndSwap } else { .Swap }
+                },
+                .AwaitingRestore if when is .OnStatMain => {
+                    phase = .Restored
+                    act = .Restore
+                },
+                _ => (),
+            }
+        }
+        act
+    }
+    fn fired() -> bool {
+        std.sync.Shared.with_mutex<SwapPhase, bool>(st) { mut phase =>
+            phase is .Swapped | .AwaitingRestore | .Restored
+        }
+    }
+    fn restored() -> bool {
+        std.sync.Shared.with_mutex<SwapPhase, bool>(st) { mut phase => phase is .Restored }
+    }
+    fn watch_dir(id: std.sys.FileId) {
+        std.sync.Shared.with_mutex<DirWatch, ()>(dw) { mut w => w = .Unsynced(id) }
+    }
+    fn watching_dir() -> bool {
+        std.sync.Shared.with_mutex<DirWatch, bool>(dw) { mut w => w is .Unsynced(_) }
+    }
+    fn note_dir_sync(id: std.sys.FileId) {
+        std.sync.Shared.with_mutex<DirWatch, ()>(dw) { mut w =>
+            if w is .Unsynced(want) && want == id { w = .Synced }
+        }
+    }
+    fn watched_dir_synced() -> bool {
+        std.sync.Shared.with_mutex<DirWatch, bool>(dw) { mut w => w is .Synced }
+    }
+}
+
+priv layer SwapDisk: std.sim.Disk needs { std.sim.Disk, SwapCtrl } {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let hit: Option<SwapWhen> = match op {
+            .Stat { path } => if path == "/a/db-wal" {
+                .Some(.OnStat)
+            } else if path == "/a/db" {
+                .Some(.OnStatMain)
+            } else {
+                .None
+            },
+            .Open { path, how } => if path == "/a/db-wal" {
+                .Some(if how is .CreateNew { .OnCreate } else { .OnOpen })
+            } else if path == "/a" {
+                .Some(.OnParentSync)
+            } else {
+                .None
+            },
+            _ => .None,
+        }
+        let sync_fd: Option<i32> = match op {
+            .Sync { fd } | .SyncAs { fd, .. } => .Some(fd),
+            _ => .None,
+        }
+        let act: SwapAction = if hit is .Some(w) { SwapCtrl.step(w) } else { .None }
+        match act {
+            .None => (),
+            .Swap | .LinkWalAndSwap => {
+                if act is .LinkWalAndSwap {
+                    let _ = std.sim.Disk.run(.Link { from: "/a/db-wal", to: "/b/db-wal" })?
+                }
+                let _ = std.sim.Disk.run(.Rename { from: "/a", to: "/old" })?
+                let _ = std.sim.Disk.run(.Rename { from: "/b", to: "/a" })?
+            },
+            .Restore => {
+                let _ = std.sim.Disk.run(.Rename { from: "/a", to: "/b" })?
+                let _ = std.sim.Disk.run(.Rename { from: "/old", to: "/a" })?
+            },
+        }
+        let out = std.sim.Disk.run(op)?
+        if sync_fd is .Some(fd) && SwapCtrl.watching_dir() {
+            if (try std.sim.Disk.run(.StatFd { fd })) is .Ok(.Meta { stat }) {
+                if stat.kind is .Dir {
+                    if stat.file_id() is .Some(id) { SwapCtrl.note_dir_sync(id) }
+                }
+            }
+        }
+        out
+    }
+    fn crash(seed: u64) { std.sim.Disk.crash(seed) }
+    fn crash_from(mut t: std.Tape) { std.sim.Disk.crash_from(mut t) }
+    fn faults(f: std.sim.SimFsFaults) { std.sim.Disk.faults(f) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) { std.sim.Disk.faults_from(mut t, max_eio_op, max_space) }
+}
+
+priv fn run_refresh_case(mut w: Database, kind: RefreshKind) -> Result<bool, Error> needs { std.sys.Fs } {
+    let none = no_shm_maps()
+    defer drop_shm_maps(move none)
+    match kind {
+        .WriterLocked => try refresh_writer_locked_in(mut w.session.pager, none.view_linear()),
+        .Pager => try refresh_pager_in(mut w.session.pager, none.view_linear()),
+    }
+}
+
+test "dst regress 7: changed-token refresh refuses linked mutable WALs and rejects cross-database swaps without poisoning" {
+    if !shared_wal_supported() { return }
+    let kinds: [RefreshKind; 2] = [.WriterLocked, .Pager]
+    let cases: [SwapCase; 6] = [
+        .OnStatWithWal,
+        .OnStatNoWalZeroEnd,
+        .OnStatNoWalNonzeroEnd,
+        .OnOpenWithWal,
+        .OnOpenHardLinkedZeroEnd,
+        .OnOpenHardLinkedNonzeroEnd,
+    ]
+    for kind in kinds {
+        for sc in cases {
+            provide { DrDisk } {
+                provide { SwapCtrlMem } {
+                    provide { SwapDisk } {
+                        provide { std.sys.SimFs } {
+                            std.sys.Fs.create_dir("/a")?
+                            std.sys.Fs.create_dir("/b")?
+                            wr_seed_wal_without_sidecars("/a/db")?
+                            let other_wal_before: Vec<u8> = []
+                            let other_has_wal = sc is .OnStatWithWal | .OnOpenWithWal
+                            let is_hard_linked = sc is .OnOpenHardLinkedZeroEnd | .OnOpenHardLinkedNonzeroEnd
+                            let is_nonzero_end = sc is .OnStatNoWalNonzeroEnd | .OnOpenHardLinkedNonzeroEnd
+                            let is_on_open = sc is .OnOpenWithWal | .OnOpenHardLinkedZeroEnd | .OnOpenHardLinkedNonzeroEnd
+                            if other_has_wal {
+                                let other = Database.open_writer("/b/db", "/")?
+                                let other_res = try other.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(99)")
+                                close_database_with(move other, .Keep)
+                                other_res?
+                                other_wal_before = std.sys.Fs.read("/b/db-wal")?
+                                assert other_wal_before.len() > WAL_HEADER_LEN
+                            } else {
+                                wr_seed_wal_without_sidecars("/b/db")?
+                            }
+                            let w = if is_hard_linked && kind is .Pager {
+                                Database.open("/a/db")?
+                            } else {
+                                Database.open_writer("/a/db", "/")?
+                            }
+                            defer Database.close(move w)
+                            assert w.session.pager.files.wal is .None
+                            let peer = Database.open_writer("/a/db", "/")?
+                            let peer_sql = if is_nonzero_end {
+                                "INSERT INTO t VALUES(2)"
+                            } else {
+                                "INSERT INTO t VALUES(2); PRAGMA wal_checkpoint(TRUNCATE)"
+                            }
+                            let pr = try peer.exec(peer_sql)
+                            Database.close(move peer)
+                            pr?
+                            if is_on_open && !is_nonzero_end {
+                                if (try std.sys.Fs.stat("/a/db-wal")) is .Err(_) {
+                                    touch_empty_wal("/a/db-wal")?
+                                }
+                            } else if !is_nonzero_end {
+                                let _ = try std.sys.Fs.remove("/a/db-wal")
+                            }
+                            if is_hard_linked {
+                                std.sys.Fs.link_os(std.path.OsPath.from_str("/a/db-wal"), std.path.OsPath.from_str("/b/db-wal"))?
+                                assert std.sys.Fs.stat("/a/db-wal")?.file_id() == std.sys.Fs.stat("/b/db-wal")?.file_id()
+                                assert std.sys.Fs.stat("/a/db")?.file_id() != std.sys.Fs.stat("/b/db")?.file_id()
+                                other_wal_before = std.sys.Fs.read("/a/db-wal")?
+                            }
+                            if kind is .WriterLocked {
+                                acquire_wal_write_lock(mut w.session.pager)?
+                                let cur = sample_published(mut w.session.pager)?
+                                if is_nonzero_end {
+                                    assert cur is .Some(pub_cur) && pub_cur.end > 0
+                                } else {
+                                    assert cur is .Some(pub_cur) && pub_cur.end == 0
+                                }
+                                assert w.session.pager.wal_token != cur
+                            }
+                            let linked_writer = is_hard_linked && kind is .WriterLocked
+                            if !linked_writer {
+                                let when: SwapWhen = if is_on_open { .OnOpen } else { .OnStat }
+                                SwapCtrl.arm(when, .KeepSwapped)
+                            }
+                            let r = run_refresh_case(mut w, kind)
+                            assert w.session.pager.files.wal is .None
+                            if linked_writer {
+                                // A pre-existing alias is refused before opening the WAL.
+                                assert r is .Err(.Io) && w.session.pager.phase is .Poisoned
+                                assert std.sys.Fs.read("/a/db-wal")? == other_wal_before
+                                assert std.sys.Fs.read("/b/db-wal")? == other_wal_before
+                            } else {
+                                assert SwapCtrl.fired()
+                                assert r is .Err(.Busy)
+                                assert !(w.session.pager.phase is .Poisoned)
+                                if other_has_wal || is_hard_linked {
+                                    assert std.sys.Fs.read("/a/db-wal")? == other_wal_before
+                                } else {
+                                    assert (try std.sys.Fs.stat("/a/db-wal")) is .Err(_)
+                                }
+                                if !other_has_wal {
+                                    // Restoring the names lets the original lease retry, including a reader of a linked WAL.
+                                    std.sys.Fs.rename("/a", "/b")?
+                                    std.sys.Fs.rename("/old", "/a")?
+                                    let retry = run_refresh_case(mut w, kind)
+                                    assert retry is .Ok(true)
+                                    assert !(w.session.pager.phase is .Poisoned)
+                                    if is_nonzero_end || is_hard_linked {
+                                        assert w.session.pager.files.wal is .Some(_)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_parent_sync_path(mut w: Database, path: ParentSyncPath) -> Result<(), Error> needs { std.sys.Fs } {
+    match path {
+        .AdoptAppend => try adopt(mut w.session.pager, .Append),
+        .AdoptKeep => try adopt(mut w.session.pager, .Keep),
+        .WriteGenPreWrite => match (try write_generation(mut w.session.pager, .Defer)) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(e),
+        },
+        .WriteGenPostHeader => match (try write_generation(mut w.session.pager, .Drain)) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(e),
+        },
+    }
+}
+
+test "dst regress 8: exclusive WAL creation rejects directory swap and swap-and-restore without writing or installing -wal" {
+    if !shared_wal_supported() { return }
+    let paths: [CreateSwapPath; 2] = [.FullViaAdopt, .NormalViaWriteGen]
+    let modes: [SwapMode; 2] = [.KeepSwapped, .RestoreOnMainStat]
+    for cp in paths {
+        for mode in modes {
+            provide { DrDisk } {
+                provide { SwapCtrlMem } {
+                    provide { SwapDisk } {
+                        provide { std.sys.SimFs } {
+                            std.sys.Fs.create_dir("/a")?
+                            std.sys.Fs.create_dir("/b")?
+                            wr_seed_wal_without_sidecars("/a/db")?
+                            wr_seed_wal_without_sidecars("/b/db")?
+                            let w = Database.open_writer("/a/db", "/")?
+                            defer Database.close(move w)
+                            assert w.session.pager.files.wal is .None
+                            let sync_sql = match cp {
+                                .FullViaAdopt => "PRAGMA synchronous=FULL",
+                                .NormalViaWriteGen => "PRAGMA synchronous=NORMAL",
+                            }
+                            let _ = w.exec(sync_sql)?
+                            SwapCtrl.arm(.OnCreate, mode)
+                            let res = try w.exec("INSERT INTO t VALUES(42)")
+                            assert SwapCtrl.fired()
+                            assert res is .Err(.Busy)
+                            assert w.session.pager.files.wal is .None
+                            let other_db = match mode {
+                                .KeepSwapped | .LinkWalThenSwap => "/a/db",
+                                .RestoreOnMainStat => {
+                                    assert SwapCtrl.restored()
+                                    assert (try std.sys.Fs.stat("/a/db-wal")) is .Err(_)
+                                    "/b/db"
+                                },
+                            }
+                            // No header or frames may be written to the replacement directory's -wal.
+                            let other_st = std.sys.Fs.stat("$other_db-wal")?
+                            assert other_st.len == 0
+                            let check_other = Database.open_writer(other_db, "/")?
+                            defer Database.close(move check_other)
+                            assert dr_int(mut check_other, "SELECT count(*) FROM t")? == 0i64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "dst regress 9: parent-dir sync rejects directory swap (including hard-linked -wal) and drains on retry" {
+    if !shared_wal_supported() { return }
+    let paths: [ParentSyncPath; 4] = [.AdoptAppend, .AdoptKeep, .WriteGenPreWrite, .WriteGenPostHeader]
+    let links: [WalLinkMode; 2] = [.Distinct, .HardLinked]
+    let recoveries: [DirSyncRecovery; 2] = [.CrashImmediately, .RetryThenCrash]
+    for path in paths {
+        for link_mode in links {
+            for recovery in recoveries {
+                provide { DrDisk } {
+                    provide { SwapCtrlMem } {
+                        provide { SwapDisk } {
+                            provide { std.sys.SimFs } {
+                                std.sys.Fs.create_dir("/a")?
+                                std.sys.Fs.create_dir("/b")?
+                                sync_parent("/a")?
+                                wr_seed_wal_without_sidecars("/a/db")?
+                                sync_parent("/a/db")?
+                                wr_seed_wal_without_sidecars("/b/db")?
+                                sync_parent("/b/db")?
+                                let w = Database.open_writer("/a/db", "/")?
+                                defer Database.close(move w)
+                                assert w.session.pager.files.wal is .None
+                                if path is .WriteGenPreWrite | .WriteGenPostHeader {
+                                    adopt(mut w.session.pager, .Keep)?
+                                    assert w.session.pager.files.wal is .None
+                                    prepare_shared_gen(mut w.session.pager)?
+                                }
+                                let .Some(dir_a) = std.sys.Fs.stat("/a")?.file_id() else { fail Error.Io }
+                                let .Some(dir_b) = std.sys.Fs.stat("/b")?.file_id() else { fail Error.Io }
+                                assert dir_a != dir_b
+                                touch_empty_wal("/a/db-wal")?
+                                SwapCtrl.watch_dir(dir_a)
+                                // Pre-existing mutable aliases are rejected at admission. Add the alias
+                                // at the directory swap to keep testing the independent parent-drain proof.
+                                let mode: SwapMode = if link_mode is .HardLinked { .LinkWalThenSwap } else { .KeepSwapped }
+                                SwapCtrl.arm(.OnParentSync, mode)
+                                let res = run_parent_sync_path(mut w, path)
+                                assert SwapCtrl.fired()
+                                assert res is .Err(.Busy)
+                                assert !SwapCtrl.watched_dir_synced()
+                                assert w.session.pager.files.wal is .Some(_)
+                                let log0 = ww_log(w.session.pager)?
+                                assert log0.handoff is .Inherited && log0.stable is .Unknown
+                                if link_mode is .HardLinked {
+                                    assert std.sys.Fs.stat("/a/db-wal")?.file_id() == std.sys.Fs.stat("/old/db-wal")?.file_id()
+                                    assert std.sys.Fs.stat("/a/db")?.file_id() != std.sys.Fs.stat("/old/db")?.file_id()
+                                    // Retrying while still swapped (now descriptor-pinned) still rejects via -shm.
+                                    let again = run_parent_sync_path(mut w, path)
+                                    assert again is .Err(.Busy)
+                                    assert !SwapCtrl.watched_dir_synced()
+                                    let log_still = ww_log(w.session.pager)?
+                                    assert log_still.handoff is .Inherited && log_still.stable is .Unknown
+                                }
+                                std.sys.Fs.rename("/a", "/b")?
+                                std.sys.Fs.rename("/old", "/a")?
+                                if link_mode is .HardLinked { std.sys.Fs.remove("/b/db-wal")? }
+                                match recovery {
+                                    .CrashImmediately => {
+                                        dr_crash_drop_all()
+                                        // SimFs keys durable files by path, so syncing /b at /a lands /a/db-wal when
+                                        // hard-linked; dir_a's non-sync is asserted directly via watched_dir_synced above.
+                                        if link_mode is .Distinct {
+                                            assert (try std.sys.Fs.stat("/a/db-wal")) is .Err(_)
+                                        }
+                                    },
+                                    .RetryThenCrash => {
+                                        run_parent_sync_path(mut w, path)?
+                                        assert SwapCtrl.watched_dir_synced()
+                                        let log1 = ww_log(w.session.pager)?
+                                        assert log1.handoff is .Adopted
+                                        dr_crash_drop_all()
+                                        let st = std.sys.Fs.stat("/a/db-wal")?
+                                        if path is .WriteGenPostHeader {
+                                            assert st.len == WAL_HEADER_LEN
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

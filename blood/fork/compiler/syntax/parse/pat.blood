@@ -1,0 +1,211 @@
+namespace blood;
+
+priv const PAT_SLICE_MSG: str = "Blood has no slice patterns (`[a, ..rest]`): use an if check with len()/indexing"
+priv const PAT_RANGE_MSG: str = "Blood has no range patterns (`a..b`, `a..=b`): use an if guard: x if x >= a && x <= b"
+/// How to change a matched value, for both refusals of `mut`: in a pattern and before an expression.
+priv const MATCH_IN_PLACE: str = "`match` and `is` can't change what they look at: assign a new value, as in `c.state = .Some(n + 1)`, or take it out with `match move` and put one back in every arm"
+priv const PAT_MUT_BINDING_MSG: str = "pattern bindings cannot be marked `mut`: leave it out, or write `for x in mut xs` to change a loop's elements. $MATCH_IN_PLACE"
+
+/// Preserve source spans for implicit bindings as well as explicit subpatterns.
+priv fn pat_node(mut tree: Surface, span: TextSpan, move kind: SurfacePatKind) -> SurfacePatId {
+    let id: SurfacePatId = Ordinal.of(tree.pats.len()); tree.pats.push(SurfacePat { span, kind }); id
+}
+
+/// Consume one pattern with child arena ids; leave the guard or arrow for the caller.
+priv fn pat_one(mut c: ParseCursor, mut tree: Surface, braces: bool) -> SurfacePatId fails { Rejected } {
+    if at_kw(c, Keyword.Mut) { fail parse_gap_span(peek_span(c), Code.Syntax, PAT_MUT_BINDING_MSG) }
+    let tok_kind = peek_kind(c)
+    let tok_lo = peek_lo(c)
+    let kind: SurfacePatKind = if eat_kw(mut c, Keyword.Wild) { SurfacePatKind.Wildcard }
+    else if eat_punct(mut c, Punct.LParen) {
+        if eat_punct(mut c, Punct.RParen) { SurfacePatKind.Lit { spelling: "()" } } else {
+            let first = parse_pat(mut c, mut tree)?
+            if eat_punct(mut c, Punct.RParen) { tree.pats[first.index()].span = parsed_span(c, tok_lo); return first } else {
+                let items: Vec<SurfacePatId> = [first]
+                parse_sep(mut c, Punct.RParen, "pattern separator")?
+                while !eat_punct(mut c, Punct.RParen) {
+                    items.push(parse_pat(mut c, mut tree)?); parse_sep(mut c, Punct.RParen, "pattern separator")?
+                }
+                SurfacePatKind.Tuple { items }
+            }
+        }
+    } else if at_punct(c, Punct.LBracket) {
+        fail parse_gap_span(peek_span(c), Code.Syntax, PAT_SLICE_MSG)
+    } else if eat_punct(mut c, Punct.Minus) {
+        if !(peek_kind(c) is Tok.Number) { fail parse_gap(peek_lo(c), "expected number after -") }
+        let lo: str = "-${take_token(mut c).text}"
+        refuse_pat_range(c)?
+        SurfacePatKind.Lit { spelling: lo }
+    } else if c.quote_depth > 0 && at_punct(c, Punct.Dollar) { pat_quote(mut c, mut tree, braces)? }
+    else if tok_kind is Tok.Number || tok_kind is Tok.Char || tok_kind is Tok.Quoted || (tok_kind is Tok.Keyword { k: Keyword.True | Keyword.False }) {
+        let spelling: str = match tok_kind { Tok.Keyword { k } => Tokens.spelling(k), _ => c.tokens[c.pos].text.clone() }; skip_token(mut c)
+        if tok_kind is Tok.Number || tok_kind is Tok.Char { refuse_pat_range(c)? }
+        SurfacePatKind.Lit { spelling }
+    } else {
+        let implicit = eat_punct(mut c, Punct.Dot)
+        let start_pos = c.pos
+        let path = if !implicit && eat_kw(mut c, Keyword.SelfType) { pat_self_path(mut c)? } else { parse_pat_name_path(mut c, if implicit { WordPosition.Member } else { WordPosition.Name })? }
+        let dotted = c.pos > start_pos + 1u64
+        let full: str = if implicit { ".$path" } else { path }
+        let fields: Vec<SurfacePatField> = Vec.new()
+        if at_punct(c, Punct.LBrace) && (braces || pat_fields_follow(mut c)) {
+            let rest = pat_field_list(mut c, mut tree, mut fields)?
+            SurfacePatKind.Variant { path: full, fields, rest, braced: true }
+        } else if at_punct(c, Punct.LParen) && !peek_newline(c) {
+            pat_positional_list(mut c, mut tree, mut fields)?
+            SurfacePatKind.Variant { path: full, fields, rest: false, braced: false }
+        } else if implicit || dotted { SurfacePatKind.Variant { path: full, fields, rest: false, braced: false } }
+        else { SurfacePatKind.Name { path: full } }
+    }
+    pat_node(mut tree, parsed_span(c, tok_lo), move kind)
+}
+
+/// A `..` or `..=` right after a pattern's literal would open a range pattern, which Blood
+/// does not have: refuse it at the operator.
+priv fn refuse_pat_range(c: ParseCursor) fails { Rejected } {
+    if at_punct(c, Punct.Range) { fail parse_gap_span(peek_span(c), Code.Syntax, PAT_RANGE_MSG) }
+}
+
+/// A dotted pattern path continues only at a `.` immediately adjacent to the previous token, so
+/// whitespace or a line break before a leading-dot variant (`.None`, `.Equal`) leaves it to start
+/// its own arm, statement or expression instead of continuing the pattern.
+priv fn pat_path_tail(mut c: ParseCursor, move name: str) -> str fails { Rejected } {
+    while peek_lo(c) == c.last_hi && eat_punct(mut c, Punct.Dot) {
+        let part = parse_word_name(mut c, WordPosition.Member)?
+        name.push("."); name.push(part)
+    }
+    name
+}
+
+priv fn parse_pat_name_path(mut c: ParseCursor, first: WordPosition) -> str fails { Rejected } {
+    let name = parse_word_name(mut c, first)?
+    pat_path_tail(mut c, move name)?
+}
+
+/// The path a pattern headed by `Self` writes, the word already taken: `Self`, or `Self.Variant`.
+/// Resolve reads it as the type the enclosing impl is for.
+priv fn pat_self_path(mut c: ParseCursor) -> str fails { Rejected } {
+    let name = Tokens.spelling(Keyword.SelfType)
+    pat_path_tail(mut c, move name)?
+}
+
+/// `{ name: pat, short, .. }` after a pattern's path, into `fields`; whether it ends in `..`.
+priv fn pat_field_list(mut c: ParseCursor, mut tree: Surface, mut fields: Vec<SurfacePatField>) -> bool fails { Rejected } {
+    expect_punct(mut c, Punct.LBrace)?
+    let rest = false
+    while !eat_punct(mut c, Punct.RBrace) {
+        if eat_punct(mut c, Punct.Range) {
+            rest = true
+            eat_punct(mut c, Punct.Comma)
+            if !at_punct(c, Punct.RBrace) { fail parse_gap(peek_lo(c), "`..` ends a pattern's fields") }
+            continue
+        }
+        if at_kw(c, Keyword.Mut) && !(next_kind(c) is Tok.Punct { p: Punct.Colon }) {
+            fail parse_gap_span(peek_span(c), Code.Syntax, PAT_MUT_BINDING_MSG)
+        }
+        let at = peek_span(c); let name = parse_ident(mut c)?
+        let shorthand = !eat_punct(mut c, .Colon)
+        let pat: SurfacePatId = if shorthand { pat_node(mut tree, at, .Name { path: name.clone() }) }
+            else { parse_pat(mut c, mut tree)? }
+        fields.push(SurfacePatField { name, pat, shorthand }); parse_sep(mut c, .RBrace, "pattern separator")?
+    }
+    rest
+}
+
+/// `(p0, p1)` after a variant's path: its fields by position, named `"0"`, `"1"`, .. into `fields`.
+priv fn pat_positional_list(mut c: ParseCursor, mut tree: Surface, mut fields: Vec<SurfacePatField>) fails { Rejected } {
+    let open = peek_lo(c)
+    expect_punct(mut c, Punct.LParen)?
+    while !eat_punct(mut c, Punct.RParen) {
+        if at_punct(c, Punct.Range) { fail parse_gap(peek_lo(c), "a positional pattern names every field: write `_` for one you skip") }
+        let pat = parse_pat(mut c, mut tree)?
+        fields.push(SurfacePatField { name: "${fields.len()}", pat }); parse_sep(mut c, Punct.RParen, "pattern separator")?
+    }
+    if fields.len() == 0 { fail parse_gap(open, "a variant without fields is matched without parentheses") }
+}
+
+/// In a quote, `$p` splices a whole pattern; `$t` followed by an adjacent `.$v` or `.V` (with
+/// optional braced or same-line positional fields), or braced fields, names a variant of, or the
+/// struct that is, the spliced definition.
+priv fn pat_quote(mut c: ParseCursor, mut tree: Surface, braces: bool) -> SurfacePatKind fails { Rejected } {
+    expect_punct(mut c, Punct.Dollar)?
+    let owner = parse_quote_splice_value(mut c, mut tree)?
+    let variant: Option<SurfaceExprId> = if peek_lo(c) != c.last_hi || !eat_punct(mut c, Punct.Dot) { Option.None }
+        else if eat_punct(mut c, Punct.Dollar) { Option.Some(parse_quote_splice_value(mut c, mut tree)?) }
+        else {
+            let at = peek_span(c)
+            let name = parse_word_name(mut c, WordPosition.Member)?
+            Option.Some(emit_expr(mut tree, at, move SurfaceExprKind.Lit { spelling: "\"$name\"" }))
+        }
+    let fields: Vec<SurfacePatField> = Vec.new()
+    let rest = if at_punct(c, .LBrace) && (braces || pat_fields_follow(mut c)) {
+        pat_field_list(mut c, mut tree, mut fields)?
+    } else if variant is .None {
+        return .Splice { expr: owner }
+    } else if at_punct(c, .LParen) && !peek_newline(c) {
+        pat_positional_list(mut c, mut tree, mut fields)?
+        false
+    } else {
+        false
+    }
+    SurfacePatKind.QuoteVariant { owner, variant, fields, rest }
+}
+
+/// One pattern, or `A | B | ..` alternatives. Sub-patterns inside fields, tuples and
+/// slices are parsed with braces allowed, so `(A | B, x)` nests an Or.
+pub fn parse_pat(mut c: ParseCursor, mut tree: Surface) -> SurfacePatId fails { Rejected } {
+    parse_pat_mode(mut c, mut tree, true)?
+}
+
+/// `braces` is false where a `{` may open the body after the pattern (`if x is Open { .. }`);
+/// there a `{` after a variant name is its fields when `&&`, `||`, or a same-line `{` follows `}`.
+/// Before a newline-leading `{`, a field-shaped brace stays fields, and a shorthand brace stays
+/// fields only when its opening `{` sits on the same line as the variant name and is non-empty
+/// (so `if m is .A { u }\n{ step() }` reads `{ u }` as a field; write `{ u; }` for a statement
+/// body). An empty, newline-leading shorthand, or statement-shaped brace otherwise leaves the next
+/// brace to the enclosing construct. A following `|` keeps a field-shaped brace, or a shorthand
+/// brace when `|` does not start a newline-leading pipe closure. Inside a direct `if` condition, a
+/// field-shaped brace also reads as fields before `is` or when the condition prefers fields, and a
+/// shorthand brace reads as fields before `is` when the condition prefers fields.
+pub fn parse_pat_mode(mut c: ParseCursor, mut tree: Surface, braces: bool) -> SurfacePatId fails { Rejected } {
+    if c.depth >= MAX_PARSE_DEPTH { fail parse_gap(peek_lo(c), "pattern nesting exceeds maximum parser depth") }
+    c.depth = c.depth + 1
+    defer { c.depth = c.depth - 1 }
+    let lo = peek_lo(c)
+    let first = pat_one(mut c, mut tree, braces)?
+    if !at_punct(c, Punct.Pipe) { first } else {
+        let alts: Vec<SurfacePatId> = [first]
+        loop {
+            if eat_punct(mut c, Punct.Pipe) { alts.push(pat_one(mut c, mut tree, braces)?); continue } else { break }
+        }
+        pat_node(mut tree, parsed_span(c, lo), move SurfacePatKind.Or { alts })
+    }
+}
+
+/// The language rule for a brace after `is Variant`, read ahead over balanced braces.
+pub fn pat_fields_follow(mut c: ParseCursor) -> bool {
+    if c.angle_tail is .Some { return false }
+    let .Some(after_i) = skip_balanced_braces(c, c.pos) else { return false }
+    if after_i >= c.tokens.len() { return false }
+    let after = c.tokens[after_i].kind
+    if after is .Punct { p: .And | .Or } { return true }
+    if after is .Punct { p: .LBrace } {
+        if !c.tokens[after_i].newline { return true }
+        return match brace_field_shape(mut c, c.pos, false, false) {
+            .Fields => true,
+            .Shorthand => !peek_newline(c) && !empty_body(c),
+            .Other => false,
+        }
+    }
+    let pipe_follow = after is .Punct { p: .Pipe }
+    let direct_if = if_cond_direct_pat(c)
+    if !direct_if && !pipe_follow { return false }
+    let is_follow = direct_if && is_test_at(c, after_i)
+    let prefer = direct_if && c.if_cond_prefer_fields
+    match brace_field_shape(mut c, c.pos, false, false) {
+        .Fields => is_follow || pipe_follow || prefer,
+        .Shorthand => (prefer && is_follow)
+            || (pipe_follow && !expr_line_prefix_at(mut c, after_i)),
+        .Other => false,
+    }
+}

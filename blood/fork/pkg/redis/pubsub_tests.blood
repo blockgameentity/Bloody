@@ -1,0 +1,438 @@
+/// Regression tests for Pub/Sub commands through `Client.cmd*` and `Pipeline.cmd*`.
+namespace redis
+
+priv fn confirm_items(kind: str, ch: str, n: i64) -> Vec<Value> {
+    [.Bulk(std.bytes.of_str(kind)), .Bulk(std.bytes.of_str(ch)), .Int(n)]
+}
+
+priv fn confirm_val(p: Protocol, kind: str, ch: str, n: i64) -> Value {
+    if p is .Resp3 { .Push(confirm_items(kind, ch, n)) }
+    else { .Array(confirm_items(kind, ch, n)) }
+}
+
+priv fn send_confirm(fd: std.os.Fd, p: Protocol, kind: str, ch: str, n: i64)
+    needs { std.sys.Net } fails { Error }
+{
+    let b = std.bytes.Bytes.new()
+    encode_value(mut b, confirm_val(p, kind, ch, n), p)?
+    srv_send(fd, b.view_of())
+}
+
+priv fn open_pubsub_with(config: Config) -> (Client, std.os.Fd)
+    needs { std.test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError }
+{
+    let (cfd, sfd) = sim_pair()?
+    errdefer std.sys.Net.close_quiet(move sfd)
+    if config.protocol is .Resp3 { srv_send(sfd, "%1\r\n$2\r\nid\r\n:7\r\n") }
+    let c = Client.connect_with_fd(config, move cfd)?
+    errdefer c.close()
+    let want = if config.protocol is .Resp3 { "*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n" } else { "" }
+    assert srv_expect_wire(sfd, want)?
+    (c, sfd)
+}
+
+priv fn open_pubsub(p: Protocol) -> (Client, std.os.Fd)
+    needs { std.test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError }
+{
+    open_pubsub_with(Config { protocol: p, read_timeout_ms: 50 })?
+}
+
+test "Client.cmd* frames RESP3 and RESP2 pub/sub confirmations without hanging or shifting" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (c, sfd) = open_pubsub(.Resp3)?
+        defer std.sys.Net.close_quiet(move sfd)
+        defer c.close()
+        send_confirm(sfd, .Resp3, "psubscribe", "stale", 0)?
+        srv_send(sfd, "+PONG\r\n")
+        assert c.ping()? == "PONG"
+        for (verb, kind) in [
+            ("PSUBSCRIBE", "psubscribe"), ("subscribe", "subscribe"), ("SSubscribe", "ssubscribe"),
+            ("PUNSUBSCRIBE", "punsubscribe"), ("unsubscribe", "unsubscribe"),
+            ("sUnSuBsCrIbE", "sunsubscribe"),
+        ] {
+            srv_send(sfd, ">2\r\n$10\r\ninvalidate\r\n*1\r\n$1\r\nk\r\n")
+            send_confirm(sfd, .Resp3, kind, "x", 1)?
+            if kind == "sunsubscribe" { srv_send(sfd, "+PONG\r\n") }
+            let got = c.cmd_strs([verb.clone(), "x"])?
+            assert got == confirm_val(.Resp3, kind, "x", 1)
+        }
+        assert c.queued_pushes() == 7
+        assert c.pop_push() == .Some(confirm_items("psubscribe", "stale", 0))
+        for p in [Protocol.Resp3, Protocol.Resp2] {
+            let (mc, msfd) = open_pubsub(p)?
+            defer std.sys.Net.close_quiet(move msfd)
+            defer mc.close()
+            let pong = if p is .Resp3 { "+PONG\r\n" } else { "*2\r\n$4\r\npong\r\n$0\r\n\r\n" }
+            send_confirm(msfd, p, "subscribe", "c1", 1)?
+            send_confirm(msfd, p, "message", "m", 1)?
+            send_confirm(msfd, p, "subscribe", "c2", 2)?
+            let two: Vec<Value> = [
+                confirm_val(p, "subscribe", "c1", 1), confirm_val(p, "subscribe", "c2", 2),
+            ]
+            assert mc.cmd_strs(["SUBSCRIBE", "c1", "c2"])? == .Array(move two)
+            assert mc.pop_push() == .Some(confirm_items("message", "m", 1))
+            let _ = srv_read_all(msfd)?
+            send_confirm(msfd, p, "message", "m", 2)?
+            srv_send(msfd, "-ERR arity\r\n")
+            assert (try mc.cmd_strs(["SUBSCRIBE"])) is .Err(.Server)
+            assert srv_expect_wire(msfd, "*1\r\n$9\r\nSUBSCRIBE\r\n")?
+            assert mc.pop_push() == .Some(confirm_items("message", "m", 2))
+            send_confirm(msfd, p, "punsubscribe", "a*", 3)?
+            send_confirm(msfd, p, "punsubscribe", "b*", 2)?
+            srv_send(msfd, pong)
+            let probe = if p is .Resp3 { "$5\r\nafter\r\n" }
+                else { "*2\r\n$4\r\npong\r\n$5\r\nafter\r\n" }
+            srv_send(msfd, probe)
+            assert mc.cmd([.Bytes(std.bytes.of_str("punsubscribe"))])?.into_array()?.len() == 2
+            assert srv_expect_wire(msfd, "*1\r\n$12\r\npunsubscribe\r\n*1\r\n$4\r\nPING\r\n")?
+            let want_probe: Value = if p is .Resp3 { .Bulk(std.bytes.of_str("after")) }
+                else { .Array([.Bulk(std.bytes.of_str("pong")), .Bulk(std.bytes.of_str("after"))]) }
+            assert mc.cmd_strs(["PING", "after"])? == want_probe
+        }
+        srv_send(sfd, "|1\r\n+k\r\n+v\r\n")
+        send_confirm(sfd, .Resp3, "psubscribe", "a", 1)?
+        let kv: Vec<MapEntry> = [MapEntry { key: .SimpleString("k"), value: .SimpleString("v") }]
+        assert c.cmd_raw([.Str("PSUBSCRIBE"), .Str("a")])? ==
+            Value.attributed(move kv, confirm_val(.Resp3, "psubscribe", "a", 1))
+        srv_send(sfd, "|1\r\n+k\r\n+v\r\n-NOPERM no\r\n-NOPERM u\r\n+PONG\r\n")
+        let kv2: Vec<MapEntry> = [MapEntry { key: .SimpleString("k"), value: .SimpleString("v") }]
+        assert c.cmd_raw([.Str("SUBSCRIBE"), .Str("a")])? ==
+            Value.attributed(move kv2, .SimpleError(ServerError.parse("NOPERM no")))
+        assert c.cmd_raw([.Str("SUNSUBSCRIBE")])? == .SimpleError(ServerError.parse("NOPERM u"))
+        for bad in ["+QUEUED\r\n", ">1\r\n$9\r\nsubscribe\r\n",
+            ">3\r\n$9\r\nsubscribe\r\n$-1\r\n:0\r\n",
+            ">3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n$1\r\n1\r\n"] {
+            let (bc, bsfd) = open_pubsub(.Resp3)?
+            defer std.sys.Net.close_quiet(move bsfd)
+            defer bc.close()
+            srv_send(bsfd, bad)
+            assert (try bc.cmd_strs(["SUBSCRIBE", "a"])) is .Err(.TypeMismatch)
+            assert bc.is_closed()
+        }
+        let (sc, ssfd) = open_pubsub(.Resp3)?
+        defer std.sys.Net.close_quiet(move ssfd)
+        defer sc.close()
+        send_confirm(ssfd, .Resp3, "sunsubscribe", "s1", 0)?
+        srv_send(ssfd, "-NOPERM no\r\n+PONG\r\n")
+        assert (try sc.cmd_strs(["SUNSUBSCRIBE"])) is .Err(.Server)
+        assert sc.is_closed()
+        send_confirm(sfd, .Resp3, "subscribe", "a", 1)?
+        srv_send(sfd, "-ERR mid\r\n")
+        assert c.cmd_raw([.Str("SUBSCRIBE"), .Str("a"), .Str("b")])? is .SimpleError
+        assert c.is_closed()
+    }
+}
+
+test "Pipeline rejects pub/sub subscription commands before sending bytes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (c, sfd) = open_pubsub(.Resp3)?
+        defer std.sys.Net.close_quiet(move sfd)
+        defer c.close()
+        let tape = RespTape.new()
+        let seed = Pipeline.new()
+        seed.ping()
+        srv_send(sfd, "+PONG\r\n")
+        let _ = c.exec_pipeline_tape(move seed, mut tape)?
+        let (tn, td) = (tape.len(), tape.data_len())
+        let _ = srv_read_all(sfd)?
+        let empty: [str] = []
+        let p1 = Pipeline.new()
+        p1.ping()
+        let wb = p1.wire_bytes()
+        p1.cmd_strs(["psubscribe", "a:*"])
+        p1.cmd_strs(empty)
+        assert p1.len() == 1
+        assert p1.wire_bytes() == wb
+        assert (try c.exec_pipeline_tape(move p1, mut tape)) is .Err(.Unsupported)
+        assert tape.len() == tn
+        assert tape.data_len() == td
+        let p2 = Pipeline.new()
+        p2.cmd_strs(empty)
+        p2.cmd([.Str("SUBSCRIBE"), .Str("a")])
+        assert p2.len() == 0
+        assert p2.wire_bytes() == 0
+        assert (try c.exec_pipeline(move p2)) is .Err(.Config)
+        let p3 = Pipeline.new()
+        p3.cmd([.Str("UNSUBSCRIBE")])
+        assert p3.len() == 0
+        assert p3.wire_bytes() == 0
+        assert !p3.is_empty()
+        assert (try c.exec_pipeline_ok(move p3)) is .Err(.Unsupported)
+        assert srv_read_all(sfd)?.len() == 0
+        assert !c.is_closed()
+    }
+}
+
+test "named SUNSUBSCRIBE uses PING barrier and parks unsolicited evictions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        for p in [Protocol.Resp3, Protocol.Resp2] {
+            let (c, sfd) = open_pubsub(p)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer c.close()
+            let pong = if p is .Resp3 { "+PONG\r\n" } else { "*2\r\n$4\r\npong\r\n$0\r\n\r\n" }
+            // Earlier same-channel eviction and intervening pushes park in strict FIFO wire order.
+            send_confirm(sfd, p, "sunsubscribe", "ch", 2)?
+            send_confirm(sfd, p, "sunsubscribe", "other", 1)?
+            send_confirm(sfd, p, "message", "m", 9)?
+            send_confirm(sfd, p, "sunsubscribe", "ch", 1)?
+            send_confirm(sfd, p, "sunsubscribe", "ch", 0)?
+            srv_send(sfd, pong)
+            srv_send(sfd, "$2\r\nok\r\n")
+            assert c.cmd_strs(["SUNSUBSCRIBE", "ch"])? == confirm_val(p, "sunsubscribe", "ch", 0)
+            assert srv_expect_wire(
+                sfd, "*2\r\n$12\r\nSUNSUBSCRIBE\r\n$2\r\nch\r\n*1\r\n$4\r\nPING\r\n",
+            )?
+            assert c.pop_push() == .Some(confirm_items("sunsubscribe", "ch", 2))
+            assert c.pop_push() == .Some(confirm_items("sunsubscribe", "other", 1))
+            assert c.pop_push() == .Some(confirm_items("message", "m", 9))
+            assert c.pop_push() == .Some(confirm_items("sunsubscribe", "ch", 1))
+            assert c.queued_pushes() == 0
+            assert c.get_str("k")? == .Some("ok")
+            let _ = srv_read_all(sfd)?
+            // Unsorted duplicate targets keep the latest matches in wire order.
+            send_confirm(sfd, p, "sunsubscribe", "d", 3)?
+            send_confirm(sfd, p, "sunsubscribe", "d", 2)?
+            send_confirm(sfd, p, "sunsubscribe", "a", 1)?
+            send_confirm(sfd, p, "sunsubscribe", "d", 0)?
+            srv_send(sfd, pong)
+            let want: Vec<Value> = [
+                confirm_val(p, "sunsubscribe", "d", 2),
+                confirm_val(p, "sunsubscribe", "a", 1),
+                confirm_val(p, "sunsubscribe", "d", 0),
+            ]
+            assert c.cmd_strs(["SUNSUBSCRIBE", "d", "a", "d"])? == .Array(move want)
+            assert c.pop_push() == .Some(confirm_items("sunsubscribe", "d", 3))
+            // Non-matching eviction before a command error still drains the barrier cleanly.
+            send_confirm(sfd, p, "sunsubscribe", "other", 0)?
+            srv_send(sfd, "-NOPERM denied\r\n")
+            srv_send(sfd, pong)
+            srv_send(sfd, "$4\r\nsync\r\n")
+            assert (try c.cmd_strs(["SUNSUBSCRIBE", "ch"])) is .Err(.Server)
+            assert !c.is_closed()
+            assert c.pop_push() == .Some(confirm_items("sunsubscribe", "other", 0))
+            assert c.get_str("k")? == .Some("sync")
+        }
+        // cmd_raw keeps outer attributes on the kept confirmation and strips them when parking.
+        let (rc, rsfd) = open_pubsub(.Resp3)?
+        defer std.sys.Net.close_quiet(move rsfd)
+        defer rc.close()
+        srv_send(rsfd, "|1\r\n+k\r\n+old\r\n")
+        send_confirm(rsfd, .Resp3, "sunsubscribe", "7", 1)?
+        srv_send(rsfd, "|1\r\n+k\r\n+new\r\n")
+        send_confirm(rsfd, .Resp3, "sunsubscribe", "7", 0)?
+        srv_send(rsfd, "+PONG\r\n")
+        let kv: Vec<MapEntry> = [MapEntry { key: .SimpleString("k"), value: .SimpleString("new") }]
+        assert rc.cmd_raw([.Str("SUNSUBSCRIBE"), .Int(7)])? ==
+            Value.attributed(move kv, confirm_val(.Resp3, "sunsubscribe", "7", 0))
+        assert rc.pop_push() == .Some(confirm_items("sunsubscribe", "7", 1))
+        // Fewer than target_count matching confirmations before PONG fails closed and keeps pushes.
+        let (mc, msfd) = open_pubsub(.Resp3)?
+        defer std.sys.Net.close_quiet(move msfd)
+        defer mc.close()
+        send_confirm(msfd, .Resp3, "sunsubscribe", "a", 1)?
+        send_confirm(msfd, .Resp3, "message", "m", 4)?
+        send_confirm(msfd, .Resp3, "sunsubscribe", "a", 0)?
+        srv_send(msfd, "+PONG\r\n")
+        assert (try mc.cmd_strs(["SUNSUBSCRIBE", "a", "b"])) is .Err(.TypeMismatch)
+        assert mc.is_closed()
+        assert mc.pop_push() == .Some(confirm_items("message", "m", 4))
+        assert mc.queued_pushes() == 0
+        // Null target is rejected on named SUNSUBSCRIBE and replays staged unrelated pushes.
+        let (nc, nsfd) = open_pubsub(.Resp3)?
+        defer std.sys.Net.close_quiet(move nsfd)
+        defer nc.close()
+        send_confirm(nsfd, .Resp3, "sunsubscribe", "a", 1)?
+        send_confirm(nsfd, .Resp3, "message", "m", 5)?
+        srv_send(nsfd, ">3\r\n$12\r\nsunsubscribe\r\n$-1\r\n:0\r\n+PONG\r\n")
+        assert (try nc.cmd_strs(["SUNSUBSCRIBE", "a"])) is .Err(.TypeMismatch)
+        assert nc.is_closed()
+        assert nc.pop_push() == .Some(confirm_items("message", "m", 5))
+        assert nc.queued_pushes() == 0
+        // Server error after a matching confirmation fails closed and replays staged pushes.
+        let (ec, esfd) = open_pubsub(.Resp3)?
+        defer std.sys.Net.close_quiet(move esfd)
+        defer ec.close()
+        send_confirm(esfd, .Resp3, "sunsubscribe", "a", 0)?
+        send_confirm(esfd, .Resp3, "message", "m", 6)?
+        srv_send(esfd, "-NOPERM no\r\n+PONG\r\n")
+        assert (try ec.cmd_strs(["SUNSUBSCRIBE", "a"])) is .Err(.Server)
+        assert ec.is_closed()
+        assert ec.pop_push() == .Some(confirm_items("message", "m", 6))
+        assert ec.queued_pushes() == 0
+    }
+}
+
+test "unsubscribe barrier bounds retained confirmation count and bytes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        // Count cap: max_aggregate_len = 3 admits 3-element frames and 3 items, rejects the 4th.
+        let (oc, osfd) = open_pubsub_with(Config {
+            protocol: .Resp3, read_timeout_ms: 50, limits: Limits { max_aggregate_len: 3 },
+        })?
+        defer std.sys.Net.close_quiet(move osfd)
+        defer oc.close()
+        for ch in ["a", "b", "c"] { send_confirm(osfd, .Resp3, "unsubscribe", ch, 0)? }
+        srv_send(osfd, "+PONG\r\n")
+        let want_unsub: Vec<Value> = [
+            confirm_val(.Resp3, "unsubscribe", "a", 0),
+            confirm_val(.Resp3, "unsubscribe", "b", 0),
+            confirm_val(.Resp3, "unsubscribe", "c", 0),
+        ]
+        assert oc.cmd_strs(["UNSUBSCRIBE"])? == .Array(move want_unsub)
+        assert !oc.is_closed()
+        // Named SUNSUBSCRIBE retains all 3 staged matches, returning the latest and parking 2.
+        for n in [2i64, 1, 0] { send_confirm(osfd, .Resp3, "sunsubscribe", "a", n)? }
+        srv_send(osfd, "+PONG\r\n")
+        assert oc.cmd_strs(["SUNSUBSCRIBE", "a"])? == confirm_val(.Resp3, "sunsubscribe", "a", 0)
+        assert oc.pop_push() == .Some(confirm_items("sunsubscribe", "a", 2))
+        assert oc.pop_push() == .Some(confirm_items("sunsubscribe", "a", 1))
+        assert oc.queued_pushes() == 0
+        assert !oc.is_closed()
+        for ch in ["a", "b", "c"] { send_confirm(osfd, .Resp3, "subscribe", ch, 1)? }
+        let want_sub: Vec<Value> = [
+            confirm_val(.Resp3, "subscribe", "a", 1),
+            confirm_val(.Resp3, "subscribe", "b", 1),
+            confirm_val(.Resp3, "subscribe", "c", 1),
+        ]
+        assert oc.cmd_strs(["SUBSCRIBE", "a", "b", "c"])? == .Array(move want_sub)
+        assert !oc.is_closed()
+        let (cc, csfd) = open_pubsub_with(Config {
+            protocol: .Resp3,
+            read_timeout_ms: 50,
+            limits: Limits { max_aggregate_len: 3 },
+        })?
+        defer std.sys.Net.close_quiet(move csfd)
+        defer cc.close()
+        for ch in ["a", "b", "c", "d"] { send_confirm(csfd, .Resp3, "unsubscribe", ch, 0)? }
+        assert (try cc.cmd_strs(["UNSUBSCRIBE"])) == .Err(.Protocol(.MaxAggregateLenExceeded))
+        assert cc.is_closed()
+        // Staged duplicate named SUNSUBSCRIBE frames share the same count cap.
+        let (sc, ssfd) = open_pubsub_with(Config {
+            protocol: .Resp3,
+            read_timeout_ms: 50,
+            limits: Limits { max_aggregate_len: 3 },
+        })?
+        defer std.sys.Net.close_quiet(move ssfd)
+        defer sc.close()
+        for _ in 0..4 { send_confirm(ssfd, .Resp3, "sunsubscribe", "a", 0)? }
+        assert (try sc.cmd_strs(["SUNSUBSCRIBE", "a"])) == .Err(.Protocol(.MaxAggregateLenExceeded))
+        assert sc.is_closed()
+        // Byte cap: one bare confirmation is 140 B; two (280 B) exceed 200 B.
+        let (bc, bsfd) = open_pubsub_with(Config {
+            protocol: .Resp3,
+            read_timeout_ms: 50,
+            max_pipeline_rx_bytes: 200,
+        })?
+        defer std.sys.Net.close_quiet(move bsfd)
+        defer bc.close()
+        send_confirm(bsfd, .Resp3, "unsubscribe", "a", 1)?
+        send_confirm(bsfd, .Resp3, "unsubscribe", "b", 0)?
+        assert (try bc.cmd_strs(["UNSUBSCRIBE"])) is .Err(.BufferLimit)
+        assert bc.is_closed()
+        // cmd_raw counts retained outer Attribute bytes (302 B > 200 B), while cmd strips them.
+        let (ac, asfd) = open_pubsub_with(Config {
+            protocol: .Resp3,
+            read_timeout_ms: 50,
+            max_pipeline_rx_bytes: 200,
+        })?
+        defer std.sys.Net.close_quiet(move asfd)
+        defer ac.close()
+        srv_send(asfd, "|1\r\n+k\r\n+v\r\n")
+        send_confirm(asfd, .Resp3, "unsubscribe", "a", 0)?
+        srv_send(asfd, "+PONG\r\n")
+        assert ac.cmd([.Str("UNSUBSCRIBE")])?.into_array()?.len() == 1
+        srv_send(asfd, "|1\r\n+k\r\n+v\r\n")
+        send_confirm(asfd, .Resp3, "unsubscribe", "a", 0)?
+        srv_send(asfd, "+PONG\r\n")
+        assert (try ac.cmd_raw([.Str("UNSUBSCRIBE")])) is .Err(.BufferLimit)
+        assert ac.is_closed()
+        // Multi-target SUBSCRIBE (count > 1) enforces the same confirmation count cap.
+        let (mc, msfd) = open_pubsub_with(Config {
+            protocol: .Resp3, read_timeout_ms: 50, limits: Limits { max_aggregate_len: 3 },
+        })?
+        defer std.sys.Net.close_quiet(move msfd)
+        defer mc.close()
+        for ch in ["a", "b", "c", "d"] { send_confirm(msfd, .Resp3, "subscribe", ch, 1)? }
+        let sub_res = try mc.cmd_strs(["SUBSCRIBE", "a", "b", "c", "d"])
+        assert sub_res == .Err(.Protocol(.MaxAggregateLenExceeded))
+        assert mc.is_closed()
+    }
+}
+
+test "named SUNSUBSCRIBE bounds deferred pushes with inbox limits and eviction watermark" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let cap3 = Limits { max_aggregate_len: 3 }
+        let (c, sfd) = open_pubsub_with(Config {
+            protocol: .Resp3, read_timeout_ms: 50, max_queued_pushes: 2,
+            max_pipeline_rx_bytes: 300, limits: cap3,
+        })?
+        defer std.sys.Net.close_quiet(move sfd)
+        defer c.close()
+        send_confirm(sfd, .Resp3, "message", "pre", 0)?
+        srv_send(sfd, "+PONG\r\n")
+        assert c.ping()? == "PONG"
+        send_confirm(sfd, .Resp3, "sunsubscribe", "ch", 0)?
+        send_confirm(sfd, .Resp3, "message", "m", 1)?
+        send_confirm(sfd, .Resp3, "message", "m", 2)?
+        srv_send(sfd, "+PONG\r\n")
+        assert c.cmd_strs(["SUNSUBSCRIBE", "ch"])? == confirm_val(.Resp3, "sunsubscribe", "ch", 0)
+        assert c.dropped_pushes() == 1
+        assert c.pop_push() == .Some(confirm_items("message", "m", 1))
+        assert c.pop_push() == .Some(confirm_items("message", "m", 2))
+        assert c.queued_pushes() == 0
+        send_confirm(sfd, .Resp3, "sunsubscribe", "ch", 1)?
+        for i in 0i64..8 { send_confirm(sfd, .Resp3, "message", "m", i)? }
+        send_confirm(sfd, .Resp3, "sunsubscribe", "ch", 0)?
+        srv_send(sfd, "+PONG\r\n")
+        assert c.cmd_strs(["SUNSUBSCRIBE", "ch"])? == confirm_val(.Resp3, "sunsubscribe", "ch", 0)
+        assert c.dropped_pushes() == 8
+        assert c.pop_push() == .Some(confirm_items("message", "m", 6))
+        assert c.pop_push() == .Some(confirm_items("message", "m", 7))
+        assert c.queued_pushes() == 0
+        let (zc, zsfd) = open_pubsub_with(Config {
+            protocol: .Resp3, read_timeout_ms: 50, max_queued_pushes: 0, limits: cap3,
+        })?
+        defer std.sys.Net.close_quiet(move zsfd)
+        defer zc.close()
+        send_confirm(zsfd, .Resp3, "sunsubscribe", "ch", 1)?
+        for i in 0i64..3 { send_confirm(zsfd, .Resp3, "message", "m", i)? }
+        send_confirm(zsfd, .Resp3, "sunsubscribe", "ch", 0)?
+        srv_send(zsfd, "+PONG\r\n")
+        assert zc.cmd_strs(["SUNSUBSCRIBE", "ch"])? == confirm_val(.Resp3, "sunsubscribe", "ch", 0)
+        assert zc.queued_pushes() == 0
+        assert zc.dropped_pushes() == 4
+        // Byte-cap eviction drops older demoted candidates via the watermark while keeping newer
+        // ones; an oversized push drops immediately without evicting staged entries.
+        let (wc, wsfd) = open_pubsub(.Resp3)?
+        defer std.sys.Net.close_quiet(move wsfd)
+        defer wc.close()
+        let deferred = deferred_pushes_new()
+        let out: Vec<Value> = [
+            confirm_val(.Resp3, "sunsubscribe", "ch", 2),
+            confirm_val(.Resp3, "sunsubscribe", "ch", 1),
+            confirm_val(.Resp3, "sunsubscribe", "ch", 0),
+        ]
+        let tags: Vec<CandidateTag> = [
+            CandidateTag { target: 0, seq: 0 }, CandidateTag { target: 0, seq: 2 },
+            CandidateTag { target: 0, seq: 4 },
+        ]
+        deferred.next_seq = 1
+        stage_deferred_push(mut wc, mut deferred, [.Bulk(Vec.filled(9_000_000, 0u8))])
+        deferred.next_seq = 3
+        stage_deferred_push(mut wc, mut deferred, [.Bulk(Vec.filled(9_000_000, 1u8))])
+        stage_deferred_push(mut wc, mut deferred, [.Bulk(Vec.filled(MAX_QUEUED_PUSH_BYTES, 2u8))])
+        let targets: Vec<Vec<u8>> = [std.bytes.of_str("ch")]
+        let kept = select_named_confirms(
+            mut wc, move out, tags.view_of(), mut deferred, targets.view_of(),
+        )?
+        assert kept == [confirm_val(.Resp3, "sunsubscribe", "ch", 0)]
+        assert wc.dropped_pushes() == 3
+        assert wc.pop_push() == .Some(confirm_items("sunsubscribe", "ch", 1))
+        let .Some(big) = wc.pop_push() else {
+            assert false
+            return
+        }
+        assert big.len() == 1
+        assert big[0] is .Bulk(bs) && bs.len() == 9_000_000 && bs[0] == 1
+        assert wc.queued_pushes() == 0
+    }
+}

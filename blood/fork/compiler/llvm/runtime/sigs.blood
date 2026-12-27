@@ -1,0 +1,886 @@
+namespace compiler;
+
+@derive(Copy)
+pub enum RtStorage { Global, Tls, Constant, String }
+
+pub fn rt_visibility(mode: RtMode) -> str {
+    match mode { RtMode.Program | RtMode.Resident | RtMode.Library => "hidden ", RtMode.HostExport | RtMode.Shared => "" }
+}
+pub enum RtShape {
+    Type { body: str }
+    Global { ty: str, storage: RtStorage, align: u64, state: Option<RtStateCell> = Option.None }
+    Export { ty: str, storage: RtStorage, align: u64 }
+    Function { ret: str, params: str, attrs: str }
+}
+
+/// Which part of the module owns a runtime state cell's storage.
+@derive(std.Eq, Copy)
+pub enum StateOwner { Prelude, Arena, Drops, Heap, Args, Environment }
+
+/// A runtime state cell's binding, carried by the `RT_SIGS` row that declares the global: the
+/// `std.rt.STATE_*` slot id `__blood_rt_state_get`/`set` switches on, its owner, and its bit in
+/// `RtNeeds.lo` (`NO_NEED_BIT` selects it by name instead).
+@derive(std.Eq, Copy)
+pub struct RtStateCell { slot: u8, owner: StateOwner, need_bit: u8 }
+
+/// A state cell the need set selects by name, not by bit.
+pub const NO_NEED_BIT: u8 = 255u8
+pub struct RtSig { sym: str, shape: RtShape }
+/// A C function's prototype: what its declaration spells and what a trapping stub defines.
+pub struct RtCSig { sym: str, ret: str, params: str, attrs: str }
+pub struct RtCstr { sym: str, text: str }
+
+priv fn rt_c_ty_str(ty: RtCTy, ptr: PtrWidth) -> str {
+    match ty {
+        RtCTy.Void => "void"
+        RtCTy.I16 => "i16"
+        RtCTy.I32 => "i32"
+        RtCTy.I64 => "i64"
+        RtCTy.Double => "double"
+        RtCTy.Ptr => "ptr"
+        RtCTy.NoAliasPtr => "noalias ptr"
+        RtCTy.PtrReadOnly => "ptr readonly"
+        RtCTy.PtrNoCapReadOnly => "ptr nocapture readonly"
+        RtCTy.Size => match ptr { PtrWidth.B64 => "i64", PtrWidth.B32 => "i32" }
+        RtCTy.AddrPtr => match ptr { PtrWidth.B64 => "i64", PtrWidth.B32 => "ptr" }
+        RtCTy.VarArgs => "..."
+    }
+}
+
+priv fn rt_c_params_str(params: [RtCTy], ptr: PtrWidth) -> str {
+    let n = params.len
+    if n == 0u64 { return "" }
+    if n == 1u64 { return rt_c_ty_str(params[0], ptr) }
+    let out: str = rt_c_ty_str(params[0], ptr)
+    for i in 1..n {
+        out.push(", ")
+        out.push(rt_c_ty_str(params[i], ptr))
+    }
+    out
+}
+
+priv fn rt_c_attrs_str(attrs: RtCAttrs) -> str {
+    match attrs {
+        .NoUnwind => " nounwind"
+        .NoReturn => " noreturn nounwind"
+        .ReturnsTwice => " returns_twice nounwind"
+        .ReadOnly => " nounwind readonly"
+    }
+}
+
+priv fn resolve_c_rt_sigs(ptr: PtrWidth) -> Vec<RtCSig> {
+    let out: Vec<RtCSig> = Vec.with_capacity(C_RT_SIG_SPECS.len)
+    for i in 0..C_RT_SIG_SPECS.len {
+        let spec = C_RT_SIG_SPECS[i]
+        out.push(RtCSig {
+            sym: spec.sym.clone(),
+            ret: rt_c_ty_str(spec.ret, ptr),
+            params: rt_c_params_str(spec.params.view_of(), ptr),
+            attrs: rt_c_attrs_str(spec.attrs),
+        })
+    }
+    out
+}
+
+/// Resolved 64-bit runtime C prototypes derived at compile time from [[C_RT_SIG_SPECS]].
+pub const C_RT_SIGS: Vec<RtCSig> = resolve_c_rt_sigs(PtrWidth.B64)
+
+/// Resolved 32-bit runtime C prototypes derived at compile time from [[C_RT_SIG_SPECS]].
+priv const C_RT_SIGS_32: Vec<RtCSig> = resolve_c_rt_sigs(PtrWidth.B32)
+
+pub fn runtime_c_sig(symbol: str) -> Option<RtCSig> {
+    if c_rt_sig_index(symbol) is .Some(i) { .Some(C_RT_SIGS[i].clone()) } else { .None }
+}
+
+/// Target pointer-width variant of [[runtime_c_sig]], resolved from [[C_RT_SIG_SPECS]] at compile
+/// time so 32-bit targets (such as `wasm-ld`) receive standard C ABI widths in a single lookup.
+pub fn runtime_c_sig_for(symbol: str, ptr: PtrWidth) -> Option<RtCSig> {
+    match ptr {
+        PtrWidth.B64 => runtime_c_sig(symbol)
+        PtrWidth.B32 => if c_rt_sig_index(symbol) is .Some(i) { .Some(C_RT_SIGS_32[i].clone()) } else { .None }
+    }
+}
+
+/// Single prototype formatter: `"{prefix}{ret} @{sym}({params}){attrs}{suffix}"`.
+priv fn c_sig_format(prefix: str, s: RtCSig, suffix: str) -> str {
+    let cap = prefix.len() + s.ret.len() + s.sym.len() + s.params.len() + s.attrs.len()
+        + suffix.len() + 4
+    let out = if prefix.len() > 0 {
+        let b = str_cap_seed(cap, prefix)
+        b.push(s.ret)
+        b
+    } else {
+        str_cap_seed(cap, s.ret)
+    }
+    out.push(" @")
+    out.push(s.sym)
+    out.push("(")
+    out.push(s.params)
+    out.push(")")
+    out.push(s.attrs)
+    if suffix.len() > 0 { out.push(suffix) }
+    out
+}
+
+/// The prototype after `declare ` (or `define internal `): `ret @sym(params) attrs`.
+pub fn c_sig_proto(s: RtCSig) -> str { c_sig_format("", s, "") }
+
+pub fn c_sig_decl(s: RtCSig) -> str { c_sig_format("declare ", s, "") }
+
+pub fn runtime_declaration(symbol: str) -> Option<str> {
+    if c_rt_sig_index(symbol) is .Some(i) { .Some(c_sig_decl(C_RT_SIGS[i])) } else { .None }
+}
+
+pub fn runtime_declaration_for(symbol: str, ptr: PtrWidth) -> Option<str> {
+    match ptr {
+        PtrWidth.B64 => runtime_declaration(symbol)
+        PtrWidth.B32 => if c_rt_sig_index(symbol) is .Some(i) { .Some(c_sig_decl(C_RT_SIGS_32[i])) } else { .None }
+    }
+}
+
+/// Compile-time lookup of `sym`'s canonical declaration (without trailing newline) from
+/// [[C_RT_SIG_SPECS]] via [[runtime_declaration_for]]; traps during const evaluation
+/// if absent.
+priv fn base_c_decl_for(sym: str, ptr: PtrWidth) -> str {
+    let .Some(decl) = runtime_declaration_for(sym, ptr) else {
+        assert false
+        return ""
+    }
+    decl
+}
+
+/// Trailing LLVM function attribute disabling lazy PLT binding for 64-bit Linux ELF C declarations.
+priv const NONLAZYBIND_ATTR: str = " nonlazybind"
+
+/// Whether `t` binds external C declarations directly through the GOT (`nonlazybind`) instead
+/// of through PLT stubs.
+priv fn target_uses_nonlazybind(t: LlvmTarget) -> bool {
+    // 64-bit Linux ELF images link with `-Wl,-z,relro,-z,now` (immediate binding), so PLT stubs
+    // only add an indirect jump. x86-64 linkers relax `R_X86_64_GOTPCRELX` back to direct calls
+    // for non-preemptible same-image symbols, while AArch64 keeps `adrp`/`ldr`/`blr` for
+    // default-visibility same-image calls and emits a direct `bl` only when the declaration itself
+    // is `hidden` (or LTO sees the `hidden` definition), matching `clang -fno-plt`.
+    // `RtLibUseGOT` is intentionally omitted because `tools/binsec` stubs LLVM-synthesized
+    // `memcpy`, `memset`, and `memmove` via `.plt`, so synthesized libcalls remain on `.plt`.
+    // Kept off non-Linux targets (Mach-O, COFF, WebAssembly, Android, and bare-metal targets)
+    // and any non-64-bit target so `base_unit_c_decls_for` and C helpers stay in lockstep.
+    let p = target_profile(t)
+    p.os is .Linux && p.ptr_width is .B64
+}
+
+/// Trailing LLVM `nonlazybind` attribute for a C declaration on `t` (`" nonlazybind"` or `""`).
+priv fn c_nonlazybind_attr(t: LlvmTarget) -> str {
+    if target_uses_nonlazybind(t) { NONLAZYBIND_ATTR } else { "" }
+}
+
+/// Return a target-independent [[RtCSig]] prototype with `nonlazybind` on 64-bit Linux targets.
+/// Idempotent if `s.attrs` already ends with `nonlazybind`.
+priv fn c_rt_sig_for_target(move s: RtCSig, target: LlvmTarget) -> RtCSig {
+    if !target_uses_nonlazybind(target) || s.attrs.ends_with(NONLAZYBIND_ATTR) { return s }
+    // Reuse static literals for the standard C attribute spellings.
+    let attrs = match s.attrs {
+        "" => NONLAZYBIND_ATTR
+        " nounwind" => " nounwind nonlazybind"
+        " nounwind readonly" => " nounwind readonly nonlazybind"
+        " noreturn nounwind" => " noreturn nounwind nonlazybind"
+        " returns_twice nounwind" => " returns_twice nounwind nonlazybind"
+        _ => "${s.attrs}${NONLAZYBIND_ATTR}"
+    }
+    RtCSig { sym: s.sym, ret: s.ret, params: s.params, attrs }
+}
+
+/// Compile-time lookup of `sym`'s canonical declaration line ending in `\n` (its
+/// [[base_c_decl_for]] plus newline).
+priv fn base_c_decl_line(sym: str, ptr: PtrWidth) -> str {
+    "${base_c_decl_for(sym, ptr)}\n"
+}
+
+/// Compile-time lookup of `sym`'s 64-bit Linux `nonlazybind` declaration (no trailing newline).
+priv fn base_c_decl_nonlazy(sym: str) -> str {
+    "${base_c_decl_for(sym, .B64)}${NONLAZYBIND_ATTR}"
+}
+
+/// Compile-time lookup of `sym`'s 64-bit Linux `nonlazybind` declaration line ending in `\n`.
+priv fn base_c_decl_line_nonlazy(sym: str) -> str {
+    "${base_c_decl_nonlazy(sym)}\n"
+}
+
+pub const DECL_ASSUME: str = "declare void @llvm.assume(i1 noundef)"
+pub const DECL_MEMCPY: str = "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)"
+pub const DECL_MEMMOVE: str = "declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)"
+pub const DECL_MEMSET: str = "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)"
+pub const DECL_TLS_ADDR: str = "declare ptr @llvm.threadlocal.address.p0(ptr nonnull) nounwind readnone"
+pub const DECL_UADD_OVF_I64: str = "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64) nounwind readnone"
+pub const DECL_UMUL_OVF_I64: str = "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64) nounwind readnone"
+pub const DECL_CTLZ_I64: str = "declare i64 @llvm.ctlz.i64(i64, i1 immarg) nounwind readnone"
+pub const DECL_UADD_SAT_I64: str = "declare i64 @llvm.uadd.sat.i64(i64, i64) nounwind readnone"
+pub const DECL_UMIN_I64: str = "declare i64 @llvm.umin.i64(i64, i64) nounwind readnone"
+pub const DECL_NOALIAS_SCOPE_DECL: str = "declare void @llvm.experimental.noalias.scope.decl(metadata)"
+pub const DECL_TRAP: str = "declare void @llvm.trap() cold noreturn nounwind"
+pub const DECL_FRAMEADDRESS: str = "declare ptr @llvm.frameaddress.p0(i32 immarg)"
+pub const DECL_SPONENTRY: str = "declare ptr @llvm.sponentry.p0()"
+/// Shared `llvm.bswap` intrinsic declarations emitted verbatim by the crypto emitters.
+priv const DECL_BSWAP_I32: str = "declare i32 @llvm.bswap.i32(i32) nounwind readnone"
+priv const DECL_BSWAP_V4I32: str = "declare <4 x i32> @llvm.bswap.v4i32(<4 x i32>) nounwind readnone"
+/// Darwin Objective-C personality shared by trampolines, [[push_objc_try_thunk]]
+/// (`objc_try.blood`) and mask-only export wrappers.
+priv const DECL_OBJC_PERSONALITY: str = "declare i32 @__objc_personality_v0(...)"
+
+priv const UNIT_ATTR_FP_MATH: str = "\"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\""
+priv const UNIT_ATTR_BODY: str = "\"frame-pointer\"=\"non-leaf\" ${UNIT_ATTR_FP_MATH}"
+priv const UNIT_ATTR_TRAP: str = "attributes #1 = { cold noreturn nounwind }\n"
+
+priv fn format_unit_attrs(u: UnitUnwind, suffix: str) -> str {
+    "attributes #0 = { ${unit_unwind_words(u)} ${UNIT_ATTR_BODY}${suffix} }\n${UNIT_ATTR_TRAP}"
+}
+
+/// The attribute record every function carries. `uwtable` is emitted on Windows (required for
+/// Win64/ARM64 `.pdata`/`.xdata`, SEH, `RtlVirtualUnwind`, MSVC `longjmp`, and stack backtraces)
+/// and whenever a program links an Objective-C unwinder ([[UnitUnwind]]).
+pub const UNIT_ATTRS: str = format_unit_attrs(UnitUnwind.None, "")
+pub const UNIT_ATTRS_UNWIND: str = format_unit_attrs(UnitUnwind.Tables, "")
+pub const UNIT_ATTRS_FOREIGN: str = format_unit_attrs(UnitUnwind.Foreign, "")
+
+/// What `attributes #0` promises about unwinding through a Blood frame.
+@derive(Eq, Copy)
+pub enum UnitUnwind {
+    /// `nounwind`, no tables: nothing ever unwinds through a Blood frame.
+    None,
+    /// `nounwind uwtable`: tables for the OS (Windows), but still nothing unwinds through.
+    Tables,
+    /// `uwtable(sync)` without `nounwind`: a Darwin program linking an Objective-C unwinder (or a
+    /// Darwin `RtMode.HostExport` host that may load an Objective-C-binding `RtMode.Shared`
+    /// library), where a thrown `NSException` unwinds synchronously through Blood frames to a
+    /// `blood_objc_try` guard. Matches Apple clang's Objective-C exception unwinding so arm64
+    /// Mach-O emits compact unwind instead of DWARF `__eh_frame` FDEs; omitting `nounwind` stops
+    /// `-O2` from turning the guard's `invoke` into a plain call.
+    Foreign,
+}
+
+/// The unwinding promise every function emitted for `target` carries.
+pub fn unit_unwind(target: LlvmTarget, apple_objc: bool) -> UnitUnwind {
+    if apple_objc && target_is_darwin(target) { UnitUnwind.Foreign }
+    else if apple_objc || target_is_windows(target) { UnitUnwind.Tables }
+    else { UnitUnwind.None }
+}
+
+/// Like [[unit_unwind]], promoting Darwin `RtMode.HostExport` to `UnitUnwind.Foreign` even when
+/// `apple_objc` is false so an `--export-rt` host can unwind safely beneath a loaded Objective-C
+/// `RtMode.Shared` library without omitting unwind tables or keeping `nounwind`.
+pub fn unit_unwind_for(target: LlvmTarget, apple_objc: bool, mode: RtMode) -> UnitUnwind {
+    if target_is_darwin(target) && mode is RtMode.HostExport { UnitUnwind.Foreign }
+    else { unit_unwind(target, apple_objc) }
+}
+
+/// The leading `attributes #0` words for `u`.
+pub fn unit_unwind_words(u: UnitUnwind) -> str {
+    match u { UnitUnwind.None => "nounwind", UnitUnwind.Tables => "nounwind uwtable", UnitUnwind.Foreign => "uwtable(sync)" }
+}
+
+/// Trailing `"target-cpu"` / `"target-features"` fragment for `attributes #0`, or `""` when empty.
+pub fn target_cpu_attr_suffix(attrs: TargetCpuAttrs) -> str {
+    let raw_cpu = attrs.cpu.trim()
+    let raw_feats = attrs.features.trim()
+    let out: str = ""
+    let (cpu, extra) = if raw_cpu != "" && raw_cpu != "native" {
+        arm_canonical_cpu_with_features(raw_cpu)
+    } else {
+        ("", "")
+    }
+    if cpu != "" {
+        out.push(" \"target-cpu\"=\"$cpu\"")
+    }
+    let feats = if extra == "" {
+        raw_feats.clone()
+    } else if raw_feats == "" {
+        extra
+    } else {
+        "${extra},${raw_feats}"
+    }
+    if feats != "" {
+        out.push(" \"target-features\"=\"$feats\"")
+    }
+    out
+}
+/// Merges `extra` target features onto `attrs.features`, trimming both and joining with a comma.
+pub fn merge_target_cpu_attrs(attrs: TargetCpuAttrs, extra: str) -> TargetCpuAttrs {
+    let feats = attrs.features.trim()
+    let add = extra.trim()
+    let merged = if feats == "" { add.clone() } else if add == "" { feats.clone() } else { "${feats},${add}" }
+    TargetCpuAttrs { cpu: attrs.cpu.clone(), features: merged }
+}
+
+/// Builds a deduplicable LLVM attribute-group row (e.g. `#3` or `#4`) that preserves `attrs`'s
+/// `"target-cpu"` (omitting `"native"`) and appends `extra` onto `attrs.features` so LLVM never
+/// drops negative feature overrides (such as `-avx512f` or `-avx`) on masked native builds.
+/// When `attrs` is empty, emits `attributes <group> = { nounwind "target-features"="<extra>" }\n`.
+pub fn target_feature_attr_row(group: str, extra: str, attrs: TargetCpuAttrs) -> EmitRow {
+    let suffix = target_cpu_attr_suffix(merge_target_cpu_attrs(attrs, extra))
+    named_row("attributes ${group}", "attributes ${group} = { nounwind${suffix} }\n")
+}
+
+/// The unit attribute records for `u`.
+pub fn unit_attrs(u: UnitUnwind) -> str { match u { UnitUnwind.None => UNIT_ATTRS, UnitUnwind.Tables => UNIT_ATTRS_UNWIND, UnitUnwind.Foreign => UNIT_ATTRS_FOREIGN } }
+
+priv const STACK_PROBE_WIN_ATTRS: str = " \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"${MAX_STACK_FRAME_BYTES}\""
+priv const STACK_PROBE_NATIVE_ATTRS: str = " \"probe-stack\"=\"inline-asm\"${STACK_PROBE_WIN_ATTRS}"
+priv const STACK_PROBE_APPLE_ARM64_ATTRS: str = " \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"16384\" \"warn-stack-size\"=\"${MAX_STACK_FRAME_BYTES}\""
+
+/// Stack-probe and frame-size-warning attributes appended to `attributes #0` for `target`.
+/// Every native branch includes `"warn-stack-size"` derived from [[MAX_STACK_FRAME_BYTES]].
+/// - WebAssembly has no hardware guard page, so nothing is emitted.
+/// - COFF targets emit `"stack-probe-size"="4096"` (plus `"warn-stack-size"`), omitting
+///   `"probe-stack"="inline-asm"` so LLVM emits its native COFF stack probe (`__chkstk`; LLVM 23
+///   lowers `"probe-stack"="inline-asm"` on `x86_64-pc-windows-msvc` as a call to a literal
+///   `"inline-asm"` symbol).
+/// - Apple ARM64 ([[target_is_apple_arm64]]) emits inline 16 KiB stack probes
+///   (`"stack-probe-size"="16384"`) matching its 16 KiB VM and thread guard pages; `X86_64MacOs`
+///   and all other native targets (Linux/Android) stay at 4 KiB (`"stack-probe-size"="4096"`).
+///   Static `alloca`s in `#0` functions must stay in `entry:` because Apple Clang AArch64 omits
+///   16-byte SP rounding on non-entry `alloca`s under `inline-asm` probing. Upstream non-Windows
+///   AArch64 inline probing requires LLVM 18+.
+pub fn unit_stack_probe_attrs(target: LlvmTarget) -> str {
+    if target_is_wasm(target) { "" }
+    else if target_is_coff(target) { STACK_PROBE_WIN_ATTRS }
+    else if target_is_apple_arm64(target) { STACK_PROBE_APPLE_ARM64_ATTRS }
+    else { STACK_PROBE_NATIVE_ATTRS }
+}
+
+/// `unit_attrs` with [[unit_stack_probe_attrs]] for `target` and optional `"target-cpu"` /
+/// `"target-features"` appended to `attributes #0`.
+/// Preserves `unit_attrs(u)` byte-for-byte when both fragments are empty (WebAssembly with empty `attrs`).
+pub fn unit_attrs_for(u: UnitUnwind, target: LlvmTarget, attrs: TargetCpuAttrs) -> str {
+    let probe = unit_stack_probe_attrs(target)
+    let suffix = target_cpu_attr_suffix(attrs)
+    if probe == "" && suffix == "" { return unit_attrs(u) }
+    format_unit_attrs(u, "${probe}${suffix}")
+}
+
+/// Target-specific `setjmp` / `longjmp` ABI facts (single source of truth):
+/// - `X86_64Windows`: 2-arg `i32 @_setjmp(ptr, ptr) returns_twice` with
+///   `@llvm.frameaddress.p0(i32 0)` (256 B, align 16), restore via `@longjmp(ptr, i32)`.
+/// - `Aarch64Windows`: 2-arg `i32 @_setjmpex(ptr, ptr) returns_twice` with `@llvm.sponentry.p0()`
+///   (192 B, align 8; MSVC `_JBLEN = 24` `u64`s), restore via `@longjmp(ptr, i32)`.
+/// - `Aarch64Linux`: 1-arg `i32 @_setjmp(ptr) returns_twice` (320 B, align 16; covers glibc/musl
+///   312 B `sizeof(jmp_buf)`), restore via `@_longjmp(ptr, i32)`.
+/// - Other Unix / Wasm: 1-arg `i32 @_setjmp(ptr) returns_twice` (256 B, align 16; covers Bionic
+///   arm64 256 B, glibc x86_64 200 B, Darwin arm64 192 B / x86_64 148 B, wasi-libc 164 B),
+///   restore via `@_longjmp(ptr, i32)`.
+pub struct TargetSetjmpAbi {
+    setjmp_sym: str,
+    longjmp_sym: str,
+    setjmp_decl: str,
+    longjmp_decl: str,
+    frame_intrinsic_sym: Option<str>,
+    frame_intrinsic_decl: Option<str>,
+    frame_call_ir: Option<str>,
+    pub jmp_buf_bytes: u64,
+    jmp_buf_align: u64,
+}
+
+priv const DECL_UNIX_SETJMP: str = base_c_decl_for("_setjmp", .B64)
+priv const DECL_UNIX_SETJMP_NONLAZY: str = base_c_decl_nonlazy("_setjmp")
+priv const DECL_UNIX_LONGJMP: str = base_c_decl_for("_longjmp", .B64)
+priv const DECL_UNIX_LONGJMP_NONLAZY: str = base_c_decl_nonlazy("_longjmp")
+
+pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
+    match t {
+        LlvmTarget.X86_64Windows => TargetSetjmpAbi {
+            setjmp_sym: "_setjmp",
+            longjmp_sym: "longjmp",
+            setjmp_decl: "declare i32 @_setjmp(ptr, ptr) returns_twice nounwind",
+            longjmp_decl: "declare void @longjmp(ptr, i32) noreturn nounwind",
+            frame_intrinsic_sym: Option<str>.Some("llvm.frameaddress.p0"),
+            frame_intrinsic_decl: Option<str>.Some(DECL_FRAMEADDRESS),
+            frame_call_ir: Option<str>.Some("call ptr @llvm.frameaddress.p0(i32 0)"),
+            jmp_buf_bytes: 256,
+            jmp_buf_align: 16,
+        }
+        LlvmTarget.Aarch64Windows => TargetSetjmpAbi {
+            setjmp_sym: "_setjmpex",
+            longjmp_sym: "longjmp",
+            setjmp_decl: "declare i32 @_setjmpex(ptr, ptr) returns_twice nounwind",
+            longjmp_decl: "declare void @longjmp(ptr, i32) noreturn nounwind",
+            frame_intrinsic_sym: Option<str>.Some("llvm.sponentry.p0"),
+            frame_intrinsic_decl: Option<str>.Some(DECL_SPONENTRY),
+            frame_call_ir: Option<str>.Some("call ptr @llvm.sponentry.p0()"),
+            jmp_buf_bytes: 192,
+            jmp_buf_align: 8,
+        }
+        // Exhaustive over `LlvmTarget` so a new target cannot silently inherit 256 B.
+        LlvmTarget.Aarch64Linux
+        | LlvmTarget.X86_64Linux
+        | LlvmTarget.Aarch64Android
+        | LlvmTarget.Aarch64MacOs
+        | LlvmTarget.X86_64MacOs
+        | LlvmTarget.Aarch64Ios
+        | LlvmTarget.Aarch64IosSimulator
+        | LlvmTarget.Aarch64MacCatalyst
+        | LlvmTarget.Aarch64Tvos
+        | LlvmTarget.Aarch64TvosSimulator
+        | LlvmTarget.Aarch64Xros
+        | LlvmTarget.Aarch64XrosSimulator
+        | LlvmTarget.Aarch64Watchos
+        | LlvmTarget.Aarch64WatchosSimulator
+        | LlvmTarget.Wasm32Unknown
+        | LlvmTarget.Wasm32Wasi => {
+            let nonlazy = target_uses_nonlazybind(t)
+            let jmp_buf_bytes: u64 = if t is LlvmTarget.Aarch64Linux { 320 } else { 256 }
+            TargetSetjmpAbi {
+                setjmp_sym: "_setjmp",
+                longjmp_sym: "_longjmp",
+                setjmp_decl: if nonlazy { DECL_UNIX_SETJMP_NONLAZY } else { DECL_UNIX_SETJMP },
+                longjmp_decl: if nonlazy { DECL_UNIX_LONGJMP_NONLAZY } else { DECL_UNIX_LONGJMP },
+                frame_intrinsic_sym: .None,
+                frame_intrinsic_decl: .None,
+                frame_call_ir: .None,
+                jmp_buf_bytes,
+                jmp_buf_align: 16,
+            }
+        }
+    }
+}
+
+/// The per-thread fail-trace record read by `__blood_fail_report` on uncaught failure exit.
+pub const FAIL_TRACE_TYPE: str = "{ i64, i32, [16 x { ptr, i1 }], i32, i32, [4 x { ptr, i1 }], i64, i32 }"
+
+/// The quiet depth's field in `FAIL_TRACE_TYPE`.
+pub const FAIL_TRACE_QUIET_FIELD: u64 = 7
+
+pub const FAIL_TRACE_GEPS: str = "  %tr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_fail)\n%dropp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 0\n%lenp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 1\n%sites = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 2, i64 0\n%unwindp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 3\n%nsp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 4\n%supp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 5, i64 0\n%sdp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 6\n%quietp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 $FAIL_TRACE_QUIET_FIELD\n"
+
+/// Byte capacity of `@__blood_export_err`, the per-thread trap message buffer for exported calls.
+pub const EXPORT_ERR_BYTES: u64 = 1024
+
+/// Tail bytes reserved when clamping chained `@__blood_trap_overflow_among` writes.
+pub const EXPORT_ERR_TAIL_RESERVE: u64 = 24
+
+/// Maximum byte offset clamped before appending to `@__blood_export_err`.
+pub const EXPORT_ERR_JOIN_CAP: u64 = EXPORT_ERR_BYTES - EXPORT_ERR_TAIL_RESERVE
+
+/// Bit flags in `RtNeeds.lo` (`0..RT_LO_COUNT`), shared by `RT_SIGS` state cells,
+/// `rt_need_lo_sym`, `rt_trap_lo_mask`, and `scan_unit_rt_needs`.
+/// Declaration order is the canonical bit index (`1u64 << i`) and matches `needed_unit_rt_syms`
+/// output order.
+@derive(Copy, std.Eq, std.BitFlags, std.Variants)
+priv enum RtLoBit {
+    StepsLeft,
+    TrapStepBudgetExceeded,
+    HeapAllocs,
+    HeapDeadline,
+    TrapHeapBudgetExceeded,
+    BufferCopies,
+    CopyDeadline,
+    TrapBufferCopyBudgetExceeded,
+    ArenaWm,
+    ArenaDrops,
+    ArenaLinkDrop,
+    ArenaRestore,
+    TrapArenaOutOfMemory,
+    ArenaBase,
+    ArenaCap,
+    ArenaForeignExit,
+    TrapAssertionFailed,
+    ExportEnter,
+    ExportLeave,
+    ScheduleClone,
+    CellDrop,
+    ScheduleDrop,
+    BufEmpty,
+    Blame,
+    BlameCaller,
+    BlameCallee,
+    TrapIntegerOverflow,
+    TrapDivisionByZero,
+    TrapShiftOutOfBounds,
+    TrapOverflowAmong,
+    TrapBoundsCheck,
+    TrapUtf8Boundary,
+    StrNl,
+    CellAlloc,
+    RtTrap,
+    RtStateGet,
+    RtStateSet,
+    BlameHost,
+    TrapCallbackOffThread,
+    ChkMissFmt,
+    ChkPropFmt,
+    HeapBytes,
+    TrapBounds,
+    CellFree,
+    RtWriteErr,
+    RtWriteErrEscaped,
+    TrapRequiresViolation,
+    TrapEnsuresViolation,
+    TrapHostMemoryLimit,
+    TrapHostDepthLimit,
+    TrapDeadlock,
+}
+
+/// Bit position (`0..RT_LO_COUNT`) of `flag`, derived from its `@derive(std.BitFlags)` mask.
+@inline
+priv fn rt_lo_bit_index(flag: RtLoBit) -> u8 {
+    std.BitFlags.to_mask(flag).trailing_zeros().to_u8()
+}
+
+/// Raw `u8` bit positions for `RT_SIGS`'s `RtStateCell.need_bit` (keeping `RT_SIGS` unchanged).
+priv const RT_BIT_HEAP_ALLOCS: u8 = rt_lo_bit_index(RtLoBit.HeapAllocs)
+priv const RT_BIT_HEAP_DEADLINE: u8 = rt_lo_bit_index(RtLoBit.HeapDeadline)
+priv const RT_BIT_BUFFER_COPIES: u8 = rt_lo_bit_index(RtLoBit.BufferCopies)
+priv const RT_BIT_COPY_DEADLINE: u8 = rt_lo_bit_index(RtLoBit.CopyDeadline)
+priv const RT_BIT_ARENA_WM: u8 = rt_lo_bit_index(RtLoBit.ArenaWm)
+priv const RT_BIT_ARENA_DROPS: u8 = rt_lo_bit_index(RtLoBit.ArenaDrops)
+priv const RT_BIT_ARENA_BASE: u8 = rt_lo_bit_index(RtLoBit.ArenaBase)
+priv const RT_BIT_ARENA_CAP: u8 = rt_lo_bit_index(RtLoBit.ArenaCap)
+priv const RT_BIT_HEAP_BYTES: u8 = rt_lo_bit_index(RtLoBit.HeapBytes)
+
+/// Runtime exports in their stable emission order. Bodies and target-specific C imports do
+/// not affect this ABI; only library exports add rows.
+pub const RT_SIGS: [RtSig; 94] = [
+    RtSig { sym: "@__blood_buf_empty", shape: RtShape.Global { ty: "[8 x i8]", storage: RtStorage.Global, align: 64 } },
+    RtSig { sym: "%ArenaDropNode", shape: RtShape.Type { body: "{ ptr, i64, ptr, i64, ptr }" } },
+    RtSig { sym: "@__blood_heap_allocs", shape: RtShape.Global { ty: "i64", storage: RtStorage.Tls, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_HEAP_ALLOCS, owner: StateOwner.Heap, need_bit: RT_BIT_HEAP_ALLOCS }) } },
+    RtSig { sym: "@__blood_heap_bytes", shape: RtShape.Global { ty: "i64", storage: RtStorage.Tls, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_HEAP_BYTES, owner: StateOwner.Heap, need_bit: RT_BIT_HEAP_BYTES }) } },
+    RtSig { sym: "@__blood_heap_deadline", shape: RtShape.Global { ty: "i64", storage: RtStorage.Tls, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_HEAP_DEADLINE, owner: StateOwner.Heap, need_bit: RT_BIT_HEAP_DEADLINE }) } },
+    RtSig { sym: "@.arg_err_fmt", shape: RtShape.Global { ty: "[26 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.arg_cnt_msg", shape: RtShape.Global { ty: "[25 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.arg_parse_msg", shape: RtShape.Global { ty: "[27 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.str_true", shape: RtShape.Global { ty: "[5 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.str_false", shape: RtShape.Global { ty: "[6 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.str_nl", shape: RtShape.Global { ty: "[2 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.chk_miss_fmt", shape: RtShape.Global { ty: "[48 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.chk_prop_fmt", shape: RtShape.Global { ty: "[44 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.chk_v_u64", shape: RtShape.Global { ty: "[5 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.chk_v_i64", shape: RtShape.Global { ty: "[5 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.chk_v_e8", shape: RtShape.Global { ty: "[5 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.chk_v_e16", shape: RtShape.Global { ty: "[6 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.chk_v_nan", shape: RtShape.Global { ty: "[4 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.chk_v_inf", shape: RtShape.Global { ty: "[4 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.chk_v_ninf", shape: RtShape.Global { ty: "[5 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.chk_v_z", shape: RtShape.Global { ty: "[4 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.chk_v_nz", shape: RtShape.Global { ty: "[5 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.chk_opaque", shape: RtShape.Global { ty: "[18 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@__blood_arena_base", shape: RtShape.Global { ty: "ptr", storage: RtStorage.Tls, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_ARENA_BASE, owner: StateOwner.Arena, need_bit: RT_BIT_ARENA_BASE }) } },
+    RtSig { sym: "@__blood_arena_wm", shape: RtShape.Global { ty: "i64", storage: RtStorage.Tls, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_ARENA_WM, owner: StateOwner.Arena, need_bit: RT_BIT_ARENA_WM }) } },
+    RtSig { sym: "@__blood_arena_cap", shape: RtShape.Global { ty: "i64", storage: RtStorage.Constant, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_ARENA_CAP, owner: StateOwner.Arena, need_bit: RT_BIT_ARENA_CAP }) } },
+    RtSig { sym: "%FailTrace", shape: RtShape.Type { body: FAIL_TRACE_TYPE } },
+    RtSig { sym: "@__blood_fail", shape: RtShape.Global { ty: "%FailTrace", storage: RtStorage.Tls, align: 8 } },
+    RtSig { sym: "@.fail_head", shape: RtShape.Global { ty: "[16 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@__blood_argc", shape: RtShape.Global { ty: "i32", storage: RtStorage.Global, align: 4, state: Option.Some(RtStateCell { slot: std.rt.STATE_ARGC, owner: StateOwner.Args, need_bit: NO_NEED_BIT }) } },
+    RtSig { sym: "@__blood_argv", shape: RtShape.Global { ty: "ptr", storage: RtStorage.Global, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_ARGV, owner: StateOwner.Args, need_bit: NO_NEED_BIT }) } },
+    RtSig { sym: "@__blood_buffer_copies", shape: RtShape.Global { ty: "i64", storage: RtStorage.Tls, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_BUFFER_COPIES, owner: StateOwner.Prelude, need_bit: RT_BIT_BUFFER_COPIES }) } },
+    RtSig { sym: "@__blood_copy_deadline", shape: RtShape.Global { ty: "i64", storage: RtStorage.Tls, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_COPY_DEADLINE, owner: StateOwner.Prelude, need_bit: RT_BIT_COPY_DEADLINE }) } },
+    RtSig { sym: "@__blood_environ", shape: RtShape.Global { ty: "ptr", storage: RtStorage.Global, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_ENVIRON, owner: StateOwner.Environment, need_bit: NO_NEED_BIT }) } },
+    RtSig { sym: "@__blood_export_err", shape: RtShape.Export { ty: "[${EXPORT_ERR_BYTES} x i8]", storage: RtStorage.Tls, align: 16 } },
+    RtSig { sym: "@__blood_export_jmp", shape: RtShape.Export { ty: "ptr", storage: RtStorage.Tls, align: 8 } },
+    RtSig { sym: "@__blood_export_empty", shape: RtShape.Export { ty: "[16 x i8]", storage: RtStorage.Constant, align: 16 } },
+    RtSig { sym: "@.blame_host", shape: RtShape.Global { ty: "[7 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.blame_caller", shape: RtShape.Global { ty: "[7 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@.blame_callee", shape: RtShape.Global { ty: "[7 x i8]", storage: RtStorage.String, align: 1 } },
+    RtSig { sym: "@__blood_blame", shape: RtShape.Function { ret: "void", params: "ptr, ptr, i32", attrs: " cold noinline nounwind" } },
+    RtSig { sym: "@__blood_rt_write_err", shape: RtShape.Function { ret: "void", params: "ptr, i64", attrs: " cold noinline nounwind" } },
+    RtSig { sym: "@__blood_rt_write_err_escaped", shape: RtShape.Function { ret: "void", params: "ptr, i64, ptr", attrs: " cold noinline nounwind" } },
+    RtSig { sym: "@__blood_steps_left", shape: RtShape.Global { ty: "i64", storage: RtStorage.Tls, align: 8 } },
+    RtSig { sym: "@__blood_active_scope", shape: RtShape.Global { ty: "ptr", storage: RtStorage.Tls, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_ACTIVE_SCOPE, owner: StateOwner.Prelude, need_bit: NO_NEED_BIT }) } },
+    RtSig { sym: "@__blood_rt_trap", shape: RtShape.Function { ret: "void", params: "i8, i64", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_rt_state_get", shape: RtShape.Function { ret: "i64", params: "i8", attrs: " nounwind" } },
+    RtSig { sym: "@__blood_rt_state_set", shape: RtShape.Function { ret: "void", params: "i8, i64", attrs: " nounwind" } },
+    RtSig { sym: "@__blood_fail_report", shape: RtShape.Function { ret: "void", params: "", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_integer_overflow", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_division_by_zero", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_shift_out_of_bounds", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_bounds_check", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_requires_violation", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_ensures_violation", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_arena_out_of_memory", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_step_budget_exceeded", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_assertion_failed", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_utf8_boundary", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_heap_budget_exceeded", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_callback_off_thread", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_host_memory_limit", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_host_depth_limit", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_buffer_copy_budget_exceeded", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_host_step_limit", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_empty_read", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_use_after_free", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_double_free", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_change_under_view", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_deadlock", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_overflow_among", shape: RtShape.Function { ret: "void", params: "ptr, i32", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_bounds", shape: RtShape.Function { ret: "void", params: "ptr, i64, i64", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_dead_head", shape: RtShape.Global { ty: "ptr", storage: RtStorage.Tls, align: 8 } },
+    RtSig { sym: "@__blood_draining", shape: RtShape.Global { ty: "i1", storage: RtStorage.Tls, align: 0 } },
+    RtSig { sym: "@__blood_schedule_drop", shape: RtShape.Function { ret: "void", params: "ptr nonnull, ptr nonnull", attrs: " noinline nounwind" } },
+    RtSig { sym: "@__blood_cell_alloc", shape: RtShape.Function { ret: "noalias nonnull ptr", params: "i64, i64, ptr", attrs: " nounwind" } },
+    RtSig { sym: "@__blood_cell_free", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " nounwind" } },
+    RtSig { sym: "@__blood_schedule_clone", shape: RtShape.Function { ret: "void", params: "ptr nonnull, ptr nonnull", attrs: " noinline nounwind" } },
+    RtSig { sym: "@__blood_cell_drop", shape: RtShape.Function { ret: "void", params: "ptr, ptr", attrs: " nounwind" } },
+    RtSig { sym: "@__blood_arena_drops", shape: RtShape.Global { ty: "ptr", storage: RtStorage.Tls, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_ARENA_DROPS, owner: StateOwner.Drops, need_bit: RT_BIT_ARENA_DROPS }) } },
+    RtSig { sym: "@__blood_arena_link_drop", shape: RtShape.Function { ret: "void", params: "ptr, i64, ptr, i64, ptr", attrs: " nounwind" } },
+    RtSig { sym: "@__blood_arena_restore", shape: RtShape.Function { ret: "void", params: "i64", attrs: " noinline nounwind" } },
+    RtSig { sym: "@__blood_arena_foreign_exit", shape: RtShape.Function { ret: "void", params: "", attrs: " noinline nounwind" } },
+    RtSig { sym: "@__blood_unwind_write", shape: RtShape.Function { ret: "void", params: "i32, i64, i64, i64, i64, i64", attrs: " cold noinline nounwind" } },
+    RtSig { sym: "@__blood_crash_handler", shape: RtShape.Function { ret: "void", params: "i32, ptr, ptr", attrs: " cold noinline nounwind" } },
+    RtSig { sym: "@__blood_rt_init", shape: RtShape.Function { ret: "void", params: "", attrs: " cold noinline nounwind" } },
+    RtSig { sym: "@__blood_rt_thread_init", shape: RtShape.Function { ret: "void", params: "", attrs: " cold noinline nounwind" } },
+    RtSig { sym: "@__blood_export_enter", shape: RtShape.Function { ret: "void", params: "ptr, ptr, i64", attrs: " nounwind" } },
+    RtSig { sym: "@__blood_export_leave", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " nounwind" } },
+    RtSig { sym: "@blood_rt_run_job", shape: RtShape.Function { ret: "void", params: "i64, i64", attrs: " nounwind" } },
+    RtSig { sym: "@__blood_trap_code", shape: RtShape.Global { ty: "i32", storage: RtStorage.Tls, align: 4 } },
+    RtSig { sym: "@__blood_ctx_restore_head", shape: RtShape.Export { ty: "ptr", storage: RtStorage.Tls, align: 8 } },
+    RtSig { sym: "@__blood_stack_cap_head", shape: RtShape.Export { ty: "ptr", storage: RtStorage.Tls, align: 8 } },
+    RtSig { sym: TEST_SKIP_HOOK_SYM, shape: RtShape.Global { ty: "ptr", storage: RtStorage.Global, align: 8 } },
+]
+
+/// The `RT_SIGS` row for `sym`, or `None` when the table names no such declaration. A runtime
+/// global's LLVM type, storage kind and alignment live in that row alone; readers derive from it.
+pub fn rt_sig(sym: str) -> Option<RtSig> {
+    for row in RT_SIGS {
+        if row.sym == sym { break Option.Some(row.clone()) }
+    } else { Option.None }
+}
+
+/// The LLVM TLS model word for one thread-local at `mode` on `target`. A program or
+/// host-export image on ELF or Mach-O uses initial-exec: a unit reads `__blood_arena_base` on every
+/// allocator fast path, where general-dynamic puts a `__tls_get_addr` call and its callee-saved
+/// spills in front of a GOT-relative offset load. A library keeps the general model: a `dlopen`ed
+/// ELF `.so` with initial-exec TLS needs static TLS space the loader may not have left. COFF
+/// and Wasm stay plain `thread_local` (COFF has no initial-exec model, Wasm is single-threaded).
+pub fn rt_tls_model(mode: RtMode, target: LlvmTarget) -> str {
+    if target_is_coff(target) || target_is_wasm(target) { return "thread_local" }
+    match mode {
+        RtMode.Program | RtMode.HostExport => "thread_local(initialexec)"
+        RtMode.Library | RtMode.Shared | RtMode.Resident => "thread_local"
+    }
+}
+
+/// Whether a unit at `mode` on `target` accesses host-owned runtime thread-locals through
+/// exported accessor functions (`@__blood_tls_addr_*`) instead of direct `external thread_local`
+/// globals. On Mach-O `--emit dylib` (`RtMode.Shared`), `-dynamiclib -Wl,-undefined,dynamic_lookup`
+/// marks host-owned symbols undefined-dynamic-lookup; open-source `ld64` and `ld64.lld` reject
+/// `TLVP_LOAD` / `TLV` relocations against dynamic-lookup symbols, whereas calls to exported
+/// accessor functions defined in the `HostExport` runtime link cleanly on every Mach-O linker.
+pub fn rt_tls_uses_accessor(mode: RtMode, target: LlvmTarget) -> bool {
+    mode is .Shared && target_is_darwin(target)
+}
+
+/// The exported host-runtime TLS accessor symbol for a runtime thread-local global `sym`
+/// (e.g. `@__blood_arena_base` -> `@__blood_tls_addr_arena_base`).
+pub fn rt_tls_accessor_sym(sym: str) -> str {
+    if sym.starts_with("@__blood_") { return "@__blood_tls_addr_${sym[9..]}" }
+    if sym.starts_with("__blood_") { return "@__blood_tls_addr_${sym[8..]}" }
+    "@__blood_tls_addr_${sym}"
+}
+
+/// The LLVM IR declaration of `sym`'s host-runtime TLS accessor function.
+pub fn rt_tls_accessor_decl(sym: str) -> str {
+    "declare ptr ${rt_tls_accessor_sym(sym)}() nounwind"
+}
+
+/// Whether `row` in `RT_SIGS` declares a thread-local runtime global.
+priv fn rt_sig_is_tls(row: RtSig) -> bool {
+    match row.shape {
+        .Global { storage, .. } => storage is .Tls
+        .Export { storage, .. } => storage is .Tls
+        _ => false
+    }
+}
+
+/// Whether `sym` is a runtime thread-local in `RT_SIGS`, including C-export recovery state.
+pub fn rt_tls_sym(sym: str) -> bool {
+    if !sym.starts_with("@__blood_") { return false }
+    for row in RT_SIGS {
+        if row.sym == sym { break rt_sig_is_tls(row) }
+    } else { false }
+}
+
+/// Canonical ordered list of every host-owned runtime thread-local symbol: every `RtStorage.Tls`
+/// row in `RT_SIGS` followed by every TLS singleton in [[rt_singleton]].
+pub fn rt_shared_tls_syms() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for row in RT_SIGS {
+        if rt_sig_is_tls(row) { out.push(row.sym.clone()) }
+    }
+    for s in [RtSingleton.Root, .Tls, .Tid] {
+        let row = rt_singleton(s)
+        if row.tls { out.push(row.sym.clone()) }
+    }
+    out
+}
+
+/// The alternate LLVM declaration symbol key emitted for `row` when it differs from `row.sym`
+/// (an `RT_SIGS` thread-local lowered to a host accessor function), or `.None` when `row` emits
+/// under `row.sym` directly.
+priv fn rt_decl_alt_emit_key(row: UnitRtDecl) -> Option<str> {
+    if row.kind is .RuntimeFn && rt_tls_sym(row.sym) {
+        .Some(rt_tls_accessor_sym(row.sym))
+    } else {
+        .None
+    }
+}
+
+/// The LLVM declaration symbol key emitted for `row`: the accessor symbol when `row` lowers an
+/// `RT_SIGS` thread-local to a host accessor function, or `row.sym` otherwise.
+pub fn rt_decl_emit_key(row: UnitRtDecl) -> str {
+    rt_decl_alt_emit_key(row) ?? row.sym.clone()
+}
+
+/// The LLVM IR call expression yielding the `ptr` to runtime thread-local `sym` at `mode`/`target`:
+/// either `call ptr @__blood_tls_addr_<stem>()` (Mach-O `RtMode.Shared`) or
+/// `call ptr @llvm.threadlocal.address.p0(ptr <sym>)`.
+pub fn rt_tls_addr_call(mode: RtMode, target: LlvmTarget, sym: str) -> str {
+    if rt_tls_uses_accessor(mode, target) {
+        "call ptr ${rt_tls_accessor_sym(sym)}()"
+    } else {
+        "call ptr @llvm.threadlocal.address.p0(ptr $sym)"
+    }
+}
+
+/// A unit's declaration row for a runtime `Export` thread-local (`@__blood_export_jmp`,
+/// `@__blood_ctx_restore_head`, `@__blood_stack_cap_head`) at `mode` on `target`: an accessor
+/// function declaration on Mach-O `RtMode.Shared`, or the external global declaration otherwise.
+pub fn rt_export_tls_row(mode: RtMode, target: LlvmTarget, sym: str) -> Option<EmitRow> {
+    let .Some(sig) = rt_sig(sym) else { return .None }
+    let .Export { storage, .. } = sig.shape else { return .None }
+    if storage is .Tls && rt_tls_uses_accessor(mode, target) {
+        .Some(decl_row(rt_tls_accessor_sym(sym), rt_tls_accessor_decl(sym)))
+    } else {
+        match rt_export_global_decl_for(mode, target, sym) {
+            .Some(line) => .Some(external_global_row(sym, line))
+            .None => .None
+        }
+    }
+}
+
+priv fn rt_global_line(mode: RtMode, target: LlvmTarget, sym: str, link_pfx: str, ty: str, storage: RtStorage, init_sfx: str, align: u64) -> str {
+    let kind = match storage {
+        RtStorage.Global => "global"
+        RtStorage.Tls => "${rt_tls_model(mode, target)} global"
+        RtStorage.Constant => "constant"
+        RtStorage.String => "unnamed_addr constant"
+    }
+    let out = "${sym} = ${link_pfx}$kind $ty${init_sfx}"
+    if align != 0 { out.push(", align $align") }
+    out
+}
+
+/// A runtime global's declaration at `mode` on `target`: the TLS model word and storage kind
+/// come from the same `RT_SIGS` row that [[rt_global_def]] defines, so a declaration and its
+/// definition always agree.
+pub fn rt_global_decl_for(mode: RtMode, target: LlvmTarget, sym: str, ty: str, storage: RtStorage, align: u64) -> str {
+    // On ELF, a hidden declaration can leave a bare .hidden directive when LLVM
+    // drops the last TLS access at -O0. GNU ld rejects that untyped symbol.
+    // Keep the definition hidden and express local binding here with dso_local.
+    let vis = rt_visibility(mode)
+    let binding = if storage is .Tls && target_profile(target).obj_format is .Elf && vis == "hidden " {
+        "dso_local "
+    } else { vis }
+    rt_global_line(mode, target, sym, "external ${binding}", ty, storage, "", align)
+}
+
+/// [[rt_global_decl_for]] at the Linux ELF default for target-unaware callers.
+pub fn rt_global_decl(mode: RtMode, sym: str, ty: str, storage: RtStorage, align: u64) -> str {
+    rt_global_decl_for(mode, LlvmTarget.X86_64Linux, sym, ty, storage, align)
+}
+
+/// A unit's declaration of a runtime `Export` global (`@__blood_export_jmp`, `@__blood_export_err`)
+/// for any mode on `target`, including a Program that `runtime_decls` leaves the row out of: the
+/// row still owns the type, storage and alignment, so a wrapper's own declaration can never
+/// disagree with it.
+pub fn rt_export_global_decl_for(mode: RtMode, target: LlvmTarget, sym: str) -> Option<str> {
+    let Option.Some(sig) = rt_sig(sym) else { return Option.None }
+    let RtShape.Export { ty, storage, align } = sig.shape else { return Option.None }
+    Option.Some(rt_global_decl_for(mode, target, sym, ty, storage, align))
+}
+
+/// Process-wide hook (`i32 (ptr, i64)`) installed by a hosted `TestBatch` `main` once
+/// `BLOOD_TEST_DONE` is captured; `null` in standalone programs, libraries, and Wasm.
+priv const TEST_SKIP_HOOK_SYM: str = "@__blood_test_skip_hook"
+
+/// Declaration line for [[TEST_SKIP_HOOK_SYM]] derived from its `RT_SIGS` row when `rt_decls`
+/// omits it, or `.None` when already declared.
+priv fn missing_test_skip_hook_decl(rt_decls: Vec<UnitRtDecl>, mode: RtMode, target: LlvmTarget) -> Option<str> {
+    for row in rt_decls {
+        if row.sym == TEST_SKIP_HOOK_SYM { return .None }
+    }
+    let .Some(sig) = rt_sig(TEST_SKIP_HOOK_SYM) else { return .None }
+    let .Global { ty, storage, align, .. } = sig.shape else { return .None }
+    .Some(rt_global_decl_for(mode, target, TEST_SKIP_HOOK_SYM, ty, storage, align))
+}
+
+/// One runtime global's definition line, with its LLVM type, storage kind and alignment taken
+/// from the `RT_SIGS` row that also declares it: a definition and a shard's declaration can never
+/// state different types or TLS models. `link` is the definition's linkage prefix and `init` its
+/// initial value.
+pub fn rt_global_def(mode: RtMode, target: LlvmTarget, link: str, sym: str, init: str) -> Option<str> {
+    let Option.Some(sig) = rt_sig(sym) else { return Option.None }
+    let (ty, storage, align) = match sig.shape {
+        RtShape.Global { ty, storage, align, .. } => (ty, storage, align),
+        RtShape.Export { ty, storage, align } => (ty, storage, align),
+        _ => return Option.None,
+    }
+    Option.Some(rt_global_line(mode, target, sym, link, ty, storage, " $init", align))
+}
+
+/// Append `sym`'s definition (`init` its initial value) to `out`. A symbol with no `RT_SIGS` row
+/// writes nothing here and also declares nothing, so the gap surfaces on the first IR test.
+pub fn push_rt_global_def(mut out: str, mode: RtMode, target: LlvmTarget, link: str, sym: str, init: str) {
+    if rt_global_def(mode, target, link, sym, init) is Option.Some(line) { out.push("${line}\n") }
+}
+
+pub fn runtime_decls(mode: RtMode) -> Vec<UnitRtDecl> { runtime_decls_for(mode, PtrWidth.B64) }
+
+/// Target-aware runtime declarations: the TLS model word depends on `mode` and `target`.
+pub fn runtime_decls_for_target(mode: RtMode, target: LlvmTarget) -> Vec<UnitRtDecl> {
+    if target is LlvmTarget.X86_64Linux { return runtime_decls(mode) }
+    runtime_decls_at(mode, PtrWidth.B64, target)
+}
+
+/// Target pointer-width and TLS-model variant of [[runtime_decls]].
+pub fn runtime_decls_for(mode: RtMode, ptr: PtrWidth) -> Vec<UnitRtDecl> {
+    runtime_decls_at(mode, ptr, LlvmTarget.X86_64Linux)
+}
+
+priv fn runtime_decls_at(mode: RtMode, ptr: PtrWidth, target: LlvmTarget) -> Vec<UnitRtDecl> {
+    let out: Vec<UnitRtDecl> = Vec.new()
+    for i in 0..RT_SIGS.len() {
+        let row = RT_SIGS[i]
+        if row.shape is .Export { .. } && (mode is .Program || mode is .Resident) { continue }
+        let (kind, line, type_deps): (UnitRtKind, str, Vec<str>) = match row.shape {
+            RtShape.Type { body } => (UnitRtKind.NamedType, "${row.sym} = type $body", [])
+            .Global { ty, storage, align, .. } | .Export { ty, storage, align } => {
+                if storage is .Tls && rt_tls_uses_accessor(mode, target) {
+                    (UnitRtKind.RuntimeFn, rt_tls_accessor_decl(row.sym), [])
+                } else {
+                    let deps: Vec<str> = if ty.starts_with("%") { [ty.clone()] } else { [] }
+                    (UnitRtKind.ExternalGlobal, rt_global_decl_for(mode, target, row.sym, ty, storage, align), deps)
+                }
+            }
+            RtShape.Function { ret, params, attrs } => {
+                // On Darwin an inline job inside `@blood_rt_run_job` can raise an Objective-C
+                // exception, so callers must not see `nounwind` and elide enclosing `invoke` pads.
+                let fn_attrs: str = if target_is_darwin(target) && row.sym == "@blood_rt_run_job" { "" } else { attrs }
+                (UnitRtKind.RuntimeFn, "declare ${rt_visibility(mode)}$ret ${row.sym}($params)${fn_attrs}", [])
+            }
+        }
+        out.push(UnitRtDecl { sym: row.sym.clone(), line, kind, type_deps })
+    }
+    out
+}
+
+/// Append the runtime C declaration of each symbol in `syms` present in [[C_RT_SIGS]],
+/// resolved for `target`'s pointer width and `nonlazybind` policy.
+priv fn push_c_decls(mut set: Vec<EmitRow>, syms: [str], target: LlvmTarget) {
+    let ptr = target_ptr_width(target)
+    let suffix = c_nonlazybind_attr(target)
+    for sym in syms {
+        if c_rt_sig_index(sym) is .Some(i) {
+            let decl = match ptr {
+                .B64 => c_sig_format("declare ", C_RT_SIGS[i], suffix)
+                .B32 => c_sig_format("declare ", C_RT_SIGS_32[i], suffix)
+            }
+            set.push(c_decl(sym, decl))
+        }
+    }
+}

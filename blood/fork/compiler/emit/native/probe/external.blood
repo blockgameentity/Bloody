@@ -1,0 +1,1171 @@
+/// External `allow_ffi` package confinement (source fields and depfile checks) and
+/// MSVC x86/x86_64 preprocessed inline-asm scanning for `native/probe.blood`.
+namespace blood.emit;
+
+priv fn np_ext_label(pkg: str) -> str { if pkg != "" { pkg.clone() } else { "<external>" } }
+
+priv fn np_external_root(pkg: str, confine_root: str, src_path: str, mut memo: NativeProbeMemo) -> Result<(str, str), str> needs { std.os.Libc } {
+    let label = np_ext_label(pkg)
+    let is_dir = np_stat_follow(confine_root) is .Some(st) && st.kind is std.sys.FileKind.Dir
+    let .Some(canon) = np_canon_path(mut memo, confine_root) else {
+        return .Err("refused external package `$label` ($src_path): invalid package root `$confine_root`")
+    }
+    if !is_dir || np_is_fs_root(canon) {
+        return .Err("refused external package `$label` ($src_path): invalid package root `$confine_root`")
+    }
+    .Ok((canon.clone(), np_cmp_key(canon)))
+}
+
+/// Borrowed external-package path context shared by the external confinement checks.
+priv struct NpExternalPathCtx {
+    priv label: view str
+    priv src_path: view str
+    priv canon_root: view str
+    priv root_key: view str
+}
+
+priv fn np_check_external_search_dir(
+    ctx: NpExternalPathCtx,
+    sys_roots: Vec<str>,
+    exact_sys_dir: Option<str>,
+    raw: str,
+    mut memo: NativeProbeMemo,
+) -> Option<str> needs { std.os.Libc } {
+    let label = ctx.label
+    let src_path = ctx.src_path
+    let canon_root = ctx.canon_root
+    let root_key = ctx.root_key
+    if raw == "" || raw.starts_with("=") {
+        return .Some("refused external package `$label` ($src_path): include directory `$raw` is outside package root `$canon_root`")
+    }
+    let .Some(canon) = np_canon_path(mut memo, raw) else {
+        return .Some("refused external package `$label` ($src_path): could not resolve include directory `$raw`")
+    }
+    let key = np_cmp_key(canon)
+    if np_path_within(root_key, key)
+        || np_is_system_header_path_for(sys_roots, key, std.os.windows())
+        || (exact_sys_dir is .Some(ek) && key == ek) {
+        return .None
+    }
+    .Some("refused external package `$label` ($src_path): include directory `$raw` resolves outside package root `$canon_root` (to `$canon`)")
+}
+
+priv fn np_has_external_c_ext(path: str) -> bool {
+    path.ends_with(".c") || path.ends_with(".m")
+}
+
+/// Whether `triple` targets 32- or 64-bit x86 Windows MSVC, where Clang defaults `-fms-extensions`
+/// on and drops `-fno-asm-blocks` (allowing `__asm { .incbin ... }` / `_asm` blocks).
+priv fn np_is_msvc_x86_triple(triple: str) -> bool needs { std.os.Libc } {
+    let trimmed = triple.trim()
+    if cc_target_resolved(trimmed) is Option.Some(t) {
+        return t.is_windows() && t.env() is compiler.ParsedEnv.Msvc && t.arch() is compiler.TargetArch.X86_64
+    }
+    if trimmed == "" { return false }
+    let low = std.text.lower(trimmed)
+    let is_win_msvc = low.contains("msvc")
+        || ((low.contains("windows") || low.contains("win32") || low.contains("win64")) && !low.contains("gnu"))
+    if !is_win_msvc { return false }
+    let parts = low.split("-")
+    let arch = if parts.len() > 0 { parts[0].clone() } else { "" }
+    arch == "x86_64" || arch == "x86_64h" || arch == "amd64" || arch == "x86"
+        || arch == "i386" || arch == "i486" || arch == "i586" || arch == "i686"
+}
+
+/// Whether `plan` targets x86/x86_64 Windows MSVC (honoring `plan.target_flag`, `plan.cc.flags`
+/// `--target`/`-target`, and `plan.cc.target`, including cross-compiles from non-Windows hosts).
+priv fn np_is_msvc_x86_target(plan: NativePlan) -> bool needs { std.os.Libc } {
+    np_is_msvc_x86_triple(np_plan_target_triple(plan))
+}
+
+priv fn np_is_hws(b: u8) -> bool { b == ' ' || b == '\t' || b == 11u8 || b == 12u8 }
+
+priv fn np_is_c_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn np_is_c_hex_letter(b: u8) -> bool { (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+priv fn np_is_c_ident_start(b: u8) -> bool {
+    blood.drive_core.ascii_is_alpha(b) || b == '_' || b == '$'
+}
+
+priv fn np_is_c_ident_cont(b: u8) -> bool {
+    np_is_c_ident_start(b) || np_is_c_digit(b)
+}
+
+priv fn np_line_ends_with_splice(bytes: [u8], ls: u64, le: u64) -> bool {
+    let end = le
+    while end > ls && np_is_hws(bytes[end - 1]) { end -= 1 }
+    if end > ls && bytes[end - 1] == '\\' { return true }
+    end >= ls + 3 && bytes[end - 3] == '?' && bytes[end - 2] == '?' && bytes[end - 1] == '/'
+}
+
+/// How strictly `np_scan_preprocessed_no_asm_mode` treats inline assembly keywords.
+@derive(Copy, Eq)
+priv enum AsmScanPolicy {
+    /// Reject every inline assembly keyword (external MSVC x86 confinement).
+    Strict
+    /// Allow only single-line plain symbol-label strings and empty-template barriers
+    /// that cannot reference external files (local native object caching).
+    AllowSafeLocal
+}
+
+/// Skip a local-source inline assembly statement that cannot read another file, starting just
+/// after `asm` / `__asm` / `__asm__` (`after_kw`), and answer the index just past its closing
+/// `)`. Accepts non-volatile plain identifier-only string literals (`asm("_open"
+/// "$DARWIN_EXTSN")`, `__asm__("")`, and, without checking declaration context, bare
+/// identifier-only `asm("nop")`, none of which can reference a file), and empty-template compiler
+/// barriers (`asm volatile("" ::: "memory")`, with optional `"cc"`), and rejects every other
+/// `asm` form.
+priv fn skip_safe_local_asm(bytes: [u8], after_kw: u64, le: u64) -> Option<u64> {
+    let i = after_kw
+    while i < le && np_is_hws(bytes[i]) { i += 1 }
+    let saw_qual = false
+    while i < le {
+        let end = i
+        while end < le && np_is_c_ident_cont(bytes[end]) { end += 1 }
+        if end == i { break }
+        let is_qual = np_ascii_str(bytes[i..end]) is .Some(q)
+            && (q == "volatile" || q == "__volatile" || q == "__volatile__")
+        if !is_qual { break }
+        saw_qual = true
+        i = end
+        while i < le && np_is_hws(bytes[i]) { i += 1 }
+    }
+    if i >= le || bytes[i] != '(' { return .None }
+    i += 1
+    while i < le && np_is_hws(bytes[i]) { i += 1 }
+    let nlit: u64 = 0
+    let all_empty = true
+    while i < le && bytes[i] == '"' {
+        i += 1
+        let len: u64 = 0
+        let closed = false
+        while i < le {
+            let b = bytes[i]
+            if b == '"' { i += 1; closed = true; break }
+            if !np_is_c_ident_cont(b) { return .None }
+            len += 1
+            i += 1
+        }
+        if !closed { return .None }
+        nlit += 1
+        if len > 0 { all_empty = false }
+        while i < le && np_is_hws(bytes[i]) { i += 1 }
+    }
+    if nlit == 0 || i >= le { return .None }
+    if bytes[i] == ')' {
+        if all_empty || !saw_qual { return .Some(i + 1) }
+        return .None
+    }
+    if all_empty && bytes[i] == ':' {
+        i += 1
+        while i < le && np_is_hws(bytes[i]) { i += 1 }
+        if i < le && bytes[i] == ':' {
+            i += 1
+            while i < le && np_is_hws(bytes[i]) { i += 1 }
+            if i < le && bytes[i] == ':' {
+                i += 1
+                while i < le && np_is_hws(bytes[i]) { i += 1 }
+                if i < le && bytes[i] == '"' {
+                    let more = true
+                    while more {
+                        if i >= le || bytes[i] != '"' { return .None }
+                        i += 1
+                        let start = i
+                        while i < le && bytes[i] != '"' { i += 1 }
+                        if i >= le { return .None }
+                        let ok = np_ascii_str(bytes[start..i]) is .Some(cl)
+                            && (cl == "memory" || cl == "cc")
+                        if !ok { return .None }
+                        i += 1
+                        while i < le && np_is_hws(bytes[i]) { i += 1 }
+                        if i < le && bytes[i] == ',' {
+                            i += 1
+                            while i < le && np_is_hws(bytes[i]) { i += 1 }
+                        } else {
+                            more = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if i < le && bytes[i] == ')' { return .Some(i + 1) }
+    .None
+}
+
+/// Scan one non-directive line of preprocessed C/ObjC output. When `allow_digsep` is true, C23
+/// digit separators (`'`) inside numeric tokens are consumed and reported in the first returned
+/// flag. When `allow_p_exp` is false (C89/C90/GNU89/GNU90/`-ansi`), `[pP][+-]` splits before
+/// `+/-` unless the token is a `0x`/`0X` hex literal with no `_` seen yet, matching Clang's MSVC
+/// lexer; any `[pP][+-]` subject to that C89 split sets the second returned flag so unknown-`-std`
+/// callers re-scan under both pre-C23 (`allow_digsep: false, allow_p_exp: true`) and C89
+/// (`allow_digsep: false, allow_p_exp: false`) rules.
+priv fn np_scan_c_line_no_asm(
+    bytes: [u8],
+    start_i: u64,
+    le: u64,
+    allow_digsep: bool,
+    allow_p_exp: bool,
+    allow_unterm: bool,
+    policy: AsmScanPolicy = .Strict,
+) -> (Option<str>, bool, bool) {
+    let i = start_i
+    let saw_digsep = false
+    let saw_p_exp = false
+    while i < le {
+        let b = bytes[i]
+        if np_is_c_digit(b) || (b == '.' && i + 1 < le && np_is_c_digit(bytes[i + 1])) {
+            let is_hex = b == '0' && i + 1 < le && (bytes[i + 1] == 'x' || bytes[i + 1] == 'X')
+            let saw_underscore = false
+            let in_exp = false
+            if b == '.' || is_hex { i += 2 } else { i += 1 }
+            while i < le {
+                let c = bytes[i]
+                if c == '\'' {
+                    if !allow_digsep { break }
+                    let allow_hex = is_hex && !in_exp
+                    let prev = bytes[i - 1]
+                    let prev_ok = np_is_c_digit(prev) || (allow_hex && np_is_c_hex_letter(prev))
+                    if !prev_ok || i + 1 >= le {
+                        return (Option.Some("unexpected apostrophe in numeric token"), saw_digsep, saw_p_exp)
+                    }
+                    let nxt = bytes[i + 1]
+                    let nxt_ok = np_is_c_digit(nxt) || (allow_hex && np_is_c_hex_letter(nxt))
+                    if !nxt_ok {
+                        return (Option.Some("unexpected apostrophe in numeric token"), saw_digsep, saw_p_exp)
+                    }
+                    saw_digsep = true
+                    // Advance by 1 so the following digit (e.g. hex `e` in `0x1'e+__asm`) is still
+                    // inspected by the `[eEpP][+-]` check on the next iteration.
+                    i += 1
+                    continue
+                }
+                let is_e = c == 'e' || c == 'E'
+                let is_p = c == 'p' || c == 'P'
+                if is_e || is_p {
+                    if is_p || !is_hex { in_exp = true }
+                    if i + 1 < le && (bytes[i + 1] == '+' || bytes[i + 1] == '-') {
+                        // Reject `[eEpP][+-]'` unconditionally to prevent quote-parity desync.
+                        if i + 2 < le && bytes[i + 2] == '\'' {
+                            return (Option.Some("unexpected apostrophe in numeric token"), saw_digsep, saw_p_exp)
+                        }
+                        let c89_splits_p = is_p && (!is_hex || saw_underscore)
+                        if c89_splits_p { saw_p_exp = true }
+                        // Clang's MSVC lexer splits `[eEpP][+-]` before `+/-` when `is_hex && is_e`
+                        // (including `0x1e+__asm`, `0x1'e+__asm`, and `0x1p+1e+__asm`), and also in
+                        // C89/C90/GNU89/GNU90/`-ansi` (`!allow_p_exp`) when
+                        // `is_p && (!is_hex || saw_underscore)` (e.g. `1p+__asm`, `.1p+__asm`,
+                        // `0x1_p+__asm`, `0x1p+1_p+__asm`, while `0x1p+1e+__asm` stays inside the
+                        // hex pp-number through `p+` and splits at `e+`). Every other `[eEpP][+-]`
+                        // stays inside the pp-number (with `in_exp = true` above so `0x1p+a'1` /
+                        // `1e+a'1` / `1p+a'1` / `1e+.'1` fail `prev_ok` on `'`).
+                        if (is_hex && is_e) || (!allow_p_exp && c89_splits_p) {
+                            i += 1
+                            break
+                        }
+                        i += 2
+                        continue
+                    }
+                }
+                if (np_is_c_ident_cont(c) && c != '$') || c == '.' {
+                    if c == '_' { saw_underscore = true }
+                    i += 1
+                    continue
+                }
+                break
+            }
+        } else if b == '"' || b == '\'' {
+            let q = b
+            i += 1
+            let closed = false
+            while i < le {
+                if bytes[i] == '\\' {
+                    if i + 1 >= le {
+                        return (Option.Some("unterminated escape in preprocessed literal"), saw_digsep, saw_p_exp)
+                    }
+                    i += 2
+                    continue
+                }
+                if bytes[i] == q { i += 1; closed = true; break }
+                i += 1
+            }
+            if !closed && !allow_unterm {
+                return (Option.Some("unterminated literal in preprocessed output"), saw_digsep, saw_p_exp)
+            }
+        } else if b == '\\' {
+            return (Option.Some("unexpected backslash in preprocessed output"), saw_digsep, saw_p_exp)
+        } else if b == 0u8 {
+            return (Option.Some("unexpected NUL byte in preprocessed output"), saw_digsep, saw_p_exp)
+        } else if b >= 128u8 {
+            // Non-ASCII bytes inside string/char literals are skipped above; outside literals,
+            // Clang splits Unicode whitespace (e.g. U+00A0 before `__asm` or `#embed`), invalid
+            // UTF-8 (`\xff`), and non-XID codepoints into separate tokens during error recovery,
+            // so fail closed instead of merging them into surrounding ASCII identifiers.
+            return (Option.Some("unexpected non-ASCII byte outside string or character literal in preprocessed output"), saw_digsep, saw_p_exp)
+        } else if b == '?' && i + 2 < le && bytes[i + 1] == '?' && (bytes[i + 2] == '=' || bytes[i + 2] == '/') {
+            return (Option.Some("unexpected trigraph in preprocessed output"), saw_digsep, saw_p_exp)
+        } else if np_is_c_ident_start(b) {
+            let start = i
+            i += 1
+            while i < le && np_is_c_ident_cont(bytes[i]) { i += 1 }
+            if np_ascii_str(bytes[start..i]) is .Some(tok) {
+                if tok == "__asm" || tok == "_asm" || tok == "asm" || tok == "__asm__" {
+                    if policy is .AllowSafeLocal && tok != "_asm" {
+                        if skip_safe_local_asm(bytes, i, le) is .Some(after) {
+                            i = after
+                            continue
+                        }
+                    }
+                    return (Option.Some("inline assembly keyword `$tok` is not allowed on MSVC x86 targets"), saw_digsep, saw_p_exp)
+                }
+                if i < le && bytes[i] == '"' && (tok == "R" || tok == "LR" || tok == "uR" || tok == "UR" || tok == "u8R") {
+                    return (Option.Some("raw string literal is not allowed in external C on MSVC x86 targets"), saw_digsep, saw_p_exp)
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    (Option.None, saw_digsep, saw_p_exp)
+}
+
+priv enum NpDigsepMode {
+    Both,
+    C23,
+    PreC23,
+    C89,
+}
+
+priv fn np_classify_std(s: str) -> NpDigsepMode {
+    if s == "c23" || s == "gnu23" || s == "c2x" || s == "gnu2x" || s == "iso9899:2024" || s == "c2y" || s == "gnu2y" {
+        NpDigsepMode.C23
+    } else if s == "c89" || s == "c90" || s == "iso9899:1990" || s == "iso9899:199409"
+        || s == "gnu89" || s == "gnu90" {
+        NpDigsepMode.C89
+    } else if s == "c99" || s == "c9x" || s == "iso9899:1999"
+        || s == "c11" || s == "c1x" || s == "iso9899:2011"
+        || s == "c17" || s == "c18" || s == "iso9899:2017" || s == "iso9899:2018"
+        || s == "gnu99" || s == "gnu9x"
+        || s == "gnu11" || s == "gnu1x" || s == "gnu17" || s == "gnu18" {
+        NpDigsepMode.PreC23
+    } else {
+        NpDigsepMode.Both
+    }
+}
+
+priv fn np_digsep_mode(flags: Vec<str>) -> NpDigsepMode {
+    let mode = NpDigsepMode.Both
+    let i: u64 = 0
+    while i < flags.len() {
+        let f = flags[i]
+        if (f == "--std" || f == "-std") && i + 1 < flags.len() {
+            mode = np_classify_std(flags[i + 1])
+            i += 2
+            continue
+        }
+        if np_flag_takes_next_arg(f) && i + 1 < flags.len() {
+            i += 2
+            continue
+        }
+        if f == "-ansi" {
+            mode = NpDigsepMode.C89
+        } else if f.starts_with("-std=") {
+            mode = np_classify_std(f[5u64..f.len])
+        } else if f.starts_with("--std=") {
+            mode = np_classify_std(f[6u64..f.len])
+        }
+        i += 1
+    }
+    mode
+}
+
+priv fn np_scan_preprocessed_no_asm_mode(
+    bytes: [u8],
+    mode: NpDigsepMode,
+    policy: AsmScanPolicy = .Strict,
+) -> Option<str> {
+    let n = bytes.len()
+    let pos: u64 = 0
+    while pos < n {
+        let ls = pos
+        while pos < n && bytes[pos] != '\n' && bytes[pos] != '\r' { pos += 1 }
+        let le = pos
+        if pos < n {
+            if bytes[pos] == '\r' && pos + 1 < n && bytes[pos + 1] == '\n' { pos += 2 } else { pos += 1 }
+        }
+        let i = ls
+        while i < le && np_is_hws(bytes[i]) { i += 1 }
+        if i >= le { continue }
+        if bytes[i] == '%' && i + 1 < le && bytes[i + 1] == ':' {
+            return .Some("unexpected preprocessor digraph `%:` in preprocessed output")
+        }
+        if bytes[i] == '#' {
+            if np_line_ends_with_splice(bytes, i, le) {
+                return .Some("unexpected line splice in preprocessed directive")
+            }
+            if i + 2 < le && bytes[i + 1] == ' ' && bytes[i + 2] >= '0' && bytes[i + 2] <= '9' {
+                continue
+            }
+            if i + 7 <= le && (np_ascii_str(bytes[i..(i + 7)]) is .Some(pg) && pg == "#pragma")
+                && (i + 7 == le || np_is_hws(bytes[i + 7])) {
+                continue
+            }
+            return .Some("unexpected preprocessor directive in preprocessed output")
+        }
+        if mode is NpDigsepMode.C89 {
+            let (err, _, _) = np_scan_c_line_no_asm(bytes, i, le, false, false, false, policy)
+            if err is .Some(why) { return .Some(why) }
+        } else if mode is NpDigsepMode.PreC23 {
+            let (err, _, _) = np_scan_c_line_no_asm(bytes, i, le, false, true, false, policy)
+            if err is .Some(why) { return .Some(why) }
+        } else {
+            let (err, saw_digsep, saw_p_exp) = np_scan_c_line_no_asm(bytes, i, le, true, true, false, policy)
+            if err is .Some(why) { return .Some(why) }
+            if mode is NpDigsepMode.Both {
+                let need_c89 = saw_p_exp
+                if saw_digsep {
+                    let (err2, _, saw_p_exp2) = np_scan_c_line_no_asm(bytes, i, le, false, true, true, policy)
+                    if err2 is .Some(why) { return .Some(why) }
+                    need_c89 = saw_p_exp2
+                }
+                if need_c89 {
+                    let (err3, _, _) = np_scan_c_line_no_asm(bytes, i, le, false, false, saw_digsep, policy)
+                    if err3 is .Some(why) { return .Some(why) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Scan preprocessed `clang -E` output (`.i`) for an external MSVC x86/x86_64 unit. Rejects
+/// `asm` / `_asm` / `__asm` / `__asm__` and raw string literals (`R"..."` / `LR"..."` / `uR"..."`
+/// / `UR"..."` / `u8R"..."`) on every line (never trusting linemarker flag `3`, since raw
+/// `# 1 "/usr/include/x.h" 3` and `#pragma GCC system_header` can be forged in user files), plus
+/// any preprocessor directive other than strict `# <digit>...` linemarkers or `#pragma`, `%:`
+/// digraphs, and raw backslashes / `??=` / `??/` outside string/char literals (since
+/// `clang -x cpp-output` still executes `#include` and `%:include`).
+priv fn np_scan_preprocessed_no_asm_for(
+    bytes: [u8],
+    flags: Vec<str>,
+    policy: AsmScanPolicy = .Strict,
+) -> Option<str> {
+    np_scan_preprocessed_no_asm_mode(bytes, np_digsep_mode(flags), policy)
+}
+
+/// Whether a preprocessor flag selects comment retention, a preprocessed input, or traditional
+/// preprocessing, any of which can hide a local assembly read from the `-MD` depfile scan.
+priv fn local_cpp_override_flag(f: str) -> bool {
+    f == "-C" || f == "-CC" || f == "-fpreprocessed"
+        || f == "-traditional-cpp" || f == "-traditional"
+        || f == "-frewrite-includes" || f == "-frewrite-imports"
+        || f == "-Eonly" || f == "-fsyntax-only"
+        || f == "-dM" || f == "-dD" || f == "-dN" || f == "-dI"
+}
+
+/// Max preprocessed local `.i` size read for the asm scan; larger files fail closed as
+/// uncacheable so huge `#embed` or macro expansions cannot spike memory.
+priv const LOCAL_PP_SCAN_MAX_BYTES: u64 = 64 * 1024 * 1024
+
+/// Which local flag hazard a scan checks: cache-denylisted flags, Clang module flags, or flags
+/// that suppress or hide the probe's `[-Wdate-time]` / `[-Wpch-date-time]` diagnostic marker.
+@derive(Copy)
+priv enum LocalFlagCheck {
+    Uncacheable
+    Module
+    DateTimeMute
+}
+
+priv fn local_uncacheable_flag(f: str) -> bool {
+    f.starts_with("-x") || f == "--language" || f.starts_with("--language=")
+        || local_cpp_override_flag(f)
+        || f == "-load" || f == "-plugin" || f == "-add-plugin"
+        || f == "-Xassembler" || f.starts_with("-Wa,")
+        || f == "-no-integrated-as" || f == "-fno-integrated-as"
+}
+
+/// Flags that suppress or reformat `[-Wdate-time]` even when placed before the probe's trailing
+/// `NATIVE_DATE_TIME_FLAGS` (both directly and when forwarded).
+priv fn local_date_time_mute_flag(f: str) -> bool {
+    f == "-w" || f == "--no-warnings"
+        || (f.starts_with("-fdiagnostics-show-category") && f != "-fdiagnostics-show-category=none")
+        || (f.starts_with("-fdiagnostics-format") && f != "-fdiagnostics-format=clang")
+        || f.starts_with("--warning-suppression-mappings")
+        || f.starts_with("-warning-suppression-mappings")
+        || f == "-verify" || f.starts_with("-verify=")
+        || f.starts_with("-verify-ignore-unexpected")
+        || f == "-fdirectives-only"
+}
+
+/// Flags overridden by the probe's trailing `NATIVE_DATE_TIME_FLAGS` at driver top level, but able
+/// to silence or drop `[-Wdate-time]` when forwarded to `-cc1` or the preprocessor.
+priv fn local_forwarded_date_time_mute_flag(f: str) -> bool {
+    f == "-Wno-date-time" || f == "-Wno-pch-date-time" || f == "-Wno-everything"
+        || f == "-fno-diagnostics-show-option"
+}
+
+priv fn local_flag_matches(f: str, check: LocalFlagCheck) -> bool {
+    match check {
+        .Uncacheable => local_uncacheable_flag(f)
+        .Module => np_is_module_flag(f)
+        .DateTimeMute => local_date_time_mute_flag(f)
+    }
+}
+
+priv fn local_forwarded_flag_matches(f: str, check: LocalFlagCheck) -> bool {
+    if local_flag_matches(f, check) { return true }
+    check is .DateTimeMute && local_forwarded_date_time_mute_flag(f)
+}
+
+priv fn local_wp_matches(raw: str, check: LocalFlagCheck) -> bool {
+    for seg in raw[4..raw.len()].clone().split(",") {
+        if np_is_cc_forwarder(seg) || seg.starts_with("-Xclang=") {
+            return true
+        }
+        if local_forwarded_flag_matches(seg, check) { return true }
+    }
+    false
+}
+
+priv fn local_forwarded_arg_matches(arg: str, check: LocalFlagCheck) -> bool {
+    if np_is_cc_forwarder(arg) || arg.starts_with("-Xclang=") { return true }
+    if arg.starts_with("-Wp,") { return local_wp_matches(arg, check) }
+    local_forwarded_flag_matches(arg, check)
+}
+
+priv fn local_wp_all_embed_dirs(raw: str) -> bool {
+    for seg in raw[4..raw.len()].clone().split(",") {
+        if !seg.starts_with(NP_EMBED_DIR_EQ) { return false }
+    }
+    true
+}
+
+/// Whether any direct or forwarded flag in `flags` matches `check`, skipping
+/// compiler-emitted `-Xclang -target-feature -Xclang <feat>` tuples only while the forwarded
+/// `-cc1` stream is still known to be aligned (no prior non-`--embed-dir=` forwarded token that
+/// could consume `-target-feature` as an operand and promote `<feat>` into a live `-cc1` flag).
+priv fn local_flags_match(flags: Vec<str>, check: LocalFlagCheck) -> bool {
+    let i: u64 = 0
+    let xclang_aligned = true
+    while i < flags.len() {
+        if xclang_aligned && cc_xclang_target_feature_at(flags, i) is .Some {
+            i += 4
+            continue
+        }
+        match np_decode_fwd_at(flags, i) {
+            .MissingArg { .. } => return true
+            .Separate { arg, .. } => {
+                if local_forwarded_arg_matches(arg, check) { return true }
+                if !arg.starts_with(NP_EMBED_DIR_EQ) { xclang_aligned = false }
+                i += 2
+                continue
+            }
+            .JoinedEq { arg } => {
+                if local_forwarded_arg_matches(arg, check) { return true }
+                if !arg.starts_with(NP_EMBED_DIR_EQ) { xclang_aligned = false }
+                i += 1
+                continue
+            }
+            .Wp { raw } => {
+                if local_wp_matches(raw, check) { return true }
+                if !local_wp_all_embed_dirs(raw) { xclang_aligned = false }
+                i += 1
+                continue
+            }
+            .None => ()
+        }
+        let f = flags[i]
+        if local_flag_matches(f, check) { return true }
+        if np_flag_takes_next_arg(f) && i + 1 < flags.len() {
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether a local source's warm-cache entry is eligible for probing and preprocessed asm scanning:
+/// lowercase `.c`/`.m` sources with no denylisted language, preprocessor, plugin, or
+/// assembler-override flag (direct or forwarded via `np_decode_fwd_at`, while skipping
+/// compiler-emitted `-Xclang -target-feature -Xclang <feat>` tuples).
+priv fn local_source_cacheable(src_path: str, flags: Vec<str>) -> bool {
+    np_has_external_c_ext(src_path) && !local_flags_match(flags, .Uncacheable)
+}
+
+/// Whether a local source's preprocessed output at `pp_path` carries inline assembly or another
+/// scanned hazard under the safe-local policy; fails closed on module flags (`np_is_module_flag`,
+/// since Clang modules hide modular-header inline asm behind module imports), when `pp_path`
+/// exceeds `LOCAL_PP_SCAN_MAX_BYTES`, or when it cannot be read.
+priv fn local_preprocessed_has_unsafe_asm(
+    mut disk: blood.drive_core.Disk,
+    pp_path: str,
+    flags: Vec<str>,
+) -> bool needs { std.os.Libc } {
+    if local_flags_match(flags, .Module) { return true }
+    let bytes = try {
+        np_disk_read_regular_bounded(mut disk, pp_path, LOCAL_PP_SCAN_MAX_BYTES)?
+    } catch {
+        NotFound { .. } => return true
+        blood.drive_core.IoFailed { .. } => return true
+    }
+    if bytes.len() == 0 { return true }
+    np_scan_preprocessed_no_asm_for(bytes.view_of(), flags, .AllowSafeLocal) is .Some
+}
+
+priv fn np_check_external_preprocessed(
+    mut disk: blood.drive_core.Disk,
+    pkg: str,
+    src_path: str,
+    pp_path: str,
+    flags: Vec<str>,
+) -> Option<str> needs { std.os.Libc } {
+    let label = np_ext_label(pkg)
+    let bytes = try {
+        np_disk_read_regular(mut disk, pp_path)?
+    } catch {
+        NotFound { .. } => return .Some("refused external package `$label` ($src_path): missing preprocessed output")
+        blood.drive_core.IoFailed { .. } => return .Some("refused external package `$label` ($src_path): unreadable or oversized preprocessed output")
+    }
+    if np_scan_preprocessed_no_asm_for(bytes.view_of(), flags) is .Some(why) {
+        return .Some("refused external package `$label` ($src_path): $why")
+    }
+    .None
+}
+
+/// Refuse inline-assembly, autolink, or raw-string flags on an external package compile.
+priv fn np_external_banned_flag(f: str, label: str, src_path: str) -> Option<str> {
+    if f == "-fgnu-inline-asm" || f == "-fasm-blocks" || f == "-fms-extensions" || f == "-fms-compatibility" {
+        return .Some("refused external package `$label` ($src_path): inline-assembly flag `$f` is not allowed")
+    }
+    if f == "-fautolink" {
+        return .Some("refused external package `$label` ($src_path): autolink flag `$f` is not allowed")
+    }
+    if f == "-fraw-string-literals" {
+        return .Some("refused external package `$label` ($src_path): raw-string-literal flag `$f` is not allowed")
+    }
+    .None
+}
+
+/// Search-directory flags whose operand must stay inside `confine_root` or an allowed system root
+/// (ordered longest-prefix-first so `-iframeworkwithsysroot` matches before `-iframework` and
+/// `-isystem-after` matches before `-isystem`). Includes Clang `cc1` variants reachable via
+/// `-Xclang`.
+priv const NP_SEARCH_DIR_FLAGS: [str; 13] = [
+    "-internal-externc-isystem",
+    "-iframeworkwithsysroot",
+    "-internal-isystem",
+    "-isystem-after",
+    "-objc-isystem",
+    "-cxx-isystem",
+    "-iframework",
+    "-idirafter",
+    "-c-isystem",
+    "-isystem",
+    "-iquote",
+    "-I",
+    "-F",
+]
+
+priv fn np_is_search_dir_flag(f: str) -> bool {
+    for pfx in NP_SEARCH_DIR_FLAGS {
+        if f == pfx { return true }
+    }
+    false
+}
+
+/// Extract the attached directory operand from a flag in `NP_SEARCH_DIR_FLAGS` (excluding `-I-`),
+/// or `None` when `f` is not an attached search-directory flag.
+priv fn np_attached_search_dir(f: str) -> Option<str> {
+    if f == "-I-" { return .None }
+    for pfx in NP_SEARCH_DIR_FLAGS {
+        if f.starts_with(pfx) && f.len() > pfx.len() {
+            return .Some(f[pfx.len()..f.len()].clone())
+        }
+    }
+    .None
+}
+
+/// Result of stepping one token at `flags[i]` in the shared search-directory flag walker.
+priv enum NpSearchFlagStep {
+    Skip { next: u64 },
+    Dir { dir: str, next: u64 },
+    Malformed { detail: str },
+}
+
+/// Shared search-directory flag stepper for `np_check_external_source_fields` and
+/// `native_plan_with_musl_headers`: parses `-I-`, separate/attached `NP_SEARCH_DIR_FLAGS`,
+/// `-Xclang`/`-Xpreprocessor`/`-Xarch_*` forwarded search directories, and unrelated two-arg
+/// driver flags identically.
+priv fn np_step_search_dir_flag(flags: Vec<str>, i: u64) -> NpSearchFlagStep {
+    let f = flags[i]
+    if f == "-I-" {
+        return .Skip { next: i + 1 }
+    }
+    if np_is_search_dir_flag(f) {
+        if i + 1 >= flags.len() {
+            return .Malformed { detail: "search-directory flag `$f` is missing its directory argument" }
+        }
+        return .Dir { dir: flags[i + 1].clone(), next: i + 2 }
+    }
+    match np_decode_fwd_at(flags, i) {
+        .MissingArg { fwd } => {
+            return .Malformed { detail: "forwarded flag `$fwd` is missing its argument" }
+        }
+        .Separate { fwd, arg } => {
+            if np_is_cc_forwarder(arg) {
+                return .Malformed { detail: "nested forwarded flag `$fwd $arg` is not allowed" }
+            }
+            if arg == "-I-" {
+                return .Skip { next: i + 2 }
+            }
+            if np_is_search_dir_flag(arg) {
+                if i + 3 >= flags.len() || flags[i + 2] != fwd {
+                    return .Malformed { detail: "forwarded search-directory flag `$fwd $arg` is missing an immediate matching `$fwd <dir>` operand" }
+                }
+                return .Dir { dir: flags[i + 3].clone(), next: i + 4 }
+            }
+            if np_attached_search_dir(arg) is .Some(dir) {
+                return .Dir { dir, next: i + 2 }
+            }
+            return .Skip { next: i + 2 }
+        }
+        .Wp { .. } | .JoinedEq { .. } | .None => ()
+    }
+    if np_flag_takes_next_arg(f) && i + 1 < flags.len() {
+        return .Skip { next: i + 2 }
+    }
+    if np_attached_search_dir(f) is .Some(dir) {
+        return .Dir { dir, next: i + 1 }
+    }
+    .Skip { next: i + 1 }
+}
+
+priv fn np_check_attached_search_dir(
+    ctx: NpExternalPathCtx,
+    sys_roots: Vec<str>,
+    f: str,
+    mut memo: NativeProbeMemo,
+) -> Option<str> needs { std.os.Libc } {
+    let .Some(dir) = np_attached_search_dir(f) else { return .None }
+    np_check_external_search_dir(ctx, sys_roots, .None, dir, mut memo)
+}
+
+/// Check one `--embed-dir=<raw_d>` operand for an external package WITHOUT lexically folding
+/// `..` (so `pkg/link/..` where `pkg/link -> outside/sub` resolves through the kernel to
+/// `outside` and is refused before Clang spawns). Empty `""` resolves CWD (`"."`), and a leading
+/// `=` is prefixed with `./` so Clang's literal relative dir name `=assets` is canonicalized
+/// rather than misread as a `-I=` sysroot sentinel.
+priv fn np_check_external_embed_dir(
+    ctx: NpExternalPathCtx,
+    sys_roots: Vec<str>,
+    raw_d: str,
+    mut memo: NativeProbeMemo,
+) -> Option<str> needs { std.os.Libc } {
+    // Clang converts backslashes to slashes before resolving `--embed-dir=` even on POSIX, so
+    // normalize separators first so `\usr\include` or `/pkg/link\sub` cannot evade confinement.
+    let slashed = blood.drive_core.path_to_slashes(raw_d)
+    if np_path_has_dotdot_seg(slashed) {
+        return .Some("refused external package `${ctx.label}` (${ctx.src_path}): include directory `$raw_d` cannot traverse `..`")
+    }
+    let target = if slashed == "" {
+        "."
+    } else if slashed.starts_with("=") {
+        "./$slashed"
+    } else {
+        slashed
+    }
+    np_check_external_search_dir(ctx, sys_roots, .None, target, mut memo)
+}
+
+/// Validate every comma-separated segment of a `-Wp,...` preprocessor-forwarded token (direct or
+/// carried by `-Xarch_*`): banned flags, `--embed-dir=<dir>`, separate search-dir flags, and
+/// attached search-dir flags, without short-circuiting remaining segments.
+priv fn np_check_external_wp_arg(
+    ctx: NpExternalPathCtx,
+    sys_roots: Vec<str>,
+    wp_flag: str,
+    mut memo: NativeProbeMemo,
+) -> Option<str> needs { std.os.Libc } {
+    let segs = wp_flag[4..wp_flag.len()].clone().split(",")
+    let si: u64 = 0
+    while si < segs.len() {
+        let seg = segs[si]
+        if np_external_banned_flag(seg, ctx.label, ctx.src_path) is .Some(msg) {
+            return .Some(msg)
+        }
+        if seg.starts_with(NP_EMBED_DIR_EQ) {
+            if np_check_external_embed_dir(ctx, sys_roots, seg[NP_EMBED_DIR_EQ.len()..seg.len()].clone(), mut memo) is .Some(msg) {
+                return .Some(msg)
+            }
+            si += 1
+            continue
+        }
+        if np_is_search_dir_flag(seg) {
+            if si + 1 >= segs.len() {
+                return .Some("refused external package `${ctx.label}` (${ctx.src_path}): forwarded search-directory flag `-Wp,$seg` is missing its directory argument")
+            }
+            if np_check_external_search_dir(ctx, sys_roots, .None, segs[si + 1], mut memo) is .Some(msg) {
+                return .Some(msg)
+            }
+            si += 2
+            continue
+        }
+        if np_check_attached_search_dir(ctx, sys_roots, seg, mut memo) is .Some(msg) {
+            return .Some(msg)
+        }
+        si += 1
+    }
+    .None
+}
+
+priv enum NpExternalFwdRes {
+    NotForwarded
+    Ok(u64)
+    Refused(str)
+}
+
+priv enum NpExtFwdStyle {
+    JoinedEq { flag: str }
+    Separate { fwd: str }
+}
+
+/// Shared validation body for one forwarded argument carried by joined `-Xclang=<arg>` or
+/// separate `-Xclang` / `-Xpreprocessor` / `-Xarch_* <arg>`.
+priv fn np_check_external_forwarded_arg(
+    ctx: NpExternalPathCtx,
+    sys_roots: Vec<str>,
+    flags: Vec<str>,
+    i: u64,
+    style: NpExtFwdStyle,
+    arg: str,
+    mut memo: NativeProbeMemo,
+) -> NpExternalFwdRes needs { std.os.Libc } {
+    let label = ctx.label
+    let src_path = ctx.src_path
+    let base_step: u64 = match style { .JoinedEq { .. } => 1, .Separate { .. } => 2 }
+    let shown = match style { .JoinedEq { flag } => flag.clone(), .Separate { fwd } => "$fwd $arg" }
+    if np_external_banned_flag(arg, label, src_path) is .Some(msg) { return .Refused(msg) }
+    if np_is_cc_forwarder(arg) || arg.starts_with("-Xclang=") {
+        return .Refused("refused external package `$label` ($src_path): nested forwarded flag `$shown` is not allowed")
+    }
+    if arg.starts_with("-Wp,") {
+        if np_check_external_wp_arg(ctx, sys_roots, arg, mut memo) is .Some(msg) { return .Refused(msg) }
+        return .Ok(base_step)
+    }
+    if arg.starts_with(NP_EMBED_DIR_EQ) {
+        if np_check_external_embed_dir(ctx, sys_roots, arg[NP_EMBED_DIR_EQ.len()..arg.len()].clone(), mut memo) is .Some(msg) {
+            return .Refused(msg)
+        }
+        return .Ok(base_step)
+    }
+    if arg == "-I-" { return .Ok(base_step) }
+    if np_is_search_dir_flag(arg) {
+        let (dir_arg, pair_step): (str, u64) = match style {
+            .JoinedEq { .. } => {
+                if i + 1 >= flags.len() || !flags[i + 1].starts_with("-Xclang=") {
+                    return .Refused("refused external package `$label` ($src_path): forwarded search-directory flag `$shown` is missing an immediate matching `-Xclang=<dir>` operand")
+                }
+                (flags[i + 1][8..flags[i + 1].len()].clone(), 2)
+            }
+            .Separate { fwd } => {
+                if i + 3 >= flags.len() || flags[i + 2] != fwd {
+                    return .Refused("refused external package `$label` ($src_path): forwarded search-directory flag `$shown` is missing an immediate matching `$fwd <dir>` operand")
+                }
+                (flags[i + 3].clone(), 4)
+            }
+        }
+        if np_check_external_search_dir(ctx, sys_roots, .None, dir_arg, mut memo) is .Some(msg) {
+            return .Refused(msg)
+        }
+        return .Ok(pair_step)
+    }
+    if np_check_attached_search_dir(ctx, sys_roots, arg, mut memo) is .Some(msg) { return .Refused(msg) }
+    .Ok(base_step)
+}
+
+/// Validate one decoded `NpFwdFlag` at `flags[i]` (unified for `-Wp,`, joined `-Xclang=`, and
+/// separate `-Xclang` / `-Xpreprocessor` / `-Xarch_*`), returning tokens consumed on `.Ok`.
+priv fn np_check_external_forwarded(
+    ctx: NpExternalPathCtx,
+    sys_roots: Vec<str>,
+    flags: Vec<str>,
+    i: u64,
+    fwd: NpFwdFlag,
+    mut memo: NativeProbeMemo,
+) -> NpExternalFwdRes needs { std.os.Libc } {
+    match fwd {
+        .None => .NotForwarded
+        .Wp { raw } => {
+            if np_check_external_wp_arg(ctx, sys_roots, raw, mut memo) is .Some(msg) { return .Refused(msg) }
+            .Ok(1)
+        }
+        .MissingArg { fwd: name } => {
+            .Refused("refused external package `${ctx.label}` (${ctx.src_path}): forwarded flag `$name` is missing its argument")
+        }
+        .JoinedEq { arg } => {
+            np_check_external_forwarded_arg(ctx, sys_roots, flags, i, .JoinedEq { flag: flags[i].clone() }, arg, mut memo)
+        }
+        .Separate { fwd: name, arg } => {
+            np_check_external_forwarded_arg(ctx, sys_roots, flags, i, .Separate { fwd: name.clone() }, arg, mut memo)
+        }
+    }
+}
+
+/// Pre-check an external package's `c_sources` file and its declared/flag search directories
+/// before reading or spawning Clang: the source must end in exact lowercase `.c` or `.m` and
+/// canonicalize inside `confine_root`, and every search directory (including those forwarded via
+/// `-Xclang`, `-Xpreprocessor`, or `-Xarch_*`) must canonicalize inside `confine_root` or an
+/// allowed system header root.
+priv fn np_check_external_source_fields(
+    plan: NativePlan,
+    pkg: str,
+    confine_root: str,
+    src_path: str,
+    flags: Vec<str>,
+    mut memo: NativeProbeMemo,
+) -> Option<str> needs { std.os.Libc } {
+    let (canon_root, root_key) = match np_external_root(pkg, confine_root, src_path, mut memo) {
+        .Ok(pair) => pair
+        .Err(msg) => return .Some(msg)
+    }
+    let label = np_ext_label(pkg)
+    if !np_has_external_c_ext(src_path) {
+        return .Some("refused external package `$label` ($src_path): external C source must end in lowercase `.c` or `.m`")
+    }
+    let .Some(canon_src) = np_canon_path(mut memo, src_path) else {
+        return .Some("refused external package `$label` ($src_path): could not resolve source path")
+    }
+    if !np_has_external_c_ext(canon_src) {
+        return .Some("refused external package `$label` ($src_path): external C source must end in lowercase `.c` or `.m` (resolves to `$canon_src`)")
+    }
+    if !np_path_within(root_key, np_cmp_key(canon_src)) {
+        return .Some("refused external package `$label` ($src_path): source resolves outside package root `$canon_root` (to `$canon_src`)")
+    }
+    let ctx = NpExternalPathCtx { label, src_path, canon_root, root_key }
+    let (sys_roots, _) = np_system_header_roots(plan, mut memo)
+    let musl_uapi_key = memo.musl_uapi_key.clone()
+    for d in plan.include_dirs {
+        if np_check_external_search_dir(ctx, sys_roots, .None, d, mut memo) is .Some(msg) {
+            return .Some(msg)
+        }
+    }
+    let i: u64 = 0
+    while i < flags.len() {
+        let f = flags[i]
+        if np_external_banned_flag(f, label, src_path) is .Some(msg) {
+            return .Some(msg)
+        }
+        if f.starts_with(NP_EMBED_DIR_EQ) {
+            if np_check_external_embed_dir(ctx, sys_roots, f[NP_EMBED_DIR_EQ.len()..f.len()].clone(), mut memo) is .Some(msg) {
+                return .Some(msg)
+            }
+            i += 1
+            continue
+        }
+        match np_check_external_forwarded(ctx, sys_roots, flags, i, np_decode_fwd_at(flags, i), mut memo) {
+            .NotForwarded => ()
+            .Ok(step) => { i += step; continue }
+            .Refused(msg) => return .Some(msg)
+        }
+        match np_step_search_dir_flag(flags, i) {
+            .Dir { dir, next } => {
+                // Only compiler-emitted `-isystem` may name the exact musl UAPI directory; depfile
+                // header reads remain confined strictly to `sys_roots` (`trusted_confinement_dirs`).
+                let err_opt = if f == "-isystem" {
+                    np_check_external_search_dir(ctx, sys_roots, musl_uapi_key, dir, mut memo)
+                } else {
+                    np_check_external_search_dir(ctx, sys_roots, .None, dir, mut memo)
+                }
+                if err_opt is .Some(msg) {
+                    return .Some(msg)
+                }
+                i = next
+            }
+            .Skip { next } => i = next
+            .Malformed { detail } => return .Some("refused external package `$label` ($src_path): $detail")
+        }
+    }
+    .None
+}
+
+priv fn np_check_external_dep_entry(
+    ctx: NpExternalPathCtx,
+    sys_roots: Vec<str>,
+    sys_files: Vec<str>,
+    dep: str,
+    require_regular: bool,
+    mut memo: NativeProbeMemo,
+) -> Option<str> needs { std.os.Libc } {
+    let label = ctx.label
+    let src_path = ctx.src_path
+    let canon_root = ctx.canon_root
+    let root_key = ctx.root_key
+    if require_regular && !np_regular_file_follow_present(dep, false) {
+        return .Some("refused external package `$label` ($src_path): dependency `$dep` is not a regular file")
+    }
+    let .Some(canon) = np_canon_path(mut memo, dep) else {
+        return .Some("refused external package `$label` ($src_path): could not resolve dependency `$dep`")
+    }
+    let key = np_cmp_key(canon)
+    if np_path_within(root_key, key) || np_is_system_dep_path_for(sys_roots, sys_files, key, std.os.windows(), std.os.macos()) {
+        return .None
+    }
+    if canon == dep {
+        return .Some("refused external package `$label` ($src_path): `$dep` is outside package root `$canon_root`")
+    }
+    .Some("refused external package `$label` ($src_path): `$dep` resolves outside package root `$canon_root` (to `$canon`)")
+}
+
+/// Verify every resolved and raw entry of `deps` (following symlinks via `Fs.resolve`) is a regular
+/// file inside `confine_root` or an allowed system header root (or exact Apple SDK settings file).
+priv fn np_check_external_deps(
+    plan: NativePlan,
+    pkg: str,
+    confine_root: str,
+    src_path: str,
+    deps: NativeDeps,
+    mut memo: NativeProbeMemo,
+) -> Option<str> needs { std.os.Libc } {
+    let (canon_root, root_key) = match np_external_root(pkg, confine_root, src_path, mut memo) {
+        .Ok(pair) => pair
+        .Err(msg) => return .Some(msg)
+    }
+    let label = np_ext_label(pkg)
+    let (sys_roots, sys_files) = np_system_header_roots(plan, mut memo)
+    let checked = Set.new<str>()
+    for p in deps.paths {
+        if !checked.insert(p.clone()) { continue }
+        if np_check_external_dep_entry(NpExternalPathCtx { label, src_path, canon_root, root_key }, sys_roots, sys_files, p, true, mut memo) is .Some(msg) {
+            return .Some(msg)
+        }
+    }
+    for r in deps.raw {
+        if !checked.insert(r.clone()) { continue }
+        if np_check_external_dep_entry(NpExternalPathCtx { label, src_path, canon_root, root_key }, sys_roots, sys_files, r, true, mut memo) is .Some(msg) {
+            return .Some(msg)
+        }
+    }
+    .None
+}
+
+priv enum NpDepfileReadMode {
+    Detailed,
+    Withheld,
+}
+
+priv fn np_check_external_depfile_with(
+    mut disk: blood.drive_core.Disk,
+    plan: NativePlan,
+    pkg: str,
+    confine_root: str,
+    src_path: str,
+    flags: Vec<str>,
+    dep_path: str,
+    inc_path: str,
+    mut memo: NativeProbeMemo,
+    mode: NpDepfileReadMode,
+) -> Option<str> needs { std.os.Libc } {
+    let parsed: Result<NativeDeps, str> = try {
+        let text = std.text.from_utf8(np_disk_read_regular(mut disk, dep_path)?)?
+        match np_parse_depfile_strict_deps(text, src_path) {
+            .Some(deps) => .Ok(deps)
+            .None => .Err("malformed clang depfile")
+        }
+    } catch {
+        NotFound { .. } => .Err("missing clang depfile")
+        blood.drive_core.IoFailed { .. } => .Err("unreadable clang depfile")
+        std.Malformed { .. } => .Err("malformed clang depfile")
+    }
+    match parsed {
+        .Ok(deps) => {
+            if !std.os.windows() && inc_path != "" {
+                let (pure_embeds, bs_inc_paths, inc_log): (Set<str>, Vec<(str, str)>, NpIncLogState) = match np_resolve_inc_log(
+                    mut disk, deps, src_path, inc_path, flags, mut memo,
+                ) {
+                    .Pure { pure_embeds, bs_inc_paths } => (pure_embeds, bs_inc_paths, .Pure)
+                    .Modules { bs_inc_paths } => (Set.new(), bs_inc_paths, .Unavailable)
+                    .Absent { .. } => (Set.new(), [], .Unavailable)
+                    .Failed { .. } => {
+                        return .Some(match mode {
+                            .Detailed => np_posix_bs_refuse_msg(pkg, src_path, .Failed)
+                            .Withheld => {
+                                let label = np_ext_label(pkg)
+                                "refused external package `$label` ($src_path): clang failed without a verifiable depfile; compiler diagnostics withheld to prevent leaking files outside the package root"
+                            }
+                        })
+                    }
+                }
+                let _ = NativeDeps.merge_bs_inc(mut deps, bs_inc_paths)
+                if np_check_external_deps(plan, pkg, confine_root, src_path, deps, mut memo) is .Some(msg) {
+                    return .Some(msg)
+                }
+                let pref_ok = try {
+                    np_memo_prefetch(mut disk, mut memo, deps.paths.view_of())?
+                    true
+                } catch {
+                    NotFound { .. } => false
+                    blood.drive_core.IoFailed { .. } => false
+                }
+                let roots = np_search_roots(src_path, plan.include_dirs, flags)
+                let ver = np_posix_bs_verdict(
+                    plan, roots, deps, pure_embeds, flags, bs_inc_paths, inc_log, memo,
+                )
+                if !pref_ok || (ver is .RefuseExt) {
+                    return .Some(np_posix_bs_refuse_msg(pkg, src_path, inc_log))
+                }
+                .None
+            } else {
+                np_check_external_deps(plan, pkg, confine_root, src_path, deps, mut memo)
+            }
+        }
+        .Err(detail) => {
+            let label = np_ext_label(pkg)
+            let reason = match mode {
+                .Detailed => detail
+                .Withheld => "clang failed without a verifiable depfile; compiler diagnostics withheld to prevent leaking files outside the package root"
+            }
+            .Some("refused external package `$label` ($src_path): $reason")
+        }
+    }
+}
+
+/// Strict post-check of `dep_path` (and `inc_path` on POSIX) after a successful external compile
+/// (`clang -c -MD -MF`), failing closed on a missing/malformed depfile or any escaped dependency.
+priv fn np_check_external_depfile(
+    mut disk: blood.drive_core.Disk,
+    plan: NativePlan,
+    pkg: str,
+    confine_root: str,
+    src_path: str,
+    flags: Vec<str>,
+    dep_path: str,
+    inc_path: str,
+    mut memo: NativeProbeMemo,
+) -> Option<str> needs { std.os.Libc } {
+    np_check_external_depfile_with(
+        mut disk, plan, pkg, confine_root, src_path, flags, dep_path, inc_path, mut memo, .Detailed,
+    )
+}
+
+/// Fail-closed depfile and header-include-log check after a nonzero external `clang` exit. Returns
+/// `.None` only when Clang wrote a strictly parseable depfile (merged with any POSIX backslash
+/// headers logged in `inc_path`) whose every entry stays inside `confine_root` or an allowed system
+/// header tree and passes POSIX backslash embed/include confinement; otherwise returns a refusal so
+/// raw compiler stderr is withheld and cannot leak host-file contents.
+priv fn np_check_external_depfile_on_error(
+    mut disk: blood.drive_core.Disk,
+    plan: NativePlan,
+    pkg: str,
+    confine_root: str,
+    src_path: str,
+    flags: Vec<str>,
+    dep_path: str,
+    inc_path: str,
+    mut memo: NativeProbeMemo,
+) -> Option<str> needs { std.os.Libc } {
+    np_check_external_depfile_with(
+        mut disk, plan, pkg, confine_root, src_path, flags, dep_path, inc_path, mut memo, .Withheld,
+    )
+}

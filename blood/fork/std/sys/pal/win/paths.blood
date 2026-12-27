@@ -1,0 +1,623 @@
+/// The Win32 wide-string seam and the store's canonical `'/'` Path Law, pure and offline: no
+/// I/O, no service, and nothing but bytes, so the same answers hold on every host.
+///
+/// Windows calls take `wchar_t` (`u16`) and count in UTF-16 code units, while the store hashes
+/// `str` in UTF-8. Encoding here is explicit and deterministic: a supplementary scalar becomes
+/// its surrogate pair, `utf16_to_utf8` refuses a lone surrogate instead of decoding replacement
+/// text, and `canon_rel_path` folds every separator spelling to the one relative path the macOS,
+/// Linux and Windows views share byte for byte. Surrogate classification and the pair scalar come
+/// from `std.utf16.*`, so this layer and the codec cannot disagree about what a pair is.
+namespace std.sys;
+
+/// Capacity in UTF-16 code units of `WinWideScratch` (`544` bytes): fits up to `271` final code
+/// units plus one trailing `0u16` NUL, including a 259-unit UNC path expanded with `\\?\UNC\`
+/// (`265` units + NUL = `266 <= 272`).
+pub const std.sys.WIN_WIDE_SCRATCH_CAP: u64 = 272u64;
+
+/// Caller-owned `544`-byte stack buffer for NUL-terminated Win32 UTF-16 wide paths and host
+/// strings (`GetEnvironmentVariableW`, `CreateFileW`, etc.), eliminating heap allocations on the
+/// common path without closure nesting.
+@derive(Copy)
+@repr(C)
+pub struct std.sys.WinWideScratch {
+    units: [u16; 272],
+}
+
+/// Which backing buffer holds the NUL-terminated UTF-16 output written by
+/// `win_encode_wide_path_into` or `win_encode_wide_nul_into`.
+@derive(std.Eq, Copy)
+pub enum std.sys.WinWideStorage {
+    Stack,
+    Heap,
+}
+
+/// Result of encoding a UTF-8 string into a caller-owned `(WinWideScratch, Vec<u16>)` pair.
+/// `len` counts UTF-16 code units excluding the trailing `0u16` NUL (`buf[len] == 0u16`).
+@derive(std.Eq, Copy)
+pub struct std.sys.WinWideEncoded {
+    storage: std.sys.WinWideStorage,
+    len: u64,
+}
+
+/// Why `win_encode_wide_path_into` rejected a path: empty input or an embedded NUL byte.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.sys.WinPathError {
+    Empty,
+    EmbeddedNul { at: u64 },
+}
+
+/// Why `utf16_to_utf8` failed: the surrogate code unit at `at` is not half of a valid pair.
+@derive(std.Eq, Copy)
+pub struct std.sys.Utf16Invalid {
+    at: u64,
+}
+
+/// Why `canon_rel_path` failed: the path was absolute, drive-qualified, colon-bearing, or its
+/// `..` segments climbed above the root, so it names something outside the store.
+@derive(std.Eq, Copy)
+pub struct std.sys.PathEscape {}
+
+/// The UTF-16 code units of `s` as Win32 `*W` APIs take them: every scalar encoded (a
+/// supplementary scalar as its surrogate pair) and one trailing `0u16` NUL.
+pub fn std.sys.utf8_to_utf16_nul(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(s.len + 1u64)
+    let _ = win_push_utf8_into_vec(s, 0u64, false, mut out)
+    out
+}
+
+/// The UTF-8 text of `units` up to its first NUL (or its end), or `Utf16Invalid { at }` at a
+/// lone surrogate. A high surrogate must be followed by a low one; a low one alone is refused.
+pub fn std.sys.utf16_slice_to_utf8(units: [u16]) -> str fails { std.sys.Utf16Invalid } {
+    let end: u64 = for i in 0u64..units.len {
+        if units[i] == 0u16 { break i }
+    } else {
+        units.len
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let pending_hi: u16 = 0u16
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end)
+    std.sys.utf16_decode_chunk_into(units[0u64..end], mut pending_hi, mut out)?
+    try {
+        std.sys.utf16_decode_finish(pending_hi)?
+    } catch {
+        std.sys.Utf16Invalid { .. } => fail std.sys.Utf16Invalid { at: end - 1u64 },
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at } => fail std.sys.Utf16Invalid { at },
+    }
+}
+
+/// The UTF-8 text of `units` up to its first NUL (or its end), or `Utf16Invalid { at }` at a
+/// lone surrogate. A high surrogate must be followed by a low one; a low one alone is refused.
+pub fn std.sys.utf16_to_utf8(units: Vec<u16>) -> str fails { std.sys.Utf16Invalid } {
+    std.sys.utf16_slice_to_utf8(units.view_of())?
+}
+
+/// Appends the UTF-8 encoding of every code unit in `units` to `out`, preserving leading and
+/// embedded `U+0000` (`0u16` -> `0x00u8`) instead of stopping at NUL.
+///
+/// Carries a surrogate pair across chunk boundaries via `pending_hi` (`0u16` when no high
+/// surrogate is pending, or `0xD800..=0xDBFF` from the previous chunk's final unit):
+/// - If `pending_hi != 0u16` and `units.len > 0`, `units[0]` must be a low surrogate
+///   (`0xDC00..=0xDFFF`); pairs them into the 4-byte UTF-8 scalar and clears `pending_hi`.
+/// - If `units` ends on a high surrogate at `units.len - 1`, stores it in `pending_hi` for the
+///   next chunk rather than failing.
+/// - Fails `Utf16Invalid { at }` on any lone low surrogate, unpaired high surrogate, or invalid
+///   non-zero `pending_hi`, restoring `out` and `pending_hi` to their entry values.
+pub fn std.sys.utf16_decode_chunk_into(
+    units: [u16],
+    mut pending_hi: u16,
+    mut out: std.bytes.Bytes,
+) fails { std.sys.Utf16Invalid } {
+    if pending_hi != 0u16 && !std.utf16.is_high_surrogate(pending_hi) {
+        fail std.sys.Utf16Invalid { at: 0u64 }
+    }
+    let n: u64 = units.len
+    if n == 0u64 {
+        return
+    }
+    let saved_len: u64 = out.len()
+    let saved_pending: u16 = pending_hi
+    out.reserve(n)
+    let start: u64 = if pending_hi != 0u16 {
+        let lo: u16 = units[0]
+        if !std.utf16.is_low_surrogate(lo) {
+            fail std.sys.Utf16Invalid { at: 0u64 }
+        }
+        let _ = out.push_scalar(std.utf16.surrogate_scalar(pending_hi, lo))
+        pending_hi = 0u16
+        1u64
+    } else {
+        0u64
+    }
+    loop (i: u64 = start) {
+        if i >= n {
+            break ()
+        }
+        let u: u16 = units[i]
+        if u < 0x80u16 {
+            out.push_byte(u.to_u8())
+            continue(i + 1u64)
+        } else if std.utf16.is_high_surrogate(u) {
+            if i + 1u64 >= n {
+                pending_hi = u
+                break ()
+            }
+            let lo: u16 = units[i + 1u64]
+            if !std.utf16.is_low_surrogate(lo) {
+                out.truncate_zeroize(saved_len)
+                pending_hi = saved_pending
+                fail std.sys.Utf16Invalid { at: i }
+            }
+            let _ = out.push_scalar(std.utf16.surrogate_scalar(u, lo))
+            continue(i + 2u64)
+        } else if std.utf16.is_low_surrogate(u) {
+            out.truncate_zeroize(saved_len)
+            pending_hi = saved_pending
+            fail std.sys.Utf16Invalid { at: i }
+        } else {
+            let _ = out.push_scalar(u.to_u32())
+            continue(i + 1u64)
+        }
+    }
+}
+
+/// Finalizes a chunked UTF-16 decode at end-of-stream, failing `Utf16Invalid { at: 0 }` if a
+/// trailing high surrogate is still pending in `pending_hi`.
+pub fn std.sys.utf16_decode_finish(pending_hi: u16) fails { std.sys.Utf16Invalid } {
+    if pending_hi != 0u16 {
+        fail std.sys.Utf16Invalid { at: 0u64 }
+    }
+}
+
+/// The store's canonical relative path: `\\` and `/` both become `/`, `.` and empty segments
+/// vanish, an internal `..` pops the segment before it, and an absolute path, a drive or any
+/// colon, or a `..` that would climb above the root fails `PathEscape`. Two spellings of one
+/// file therefore hash identically in every OS's store view.
+pub fn std.sys.canon_rel_path(path: str) -> str fails { std.sys.PathEscape } {
+    let n: u64 = path.len
+    if n > 0 {
+        let first: u8 = path.byte(0)
+        if first == '/' || first == '\\' {
+            fail std.sys.PathEscape {}
+        }
+    }
+    for k in 0..n {
+        let b: u8 = path.byte(k)
+        if b == ':' || b == 0u8 {
+            fail std.sys.PathEscape {}
+        }
+    }
+    let parts: Vec<str> = Vec.new()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break ()
+        }
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' {
+            continue(i + 1)
+        } else {
+            let end: u64 = for j in i..n {
+                if path.byte(j) == '/' || path.byte(j) == '\\' { break j }
+            } else {
+                n
+            }
+            let seg: str = path[i..end]
+            if seg == "." {
+                ()
+            } else if seg == ".." {
+                if parts.len() == 0 {
+                    fail std.sys.PathEscape {}
+                } else {
+                    parts.truncate(parts.len() - 1)
+                }
+            } else {
+                parts.push(seg.clone())
+            }
+            continue(end)
+        }
+    }
+    if parts.len() == 0 {
+        "."
+    } else {
+        let out: str = ""
+        for k in 0..parts.len() {
+            if k > 0 {
+                out.push("/")
+            }
+            out.push(parts[k])
+        }
+        out
+    }
+}
+
+/// Pure single-pass scan of valid UTF-8 bytes `path`, returning
+/// `(utf16_units, has_dot_segment, first_nul_byte_offset)` (`path.len()` when NUL-free).
+priv fn win_utf8_scan_stats(path: [u8]) -> (u64, bool, u64) {
+    let n = path.len()
+    let units: u64 = 0
+    let has_dot = false
+    let first_nul = n
+    let seg_len: u64 = 0
+    let seg_all_dots = true
+    loop (i: u64 = 0) {
+        if i >= n {
+            if seg_all_dots && (seg_len == 1 || seg_len == 2) {
+                has_dot = true
+            }
+            break (units, has_dot, first_nul)
+        }
+        let b = path[i]
+        if b < 128u8 {
+            if b == 0u8 && first_nul == n {
+                first_nul = i
+            }
+            if b == '/' || b == '\\' {
+                if seg_all_dots && (seg_len == 1u64 || seg_len == 2u64) {
+                    has_dot = true
+                }
+                seg_len = 0u64
+                seg_all_dots = true
+            } else {
+                seg_len += 1u64
+                if b != '.' {
+                    seg_all_dots = false
+                }
+            }
+            units += 1u64
+            continue(i + 1u64)
+        } else if b < 224u8 {
+            seg_len += 2u64
+            seg_all_dots = false
+            units += 1u64
+            continue(i + 2u64)
+        } else if b < 240u8 {
+            seg_len += 3u64
+            seg_all_dots = false
+            units += 1u64
+            continue(i + 3u64)
+        } else {
+            seg_len += 4u64
+            seg_all_dots = false
+            units += 2u64
+            continue(i + 4u64)
+        }
+    }
+}
+
+/// Counts exact UTF-16 code units of `s` without allocating.
+priv fn win_utf8_count_units(s: str) -> u64 {
+    let n: u64 = s.len
+    let units: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= n { break units }
+        let b: u8 = s.byte(i)
+        if b < 128u8 {
+            units += 1u64
+            continue(i + 1u64)
+        } else if b < 224u8 {
+            units += 1u64
+            continue(i + 2u64)
+        } else if b < 240u8 {
+            units += 1u64
+            continue(i + 3u64)
+        } else {
+            units += 2u64
+            continue(i + 4u64)
+        }
+    }
+}
+
+priv fn win_write_prefix_scratch(kind: std.path.WinLongPrefix, mut stk: std.sys.WinWideScratch) -> (u64, u64) {
+    match kind {
+        std.path.WinLongPrefix.None => (0u64, 0u64),
+        std.path.WinLongPrefix.Drive => {
+            stk.units[0] = 92u16
+            stk.units[1] = 92u16
+            stk.units[2] = 63u16
+            stk.units[3] = 92u16;
+            (0u64, 4u64)
+        },
+        std.path.WinLongPrefix.Unc => {
+            stk.units[0] = 92u16
+            stk.units[1] = 92u16
+            stk.units[2] = 63u16
+            stk.units[3] = 92u16
+            stk.units[4] = 85u16
+            stk.units[5] = 78u16
+            stk.units[6] = 67u16
+            stk.units[7] = 92u16;
+            (2u64, 8u64)
+        },
+    }
+}
+
+priv fn win_push_prefix_vec(kind: std.path.WinLongPrefix, mut out: Vec<u16>) -> u64 {
+    match kind {
+        std.path.WinLongPrefix.None => 0u64,
+        std.path.WinLongPrefix.Drive => {
+            out.push(92u16)
+            out.push(92u16)
+            out.push(63u16)
+            out.push(92u16)
+            0u64
+        },
+        std.path.WinLongPrefix.Unc => {
+            out.push(92u16)
+            out.push(92u16)
+            out.push(63u16)
+            out.push(92u16)
+            out.push(85u16)
+            out.push(78u16)
+            out.push(67u16)
+            out.push(92u16)
+            2u64
+        },
+    }
+}
+
+/// Splits a supplementary Unicode scalar (`cp > 0xFFFF`) into its `(high, low)` UTF-16 surrogate pair.
+@inline
+@overflow(wrap)
+priv fn win_surrogate_pair(cp: u32) -> (u16, u16) {
+    let v = cp - 0x10000
+    (0xD800 + (v >> 10).to_u16(), 0xDC00 + (v & 0x3FF).to_u16())
+}
+
+@inline
+@overflow(wrap)
+priv fn win_store_u16_le_at(base: u64, off: u64, unit: u16) {
+    std.rt.cell_store_at<u8>(base + off, (unit & 0xFF).to_u8())
+    std.rt.cell_store_at<u8>(base + off + 1, (unit >> 8).to_u8())
+}
+
+/// Exact UTF-16 code-unit count of `s` including one trailing `0u16` NUL, without allocating.
+/// Returns `.None` if adding the trailing NUL would overflow `u64`.
+pub fn std.rt.utf8_utf16_nul_units(s: str) -> std.Option<u64> {
+    let units = win_utf8_count_units(s)
+    if units == std.u64.MAX { .None } else { .Some(units + 1) }
+}
+
+/// Encodes `s` plus one trailing `0u16` NUL as little-endian UTF-16 directly into `base + off`
+/// without allocating. Callers must reserve at least `utf8_utf16_nul_units(s) * 2` bytes.
+@overflow(wrap)
+pub fn std.rt.utf8_encode_utf16_nul_at(s: str, base: u64, off: u64) {
+    let n = s.len()
+    let pos = off
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b < 128 {
+            win_store_u16_le_at(base, pos, b.to_u16())
+            pos += 2
+            continue(i + 1)
+        }
+        let (cp, step) = utf8_step_at(s, i)
+        if cp <= 0xFFFF {
+            win_store_u16_le_at(base, pos, cp.to_u16())
+            pos += 2
+        } else {
+            let (hi, lo) = win_surrogate_pair(cp)
+            win_store_u16_le_at(base, pos, hi)
+            win_store_u16_le_at(base, pos + 2, lo)
+            pos += 4
+        }
+        continue(i + step)
+    }
+    win_store_u16_le_at(base, pos, 0)
+}
+
+/// Encodes valid UTF-8 `s[start..]` (with `start` on a UTF-8 scalar boundary) into
+/// `stk.units[out_start..]` + trailing `0u16`, rewriting `'/'` to `'\\'` when `rewrite_slash` is
+/// true. Callers that reject embedded NULs must check before calling.
+priv fn win_encode_into_scratch(
+    s: [u8],
+    start: u64,
+    rewrite_slash: bool,
+    mut stk: std.sys.WinWideScratch,
+    out_start: u64,
+) -> u64 {
+    let n = s.len()
+    let pos = out_start
+    loop (i: u64 = start) {
+        if i >= n { break () }
+        let b = s[i]
+        if b < 128u8 {
+            stk.units[pos] = if rewrite_slash && b == '/' { 92u16 } else { b.to_u16() }
+            pos += 1u64
+            continue(i + 1u64)
+        } else {
+            let (cp, step): (u32, u64) = utf8_step_at(s, i)
+            if cp <= 0xFFFFu32 {
+                stk.units[pos] = cp.to_u16()
+                pos += 1u64
+            } else {
+                let (hi, lo) = win_surrogate_pair(cp)
+                stk.units[pos] = hi
+                stk.units[pos + 1u64] = lo
+                pos += 2u64
+            }
+            continue(i + step)
+        }
+    }
+    stk.units[pos] = 0u16
+    pos
+}
+
+/// Appends valid UTF-8 `s[start..]` (with `start` on a UTF-8 scalar boundary) + trailing `0u16` to
+/// `out`, rewriting `'/'` to `'\\'` when `rewrite_slash` is true.
+priv fn win_push_utf8_into_vec(s: [u8], start: u64, rewrite_slash: bool, mut out: Vec<u16>) -> u64 {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n { break () }
+        let b = s[i]
+        if b < 128u8 {
+            out.push(if rewrite_slash && b == '/' { 92u16 } else { b.to_u16() })
+            continue(i + 1u64)
+        } else {
+            let (cp, step): (u32, u64) = utf8_step_at(s, i)
+            if cp <= 0xFFFFu32 {
+                out.push(cp.to_u16())
+            } else {
+                let (hi, lo) = win_surrogate_pair(cp)
+                out.push(hi)
+                out.push(lo)
+            }
+            continue(i + step)
+        }
+    }
+    let len_no_nul: u64 = out.len()
+    out.push(0u16)
+    len_no_nul
+}
+
+/// Encodes `path` as a NUL-terminated Win32 UTF-16 path into caller-owned `stk` (zero heap
+/// allocations whenever the final wide path is `<= 271` code units, including 259-unit UNC paths
+/// expanded with `\\?\UNC\`) or falls back to `heap` for longer paths.
+///
+/// Rewrites `'/'` to `'\\'` outside already-prefixed verbatim/device paths (`\\?\`, `\\.\`), adds
+/// `\\?\` / `\\?\UNC\` at the unified `>= 248`-unit threshold for normalized absolute paths
+/// without `.`/`..` segments, and fails `WinPathError.Empty` or `WinPathError.EmbeddedNul`.
+pub fn std.sys.win_encode_wide_path_into(
+    path: str,
+    mut stk: std.sys.WinWideScratch,
+    mut heap: Vec<u16>,
+) -> std.sys.WinWideEncoded fails { std.sys.WinPathError } {
+    encode_wide_utf8_path_into(path, mut stk, mut heap)?
+}
+
+/// Validates `path` as strict UTF-8 and encodes it without allocating a temporary `str` into
+/// caller-owned `stk` (zero heap allocations when `<= 271` final UTF-16 units) or `heap`.
+priv fn std.win_encode_wide_path_bytes_into(
+    path: [u8],
+    mut stk: std.sys.WinWideScratch,
+    mut heap: Vec<u16>,
+) -> std.sys.WinWideEncoded fails { std.sys.WinPathError, std.Malformed } {
+    std.bytes.validate_utf8(path)?
+    encode_wide_utf8_path_into(path, mut stk, mut heap)?
+}
+
+/// Encodes pre-validated UTF-8 `path` bytes as a NUL-terminated Win32 UTF-16 path into `stk` or
+/// `heap`. Callers must guarantee `path` is valid UTF-8 so `utf8_step_at` stays in bounds.
+priv fn encode_wide_utf8_path_into(
+    path: [u8],
+    mut stk: std.sys.WinWideScratch,
+    mut heap: Vec<u16>,
+) -> std.sys.WinWideEncoded fails { std.sys.WinPathError } {
+    if path.len() == 0 {
+        fail .Empty
+    }
+    let prefix_kind = std.path.parse_win_prefix(path).kind
+    let is_verbatim = std.path.win_kind_is_verbatim(prefix_kind)
+    // Valid UTF-8 has at most as many UTF-16 code units as bytes, so shorter slices skip prefixing.
+    if path.len() < WIN_LONG_PATH_MIN_UNITS {
+        let first_nul = std.bytes.find_byte(path, 0, path.len(), 0)
+        if first_nul < path.len() {
+            fail .EmbeddedNul { at: first_nul }
+        }
+        let len = win_encode_into_scratch(path, 0, !is_verbatim, mut stk, 0)
+        return std.sys.WinWideEncoded { storage: .Stack, len }
+    }
+    let (utf16_len, has_dot, first_nul) = win_utf8_scan_stats(path)
+    if first_nul < path.len() {
+        fail .EmbeddedNul { at: first_nul }
+    }
+    let dots: WinDotSegment = if has_dot { .Present } else { .Absent }
+    let kind = win_long_prefix_for_kind(prefix_kind, utf16_len, dots)
+    let final_len = match kind {
+        .None => utf16_len,
+        .Drive => utf16_len + 4,
+        .Unc => utf16_len + 6,
+    }
+    if final_len < std.sys.WIN_WIDE_SCRATCH_CAP {
+        let (byte_start, out_start) = win_write_prefix_scratch(kind, mut stk)
+        let len = win_encode_into_scratch(path, byte_start, !is_verbatim, mut stk, out_start)
+        std.sys.WinWideEncoded { storage: .Stack, len }
+    } else {
+        heap.truncate(0)
+        heap.reserve(final_len + 1)
+        let byte_start = win_push_prefix_vec(kind, mut heap)
+        let len = win_push_utf8_into_vec(path, byte_start, !is_verbatim, mut heap)
+        std.sys.WinWideEncoded { storage: .Heap, len }
+    }
+}
+
+/// Encodes `s` as NUL-terminated UTF-16 into caller-owned `stk` when it fits (`<= 271` UTF-16
+/// code units + NUL, zero heap allocations), or spills into `heap` for longer strings. Preserves
+/// slashes verbatim (intended for environment keys and general Win32 `*W` strings).
+pub fn std.sys.win_encode_wide_nul_into(
+    s: str,
+    mut stk: std.sys.WinWideScratch,
+    mut heap: Vec<u16>,
+) -> std.sys.WinWideEncoded {
+    if s.len < std.sys.WIN_WIDE_SCRATCH_CAP {
+        let len: u64 = win_encode_into_scratch(s, 0u64, false, mut stk, 0u64)
+        return std.sys.WinWideEncoded { storage: std.sys.WinWideStorage.Stack, len }
+    }
+    let utf16_len: u64 = win_utf8_count_units(s)
+    if utf16_len < std.sys.WIN_WIDE_SCRATCH_CAP {
+        let len: u64 = win_encode_into_scratch(s, 0u64, false, mut stk, 0u64)
+        std.sys.WinWideEncoded { storage: std.sys.WinWideStorage.Stack, len }
+    } else {
+        heap.truncate(0u64)
+        heap.reserve(utf16_len + 1u64)
+        let len: u64 = win_push_utf8_into_vec(s, 0u64, false, mut heap)
+        std.sys.WinWideEncoded { storage: std.sys.WinWideStorage.Heap, len }
+    }
+}
+
+/// `path` as the NUL-terminated UTF-16 a Win32 `*W` call takes, with every `/` written as `\\`.
+/// When a normalized absolute path is 248 UTF-16 units or more (and has no `.`/`..` segments),
+/// adds the Win32 verbatim prefix: `\\?\` for drive-absolute paths (`C:\...`) and `\\?\UNC\`
+/// for UNC paths (`\\server\share\...`). Already-prefixed (`\\?\`, `\\.\`) and relative paths
+/// are never double-prefixed or corrupted. The returned list always ends in one `0u16` and is
+/// built in a single `Vec<u16>` allocation.
+pub fn std.sys.to_win32_wide_path(path: str) -> Vec<u16> {
+    let is_verbatim: bool = std.path.win_is_verbatim_path(path)
+    if path.len() < WIN_LONG_PATH_MIN_UNITS {
+        let out: Vec<u16> = Vec.with_capacity<u16>(path.len + 1u64)
+        let _ = win_push_utf8_into_vec(path, 0u64, !is_verbatim, mut out)
+        return out
+    }
+    let (utf16_len, has_dot, _): (u64, bool, u64) = win_utf8_scan_stats(path)
+    let kind: std.path.WinLongPrefix = std.path.win_long_prefix(path, utf16_len, has_dot)
+    let final_len: u64 = match kind {
+        std.path.WinLongPrefix.None => utf16_len,
+        std.path.WinLongPrefix.Drive => utf16_len + 4u64,
+        std.path.WinLongPrefix.Unc => utf16_len + 6u64,
+    }
+    let out: Vec<u16> = Vec.with_capacity<u16>(final_len + 1u64)
+    let byte_start: u64 = win_push_prefix_vec(kind, mut out)
+    let _ = win_push_utf8_into_vec(path, byte_start, !is_verbatim, mut out)
+    out
+}
+
+/// The scalar starting at byte `i` of valid UTF-8 slice `s`, and how many bytes it spans (1 to 4).
+/// Callers must pass valid UTF-8 with `i < s.len()` on a UTF-8 scalar boundary.
+priv fn utf8_step_at(s: [u8], i: u64) -> (u32, u64) {
+    let b = s[i]
+    if b < 128 {
+        (b.to_u32(), 1)
+    } else if b < 224 {
+        (((b.to_u32() & 0x1F) << 6) | (s[i + 1].to_u32() & 0x3F), 2)
+    } else if b < 240 {
+        (
+            ((b.to_u32() & 0x0F) << 12)
+                | ((s[i + 1].to_u32() & 0x3F) << 6)
+                | (s[i + 2].to_u32() & 0x3F),
+            3,
+        )
+    } else {
+        (
+            ((b.to_u32() & 0x07) << 18)
+                | ((s[i + 1].to_u32() & 0x3F) << 12)
+                | ((s[i + 2].to_u32() & 0x3F) << 6)
+                | (s[i + 3].to_u32() & 0x3F),
+            4,
+        )
+    }
+}

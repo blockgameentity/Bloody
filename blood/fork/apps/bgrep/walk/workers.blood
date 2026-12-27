@@ -1,0 +1,913 @@
+/// Shared parallel sizing, host-load backoff, and work-stealing wave fan-out over `std.tasks.run_workers`.
+namespace bgrep
+
+/// Maximum worker count returned by `par_threads` for explicit `-j N`.
+pub const PAR_MAX_WORKERS: u64 = 32
+/// Automatic (`-j 0`) worker cap: 16 saturates NVMe queue depth and 16+ core CPUs.
+pub const PAR_AUTO_MAX_WORKERS: u64 = 16
+/// Maximum workers for auto (`-j 0`) or memory-bandwidth-bound single-file scans.
+pub const PAR_SINGLE_AUTO_MAX: u64 = 4
+/// Minimum single-file size for auto (`-j 0`) parallelization on compute-heavy regex / JSON / `-o`.
+pub const PAR_SINGLE_AUTO_MIN_HEAVY: u64 = 4_194_304
+/// Minimum single-file size for auto (`-j 0`) parallelization on fast literal / alternation scans.
+pub const PAR_SINGLE_AUTO_MIN_FAST: u64 = 8_388_608
+/// Consecutive files grouped into one work-stealing mini-batch for locality and low lock traffic.
+/// Larger batches cut the number of per-batch name/span allocations (a kernel tree holds thousands
+/// queued at once, each its own `Bytes` + `Vec`); the unsorted walker donates half of its local
+/// stack when other workers idle, so 64 keeps `--sort none` load-balanced without smaller batches.
+pub const PAR_BATCH_FILES: u64 = 64
+/// Mini-batch size for the `--sort path` DFS reorder frontier, which must finish a whole batch before
+/// the frontier may advance: 16 keeps the earliest unfinished directory's latency low (a 2122-file
+/// repo walks measurably faster than with 64-file batches) while still amortizing task dispatch.
+pub const SORT_BATCH_FILES: u64 = 16
+/// Files one work item searches under `-z`. A plain batch amortizes task dispatch over 64 (or 16
+/// sorted) fast searches, but a compressed file pays a whole decode inside that one search: with
+/// 40 archives in one directory, a 64-file batch is ONE work item, so the pool starts ONE worker
+/// and `-j 8` measures the same wall time as `-j 1`. Two archives per item keep the queue a
+/// handful of nodes per directory while giving any realistic worker count several items from a
+/// flat compressed tree.
+pub const PAR_ZIP_BATCH_FILES: u64 = 2
+/// Single files at or above this byte size (2 MiB) fan out across parallel `pread` workers (explicit `-j > 1`).
+pub const PAR_HUGE_MIN: u64 = 2_097_152
+/// Disjoint per-worker `pread` window size (256 KiB) keeping RSS flat and stealing fine-grained.
+pub const PAR_WINDOW: u64 = 262_144
+/// Soft admission gate (192 KiB): above this only frontier / under-frontier tasks admit.
+pub const REORDER_SOFT_CAP: u64 = 196_608
+/// Hard reorder ceiling (384 KiB): above this only the exact frontier unit admits.
+pub const REORDER_HARD_CAP: u64 = 393_216
+/// Coalesced stdout write threshold (32 KiB) flushed outside locks.
+pub const FLUSH_COALESCE_BYTES: u64 = 32_768
+/// Sub-batch output split ceiling (32 KiB) so dense matches never buffer unboundedly.
+pub const SUB_BATCH_MAX: u64 = 32_768
+/// Per-worker speculative output reservation (16 KiB) against `soft_cap`.
+pub const IN_FLIGHT_RESERVE_MAX: u64 = 16_384
+/// Minimum matched lines in an in-memory window before rendering in a second parallel wave.
+pub const PAR_RENDER_MIN_LINES: u64 = 1024
+
+/// Minimum total regular-file bytes in a flat root directory before fanning out per file.
+priv const FLAT_PAR_MIN_TOTAL: u64 = 1_048_576u64
+/// Minimum non-largest regular-file bytes in a flat root directory so one huge file plus tiny
+/// siblings stays serial instead of spawning idle workers.
+priv const FLAT_PAR_MIN_REST: u64 = 262_144u64
+/// Maximum entries probed when checking whether a flat root directory holds large files.
+priv const FLAT_PAR_MAX_FILES: u64 = 64u64
+/// Minimum largest-file size (16 MiB) in a flat directory before splitting files into stripes.
+priv const FLAT_STRIPE_MIN: u64 = 16_777_216u64
+/// Target byte span (8 MiB) per line-aligned intra-file stripe in a flat parallel directory.
+priv const FLAT_STRIPE_BYTES: u64 = 8_388_608u64
+/// Maximum bytes scanned past a stripe cut target while searching for a newline boundary.
+priv const FLAT_STRIPE_PEEK_MAX: u64 = 4_194_304u64
+/// Maximum single-line buffer size (4 MiB) inside a flat-stripe worker before file fallback.
+priv const FLAT_STRIPE_LINE_MAX: u64 = 4_194_304u64
+/// Maximum total stripes planned for one flat directory (falls back to normal walk above this).
+priv const FLAT_MAX_STRIPES: u64 = 512u64
+/// Per-stripe buffered output cap (1 MiB) in human mode before falling back to serial streaming.
+priv const FLAT_STRIPE_OUT_CAP: u64 = 1_048_576u64
+/// Aggregate mapped-byte cap (256 MiB) held concurrently across files in [[try_search_flat_striped]].
+priv const FLAT_MMAP_TOTAL_MAX: u64 = 268_435_456u64
+
+@derive(Copy)
+priv enum FlatStripeMode { Count, Human }
+
+@derive(Copy)
+priv struct FlatStripe {
+    priv file_idx: u64,
+    priv start: u64,
+    priv end: u64,
+}
+
+priv struct FlatStripeOut {
+    priv count: u64,
+    priv err: i32,
+    priv out: std.bytes.Bytes,
+}
+
+priv struct FlatStripeDone {
+    priv idx: u64,
+    priv res: FlatStripeOut,
+}
+
+@derive(Copy)
+priv struct FlatStripeCfg {
+    priv workers: u64,
+    priv color: bool,
+    priv sink_mode: SinkMode,
+    priv caps: ReorderCaps,
+}
+
+@derive(Copy)
+priv struct SizedSpan {
+    priv size: u64,
+    priv idx: u64,
+}
+
+/// Files one work item should search for this run: `plain` ([[PAR_BATCH_FILES]] unsorted or
+/// [[SORT_BATCH_FILES]] sorted) normally, and [[PAR_ZIP_BATCH_FILES]] under `-z` so decompressing
+/// one directory fans out across the pool instead of riding a single worker.
+pub fn walk_batch_files(opts: Options, plain: u64) -> u64 {
+    if opts.search_zip { PAR_ZIP_BATCH_FILES } else { plain }
+}
+
+priv fn flat_entry_size(dir: std.os.DirFd, names: std.bytes.Bytes, sp: walk.RawDirItem, flags: i32) -> u64 needs { std.os.Libc } {
+    if sp.meta.present {
+        return if (sp.meta.mode & 0xF000u16) == 0x8000u16 { sp.meta.size } else { 0u64 }
+    }
+    if sp.kind is std.sys.FileKind.Dir { return 0u64 }
+    if flags != 0i32 && (sp.kind is std.sys.FileKind.Symlink) { return 0u64 }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let ok: bool = try { dir.fstatat_in(names, sp.off.to_u64(), sp.len.to_u64(), mut st, flags)?; true } catch { std.os.Errno { .. } => false }
+    if !ok || (std.sys.stat_mode(st) & 0xF000u16) != 0x8000u16 { return 0u64 }
+    let sz: i64 = std.sys.stat_size(st)
+    if sz > 0i64 { sz.to_u64() } else { 0u64 }
+}
+
+/// Returns `true` when a flat directory with `2..=FLAT_PAR_MAX_FILES` entries holds enough bytes
+/// across at least two files to amortize per-file parallel dispatch.
+priv fn flat_dir_wants_par(dir: std.os.DirFd, names: std.bytes.Bytes, spans: [walk.RawDirItem], opts: Options) -> bool needs { std.os.Libc } {
+    let n: u64 = spans.len()
+    if n <= 1u64 || n > FLAT_PAR_MAX_FILES || (opts.mode is .Files) { return false }
+    let flags: i32 = if opts.follow { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW }
+    let total: u64 = 0u64
+    let max_sz: u64 = 0u64
+    for i in 0..n {
+        let sz: u64 = flat_entry_size(dir, names, spans[i], flags)
+        if opts.max_filesize is .Some(lim) && sz > lim { continue }
+        // Cap after max_filesize so n <= 64 entries cannot overflow total even for [2, i64::MAX, i64::MAX];
+        // exact because FLAT_PAR_MIN_REST <= FLAT_PAR_MIN_TOTAL.
+        let capped: u64 = if sz > FLAT_PAR_MIN_TOTAL { FLAT_PAR_MIN_TOTAL } else { sz }
+        if capped > max_sz { max_sz = capped }
+        total += capped
+        if total >= FLAT_PAR_MIN_TOTAL && total - max_sz >= FLAT_PAR_MIN_REST { return true }
+    }
+    false
+}
+
+/// Returns `spans` ordered largest regular file first (LPT) so workers start stragglers immediately.
+priv fn sort_spans_desc_by_size(dir: std.os.DirFd, names: std.bytes.Bytes, spans: [walk.RawDirItem], opts: Options) -> Vec<walk.RawDirItem> needs { std.os.Libc } {
+    let n: u64 = spans.len()
+    let flags: i32 = if opts.follow { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW }
+    let tagged: Vec<SizedSpan> = Vec.with_capacity(n)
+    for i in 0..n {
+        let sp: walk.RawDirItem = spans[i]
+        tagged.push(SizedSpan { size: flat_entry_size(dir, names, sp, flags), idx: i })
+    }
+    tagged.sort_by(|a: SizedSpan, b: SizedSpan| -> std.Ordering {
+        if a.size > b.size { .Less } else if a.size < b.size { .Greater } else { .Equal }
+    })
+    let out: Vec<walk.RawDirItem> = Vec.with_capacity(n)
+    for i in 0..n { out.push(spans[tagged[i].idx]) }
+    out
+}
+
+/// Reads `(load1_int, nr_running)` from Linux `/proc/loadavg`, where `nr_running` is the
+/// instantaneous runnable task count across all CPUs (including this calling thread), or `(0, 0)`.
+priv fn linux_load_and_running() -> (u64, u64) needs { std.os.Libc } {
+    if !std.os.linux() { return (0, 0) }
+    let fd: std.os.Fd = try { std.os.open("/proc/loadavg", std.os.O_RDONLY, 0)? } catch { std.os.Errno { .. } => return (0, 0) }
+    defer std.os.close_quiet(move fd)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
+    let got: u64 = try { buf.read_from_fd(fd, 96)? } catch { std.os.Errno { .. } => 0 }
+    if got == 0 { return (0, 0) }
+    let v: [u8] = buf.view_of()
+    let i: u64 = 0
+    let load1: u64 = 0
+    while i < v.len && v[i] >= '0' && v[i] <= '9' { load1 = load1 * 10 + (v[i] - '0').to_u64(); i += 1 }
+    let spaces: u64 = 0
+    while i < v.len && spaces < 3 {
+        if v[i] == ' ' { spaces += 1; while i < v.len && v[i] == ' ' { i += 1 } } else { i += 1 }
+    }
+    if spaces < 3 { return (load1, 0) }
+    let running: u64 = 0
+    while i < v.len && v[i] >= '0' && v[i] <= '9' { running = running * 10 + (v[i] - '0').to_u64(); i += 1 }
+    (load1, running)
+}
+
+/// Returns `true` on Linux when `/proc/loadavg` shows a currently saturated CPU runqueue
+/// (`nr_running > cpus`, falling back to `load1 >= cpus` only if `nr_running` is unavailable).
+priv fn host_is_overloaded(cpus: u64) -> bool needs { std.os.Libc } {
+    if !std.os.linux() || cpus == 0 { return false }
+    let (load1, running) = linux_load_and_running()
+    if running > 0 { return running > cpus }
+    load1 >= cpus
+}
+
+/// Whether single-file matching is CPU-bound (general regex, `--json`, `-o`, `-r`, or Unicode `-i`).
+priv fn single_file_is_heavy(opts: Options, e: Engine) -> bool {
+    if opts.json || opts.only_matching || (opts.replace is .Some(_)) { return true }
+    match e {
+        Engine.Regex { lit_anchor, .. } => lit_anchor is .None,
+        Engine.Pcre { .. } => !opts.multiline,
+        _ => engine_wants_par(opts, e),
+    }
+}
+
+/// Selects the worker count for a single regular file of `size` bytes.
+pub fn single_file_workers(opts: Options, workers: u64, size: u64, e: Engine) -> u64 needs { std.os.Libc } {
+    if workers <= 1 || size < PAR_HUGE_MIN { return 1 }
+    let heavy: bool = single_file_is_heavy(opts, e)
+    let mac_count: bool = std.os.target_os() == 1u8 && (opts.mode is Mode.Count) && !opts.only_matching && !opts.invert
+    let auto_cap: u64 = if mac_count && size >= 8_388_608 { 8 } else { PAR_SINGLE_AUTO_MAX }
+    if opts.threads == 0 {
+        let min_sz: u64 = if mac_count { PAR_HUGE_MIN } else if heavy { PAR_SINGLE_AUTO_MIN_HEAVY } else { PAR_SINGLE_AUTO_MIN_FAST }
+        if size < min_sz { return 1 }
+        if host_is_overloaded(std.os.cpu_count()) { return if heavy && size >= 16_777_216 { 2 } else { 1 } }
+        return if workers > auto_cap { auto_cap } else { workers }
+    }
+    let cap: u64 = if heavy || (mac_count && size >= 8_388_608) || (std.os.linux() && size >= 16_777_216u64) { 8 } else { PAR_SINGLE_AUTO_MAX }
+    if workers > cap { cap } else { workers }
+}
+
+/// Returns the stripe mode if a flat directory with `n_files` entries is eligible for intra-file
+/// striping across `workers` threads, or `None` otherwise.
+priv fn flat_stripe_mode(opts: Options, color: bool, shape: Shape, workers: u64, n_files: u64) -> Option<FlatStripeMode> {
+    if workers < 2u64 || n_files < 2u64 || n_files > FLAT_PAR_MAX_FILES { return .None }
+    if opts.search_zip || opts.multiline || opts.null_data || opts.passthru || opts.json
+        || opts.stats || opts.follow || opts.one_file_system || opts.invert || opts.only_matching
+        || opts.quiet || !(opts.limit is .None) || !(opts.fragments is .None) {
+        return .None
+    }
+    if !((opts.encoding is Encoding.Auto) || (opts.encoding is Encoding.None)) { return .None }
+    if !((opts.sort_mode is SortMode.None) || (opts.sort_mode is SortMode.Path)) {
+        return .None
+    }
+    if (opts.mode is Mode.Count) && (shape is Shape.Plain) {
+        return .Some(.Count)
+    }
+    if is_direct_human(opts, color, shape) && !opts.line_number {
+        return .Some(.Human)
+    }
+    .None
+}
+
+/// Releases `reserved` bytes back to `used_bytes` and returns a fallback result carrying an empty buffer.
+priv fn flat_stripe_fail(used_bytes: std.sync.Atomic<u64>, reserved: u64, err: i32) -> FlatStripeOut {
+    if reserved > 0u64 {
+        let _ = used_bytes.fetch_sub(reserved, std.sync.Ordering.Release)
+    }
+    FlatStripeOut { count: 0u64, err, out: std.bytes.Bytes.new() }
+}
+
+/// Atomically reserves `delta` bytes against `agg_cap` and raises `peak_bytes` to match.
+priv fn flat_stripe_reserve(
+    used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>, agg_cap: u64, delta: u64,
+) -> bool {
+    if delta == 0u64 { return true }
+    let next_val: u64 = 0u64
+    let cur: u64 = used_bytes.load(std.sync.Ordering.Acquire)
+    loop {
+        if delta > agg_cap || cur > agg_cap - delta { return false }
+        let want: u64 = cur + delta
+        let (prev, ok) = used_bytes.compare_exchange(cur, want, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if ok {
+            next_val = want
+            break
+        }
+        cur = prev
+    }
+    let pk: u64 = peak_bytes.load(std.sync.Ordering.Relaxed)
+    while next_val > pk {
+        let (prev_pk, ok_pk) = peak_bytes.compare_exchange(pk, next_val, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+        if ok_pk { break }
+        pk = prev_pk
+    }
+    true
+}
+
+/// Returns the remaining human-mode byte headroom under both `stripe_cap` and `agg_cap`.
+priv fn flat_stripe_human_rem(out_len: u64, stripe_cap: u64, agg_cap: u64, used_bytes: std.sync.Atomic<u64>) -> u64 {
+    if out_len >= stripe_cap { return 0u64 }
+    let cur_used: u64 = used_bytes.load(std.sync.Ordering.Acquire)
+    if cur_used >= agg_cap { return 0u64 }
+    let s_rem: u64 = stripe_cap - out_len
+    let a_rem: u64 = agg_cap - cur_used
+    if s_rem < a_rem { s_rem } else { a_rem }
+}
+
+/// Formats matching lines of one line-aligned slice `sub` into `out_buf` and reserves its exact byte
+/// growth against `stripe_cap` and `used_bytes`.
+priv fn emit_flat_stripe_sub(
+    sub: [u8], opts: Options, engine: Engine, stripe_cap: u64, agg_cap: u64,
+    used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>,
+    mut path_buf: std.bytes.Bytes, mut out_buf: std.bytes.Bytes, mut reserved: u64,
+) -> Result<u64, i32> {
+    let before: u64 = out_buf.len()
+    let hr: Result<HumanHit, i32> = try {
+        .Ok(scan_human_block_reuse(sub, mut path_buf, 1u64, opts, engine, .None, mut out_buf)?)
+    } catch {
+        std.os.Errno { .. } => .Err(COUNT_RANGE_FALLBACK),
+    }
+    let hh: HumanHit = match hr {
+        .Ok(h) => h,
+        .Err(c) => return .Err(c),
+    }
+    let after: u64 = out_buf.len()
+    let delta: u64 = if after > before { after - before } else { 0u64 }
+    if after > stripe_cap || delta > std.u64.MAX - reserved || !flat_stripe_reserve(used_bytes, peak_bytes, agg_cap, delta) {
+        return .Err(COUNT_RANGE_FALLBACK)
+    }
+    reserved += delta
+    .Ok(hh.matched_lines)
+}
+
+/// Scans one line-aligned chunk `seg` in human mode while bounding both single-call formatting
+/// expansion and aggregate concurrent buffered output (`used_bytes <= agg_cap`).
+priv fn scan_flat_stripe_human(
+    seg: [u8], opts: Options, engine: Engine, stripe_cap: u64, agg_cap: u64, line_prefix: u64,
+    used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>,
+    mut path_buf: std.bytes.Bytes, mut out_buf: std.bytes.Bytes, mut reserved: u64,
+) -> Result<u64, i32> {
+    let n: u64 = seg.len()
+    if n == 0u64 { return .Ok(0u64) }
+    if opts.invert || opts.crlf || !(opts.limit is .None) || opts.line_number {
+        return .Err(COUNT_RANGE_FALLBACK)
+    }
+    if stripe_cap == 0u64 || agg_cap == 0u64 || line_prefix >= stripe_cap {
+        return .Err(COUNT_RANGE_FALLBACK)
+    }
+    let per_line: u64 = line_prefix + 1u64
+    let rem_cap: u64 = flat_stripe_human_rem(out_buf.len(), stripe_cap, agg_cap, used_bytes)
+    if rem_cap == 0u64 { return .Err(COUNT_RANGE_FALLBACK) }
+    if n <= (rem_cap - 1u64) / per_line {
+        return emit_flat_stripe_sub(seg, opts, engine, stripe_cap, agg_cap, used_bytes, peak_bytes, mut path_buf, mut out_buf, mut reserved)
+    }
+    let cr: Result<u64, i32> = try {
+        .Ok(count_block(seg, opts, engine, .None)?)
+    } catch {
+        std.os.Errno { .. } => .Err(COUNT_RANGE_FALLBACK),
+    }
+    let mc: u64 = match cr {
+        .Ok(c) => c,
+        .Err(c) => return .Err(c),
+    }
+    if mc == 0u64 { return .Ok(0u64) }
+    if mc > rem_cap / per_line { return .Err(COUNT_RANGE_FALLBACK) }
+    let prefix_total: u64 = mc * line_prefix
+    if n < rem_cap - prefix_total {
+        return emit_flat_stripe_sub(seg, opts, engine, stripe_cap, agg_cap, used_bytes, peak_bytes, mut path_buf, mut out_buf, mut reserved)
+    }
+    let sub_pos: u64 = 0u64
+    let rem_mc: u64 = mc
+    let hits: u64 = 0u64
+    while sub_pos < n && rem_mc > 0u64 {
+        let rem_sub: u64 = flat_stripe_human_rem(out_buf.len(), stripe_cap, agg_cap, used_bytes)
+        if rem_sub < per_line || rem_mc > rem_sub / per_line { return .Err(COUNT_RANGE_FALLBACK) }
+        let rem_prefix: u64 = rem_mc * line_prefix
+        let slack: u64 = rem_sub - rem_prefix
+        let sub_step: u64 = if slack > 1u64 { slack - 1u64 } else { 0u64 }
+        let nl_pos: u64 = std.bytes.find_byte(seg, sub_pos, n, NL)
+        let first_end: u64 = if nl_pos < n { nl_pos + 1u64 } else { n }
+        let first_len: u64 = first_end - sub_pos
+        let sub_end: u64 = first_end
+        if first_len > sub_step {
+            let need_nl: u64 = if nl_pos == n { 1u64 } else { 0u64 }
+            let line_room: u64 = rem_sub - line_prefix
+            if first_len > line_room || need_nl > line_room - first_len {
+                let lr: Result<u64, i32> = try {
+                    .Ok(count_block(seg[sub_pos..first_end], opts, engine, .Some(1u64))?)
+                } catch {
+                    std.os.Errno { .. } => .Err(COUNT_RANGE_FALLBACK),
+                }
+                match lr {
+                    .Ok(0u64) => { sub_pos = first_end; continue },
+                    .Ok(_) => return .Err(COUNT_RANGE_FALLBACK),
+                    .Err(c) => return .Err(c),
+                }
+            }
+        } else if n - sub_pos <= sub_step {
+            sub_end = n
+        } else {
+            let cut: u64 = last_line_end(seg[0u64..sub_pos + sub_step], sub_pos)
+            if cut > sub_pos { sub_end = cut }
+        }
+        match emit_flat_stripe_sub(seg[sub_pos..sub_end], opts, engine, stripe_cap, agg_cap, used_bytes, peak_bytes, mut path_buf, mut out_buf, mut reserved) {
+            .Err(c) => return .Err(c),
+            .Ok(got_h) => {
+                if got_h > rem_mc { return .Err(COUNT_RANGE_FALLBACK) }
+                hits += got_h
+                rem_mc -= got_h
+            },
+        }
+        sub_pos = sub_end
+    }
+    .Ok(hits)
+}
+
+priv fn init_flat_stripe_human(
+    names: std.bytes.Bytes, off: u64, len: u64, shown_prefix: [u8],
+    used_bytes: std.sync.Atomic<u64>, agg_cap: u64, opts: Options, mut path_buf: std.bytes.Bytes,
+) -> Option<(u64, u64)> {
+    let stripe_cap: u64 = if agg_cap < FLAT_STRIPE_OUT_CAP { agg_cap } else { FLAT_STRIPE_OUT_CAP }
+    if stripe_cap == 0u64 || used_bytes.load(std.sync.Ordering.Relaxed) >= agg_cap || opts.invert || opts.crlf || !(opts.limit is .None) || opts.line_number {
+        return .None
+    }
+    let line_prefix: u64 = 0u64
+    path_buf.clear()
+    if opts.with_filename {
+        format_shown_dir_into(mut path_buf, shown_prefix, b"")
+        path_buf.push_bytes(names.view_of()[off..off + len])
+        let fsep_len: u64 = field_sep_bytes(opts).len
+        if fsep_len >= stripe_cap || path_buf.len() >= stripe_cap - fsep_len { return .None }
+        line_prefix = path_buf.len() + fsep_len
+    }
+    .Some((stripe_cap, line_prefix))
+}
+
+priv fn scan_flat_stripe_seg(
+    seg: [u8], check_nul: bool, is_human: bool, opts: Options, engine: Engine,
+    stripe_cap: u64, agg_cap: u64, line_prefix: u64,
+    used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>,
+    mut path_buf: std.bytes.Bytes, mut out_buf: std.bytes.Bytes, mut reserved: u64,
+) -> Result<u64, i32> {
+    if check_nul && find_nul_range(seg, 0u64, seg.len()) < seg.len() { return .Err(COUNT_RANGE_FALLBACK) }
+    if is_human {
+        return scan_flat_stripe_human(seg, opts, engine, stripe_cap, agg_cap, line_prefix, used_bytes, peak_bytes, mut path_buf, mut out_buf, mut reserved)
+    }
+    try { .Ok(count_block(seg, opts, engine, .None)?) } catch { std.os.Errno { .. } => .Err(COUNT_RANGE_FALLBACK) }
+}
+
+/// Executes one line-aligned stripe `[st.start, st.end)` using the caller's reusable `buf` and
+/// `path_buf`, opening and closing the file descriptor locally so concurrent open FDs stay `<= workers`.
+priv fn run_flat_stripe_one(
+    dir: std.os.DirFd, names: std.bytes.Bytes, sp: walk.RawDirItem, st: FlatStripe,
+    used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>, agg_cap: u64,
+    shown_prefix: [u8], mode: FlatStripeMode, opts: Options, engine: Engine,
+    mut buf: std.bytes.Bytes, mut path_buf: std.bytes.Bytes,
+) -> FlatStripeOut needs { std.os.Libc } {
+    let off: u64 = sp.off.to_u64()
+    let len: u64 = sp.len.to_u64()
+    if off > names.len() || len > names.len() - off || st.start > st.end {
+        return flat_stripe_fail(used_bytes, 0u64, COUNT_RANGE_FALLBACK)
+    }
+    if st.start == st.end { return flat_stripe_fail(used_bytes, 0u64, 0i32) }
+    let is_human: bool = mode is .Human
+    let stripe_cap: u64 = 0u64
+    let line_prefix: u64 = 0u64
+    if is_human {
+        let Some((sc, lp)) = init_flat_stripe_human(names, off, len, shown_prefix, used_bytes, agg_cap, opts, mut path_buf) else {
+            return flat_stripe_fail(used_bytes, 0u64, COUNT_RANGE_FALLBACK)
+        }
+        stripe_cap = sc; line_prefix = lp
+    }
+    let fd_res: Result<std.os.Fd, i32> = try {
+        .Ok(dir.open_file_at_in(names, off, len)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let fd: std.os.Fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(_) => return FlatStripeOut { count: 0u64, err: COUNT_RANGE_FALLBACK, out: std.bytes.Bytes.new() },
+    }
+    defer std.os.close_quiet(move fd)
+    let raw_fd: i32 = fd.borrow().raw_fd()
+    let check_bom: bool = st.start == 0u64 && !(opts.encoding is Encoding.None)
+    let check_nul: bool = !opts.text
+    let pos: u64 = st.start
+    let total: u64 = 0u64
+    let reserved: u64 = 0u64
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while pos < st.end {
+        if is_human && (out_buf.len() >= stripe_cap || used_bytes.load(std.sync.Ordering.Relaxed) >= agg_cap) {
+            return flat_stripe_fail(used_bytes, reserved, COUNT_RANGE_FALLBACK)
+        }
+        let rem: u64 = st.end - pos
+        let want: u64 = if rem < CHUNK { rem } else { CHUNK }
+        buf.clear()
+        let got: u64 = try { buf.read_at(raw_fd, pos, want)? } catch { std.os.Errno { .. } => return flat_stripe_fail(used_bytes, reserved, COUNT_RANGE_FALLBACK) }
+        if got == 0u64 {
+            return flat_stripe_fail(used_bytes, reserved, COUNT_RANGE_FALLBACK)
+        }
+        if check_bom {
+            check_bom = false
+            if !(detect_bom(buf.view_of()) is BomKind.None) {
+                return flat_stripe_fail(used_bytes, reserved, COUNT_RANGE_FALLBACK)
+            }
+        }
+        let use_len: u64 = if pos + got < st.end { last_line_end(buf.view_of(), 0u64) } else { got }
+        while use_len == 0u64 && pos + buf.len() < st.end {
+            let have: u64 = buf.len()
+            if have >= FLAT_STRIPE_LINE_MAX { break }
+            let left_r: u64 = rem - have
+            let left_c: u64 = FLAT_STRIPE_LINE_MAX - have
+            let step: u64 = if left_r < left_c { left_r } else { left_c }
+            if step > CHUNK { step = CHUNK }
+            let ext: u64 = try { buf.read_at(raw_fd, pos + have, step)? } catch { std.os.Errno { .. } => return flat_stripe_fail(used_bytes, reserved, COUNT_RANGE_FALLBACK) }
+            if ext == 0u64 {
+                return flat_stripe_fail(used_bytes, reserved, COUNT_RANGE_FALLBACK)
+            }
+            let now_len: u64 = buf.len()
+            if pos + now_len >= st.end {
+                use_len = now_len
+            } else {
+                let nl: u64 = std.bytes.find_byte(buf.view_of(), have, now_len, NL)
+                if nl < now_len { use_len = nl + 1u64 }
+            }
+        }
+        if use_len == 0u64 {
+            return flat_stripe_fail(used_bytes, reserved, COUNT_RANGE_FALLBACK)
+        }
+        match scan_flat_stripe_seg(buf.view_of()[0u64..use_len], check_nul, is_human, opts, engine, stripe_cap, agg_cap, line_prefix, used_bytes, peak_bytes, mut path_buf, mut out_buf, mut reserved) {
+            .Ok(c) => total += c,
+            .Err(c) => return flat_stripe_fail(used_bytes, reserved, c),
+        }
+        pos += use_len
+    }
+    FlatStripeOut { count: total, err: 0i32, out: move out_buf }
+}
+
+priv fn run_flat_stripe_mapped(
+    data: [u8], names: std.bytes.Bytes, sp: walk.RawDirItem, st: FlatStripe,
+    used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>, agg_cap: u64,
+    shown_prefix: [u8], mode: FlatStripeMode, opts: Options, engine: Engine, mut path_buf: std.bytes.Bytes,
+) -> FlatStripeOut {
+    let off: u64 = sp.off.to_u64()
+    let len: u64 = sp.len.to_u64()
+    if off > names.len() || len > names.len() - off || st.start > st.end || st.end > data.len() {
+        return flat_stripe_fail(used_bytes, 0u64, COUNT_RANGE_FALLBACK)
+    }
+    if st.start == st.end { return flat_stripe_fail(used_bytes, 0u64, 0i32) }
+    let is_human: bool = mode is .Human
+    let stripe_cap: u64 = 0u64
+    let line_prefix: u64 = 0u64
+    if is_human {
+        let Some((sc, lp)) = init_flat_stripe_human(names, off, len, shown_prefix, used_bytes, agg_cap, opts, mut path_buf) else {
+            return flat_stripe_fail(used_bytes, 0u64, COUNT_RANGE_FALLBACK)
+        }
+        stripe_cap = sc; line_prefix = lp
+    }
+    let slice: [u8] = data[st.start..st.end]
+    let pos: u64 = 0u64
+    let total: u64 = 0u64
+    let reserved: u64 = 0u64
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while pos < slice.len() {
+        if is_human && (out_buf.len() >= stripe_cap || used_bytes.load(std.sync.Ordering.Relaxed) >= agg_cap) {
+            return flat_stripe_fail(used_bytes, reserved, COUNT_RANGE_FALLBACK)
+        }
+        let hi: u64 = lines_end(slice, pos, CHUNK)
+        if hi <= pos || hi - pos > FLAT_STRIPE_LINE_MAX { return flat_stripe_fail(used_bytes, reserved, COUNT_RANGE_FALLBACK) }
+        match scan_flat_stripe_seg(slice[pos..hi], !opts.text, is_human, opts, engine, stripe_cap, agg_cap, line_prefix, used_bytes, peak_bytes, mut path_buf, mut out_buf, mut reserved) {
+            .Ok(c) => total += c,
+            .Err(c) => return flat_stripe_fail(used_bytes, reserved, c),
+        }
+        pos = hi
+    }
+    FlatStripeOut { count: total, err: 0i32, out: move out_buf }
+}
+
+priv fn flat_stripe_worker_maps(
+    dir: std.os.DirFd, names: std.bytes.Bytes, kept: [walk.RawDirItem], views: [[u8]],
+    stripes: [FlatStripe], order: [u64], next: std.sync.Atomic<u64>,
+    used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>, agg_cap: u64,
+    shown_prefix: [u8], mode: FlatStripeMode, opts: Options, engine: Engine,
+) -> Vec<FlatStripeDone> needs { std.os.Libc } {
+    let buf: std.bytes.Bytes = if views.len() == 0u64 { std.bytes.Bytes.with_capacity(CHUNK) } else { std.bytes.Bytes.new() }
+    let path_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if mode is .Human { 256u64 } else { 0u64 })
+    let done: Vec<FlatStripeDone> = Vec.new()
+    let is_human: bool = mode is .Human
+    let n: u64 = order.len()
+    loop {
+        let slot: u64 = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if slot >= n { break }
+        let idx: u64 = order[slot]
+        if idx >= stripes.len() { continue }
+        let st: FlatStripe = stripes[idx]
+        if st.file_idx >= kept.len() { continue }
+        if is_human && (agg_cap == 0u64 || used_bytes.load(std.sync.Ordering.Relaxed) >= agg_cap) {
+            done.push(FlatStripeDone { idx, res: flat_stripe_fail(used_bytes, 0u64, COUNT_RANGE_FALLBACK) })
+            continue
+        }
+        let res: FlatStripeOut = if st.file_idx < views.len() && views[st.file_idx].len() > 0u64 {
+            run_flat_stripe_mapped(views[st.file_idx], names, kept[st.file_idx], st, used_bytes, peak_bytes, agg_cap, shown_prefix, mode, opts, engine, mut path_buf)
+        } else {
+            if buf.cap() < CHUNK { buf = std.bytes.Bytes.with_capacity(CHUNK) }
+            run_flat_stripe_one(dir, names, kept[st.file_idx], st, used_bytes, peak_bytes, agg_cap, shown_prefix, mode, opts, engine, mut buf, mut path_buf)
+        }
+        done.push(FlatStripeDone { idx, res: move res })
+    }
+    done
+}
+
+priv fn fork_flat_stripes_maps(
+    wi: u64, dir: std.os.DirFd, names: std.bytes.Bytes, kept: [walk.RawDirItem], views: [[u8]],
+    stripes: [FlatStripe], order: [u64], next: std.sync.Atomic<u64>,
+    used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>, agg_cap: u64,
+    shown_prefix: [u8], mode: FlatStripeMode, opts: Options, engine: Engine, mut all: Vec<Vec<FlatStripeDone>>,
+) needs { std.os.Libc, std.tasks.Tasks } {
+    let rem_w: u64 = if wi >= PAR_MAX_WORKERS { PAR_MAX_WORKERS - 1u64 } else { wi }
+    if rem_w == 0u64 {
+        all.push(flat_stripe_worker_maps(dir, names, kept, views, stripes, order, next, used_bytes, peak_bytes, agg_cap, shown_prefix, mode, opts, engine))
+        return
+    }
+    let parts: Vec<Vec<FlatStripeDone>> = std.tasks.run_workers<Vec<FlatStripeDone>>(rem_w + 1u64, |_wi: u64| -> Vec<FlatStripeDone> {
+        flat_stripe_worker_maps(dir, names, kept, views, stripes, order, next, used_bytes, peak_bytes, agg_cap, shown_prefix, mode, opts, engine)
+    })
+    for part in move parts { all.push(move part) }
+}
+
+priv fn fork_flat_stripes(
+    wi: u64, dir: std.os.DirFd, names: std.bytes.Bytes, kept: [walk.RawDirItem],
+    stripes: [FlatStripe], order: [u64], next: std.sync.Atomic<u64>,
+    used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>, agg_cap: u64,
+    shown_prefix: [u8], mode: FlatStripeMode, opts: Options, engine: Engine, mut all: Vec<Vec<FlatStripeDone>>,
+) needs { std.os.Libc, std.tasks.Tasks } {
+    fork_flat_stripes_maps(wi, dir, names, kept, [], stripes, order, next, used_bytes, peak_bytes, agg_cap, shown_prefix, mode, opts, engine, mut all)
+}
+
+/// Scans forward from `from` in `raw_fd` (up to `max_scan` bytes and `file_sz`) for the first
+/// `\n`, returning the byte offset immediately after it, or `None` if none is found.
+priv fn find_next_nl_fd(raw_fd: i32, from: u64, file_sz: u64, max_scan: u64, mut peek: std.bytes.Bytes) -> Option<u64> needs { std.os.Libc } {
+    if from >= file_sz || max_scan == 0u64 { return .None }
+    let avail: u64 = file_sz - from
+    let limit: u64 = if avail < max_scan { avail } else { max_scan }
+    let scanned: u64 = 0u64
+    let step: u64 = PREAD_PEEK
+    while scanned < limit {
+        let rem: u64 = limit - scanned
+        let ask: u64 = if rem < step { rem } else { step }
+        peek.clear()
+        let got: u64 = try { peek.read_at(raw_fd, from + scanned, ask)? } catch { std.os.Errno { .. } => return .None }
+        if got == 0u64 { return .None }
+        let nl: u64 = std.bytes.find_byte(peek.view_of(), 0u64, got, NL)
+        if nl < got { return .Some(from + scanned + nl + 1u64) }
+        scanned += got
+        step = CHUNK
+    }
+    .None
+}
+
+/// Plans line-aligned 8 MiB stripes for one already-filtered flat root directory and runs them
+/// in largest-first (LPT) order across `cfg.workers` tasks when at least one file reaches
+/// `FLAT_STRIPE_MIN`. Returns `None` without emitting output when the directory is ineligible
+/// (has subdirectories, too few/many files, no `>= 16 MiB` file, or too many stripes). Any file
+/// with a BOM, late NUL, non-regular entry, overlong line, or oversized human stripe output falls
+/// back cleanly to [[search_walked_direct_reuse]].
+priv fn try_search_flat_striped(
+    dir: std.os.DirFd, names: std.bytes.Bytes, spans: [walk.RawDirItem],
+    shown_prefix: [u8], excludes: [walk.Glob], root_ig: walk.RootIgnore, dig: walk.DirIgnore,
+    opts: Options, engine: Engine, cfg: FlatStripeCfg, root_errors: [str],
+    mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+) -> Option<ParDirOutcome> needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno } {
+    if cfg.sink_mode is .LineFlush { return .None }
+    let shape: Shape = file_shape(opts)
+    let mode: FlatStripeMode = flat_stripe_mode(opts, cfg.color, shape, cfg.workers, spans.len())?
+    let agg_cap: u64 = sanitize_caps(cfg.caps).hard_cap
+    if (mode is .Human) && agg_cap == 0u64 { return .None }
+    let has_sub: bool = for i in 0u64..spans.len() {
+        if spans[i].kind is std.sys.FileKind.Dir { break true }
+    } else { false }
+    if has_sub { return .None }
+    let glob_prefix: std.bytes.Bytes = glob_prefix_bytes_for(shown_prefix)
+    let glob_parent: std.bytes.Bytes = make_glob_parent_bytes(glob_prefix.view_of(), b"")
+    let ig_scratch: walk.EntryScratch = walk.EntryScratch.new()
+    let glob_scratch: walk.EntryScratch = walk.EntryScratch.new()
+    let empty_rel: [u8] = names.view_of()[0u64..0u64]
+    let kept: Vec<walk.RawDirItem> = Vec.with_capacity(spans.len())
+    let nlen: u64 = names.len()
+    for i in 0u64..spans.len() {
+        let sp: walk.RawDirItem = spans[i]
+        let off: u64 = sp.off.to_u64()
+        let len: u64 = sp.len.to_u64()
+        if off > nlen || len > nlen - off { return .None }
+        let leaf: [u8] = names.view_of()[off..off + len]
+        if keep_dir_entry(opts, excludes, root_ig, dig, glob_parent.view_of(), empty_rel, leaf, sp, mut ig_scratch, mut glob_scratch) {
+            kept.push(sp)
+        }
+    }
+    let nf: u64 = kept.len()
+    if nf < 2u64 || nf > FLAT_PAR_MAX_FILES { return .None }
+    let sizes: Vec<u64> = Vec.with_capacity(nf)
+    let skipped: Vec<bool> = Vec.with_capacity(nf)
+    let fallback: Vec<bool> = Vec.with_capacity(nf)
+    let max_sz: u64 = 0u64
+    let active_files: u64 = 0u64
+    for fi in 0u64..nf {
+        let sp: walk.RawDirItem = kept[fi]
+        let is_reg: bool = sp.kind is std.sys.FileKind.File
+        let sz: u64 = if is_reg { flat_entry_size(dir, names, sp, std.os.AT_SYMLINK_NOFOLLOW) } else { 0u64 }
+        let skip: bool = false
+        if opts.max_filesize is .Some(lim) && sz > lim { skip = true }
+        sizes.push(sz)
+        skipped.push(skip)
+        fallback.push(!is_reg && !skip)
+        if !skip && is_reg {
+            active_files += 1u64
+            if sz > max_sz { max_sz = sz }
+        }
+    }
+    if active_files < 2u64 || max_sz < FLAT_STRIPE_MIN { return .None }
+
+    let stripes: Vec<FlatStripe> = Vec.with_capacity(nf * 2u64)
+    let file_first: Vec<u64> = Vec.with_capacity(nf)
+    let file_count: Vec<u64> = Vec.with_capacity(nf)
+    let maps: Vec<std.ReadMap> = Vec.with_capacity(nf)
+    defer std.Vec.drain_with<std.ReadMap>(move maps, |move m: std.ReadMap| {
+        let _closed: bool = try { std.ReadMap.close(move m)?; true } catch { std.os.Errno { .. } => false }
+    })
+    let use_mmap: bool = std.os.linux() && opts.walk_mmap
+    let mapped_total: u64 = 0u64
+    let peek: std.bytes.Bytes = std.bytes.Bytes.new()
+    for fi in 0u64..nf {
+        let first_s: u64 = stripes.len()
+        file_first.push(first_s)
+        let sz: u64 = sizes[fi]
+        if skipped[fi] || fallback[fi] || sz == 0u64 || sz <= FLAT_STRIPE_BYTES {
+            maps.push(std.ReadMap.empty())
+            if skipped[fi] || fallback[fi] { file_count.push(0u64) }
+            else if sz == 0u64 { fallback[fi] = true; file_count.push(0u64) }
+            else {
+                if stripes.len() >= FLAT_MAX_STRIPES { return .None }
+                stripes.push(FlatStripe { file_idx: fi, start: 0u64, end: sz })
+                file_count.push(1u64)
+            }
+            continue
+        }
+        let sp: walk.RawDirItem = kept[fi]
+        let fd_res: Result<std.os.Fd, i32> = try { .Ok(dir.open_file_at_in(names, sp.off.to_u64(), sp.len.to_u64())?) } catch { std.os.Errno { code } => .Err(code) }
+        let planned_ok: bool = false
+        let too_many: bool = false
+        let pushed_map: bool = false
+        match move fd_res {
+            .Err(_) => (),
+            .Ok(fd) => {
+                defer std.os.close_quiet(move fd)
+                let live_sz: u64 = std.os.regular_file_size(fd)
+                if live_sz == sz && use_mmap && sz >= HUGE && sz <= WALK_MMAP_MAX && sz <= FLAT_MMAP_TOTAL_MAX - mapped_total {
+                    if (try std.os.mmap_ro_fd(fd.borrow(), sz)).ok() is .Some(m) {
+                        if std.ReadMap.len(m) == sz { maps.push(move m); pushed_map = true }
+                        else { let _closed: bool = try { std.ReadMap.close(move m)?; true } catch { std.os.Errno { .. } => false } }
+                    }
+                }
+                let raw_fd: i32 = fd.borrow().raw_fd()
+                let bom_ok: bool = true
+                if !(opts.encoding is Encoding.None) && live_sz >= 2u64 {
+                    if pushed_map {
+                        bom_ok = detect_bom(std.ReadMap.view_of(maps[fi])[0u64..if sz < 4u64 { sz } else { 4u64 }]) is BomKind.None
+                    } else {
+                        if peek.cap() < PREAD_PEEK { peek = std.bytes.Bytes.with_capacity(PREAD_PEEK) }
+                        peek.clear()
+                        let pg: u64 = try { peek.read_at(raw_fd, 0u64, 4u64)? } catch { std.os.Errno { .. } => 0u64 }
+                        bom_ok = pg >= 2u64 && (detect_bom(peek.view_of()) is BomKind.None)
+                    }
+                }
+                if bom_ok && live_sz == sz {
+                    let cur: u64 = 0u64
+                    let cuts_ok: bool = true
+                    while sz - cur > FLAT_STRIPE_BYTES {
+                        if stripes.len() >= FLAT_MAX_STRIPES { too_many = true; cuts_ok = false; break }
+                        let target: u64 = cur + FLAT_STRIPE_BYTES
+                        let cut_opt: Option<u64> = if pushed_map {
+                            let lim: u64 = if sz - target < FLAT_STRIPE_PEEK_MAX { sz } else { target + FLAT_STRIPE_PEEK_MAX }
+                            let nl: u64 = std.bytes.find_byte(std.ReadMap.view_of(maps[fi]), target, lim, NL)
+                            if nl < lim { .Some(nl + 1u64) } else { .None }
+                        } else {
+                            if peek.cap() < PREAD_PEEK { peek = std.bytes.Bytes.with_capacity(PREAD_PEEK) }
+                            find_next_nl_fd(raw_fd, target, sz, FLAT_STRIPE_PEEK_MAX, mut peek)
+                        }
+                        let Some(cut) = cut_opt else { cuts_ok = false; break }
+                        stripes.push(FlatStripe { file_idx: fi, start: cur, end: cut })
+                        cur = cut
+                    }
+                    if cuts_ok {
+                        if cur < sz && stripes.len() >= FLAT_MAX_STRIPES { too_many = true }
+                        else {
+                            if cur < sz { stripes.push(FlatStripe { file_idx: fi, start: cur, end: sz }) }
+                            planned_ok = true
+                        }
+                    }
+                }
+            },
+        }
+        if too_many { return .None }
+        if !pushed_map { maps.push(std.ReadMap.empty()) }
+        else if planned_ok { mapped_total += sz }
+        else {
+            if (try maps.pop()).ok() is .Some(m) { let _closed: bool = try { std.ReadMap.close(move m)?; true } catch { std.os.Errno { .. } => false } }
+            maps.push(std.ReadMap.empty())
+        }
+        if !planned_ok {
+            if sz >= FLAT_STRIPE_MIN { return .None }
+            while stripes.len() > first_s { if (try stripes.pop()).is_err() { break } }
+            fallback[fi] = true
+            file_count.push(0u64)
+        } else {
+            file_count.push(stripes.len() - first_s)
+        }
+    }
+    let ns: u64 = stripes.len()
+    if ns <= 1u64 { return .None }
+
+    let had_error: bool = root_errors.len() > 0u64
+    for ri in 0u64..root_errors.len() {
+        if !opts.no_messages { std.sys.Stdio.eprintln(fmt_walk_err(root_errors[ri])) }
+    }
+
+    let order: Vec<u64> = Vec.with_capacity(ns)
+    for si in 0u64..ns { order.push(si) }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let la: u64 = stripes[a].end - stripes[a].start
+        let lb: u64 = stripes[b].end - stripes[b].start
+        if la > lb { .Less } else if la < lb { .Greater } else { .Equal }
+    })
+
+    let capped_w: u64 = if cfg.workers > PAR_MAX_WORKERS { PAR_MAX_WORKERS } else { cfg.workers }
+    let eff_w: u64 = if capped_w > ns { ns } else { capped_w }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let used_bytes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let peak_bytes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let all_done: Vec<Vec<FlatStripeDone>> = Vec.with_capacity(eff_w)
+    if mapped_total > 0u64 {
+        let views: Vec<[u8]> = Vec.with_capacity(nf)
+        for fi in 0u64..nf { views.push(std.ReadMap.view_of(maps[fi])) }
+        fork_flat_stripes_maps(eff_w - 1u64, dir, names, kept.view_of(), views.view_of(), stripes.view_of(), order.view_of(), next, used_bytes, peak_bytes, agg_cap, shown_prefix, mode, opts, engine, mut all_done)
+    } else {
+        fork_flat_stripes(eff_w - 1u64, dir, names, kept.view_of(), stripes.view_of(), order.view_of(), next, used_bytes, peak_bytes, agg_cap, shown_prefix, mode, opts, engine, mut all_done)
+    }
+    let _ = std.sync.Atomic.into_inner<u64>(move next)
+    let _ = std.sync.Atomic.into_inner<u64>(move used_bytes)
+    let peak_buffered_bytes: u64 = std.sync.Atomic.into_inner<u64>(move peak_bytes)
+
+    let results: Vec<FlatStripeOut> = Vec.with_capacity(ns)
+    for _si in 0u64..ns {
+        results.push(FlatStripeOut { count: 0u64, err: COUNT_RANGE_FALLBACK, out: std.bytes.Bytes.new() })
+    }
+    while all_done.len() > 0u64 {
+        let part: Vec<FlatStripeDone> = try { all_done.pop()? } catch { NotFound {} => break }
+        while part.len() > 0u64 {
+            let item: FlatStripeDone = try { part.pop()? } catch { NotFound {} => break }
+            if item.idx < ns { results[item.idx] = move item.res }
+        }
+    }
+
+    let matched: bool = false
+    let shown_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let log: FragmentLog = FragmentLog {}
+    let fcfg: WalkFileCfg = WalkFileCfg { color: cfg.color, shape, early_64k: is_early_stream(opts, shape), sink_mode: cfg.sink_mode, trust_short: lean_trusts_short_eof(dir, false) }
+    for fi in 0u64..nf {
+        if skipped[fi] { continue }
+        let sp: walk.RawDirItem = kept[fi]
+        let off: u64 = sp.off.to_u64()
+        let len: u64 = sp.len.to_u64()
+        shown_buf.clear()
+        format_shown_dir_into(mut shown_buf, shown_prefix, b"")
+        shown_buf.push_bytes(names.view_of()[off..off + len])
+        let first_s: u64 = file_first[fi]
+        let cnt_s: u64 = file_count[fi]
+        let need_fb: bool = fallback[fi] || cnt_s == 0u64
+        if !need_fb {
+            for k in 0u64..cnt_s {
+                if results[first_s + k].err != 0i32 { need_fb = true; break }
+            }
+        }
+        if need_fb {
+            for k in 0u64..cnt_s {
+                results[first_s + k].out = std.bytes.Bytes.new()
+            }
+            match search_walked_direct_reuse(dir, names, off, len, mut shown_buf, opts, engine, fcfg, b"", mut scratch, mut sink, mut ctx, mut log) {
+                .Err(code) => {
+                    if code == std.os.EPIPE { fail std.os.Errno { code } }
+                    had_error = true
+                    if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(shown_buf.view_of(), code)) }
+                },
+                .Ok(hit) => { if record_hit(mut totals, hit) { matched = true } },
+            }
+            if should_flush(cfg.sink_mode, sink.len()) { flush(mut sink)? }
+            continue
+        }
+        let sum: u64 = 0u64
+        for k in 0u64..cnt_s { sum += results[first_s + k].count }
+        if mode is .Count {
+            let is_hit: bool = emit_summary_mode(mut sink, shown_buf.view_of(), opts, shape, sum, 0u64, cfg.color)
+            if should_flush(cfg.sink_mode, sink.len()) { flush(mut sink)? }
+            if record_hit(mut totals, FileHit { matched: is_hit, matched_lines: sum, matches: 0u64, searched: sizes[fi] }) {
+                matched = true
+            }
+        } else {
+            for k in 0u64..cnt_s {
+                let ov: [u8] = results[first_s + k].out.view_of()
+                if ov.len() > 0u64 {
+                    if cfg.sink_mode is .Flush { write_bytes(mut sink, ov)? } else { sink.push_bytes(ov) }
+                }
+                results[first_s + k].out = std.bytes.Bytes.new()
+            }
+            if should_flush(cfg.sink_mode, sink.len()) { flush(mut sink)? }
+            if record_hit(mut totals, FileHit { matched: sum > 0u64, matched_lines: sum, matches: 0u64, searched: sizes[fi] }) {
+                matched = true
+            }
+        }
+    }
+    if !(cfg.sink_mode is .Buffer) && sink.len() > 0u64 { flush(mut sink)? }
+    .Some(ParDirOutcome { matched, had_error, peak_buffered_bytes })
+}
+
+/// Resolves `-j N` (`0` = auto) to the requested worker count in `1..=PAR_MAX_WORKERS`, capping
+/// default auto workers at `min(cpus, PAR_AUTO_MAX_WORKERS)` (`16`).
+pub fn par_threads(requested: u64) -> u64 needs { std.os.Libc } {
+    if requested == 1 { return 1 }
+    if requested == 0 {
+        let cpus: u64 = std.os.cpu_count()
+        if cpus <= 1 { return 1 }
+        return if cpus > PAR_AUTO_MAX_WORKERS { PAR_AUTO_MAX_WORKERS } else { cpus }
+    }
+    if requested > PAR_MAX_WORKERS { PAR_MAX_WORKERS } else { requested }
+}

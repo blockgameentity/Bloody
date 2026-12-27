@@ -1,0 +1,439 @@
+/// `bdev kaizen` check #9b: no new Python shebangs, heredocs, inline `-c`, or `.blood` Python
+/// spawns in tracked files, ported directly from `tools/kaizen-check` (check #9b). Uses the exact
+/// pinned allowlist (ratchet-down only) and emits non-fatal `warn` lines when an allowlisted file
+/// is deleted or no longer matches.
+namespace bdev;
+
+priv const PY_GUARD_GREP_ARGS: [str; 19] = [
+    "-c", "core.quotepath=false", "grep", "-z", "-lI", "-F", "python", "--", ".",
+    ":(exclude)docs/", ":(exclude)site/", ":(exclude)*.md",
+    ":(exclude)tools/kaizen-check", ":(exclude)tools/kaizen-check-test.sh",
+    ":(exclude)apps/bdev/kaizen/python_guard.blood", ":(exclude)apps/bdev/kaizen/parity_tests.blood",
+    ":(exclude)bench/wasm/rust/", ":(exclude)bench/1brc/", ":(exclude)apps/blood-image/test/",
+]
+
+/// POSIX `LC_ALL=C` `[[:space:]]` for a single line (excluding `\n`).
+priv fn py_is_space(c: u8) -> bool {
+    kz_is_ws(c) || c == '\r'
+}
+
+priv fn py_is_alnum(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || kz_digit(c)
+}
+
+priv fn py_is_token_prev(c: u8) -> bool {
+    kz_isword(c) || c == '.' || c == '-'
+}
+
+priv fn py_is_cmd_end(c: u8) -> bool {
+    py_is_space(c) || c == ';' || c == '|' || c == '&' || c == ')'
+}
+
+priv fn py_skip_ws(b: [u8], pos: u64) -> u64 {
+    let p: u64 = pos
+    while p < b.len() && py_is_space(b[p]) { p += 1u64 }
+    p
+}
+
+/// Strips a single trailing `\r`, matching `awk`'s `sub(/\r$/, "", line)`.
+priv fn py_strip_cr(raw: str) -> str {
+    let n: u64 = raw.len()
+    if n > 0u64 && raw.byte(n - 1u64) == '\r' {
+        return raw[0u64..n - 1u64].clone()
+    }
+    raw.clone()
+}
+
+/// Matches `python([0-9]+(\.[0-9]+)*)?` starting at `p` and returns the index just past it.
+priv fn py_match_token(b: [u8], p: u64) -> Option<u64> {
+    if !kz_has_at(b, p, "python") { return .None }
+    let q: u64 = p + 6u64
+    let n: u64 = b.len()
+    if q < n && kz_digit(b[q]) {
+        while q < n && kz_digit(b[q]) { q += 1u64 }
+        while q + 1u64 < n && b[q] == '.' && kz_digit(b[q + 1u64]) {
+            q += 2u64
+            while q < n && kz_digit(b[q]) { q += 1u64 }
+        }
+    }
+    .Some(q)
+}
+
+/// `^#![[:space:]]*\/(.*(\/|[[:space:]]))?python([0-9]+(\.[0-9]+)*)?([[:space:]]|$)`
+priv fn py_match_shebang(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    if n < 3u64 || b[0u64] != '#' || b[1u64] != '!' { return false }
+    let i: u64 = py_skip_ws(b, 2u64)
+    if i >= n || b[i] != '/' { return false }
+    let p: u64 = i + 1u64
+    while p < n {
+        if p == i + 1u64 || b[p - 1u64] == '/' || py_is_space(b[p - 1u64]) {
+            if py_match_token(b, p) is .Some(end) && (end == n || py_is_space(b[end])) {
+                return true
+            }
+        }
+        p += 1u64
+    }
+    false
+}
+
+/// `(^|[^A-Za-z0-9_.-])python([0-9]+(\.[0-9]+)*)?([[:space:]].*<<|<<)`
+priv fn py_match_heredoc(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    let p: u64 = 0u64
+    while p < n {
+        if p == 0u64 || !py_is_token_prev(b[p - 1u64]) {
+            if py_match_token(b, p) is .Some(q) {
+                if kz_has_at(b, q, "<<") { return true }
+                if q < n && py_is_space(b[q]) && kz_find_from(b, q + 1u64, "<<") is .Some(_) {
+                    return true
+                }
+            }
+        }
+        p += 1u64
+    }
+    false
+}
+
+/// `([^[:space:]|]*\/)?python([0-9]+(\.[0-9]+)*)?([[:space:];|&)]|$)` at `pos`.
+priv fn py_match_cmd(b: [u8], pos: u64) -> bool {
+    let n: u64 = b.len()
+    if py_match_token(b, pos) is .Some(end) && (end == n || py_is_cmd_end(b[end])) {
+        return true
+    }
+    let k: u64 = pos
+    while k < n && !py_is_space(b[k]) && b[k] != '|' {
+        if b[k] == '/' {
+            if py_match_token(b, k + 1u64) is .Some(end) && (end == n || py_is_cmd_end(b[end])) {
+                return true
+            }
+        }
+        k += 1u64
+    }
+    false
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]*=[^[:space:]|]*|([^[:space:]|]*\/)?env|exec|command` over `b[start..end]`,
+/// where the slice already contains no whitespace or `|`.
+priv fn py_is_pipe_prefix(b: [u8], start: u64, end: u64) -> bool {
+    let len: u64 = end - start
+    if (len == 3u64 && kz_has_at(b, start, "env"))
+        || (len == 4u64 && kz_has_at(b, start, "exec"))
+        || (len == 7u64 && kz_has_at(b, start, "command"))
+    {
+        return true
+    }
+    if len >= 4u64 && kz_has_at(b, end - 4u64, "/env") { return true }
+    if len >= 2u64 && kz_is_ident_start(b[start]) {
+        let k: u64 = start + 1u64
+        while k < end && kz_isword(b[k]) { k += 1u64 }
+        if k < end && b[k] == '=' { return true }
+    }
+    false
+}
+
+/// `<<.*\|[[:space:]]*(<prefix>[[:space:]]+)*([^[:space:]|]*\/)?python...([[:space:];|&)]|$)`
+priv fn py_match_pipe_heredoc(b: [u8]) -> bool {
+    let .Some(ll) = kz_find_from(b, 0u64, "<<") else { return false }
+    let n: u64 = b.len()
+    let bar: u64 = ll + 2u64
+    while bar < n {
+        if b[bar] == '|' {
+            let pos: u64 = py_skip_ws(b, bar + 1u64)
+            while pos < n {
+                if py_match_cmd(b, pos) { return true }
+                let end: u64 = pos
+                while end < n && !py_is_space(b[end]) && b[end] != '|' { end += 1u64 }
+                if end == pos || end >= n || !py_is_space(b[end]) { break }
+                if !py_is_pipe_prefix(b, pos, end) { break }
+                pos = py_skip_ws(b, end)
+            }
+        }
+        bar += 1u64
+    }
+    false
+}
+
+/// `(^|[^A-Za-z0-9_.-])python([0-9]+(\.[0-9]+)*)?([[:space:]]+-[A-Za-z0-9]+)*[[:space:]]+-[A-Za-z0-9]*c([[:space:]'"]|$)`
+priv fn py_match_inline_c(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    let p: u64 = 0u64
+    while p < n {
+        if p == 0u64 || !py_is_token_prev(b[p - 1u64]) {
+            if py_match_token(b, p) is .Some(q) {
+                let i: u64 = q
+                while i < n && py_is_space(b[i]) {
+                    i = py_skip_ws(b, i)
+                    if i >= n || b[i] != '-' { break }
+                    let j: u64 = i + 1u64
+                    let saw_c: bool = false
+                    while j < n && py_is_alnum(b[j]) {
+                        if b[j] == 'c'
+                            && (j + 1u64 == n || py_is_space(b[j + 1u64]) || b[j + 1u64] == '\'' || b[j + 1u64] == '"')
+                        {
+                            saw_c = true
+                            break
+                        }
+                        j += 1u64
+                    }
+                    if saw_c { return true }
+                    if j == i + 1u64 { break }
+                    i = j
+                }
+            }
+        }
+        p += 1u64
+    }
+    false
+}
+
+/// Matches `b?"([^"\\]*)"` at `pos` and returns `(has_slash, basename_start, close_quote_idx)`.
+priv fn py_quoted_basename(b: [u8], pos: u64) -> Option<(bool, u64, u64)> {
+    let n: u64 = b.len()
+    let p: u64 = pos
+    if p + 1u64 < n && b[p] == 'b' && b[p + 1u64] == '"' { p += 1u64 }
+    if p >= n || b[p] != '"' { return .None }
+    let body_start: u64 = p + 1u64
+    let seg: u64 = body_start
+    let i: u64 = body_start
+    while i < n && b[i] != '"' {
+        if b[i] == '\\' { return .None }
+        if b[i] == '/' { seg = i + 1u64 }
+        i += 1u64
+    }
+    if i >= n { return .None }
+    .Some((seg > body_start, seg, i))
+}
+
+/// Matches `b?"([^"\\]*\/)?python([0-9]+(\.[0-9]+)*)?"` at `pos`, returning `(has_slash, after_quote)`.
+priv fn py_match_quoted_py(b: [u8], pos: u64) -> Option<(bool, u64)> {
+    let .Some((has_slash, seg, close)) = py_quoted_basename(b, pos) else { return .None }
+    if py_match_token(b, seg) is .Some(end) && end == close {
+        return .Some((has_slash, close + 1u64))
+    }
+    .None
+}
+
+priv fn py_is_quoted_py(b: [u8], pos: u64) -> bool {
+    py_match_quoted_py(b, pos) is .Some(_)
+}
+
+/// Matches `b?"([^"\\]*\/)?env"` at `pos` and returns the index just past the closing `"`.
+priv fn py_match_quoted_env(b: [u8], pos: u64) -> Option<u64> {
+    let .Some((_, seg, close)) = py_quoted_basename(b, pos) else { return .None }
+    if close - seg == 3u64 && kz_has_at(b, seg, "env") { return .Some(close + 1u64) }
+    .None
+}
+
+priv fn py_starts_quoted_flag(b: [u8], pos: u64) -> bool {
+    let n: u64 = b.len()
+    (pos + 1u64 < n && b[pos] == '"' && b[pos + 1u64] == '-')
+        || (pos + 2u64 < n && b[pos] == 'b' && b[pos + 1u64] == '"' && b[pos + 2u64] == '-')
+}
+
+priv fn py_is_first_arg_spawn(b: [u8], start: u64, end: u64) -> bool {
+    let len: u64 = end - start
+    (len == 7u64 && kz_has_at(b, start, "command"))
+        || (len == 12u64 && kz_has_at(b, start, "exec_replace"))
+        || (len == 9u64 && kz_has_at(b, start, "win_shell"))
+        || (len == 5u64 && kz_has_at(b, start, "spawn"))
+}
+
+priv fn py_is_multi_arg_spawn(b: [u8], start: u64, end: u64) -> bool {
+    let len: u64 = end - start
+    (len == 3u64 && kz_has_at(b, start, "arg"))
+        || (len == 11u64 && kz_has_at(b, start, "spawn_attrs"))
+        || (len == 6u64 && kz_has_at(b, start, "execve"))
+        || (len == 5u64 && kz_has_at(b, start, "execv"))
+        || (len == 8u64 && kz_has_at(b, start, "run_file"))
+}
+
+priv fn py_is_argv_call(b: [u8], start: u64, end: u64) -> bool {
+    let len: u64 = end - start
+    (len == 12u64 && kz_has_at(b, start, "argv_command"))
+        || (len == 9u64 && kz_has_at(b, start, "run_argvs"))
+}
+
+/// Matches `.blood` Python subprocess spawn forms on a single `\r`-stripped line:
+/// - `(command|exec_replace|win_shell|spawn)(<py>, ...)`
+/// - `program: <py>`
+/// - `(arg|spawn_attrs|execve|execv|run_file)(..., <py>, ...)`
+/// - `(argv_command|run_argvs)(...[<py>...)`
+/// - `[<env>, ..., <py>]`, `[".../python*"]`, or `[<py>, "-..."]`
+priv fn py_match_blood_spawn(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    let p: u64 = 0u64
+    let no_unclosed_comma_py: bool = false
+    let no_unclosed_bracket_py: bool = false
+    let no_unclosed_env_py: bool = false
+    while p < n {
+        if b[p] == '[' {
+            let q: u64 = py_skip_ws(b, p + 1u64)
+            if py_match_quoted_py(b, q) is .Some((has_slash, after_py)) {
+                if has_slash { return true }
+                let c: u64 = py_skip_ws(b, after_py)
+                if c < n && b[c] == ',' && py_starts_quoted_flag(b, py_skip_ws(b, c + 1u64)) {
+                    return true
+                }
+            } else if py_match_quoted_env(b, q) is .Some(after_env) {
+                let c: u64 = py_skip_ws(b, after_env)
+                if c < n && b[c] == ',' {
+                    let first_arg: u64 = py_skip_ws(b, c + 1u64)
+                    if py_is_quoted_py(b, first_arg) { return true }
+                    if !no_unclosed_env_py {
+                        let k: u64 = first_arg
+                        while k < n && b[k] != ']' {
+                            if b[k] == ',' && py_is_quoted_py(b, py_skip_ws(b, k + 1u64)) {
+                                return true
+                            }
+                            k += 1u64
+                        }
+                        if k == n { no_unclosed_env_py = true }
+                    }
+                }
+            }
+            p += 1u64
+            continue
+        }
+        if (p == 0u64 || !kz_isword(b[p - 1u64])) && kz_is_ident_start(b[p]) {
+            let end: u64 = p + 1u64
+            while end < n && kz_isword(b[end]) { end += 1u64 }
+            let len: u64 = end - p
+            let after: u64 = py_skip_ws(b, end)
+            if after < n && b[after] == '(' {
+                let first: u64 = py_skip_ws(b, after + 1u64)
+                if py_is_first_arg_spawn(b, p, end) {
+                    if py_is_quoted_py(b, first) { return true }
+                } else if py_is_multi_arg_spawn(b, p, end) {
+                    if py_is_quoted_py(b, first) { return true }
+                    if !no_unclosed_comma_py {
+                        let k: u64 = first
+                        while k < n && b[k] != ')' {
+                            if b[k] == ',' && py_is_quoted_py(b, py_skip_ws(b, k + 1u64)) {
+                                return true
+                            }
+                            k += 1u64
+                        }
+                        if k == n { no_unclosed_comma_py = true }
+                    }
+                } else if py_is_argv_call(b, p, end) {
+                    if !no_unclosed_bracket_py {
+                        let k: u64 = first
+                        while k < n && b[k] != ')' {
+                            if b[k] == '[' && py_is_quoted_py(b, py_skip_ws(b, k + 1u64)) {
+                                return true
+                            }
+                            k += 1u64
+                        }
+                        if k == n { no_unclosed_bracket_py = true }
+                    }
+                }
+            } else if len == 7u64 && kz_has_at(b, p, "program") && after < n && b[after] == ':' {
+                let val: u64 = py_skip_ws(b, after + 1u64)
+                if py_is_quoted_py(b, val) { return true }
+            }
+            p = end
+            continue
+        }
+        p += 1u64
+    }
+    false
+}
+
+/// Whether a single `\r`-stripped non-`.blood` line matches check #9b (Python shebang, heredoc,
+/// or inline `-c`, skipping non-shebang `#` comments).
+priv fn kaizen_py_guard_line_hits(line: str) -> bool {
+    let b: [u8] = line
+    if py_match_shebang(b) { return true }
+    let ws: u64 = py_skip_ws(b, 0u64)
+    if ws < b.len() && b[ws] == '#' { return false }
+    py_match_heredoc(b) || py_match_pipe_heredoc(b) || py_match_inline_c(b)
+}
+
+/// Whether a single `\r`-stripped `.blood` line matches check #9b (line-1 shebang, Python
+/// subprocess spawn, or inline heredoc/`-c`, skipping `//` comments).
+priv fn kaizen_py_guard_blood_line_hits(line: str, is_first_line: bool) -> bool {
+    let b: [u8] = line
+    if is_first_line && py_match_shebang(b) { return true }
+    let ws: u64 = py_skip_ws(b, 0u64)
+    if ws + 1u64 < b.len() && b[ws] == '/' && b[ws + 1u64] == '/' { return false }
+    py_match_heredoc(b) || py_match_pipe_heredoc(b) || py_match_inline_c(b) || py_match_blood_spawn(b)
+}
+
+/// The active allowlist for check #9b: includes the two `apps/bmqtt` scripts only when
+/// `apps/bmqtt` is a directory (following symlinks, matching `[ -d apps/bmqtt ]`).
+priv fn kaizen_py_guard_allowlist(has_bmqtt: bool) -> Vec<str> {
+    let allow: Vec<str> = []
+    if has_bmqtt {
+        allow.push("apps/bmqtt/scripts/test-interop.sh")
+        allow.push("apps/bmqtt/scripts/test-interop5.sh")
+    }
+    allow.push("pkg/ui/terminal/kitty_transfer_tests.blood")
+    allow.push("std/cli/complete/bash_tests.blood")
+    allow.push("tools/bsqlite-trust/run_drivers.sh")
+    allow
+}
+
+/// Check #9b: hard-fail on new Python invocations in tracked files outside the excluded paths and
+/// pinned allowlist; warn non-fatally when allowlisted files are missing or clean.
+priv fn kaizen_check_py_guard(mut t: KaizenTally, root: str, files: [str]) -> Option<()> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let allow: Vec<str> = kaizen_py_guard_allowlist(kz_is_dir("${root}/apps/bmqtt"))
+    let allow_set: Set<str> = Set.new<str>()
+    for a in allow.view_of() { let _ = allow_set.insert_str_view(a) }
+    let cands: Vec<str> = kz_grep_nul_err(root, PY_GUARD_GREP_ARGS)?
+    let fails: Vec<str> = []
+    let matched: Set<str> = Set.new<str>()
+    for f in cands {
+        let full: str = "${root}/${f}"
+        if !kz_is_regular_file(full) { continue }
+        let text: str = match kz_read(full) {
+            .Some(s) => s,
+            .None => {
+                std.sys.Stdio.eprintln("kaizen-check: cannot read ${f}")
+                return .None
+            },
+        }
+        let is_blood: bool = f.ends_with(".blood")
+        let ln: u64 = 0u64
+        for raw in kaizen_raw_lines(text) {
+            ln += 1u64
+            let line: str = py_strip_cr(raw)
+            let hit: bool = if is_blood {
+                kaizen_py_guard_blood_line_hits(line, ln == 1u64)
+            } else {
+                kaizen_py_guard_line_hits(line)
+            }
+            if hit {
+                let _ = matched.insert_str_view(f)
+                if !allow_set.contains(f) {
+                    fails.push("${f}:${ln}:${line}")
+                }
+            }
+        }
+    }
+    let tracked: Set<str> = Set.new<str>()
+    for f in files { let _ = tracked.insert_str_view(f) }
+    let stale: Vec<str> = []
+    for f in allow.view_of() {
+        if !tracked.contains(f) || !kz_is_regular_file("${root}/${f}") {
+            stale.push("${f} (missing; remove from allowlist in tools/kaizen-check and apps/bdev/kaizen/python_guard.blood)")
+        } else if !matched.contains(f) {
+            stale.push("${f} (no longer matches; remove from allowlist in tools/kaizen-check and apps/bdev/kaizen/python_guard.blood)")
+        }
+    }
+    if fails.len() > 0u64 {
+        fails.sort_by(|a: str, b: str| -> std.Ordering { kz_str_order(a, b) })
+        kz_fail(mut t, "new Python invocation (${fails.len()} line(s))")
+        kz_show(mut t, fails.view_of(), 20u64)
+        t.out.push("  fix: rewrite the script or test in Blood or POSIX sh instead of invoking Python\n")
+    } else {
+        kz_ok(mut t, "no new Python invocations (${allow.len()} legacy file(s) allowlisted)")
+    }
+    if stale.len() > 0u64 {
+        stale.sort_by(|a: str, b: str| -> std.Ordering { kz_str_order(a, b) })
+        t.out.push("warn stale Python invocation allowlist (${stale.len()} file(s))\n")
+        kz_show(mut t, stale.view_of(), 20u64)
+        t.out.push("  fix: delete resolved paths from the check #9b allowlist in tools/kaizen-check and apps/bdev/kaizen/python_guard.blood\n")
+    }
+    .Some(())
+}

@@ -1,0 +1,931 @@
+/// Single-source BIR wire envelope, packed cursor helpers, and the frame reader.
+namespace compiler;
+
+pub const WIRE_VERSION: u8 = 32
+
+/// Maximum BIR wire envelope or frame size in bytes (512 MiB, matching `blood.codec.DERIVED_FRAME_MAX`).
+priv const MAX_WIRE_BYTES: u64 = 536_870_912
+
+/// Inline record costs matching each type's `bind.Pack` impl (see `stream_frames.blood` for derived
+/// field weights: scalar/bool = 1, `str` = 4, `Vec` = 5, `Option<T>` = 1 + T). Pinned against each
+/// decoder's `enter_record` charge by `views_wire_tests.blood`.
+/// `FnOwnership`: `1 + 3 * 5 (Vec)` (matches `FnOwnership`'s hand-written `Pack` impl in `types.blood`).
+priv const FN_OWNERSHIP_COST: u64 = 16
+/// `BirFunction` inline record cost (the `BirFunction` term of `PACKED_FN_COST` in `stream_frames.blood`).
+priv const BIR_FN_COST: u64 = 104
+/// `BirWireEnvelope`: `1 + 4 (str) + 1 (EntryAbi) + 5 * 1 (scalars/bools) + 15 * 5 (Vec) + 21 (Option<AbiPlan>)`.
+priv const WIRE_ENVELOPE_COST: u64 = 107
+/// `BirConstDef`: `1 + 2 * 1 (u32) + BIR_FN_COST + 2 (Option<u32>) + 6 (Option<DefHash>) + 7 (Option<BirConstValue>)`.
+priv const CONST_DEF_COST: u64 = 1 + 2 + BIR_FN_COST + 2 + 6 + 7
+
+/// Bounded `bind.Reader` for BIR wire frames and envelopes starting at `at`.
+/// Enforces `bytes.len <= limit`, delegates overflow-clamped work budget and the
+/// `empty_budget` cap to `bind.reader_with_limit`, and reports oversize input as `std.Malformed`.
+@inline
+priv fn wire_reader_with_limit(bytes: [u8], at: u64, limit: u64) -> bind.Reader fails { std.Malformed } {
+    if at > bytes.len || at > limit { fail std.Malformed { at } }
+    let tail = bytes[at..bytes.len]
+    let r = try { bind.reader_with_limit(tail, limit - at)? } catch { bind.TooLarge { .. } => fail std.Malformed { at } }
+    r.at = at
+    r
+}
+
+@inline
+priv fn wire_reader(bytes: [u8], at: u64) -> bind.Reader fails { std.Malformed } {
+    wire_reader_with_limit(bytes, at, MAX_WIRE_BYTES)?
+}
+
+pub fn unpack_at<T: bind.Pack>(bytes: [u8], mut at: u64) -> T fails { std.Malformed } {
+    let r = wire_reader(bytes, at)?
+    let val: T = bind.Pack.unpack(bytes, mut r)?
+    at = r.at
+    val
+}
+
+@derive(bind.Pack)
+/// Keep field order in lockstep with `unpack_wire_envelope_with_reader`.
+pub struct BirWireEnvelope {
+    target: str, entry_abi: EntryAbi, arena_capacity_bytes: u64, unchecked_bounds: bool,
+    entry: u32, uses_arena: bool, uses_process: bool,
+    strings: Vec<str>, refs: Vec<BirRef>, types: Vec<BirTypeNode>, baked: Vec<BirConstNode>,
+    structs: Vec<BirStructDef>, struct_order: Vec<u32>, enums: Vec<BirEnumDef>, enum_order: Vec<u32>,
+    consts: Vec<BirConstDef>, const_order: Vec<u32>, fn_defs: Vec<u32>, fn_frames: Vec<Vec<u8>>,
+    services: Vec<(u32, u32)>, names: Vec<BirName>, runtime: Vec<BirName>, library: Option<AbiPlan>,
+}
+
+pub struct BirDecodedWire { wire: BirWire, frames: Vec<Vec<u8>> }
+
+@inline
+@overflow(wrap)
+priv fn ids_under(ids: Vec<u32>, lim: u64) -> bool {
+    let n = ids.len()
+    for i in 0..n { if ids[i].to_u64() >= lim { return false } }
+    true
+}
+
+priv fn bir_type_node_ok(t: BirTypeNode, limit: u64, refs: u64) -> bool {
+    match t {
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar | BirTypeNode.Str | BirTypeNode.Simd => true
+        BirTypeNode.Struct { def } | BirTypeNode.Enum { def } => def.to_u64() < refs
+        BirTypeNode.Tuple { items } => ids_under(items, limit)
+        BirTypeNode.Array { elem, .. } | BirTypeNode.Slice { elem } | BirTypeNode.Buf { elem }
+        | BirTypeNode.View { elem } | BirTypeNode.Mut { elem } | BirTypeNode.RuntimeCell { elem, .. } => elem.to_u64() < limit
+        BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret } => ret.to_u64() < limit && for p in params { if p.ty.to_u64() >= limit { break false } } else { true }
+    }
+}
+
+@overflow(wrap)
+pub fn bir_type_table_ok(types: Vec<BirTypeNode>, refs: u64) -> bool {
+    let n = types.len()
+    for i in 0..n { if !bir_type_node_ok(types[i], i, refs) { return false } }
+    true
+}
+
+pub fn bir_const_node_ok(n: BirConstNode, limit: u64, refs: u64) -> bool {
+    match n {
+        BirConstNode.Struct { def, fields } | BirConstNode.Enum { def, fields, .. } => def.to_u64() < refs && for f in fields { if f.value.to_u64() >= limit { break false } } else { true }
+        BirConstNode.Tuple { items } | BirConstNode.Array { items } => ids_under(items, limit)
+        _ => true
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn names_under(ns: Vec<BirName>, lim: u64) -> bool {
+    let len = ns.len()
+    for i in 0..len { if ns[i].def.to_u64() >= lim { return false } }
+    true
+}
+@inline
+@overflow(wrap)
+priv fn fields_under(fs: Vec<BirField>, rs: Vec<Option<WrappingRange>>, lim: u64) -> bool {
+    let len = fs.len()
+    if rs.len() != 0 && rs.len() != len { return false }
+    for i in 0..len { if fs[i].ty.to_u64() >= lim { return false } }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn fn_entries_under(fns: Vec<BirFunctionEntry>, lim: u64) -> bool {
+    let n = fns.len()
+    for i in 0..n { if fns[i].def.to_u64() >= lim { return false } }
+    true
+}
+
+priv const SEEN_FN: u8 = 1u8
+priv const SEEN_NOMINAL: u8 = 2u8
+priv const SEEN_CONST: u8 = 4u8
+priv const SEEN_STRUCT_ORDER: u8 = 8u8
+priv const SEEN_ENUM_ORDER: u8 = 16u8
+priv const SEEN_CONST_ORDER: u8 = 32u8
+
+@inline
+priv fn mark_unique_def(mut seen: Vec<u8>, def: u32, mask: u8) -> bool {
+    let idx = def.to_u64()
+    let cur = seen[idx]
+    if (cur & mask) != 0u8 { return false }
+    seen[idx] = cur | mask
+    true
+}
+
+@overflow(wrap)
+priv fn check_unique_ids(mut seen: Vec<u8>, ids: Vec<u32>, mask: u8) -> bool {
+    let n = ids.len()
+    for i in 0..n { if !mark_unique_def(mut seen, ids[i], mask) { return false } }
+    true
+}
+
+@overflow(wrap)
+priv fn validate_envelope_bounds(m: BirModule, library: Option<AbiPlan>, fn_count: u64) fails { std.Malformed } {
+    let nr = m.refs.len(); let nt = m.types.len(); let nb = m.baked.len()
+    if fn_count != m.functions.len() { fail std.Malformed { at: fn_count } }
+    if m.entry.to_u64() >= nr || !bir_type_table_ok(m.types, nr) || !ids_under(m.struct_order, nr) || !ids_under(m.enum_order, nr)
+        || !ids_under(m.const_order, nr) || !fn_entries_under(m.functions, nr) || !names_under(m.names, nr) || !names_under(m.runtime, nr) { fail std.Malformed { at: 0 } }
+    let need_seen = fn_count > 1 || m.structs.len() + m.enums.len() > 1 || m.consts.len() > 1
+        || m.struct_order.len() > 1 || m.enum_order.len() > 1 || m.const_order.len() > 1
+    let seen: Vec<u8> = if need_seen { Vec.filled(nr, 0u8) } else { Vec.new() }
+    if need_seen {
+        for i in 0..fn_count { if !mark_unique_def(mut seen, m.functions[i].def, SEEN_FN) { fail std.Malformed { at: 0 } } }
+        if !check_unique_ids(mut seen, m.struct_order, SEEN_STRUCT_ORDER)
+            || !check_unique_ids(mut seen, m.enum_order, SEEN_ENUM_ORDER)
+            || !check_unique_ids(mut seen, m.const_order, SEEN_CONST_ORDER) { fail std.Malformed { at: 0 } }
+    }
+    for i in 0..nb { if !bir_const_node_ok(m.baked[i], i, nr) { fail std.Malformed { at: i } } }
+    for s in m.structs {
+        if s.def.to_u64() >= nr || !fields_under(s.fields, s.field_ranges, nt) { fail std.Malformed { at: 0 } }
+        if need_seen && !mark_unique_def(mut seen, s.def, SEEN_NOMINAL) { fail std.Malformed { at: 0 } }
+    }
+    for e in m.enums {
+        if e.def.to_u64() >= nr || !ids_under(e.group, nr) { fail std.Malformed { at: 0 } }
+        if need_seen && !mark_unique_def(mut seen, e.def, SEEN_NOMINAL) { fail std.Malformed { at: 0 } }
+        for v in e.variants { if !fields_under(v.fields, v.field_ranges, nt) { fail std.Malformed { at: 0 } } }
+    }
+    let scratch: Vec<OpOperand> = []
+    let locals = empty_local_operands()
+    let const_slots_left: u64 = MAX_WIRE_BYTES
+    for c in m.consts {
+        if c.def.to_u64() >= nr || c.init_fn.def != c.def || c.ty.to_u64() >= nt { fail std.Malformed { at: 0 } }
+        if need_seen && !mark_unique_def(mut seen, c.def, SEEN_CONST) { fail std.Malformed { at: 0 } }
+        if c.value is Option.Some(value) && value.to_u64() >= nb { fail std.Malformed { at: 0 } }
+        match c.baked {
+            Option.Some(BirConstValue.Value { value: v }) => if v.to_u64() >= nb { fail std.Malformed { at: 0 } }
+            Option.Some(BirConstValue.Trap { trap }) => if trap.def.to_u64() >= nr { fail std.Malformed { at: 0 } }
+            _ => ()
+        }
+        let need = fn_ownership_slots_checked(c.init_fn, const_slots_left, 0u64)?
+        const_slots_left -= need
+        validate_function_bounds_readonly_with(c.init_fn, m.refs, m.types, true, 0, mut scratch, mut locals)?
+    }
+    for (s, imp) in m.services { if s.to_u64() >= nr || imp.to_u64() >= nr { fail std.Malformed { at: 0 } } }
+    if library is Option.Some(plan) {
+        if !names_under(plan.handles, nr) || !names_under(plan.enums, nr) { fail std.Malformed { at: 0 } }
+        for f in plan.fns {
+            if f.key.to_u64() >= nr { fail std.Malformed { at: 0 } }
+            for p in f.params { match p.param { AbiParam.Enum { def } | AbiParam.Handle { def, .. } => if def.to_u64() >= nr { fail std.Malformed { at: 0 } }, _ => () } }
+            match f.ret { AbiOut.Enum { def } | AbiOut.Handle { def } => if def.to_u64() >= nr { fail std.Malformed { at: 0 } }, _ => () }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn est_envelope_bytes(w: BirWire, fn_frames: Vec<Vec<u8>>) -> u64 {
+    let m = w.module
+    let total: u64 = 256 + w.target.len + m.refs.len() * 38 + m.types.len() * 12 + m.baked.len() * 12
+        + m.structs.len() * 96 + m.enums.len() * 160 + m.names.len() * 48
+        + m.runtime.len() * 32 + m.strings.len() * 32 + m.functions.len() * 5
+    let nc = m.consts.len()
+    for i in 0..nc { total = total + 48 + est_fn_pack_bytes(m.consts[i].init_fn, false) }
+    let nf = fn_frames.len()
+    for i in 0..nf { total = total + fn_frames[i].len() + 8 }
+    total
+}
+
+/// Pack a module as the one `BirWireEnvelope` definition: the envelope struct states the field
+/// order once, so the writer can never carry a hand-maintained second copy of it.
+/// Validates module tables, `consts[].init_fn`, and `fn_frames.len() == m.functions.len()`,
+/// but intentionally skips decoding the pre-packed `fn_frames` bytes (already checked when
+/// packed, avoiding double decode cost at link time; `read_envelope` checks each frame on read).
+@overflow(wrap)
+pub fn write_envelope(move w: BirWire, move fn_frames: Vec<Vec<u8>>, version: u8) -> Vec<u8> fails { std.Malformed } {
+    if version != WIRE_VERSION { fail std.Malformed { at: 4 } }
+    let out = std.buf.new<u8>()
+    out.reserve(est_envelope_bytes(w, fn_frames))
+    let m = w.module
+    validate_envelope_bounds(m, w.library, fn_frames.len())?
+    let n_fns = m.functions.len()
+    let fn_defs: Vec<u32> = Vec.with_capacity(n_fns)
+    for i in 0..n_fns { fn_defs.push(m.functions[i].def) }
+    out.push(66u8); out.push(73u8); out.push(82u8); out.push(1u8); out.push(version)
+    bind.Pack.pack(BirWireEnvelope {
+        target: w.target, entry_abi: w.entry_abi, arena_capacity_bytes: w.arena_capacity_bytes,
+        unchecked_bounds: w.unchecked_bounds, entry: m.entry, uses_arena: m.uses_arena, uses_process: m.uses_process,
+        strings: m.strings, refs: m.refs, types: m.types, baked: m.baked, structs: m.structs,
+        struct_order: m.struct_order, enums: m.enums, enum_order: m.enum_order, consts: m.consts,
+        const_order: m.const_order, fn_defs: fn_defs, fn_frames: fn_frames, services: m.services,
+        names: m.names, runtime: m.runtime, library: w.library,
+    }, mut out)
+    Vec<u8> { items: out }
+}
+
+priv fn decode_version_with_limit(raw: [u8], version: u8, limit: u64) -> BirWire fails { std.Malformed } {
+    if raw.len > limit { fail std.Malformed { at: 0 } }
+    let bytes = std.buf.filled<u8>(raw.len, 0)
+    bytes.copy_from_slice(0, raw, 0, raw.len)
+    let wire = read_envelope(bytes.slice_u8(0, raw.len), version)?
+    wire.module.bytes = bytes
+    wire
+}
+
+pub fn decode_version(raw: [u8], version: u8) -> BirWire fails { std.Malformed } {
+    decode_version_with_limit(raw, version, MAX_WIRE_BYTES)?
+}
+
+pub fn read_envelope_with_frames(input_bytes: [u8], version: u8) -> BirDecodedWire fails { std.Malformed } {
+    decode_frames(input_bytes, version, .None)?
+}
+
+/// Resume a validated envelope with the very function table decoded from
+/// these bytes. The caller owns the pair and keeps it in the same wave.
+pub fn resume_envelope(input_bytes: [u8], move functions: Vec<BirFunctionEntry>) -> BirWire fails { std.Malformed } {
+    decode_frames(input_bytes, WIRE_VERSION, .Some(move functions))?.wire
+}
+
+@overflow(wrap)
+priv fn validate_cached_functions(rows: Vec<BirFunctionEntry>, fn_defs: Vec<u32>, refs: Vec<BirRef>, types: Vec<BirTypeNode>) fails { std.Malformed } {
+    let n = fn_defs.len()
+    if rows.len() != n { fail std.Malformed { at: 5 } }
+    let scratch: Vec<OpOperand> = []
+    let locals = empty_local_operands()
+    for i in 0..n {
+        let want = fn_defs[i]
+        if rows[i].def != want || rows[i].function.def != want { fail std.Malformed { at: 5 } }
+        validate_function_bounds_readonly_with(rows[i].function, refs, types, true, 5, mut scratch, mut locals)?
+    }
+}
+
+/// Pre-scan a packed `Option<FnOwnership>` header (`slots.len() * blocks.len()`) without
+/// allocating, returning 0 when `.None`. Callers position `r` at field 0 (`counted`) of a
+/// packed `BirFunction` and pass the remaining envelope/frame allowance `limit`.
+priv fn peek_counted_ownership_slots(bytes: [u8], mut r: bind.Reader, limit: u64) -> u64 fails { std.Malformed } {
+    let tag_at = r.at
+    let has_counted: u8 = bind.byte(bytes, mut r)?
+    if has_counted == 0u8 { return 0u64 }
+    if has_counted != 1u8 { fail std.Malformed { at: tag_at } }
+    bind.enter_record(mut r, FN_OWNERSHIP_COST)?
+    defer bind.leave(mut r)
+    let n_regs = bind.open_vec_header<RcFlags>(bytes, mut r)?
+    defer bind.leave(mut r)
+    if n_regs > (bytes.len - r.at) / 2u64 { fail std.Malformed { at: bytes.len } }
+    r.at += n_regs * 2u64
+    let n_slots = bind.open_vec_header<RcFlags>(bytes, mut r)?
+    defer bind.leave(mut r)
+    if n_slots > (bytes.len - r.at) / 2u64 { fail std.Malformed { at: bytes.len } }
+    r.at += n_slots * 2u64
+    let blocks_at = r.at
+    let n_blocks = bind.open_vec_header<BlockOwnership>(bytes, mut r)?
+    defer bind.leave(mut r)
+    if !ownership_slots_within_cap(n_slots, n_blocks, limit) { fail std.Malformed { at: blocks_at } }
+    n_slots * n_blocks
+}
+
+/// Pre-scan a packed `BirPackedFunction` frame's leading `counted` header without allocating.
+priv fn peek_frame_ownership_slots(bytes: [u8], limit: u64) -> u64 fails { std.Malformed } {
+    if bytes.len == 0u64 || bytes[0u64] != FRAME_PACK_TAG { fail std.Malformed { at: 0u64 } }
+    let r = wire_reader(bytes, 1u64)?
+    bind.enter_record(mut r, PACKED_FN_COST)?
+    defer bind.leave(mut r)
+    bind.enter_record(mut r, BIR_FN_COST)?
+    defer bind.leave(mut r)
+    peek_counted_ownership_slots(bytes, mut r, limit)?
+}
+
+/// Checked `slots.len() * blocks.len()` for a caller-supplied `BirFunction`, returning
+/// `std.Malformed` at `at` if the product exceeds `limit`.
+priv fn fn_ownership_slots_checked(f: BirFunction, limit: u64, at: u64) -> u64 fails { std.Malformed } {
+    let .Some(c) = f.counted else { return 0u64 }
+    let ns = c.slots.len()
+    let nb = c.blocks.len()
+    if !ownership_slots_within_cap(ns, nb, limit) { fail std.Malformed { at } }
+    ns * nb
+}
+
+/// Unpack `BirWireEnvelope` from `r` while debiting each `consts[].init_fn`'s declared ownership
+/// expansion against `remaining_slots` *before* decoding it, keeping field order and `enter_record`
+/// charges in lockstep with `@derive(bind.Pack)` on `BirWireEnvelope`.
+priv fn unpack_wire_envelope_with_reader(raw: [u8], mut r: bind.Reader, mut remaining_slots: u64) -> BirWireEnvelope fails { std.Malformed } {
+    bind.enter_record(mut r, WIRE_ENVELOPE_COST)?
+    defer bind.leave(mut r)
+    let target: str = bind.Pack.unpack(raw, mut r)?
+    let entry_abi: EntryAbi = bind.Pack.unpack(raw, mut r)?
+    let arena_capacity_bytes: u64 = bind.Pack.unpack(raw, mut r)?
+    let unchecked_bounds: bool = bind.Pack.unpack(raw, mut r)?
+    let entry: u32 = bind.Pack.unpack(raw, mut r)?
+    let uses_arena: bool = bind.Pack.unpack(raw, mut r)?
+    let uses_process: bool = bind.Pack.unpack(raw, mut r)?
+    let strings: Vec<str> = bind.Pack.unpack(raw, mut r)?
+    let refs: Vec<BirRef> = bind.Pack.unpack(raw, mut r)?
+    let types: Vec<BirTypeNode> = bind.Pack.unpack(raw, mut r)?
+    let baked: Vec<BirConstNode> = bind.Pack.unpack(raw, mut r)?
+    let structs: Vec<BirStructDef> = bind.Pack.unpack(raw, mut r)?
+    let struct_order: Vec<u32> = bind.Pack.unpack(raw, mut r)?
+    let enums: Vec<BirEnumDef> = bind.Pack.unpack(raw, mut r)?
+    let enum_order: Vec<u32> = bind.Pack.unpack(raw, mut r)?
+    let n_consts: u64 = 0u64
+    let consts_buf = bind.open_vec_buf<BirConstDef>(raw, mut r, mut n_consts)?
+    let consts = {
+        defer bind.leave(mut r)
+        for _ in 0u64..n_consts {
+            let pr = r
+            bind.enter_record(mut pr, CONST_DEF_COST)?
+            let _: u32 = bind.Pack.unpack(raw, mut pr)?
+            let _: u32 = bind.Pack.unpack(raw, mut pr)?
+            bind.enter_record(mut pr, BIR_FN_COST)?
+            let need = peek_counted_ownership_slots(raw, mut pr, remaining_slots)?
+            remaining_slots -= need
+            let c: BirConstDef = bind.Pack.unpack(raw, mut r)?
+            consts_buf.push(move c)
+        }
+        Vec { items: move consts_buf }
+    }
+    let const_order: Vec<u32> = bind.Pack.unpack(raw, mut r)?
+    let fn_defs: Vec<u32> = bind.Pack.unpack(raw, mut r)?
+    let fn_frames: Vec<Vec<u8>> = bind.Pack.unpack(raw, mut r)?
+    let services: Vec<(u32, u32)> = bind.Pack.unpack(raw, mut r)?
+    let names: Vec<BirName> = bind.Pack.unpack(raw, mut r)?
+    let runtime: Vec<BirName> = bind.Pack.unpack(raw, mut r)?
+    let library: Option<AbiPlan> = bind.Pack.unpack(raw, mut r)?
+    BirWireEnvelope {
+        target, entry_abi, arena_capacity_bytes, unchecked_bounds, entry, uses_arena, uses_process,
+        strings, refs, types, baked, structs, struct_order, enums, enum_order, consts, const_order,
+        fn_defs, fn_frames, services, names, runtime, library,
+    }
+}
+
+/// Unpack a complete `BirWireEnvelope` starting after its 5-byte header, enforcing the shared
+/// ownership expansion cap, exact trailing-byte consumption, and `fn_defs`/`fn_frames` length parity.
+priv fn unpack_wire_envelope_with_cap(raw: [u8], mut remaining_slots: u64) -> BirWireEnvelope fails { std.Malformed } {
+    let r = wire_reader(raw, 5)?
+    let env = unpack_wire_envelope_with_reader(raw, mut r, mut remaining_slots)?
+    if r.at != raw.len { fail std.Malformed { at: r.at } }
+    if env.fn_defs.len() != env.fn_frames.len() { fail std.Malformed { at: 5 } }
+    env
+}
+
+/// Reserve `fn_frames`' declared ownership slots against `remaining_slots` before decoding them.
+priv fn reserve_frames_ownership_slots(fn_frames: Vec<Vec<u8>>, mut remaining_slots: u64) fails { std.Malformed } {
+    for i in 0u64..fn_frames.len() {
+        let need = peek_frame_ownership_slots(fn_frames[i].view_of(), remaining_slots)?
+        remaining_slots -= need
+    }
+}
+
+priv fn decode_frame_entry(env: BirWireEnvelope, i: u64) -> BirFunctionEntry fails { std.Malformed } {
+    let bytes = env.fn_frames[i].view_of()
+    let pos = 0u64
+    let function = read_function(bytes, mut pos, env.refs, env.types, true)?
+    if pos != bytes.len { fail std.Malformed { at: pos } }
+    let want = env.fn_defs[i]
+    if function.def != want { fail std.Malformed { at: 5 } }
+    BirFunctionEntry { def: want, function }
+}
+
+priv fn build_checked_wire(move env: BirWireEnvelope, move functions: Vec<BirFunctionEntry>, n_frames: u64) -> BirDecodedWire fails { std.Malformed } {
+    let frames = move env.fn_frames
+    let module = BirModule {
+        entry: env.entry, uses_arena: env.uses_arena, uses_process: env.uses_process,
+        structs: env.structs, struct_order: env.struct_order, enums: env.enums, enum_order: env.enum_order,
+        consts: env.consts, const_order: env.const_order, functions,
+        services: env.services, names: env.names, runtime: env.runtime,
+        strings: env.strings, refs: env.refs, types: env.types, baked: env.baked, bytes: std.buf.new<u8>(),
+    }
+    validate_envelope_bounds(module, env.library, n_frames)?
+    BirDecodedWire { wire: BirWire { target: env.target, entry_abi: env.entry_abi, arena_capacity_bytes: env.arena_capacity_bytes, unchecked_bounds: env.unchecked_bounds, module, library: env.library }, frames }
+}
+
+priv fn check_envelope_header(bytes: [u8], version: u8) fails { std.Malformed } {
+    if bytes.len < 5 || bytes[0] != 66 || bytes[1] != 73 || bytes[2] != 82 || bytes[3] != 1 { fail std.Malformed { at: 0 } }
+    if version != WIRE_VERSION || bytes[4] != WIRE_VERSION { fail std.Malformed { at: 4 } }
+}
+
+priv fn read_envelope_parallel_with_cap(raw: [u8], version: u8, min_bytes: u64, max_total_slots: u64) -> BirWire fails { std.Malformed } {
+    if raw.len < min_bytes { return decode_frames_with_cap(raw, version, .None, max_total_slots)?.wire }
+    check_envelope_header(raw, version)?
+    let remaining_slots = max_total_slots
+    let env = unpack_wire_envelope_with_cap(raw, mut remaining_slots)?
+    reserve_frames_ownership_slots(env.fn_frames, mut remaining_slots)?
+    let n_frames = env.fn_defs.len()
+    let order = [i for i in 0..n_frames]
+    let parsed = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map_dynamic(order.view_of(), 8u64, |i: u64| -> Result<BirFunctionEntry, std.Malformed> { try decode_frame_entry(env, i) })
+    }
+    let functions: Vec<BirFunctionEntry> = Vec.with_capacity(n_frames)
+    for item in move parsed {
+        match move item { .Ok(row) => functions.push(move row), .Err(fault) => fail fault }
+    }
+    build_checked_wire(move env, move functions, n_frames)?.wire
+}
+
+/// Decode a `BirWire` envelope, unpacking and validating each function frame in parallel when
+/// `raw.len >= min_bytes`. `read_function` validates each frame against `env.refs`/`env.types`
+/// and `decode_frame_entry` checks exact length and matches `env.fn_defs[i]`, avoiding a redundant
+/// serial re-validation pass. Caps total expanded `BlockOwnership.entry` slot states across
+/// `consts` and `fn_frames` at `MAX_WIRE_BYTES` before allocating past the limit.
+pub fn read_envelope_parallel(raw: [u8], version: u8, min_bytes: u64) -> BirWire fails { std.Malformed } {
+    read_envelope_parallel_with_cap(raw, version, min_bytes, MAX_WIRE_BYTES)?
+}
+
+priv fn decode_frames_with_cap(input_bytes: [u8], version: u8, move cached: Option<Vec<BirFunctionEntry>>, max_total_slots: u64) -> BirDecodedWire fails { std.Malformed } {
+    check_envelope_header(input_bytes, version)?
+    let remaining_slots = max_total_slots
+    let env = unpack_wire_envelope_with_cap(input_bytes, mut remaining_slots)?
+    let n_frames = env.fn_frames.len()
+    let functions: Vec<BirFunctionEntry> = match move cached {
+        .Some(rows) => {
+            validate_cached_functions(rows, env.fn_defs, env.refs, env.types)?
+            for i in 0u64..rows.len() {
+                let need = fn_ownership_slots_checked(rows[i].function, remaining_slots, 5u64)?
+                remaining_slots -= need
+            }
+            move rows
+        }
+        .None => {
+            reserve_frames_ownership_slots(env.fn_frames, mut remaining_slots)?
+            let functions: Vec<BirFunctionEntry> = Vec.with_capacity(n_frames)
+            for i in 0..n_frames { functions.push(decode_frame_entry(env, i)?) }
+            move functions
+        }
+    }
+    build_checked_wire(move env, move functions, n_frames)?
+}
+
+priv fn decode_frames(input_bytes: [u8], version: u8, move cached: Option<Vec<BirFunctionEntry>>) -> BirDecodedWire fails { std.Malformed } {
+    decode_frames_with_cap(input_bytes, version, move cached, MAX_WIRE_BYTES)?
+}
+
+pub fn read_envelope(input_bytes: [u8], version: u8) -> BirWire fails { std.Malformed } { read_envelope_with_frames(input_bytes, version)?.wire }
+
+/// A module with nothing in it, so callers fill only the tables they own.
+pub fn empty_module() -> BirModule {
+    BirModule { entry: 0, uses_arena: false, uses_process: false, structs: Vec.new(), struct_order: Vec.new(), enums: Vec.new(), enum_order: Vec.new(), consts: Vec.new(), const_order: Vec.new(), functions: Vec.new(), services: Vec.new(), names: Vec.new(), runtime: Vec.new(), strings: Vec.new(), refs: Vec.new(), types: Vec.new(), baked: Vec.new(), bytes: std.buf.new(), callee_effects: Map.new() }
+}
+
+// Single-source BIR function, frame, projection, and literal wire codec backed by `@derive(bind.Pack)`.
+/// Non-zero leading tag for packed `BirPackedFunction` frames so `has_target_operands`
+/// (which probes byte 0 == 0) never mistakes a function frame for a `TargetUnit` envelope.
+pub const FRAME_PACK_TAG: u8 = 178
+
+@derive(bind.Pack)
+pub struct BirInstEffects { before: Vec<OwnershipOp>, after: Vec<OwnershipOp> }
+
+@derive(bind.Pack)
+pub struct BirBlockEffects { insts: Vec<BirInstEffects>, result: Option<BirValueUse>, edges: Vec<Vec<OwnershipOp>> }
+
+@derive(bind.Pack)
+pub struct BirFrames {
+    slots: Vec<BirSlotOwn>, regs: Vec<BirRegOwn>, loans: u32,
+    flags: Vec<BirPlace>, pairs: u32, tokens: u32, blocks: Vec<BirBlockEffects>,
+}
+
+@derive(bind.Pack)
+pub struct BirPackedFunction { function: BirFunction, frames: Option<BirFrames> }
+
+@overflow(wrap)
+priv fn est_fn_pack_bytes(f: BirFunction, has_frames: bool) -> u64 {
+    let nb = f.blocks.len()
+    let n_insts: u64 = 0
+    for i in 0..nb { n_insts = n_insts + f.blocks[i].insts.len() }
+    let est: u64 = 64 + nb * 24 + n_insts * 20 + f.reg_types.len() * 2 + f.slots.len() * 16
+    if f.counted is Option.Some { est = est + nb * 24 + n_insts * 8 + f.reg_types.len() * 2 + f.slots.len() * 2 }
+    if has_frames { est = est + nb * 16 + n_insts * 8 + f.reg_types.len() * 2 + f.slots.len() * 2 }
+    est
+}
+
+@overflow(wrap)
+pub fn counted_bounds_ok(c: FnOwnership, f: BirFunction) -> bool {
+    let nr = f.reg_types.len(); let ns = f.slots.len(); let nb = f.blocks.len()
+    if c.regs.len() != nr || c.slots.len() != ns || c.blocks.len() != nb { return false }
+    if !ownership_slots_within_cap(ns, nb, MAX_WIRE_BYTES) { return false }
+    for bi in 0..nb {
+        let ni = f.blocks[bi].insts.len()
+        if c.blocks[bi].entry.len() != ns || c.blocks[bi].insts.len() != ni || c.blocks[bi].dead_on_entry.len() > nr || !ids_under(c.blocks[bi].dead_on_entry, nr) { return false }
+        for ii in 0..ni {
+            let du = c.blocks[bi].insts[ii].dead_uses
+            let su = c.blocks[bi].insts[ii].single_use_dead
+            if du.len() > nr || su.len() > nr || !ids_under(du, nr) || !ids_under(su, nr) { return false }
+            if c.blocks[bi].insts[ii].unused_def is Option.Some(value) && value.to_u64() >= nr { return false }
+            let nc = c.blocks[bi].insts[ii].changes.len()
+            for j in 0..nc {
+                let sl = c.blocks[bi].insts[ii].changes[j].slot
+                if sl.to_u64() >= ns || (j > 0 && c.blocks[bi].insts[ii].changes[j - 1].slot >= sl) { return false }
+            }
+        }
+    }
+    true
+}
+
+@inline
+priv fn mem_root(access: BirMem) -> u32 {
+    match access { BirMem.Root { at } | BirMem.Through { at, .. } => at.root }
+}
+
+@overflow(wrap)
+priv fn validate_function_header_and_tail(f: BirFunction, nr: u32, nt: u32, nr64: u64, nt64: u64, solved: bool, start: u64) fails { std.Malformed } {
+    if f.def >= nr || f.return_type >= nt || solved != (f.counted is Option.Some) || !ids_under(f.reg_types, nt64) || !ids_under(f.needs, nr64) { fail std.Malformed { at: start } }
+    let np = f.params.len()
+    let ns = f.slots.len()
+    for i in 0..np { if f.params[i].ty >= nt || f.params[i].slot.to_u64() >= ns { fail std.Malformed { at: start } } }
+    for i in 0..ns { if f.slots[i].ty >= nt { fail std.Malformed { at: start } } }
+    if f.fails is Option.Some(e) {
+        if e.def >= nr || !ids_under(e.group, nr64) { fail std.Malformed { at: start } }
+        let nv = e.variants.len()
+        for vi in 0..nv { if !fields_under(e.variants[vi].fields, e.variants[vi].field_ranges, nt64) { fail std.Malformed { at: start } } }
+    }
+    let nw = f.wired.len()
+    for wi in 0..nw {
+        if f.wired[wi].key >= nr || f.wired[wi].wired.callee >= nr { fail std.Malformed { at: start } }
+        let nl = f.wired[wi].wired.levels.len()
+        for li in 0..nl {
+            let lv_slots = f.wired[wi].wired.levels[li].slots
+            for si in 0..lv_slots.len() {
+                let (a, b) = lv_slots[si]
+                if a >= nr || b >= nr { fail std.Malformed { at: start } }
+            }
+            let lv_states = f.wired[wi].wired.levels[li].states
+            for sti in 0..lv_states.len() {
+                let st = lv_states[sti]
+                if st.key >= nr || st.state.carrier >= nr || st.state.ty >= nt || !ghost_place_ok(st.state.place, nt, f.slots.len(), f.reg_types.len()) { fail std.Malformed { at: start } }
+            }
+        }
+    }
+    let ncc = f.call_caps.len()
+    for ci in 0..ncc {
+        let caps = f.call_caps[ci].caps
+        if !ids_under(caps.provides, nr64) || (caps.implements is Option.Some(value) && value >= nr) { fail std.Malformed { at: start } }
+    }
+    let ncm = f.call_muts.len()
+    for mi in 0..ncm { if f.call_muts[mi].callee >= nr { fail std.Malformed { at: start } } }
+}
+
+@derive(Copy)
+priv struct FrameLimits { priv loans: u32, priv flags: u64, priv pairs: u32, priv tokens: u32 }
+
+@inline
+priv fn opt_u64_under(id: Option<u32>, limit: u64) -> bool {
+    match id { Option.None => true, Option.Some(value) => value.to_u64() < limit }
+}
+
+@overflow(wrap)
+priv fn own_mem_ok(access: BirMem, nt: u32, ns: u64, nreg: u64, limits: Option<FrameLimits>) -> bool {
+    match limits {
+        Option.Some(lim) => ghost_mem_ok(access, nt, ns, nreg, lim.loans)
+        Option.None => match access {
+            BirMem.Root { at } => ghost_place_ok(at, nt, ns, nreg)
+            BirMem.Through { at, path, .. } => {
+                if !ghost_place_ok(at, nt, ns, nreg) { return false }
+                let n = path.len()
+                for i in 0..n {
+                    let proj = path[i]
+                    if proj is BirProj.Index || proj_ty(proj) >= nt { return false }
+                }
+                true
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn own_local_bounds_ok(op: OwnershipOp, nt: u32, ns: u64, nreg: u64, limits: Option<FrameLimits>) -> bool {
+    match op {
+        OwnershipOp.Read { dst, access, loan } => {
+            let loan_ok = match limits { Option.Some(lim) => loan < lim.loans, Option.None => true }
+            dst.to_u64() < nreg && loan_ok && own_mem_ok(access, nt, ns, nreg, limits)
+        }
+        OwnershipOp.Take { dst, access } | OwnershipOp.Copy { dst, access } => {
+            dst.to_u64() < nreg && own_mem_ok(access, nt, ns, nreg, limits)
+        }
+        OwnershipOp.CopyReg { dst, src } => {
+            dst.to_u64() < nreg && operand_reg(src).to_u64() < nreg
+        }
+        OwnershipOp.Fill { access, src } | OwnershipOp.Replace { access, src } => {
+            own_mem_ok(access, nt, ns, nreg, limits) && operand_reg(src).to_u64() < nreg
+        }
+        OwnershipOp.Drop { access, flag, reuse } => {
+            let frame_ok = match limits {
+                Option.Some(lim) => opt_u64_under(flag, lim.flags) && ghost_loan_opt_ok(reuse, lim.tokens)
+                Option.None => true
+            }
+            own_mem_ok(access, nt, ns, nreg, limits) && frame_ok
+        }
+        OwnershipOp.DropValue { src } => operand_reg(src).to_u64() < nreg
+        OwnershipOp.Lend { loan, access, parent, .. } => {
+            let loan_ok = match limits { Option.Some(lim) => loan < lim.loans && ghost_loan_opt_ok(parent, lim.loans), Option.None => true }
+            loan_ok && own_mem_ok(access, nt, ns, nreg, limits)
+        }
+        OwnershipOp.LendValue { loan, src, parent } => {
+            let loan_ok = match limits { Option.Some(lim) => loan < lim.loans && ghost_loan_opt_ok(parent, lim.loans), Option.None => true }
+            loan_ok && src.to_u64() < nreg
+        }
+        OwnershipOp.End { loan } => match limits { Option.Some(lim) => loan < lim.loans, Option.None => true }
+        OwnershipOp.ScopeEnd { slots } => ids_under(slots, ns)
+        OwnershipOp.BeginEdit { dst, access, pair } => {
+            let pair_ok = match limits { Option.Some(lim) => pair < lim.pairs, Option.None => true }
+            dst.to_u64() < nreg && pair_ok && own_mem_ok(access, nt, ns, nreg, limits)
+        }
+        OwnershipOp.CommitEdit { pair, access, src } => {
+            let pair_ok = match limits { Option.Some(lim) => pair < lim.pairs, Option.None => true }
+            pair_ok && own_mem_ok(access, nt, ns, nreg, limits) && operand_reg(src).to_u64() < nreg
+        }
+    }
+}
+
+@inline
+priv fn frame_edge_count(term: BirTerminator) -> u64 {
+    match term {
+        BirTerminator.Jump { .. } | BirTerminator.Return { .. } | BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. } => 1
+        BirTerminator.Branch { .. } => 2
+        BirTerminator.Switch { cases, .. } => cases.len() + 1
+    }
+}
+
+@overflow(wrap)
+priv fn validate_frames_bounds(f: BirFunction, fr: BirFrames, nt: u32, start: u64) -> FrameLimits fails { std.Malformed } {
+    let ns = f.slots.len(); let nreg = f.reg_types.len(); let nb = f.blocks.len()
+    if fr.slots.len() != ns || fr.regs.len() != nreg || fr.blocks.len() != nb { fail std.Malformed { at: start } }
+    let nl = fr.loans
+    for i in 0..ns {
+        if fr.slots[i] is BirSlotOwn.LendingTemp { loan } && loan >= nl { fail std.Malformed { at: start } }
+    }
+    for i in 0..nreg {
+        if fr.regs[i] is BirRegOwn.Borrowed { loan } && loan >= nl { fail std.Malformed { at: start } }
+    }
+    let nfl = fr.flags.len()
+    for fi in 0..nfl { if !ghost_place_ok(fr.flags[fi], nt, ns, nreg) { fail std.Malformed { at: start } } }
+    for bi in 0..nb {
+        let ni = f.blocks[bi].insts.len()
+        if fr.blocks[bi].insts.len() != ni || fr.blocks[bi].edges.len() != frame_edge_count(f.blocks[bi].term) { fail std.Malformed { at: start } }
+        for ii in 0..ni {
+            ghost_effects(fr.blocks[bi].insts[ii].before, nt, ns, nreg, nl, start)?
+            ghost_effects(fr.blocks[bi].insts[ii].after, nt, ns, nreg, nl, start)?
+        }
+        match f.blocks[bi].term {
+            BirTerminator.Return { value, .. } => {
+                let Option.Some(u) = fr.blocks[bi].result else { fail std.Malformed { at: start } }
+                if u is BirValueUse.Acquire || operand_reg(u) != value || value.to_u64() >= nreg { fail std.Malformed { at: start } }
+                if (fr.regs[value.to_u64()] is BirRegOwn.Owned) != (u is BirValueUse.Consume) { fail std.Malformed { at: start } }
+            }
+            _ => if fr.blocks[bi].result is Option.Some { fail std.Malformed { at: start } }
+        }
+        let ne = fr.blocks[bi].edges.len()
+        for ei in 0..ne { ghost_effects(fr.blocks[bi].edges[ei], nt, ns, nreg, nl, start)? }
+    }
+    FrameLimits { loans: nl, flags: nfl, pairs: fr.pairs, tokens: fr.tokens }
+}
+
+@inline
+priv fn empty_local_operands() -> LocalOperands {
+    LocalOperands { defs: Vec.new(), reads: Vec.new(), slots: Vec.new(), writes: Vec.new(), places: Vec.new() }
+}
+
+@inline
+priv fn op_locals_in_bounds(op: BirOp, ns: u64, nreg: u64, mut locals: LocalOperands) -> bool {
+    locals.defs.truncate(0)
+    locals.reads.truncate(0)
+    locals.slots.truncate(0)
+    locals.writes.truncate(0)
+    locals.places.truncate(0)
+    BirIds.push_locals(op, mut locals)
+    ids_under(locals.defs, nreg) && ids_under(locals.reads, nreg) && ids_under(locals.slots, ns)
+}
+
+@inline
+@overflow(wrap)
+priv fn term_bounds_ok(term: BirTerminator, nreg: u64, nblk: u64) -> bool {
+    match term {
+        BirTerminator.Jump { target } => target.to_u64() < nblk
+        BirTerminator.Branch { cond, then_bb, else_bb, .. } => cond.to_u64() < nreg && then_bb.to_u64() < nblk && else_bb.to_u64() < nblk
+        BirTerminator.Switch { discr, cases, default_bb, .. } => {
+            if discr.to_u64() >= nreg || default_bb.to_u64() >= nblk { return false }
+            let nc = cases.len()
+            for i in 0..nc { if cases[i].block.to_u64() >= nblk { return false } }
+            true
+        }
+        BirTerminator.Return { value, .. } => value.to_u64() < nreg
+        BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. } => true
+    }
+}
+
+/// Check both parts of a solved instruction and return the slot guarded by a flagged drop.
+@inline
+priv fn validate_inst_bounds(inst: BirInst, nr: u32, nt: u32, ns: u64, nreg: u64, solved: bool, limits: Option<FrameLimits>, start: u64, mut scratch: Vec<OpOperand>, mut locals: LocalOperands) -> Option<u64> fails { std.Malformed } {
+    let bare_solved = solved && inst.ownership is .None
+    if !op_bounds_ok_with(inst.op, nr, nt, bare_solved, mut scratch) { fail std.Malformed { at: start } }
+    if !op_locals_in_bounds(inst.op, ns, nreg, mut locals) { fail std.Malformed { at: start } }
+    let .Some(own) = inst.ownership else { return .None }
+    if !solved || !own_bounds_ok_with(own, nt, mut scratch) { fail std.Malformed { at: start } }
+    if !own_local_bounds_ok(own, nt, ns, nreg, limits) { fail std.Malformed { at: start } }
+    solved_metadata_ok(own, start)?
+    if own is .Drop { access, flag: .Some, .. } {
+        return .Some(mem_root(access).to_u64())
+    }
+    .None
+}
+
+@inline
+@overflow(wrap)
+priv fn validate_blocks_bounds(blocks: Vec<BirBlock>, nr: u32, nt: u32, ns: u64, nreg: u64, solved: bool, limits: Option<FrameLimits>, start: u64, mut scratch: Vec<OpOperand>, mut locals: LocalOperands, on_drop: |u64| -> bool) fails { std.Malformed } {
+    let nb = blocks.len()
+    for bi in 0..nb {
+        let ni = blocks[bi].insts.len()
+        for ii in 0..ni {
+            if validate_inst_bounds(blocks[bi].insts[ii], nr, nt, ns, nreg, solved, limits, start, mut scratch, mut locals)? is .Some(index) {
+                if !on_drop(index) { fail std.Malformed { at: start } }
+            }
+        }
+        if !term_bounds_ok(blocks[bi].term, nreg, nb) { fail std.Malformed { at: start } }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn validate_counted_bounds(f: BirFunction, solved: bool, start: u64) fails { std.Malformed } {
+    if !solved { return }
+    let Option.Some(cnt) = f.counted else { fail std.Malformed { at: start } }
+    if !counted_bounds_ok(cnt, f) { fail std.Malformed { at: start } }
+}
+
+@overflow(wrap)
+priv fn validate_function_bounds_readonly_with(f: BirFunction, refs: Vec<BirRef>, types: Vec<BirTypeNode>, solved: bool, start: u64, mut scratch: Vec<OpOperand>, mut locals: LocalOperands) fails { std.Malformed } {
+    let nr64 = refs.len(); let nt64 = types.len()
+    if nr64 > std.u32.MAX.to_u64() || nt64 > std.u32.MAX.to_u64() { fail std.Malformed { at: start } }
+    let nr = nr64.to_u32(); let nt = nt64.to_u32()
+    validate_function_header_and_tail(f, nr, nt, nr64, nt64, solved, start)?
+    validate_blocks_bounds(f.blocks, nr, nt, f.slots.len(), f.reg_types.len(), solved, Option.None, start, mut scratch, mut locals, |index| !(f.slots[index].ownership is .Lexical) || f.slots[index].guarded)?
+    validate_counted_bounds(f, solved, start)?
+}
+
+priv fn validate_function_bounds(mut f: BirFunction, frames: Option<BirFrames>, refs: Vec<BirRef>, types: Vec<BirTypeNode>, solved: bool, start: u64) fails { std.Malformed } {
+    let nr64 = refs.len(); let nt64 = types.len()
+    if nr64 > std.u32.MAX.to_u64() || nt64 > std.u32.MAX.to_u64() { fail std.Malformed { at: start } }
+    let nr = nr64.to_u32(); let nt = nt64.to_u32()
+    validate_function_header_and_tail(f, nr, nt, nr64, nt64, solved, start)?
+    let limits: Option<FrameLimits> = if solved {
+        match frames {
+            Option.Some(fr) => Option.Some(validate_frames_bounds(f, fr, nt, start)?)
+            Option.None => Option.None
+        }
+    } else {
+        if frames is Option.Some { fail std.Malformed { at: start } }
+        Option.None
+    }
+    validate_body_bounds(mut f, frames, nr, nt, solved, limits, start)?
+}
+
+/// Walk the body against `limits`; only once every check passes, take slot ownership from
+/// `frames` (when given) and mark guarded each unguarded `Lexical` slot a flagged drop names.
+@overflow(wrap)
+priv fn validate_body_bounds(mut f: BirFunction, frames: Option<BirFrames>, nr: u32, nt: u32, solved: bool, limits: Option<FrameLimits>, start: u64) fails { std.Malformed } {
+    let ns = f.slots.len()
+    let scratch: Vec<OpOperand> = []
+    let locals = empty_local_operands()
+    let guard: Vec<u64> = []
+    validate_blocks_bounds(f.blocks, nr, nt, ns, f.reg_types.len(), solved, limits, start, mut scratch, mut locals, |index| {
+        if !f.slots[index].guarded { guard.push(index) }
+        true
+    })?
+    validate_counted_bounds(f, solved, start)?
+    if frames is Option.Some(fr) {
+        for i in 0..ns { f.slots[i].ownership = fr.slots[i] }
+    }
+    let ng = guard.len()
+    for i in 0..ng {
+        let index = guard[i]
+        if f.slots[index].ownership is .Lexical { f.slots[index].guarded = true }
+    }
+}
+
+pub fn unpack_function_checked(input_bytes: [u8], mut at: u64, refs: Vec<BirRef>, types: Vec<BirTypeNode>, solved: bool) -> BirPackedFunction fails { std.Malformed } {
+    let start = at
+    if at >= input_bytes.len || input_bytes[at] != FRAME_PACK_TAG { fail std.Malformed { at: start } }
+    at = at + 1
+    let pf: BirPackedFunction = unpack_at(input_bytes, mut at)?
+    let f = pf.function
+    validate_function_bounds(mut f, pf.frames, refs, types, solved, start)?
+    BirPackedFunction { function: f, frames: pf.frames }
+}
+
+/// `unpack_function_checked(...).function` without materializing `BirFrames`: the frames stream
+/// through `stream_packed_function` with the same checks, `std.Malformed` offsets and `at` advance.
+pub fn read_function(input_bytes: [u8], mut at: u64, refs: Vec<BirRef>, types: Vec<BirTypeNode>, solved: bool) -> BirFunction fails { std.Malformed } {
+    let start = at
+    if at >= input_bytes.len || input_bytes[at] != FRAME_PACK_TAG { fail std.Malformed { at: start } }
+    at = at + 1
+    let nr64 = refs.len(); let nt64 = types.len()
+    let wide = nr64 > std.u32.MAX.to_u64() || nt64 > std.u32.MAX.to_u64()
+    let nt: u32 = if wide { 0 } else { nt64.to_u32() }
+    let r = wire_reader(input_bytes, at)?
+    let sf = stream_packed_function(input_bytes, mut r, nt, solved, start)?
+    at = r.at
+    if wide { fail std.Malformed { at: start } }
+    let nr = nr64.to_u32()
+    let f = sf.function
+    validate_function_header_and_tail(f, nr, nt, nr64, nt64, solved, start)?
+    if !sf.frames_ok { fail std.Malformed { at: start } }
+    validate_body_bounds(mut f, Option.None, nr, nt, solved, sf.limits, start)?
+    f
+}
+
+@inline
+pub fn convention_tag(convention: ParamConvention) -> u8 {
+    match convention { ParamConvention.Read => 0, ParamConvention.Inout => 1, ParamConvention.Move => 2 }
+}
+
+pub fn unit_conv_key(c: ParamConvention) -> str {
+    match c { ParamConvention.Read => "r", ParamConvention.Inout => "i", ParamConvention.Move => "m" }
+}
+
+@derive(bind.Pack, Copy, compiler.BirIds)
+pub enum BirLiteral { Unit, Bool { value: bool }, Scalar { scalar: BirScalar, @compiler.BirIds(role: "plain") bits: u64 } }
+
+// Table substitutions for compiler.map_ids. An empty table means identity;
+// otherwise it must cover every input id of its kind. Decoded strings are
+// inline values, not ids (serialized directly via bind.Pack).
+pub struct BirIdMap { regs: Vec<u32>, slots: Vec<u32>, types: Vec<u32>, defs: Vec<u32> }
+
+// Bounds validators for BIR ops, ownership ops, places and projections,
+// backed by the schema-derived `BirIds.push_operands` external-operand walk.
+@inline
+@overflow(wrap)
+priv fn ext_operands_in_bounds(operands: Vec<OpOperand>, n_refs: u32, n_types: u32) -> bool {
+    let n = operands.len()
+    for i in 0..n {
+        let ok = match operands[i] {
+            OpOperand.Type { id } => id < n_types
+            OpOperand.Layout { id } | OpOperand.Callee { id } | OpOperand.Quote { id } | OpOperand.Const { id } => id < n_refs
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn projs_types_ok(projs: Vec<BirProj>, n_types: u32) -> bool {
+    if projs.len() == 0 { return true }
+    let scratch: Vec<OpOperand> = []
+    BirIds.push_operands(projs, mut scratch)
+    ext_operands_in_bounds(scratch, 0, n_types)
+}
+
+@overflow(wrap)
+priv fn cparams_callbacks_ok(ps: Vec<CParam>, n_cbs: u64) -> bool {
+    let n = ps.len()
+    for i in 0..n {
+        match ps[i] {
+            CParam.Callback { index } | CParam.Block { index, .. } => if index.to_u64() >= n_cbs { return false }
+            _ => ()
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn csig_callbacks_ok(sig: CSignature) -> bool {
+    let cbs = sig.callbacks
+    let n = cbs.len()
+    if !cparams_callbacks_ok(sig.params, n) { return false }
+    for i in 0..n {
+        if !cparams_callbacks_ok(cbs[i].params, 0) { return false }
+    }
+    true
+}
+
+/// In solved BIR, copies, takes, drops and loads require an accompanying ownership op.
+priv fn op_bounds_ok_with(op: BirOp, n_refs: u32, n_types: u32, bare_solved: bool, mut scratch: Vec<OpOperand>) -> bool {
+    if bare_solved && (op is BirOp.Copy || op is BirOp.TakeSlot || op is BirOp.DropSlot || op is BirOp.LoadPlace) {
+        return false
+    }
+    if op is BirOp.CCall { sig, .. } {
+        if !csig_callbacks_ok(sig) { return false }
+    }
+    bir_op_operands(op, mut scratch)
+    ext_operands_in_bounds(scratch, n_refs, n_types)
+}
+
+priv fn op_bounds_ok_for(op: BirOp, n_refs: u32, n_types: u32, bare_solved: bool) -> bool {
+    let scratch: Vec<OpOperand> = []
+    op_bounds_ok_with(op, n_refs, n_types, bare_solved, mut scratch)
+}
+
+@inline
+priv fn op_bounds_ok(op: BirOp, n_refs: u32, n_types: u32) -> bool { op_bounds_ok_for(op, n_refs, n_types, false) }
+
+priv fn own_bounds_ok_with(op: OwnershipOp, n_types: u32, mut scratch: Vec<OpOperand>) -> bool {
+    scratch.truncate(0)
+    BirIds.push_operands(op, mut scratch)
+    ext_operands_in_bounds(scratch, 0, n_types)
+}
+
+priv fn own_bounds_ok(op: OwnershipOp, n_types: u32) -> bool {
+    let scratch: Vec<OpOperand> = []
+    own_bounds_ok_with(op, n_types, mut scratch)
+}

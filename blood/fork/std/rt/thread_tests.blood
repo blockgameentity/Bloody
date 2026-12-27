@@ -1,0 +1,635 @@
+/// Runtime-internal tests for `std/rt/thread.blood`: control-block layout and zero-allocation
+/// UTF-16LE name encoding, Linux and Bionic stack-minimum key selection, `ROOT_UNIQUE_ID`
+/// exhaustion, `DEDICATED_THREAD_BIT` and allocation profiler accounting, slot-0 exit teardown,
+/// chunk-aware `PoolTasks` blocking handoff, and self-join detection after `THREAD_DONE_OFF`.
+namespace std.rt
+
+priv linear struct ThreadTestLinear {
+    priv tag: u64,
+}
+
+priv fn thread_test_consume_linear(move input: ThreadTestLinear) -> u64 {
+    let ThreadTestLinear { tag } = move input
+    tag
+}
+
+@repr(C)
+@interior_mut
+priv struct ThreadTestUtf16Scratch {
+    priv bytes: [u8; 64],
+}
+
+priv fn thread_test_utf16_scratch_addr(scratch: ThreadTestUtf16Scratch) -> u64 = @intrinsic("atomic_addr");
+
+@repr(C)
+@align(16)
+@interior_mut
+priv struct ThreadTestCbScratch {
+    priv words: [u64; 10],
+}
+
+priv fn thread_test_cb_scratch_addr(scratch: ThreadTestCbScratch) -> u64 = @intrinsic("atomic_addr")
+
+priv struct ThreadTestProfArgs {
+    priv ready: std.sync.Sink<u64>,
+    priv release: std.sync.Channel<u64>,
+}
+
+priv struct ThreadTestProfReport {
+    priv payload: str,
+    priv flags_ok: bool,
+    priv snap_none: bool,
+    priv released: bool,
+}
+
+priv struct ThreadTestSaturatedArgs {
+    priv rx: std.sync.Receiver<u64>,
+    priv deadline: u64,
+}
+
+@derive(Copy)
+priv struct ThreadTestSaturationResult {
+    priv joined: u64,
+    priv acked: u64,
+    priv blocked: bool,
+    priv unblocked: bool,
+}
+
+@derive(Copy)
+priv struct ThreadTestPoolExitReport {
+    priv tid: u64,
+    priv claimed_slot0: bool,
+    priv hint_is_slot0: bool,
+    priv held_p_before_exit: bool,
+    priv answer: u64,
+}
+
+priv fn thread_test_read_u16_le(base: u64, off: u64) -> u16 {
+    let lo = cell_load_at<u8>(base + off).to_u16()
+    let hi = cell_load_at<u8>(base + off + 1).to_u16()
+    lo | (hi << 8)
+}
+
+priv fn thread_test_check_utf16_case(base: u64, text: str, expected: [u16]) -> bool {
+    for i: u64 in 0..64 {
+        cell_store_at<u8>(base + i, 0xAA)
+    }
+    let before = std.perf.heap_allocs()
+    let .Some(units) = utf8_utf16_nul_units(text) else { return false }
+    if units != expected.len() { return false }
+    utf8_encode_utf16_nul_at(text, base, 2)
+    if std.perf.heap_allocs() != before { return false }
+    if cell_load_at<u8>(base) != 0xAA || cell_load_at<u8>(base + 1) != 0xAA {
+        return false
+    }
+    for i in 0..expected.len() {
+        if thread_test_read_u16_le(base, 2 + i * 2) != expected[i] { return false }
+    }
+    cell_load_at<u8>(base + 2 + expected.len() * 2) == 0xAA
+}
+
+priv fn thread_test_remaining_ns(deadline: u64) -> u64 {
+    let now = std.perf.now_ns()
+    if now >= deadline { 0 } else { deadline - now }
+}
+
+priv fn thread_test_spawn_gated_receiver(
+    move rx: std.sync.Receiver<u64>,
+    deadline: u64,
+) -> std.Result<std.sys.Thread<u64>, std.sys.Thread.SpawnError<ThreadTestSaturatedArgs>>
+    needs { std.sys.Threads }
+{
+    let args = ThreadTestSaturatedArgs { rx: move rx, deadline }
+    std.sys.Thread.spawn(move args, { move owned =>
+        let ThreadTestSaturatedArgs { rx: child_rx, deadline: child_deadline } = move owned
+        let got = child_rx.recv_timeout(thread_test_remaining_ns(child_deadline))
+        std.sync.Receiver.release(move child_rx)
+        if got is .Err(.Closed) { 1u64 } else { 0u64 }
+    })
+}
+
+priv fn thread_test_all_slots_blocking(page: u64, hints: [u64]) -> bool {
+    if page == 0 { return false }
+    for hint in hints {
+        if hint == 0 || hint > POOL_MAX_SLOTS { return false }
+        let slot = hint - 1
+        if !pool_slot_chunk_ready(page, slot) { return false }
+        let dq = page_deque_at(page, slot)
+        let blk_gen = atomic_load_at<u64>(dq + DQ_BLK_GEN, .Acquire)
+        if (blk_gen & 1) == 0 || pool_slot_holds_p(page, slot) { return false }
+    }
+    true
+}
+
+priv fn thread_test_run_saturated_joiners(
+    remaining: u64,
+    total_workers: u64,
+    deadline: u64,
+    started_sink: std.sync.Sink<u64>,
+    started_chan: std.sync.Channel<u64>,
+    gate_rx: std.sync.Receiver<u64>,
+    gate_sink: std.sync.Sink<u64>,
+) -> ThreadTestSaturationResult needs { std.tasks.Tasks, std.sys.Threads } {
+    if remaining == 0 {
+        let main_hint = tls_get(TLS_POOL_SLOT_HINT)
+        let hints = std.Vec.with_capacity<u64>(total_workers)
+        let acked: u64 = 0
+        for _i in 0..total_workers {
+            let rem = thread_test_remaining_ns(deadline)
+            if rem == 0 { break }
+            match started_chan.recv_timeout(rem) {
+                .Ok(hint) => {
+                    if hint == 0 || hint > POOL_MAX_SLOTS || hint == main_hint { break }
+                    if hints.contains(hint) { break }
+                    hints.push(hint)
+                    acked += 1
+                }
+                .Err => break,
+            }
+        }
+        if acked != total_workers {
+            gate_sink.close()
+            return ThreadTestSaturationResult { joined: 0, acked, blocked: false, unblocked: false }
+        }
+        let page = atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+        let blocked = false
+        loop {
+            if thread_test_all_slots_blocking(page, hints.view_of()) {
+                blocked = true
+                break
+            }
+            let rem = thread_test_remaining_ns(deadline)
+            if rem == 0 { break }
+            let _ = started_chan.recv_timeout(std.num.min(rem, 1_000_000))
+        }
+        if !blocked {
+            gate_sink.close()
+            return ThreadTestSaturationResult { joined: 0, acked, blocked: false, unblocked: false }
+        }
+        let main_spawn = thread_test_spawn_gated_receiver(gate_rx.share(), deadline)
+        scope {
+            let unblocker = fork {
+                gate_sink.close()
+                true
+            }
+            let main_ok = match main_spawn {
+                .Ok(handle) => std.sys.Thread.join(move handle),
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move err
+                    let ThreadTestSaturatedArgs { rx, .. } = move arg
+                    std.sync.Receiver.release(move rx)
+                    0
+                }
+            }
+            let unblocked = unblocker.join_ok()
+            ThreadTestSaturationResult { joined: main_ok, acked, blocked: true, unblocked }
+        }
+    } else {
+        scope {
+            let worker = fork {
+                match thread_test_spawn_gated_receiver(gate_rx.share(), deadline) {
+                    .Ok(handle) => {
+                        let hint = tls_get(TLS_POOL_SLOT_HINT)
+                        let _ = started_sink.send(hint)
+                        std.sys.Thread.join(move handle)
+                    }
+                    .Err(err) => {
+                        let std.sys.Thread.SpawnError { arg, .. } = move err
+                        let ThreadTestSaturatedArgs { rx, .. } = move arg
+                        std.sync.Receiver.release(move rx)
+                        let _ = started_sink.send(0)
+                        0
+                    }
+                }
+            }
+            let rest = thread_test_run_saturated_joiners(
+                remaining - 1,
+                total_workers,
+                deadline,
+                started_sink,
+                started_chan,
+                gate_rx,
+                gate_sink,
+            )
+            let worker_ok = worker.join_ok()
+            ThreadTestSaturationResult {
+                joined: rest.joined + worker_ok,
+                acked: rest.acked,
+                blocked: rest.blocked,
+                unblocked: rest.unblocked,
+            }
+        }
+    }
+}
+
+priv fn thread_test_check_saturation() -> u8 {
+    let width = pool_width()
+    if width < 2 {
+        let out = provide { std.sys.Threads.Live, std.tasks.PoolTasks } {
+            scope {
+                let job = fork {
+                    match std.sys.Thread.spawn(9u64, { move n => n + 1 }) {
+                        .Ok(handle) => std.sys.Thread.join(move handle),
+                        .Err => 0,
+                    }
+                }
+                job.join_ok()
+            }
+        }
+        return if out == 10 { 0 } else { 2 }
+    }
+    let workers = width - 1
+    let deadline = std.perf.now_ns() + 10_000_000_000
+    let started_chan = std.sync.Channel.new<u64>(workers + 1)
+    let started_sink = started_chan.sink()
+    let gate_chan = std.sync.Channel.new<u64>(1)
+    let gate_sink = gate_chan.sink()
+    let res = provide { std.sys.Threads.Live, std.tasks.PoolTasks } {
+        gate_chan.with_receiver({ gate_rx =>
+            thread_test_run_saturated_joiners(workers, workers, deadline, started_sink, started_chan, gate_rx, gate_sink)
+        })
+    }
+    std.sync.Sink.release(move gate_sink)
+    std.sync.Channel.release(move gate_chan)
+    std.sync.Sink.release(move started_sink)
+    std.sync.Channel.release(move started_chan)
+    if res.acked != workers { return 3 }
+    if !res.blocked { return 4 }
+    if !res.unblocked { return 5 }
+    if res.joined != width { return 6 }
+    0
+}
+
+priv fn thread_test_reset_child_pool(cpus: u64, limit: u64) {
+    atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0, .SeqCst)
+    tls_set(TLS_POOL_SLOT_PAGE, 0)
+    tls_set(TLS_POOL_SLOT_HINT, 0)
+    let _ = rt_sanitize_flags()
+    atomic_store_at<u64>(root_at(ROOT_POOL_CPUS), cpus, .Release)
+    atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), limit, .Release)
+}
+
+priv fn thread_test_run_in_forked_child(alarm_secs: u32, body: () -> u8) -> i32 fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm { return 0 }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let pid = std.test.TrapChild.fork()?
+        if pid == 0 {
+            let _ = std.test.TrapChild.alarm(alarm_secs)
+            std.os.exit(body())
+        }
+        std.test.wait_status(pid)?
+    }
+}
+
+priv fn thread_test_check_id_exhaustion_child() -> u8 {
+    let root = root_at(ROOT_UNIQUE_ID)
+    atomic_store_at<u64>(root, JOB_ID_MASK - 1, .Relaxed)
+    provide { std.sys.Threads.Live } {
+        let first = std.sys.Thread.spawn(ThreadTestLinear { tag: 11 }, { move input =>
+            thread_test_consume_linear(move input)
+        })
+        match first {
+            .Ok(handle) => {
+                if std.sys.Thread.join(move handle) != 11 { return 2 }
+            }
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move err
+                let _ = thread_test_consume_linear(move arg)
+                return 3
+            }
+        }
+        if atomic_load_at<u64>(root, .Relaxed) != JOB_ID_MASK { return 4 }
+        let second = std.sys.Thread.spawn(ThreadTestLinear { tag: 22 }, { move input =>
+            thread_test_consume_linear(move input)
+        })
+        match second {
+            .Ok(handle) => {
+                let _ = std.sys.Thread.join(move handle)
+                return 5
+            }
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, error } = move err
+                if thread_test_consume_linear(move arg) != 22 { return 6 }
+                if !(error.kind is .WouldBlock) { return 7 }
+            }
+        }
+        if atomic_load_at<u64>(root, .Relaxed) != JOB_ID_MASK { return 8 }
+    }
+    0
+}
+
+priv fn thread_test_check_profiler_child() -> u8 {
+    atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0, .SeqCst)
+    tls_set(TLS_POOL_SLOT_PAGE, 0)
+    tls_set(TLS_POOL_SLOT_HINT, 0)
+    let _ = rt_sanitize_flags()
+    atomic_store_at<u64>(root_at(ROOT_PROF_CTL), 0, .Release)
+    atomic_store_at<u32>(root_at(ROOT_PROF_LOCK), 0, .Release)
+    atomic_store_at<u64>(root_at(ROOT_PROF_EMITTED), 0, .Release)
+    atomic_store_at<u64>(root_at(ROOT_PROF_INFLIGHT), 0, .SeqCst)
+    atomic_store_at<u64>(root_at(ROOT_PROF_ALLOCS), 0, .Release)
+    atomic_store_at<u64>(root_at(ROOT_PROF_BYTES), 0, .Release)
+    atomic_store_at<u64>(root_at(ROOT_PROF_COPIES), 0, .Release)
+    tls_set(TLS_PROF_STATE, 0)
+    tls_set(TLS_PROF_FLUSHED_ALLOCS, 0)
+    tls_set(TLS_PROF_FLUSHED_BYTES, 0)
+    tls_set(TLS_PROF_FLUSHED_COPIES, 0)
+
+    let saved_flags = tls_get(TLS_FLAGS)
+    tls_set(TLS_FLAGS, saved_flags | DEDICATED_THREAD_BIT)
+    let blocked_on_dedicated = !rt_prof_enable_counters()
+    tls_set(TLS_FLAGS, saved_flags)
+    if !blocked_on_dedicated { return 2 }
+
+    if !host_multi_threaded() {
+        if !rt_prof_enable_counters() { return 3 }
+    } else {
+        // Under --tsan (or a libc without __libc_single_threaded, such as musl), a post-fork child
+        // reports host_multi_threaded() true, so rt_prof_enable_counters() intentionally refuses.
+        // Mirror std/rt/buf_tests.blood: assert the refusal, then arm scalar counters directly so
+        // the dedicated-thread snapshot, flush, and in-flight checks still run under TSan.
+        if rt_prof_enable_counters() { return 3 }
+        atomic_store_at<u64>(root_at(ROOT_PROF_CTL), PROF_CTL_COUNTERS, .Release)
+        tls_set(TLS_PROF_STATE, PROF_TLS_OWNER)
+    }
+
+    let ready_chan = std.sync.Channel.new<u64>(1)
+    let ready_sink = ready_chan.sink()
+    let release_chan = std.sync.Channel.new<u64>(1)
+    let release_sink = release_chan.sink()
+
+    let .Some((before_a, before_b)) = rt_prof_snapshot_allocs() else {
+        std.sync.Sink.release(move ready_sink)
+        std.sync.Channel.release(move ready_chan)
+        std.sync.Sink.release(move release_sink)
+        std.sync.Channel.release(move release_chan)
+        return 4
+    }
+    let parent_a0 = std.perf.heap_allocs()
+    let parent_b0 = std.perf.heap_bytes()
+
+    let args = ThreadTestProfArgs { ready: move ready_sink, release: move release_chan }
+    let spawned = provide { std.sys.Threads.Live } {
+        std.sys.Thread.spawn(move args, { move owned =>
+            let ThreadTestProfArgs { ready, release } = move owned
+            let payload = "dedicated-thread-profiler-heap-string-well-over-sixty-four-bytes-"
+            payload.push("allocated-on-child")
+            let flags = tls_get(TLS_FLAGS)
+            let flags_ok = (flags & DEDICATED_THREAD_BIT) != 0
+                && (flags & (POOL_WORKER_BIT | BLK_WORKER_BIT)) == 0
+            let snap_none = rt_prof_snapshot_allocs() is .None
+            let _ = ready.send(1)
+            std.sync.Sink.release(move ready)
+            let released = release.recv_timeout(5_000_000_000) is .Ok(1)
+            std.sync.Channel.release(move release)
+            ThreadTestProfReport { payload, flags_ok, snap_none, released }
+        })
+    }
+    let handle = match spawned {
+        .Ok(thread) => thread,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let ThreadTestProfArgs { ready, release } = move arg
+            std.sync.Sink.release(move ready)
+            std.sync.Channel.release(move release)
+            std.sync.Channel.release(move ready_chan)
+            std.sync.Sink.release(move release_sink)
+            return 5
+        }
+    }
+    let child_ready = ready_chan.recv_timeout(5_000_000_000) is .Ok(1)
+    let interim_none = rt_prof_snapshot_allocs() is .None
+    let _ = release_sink.send(1)
+    let report = std.sys.Thread.join(move handle)
+    let parent_a1 = std.perf.heap_allocs()
+    let parent_b1 = std.perf.heap_bytes()
+    std.sync.Sink.release(move release_sink)
+    std.sync.Channel.release(move ready_chan)
+
+    if !child_ready { return 6 }
+    if !interim_none { return 7 }
+    if !report.flags_ok { return 8 }
+    if !report.snap_none { return 9 }
+    if !report.released { return 10 }
+    if report.payload.len() <= 64 { return 11 }
+    if atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), .SeqCst) != 0 { return 12 }
+    let emitted = atomic_load_at<u64>(root_at(ROOT_PROF_EMITTED), .Acquire)
+    if (emitted & PROF_EMIT_INCOMPLETE) != 0 { return 13 }
+    let .Some((after_a, after_b)) = rt_prof_snapshot_allocs() else { return 14 }
+    if after_a <= before_a || after_b <= before_b { return 15 }
+    if after_a - before_a <= parent_a1 - parent_a0 { return 16 }
+    if after_b - before_b < (parent_b1 - parent_b0) + 64 { return 17 }
+    0
+}
+
+priv fn thread_test_check_slot0_exit_child() -> u8 {
+    // Fresh width-2 pool so the dedicated thread starts the pool in POOL_RUNNING and is guaranteed
+    // to claim slot 0 without inheriting the parent process's pool page.
+    thread_test_reset_child_pool(2, 2)
+    provide { std.sys.Threads.Live } {
+        let spawned = std.sys.Thread.spawn((), { move _unit =>
+            let tid = std.perf.thread_id()
+            let answer = provide { std.tasks.PoolTasks } {
+                scope {
+                    let job = fork { 21u64 * 2 }
+                    job.join_ok()
+                }
+            }
+            let page = atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+            let running = page != 0
+                && atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) == POOL_RUNNING
+            let owner = if running {
+                atomic_load_at<u64>(page + POOL_TIDS_OFF, .Acquire)
+            } else {
+                0
+            }
+            let claimed_slot0 = running && owner == tid
+            let hint_is_slot0 = tls_get(TLS_POOL_SLOT_HINT) == 1
+            let held_p_before_exit = if claimed_slot0
+                && hint_is_slot0
+                && atomic_load_at<u64>(page + POOL_SLOT0_ACTIVE_OFF, .Acquire) == 0
+            {
+                // Ordinary join_ok() already returned slot 0's P-token; re-set bit 0 (the sole
+                // holder representation for slot 0) so exit must run pool_slot0_release().
+                let mask_addr = page + POOL_P_MASK_OFF
+                loop {
+                    let cur = atomic_load_at<u64>(mask_addr, .SeqCst)
+                    if (cur & 1) != 0 { break }
+                    if atomic_cas_at<u64>(mask_addr, cur, cur | 1, .SeqCst, .Relaxed).1 { break }
+                }
+                (atomic_load_at<u64>(mask_addr, .SeqCst) & 1) != 0
+            } else {
+                false
+            }
+            ThreadTestPoolExitReport { tid, claimed_slot0, hint_is_slot0, held_p_before_exit, answer }
+        })
+        let .Ok(handle) = spawned else { return 2 }
+        let report = std.sys.Thread.join(move handle)
+        if report.answer != 42 { return 3 }
+        if !report.claimed_slot0 { return 4 }
+        if !report.hint_is_slot0 { return 5 }
+        if !report.held_p_before_exit { return 6 }
+
+        let page = atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+        if page == 0 { return 7 }
+        if atomic_load_at<u64>(page + POOL_TIDS_OFF, .Acquire) != 0 { return 8 }
+        if (atomic_load_at<u64>(page + POOL_P_MASK_OFF, .Acquire) & 1) != 0 { return 9 }
+
+        let followup = provide { std.tasks.PoolTasks } {
+            scope {
+                let job = fork { 99u64 }
+                job.join_ok()
+            }
+        }
+        if followup != 99 { return 10 }
+
+        let owner_before = atomic_load_at<u64>(page + POOL_TIDS_OFF, .Acquire)
+        if owner_before != std.perf.thread_id() { return 11 }
+        let .Ok(bystander) = std.sys.Thread.spawn(5u64, { move n => n + 1 }) else { return 12 }
+        if std.sys.Thread.join(move bystander) != 6 { return 13 }
+        if atomic_load_at<u64>(page + POOL_TIDS_OFF, .Acquire) != owner_before { return 14 }
+    }
+    0
+}
+
+test "Windows UTF-16 thread-name encoding is zero-alloc and rejects layout overflow with ENOMEM" {
+    let scratch = ThreadTestUtf16Scratch { bytes: [0; 64] }
+    let base = thread_test_utf16_scratch_addr(scratch)
+    assert thread_test_check_utf16_case(base, "", [0])
+    assert thread_test_check_utf16_case(base, "worker", ['w', 'o', 'r', 'k', 'e', 'r', 0])
+    assert thread_test_check_utf16_case(base, "é", [0x00E9, 0])
+    assert thread_test_check_utf16_case(base, "€", [0x20AC, 0])
+    assert thread_test_check_utf16_case(base, "😀", [0xD83D, 0xDE00, 0])
+    assert thread_test_check_utf16_case(base, "aé€😀z", ['a', 0x00E9, 0x20AC, 0xD83D, 0xDE00, 'z', 0])
+    let _ = std.u64.black_box(base)
+
+    assert thread_control_layout(0, 0) == .Some((80, 0))
+    assert thread_control_layout(1, 4) == .Some((92, 88))
+    assert thread_control_layout(8, 2) == .Some((90, 88))
+    assert thread_control_layout(std.u64.MAX - 80, 0) == .Some((std.u64.MAX, 0))
+    assert thread_control_layout(std.u64.MAX - 79, 0) is .None
+    assert thread_control_layout(std.u64.MAX - 80, 2) is .None
+    assert thread_control_layout(std.u64.MAX - 86, 2) is .None
+    assert thread_control_layout(std.u64.MAX - 87, 8) is .None
+    assert thread_control_layout(std.u64.MAX - 87, 7) == .Some((std.u64.MAX, std.u64.MAX - 7))
+
+    let parts = thread_spawn_parts_new(16)
+    let parts_addr = thread_spawn_parts_addr(parts)
+    let allocs0 = std.perf.heap_allocs()
+    let (ov_cb1, ov_off1, ov_err1) = thread_alloc_control_utf16(std.u64.MAX - 80, "a", parts_addr)
+    assert ov_cb1 == 0 && ov_off1 == 0 && ov_err1 == std.os.ENOMEM
+    let (ov_cb2, ov_off2, ov_err2) = thread_alloc_control_utf16(std.u64.MAX - 87, "abcd", parts_addr)
+    assert ov_cb2 == 0 && ov_off2 == 0 && ov_err2 == std.os.ENOMEM
+    assert std.perf.heap_allocs() == allocs0
+
+    let (cb, name_off, err) = thread_alloc_control_utf16(5, "aé€😀", parts_addr)
+    assert cb != 0 && err == 0 && name_off == 88 && (name_off & 7) == 0
+    assert std.perf.heap_allocs() == allocs0 + 1
+    let want: [u16; 6] = ['a', 0x00E9, 0x20AC, 0xD83D, 0xDE00, 0]
+    for i in 0..want.len() {
+        assert thread_test_read_u16_le(cb, name_off + i * 2) == want[i]
+    }
+    thread_release_staged(parts_addr)
+
+    let allocs1 = std.perf.heap_allocs()
+    let (empty_cb, empty_off, empty_err) = thread_alloc_control_utf16(0, "", parts_addr)
+    assert empty_cb != 0 && empty_err == 0 && empty_off == 80
+    assert std.perf.heap_allocs() == allocs1 + 1
+    assert thread_test_read_u16_le(empty_cb, empty_off) == 0
+    thread_release_staged(parts_addr)
+    let _ = std.u64.black_box(parts_addr)
+}
+
+test "Thread.spawn refuses ROOT_UNIQUE_ID exhaustion at JOB_ID_MASK without wrapping" {
+    assert thread_test_run_in_forked_child(5, thread_test_check_id_exhaustion_child)? == 0
+}
+
+test "dedicated thread keeps allocation profile complete and blocks interim snapshots" {
+    let bit = DEDICATED_THREAD_BIT
+    assert bit == (1u64 << 41)
+    assert (bit & 0xFFFF_FFFF) == 0
+    assert (bit & CACHE_ALLOC_FAST_MASK) == 0
+    assert (bit & CACHE_COUNT_MASK) == 0
+    assert (bit & CACHE_PROF_LIVE_ON) == 0
+    assert (bit & POOL_WORKER_BIT) == 0
+    assert (bit & BLK_WORKER_BIT) == 0
+    assert (bit & TLS_FLAG_EXT_512) == 0
+    assert (bit & TLS_FLAG_UNWIND_LOCKS_MASK) == 0
+    assert (bit & TLS_FLAG_PREEMPT_ACTIVE) == 0
+    assert (bit & PROF_TLS_ACTIVE) == 0
+    assert thread_test_run_in_forked_child(10, thread_test_check_profiler_child)? == 0
+}
+
+test "dedicated thread using PoolTasks scrubs slot-0 tid and releases outstanding P-token on exit" {
+    assert thread_test_run_in_forked_child(10, thread_test_check_slot0_exit_child)? == 0
+}
+
+test "Thread.join inside PoolTasks yields runnable token so a queued job can unblock the child" {
+    if std.os.target() is .Wasm { return }
+    if std.os.target() is .Windows {
+        assert thread_test_check_saturation() == 0
+    } else {
+        let status = thread_test_run_in_forked_child(15, { =>
+            thread_test_reset_child_pool(4, 4)
+            thread_test_check_saturation()
+        })?
+        assert status == 0
+    }
+}
+
+priv fn thread_test_check_linux_stack_min_child() -> u8 {
+    if !std.os.linux() { return 0 }
+    let slot = rt_root_addr<RtRoot>() + ROOT_LINUX_SIGACTION_ABI
+    atomic_store_at(slot, LINUX_SA_ABI_UNKNOWN, .Release)
+    let tag = linux_sigaction_abi()
+    if tag == LINUX_SA_ABI_UNKNOWN { return 2 }
+    if linux_sigaction_abi_load() != tag { return 3 }
+    let .Some(key) = thread_linux_stack_min_key(tag) else { return 4 }
+    let sys_raw = provide { ThreadSys } { ThreadSys.config(key) }
+    // musl reports PTHREAD_STACK_MIN = 2048, below Blood's 16 KiB floor; require only a positive
+    // libc value here and enforce the architecture floor on the resolved stack size below.
+    if sys_raw <= 0 { return 5 }
+    let arch_min = if std.os.host_cpu() is .Aarch64 {
+        THREAD_LINUX_ARM64_STACK_MIN
+    } else {
+        THREAD_POSIX_STACK_MIN
+    }
+    let .Some(resolved) = thread_resolve_stack_bytes(.Some(1)) else { return 6 }
+    if resolved < sys_raw.to_u64() || resolved < arch_min { return 7 }
+    atomic_store_at(slot, LINUX_SA_ABI_BIONIC, .Release)
+    if linux_sigaction_abi() != LINUX_SA_ABI_BIONIC { return 8 }
+    0
+}
+
+test "Linux stack-minimum sysconf key distinguishes glibc/musl, Bionic, and unknown ABI" {
+    assert thread_linux_stack_min_key(LINUX_SA_ABI_GLIBC) == .Some(75)
+    assert thread_linux_stack_min_key(LINUX_SA_ABI_BIONIC) == .Some(76)
+    assert thread_linux_stack_min_key(LINUX_SA_ABI_UNKNOWN) is .None
+    assert thread_linux_stack_min_key(99) is .None
+    if std.os.linux() {
+        assert thread_test_run_in_forked_child(5, thread_test_check_linux_stack_min_child)? == 0
+    } else {
+        assert linux_sigaction_abi() == LINUX_SA_ABI_UNKNOWN
+    }
+}
+
+test "thread_join traps with TRAP_DEADLOCK on self-join after THREAD_DONE_OFF is set" {
+    if std.os.target() is .Windows | .Wasm { return }
+    assert std.mem.size_of<ThreadTestCbScratch>() == THREAD_HEADER_BYTES
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_kind(.Deadlock, { =>
+            if std.os.target() is .Windows | .Wasm { return }
+            let scratch = ThreadTestCbScratch { words: [0; 10] }
+            let cb = thread_test_cb_scratch_addr(scratch)
+            let self_tid = provide { ThreadSys } { ThreadSys.self_id() }
+            rt_store_u64(cb, THREAD_OS_HANDLE_OFF, self_tid)
+            rt_store_u64(cb, THREAD_OS_TID_OFF, self_tid)
+            atomic_store_at<u32>(cb + THREAD_DONE_OFF, 1, .Release)
+            let joined = thread_join_parts_new(cb)
+            let jparts_addr = thread_join_parts_addr(joined)
+            let _ = thread_join(jparts_addr)
+            let _ = std.u64.black_box(jparts_addr)
+            let _ = std.u64.black_box(cb)
+        })
+    }
+}

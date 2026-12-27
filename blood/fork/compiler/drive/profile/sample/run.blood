@@ -1,0 +1,710 @@
+/// Host backend runners for macOS `sample`, Linux `perf`, and `samply` outputs.
+namespace blood.drive;
+
+// ---- backend runners ----------------------------------------------------------------------------
+
+/// Builds the child environment for a sampled target from `base_env`, stripping internal
+/// `BLOOD_PROFILE_*` stats-channel variables and applying the base `--threads` count when set.
+priv fn psamp_target_env_from(base_env: Vec<str>, threads: Vec<u64>) -> Vec<str> {
+    let clean = prof_env_without_stats(base_env)
+    match profile_base_threads(threads) {
+        .Some(bt) => profile_with_thread_env(clean, bt)
+        .None => clean
+    }
+}
+
+/// Explicit child environment for `psamp_run_cmd` when `--threads` is set; `None` keeps the
+/// default inherited environment (`std.sys.Process` drops `BLOOD_PROFILE_STATS_FD`,
+/// `BLOOD_PROFILE_ALLOC_SITES`, and `BLOOD_PROFILE_STATS_PPID`).
+priv fn psamp_target_env_override(threads: Vec<u64>) -> Option<Vec<str>> {
+    if threads.len() == 0 { return .None }
+    let base = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    .Some(psamp_target_env_from(base, threads))
+}
+
+priv fn psamp_run_macos_sample(
+    bin: str,
+    req: ProfileRequest,
+    work_dir: str,
+    hint_wall_ms: f64,
+    mut notes: Vec<str>,
+) -> Result<ProfSampleParsed, ProfileFailure> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .MacOs) {
+        return Result.Err(ProfileFailure { verdict: "profiler_unavailable", reason: "macOS sample profiler is only supported on macOS" })
+    }
+    let sample_bin: str = if blood.drive_core.host_tool_is_executable("/usr/bin/sample", blood.drive_core.PathStyle.Posix) {
+        "/usr/bin/sample"
+    } else {
+        let .Some(p) = blood.drive_core.find_host_tool("sample", blood.drive_core.ToolKind.Plain) else {
+            let hint = blood.drive_core.host_tool_install_hint_for(1u8, "sample")
+            return Result.Err(ProfileFailure { verdict: "profiler_unavailable", reason: "sample not found: $hint" })
+        }
+        p
+    }
+    let out_file = "$work_dir/apple-sample.txt"
+    let est_sec = if std.f64.is_finite(hint_wall_ms) && hint_wall_ms > 0.0 {
+        if hint_wall_ms >= 300_000.0 { 300u64 } else { ((hint_wall_ms * 3.0) / 1000.0).to_u64() + 5u64 }
+    } else { 10u64 }
+    let sec = if est_sec < 10u64 { 10u64 } else if est_sec > 300u64 { 300u64 } else { est_sec }
+    let argv: Vec<str> = [bin.clone()]
+    for a in req.args { argv.push(a.clone()) }
+    let envp = psamp_target_env_from(provide { std.sys.ProcSys } { std.sys.inherited_env() }, req.threads)
+    if !prof_sample_argv_env_clean(argv, envp) {
+        return Result.Err(ProfileFailure { verdict: "sample_failed", reason: "invalid NUL byte in target arguments or environment" })
+    }
+    let act = std.sys.SpawnActions { words: [0u64; 12] }
+    let sattrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let pid = std.sys.SpawnPid { value: 0i32 }
+    let t0 = std.perf.now_ns()
+    let spawn_rc: i32 = provide { std.sys.ProcSys } {
+        let r0 = std.sys.ProcSys.actions_init(mut act)
+        if r0 != 0i32 { r0 } else {
+            let ro0 = std.sys.ProcSys.actions_open(mut act, 0i32, "/dev/null", std.os.O_RDONLY, 0u16)
+            let ro1 = if ro0 == 0i32 { std.sys.ProcSys.actions_open(mut act, 1i32, "/dev/null", std.os.O_WRONLY, 0u16) } else { ro0 }
+            let ro2 = if ro1 == 0i32 { std.sys.ProcSys.actions_open(mut act, 2i32, "/dev/null", std.os.O_WRONLY, 0u16) } else { ro1 }
+            let r = if ro2 != 0i32 {
+                ro2
+            } else {
+                let ra0 = std.sys.ProcSys.attrs_init(mut sattrs)
+                if ra0 != 0i32 {
+                    ra0
+                } else {
+                    let ra1 = std.sys.ProcSys.attrs_flags(mut sattrs, std.sys.SPAWN_SETPGROUP)
+                    let ra2 = if ra1 == 0i32 { std.sys.ProcSys.attrs_pgroup(mut sattrs, 0i32) } else { ra1 }
+                    let sr = if ra2 != 0i32 {
+                        ra2
+                    } else {
+                        try {
+                            std.sys.ProcSys.spawn_attrs(mut pid, bin, Option.Some(act), Option.Some(sattrs), argv, envp)?
+                        } catch {
+                            std.os.Errno { code } => code
+                        }
+                    }
+                    let _ = std.sys.ProcSys.attrs_destroy(mut sattrs)
+                    sr
+                }
+            }
+            let _ = std.sys.ProcSys.actions_destroy(mut act)
+            r
+        }
+    }
+    if spawn_rc != 0i32 || pid.value <= 0i32 {
+        return Result.Err(ProfileFailure { verdict: "sample_failed", reason: "failed to spawn target for sample (errno $spawn_rc)" })
+    }
+    let child_pid = pid.value
+    let reaped = false
+    let child_exited_early = false
+    defer { if !reaped { psamp_kill_and_reap(child_pid, true) } }
+
+    let sargs: Vec<str> = ["$child_pid", "$sec", "1", "-mayDie", "-file", prof_sample_safe_path(out_file)]
+    let sres = psamp_run_cmd(sample_bin, sargs, Option.None, (sec + 30u64) * 1_000_000_000u64, false)
+    let out = match sres {
+        Result.Err(err) => {
+            psamp_kill_and_reap(child_pid, true)
+            reaped = true
+            return Result.Err(ProfileFailure { verdict: "sample_failed", reason: prof_sample_fmt_io_error("sample", err) })
+        }
+        Result.Ok(v) => {
+            if v.status is std.sys.Exit.Code { code: 0u8 } {
+                let _ = psamp_wait_pid_bounded(child_pid, 2000u64, true)
+            } else if psamp_try_reap_nonblock(child_pid) {
+                child_exited_early = true
+            } else {
+                psamp_kill_and_reap(child_pid, true)
+            }
+            reaped = true
+            v
+        }
+    }
+    let t1 = std.perf.now_ns()
+    let run_ms = if t1 >= t0 { (t1 - t0).to_f64() / 1_000_000.0 } else { 0.0 }
+    let eff_ms = if std.f64.is_finite(hint_wall_ms) && hint_wall_ms > 0.0 && hint_wall_ms < run_ms { hint_wall_ms } else { run_ms }
+
+    let (has_file, non_regular): (bool, bool) = match (try std.sys.Fs.stat(out_file)).ok() {
+        .Some(st) => if st.kind is std.sys.FileKind.File { (st.len > 0u64, false) } else { (false, true) }
+        .None => (false, false)
+    }
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        if out.status is std.sys.Exit.Signal {
+            return Result.Err(ProfileFailure { verdict: "sample_failed", reason: prof_asm_fmt_exit_error("sample", out.status, out.stderr) })
+        }
+        if !has_file && !non_regular {
+            if prof_sample_apple_died_fast(out.stderr, eff_ms, child_exited_early) {
+                if prof_sample_zero_hint("sample", eff_ms) is .Some(h) { notes.push(h) }
+                return Result.Ok(ProfSampleParsed { stacks: [], freq_hz: 1000u64 })
+            }
+            return Result.Err(ProfileFailure { verdict: "sample_failed", reason: prof_asm_fmt_exit_error("sample", out.status, out.stderr) })
+        }
+        let warn_msg = prof_asm_fmt_exit_error("sample", out.status, out.stderr)
+        notes.push("sample warning: $warn_msg")
+    }
+    let text = match psamp_read_output_lossy("sample", out_file, std.sys.MAX_CAPTURE_BYTES) {
+        Result.Ok(value) => value
+        Result.Err(reason) => return Result.Err(ProfileFailure { verdict: "sample_failed", reason })
+    }
+    let parsed = prof_sample_parse_apple(text)
+    if parsed.total_samples == 0u64 {
+        if prof_sample_zero_hint("sample", eff_ms) is .Some(h) { notes.push(h) }
+    }
+    Result.Ok(parsed)
+}
+
+fn psamp_run_macos_xctrace(
+    bin: str,
+    req: ProfileRequest,
+    work_dir: str,
+) -> Result<ProfSampleParsed, ProfileFailure> needs { std.os.Libc, std.sys.Process } {
+    if !(std.os.target() is .MacOs) {
+        return Result.Err(ProfileFailure { verdict: "profiler_unavailable", reason: "xctrace is only supported on macOS" })
+    }
+    let .Some(xctrace) = blood.drive_core.find_host_tool("xctrace", blood.drive_core.ToolKind.Plain) else {
+        let hint = blood.drive_core.host_tool_install_hint_for(1u8, "xctrace")
+        return Result.Err(ProfileFailure { verdict: "profiler_unavailable", reason: "xctrace not found: $hint" })
+    }
+    let trace_dir = "$work_dir/profile.trace"
+    let rec_args: Vec<str> = ["record", "--template", "Time Profiler", "--output", prof_sample_safe_path(trace_dir), "--launch", "--", prof_sample_safe_path(bin)]
+    for a in req.args { rec_args.push(a.clone()) }
+    match psamp_run_cmd(xctrace, rec_args, psamp_target_env_override(req.threads), 600_000_000_000, true) {
+        Result.Err(err) => {
+            return Result.Err(ProfileFailure { verdict: "sample_failed", reason: prof_sample_fmt_io_error("xctrace", err) })
+        }
+        Result.Ok(out) => {
+            if !psamp_xctrace_record_allowed(xctrace, trace_dir, out.status, req.allow_exit) {
+                return Result.Err(ProfileFailure { verdict: "sample_failed", reason: prof_asm_fmt_exit_error("xctrace record", out.status, out.stderr) })
+            }
+        }
+    }
+    let exp_args: Vec<str> = ["export", "--input", prof_sample_safe_path(trace_dir), "--xpath", "/trace-toc/run[@number=\"1\"]/data/table[@schema=\"time-profile\"]"]
+    match psamp_run_cmd(xctrace, exp_args, Option.None, 120_000_000_000u64, false) {
+        Result.Err(err) => {
+            Result.Err(ProfileFailure { verdict: "sample_failed", reason: prof_sample_fmt_io_error("xctrace export", err) })
+        }
+        Result.Ok(out) => {
+            if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+                Result.Err(ProfileFailure { verdict: "sample_failed", reason: prof_asm_fmt_exit_error("xctrace export", out.status, out.stderr) })
+            } else {
+                Result.Ok(prof_sample_parse_xctrace_xml(out.stdout))
+            }
+        }
+    }
+}
+
+// Disable `perf script`'s default inline expansion so `llvm-symbolizer`/`addr2line` is the sole expander.
+fn psamp_perf_script_args(data_path: str) -> Vec<str> {
+    ["script", "-i", prof_sample_safe_path(data_path), "--show-mmap-events", "--no-inline", "-F", "ip,sym,dso,srcline"]
+}
+
+// perf forwards the child's exit status and shares its stderr. A completed
+// recording can contain arbitrary target diagnostics, including "cannot open".
+fn psamp_perf_record_failure(status: std.sys.Exit, stderr: str, has_data: bool, allow_exit: Vec<u8>) -> Option<(bool, str)> {
+    let success = status is std.sys.Exit.Code { code: 0 }
+    if !has_data && success { return .Some((true, "perf record produced no data file")) }
+    if !has_data || (!success && !stderr.contains("[ perf record: Captured and wrote ")) {
+        return .Some((true, prof_asm_fmt_exit_error("perf record", status, stderr)))
+    }
+    if !prof_status_allowed(status, allow_exit) {
+        return .Some((false, prof_asm_fmt_exit_error("profile target", status, stderr)))
+    }
+    .None
+}
+
+fn psamp_run_linux_perf_once(
+    perf: str,
+    bin: str,
+    req: ProfileRequest,
+    data_path: str,
+    cg_mode: str,
+) -> Result<ProfSampleParsed, (bool, str)> needs { std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .Linux) {
+        return Result.Err((true, "perf is only supported on Linux"))
+    }
+    let rec_args: Vec<str> = ["record", "-F", "999", "-e", "cycles:u", "-g", "--call-graph", cg_mode.clone(), "-o", prof_sample_safe_path(data_path), "--", prof_sample_safe_path(bin)]
+    for a in req.args { rec_args.push(a.clone()) }
+    match psamp_run_cmd(perf, rec_args, psamp_target_env_override(req.threads), 600_000_000_000, true) {
+        Result.Err(err) => {
+            let unavail = !prof_asm_is_efbig(err)
+            return Result.Err((unavail, prof_sample_fmt_io_error("perf record", err)))
+        }
+        Result.Ok(out) => {
+            let has_data = (psamp_lstat_regular_size(data_path) ?? 0u64) > 0u64
+            if psamp_perf_record_failure(out.status, out.stderr, has_data, req.allow_exit) is .Some(failure) {
+                return .Err(failure)
+            }
+        }
+    }
+    let sc_args = psamp_perf_script_args(data_path)
+    match psamp_run_cmd(perf, sc_args, Option.None, 120_000_000_000u64, false) {
+        Result.Err(err) => {
+            Result.Err((false, prof_sample_fmt_io_error("perf script", err)))
+        }
+        Result.Ok(out) => {
+            if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+                Result.Err((false, prof_asm_fmt_exit_error("perf script", out.status, out.stderr)))
+            } else {
+                Result.Ok(prof_sample_parse_perf_script(out.stdout))
+            }
+        }
+    }
+}
+
+fn psamp_is_perf_kernel_mismatch(perf_path: str, unavail: bool, err_msg: str) -> bool {
+    if !unavail || perf_path.starts_with("/usr/lib/linux-tools-") { return false }
+    std.text.ascii_lower_str(err_msg).contains("perf not found for kernel")
+}
+
+fn psamp_find_linux_tools_perf(tools_root: str) -> Option<str> needs { std.os.Libc } {
+    let probe = blood.drive_core.HostToolProbe {
+        os: 0u8,
+        path_env: "",
+        linux_tools_root: tools_root.clone(),
+    }
+    blood.drive_core.find_host_tool_with("perf", blood.drive_core.ToolKind.LinuxPerf, probe)
+}
+
+fn psamp_run_linux_perf(
+    perf: str,
+    bin: str,
+    req: ProfileRequest,
+    work_dir: str,
+    stem: str,
+) -> Result<ProfSampleParsed, (bool, str)> needs { std.sys.Fs, std.sys.Process } {
+    let fp_data = "$work_dir/$stem.data"
+    match psamp_run_linux_perf_once(perf, bin, req, fp_data, "fp") {
+        Result.Ok(p_fp) => {
+            if p_fp.total_samples > 0u64 && p_fp.multi_frame_samples == 0u64 {
+                let dw_data = "$work_dir/$stem-dwarf.data"
+                if psamp_run_linux_perf_once(perf, bin, req, dw_data, "dwarf,8192") is Result.Ok(p_dw) {
+                    if p_dw.multi_frame_samples > 0u64 || p_dw.total_samples > 0u64 {
+                        return Result.Ok(p_dw)
+                    }
+                }
+            }
+            Result.Ok(p_fp)
+        }
+        Result.Err(error) => Result.Err(error)
+    }
+}
+
+fn psamp_run_linux_perf_with_fallback(
+    perf: str,
+    tools_root: str,
+    bin: str,
+    req: ProfileRequest,
+    work_dir: str,
+) -> Result<ProfSampleParsed, (bool, str)> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    match psamp_run_linux_perf(perf, bin, req, work_dir, "perf") {
+        Result.Ok(p) => Result.Ok(p)
+        Result.Err((unavail, msg)) => {
+            if psamp_is_perf_kernel_mismatch(perf, unavail, msg) {
+                if psamp_find_linux_tools_perf(tools_root) is .Some(alt_perf) && alt_perf != perf {
+                    return psamp_run_linux_perf(alt_perf, bin, req, work_dir, "perf-fallback")
+                }
+            }
+            Result.Err((unavail, msg))
+        }
+    }
+}
+
+/// Shared wording for how to obtain `libprof.so` when it is missing on Linux.
+priv fn psamp_libprof_build_hint() -> str {
+    let hint = "build libprof.so (not bundled in releases) from a Blood source checkout with"
+    hint.push(" `sh tools/prof/build.sh` (set PROF_DIR=<checkout>/target/prof;")
+    hint.push(" searched in PROF_DIR, next to blood, and target/prof/libprof.so)")
+    hint
+}
+
+/// Build the ordered candidate list for Linux `libprof.so` discovery:
+/// 1. `$PROF_DIR/libprof.so` (explicit user override)
+/// 2. `<exe_dir>/libprof.so` (sibling of the `blood` binary)
+/// 3. `<workspace_root>/target/prof/libprof.so` (default output of `sh tools/prof/build.sh` in a
+///    Blood source checkout; not bundled in releases)
+/// All entries are checked for `LD_PRELOAD`-safe characters (no whitespace, control chars, or `:`).
+fn psamp_libprof_candidates(prof_dir: str, exe_path: Option<str>, workspace_root: str) -> Vec<str> {
+    let cands: Vec<str> = []
+    if prof_sample_preload_path_valid(prof_dir) {
+        cands.push(blood.drive_core.path_join_sep(prof_dir, "libprof.so"))
+    }
+    if exe_path is .Some(exe) {
+        let edir = blood.drive_core.path_parent_dir(exe)
+        if prof_sample_preload_path_valid(edir) {
+            cands.push(blood.drive_core.path_join_sep(edir, "libprof.so"))
+        }
+    }
+    if prof_sample_preload_path_valid(workspace_root) {
+        let tprof = blood.drive_core.path_join_sep(blood.drive_core.path_join_sep(workspace_root, "target"), "prof")
+        cands.push(blood.drive_core.path_join_sep(tprof, "libprof.so"))
+    }
+    cands
+}
+
+priv fn psamp_is_regular_nofollow(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_link(path)).ok() is Option.Some { return false }
+    psamp_lstat_regular_size(path) is Option.Some
+}
+
+fn psamp_find_libprof(workspace_root: str) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return .None }
+    let pdir = blood.drive_core.env_text("PROF_DIR")
+    let exe = (try std.os.self_path()).ok()
+    for c in psamp_libprof_candidates(pdir, exe, workspace_root) {
+        if prof_sample_preload_path_valid(c) && psamp_is_regular_nofollow(c) {
+            return .Some(c.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn psamp_libprof_exit_failure(status: std.sys.Exit, stderr: str, allow_exit: Vec<u8>) -> Option<ProfileFailure> {
+    if prof_status_allowed(status, allow_exit) { return .None }
+    .Some(ProfileFailure { verdict: "sample_failed", reason: prof_asm_fmt_exit_error("profile target", status, stderr) })
+}
+
+fn psamp_run_linux_libprof(
+    libprof: str,
+    bin: str,
+    req: ProfileRequest,
+    work_dir: str,
+) -> Result<ProfSampleParsed, ProfileFailure> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .Linux) {
+        return Result.Err(ProfileFailure { verdict: "profiler_unavailable", reason: "libprof.so is only supported on Linux" })
+    }
+    if !prof_sample_preload_path_valid(libprof) || psamp_lstat_regular_size(libprof) is .None {
+        return Result.Err(ProfileFailure { verdict: "sample_failed", reason: "libprof.so path is invalid or not a regular file" })
+    }
+    let out_file = "$work_dir/libprof.txt"
+    let base_env = psamp_target_env_from(provide { std.sys.ProcSys } { std.sys.inherited_env() }, req.threads)
+    let prev_preload = ""
+    let envp: Vec<str> = []
+    for kv in base_env {
+        if kv.starts_with("LD_PRELOAD=") { prev_preload = kv[11u64..kv.len()].clone(); continue }
+        if kv.starts_with("PROF_OUT=") || kv.starts_with("PROF_BIN=") || kv.starts_with("PROF_TOP=") || kv.starts_with("PROF_OBJ=") { continue }
+        envp.push(kv.clone())
+    }
+    let preload = if prev_preload != "" { "$libprof:$prev_preload" } else { libprof.clone() }
+    envp.push("LD_PRELOAD=$preload")
+    envp.push("PROF_OUT=$out_file")
+    envp.push("PROF_BIN=$bin")
+    envp.push("PROF_TOP=200")
+    match psamp_run_cmd(bin, req.args, Option.Some(envp), 600_000_000_000u64, true) {
+        Result.Err(err) => {
+            return Result.Err(ProfileFailure { verdict: "sample_failed", reason: prof_sample_fmt_io_error("libprof.so", err) })
+        }
+        Result.Ok(out) => {
+            if psamp_libprof_exit_failure(out.status, out.stderr, req.allow_exit) is .Some(failure) {
+                return Result.Err(failure)
+            }
+        }
+    }
+    let text = match psamp_read_output_lossy("libprof.so", out_file, std.sys.MAX_CAPTURE_BYTES) {
+        Result.Ok(value) => value
+        Result.Err(reason) => return Result.Err(ProfileFailure { verdict: "sample_failed", reason })
+    }
+    Result.Ok(prof_sample_parse_libprof(text))
+}
+
+/// Whether Linux `perf` unavailability may fall back to self-time-only `libprof.so` `SIGPROF`.
+/// Disabled when `--callers` is requested because callers require call stacks (falling back would
+/// report empty caller histograms and suppress the `perf --all-user` retry in `exec_profile_v2`).
+priv fn psamp_allow_sigprof_fallback(sampler_mode: str, want_callers: bool) -> bool {
+    sampler_mode == "auto" && !want_callers
+}
+
+/// Runs the requested (or host-default) sampling backend, optional `dsymutil` + external
+/// symbolizer, and optional `--folded PATH` export. `auto` is `/usr/bin/sample` on macOS and
+/// `perf` on Linux. Where `perf` can't run and `--callers` isn't set, `auto` uses `libprof.so` if
+/// it's installed, which only counts each function's own time: no callers and no line numbers.
+pub fn prof_collect_samples(
+    req: ProfileRequest,
+    bin: str,
+    workspace_root: str,
+    cc_path: str,
+    labels: Map<str, (str, str)>,
+    hint_wall_ms: f64,
+    sym_mode: ProfSymPathMode,
+) -> ProfSampleOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let notes: Vec<str> = []
+    let host_os = std.os.target_os()
+    let (sample_lines, sample_callers, sample_sampler, sample_folded): (bool, Option<str>, Option<str>, Option<str>) = match req.mode {
+        ProfileMode.Sample { lines, callers, sampler, folded } => (lines, callers.clone(), sampler.clone(), folded.clone())
+        _ => (false, Option<str>.None, Option<str>.None, Option<str>.None)
+    }
+    let want_callers = sample_callers is Option.Some
+    let mode = sample_sampler ?? "auto"
+    if host_os != 0u8 && host_os != 1u8 {
+        return ProfSampleOutcome {
+            failure: Option.Some(ProfileFailure { verdict: "profiler_unavailable", reason: "CPU sampling is only supported on macOS and Linux (use --samply or --static on this host)" }),
+            notes,
+        }
+    }
+    let work_dir = match (try blood.drive_core.scratch_work_dir("blood-sample")).ok() {
+        .Some(d) => d
+        .None => return ProfSampleOutcome {
+            failure: Option.Some(ProfileFailure { verdict: "sample_failed", reason: "cannot create temporary directory for sampling" }),
+            notes,
+        }
+    }
+    defer { let _ = try { std.os.remove_all(work_dir)?; true } catch { std.os.Errno { .. } => false } }
+
+    let want_lines = sample_lines || want_callers
+    let dsym_path: Option<str> = Option.None
+    if host_os == 1u8 && want_lines {
+        if req.bin is Option.Some {
+            // Never run dsymutil against a user's prebuilt --bin (it would overwrite <bin>.dSYM
+            // or write into a shared bin directory); reuse an existing adjacent .dSYM if present.
+            let adj = "$bin.dSYM"
+            if (try { std.sys.Fs.stat(adj)? }) is .Ok {
+                dsym_path = Option.Some(adj)
+            }
+        } else {
+            let (dp, dw) = prof_sample_run_dsymutil(bin)
+            dsym_path = dp
+            if dw is .Some(w) { notes.push(w) }
+        }
+    }
+
+    let parsed = ProfSampleParsed { stacks: [] }
+    let backend = ""
+    let event = ""
+
+    if host_os == 1u8 {
+        if mode == "xctrace" {
+            match psamp_run_macos_xctrace(bin, req, work_dir) {
+                Result.Ok(p) => { parsed = p; backend = "xctrace"; event = "time-profile" }
+                Result.Err(f) => return ProfSampleOutcome { failure: Option.Some(f), notes }
+            }
+        } else {
+            match psamp_run_macos_sample(bin, req, work_dir, hint_wall_ms, mut notes) {
+                Result.Ok(p) => { parsed = p; backend = "sample"; event = "sample" }
+                Result.Err(f) => return ProfSampleOutcome { failure: Option.Some(f), notes }
+            }
+        }
+    } else {
+        let perf_inst = blood.drive_core.host_tool_install_hint_for(0u8, "perf")
+        let lp_hint = psamp_libprof_build_hint()
+        let perf_perm_hint = if want_callers {
+            "try `sudo sysctl kernel.perf_event_paranoid=-1` or $perf_inst (--callers requires call stacks; SIGPROF fallback is disabled)"
+        } else {
+            let msg = "try `sudo sysctl kernel.perf_event_paranoid=-1`, $perf_inst,"
+            msg.push(" or $lp_hint for SIGPROF fallback")
+            msg
+        }
+        let perf_missing_hint = if want_callers {
+            "$perf_inst (--callers requires call stacks; SIGPROF fallback is disabled)"
+        } else {
+            "$perf_inst, or $lp_hint for SIGPROF fallback"
+        }
+        if mode == "sigprof" {
+            let .Some(lp) = psamp_find_libprof(workspace_root) else {
+                return ProfSampleOutcome {
+                    failure: Option.Some(ProfileFailure {
+                        verdict: "profiler_unavailable",
+                        reason: "libprof.so not found; $lp_hint",
+                    }),
+                    notes,
+                }
+            }
+            match psamp_run_linux_libprof(lp, bin, req, work_dir) {
+                Result.Ok(p) => {
+                    parsed = p; backend = "libprof.so"; event = "sigprof"
+                    notes.push("SIGPROF, self-time only, no call stacks (ITIMER_PROF effective rate is clamped by kernel CONFIG_HZ)")
+                    if sample_lines { notes.push("--lines is unsupported under libprof.so (SIGPROF emits symbol names without raw PCs; use perf, sample, or xctrace)") }
+                }
+                Result.Err(f) => return ProfSampleOutcome { failure: Option.Some(f), notes }
+            }
+        } else {
+            let perf_opt = blood.drive_core.find_host_tool("perf", blood.drive_core.ToolKind.LinuxPerf)
+            let perf_err_msg = ""
+            let perf_unavail = false
+            let perf_ok = false
+            if perf_opt is .Some(perf) {
+                match psamp_run_linux_perf_with_fallback(perf, "/usr/lib", bin, req, work_dir) {
+                    Result.Ok(p) => {
+                        parsed = p
+                        backend = "perf"; event = "cycles:u"; perf_ok = true
+                    }
+                    Result.Err((unavail, msg)) => {
+                        perf_unavail = unavail
+                        perf_err_msg = msg
+                    }
+                }
+            } else {
+                perf_unavail = true
+                perf_err_msg = "perf not found"
+            }
+            if !perf_ok {
+                let perf_hint = if perf_err_msg == "perf not found" { perf_missing_hint } else { perf_perm_hint }
+                if perf_unavail && psamp_allow_sigprof_fallback(mode, want_callers) {
+                    if psamp_find_libprof(workspace_root) is .Some(lp) {
+                        notes.push("perf unavailable ($perf_err_msg); falling back to $lp")
+                        match psamp_run_linux_libprof(lp, bin, req, work_dir) {
+                            Result.Ok(p) => {
+                                parsed = p; backend = "libprof.so"; event = "sigprof"
+                                notes.push("SIGPROF, self-time only, no call stacks (ITIMER_PROF effective rate is clamped by kernel CONFIG_HZ)")
+                                if sample_lines { notes.push("--lines is unsupported under libprof.so (SIGPROF emits symbol names without raw PCs; use perf, sample, or xctrace)") }
+                            }
+                            Result.Err(f) => return ProfSampleOutcome { failure: Option.Some(f), notes }
+                        }
+                    } else {
+                        return ProfSampleOutcome {
+                            failure: Option.Some(ProfileFailure { verdict: "profiler_unavailable", reason: "$perf_err_msg; $perf_hint" }),
+                            notes,
+                        }
+                    }
+                } else {
+                    let verdict = if perf_unavail { "profiler_unavailable" } else { "sample_failed" }
+                    let reason = if perf_unavail { "$perf_err_msg; $perf_hint" } else { perf_err_msg }
+                    return ProfSampleOutcome {
+                        failure: Option.Some(ProfileFailure { verdict, reason }),
+                        notes,
+                    }
+                }
+            }
+        }
+    }
+
+    let bin_base = prof_asm_basename(bin)
+    let mapped_base = parsed.binary_loads.get_cloned(bin_base) ?? parsed.load_addr
+    let (mmap_pgoff, mmap_len) = parsed.binary_mmap_ranges.get_cloned(bin_base) ?? (0u64, 0u64)
+    let load_addr = if host_os == 0u8 {
+        psamp_file_elf_pie_load_addr(bin, mapped_base, mmap_pgoff, mmap_len)
+    } else {
+        mapped_base
+    }
+    let sym_name = "none"
+    let sym_map = Map.new<u64, Vec<ProfSymLoc>>()
+    let need_addrs = psamp_collect_target_addrs(parsed, bin_base, backend, want_lines)
+    if need_addrs.len() > 0u64 {
+        let (sn, sm, sw) = prof_symbolize_addrs(bin, dsym_path, psamp_host_atos_arch(), load_addr, need_addrs, cc_path)
+        sym_name = sn
+        sym_map = sm
+        if sw is .Some(w) { notes.push("symbolizer warning: $w") }
+    }
+    prof_normalize_sample_sources(mut parsed, mut sym_map, sym_mode)
+
+    let eff_filter = match sample_callers { .Some(cs) => cs.clone(), .None => req.filter.clone() }
+    let (sp, folded_text, excluded) = aggregate_samples(parsed, event, backend, sym_name, sym_map, labels, bin_base, eff_filter, want_lines, req.limit, sample_folded)
+    if idle_pool_rescue_note(excluded) is .Some(note) {
+        notes.push(note)
+    }
+    sp.callers_filter = move sample_callers
+    if sample_folded is .Some(fp) {
+        if psamp_write_folded(fp, folded_text) is .Some(werr) {
+            return ProfSampleOutcome {
+                samples: Option.Some(sp),
+                failure: Option.Some(ProfileFailure { verdict: "save_failed", reason: werr }),
+                notes,
+            }
+        }
+        notes.push("folded stacks written to $fp")
+    }
+    ProfSampleOutcome { samples: Option.Some(sp), failure: Option.None, notes }
+}
+
+// ---- --samply runner ----------------------------------------------------------------------------
+
+/// Runs `samply record` against `bin` (with `dsymutil` on macOS and `--save-only` when non-TTY or
+/// `--save` is supplied) and renders the resulting `ProfileReport`.
+pub fn prof_run_samply(
+    req: ProfileRequest,
+    samply_bin: str,
+    bin: str,
+    target: ProfReportTarget,
+    scanned: u64,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let notes: Vec<str> = []
+    if std.os.target() is .MacOs && req.bin is Option.None {
+        let (_, dw) = prof_sample_run_dsymutil(bin)
+        if dw is .Some(w) { notes.push(w) }
+    }
+    let is_json = fmt is blood.diag.RenderFormat.Json
+    let is_tty = !is_json && provide { std.sys.SystemStdio } { std.sys.Stdio.is_tty(1i32) }
+    let cwd = (try { provide { std.sys.FsSys } { std.sys.cwd()? } }).ok() ?? ""
+    let resolved_save = prof_samply_resolve_save(is_tty, req.save, cwd)
+    let (args, eff_save) = prof_samply_args(bin, req.args, is_tty, resolved_save)
+    if eff_save is .Some(sp) {
+        if psamp_check_regular_or_missing(sp, "samply profile") is .Some(why) {
+            return prof_k2_error("save_failed", why, fmt)
+        }
+        let mk_err: Option<i32> = try { std.fs_ops.ensure_parent(sp)?; Option.None } catch { std.os.Errno { code } => Option.Some(code) }
+        if mk_err is .Some(ec) {
+            return prof_k2_error("save_failed", "cannot create parent directory for '$sp' (errno $ec)", fmt)
+        }
+    }
+    let failure: Option<ProfileFailure> = Option.None
+    let ran_interactive = false
+    if std.os.target() is .Linux | .MacOs {
+        if eff_save is .None {
+            ran_interactive = true
+            let argv: Vec<str> = [samply_bin.clone()]
+            for a in args { argv.push(a.clone()) }
+            let envp = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+            if !prof_sample_argv_env_clean(argv, envp) {
+                failure = Option.Some(ProfileFailure { verdict: "samply_failed", reason: "invalid NUL byte in command or environment" })
+            } else {
+                let pid = std.sys.SpawnPid { value: 0i32 }
+                let rc: i32 = provide { std.sys.ProcSys } {
+                    try {
+                        std.sys.ProcSys.spawn_attrs(mut pid, samply_bin, Option.None, Option.None, argv, envp)?
+                    } catch {
+                        std.os.Errno { code } => code
+                    }
+                }
+                if rc != 0i32 || pid.value <= 0i32 {
+                    failure = Option.Some(ProfileFailure { verdict: "samply_failed", reason: "failed to spawn samply (errno $rc)" })
+                } else {
+                    let child_pid = pid.value
+                    let reaped = false
+                    defer { if !reaped { psamp_kill_and_reap(child_pid, false) } }
+                    let st = psamp_wait_pid_blocking(child_pid)
+                    reaped = true
+                    if !(st is std.sys.Exit.Code { code: 0u8 }) {
+                        failure = Option.Some(ProfileFailure { verdict: "samply_failed", reason: prof_asm_fmt_exit_error("samply", st, "") })
+                    }
+                }
+            }
+        }
+    }
+    if !ran_interactive {
+        match psamp_run_cmd(samply_bin, args, Option.None, 300_000_000_000u64, true) {
+            Result.Err(err) => {
+                failure = Option.Some(ProfileFailure { verdict: "samply_failed", reason: prof_sample_fmt_io_error("samply", err) })
+            }
+            Result.Ok(out) => {
+                if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+                    failure = Option.Some(ProfileFailure { verdict: "samply_failed", reason: prof_asm_fmt_exit_error("samply", out.status, out.stderr) })
+                }
+            }
+        }
+    }
+    let exit_code = if failure is Option.Some { 1u8 } else { 0u8 }
+    if exit_code == 0u8 {
+        if eff_save is .Some(sp) {
+            if is_json && req.save is .None {
+                notes.push("--json active; passed --save-only and wrote $sp")
+            } else if !is_tty && req.save is .None {
+                notes.push("stdout is not a TTY; passed --save-only and wrote $sp")
+            } else {
+                notes.push("saved samply profile to $sp")
+            }
+            if req.bin is Option.None {
+                notes.push("temporary binary is removed after exit; run interactively on a TTY (or build and run samply with --presymbolicate if supported) to retain offline symbols")
+            }
+        }
+    }
+    let note_opt: Option<str> = if notes.len() > 0u64 { Option.Some(std.text.join(notes, "\n")) } else { Option.None }
+    let pt = ProfileTarget {
+        entry: req.entry.clone(), def_hash: target.def_hash.clone(), head: target.head.clone(), cpu: target.cpu.clone(), triple: target.triple.clone(),
+        emit_hash: target.emit_hash.clone(), cc_digest: target.cc_ver.clone(), std_store: if req.bin is Option.Some { "none" } else { "default" }, std_store_ok: true,
+        build_mode: "samply", objects_scanned: scanned, objdump: Option.None, checksum: Option.None,
+    }
+    let rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: exit_code == 0u8, failure, exit_code,
+        target: pt, summary: Option.None, hot: [], findings: [],
+        saved: if exit_code == 0u8 { eff_save.clone() } else { Option.None },
+        compare: Option.None, samples: Option.None, duel: Option.None, mca: Option.None,
+        alloc: Option.None, threads: Option.None, note: note_opt,
+        samply_path: if exit_code == 0u8 { eff_save } else { Option.None },
+    }
+    render_profile(rep, fmt)
+}

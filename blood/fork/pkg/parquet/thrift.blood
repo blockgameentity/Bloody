@@ -1,0 +1,409 @@
+/// Shared error types, exact 128-bit signed integer accumulator, and
+/// Apache Thrift TCompactProtocol decoder for Parquet metadata and page headers.
+namespace parquet
+
+/// Maximum Thrift struct/container nesting depth allowed during decode/skip.
+pub const MAX_THRIFT_DEPTH: u64 = 32
+
+/// Maximum footer length accepted (128 MiB).
+pub const MAX_FOOTER_BYTES: u64 = 134217728
+
+/// Maximum uncompressed or compressed page size accepted (64 MiB).
+pub const MAX_PAGE_BYTES: u64 = 67108864
+
+/// Maximum number of rows allowed in a single row group (64M; caps selection bitset at 8 MiB).
+pub const MAX_RG_ROWS: u64 = 67108864
+
+/// Maximum number of values allowed in a single data or dictionary page (16M).
+pub const MAX_PAGE_VALUES: u64 = 16777216
+
+/// Maximum number of elements allowed in a single Thrift list or map.
+pub const MAX_LIST_LEN: u64 = 16777216
+
+// TCompactProtocol wire type tags.
+priv const CT_STOP: u8 = 0
+priv const CT_BOOL_TRUE: u8 = 1
+priv const CT_BOOL_FALSE: u8 = 2
+priv const CT_BYTE: u8 = 3
+priv const CT_I16: u8 = 4
+priv const CT_I32: u8 = 5
+priv const CT_I64: u8 = 6
+priv const CT_DOUBLE: u8 = 7
+priv const CT_BINARY: u8 = 8
+priv const CT_LIST: u8 = 9
+priv const CT_SET: u8 = 10
+priv const CT_MAP: u8 = 11
+priv const CT_STRUCT: u8 = 12
+priv const CT_UUID: u8 = 13
+
+/// Typed errors returned by `parquet` on malformed files or unsupported features.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidMagic,
+    Truncated,
+    InvalidFooterLength,
+    InvalidThrift,
+    DepthLimit,
+    Overflow,
+    UnsupportedCodec { code: i32 },
+    UnsupportedEncoding { code: i32 },
+    UnsupportedType { code: i32 },
+    UnsupportedSchema { msg: str },
+    InvalidSnappy,
+    InvalidZstd,
+    InvalidGzip,
+    InvalidBitWidth { width: u64 },
+    InvalidRle,
+    InvalidDictionary,
+    InvalidPage,
+    InvalidDelta,
+    ColumnNotFound { name: str },
+    InvalidQuery { msg: str },
+    SizeLimit,
+}
+
+/// Exact two's-complement signed 128-bit integer accumulator (`hi * 2^64 + lo`).
+@derive(Copy, Eq, Show)
+pub struct I128 {
+    pub hi: i64,
+    pub lo: u64,
+}
+
+pub fn I128.zero() -> I128 {
+    I128 { hi: 0, lo: 0 }
+}
+
+@inline(always)
+pub fn I128.add_i64(mut a: I128, x: i64) {
+    a.add_assign(I128 { hi: if x < 0 { -1 } else { 0 }, lo: x.to_u64() })
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn I128.add_assign(mut a: I128, other: I128) {
+    let new_lo: u64 = a.lo + other.lo
+    let carry: i64 = if new_lo < a.lo { 1 } else { 0 }
+    a.lo = new_lo
+    a.hi = a.hi + other.hi + carry
+}
+
+/// Divide unsigned 128-bit `(hi, lo)` by `10`, returning `(new_hi, new_lo, rem)`.
+@overflow(wrap)
+priv fn u128_div10(hi: u64, lo: u64) -> (u64, u64, u64) {
+    let q_hi: u64 = hi / 10
+    let r_hi: u64 = hi % 10
+    // Combine remainder (0..9) with high and low 32-bit halves of `lo`.
+    let mid: u64 = (r_hi << 32) | (lo >> 32)
+    let q_mid: u64 = mid / 10
+    let r_mid: u64 = mid % 10
+    let bot: u64 = (r_mid << 32) | (lo & 0xffffffff)
+    let q_bot: u64 = bot / 10
+    let rem: u64 = bot % 10
+    (q_hi, (q_mid << 32) | q_bot, rem)
+}
+
+/// Append the canonical base-10 decimal representation of `a` to `out`.
+@overflow(wrap)
+pub fn I128.push_decimal(a: I128, mut out: std.bytes.Bytes) {
+    if a.hi == 0 && a.lo == 0 {
+        out.push_byte('0')
+        return
+    }
+    let neg: bool = a.hi < 0
+    let u_hi: u64 = a.hi.to_u64()
+    let u_lo: u64 = a.lo
+    if neg {
+        out.push_byte('-')
+        let inv_lo: u64 = (u_lo ^ std.u64.MAX) + 1
+        let inv_carry: u64 = if inv_lo == 0 { 1 } else { 0 }
+        u_lo = inv_lo
+        u_hi = (u_hi ^ std.u64.MAX) + inv_carry
+    }
+    let digits: [u8; 40] = [0u8; 40]
+    let p: u64 = 40
+    while u_hi != 0 {
+        let (nh, nl, rem) = u128_div10(u_hi, u_lo)
+        p -= 1
+        digits[p] = (48u64 + rem).to_u8()
+        u_hi = nh
+        u_lo = nl
+    }
+    while u_lo != 0 {
+        p -= 1
+        digits[p] = (48u64 + (u_lo % 10)).to_u8()
+        u_lo /= 10
+    }
+    out.push_bytes(digits[p..40])
+}
+
+/// 64-bit population count.
+@inline(always)
+priv fn popcount64(x_in: u64) -> u64 {
+    x_in.popcount()
+}
+
+/// Cursor tracking the current offset within a byte slice for TCompactProtocol decoding.
+@derive(Copy, Eq, Show)
+pub struct ThriftCursor {
+    priv pos: u64,
+    priv end: u64,
+}
+
+pub fn ThriftCursor.new(start: u64, end: u64) -> ThriftCursor {
+    ThriftCursor { pos: start, end: end }
+}
+
+/// Remaining bytes in `c`, clamped to `data.len()` in case `c.end > data.len()`.
+@inline(always)
+priv fn ThriftCursor.remaining_in(c: ThriftCursor, data: [u8]) -> u64 {
+    let end: u64 = std.num.min(c.end, data.len())
+    if c.pos <= end { end - c.pos } else { 0 }
+}
+
+/// Read one byte with upfront bounds checking against `cur.end`.
+@inline(always)
+priv fn thrift_read_u8(data: [u8], mut cur: ThriftCursor) -> u8 fails { Error } {
+    if cur.pos >= cur.end || cur.pos >= data.len() {
+        fail .Truncated
+    }
+    let b: u8 = data[cur.pos]
+    cur.pos += 1
+    b
+}
+
+/// Read an unsigned LEB128 varint (at most 10 bytes, `shift <= 63`).
+@inline
+@overflow(wrap)
+priv fn thrift_read_uvarint(data: [u8], mut cur: ThriftCursor) -> u64 fails { Error } {
+    let end: u64 = std.num.min(cur.end, data.len())
+    match bind.read_uleb128(data[0u64..end], cur.pos) {
+        .Ok { value, next } => {
+            cur.pos = next
+            value
+        },
+        .Truncated => {
+            if cur.pos < end {
+                cur.pos = end
+            }
+            fail .Truncated
+        },
+        .Overflow => {
+            cur.pos += bind.MAX_VARINT_U64_BYTES
+            fail .InvalidThrift
+        },
+    }
+}
+
+/// ZigZag decode an unsigned 64-bit integer to signed `i64`.
+@inline(always)
+priv fn zigzag_to_i64(n: u64) -> i64 {
+    bind.unzigzag(n)
+}
+
+/// Read a TCompactProtocol zigzag-encoded `i16`.
+@inline
+priv fn thrift_read_i16(data: [u8], mut cur: ThriftCursor) -> i16 fails { Error } {
+    let raw: u64 = thrift_read_uvarint(data, mut cur)?
+    if raw > 0xffff {
+        fail .InvalidThrift
+    }
+    zigzag_to_i64(raw).to_i16()
+}
+
+/// Read a TCompactProtocol zigzag-encoded `i32`.
+@inline
+priv fn thrift_read_i32(data: [u8], mut cur: ThriftCursor) -> i32 fails { Error } {
+    let raw: u64 = thrift_read_uvarint(data, mut cur)?
+    if raw > 0xffffffff {
+        fail .InvalidThrift
+    }
+    zigzag_to_i64(raw).to_i32()
+}
+
+/// Read a TCompactProtocol zigzag-encoded `i64`.
+@inline
+priv fn thrift_read_i64(data: [u8], mut cur: ThriftCursor) -> i64 fails { Error } {
+    let raw: u64 = thrift_read_uvarint(data, mut cur)?
+    zigzag_to_i64(raw)
+}
+
+/// Read a TCompactProtocol binary/string field, returning `(start, len)`.
+@inline
+priv fn thrift_read_binary_range(data: [u8], mut cur: ThriftCursor) -> (u64, u64) fails { Error } {
+    let len_u: u64 = thrift_read_uvarint(data, mut cur)?
+    if len_u > MAX_FOOTER_BYTES || len_u > cur.remaining_in(data) {
+        fail .Truncated
+    }
+    let start: u64 = cur.pos
+    cur.pos += len_u
+    (start, len_u)
+}
+
+/// Read a TCompactProtocol UTF-8 string field.
+priv fn thrift_read_str(data: [u8], mut cur: ThriftCursor) -> str fails { Error } {
+    let (start, len_u) = thrift_read_binary_range(data, mut cur)?
+    std.bytes.to_str(data[start..start + len_u]) catch {
+        _ => fail .InvalidThrift,
+    }
+}
+
+/// Read a TCompactProtocol binary field into a `Vec<u8>`.
+priv fn thrift_read_bytes(data: [u8], mut cur: ThriftCursor) -> Vec<u8> fails { Error } {
+    let (start, len_u) = thrift_read_binary_range(data, mut cur)?
+    let out: Vec<u8> = Vec.with_capacity_u8(len_u)
+    out.push_bytes(data[start..start + len_u])
+    out
+}
+
+/// Decoded field header (returns `CT_STOP` at end of struct).
+@derive(Copy, Eq, Show)
+priv struct FieldHeader {
+    priv field_id: i16,
+    priv wire_type: u8,
+}
+
+/// Read the next struct field header relative to `last_id`, updating `last_id`.
+@inline
+priv fn thrift_read_field_header(data: [u8], mut cur: ThriftCursor, mut last_id: i16) -> FieldHeader fails { Error } {
+    let b: u8 = thrift_read_u8(data, mut cur)?
+    if b == CT_STOP {
+        return FieldHeader { field_id: 0, wire_type: CT_STOP }
+    }
+    let wire_type: u8 = b & 0x0f
+    let delta: u8 = (b >> 4) & 0x0f
+    let fid: i16 = if delta != 0 {
+        let next: i32 = last_id.to_i32() + delta.to_i32()
+        if next > 32767 {
+            fail .InvalidThrift
+        }
+        next.to_i16()
+    } else {
+        thrift_read_i16(data, mut cur)?
+    }
+    last_id = fid
+    FieldHeader { field_id: fid, wire_type: wire_type }
+}
+
+/// Read a TCompactProtocol list/set header, returning `(elem_wire_type, count)`.
+priv fn thrift_read_list_header(data: [u8], mut cur: ThriftCursor) -> (u8, u64) fails { Error } {
+    let b: u8 = thrift_read_u8(data, mut cur)?
+    let elem_type: u8 = b & 0x0f
+    let hi: u8 = (b >> 4) & 0x0f
+    let count: u64 = if hi < 15 {
+        hi.to_u64()
+    } else {
+        thrift_read_uvarint(data, mut cur)?
+    }
+    if count > MAX_LIST_LEN {
+        fail .SizeLimit
+    }
+    // Every non-empty list element consumes at least 1 byte on the wire.
+    if count > cur.remaining_in(data) {
+        fail .Truncated
+    }
+    (elem_type, count)
+}
+
+/// Skip a struct field of the given wire type (where bool fields consume 0 payload bytes).
+priv fn thrift_skip_field(data: [u8], mut cur: ThriftCursor, wire_type: u8, depth: u64) fails { Error } {
+    if wire_type == CT_BOOL_TRUE || wire_type == CT_BOOL_FALSE {
+        return
+    }
+    thrift_skip_elem(data, mut cur, wire_type, depth)?
+}
+
+@inline(always)
+priv fn thrift_fixed_stride(et: u8) -> u64 {
+    if et == CT_BOOL_TRUE || et == CT_BOOL_FALSE || et == CT_BYTE { 1 }
+    else if et == CT_DOUBLE { 8 }
+    else if et == CT_UUID { 16 }
+    else { 0 }
+}
+
+/// Skip a single element (inside a list/set/map, where `CT_BOOL_FALSE` is a 1-byte boolean).
+priv fn thrift_skip_elem(data: [u8], mut cur: ThriftCursor, wire_type: u8, depth: u64) fails { Error } {
+    if depth > MAX_THRIFT_DEPTH {
+        fail .DepthLimit
+    }
+    let fixed: u64 = thrift_fixed_stride(wire_type)
+    if fixed > 0 {
+        if cur.remaining_in(data) < fixed {
+            fail .Truncated
+        }
+        cur.pos += fixed
+    } else if wire_type == CT_I16 || wire_type == CT_I32 || wire_type == CT_I64 {
+        let _ = thrift_read_uvarint(data, mut cur)?
+    } else if wire_type == CT_BINARY {
+        let _ = thrift_read_binary_range(data, mut cur)?
+    } else if wire_type == CT_LIST || wire_type == CT_SET {
+        let (et, cnt) = thrift_read_list_header(data, mut cur)?
+        if cnt == 0 {
+            return
+        }
+        if depth >= MAX_THRIFT_DEPTH {
+            fail .DepthLimit
+        }
+        let stride: u64 = thrift_fixed_stride(et)
+        if stride > 0 {
+            if cnt > cur.remaining_in(data) / stride {
+                fail .Truncated
+            }
+            cur.pos += cnt * stride
+        } else if et == CT_I16 || et == CT_I32 || et == CT_I64 {
+            for _ in 0..cnt {
+                let _ = thrift_read_uvarint(data, mut cur)?
+            }
+        } else if et == CT_BINARY {
+            for _ in 0..cnt {
+                let _ = thrift_read_binary_range(data, mut cur)?
+            }
+        } else {
+            for _ in 0..cnt {
+                thrift_skip_elem(data, mut cur, et, depth + 1)?
+            }
+        }
+    } else if wire_type == CT_MAP {
+        let cnt: u64 = thrift_read_uvarint(data, mut cur)?
+        if cnt > MAX_LIST_LEN {
+            fail .SizeLimit
+        }
+        if cnt == 0 {
+            return
+        }
+        let kv: u8 = thrift_read_u8(data, mut cur)?
+        let kt: u8 = (kv >> 4) & 0x0f
+        let vt: u8 = kv & 0x0f
+        let rem: u64 = cur.remaining_in(data)
+        if cnt > rem / 2 {
+            fail .Truncated
+        }
+        let ks: u64 = thrift_fixed_stride(kt)
+        let vs: u64 = thrift_fixed_stride(vt)
+        if ks > 0 && vs > 0 {
+            if depth >= MAX_THRIFT_DEPTH {
+                fail .DepthLimit
+            }
+            let stride: u64 = ks + vs
+            if cnt > rem / stride {
+                fail .Truncated
+            }
+            cur.pos += cnt * stride
+        } else {
+            for _ in 0..cnt {
+                thrift_skip_elem(data, mut cur, kt, depth + 1)?
+                thrift_skip_elem(data, mut cur, vt, depth + 1)?
+            }
+        }
+    } else if wire_type == CT_STRUCT {
+        let last_id: i16 = 0
+        loop {
+            let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+            if fh.wire_type == CT_STOP {
+                return
+            }
+            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+        }
+    } else {
+        fail .InvalidThrift
+    }
+}

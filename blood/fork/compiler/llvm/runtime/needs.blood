@@ -1,0 +1,660 @@
+/// Per-function runtime symbol need scanning, symbol-list helpers, and typed unit runtime
+/// declaration selection (`StateOwner`, `DECL_*`, `C_RT_SIGS`, and `RT_SIGS` stay in `llvm_rt_sigs.blood`).
+namespace compiler;
+
+/// Select ONLY the declarations from `table` that `needed` names (plus any `NamedType` rows
+/// reached transitively via `UnitRtDecl.type_deps`), in `table`'s canonical order. Refuses if a
+/// needed symbol is absent.
+pub fn select_unit_rt_decls(table: Vec<UnitRtDecl>, needed: Vec<str>) -> Vec<UnitRtDecl> fails { BodyGap } {
+    if needed.len() == 0 { return [] }
+    let n = table.len()
+    let want: Map<str, bool> = Map.with_capacity(needed.len())
+    for s in needed { want.insert(s.clone(), false) }
+    let missing = want.len()
+    let work = std.Worklist.with_capacity(n)
+    let type_idx: Map<str, u64> = Map.new()
+    for i in 0..n {
+        let sym = table[i].sym
+        if want.index_of_str_opt(sym) is Option.Some(wi) {
+            let _ = work.push(i)
+            if !want.values_view()[wi] {
+                want.with_value_mut(wi, |mut v| { v = true })
+                missing = missing - 1u64
+            }
+        }
+        if table[i].kind is UnitRtKind.NamedType { type_idx.insert(sym.clone(), i) }
+    }
+    if missing != 0u64 {
+        for s in needed {
+            if want.lookup_str(s) is Option.Some(seen) && !seen {
+                fail BodyGap { reason: "needed runtime symbol missing from rt.ll: $s" }
+            }
+        }
+    }
+    if type_idx.len() > 0 {
+        while work.pop() is Option.Some(idx) {
+            for dep in table[idx].type_deps {
+                if type_idx.lookup_str(dep) is Option.Some(ti) { let _ = work.push(ti) }
+            }
+        }
+    }
+    let out: Vec<UnitRtDecl> = Vec.with_capacity(work.seen_len())
+    for i in 0..n { if work.has_seen(i) { out.push(table[i].clone()) } }
+    out
+}
+
+pub fn add_rt_sym(mut out: Vec<str>, sym: str) {
+    for i in 0..out.len() { if out[i] == sym { return } }
+    out.push(sym.clone())
+}
+pub fn add_rt_syms(mut out: Vec<str>, syms: Vec<str>) { for i in 0..syms.len() { add_rt_sym(mut out, syms[i]) } }
+
+/// Zero-allocation bitmask summary produced by `scan_unit_rt_needs` and shared by
+/// `needed_unit_rt_syms` and `check_unit_rt_missing`: `lo` holds fixed symbols and all
+/// `BirTrapKind` traps (`0..RT_LO_COUNT`), `hi` holds `TestCheck` site strings (`0..RT_HI_COUNT`),
+/// and `need_state` marks that `RT_SIGS` `state` globals are also required.
+@derive(Copy)
+priv struct RtNeeds { priv lo: std.Flags<RtLoBit>, priv hi: u64, priv need_state: bool }
+
+priv const RT_HI_COUNT: u64 = 12u64
+priv const RT_HI_ALL: u64 = (1u64 << RT_HI_COUNT) - 1u64
+priv const RT_LO_ALLOC_MASK: std.Flags<RtLoBit> = std.Flags.of(RtLoBit.TrapHeapBudgetExceeded).with(RtLoBit.TrapArenaOutOfMemory)
+priv const RT_LO_CELL_MASK: std.Flags<RtLoBit> = std.Flags.of(RtLoBit.ScheduleClone).with(RtLoBit.CellDrop).with(RtLoBit.ScheduleDrop).with(RtLoBit.CellFree).union(RT_LO_ALLOC_MASK)
+/// Recursive enums also pull `@__blood_cell_alloc` (recursive-enum cell cloners call it even in
+/// retain/glue-only shards that never construct a cell) and `@__blood_rt_trap` because
+/// `write_cell_drain_grow` traps OOM with `site = 0` (mapped to `rt.ll`'s private `@.rt_site`)
+/// even in drop-only split or glue shards.
+priv const RT_LO_ENUM_CELL_MASK: std.Flags<RtLoBit> = RT_LO_CELL_MASK.with(RtLoBit.CellAlloc).with(RtLoBit.RtTrap)
+priv const RT_LO_BUF_MASK: std.Flags<RtLoBit> = std.Flags.of(RtLoBit.BufEmpty).with(RtLoBit.ScheduleDrop).with(RtLoBit.TrapBufferCopyBudgetExceeded).union(RT_LO_ALLOC_MASK)
+priv const RT_LO_TYPES_ALL: std.Flags<RtLoBit> = RT_LO_ENUM_CELL_MASK.union(RT_LO_BUF_MASK)
+priv const RT_LO_BOUNDS_MASK: std.Flags<RtLoBit> = std.Flags.of(RtLoBit.TrapBoundsCheck).with(RtLoBit.TrapBounds)
+
+priv fn build_rt_lo_bits() -> [RtLoBit; 51] {
+    let out: [RtLoBit; 51] = [RtLoBit.StepsLeft; 51]
+    let n: u64 = std.Variants.count<RtLoBit>()
+    assert n == out.len()
+    for i in 0..n {
+        let Option.Some(bit) = std.Variants.at<RtLoBit>(i) else { assert false; return out }
+        assert rt_lo_bit_index(bit).to_u64() == i
+        out[i] = bit
+    }
+    out
+}
+
+/// Canonical `RtLoBit` table indexed by declaration ordinal (`0..RT_LO_COUNT`), derived from
+/// `RtLoBit`'s `@derive(std.Variants)` order so it cannot drift from [[rt_lo_bit_index]].
+priv const RT_LO_BITS: [RtLoBit; 51] = build_rt_lo_bits()
+/// Bit count of `RtLoBit` / length of [[RT_LO_BITS]], derived from `RT_LO_BITS.len()`.
+priv const RT_LO_COUNT: u64 = RT_LO_BITS.len()
+
+priv fn rt_lo_sym(flag: RtLoBit) -> str {
+    match flag {
+        RtLoBit.StepsLeft => "@__blood_steps_left"
+        RtLoBit.TrapStepBudgetExceeded => "@__blood_trap_step_budget_exceeded"
+        RtLoBit.HeapAllocs => "@__blood_heap_allocs"
+        RtLoBit.HeapDeadline => "@__blood_heap_deadline"
+        RtLoBit.TrapHeapBudgetExceeded => "@__blood_trap_heap_budget_exceeded"
+        RtLoBit.BufferCopies => "@__blood_buffer_copies"
+        RtLoBit.CopyDeadline => "@__blood_copy_deadline"
+        RtLoBit.TrapBufferCopyBudgetExceeded => "@__blood_trap_buffer_copy_budget_exceeded"
+        RtLoBit.ArenaWm => "@__blood_arena_wm"
+        RtLoBit.ArenaDrops => "@__blood_arena_drops"
+        RtLoBit.ArenaLinkDrop => "@__blood_arena_link_drop"
+        RtLoBit.ArenaRestore => "@__blood_arena_restore"
+        RtLoBit.TrapArenaOutOfMemory => "@__blood_trap_arena_out_of_memory"
+        RtLoBit.ArenaBase => "@__blood_arena_base"
+        RtLoBit.ArenaCap => "@__blood_arena_cap"
+        RtLoBit.ArenaForeignExit => "@__blood_arena_foreign_exit"
+        RtLoBit.TrapAssertionFailed => "@__blood_trap_assertion_failed"
+        RtLoBit.ExportEnter => "@__blood_export_enter"
+        RtLoBit.ExportLeave => "@__blood_export_leave"
+        RtLoBit.ScheduleClone => "@__blood_schedule_clone"
+        RtLoBit.CellDrop => "@__blood_cell_drop"
+        RtLoBit.ScheduleDrop => "@__blood_schedule_drop"
+        RtLoBit.BufEmpty => "@__blood_buf_empty"
+        RtLoBit.Blame => "@__blood_blame"
+        RtLoBit.BlameCaller => "@.blame_caller"
+        RtLoBit.BlameCallee => "@.blame_callee"
+        RtLoBit.TrapIntegerOverflow => "@__blood_trap_integer_overflow"
+        RtLoBit.TrapDivisionByZero => "@__blood_trap_division_by_zero"
+        RtLoBit.TrapShiftOutOfBounds => "@__blood_trap_shift_out_of_bounds"
+        RtLoBit.TrapOverflowAmong => "@__blood_trap_overflow_among"
+        RtLoBit.TrapBoundsCheck => "@__blood_trap_bounds_check"
+        RtLoBit.TrapUtf8Boundary => "@__blood_trap_utf8_boundary"
+        RtLoBit.StrNl => "@.str_nl"
+        RtLoBit.CellAlloc => "@__blood_cell_alloc"
+        RtLoBit.RtTrap => "@__blood_rt_trap"
+        RtLoBit.RtStateGet => "@__blood_rt_state_get"
+        RtLoBit.RtStateSet => "@__blood_rt_state_set"
+        RtLoBit.BlameHost => "@.blame_host"
+        RtLoBit.TrapCallbackOffThread => "@__blood_trap_callback_off_thread"
+        RtLoBit.ChkMissFmt => "@.chk_miss_fmt"
+        RtLoBit.ChkPropFmt => "@.chk_prop_fmt"
+        RtLoBit.HeapBytes => "@__blood_heap_bytes"
+        RtLoBit.TrapBounds => "@__blood_trap_bounds"
+        RtLoBit.CellFree => "@__blood_cell_free"
+        RtLoBit.RtWriteErr => "@__blood_rt_write_err"
+        RtLoBit.RtWriteErrEscaped => "@__blood_rt_write_err_escaped"
+        RtLoBit.TrapRequiresViolation => "@__blood_trap_requires_violation"
+        RtLoBit.TrapEnsuresViolation => "@__blood_trap_ensures_violation"
+        RtLoBit.TrapHostMemoryLimit => "@__blood_trap_host_memory_limit"
+        RtLoBit.TrapHostDepthLimit => "@__blood_trap_host_depth_limit"
+        RtLoBit.TrapDeadlock => "@__blood_trap_deadlock"
+    }
+}
+
+priv fn rt_need_lo_sym(bit: u64) -> str {
+    if bit >= RT_LO_COUNT { return "@__blood_trap_deadlock" }
+    rt_lo_sym(RT_LO_BITS[bit])
+}
+
+@inline
+priv fn rt_trap_lo_mask(kind: BirTrapKind) -> std.Flags<RtLoBit> {
+    match kind {
+        BirTrapKind.IntegerOverflow => std.Flags.of(RtLoBit.TrapIntegerOverflow)
+        BirTrapKind.DivisionByZero => std.Flags.of(RtLoBit.TrapDivisionByZero)
+        BirTrapKind.ShiftOutOfBounds => std.Flags.of(RtLoBit.TrapShiftOutOfBounds)
+        BirTrapKind.BoundsCheck => std.Flags.of(RtLoBit.TrapBoundsCheck)
+        BirTrapKind.RequiresViolation => std.Flags.of(RtLoBit.TrapRequiresViolation).with(RtLoBit.Blame).with(RtLoBit.BlameCaller)
+        BirTrapKind.EnsuresViolation => std.Flags.of(RtLoBit.TrapEnsuresViolation).with(RtLoBit.Blame).with(RtLoBit.BlameCallee)
+        BirTrapKind.ArenaOutOfMemory => std.Flags.of(RtLoBit.TrapArenaOutOfMemory)
+        BirTrapKind.StepBudgetExceeded => std.Flags.of(RtLoBit.TrapStepBudgetExceeded)
+        BirTrapKind.AssertionFailed => std.Flags.of(RtLoBit.TrapAssertionFailed)
+        BirTrapKind.Utf8Boundary => std.Flags.of(RtLoBit.TrapUtf8Boundary)
+        BirTrapKind.HeapBudgetExceeded => std.Flags.of(RtLoBit.TrapHeapBudgetExceeded)
+        BirTrapKind.CallbackOffThread => std.Flags.of(RtLoBit.TrapCallbackOffThread)
+        BirTrapKind.HostMemoryLimit => std.Flags.of(RtLoBit.TrapHostMemoryLimit)
+        BirTrapKind.HostDepthLimit => std.Flags.of(RtLoBit.TrapHostDepthLimit)
+        BirTrapKind.Deadlock => std.Flags.of(RtLoBit.TrapDeadlock)
+    }
+}
+
+priv fn rt_need_hi_sym(bit: u64) -> str {
+    match bit {
+        0u64 => "@.str_true", 1u64 => "@.str_false", 2u64 => "@.chk_v_u64"
+        3u64 => "@.chk_v_i64", 4u64 => "@.chk_v_e8", 5u64 => "@.chk_v_e16"
+        6u64 => "@.chk_v_nan", 7u64 => "@.chk_v_inf", 8u64 => "@.chk_v_ninf"
+        9u64 => "@.chk_v_z", 10u64 => "@.chk_v_nz", _ => "@.chk_opaque"
+    }
+}
+
+@inline
+priv fn rt_state_cell_extra(row: RtSig, lo: std.Flags<RtLoBit>) -> bool {
+    match row.shape {
+        RtShape.Global { state: Option.Some(cell), .. } =>
+            cell.need_bit == NO_NEED_BIT || cell.need_bit.to_u64() >= RT_LO_COUNT || !lo.contains(RT_LO_BITS[cell.need_bit.to_u64()])
+        _ => false
+    }
+}
+
+priv const UNIT_ENUM_INDEX_MIN: u64 = 8u64
+
+@derive(Copy)
+priv enum UnitEnumGroupState { Uninit, NoneGrouped, Indexed }
+
+/// Lazy first-wins index of unit enums with non-empty recursive `group`, keeping the common
+/// no-grouped-enum and small-table cases allocation-free while avoiding `O(T * E)` scans in
+/// `scan_unit_rt_needs`.
+priv struct UnitEnumGroupIndex {
+    priv state: UnitEnumGroupState = UnitEnumGroupState.Uninit
+    priv grouped: Set<u32> = Set.new()
+}
+
+priv fn unit_enum_has_group(enums: Vec<UnitEnumDef>, def: u32) -> bool {
+    for i in 0..enums.len() { if enums[i].def == def { return enums[i].group.len() > 0 } }
+    false
+}
+
+priv fn unit_enum_has_group_indexed(enums: Vec<UnitEnumDef>, def: u32, mut idx: UnitEnumGroupIndex) -> bool {
+    match idx.state {
+        UnitEnumGroupState.NoneGrouped => false
+        UnitEnumGroupState.Indexed => idx.grouped.contains(def)
+        UnitEnumGroupState.Uninit => {
+            let n = enums.len()
+            if n <= UNIT_ENUM_INDEX_MIN { return unit_enum_has_group(enums, def) }
+            let any_grouped = for i in 0..n { if enums[i].group.len() > 0 { break true } } else { false }
+            if !any_grouped {
+                idx.state = UnitEnumGroupState.NoneGrouped
+                return false
+            }
+            let seen: Set<u32> = Set.with_capacity(n)
+            let grouped: Set<u32> = Set.new()
+            for i in 0..n {
+                let d = enums[i].def
+                if !seen.contains(d) {
+                    seen.insert(d)
+                    if enums[i].group.len() > 0 { grouped.insert(d) }
+                }
+            }
+            if grouped.len() == 0 {
+                idx.state = UnitEnumGroupState.NoneGrouped
+                return false
+            }
+            let hit = grouped.contains(def)
+            idx.grouped = grouped
+            idx.state = UnitEnumGroupState.Indexed
+            hit
+        }
+    }
+}
+
+priv fn projs_need_bounds(projs: Vec<BirProj>) -> bool {
+    for i in 0..projs.len() {
+        let checked = match projs[i] {
+            BirProj.Index { bounds, .. } => !(bounds is Bounds.Proved)
+            BirProj.Variant { .. } | BirProj.Field { .. } | BirProj.Deref { .. } | BirProj.UnionField { .. } => false
+        }
+        if checked { return true }
+    }
+    false
+}
+
+priv fn mem_needs_bounds(mem: BirMem) -> bool {
+    match mem {
+        BirMem.Root { at } => projs_need_bounds(at.projections)
+        BirMem.Through { at, path, .. } => projs_need_bounds(at.projections) || projs_need_bounds(path)
+    }
+}
+
+priv fn atom_target_needs_bounds(target: AtomTarget) -> bool {
+    match target {
+        AtomTarget.Place { place } => projs_need_bounds(place.projections)
+        AtomTarget.Addr { .. } => false
+    }
+}
+
+priv fn buf_read_needs_bounds(source: BirBufRead) -> bool {
+    match source {
+        BirBufRead.Place { place } => projs_need_bounds(place.projections)
+        BirBufRead.Const { .. } => false
+    }
+}
+
+priv fn args_need_bounds(args: Vec<BirCallArg>) -> bool {
+    for i in 0..args.len() {
+        match args[i] {
+            BirCallArg.ByPlace { place, .. } => if projs_need_bounds(place.projections) { return true }
+            BirCallArg.ByValue { .. } => ()
+        }
+    }
+    false
+}
+
+priv fn ownership_needs_bounds(own: OwnershipOp) -> bool {
+    match own {
+        OwnershipOp.Read { access, .. } | OwnershipOp.Take { access, .. } | OwnershipOp.Copy { access, .. }
+        | OwnershipOp.Lend { access, .. } | OwnershipOp.Fill { access, .. } | OwnershipOp.Replace { access, .. }
+        | OwnershipOp.Drop { access, .. } | OwnershipOp.BeginEdit { access, .. }
+        | OwnershipOp.CommitEdit { access, .. } => mem_needs_bounds(access)
+        OwnershipOp.CopyReg { .. } | OwnershipOp.LendValue { .. } | OwnershipOp.End { .. }
+        | OwnershipOp.DropValue { .. } | OwnershipOp.ScopeEnd { .. } => false
+    }
+}
+
+/// Whether any place carried by `op` (`BirPlace`, `Option<BirPlace>`, `AtomTarget`, `BirBufRead`,
+/// or `Vec<BirCallArg>`) contains an unproved `BirProj.Index`. Kept exhaustive (no wildcard) so
+/// adding a new `BirOp` requires classifying its place operands at compile time without allocating
+/// scratch `local_operands` vectors.
+priv fn op_places_need_bounds(op: BirOp) -> bool {
+    match op {
+        BirOp.ReadRecTag { place, .. } | BirOp.LoadPlace { place, .. } | BirOp.StorePlace { place, .. } | BirOp.CheckBounds { place, .. }
+        | BirOp.StrPush { place, .. } | BirOp.StoreLe { place, .. } | BirOp.BufSet { place, .. } | BirOp.BufPush { place, .. } | BirOp.BufPushWithinCap { place, .. }
+        | BirOp.BufPop { place, .. } | BirOp.BufTruncate { place, .. } | BirOp.BufDropFrom { place, .. } | BirOp.BufCopyBytes { place, .. }
+        | BirOp.BufGrowU8 { place, .. } | BirOp.BufSlice { place, .. } | BirOp.BufStrView { place, .. } | BirOp.SliceLen { place, .. }
+        | BirOp.AtomicAddr { place, .. } | BirOp.LendPlace { place, .. } | BirOp.VolatileZero { place, .. } | BirOp.RtSliceFromParts { place, .. } | BirOp.RtBindBorrow { place, .. }
+        | BirOp.CryptoSha256Blocks { state: place, .. } | BirOp.CryptoAesCtrXor { dst: place, .. } | BirOp.CryptoGhashBlocks { tag: place, .. } | BirOp.CryptoSha512Blocks { state: place, .. } | BirOp.CryptoSha1Blocks { state: place, .. } =>
+            projs_need_bounds(place.projections)
+        BirOp.SwapPlaces { a, b } => projs_need_bounds(a.projections) || projs_need_bounds(b.projections)
+        BirOp.LaneOp { place, .. } => match place {
+            Option.Some(value) => projs_need_bounds(value.projections)
+            Option.None => false
+        }
+        BirOp.AtomicLoad { target, .. } | BirOp.AtomicStore { target, .. } | BirOp.AtomicRmw { target, .. } | BirOp.AtomicCmpXchg { target, .. } =>
+            atom_target_needs_bounds(target)
+        BirOp.BufLen { source, .. } | BirOp.BufGet { source, .. } => buf_read_needs_bounds(source)
+        BirOp.Call { args, .. } | BirOp.MakeStackFn { captures: args, .. } | BirOp.CallFn { args, .. } | BirOp.CCall { args, .. } =>
+            args_need_bounds(args)
+        BirOp.Const { .. } | BirOp.LoadConstDef { .. } | BirOp.QuoteDef { .. } | BirOp.Copy { .. } | BirOp.Unary { .. } | BirOp.Binary { .. }
+        | BirOp.Cast { .. } | BirOp.MathUnary { .. } | BirOp.CarryArith { .. } | BirOp.BlackBox { .. } | BirOp.LaneBinary { .. } | BirOp.LaneSplat { .. } | BirOp.LaneGet { .. }
+        | BirOp.ContractBegin | BirOp.ContractEnd | BirOp.UnwindBegin { .. } | BirOp.UnwindEnd { .. } | BirOp.InterruptTake { .. } | BirOp.TraceFail { .. } | BirOp.MonotonicNs { .. }
+        | BirOp.WallNs { .. } | BirOp.PerfCounter { .. } | BirOp.TestCheck { .. } | BirOp.TargetLinux { .. } | BirOp.SiteHere { .. } | BirOp.HostIo { .. }
+        | BirOp.MakeStruct { .. } | BirOp.MakeTuple { .. } | BirOp.MakeArrayRepeat { .. } | BirOp.ExtractField { .. } | BirOp.MakeEnum { .. } | BirOp.ExtractEnumTag { .. }
+        | BirOp.ExtractEnumField { .. } | BirOp.ConstructRec { .. } | BirOp.TakeRec { .. } | BirOp.DropSlot { .. } | BirOp.TakeSlot { .. } | BirOp.StrConst { .. }
+        | BirOp.StrLen { .. } | BirOp.StrSlice { .. } | BirOp.StrEq { .. } | BirOp.StrByte { .. } | BirOp.StrConcat { .. } | BirOp.StrFromChar { .. }
+        | BirOp.StrFromUtf8Unchecked { .. } | BirOp.LoadLe { .. } | BirOp.SliceSub { .. } | BirOp.BufNew { .. } | BirOp.BufFilled { .. } | BirOp.ArenaSave { .. }
+        | BirOp.ArenaRestore { .. } | BirOp.ArenaAllocSlice { .. } | BirOp.ArenaEmptySlice { .. } | BirOp.MakeFn { .. } | BirOp.RtLoadU8 { .. } | BirOp.RtLoadU64 { .. }
+        | BirOp.RtStoreU8 { .. } | BirOp.RtStoreU64 { .. } | BirOp.RtMemcpy { .. } | BirOp.RtMemmove { .. } | BirOp.RtMemcmp { .. } | BirOp.RtAlloc { .. }
+        | BirOp.RtFree { .. } | BirOp.RtAtomicLoadU64 { .. } | BirOp.RtAtomicStoreU64 { .. } | BirOp.RtAtomicAddI64 { .. } | BirOp.RtStateGet { .. } | BirOp.RtStateSet { .. }
+        | BirOp.RtTrap { .. } | BirOp.RtStrParts { .. } | BirOp.RtStrFromParts { .. } | BirOp.AtomicFence { .. } | BirOp.CellLoad { .. } | BirOp.CellStore { .. }
+        | .VolatileLoad | .VolatileStore | BirOp.Park { .. } | BirOp.BufIntoStr { .. } | BirOp.RtJobParts { .. } | BirOp.RtBufFromParts { .. } | BirOp.TypeSize { .. } | BirOp.RtCellAddr { .. }
+        | BirOp.CurrentTid { .. } | BirOp.TargetOs { .. } | BirOp.RtSlicePtr { .. } | BirOp.Crc32Ieee { .. } | BirOp.RtFreeGuarded { .. } | BirOp.CpuHas { .. } => false
+    }
+}
+
+/// Shallow, zero-allocation over-approximation of whether `ty` can reach a `Struct`/`Enum`
+/// nominal or a cycle in `types` (fail-closed at `depth == 0`, `budget == 0`, or out-of-bounds
+/// type ids). This bounded traversal keeps `scan_unit_rt_needs` independent of `AbiMemo` and
+/// avoids allocating a `Map` or worklist. Unlike `ty_may_own_buf_shallow`, one match is
+/// insufficient because tuples and transparent wrappers can hide a nominal. The shared visit
+/// budget bounds repeated edges through wide tuple DAGs.
+/// When `false` for a `Buf { elem }` element, `type_is_cyclic_or_unknown` on that buffer (and any
+/// `std.Box<elem>` wrapping it) is guaranteed `false`, so retain/COW glue never emits
+/// `@__blood_schedule_clone`.
+priv fn ty_may_reach_nominal_or_cycle(types: Vec<BirTypeNode>, ty: u32, depth: u32) -> bool {
+    let budget: u32 = 128
+    ty_may_reach_nominal_or_cycle_budget(types, ty, depth, mut budget)
+}
+
+priv fn ty_may_reach_nominal_or_cycle_budget(
+    types: Vec<BirTypeNode>, ty: u32, depth: u32, mut budget: u32,
+) -> bool {
+    if budget == 0 || depth == 0 || ty.to_u64() >= types.len() { return true }
+    budget -= 1
+    match types[ty.to_u64()] {
+        .Unit | .Bool | .Scalar { .. } | .Simd { .. }
+        | .Str | .View { .. } | .Mut { .. } | .Fn { .. } | .Closure { .. }
+        | .RuntimeCell { kind: .SlabArena, .. } => false
+        .Buf { elem } | .Slice { elem } | .Array { elem, .. } | .RuntimeCell { elem, .. } =>
+            ty_may_reach_nominal_or_cycle_budget(types, elem, depth - 1, mut budget)
+        .Tuple { items } => {
+            for item in items {
+                if ty_may_reach_nominal_or_cycle_budget(types, item, depth - 1, mut budget) { return true }
+            }
+            false
+        }
+        .Struct { .. } | .Enum { .. } => true
+    }
+}
+
+/// Shallow, zero-allocation over-approximation of `owns_buf` over `types` (matches
+/// `value_edges`'s non-owning leaf set; composite/nominal/out-of-bounds types stay `true`).
+priv fn ty_may_own_buf_shallow(types: Vec<BirTypeNode>, ty: u32) -> bool {
+    if ty.to_u64() >= types.len() { return true }
+    match types[ty.to_u64()] {
+        .Unit | .Bool | .Scalar | .Simd | .Slice | .View | .Mut | .Fn | .Closure => false
+        _ => true
+    }
+}
+
+/// Whether `MakeStackFn` can reach `stack_capture_cell`'s `RetainUntilReturn` spill path and thus
+/// read/update the heap budget TLS cells and call `@__blood_trap_heap_budget_exceeded`.
+priv fn stack_fn_needs_heap_rt(types: Vec<BirTypeNode>, f: BirFunction, dst: u32, captures: Vec<BirCallArg>) -> bool {
+    if captures.len() == 0u64 { return false }
+    let di = dst.to_u64()
+    if di >= f.reg_types.len() { return false }
+    let dt = f.reg_types[di].to_u64()
+    if dt >= types.len() { return false }
+    let is_pkt = match types[dt] {
+        BirTypeNode.Closure { params, ret, .. } =>
+            blood.task_packet_shape(params.len(), ret.to_u64() < types.len() && types[ret.to_u64()] is BirTypeNode.Unit, captures.len())
+        _ => false
+    }
+    if !is_pkt { return false }
+    for i in 0..captures.len() {
+        if captures[i] is BirCallArg.ByValue { reg, .. } && !reg_is_borrowed(f, reg) {
+            let ri = reg.to_u64()
+            if ri >= f.reg_types.len() || ty_may_own_buf_shallow(types, f.reg_types[ri]) { return true }
+        }
+    }
+    false
+}
+
+priv fn scan_unit_rt_needs(f: BirFunction, steps: StepCount, policy: BoundsPolicy, types: Vec<BirTypeNode>, enums: Vec<UnitEnumDef>) -> RtNeeds {
+    let lo: std.Flags<RtLoBit> = std.Flags.empty()
+    let hi: u64 = 0u64
+    let need_state: bool = false
+    let unchecked = policy is BoundsPolicy.Unchecked
+    let steps_off = steps is StepCount.Off
+    if !steps_off { lo = lo.with(RtLoBit.StepsLeft).with(RtLoBit.TrapStepBudgetExceeded) }
+    if f.budget is Option.Some(b) {
+        if b.max_heap_allocs is Option.Some { lo = lo.with(RtLoBit.HeapAllocs).with(RtLoBit.HeapDeadline).with(RtLoBit.TrapHeapBudgetExceeded) }
+        if b.max_buffer_copies is Option.Some { lo = lo.with(RtLoBit.BufferCopies).with(RtLoBit.CopyDeadline).with(RtLoBit.TrapBufferCopyBudgetExceeded) }
+    }
+    if f.uses_arena { lo = lo.with(RtLoBit.ArenaWm).with(RtLoBit.ArenaDrops).with(RtLoBit.ArenaLinkDrop).with(RtLoBit.ArenaRestore).union(RT_LO_ALLOC_MASK) }
+    if f.export_name is Option.Some {
+        lo = lo.with(.ArenaBase).with(.ArenaWm).with(.ArenaDrops).with(.ArenaCap).with(.ArenaRestore).with(.ArenaForeignExit)
+            .with(RtLoBit.TrapArenaOutOfMemory).with(RtLoBit.TrapAssertionFailed).with(RtLoBit.ExportEnter).with(RtLoBit.ExportLeave)
+    }
+    let enum_groups = UnitEnumGroupIndex {}
+    for ti in 0..types.len() {
+        match types[ti] {
+            BirTypeNode.Fn { .. } => lo = lo.union(RT_LO_CELL_MASK)
+            .Buf { elem } => {
+                lo = lo.union(RT_LO_BUF_MASK)
+                if !lo.contains(.ScheduleClone) && ty_may_reach_nominal_or_cycle(types, elem, 8) {
+                    lo = lo.with(.ScheduleClone)
+                }
+            }
+            BirTypeNode.Enum { def } => if !lo.contains_all(RT_LO_ENUM_CELL_MASK) && unit_enum_has_group_indexed(enums, def, mut enum_groups) { lo = lo.union(RT_LO_ENUM_CELL_MASK) }
+            _ => ()
+        }
+        if lo.contains_all(RT_LO_TYPES_ALL) { break }
+    }
+    for bi in 0..f.blocks.len() {
+        if f.blocks[bi].term is BirTerminator.Trap { kind } && !(unchecked && kind is BirTrapKind.BoundsCheck) {
+            lo = lo.union(rt_trap_lo_mask(kind))
+        }
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let need_b = !unchecked && !lo.contains_all(RT_LO_BOUNDS_MASK)
+            if need_b {
+                let own_b = if f.blocks[bi].insts[ii].ownership is Option.Some(own) { ownership_needs_bounds(own) } else { false }
+                if own_b || op_places_need_bounds(f.blocks[bi].insts[ii].op) {
+                    lo = lo.union(RT_LO_BOUNDS_MASK)
+                    need_b = false
+                }
+            }
+            match f.blocks[bi].insts[ii].op {
+                BirOp.Unary { op: BirUnaryOp.IntNegChecked, .. } | BirOp.Cast { .. } => lo = lo.with(RtLoBit.TrapIntegerOverflow)
+                BirOp.Binary { op: bop, .. } | BirOp.LaneBinary { op: bop, .. } => match bop {
+                    BirBinOp.IntDivChecked | BirBinOp.IntRemChecked => lo = lo.with(RtLoBit.TrapDivisionByZero).with(RtLoBit.TrapIntegerOverflow)
+                    BirBinOp.ShlChecked | BirBinOp.ShrChecked => lo = lo.with(RtLoBit.TrapShiftOutOfBounds)
+                    BirBinOp.IntAddChecked | BirBinOp.IntSubChecked | BirBinOp.IntMulChecked => {
+                        lo = lo.with(RtLoBit.TrapIntegerOverflow)
+                        if !unchecked && steps_off { lo = lo.with(RtLoBit.TrapOverflowAmong) }
+                    }
+                    _ => ()
+                }
+                BirOp.CheckBounds { .. } => if need_b { lo = lo.union(RT_LO_BOUNDS_MASK) }
+                BirOp.LaneGet { bounds, .. } | BirOp.LoadLe { bounds, .. } | BirOp.StrByte { bounds, .. } | BirOp.BufIntoStr { bounds, .. }
+                | BirOp.BufGet { bounds, .. } | BirOp.CryptoSha256Blocks { bounds, .. } | BirOp.CryptoGhashBlocks { bounds, .. }
+                | BirOp.CryptoSha512Blocks { bounds, .. } | BirOp.CryptoSha1Blocks { bounds, .. } =>
+                    if need_b && !(bounds is Bounds.Proved) { lo = lo.union(RT_LO_BOUNDS_MASK) }
+                BirOp.StoreLe { bounds, .. } | BirOp.BufSet { bounds, .. } | BirOp.BufPop { bounds, .. }
+                | BirOp.BufCopyBytes { bounds, .. } | BirOp.BufGrowU8 { bounds, .. } => {
+                    lo = lo.union(RT_LO_ALLOC_MASK).with(RtLoBit.TrapBufferCopyBudgetExceeded)
+                    if need_b && !(bounds is Bounds.Proved) { lo = lo.union(RT_LO_BOUNDS_MASK) }
+                }
+                BirOp.SliceSub { bounds, .. } => {
+                    lo = lo.with(RtLoBit.BufEmpty)
+                    if need_b && !(bounds is Bounds.Proved) { lo = lo.union(RT_LO_BOUNDS_MASK) }
+                }
+                BirOp.StrSlice { bounds, .. } => {
+                    lo = lo.with(RtLoBit.TrapUtf8Boundary).union(RT_LO_ALLOC_MASK)
+                    if need_b && !(bounds is Bounds.Proved) { lo = lo.union(RT_LO_BOUNDS_MASK) }
+                }
+                BirOp.StrConcat { .. } | BirOp.StrFromChar { .. } | BirOp.StrFromUtf8Unchecked { .. }
+                | BirOp.BufFilled { .. } | BirOp.StrPush { .. } => lo = lo.union(RT_LO_ALLOC_MASK)
+                BirOp.RtStrFromParts { .. } => lo = lo.with(RtLoBit.StrNl)
+                BirOp.LaneOp { kind, bounds, .. } => if need_b && !(bounds is Bounds.Proved)
+                    && (kind is LaneOpKind.Load || kind is LaneOpKind.LoadSlice || kind is LaneOpKind.Store || kind is LaneOpKind.StoreSlice || kind is LaneOpKind.Alignr) {
+                    lo = lo.union(RT_LO_BOUNDS_MASK)
+                }
+                BirOp.CryptoAesCtrXor { .. } => lo = lo.union(RT_LO_BOUNDS_MASK)
+                BirOp.BufPush { .. } | BirOp.BufTruncate { .. } => lo = lo.union(RT_LO_ALLOC_MASK).with(RtLoBit.TrapBufferCopyBudgetExceeded)
+                BirOp.BufSlice { place, bounds, .. } => {
+                    lo = lo.with(RtLoBit.BufEmpty)
+                    if !lo.contains_all(RT_LO_ALLOC_MASK) && !place_is_stack_array(types, f, place) { lo = lo.union(RT_LO_ALLOC_MASK) }
+                    if need_b && !(bounds is Bounds.Proved) { lo = lo.union(RT_LO_BOUNDS_MASK) }
+                }
+                BirOp.BufStrView { bounds, .. } => {
+                    lo = lo.with(RtLoBit.TrapUtf8Boundary).with(RtLoBit.StrNl).union(RT_LO_ALLOC_MASK)
+                    if need_b && !(bounds is Bounds.Proved) { lo = lo.union(RT_LO_BOUNDS_MASK) }
+                }
+                BirOp.MakeFn { captures, .. } => if captures.len() > 0 { lo = lo.with(RtLoBit.CellAlloc).union(RT_LO_ALLOC_MASK) }
+                BirOp.MakeStackFn { dst, captures, .. } => if stack_fn_needs_heap_rt(types, f, dst, captures) {
+                    lo = lo.with(RtLoBit.HeapAllocs).with(RtLoBit.HeapDeadline).with(RtLoBit.TrapHeapBudgetExceeded).with(RtLoBit.HeapBytes)
+                }
+                BirOp.ConstructRec { .. } => lo = lo.with(RtLoBit.CellAlloc).union(RT_LO_ALLOC_MASK)
+                BirOp.ArenaSave { .. } => lo = lo.with(RtLoBit.ArenaWm)
+                BirOp.ArenaRestore { .. } => lo = lo.with(RtLoBit.ArenaWm).with(RtLoBit.ArenaDrops).with(RtLoBit.ArenaRestore)
+                BirOp.ArenaEmptySlice { .. } | BirOp.RtSliceFromParts { .. } => lo = lo.with(RtLoBit.BufEmpty)
+                BirOp.ArenaAllocSlice { .. } => lo = lo.with(RtLoBit.ArenaWm).with(RtLoBit.ArenaLinkDrop).union(RT_LO_ALLOC_MASK)
+                BirOp.RtTrap { .. } => lo = lo.with(RtLoBit.RtTrap)
+                BirOp.RtStateGet { .. } => { lo = lo.with(RtLoBit.RtStateGet); need_state = true }
+                BirOp.RtStateSet { .. } => { lo = lo.with(RtLoBit.RtStateSet); need_state = true }
+                BirOp.TestCheck { .. } => { lo = lo.with(RtLoBit.ChkMissFmt).with(RtLoBit.ChkPropFmt).with(RtLoBit.StrNl).with(RtLoBit.RtWriteErr).with(RtLoBit.RtWriteErrEscaped); hi = RT_HI_ALL }
+                BirOp.CCall { sig, .. } => {
+                    lo = lo.with(RtLoBit.TrapAssertionFailed).with(RtLoBit.TrapUtf8Boundary).with(RtLoBit.BufEmpty).union(RT_LO_ALLOC_MASK)
+                    if sig.callbacks.len() > 0 {
+                        lo = lo.with(RtLoBit.BlameHost).with(RtLoBit.TrapCallbackOffThread).with(RtLoBit.ArenaBase).with(RtLoBit.ArenaWm)
+                            .with(RtLoBit.ArenaCap).with(RtLoBit.ArenaRestore).with(RtLoBit.ArenaForeignExit)
+                    }
+                }
+                // `prune_target_blocks` runs after this scan and turns each block an OS test cuts into an
+                // `AssertionFailed` trap, so the test itself asks for that trap.
+                BirOp.TargetOs { .. } | BirOp.TargetLinux { .. } => lo = lo.with(RtLoBit.TrapAssertionFailed)
+                BirOp.PerfCounter { counter: PerfCounter.HeapAllocs, .. } => lo = lo.with(RtLoBit.HeapAllocs)
+                BirOp.PerfCounter { counter: PerfCounter.HeapBytes, .. } => lo = lo.with(RtLoBit.HeapBytes)
+                BirOp.PerfCounter { counter: PerfCounter.BufferCopies, .. } => lo = lo.with(RtLoBit.BufferCopies)
+                // Remaining ops need no `RT_SIGS` declarations from this scan: they are pure or intrinsics,
+                // emit unit-local/self-declared `fe.traps.sites` or `C_RT_SIGS`/`std.rt` calls, rely on the
+                // preceding `types`/`op_places_need_bounds` scans, or reject with `BodyGap` in LLVM.
+                BirOp.Unary { op: BirUnaryOp.IntNegWrap | BirUnaryOp.FloatNeg | BirUnaryOp.BoolNot
+                    | BirUnaryOp.BitNot | BirUnaryOp.TrailingZeros | BirUnaryOp.LeadingZeros
+                    | BirUnaryOp.PopCount | BirUnaryOp.SwapBytes | BirUnaryOp.IntNegNoWrap, .. }
+                | BirOp.Const { .. } | BirOp.LoadConstDef { .. } | BirOp.QuoteDef { .. } | BirOp.Copy { .. }
+                | BirOp.MathUnary { .. } | BirOp.BlackBox { .. } | BirOp.LaneSplat { .. } | BirOp.ContractBegin
+                | BirOp.ContractEnd | BirOp.UnwindBegin { .. } | BirOp.UnwindEnd { .. } | BirOp.TraceFail { .. }
+                | BirOp.MonotonicNs { .. } | BirOp.WallNs { .. } | BirOp.SiteHere { .. } | BirOp.HostIo { .. }
+                | BirOp.MakeStruct { .. } | BirOp.MakeTuple { .. } | BirOp.MakeArrayRepeat { .. }
+                | BirOp.ExtractField { .. } | BirOp.MakeEnum { .. } | BirOp.BufPushWithinCap { .. } | BirOp.ExtractEnumTag { .. }
+                | BirOp.ExtractEnumField { .. } | BirOp.TakeRec { .. } | BirOp.ReadRecTag { .. }
+                | BirOp.LoadPlace { .. } | BirOp.StorePlace { .. } | BirOp.DropSlot { .. } | BirOp.TakeSlot { .. }
+                | BirOp.StrConst { .. } | BirOp.StrLen { .. } | BirOp.StrEq { .. } | BirOp.BufNew { .. }
+                | BirOp.BufLen { .. } | BirOp.BufDropFrom { .. } | BirOp.SliceLen { .. } | BirOp.Call { .. }
+                | BirOp.CallFn { .. } | BirOp.RtLoadU8 { .. } | BirOp.RtLoadU64 { .. } | BirOp.RtStoreU8 { .. }
+                | BirOp.RtStoreU64 { .. } | BirOp.RtMemcpy { .. } | BirOp.RtMemmove { .. } | BirOp.RtMemcmp { .. }
+                | BirOp.RtAlloc { .. } | BirOp.RtFree { .. } | BirOp.RtAtomicLoadU64 { .. }
+                | BirOp.RtAtomicStoreU64 { .. } | BirOp.RtAtomicAddI64 { .. } | BirOp.RtStrParts { .. }
+                | BirOp.AtomicLoad { .. } | BirOp.AtomicStore { .. } | BirOp.AtomicRmw { .. }
+                | BirOp.AtomicCmpXchg { .. } | BirOp.AtomicFence { .. } | BirOp.AtomicAddr { .. }
+                | BirOp.CellLoad { .. } | BirOp.CellStore { .. } | .VolatileLoad | .VolatileStore | BirOp.Park { .. } | BirOp.SwapPlaces { .. }
+                | BirOp.LendPlace { .. } | BirOp.VolatileZero { .. } | BirOp.RtJobParts { .. }
+                | BirOp.RtBufFromParts { .. } | BirOp.TypeSize { .. } | BirOp.RtCellAddr { .. }
+                | BirOp.CurrentTid { .. } | BirOp.RtSlicePtr { .. } | BirOp.Crc32Ieee { .. }
+                | BirOp.RtFreeGuarded { .. } | BirOp.RtBindBorrow { .. } | BirOp.CarryArith { .. }
+                | BirOp.InterruptTake { .. } | BirOp.CpuHas { .. } | BirOp.PerfCounter { counter: PerfCounter.NowNs, .. }
+                | BirOp.PerfCounter { counter: PerfCounter.Steps, .. } => ()
+            }
+        }
+    }
+    RtNeeds { lo, hi, need_state }
+}
+
+@derive(Copy)
+priv enum RtNeedSym {
+    Lo { bit: u64 },
+    Hi { bit: u64 },
+    State { idx: u64 },
+}
+
+/// Zero-allocation cursor decoding `RtNeeds` in canonical order (`lo`, `hi`, then any `RT_SIGS`
+/// `state` global not already covered by `lo`). Shared by [[needed_unit_rt_syms]] and
+/// [[check_unit_rt_missing]].
+@derive(Copy)
+priv struct RtNeedsCursor {
+    priv lo: std.Flags<RtLoBit>
+    priv rem_lo: u64
+    priv lo_bit: u64
+    priv rem_hi: u64
+    priv hi_bit: u64
+    priv state_idx: u64
+    priv need_state: bool
+}
+
+priv fn rt_needs_cursor(needs: RtNeeds) -> RtNeedsCursor {
+    RtNeedsCursor {
+        lo: needs.lo,
+        rem_lo: needs.lo.bits(),
+        lo_bit: 0u64,
+        rem_hi: needs.hi,
+        hi_bit: 0u64,
+        state_idx: 0u64,
+        need_state: needs.need_state,
+    }
+}
+
+priv fn rt_needs_next(mut cur: RtNeedsCursor) -> Option<RtNeedSym> {
+    while cur.lo_bit < RT_LO_COUNT && cur.rem_lo != 0u64 {
+        let bit = cur.lo_bit
+        let set = (cur.rem_lo & 1u64) != 0u64
+        cur.rem_lo = cur.rem_lo >> 1u64
+        cur.lo_bit = bit + 1u64
+        if set { return Option<RtNeedSym>.Some(RtNeedSym.Lo { bit }) }
+    }
+    while cur.hi_bit < RT_HI_COUNT && cur.rem_hi != 0u64 {
+        let bit = cur.hi_bit
+        let set = (cur.rem_hi & 1u64) != 0u64
+        cur.rem_hi = cur.rem_hi >> 1u64
+        cur.hi_bit = bit + 1u64
+        if set { return Option<RtNeedSym>.Some(RtNeedSym.Hi { bit }) }
+    }
+    if cur.need_state {
+        while cur.state_idx < RT_SIGS.len() {
+            let idx = cur.state_idx
+            cur.state_idx = idx + 1u64
+            if rt_state_cell_extra(RT_SIGS[idx], cur.lo) {
+                return Option<RtNeedSym>.Some(RtNeedSym.State { idx })
+            }
+        }
+    }
+    Option<RtNeedSym>.None
+}
+
+priv fn scan_unit_rt_needs_for(f: BirFunction, steps: StepCount, unchecked: bool, types: Vec<BirTypeNode>, enums: Vec<UnitEnumDef>) -> RtNeeds {
+    let policy = if unchecked { BoundsPolicy.Unchecked } else { BoundsPolicy.Checked }
+    scan_unit_rt_needs(f, steps, policy, types, enums)
+}
+
+/// Deduplicated runtime declarations required by `f`, in canonical bitmask order (`lo`, `hi`,
+/// then any `RT_SIGS` `state` global not already covered by `lo`).
+pub fn needed_unit_rt_syms(f: BirFunction, steps: StepCount, unchecked: bool, types: Vec<BirTypeNode>, enums: Vec<UnitEnumDef>) -> Vec<str> {
+    let needs = scan_unit_rt_needs_for(f, steps, unchecked, types, enums)
+    if needs.lo.is_empty() && needs.hi == 0u64 && !needs.need_state { return Vec.new() }
+    let out: Vec<str> = Vec.with_capacity(16u64)
+    let cur = rt_needs_cursor(needs)
+    while rt_needs_next(mut cur) is Option.Some(sym) {
+        match sym {
+            RtNeedSym.Lo { bit } => out.push(rt_need_lo_sym(bit))
+            RtNeedSym.Hi { bit } => out.push(rt_need_hi_sym(bit))
+            RtNeedSym.State { idx } => out.push(RT_SIGS[idx].sym.clone())
+        }
+    }
+    out
+}
+
+/// Zero-allocation membership check matching `needed_unit_rt_syms`: returns the first missing
+/// runtime symbol not present in `have_rt` (in `needed_unit_rt_syms` order), or `Option.None`
+/// when all required symbols are present.
+pub fn check_unit_rt_missing(f: BirFunction, steps: StepCount, unchecked: bool, types: Vec<BirTypeNode>, enums: Vec<UnitEnumDef>, have_rt: Set<str>) -> Option<str> {
+    let cur = rt_needs_cursor(scan_unit_rt_needs_for(f, steps, unchecked, types, enums))
+    while rt_needs_next(mut cur) is Option.Some(sym) {
+        match sym {
+            RtNeedSym.Lo { bit } => {
+                let s = rt_need_lo_sym(bit)
+                if !have_rt.contains(s) { return Option<str>.Some(s) }
+            }
+            RtNeedSym.Hi { bit } => {
+                let s = rt_need_hi_sym(bit)
+                if !have_rt.contains(s) { return Option<str>.Some(s) }
+            }
+            RtNeedSym.State { idx } => {
+                if !have_rt.contains(RT_SIGS[idx].sym) {
+                    return Option<str>.Some(RT_SIGS[idx].sym.clone())
+                }
+            }
+        }
+    }
+    Option<str>.None
+}

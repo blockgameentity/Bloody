@@ -1,0 +1,195 @@
+/// Key removal, removed-private tracking, and staged-index pruning for `stage_v3`.
+namespace blood.ingest;
+
+/// Removed-file private binding candidate held across `index_apply_removals` so a same-delta
+/// same-package `Upsert` keeps its lineage while the deleted file's old spelling is still removed.
+priv enum RemovedPriv {
+    Unique { lineage: Lineage, old_key: BindKey }
+    Ambiguous
+}
+
+/// Snapshot private items owned by `RemoveFile` targets before `index_apply_removals` removes them,
+/// skipping keys explicitly targeted by `RemoveKey` or recorded as synthetic companions.
+priv fn sv3_collect_removed_privs(
+    base_ix: NameIndex,
+    ops: Vec<DeltaOp>,
+    pkgs: Vec<blood.PkgMeta>,
+    has_rem_key: bool,
+) -> Map<NsShortKey, RemovedPriv> {
+    let out: Map<NsShortKey, RemovedPriv> = Map.new<NsShortKey, RemovedPriv>()
+    let rem_keys: Set<BindKey> = Set.new<BindKey>()
+    if has_rem_key {
+        for op in ops {
+            if op is DeltaOp.RemoveKey { key } { let _ = rem_keys.insert(key.clone()) }
+        }
+    }
+    let seen_files: Set<str> = Set.new<str>()
+    for op in ops {
+        let DeltaOp.RemoveFile { path } = op else { continue }
+        if path == "" || !seen_files.insert(path.clone()) { continue }
+        let Option.Some(fi) = base_ix.by_file.index_of_str_opt(path) else { continue }
+        let synth_keys: Set<BindKey> = Set.new<BindKey>()
+        if base_ix.synth_by_file.len() > 0 && base_ix.synth_by_file.index_of_str_opt(path) is Option.Some(si) {
+            let sks = base_ix.synth_by_file.values.get(si)
+            synth_keys.reserve(sks.len())
+            for sk in sks { let _ = synth_keys.insert(sk.clone()) }
+        }
+        let old_pkg = pkg_id_of_path(pkgs, path)
+        for k in base_ix.by_file.values.get(fi) {
+            let BindKey.Item { scope: VisScope.Private { unit_path }, ns, name } = k else { continue }
+            if unit_path != path { continue }
+            if has_rem_key && rem_keys.contains(k) { continue }
+            if synth_keys.len() > 0 && synth_keys.contains(k) { continue }
+            let Option.Some(entry) = base_ix.entries.get_view(k) else { continue }
+            if UnitOrigin.path(entry.owner) != path { continue }
+            let pk = NsShortKey { pkg: old_pkg, ns: ns.clone(), short: name.clone() }
+            let next: Option<RemovedPriv> = match out.get_view(pk) {
+                Option.None => Option<RemovedPriv>.Some(RemovedPriv.Unique { lineage: entry.lineage, old_key: k.clone() })
+                Option.Some(RemovedPriv.Unique { old_key, .. }) => if old_key == k { Option<RemovedPriv>.None } else { Option<RemovedPriv>.Some(RemovedPriv.Ambiguous) }
+                Option.Some(RemovedPriv.Ambiguous) => Option<RemovedPriv>.None
+            }
+            if next is Option.Some(val) { out.insert(pk, val) }
+        }
+    }
+    out
+}
+
+/// Adopt and consume the unique removed-file lineage for a same-package `priv` declaration `d` when
+/// its `(package, label)` is unique across staged `infos` and its lineage is still unused.
+priv fn sv3_take_removed_priv(
+    mut ix: NameIndex,
+    mut removed_privs: Map<NsShortKey, RemovedPriv>,
+    d: M1DeclRow,
+    file: str,
+    file_pkg: blood.PackageId,
+    infos: Vec<M1FileInfo>,
+    total_decls: u64,
+    mut staged_decls: StagedDecls,
+) -> Option<Lineage> {
+    if removed_privs.len() == 0 || file == "" || d.store_name == "" { return Option<Lineage>.None }
+    let BindKey.Item { scope: VisScope.Private { .. }, ns, name } = d.key else { return Option<Lineage>.None }
+    let pk = NsShortKey { pkg: file_pkg, ns: ns.clone(), short: name.clone() }
+    let (lineage, old_key) = match removed_privs.get_view(pk) {
+        Option.Some(RemovedPriv.Unique { lineage, old_key }) => (lineage, old_key.clone())
+        _ => return Option<Lineage>.None
+    }
+    if !sv3_unique_staged_label(mut staged_decls, infos, ix.pkgs, total_decls, file_pkg, d.store_name, old_key, d.key) {
+        return Option<Lineage>.None
+    }
+    let _ = removed_privs.remove(pk)
+    if ix.used_lineages.insert(lineage) { Option<Lineage>.Some(lineage) } else { Option<Lineage>.None }
+}
+
+priv fn sv3_synth_drop_key(mut ix: NameIndex, file: str, key: BindKey) {
+    ix_file_map_drop_key(mut ix.synth_by_file, file, key)
+}
+
+/// Prune declarations previously owned by an upserted file that are absent from its new M1 rows.
+/// Runs after `sv3_apply_m1_infos` so `adopt_binding_key` and same-delta cross-file moves keep
+/// their lineages before anything is removed; `prior_files` lists only `infos` indices that already
+/// held `by_file` entries before M1 admission.
+priv fn sv3_prune_upserted_files(
+    mut ix: NameIndex,
+    infos: Vec<M1FileInfo>,
+    prior_files: Vec<u64>,
+    mut diff: IndexDiff,
+    mut move_list: Vec<Move>,
+) {
+    let seen: Set<BindKey> = Set.new<BindKey>()
+    let seen_built = false
+    for idx in prior_files {
+        let info = infos[idx]
+        let file = UnitOrigin.path(info.origin)
+        let Option.Some(fi) = ix.by_file.index_of_str_opt(file) else { continue }
+        let has_keep = info.decls.len() > 0
+        let keep: Set<BindKey> = if has_keep {
+            let s: Set<BindKey> = Set.with_capacity<BindKey>(info.decls.len())
+            for d in info.decls { let _ = s.insert(d.key.clone()) }
+            s
+        } else {
+            Set.new<BindKey>()
+        }
+        let stale: Vec<BindKey> = []
+        for k in ix.by_file.values.get(fi) {
+            if has_keep && keep.contains(k) { continue }
+            stale.push(k.clone())
+            if ix.entries.get_view(k) is Option.Some(entry) && UnitOrigin.path(entry.owner) == file {
+                if bind_store_name(k) is Option.Some(nm) { move_list.push(Move.Remove { name: nm }) }
+            }
+        }
+        if stale.len() == 0 { continue }
+        if !seen_built {
+            seen_built = true
+            seen.reserve(diff.changed.len() + stale.len())
+            for k in diff.changed { let _ = seen.insert(k.clone()) }
+        }
+        index_drop_file_keys(mut ix, file, stale, mut diff, mut seen)
+    }
+}
+
+priv fn sv3_drop_staged_trait_outputs(mut ix: NameIndex, staged: Set<str>) {
+    if ix.trait_outputs.len() == 0 || staged.len() == 0 { return }
+    let dead: Vec<Lineage> = []
+    for i in 0..ix.trait_outputs.len() {
+        let lin = ix.trait_outputs.keys.get(i)
+        if ix.frozen.ordinals.probe(lin) is .Some(_) { continue }
+        let file = ix.trait_outputs.values.get(i).file
+        if file != "" && staged.contains(file) { dead.push(lin) }
+    }
+    for lin in dead { let _ = ix.trait_outputs.remove(lin) }
+}
+
+priv fn sv3_prune_digests(mut digests: Map<BindKey, blood.Hash>, entries: Map<BindKey, NameEntry>, staged: Set<str>) {
+    let dead: Vec<BindKey> = []
+    for i in 0..digests.len() {
+        let k = digests.keys.get(i)
+        let keep = if entries.get_view(k) is .Some(entry) {
+            !staged.contains(UnitOrigin.path(entry.owner))
+        } else {
+            false
+        }
+        if !keep { dead.push(k.clone()) }
+    }
+    for k in dead { let _ = digests.remove(k) }
+}
+
+/// True when `RemoveFile` dropped a file whose `VisScope.Private` scope is still referenced by a
+/// synthetic companion owned by an untouched file (defense-in-depth alongside `derive_shadow_*`,
+/// including seeded indexes that carry `synth_by_file` without shadow tables).
+priv fn sv3_detached_synth_orphaned(ix: NameIndex, ops: Vec<DeltaOp>, staged: Set<str>) -> bool {
+    let removed: Set<str> = Set.new<str>()
+    for op in ops {
+        if op is DeltaOp.RemoveFile { path } && path != "" && ix.by_file.index_of_str_opt(path) is .None {
+            let _ = removed.insert_str_view(path)
+        }
+    }
+    if removed.len() == 0 { return false }
+    for i in 0..ix.synth_by_file.len() {
+        let owner = ix.synth_by_file.keys.get(i)
+        if staged.contains(owner) { continue }
+        for k in ix.synth_by_file.values.get(i) {
+            if k is BindKey.Item { scope: VisScope.Private { unit_path }, .. }
+                && unit_path != owner && removed.contains_str(unit_path)
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Drop `type_owners`, `owner_homes`, and `owner_seeds` entries owned by files being re-staged so deleting a type
+/// (or changing its kind or home) never leaves stale companion state across `stage_mounted`.
+priv fn sv3_drop_staged_type_owners(mut ix: NameIndex, infos: Vec<M1FileInfo>) {
+    if ix.type_owners.len() == 0 && ix.owner_homes.len() == 0 && ix.owner_seeds.len() == 0 { return }
+    for info in infos {
+        let file = UnitOrigin.path(info.origin)
+        if file == "" { continue }
+        let Option.Some(keys) = ix.by_file.lookup(file) else { continue }
+        for k in keys {
+            if ix.entries.get_view(k) is .Some(entry) && UnitOrigin.path(entry.owner) == file {
+                let _ = ix_forget_owner_lineage(mut ix, entry.lineage)
+            }
+        }
+    }
+}

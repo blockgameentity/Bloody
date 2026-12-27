@@ -1,0 +1,668 @@
+/// Fuel-bounded, witness-validated BIR inlining for the direct dev backend (`blood.emit`).
+///
+/// Splices eligible attached [[compiler.UnitLeaf]] bodies (already remapped into the unit's type,
+/// def, callee, const, and nominal tables) into direct `BirOp.Call` sites in up to
+/// [[INLINE_MAX_DEPTH]] waves bounded by [[INLINE_MAX_GROWTH]] total callee instructions.
+/// Supports by-value plain `Read`/`Move` parameters (materialized via `StorePlace` into fresh
+/// `Local` slots) and non-aliased root-slot `Inout` parameters (aliased directly to the caller's
+/// slot, including owning `buf<T>` slots when untouched by drops/takes/state changes).
+/// Single-return plain scalar/`bool`/`()` callees write `call.dst` directly via `BirOp.Copy`
+/// (`CopyReg(Inspect)`); multi-return or aggregate-return callees join through one fresh `res_slot`
+/// (`StorePlace` + `LoadPlace` with `Copy`). Every wave is validated independently by
+/// [[check_bir_rewrite_with_leaves]] (including full [[blood.prove.VerifiedModule.check_unit]]) and
+/// rolled back unchanged on refusal.
+namespace blood.emit;
+
+/// Maximum instruction count for an unmarked inline leaf candidate.
+pub const INLINE_MAX_INSTS: u64 = 32u64
+/// Maximum instruction count for an `@inline(always)` inline leaf candidate.
+pub const INLINE_ALWAYS_MAX_INSTS: u64 = 48u64
+/// Maximum block count for an unmarked inline leaf candidate.
+pub const INLINE_MAX_BLOCKS: u64 = 4u64
+/// Maximum block count for an `@inline(always)` inline leaf candidate.
+pub const INLINE_ALWAYS_MAX_BLOCKS: u64 = 8u64
+/// Maximum slot count for an inline leaf candidate.
+pub const INLINE_MAX_SLOTS: u64 = 96u64
+/// Maximum cumulative callee instructions inlined into one caller across all waves.
+pub const INLINE_MAX_GROWTH: u64 = 96u64
+/// Maximum nested inlining waves per caller.
+pub const INLINE_MAX_DEPTH: u64 = 2u64
+/// Maximum caller block count permitted for inlining (entry and post-wave).
+pub const INLINE_MAX_CALLER_BLOCKS: u64 = 512u64
+
+priv const IL_IDX_DUP: u64 = std.u64.MAX
+priv const IL_ELIG_UNCHECKED: u8 = 0u8
+priv const IL_ELIG_REJECT: u8 = 1u8
+priv const IL_ELIG_OK: u8 = 2u8
+
+priv struct IlLeafIndex {
+    priv by_def: Map<u32, u64>
+    priv state: Vec<u8>
+    priv info: Vec<Option<IlLeafInfo>>
+    priv unresolved: u64
+    priv min_cost: u64
+    priv min_blocks_plus1: u64
+}
+priv struct IlLeafInfo {
+    priv total_insts: u64
+    priv needs_res_slot: bool
+    priv is_inout_slot: Vec<bool>
+}
+
+priv struct IlSitePlan {
+    priv witness: InlineWitness
+    priv call_dst: u32
+    priv is_inout_slot: Vec<bool>
+    priv slot_map: Vec<u32>
+    priv reg_map: Vec<u32>
+    priv arg_regs: Vec<u32>
+    priv arg_slots: Vec<u32>
+    priv st_at_call: Vec<compiler.SlotState>
+}
+
+priv struct IlWaveLayout {
+    priv plans: Vec<IlSitePlan>
+    priv end_ns: u64
+    priv end_nr: u64
+    priv end_nb: u64
+    priv added: u64
+}
+
+priv fn il_ids_under(ids: Vec<u32>, lim: u64) -> bool {
+    for id in ids {
+        if id.to_u64() >= lim { break false }
+    } else { true }
+}
+
+priv fn il_is_simple_ret_ty(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let ti = ty.to_u64()
+    ti < types.len() && types[ti] is .Unit | .Bool | .Scalar
+}
+
+priv fn il_leaf_cost(total_insts: u64) -> u64 {
+    if total_insts == 0u64 { 1u64 } else { total_insts }
+}
+
+priv fn il_plain_rc() -> compiler.RcFlags {
+    compiler.RcFlags { borrowed: false, needs_zero: false }
+}
+
+priv fn il_leaf_matches_callee(lf: compiler.BirFunction, c: compiler.UnitCallee) -> bool {
+    if lf.def != c.def || lf.return_type != c.return_type || lf.params.len() != c.params.len() {
+        return false
+    }
+    if c.cold || c.caller_site || !(c.fails is .None) || !(lf.fails is .None) { return false }
+    if lf.inline_never || lf.target_features != 0u16 { return false }
+    if compiler.checks_contract(lf) || compiler.unit_name_is_step_uncounted(c.syms.unit_name) || compiler.unit_name_is_spin_loop_hint(c.syms.unit_name) || compiler.unit_name_is_frame_address(c.syms.unit_name) || compiler.unit_name_is_call_hint(c.syms.unit_name) {
+        return false
+    }
+    for i in 0..lf.params.len() {
+        if lf.params[i].ty != c.params[i].ty || !std.Eq.eq(lf.params[i].convention, c.params[i].convention) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn il_build_leaf_index(
+    callees: Vec<compiler.UnitCallee>,
+    leaves: Vec<compiler.UnitLeaf>,
+) -> IlLeafIndex {
+    let nl = leaves.len()
+    let callee_by_def = Map.with_capacity<u32, u64>(callees.len())
+    for ci in 0..callees.len() {
+        let d = callees[ci].def
+        let v = if callee_by_def.contains(d) { IL_IDX_DUP } else { ci }
+        callee_by_def.insert(d, v)
+    }
+    let leaf_by_sym = Map.with_capacity<str, u64>(nl)
+    let leaf_by_def = Map.with_capacity<u32, u64>(nl)
+    for li in 0..nl {
+        let sym = leaves[li].sym
+        let sv = if leaf_by_sym.contains(sym) { IL_IDX_DUP } else { li }
+        leaf_by_sym.insert_str_view(sym, sv)
+        let d = leaves[li].function.def
+        let dv = if leaf_by_def.contains(d) { IL_IDX_DUP } else { li }
+        leaf_by_def.insert(d, dv)
+    }
+    let by_def = Map.with_capacity<u32, u64>(nl)
+    for li in 0..nl {
+        let lf = leaves[li].function
+        let d = lf.def
+        let sym = leaves[li].sym
+        let .Some(ci) = callee_by_def.lookup(d) else { continue }
+        if ci == IL_IDX_DUP || callees[ci].syms.fn_sym.raw != sym { continue }
+        if leaf_by_sym.get_cloned(sym) != .Some(li) || leaf_by_def.lookup(d) != .Some(li) { continue }
+        if !il_leaf_matches_callee(lf, callees[ci]) { continue }
+        by_def.insert(d, li)
+    }
+    IlLeafIndex {
+        unresolved: by_def.len(),
+        by_def,
+        state: Vec.filled(nl, IL_ELIG_UNCHECKED),
+        info: Vec.filled(nl, Option<IlLeafInfo>.None),
+        min_cost: std.u64.MAX,
+        min_blocks_plus1: std.u64.MAX,
+    }
+}
+
+priv fn il_get_leaf_info(
+    mut idx: IlLeafIndex,
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    caller_def: u32,
+    caller_target_mask: u8,
+    li: u64,
+    callee: compiler.BirFunction,
+    mut loc: compiler.LocalOperands,
+) -> Option<IlLeafInfo> {
+    let st = idx.state[li]
+    if st == IL_ELIG_OK { return idx.info[li].clone() }
+    if st == IL_ELIG_REJECT { return .None }
+    if idx.unresolved > 0u64 { idx.unresolved -= 1u64 }
+    if compiler.classify_std_box_primitive_in_module(m, callee) is Option.Some {
+        idx.state[li] = IL_ELIG_REJECT
+        return .None
+    }
+    match il_leaf_eligible(m, mut vm, caller_def, caller_target_mask, callee, mut loc) {
+        .Some(inf) => {
+            let cost = il_leaf_cost(inf.total_insts)
+            if cost < idx.min_cost { idx.min_cost = cost }
+            let bp1 = callee.blocks.len() + 1u64
+            if bp1 < idx.min_blocks_plus1 { idx.min_blocks_plus1 = bp1 }
+            idx.state[li] = IL_ELIG_OK
+            idx.info[li] = .Some(inf.clone())
+            .Some(inf)
+        }
+        .None => {
+            idx.state[li] = IL_ELIG_REJECT
+            .None
+        }
+    }
+}
+
+priv fn il_budget_exhausted(idx: IlLeafIndex, added: u64, remaining_growth: u64, cur_nb: u64) -> bool {
+    if added >= remaining_growth || cur_nb + 2u64 > INLINE_MAX_CALLER_BLOCKS { return true }
+    if idx.unresolved == 0u64 {
+        let left = remaining_growth - added
+        if idx.min_cost == std.u64.MAX || left < idx.min_cost { return true }
+        if cur_nb + idx.min_blocks_plus1 > INLINE_MAX_CALLER_BLOCKS { return true }
+    }
+    false
+}
+
+priv fn il_ext_ok(ext: Vec<compiler.OpOperand>, nt: u64, nrefs: u64) -> bool {
+    for opnd in ext {
+        let ok = match opnd {
+            .Type { id } => id.to_u64() < nt
+            .Layout { id } | .Callee { id } | .Quote { id } | .Const { id } => id.to_u64() < nrefs
+        }
+        if !ok { break false }
+    } else { true }
+}
+
+priv fn il_callee_op_ok(
+    mut vm: blood.prove.VerifiedModule,
+    caller_def: u32,
+    callee: compiler.BirFunction,
+    is_inout_slot: Vec<bool>,
+    op: compiler.BirOp,
+) -> bool {
+    match op {
+        .CCall | .MakeStackFn | .MakeFn | .CallFn | .TestCheck | .QuoteDef | .PerfCounter
+        | .ContractBegin | .ContractEnd | .LendPlace | .UnwindBegin | .InterruptTake | .UnwindEnd | .TraceFail
+        | .ArenaSave | .ArenaRestore | .ArenaAllocSlice | .ArenaEmptySlice | .SiteHere
+        | .HostIo | .BufSlice | .BufStrView | .RtSliceFromParts | .RtBindBorrow | .SliceSub
+        | .StrSlice | .BufIntoStr | .BufDropFrom | .RtBufFromParts | .RtJobParts
+        | .TakeRec | .ConstructRec | .CellLoad | .CellStore | .AtomicAddr | .VolatileZero | .VolatileLoad | .VolatileStore
+        | .DropSlot => false
+        .TakeSlot { slot, .. } => !is_inout_slot[slot.to_u64()]
+        .BufGet { take, .. } => !take
+        .BufSet { taken, .. } => !taken
+        .Call { callee: c, args, .. } => {
+            if c == callee.def || c == caller_def { return false }
+            for a in args {
+                // `il_inst_slot_effect` does not model by-place moves, so reject them even on
+                // plain callee-local slots rather than triggering a post-wave rollback.
+                if a is .ByPlace { convention: .Move, .. } {
+                    return false
+                }
+            }
+            true
+        }
+        .StorePlace { place, .. } => {
+            let su = place.root.to_u64()
+            if is_inout_slot[su] && place.projections.len() == 0u64 {
+                vm.is_plain_ty(callee.slots[su].ty)
+            } else { true }
+        }
+        _ => true
+    }
+}
+
+priv fn il_callee_own_ok(
+    own_opt: Option<compiler.OwnershipOp>,
+    is_inout_slot: Vec<bool>,
+    cnr: u64,
+    cns: u64,
+    nt: u64,
+    nrefs: u64,
+    mut loc: compiler.LocalOperands,
+    mut ext: Vec<compiler.OpOperand>,
+) -> bool {
+    let .Some(own_op) = own_opt else { return true }
+    cbr_clear_locals(mut loc)
+    compiler.BirIds.push_locals(own_op, mut loc)
+    if !il_ids_under(loc.defs, cnr) || !il_ids_under(loc.reads, cnr) || !il_ids_under(loc.slots, cns) {
+        return false
+    }
+    ext.clear()
+    compiler.BirIds.push_operands(own_op, mut ext)
+    if !il_ext_ok(ext, nt, nrefs) { return false }
+    match own_op {
+        .Copy { access: .Root { .. }, .. } | .CopyReg { src: .Inspect { .. }, .. } => true
+        .Take { access: .Root { at }, .. } => at.projections.len() == 0u64 && !is_inout_slot[at.root.to_u64()]
+        _ => false
+    }
+}
+
+priv fn il_leaf_eligible(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    caller_def: u32,
+    caller_target_mask: u8,
+    callee: compiler.BirFunction,
+    mut loc: compiler.LocalOperands,
+) -> Option<IlLeafInfo> {
+    if callee.def == caller_def || callee.cold || callee.inline_never || callee.target_features != 0u16
+        || callee.uses_arena || callee.signal_safe
+        || !(callee.budget is .None) || !(callee.export_name is .None) || !(callee.fails is .None)
+        || compiler.checks_contract(callee)
+        || callee.wired.len() != 0u64 || callee.needs.len() != 0u64 || callee.call_caps.len() != 0u64
+        || (callee.target_mask & caller_target_mask) != caller_target_mask
+    {
+        return .None
+    }
+    let .Some(cown) = callee.counted else { return .None }
+    if !compiler.counted_bounds_ok(cown, callee) { return .None }
+    let max_insts = if callee.always_inline { INLINE_ALWAYS_MAX_INSTS } else { INLINE_MAX_INSTS }
+    let max_blocks = if callee.always_inline { INLINE_ALWAYS_MAX_BLOCKS } else { INLINE_MAX_BLOCKS }
+    let cnb = callee.blocks.len()
+    if cnb == 0u64 || cnb > max_blocks { return .None }
+    if !vm.is_plain_ty(callee.return_type) { return .None }
+
+    let cns = callee.slots.len()
+    if cns > INLINE_MAX_SLOTS { return .None }
+    let cnr = callee.reg_types.len()
+    let nt = m.types.len()
+    let nrefs = m.refs.len()
+    for si in 0..cns {
+        let sl = callee.slots[si]
+        if sl.id.to_u64() != si || sl.ty.to_u64() >= nt || sl.guarded || !(sl.ownership is .Ordinary)
+            || cown.slots[si].borrowed || cown.slots[si].needs_zero
+        {
+            return .None
+        }
+    }
+    let is_param_slot: Vec<bool> = Vec.filled(cns, false)
+    let is_inout_slot: Vec<bool> = Vec.filled(cns, false)
+    for p in callee.params {
+        let su = p.slot.to_u64()
+        if su >= cns || is_param_slot[su] || callee.slots[su].ty != p.ty { return .None }
+        is_param_slot[su] = true
+        let ok = match p.convention {
+            .Read => callee.slots[su].kind is .ParamValue | .ParamBorrow && vm.is_plain_ty(p.ty)
+            .Move => callee.slots[su].kind is .ParamSink | .ParamValue && vm.is_plain_ty(p.ty)
+            .Inout => { is_inout_slot[su] = true; callee.slots[su].kind is .ParamInout }
+        }
+        if !ok { return .None }
+    }
+    for si in 0..cns {
+        if !is_param_slot[si] && (!(callee.slots[si].kind is .Local | .Temp) || !vm.is_plain_ty(callee.slots[si].ty)) {
+            return .None
+        }
+    }
+    for ri in 0..cnr {
+        if !vm.is_plain_ty(callee.reg_types[ri]) || cown.regs[ri].borrowed || cown.regs[ri].needs_zero {
+            return .None
+        }
+    }
+
+    let ext: Vec<compiler.OpOperand> = []
+    let succs: Vec<u32> = []
+    let total_insts: u64 = 0u64
+    let total_rets: u64 = 0u64
+    for cbi in 0..cnb {
+        let blk = callee.blocks[cbi]
+        if blk.id.to_u64() != cbi { return .None }
+        let ni = blk.insts.len()
+        total_insts += ni
+        if total_insts > max_insts { return .None }
+        succs.clear()
+        compiler.term_push_succs(blk.term, mut succs)
+        if !il_ids_under(succs, cnb) { return .None }
+        cbr_clear_locals(mut loc)
+        compiler.BirIds.push_locals(blk.term, mut loc)
+        if !il_ids_under(loc.reads, cnr) || !il_ids_under(loc.defs, cnr) || !il_ids_under(loc.slots, cns) {
+            return .None
+        }
+        if blk.term is .Interrupt { return .None }
+        if blk.term is .Return { value, .. } {
+            if callee.reg_types[value.to_u64()] != callee.return_type { return .None }
+            total_rets += 1u64
+        }
+        let cob = cown.blocks[cbi]
+        for cii in 0..ni {
+            for ch in cob.insts[cii].changes {
+                if is_inout_slot[ch.slot.to_u64()] { return .None }
+            }
+            let inst = blk.insts[cii]
+            cbr_clear_locals(mut loc)
+            compiler.BirIds.push_locals(inst.op, mut loc)
+            if !il_ids_under(loc.defs, cnr) || !il_ids_under(loc.reads, cnr)
+                || !il_ids_under(loc.slots, cns) || !il_ids_under(loc.writes, cns)
+            {
+                return .None
+            }
+            ext.clear()
+            compiler.BirIds.push_operands(inst.op, mut ext)
+            if !il_ext_ok(ext, nt, nrefs) { return .None }
+            if !il_callee_op_ok(mut vm, caller_def, callee, is_inout_slot, inst.op) { return .None }
+            if !il_callee_own_ok(inst.ownership, is_inout_slot, cnr, cns, nt, nrefs, mut loc, mut ext) {
+                return .None
+            }
+        }
+    }
+
+    let reached = cbr_reachable_blocks(callee)
+    let reach_rets: u64 = 0u64
+    for cbi in 0..cnb {
+        if !reached[cbi] { continue }
+        let blk = callee.blocks[cbi]
+        let ent = cown.blocks[cbi].entry
+        if !qo_is_trap_filler(blk, ent) {
+            for si in 0..cns {
+                if is_inout_slot[si] && !(ent[si] is .Init) { return .None }
+            }
+        }
+        if blk.term is .Return { reach_rets += 1u64 }
+    }
+    if reach_rets == 0u64 { return .None }
+    let needs_res_slot = total_rets != 1u64 || !il_is_simple_ret_ty(m.types, callee.return_type)
+    .Some(IlLeafInfo { total_insts, needs_res_slot, is_inout_slot })
+}
+
+/// Borrowed caller, call-site coordinates, and selected leaf callee for `il_build_site_plan`.
+@derive(Copy)
+priv struct IlSiteTarget {
+    priv caller: view compiler.BirFunction
+    priv bo: view compiler.FnOwnership
+    priv bi: u64
+    priv ii: u64
+    priv li: u64
+    priv callee: view compiler.BirFunction
+    priv info: view IlLeafInfo
+}
+
+priv fn il_build_site_plan(
+    mut vm: blood.prove.VerifiedModule,
+    site: IlSiteTarget,
+    move st_at_call: Vec<compiler.SlotState>,
+    cur_ns: u64,
+    cur_nr: u64,
+    cur_nb: u64,
+) -> Option<(IlSitePlan, u64, u64, u64)> {
+    let inst = site.caller.blocks[site.bi].insts[site.ii]
+    if !(inst.ownership is .None) || !cbr_io_empty(site.bo.blocks[site.bi].insts[site.ii]) { return .None }
+    let .Call { dst, callee: callee_def, args } = inst.op else { return .None }
+    if callee_def != site.callee.def || args.len() != site.callee.params.len() { return .None }
+    let old_ns = site.caller.slots.len()
+    let old_nr = site.caller.reg_types.len()
+    if dst.to_u64() >= old_nr || site.caller.reg_types[dst.to_u64()] != site.callee.return_type
+        || site.bo.regs[dst.to_u64()].borrowed || site.bo.regs[dst.to_u64()].needs_zero
+    {
+        return .None
+    }
+
+    let cns = site.callee.slots.len()
+    let cnr = site.callee.reg_types.len()
+    let cnb = site.callee.blocks.len()
+    let inout_target: Vec<u32> = Vec.filled(cns, std.u32.MAX)
+    let seen_caller_slots: Vec<u32> = []
+    for pi in 0..args.len() {
+        let param = site.callee.params[pi]
+        match args[pi] {
+            .ByValue { reg, convention } => {
+                let ru = reg.to_u64()
+                if !(convention is .Read | .Move) || !std.Eq.eq(convention, param.convention)
+                    || ru >= old_nr || site.caller.reg_types[ru] != param.ty
+                    || site.bo.regs[ru].borrowed || site.bo.regs[ru].needs_zero
+                    || !vm.is_plain_ty(param.ty)
+                {
+                    return .None
+                }
+            }
+            .ByPlace { place, convention } => {
+                let su = place.root.to_u64()
+                if !(convention is .Inout) || !(param.convention is .Inout)
+                    || place.projections.len() != 0u64 || su >= old_ns
+                    || cbr_u32_vec_contains(seen_caller_slots, place.root)
+                {
+                    return .None
+                }
+                let csl = site.caller.slots[su]
+                if csl.ty != param.ty || csl.guarded || !(csl.ownership is .Ordinary)
+                    || csl.kind is .ParamBorrow || site.bo.slots[su].borrowed || site.bo.slots[su].needs_zero
+                    || !(st_at_call[su] is .Init)
+                {
+                    return .None
+                }
+                seen_caller_slots.push(place.root)
+                inout_target[param.slot.to_u64()] = place.root
+            }
+        }
+    }
+
+    let slot_map: Vec<u32> = Vec.filled(cns, 0u32)
+    let next_ns = cur_ns
+    for si in 0..cns {
+        if site.info.is_inout_slot[si] {
+            slot_map[si] = inout_target[si]
+        } else {
+            slot_map[si] = next_ns.to_u32()
+            next_ns += 1u64
+        }
+    }
+    let res_slot: Option<u32> = if site.info.needs_res_slot {
+        let rs = next_ns.to_u32()
+        next_ns += 1u64
+        .Some(rs)
+    } else { .None }
+    let next_nr = cur_nr + cnr
+    let entry_block = cur_nb.to_u32()
+    let cont_block = (cur_nb + cnb).to_u32()
+    let next_nb = cur_nb + cnb + 1u64
+    let reg_map: Vec<u32> = [(cur_nr + ri).to_u32() for ri in 0..cnr]
+    let arg_regs: Vec<u32> = []
+    let arg_slots: Vec<u32> = []
+    for pi in 0..args.len() {
+        if args[pi] is .ByValue { reg, .. } {
+            arg_regs.push(reg)
+            arg_slots.push(slot_map[site.callee.params[pi].slot.to_u64()])
+        }
+    }
+    let witness = InlineWitness {
+        call_block: site.bi.to_u32(),
+        call_inst: site.ii.to_u32(),
+        callee_def,
+        leaf_idx: site.li.to_u32(),
+        entry_block,
+        cont_block,
+        slot_base: cur_ns.to_u32(),
+        reg_base: cur_nr.to_u32(),
+        res_slot,
+    }
+    .Some((
+        IlSitePlan {
+            witness,
+            call_dst: dst,
+            is_inout_slot: site.info.is_inout_slot.clone(),
+            slot_map,
+            reg_map,
+            arg_regs,
+            arg_slots,
+            st_at_call,
+        },
+        next_ns,
+        next_nr,
+        next_nb,
+    ))
+}
+
+priv fn il_plan_wave(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    f: compiler.BirFunction,
+    bo: compiler.FnOwnership,
+    leaves: Vec<compiler.UnitLeaf>,
+    mut idx: IlLeafIndex,
+    min_block: u64,
+    remaining_growth: u64,
+    mut loc: compiler.LocalOperands,
+) -> IlWaveLayout {
+    let nb = f.blocks.len()
+    let cur_ns = f.slots.len()
+    let cur_nr = f.reg_types.len()
+    let cur_nb = nb
+    let added: u64 = 0u64
+    let plans: Vec<IlSitePlan> = []
+    if nb > INLINE_MAX_CALLER_BLOCKS || min_block >= nb || idx.by_def.len() == 0u64
+        || il_budget_exhausted(idx, added, remaining_growth, cur_nb)
+    {
+        return IlWaveLayout { plans, end_ns: cur_ns, end_nr: cur_nr, end_nb: cur_nb, added }
+    }
+    let reached = cbr_reachable_blocks(f)
+    for bi in min_block..nb {
+        if il_budget_exhausted(idx, added, remaining_growth, cur_nb) { break }
+        if !reached[bi] { continue }
+        let blk = f.blocks[bi]
+        let bob = bo.blocks[bi]
+        let st = bob.entry.clone()
+        for ii in 0..blk.insts.len() {
+            if il_budget_exhausted(idx, added, remaining_growth, cur_nb) { break }
+            let inst = blk.insts[ii]
+            if inst.op is .Call { callee: callee_def, .. } {
+                if idx.by_def.lookup(callee_def) is .Some(li) {
+                    let callee = leaves[li].function
+                    let cnb = callee.blocks.len()
+                    if cur_nb + cnb + 1u64 <= INLINE_MAX_CALLER_BLOCKS {
+                        if il_get_leaf_info(mut idx, m, mut vm, f.def, f.target_mask, li, callee, mut loc) is .Some(info) {
+                            let cost = il_leaf_cost(info.total_insts)
+                            if added + cost <= remaining_growth {
+                                let site = IlSiteTarget { caller: f, bo, bi, ii, li, callee, info }
+                                if il_build_site_plan(mut vm, site, move st.clone(), cur_ns, cur_nr, cur_nb) is .Some((plan, nns, nnr, nnb)) {
+                                    plans.push(plan)
+                                    cur_ns = nns
+                                    cur_nr = nnr
+                                    cur_nb = nnb
+                                    added += cost
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            il_apply_caller_changes(bob.insts, ii, mut st)
+        }
+    }
+    IlWaveLayout { plans, end_ns: cur_ns, end_nr: cur_nr, end_nb: cur_nb, added }
+}
+
+/// Validate `f` and build the leaf index, returning `.None` when inlining has no eligible work.
+priv fn il_prepare_leaf_index(
+    f: compiler.BirFunction,
+    callees: Vec<compiler.UnitCallee>,
+    leaves: Vec<compiler.UnitLeaf>,
+) -> Option<IlLeafIndex> {
+    let nb0 = f.blocks.len()
+    if nb0 == 0u64 || nb0 > INLINE_MAX_CALLER_BLOCKS || callees.len() == 0u64 || leaves.len() == 0u64 {
+        return .None
+    }
+    let .Some(own0) = f.counted else { return .None }
+    if !compiler.counted_bounds_ok(own0, f) { return .None }
+    for bi in 0..nb0 {
+        if f.blocks[bi].id.to_u64() != bi { return .None }
+    }
+    for si in 0..f.slots.len() {
+        if f.slots[si].id.to_u64() != si { return .None }
+    }
+    let idx = il_build_leaf_index(callees, leaves)
+    if idx.by_def.len() == 0u64 { return .None }
+    .Some(idx)
+}
+
+priv fn quick_opt_inline_vm_with_idx(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    mut f: compiler.BirFunction,
+    callees: Vec<compiler.UnitCallee>,
+    leaves: Vec<compiler.UnitLeaf>,
+    move idx: IlLeafIndex,
+) -> QuickOptResult {
+    let loc = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    let all_witnesses: Vec<RewriteWitness> = []
+    let total_added: u64 = 0u64
+    let min_block: u64 = 0u64
+
+    for _ in 0..INLINE_MAX_DEPTH {
+        let cur_nb = f.blocks.len()
+        if cur_nb > INLINE_MAX_CALLER_BLOCKS || il_budget_exhausted(idx, total_added, INLINE_MAX_GROWTH, cur_nb) { break }
+        let .Some(bo) = f.counted else { break }
+        let layout = il_plan_wave(m, mut vm, f, bo, leaves, mut idx, min_block, INLINE_MAX_GROWTH - total_added, mut loc)
+        if layout.plans.len() == 0u64 { break }
+        let wave_added = layout.added
+        let wave_witnesses: Vec<RewriteWitness> = [.Inline(p.witness) for p in layout.plans]
+        let .Some(cand) = il_apply_wave(f, bo, layout, leaves) else { break }
+        if check_bir_rewrite_with_leaves_vm(m, mut vm, f, cand, wave_witnesses, callees, leaves) is .Some {
+            break
+        }
+        f = cand
+        for w in wave_witnesses { all_witnesses.push(w.clone()) }
+        total_added += wave_added
+        min_block = cur_nb
+    }
+    QuickOptResult { changed: all_witnesses.len() > 0u64, witnesses: all_witnesses }
+}
+
+/// Run fuel-bounded, witness-validated BIR inlining on `f` against `m`, `callees`, and `leaves`
+/// for up to [[INLINE_MAX_DEPTH]] waves (capped at [[INLINE_MAX_GROWTH]] added callee instructions).
+/// Callers must ensure `steps is .Off` (and empty `wired`/`call_caps`/`budget` on `f`).
+/// Spliced instructions and traps preserve their callee-local `origin` so the direct dev backend
+/// attributes traps and nested `requires` caller blame to the inlined callee's own site table.
+/// Each wave is validated independently by [[check_bir_rewrite_with_leaves]] and rolled back on
+/// refusal, preserving any earlier validated wave.
+priv fn quick_opt_inline_vm(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    mut f: compiler.BirFunction,
+    callees: Vec<compiler.UnitCallee>,
+    leaves: Vec<compiler.UnitLeaf>,
+) -> QuickOptResult {
+    let .Some(idx) = il_prepare_leaf_index(f, callees, leaves) else {
+        return QuickOptResult { changed: false, witnesses: [] }
+    }
+    quick_opt_inline_vm_with_idx(m, mut vm, mut f, callees, leaves, move idx)
+}
+
+priv fn quick_opt_inline(
+    m: compiler.BirModule,
+    mut f: compiler.BirFunction,
+    callees: Vec<compiler.UnitCallee>,
+    leaves: Vec<compiler.UnitLeaf>,
+) -> QuickOptResult {
+    let .Some(idx) = il_prepare_leaf_index(f, callees, leaves) else {
+        return QuickOptResult { changed: false, witnesses: [] }
+    }
+    let .Some(vm) = cbr_open_vm(m) else { return QuickOptResult { changed: false, witnesses: [] } }
+    quick_opt_inline_vm_with_idx(m, mut vm, mut f, callees, leaves, move idx)
+}

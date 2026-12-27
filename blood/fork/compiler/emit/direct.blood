@@ -1,0 +1,833 @@
+/// Single-path sharded LLVM emission over a `ShardPlan`:
+/// public emission contracts, `ReceiptBank` glue index/def caching, `emit_closed_shards`
+/// orchestration, and missed-shard object compilation + receipt sealing.
+namespace blood.emit;
+
+/// One missed function unit payload supplied only for missed `FnShard` buckets.
+@derive(bind.Pack)
+pub struct DirectFnUnit {
+    fname: str
+    id: blood.link.UnitId
+    content: blood.Hash
+    unit: blood.Unit
+    unit_refs: Vec<Option<blood.Hash>>
+    refs: Vec<Option<blood.link.DefRef>>
+    counted: bool
+    pub step_impure: bool
+    source: Option<compiler.UnitSource> = Option<compiler.UnitSource>.None
+    /// A release move specialization retains the base function's expression and binder indices.
+    source_base: Option<blood.link.UnitId> = .None
+    uses_arena_cone: bool = true
+    uses_frame_cone: bool = true
+    elide_heap_deadline: bool = false
+    content_digest: blood.Hash = blood.zero_hash()
+}
+
+/// What the shard emitter works over: the roots and reachable graph a close walked
+/// (`ClosedBundle.graph_nodes`), which prove a unit shard-private, and the object shards
+/// `emit_build_fn_shards` cut it into. A link keeps one for its next patch.
+@derive(bind.Pack)
+pub struct ShardPlan {
+    roots: blood.query.RootSpec
+    target: str
+    nodes: Vec<blood.query.ClosedNodeEntry>
+    shards: Vec<ShardSpec>
+}
+
+/// `closed`'s plan before its shards are cut: what a fresh link keeps.
+pub fn ShardPlan.of(closed: blood.query.ClosedBundle) -> ShardPlan {
+    ShardPlan { roots: closed.roots(), target: closed.target.clone(), nodes: closed.graph_nodes.clone(), shards: [] }
+}
+
+/// Inputs accompanying a `ShardPlan` for `emit_closed_shards` (zero `World`).
+pub struct DirectEmitInput {
+    purpose: blood.drive_core.EmitPurpose
+    cc_path: str
+    cc: CcIdentity
+    objs_dir: str
+    table: EmitFrozenTable
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>
+    const_units: Map<u8, Vec<EmittedUnit>>
+    rt_unit: EmittedUnit
+    entry_unit: EmittedUnit
+    workers: u64 = 8u64
+    /// Host `.o` cache this emit may reuse, and publish into unless `host_cache_access` is
+    /// `ReadOnly`; callers thread it from `EmitConfig.host_cache` (the CLI's resolved `BLOOD_OBJ_CACHE`).
+    host_cache: Option<str> = Option<str>.None
+    host_cache_access: HostCacheAccess = HostCacheAccess.ReadWrite
+    /// Optional read-only prebuilt object directory (e.g. `<std-store>/objs`), probed by portable
+    /// `backing_obj_name` (`b<hex>.o`, excluding host `CcIdentity.version`) before `host_cache`.
+    /// Hits are kept under their own `b<hex>.o` backing name without mutating the backing inode or
+    /// populating `o<hex>.o` local/host-cache slots, and are bypassed for `cold_oracle`, profile,
+    /// remarks, PGO, LTO, sanitized builds, and unverified compiler identities.
+    backing_objs: Option<str> = Option<str>.None
+    /// Unrendered `RtShard`/`ConstShard` inputs: `rt_unit` then carries only its key and
+    /// `const_units` is empty, so a receipt hit renders nothing.
+    pending: Option<PendingShards> = Option.None
+    /// `blood profile`: clang also writes each object's optimization record (`EmitConfig.remarks`).
+    remarks: bool = false
+    /// DWARF location mode: `Profile` for `blood profile`, `Lines` for `blood build --symbols`,
+    /// `Off` for every other Release/Dev/Test emit.
+    locate: compiler.LocateMode = compiler.LocateMode.Off
+    /// Active sanitizer threaded into each `UnitInput` and folded into shard/receipt/cc keys.
+    sanitizer: compiler.Sanitizer = compiler.Sanitizer.None
+    /// Pre-built `ShardDepIndex` from `emit_build_fn_shards` (avoids rebuilding it for release leaves).
+    dep_index: Option<ShardDepIndex> = Option.None
+    /// Pre-scanned eligible release leaf summaries from `emit_scan_flags` (avoids re-decoding 13k units).
+    leaf_cands: Option<Vec<LeafCandSummary>> = Option.None
+    /// Each unit's direct `(callee, call sites, loop call sites)` from the cached scan, so release leaf
+    /// selection counts tier-2 call sites without decoding bodies; `None` decodes them as before.
+    call_sites: Option<Map<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>> = Option.None
+    /// Each scanned unit's `MakeFn`/`MakeStackFn` targets (non-empty lists only), so shard-private
+    /// linkage reads which units are address-taken without decoding a body; `None` decodes them.
+    make_fn_targets: Option<Map<blood.link.UnitId, Vec<blood.link.UnitId>>> = Option.None
+    /// The release leaf plan a patch replays from its link's `LeafRecipe` (`patch_leaf_plan`).
+    /// None selects it from `fn_units`, which must then hold every unit.
+    leaf_plan: Option<ReleaseLeafPlan> = Option.None
+    /// Cross-shard leaf-mirroring budget policy; `StdArchive` is set only for precompiled
+    /// `.Release` `std` archives so tiny marked helpers are not evicted in 64-way buckets.
+    priv leaf_policy: LeafPolicy = .Program
+    /// Concrete units carrying an `export_name` (`@export` / `@c_fn`), populated in Release LTO
+    /// builds so LTO leaf suppression keeps cross-shard leaves only for buckets holding an export
+    /// (preserving `export_is_pure_leaf` and `export_is_trap_free_leaf_opt` for C wrappers).
+    /// Empty outside Release LTO or when none exist.
+    export_units: Vec<blood.link.UnitId> = []
+    /// Read-only archived `std` units removed from `plan.shards` and `fn_units` by
+    /// `apply_std_archive_filter`. Kept out of emitted shards so canonical definitions link from
+    /// `libblood_std.a`, while release leaf planning treats them as a distinct foreign bucket
+    /// (`available_externally` mirrors and closed-world `GlobalBufFacts`). Cleared once
+    /// `leaf_plan` is built or in `emit_release_direct_input`.
+    foreign_leaf_units: Vec<DirectFnUnit> = []
+    /// A cold-oracle run (`BLOOD_QUERY_V2_COLD=1`, `BLOOD_VERIFY`): never read and
+    /// never write ordinary object receipts, so the oracle cannot be answered by them.
+    cold_oracle: bool = false
+    /// Retain each compiled unit's `.ll` IR text in `DirectEmitResult.plan` after compilation.
+    /// Ephemeral banks (`blood emit-ir`) and `BLOOD_KEEP_STAGE=1` also preserve IR; production
+    /// builds clear `.ll` strings immediately so linking does not hold megabytes of IR live.
+    keep_ir: bool = false
+}
+
+/// Minimum fresh shard count at which `emit_closed_shards` trims freed wave/table heap pages
+/// before spawning parallel `clang` children (keeps small incremental builds zero-overhead).
+/// A batch that compiles wholly in-process under `CcBackend.LibLlvm` spawns no child and skips
+/// the trim ([[emit_trim_before_compile]]).
+priv const EMIT_TRIM_MIN_SHARDS: u64 = 16u64
+
+/// Minimum pooled glue definitions at which [[emit_sort_glue_buckets]] sorts buckets across
+/// `PoolTasks` rather than on the calling thread.
+priv const EMIT_GLUE_SORT_PAR_MIN: u64 = 64u64
+
+/// One constant in a `ConstShard` bucket: its file name, its emit input, that input's key,
+/// and the link unit it was built for when known (so release shards can mirror it).
+pub struct ConstShardRow { name: str, input: compiler.ConstUnitInput, key: compiler.DefHash, id: Option<blood.link.UnitId> = Option.None }
+
+/// `RtShard` and `ConstShard` inputs `emit_closed_shards` renders to IR only when a receipt misses.
+pub struct PendingShards {
+    rt: compiler.RtInput
+    consts: Map<u8, Vec<ConstShardRow>>
+    process: bool = false
+    arena_pre_adopt: bool = false
+}
+
+/// Object paths in link order, reuse counts, the measured compilation interval
+/// and the recipe that selected a release build's leaves.
+pub struct DirectEmitResult {
+    plan: EmitPlan
+    objects: Vec<str>
+    hits: u64
+    misses: u64
+    compiled: u64
+    cc_start_ns: u64
+    cc_ns: u64
+    leaves: Option<LeafRecipe> = Option.None
+    /// Where this emit's wall time went outside the native compile, and why its shards missed.
+    breakdown: blood.drive_core.EmitProfile = blood.drive_core.EmitProfile {}
+    /// Verified precompiled `std` static archive to append last to `LinkPlan.objects`, when at
+    /// least one archived `std` unit was skipped from this emit.
+    std_archive: Option<str> = Option.None
+    /// Aggregated PGO staleness findings from every object this emit compiled or reused under
+    /// `--pgo=use`; empty when the compile did not use a profile.
+    pgo: PgoReport = PgoReport {}
+}
+
+priv const EMIT_SHARD_LOCATE_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.shard.locate.v1")
+
+/// Stream-fold `locate` and (for `LocateMode.Profile`) member/leaf `UnitSource` payloads into
+/// `spec_digest` without cloning `spec.members` or `UnitSource` entries.
+priv fn emit_shard_digest_with_locate_sources(
+    spec_digest: blood.Hash,
+    spec: ShardSpec,
+    locate: compiler.LocateMode,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    rl: Option<ReleaseLeafPlan>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    has_sources: bool,
+    mut buf: Vec<u8>,
+    mut hasher: std.hash.Blake3,
+) -> blood.Hash {
+    buf.clear()
+    hasher.reset()
+    bind.Pack.pack(spec_digest, mut buf.items)
+    bind.Pack.pack(locate, mut buf.items)
+    // Lines already includes the member and leaf sources through emit_fold_shard_sources.
+    if locate is compiler.LocateMode.Profile && spec.kind is ShardKind.FnShard { bucket } {
+        for m in spec.members {
+            if fn_units.get_view(m) is Option.Some { value: fu } {
+                bind.Pack.pack(fu.fname, mut buf.items)
+                emit_pack_unit_source(fu, sources, has_sources, mut buf)
+                emit_stream_flush(mut buf, mut hasher)
+            }
+        }
+        if rl is Option.Some { value: rlp } {
+            if rlp.leaf_idxs_by_bucket.get_view(bucket) is Option.Some { value: idxs } {
+                for pi in idxs.view_of() {
+                    if pi.to_u64() < rlp.leaf_pool.len() {
+                        let lfu = rlp.leaf_pool[pi.to_u64()]
+                        bind.Pack.pack(lfu.fname, mut buf.items)
+                        emit_pack_unit_source(lfu, sources, has_sources, mut buf)
+                        emit_stream_flush(mut buf, mut hasher)
+                    }
+                }
+            }
+        }
+    }
+    if buf.len() > 0u64 { hasher.update(buf.view_of()) }
+    blood.hash_from_bytes(hasher.finish())
+}
+
+/// Fold `locate` and member/leaf `UnitSource` payloads into a `FnShard`'s `spec_digest`.
+priv fn emit_shard_spec_with_locate(spec: ShardSpec, locate: compiler.LocateMode, fn_units: Map<blood.query.CloseNode, DirectFnUnit>, rl: Option<ReleaseLeafPlan>) -> ShardSpec {
+    let empty = Map.new<blood.link.UnitId, compiler.UnitSource>()
+    let buf: Vec<u8> = []
+    let hasher = std.hash.Blake3.derive_key_from_cv(EMIT_SHARD_LOCATE_CV)
+    emit_shard_spec_with_digest(spec, emit_shard_digest_with_locate_sources(spec.spec_digest, spec, locate, fn_units, rl, empty, false, mut buf, mut hasher))
+}
+
+/// Fold `sanitizer` into `spec_digest` so sanitized receipts never collide with unsanitized ones
+/// (or across sanitizers). Returns `spec_digest` unchanged for `Sanitizer.None`.
+priv fn emit_shard_digest_with_sanitizer(spec_digest: blood.Hash, sanitizer: compiler.Sanitizer) -> blood.Hash {
+    if !sanitizer.is_enabled() { return spec_digest }
+    let buf: Vec<u8> = []
+    bind.Pack.pack(spec_digest, mut buf.items)
+    bind.Pack.pack(sanitizer, mut buf.items)
+    blood.digest("b2.shard.sanitizer.v1", buf.view_of())
+}
+
+/// Fold `sanitizer` into a `FnShard`'s `spec_digest` so sanitized receipts never collide with
+/// unsanitized ones (or across sanitizers). Returns `spec` unchanged for `Sanitizer.None`.
+priv fn emit_shard_spec_with_sanitizer(spec: ShardSpec, sanitizer: compiler.Sanitizer) -> ShardSpec {
+    emit_shard_spec_with_digest(spec, emit_shard_digest_with_sanitizer(spec.spec_digest, sanitizer))
+}
+
+/// Charges one object batch's compiles and its reuse by source to an emit breakdown.
+priv fn emit_charge_obj_counts(mut bd: blood.drive_core.EmitProfile, run: CompileObjectsResult) {
+    bd.compiled += run.compiled
+    bd.obj_local_hits += run.local_hits
+    bd.obj_backing_hits += run.backing_hits
+    bd.obj_host_hits += run.host_hits
+    bd.obj_host_misses += run.host_misses
+}
+
+/// Cold, bankless shard assembly: the same verified workers, glue pool and unit
+/// materialization `emit_closed_shards_v1_legacy` uses, without a bank, a seal or a shared object cache.
+/// `skip_empty_glue` keeps a bankless build from invoking clang for an empty glue bucket.
+/// A located build (`--symbols`, profile) renders each function shard under `inp.locate`.
+pub fn emit_direct_cold_shards(plan: ShardPlan, mut inp: DirectEmitInput, skip_empty_glue: bool) -> EmitPlan fails { EmitFault } {
+    emit_direct_cold_plan(plan, mut inp, skip_empty_glue)?.0
+}
+
+/// The one glue pool a cold plan rendered its glue buckets from: every hoisted body and support
+/// row, and the content key (`ParGlueRef.def`) each symbol was first pooled under, in the order the
+/// built shards are returned. A receipt build keys its glue buckets from it instead of pooling
+/// every shard's glue a second time.
+pub struct DirectColdGlue { pool: GluePool, refs: Map<str, blood.Hash> }
+
+/// `emit_direct_cold_shards` and the per-bucket glue each function shard hoisted, so a receipt
+/// can carry the glue bodies its cached function calls into, and the pool they were merged into.
+pub fn emit_direct_cold_plan(plan: ShardPlan, mut inp: DirectEmitInput, skip_empty_glue: bool) -> (EmitPlan, Vec<DirectBuiltShard>, DirectColdGlue) fails { EmitFault } {
+    if inp.sanitizer.is_enabled() {
+        inp.table.emitter = compiler.unit_emitter_id_sanitizer(inp.table.emitter, inp.sanitizer)
+    }
+    let taken_leaves: Option<ReleaseLeafPlan> = std.mem.replace<Option<ReleaseLeafPlan>>(mut inp.leaf_plan, Option.None)
+    let leaves: Option<ReleaseLeafPlan> = if inp.purpose is blood.drive_core.EmitPurpose.Release {
+        Option.Some { value: match taken_leaves {
+            Option.Some { value: rlp } => rlp
+            Option.None => emit_direct_plan_release_leaves(plan, mut inp)?
+        } }
+    } else { Option.None }
+    emit_release_prep_inputs(mut inp)
+    let fn_idxs: Vec<u64> = []
+    for i: u64 in 0..plan.shards.len() {
+        if plan.shards[i].kind is ShardKind.FnShard { .. } { fn_idxs.push(i) }
+    }
+    let built: Vec<DirectBuiltShard> = if fn_idxs.len() == 0u64 {
+        inp.fn_units = Map.new()
+        leaves = Option.None
+        inp.table = emit_empty_frozen_table(inp.table)
+        Vec.new<DirectBuiltShard>()
+    } else {
+        emit_direct_run_fn_specs_take(
+            mut inp.table, plan.shards, fn_idxs, mut inp.fn_units, mut leaves,
+            inp.locate, inp.sanitizer, direct_emit_opt_mode(inp.cc), inp.workers,
+        )?
+    }
+    let pool = GluePool {}
+    let glue_keys = Map.new<str, blood.Hash>()
+    let n_built = built.len()
+    let fns = Map.with_capacity<ShardBucket, EmittedUnit>(n_built)
+    let renders: u64 = 0
+    let built_shards: Vec<DirectBuiltShard> = Vec.with_capacity(n_built)
+    while built.len() > 0 {
+        let b = built.pop() ?? break
+        renders += b.renders
+        emit_record_glue_pool_keyed(mut pool, mut glue_keys, b.glue_defs, b.glue_refs, b.glue_support)?
+        let ir = std.mem.replace<str>(mut b.ir, "")
+        fns.insert(b.bucket, EmittedUnit { name: b.name.clone(), ir: move ir, key: b.key, bytes_hex: b.bytes_hex.clone(), shared: [] })
+        built_shards.push(move b)
+    }
+    let total_defs = pool.defs.len()
+    let glue_cap = total_defs / EMIT_GLUE_SHARD_COUNT.to_u64()
+    let glue: Vec<Vec<compiler.IrGlueDef>> = [Vec.with_capacity<compiler.IrGlueDef>(glue_cap) for _i in 0..EMIT_GLUE_SHARD_COUNT.to_u64()]
+    if total_defs > 0u64 {
+        let drained = std.mem.replace<Map<str, compiler.IrGlueDef>>(mut pool.defs, Map.new())
+        let entries = Map.into_entries(move drained)
+        for entry in move entries {
+            let (sym, def) = move entry
+            glue[compiler.shard_index(sym, EMIT_GLUE_SHARD_COUNT).to_u64()].push(move def)
+        }
+        emit_sort_glue_buckets(mut glue, total_defs, inp.workers)
+    }
+    // Every glue, fresh constant and runtime shard renders from read-only inputs, so all of them
+    // render at once across `PoolTasks` ([[emit_cold_side_units]]); the walk below takes each answer
+    // in `plan.shards` order and fails on the first fault there, exactly as the serial walk did.
+    let side_at = emit_cold_side_at(plan.shards, glue, inp.const_units, inp.pending, skip_empty_glue)
+    let side = emit_cold_side_units(plan.shards, side_at, glue, pool, inp.pending, inp.rt_unit.key, plan.target, inp.table.emitter)
+    assert side.len() == side_at.len()
+    side_at.reverse()
+    side.reverse()
+    let fresh = inp.pending is Option.Some { .. }
+    let units: Vec<EmittedUnit> = Vec.with_capacity(plan.shards.len())
+    for plan_idx: u64 in 0..plan.shards.len() {
+        let spec = plan.shards[plan_idx]
+        match spec.kind {
+            .FnShard { bucket } => units.push(fns.remove(bucket) ?? fail EmitFault.BodyGap { item: "shard_${bucket.label()}", reason: "missing built shard" })
+            .ConstShard { bucket } => {
+                // A library's exports ship in the pre-rendered meta bucket; every other const
+                // shard renders from its rows, exactly as the bank path renders a miss.
+                match inp.const_units.get_view(bucket) {
+                    Option.Some { value: ready } => {
+                        if ready.len() != 1u64 { fail EmitFault.BodyGap { item: "const_shard_${bucket}", reason: "rendered const shard holds ${ready.len()} units" } }
+                        units.push(ready[0].clone())
+                    }
+                    Option.None => {
+                        if !fresh {
+                            fail EmitFault.BodyGap { item: "shards", reason: "missing fresh runtime and constants" }
+                        }
+                        units.push(emit_cold_side_next_at(mut side_at, mut side, plan_idx)?)
+                    }
+                }
+            }
+            .RtShard => {
+                if !fresh {
+                    fail EmitFault.BodyGap { item: "shards", reason: "missing fresh runtime and constants" }
+                }
+                units.push(emit_cold_side_next_at(mut side_at, mut side, plan_idx)?)
+            }
+            .GlueShard { bucket } => {
+                if bucket.to_u32() >= EMIT_GLUE_SHARD_COUNT {
+                    fail EmitFault.BodyGap { item: "glue_shard_${bucket}", reason: "glue bucket out of range" }
+                }
+                if emit_cold_side_eligible(spec, glue, inp.const_units, fresh, skip_empty_glue) {
+                    units.push(emit_cold_side_next_at(mut side_at, mut side, plan_idx)?)
+                }
+            }
+            .EntryShard => units.push(inp.entry_unit.clone())
+        }
+    }
+    assert side_at.len() == 0u64 && side.len() == 0u64
+    // The bucket bodies go back into the pool they were drained from, moved, not copied.
+    if total_defs > 0u64 {
+        pool.defs = Map.with_capacity<str, compiler.IrGlueDef>(total_defs)
+        for bucket in mut glue {
+            while bucket.len() > 0 {
+                let def = bucket.pop() ?? break
+                pool.defs.insert(def.sym.clone(), move def)
+            }
+        }
+    }
+    (EmitPlan { target: plan.target.clone(), renders, units, hits: 0 }, built_shards, DirectColdGlue { pool, refs: glue_keys })
+}
+
+/// Sort one glue bucket ascending by `sym`, matching [[compiler.sorted_text]].
+priv fn emit_sort_glue_bucket(mut bucket: Vec<compiler.IrGlueDef>) {
+    bucket.sort_by(|a: compiler.IrGlueDef, b: compiler.IrGlueDef| -> std.Ordering { a.sym.cmp(b.sym) })
+}
+
+/// Sort each glue bucket independently by `sym` so its order matches filtering
+/// [[compiler.sorted_text]] by `shard_index`. Runs across `PoolTasks` when `workers > 1`,
+/// `total_defs >= EMIT_GLUE_SORT_PAR_MIN`, and at least two buckets hold more than one body.
+priv fn emit_sort_glue_buckets(mut glue: Vec<Vec<compiler.IrGlueDef>>, total_defs: u64, workers: u64) {
+    let need_sort: u64 = 0u64
+    for b in glue {
+        if b.len() > 1u64 { need_sort += 1u64 }
+    }
+    if need_sort == 0u64 { return }
+    if workers <= 1u64 || total_defs < EMIT_GLUE_SORT_PAR_MIN || need_sort <= 1u64 {
+        let n = glue.len()
+        for i: u64 in 0..n { emit_sort_glue_bucket(mut glue[i]) }
+        return
+    }
+    let all: [Vec<compiler.IrGlueDef>] = glue.view_of_mut()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut<Vec<compiler.IrGlueDef>>(mut all, 1u64, |_ci: u64, mut part: [Vec<compiler.IrGlueDef>]| -> () {
+            for item in mut part { emit_sort_glue_bucket(mut item) }
+        })
+    }
+}
+
+/// Whether `spec` is rendered by [[emit_cold_side_units]] rather than supplied ready or skipped.
+/// Shards [[emit_direct_cold_plan]] refuses before rendering (out-of-range glue bucket, missing
+/// fresh rows) return `false` so the plan loop still raises their own fault.
+priv fn emit_cold_side_eligible(
+    spec: ShardSpec,
+    glue: Vec<Vec<compiler.IrGlueDef>>,
+    const_units: Map<u8, Vec<EmittedUnit>>,
+    fresh: bool,
+    skip_empty_glue: bool,
+) -> bool {
+    match spec.kind {
+        ShardKind.GlueShard { bucket } => {
+            bucket.to_u32() < EMIT_GLUE_SHARD_COUNT && (!skip_empty_glue || glue[bucket.to_u64()].len() > 0)
+        }
+        ShardKind.ConstShard { bucket } => match const_units.get_view(bucket) {
+            Option.Some { .. } => false
+            Option.None => fresh
+        }
+        ShardKind.RtShard => fresh
+        ShardKind.FnShard { .. } | ShardKind.EntryShard => false
+    }
+}
+
+/// The `plan.shards` positions [[emit_direct_cold_plan]] renders beside its function shards: every
+/// in-range glue bucket it emits, every constant bucket with no pre-rendered unit and every runtime
+/// shard, once fresh rows are at hand, in plan order. A shard the serial walk would refuse before
+/// rendering (a glue bucket out of range, no fresh rows) is left out, so it still fails there.
+priv fn emit_cold_side_at(
+    shards: Vec<ShardSpec>,
+    glue: Vec<Vec<compiler.IrGlueDef>>,
+    const_units: Map<u8, Vec<EmittedUnit>>,
+    pending: Option<PendingShards>,
+    skip_empty_glue: bool,
+) -> Vec<u64> {
+    let fresh = pending is Option.Some { .. }
+    let at: Vec<u64> = []
+    for i: u64 in 0..shards.len() {
+        if emit_cold_side_eligible(shards[i], glue, const_units, fresh, skip_empty_glue) { at.push(i) }
+    }
+    at
+}
+
+/// One glue, constant or runtime shard of a cold plan, rendered exactly as the serial walk rendered
+/// it: the work [[emit_cold_side_units]] hands one `PoolTasks` worker.
+priv fn emit_cold_side_render(
+    spec: ShardSpec,
+    glue: Vec<Vec<compiler.IrGlueDef>>,
+    pool: GluePool,
+    pending: Option<PendingShards>,
+    rt_key: compiler.DefHash,
+    target: str,
+    emitter: compiler.UnitEmitterId,
+) -> EmittedUnit fails { EmitFault } {
+    match spec.kind {
+        ShardKind.GlueShard { bucket } => emit_assemble_one_glue_shard(bucket.to_u32(), glue[bucket.to_u64()], pool.types, pool.decls, pool.attrs, target, emitter)?
+        ShardKind.ConstShard { bucket } => {
+            let Option.Some { value: p } = pending else {
+                fail EmitFault.BodyGap { item: "shards", reason: "missing fresh runtime and constants" }
+            }
+            let rows = p.consts.get_view(bucket) ?? fail EmitFault.BodyGap { item: "const_shard_${bucket}", reason: "missing constants" }
+            emit_render_const_shard(bucket, rows, target, emitter)?
+        }
+        ShardKind.RtShard => {
+            let Option.Some { value: p } = pending else {
+                fail EmitFault.BodyGap { item: "shards", reason: "missing fresh runtime and constants" }
+            }
+            emit_render_rt_unit(p.rt, rt_key)?
+        }
+        ShardKind.FnShard { .. } | ShardKind.EntryShard => fail EmitFault.BodyGap { item: "shards", reason: "a side render names a function or entry shard" }
+    }
+}
+
+/// [[emit_cold_side_render]] with its fault carried back as a value, off the calling thread.
+priv fn emit_cold_side_result(
+    spec: ShardSpec,
+    glue: Vec<Vec<compiler.IrGlueDef>>,
+    pool: GluePool,
+    pending: Option<PendingShards>,
+    rt_key: compiler.DefHash,
+    target: str,
+    emitter: compiler.UnitEmitterId,
+) -> std.Result<EmittedUnit, EmitFault> {
+    try { std.Result<EmittedUnit, EmitFault>.Ok { value: emit_cold_side_render(spec, glue, pool, pending, rt_key, target, emitter)? } } catch {
+        fault => std.Result<EmittedUnit, EmitFault>.Err { error: fault }
+    }
+}
+
+/// Every `side_at` shard ([[emit_cold_side_at]]) rendered at once, one `PoolTasks` job each and
+/// answered in `side_at` order. Each worker tags its answer with its `shards` index and each
+/// position is checked against `side_at` before returning, so every unit's IR, key and fault stay
+/// aligned with the serial walk.
+priv fn emit_cold_side_units(
+    shards: Vec<ShardSpec>,
+    side_at: Vec<u64>,
+    glue: Vec<Vec<compiler.IrGlueDef>>,
+    pool: GluePool,
+    pending: Option<PendingShards>,
+    rt_key: compiler.DefHash,
+    target: str,
+    emitter: compiler.UnitEmitterId,
+) -> Vec<std.Result<EmittedUnit, EmitFault>> {
+    let tagged = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(side_at.view_of(), |i: u64| -> (u64, std.Result<EmittedUnit, EmitFault>) {
+            (i, emit_cold_side_result(shards[i], glue, pool, pending, rt_key, target, emitter))
+        })
+    }
+    assert tagged.len() == side_at.len()
+    let out: Vec<std.Result<EmittedUnit, EmitFault>> = Vec.with_capacity(tagged.len())
+    let k: u64 = 0u64
+    for entry in move tagged {
+        let (idx, res) = move entry
+        assert idx == side_at[k]
+        out.push(move res)
+        k += 1u64
+    }
+    out
+}
+
+/// The next side render in plan order, or its fault.
+priv fn emit_cold_side_next(mut side: Vec<std.Result<EmittedUnit, EmitFault>>) -> EmittedUnit fails { EmitFault } {
+    let r = side.pop() ?? fail EmitFault.BodyGap { item: "shards", reason: "a glue, constant or runtime shard lost its render" }
+    match r {
+        std.Result.Ok { value } => value
+        std.Result.Err { error } => fail error
+    }
+}
+
+/// The next side render in plan order, asserting its paired `side_at` plan index matches
+/// `expected` before delegating to [[emit_cold_side_next]].
+priv fn emit_cold_side_next_at(
+    mut side_at: Vec<u64>,
+    mut side: Vec<std.Result<EmittedUnit, EmitFault>>,
+    expected: u64,
+) -> EmittedUnit fails { EmitFault } {
+    let plan_idx = side_at.pop() ?? fail EmitFault.BodyGap { item: "shards", reason: "a glue, constant or runtime shard lost its render" }
+    assert plan_idx == expected
+    emit_cold_side_next(mut side)?
+}
+
+/// Whether one shard spec's rendered IR depends on the debug-location mode: `Lines` writes
+/// `!dbg` into function shards only, `Profile` into every shard. `Strip` emits no line tables
+/// and stays disjoint from `Off` via `obj_receipt_locate_tag` in the scope digest.
+priv fn emit_receipt_shard_relocated(spec: ShardSpec, locate: compiler.LocateMode) -> bool {
+    match locate {
+        compiler.LocateMode.Off | compiler.LocateMode.Strip => false
+        compiler.LocateMode.Lines => spec.kind is ShardKind.FnShard { .. }
+        compiler.LocateMode.Profile => true
+    }
+}
+
+/// `spec_digest` folded with `bucket`'s release leaf digests and `Internal` private symbols, read
+/// in place from `rlp`.
+priv fn emit_fold_release_leaves_digest(spec_digest: blood.Hash, rlp: ReleaseLeafPlan, bucket: ShardBucket) -> blood.Hash {
+    let no_digests: Vec<(str, blood.Hash)> = []
+    let no_units: Vec<ShardPrivateUnit> = []
+    if rlp.digests_by_bucket.get_view(bucket) is Option.Some(ds) {
+        if rlp.private_by_bucket.get_view(bucket) is Option.Some(pv) { return emit_shard_digest_with_private_units(spec_digest, ds, pv) }
+        return emit_shard_digest_with_private_units(spec_digest, ds, no_units)
+    }
+    if rlp.private_by_bucket.get_view(bucket) is Option.Some(pv) { return emit_shard_digest_with_private_units(spec_digest, no_digests, pv) }
+    emit_shard_digest_with_private_units(spec_digest, no_digests, no_units)
+}
+
+/// `spec_digest` folded with `bucket`'s release leaf digests, private symbols and (under
+/// closed-world buffer facts) masks, each row read in place from `rlp`.
+priv fn emit_fold_release_fn_digest(spec_digest: blood.Hash, rlp: ReleaseLeafPlan, bucket: ShardBucket) -> blood.Hash {
+    let base = emit_fold_release_leaves_digest(spec_digest, rlp, bucket)
+    let with_facts = if rlp.buf_facts_global { emit_fold_release_buf_facts(base, rlp, bucket) } else { base }
+    if rlp.const_digests_by_bucket.get_view(bucket) is Option.Some(cs) && cs.len() > 0u64 {
+        emit_shard_digest_with_consts(with_facts, cs)
+    } else { with_facts }
+}
+
+/// `spec` folded with `bucket`'s release leaf digests, private symbols and (under closed-world
+/// buffer facts) masks, each row read in place from `rlp`.
+priv fn emit_fold_release_fn_spec(spec: ShardSpec, rlp: ReleaseLeafPlan, bucket: ShardBucket) -> ShardSpec {
+    emit_shard_spec_with_digest(spec, emit_fold_release_fn_digest(spec.spec_digest, rlp, bucket))
+}
+
+/// `base` folded with `bucket`'s closed-world buffer masks, read in place from `rlp` (a bucket with
+/// no row folds an empty list).
+priv fn emit_fold_release_buf_facts(base: blood.Hash, rlp: ReleaseLeafPlan, bucket: ShardBucket) -> blood.Hash {
+    let none: Vec<(blood.link.UnitId, u64)> = []
+    if rlp.buf_clean_by_bucket.get_view(bucket) is Option.Some(clean) {
+        if rlp.buf_ns_by_bucket.get_view(bucket) is Option.Some(ns) { return emit_shard_digest_with_buf_facts(base, clean, ns) }
+        return emit_shard_digest_with_buf_facts(base, clean, none)
+    }
+    if rlp.buf_ns_by_bucket.get_view(bucket) is Option.Some(ns) { return emit_shard_digest_with_buf_facts(base, none, ns) }
+    emit_shard_digest_with_buf_facts(base, none, none)
+}
+
+/// Fold all receipt-relevant digests for one `ShardSpec` without cloning `spec.members`.
+priv fn emit_receipt_spec_digest(
+    spec: ShardSpec,
+    locate: compiler.LocateMode,
+    sanitizer: compiler.Sanitizer,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    release_leaves: Option<ReleaseLeafPlan>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    has_sources: bool,
+    mut buf: Vec<u8>,
+    mut loc_hasher: std.hash.Blake3,
+) -> blood.Hash {
+    if spec.kind is ShardKind.GlueShard { .. } { return spec.spec_digest }
+    let base_digest = if release_leaves is Option.Some { value: rlp } && spec.kind is ShardKind.FnShard { bucket } {
+        emit_fold_release_fn_digest(spec.spec_digest, rlp, bucket)
+    } else {
+        spec.spec_digest
+    }
+    let loc_digest = if emit_receipt_shard_relocated(spec, locate) {
+        emit_shard_digest_with_locate_sources(base_digest, spec, locate, fn_units, release_leaves, sources, has_sources, mut buf, mut loc_hasher)
+    } else {
+        base_digest
+    }
+    if sanitizer.is_enabled() && spec.kind is ShardKind.FnShard { .. } {
+        emit_shard_digest_with_sanitizer(loc_digest, sanitizer)
+    } else {
+        loc_digest
+    }
+}
+
+/// Fold all receipt-relevant digests for one `ShardSpec`, cloning `spec.members` once.
+priv fn emit_receipt_spec_one(spec: ShardSpec, locate: compiler.LocateMode, sanitizer: compiler.Sanitizer, fn_units: Map<blood.query.CloseNode, DirectFnUnit>, release_leaves: Option<ReleaseLeafPlan>) -> ShardSpec {
+    if spec.kind is ShardKind.GlueShard { .. } { return spec.clone() }
+    let empty = Map.new<blood.link.UnitId, compiler.UnitSource>()
+    let buf: Vec<u8> = []
+    let loc_hasher = std.hash.Blake3.derive_key_from_cv(EMIT_SHARD_LOCATE_CV)
+    emit_shard_spec_with_digest(spec, emit_receipt_spec_digest(spec, locate, sanitizer, fn_units, release_leaves, empty, false, mut buf, mut loc_hasher))
+}
+
+priv fn emit_receipt_spec_digests_range(
+    shards: Vec<ShardSpec>,
+    span: ChunkSpan,
+    locate: compiler.LocateMode,
+    sanitizer: compiler.Sanitizer,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    release_leaves: Option<ReleaseLeafPlan>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    has_sources: bool,
+) -> Vec<blood.Hash> {
+    let out: Vec<blood.Hash> = Vec.with_capacity(span.end.to_u64() - span.start.to_u64())
+    let buf_cap = if locate is compiler.LocateMode.Profile { EMIT_SHARD_STREAM_FLUSH + 256u64 } else { 64u64 }
+    let buf: Vec<u8> = Vec.with_capacity_u8(buf_cap)
+    let loc_hasher = std.hash.Blake3.derive_key_from_cv(EMIT_SHARD_LOCATE_CV)
+    for k: u64 in span.start.to_u64()..span.end.to_u64() {
+        out.push(emit_receipt_spec_digest(shards[k], locate, sanitizer, fn_units, release_leaves, sources, has_sources, mut buf, mut loc_hasher))
+    }
+    out
+}
+
+/// Update every shard's `spec_digest` in place with its release leaf, private-symbol, buffer-fact,
+/// debug-location, and sanitizer digests without cloning `ShardSpec.members` or `UnitSource`
+/// entries. Runs member-weighted spans across `PoolTasks` from two shards and two workers.
+priv fn emit_receipt_specs_in_place(
+    mut shards: Vec<ShardSpec>,
+    locate: compiler.LocateMode,
+    sanitizer: compiler.Sanitizer,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    release_leaves: Option<ReleaseLeafPlan>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    workers: u64,
+) {
+    let n = shards.len()
+    if n == 0u64 { return }
+    let has_sources = sources.len() > 0u64
+    let w_n: u64 = if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
+    if n == 1u64 || w_n <= 1u64 {
+        let digests = emit_receipt_spec_digests_range(shards, ChunkSpan { worker: 0u32, start: 0u32, end: n.to_u32() }, locate, sanitizer, fn_units, release_leaves, sources, has_sources)
+        for k: u64 in 0u64..n { shards[k].spec_digest = digests[k] }
+        return
+    }
+    let weights: Vec<u64> = Vec.with_capacity(n)
+    for sp in shards { weights.push(sp.members.len() + 1u64) }
+    let spans = balance_spans(weights, w_n)
+    let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<blood.Hash> {
+            emit_receipt_spec_digests_range(shards, span, locate, sanitizer, fn_units, release_leaves, sources, has_sources)
+        })
+    }
+    let at: u64 = 0u64
+    for part in move parts {
+        for d in part {
+            shards[at].spec_digest = d
+            at += 1u64
+        }
+    }
+}
+
+/// Whether this K2 emit is the cold oracle for receipt reuse (`cold_oracle`, `BLOOD_QUERY_V2_COLD=1`,
+/// `BLOOD_VERIFY=1|full`): it must answer as a first build, so it neither reads nor writes any
+/// evidence, its receipts and its scan table alike.
+pub fn emit_receipt_oracle(cold_oracle: bool) -> bool needs { std.os.Libc } {
+    if cold_oracle { return true }
+    let verify_raw: str = provide { std.sys.SystemEnv } { std.sys.env_knob("VERIFY") } ?? ""
+    verify_raw == "1" || verify_raw == "full" || blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") == "1"
+}
+
+/// `emit_closed_shards` under the name existing K2 callers invoke it by.
+priv fn emit_receipt_shards(plan: ShardPlan, mut inp: DirectEmitInput, receipts: ObjectReceipts) -> DirectEmitResult needs { std.os.Libc } fails { EmitFault } {
+    emit_closed_shards(plan, mut inp, receipts)?
+}
+
+/// K2's receipt emitter: every shard's evidence comes from `receipts` (framed files under the
+/// object directory), never a `ReceiptBank`. `blood.emit.emit_closed_shards` is the name the
+/// release seed binds as an emit stage root (`compiler/conduct/stage_cone.blood`), so this is the
+/// function that name must denote. Each shard is asked on its own: a hit links the receipt's
+/// object and renders nothing, a miss recompiles only that shard (plus any glue bucket whose
+/// bodies changed) in private scratch, and the objects are published before their receipts. The
+/// whole program is rebuilt cold when the evidence disagrees with itself or a hit fails the
+/// pre-compile fence, keeping a one-function edit at one or two objects instead of a full release
+/// compile; once the lowering corpus is released, a post-compile or post-publish fence failure
+/// fails closed with `EmitFault.BodyGap`.
+pub fn emit_closed_shards(plan: ShardPlan, mut inp: DirectEmitInput, receipts: ObjectReceipts) -> DirectEmitResult needs { std.os.Libc } fails { EmitFault } {
+    let empty_sources = Map.new<blood.link.UnitId, compiler.UnitSource>()
+    let need_nodes = inp.purpose is blood.drive_core.EmitPurpose.Release && inp.leaf_plan is Option.None
+    let owned = ShardPlan {
+        roots: plan.roots.clone(),
+        target: plan.target.clone(),
+        nodes: if need_nodes { plan.nodes.clone() } else { [] },
+        shards: plan.shards.clone(),
+    }
+    emit_closed_shards_in_place(move owned, mut inp, receipts, empty_sources)?
+}
+
+/// Owned, in-place entry for [[emit_closed_shards]]: folds receipt digests without cloning `plan`
+/// and borrows `sources` lazily, attaching `UnitSource` only to missed function buckets (and
+/// their release leaves) on the partial path, or to all units before a cold or bypassed emit.
+/// Callers passing a non-empty `sources` map must leave every unit's `source` as `Option.None`.
+priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInput, receipts: ObjectReceipts, sources: Map<blood.link.UnitId, compiler.UnitSource>) -> DirectEmitResult needs { std.os.Libc } fails { EmitFault } {
+    let sanitized = inp.sanitizer.is_enabled()
+    let plain_cc = if sanitized {
+        if inp.cc.backend is CcBackend.LibLlvm {
+            fail EmitFault.BodyGap {
+                item: "sanitizer",
+                reason: "sanitized emission requires a Clang-probed CcIdentity from emit_cc_digest_with_sanitizer",
+            }
+        }
+        let base_cc = emit_cc_strip_sanitizer(inp.cc.clone())
+        inp.cc = emit_cc_sanitizer_identity(inp.cc.clone(), inp.sanitizer)
+        inp.table.emitter = compiler.unit_emitter_id_sanitizer(inp.table.emitter.clone(), inp.sanitizer)
+        base_cc
+    } else {
+        inp.cc.clone()
+    }
+    let cc_info = emit_cc_digest_from_identity(inp.cc_path.clone(), inp.cc.clone())
+    let scope = obj_receipt_scope_digest(inp.cc.clone(), inp.purpose, inp.table.emitter.clone(), plan.target, cc_info.digest, inp.locate, inp.remarks)
+    // A cold-oracle run is the oracle for receipt reuse: it must answer as a first build, never
+    // from evidence, so it neither reads nor writes one. Read via `env_knob("VERIFY")` so
+    // `BLOOD_VERIFY=1`/`full` activates it and `BLOOD_VERIFY=0`/`dirty` does not.
+    let cold_oracle = emit_receipt_oracle(inp.cold_oracle)
+    let bypass = inp.remarks || inp.locate is compiler.LocateMode.Profile || cold_oracle || inp.cc.trust is .Unverified
+    if bypass || sanitized || !emit_cc_backing_eligible(inp.cc, inp.remarks) {
+        inp.backing_objs = Option<str>.None
+    }
+    // A fresh database's object directory does not exist yet, and the private scratch lives
+    // inside it: ensure it is a real directory, never a symlink or file.
+    let objs_fd: std.os.DirFd = emit_ensure_real_dir(inp.objs_dir)?
+    defer std.os.DirFd.close_quiet(move objs_fd)
+    if receipts.dir != "" {
+        let _ = try {
+            let rfd: std.os.DirFd = emit_open_real_dir(receipts.dir)?
+            std.os.DirFd.close_quiet(move rfd)
+            true
+        } catch {
+            err => {
+                if err is EmitFault.StoreIo { code, .. } && code == std.os.ENOENT { false } else { fail err }
+            }
+        }
+    }
+    let t_leaves = std.rt.monotonic_ns()
+    let taken_leaf_plan: Option<ReleaseLeafPlan> = std.mem.replace<Option<ReleaseLeafPlan>>(mut inp.leaf_plan, Option.None)
+    let release_leaves: Option<ReleaseLeafPlan> = match inp.purpose {
+        blood.drive_core.EmitPurpose.Release => Option.Some { value: match taken_leaf_plan {
+            Option.Some { value } => value
+            Option.None => emit_direct_plan_release_leaves_cached(plan, mut inp)?
+        } }
+        blood.drive_core.EmitPurpose.Test | blood.drive_core.EmitPurpose.Dev => Option.None
+    }
+    // Nothing below reads `release_leaves.recipe`, so the link's copy moves out instead of cloning.
+    let leaves: Option<LeafRecipe> = Option.None
+    release_leaves = match move release_leaves {
+        Option.Some { value: rlp } => {
+            leaves = Option.Some { value: std.mem.replace<LeafRecipe>(mut rlp.recipe, LeafRecipe {}) }
+            Option.Some { value: move rlp }
+        }
+        Option.None => Option.None
+    }
+    // `plan.nodes` is only consumed by `emit_direct_plan_release_leaves` above; drop it before
+    // folding `plan.shards` in place.
+    plan.nodes = []
+    emit_receipt_specs_in_place(mut plan.shards, inp.locate, inp.sanitizer, inp.fn_units, release_leaves, sources, inp.workers)
+    let folded = move plan
+    emit_release_prep_inputs(mut inp)
+    let bd = blood.drive_core.EmitProfile {}
+    bd.leaves_ns = blood.drive_core.profile_since_ns(t_leaves, std.rt.monotonic_ns())
+    // The last plan of this program and scope, to say why a function shard missed. Bypassed
+    // (oracle, remarks, profile) builds neither read nor write it, exactly like their receipts.
+    let history = if bypass { "" } else { shard_history_path(inp.objs_dir, scope, folded.roots) }
+    let hist_save = if bypass { ShardHistorySave.Skip } else { ShardHistorySave.IfAbsent }
+    let host_corrupt = false
+    if !bypass {
+        match emit_receipt_prepare_partial_with(folded, mut inp, receipts, scope, mut release_leaves, history, mut hist_save, mut bd, mut host_corrupt, sources)? {
+            Option.Some { value: ReceiptPartialPlan.Done { result } } => {
+                emit_release_leaves_free_predecoded(mut release_leaves, inp.workers)
+                let res = result
+                res.leaves = leaves
+                emit_history_prepare_save(mut hist_save, history, folded.shards, inp.fn_units, inp.workers)
+                emit_history_commit(move hist_save, history, mut res.breakdown)
+                return res
+            }
+            Option.Some { value: ReceiptPartialPlan.Compile { work } } => {
+                emit_history_prepare_save(mut hist_save, history, folded.shards, inp.fn_units, inp.workers)
+                // Every cold-fallback check has passed; drop the lowering corpus before compiling.
+                emit_release_leaves_free_predecoded(mut release_leaves, inp.workers)
+                inp.leaf_plan = std.mem.replace<Option<ReleaseLeafPlan>>(mut release_leaves, Option.None)
+                folded.shards = []
+                folded.target = ""
+                emit_release_direct_input(mut inp)
+                let res = emit_receipt_finish_partial(move work, receipts, scope, plain_cc, sanitized, mut bd)?
+                res.leaves = leaves
+                emit_history_commit(move hist_save, history, mut res.breakdown)
+                return res
+            }
+            Option.None => ()
+        }
+        emit_history_prepare_save(mut hist_save, history, folded.shards, inp.fn_units, inp.workers)
+    }
+    emit_attach_all_sources(mut inp, mut release_leaves, sources)
+    inp.leaf_plan = release_leaves
+    let cold = emit_receipt_cold(folded, mut inp, receipts, scope, !bypass, plain_cc, sanitized, host_corrupt)?
+    cold.leaves = leaves
+    // A cold rebuild still charges its leaf planning plus any partial-path work and miss counts already recorded.
+    cold.breakdown.leaves_ns += bd.leaves_ns
+    cold.breakdown.ask_ns += bd.ask_ns
+    cold.breakdown.glue_ns += bd.glue_ns
+    cold.breakdown.ir_ns += bd.ir_ns
+    cold.breakdown.render_ns += bd.render_ns
+    cold.breakdown.fence_ns += bd.fence_ns
+    cold.breakdown.miss_edited += bd.miss_edited
+    cold.breakdown.miss_moved += bd.miss_moved
+    cold.breakdown.miss_new += bd.miss_new
+    cold.breakdown.miss_evicted += bd.miss_evicted
+    cold.breakdown.miss_unknown += bd.miss_unknown
+    if !bypass { emit_history_commit(move hist_save, history, mut cold.breakdown) }
+    cold
+}

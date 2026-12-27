@@ -1,0 +1,499 @@
+/// Lazy baked-const index and bounded `Mode.Check` minimal constant-subset replay.
+namespace blood.prove;
+
+/// The integer or bool literal of a single baked `BirConstDef`, if its type and baked node match
+/// and its bits fit the scalar width. Unbaked, trapped, failed, float and aggregate entries stay
+/// `None` so the prover treats them as unknown.
+priv fn vb_baked_scalar_lit(m: compiler.BirModule, cd: compiler.BirConstDef) -> Option<compiler.BirLiteral> {
+    if cd.ty.to_u64() >= m.types.len() { return Option.None }
+    let Option.Some { value: compiler.BirConstValue.Value { value: at } } = cd.baked else { return Option.None }
+    if at.to_u64() >= m.baked.len() { return Option.None }
+    match (m.types[cd.ty.to_u64()], m.baked[at.to_u64()]) {
+        (compiler.BirTypeNode.Bool, compiler.BirConstNode.Bool { value }) =>
+            Option.Some { value: compiler.BirLiteral.Bool { value } }
+        (compiler.BirTypeNode.Scalar { scalar: ts }, compiler.BirConstNode.Scalar { scalar: ns, bits }) =>
+            if compiler.scalar_is(ts, ns) && vb_int_scalar_bits_fit(ts, bits) {
+                Option.Some { value: compiler.BirLiteral.Scalar { scalar: ts, bits } }
+            } else { Option.None }
+        _ => Option.None
+    }
+}
+
+/// Lazily built per-module index of baked integer/bool scalar literals keyed by `BirConstDef.def`.
+/// Duplicate `def` entries in `m.consts` are poisoned to `None` rather than picking one
+/// arbitrarily (including when an entry is unbaked or non-scalar). Stays `Unbuilt` with no heap
+/// allocation until a verified function loads a constant from a module with non-empty `consts`
+/// and `baked`. Callers must keep `m.types`, `m.consts`, and `m.baked` unchanged while reusing it.
+priv enum VbBakedConsts {
+    Unbuilt
+    Built { lits: Map<u32, Option<compiler.BirLiteral>> }
+}
+
+/// Index every `m.consts` row once, poisoning duplicate `def` ids to `None`.
+priv fn vb_build_baked_consts(m: compiler.BirModule) -> Map<u32, Option<compiler.BirLiteral>> {
+    let lits: Map<u32, Option<compiler.BirLiteral>> = Map.with_capacity(m.consts.len())
+    for i: u64 in 0..m.consts.len() {
+        let def_id = m.consts[i].def
+        if lits.contains(def_id) {
+            lits.insert(def_id, Option<compiler.BirLiteral>.None)
+        } else {
+            lits.insert(def_id, vb_baked_scalar_lit(m, m.consts[i]))
+        }
+    }
+    lits
+}
+
+priv fn vb_fn_const_vals_from(f: compiler.BirFunction, lits: Map<u32, Option<compiler.BirLiteral>>) -> Vec<(u32, compiler.BirLiteral)> {
+    let seen: Map<u32, bool> = Map.new()
+    let out: Vec<(u32, compiler.BirLiteral)> = []
+    for bi: u64 in 0..f.blocks.len() {
+        for inst in f.blocks[bi].insts {
+            if inst.op is compiler.BirOp.LoadConstDef { def_hash, .. } && !seen.contains(def_hash) {
+                seen.insert(def_hash, true)
+                if lits.get_cloned(def_hash) is Option.Some { value: Option.Some { value: lit } } {
+                    out.push((def_hash, lit))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Deduplicated baked integer/bool literals for the `LoadConstDef` ids `f` mentions, in
+/// first-occurrence order, lazily indexing `m.consts` once into `cache`.
+priv fn vb_fn_const_vals(m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg, mut cache: VbBakedConsts) -> Vec<(u32, compiler.BirLiteral)> {
+    if !cfg.flags.has_load_const || m.consts.len() == 0 || m.baked.len() == 0 { return [] }
+    if cache is VbBakedConsts.Unbuilt {
+        let has_any = for bi: u64 in 0..f.blocks.len() {
+            let found = for inst in f.blocks[bi].insts {
+                if inst.op is compiler.BirOp.LoadConstDef { break true }
+            } else { false }
+            if found { break true }
+        } else { false }
+        if !has_any { return [] }
+        cache = VbBakedConsts.Built { lits: vb_build_baked_consts(m) }
+    }
+    match cache {
+        VbBakedConsts.Built { lits } => vb_fn_const_vals_from(f, lits)
+        VbBakedConsts.Unbuilt => []
+    }
+}
+
+priv const MAX_CONST_REPLAYS: u64 = 64u64
+
+@derive(Copy)
+priv enum VbReplayStep { Done, Stuck, Fail { pos: u64 } }
+
+@derive(Copy)
+priv enum VbPinRes { Done, Stuck, Pin { idx: u64 } }
+
+priv enum VbDropRes { Done, Stuck, Drop { idxs: Vec<u64> } }
+
+/// Block visitation rank matching `vb_walk_block` in `Mode.Check` (which visits every reachable
+/// block regardless of infeasible edge guards, so the order is invariant across constant subsets).
+priv fn vb_walk_order_rec(cfg: BirCfg, at: u64, mut ord: Vec<u32>, mut next: u32) {
+    if at >= ord.len() || ord[at] != std.u32.MAX { return () }
+    ord[at] = next
+    next += 1u32
+    let k0 = cfg.kid_off.get(at).to_u64(); let k1 = cfg.kid_off.get(at + 1).to_u64()
+    if k0 == k1 { return () }
+    if k0 + 1 == k1 {
+        vb_walk_order_rec(cfg, cfg.kid_to.get(k0).to_u64(), mut ord, mut next)
+        return ()
+    }
+    let direct: Vec<u64> = []; let joined: Vec<u64> = []
+    for ki: u64 in k0..k1 {
+        let c = cfg.kid_to.get(ki).to_u64()
+        if vb_is_single_pred(cfg, c, at) { direct.push(c) } else { joined.push(c) }
+    }
+    let ordered = sort_rpo(joined, cfg.rank)
+    for c in direct { vb_walk_order_rec(cfg, c, mut ord, mut next) }
+    for c in ordered { vb_walk_order_rec(cfg, c, mut ord, mut next) }
+}
+
+priv fn vb_site_pos(ord: Vec<u32>, block: u32, inst: u32) -> u64 {
+    let bu = block.to_u64()
+    let r: u64 = if bu < ord.len() { ord[bu].to_u64() } else { std.u32.MAX.to_u64() }
+    (r << 32) | inst.to_u64()
+}
+
+priv fn vb_mask_without(active: Vec<bool>, skip: Vec<u64>) -> Vec<bool> {
+    let out = active.clone()
+    for i in skip { out[i] = false }
+    out
+}
+
+priv fn vb_try_const_mask(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, ord: Vec<u32>, all: Vec<(u32, compiler.BirLiteral)>, active: Vec<bool>, mut budget: u64) -> VbReplayStep {
+    if budget == 0u64 { return VbReplayStep.Stuck }
+    budget -= 1u64
+    let sub: Vec<(u32, compiler.BirLiteral)> = []
+    for i: u64 in 0..all.len() { if active[i] { sub.push(all[i]) } }
+    try {
+        let _ = walk_bir_cfg_consts(types, f, cfg, Mode.Check, move sub)?
+        VbReplayStep.Done
+    } catch {
+        ProofInvalid { block, inst, .. } => VbReplayStep.Fail { pos: vb_site_pos(ord, block, inst) }
+    }
+}
+
+/// Binary-search one element of `cand` whose removal turns a failure at `>= p` into `< p`.
+/// Precondition: `active` fails at `>= p`, `active \ cand` fails at `< p`, `cand.len() >= 1`.
+priv fn vb_find_pin(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, ord: Vec<u32>, all: Vec<(u32, compiler.BirLiteral)>, active: Vec<bool>, p: u64, cand: Vec<u64>, mut budget: u64) -> VbPinRes {
+    if cand.len() == 1u64 { return VbPinRes.Pin { idx: cand[0] } }
+    let mid = cand.len() / 2u64
+    let lo: Vec<u64> = [cand[i] for i: u64 in 0..mid]
+    let hi: Vec<u64> = [cand[i] for i: u64 in mid..cand.len()]
+    let without_lo = vb_mask_without(active, lo)
+    match vb_try_const_mask(types, f, cfg, ord, all, without_lo, mut budget) {
+        VbReplayStep.Done => VbPinRes.Done
+        VbReplayStep.Stuck => VbPinRes.Stuck
+        VbReplayStep.Fail { pos } if pos < p => vb_find_pin(types, f, cfg, ord, all, active, p, lo, mut budget)
+        VbReplayStep.Fail { .. } => vb_find_pin(types, f, cfg, ord, all, without_lo, p, hi, mut budget)
+    }
+}
+
+/// QuickXplain minimal subset `M <= cand` whose removal advances past failure `p` (`> p`).
+/// Precondition: `active` fails at `<= p`, `active \ cand` fails at `> p`, `cand.len() >= 1`.
+priv fn vb_find_min_drop(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, ord: Vec<u32>, all: Vec<(u32, compiler.BirLiteral)>, active: Vec<bool>, p: u64, cand: Vec<u64>, mut budget: u64) -> VbDropRes {
+    if cand.len() == 1u64 { return VbDropRes.Drop { idxs: [cand[0]] } }
+    let mid = cand.len() / 2u64
+    let lo: Vec<u64> = [cand[i] for i: u64 in 0..mid]
+    let hi: Vec<u64> = [cand[i] for i: u64 in mid..cand.len()]
+    let without_hi = vb_mask_without(active, hi)
+    match vb_try_const_mask(types, f, cfg, ord, all, without_hi, mut budget) {
+        VbReplayStep.Done => return VbDropRes.Done
+        VbReplayStep.Stuck => return VbDropRes.Stuck
+        VbReplayStep.Fail { pos } if pos > p => return vb_find_min_drop(types, f, cfg, ord, all, active, p, hi, mut budget)
+        VbReplayStep.Fail { .. } => ()
+    }
+    let without_lo = vb_mask_without(active, lo)
+    match vb_try_const_mask(types, f, cfg, ord, all, without_lo, mut budget) {
+        VbReplayStep.Done => return VbDropRes.Done
+        VbReplayStep.Stuck => return VbDropRes.Stuck
+        VbReplayStep.Fail { pos } if pos > p => return vb_find_min_drop(types, f, cfg, ord, all, active, p, lo, mut budget)
+        VbReplayStep.Fail { .. } => ()
+    }
+    let m_hi: Vec<u64> = match vb_find_min_drop(types, f, cfg, ord, all, without_lo, p, hi, mut budget) {
+        VbDropRes.Done => return VbDropRes.Done
+        VbDropRes.Stuck => return VbDropRes.Stuck
+        VbDropRes.Drop { idxs } => idxs
+    }
+    let without_mhi = vb_mask_without(active, m_hi)
+    match vb_try_const_mask(types, f, cfg, ord, all, without_mhi, mut budget) {
+        VbReplayStep.Done => return VbDropRes.Done
+        VbReplayStep.Stuck => return VbDropRes.Stuck
+        VbReplayStep.Fail { pos } if pos > p => return VbDropRes.Drop { idxs: m_hi }
+        VbReplayStep.Fail { .. } => ()
+    }
+    let m_lo: Vec<u64> = match vb_find_min_drop(types, f, cfg, ord, all, without_mhi, p, lo, mut budget) {
+        VbDropRes.Done => return VbDropRes.Done
+        VbDropRes.Stuck => return VbDropRes.Stuck
+        VbDropRes.Drop { idxs } => idxs
+    }
+    let combined: Vec<u64> = []
+    for i in m_lo { combined.push(i) }
+    for i in m_hi { combined.push(i) }
+    VbDropRes.Drop { idxs: combined }
+}
+
+@derive(Copy)
+priv enum VbProbeRes { Same, Done, Stuck, Progressed { next_p: u64 } }
+
+priv fn vb_mask_contains(tried: Vec<u64>, mask: u64) -> bool {
+    for m in tried { if m == mask { return true } }
+    false
+}
+
+/// Advance `comb` (strictly increasing indices of length `d` in `0..n`) to the next combination.
+priv fn vb_next_comb(mut comb: Vec<u64>, n: u64) -> bool {
+    let d = comb.len()
+    let i = d
+    while i > 0u64 {
+        i -= 1u64
+        if comb[i] < n - d + i {
+            let v = comb[i] + 1u64
+            comb[i] = v
+            let j = i + 1u64
+            while j < d { v += 1u64; comb[j] = v; j += 1u64 }
+            return true
+        }
+    }
+    false
+}
+
+/// Test dropping `drop_buf` (indices into `all`, currently active and unpinned) using the caller's
+/// reusable `trial` mask (restored to `active` on return). Pins one constant on `< cur_p`; shrinks
+/// the drop with QuickXplain on `> cur_p` and advances `cur_p`.
+priv fn vb_probe_drop(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    ord: Vec<u32>,
+    all: Vec<(u32, compiler.BirLiteral)>,
+    mut active: Vec<bool>,
+    mut pinned: Vec<bool>,
+    mut dropped: Vec<u64>,
+    mut trial: Vec<bool>,
+    drop_buf: Vec<u64>,
+    cur_p: u64,
+    mut budget: u64,
+) -> VbProbeRes {
+    if budget == 0u64 { return VbProbeRes.Stuck }
+    for idx in drop_buf { trial[idx] = false }
+    let step = vb_try_const_mask(types, f, cfg, ord, all, trial, mut budget)
+    for idx in drop_buf { trial[idx] = true }
+    match step {
+        VbReplayStep.Done => VbProbeRes.Done
+        VbReplayStep.Stuck => VbProbeRes.Stuck
+        VbReplayStep.Fail { pos } if pos < cur_p => match vb_find_pin(types, f, cfg, ord, all, active, cur_p, drop_buf, mut budget) {
+            VbPinRes.Done => VbProbeRes.Done
+            VbPinRes.Stuck => VbProbeRes.Stuck
+            VbPinRes.Pin { idx } => { pinned[idx] = true; VbProbeRes.Progressed { next_p: cur_p } }
+        }
+        VbReplayStep.Fail { pos } if pos > cur_p => match vb_find_min_drop(types, f, cfg, ord, all, active, cur_p, drop_buf, mut budget) {
+            VbDropRes.Done => VbProbeRes.Done
+            VbDropRes.Stuck => VbProbeRes.Stuck
+            VbDropRes.Drop { idxs } => {
+                for idx in idxs { active[idx] = false; dropped.push(idx) }
+                if idxs.len() == drop_buf.len() { return VbProbeRes.Progressed { next_p: pos } }
+                match vb_try_const_mask(types, f, cfg, ord, all, active, mut budget) {
+                    VbReplayStep.Done => VbProbeRes.Done
+                    VbReplayStep.Stuck => VbProbeRes.Stuck
+                    VbReplayStep.Fail { pos: np } => VbProbeRes.Progressed { next_p: np }
+                }
+            }
+        }
+        VbReplayStep.Fail { .. } => VbProbeRes.Same
+    }
+}
+
+priv fn vb_probe_comb_size(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    ord: Vec<u32>,
+    all: Vec<(u32, compiler.BirLiteral)>,
+    cand: Vec<u64>,
+    d: u64,
+    mut active: Vec<bool>,
+    mut pinned: Vec<bool>,
+    mut dropped: Vec<u64>,
+    mut trial: Vec<bool>,
+    mut drop_buf: Vec<u64>,
+    mut comb: Vec<u64>,
+    mut tried: Vec<u64>,
+    cur_p: u64,
+    mut budget: u64,
+) -> VbProbeRes {
+    let n = cand.len()
+    if budget == 0u64 || d == 0u64 || d >= n { return if budget == 0u64 { VbProbeRes.Stuck } else { VbProbeRes.Same } }
+    comb.clear()
+    for i: u64 in 0..d { comb.push(i) }
+    loop {
+        if budget == 0u64 { return VbProbeRes.Stuck }
+        let mask: u64 = 0u64
+        if n <= 64u64 {
+            for t in comb { if t < 64u64 { mask = mask | (1u64 << t) } }
+        }
+        let seen = n <= 64u64 && vb_mask_contains(tried, mask)
+        if !seen {
+            if n <= 64u64 { tried.push(mask) }
+            drop_buf.clear()
+            for t in comb { drop_buf.push(cand[t]) }
+            match vb_probe_drop(types, f, cfg, ord, all, mut active, mut pinned, mut dropped, mut trial, drop_buf, cur_p, mut budget) {
+                VbProbeRes.Same => ()
+                res => return res
+            }
+        }
+        if !vb_next_comb(mut comb, n) { break }
+    }
+    VbProbeRes.Same
+}
+
+/// Lazily probe proper non-empty drop subsets of `cand` when dropping all of `cand` stayed at
+/// `cur_p` (e.g. `[Z, A, B]` where `if Z == A { Z + B }` needs both `A` and `B` kept while `Z` is
+/// dropped). Uses a single reusable `trial` mask and `drop_buf` so peak auxiliary memory stays
+/// `O(k)` regardless of `cand.len()`, checking `budget == 0` before materializing every candidate.
+/// For `n <= 6`, probes all `2^n - 2` proper non-empty subsets without duplicates (`d = 1`,
+/// `d = n - 1`, then interleaved `d = 2, n - 2, ...`). For `n > 6`, sweeps separating
+/// bit-partition halves first so `O(log n)` splits run before `d = 1` can exhaust `budget`.
+priv fn vb_probe_stalled(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    ord: Vec<u32>,
+    all: Vec<(u32, compiler.BirLiteral)>,
+    cand: Vec<u64>,
+    mut active: Vec<bool>,
+    mut pinned: Vec<bool>,
+    mut dropped: Vec<u64>,
+    cur_p: u64,
+    mut budget: u64,
+) -> VbProbeRes {
+    let n = cand.len()
+    if n < 2u64 { return VbProbeRes.Same }
+    if budget == 0u64 { return VbProbeRes.Stuck }
+    let trial = active.clone()
+    let drop_buf: Vec<u64> = []
+    let tried: Vec<u64> = []
+    let all_mask: u64 = if n < 64u64 { (1u64 << n) - 1u64 } else { std.u64.MAX }
+    if n <= 64u64 {
+        tried.push(0u64)
+        tried.push(all_mask)
+    }
+    if n > 6u64 {
+        let bit: u64 = 0u64
+        while bit < 64u64 && (1u64 << bit) < n {
+            for parity: u64 in 0..2u64 {
+                if budget == 0u64 { return VbProbeRes.Stuck }
+                drop_buf.clear()
+                let mask: u64 = 0u64
+                for t: u64 in 0..n {
+                    if ((t >> bit) & 1u64) == parity {
+                        drop_buf.push(cand[t])
+                        if n <= 64u64 && t < 64u64 { mask = mask | (1u64 << t) }
+                    }
+                }
+                if drop_buf.len() == 0u64 || drop_buf.len() == n { continue }
+                if n <= 64u64 {
+                    if vb_mask_contains(tried, mask) { continue }
+                    tried.push(mask)
+                }
+                match vb_probe_drop(types, f, cfg, ord, all, mut active, mut pinned, mut dropped, mut trial, drop_buf, cur_p, mut budget) {
+                    VbProbeRes.Same => ()
+                    res => return res
+                }
+            }
+            bit += 1u64
+        }
+    }
+    // Drop-one (`d = 1`).
+    for i: u64 in 0..n {
+        if budget == 0u64 { return VbProbeRes.Stuck }
+        if n <= 64u64 && i < 64u64 {
+            let mask: u64 = 1u64 << i
+            if vb_mask_contains(tried, mask) { continue }
+            tried.push(mask)
+        }
+        drop_buf.clear()
+        drop_buf.push(cand[i])
+        match vb_probe_drop(types, f, cfg, ord, all, mut active, mut pinned, mut dropped, mut trial, drop_buf, cur_p, mut budget) {
+            VbProbeRes.Same => ()
+            res => return res
+        }
+    }
+    // Keep-one (`d = n - 1`).
+    if n > 2u64 {
+        for keep: u64 in 0..n {
+            if budget == 0u64 { return VbProbeRes.Stuck }
+            if n <= 64u64 && keep < 64u64 {
+                let mask: u64 = all_mask ^ (1u64 << keep)
+                if vb_mask_contains(tried, mask) { continue }
+                tried.push(mask)
+            }
+            drop_buf.clear()
+            for t: u64 in 0..n { if t != keep { drop_buf.push(cand[t]) } }
+            match vb_probe_drop(types, f, cfg, ord, all, mut active, mut pinned, mut dropped, mut trial, drop_buf, cur_p, mut budget) {
+                VbProbeRes.Same => ()
+                res => return res
+            }
+        }
+    }
+    // Remaining subsets interleaved from both ends: `d = 2, n - 2, 3, n - 3, ...`.
+    let lo_d: u64 = 2u64
+    let hi_d: u64 = n - 2u64
+    let comb: Vec<u64> = []
+    while lo_d <= hi_d && budget > 0u64 {
+        let r1 = vb_probe_comb_size(types, f, cfg, ord, all, cand, lo_d, mut active, mut pinned, mut dropped, mut trial, mut drop_buf, mut comb, mut tried, cur_p, mut budget)
+        if !(r1 is VbProbeRes.Same) { return r1 }
+        if hi_d != lo_d && budget > 0u64 {
+            let r2 = vb_probe_comb_size(types, f, cfg, ord, all, cand, hi_d, mut active, mut pinned, mut dropped, mut trial, mut drop_buf, mut comb, mut tried, cur_p, mut budget)
+            if !(r2 is VbProbeRes.Same) { return r2 }
+        }
+        lo_d += 1u64
+        hi_d -= 1u64
+    }
+    if budget == 0u64 { VbProbeRes.Stuck } else { VbProbeRes.Same }
+}
+
+priv fn vb_solve_const_subset(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, ord: Vec<u32>, all: Vec<(u32, compiler.BirLiteral)>, move active: Vec<bool>, move pinned: Vec<bool>, init_p: u64, mut budget: u64) -> bool {
+    let cur_p = init_p
+    let dropped: Vec<u64> = []
+    for i: u64 in 0..all.len() { if !active[i] { dropped.push(i) } }
+    while budget > 0u64 {
+        let cand: Vec<u64> = []
+        for i: u64 in 0..all.len() { if active[i] && !pinned[i] { cand.push(i) } }
+        if cand.len() > 0u64 {
+            let trial = active.clone()
+            match vb_probe_drop(types, f, cfg, ord, all, mut active, mut pinned, mut dropped, mut trial, cand, cur_p, mut budget) {
+                VbProbeRes.Done => return true
+                VbProbeRes.Stuck => return false
+                VbProbeRes.Progressed { next_p } => { cur_p = next_p; continue }
+                VbProbeRes.Same => ()
+            }
+        }
+        if cand.len() >= 2u64 && budget > 0u64 {
+            match vb_probe_stalled(types, f, cfg, ord, all, cand, mut active, mut pinned, mut dropped, cur_p, mut budget) {
+                VbProbeRes.Done => return true
+                VbProbeRes.Stuck => return false
+                VbProbeRes.Progressed { next_p } => { cur_p = next_p; continue }
+                VbProbeRes.Same => ()
+            }
+        }
+        // Restoring and pinning a dropped constant recovers a literal dropped instead of its
+        // `Unread` partner in a coupled guard.
+        let di = dropped.len()
+        while di > 0u64 && budget > 0u64 {
+            di -= 1u64
+            let d = dropped[di]
+            if pinned[d] { continue }
+            let next_a = active.clone(); next_a[d] = true
+            let next_p = pinned.clone(); next_p[d] = true
+            match vb_try_const_mask(types, f, cfg, ord, all, next_a, mut budget) {
+                VbReplayStep.Done => return true
+                VbReplayStep.Stuck => return false
+                VbReplayStep.Fail { pos } =>
+                    if vb_solve_const_subset(types, f, cfg, ord, all, move next_a, move next_p, pos, mut budget) { return true }
+            }
+        }
+        return false
+    }
+    false
+}
+
+/// Cold fallback for `Mode.Check` when checking with the full baked constant set fails. Every
+/// entry in `all` is a verified immutable scalar constant of the module, so succeeding on a
+/// concrete subset `S <= all` via standard `walk_bir_cfg_consts(..., Mode.Check, S)` is strictly
+/// weaker on `env` and still rejects forged claims. Recovers `Mode.Infer`'s `SigConstValue.Bits`
+/// subset when a function mixes literal constants with later VM-baked `Unread` constants whose
+/// values contradict an edge guard and rewind narrowing.
+///
+/// For `k <= 6`, directly enumerates all `2^k - 1 <= 63` proper subsets with no pin/drop
+/// heuristics (reusing `active` in place) so non-monotone earlier failures cannot prematurely pin
+/// a constant. For `k > 6`, falls back to the bounded lazy pin/drop/partition solver.
+@cold
+priv fn vb_check_const_subsets(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, all: Vec<(u32, compiler.BirLiteral)>, first_block: u32, first_inst: u32) -> bool {
+    let k = all.len()
+    if k == 0u64 || f.blocks.len() == 0u64 { return false }
+    let budget = MAX_CONST_REPLAYS
+    let active = Vec.filled(k, true)
+    if k <= 6u64 {
+        let empty_ord: Vec<u32> = []
+        let mask: u64 = (1u64 << k) - 1u64
+        while mask > 0u64 {
+            mask -= 1u64
+            for i: u64 in 0..k { active[i] = ((mask >> i) & 1u64) != 0u64 }
+            match vb_try_const_mask(types, f, cfg, empty_ord, all, active, mut budget) {
+                VbReplayStep.Done => return true
+                VbReplayStep.Stuck => return false
+                VbReplayStep.Fail { .. } => ()
+            }
+        }
+        return false
+    }
+    let ord = Vec.filled(f.blocks.len(), std.u32.MAX)
+    let next = 0u32
+    vb_walk_order_rec(cfg, 0u64, mut ord, mut next)
+    let pinned = Vec.filled(k, false)
+    vb_solve_const_subset(types, f, cfg, ord, all, move active, move pinned, vb_site_pos(ord, first_block, first_inst), mut budget)
+}

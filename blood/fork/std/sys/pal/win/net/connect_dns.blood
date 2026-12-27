@@ -1,0 +1,565 @@
+/// Windows Winsock2 TCP connect (blocking, deadline, async) and DNS lookup helpers for `std/sys/pal/win/net.blood`.
+namespace std;
+
+/// Two-slot contiguous `WSAPOLLFD` array for waiting on a socket beside the thread's wake socket.
+@derive(Copy)
+@repr(C)
+priv struct WinPollPair {
+    items: [std.sys.WsaPollFd; 2],
+}
+
+priv fn win_poll_pair_addr(p: WinPollPair) -> u64 = @intrinsic("atomic_addr");
+
+/// Outcome of one cancellation-armed Windows `WSAPoll` wait ([[win_net_poll_armed]]).
+@derive(Copy)
+priv enum WinPollArmed {
+    Fallback,
+    Empty,
+    Ready(i16),
+}
+
+/// Zero-timeout `WSAPoll` probe on `sock`, returning `.Some(revents)` when immediately ready.
+priv fn win_net_probe_ready(sock: u64, ev: i16) -> Option<i16> fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) { return .None }
+    let probe = std.sys.WsaPollFd.new(sock, ev)
+    let prc = provide { WinNetSys } { WinNetSys.wsa_poll(mut probe, 1u32, 0i32) }
+    if prc == std.sys.WIN_SOCKET_ERROR {
+        let code = win_last_wsa_errno()
+        if code != std.os.EINTR { fail std.os.Errno { code } }
+        return .None
+    }
+    if prc > 0 && probe.revents != 0 {
+        if (probe.revents & std.sys.WSA_POLLNVAL) != 0 { fail std.os.Errno { code: std.os.EBADF } }
+        return .Some(probe.revents)
+    }
+    .None
+}
+
+/// One `WSAPoll` on `sock` paired with the calling thread's loopback cancellation wake socket.
+/// Callers must have just observed `CANCEL_SCOPE_LIVE` and [[std.rt.cancel_poll_trackable]] while
+/// holding an active `std.rt.enter_blocking` bracket, with `left_ms != 0`.
+priv fn win_net_poll_armed(sock: u64, ev: i16, left_ms: i32, pool_ns: u64) -> WinPollArmed fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) { return .Fallback }
+    if net_wake_tls_get() == 0 {
+        if !net_wake_can_open() { return .Fallback }
+        // Avoid opening a loopback TCP wake pair when the first scoped call is already ready.
+        if win_net_probe_ready(sock, ev)? is .Some(rev) { return .Ready(rev) }
+    }
+    let cell = net_wake_cell_get()
+    if cell == 0 { return .Fallback }
+    let wake_sock = net_wake_win_sock(cell)
+    if wake_sock == std.sys.WIN_INVALID_SOCKET || wake_sock == 0 { return .Fallback }
+    if wake_cell_has_cancel(cell) { let _ = wake_cell_drain(cell) }
+    let step = net_wake_step_ms(left_ms, pool_ns)
+    let node = std.rt.cancel_poll_node(cell)
+    if !std.rt.cancel_poll_arm(node) {
+        if win_net_probe_ready(sock, ev)? is .Some(rev) { return .Ready(rev) }
+        fail std.os.Errno { code: std.os.ECANCELED }
+    }
+    let pair = WinPollPair {
+        items: [
+            std.sys.WsaPollFd.new(sock, ev),
+            std.sys.WsaPollFd.new(wake_sock, std.sys.WSA_POLLRDNORM),
+        ],
+    }
+    let addr = win_poll_pair_addr(pair)
+    let (rc, err_code) = {
+        defer std.rt.cancel_wait_unregister(node)
+        let r = std.rt.win_wsa_poll_many(addr, 2u32, step)
+        let e = if r == std.sys.WIN_SOCKET_ERROR { win_last_wsa_errno() } else { 0i32 }
+        (r, e)
+    }
+    let (sock_rev, wake_rev) = if rc > 0 {
+        let s0 = std.rt.cell_load_at<std.sys.WsaPollFd>(addr)
+        let s1 = std.rt.cell_load_at<std.sys.WsaPollFd>(addr + std.mem.size_of<std.sys.WsaPollFd>())
+        (s0.revents, s1.revents)
+    } else {
+        (0i16, 0i16)
+    }
+    let _ = std.u64.black_box(addr)
+    let wake_bad = (wake_rev & (std.sys.WSA_POLLERR | std.sys.WSA_POLLHUP | std.sys.WSA_POLLNVAL)) != 0
+    if wake_bad {
+        if (wake_rev & std.sys.WSA_POLLNVAL) != 0 {
+            net_wake_discard_skip_read(cell)
+        } else {
+            net_wake_discard(cell)
+        }
+    } else if wake_rev != 0 || wake_cell_has_cancel(cell) {
+        let _ = wake_cell_drain(cell)
+    }
+    if rc == std.sys.WIN_SOCKET_ERROR && err_code != std.os.EINTR {
+        fail std.os.Errno { code: err_code }
+    }
+    if rc > 0 && sock_rev != 0 {
+        if (sock_rev & std.sys.WSA_POLLNVAL) != 0 { fail std.os.Errno { code: std.os.EBADF } }
+        return .Ready(sock_rev)
+    }
+    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+        fail std.os.Errno { code: std.os.ECANCELED }
+    }
+    if rc == 0 && pool_ns != 0 {
+        std.rt.pool_block_hint()
+    }
+    if wake_bad { .Fallback } else { .Empty }
+}
+
+/// Runs [[win_net_poll_armed]] when in a live trackable scope, checking any monotonic deadline
+/// first (`ETIMEDOUT` once expired, before probing or opening a wake socket pair).
+priv fn win_net_try_armed(sock: u64, ev: i16, has_dl: u32, end_ns: u64, pool_ns: u64) -> WinPollArmed fails { std.os.Errno } {
+    if std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_LIVE || !std.rt.cancel_poll_trackable() {
+        return .Fallback
+    }
+    let left = if has_dl != 0u32 {
+        let l = std.os.remaining_ms(end_ns, std.rt.monotonic_ns())
+        if l <= 0i32 { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+        l
+    } else {
+        -1i32
+    }
+    win_net_poll_armed(sock, ev, left, pool_ns)?
+}
+
+/// Waits for an in-progress Winsock `connect` on `sock` via `WSAPoll` with `WSA_POLLWRNORM`
+/// (`0x0010`), checks `revents & (WSA_POLLWRNORM | WSA_POLLERR | WSA_POLLHUP)`, and translates
+/// `SO_ERROR` through `wsa_err_to_errno`. `has_deadline == 0` waits indefinitely. Only when
+/// `sliced != 0` (caller holds an active `std.rt.enter_blocking` bracket) are waits armed with the
+/// thread's cancellation wake channel in live trackable scopes (falling back to
+/// [[std.net_wait_slice_ns]] slices otherwise), ended by a cancelled scope (`ECANCELED`), and
+/// `std.rt.pool_block_hint()` issued.
+///
+/// Minimum OS floor: Windows 10 version 2004 (build 19041) or later, where Microsoft fixed
+/// `WSAPoll` to report `POLLHUP`/`POLLERR` on failed non-blocking `connect()` attempts.
+priv fn win_wait_connect(raw: i32, sock: u64, has_deadline: u32, end_ns: u64, sliced: u32) fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let began_ns: u64 = std.rt.monotonic_ns()
+    let revents: i16 = loop {
+        let pool_ns: u64 = if sliced != 0u32 { std.rt.pool_host_wait_slice_ns() } else { 0u64 }
+        if sliced != 0u32 {
+            match win_net_try_armed(sock, std.sys.WSA_POLLWRNORM, has_deadline, end_ns, pool_ns)? {
+                .Ready(rev) => {
+                    if std.sys.wsa_connect_revents_ready(rev) { break rev }
+                    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+                        fail std.os.Errno { code: std.os.ECANCELED }
+                    }
+                    continue
+                },
+                .Empty => continue,
+                .Fallback => (),
+            }
+        }
+        let s: u64 = if sliced != 0u32 { net_wait_slice_ns(began_ns, pool_ns)? } else { 0u64 }
+        let left: i32 = if has_deadline != 0u32 {
+            let l = std.os.remaining_ms(end_ns, std.rt.monotonic_ns())
+            if l <= 0i32 { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+            l
+        } else {
+            -1i32
+        }
+        let timeout_ms: i32 = if s == 0u64 {
+            left
+        } else {
+            let cap: i32 = std.sys.poll_timeout_ms(Option.Some(s))
+            if has_deadline == 0u32 || left > cap { cap } else { left }
+        }
+        let pfd: std.sys.WsaPollFd = std.sys.WsaPollFd.new(sock, std.sys.WSA_POLLWRNORM)
+        let rc: i32 = provide { WinNetSys } {
+            WinNetSys.wsa_poll(mut pfd, 1u32, timeout_ms)
+        }
+        if rc == 0i32 {
+            if pool_ns != 0u64 {
+                std.rt.pool_block_hint()
+            }
+        } else if rc == std.sys.WIN_SOCKET_ERROR {
+            let code: i32 = win_last_wsa_errno()
+            if code != std.os.EINTR {
+                fail std.os.Errno { code }
+            }
+        } else if (pfd.revents & std.sys.WSA_POLLNVAL) != 0i16 {
+            fail std.os.Errno { code: std.os.EBADF }
+        } else if std.sys.wsa_connect_revents_ready(pfd.revents) {
+            break pfd.revents
+        }
+    }
+    win_check_so_error(raw)?
+    if (revents & (std.sys.WSA_POLLERR | std.sys.WSA_POLLHUP)) != 0i16
+        && (revents & std.sys.WSA_POLLWRNORM) == 0i16
+    {
+        fail std.os.Errno { code: std.os.ECONNREFUSED }
+    }
+}
+
+/// Blocking IPv4 or IPv6 Winsock `connect` on `raw` with `namelen` (`16` or `28`), completing via
+/// `WSAPoll` + `SO_ERROR` on `WSAEINTR`. Public direct caller, so the wait never slices or calls
+/// `std.rt.pool_block_hint()`.
+pub fn std.rt.win_net_connect_blocking(raw: i32, sin: std.os.SockAddrIn, namelen: i32) fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    win_connect_blocking_impl(raw, sin, namelen, 0u32)?
+}
+
+/// Blocking IPv4 or IPv6 Winsock `connect` on `raw` with `namelen` (`16` or `28`) inside an active
+/// `std.rt.enter_blocking` bracket, so its sliced wait may call `std.rt.pool_block_hint()`.
+priv fn std.os.win_net_connect_blocking_in_bracket(raw: i32, sin: std.os.SockAddrIn, namelen: i32) fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    win_connect_blocking_impl(raw, sin, namelen, 1u32)?
+}
+
+/// Shared body of [[std.rt.win_net_connect_blocking]] (`sliced == 0`) and
+/// [[std.os.win_net_connect_blocking_in_bracket]] (`sliced == 1`): blocking Winsock `connect`,
+/// completing `WSAEINTR` via [[win_wait_connect]].
+priv fn win_connect_blocking_impl(raw: i32, sin: std.os.SockAddrIn, namelen: i32, sliced: u32) fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let pin: WinFdPin = win_socket_pin(raw)?
+    let sock: u64 = pin.handle
+    defer win_fd_unpin(move pin)
+    let rc: i32 = provide { WinNetSys } { WinNetSys.connect(sock, sin, namelen) }
+    if rc == std.sys.WIN_SOCKET_ERROR {
+        let code: i32 = win_last_wsa_errno()
+        if code == std.os.EINTR {
+            win_wait_connect(raw, sock, 0u32, 0u64, sliced)?
+        } else {
+            fail std.os.Errno { code }
+        }
+    }
+}
+
+/// Blocking IPv4 or IPv6 Winsock `connect` on `raw` with `namelen` (`16` or `28`) that hands
+/// the wait to the scheduler every [[std.net_wait_slice_ns]] slice: switches to
+/// non-blocking (`FIONBIO`), and on an in-progress handshake waits through [[win_wait_connect]]
+/// with no deadline so the wait stays sliced, then restores blocking mode. Caller must hold an
+/// active `std.rt.enter_blocking` bracket.
+priv fn std.os.win_net_connect_blocking_sliced(raw: i32, sin: std.os.SockAddrIn, namelen: i32) fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    std.rt.win_net_set_nonblocking(raw, 1u32)?
+    let restored: bool = false
+    defer { if !restored { let _ = try std.rt.win_net_set_nonblocking(raw, 0u32) } }
+    let pin: WinFdPin = win_socket_pin(raw)?
+    let sock: u64 = pin.handle
+    defer win_fd_unpin(move pin)
+    if !win_connect_start_pinned(sock, sin, namelen)? {
+        win_wait_connect(raw, sock, 0u32, 0u64, 1u32)?
+    }
+    std.rt.win_net_set_nonblocking(raw, 0u32)?
+    restored = true
+}
+
+/// Deadline-bounded IPv4 or IPv6 Winsock `connect` on `raw` with `namelen` (`16` or `28`) to
+/// monotonic instant `end_ns`: switches to non-blocking (`FIONBIO`), treats `WSAEWOULDBLOCK`
+/// (`EAGAIN`) identically to `EINPROGRESS` / `EINTR`, waits via `WSAPoll` with
+/// `WSA_POLLWRNORM` (`0x0010`), translates `SO_ERROR` through `wsa_err_to_errno`, and restores
+/// blocking mode on success. `sliced != 0` requires an active `std.rt.enter_blocking` bracket.
+priv fn std.os.win_net_connect_deadline_at(raw: i32, sin: std.os.SockAddrIn, namelen: i32, end_ns: u64, sliced: u32) fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    std.rt.win_net_set_nonblocking(raw, 1u32)?
+    let pin: WinFdPin = win_socket_pin(raw)?
+    let sock: u64 = pin.handle
+    defer win_fd_unpin(move pin)
+    let started: bool = win_connect_start_pinned(sock, sin, namelen)?
+    if !started {
+        win_wait_connect(raw, sock, 1u32, end_ns, sliced)?
+    }
+    std.rt.win_net_set_nonblocking(raw, 0u32)?
+}
+
+/// Deadline-bounded IPv4 or IPv6 Winsock `connect` on `raw` with `namelen` (`16` or `28`):
+/// computes the monotonic instant from `deadline` and delegates to
+/// [[std.os.win_net_connect_deadline_at]].
+pub fn std.rt.win_net_connect_deadline(raw: i32, sin: std.os.SockAddrIn, namelen: i32, deadline: std.os.Timespec) fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let end_ns: u64 = net_deadline_end_ns(deadline)
+    std.os.win_net_connect_deadline_at(raw, sin, namelen, end_ns, 0u32)?
+}
+
+/// Starts a non-blocking Winsock `connect` on already-pinned non-blocking socket handle `sock`.
+/// Returns `true` on immediate completion, `false` on `WSAEWOULDBLOCK` (`EAGAIN`),
+/// `WSAEINPROGRESS`, or `WSAEINTR`, and fails with the translated errno otherwise.
+priv fn win_connect_start_pinned(sock: u64, sin: std.os.SockAddrIn, namelen: i32) -> bool fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let rc: i32 = provide { WinNetSys } { WinNetSys.connect(sock, sin, namelen) }
+    if rc != std.sys.WIN_SOCKET_ERROR {
+        true
+    } else {
+        let code: i32 = win_last_wsa_errno()
+        if code == std.os.EAGAIN || code == std.os.EINPROGRESS || code == std.os.EINTR {
+            false
+        } else {
+            fail std.os.Errno { code }
+        }
+    }
+}
+
+/// Reads `SO_ERROR` on Windows socket `raw` and fails with `wsa_err_to_errno` when non-zero (or
+/// with the `getsockopt` errno on failure).
+priv fn win_check_so_error(raw: i32) fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let so_wsa: i32 = std.rt.win_net_get_option_raw(raw, std.os.SOL_SOCKET, std.os.SO_ERROR)?
+    if so_wsa != 0i32 {
+        fail std.os.Errno { code: std.sys.wsa_err_to_errno(so_wsa) }
+    }
+}
+
+/// Whether pinned Winsock socket `sock` has a local name from `getsockname`.
+priv fn win_sock_is_bound(sock: u64) -> bool {
+    if !(std.os.target() is .Windows) {
+        return false
+    }
+    let addr: std.os.SockAddrIn = std.os.sockaddr_in(0, 0)
+    let len: std.os.SockLen = std.os.SockLen { len: 128u32 }
+    let rc: i32 = provide { WinNetSys } {
+        WinNetSys.getsockname(sock, mut addr, mut len)
+    }
+    rc == 0i32
+}
+
+/// Whether pinned Winsock socket `sock` is connected to a peer from `getpeername`.
+priv fn win_sock_is_connected(sock: u64) -> bool {
+    if !(std.os.target() is .Windows) {
+        return false
+    }
+    let addr: std.os.SockAddrIn = std.os.sockaddr_in(0, 0)
+    let len: std.os.SockLen = std.os.SockLen { len: 128u32 }
+    let rc: i32 = provide { WinNetSys } {
+        WinNetSys.getpeername(sock, mut addr, mut len)
+    }
+    rc == 0i32
+}
+
+/// Reads integer socket option `opt` at `level` on already-pinned Winsock handle `sock` via
+/// `getsockopt`, retrying `WSAEINTR`.
+priv fn win_net_get_option_pinned(sock: u64, level: i32, opt: i32) -> i32 fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    loop {
+        let val: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+        let len: std.os.SockLen = std.os.SockLen { len: 4u32 }
+        let rc: i32 = provide { WinNetSys } {
+            WinNetSys.getsockopt(sock, level, opt, mut val, mut len)
+        }
+        if rc != std.sys.WIN_SOCKET_ERROR {
+            break std.os.SockValue.load_u32_le(val, 0u64).to_i32()
+        }
+        let code: i32 = win_last_wsa_errno()
+        if code != std.os.EINTR {
+            fail std.os.Errno { code }
+        }
+    }
+}
+
+/// True only when `win_fd_get_flags` affirmatively shows `WIN_FD_FLAG_NONBLOCK` is clear (returns `false` on errors such as pin-saturation `EAGAIN`).
+priv fn std.os.win_net_confirmed_blocking(raw: i32) -> bool {
+    let r: Result<u32, std.os.Errno> = try { Result.Ok<u32, std.os.Errno>(win_fd_get_flags(raw)?) } catch { e => Result.Err<u32, std.os.Errno>(e) }
+    match r {
+        .Ok(fl) => (fl & std.os.WIN_FD_FLAG_NONBLOCK) == 0u32,
+        .Err(_) => false,
+    }
+}
+
+/// Waits for Winsock socket `raw` to become ready for the operation `kind` in a call begun at
+/// `began_ns`, polling with `WSAPoll` (armed with the thread's cancellation wake channel in live
+/// trackable scopes, else in [[std.net_wait_slice_ns]] slices), failing `ECANCELED` once
+/// the calling task's scope is cancelled, and honoring the socket's own
+/// `SO_SNDTIMEO` / `SO_RCVTIMEO` timeout as a monotonic deadline (skipped for `kind == 0`, which
+/// waits with no deadline). Already-nonblocking sockets return immediately. `kind` selects the
+/// waitability check: `0` accept / accept_nonblocking (no `SO_RCVTIMEO`), `1` recv_from, `2`
+/// send_to (unbound UDP auto-binds and is waitable), `3` connected send, `4` recv_upto; a socket
+/// that is not waitable (or whose `SO_TYPE` / `SO_ACCEPTCONN` query fails) returns immediately so
+/// the caller's Winsock syscall fails with `WSAEINVAL` / `WSAENOTCONN` instead of hanging in
+/// `WSAPoll`. Callers must hold an active `std.rt.enter_blocking` bracket so
+/// `std.rt.pool_block_hint()` cannot release `P` without a matching `std.rt.exit_blocking`.
+priv fn win_net_wait_ready_sliced(raw: i32, kind: u8, began_ns: u64) fails { std.os.Errno } {
+    let is_send = kind == 2u8 || kind == 3u8
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let pin: WinFdPin = win_socket_pin(raw)?
+    let sock: u64 = pin.handle
+    let pflags: u32 = pin.flags
+    defer win_fd_unpin(move pin)
+    if (pflags & std.os.WIN_FD_FLAG_NONBLOCK) != 0u32 {
+        return ()
+    }
+    let (has_dl, end_ns): (u32, u64) = if kind != 0u8 {
+        let opt: i32 = if is_send { NET_SO_SNDTIMEO } else { NET_SO_RCVTIMEO }
+        let to_res: Result<i32, std.os.Errno> = try { Result.Ok<i32, std.os.Errno>(win_net_get_option_pinned(sock, std.os.SOL_SOCKET, opt)?) } catch { e => Result.Err<i32, std.os.Errno>(e) }
+        match to_res {
+            .Ok(v) if v != 0i32 => (1u32, std.rt.add_sat_u64(std.rt.monotonic_ns(), v.cast_unsigned().to_u64() * 1_000_000u64)),
+            _ => (0u32, 0u64),
+        }
+    } else {
+        (0u32, 0u64)
+    }
+    let waitable: bool = match kind {
+        0u8 => {
+            let r: Result<i32, std.os.Errno> = try { Result.Ok<i32, std.os.Errno>(win_net_get_option_pinned(sock, std.os.SOL_SOCKET, NET_SO_ACCEPTCONN)?) } catch { e => Result.Err<i32, std.os.Errno>(e) }
+            match r {
+                .Ok(v) => v != 0i32,
+                .Err(_) => false,
+            }
+        },
+        2u8 => {
+            let ty_r: Result<i32, std.os.Errno> = try { Result.Ok<i32, std.os.Errno>(win_net_get_option_pinned(sock, std.os.SOL_SOCKET, NET_SO_TYPE)?) } catch { e => Result.Err<i32, std.os.Errno>(e) }
+            match ty_r {
+                .Ok(t) if t == std.os.SOCK_STREAM => win_sock_is_connected(sock),
+                .Ok(t) if t == std.os.SOCK_DGRAM => true,
+                _ => false,
+            }
+        },
+        3u8 => win_sock_is_connected(sock),
+        _ => {
+            let ty_r: Result<i32, std.os.Errno> = try { Result.Ok<i32, std.os.Errno>(win_net_get_option_pinned(sock, std.os.SOL_SOCKET, NET_SO_TYPE)?) } catch { e => Result.Err<i32, std.os.Errno>(e) }
+            match ty_r {
+                .Ok(t) if t == std.os.SOCK_STREAM => win_sock_is_connected(sock),
+                .Ok(t) if t == std.os.SOCK_DGRAM => win_sock_is_bound(sock) || win_sock_is_connected(sock),
+                _ => false,
+            }
+        },
+    }
+    if !waitable {
+        return ()
+    }
+    let ev: i16 = if is_send { std.sys.WSA_POLLWRNORM } else { std.sys.WSA_POLLRDNORM }
+    loop {
+        let pool_ns: u64 = std.rt.pool_host_wait_slice_ns()
+        match win_net_try_armed(sock, ev, has_dl, end_ns, pool_ns)? {
+            .Ready(_) => return (),
+            .Empty => continue,
+            .Fallback => (),
+        }
+        let s: u64 = net_wait_slice_ns(began_ns, pool_ns)?
+        if s == 0u64 && has_dl == 0u32 {
+            return ()
+        }
+        let left: i32 = if has_dl != 0u32 {
+            let l = std.os.remaining_ms(end_ns, std.rt.monotonic_ns())
+            if l <= 0i32 { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+            l
+        } else {
+            -1i32
+        }
+        let timeout_ms: i32 = if s == 0u64 {
+            left
+        } else {
+            let cap: i32 = std.sys.poll_timeout_ms(Option.Some(s))
+            if has_dl == 0u32 || left > cap { cap } else { left }
+        }
+        let pfd: std.sys.WsaPollFd = std.sys.WsaPollFd.new(sock, ev)
+        let rc: i32 = provide { WinNetSys } {
+            WinNetSys.wsa_poll(mut pfd, 1u32, timeout_ms)
+        }
+        if rc == 0i32 {
+            if pool_ns != 0u64 {
+                std.rt.pool_block_hint()
+            }
+        } else if rc == std.sys.WIN_SOCKET_ERROR {
+            let code: i32 = win_last_wsa_errno()
+            if code != std.os.EINTR {
+                fail std.os.Errno { code }
+            }
+        } else if (pfd.revents & std.sys.WSA_POLLNVAL) != 0i16 {
+            fail std.os.Errno { code: std.os.EBADF }
+        } else {
+            return ()
+        }
+    }
+}
+
+priv fn win_net_connect_start_sa(
+    raw: i32,
+    sin: std.os.SockAddrIn,
+    namelen: i32,
+) -> std.os.TcpConnectStart fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let connected: bool = false
+    let setup_err: Option<i32> = try {
+        std.rt.win_net_set_nonblocking(raw, 1u32)?
+        let done: bool = {
+            let pin: WinFdPin = win_socket_pin(raw)?
+            let sock: u64 = pin.handle
+            defer win_fd_unpin(move pin)
+            win_connect_start_pinned(sock, sin, namelen)?
+        }
+        if done {
+            std.rt.win_net_set_option_raw(raw, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)?
+        }
+        connected = done
+        Option.None
+    } catch {
+        std.os.Errno { code } => Option.Some(code),
+    }
+    if setup_err is .Some(code) {
+        win_fd_close(std.os.into_raw(move fd)) ?? ()
+        fail std.os.Errno { code }
+    }
+    if connected {
+        std.os.TcpConnectStart.Connected { fd: move fd }
+    } else {
+        std.os.TcpConnectStart.InProgress { fd: move fd }
+    }
+}
+
+/// Opens a non-blocking, non-inheritable IPv4 or IPv6 Winsock TCP socket and begins connecting to
+/// `addr`. Returns `Connected` (with `TCP_NODELAY` applied) on immediate completion, or `InProgress`
+/// on `WSAEWOULDBLOCK` (`EAGAIN`), `WSAEINPROGRESS`, or `WSAEINTR`. Closes the socket before
+/// returning on any error.
+pub fn std.rt.win_net_connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let raw: i32 = match addr.family() {
+        .V4 => std.rt.win_net_socket_of(std.os.SOCK_STREAM)?,
+        .V6 => std.rt.win_net_socket_of_v6(std.os.SOCK_STREAM)?,
+    }
+    let (sin, namelen): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(addr)
+    win_net_connect_start_sa(raw, sin, namelen.to_i32())?
+}
+
+/// Completes a non-blocking Winsock `connect` on `raw`: checks `SO_ERROR` (translating non-zero
+/// Winsock errors via `wsa_err_to_errno`) and applies `TCP_NODELAY` (Windows `stream_options`),
+/// preserving `FIONBIO`. Leaves `raw` open on failure so the caller closes it.
+pub fn std.rt.win_net_connect_finish(raw: i32) fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    win_check_so_error(raw)?
+    std.rt.win_net_set_option_raw(raw, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)?
+}
+
+/// Calls Winsock2 `getaddrinfo` with a `std.ffi.CStr` hostname (`service == NULL`) and writes the
+/// resulting `ADDRINFOA *` address into `res_addr`. Caller must call `std.sys.wsa_ensure()` first
+/// and free non-zero `res_addr` with `std.rt.win_net_freeaddrinfo`.
+pub fn std.rt.win_net_getaddrinfo(node: std.ffi.CStr, hints: std.sys.CAddrInfo, mut res_addr: u64) -> i32 {
+    if !(std.os.target() is .Windows) {
+        return std.sys.EAI_FAIL
+    }
+    provide { WinNetSys } {
+        WinNetSys.getaddrinfo(node, Option.None, hints, mut res_addr)
+    }
+}
+
+/// Frees an `ADDRINFOA` list returned by `std.rt.win_net_getaddrinfo` via Winsock2 `freeaddrinfo`.
+pub fn std.rt.win_net_freeaddrinfo(res_addr: u64) {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    if res_addr != 0u64 {
+        provide { WinNetSys } { WinNetSys.freeaddrinfo(std.rt.win_opt_ptr(res_addr)) }
+    }
+}

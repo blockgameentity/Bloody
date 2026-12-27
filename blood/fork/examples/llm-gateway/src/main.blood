@@ -1,0 +1,763 @@
+/// A streaming LLM gateway on `pkg/http`, with its own loopback acceptance test.
+///
+/// `--serve` proxies `POST /v1/chat/completions` and `GET /v1/stream` to one upstream. The default
+/// `--self-test` puts that same gateway between a slow token source and a client that holds every
+/// stream open at once, and passes only when each stream arrives whole.
+namespace llm_gateway
+
+priv const ROUTE_CHAT: u32 = 1
+priv const ROUTE_STREAM: u32 = 2
+priv const ROUTE_HEALTH: u32 = 3
+
+priv const DEFAULT_WORKERS: u64 = 4
+priv const DEFAULT_INTERVAL_MS: u64 = 5_000
+/// Below the 60 s idle limit of `ClientTimeout.streaming()`, so a healthy gap never trips it.
+priv const MAX_INTERVAL_MS: u64 = 50_000
+priv const MAX_DURATION_MS: u64 = 86_400_000
+priv const MAX_STREAMS: u64 = 20_000
+
+/// How long the gateway reuses an upstream address before resolving it again (5 minutes).
+priv const HOST_TTL_NS: u64 = 300_000_000_000
+/// Dials the driver keeps unanswered at once, half of the gateway's listen backlog of 128.
+priv const RAMP_WINDOW: u64 = 64
+/// How long past the last due token the driver waits before it calls a stream stuck.
+priv const GRACE_NS: u64 = 30_000_000_000
+/// The longest the upstream sleeps before it looks at its stop flag again.
+priv const STOP_CHECK_NS: u64 = 20_000_000
+/// Descriptors kept for listeners, pollers, wakers and stdio on top of the per-stream sockets.
+priv const SPARE_DESCRIPTORS: u64 = 64
+priv const READ_BYTES: u64 = 16_384
+/// The upstream listener's poll token. Connections use their index in `replies`.
+priv const LISTENER: u64 = 0xffff_ffff
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(help: "run the loopback acceptance test (the default)") self_test: bool,
+    @cli.Command(help: "proxy to --upstream until killed instead of testing") serve: bool,
+    @cli.Command(last_wins: true, default: "1024", value_name: "N", help: "concurrent streams to hold open, or to allow with --serve") streams: u64,
+    @cli.Command(last_wins: true, default: "65000", value_name: "MS", help: "least time each self-test stream stays open") duration_ms: u64,
+    @cli.Command(last_wins: true, value_name: "MS", help: "gap between tokens, up to 50000 (default 5000)") interval_ms: Option<u64>,
+    @cli.Command(last_wins: true, value_name: "K", help: "tokens per stream (default: --duration-ms / --interval-ms, rounded up)") chunks: Option<u64>,
+    @cli.Command(last_wins: true, default: "0", value_name: "W", help: "gateway worker tasks (0 = auto)") workers: u64,
+    @cli.Command(last_wins: true, value_name: "URL", help: "upstream origin for --serve, such as http://127.0.0.1:9000") upstream: Option<str>,
+    @cli.Command(last_wins: true, default: "8080", value_name: "PORT", help: "loopback port for --serve") port: u16,
+}
+
+/// Why the program could not start or keep serving. Reported on stderr with exit code `2`.
+priv struct Stop {
+    message: str,
+}
+
+/// The shape of one self-test run.
+@derive(Copy)
+priv struct Plan {
+    streams: u64,
+    chunks: u64,
+    interval_ns: u64,
+}
+
+priv fn ceil_div(a: u64, b: u64) -> u64 requires a > 0 && b > 0 { 1 + (a - 1) / b }
+
+priv fn plan_from(args: Cli) -> Plan fails { Stop } {
+    let duration = args.duration_ms
+    if duration == 0 || duration > MAX_DURATION_MS {
+        fail Stop { message: "--duration-ms must be 1 to $MAX_DURATION_MS, got $duration" }
+    }
+    if (args.chunks ?? 1) == 0 || (args.interval_ms ?? 1) == 0 {
+        fail Stop { message: "--chunks and --interval-ms must be at least 1" }
+    }
+    let (chunks, interval_ms): (u64, u64) = match (args.chunks, args.interval_ms) {
+        (.Some(k), .Some(ms)) => (k, ms),
+        (.Some(k), .None) => (k, ceil_div(duration, k)),
+        (.None, .Some(ms)) => (ceil_div(duration, ms), ms),
+        (.None, .None) => {
+            let ms = std.num.min(DEFAULT_INTERVAL_MS, duration)
+            (ceil_div(duration, ms), ms)
+        },
+    }
+    if interval_ms > MAX_INTERVAL_MS {
+        fail Stop { message: "tokens would be $interval_ms ms apart, above the $MAX_INTERVAL_MS ms this gateway's idle limit allows" }
+    }
+    if chunks > MAX_DURATION_MS / interval_ms {
+        fail Stop { message: "$chunks tokens every $interval_ms ms would run for more than a day" }
+    }
+    Plan { streams: args.streams, chunks, interval_ns: interval_ms * 1_000_000 }
+}
+
+/// `e` as text, naming the fix when it is the descriptor limit.
+priv fn explain(e: std.sys.IoError) -> str {
+    let code = http.errno_of(e)
+    if code == std.os.EMFILE || code == std.os.ENFILE {
+        "$e, so raise the limit, for example with `ulimit -n 8192`"
+    } else {
+        "$e"
+    }
+}
+
+/// Fails unless `need` more sockets fit under `ulimit -n`, by opening that many and closing them.
+/// Running out later would surface as refused or stalled streams instead of naming the limit.
+priv fn check_descriptors(need: u64) needs { std.sys.Net } fails { Stop } {
+    let probes = Vec.new_linear<std.os.Fd>()
+    defer {
+        Vec.drain_with<std.os.Fd>(move probes) { move fd => std.sys.Net.close_quiet(move fd) }
+    }
+    for opened in 0..need {
+        match (try std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Stream)) {
+            .Ok(fd) => probes.push_linear(move fd),
+            .Err(e) => fail Stop { message: "this run needs $need sockets but only $opened could be opened: ${explain(e)}" },
+        }
+    }
+}
+
+// Gateway
+
+priv layer Exchange.Gateway: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Post, "/v1/chat/completions", ROUTE_CHAT, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Get, "/v1/stream", ROUTE_STREAM, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Get, "/healthz", ROUTE_HEALTH, http.BodyPlan.Discard)?
+    }
+
+    /// Answers on the reactor thread: the health check, and `404` or `405` for everything unrouted.
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == ROUTE_HEALTH {
+            http.Outcome.Reply(http.Response.text(200u16, "ok"))
+        } else {
+            http.Outcome.Reply(http.Response.status(meta.match_status))
+        }
+    }
+}
+
+/// Runs on a worker, which is free again as soon as it returns: the reactor drives the stream.
+priv layer WorkerHandler.Gateway(upstream: str): http.WorkerHandler {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        try {
+            let request = upstream_request(upstream, meta.route_id, req)?
+            http.Outcome.Pipe { upstream: move request }
+        } catch {
+            _ => http.Outcome.Reply(http.Response.status(400u16)),
+        }
+    }
+}
+
+/// The upstream call for `req`: same path, query and JSON body, plus the caller's `Authorization`.
+priv fn upstream_request(origin: str, route: u32, req: http.Request) -> http.ClientRequest
+    fails { http.InvalidHeader, std.Malformed }
+{
+    let out: http.ClientRequest = if route == ROUTE_CHAT {
+        let body = std.bytes.to_str(req.body_bytes())?
+        http.ClientRequest.post("$origin/v1/chat/completions").with_json_body(body)
+    } else {
+        let query = std.bytes.to_str(req.query())?
+        if query.is_empty() {
+            http.ClientRequest.get("$origin/v1/stream")
+        } else {
+            http.ClientRequest.get("$origin/v1/stream?$query")
+        }
+    }
+    if req.header("Authorization") is .Some(credentials) {
+        out = out.with_header("Authorization", credentials)?
+    }
+    out.with_timeout(http.ClientTimeout.streaming())
+}
+
+/// `wanted` gateway workers, or the default for `0`, checked against what this host can run beside
+/// the program's `blocking` other long-lived tasks.
+priv fn resolve_workers(wanted: u64, blocking: u64) -> u64 needs { std.tasks.Tasks } fails { Stop } {
+    let limit = http.WorkerPool.max_workers()
+    if wanted > limit {
+        fail Stop { message: "--workers $wanted is above this host's limit of $limit" }
+    }
+    let threads = std.tasks.Tasks.carrier_limit()
+    let workers = if wanted > 0 {
+        wanted
+    } else {
+        let free = if threads > blocking { threads - blocking } else { 1 }
+        std.num.min(DEFAULT_WORKERS, std.num.min(limit, free))
+    }
+    if workers + blocking > threads {
+        fail Stop { message: "$workers workers and $blocking other tasks need more than this host's $threads threads" }
+    }
+    workers
+}
+
+priv fn open_pool(streams: u64, workers: u64) -> http.WorkerPool needs { std.tasks.Tasks } fails { Stop } {
+    let config = http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: streams + 64 },
+        workers,
+    }
+    http.WorkerPool.new(config) catch {
+        http.WorkerLimitExceeded { requested, limit } => fail Stop { message: "$requested workers is above this host's limit of $limit" },
+    }
+}
+
+priv fn bind_gateway(port: u16, streams: u64) -> (http.BoundServer, http.ServerHandle)
+    needs { std.sys.Net } fails { Stop }
+{
+    http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, max_conns: streams + 128 }) catch {
+        e => fail Stop { message: "could not listen on ${explain(e.with_path("127.0.0.1:$port"))}" },
+    }
+}
+
+/// Serves `srv` until its handle shuts it down, then closes `pool` and joins its workers.
+priv fn run_gateway(move srv: http.BoundServer, pool: http.WorkerPool, origin: str, streams: u64)
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { Stop }
+{
+    let pipe = http.PipeConfig {
+        client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+        max_in_flight: streams + 64,
+    }
+    let fault: str = provide { http.SseHub.None, WorkerHandler.Gateway(origin) } {
+        scope {
+            let workers = fork { pool.run() }
+            defer pool.close()
+            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
+                provide { Exchange.Gateway, http.Ticker.None, http.PipeLane.Live(pipe) } {
+                    try {
+                        srv.run()?
+                        ""
+                    } catch {
+                        std.sys.IoError { kind, .. } => "$kind",
+                        _ => "two routes conflict",
+                    }
+                }
+            }
+            pool.close()
+            workers.join_ok()
+            ended
+        }
+    }
+    if fault.len() > 0 { fail Stop { message: "the gateway stopped: $fault" } }
+}
+
+// Loopback sockets shared by the self-test's upstream and driver
+
+/// How one non-blocking read or write ended.
+priv enum Step {
+    Done,
+    Blocked,
+    Eof,
+    Failed(str),
+}
+
+priv fn Step.of_error(e: std.sys.IoError) -> Step {
+    if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() { Step.Blocked } else { Step.Failed(explain(e)) }
+}
+
+/// One connection's buffers. `tx[sent..]` still has to go out.
+priv struct Conn {
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+}
+
+/// Reads once onto the end of `rx`.
+priv fn Conn.fill(mut c: Conn, fd: std.os.Fd) -> Step needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(fd, mut c.rx, READ_BYTES)) {
+        .Ok(n) => if n == 0 { Step.Eof } else { Step.Done },
+        .Err(e) => Step.of_error(e),
+    }
+}
+
+/// Writes until `tx` is out or the socket is full.
+priv fn Conn.flush(mut c: Conn, fd: std.os.Fd) -> Step needs { std.sys.Net } {
+    while c.sent < c.tx.len() {
+        match (try std.sys.Net.send_from(fd, c.tx, c.sent)) {
+            .Ok(n) => { c.sent += n },
+            .Err(e) => return Step.of_error(e),
+        }
+    }
+    c.tx.clear()
+    c.sent = 0
+    Step.Done
+}
+
+priv fn has_head(rx: [u8]) -> bool {
+    std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n") < rx.len()
+}
+
+/// Sets which readiness `slot` reports from now on.
+priv fn watch(slot: u64, interest: std.sys.Interest, fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller)
+    needs { std.sys.Poll } fails { std.sys.IoError }
+{
+    if fds[slot] is .Some(fd) {
+        std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, interest)?
+    }
+}
+
+/// Stores `fd` in a new slot and starts watching it.
+priv fn adopt(move fd: std.os.Fd, interest: std.sys.Interest, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller)
+    needs { std.sys.Poll } fails { std.sys.IoError }
+{
+    let slot = fds.len_linear()
+    fds.push_linear(.Some(move fd))
+    if fds[slot] is .Some(held) {
+        std.sys.Poll.register_fd(mut poller, held.borrow(), std.sys.Token { raw: slot }, interest)?
+    }
+}
+
+priv fn drop_fd(slot: u64, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let held = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+    if move held is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn close_all(move fds: Vec<Option<std.os.Fd>>) needs { std.sys.Net } {
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move held =>
+        if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+}
+
+// Upstream: a slow token source
+
+/// One request being answered.
+priv struct Reply {
+    io: Conn = Conn {},
+    /// Tokens queued so far, which is also the next token's number.
+    next: u64 = 0,
+    /// When token `0` is due, or `0` until the request head is in.
+    first_ns: u64 = 0,
+    /// Whether the socket was full, so this connection also waits for writability.
+    blocked: bool = false,
+}
+
+priv fn token_event(k: u64) -> str { "data: tok-$k\n\n" }
+
+/// Queues the next token as one HTTP chunk, followed by the final chunk after the last token.
+priv fn Reply.push_token(mut r: Reply, chunks: u64) {
+    let event = token_event(r.next)
+    r.io.tx.push_str("${std.text.fmt_hex_u64(event.len(), 1)}\r\n$event\r\n")
+    r.next += 1
+    if r.next == chunks { r.io.tx.push_str("0\r\n\r\n") }
+}
+
+/// Sends what `slot` has queued, closing it once its last token is out.
+priv fn pump(slot: u64, chunks: u64, mut fds: Vec<Option<std.os.Fd>>, mut replies: Vec<Reply>, mut poller: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let step: Step = if fds[slot] is .Some(fd) { replies[slot].io.flush(fd) } else { return }
+    let blocked = step is Step.Blocked
+    if step is Step.Failed(_) || (!blocked && replies[slot].next == chunks) {
+        drop_fd(slot, mut fds, mut poller)
+        return
+    }
+    if blocked != replies[slot].blocked {
+        replies[slot].blocked = blocked
+        let readable = std.sys.Interest.of(.Readable)
+        watch(slot, if blocked { readable.with(.Writable) } else { readable }, fds, mut poller)?
+    }
+}
+
+priv fn accept_all(listener: std.os.Fd, mut fds: Vec<Option<std.os.Fd>>, mut replies: Vec<Reply>, mut poller: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    loop {
+        let fd: std.os.Fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(peer) => move peer,
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() { return }
+                fail e
+            },
+        }
+        replies.push(Reply {})
+        adopt(move fd, std.sys.Interest.of(.Readable), mut fds, mut poller)?
+    }
+}
+
+/// Answers every request on `listener` with `plan.chunks` tokens, one per interval, until `stop`.
+priv fn run_upstream(listener: std.os.Fd, plan: Plan, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    defer close_all(move fds)
+    let replies: Vec<Reply> = []
+    let timers = std.sys.TimerHeap.new()
+    let events: Vec<std.sys.PollEvent> = []
+
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let now = std.sys.Clock.now()
+        while timers.pop_due(now) is .Some(slot) {
+            if fds[slot] is .None { continue }
+            replies[slot].push_token(plan.chunks)
+            pump(slot, plan.chunks, mut fds, mut replies, mut poller)?
+            if replies[slot].next < plan.chunks {
+                timers.set(slot, .Some(replies[slot].first_ns + replies[slot].next * plan.interval_ns))
+            }
+        }
+
+        let due = timers.next() ?? (now + STOP_CHECK_NS)
+        let wait_ns: u64 = if due > now { std.num.min(due - now, STOP_CHECK_NS) } else { 0 }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+        for i in 0..events.len() {
+            let slot = events[i].token.raw
+            if slot == LISTENER {
+                accept_all(listener, mut fds, mut replies, mut poller)?
+                continue
+            }
+            if replies[slot].blocked && events[i].writable {
+                pump(slot, plan.chunks, mut fds, mut replies, mut poller)?
+            }
+            let step: Step = if fds[slot] is .Some(fd) { replies[slot].io.fill(fd) } else { continue }
+            match step {
+                Step.Blocked => continue,
+                Step.Done => {
+                    if replies[slot].first_ns != 0 || !has_head(replies[slot].io.rx.view_of()) { continue }
+                    replies[slot].first_ns = std.sys.Clock.now() + plan.interval_ns
+                    timers.set(slot, .Some(replies[slot].first_ns))
+                    replies[slot].io.tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                    pump(slot, plan.chunks, mut fds, mut replies, mut poller)?
+                },
+                Step.Eof | Step.Failed(_) => drop_fd(slot, mut fds, mut poller),
+            }
+        }
+    }
+}
+
+// Driver: every client stream on one thread
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// Connecting, or still writing the request.
+    Dialing,
+    /// Request sent, no `200` head yet.
+    Waiting,
+    /// `200` head received, tokens arriving.
+    Streaming,
+}
+
+priv struct Stream {
+    io: Conn,
+    phase: Phase = Phase.Dialing,
+}
+
+priv struct Report {
+    completed: u64 = 0,
+    errors: u64 = 0,
+    premature: u64 = 0,
+    /// The most streams that were past their `200` head and still open at one moment.
+    peak: u64 = 0,
+    elapsed_ms: u64 = 0,
+    first_error: str = "",
+}
+
+priv fn Report.settled(r: Report) -> u64 { r.completed + r.errors + r.premature }
+
+priv fn Report.note(mut r: Report, message: str) {
+    if r.first_error.len() == 0 { r.first_error = message.clone() }
+}
+
+/// Files a reply the gateway closed. It counts as complete only with a `200`, a final chunk, and a
+/// body of exactly `want`: every token once, in order.
+priv fn Report.judge(mut r: Report, id: u64, rx: [u8], want: str) {
+    let reply: http.Reply = http.parse_reply(rx, false) catch {
+        _ => {
+            r.premature += 1
+            r.note("stream $id closed after ${rx.len()} bytes, before its reply ended")
+            return
+        },
+    }
+    if reply.status == 200 && std.bytes.eq(reply.body.view_of(), want) {
+        r.completed += 1
+    } else {
+        r.errors += 1
+        r.note("stream $id got HTTP ${reply.status} with a ${reply.body.len()} byte body, expected 200 with ${want.len()} bytes of tokens")
+    }
+}
+
+/// Moves one ready stream along: finish the dial and send the request, or read more of the reply.
+priv fn Stream.advance(mut s: Stream, fd: std.os.Fd) -> Step needs { std.sys.Net } {
+    if s.phase is Phase.Dialing {
+        if (try std.sys.Net.connect_finish(fd)) is .Err(e) { return Step.Failed(explain(e)) }
+        let sent = s.io.flush(fd)
+        if sent is Step.Done { s.phase = Phase.Waiting }
+        return sent
+    }
+    let got = s.io.fill(fd)
+    if s.phase is Phase.Waiting && std.bytes.starts_with(s.io.rx.view_of(), b"HTTP/1.1 200 ") && has_head(s.io.rx.view_of()) {
+        s.phase = Phase.Streaming
+    }
+    got
+}
+
+/// Starts one stream. Its request goes out once the socket turns writable.
+priv fn dial(port: u16, mut fds: Vec<Option<std.os.Fd>>, mut streams: Vec<Stream>, mut poller: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let started = std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))?
+    let fd: std.os.Fd = match move started {
+        std.os.TcpConnectStart.Connected { fd } => move fd,
+        std.os.TcpConnectStart.InProgress { fd } => move fd,
+    }
+    let io = Conn {}
+    io.tx.push_str("GET /v1/stream?id=${streams.len()} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    streams.push(Stream { io: move io })
+    adopt(move fd, std.sys.Interest.of(.Writable), mut fds, mut poller)?
+}
+
+/// Holds `plan.streams` streams open through the gateway on `port` and checks every byte of them.
+priv fn drive(port: u16, plan: Plan) -> Report
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    defer close_all(move fds)
+    let streams: Vec<Stream> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let want = ""
+    for k in 0..plan.chunks { want.push(token_event(k)) }
+
+    let report = Report {}
+    let unanswered: u64 = 0
+    let live: u64 = 0
+    let start = std.sys.Clock.now()
+    let deadline = start + plan.chunks * plan.interval_ns + GRACE_NS
+    while report.settled() < plan.streams {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            let stuck = plan.streams - report.settled()
+            report.errors += stuck
+            report.note("$stuck streams were still unfinished ${GRACE_NS / 1_000_000_000} s after their last token was due")
+            break
+        }
+        while streams.len() < plan.streams && unanswered < RAMP_WINDOW {
+            dial(port, mut fds, mut streams, mut poller)?
+            unanswered += 1
+        }
+
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))?
+        for i in 0..events.len() {
+            let id = events[i].token.raw
+            let before = streams[id].phase
+            let step: Step = if fds[id] is .Some(fd) { streams[id].advance(fd) } else { continue }
+            let after = streams[id].phase
+            if before is Phase.Dialing && after is Phase.Waiting {
+                watch(id, std.sys.Interest.of(.Readable), fds, mut poller)?
+            }
+            if before is Phase.Waiting && after is Phase.Streaming {
+                unanswered -= 1
+                live += 1
+                report.peak = std.num.max(report.peak, live)
+            }
+            match step {
+                Step.Done | Step.Blocked => continue,
+                Step.Eof => report.judge(id, streams[id].io.rx.view_of(), want),
+                Step.Failed(error) => {
+                    if after is Phase.Streaming { report.premature += 1 } else { report.errors += 1 }
+                    report.note("stream $id failed: $error")
+                },
+            }
+            if after is Phase.Streaming { live -= 1 } else { unanswered -= 1 }
+            drop_fd(id, mut fds, mut poller)
+        }
+    }
+    report.elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
+    report
+}
+
+// Entry points
+
+/// Runs upstream, gateway and driver in this process and prints one `PASS` or `FAIL` line.
+priv fn self_test(plan: Plan, workers: u64) -> u8
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+    fails { Stop }
+{
+    // Each stream holds four sockets here: both ends of client to gateway and of gateway to upstream.
+    check_descriptors(plan.streams * 4 + SPARE_DESCRIPTORS)?
+    http.HostLookup.prewarm(["localhost", "127.0.0.1"]) catch {
+        _ => fail Stop { message: "could not resolve localhost" },
+    }
+    let pool = open_pool(plan.streams, workers)?
+    defer pool.release()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4096 }) catch {
+        e => fail Stop { message: "could not start the test upstream: ${explain(e)}" },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let upstream_port = std.sys.Net.local_port(listener) catch {
+        e => fail Stop { message: "could not start the test upstream: ${explain(e)}" },
+    }
+    let (srv, handle) = bind_gateway(0u16, plan.streams)?
+    defer handle.release()
+    let port = srv.port()
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    let (report, gateway_fault, upstream_fault): (Report, str, str) = scope {
+        let upstream = fork {
+            let fault: str = try { run_upstream(listener, plan, stop)?; "" } catch { e => explain(e) }
+            fault
+        }
+        let driver = fork {
+            defer handle.shutdown()
+            let seen: Report = try { drive(port, plan)? } catch {
+                e => Report { errors: plan.streams, first_error: explain(e) },
+            }
+            seen
+        }
+        // A host name rather than 127.0.0.1, because the cache never stores IP literals.
+        let fault: str = try { run_gateway(move srv, pool, "http://localhost:$upstream_port", plan.streams)?; "" } catch {
+            Stop { message } => message,
+        }
+        let seen = driver.join_ok()
+        stop.store(true, std.sync.Ordering.Release)
+        (seen, fault, upstream.join_ok())
+    }
+
+    let faulted = gateway_fault.len() > 0 || upstream_fault.len() > 0
+    let passed = !faulted && report.completed == plan.streams && report.peak == plan.streams
+    let verdict = if passed { "PASS" } else { "FAIL" }
+    let line = "$verdict streams=${plan.streams} peak=${report.peak} workers=$workers elapsed_ms=${report.elapsed_ms} chunks_each=${plan.chunks}"
+    if !passed {
+        line.push(" completed=${report.completed} errors=${report.errors} premature=${report.premature}")
+        if gateway_fault.len() > 0 { std.sys.Stdio.eprintln("llm-gateway: $gateway_fault") }
+        if upstream_fault.len() > 0 { std.sys.Stdio.eprintln("llm-gateway: the test upstream stopped: $upstream_fault") }
+        if report.first_error.len() > 0 { std.sys.Stdio.eprintln("llm-gateway: first error: ${report.first_error}") }
+        if report.completed == plan.streams && report.peak < plan.streams {
+            std.sys.Stdio.eprintln("llm-gateway: early streams ended before the last one opened, so raise --duration-ms")
+        }
+    }
+    let _ = try std.sys.Stdio.write_out("$line\n")
+    if passed { 0 } else { 1 }
+}
+
+/// Proxies to `--upstream` until the process is killed.
+priv fn serve(args: Cli, workers: u64) -> u8
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+    fails { Stop }
+{
+    let given = args.upstream.clone() ?? ""
+    if given.len() == 0 { fail Stop { message: "--serve needs --upstream, such as http://127.0.0.1:9000" } }
+    let url = http.parse_url(given) catch {
+        http.BadUrl { .. } => fail Stop { message: "--upstream $given is not an http or https URL" },
+    }
+    if url.target != "/" { fail Stop { message: "--upstream takes an origin without a path, got $given" } }
+    check_descriptors(args.streams * 2 + SPARE_DESCRIPTORS)?
+    http.HostLookup.prewarm([url.host.clone()]) catch {
+        _ => fail Stop { message: "could not resolve ${url.host}" },
+    }
+    let pool = open_pool(args.streams, workers)?
+    defer pool.release()
+    let (srv, handle) = bind_gateway(args.port, args.streams)?
+    defer handle.release()
+    let origin = http.origin(url)
+    std.sys.Stdio.eprintln("llm-gateway: serving http://127.0.0.1:${srv.port()} from $origin with $workers workers, up to ${args.streams} streams")
+    run_gateway(move srv, pool, origin, args.streams)?
+    0
+}
+
+priv fn run(args: Cli) -> u8
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+    fails { Stop }
+{
+    if args.serve && args.self_test { fail Stop { message: "--serve and --self-test cannot be combined" } }
+    if args.streams == 0 || args.streams > MAX_STREAMS {
+        fail Stop { message: "--streams must be 1 to $MAX_STREAMS, got ${args.streams}" }
+    }
+    // The reactor and the task that joins the workers. The self-test adds its upstream and driver.
+    let blocking: u64 = if args.serve { 2 } else { 4 }
+    let workers = resolve_workers(args.workers, blocking)?
+    try {
+        provide { http.HostLookup.Cached(HOST_TTL_NS) } {
+            if args.serve { serve(args, workers)? } else { self_test(plan_from(args)?, workers)? }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Stop { message: "could not start the host cache: $kind" },
+        Stop { message } => fail Stop { message },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { http.DnsLookup, std.tasks.PoolTasks } {
+        let args: Cli = try { cli.try_parse_env_as<Cli>("llm-gateway", "")? } catch { u => return cli.report(u) }
+        try { run(args)? } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln("llm-gateway: $message")
+                2
+            },
+        }
+    }
+}
+
+priv fn test_cli(duration_ms: u64, chunks: Option<u64>, interval_ms: Option<u64>) -> Cli {
+    Cli {
+        self_test: false,
+        serve: false,
+        streams: 1024,
+        duration_ms,
+        interval_ms,
+        chunks,
+        workers: 0,
+        upstream: .None,
+        port: 8080,
+    }
+}
+
+test "ceil_div avoids overflow on large inputs" {
+    assert ceil_div(1, 1) == 1
+    assert ceil_div(10, 5) == 2
+    assert ceil_div(11, 5) == 3
+    assert ceil_div(1, std.u64.MAX) == 1
+    assert ceil_div(std.u64.MAX, 1) == std.u64.MAX
+    assert ceil_div(std.u64.MAX, std.u64.MAX) == 1
+    assert ceil_div(65_000, std.u64.MAX) == 1
+}
+
+test "plan_from rejects huge chunks and interval_ms without overflowing" {
+    assert (try plan_from(test_cli(65_000, .Some(std.u64.MAX), .None))) is .Err(_)
+    assert (try plan_from(test_cli(65_000, .Some(std.u64.MAX - 10), .None))) is .Err(_)
+    assert (try plan_from(test_cli(65_000, .None, .Some(std.u64.MAX)))) is .Err(_)
+    assert (try plan_from(test_cli(65_000, .Some(0), .None))) is .Err(_)
+    assert (try plan_from(test_cli(65_000, .None, .Some(0)))) is .Err(_)
+    assert (try plan_from(test_cli(65_000, .Some(MAX_DURATION_MS + 1), .None))) is .Err(_)
+    assert (try plan_from(test_cli(MAX_DURATION_MS + 1, .None, .None))) is .Err(_)
+    assert (try plan_from(test_cli(65_000, .None, .Some(MAX_INTERVAL_MS + 1)))) is .Err(_)
+    let default_plan = match (try plan_from(test_cli(65_000, .None, .None))) {
+        .Ok(plan) => plan,
+        .Err(_) => { assert false; return },
+    }
+    assert default_plan.chunks == 13 && default_plan.interval_ns == 5_000_000_000
+    let long_plan = match (try plan_from(test_cli(MAX_DURATION_MS, .Some(MAX_DURATION_MS), .None))) {
+        .Ok(plan) => plan,
+        .Err(_) => { assert false; return },
+    }
+    assert long_plan.chunks == 86_400_000 && long_plan.interval_ns == 1_000_000
+}
+
+priv fn test_request(route: u32, raw: str) -> Option<http.ClientRequest> {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        http.Parsed.Whole { req: wire } => {
+            let req: http.Request = http.Request.from_wire(wire, move rx)
+            let res: Option<http.ClientRequest> = try upstream_request("http://127.0.0.1:9000", route, req)
+            res
+        },
+        _ => .None,
+    }
+}
+
+test "upstream_request omits trailing question mark when query is empty" {
+    let no_query = test_request(ROUTE_STREAM, "GET /v1/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let .Some(no_query_out) = no_query else { assert false; return }
+    assert no_query_out.url == "http://127.0.0.1:9000/v1/stream"
+
+    let empty_query = test_request(ROUTE_STREAM, "GET /v1/stream? HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let .Some(empty_query_out) = empty_query else { assert false; return }
+    assert empty_query_out.url == "http://127.0.0.1:9000/v1/stream"
+
+    let with_query = test_request(ROUTE_STREAM, "GET /v1/stream?id=7&a=b HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\n\r\n")
+    let .Some(with_query_out) = with_query else { assert false; return }
+    assert with_query_out.url == "http://127.0.0.1:9000/v1/stream?id=7&a=b"
+    assert with_query_out.headers.get("Authorization") == Option<str>.Some("Bearer tok")
+
+    let chat = test_request(ROUTE_CHAT, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+    let .Some(chat_out) = chat else { assert false; return }
+    assert chat_out.url == "http://127.0.0.1:9000/v1/chat/completions"
+}

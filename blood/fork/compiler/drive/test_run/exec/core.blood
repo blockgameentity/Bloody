@@ -1,0 +1,1025 @@
+/// One K2 selection executed: the receipt and its reducer, the VM/native observation boundary,
+/// and the driver that carries a test request all the way to a rendered receipt.
+namespace blood.drive;
+
+// ---- One receipt. No cone or listed row can count as a pass. -------------------------------
+
+/// The selection route this receipt was produced by. A route is a decision here; the wire
+/// spells it once, in `k2_route_name`.
+@derive(Eq, Copy)
+enum K2Route { QueryV2 }
+
+@derive(Copy, std.Json)
+enum K2Input { Default, Seeds, Replay, Search }
+
+/// One selected test, typed. `engine`/`tier` are absent until its Link and case ABI resolve,
+/// `refusal` is absent unless preparation refused, and no empty string stands in for either.
+/// The runner's own `TestObservation` is carried as-is: it is already typed state.
+struct K2Choice {
+    name: str
+    id: str
+    pub path: str = ""
+    depth: u32
+    reason: K2Reason
+    cone: str = ""
+    tier: Option<blood.query.TestTier> = .None
+    process: bool = false
+    engine: Option<blood.runner.TestEngine> = .None
+    limit_ms: u64 = 0
+    first: u64 = 0
+    cases: u64 = 0
+    /// Attempt ceiling for a default untraced `prop` run (which may reject trials before skipping).
+    priv max_attempts: Option<u64> = .None
+    widths: Vec<u64> = []
+    tape: bool = false
+    fibers: bool = false
+    refusal: Option<str> = .None
+    observation: Option<blood.runner.TestObservation> = .None
+    /// The observation is a remembered pass for this exact cone and policy, not a fresh run.
+    cached: bool = false
+    /// Sticky bit set as soon as a fresh non-cacheable observation runs for this choice, so
+    /// seeded/replay fallback recursion cannot lose execution history if a subsequent attempt fails.
+    priv executed_unreplayable: bool = false
+    /// The verdict cache keyed this cone: a pass here may be remembered and replayed.
+    recallable: bool = false
+}
+
+/// One freshly executed test's wall time for `blood test --slowest N`.
+/// Cached verdicts carry no stored duration and are skipped (counted in `cached=M`).
+@derive(Eq, std.Json)
+struct K2SlowTest {
+    name: str
+    elapsed_ms: u64
+}
+
+struct K2Receipt {
+    route: K2Route = .QueryV2
+    scope: K2Scope = .Workspace
+    head: str = ""
+    generation: u64 = 0
+    evaluated: str = ""
+    target: str = ""
+    compiler_hash: str = ""
+    source: K2Input = .Default
+    search_seconds: u64 = 0
+    replay: str = ""
+    requested_engine: blood.runner.TestEngine = .Auto
+    release: bool = false
+    guard: blood.runner.GuardMode = .Off
+    sanitizer: compiler.Sanitizer = compiler.Sanitizer.None
+    trace: bool = false
+    listing: bool = false
+    choices: Vec<K2Choice> = []
+    exclusions: Vec<K2Notice> = []
+    refusals: Vec<K2Notice> = []
+    listed: u64 = 0
+    picked: u64 = 0
+    executed: u64 = 0
+    cached: u64 = 0
+    passed: u64 = 0
+    failed: u64 = 0
+    skipped: u64 = 0
+    refused: u64 = 0
+    omitted: u64 = 0
+    exec_checks: u64 = 0
+    exec_producers: u64 = 0
+    /// The native links every remembered cone was keyed by, for a whole-run record.
+    natives: Vec<K2NativeRow> = []
+    /// This receipt is a whole-run record's, answered without admitting or querying anything.
+    replayed: bool = false
+    /// [[qv2_sources_digest]] of the checkout bytes this run admitted, when it admitted one.
+    admitted: Option<blood.Hash> = .None
+    /// Top `N` slowest freshly executed tests when `--slowest N` was requested; `None` when omitted.
+    slowest: Option<Vec<K2SlowTest>> = .None
+    expect_notes: Vec<str> = []
+    /// Compiler/build warnings emitted to stderr by `dispatch_test_plan_k2` without altering stdout/JSON.
+    priv warnings: Vec<str> = []
+    /// Per-file content digests of the workspace snapshot admitted by a `blood test --update` run.
+    /// Not serialized into `K2ReceiptRow`; consumed and cleared by `k2_apply_expect_updates`.
+    sealed_files: Option<Map<str, blood_core.ContentDigest>> = .None
+    /// True after `k2_reduce` when `-x`/`--fail-fast` stopped dispatching after a failure with at
+    /// least one selected pick left unrun.
+    stopped: bool = false
+    /// True once `expect_sanitize_receipt` has stripped observation markers so `k2_render` and `--last` agree.
+    sanitized: bool = false
+    /// Sticky veto set when an initial failing observation (such as a seed-range batch failure) is
+    /// replaced by a refusal during bisection, so superseded retry cannot mask a real failure.
+    priv retry_vetoed: bool = false
+    ok: bool = false
+    exit_code: u8 = 2
+}
+
+priv const K2_SUPERSEDED_SELECTION_MSG: str = "superseded K2 test selection"
+priv const K2_SUPERSEDED_RUN_MSG: str = "superseded K2 test run"
+priv const K2_SUPERSEDED_EXEC_MSG: str = "superseded before execution"
+priv const K2_SUPERSEDED_NATIVE_MSG: str = "superseded before native dispatch"
+
+fn k2_notice(mut r: K2Receipt, name: str, why: str) {
+    r.refusals.push(K2Notice { name: name.clone(), why: why.clone() })
+}
+
+/// True when `choice_why` carries a diagnostic for the same `[stage] ` tag as a selection-time
+/// `incomplete reach: [stage] ...` gap, so the located choice refusal replaces the unlocated
+/// gap without discarding an unrelated refusal (such as `superseded before execution` or a
+/// different fault stage).
+priv fn k2_gap_superseded_by_refusal(gap_why: str, choice_why: str) -> bool {
+    let plen = K2_INCOMPLETE_REACH_PREFIX.len()
+    if !gap_why.starts_with(K2_INCOMPLETE_REACH_PREFIX) || gap_why.len() <= plen { return false }
+    let rest = gap_why[plen..gap_why.len()]
+    if !rest.starts_with("[") { return false }
+    let close = std.text.find_from(rest, "] ", 1u64) ?? return false
+    let tag = rest[0u64..close + 2u64]
+    choice_why.starts_with(tag) || choice_why.contains("\n$tag")
+}
+
+/// Drop selection-time `incomplete reach:` notices already superseded by a picked choice's own
+/// located refusal. Stays fail-closed when another root (unpicked or unrefused) shares the same
+/// display name or when any matching choice's refusal is for a different stage or reason.
+fn k2_drop_superseded_reach_gaps(roots: [K2TestRoot], mut r: K2Receipt) {
+    if r.refusals.len() == 0u64 || r.choices.len() == 0u64 { return }
+    let refused_by_name: Map<str, Vec<u64>> = Map.new()
+    for i in 0u64..r.choices.len() {
+        if r.choices[i].refusal is .Some(_) {
+            refused_by_name.push_entry<str, u64>(r.choices[i].name.clone(), i)
+        }
+    }
+    if refused_by_name.is_empty() { return }
+    let root_counts: Map<str, u64> = Map.new()
+    for root in roots {
+        if refused_by_name.contains(root.name) {
+            let prev = root_counts.get_cloned(root.name) ?? 0u64
+            root_counts.insert(root.name.clone(), prev + 1u64)
+        }
+    }
+    let old = std.mem.replace<Vec<K2Notice>>(mut r.refusals, [])
+    let kept: Vec<K2Notice> = Vec.with_capacity(old.len())
+    for n in move old {
+        let dominated = if n.why.starts_with(K2_INCOMPLETE_REACH_PREFIX) {
+            let total = root_counts.get_cloned(n.name) ?? 0u64
+            match refused_by_name.get_view(n.name) {
+                .Some(idxs) if total > 0u64 && idxs.len() >= total => {
+                    for k in 0u64..idxs.len() {
+                        let .Some(cw) = r.choices[idxs[k]].refusal else { break false }
+                        if !k2_gap_superseded_by_refusal(n.why, cw) { break false }
+                    } else { true }
+                }
+                _ => false
+            }
+        } else { false }
+        if !dominated { kept.push(n) }
+    }
+    r.refusals = kept
+}
+
+priv fn k2_choice_is_failure(c: K2Choice) -> bool {
+    c.refusal is .None && c.engine is .Some(_) && c.tier is .Some(_) && c.cases > 0u64 &&
+        c.observation is .Some(o) && o.stop is .Failed | .Timeout | .Crash
+}
+
+priv fn k2_receipt_has_failure(r: K2Receipt) -> bool {
+    for c in r.choices {
+        if k2_choice_is_failure(c) { return true }
+    }
+    false
+}
+
+/// Resolve counts once. A refusal in preflight, incomplete sweep, missing report or
+/// interrupted/fenced session prevents success. A real failure wins even beside a gap.
+/// When `-x`/`--fail-fast` stops dispatch after a failure, unrun picks remain neither refused
+/// nor passed, and `r.stopped` stays true iff at least one pick was left unrun.
+/// The Auto cutover allowance is typed and narrow: only a cacheable, non-process test the
+/// policy left on the VM may answer from native code, and only for a default case span.
+/// Per-choice classification shared by `k2_reduce` and the Scalpel TTY receipt renderer so
+/// counts, marks, and refusal notices cannot diverge.
+priv enum K2ChoiceVerdict {
+    Refused { why: str }
+    BlockedUnprepared
+    Unrun
+    Listed
+    Passed
+    Skipped
+    Failed
+    Gap { why: str }
+}
+
+priv fn k2_classify_choice(r: K2Receipt, c: K2Choice, blocked: bool, stopped_after_fail: bool) -> K2ChoiceVerdict {
+    if c.refusal is .Some(why) { return .Refused { why: why.clone() } }
+    if r.listing {
+        if c.observation is .Some { return .Refused { why: "execution during listing" } }
+        return if blocked { .BlockedUnprepared } else { .Listed }
+    }
+    let .Some(engine) = c.engine else {
+        return if stopped_after_fail { .Unrun } else if blocked { .BlockedUnprepared } else { .Refused { why: "test was not prepared" } }
+    }
+    let .Some(tier) = c.tier else {
+        return if stopped_after_fail { .Unrun } else if blocked { .BlockedUnprepared } else { .Refused { why: "test was not prepared" } }
+    }
+    if c.cases == 0 {
+        return if stopped_after_fail { .Unrun } else if blocked { .BlockedUnprepared } else { .Refused { why: "test was not prepared" } }
+    }
+    let .Some(o) = c.observation else {
+        return if stopped_after_fail { .Unrun } else { .Refused { why: "missing execution result" } }
+    }
+    match o.stop {
+        .Complete => {
+            let timed = r.source is .Search && r.search_seconds > 0
+            let route = k2_routed(r.requested_engine, r.source, r.trace, c, tier, engine, o)
+            if o.ran == 0 || o.ran > c.cases || (timed && !o.budget_reached) || (!timed && o.ran != c.cases) {
+                .Refused { why: "incomplete test cases" }
+            } else if !route {
+                .Refused { why: "wrong execution engine" }
+            } else {
+                .Passed
+            }
+        }
+        .Skipped => {
+            let route = k2_routed(r.requested_engine, r.source, r.trace, c, tier, engine, o)
+            let max_ran = c.max_attempts ?? c.cases
+            if o.ran == 0 || o.ran > max_ran {
+                .Refused { why: "incomplete test cases" }
+            } else if !route {
+                .Refused { why: "wrong execution engine" }
+            } else {
+                .Skipped
+            }
+        }
+        .Timeout | .Crash | .Failed => .Failed
+        .Gap | .Drift => .Gap { why: o.detail.clone() }
+    }
+}
+
+fn k2_reduce(move r: K2Receipt) -> K2Receipt {
+    r.picked = r.choices.len()
+    r.skipped = r.exclusions.len()
+    let blocked = r.refusals.len() > 0
+    let stopped_after_fail = !r.listing && r.stopped && k2_receipt_has_failure(r)
+    let unrun: u64 = 0u64
+    let runtime_skipped: u64 = 0
+    for c in r.choices {
+        if !r.listing && c.refusal is .None && c.engine is .Some && c.tier is .Some && c.cases > 0 {
+            if c.observation is .Some(o) {
+                if c.cached { r.cached += 1 } else if o.ran > 0 { r.executed += 1 }
+            }
+        }
+        match k2_classify_choice(r, c, blocked, stopped_after_fail) {
+            .Refused { why } | .Gap { why } => k2_notice(mut r, c.name, why)
+            .BlockedUnprepared => ()
+            .Unrun => unrun += 1u64
+            .Listed => r.listed += 1
+            .Passed => r.passed += 1
+            .Skipped => { runtime_skipped += 1; r.skipped += 1 }
+            .Failed => r.failed += 1
+        }
+    }
+    r.stopped = stopped_after_fail && unrun > 0u64
+    if r.picked == 0 && r.skipped == 0 && r.refusals.len() == 0 { k2_notice(mut r, "selection", "no matching tests") }
+    r.refused = r.refusals.len()
+    let answered = if r.listing { r.listed } else { r.passed + runtime_skipped }
+    r.ok = r.failed == 0 && r.refused == 0 && answered == r.picked && (answered > 0 || r.skipped > 0)
+    r.exit_code = if r.ok { 0u8 } else if r.failed > 0 { 1u8 } else { 2u8 }
+    r
+}
+
+/// Whether `o` answered the engine `c` planned, or took the only cutover Auto may take: a
+/// cacheable, non-process, tape- and fiber-free test the policy left on the VM, for the default
+/// case span, answering from native code.
+fn k2_routed(requested: blood.runner.TestEngine, source: K2Input, trace: bool, c: K2Choice, tier: blood.query.TestTier, engine: blood.runner.TestEngine, o: blood.runner.TestObservation) -> bool {
+    if o.cutover is .None { return o.engine == engine }
+    let may_cut = !trace && !c.tape && !c.fibers && !c.process && tier.cacheable() && (engine is .Vm)
+    (requested is .Auto) && (source is .Default) && may_cut && (o.engine is .Native)
+}
+
+/// A pass `k2_reduce` accepts on an Auto default run: the whole promised span, on its route.
+fn k2_default_pass(c: K2Choice, o: blood.runner.TestObservation) -> bool {
+    let .Some(engine) = c.engine else { return false }
+    let .Some(tier) = c.tier else { return false }
+    o.stop is .Complete && c.cases > 0 && o.ran == c.cases && o.detail == "" && k2_routed(.Auto, .Default, false, c, tier, engine, o)
+}
+
+struct K2TestHost {
+    db: str
+    root: str
+    dir: str
+    target: str
+    /// The checkout asked for the direct dev-image closure (`.Test`, never `.Dev`).
+    direct: bool
+    identity: blood.emit.BinaryIdentity
+    policy: blood.runner.TestPolicy
+    limits: blood.runner.TimeoutConfig
+    /// Per-`DefId` compile-time `@timeout` budgets for picked runnable tests only, so
+    /// same-named tests across packages or skipped/filtered roots cannot overwrite each other.
+    decl_timeouts: Map<blood_core.DefId, u64> = Map.new()
+    sites: ImportSites
+    /// On-demand `presentations-v2` loader for untouched files deferred by `.LazySource`.
+    priv lazy_sites: Qv2LazySites = Qv2LazySites {}
+    program: Option<blood.drive_core.PkgProgram> = .None
+    lib: Option<QueryStd> = .None
+    sealed_files: Option<Map<str, blood_core.ContentDigest>> = .None
+    sites_restored: bool = false
+    workers: u64 = 1
+    mode: blood.query.CacheMode = .Incremental
+    frozen: bool = false
+    verdicts: K2Verdicts = .Off
+    /// `(id, name)` pairs of cacheable tests whose batched failures plus `SkipAll`
+    /// non-passing outcomes (any `!k2_default_pass` without a `replay_key` on `ReadWrite`/`WriteOnly`,
+    /// and `.Failed`/`.Crash`/`.Timeout` on `RevokeOnly`) need revocation, flushed on `RevokeOnly`
+    /// and when non-empty on `ReadWrite`/`WriteOnly`.
+    extra_revoke_choices: Vec<(str, str)> = []
+    partial: Option<K2PartialReplay> = .None
+    system_fs: bool = false
+    timings: TestTimings = TestTimings.empty()
+    slowest_limit: u64 = 0u64
+    slowest: Vec<K2SlowTest> = []
+    fail_fast: bool = false
+    /// Decoded per-test `bt1_` witnesses forwarded by `blood test --failed`, keyed by
+    /// [[test_run_log_failure_key]]. Executed witness-first; passing, drifting, gapping, or
+    /// Auto VM-timeout attempts fall back once to `.Default`.
+    failed_replays: Map<str, K2FailedReplay> = Map.new()
+    /// `DefId`s (`"hi:lo"`) whose implicit `--failed` witness attempt already ran (prevents
+    /// re-running a second witness even if a log contains both `id:` and `name:` entries).
+    failed_replay_tried: Set<str> = Set.new()
+    branch: str = ""
+    witness_mode: u8 = 0u8
+    /// `FileId`s of every outer and ancestor `k2-test.lock` currently held, forwarded to witness
+    /// persistence so `test-witnesses.lock` cannot alias any held outer lock inode and self-deadlock.
+    priv held_lock_ids: Vec<std.sys.FileId> = []
+    witness_index: TestWitnessIndex = TestWitnessIndex.Absent
+    /// Witness hashes (`"<hi>:<lo>#<hash>"`) already replayed in this invocation.
+    witness_tried: Set<str> = Set.new()
+    /// Per-`DefId` (`"<hi>:<lo>"`) count of witness replay attempts in this invocation (gates
+    /// admitting new witnesses under concurrent writers; a pending `.Native` retry for the last
+    /// admitted witness still completes once, so total attempts stay at most cap + 1).
+    witness_attempts: Map<str, u64> = Map.new()
+    /// Skip valid non-host VM-only tests into `r.exclusions` under implied-native checks.
+    priv skip_vm_only: bool = false
+    /// Per-`DefId` (`"<hi>:<lo>"`, matching `K2Choice.id`) skip reasons for VM-only tests
+    /// deferred until index-based dispatch finishes in `k2_execute`.
+    priv vm_only_skips: Map<str, str> = Map.new()
+    /// `DefId`s (`"<hi>:<lo>"`) whose failure came from replaying a stored witness (already saved).
+    witness_kept: Set<str> = Set.new()
+    /// `DefId`s (`"<hi>:<lo>"`) that must skip cached `k2-verdicts` hits on their subsequent
+    /// full fresh run (after a stored witness passed, retired, or fell back), surviving recursion
+    /// and cohort-to-singleton handoff.
+    witness_force_fresh: Set<str> = Set.new()
+    /// Witness hashes (`"<hi>:<lo>#<hash>"`) that already consumed their one `.Native` retry
+    /// after a VM timeout or non-rejected VM gap under `.Auto`.
+    witness_native_retried: Set<str> = Set.new()
+    /// Decoded witness retained in memory for its immediate `.Native` retry (keyed by
+    /// `"<hi>:<lo>"`), prioritized ahead of rescanning disk so concurrent eviction or insertion
+    /// cannot drop or displace it, and preserved across cohort-to-singleton handoff until
+    /// `k2_witness_finish_attempt` consumes it.
+    witness_native_pending: Map<str, SavedTestWitness> = Map.new()
+    /// `DefId`s (`"<hi>:<lo>"`) whose witness lookup encountered an unreadable or non-regular
+    /// `.bw1` entry / directory error, forcing `VerdictBypass.SkipAll` for that test.
+    witness_unreadable: Set<str> = Set.new()
+    /// Trusted `std.dbg` callers stripped across release test builds in this invocation.
+    priv release_dbg: ReleaseDbgCollector = release_dbg_collector()
+}
+
+fn k2_case_source(cases: TestCases) -> blood.runner.CaseSource {
+    match cases {
+        .Default => .Default
+        .Seeds { span } => .Seeds(span)
+        .Replay { witness } => .Replay(witness.clone())
+        .Search { budget: .Candidates { count } } => .Search(blood.runner.FuzzGuidedPlan { seed: 0, runs: count, secs: 0 })
+        .Search { budget: .Seconds { secs } } => .Search(blood.runner.FuzzGuidedPlan { seed: 0, runs: std.u64.MAX, secs })
+    }
+}
+
+fn k2_symbols_cache(h: K2TestHost) -> Option<(str, blood.Hash)> needs { std.os.Libc } {
+    if h.frozen || h.mode is .Cold { return .None }
+    let verify = !(blood.drive_core.VerifyMode.from_env() is .Remember)
+    blood.drive_core.pkg_symbols_cache(h.db, h.identity.image, verify)
+}
+
+fn k2_native_inputs(mut disk: blood.drive_core.Disk, root: str, target: str, entry: str, cache: Option<(str, blood.Hash)>) -> blood.emit.NativeLinkSpec needs { std.os.Libc } fails { HostRefusal } {
+    if root == "" { return blood.emit.NativeLinkSpec {} }
+    let l = try { blood.drive_core.pkg_native_validated(mut disk, root, entry, target, cache, true)? } catch {
+        blood.drive_core.WorkspaceFault.Missing { path } => fail HostRefusal { text: "missing manifest $path" }
+        blood.drive_core.WorkspaceFault.Unreadable { path } => fail HostRefusal { text: "cannot read $path" }
+        blood.drive_core.WorkspaceFault.Malformed { path, at } => fail HostRefusal { text: "$path: $at" }
+    }
+    blood.emit.native_link_from_spec(move l)
+}
+
+/// Match `pkg_home_of` (`compiler/drive_core/manifest.blood:778-791`) over the checkout's own
+/// packages (excluding any prepended `QueryStd.packages` sysroot rows): longest matching
+/// `pkg_src(f.dir, f.manifest.src)` (`p.root`), or `"<none>"` when `path` lies outside every
+/// package's `src` root.
+fn k2_pkg_home_key(pkgs: view Vec<blood.PkgMeta>, skip: u64, path: str) -> str {
+    if path.starts_with("/") || path.contains("\\") || blood.drive_core.path_is_drive_prefix(path) { return "<none>" }
+    for seg in path.split("/") { if seg == ".." { return "<none>" } }
+    let best: Option<u64> = .None
+    let best_len: u64 = 0
+    let start = if skip <= pkgs.len() { skip } else { 0u64 }
+    for i in start..pkgs.len() {
+        let src = pkgs[i].root
+        let holds = src == "" || path == src || path.starts_with("$src/")
+        if holds && (best is .None || src.len() > best_len) {
+            best = .Some(i)
+            best_len = src.len()
+        }
+    }
+    match best {
+        .Some(i) => "home:${i - start}:${pkgs[i].root}"
+        .None => "<none>"
+    }
+}
+
+fn k2_native_pkg_key(mut disk: blood.drive_core.Disk, mut h: K2TestHost, path: str) -> Option<str> needs { std.os.Libc } {
+    if h.program is .None && h.root != "" {
+        let clean = blood.drive_core.pkg_root_above(mut disk, h.root) ?? h.root.clone()
+        if query_v2_discover(mut disk, clean, qv2_discover_image(h.identity, h.frozen, h.mode)) is .Ok(discovered) {
+            h.program = .Some(move discovered)
+        }
+    }
+    let .Some(prog) = h.program else { return .None }
+    let skip = if h.lib is .Some(l) && prog.pkgs.len() >= l.packages.len() && (for j in 0..l.packages.len() {
+        if prog.pkgs[j].id != l.packages[j].id { break false }
+    } else { true }) {
+        l.packages.len()
+    } else { 0u64 }
+    .Some(k2_pkg_home_key(prog.pkgs, skip, path))
+}
+
+fn k2_native_inputs_cached(mut disk: blood.drive_core.Disk, mut h: K2TestHost, target: str, path: str, mut memo: Map<(str, str), blood.emit.NativeLinkSpec>) -> blood.emit.NativeLinkSpec needs { std.os.Libc } fails { HostRefusal } {
+    if h.root == "" { return blood.emit.NativeLinkSpec {} }
+    let .Some(pkg_key) = k2_native_pkg_key(mut disk, mut h, path) else {
+        return k2_native_inputs(mut disk, h.root, target, path, k2_symbols_cache(h))?
+    }
+    let key = (pkg_key, target.clone())
+    if memo.get_cloned(key) is .Some(found) { return found }
+    let built = k2_native_inputs(mut disk, h.root, target, path, k2_symbols_cache(h))?
+    memo.insert(key, built.clone())
+    built
+}
+
+/// Per-phase native-callback lookup cache reusing one `PkgNativeResolver` across all tests in
+/// a `k2_execute` run (cohort grouping + singleton fallback) or a `k2_try_lift_wide_with_verdicts`
+/// probe so manifests and locks load once.
+priv struct K2NativeCbCache {
+    priv resolver: blood.drive_core.PkgNativeResolver
+    priv cb_memo: Map<(str, str), (Vec<str>, Vec<str>)> = Map.new<(str, str), (Vec<str>, Vec<str>)>()
+}
+
+priv fn k2_native_cb_cache(h: K2TestHost) -> K2NativeCbCache needs { std.os.Libc } {
+    K2NativeCbCache { resolver: blood.drive_core.PkgNativeResolver.new(h.root, k2_symbols_cache(h)) }
+}
+
+/// Resolve `(ffi_packages, native_callbacks)` for one test's package home, memoized in `cb_cache`
+/// alongside `native_memo`. Manifest/FFI errors return empty so `k2_native_inputs_cached` surfaces
+/// the exact refusal on the offending test.
+priv fn k2_native_callbacks_cached(
+    mut disk: blood.drive_core.Disk,
+    mut h: K2TestHost,
+    target: str,
+    path: str,
+    mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>,
+    mut cb_cache: K2NativeCbCache,
+) -> (Vec<str>, Vec<str>) needs { std.os.Libc } {
+    if h.root == "" || path == "" { return ([], []) }
+    let pkg_key_opt = k2_native_pkg_key(mut disk, mut h, path)
+    if pkg_key_opt is .Some(pk) {
+        let key = (pk.clone(), target.clone())
+        if cb_cache.cb_memo.get_cloned(key) is .Some(found) { return found }
+    }
+    let link_res = try cb_cache.resolver.resolve(mut disk, path, target, true)
+    let .Ok(l) = move link_res else {
+        if pkg_key_opt is .Some(pk) {
+            cb_cache.cb_memo.insert((pk, target.clone()), ([], []))
+        }
+        return ([], [])
+    }
+    let cbs: (Vec<str>, Vec<str>) = if l.native_callbacks.len() != 0 {
+        (l.ffi_packages.clone(), l.native_callbacks.clone())
+    } else {
+        ([], [])
+    }
+    if pkg_key_opt is .Some(pk) {
+        let key = (pk.clone(), target.clone())
+        cb_cache.cb_memo.insert(key.clone(), cbs.clone())
+        if !native_memo.contains(key) {
+            native_memo.insert(key, blood.emit.native_link_from_spec(move l))
+        }
+    }
+    cbs
+}
+
+/// Return `base_q` with `CloseTarget.ffi_packages` and `CloseTarget.native_callbacks` populated
+/// when `native_callbacks` is non-empty, or `base_q` unchanged otherwise.
+priv fn k2_request_with_native_callbacks(
+    base_q: blood.query.QueryRequest,
+    ffi_packages: Vec<str>,
+    native_callbacks: Vec<str>,
+) -> blood.query.QueryRequest {
+    if native_callbacks.len() == 0 { return base_q.clone() }
+    let key = blood.query.close_target_key()
+    let .Some(raw) = base_q.parameters.get_view(key) else { return base_q.clone() }
+    let target = blood_core.unpacked<blood.query.CloseTarget>(raw.view_of()) ?? return base_q.clone()
+    let next_q = base_q.clone()
+    qv2_set_native_target(mut next_q, move target, ffi_packages.clone(), native_callbacks.clone())
+    next_q
+}
+
+fn k2_live(owner: blood.store_v2.Session, pin: blood_core.PublishFence) -> bool needs { std.sys.Fs } {
+    owner.view().fence() == pin && (owner.current_on_disk() ?? false)
+}
+
+/// A direct test request may use a direct dev-image backend: never a listing, trace, guided
+/// search, replay, explicit VM, or LLVM-only Release/Guarded run.
+fn k2_direct_request(req: TestRequest) -> bool {
+    !req.list && !req.trace && (req.engine is .Auto | .Native) && !req.release && !req.guard.enabled() && !req.sanitizer.is_enabled() && !(req.cases is .Search) && !(req.cases is .Replay)
+}
+
+/// Pure decision for whether a test invocation needs `CloseTarget.dev_image = true`.
+/// Keeping `dev_image = false` when LLVM is selected (`BLOOD_DEV_BACKEND=llvm`, `BLOOD_TEST_VM=1`,
+/// `BLOOD_DEV_JIT=0` (when `BLOOD_DEV_BACKEND` is unset or `x64`), `--engine release|guarded`, or hosts without a direct backend) lets K2 reuse
+/// mounted `std-store` proofs instead of re-checking reachable `std` definitions.
+/// Preserves `true` when `strict` or `jit` is explicitly requested so `k2_direct_step` still
+/// surfaces its explicit decline diagnostic when no direct backend is available.
+fn k2_direct_enabled_for(req: TestRequest, auto: blood.emit.AutoDevBackend, strict: bool, jit: bool) -> bool {
+    if !k2_direct_request(req) { return false }
+    if strict || jit { return true }
+    auto is .Direct(_)
+}
+
+fn k2_direct_enabled(req: TestRequest) -> bool needs { std.os.Libc } {
+    k2_direct_enabled_for(
+        req,
+        blood.emit.dev_test_auto_backend(),
+        blood.drive_core.env_is_one("BLOOD_DEV_STRICT"),
+        blood.drive_core.env_is_one("BLOOD_DEV_JIT"),
+    )
+}
+
+/// Pure pre-assembly decision for one selected test. A non-empty `BLOOD_DEV_BACKEND`
+/// typo refuses; the direct route is attempted only for an eligible native test on the
+/// system disk; an unavailable direct backend under `BLOOD_DEV_STRICT` or
+/// `BLOOD_DEV_JIT` declines instead of silently falling back to LLVM.
+@derive(Eq)
+enum K2DirectStep { Assemble(blood.emit.DevBackend), Declined(str), NotAttempted }
+
+/// Source metadata carried alongside a `K2Exec.Bundle`: empty for pure-VM runs, deferred `(id, name)`
+/// pairs when emission may still be skipped (VM tests that can cut over under `Auto`), or ready when
+/// a declined direct-native attempt already collected the map.
+priv enum K2BundleSources {
+    Empty,
+    Deferred(Vec<(blood.link.UnitId, blood_core.DefName)>),
+    Ready(Map<blood.link.UnitId, compiler.UnitSource>),
+}
+
+/// What one selected test carries into [[k2_observe]]: a ready direct native image, an already-
+/// linked cohort LLVM executable, or a closed executable bundle for VM / singleton LLVM fallback.
+enum K2Exec {
+    Image(blood.emit.DevImage, blood.emit.NativeLinkSpec, blood.runner.ValidatedNativeCase),
+    Binary(str, blood.runner.ValidatedNativeCase),
+    Bundle(blood.query.ClosedBundle, blood.runner.ValidatedNativeCase, K2BundleSources),
+}
+
+/// Named inputs for [[k2_direct_step]] so call sites never pass positional bool flags.
+struct K2DirectInputs {
+    engine: blood.runner.TestEngine = .Native
+    direct: bool = true
+    system_disk: bool = true
+    eligible: bool = true
+    auto: blood.emit.AutoDevBackend = .Llvm
+    strict: bool = false
+    jit: bool = false
+}
+
+fn k2_direct_step(inp: K2DirectInputs) -> Result<K2DirectStep, str> {
+    if inp.auto is .Invalid(raw) { return .Err(blood.emit.dev_unknown_backend_text(raw)) }
+    if !(inp.engine is .Native) || !inp.direct || !inp.system_disk || !inp.eligible { return .Ok(.NotAttempted) }
+    if inp.auto is .Direct(backend) { return .Ok(.Assemble(backend)) }
+    if inp.strict || inp.jit { return .Ok(.Declined("no direct native backend is available for this host or configuration")) }
+    .Ok(.NotAttempted)
+}
+
+/// Object cache directory path for LLVM test binaries: `$db/k2-objects` when writable, or an
+/// intra-run scratch directory `$scratch/k2-objects` (removed on exit, never writing `$db`)
+/// when `--frozen`, so multiple cohorts and VM-cutover singletons share compiled shards.
+fn k2_test_objs_cache_path(db: str, scratch: str, root: str, system: bool, frozen: bool, cold: bool) -> Option<str> {
+    if cold || root == "" || !system { return .None }
+    if !frozen && db != "" { .Some("$db/k2-objects") }
+    else if scratch != "" { .Some("$scratch/k2-objects") }
+    else { .None }
+}
+
+fn k2_test_objs_cache_dir(disk: blood.drive_core.Disk, h: K2TestHost, cold: bool) -> Option<str> needs { std.os.Libc } {
+    let .Some(dir) = k2_test_objs_cache_path(h.db, h.dir, h.root, disk.is_system(), h.frozen, cold) else { return .None }
+    if (try std.os.mkdir_all(dir)) is .Ok(_) { .Some(dir) } else { .None }
+}
+
+/// Resolved host object cache and optional read-only `$db/k2-objects` receipt seed for a test run.
+priv struct K2TestObjCache {
+    priv host_cache: Option<str> = .None
+    priv seed_objs: Option<str> = .None
+    priv host_lookup: blood.emit.ObjectReceipts.HostLookup = .ReceiptsAndBlobs
+}
+
+/// Resolve both the shared host object cache and (for read-only scratch test runs without an
+/// explicit `BLOOD_OBJ_CACHE`) an optional `$db/k2-objects` receipt seed. When `$db/k2-objects`
+/// is a real directory, it seeds receipt lookup while the guarded ambient host cache may still
+/// supply CAS-verified blobs named by those receipts (`.BlobsOnly`). Returns empty in cold mode or
+/// on explicit disabled values (`0`/`off`/`none`); ambient roots reject symlinks at or below the
+/// cache root and forbidden roots, while `$db/k2-objects` checks only its leaf with
+/// `checkout_text_real_dir` because `$db` may sit under `.blood`.
+priv fn k2_test_obj_cache_plan(h: K2TestHost, cold: bool) -> K2TestObjCache needs { std.sys.Fs } {
+    if cold { return K2TestObjCache {} }
+    let checkout_root: Option<str> = if h.root == "" { .None } else { .Some(h.root.clone()) }
+    if !h.frozen || (provide { std.os.Libc } { obj_cache_explicit() }) {
+        return K2TestObjCache { host_cache: guarded_host_obj_cache_dir(checkout_root) }
+    }
+    let ambient: Option<str> = match guarded_host_obj_cache_dir(checkout_root) {
+        .Some(dir) => if k2_valid_ambient_host_obj_cache(dir) { .Some(dir) } else { .None }
+        .None => .None
+    }
+    if h.db != "" {
+        let db_objs = "${h.db}/k2-objects"
+        if checkout_text_real_dir(db_objs) is .Some(_) {
+            return K2TestObjCache {
+                host_cache: ambient,
+                seed_objs: .Some(db_objs),
+                host_lookup: .BlobsOnly,
+            }
+        }
+    }
+    K2TestObjCache { host_cache: ambient }
+}
+
+
+/// Validates the ambient host object cache root with the same lexical and safe-root opener
+/// parity as `qv2_shared_thinlto_root`: rejects symlinks at or below the cache root and forbidden
+/// roots (including `.blood` segments outside `<home>/.blood/<subdir>`) and closes the descriptor.
+priv fn k2_valid_ambient_host_obj_cache(ambient: str) -> bool needs { std.sys.Fs } {
+    if checkout_text_real_dir(ambient) is .None { return false }
+    let env = provide { std.os.Libc } { hc_current_env() }
+    let Option.Some(valid) = host_cache_validate_root_for(ambient, env) else { return false }
+    let ctx = hc_ctx_new(move env)
+    let ok: bool = provide { std.os.Libc } {
+        try {
+            let fd = hc_open_safe_root_raw(valid, mut ctx)?
+            if fd != HC_FD_NONE { std.os.DirFd.close_quiet(std.os.DirFd.from_raw(fd)) }
+            fd != HC_FD_NONE
+        } catch {
+            HostCacheError { .. } => false
+        }
+    }
+    ok
+}
+
+/// Resolve the sealed `std` static archive root for a cached native LLVM test binary (both
+/// singleton and cohort). Stays read-only under `--frozen` and skips cold/oracle or sanitized runs.
+fn k2_test_std_archive_root(h: K2TestHost, cold: bool, sanitizer: compiler.Sanitizer) -> Option<blood.emit.StdArchiveRef> needs { std.os.Libc } {
+    if cold || h.mode is .Cold || blood.emit.emit_receipt_oracle(cold) || sanitizer.is_enabled() {
+        return .None
+    }
+    match h.lib {
+        .Some(lib) if lib.k2 => if h.frozen && !lib.frozen {
+            k2_std_archive_root(QueryStd { frozen: true, ..lib.clone() })
+        } else {
+            k2_std_archive_root(lib)
+        }
+        _ => .None
+    }
+}
+
+/// Typed shard-receipt reuse conflict propagated out of [[k2_emit_cached_test_binary]] so cohort
+/// builds refuse instead of falling back to singleton execution.
+priv struct K2ReuseConflict {
+    priv fault: blood.drive_core.Fault
+}
+
+priv fn k2_emit_cached_test_binary(mut disk: blood.drive_core.Disk, move closed: blood.query.ClosedBundle, t: blood.runner.SelectedTest, h: K2TestHost, cache_objs_dir: str, cold: bool, native: blood.emit.NativeLinkSpec, sources: Map<blood.link.UnitId, compiler.UnitSource>, scratch_dir: str, bin: str, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan, capture: NativeProofCapture = .Off) -> ObservedNativeProof needs { std.os.Libc, std.sys.Fs } fails { blood.drive_core.Fault, K2ReuseConflict } {
+    if t.target != blood.drive_core.host_target_triple() || !blood.runner.matches_selected_test(closed, t) || blood.runner.selected_test_vm_only(t) || t.engine is .Auto | .Vm {
+        fail blood.drive_core.build_fault_word(.Lower, t.name, "invalid selected native dispatch", .Emit)
+    }
+    // The package's C/ObjC objects persist beside the shard objects, header-keyed and receipted
+    // like a direct dev image's; under `--frozen` both live inside the intra-run scratch cache.
+    let link_objs_dir = if cache_objs_dir != "" { cache_objs_dir.clone() } else { "$scratch_dir/c-objs" }
+    let _ = try std.os.mkdir_all(link_objs_dir)
+    let purpose: blood.drive_core.EmitPurpose = if t.engine is .Release { .Release } else { .Test }
+    let cache_plan = k2_test_obj_cache_plan(h, cold)
+    let receipts = match cache_plan.seed_objs {
+        .Some(seed) => blood.emit.ObjectReceipts.at(cache_objs_dir)
+            .with_readonly_seed(seed, cache_plan.host_lookup)
+        .None => blood.emit.ObjectReceipts.at(cache_objs_dir)
+    }
+    let host_cache = cache_plan.host_cache
+    let host_cache_access = qv2_host_cache_access(h.frozen)
+    let sanitizer = blood.runner.resolved_sanitizer(t, h.policy)
+    let parsed_target = try { blood.drive_core.Target.parse_or_host(t.target)? } catch {
+        blood.drive_core.TargetInvalid.Unrecognized { text } => fail blood.drive_core.build_fault_word(.Lower, t.name, blood.drive_core.unrecognized_target_message(text), .Emit)
+    }
+    let cc_path = blood.drive_core.cc_program_for_link(parsed_target, .Executable, sanitizer)?
+    let (staged_archive, archive_stage_dir) = k2_std_archive_stage(k2_test_std_archive_root(h, cold, sanitizer))
+    defer {
+        if archive_stage_dir is Option.Some { value } { let _ = try std.os.remove_all(value) }
+    }
+    let objs_lease = acquire_objs_read_lease(host_cache, host_cache_access)
+    defer release_objs_read_lease(move objs_lease)
+    let eff_host_cache = leased_host_cache(host_cache, host_cache_access, objs_lease)
+    let (result, cc) = try {
+        blood.emit.emit_with_sources_for_build_archived(
+            move closed, purpose, .Executable, cc_path, cache_objs_dir, receipts,
+            h.identity.emitter, eff_host_cache, host_cache_access, sources, .Off, false,
+            Map.new(), [], sanitizer, blood.drive_core.BuildKnobs {}, Option<str>.None,
+            move staged_archive,
+        )?
+    } catch {
+        why => {
+            let is_conflict = why is .ReuseConflict { .. }
+            let fault = blood.emit.emit_fault_to_fault(why, t.name)
+            if is_conflict { fail K2ReuseConflict { fault } }
+            fail fault
+        }
+    }
+    let link_objs = result.objects.clone()
+    if result.std_archive is Option.Some(ap) { link_objs.push(ap.clone()) }
+    for obj in link_objs {
+        if !blood.emit.obj_receipt_regular(obj) {
+            fail blood.drive_core.build_fault_word(.Lower, t.name, "object changed under the test build: $obj", .Emit)
+        }
+    }
+    let pgo_report = blood.emit.emit_format_pgo_report(result.pgo)
+    if pgo_report != "" {
+        std.os.eprint(pgo_report) ?? ()
+    }
+    blood.drive_core.record_reuse(mut prof, .Emit, result.hits, result.misses)
+    blood.drive_core.RunProfile.add_emit(mut prof, result.breakdown)
+    let obj_reused = result.breakdown.obj_local_hits + result.breakdown.obj_backing_hits + result.breakdown.obj_host_hits
+    let stage: blood.drive_core.ProfileStage = if cc.backend is .LibLlvm { .LibLlvm } else { .Clang }
+    if result.compiled > 0 {
+        blood.drive_core.record_stage_between(mut prof, stage, result.cc_start_ns, result.cc_start_ns + result.cc_ns)
+    } else if obj_reused > 0 {
+        blood.drive_core.record_stage(mut prof, stage, 0u64)
+    }
+    if result.compiled > 0 || obj_reused > 0 { blood.drive_core.record_reuse(mut prof, stage, obj_reused, result.compiled) }
+    let _ = blood.drive_core.advance_excluding(mut prof, mut phase, .Link, result.cc_ns)
+    let n_objs = link_objs.len()
+    let link = blood.drive_core.LinkPlan { objects: link_objs, out_path: bin.clone(), purpose, target: parsed_target, kind: .Executable, keep_syms: false }
+    let profiling = k2_wants_slow_items(prof)
+    let link_start: u64 = if profiling { blood.drive_core.clock_now_ns() } else { 0u64 }
+    let want_proof = purpose is .Test && !sanitizer.is_enabled() && !cold && capture is .Record
+    // Under `.BlobsOnly`, a frozen run with a `$db/k2-objects` seed must not trust ambient
+    // native `.o.rcpt` receipts from the shared host cache.
+    let native_host_cache: Option<str> = if cache_plan.host_lookup is .BlobsOnly
+        || blood.emit.emit_receipt_oracle(cold) {
+        .None
+    } else {
+        eff_host_cache.clone()
+    }
+    let (observed, native_spawned): (ObservedNativeProof, u64) = if want_proof {
+        let (proved, sp) = blood.emit.link_and_prove_test_package(
+            link, native, link_objs_dir, cc_path, cc, mut disk, t.name,
+            native_host_cache, host_cache_access,
+        )?
+        (observed_native_of(.LlvmTest, move proved), sp)
+    } else {
+        let (_, sp) = blood.emit.link_native_test_package(
+            link, native, link_objs_dir, cc_path, cc, mut disk, t.name,
+            native_host_cache, host_cache_access,
+        )?
+        (.Missing, sp)
+    }
+    if profiling {
+        let link_ns = blood.drive_core.profile_since_ns(link_start, blood.drive_core.clock_now_ns())
+        let a0 = std.perf.heap_allocs()
+        let b0 = std.perf.heap_bytes()
+        blood.drive_core.record_item(mut prof, .Link, "link:${t.name}", link_ns, "$n_objs objs")
+        blood.drive_core.RunProfile.exclude_observer_allocs(mut prof, a0, b0)
+    }
+    // Release the shared `objs/` reader lease before triggering automatic pruning.
+    release_objs_read_lease_early(mut objs_lease)
+    let native_published = native_spawned > 0 && native_host_cache is .Some(_)
+    if (result.compiled > 0 || native_published)
+        && host_cache_access is .ReadWrite && host_cache is Option.Some(hc_dir) {
+        host_cache_auto_prune_if_under(hc_dir)
+    }
+    observed
+}
+
+fn k2_record_obs_timing(mut h: K2TestHost, name: str, stop: blood.runner.TestStop, ms: u64) {
+    if !h.timings.record_enabled() { return }
+    match stop {
+        .Complete | .Timeout => h.timings.record(name, ms, false)
+        // An early crash must not pull a normally slow test's historical estimate down.
+        .Failed => h.timings.record(name, ms, true)
+        _ => ()
+    }
+}
+
+fn k2_order_group_lpt(timings: TestTimings, queued: Vec<K2QueuedNative>, mut groups: Vec<Vec<u64>>) {
+    if !timings.order_enabled() { return }
+    let keys: Vec<LptKey> = [
+        LptKey.case_key(qi, timings.ms_for(queued[qi].t.name), queued[qi].t.limit_ms, queued[qi].t.span.count)
+        for qi in 0u64..queued.len()
+    ]
+    lpt_order_groups(true, keys, mut groups)
+}
+
+priv fn k2_slowest_before(a_ms: u64, a_name: str, b_ms: u64, b_name: str) -> bool {
+    if a_ms != b_ms { return a_ms > b_ms }
+    a_name < b_name
+}
+
+/// Inserts one executed test into a bounded top-`limit` list sorted by `elapsed_ms` descending,
+/// then `name` ascending. Cached verdicts carry no duration and are not recorded.
+fn k2_record_slowest(mut rows: Vec<K2SlowTest>, limit: u64, name: str, elapsed_ms: u64) {
+    if limit == 0u64 { return }
+    let n = rows.len()
+    if n >= limit && !k2_slowest_before(elapsed_ms, name, rows[n - 1u64].elapsed_ms, rows[n - 1u64].name) { return }
+    rows.push(K2SlowTest { name: name.clone(), elapsed_ms })
+    loop (j: u64 = n) {
+        if j == 0u64 || !k2_slowest_before(rows[j].elapsed_ms, rows[j].name, rows[j - 1u64].elapsed_ms, rows[j - 1u64].name) { break }
+        rows.swap(j - 1u64, j)
+        continue(j - 1u64)
+    }
+    if rows.len() > limit { rows.truncate(limit) }
+}
+
+/// Whether the profiler keeps slowest items: default telemetry runs (`top_k == 0`) spend no
+/// clock, allocation counter or item string on them.
+fn k2_wants_slow_items(p: blood.drive_core.RunProfile) -> bool { p.mode is .On { top_k } && top_k > 0 }
+
+/// The clock reading one observation starts from: read only when the timings file, `--slowest`,
+/// or the profiler will use it.
+fn k2_obs_start(h: K2TestHost, prof: blood.drive_core.RunProfile) -> u64 {
+    if h.timings.record_enabled() || h.slowest_limit > 0u64 || k2_wants_slow_items(prof) { std.rt.monotonic_ns() } else { 0u64 }
+}
+
+/// Charges one observation that started at `t0` to the timings file, `--slowest`, and the
+/// profiler's slowest tests, reading the clock once for all three.
+fn k2_obs_finish(mut h: K2TestHost, mut prof: blood.drive_core.RunProfile, name: str, stop: blood.runner.TestStop, t0: u64, detail: str, record_slow: bool) {
+    let timed = h.timings.record_enabled()
+    let slow = record_slow && h.slowest_limit > 0u64
+    let profiling = k2_wants_slow_items(prof)
+    if !timed && !slow && !profiling { return }
+    let elapsed_ns = blood.drive_core.profile_since_ns(t0, std.rt.monotonic_ns())
+    let elapsed_ms = elapsed_ns / 1_000_000u64
+    if timed { k2_record_obs_timing(mut h, name, stop, elapsed_ms) }
+    if slow { k2_record_slowest(mut h.slowest, h.slowest_limit, name, elapsed_ms) }
+    if profiling {
+        let a0 = std.perf.heap_allocs()
+        let b0 = std.perf.heap_bytes()
+        blood.drive_core.record_item(mut prof, .TestRun, name, elapsed_ns, detail)
+        blood.drive_core.RunProfile.exclude_observer_allocs(mut prof, a0, b0)
+    }
+}
+
+/// Offers one batched row's reported wall time to `--slowest` and the profiler's slowest tests.
+fn k2_profile_batch_row(mut h: K2TestHost, mut prof: blood.drive_core.RunProfile, name: str, row_ms: u64, batch: u64) {
+    if h.slowest_limit > 0u64 { k2_record_slowest(mut h.slowest, h.slowest_limit, name, row_ms) }
+    if !k2_wants_slow_items(prof) { return }
+    let ns = if row_ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { row_ms * 1_000_000u64 }
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    blood.drive_core.record_item(mut prof, .TestRun, name, ns, "batch $batch")
+    blood.drive_core.RunProfile.exclude_observer_allocs(mut prof, a0, b0)
+}
+
+fn k2_observe(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pin: blood_core.PublishFence, mut h: K2TestHost, cold: bool, mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>, path: str, move exec: K2Exec, move t: blood.runner.SelectedTest, cut: Option<str>, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan) -> blood.runner.TestObservation needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
+    if !k2_live(owner, pin) { fail HostRefusal { text: K2_SUPERSEDED_EXEC_MSG } }
+    let (closed, validated, bundle_sources) = match move exec {
+        .Image(done, native, validated) => {
+            if t.target != blood.drive_core.host_target_triple() { fail HostRefusal { text: "cannot run a foreign native test" } }
+            // An image was assembled from this exact selected product or canonical cohort without
+            // closing a bundle on a warm hit: x64 runs in the worker's memory and arm64 is its snapshot.
+            let _ = blood.drive_core.advance_span(mut prof, mut phase, .TestRun)
+            let t0 = k2_obs_start(h, prof)
+            let o = blood.runner.observe_selected_native(t, h.policy, validated, blood.runner.NativeExec.Image(done, native))
+            k2_obs_finish(mut h, mut prof, t.name, o.stop, t0, "image", true)
+            o.cutover = cut.clone()
+            return o
+        }
+        .Binary(bin, validated) => {
+            if t.target != blood.drive_core.host_target_triple() { fail HostRefusal { text: "cannot run a foreign native test" } }
+            let _ = blood.drive_core.advance_span(mut prof, mut phase, .TestRun)
+            let t0 = k2_obs_start(h, prof)
+            let o = blood.runner.observe_selected_native(t, h.policy, validated, blood.runner.NativeExec.Binary(bin))
+            k2_obs_finish(mut h, mut prof, t.name, o.stop, t0, "binary", true)
+            o.cutover = cut.clone()
+            return o
+        }
+        .Bundle(prog, validated, bundle_sources) => (prog, validated, bundle_sources),
+    }
+    let cutover: Option<str> = cut.clone()
+    if t.engine is .Vm {
+        let _ = blood.drive_core.advance_span(mut prof, mut phase, .TestRun)
+        let t0 = k2_obs_start(h, prof)
+        let o = blood.runner.observe_selected_vm(closed, t, h.policy)
+        let will_cutover = o.stop is .Gap && blood.runner.may_cutover_native(t, h.policy)
+        k2_obs_finish(mut h, mut prof, t.name, o.stop, t0, "vm", !will_cutover)
+        if !will_cutover { return o }
+        // No verdict: only Auto can choose a different engine. Forced, traced, replay
+        // and input campaigns never change execution semantics underneath the caller.
+        cutover = .Some(if o.detail == "" { "VM gap" } else { o.detail })
+        t.engine = .Native
+    }
+    if t.target != blood.drive_core.host_target_triple() { fail HostRefusal { text: "cannot run a foreign native test" } }
+    let _ = blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+    let native = k2_native_inputs_cached(mut disk, mut h, t.target, path, mut native_memo)?
+    // Release/Guarded keep their own child path, and Auto's ordinary fallback is the
+    // same LLVM binary as before. Reuse verified per-shard ObjectReceipts across runs
+    // when operating on a real non-frozen checkout, while keeping cold/frozen/SimFs scratch exact.
+    let dir = blood.drive_core.scratch_work_dir("k2-test") ?? fail HostRefusal { text: "cannot create native scratch" }
+    defer { std.os.remove_all(dir) ?? () }
+    let bin = "$dir/${blood.drive_core.runner_bin_name("selected", t.target)}"
+    let sources = k2_resolve_bundle_sources(mut disk, owner, pin, mut h, move bundle_sources)
+    let test_id = blood.query.as_id(t.cone.test_def)
+    let lock_bin = bin.clone()
+    defer { blood.drive_core.link_unlink_publish_lock(lock_bin) }
+    if k2_test_objs_cache_dir(disk, h, cold) is .Some(objs_dir) {
+        let capture: NativeProofCapture = if cold { .Off } else { k2_verdicts_proof_capture(disk, h, native, test_id) }
+        let link_obs = try { k2_emit_cached_test_binary(mut disk, move closed, t, h, objs_dir, cold, native, sources, dir, bin, mut prof, mut phase, capture)? } catch {
+            K2ReuseConflict { fault } => {
+                k2_verdicts_invalidate_native_routes(mut h.verdicts, native, .Declined)
+                fail HostRefusal { text: blood.diag.render_fault(fault, .Compact) }
+            }
+            blood.drive_core.Fault { stage, item, why } => {
+                k2_verdicts_invalidate_native_routes(mut h.verdicts, native, .Declined)
+                fail HostRefusal { text: blood.diag.render_fault(blood.drive_core.Fault { stage, item, why }, .Compact) }
+            }
+        }
+        if link_obs is .Missing {
+            k2_verdicts_invalidate_native_routes(mut h.verdicts, native, .Declined)
+        }
+        k2_verdicts_record_observed_native(mut h.verdicts, test_id, move link_obs)
+    } else {
+        try { blood.runner.selected_test_binary(mut disk, move closed, t, h.identity.emitter, native, sources, dir, bin, mut prof, mut phase)? } catch {
+            f => {
+                k2_verdicts_invalidate_native_routes(mut h.verdicts, native, .Declined)
+                fail HostRefusal { text: blood.diag.render_fault(f, .Compact) }
+            }
+        }
+        k2_verdicts_invalidate_native_routes(mut h.verdicts, native, .Declined)
+        k2_verdicts_record_observed_native(mut h.verdicts, test_id, .Missing)
+    }
+    if !k2_live(owner, pin) { fail HostRefusal { text: K2_SUPERSEDED_NATIVE_MSG } }
+    let _ = blood.drive_core.advance_span(mut prof, mut phase, .TestRun)
+    let t0 = k2_obs_start(h, prof)
+    let o = blood.runner.observe_selected_native(t, h.policy, validated, .Binary(bin))
+    k2_obs_finish(mut h, mut prof, t.name, o.stop, t0, "native", true)
+    o.cutover = cutover
+    o
+}
+
+struct K2Products { pin: blood_core.PublishFence, answers: blood.query.WaveRecorder, cold: bool, close_passes: u64 = 0, close_reads: u64 = 0 }
+
+/// A cold selection already owns every private answer. Keep the *same* K2
+/// WaveRecorder/close as QuerySession.closed, but supply its settled facets once,
+/// instead of restarting a cold walk for every level of every test's call tree.
+/// Never do this for a cache hit: a lazy answer may contain only a digest. No
+/// producer, alternate owner, V1 lookup, or I/O is available to the pure close.
+fn k2_close_inputs(mut cs: blood.query.QuerySession, q: blood.query.QueryRequest, product: blood_core.Product) -> K2Products needs { std.sys.Fs } fails { HostRefusal } {
+    let pin = cs.result.evaluated.fence
+    let ctx = blood.query.WaveRecorder.new(pin.head, product)
+    if !cs.is_clean() || !(q.scope is .Roots) { fail HostRefusal { text: "expected clean cold test products" } }
+    // An incremental BranchGreen answer is lazy: the selected close reopens its facets on
+    // demand, and nothing is copied. Only a complete cold wave owns every answer already.
+    if !q.copy_answers { return K2Products { pin, answers: ctx, cold: false } }
+    if !(q.mode is .Cold) { fail HostRefusal { text: "expected complete cold test products" } }
+    let key = blood.query.close_target_key()
+    if !q.parameters.contains(key) { fail HostRefusal { text: "missing pinned test target" } }
+    ctx.pinned = q.parameters.clone()
+    let std_meta = blood.query.pkg_meta_key("std")
+    if !ctx.pinned.contains(std_meta) {
+        ctx.inputs.insert(std_meta, blood.store_v2.InputValue { bytes: .None, stability: .Sealed })
+    }
+    while cs.result.answers.len() > 0 {
+        let answer = cs.result.answers.pop() ?? fail HostRefusal { text: "missing selected answer" }
+        let p = answer.product
+        if !(p.phase is .Instance | .Contract | .Bake | .Test) { continue }
+        if p.phase is .Contract && p.subject is .Member(id) {
+            let name = cs.binding(id) ?? fail HostRefusal { text: "missing test dependency binding" }
+            let pkg_meta = blood.query.pkg_meta_key(name.pkg)
+            if !ctx.pinned.contains(pkg_meta) && !ctx.inputs.contains(pkg_meta) {
+                ctx.inputs.insert(pkg_meta, blood.store_v2.InputValue { bytes: .None, stability: .Sealed })
+            }
+            ctx.inputs.insert(blood.store_v2.member(id, .Binding), blood.store_v2.InputValue { bytes: .Some(blood_core.packed(name)), stability: .Sealed })
+        }
+        ctx.settled.insert(p, move answer.outputs)
+    }
+    K2Products { pin, answers: ctx, cold: true }
+}
+
+/// `selected_link` checks membership and both live fences *after* all binding
+/// reads. Rejoin the Test verdict with its Link exactly, including the runtime.
+fn k2_closed(mut ctx: K2Products, pin: blood_core.PublishFence, product: blood_core.Product, link: blood.query.LinkInputs) -> blood.query.ClosedBundle fails { HostRefusal } {
+    if ctx.pin != pin || ctx.answers.at != pin.head || !(product.phase is .Test) { fail HostRefusal { text: "mismatched test pin" } }
+    {
+        let rows = ctx.answers.settled.get_view(product) ?? fail HostRefusal { text: "no selected test verdict" }
+        if rows.len() != 1 || !(rows[0].facet is .Verdict && rows[0].answer is .Ready(bytes) && bytes == blood_core.packed(link.cones)) {
+            fail HostRefusal { text: "test cone and link disagree" }
+        }
+    }
+    ctx.answers.product = blood_core.Product { phase: .Link, ..product }
+    blood.query.WaveRecorder.retry(mut ctx.answers)
+    let prog = blood.query.conduct_close_full(mut ctx.answers, link) ?? fail HostRefusal { text: "cannot close the selected K2 test" }
+    ctx.close_passes += 1u64
+    ctx.close_reads += ctx.answers.reads.len()
+    if ctx.answers.invalid || ctx.answers.gap is .Some || ctx.answers.blocked is .Some || ctx.answers.demands.len() != 0 || ctx.answers.peers.len() != 0 {
+        fail HostRefusal { text: "incomplete test close" }
+    }
+    prog
+}

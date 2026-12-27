@@ -1,0 +1,464 @@
+/// Open-addressing `PathIndex` table, folding/hashing, charging, and rollback helpers for `path.blood`.
+namespace tar
+
+/// One key per unique path or ancestor. A child may precede its explicit directory;
+/// a forward hardlink reserves a name against later symlink replacement in stream mode.
+/// `TargetDir` is a directory prefix traversed inside a symlink target string: it does not
+/// create a real directory on disk, so a real file or directory may still claim it, and a
+/// symlink may not.
+@derive(Copy)
+priv enum Occupant { ImplicitDir, TargetDir, Directory, File, Symlink, Reserved }
+
+/// One tracked path key stored contiguously in `PathIndex.arena`.
+/// `exact_state`: `0` = not an admitted `Extract` exact file, `1` = exact spelling equals the
+/// stored key, `2` = exact spelling (same byte `len`) lives at `exact_off` in `arena`.
+@derive(Copy)
+priv struct PathEntry {
+    priv off: u64
+    priv exact_off: u64
+    priv hash: u64
+    priv len: u64
+    priv kind: Occupant
+    priv exact_state: u8
+}
+
+/// One pre-existing `PathIndex.entries` record overwritten during an admission, replayed on failure.
+@derive(Copy)
+priv struct UndoOverwrite {
+    priv entry: u64
+    priv prev_kind: Occupant
+    priv prev_exact_state: u8
+    priv prev_exact_off: u64
+}
+
+priv struct PathIndex {
+    priv arena: Vec<u8> = []
+    priv arena_len: u64 = 0
+    priv entries: Vec<PathEntry> = []
+    priv tags: Vec<u8> = []
+    priv slots: Vec<u32> = []
+    priv mask: u64 = 0
+    priv used: u64 = 0
+    priv grow_at: u64 = 0
+    priv last_dir_off: u64 = 0
+    priv last_dir_len: u64 = 0
+    priv charged: u64 = 0
+    priv names: u64 = 0
+    priv saw_stream: bool = false
+}
+
+priv fn path_index_new() -> PathIndex { PathIndex {} }
+
+@inline(always)
+@overflow(wrap)
+priv fn pi_tag(h: u64) -> u8 {
+    0x80u8 | (h >> 57u64).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pi_fold_u64(w: u64) -> u64 {
+    w | (swar_upper_mask(w) >> 2u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pi_hash(b: [u8], fold: bool) -> u64 {
+    let n: u64 = b.len
+    let h0: u64 = 0x9e37_79b9_7f4a_7c15u64 ^ n
+    if n >= 8u64 {
+        let h1: u64 = 0xbf58_476d_1ce4_e5b9u64
+        let i: u64 = 0u64
+        if n >= 16u64 {
+            let end16: u64 = n - 16u64
+            while i <= end16 {
+                let w0: u64 = std.bytes.load_u64_le(b, i)
+                let w1: u64 = std.bytes.load_u64_le(b, i + 8u64)
+                h0 = (h0 ^ (if fold { pi_fold_u64(w0) } else { w0 })) * 0xa076_1d64_78bd_642fu64
+                h1 = (h1 ^ (if fold { pi_fold_u64(w1) } else { w1 })) * 0xe703_7ed1_a0b4_28dbu64
+                i += 16u64
+            }
+        }
+        if i <= n - 8u64 {
+            let w0: u64 = std.bytes.load_u64_le(b, i)
+            h0 = (h0 ^ (if fold { pi_fold_u64(w0) } else { w0 })) * 0xa076_1d64_78bd_642fu64
+        }
+        let wt: u64 = std.bytes.load_u64_le(b, n - 8u64)
+        h1 = (h1 ^ (if fold { pi_fold_u64(wt) } else { wt })) * 0xe703_7ed1_a0b4_28dbu64
+        return std.hash.mix64(h0 ^ h1)
+    }
+    let w: u64 = if n >= 4u64 {
+        std.bytes.load_u32_le(b, 0u64).to_u64() | (std.bytes.load_u32_le(b, n - 4u64).to_u64() << 32u64)
+    } else if n > 0u64 {
+        b[0].to_u64() | (b[n >> 1u64].to_u64() << 8u64) | (b[n - 1u64].to_u64() << 16u64)
+    } else { 0u64 }
+    std.hash.mix64((h0 ^ (if fold { pi_fold_u64(w) } else { w })) * 0xa076_1d64_78bd_642fu64)
+}
+
+@inline
+@overflow(wrap)
+priv fn pi_eq_fold(stored: [u8], key: [u8]) -> bool {
+    let n: u64 = key.len
+    if stored.len != n { return false }
+    if n >= 8u64 && n <= 16u64 {
+        return std.bytes.load_u64_le(stored, 0u64) == pi_fold_u64(std.bytes.load_u64_le(key, 0u64))
+            && std.bytes.load_u64_le(stored, n - 8u64) == pi_fold_u64(std.bytes.load_u64_le(key, n - 8u64))
+    }
+    let i: u64 = 0u64
+    if n >= 8u64 {
+        let end8: u64 = n - 8u64
+        while i <= end8 {
+            if std.bytes.load_u64_le(stored, i) != pi_fold_u64(std.bytes.load_u64_le(key, i)) { return false }
+            i += 8u64
+        }
+    }
+    while i < n {
+        let c: u8 = key[i]
+        if stored[i] != (if (c - 65u8) < 26u8 { c + 32u8 } else { c }) { return false }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pi_eq_exact(stored: [u8], key: [u8]) -> bool {
+    let n: u64 = key.len
+    if stored.len != n { return false }
+    if n >= 8u64 && n <= 16u64 {
+        return ((std.bytes.load_u64_le(stored, 0u64) ^ std.bytes.load_u64_le(key, 0u64))
+            | (std.bytes.load_u64_le(stored, n - 8u64) ^ std.bytes.load_u64_le(key, n - 8u64))) == 0u64
+    }
+    if n >= 4u64 && n < 8u64 {
+        return ((std.bytes.load_u32_le(stored, 0u64) ^ std.bytes.load_u32_le(key, 0u64))
+            | (std.bytes.load_u32_le(stored, n - 4u64) ^ std.bytes.load_u32_le(key, n - 4u64))) == 0u32
+    }
+    pi_eq_exact_rest(stored, key)
+}
+
+@overflow(wrap)
+priv fn pi_eq_exact_rest(stored: [u8], key: [u8]) -> bool {
+    let n: u64 = key.len
+    if stored.len != n { return false }
+    if n > 32u64 {
+        let z = std.simd.u8x32.splat(0u8)
+        let end32: u64 = n - 32u64
+        let i: u64 = 0u64
+        while i < end32 {
+            if !((std.simd.u8x32.load(stored, i) ^ std.simd.u8x32.load(key, i)) == z).all() { return false }
+            i += 32u64
+        }
+        return ((std.simd.u8x32.load(stored, end32) ^ std.simd.u8x32.load(key, end32)) == z).all()
+    }
+    if n > 16u64 {
+        let d = (std.simd.u8x16.load(stored, 0u64) ^ std.simd.u8x16.load(key, 0u64))
+            | (std.simd.u8x16.load(stored, n - 16u64) ^ std.simd.u8x16.load(key, n - 16u64))
+        return (d == std.simd.u8x16.splat(0u8)).all()
+    }
+    n == 0u64 || (stored[0] == key[0] && stored[n >> 1u64] == key[n >> 1u64] && stored[n - 1u64] == key[n - 1u64])
+}
+
+@inline(always)
+priv fn pi_eq(stored: [u8], key: [u8], fold: bool) -> bool {
+    if fold { pi_eq_fold(stored, key) } else { pi_eq_exact(stored, key) }
+}
+
+/// Tag bytes: `0x00` = empty (stops probe), `0x7f` = tombstone (rollback only), `0x80..0xff` = live.
+@cold
+@overflow(wrap)
+priv fn pi_grow(mut index: PathIndex) {
+    let old_cap: u64 = index.tags.len()
+    let n: u64 = index.entries.len()
+    let new_cap: u64 = if old_cap == 0u64 { 32u64 } else if n < (old_cap >> 2u64) { old_cap } else { old_cap * 2u64 }
+    let mask: u64 = new_cap - 1u64
+    let gmask: u64 = mask & 0xffff_ffff_ffff_fff0u64
+    let new_tags: Vec<u8> = []
+    new_tags.reserve_u8(new_cap)
+    push_zero_bytes(mut new_tags, new_cap)
+    let new_slots: Vec<u32> = std.Vec.filled(new_cap, 0u32)
+    let tv: [u8] = new_tags.view_of_mut()
+    let sv: [u32] = new_slots.view_of_mut()
+    let ev: [PathEntry] = index.entries.view_of()
+    let v0 = std.simd.u8x16.splat(0u8)
+    let i: u64 = 0u64
+    while i < n {
+        let h: u64 = ev[i].hash
+        let g: u64 = h & gmask
+        loop {
+            let em: u32 = (std.simd.u8x16.load(tv, g) == v0).bitmask()
+            if em != 0u32 {
+                let s: u64 = g + em.trailing_zeros().to_u64()
+                tv[s] = pi_tag(h)
+                sv[s] = i.to_u32()
+                break
+            }
+            g = (g + 16u64) & gmask
+        }
+        i += 1u64
+    }
+    index.tags = new_tags
+    index.slots = new_slots
+    index.mask = mask
+    index.used = n
+    index.grow_at = new_cap >> 1u64
+}
+
+@overflow(wrap)
+priv fn pi_find_slot_slow(index: PathIndex, key: [u8], h: u64, fold: bool) -> (u64, u64) {
+    let tv: [u8] = index.tags.view_of()
+    let gmask: u64 = index.mask & 0xffff_ffff_ffff_fff0u64
+    let tag: u8 = pi_tag(h)
+    let vtag = std.simd.u8x16.splat(tag)
+    let v0 = std.simd.u8x16.splat(0u8)
+    let vhi = std.simd.u8x16.splat(0x80u8)
+    let sv: [u32] = index.slots.view_of()
+    let ev: [PathEntry] = index.entries.view_of()
+    let av: [u8] = index.arena.view_of()
+    let g: u64 = h & gmask
+    let first_free: u64 = std.u64.MAX
+    loop {
+        let v = std.simd.u8x16.load(tv, g)
+        let hm: u32 = (v == vtag).bitmask()
+        while hm != 0u32 {
+            let s: u64 = g + hm.trailing_zeros().to_u64()
+            hm &= hm - 1u32
+            let eidx: u64 = sv[s].to_u64()
+            let e: PathEntry = ev[eidx]
+            if e.hash == h && e.len == key.len && pi_eq(av[e.off..e.off + e.len], key, fold) {
+                return (eidx, s)
+            }
+        }
+        if first_free == std.u64.MAX {
+            let am: u32 = (v < vhi).bitmask()
+            if am != 0u32 { first_free = g + am.trailing_zeros().to_u64() }
+        }
+        let em: u32 = (v == v0).bitmask()
+        if em != 0u32 {
+            return (std.u64.MAX, if first_free != std.u64.MAX { first_free } else { g + em.trailing_zeros().to_u64() })
+        }
+        g = (g + 16u64) & gmask
+    }
+}
+
+/// 16-way SIMD group probe: single predictable branch when the home group has no tag hit and an empty lane.
+@inline(always)
+@overflow(wrap)
+priv fn pi_find_slot(index: PathIndex, key: [u8], h: u64, fold: bool) -> (u64, u64) {
+    let tv: [u8] = index.tags.view_of()
+    if tv.len == 0u64 { return (std.u64.MAX, 0u64) }
+    let g: u64 = h & index.mask & 0xffff_ffff_ffff_fff0u64
+    let v = std.simd.u8x16.load(tv, g)
+    let hm: u32 = (v == std.simd.u8x16.splat(pi_tag(h))).bitmask()
+    let em: u32 = (v == std.simd.u8x16.splat(0u8)).bitmask()
+    if hm == 0u32 && em != 0u32 {
+        return (std.u64.MAX, g + em.trailing_zeros().to_u64())
+    }
+    pi_find_slot_slow(index, key, h, fold)
+}
+
+@cold
+priv fn pi_grow_arena(mut arena: Vec<u8>, cur: u64, need: u64) {
+    let min_cap: u64 = cur + need
+    let cur_len: u64 = arena.len()
+    let cap: u64 = if cur_len == 0u64 { 256u64 } else { cur_len + (cur_len >> 1u64) + 256u64 }
+    if cap < min_cap { cap = min_cap }
+    let add: u64 = cap - cur_len
+    arena.reserve_u8(add)
+    push_zero_bytes(mut arena, add)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pi_copy_fold(mut dst: [u8], at: u64, src: [u8], n: u64)
+    requires at <= dst.len && n <= dst.len - at && n <= src.len {
+    let i: u64 = 0u64
+    if n >= 8u64 {
+        let end8: u64 = n - 8u64
+        while i <= end8 {
+            std.bytes.store_u64_le_slice(mut dst, at + i, pi_fold_u64(std.bytes.load_u64_le(src, i)))
+            i += 8u64
+        }
+    }
+    while i < n {
+        let c: u8 = src[i]
+        dst[at + i] = if (c - 65u8) < 26u8 { c + 32u8 } else { c }
+        i += 1u64
+    }
+}
+
+@cold
+priv fn pi_append_raw(mut index: PathIndex, key: [u8]) -> u64 {
+    let off: u64 = index.arena_len
+    let n: u64 = key.len
+    if n > index.arena.len() - off { pi_grow_arena(mut index.arena, off, n) }
+    let av: [u8] = index.arena.view_of_mut()
+    if off <= av.len && n <= av.len - off { copy_bytes_fast(mut av, off, key, n) }
+    index.arena_len = off + n
+    off
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pi_insert_new(mut index: PathIndex, key: [u8], h: u64, fold: bool, slot: u64, node: Occupant, exact_mode: bool) -> (u64, u64) {
+    let eidx: u64 = index.entries.len()
+    let n: u64 = key.len
+    let exact_state: u8 = if exact_mode && (node is .File) { if fold { 2u8 } else { 1u8 } } else { 0u8 }
+    let need: u64 = if exact_state == 2u8 { n + n } else { n }
+    let off: u64 = index.arena_len
+    if need > index.arena.len() - off { pi_grow_arena(mut index.arena, off, need) }
+    let av: [u8] = index.arena.view_of_mut()
+    if off <= av.len && need <= av.len - off {
+        if fold { pi_copy_fold(mut av, off, key, n) } else { copy_bytes_fast(mut av, off, key, n) }
+        if exact_state == 2u8 { copy_bytes_fast(mut av, off + n, key, n) }
+    }
+    index.arena_len = off + need
+    let exact_off: u64 = if exact_state == 2u8 { off + n } else { 0u64 }
+    index.entries.push(PathEntry { off, exact_off, hash: h, len: n, kind: node, exact_state })
+    let tv: [u8] = index.tags.view_of_mut()
+    let sv: [u32] = index.slots.view_of_mut()
+    if tv[slot] == 0u8 { index.used += 1u64 }
+    tv[slot] = pi_tag(h)
+    sv[slot] = eidx.to_u32()
+    (eidx, off)
+}
+
+@cold
+priv fn pi_charge_fail(index: PathIndex, key_len: u64, opts: Options, at: u64) fails { Error } {
+    if index.names >= opts.max_tracked_paths {
+        fail Error.TooLarge { at, what: .Keys, len: index.names.saturating_add(1u64), cap: opts.max_tracked_paths }
+    }
+    if index.entries.len() >= 0xffff_ffffu64 {
+        fail Error.TooLarge { at, what: .Keys, len: index.entries.len(), cap: 0xffff_ffffu64 }
+    }
+    fail Error.TooLarge { at, what: .Path, len: index.charged.saturating_add(key_len), cap: opts.max_tracked_path_bytes }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pi_charge(mut index: PathIndex, key_len: u64, opts: Options, at: u64) fails { Error } {
+    let cap: u64 = opts.max_tracked_path_bytes
+    if index.names >= opts.max_tracked_paths || index.entries.len() >= 0xffff_ffffu64 || key_len > cap || index.charged > cap - key_len {
+        pi_charge_fail(index, key_len, opts, at)?
+    }
+    index.charged += key_len
+    index.names += 1u64
+}
+
+/// Charges extra arena bytes for an already-tracked path key (its raw-spelling copy)
+/// without incrementing `index.names` or `index.entries`.
+@cold
+priv fn pi_charge_extra_bytes(mut index: PathIndex, extra: u64, opts: Options, at: u64) fails { Error } {
+    let cap: u64 = opts.max_tracked_path_bytes
+    if extra > cap || index.charged > cap - extra {
+        fail Error.TooLarge { at, what: .Path, len: index.charged.saturating_add(extra), cap }
+    }
+    index.charged += extra
+}
+
+priv fn pi_retain(mut index: PathIndex, key: [u8], h: u64, fold: bool, node: Occupant, opts: Options, at: u64) -> u64 fails { Error } {
+    pi_charge(mut index, key.len, opts, at)?
+    if opts.members is .DirectoryIndex && (node is .File | .Reserved) { return std.u64.MAX }
+    if index.used >= index.grow_at { pi_grow(mut index) }
+    let (_, slot) = pi_find_slot(index, key, h, fold)
+    let (eidx, _) = pi_insert_new(mut index, key, h, fold, slot, node, false)
+    eidx
+}
+
+priv fn pi_overwrite(mut index: PathIndex, eidx: u64, next: Occupant, saved_entries: u64, mut undo: Vec<UndoOverwrite>) {
+    let ev: [PathEntry] = index.entries.view_of_mut()
+    let prev: PathEntry = ev[eidx]
+    if eidx < saved_entries {
+        undo.push(UndoOverwrite { entry: eidx, prev_kind: prev.kind, prev_exact_state: prev.exact_state, prev_exact_off: prev.exact_off })
+    }
+    ev[eidx] = PathEntry { kind: next, ..prev }
+}
+
+priv fn pi_has_exact_file(index: PathIndex, eidx: u64, raw: [u8]) -> bool {
+    let e: PathEntry = index.entries[eidx]
+    if e.exact_state == 0u8 { return false }
+    let off: u64 = if e.exact_state == 1u8 { e.off } else { e.exact_off }
+    std.bytes.eq(index.arena.view_of()[off..off + e.len], raw)
+}
+
+/// True if `bs` contains any ASCII uppercase byte (`'A'..='Z'`).
+@overflow(wrap)
+priv fn has_ascii_upper(bs: [u8]) -> bool {
+    let n: u64 = bs.len
+    let i: u64 = 0u64
+    if n >= 32u64 {
+        let lim: u64 = n - 32u64
+        while i <= lim {
+            if std.simd.u8x32.in_range(std.simd.u8x32.load(bs, i), 65u8, 90u8).bitmask() != 0u32 { return true }
+            i += 32u64
+        }
+        return std.simd.u8x32.in_range(std.simd.u8x32.load(bs, lim), 65u8, 90u8).bitmask() != 0u32
+    }
+    if n >= 16u64 {
+        if std.simd.u8x16.in_range(std.simd.u8x16.load(bs, 0u64), 65u8, 90u8).bitmask() != 0u32 { return true }
+        return std.simd.u8x16.in_range(std.simd.u8x16.load(bs, n - 16u64), 65u8, 90u8).bitmask() != 0u32
+    }
+    while i < n {
+        if std.text.is_ascii_upper(bs[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Whether `path` needs a folded index key: `opts.fold_ascii_case` and an ASCII capital in it.
+@inline
+priv fn needs_fold(path: str, opts: Options) -> bool {
+    if !opts.fold_ascii_case { return false }
+    let bs: [u8] = path
+    has_ascii_upper(bs)
+}
+
+@inline
+priv fn folded_key(path: str, opts: Options) -> str {
+    if opts.fold_ascii_case { std.text.ascii_lower_str(path) } else { path.clone() }
+}
+
+/// Restore `index` to its pre-admission state after a failed admission by marking slots appended
+/// at `saved_entries..` with `0x7f` tombstones, truncating `entries` and `arena`, and replaying
+/// overwrites in reverse.
+@cold
+@overflow(wrap)
+priv fn rollback(mut index: PathIndex, undo: Vec<UndoOverwrite>, saved_entries: u64, saved_arena: u64, charged: u64, names: u64, saw_stream: bool) {
+    let cur_len: u64 = index.entries.len()
+    if cur_len > saved_entries && index.tags.len() > 0u64 {
+        let gmask: u64 = index.mask & 0xffff_ffff_ffff_fff0u64
+        let tv: [u8] = index.tags.view_of_mut()
+        let sv: [u32] = index.slots.view_of()
+        let ev: [PathEntry] = index.entries.view_of()
+        let k: u64 = cur_len
+        while k > saved_entries {
+            k -= 1u64
+            let g: u64 = ev[k].hash & gmask
+            let tag: u8 = pi_tag(ev[k].hash)
+            loop {
+                let done: bool = for j in 0u64..16u64 {
+                    let s: u64 = g + j
+                    if tv[s] == tag && sv[s].to_u64() == k { tv[s] = 0x7fu8; break true }
+                    if tv[s] == 0u8 { break true }
+                } else { false }
+                if done { break }
+                g = (g + 16u64) & gmask
+            }
+        }
+    }
+    index.entries.truncate(saved_entries)
+    index.arena_len = saved_arena
+    let i: u64 = undo.len()
+    if i > 0u64 {
+        let ev: [PathEntry] = index.entries.view_of_mut()
+        while i > 0u64 {
+            i -= 1u64
+            let u: UndoOverwrite = undo[i]
+            let e: PathEntry = ev[u.entry]
+            ev[u.entry] = PathEntry { kind: u.prev_kind, exact_state: u.prev_exact_state, exact_off: u.prev_exact_off, ..e }
+        }
+    }
+    index.charged = charged
+    index.names = names
+    index.saw_stream = saw_stream
+    index.last_dir_len = 0u64
+}

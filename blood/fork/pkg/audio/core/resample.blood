@@ -1,0 +1,540 @@
+/// Alias-free stereo and streaming mono sample-rate conversion, plus pitch-ratio-aware bandlimited sinc sampling.
+///
+/// Uses a Blackman-windowed sinc kernel whose cutoff tracks the lower Nyquist (`0.92 / step` when
+/// downsampling or pitching up, `1.0` otherwise). Fixed-ratio conversions build a bounded
+/// [[PolyphaseResampler]] table and index the source via an exact overflow-safe integer ratio while
+/// isolating trimmed regions at both boundaries so pre-roll cannot ring across a slice edge.
+namespace audio
+
+priv const RESAMPLE_NANOS_PER_SEC: u32 = 1_000_000_000u32
+priv const RESAMPLE_MAX_PHASES: u64 = 256
+priv const RESAMPLE_UP_RADIUS: u64 = 32
+priv const RESAMPLE_DOWN_LOBES: f64 = 48.0
+priv const RESAMPLE_MAX_RADIUS: u64 = 768
+priv const RESAMPLE_CUTOFF_RATIO: f64 = 0.92
+priv const RESAMPLE_FADE_CAP: u64 = 9_007_199_254_740_992
+priv const SINC_BL_LOBES: u64 = 16
+priv const SINC_BL_MAX_RADIUS: u64 = 256
+
+/// Rounded stereo frame count when converting `frames` from `input_sr` to `output_sr`.
+/// Returns `0` when either rate is `0`, and saturates to `std.u64.MAX` on overflow.
+pub fn resampled_frames(frames: u64, input_sr: u32, output_sr: u32) -> u64 {
+    if input_sr == 0u32 || output_sr == 0u32 { return 0u64 }
+    if input_sr == output_sr { return frames }
+    let inp = input_sr.to_u64()
+    let out = output_sr.to_u64()
+    let q = frames / inp
+    let r = frames % inp
+    let extra = (r * out + inp / 2u64) / inp
+    if q > std.u64.MAX / out { return std.u64.MAX }
+    let whole = q * out
+    if extra > std.u64.MAX - whole { std.u64.MAX } else { whole + extra }
+}
+
+priv fn finite_f32_or_zero(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0f32 }
+}
+
+priv fn resample_gcd(a_in: u64, b_in: u64) -> u64 {
+    let a = a_in
+    let b = b_in
+    while b != 0u64 {
+        let rem = a % b
+        a = b
+        b = rem
+    }
+    a
+}
+
+priv fn blackman_sinc_weight(x: f64, cutoff: f64, inv_radius: f64) -> f64 {
+    let arg = std.f64.PI * x * cutoff
+    let sinc = if arg.abs() < 1.0e-10 { 1.0 } else { std.f64.sin(arg) / arg }
+    let cw = std.f64.cos(std.f64.PI * x * inv_radius)
+    let blackman = 0.42 + 0.5 * cw + 0.08 * (2.0 * cw * cw - 1.0)
+    sinc * blackman
+}
+
+priv fn fade_ramp_frames(fade_ms: f32, sr: u32) -> u64 {
+    if !std.f32.is_finite(fade_ms) || !(fade_ms > 0.0) || sr == 0u32 { return 0u64 }
+    let raw = fade_ms.to_f64() * 0.001 * sr.to_f64() + 0.5
+    if !std.f64.is_finite(raw) || raw >= RESAMPLE_FADE_CAP.to_f64() {
+        RESAMPLE_FADE_CAP
+    } else {
+        raw.to_u64()
+    }
+}
+
+/// Bounded polyphase Blackman-windowed sinc FIR filter bank for fixed-ratio stereo resampling.
+///
+/// Reuses exact fractional phases for rational rate ratios up to 256 phases and linearly
+/// interpolates adjacent phases when the exact period is larger.
+pub struct PolyphaseResampler {
+    radius: u64 = 0
+    phases: u64 = 0
+    input_sr: u32 = 0u32
+    output_sr: u32 = 0u32
+    weights: Vec<f32>
+}
+
+/// Builds a polyphase Blackman-sinc filter bank converting from `input_sr` to `output_sr`.
+/// Returns an empty pass-through/inactive bank when either rate is `0` or the rates match.
+pub fn PolyphaseResampler.new(input_sr: u32, output_sr: u32) -> PolyphaseResampler {
+    if input_sr == 0u32 || output_sr == 0u32 || input_sr == output_sr {
+        return PolyphaseResampler { input_sr, output_sr, weights: [] }
+    }
+    let g = resample_gcd(input_sr.to_u64(), output_sr.to_u64())
+    let phases = std.num.max(1u64, std.num.min(output_sr.to_u64() / g, RESAMPLE_MAX_PHASES))
+    let step = input_sr.to_f64() / output_sr.to_f64()
+    let radius: u64 = if step > 1.0 {
+        let raw_r = RESAMPLE_DOWN_LOBES * step
+        if !std.f64.is_finite(raw_r) || raw_r >= RESAMPLE_MAX_RADIUS.to_f64() {
+            RESAMPLE_MAX_RADIUS
+        } else {
+            std.num.max(RESAMPLE_UP_RADIUS, std.f64.ceil(raw_r).to_u64())
+        }
+    } else {
+        RESAMPLE_UP_RADIUS
+    }
+    let cutoff = if step > 1.0 { RESAMPLE_CUTOFF_RATIO / step } else { 1.0 }
+    let width = 2u64 * radius
+    let inv_radius = 1.0 / radius.to_f64()
+    let bank = Vec.filled((phases + 1u64) * width, 0.0f32)
+    for p in 0..(phases + 1u64) {
+        let frac = p.to_f64() / phases.to_f64()
+        let total = 0.0f64
+        for j in 0..width {
+            let x = (j + 1u64).to_f64() - radius.to_f64() - frac
+            let weight = blackman_sinc_weight(x, cutoff, inv_radius)
+            bank[p * width + j] = weight.to_f32()
+            total = total + weight
+        }
+        let norm = if total.abs() > 1.0e-12 { (1.0 / total).to_f32() } else { 0.0f32 }
+        for j in 0..width {
+            bank[p * width + j] = bank[p * width + j] * norm
+        }
+    }
+    PolyphaseResampler { radius, phases, input_sr, output_sr, weights: move bank }
+}
+
+/// Evaluates output stereo frame `out_idx` from the isolated source frame range `[first, end)`
+/// of interleaved stereo `data`. Clamps taps to `[first, min(end, data.len() / 2) - 1]` so samples
+/// outside the slice cannot ring in, and treats non-finite source samples as silence.
+pub fn PolyphaseResampler.sample_stereo(
+    f: PolyphaseResampler,
+    data: [f32],
+    first: u64,
+    end: u64,
+    out_idx: u64,
+) -> (f32, f32) {
+    if f.input_sr == 0u32 || f.output_sr == 0u32 { return (0.0f32, 0.0f32) }
+    let avail = data.len() / 2u64
+    let hi = std.num.min(end, avail)
+    if hi <= first { return (0.0f32, 0.0f32) }
+    let span = hi - first
+    if f.input_sr == f.output_sr && f.radius == 0u64 {
+        if out_idx >= span { return (0.0f32, 0.0f32) }
+        let idx = (first + out_idx) * 2u64
+        return (finite_f32_or_zero(data[idx]), finite_f32_or_zero(data[idx + 1u64]))
+    }
+    if f.radius == 0u64 || f.radius > RESAMPLE_MAX_RADIUS
+        || f.phases == 0u64 || f.phases > RESAMPLE_MAX_PHASES {
+        return (0.0f32, 0.0f32)
+    }
+    let width = 2u64 * f.radius
+    if f.weights.len() < (f.phases + 1u64) * width { return (0.0f32, 0.0f32) }
+    let inp = f.input_sr.to_u64()
+    let den = f.output_sr.to_u64()
+    let q = out_idx / den
+    let r = out_idx % den
+    if q > std.u64.MAX / inp { return (0.0f32, 0.0f32) }
+    let q_inp = q * inp
+    let r_inp = r * inp
+    let extra = r_inp / den
+    if extra > std.u64.MAX - q_inp { return (0.0f32, 0.0f32) }
+    let offset = q_inp + extra
+    if offset >= span { return (0.0f32, 0.0f32) }
+    let phase = (r_inp % den) * f.phases
+    let base = (phase / den) * width
+    let blend = (phase % den).to_f64() / den.to_f64()
+    let sum_l = 0.0f64
+    let sum_r = 0.0f64
+    for j in 0..width {
+        let off_j = offset + j + 1u64
+        let k: u64 = if off_j < f.radius {
+            first
+        } else {
+            let d = off_j - f.radius
+            if d >= span { hi - 1u64 } else { first + d }
+        }
+        let w = f.weights[base + j].to_f64()
+        if blend > 0.0 {
+            w = w + blend * (f.weights[base + width + j].to_f64() - w)
+        }
+        let sl = data[2u64 * k]
+        let sr = data[2u64 * k + 1u64]
+        if std.f32.is_finite(sl) { sum_l = sum_l + w * sl.to_f64() }
+        if std.f32.is_finite(sr) { sum_r = sum_r + w * sr.to_f64() }
+    }
+    (finite_f32_or_zero(sum_l.to_f32()), finite_f32_or_zero(sum_r.to_f32()))
+}
+
+/// Input and output sample counts returned by [[MonoResampler.process]].
+@derive(Copy, Eq, Show)
+pub struct ResampleCounts {
+    pub consumed: u64
+    pub written: u64
+}
+
+/// Stateful streaming mono resampler backed by a [[PolyphaseResampler]] Blackman-sinc filter bank.
+///
+/// Retains filter history and exact reduced-fraction phase across arbitrary input and output chunk
+/// boundaries without heap allocation after [[MonoResampler.new]]. Non-finite input samples are
+/// sanitized to `0.0`.
+pub struct MonoResampler {
+    priv bank: PolyphaseResampler
+    priv history: Vec<f32>
+    priv head: u64
+    priv step_num: u64
+    priv step_den: u64
+    priv step_whole: u64 = 0u64
+    priv step_rem: u64 = 0u64
+    priv phase_num: u64
+    priv need_input: u64
+    priv flush_rem: u64
+}
+
+/// Builds a streaming mono resampler converting from `input_sr` to `output_sr`.
+/// When either rate is `0`, the resampler is inactive and produces no samples. When the rates
+/// match, it acts as a zero-latency finite-sanitizing pass-through.
+pub fn MonoResampler.new(input_sr: u32, output_sr: u32) -> MonoResampler {
+    if input_sr == 0u32 || output_sr == 0u32 {
+        return MonoResampler {
+            bank: PolyphaseResampler { input_sr, output_sr, weights: [] }
+            history: []
+            head: 0u64
+            step_num: 0u64
+            step_den: 0u64
+            phase_num: 0u64
+            need_input: 0u64
+            flush_rem: 0u64
+        }
+    }
+    if input_sr == output_sr {
+        return MonoResampler {
+            bank: PolyphaseResampler { input_sr, output_sr, weights: [] }
+            history: []
+            head: 0u64
+            step_num: 1u64
+            step_den: 1u64
+            phase_num: 0u64
+            need_input: 0u64
+            flush_rem: 0u64
+        }
+    }
+    let bank = PolyphaseResampler.new(input_sr, output_sr)
+    let g = resample_gcd(input_sr.to_u64(), output_sr.to_u64())
+    let width = 2u64 * bank.radius
+    let need_input = bank.radius + 1u64
+    MonoResampler {
+        bank: move bank
+        history: Vec.filled(width, 0.0f32)
+        head: 0u64
+        step_num: input_sr.to_u64() / g
+        step_den: output_sr.to_u64() / g
+        step_whole: (input_sr.to_u64() / g) / (output_sr.to_u64() / g)
+        step_rem: (input_sr.to_u64() / g) % (output_sr.to_u64() / g)
+        phase_num: 0u64
+        need_input
+        flush_rem: 0u64
+    }
+}
+
+@inline
+priv fn MonoResampler.ring_valid(r: MonoResampler) -> bool {
+    let rad = r.bank.radius
+    let ph = r.bank.phases
+    if rad == 0u64 || rad > RESAMPLE_MAX_RADIUS || ph == 0u64 || ph > RESAMPLE_MAX_PHASES {
+        return false
+    }
+    let width = 2u64 * rad
+    r.history.len() == width
+        && r.head < width
+        && r.bank.weights.len() >= (ph + 1u64) * width
+        && r.step_num > 0u64
+        && r.step_num <= std.u32.MAX_U64
+        && r.step_den > 0u64
+        && r.step_den <= std.u32.MAX_U64
+        && r.phase_num < r.step_den
+}
+
+priv fn eval_mono_ring(
+    bank: PolyphaseResampler,
+    history: [f32],
+    head: u64,
+    phase_num: u64,
+    step_den: u64,
+) -> f32 {
+    let width = 2u64 * bank.radius
+    let phase = phase_num * bank.phases
+    let base = (phase / step_den) * width
+    let blend = (phase % step_den).to_f64() / step_den.to_f64()
+    let sum = 0.0f64
+    let idx = head
+    for j in 0..width {
+        let w = bank.weights[base + j].to_f64()
+        if blend > 0.0 {
+            w = w + blend * (bank.weights[base + width + j].to_f64() - w)
+        }
+        sum = sum + w * history[idx].to_f64()
+        idx += 1u64
+        if idx == width { idx = 0u64 }
+    }
+    finite_f32_or_zero(sum.to_f32())
+}
+
+@inline
+priv fn MonoResampler.push_history(mut r: MonoResampler, sample: f32, width: u64) {
+    r.history[r.head] = sample
+    r.head += 1u64
+    if r.head == width { r.head = 0u64 }
+}
+
+@inline
+priv fn MonoResampler.emit_next(mut r: MonoResampler) -> f32 {
+    let y = eval_mono_ring(r.bank, r.history.view_of(), r.head, r.phase_num, r.step_den)
+    let rem = r.phase_num + r.step_rem
+    if rem >= r.step_den {
+        r.phase_num = rem - r.step_den
+        r.need_input = r.step_whole + 1u64
+    } else {
+        r.phase_num = rem
+        r.need_input = r.step_whole
+    }
+    y
+}
+
+/// Whether both rates are non-zero (and the filter bank is valid when resampling).
+pub fn MonoResampler.is_active(r: MonoResampler) -> bool {
+    if r.bank.input_sr == 0u32 || r.bank.output_sr == 0u32 { return false }
+    r.bank.input_sr == r.bank.output_sr || r.ring_valid()
+}
+
+/// Configured input sample rate in Hz.
+pub fn MonoResampler.input_rate(r: MonoResampler) -> u32 {
+    r.bank.input_sr
+}
+
+/// Configured output sample rate in Hz.
+pub fn MonoResampler.output_rate(r: MonoResampler) -> u32 {
+    r.bank.output_sr
+}
+
+/// Filter lookahead latency in input samples (`0` when inactive or pass-through).
+pub fn MonoResampler.latency_samples(r: MonoResampler) -> u64 {
+    if r.bank.input_sr == 0u32 || r.bank.output_sr == 0u32
+        || r.bank.input_sr == r.bank.output_sr || !r.ring_valid() {
+        0u64
+    } else {
+        r.bank.radius
+    }
+}
+
+/// Clears filter history and resets phase to the exact initial state of [[MonoResampler.new]].
+pub fn MonoResampler.reset(mut r: MonoResampler) {
+    for item in mut r.history {
+        item = 0.0f32
+    }
+    r.head = 0u64
+    r.phase_num = 0u64
+    r.flush_rem = 0u64
+    r.need_input = if r.bank.input_sr != 0u32 && r.bank.output_sr != 0u32
+        && r.bank.input_sr != r.bank.output_sr && r.bank.radius > 0u64 {
+        r.bank.radius + 1u64
+    } else {
+        0u64
+    }
+}
+
+/// Streams samples from `input` into `output`, returning how many input samples were consumed and
+/// how many output samples were written. Stops without consuming further input once `output` is
+/// full; when `written == output.len()`, call again with remaining (or empty) input to drain any
+/// buffered output samples.
+pub fn MonoResampler.process(mut r: MonoResampler, input: [f32], mut output: [f32]) -> ResampleCounts {
+    let in_len = input.len()
+    let out_len = output.len()
+    if r.bank.input_sr == 0u32 || r.bank.output_sr == 0u32 || out_len == 0u64 {
+        return ResampleCounts { consumed: 0u64, written: 0u64 }
+    }
+    if r.bank.input_sr == r.bank.output_sr {
+        let n = std.num.min(in_len, out_len)
+        for i in 0..n {
+            output[i] = finite_f32_or_zero(input[i])
+        }
+        return ResampleCounts { consumed: n, written: n }
+    }
+    if !r.ring_valid() {
+        return ResampleCounts { consumed: 0u64, written: 0u64 }
+    }
+    let width = 2u64 * r.bank.radius
+    let in_pos: u64 = 0u64
+    let out_pos: u64 = 0u64
+    while out_pos < out_len {
+        while r.need_input > 0u64 && in_pos < in_len {
+            r.push_history(finite_f32_or_zero(input[in_pos]), width)
+            in_pos += 1u64
+            r.need_input -= 1u64
+        }
+        if r.need_input > 0u64 { break }
+        output[out_pos] = r.emit_next()
+        out_pos += 1u64
+    }
+    if in_pos > 0u64 {
+        r.flush_rem = r.bank.radius
+    }
+    ResampleCounts { consumed: in_pos, written: out_pos }
+}
+
+/// Drains remaining tail samples centered within the previously consumed input by feeding up to
+/// `latency_samples` trailing zeros. Call repeatedly until it returns `0`; call [[MonoResampler.reset]]
+/// before reusing the resampler for a new stream.
+pub fn MonoResampler.flush(mut r: MonoResampler, mut output: [f32]) -> u64 {
+    let out_len = output.len()
+    if out_len == 0u64 || r.bank.input_sr == 0u32 || r.bank.output_sr == 0u32
+        || r.bank.input_sr == r.bank.output_sr || !r.ring_valid() {
+        return 0u64
+    }
+    let width = 2u64 * r.bank.radius
+    let out_pos: u64 = 0u64
+    while out_pos < out_len {
+        while r.need_input > 0u64 && r.flush_rem > 0u64 {
+            r.push_history(0.0f32, width)
+            r.flush_rem -= 1u64
+            r.need_input -= 1u64
+        }
+        if r.need_input > 0u64 { break }
+        output[out_pos] = r.emit_next()
+        out_pos += 1u64
+    }
+    out_pos
+}
+
+/// Additively mixes the stereo frame range `[src_in_f, src_out_f)` of `src` into interleaved stereo
+/// `samples` (at `dst_sr` Hz) starting at `dst_start_ns`, scaled by `gain_db` with raised-cosine
+/// `fade_in_ms` and `fade_out_ms` edge ramps.
+///
+/// Resamples via [[PolyphaseResampler]] when rates differ while keeping the trimmed slice isolated
+/// at both boundaries. A `0` `src.sample_rate` inherits `dst_sr`. A `0` `dst_sr`, empty/inverted
+/// range, non-finite `gain_db`, or start timestamp at/past the destination end is a no-op.
+pub fn mix_resampled(
+    mut samples: Vec<f32>,
+    dst_sr: u32,
+    src: Buffer,
+    dst_start_ns: u64,
+    src_in_f: u64,
+    src_out_f: u64,
+    gain_db: f32,
+    fade_in_ms: f32,
+    fade_out_ms: f32,
+) {
+    if dst_sr == 0u32 || !std.f32.is_finite(gain_db) { return }
+    let dst_frames = samples.len() / 2u64
+    let dst_start_f = resampled_frames(dst_start_ns, RESAMPLE_NANOS_PER_SEC, dst_sr)
+    let hi = std.num.min(src_out_f, src.frames())
+    if dst_start_f >= dst_frames || hi <= src_in_f { return }
+    let gain = db_to_lin(gain_db).to_f64()
+    if !std.f64.is_finite(gain) || !(gain > 0.0) { return }
+    let src_sr = if src.sample_rate == 0u32 { dst_sr } else { src.sample_rate }
+    let region_dst_frames = resampled_frames(hi - src_in_f, src_sr, dst_sr)
+    if region_dst_frames == 0u64 { return }
+    let fi_len = fade_ramp_frames(fade_in_ms, dst_sr)
+    let fo_len = fade_ramp_frames(fade_out_ms, dst_sr)
+    let write_frames = std.num.min(region_dst_frames, dst_frames - dst_start_f)
+    let data = src.samples.view_of()
+    let rate = if src_sr == dst_sr {
+        PolyphaseResampler { input_sr: src_sr, output_sr: dst_sr, weights: [] }
+    } else {
+        PolyphaseResampler.new(src_sr, dst_sr)
+    }
+    for i in 0..write_frames {
+        let env_in: f64 = if fi_len > 0u64 && i < fi_len {
+            0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / fi_len.to_f64())
+        } else {
+            1.0
+        }
+        let rem = region_dst_frames - 1u64 - i
+        let env_out: f64 = if fo_len > 0u64 && rem < fo_len {
+            0.5 - 0.5 * std.f64.cos(std.f64.PI * rem.to_f64() / fo_len.to_f64())
+        } else {
+            1.0
+        }
+        let g = gain * env_in * env_out
+        let (left, right) = if src_sr == dst_sr {
+            let si = (src_in_f + i) * 2u64
+            (finite_f32_or_zero(data[si]), finite_f32_or_zero(data[si + 1u64]))
+        } else {
+            rate.sample_stereo(data, src_in_f, hi, i)
+        }
+        let di = (dst_start_f + i) * 2u64
+        let next_l = samples[di] + (left.to_f64() * g).to_f32()
+        let next_r = samples[di + 1u64] + (right.to_f64() * g).to_f32()
+        if std.f32.is_finite(next_l) { samples[di] = next_l }
+        if std.f32.is_finite(next_r) { samples[di + 1u64] = next_r }
+    }
+}
+
+/// Pitch-ratio-aware Blackman-windowed bandlimited sinc stereo sampler.
+///
+/// `step` is the source-frames-per-output-frame stride (`pitch * src_sr / dst_sr`). When
+/// `step > 1.0`, the sinc cutoff lowers to `0.92 / step` and the window half-width expands
+/// proportionally (16 lobes per side, capped at 256 samples) so pitched-up playback suppresses
+/// frequencies above destination Nyquist. Returns `(0.0, 0.0)` for out-of-range or non-finite
+/// inputs, and treats non-finite source samples as silence.
+pub fn sinc_stereo_bandlimited(samples: [f32], src_frames: u64, sf: f64, step: f64) -> (f32, f32) {
+    let avail = samples.len() / 2u64
+    let frames = std.num.min(src_frames, avail)
+    if frames == 0u64 || !std.f64.is_finite(sf) || !(sf >= 0.0 && sf < frames.to_f64()) {
+        return (0.0f32, 0.0f32)
+    }
+    if !std.f64.is_finite(step) || !(step > 0.0) { return (0.0f32, 0.0f32) }
+    let center = sf.to_u64()
+    if center >= frames { return (0.0f32, 0.0f32) }
+    let frac = sf - center.to_f64()
+    if step <= 1.0 && frac < 1.0e-7 {
+        let idx = center * 2u64
+        return (finite_f32_or_zero(samples[idx]), finite_f32_or_zero(samples[idx + 1u64]))
+    }
+    let cutoff = if step > 1.0 { RESAMPLE_CUTOFF_RATIO / step } else { 1.0 }
+    let radius: u64 = if step > 1.0 {
+        let raw_r = SINC_BL_LOBES.to_f64() * step
+        if !std.f64.is_finite(raw_r) || raw_r >= SINC_BL_MAX_RADIUS.to_f64() {
+            SINC_BL_MAX_RADIUS
+        } else {
+            std.num.max(SINC_BL_LOBES, std.f64.ceil(raw_r).to_u64())
+        }
+    } else {
+        SINC_BL_LOBES
+    }
+    let width = 2u64 * radius
+    let inv_radius = 1.0 / radius.to_f64()
+    let sum_l = 0.0f64
+    let sum_r = 0.0f64
+    let w_sum = 0.0f64
+    for j in 0..width {
+        let off_j = center + j + 1u64
+        let k: u64 = if off_j < radius {
+            0u64
+        } else {
+            let d = off_j - radius
+            if d >= frames { frames - 1u64 } else { d }
+        }
+        let x = (j + 1u64).to_f64() - radius.to_f64() - frac
+        let w = blackman_sinc_weight(x, cutoff, inv_radius)
+        let sl = samples[2u64 * k]
+        let sr = samples[2u64 * k + 1u64]
+        if std.f32.is_finite(sl) { sum_l = sum_l + sl.to_f64() * w }
+        if std.f32.is_finite(sr) { sum_r = sum_r + sr.to_f64() * w }
+        w_sum = w_sum + w
+    }
+    let inv = if w_sum.abs() > 1.0e-12 { 1.0 / w_sum } else { 0.0 }
+    (finite_f32_or_zero((sum_l * inv).to_f32()), finite_f32_or_zero((sum_r * inv).to_f32()))
+}

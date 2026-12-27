@@ -1,0 +1,266 @@
+namespace bsqlite
+
+priv fn h08_alias_insert_plan(table: TableId, move targets: Vec<Target>, move fields: Vec<ValueField>,
+                              unique: Option<TreeId>, move order: Vec<TreeId>) -> InsertProgram {
+    let arm = UpsertArm { unique, effect: .Nothing, mentioned: [] }
+    InsertProgram {
+        target: .Table(table),
+        policy: .None,
+        targets: move targets,
+        input: .Values,
+        returning: .None,
+        tuples: ValueList { fields: move fields, expressions: [] },
+        upsert: .Some(UpsertPlan { arms: [arm], order: move order, reads_proposed_rowid: false }),
+    }
+}
+
+priv fn h08_step_err(mut db: Database, sql: str, vals: [OwnedVal]) -> Result<(), Error> needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let res: Result<(), Error> = try {
+        fd_bind_all(mut st, vals)?
+        let _ = fd_step(mut st, mut db)?
+    }
+    checked_finish(move st, mut db)?
+    res
+}
+
+test "h08 c001 fast upsert rejects explicit rowid_alias column target and preserves PK semantics" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/h08_c001", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE u(id INTEGER PRIMARY KEY, k TEXT UNIQUE, v INT); CREATE TABLE p(id INTEGER PRIMARY KEY, v INT); BEGIN; INSERT INTO u VALUES(1, 'a', 10); INSERT INTO p VALUES(1, 10)")?
+        // Certify u's unique secondary index so fast_upsert_unique is eligible.
+        db.session.pager.fast_paths = false
+        let _ = db.exec("INSERT INTO u(k, v) VALUES('a', 0) ON CONFLICT(k) DO NOTHING")?
+        db.session.pager.fast_paths = true
+
+        // 1. SQL-level: explicit IPK upsert declines fast path, keeps explicit id,
+        //    and enforces PK conflict and datatype checks (unlike overwriting args[ci]).
+        let q_exp_upd = "INSERT INTO u(id, k, v) VALUES(?1, ?2, ?3) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+        let q_exp_nop = "INSERT INTO u(id, k, v) VALUES(?1, ?2, ?3) ON CONFLICT(k) DO NOTHING"
+        let q_exp_all = "INSERT INTO u VALUES(?1, ?2, ?3) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+        let q_omit = "INSERT INTO u(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+        assert fd_kind(mut db, q_exp_upd)? == 0
+        assert fd_kind(mut db, q_exp_nop)? == 0
+        assert fd_kind(mut db, q_exp_all)? == 0
+        assert fd_kind(mut db, "INSERT INTO u(rowid, k, v) VALUES(?1, ?2, ?3) ON CONFLICT(k) DO NOTHING")? == 0
+        assert fd_kind(mut db, q_omit)? == 6
+
+        // Explicit id=42 is preserved (not overwritten with auto-assigned 2).
+        assert h08_step_err(mut db, q_exp_upd, [.Int(42), .Text(fd_bytes("b")), .Int(20)])? is .Ok
+        // Conflicting PK id=1 on a distinct unique key fails Constraint.
+        assert match h08_step_err(mut db, q_exp_upd, [.Int(1), .Text(fd_bytes("c")), .Int(30)])? {
+            .Err(.Constraint) => true,
+            _ => false,
+        }
+        assert match h08_step_err(mut db, q_exp_nop, [.Int(42), .Text(fd_bytes("c2")), .Int(31)])? {
+            .Err(.Constraint) => true,
+            _ => false,
+        }
+        // Non-integer IPK value fails Mismatch (not silently replaced by auto-assigned rowid).
+        assert match h08_step_err(mut db, q_exp_upd, [.Text(fd_bytes("not-an-int")), .Text(fd_bytes("d")), .Int(40)])? {
+            .Err(.Mismatch) => true,
+            _ => false,
+        }
+        assert match h08_step_err(mut db, q_exp_nop, [.Blob([1u8, 2u8]), .Text(fd_bytes("e")), .Int(50)])? {
+            .Err(.Mismatch) => true,
+            _ => false,
+        }
+        // Explicit non-conflicting id=99 with conflicting unique key updates victim id=1 without inserting id=99.
+        assert h08_step_err(mut db, q_exp_upd, [.Int(99), .Text(fd_bytes("a")), .Int(11)])? is .Ok
+        // Omitting id still takes fast_upsert_unique on miss and hit.
+        assert fd_try_one(mut db, q_omit, [.Text(fd_bytes("f")), .Int(60)])?
+        assert fd_try_one(mut db, q_omit, [.Text(fd_bytes("f")), .Int(61)])?
+        assert fd_is(fd_text(mut db, "SELECT group_concat(id || ':' || k || ':' || v, ',') FROM (SELECT id, k, v FROM u ORDER BY id)")?, b"1:a:11,42:b:20,43:f:61")
+
+        // 2. Direct InsertProgram with un-normalized Target.Column(0) (rowid_alias):
+        //    both fast_upsert_plan and fast_upsert_unique / fast_upsert_ipk must refuse
+        //    without mutating the pager, for explicit int, conflicting PK, bad type, and NULL.
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let .Some(ui) = cat.schema.table_index("u") else { fail Error.Corrupt }
+        let .Some(pi) = cat.schema.table_index("p") else { fail Error.Corrupt }
+        let utid = TableId { raw: ui.to_u32() }
+        let ptid = TableId { raw: pi.to_u32() }
+        let urules = cat.tables[ui]
+        let prules = cat.tables[pi]
+        let usec = urules.secondaries[0]
+        let ufast = FastUpsert {
+            kind: .Unique,
+            table: utid,
+            unique_tree: usec,
+            defaults: [.Null, .Null, .Null],
+            action: .Nothing,
+            has_do_update_ops: false,
+        }
+        let pfast = FastUpsert {
+            kind: .Ipk,
+            table: ptid,
+            unique_tree: prules.primary,
+            defaults: [.Null, .Null],
+            action: .Nothing,
+            has_do_update_ops: false,
+        }
+        let mut0 = db.session.pager.mutation
+        let ucases: [(OwnedVal, str)] = [
+            (.Int(99), "u_explicit"),
+            (.Int(1), "u_conflict"),
+            (.Text(fd_bytes("bad")), "u_type"),
+            (.Null, "u_null"),
+        ]
+        for uc in ucases {
+            let utargets: Vec<Target> = [.Column(ColumnId { raw: 0 }), .Column(ColumnId { raw: 1 }), .Column(ColumnId { raw: 2 })]
+            let ufields: Vec<ValueField> = [.Literal(uc.0.clone()), .Literal(.Text(fd_bytes(uc.1))), .Literal(.Int(7))]
+            let uorder: Vec<TreeId> = [urules.primary, usec]
+            let plan = h08_alias_insert_plan(utid, move utargets, move ufields, .Some(usec), move uorder)
+            assert fast_upsert_plan(cat, plan) is .None
+            assert !fast_upsert(mut db.session, ufast, plan, [])?
+            assert db.session.pager.mutation == mut0
+        }
+        let pcases: [OwnedVal] = [.Int(99), .Int(1), .Text(fd_bytes("bad")), .Null]
+        for pv in pcases {
+            let ptargets: Vec<Target> = [.Column(ColumnId { raw: 0 }), .Column(ColumnId { raw: 1 })]
+            let pfields: Vec<ValueField> = [.Literal(pv.clone()), .Literal(.Int(7))]
+            let porder: Vec<TreeId> = [prules.primary]
+            let plan = h08_alias_insert_plan(ptid, move ptargets, move pfields, .Some(prules.primary), move porder)
+            assert fast_upsert_plan(cat, plan) is .None
+            assert !fast_upsert(mut db.session, pfast, plan, [])?
+            assert db.session.pager.mutation == mut0
+        }
+
+        let _ = db.exec("COMMIT")?
+        assert fd_ok(mut db)?
+        assert fd_is(fd_text(mut db, "SELECT group_concat(id || ':' || k || ':' || v, ',') FROM (SELECT id, k, v FROM u ORDER BY id)")?, b"1:a:11,42:b:20,43:f:61")
+        assert fd_is(fd_text(mut db, "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM p ORDER BY id)")?, b"1:10")
+    }
+}
+
+priv fn h08_put_next(mut b: std.bytes.Bytes, page_size: u64, page: u32, next: u32) {
+    b.put_u32_be((page.to_u64() - 1) * page_size, next)
+}
+
+priv fn h08_run_chain_cycle(dir: str, name: str, nodes: u64, count: u64, target: u32) needs { std.sys.Fs } fails { Error } {
+    let page_size = 512u64
+    let reserved = 32u8
+    let img = tt_image(page_size, reserved, [PAGE_LEAF_TABLE], nodes + 2)?
+    let b = std.bytes.Bytes.from_vec(move img)
+    // Link 3 -> 4 -> ... -> (3 + nodes - 1) -> target.
+    for i in 0..nodes {
+        let cur = (3 + i).to_u32()
+        let next = if i + 1 < nodes { cur + 1 } else { target }
+        h08_put_next(mut b, page_size, cur, next)
+    }
+    let p = tt_open(dir, name, b.view_of(), 4)?
+    defer Pager.close(move p)
+    let cap = overflow_capacity(p.pool.geometry)
+    begin(mut p, .Explicit)?
+    let before = p.mutation
+    let spec = tt_table(2)
+    let pos = Place { page: pg(2), slot: CellId { raw: 0 }, side: .At, height: 0, revision: p.mutation }
+    let chain = match take_chain(mut p, spec, pos, Payload { page: pg(2), off: 0, total: count * cap + 10, local: 10, first: .Some(pg(3)) })? {
+        .Some(c) => c,
+        .None => fail Error.Corrupt,
+    }
+    let res = try free_chain(mut p, move chain)
+    assert match res { .Err(.Corrupt) => true, _ => false }
+    assert phase_name(p) == "Poisoned"
+    assert p.mutation == before
+    assert header(p).freelist_trunk == 0 && header(p).freelist_pages == 0
+}
+
+test "h08 c002 free_chain rejects short, boundary, and trunk-crossing cycles without mutating freelist" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("h08-c002")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // Trunk-crossing cycle: 512B page, reserved 32 => usable 480, trunk_fill_limit m = 112.
+        // A -> P1 -> ... -> P_{m+1} -> A (m + 2 = 114 distinct pages, count = m + 3 = 115).
+        // Previously promoted A as trunk (zeroing A[0..4]), filled A, promoted P_{m+1},
+        // then revisited A at last==true seeing raw==0 and double-inserted A as a leaf!
+        let m = 112u64
+        h08_run_chain_cycle(dir, "trunk_cross", m + 2, m + 3, 3)?
+
+        // Self-cycle A -> A (count = 2) and short cycle A -> B -> A (count = 3, 4).
+        h08_run_chain_cycle(dir, "self", 1, 2, 3)?
+        h08_run_chain_cycle(dir, "short3", 2, 3, 3)?
+        h08_run_chain_cycle(dir, "short4", 2, 4, 3)?
+        // Lasso A -> B -> C -> B (count = 4).
+        h08_run_chain_cycle(dir, "lasso", 3, 4, 4)?
+        // Inline/heap threshold boundaries (16 and 17).
+        h08_run_chain_cycle(dir, "edge16", 15, 16, 3)?
+        h08_run_chain_cycle(dir, "edge17", 16, 17, 3)?
+        // Also ensure A is not double-granted: allocate across a valid m + 3 chain and confirm
+        // trunk_fill_limit matches, all 115 pages are freed and re-granted without duplicates.
+        let valid_n = m + 3
+        let vimg = tt_image(512, 32, [PAGE_LEAF_TABLE], valid_n)?
+        let vb = std.bytes.Bytes.from_vec(move vimg)
+        for i in 0..valid_n {
+            let cur = (3 + i).to_u32()
+            h08_put_next(mut vb, 512, cur, if i + 1 < valid_n { cur + 1 } else { 0u32 })
+        }
+        let vp = tt_open(dir, "valid_trunk", vb.view_of(), 4)?
+        defer Pager.close(move vp)
+        assert trunk_fill_limit(vp.pool.geometry) == m
+        let cap = overflow_capacity(vp.pool.geometry)
+        begin(mut vp, .Explicit)?
+        let spec = tt_table(2)
+        let pos = Place { page: pg(2), slot: CellId { raw: 0 }, side: .At, height: 0, revision: vp.mutation }
+        let vchain = match take_chain(mut vp, spec, pos, Payload { page: pg(2), off: 0, total: valid_n * cap + 10, local: 10, first: .Some(pg(3)) })? {
+            .Some(c) => c,
+            .None => fail Error.Corrupt,
+        }
+        free_chain(mut vp, move vchain)?
+        assert header(vp).freelist_pages == valid_n.to_u32()
+        let granted: Map<u32, bool> = Map.with_capacity(valid_n)
+        for _ in 0..valid_n {
+            let d = allocate_page(mut vp, .FreeTrunk)?
+            let id = detached_page(d).raw
+            attach_page(mut vp, move d, pg(1), 0)?
+            granted.insert(id, true)
+        }
+        assert granted.len() == valid_n
+        assert header(vp).freelist_pages == 0 && header(vp).freelist_trunk == 0
+
+        // Valid boundary chains at inline/heap threshold (16 and 17 pages).
+        for bn in [16u64, 17u64] {
+            let bimg = tt_image(512, 32, [PAGE_LEAF_TABLE], bn)?
+            let bb = std.bytes.Bytes.from_vec(move bimg)
+            for i in 0..bn {
+                let cur = (3 + i).to_u32()
+                h08_put_next(mut bb, 512, cur, if i + 1 < bn { cur + 1 } else { 0u32 })
+            }
+            let bp = tt_open(dir, "valid_$bn", bb.view_of(), 4)?
+            defer Pager.close(move bp)
+            begin(mut bp, .Explicit)?
+            let bpos = Place { page: pg(2), slot: CellId { raw: 0 }, side: .At, height: 0, revision: bp.mutation }
+            let bchain = match take_chain(mut bp, spec, bpos, Payload { page: pg(2), off: 0, total: bn * cap + 10, local: 10, first: .Some(pg(3)) })? {
+                .Some(c) => c,
+                .None => fail Error.Corrupt,
+            }
+            free_chain(mut bp, move bchain)?
+            assert freelist_pages(mut bp)?.len() == bn
+        }
+
+        // Valid single-page chain (count = 1) and overflowing byte count (u64.MAX).
+        let simg = tt_image(512, 32, [PAGE_LEAF_TABLE], 2)?
+        let sp = tt_open(dir, "single", simg.view_of(), 4)?
+        defer Pager.close(move sp)
+        begin(mut sp, .Explicit)?
+        let spos = Place { page: pg(2), slot: CellId { raw: 0 }, side: .At, height: 0, revision: sp.mutation }
+        let schain = match take_chain(mut sp, spec, spos, Payload { page: pg(2), off: 0, total: 10 + 1, local: 10, first: .Some(pg(3)) })? {
+            .Some(c) => c,
+            .None => fail Error.Corrupt,
+        }
+        free_chain(mut sp, move schain)?
+        assert header(sp).freelist_pages == 1
+        let hbefore = sp.mutation
+        let hpos = Place { page: pg(2), slot: CellId { raw: 0 }, side: .At, height: 0, revision: sp.mutation }
+        let hchain = match take_chain(mut sp, spec, hpos, Payload { page: pg(2), off: 0, total: std.u64.MAX, local: 0, first: .Some(pg(4)) })? {
+            .Some(c) => c,
+            .None => fail Error.Corrupt,
+        }
+        let hres = try free_chain(mut sp, move hchain)
+        assert match hres { .Err(.Corrupt) => true, _ => false }
+        assert phase_name(sp) == "Poisoned" && sp.mutation == hbefore && header(sp).freelist_pages == 1
+    }
+}

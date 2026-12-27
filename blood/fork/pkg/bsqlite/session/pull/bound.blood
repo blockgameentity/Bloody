@@ -1,0 +1,271 @@
+namespace bsqlite
+
+/// Original operand-bearing node kind restored after per-execution folding.
+@derive(Copy)
+priv enum FoldKind {
+    Neg(ExprId),
+    Bin(ExprBin),
+    Like(LikeArg),
+}
+
+/// One expression node whose operand-bearing `.Neg`, `.Bin`, or `.Like` form is
+/// folded per execution after `resolve_operands_unfolded` and restored before
+/// returning.
+@derive(Copy)
+priv struct FoldSite {
+    priv node: u32,
+    priv orig: FoldKind,
+}
+
+/// Whether a [[BoundSelect]] reuses one `choose_index` decision across runs or
+/// re-selects an index after substituting live operands and `LIMIT`/`OFFSET`.
+priv enum BoundIndex {
+    Fixed(Option<IndexPlan>),
+    Dynamic,
+}
+
+/// Whether a [[BoundSelect]] was streamable after `bind_query` and should keep
+/// returning rows lazily through a pull cursor.
+@derive(Copy, Eq)
+priv enum BoundPull {
+    Stream,
+    Eager,
+}
+
+/// A single-base-table `SELECT` bound once at prepare time when `SelectPlan`
+/// cannot serve it (such as `ORDER BY`, `LIMIT ?`, `DISTINCT`, or aggregates).
+/// Operand sites stay `.Extension` at rest and are restored via `defer` on
+/// every execution, including errors.
+priv struct BoundSelect {
+    priv query: Query,
+    priv table_idx: u64,
+    priv table_root: u32,
+    priv index: BoundIndex,
+    priv fold_sites: Vec<FoldSite>,
+    priv base_lits_len: u64,
+    priv base_limit: Option<u64>,
+    priv base_offset: u64,
+    priv base_bad_limit: Option<u64>,
+    priv base_bad_limit_zero: bool,
+    priv base_skip_proj: u64,
+    priv pull: BoundPull,
+}
+
+/// Restore substituted `.Extension` operand nodes and truncate execution-only
+/// literal bytes appended by `resolve_operands_unfolded`.
+priv fn restore_query_operands(mut q: Query, base_lits_len: u64) {
+    let nops = q.operands.len()
+    for i in 0..nops {
+        q.exprs[q.operands[i].node.raw].kind = .Extension(i.to_u32())
+    }
+    if q.lits.len() != base_lits_len {
+        q.lits.truncate(base_lits_len)
+    }
+}
+
+priv fn restore_bound_select(mut bp: BoundSelect) {
+    for fs in bp.fold_sites {
+        bp.query.exprs[fs.node].kind = match fs.orig {
+            .Neg(inner) => .Neg(inner),
+            .Bin(bn) => .Bin(bn),
+            .Like(la) => .Like(la),
+        }
+    }
+    restore_query_operands(mut bp.query, bp.base_lits_len)
+    bp.query.stream = false
+    bp.query.skip_proj = bp.base_skip_proj
+    if bp.query.bounds.len() > 0 {
+        bp.query.limit = bp.base_limit
+        bp.query.offset = bp.base_offset
+        bp.query.bad_limit = bp.base_bad_limit
+        bp.query.bad_limit_zero = bp.base_bad_limit_zero
+    }
+}
+
+/// Whether `q` is a plain single-base-table read eligible for [[BoundSelect]].
+/// Views, CTEs, subqueries, compounds, windows, TVFs, `VALUES`, `INDEXED BY`,
+/// and `sqlite_schema` stay on the per-execution binder.
+priv fn may_bound_select(q: Query, schema: Schema) -> bool {
+    if q.sources.len() != 1 || q.arms.len() > 0 || q.ctes.len() > 0 { return false }
+    if q.subqueries.len() > 0 || has_win_syntax(q) || q.value_rows.len() > 0 { return false }
+    if q.sets.len() > 0 || q.outer is .Some || q.defer_key_err { return false }
+    let src = q.sources[0]
+    if src.sql.len() > 0 || !(src.tvf_kind is .None) || src.on is .Some || src.hint is .Force {
+        return false
+    }
+    if name_eq(src.name, "sqlite_schema") || name_eq(src.name, "sqlite_master") { return false }
+    schema.table_index(src.name) is .Some
+}
+
+priv fn schema_has_table_index(schema: Schema, table: Table) -> bool {
+    for ix in schema.indexes {
+        if usable_table_index(ix, table) { return true }
+    }
+    false
+}
+
+/// Whether `q` has a parameter operand in any expression that can affect
+/// `choose_index` (the filter, or projections of an `ORDER BY ... LIMIT` read).
+/// Reuses `mark_has_operand` with one memo table so shared aliases stay linear.
+priv fn bound_index_has_operand(q: Query) -> bool {
+    if q.operands.len() == 0 { return false }
+    let check_proj = q.order.len() > 0 && q.limit is .Some
+    if q.filter is .None && !check_proj { return false }
+    let state: Vec<u8> = Vec.filled(q.exprs.len(), 0u8)
+    if q.filter is .Some(fe) && mark_has_operand(q, fe, 0, mut state) { return true }
+    if check_proj {
+        for col in q.cols {
+            if mark_has_operand(q, col.expr, 0, mut state) { return true }
+        }
+    }
+    false
+}
+
+priv fn collect_fold_sites(q: Query) -> Vec<FoldSite> {
+    if q.operands.len() == 0 { return [] }
+    let out: Vec<FoldSite> = []
+    let neg_fold: Vec<bool> = []
+    for i in 0..q.exprs.len() {
+        let kind = q.exprs[i].kind
+        if kind is .Neg(inner) {
+            let j = inner.raw.to_u64()
+            if j < i && neg_fold_eligible(q.exprs[j]) &&
+                (q.exprs[j].kind is .Extension || (neg_fold.len() > 0 && neg_fold[j])) {
+                if neg_fold.len() == 0 { neg_fold = Vec.filled(q.exprs.len(), false) }
+                neg_fold[i] = true
+                out.push(FoldSite { node: i.to_u32(), orig: .Neg(inner) })
+            }
+        } else if kind is .Bin(bn) {
+            let l = bn.lhs.raw.to_u64()
+            let r = bn.rhs.raw.to_u64()
+            let has_l = q.exprs[l].kind is .Extension || (neg_fold.len() > 0 && neg_fold[l])
+            let has_r = q.exprs[r].kind is .Extension || (neg_fold.len() > 0 && neg_fold[r])
+            if has_l || has_r {
+                out.push(FoldSite { node: i.to_u32(), orig: .Bin(bn) })
+            }
+        } else if kind is .Like(la) && q.exprs[la.pattern.raw].kind is .Extension {
+            // `fold_like` matches only `.LitText`, so `.Neg` chains cannot fold into it.
+            out.push(FoldSite { node: i.to_u32(), orig: .Like(la) })
+        }
+    }
+    out
+}
+
+/// Finalize an already-bound `may_bound_select` `Query` (with `.Extension`
+/// operands intact) into a reusable [[BoundSelect]], or `.None` when the table
+/// root is unusable or runtime binding is still required (subqueries, windows,
+/// clock defaults, or risky parameterized `BETWEEN`).
+priv fn finish_bound_select(
+    p: Pager, schema: Schema, move q: Query, pull: BoundPull,
+) -> Option<BoundSelect> fails { Error } {
+    let .Some(table_idx) = schema.table_index(q.sources[0].name) else { return .None }
+    let table = schema.tables[table_idx]
+    if table.cols.len() == 0 || table.root < 2 || table.root.to_u64() > page_count(p) {
+        return .None
+    }
+    let t = table_ref_of(table)
+    if q.has_per_row_sub || q.has_empty_in_sub || has_win(q) ||
+        has_clock_defaults(q, t) || has_risky_param_between(t, q) {
+        return .None
+    }
+    q.stepped = true
+    q.stream = false
+    q.need_cmp = q.need
+    apply_slot_demand(mut q, t)
+    let has_idx = t.without_rowid || schema_has_table_index(schema, table)
+    let index: BoundIndex = if !has_idx || q.sources[0].hint is .Table {
+        .Fixed(.None)
+    } else if (q.bounds.len() > 0 && q.order.len() > 0) || bound_index_has_operand(q) {
+        .Dynamic
+    } else {
+        .Fixed(choose_index(schema, q, t)?)
+    }
+    let fold_sites = collect_fold_sites(q)
+    // Keep `sources[0].name` for `choose_index`, `dispatch_bound`, and `run_plan`.
+    let table_name = std.mem.replace(mut q.sources[0].name, "")
+    strip_plan_query(mut q)
+    q.sources[0].name = move table_name
+    let base_lits_len = q.lits.len()
+    let base_limit = q.limit
+    let base_offset = q.offset
+    let base_bad_limit = q.bad_limit
+    let base_bad_limit_zero = q.bad_limit_zero
+    let base_skip_proj = q.skip_proj
+    .Some(BoundSelect {
+        query: move q, table_idx, table_root: table.root, index: move index, fold_sites,
+        base_lits_len, base_limit, base_offset, base_bad_limit, base_bad_limit_zero,
+        base_skip_proj, pull,
+    })
+}
+
+priv fn apply_fold_sites(mut bp: BoundSelect, t: TableRef) {
+    for fs in bp.fold_sites {
+        match fs.orig {
+            .Neg(inner) => {
+                if fold_neg_int(bp.query.exprs[inner.raw]) is .Some(neg) {
+                    bp.query.exprs[fs.node].kind = .Lit(.Int(neg))
+                }
+            }
+            .Bin(bn) => {
+                if fold_comparison(bp.query, t, bn) is .Some(k) {
+                    bp.query.exprs[fs.node].kind = k
+                }
+            }
+            .Like(la) => {
+                if fold_like(bp.query, la) is .Some(next) {
+                    bp.query.exprs[fs.node].kind = .Like(next)
+                }
+            }
+        }
+    }
+}
+
+/// Execute one prepared [[BoundSelect]] against `values` without re-binding or
+/// cloning `bp.query` on eager reads. Streamable reads clone the bound query
+/// into a lazy pull cursor so large scans stay below `MAX_RETAINED`.
+priv fn start_bound_select(
+    mut s: Session, mut bp: BoundSelect, values: [OwnedVal], mut reading: Vec<PendingRead>,
+) needs { std.sys.Fs } fails { Error } {
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    if s.reading.len() != 0 { fail Error.Corrupt }
+    let schema = cat.schema
+    if !point_root_current(s.pager, schema, bp.table_root, bp.table_idx) { fail Error.Corrupt }
+    let t = table_ref_of(schema.tables[bp.table_idx])
+    defer { restore_bound_select(mut bp) }
+    if bp.query.operands.len() > 0 || bp.query.bounds.len() > 0 {
+        resolve_operands_unfolded(mut bp.query, values)?
+    }
+    stamp_sql_clock(mut s.pager)
+    if bp.query.bad_limit is .Some(at) { fail Error.Sql { at } }
+    if bp.query.limit == .Some(0) {
+        if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
+        finish_read_rules(mut s, Outcome { rows: 0, plan: .LimitZero, peak_rows: 0 })
+        ss_page_access(mut s)
+        return
+    }
+    bp.query.sql = live_sql(s.pager)
+    apply_fold_sites(mut bp, t)
+    bp.query.stream = bp.pull is .Stream
+    let index: Option<IndexPlan> = match bp.index {
+        .Fixed(ix) => ix,
+        .Dynamic => choose_index(schema, bp.query, t)?,
+    }
+    let env = Scope {
+        tables: [], retained: 0, statements: 1, params: values,
+        pass: .Execute([]), hash_key: s.hash_key,
+    }
+    let rel = relation()
+    let sink = Output.memory()
+    let mode = Run { destination: .Typed, pull: true, trusted_indexes: s.trusted }
+    let result = dispatch_bound(
+        mut s.pager, mut bp.query, t, schema, mut env, [], index, mode, .Ready, mut rel, mut sink,
+    )?
+    if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
+    if rel.pull is .Some {
+        reading.push(read_cursor(s.pager, schema, bp.query.clone(), move rel)?)
+    } else if rel.ordered.pos < rel.ordered.end || rel.rows.len() > 0 {
+        reading.push(read_cursor(s.pager, schema, empty_query(), move rel)?)
+    }
+    finish_read_rules(mut s, result)
+    if !(result.plan is .NoTable) { ss_page_access(mut s) }
+}

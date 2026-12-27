@@ -1,0 +1,338 @@
+/// Line-ending detection, region splitting, and LCS line alignment helpers for `edit_match.blood`.
+namespace diff
+
+/// Which line ending a region uses.
+@derive(Copy)
+pub enum Ending {
+    Lf
+    Crlf
+}
+
+/// A region split at `\r?\n`: line `i`'s text is `starts[i]..text_ends[i]`, and `endings[i]` is
+/// its own `\r\n` or `\n` (empty for a last line the region did not end with).
+pub struct SplitRegion {
+    pub starts: Vec<u64>
+    pub text_ends: Vec<u64>
+    pub endings: Vec<MatchSpan>
+}
+
+pub fn push_ending(mut out: std.bytes.Bytes, e: Ending) {
+    match e {
+        Ending.Lf => out.push_byte('\n'),
+        Ending.Crlf => {
+            out.push_byte('\r')
+            out.push_byte('\n')
+        },
+    }
+}
+
+/// Whether `d` holds a `\r\n`: the scan jumps carriage return to carriage return.
+pub fn contains_crlf(d: [u8]) -> bool {
+    let at: u64 = 0
+    while at < d.len {
+        let cr = std.bytes.find_byte(d, at, d.len, 0x0du8)
+        if cr + 1 >= d.len { return false }
+        if d[cr + 1] == 0x0au8 { return true }
+        at = cr + 1
+    }
+    false
+}
+
+/// `lineEnding`: the dominant ending of `d`, or `fallback` when there is none or they tie.
+@overflow(wrap)
+pub fn ending_of(d: [u8], fallback: Ending) -> Ending {
+    let crlf: u64 = 0
+    let lf: u64 = 0
+    let at: u64 = 0
+    if d.len >= 64 {
+        let nlv = std.simd.u8x32.splat(0x0au8)
+        let crv = std.simd.u8x32.splat(0x0du8)
+        let prev_cr: u64 = 0
+        let lim = d.len - 64
+        while at <= lim {
+            let v0 = std.simd.u8x32.load(d, at)
+            let v1 = std.simd.u8x32.load(d, at + 32)
+            let nl_m = (v0 == nlv).bitmask().to_u64() | ((v1 == nlv).bitmask().to_u64() << 32)
+            let cr_m = (v0 == crv).bitmask().to_u64() | ((v1 == crv).bitmask().to_u64() << 32)
+            if nl_m != 0 {
+                lf += nl_m.popcount()
+                crlf += (nl_m & ((cr_m << 1) | prev_cr)).popcount()
+            }
+            prev_cr = cr_m >> 63
+            at += 64
+        }
+    }
+    while at < d.len {
+        let nl = std.bytes.find_byte(d, at, d.len, 0x0au8)
+        if nl >= d.len { break }
+        lf += 1
+        if nl > 0 && d[nl - 1] == 0x0du8 { crlf += 1 }
+        at = nl + 1
+    }
+    if crlf == 0 { return if lf > 0 { Ending.Lf } else { fallback } }
+    let bare = lf - crlf
+    if crlf == bare { return fallback }
+    if crlf > bare { Ending.Crlf } else { Ending.Lf }
+}
+
+/// `hasBareLf`: an `\n` that is not part of a `\r\n`.
+pub fn has_bare_lf(d: [u8]) -> bool {
+    let at: u64 = 0
+    while at < d.len {
+        let nl = std.bytes.find_byte(d, at, d.len, 0x0au8)
+        if nl >= d.len { return false }
+        if nl == 0 || d[nl - 1] != 0x0du8 { return true }
+        at = nl + 1
+    }
+    false
+}
+
+/// `newString.split("\n")`: the replacement's lines, each keeping everything up to its own `\n`,
+/// so a bare `\r` immediately before the newline stays content — the one place `edit.ts` splits
+/// differently from the region it replaces.
+pub fn split_replacement(d: [u8]) -> SplitRegion {
+    let starts: Vec<u64> = []
+    let text_ends: Vec<u64> = []
+    let endings: Vec<MatchSpan> = []
+    let at: u64 = 0
+    while at <= d.len {
+        let nl = std.bytes.find_byte(d, at, d.len, '\n')
+        starts.push(at)
+        if nl >= d.len {
+            text_ends.push(d.len)
+            at = d.len + 1
+        } else {
+            text_ends.push(nl)
+            endings.push(MatchSpan { start: nl, end: nl + 1 })
+            at = nl + 1
+        }
+    }
+    SplitRegion { starts: starts, text_ends: text_ends, endings: endings }
+}
+
+pub fn split_region(d: [u8]) -> SplitRegion {
+    let starts: Vec<u64> = []
+    let text_ends: Vec<u64> = []
+    let endings: Vec<MatchSpan> = []
+    let at: u64 = 0
+    while at <= d.len {
+        let nl = std.bytes.find_byte(d, at, d.len, '\n')
+        if nl >= d.len {
+            starts.push(at)
+            text_ends.push(d.len)
+            at = d.len + 1
+        } else {
+            if nl > at && d[nl - 1] == 0x0du8 {
+                starts.push(at)
+                text_ends.push(nl - 1)
+                endings.push(MatchSpan { start: nl - 1, end: nl + 1 })
+            } else {
+                starts.push(at)
+                text_ends.push(nl)
+                endings.push(MatchSpan { start: nl, end: nl + 1 })
+            }
+            at = nl + 1
+        }
+    }
+    SplitRegion { starts: starts, text_ends: text_ends, endings: endings }
+}
+
+/// `alignLines`: for each line of the replacement, the region line it keeps or takes the place of,
+/// by the same longest-common-subsequence walk and the same `>=` tie (the old side advances first).
+/// Lines are interned into 32-bit IDs via `key_hash` buckets confirmed once per line with
+/// `key_same`, so both walks compare single integers and the table is four bytes a cell.
+pub fn align_lines(reg: [u8], before: SplitRegion, after: [u8], after_ranges: SplitRegion) -> Vec<i64> {
+    let bl = before.starts.len()
+    let al = after_ranges.starts.len()
+    let out: Vec<i64> = Vec.filled<i64>(al, -1i64)
+    if bl == 0 || al == 0 { return out }
+    if bl + 1 > ALIGN_MAX_CELLS / (al + 1) { return out }
+    let width = al + 1
+    let table: Vec<u32> = Vec.filled<u32>((bl + 1) * width, 0u32)
+    let b_ids: Vec<u32> = Vec.with_capacity<u32>(bl)
+    let a_ids: Vec<u32> = Vec.with_capacity<u32>(al)
+    // Index the shorter side (`< 2,000` lines under `ALIGN_MAX_CELLS`) so the bucket table stays small.
+    if bl <= al {
+        assign_align_ids(reg, before, after, after_ranges, mut b_ids, mut a_ids)
+    } else {
+        assign_align_ids(after, after_ranges, reg, before, mut a_ids, mut b_ids)
+    }
+    {
+        let tbl = table.slice_mut(0, (bl + 1) * width)
+        fill_align_table(mut tbl, b_ids.view_of(), a_ids.view_of(), bl, al)
+    }
+    // A "gap" is the run of old and new lines between two kept lines: `gi`/`gj` mark where it
+    // started, so flushing needs no accumulator and a file with many gaps stays exact (an
+    // accumulator that is not cleared between gaps pairs later gaps with earlier ones).
+    let pi: u64 = 0
+    let pj: u64 = 0
+    let gi: u64 = 0
+    let gj: u64 = 0
+    while pi < bl && pj < al {
+        if b_ids[pi] == a_ids[pj] {
+            flush_gap(mut out, gi, gj, pi, pj)
+            out[pj] = pi.to_i64()
+            pj += 1
+            pi += 1
+            gi = pi
+            gj = pj
+        } else if table[(pi + 1) * width + pj] >= table[pi * width + pj + 1] {
+            pi += 1
+        } else {
+            pj += 1
+        }
+    }
+    flush_gap(mut out, gi, gj, bl, al)
+    out
+}
+
+@overflow(wrap)
+priv fn fill_align_table(mut tbl: [u32], b_ids: [u32], a_ids: [u32], bl: u64, al: u64) {
+    let width = al + 1
+    if tbl.len < (bl + 1) * width || b_ids.len < bl || a_ids.len < al { return }
+    let i = bl
+    while i > 0 {
+        i -= 1
+        let bi = b_ids[i]
+        let ri = i * width
+        let ri1 = ri + width
+        let right: u32 = 0u32
+        let diag: u32 = 0u32
+        let j = al
+        while j > 0 {
+            j -= 1
+            let down = tbl[ri1 + j]
+            let v: u32 = if bi == a_ids[j] {
+                diag + 1u32
+            } else if down >= right {
+                down
+            } else {
+                right
+            }
+            tbl[ri + j] = v
+            right = v
+            diag = down
+        }
+    }
+}
+
+/// The 1-based ID in the bucket starting at `head` whose normalized, right-trimmed line matches
+/// `probe[p0..p1]`, or `0` when absent.
+priv fn find_align_id(indexed: [u8], indexed_ranges: SplitRegion, hashes: [u64], next: [u32],
+                 head: u32, h: u64, probe: [u8], p0: u64, p1: u64) -> u32 {
+    let cur = head
+    while cur != 0u32 {
+        let rep = (cur - 1u32).to_u64()
+        if hashes[rep] == h {
+            if key_same(indexed, indexed_ranges.starts[rep], indexed_ranges.text_ends[rep], probe, p0, p1) {
+                return cur
+            }
+        }
+        cur = next[rep]
+    }
+    0u32
+}
+
+/// Assigns 1-based exact line IDs to `indexed` (the shorter side, `< 2,000` lines under
+/// `ALIGN_MAX_CELLS`) and matching IDs (or `0` when absent) to `probed`, deduplicating in
+/// `key_hash` buckets confirmed with `key_same`.
+priv fn assign_align_ids(indexed: [u8], indexed_ranges: SplitRegion, probed: [u8],
+                    probed_ranges: SplitRegion, mut indexed_ids: Vec<u32>, mut probed_ids: Vec<u32>) {
+    let n = indexed_ranges.starts.len()
+    let m = probed_ranges.starts.len()
+    let cap = next_pow2(n * 2)
+    let mask = cap - 1
+    let heads: Vec<u32> = Vec.filled<u32>(cap, 0u32)
+    let next: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let hashes: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let s = indexed_ranges.starts[i]
+        let e = indexed_ranges.text_ends[i]
+        let h = key_hash(indexed, s, e)
+        hashes.push(h)
+        let bucket = (h.wrapping_mul(HASH_MIX) >> 32) & mask
+        let found = find_align_id(indexed, indexed_ranges, hashes.view_of(), next.view_of(), heads[bucket], h, indexed, s, e)
+        if found != 0u32 {
+            indexed_ids.push(found)
+        } else {
+            let id = (i + 1).to_u32()
+            next[i] = heads[bucket]
+            heads[bucket] = id
+            indexed_ids.push(id)
+        }
+    }
+    for j in 0..m {
+        let s = probed_ranges.starts[j]
+        let e = probed_ranges.text_ends[j]
+        let h = key_hash(probed, s, e)
+        let bucket = (h.wrapping_mul(HASH_MIX) >> 32) & mask
+        probed_ids.push(find_align_id(indexed, indexed_ranges, hashes.view_of(), next.view_of(), heads[bucket], h, probed, s, e))
+    }
+}
+
+/// Each line of a gap `[i0, i1)` x `[j0, j1)` takes the place of the region line at the same offset
+/// in the gap; a gap with more replacement lines than region lines leaves the rest with no
+/// counterpart.
+priv fn flush_gap(mut out: Vec<i64>, i0: u64, j0: u64, i1: u64, j1: u64) {
+    let i = i0
+    let j = j0
+    while j < j1 {
+        out[j] = if i < i1 { i.to_i64() } else { -1i64 }
+        i += 1
+        j += 1
+    }
+}
+
+/// `replacement.replaceAll("\n", ending)`.
+pub fn expand_endings(replacement: [u8], e: Ending) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(replacement.len + replacement.len / 8 + 8)
+    let at: u64 = 0
+    while at < replacement.len {
+        let nl = std.bytes.find_byte(replacement, at, replacement.len, '\n')
+        if nl >= replacement.len {
+            out.push_bytes(replacement[at..replacement.len])
+            break
+        }
+        if nl > at { out.push_bytes(replacement[at..nl]) }
+        push_ending(mut out, e)
+        at = nl + 1
+    }
+    out
+}
+
+/// `withRegionEndings`: a replacement line that keeps a region line reuses that line's ending, a
+/// line that changes in place reuses the ending of the line it replaces, and only lines past those
+/// take `fallback`.
+pub fn with_region_endings(reg: [u8], replacement: [u8], fallback: Ending) -> std.bytes.Bytes {
+    let repl_nl = std.bytes.find_byte(replacement, 0, replacement.len, '\n') < replacement.len
+    if !repl_nl { return copy_bytes(replacement) }
+    let reg_nl = std.bytes.find_byte(reg, 0, reg.len, '\n') < reg.len
+    if !reg_nl {
+        if fallback is Ending.Lf { return copy_bytes(replacement) }
+        return expand_endings(replacement, fallback)
+    }
+    if fallback is Ending.Lf && !contains_crlf(reg) { return copy_bytes(replacement) }
+    if fallback is Ending.Crlf && !has_bare_lf(reg) { return expand_endings(replacement, Ending.Crlf) }
+    let before = split_region(reg)
+    let after = split_replacement(replacement)
+    let align = align_lines(reg, before, replacement, after)
+    let fixed = std.bytes.Bytes.with_capacity(replacement.len + reg.len / 4 + 16)
+    for j in 0..after.starts.len() {
+        fixed.push_bytes(replacement[after.starts[j]..after.text_ends[j]])
+        if j + 1 < after.starts.len() {
+            let e = region_ending(before, align[j], fallback)
+            push_ending(mut fixed, e)
+        }
+    }
+    fixed
+}
+
+/// The ending the alignment names, or `fallback` when the line has no region counterpart (or sits
+/// past the last recorded one, exactly as JavaScript indexes past the array).
+priv fn region_ending(before: SplitRegion, idx: i64, fallback: Ending) -> Ending {
+    if idx < 0i64 { return fallback }
+    let k = idx.to_u64()
+    if k >= before.endings.len() { return fallback }
+    let e = before.endings[k]
+    if e.end - e.start == 2 { Ending.Crlf } else { Ending.Lf }
+}

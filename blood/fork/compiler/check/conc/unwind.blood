@@ -1,0 +1,458 @@
+namespace blood.check;
+
+// Outcome-cell node-pointer slot (`cell + 8`) and its low tag bit.
+priv const CELL_NODE_PTR: u64 = 8u64
+priv const CELL_NODE_TAG: u64 = 1u64
+priv const CELL_NODE_MASK: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+priv const CLEANUP_NODE_WORDS: u32 = 4u32
+
+/// `rt_trap(kind, 0)` with the runtime's `u8` trap-kind literal.
+priv fn c_trap(env: Env, mut s: State, tc: ConcTasks, kind: u64, at: blood.Site, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let u8_ty = ty(mut s, blood.TyNode.Int { signed: false, bits: 8 }, at)?
+    let k = c_lit(mut s, kind, u8_ty, o)?; let site0 = c_lit(mut s, 0, tc.u64_ty, o)?
+    c_intrinsic(env, mut s, "rt_trap", [k, site0], [], tc.unit_ty, o)?
+}
+/// Traps before the cell is touched when `rt_alloc` found no memory.
+priv fn c_alloc_guard(env: Env, mut s: State, tc: ConcTasks, cell_l: u32, at: blood.Site, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    let cell = v_local_use(mut s, cell_l, [], tc.u64_ty, o); let zero = c_lit(mut s, 0, tc.u64_ty, o)?
+    let cond = c_bin(env, mut s, std.meta.BinOp.Eq, cell, zero, tc.bool_ty, o)?
+    let .Some(f) = v_if_start(env, mut s, cond, tc.unit_ty, o)? else { return }
+    let trap = c_trap(env, mut s, tc, std.rt.TRAP_ARENA_OUT_OF_MEMORY.to_u64(), at, o)?
+    v_if_else(env, mut s, f, trap)?
+    let ok = v_unit(mut s, tc.unit_ty, o)?
+    let _ = v_if_end(env, mut s, f, ok, o)?
+}
+/// Traps before the box is touched when `rt_alloc` found no memory, and when the outcome aligns
+/// past `std.tasks.TASK_BOX_PAYLOAD`: the host's `malloc` aligns the box to that word and the
+/// payload sits there.
+priv fn c_box_guard(env: Env, mut s: State, tc: ConcTasks, cell_l: u32, res_ty: blood.TyId, at: blood.Site, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    let kinds: Vec<u64> = [std.rt.TRAP_ARENA_OUT_OF_MEMORY.to_u64(), std.rt.TRAP_REQUIRES_VIOLATION.to_u64()]
+    for i: u64 in 0..kinds.len() {
+        let cond = if i == 0 {
+            let cell = v_local_use(mut s, cell_l, [], tc.u64_ty, o); let zero = c_lit(mut s, 0, tc.u64_ty, o)?
+            c_bin(env, mut s, std.meta.BinOp.Eq, cell, zero, tc.bool_ty, o)?
+        } else {
+            let al = c_intrinsic(env, mut s, "align_of", [], [res_ty], tc.u64_ty, o)?
+            let head = c_lit(mut s, std.tasks.TASK_BOX_PAYLOAD, tc.u64_ty, o)?
+            c_bin(env, mut s, std.meta.BinOp.Gt, al, head, tc.bool_ty, o)?
+        }
+        let .Some(f) = v_if_start(env, mut s, cond, tc.unit_ty, o)? else { return }
+        if i == 1 {
+            let cf = v_local_use(mut s, cell_l, [], tc.u64_ty, o)
+            let _ = c_intrinsic(env, mut s, "rt_free", [cf], [], tc.unit_ty, o)?
+        }
+        let trap = c_trap(env, mut s, tc, kinds[i], at, o)?
+        v_if_else(env, mut s, f, trap)?
+        let ok = v_unit(mut s, tc.unit_ty, o)?
+        let _ = v_if_end(env, mut s, f, ok, o)?
+    }
+}
+// `std.tasks.TaskInner.cell`'s outcome box, as `std/tasks.blood` reads it: a state word, the
+// payload at `TASK_BOX_PAYLOAD`, the job's mark `TASK_BOX_DONE` and a cancel's `TASK_BOX_CANCELLED`.
+// Those three are `std.tasks`'s constants (`std.tasks.TASK_BOX_*`), so a join reading the box and
+// this build writing it can never disagree about where the payload sits or which mark means what.
+/// `std.sync.Ordering` variants by index, as an atomic intrinsic's constant ordering operand.
+priv const C_ORD_RELAXED: u64 = 0
+priv const C_ORD_ACQUIRE: u64 = 1
+priv const C_ORD_RELEASE: u64 = 2
+priv const C_ORD_ACQ_REL: u64 = 3
+priv fn c_ty_trivial_atom(types: blood.Types, id: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
+    pat_node(types, id, at)? is blood.TyNode.Int { .. } | blood.TyNode.Float { .. } | blood.TyNode.Bool | blood.TyNode.Unit | blood.TyNode.Never
+}
+/// Conservative drop-freeness check: returns `true` only for scalars, `()`, `!`, and non-generic
+/// structs whose fields are all scalar/unit/never (such as `std.tasks.NoError` or handle wrappers)
+/// so `fork` omits a drop thunk for trivial results while never skipping cleanup on heap-owning or
+/// generic outcomes.
+priv fn c_ty_trivial(env: Env, types: blood.Types, id: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
+    if c_ty_trivial_atom(types, id, at)? { return true }
+    let blood.TyNode.Named { slot, args } = pat_node(types, id, at)? else { return false }
+    if args.len() != 0 { return false }
+    let sig = nominal_sig_view(env, slot, at)?
+    let blood.SigNode.Struct { fields, .. } = sig.node else { return false }
+    for f in fields { if !c_ty_trivial_atom(sig.types, f.ty, at)? { break false } } else { true }
+}
+
+/// Address `base_l + off` (used for TLS slots and concurrent task outcome boxes).
+priv fn c_word_addr(env: Env, mut s: State, tc: ConcTasks, base_l: u32, off: u64, o: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    let base = v_local_use(mut s, base_l, [], tc.u64_ty, o)
+    let off_n = c_lit(mut s, off, tc.u64_ty, o)?
+    c_bin(env, mut s, std.meta.BinOp.Add, base, off_n, tc.u64_ty, o)?
+}
+
+priv fn c_tls_load(env: Env, mut s: State, tc: ConcTasks, tls_l: u32, off: u64, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = c_word_addr(env, mut s, tc, tls_l, off, o)?
+    let ord = c_lit(mut s, C_ORD_RELAXED, tc.u64_ty, o)?
+    c_intrinsic(env, mut s, "atomic_load_at", [at, ord], [tc.u64_ty], tc.u64_ty, o)?
+}
+
+priv fn c_tls_store(env: Env, mut s: State, tc: ConcTasks, tls_l: u32, off: u64, val: u32, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = c_word_addr(env, mut s, tc, tls_l, off, o)?
+    let ord = c_lit(mut s, C_ORD_RELAXED, tc.u64_ty, o)?
+    c_intrinsic(env, mut s, "atomic_store_at", [at, val, ord], [tc.u64_ty], tc.unit_ty, o)?
+}
+
+/// How an outcome box drops a cancelled/last payload: dead local (optionally with a TLS drop thunk) or `cell_drop_at`.
+@derive(Copy)
+priv enum BoxDrop { None, Discard, DiscardThunk, DropAt }
+priv fn c_drop_mode(discardable: bool, needs_drop: bool) -> BoxDrop {
+    if discardable {
+        if needs_drop { BoxDrop.DiscardThunk } else { BoxDrop.Discard }
+    } else if needs_drop { BoxDrop.DropAt } else { BoxDrop.None }
+}
+/// Drops the `Result<T, E>` stored at `cell_l + 16`. Discardable outcomes load into a dead local;
+/// linear or `?Discard` outcomes emit `cell_drop_at` so generic `?Discard` specializations (e.g.
+/// `T = str`), discardable `Err` payloads, and runtime-owned fields inside linear results are
+/// reclaimed once concrete types are known without triggering `LinearNotConsumed` on normal paths.
+priv fn c_drop_box_payload(env: Env, mut s: State, tc: ConcTasks, cell_l: u32, res_ty: blood.TyId, drop_mode: BoxDrop, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    match drop_mode {
+        BoxDrop.None => ()
+        BoxDrop.Discard | BoxDrop.DiscardThunk => {
+            let load_at = c_box_at(env, mut s, tc, cell_l, o)?
+            let dead_l = new_local(mut s, res_ty, blood.Binder.Move)
+            let load = c_intrinsic(env, mut s, "cell_load_at", [load_at], [res_ty], res_ty, o)?
+            c_set(env, mut s, dead_l, load)?
+        }
+        BoxDrop.DropAt => {
+            let load_at = c_box_at(env, mut s, tc, cell_l, o)?
+            let _ = c_intrinsic(env, mut s, "cell_drop_at", [load_at], [res_ty], tc.unit_ty, o)?
+        }
+    }
+}
+
+/// Emits a 1-capture `|| -> ()` thunk that loads and drops `Result<T, E>` from `cell_l + 16`
+/// (reusing the task-packet `fastcc i8 (ptr)` ABI of `JobSys.run`) and returns its code address.
+priv fn c_box_drop_code(env: Env, mut s: State, tc: ConcTasks, cell_l: u32, res_ty: blood.TyId, drop_mode: BoxDrop, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let drop_id = c_open_task(mut s, tc, o)?
+    s.bodies[drop_id.to_u64()].snapshot_bits = true
+    c_drop_box_payload(env, mut s, tc, cell_l, res_ty, drop_mode, o)?
+    let drop_unit = v_unit(mut s, tc.unit_ty, o)?
+    let drop_fn = v_end_body(env, mut s, drop_id, drop_unit, tc.unit_ty, o)?
+    let parts_ty = ty(mut s, blood.TyNode.Tuple { items: [tc.u64_ty, tc.u64_ty, tc.u64_ty] }, site(o))?
+    let parts = c_intrinsic(env, mut s, "rt_job_parts", [drop_fn], [], parts_ty, o)?
+    agg_project(mut s, parts, VStep.Field { index: 0, ty: tc.u64_ty }, tc.u64_ty, o)
+}
+
+priv fn c_off_addr(env: Env, mut s: State, tc: ConcTasks, base_l: u32, off: u64, o: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    if off == 0u64 { v_local_use(mut s, base_l, [], tc.u64_ty, o) } else { c_word_addr(env, mut s, tc, base_l, off, o)? }
+}
+
+priv fn c_store_off_u64(env: Env, mut s: State, tc: ConcTasks, base_l: u32, off: u64, val: u32, ord_v: u64, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    let at = c_off_addr(env, mut s, tc, base_l, off, o)?
+    let ord = c_lit(mut s, ord_v, tc.u64_ty, o)?
+    let _ = c_intrinsic(env, mut s, "atomic_store_at", [at, val, ord], [tc.u64_ty], tc.unit_ty, o)?
+}
+
+priv fn c_load_off_u64(env: Env, mut s: State, tc: ConcTasks, base_l: u32, off: u64, ord_v: u64, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = c_off_addr(env, mut s, tc, base_l, off, o)?
+    let ord = c_lit(mut s, ord_v, tc.u64_ty, o)?
+    c_intrinsic(env, mut s, "atomic_load_at", [at, ord], [tc.u64_ty], tc.u64_ty, o)?
+}
+
+/// Links `cell_l` onto the thread's `TLS_UNWIND_BOX_HEAD` list (tagged with bit 0 in `cell + 8`
+/// and `TLS_EXPORT_DEPTH` at `BNODE_DEPTH`) and publishes `(cell_l, drop_code)` into
+/// `TLS_PENDING_BOX` / `TLS_PENDING_DROP` when `TLS_EXPORT_DEPTH != 0`. Gives every pending box
+/// an unwind-visible owner from allocation through `scope_box_register` handoff, `Task.join`, or
+/// `Task.cancel`, including `Tasks.Deterministic` and custom `Tasks` layers.
+priv fn c_publish_pending_box(env: Env, mut s: State, tc: ConcTasks, cell_l: u32, parent_l: u32, res_ty: blood.TyId, drop_mode: BoxDrop, o: std.meta.Expr) -> (u32, u32, u32) fails { blood.Rejected, blood.Unsupported } {
+    let prev_box_l = new_local(mut s, tc.u64_ty, blood.Binder.Mut)
+    let prev_drop_l = new_local(mut s, tc.u64_ty, blood.Binder.Mut)
+    let zb = c_lit(mut s, 0u64, tc.u64_ty, o)?; c_set(env, mut s, prev_box_l, zb)?
+    let zd = c_lit(mut s, 0u64, tc.u64_ty, o)?; c_set(env, mut s, prev_drop_l, zd)?
+    let (tls_l, dep_l, in_exp) = c_tls_in_export(env, mut s, tc, o)?
+    let tracked_l = new_view_local(mut s, tc.bool_ty)
+    c_set(env, mut s, tracked_l, in_exp)?
+    let tr_v = v_local_use(mut s, tracked_l, [], tc.bool_ty, o)
+    if v_if_start(env, mut s, tr_v, tc.unit_ty, o)? is .Some(pf) {
+        let nsz = c_lit(mut s, std.rt.BNODE_BYTES, tc.u64_ty, o)?
+        let nraw = c_intrinsic(env, mut s, "rt_alloc", [nsz], [], tc.u64_ty, o)?
+        let node_l = new_view_local(mut s, tc.u64_ty)
+        c_set(env, mut s, node_l, nraw)?
+        let nv_chk = v_local_use(mut s, node_l, [], tc.u64_ty, o)
+        let nz = c_lit(mut s, 0u64, tc.u64_ty, o)?
+        let noom = c_bin(env, mut s, std.meta.BinOp.Eq, nv_chk, nz, tc.bool_ty, o)?
+        if v_if_start(env, mut s, noom, tc.unit_ty, o)? is .Some(of) {
+            let cf = v_local_use(mut s, cell_l, [], tc.u64_ty, o)
+            let _ = c_intrinsic(env, mut s, "rt_free", [cf], [], tc.unit_ty, o)?
+            let tr = c_trap(env, mut s, tc, std.rt.TRAP_ARENA_OUT_OF_MEMORY.to_u64(), site(o), o)?
+            v_if_else(env, mut s, of, tr)?
+            let ou = v_unit(mut s, tc.unit_ty, o)?
+            let _ = v_if_end(env, mut s, of, ou, o)?
+        }
+        let drop_l = new_view_local(mut s, tc.u64_ty)
+        let drop_v = if drop_mode is BoxDrop.DiscardThunk || drop_mode is BoxDrop.DropAt { c_box_drop_code(env, mut s, tc, cell_l, res_ty, drop_mode, o)? } else { c_lit(mut s, 0u64, tc.u64_ty, o)? }
+        c_set(env, mut s, drop_l, drop_v)?
+        let old_h_l = new_view_local(mut s, tc.u64_ty)
+        let old_h_r = c_tls_load(env, mut s, tc, tls_l, std.rt.TLS_UNWIND_BOX_HEAD, o)?
+        c_set(env, mut s, old_h_l, old_h_r)?
+        let z0 = c_lit(mut s, 0u64, tc.u64_ty, o)?
+        c_store_off_u64(env, mut s, tc, node_l, std.rt.BNODE_PREV, z0, C_ORD_RELAXED, o)?
+        let oh0 = v_local_use(mut s, old_h_l, [], tc.u64_ty, o)
+        c_store_off_u64(env, mut s, tc, node_l, std.rt.BNODE_NEXT, oh0, C_ORD_RELAXED, o)?
+        let cv0 = v_local_use(mut s, cell_l, [], tc.u64_ty, o)
+        c_store_off_u64(env, mut s, tc, node_l, std.rt.BNODE_CELL, cv0, C_ORD_RELAXED, o)?
+        let dv0 = v_local_use(mut s, drop_l, [], tc.u64_ty, o)
+        c_store_off_u64(env, mut s, tc, node_l, std.rt.BNODE_DROP, dv0, C_ORD_RELAXED, o)?
+        let dp0 = v_local_use(mut s, dep_l, [], tc.u64_ty, o)
+        c_store_off_u64(env, mut s, tc, node_l, std.rt.BNODE_DEPTH, dp0, C_ORD_RELAXED, o)?
+        let ca0 = v_local_use(mut s, parent_l, [VStep.Field { index: 0, ty: tc.u64_ty }], tc.u64_ty, o)
+        c_store_off_u64(env, mut s, tc, node_l, std.rt.BNODE_CANCEL, ca0, C_ORD_RELAXED, o)?
+        let oh_chk = v_local_use(mut s, old_h_l, [], tc.u64_ty, o)
+        let ohz = c_lit(mut s, 0u64, tc.u64_ty, o)?
+        let has_oh = c_bin(env, mut s, std.meta.BinOp.Ne, oh_chk, ohz, tc.bool_ty, o)?
+        if v_if_start(env, mut s, has_oh, tc.unit_ty, o)? is .Some(hf) {
+            let nv_p = v_local_use(mut s, node_l, [], tc.u64_ty, o)
+            c_store_off_u64(env, mut s, tc, old_h_l, std.rt.BNODE_PREV, nv_p, C_ORD_RELAXED, o)?
+            let hu = v_unit(mut s, tc.unit_ty, o)?
+            v_if_else(env, mut s, hf, hu)?
+            let he = v_unit(mut s, tc.unit_ty, o)?
+            let _ = v_if_end(env, mut s, hf, he, o)?
+        }
+        let nv_h = v_local_use(mut s, node_l, [], tc.u64_ty, o)
+        let _ = c_tls_store(env, mut s, tc, tls_l, std.rt.TLS_UNWIND_BOX_HEAD, nv_h, o)?
+        let nv_t = v_local_use(mut s, node_l, [], tc.u64_ty, o)
+        let tag1 = c_lit(mut s, CELL_NODE_TAG, tc.u64_ty, o)?
+        let tagged = c_bin(env, mut s, std.meta.BinOp.BitOr, nv_t, tag1, tc.u64_ty, o)?
+        c_store_off_u64(env, mut s, tc, cell_l, CELL_NODE_PTR, tagged, C_ORD_RELEASE, o)?
+        let old_b = c_tls_load(env, mut s, tc, tls_l, std.rt.TLS_PENDING_BOX, o)?
+        let old_d = c_tls_load(env, mut s, tc, tls_l, std.rt.TLS_PENDING_DROP, o)?
+        c_set(env, mut s, prev_box_l, old_b)?
+        c_set(env, mut s, prev_drop_l, old_d)?
+        let cv = v_local_use(mut s, cell_l, [], tc.u64_ty, o)
+        let dv = v_local_use(mut s, drop_l, [], tc.u64_ty, o)
+        let _ = c_tls_store(env, mut s, tc, tls_l, std.rt.TLS_PENDING_BOX, cv, o)?
+        let _ = c_tls_store(env, mut s, tc, tls_l, std.rt.TLS_PENDING_DROP, dv, o)?
+        let tu = v_unit(mut s, tc.unit_ty, o)?
+        v_if_else(env, mut s, pf, tu)?
+        let eu = v_unit(mut s, tc.unit_ty, o)?
+        let _ = v_if_end(env, mut s, pf, eu, o)?
+    }
+    (tracked_l, prev_box_l, prev_drop_l)
+}
+
+priv fn c_restore_pending_box(env: Env, mut s: State, tc: ConcTasks, tracked_l: u32, prev_box_l: u32, prev_drop_l: u32, cell_l: u32, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    let tr_v = v_local_use(mut s, tracked_l, [], tc.bool_ty, o)
+    if v_if_start(env, mut s, tr_v, tc.unit_ty, o)? is .Some(rf) {
+        let tls_l = new_view_local(mut s, tc.u64_ty)
+        let tls_a = c_intrinsic(env, mut s, "rt_tls_addr", [], [], tc.u64_ty, o)?
+        c_set(env, mut s, tls_l, tls_a)?
+        let pb = v_local_use(mut s, prev_box_l, [], tc.u64_ty, o)
+        let pd = v_local_use(mut s, prev_drop_l, [], tc.u64_ty, o)
+        let _ = c_tls_store(env, mut s, tc, tls_l, std.rt.TLS_PENDING_BOX, pb, o)?
+        let _ = c_tls_store(env, mut s, tc, tls_l, std.rt.TLS_PENDING_DROP, pd, o)?
+        let raw_v = c_load_off_u64(env, mut s, tc, cell_l, CELL_NODE_PTR, C_ORD_ACQUIRE, o)?
+        let raw_l = new_view_local(mut s, tc.u64_ty)
+        c_set(env, mut s, raw_l, raw_v)?
+        let r0 = v_local_use(mut s, raw_l, [], tc.u64_ty, o)
+        let b1 = c_lit(mut s, CELL_NODE_TAG, tc.u64_ty, o)?
+        let tagged = c_bin(env, mut s, std.meta.BinOp.BitAnd, r0, b1, tc.u64_ty, o)?
+        let z0 = c_lit(mut s, 0u64, tc.u64_ty, o)?
+        let is_tls = c_bin(env, mut s, std.meta.BinOp.Ne, tagged, z0, tc.bool_ty, o)?
+        if v_if_start(env, mut s, is_tls, tc.unit_ty, o)? is .Some(hf) {
+            let r1 = v_local_use(mut s, raw_l, [], tc.u64_ty, o)
+            let nmask = c_lit(mut s, CELL_NODE_MASK, tc.u64_ty, o)?
+            let node_v = c_bin(env, mut s, std.meta.BinOp.BitAnd, r1, nmask, tc.u64_ty, o)?
+            let dp_off = c_lit(mut s, std.rt.BNODE_DEPTH, tc.u64_ty, o)?
+            let dp_at = c_bin(env, mut s, std.meta.BinOp.Add, node_v, dp_off, tc.u64_ty, o)?
+            let dp_at_l = new_view_local(mut s, tc.u64_ty)
+            c_set(env, mut s, dp_at_l, dp_at)?
+            let da0 = v_local_use(mut s, dp_at_l, [], tc.u64_ty, o)
+            let relx = c_lit(mut s, C_ORD_RELAXED, tc.u64_ty, o)?
+            let old_d = c_intrinsic(env, mut s, "atomic_load_at", [da0, relx], [tc.u64_ty], tc.u64_ty, o)?
+            let hbit = c_lit(mut s, std.rt.BNODE_DEPTH_HANDOFF_BIT, tc.u64_ty, o)?
+            let new_d = c_bin(env, mut s, std.meta.BinOp.BitOr, old_d, hbit, tc.u64_ty, o)?
+            let da1 = v_local_use(mut s, dp_at_l, [], tc.u64_ty, o)
+            let rel = c_lit(mut s, C_ORD_RELEASE, tc.u64_ty, o)?
+            let st = c_intrinsic(env, mut s, "atomic_store_at", [da1, new_d, rel], [tc.u64_ty], tc.unit_ty, o)?
+            v_if_else(env, mut s, hf, st)?
+            let hu = v_unit(mut s, tc.unit_ty, o)?
+            let _ = v_if_end(env, mut s, hf, hu, o)?
+        }
+        let tu = v_unit(mut s, tc.unit_ty, o)?
+        v_if_else(env, mut s, rf, tu)?
+        let eu = v_unit(mut s, tc.unit_ty, o)?
+        let _ = v_if_end(env, mut s, rf, eu, o)?
+    }
+}
+/// The job's end: its outcome into the box, then its mark; when a cancel marked the box first, the
+/// task is gone, so the job drops the payload (via a dead local when `discardable`, or
+/// `cell_drop_at` when non-trivial and linear/`?Discard` so `?Discard` specializations, `Err`
+/// payloads, and owned buffers inside linear values are reclaimed once concrete), clears any
+/// `ScopeBoxNode` cell pointer, and frees the box itself. When `TASK_BOX_TRAPPED_MARK` is set
+/// instead (sibling trap in an exported scope), the job leaves `cell` for `scope_meta_finish_at`
+/// to free after quiesce.
+priv fn c_box_put(env: Env, mut s: State, tc: ConcTasks, cell_l: u32, outcome_n: u32, res_ty: blood.TyId, drop_mode: BoxDrop, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    let put_at = c_box_at(env, mut s, tc, cell_l, o)?
+    let _ = c_intrinsic(env, mut s, "cell_store_at", [put_at, outcome_n], [res_ty], tc.unit_ty, o)?
+    let base = v_local_use(mut s, cell_l, [], tc.u64_ty, o); let mark = c_lit(mut s, std.tasks.TASK_BOX_DONE, tc.u64_ty, o)?; let ord = c_lit(mut s, C_ORD_ACQ_REL, tc.u64_ty, o)?
+    let prev = c_intrinsic(env, mut s, "atomic_fetch_add_at", [base, mark, ord], [tc.u64_ty], tc.u64_ty, o)?
+    let prev_l = new_view_local(mut s, tc.u64_ty); c_set(env, mut s, prev_l, prev)?
+    let pv0 = v_local_use(mut s, prev_l, [], tc.u64_ty, o); let zp = c_lit(mut s, 0u64, tc.u64_ty, o)?
+    let last = c_bin(env, mut s, std.meta.BinOp.Ne, pv0, zp, tc.bool_ty, o)?
+    let .Some(f) = v_if_start(env, mut s, last, tc.unit_ty, o)? else { return }
+    if !(drop_mode is BoxDrop.None) {
+        c_drop_box_payload(env, mut s, tc, cell_l, res_ty, drop_mode, o)?
+    }
+    let pv1 = v_local_use(mut s, prev_l, [], tc.u64_ty, o); let tbit = c_lit(mut s, std.rt.TASK_BOX_TRAPPED_MARK, tc.u64_ty, o)?
+    let tmask = c_bin(env, mut s, std.meta.BinOp.BitAnd, pv1, tbit, tc.u64_ty, o)?
+    let zt = c_lit(mut s, 0u64, tc.u64_ty, o)?; let do_free = c_bin(env, mut s, std.meta.BinOp.Eq, tmask, zt, tc.bool_ty, o)?
+    if v_if_start(env, mut s, do_free, tc.unit_ty, o)? is .Some(ff) {
+        let node_raw = c_load_off_u64(env, mut s, tc, cell_l, CELL_NODE_PTR, C_ORD_ACQUIRE, o)?
+        let nmask = c_lit(mut s, CELL_NODE_MASK, tc.u64_ty, o)?
+        let node_v = c_bin(env, mut s, std.meta.BinOp.BitAnd, node_raw, nmask, tc.u64_ty, o)?
+        let node_l = new_view_local(mut s, tc.u64_ty); c_set(env, mut s, node_l, node_v)?
+        let nv0 = v_local_use(mut s, node_l, [], tc.u64_ty, o); let z0 = c_lit(mut s, 0u64, tc.u64_ty, o)?
+        let has_n = c_bin(env, mut s, std.meta.BinOp.Ne, nv0, z0, tc.bool_ty, o)?
+        if v_if_start(env, mut s, has_n, tc.unit_ty, o)? is .Some(nf) {
+            let nv1 = v_local_use(mut s, node_l, [], tc.u64_ty, o); let nc_off = c_lit(mut s, std.rt.BNODE_CELL, tc.u64_ty, o)?
+            let nc_at = c_bin(env, mut s, std.meta.BinOp.Add, nv1, nc_off, tc.u64_ty, o)?
+            let z1 = c_lit(mut s, 0u64, tc.u64_ty, o)?; let rel = c_lit(mut s, C_ORD_RELEASE, tc.u64_ty, o)?
+            let cleared = c_intrinsic(env, mut s, "atomic_store_at", [nc_at, z1, rel], [tc.u64_ty], tc.unit_ty, o)?
+            v_if_else(env, mut s, nf, cleared)?
+            let skip = v_unit(mut s, tc.unit_ty, o)?
+            let _ = v_if_end(env, mut s, nf, skip, o)?
+        }
+        let cell_r = v_local_use(mut s, cell_l, [], tc.u64_ty, o)
+        let freed = c_intrinsic(env, mut s, "rt_free", [cell_r], [], tc.unit_ty, o)?
+        v_if_else(env, mut s, ff, freed)?
+        let keep_c = v_unit(mut s, tc.unit_ty, o)?
+        let _ = v_if_end(env, mut s, ff, keep_c, o)?
+    }
+    let done_u = v_unit(mut s, tc.unit_ty, o)?
+    v_if_else(env, mut s, f, done_u)?
+    let keep = v_unit(mut s, tc.unit_ty, o)?
+    let _ = v_if_end(env, mut s, f, keep, o)?
+}
+priv fn c_box_at(env: Env, mut s: State, tc: ConcTasks, cell_l: u32, o: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    c_word_addr(env, mut s, tc, cell_l, std.tasks.TASK_BOX_PAYLOAD, o)?
+}
+priv fn c_err_idx(env: Env, all_errs: Vec<blood.SlotPath>, p: blood.SlotPath, at: blood.Site) -> Option<u64> fails { blood.Unsupported } {
+    for j: u64 in 0..all_errs.len() { if same_path(env, all_errs[j], p, at)? { break Option.Some { value: j } } } else { Option.None }
+}
+@derive(Copy)
+priv struct ConcCleanup {
+    cn_ty: blood.TyId
+    cn_l: u32
+    tracked_l: u32
+    addr_l: u32
+}
+priv fn c_cleanup_alloc(mut s: State, tc: ConcTasks, active: bool, at: blood.Site) -> Option<ConcCleanup> fails { blood.Unsupported } {
+    if !active { return Option.None }
+    let cn_ty = ty(mut s, blood.TyNode.Array { elem: tc.u64_ty, len: CLEANUP_NODE_WORDS }, at)?
+    let cn_l = new_local(mut s, cn_ty, blood.Binder.Move)
+    let tracked_l = new_local(mut s, tc.bool_ty, blood.Binder.Mut)
+    let addr_l = new_local(mut s, tc.u64_ty, blood.Binder.Mut)
+    Option.Some { value: ConcCleanup { cn_ty, cn_l, tracked_l, addr_l } }
+}
+priv fn c_init_winner(env: Env, mut s: State, tc: ConcTasks, wl: u32, at: blood.Site, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    let sz_n = c_intrinsic(env, mut s, "size_of", [], [tc.u64_ty], tc.u64_ty, o)?
+    let cell_n = c_intrinsic(env, mut s, "rt_alloc", [sz_n], [], tc.u64_ty, o)?
+    c_set(env, mut s, wl, cell_n)?
+    c_alloc_guard(env, mut s, tc, wl, at, o)?
+    let waddr = v_local_use(mut s, wl, [], tc.u64_ty, o)
+    let wnone = c_lit(mut s, 0, tc.u64_ty, o)?
+    let word = c_lit(mut s, C_ORD_RELAXED, tc.u64_ty, o)?
+    let _ = c_intrinsic(env, mut s, "atomic_store_at", [waddr, wnone, word], [tc.u64_ty], tc.unit_ty, o)?
+}
+priv fn c_cleanup_push(env: Env, mut s: State, tc: ConcTasks, cc: Option<ConcCleanup>, winner_l: Option<u32>, targets: Vec<(u32, blood.TyId)>, at: blood.Site, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    let .Some(c) = cc else { return }
+    let z0 = c_lit(mut s, 0u64, tc.u64_ty, o)?; let z1 = c_lit(mut s, 0u64, tc.u64_ty, o)?
+    let z2 = c_lit(mut s, 0u64, tc.u64_ty, o)?; let z3 = c_lit(mut s, 0u64, tc.u64_ty, o)?
+    let cn_init = v_make_vals(env, mut s, blood.cfg.Shape.Array, [z0, z1, z2, z3], [], c.cn_ty, o)?
+    c_set(env, mut s, c.cn_l, cn_init)?
+    let bf = c_lit(mut s, 0u64, tc.bool_ty, o)?; c_set(env, mut s, c.tracked_l, bf)?
+    let az = c_lit(mut s, 0u64, tc.u64_ty, o)?; c_set(env, mut s, c.addr_l, az)?
+    let (tls_l, dep_l, in_exp) = c_tls_in_export(env, mut s, tc, o)?
+    if v_if_start(env, mut s, in_exp, tc.unit_ty, o)? is .Some(cf) {
+        let bt = c_lit(mut s, 1u64, tc.bool_ty, o)?; c_set(env, mut s, c.tracked_l, bt)?
+        let cn_ref = v_local_use(mut s, c.cn_l, [], c.cn_ty, o)
+        let cn_a = c_intrinsic(env, mut s, "atomic_addr", [cn_ref], [], tc.u64_ty, o)?
+        c_set(env, mut s, c.addr_l, cn_a)?
+        let (code_n, env_n): (u32, u32) = if targets.len() != 0 {
+            let drop_slots: Vec<(u32, blood.TyId)> = []
+            for dt in targets {
+                let al = new_view_local(mut s, tc.u64_ty)
+                let ar = v_local_use(mut s, dt.0, [], dt.1, o)
+                let aa = c_intrinsic(env, mut s, "atomic_addr", [ar], [], tc.u64_ty, o)?
+                c_set(env, mut s, al, aa)?
+                drop_slots.push((al, dt.1))
+            }
+            let cl_id = c_open_task(mut s, tc, o)?
+            s.bodies[cl_id.to_u64()].snapshot_bits = true
+            for ds in drop_slots {
+                let dead_l = new_local(mut s, ds.1, blood.Binder.Move)
+                let av = v_local_use(mut s, ds.0, [], tc.u64_ty, o)
+                let ld = c_intrinsic(env, mut s, "cell_load_at", [av], [ds.1], ds.1, o)?
+                c_set(env, mut s, dead_l, ld)?
+            }
+            if winner_l is .Some(wl) {
+                let wv = v_local_use(mut s, wl, [], tc.u64_ty, o)
+                let _ = c_intrinsic(env, mut s, "rt_free", [wv], [], tc.unit_ty, o)?
+            }
+            let cl_u = v_unit(mut s, tc.unit_ty, o)?
+            let cl_fn = v_end_body(env, mut s, cl_id, cl_u, tc.unit_ty, o)?
+            let parts_ty = ty(mut s, blood.TyNode.Tuple { items: [tc.u64_ty, tc.u64_ty, tc.u64_ty] }, at)?
+            let parts_l = new_view_local(mut s, parts_ty)
+            let parts = c_intrinsic(env, mut s, "rt_job_parts", [cl_fn], [], parts_ty, o)?
+            c_set(env, mut s, parts_l, parts)?
+            let pr0 = v_local_use(mut s, parts_l, [], parts_ty, o)
+            let pc = agg_project(mut s, pr0, VStep.Field { index: 0, ty: tc.u64_ty }, tc.u64_ty, o)
+            let pr1 = v_local_use(mut s, parts_l, [], parts_ty, o)
+            let pe = agg_project(mut s, pr1, VStep.Field { index: 1, ty: tc.u64_ty }, tc.u64_ty, o)
+            (pc, pe)
+        } else {
+            let wl = winner_l ?? fail missing(at, blood.Construct.Malformed)
+            (c_lit(mut s, 0u64, tc.u64_ty, o)?, v_local_use(mut s, wl, [], tc.u64_ty, o))
+        }
+        let old_h = c_tls_load(env, mut s, tc, tls_l, std.rt.TLS_UNWIND_CLEANUP_HEAD, o)?
+        c_store_off_u64(env, mut s, tc, c.addr_l, std.rt.CNODE_PREV, old_h, C_ORD_RELAXED, o)?
+        c_store_off_u64(env, mut s, tc, c.addr_l, std.rt.CNODE_CODE, code_n, C_ORD_RELAXED, o)?
+        c_store_off_u64(env, mut s, tc, c.addr_l, std.rt.CNODE_ENV, env_n, C_ORD_RELAXED, o)?
+        let dpv = v_local_use(mut s, dep_l, [], tc.u64_ty, o)
+        c_store_off_u64(env, mut s, tc, c.addr_l, std.rt.CNODE_DEPTH, dpv, C_ORD_RELAXED, o)?
+        let cna_h = v_local_use(mut s, c.addr_l, [], tc.u64_ty, o)
+        let _ = c_tls_store(env, mut s, tc, tls_l, std.rt.TLS_UNWIND_CLEANUP_HEAD, cna_h, o)?
+        let tu = v_unit(mut s, tc.unit_ty, o)?
+        v_if_else(env, mut s, cf, tu)?
+        let eu = v_unit(mut s, tc.unit_ty, o)?
+        let _ = v_if_end(env, mut s, cf, eu, o)?
+    }
+}
+priv fn c_cleanup_pop(env: Env, mut s: State, tc: ConcTasks, cc: Option<ConcCleanup>, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    let .Some(c) = cc else { return }
+    let tr_v = v_local_use(mut s, c.tracked_l, [], tc.bool_ty, o)
+    if v_if_start(env, mut s, tr_v, tc.unit_ty, o)? is .Some(pf) {
+        let tls_l = new_view_local(mut s, tc.u64_ty)
+        let tls_a = c_intrinsic(env, mut s, "rt_tls_addr", [], [], tc.u64_ty, o)?
+        c_set(env, mut s, tls_l, tls_a)?
+        let cur_h = c_tls_load(env, mut s, tc, tls_l, std.rt.TLS_UNWIND_CLEANUP_HEAD, o)?
+        let my_a = v_local_use(mut s, c.addr_l, [], tc.u64_ty, o)
+        let is_top = c_bin(env, mut s, std.meta.BinOp.Eq, cur_h, my_a, tc.bool_ty, o)?
+        if v_if_start(env, mut s, is_top, tc.unit_ty, o)? is .Some(tf) {
+            let prev_h = c_load_off_u64(env, mut s, tc, c.addr_l, std.rt.CNODE_PREV, C_ORD_RELAXED, o)?
+            let _ = c_tls_store(env, mut s, tc, tls_l, std.rt.TLS_UNWIND_CLEANUP_HEAD, prev_h, o)?
+            let hu = v_unit(mut s, tc.unit_ty, o)?
+            v_if_else(env, mut s, tf, hu)?
+            let he = v_unit(mut s, tc.unit_ty, o)?
+            let _ = v_if_end(env, mut s, tf, he, o)?
+        }
+        let tu = v_unit(mut s, tc.unit_ty, o)?
+        v_if_else(env, mut s, pf, tu)?
+        let eu = v_unit(mut s, tc.unit_ty, o)?
+        let _ = v_if_end(env, mut s, pf, eu, o)?
+    }
+}
+priv fn c_take_winner(env: Env, mut s: State, tc: ConcTasks, wl: u32, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let waddr = v_local_use(mut s, wl, [], tc.u64_ty, o)
+    let acq = c_lit(mut s, C_ORD_ACQUIRE, tc.u64_ty, o)?
+    let wval = c_intrinsic(env, mut s, "atomic_load_at", [waddr, acq], [tc.u64_ty], tc.u64_ty, o)?
+    let win_l = new_view_local(mut s, tc.u64_ty); c_set(env, mut s, win_l, wval)?
+    let _ = c_intrinsic(env, mut s, "rt_free", [waddr], [], tc.unit_ty, o)?
+    win_l
+}
+priv fn c_raise_timeout(env: Env, mut s: State, to_ty: blood.TyId, to_path: blood.SlotPath, o: std.meta.Expr) fails { blood.Unsupported } {
+    let made = v_make(mut s, blood.cfg.Shape.Struct, [], [], to_ty, o)?
+    if v_value(env, mut s, made)? is .Some(temp) {
+        v_at(mut s, o.id.to_u32())
+        s.b.route(env.sigs, to_path, temp, blood.cfg.Trace.New)?
+    }
+}

@@ -1,0 +1,520 @@
+/// Repository locations and the one list a tool wants: tracked paths under a directory, read from
+/// the index alone, so no directory is listed and no worktree file is stat'ed.
+namespace git.index
+
+/// Upper bound on a `.git/index` read (256 MiB), rejecting multi-GiB sparse files and device
+/// streams before allocating a read buffer.
+priv const MAX_INDEX_BYTES: u64 = 268_435_456
+
+/// Upper bound on a `.git` or `commondir` pointer file (64 KiB).
+priv const MAX_POINTER_BYTES: u64 = 65_536
+
+/// Reads one regular file at `path` up to `max_bytes` without blocking on a FIFO or device.
+priv fn read_bounded(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded(path, max_bytes)?
+}
+
+// Repository location lives in `git.Repo` (shared across all `pkg/git` modules).
+
+/// Queries `F_GETPATH` on Darwin only when `Fs` yields a real host descriptor pointing to a
+/// directory, so virtual layers such as `MemFs` or `SimFs` are never bypassed via host `Libc` and
+/// non-directories are rejected before the second open inside `pal_watch_darwin_canonical`.
+priv fn darwin_canonical_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !std.os.macos() { return .None }
+    let is_native_dir: bool = try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if !(std.sys.Fs.native_fd(fd) is .Some(_)) {
+            false
+        } else {
+            std.sys.Fs.stat_fd(fd)?.kind is std.sys.FileKind.Dir
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !is_native_dir { return .None }
+    std.sys.pal_watch_darwin_canonical(path)
+}
+
+/// Whether every `/`-separated segment of `rel` below `root` is a non-empty real directory
+/// (`lstat` is `Dir`, never a symlink, empty, `.`, or `..`), so Darwin prefix alignment never
+/// matches a tracked directory replaced by a symlink pointing at `target`.
+priv fn is_real_dir_below(root: str, rel: str) -> bool needs { std.sys.Fs } {
+    if rel.len() == 0 { return false }
+    let flavor: std.path.PathFlavor = path_flavor()
+    let cur: str = root.clone()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= rel.len() {
+        if i == rel.len() || rel.byte(i) == '/' {
+            if i == start { return false }
+            let seg: str = rel[start..i].clone()
+            if seg == "." || seg == ".." { return false }
+            cur = std.path.join_in(flavor, cur, seg)
+            let is_dir: bool = try {
+                std.sys.Fs.lstat(cur)?.kind is std.sys.FileKind.Dir
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !is_dir { return false }
+            start = i + 1
+        }
+        i += 1
+    }
+    true
+}
+
+/// Canonicalizes a directory path to the filesystem's own case and Unicode spelling on Darwin
+/// (`F_GETPATH`), falling back to [[std.path.resolve]] on other hosts or non-OS `Fs` layers.
+priv fn canonical_dir(start: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if darwin_canonical_dir(start) is .Some(canon) { return canon }
+    std.path.resolve(start)?
+}
+
+/// Resolves the repository that contains `start` (a directory), walking up until an ancestor holds
+/// a `.git` directory or a `.git` file, and reads its `gitdir` and `commondir` pointers.
+pub fn resolve(start: str) -> git.Repo needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let abs: str = canonical_dir(start)?
+    resolve_from(abs, abs)?
+}
+
+/// Resolves and reads in one call.
+pub fn open_with(start: str, options: Options) -> (git.Repo, Index) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let repo: git.Repo = resolve(start)?
+    let ix: Index = read_with(repo.git_dir, options)?
+    if std.os.macos() && repo.prefix.len() > 0 {
+        if darwin_align_prefix(repo, ix) is .Some(aligned) {
+            repo.prefix = aligned
+        }
+    }
+    (repo, ix)
+}
+
+/// Byte offset just past the `k`-th `'/'` in `path` (1-based), or `None` when `path` has fewer
+/// than `k` slashes or ends right at that slash (no leaf byte after it).
+priv fn nth_slash_after(path: [u8], k: u64) -> Option<u64> {
+    let seen: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        if path[i] == '/' {
+            seen += 1
+            if seen == k {
+                if i + 1 < path.len() { return .Some(i + 1) }
+                return .None
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_dir_prefix_lo(entries: [Entry], slab: [u8], base: [u8]) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if cmp_dir_prefix(slab, entries[mid], base) < 0i32 { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// On Darwin APFS, `.git/index` can spell a tracked directory differently from the on-disk
+/// `F_GETPATH` name — notably when a directory is physically NFD (`Re\u0301sume\u0301`) while macOS
+/// Git's default `core.precomposeUnicode = true` records NFC (`Résumé`) in the index, or when a
+/// directory's on-disk case differs from the index on a case-insensitive volume. When `repo.prefix`
+/// already matches an index entry byte-for-byte, this returns immediately; otherwise it asks
+/// `F_GETPATH` to reconcile candidate index prefixes of the same depth against the canonical target
+/// directory so `Index.list` and `tracked_under` match `git -C <dir> ls-files`.
+priv fn darwin_align_prefix(repo: git.Repo, ix: Index) -> Option<str> needs { std.sys.Fs } {
+    let depth: u64 = std.bytes.count_byte(repo.prefix, '/')
+    if depth == 0 { return .None }
+    let plen: u64 = repo.prefix.len()
+    if ix.sorted && plen > 0u64 && repo.prefix.byte(plen - 1u64) == '/' {
+        let entries: [Entry] = ix.entries.view_of()
+        let slab: [u8] = ix.paths.view_of()
+        let base: [u8] = repo.prefix[0u64..(plen - 1u64)]
+        let lo: u64 = find_dir_prefix_lo(entries, slab, base)
+        if (lo < entries.len && cmp_dir_prefix(slab, entries[lo], base) == 0i32)
+            || (lo > 0u64 && strip_prefix(entries[lo - 1u64].path(ix), repo.prefix) is .Some(_)) {
+            return .None
+        }
+    } else {
+        for e in ix.entries {
+            if strip_prefix(e.path(ix), repo.prefix) is .Some(_) {
+                return .None
+            }
+        }
+    }
+    let flavor: std.path.PathFlavor = path_flavor()
+    let target_rel: str = repo.prefix[0..(plen - 1u64)].clone()
+    let target_abs: str = std.path.join_in(flavor, repo.root, target_rel)
+    let .Some(target_canon) = darwin_canonical_dir(target_abs) else { return .None }
+    let prefix_non_ascii: bool = !std.bytes.is_ascii(repo.prefix)
+    let last_cand: str = ""
+    let seen: std.Set<str> = std.Set.new()
+    for e in ix.entries {
+        let path: [u8] = e.path(ix)
+        if nth_slash_after(path, depth) is .Some(end_slash) {
+            let cand_bytes: [u8] = path[0..end_slash]
+            let eligible: bool = if prefix_non_ascii {
+                !std.bytes.is_ascii(cand_bytes)
+            } else {
+                std.bytes.eq_ignore_ascii_case(cand_bytes, 0, cand_bytes.len(), repo.prefix)
+            }
+            if !eligible { continue }
+            let last_b: [u8] = last_cand
+            if last_b.len > 0u64 && std.bytes.eq(cand_bytes, last_b) { continue }
+            let cand_str: Option<str> = try { .Some(std.bytes.to_str(cand_bytes)?) } catch {
+                std.Malformed { .. } => .None,
+            }
+            if cand_str is .Some(cand) {
+                if !ix.sorted && !seen.insert(cand.clone()) { continue }
+                last_cand = cand.clone()
+                if is_real_dir_below(repo.root, cand[0..cand.len() - 1]) {
+                    let cand_abs: str = std.path.join_in(flavor, repo.root, cand[0..cand.len() - 1].clone())
+                    if darwin_canonical_dir(cand_abs) is .Some(cand_canon) {
+                        if cand_canon == target_canon {
+                            return .Some(cand)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Reads `<git_dir>/index` (bounded to [[MAX_INDEX_BYTES]]); a repository that has never staged
+/// anything has no index and answers an empty [[Index]] (matching `opts.object` when not `Auto`).
+pub fn read_with(git_dir: str, options: Options) -> Index needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let path: str = std.path.join_in(path_flavor(), git_dir, "index")
+    let bytes: std.bytes.Bytes = try { read_bounded(path, MAX_INDEX_BYTES)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            let empty: Index = Index.empty()
+            if options.object is git.ObjectFormat.Sha256 { empty.object = git.ObjectFormat.Sha256 }
+            return empty
+        },
+        _ => ?,
+    }
+    parse_with(bytes.view_of(), options)?
+}
+
+/// Lists every tracked path under `start`, relative to `start`, as `git ls-files` prints them.
+/// Paths that are not valid UTF-8 fail [[std.Malformed]]; a byte-level consumer such as
+/// `bfd --tracked` uses [[open_with]] and [[Index.list]] instead.
+pub fn tracked_under(start: str, options: Options) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let opened: (git.Repo, Index) = open_with(start, options)?
+    let repo: git.Repo = opened.0
+    let ix: Index = opened.1
+    let listed: Vec<Listed> = ix.list(repo.prefix, options)
+    let out: Vec<str> = Vec.with_capacity<str>(listed.len())
+    for l in listed {
+        out.push(std.bytes.to_str(l.path(ix))?)
+    }
+    out
+}
+
+/// Selects the entries under `prefix` (repo-relative, with or without a trailing `/`, or `""`
+/// for the whole repository) in index order, with each path already stripped of that directory
+/// prefix. A non-empty `prefix` without a trailing `/` matches only at a `/` segment boundary.
+@overflow(wrap)
+pub fn Index.list(ix: Index, prefix: str, options: Options) -> Vec<Listed> {
+    let entries: [Entry] = ix.entries.view_of()
+    let n: u64 = entries.len
+    if n == 0u64 { return [] }
+    let reject_stage: bool = options.stages is StagePolicy.Stage0
+    let reject_ext: u16 = opts_reject_ext(options)
+    let keep_all: bool = !reject_stage && reject_ext == 0u16
+    if prefix.len() == 0u64 {
+        return collect_listed(entries, 0u64, n, 0u32, keep_all, reject_stage, reject_ext)
+    }
+    let raw_len: u64 = prefix.len()
+    let base_len: u64 = if prefix.byte(raw_len - 1u64) == '/' { raw_len - 1u64 } else { raw_len }
+    if base_len >= MAX_PATH { return [] }
+    let slab: [u8] = ix.paths.view_of()
+    let base: [u8] = prefix[0u64..base_len]
+    let p32: u32 = (base_len + 1u64).to_u32()
+    if !ix.sorted {
+        return list_prefixed_unsorted(entries, slab, base, p32, keep_all, reject_stage, reject_ext)
+    }
+    let lo: u64 = find_dir_prefix_lo(entries, slab, base)
+    if lo == n || cmp_dir_prefix(slab, entries[lo], base) > 0i32 { return [] }
+    let rlo: u64 = lo + 1u64
+    let rhi: u64 = n
+    while rlo < rhi {
+        let mid: u64 = rlo + ((rhi - rlo) >> 1u64)
+        if cmp_dir_prefix(slab, entries[mid], base) <= 0i32 { rlo = mid + 1u64 } else { rhi = mid }
+    }
+    collect_listed(entries, lo, rlo, p32, keep_all, reject_stage, reject_ext)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn collect_listed(entries: [Entry], lo: u64, hi: u64, strip: u32, keep_all: bool, reject_stage: bool, reject_ext: u16) -> Vec<Listed> {
+    let out: Vec<Listed> = Vec.with_capacity<Listed>(hi - lo)
+    if keep_all {
+        for i in lo..hi {
+            let e: Entry = entries[i]
+            out.push(Listed { entry: e, off: e.path_off + strip, len: e.path_len - strip })
+        }
+    } else if reject_stage && reject_ext == 0u16 {
+        for i in lo..hi {
+            let e: Entry = entries[i]
+            if e.stage == 0u8 { out.push(Listed { entry: e, off: e.path_off + strip, len: e.path_len - strip }) }
+        }
+    } else {
+        for i in lo..hi {
+            let e: Entry = entries[i]
+            if (!reject_stage || e.stage == 0u8) && (e.extended & reject_ext) == 0u16 {
+                out.push(Listed { entry: e, off: e.path_off + strip, len: e.path_len - strip })
+            }
+        }
+    }
+    out
+}
+
+/// Compares `e`'s path against the directory prefix `base + "/"` in unsigned byte order: `-1`
+/// when `path <= base + "/"`, `0` when `base + "/"` is a proper prefix of `path`, `+1` when
+/// `path >= base + "0"`.
+@inline
+@overflow(wrap)
+priv fn cmp_dir_prefix(slab: [u8], e: Entry, base: [u8]) -> i32 {
+    let off: u64 = e.path_off.to_u64()
+    let elen: u64 = e.path_len.to_u64()
+    let blen: u64 = base.len
+    let m: u64 = if elen < blen { elen } else { blen }
+    if m > 0u64 {
+        match std.bytes.cmp(slab[off..off + m], base[0u64..m]) {
+            .Less => return -1i32,
+            .Greater => return 1i32,
+            .Equal => {},
+        }
+    }
+    if elen <= blen { return -1i32 }
+    let sep: u8 = slab[off + blen]
+    if sep < 47u8 { return -1i32 }
+    if sep > 47u8 { return 1i32 }
+    if elen == blen + 1u64 { -1i32 } else { 0i32 }
+}
+
+/// Cold linear fallback for `Index.list` on an unsorted index buffer.
+@cold
+@overflow(wrap)
+priv fn list_prefixed_unsorted(entries: [Entry], slab: [u8], base: [u8], p32: u32, keep_all: bool, reject_stage: bool, reject_ext: u16) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    let blen: u64 = base.len
+    let plen: u64 = blen + 1u64
+    for i in 0u64..entries.len {
+        let e: Entry = entries[i]
+        if !keep_all && ((reject_stage && e.stage != 0u8) || (e.extended & reject_ext) != 0u16) { continue }
+        let off: u64 = e.path_off.to_u64()
+        let elen: u64 = e.path_len.to_u64()
+        if elen > plen && slab[off + blen] == 47u8 && (blen == 0u64 || std.bytes.eq(slab[off..off + blen], base)) {
+            out.push(Listed { entry: e, off: e.path_off + p32, len: e.path_len - p32 })
+        }
+    }
+    out
+}
+/// How many bytes of `path` sit after `prefix`, or `None` when the path is outside it. An empty
+/// prefix matches every path; any other prefix must be followed by at least one leaf byte, so a
+/// prefix naming a directory never lists the directory itself.
+priv fn strip_prefix(path: [u8], prefix: str) -> Option<u64> {
+    if prefix.len() == 0 { return .Some(0) }
+    if path.len() <= prefix.len() { return .None }
+    if !std.bytes.eq(path[0..prefix.len()], prefix) { return .None }
+    .Some(prefix.len())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Resolution
+// ---------------------------------------------------------------------------------------------
+
+/// Walks up from `dir` looking for a `.git` entry; a found one becomes the repository, and the
+/// filesystem root without one is [[Error.NotARepo]].
+priv fn resolve_from(dir: str, start: str) -> git.Repo needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let dot_git: str = std.path.join_in(path_flavor(), dir, ".git")
+    let found: Option<std.sys.Stat> = stat_opt(dot_git)?
+    if found is .Some(st) {
+        match st.kind {
+            .Dir => {
+                let common_dir: str = read_commondir(dot_git)? ?? dot_git.clone()
+                return git.Repo {
+                    root: dir.clone(),
+                    git_dir: dot_git,
+                    common_dir: common_dir,
+                    prefix: prefix_below(dir, start),
+                }
+            },
+            .File => {
+                let raw_git_dir: str = read_gitfile(dir, dot_git)?
+                let git_dir: str = resolve_git_dir(raw_git_dir)?
+                let common_dir: str = read_commondir(git_dir)? ?? git_dir.clone()
+                return git.Repo {
+                    root: dir.clone(),
+                    git_dir: git_dir,
+                    common_dir: common_dir,
+                    prefix: prefix_below(dir, start),
+                }
+            },
+            .Symlink => {
+                // A `.git` symlink to a directory is a real repository layout (dotfiles managers and
+                // some worktree setups write one). Follow it and require a directory; a relative
+                // `commondir` anchors to the resolved directory the link names, not the link path,
+                // while a plain symlink without `commondir` keeps `common_dir == git_dir`.
+                let target: str = resolve_git_dir(dot_git)?
+                let common_dir: str = read_commondir(target)? ?? dot_git.clone()
+                return git.Repo {
+                    root: dir.clone(),
+                    git_dir: dot_git,
+                    common_dir: common_dir,
+                    prefix: prefix_below(dir, start),
+                }
+            },
+            .Other => fail Error.BadGitFile,
+        }
+    }
+    let parent: Option<str> = parent_dir(dir)
+    match parent {
+        .Some(up) => resolve_from(up, start)?,
+        .None => fail Error.NotARepo,
+    }
+}
+
+/// The native path flavor: Windows syntax when compiling for Win32, POSIX everywhere else.
+priv fn path_flavor() -> std.path.PathFlavor {
+    std.path.host_flavor()
+}
+
+/// `p`'s parent directory under `flavor`, or `None` at a filesystem root. Separator-aware, so
+/// `C:\a\b` climbs through `C:\a` and `C:\` and a lone `C:` has no parent.
+priv fn parent_dir_in(flavor: std.path.PathFlavor, p: str) -> Option<str> {
+    try { .Some(std.path.parent_in(flavor, p)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// [[parent_dir_in]] under the host's path flavor.
+priv fn parent_dir(p: str) -> Option<str> {
+    parent_dir_in(path_flavor(), p)
+}
+
+/// `start` relative to `root` under `flavor`, as the prefix [[Index.list]] matches: always
+/// `/`-separated and ending in `/` on Windows (where `\` is a separator), while preserving literal
+/// `\` filename bytes on POSIX.
+priv fn prefix_below_in(flavor: std.path.PathFlavor, root: str, start: str) -> str {
+    let rel: str = std.path.relative_in(flavor, root, start)
+    if rel == "." { return "" }
+    let norm: str = if flavor is std.path.PathFlavor.Windows {
+        std.text.replace(rel, "\\", "/")
+    } else {
+        rel
+    }
+    std.text.concat(norm, "/")
+}
+
+/// [[prefix_below_in]] under the host's path flavor.
+priv fn prefix_below(root: str, start: str) -> str {
+    prefix_below_in(path_flavor(), root, start)
+}
+
+/// Anchors `raw` against `base` without collapsing `..`, so [[std.sys.Fs.resolve]] expands symlinks
+/// ahead of `..` first (and preserving `base`'s drive prefix for bare-rooted Windows paths).
+priv fn join_anchored_in(flavor: std.path.PathFlavor, base: str, raw: str) -> str {
+    std.path.join_in(flavor, base, raw)
+}
+
+/// A path written inside a `.git` or `commondir` file under `flavor`: absolute stays as written,
+/// a relative one is joined to `base`, and either is lexically normalized (`C:\a\..\b` -> `C:\b`).
+priv fn anchored_path_in(flavor: std.path.PathFlavor, base: str, raw: str) -> str {
+    std.path.normalize_in(flavor, join_anchored_in(flavor, base, raw))
+}
+
+/// Resolves `path` through symbolic links (catching symlink cycles and anchoring any relative
+/// `commondir` to the real target) and requires an existing directory. `Fs.resolve` rejects
+/// missing and non-directory components before `..`, while still leaving missing trailing
+/// components folded; statting the original `path` with `stat_follow_os` first checks the raw
+/// path traverses and names an existing directory (including through symlink targets), and the
+/// post-resolve `stat` confirms the resolved entry itself is a directory.
+priv fn resolve_git_dir(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let raw_st: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => fail Error.BadGitFile,
+    }
+    if !(raw_st.kind is std.sys.FileKind.Dir) { fail Error.BadGitFile }
+    let target: str = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.BadGitFile,
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(target)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.BadGitFile,
+    }
+    if !(st.kind is std.sys.FileKind.Dir) { fail Error.BadGitFile }
+    target
+}
+
+/// `Fs.stat` as an `Option`: `NotFound` and `NotDir` answer `None` so the climb keeps looking in
+/// the next ancestor, while permission and I/O errors propagate instead of climbing silently into
+/// an ancestor repository.
+priv fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => .None,
+        _ => ?,
+    }
+}
+
+/// Length of `b` excluding trailing CR and LF bytes, preserving spaces or tabs that are legal in
+/// directory names.
+priv fn eol_trimmed_len(b: [u8]) -> u64 {
+    let end: u64 = b.len()
+    while end > 0 && (b[end - 1] == '\n' || b[end - 1] == '\r') {
+        end -= 1
+    }
+    end
+}
+
+/// Reads a single-line pointer file (`.git` or `commondir`) bounded to [[MAX_POINTER_BYTES]],
+/// mapping `IoKind.Invalid` (oversized or non-regular files such as a FIFO or device) to
+/// [[Error.BadGitFile]] while propagating other `std.sys.IoError` failures (such as `IsDir` or
+/// `Denied`), and rejecting invalid UTF-8, NUL bytes, embedded line breaks, and empty values
+/// while stripping only trailing CR/LF (preserving spaces).
+priv fn read_pointer_line(path: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes: std.bytes.Bytes = try { read_bounded(path, MAX_POINTER_BYTES)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => fail Error.BadGitFile,
+        _ => ?,
+    }
+    let raw: [u8] = bytes.view_of()
+    if std.bytes.find_byte(raw, 0, raw.len(), 0u8) < raw.len() { fail Error.BadGitFile }
+    let text: str = try { std.bytes.to_str(raw)? } catch {
+        std.Malformed { .. } => fail Error.BadGitFile,
+    }
+    let end: u64 = eol_trimmed_len(text)
+    if end == 0 { fail Error.BadGitFile }
+    let line: str = text[0..end].clone()
+    if std.bytes.find_byte2(line, 0, line.len(), '\n', '\r') < line.len() { fail Error.BadGitFile }
+    line
+}
+
+/// Reads the `gitdir: <path>` pointer of a linked-worktree or separate-git-dir `.git` file,
+/// matching Git's exact `gitdir: ` prefix.
+priv fn read_gitfile(root: str, path: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let line: str = read_pointer_line(path)?
+    if line.len() <= 8 || !std.text.starts_with(line, "gitdir: ") { fail Error.BadGitFile }
+    let raw: str = line[8..line.len()].clone()
+    join_anchored_in(path_flavor(), root, raw)
+}
+
+/// Reads and resolves `<git_dir>/commondir` (anchored to `git_dir` before expanding symlinks)
+/// when present, and answers `None` when the file is absent.
+priv fn read_commondir(git_dir: str) -> Option<str> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let path: str = std.path.join_in(path_flavor(), git_dir, "commondir")
+    let raw: str = try { read_pointer_line(path)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,
+        _ => ?,
+    }
+    .Some(resolve_git_dir(join_anchored_in(path_flavor(), git_dir, raw))?)
+}

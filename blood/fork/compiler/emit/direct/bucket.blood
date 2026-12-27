@@ -1,0 +1,540 @@
+/// Per-bucket unit IR emission into `ShardAssembly`:
+/// worker context setup (`DirectWorkerCtx`), link-time BIR ownership/proof re-verification,
+/// cross-shard leaf attachment, and intra-shard / closed-world release `ParamInout` buffer fixed-point facts.
+namespace blood.emit;
+
+/// One small, relocation-free constant mirrored into a release `FnShard` as
+/// `available_externally hidden constant` (keyed by its `@qconst_val_*` symbol).
+pub struct MirroredConst { sym: str, line: str }
+
+/// One `FnShard` bucket job lowered in memory by `emit_direct_run_bucket` or
+/// `emit_direct_run_bucket_core`.
+pub struct DirectBucketJob {
+    bucket: ShardBucket
+    spec_digest: blood.Hash
+    units: Vec<DirectFnUnit>
+    leaf_units: Vec<DirectFnUnit> = []
+    /// Indices into the chunk's or wave's deduplicated leaf pool.
+    leaf_idxs: Vec<u32> = []
+    /// Units no other shard can reference: their definitions are emitted `internal` so LLVM owns
+    /// the only reference (`EmitPurpose.Release` only; a library keeps `hidden`).
+    private_units: Vec<blood.link.UnitId> = []
+    locate: compiler.LocateMode = compiler.LocateMode.Off
+    sanitizer: compiler.Sanitizer = compiler.Sanitizer.None
+    optimized: bool = true
+    /// Whether `PCLMULQDQ` twin specialization runs on this bucket (`.Disabled` for `-Os`/`-Oz`).
+    pub clmul_mode: ClmulOptimizationMode = .Enabled
+    /// When true, `ext_clean` and `ext_never_static` hold the pre-computed closed-world release
+    /// `ParamInout` buffer fixed-point facts for this shard (folded into `spec_digest` under
+    /// `b2.shard.buf-facts.v1`), replacing the shard-local fixed point.
+    buf_facts_global: bool = false
+    /// Sorted nonzero `clean_buf_params` masks for this shard's members, leaves and referenced callees.
+    ext_clean: Vec<(blood.link.UnitId, u64)> = []
+    /// Sorted nonzero `never_static_params` masks for this shard's members.
+    ext_never_static: Vec<(blood.link.UnitId, u64)> = []
+    /// Small pure baked constants this shard references, mirrored as `available_externally`
+    /// definitions so `-O3` folds their loads, bounds checks, and loops without LTO.
+    const_mirrors: Vec<MirroredConst> = []
+}
+
+/// One directly assembled function shard returned from a worker (glue already hoisted).
+pub struct DirectBuiltShard {
+    bucket: ShardBucket, name: str, ir: str, bytes_hex: str, key: compiler.DefHash,
+    glue_digest: Option<blood.Hash>, glue_defs: Vec<compiler.IrGlueDef>, glue_refs: Vec<ParGlueRef>, glue_support: ParGlueSupport, renders: u64,
+}
+
+/// Shared emission context built by `emit_direct_worker_ctx_from_table` and borrowed by
+/// lowering lanes, direct bucket calls, and dev projection.
+pub struct DirectWorkerCtx {
+    debug_labels: Map<blood.link.LayoutId, str> = Map.new()
+    target: str, emitter: compiler.UnitEmitterId,
+    opts: blood.link.UnitDirectOptions, rt_table: Vec<compiler.UnitRtDecl>, rt_by_name: Map<str, blood.link.UnitId>, env: blood.link.DirectEmitEnv,
+}
+
+priv struct WorkerDecodedLeaf {
+    cand: blood.link.DirectLeafCandidate
+    calls: Vec<blood.link.UnitId>
+    source: Option<compiler.UnitSource> = Option<compiler.UnitSource>.None
+}
+
+/// Decoded leaves a bucket reads in place, one row per pool leaf `i`: its body `cands[i]`, direct
+/// callees `calls[i]`, source `sources[i]`, and `fit[i]` when it passes
+/// [[blood.link.direct_leaf_eligible]] and [[blood.link.direct_leaf_matches_env]]. A wave decodes
+/// one pool that every bucket borrows, so no bucket copies or re-judges a leaf.
+priv struct DirectLeafPool {
+    cands: Vec<blood.link.DirectLeafCandidate> = []
+    calls: Vec<Vec<blood.link.UnitId>> = []
+    sources: Vec<Option<compiler.UnitSource>> = []
+    fit: Vec<bool> = []
+}
+
+/// Append `leaf` to `pool`, judged once against `env`.
+priv fn emit_direct_leaf_pool_push(mut pool: DirectLeafPool, move leaf: WorkerDecodedLeaf, env: blood.link.DirectEmitEnv) {
+    let WorkerDecodedLeaf { cand, calls, source } = move leaf
+    pool.fit.push(blood.link.direct_leaf_eligible(cand.function, cand.types) && blood.link.direct_leaf_matches_env(cand, env))
+    pool.cands.push(cand)
+    pool.calls.push(calls)
+    pool.sources.push(source)
+}
+
+/// Build `DirectWorkerCtx` directly from an owned `EmitFrozenTable`.
+priv fn emit_direct_worker_ctx_from_table(move table: EmitFrozenTable) -> DirectWorkerCtx fails { EmitFault } {
+    let target_str = table.target
+    let emitter = table.emitter
+    let unchecked_bounds = table.unchecked_bounds
+    let recoverable_handles = table.recoverable_handles
+    let apple_objc = table.apple_objc
+    let simd_isa = table.simd_isa
+    let target_attrs = table.target_attrs
+    let target = compiler.target_from_triple(target_str) ?? fail EmitFault.InvalidTarget { target: target_str.clone() }
+    let rt_table = compiler.runtime_decls_for_target(table.rt_mode, target)
+    let (rt_index, rt_type_deps) = blood.link.direct_env_build_rt_index(rt_table)
+    // Every map is sized from the rows it is built from (a hint only: lookups never iterate it).
+    let n_fail = table.rt_failures.len()
+    for ce in table.callees { if ce.failure is Option.Some { n_fail += 1u64 } }
+    let decode_rt_by_name = Map.with_capacity<str, blood.link.UnitId>(table.rt_by_name.len())
+    for e in move table.rt_by_name { decode_rt_by_name.insert(e.name, e.id) }
+    let nominal_by_id = Map.with_capacity<blood.link.LayoutId, blood.link.NominalLayout>(table.nominals.len())
+    for nom in move table.nominals { let nid = emit_nominal_id(nom); nominal_by_id.insert(nid, nom) }
+    let callee_by_id = Map.with_capacity<blood.link.UnitId, blood.link.CalleeAbi>(table.rt_callees.len() + table.callees.len())
+    let failure_by_id = Map.with_capacity<blood.link.UnitId, blood.link.FailureSet>(n_fail)
+    let rt_callee_ids = Set.new<blood.link.UnitId>()
+    for rc in move table.rt_callees { let rid = rc.id; rt_callee_ids.insert(rid); callee_by_id.insert(rid, rc) }
+    for cf in move table.rt_failures { blood.link.direct_env_register_failure_nominal(mut nominal_by_id, cf.failure); failure_by_id.insert(cf.id, cf.failure) }
+    // Walk back-to-front so the last row per non-runtime UnitId wins for both ABI and failure
+    // set, never leaving a superseded `Some(fs)` or its failure nominal when a later row is `None`.
+    let switch_arm_inline_ids = Set.new<blood.link.UnitId>()
+    let callees_v = table.callees
+    for _i in 0..callees_v.len() {
+        let ce = callees_v.pop() ?? break
+        if !rt_callee_ids.contains(ce.id) && !callee_by_id.contains(ce.id) {
+            callee_by_id.insert(ce.id, ce.abi)
+            if ce.switch_arm_inline { let _ = switch_arm_inline_ids.insert(ce.id) }
+            if ce.failure is Option.Some(fs) { blood.link.direct_env_register_failure_nominal(mut nominal_by_id, fs); failure_by_id.insert(ce.id, fs) }
+        }
+    }
+    let const_by_id = Map.with_capacity<blood.link.UnitId, blood.link.UnitConstSlice>(table.consts.len())
+    for ke in move table.consts { const_by_id.insert(ke.id, ke.slice) }
+    let env_rt_by_name = Map.with_capacity<str, blood.link.UnitId>(table.rt_bindings.len())
+    for rb in move table.rt_bindings { env_rt_by_name.insert(rb.name, rb.id) }
+    let label_by_id = Map.with_capacity<blood.link.UnitId, str>(table.labels.len())
+    for pair in move table.labels { let (uid, lbl) = move pair; label_by_id.insert(uid, move lbl) }
+    let blame_by_id = Map.with_capacity<blood.link.UnitId, compiler.SymbolHash>(
+        table.blame_hashes.len(),
+    )
+    for (uid, bh) in move table.blame_hashes { blame_by_id.insert(uid, bh) }
+    let nominal_label_by_id = Map.with_capacity<blood.link.LayoutId, str>(table.nominal_labels.len())
+    for pair in move table.nominal_labels { let (lh, lbl) = move pair; nominal_label_by_id.insert(lh, move lbl) }
+    let nominal_hash_by_id = blood.link.direct_env_build_nominal_hashes(nominal_by_id)
+    let env = blood.link.DirectEmitEnv {
+        callee_by_id, failure_by_id, nominal_by_id, const_by_id, rt_by_name: env_rt_by_name,
+        rt_index, rt_type_deps, label_by_id, blame_by_id, nominal_label_by_id,
+        nominal_hash_by_id, switch_arm_inline_ids,
+    }
+    let opts = blood.link.UnitDirectOptions {
+        target: target_str.clone(), located: false, unchecked_bounds,
+        recoverable_handles, apple_objc, simd_isa, rt_mode: table.rt_mode, target_attrs,
+    }
+    let debug_labels = Map.new<blood.link.LayoutId, str>()
+    for (id, name) in table.debug_labels { debug_labels.insert(id, name.clone()) }
+    DirectWorkerCtx { debug_labels, target: target_str, emitter, opts, rt_table, rt_by_name: decode_rt_by_name, env }
+}
+
+/// Resolve a readable diagnostic label for `id` on error paths, falling back to `fallback` when
+/// missing or empty.
+priv fn emit_direct_unit_label(id: blood.link.UnitId, label_by_id: Map<blood.link.UnitId, str>, fallback: str) -> str {
+    if label_by_id.get_view(id) is .Some(lbl) && !lbl.is_empty() {
+        return lbl.to_owned()
+    }
+    fallback.clone()
+}
+
+/// Format a direct-verification fault as a `compiler.BodyGap`, appending `leaf` when non-empty.
+priv fn emit_direct_verify_gap(block: u32, inst: u32, kind: blood.prove.VerifyKind, origin: Option<u32>, leaf: str = "") -> compiler.BodyGap {
+    let at = match origin { .Some(value) => "expr $value (block $block inst $inst)", .None => "block $block inst $inst" }
+    let in_leaf = if !leaf.is_empty() { " in attached leaf $leaf" } else { "" }
+    match kind {
+        .Structural { rule } => compiler.BodyGap { reason: "invalid BIR (rule ${compiler.rule_code(rule)}) at $at$in_leaf" }
+        .Proof { site } => compiler.BodyGap { reason: "unverified BIR proof (${blood.link.proof_site_word(site)}) at $at$in_leaf" }
+        .Ownership { rule } => compiler.BodyGap { reason: "ownership: ${blood.Name.name(rule)} at block $block inst $inst$in_leaf" }
+    }
+}
+
+/// Check every unit again as it is emitted, against the layouts the link attached: a unit planned
+/// with deferred layouts (`LayoutState.DeferredToLink`) was checked with no struct or enum rows,
+/// and leaf inlining hands emission a body `plan_unit`'s check never saw. Each attached leaf is
+/// checked against the module `emit_unit_leaves` emits it in. One `OwnMemo` answers every body of
+/// the unit — the module is the same for all of them — so a leaf no longer rebuilds the layouts.
+/// Every `Bounds.Proved`/`Int*NoWrap` claim is proved again too: only the whole-module link's
+/// `verify_proved_with_memo` did that, and a directly decoded unit never went through it.
+/// The returned [[blood.prove.VerifiedUnit]] (built without packing or hashing each body twice) is
+/// the witness `emit_verified_direct_unit` demands: a body reaches the LLVM writer only through
+/// `emit_direct_verify_unit_in` / `emit_direct_verify_unit`'s success path. On failure inside an
+/// attached leaf, appends the leaf's label (resolved from `label_by_id` via `attached` on the error
+/// path only) and 0-based index.
+priv fn emit_direct_verify_unit_in(move uin: compiler.UnitInput, attached: [blood.link.UnitId], label_by_id: Map<blood.link.UnitId, str>) -> blood.prove.VerifiedUnit fails { compiler.BodyGap } {
+    try { blood.prove.verify_direct_unit(move uin)? } catch {
+        blood.prove.BirFault { block, inst, kind, origin, leaf } => {
+            let leaf_tag = match leaf {
+                .Some(li) => {
+                    let i = li.to_u64()
+                    let lbl = if i < attached.len() { emit_direct_unit_label(attached[i], label_by_id, "") } else { "" }
+                    if !lbl.is_empty() { "$lbl (#$li)" } else { "#$li" }
+                }
+                .None => ""
+            }
+            fail emit_direct_verify_gap(block, inst, kind, origin, leaf_tag)
+        }
+    }
+}
+
+/// Shorthand for [[emit_direct_verify_unit_in]] without attached-leaf label context (reports `#index`).
+priv fn emit_direct_verify_unit(move uin: compiler.UnitInput) -> blood.prove.VerifiedUnit fails { compiler.BodyGap } {
+    emit_direct_verify_unit_in(move uin, [], Map.new())?
+}
+
+/// The only door from a decoded unit to `emit_fn_unit_in_shard`: every unit here is a
+/// `blood.prove.VerifiedUnit`, constructed solely by `verify_direct_unit` after checking the body
+/// and every attached leaf against `compiler.unit_input_own_module`.
+priv fn emit_verified_direct_unit(
+    move verified: blood.prove.VerifiedUnit,
+    mut shard_md: compiler.ShardMetadata,
+    mut shard_glue: Set<str>,
+) -> compiler.UnitEmission fails { std.Malformed, compiler.BodyGap } {
+    compiler.emit_fn_unit_in_shard(verified.into_input(), mut shard_md, mut shard_glue)?
+}
+
+/// Whether `refs` reaches `std.Box<T>` through `env.nominal_by_id`, so the unit's shard mirrors
+/// `box_alloc_cell` / `buf_free_sized` and their `@inline(always)` fast paths.
+priv fn emit_direct_refs_reach_std_box(
+    refs: Vec<Option<blood.link.DefRef>>,
+    env: blood.link.DirectEmitEnv,
+) -> bool {
+    let seen: Vec<blood.link.LayoutId> = []
+    for r in refs {
+        if r is Option.Some(blood.link.DefRef.Layout { id }) && !seen.contains(id) {
+            seen.push(id)
+        }
+    }
+    let cursor: u64 = 0u64
+    while cursor < seen.len() {
+        let lid = seen[cursor]
+        cursor += 1u64
+        let Option.Some(nom) = env.nominal_by_id.get_view(lid) else { continue }
+        match nom {
+            blood.link.NominalLayout.Struct { fields, field_ranges, types, defs } => {
+                if compiler.is_std_box_struct(fields, field_ranges, types) { return true }
+                for d in defs {
+                    if !seen.contains(d) { seen.push(d) }
+                }
+            }
+            blood.link.NominalLayout.Enum { defs, .. } => {
+                for d in defs {
+                    if !seen.contains(d) { seen.push(d) }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Ascending indices into `kept` (`leaf_idx` maps a leaf id to one) of the leaves `f` (unit
+/// `self_id`) reaches within `DIRECT_LEAF_MAX_DEPTH` calls through `leaf_calls[kept[i]]`, plus the
+/// runtime helpers its ops need, skipping `skip_leaf_ids`. Reads no leaf body.
+priv fn emit_direct_pick_unit_leaf_idxs(
+    self_id: blood.link.UnitId,
+    f: compiler.BirFunction,
+    refs: Vec<Option<blood.link.DefRef>>,
+    types: Vec<compiler.BirTypeNode>,
+    env: blood.link.DirectEmitEnv,
+    kept: Vec<u64>,
+    leaf_calls: Vec<Vec<blood.link.UnitId>>,
+    leaf_idx: Map<blood.link.UnitId, u64>,
+    skip_leaf_ids: Set<blood.link.UnitId>,
+    rt_seeds: [(blood.link.UnitId, u64)],
+) -> Vec<u64> {
+    let frontier: Vec<u64> = []
+    let out: Vec<u64> = []
+    let seen = Set.new<u64>()
+    for r in refs {
+        if r is Option.Some(blood.link.DefRef.Unit { id: rid }) && rid != self_id && !skip_leaf_ids.contains(rid) {
+            if leaf_idx.get_cloned(rid) is Option.Some(li) && seen.insert(li) {
+                frontier.push(li); out.push(li)
+            }
+        }
+    }
+    let rt_mask: u64 = 0u64
+    for (rid, bit) in rt_seeds { if rid != self_id && !skip_leaf_ids.contains(rid) && leaf_idx.contains(rid) { rt_mask = rt_mask | bit } }
+    if rt_mask != 0u64 {
+        let used: u64 = 0u64
+        // A C call's UTF-8 checks need its layouts and callee ABIs, so they are read only when a
+        // seed leaf answers `RtNeed.Utf8`.
+        let utf8 = blood.link.rt_need_bit(blood.link.RtNeed.Utf8)
+        let box_bits = blood.link.rt_need_bit(blood.link.RtNeed.BoxAlloc) | blood.link.rt_need_bit(blood.link.RtNeed.BufGlue)
+        if (rt_mask & box_bits) != 0u64 && emit_direct_refs_reach_std_box(refs, env) {
+            used = used | box_bits
+        }
+        for bl in f.blocks {
+            for inst in bl.insts {
+                used = used | blood.link.rt_op_bits(inst.op)
+                if (rt_mask & utf8) != 0u64 && (used & utf8) == 0u64 { used = used | blood.link.rt_op_utf8_bits_unit(env, types, refs, f, inst.op) }
+            }
+        }
+        for (rid, bit) in rt_seeds {
+            if (used & rt_mask & bit) != 0u64 && leaf_idx.get_cloned(rid) is Option.Some(li) && seen.insert(li) {
+                frontier.push(li); out.push(li)
+            }
+        }
+    }
+    if frontier.len() == 0 { return [] }
+    let depth: u64 = 1u64
+    while depth < blood.link.DIRECT_LEAF_MAX_DEPTH && frontier.len() > 0 {
+        let next_f: Vec<u64> = []
+        for li in frontier {
+            for sub in leaf_calls[kept[li]] {
+                if sub != self_id && !skip_leaf_ids.contains(sub) {
+                    if leaf_idx.get_cloned(sub) is Option.Some(si) && seen.insert(si) {
+                        next_f.push(si); out.push(si)
+                    }
+                }
+            }
+        }
+        frontier = next_f
+        depth = depth + 1u64
+    }
+    if out.len() > 1u64 { out.sort_unstable() }
+    out
+}
+
+/// Emit `job.units` (sorted by `fname`) into one `ShardAssembly` using borrowed `ctx`.
+/// When `job.leaf_units` is non-empty, each cross-shard leaf is emitted at most once per
+/// shard (on its first caller in sorted order) so LLVM inlines it across the whole shard
+/// with zero duplicate `available_externally` records. Each unit's body and refs move out of
+/// `job` into its decode, and each leaf moves into the bucket's `DirectLeafPool`, which every
+/// unit reads in place: no body is copied.
+pub fn emit_direct_run_bucket(ctx: DirectWorkerCtx, move job: DirectBucketJob) -> DirectBuiltShard fails { EmitFault } {
+    let skip_leaf_ids = Set.with_capacity<blood.link.UnitId>(job.units.len())
+    for u in job.units { skip_leaf_ids.insert(u.id); () }
+    let leaf_units = std.mem.replace<Vec<DirectFnUnit>>(mut job.leaf_units, [])
+    let pool = DirectLeafPool {}
+    let raw_idxs: Vec<u64> = []
+    for lfu in move leaf_units {
+        if !skip_leaf_ids.contains(lfu.id) {
+            let refs = lfu.refs
+            let ldec = emit_decode_fn_unit(lfu.content, lfu.unit, lfu.unit_refs, move refs, ctx.rt_by_name)?
+            let calls = blood.link.direct_fn_call_targets(ldec.function, ldec.refs)
+            let cand = blood.link.DirectLeafCandidate { id: lfu.id, function: ldec.function, refs: ldec.refs, types: ldec.types }
+            raw_idxs.push(pool.cands.len())
+            emit_direct_leaf_pool_push(mut pool, WorkerDecodedLeaf { cand, calls, source: lfu.source }, ctx.env)
+        }
+    }
+    emit_direct_run_bucket_core(ctx, move job, mut skip_leaf_ids, pool, raw_idxs, Vec.new<Option<blood.link.DecodedClosed>>())?
+}
+
+/// Mirror each small pure constant `mirrors` names into the shard as
+/// `available_externally hidden constant`, replacing its external declaration in place: LLVM can
+/// then fold table loads and bounds checks without LTO while emitting no duplicate `.rodata`
+/// bytes. Symbols the shard does not declare, already defines, or declares as another kind are
+/// left untouched.
+priv fn emit_mirror_shard_consts(mut assembly: compiler.ShardAssembly, move mirrors: Vec<MirroredConst>) fails { compiler.BodyGap } {
+    for mc in move mirrors {
+        let MirroredConst { sym, line } = move mc
+        if assembly.declares.contains_str(sym) && !assembly.definitions.contains_str(sym)
+            && assembly.decl_kinds.get_view(sym) is Option.Some(compiler.DeclKind.ExternalGlobal) {
+            compiler.shard_add_row(mut assembly, compiler.text_def_row(sym, move line, false))?
+        }
+    }
+}
+
+/// Emit `job.units` with the pool leaves `raw_idxs` names (none of them a member) as the
+/// bucket's candidate leaves, read in place from the borrowed `pool`. `pre[i]`, when `Some`, is
+/// unit `i`'s body already decoded against the same `rt_by_name` (the closed-world buffer walk's
+/// decode), moved in instead of decoding `job.units[i]` again; a `None` or missing slot decodes.
+priv fn emit_direct_run_bucket_core(
+    ctx: DirectWorkerCtx,
+    move job: DirectBucketJob,
+    mut skip_leaf_ids: Set<blood.link.UnitId>,
+    pool: DirectLeafPool,
+    raw_idxs: Vec<u64>,
+    move pre: Vec<Option<blood.link.DecodedClosed>>,
+) -> DirectBuiltShard fails { EmitFault } {
+    let locate = job.locate
+    let sanitizer = job.sanitizer
+    let optimized = job.optimized
+    let clmul_opt: ClmulOptimizationMode = if optimized { job.clmul_mode } else { .Disabled }
+    let sname = "shard_${job.bucket.label()}"
+    let assembly = compiler.ShardAssembly {}
+    let shared_seen = Map.new<str, str>()
+    let by_name = Map.with_capacity<str, u64>(job.units.len())
+    let private_ids = Set.with_capacity<blood.link.UnitId>(job.private_units.len())
+    for p in job.private_units { private_ids.insert(p); () }
+    let nu = job.units.len()
+    let ids: Vec<blood.link.UnitId> = Vec.with_capacity(nu)
+    let counted: Vec<bool> = Vec.with_capacity(nu)
+    let arena_cones: Vec<bool> = Vec.with_capacity(nu)
+    let frame_cones: Vec<bool> = Vec.with_capacity(nu)
+    let elide_heaps: Vec<bool> = Vec.with_capacity(nu)
+    let decs: Vec<blood.link.DecodedClosed> = Vec.with_capacity(nu)
+    let unit_sources = Map.new<u64, compiler.UnitSource>()
+    for u in move job.units {
+        let ui = ids.len()
+        if u.source is Option.Some(src) { unit_sources.insert(ui, src) }
+        by_name.insert(u.fname, ui)
+        ids.push(u.id)
+        counted.push(u.counted)
+        arena_cones.push(u.uses_arena_cone)
+        frame_cones.push(u.uses_frame_cone)
+        elide_heaps.push(u.elide_heap_deadline)
+        let got: Option<blood.link.DecodedClosed> = if ui < pre.len() { std.mem.replace<Option<blood.link.DecodedClosed>>(mut pre[ui], Option.None) } else { Option.None }
+        match move got {
+            Option.Some(d) => decs.push(move d)
+            Option.None => {
+                let refs = u.refs
+                decs.push(emit_decode_fn_unit(u.content, u.unit, u.unit_refs, move refs, ctx.rt_by_name)?)
+            }
+        }
+    }
+    let facts = if job.buf_facts_global {
+        emit_direct_buf_facts_from_job(job.ext_clean, job.ext_never_static)
+    } else {
+        emit_direct_buf_facts(ids, counted, decs, pool.cands, raw_idxs, private_ids, ctx.env.nominal_by_id)
+    }
+    let private_call_sites = emit_direct_private_buf_call_sites(ids, counted, decs, pool.cands, raw_idxs, private_ids, ctx.env.nominal_by_id)
+    // Both facts above read every raw leaf; `kept` names (in `raw_idxs` order) the pool leaves a
+    // unit may attach, and `leaf_idx` maps each one's id to its position in `kept`.
+    let nl = raw_idxs.len()
+    let kept: Vec<u64> = Vec.with_capacity(nl)
+    let leaf_idx = Map.with_capacity<blood.link.UnitId, u64>(nl)
+    if nl > 0 {
+        let acyclic = blood.link.direct_acyclic_leaf_ids_indexed(pool.cands, pool.calls, raw_idxs)
+        for pi in raw_idxs {
+            if acyclic.contains(pool.cands[pi].id) && pool.fit[pi] {
+                leaf_idx.insert(pool.cands[pi].id, kept.len())
+                kept.push(pi)
+            }
+        }
+    }
+    let clmul_plan = clmul_shard_plan(
+        ctx, clmul_opt, ids.view_of(), counted.view_of(),
+        decs.view_of(), pool, kept.view_of(),
+    )
+    let emitted_leaf_twins: Set<blood.link.UnitId> = Set.new()
+    let dec_slots: Vec<Option<blood.link.DecodedClosed>> = Vec.with_capacity(decs.len())
+    for d in move decs { dec_slots.push(Option.Some(move d)) }
+    let renders: u64 = 0
+    let shard_md = compiler.ShardMetadata.new()
+    let shard_glue = Set.new<str>()
+    let remaining_leaves: u64 = kept.len()
+    let rt_seeds: Vec<(blood.link.UnitId, u64)> = [(id, blood.link.rt_need_bit(h.need)) for h in DIRECT_RT_INLINE_HELPERS if ctx.env.rt_by_name.get_cloned(h.name) is Option.Some(id)]
+    // `by_name` is read-only below and its keys are distinct, so an index sort walks them in
+    // `str` order without copying a symbol.
+    let syms = by_name.keys_view(); let sym_idx = by_name.values_view()
+    let sym_order: Vec<u64> = [p for p in 0..syms.len]
+    sym_order.sort_unstable_by(|a: u64, b: u64| -> Ordering { syms[a].cmp(syms[b]) })
+    for pos in sym_order {
+        let sym = syms[pos]; let idx = sym_idx[pos]
+        let Option.Some(dec) = std.mem.replace<Option<blood.link.DecodedClosed>>(mut dec_slots[idx], Option.None) else { continue }
+        let ns_params = facts.never_static.get_cloned(ids[idx]) ?? 0u64
+        let steps = blood.link.step_count_flag(dec, counted[idx])
+        let sub_idxs: Vec<u64> = if remaining_leaves > 0 && !counted[idx] && steps is compiler.StepCount.Off {
+            let picked = emit_direct_pick_unit_leaf_idxs(ids[idx], dec.function, dec.refs, dec.types, ctx.env, kept, pool.calls, leaf_idx, skip_leaf_ids, rt_seeds.view_of())
+            [kept[li] for li in picked]
+        } else { [] }
+        let blood.link.DecodedClosed { function: dec_fn, refs: dec_refs, types: dec_types, .. } = move dec
+        let attached: Vec<blood.link.UnitId> = []
+        let leaf_twin_syms: Vec<(blood.link.UnitId, str)> = []
+        let self_sym: str = ""
+        let (rows, meta_shared) = {
+            let emitted = try {
+                // With no `sub_idxs` this is `direct_unit_input_with_env`, and the body moves in either way.
+                let built_u = blood.link.direct_unit_input_with_leaf_pool(
+                    ids[idx],
+                    move dec_fn, dec_refs, dec_types, steps, ctx.opts, ctx.rt_table, ctx.env,
+                    pool.cands, pool.calls, sub_idxs, skip_leaf_ids,
+                    blood.link.LeafPoolFilter.PreFiltered,
+                )?
+                let blood.link.DirectUnitWithLeaves { defs: built_defs, leaf_ids: built_leaf_ids } = built_u
+                for lid in built_leaf_ids { attached.push(lid) }
+                let debug_labels: Vec<(u32, str)> = []
+                if !ctx.debug_labels.is_empty() {
+                    for i in 0..built_defs.folded.len() {
+                        if built_defs.folded[i] is .Layout { id } && ctx.debug_labels.get_cloned(id) is .Some(name) {
+                            debug_labels.push((i.to_u32(), name))
+                        }
+                    }
+                }
+                let planned_clmul = clmul_unit_plan_for(
+                    clmul_plan, ids[idx], built_defs.folded.view_of(),
+                    built_defs.input.leaves.view_of(), emitted_leaf_twins,
+                )
+                let uin = blood.link.direct_unit_with_buf_facts(move built_defs, facts.clean, ns_params)
+                uin.debug_labels = move debug_labels
+                uin.uses_arena_cone = arena_cones[idx]
+                uin.uses_frame_cone = frame_cones[idx]
+                uin.elide_heap_deadline = elide_heaps[idx]
+                uin.internal_call_sites = private_call_sites.get_cloned(ids[idx]) ?? 0u64
+                if !(locate is compiler.LocateMode.Off) {
+                    uin.locate = locate
+                }
+                if sanitizer.is_enabled() {
+                    uin.sanitizer = sanitizer
+                }
+                if !optimized {
+                    uin.optimized = false
+                }
+                if unit_sources.remove(idx) is Option.Some(src) {
+                    uin.source = Option.Some(src)
+                }
+                for li in 0..uin.leaves.len() {
+                    if li < attached.len() {
+                        let k = leaf_idx.get_cloned(attached[li]) ?? fail compiler.BodyGap { reason: "an attached leaf is not in its shard's leaf table" }
+                        uin.leaves[li].source = pool.sources[kept[k]].clone()
+                    }
+                }
+                if private_ids.contains(ids[idx]) { self_sym = uin.self_sym.fn_sym.raw.clone() }
+                uin.clmul = move planned_clmul.plan
+                leaf_twin_syms = move planned_clmul.leaf_syms
+                let verified = emit_direct_verify_unit_in(
+                    move uin, attached.view_of(), ctx.env.label_by_id,
+                )?
+                emit_verified_direct_unit(move verified, mut shard_md, mut shard_glue)?
+            } catch {
+                std.Malformed { at: mat } => fail EmitFault.Malformed { item: emit_direct_unit_label(ids[idx], ctx.env.label_by_id, sym), at: mat }
+                compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: emit_direct_unit_label(ids[idx], ctx.env.label_by_id, sym), reason }
+            }
+            (emitted.rows, emitted.meta.shared)
+        }
+        // The attached leaves join `skip_leaf_ids` and are never picked again.
+        clmul_record_emitted_leaf_twins(
+            rows.view_of(), leaf_twin_syms.view_of(), mut emitted_leaf_twins,
+        )
+        for lid in attached {
+            if skip_leaf_ids.insert(lid) && remaining_leaves > 0 {
+                remaining_leaves -= 1
+            }
+        }
+        renders = renders + 1u64
+        try { compiler.check_unit_shared_syms(mut shared_seen, sym, meta_shared)? } catch {
+            compiler.BodyGap { reason } => fail EmitFault.SharedSymbolConflict { unit: sym.clone(), reason }
+        }
+        try {
+            for row in mut rows {
+                compiler.shard_internal_row(mut row, self_sym)
+                compiler.shard_add_row(mut assembly, row)?
+            }
+        } catch { compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: sname.clone(), reason } }
+    }
+    let (glue_defs, glue_support) = emit_extract_shard_glue(mut assembly)
+    try { emit_mirror_shard_consts(mut assembly, move job.const_mirrors)? } catch {
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: sname.clone(), reason }
+    }
+    let shard_ir = try { compiler.shard_finish(assembly, compiler.ShardConfig { target: ctx.target.clone() })? } catch {
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: sname.clone(), reason }
+    }
+    let bytes_hex = emit_bytes_hex(shard_ir)
+    let key = compiler.unit_blob_key("b2.unit-shard.v2", ctx.emitter, bytes_hex)
+    let glue_refs = emit_glue_refs(glue_defs)
+    let glue_index = blood.codec.pack(glue_refs)
+    let glue_digest: Option<blood.Hash> = if glue_defs.len() == 0 { Option.None } else { Option.Some(emit_direct_glue_index_key(glue_index.view_of())) }
+    DirectBuiltShard { glue_digest, bucket: job.bucket, name: sname, ir: shard_ir, bytes_hex, key, glue_defs, glue_refs, glue_support, renders }
+}

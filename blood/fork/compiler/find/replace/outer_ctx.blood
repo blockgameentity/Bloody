@@ -1,0 +1,1276 @@
+/// Enclosing-expression precedence contexts, parser gates, and lexical/trivia scanning helpers
+/// for `find --replace`.
+namespace blood.find;
+
+/// Immediate precedence constraint imposed by the enclosing expression on a replacement site.
+@derive(Copy)
+enum OuterCtx {
+    Free
+    Assert
+    Condition
+    Index
+    Range
+    Coalesce { right: bool }
+    TryOperand
+    IsBase
+    Binary { op: std.meta.BinOp, right: bool }
+    Unary { op: std.meta.UnOp }
+    Postfix { propagate: bool }
+}
+
+/// Parser gates inherited from enclosing syntax across unparenthesized transparent wrappers.
+@derive(Copy, std.Eq)
+struct OuterGates {
+    /// `constructors = false`: brace initializers, trailing closures, and braced `is`
+    /// patterns must be parenthesized so `{` or trailing `|` is not rejected or misparsed.
+    no_struct: bool = false
+    /// Leftmost unparenthesized operand of `assert`: leading `.`, `move`, and tokens outside
+    /// `assert_operand_start` must be parenthesized.
+    assert_head: bool = false
+    /// Leftmost unparenthesized operand where the parser consumes a leading `move` as a binder
+    /// (`for ... in`, positional call/closure args, and `provide { ... }` wiring items with `Read`
+    /// convention): wrapping preserves the enclosing binder instead of flipping it to `Move`.
+    no_move_head: bool = false
+    /// Leftmost unparenthesized operand where a leading `{` is rejected (`requires` in
+    /// `parse_contracts`) or ends the operand early (`try expr` in `parse_try_kind`).
+    no_brace_head: bool = false
+    /// Leftmost unparenthesized operand of `fail` or `try`: both parse as plain variables
+    /// before `||`, `is`, or a leading newline, so wrap to keep `Fail`/`TryResult` parsing intact.
+    fail_head: bool = false
+    /// Leftmost unparenthesized operand where a leading newline ends or cancels the enclosing form
+    /// (`return` / `break` `control_value`, `defer` / `errdefer`).
+    no_newline_head: bool = false
+    /// Leftmost unparenthesized body of any `try ... catch` arm (`parse_arms` consumes a leading
+    /// `?` before checking whether the pattern is an unguarded wildcard `_ => ?`).
+    no_question_head: bool = false
+    /// Non-tail statement in a block that can follow a semicolon-less expression or `let`:
+    /// `parse_brace_rest` refuses a newline-leading tight `-` (`TIGHT_MINUS_STMT_MSG` /
+    /// `CATCH_MINUS_STMT_MSG`), so a replacement starting with tight `-` must be parenthesized
+    /// when `newline_after_prev_expr` holds.
+    no_tight_minus_head: bool = false
+    /// Leftmost unparenthesized head of a block statement or block tail where a leading `; ` is
+    /// valid syntax; independent of `no_tight_minus_head`, so `defer`/`errdefer`/`let ... else`
+    /// exempt edges and block tails keep bare `-b` bare yet still emit `; ` when precedence or an
+    /// existing `(` starts the replacement with `(` after a newline-`(` consumer (`scope`,
+    /// `with_timeout`, `continue`).
+    allow_stmt_sep: bool = false
+    /// Rightmost unparenthesized operand where a trailing bare `return` or `break` is rejected
+    /// because the enclosing parser ends in `Tok.End` rather than `}`, `;`, `,`, `)`, or newline
+    /// (for example `${...}` interpolation holes parsed by `string_braced_expr`).
+    no_bare_control: bool = false
+    /// `RangeAllow.Stop`: unparenthesized `a..b` / `a..=b` (including inside an assignment RHS
+    /// such as `a[r = 1..5]`) would split the enclosing index, slice, or `for` header.
+    no_range: bool = false
+    /// Direct operand of prefix unary `-` (tracked monotonically so shared DAG joins onto
+    /// `OuterCtx` cannot lose `under_neg` propagation down an unparenthesized postfix chain).
+    neg_direct: bool = false
+    /// Leftmost postfix chain directly beneath prefix unary `-` (such as `-wrap(5i64).abs()`):
+    /// a numeric literal or negated expression would fuse with `-` as `(-5i64).abs()`.
+    under_neg: bool = false
+}
+
+/// Sound under-approximation of `constructors == false` (`Unknown < AlwaysFalse < MayTrue`):
+/// unlike `OuterGates.no_struct` (which over-approximates to *add* parens), `AlwaysFalse` holds
+/// only when every incoming enclosing context provably passes `constructors = false`, so it is
+/// safe to *suppress* wrapping contextual names and `is` patterns before `{` / `(`.
+@derive(Eq, Copy)
+enum CtorMode { Unknown, AlwaysFalse, MayTrue }
+
+priv fn ctor_join(a: CtorMode, b: CtorMode) -> CtorMode {
+    match (a, b) {
+        (CtorMode.Unknown, other) | (other, CtorMode.Unknown) => other
+        (CtorMode.AlwaysFalse, CtorMode.AlwaysFalse) => CtorMode.AlwaysFalse
+        _ => CtorMode.MayTrue
+    }
+}
+
+/// Immediate enclosing precedence plus inherited parser gates for one expression site.
+@derive(Copy)
+struct OuterSlot {
+    ctx: OuterCtx
+    gates: OuterGates
+    ctor: CtorMode = CtorMode.Unknown
+    /// First-statement prev-statement state when this node is a folded continuation `Block`:
+    /// `0` unseen, `1` reached only as an exempt prefix body (`defer`, `errdefer`, explicit
+    /// `let ... else`), `2` reached from a normal statement context. Joined as a max lattice so
+    /// any non-exempt parent defeats the exemption.
+    first_no_prev: u8 = 0u8
+    /// Precomputed `meta_exempt_blocks(d)[i]` flag for the active worklist.
+    exempt_block: bool = false
+    /// Whether `exempt_block` has been populated for the active worklist's slots.
+    exempt_ready: bool = false
+    /// Precomputed `meta_non_stmt_blocks(d, spans, open)[i]` flag for the active worklist: synthetic
+    /// non-statement lowering `Block`s (collection, string-interpolation, and tagged-format)
+    /// withhold all statement gates from their statements and tail.
+    non_stmt_block: bool = false
+    /// Whether this expression is reachable strictly inside a quote node (monotone join).
+    priv in_quote: bool = false
+}
+
+priv fn is_quote_expr(node: std.meta.ExprNode) -> bool {
+    node is .Quote | .Quoted | .QuoteRead | .QuoteLet
+}
+
+priv fn mark_in_quote(
+    mut slots: Vec<OuterSlot>,
+    parent: u64,
+    child: u64,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    if child == parent || child >= slots.len() || slots[child].in_quote { return }
+    slots[child].in_quote = true
+    if !in_work[child] {
+        in_work[child] = true
+        work.push(child)
+    }
+}
+
+priv fn mark_quote_child(
+    mut slots: Vec<OuterSlot>,
+    parent: u64,
+    child: u64,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    mark_may_true(mut slots, parent, child, mut work, mut in_work)
+    mark_in_quote(mut slots, parent, child, mut work, mut in_work)
+}
+
+priv fn mark_quote_name(
+    mut slots: Vec<OuterSlot>,
+    parent: u64,
+    name: std.meta.QuoteName,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    if name is .Splice { expr } {
+        mark_quote_child(mut slots, parent, expr.id, mut work, mut in_work)
+    }
+}
+
+/// Mark every `std.meta.Expr` referenced by `tree` as strictly inside a quote.
+/// Returns `false` if `tree` exceeds `blood.MAX_PARSE_DEPTH` so callers fail closed.
+priv fn mark_quote_tree(
+    mut slots: Vec<OuterSlot>,
+    parent: u64,
+    tree: std.meta.QuoteTree,
+    depth: u64,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) -> bool {
+    if depth > blood.MAX_PARSE_DEPTH.to_u64() { return false }
+    let next = depth + 1
+    match tree {
+        .Splice { expr } | .Block { stmts: expr } => {
+            mark_quote_child(mut slots, parent, expr.id, mut work, mut in_work)
+            true
+        }
+        .Binary { lhs, rhs, .. } => {
+            mark_quote_tree(mut slots, parent, lhs, next, mut work, mut in_work)
+                && mark_quote_tree(mut slots, parent, rhs, next, mut work, mut in_work)
+        }
+        .Field { base, field } => {
+            mark_quote_name(mut slots, parent, field, mut work, mut in_work)
+            mark_quote_tree(mut slots, parent, base, next, mut work, mut in_work)
+        }
+        .Method { base, member, args } => {
+            mark_quote_name(mut slots, parent, member, mut work, mut in_work)
+            mark_quote_child(mut slots, parent, args.id, mut work, mut in_work)
+            mark_quote_tree(mut slots, parent, base, next, mut work, mut in_work)
+        }
+        .Call { callee: a, args: b } | .Record { ty: a, fields: b } => {
+            mark_quote_child(mut slots, parent, a.id, mut work, mut in_work)
+            mark_quote_child(mut slots, parent, b.id, mut work, mut in_work)
+            true
+        }
+        .Match { scrutinee, arms } => {
+            mark_quote_child(mut slots, parent, arms.id, mut work, mut in_work)
+            mark_quote_tree(mut slots, parent, scrutinee, next, mut work, mut in_work)
+        }
+        .Let { ty, value, body, .. } => {
+            mark_quote_child(mut slots, parent, ty.id, mut work, mut in_work)
+            mark_quote_tree(mut slots, parent, value, next, mut work, mut in_work)
+                && mark_quote_tree(mut slots, parent, body, next, mut work, mut in_work)
+        }
+        .Lit | .Local => true
+    }
+}
+
+priv fn free_outer_slot() -> OuterSlot {
+    OuterSlot { ctx: OuterCtx.Free, gates: OuterGates {}, ctor: CtorMode.Unknown }
+}
+
+/// Whether `g` sets any outer-paren gate besides `no_tight_minus_head` and `allow_stmt_sep`,
+/// which callers resolve with `newline_after_prev_expr` and statement-separator checks instead
+/// of asking `needs_outer_parens_at` to parse the text.
+priv fn gates_have_outer(g: OuterGates) -> bool {
+    g.no_struct || g.assert_head || g.no_move_head || g.no_brace_head || g.fail_head
+        || g.no_newline_head || g.no_question_head || g.no_bare_control || g.no_range
+        || g.neg_direct || g.under_neg
+}
+
+priv fn gates_empty(g: OuterGates) -> bool {
+    !gates_have_outer(g) && !g.no_tight_minus_head && !g.allow_stmt_sep
+}
+
+priv fn gates_or(a: OuterGates, b: OuterGates) -> OuterGates {
+    OuterGates {
+        no_struct: a.no_struct || b.no_struct,
+        assert_head: a.assert_head || b.assert_head,
+        no_move_head: a.no_move_head || b.no_move_head,
+        no_brace_head: a.no_brace_head || b.no_brace_head,
+        fail_head: a.fail_head || b.fail_head,
+        no_newline_head: a.no_newline_head || b.no_newline_head,
+        no_question_head: a.no_question_head || b.no_question_head,
+        no_tight_minus_head: a.no_tight_minus_head || b.no_tight_minus_head,
+        allow_stmt_sep: a.allow_stmt_sep || b.allow_stmt_sep,
+        no_bare_control: a.no_bare_control || b.no_bare_control,
+        no_range: a.no_range || b.no_range,
+        neg_direct: a.neg_direct || b.neg_direct,
+        under_neg: a.under_neg || b.under_neg,
+    }
+}
+
+priv fn both_gates_of(g: OuterGates) -> OuterGates {
+    OuterGates { no_struct: g.no_struct, no_range: g.no_range, no_bare_control: g.no_bare_control }
+}
+
+priv fn left_gates_of(g: OuterGates) -> OuterGates {
+    OuterGates {
+        no_struct: g.no_struct,
+        assert_head: g.assert_head,
+        no_move_head: g.no_move_head,
+        no_brace_head: g.no_brace_head,
+        fail_head: g.fail_head,
+        no_newline_head: g.no_newline_head,
+        no_question_head: g.no_question_head,
+        no_tight_minus_head: g.no_tight_minus_head,
+        allow_stmt_sep: g.allow_stmt_sep,
+        no_range: g.no_range,
+    }
+}
+
+priv fn postfix_gates_of(g: OuterGates) -> OuterGates {
+    OuterGates {
+        no_struct: g.no_struct,
+        assert_head: g.assert_head,
+        no_move_head: g.no_move_head,
+        no_brace_head: g.no_brace_head,
+        fail_head: g.fail_head,
+        no_newline_head: g.no_newline_head,
+        no_question_head: g.no_question_head,
+        no_tight_minus_head: g.no_tight_minus_head,
+        allow_stmt_sep: g.allow_stmt_sep,
+        no_range: g.no_range,
+        under_neg: g.under_neg || g.neg_direct,
+    }
+}
+
+priv fn range_arg_gates(g: OuterGates, is_first: bool) -> OuterGates {
+    OuterGates {
+        no_struct: g.no_struct,
+        assert_head: is_first && g.assert_head,
+        no_move_head: is_first && g.no_move_head,
+        no_brace_head: is_first && g.no_brace_head,
+        fail_head: is_first && g.fail_head,
+        no_newline_head: is_first && g.no_newline_head,
+        no_question_head: is_first && g.no_question_head,
+        no_tight_minus_head: is_first && g.no_tight_minus_head,
+        allow_stmt_sep: is_first && g.allow_stmt_sep,
+        no_bare_control: !is_first && g.no_bare_control,
+        no_range: true,
+    }
+}
+
+priv fn ctx_eq(a: OuterCtx, b: OuterCtx) -> bool {
+    match (a, b) {
+        (OuterCtx.Free, OuterCtx.Free) | (OuterCtx.Assert, OuterCtx.Assert)
+        | (OuterCtx.Condition, OuterCtx.Condition) | (OuterCtx.Index, OuterCtx.Index)
+        | (OuterCtx.Range, OuterCtx.Range) | (OuterCtx.TryOperand, OuterCtx.TryOperand)
+        | (OuterCtx.IsBase, OuterCtx.IsBase) => true
+        (OuterCtx.Coalesce { right: ra }, OuterCtx.Coalesce { right: rb }) => ra == rb
+        (OuterCtx.Postfix { propagate: pa }, OuterCtx.Postfix { propagate: pb }) => pa == pb
+        (OuterCtx.Binary { op: oa, right: ra }, OuterCtx.Binary { op: ob, right: rb }) => ra == rb && blood.pratt_binop_spelling(oa) == blood.pratt_binop_spelling(ob)
+        (OuterCtx.Unary { op: oa }, OuterCtx.Unary { op: ob }) => blood.pratt_unop_spelling(oa) == blood.pratt_unop_spelling(ob)
+        _ => false
+    }
+}
+
+priv fn skip_ws_fwd(s: str, at: u64) -> u64 {
+    loop (i: u64 = at) { if i < s.len && is_ascii_ws(s.byte(i)) { continue(i + 1u64) } else { break i } }
+}
+
+priv fn skip_ws_bwd(s: str, at: u64) -> u64 {
+    let start = if at > s.len { s.len } else { at }
+    loop (i: u64 = start) { if i > 0u64 && is_ascii_ws(s.byte(i - 1u64)) { continue(i - 1u64) } else { break i } }
+}
+
+/// Skip ASCII whitespace and `//` line comments forward from a token boundary `at` within `limit`,
+/// matching `parse_lex` (space, 9..=13, and `//` terminated by either LF or CR).
+/// Blood has no block comments, and LF/CR cannot occur inside a multi-byte UTF-8 sequence.
+priv fn skip_trivia_fwd(s: str, at: u64, limit: u64) -> u64 {
+    let end = if limit > s.len { s.len } else { limit }
+    let i = if at > end { end } else { at }
+    while i < end {
+        let b = s.byte(i)
+        if is_ascii_ws(b) {
+            i = i + 1u64
+        } else if b == '/' && i + 1u64 < end && s.byte(i + 1u64) == '/' {
+            i = i + 2u64
+            while i < end && s.byte(i) != 10u8 && s.byte(i) != 13u8 { i = i + 1u64 }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn has_newline_before_token(s: str) -> bool {
+    let tok = skip_trivia_fwd(s, 0u64, s.len)
+    let i: u64 = 0u64
+    while i < tok {
+        let b = s.byte(i)
+        if b == 10u8 || b == 13u8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn first_non_ws_byte(s: str) -> u8 {
+    let i = skip_ws_fwd(s, 0u64)
+    if i < s.len { s.byte(i) } else { 0u8 }
+}
+
+priv fn last_non_ws_byte(s: str) -> u8 {
+    let i = skip_ws_bwd(s, s.len)
+    if i > 0u64 { s.byte(i - 1u64) } else { 0u8 }
+}
+
+priv fn only_delim_and_trivia(body: str, lo: u64, hi: u64, delim: u8) -> bool {
+    if hi < lo || hi > body.len { return false }
+    let i = skip_trivia_fwd(body, lo, hi)
+    while i < hi {
+        if body.byte(i) != delim { return false }
+        i = skip_trivia_fwd(body, i + 1u64, hi)
+    }
+    true
+}
+
+priv fn starts_at_parent(body: str, plo: u64, clo: u64) -> bool {
+    only_delim_and_trivia(body, plo, clo, '(')
+}
+
+priv fn ends_at_parent(body: str, chi: u64, phi: u64) -> bool {
+    only_delim_and_trivia(body, chi, phi, ')')
+}
+
+priv fn same_span(spans: Vec<blood.ingest.ExprSpan>, a: u64, b: u64) -> bool {
+    match (span_of(spans, a, a), span_of(spans, b, b)) {
+        (.Some((alo, ahi)), .Some((blo, bhi))) => alo == blo && ahi == bhi
+        _ => false
+    }
+}
+
+priv fn surface_same_span_idx(t: blood.Surface, ai: u64, bi: u64) -> bool {
+    if ai >= t.exprs.len() || bi >= t.exprs.len() { return false }
+    let sa = t.exprs[ai].span
+    let sb = t.exprs[bi].span
+    sa.lo == sb.lo && sa.hi == sb.hi && sa.hi > sa.lo
+}
+
+priv fn surface_same_span(t: blood.Surface, a: blood.SurfaceExprId, b: blood.SurfaceExprId) -> bool {
+    surface_same_span_idx(t, a.index(), b.index())
+}
+
+priv fn lex_last_two_toks_adj(body: view str, lo: u64, hi: u64) -> Option<(Option<blood.Tok>, blood.Tok, bool)> {
+    if hi <= lo || hi > body.len || !std.text.is_char_boundary(body, lo) || !std.text.is_char_boundary(body, hi) {
+        return Option.None
+    }
+    let toks: Vec<blood.LexToken> = try { blood.parse_lex_for_parse(body[lo..hi])? } catch { blood.Rejected { .. } => return Option.None }
+    let n = toks.len()
+    if n == 0u64 { return Option.None }
+    let i = n - 1u64
+    while i > 0u64 && (toks[i].kind is blood.Tok.End | blood.Tok.Doc) { i = i - 1u64 }
+    if toks[i].kind is blood.Tok.End | blood.Tok.Doc { return Option.None }
+    let prev: Option<blood.Tok> = Option.None
+    let touching = false
+    if i > 0u64 {
+        let p = i - 1u64
+        while p > 0u64 && (toks[p].kind is blood.Tok.End | blood.Tok.Doc) { p = p - 1u64 }
+        if !(toks[p].kind is blood.Tok.End | blood.Tok.Doc) {
+            prev = Option.Some(toks[p].kind)
+            touching = p + 1u64 == i && toks[p].span.hi == toks[i].span.lo
+        }
+    }
+    Option.Some((prev, toks[i].kind, touching))
+}
+
+priv fn lex_last_two_toks(body: str, lo: u64, hi: u64) -> Option<(Option<blood.Tok>, blood.Tok)> {
+    match lex_last_two_toks_adj(body, lo, hi) {
+        .Some((prev, last, _)) => Option.Some((prev, last))
+        .None => Option.None
+    }
+}
+
+priv fn lex_last_tok(body: str, lo: u64, hi: u64) -> Option<blood.Tok> {
+    match lex_last_two_toks(body, lo, hi) {
+        .Some((_, last)) => Option.Some(last)
+        .None => Option.None
+    }
+}
+
+priv fn is_hoist_recur_block(d: blood.Def, stmts: Vec<std.meta.Expr>, has_tail: bool, tail: std.meta.Expr) -> bool {
+    let n = d.exprs.len()
+    has_tail && stmts.len() == 1u64 && stmts[0].id < n && tail.id < n
+        && (d.exprs[stmts[0].id] is std.meta.ExprNode.Assign)
+        && (d.exprs[tail.id] is std.meta.ExprNode.Recur)
+}
+
+/// Narrow the left bracket scan bound for a hoisted index starting at `lo` (inside `blo..`) to
+/// the end of the enclosing `Index.base` along `lbody`'s `Let` / `Assign` / `Index` / `Field`
+/// chain, falling back to `blo` when unavailable.
+priv fn hoist_bracket_scan_lo(
+    d: blood.Def,
+    spans: Vec<blood.ingest.ExprSpan>,
+    lbody: u64,
+    blo: u64,
+    lo: u64,
+) -> u64 {
+    let n = d.exprs.len()
+    let cur = lbody
+    let steps: u64 = 0u64
+    while cur < n && steps < n {
+        steps = steps + 1u64
+        match d.exprs[cur] {
+            std.meta.ExprNode.Let { body: next, .. } => cur = next.id
+            std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+                if is_hoist_recur_block(d, stmts, has_tail, tail) { cur = stmts[0].id } else { return blo }
+            }
+            std.meta.ExprNode.Assign { place, .. } => {
+                let p = place.id
+                let psteps: u64 = 0u64
+                while p < n && psteps < n {
+                    psteps = psteps + 1u64
+                    match d.exprs[p] {
+                        std.meta.ExprNode.Index { base, .. } => {
+                            if span_of(spans, base.id, base.id) is .Some((_, base_hi)) {
+                                if base_hi >= blo && base_hi <= lo { return base_hi }
+                            }
+                            p = base.id
+                        }
+                        std.meta.ExprNode.Field { base, .. } => p = base.id
+                        _ => return blo
+                    }
+                }
+                return blo
+            }
+            _ => return blo
+        }
+    }
+    blo
+}
+
+priv fn span_in_brackets(
+    d: blood.Def,
+    spans: Vec<blood.ingest.ExprSpan>,
+    body: str,
+    lbody: u64,
+    blo: u64,
+    bhi: u64,
+    id: u64,
+) -> bool {
+    let .Some((lo, hi)) = span_of(spans, id, id) else { return false }
+    if lo < blo || hi > bhi || bhi > body.len { return false }
+    let after = skip_trivia_fwd(body, hi, bhi)
+    if after >= bhi || body.byte(after) != ']' { return false }
+    let scan_lo = hoist_bracket_scan_lo(d, spans, lbody, blo, lo)
+    match lex_last_tok(body, scan_lo, lo) {
+        .Some(blood.Tok.Punct { p: blood.Punct.LBracket }) => true
+        _ => false
+    }
+}
+
+priv fn text_span_wrapped(whole: str, span: blood.TextSpan) -> bool {
+    match slice_span(whole, span.lo.to_u64(), span.hi.to_u64()) {
+        .Some(seg) => first_non_ws_byte(seg) == '(' && wrapped(seg)
+        .None => false
+    }
+}
+
+/// Cached check of whether expression `i`'s span in `body` is enclosed by matching `(...)`.
+/// Cache codes: `0` unknown, `1` unwrapped, `2` wrapped.
+priv fn node_is_wrapped(body: str, spans: Vec<blood.ingest.ExprSpan>, i: u64, mut cache: Vec<u8>) -> bool {
+    if i >= cache.len() { return false }
+    let c = cache[i]
+    if c != 0u8 { return c == 2u8 }
+    let res = match span_of(spans, i, i) {
+        .Some((lo, hi)) => match slice_span(body, lo, hi) {
+            .Some(seg) => first_non_ws_byte(seg) == '(' && wrapped(seg)
+            .None => false
+        }
+        .None => false
+    }
+    cache[i] = if res { 2u8 } else { 1u8 }
+    res
+}
+
+priv fn starts_with_range_op(body: str, at: u64, limit: u64) -> bool {
+    if limit > body.len || at > limit { return false }
+    let i = skip_trivia_fwd(body, at, limit)
+    i + 1u64 < limit && body.byte(i) == '.' && body.byte(i + 1u64) == '.'
+}
+
+priv fn has_range_dots(body: view str, lo: u64, hi: u64) -> bool {
+    let i = lo
+    while i + 1u64 < hi {
+        if body.byte(i) == '.' && body.byte(i + 1u64) == '.' { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Range operator (`..` or touching `..=`) at the end of `body[lo..hi]`, ignoring trailing
+/// whitespace, comments, and `Tok.Doc` / `Tok.End` (matching `blood.eat_range_op`).
+priv fn trailing_range_kind(body: view str, lo: u64, hi: u64) -> Option<blood.RangeKind> {
+    if hi <= lo || hi > body.len || !has_range_dots(body, lo, hi) { return Option.None }
+    let .Some((prev, last, touching)) = lex_last_two_toks_adj(body, lo, hi) else { return Option.None }
+    if last is blood.Tok.Punct { p: blood.Punct.Range } { return Option.Some(blood.RangeKind.HalfOpen) }
+    if !touching || !(last is blood.Tok.Punct { p: blood.Punct.Assign }) { return Option.None }
+    match prev {
+        .Some(blood.Tok.Punct { p: blood.Punct.Range }) => Option.Some(blood.RangeKind.Inclusive)
+        _ => Option.None
+    }
+}
+
+priv fn ends_with_range_op(body: view str, lo: u64, hi: u64) -> bool {
+    trailing_range_kind(body, lo, hi).is_some()
+}
+
+/// Mark `child` as reachable from a `constructors = true` context without adding outer gates.
+priv fn mark_may_true(
+    mut slots: Vec<OuterSlot>,
+    parent: u64,
+    child: u64,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    merge_slot(mut slots, parent, child, OuterCtx.Free, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work)
+}
+
+priv fn mark_list_item_may_true(
+    mut slots: Vec<OuterSlot>,
+    parent: u64,
+    item: std.meta.ListItem,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    match item {
+        std.meta.ListItem.Value { expr } => mark_may_true(mut slots, parent, expr.id, mut work, mut in_work)
+        std.meta.ListItem.Keyed { key, value } => {
+            mark_may_true(mut slots, parent, key.id, mut work, mut in_work)
+            mark_may_true(mut slots, parent, value.id, mut work, mut in_work)
+        }
+    }
+}
+
+/// Whether `text` starting at `at` (skipping leading trivia) begins with exact ASCII word `kw`.
+priv fn starts_with_word_at(text: str, at: u64, limit: u64, kw: str) -> bool {
+    let lim = if limit > text.len { text.len } else { limit }
+    if at > lim { return false }
+    let p = skip_trivia_fwd(text, at, lim)
+    if p + kw.len > lim { return false }
+    for k in 0..kw.len {
+        if text.byte(p + k) != kw.byte(k) { return false }
+    }
+    p + kw.len == lim || !blood.lex_word_byte(text.byte(p + kw.len))
+}
+
+priv fn span_starts_with_kw(body: str, spans: Vec<blood.ingest.ExprSpan>, i: u64, kw: str) -> bool {
+    match span_of(spans, i, i) {
+        .Some((lo, hi)) => starts_with_word_at(body, lo, hi, kw)
+        .None => false
+    }
+}
+
+/// Monotone lattice join into `slots[child]` (height 2 on `OuterCtx`:
+/// `Free < other < Postfix { propagate: true }`, height 13 bitwise OR on `OuterGates`, height 2
+/// on `CtorMode`: `Unknown < AlwaysFalse < MayTrue`, height 2 on `first_no_prev`: `0 < 1 < 2`,
+/// height 1 on `in_quote`: `false < true`).
+/// Enqueues `child` at most 20 times, so propagation terminates in O(n) independent of arena order.
+priv fn merge_slot(
+    mut slots: Vec<OuterSlot>,
+    parent: u64,
+    child: u64,
+    next_ctx: OuterCtx,
+    next_gates: OuterGates,
+    next_ctor: CtorMode,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    merge_slot_reach(mut slots, parent, child, next_ctx, next_gates, next_ctor, 2u8, mut work, mut in_work)
+}
+
+/// Merge an exempt continuation edge (`reach = 1`): the child `Block`'s first statement follows
+/// `defer`, `errdefer`, or an explicit `let ... else` block, where the parser clears `prev_stmt`.
+priv fn merge_slot_exempt_first(
+    mut slots: Vec<OuterSlot>,
+    parent: u64,
+    child: u64,
+    next_ctx: OuterCtx,
+    next_gates: OuterGates,
+    next_ctor: CtorMode,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    merge_slot_reach(mut slots, parent, child, next_ctx, next_gates, next_ctor, 1u8, mut work, mut in_work)
+}
+
+priv fn merge_slot_reach(
+    mut slots: Vec<OuterSlot>,
+    parent: u64,
+    child: u64,
+    next_ctx: OuterCtx,
+    next_gates: OuterGates,
+    next_ctor: CtorMode,
+    reach: u8,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    if child == parent || child >= slots.len() { return }
+    let cur = slots[child]
+    let joined_ctx: OuterCtx = if cur.ctx is OuterCtx.Free {
+        next_ctx
+    } else if next_ctx is OuterCtx.Free || ctx_eq(cur.ctx, next_ctx) {
+        cur.ctx
+    } else {
+        OuterCtx.Postfix { propagate: true }
+    }
+    let joined_gates = gates_or(cur.gates, next_gates)
+    let joined_ctor = ctor_join(cur.ctor, next_ctor)
+    let joined_first = if cur.first_no_prev > reach { cur.first_no_prev } else { reach }
+    let joined_quote = cur.in_quote || (parent < slots.len() && slots[parent].in_quote)
+    if !ctx_eq(cur.ctx, joined_ctx) || cur.gates != joined_gates || cur.ctor != joined_ctor || cur.first_no_prev != joined_first || cur.in_quote != joined_quote {
+        slots[child] = OuterSlot { ctx: joined_ctx, gates: joined_gates, ctor: joined_ctor, first_no_prev: joined_first, exempt_block: cur.exempt_block, exempt_ready: cur.exempt_ready, non_stmt_block: cur.non_stmt_block, in_quote: joined_quote }
+        if !in_work[child] {
+            in_work[child] = true
+            work.push(child)
+        }
+    }
+}
+
+priv fn call_arg_ctx(
+    d: blood.Def,
+    parent: u64,
+    callee: std.meta.Def,
+    has_member: bool,
+    member: str,
+    args: Vec<std.meta.CallArg>,
+    arg_idx: u64,
+    spans: Vec<blood.ingest.ExprSpan>,
+    body: str,
+) -> OuterCtx {
+    let child = args[arg_idx].value.id
+    if span_of(spans, parent, parent) is .Some((plo, phi)) && span_of(spans, child, child) is .Some((clo, chi)) {
+        // A same-span synthetic multi-arg call (`format_show(shown, mut buffer)` whose parent
+        // span equals the interpolation hole) has no trailing `.member(...)`, `(...)`, or `..`
+        // token after `shown`, so it must not take the postfix/range context.
+        if arg_idx == 0u64 && starts_at_parent(body, plo, clo) && !ends_at_parent(body, chi, phi) {
+            return if starts_with_range_op(body, chi, phi) { OuterCtx.Range } else { OuterCtx.Postfix { propagate: false } }
+        }
+        if arg_idx == 1u64 && args.len() == 2u64 && ends_at_parent(body, chi, phi) {
+            let gap_lo = match span_of(spans, args[0].value.id, args[0].value.id) {
+                .Some((_, a_hi)) if a_hi >= plo && a_hi <= clo => a_hi
+                _ => plo
+            }
+            if ends_with_range_op(body, gap_lo, clo) { return OuterCtx.Range }
+        }
+        return OuterCtx.Free
+    }
+    if arg_idx == 0u64 && callee.id < d.refs.len() {
+        match d.refs[callee.id] {
+            blood.DefRef.Open => if !has_member { return OuterCtx.Postfix { propagate: false } }
+            blood.DefRef.SelfRef => if has_member && blood.builtin_self_member(member) { return OuterCtx.Postfix { propagate: false } }
+            _ => ()
+        }
+    }
+    OuterCtx.Free
+}
+
+/// Whether `args`' last argument is a trailing closure of `call_id` written with `{` or `|`.
+priv fn meta_call_trailing_closure(
+    d: blood.Def,
+    spans: Vec<blood.ingest.ExprSpan>,
+    body: str,
+    call_id: u64,
+    args: Vec<std.meta.CallArg>,
+    is_block: bool,
+) -> bool {
+    if args.len() == 0u64 { return false }
+    let lid = args[args.len() - 1u64].value.id
+    if lid >= d.exprs.len() { return false }
+    match d.exprs[lid] {
+        std.meta.ExprNode.Closure { closure } => {
+            let ok = if is_block { closure.spelling is std.meta.ClosureSpelling.Block } else { closure.spelling is std.meta.ClosureSpelling.Pipe }
+            if !ok { return false }
+        }
+        _ => return false,
+    }
+    let .Some((clo, chi)) = span_of(spans, lid, lid) else { return false }
+    let .Some((_, phi)) = span_of(spans, call_id, call_id) else { return false }
+    let lead: u8 = if is_block { '{' } else { '|' }
+    chi == phi && clo < body.len && body.byte(clo) == lead
+}
+
+/// Whether the last argument of a call-like expression is a trailing `|...|` or `{...}` closure.
+priv fn trailing_call_flags(
+    d: blood.Def,
+    spans: Vec<blood.ingest.ExprSpan>,
+    body: str,
+    call_id: u64,
+    args: Vec<std.meta.CallArg>,
+) -> (bool, bool) {
+    let pipe = args.len() > 0u64 && meta_call_trailing_closure(d, spans, body, call_id, args, false)
+    let block = args.len() > 0u64 && !pipe && meta_call_trailing_closure(d, spans, body, call_id, args, true)
+    (pipe, block)
+}
+
+priv fn propagate_outer_node(
+    d: blood.Def,
+    spans: Vec<blood.ingest.ExprSpan>,
+    open: [blood.Open],
+    body: str,
+    i: u64,
+    mut slots: Vec<OuterSlot>,
+    mut wrapped_cache: Vec<u8>,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    if slots.len() > 0u64 && !slots[0u64].exempt_ready {
+        let flags = meta_exempt_blocks(d)
+        let non_stmt = meta_non_stmt_blocks(d, spans, open)
+        for k in 0..slots.len() {
+            let s = slots[k]
+            let exempt = k < flags.len() && flags[k]
+            let non_stmt_k = k < non_stmt.len() && non_stmt[k]
+            slots[k] = OuterSlot { ctx: s.ctx, gates: s.gates, ctor: s.ctor, first_no_prev: s.first_no_prev, exempt_block: exempt, exempt_ready: true, non_stmt_block: non_stmt_k, in_quote: s.in_quote }
+        }
+    }
+    if propagate_outer_same_span(d, spans, body, i, mut slots, mut work, mut in_work) { return }
+    let cur = slots[i]
+    // Check wrappedness on the *parent* rather than the child: a parenthesized intermediate node
+    // keeps its own `(...)` around its descendants, while a parenthesized match site's own span
+    // includes those `(...)` and gets overwritten when replaced, so it still inherits outer gates.
+    let i_wrapped = if gates_empty(cur.gates) && !(cur.ctor is CtorMode.AlwaysFalse) { false } else { node_is_wrapped(body, spans, i, mut wrapped_cache) }
+    let g = if i_wrapped { OuterGates {} } else { cur.gates }
+    let cur_ctor = if i_wrapped { CtorMode.MayTrue } else { cur.ctor }
+    if !propagate_outer_gated_node(d, spans, body, i, g, cur_ctor, mut slots, mut work, mut in_work) {
+        propagate_outer_body_node(d, spans, i, g, cur_ctor, mut slots, mut work, mut in_work)
+    }
+}
+
+priv fn propagate_outer_same_span(
+    d: blood.Def,
+    spans: Vec<blood.ingest.ExprSpan>,
+    body: str,
+    i: u64,
+    mut slots: Vec<OuterSlot>,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) -> bool {
+    let n = d.exprs.len()
+    let cur = slots[i]
+    // Same-span synthetic wrappers (`catch`'s `Propagate`, `inclusive_for_bound`'s 1-arg `Call`,
+    // and `expr_hoist_compound`'s `Let`)
+    // share the exact bytes of their wrapped body, so forward `cur` verbatim. Parenthesizing
+    // `expr_hoist_compound` widens only the outer `Let` span (so `same` is false and outer gates
+    // stop, while `lbody` still receives `CtorMode.MayTrue` from `(...)`), and hoisted `Let.value`
+    // gets `Index`/`no_range` inside `[...]` or `CtorMode.MayTrue` otherwise.
+    match d.exprs[i] {
+        std.meta.ExprNode.Propagate { value } if same_span(spans, i, value.id) => {
+            merge_slot(mut slots, i, value.id, cur.ctx, cur.gates, cur.ctor, mut work, mut in_work)
+            return true
+        }
+        std.meta.ExprNode.Call { args, .. } if args.len() == 1u64 && same_span(spans, i, args[0].value.id) => {
+            merge_slot(mut slots, i, args[0].value.id, cur.ctx, cur.gates, cur.ctor, mut work, mut in_work)
+            return true
+        }
+        std.meta.ExprNode.Let { value, body: lbody, .. } if lbody.id < n => {
+            if span_of(spans, i, i) is .Some((plo, phi)) && span_of(spans, lbody.id, lbody.id) is .Some((blo, bhi)) {
+                let same = plo == blo && phi == bhi
+                let is_hoist_body = match d.exprs[lbody.id] {
+                    std.meta.ExprNode.Assign { .. } | std.meta.ExprNode.Let { .. } => true
+                    std.meta.ExprNode.Block { stmts, has_tail, tail } => is_hoist_recur_block(d, stmts, has_tail, tail)
+                    _ => false
+                }
+                if is_hoist_body && (same || (starts_at_parent(body, plo, blo) && ends_at_parent(body, bhi, phi))) {
+                    if span_in_brackets(d, spans, body, lbody.id, blo, bhi, value.id) {
+                        merge_slot(mut slots, i, value.id, OuterCtx.Index, OuterGates { no_range: true }, CtorMode.MayTrue, mut work, mut in_work)
+                    } else {
+                        mark_may_true(mut slots, i, value.id, mut work, mut in_work)
+                    }
+                    if same {
+                        merge_slot(mut slots, i, lbody.id, cur.ctx, cur.gates, cur.ctor, mut work, mut in_work)
+                    } else {
+                        mark_may_true(mut slots, i, lbody.id, mut work, mut in_work)
+                    }
+                    return true
+                }
+            }
+        }
+        _ => ()
+    }
+    false
+}
+
+priv fn propagate_outer_gated_node(
+    d: blood.Def,
+    spans: Vec<blood.ingest.ExprSpan>,
+    body: str,
+    i: u64,
+    g: OuterGates,
+    cur_ctor: CtorMode,
+    mut slots: Vec<OuterSlot>,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) -> bool {
+    let n = d.exprs.len()
+    let both_gates = both_gates_of(g)
+    let left_gates = left_gates_of(g)
+    let postfix_gates = postfix_gates_of(g)
+    let cond_gates = OuterGates { no_struct: true }
+    let no_range_gates = OuterGates { no_range: true }
+    let move_head_gates = OuterGates { no_move_head: true }
+    let for_range_gates = OuterGates { no_struct: true, no_range: true }
+    let for_head_gates = OuterGates { no_struct: true, no_move_head: true, no_range: true }
+    let handled = true
+    match d.exprs[i] {
+        std.meta.ExprNode.Unary { op, operand } => {
+            let ug = OuterGates { no_struct: g.no_struct, no_range: g.no_range, neg_direct: op is std.meta.UnOp.Neg, no_bare_control: g.no_bare_control }
+            merge_slot(mut slots, i, operand.id, OuterCtx.Unary { op }, ug, cur_ctor, mut work, mut in_work)
+        }
+        std.meta.ExprNode.Binary { op, lhs, rhs } => {
+            merge_slot(mut slots, i, lhs.id, OuterCtx.Binary { op, right: false }, left_gates, cur_ctor, mut work, mut in_work)
+            merge_slot(mut slots, i, rhs.id, OuterCtx.Binary { op, right: true }, both_gates, cur_ctor, mut work, mut in_work)
+        }
+        std.meta.ExprNode.Is { base, .. } => merge_slot(mut slots, i, base.id, OuterCtx.IsBase, left_gates, cur_ctor, mut work, mut in_work)
+        std.meta.ExprNode.Assign { place, value } => {
+            merge_slot(mut slots, i, place.id, OuterCtx.Postfix { propagate: false }, left_gates, cur_ctor, mut work, mut in_work)
+            merge_slot(mut slots, i, value.id, OuterCtx.Free, both_gates, cur_ctor, mut work, mut in_work)
+        }
+        std.meta.ExprNode.Field { base, .. } => merge_slot(mut slots, i, base.id, OuterCtx.Postfix { propagate: false }, postfix_gates, cur_ctor, mut work, mut in_work)
+        std.meta.ExprNode.Index { base, index } => {
+            merge_slot(mut slots, i, base.id, OuterCtx.Postfix { propagate: false }, postfix_gates, cur_ctor, mut work, mut in_work)
+            merge_slot(mut slots, i, index.id, OuterCtx.Index, no_range_gates, CtorMode.MayTrue, mut work, mut in_work)
+        }
+        std.meta.ExprNode.ByteSlice { base, start, end } => {
+            merge_slot(mut slots, i, base.id, OuterCtx.Postfix { propagate: false }, postfix_gates, cur_ctor, mut work, mut in_work)
+            merge_slot(mut slots, i, start.id, OuterCtx.Range, no_range_gates, CtorMode.MayTrue, mut work, mut in_work)
+            merge_slot(mut slots, i, end.id, OuterCtx.Range, no_range_gates, CtorMode.MayTrue, mut work, mut in_work)
+        }
+        std.meta.ExprNode.Move { value } => merge_slot(mut slots, i, value.id, OuterCtx.Postfix { propagate: false }, both_gates, cur_ctor, mut work, mut in_work)
+        std.meta.ExprNode.Propagate { value } => merge_slot(mut slots, i, value.id, OuterCtx.Postfix { propagate: true }, postfix_gates, cur_ctor, mut work, mut in_work)
+        std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
+            let last_ai = if args.len() > 0u64 { args.len() - 1u64 } else { 0u64 }
+            let (trail_pipe, trail_block) = trailing_call_flags(d, spans, body, i, args)
+            let trail_gates = OuterGates { no_struct: g.no_struct, no_bare_control: g.no_bare_control }
+            for ai in 0..args.len() {
+                let actx = call_arg_ctx(d, i, callee, has_member, member, args, ai, spans, body)
+                if ai == last_ai && (actx is OuterCtx.Free) && (trail_pipe || trail_block) {
+                    if trail_pipe {
+                        merge_slot(mut slots, i, args[ai].value.id, OuterCtx.Free, trail_gates, cur_ctor, mut work, mut in_work)
+                    } else {
+                        merge_slot(mut slots, i, args[ai].value.id, OuterCtx.Free, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work)
+                    }
+                    continue
+                }
+                match actx {
+                    OuterCtx.Postfix { .. } => merge_slot(mut slots, i, args[ai].value.id, actx, postfix_gates, cur_ctor, mut work, mut in_work)
+                    OuterCtx.Range => {
+                        merge_slot(mut slots, i, args[ai].value.id, OuterCtx.Range, range_arg_gates(g, ai == 0u64), cur_ctor, mut work, mut in_work)
+                    }
+                    OuterCtx.Free => {
+                        let is_plain_dbg = ai == 0u64 && args.len() == 2u64
+                            && (args[0].convention is std.meta.Convention.Move)
+                            && same_span(spans, i, args[1].value.id)
+                            && match (span_of(spans, i, i), span_of(spans, args[0].value.id, args[0].value.id)) {
+                                (.Some((plo, _)), .Some((clo, _))) => match lex_last_tok(body, plo, clo) {
+                                    .Some(blood.Tok.Punct { p: blood.Punct.LParen }) => true
+                                    _ => false
+                                }
+                                _ => false
+                            }
+                        if (args[ai].convention is std.meta.Convention.Read) || is_plain_dbg {
+                            merge_slot(mut slots, i, args[ai].value.id, OuterCtx.Free, move_head_gates, CtorMode.MayTrue, mut work, mut in_work)
+                        } else {
+                            merge_slot(mut slots, i, args[ai].value.id, OuterCtx.Free, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        std.meta.ExprNode.CallClosure { args, .. } => {
+            let last_ai = if args.len() > 0u64 { args.len() - 1u64 } else { 0u64 }
+            let (trail_pipe, trail_block) = trailing_call_flags(d, spans, body, i, args)
+            let trail_gates = OuterGates { no_struct: g.no_struct, no_bare_control: g.no_bare_control }
+            for ai in 0..args.len() {
+                let arg = args[ai]
+                if ai == last_ai && trail_pipe {
+                    merge_slot(mut slots, i, arg.value.id, OuterCtx.Free, trail_gates, cur_ctor, mut work, mut in_work)
+                } else if ai == last_ai && trail_block {
+                    merge_slot(mut slots, i, arg.value.id, OuterCtx.Free, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work)
+                } else if arg.convention is std.meta.Convention.Read {
+                    merge_slot(mut slots, i, arg.value.id, OuterCtx.Free, move_head_gates, CtorMode.MayTrue, mut work, mut in_work)
+                } else {
+                    merge_slot(mut slots, i, arg.value.id, OuterCtx.Free, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work)
+                }
+            }
+        }
+        std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+            let c_ctor = if span_starts_with_kw(body, spans, i, "if") {
+                match (span_of(spans, cond.id, cond.id), span_of(spans, then_branch.id, then_branch.id)) {
+                    (.Some((clo, _)), .Some((tlo, thi))) if tlo > clo && thi <= body.len => {
+                        let tb = skip_trivia_fwd(body, tlo, thi)
+                        if tb < thi && body.byte(tb) == '{' && !cond_may_read_constructors(body, clo, thi) {
+                            CtorMode.AlwaysFalse
+                        } else {
+                            CtorMode.MayTrue
+                        }
+                    }
+                    _ => CtorMode.MayTrue
+                }
+            } else if span_starts_with_kw(body, spans, i, "while") {
+                CtorMode.AlwaysFalse
+            } else {
+                CtorMode.MayTrue
+            }
+            merge_slot(mut slots, i, cond.id, OuterCtx.Condition, cond_gates, c_ctor, mut work, mut in_work)
+            mark_may_true(mut slots, i, then_branch.id, mut work, mut in_work)
+            mark_may_true(mut slots, i, else_branch.id, mut work, mut in_work)
+        }
+        std.meta.ExprNode.Match { scrutinee, arms } => {
+            merge_slot(mut slots, i, scrutinee.id, OuterCtx.Condition, cond_gates, CtorMode.AlwaysFalse, mut work, mut in_work)
+            for arm in arms {
+                if arm.has_guard { merge_slot(mut slots, i, arm.guard.id, OuterCtx.Condition, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work) }
+                merge_slot(mut slots, i, arm.body.id, OuterCtx.Free, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work)
+            }
+        }
+        std.meta.ExprNode.Try { body: tbody, arms, .. } => {
+            let is_postfix = match (span_of(spans, i, i), span_of(spans, tbody.id, tbody.id)) {
+                (.Some((plo, _)), .Some((clo, _))) => starts_at_parent(body, plo, clo)
+                _ => tbody.id < n && !(d.exprs[tbody.id] is std.meta.ExprNode.Block)
+            }
+            if is_postfix { merge_slot(mut slots, i, tbody.id, OuterCtx.TryOperand, left_gates, cur_ctor, mut work, mut in_work) }
+            else { mark_may_true(mut slots, i, tbody.id, mut work, mut in_work) }
+            let no_question_gates = OuterGates { no_question_head: true }
+            for arm in arms {
+                if arm.has_guard { merge_slot(mut slots, i, arm.guard.id, OuterCtx.Condition, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work) }
+                merge_slot(mut slots, i, arm.body.id, OuterCtx.Free, no_question_gates, CtorMode.MayTrue, mut work, mut in_work)
+            }
+        }
+        std.meta.ExprNode.FailValue { value, on_fail } => match on_fail {
+            std.meta.OnFail.Default { fallback } => {
+                merge_slot(mut slots, i, value.id, OuterCtx.Coalesce { right: false }, left_gates, cur_ctor, mut work, mut in_work)
+                merge_slot(mut slots, i, fallback.id, OuterCtx.Coalesce { right: true }, both_gates, cur_ctor, mut work, mut in_work)
+            }
+            std.meta.OnFail.Result { .. } => {
+                // `parse_try_kind` forwards `constructors` into non-brace `try` operands.
+                let tg = OuterGates {
+                    no_struct: g.no_struct, no_brace_head: true, fail_head: true,
+                    no_range: g.no_range, no_bare_control: g.no_bare_control,
+                }
+                merge_slot(mut slots, i, value.id, OuterCtx.TryOperand, tg, cur_ctor, mut work, mut in_work)
+            }
+        }
+        std.meta.ExprNode.Fail { value } => merge_slot(mut slots, i, value.id, OuterCtx.Free, OuterGates { no_struct: g.no_struct, fail_head: true, no_bare_control: g.no_bare_control }, cur_ctor, mut work, mut in_work)
+        std.meta.ExprNode.Closure { closure } => {
+            if closure.spelling is std.meta.ClosureSpelling.Pipe {
+                merge_slot(mut slots, i, closure.body.id, OuterCtx.Free, OuterGates { no_struct: g.no_struct, no_bare_control: g.no_bare_control }, cur_ctor, mut work, mut in_work)
+            } else {
+                mark_may_true(mut slots, i, closure.body.id, mut work, mut in_work)
+            }
+        }
+        std.meta.ExprNode.For { each } => {
+            let for_ctor = if span_starts_with_kw(body, spans, i, "for") { CtorMode.AlwaysFalse } else { CtorMode.MayTrue }
+            match each.source {
+                std.meta.ForSource.Range { start, end } => {
+                    merge_slot(mut slots, i, start.id, OuterCtx.Range, for_head_gates, for_ctor, mut work, mut in_work)
+                    merge_slot(mut slots, i, end.id, OuterCtx.Range, for_range_gates, for_ctor, mut work, mut in_work)
+                }
+                std.meta.ForSource.Seq { seq, .. } => merge_slot(mut slots, i, seq.id, OuterCtx.Condition, for_head_gates, for_ctor, mut work, mut in_work)
+            }
+            mark_may_true(mut slots, i, each.body.id, mut work, mut in_work)
+            if each.else_body is .Some(eb) { mark_may_true(mut slots, i, eb.id, mut work, mut in_work) }
+        }
+        std.meta.ExprNode.Lit { .. } | std.meta.ExprNode.Local { .. } | std.meta.ExprNode.Def { .. }
+        | std.meta.ExprNode.Let { .. } | std.meta.ExprNode.Block { .. } | std.meta.ExprNode.TailLoop { .. }
+        | std.meta.ExprNode.Recur { .. } | std.meta.ExprNode.Break { .. } | std.meta.ExprNode.Region { .. }
+        | std.meta.ExprNode.StructInit { .. } | std.meta.ExprNode.EnumInit { .. } | std.meta.ExprNode.Tuple { .. }
+        | std.meta.ExprNode.Hole { .. } | std.meta.ExprNode.StructUpdate { .. } | std.meta.ExprNode.ProvideItems { .. }
+        | std.meta.ExprNode.ArrayRepeat { .. } | std.meta.ExprNode.List { .. }
+        | std.meta.ExprNode.Destructure { .. } | std.meta.ExprNode.Assert { .. } | std.meta.ExprNode.Scope { .. }
+        | std.meta.ExprNode.All { .. } | std.meta.ExprNode.Race { .. } | std.meta.ExprNode.Fork { .. }
+        | std.meta.ExprNode.Quote { .. } | std.meta.ExprNode.Quoted { .. } | std.meta.ExprNode.QuoteRead { .. }
+        | std.meta.ExprNode.QuoteLet { .. } | std.meta.ExprNode.Unit | std.meta.ExprNode.Bool { .. }
+        | std.meta.ExprNode.Int { .. } | std.meta.ExprNode.Uint { .. } | std.meta.ExprNode.LitU64 { .. }
+        | std.meta.ExprNode.LitI64 { .. } | std.meta.ExprNode.Str { .. } | std.meta.ExprNode.Param { .. }
+        | std.meta.ExprNode.Buffer { .. } | std.meta.ExprNode.Provide { .. } | std.meta.ExprNode.Return { .. }
+        | std.meta.ExprNode.Defer { .. } | std.meta.ExprNode.Errdefer { .. } | std.meta.ExprNode.WithTimeout { .. } => handled = false
+    }
+    handled
+}
+
+/// Whether `else_body` is a written `let ... else { ... }` block (not the bare
+/// `Assert(false)` emitted for `let assert`), with a bounds check on the arena id.
+priv fn meta_explicit_else(d: blood.Def, else_body: Option<std.meta.Expr>) -> bool {
+    match else_body {
+        .Some(eb) => eb.id < d.exprs.len() && !(d.exprs[eb.id] is std.meta.ExprNode.Assert { .. })
+        .None => false
+    }
+}
+
+/// Precompute, once per worklist, whether index `i` is the folded continuation `Block` of a
+/// `defer`, `errdefer`, or explicit `let ... else`.
+priv fn meta_exempt_blocks(d: blood.Def) -> Vec<bool> {
+    let n = d.exprs.len()
+    let flags: Vec<bool> = Vec.filled(n, false)
+    for node in d.exprs {
+        match node {
+            std.meta.ExprNode.Defer { body, .. } | std.meta.ExprNode.Errdefer { body, .. } => {
+                if body.id < n { flags[body.id] = true }
+            }
+            std.meta.ExprNode.Destructure { else_body, body, .. } => {
+                if meta_explicit_else(d, else_body) && body.id < n { flags[body.id] = true }
+            }
+            _ => ()
+        }
+    }
+    flags
+}
+
+/// Precompute, once per worklist, which `ExprNode.Block`s are synthetic non-statement lowering
+/// blocks: collection lowering (same-span zero-arg `Call` init) and string interpolation
+/// (same-span `Literal.Str` init), both ending in a synthetic `Local` tail, plus tagged-format
+/// strings whose `Let` initializer is recorded by `blood.Open.Interpolator` in `open` (with a
+/// same-span `Block` body where `has_tail: true`).
+priv fn meta_non_stmt_blocks(d: blood.Def, spans: Vec<blood.ingest.ExprSpan>, open: [blood.Open]) -> Vec<bool> {
+    let n = d.exprs.len()
+    let flags: Vec<bool> = Vec.filled(n, false)
+    let is_interp: Vec<bool> = []
+    for o in open {
+        if o is .Interpolator { expr, .. } {
+            let idx = expr.to_u64()
+            if idx < n {
+                if is_interp.len() == 0 { is_interp = Vec.filled(n, false) }
+                is_interp[idx] = true
+            }
+        }
+    }
+    for i in 0..n {
+        let .Let { value, body: lbody, .. } = d.exprs[i] else { continue }
+        if value.id >= n || lbody.id >= n { continue }
+        let .Block { has_tail: true, tail, .. } = d.exprs[lbody.id] else { continue }
+        if !same_span(spans, i, lbody.id) { continue }
+        if value.id < is_interp.len() && is_interp[value.id] {
+            flags[lbody.id] = true
+        } else if same_span(spans, i, value.id) {
+            let synth_init = match d.exprs[value.id] {
+                .Call { args, .. } => args.len() == 0
+                .Lit(.Str(_)) => true
+                _ => false
+            }
+            if synth_init && tail.id < n && (d.exprs[tail.id] is .Local(_)) {
+                flags[lbody.id] = true
+            }
+        }
+    }
+    flags
+}
+
+priv fn propagate_outer_body_node(
+    d: blood.Def,
+    spans: Vec<blood.ingest.ExprSpan>,
+    i: u64,
+    g: OuterGates,
+    cur_ctor: CtorMode,
+    mut slots: Vec<OuterSlot>,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    let no_range_gates = OuterGates { no_range: true }
+    let move_head_gates = OuterGates { no_move_head: true }
+    let no_newline_gates = OuterGates { no_struct: g.no_struct, no_newline_head: true, no_bare_control: g.no_bare_control }
+    let defer_gates = OuterGates { assert_head: true, no_newline_head: true, no_bare_control: g.no_bare_control }
+    let stmt_sep_gates = OuterGates { allow_stmt_sep: true }
+    let no_tight_minus_gates = OuterGates { no_tight_minus_head: true, allow_stmt_sep: true }
+    match d.exprs[i] {
+        std.meta.ExprNode.List { items, clause } => {
+            for item in items { mark_list_item_may_true(mut slots, i, item, mut work, mut in_work) }
+            if clause is .Some(cl) {
+                let comp_head_gates = OuterGates { no_move_head: true, no_range: true }
+                match cl.source {
+                    std.meta.ForSource.Range { start, end } => {
+                        merge_slot(
+                            mut slots, i, start.id, .Range, comp_head_gates, .MayTrue,
+                            mut work, mut in_work,
+                        )
+                        merge_slot(mut slots, i, end.id, OuterCtx.Range, no_range_gates, CtorMode.MayTrue, mut work, mut in_work)
+                    }
+                    std.meta.ForSource.Seq { access, seq } => {
+                        let sg = if access is .Read { comp_head_gates } else { no_range_gates }
+                        merge_slot(
+                            mut slots, i, seq.id, .Range, sg, .MayTrue, mut work, mut in_work,
+                        )
+                    }
+                }
+                if cl.filter is .Some(fl) { mark_may_true(mut slots, i, fl.id, mut work, mut in_work) }
+                mark_list_item_may_true(mut slots, i, cl.body, mut work, mut in_work)
+            }
+        }
+        std.meta.ExprNode.Destructure { value, else_body, body: dbody, .. } => {
+            let explicit_else = meta_explicit_else(d, else_body)
+            match else_body {
+                .Some(eb) => {
+                    merge_slot(mut slots, i, value.id, OuterCtx.TryOperand, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work)
+                    mark_may_true(mut slots, i, eb.id, mut work, mut in_work)
+                }
+                .None => mark_may_true(mut slots, i, value.id, mut work, mut in_work)
+            }
+            if explicit_else {
+                merge_slot_exempt_first(mut slots, i, dbody.id, OuterCtx.Free, stmt_sep_gates, CtorMode.MayTrue, mut work, mut in_work)
+            } else {
+                merge_slot(mut slots, i, dbody.id, OuterCtx.Free, stmt_sep_gates, CtorMode.MayTrue, mut work, mut in_work)
+            }
+        }
+        std.meta.ExprNode.Assert { cond, .. } => merge_slot(mut slots, i, cond.id, OuterCtx.Assert, OuterGates { no_struct: g.no_struct, assert_head: true, no_bare_control: g.no_bare_control }, cur_ctor, mut work, mut in_work)
+        std.meta.ExprNode.StructUpdate { fields, base, .. } => {
+            merge_slot(mut slots, i, base.id, OuterCtx.Index, no_range_gates, CtorMode.MayTrue, mut work, mut in_work)
+            for fld in fields { mark_may_true(mut slots, i, fld.value.id, mut work, mut in_work) }
+        }
+        std.meta.ExprNode.ProvideItems { items, body: pbody } => {
+            for item in items {
+                match item {
+                    std.meta.ProvideItem.Wiring { item: arg } => if arg.convention is std.meta.Convention.Read {
+                        merge_slot(mut slots, i, arg.value.id, OuterCtx.Free, move_head_gates, CtorMode.MayTrue, mut work, mut in_work)
+                    } else {
+                        merge_slot(mut slots, i, arg.value.id, OuterCtx.Free, OuterGates {}, CtorMode.MayTrue, mut work, mut in_work)
+                    }
+                    std.meta.ProvideItem.Service { layer, .. } => mark_may_true(mut slots, i, layer.id, mut work, mut in_work)
+                }
+            }
+            mark_may_true(mut slots, i, pbody.id, mut work, mut in_work)
+        }
+        std.meta.ExprNode.Let { value, body: lbody, .. } => {
+            mark_may_true(mut slots, i, value.id, mut work, mut in_work)
+            // Non-hoist synthetic `Let` wrappers sharing their body `Block` span keep the enclosing
+            // gates rather than granting a fresh statement separator; their synthetic lowering
+            // blocks are structurally identified in `meta_non_stmt_blocks` and withhold all
+            // statement gates below. Hoisted compound-assignment `Let`s return earlier from
+            // `propagate_outer_same_span`.
+            let lbody_gates = if same_span(spans, i, lbody.id) { g } else { stmt_sep_gates }
+            merge_slot(mut slots, i, lbody.id, OuterCtx.Free, lbody_gates, CtorMode.MayTrue, mut work, mut in_work)
+        }
+        std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+            let non_stmt = slots[i].non_stmt_block
+            let exempt_first = slots[i].first_no_prev != 2u8 && slots[i].exempt_block
+            for k in 0..stmts.len() {
+                let stmt_gates = if non_stmt {
+                    OuterGates {}
+                } else if !(k == 0u64 && exempt_first) && (k + 1u64 < stmts.len() || has_tail) {
+                    no_tight_minus_gates
+                } else {
+                    stmt_sep_gates
+                }
+                merge_slot(mut slots, i, stmts[k].id, OuterCtx.Free, stmt_gates, CtorMode.MayTrue, mut work, mut in_work)
+            }
+            if has_tail {
+                let tail_gates = if non_stmt { OuterGates {} } else { stmt_sep_gates }
+                merge_slot(mut slots, i, tail.id, OuterCtx.Free, tail_gates, CtorMode.MayTrue, mut work, mut in_work)
+            }
+        }
+        std.meta.ExprNode.TailLoop { inits, body: tbody } => {
+            for ini in inits { mark_may_true(mut slots, i, ini.value.id, mut work, mut in_work) }
+            mark_may_true(mut slots, i, tbody.id, mut work, mut in_work)
+        }
+        std.meta.ExprNode.Recur { args } | std.meta.ExprNode.Buffer { args, .. } => {
+            for a in args { mark_may_true(mut slots, i, a.id, mut work, mut in_work) }
+        }
+        std.meta.ExprNode.ArrayRepeat { value, .. } => mark_may_true(mut slots, i, value.id, mut work, mut in_work)
+        std.meta.ExprNode.Break { value } | std.meta.ExprNode.Return { value } => {
+            merge_slot(mut slots, i, value.id, OuterCtx.Free, no_newline_gates, cur_ctor, mut work, mut in_work)
+        }
+        std.meta.ExprNode.Region { body: sbody } | std.meta.ExprNode.Scope { body: sbody, .. }
+        | std.meta.ExprNode.Fork { body: sbody } | std.meta.ExprNode.Provide { body: sbody, .. } => {
+            mark_may_true(mut slots, i, sbody.id, mut work, mut in_work)
+        }
+        std.meta.ExprNode.StructInit { fields, .. } | std.meta.ExprNode.EnumInit { fields, .. } => {
+            for fld in fields { mark_may_true(mut slots, i, fld.value.id, mut work, mut in_work) }
+        }
+        std.meta.ExprNode.Tuple { items } => {
+            for it in items { mark_may_true(mut slots, i, it.id, mut work, mut in_work) }
+        }
+        std.meta.ExprNode.All { arms } | std.meta.ExprNode.Race { arms } => {
+            for a in arms { mark_may_true(mut slots, i, a.id, mut work, mut in_work) }
+        }
+        .Quoted { expr, .. } => mark_quote_child(mut slots, i, expr.id, mut work, mut in_work)
+        .QuoteRead { slot } => mark_quote_child(mut slots, i, slot.id, mut work, mut in_work)
+        .QuoteLet { slot, value, body: qbody, .. } => {
+            mark_quote_child(mut slots, i, slot.id, mut work, mut in_work)
+            mark_quote_child(mut slots, i, value.id, mut work, mut in_work)
+            merge_slot(mut slots, i, qbody.id, .Free, stmt_sep_gates, .MayTrue, mut work, mut in_work)
+            mark_in_quote(mut slots, i, qbody.id, mut work, mut in_work)
+        }
+        std.meta.ExprNode.Defer { action, body: dbody } | std.meta.ExprNode.Errdefer { action, body: dbody } => {
+            merge_slot(mut slots, i, action.id, OuterCtx.Free, defer_gates, CtorMode.MayTrue, mut work, mut in_work)
+            // An empty `defer`/`errdefer` body lowers to `Unit`; at a root `Defer` site that
+            // cannot already accept `;`, leave `allow_stmt_sep` off for the Unit continuation so
+            // root `defer app.wrap(scope)` call sites stay gate-empty (gt_index_tests). Non-Unit
+            // bodies and nested statement deferrals still accept a statement separator.
+            let body_gates = if g.allow_stmt_sep || !(dbody.id < d.exprs.len() && d.exprs[dbody.id] is std.meta.ExprNode.Unit) {
+                stmt_sep_gates
+            } else {
+                OuterGates {}
+            }
+            merge_slot_exempt_first(mut slots, i, dbody.id, OuterCtx.Free, body_gates, CtorMode.MayTrue, mut work, mut in_work)
+        }
+        std.meta.ExprNode.WithTimeout { duration, body: dbody, .. } => {
+            mark_may_true(mut slots, i, duration.id, mut work, mut in_work)
+            mark_may_true(mut slots, i, dbody.id, mut work, mut in_work)
+        }
+        .Quote { quote } => {
+            if !mark_quote_tree(mut slots, i, quote.tree, 0, mut work, mut in_work) {
+                for slot in mut slots { slot.in_quote = true }
+            }
+        }
+        std.meta.ExprNode.Lit { .. } | std.meta.ExprNode.Local { .. } | std.meta.ExprNode.Def { .. }
+        | .Hole | .Unit
+        | std.meta.ExprNode.Bool { .. } | std.meta.ExprNode.Int { .. } | std.meta.ExprNode.Uint { .. }
+        | std.meta.ExprNode.LitU64 { .. } | std.meta.ExprNode.LitI64 { .. } | std.meta.ExprNode.Str { .. }
+        | std.meta.ExprNode.Param { .. } => ()
+        // Handled by propagate_outer_gated_node; listed explicitly for exhaustiveness.
+        std.meta.ExprNode.Unary { .. } | std.meta.ExprNode.Binary { .. } | std.meta.ExprNode.Is { .. }
+        | std.meta.ExprNode.Assign { .. } | std.meta.ExprNode.Field { .. } | std.meta.ExprNode.Index { .. }
+        | std.meta.ExprNode.ByteSlice { .. } | std.meta.ExprNode.Move { .. } | std.meta.ExprNode.Propagate { .. }
+        | std.meta.ExprNode.Call { .. } | std.meta.ExprNode.If { .. } | std.meta.ExprNode.Match { .. }
+        | std.meta.ExprNode.Try { .. } | std.meta.ExprNode.FailValue { .. } | std.meta.ExprNode.Fail { .. }
+        | std.meta.ExprNode.Closure { .. } | std.meta.ExprNode.For { .. } | std.meta.ExprNode.CallClosure { .. } => ()
+    }
+}
+
+/// Seed `requires`/`ensures` contract roots with `OuterCtx.Condition` and `no_struct: true`,
+/// matching `parse_contracts` (`parse_expr_mode(..., false)`). Only `requires` (`func.pre`) sets
+/// `no_brace_head: true`, since `ensures` (`func.post`) always opens with a `|r|` binder.
+priv fn seed_fn_contracts(
+    func: blood.DefFn,
+    mut slots: Vec<OuterSlot>,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    let sentinel = slots.len()
+    let pre_gates = OuterGates { no_struct: true, no_brace_head: true }
+    let post_gates = OuterGates { no_struct: true }
+    for e in func.pre { merge_slot(mut slots, sentinel, e.id, OuterCtx.Condition, pre_gates, CtorMode.AlwaysFalse, mut work, mut in_work) }
+    for e in func.post { merge_slot(mut slots, sentinel, e.id, OuterCtx.Condition, post_gates, CtorMode.AlwaysFalse, mut work, mut in_work) }
+    mark_may_true(mut slots, sentinel, func.body.id, mut work, mut in_work)
+}

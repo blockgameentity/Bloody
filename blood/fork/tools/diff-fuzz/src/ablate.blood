@@ -1,0 +1,1367 @@
+/// Descriptor-relative, no-follow cache-layer discovery and ablation (covering `<cache>/v1/ws`
+/// and in-tree `<ws>/.blood`), effective-environment routing checks, and single-source-of-truth
+/// reproducer save/load (`repro.json` + `step-NN/` + `replay.sh` delegating to
+/// `diff-fuzz --incremental --replay`).
+namespace diff_fuzz
+
+priv const MAX_REPRO_DIR_ATTEMPTS: u64 = 10_000
+
+/// Shared compile-input environment keys accepted in `repro.json` `env` (and `warm_env`).
+/// Store, cache, and process-isolation keys (`BLOOD_DB`, `BLOOD_STD_STORE`, `BLOOD_OBJ_CACHE`,
+/// `HOME`, `PATH`, `TMPDIR`, `XDG_RUNTIME_DIR`, `BLOOD_DAEMON`) are intentionally excluded.
+priv const REPLAY_SHARED_ENV_KEYS: [str; 2] = [
+    "BLOOD_DEV_BACKEND",
+    "BLOOD_DEV_JIT",
+]
+
+/// Warm-only cache-root override keys accepted in `repro.json` `warm_env`, restricted to
+/// `{SLOT}/<subpath>` disjoint from [[SLOT_SUBDIRS]] and every workspace name in the repro.
+priv const REPLAY_WARM_PATH_ENV_KEYS: [str; 2] = [
+    "BLOOD_CACHE_DIR",
+    "XDG_CACHE_HOME",
+]
+
+@derive(Copy, Eq)
+priv enum ReplayEnvScope {
+    Shared
+    WarmOnly
+}
+
+priv fn push_unique_path(mut paths: Vec<str>, candidate: str) {
+    if candidate.len() > 0 && !paths.contains(candidate) {
+        paths.push(candidate.clone())
+    }
+}
+
+priv fn has_control_byte(text: str) -> bool {
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        if byte < 0x20 || byte == 0x7F { return true }
+    }
+    false
+}
+
+/// Splits `candidate` into validated single-component segments strictly beneath `slot_root`, or
+/// returns `.None` if `candidate` equals `slot_root`, escapes it, or contains empty/dot/control
+/// segments.
+priv fn slot_relative_segments(slot_root: str, candidate: str) -> Option<Vec<str>> {
+    if slot_root.len() == 0 || has_control_byte(slot_root) || has_control_byte(candidate) {
+        return .None
+    }
+    if !std.os.windows() && candidate.contains("\\") { return .None }
+    let root = if std.os.windows() { slot_root.replace("\\", "/") } else { slot_root.clone() }
+    let target = if std.os.windows() { candidate.replace("\\", "/") } else { candidate.clone() }
+    let prefix = if root.ends_with("/") { root } else { "$root/" }
+    if target.len() <= prefix.len() || !target.starts_with(prefix) { return .None }
+    let suffix = target[prefix.len()..target.len()].clone()
+    let segments: Vec<str> = []
+    for raw in suffix.split("/") {
+        if raw.len() == 0 || raw == "." || raw == ".." { return .None }
+        segments.push(raw.clone())
+    }
+    if segments.len() == 0 { .None } else { .Some(segments) }
+}
+
+@derive(Copy, Eq)
+priv enum MissingSlotDir {
+    ReturnNone
+    Create
+}
+
+priv fn slot_prefix_path(slot_root: str, segments: [str], last_index: u64) -> str {
+    let out = slot_root.clone()
+    for part_index in 0..=last_index {
+        out = std.path.join(out, segments[part_index])
+    }
+    out
+}
+
+/// Opens `slot_root` and walks the first `count` single-component `segments` using
+/// `open_dir_at_nofollow` so an intermediate or target symlink fails closed (`ELOOP`/`ENOTDIR`)
+/// instead of escaping the private slot. `.ReturnNone` returns `.None` on `ENOENT`; `.Create`
+/// requires `slot_root` to exist and creates missing child directories (`0o700`) via
+/// `mkdir_at_bytes` before re-opening with `open_dir_at_nofollow`.
+priv fn walk_slot_dir_nofollow(
+    slot_root: str,
+    segments: [str],
+    count: u64,
+    missing: MissingSlotDir,
+) -> Option<std.os.DirFd> needs { std.os.Libc } fails { std.sys.IoError } {
+    let root_fd = match try std.os.DirFd.open_dir_nofollow(slot_root) {
+        .Ok(fd) => fd
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT && missing is .ReturnNone { return .None }
+            fail std.sys.io_of(code, slot_root)
+        }
+    }
+    loop (current: std.os.DirFd = move root_fd, index: u64 = 0) {
+        if index >= count {
+            break .Some(move current)
+        }
+        let segment = segments[index]
+        match try current.open_dir_at_nofollow(segment) {
+            .Ok(next_fd) => {
+                std.os.DirFd.close_quiet(move current)
+                continue(move next_fd, index + 1)
+            }
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.ENOENT && missing is .Create {
+                    if (try current.mkdir_at_bytes(segment, 0o700)) is .Err(std.os.Errno { code: mk_code }) && mk_code != std.os.EEXIST {
+                        std.os.DirFd.close_quiet(move current)
+                        fail std.sys.io_of(mk_code, slot_prefix_path(slot_root, segments, index))
+                    }
+                    let reopened = try current.open_dir_at_nofollow(segment)
+                    std.os.DirFd.close_quiet(move current)
+                    match move reopened {
+                        .Ok(next_fd) => continue(move next_fd, index + 1)
+                        .Err(std.os.Errno { code: err }) => fail std.sys.io_of(err, slot_prefix_path(slot_root, segments, index))
+                    }
+                }
+                std.os.DirFd.close_quiet(move current)
+                if code == std.os.ENOENT { return .None }
+                fail std.sys.io_of(code, slot_prefix_path(slot_root, segments, index))
+            }
+        }
+    }
+}
+
+priv fn open_slot_dir_nofollow(
+    slot_root: str,
+    segments: [str],
+    count: u64,
+) -> Option<std.os.DirFd> needs { std.os.Libc } fails { std.sys.IoError } {
+    walk_slot_dir_nofollow(slot_root, segments, count, .ReturnNone)?
+}
+
+priv fn ensure_slot_dir_nofollow(
+    slot_root: str,
+    segments: [str],
+    count: u64,
+) -> std.os.DirFd needs { std.os.Libc } fails { std.sys.IoError } {
+    let .Some(handle) = walk_slot_dir_nofollow(slot_root, segments, count, .Create)? else {
+        fail std.sys.io_of(std.os.ENOENT, slot_root)
+    }
+    handle
+}
+
+priv fn list_slot_dir_nofollow(
+    slot_root: str,
+    dir: str,
+) -> Option<Vec<std.sys.DirEntry>> needs { std.os.Libc } fails { std.sys.IoError } {
+    let .Some(segments) = slot_relative_segments(slot_root, dir) else {
+        fail std.sys.io(.Invalid, dir)
+    }
+    let .Some(handle) = open_slot_dir_nofollow(slot_root, segments.view_of(), segments.len())? else {
+        return .None
+    }
+    defer std.os.DirFd.close_quiet(move handle)
+    try {
+        .Some(handle.list_dir()?)
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, dir)
+    }
+}
+
+/// Removes `target` (file, symlink, or directory subtree) strictly beneath `slot_root` via
+/// descriptor-relative `O_NOFOLLOW` traversal. Refuses intermediate symlinks; unlinks a final
+/// symlink itself without touching its target.
+priv fn remove_tree_if_present(slot_root: str, target: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let .Some(segments) = slot_relative_segments(slot_root, target) else {
+        fail std.sys.io(.Invalid, target)
+    }
+    let .Some(parent) = open_slot_dir_nofollow(slot_root, segments.view_of(), segments.len() - 1)? else {
+        return false
+    }
+    defer std.os.DirFd.close_quiet(move parent)
+    let leaf = segments[segments.len() - 1]
+    let stat_code: i32 = try {
+        let _ = parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+        0
+    } catch {
+        std.os.Errno { code } => code
+    }
+    if stat_code == std.os.ENOENT { return false }
+    if stat_code != 0 { fail std.sys.io_of(stat_code, target) }
+    let leaf_bytes = std.bytes.of_str(leaf)
+    let dir_code: i32 = try {
+        parent.remove_tree_at_bytes(leaf_bytes.view_of())?
+        0
+    } catch {
+        std.os.Errno { code } => code
+    }
+    if dir_code == 0 { return true }
+    if dir_code == std.os.ENOENT { return false }
+    if dir_code == std.os.ENOTDIR {
+        let unlink_code: i32 = try {
+            parent.unlink_at(leaf, 0)?
+            0
+        } catch {
+            std.os.Errno { code } => code
+        }
+        if unlink_code == 0 { return true }
+        if unlink_code == std.os.ENOENT { return false }
+        fail std.sys.io_of(unlink_code, target)
+    }
+    fail std.sys.io_of(dir_code, target)
+}
+
+/// Clears every entry inside `dir` strictly beneath `slot_root` via `DirFd.clear_tree`, failing
+/// closed if `dir` or any ancestor inside `slot_root` is a symlink.
+priv fn clear_dir_contents(slot_root: str, dir: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let .Some(segments) = slot_relative_segments(slot_root, dir) else {
+        fail std.sys.io(.Invalid, dir)
+    }
+    let .Some(handle) = open_slot_dir_nofollow(slot_root, segments.view_of(), segments.len())? else {
+        return false
+    }
+    defer std.os.DirFd.close_quiet(move handle)
+    try {
+        let entries = handle.list_dir()?
+        handle.clear_tree()?
+        entries.len() > 0
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, dir)
+    }
+}
+
+priv fn cache_roots_for(seen: [EffectiveCacheRoots]) -> Vec<str> {
+    let roots: Vec<str> = []
+    for item in seen {
+        if item.blood_cache is .Dir(dir) {
+            push_unique_path(mut roots, dir)
+        }
+        if item.xdg.len() > 0 {
+            push_unique_path(mut roots, std.path.join(item.xdg, "blood"))
+        }
+        if item.home.len() > 0 {
+            push_unique_path(mut roots, std.path.join(std.path.join(item.home, ".cache"), "blood"))
+        }
+    }
+    roots
+}
+
+priv fn object_cache_roots_for(seen: [EffectiveCacheRoots]) -> Vec<str> {
+    let roots: Vec<str> = []
+    for item in seen {
+        if item.objects is .Some(dir) {
+            push_unique_path(mut roots, dir)
+        }
+    }
+    for root in cache_roots_for(seen) {
+        push_unique_path(mut roots, std.path.join(root, "objs"))
+    }
+    roots
+}
+
+/// Collects every workspace store directory visible across `seen` effective cache roots (without
+/// following symlinks), covering `<cache>/v1/ws/<id>/<fmt>` as well as in-tree `<workspace>/.blood`
+/// (and `store-*`) created by older compiler releases.
+priv fn workspace_store_roots(
+    slot_root: str,
+    seen: [EffectiveCacheRoots],
+    workspace_dir: str,
+) -> Vec<str> needs { std.os.Libc } fails { std.sys.IoError } {
+    let stores: Vec<str> = []
+    let in_tree = std.path.join(workspace_dir, ".blood")
+    if list_slot_dir_nofollow(slot_root, in_tree)? is .Some(in_tree_entries) {
+        push_unique_path(mut stores, in_tree)
+        for entry in in_tree_entries {
+            if entry.kind is .Dir && entry.name.starts_with("store-") {
+                push_unique_path(mut stores, std.path.join(in_tree, entry.name))
+            }
+        }
+    }
+    for root in cache_roots_for(seen) {
+        let workspaces_parent = std.path.join(std.path.join(root, "v1"), "ws")
+        let .Some(id_entries) = list_slot_dir_nofollow(slot_root, workspaces_parent)? else { continue }
+        for id_entry in id_entries {
+            if !(id_entry.kind is .Dir) { continue }
+            let id_dir = std.path.join(workspaces_parent, id_entry.name)
+            let .Some(format_entries) = list_slot_dir_nofollow(slot_root, id_dir)? else { continue }
+            for format_entry in format_entries {
+                if format_entry.kind is .Dir {
+                    push_unique_path(mut stores, std.path.join(id_dir, format_entry.name))
+                }
+            }
+        }
+    }
+    stores
+}
+
+priv fn wipe_workspace_stores(slot_root: str, seen: [EffectiveCacheRoots], workspace_dir: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let removed = remove_tree_if_present(slot_root, std.path.join(workspace_dir, ".blood"))?
+    for root in cache_roots_for(seen) {
+        if remove_tree_if_present(slot_root, std.path.join(std.path.join(root, "v1"), "ws"))? {
+            removed = true
+        }
+    }
+    removed
+}
+
+priv fn wipe_host_objects(slot_root: str, seen: [EffectiveCacheRoots]) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let removed = false
+    let explicit: Vec<str> = []
+    for item in seen {
+        if item.objects is .Some(dir) { push_unique_path(mut explicit, dir) }
+    }
+    for dir in explicit {
+        if clear_dir_contents(slot_root, dir)? { removed = true }
+    }
+    for root in cache_roots_for(seen) {
+        if remove_tree_if_present(slot_root, std.path.join(root, "objs"))? { removed = true }
+    }
+    removed
+}
+
+priv fn wipe_store_child(slot_root: str, seen: [EffectiveCacheRoots], workspace_dir: str, child: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let removed = false
+    for store in workspace_store_roots(slot_root, seen, workspace_dir)? {
+        if remove_tree_if_present(slot_root, std.path.join(store, child))? { removed = true }
+    }
+    removed
+}
+
+priv fn wipe_local_and_host_objects(slot_root: str, seen: [EffectiveCacheRoots], workspace_dir: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let local_removed = wipe_store_child(slot_root, seen, workspace_dir, "k2-objects")?
+    let host_removed = wipe_host_objects(slot_root, seen)?
+    local_removed || host_removed
+}
+
+priv fn wipe_plan_sidecars(slot_root: str, seen: [EffectiveCacheRoots], workspace_dir: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let removed = false
+    for store in workspace_store_roots(slot_root, seen, workspace_dir)? {
+        let objects_dir = std.path.join(store, "k2-objects")
+        let .Some(entries) = list_slot_dir_nofollow(slot_root, objects_dir)? else { continue }
+        for entry in entries {
+            let is_sidecar = entry.name.starts_with("plan-stamps")
+                || entry.name.starts_with("entry-unit-")
+                || entry.name.starts_with("buf-facts-")
+            if is_sidecar && remove_tree_if_present(slot_root, std.path.join(objects_dir, entry.name))? {
+                removed = true
+            }
+        }
+    }
+    removed
+}
+
+/// Applies `layer` across `seen` effective cache roots (strictly within `slot_root`, without
+/// following symlinks) and returns `true` when at least one existing cache entry was removed, or
+/// for an env-var ablation when the override differs from `base_env`'s resolved value.
+priv fn apply_cache_layer(
+    layer: CacheLayer,
+    slot_root: str,
+    seen: [EffectiveCacheRoots],
+    workspace_dir: str,
+    base_env: [(str, str)],
+) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    match layer {
+        .WorkspaceStore => wipe_workspace_stores(slot_root, seen, workspace_dir)?
+        .HostObjects => wipe_host_objects(slot_root, seen)?
+        .ObjectReceipts => {
+            let removed = false
+            for root in object_cache_roots_for(seen) {
+                if remove_tree_if_present(slot_root, std.path.join(root, "object_receipt"))? { removed = true }
+            }
+            for store in workspace_store_roots(slot_root, seen, workspace_dir)? {
+                if remove_tree_if_present(slot_root, std.path.join(std.path.join(store, "k2-objects"), "object_receipt"))? {
+                    removed = true
+                }
+            }
+            removed
+        }
+        .LocalObjects => wipe_store_child(slot_root, seen, workspace_dir, "k2-objects")?
+        .LocalAndHostObjects => wipe_local_and_host_objects(slot_root, seen, workspace_dir)?
+        .FinishedProducts => {
+            let removed = false
+            for store in workspace_store_roots(slot_root, seen, workspace_dir)? {
+                if remove_tree_if_present(slot_root, std.path.join(std.path.join(store, "k2-objects"), "finished"))? {
+                    removed = true
+                }
+            }
+            removed
+        }
+        .PlanSidecars => wipe_plan_sidecars(slot_root, seen, workspace_dir)?
+        .QueryCache => wipe_store_child(slot_root, seen, workspace_dir, "k2-cache")?
+        .SourcesStat => {
+            let removed = false
+            for store in workspace_store_roots(slot_root, seen, workspace_dir)? {
+                let query_dir = std.path.join(store, "k2-cache")
+                if remove_tree_if_present(slot_root, std.path.join(query_dir, "sources.stat"))? { removed = true }
+                if remove_tree_if_present(slot_root, std.path.join(std.path.join(query_dir, "build"), "sources.stat"))? {
+                    removed = true
+                }
+            }
+            removed
+        }
+        .TestVerdicts => wipe_store_child(slot_root, seen, workspace_dir, "k2-verdicts")?
+        .TestRuns => wipe_store_child(slot_root, seen, workspace_dir, "k2-runs")?
+        .TestVerdictsAndRuns => {
+            let verdicts_removed = wipe_store_child(slot_root, seen, workspace_dir, "k2-verdicts")?
+            let runs_removed = wipe_store_child(slot_root, seen, workspace_dir, "k2-runs")?
+            verdicts_removed || runs_removed
+        }
+        // Kept separate from `.LocalObjects`: `k2-tests` also holds `blood test`'s query-session,
+        // bundle, and cohort caches alongside direct test binaries.
+        .TestCache => wipe_store_child(slot_root, seen, workspace_dir, "k2-tests")?
+        .RunCache => {
+            let removed = false
+            for root in cache_roots_for(seen) {
+                if remove_tree_if_present(slot_root, std.path.join(std.path.join(root, "v1"), "run"))? { removed = true }
+            }
+            if wipe_store_child(slot_root, seen, workspace_dir, "run")? { removed = true }
+            removed
+        }
+        .ToolchainCache => {
+            let removed = false
+            for root in cache_roots_for(seen) {
+                if remove_tree_if_present(slot_root, std.path.join(root, "toolchain"))? { removed = true }
+                if remove_tree_if_present(slot_root, std.path.join(std.path.join(root, "v1"), "bin-id"))? {
+                    removed = true
+                }
+            }
+            removed
+        }
+        .ThinLto => {
+            let removed = false
+            for root in object_cache_roots_for(seen) {
+                if remove_tree_if_present(slot_root, std.path.join(root, "thinlto"))? { removed = true }
+            }
+            for store in workspace_store_roots(slot_root, seen, workspace_dir)? {
+                if remove_tree_if_present(slot_root, std.path.join(std.path.join(store, "k2-objects"), "thinlto"))? {
+                    removed = true
+                }
+            }
+            removed
+        }
+        .AllCaches => {
+            let removed = wipe_workspace_stores(slot_root, seen, workspace_dir)?
+            let dirs_to_clear: Vec<str> = []
+            for item in seen {
+                if item.objects is .Some(dir) { push_unique_path(mut dirs_to_clear, dir) }
+                if item.blood_cache is .Dir(dir) { push_unique_path(mut dirs_to_clear, dir) }
+                push_unique_path(mut dirs_to_clear, item.xdg)
+                push_unique_path(mut dirs_to_clear, item.home)
+            }
+            for dir in dirs_to_clear {
+                if clear_dir_contents(slot_root, dir)? { removed = true }
+            }
+            removed
+        }
+        .QueryColdEnv | .DevFreshEnv => match env_ablation_override(layer) {
+            .Some((key, value)) => env_lookup(base_env, key) != .Some(value)
+            .None => false
+        }
+    }
+}
+
+priv fn apply_step_actions(
+    actions: [StepAction],
+    slot_root: str,
+    seen: [EffectiveCacheRoots],
+    context: PathContext,
+) needs { std.os.Libc } fails { std.sys.IoError } {
+    for action in actions {
+        match action {
+            .WipeWorkspaceStore => {
+                let _ = wipe_workspace_stores(slot_root, seen, context.workspace)?
+            }
+            .WipeLocalAndHostObjects => {
+                let _ = wipe_local_and_host_objects(slot_root, seen, context.workspace)?
+                // Also clear `k2-tests` so `tests_verdict_after_wipe_objects` isolates saved
+                // verdicts in `k2-verdicts` without folding `k2-tests` into `.LocalObjects`.
+                let _ = wipe_store_child(slot_root, seen, context.workspace, "k2-tests")?
+            }
+            .RemoveOutput => {
+                if context.output.len() > 0 {
+                    let _ = remove_tree_if_present(slot_root, context.output)?
+                }
+            }
+            .RemoveHeader => {
+                if context.header.len() > 0 {
+                    let _ = remove_tree_if_present(slot_root, context.header)?
+                }
+            }
+        }
+    }
+}
+
+/// Last-write-wins value of `target` across `step.env` followed by `step.warm_env`.
+priv fn step_warm_env_value(step: EditStep, target: str) -> Option<str> {
+    let resolved: Option<str> = .None
+    for edit in step.env {
+        match edit {
+            .Set { key, value } => if key == target { resolved = .Some(value.clone()) }
+            .Unset(key) => if key == target { resolved = .None }
+        }
+    }
+    for edit in step.warm_env {
+        match edit {
+            .Set { key, value } => if key == target { resolved = .Some(value.clone()) }
+            .Unset(key) => if key == target { resolved = .None }
+        }
+    }
+    resolved
+}
+
+priv fn step_env_ablation_active(step: EditStep, layer: CacheLayer) -> bool {
+    match env_ablation_override(layer) {
+        .Some((key, value)) => step_warm_env_value(step, key) == .Some(value)
+        .None => false
+    }
+}
+
+priv fn step_uses_x64(step: EditStep) -> bool {
+    step_warm_env_value(step, "BLOOD_DEV_BACKEND") == .Some("x64")
+}
+
+/// Whether `step` can enable ThinLTO on supported POSIX hosts (ELF/Mach-O), matching
+/// `blood.drive_core.lto_mode_for` (`compiler/drive_core/link_policy.blood`): release `cdylib`
+/// builds (no `--dev`) default to ThinLTO when `--lto` is unset (`diff-fuzz` leaves `BLOOD_LTO`
+/// and `BLOOD_NO_LTO` unset), while executables and `staticlib` only enable it on `--lto thin`.
+priv fn step_uses_thin_lto(step: EditStep) -> bool {
+    match step.verb {
+        .Build { args, .. } => (try parse_replay_build_args(args.view_of(), .Executable, step.label)) is .Ok(parsed) && parsed.lto is .Thin
+        .BuildLib { kind, args, .. } => match try parse_replay_build_args(args.view_of(), .Library, step.label) {
+            .Ok(parsed) => match parsed.lto {
+                .Thin => true
+                .Unset => kind is .Cdylib && !parsed.is_dev
+                .Off | .Full => false
+            }
+            .Err(_) => false
+        }
+        .Test | .Run | .Check | .Lint => false
+    }
+}
+
+priv fn plan_ablations(steps: [EditStep], fail_index: u64) -> Vec<CacheLayer> {
+    let failing = steps[fail_index]
+    // `BLOOD_QUERY_V2_COLD` and `BLOOD_DEV_FRESH` are outside the daemon env allowlist, so setting
+    // them on a daemon step would silently switch to in-process execution rather than isolating a
+    // cache layer.
+    let allow_env_ablation = failing.daemon is .Off
+    let seen_workspace = for index in 0..fail_index {
+        if steps[index].workspace == failing.workspace {
+            break true
+        }
+    } else {
+        false
+    }
+    if !seen_workspace {
+        let cross: Vec<CacheLayer> = [
+            .HostObjects,
+            .ObjectReceipts,
+            .ThinLto,
+            .ToolchainCache,
+            .RunCache,
+            .AllCaches,
+        ]
+        if allow_env_ablation && !step_env_ablation_active(failing, .QueryColdEnv) {
+            cross.push(.QueryColdEnv)
+        }
+        return cross
+    }
+    let layers: Vec<CacheLayer> = []
+    if failing.verb is .Test {
+        layers.push(.TestVerdicts)
+        layers.push(.TestRuns)
+        layers.push(.TestVerdictsAndRuns)
+        layers.push(.TestCache)
+    }
+    if failing.verb is .Run {
+        layers.push(.RunCache)
+    }
+    if allow_env_ablation && step_uses_x64(failing) && !step_env_ablation_active(failing, .DevFreshEnv) {
+        layers.push(.DevFreshEnv)
+    }
+    layers.push(.FinishedProducts)
+    layers.push(.ObjectReceipts)
+    layers.push(.PlanSidecars)
+    layers.push(.LocalObjects)
+    layers.push(.HostObjects)
+    layers.push(.LocalAndHostObjects)
+    if step_uses_thin_lto(failing) {
+        layers.push(.ThinLto)
+    }
+    layers.push(.SourcesStat)
+    layers.push(.QueryCache)
+    layers.push(.WorkspaceStore)
+    layers.push(.ToolchainCache)
+    layers.push(.AllCaches)
+    if allow_env_ablation && !step_env_ablation_active(failing, .QueryColdEnv) {
+        layers.push(.QueryColdEnv)
+    }
+    layers
+}
+
+priv struct RootSnapshot {
+    priv dir: str
+    priv entries: Vec<str>
+}
+
+priv fn collect_dir_fingerprint(mut out: Vec<str>, root: str, prefix: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let current = if prefix.len() == 0 { root.clone() } else { std.path.join(root, prefix) }
+    if !std.sys.Fs.exists(current)? { return }
+    for entry in std.sys.Fs.list(current)? {
+        let relative = if prefix.len() == 0 { entry.name.clone() } else { "$prefix/${entry.name}" }
+        let full = std.path.join(root, relative)
+        match entry.kind {
+            .Dir => {
+                out.push("d:$relative")
+                collect_dir_fingerprint(mut out, root, relative)?
+            }
+            .File => {
+                let bytes = std.sys.Fs.read(full)?
+                let digest = std.enc.hex_str(std.hash.blake3(bytes.view_of()))
+                out.push("f:$relative:${bytes.len()}:$digest")
+            }
+            .Symlink => out.push("l:$relative")
+            .Other => out.push("o:$relative")
+        }
+    }
+}
+
+priv fn snapshot_dir_tree(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<str> = []
+    if !std.sys.Fs.exists(dir)? { return entries }
+    let stat = std.sys.Fs.lstat(dir)?
+    if !(stat.kind is .Dir) {
+        entries.push("root:non-dir")
+        return entries
+    }
+    entries.push("root:present")
+    collect_dir_fingerprint(mut entries, dir, "")?
+    entries.sort()
+    entries
+}
+
+/// Captures content fingerprints of previously seen cache roots that are inactive for `current`
+/// so [[check_cache_routing]] can verify that an overridden cache root leaves prior roots untouched.
+priv fn snapshot_inactive_roots(
+    check: Option<CacheRoutingCheck>,
+    seen: [EffectiveCacheRoots],
+    current: EffectiveCacheRoots,
+) -> Vec<RootSnapshot> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(mode) = check else { return [] }
+    let active: Vec<str> = []
+    match mode {
+        .HomeEmpty => push_unique_path(mut active, current.xdg)
+        .HomeAndXdgEmpty => {
+            if current.blood_cache is .Dir(dir) { push_unique_path(mut active, dir) }
+        }
+    }
+    if current.objects is .Some(dir) { push_unique_path(mut active, dir) }
+    let candidates: Vec<str> = []
+    for item in seen {
+        if item.blood_cache is .Dir(dir) { push_unique_path(mut candidates, dir) }
+        push_unique_path(mut candidates, item.xdg)
+        push_unique_path(mut candidates, item.home)
+        if item.objects is .Some(dir) { push_unique_path(mut candidates, dir) }
+    }
+    let snapshots: Vec<RootSnapshot> = []
+    for dir in candidates {
+        if active.contains(dir) { continue }
+        snapshots.push(RootSnapshot { dir: dir.clone(), entries: snapshot_dir_tree(dir)? })
+    }
+    snapshots
+}
+
+priv fn dir_entry_count(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.len() == 0 || !std.sys.Fs.exists(dir)? { return 0 }
+    std.sys.Fs.list(dir)?.len()
+}
+
+priv fn check_cache_routing(
+    check: Option<CacheRoutingCheck>,
+    current: EffectiveCacheRoots,
+    inactive_before: [RootSnapshot],
+    workspace_dir: str,
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let issues: Vec<str> = []
+    let .Some(mode) = check else { return issues }
+    let home_count = dir_entry_count(current.home)?
+    if home_count > 0 {
+        issues.push("routing: HOME is non-empty ($home_count entries)")
+    }
+    if std.sys.Fs.exists(std.path.join(workspace_dir, ".blood"))? {
+        issues.push("routing: workspace .blood directory was created")
+    }
+    match mode {
+        .HomeEmpty => {
+            match current.blood_cache {
+                .Dir(dir) | .Invalid(dir) => {
+                    issues.push("routing: BLOOD_CACHE_DIR must be unset for XDG-only check ($dir)")
+                }
+                .Unset => ()
+            }
+            let xdg_blood = if current.xdg.len() > 0 { std.path.join(current.xdg, "blood") } else { "" }
+            if dir_entry_count(xdg_blood)? == 0 {
+                issues.push("routing: XDG_CACHE_HOME/blood was not populated ($xdg_blood)")
+            }
+        }
+        .HomeAndXdgEmpty => {
+            let xdg_count = dir_entry_count(current.xdg)?
+            if xdg_count > 0 {
+                issues.push("routing: XDG_CACHE_HOME is non-empty ($xdg_count entries)")
+            }
+            match current.blood_cache {
+                .Dir(dir) => {
+                    if dir_entry_count(dir)? == 0 {
+                        issues.push("routing: BLOOD_CACHE_DIR was not populated ($dir)")
+                    }
+                }
+                .Invalid(raw) => issues.push("routing: BLOOD_CACHE_DIR is invalid ($raw)")
+                .Unset => issues.push("routing: BLOOD_CACHE_DIR is unset")
+            }
+        }
+    }
+    for snapshot in inactive_before {
+        let after = snapshot_dir_tree(snapshot.dir)?
+        if after != snapshot.entries {
+            issues.push("routing: inactive cache root was modified (${snapshot.dir})")
+        }
+    }
+    issues
+}
+
+priv fn sanitize_case_id(id: str) -> str {
+    let out = ""
+    for index in 0..id.len() {
+        let byte = id.byte(index)
+        let allowed = (byte >= 'a' && byte <= 'z')
+            || (byte >= 'A' && byte <= 'Z')
+            || (byte >= '0' && byte <= '9')
+            || byte == '_' || byte == '-' || byte == '.'
+        if allowed {
+            out.push(id[index..(index + 1)])
+        } else {
+            out.push("_")
+        }
+    }
+    if out.len() == 0 || out == "." || out == ".." { "case" } else { out }
+}
+
+priv fn format_step_dir_name(index: u64) -> str {
+    if index < 10 { "step-0$index" } else { "step-$index" }
+}
+
+/// Allocates a brand-new `0700` reproducer directory under `base_dir` without ever deleting or
+/// overwriting an existing directory or earlier reproducer.
+priv fn allocate_repro_case_dir(base_dir: str, stem: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(base_dir)?
+    for attempt in 0..MAX_REPRO_DIR_ATTEMPTS {
+        let candidate = if attempt == 0 {
+            std.path.join(base_dir, stem)
+        } else {
+            std.path.join(base_dir, "$stem-$attempt")
+        }
+        let created: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.create_dir_mode(candidate, 0o700)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path })
+        }
+        match created {
+            .Ok => return candidate
+            .Err(error) => {
+                if error.kind is .Exists { continue }
+                fail error
+            }
+        }
+    }
+    fail std.sys.io(.Exists, std.path.join(base_dir, stem))
+}
+
+priv fn write_executable_script(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let bytes = std.bytes.of_str(content)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+/// Full typed operation plan for one saved step, replayed directly by the live runner via
+/// `diff-fuzz --incremental --replay DIR`. `files_dir` names the sibling `step-NN` directory
+/// holding the materialized workspace snapshot.
+@derive(std.Json, Eq)
+priv struct ReproStepPlan {
+    priv original_index: u64
+    priv label: str
+    priv workspace: str
+    priv files_dir: str
+    priv write_mode: WriteMode
+    priv pre_sleep_ns: Option<i64> = .None
+    priv actions: Vec<StepAction> = []
+    priv verb: StepVerb
+    priv env: Vec<EnvEdit> = []
+    priv warm_env: Vec<EnvEdit> = []
+    priv object_cache: ObjectCacheMode = .SharedDir
+    priv cache_root: CacheRootMode = .Explicit
+    priv daemon: DaemonMode = .Off
+    priv expect: StepExpect = .Succeed
+    priv expected_exit: Option<u8> = .None
+    priv precondition_exit: Option<u8> = .None
+    priv compare: CompareMode = .Skip
+    priv cache_check: CacheCheck = .Any
+    priv hit_check: HitCheck = .Any
+    priv routing_check: Option<CacheRoutingCheck> = .None
+}
+
+@derive(std.Json)
+priv struct IncrementalRepro {
+    priv id: str
+    priv family: str
+    priv description: str
+    priv requirement: HostRequirement = .Any
+    priv compiler: str
+    priv oracle: str
+    priv byte_check: ByteCheckMode = .Report
+    priv original_steps: u64
+    priv shrunk_steps: u64
+    priv shrink_probes: u64
+    priv kept_step_indices: Vec<u64>
+    priv steps: Vec<ReproStepPlan>
+    priv mismatches: Vec<StepMismatch>
+    priv ablations: Vec<AblationRecord>
+}
+
+priv struct LoadedRepro {
+    priv history: HistoryCase
+    priv oracle: OracleMode
+    priv byte_check: ByteCheckMode
+}
+
+priv fn is_safe_single_name(name: str) -> bool {
+    (try std.os.validate_single_leaf_bytes_in(true, name)).is_ok() && !has_control_byte(name)
+}
+
+/// Records `workspace` keyed by ASCII-lowercased name, rejecting unsafe names, reserved slot
+/// subdirectories (case-insensitively), and names differing only in ASCII case (which alias on
+/// case-insensitive macOS APFS).
+priv fn record_replay_workspace(mut workspaces: Map<str, str>, workspace: str, label: str) fails { Problem } {
+    if !is_safe_single_name(workspace) || is_reserved_slot_name(workspace) {
+        fail Problem { message: "repro step '$label' has unsafe or reserved workspace '$workspace'" }
+    }
+    let folded = std.text.ascii_lower_str(workspace)
+    if workspaces.get_view(folded) is .Some(prev) {
+        if prev != workspace {
+            fail Problem { message: "repro step '$label' workspace '$workspace' collides in ASCII case with '$prev'" }
+        }
+        return
+    }
+    workspaces.insert(folded, workspace.clone())
+}
+
+priv fn slot_name_collides(name: str, workspaces: Map<str, str>) -> bool {
+    is_reserved_slot_name(name) || workspaces.contains(std.text.ascii_lower_str(name))
+}
+
+priv fn is_safe_relative_blood_path(value: str) -> bool {
+    if value.len() == 0 || value.starts_with("-") || value.contains("{") || !value.ends_with(".blood") {
+        return false
+    }
+    for segment in value.split("/") {
+        if !is_safe_single_name(segment) { return false }
+    }
+    true
+}
+
+priv fn is_safe_symbol_name(value: str) -> bool {
+    if value.len() == 0 { return false }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        let allowed = (byte >= 'a' && byte <= 'z')
+            || (byte >= 'A' && byte <= 'Z')
+            || (byte >= '0' && byte <= '9')
+            || byte == '_' || byte == '.'
+        if !allowed { return false }
+    }
+    true
+}
+
+/// Mirrors `blood.drive_core.rt_prefix_ok` (`compiler/drive_core/link_policy.blood`): an ASCII
+/// letter followed by up to 31 ASCII letters, digits, or `_`, not ending in `_`.
+priv fn is_safe_c_prefix(value: str) -> bool {
+    if value.len() == 0 || value.len() > 32 { return false }
+    if !std.text.is_ascii_alpha(value.byte(0)) || value.byte(value.len() - 1) == '_' { return false }
+    for index in 1..value.len() {
+        let byte = value.byte(index)
+        if !std.text.is_ascii_alnum(byte) && byte != '_' { return false }
+    }
+    true
+}
+
+priv fn slice_contains_str(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn read_repro_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { at } => fail Problem { message: "repro file '$path' is not valid UTF-8 (byte $at)" }
+        std.sys.IoError { kind, path: error_path } => fail std.sys.IoError { kind, path: error_path }
+    }
+}
+
+priv fn validate_replay_slot_override(value: str, workspaces: Map<str, str>, key: str, label: str) fails { Problem } {
+    let prefix = "{SLOT}/"
+    if !value.starts_with(prefix) || value.len() <= prefix.len() {
+        fail Problem { message: "repro step '$label' sets $key outside {SLOT}/: '$value'" }
+    }
+    let suffix = value[prefix.len()..value.len()].clone()
+    if suffix.contains("{") {
+        fail Problem { message: "repro step '$label' sets $key with nested placeholder: '$value'" }
+    }
+    let segments = suffix.split("/")
+    for index in 0..segments.len() {
+        let segment = segments[index]
+        if !is_safe_single_name(segment) {
+            fail Problem { message: "repro step '$label' sets $key with unsafe segment: '$value'" }
+        }
+        if index == 0 && slot_name_collides(segment, workspaces) {
+            fail Problem { message: "repro step '$label' sets $key overlapping slot dir or workspace '$segment'" }
+        }
+    }
+}
+
+priv fn validate_replay_env_edits(
+    edits: [EnvEdit],
+    scope: ReplayEnvScope,
+    workspaces: Map<str, str>,
+    label: str,
+) fails { Problem } {
+    for edit in edits {
+        match edit {
+            .Set { key, value } => {
+                if has_control_byte(value) {
+                    fail Problem { message: "repro step '$label' sets $key with control bytes" }
+                }
+                if slice_contains_str(REPLAY_SHARED_ENV_KEYS, key) {
+                    if value.contains("{") {
+                        fail Problem { message: "repro step '$label' sets $key with unsupported placeholder" }
+                    }
+                    continue
+                }
+                if scope is .WarmOnly && slice_contains_str(ORACLE_BYPASS_ENV_KEYS, key) {
+                    if value.contains("{") {
+                        fail Problem { message: "repro step '$label' sets $key with unsupported placeholder" }
+                    }
+                    continue
+                }
+                if scope is .WarmOnly && slice_contains_str(REPLAY_WARM_PATH_ENV_KEYS, key) {
+                    validate_replay_slot_override(value, workspaces, key, label)?
+                    continue
+                }
+                fail Problem { message: "repro step '$label' sets unsupported env key '$key'" }
+            }
+            .Unset(key) => {
+                let allowed = slice_contains_str(REPLAY_SHARED_ENV_KEYS, key)
+                    || (scope is .WarmOnly && slice_contains_str(ORACLE_BYPASS_ENV_KEYS, key))
+                if !allowed {
+                    fail Problem { message: "repro step '$label' unsets unsupported env key '$key'" }
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum BuildArgScope {
+    Executable
+    Library
+}
+
+@derive(Copy, Eq)
+priv enum BuildLtoMode {
+    Unset
+    Off
+    Thin
+    Full
+}
+
+priv fn parse_lto_mode(raw: str) -> Option<BuildLtoMode> {
+    if raw == "thin" { return .Some(.Thin) }
+    if raw == "full" { return .Some(.Full) }
+    if raw == "off" { return .Some(.Off) }
+    .None
+}
+
+@derive(Copy, Eq)
+priv struct ParsedBuildArgs {
+    priv is_dev: bool
+    priv lto: BuildLtoMode
+}
+
+priv fn parse_replay_build_args(args: [str], scope: BuildArgScope, label: str) -> ParsedBuildArgs fails { Problem } {
+    let saw_dev = false
+    let saw_release = false
+    let lto: BuildLtoMode = .Unset
+    let saw_rt_prefix = false
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--dev" {
+            saw_dev = true
+            index += 1
+            continue
+        }
+        if arg == "--release" {
+            saw_release = true
+            index += 1
+            continue
+        }
+        if arg.starts_with("--lto=") && parse_lto_mode(arg[6..arg.len()]) is .Some(mode) {
+            if !(lto is .Unset) { fail Problem { message: "repro step '$label' repeats --lto" } }
+            lto = mode
+            index += 1
+            continue
+        }
+        if arg == "--lto" && index + 1 < args.len() && parse_lto_mode(args[index + 1]) is .Some(mode) {
+            if !(lto is .Unset) { fail Problem { message: "repro step '$label' repeats --lto" } }
+            lto = mode
+            index += 2
+            continue
+        }
+        if scope is .Library && arg == "--rt-prefix" && index + 1 < args.len() && is_safe_c_prefix(args[index + 1]) {
+            if saw_rt_prefix { fail Problem { message: "repro step '$label' repeats --rt-prefix" } }
+            saw_rt_prefix = true
+            index += 2
+            continue
+        }
+        fail Problem { message: "repro step '$label' has unsupported build argument '$arg'" }
+    }
+    if saw_dev && saw_release {
+        fail Problem { message: "repro step '$label' combines --dev and --release" }
+    }
+    if saw_dev && (lto is .Thin || lto is .Full) {
+        fail Problem { message: "repro step '$label' combines --dev and --lto" }
+    }
+    ParsedBuildArgs { is_dev: saw_dev, lto }
+}
+
+priv fn validate_replay_verb(verb: StepVerb, label: str) fails { Problem } {
+    match verb {
+        .Build { entry, args, output_name } => {
+            if !is_safe_symbol_name(entry) {
+                fail Problem { message: "repro step '$label' has unsafe entry '$entry'" }
+            }
+            if !is_safe_single_name(output_name) {
+                fail Problem { message: "repro step '$label' has unsafe output_name '$output_name'" }
+            }
+            let _ = parse_replay_build_args(args.view_of(), .Executable, label)?
+        }
+        .BuildLib { entry, args, output_name, header_name, .. } => {
+            if !is_safe_symbol_name(entry) {
+                fail Problem { message: "repro step '$label' has unsafe entry '$entry'" }
+            }
+            if !is_safe_single_name(output_name) {
+                fail Problem { message: "repro step '$label' has unsafe output_name '$output_name'" }
+            }
+            if header_name.len() > 0 && !is_safe_single_name(header_name) {
+                fail Problem { message: "repro step '$label' has unsafe header_name '$header_name'" }
+            }
+            let _ = parse_replay_build_args(args.view_of(), .Library, label)?
+        }
+        .Test(args) => {
+            let saw_dev = false
+            let saw_release = false
+            let chosen_engine: Option<str> = .None
+            let index: u64 = 0
+            while index < args.len() {
+                let arg = args[index]
+                if arg == "--dev" {
+                    if saw_dev { fail Problem { message: "repro step '$label' repeats --dev" } }
+                    saw_dev = true
+                    index += 1
+                    continue
+                }
+                if arg == "--release" {
+                    if saw_release { fail Problem { message: "repro step '$label' repeats --release" } }
+                    saw_release = true
+                    index += 1
+                    continue
+                }
+                // `blood test --engine` accepts only `vm` or `native`; omit `--engine` for Auto.
+                if arg == "--engine" && index + 1 < args.len() {
+                    let engine = args[index + 1]
+                    if engine == "native" || engine == "vm" {
+                        if chosen_engine is .Some {
+                            fail Problem { message: "repro step '$label' repeats --engine" }
+                        }
+                        chosen_engine = .Some(engine.clone())
+                        index += 2
+                        continue
+                    }
+                }
+                fail Problem { message: "repro step '$label' has unsupported test argument '$arg'" }
+            }
+            if saw_dev && saw_release {
+                fail Problem { message: "repro step '$label' combines --dev and --release" }
+            }
+            if saw_release && chosen_engine == .Some("vm") {
+                fail Problem { message: "repro step '$label' combines --release and --engine vm" }
+            }
+        }
+        .Run(args) => {
+            let saw_dev = false
+            let saw_release = false
+            let positionals: u64 = 0
+            for arg in args {
+                if arg == "--dev" {
+                    saw_dev = true
+                    continue
+                }
+                if arg == "--release" {
+                    saw_release = true
+                    continue
+                }
+                if is_safe_relative_blood_path(arg) {
+                    positionals += 1
+                    if positionals > 1 {
+                        fail Problem { message: "repro step '$label' has more than one run target" }
+                    }
+                    continue
+                }
+                fail Problem { message: "repro step '$label' has unsupported run argument '$arg'" }
+            }
+            if saw_dev && saw_release {
+                fail Problem { message: "repro step '$label' combines --dev and --release" }
+            }
+        }
+        .Check(args) | .Lint(args) => {
+            for arg in args {
+                if is_safe_relative_blood_path(arg) { continue }
+                fail Problem { message: "repro step '$label' has unsupported argument '$arg'" }
+            }
+        }
+    }
+}
+
+priv fn validate_replay_step_inputs(step: EditStep, workspaces: Map<str, str>) fails { Problem } {
+    if !is_safe_single_name(step.workspace) || is_reserved_slot_name(step.workspace) {
+        fail Problem { message: "repro step '${step.label}' has unsafe or reserved workspace '${step.workspace}'" }
+    }
+    validate_replay_verb(step.verb, step.label)?
+    validate_replay_env_edits(step.env.view_of(), .Shared, workspaces, step.label)?
+    validate_replay_env_edits(step.warm_env.view_of(), .WarmOnly, workspaces, step.label)?
+}
+
+priv fn collect_regular_repro_files(mut out: Vec<FileEntry>, root: str, prefix: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let current = if prefix.len() == 0 { root.clone() } else { std.path.join(root, prefix) }
+    for entry in std.sys.Fs.list(current)? {
+        if !is_safe_single_name(entry.name) || (prefix.len() == 0 && is_reserved_workspace_store(entry.name)) {
+            fail Problem { message: "repro contains unsafe entry name '${entry.name}'" }
+        }
+        let relative = if prefix.len() == 0 { entry.name.clone() } else { "$prefix/${entry.name}" }
+        let full = std.path.join(root, relative)
+        match entry.kind {
+            .Dir => collect_regular_repro_files(mut out, root, relative)?
+            .File => {
+                let content = read_repro_text(full)?
+                out.push(FileEntry { path: relative, content })
+            }
+            .Symlink | .Other => fail Problem { message: "repro refuses non-regular file '$relative'" }
+        }
+    }
+}
+
+/// Loads a saved `repro.json` + `step-NN/` directory back into a `HistoryCase` for execution
+/// through the live incremental runner. Validates names, store-isolation env keys, and compiler
+/// flags against the supported fixture allowlist; callers must still only replay trusted sources.
+priv fn load_incremental_repro(repro_dir: str) -> LoadedRepro needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let json_path = std.path.join(repro_dir, "repro.json")
+    if !(std.sys.Fs.lstat(json_path)?.kind is .File) {
+        fail Problem { message: "repro.json at '$json_path' is not a regular file" }
+    }
+    let raw = read_repro_text(json_path)?
+    let parsed = try {
+        std.json.decode<IncrementalRepro>(raw)?
+    } catch {
+        std.json.Bad => fail Problem { message: "invalid repro.json at '$json_path'" }
+    }
+    if parsed.steps.len() == 0 {
+        fail Problem { message: "repro.json at '$json_path' contains no steps" }
+    }
+    let oracle = parse_oracle_mode(parsed.oracle)?
+    let workspaces = Map.new<str, str>()
+    for plan in parsed.steps {
+        record_replay_workspace(mut workspaces, plan.workspace, plan.label)?
+    }
+    let steps: Vec<EditStep> = Vec.with_capacity(parsed.steps.len())
+    for slot in 0..parsed.steps.len() {
+        let plan = parsed.steps[slot]
+        if !is_safe_single_name(plan.files_dir) {
+            fail Problem { message: "repro step '${plan.label}' has unsafe files_dir '${plan.files_dir}'" }
+        }
+        let pre_sleep: Option<std.time.Duration> = match plan.pre_sleep_ns {
+            .Some(ns) => {
+                if ns < 0 || ns > MAX_REPLAY_SLEEP_NS {
+                    fail Problem { message: "repro step '${plan.label}' has out-of-range pre_sleep_ns=$ns" }
+                }
+                .Some(std.time.nanos(ns.to_u64()))
+            }
+            .None => .None
+        }
+        if plan.compare is .CompareAndDifferFrom(earlier) && earlier >= slot {
+            fail Problem { message: "repro step '${plan.label}' compares against non-earlier index $earlier" }
+        }
+        let files_root = std.path.join(repro_dir, plan.files_dir)
+        if !(std.sys.Fs.lstat(files_root)?.kind is .Dir) {
+            fail Problem { message: "repro step '${plan.label}' files_dir '${plan.files_dir}' is not a directory" }
+        }
+        let files: Vec<FileEntry> = []
+        collect_regular_repro_files(mut files, files_root, "")?
+        files.sort_by { left, right => std.text.cmp(left.path, right.path) }
+        let step = EditStep {
+            label: plan.label.clone(),
+            workspace: plan.workspace.clone(),
+            tree: .Replace(files),
+            write_mode: plan.write_mode,
+            pre_sleep,
+            actions: plan.actions.clone(),
+            verb: plan.verb.clone(),
+            env: plan.env.clone(),
+            warm_env: plan.warm_env.clone(),
+            object_cache: plan.object_cache,
+            cache_root: plan.cache_root,
+            daemon: plan.daemon,
+            expect: plan.expect,
+            expected_exit: plan.expected_exit,
+            precondition_exit: plan.precondition_exit,
+            compare: plan.compare,
+            cache_check: plan.cache_check,
+            hit_check: plan.hit_check,
+            routing_check: plan.routing_check,
+        }
+        validate_replay_step_inputs(step, workspaces)?
+        steps.push(step)
+    }
+    LoadedRepro {
+        history: HistoryCase {
+            id: parsed.id,
+            family: parsed.family,
+            description: parsed.description,
+            requirement: parsed.requirement,
+            steps,
+        },
+        oracle,
+        byte_check: parsed.byte_check,
+    }
+}
+
+priv fn render_replay_script(config: IncrementalConfig) -> str {
+    let self_bin = if config.tools.self_binary.len() > 0 { config.tools.self_binary.clone() } else { "diff-fuzz" }
+    let script = "#!/bin/sh\nset -eu\numask 077\n"
+    script.push(r#"HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"#)
+    script.push("\n")
+    script.push("BLOOD=$${BLOOD:-${std.os.shell_quote(config.tools.compiler)}}\n")
+    script.push("DIFF_FUZZ=$${DIFF_FUZZ:-${std.os.shell_quote(self_bin)}}\n")
+    if config.tools.std_store.len() > 0 {
+        script.push("STD_STORE=$${STD_STORE-${std.os.shell_quote(config.tools.std_store)}}\n")
+    } else {
+        script.push("STD_STORE=$${STD_STORE-}\n")
+    }
+    script.push("diff_fuzz_ok=0\n")
+    script.push(r#"case "$DIFF_FUZZ" in"#)
+    script.push("\n")
+    script.push(r#"  */*) if [ -f "$DIFF_FUZZ" ] && [ -x "$DIFF_FUZZ" ]; then diff_fuzz_ok=1; fi ;;"#)
+    script.push("\n")
+    script.push(r#"  *) if command -v -- "$DIFF_FUZZ" >/dev/null 2>&1; then diff_fuzz_ok=1; fi ;;"#)
+    script.push("\nesac\n")
+    script.push(r#"if [ "$diff_fuzz_ok" -eq 0 ]; then"#)
+    script.push("\n")
+    script.push(r#"  printf '%s\n' "replay.sh: cannot find diff-fuzz ('$DIFF_FUZZ'); set DIFF_FUZZ or build tools/diff-fuzz" >&2"#)
+    script.push("\n  exit 2\nfi\n")
+    script.push(r#"if [ -n "$STD_STORE" ]; then set -- --std-store "$STD_STORE" "$@"; fi"#)
+    script.push("\n")
+    script.push("exec \"$$DIFF_FUZZ\" --incremental --replay \"$$HERE\" --compiler \"$$BLOOD\"")
+    script.push(" --oracle ${std.os.shell_quote(oracle_mode_name(config.oracle))}")
+    script.push(" --blood-jobs ${config.blood_jobs}")
+    script.push(" --timeout ${config.timeout_sec}")
+    if config.byte_check is .Strict {
+        script.push(" --strict-bytes")
+    }
+    script.push(" --no-shrink \"$$@\"\n")
+    script
+}
+
+priv fn save_incremental_repro(
+    base_dir: str,
+    config: IncrementalConfig,
+    history: HistoryCase,
+    result: CaseResult,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let materialized = materialize_steps(history.steps.view_of())?
+    let case_dir = allocate_repro_case_dir(base_dir, sanitize_case_id(history.id))?
+    let chosen: Vec<u64> = if result.kept_step_indices.len() > 0 {
+        result.kept_step_indices.clone()
+    } else {
+        let all: Vec<u64> = Vec.with_capacity(materialized.len())
+        for index in 0..materialized.len() { all.push(index) }
+        all
+    }
+
+    let plans: Vec<ReproStepPlan> = Vec.with_capacity(chosen.len())
+    for slot in 0..chosen.len() {
+        let original_index = chosen[slot]
+        let step = materialized[original_index]
+        let dir_name = format_step_dir_name(slot)
+        let files_dir = std.path.join(case_dir, dir_name)
+        std.sys.Fs.create_dir_mode(files_dir, 0o700)?
+        for item in workspace_snapshot_at(materialized.view_of(), original_index) {
+            let target = std.path.join(files_dir, item.path)
+            ensure_parent_dir(target)?
+            std.sys.write_text(target, item.content)?
+        }
+        let pre_sleep_ns: Option<i64> = match step.pre_sleep {
+            .Some(duration) => .Some(duration.ns)
+            .None => .None
+        }
+        plans.push(ReproStepPlan {
+            original_index,
+            label: step.label.clone(),
+            workspace: step.workspace.clone(),
+            files_dir: dir_name,
+            write_mode: step.write_mode,
+            pre_sleep_ns,
+            actions: step.actions.clone(),
+            verb: step.verb.clone(),
+            env: step.env.clone(),
+            warm_env: step.warm_env.clone(),
+            object_cache: step.object_cache,
+            cache_root: step.cache_root,
+            daemon: step.daemon,
+            expect: step.expect,
+            expected_exit: step.expected_exit,
+            precondition_exit: step.precondition_exit,
+            compare: remap_compare_mode(step.compare, chosen.view_of(), slot),
+            cache_check: step.cache_check,
+            hit_check: step.hit_check,
+            routing_check: step.routing_check,
+        })
+    }
+
+    let report = IncrementalRepro {
+        id: history.id.clone(),
+        family: history.family.clone(),
+        description: history.description.clone(),
+        requirement: history.requirement,
+        compiler: config.tools.compiler.clone(),
+        oracle: oracle_mode_name(config.oracle),
+        byte_check: config.byte_check,
+        original_steps: result.original_steps,
+        shrunk_steps: result.shrunk_steps,
+        shrink_probes: result.shrink_probes,
+        kept_step_indices: chosen,
+        steps: plans,
+        mismatches: result.mismatches.clone(),
+        ablations: result.ablations.clone(),
+    }
+    let json_text = std.json.encode_pretty(report)
+    json_text.push("\n")
+    std.sys.write_text(std.path.join(case_dir, "repro.json"), json_text)?
+    write_executable_script(std.path.join(case_dir, "replay.sh"), render_replay_script(config))?
+    case_dir
+}

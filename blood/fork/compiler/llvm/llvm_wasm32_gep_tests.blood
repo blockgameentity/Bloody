@@ -1,0 +1,824 @@
+/// Outside-judge Wasm32 `PtrWidth.B32` `i32` GEP index & `!range` optimization tests (#307):
+/// - Verifies `PtrWidth.B32` emits `i64` bounds checks strictly before `trunc i64 ... to i32` + `i32` GEP
+/// - Verifies a variable `i32` element index uses plain `getelementptr` on `PtrWidth.B32` (omitting
+///   `inbounds`, whose signed `i32` index reading makes `>= 2 GiB` byte offsets `poison`, and omitting
+///   `nuw`, which requires LLVM 19+ and fails on Clang 16–18), while fixed struct-field offsets keep
+///   `inbounds` and every `PtrWidth.B64` GEP is unchanged
+/// - Verifies `!range !{i64 0, i64 4294967296}` on non-ZST slice/buf/str length loads (and omits it on ZST `[[u8; 0]]`)
+/// - Verifies `PtrWidth.B64` (`x86_64`, `aarch64`) IR is unchanged (pure `i64` GEPs, no `!range`, no `%gepi_`)
+/// - Proves under real `clang-23 --target=wasm32-unknown-unknown -O3 -msimd128 -S` that:
+///   1. `idx = 0x1_0000_0000u64` (`>= 2^32`) still traps BEFORE `i32` GEP (never wraps to index `0`)
+///   2. Hot checked byte and gather loops emit clean `i32` addressing with fewer `i32.wrap_i64` / `i64.extend_i32_u` ops
+///   3. Plain `getelementptr` avoids signed `inbounds` `poison` at `+2 GiB` while parsing cleanly on Clang 16+.
+namespace compiler;
+
+priv fn gep_fn_blocks(def: u32, params: Vec<BirParam>, slots: Vec<BirSlot>, ret: u32, reg_types: Vec<u32>, blocks: Vec<BirBlock>) -> BirFunction {
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let bowns: Vec<BlockOwnership> = Vec.new()
+    for b in blocks {
+        let iowns: Vec<InstOwnership> = Vec.new()
+        for _i in 0..b.insts.len() {
+            iowns.push(InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] })
+        }
+        bowns.push(BlockOwnership { dead_on_entry: [], entry: [], insts: iowns })
+    }
+    BirFunction {
+        def, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: params.clone(), return_type: ret, slots: slots.clone(), reg_types: reg_types.clone(),
+        blocks: blocks.clone(), uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        export_name: Option<str>.None,
+        counted: Option.Some { value: FnOwnership {
+            regs: [no_rc for _i in 0..reg_types.len()],
+            slots: [no_rc for _i in 0..slots.len()],
+            blocks: bowns,
+        } },
+    }
+}
+
+/// The assembly body of `name`: from its label to the first `end_function`.
+priv fn gep_fn_body(asm: str, name: str) -> str {
+    let label: str = "\n"
+    label.push(name)
+    label.push(":")
+    let start = ub_at(asm, label)
+    if start >= asm.len { return "" }
+    let rest: view str = asm[start..asm.len]
+    let end = ub_at(rest, "end_function")
+    rest[0..end].clone()
+}
+
+priv fn gep_first_loop_body(asm: str) -> str {
+    let start = ub_at(asm, "\tloop")
+    if start >= asm.len { return "" }
+    let rest: view str = asm[start..asm.len]
+    let end = try { std.text.find(rest, "\tend_loop")? } catch { NotFound {} => rest.len }
+    rest[0..end].clone()
+}
+
+priv fn gep_clang_asm(cc: str, triple: str, ir: str) -> str needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let dir = std.os.temp_dir("/tmp", "blood-w32-gep")?
+    defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+    let path = "$dir/unit.ll"
+    shard_test_write(path.clone(), ir)?
+    let cmd = std.sys.command(cc)
+    for a in ["-x", "ir", "-Wno-override-module", "--target=$triple", "-O3"] {
+        std.sys.arg(mut cmd, a)
+    }
+    if triple.starts_with("wasm32") { std.sys.arg(mut cmd, "-msimd128") }
+    for a in ["-S", path, "-o", "-"] {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        std.os.print("clang-23 -S failed ($triple):\n${out.stderr}\n")?
+        fail std.sys.Nonzero { output: out }
+    }
+    out.stdout
+}
+
+/// Builds a module covering slice slot index, SsaSlice index, array index + MakeArrayRepeat,
+/// buf<u32> index, ZST [()] slice len/index, CheckBounds, and hot byte/gather loops.
+priv fn gep_probe_module(target: str) -> BirWire {
+    let m = empty_module()
+    // Refs 0..10 for defs 0..10
+    m.refs = [
+        tcallee(0x3c00u64), tcallee(0x3c01u64), tcallee(0x3c02u64), tcallee(0x3c03u64),
+        tcallee(0x3c04u64), tcallee(0x3c05u64), tcallee(0x3c06u64), tcallee(0x3c07u64),
+        tcallee(0x3c08u64), tcallee(0x3c09u64), tcallee(0x3c0au64),
+    ]
+    // Types:
+    // 0: (), 1: u64, 2: u32, 3: u8, 4: bool, 5: [u8], 6: [u32], 7: [u8; 64], 8: [u8; 16], 9: buf<u32>, 10: [u8; 0] (ZST), 11: [[u8; 0]]
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        ty_scalar(BirScalar.U32),
+        ty_scalar(BirScalar.U8),
+        BirTypeNode.Bool,
+        ty_slice(3),
+        ty_slice(2),
+        BirTypeNode.Array { elem: 3, len: 64 },
+        BirTypeNode.Array { elem: 3, len: 16 },
+        ty_buf(2),
+        BirTypeNode.Array { elem: 3, len: 0 },
+        ty_slice(10),
+    ]
+
+    // def 0: slice_slot_get(s: mut [u8], idx: u64) -> u8 (checked Slice index on slot)
+    let f0 = ir_probe_fn(0, [
+        BirParam { name: "s", slot: 0, ty: 5, convention: ParamConvention.Inout },
+        BirParam { name: "idx", slot: 1, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "s", ty: 5, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "idx", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 3, [1, 3], [
+        ir_probe_copy_load(0, BirPlace { root: 1, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 0, projections: [BirProj.Index { index: 0, elem_ty: 3, bounds: Bounds.Checked }] }),
+    ], 1)
+    m.functions.push(BirFunctionEntry { def: 0, function: f0 })
+
+    // def 1: ssa_slice_get(s: [u8], idx: u64) -> u8 (checked SsaSlice index)
+    let f1 = ir_probe_fn(1, [
+        BirParam { name: "s", slot: 0, ty: 5, convention: ParamConvention.Read },
+        BirParam { name: "idx", slot: 1, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "s", ty: 5, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "idx", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 3, [1, 3], [
+        ir_probe_copy_load(0, BirPlace { root: 1, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 0, projections: [BirProj.Index { index: 0, elem_ty: 3, bounds: Bounds.Checked }] }),
+    ], 1)
+    m.functions.push(BirFunctionEntry { def: 1, function: f1 })
+
+    // def 2: oob_2pow32(s: mut [u8]) -> u8 (indexes constant 0x1_0000_0000u64, low 32 bits == 0!)
+    let f2 = ir_probe_fn(2, [
+        BirParam { name: "s", slot: 0, ty: 5, convention: ParamConvention.Inout },
+    ], [
+        BirSlot { id: 0, name: "s", ty: 5, kind: BirSlotKind.ParamInout },
+    ], 3, [1, 3], [
+        ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 4294967296u64 }),
+        ir_probe_copy_load(1, BirPlace { root: 0, projections: [BirProj.Index { index: 0, elem_ty: 3, bounds: Bounds.Checked }] }),
+    ], 1)
+    m.functions.push(BirFunctionEntry { def: 2, function: f2 })
+
+    // def 3: arr_and_repeat(idx: u64) -> u8 (MakeArrayRepeat len=16 + checked [u8; 64] index)
+    let f3 = ir_probe_fn(3, [
+        BirParam { name: "a", slot: 0, ty: 7, convention: ParamConvention.Inout },
+        BirParam { name: "idx", slot: 1, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "a", ty: 7, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "idx", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 2, name: "rep", ty: 8, kind: BirSlotKind.Local },
+    ], 3, [1, 3, 8, 3, 3], [
+        ir_probe_copy_load(0, BirPlace { root: 1, projections: [] }),
+        ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 7 }),
+        ir_probe_inst(BirOp.MakeArrayRepeat { dst: 2, elem_ty: 3, len: 16, elem: 1 }),
+        ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 2 }),
+        ir_probe_copy_load(3, BirPlace { root: 0, projections: [BirProj.Index { index: 0, elem_ty: 3, bounds: Bounds.Checked }] }),
+        ir_probe_copy_load(4, BirPlace { root: 2, projections: [BirProj.Index { index: 0, elem_ty: 3, bounds: Bounds.Proved }] }),
+    ], 3)
+    m.functions.push(BirFunctionEntry { def: 3, function: f3 })
+
+    // def 4: buf_get_checked(b: buf<u32>, idx: u64) -> u32
+    let f4 = ir_probe_fn(4, [
+        BirParam { name: "b", slot: 0, ty: 9, convention: ParamConvention.Inout },
+        BirParam { name: "idx", slot: 1, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "b", ty: 9, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "idx", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 2, [1, 2], [
+        ir_probe_copy_load(0, BirPlace { root: 1, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 0, projections: [BirProj.Index { index: 0, elem_ty: 2, bounds: Bounds.Checked }] }),
+    ], 1)
+    m.functions.push(BirFunctionEntry { def: 4, function: f4 })
+
+    // def 5: zst_slice_len_check(z: mut [[u8; 0]], idx: u64) -> u64 (ZST must NOT emit !range!)
+    let f5 = ir_probe_fn(5, [
+        BirParam { name: "z", slot: 0, ty: 11, convention: ParamConvention.Inout },
+        BirParam { name: "idx", slot: 1, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "z", ty: 11, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "idx", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 1, [1, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.CheckBounds { place: BirPlace { root: 0, projections: [] }, index: 0 }),
+        ir_probe_inst(BirOp.SliceLen { dst: 1, place: BirPlace { root: 0, projections: [] } }),
+    ], 1)
+    m.functions.push(BirFunctionEntry { def: 5, function: f5 })
+
+    // def 6: slice_len_and_check(s: mut [u8], idx: u64) -> u64 (non-ZST SliceLen + CheckBounds)
+    let f6 = ir_probe_fn(6, [
+        BirParam { name: "s", slot: 0, ty: 5, convention: ParamConvention.Inout },
+        BirParam { name: "idx", slot: 1, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "s", ty: 5, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "idx", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 1, [1, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.CheckBounds { place: BirPlace { root: 0, projections: [] }, index: 0 }),
+        ir_probe_inst(BirOp.SliceLen { dst: 1, place: BirPlace { root: 0, projections: [] } }),
+    ], 1)
+    m.functions.push(BirFunctionEntry { def: 6, function: f6 })
+
+    // def 7: hot_byte_loop(s: mut [u8]) -> u32 (checked FNV-1a byte fold over slice slot)
+    // slots: 0=s (mut [u8]), 1=i (u64), 2=h (u32), 3=n (u64)
+    // regs: 0=0u64, 1=init_h(u32), 2=n(u64), 3=i(u64), 4=n_ld(u64), 5=lt(bool),
+    //       6=b(u8), 7=b32(u32), 8=h_ld(u32), 9=xored(u32), 10=prime(u32), 11=h2(u32),
+    //       12=1u64, 13=i_next(u64), 14=ret_h(u32)
+    let f7 = gep_fn_blocks(7, [
+        BirParam { name: "s", slot: 0, ty: 5, convention: ParamConvention.Inout },
+    ], [
+        BirSlot { id: 0, name: "s", ty: 5, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "i", ty: 1, kind: BirSlotKind.Local },
+        BirSlot { id: 2, name: "h", ty: 2, kind: BirSlotKind.Local },
+        BirSlot { id: 3, name: "n", ty: 1, kind: BirSlotKind.Local },
+    ], 2, [1, 2, 1, 1, 1, 4, 3, 2, 2, 2, 2, 2, 1, 1, 2], [
+        BirBlock { id: 0, label: "entry", insts: [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 2166136261u64 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 1 }),
+            ir_probe_inst(BirOp.SliceLen { dst: 2, place: BirPlace { root: 0, projections: [] } }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 3, projections: [] }, src: 2 }),
+        ], term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 1, label: "head", insts: [
+            ir_probe_copy_load(3, BirPlace { root: 1, projections: [] }),
+            ir_probe_copy_load(4, BirPlace { root: 3, projections: [] }),
+            ir_probe_inst(BirOp.Binary { dst: 5, operand_ty: 1, op: BirBinOp.Lt, lhs: 3, rhs: 4 }),
+        ], term: BirTerminator.Branch { cond: 5, then_bb: 2, else_bb: 3, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 2, label: "body", insts: [
+            ir_probe_copy_load(6, BirPlace { root: 0, projections: [BirProj.Index { index: 3, elem_ty: 3, bounds: Bounds.Checked }] }),
+            ir_probe_inst(BirOp.Cast { dst: 7, src_ty: 3, dst_ty: 2, kind: BirCastKind.IntExtendUnsigned, src: 6 }),
+            ir_probe_copy_load(8, BirPlace { root: 2, projections: [] }),
+            ir_probe_inst(BirOp.Binary { dst: 9, operand_ty: 2, op: BirBinOp.BitXor, lhs: 8, rhs: 7 }),
+            ir_probe_const(10, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 16777619u64 }),
+            ir_probe_inst(BirOp.Binary { dst: 11, operand_ty: 2, op: BirBinOp.IntMulWrap, lhs: 9, rhs: 10 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 11 }),
+            ir_probe_const(12, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 }),
+            ir_probe_inst(BirOp.Binary { dst: 13, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 3, rhs: 12 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 13 }),
+        ], term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 3, label: "exit", insts: [
+            ir_probe_copy_load(14, BirPlace { root: 2, projections: [] }),
+        ], term: BirTerminator.Return { value: 14, origin: Option.None }, loop_origin: Option.None },
+    ])
+    m.functions.push(BirFunctionEntry { def: 7, function: f7 })
+
+    // def 8: hot_gather_loop(data: mut [u32], idxs: mut [u32]) -> u32
+    // Indirect indexed loop: `for i in 0..idxs.len { acc += data[idxs[i] as u64] }`
+    // slots: 0=data (mut [u32]), 1=idxs (mut [u32]), 2=i (u64), 3=acc (u32), 4=n (u64)
+    let f8 = gep_fn_blocks(8, [
+        BirParam { name: "data", slot: 0, ty: 6, convention: ParamConvention.Inout },
+        BirParam { name: "idxs", slot: 1, ty: 6, convention: ParamConvention.Inout },
+    ], [
+        BirSlot { id: 0, name: "data", ty: 6, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "idxs", ty: 6, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 2, name: "i", ty: 1, kind: BirSlotKind.Local },
+        BirSlot { id: 3, name: "acc", ty: 2, kind: BirSlotKind.Local },
+        BirSlot { id: 4, name: "n", ty: 1, kind: BirSlotKind.Local },
+    ], 2, [1, 2, 1, 1, 1, 4, 2, 1, 2, 2, 2, 1, 1, 2], [
+        BirBlock { id: 0, label: "entry", insts: [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 0 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 3, projections: [] }, src: 1 }),
+            ir_probe_inst(BirOp.SliceLen { dst: 2, place: BirPlace { root: 1, projections: [] } }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 4, projections: [] }, src: 2 }),
+        ], term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 1, label: "head", insts: [
+            ir_probe_copy_load(3, BirPlace { root: 2, projections: [] }),
+            ir_probe_copy_load(4, BirPlace { root: 4, projections: [] }),
+            ir_probe_inst(BirOp.Binary { dst: 5, operand_ty: 1, op: BirBinOp.Lt, lhs: 3, rhs: 4 }),
+        ], term: BirTerminator.Branch { cond: 5, then_bb: 2, else_bb: 3, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 2, label: "body", insts: [
+            ir_probe_copy_load(6, BirPlace { root: 1, projections: [BirProj.Index { index: 3, elem_ty: 2, bounds: Bounds.Checked }] }),
+            ir_probe_inst(BirOp.Cast { dst: 7, src_ty: 2, dst_ty: 1, kind: BirCastKind.IntExtendUnsigned, src: 6 }),
+            ir_probe_copy_load(8, BirPlace { root: 0, projections: [BirProj.Index { index: 7, elem_ty: 2, bounds: Bounds.Checked }] }),
+            ir_probe_copy_load(9, BirPlace { root: 3, projections: [] }),
+            ir_probe_inst(BirOp.Binary { dst: 10, operand_ty: 2, op: BirBinOp.IntAddWrap, lhs: 9, rhs: 8 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 3, projections: [] }, src: 10 }),
+            ir_probe_const(11, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 }),
+            ir_probe_inst(BirOp.Binary { dst: 12, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 3, rhs: 11 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 12 }),
+        ], term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 3, label: "exit", insts: [
+            ir_probe_copy_load(13, BirPlace { root: 3, projections: [] }),
+        ], term: BirTerminator.Return { value: 13, origin: Option.None }, loop_origin: Option.None },
+    ])
+    m.functions.push(BirFunctionEntry { def: 8, function: f8 })
+
+    BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+priv fn gep_emit_def(w: BirWire, def: u32) -> str fails { Malformed, BodyGap } {
+    let inp = fixture_unit_input(w, def, StepCount.Off, false)?
+    if target_is_wasm(match target_from_triple(w.target) { Option.Some(t) => t, Option.None => LlvmTarget.X86_64Linux }) {
+        inp.simd_isa = SimdIsa.WasmSimd128
+    }
+    emit_fn_unit(inp)?
+}
+
+test "Wasm32 PtrWidth.B32 emits i32 GEPs after i64 bounds checks and !range on non-ZST slice/buf lengths while B64 is unchanged" {
+    let w32 = gep_probe_module("wasm32-unknown-unknown")
+    let w64 = gep_probe_module("x86_64-unknown-linux-gnu")
+    let w_arm = gep_probe_module("aarch64-apple-darwin")
+
+    // 1. Slice slot checked indexing: i64 bounds check BEFORE trunc + i32 GEP, plus !range on length load
+    let s32 = gep_emit_def(w32.clone(), 0)?
+    assert s32.contains("load ptr, ptr %arg_0, align 4")
+    assert s32.contains("getelementptr inbounds { ptr, i64 }, ptr %arg_0, i32 0, i32 1")
+    assert s32.contains("load i64, ptr %sllp_0, align 8, !range !{i64 0, i64 4294967296}")
+    assert s32.contains("%gepi_s_0 = trunc i64 %r_0 to i32")
+    assert s32.contains("%gep_s_0 = getelementptr i8, ptr %slp_0, i32 %gepi_s_0")
+    assert !s32.contains("getelementptr inbounds i8, ptr %slp_0, i32 %gepi_s_0")
+    assert !s32.contains("getelementptr nuw")
+    assert ub_at(s32, "icmp uge i64") < ub_at(s32, "trunc i64 %r_0 to i32")
+    assert ub_at(s32, "trunc i64 %r_0 to i32") < ub_at(s32, "getelementptr i8, ptr %slp_0, i32")
+
+    // B64 parity on slice slot indexing (x86_64 & aarch64)
+    for w_host in [w64.clone(), w_arm.clone()] {
+        let s64 = gep_emit_def(w_host, 0)?
+        assert s64.contains("%slv_0 = load { ptr, i64 }, ptr %arg_0, align 8")
+        assert s64.contains("%gep_s_0 = getelementptr inbounds i8, ptr %slp_0, i64 %r_0")
+        assert !s64.contains("!range !{i64 0, i64 4294967296}")
+        assert !s64.contains("%gepi_")
+    }
+
+    // 2. SsaSlice checked indexing: i64 bounds check BEFORE trunc + i32 GEP
+    let ssa32 = gep_emit_def(w32.clone(), 1)?
+    assert ssa32.contains("icmp uge i64 %r_0,")
+    assert ssa32.contains("%gepi_s_1 = trunc i64 %r_0 to i32")
+    assert ssa32.contains("%gep_s_1 = getelementptr i8, ptr %arg_0_ptr, i32 %gepi_s_1")
+    assert !ssa32.contains("getelementptr nuw")
+    assert ub_at(ssa32, "icmp uge i64") < ub_at(ssa32, "trunc i64 %r_0 to i32")
+    let ssa64 = gep_emit_def(w64.clone(), 1)?
+    assert ssa64.contains("%gep_s_1 = getelementptr inbounds i8, ptr %arg_0_ptr, i64 %r_0")
+    assert !ssa64.contains("%gepi_")
+
+    // 3. Array indexing & MakeArrayRepeat: i32 GEPs & i32 repeat loop on B32, i64 on B64
+    let a32 = gep_emit_def(w32.clone(), 3)?
+    assert a32.contains("phi i32 [ 0, %arr_pre_") && a32.contains("icmp ult i32 %ari_") && a32.contains("add nuw i32 %ari_")
+    assert a32.contains("getelementptr [16 x i8], ptr %areg_2, i32 0, i32 %ari_")
+    assert a32.contains("icmp uge i64 %r_0, 64")
+    assert a32.contains("trunc i64 %r_0 to i32")
+    assert a32.contains("getelementptr [64 x i8], ptr %arg_0, i32 0, i32 %gepi_a_")
+    assert !a32.contains("getelementptr nuw")
+    assert ub_at(a32, "icmp uge i64 %r_0, 64") < ub_at(a32, "trunc i64 %r_0 to i32")
+    assert ub_at(a32, "trunc i64 %r_0 to i32") < ub_at(a32, "getelementptr [64 x i8]")
+    let a64 = gep_emit_def(w64.clone(), 3)?
+    assert a64.contains("phi i64 [ 0, %arr_pre_") && a64.contains("icmp ult i64 %ari_") && a64.contains("add nuw i64 %ari_")
+    assert a64.contains("getelementptr inbounds [64 x i8], ptr %arg_0, i64 0, i64 %r_0")
+    assert !a64.contains("%gepi_")
+
+    // 4. Buf<u32> checked indexing: !range on len load + i64 bounds check BEFORE i32 GEP
+    let b32 = gep_emit_def(w32.clone(), 4)?
+    assert b32.contains("load ptr, ptr %arg_0, align 4")
+    assert b32.contains("load i64, ptr %bf0_lp, align 8, !range !{i64 0, i64 4294967296}")
+    assert b32.contains("icmp uge i64 %r_0, %bf0_l")
+    assert b32.contains("%gepi_b_0 = trunc i64 %r_0 to i32")
+    assert b32.contains("%gep_b_0 = getelementptr i32, ptr %bf0_h, i32 %gepi_b_0")
+    assert !b32.contains("getelementptr nuw")
+    assert ub_at(b32, "icmp uge i64 %r_0, %bf0_l") < ub_at(b32, "%gepi_b_0 = trunc")
+    let b64 = gep_emit_def(w64.clone(), 4)?
+    assert b64.contains("load { ptr, i64, i64 }, ptr %arg_0, align 8")
+    assert b64.contains("%gep_b_0 = getelementptr inbounds i32, ptr %bf0_h, i64 %r_0")
+    assert !b64.contains("!range !{i64 0, i64 4294967296}") && !b64.contains("%gepi_")
+
+    // 5. ZST [[u8; 0]] slice: MUST NOT emit !range !{i64 0, i64 4294967296} (ZST len can exceed 2^32)
+    let z32 = gep_emit_def(w32.clone(), 5)?
+    assert !z32.contains("!range !{i64 0, i64 4294967296}")
+
+    // 6. Non-ZST SliceLen + CheckBounds emit !range on B32, omitted on B64
+    let sl32 = gep_emit_def(w32, 6)?
+    assert ub_count(sl32, "!range !{i64 0, i64 4294967296}") == 2
+    let sl64 = gep_emit_def(w64, 6)?
+    assert !sl64.contains("!range !{i64 0, i64 4294967296}")
+}
+
+test "clang-23 wasm32 -O3 -msimd128 -S: idx = 0x1_0000_0000 (>= 2^32) still traps before i32 GEP" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let w32 = gep_probe_module("wasm32-unknown-unknown")
+
+        // A. Constant idx = 0x1_0000_0000 (low 32 bits == 0): MUST trap unconditionally, never load element 0!
+        let ir_oob = gep_emit_def(w32.clone(), 2)?
+        let asm_oob = gep_clang_asm(cc.clone(), "wasm32-unknown-unknown", ir_oob)?
+        assert asm_oob.contains("__blood_trap_bounds_check")
+        assert asm_oob.contains("unreachable")
+        assert !asm_oob.contains("i32.load8_u")
+
+        // B. Dynamic idx: u64 on slice slot and SsaSlice: MUST perform 64-bit unsigned bounds check BEFORE i32.wrap_i64!
+        let ir_dyn0 = gep_emit_def(w32.clone(), 0)?
+        let ir_dyn1 = gep_emit_def(w32, 1)?
+        let asm_dyn0 = gep_clang_asm(cc.clone(), "wasm32-unknown-unknown", ir_dyn0)?
+        let asm_dyn1 = gep_clang_asm(cc, "wasm32-unknown-unknown", ir_dyn1)?
+        for asm_dyn in [asm_dyn0, asm_dyn1] {
+            assert asm_dyn.contains("__blood_trap_bounds_check")
+            assert asm_dyn.contains("i64.lt_u") || asm_dyn.contains("i64.ge_u")
+            let cmp_pos = if asm_dyn.contains("i64.lt_u") { ub_at(asm_dyn, "i64.lt_u") } else { ub_at(asm_dyn, "i64.ge_u") }
+            assert cmp_pos < ub_at(asm_dyn, "i32.load8_u")
+        }
+    }
+}
+
+test "clang-23 wasm32 -O3 -msimd128 -S: hot byte and gather loops emit clean i32 addressing and eliminate redundant checks/wraps" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let w32 = gep_probe_module("wasm32-unknown-unknown")
+        let w64 = gep_probe_module("x86_64-unknown-linux-gnu")
+
+        // A. Hot byte fold loop (FNV-1a over mut [u8]): !range + field load CSE lets LLVM eliminate the inner bounds trap!
+        let ir_byte = gep_emit_def(w32.clone(), 7)?
+        let asm_byte = gep_clang_asm(cc.clone(), "wasm32-unknown-unknown", ir_byte)?
+        assert !asm_byte.contains("__blood_trap_bounds_check")
+        assert asm_byte.contains("i32.load8_u")
+        let byte_loop = gep_first_loop_body(asm_byte.clone())
+        assert byte_loop.len > 0 && ub_count(byte_loop, "i32.wrap_i64") == 0
+        assert ub_count(asm_byte, "i32.wrap_i64") <= 1
+
+        // B. Hot indirect gather loop: `acc += data[idxs[i] as u64]`
+        // With !range + i32 GEP, LLVM narrows the indirect bounds check to native `i32.ge_u` / `i32.lt_u`,
+        // emits ZERO `i64.extend_i32_u`, ZERO `i32.wrap_i64` inside the hot loop, and beats the baseline!
+        let ir_gather = gep_emit_def(w32, 8)?
+        let asm_gather = gep_clang_asm(cc.clone(), "wasm32-unknown-unknown", ir_gather.clone())?
+        let gather_loop = gep_first_loop_body(asm_gather.clone())
+        assert gather_loop.len > 0 && ub_count(gather_loop, "i32.wrap_i64") == 0
+        assert asm_gather.contains("i32.ge_u") || asm_gather.contains("i32.lt_u")
+        assert ub_count(asm_gather, "i64.extend_i32_u") == 0
+        assert ub_count(asm_gather, "i32.wrap_i64") <= 1
+
+        // Construct the baseline IR (strip !range metadata) and verify the
+        // optimized output is strictly tighter.
+        let ir_base = std.text.replace(ir_gather, ", !range !{i64 0, i64 4294967296}", "")
+        let asm_base = gep_clang_asm(cc.clone(), "wasm32-unknown-unknown", ir_base)?
+        assert ub_count(asm_base, "i64.extend_i32_u") > 0
+        assert asm_gather.len < asm_base.len
+
+        // C. Verify PtrWidth.B64 twins remain valid under clang-23 as well
+        let ir64_byte = gep_emit_def(w64.clone(), 7)?
+        let ir64_gather = gep_emit_def(w64, 8)?
+        assert !ir64_byte.contains("!range !{i64 0, i64 4294967296}") && !ir64_byte.contains("%gepi_")
+        assert !ir64_gather.contains("!range !{i64 0, i64 4294967296}") && !ir64_gather.contains("%gepi_")
+        let _ = gep_clang_asm(cc.clone(), "x86_64-unknown-linux-gnu", ir64_byte)?
+        let _ = gep_clang_asm(cc, "x86_64-unknown-linux-gnu", ir64_gather)?
+    }
+}
+
+test "clang-23 wasm32 -O3: plain getelementptr avoids signed inbounds poison at a +2 GiB offset while staying Clang 16+ compatible" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        // The twins differ only in plain `getelementptr` vs `inbounds`. `i32 -2147483648` is `0x8000_0000`:
+        // +2 GiB as an unsigned Wasm32 element offset, and -2 GiB to the signed reading `inbounds` asks for.
+        // Plain `getelementptr` parses on Clang 16+ (unlike LLVM 19's `getelementptr nuw`) and never folds
+        // `%ep < %p` to `true` from signedness poison.
+        let ir: str = "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20\"\n"
+        ir.push("target triple = \"wasm32-unknown-unknown\"\n\n")
+        ir.push("define i1 @gep_signed_hi(ptr %p) {\n  %ep = getelementptr inbounds i8, ptr %p, i32 -2147483648\n  %r = icmp ult ptr %ep, %p\n  ret i1 %r\n}\n\n")
+        ir.push("define i1 @gep_plain_hi(ptr %p) {\n  %ep = getelementptr i8, ptr %p, i32 -2147483648\n  %r = icmp ult ptr %ep, %p\n  ret i1 %r\n}\n\n")
+        ir.push("define i1 @gep_plain_low_base() {\n  %p = inttoptr i32 4096 to ptr\n  %ep = getelementptr i8, ptr %p, i32 -2147483648\n  %r = icmp ult ptr %ep, %p\n  ret i1 %r\n}\n\n")
+        ir.push("define i1 @gep_signed_dynamic(ptr %p, i32 %idx) {\n  %ep = getelementptr inbounds i8, ptr %p, i32 %idx\n  %r = icmp ult ptr %ep, %p\n  ret i1 %r\n}\n\n")
+        ir.push("define i1 @gep_plain_dynamic(ptr %p, i32 %idx) {\n  %ep = getelementptr i8, ptr %p, i32 %idx\n  %r = icmp ult ptr %ep, %p\n  ret i1 %r\n}\n")
+        let asm = gep_clang_asm(cc, "wasm32-unknown-unknown", ir)?
+
+        // 1. `inbounds` at +2 GiB: the index is read as signed, so `%ep < %p` folds to true (poison).
+        let signed_hi = gep_fn_body(asm, "gep_signed_hi")
+        assert signed_hi.len() > 0
+        assert signed_hi.contains("i32.const\t1")
+        // 2. Plain `getelementptr` at +2 GiB: never folds to true; a low base (4096 + 2 GiB) folds to 0.
+        let plain_hi = gep_fn_body(asm, "gep_plain_hi")
+        assert plain_hi.len() > 0
+        assert !plain_hi.contains("i32.const\t1")
+        assert plain_hi.contains("i32.lt_u")
+        let plain_low = gep_fn_body(asm, "gep_plain_low_base")
+        assert plain_low.len() > 0
+        assert plain_low.contains("i32.const\t0")
+        assert !plain_low.contains("i32.const\t1")
+        // 3. Dynamic index: `inbounds` answers with the index's sign bit, a lie for offsets >= 2 GiB;
+        //    plain `getelementptr` emits no sign-bit shift and compares the unsigned addresses directly.
+        let signed_dyn = gep_fn_body(asm, "gep_signed_dynamic")
+        assert signed_dyn.len() > 0
+        assert signed_dyn.contains("i32.shr_u")
+        let plain_dyn = gep_fn_body(asm, "gep_plain_dynamic")
+        assert plain_dyn.len() > 0
+        assert !plain_dyn.contains("i32.shr_u")
+        assert plain_dyn.contains("i32.lt_u")
+    }
+}
+
+/// A `view str` parameter read at one byte and sliced to a view: both byte offsets are unsigned
+/// at `PtrWidth.B32`, and the slice's two UTF-8 boundary probes are too.
+priv fn gep_str_probe_module(target: str) -> BirWire {
+    let m = empty_module()
+    // 0: (), 1: u64, 2: u8, 3: str, 4: view str
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.U8), BirTypeNode.Str, BirTypeNode.View { elem: 3 }]
+    m.refs = [tcallee(0xB101u64), tcallee(0xB102u64)]
+    // def 0: str_byte(s: view str, idx: u64) -> u8 = s.bytes[idx]
+    let f0 = ir_probe_fn(0, [
+        BirParam { name: "s", slot: 0, ty: 4, convention: ParamConvention.Read },
+        BirParam { name: "idx", slot: 1, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "s", ty: 4, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 1, name: "idx", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 2, [4, 1, 2], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.StrByte { dst: 2, src: 0, index: 1, bounds: Bounds.Proved }),
+    ], 2)
+    m.functions.push(BirFunctionEntry { def: 0, function: f0 })
+    // def 1: str_slice(s: view str) -> view str = s[0..1]
+    let f1 = ir_probe_fn(1, [
+        BirParam { name: "s", slot: 0, ty: 4, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "s", ty: 4, kind: BirSlotKind.ParamBorrow },
+    ], 4, [4, 4, 1, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_const(2, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+        ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 }),
+        ir_probe_inst(BirOp.StrSlice { dst: 1, src: 0, start: 2, end: 3, bounds: Bounds.Proved }),
+    ], 1)
+    m.functions.push(BirFunctionEntry { def: 1, function: f1 })
+    BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "Wasm32 Buf* element offsets are plain getelementptr i32 while B64 keeps inbounds i64" {
+    // BufSet's element store: the checked item index drives `%bswep_*`.
+    {
+        let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
+        let fe32 = fe
+        fe32.ptr_width = PtrWidth.B32
+        let out = ""
+        buf_write_item(mut out, mut fe32, c, m, mut memo, "", 0, "%h", 0, "%idx", false)?
+        assert out.contains("%bswepi_0 = trunc i64 %idx to i32")
+        assert out.contains("%bswep_0 = getelementptr i64, ptr %h, i32 %bswepi_0")
+        assert !out.contains("getelementptr inbounds i64, ptr %h") && !out.contains("getelementptr nuw")
+    }
+    {
+        let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
+        let out = ""
+        buf_write_item(mut out, mut fe, c, m, mut memo, "", 0, "%h", 0, "%idx", false)?
+        assert out.contains("%bswep_0 = getelementptr inbounds i64, ptr %h, i64 %idx")
+        assert !out.contains("%bswepi_")
+    }
+    // BufPush's append writes at `len`, the element the grow path has room for.
+    {
+        let place = BirPlace { root: 0, projections: [] }
+        let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
+        let fe32 = fe
+        fe32.ptr_width = PtrWidth.B32
+        let out = ""
+        push_buf_append(mut out, mut fe32, c, m, mut memo, place, 0)?
+        assert out.contains("%bpwepi_0 = trunc i64 %bp0_l to i32")
+        assert out.contains("%bpwep_0 = getelementptr i64, ptr %bpwh_0, i32 %bpwepi_0") && !out.contains("getelementptr nuw")
+    }
+    {
+        let place = BirPlace { root: 0, projections: [] }
+        let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
+        let out = ""
+        push_buf_append(mut out, mut fe, c, m, mut memo, place, 0)?
+        assert out.contains("%bpwep_0 = getelementptr inbounds i64, ptr %bpwh_0, i64 %bp0_l")
+        assert !out.contains("%bpwepi_")
+    }
+    // BufSlice's view starts at `start`, checked against the buffer's length.
+    {
+        let place = BirPlace { root: 0, projections: [] }
+        let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
+        let fe32 = fe
+        fe32.ptr_width = PtrWidth.B32
+        let out = ""
+        push_buf_slice(mut out, mut fe32, c, m, mut memo, 0, 0, place, 0, 0, false, Bounds.Proved)?
+        assert out.contains("%bslepi_0 = trunc i64 %r_0 to i32")
+        assert out.contains("%bslep_0 = getelementptr i64, ptr %bsl0_h, i32 %bslepi_0") && !out.contains("getelementptr nuw")
+    }
+    {
+        let place = BirPlace { root: 0, projections: [] }
+        let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
+        let out = ""
+        push_buf_slice(mut out, mut fe, c, m, mut memo, 0, 0, place, 0, 0, false, Bounds.Proved)?
+        assert out.contains("%bslep_0 = getelementptr inbounds i64, ptr %bsl0_h, i64 %r_0")
+        assert !out.contains("%bslepi_")
+    }
+    // BufPop reads the last item: `len - 1` is the checked element index.
+    {
+        let place = BirPlace { root: 0, projections: [] }
+        let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
+        let fe32 = fe
+        fe32.ptr_width = PtrWidth.B32
+        let out = ""
+        push_buf_resize(mut out, mut fe32, c, m, mut memo, BirOp.BufPop { dst: 0, place, bounds: Bounds.Proved })?
+        assert out.contains("%bonli_0 = trunc i64 %bonl_0 to i32")
+        assert out.contains("%bolast_0 = getelementptr i64, ptr %bop0_h, i32 %bonli_0") && !out.contains("getelementptr nuw")
+    }
+    {
+        let place = BirPlace { root: 0, projections: [] }
+        let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
+        let out = ""
+        push_buf_resize(mut out, mut fe, c, m, mut memo, BirOp.BufPop { dst: 0, place, bounds: Bounds.Proved })?
+        assert out.contains("%bolast_0 = getelementptr inbounds i64, ptr %bop0_h, i64 %bonl_0")
+        assert !out.contains("%bonli_")
+    }
+    // BufCopyBytes moves bytes from `from * stride` to `at * stride`: both are unsigned offsets.
+    {
+        let place = BirPlace { root: 0, projections: [] }
+        let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx_at(1, [])
+        let fe32 = fe
+        fe32.ptr_width = PtrWidth.B32
+        let out = ""
+        push_buf_resize(mut out, mut fe32, c, m, mut memo, BirOp.BufCopyBytes { place, at: 0, src: Option.None, from: 0, count: 0, bounds: Bounds.Proved })?
+        assert out.contains("%bc_to_pi_0 = trunc i64 %bc_ato_0 to i32")
+        assert out.contains("%bc_to_p_0 = getelementptr i8, ptr %bcwh_0, i32 %bc_to_pi_0")
+        assert out.contains("%bc_from_pi_0 = trunc i64 %bc_fromo_0 to i32")
+        assert out.contains("%bc_from_p_0 = getelementptr i8, ptr %bcwh_0, i32 %bc_from_pi_0")
+        assert !out.contains("getelementptr nuw")
+        // The byte count is gated under 4 GiB above, so the `i64` length is exact on wasm32 too.
+        assert out.contains("  call void @llvm.memmove.p0.p0.i64(ptr align 1 %bc_to_p_0, ptr align 1 %bc_from_p_0, i64 %bc_cnt_0, i1 false)\n")
+    }
+    {
+        let place = BirPlace { root: 0, projections: [] }
+        let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx_at(1, [])
+        let out = ""
+        push_buf_resize(mut out, mut fe, c, m, mut memo, BirOp.BufCopyBytes { place, at: 0, src: Option.None, from: 0, count: 0, bounds: Bounds.Proved })?
+        assert out.contains("%bc_to_p_0 = getelementptr inbounds i8, ptr %bcwh_0, i64 %bc_ato_0")
+        assert out.contains("%bc_from_p_0 = getelementptr inbounds i8, ptr %bcwh_0, i64 %bc_fromo_0")
+        assert !out.contains("%bc_to_pi_") && !out.contains("%bc_from_pi_")
+    }
+}
+
+test "Wasm32 StrByte and StrSlice byte offsets are plain getelementptr i32 while B64 keeps inbounds i64" {
+    let w32 = gep_str_probe_module("wasm32-unknown-unknown")
+    let w64 = gep_str_probe_module("x86_64-unknown-linux-gnu")
+
+    // StrByte: one checked byte read at `idx`.
+    let b32 = gep_emit_def(w32, 0)?
+    assert b32.contains("%sbai_2 = trunc i64 %r_1 to i32")
+    assert b32.contains("%sba_2 = getelementptr i8, ptr %tvp_1, i32 %sbai_2")
+    assert !b32.contains("getelementptr inbounds i8, ptr %tvp_1, i64 %r_1") && !b32.contains("getelementptr nuw")
+    let b64 = gep_emit_def(w64, 0)?
+    assert b64.contains("%sba_2 = getelementptr inbounds i8, ptr %tvp_1, i64 %r_1")
+    assert !b64.contains("%sbai_")
+
+    // StrSlice: a view starting at `lo`, and the two UTF-8 boundary probes at `lo` and `hi`
+    // that guard the slice's ends.
+    let s32 = gep_emit_def(w32, 1)?
+    assert s32.contains("%upi_2 = trunc i64 0 to i32")
+    assert s32.contains("%up_2 = getelementptr i8, ptr %tvp_1, i32 %upi_2")
+    assert s32.contains("%upi_3 = trunc i64 1 to i32")
+    assert s32.contains("%up_3 = getelementptr i8, ptr %tvp_1, i32 %upi_3")
+    assert s32.contains("%svpi_4 = trunc i64 0 to i32")
+    assert s32.contains("%svp_4 = getelementptr i8, ptr %tvp_1, i32 %svpi_4")
+    assert !s32.contains("getelementptr inbounds i8, ptr %tvp_1, i64") && !s32.contains("getelementptr nuw")
+    let s64 = gep_emit_def(w64, 1)?
+    assert s64.contains("%up_2 = getelementptr inbounds i8, ptr %tvp_1, i64 0")
+    assert s64.contains("%up_3 = getelementptr inbounds i8, ptr %tvp_1, i64 1")
+    assert s64.contains("%svp_4 = getelementptr inbounds i8, ptr %tvp_1, i64 0")
+    assert !s64.contains("%upi_") && !s64.contains("%svpi_")
+
+    // A real LLVM 23 lowers both shapes: plain `getelementptr` needs no signedness test, and the
+    // compact trap ids the wasm32 Release module carries parse and verify.
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        if cc != "" {
+            let _ = gep_clang_asm(cc, "wasm32-unknown-unknown", b32)?
+            let _ = gep_clang_asm(cc, "wasm32-unknown-unknown", s32)?
+            let _ = gep_clang_asm(cc, "x86_64-unknown-linux-gnu", s64)?
+        }
+    }
+}
+
+test "unsigned GEP narrows a wide index once and preserves debug locations" {
+    let fe = plain_frame()
+    fe.debug = .Dwarfd { location: 7 }
+    fe.ptr_width = .B32
+    let out = ""
+    emit_unsigned_gep(mut out, fe, "%next", "%i32", "i8", "%p", "2147483648")
+    assert out == "  %i32 = trunc i64 2147483648 to i32, !dbg !7\n  %next = getelementptr i8, ptr %p, i32 %i32, !dbg !7\n"
+    out.clear()
+    push_ir_unsigned_gep(mut out, fe, "%next", "i8", "%p", .PointerWidth("%i32"))
+    assert out == "  %next = getelementptr i8, ptr %p, i32 %i32, !dbg !7\n"
+}
+
+test "unsigned GEP keeps the wide element index on 64-bit targets" {
+    let fe = plain_frame()
+    fe.ptr_width = .B64
+    let out = ""
+    emit_unsigned_gep(mut out, fe, "%next", "%unused", "i32", "%p", "4294967296")
+    assert out == "  %next = getelementptr inbounds i32, ptr %p, i64 4294967296\n"
+}
+
+test "Wasm32 rt_byte_ptr truncates base and offset to i32 with plain getelementptr while B64 keeps i64" {
+    {
+        let (_c, fe, _memo, _m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
+        let fe32 = fe
+        fe32.ptr_width = .B32
+        fe32.frame.regs.push("%r_1")
+        let out = ""
+        let ptr = rt_byte_ptr(mut out, mut fe32, 0, 1)
+        assert ptr == "%rtg_0"
+        assert out == "  %rtb_0 = trunc i64 %r_0 to i32\n  %rto_0 = trunc i64 %r_1 to i32\n  %rtp_0 = inttoptr i32 %rtb_0 to ptr\n  %rtg_0 = getelementptr i8, ptr %rtp_0, i32 %rto_0\n"
+    }
+    {
+        let (_c, fe, _memo, _m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
+        fe.frame.regs.push("%r_1")
+        let out = ""
+        let ptr = rt_byte_ptr(mut out, mut fe, 0, 1)
+        assert ptr == "%rtg_0"
+        assert out == "  %rtp_0 = inttoptr i64 %r_0 to ptr\n  %rtg_0 = getelementptr inbounds i8, ptr %rtp_0, i64 %r_1\n"
+    }
+}
+
+priv fn assert_no_llvm19_gep_flags(ir: view str) {
+    assert !ir.contains("getelementptr nuw")
+    assert !ir.contains("getelementptr nusw")
+    assert !ir.contains("inbounds nuw")
+    assert !ir.contains("inbounds nusw")
+}
+
+/// Regression for #307: Clang 16–18 reject LLVM 19's `getelementptr nuw` / `nusw` flags. Every
+/// `PtrWidth.B32` indexing, compact C-word copy, frozen-copy loop, and crypto helper path must
+/// emit Clang-16+-compatible `getelementptr` IR with zero `nuw`/`nusw` GEP modifiers.
+test "Wasm32 PtrWidth.B32 emits Clang 16+ compatible getelementptr across slices, arrays, compact C words, frozen loops, and crypto helpers (#307)" {
+    let w32 = gep_probe_module("wasm32-unknown-unknown")
+    for def: u32 in 0..9 {
+        let ir = gep_emit_def(w32, def)?
+        assert_no_llvm19_gep_flags(ir)
+    }
+    // Exact `count_digits(input: [u8])` SsaSlice indexing shape reported in #307.
+    let ssa32 = gep_emit_def(w32, 1)?
+    assert ssa32.contains("  %gepi_s_1 = trunc i64 %r_0 to i32\n  %gep_s_1 = getelementptr i8, ptr %arg_0_ptr, i32 %gepi_s_1\n")
+
+    // String byte and slice offset helpers on wasm32.
+    let ws32 = gep_str_probe_module("wasm32-unknown-unknown")
+    assert_no_llvm19_gep_flags(gep_emit_def(ws32, 0)?)
+    assert_no_llvm19_gep_flags(gep_emit_def(ws32, 1)?)
+
+    // Compact 32-bit C pointer word copy loop (count > 1) and compact C pointer array index on wasm32.
+    let cw_fe = plain_frame()
+    cw_fe.ptr_width = .B32
+    let cw_ir = ""
+    copy_c_words(mut cw_ir, mut cw_fe, .Load, 4, "%src", "%dst")
+    assert cw_ir.contains("  %cw32_0 = getelementptr i32, ptr %src, i32 %cw_i_0\n")
+    assert cw_ir.contains("  %cw64_0 = getelementptr i64, ptr %dst, i32 %cw_i_0\n")
+    assert_no_llvm19_gep_flags(cw_ir)
+
+    let cw_mod = empty_module()
+    cw_mod.refs = [tcallee(0x3c10), tlayout(0x3c11), tlayout(0x3c12)]
+    // 0: (), 1: u64, 2: Handle(@repr(transparent) u64), 3: [Handle; 4], 4: CHolder(@repr(C) { hs: [Handle; 4] })
+    cw_mod.types = [
+        .Unit,
+        ty_scalar(.U64),
+        .Struct { def: 1 },
+        .Array { elem: 2, len: 4 },
+        .Struct { def: 2 },
+    ]
+    cw_mod.structs = [
+        BirStructDef {
+            def: 1,
+            fields: [BirField { name: "raw", ty: 1, private: true }],
+            field_ranges: [.None],
+            repr: .Transparent, copy: true,
+        },
+        BirStructDef {
+            def: 2,
+            fields: [BirField { name: "hs", ty: 3 }],
+            field_ranges: [.None],
+            repr: .C { nopad: false }, copy: true,
+        },
+    ]
+    cw_mod.struct_order = [1, 2]
+    let cw_fn = ir_probe_fn(0, [
+        BirParam { name: "holder", slot: 0, ty: 4, convention: .Inout },
+        BirParam { name: "idx", slot: 1, ty: 1, convention: .Move },
+    ], [
+        BirSlot { id: 0, name: "holder", ty: 4, kind: .ParamInout },
+        BirSlot { id: 1, name: "idx", ty: 1, kind: .ParamValue },
+    ], 2, [1, 2], [
+        ir_probe_copy_load(0, BirPlace { root: 1, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 0, projections: [
+            .Field { field_idx: 0, field_ty: 3 },
+            .Index { index: 0, elem_ty: 2, bounds: .Checked },
+        ] }),
+    ], 1)
+    cw_mod.functions.push(BirFunctionEntry { def: 0, function: cw_fn })
+    let cw_wire = BirWire { target: "wasm32-unknown-unknown", entry_abi: .Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: cw_mod, library: .None }
+    let cw_idx_ir = gep_emit_def(cw_wire, 0)?
+    assert cw_idx_ir.contains("icmp uge i64 %r_0, 4")
+    assert cw_idx_ir.contains("%gepi_a_") && cw_idx_ir.contains("trunc i64 %r_0 to i32")
+    assert cw_idx_ir.contains(" = getelementptr [1 x i32], ptr ")
+    assert ub_at(cw_idx_ir, "icmp uge i64 %r_0, 4") < ub_at(cw_idx_ir, "trunc i64 %r_0 to i32")
+    assert ub_at(cw_idx_ir, "trunc i64 %r_0 to i32") < ub_at(cw_idx_ir, "getelementptr [1 x i32], ptr ")
+    assert_no_llvm19_gep_flags(cw_idx_ir)
+
+    // Loop-form (> 64B) frozen byte-vector copy on PtrWidth.B32 vs PtrWidth.B64.
+    let fz32 = ""
+    assert push_frozen_copy_raw(mut fz32, .B32, "%dst", 8, "%src", 8, 128, 0)
+    assert fz32.contains("  %fzs_0 = getelementptr <8 x i8>, ptr %src, i32 %fzi_0\n")
+    assert fz32.contains("  %fzd_0 = getelementptr <8 x i8>, ptr %dst, i32 %fzi_0\n")
+    assert_no_llvm19_gep_flags(fz32)
+    let fz64 = ""
+    assert push_frozen_copy_raw(mut fz64, .B64, "%dst", 8, "%src", 8, 128, 0)
+    assert fz64.contains("  %fzs_0 = getelementptr inbounds <8 x i8>, ptr %src, i64 %fzi_0\n")
+
+    // Freestanding Wasm32 CRC-32 and SHA-256 (scalar + v128) runtime helpers.
+    let crc32_ir = crc32_sw_raw_ir(.B32)
+    assert crc32_ir.contains("  %bp = getelementptr i8, ptr %p, i32 %i32\n")
+    assert_no_llvm19_gep_flags(crc32_ir)
+
+    let sha_rows: Vec<EmitRow> = []
+    push_sha256_decls(.Wasm32Unknown, .WasmSimd128, TargetCpuAttrs {}, mut sha_rows)
+    let saw_scalar = false
+    let saw_v128 = false
+    for r in sha_rows {
+        assert_no_llvm19_gep_flags(r.text)
+        if r.key == "@__blood_sha256_scalar" {
+            saw_scalar = true
+            assert r.text.contains("  %bp = getelementptr i8, ptr %blocks, i32 %boff32\n")
+        }
+        if r.key == "@__blood_sha256_wasm_v128" {
+            saw_v128 = true
+            assert r.text.contains("  %bp0 = getelementptr i8, ptr %blocks, i32 %boff32\n")
+            assert r.text.contains("  %rbp = getelementptr i8, ptr %blocks, i32 %roff32\n")
+        }
+    }
+    assert saw_scalar && saw_v128
+}

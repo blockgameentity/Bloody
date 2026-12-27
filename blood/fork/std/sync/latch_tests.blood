@@ -1,0 +1,356 @@
+/// Tests for `std.sync.Latch`: zero initial count, saturation past zero, timeouts,
+/// `Portable + Shareable`, `Shared<Latch>`, multi-waiter/multi-worker synchronization,
+/// `arrive_and_wait`, and deterministic VM fibers.
+namespace std.sync;
+
+priv fn latch_t_assert_ps<T: std.Portable + std.Shareable>(_x: T) {}
+
+priv fn latch_t_shared_count_down(sh: Shared<Latch>) {
+    let owned = sh.share();
+    owned.with(|l: Latch| {
+        l.count_down();
+    });
+    Shared.release<Latch>(move owned);
+}
+
+priv fn latch_t_sleep_ms(ms: u64) {
+    if std.rt.fibers_active() {
+        std.tasks.fiber_sleep(ms * 1_000_000u64);
+        return
+    }
+    let gate = WaitFlag.new();
+    let _ = gate.wait_timeout(ms * 1_000_000u64);
+}
+
+test "Latch: count=0, saturation past 0, zero heap allocs, Portable+Shareable, and Shared" {
+    let allocs_before: u64 = std.perf.heap_allocs();
+    let z = Latch.new(0u64);
+    assert std.perf.heap_allocs() == allocs_before;
+    latch_t_assert_ps<Latch>(z);
+
+    assert z.count() == 0u64;
+    assert z.try_wait();
+    z.wait();
+    assert z.wait_timeout(std.time.millis(0));
+    assert z.wait_timeout(std.time.millis(-10));
+    z.count_down();
+    z.count_down_by(0u64);
+    z.count_down_by(std.u64.MAX);
+    z.arrive_and_wait();
+    assert z.count() == 0u64 && z.try_wait();
+
+    // count_down_by saturates cleanly at 0.
+    let l = Latch.new(5u64);
+    assert l.count() == 5u64 && !l.try_wait();
+    l.count_down_by(0u64);
+    assert l.count() == 5u64 && !l.try_wait();
+    l.count_down();
+    assert l.count() == 4u64 && !l.try_wait();
+    l.count_down_by(100u64);
+    assert l.count() == 0u64 && l.try_wait();
+    l.count_down();
+    l.count_down_by(std.u64.MAX);
+    assert l.count() == 0u64 && l.try_wait();
+
+    let big = Latch.new(10u64);
+    big.count_down_by(std.u64.MAX);
+    assert big.count() == 0u64 && big.try_wait();
+
+    // Zero/negative timeout while count > 0.
+    let pending = Latch.new(1u64);
+    assert !pending.wait_timeout(std.time.millis(0));
+    assert !pending.wait_timeout(std.time.millis(-5));
+    pending.count_down();
+    assert pending.wait_timeout(std.time.millis(0));
+    assert pending.wait_timeout(std.time.millis(-5));
+
+    // Shared<Latch>.
+    let sh = Shared.new<Latch>(Latch.new(1u64));
+    latch_t_shared_count_down(sh);
+    let unwrapped = Shared.try_unwrap<Latch>(move sh);
+    assert match unwrapped { .Ok(inner) => inner.try_wait(), .Err(err) => { Shared.release<Latch>(move err); false } };
+}
+
+test "Latch: timeout expires and wait_timeout wakes promptly with payload visibility" {
+    if std.rt.fibers_active() { return }
+    let l = Latch.new(2u64);
+    let t0: u64 = std.rt.monotonic_ns();
+    assert !l.wait_timeout(std.time.millis(25));
+    let elapsed: u64 = std.rt.monotonic_ns() - t0;
+    assert elapsed >= 20_000_000u64 && elapsed < 1_000_000_000u64;
+
+    let p1 = Atomic.new<u64>(0u64);
+    let p2 = Atomic.new<u64>(0u64);
+    let woke_ok: bool = false;
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let a = fork {
+                latch_t_sleep_ms(5u64);
+                p1.store(101u64, Ordering.Relaxed);
+                l.count_down();
+            };
+            let b = fork {
+                latch_t_sleep_ms(12u64);
+                p2.store(202u64, Ordering.Relaxed);
+                l.count_down();
+            };
+            woke_ok = l.wait_timeout(std.time.seconds(2));
+            let _ = std.tasks.Task.join(move a);
+            let _ = std.tasks.Task.join(move b);
+        }
+    }
+    assert woke_ok && l.count() == 0u64;
+    assert p1.load(Ordering.Relaxed) == 101u64 && p2.load(Ordering.Relaxed) == 202u64;
+}
+
+test "Latch: wakes all concurrent waiters and supports Shared<Latch> across PoolTasks" {
+    let go = Latch.new(3u64);
+    let woke = Atomic.new<u32>(0u32);
+    let sh = Shared.new<Latch>(Latch.new(2u64));
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let w0 = fork { go.wait(); let _ = woke.fetch_add(1u32, Ordering.AcqRel); };
+            let w1 = fork { go.wait(); let _ = woke.fetch_add(1u32, Ordering.AcqRel); };
+            let w2 = fork { go.wait(); let _ = woke.fetch_add(1u32, Ordering.AcqRel); };
+            let w3 = fork { if go.wait_timeout(std.time.seconds(2)) { let _ = woke.fetch_add(1u32, Ordering.AcqRel); } };
+            let s0 = fork { latch_t_shared_count_down(sh); };
+            let s1 = fork { latch_t_shared_count_down(sh); };
+            latch_t_sleep_ms(5u64);
+            go.count_down_by(2u64);
+            latch_t_sleep_ms(5u64);
+            assert woke.load(Ordering.Acquire) == 0u32;
+            go.count_down();
+            let _ = std.tasks.Task.join(move w0);
+            let _ = std.tasks.Task.join(move w1);
+            let _ = std.tasks.Task.join(move w2);
+            let _ = std.tasks.Task.join(move w3);
+            let _ = std.tasks.Task.join(move s0);
+            let _ = std.tasks.Task.join(move s1);
+        }
+    }
+    assert woke.load(Ordering.Acquire) == 4u32;
+    assert sh.with(|l: Latch| -> bool { l.wait(); l.try_wait() });
+    Shared.release<Latch>(move sh);
+}
+
+priv fn latch_t_arrive_worker(l: Latch, slots: Vec<Atomic<u64>>, idx: u64, n: u64, bad: Atomic<u32>) {
+    let view_s: [Atomic<u64>] = slots.view_of();
+    view_s[idx].store(idx + 1u64, Ordering.Relaxed);
+    l.arrive_and_wait();
+    for j in 0u64..n {
+        if view_s[j].load(Ordering.Relaxed) != j + 1u64 {
+            bad.store(1u32, Ordering.Release);
+        }
+    }
+}
+
+test "Latch: arrive_and_wait synchronizes all 4 parties under PoolTasks" {
+    if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
+    let n: u64 = 4u64;
+    let l = Latch.new(n);
+    let slots: Vec<Atomic<u64>> = Vec.zeroed_atomic_u64(n);
+    let bad = Atomic.new<u32>(0u32);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t0 = fork { latch_t_arrive_worker(l, slots, 0u64, n, bad); };
+            let t1 = fork { latch_t_arrive_worker(l, slots, 1u64, n, bad); };
+            let t2 = fork { latch_t_arrive_worker(l, slots, 2u64, n, bad); };
+            let t3 = fork { latch_t_arrive_worker(l, slots, 3u64, n, bad); };
+            let _ = std.tasks.Task.join(move t0);
+            let _ = std.tasks.Task.join(move t1);
+            let _ = std.tasks.Task.join(move t2);
+            let _ = std.tasks.Task.join(move t3);
+        }
+    }
+    assert l.count() == 0u64 && bad.load(Ordering.Acquire) == 0u32;
+}
+
+test "Latch: VM fibers wake promptly, honor virtual timeout, and arrive_and_wait" (seed: u64) {
+    if !std.rt.fibers_active() { return }
+    std.tasks.fiber_seed(seed);
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let l_to = Latch.new(1u64);
+        let t0: u64 = std.tasks.fiber_now();
+        assert !l_to.wait_timeout(std.time.millis(35));
+        assert std.tasks.fiber_now() - t0 >= 35_000_000u64;
+
+        let l = Latch.new(2u64);
+        let t1: u64 = std.tasks.fiber_now();
+        let (ok, dt) = scope {
+            let a = fork { std.tasks.fiber_sleep(10_000_000u64); l.count_down(); };
+            let b = fork { std.tasks.fiber_sleep(20_000_000u64); l.count_down(); };
+            let got: bool = l.wait_timeout(std.time.seconds(2));
+            let elapsed: u64 = std.tasks.fiber_now() - t1;
+            let _ = std.tasks.Task.join(move a);
+            let _ = std.tasks.Task.join(move b);
+            (got, elapsed)
+        };
+        assert ok && dt >= 20_000_000u64 && dt < 500_000_000u64;
+
+        let aw = Latch.new(3u64);
+        let s0 = Atomic.new<u64>(0u64);
+        let s1 = Atomic.new<u64>(0u64);
+        let s2 = Atomic.new<u64>(0u64);
+        let bad = Atomic.new<u32>(0u32);
+        scope {
+            let a = fork {
+                s0.store(1u64, Ordering.Relaxed);
+                aw.arrive_and_wait();
+                if s1.load(Ordering.Relaxed) != 2u64 || s2.load(Ordering.Relaxed) != 3u64 { bad.store(1u32, Ordering.Release); }
+            };
+            let b = fork {
+                s1.store(2u64, Ordering.Relaxed);
+                aw.arrive_and_wait();
+                if s0.load(Ordering.Relaxed) != 1u64 || s2.load(Ordering.Relaxed) != 3u64 { bad.store(1u32, Ordering.Release); }
+            };
+            s2.store(3u64, Ordering.Relaxed);
+            aw.arrive_and_wait();
+            if s0.load(Ordering.Relaxed) != 1u64 || s1.load(Ordering.Relaxed) != 2u64 { bad.store(1u32, Ordering.Release); }
+            let _ = std.tasks.Task.join(move a);
+            let _ = std.tasks.Task.join(move b);
+        }
+        assert bad.load(Ordering.Acquire) == 0u32;
+    }
+}
+
+priv fn latch_t_poison_now(l: Latch) {
+    let pa: u64 = atomic_addr_of(l.poison);
+    let oa: u64 = atomic_addr_of(l.poison_owner);
+    let da: u64 = atomic_addr_of(l.done.state);
+    let wa: u64 = atomic_addr_of(l.done.wake);
+    mutex_poison_at(pa, oa);
+    let _ = std.rt.atomic_fetch_add_at<u32>(da, 1u32, Ordering.AcqRel);
+    std.rt.wake_all_u32(da);
+    let _ = std.rt.atomic_fetch_add_at<u32>(wa, 1u32, Ordering.AcqRel);
+    std.rt.wake_all_u32(wa);
+}
+
+priv fn latch_t_interrupted_pub_child(timed: bool, flag_set: bool) {
+    let l = Latch.new(1u64);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let w = fork {
+                if timed {
+                    let _ = l.wait_timeout(std.time.seconds(10));
+                } else {
+                    l.wait();
+                }
+            };
+            latch_t_sleep_ms(20u64);
+            // Simulate a trap between `remaining` CAS `1 -> 0` and `done.notify_all()`:
+            // `remaining` is 0 while `done` is still unset, then `@__blood_mutex_unwind` poisons
+            // `l` and bumps/wakes `done.state`. With `flag_set` the trap lands inside
+            // `done.notify_all()`, after it set the flag but before it woke `w`, so the bump moves
+            // the word `1 -> 2`. A waiter that parks again outlives the trap child's 5 s alarm.
+            l.remaining.store(0u64, Ordering.Release);
+            if flag_set { l.done.state.store(WAIT_FLAG_SET, Ordering.Release); }
+            latch_t_poison_now(l);
+            let _ = std.tasks.Task.join(move w);
+            provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0) };
+        }
+    }
+}
+
+priv fn latch_t_poisoned_after_notify_child(timed: bool) {
+    let l = Latch.new(1u64);
+    l.done.notify_all();
+    latch_t_poison_now(l);
+    assert l.done.state.load(Ordering.Acquire) == 2u32 && l.done.wake.load(Ordering.Acquire) == 1u32;
+    if timed { let _ = l.wait_timeout(std.time.seconds(10)); }
+    else { latch_wait_slow(l); }
+}
+
+priv fn latch_t_poisoned_op_child(op: u64) {
+    let l = Latch.new(1u64);
+    latch_t_poison_now(l);
+    if op == 0u64 { let _ = l.count(); }
+    else if op == 1u64 { let _ = l.try_wait(); }
+    else if op == 2u64 { l.count_down(); }
+    else if op == 3u64 { l.count_down_by(0u64); }
+    else if op == 4u64 { l.wait(); }
+    else { let _ = l.wait_timeout(std.time.millis(0)); }
+}
+
+test "Latch: interrupted count_down unwind repair wakes parked waiters and poisons subsequent ops" {
+    if std.rt.fibers_active() { return }
+    if std.perf.steps() == 0u64 {
+        let saved_depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH);
+        let saved_head: u64 = std.rt.tls_get(TLS_HELD_MUTEX);
+        defer {
+            std.rt.tls_set(TLS_HELD_MUTEX, saved_head);
+            std.rt.tls_set(TLS_EXPORT_DEPTH, saved_depth);
+        }
+        std.rt.tls_set(TLS_EXPORT_DEPTH, 1u64);
+        let l = Latch.new(2u64);
+        l.count_down();
+        assert std.rt.tls_get(TLS_HELD_MUTEX) == saved_head;
+        l.count_down();
+        assert std.rt.tls_get(TLS_HELD_MUTEX) == saved_head;
+        l.wait();
+
+        // The unwind node names both wake words, `done.state` and `done.wake`.
+        let node = mutex_unwind_blank();
+        let node_a: u64 = mutex_unwind_node_addr(node);
+        let da: u64 = atomic_addr_of(l.done.state);
+        let wa: u64 = atomic_addr_of(l.done.wake);
+        let tok: u64 = sync_unwind_link_waking2(node_a, atomic_addr_of(l.poison), atomic_addr_of(l.poison_owner), da, wa, 1u64);
+        assert tok == saved_head && std.rt.tls_get(TLS_HELD_MUTEX) == node_a;
+        assert std.rt.atomic_load_at<u64>(node_a.wrapping_add(MUTEX_NODE_WAKE_A), Ordering.Acquire) == da;
+        assert std.rt.atomic_load_at<u64>(node_a.wrapping_add(MUTEX_NODE_WAKE_B), Ordering.Acquire) == wa;
+        std.rt.mutex_unwind_leave(tok);
+        assert std.rt.tls_get(TLS_HELD_MUTEX) == saved_head;
+    }
+    provide { std.os.Libc, std.test.TrapChild } {
+        for timed in [false, true] {
+            std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { latch_t_interrupted_pub_child(timed, false) });
+            std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { latch_t_interrupted_pub_child(timed, true) });
+            std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { latch_t_poisoned_after_notify_child(timed) });
+        }
+        for op in 0u64..6u64 {
+            std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { latch_t_poisoned_op_child(op) });
+        }
+    }
+}
+
+// ---- skipped repros: a blocked `wait` ignores cancellation ----
+
+@skip("known concurrency gap: Latch.wait ignores with_timeout cancellation")
+@tag("known-bug", "concurrency-repro")
+@timeout(ms: 2000)
+test "repro: with_timeout cancels a blocked Latch.wait without hanging" {
+    if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
+    let l = Latch.new(1u64);
+    let timed_out: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        try {
+            with_timeout(std.time.millis(50)) { l.wait(); }
+            false
+        } catch { std.tasks.Timeout {} => true }
+    };
+    assert timed_out && l.count() == 1u64;
+}
+
+@skip("known concurrency gap: Latch.wait ignores scope cancellation")
+@tag("known-bug", "concurrency-repro")
+@timeout(ms: 2000)
+test "repro: scope cancellation wakes a forked Latch.wait" {
+    if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
+    let l = Latch.new(1u64);
+    let ready = WaitFlag.new();
+    defer ready.close();
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let tok = std.tasks.scope_token();
+            let t = fork {
+                ready.notify_all();
+                l.wait();
+            };
+            let _ = ready.wait_timeout(1_000_000_000u64);
+            latch_t_sleep_ms(10u64);
+            tok.cancel();
+            // Today the waiter stays parked and this join never returns.
+            let _ = std.tasks.Task.join(move t);
+        }
+    }
+    assert l.count() == 1u64;
+}

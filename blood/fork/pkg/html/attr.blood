@@ -1,0 +1,758 @@
+/// First-class [[Attr]] and [[Attrs]] builders, [[classes]] token joining, WHATWG HTML
+/// [[is_valid_attr_name]], and the shared attribute-safety policy used by [[Buffer]] and [[Tag]].
+namespace html
+
+priv const URL_ATTR_LOCAL_NAMES: [str; 9] = [
+    "href",
+    "src",
+    "action",
+    "formaction",
+    "poster",
+    "cite",
+    "data",
+    "background",
+    "ping",
+]
+
+priv const JS_EXPR_ATTR_PREFIXES: [str; 7] = [
+    "data-on-",
+    "data-on:",
+    "hx-on:",
+    "hx-on-",
+    "data-hx-on:",
+    "data-hx-on-",
+    "x-on:",
+]
+
+priv const SRCSET_ATTRS: [str; 2] = ["srcset", "imagesrcset"]
+priv const SCRIPT_SOURCE_ATTRS: [str; 3] = ["src", "href", "xlink:href"]
+priv const ANNOTATION_HTML_ENCODINGS: [str; 2] = ["text/html", "application/xhtml+xml"]
+/// Maximum class count deduplicated by linear scan before populating a `BTreeSet`.
+priv const CLASS_LINEAR_LIMIT: u64 = 64
+
+@derive(Copy)
+priv enum AttrFilter {
+    All,
+    Script,
+    JsonScript,
+}
+
+@derive(Copy, Eq)
+priv enum EncodingAttr {
+    Absent,
+    Html,
+    Other,
+}
+
+@derive(Copy)
+priv enum UrlCheck {
+    ByName,
+    Always,
+}
+
+@derive(Copy)
+priv enum AttrReject {
+    Name,
+    Url,
+}
+
+/// A validated, renderable attribute: `value` is `.None` for a boolean flag.
+@derive(Eq, Show)
+priv struct Attr.Entry {
+    priv name: str
+    priv value: Option<str>
+}
+
+priv fn Attr.Entry.text(move name: str, move value: str) -> Attr.Entry {
+    Attr.Entry { name, value: .Some(move value) }
+}
+
+priv fn Attr.Entry.flag(move name: str) -> Attr.Entry {
+    Attr.Entry { name, value: .None }
+}
+
+/// A single sealed HTML attribute, validated on construction.
+/// A refused attribute produced by [[attr]] (or [[Attr.raw_trusted]] with an invalid name) is
+/// empty ([[Attr.is_empty]]) and exposes its reason through [[Attr.error]].
+@derive(Eq, Show)
+pub struct Attr {
+    priv inner: Result<Attr.Entry, Error>
+}
+
+/// Constructs a validated `name="value"` attribute, failing closed to an omitted [[Attr]] when
+/// `name` is invalid or blocked, or when `name` is URL-bearing and `value` is rejected.
+///
+/// Enforces [[is_valid_attr_name]], blocks `on*` event handlers, JS-expression attributes
+/// (`data-on-*`, `data-on:*`, `hx-on:*`, `hx-on-*`, `data-hx-on:*`, `data-hx-on-*`, `x-on:*`,
+/// `@*`), and typed-only attributes (`srcdoc`, `srcset`, `imagesrcset`, `style`), and checks
+/// URL-bearing local names (`href`, `src`, `action`, `formaction`, `poster`, `cite`, `data`,
+/// `background`, `ping`, including prefixed names such as `xlink:href`) against [[is_safe_url]]
+/// (every ASCII-whitespace-separated token for `ping`).
+pub fn attr(name: str, value: str) -> Attr {
+    Attr { inner: try validate_attr_entry(name, value) }
+}
+
+/// Strict twin of [[attr]]: fails with `Error.InvalidAttr` or `Error.UnsafeUrl` instead of
+/// returning an omitted [[Attr]].
+pub fn attr_strict(name: str, value: str) -> Attr fails { Error } {
+    Attr { inner: .Ok(validate_attr_entry(name, value)?) }
+}
+
+/// Returns `.Some(attr(name, v))` when `value` is `.Some(v)`, or `.None` otherwise.
+pub fn attr_if_some(name: str, value: Option<str>) -> Option<Attr> {
+    if value is .Some(v) { .Some(attr(name, v)) } else { .None }
+}
+
+/// Returns `.Some(attr(name, value))` when `on` is true, or `.None` otherwise.
+pub fn attr_if(name: str, value: str, on: bool) -> Option<Attr> {
+    if on { .Some(attr(name, value)) } else { .None }
+}
+
+/// Returns a boolean attribute (such as `disabled`) when `on` is true and `name` passes the
+/// attribute-name policy, or `.None` otherwise.
+pub fn flag(name: str, on: bool = true) -> Option<Attr> {
+    if !on || !is_allowed_attr_name(name) { return .None }
+    .Some(Attr { inner: .Ok(Attr.Entry.flag(name.clone())) })
+}
+
+/// Wraps a program-controlled `name="value"` attribute, bypassing the blocked-name and URL-scheme
+/// policy (for example, trusted `style` or framework event attributes).
+///
+/// `name` must still satisfy [[is_valid_attr_name]] to preserve tag framing (otherwise returns an
+/// omitted [[Attr]] carrying `Error.InvalidAttr`), and `value` is still HTML-attribute-escaped
+/// when rendered. Never pass untrusted `name` or `value`.
+pub fn Attr.raw_trusted(name: str, value: str) -> Attr {
+    if !is_valid_attr_name(name) {
+        return Attr { inner: .Err(.InvalidAttr(name.clone())) }
+    }
+    Attr { inner: .Ok(Attr.Entry.text(name.clone(), value.clone())) }
+}
+
+/// Returns true when `a` was refused and holds no attribute.
+pub fn Attr.is_empty(a: Attr) -> bool {
+    a.inner is .Err
+}
+
+/// Returns the validation error when `a` was refused, or `.None` when valid.
+pub fn Attr.error(a: Attr) -> Option<Error> {
+    match a.inner {
+        .Err(err) => .Some(err.clone()),
+        .Ok => .None,
+    }
+}
+
+/// Joins ASCII-whitespace-separated class tokens from truthy entries, deduplicated in first-seen
+/// order (case-sensitive).
+pub fn classes(items: [(str, bool)]) -> str {
+    let tokens: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for item in items {
+        if item.1 {
+            push_class_tokens(mut tokens, mut seen, item.0)
+        }
+    }
+    std.text.join(tokens, " ")
+}
+
+/// A validated, mergeable bag of HTML attributes with deduplicated `class` tokens, merged
+/// [[Style]] declarations, and a latched first [[Error]].
+///
+/// An empty `Attrs` allocates zero heap bytes. No attribute name is emitted more than once
+/// (matched ASCII case-insensitively). Ordinary stored attributes preserve caller casing (such as
+/// SVG `viewBox`), while `class` and typed `style` are emitted under canonical lowercase names.
+@derive(Eq, Show)
+pub struct Attrs {
+    priv items: Vec<Attr.Entry>
+    priv classes: Vec<str>
+    priv class_set: std.BTreeSet<str>
+    priv style: Style
+    priv error: Option<Error>
+}
+
+/// Returns an empty attribute bag with zero heap allocations.
+pub fn Attrs.new() -> Attrs {
+    Attrs {
+        items: [],
+        classes: [],
+        class_set: std.BTreeSet.new(),
+        style: Style.new(),
+        error: .None,
+    }
+}
+
+/// Sets `name="value"` under the [[attr]] policy, replacing any prior attribute of the same name
+/// (ASCII case-insensitive). Setting `class` (any ASCII case) replaces the stored class token
+/// list (splitting on ASCII whitespace, deduplicating, and emitting canonical `class`). Raw
+/// `style` is blocked; use [[Attrs.style]] instead.
+/// Refused inputs are skipped and latch the first [[Error]] on `a`.
+pub fn Attrs.set(move a: Attrs, name: str, value: str) -> Attrs {
+    try {
+        a.apply_set(name, value)?
+    } catch {
+        err => latch_error(mut a.error) { => err.clone() },
+    }
+    a
+}
+
+/// Strict twin of [[Attrs.set]]: fails with `Error.InvalidAttr` or `Error.UnsafeUrl` on refused
+/// inputs instead of latching an error.
+pub fn Attrs.set_strict(move a: Attrs, name: str, value: str) -> Attrs fails { Error } {
+    a.apply_set(name, value)?
+    a
+}
+
+priv fn Attrs.apply_set(mut a: Attrs, name: str, value: str) fails { Error } {
+    if is_class_attr(name) {
+        a.replace_classes(value)
+        return
+    }
+    let entry = validate_attr_entry(name, value)?
+    upsert_attr(mut a.items, move entry)
+}
+
+priv fn Attrs.replace_classes(mut a: Attrs, value: str) {
+    a.classes.clear()
+    a.class_set.clear()
+    push_class_tokens(mut a.classes, mut a.class_set, value)
+}
+
+/// Calls [[Attrs.set]] when `value` is `.Some(v)`, or returns `a` unchanged on `.None`.
+pub fn Attrs.set_if_some(move a: Attrs, name: str, value: Option<str>) -> Attrs {
+    if value is .Some(v) { a.set(name, v) } else { a }
+}
+
+/// Adds a boolean attribute (such as `disabled`) when `on` is true; leaves `a` unchanged when
+/// `on` is false. Rejects blocked/invalid names and `class`, latching `Error.InvalidAttr`.
+pub fn Attrs.flag(move a: Attrs, name: str, on: bool = true) -> Attrs {
+    if !on { return a }
+    if !is_allowed_attr_name(name) || is_class_attr(name) {
+        latch_error(mut a.error) { => .InvalidAttr(name.clone()) }
+        return a
+    }
+    upsert_attr(mut a.items, Attr.Entry.flag(name.clone()))
+    a
+}
+
+/// Splits `name` on ASCII whitespace and appends any class tokens not already present.
+pub fn Attrs.class(move a: Attrs, name: str) -> Attrs {
+    push_class_tokens(mut a.classes, mut a.class_set, name)
+    a
+}
+
+/// Calls [[Attrs.class]] when `on` is true, or returns `a` unchanged when `on` is false.
+pub fn Attrs.class_if(move a: Attrs, name: str, on: bool) -> Attrs {
+    if on { push_class_tokens(mut a.classes, mut a.class_set, name) }
+    a
+}
+
+/// Merges `style`'s declarations into `a`'s inline `style` attribute. When `style` is non-empty,
+/// it replaces any prior `style` added via [[Attrs.raw_trusted]] so `style` is never duplicated.
+pub fn Attrs.style(move a: Attrs, style: Style) -> Attrs {
+    if style.is_empty() { return a }
+    remove_attr_named(mut a.items, "style")
+    a.style = a.style.merge(style)
+    a
+}
+
+/// Sets a CSS custom property (`^--[a-zA-Z0-9_-]+$`) on `a`'s inline `style` attribute,
+/// replacing any prior `style` added via [[Attrs.raw_trusted]]. Latches `Error.InvalidCss` and
+/// leaves `a`'s styles unchanged when `name` is invalid or `value` is empty.
+pub fn Attrs.css_var(move a: Attrs, name: str, value: Css.Value) -> Attrs {
+    if !is_css_custom_prop(name) {
+        latch_error(mut a.error) { => .InvalidCss(name.clone()) }
+        return a
+    }
+    if value.is_empty() {
+        latch_error(mut a.error) { => .InvalidCss("") }
+        return a
+    }
+    remove_attr_named(mut a.items, "style")
+    a.style = a.style.var(name, value)
+    a
+}
+
+/// Sets `data-<key>="value"`. Rejects empty `key`, invalid attribute names, and `data-on-*`,
+/// `data-on:*`, `data-hx-on:*`, and `data-hx-on-*` (ASCII case-insensitive), latching
+/// `Error.InvalidAttr`.
+pub fn Attrs.data(move a: Attrs, key: str, value: str) -> Attrs {
+    a.set_prefixed("data-", key, value)
+}
+
+/// Sets `aria-<key>="value"`. Rejects empty `key` and invalid attribute names, latching
+/// `Error.InvalidAttr`.
+pub fn Attrs.aria(move a: Attrs, key: str, value: str) -> Attrs {
+    a.set_prefixed("aria-", key, value)
+}
+
+priv fn Attrs.set_prefixed(move a: Attrs, prefix: str, key: str, value: str) -> Attrs {
+    if key.is_empty() {
+        latch_error(mut a.error) { => .InvalidAttr(prefix.clone()) }
+        return a
+    }
+    let full = ""
+    full.reserve(prefix.len() + key.len())
+    full.push(prefix)
+    full.push(key)
+    a.set(full, value)
+}
+
+/// Sets `name` to a sealed [[Url]] (including `data:`, `cid:`, and `about:invalid` URLs).
+/// Rejects blocked/invalid names and `class` (`Error.InvalidAttr`), and rejects `ping` values
+/// containing ASCII whitespace (`Error.UnsafeUrl`) so one URL cannot split into two.
+pub fn Attrs.url(move a: Attrs, name: str, url: Url) -> Attrs {
+    if is_class_attr(name) {
+        latch_error(mut a.error) { => .InvalidAttr(name.clone()) }
+        return a
+    }
+    if !check_sealed_url_attr(mut a.error, name, url) { return a }
+    upsert_attr(mut a.items, Attr.Entry.text(name.clone(), url.as_str().to_owned()))
+    a
+}
+
+/// Sets `srcset` or `imagesrcset` (ASCII case-insensitive) from a validated [[Srcset]].
+/// Other names latch `Error.InvalidAttr`. An empty `srcset` clears any prior entry for `name`.
+pub fn Attrs.srcset(move a: Attrs, srcset: Srcset, name: str = "srcset") -> Attrs {
+    if !is_srcset_attr(name) {
+        latch_error(mut a.error) { => .InvalidAttr(name.clone()) }
+        return a
+    }
+    if srcset.is_empty() {
+        remove_attr_named(mut a.items, name)
+        return a
+    }
+    upsert_attr(mut a.items, Attr.Entry.text(name.clone(), srcset.as_str().to_owned()))
+    a
+}
+
+/// Sets `srcdoc` from sealed [[Html]]; its markup is entity-escaped when written as `srcdoc="..."`.
+pub fn Attrs.srcdoc(move a: Attrs, doc: Html) -> Attrs {
+    upsert_attr(mut a.items, Attr.Entry.text("srcdoc", doc.as_str().to_owned()))
+    a
+}
+
+/// Encodes `value` with [[std.json.encode]] into `name`, HTML-attribute-escaped when written.
+/// Rejects blocked/invalid names, URL-bearing names, and `class`, latching `Error.InvalidAttr`.
+pub fn Attrs.json<T: std.Json>(move a: Attrs, name: str, value: T) -> Attrs {
+    if !is_allowed_attr_name(name) || is_url_attr(name) || is_class_attr(name) {
+        latch_error(mut a.error) { => .InvalidAttr(name.clone()) }
+        return a
+    }
+    upsert_attr(mut a.items, Attr.Entry.text(name.clone(), std.json.encode(value)))
+    a
+}
+
+/// Sets a program-controlled `name="value"` attribute, bypassing the blocked-name and URL-scheme
+/// policy (see [[Attr.raw_trusted]]). `name` must still pass [[is_valid_attr_name]] (otherwise
+/// latches `Error.InvalidAttr`), and `value` is HTML-attribute-escaped when rendered.
+/// `class` replaces the stored class token list; `style` clears any typed [[Style]] declarations
+/// so neither attribute is duplicated.
+pub fn Attrs.raw_trusted(move a: Attrs, name: str, value: str) -> Attrs {
+    if !is_valid_attr_name(name) {
+        latch_error(mut a.error) { => .InvalidAttr(name.clone()) }
+        return a
+    }
+    if is_class_attr(name) {
+        a.replace_classes(value)
+        return a
+    }
+    if is_style_attr(name) {
+        a.style = Style.new()
+    }
+    upsert_attr(mut a.items, Attr.Entry.text(name.clone(), value.clone()))
+    a
+}
+
+/// Merges `other` onto `base`: combines `class` tokens (deduplicated) and typed `style`
+/// declarations, and lets `other` win on duplicate attribute names (ASCII case-insensitive).
+/// Preserves the first latched error (`base`'s if present, else `other`'s).
+pub fn Attrs.merge(move base: Attrs, other: Attrs) -> Attrs {
+    if other.error is .Some(err) {
+        latch_error(mut base.error) { => err.clone() }
+    }
+    for token in other.classes {
+        push_unique_class_token(mut base.classes, mut base.class_set, token)
+    }
+    for item in other.items {
+        if is_style_attr(item.name) {
+            base.style = Style.new()
+        }
+        upsert_attr(mut base.items, item.clone())
+    }
+    if !other.style.is_empty() {
+        remove_attr_named(mut base.items, "style")
+        base.style = base.style.merge(other.style)
+    }
+    base
+}
+
+/// Returns the first validation error latched on `a`, or `.None`.
+pub fn Attrs.error(a: Attrs) -> Option<Error> {
+    a.error.clone()
+}
+
+/// Returns true when `a` has no attributes, classes, or styles to emit.
+/// Does not reflect a latched error; inspect [[Attrs.error]] separately.
+pub fn Attrs.is_empty(a: Attrs) -> bool {
+    a.items.is_empty() && a.classes.is_empty() && a.style.is_empty()
+}
+
+impl std.Default for Attrs {
+    fn default() -> Self {
+        Attrs.new()
+    }
+}
+
+/// Returns whether `name` is a valid WHATWG HTML §13.1.2.3 attribute name.
+///
+/// Requires non-empty, valid UTF-8 with no controls (C0 `U+0000..=U+001F`, DEL `U+007F`,
+/// C1 `U+0080..=U+009F`), `U+0020` SPACE, `"`, `'`, `>`, `/`, `=`, or Unicode noncharacters
+/// (`U+FDD0..=U+FDEF` and `U+xxFFFE`/`U+xxFFFF`). Checks syntax only; [[attr]], [[Attrs.set]],
+/// [[Tag.attr]], and [[Buffer.attr]] additionally reject `on*`, JS-expression attributes
+/// (`data-on-*`, `data-on:*`, `hx-on:*`, `hx-on-*`, `data-hx-on:*`, `data-hx-on-*`, `x-on:*`,
+/// `@*`), `srcdoc`, `srcset`, `imagesrcset`, `style`, and disallowed URL values.
+pub fn is_valid_attr_name(name: str) -> bool {
+    is_valid_attr_name_bytes(name)
+}
+
+priv fn is_valid_attr_name_bytes(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80 {
+            if !is_valid_ascii_attr_name_byte(b) { return false }
+            i += 1
+        } else {
+            let decoded = std.bytes.decode_utf8_at(bytes, i) ?? return false
+            let cp = decoded.c
+            if cp <= 0x9F || is_noncharacter(cp) { return false }
+            i += decoded.len
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn is_valid_ascii_attr_name_byte(b: u8) -> bool {
+    b > 0x20 && b != 0x7F && b != '"' && b != '\'' && b != '>' && b != '/' && b != '='
+}
+
+@inline(always)
+priv fn is_noncharacter(cp: u32) -> bool {
+    (cp >= 0xFDD0 && cp <= 0xFDEF) || (cp & 0xFFFE) == 0xFFFE
+}
+
+priv fn matches_ascii_name(name: str, list: [str]) -> bool {
+    for candidate in list {
+        if std.text.eq_ignore_ascii_case(name, candidate) { return true }
+    }
+    false
+}
+
+priv fn starts_with_ignore_ascii_case(name: str, prefix: str) -> bool {
+    let n = prefix.len()
+    name.len() >= n && std.bytes.eq_ignore_ascii_case(name, 0, n, prefix)
+}
+
+priv fn attr_local_name(name: str) -> view str {
+    let n = name.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == ':' { return name[i + 1..n] }
+    }
+    name[0..n]
+}
+
+priv fn is_class_attr(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "class")
+}
+
+/// Whether `name`'s local name (after any `:`) is URL-bearing, matched ASCII case-insensitively.
+priv fn is_url_attr(name: str) -> bool {
+    matches_ascii_name(attr_local_name(name), URL_ATTR_LOCAL_NAMES)
+}
+
+priv fn is_ping_attr(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(attr_local_name(name), "ping")
+}
+
+/// Checks `value` as a URL attribute; `ping` is a whitespace-separated list of URLs so every
+/// token must pass the shared scheme check.
+priv fn is_safe_attr_url(name: str, value: str) -> bool {
+    if !is_ping_attr(name) { return is_safe_url(value) }
+    let sb: [u8] = value
+    let n = sb.len()
+    let at: u64 = 0
+    loop {
+        let (start, end) = std.text.next_word(value, at)
+        if start == n { return true }
+        let trimmed = skip_leading_c0_space_in(sb, start, end)
+        if !is_safe_url_range(sb, trimmed, end) { return false }
+        at = end
+    }
+}
+
+priv fn has_ascii_space(s: str) -> bool {
+    s.find_byte_from(0, std.text.is_ascii_space) is .Some
+}
+
+/// Whether `name` is an `on*` event handler attribute (`onclick`, `ONERROR`).
+priv fn is_event_attr(name: str) -> bool {
+    name.len() > 2 && starts_with_ignore_ascii_case(name, "on")
+}
+
+/// Whether `name` is a framework JS-expression attribute (`data-on-*`, `data-on:*`, `hx-on:*`,
+/// `hx-on-*`, `data-hx-on:*`, `data-hx-on-*`, `x-on:*`, `@*`).
+priv fn is_js_expr_attr(name: str) -> bool {
+    if name.is_empty() { return false }
+    if name.byte(0) == '@' { return true }
+    for prefix in JS_EXPR_ATTR_PREFIXES {
+        if starts_with_ignore_ascii_case(name, prefix) { return true }
+    }
+    false
+}
+
+priv fn is_srcset_attr(name: str) -> bool {
+    matches_ascii_name(name, SRCSET_ATTRS)
+}
+
+priv fn is_srcdoc_attr(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "srcdoc")
+}
+
+priv fn is_style_attr(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "style")
+}
+
+priv fn is_typed_only_attr(name: str) -> bool {
+    is_srcdoc_attr(name) || is_srcset_attr(name) || is_style_attr(name)
+}
+
+priv fn is_allowed_attr_name(name: str) -> bool {
+    is_valid_attr_name(name)
+        && !is_event_attr(name)
+        && !is_js_expr_attr(name)
+        && !is_typed_only_attr(name)
+}
+
+/// Single borrowing validator shared by owning (`attr`/`Attrs`) and streaming (`Buffer`/`Tag`)
+/// attribute paths; performs zero heap allocations.
+priv fn check_raw_attr(name: str, value: str, url_check: UrlCheck) -> Option<AttrReject> {
+    if !is_allowed_attr_name(name) { return .Some(.Name) }
+    let check_url = match url_check {
+        .ByName => is_url_attr(name),
+        .Always => true,
+    }
+    if check_url && !is_safe_attr_url(name, value) { return .Some(.Url) }
+    .None
+}
+
+priv fn attr_reject_error(reject: AttrReject, name: str, value: str) -> Error {
+    match reject {
+        .Name => .InvalidAttr(name.clone()),
+        .Url => .UnsafeUrl(value.clone()),
+    }
+}
+
+priv fn validate_attr_entry(name: str, value: str) -> Attr.Entry fails { Error } {
+    if check_raw_attr(name, value, .ByName) is .Some(reject) {
+        fail attr_reject_error(reject, name, value)
+    }
+    Attr.Entry.text(name.clone(), value.clone())
+}
+
+priv fn check_sealed_url_attr(mut error: Option<Error>, name: str, url: Url) -> bool {
+    if !is_allowed_attr_name(name) {
+        latch_error(mut error) { => .InvalidAttr(name.clone()) }
+        return false
+    }
+    if is_ping_attr(name) && has_ascii_space(url.as_str()) {
+        latch_error(mut error) { => .UnsafeUrl(url.as_str().to_owned()) }
+        return false
+    }
+    true
+}
+
+priv fn push_class_tokens(mut out: Vec<str>, mut seen: std.BTreeSet<str>, raw: str) {
+    let n = raw.len()
+    let at: u64 = 0
+    loop {
+        let (start, end) = std.text.next_word(raw, at)
+        if start == n { return }
+        push_unique_class_token(mut out, mut seen, raw[start..end])
+        at = end
+    }
+}
+
+/// Appends `token` to `out` when absent. Keeps `seen` empty while `out.len() <= CLASS_LINEAR_LIMIT`
+/// and populated with the exact set of `out` above it so derived `Eq` on [[Attrs]] stays canonical.
+priv fn push_unique_class_token(mut out: Vec<str>, mut seen: std.BTreeSet<str>, token: view str) {
+    if out.len() > CLASS_LINEAR_LIMIT {
+        if seen.contains(token) { return }
+        let owned = token.to_owned()
+        let _ = seen.insert(owned.clone())
+        out.push(move owned)
+        return
+    }
+    if out.contains(token) { return }
+    out.push(token.to_owned())
+    if out.len() > CLASS_LINEAR_LIMIT {
+        for existing in out {
+            let _ = seen.insert(existing.clone())
+        }
+    }
+}
+
+priv fn upsert_attr(mut items: Vec<Attr.Entry>, move item: Attr.Entry) {
+    for i in 0..items.len() {
+        if std.text.eq_ignore_ascii_case(items[i].name, item.name) {
+            items.set(i, move item) ?? ()
+            return
+        }
+    }
+    items.push(move item)
+}
+
+priv fn remove_attr_named(mut items: Vec<Attr.Entry>, name: str) {
+    items.retain { item => !std.text.eq_ignore_ascii_case(item.name, name) }
+}
+
+priv fn push_attr(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.reserve(name.len() + value.len() + 4)
+    out.push_byte(' ')
+    out.push_str(name)
+    out.push_str("=\"")
+    escape_attr_into(value, mut out)
+    out.push_byte('"')
+}
+
+priv fn push_flag(mut out: std.bytes.Bytes, name: str) {
+    out.reserve(name.len() + 1)
+    out.push_byte(' ')
+    out.push_str(name)
+}
+
+priv fn push_checked_attr(
+    mut out: std.bytes.Bytes,
+    mut error: Option<Error>,
+    name: str,
+    value: str,
+    url_check: UrlCheck,
+) -> bool {
+    if check_raw_attr(name, value, url_check) is .Some(reject) {
+        latch_error(mut error) { => attr_reject_error(reject, name, value) }
+        return false
+    }
+    push_attr(mut out, name, value)
+    true
+}
+
+priv fn is_excluded_attr(filter: AttrFilter, name: str) -> bool {
+    match filter {
+        .All => false,
+        .Script => matches_ascii_name(name, SCRIPT_SOURCE_ATTRS),
+        .JsonScript => std.text.eq_ignore_ascii_case(name, "type")
+            || matches_ascii_name(name, SCRIPT_SOURCE_ATTRS),
+    }
+}
+
+/// Records the first `encoding` attribute written on a start tag (HTML keeps the first duplicate).
+priv fn next_encoding(current: EncodingAttr, name: str, value: str) -> EncodingAttr {
+    if current != .Absent || !std.text.eq_ignore_ascii_case(name, "encoding") { return current }
+    if matches_ascii_name(value, ANNOTATION_HTML_ENCODINGS) { .Html } else { .Other }
+}
+
+priv fn next_entry_encoding(current: EncodingAttr, item: Attr.Entry) -> EncodingAttr {
+    match item.value {
+        .Some(value) => next_encoding(current, item.name, value),
+        .None => next_encoding(current, item.name, ""),
+    }
+}
+
+priv fn next_attr_encoding(current: EncodingAttr, a: Attr) -> EncodingAttr {
+    match a.inner {
+        .Ok(item) => next_entry_encoding(current, item),
+        .Err => current,
+    }
+}
+
+priv fn next_attrs_encoding(current: EncodingAttr, attrs: Attrs) -> EncodingAttr {
+    let seen = current
+    for item in attrs.items {
+        if seen != .Absent { return seen }
+        seen = next_entry_encoding(seen, item)
+    }
+    seen
+}
+
+priv fn attr_has_name_in(a: Attr, names: [str]) -> bool {
+    match a.inner {
+        .Ok(item) => matches_ascii_name(item.name, names),
+        .Err => false,
+    }
+}
+
+priv fn attrs_has_name_in(attrs: Attrs, names: [str]) -> bool {
+    for item in attrs.items {
+        if matches_ascii_name(item.name, names) { return true }
+    }
+    false
+}
+
+priv fn push_attr_entry(
+    mut out: std.bytes.Bytes,
+    mut error: Option<Error>,
+    item: Attr.Entry,
+    filter: AttrFilter,
+) {
+    if is_excluded_attr(filter, item.name) {
+        latch_error(mut error) { => .InvalidAttr(item.name.clone()) }
+        return
+    }
+    match item.value {
+        .Some(value) => push_attr(mut out, item.name, value),
+        .None => push_flag(mut out, item.name),
+    }
+}
+
+priv fn push_attr_item(
+    mut out: std.bytes.Bytes,
+    mut error: Option<Error>,
+    a: Attr,
+    filter: AttrFilter,
+) {
+    match a.inner {
+        .Ok(item) => push_attr_entry(mut out, mut error, item, filter),
+        .Err(err) => latch_error(mut error) { => err.clone() },
+    }
+}
+
+priv fn push_attrs(
+    mut out: std.bytes.Bytes,
+    mut error: Option<Error>,
+    attrs: Attrs,
+    filter: AttrFilter,
+) {
+    if attrs.error is .Some(err) {
+        latch_error(mut error) { => err.clone() }
+    }
+    if !attrs.classes.is_empty() {
+        let total: u64 = 9 + attrs.classes.len() - 1
+        for tok in attrs.classes {
+            total += tok.len()
+        }
+        out.reserve(total)
+        out.push_str(" class=\"")
+        for i in 0..attrs.classes.len() {
+            if i > 0 { out.push_byte(' ') }
+            escape_attr_into(attrs.classes[i], mut out)
+        }
+        out.push_byte('"')
+    }
+    push_style_attr(mut out, attrs.style)
+    for item in attrs.items {
+        push_attr_entry(mut out, mut error, item, filter)
+    }
+}

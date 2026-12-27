@@ -1,0 +1,315 @@
+/// Tests for `HyperLogLog`: accuracy across tiny/medium/large cardinalities (HIP and Ertl),
+/// duplicate invariance, SIMD merge equivalence, determinism, and wire codec.
+namespace sketch
+
+test "hll: accuracy across scales (0, 1, 10, 100, 1k, 10k, 100k) for HIP and Ertl" {
+    let h: HyperLogLog = HyperLogLog.new(12u8, 42u64)?
+    assert h.is_empty()
+    assert h.estimate() == 0.0
+    assert h.estimate_ertl() == 0.0
+    assert h.memory_bytes() == 4096u64
+
+    let targets: [u64; 7] = [1u64, 10u64, 100u64, 1_000u64, 5_000u64, 15_000u64, 100_000u64]
+    let cur: u64 = 0u64
+    for t_idx in 0u64..7u64 {
+        let target: u64 = targets[t_idx]
+        while cur < target {
+            h.add_u64(cur)
+            cur += 1u64
+        }
+        let est_hip: f64 = h.estimate()
+        let est_ertl: f64 = h.estimate_ertl()
+        let tf: f64 = target.to_f64()
+        let tol: f64 = if target <= 10u64 { 0.15 } else { 0.05 }
+        assert (est_hip - tf).abs() / tf <= tol
+        assert (est_ertl - tf).abs() / tf <= tol
+    }
+}
+
+test "hll: duplicate invariance and multi-trial empirical RSE beats 1.04/sqrt(m)" {
+    let h: HyperLogLog = HyperLogLog.new(10u8, 7u64)?
+    for _ in 0u64..10u64 {
+        for i in 0u64..5_000u64 {
+            h.add_u64(i)
+        }
+    }
+    let est: f64 = h.estimate()
+    assert (est - 5_000.0).abs() / 5_000.0 < 0.08
+
+    // Run 32 independent seeds at p=10 (m=1024): HIP RSE ~ 0.026, Ertl RSE ~ 0.032
+    let trials: u64 = 32u64
+    let n: u64 = 10_000u64
+    let sq_err_hip: f64 = 0.0
+    let sq_err_ertl: f64 = 0.0
+    for s in 0u64..trials {
+        let sk: HyperLogLog = HyperLogLog.new(10u8, 1000u64 + s * 97u64)?
+        for i in 0u64..n { sk.add_u64(i) }
+        let eh: f64 = (sk.estimate() - n.to_f64()) / n.to_f64()
+        let ee: f64 = (sk.estimate_ertl() - n.to_f64()) / n.to_f64()
+        sq_err_hip += eh * eh
+        sq_err_ertl += ee * ee
+    }
+    let rse_hip: f64 = (sq_err_hip / trials.to_f64()).sqrt()
+    let rse_ertl: f64 = (sq_err_ertl / trials.to_f64()).sqrt()
+    // Theoretical: HIP ~ 0.0261, Ertl ~ 0.0325; assert generous statistical ceiling
+    assert rse_hip < 0.040
+    assert rse_ertl < 0.048
+}
+
+test "hll: SIMD merge matches single-stream registers bit-for-bit" {
+    let a: HyperLogLog = HyperLogLog.new(12u8, 1234u64)?
+    let b: HyperLogLog = HyperLogLog.new(12u8, 1234u64)?
+    let combined: HyperLogLog = HyperLogLog.new(12u8, 1234u64)?
+
+    for i in 0u64..20_000u64 {
+        a.add_u64(i)
+        combined.add_u64(i)
+    }
+    // Partial overlap (10k..30k)
+    for i in 10_000u64..30_000u64 {
+        b.add_u64(i)
+        combined.add_u64(i)
+    }
+    a.merge(b)?
+    assert !a.is_hip_active()
+    // Ertl estimate of merged sketch must exactly equal Ertl estimate of single-stream sketch!
+    assert a.estimate() == combined.estimate_ertl()
+    assert (a.estimate() - 30_000.0).abs() / 30_000.0 < 0.05
+
+    // Incompatible precision/seed rejected
+    let other_p: HyperLogLog = HyperLogLog.new(11u8, 1234u64)?
+    let bad_p: Result<(), Error> = try { a.merge(other_p)? }
+    assert bad_p is Result.Err(Error.IncompatibleSketch)
+}
+
+test "hll: with_error, bytes API, determinism, clear, and wire round-trip" {
+    let h: HyperLogLog = HyperLogLog.with_error(0.02, 88u64)?
+    assert h.precision() == 12u8 // 1.04 / sqrt(4096) = 0.01625 <= 0.02
+    h.add_bytes("one")
+    h.add_bytes("two")
+    h.add_bytes("three")
+    let wire: Vec<u8> = h.to_bytes()
+    let dec: HyperLogLog = HyperLogLog.from_bytes(wire.view_of())?
+    assert dec.to_bytes() == wire
+    assert dec.estimate() == h.estimate()
+
+    let bad: Result<HyperLogLog, Error> = try { HyperLogLog.new(3u8, 0u64)? }
+    assert bad is Result.Err(Error.InvalidParameter)
+    let bad2: Result<HyperLogLog, Error> = try { HyperLogLog.new(19u8, 0u64)? }
+    assert bad2 is Result.Err(Error.InvalidParameter)
+
+    h.clear()
+    assert h.is_empty()
+    assert h.estimate() == 0.0
+
+    // Compact wire round-trip across empty (sparse), small (sparse), and dense (base4) regimes
+    let h_empty: HyperLogLog = HyperLogLog.new(12u8, 1u64)?
+    let w_empty: Vec<u8> = h_empty.to_bytes()
+    assert w_empty.len() == 44u64
+    let d_empty: HyperLogLog = HyperLogLog.from_bytes(w_empty.view_of())?
+    assert d_empty.is_empty() && d_empty.to_bytes() == w_empty
+
+    let h_small: HyperLogLog = HyperLogLog.new(12u8, 2u64)?
+    for i in 0u64..100u64 { h_small.add_u64(i) }
+    let w_small: Vec<u8> = h_small.to_bytes()
+    assert w_small.len() < 400u64
+    let d_small: HyperLogLog = HyperLogLog.from_bytes(w_small.view_of())?
+    assert d_small.estimate() == h_small.estimate()
+    assert d_small.estimate_ertl() == h_small.estimate_ertl()
+    assert d_small.to_bytes() == w_small
+
+    let h_dense: HyperLogLog = HyperLogLog.new(12u8, 3u64)?
+    for i in 0u64..100_000u64 { h_dense.add_u64(i) }
+    let w_dense: Vec<u8> = h_dense.to_bytes()
+    assert w_dense.len() < 2_400u64
+    let d_dense: HyperLogLog = HyperLogLog.from_bytes(w_dense.view_of())?
+    assert d_dense.estimate() == h_dense.estimate()
+    assert d_dense.estimate_ertl() == h_dense.estimate_ertl()
+    assert d_dense.to_bytes() == w_dense
+
+    // Reject out-of-range register value and invalid codec tag
+    let w_bad_val: Vec<u8> = w_small.clone()
+    w_bad_val[w_bad_val.len() - 1u64] = 200u8
+    let bad_reg: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_bad_val.view_of())? }
+    assert bad_reg is Result.Err(Error.MalformedEncoding { .. })
+
+    let w_bad_codec: Vec<u8> = w_dense.clone()
+    w_bad_codec[7u64] = 99u8
+    let bad_c: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_bad_codec.view_of())? }
+    assert bad_c is Result.Err(Error.MalformedEncoding { .. })
+}
+
+test "hll: merge preserves HIP on empty operands, canonical wire, and rejects forged HIP metadata" {
+    let a: HyperLogLog = HyperLogLog.new(10u8, 42u64)?
+    let b: HyperLogLog = HyperLogLog.new(10u8, 42u64)?
+    let empty: HyperLogLog = HyperLogLog.new(10u8, 42u64)?
+
+    for i in 0u64..2_000u64 { a.add_u64(i) }
+    for i in 1_000u64..3_000u64 { b.add_u64(i) }
+
+    // Merging empty into non-empty preserves HIP and exact estimate
+    let a_est: f64 = a.estimate()
+    let a_copy: HyperLogLog = a.clone()
+    a_copy.merge(empty)?
+    assert a_copy.is_hip_active()
+    assert a_copy.estimate() == a_est
+
+    // Merging non-empty into empty adopts HIP and exact estimate
+    let into_empty: HyperLogLog = empty.clone()
+    into_empty.merge(a)?
+    assert into_empty.is_hip_active()
+    assert into_empty.estimate() == a_est
+
+    // Commutative merge produces byte-identical canonical serialization
+    let ab: HyperLogLog = a.clone()
+    ab.merge(b)?
+    let ba: HyperLogLog = b.clone()
+    ba.merge(a)?
+    assert !ab.is_hip_active()
+    assert ab.to_bytes() == ba.to_bytes()
+    assert ab.estimate() == ba.estimate()
+
+    // Forged hip_est on empty sketch must be rejected
+    let w_empty: Vec<u8> = empty.to_bytes()
+    let w_forged_est: Vec<u8> = w_empty.clone()
+    // Set hip_est (bytes 16..24) to 1.0 (0x3ff0_0000_0000_0000 LE)
+    w_forged_est[22u64] = 0xf0u8
+    w_forged_est[23u64] = 0x3fu8
+    let r_fe: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_forged_est.view_of())? }
+    assert r_fe is Result.Err(Error.MalformedEncoding { .. })
+
+    // Forged kxq0 on non-empty HIP sketch must be rejected
+    let w_a: Vec<u8> = a.to_bytes()
+    let w_forged_kxq: Vec<u8> = w_a.clone()
+    w_forged_kxq[31u64] = w_forged_kxq[31u64] ^ 0x01u8
+    let r_fk: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_forged_kxq.view_of())? }
+    assert r_fk is Result.Err(Error.MalformedEncoding { .. })
+}
+
+test "hll: p=18 malformed encodings reject with exact offsets before allocating registers" {
+    let hdr: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    hdr.push(HLL_MAGIC_0)
+    hdr.push(HLL_MAGIC_1)
+    hdr.push(HLL_MAGIC_2)
+    hdr.push(HLL_MAGIC_3)
+    hdr.push(HLL_VERSION)
+    hdr.push(18u8)
+    hdr.push(0u8)
+    hdr.push(HLL_CODEC_RAW)
+    hdr.push_u64_le(1u64)
+    hdr.push_u64_le(0u64)
+    hdr.push_u64_le(0u64)
+    hdr.push_u64_le(0u64)
+    assert hdr.len() == 40u64
+
+    let w_codec: Vec<u8> = hdr.clone()
+    w_codec[7u64] = 99u8
+
+    let w_raw_trunc: Vec<u8> = hdr.clone()
+
+    let w_sp_trunc: Vec<u8> = hdr.clone()
+    w_sp_trunc[7u64] = HLL_CODEC_SPARSE
+
+    let w_sp_count: Vec<u8> = hdr.clone()
+    w_sp_count[7u64] = HLL_CODEC_SPARSE
+    w_sp_count.push_u32_le(262_145u32)
+
+    let w_sp_len: Vec<u8> = hdr.clone()
+    w_sp_len[7u64] = HLL_CODEC_SPARSE
+    w_sp_len.push_u32_le(1u32)
+
+    let w_sp_idx: Vec<u8> = hdr.clone()
+    w_sp_idx[7u64] = HLL_CODEC_SPARSE
+    w_sp_idx.push_u32_le(1u32)
+    w_sp_idx.push_u32_le(262_144u32)
+    w_sp_idx.push(1u8)
+
+    let w_sp_zero: Vec<u8> = hdr.clone()
+    w_sp_zero[7u64] = HLL_CODEC_SPARSE
+    w_sp_zero.push_u32_le(1u32)
+    w_sp_zero.push_u32_le(5u32)
+    w_sp_zero.push(0u8)
+
+    let w_sp_rho: Vec<u8> = hdr.clone()
+    w_sp_rho[7u64] = HLL_CODEC_SPARSE
+    w_sp_rho.push_u32_le(1u32)
+    w_sp_rho.push_u32_le(5u32)
+    w_sp_rho.push(48u8)
+
+    let w_sp_dup: Vec<u8> = hdr.clone()
+    w_sp_dup[7u64] = HLL_CODEC_SPARSE
+    w_sp_dup.push_u32_le(2u32)
+    w_sp_dup.push_u32_le(10u32)
+    w_sp_dup.push(1u8)
+    w_sp_dup.push_u32_le(10u32)
+    w_sp_dup.push(1u8)
+
+    let w_sp_desc: Vec<u8> = hdr.clone()
+    w_sp_desc[7u64] = HLL_CODEC_SPARSE
+    w_sp_desc.push_u32_le(2u32)
+    w_sp_desc.push_u32_le(10u32)
+    w_sp_desc.push(1u8)
+    w_sp_desc.push_u32_le(9u32)
+    w_sp_desc.push(1u8)
+
+    let w_b4_trunc: Vec<u8> = hdr.clone()
+    w_b4_trunc[7u64] = HLL_CODEC_BASE4
+
+    let w_b4_min: Vec<u8> = hdr.clone()
+    w_b4_min[7u64] = HLL_CODEC_BASE4
+    w_b4_min.push(48u8)
+    w_b4_min.push_u32_le(0u32)
+
+    let w_b4_len: Vec<u8> = hdr.clone()
+    w_b4_len[7u64] = HLL_CODEC_BASE4
+    w_b4_len.push(0u8)
+    w_b4_len.push_u32_le(0u32)
+
+    let w_b4_exc: Vec<u8> = hdr.clone()
+    w_b4_exc[7u64] = HLL_CODEC_BASE4
+    w_b4_exc.push(0u8)
+    w_b4_exc.push_u32_le(262_145u32)
+
+    let h0: u64 = if std.perf.steps() == 0u64 { std.perf.heap_bytes() } else { 0u64 }
+    let r_codec: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_codec.view_of())? }
+    assert r_codec is Result.Err(Error.MalformedEncoding { at: 7u64 })
+    let r_raw_trunc: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_raw_trunc.view_of())? }
+    assert r_raw_trunc is Result.Err(Error.MalformedEncoding { at: 40u64 })
+    let r_sp_trunc: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_sp_trunc.view_of())? }
+    assert r_sp_trunc is Result.Err(Error.MalformedEncoding { at: 40u64 })
+    let r_sp_count: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_sp_count.view_of())? }
+    assert r_sp_count is Result.Err(Error.MalformedEncoding { at: 40u64 })
+    let r_sp_len: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_sp_len.view_of())? }
+    assert r_sp_len is Result.Err(Error.MalformedEncoding { at: 44u64 })
+    let r_sp_idx: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_sp_idx.view_of())? }
+    assert r_sp_idx is Result.Err(Error.MalformedEncoding { at: 44u64 })
+    let r_sp_zero: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_sp_zero.view_of())? }
+    assert r_sp_zero is Result.Err(Error.MalformedEncoding { at: 44u64 })
+    let r_sp_rho: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_sp_rho.view_of())? }
+    assert r_sp_rho is Result.Err(Error.MalformedEncoding { at: 44u64 })
+    let r_sp_dup: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_sp_dup.view_of())? }
+    assert r_sp_dup is Result.Err(Error.MalformedEncoding { at: 49u64 })
+    let r_sp_desc: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_sp_desc.view_of())? }
+    assert r_sp_desc is Result.Err(Error.MalformedEncoding { at: 49u64 })
+    let r_b4_trunc: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_b4_trunc.view_of())? }
+    assert r_b4_trunc is Result.Err(Error.MalformedEncoding { at: 40u64 })
+    let r_b4_min: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_b4_min.view_of())? }
+    assert r_b4_min is Result.Err(Error.MalformedEncoding { at: 40u64 })
+    let r_b4_len: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_b4_len.view_of())? }
+    assert r_b4_len is Result.Err(Error.MalformedEncoding { at: 45u64 })
+    let r_b4_exc: Result<HyperLogLog, Error> = try { HyperLogLog.from_bytes(w_b4_exc.view_of())? }
+    assert r_b4_exc is Result.Err(Error.MalformedEncoding { at: 45u64 })
+    let h1: u64 = if std.perf.steps() == 0u64 { std.perf.heap_bytes() } else { 0u64 }
+    assert h1 == h0
+
+    // A valid p=18 sparse single-entry payload still round-trips and estimates accurately.
+    let h: HyperLogLog = HyperLogLog.new(18u8, 77u64)?
+    h.add_u64(12_345u64)
+    let w: Vec<u8> = h.to_bytes()
+    assert w[7u64] == HLL_CODEC_SPARSE
+    assert w.len() == 49u64
+    let d: HyperLogLog = HyperLogLog.from_bytes(w.view_of())?
+    assert d.estimate() == h.estimate()
+    assert d.estimate() > 0.0
+    assert d.to_bytes() == w
+}

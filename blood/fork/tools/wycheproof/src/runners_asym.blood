@@ -1,0 +1,752 @@
+/// Wycheproof v1 runners for X25519, Ed25519, ECDH, ECDSA, RSA-PSS, and RSA-PKCS1-v1_5.
+namespace wycheproof
+
+priv const X25519_ACCEPTABLE_FLAGS: [str; 9] = [
+    "EdgeCaseMultiplication",
+    "EdgeCaseShared",
+    "Ktv",
+    "LowOrderPublic",
+    "NonCanonicalPublic",
+    "SmallPublicKey",
+    "SpecialPublicKey",
+    "Twist",
+    "ZeroSharedSecret",
+]
+
+priv const ED25519_REJECT_FLAGS: [str; 2] = ["SmallOrderPublicKey", "MixedOrderPublicKey"]
+priv const ECDH_REJECT_FLAGS: [str; 2] = ["CompressedPoint", "CompressedPublic"]
+priv const ECDH_ASN_REJECT_FLAGS: [str; 10] = [
+    "CompressedPoint",
+    "CompressedPublic",
+    "InvalidAsn",
+    "ModifiedCofactor",
+    "ModifiedCurveParameter",
+    "ModifiedGenerator",
+    "NoCofactor",
+    "UnnamedCurve",
+    "UnusedParam",
+    "WrongOrder",
+]
+
+// Minimal v3 TBSCertificate body preceding `subjectPublicKeyInfo`:
+// [0] INTEGER 2, INTEGER 1, alg=id-Ed25519, issuer=(CN=x), validity=2025..2035, subject=(CN=x).
+priv const DER_TBS_PREFIX: [u8; 75] = [
+    0xa0, 0x03, 0x02, 0x01, 0x02,
+    0x02, 0x01, 0x01,
+    0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70,
+    0x30, 0x0c, 0x31, 0x0a, 0x30, 0x08, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x01, 0x78,
+    0x30, 0x1e,
+    0x17, 0x0d, 0x32, 0x35, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a,
+    0x17, 0x0d, 0x33, 0x35, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a,
+    0x30, 0x0c, 0x31, 0x0a, 0x30, 0x08, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x01, 0x78,
+]
+priv const DER_CERT_SIG_HEAD: [u8; 10] = [
+    0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70,
+    0x03, 0x41, 0x00,
+]
+priv const DER_ZERO_SIG: [u8; 64] = [0u8; 64]
+priv const SPKI_MAX_BYTES: u64 = 0x00ff_0000u64
+
+priv struct ParsedSpki {
+    priv cert_der: std.bytes.Bytes,
+    priv key: tls.PublicKey,
+}
+
+priv fn der_len_size(n: u64) -> u64 {
+    if n < 0x80 { 1 }
+    else if n <= 0xff { 2 }
+    else if n <= 0xffff { 3 }
+    else { 4 }
+}
+
+priv fn push_der_head(mut out: std.bytes.Bytes, tag: u8, n: u64) {
+    if n < 0x80 {
+        out.push_bytes([tag, n.to_u8()])
+    } else if n <= 0xff {
+        out.push_bytes([tag, 0x81u8, n.to_u8()])
+    } else if n <= 0xffff {
+        out.push_bytes([tag, 0x82u8, (n >> 8).to_u8(), n.to_u8()])
+    } else {
+        out.push_bytes([tag, 0x83u8, (n >> 16).to_u8(), (n >> 8).to_u8(), n.to_u8()])
+    }
+}
+
+priv enum SpkiParse {
+    Ok { parsed: ParsedSpki },
+    Rejected,
+    TooLarge,
+    TrailingTbsTag,
+    SpanMismatch,
+}
+
+@derive(Copy, Eq)
+priv enum SpkiSpanKind {
+    Exact,
+    TrailingTbsTag,
+    Mismatch,
+}
+
+/// Returns the end offset of a single strict-DER definite-length TLV starting at `start`, or `None`.
+priv fn der_tlv_end(b: [u8], start: u64) -> Option<u64> {
+    if start + 2 > b.len() { return .None }
+    let lb: u8 = b[start + 1]
+    if lb < 0x80u8 {
+        let clen: u64 = lb.to_u64()
+        let hdr_end: u64 = start + 2
+        return if clen <= b.len() - hdr_end { .Some(hdr_end + clen) } else { .None }
+    }
+    let nlen: u64 = (lb & 0x7fu8).to_u64()
+    if nlen == 0 || nlen > 4 || start + 2 + nlen > b.len() { return .None }
+    if b[start + 2] == 0u8 { return .None }
+    let clen: u64 = 0
+    for j in 0u64..nlen { clen = (clen << 8) | b[start + 2 + j].to_u64() }
+    if clen < 128 { return .None }
+    let hdr_end: u64 = start + 2 + nlen
+    if clen <= b.len() - hdr_end { .Some(hdr_end + clen) } else { .None }
+}
+
+/// Classifies `cert.spki` relative to the injected `spki` slice inside the wrapper `TBSCertificate`.
+/// Rejects zero-length spans, and returns `.TrailingTbsTag` only when `span` covers the exact first
+/// complete DER `SEQUENCE` TLV (`0x30`) in `spki` and `spki[len..]` consists solely of complete
+/// DER TLVs with strictly ascending optional RFC 5280 §4.1 trailing `TBSCertificate` tags
+/// (`0x81` issuerUniqueID, `0x82` subjectUniqueID, `0xa3` extensions) ending exactly at `spki.len()`.
+/// Any other mismatch signals an unexpected `tls.Cert.parse` span.
+priv fn classify_spki_span(spki_off: u64, spki: [u8], span: std.bytes.Span) -> SpkiSpanKind {
+    let off: u64 = span.off.to_u64()
+    let len: u64 = span.len.to_u64()
+    if off != spki_off || len == 0 { return .Mismatch }
+    if len == spki.len() { return .Exact }
+    if len > spki.len() || spki[0] != 0x30u8 { return .Mismatch }
+    let .Some(first_end) = der_tlv_end(spki, 0) else { return .Mismatch }
+    if first_end != len { return .Mismatch }
+    let pos: u64 = len
+    let prev_tag: u8 = 0u8
+    while pos < spki.len() {
+        let tag: u8 = spki[pos]
+        if (tag != 0x81u8 && tag != 0x82u8 && tag != 0xa3u8) || tag <= prev_tag { return .Mismatch }
+        let .Some(next) = der_tlv_end(spki, pos) else { return .Mismatch }
+        prev_tag = tag
+        pos = next
+    }
+    .TrailingTbsTag
+}
+
+/// Wraps a raw `SubjectPublicKeyInfo` TLV in a minimal v3 X.509 certificate and parses it via
+/// `tls.Cert.parse`, requiring `cert.spki` to cover the exact `spki` byte range so trailing optional
+/// TBSCertificate tags (`issuerUniqueID`, `subjectUniqueID`, `extensions`) cannot be accepted.
+priv fn parse_spki_key(spki: [u8]) -> SpkiParse {
+    if spki.len() > SPKI_MAX_BYTES { return .TooLarge }
+    let tbs_len: u64 = DER_TBS_PREFIX.len() + spki.len()
+    let tbs_tlv_len: u64 = 1 + der_len_size(tbs_len) + tbs_len
+    let outer_len: u64 = tbs_tlv_len + DER_CERT_SIG_HEAD.len() + DER_ZERO_SIG.len()
+    let cert_der = std.bytes.Bytes.with_capacity(1 + der_len_size(outer_len) + outer_len)
+    push_der_head(mut cert_der, 0x30u8, outer_len)
+    push_der_head(mut cert_der, 0x30u8, tbs_len)
+    cert_der.push_bytes(DER_TBS_PREFIX)
+    let spki_off: u64 = cert_der.len()
+    cert_der.push_bytes(spki)
+    cert_der.push_bytes(DER_CERT_SIG_HEAD)
+    cert_der.push_bytes(DER_ZERO_SIG)
+    let cert: tls.Cert = try { tls.Cert.parse(cert_der.view_of())? } catch {
+        tls.CertRejected { .. } => return .Rejected
+    }
+    match classify_spki_span(spki_off, spki, cert.spki) {
+        .Exact => .Ok { parsed: ParsedSpki { cert_der, key: cert.key } },
+        .TrailingTbsTag => .TrailingTbsTag,
+        .Mismatch => .SpanMismatch,
+    }
+}
+
+priv fn span_eq_bytes(der: [u8], s: std.bytes.Span, want: [u8]) -> bool {
+    let off = s.off.to_u64()
+    let n = s.len.to_u64()
+    off <= der.len() && n <= der.len() - off && std.bytes.eq(der[off..off + n], want)
+}
+
+priv fn decode_group_spki(mut c: Counts, suite: str, raw_hex: str) -> Option<std.bytes.Bytes> {
+    if raw_hex.len() == 0 {
+        note_fail(mut c, suite, 0, "missing publicKeyDer")
+        return .None
+    }
+    match (try hex_to_bytes(raw_hex)) {
+        .Ok(b) => .Some(b),
+        .Err(_) => { note_fail(mut c, suite, 0, "bad publicKeyDer hex"); .None }
+    }
+}
+
+priv fn ed25519_spki_matches(spki: [u8], want_pk: [u8]) -> bool {
+    let .Ok { parsed } = parse_spki_key(spki) else { return false }
+    match parsed.key {
+        tls.PublicKey.Ed25519 { key } => span_eq_bytes(parsed.cert_der.view_of(), key, want_pk),
+        _ => false,
+    }
+}
+
+priv fn ec_spki_matches(curve: tls.Curve, spki: [u8], want_point: [u8]) -> bool {
+    let .Ok { parsed } = parse_spki_key(spki) else { return false }
+    match spki_ec_point(curve, parsed.key) {
+        .Some(pt) => span_eq_bytes(parsed.cert_der.view_of(), pt, want_point),
+        .None => false,
+    }
+}
+
+priv const RSA_PKCS1_REJECT_FLAGS: [str; 1] = ["MissingNull"]
+
+priv fn run_x25519(suite: str, raw: [u8], want_tests: u64) -> Counts {
+    let c = Counts {}
+    let file = try { std.json.decode_bytes<XdhFile>(raw)? } catch {
+        err => { note_fail(mut c, suite, 0, "json decode: $err"); return c }
+    }
+    let seen: u64 = 0
+    for g in file.testGroups {
+        for tc in g.tests {
+            seen += 1
+            if g.curve != "curve25519" {
+                note_fail(mut c, suite, tc.tcId, "unexpected curve ${g.curve}")
+                continue
+            }
+            let is_known_acc = tc.result == "acceptable" && all_flags_in(tc.flags, X25519_ACCEPTABLE_FLAGS)
+            if tc.result != "valid" && !is_known_acc {
+                note_fail(mut c, suite, tc.tcId, "unclassified result=${tc.result} flags=[${join_flags(tc.flags)}]")
+                continue
+            }
+            let .Some(pub_hex) = tc.public else { note_fail(mut c, suite, tc.tcId, "missing public"); continue }
+            let pub_b = hex_to_bytes(pub_hex) ?? { note_fail(mut c, suite, tc.tcId, "bad public hex"); continue }
+            let priv_b = hex_to_bytes(tc.private) ?? { note_fail(mut c, suite, tc.tcId, "bad private hex"); continue }
+            let want_b = hex_to_bytes(tc.shared) ?? { note_fail(mut c, suite, tc.tcId, "bad shared hex"); continue }
+            let pub_k = match to_arr32(pub_b.view_of()) { .Some(v) => v, .None => { note_fail(mut c, suite, tc.tcId, "expected 32-byte public"); continue } }
+            let priv_k = match to_arr32(priv_b.view_of()) { .Some(v) => v, .None => { note_fail(mut c, suite, tc.tcId, "expected 32-byte private"); continue } }
+            let raw_out = std.crypto.x25519(priv_k, pub_k)
+            if !std.bytes.eq(raw_out, want_b.view_of()) {
+                note_fail(mut c, suite, tc.tcId, "raw x25519 mismatch")
+                continue
+            }
+            let shared_out: Option<[u8; 32]> = try {
+                .Some(std.crypto.x25519_shared(priv_k, pub_k)?)
+            } catch {
+                std.crypto.X25519Error.LowOrderPoint => .None
+            }
+            let want_zero = all_zero_bytes(want_b.view_of())
+            if want_zero != has_flag(tc.flags, "ZeroSharedSecret") {
+                note_fail(mut c, suite, tc.tcId, "ZeroSharedSecret flag disagrees with shared output")
+            } else if want_zero {
+                if shared_out is .None { c.passed += 1 } else { note_fail(mut c, suite, tc.tcId, "x25519_shared accepted zero output") }
+            } else {
+                match shared_out {
+                    .Some(s) => if std.bytes.eq(s, want_b.view_of()) { c.passed += 1 } else { note_fail(mut c, suite, tc.tcId, "x25519_shared mismatch") },
+                    .None => note_fail(mut c, suite, tc.tcId, "x25519_shared rejected non-zero output"),
+                }
+            }
+        }
+    }
+    check_total(mut c, suite, file.numberOfTests, seen, want_tests)
+    c
+}
+
+priv fn run_ed25519(suite: str, raw: [u8], want_tests: u64) -> Counts {
+    let c = Counts {}
+    let file = try { std.json.decode_bytes<EddsaFile>(raw)? } catch {
+        err => { note_fail(mut c, suite, 0, "json decode: $err"); return c }
+    }
+    let seen: u64 = 0
+    for g in file.testGroups {
+        let pk_b = hex_to_bytes(g.publicKey.pk) ?? { seen += g.tests.len(); note_fail(mut c, suite, 0, "bad pk hex"); continue }
+        let pk = match to_arr32(pk_b.view_of()) {
+            .Some(k) => k,
+            .None => { seen += g.tests.len(); note_fail(mut c, suite, 0, "expected 32-byte public key"); continue }
+        }
+        let .Some(spki) = decode_group_spki(mut c, suite, g.publicKeyDer) else { seen += g.tests.len(); continue }
+        if !ed25519_spki_matches(spki.view_of(), pk) {
+            seen += g.tests.len()
+            note_fail(mut c, suite, 0, "Cert.parse rejected or mismatched Ed25519 SPKI")
+            continue
+        }
+        for tc in g.tests {
+            seen += 1
+            let msg = hex_to_bytes(tc.msg) ?? { note_fail(mut c, suite, tc.tcId, "bad msg hex"); continue }
+            let sig = hex_to_bytes(tc.sig) ?? { note_fail(mut c, suite, tc.tcId, "bad sig hex"); continue }
+            let ok = std.crypto.ed25519_verify_bytes(pk, msg.view_of(), sig.view_of()) is std.crypto.SignatureCheck.Valid
+            if tc.result == "valid" {
+                if ok { c.passed += 1 } else { note_fail(mut c, suite, tc.tcId, "valid signature rejected") }
+            } else if tc.result == "invalid" {
+                if !ok { c.passed += 1 } else { note_fail(mut c, suite, tc.tcId, "invalid signature accepted") }
+            } else if tc.result == "acceptable" && all_flags_in(tc.flags, ED25519_REJECT_FLAGS) {
+                // `ed25519_verify_bytes` requires a nonidentity prime-order public key.
+                if !ok { c.passed += 1 } else { note_fail(mut c, suite, tc.tcId, "non-prime-order public key accepted") }
+            } else {
+                note_fail(mut c, suite, tc.tcId, "unclassified result=${tc.result} flags=[${join_flags(tc.flags)}]")
+            }
+        }
+    }
+    check_total(mut c, suite, file.numberOfTests, seen, want_tests)
+    c
+}
+
+@derive(Copy, Eq)
+priv enum EcdhOutcome {
+    Ok,
+    BadPeer,
+    BadScalar,
+}
+
+priv fn ecdh_compute(curve: tls.Curve, priv_b: [u8], peer: [u8], mut got: [u8; 48]) -> EcdhOutcome {
+    match curve {
+        tls.Curve.P256 => {
+            let d = match to_scalar32(priv_b) {
+                .Some(s) => s,
+                .None => return .BadScalar,
+            }
+            defer std.mem.volatile_zero(mut d)
+            try {
+                let sec = tls.p256_shared(d, peer)?
+                let bytes: [u8; 32] = sec.expose()
+                sec.wipe()
+                for i in 0..32 { got[i] = bytes[i] }
+                std.mem.volatile_zero(mut bytes)
+                .Ok
+            } catch {
+                tls.BadKeyShare { .. } => .BadPeer
+            }
+        }
+        tls.Curve.P384 => {
+            let d = match to_scalar48(priv_b) {
+                .Some(s) => s,
+                .None => return .BadScalar,
+            }
+            defer std.mem.volatile_zero(mut d)
+            try {
+                let sec = tls.p384_shared(d, peer)?
+                let bytes: [u8; 48] = sec.expose()
+                sec.wipe()
+                for i in 0..48 { got[i] = bytes[i] }
+                std.mem.volatile_zero(mut bytes)
+                .Ok
+            } catch {
+                tls.BadKeyShare { .. } => .BadPeer
+            }
+        }
+    }
+}
+
+priv fn ecdh_check_verdict(
+    mut c: Counts,
+    suite: str,
+    tc: XdhCase,
+    ok: bool,
+    got: [u8],
+    want: [u8],
+    reject_flags: [str],
+    reject_msg: str,
+) {
+    if tc.result == "valid" {
+        if !ok {
+            note_fail(mut c, suite, tc.tcId, "valid point rejected")
+        } else if !std.bytes.eq(got, want) {
+            note_fail(mut c, suite, tc.tcId, "shared secret mismatch")
+        } else {
+            c.passed += 1
+        }
+    } else if tc.result == "invalid" {
+        if !ok { c.passed += 1 } else { note_fail(mut c, suite, tc.tcId, "invalid point accepted") }
+    } else if tc.result == "acceptable" && all_flags_in(tc.flags, reject_flags) {
+        if !ok { c.passed += 1 } else { note_fail(mut c, suite, tc.tcId, reject_msg) }
+    } else {
+        note_fail(mut c, suite, tc.tcId, "unclassified result=${tc.result} flags=[${join_flags(tc.flags)}]")
+    }
+}
+
+priv fn run_ecdh(suite: str, curve: tls.Curve, want_curve: str, raw: [u8], want_tests: u64) -> Counts {
+    let c = Counts {}
+    let file = try { std.json.decode_bytes<XdhFile>(raw)? } catch {
+        err => { note_fail(mut c, suite, 0, "json decode: $err"); return c }
+    }
+    let seen: u64 = 0
+    for g in file.testGroups {
+        for tc in g.tests {
+            seen += 1
+            if g.curve != want_curve {
+                note_fail(mut c, suite, tc.tcId, "unexpected curve ${g.curve}")
+                continue
+            }
+            let .Some(pub_hex) = tc.public else { note_fail(mut c, suite, tc.tcId, "missing public"); continue }
+            let peer = hex_to_bytes(pub_hex) ?? { note_fail(mut c, suite, tc.tcId, "bad public hex"); continue }
+            let priv_b = hex_to_bytes(tc.private) ?? { note_fail(mut c, suite, tc.tcId, "bad private hex"); continue }
+            let want_b = hex_to_bytes(tc.shared) ?? { note_fail(mut c, suite, tc.tcId, "bad shared hex"); continue }
+            let got: [u8; 48] = [0; 48]
+            defer std.mem.volatile_zero(mut got)
+            let ok: bool = match ecdh_compute(curve, priv_b.view_of(), peer.view_of(), mut got) {
+                .Ok => true,
+                .BadPeer => false,
+                .BadScalar => { note_fail(mut c, suite, tc.tcId, "scalar out of ${curve.len()}-byte range"); continue }
+            }
+            // TLS 1.3 `p256_shared` / `p384_shared` accept only uncompressed SEC1 points.
+            ecdh_check_verdict(mut c, suite, tc, ok, got[0..curve.len()], want_b.view_of(), ECDH_REJECT_FLAGS, "compressed point accepted")
+        }
+    }
+    check_total(mut c, suite, file.numberOfTests, seen, want_tests)
+    c
+}
+
+priv fn spki_ec_point(curve: tls.Curve, key: tls.PublicKey) -> Option<std.bytes.Span> {
+    match curve {
+        tls.Curve.P256 => match key {
+            tls.PublicKey.P256 { point } => .Some(point),
+            _ => .None,
+        }
+        tls.Curve.P384 => match key {
+            tls.PublicKey.P384 { point } => .Some(point),
+            _ => .None,
+        }
+    }
+}
+
+priv fn run_ecdh_asn(suite: str, curve: tls.Curve, want_curve: str, raw: [u8], want_tests: u64) -> Counts {
+    let c = Counts {}
+    let file = try { std.json.decode_bytes<XdhFile>(raw)? } catch {
+        err => { note_fail(mut c, suite, 0, "json decode: $err"); return c }
+    }
+    let seen: u64 = 0
+    for g in file.testGroups {
+        if g.encoding != "asn" {
+            seen += g.tests.len()
+            note_fail(mut c, suite, 0, "unexpected encoding ${g.encoding}")
+            continue
+        }
+        for tc in g.tests {
+            seen += 1
+            if g.curve != want_curve {
+                note_fail(mut c, suite, tc.tcId, "unexpected curve ${g.curve}")
+                continue
+            }
+            let .Some(pub_hex) = tc.public else { note_fail(mut c, suite, tc.tcId, "missing public"); continue }
+            let spki = hex_to_bytes(pub_hex) ?? { note_fail(mut c, suite, tc.tcId, "bad public hex"); continue }
+            let priv_b = hex_to_bytes(tc.private) ?? { note_fail(mut c, suite, tc.tcId, "bad private hex"); continue }
+            let want_b = hex_to_bytes(tc.shared) ?? { note_fail(mut c, suite, tc.tcId, "bad shared hex"); continue }
+            let got: [u8; 48] = [0; 48]
+            defer std.mem.volatile_zero(mut got)
+            let ok: bool = match parse_spki_key(spki.view_of()) {
+                .Rejected => false,
+                .TrailingTbsTag => false,
+                .SpanMismatch => { note_fail(mut c, suite, tc.tcId, "Cert.parse returned unexpected SPKI span"); continue }
+                .TooLarge => { note_fail(mut c, suite, tc.tcId, "SPKI exceeds wrapper limit"); continue }
+                .Ok { parsed } => match spki_ec_point(curve, parsed.key) {
+                    .None => false,
+                    .Some(pt) => {
+                        let der = parsed.cert_der.view_of()
+                        let off = pt.off.to_u64()
+                        let len = pt.len.to_u64()
+                        if off > der.len() || len > der.len() - off {
+                            note_fail(mut c, suite, tc.tcId, "Cert.parse returned out-of-bounds EC point span")
+                            continue
+                        }
+                        match ecdh_compute(curve, priv_b.view_of(), der[off..off + len], mut got) {
+                            .Ok => true,
+                            .BadPeer => false,
+                            .BadScalar => { note_fail(mut c, suite, tc.tcId, "scalar out of ${curve.len()}-byte range"); continue }
+                        }
+                    }
+                }
+            }
+            ecdh_check_verdict(mut c, suite, tc, ok, got[0..curve.len()], want_b.view_of(), ECDH_ASN_REJECT_FLAGS, "rejected acceptable SPKI accepted")
+        }
+    }
+    check_total(mut c, suite, file.numberOfTests, seen, want_tests)
+    c
+}
+
+@derive(Copy, Eq)
+priv enum EcdsaHash {
+    Sha256,
+    Sha384,
+    Sha512,
+    Sha3_256,
+    Sha3_384,
+    Sha3_512,
+    Shake128,
+    Shake256,
+}
+
+priv fn ecdsa_ok(curve: tls.Curve, alg: EcdsaHash, point: [u8], msg: [u8], sig: [u8]) -> bool {
+    let d: [u8; 64] = [0u8; 64]
+    let n: u64 = match alg {
+        EcdsaHash.Sha256 => { std.crypto.sha256_into(msg, mut d[0..32]); 32u64 }
+        EcdsaHash.Sha384 => { std.crypto.sha384_into(msg, mut d[0..48]); 48u64 }
+        EcdsaHash.Sha512 => { std.crypto.sha512_into(msg, mut d); 64u64 }
+        EcdsaHash.Sha3_256 => { std.crypto.sha3_256_into(msg, mut d[0..32]); 32u64 }
+        EcdsaHash.Sha3_384 => { std.crypto.sha3_384_into(msg, mut d[0..48]); 48u64 }
+        EcdsaHash.Sha3_512 => { std.crypto.sha3_512_into(msg, mut d); 64u64 }
+        // RFC 8692 §2: SHAKE128 outputs 32 octets, SHAKE256 outputs 64 octets.
+        EcdsaHash.Shake128 => { std.crypto.shake128_into(msg, mut d[0..32]); 32u64 }
+        EcdsaHash.Shake256 => { std.crypto.shake256_into(msg, mut d); 64u64 }
+    }
+    try {
+        tls.ecdsa_verify(curve, point, d[0..n], sig)?
+        true
+    } catch {
+        tls.BadSignature { .. } => false
+    }
+}
+
+priv fn run_ecdsa(suite: str, curve: tls.Curve, want_curve: str, alg: EcdsaHash, raw: [u8], want_tests: u64) -> Counts {
+    let c = Counts {}
+    let file = try { std.json.decode_bytes<EcdsaFile>(raw)? } catch {
+        err => { note_fail(mut c, suite, 0, "json decode: $err"); return c }
+    }
+    let want_sha = match alg {
+        EcdsaHash.Sha256 => "SHA-256"
+        EcdsaHash.Sha384 => "SHA-384"
+        EcdsaHash.Sha512 => "SHA-512"
+        EcdsaHash.Sha3_256 => "SHA3-256"
+        EcdsaHash.Sha3_384 => "SHA3-384"
+        EcdsaHash.Sha3_512 => "SHA3-512"
+        EcdsaHash.Shake128 => "SHAKE128"
+        EcdsaHash.Shake256 => "SHAKE256"
+    }
+    let seen: u64 = 0
+    for g in file.testGroups {
+        if g.publicKey.curve != want_curve || g.sha != want_sha {
+            seen += g.tests.len()
+            note_fail(mut c, suite, 0, "unexpected group curve=${g.publicKey.curve} sha=${g.sha}")
+            continue
+        }
+        let point = hex_to_bytes(g.publicKey.uncompressed) ?? {
+            seen += g.tests.len()
+            note_fail(mut c, suite, 0, "bad public key hex")
+            continue
+        }
+        let .Some(spki) = decode_group_spki(mut c, suite, g.publicKeyDer) else { seen += g.tests.len(); continue }
+        if !ec_spki_matches(curve, spki.view_of(), point.view_of()) {
+            seen += g.tests.len()
+            note_fail(mut c, suite, 0, "Cert.parse rejected or mismatched EC SPKI")
+            continue
+        }
+        for tc in g.tests {
+            seen += 1
+            let msg = hex_to_bytes(tc.msg) ?? { note_fail(mut c, suite, tc.tcId, "bad msg hex"); continue }
+            let sig = hex_to_bytes(tc.sig) ?? { note_fail(mut c, suite, tc.tcId, "bad sig hex"); continue }
+            let ok = ecdsa_ok(curve, alg, point.view_of(), msg.view_of(), sig.view_of())
+            if tc.result == "valid" {
+                if ok { c.passed += 1 } else { note_fail(mut c, suite, tc.tcId, "valid signature rejected") }
+            } else if tc.result == "invalid" {
+                if !ok { c.passed += 1 } else { note_fail(mut c, suite, tc.tcId, "invalid signature accepted") }
+            } else {
+                note_fail(mut c, suite, tc.tcId, "unclassified result=${tc.result} flags=[${join_flags(tc.flags)}]")
+            }
+        }
+    }
+    check_total(mut c, suite, file.numberOfTests, seen, want_tests)
+    c
+}
+
+priv fn rsa_pss_ok(n: [u8], e: [u8], alg: tls.HashAlg, msg: [u8], sig: [u8]) -> bool {
+    try {
+        match alg {
+            tls.HashAlg.Sha256 => { let d = std.crypto.sha256(msg); tls.rsa_pss_verify(n, e, tls.HashAlg.Sha256, d, sig)? }
+            tls.HashAlg.Sha384 => { let d = std.crypto.sha384(msg); tls.rsa_pss_verify(n, e, tls.HashAlg.Sha384, d, sig)? }
+            tls.HashAlg.Sha512 => { let d = std.crypto.sha512(msg); tls.rsa_pss_verify(n, e, tls.HashAlg.Sha512, d, sig)? }
+        }
+        true
+    } catch {
+        tls.BadSignature { .. } => false
+    }
+}
+
+priv fn rsa_pkcs1_ok(n: [u8], e: [u8], alg: tls.HashAlg, msg: [u8], sig: [u8]) -> bool {
+    try {
+        match alg {
+            tls.HashAlg.Sha256 => { let d = std.crypto.sha256(msg); tls.rsa_pkcs1_verify(n, e, tls.HashAlg.Sha256, d, sig)? }
+            tls.HashAlg.Sha384 => { let d = std.crypto.sha384(msg); tls.rsa_pkcs1_verify(n, e, tls.HashAlg.Sha384, d, sig)? }
+            tls.HashAlg.Sha512 => { let d = std.crypto.sha512(msg); tls.rsa_pkcs1_verify(n, e, tls.HashAlg.Sha512, d, sig)? }
+        }
+        true
+    } catch {
+        tls.BadSignature { .. } => false
+    }
+}
+
+priv fn run_rsa_pss(suite: str, raw: [u8], want_tests: u64) -> Counts {
+    run_rsa_pss_inner(suite, raw, want_tests, false)
+}
+
+priv fn run_rsa_pss_params(suite: str, raw: [u8], want_tests: u64) -> Counts {
+    run_rsa_pss_inner(suite, raw, want_tests, true)
+}
+
+priv fn rsa_spki_rejected(mut c: Counts, suite: str, spki: [u8], label: str) -> bool {
+    match parse_spki_key(spki) {
+        .Rejected => true,
+        .Ok { .. } => { note_fail(mut c, suite, 0, "Cert.parse accepted unsupported RSA $label"); false }
+        .TooLarge => { note_fail(mut c, suite, 0, "RSA $label SPKI exceeds wrapper limit"); false }
+        .TrailingTbsTag => { note_fail(mut c, suite, 0, "RSA $label SPKI accepted trailing TBS field"); false }
+        .SpanMismatch => { note_fail(mut c, suite, 0, "RSA $label SPKI span mismatch"); false }
+    }
+}
+
+priv fn rsa_spki_matches(spki: [u8], want_pss: Option<tls.HashAlg>, want_n: [u8], want_e: [u8]) -> bool {
+    let .Ok { parsed } = parse_spki_key(spki) else { return false }
+    let der = parsed.cert_der.view_of()
+    match parsed.key {
+        tls.PublicKey.Rsa { n, e, form } => {
+            let form_ok: bool = match want_pss {
+                .Some(want_alg) => match form {
+                    tls.RsaForm.PssFixed { hash } => hash == want_alg,
+                    _ => false,
+                }
+                .None => form is tls.RsaForm.Rsae,
+            }
+            form_ok && span_eq_bytes(der, n, want_n) && span_eq_bytes(der, e, want_e)
+        }
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RsaSpkiExpect {
+    Rsae,
+    Pss { alg: tls.HashAlg },
+    RejectPss,
+}
+
+@derive(Copy, Eq)
+priv enum RsaKeyCheck {
+    Supported,
+    SkipUnsupported,
+    Failed,
+}
+
+priv fn check_rsa_group_key(
+    mut c: Counts,
+    suite: str,
+    key_size: u64,
+    n: [u8],
+    e: [u8],
+    spki: [u8],
+    expect: RsaSpkiExpect,
+    param_label: str,
+) -> RsaKeyCheck {
+    if !rsa_meta_supported(key_size, n, e) {
+        if tls.rsa_key_ok(n, e) {
+            note_fail(mut c, suite, 0, "rsa_key_ok accepted unsupported key parameters")
+            return .Failed
+        }
+        if !rsa_spki_rejected(mut c, suite, spki, "key bounds") {
+            return .Failed
+        }
+        return .SkipUnsupported
+    }
+    if !tls.rsa_key_ok(n, e) {
+        note_fail(mut c, suite, 0, "rsa_key_ok rejected supported key parameters")
+        return .Failed
+    }
+    match expect {
+        .RejectPss => {
+            if rsa_spki_rejected(mut c, suite, spki, param_label) { .SkipUnsupported } else { .Failed }
+        }
+        .Rsae => {
+            if rsa_spki_matches(spki, .None, n, e) { .Supported }
+            else { note_fail(mut c, suite, 0, "Cert.parse rejected or mismatched RSA SPKI"); .Failed }
+        }
+        .Pss { alg } => {
+            if rsa_spki_matches(spki, .Some(alg), n, e) { .Supported }
+            else { note_fail(mut c, suite, 0, "Cert.parse rejected or mismatched RSA SPKI"); .Failed }
+        }
+    }
+}
+
+priv fn run_rsa_pss_inner(suite: str, raw: [u8], want_tests: u64, pss_params: bool) -> Counts {
+    let c = Counts {}
+    let file = try { std.json.decode_bytes<RsaPssFile>(raw)? } catch {
+        err => { note_fail(mut c, suite, 0, "json decode: $err"); return c }
+    }
+    let seen: u64 = 0
+    for g in file.testGroups {
+        let .Some(spki) = decode_group_spki(mut c, suite, g.publicKeyDer) else { seen += g.tests.len(); continue }
+        let n_raw = hex_to_bytes(g.publicKey.modulus) ?? { seen += g.tests.len(); note_fail(mut c, suite, 0, "bad modulus hex"); continue }
+        let e_raw = hex_to_bytes(g.publicKey.publicExponent) ?? { seen += g.tests.len(); note_fail(mut c, suite, 0, "bad exponent hex"); continue }
+        let n = strip_leading_zeros(n_raw.view_of())
+        let e = strip_leading_zeros(e_raw.view_of())
+        let alg_opt = hash_alg_of(g.sha)
+        let params_ok: bool = match alg_opt {
+            .Some(a) => g.mgf == "MGF1" && g.mgfSha == g.sha && g.sLen >= 0 && g.sLen.to_u64() == a.len(),
+            .None => false,
+        }
+        let expect: RsaSpkiExpect = if !pss_params {
+            .Rsae
+        } else if !params_ok {
+            .RejectPss
+        } else {
+            // `params_ok` is only true when `alg_opt` is `.Some`.
+            let .Some(a) = alg_opt else { assert false; continue }
+            .Pss { alg: a }
+        }
+        match check_rsa_group_key(mut c, suite, g.keySize, n.view_of(), e.view_of(), spki.view_of(), expect, "PSS SPKI (${g.sha}/${g.mgfSha}/sLen=${g.sLen})") {
+            .Failed => { seen += g.tests.len(); continue }
+            .SkipUnsupported => { seen += g.tests.len(); c.skipped += g.tests.len(); continue }
+            .Supported => {}
+        }
+        if !params_ok {
+            seen += g.tests.len()
+            c.skipped += g.tests.len()
+            continue
+        }
+        // Unreachable `.None`: `params_ok` is only true when `alg_opt` is `.Some`.
+        let .Some(alg) = alg_opt else { assert false; continue }
+        for tc in g.tests {
+            seen += 1
+            let msg = hex_to_bytes(tc.msg) ?? { note_fail(mut c, suite, tc.tcId, "bad msg hex"); continue }
+            let sig = hex_to_bytes(tc.sig) ?? { note_fail(mut c, suite, tc.tcId, "bad sig hex"); continue }
+            let ok = rsa_pss_ok(n.view_of(), e.view_of(), alg, msg.view_of(), sig.view_of())
+            if tc.result == "valid" {
+                if ok { c.passed += 1 } else { note_fail(mut c, suite, tc.tcId, "valid signature rejected") }
+            } else if tc.result == "invalid" {
+                if !ok { c.passed += 1 } else { note_fail(mut c, suite, tc.tcId, "invalid signature accepted") }
+            } else {
+                note_fail(mut c, suite, tc.tcId, "unclassified result=${tc.result} flags=[${join_flags(tc.flags)}]")
+            }
+        }
+    }
+    check_total(mut c, suite, file.numberOfTests, seen, want_tests)
+    c
+}
+
+priv fn run_rsa_pkcs1(suite: str, raw: [u8], want_tests: u64) -> Counts {
+    let c = Counts {}
+    let file = try { std.json.decode_bytes<RsaPkcs1File>(raw)? } catch {
+        err => { note_fail(mut c, suite, 0, "json decode: $err"); return c }
+    }
+    let seen: u64 = 0
+    for g in file.testGroups {
+        let .Some(spki) = decode_group_spki(mut c, suite, g.publicKeyDer) else { seen += g.tests.len(); continue }
+        let n_raw = hex_to_bytes(g.publicKey.modulus) ?? { seen += g.tests.len(); note_fail(mut c, suite, 0, "bad modulus hex"); continue }
+        let e_raw = hex_to_bytes(g.publicKey.publicExponent) ?? { seen += g.tests.len(); note_fail(mut c, suite, 0, "bad exponent hex"); continue }
+        let n = strip_leading_zeros(n_raw.view_of())
+        let e = strip_leading_zeros(e_raw.view_of())
+        match check_rsa_group_key(mut c, suite, g.keySize, n.view_of(), e.view_of(), spki.view_of(), .Rsae, "SPKI") {
+            .Failed => { seen += g.tests.len(); continue }
+            .SkipUnsupported => { seen += g.tests.len(); c.skipped += g.tests.len(); continue }
+            .Supported => {}
+        }
+        let alg = match hash_alg_of(g.sha) {
+            .Some(a) => a,
+            .None => { seen += g.tests.len(); c.skipped += g.tests.len(); continue }
+        }
+        for tc in g.tests {
+            seen += 1
+            let msg = hex_to_bytes(tc.msg) ?? { note_fail(mut c, suite, tc.tcId, "bad msg hex"); continue }
+            let sig = hex_to_bytes(tc.sig) ?? { note_fail(mut c, suite, tc.tcId, "bad sig hex"); continue }
+            let ok = rsa_pkcs1_ok(n.view_of(), e.view_of(), alg, msg.view_of(), sig.view_of())
+            if tc.result == "valid" {
+                if ok { c.passed += 1 } else { note_fail(mut c, suite, tc.tcId, "valid signature rejected") }
+            } else if tc.result == "invalid" {
+                if !ok { c.passed += 1 } else { note_fail(mut c, suite, tc.tcId, "invalid signature accepted") }
+            } else if tc.result == "acceptable" && all_flags_in(tc.flags, RSA_PKCS1_REJECT_FLAGS) {
+                // `rsa_pkcs1_verify` matches canonical RFC 8017 §9.2 DigestInfo with NULL.
+                if !ok { c.passed += 1 } else { note_fail(mut c, suite, tc.tcId, "MissingNull DigestInfo accepted") }
+            } else {
+                note_fail(mut c, suite, tc.tcId, "unclassified result=${tc.result} flags=[${join_flags(tc.flags)}]")
+            }
+        }
+    }
+    check_total(mut c, suite, file.numberOfTests, seen, want_tests)
+    c
+}

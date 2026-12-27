@@ -1,0 +1,957 @@
+namespace blood.cfg;
+
+/// Minimum distinct literal comparisons required to rewrite a `StrEq` chain into a switch tree.
+priv const SS_MIN_ARMS: u64 = 4
+/// Maximum consecutive empty jump trampolines skipped along an `else` edge between chain arms.
+priv const SS_MAX_TRAMPOLINES: u64 = 4
+/// Maximum extra candidate byte offsets scanned after finding the first discriminating byte.
+priv const SS_MAX_DISC_SCAN: u64 = 128
+/// Maximum recursive discriminating-byte trie depth before falling back to a small `StrEq` tail.
+priv const SS_MAX_DEPTH: u64 = 32
+/// Maximum literal byte length searched for a discriminating byte before keeping a `StrEq` leaf.
+priv const SS_MAX_STR_LEN: u64 = 4096
+
+/// Scalar type ids found in the function's `BirModule.types` table (never mutated here).
+@derive(Copy)
+priv struct StrSwitchTypes {
+    priv u64_ty: u32
+    priv u8_ty: Option<u32>
+    priv u32_ty: Option<u32>
+}
+
+/// Read-only analysis tables shared across `ss_collect_chain` calls for one function.
+@derive(Copy)
+priv struct SsCtx {
+    priv types: view Vec<compiler.BirTypeNode>
+    priv f: view compiler.BirFunction
+    priv tys: StrSwitchTypes
+    priv preds: view Vec<u32>
+    priv defs: view Vec<u32>
+    priv uses: view Vec<u32>
+    priv doe: view Vec<u32>
+}
+
+priv struct StrStep {
+    priv block: u32
+    priv keep_end: u64
+    priv scrut_reg: u32
+    priv has_load: bool
+    priv load_inst: Option<compiler.BirInst>
+    priv load_place: Option<compiler.BirPlace>
+    priv lit_reg: u32
+    priv lit_inst: compiler.BirInst
+    priv lit: str
+    priv eq_reg: u32
+    priv eq_origin: Option<u32>
+    priv then_bb: u32
+    priv else_bb: u32
+}
+
+priv struct StrArm {
+    priv lit_reg: u32
+    priv lit_inst: compiler.BirInst
+    priv lit: str
+    priv eq_reg: u32
+    priv eq_origin: Option<u32>
+    priv then_bb: u32
+}
+
+priv struct StrChain {
+    priv head_bb: u32
+    priv keep_end: u64
+    priv scrut_reg: u32
+    priv head_load: Option<compiler.BirInst>
+    priv arms: Vec<StrArm>
+    priv consumed: Vec<u32>
+    priv final_else: u32
+    priv entry_states: Vec<compiler.SlotState>
+}
+
+@derive(Copy)
+priv struct BlockSpan { priv start: u64, priv end: u64 }
+
+priv struct SwitchEmit {
+    priv f: compiler.BirFunction
+    priv tys: StrSwitchTypes
+    priv scrut_reg: u32
+    priv final_else: u32
+    priv entry_states: Vec<compiler.SlotState>
+    priv arms: Vec<StrArm>
+}
+
+/// Lockstep mutation mirrored onto `BirFunction.counted` when `SwitchEmit` grows or trims
+/// `reg_types`, `blocks`, or a block's `insts`.
+priv enum SsOwnOp {
+    PushReg
+    PushBlock { entry: Vec<compiler.SlotState> }
+    PushInst { bi: u64 }
+    TruncateInsts { bi: u64, keep: u64 }
+}
+
+/// Whether `f.counted`, when present, matches `f`'s block, register, and slot table lengths.
+priv fn ss_own_shape_ok(f: compiler.BirFunction) -> bool {
+    match f.counted {
+        Option.None => true
+        Option.Some(o) => o.blocks.len() == f.blocks.len() && o.regs.len() == f.reg_types.len() && o.slots.len() == f.slots.len()
+    }
+}
+
+/// Apply one lockstep update to `counted` while keeping `FnOwnership` intact as a single value
+/// (`regs`, `slots`, and `blocks` together, no parallel `has_counted` flag).
+priv fn ss_sync_own(mut counted: Option<compiler.FnOwnership>, move op: SsOwnOp) {
+    let cur = std.mem.replace<Option<compiler.FnOwnership>>(mut counted, Option.None)
+    let Option.Some(own) = move cur else { return }
+    match move op {
+        .PushReg => own.regs.push(compiler.RcFlags { borrowed: false, needs_zero: false })
+        .PushBlock { entry } => own.blocks.push(compiler.BlockOwnership { dead_on_entry: [], entry, insts: [] })
+        .PushInst { bi } => own.blocks[bi].insts.push(ls_no_rc())
+        .TruncateInsts { bi, keep } => own.blocks[bi].insts.truncate(keep)
+    }
+    counted = Option.Some(own)
+}
+
+priv fn ss_is_owned_str_ty(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let i = ty.to_u64()
+    i < types.len() && types[i] is compiler.BirTypeNode.Str
+}
+
+priv fn ss_find_types(types: Vec<compiler.BirTypeNode>) -> Option<StrSwitchTypes> {
+    let u64_ty: Option<u32> = Option.None
+    let u8_ty: Option<u32> = Option.None
+    let u32_ty: Option<u32> = Option.None
+    for i in 0..types.len() {
+        if types[i] is compiler.BirTypeNode.Scalar { scalar } {
+            match scalar {
+                compiler.BirScalar.U64 => if u64_ty is Option.None { u64_ty = Option.Some(i.to_u32()) }
+                compiler.BirScalar.U8 => if u8_ty is Option.None { u8_ty = Option.Some(i.to_u32()) }
+                compiler.BirScalar.U32 => if u32_ty is Option.None { u32_ty = Option.Some(i.to_u32()) }
+                compiler.BirScalar.U16 | compiler.BirScalar.I8 | compiler.BirScalar.I16
+                | compiler.BirScalar.I32 | compiler.BirScalar.I64 | compiler.BirScalar.F16
+                | compiler.BirScalar.F32 | compiler.BirScalar.F64 => ()
+            }
+        }
+    }
+    let Option.Some(u64_id) = u64_ty else { return Option.None }
+    Option.Some(StrSwitchTypes { u64_ty: u64_id, u8_ty, u32_ty })
+}
+
+/// Only whole slots and direct struct-field projections can be re-read across arms without
+/// risking bounds traps, pointer aliasing, or union-field reinterpretation.
+priv fn ss_place_pure(place: compiler.BirPlace) -> bool {
+    for p in place.projections {
+        if !(p is compiler.BirProj.Field) { return false }
+    }
+    true
+}
+
+priv fn ss_place_eq(a: compiler.BirPlace, b: compiler.BirPlace) -> bool {
+    if a.root != b.root || a.projections.len() != b.projections.len() { return false }
+    for i in 0..a.projections.len() {
+        match (a.projections[i], b.projections[i]) {
+            (compiler.BirProj.Field { field_idx: fa, field_ty: ta }, compiler.BirProj.Field { field_idx: fb, field_ty: tb }) =>
+                if fa != fb || ta != tb { return false }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn ss_slot_states_eq(a: Vec<compiler.SlotState>, b: Vec<compiler.SlotState>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let same = match (a[i], b[i]) {
+            (compiler.SlotState.Uninit, compiler.SlotState.Uninit)
+            | (compiler.SlotState.Init, compiler.SlotState.Init)
+            | (compiler.SlotState.Maybe, compiler.SlotState.Maybe) => true
+            _ => false
+        }
+        if !same { return false }
+    }
+    true
+}
+
+priv fn ss_reg_no_drop(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, own: Option<compiler.FnOwnership>, r: u32) -> bool {
+    let ru = r.to_u64()
+    if ru >= f.reg_types.len() { return false }
+    if own is Option.Some(o) {
+        if ru >= o.regs.len() || o.regs[ru].needs_zero { return false }
+        if ss_is_owned_str_ty(types, f.reg_types[ru]) && !o.regs[ru].borrowed { return false }
+    }
+    true
+}
+
+priv fn ss_inst_quiet(own: Option<compiler.FnOwnership>, bi: u64, ii: u64, r0: u32, r1: u32, r2: u32, r3: u32) -> bool {
+    let Option.Some(o) = own else { return true }
+    let io = o.blocks[bi].insts[ii]
+    if io.changes.len() != 0 || io.unused_def is Option.Some { return false }
+    for u in io.dead_uses {
+        if u != r0 && u != r1 && u != r2 && u != r3 { return false }
+    }
+    true
+}
+
+priv fn ss_single_dead_free(defs: Vec<u32>, uses: Vec<u32>, doe: Vec<u32>, r: u32) -> bool {
+    let ru = r.to_u64()
+    ru < defs.len() && defs[ru] == 1 && uses[ru] == 1 && doe[ru] == 0
+}
+
+/// Match a pure `StrEq` (with optional `BoolNot` inversion) terminating block `bi` in a `Branch`.
+/// When `is_head` is true, earlier unrelated instructions in `bi` remain untouched before `keep_end`.
+/// Otherwise every instruction in `bi` must belong to the matched comparison.
+priv fn ss_match_step(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    bi: u64,
+    is_head: bool,
+    defs: Vec<u32>,
+    uses: Vec<u32>,
+    doe: Vec<u32>,
+) -> Option<StrStep> {
+    if !is_head && block_has_dead_on_entry(f, bi) { return Option.None }
+    let blk = f.blocks[bi]
+    let compiler.BirTerminator.Branch { cond, then_bb: raw_then, else_bb: raw_else, .. } = blk.term else { return Option.None }
+    let ni = blk.insts.len()
+    if ni == 0 { return Option.None }
+    if f.counted is Option.Some(o) && o.blocks[bi].insts.len() != ni { return Option.None }
+    let cursor = ni - 1
+    let then_bb = raw_then
+    let else_bb = raw_else
+    let eq_reg = cond
+    let not_reg = std.u32.MAX
+    if blk.insts[cursor].op is compiler.BirOp.Unary { dst, op: compiler.BirUnaryOp.BoolNot, src, .. } && dst == cond {
+        if blk.insts[cursor].ownership is Option.Some { return Option.None }
+        if !ss_single_dead_free(defs, uses, doe, dst) { return Option.None }
+        if !ss_inst_quiet(f.counted, bi, cursor, src, dst, std.u32.MAX, std.u32.MAX) { return Option.None }
+        if cursor == 0 { return Option.None }
+        not_reg = dst
+        eq_reg = src
+        then_bb = raw_else
+        else_bb = raw_then
+        cursor -= 1
+    }
+    let eq_inst = blk.insts[cursor]
+    let compiler.BirOp.StrEq { dst: eq_dst, lhs, rhs } = eq_inst.op else { return Option.None }
+    if eq_dst != eq_reg || eq_inst.ownership is Option.Some { return Option.None }
+    if !ss_single_dead_free(defs, uses, doe, eq_reg) { return Option.None }
+    if !ss_inst_quiet(f.counted, bi, cursor, lhs, rhs, eq_reg, not_reg) { return Option.None }
+    if f.counted is Option.Some(o) && o.regs[eq_reg.to_u64()].needs_zero { return Option.None }
+
+    let lit_idx: Option<u64> = Option.None
+    let load_idx: Option<u64> = Option.None
+    let lit_reg = std.u32.MAX
+    let scrut_reg = std.u32.MAX
+    let scan = cursor
+    let steps: u64 = 0
+    while scan > 0 && steps < 2 {
+        let pi = scan - 1
+        let pinst = blk.insts[pi]
+        let matched = false
+        match pinst.op {
+            compiler.BirOp.StrConst { dst, .. } if lit_idx is Option.None && (dst == lhs || dst == rhs) && dst != scrut_reg => {
+                if pinst.ownership is Option.Some || !ss_single_dead_free(defs, uses, doe, dst) { return Option.None }
+                if !ss_reg_no_drop(types, f, f.counted, dst) { return Option.None }
+                if !ss_inst_quiet(f.counted, bi, pi, dst, std.u32.MAX, std.u32.MAX, std.u32.MAX) { return Option.None }
+                lit_idx = Option.Some(pi)
+                lit_reg = dst
+                scrut_reg = if dst == lhs { rhs } else { lhs }
+                matched = true
+            }
+            compiler.BirOp.LoadPlace { dst, place } if load_idx is Option.None && (dst == lhs || dst == rhs) && dst != lit_reg => {
+                if !ss_place_pure(place) || !ss_reg_no_drop(types, f, f.counted, dst) { return Option.None }
+                if !bir_types_is_text(types, f.reg_types[dst.to_u64()]) { return Option.None }
+                let own_ok = match pinst.ownership {
+                    Option.None => !ss_is_owned_str_ty(types, f.reg_types[dst.to_u64()])
+                    Option.Some(own) => match own {
+                        compiler.OwnershipOp.Read { dst: rd, .. } => rd == dst
+                        compiler.OwnershipOp.Copy { dst: rd, .. } => rd == dst && !ss_is_owned_str_ty(types, f.reg_types[dst.to_u64()])
+                        compiler.OwnershipOp.Take | compiler.OwnershipOp.CopyReg | compiler.OwnershipOp.Lend
+                        | compiler.OwnershipOp.LendValue | compiler.OwnershipOp.End | compiler.OwnershipOp.Fill
+                        | compiler.OwnershipOp.Replace | compiler.OwnershipOp.Drop | compiler.OwnershipOp.DropValue
+                        | compiler.OwnershipOp.ScopeEnd | compiler.OwnershipOp.BeginEdit | compiler.OwnershipOp.CommitEdit => false
+                    }
+                }
+                if !own_ok || !ss_inst_quiet(f.counted, bi, pi, dst, std.u32.MAX, std.u32.MAX, std.u32.MAX) { return Option.None }
+                if !is_head && !ss_single_dead_free(defs, uses, doe, dst) { return Option.None }
+                if is_head && (dst.to_u64() >= defs.len() || defs[dst.to_u64()] != 1) { return Option.None }
+                load_idx = Option.Some(pi)
+                scrut_reg = dst
+                matched = true
+            }
+            _ => ()
+        }
+        if !matched { break () }
+        scan = pi
+        steps += 1
+    }
+    let Option.Some(li) = lit_idx else { return Option.None }
+    if !is_head && scan != 0 { return Option.None }
+    if scrut_reg == lit_reg || !ss_reg_no_drop(types, f, f.counted, scrut_reg) { return Option.None }
+    if !bir_types_is_text(types, f.reg_types[scrut_reg.to_u64()]) { return Option.None }
+    let lit_inst = blk.insts[li].clone()
+    let compiler.BirOp.StrConst { value: lit_val, .. } = lit_inst.op else { return Option.None }
+    let lit = lit_val.clone()
+    let load_inst: Option<compiler.BirInst> = Option.None
+    let load_place: Option<compiler.BirPlace> = Option.None
+    let has_load = false
+    if load_idx is Option.Some(ldi) {
+        let inst = blk.insts[ldi].clone()
+        if inst.op is compiler.BirOp.LoadPlace { place, .. } {
+            load_place = Option.Some(place.clone())
+            load_inst = Option.Some(inst)
+            has_load = true
+        }
+    }
+    Option.Some(StrStep {
+        block: bi.to_u32(),
+        keep_end: scan,
+        scrut_reg,
+        has_load,
+        load_inst,
+        load_place,
+        lit_reg,
+        lit_inst,
+        lit,
+        eq_reg,
+        eq_origin: eq_inst.origin,
+        then_bb,
+        else_bb,
+    })
+}
+
+priv fn ss_same_scrutinee(head_reg: u32, head_place: Option<compiler.BirPlace>, step: StrStep) -> bool {
+    if !step.has_load && step.scrut_reg == head_reg { return true }
+    if head_place is Option.Some(hp) && step.load_place is Option.Some(sp) { return ss_place_eq(hp, sp) }
+    false
+}
+
+/// Single-switch packing strategy for an entire equal-length bucket (`2..=8` bytes).
+@derive(Copy)
+priv enum PackedWord {
+    Bytes(u32)
+    U32(u32)
+    OverlapU32(u32)
+    U64
+}
+
+/// Choose the single-word `Switch` encoding for a bucket of byte length `len` when `tys` carries
+/// the needed scalar type. Lengths 2 and 3 pack `StrByte` loads into `u64` (LLVM folds the low
+/// pair into a 16-bit load); lengths 5..=7 pack two overlapping `u32` `LoadLe` reads (`0` and
+/// `len - 4`) into `u64`, covering every byte without adding a BIR op.
+priv fn StrSwitchTypes.packed_kind(tys: StrSwitchTypes, len: u64) -> Option<PackedWord> {
+    match len {
+        2 | 3 => match tys.u8_ty {
+            .Some(u8_ty) => .Some(.Bytes(u8_ty))
+            .None => .None
+        }
+        4 => match tys.u32_ty {
+            .Some(u32_ty) => .Some(.U32(u32_ty))
+            .None => .None
+        }
+        5 | 6 | 7 => match tys.u32_ty {
+            .Some(u32_ty) => .Some(.OverlapU32(u32_ty))
+            .None => .None
+        }
+        8 => .Some(.U64)
+        _ => .None
+    }
+}
+
+/// Only rewrite when dispatch strictly improves over the linear chain: `u8` enables byte tries and
+/// 2/3-byte packed switches, otherwise at least two distinct lengths or a single 4..=8-byte packed
+/// word switch must apply.
+priv fn ss_worthwhile(arms: Vec<StrArm>, tys: StrSwitchTypes) -> bool {
+    if arms.len() < SS_MIN_ARMS { return false }
+    if tys.u8_ty is Option.Some { return true }
+    let first_len = arms[0].lit.len
+    for i in 1..arms.len() {
+        if arms[i].lit.len != first_len { return true }
+    }
+    tys.packed_kind(first_len) is .Some
+}
+
+priv fn ss_compute_entry_after(f: compiler.BirFunction, head_bb: u64, keep_end: u64) -> Vec<compiler.SlotState> {
+    let Option.Some(own) = f.counted else { return [] }
+    let states = own.blocks[head_bb].entry.clone()
+    for ii in 0..keep_end {
+        for c in own.blocks[head_bb].insts[ii].changes {
+            let su = c.slot.to_u64()
+            if su < states.len() { states[su] = c.state }
+        }
+    }
+    states
+}
+
+/// Dropping a duplicate arm's `then_bb` edge can change a downstream join's inferred `SlotState`
+/// (e.g. `Maybe` -> `Uninit`), causing `SlotMismatch` against its recorded `BlockOwnership.entry`.
+/// Only prune a duplicate arm when `then_bb` is a single-predecessor non-entry `Return`/`Trap`/`Interrupt`
+/// (zero outgoing edges to any surviving block), or when ownership tables are absent.
+priv fn ss_can_drop_dup(f: compiler.BirFunction, preds: Vec<u32>, then_bb: u32) -> bool {
+    if f.counted is Option.None { return true }
+    let ti = then_bb.to_u64()
+    if ti == 0 || ti >= f.blocks.len() || preds[ti] != 1 { return false }
+    f.blocks[ti].term is compiler.BirTerminator.Return | compiler.BirTerminator.Trap | compiler.BirTerminator.Interrupt
+}
+
+priv fn ss_cand_ok(
+    f: compiler.BirFunction,
+    cand: u32,
+    preds: Vec<u32>,
+    global_consumed: Vec<bool>,
+    visit: Vec<u32>,
+    stamp: u32,
+    skipped: Vec<u32>,
+    entry_states: Vec<compiler.SlotState>,
+    need_no_doe: bool,
+) -> bool {
+    let ci = cand.to_u64()
+    if ci == 0 || ci >= f.blocks.len() || preds[ci] != 1 || global_consumed[ci] || visit[ci] == stamp || skipped.contains(cand) { return false }
+    if f.blocks[ci].loop_origin is Option.Some || (need_no_doe && block_has_dead_on_entry(f, ci)) { return false }
+    if f.counted is Option.Some(o) && !ss_slot_states_eq(o.blocks[ci].entry, entry_states) { return false }
+    true
+}
+
+priv fn ss_collect_chain(
+    ctx: SsCtx,
+    head_bb: u64,
+    global_consumed: Vec<bool>,
+    mut skip_head: Vec<bool>,
+    mut visit: Vec<u32>,
+    stamp: u32,
+) -> Option<StrChain> {
+    if global_consumed[head_bb] || skip_head[head_bb] { return Option.None }
+    let Option.Some(first) = ss_match_step(ctx.types, ctx.f, head_bb, true, ctx.defs, ctx.uses, ctx.doe) else { return Option.None }
+    let entry_states = ss_compute_entry_after(ctx.f, head_bb, first.keep_end)
+    visit[head_bb] = stamp
+    let consumed: Vec<u32> = [first.block]
+    let seen_lits: Set<str> = Set.new()
+    seen_lits.insert(first.lit.clone())
+    let arms: Vec<StrArm> = [StrArm {
+        lit_reg: first.lit_reg,
+        lit_inst: first.lit_inst,
+        lit: first.lit,
+        eq_reg: first.eq_reg,
+        eq_origin: first.eq_origin,
+        then_bb: first.then_bb,
+    }]
+    let final_else = first.else_bb
+    let cur_else = first.else_bb
+    let stopped_on_dup = false
+
+    loop {
+        let skipped: Vec<u32> = []
+        let cand = cur_else
+        let hops: u64 = 0
+        let ok_edge = true
+        while hops < SS_MAX_TRAMPOLINES {
+            if !ss_cand_ok(ctx.f, cand, ctx.preds, global_consumed, visit, stamp, skipped, entry_states, true) {
+                ok_edge = false
+                break ()
+            }
+            let ci = cand.to_u64()
+            if ctx.f.blocks[ci].insts.len() == 0 {
+                if ctx.f.blocks[ci].term is compiler.BirTerminator.Jump { target } {
+                    skipped.push(cand)
+                    cand = target
+                    hops += 1
+                    continue
+                }
+            }
+            break ()
+        }
+        if !ok_edge || !ss_cand_ok(ctx.f, cand, ctx.preds, global_consumed, visit, stamp, skipped, entry_states, false) { break () }
+        let Option.Some(step) = ss_match_step(ctx.types, ctx.f, cand.to_u64(), false, ctx.defs, ctx.uses, ctx.doe) else { break () }
+        if !ss_same_scrutinee(first.scrut_reg, first.load_place, step) { break () }
+        let is_dup = seen_lits.contains_str(step.lit)
+        if is_dup && !ss_can_drop_dup(ctx.f, ctx.preds, step.then_bb) {
+            stopped_on_dup = true
+            break ()
+        }
+        for sk in skipped {
+            visit[sk.to_u64()] = stamp
+            consumed.push(sk)
+        }
+        visit[step.block.to_u64()] = stamp
+        consumed.push(step.block)
+        // First matching arm wins: skip duplicate literals while advancing `final_else` past them.
+        if !is_dup {
+            seen_lits.insert(step.lit.clone())
+            arms.push(StrArm {
+                lit_reg: step.lit_reg,
+                lit_inst: step.lit_inst,
+                lit: step.lit,
+                eq_reg: step.eq_reg,
+                eq_origin: step.eq_origin,
+                then_bb: step.then_bb,
+            })
+        }
+        final_else = step.else_bb
+        cur_else = step.else_bb
+    }
+
+    if !ss_worthwhile(arms, ctx.tys) {
+        // When the chain did not stop early on a duplicate, every non-head suffix yields a
+        // strictly smaller subset of arms and lengths, so rescanning it cannot qualify either.
+        if !stopped_on_dup {
+            for b in consumed { skip_head[b.to_u64()] = true }
+        }
+        return Option.None
+    }
+    Option.Some(StrChain {
+        head_bb: first.block,
+        keep_end: first.keep_end,
+        scrut_reg: first.scrut_reg,
+        head_load: first.load_inst,
+        arms,
+        consumed,
+        final_else,
+        entry_states,
+    })
+}
+
+priv fn ss_new_reg(mut e: SwitchEmit, ty: u32) -> u32 {
+    let r = e.f.reg_types.len().to_u32()
+    e.f.reg_types.push(ty)
+    ss_sync_own(mut e.f.counted, .PushReg)
+    r
+}
+
+/// Reserve a block id in pre-order before recursing on children so emitted switch trees stay
+/// strictly forward-ordered (`parent < child`) after compaction.
+priv fn ss_alloc_block(mut e: SwitchEmit) -> u32 {
+    let id = e.f.blocks.len().to_u32()
+    e.f.blocks.push(compiler.BirBlock {
+        id,
+        label: "ssw",
+        insts: [],
+        term: compiler.BirTerminator.Jump { target: e.final_else },
+        loop_origin: Option.None,
+    })
+    if e.f.counted is Option.Some {
+        let entry = e.entry_states.clone()
+        ss_sync_own(mut e.f.counted, .PushBlock { entry })
+    }
+    id
+}
+
+priv fn ss_push_inst(mut e: SwitchEmit, bb: u32, move inst: compiler.BirInst) {
+    let bi = bb.to_u64()
+    e.f.blocks[bi].insts.push(move inst)
+    ss_sync_own(mut e.f.counted, .PushInst { bi })
+}
+
+priv fn ss_truncate_insts(mut e: SwitchEmit, bb: u32, keep: u64) {
+    let bi = bb.to_u64()
+    e.f.blocks[bi].insts.truncate(keep)
+    ss_sync_own(mut e.f.counted, .TruncateInsts { bi, keep })
+}
+
+priv fn ss_const_u64(mut e: SwitchEmit, bb: u32, bits: u64, origin: Option<u32>) -> u32 {
+    let r = ss_new_reg(mut e, e.tys.u64_ty)
+    ss_push_inst(mut e, bb, write_inst(compiler.BirOp.Const { dst: r, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits } }, Option.None, origin))
+    r
+}
+
+priv fn ss_le_word(s: str, off: u64, width: u64) -> u64 {
+    let w: u64 = 0
+    for i in 0..width { w = w | (s.byte(off + i).to_u64() << (i * 8)) }
+    w
+}
+
+priv fn SwitchEmit.load_le(mut e: SwitchEmit, bb: u32, off: u64, word_ty: u32, sc: compiler.BirScalar, origin: Option<u32>) -> u32 {
+    let idx_r = ss_const_u64(mut e, bb, off, origin)
+    let w_r = ss_new_reg(mut e, word_ty)
+    let is_u64 = sc is .U64
+    ss_push_inst(mut e, bb, write_inst(.LoadLe { dst: w_r, is_u64, src: e.scrut_reg, index: idx_r, bounds: .Checked }, .None, origin))
+    w_r
+}
+
+priv fn SwitchEmit.load_byte(mut e: SwitchEmit, bb: u32, off: u64, u8_ty: u32, origin: Option<u32>) -> u32 {
+    let idx_r = ss_const_u64(mut e, bb, off, origin)
+    let b_r = ss_new_reg(mut e, u8_ty)
+    ss_push_inst(mut e, bb, write_inst(.StrByte { dst: b_r, src: e.scrut_reg, index: idx_r, bounds: .Checked }, .None, origin))
+    b_r
+}
+
+priv fn SwitchEmit.zext_u64(mut e: SwitchEmit, bb: u32, src: u32, src_ty: u32, origin: Option<u32>) -> u32 {
+    let dst = ss_new_reg(mut e, e.tys.u64_ty)
+    ss_push_inst(mut e, bb, write_inst(.Cast { dst, src_ty, dst_ty: e.tys.u64_ty, kind: .IntExtendUnsigned, src }, .None, origin))
+    dst
+}
+
+priv fn SwitchEmit.or_shifted_u64(mut e: SwitchEmit, bb: u32, acc: u32, part: u32, shift: u64, origin: Option<u32>) -> u32 {
+    let sh_r = ss_const_u64(mut e, bb, shift, origin)
+    let hi_r = ss_new_reg(mut e, e.tys.u64_ty)
+    ss_push_inst(mut e, bb, write_inst(.Binary { dst: hi_r, operand_ty: e.tys.u64_ty, op: .ShlWrap, lhs: part, rhs: sh_r }, .None, origin))
+    let out_r = ss_new_reg(mut e, e.tys.u64_ty)
+    ss_push_inst(mut e, bb, write_inst(.Binary { dst: out_r, operand_ty: e.tys.u64_ty, op: .BitOr, lhs: acc, rhs: hi_r }, .None, origin))
+    out_r
+}
+
+priv fn ss_fill_word_check(mut e: SwitchEmit, bb: u32, off: u64, word_ty: u32, sc: compiler.BirScalar, want: u64, ok_bb: u32, origin: Option<u32>) {
+    let w_r = e.load_le(bb, off, word_ty, sc, origin)
+    e.f.blocks[bb.to_u64()].term = .Switch { discr: w_r, discr_ty: sc, cases: [compiler.BirSwitchCase { case: want, block: ok_bb }], default_bb: e.final_else }
+}
+
+priv fn ss_fill_byte_check(mut e: SwitchEmit, bb: u32, u8_ty: u32, off: u64, want: u8, ok_bb: u32, origin: Option<u32>) {
+    let b_r = e.load_byte(bb, off, u8_ty, origin)
+    e.f.blocks[bb.to_u64()].term = .Switch { discr: b_r, discr_ty: .U8, cases: [compiler.BirSwitchCase { case: want.to_u64(), block: ok_bb }], default_bb: e.final_else }
+}
+
+/// Emit a sequential `StrEq` tail reusing each arm's original `StrConst` and `StrEq` registers so
+/// no fresh `Str` registers are synthesized past `plan_frames_for`'s scalar/bool suffix rule.
+priv fn ss_emit_streq_chain(mut e: SwitchEmit, idxs: Vec<u64>) -> u32 {
+    let bbs: Vec<u32> = [ss_alloc_block(mut e) for _ in 0..idxs.len()]
+    for i in 0..idxs.len() {
+        let ai = idxs[i]
+        let bb = bbs[i]
+        let lit_inst = e.arms[ai].lit_inst.clone()
+        let lit_reg = e.arms[ai].lit_reg
+        let eq_reg = e.arms[ai].eq_reg
+        let origin = e.arms[ai].eq_origin
+        let then_bb = e.arms[ai].then_bb
+        let next_bb = if i + 1 < bbs.len() { bbs[i + 1] } else { e.final_else }
+        ss_push_inst(mut e, bb, move lit_inst)
+        ss_push_inst(mut e, bb, write_inst(compiler.BirOp.StrEq { dst: eq_reg, lhs: e.scrut_reg, rhs: lit_reg }, Option.None, origin))
+        e.f.blocks[bb.to_u64()].term = compiler.BirTerminator.Branch { cond: eq_reg, then_bb, else_bb: next_bb, weights: Option.None }
+    }
+    bbs[0]
+}
+
+priv fn ss_emit_leaf(mut e: SwitchEmit, ai: u64, len: u64, checked: Vec<u64>) -> u32 {
+    let lit = e.arms[ai].lit.clone()
+    let then_bb = e.arms[ai].then_bb
+    let origin = e.arms[ai].eq_origin
+    let unchecked = len - checked.len()
+    if unchecked == 0 { return then_bb }
+    let lo: u64 = len
+    let hi: u64 = 0
+    if len <= 64 {
+        for k in 0..len {
+            if !checked.contains(k) {
+                if k < lo { lo = k }
+                hi = k
+            }
+        }
+    } else {
+        lo = 0
+        hi = len - 1
+    }
+    let span = hi - lo + 1
+    if unchecked == 1 && len <= 64 && e.tys.u8_ty is Option.Some(u8_id) {
+        let bb = ss_alloc_block(mut e)
+        ss_fill_byte_check(mut e, bb, u8_id, lo, lit.byte(lo), then_bb, origin)
+        return bb
+    }
+    if span <= 4 && len >= 4 && e.tys.u32_ty is Option.Some(u32_id) {
+        let start = if lo + 4 <= len { lo } else { len - 4 }
+        let bb = ss_alloc_block(mut e)
+        ss_fill_word_check(mut e, bb, start, u32_id, .U32, ss_le_word(lit, start, 4), then_bb, origin)
+        return bb
+    }
+    if span <= 8 && len >= 8 {
+        let start = if lo + 8 <= len { lo } else { len - 8 }
+        let bb = ss_alloc_block(mut e)
+        ss_fill_word_check(mut e, bb, start, e.tys.u64_ty, .U64, ss_le_word(lit, start, 8), then_bb, origin)
+        return bb
+    }
+    if unchecked <= 3 && len <= 64 && e.tys.u8_ty is Option.Some(u8_id) {
+        let offs: Vec<u64> = []
+        for k in lo..hi + 1 { if !checked.contains(k) { offs.push(k) } }
+        let bbs: Vec<u32> = [ss_alloc_block(mut e) for _ in 0..offs.len()]
+        for i in 0..offs.len() {
+            let ok_bb = if i + 1 < bbs.len() { bbs[i + 1] } else { then_bb }
+            ss_fill_byte_check(mut e, bbs[i], u8_id, offs[i], lit.byte(offs[i]), ok_bb, origin)
+        }
+        return bbs[0]
+    }
+    ss_emit_streq_chain(mut e, [ai])
+}
+
+/// Choose the byte offset that minimizes the largest child bucket (breaking ties by most distinct
+/// byte values, then smallest offset). Caps the scan after the first differentiating offset so
+/// long shared-prefix tables stay fast.
+priv fn ss_pick_disc_byte(arms: Vec<StrArm>, idxs: Vec<u64>, len: u64, checked: Vec<u64>) -> Option<u64> {
+    let n = idxs.len()
+    let best_k: Option<u64> = Option.None
+    let best_max = n
+    let best_dist: u64 = 0
+    let counts = Vec.filled<u64>(256, 0)
+    let touched: Vec<u64> = []
+    let extra_scanned: u64 = 0
+    for k in 0..len {
+        if checked.contains(k) { continue }
+        let first_b = arms[idxs[0]].lit.byte(k)
+        let differs = for i in 1..n {
+            if arms[idxs[i]].lit.byte(k) != first_b { break true }
+        } else { false }
+        if !differs {
+            if best_k is Option.Some {
+                extra_scanned += 1
+                if extra_scanned >= SS_MAX_DISC_SCAN { break () }
+            }
+            continue
+        }
+        touched.clear()
+        let max_c: u64 = 0
+        for ai in idxs {
+            let b = arms[ai].lit.byte(k).to_u64()
+            if counts[b] == 0 { touched.push(b) }
+            let c = counts[b] + 1
+            counts[b] = c
+            if c > max_c { max_c = c }
+        }
+        let dist = touched.len()
+        for b in touched { counts[b] = 0 }
+        let better = match best_k {
+            Option.None => true
+            Option.Some => max_c < best_max || (max_c == best_max && dist > best_dist)
+        }
+        if better {
+            best_k = Option.Some(k)
+            best_max = max_c
+            best_dist = dist
+            if max_c == 1 { break () }
+        } else {
+            extra_scanned += 1
+            if extra_scanned >= SS_MAX_DISC_SCAN { break () }
+        }
+    }
+    best_k
+}
+
+priv fn ss_sort_cases(mut cases: Vec<compiler.BirSwitchCase>) {
+    let n = cases.len()
+    for i in 1..n {
+        let cur = cases[i]
+        let j = i
+        while j > 0 && cases[j - 1].case > cur.case {
+            cases[j] = cases[j - 1]
+            j -= 1
+        }
+        cases[j] = cur
+    }
+}
+
+priv fn PackedWord.key(kind: PackedWord, lit: str, len: u64) -> u64 {
+    match kind {
+        .Bytes => ss_le_word(lit, 0, len)
+        .U32 => ss_le_word(lit, 0, 4)
+        .OverlapU32 => ss_le_word(lit, 0, 4) | (ss_le_word(lit, len - 4, 4) << 32)
+        .U64 => ss_le_word(lit, 0, 8)
+    }
+}
+
+priv fn SwitchEmit.emit_packed_switch(mut e: SwitchEmit, idxs: Vec<u64>, len: u64, kind: PackedWord) -> u32 {
+    let bb = ss_alloc_block(mut e)
+    let origin = e.arms[idxs[0]].eq_origin
+    let (discr, discr_ty) = match kind {
+        .Bytes(u8_ty) => {
+            let b0 = e.load_byte(bb, 0, u8_ty, origin)
+            let acc = e.zext_u64(bb, b0, u8_ty, origin)
+            for off in 1..len {
+                let bk = e.load_byte(bb, off, u8_ty, origin)
+                let zk = e.zext_u64(bb, bk, u8_ty, origin)
+                acc = e.or_shifted_u64(bb, acc, zk, off * 8, origin)
+            }
+            (acc, compiler.BirScalar.U64)
+        }
+        .U32(u32_ty) => (e.load_le(bb, 0, u32_ty, .U32, origin), compiler.BirScalar.U32)
+        .OverlapU32(u32_ty) => {
+            let lo = e.load_le(bb, 0, u32_ty, .U32, origin)
+            let hi = e.load_le(bb, len - 4, u32_ty, .U32, origin)
+            let lo64 = e.zext_u64(bb, lo, u32_ty, origin)
+            let hi64 = e.zext_u64(bb, hi, u32_ty, origin)
+            (e.or_shifted_u64(bb, lo64, hi64, 32, origin), compiler.BirScalar.U64)
+        }
+        .U64 => (e.load_le(bb, 0, e.tys.u64_ty, .U64, origin), compiler.BirScalar.U64)
+    }
+    let cases = [compiler.BirSwitchCase { case: kind.key(e.arms[ai].lit, len), block: e.arms[ai].then_bb } for ai in idxs]
+    ss_sort_cases(mut cases)
+    e.f.blocks[bb.to_u64()].term = .Switch { discr, discr_ty, cases, default_bb: e.final_else }
+    bb
+}
+
+priv fn ss_emit_bucket(mut e: SwitchEmit, idxs: Vec<u64>, len: u64, checked: Vec<u64>, depth: u64) -> u32 {
+    if e.tys.packed_kind(len) is .Some(kind) { return e.emit_packed_switch(idxs, len, kind) }
+    if idxs.len() == 1 { return ss_emit_leaf(mut e, idxs[0], len, checked) }
+    let Option.Some(u8_id) = e.tys.u8_ty else { return ss_emit_streq_chain(mut e, idxs) }
+    if depth >= SS_MAX_DEPTH || len > SS_MAX_STR_LEN { return ss_emit_streq_chain(mut e, idxs) }
+    let Option.Some(k) = ss_pick_disc_byte(e.arms, idxs, len, checked) else { return ss_emit_streq_chain(mut e, idxs) }
+
+    let bb = ss_alloc_block(mut e)
+    let origin = e.arms[idxs[0]].eq_origin
+    let b_r = e.load_byte(bb, k, u8_id, origin)
+
+    let groups: Vec<Vec<u64>> = []
+    let keys: Vec<u8> = []
+    let slot_of = Vec.filled<u64>(256, std.u64.MAX)
+    for ai in idxs {
+        let bv = e.arms[ai].lit.byte(k)
+        let bi = bv.to_u64()
+        let gi = slot_of[bi]
+        if gi == std.u64.MAX {
+            slot_of[bi] = groups.len()
+            keys.push(bv)
+            groups.push([ai])
+        } else {
+            groups[gi].push(ai)
+        }
+    }
+    let next_checked = checked.clone()
+    next_checked.push(k)
+    let cases = Vec.with_capacity<compiler.BirSwitchCase>(keys.len())
+    for gi in 0..keys.len() {
+        let child_bb = ss_emit_bucket(mut e, groups[gi].clone(), len, next_checked, depth + 1)
+        cases.push(compiler.BirSwitchCase { case: keys[gi].to_u64(), block: child_bb })
+    }
+    ss_sort_cases(mut cases)
+    e.f.blocks[bb.to_u64()].term = compiler.BirTerminator.Switch { discr: b_r, discr_ty: compiler.BirScalar.U8, cases, default_bb: e.final_else }
+    bb
+}
+
+priv fn ss_apply_chain(move f: compiler.BirFunction, tys: StrSwitchTypes, move chain: StrChain) -> (compiler.BirFunction, BlockSpan) {
+    let StrChain { head_bb, keep_end, scrut_reg, head_load, arms, final_else, entry_states, .. } = move chain
+    let e = SwitchEmit { f, tys, scrut_reg, final_else, entry_states, arms }
+    let start = e.f.blocks.len()
+    let hi = head_bb.to_u64()
+    let head_origin = e.arms[0].eq_origin
+    ss_truncate_insts(mut e, head_bb, keep_end)
+    // Using `ls_no_rc()` for the re-pushed load and synthesized switch ops omits `dead_uses`
+    // entries on `scrut_reg` and `lit_reg`. This is sound because `ss_reg_no_drop` only admits
+    // borrowed or `view str` registers (no drops/zeroing), `ss_inst_quiet` ensures no other
+    // register dies on the load, and `verify_bir_own_lenders` computes loan expiry from liveness.
+    if move head_load is Option.Some(load_inst) {
+        ss_push_inst(mut e, head_bb, move load_inst)
+    }
+    let len_r = ss_new_reg(mut e, tys.u64_ty)
+    ss_push_inst(mut e, head_bb, write_inst(compiler.BirOp.StrLen { dst: len_r, src: scrut_reg }, Option.None, head_origin))
+
+    let len_keys: Vec<u64> = []
+    let len_groups: Vec<Vec<u64>> = []
+    let len_map: Map<u64, u64> = Map.new()
+    for ai in 0..e.arms.len() {
+        let l = e.arms[ai].lit.len
+        match len_map.get_cloned(l) {
+            Option.Some(gi) => len_groups[gi].push(ai)
+            Option.None => {
+                len_map.insert(l, len_groups.len())
+                len_keys.push(l)
+                len_groups.push([ai])
+            }
+        }
+    }
+    let len_cases = Vec.with_capacity<compiler.BirSwitchCase>(len_keys.len())
+    let empty_checked: Vec<u64> = []
+    for gi in 0..len_keys.len() {
+        let child_bb = ss_emit_bucket(mut e, len_groups[gi].clone(), len_keys[gi], empty_checked, 0)
+        len_cases.push(compiler.BirSwitchCase { case: len_keys[gi], block: child_bb })
+    }
+    ss_sort_cases(mut len_cases)
+    e.f.blocks[hi].term = compiler.BirTerminator.Switch { discr: len_r, discr_ty: compiler.BirScalar.U64, cases: len_cases, default_bb: final_else }
+
+    let end = e.f.blocks.len()
+    let SwitchEmit { f: out, .. } = move e
+    (out, BlockSpan { start, end })
+}
+
+/// Lower chains of `>= 4` side-effect-free `BirOp.StrEq` literal comparisons on one `str` (or
+/// `view str`) into a `Switch` on `StrLen`, then a single packed-word `Switch` for `2..=8`-byte
+/// buckets when the needed scalar type is interned (`u8` for `2..=3`, `u32` for `4..=7`, `u64` for
+/// `8`). Other buckets use recursive `Switch`es on discriminating `StrByte` offsets, or fall back
+/// to a sequential `StrEq` chain when `u8` is missing, depth or length limits apply, or no byte
+/// differs. All `StrByte` and `LoadLe` reads are emitted `Bounds.Checked` so `blood.prove` upgrades
+/// them to `Bounds.Proved`, ending in exact `LoadLe` word compares, `StrByte` checks, or the
+/// original arm's `StrConst` + `StrEq`.
+/// Keeps new registers strictly scalar (`u64`/`u32`/`u8`), preserves `FnOwnership`, and splices
+/// new blocks directly after each chain head in pre-order so forward-only bodies stay acyclic in
+/// block-index order. Like `fold_identity_tag_switches`, final reachability compaction drops any
+/// blocks unreachable from entry (not only blocks consumed by rewritten chains).
+priv fn lower_str_eq_switches(types: Vec<compiler.BirTypeNode>, move f: compiler.BirFunction) -> compiler.BirFunction {
+    let nb = f.blocks.len()
+    if f.budget is Option.Some || nb < SS_MIN_ARMS { return f }
+    if !ss_own_shape_ok(f) { return f }
+    let streq_count: u64 = 0
+    for bi in 0..nb {
+        for inst in f.blocks[bi].insts {
+            if inst.op is compiler.BirOp.StrEq { streq_count += 1; if streq_count >= SS_MIN_ARMS { break () } }
+        }
+        if streq_count >= SS_MIN_ARMS { break () }
+    }
+    if streq_count < SS_MIN_ARMS { return f }
+    let Option.Some(tys) = ss_find_types(types) else { return f }
+
+    let nr = f.reg_types.len()
+    let defs = Vec.filled<u32>(nr, 0)
+    let uses = Vec.filled<u32>(nr, 0)
+    let doe = Vec.filled<u32>(nr, 0)
+    let preds = Vec.filled<u32>(nb, 0)
+    let rbuf: Vec<u32> = []
+    for bi in 0..nb {
+        let blk = f.blocks[bi]
+        if f.counted is Option.Some(o) {
+            for r in o.blocks[bi].dead_on_entry {
+                let ru = r.to_u64()
+                if ru < nr { doe[ru] += 1 }
+            }
+        }
+        for inst in blk.insts {
+            let (d0, d1) = compiler.op_defs(inst.op)
+            if d0 is Option.Some(r) && r.to_u64() < nr { defs[r.to_u64()] += 1 }
+            if d1 is Option.Some(r) && r.to_u64() < nr { defs[r.to_u64()] += 1 }
+            rbuf.clear()
+            compiler.op_push_reads(inst.op, mut rbuf)
+            for r in rbuf { if r.to_u64() < nr { uses[r.to_u64()] += 1 } }
+        }
+        match blk.term {
+            compiler.BirTerminator.Branch { cond, .. } => if cond.to_u64() < nr { uses[cond.to_u64()] += 1 }
+            compiler.BirTerminator.Switch { discr, .. } => if discr.to_u64() < nr { uses[discr.to_u64()] += 1 }
+            compiler.BirTerminator.Return { value, .. } => if value.to_u64() < nr { uses[value.to_u64()] += 1 }
+            compiler.BirTerminator.Jump | compiler.BirTerminator.Trap | compiler.BirTerminator.Interrupt => ()
+        }
+        for to in compiler.successors(blk.term) {
+            let v = to.to_u64()
+            if v < nb { preds[v] += 1 }
+        }
+    }
+
+    let consumed = Vec.filled<bool>(nb, false)
+    let skip_head = Vec.filled<bool>(nb, false)
+    let visit = Vec.filled<u32>(nb, 0)
+    let stamp: u32 = 0
+    let ctx = SsCtx { types, f, tys, preds, defs, uses, doe }
+    let chains: Vec<StrChain> = []
+    for bi in 0..nb {
+        stamp += 1
+        let Option.Some(ch) = ss_collect_chain(ctx, bi, consumed, mut skip_head, mut visit, stamp) else { continue }
+        for b in ch.consumed { consumed[b.to_u64()] = true }
+        chains.push(move ch)
+    }
+    if chains.len() == 0 { return f }
+
+    let inserted = Vec.filled<BlockSpan>(nb, BlockSpan { start: 0, end: 0 })
+    let out = f
+    for ch in move chains {
+        let hi = ch.head_bb.to_u64()
+        let (next_f, span) = ss_apply_chain(move out, tys, move ch)
+        out = next_f
+        inserted[hi] = span
+    }
+
+    let total = out.blocks.len()
+    let reach = ls_reach(out, 0u32, Option.None)
+    let to_new = Vec.filled<u32>(total, std.u32.MAX)
+    let order = Vec.with_capacity<u32>(total)
+    for bi in 0..nb {
+        if !reach[bi] { continue }
+        to_new[bi] = order.len().to_u32()
+        order.push(bi.to_u32())
+        let sp = inserted[bi]
+        for ni in sp.start..sp.end {
+            if reach[ni] {
+                to_new[ni] = order.len().to_u32()
+                order.push(ni.to_u32())
+            }
+        }
+    }
+    remap_bir_blocks(move out, order, to_new)
+}

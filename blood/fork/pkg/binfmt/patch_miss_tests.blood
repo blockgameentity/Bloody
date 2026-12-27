@@ -1,0 +1,731 @@
+/// Regression tests for `elf64_symbol_vaddr_matching` miss caching, suffix-range reuse, and the
+/// bounded sorted disjoint miss-window cache when the string table skips the upfront pre-scan
+/// (`st_len > count * 128` or `count < 64`). Most fixtures pad the string table with a non-zero
+/// offset and sentinel bytes on both sides so image-relative and strtab-relative offsets cannot be
+/// conflated; a dedicated test also covers `st_off == 0`.
+namespace binfmt
+
+priv const PMISS_OBJ: u8 = 0x11u8
+priv const PMISS_FUNC: u8 = 0x12u8
+
+/// One synthetic ELF64 image paired with its parsed section table.
+priv struct PmissFixture {
+    priv bytes: Vec<u8>
+    priv file: Elf64File
+}
+
+/// Appends one defined 24-byte `Elf64_Sym` (`st_shndx = 1`).
+priv fn pmiss_sym(mut syms: ByteSink, name_off: u32, info: u8, value: u64, size: u64) {
+    syms.push_u32_le(name_off)
+    syms.push_u8(info)
+    syms.push_u8(0u8)
+    syms.push_u16_le(1u16)
+    syms.push_u64_le(value)
+    syms.push_u64_le(size)
+}
+
+/// Builds a minimal ELF64 header with `shnum` sections.
+priv fn pmiss_ehdr(shnum: u64) -> Ehdr {
+    Ehdr {
+        e_type: ET_EXEC
+        e_machine: EM_X86_64
+        e_version: 1u32
+        e_entry: 0u64
+        e_phoff: 0u64
+        e_shoff: 0u64
+        e_flags: 0u32
+        e_ehsize: 64u16
+        e_phentsize: 56u16
+        e_phnum: 0u16
+        e_shentsize: 64u16
+        e_shnum: shnum
+        e_shstrndx: 0u64
+    }
+}
+
+/// Wraps one `.strtab` and one `.symtab` into an image with `lead_pad` leading `pad_byte` bytes
+/// before `.strtab` and a 64-byte trailing `pad_byte` guard after it.
+priv fn pmiss_fixture_padded(st: [u8], syms: [u8], pad_byte: u8, lead_pad: u64) -> PmissFixture {
+    let img: ByteSink = ByteSink.new()
+    repeat_byte(mut img, pad_byte, lead_pad)
+    let st_off: u64 = img.len()
+    img.push_bytes(st)
+    repeat_byte(mut img, pad_byte, 64u64)
+    let sym_off: u64 = img.len()
+    img.push_bytes(syms)
+    let z: Shdr = Shdr { sh_name: 0u32, sh_type: 0u32, sh_flags: 0u64, sh_addr: 0u64, sh_offset: 0u64, sh_size: 0u64, sh_link: 0u32, sh_info: 0u32, sh_addralign: 0u64, sh_entsize: 0u64 }
+    let s_str: Shdr = Shdr { sh_name: 0u32, sh_type: 3u32, sh_flags: 0u64, sh_addr: 0u64, sh_offset: st_off, sh_size: st.len, sh_link: 0u32, sh_info: 0u32, sh_addralign: 1u64, sh_entsize: 0u64 }
+    let s_sym: Shdr = Shdr { sh_name: 0u32, sh_type: SHT_SYMTAB, sh_flags: 0u64, sh_addr: 0u64, sh_offset: sym_off, sh_size: syms.len, sh_link: 1u32, sh_info: 0u32, sh_addralign: 8u64, sh_entsize: 24u64 }
+    let file: Elf64File = Elf64File { ehdr: pmiss_ehdr(3u64), phdrs: [], shdrs: [z, s_str, s_sym] }
+    PmissFixture { bytes: img.into_vec(), file: file }
+}
+
+/// Wraps one `.strtab` and one `.symtab` into an image with 64-byte `pad_byte` guards around the
+/// string table (so `st_off == 64`).
+priv fn pmiss_fixture(st: [u8], syms: [u8], pad_byte: u8) -> PmissFixture {
+    pmiss_fixture_padded(st, syms, pad_byte, 64u64)
+}
+
+/// Wraps a `.symtab` (linked to `st1`) followed by a `.dynsym` (linked to `st2`) with `pad_byte`
+/// guards around each section.
+priv fn pmiss_two_tables(st1: [u8], syms1: [u8], st2: [u8], syms2: [u8], pad_byte: u8) -> PmissFixture {
+    let img: ByteSink = ByteSink.new()
+    repeat_byte(mut img, pad_byte, 64u64)
+    let st1_off: u64 = img.len()
+    img.push_bytes(st1)
+    repeat_byte(mut img, pad_byte, 64u64)
+    let sym1_off: u64 = img.len()
+    img.push_bytes(syms1)
+    repeat_byte(mut img, pad_byte, 64u64)
+    let st2_off: u64 = img.len()
+    img.push_bytes(st2)
+    repeat_byte(mut img, pad_byte, 64u64)
+    let sym2_off: u64 = img.len()
+    img.push_bytes(syms2)
+    let z: Shdr = Shdr { sh_name: 0u32, sh_type: 0u32, sh_flags: 0u64, sh_addr: 0u64, sh_offset: 0u64, sh_size: 0u64, sh_link: 0u32, sh_info: 0u32, sh_addralign: 0u64, sh_entsize: 0u64 }
+    let s_str1: Shdr = Shdr { sh_name: 0u32, sh_type: 3u32, sh_flags: 0u64, sh_addr: 0u64, sh_offset: st1_off, sh_size: st1.len, sh_link: 0u32, sh_info: 0u32, sh_addralign: 1u64, sh_entsize: 0u64 }
+    let s_sym1: Shdr = Shdr { sh_name: 0u32, sh_type: SHT_SYMTAB, sh_flags: 0u64, sh_addr: 0u64, sh_offset: sym1_off, sh_size: syms1.len, sh_link: 1u32, sh_info: 0u32, sh_addralign: 8u64, sh_entsize: 24u64 }
+    let s_str2: Shdr = Shdr { sh_name: 0u32, sh_type: 3u32, sh_flags: 0u64, sh_addr: 0u64, sh_offset: st2_off, sh_size: st2.len, sh_link: 0u32, sh_info: 0u32, sh_addralign: 1u64, sh_entsize: 0u64 }
+    let s_sym2: Shdr = Shdr { sh_name: 0u32, sh_type: SHT_DYNSYM, sh_flags: 0u64, sh_addr: 0u64, sh_offset: sym2_off, sh_size: syms2.len, sh_link: 3u32, sh_info: 0u32, sh_addralign: 8u64, sh_entsize: 24u64 }
+    let file: Elf64File = Elf64File { ehdr: pmiss_ehdr(5u64), phdrs: [], shdrs: [z, s_str1, s_sym1, s_str2, s_sym2] }
+    PmissFixture { bytes: img.into_vec(), file: file }
+}
+
+/// A segmented string table exceeding `64 * 128` bytes with two long miss runs, one unique match
+/// (`"uniq"`), and two separate `"dup"` matches.
+priv struct PmissSegmented {
+    priv st: Vec<u8>
+    priv seg1: u32
+    priv seg2: u32
+    priv uniq_off: u32
+    priv seg3: u32
+    priv dup1_off: u32
+    priv dup2_off: u32
+}
+
+priv fn pmiss_build_segmented() -> PmissSegmented {
+    let st: ByteSink = ByteSink.new()
+    repeat_byte(mut st, 0x61u8, 4000u64)
+    st.push_u8(0u8)
+    let seg1: u32 = st.len().to_u32()
+    repeat_byte(mut st, 0x62u8, 4000u64)
+    st.push_u8(0u8)
+    let seg2: u32 = st.len().to_u32()
+    repeat_byte(mut st, 0x63u8, 1500u64)
+    let uniq_off: u32 = st.len().to_u32()
+    st.push_bytes("uniq")
+    repeat_byte(mut st, 0x63u8, 500u64)
+    st.push_u8(0u8)
+    let seg3: u32 = st.len().to_u32()
+    repeat_byte(mut st, 0x64u8, 500u64)
+    let dup1_off: u32 = st.len().to_u32()
+    st.push_bytes("dup")
+    repeat_byte(mut st, 0x64u8, 500u64)
+    st.push_u8(0u8)
+    let dup2_off: u32 = st.len().to_u32()
+    st.push_bytes("dup")
+    repeat_byte(mut st, 0x65u8, 500u64)
+    st.push_u8(0u8)
+    PmissSegmented {
+        st: st.into_vec()
+        seg1: seg1
+        seg2: seg2
+        uniq_off: uniq_off
+        seg3: seg3
+        dup1_off: dup1_off
+        dup2_off: dup2_off
+    }
+}
+
+test "elf64 symbol matching skips long nul-free strtab misses across threshold and orders" {
+    // Exact threshold boundary: count = 64, 64 * 128 = 8192 (upfront prescan) vs 8193 (unindexed).
+    let st_eq: ByteSink = ByteSink.new()
+    repeat_byte(mut st_eq, 0x61u8, 8192u64)
+    let st_over: ByteSink = ByteSink.new()
+    repeat_byte(mut st_over, 0x61u8, 8193u64)
+    let st_nul0: ByteSink = ByteSink.new()
+    st_nul0.push_u8(0u8)
+    repeat_byte(mut st_nul0, 0x61u8, 8192u64)
+
+    let syms_zero: ByteSink = ByteSink.new()
+    let syms_one: ByteSink = ByteSink.new()
+    let syms_asc: ByteSink = ByteSink.new()
+    let syms_desc: ByteSink = ByteSink.new()
+    let syms_jump: ByteSink = ByteSink.new()
+    let k: u64 = 0u64
+    while k < 64u64 {
+        let v: u64 = 0x1000u64 + k
+        pmiss_sym(mut syms_zero, 0u32, PMISS_FUNC, v, 8u64)
+        pmiss_sym(mut syms_one, 1u32, PMISS_FUNC, v, 8u64)
+        pmiss_sym(mut syms_asc, (k + 1u64).to_u32(), PMISS_FUNC, v, 8u64)
+        pmiss_sym(mut syms_desc, (64u64 - k).to_u32(), PMISS_FUNC, v, 8u64)
+        let joff: u32 = if k == 0u64 { 4000u32 } else { (k - 1u64).to_u32() }
+        pmiss_sym(mut syms_jump, joff, PMISS_FUNC, v, 8u64)
+        k += 1u64
+    }
+
+    // Pad with 'z' (0x7A) so any read past [st_off, st_end) would produce a false hit.
+    let fx_eq: PmissFixture = pmiss_fixture(st_eq.view(), syms_zero.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_eq.bytes.view_of(), fx_eq.file, "z", false) is .None
+
+    let fx_zero: PmissFixture = pmiss_fixture(st_over.view(), syms_zero.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_zero.bytes.view_of(), fx_zero.file, "z", false) is .None
+    assert elf64_symbol_vaddr_matching(fx_zero.bytes.view_of(), fx_zero.file, "zz", false) is .None
+
+    let fx_one: PmissFixture = pmiss_fixture(st_nul0.view(), syms_one.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_one.bytes.view_of(), fx_one.file, "z", false) is .None
+
+    let fx_asc: PmissFixture = pmiss_fixture(st_nul0.view(), syms_asc.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_asc.bytes.view_of(), fx_asc.file, "z", false) is .None
+
+    let fx_desc: PmissFixture = pmiss_fixture(st_nul0.view(), syms_desc.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_desc.bytes.view_of(), fx_desc.file, "z", false) is .None
+    assert elf64_symbol_vaddr_matching(fx_desc.bytes.view_of(), fx_desc.file, "aaaaz", false) is .None
+
+    let fx_jump: PmissFixture = pmiss_fixture(st_over.view(), syms_jump.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_jump.bytes.view_of(), fx_jump.file, "z", false) is .None
+}
+
+test "elf64 symbol matching handles st_off zero without confusing empty hot window" {
+    let st_long: ByteSink = ByteSink.new()
+    repeat_byte(mut st_long, 0x61u8, 9000u64)
+
+    // Direct miss at pos == st_off == 0 covers [0, st_end) and sets skip_tab.
+    let syms_direct: ByteSink = ByteSink.new()
+    pmiss_sym(mut syms_direct, 0u32, PMISS_FUNC, 0x1000u64, 4u64)
+    pmiss_sym(mut syms_direct, 100u32, PMISS_FUNC, 0x1001u64, 4u64)
+    let fx_direct: PmissFixture = pmiss_fixture_padded(st_long.view(), syms_direct.view(), 0x7Au8, 0u64)
+    assert elf64_symbol_vaddr_matching(fx_direct.bytes.view_of(), fx_direct.file, "z", false) is .None
+
+    // Extending a cached suffix backward to pos == st_off == 0 also closes the full table.
+    let syms_ext: ByteSink = ByteSink.new()
+    pmiss_sym(mut syms_ext, 4000u32, PMISS_FUNC, 0x1010u64, 4u64)
+    pmiss_sym(mut syms_ext, 0u32, PMISS_FUNC, 0x1011u64, 4u64)
+    pmiss_sym(mut syms_ext, 200u32, PMISS_FUNC, 0x1012u64, 4u64)
+    let fx_ext: PmissFixture = pmiss_fixture_padded(st_long.view(), syms_ext.view(), 0x7Au8, 0u64)
+    assert elf64_symbol_vaddr_matching(fx_ext.bytes.view_of(), fx_ext.file, "z", false) is .None
+
+    // Leading NUL at offset 0 followed by a hit at offset 1 when st_off == 0.
+    let st_nul0: ByteSink = ByteSink.new()
+    st_nul0.push_u8(0u8)
+    st_nul0.push_bytes("ok")
+    repeat_byte(mut st_nul0, 0x61u8, 9000u64)
+    let syms_nul0: ByteSink = ByteSink.new()
+    pmiss_sym(mut syms_nul0, 0u32, PMISS_FUNC, 0x1018u64, 4u64)
+    pmiss_sym(mut syms_nul0, 1u32, PMISS_FUNC, 0x1019u64, 2u64)
+    let fx_nul0: PmissFixture = pmiss_fixture_padded(st_nul0.view(), syms_nul0.view(), 0x7Au8, 0u64)
+    assert elf64_symbol_vaddr_matching(fx_nul0.bytes.view_of(), fx_nul0.file, "ok", false) == .Some((0x1019u64, 2u64))
+
+    // Two-segment alternating misses starting at st_off == 0 followed by a straddling hit.
+    let st_seg: ByteSink = ByteSink.new()
+    repeat_byte(mut st_seg, 0x61u8, 4000u64)
+    st_seg.push_u8(0u8)
+    let s1: u32 = st_seg.len().to_u32()
+    repeat_byte(mut st_seg, 0x62u8, 100u64)
+    let hit_off: u32 = st_seg.len().to_u32()
+    st_seg.push_bytes("hit")
+    repeat_byte(mut st_seg, 0x62u8, 4000u64)
+    st_seg.push_u8(0u8)
+
+    let syms_seg: ByteSink = ByteSink.new()
+    pmiss_sym(mut syms_seg, 10u32, PMISS_FUNC, 0x1020u64, 4u64)
+    pmiss_sym(mut syms_seg, hit_off + 1u32, PMISS_FUNC, 0x1021u64, 4u64)
+    pmiss_sym(mut syms_seg, 0u32, PMISS_FUNC, 0x1022u64, 4u64)
+    pmiss_sym(mut syms_seg, hit_off, PMISS_FUNC, 0x2000u64, 8u64)
+    pmiss_sym(mut syms_seg, s1, PMISS_FUNC, 0x2001u64, 8u64)
+    let fx_seg: PmissFixture = pmiss_fixture_padded(st_seg.view(), syms_seg.view(), 0x7Au8, 0u64)
+    assert elf64_symbol_vaddr_matching(fx_seg.bytes.view_of(), fx_seg.file, "hit", false) == .Some((0x2000u64, 8u64))
+    assert elf64_symbol_vaddr_matching(fx_seg.bytes.view_of(), fx_seg.file, "z", false) is .None
+}
+
+test "elf64 symbol matching finds tail and straddling matches after cached suffix misses" {
+    // Match at the very tail of a NUL-free strtab: earlier symbols cache [8197, 8200), then 8196 matches.
+    let st_tail: ByteSink = ByteSink.new()
+    repeat_byte(mut st_tail, 0x61u8, 8196u64)
+    st_tail.push_bytes("need")
+    let syms_tail: ByteSink = ByteSink.new()
+    let k: u64 = 0u64
+    while k < 63u64 {
+        let off: u32 = (8197u64 + (k % 3u64)).to_u32()
+        pmiss_sym(mut syms_tail, off, PMISS_FUNC, 0x1000u64 + k, 4u64)
+        k += 1u64
+    }
+    pmiss_sym(mut syms_tail, 8196u32, PMISS_FUNC, 0x2000u64, 4u64)
+    let fx_tail: PmissFixture = pmiss_fixture(st_tail.view(), syms_tail.view(), 0x79u8)
+    assert elf64_symbol_vaddr_matching(fx_tail.bytes.view_of(), fx_tail.file, "need", false) == .Some((0x2000u64, 4u64))
+    assert elf64_symbol_vaddr_matching(fx_tail.bytes.view_of(), fx_tail.file, "needy", false) is .None
+
+    // Match in the middle straddling miss_lo when miss_hi - miss_lo > nb.len - 1.
+    let st_mid: ByteSink = ByteSink.new()
+    repeat_byte(mut st_mid, 0x61u8, 4500u64)
+    st_mid.push_bytes("need")
+    repeat_byte(mut st_mid, 0x61u8, 4500u64)
+    let syms_mid: ByteSink = ByteSink.new()
+    pmiss_sym(mut syms_mid, 4501u32, PMISS_FUNC, 0x1000u64, 8u64)
+    let m: u64 = 1u64
+    while m < 62u64 {
+        pmiss_sym(mut syms_mid, (5000u64 + m).to_u32(), PMISS_FUNC, 0x1000u64 + m, 8u64)
+        m += 1u64
+    }
+    pmiss_sym(mut syms_mid, 4500u32, PMISS_FUNC, 0x3000u64, 8u64)
+    pmiss_sym(mut syms_mid, 100u32, PMISS_FUNC, 0x3001u64, 8u64)
+    let fx_mid: PmissFixture = pmiss_fixture(st_mid.view(), syms_mid.view(), 0x61u8)
+    assert elf64_symbol_vaddr_matching(fx_mid.bytes.view_of(), fx_mid.file, "need", false) == .Some((0x3000u64, 8u64))
+    assert elf64_symbol_vaddr_matching(fx_mid.bytes.view_of(), fx_mid.file, "aneed", false) == .Some((0x3001u64, 8u64))
+
+    // NUL separating pos from cached miss_lo must terminate the earlier name cleanly.
+    let st_nul: ByteSink = ByteSink.new()
+    st_nul.push_bytes("ab")
+    st_nul.push_u8(0u8)
+    repeat_byte(mut st_nul, 0x62u8, 9000u64)
+    let syms_nul: ByteSink = ByteSink.new()
+    let n: u64 = 0u64
+    while n < 63u64 {
+        pmiss_sym(mut syms_nul, 3u32, PMISS_FUNC, 0x1000u64 + n, 2u64)
+        n += 1u64
+    }
+    pmiss_sym(mut syms_nul, 0u32, PMISS_FUNC, 0x4000u64, 2u64)
+    let fx_nul: PmissFixture = pmiss_fixture(st_nul.view(), syms_nul.view(), 0x62u8)
+    assert elf64_symbol_vaddr_matching(fx_nul.bytes.view_of(), fx_nul.file, "ab", false) == .Some((0x4000u64, 2u64))
+    assert elf64_symbol_vaddr_matching(fx_nul.bytes.view_of(), fx_nul.file, "abb", false) is .None
+}
+
+test "elf64 symbol matching handles empty needle, exact mode, and truncated strtab" {
+    let st: ByteSink = ByteSink.new()
+    st.push_u8(0u8)
+    let more_off: u32 = st.len().to_u32()
+    st.push_bytes("exact_hit_more")
+    st.push_u8(0u8)
+    let hit_off: u32 = st.len().to_u32()
+    st.push_bytes("exact_hit")
+    st.push_u8(0u8)
+    let pad_off: u32 = st.len().to_u32()
+    repeat_byte(mut st, 0x61u8, 9000u64)
+
+    let syms: ByteSink = ByteSink.new()
+    pmiss_sym(mut syms, pad_off, PMISS_FUNC, 0x1000u64, 1u64)
+    pmiss_sym(mut syms, more_off, PMISS_FUNC, 0x1001u64, 1u64)
+    pmiss_sym(mut syms, 0u32, PMISS_OBJ, 0x1002u64, 1u64)
+    pmiss_sym(mut syms, hit_off, PMISS_OBJ, 0x1003u64, 1u64)
+    pmiss_sym(mut syms, hit_off, PMISS_FUNC, 0x1004u64, 1u64)
+    let k: u64 = 5u64
+    while k < 64u64 {
+        pmiss_sym(mut syms, pad_off, PMISS_FUNC, 0x1000u64 + k, 1u64)
+        k += 1u64
+    }
+    let fx: PmissFixture = pmiss_fixture(st.view(), syms.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx.bytes.view_of(), fx.file, "", false) == .Some((0x1000u64, 1u64))
+    assert elf64_symbol_vaddr_matching(fx.bytes.view_of(), fx.file, "", true) == .Some((0x1002u64, 1u64))
+    assert elf64_symbol_vaddr_matching(fx.bytes.view_of(), fx.file, "exact_hit", true) == .Some((0x1004u64, 1u64))
+    assert elf64_symbol_vaddr_matching(fx.bytes.view_of(), fx.file, "exact_hit", false) == .Some((0x1001u64, 1u64))
+    assert elf64_symbol_vaddr_matching(fx.bytes.view_of(), fx.file, "exact_hit_more", true) == .Some((0x1001u64, 1u64))
+    assert elf64_symbol_vaddr_matching(fx.bytes.view_of(), fx.file, "exact\0hit", false) is .None
+
+    // Truncated strtab: sh_size = 10000 while only 10 bytes remain at EOF; name_off == st_len matches "".
+    let t_img: ByteSink = ByteSink.new()
+    let t_syms: ByteSink = ByteSink.new()
+    pmiss_sym(mut t_syms, 10u32, PMISS_FUNC, 0x1100u64, 3u64)
+    t_img.push_bytes(t_syms.view())
+    let t_st_off: u64 = t_img.len()
+    repeat_byte(mut t_img, 0x61u8, 10u64)
+    let z: Shdr = Shdr { sh_name: 0u32, sh_type: 0u32, sh_flags: 0u64, sh_addr: 0u64, sh_offset: 0u64, sh_size: 0u64, sh_link: 0u32, sh_info: 0u32, sh_addralign: 0u64, sh_entsize: 0u64 }
+    let s_str: Shdr = Shdr { sh_name: 0u32, sh_type: 3u32, sh_flags: 0u64, sh_addr: 0u64, sh_offset: t_st_off, sh_size: 10000u64, sh_link: 0u32, sh_info: 0u32, sh_addralign: 1u64, sh_entsize: 0u64 }
+    let s_sym: Shdr = Shdr { sh_name: 0u32, sh_type: SHT_SYMTAB, sh_flags: 0u64, sh_addr: 0u64, sh_offset: 0u64, sh_size: t_syms.len(), sh_link: 1u32, sh_info: 0u32, sh_addralign: 8u64, sh_entsize: 24u64 }
+    let t_file: Elf64File = Elf64File { ehdr: pmiss_ehdr(3u64), phdrs: [], shdrs: [z, s_str, s_sym] }
+    assert elf64_symbol_vaddr_matching(t_img.view(), t_file, "", false) == .Some((0x1100u64, 3u64))
+    assert elf64_symbol_vaddr_matching(t_img.view(), t_file, "", true) == .Some((0x1100u64, 3u64))
+    assert elf64_symbol_vaddr_matching(t_img.view(), t_file, "a", false) is .None
+}
+
+test "elf64 symbol matching preserves invalid utf8 and fffd suffix semantics" {
+    // Slicing into a valid 4-byte UTF-8 sequence turns a non-matching string into a U+FFFD hit.
+    let st_valid: ByteSink = ByteSink.new()
+    st_valid.push_bytes(b"\xF0\x9F\x98\x80")
+    repeat_byte(mut st_valid, 0x61u8, 8500u64)
+    let syms_valid: ByteSink = ByteSink.new()
+    let k: u64 = 0u64
+    while k < 62u64 {
+        pmiss_sym(mut syms_valid, 0u32, PMISS_FUNC, 0x1000u64 + k, 4u64)
+        k += 1u64
+    }
+    pmiss_sym(mut syms_valid, 1u32, PMISS_FUNC, 0x5000u64, 4u64)
+    pmiss_sym(mut syms_valid, 0u32, PMISS_FUNC, 0x5001u64, 4u64)
+    let fx_valid: PmissFixture = pmiss_fixture(st_valid.view(), syms_valid.view(), 0x61u8)
+    assert elf64_symbol_vaddr_matching(fx_valid.bytes.view_of(), fx_valid.file, "\u{FFFD}", false) == .Some((0x5000u64, 4u64))
+    assert elf64_symbol_vaddr_matching(fx_valid.bytes.view_of(), fx_valid.file, "\u{FFFD}", true) is .None
+
+    // Lone 0xFF byte: suffix past 0xFF misses U+FFFD, while offset 0 hits.
+    let st_bad: ByteSink = ByteSink.new()
+    repeat_byte(mut st_bad, 0x61u8, 4500u64)
+    st_bad.push_u8(0xFFu8)
+    repeat_byte(mut st_bad, 0x61u8, 4500u64)
+    let syms_bad: ByteSink = ByteSink.new()
+    let m: u64 = 0u64
+    while m < 62u64 {
+        pmiss_sym(mut syms_bad, 4501u32, PMISS_FUNC, 0x1000u64 + m, 8u64)
+        m += 1u64
+    }
+    pmiss_sym(mut syms_bad, 0u32, PMISS_FUNC, 0x5100u64, 8u64)
+    pmiss_sym(mut syms_bad, 4501u32, PMISS_FUNC, 0x5101u64, 8u64)
+    let fx_bad: PmissFixture = pmiss_fixture(st_bad.view(), syms_bad.view(), 0x61u8)
+    assert elf64_symbol_vaddr_matching(fx_bad.bytes.view_of(), fx_bad.file, "\u{FFFD}", false) == .Some((0x5100u64, 8u64))
+    assert elf64_symbol_vaddr_matching(fx_bad.bytes.view_of(), fx_bad.file, "z", false) is .None
+
+    // Multi-byte valid UTF-8 needle straddling miss_lo when !has_fffd.
+    let st_mb: ByteSink = ByteSink.new()
+    repeat_byte(mut st_mb, 0x61u8, 8500u64)
+    st_mb.push_bytes(b"\xC3\xA9")
+    let syms_mb: ByteSink = ByteSink.new()
+    let n: u64 = 0u64
+    while n < 63u64 {
+        pmiss_sym(mut syms_mb, 8501u32, PMISS_FUNC, 0x1000u64 + n, 2u64)
+        n += 1u64
+    }
+    pmiss_sym(mut syms_mb, 8500u32, PMISS_FUNC, 0x5200u64, 2u64)
+    let fx_mb: PmissFixture = pmiss_fixture(st_mb.view(), syms_mb.view(), 0x61u8)
+    assert elf64_symbol_vaddr_matching(fx_mb.bytes.view_of(), fx_mb.file, "\u{00E9}", false) == .Some((0x5200u64, 2u64))
+
+    // Invalid 0xFF byte followed by an ASCII hit when !has_fffd.
+    let st_mix: ByteSink = ByteSink.new()
+    repeat_byte(mut st_mix, 0x61u8, 4000u64)
+    st_mix.push_u8(0xFFu8)
+    repeat_byte(mut st_mix, 0x61u8, 4500u64)
+    st_mix.push_u8(0x7Au8)
+    let syms_mix: ByteSink = ByteSink.new()
+    pmiss_sym(mut syms_mix, 4000u32, PMISS_FUNC, 0x5300u64, 1u64)
+    let fx_mix: PmissFixture = pmiss_fixture(st_mix.view(), syms_mix.view(), 0x61u8)
+    assert elf64_symbol_vaddr_matching(fx_mix.bytes.view_of(), fx_mix.file, "z", false) == .Some((0x5300u64, 1u64))
+}
+
+test "elf64 symbol matching caches disjoint miss windows across alternating segments" {
+    let seg: PmissSegmented = pmiss_build_segmented()
+
+    // Ascending alternating offsets across seg0 and seg1 (count = 64).
+    let syms_asc: ByteSink = ByteSink.new()
+    let k: u64 = 0u64
+    while k < 40u64 {
+        let delta: u32 = (k >> 1u64).to_u32()
+        let off: u32 = if (k & 1u64) == 0u64 { delta } else { seg.seg1 + delta }
+        pmiss_sym(mut syms_asc, off, PMISS_FUNC, 0x1000u64 + k, 4u64)
+        k += 1u64
+    }
+    pmiss_sym(mut syms_asc, seg.uniq_off + 1u32, PMISS_FUNC, 0x6001u64, 4u64)
+    pmiss_sym(mut syms_asc, seg.uniq_off, PMISS_FUNC, 0x6002u64, 4u64)
+    pmiss_sym(mut syms_asc, seg.seg2, PMISS_FUNC, 0x6003u64, 4u64)
+    pmiss_sym(mut syms_asc, seg.dup1_off + 1u32, PMISS_FUNC, 0x6004u64, 3u64)
+    pmiss_sym(mut syms_asc, seg.seg3, PMISS_FUNC, 0x6005u64, 3u64)
+    pmiss_sym(mut syms_asc, seg.dup2_off, PMISS_FUNC, 0x6006u64, 3u64)
+    let p: u64 = 46u64
+    while p < 64u64 {
+        pmiss_sym(mut syms_asc, 0u32, PMISS_FUNC, 0x1000u64 + p, 4u64)
+        p += 1u64
+    }
+    let fx_asc: PmissFixture = pmiss_fixture(seg.st.view_of(), syms_asc.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_asc.bytes.view_of(), fx_asc.file, "absent", false) is .None
+    assert elf64_symbol_vaddr_matching(fx_asc.bytes.view_of(), fx_asc.file, "uniq", false) == .Some((0x6002u64, 4u64))
+    assert elf64_symbol_vaddr_matching(fx_asc.bytes.view_of(), fx_asc.file, "dup", false) == .Some((0x6005u64, 3u64))
+
+    // Descending alternating offsets across seg0 and seg1 (count < 64) exercise in-place left extension.
+    let syms_desc: ByteSink = ByteSink.new()
+    let d: u64 = 0u64
+    while d < 20u64 {
+        let delta: u32 = (3900u64 - (d >> 1u64) * 10u64).to_u32()
+        let off: u32 = if (d & 1u64) == 0u64 { delta } else { seg.seg1 + delta }
+        pmiss_sym(mut syms_desc, off, PMISS_FUNC, 0x1100u64 + d, 4u64)
+        d += 1u64
+    }
+    pmiss_sym(mut syms_desc, seg.uniq_off + 1u32, PMISS_FUNC, 0x6101u64, 4u64)
+    pmiss_sym(mut syms_desc, seg.uniq_off, PMISS_FUNC, 0x6102u64, 4u64)
+    pmiss_sym(mut syms_desc, seg.dup1_off + 1u32, PMISS_FUNC, 0x6103u64, 3u64)
+    pmiss_sym(mut syms_desc, seg.dup2_off, PMISS_FUNC, 0x6104u64, 3u64)
+    let fx_desc: PmissFixture = pmiss_fixture(seg.st.view_of(), syms_desc.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_desc.bytes.view_of(), fx_desc.file, "absent", false) is .None
+    assert elf64_symbol_vaddr_matching(fx_desc.bytes.view_of(), fx_desc.file, "uniq", false) == .Some((0x6102u64, 4u64))
+    assert elf64_symbol_vaddr_matching(fx_desc.bytes.view_of(), fx_desc.file, "dup", false) == .Some((0x6104u64, 3u64))
+
+    // Immediate hit right after a single long miss (populates only the hot miss window).
+    let syms_imm: ByteSink = ByteSink.new()
+    pmiss_sym(mut syms_imm, 0u32, PMISS_FUNC, 0x6200u64, 4u64)
+    pmiss_sym(mut syms_imm, seg.uniq_off, PMISS_FUNC, 0x6201u64, 4u64)
+    let fx_imm: PmissFixture = pmiss_fixture(seg.st.view_of(), syms_imm.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_imm.bytes.view_of(), fx_imm.file, "uniq", false) == .Some((0x6201u64, 4u64))
+
+    // Identical alternating long-segment offsets (count < 64) hit cached miss windows without dropping hits.
+    let syms_rep: ByteSink = ByteSink.new()
+    let r: u64 = 0u64
+    while r < 20u64 {
+        let off: u32 = if (r & 1u64) == 0u64 { 0u32 } else { seg.seg1 }
+        pmiss_sym(mut syms_rep, off, PMISS_FUNC, 0x1000u64 + r, 4u64)
+        r += 1u64
+    }
+    pmiss_sym(mut syms_rep, seg.seg2, PMISS_FUNC, 0x6300u64, 4u64)
+    let fx_rep: PmissFixture = pmiss_fixture(seg.st.view_of(), syms_rep.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_rep.bytes.view_of(), fx_rep.file, "uniq", false) == .Some((0x6300u64, 4u64))
+    assert elf64_symbol_vaddr_matching(fx_rep.bytes.view_of(), fx_rep.file, "absent", false) is .None
+}
+
+test "elf64 symbol matching matches accurately before needle-heavy tails for small counts" {
+    // `\0B\0C\0A...\0` with a long repeated-needle tail: misses when only B and C are referenced, hits when a tail symbol is added.
+    let st_rep: ByteSink = ByteSink.new()
+    st_rep.push_u8(0u8)
+    let b_off: u32 = st_rep.len().to_u32()
+    repeat_byte(mut st_rep, 0x62u8, 4096u64)
+    st_rep.push_u8(0u8)
+    let c_off: u32 = st_rep.len().to_u32()
+    repeat_byte(mut st_rep, 0x63u8, 4096u64)
+    st_rep.push_u8(0u8)
+    let a_off: u32 = st_rep.len().to_u32()
+    repeat_byte(mut st_rep, 0x61u8, 16384u64)
+    st_rep.push_u8(0u8)
+
+    let syms_rep_miss: ByteSink = ByteSink.new()
+    let syms_rep_hit: ByteSink = ByteSink.new()
+    let k: u64 = 0u64
+    while k < 16u64 {
+        let delta: u32 = (k >> 1u64).to_u32()
+        let off: u32 = if (k & 1u64) == 0u64 { b_off + delta } else { c_off + delta }
+        pmiss_sym(mut syms_rep_miss, off, PMISS_FUNC, 0x1000u64 + k, 4u64)
+        pmiss_sym(mut syms_rep_hit, off, PMISS_FUNC, 0x1000u64 + k, 4u64)
+        k += 1u64
+    }
+    pmiss_sym(mut syms_rep_hit, a_off + 16382u32, PMISS_FUNC, 0x7000u64, 2u64)
+    let fx_rep_miss: PmissFixture = pmiss_fixture(st_rep.view(), syms_rep_miss.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_rep_miss.bytes.view_of(), fx_rep_miss.file, "a", false) is .None
+    assert elf64_symbol_vaddr_matching(fx_rep_miss.bytes.view_of(), fx_rep_miss.file, "aa", false) is .None
+    let fx_rep_hit: PmissFixture = pmiss_fixture(st_rep.view(), syms_rep_hit.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_rep_hit.bytes.view_of(), fx_rep_hit.file, "aa", false) == .Some((0x7000u64, 2u64))
+
+    // `\0B\0C\0` followed by many `a\0` entries (count < 64): misses when only B and C are referenced, hits when the final entry is added.
+    let st_pairs: ByteSink = ByteSink.new()
+    st_pairs.push_u8(0u8)
+    let pb_off: u32 = st_pairs.len().to_u32()
+    repeat_byte(mut st_pairs, 0x62u8, 4096u64)
+    st_pairs.push_u8(0u8)
+    let pc_off: u32 = st_pairs.len().to_u32()
+    repeat_byte(mut st_pairs, 0x63u8, 4096u64)
+    st_pairs.push_u8(0u8)
+    let i: u64 = 0u64
+    let last_a_off: u32 = 0u32
+    while i < 8192u64 {
+        last_a_off = st_pairs.len().to_u32()
+        st_pairs.push_u8(0x61u8)
+        st_pairs.push_u8(0u8)
+        i += 1u64
+    }
+    let syms_p_miss: ByteSink = ByteSink.new()
+    let syms_p_hit: ByteSink = ByteSink.new()
+    let m: u64 = 0u64
+    while m < 16u64 {
+        let delta: u32 = (m >> 1u64).to_u32()
+        let off: u32 = if (m & 1u64) == 0u64 { pb_off + delta } else { pc_off + delta }
+        pmiss_sym(mut syms_p_miss, off, PMISS_FUNC, 0x2000u64 + m, 4u64)
+        pmiss_sym(mut syms_p_hit, off, PMISS_FUNC, 0x2000u64 + m, 4u64)
+        m += 1u64
+    }
+    pmiss_sym(mut syms_p_hit, last_a_off, PMISS_FUNC, 0x7100u64, 1u64)
+    let fx_p_miss: PmissFixture = pmiss_fixture(st_pairs.view(), syms_p_miss.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_p_miss.bytes.view_of(), fx_p_miss.file, "a", false) is .None
+    let fx_p_hit: PmissFixture = pmiss_fixture(st_pairs.view(), syms_p_hit.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_p_hit.bytes.view_of(), fx_p_hit.file, "a", false) == .Some((0x7100u64, 1u64))
+}
+
+test "elf64 symbol matching keeps second table and fallback across skip_tab" {
+    let st_long: ByteSink = ByteSink.new()
+    repeat_byte(mut st_long, 0x61u8, 9000u64)
+    let syms_long: ByteSink = ByteSink.new()
+    let k: u64 = 0u64
+    while k < 64u64 {
+        pmiss_sym(mut syms_long, 0u32, PMISS_FUNC, 0x1000u64 + k, 8u64)
+        k += 1u64
+    }
+
+    let st_hit: ByteSink = ByteSink.new()
+    st_hit.push_u8(0u8)
+    st_hit.push_bytes("target_fn")
+    st_hit.push_u8(0u8)
+    let syms_fn: ByteSink = ByteSink.new()
+    pmiss_sym(mut syms_fn, 1u32, PMISS_FUNC, 0x7000u64, 16u64)
+    let syms_obj: ByteSink = ByteSink.new()
+    pmiss_sym(mut syms_obj, 1u32, PMISS_OBJ, 0x7100u64, 8u64)
+
+    // Skipping .symtab via skip_tab must still scan .dynsym.
+    let fx_next: PmissFixture = pmiss_two_tables(st_long.view(), syms_long.view(), st_hit.view(), syms_fn.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_next.bytes.view_of(), fx_next.file, "target", false) == .Some((0x7000u64, 16u64))
+
+    // Skipping .dynsym via skip_tab must preserve an earlier STT_OBJECT fallback from .symtab.
+    let fx_fb: PmissFixture = pmiss_two_tables(st_hit.view(), syms_obj.view(), st_long.view(), syms_long.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_fb.bytes.view_of(), fx_fb.file, "target", false) == .Some((0x7100u64, 8u64))
+
+    // STT_FUNC wins over an earlier STT_OBJECT after alternating misses populate miss windows.
+    let seg: PmissSegmented = pmiss_build_segmented()
+    let syms_pref: ByteSink = ByteSink.new()
+    pmiss_sym(mut syms_pref, seg.uniq_off, PMISS_OBJ, 0x7200u64, 4u64)
+    let m: u64 = 0u64
+    while m < 20u64 {
+        let delta: u32 = (m >> 1u64).to_u32()
+        let off: u32 = if (m & 1u64) == 0u64 { delta } else { seg.seg1 + delta }
+        pmiss_sym(mut syms_pref, off, PMISS_FUNC, 0x1000u64 + m, 4u64)
+        m += 1u64
+    }
+    pmiss_sym(mut syms_pref, seg.uniq_off, PMISS_FUNC, 0x7300u64, 12u64)
+    let fx_pref: PmissFixture = pmiss_fixture(seg.st.view_of(), syms_pref.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_pref.bytes.view_of(), fx_pref.file, "uniq", false) == .Some((0x7300u64, 12u64))
+}
+
+test "elf64 symbol matching memoizes sub-min-seg misses and inserts out-of-order windows" {
+    // st_len = 24594 (>= 24576), so min_seg = st_len >> 8 = 96 (> 64); count < 64 skips prescan.
+    let st_sm: ByteSink = ByteSink.new()
+    let hot_off: u32 = 0u32
+    repeat_byte(mut st_sm, 0x61u8, 24000u64)
+    st_sm.push_u8(0u8)
+    let sub_off: u32 = st_sm.len().to_u32()
+    repeat_byte(mut st_sm, 0x62u8, 80u64)
+    st_sm.push_u8(0u8)
+    let pad_off: u32 = st_sm.len().to_u32()
+    repeat_byte(mut st_sm, 0x63u8, 500u64)
+    st_sm.push_u8(0u8)
+    let hit_off: u32 = st_sm.len().to_u32()
+    st_sm.push_bytes("target_hit")
+    st_sm.push_u8(0u8)
+
+    let syms_sm: ByteSink = ByteSink.new()
+    pmiss_sym(mut syms_sm, hot_off, PMISS_FUNC, 0x8000u64, 4u64)
+    // Repeated 80-byte misses (64 <= 80 < 96) populate and hit seen_miss before mw is created.
+    let r: u64 = 0u64
+    while r < 4u64 {
+        pmiss_sym(mut syms_sm, sub_off, PMISS_FUNC, 0x8010u64 + r, 4u64)
+        r += 1u64
+    }
+    // Second long segment (>= 96) promotes both hot and pad into mw; 79-byte suffix hits seen_miss.
+    pmiss_sym(mut syms_sm, pad_off, PMISS_FUNC, 0x8020u64, 4u64)
+    let s: u64 = 0u64
+    while s < 4u64 {
+        pmiss_sym(mut syms_sm, sub_off + 1u32, PMISS_FUNC, 0x8030u64 + s, 4u64)
+        s += 1u64
+    }
+    pmiss_sym(mut syms_sm, sub_off, PMISS_FUNC, 0x8040u64, 4u64)
+    pmiss_sym(mut syms_sm, hit_off, PMISS_FUNC, 0x8100u64, 10u64)
+    let fx_sm: PmissFixture = pmiss_fixture(st_sm.view(), syms_sm.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_sm.bytes.view_of(), fx_sm.file, "target_hit", false) == .Some((0x8100u64, 10u64))
+    assert elf64_symbol_vaddr_matching(fx_sm.bytes.view_of(), fx_sm.file, "absent", false) is .None
+
+    // Three disjoint 3000-byte miss segments followed by one matching symbol.
+    let st_ord: ByteSink = ByteSink.new()
+    let lo_off: u32 = 0u32
+    repeat_byte(mut st_ord, 0x61u8, 3000u64)
+    st_ord.push_u8(0u8)
+    let mid_off: u32 = st_ord.len().to_u32()
+    repeat_byte(mut st_ord, 0x62u8, 3000u64)
+    st_ord.push_u8(0u8)
+    let hi_off: u32 = st_ord.len().to_u32()
+    repeat_byte(mut st_ord, 0x63u8, 3000u64)
+    st_ord.push_u8(0u8)
+    let ord_hit: u32 = st_ord.len().to_u32()
+    st_ord.push_bytes("found3")
+    st_ord.push_u8(0u8)
+
+    // Middle, high, low order inserts low at index 0 (shifting both existing windows).
+    let syms_mhl: ByteSink = ByteSink.new()
+    pmiss_sym(mut syms_mhl, mid_off, PMISS_FUNC, 0x8110u64, 4u64)
+    pmiss_sym(mut syms_mhl, hi_off, PMISS_FUNC, 0x8111u64, 4u64)
+    pmiss_sym(mut syms_mhl, lo_off, PMISS_FUNC, 0x8112u64, 4u64)
+    pmiss_sym(mut syms_mhl, mid_off + 10u32, PMISS_FUNC, 0x8113u64, 4u64)
+    pmiss_sym(mut syms_mhl, hi_off + 10u32, PMISS_FUNC, 0x8114u64, 4u64)
+    pmiss_sym(mut syms_mhl, lo_off + 10u32, PMISS_FUNC, 0x8115u64, 4u64)
+    pmiss_sym(mut syms_mhl, ord_hit, PMISS_FUNC, 0x8200u64, 6u64)
+    let fx_mhl: PmissFixture = pmiss_fixture(st_ord.view(), syms_mhl.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_mhl.bytes.view_of(), fx_mhl.file, "found3", false) == .Some((0x8200u64, 6u64))
+    assert elf64_symbol_vaddr_matching(fx_mhl.bytes.view_of(), fx_mhl.file, "absent", false) is .None
+
+    // High, low, middle order promotes with pos < miss_lo, then inserts middle at index 1.
+    let syms_hlm: ByteSink = ByteSink.new()
+    pmiss_sym(mut syms_hlm, hi_off, PMISS_FUNC, 0x8120u64, 4u64)
+    pmiss_sym(mut syms_hlm, lo_off, PMISS_FUNC, 0x8121u64, 4u64)
+    pmiss_sym(mut syms_hlm, mid_off, PMISS_FUNC, 0x8122u64, 4u64)
+    pmiss_sym(mut syms_hlm, lo_off + 5u32, PMISS_FUNC, 0x8123u64, 4u64)
+    pmiss_sym(mut syms_hlm, mid_off + 5u32, PMISS_FUNC, 0x8124u64, 4u64)
+    pmiss_sym(mut syms_hlm, hi_off + 5u32, PMISS_FUNC, 0x8125u64, 4u64)
+    pmiss_sym(mut syms_hlm, ord_hit, PMISS_FUNC, 0x8300u64, 6u64)
+    let fx_hlm: PmissFixture = pmiss_fixture(st_ord.view(), syms_hlm.view(), 0x7Au8)
+    assert elf64_symbol_vaddr_matching(fx_hlm.bytes.view_of(), fx_hlm.file, "found3", false) == .Some((0x8300u64, 6u64))
+    assert elf64_symbol_vaddr_matching(fx_hlm.bytes.view_of(), fx_hlm.file, "absent", false) is .None
+}
+
+test "prescan_elf64_strtab handles overlapping periodic matches in linear time" {
+    let raw: Vec<u8> = Vec.filled<u8>(65_536u64, 'a')
+    let nb: Vec<u8> = Vec.filled<u8>(32_768u64, 'a')
+    let spans: Vec<(u64, u64)> = []
+    let idx: Elf64StrtabIndex = prescan_elf64_strtab(raw.view_of(), 0u64, raw.len(), nb.view_of(), false, mut spans)
+    assert idx.use_spans && spans.len() == 1u64 && spans[0].0 == 0u64 && spans[0].1 == 32_768u64
+
+    // Multi-segment overlapping pattern with partial border ("aba" in "xxababa\0yyabababa\0zzaba").
+    let s2: [u8] = b"xxababa\0yyabababa\0zzaba"
+    let sp2: Vec<(u64, u64)> = []
+    let idx2: Elf64StrtabIndex = prescan_elf64_strtab(s2, 0u64, s2.len, b"aba", false, mut sp2)
+    assert idx2.use_spans && sp2.len() == 3u64
+    assert sp2[0].0 == 0u64 && sp2[0].1 == 4u64
+    assert sp2[1].0 == 8u64 && sp2[1].1 == 14u64
+    assert sp2[2].0 == 18u64 && sp2[2].1 == 20u64
+}
+
+priv fn ps_put_u16(mut b: Vec<u8>, v: u16) { b.push((v & 0xffu16).to_u8()); b.push((v >> 8u16).to_u8()) }
+priv fn ps_put_u32(mut b: Vec<u8>, v: u32) { ps_put_u16(mut b, (v & 0xffffu32).to_u16()); ps_put_u16(mut b, (v >> 16u32).to_u16()) }
+priv fn ps_put_u64(mut b: Vec<u8>, v: u64) { ps_put_u32(mut b, (v & 0xffff_ffffu64).to_u32()); ps_put_u32(mut b, (v >> 32u64).to_u32()) }
+
+test "elf64_symbol_vaddr_matching escalates to prescan_elf64_strtab once scanned bytes reach st_len" {
+    // count = 256, st_len = 40_000 (> 256 * 128 = 32_768) so upfront prescan is skipped.
+    // Backward-stepping name_off values over all-'a' strtab trigger scanned >= st_len mid-loop.
+    let sym_cnt: u64 = 256u64
+    let sym_sz: u64 = sym_cnt * 24u64
+    let str_sz: u64 = 40_000u64
+    let sym_off: u64 = 256u64
+    let str_off: u64 = sym_off + sym_sz
+    let img: Vec<u8> = Vec.with_capacity_u8(str_off + str_sz)
+    img.push_bytes([0x7fu8, 'E', 'L', 'F', 2u8, 1u8, 1u8, 0u8, 0,0,0,0,0,0,0,0])
+    ps_put_u16(mut img, 2u16); ps_put_u16(mut img, 62u16); ps_put_u32(mut img, 1u32)
+    ps_put_u64(mut img, 0u64); ps_put_u64(mut img, 0u64); ps_put_u64(mut img, 64u64)
+    ps_put_u32(mut img, 0u32); ps_put_u16(mut img, 64u16); ps_put_u16(mut img, 56u16); ps_put_u16(mut img, 0u16)
+    ps_put_u16(mut img, 64u16); ps_put_u16(mut img, 3u16); ps_put_u16(mut img, 0u16)
+    for _ in 0..64 { img.push(0u8) }
+    ps_put_u32(mut img, 0u32); ps_put_u32(mut img, 2u32); ps_put_u64(mut img, 0u64); ps_put_u64(mut img, 0u64)
+    ps_put_u64(mut img, sym_off); ps_put_u64(mut img, sym_sz); ps_put_u32(mut img, 2u32); ps_put_u32(mut img, 1u32)
+    ps_put_u64(mut img, 8u64); ps_put_u64(mut img, 24u64)
+    ps_put_u32(mut img, 0u32); ps_put_u32(mut img, 3u32); ps_put_u64(mut img, 0u64); ps_put_u64(mut img, 0u64)
+    ps_put_u64(mut img, str_off); ps_put_u64(mut img, str_sz); ps_put_u32(mut img, 0u32); ps_put_u32(mut img, 0u32)
+    ps_put_u64(mut img, 1u64); ps_put_u64(mut img, 0u64)
+    for i in 0u64..sym_cnt {
+        let off: u32 = if i == 255u64 { 100u32 } else { (10_000u64 - i).to_u32() }
+        ps_put_u32(mut img, off)
+        img.push(0x12u8); img.push(0u8); ps_put_u16(mut img, 1u16)
+        ps_put_u64(mut img, 0x2000u64 + i); ps_put_u64(mut img, 8u64)
+    }
+    for _ in 0u64..str_sz { img.push('a') }
+    let v: [u8] = img.view_of()
+    let file: Elf64File = parse_elf64(v) ?? (fail TestError.Bad)
+    // Miss needle: escalates to prescan -> skip_tab -> None.
+    let miss: str = std.text.repeat("a", 8_000u64).concat("ba")
+    assert elf64_symbol_vaddr_matching(v, file, miss, false) is .None
+
+    // Helper: set a NUL at str_off + 20_000 so symbols 0..254 (name_off 10_000..9_746) miss and
+    // escalate at i = 4 (scanned = 44_012 >= 40_000), while symbol 255 sits past the NUL barrier.
+    let img2: Vec<u8> = img.clone()
+    img2[str_off + 20_000u64] = 0u8
+    img2[str_off + 39_000u64] = 'Z'; img2[str_off + 39_001u64] = 'Z'; img2[str_off + 39_002u64] = 'Z'
+    let s255: u64 = sym_off + 255u64 * 24u64
+    let o_u: u32 = 30_000u32
+    img2[s255] = (o_u & 0xffu32).to_u8(); img2[s255 + 1u64] = ((o_u >> 8u32) & 0xffu32).to_u8()
+    let hit_needle: str = std.text.repeat("a", 8_000u64).concat("ZZZ")
+    let v2: [u8] = img2.view_of()
+    let file2: Elf64File = parse_elf64(v2) ?? (fail TestError.Bad)
+    assert elf64_symbol_vaddr_matching(v2, file2, hit_needle, false) == .Some((0x2000u64 + 255u64, 8u64))
+
+    // Multi-match span hit after escalation: two NUL-separated segments [20_001..30_000) and [30_001..40_000).
+    let img3: Vec<u8> = img2.clone()
+    img3[str_off + 29_000u64] = 'Z'; img3[str_off + 29_001u64] = 'Z'; img3[str_off + 29_002u64] = 'Z'
+    img3[str_off + 30_000u64] = 0u8
+    let o_m: u32 = 30_500u32
+    img3[s255] = (o_m & 0xffu32).to_u8(); img3[s255 + 1u64] = ((o_m >> 8u32) & 0xffu32).to_u8()
+    let v3: [u8] = img3.view_of()
+    let file3: Elf64File = parse_elf64(v3) ?? (fail TestError.Bad)
+    assert elf64_symbol_vaddr_matching(v3, file3, hit_needle, false) == .Some((0x2000u64 + 255u64, 8u64))
+}

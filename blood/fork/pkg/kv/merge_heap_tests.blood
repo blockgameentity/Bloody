@@ -1,0 +1,493 @@
+/// Parity, boundary, and fault tests for `MergeIter`'s SST min-heap.
+namespace kv
+
+priv fn merge_scan_each_verified(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], blobs: [OpenBlob], verified: [u64],
+    lo: [u8], hi: [u8], bounds: ScanBounds, snap_seq: u64, each: |[u8], [u8]| -> (),
+) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let empty: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    merge_scan_each_slots(mem, st, tables, empty, blobs, verified, lo, hi, bounds, snap_seq, each)?
+}
+
+priv fn mh_key(prefix: str, n: u64) -> Vec<u8> {
+    let d2: u64 = (n / 100u64) % 10u64
+    let d1: u64 = (n / 10u64) % 10u64
+    let d0: u64 = n % 10u64
+    std.bytes.of_str("${prefix}${d2}${d1}${d0}")
+}
+
+priv fn mh_finish_sst(
+    move sb: SstBuilder, id: u32, mut st: ManifestState, mut tables: Vec<OpenTable>,
+) {
+    let built: BuiltSst = SstBuilder.finish_built(move sb)
+    let BuiltSst { output, meta, entries, min_seq, max_seq, min_key, max_key, seal } = move built
+    let raw: Vec<u8> = match output {
+        SstOutput.Bytes { bytes } => bytes
+        SstOutput.File { .. } => { assert false; Vec.new<u8>() }
+    }
+    st.levels[0u64].push(SstFileMeta {
+        id, level: 0u8, file_size: meta.file_len, entries, min_seq, max_seq, min_key, max_key, seal,
+    })
+    tables.push_linear(OpenTable { id, backing: backing_from_mem(move raw), meta, bit_off: 0u64 })
+}
+
+priv fn mh_push_single(
+    key: [u8], seq: u64, kind: ValueKind, val: [u8],
+    id: u32, mut st: ManifestState, mut tables: Vec<OpenTable>,
+) fails { Error } {
+    let sb: SstBuilder = SstBuilder.new(SstOptions { compression: CompressionKind.None })?
+    sb.add(key, seq, kind, val)?
+    mh_finish_sst(move sb, id, mut st, mut tables)
+}
+
+priv fn mh_push_pair(
+    k0: [u8], s0: u64, v0: [u8], k1: [u8], s1: u64, v1: [u8],
+    id: u32, mut st: ManifestState, mut tables: Vec<OpenTable>,
+) fails { Error } {
+    let sb: SstBuilder = SstBuilder.new(SstOptions { compression: CompressionKind.None })?
+    sb.add(k0, s0, ValueKind.Put, v0)?
+    sb.add(k1, s1, ValueKind.Put, v1)?
+    mh_finish_sst(move sb, id, mut st, mut tables)
+}
+
+priv fn mh_entries_eq(a: [Entry], b: [Entry]) -> bool {
+    if a.len != b.len { return false }
+    for i: u64 in 0u64..a.len {
+        if !std.bytes.eq(a[i].key.view_of(), b[i].key.view_of()) { return false }
+        if !std.bytes.eq(a[i].value.view_of(), b[i].value.view_of()) { return false }
+    }
+    true
+}
+
+priv fn mh_heap_ok(heap: [u64], cursors: [SstCursor]) -> bool {
+    let seen: Vec<bool> = Vec.filled<bool>(cursors.len, false)
+    for i: u64 in 0u64..heap.len {
+        let ci: u64 = heap[i]
+        if ci >= cursors.len || !cursors[ci].it.valid() || seen[ci] { return false }
+        seen[ci] = true
+        if i > 0u64 {
+            let parent: u64 = (i - 1u64) >> 1u64
+            if sst_cursor_less(cursors, ci, heap[parent]) { return false }
+        }
+    }
+    let valid_count: u64 = 0u64
+    for ci: u64 in 0u64..cursors.len {
+        if cursors[ci].it.valid() { valid_count += 1u64 }
+    }
+    heap.len == valid_count
+}
+
+/// Reference inline-value merge driven strictly by `pick_min_sst_cursor`.
+priv fn mh_linear_merge(
+    mem: MemTable, st: ManifestState, tables: [OpenTable],
+    lo: [u8], hi: [u8], bounds: ScanBounds, snap_seq: u64,
+) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    let has_lo: bool = bounds_has_lo(bounds)
+    let has_hi: bool = bounds_has_hi(bounds)
+    let mem_it: MemIter = MemIter.new()
+    if !mem.is_empty() {
+        if has_lo { mem_it.seek(mem, lo)? } else { mem_it.seek_first(mem)? }
+    }
+    let cursors: Vec<SstCursor> = open_scan_cursors(st, tables, lo, hi, bounds)?
+    let last_key: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_last: bool = false
+    let cur_key: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cur_val: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out: Vec<Entry> = Vec.new<Entry>()
+    loop {
+        let best: u64 = pick_min_sst_cursor(cursors.view_of())
+        let take_mem: bool = mem_before_sst(mem, mem_it, cursors.view_of(), best)
+        if !take_mem && best >= cursors.len() { break }
+        let seq: u64 = 0u64
+        let kind: ValueKind = ValueKind.Put
+        if take_mem {
+            assign_bytes(mut cur_key, mem.iter_key(mem_it))
+            assign_bytes(mut cur_val, mem.iter_val(mem_it))
+            seq = mem_it.seq()
+            kind = mem_it.kind()
+            mem_it.next(mem)?
+        } else {
+            assign_bytes(mut cur_key, cursors[best].it.key_view())
+            assign_bytes(mut cur_val, cursors[best].it.val_view())
+            seq = cursors[best].it.seq()
+            kind = cursors[best].it.kind()
+            let slot: u64 = cursors[best].table_slot
+            table_iter_next_parts(mut cursors[best].it, tables[slot].backing, tables[slot].meta)?
+        }
+        if has_hi && !(std.bytes.cmp(cur_key.view_of(), hi) is std.Ordering.Less) { break }
+        if seq > snap_seq { continue }
+        if has_last && std.bytes.eq(last_key.view_of(), cur_key.view_of()) { continue }
+        assign_bytes(mut last_key, cur_key.view_of())
+        has_last = true
+        if kind is ValueKind.Delete { continue }
+        out.push(Entry { key: owned_vec(cur_key.view_of()), value: owned_vec(cur_val.view_of()) })
+    }
+    out
+}
+
+priv fn mh_check_iter_parity(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], blobs: [OpenBlob],
+    lo: [u8], hi: [u8], bounds: ScanBounds, snap_seq: u64, expect_full_heap: bool,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let want: Vec<Entry> = mh_linear_merge(mem, st, tables, lo, hi, bounds, snap_seq)?
+    let it: MergeIter = merge_iter_open(mem, st, tables, blobs, lo, hi, bounds, snap_seq)?
+    let use_heap: bool = it.cursors.len() > SST_HEAP_MAX_LINEAR
+    if !use_heap && it.heap.len() != 0u64 { return 1u64 }
+    if use_heap && !mh_heap_ok(it.heap.view_of(), it.cursors.view_of()) { return 2u64 }
+    if expect_full_heap && use_heap && it.heap.len() != it.cursors.len() { return 3u64 }
+    let prev_heap_len: u64 = it.heap.len()
+    let got: Vec<Entry> = Vec.with_capacity<Entry>(want.len())
+    while merge_iter_valid(it) {
+        got.push(Entry { key: owned_vec(merge_iter_key_view(it)), value: owned_vec(merge_iter_val_view(it)) })
+        merge_iter_step(mut it, mem, tables, blobs)?
+        if !use_heap && it.heap.len() != 0u64 { return 4u64 }
+        if use_heap {
+            if it.heap.len() > prev_heap_len { return 5u64 }
+            if !mh_heap_ok(it.heap.view_of(), it.cursors.view_of()) { return 6u64 }
+            prev_heap_len = it.heap.len()
+        }
+    }
+    let has_hi: bool = bounds_has_hi(bounds)
+    if !has_hi && it.heap.len() != 0u64 { return 7u64 }
+    if !mh_entries_eq(got.view_of(), want.view_of()) { return 9u64 }
+    let vec_got: Vec<Entry> = merge_scan_vec(mem, st, tables, blobs, lo, hi, bounds, snap_seq)?
+    if !mh_entries_eq(vec_got.view_of(), want.view_of()) { return 10u64 }
+    let verified: [u64; 0] = []
+    let each_got: Vec<Entry> = Vec.with_capacity<Entry>(want.len())
+    let (rows, bytes) = merge_scan_each_verified(
+        mem, st, tables, blobs, verified, lo, hi, bounds, snap_seq,
+        |k: [u8], v: [u8]| { each_got.push(Entry { key: owned_vec(k), value: owned_vec(v) }) },
+    )?
+    if rows != want.len() || !mh_entries_eq(each_got.view_of(), want.view_of()) { return 11u64 }
+    if bytes != mt_each_bytes(want) { return 12u64 }
+    0u64
+}
+
+priv fn mh_run_overlap_case(k: u64) -> u64 fails { Error } {
+    let st: ManifestState = ManifestState.empty()
+    let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    let blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
+    let code: u64 = 0u64
+    let err: Option<Error> = try {
+        let mid: u64 = k / 2u64
+        for t: u64 in 0u64..k {
+            let sb: SstBuilder = SstBuilder.new(SstOptions { compression: CompressionKind.None })?
+            let short_sst: bool = (t % 5u64) == 4u64
+            if t == 0u64 {
+                sb.add(b"0_before", 20u64, ValueKind.Put, b"before")?
+            }
+            if short_sst {
+                let v_one: Vec<u8> = std.bytes.of_str("one_${t}")
+                sb.add(b"a_001", 50u64 + t, ValueKind.Put, v_one.view_of())?
+            } else {
+                for j: u64 in 0u64..24u64 {
+                    if (j % 3u64) != (t % 3u64) && j != 2u64 && j != 4u64 && j != 3u64 { continue }
+                    let key: Vec<u8> = mh_key("a_", j)
+                    if (j % 7u64) == 0u64 && (t % 4u64) == 1u64 {
+                        let vf: Vec<u8> = std.bytes.of_str("fut_${t}_${j}")
+                        sb.add(key.view_of(), 500u64 + t, ValueKind.Put, vf.view_of())?
+                    } else if j == 3u64 && t == 0u64 {
+                        sb.add(key.view_of(), 600u64, ValueKind.Delete, b"")?
+                    }
+                    if j == 2u64 && t == mid {
+                        sb.add(key.view_of(), 200u64, ValueKind.Delete, b"")?
+                    } else if j == 4u64 && t == 0u64 {
+                        sb.add(key.view_of(), 5u64, ValueKind.Delete, b"")?
+                    } else if (j % 3u64) == (t % 3u64) {
+                        let seq: u64 = 10u64 + ((t.wrapping_mul(7u64) + j.wrapping_mul(13u64)) % 100u64)
+                        let val: Vec<u8> = std.bytes.of_str("v_${t}_${j}_${seq}")
+                        sb.add(key.view_of(), seq, ValueKind.Put, val.view_of())?
+                    }
+                }
+                if (t % 2u64) == 0u64 {
+                    let vp: Vec<u8> = std.bytes.of_str("pad_${t}")
+                    sb.add(b"pad000", 30u64 + t, ValueKind.Put, vp.view_of())?
+                } else {
+                    let vpn: Vec<u8> = std.bytes.of_str("padn_${t}")
+                    sb.add(b"pad000\x00", 30u64 + t, ValueKind.Put, vpn.view_of())?
+                }
+                for r: u64 in 0u64..8u64 {
+                    if ((r + t) % 2u64) != 0u64 { continue }
+                    let pk: Vec<u8> = mh_key("pfx00000_", r)
+                    let pv: Vec<u8> = std.bytes.of_str("p_${t}_${r}")
+                    sb.add(pk.view_of(), 40u64 + t + r, ValueKind.Put, pv.view_of())?
+                }
+            }
+            if t == 0u64 {
+                sb.add(b"z_after", 21u64, ValueKind.Put, b"after")?
+            }
+            mh_finish_sst(move sb, (t + 1u64).to_u32(), mut st, mut tables)
+        }
+        let empty_mem: MemTable = MemTable.new()
+        let mem: MemTable = MemTable.new()
+        mem.put(b"a_000", 150u64, ValueKind.Put, b"mem_a000")
+        mem.put(b"a_003", 1u64, ValueKind.Put, b"mem_old")
+        mem.put(b"a_006", 220u64, ValueKind.Delete, b"")
+        mem.put(b"a_009", 700u64, ValueKind.Put, b"mem_future")
+        mem.put(b"a_010_mem", 120u64, ValueKind.Put, b"mem_only")
+        mem.put(b"pad000", 40u64, ValueKind.Put, b"mem_pad")
+        mem.put(b"z_mem_hi", 10u64, ValueKind.Put, b"mem_hi")
+        code = provide { std.sys.Fs.Empty, Arena } {
+            let ts: [OpenTable] = tables.view_linear()
+            let bs: [OpenBlob] = blobs.view_linear()
+            let c: u64 = mh_check_iter_parity(empty_mem, st, ts, bs, b"", b"", ScanBounds.All, 250u64, true)?
+            if c == 0u64 { c = mh_check_iter_parity(mem, st, ts, bs, b"", b"", ScanBounds.All, 250u64, false)? }
+            if c == 0u64 { c = mh_check_iter_parity(mem, st, ts, bs, b"a_005", b"", ScanBounds.From, 250u64, false)? }
+            if c == 0u64 { c = mh_check_iter_parity(mem, st, ts, bs, b"", b"pfx00000_004", ScanBounds.To, 250u64, false)? }
+            if c == 0u64 { c = mh_check_iter_parity(mem, st, ts, bs, b"a_003", b"pfx00000_005", ScanBounds.Range, 250u64, false)? }
+            if c == 0u64 { c = mh_check_iter_parity(mem, st, ts, bs, b"", b"", ScanBounds.All, 1000u64, false)? }
+            if c == 0u64 { c = mh_check_iter_parity(mem, st, ts, bs, b"", b"", ScanBounds.All, 0u64, false)? }
+            c
+        }
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    provide { std.sys.Fs.Empty } {
+        close_all_tables(move tables)
+        close_all_blobs(move blobs)
+    }
+    if err is .Some(e) { fail e }
+    code
+}
+
+test "merge heap matches linear pick across K=1,4,5,16,32 overlapping SSTs" {
+    assert mh_run_overlap_case(1u64)? == 0u64
+    assert mh_run_overlap_case(4u64)? == 0u64
+    assert mh_run_overlap_case(5u64)? == 0u64
+    assert mh_run_overlap_case(16u64)? == 0u64
+    assert mh_run_overlap_case(32u64)? == 0u64
+}
+
+test "merge heap matches linear pick on equal-key equal-seq ties and reverse order" {
+    let st: ManifestState = ManifestState.empty()
+    let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    let blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
+    let code: u64 = 0u64
+    let err: Option<Error> = try {
+        // 12 SSTs with equal (key, seq) ties across different cursor indices: smallest index wins.
+        for t: u64 in 0u64..12u64 {
+            let sb: SstBuilder = SstBuilder.new(SstOptions { compression: CompressionKind.None })?
+            let rev: Vec<u8> = mh_key("rev_", 11u64 - t)
+            let rv: Vec<u8> = std.bytes.of_str("r_${t}")
+            sb.add(rev.view_of(), 5u64, ValueKind.Put, rv.view_of())?
+            if t == 2u64 {
+                sb.add(b"tie_del", 77u64, ValueKind.Delete, b"")?
+            } else if t == 5u64 || t == 9u64 {
+                let vd: Vec<u8> = std.bytes.of_str("put_${t}")
+                sb.add(b"tie_del", 77u64, ValueKind.Put, vd.view_of())?
+            }
+            if t == 1u64 {
+                sb.add(b"tie_put", 77u64, ValueKind.Put, b"win_1")?
+            } else if t == 6u64 {
+                sb.add(b"tie_put", 77u64, ValueKind.Delete, b"")?
+            } else if t == 10u64 {
+                sb.add(b"tie_put", 77u64, ValueKind.Put, b"lose_10")?
+            }
+            let vt: Vec<u8> = std.bytes.of_str("tie_${t}")
+            sb.add(b"tie_same", 99u64, ValueKind.Put, vt.view_of())?
+            mh_finish_sst(move sb, (t + 1u64).to_u32(), mut st, mut tables)
+        }
+        code = provide { std.sys.Fs.Empty, Arena } {
+            let ts: [OpenTable] = tables.view_linear()
+            let bs: [OpenBlob] = blobs.view_linear()
+            let mem: MemTable = MemTable.new()
+            let c: u64 = mh_check_iter_parity(mem, st, ts, bs, b"", b"", ScanBounds.All, MAX_SEQ, true)?
+            if c == 0u64 {
+                let it: MergeIter = merge_iter_open(mem, st, ts, bs, b"", b"", ScanBounds.All, MAX_SEQ)?
+                let saw_tie_del: bool = false
+                let saw_tie_put: bool = false
+                let saw_tie_same: bool = false
+                while merge_iter_valid(it) {
+                    if std.bytes.eq(merge_iter_key_view(it), b"tie_del") { saw_tie_del = true }
+                    if std.bytes.eq(merge_iter_key_view(it), b"tie_put") {
+                        saw_tie_put = std.bytes.eq(merge_iter_val_view(it), b"win_1")
+                    }
+                    if std.bytes.eq(merge_iter_key_view(it), b"tie_same") {
+                        saw_tie_same = std.bytes.eq(merge_iter_val_view(it), b"tie_0")
+                    }
+                    merge_iter_step(mut it, mem, ts, bs)?
+                }
+                if saw_tie_del || !saw_tie_put || !saw_tie_same { c = 20u64 }
+                // Stepping again after exhaustion stays invalid with an empty heap.
+                merge_iter_step(mut it, mem, ts, bs)?
+                if merge_iter_valid(it) || it.heap.len() != 0u64 { c = 21u64 }
+            }
+            if c == 0u64 {
+                // Reverse-ordered SSTs stopped at a mid-range upper bound stay invalid on repeat step.
+                let it2: MergeIter = merge_iter_open(mem, st, ts, bs, b"", b"rev_004", ScanBounds.To, MAX_SEQ)?
+                let cnt: u64 = 0u64
+                while merge_iter_valid(it2) {
+                    cnt += 1u64
+                    merge_iter_step(mut it2, mem, ts, bs)?
+                }
+                merge_iter_step(mut it2, mem, ts, bs)?
+                if cnt != 4u64 || merge_iter_valid(it2) { c = 22u64 }
+            }
+            c
+        }
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    provide { std.sys.Fs.Empty } {
+        close_all_tables(move tables)
+        close_all_blobs(move blobs)
+    }
+    if err is .Some(e) { fail e }
+    assert code == 0u64
+}
+
+test "merge heap skips invalid cursors and matches pick_min_sst_cursor on every refresh" {
+    let st: ManifestState = ManifestState.empty()
+    let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    let code: u64 = 0u64
+    let err: Option<Error> = try {
+        mh_push_pair(b"pfx00000_b", 10u64, b"1b", b"z_end", 1u64, b"1z", 1u32, mut st, mut tables)?
+        mh_push_single(b"same_key", 50u64, ValueKind.Put, b"idx3", 2u32, mut st, mut tables)?
+        mh_push_pair(b"pfx00000_a", 10u64, b"4a", b"same_key", 40u64, b"idx4", 3u32, mut st, mut tables)?
+        mh_push_single(b"same_key", 50u64, ValueKind.Put, b"idx6", 4u32, mut st, mut tables)?
+        code = provide { std.sys.Fs.Empty, Arena } {
+            let ts: [OpenTable] = tables.view_linear()
+            let c: u64 = 0u64
+            // All-invalid cursor list builds an empty heap, and refreshing it is a no-op.
+            let all_inv: Vec<SstCursor> = Vec.new<SstCursor>()
+            for _i: u64 in 0u64..6u64 {
+                all_inv.push(SstCursor { table_slot: 0u64, it: TableIter.new_raw() })
+            }
+            let empty_h: Vec<u64> = sst_heap_build(all_inv.view_of())
+            sst_heap_refresh_root(mut empty_h, all_inv.view_of())
+            if empty_h.len() != 0u64 { c = 1u64 }
+
+            // Mix 4 invalid cursors (0, 2, 5, 7) with 4 valid cursors (1, 3, 4, 6).
+            if c == 0u64 {
+                let cursors: Vec<SstCursor> = Vec.new<SstCursor>()
+                cursors.push(SstCursor { table_slot: 0u64, it: TableIter.new_raw() })
+                let it0: TableIter = TableIter.new_raw()
+                table_iter_seek_first_parts(mut it0, ts[0u64].backing, ts[0u64].meta)?
+                cursors.push(SstCursor { table_slot: 0u64, it: it0 })
+                cursors.push(SstCursor { table_slot: 0u64, it: TableIter.new_raw() })
+                let it1: TableIter = TableIter.new_raw()
+                table_iter_seek_first_parts(mut it1, ts[1u64].backing, ts[1u64].meta)?
+                cursors.push(SstCursor { table_slot: 1u64, it: it1 })
+                let it2: TableIter = TableIter.new_raw()
+                table_iter_seek_first_parts(mut it2, ts[2u64].backing, ts[2u64].meta)?
+                cursors.push(SstCursor { table_slot: 2u64, it: it2 })
+                cursors.push(SstCursor { table_slot: 0u64, it: TableIter.new_raw() })
+                let it3: TableIter = TableIter.new_raw()
+                table_iter_seek_first_parts(mut it3, ts[3u64].backing, ts[3u64].meta)?
+                cursors.push(SstCursor { table_slot: 3u64, it: it3 })
+                cursors.push(SstCursor { table_slot: 0u64, it: TableIter.new_raw() })
+
+                let heap: Vec<u64> = sst_heap_build(cursors.view_of())
+                if heap.len() != 4u64 || !mh_heap_ok(heap.view_of(), cursors.view_of()) { c = 2u64 }
+                let popped: u64 = 0u64
+                while c == 0u64 && heap.len() > 0u64 {
+                    let want: u64 = pick_min_sst_cursor(cursors.view_of())
+                    if heap[0u64] != want { c = 3u64 }
+                    if c == 0u64 {
+                        let slot: u64 = cursors[want].table_slot
+                        table_iter_next_parts(mut cursors[want].it, ts[slot].backing, ts[slot].meta)?
+                        sst_heap_refresh_root(mut heap, cursors.view_of())
+                        if !mh_heap_ok(heap.view_of(), cursors.view_of()) { c = 4u64 }
+                        popped += 1u64
+                    }
+                }
+                if c == 0u64 && popped != 6u64 { c = 5u64 }
+                if c == 0u64 && pick_min_sst_cursor(cursors.view_of()) != cursors.len() { c = 6u64 }
+            }
+            c
+        }
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    provide { std.sys.Fs.Empty } { close_all_tables(move tables) }
+    if err is .Some(e) { fail e }
+    assert code == 0u64
+}
+
+test "merge heap stops before corrupt block at hi and evicts invalidated cursor on fault" {
+    let st: ManifestState = ManifestState.empty()
+    let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    let blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
+    let code: u64 = 0u64
+    let err: Option<Error> = try {
+        mh_push_single(b"a0", 1u64, ValueKind.Put, b"v", 1u32, mut st, mut tables)?
+        let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 160u64, compression: CompressionKind.None })?
+        let val: Vec<u8> = Vec.filled<u8>(80u64, 'v')
+        sb.add(b"b0", 1u64, ValueKind.Put, val.view_of())?
+        sb.add(b"b1", 2u64, ValueKind.Put, val.view_of())?
+        sb.add(b"b2", 3u64, ValueKind.Put, val.view_of())?
+        let built: BuiltSst = SstBuilder.finish_built(move sb)
+        let meta: TableMeta = built.meta
+        let seal: [u8; 32] = built.seal
+        let raw: Vec<u8> = match BuiltSst.into_memory_bytes(move built) {
+            Option.Some { value } => value
+            Option.None => { assert false; Vec.new<u8>() }
+        }
+        if meta.block_count != 2u32 { code = 1u64 }
+        if code == 0u64 {
+            let row1_off: u64 = meta.index_off + FANOUT_BYTES + BLOCK_INDEX_ROW_LEN
+            let b1_off: u64 = std.bytes.load_u64_le(raw.view_of(), row1_off + 8u64)
+            if b1_off == 0u64 || b1_off >= meta.filter_off { code = 2u64 }
+            else { raw[b1_off] = raw[b1_off] ^ 0xffu8 }
+        }
+        tables.push_linear(OpenTable { id: 2u32, backing: backing_from_mem(move raw), meta, bit_off: 0u64 })
+        st.levels[0u64].push(SstFileMeta {
+            id: 2u32, level: 0u8, file_size: meta.file_len, entries: 3u64, min_seq: 1u64, max_seq: 3u64,
+            min_key: owned_vec(b"b0"), max_key: owned_vec(b"b2"), seal,
+        })
+        mh_push_pair(b"a1", 1u64, b"v", b"c0", 1u64, b"v", 3u32, mut st, mut tables)?
+        mh_push_pair(b"a2", 1u64, b"v", b"c1", 1u64, b"v", 4u32, mut st, mut tables)?
+        mh_push_pair(b"a3", 1u64, b"v", b"c2", 1u64, b"v", 5u32, mut st, mut tables)?
+        mh_push_pair(b"a4", 1u64, b"v", b"c3", 1u64, b"v", 6u32, mut st, mut tables)?
+
+        if code == 0u64 {
+            code = provide { std.sys.Fs.Empty, Arena } {
+                let ts: [OpenTable] = tables.view_linear()
+                let bs: [OpenBlob] = blobs.view_linear()
+                let mem: MemTable = MemTable.new()
+                let c: u64 = 0u64
+                let bounded: Vec<Entry> = merge_scan_vec(mem, st, ts, bs, b"a0", b"b1", ScanBounds.Range, MAX_SEQ)?
+                if bounded.len() != 6u64 { c = 3u64 }
+
+                if c == 0u64 {
+                    let it: MergeIter = merge_iter_open(mem, st, ts, bs, b"", b"", ScanBounds.All, MAX_SEQ)?
+                    if it.cursors.len() != 6u64 || it.heap.len() != 5u64 { c = 4u64 }
+                    let saw_corrupt: bool = false
+                    let steps: u64 = 0u64
+                    while c == 0u64 && merge_iter_valid(it) && steps < 20u64 {
+                        steps += 1u64
+                        let sr: Option<Error> = try {
+                            merge_iter_step(mut it, mem, ts, bs)?
+                            Option<Error>.None
+                        } catch { e => Option<Error>.Some { value: e } }
+                        if sr is .Some(fe) {
+                            if !(fe is Error.Corrupt) { c = 5u64 }
+                            else { saw_corrupt = true }
+                            break
+                        }
+                    }
+                    if c == 0u64 && (!saw_corrupt || merge_iter_valid(it) || it.heap.len() != 4u64) { c = 6u64 }
+                    if c == 0u64 && !mh_heap_ok(it.heap.view_of(), it.cursors.view_of()) { c = 7u64 }
+                    if c == 0u64 {
+                        // Remaining valid cursors still drain cleanly after the corrupt cursor was dropped.
+                        let tail: u64 = 0u64
+                        loop {
+                            merge_iter_step(mut it, mem, ts, bs)?
+                            if !merge_iter_valid(it) { break }
+                            if tail >= 4u64 { c = 8u64; break }
+                            let want_k: Vec<u8> = std.bytes.of_str("c${tail}")
+                            if !std.bytes.eq(merge_iter_key_view(it), want_k.view_of()) { c = 9u64; break }
+                            tail += 1u64
+                        }
+                        if c == 0u64 && (tail != 4u64 || it.heap.len() != 0u64) { c = 8u64 }
+                    }
+                }
+                c
+            }
+        }
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    provide { std.sys.Fs.Empty } {
+        close_all_tables(move tables)
+        close_all_blobs(move blobs)
+    }
+    if err is .Some(e) { fail e }
+    assert code == 0u64
+}

@@ -1,0 +1,887 @@
+/// Source-comment anchor resolution (`// ctgrind:allow(<id>)`) for `tools/ctgrind`.
+///
+/// Replaces raw `file.blood:NNN` line literals in `valgrind.blood` so unrelated edits above
+/// `rsa_private_validate` never drift rule #6, while staying fail-closed on missing, duplicate,
+/// colliding, relocated (outside the enclosing function body), or mismatched-statement anchors.
+/// Only plain `//` line comments are recognized (`///` doc comments and `/* */` are ignored).
+namespace ctgrind;
+
+/// Resolved 1-based line numbers in `pkg/tls/rsa_sign.blood`. A zero-initialized value matches no
+/// frame (fail closed).
+@derive(Eq)
+priv struct RsaAnchors {
+    priv is_zero_line: u64,
+    priv validate_zero_lines: [u64; 9],
+}
+
+priv fn empty_rsa_anchors() -> RsaAnchors {
+    RsaAnchors { is_zero_line: 0, validate_zero_lines: [0; 9] }
+}
+
+/// Resolved 1-based line numbers for `TlsRecordOpen` post-auth validation:
+/// - `post_auth_lines`: `[rec_last_nonzero, RecordKind.from_code, ChangeCipherSpec, ApplicationData]`
+///   strictly inside `HalfConn.open` after `h.key.open(...)` in `pkg/tls/record.blood`.
+/// - `valid_call_lines`: `[aes_ok, cc_ok, cc_mtu_ok, aes256_ok]` valid-tag `.open(...)` call sites
+///   strictly inside `audit_tls_record_open` in `tools/ctgrind/harness/tls.blood`.
+/// Zero-initialized values match no frame (fail closed).
+@derive(Eq, Copy)
+priv struct RecordOpenAnchors {
+    priv post_auth_lines: [u64; 4],
+    priv valid_call_lines: [u64; 4],
+}
+
+priv fn empty_record_open_anchors() -> RecordOpenAnchors {
+    RecordOpenAnchors { post_auth_lines: [0; 4], valid_call_lines: [0; 4] }
+}
+
+/// Combined dynamic source anchors for all anchored known-leak suites.
+@derive(Eq)
+priv struct KnownAnchors {
+    priv rsa: RsaAnchors,
+    priv rec_open: RecordOpenAnchors,
+}
+
+priv fn empty_known_anchors() -> KnownAnchors {
+    KnownAnchors { rsa: empty_rsa_anchors(), rec_open: empty_record_open_anchors() }
+}
+
+
+priv const RSA_VALIDATE_ZERO_IDS: [str; 9] = [
+    "rsa_validate_zero_d", "rsa_validate_zero_dp", "rsa_validate_zero_dq",
+    "rsa_validate_zero_qinv", "rsa_validate_zero_pq1", "rsa_validate_zero_edp",
+    "rsa_validate_zero_edq", "rsa_validate_zero_ed_p1", "rsa_validate_zero_ed_q1",
+]
+
+// Expected first-operand identifier per ID. The last four (`edp`, `edq`, `ed_p1`, `ed_q1`) all
+// check `rem` and share rule #6's cap, so swapping those four IDs does not widen the allowlist.
+priv const RSA_VALIDATE_ZERO_ARGS: [str; 9] = [
+    "da", "dpa", "dqa", "qia", "p1", "rem", "rem", "rem", "rem",
+]
+
+priv struct AnchorHit { priv line_no: u64, priv prev_byte: u8, priv code: Vec<u8> }
+
+@derive(Copy)
+priv struct LexState {
+    priv block_depth: u64,
+    priv in_str: bool,
+    priv brace_depth: u64,
+    priv last_code_byte: u8,
+    priv saw_unsupported: bool,
+}
+
+@derive(Copy)
+priv struct LineScan { priv comment_at: u64, priv saw_open: bool, priv open_code_col: u64, priv closed_to_zero: bool, priv close_code_col: u64 }
+
+priv fn new_lex_state() -> LexState {
+    LexState { block_depth: 0, in_str: false, brace_depth: 0, last_code_byte: 0, saw_unsupported: false }
+}
+
+/// Scans `line` tracking nested `/* ... */` comments, `"..."` strings (across lines), ASCII char
+/// literals (`'x'` and `'\x'`), unquoted `{`/`}` brace depth, and `last_code_byte` (last
+/// non-whitespace executable byte across lines). String interpolations (`${...}`) and unsupported
+/// single-quote forms (e.g. `'\u{...}'` or non-ASCII char literals) set `saw_unsupported` so
+/// callers fail closed. Appends executable code bytes (replacing stripped literals/comments with
+/// `' '` so adjacent tokens never glue) to `code_out`.
+priv fn scan_line_code(line: str, in_body: bool, mut st: LexState, mut code_out: std.bytes.Bytes) -> LineScan {
+    let n = line.len()
+    let i: u64 = 0
+    let saw_open = in_body
+    let open_code_col: u64 = 0
+    let closed_to_zero = false
+    let close_code_col: u64 = 0
+    if has_disallowed_ctrl(line) {
+        st.saw_unsupported = true
+        return LineScan { comment_at: n, saw_open, open_code_col, closed_to_zero, close_code_col }
+    }
+    while i < n {
+        let b = line.byte(i)
+        if st.block_depth > 0 {
+            if b == '/' && i + 1 < n && line.byte(i + 1) == '*' { st.block_depth += 1; i += 2 }
+            else if b == '*' && i + 1 < n && line.byte(i + 1) == '/' { st.block_depth -= 1; i += 2 }
+            else { i += 1 }
+        } else if st.in_str {
+            if b == '\\' {
+                if i + 1 < n {
+                    i += 2
+                } else {
+                    st.saw_unsupported = true
+                    return LineScan { comment_at: n, saw_open, open_code_col, closed_to_zero, close_code_col }
+                }
+            } else if b == 0x24u8 && i + 1 < n && line.byte(i + 1) == '{' {
+                st.saw_unsupported = true
+                return LineScan { comment_at: n, saw_open, open_code_col, closed_to_zero, close_code_col }
+            } else {
+                if b == '"' { st.in_str = false; code_out.push_byte(' ') }
+                i += 1
+            }
+        } else if is_raw_str_opener(line, i) {
+            st.saw_unsupported = true
+            return LineScan { comment_at: n, saw_open, open_code_col, closed_to_zero, close_code_col }
+        } else if b == '"' {
+            if i + 2 < n && line.byte(i + 1) == '"' && line.byte(i + 2) == '"' {
+                st.saw_unsupported = true
+                return LineScan { comment_at: n, saw_open, open_code_col, closed_to_zero, close_code_col }
+            }
+            st.in_str = true
+            st.last_code_byte = '"'
+            code_out.push_byte(' ')
+            i += 1
+        } else if b == '\'' {
+            if i + 3 < n && line.byte(i + 1) == '\\' && line.byte(i + 2) < 128 && line.byte(i + 3) == '\'' {
+                st.last_code_byte = '\''
+                code_out.push_byte(' ')
+                i += 4
+            } else if i + 2 < n && line.byte(i + 1) != '\\' && line.byte(i + 1) < 128 && line.byte(i + 2) == '\'' {
+                st.last_code_byte = '\''
+                code_out.push_byte(' ')
+                i += 3
+            } else {
+                st.saw_unsupported = true
+                return LineScan { comment_at: n, saw_open, open_code_col, closed_to_zero, close_code_col }
+            }
+        } else if b == '/' && i + 1 < n && line.byte(i + 1) == '*' {
+            st.block_depth += 1
+            code_out.push_byte(' ')
+            i += 2
+        } else if b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            return LineScan { comment_at: i, saw_open, open_code_col, closed_to_zero, close_code_col }
+        } else {
+            let col = code_out.len()
+            if b == '{' {
+                if !saw_open { open_code_col = col }
+                st.brace_depth += 1
+                saw_open = true
+            } else if b == '}' {
+                if st.brace_depth == 0 {
+                    st.saw_unsupported = true
+                    return LineScan { comment_at: n, saw_open, open_code_col, closed_to_zero, close_code_col }
+                }
+                st.brace_depth -= 1
+                if saw_open && st.brace_depth == 0 && !closed_to_zero {
+                    closed_to_zero = true
+                    close_code_col = col
+                }
+            }
+            if !is_ws(b) { st.last_code_byte = b }
+            code_out.push_byte(b)
+            i += 1
+        }
+    }
+    LineScan { comment_at: n, saw_open, open_code_col, closed_to_zero, close_code_col }
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// True when `line` contains any C0 control byte other than HT (`0x09`) — in particular bare CR
+/// (`0x0d`), VT (`0x0b`), and FF (`0x0c`). `lex_skip` ends `//` comments on CR (while line numbers
+/// count only LF) and treats VT/FF as whitespace (unlike `is_ws`), so any occurrence anywhere on a
+/// line (including inside comments and string literals) fails closed.
+priv fn has_disallowed_ctrl(line: str) -> bool {
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if b < 0x20u8 && b != '\t' { return true }
+    }
+    false
+}
+
+/// True when `line[i..]` starts a Blood raw string (`r"` or `r#+#*"`, not preceded by an
+/// identifier byte, matching `parse_lex.blood` / `raw_string_quote`; raw identifiers `r#ident`
+/// have an identifier byte after `#` and return `false`). Blood's lexer has no `br"` or `cr"`
+/// raw-string prefixes (`lex_one` only matches `r"`/`r#+"`, `b"`, and `c"`; `br"` lexes as a
+/// tagged word followed by an ordinary string).
+priv fn is_raw_str_opener(line: str, i: u64) -> bool {
+    let n = line.len()
+    if line.byte(i) != 'r' { return false }
+    if i > 0 && (is_ident_byte(line.byte(i - 1)) || line.byte(i - 1) >= 128u8) { return false }
+    let j = i + 1
+    while j < n && line.byte(j) == '#' { j += 1 }
+    j < n && line.byte(j) == '"'
+}
+
+priv fn anchor_skip_ws(code: [u8], start: u64) -> u64 {
+    let i = start
+    while i < code.len && is_ws(code[i]) { i += 1 }
+    i
+}
+
+/// Counts unqualified calls `callee (` in comment-stripped `code`, allowing whitespace between
+/// `callee` and `(` and rejecting `.` or `:` immediately preceding `callee` (using `prev_byte`
+/// when `callee` is the first non-whitespace token on the line). When `want_arg` is non-empty,
+/// counts only calls whose entire first argument (before `,` or `)`, trimmed) equals `want_arg`.
+priv fn code_count_calls(code: [u8], prev_byte: u8, callee: str, want_arg: str) -> u64 {
+    let cb: [u8] = callee
+    let ab: [u8] = want_arg
+    let n = code.len
+    let m = cb.len
+    if m == 0 { return 0 }
+    let count: u64 = 0
+    let before: u8 = prev_byte
+    let i: u64 = 0
+    while i + m <= n {
+        if before != '.' && before != ':'
+            && std.bytes.eq(code[i..i + m], cb)
+            && (i == 0 || !is_ident_byte(code[i - 1]))
+            && (i + m == n || !is_ident_byte(code[i + m]))
+        {
+            let p = anchor_skip_ws(code, i + m)
+            if p < n && code[p] == '(' {
+                if ab.len == 0 {
+                    count += 1
+                } else {
+                    let a0 = anchor_skip_ws(code, p + 1)
+                    if a0 + ab.len <= n && std.bytes.eq(code[a0..a0 + ab.len], ab) {
+                        let a1 = anchor_skip_ws(code, a0 + ab.len)
+                        if a1 < n && (code[a1] == ',' || code[a1] == ')') { count += 1 }
+                    }
+                }
+            }
+        }
+        if !is_ws(code[i]) { before = code[i] }
+        i += 1
+    }
+    count
+}
+
+priv fn comment_anchor_id(comment: str) -> Option<(u64, u64)> {
+    let n = comment.len()
+    let p: u64 = 2
+    while p < n && is_ws(comment.byte(p)) { p += 1 }
+    let .Some(id_start) = expect_lit_at(comment, p, "ctgrind:allow(") else { return .None }
+    let close = std.text.find_byte_in(comment, id_start, n, ')')
+    if close >= n { return .None }
+    let after = close + 1
+    if after < n && !is_ws(comment.byte(after)) { return .None }
+    .Some((id_start, close))
+}
+
+priv fn comment_has_anchor(comment: str, id: str) -> bool {
+    let n = comment.len()
+    let p: u64 = 2
+    while p < n && is_ws(comment.byte(p)) { p += 1 }
+    let .Some(id_start) = expect_lit_at(comment, p, "ctgrind:allow(") else { return false }
+    let .Some(id_end) = expect_lit_at(comment, id_start, id) else { return false }
+    if id_end >= n || comment.byte(id_end) != ')' { return false }
+    let after = id_end + 1
+    after == n || is_ws(comment.byte(after))
+}
+
+priv fn find_anchor_hit(src: str, id: str) -> Result<AnchorHit, str> {
+    let n = src.len()
+    let pos: u64 = 0
+    let line_no: u64 = 0
+    let st = new_lex_state()
+    let found_line: u64 = 0
+    let found_prev: u8 = 0
+    let found_code: Vec<u8> = []
+    let code_buf = std.bytes.Bytes.with_capacity(256)
+    while pos < n {
+        line_no += 1
+        let nl = std.text.find_byte_in(src, pos, n, '\n')
+        let hi = if nl < n && nl > pos && src.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let line = src[pos..hi]
+        let prev_byte = st.last_code_byte
+        code_buf.clear()
+        let sc = scan_line_code(line, false, mut st, mut code_buf)
+        if st.saw_unsupported { return .Err("unsupported literal, control character, or interpolation near line $line_no") }
+        if sc.comment_at < line.len() && comment_has_anchor(line[sc.comment_at..line.len()], id) {
+            if found_line != 0 { return .Err("duplicate // ctgrind:allow($id) anchor (lines $found_line and $line_no)") }
+            found_line = line_no
+            found_prev = prev_byte
+            found_code = std.slice.to_vec(code_buf.view_of())
+        }
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    if st.in_str || st.block_depth != 0 || st.brace_depth != 0 {
+        .Err("unterminated literal, comment, or brace in source")
+    } else if found_line == 0 {
+        .Err("missing // ctgrind:allow($id) anchor")
+    } else {
+        .Ok(AnchorHit { line_no: found_line, prev_byte: found_prev, code: move found_code })
+    }
+}
+
+@derive(Copy)
+priv struct FnSpan { priv sig_line: u64, priv open_line: u64, priv open_code_col: u64, priv close_line: u64, priv close_code_col: u64 }
+
+/// Matches `priv` ws `fn` ws `name` ws `(` starting at `pos` in comment-stripped `code`,
+/// returning the byte index immediately after `(` (with identifier boundaries on `priv`/`fn`/`name`).
+priv fn match_fn_decl_at(code: [u8], pos: u64, name: [u8]) -> Option<u64> {
+    let n = code.len
+    if pos + 4 > n || !std.bytes.eq(code[pos..pos + 4], "priv") { return .None }
+    if pos > 0 && is_ident_byte(code[pos - 1]) { return .None }
+    if pos + 4 == n || !is_ws(code[pos + 4]) { return .None }
+    let p1 = anchor_skip_ws(code, pos + 4)
+    if p1 + 2 > n || !std.bytes.eq(code[p1..p1 + 2], "fn") { return .None }
+    if p1 + 2 == n || !is_ws(code[p1 + 2]) { return .None }
+    let p2 = anchor_skip_ws(code, p1 + 2)
+    if p2 + name.len > n || !std.bytes.eq(code[p2..p2 + name.len], name) { return .None }
+    let p3 = anchor_skip_ws(code, p2 + name.len)
+    if p3 >= n || code[p3] != '(' { return .None }
+    .Some(p3 + 1)
+}
+
+priv fn count_fn_decls(code: [u8], name: [u8]) -> u64 {
+    let c: u64 = 0
+    for i in 0u64..code.len {
+        if match_fn_decl_at(code, i, name) is .Some(_) { c += 1 }
+    }
+    c
+}
+
+/// True when `code` contains a `;` or `fn` keyword outside `(...)` and `[...]` (so array types
+/// like `[u64; 66]` pass while a bodyless declaration terminated by `;` or a second `fn` fails).
+priv fn has_top_decl_break(code: [u8], mut p: u64, mut k: u64) -> bool {
+    let n = code.len
+    let i: u64 = 0
+    while i < n {
+        let b = code[i]
+        if b == '(' { p += 1 }
+        else if b == ')' && p > 0 { p -= 1 }
+        else if b == '[' { k += 1 }
+        else if b == ']' && k > 0 { k -= 1 }
+        else if p == 0 && k == 0 {
+            if b == ';' { return true }
+            if b == 'f' && i + 1 < n && code[i + 1] == 'n'
+                && (i == 0 || !is_ident_byte(code[i - 1]))
+                && (i + 2 == n || !is_ident_byte(code[i + 2]))
+            { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv struct FnTracker {
+    priv active_sig: u64,
+    priv active_open: u64,
+    priv active_open_col: u64,
+    priv active_p: u64,
+    priv active_k: u64,
+    priv res: FnSpan,
+}
+
+priv fn new_fn_tracker() -> FnTracker {
+    FnTracker {
+        active_sig: 0, active_open: 0, active_open_col: 0, active_p: 0, active_k: 0,
+        res: FnSpan { sig_line: 0, open_line: 0, open_code_col: 0, close_line: 0, close_code_col: 0 },
+    }
+}
+
+/// Advances one top-level `priv fn <fn_name> (` span tracker across a single lexed line.
+/// Fails closed on any second, nested, shared-line, bodyless, or malformed declaration.
+/// When shared across multiple disjoint top-level trackers, the caller passes
+/// `any_in_body = (tr0.active_open != 0) || ...` to `scan_line_code`; at most one tracker can be
+/// inside a body or header because `pre_depth == 0` is required to enter and `has_top_decl_break`
+/// rejects a second `fn` before `{`.
+priv fn step_fn_tracker(mut tr: FnTracker, fn_name: str, line_no: u64, pre_depth: u64, sc: LineScan, code: [u8]) -> Result<(), str> {
+    let nb: [u8] = fn_name
+    let hits = count_fn_decls(code, nb)
+    if hits > 0 {
+        let lead = anchor_skip_ws(code, 0)
+        let .Some(after_sig) = match_fn_decl_at(code, lead, nb) else {
+            return .Err("ambiguous or duplicate `$fn_name` on line $line_no")
+        }
+        if hits > 1 || tr.active_sig != 0 || pre_depth != 0 || tr.res.sig_line != 0 {
+            return .Err("ambiguous or duplicate `$fn_name` on line $line_no")
+        }
+        tr.active_sig = line_no
+        tr.active_p = 1; tr.active_k = 0
+        let header_end = if sc.saw_open { sc.open_code_col } else { code.len }
+        if header_end < after_sig || has_top_decl_break(code[after_sig..header_end], mut tr.active_p, mut tr.active_k) {
+            return .Err("bodyless `$fn_name` on line $line_no")
+        }
+        if sc.saw_open {
+            if tr.active_p != 0 || tr.active_k != 0 { return .Err("unclosed `(` or `[` before `{` on line $line_no") }
+            tr.active_open = line_no; tr.active_open_col = sc.open_code_col
+        }
+        if sc.closed_to_zero {
+            tr.res = FnSpan { sig_line: tr.active_sig, open_line: tr.active_open, open_code_col: tr.active_open_col, close_line: line_no, close_code_col: sc.close_code_col }
+            tr.active_sig = 0; tr.active_open = 0
+        }
+    } else if tr.active_sig != 0 {
+        if tr.active_open == 0 {
+            let header_end = if sc.saw_open { sc.open_code_col } else { code.len }
+            if has_top_decl_break(code[0..header_end], mut tr.active_p, mut tr.active_k) { return .Err("bodyless `$fn_name` before line $line_no") }
+            if sc.saw_open {
+                if tr.active_p != 0 || tr.active_k != 0 { return .Err("unclosed `(` or `[` before `{` on line $line_no") }
+                tr.active_open = line_no; tr.active_open_col = sc.open_code_col
+            }
+        }
+        if sc.closed_to_zero {
+            tr.res = FnSpan { sig_line: tr.active_sig, open_line: tr.active_open, open_code_col: tr.active_open_col, close_line: line_no, close_code_col: sc.close_code_col }
+            tr.active_sig = 0; tr.active_open = 0
+        }
+    }
+    .Ok(())
+}
+
+priv fn finish_fn_tracker(tr: FnTracker, fn_name: str) -> Result<FnSpan, str> {
+    if tr.active_sig != 0 || tr.res.sig_line == 0 {
+        .Err("missing top-level function `$fn_name`")
+    } else {
+        .Ok(tr.res)
+    }
+}
+
+/// Resolves all 10 `pkg/tls/rsa_sign.blood` anchors and both enclosing function spans in a single
+/// lexing pass, verifying every line is distinct, pinning `rsa_ct_is_zero` to its unique one-line
+/// top-level definition calling `mont_is_zero(` (with no trailing code after its closing `}`), and
+/// pinning all 9 `rsa_validate_zero_*` anchors to their exact `rsa_ct_is_zero(<arg>, ...)` call
+/// lines and counts strictly inside `rsa_private_validate`'s body.
+priv fn load_rsa_anchors(src: str) -> Result<RsaAnchors, str> {
+    let n = src.len()
+    let pos: u64 = 0
+    let line_no: u64 = 0
+    let st = new_lex_state()
+    let z_tr = new_fn_tracker()
+    let v_tr = new_fn_tracker()
+    let zh = AnchorHit { line_no: 0, prev_byte: 0, code: [] }
+    let vhits: Vec<AnchorHit> = Vec.with_capacity(9)
+    for _ in 0u64..9u64 { vhits.push(AnchorHit { line_no: 0, prev_byte: 0, code: [] }) }
+    let code_buf = std.bytes.Bytes.with_capacity(256)
+    while pos < n {
+        line_no += 1
+        let nl = std.text.find_byte_in(src, pos, n, '\n')
+        let hi = if nl < n && nl > pos && src.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let line = src[pos..hi]
+        let pre_depth = st.brace_depth
+        let prev_byte = st.last_code_byte
+        let any_in_body = z_tr.active_open != 0 || v_tr.active_open != 0
+        code_buf.clear()
+        let sc = scan_line_code(line, any_in_body, mut st, mut code_buf)
+        if st.saw_unsupported { return .Err("unsupported literal, control character, or interpolation near line $line_no") }
+        let code = code_buf.view_of()
+        step_fn_tracker(mut z_tr, "rsa_ct_is_zero", line_no, pre_depth, sc, code)?
+        step_fn_tracker(mut v_tr, "rsa_private_validate", line_no, pre_depth, sc, code)?
+        if sc.comment_at < line.len() {
+            let comment = line[sc.comment_at..line.len()]
+            match comment_anchor_id(comment) {
+                .Some((id_lo, id_hi)) => {
+                    let aid = comment[id_lo..id_hi]
+                    if aid == "rsa_ct_is_zero" {
+                        if zh.line_no != 0 { return .Err("duplicate // ctgrind:allow(rsa_ct_is_zero) anchor (lines ${zh.line_no} and $line_no)") }
+                        zh = AnchorHit { line_no, prev_byte, code: std.slice.to_vec(code) }
+                    } else {
+                        for i in 0u64..9u64 {
+                            if aid == RSA_VALIDATE_ZERO_IDS[i] {
+                                let prev_line = vhits[i].line_no
+                                if prev_line != 0 { return .Err("duplicate // ctgrind:allow($aid) anchor (lines $prev_line and $line_no)") }
+                                vhits[i] = AnchorHit { line_no, prev_byte, code: std.slice.to_vec(code) }
+                                break
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    if st.in_str || st.block_depth != 0 || st.brace_depth != 0 {
+        return .Err("unterminated literal, comment, or brace in source")
+    }
+    if zh.line_no == 0 { return .Err("missing // ctgrind:allow(rsa_ct_is_zero) anchor") }
+    let zspan = finish_fn_tracker(z_tr, "rsa_ct_is_zero")?
+    let zcode = zh.code.view_of()
+    if zh.line_no != zspan.sig_line || zh.line_no != zspan.open_line || zh.line_no != zspan.close_line
+        || zspan.close_code_col >= zcode.len || zspan.open_code_col >= zspan.close_code_col
+        || anchor_skip_ws(zcode, zspan.close_code_col + 1) != zcode.len
+        || code_count_calls(zcode, zh.prev_byte, "mont_is_zero", "") != 1
+        || code_count_calls(zcode[zspan.open_code_col + 1..zspan.close_code_col], '{', "mont_is_zero", "") != 1
+    {
+        return .Err("rsa_ct_is_zero anchor (line ${zh.line_no}) must sit alone on the single-line priv fn rsa_ct_is_zero( / mont_is_zero( definition")
+    }
+    let vspan = finish_fn_tracker(v_tr, "rsa_private_validate")?
+    let lines: [u64; 9] = [0; 9]
+    for i in 0u64..9u64 {
+        let id = RSA_VALIDATE_ZERO_IDS[i]
+        let arg = RSA_VALIDATE_ZERO_ARGS[i]
+        let want_calls: u64 = if id == "rsa_validate_zero_pq1" { 2 } else { 1 }
+        if vhits[i].line_no == 0 { return .Err("missing // ctgrind:allow($id) anchor") }
+        let h_line = vhits[i].line_no
+        let h_prev = vhits[i].prev_byte
+        let code = vhits[i].code.view_of()
+        if h_line <= vspan.open_line || h_line >= vspan.close_line {
+            return .Err("anchor $id (line $h_line) must sit inside rsa_private_validate body (${vspan.open_line}..${vspan.close_line})")
+        }
+        if code_count_calls(code, h_prev, "rsa_ct_is_zero", "") != want_calls
+            || code_count_calls(code, h_prev, "rsa_ct_is_zero", arg) != 1
+        {
+            return .Err("anchor $id (line $h_line) must have $want_calls rsa_ct_is_zero( call(s) checking $arg")
+        }
+        if want_calls == 2 && code_count_calls(code, h_prev, "rsa_ct_is_zero", "q1") != 1 {
+            return .Err("anchor $id (line $h_line) must also check rsa_ct_is_zero(q1)")
+        }
+        if h_line == zh.line_no {
+            return .Err("anchor $id (line $h_line) collides with rsa_ct_is_zero")
+        }
+        for j in 0u64..i {
+            if lines[j] == h_line {
+                return .Err("anchor $id (line $h_line) collides with ${RSA_VALIDATE_ZERO_IDS[j]}")
+            }
+        }
+        lines[i] = h_line
+    }
+    .Ok(RsaAnchors { is_zero_line: zh.line_no, validate_zero_lines: lines })
+}
+
+priv fn frame_is_inlined_at(frame: str, want_file: str, line_no: u64) -> bool {
+    line_no > 0 && frame == "UnknownInlinedFun ($want_file:$line_no)"
+}
+
+priv fn is_rsa_validate_zero_site(frame: str, anchors: RsaAnchors) -> bool {
+    for i in 0u64..9u64 {
+        if frame_is_inlined_at(frame, "rsa_sign.blood", anchors.validate_zero_lines[i]) { return true }
+    }
+    false
+}
+
+priv const RECORD_OPEN_VALID_VARS: [str; 4] = [
+    "aes_ok", "cc_ok", "cc_mtu_ok", "aes256_ok",
+]
+
+/// Counts occurrences of `needle` with identifier boundaries in comment-stripped `code`.
+priv fn code_count_token(code: [u8], needle: str) -> u64 {
+    let nb: [u8] = needle
+    let n = code.len
+    let m = nb.len
+    if m == 0 || m > n { return 0 }
+    let start_id = is_ident_byte(nb[0])
+    let end_id = is_ident_byte(nb[m - 1])
+    let count: u64 = 0
+    for i in 0u64..(n - m + 1) {
+        if std.bytes.eq(code[i..i + m], nb)
+            && (!start_id || i == 0 || !is_ident_byte(code[i - 1]))
+            && (!end_id || i + m == n || !is_ident_byte(code[i + m]))
+        {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Matches `<vis>` ws `fn` ws `<name>` ws `(` starting at `pos` in comment-stripped `code`.
+priv fn match_vis_fn_decl_at(code: [u8], pos: u64, vis: [u8], name: [u8]) -> Option<u64> {
+    let n = code.len
+    let vm = vis.len
+    if pos + vm > n || !std.bytes.eq(code[pos..pos + vm], vis) { return .None }
+    if pos > 0 && is_ident_byte(code[pos - 1]) { return .None }
+    if pos + vm == n || !is_ws(code[pos + vm]) { return .None }
+    let p1 = anchor_skip_ws(code, pos + vm)
+    if p1 + 2 > n || !std.bytes.eq(code[p1..p1 + 2], "fn") { return .None }
+    if p1 + 2 == n || !is_ws(code[p1 + 2]) { return .None }
+    let p2 = anchor_skip_ws(code, p1 + 2)
+    if p2 + name.len > n || !std.bytes.eq(code[p2..p2 + name.len], name) { return .None }
+    let p3 = anchor_skip_ws(code, p2 + name.len)
+    if p3 >= n || code[p3] != '(' { return .None }
+    .Some(p3 + 1)
+}
+
+priv fn code_trim_end(code: [u8]) -> u64 {
+    let hi = code.len
+    while hi > 0 && is_ws(code[hi - 1]) { hi -= 1 }
+    hi
+}
+
+/// True when trimmed `code` is a complete, single-line, error-propagating `h.key.open(...)?`
+/// statement with no semicolons and balanced parens closing only at the final `)?`.
+priv fn code_is_complete_auth_barrier(code: [u8]) -> bool {
+    let lo = anchor_skip_ws(code, 0)
+    let hi = code_trim_end(code)
+    let pfx: [u8] = "h.key.open("
+    if hi < lo + pfx.len + 2 { return false }
+    if !std.bytes.eq(code[lo..lo + pfx.len], pfx) { return false }
+    if code[hi - 2] != ')' || code[hi - 1] != '?' { return false }
+    let depth: u64 = 1
+    for i in (lo + pfx.len)..(hi - 1) {
+        let b = code[i]
+        if b == ';' { return false }
+        if b == '(' { depth += 1 }
+        else if b == ')' {
+            if depth == 0 { return false }
+            depth -= 1
+            if depth == 0 && i != hi - 2 { return false }
+        }
+    }
+    depth == 0
+}
+
+/// Matches `let` ws `<var>` ws `=` (not `==`) in comment-stripped `code`.
+priv fn code_has_let_binding(code: [u8], var_name: str) -> bool {
+    let vb: [u8] = var_name
+    let n = code.len
+    let m = vb.len
+    if m == 0 || n < 5 + m { return false }
+    for i in 0u64..n {
+        if i + 3 < n
+            && std.bytes.eq(code[i..i + 3], "let")
+            && (i == 0 || !is_ident_byte(code[i - 1]))
+            && is_ws(code[i + 3])
+        {
+            let p1 = anchor_skip_ws(code, i + 3)
+            if p1 + m <= n
+                && std.bytes.eq(code[p1..p1 + m], vb)
+                && (p1 + m == n || !is_ident_byte(code[p1 + m]))
+            {
+                let p2 = anchor_skip_ws(code, p1 + m)
+                if p2 < n && code[p2] == '=' && (p2 + 1 == n || code[p2 + 1] != '=') {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True when trimmed `code` is the exact single-statement positive valid-open binding:
+/// `let <var> = (try <rx>.open(<args>)) is .Ok(tls.RecordKind.ApplicationData)`
+/// with balanced parentheses, no negation (`!`), no `;`, no `.Err(`, and exactly one `.open(` call.
+priv fn code_is_valid_open_binding(code: [u8], var_name: str) -> bool {
+    let lo = anchor_skip_ws(code, 0)
+    let hi = code_trim_end(code)
+    let vb: [u8] = var_name
+    let sfx: [u8] = ") is .Ok(tls.RecordKind.ApplicationData)"
+    if hi <= lo + 4 + vb.len + sfx.len { return false }
+    if !std.bytes.eq(code[lo..lo + 3], "let") || !is_ws(code[lo + 3]) { return false }
+    let p1 = anchor_skip_ws(code, lo + 3)
+    if p1 + vb.len >= hi || !std.bytes.eq(code[p1..p1 + vb.len], vb) || is_ident_byte(code[p1 + vb.len]) { return false }
+    let p2 = anchor_skip_ws(code, p1 + vb.len)
+    if p2 >= hi || code[p2] != '=' || (p2 + 1 < hi && code[p2 + 1] == '=') { return false }
+    let p3 = anchor_skip_ws(code, p2 + 1)
+    if p3 >= hi || code[p3] != '(' { return false }
+    let p4 = anchor_skip_ws(code, p3 + 1)
+    if p4 + 4 > hi || !std.bytes.eq(code[p4..p4 + 3], "try") || !is_ws(code[p4 + 3]) { return false }
+    if !std.bytes.eq(code[hi - sfx.len..hi], sfx) { return false }
+    let inner_end = hi - sfx.len
+    let p5 = anchor_skip_ws(code, p4 + 3)
+    if p5 >= inner_end || !is_ident_byte(code[p5]) { return false }
+    let rx_end = p5
+    while rx_end < inner_end && is_ident_byte(code[rx_end]) { rx_end += 1 }
+    let open_tok: [u8] = ".open("
+    if rx_end + open_tok.len >= inner_end || !std.bytes.eq(code[rx_end..rx_end + open_tok.len], open_tok) {
+        return false
+    }
+    let arg_end = inner_end
+    while arg_end > rx_end + open_tok.len && is_ws(code[arg_end - 1]) { arg_end -= 1 }
+    if arg_end <= rx_end + open_tok.len || code[arg_end - 1] != ')' { return false }
+    let depth: u64 = 1
+    for i in (rx_end + open_tok.len)..arg_end {
+        let b = code[i]
+        if b == ';' || b == '!' { return false }
+        if b == '(' { depth += 1 }
+        else if b == ')' {
+            if depth == 0 { return false }
+            depth -= 1
+            if depth == 0 && i != arg_end - 1 { return false }
+        }
+    }
+    if depth != 0 { return false }
+    let args = code[rx_end + open_tok.len..arg_end - 1]
+    code_count_token(args, ".open(") == 0 && code_count_token(args, ".Err(") == 0
+}
+
+@derive(Copy)
+priv struct PostAuthScan {
+    priv auth_line: u64,
+    priv post: [u64; 4],
+}
+
+@derive(Copy)
+priv enum RecordOpenScan {
+    PostAuth(PostAuthScan),
+    ValidCalls([u64; 4]),
+}
+
+/// Scans `src` for the unique top-level function selected by `init`, feeds each comment-stripped
+/// body line strictly between its opening and closing braces into the matching line checker, and
+/// validates the resulting 4 anchor lines. Fails closed on unsupported syntax, duplicate or
+/// missing declarations, and unterminated literals, comments, or braces.
+priv fn scan_record_open_fn_body(src: str, init: RecordOpenScan) -> Result<[u64; 4], str> {
+    let (file_label, vis, fn_name) = match init {
+        .PostAuth(_) => ("record.blood", "pub", "HalfConn.open"),
+        .ValidCalls(_) => ("tls.blood", "priv", "audit_tls_record_open"),
+    }
+    let scan = init
+    let n = src.len()
+    let pos: u64 = 0
+    let line_no: u64 = 0
+    let st = new_lex_state()
+    let code_buf = std.bytes.Bytes.with_capacity(256)
+    let vis_bytes: [u8] = vis
+    let name_bytes: [u8] = fn_name
+    let saw_decl = false
+    let in_sig = false
+    let open_line: u64 = 0
+    let close_line: u64 = 0
+    while pos < n {
+        line_no += 1
+        let nl = std.text.find_byte_in(src, pos, n, '\n')
+        let hi = if nl < n && nl > pos && src.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let line = src[pos..hi]
+        let pre_depth = st.brace_depth
+        let prev_byte = st.last_code_byte
+        code_buf.clear()
+        let _ = scan_line_code(line, open_line > 0 && close_line == 0, mut st, mut code_buf)
+        if st.saw_unsupported {
+            return .Err("unsupported literal, control character, or interpolation near $file_label:$line_no")
+        }
+        let code = code_buf.view_of()
+        let lead = anchor_skip_ws(code, 0)
+        if pre_depth == 0 && (match_vis_fn_decl_at(code, lead, vis_bytes, name_bytes) is .Some(_)) {
+            if saw_decl { return .Err("duplicate `$vis fn $fn_name` on $file_label:$line_no") }
+            saw_decl = true
+            in_sig = true
+            if st.brace_depth > 0 {
+                open_line = line_no
+                in_sig = false
+            }
+        } else if in_sig {
+            if st.brace_depth > 0 {
+                open_line = line_no
+                in_sig = false
+            }
+        } else if open_line > 0 && close_line == 0 {
+            if st.brace_depth == 0 {
+                close_line = line_no
+            } else {
+                scan = match scan {
+                    .PostAuth(acc) => .PostAuth(scan_post_auth_line(acc, line_no, prev_byte, code)?),
+                    .ValidCalls(calls) => .ValidCalls(scan_valid_open_line(calls, line_no, code)?),
+                }
+            }
+        }
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    if st.in_str || st.block_depth != 0 || st.brace_depth != 0 {
+        return .Err("unterminated literal, comment, or brace in $file_label")
+    }
+    if open_line == 0 || close_line <= open_line {
+        return .Err("missing top-level `$vis fn $fn_name` in $file_label")
+    }
+    match scan {
+        .PostAuth(acc) => {
+            if acc.auth_line <= open_line || acc.auth_line >= close_line {
+                return .Err("missing `h.key.open(` auth barrier in HalfConn.open")
+            }
+            let post = acc.post
+            if post[0] <= acc.auth_line || post[1] <= post[0] || post[2] <= post[1] || post[3] <= post[2] || post[3] >= close_line {
+                return .Err("missing or out-of-order post-auth checks in HalfConn.open (auth=${acc.auth_line}, lines=${post[0]},${post[1]},${post[2]},${post[3]})")
+            }
+            .Ok(post)
+        }
+        .ValidCalls(calls) => {
+            for i in 0u64..4u64 {
+                if calls[i] <= open_line || calls[i] >= close_line {
+                    return .Err("missing valid-open call `${RECORD_OPEN_VALID_VARS[i]}` in audit_tls_record_open")
+                }
+                for j in 0u64..i {
+                    if calls[j] == calls[i] {
+                        return .Err("colliding valid-open calls in audit_tls_record_open at line ${calls[i]}")
+                    }
+                }
+            }
+            .Ok(calls)
+        }
+    }
+}
+
+priv fn scan_post_auth_line(prev: PostAuthScan, line_no: u64, prev_byte: u8, code: [u8]) -> Result<PostAuthScan, str> {
+    let acc = prev
+    let auth_hits = code_count_token(code, "h.key.open(")
+    if auth_hits > 1 || (auth_hits == 1 && acc.auth_line != 0) {
+        return .Err("duplicate `h.key.open(` inside HalfConn.open at record.blood:$line_no")
+    }
+    if auth_hits == 1 {
+        if !code_is_complete_auth_barrier(code) {
+            return .Err("`h.key.open(` auth barrier at record.blood:$line_no must complete on one line with `)?`")
+        }
+        acc.auth_line = line_no
+    }
+
+    let nz_hits = code_count_calls(code, prev_byte, "rec_last_nonzero", "")
+    if nz_hits > 0 {
+        if acc.auth_line == 0 || line_no <= acc.auth_line || nz_hits > 1 || acc.post[0] != 0 {
+            return .Err("unexpected `rec_last_nonzero(` in HalfConn.open at record.blood:$line_no")
+        }
+        acc.post[0] = line_no
+    }
+    let fc_hits = code_count_token(code, "RecordKind.from_code(")
+    if fc_hits > 0 {
+        if acc.auth_line == 0 || line_no <= acc.auth_line || fc_hits > 1 || acc.post[1] != 0 {
+            return .Err("unexpected `RecordKind.from_code(` in HalfConn.open at record.blood:$line_no")
+        }
+        acc.post[1] = line_no
+    }
+    if acc.auth_line > 0 && line_no > acc.auth_line {
+        let ccs_hits = code_count_token(code, "RecordKind.ChangeCipherSpec")
+        if ccs_hits > 0 {
+            if ccs_hits > 1 || acc.post[2] != 0 {
+                return .Err("duplicate post-auth `RecordKind.ChangeCipherSpec` in HalfConn.open at record.blood:$line_no")
+            }
+            acc.post[2] = line_no
+        }
+        let app_hits = code_count_token(code, "RecordKind.ApplicationData")
+        if app_hits > 0 {
+            if app_hits > 1 || acc.post[3] != 0 {
+                return .Err("duplicate post-auth `RecordKind.ApplicationData` in HalfConn.open at record.blood:$line_no")
+            }
+            acc.post[3] = line_no
+        }
+    }
+    .Ok(acc)
+}
+
+/// Resolves the 4 post-auth lines strictly inside `pub fn HalfConn.open(...)` after `h.key.open(`
+/// in `pkg/tls/record.blood`, failing closed on any missing, pre-auth, out-of-order, or duplicate
+/// declaration/statement.
+priv fn load_record_open_post_auth(src: str) -> Result<[u64; 4], str> {
+    scan_record_open_fn_body(src, .PostAuth(PostAuthScan { auth_line: 0, post: [0; 4] }))
+}
+
+priv fn scan_valid_open_line(prev: [u64; 4], line_no: u64, code: [u8]) -> Result<[u64; 4], str> {
+    let calls = prev
+    for i in 0u64..4u64 {
+        let var_name = RECORD_OPEN_VALID_VARS[i]
+        if code_has_let_binding(code, var_name) {
+            if calls[i] != 0 {
+                return .Err("duplicate valid-open binding `$var_name` at tls.blood:$line_no")
+            }
+            if !code_is_valid_open_binding(code, var_name) {
+                return .Err("valid-open binding `$var_name` at tls.blood:$line_no must be a single positive `(try <rx>.open(...)) is .Ok(tls.RecordKind.ApplicationData)` statement")
+            }
+            calls[i] = line_no
+        }
+    }
+    .Ok(calls)
+}
+
+/// Resolves the 4 valid-tag `.open(...)` call lines (`aes_ok`, `cc_ok`, `cc_mtu_ok`, `aes256_ok`)
+/// strictly inside `priv fn audit_tls_record_open(...)` in `tools/ctgrind/harness/tls.blood`,
+/// verifying each line checks `.Ok(tls.RecordKind.ApplicationData)` and never `.Err(`.
+priv fn load_record_open_valid_calls(src: str) -> Result<[u64; 4], str> {
+    scan_record_open_fn_body(src, .ValidCalls([0; 4]))
+}
+
+priv fn load_record_open_anchors(record_src: str, tls_harness_src: str) -> Result<RecordOpenAnchors, str> {
+    let post_auth_lines = load_record_open_post_auth(record_src)?
+    let valid_call_lines = load_record_open_valid_calls(tls_harness_src)?
+    .Ok(RecordOpenAnchors { post_auth_lines, valid_call_lines })
+}
+
+priv fn is_record_open_post_auth_line(line_no: u64, a: RecordOpenAnchors) -> bool {
+    if line_no == 0 { return false }
+    for i in 0u64..4u64 {
+        if a.post_auth_lines[i] == line_no { return true }
+    }
+    false
+}
+
+priv fn record_open_valid_call_slot(line_no: u64, a: RecordOpenAnchors) -> Option<u64> {
+    if line_no == 0 { return .None }
+    for i in 0u64..4u64 {
+        if a.valid_call_lines[i] == line_no { return .Some(i) }
+    }
+    .None
+}

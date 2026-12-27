@@ -1,0 +1,1199 @@
+/// Extracts and plans numeric loops, tracking NumVarRef facts and running Pass 8.
+namespace bawk2;
+
+@derive(Copy, std.Eq)
+priv struct NumVarRef {
+    pub is_local: bool,
+    pub slot: u32,
+    pub parent_freg: u32,
+    pub written: bool,
+    pub is_wflag: bool = false,
+    pub def_init: bool = false,
+    pub needs_wb: bool = false,
+    pub wflag_idx: u32 = OPT_U32_SENTINEL,
+}
+
+priv fn find_or_add_num_var(mut vars: Vec<NumVarRef>, is_local: bool, slot: u32, written: bool) -> u64 {
+    for i in 0..vars.len() {
+        if !vars[i].is_wflag && vars[i].is_local == is_local && vars[i].slot == slot {
+            if written { vars[i].written = true }
+            return i
+        }
+    }
+    let idx: u64 = vars.len()
+    vars.push(NumVarRef { is_local, slot, parent_freg: 0u32, written })
+    idx
+}
+
+@derive(Copy)
+priv enum VregLfpMode { IsInit, NumUninit, IsNum }
+
+priv fn opt_vreg_lfp(f: IrFunc, mode: VregLfpMode, eligible: Vec<bool>) -> Vec<bool> {
+    let n: u64 = f.insts.len()
+    let nv: u64 = f.n_v.to_u64()
+    let has_def: Vec<bool> = Vec.filled<bool>(nv, false)
+    let bad: Vec<bool> = Vec.filled<bool>(nv, false)
+    let has_mov: Vec<bool> = Vec.filled<bool>(nv, false)
+    for i in 0..n {
+        let ins: IrInst = f.insts[i]
+        match ins.kind {
+            .I2V | .F2V => { has_def[ins.dst.to_u64()] = true },
+            .ConstS | .ToStr | .ConcatAppend | .ConcatTake => {
+                let d: u64 = ins.dst.to_u64()
+                has_def[d] = true
+                if !(mode is .IsInit) { bad[d] = true }
+            },
+            .ConstU => {
+                let d: u64 = ins.dst.to_u64()
+                has_def[d] = true
+                if !(mode is .NumUninit) { bad[d] = true }
+            },
+            .LdG => if mode is .NumUninit {
+                let d: u64 = ins.dst.to_u64()
+                has_def[d] = true
+                if !eligible[ins.a.to_u64()] { bad[d] = true }
+            } else {
+                let (db, dr) = inst_def_bank_reg(ins)
+                if db == BANK_V { has_def[dr.to_u64()] = true; bad[dr.to_u64()] = true }
+            },
+            .MovV => {
+                let d: u64 = ins.dst.to_u64()
+                has_def[d] = true
+                has_mov[d] = true
+            },
+            .ForInNext => {
+                let a: u64 = ins.a.to_u64()
+                has_def[a] = true
+                if !(mode is .IsInit) { bad[a] = true }
+            },
+            .PinV => if mode is .IsInit {
+                let d: u64 = ins.dst.to_u64()
+                has_def[d] = true
+                bad[d] = true
+            },
+            _ => {
+                let (db, dr) = inst_def_bank_reg(ins)
+                if db == BANK_V { has_def[dr.to_u64()] = true; bad[dr.to_u64()] = true }
+            },
+        }
+    }
+    let ok: Vec<bool> = Vec.filled<bool>(nv, false)
+    for v in 0..nv {
+        if has_def[v] && !bad[v] && !has_mov[v] { ok[v] = true }
+    }
+    let all_ok: Vec<bool> = Vec.filled<bool>(nv, true)
+    let ch: bool = true
+    while ch {
+        ch = false
+        for v in 0..nv { all_ok[v] = true }
+        for i in 0..n {
+            let ins: IrInst = f.insts[i]
+            if ins.kind is IrKind.MovV && !ok[ins.a.to_u64()] {
+                all_ok[ins.dst.to_u64()] = false
+            }
+        }
+        for v in 0..nv {
+            if !ok[v] && has_def[v] && !bad[v] && all_ok[v] {
+                ok[v] = true
+                ch = true
+            }
+        }
+    }
+    ok
+}
+
+/// Least-fixed-point check: `v_init[v]` is true iff `v` has at least one def in `fi`, every
+/// non-`MovV` def produces a guaranteed non-`Uninit` value, and every `MovV` def reads from a
+/// `v_init` register (avoids relying on `pass5` `MovV` narrowing over `AWK_TY_ANY`).
+priv fn opt_nl_v_is_init(ctx: OptCtx, fi: u64) -> Vec<bool> {
+    opt_vreg_lfp(ctx.funcs[fi], .IsInit, [])
+}
+
+priv fn opt_nl_stg_is_init(v_init: Vec<bool>, ins: IrInst) -> bool {
+    ins.kind is IrKind.StG && ins.flags == BANK_V && v_init[ins.a.to_u64()]
+}
+
+priv fn is_pure_num_type(t: AwkType) -> bool {
+    t.bits != AWK_TY_EMPTY && (t.bits & (AWK_TY_STR | AWK_TY_STRNUM | AWK_TY_RECSPAN)) == 0u8
+}
+
+priv fn opt_vec_contains_u32(v: Vec<u32>, x: u32) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x { return true }
+    }
+    false
+}
+
+priv fn opt_nl_rew_u32(r: u32, copy_of: Vec<u32>) -> u32 {
+    let cur: u32 = r
+    let steps: u32 = 0u32
+    while steps < 32u32 {
+        let nxt: u32 = copy_of[cur.to_u64()]
+        if nxt == OPT_U32_SENTINEL { break }
+        cur = nxt
+        steps += 1u32
+    }
+    cur
+}
+
+priv fn opt_nl_count_defs_uses(
+    ops_k: Vec<u8>, ops_d: Vec<u32>, ops_a: Vec<u32>, ops_b: Vec<u32>,
+    mut defs: Vec<u32>, mut uses: Vec<u32>,
+) {
+    for s in 0..defs.len() { defs[s] = 0u32; uses[s] = 0u32 }
+    for i in 0..ops_k.len() {
+        let k: u8 = ops_k[i]
+        if k == 255u8 || k == 0u8 || k == 9u8 { continue }
+        if k >= 1u8 && k <= 5u8 || k == 8u8 {
+            defs[ops_d[i].to_u64()] = defs[ops_d[i].to_u64()] + 1u32
+            uses[ops_a[i].to_u64()] = uses[ops_a[i].to_u64()] + 1u32
+            uses[ops_b[i].to_u64()] = uses[ops_b[i].to_u64()] + 1u32
+        } else if k == 6u8 || k == 7u8 {
+            defs[ops_d[i].to_u64()] = defs[ops_d[i].to_u64()] + 1u32
+            uses[ops_a[i].to_u64()] = uses[ops_a[i].to_u64()] + 1u32
+        } else if k == 10u8 || k == 11u8 {
+            uses[ops_d[i].to_u64()] = uses[ops_d[i].to_u64()] + 1u32
+        } else if k == 12u8 {
+            uses[ops_a[i].to_u64()] = uses[ops_a[i].to_u64()] + 1u32
+            uses[ops_b[i].to_u64()] = uses[ops_b[i].to_u64()] + 1u32
+        }
+    }
+}
+
+priv fn opt_nl_next_live(ops_k: Vec<u8>, from: u64) -> u64 {
+    let j: u64 = from
+    while j < ops_k.len() && ops_k[j] == 255u8 { j += 1 }
+    j
+}
+
+priv fn opt_nl_prev_live(ops_k: Vec<u8>, before: u64) -> Option<u64> {
+    let j: u64 = before
+    while j > 0 {
+        j -= 1
+        if ops_k[j] != 255u8 { return .Some(j) }
+    }
+    .None
+}
+
+priv fn opt_nl_try_extract_one(mut ctx: OptCtx, fi: u64, mut skipped_hdr: Vec<u32>) -> bool fails { CompileError } {
+    let n: u64 = ctx.funcs[fi].insts.len()
+    if n < 5 { return false }
+    let n_lbls: u64 = ctx.funcs[fi].n_labels.to_u64()
+    let lbl_pos: Vec<u64> = Vec.filled<u64>(n_lbls, 0)
+    for i in 0..n {
+        if ctx.funcs[fi].insts[i].kind is IrKind.Label {
+            lbl_pos[ctx.funcs[fi].insts[i].dst.to_u64()] = i
+        }
+    }
+
+    // Find shortest-span innermost natural loop not yet in `skipped_hdr`.
+    let cand_h: u64 = 0
+    let cand_l: u64 = 0
+    let found: bool = false
+    for i in 0..n {
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        if !(ins.kind is IrKind.Jmp || ins.kind is IrKind.JmpTrue || ins.kind is IrKind.JmpFalse) { continue }
+        let hdr_lbl: u32 = ins.a
+        if opt_vec_contains_u32(skipped_hdr, hdr_lbl) { continue }
+        let hp: u64 = lbl_pos[hdr_lbl.to_u64()]
+        if hp >= i || (i - hp) > OPT_NUMLOOP_MAX_OPS { continue }
+        let has_inner: bool = false
+        for j in (hp + 1)..i {
+            let ji: IrInst = ctx.funcs[fi].insts[j]
+            if ji.kind is IrKind.EnterNumLoop { has_inner = true; break }
+            if (ji.kind is IrKind.Jmp || ji.kind is IrKind.JmpTrue || ji.kind is IrKind.JmpFalse) && lbl_pos[ji.a.to_u64()] < j {
+                has_inner = true; break
+            }
+        }
+        if has_inner { continue }
+        if !found || (i - hp) < (cand_l - cand_h) {
+            cand_h = hp; cand_l = i; found = true
+        }
+    }
+    if !found { return false }
+    let hdr_lbl: u32 = ctx.funcs[fi].insts[cand_h].dst
+    if cand_l + 1 >= n {
+        skipped_hdr.push(hdr_lbl)
+        return true
+    }
+    let exit_ins: IrInst = ctx.funcs[fi].insts[cand_l + 1]
+    if !(exit_ins.kind is IrKind.Label) {
+        skipped_hdr.push(hdr_lbl)
+        return true
+    }
+    let exit_lbl: u32 = exit_ins.dst
+
+    // Validate all instructions in [cand_h, cand_l] are pure numeric/scalar-var ops.
+    let fi_v_init: Vec<bool> = opt_nl_v_is_init(ctx, fi)
+    let vars: Vec<NumVarRef> = []
+    let has_div_mod: bool = false
+    let has_neg_f: bool = false
+    let has_v2i_bool: bool = false
+    let inside_reads: Vec<u32> = Vec.filled<u32>(ctx.global_names.len(), 0u32)
+    for i in cand_h..(cand_l + 1) {
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        match ins.kind {
+            .Nop | .Label | .ConstI | .ConstF | .MovI | .MovF | .MovV
+            | .I2F | .V2F | .I2V | .F2V
+            | .AddI | .SubI | .MulI | .AddF | .SubF | .MulF | .CmpI | .CmpF | .CmpV => (),
+            .V2I => {
+                if ins.flags != 1u8 { skipped_hdr.push(hdr_lbl); return true }
+                has_v2i_bool = true
+            },
+            .NegF => { has_neg_f = true },
+            .DivModF => { has_div_mod = true },
+            .LdG => {
+                let gt: AwkType = ctx.global_ty[ins.a.to_u64()]
+                if ins.flags != BANK_V || !is_pure_num_type(gt) || gt.bits == AWK_TY_UNINIT {
+                    skipped_hdr.push(hdr_lbl); return true
+                }
+                inside_reads[ins.a.to_u64()] = inside_reads[ins.a.to_u64()] + 1u32
+                let _ = find_or_add_num_var(mut vars, false, ins.a, false)
+            },
+            .StG => {
+                if ins.flags != BANK_V
+                    || !is_pure_num_type(ctx.global_ty[ins.dst.to_u64()])
+                    || !opt_nl_stg_is_init(fi_v_init, ins)
+                {
+                    skipped_hdr.push(hdr_lbl); return true
+                }
+                let _ = find_or_add_num_var(mut vars, false, ins.dst, true)
+            },
+            .Jmp | .JmpTrue | .JmpFalse => {
+                let tp: u64 = lbl_pos[ins.a.to_u64()]
+                if (tp < cand_h || tp > cand_l) && ins.a != exit_lbl {
+                    skipped_hdr.push(hdr_lbl); return true
+                }
+            },
+            _ => { skipped_hdr.push(hdr_lbl); return true },
+        }
+    }
+    if vars.len() == 0 || vars.len() > 28 {
+        skipped_hdr.push(hdr_lbl); return true
+    }
+    // Ensure no external jump targets the header (skipping the preheader), interior, or
+    // `exit_lbl` at `cand_l + 1` (bypassing the preheader into exit writebacks), and check
+    // whether an enclosing backward edge can re-enter this loop.
+    let has_outer_back_edge: bool = false
+    for i in 0..n {
+        if i >= cand_h && i <= cand_l { continue }
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        if ins.kind is IrKind.Jmp || ins.kind is IrKind.JmpTrue || ins.kind is IrKind.JmpFalse {
+            let tp: u64 = lbl_pos[ins.a.to_u64()]
+            if (tp >= cand_h && tp <= cand_l + 1) || ins.a == exit_lbl {
+                skipped_hdr.push(hdr_lbl); return true
+            }
+            if i > cand_l && tp <= cand_h {
+                has_outer_back_edge = true
+            }
+        } else if ins.kind is IrKind.EnterNumLoop {
+            let tp: u64 = lbl_pos[ins.a.to_u64()]
+            if (tp >= cand_h && tp <= cand_l + 1) || ins.a == exit_lbl {
+                skipped_hdr.push(hdr_lbl); return true
+            }
+        }
+    }
+    let runs_at_most_once: bool = !has_outer_back_edge
+        && (fi == FN_BEGIN.to_u64() || fi == FN_END.to_u64())
+
+    // Compute which globals are definitely non-Uninit on entry to `cand_h` so 0-iteration or
+    // untaken conditional stores never materialize `Uninit` as `0.0`. Disqualify any global
+    // that any active function can store a possibly-`Uninit` value into (e.g. `x = u`).
+    let ng: u64 = ctx.global_names.len()
+    let def_init: Vec<bool> = Vec.filled<bool>(ng, false)
+    if fi == FN_MAIN.to_u64() || fi == FN_MAIN_EXACT.to_u64() {
+        let bfi: u64 = FN_BEGIN.to_u64()
+        if ctx.funcs[bfi].active {
+            let b_v_init: Vec<bool> = opt_nl_v_is_init(ctx, bfi)
+            for i in 0..ctx.funcs[bfi].insts.len() {
+                let ins: IrInst = ctx.funcs[bfi].insts[i]
+                if inst_is_barrier(ins) || (ins.kind is IrKind.CallFn) || (ins.kind is IrKind.DivModF) { break }
+                if opt_nl_stg_is_init(b_v_init, ins) { def_init[ins.dst.to_u64()] = true }
+            }
+        }
+    }
+    for i in 0..cand_h {
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        if inst_is_barrier(ins) { break }
+        if opt_nl_stg_is_init(fi_v_init, ins) { def_init[ins.dst.to_u64()] = true }
+    }
+    let bp: u64 = cand_h
+    while bp > 0 {
+        bp -= 1
+        let ins: IrInst = ctx.funcs[fi].insts[bp]
+        if inst_is_barrier(ins) { break }
+        if opt_nl_stg_is_init(fi_v_init, ins) { def_init[ins.dst.to_u64()] = true }
+    }
+    for afi in 0..ctx.funcs.len() {
+        if !ctx.funcs[afi].active { continue }
+        let touches_def: bool = false
+        let ainsts: Vec<IrInst> = ctx.funcs[afi].insts
+        for i in 0..ainsts.len() {
+            let ins: IrInst = ainsts[i]
+            if ins.kind is IrKind.StG && def_init[ins.dst.to_u64()] {
+                touches_def = true
+                break
+            }
+        }
+        if !touches_def { continue }
+        if afi == fi {
+            for i in 0..ainsts.len() {
+                let ins: IrInst = ainsts[i]
+                if ins.kind is IrKind.StG && !opt_nl_stg_is_init(fi_v_init, ins) {
+                    def_init[ins.dst.to_u64()] = false
+                }
+            }
+        } else {
+            let a_v_init: Vec<bool> = opt_nl_v_is_init(ctx, afi)
+            for i in 0..ainsts.len() {
+                let ins: IrInst = ainsts[i]
+                if ins.kind is IrKind.StG && !opt_nl_stg_is_init(a_v_init, ins) {
+                    def_init[ins.dst.to_u64()] = false
+                }
+            }
+        }
+    }
+    let has_wflag: bool = false
+    let n_orig_vars: u64 = vars.len()
+    for vi in 0..n_orig_vars {
+        let g: u64 = vars[vi].slot.to_u64()
+        let di: bool = def_init[g]
+        let ro: bool = ctx.global_reads[g] > inside_reads[g]
+        let needs_wb: bool = ctx.global_reads[g] > 0u32 && (ro || !runs_at_most_once)
+        vars[vi].def_init = di
+        vars[vi].needs_wb = needs_wb
+        if vars[vi].written && !di && needs_wb {
+            let wf: u32 = vars.len().to_u32()
+            vars[vi].wflag_idx = wf
+            vars.push(NumVarRef { is_local: false, slot: vars[vi].slot, parent_freg: 0u32, written: false, is_wflag: true, def_init: true, needs_wb: false, wflag_idx: OPT_U32_SENTINEL })
+            has_wflag = true
+        }
+    }
+    if vars.len() > 28 {
+        skipped_hdr.push(hdr_lbl); return true
+    }
+
+    // Collect single-def constant tables from entire function (for hoisted constants).
+    let ni: u64 = ctx.funcs[fi].n_i.to_u64()
+    let nf: u64 = ctx.funcs[fi].n_f.to_u64()
+    let nv: u64 = ctx.funcs[fi].n_v.to_u64()
+    let def_cnt_i: Vec<u32> = Vec.filled<u32>(ni, 0u32)
+    let def_cnt_f: Vec<u32> = Vec.filled<u32>(nf, 0u32)
+    let const_i_val: Vec<Option<i64>> = Vec.filled<Option<i64>>(ni, .None)
+    let const_f_val: Vec<Option<f64>> = Vec.filled<Option<f64>>(nf, .None)
+    for i in 0..n {
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        let (db, dr) = inst_def_bank_reg(ins)
+        if db == BANK_I {
+            def_cnt_i[dr.to_u64()] = def_cnt_i[dr.to_u64()] + 1u32
+            if ins.kind is IrKind.ConstI { const_i_val[dr.to_u64()] = .Some(ctx.i_consts[ins.a.to_u64()]) }
+        } else if db == BANK_F {
+            def_cnt_f[dr.to_u64()] = def_cnt_f[dr.to_u64()] + 1u32
+            if ins.kind is IrKind.ConstF { const_f_val[dr.to_u64()] = .Some(ctx.f_consts[ins.a.to_u64()]) }
+        }
+    }
+
+    // Assign virtual scalar slots (up to 256 before copy-prop/coalescing/DCE/compaction).
+    let max_virt: u64 = 256
+    let n_vars: u64 = vars.len()
+    let slot_is_const: Vec<bool> = []
+    let slot_const_f: Vec<f64> = []
+    for _k in 0..n_vars {
+        slot_is_const.push(false)
+        slot_const_f.push(0.0)
+    }
+
+    let ireg_slot: Vec<u32> = Vec.filled<u32>(ni, OPT_U32_SENTINEL)
+    let freg_slot: Vec<u32> = Vec.filled<u32>(nf, OPT_U32_SENTINEL)
+    let vreg_slot: Vec<u32> = Vec.filled<u32>(nv, OPT_U32_SENTINEL)
+    let i64_ok: bool = !has_div_mod
+
+    for i in cand_h..(cand_l + 1) {
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        let (db, dr) = inst_def_bank_reg(ins)
+        if db == BANK_I && ireg_slot[dr.to_u64()] == OPT_U32_SENTINEL {
+            if slot_is_const.len() >= max_virt { skipped_hdr.push(hdr_lbl); return true }
+            ireg_slot[dr.to_u64()] = slot_is_const.len().to_u32()
+            slot_is_const.push(false); slot_const_f.push(0.0)
+        } else if db == BANK_F && freg_slot[dr.to_u64()] == OPT_U32_SENTINEL {
+            if slot_is_const.len() >= max_virt { skipped_hdr.push(hdr_lbl); return true }
+            freg_slot[dr.to_u64()] = slot_is_const.len().to_u32()
+            slot_is_const.push(false); slot_const_f.push(0.0)
+        } else if db == BANK_V && vreg_slot[dr.to_u64()] == OPT_U32_SENTINEL {
+            if slot_is_const.len() >= max_virt { skipped_hdr.push(hdr_lbl); return true }
+            vreg_slot[dr.to_u64()] = slot_is_const.len().to_u32()
+            slot_is_const.push(false); slot_const_f.push(0.0)
+        }
+    }
+    // Reject extraction if any register defined inside [cand_h, cand_l] is also defined or used
+    // outside [cand_h, cand_l] (e.g. an inlined scalar parameter live-in or live-out of the loop).
+    let out_ui: Vec<u32> = Vec.filled<u32>(ni, 0u32)
+    let out_uf: Vec<u32> = Vec.filled<u32>(nf, 0u32)
+    let out_uv: Vec<u32> = Vec.filled<u32>(nv, 0u32)
+    for i in 0..n {
+        if i >= cand_h && i <= cand_l { continue }
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        let (db, dr) = inst_def_bank_reg(ins)
+        if db == BANK_I && ireg_slot[dr.to_u64()] != OPT_U32_SENTINEL { skipped_hdr.push(hdr_lbl); return true }
+        if db == BANK_F && freg_slot[dr.to_u64()] != OPT_U32_SENTINEL { skipped_hdr.push(hdr_lbl); return true }
+        if db == BANK_V && vreg_slot[dr.to_u64()] != OPT_U32_SENTINEL { skipped_hdr.push(hdr_lbl); return true }
+        if ins.kind is IrKind.ForInNext && vreg_slot[ins.a.to_u64()] != OPT_U32_SENTINEL {
+            skipped_hdr.push(hdr_lbl); return true
+        }
+        if ins.kind is IrKind.EnterNumLoop {
+            let pidx: u64 = ins.dst.to_u64()
+            for k in 0..ctx.num_loops[pidx].map_i.len() {
+                let (_, fr) = ctx.num_loops[pidx].map_i[k]
+                if freg_slot[fr.to_u64()] != OPT_U32_SENTINEL { skipped_hdr.push(hdr_lbl); return true }
+            }
+            for k in 0..ctx.num_loops[pidx].map_f.len() {
+                let (_, fr) = ctx.num_loops[pidx].map_f[k]
+                if freg_slot[fr.to_u64()] != OPT_U32_SENTINEL { skipped_hdr.push(hdr_lbl); return true }
+            }
+            for k in 0..ctx.num_loops[pidx].deopt_lives.len() {
+                let fr: u64 = ctx.num_loops[pidx].deopt_lives[k].dst_freg.to_u64()
+                if freg_slot[fr] != OPT_U32_SENTINEL { skipped_hdr.push(hdr_lbl); return true }
+            }
+        }
+        sub_uses_in_inst(ctx, ins, mut out_ui, mut out_uf, mut out_uv)
+    }
+    for r in 0..ni { if ireg_slot[r] != OPT_U32_SENTINEL && out_ui[r] > 0u32 { skipped_hdr.push(hdr_lbl); return true } }
+    for r in 0..nf { if freg_slot[r] != OPT_U32_SENTINEL && out_uf[r] > 0u32 { skipped_hdr.push(hdr_lbl); return true } }
+    for r in 0..nv { if vreg_slot[r] != OPT_U32_SENTINEL && out_uv[r] > 0u32 { skipped_hdr.push(hdr_lbl); return true } }
+    for i in cand_h..(cand_l + 1) {
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        match ins.kind {
+            .ConstI => {
+                if def_cnt_i[ins.dst.to_u64()] != 1u32 { skipped_hdr.push(hdr_lbl); return true }
+                let s: u64 = ireg_slot[ins.dst.to_u64()].to_u64()
+                let v: i64 = ctx.i_consts[ins.a.to_u64()]
+                slot_is_const[s] = true; slot_const_f[s] = v.to_f64()
+                if !i64_in_i53(v) { i64_ok = false }
+            },
+            .ConstF => {
+                if def_cnt_f[ins.dst.to_u64()] != 1u32 { skipped_hdr.push(hdr_lbl); return true }
+                let s: u64 = freg_slot[ins.dst.to_u64()].to_u64()
+                let v: f64 = ctx.f_consts[ins.a.to_u64()]
+                slot_is_const[s] = true; slot_const_f[s] = v
+                if !is_exact_i53(v) { i64_ok = false }
+            },
+            _ => (),
+        }
+        let need_i_a: bool = ins.kind is IrKind.MovI || ins.kind is IrKind.I2F || ins.kind is IrKind.I2V || ins.kind is IrKind.AddI || ins.kind is IrKind.SubI || ins.kind is IrKind.MulI || ins.kind is IrKind.CmpI
+        let need_i_b: bool = ins.kind is IrKind.AddI || ins.kind is IrKind.SubI || ins.kind is IrKind.MulI || ins.kind is IrKind.CmpI
+        let need_f_a: bool = ins.kind is IrKind.MovF || ins.kind is IrKind.F2I || ins.kind is IrKind.F2V || ins.kind is IrKind.NegF || ins.kind is IrKind.AddF || ins.kind is IrKind.SubF || ins.kind is IrKind.MulF || ins.kind is IrKind.DivModF || ins.kind is IrKind.CmpF
+        let need_f_b: bool = ins.kind is IrKind.AddF || ins.kind is IrKind.SubF || ins.kind is IrKind.MulF || ins.kind is IrKind.DivModF || ins.kind is IrKind.CmpF
+        let need_v_a: bool = ins.kind is IrKind.MovV || ins.kind is IrKind.V2I || ins.kind is IrKind.V2F || ins.kind is IrKind.StG || ins.kind is IrKind.StL || ins.kind is IrKind.CmpV
+        let need_v_b: bool = ins.kind is IrKind.CmpV
+        if (ins.kind is IrKind.JmpTrue || ins.kind is IrKind.JmpFalse) && ireg_slot[ins.dst.to_u64()] == OPT_U32_SENTINEL {
+            if def_cnt_i[ins.dst.to_u64()] != 1u32 || slot_is_const.len() >= max_virt { skipped_hdr.push(hdr_lbl); return true }
+            match const_i_val[ins.dst.to_u64()] {
+                .Some(cv) => {
+                    ireg_slot[ins.dst.to_u64()] = slot_is_const.len().to_u32()
+                    slot_is_const.push(true); slot_const_f.push(cv.to_f64())
+                    if !i64_in_i53(cv) { i64_ok = false }
+                },
+                .None => { skipped_hdr.push(hdr_lbl); return true },
+            }
+        }
+        if need_i_a && ireg_slot[ins.a.to_u64()] == OPT_U32_SENTINEL {
+            if def_cnt_i[ins.a.to_u64()] != 1u32 || slot_is_const.len() >= max_virt { skipped_hdr.push(hdr_lbl); return true }
+            match const_i_val[ins.a.to_u64()] {
+                .Some(cv) => {
+                    ireg_slot[ins.a.to_u64()] = slot_is_const.len().to_u32()
+                    slot_is_const.push(true); slot_const_f.push(cv.to_f64())
+                    if !i64_in_i53(cv) { i64_ok = false }
+                },
+                .None => { skipped_hdr.push(hdr_lbl); return true },
+            }
+        }
+        if need_i_b && ireg_slot[ins.b.to_u64()] == OPT_U32_SENTINEL {
+            if def_cnt_i[ins.b.to_u64()] != 1u32 || slot_is_const.len() >= max_virt { skipped_hdr.push(hdr_lbl); return true }
+            match const_i_val[ins.b.to_u64()] {
+                .Some(cv) => {
+                    ireg_slot[ins.b.to_u64()] = slot_is_const.len().to_u32()
+                    slot_is_const.push(true); slot_const_f.push(cv.to_f64())
+                    if !i64_in_i53(cv) { i64_ok = false }
+                },
+                .None => { skipped_hdr.push(hdr_lbl); return true },
+            }
+        }
+        if need_f_a && freg_slot[ins.a.to_u64()] == OPT_U32_SENTINEL {
+            if def_cnt_f[ins.a.to_u64()] != 1u32 || slot_is_const.len() >= max_virt { skipped_hdr.push(hdr_lbl); return true }
+            match const_f_val[ins.a.to_u64()] {
+                .Some(cv) => {
+                    freg_slot[ins.a.to_u64()] = slot_is_const.len().to_u32()
+                    slot_is_const.push(true); slot_const_f.push(cv)
+                    if !is_exact_i53(cv) { i64_ok = false }
+                },
+                .None => { skipped_hdr.push(hdr_lbl); return true },
+            }
+        }
+        if need_f_b && freg_slot[ins.b.to_u64()] == OPT_U32_SENTINEL {
+            if def_cnt_f[ins.b.to_u64()] != 1u32 || slot_is_const.len() >= max_virt { skipped_hdr.push(hdr_lbl); return true }
+            match const_f_val[ins.b.to_u64()] {
+                .Some(cv) => {
+                    freg_slot[ins.b.to_u64()] = slot_is_const.len().to_u32()
+                    slot_is_const.push(true); slot_const_f.push(cv)
+                    if !is_exact_i53(cv) { i64_ok = false }
+                },
+                .None => { skipped_hdr.push(hdr_lbl); return true },
+            }
+        }
+        if need_v_a && vreg_slot[ins.a.to_u64()] == OPT_U32_SENTINEL { skipped_hdr.push(hdr_lbl); return true }
+        if need_v_b && vreg_slot[ins.b.to_u64()] == OPT_U32_SENTINEL { skipped_hdr.push(hdr_lbl); return true }
+    }
+
+    // Reserve helper constant slots for `Neg` (`-1`), `V2I` bool (`0`), and write flags (`1`).
+    let neg1_slot: u32 = OPT_U32_SENTINEL
+    if has_neg_f && i64_ok {
+        if slot_is_const.len() >= max_virt { skipped_hdr.push(hdr_lbl); return true }
+        neg1_slot = slot_is_const.len().to_u32()
+        slot_is_const.push(true); slot_const_f.push(-1.0)
+    }
+    let zero_slot: u32 = OPT_U32_SENTINEL
+    if has_v2i_bool {
+        if slot_is_const.len() >= max_virt { skipped_hdr.push(hdr_lbl); return true }
+        zero_slot = slot_is_const.len().to_u32()
+        slot_is_const.push(true); slot_const_f.push(0.0)
+    }
+    let one_slot: u32 = OPT_U32_SENTINEL
+    if has_wflag {
+        if slot_is_const.len() >= max_virt { skipped_hdr.push(hdr_lbl); return true }
+        one_slot = slot_is_const.len().to_u32()
+        slot_is_const.push(true); slot_const_f.push(1.0)
+    }
+
+    // Lower [cand_h, cand_l] to canonical scalar ops:
+    // 0=Lbl, 1=Add, 2=Sub, 3=Mul, 4=Div, 5=Mod, 6=Neg, 7=Mov, 8=Cmp, 9=Jmp, 10=JT, 11=JF, 12=CmpJmp, 255=Dead
+    let ops_k: Vec<u8> = []
+    let ops_fl: Vec<u8> = []
+    let ops_d: Vec<u32> = []
+    let ops_a: Vec<u32> = []
+    let ops_b: Vec<u32> = []
+    let ops_line: Vec<u32> = []
+    for i in cand_h..(cand_l + 1) {
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        match ins.kind {
+            .Nop | .ConstI | .ConstF => (),
+            .Label => { ops_k.push(0u8); ops_fl.push(0u8); ops_d.push(ins.dst); ops_a.push(0u32); ops_b.push(0u32); ops_line.push(ins.line) },
+            .LdG => {
+                let vi: u64 = find_or_add_num_var(mut vars, false, ins.a, false)
+                ops_k.push(7u8); ops_fl.push(0u8); ops_d.push(vreg_slot[ins.dst.to_u64()]); ops_a.push(vi.to_u32()); ops_b.push(0u32); ops_line.push(ins.line)
+            },
+            .StG => {
+                let vi: u64 = find_or_add_num_var(mut vars, false, ins.dst, true)
+                ops_k.push(7u8); ops_fl.push(0u8); ops_d.push(vi.to_u32()); ops_a.push(vreg_slot[ins.a.to_u64()]); ops_b.push(0u32); ops_line.push(ins.line)
+                let wf: u32 = vars[vi].wflag_idx
+                if wf != OPT_U32_SENTINEL {
+                    ops_k.push(7u8); ops_fl.push(0u8); ops_d.push(wf); ops_a.push(one_slot); ops_b.push(0u32); ops_line.push(ins.line)
+                }
+            },
+            .MovI => { ops_k.push(7u8); ops_fl.push(0u8); ops_d.push(ireg_slot[ins.dst.to_u64()]); ops_a.push(ireg_slot[ins.a.to_u64()]); ops_b.push(0u32); ops_line.push(ins.line) },
+            .MovF => { ops_k.push(7u8); ops_fl.push(0u8); ops_d.push(freg_slot[ins.dst.to_u64()]); ops_a.push(freg_slot[ins.a.to_u64()]); ops_b.push(0u32); ops_line.push(ins.line) },
+            .MovV => { ops_k.push(7u8); ops_fl.push(0u8); ops_d.push(vreg_slot[ins.dst.to_u64()]); ops_a.push(vreg_slot[ins.a.to_u64()]); ops_b.push(0u32); ops_line.push(ins.line) },
+            .I2F => { ops_k.push(7u8); ops_fl.push(0u8); ops_d.push(freg_slot[ins.dst.to_u64()]); ops_a.push(ireg_slot[ins.a.to_u64()]); ops_b.push(0u32); ops_line.push(ins.line) },
+            .V2I => { ops_k.push(8u8); ops_fl.push(RelOp.Ne.bytecode_tag()); ops_d.push(ireg_slot[ins.dst.to_u64()]); ops_a.push(vreg_slot[ins.a.to_u64()]); ops_b.push(zero_slot); ops_line.push(ins.line) },
+            .V2F => { ops_k.push(7u8); ops_fl.push(0u8); ops_d.push(freg_slot[ins.dst.to_u64()]); ops_a.push(vreg_slot[ins.a.to_u64()]); ops_b.push(0u32); ops_line.push(ins.line) },
+            .I2V => { ops_k.push(7u8); ops_fl.push(0u8); ops_d.push(vreg_slot[ins.dst.to_u64()]); ops_a.push(ireg_slot[ins.a.to_u64()]); ops_b.push(0u32); ops_line.push(ins.line) },
+            .F2V => { ops_k.push(7u8); ops_fl.push(0u8); ops_d.push(vreg_slot[ins.dst.to_u64()]); ops_a.push(freg_slot[ins.a.to_u64()]); ops_b.push(0u32); ops_line.push(ins.line) },
+            .AddI => { ops_k.push(1u8); ops_fl.push(0u8); ops_d.push(ireg_slot[ins.dst.to_u64()]); ops_a.push(ireg_slot[ins.a.to_u64()]); ops_b.push(ireg_slot[ins.b.to_u64()]); ops_line.push(ins.line) },
+            .SubI => { ops_k.push(2u8); ops_fl.push(0u8); ops_d.push(ireg_slot[ins.dst.to_u64()]); ops_a.push(ireg_slot[ins.a.to_u64()]); ops_b.push(ireg_slot[ins.b.to_u64()]); ops_line.push(ins.line) },
+            .MulI => { ops_k.push(3u8); ops_fl.push(0u8); ops_d.push(ireg_slot[ins.dst.to_u64()]); ops_a.push(ireg_slot[ins.a.to_u64()]); ops_b.push(ireg_slot[ins.b.to_u64()]); ops_line.push(ins.line) },
+            .AddF => { ops_k.push(1u8); ops_fl.push(0u8); ops_d.push(freg_slot[ins.dst.to_u64()]); ops_a.push(freg_slot[ins.a.to_u64()]); ops_b.push(freg_slot[ins.b.to_u64()]); ops_line.push(ins.line) },
+            .SubF => { ops_k.push(2u8); ops_fl.push(0u8); ops_d.push(freg_slot[ins.dst.to_u64()]); ops_a.push(freg_slot[ins.a.to_u64()]); ops_b.push(freg_slot[ins.b.to_u64()]); ops_line.push(ins.line) },
+            .MulF => { ops_k.push(3u8); ops_fl.push(0u8); ops_d.push(freg_slot[ins.dst.to_u64()]); ops_a.push(freg_slot[ins.a.to_u64()]); ops_b.push(freg_slot[ins.b.to_u64()]); ops_line.push(ins.line) },
+            .DivModF => { ops_k.push(if ins.flags == 0u8 { 4u8 } else { 5u8 }); ops_fl.push(0u8); ops_d.push(freg_slot[ins.dst.to_u64()]); ops_a.push(freg_slot[ins.a.to_u64()]); ops_b.push(freg_slot[ins.b.to_u64()]); ops_line.push(ins.line) },
+            .NegF => { ops_k.push(6u8); ops_fl.push(0u8); ops_d.push(freg_slot[ins.dst.to_u64()]); ops_a.push(freg_slot[ins.a.to_u64()]); ops_b.push(0u32); ops_line.push(ins.line) },
+            .CmpI => { ops_k.push(8u8); ops_fl.push(ins.flags); ops_d.push(ireg_slot[ins.dst.to_u64()]); ops_a.push(ireg_slot[ins.a.to_u64()]); ops_b.push(ireg_slot[ins.b.to_u64()]); ops_line.push(ins.line) },
+            .CmpF => { ops_k.push(8u8); ops_fl.push(ins.flags); ops_d.push(ireg_slot[ins.dst.to_u64()]); ops_a.push(freg_slot[ins.a.to_u64()]); ops_b.push(freg_slot[ins.b.to_u64()]); ops_line.push(ins.line) },
+            .CmpV => { ops_k.push(8u8); ops_fl.push(ins.flags); ops_d.push(ireg_slot[ins.dst.to_u64()]); ops_a.push(vreg_slot[ins.a.to_u64()]); ops_b.push(vreg_slot[ins.b.to_u64()]); ops_line.push(ins.line) },
+            .Jmp => { ops_k.push(9u8); ops_fl.push(0u8); ops_d.push(0u32); ops_a.push(ins.a); ops_b.push(0u32); ops_line.push(ins.line) },
+            .JmpTrue => { ops_k.push(10u8); ops_fl.push(0u8); ops_d.push(ireg_slot[ins.dst.to_u64()]); ops_a.push(ins.a); ops_b.push(0u32); ops_line.push(ins.line) },
+            .JmpFalse => { ops_k.push(11u8); ops_fl.push(0u8); ops_d.push(ireg_slot[ins.dst.to_u64()]); ops_a.push(ins.a); ops_b.push(0u32); ops_line.push(ins.line) },
+            _ => { skipped_hdr.push(hdr_lbl); return true },
+        }
+    }
+
+    // Iterative cleanup: copy-prop, backward copy-coalescing, jump-threading (for &&/||), DCE.
+    let n_vslots: u64 = slot_is_const.len()
+    let copy_of: Vec<u32> = Vec.filled<u32>(n_vslots, OPT_U32_SENTINEL)
+    let defs: Vec<u32> = Vec.filled<u32>(n_vslots, 0u32)
+    let uses: Vec<u32> = Vec.filled<u32>(n_vslots, 0u32)
+    let lbl_op_idx: Vec<u32> = Vec.filled<u32>(n_lbls, OPT_U32_SENTINEL)
+    let lbl_refs: Vec<u32> = Vec.filled<u32>(n_lbls, 0u32)
+
+    let pass: u32 = 0u32
+    while pass < 6u32 {
+        pass += 1u32
+        let changed: bool = false
+
+        // Stage A: block-local forward copy propagation.
+        for s in 0..n_vslots { copy_of[s] = OPT_U32_SENTINEL }
+        for i in 0..ops_k.len() {
+            let k: u8 = ops_k[i]
+            if k == 255u8 { continue }
+            if k == 0u8 {
+                for s in 0..n_vslots { copy_of[s] = OPT_U32_SENTINEL }
+                continue
+            }
+            if (k >= 1u8 && k <= 5u8) || k == 8u8 || k == 12u8 {
+                let na: u32 = opt_nl_rew_u32(ops_a[i], copy_of)
+                let nb: u32 = opt_nl_rew_u32(ops_b[i], copy_of)
+                if na != ops_a[i] { ops_a[i] = na; changed = true }
+                if nb != ops_b[i] { ops_b[i] = nb; changed = true }
+            } else if k == 6u8 || k == 7u8 {
+                let na: u32 = opt_nl_rew_u32(ops_a[i], copy_of)
+                if na != ops_a[i] { ops_a[i] = na; changed = true }
+            } else if k == 10u8 || k == 11u8 {
+                let nd: u32 = opt_nl_rew_u32(ops_d[i], copy_of)
+                if nd != ops_d[i] { ops_d[i] = nd; changed = true }
+            }
+            if k == 7u8 {
+                let d: u32 = ops_d[i]
+                let a: u32 = ops_a[i]
+                if d == a {
+                    ops_k[i] = 255u8; changed = true; continue
+                }
+                for s in 0..n_vslots { if copy_of[s] == d { copy_of[s] = OPT_U32_SENTINEL } }
+                copy_of[d.to_u64()] = a
+            } else if (k >= 1u8 && k <= 6u8) || k == 8u8 {
+                let d: u32 = ops_d[i]
+                copy_of[d.to_u64()] = OPT_U32_SENTINEL
+                for s in 0..n_vslots { if copy_of[s] == d { copy_of[s] = OPT_U32_SENTINEL } }
+            }
+        }
+
+        // Stage B: backward copy coalescing (`t = op(...); v = Mov(t)` for single-def/single-use temp `t`).
+        opt_nl_count_defs_uses(ops_k, ops_d, ops_a, ops_b, mut defs, mut uses)
+        for i in 0..ops_k.len() {
+            let k: u8 = ops_k[i]
+            if !((k >= 1u8 && k <= 6u8) || k == 8u8) { continue }
+            let t: u32 = ops_d[i]
+            if t.to_u64() < n_vars || slot_is_const[t.to_u64()] { continue }
+            if defs[t.to_u64()] != 1u32 || uses[t.to_u64()] != 1u32 { continue }
+            let j: u64 = opt_nl_next_live(ops_k, i + 1)
+            if j < ops_k.len() && ops_k[j] == 7u8 && ops_a[j] == t {
+                ops_d[i] = ops_d[j]
+                ops_k[j] = 255u8
+                changed = true
+            }
+        }
+
+        // Stage C: jump-threading (`&&`/`||` join elimination + jump-to-jump + unreferenced labels) + DCE.
+        opt_nl_count_defs_uses(ops_k, ops_d, ops_a, ops_b, mut defs, mut uses)
+        for l in 0..n_lbls { lbl_op_idx[l] = OPT_U32_SENTINEL; lbl_refs[l] = 0u32 }
+        for i in 0..ops_k.len() {
+            let k: u8 = ops_k[i]
+            if k == 0u8 { lbl_op_idx[ops_d[i].to_u64()] = i.to_u32() }
+            else if k == 9u8 || k == 10u8 || k == 11u8 { lbl_refs[ops_a[i].to_u64()] = lbl_refs[ops_a[i].to_u64()] + 1u32 }
+        }
+        for i in 0..ops_k.len() {
+            let k: u8 = ops_k[i]
+            if k != 9u8 && k != 10u8 && k != 11u8 { continue }
+            let tgt: u32 = ops_a[i]
+            if tgt == exit_lbl { continue }
+            let li_raw: u32 = lbl_op_idx[tgt.to_u64()]
+            if li_raw == OPT_U32_SENTINEL { continue }
+            let nx: u64 = opt_nl_next_live(ops_k, li_raw.to_u64() + 1)
+            if nx >= ops_k.len() { continue }
+            // Jump-to-unconditional-jump threading.
+            if ops_k[nx] == 9u8 && ops_a[nx] != tgt {
+                lbl_refs[tgt.to_u64()] = lbl_refs[tgt.to_u64()] - 1u32
+                ops_a[i] = ops_a[nx]
+                lbl_refs[ops_a[nx].to_u64()] = lbl_refs[ops_a[nx].to_u64()] + 1u32
+                changed = true
+                continue
+            }
+            // Short-circuit `Mov res, cond; JF/JT cond, done; ... Lbl done; JF/JT res, out`.
+            if (k == 10u8 || k == 11u8) && ops_k[nx] == k {
+                let res: u32 = ops_d[nx]
+                if res.to_u64() >= n_vars && !slot_is_const[res.to_u64()] && uses[res.to_u64()] == 1u32 {
+                    if opt_nl_prev_live(ops_k, i) is .Some(pi) {
+                        if ops_k[pi] == 7u8 && ops_d[pi] == res && ops_a[pi] == ops_d[i] {
+                            lbl_refs[tgt.to_u64()] = lbl_refs[tgt.to_u64()] - 1u32
+                            ops_a[i] = ops_a[nx]
+                            lbl_refs[ops_a[nx].to_u64()] = lbl_refs[ops_a[nx].to_u64()] + 1u32
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        // Remove unreferenced interior labels (keep `hdr_lbl` only while referenced).
+        for i in 0..ops_k.len() {
+            if ops_k[i] == 0u8 && lbl_refs[ops_d[i].to_u64()] == 0u32 {
+                ops_k[i] = 255u8
+                changed = true
+            }
+        }
+        // Remove dead pure temp definitions (never drop `Div`/`Mod` which may trap).
+        for i in 0..ops_k.len() {
+            let k: u8 = ops_k[i]
+            if k == 1u8 || k == 2u8 || k == 3u8 || k == 6u8 || k == 7u8 || k == 8u8 {
+                let d: u32 = ops_d[i]
+                if d.to_u64() >= n_vars && !slot_is_const[d.to_u64()] && uses[d.to_u64()] == 0u32 {
+                    ops_k[i] = 255u8
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+
+    // Compact out dead (`255`) ops.
+    let ck: Vec<u8> = []
+    let cfl: Vec<u8> = []
+    let cd: Vec<u32> = []
+    let ca: Vec<u32> = []
+    let cb: Vec<u32> = []
+    let cline: Vec<u32> = []
+    for i in 0..ops_k.len() {
+        if ops_k[i] != 255u8 {
+            ck.push(ops_k[i]); cfl.push(ops_fl[i]); cd.push(ops_d[i])
+            ca.push(ops_a[i]); cb.push(ops_b[i]); cline.push(ops_line[i])
+        }
+    }
+    ops_k = move ck; ops_fl = move cfl; ops_d = move cd
+    ops_a = move ca; ops_b = move cb; ops_line = move cline
+    if ops_k.len() == 0 { skipped_hdr.push(hdr_lbl); return true }
+
+    // Fuse adjacent `Cmp d, a, b; JT/JF d, tgt` -> `CmpJmp tgt, a, b` (`k = 12`).
+    opt_nl_count_defs_uses(ops_k, ops_d, ops_a, ops_b, mut defs, mut uses)
+    let fk: Vec<u8> = []
+    let ffl: Vec<u8> = []
+    let fd: Vec<u32> = []
+    let fa: Vec<u32> = []
+    let fb: Vec<u32> = []
+    let fline: Vec<u32> = []
+    let fi_i: u64 = 0
+    while fi_i < ops_k.len() {
+        if ops_k[fi_i] == 8u8 && fi_i + 1 < ops_k.len() {
+            let t: u32 = ops_d[fi_i]
+            let nk: u8 = ops_k[fi_i + 1]
+            if (nk == 10u8 || nk == 11u8) && ops_d[fi_i + 1] == t
+                && t.to_u64() >= n_vars && !slot_is_const[t.to_u64()]
+                && defs[t.to_u64()] == 1u32 && uses[t.to_u64()] == 1u32
+            {
+                let inv: u8 = if nk == 11u8 { 8u8 } else { 0u8 }
+                fk.push(12u8)
+                ffl.push((ops_fl[fi_i] & 7u8) | inv)
+                fd.push(ops_a[fi_i + 1])
+                fa.push(ops_a[fi_i])
+                fb.push(ops_b[fi_i])
+                fline.push(ops_line[fi_i])
+                fi_i += 2
+                continue
+            }
+        }
+        fk.push(ops_k[fi_i]); ffl.push(ops_fl[fi_i]); fd.push(ops_d[fi_i])
+        fa.push(ops_a[fi_i]); fb.push(ops_b[fi_i]); fline.push(ops_line[fi_i])
+        fi_i += 1
+    }
+    ops_k = move fk; ops_fl = move ffl; ops_d = move fd
+    ops_a = move fa; ops_b = move fb; ops_line = move fline
+
+    // Stage E: deduplicate constants and compact live slots, then enforce 32-register cap.
+    opt_nl_count_defs_uses(ops_k, ops_d, ops_a, ops_b, mut defs, mut uses)
+    let slot_remap: Vec<u32> = Vec.filled<u32>(n_vslots, OPT_U32_SENTINEL)
+    let new_is_const: Vec<bool> = []
+    let new_const_f: Vec<f64> = []
+    let new_is_var: Vec<bool> = []
+    let new_is_written_var: Vec<bool> = []
+    let new_var_idx: Vec<u32> = []
+    for v in 0..n_vars {
+        if defs[v] > 0u32 || uses[v] > 0u32 {
+            slot_remap[v] = new_is_const.len().to_u32()
+            new_is_const.push(false)
+            new_const_f.push(0.0)
+            new_is_var.push(true)
+            new_is_written_var.push(vars[v].written)
+            new_var_idx.push(v.to_u32())
+        }
+    }
+    let has_active_neg: bool = false
+    for i in 0..ops_k.len() { if ops_k[i] == 6u8 { has_active_neg = true } }
+    for s in n_vars..n_vslots {
+        let keep_neg1: bool = i64_ok && has_active_neg && s.to_u32() == neg1_slot
+        if defs[s] == 0u32 && uses[s] == 0u32 && !keep_neg1 { continue }
+        if slot_is_const[s] {
+            let bits: u64 = slot_const_f[s].to_bits()
+            let dup: u32 = OPT_U32_SENTINEL
+            for c in 0..new_is_const.len() {
+                if new_is_const[c] && new_const_f[c].to_bits() == bits {
+                    dup = c.to_u32(); break
+                }
+            }
+            if dup != OPT_U32_SENTINEL {
+                slot_remap[s] = dup
+            } else {
+                slot_remap[s] = new_is_const.len().to_u32()
+                new_is_const.push(true)
+                new_const_f.push(slot_const_f[s])
+                new_is_var.push(false)
+                new_is_written_var.push(false)
+                new_var_idx.push(OPT_U32_SENTINEL)
+            }
+        } else {
+            slot_remap[s] = new_is_const.len().to_u32()
+            new_is_const.push(false)
+            new_const_f.push(0.0)
+            new_is_var.push(false)
+            new_is_written_var.push(false)
+            new_var_idx.push(OPT_U32_SENTINEL)
+        }
+    }
+    let n_slots: u64 = new_is_const.len()
+    if n_slots == 0 || n_slots > OPT_NUMLOOP_MAX_REGS {
+        skipped_hdr.push(hdr_lbl); return true
+    }
+    let new_neg1: u32 = if neg1_slot != OPT_U32_SENTINEL { slot_remap[neg1_slot.to_u64()] } else { OPT_U32_SENTINEL }
+    for i in 0..ops_k.len() {
+        let k: u8 = ops_k[i]
+        if (k >= 1u8 && k <= 5u8) || k == 8u8 {
+            ops_d[i] = slot_remap[ops_d[i].to_u64()]
+            ops_a[i] = slot_remap[ops_a[i].to_u64()]
+            ops_b[i] = slot_remap[ops_b[i].to_u64()]
+        } else if k == 6u8 || k == 7u8 {
+            ops_d[i] = slot_remap[ops_d[i].to_u64()]
+            ops_a[i] = slot_remap[ops_a[i].to_u64()]
+        } else if k == 10u8 || k == 11u8 {
+            ops_d[i] = slot_remap[ops_d[i].to_u64()]
+        } else if k == 12u8 {
+            ops_a[i] = slot_remap[ops_a[i].to_u64()]
+            ops_b[i] = slot_remap[ops_b[i].to_u64()]
+        }
+    }
+
+    // Check loop-rotation eligibility: `Lbl H; <guard 1..=c_end exiting to exit_lbl>; <body>; Jmp H`.
+    let can_rotate: bool = false
+    let c_end: u64 = 0
+    if ops_k.len() >= 4 && ops_k[0] == 0u8 && ops_d[0] == hdr_lbl {
+        let last: u64 = ops_k.len() - 1
+        if ops_k[last] == 9u8 && ops_a[last] == hdr_lbl {
+            let max_g: u64 = if last < 5 { last } else { 5 }
+            let g: u64 = 1
+            while g < max_g {
+                let gk: u8 = ops_k[g]
+                if gk == 0u8 || gk == 9u8 { break }
+                if gk == 10u8 || gk == 11u8 {
+                    if ops_a[g] == exit_lbl { can_rotate = true; c_end = g }
+                    break
+                }
+                if gk == 12u8 {
+                    if ops_d[g] == exit_lbl { can_rotate = true; c_end = g }
+                    break
+                }
+                g += 1
+            }
+        }
+    }
+    if can_rotate && ops_k.len() + c_end + 1 <= OPT_NUMLOOP_MAX_OPS {
+        let body_lbl: u32 = ctx.funcs[fi].n_labels
+        ctx.funcs[fi].n_labels += 1u32
+        n_lbls = ctx.funcs[fi].n_labels.to_u64()
+        let last: u64 = ops_k.len() - 1
+        let rk: Vec<u8> = []
+        let rfl: Vec<u8> = []
+        let rd: Vec<u32> = []
+        let ra: Vec<u32> = []
+        let rb: Vec<u32> = []
+        let rline: Vec<u32> = []
+        // Pre-loop guard: ops[1..=c_end].
+        for i in 1..(c_end + 1) {
+            rk.push(ops_k[i]); rfl.push(ops_fl[i]); rd.push(ops_d[i])
+            ra.push(ops_a[i]); rb.push(ops_b[i]); rline.push(ops_line[i])
+        }
+        // Body label + body: ops[(c_end + 1)..last].
+        rk.push(0u8); rfl.push(0u8); rd.push(body_lbl); ra.push(0u32); rb.push(0u32); rline.push(ops_line[0])
+        for i in (c_end + 1)..last {
+            rk.push(ops_k[i]); rfl.push(ops_fl[i]); rd.push(ops_d[i])
+            ra.push(ops_a[i]); rb.push(ops_b[i]); rline.push(ops_line[i])
+        }
+        // Original header label (so any `continue` jumping to `hdr_lbl` hits the bottom test).
+        rk.push(0u8); rfl.push(0u8); rd.push(hdr_lbl); ra.push(0u32); rb.push(0u32); rline.push(ops_line[0])
+        // Bottom test: ops[1..c_end] + inverted branch to `body_lbl`.
+        for i in 1..c_end {
+            rk.push(ops_k[i]); rfl.push(ops_fl[i]); rd.push(ops_d[i])
+            ra.push(ops_a[i]); rb.push(ops_b[i]); rline.push(ops_line[i])
+        }
+        let bk: u8 = ops_k[c_end]
+        if bk == 12u8 {
+            rk.push(12u8); rfl.push(ops_fl[c_end] ^ 8u8); rd.push(body_lbl)
+            ra.push(ops_a[c_end]); rb.push(ops_b[c_end]); rline.push(ops_line[c_end])
+        } else {
+            rk.push(if bk == 10u8 { 11u8 } else { 10u8 }); rfl.push(0u8); rd.push(ops_d[c_end])
+            ra.push(body_lbl); rb.push(0u32); rline.push(ops_line[c_end])
+        }
+        ops_k = move rk; ops_fl = move rfl; ops_d = move rd
+        ops_a = move ra; ops_b = move rb; ops_line = move rline
+    }
+
+    // Stage F: mark `MulI` with `flags = 1u8` when `-0.0` is strictly unobservable.
+    // In `i64` mode, every existing register is non-`-0.0`, so `-0.0` can be ignored whenever the
+    // destination is a non-written temp whose every consumer is `Add` (other != d), `Sub` RHS (lhs != d),
+    // `Cmp`, `CmpJmp`, `JT`, or `JF`.
+    if i64_ok {
+        let n_used: Vec<u32> = Vec.filled<u32>(n_slots, 0u32)
+        let nz_obs: Vec<bool> = Vec.filled<bool>(n_slots, false)
+        for s in 0..n_slots {
+            if new_is_written_var[s] { nz_obs[s] = true }
+        }
+        for i in 0..ops_k.len() {
+            let k: u8 = ops_k[i]
+            if k == 1u8 {
+                let a: u64 = ops_a[i].to_u64(); let b: u64 = ops_b[i].to_u64()
+                n_used[a] = n_used[a] + 1u32; n_used[b] = n_used[b] + 1u32
+                if a == b { nz_obs[a] = true }
+            } else if k == 2u8 {
+                let a: u64 = ops_a[i].to_u64(); let b: u64 = ops_b[i].to_u64()
+                n_used[a] = n_used[a] + 1u32; n_used[b] = n_used[b] + 1u32
+                nz_obs[a] = true
+                if a == b { nz_obs[b] = true }
+            } else if k == 3u8 || k == 4u8 || k == 5u8 {
+                let a: u64 = ops_a[i].to_u64(); let b: u64 = ops_b[i].to_u64()
+                n_used[a] = n_used[a] + 1u32; n_used[b] = n_used[b] + 1u32
+                nz_obs[a] = true; nz_obs[b] = true
+            } else if k == 6u8 || k == 7u8 {
+                let a: u64 = ops_a[i].to_u64()
+                n_used[a] = n_used[a] + 1u32
+                nz_obs[a] = true
+            } else if k == 8u8 || k == 12u8 {
+                n_used[ops_a[i].to_u64()] = n_used[ops_a[i].to_u64()] + 1u32
+                n_used[ops_b[i].to_u64()] = n_used[ops_b[i].to_u64()] + 1u32
+            } else if k == 10u8 || k == 11u8 {
+                n_used[ops_d[i].to_u64()] = n_used[ops_d[i].to_u64()] + 1u32
+            }
+        }
+        for i in 0..ops_k.len() {
+            if ops_k[i] == 3u8 {
+                let d: u64 = ops_d[i].to_u64()
+                if n_used[d] > 0u32 && !nz_obs[d] { ops_fl[i] = 1u8 }
+            }
+        }
+    }
+
+    // Allocate parent `f_regs` now that the loop is guaranteed accepted.
+    let slot_parent_f: Vec<u32> = Vec.with_capacity(n_slots)
+    for s in 0..n_slots {
+        let fr: u32 = fresh_f(mut ctx.funcs[fi], new_is_const[s] && !is_neg_zero(new_const_f[s]))
+        slot_parent_f.push(fr)
+        if new_is_var[s] {
+            vars[new_var_idx[s].to_u64()].parent_freg = fr
+        }
+    }
+
+    // Stage G: classify `Cmp` slots vs general boolean slots for `mirror_insts`.
+    let slot_has_cmp: Vec<bool> = Vec.filled<bool>(n_slots, false)
+    let slot_has_non_cmp_def: Vec<bool> = Vec.filled<bool>(n_slots, false)
+    let slot_read_non_br: Vec<bool> = Vec.filled<bool>(n_slots, false)
+    for i in 0..ops_k.len() {
+        let k: u8 = ops_k[i]
+        if k == 8u8 { slot_has_cmp[ops_d[i].to_u64()] = true }
+        else if k >= 1u8 && k <= 7u8 { slot_has_non_cmp_def[ops_d[i].to_u64()] = true }
+        if (k >= 1u8 && k <= 5u8) || k == 8u8 || k == 12u8 {
+            slot_read_non_br[ops_a[i].to_u64()] = true
+            slot_read_non_br[ops_b[i].to_u64()] = true
+        } else if k == 6u8 || k == 7u8 {
+            slot_read_non_br[ops_a[i].to_u64()] = true
+        }
+    }
+    let cmp_ireg: Vec<u32> = Vec.filled<u32>(n_slots, OPT_U32_SENTINEL)
+    let slot_only_cmp: Vec<bool> = Vec.filled<bool>(n_slots, false)
+    for s in 0..n_slots {
+        if slot_has_cmp[s] {
+            cmp_ireg[s] = fresh_i(mut ctx.funcs[fi], true)
+            slot_only_cmp[s] = !slot_has_non_cmp_def[s] && !slot_read_non_br[s] && !new_is_var[s]
+        }
+    }
+
+    // Compute plan label PCs.
+    let plan_lbl_pc: Vec<i32> = Vec.filled<i32>(n_lbls, 0i32)
+    let cur_lpc: i32 = 0i32
+    for i in 0..ops_k.len() {
+        if ops_k[i] == 0u8 { plan_lbl_pc[ops_d[i].to_u64()] = cur_lpc }
+        else { cur_lpc += 1i32 }
+    }
+    plan_lbl_pc[exit_lbl.to_u64()] = cur_lpc
+
+    let plan_code: Vec<Instr> = []
+    let deopt_entries: Vec<DeoptPoint> = []
+    let deopt_lives: Vec<DeoptLive> = []
+    let mirror_insts: Vec<IrInst> = []
+    let plan_idx: u32 = check_u32_limit(ctx.num_loops.len(), 0u32, "numeric loop plan limit exceeded")?
+
+    for i in 0..ops_k.len() {
+        let k: u8 = ops_k[i]
+        let fl: u8 = ops_fl[i]
+        let d: u32 = ops_d[i]
+        let a: u32 = ops_a[i]
+        let b: u32 = ops_b[i]
+        let line: u32 = ops_line[i]
+        let lpc: u32 = plan_code.len().to_u32()
+        let deopt_tag: u32 = 0u32
+        if i64_ok && (k == 1u8 || k == 2u8 || k == 3u8 || k == 6u8) {
+            let off: u32 = deopt_lives.len().to_u32()
+            for s in 0..n_slots {
+                if !new_is_const[s] && !slot_only_cmp[s] {
+                    deopt_lives.push(DeoptLive { is_int: true, src_reg: s.to_u8(), dst_freg: slot_parent_f[s] })
+                }
+            }
+            let len16: u16 = (deopt_lives.len().to_u32() - off).to_u16()
+            let didx: u32 = deopt_entries.len().to_u32()
+            deopt_entries.push(DeoptPoint { loop_pc: lpc, target_main_pc: 0u32, live_map_off: off, live_map_len: len16 })
+            if plan_idx < 65_534u32 && didx < 65_535u32 {
+                deopt_tag = ((plan_idx + 1u32) << 16) | didx
+            }
+        }
+        if k == 0u8 {
+            mirror_insts.push(mk_ir(IrKind.Label, 0u8, d, 0u32, 0u32, line))
+        } else if k == 1u8 {
+            plan_code.push(Instr { op: if i64_ok { NumOp.AddI.bytecode_tag() } else { NumOp.AddF.bytecode_tag() }, flags: 0u8, dst: d.to_u16(), a: a.to_u16(), b: b.to_u16() })
+            let mi: IrInst = mk_ir(IrKind.AddF, 0u8, slot_parent_f[d.to_u64()], slot_parent_f[a.to_u64()], slot_parent_f[b.to_u64()], line)
+            mi.extra = deopt_tag; mirror_insts.push(mi)
+        } else if k == 2u8 {
+            plan_code.push(Instr { op: if i64_ok { NumOp.SubI.bytecode_tag() } else { NumOp.SubF.bytecode_tag() }, flags: 0u8, dst: d.to_u16(), a: a.to_u16(), b: b.to_u16() })
+            let mi: IrInst = mk_ir(IrKind.SubF, 0u8, slot_parent_f[d.to_u64()], slot_parent_f[a.to_u64()], slot_parent_f[b.to_u64()], line)
+            mi.extra = deopt_tag; mirror_insts.push(mi)
+        } else if k == 3u8 {
+            plan_code.push(Instr { op: if i64_ok { NumOp.MulI.bytecode_tag() } else { NumOp.MulF.bytecode_tag() }, flags: fl, dst: d.to_u16(), a: a.to_u16(), b: b.to_u16() })
+            let mi: IrInst = mk_ir(IrKind.MulF, 0u8, slot_parent_f[d.to_u64()], slot_parent_f[a.to_u64()], slot_parent_f[b.to_u64()], line)
+            mi.extra = deopt_tag; mirror_insts.push(mi)
+        } else if k == 4u8 || k == 5u8 {
+            plan_code.push(Instr { op: if k == 4u8 { NumOp.DivF.bytecode_tag() } else { NumOp.ModF.bytecode_tag() }, flags: 0u8, dst: d.to_u16(), a: a.to_u16(), b: b.to_u16() })
+            mirror_insts.push(mk_ir(IrKind.DivModF, if k == 4u8 { 0u8 } else { 1u8 }, slot_parent_f[d.to_u64()], slot_parent_f[a.to_u64()], slot_parent_f[b.to_u64()], line))
+        } else if k == 6u8 {
+            if i64_ok {
+                plan_code.push(Instr { op: NumOp.MulI.bytecode_tag(), flags: 0u8, dst: d.to_u16(), a: a.to_u16(), b: new_neg1.to_u16() })
+            } else {
+                plan_code.push(Instr { op: NumOp.NegF.bytecode_tag(), flags: 0u8, dst: d.to_u16(), a: a.to_u16(), b: 0u16 })
+            }
+            let mi: IrInst = mk_ir(IrKind.NegF, 0u8, slot_parent_f[d.to_u64()], slot_parent_f[a.to_u64()], 0u32, line)
+            mi.extra = deopt_tag; mirror_insts.push(mi)
+        } else if k == 7u8 {
+            plan_code.push(Instr { op: if i64_ok { NumOp.MovI.bytecode_tag() } else { NumOp.MovF.bytecode_tag() }, flags: 0u8, dst: d.to_u16(), a: a.to_u16(), b: 0u16 })
+            mirror_insts.push(mk_ir(IrKind.MovF, 0u8, slot_parent_f[d.to_u64()], slot_parent_f[a.to_u64()], 0u32, line))
+        } else if k == 8u8 {
+            plan_code.push(Instr { op: if i64_ok { NumOp.CmpI.bytecode_tag() } else { NumOp.CmpF.bytecode_tag() }, flags: fl, dst: d.to_u16(), a: a.to_u16(), b: b.to_u16() })
+            let cr: u32 = cmp_ireg[d.to_u64()]
+            mirror_insts.push(mk_ir(IrKind.CmpF, fl, cr, slot_parent_f[a.to_u64()], slot_parent_f[b.to_u64()], line))
+            if !slot_only_cmp[d.to_u64()] {
+                mirror_insts.push(mk_ir(IrKind.I2F, 0u8, slot_parent_f[d.to_u64()], cr, 0u32, line))
+            }
+        } else if k == 9u8 {
+            let (ja, jb) = encode_jump_target(plan_lbl_pc[a.to_u64()])
+            plan_code.push(Instr { op: NumOp.Jmp.bytecode_tag(), flags: 0u8, dst: 0u16, a: ja, b: jb })
+            mirror_insts.push(mk_ir(IrKind.Jmp, 0u8, 0u32, a, 0u32, line))
+        } else if k == 10u8 || k == 11u8 {
+            let (ja, jb) = encode_jump_target(plan_lbl_pc[a.to_u64()])
+            plan_code.push(Instr { op: if k == 10u8 { NumOp.JmpTrue.bytecode_tag() } else { NumOp.JmpFalse.bytecode_tag() }, flags: 0u8, dst: d.to_u16(), a: ja, b: jb })
+            let cr: u32 = if slot_only_cmp[d.to_u64()] {
+                cmp_ireg[d.to_u64()]
+            } else {
+                let zc: u32 = add_f_const(mut ctx, 0.0, line)?
+                let zf: u32 = fresh_f(mut ctx.funcs[fi], true)
+                let ci: u32 = fresh_i(mut ctx.funcs[fi], true)
+                mirror_insts.push(mk_ir(IrKind.ConstF, 0u8, zf, zc, 0u32, line))
+                mirror_insts.push(mk_ir(IrKind.CmpF, RelOp.Ne.bytecode_tag(), ci, slot_parent_f[d.to_u64()], zf, line))
+                ci
+            }
+            mirror_insts.push(mk_ir(if k == 10u8 { IrKind.JmpTrue } else { IrKind.JmpFalse }, 0u8, cr, a, 0u32, line))
+        } else if k == 12u8 {
+            let tgt_lpc: u16 = plan_lbl_pc[d.to_u64()].to_u16()
+            plan_code.push(Instr { op: if i64_ok { NumOp.CmpJmpI.bytecode_tag() } else { NumOp.CmpJmpF.bytecode_tag() }, flags: fl, dst: tgt_lpc, a: a.to_u16(), b: b.to_u16() })
+            let ci: u32 = fresh_i(mut ctx.funcs[fi], true)
+            mirror_insts.push(mk_ir(IrKind.CmpF, fl & 7u8, ci, slot_parent_f[a.to_u64()], slot_parent_f[b.to_u64()], line))
+            mirror_insts.push(mk_ir(if (fl & 8u8) != 0u8 { IrKind.JmpFalse } else { IrKind.JmpTrue }, 0u8, ci, d, 0u32, line))
+        }
+    }
+    plan_code.push(Instr { op: NumOp.Exit.bytecode_tag(), flags: 0u8, dst: 0u16, a: 0u16, b: 0u16 })
+
+    let map_i: Vec<(u8, u32)> = []
+    let map_f: Vec<(u8, u32)> = []
+    for s in 0..n_slots {
+        if new_is_var[s] || new_is_const[s] {
+            if i64_ok { map_i.push((s.to_u8(), slot_parent_f[s])) }
+            else { map_f.push((s.to_u8(), slot_parent_f[s])) }
+        }
+    }
+    ctx.num_loops.push(NumLoopPlan {
+        n_i: n_slots.to_u8(),
+        n_f: if i64_ok { 0u8 } else { n_slots.to_u8() },
+        map_i: move map_i,
+        map_f: move map_f,
+        code: move plan_code,
+        deopt_entries: move deopt_entries,
+        deopt_lives: move deopt_lives,
+    })
+
+    // Assemble replacement: preheader + EnterNumLoop + f64 mirror + exit_lbl + writebacks.
+    let out: Vec<IrInst> = []
+    for i in 0..cand_h { out.push(ctx.funcs[fi].insts[i]) }
+    for s in 0..n_slots {
+        if new_is_var[s] {
+            let v: NumVarRef = vars[new_var_idx[s].to_u64()]
+            if v.is_wflag {
+                let zc: u32 = add_f_const(mut ctx, 0.0, 0u32)?
+                out.push(mk_ir(IrKind.ConstF, 0u8, slot_parent_f[s], zc, 0u32, 0u32))
+            } else {
+                let tmp_v: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_FLOAT | AWK_TY_INT | AWK_TY_UNINIT })
+                out.push(mk_ir(IrKind.LdG, BANK_V, tmp_v, v.slot, 0u32, 0u32))
+                out.push(mk_ir(IrKind.V2F, 0u8, slot_parent_f[s], tmp_v, 0u32, 0u32))
+            }
+        } else if new_is_const[s] {
+            let fc: u32 = add_f_const(mut ctx, new_const_f[s], 0u32)?
+            out.push(mk_ir(IrKind.ConstF, 0u8, slot_parent_f[s], fc, 0u32, 0u32))
+        }
+    }
+    out.push(mk_ir(IrKind.EnterNumLoop, 0u8, plan_idx, exit_lbl, 0u32, 0u32))
+    for i in 0..mirror_insts.len() { out.push(mirror_insts[i]) }
+    out.push(exit_ins)
+    for s in 0..n_slots {
+        if new_is_written_var[s] {
+            let v: NumVarRef = vars[new_var_idx[s].to_u64()]
+            if !v.needs_wb { continue }
+            if v.wflag_idx != OPT_U32_SENTINEL {
+                let skip_lbl: u32 = ctx.funcs[fi].n_labels
+                ctx.funcs[fi].n_labels += 1u32
+                let zc: u32 = add_f_const(mut ctx, 0.0, 0u32)?
+                let zf: u32 = fresh_f(mut ctx.funcs[fi], true)
+                let ci: u32 = fresh_i(mut ctx.funcs[fi], true)
+                out.push(mk_ir(IrKind.ConstF, 0u8, zf, zc, 0u32, 0u32))
+                out.push(mk_ir(IrKind.CmpF, RelOp.Ne.bytecode_tag(), ci, vars[v.wflag_idx.to_u64()].parent_freg, zf, 0u32))
+                out.push(mk_ir(IrKind.JmpFalse, 0u8, ci, skip_lbl, 0u32, 0u32))
+                let tmp_v: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_FLOAT })
+                out.push(mk_ir(IrKind.F2V, 0u8, tmp_v, slot_parent_f[s], 0u32, 0u32))
+                out.push(mk_ir(IrKind.StG, BANK_V, v.slot, tmp_v, 0u32, 0u32))
+                out.push(mk_ir(IrKind.Label, 0u8, skip_lbl, 0u32, 0u32, 0u32))
+            } else {
+                let tmp_v: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_FLOAT })
+                out.push(mk_ir(IrKind.F2V, 0u8, tmp_v, slot_parent_f[s], 0u32, 0u32))
+                out.push(mk_ir(IrKind.StG, BANK_V, v.slot, tmp_v, 0u32, 0u32))
+            }
+        }
+    }
+    for i in (cand_l + 2)..n { out.push(ctx.funcs[fi].insts[i]) }
+    ctx.funcs[fi].insts = move out
+    count_global_reads(mut ctx)
+    true
+}
+
+priv fn pass8_extract_num_loops(mut ctx: OptCtx, fi: u64) fails { CompileError } {
+    count_global_reads(mut ctx)
+    let skipped_hdr: Vec<u32> = []
+    let guard: u32 = 0u32
+    while guard < 64u32 {
+        guard += 1u32
+        if !opt_nl_try_extract_one(mut ctx, fi, mut skipped_hdr)? { break }
+    }
+}
+
+priv fn pass8_all(mut ctx: OptCtx) fails { CompileError } {
+    count_global_reads(mut ctx)
+    let nf: u64 = ctx.funcs.len()
+    for fi in 0..nf {
+        if !ctx.funcs[fi].active { continue }
+        pass8_ownership_and_pin(mut ctx, fi)?
+        pass8_extract_num_loops(mut ctx, fi)?
+    }
+}

@@ -1,0 +1,569 @@
+/// Shared BIR helpers and jump-to-match validation for `check_bir_rewrite.blood`,
+/// extracted mechanically into cohesive sibling files with no behavior changes.
+namespace blood.emit;
+
+priv fn cbr_jtm_resolve_arm(term: compiler.BirTerminator, join: CbrJtmJoin, variant_idx: u32) -> u32 {
+    let v = variant_idx.to_u64()
+    if join.is_switch {
+        let .Switch { cases, default_bb, .. } = term else { return std.u32.MAX }
+        for c in cases {
+            if c.case == v { break c.block }
+        } else { default_bb }
+    } else {
+        let .Branch { then_bb, else_bb, .. } = term else { return std.u32.MAX }
+        let eq = v == join.cmp_val
+        let take_then = if join.eq_op { eq } else { !eq }
+        if take_then { then_bb } else { else_bb }
+    }
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct CbrJtmJoinKey {
+    priv join_bb: u64
+    priv r_enum: u32
+    priv enum_hash: u32
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct CbrJtmSuccKey {
+    priv join_bb: u64
+    priv succ_bb: u32
+    priv r_enum: u32
+    priv enum_hash: u32
+}
+
+/// Lazy per-join cache for `cbr_jtm_enum_reg_ok`, scoped to one immutable `(f, pred_count_after)` pair.
+priv struct CbrJtmEnumCache {
+    priv seen_epoch: Vec<u64>
+    priv next_epoch: u64
+    priv succs: Vec<u32>
+    priv totals: Map<CbrJtmJoinKey, u64>
+    priv succ_counts: Map<CbrJtmSuccKey, u64>
+}
+
+priv fn cbr_jtm_enum_cache() -> CbrJtmEnumCache {
+    CbrJtmEnumCache {
+        seen_epoch: [],
+        next_epoch: 0u64,
+        succs: [],
+        totals: Map.new<CbrJtmJoinKey, u64>(),
+        succ_counts: Map.new<CbrJtmSuccKey, u64>(),
+    }
+}
+
+priv fn cbr_jtm_enum_reg_ok(
+    f: compiler.BirFunction,
+    jb: u64,
+    join: CbrJtmJoin,
+    stats: CbrRegStats,
+    pred_bb: u32,
+    target_bb: u32,
+    pred_count_after: Vec<u32>,
+    mut cache: CbrJtmEnumCache,
+) -> bool {
+    if join.kind is .Reg { return true }
+    let r = join.r_enum
+    let ru = r.to_u64()
+    if join.kind is .Load { return stats.use_count[ru] == 1u32 }
+    if stats.use_count[ru] == std.u32.MAX { return false }
+    let nb = f.blocks.len()
+    let eh = join.enum_hash
+    let jkey = CbrJtmJoinKey { join_bb: jb, r_enum: r, enum_hash: eh }
+    let total = match cache.totals.get_cloned(jkey) {
+        .Some(v) => v
+        .None => {
+            if cache.seen_epoch.len() < nb {
+                cache.seen_epoch = Vec.filled(nb, 0u64)
+                cache.next_epoch = 0u64
+            }
+            cache.next_epoch += 1u64
+            let epoch = cache.next_epoch
+            cache.succs.clear()
+            compiler.term_push_succs(f.blocks[jb].term, mut cache.succs)
+            let sum: u64 = 1u64
+            let n_succ = cache.succs.len()
+            for si in 0..n_succ {
+                let s32 = cache.succs[si]
+                let su = s32.to_u64()
+                if su == 0u64 || su >= nb || su == jb { continue }
+                if cache.seen_epoch[su] == epoch { continue }
+                cache.seen_epoch[su] = epoch
+                if pred_count_after[su] != 1u32 { continue }
+                let cnt: u64 = 0u64
+                for inst in f.blocks[su].insts {
+                    if inst.op is .ExtractEnumField { enum_hash, src, .. } && enum_hash == eh && src == r {
+                        cnt += 1u64
+                    }
+                }
+                if cnt > 0u64 {
+                    sum += cnt
+                    cache.succ_counts.insert(
+                        CbrJtmSuccKey { join_bb: jb, succ_bb: s32, r_enum: r, enum_hash: eh },
+                        cnt,
+                    )
+                }
+            }
+            cache.totals.insert(jkey, sum)
+            sum
+        }
+    }
+    let allowed = total
+    if total > 1u64 {
+        let pu = pred_bb.to_u64()
+        if pu != 0u64 && pu < nb && pu != jb && pred_count_after[pu] == 1u32 {
+            let sk = CbrJtmSuccKey { join_bb: jb, succ_bb: pred_bb, r_enum: r, enum_hash: eh }
+            if cache.succ_counts.get_cloned(sk) is .Some(cnt) { allowed -= cnt }
+        }
+        if target_bb != pred_bb {
+            let tu = target_bb.to_u64()
+            if tu != 0u64 && tu < nb && tu != jb && pred_count_after[tu] == 1u32 {
+                let sk = CbrJtmSuccKey { join_bb: jb, succ_bb: target_bb, r_enum: r, enum_hash: eh }
+                if cache.succ_counts.get_cloned(sk) is .Some(cnt) { allowed -= cnt }
+            }
+        }
+    }
+    allowed == stats.use_count[ru].to_u64()
+}
+
+priv fn cbr_jtm_parse_trampoline(
+    ctx: CbrJtmCtx,
+    mut vm: blood.prove.VerifiedModule,
+    stats: CbrRegStats,
+    join: CbrJtmJoin,
+    w: JumpToMatchWitness,
+    arm_bb: u32,
+) -> Option<Vec<CbrJtmBind>> {
+    let arm_u = arm_bb.to_u64()
+    if arm_u == 0u64 || arm_bb == w.join_bb || arm_bb == w.pred_bb || arm_bb == w.target_bb || w.target_bb == w.join_bb || w.target_bb == w.pred_bb {
+        return .None
+    }
+    let aob = ctx.bo.blocks[arm_u]
+    if aob.dead_on_entry.len() != 0u64 { return .None }
+    let ablk = ctx.before.blocks[arm_u]
+    let .Jump { target } = ablk.term else { return .None }
+    if target != w.target_bb { return .None }
+    let ni = ablk.insts.len()
+    if (ni & 1u64) != 0u64 || ni > CBR_JTM_MAX_BINDS * 2u64 { return .None }
+    let nb_binds = ni >> 1u64
+    let nr = ctx.before.reg_types.len()
+    let binds: Vec<CbrJtmBind> = Vec.with_capacity(nb_binds)
+    for j in 0..nb_binds {
+        let ei = ablk.insts[j * 2u64]
+        let eio = aob.insts[j * 2u64]
+        if !(ei.ownership is .None) || !cbr_io_empty(eio) { return .None }
+        let .ExtractEnumField { dst: r_tmp, enum_hash, variant_idx: ev, field_idx, src } = ei.op else { return .None }
+        let rtu = r_tmp.to_u64()
+        if enum_hash != join.enum_hash
+            || ev != w.variant_idx
+            || src != join.r_enum
+            || rtu >= nr
+            || stats.def_count[rtu] != 1u32
+            || stats.use_count[rtu] != 1u32
+            || stats.own_reg_used[rtu]
+        {
+            return .None
+        }
+        let si = ablk.insts[j * 2u64 + 1u64]
+        let sio = aob.insts[j * 2u64 + 1u64]
+        if !(si.ownership is .None) || !cbr_jtm_no_liveness(sio) { return .None }
+        let .StorePlace { place, src: ssrc } = si.op else { return .None }
+        if place.projections.len() != 0u64 || ssrc != r_tmp { return .None }
+        let s_bind = place.root
+        if !cbr_jtm_plain_slot(mut vm, ctx.before, ctx.bo, s_bind, true) || cbr_u32_vec_contains(join.chain_slots, s_bind) {
+            return .None
+        }
+        for prev in binds {
+            if prev.slot == s_bind { return .None }
+        }
+        let bty = ctx.before.slots[s_bind.to_u64()].ty
+        if ctx.before.reg_types[rtu] != bty { return .None }
+        let init_change = if sio.changes.len() == 0u64 {
+            if !(aob.entry[s_bind.to_u64()] is .Init) { return .None }
+            false
+        } else if cbr_jtm_single_change(sio.changes, s_bind, .Init) {
+            if !(aob.entry[s_bind.to_u64()] is .Uninit | .Maybe) { return .None }
+            true
+        } else {
+            return .None
+        }
+        binds.push(CbrJtmBind {
+            field_idx,
+            slot: s_bind,
+            ty: bty,
+            init_change,
+            origin: si.origin,
+            body_start: si.body_start,
+            body_len: si.body_len,
+        })
+    }
+    .Some(binds)
+}
+
+priv fn cbr_jtm_binds_has_slot(binds: Vec<CbrJtmBind>, slot: u32) -> bool {
+    for b in binds {
+        if b.slot == slot { break true }
+    } else { false }
+}
+
+@derive(Copy)
+priv struct CbrJtmCtx {
+    priv m: view compiler.BirModule
+    priv before: view compiler.BirFunction
+    priv after: view compiler.BirFunction
+    priv bo: view compiler.FnOwnership
+    priv ao: view compiler.FnOwnership
+}
+
+priv struct CbrJtmProd {
+    priv elide_make: bool
+    priv make_ii: u64
+    priv store_ii: u64
+    priv field_regs: Vec<u32>
+}
+
+priv fn cbr_jtm_check_slots_and_witnesses(
+    ctx: CbrJtmCtx,
+    witnesses: Vec<RewriteWitness>,
+    mut pred_to_w: Vec<u32>,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    let ns = ctx.before.slots.len()
+    let nt = ctx.m.types.len()
+    for s in 0..ns {
+        if ctx.before.slots[s].id.to_u64() != s || ctx.before.slots[s].ty.to_u64() >= nt { return .Some(.SlotMismatch) }
+        if !cbr_pack_eq(ctx.before.slots[s], ctx.after.slots[s], mut sc) { return .Some(.SlotMismatch) }
+        if !cbr_rc_eq(ctx.bo.slots[s], ctx.ao.slots[s]) { return .Some(.OwnershipMismatch) }
+    }
+    let nb = ctx.before.blocks.len()
+    for bi in 0..nb {
+        if ctx.before.blocks[bi].id.to_u64() != bi { return .Some(.TerminatorMismatch) }
+    }
+    pred_to_w = Vec.filled(nb, std.u32.MAX)
+    for wi in 0..witnesses.len() {
+        let .JumpToMatch(w) = witnesses[wi] else { return .Some(.InvalidWitness) }
+        let pb = w.pred_bb.to_u64()
+        let jb = w.join_bb.to_u64()
+        let tb = w.target_bb.to_u64()
+        if pb >= nb || jb >= nb || tb >= nb || w.pred_bb == w.join_bb || w.join_bb == w.target_bb {
+            return .Some(.InvalidWitness)
+        }
+        if pred_to_w[pb] != std.u32.MAX { return .Some(.InvalidWitness) }
+        pred_to_w[pb] = wi.to_u32()
+    }
+    for bi in 0..nb {
+        if pred_to_w[bi] == std.u32.MAX && !cbr_pack_eq(ctx.before.blocks[bi].term, ctx.after.blocks[bi].term, mut sc) {
+            return .Some(.TerminatorMismatch)
+        }
+    }
+    .None
+}
+
+priv fn cbr_jtm_check_pred_prod(
+    ctx: CbrJtmCtx,
+    stats: CbrRegStats,
+    join: CbrJtmJoin,
+    w: JumpToMatchWitness,
+    binds: Vec<CbrJtmBind>,
+    mut loc: compiler.LocalOperands,
+) -> Option<CbrJtmProd> {
+    let pb = w.pred_bb.to_u64()
+    let pblk = ctx.before.blocks[pb]
+    let pob = ctx.bo.blocks[pb]
+    let nr = ctx.before.reg_types.len()
+    if join.kind is .Reg {
+        let ru = join.r_enum.to_u64()
+        if ru >= nr || stats.def_count[ru] != 1u32 || stats.def_block[ru] != w.pred_bb { return .None }
+        let minst = pblk.insts[stats.def_inst[ru].to_u64()]
+        if !(minst.ownership is .None) { return .None }
+        let .MakeEnum { dst, enum_hash, variant_idx, .. } = minst.op else { return .None }
+        if dst != join.r_enum || enum_hash != join.enum_hash || variant_idx != w.variant_idx { return .None }
+        return .Some(CbrJtmProd { elide_make: false, make_ii: 0u64, store_ii: 0u64, field_regs: [] })
+    }
+    let pni = pblk.insts.len()
+    let found_store = false
+    let store_ii: u64 = 0u64
+    let r_make: u32 = std.u32.MAX
+    for back in 0..pni {
+        let k = pni - 1u64 - back
+        let inst = pblk.insts[k]
+        if inst.op is .StorePlace { place, src } {
+            if place.root == join.in_slot {
+                if place.projections.len() != 0u64 || !(inst.ownership is .None) { return .None }
+                store_ii = k
+                r_make = src
+                found_store = true
+                break
+            }
+        }
+        if cbr_jtm_inst_touches_slot(inst, pob.insts[k], join.in_slot, mut loc) { return .None }
+    }
+    if !found_store { return .None }
+    let rmu = r_make.to_u64()
+    if rmu >= nr
+        || stats.def_count[rmu] != 1u32
+        || stats.def_block[rmu] != w.pred_bb
+        || stats.def_inst[rmu].to_u64() >= store_ii
+    {
+        return .None
+    }
+    let make_ii = stats.def_inst[rmu].to_u64()
+    let minst = pblk.insts[make_ii]
+    if !(minst.ownership is .None) { return .None }
+    let .MakeEnum { dst, enum_hash, variant_idx, fields } = minst.op else { return .None }
+    if dst != r_make || enum_hash != join.enum_hash || variant_idx != w.variant_idx { return .None }
+    if !(join.kind is .TakeChain) {
+        return .Some(CbrJtmProd { elide_make: false, make_ii, store_ii, field_regs: [] })
+    }
+    if !(cbr_jtm_slot_state_before(ctx.bo, pb, store_ii, join.in_slot) is .Uninit) { return .None }
+    let sio = pob.insts[store_ii]
+    if !cbr_jtm_no_liveness(sio) || !cbr_jtm_single_change(sio.changes, join.in_slot, .Init) { return .None }
+    let elide_make = stats.use_count[rmu] == 1u32
+        && !stats.own_reg_used[rmu]
+        && cbr_io_empty(pob.insts[make_ii])
+        && !ctx.bo.regs[rmu].borrowed
+        && !ctx.bo.regs[rmu].needs_zero
+    let field_regs: Vec<u32> = Vec.with_capacity(binds.len())
+    for b in binds {
+        if b.field_idx >= fields.len() { return .None }
+        let fr = fields[b.field_idx]
+        let fru = fr.to_u64()
+        if fru >= nr
+            || stats.def_count[fru] != 1u32
+            || ctx.before.reg_types[fru] != b.ty
+            || ctx.bo.regs[fru].borrowed
+            || ctx.bo.regs[fru].needs_zero
+            || cbr_jtm_reg_dead_from(pob.insts, make_ii, fr)
+        {
+            return .None
+        }
+        field_regs.push(fr)
+    }
+    .Some(CbrJtmProd { elide_make, make_ii, store_ii, field_regs })
+}
+
+priv fn cbr_jtm_check_pred_exit(
+    ctx: CbrJtmCtx,
+    mut vm: blood.prove.VerifiedModule,
+    join: CbrJtmJoin,
+    w: JumpToMatchWitness,
+    arm_u: u64,
+    binds: Vec<CbrJtmBind>,
+    used_tramp: bool,
+) -> bool {
+    // Verify pred exit slot state matches join entry (or strictly narrows a plain Maybe slot).
+    let pred_exit = cbr_jtm_pred_exit_states(ctx.bo, w.pred_bb.to_u64())
+    let job_entry = ctx.bo.blocks[w.join_bb.to_u64()].entry
+    let aob_entry = ctx.bo.blocks[arm_u].entry
+    for s in 0..ctx.before.slots.len() {
+        let s32 = s.to_u32()
+        let pe = pred_exit[s]
+        let je = job_entry[s]
+        if cbr_slot_state_eq(pe, je) {
+            if used_tramp && cbr_jtm_binds_has_slot(binds, s32) && !cbr_slot_state_eq(pe, aob_entry[s]) {
+                return false
+            }
+            continue
+        }
+        if !(je is .Maybe) || !(pe is .Init | .Uninit) { return false }
+        if cbr_u32_vec_contains(join.chain_slots, s32)
+            || cbr_jtm_binds_has_slot(binds, s32)
+            || !cbr_jtm_plain_slot(mut vm, ctx.before, ctx.bo, s32, false)
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cbr_jtm_build_plan(
+    ctx: CbrJtmCtx,
+    mut vm: blood.prove.VerifiedModule,
+    stats: CbrRegStats,
+    join: CbrJtmJoin,
+    w: JumpToMatchWitness,
+    mut is_tramp: Vec<bool>,
+    mut loc: compiler.LocalOperands,
+) -> Option<CbrJtmPlan> {
+    if w.variant_idx.to_u64() >= join.n_variants || !cbr_jtm_fits_uint(w.variant_idx.to_u64(), join.tag_bw) {
+        return .None
+    }
+    let arm_bb = cbr_jtm_resolve_arm(ctx.before.blocks[w.join_bb.to_u64()].term, join, w.variant_idx)
+    if arm_bb.to_u64() >= ctx.before.blocks.len() || arm_bb == w.join_bb { return .None }
+    let is_take = join.kind is .TakeChain
+    let binds: Vec<CbrJtmBind> = []
+    let used_tramp = false
+    if !is_take {
+        if w.target_bb != arm_bb { return .None }
+    } else if w.target_bb == arm_bb {
+        if w.pred_bb == w.target_bb { return .None }
+    } else {
+        let .Some(tb) = cbr_jtm_parse_trampoline(ctx, mut vm, stats, join, w, arm_bb) else { return .None }
+        binds = tb
+        used_tramp = true
+    }
+    let prod = cbr_jtm_check_pred_prod(ctx, stats, join, w, binds, mut loc)?
+    let CbrJtmProd { elide_make, make_ii, store_ii, field_regs } = prod
+    if !cbr_jtm_check_pred_exit(ctx, mut vm, join, w, arm_bb.to_u64(), binds, used_tramp) { return .None }
+    if used_tramp { is_tramp[arm_bb.to_u64()] = true }
+    .Some(CbrJtmPlan {
+        pred_bb: w.pred_bb, join_bb: w.join_bb, target_bb: w.target_bb,
+        is_take_chain: is_take, elide_make, make_ii, store_ii, field_regs, binds,
+    })
+}
+
+priv fn cbr_jtm_check_take_block(
+    ctx: CbrJtmCtx,
+    bi: u64,
+    plan: CbrJtmPlan,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    let bblk = ctx.bo.blocks[bi]
+    let ablk = ctx.ao.blocks[bi]
+    let b_insts = ctx.before.blocks[bi].insts
+    let a_insts = ctx.after.blocks[bi].insts
+    let a_len = a_insts.len()
+    let ai: u64 = 0u64
+    for ii in 0..b_insts.len() {
+        if (plan.elide_make && ii == plan.make_ii) || ii == plan.store_ii { continue }
+        if ai >= a_len || !cbr_pack_eq(b_insts[ii], a_insts[ai], mut sc) { return .Some(.SideEffectMismatch) }
+        if !cbr_pack_eq(bblk.insts[ii], ablk.insts[ai], mut sc) { return .Some(.OwnershipMismatch) }
+        ai += 1u64
+    }
+    let nb_binds = plan.binds.len()
+    if ai + nb_binds != a_len { return .Some(.SideEffectMismatch) }
+    for j in 0..nb_binds {
+        let b = plan.binds[j]
+        let ainst = a_insts[ai + j]
+        let .StorePlace { place, src } = ainst.op else { return .Some(.SideEffectMismatch) }
+        if !(ainst.ownership is .None)
+            || place.root != b.slot
+            || place.projections.len() != 0u64
+            || src != plan.field_regs[j]
+            || ainst.origin != b.origin
+            || ainst.body_start != b.body_start
+            || ainst.body_len != b.body_len
+        {
+            return .Some(.SideEffectMismatch)
+        }
+        let aio = ablk.insts[ai + j]
+        let ch_ok = if b.init_change {
+            cbr_jtm_single_change(aio.changes, b.slot, .Init)
+        } else {
+            aio.changes.len() == 0u64
+        }
+        if !cbr_jtm_no_liveness(aio) || !ch_ok { return .Some(.OwnershipMismatch) }
+    }
+    .None
+}
+
+priv fn cbr_jtm_check_blocks(
+    ctx: CbrJtmCtx,
+    mut vm: blood.prove.VerifiedModule,
+    pred_to_w: Vec<u32>,
+    plans: Vec<CbrJtmPlan>,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    let ns = ctx.before.slots.len()
+    let reached_after = cbr_reachable_blocks(ctx.after)
+    for bi in 0..ctx.before.blocks.len() {
+        let bblk = ctx.bo.blocks[bi]
+        let ablk = ctx.ao.blocks[bi]
+        if !cbr_u32_vec_eq(bblk.dead_on_entry, ablk.dead_on_entry) { return .Some(.OwnershipMismatch) }
+        for s in 0..ns {
+            if !cbr_slot_state_eq(bblk.entry[s], ablk.entry[s]) {
+                if !reached_after[bi]
+                    || !(bblk.entry[s] is .Maybe)
+                    || !(ablk.entry[s] is .Init | .Uninit)
+                    || !cbr_jtm_plain_slot(mut vm, ctx.before, ctx.bo, s.to_u32(), false)
+                {
+                    return .Some(.OwnershipMismatch)
+                }
+            }
+        }
+        let wi32 = pred_to_w[bi]
+        if wi32 == std.u32.MAX || !plans[wi32.to_u64()].is_take_chain {
+            let b_insts = ctx.before.blocks[bi].insts
+            let a_insts = ctx.after.blocks[bi].insts
+            let b_len = b_insts.len()
+            if b_len != a_insts.len() { return .Some(.SideEffectMismatch) }
+            for ii in 0..b_len {
+                if !cbr_pack_eq(b_insts[ii], a_insts[ii], mut sc) { return .Some(.SideEffectMismatch) }
+                if !cbr_pack_eq(bblk.insts[ii], ablk.insts[ii], mut sc) { return .Some(.OwnershipMismatch) }
+            }
+        } else if cbr_jtm_check_take_block(ctx, bi, plans[wi32.to_u64()], mut sc) is .Some(refusal) {
+            return .Some(refusal)
+        }
+    }
+    .None
+}
+
+priv fn cbr_check_jump_to_match_vm(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    witnesses: Vec<RewriteWitness>,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    let .Some(bo) = before.counted else { return .Some(.VerifierFailed) }
+    let .Some(ao) = after.counted else { return .Some(.OwnershipMismatch) }
+    if after.slots.len() != before.slots.len() { return .Some(.SlotMismatch) }
+    let ctx = CbrJtmCtx { m, before, after, bo, ao }
+    let pred_to_w: Vec<u32> = []
+    if cbr_jtm_check_slots_and_witnesses(ctx, witnesses, mut pred_to_w, mut sc) is .Some(refusal) {
+        return .Some(refusal)
+    }
+
+    let loc = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    let stats = cbr_collect_reg_stats(before, mut loc)
+    let nb = before.blocks.len()
+    let nw = witnesses.len()
+    let plans: Vec<CbrJtmPlan> = Vec.with_capacity(nw)
+    let join_cache: Vec<Option<CbrJtmJoin>> = Vec.filled(nb, .None)
+    let join_parsed: Vec<bool> = Vec.filled(nb, false)
+    let is_join: Vec<bool> = Vec.filled(nb, false)
+    let is_tramp: Vec<bool> = Vec.filled(nb, false)
+    for wi in 0..nw {
+        let .JumpToMatch(w) = witnesses[wi] else { return .Some(.InvalidWitness) }
+        let pb = w.pred_bb.to_u64()
+        let jb = w.join_bb.to_u64()
+        let .Jump { target: b_tgt } = before.blocks[pb].term else { return .Some(.InvalidWitness) }
+        if b_tgt != w.join_bb { return .Some(.InvalidWitness) }
+        if !join_parsed[jb] {
+            join_parsed[jb] = true
+            join_cache[jb] = cbr_jtm_parse_join(m, mut vm, before, bo, stats, jb)
+        }
+        let .Some(join) = join_cache[jb] else { return .Some(.InvalidWitness) }
+        let .Some(plan) = cbr_jtm_build_plan(ctx, mut vm, stats, join, w, mut is_tramp, mut loc) else {
+            return .Some(.InvalidWitness)
+        }
+        is_join[jb] = true
+        plans.push(move plan)
+    }
+
+    for plan in plans {
+        let pb = plan.pred_bb.to_u64()
+        if is_join[pb] || is_tramp[pb] { return .Some(.InvalidWitness) }
+        let .Jump { target: a_tgt } = after.blocks[pb].term else { return .Some(.TerminatorMismatch) }
+        if a_tgt != plan.target_bb { return .Some(.TerminatorMismatch) }
+    }
+    let pred_count_after = cbr_jtm_pred_counts(after)
+    let enum_cache = cbr_jtm_enum_cache()
+    for plan in plans {
+        let jb = plan.join_bb.to_u64()
+        let .Some(join) = join_cache[jb] else { return .Some(.InvalidWitness) }
+        if !cbr_jtm_enum_reg_ok(before, jb, join, stats, plan.pred_bb, plan.target_bb, pred_count_after, mut enum_cache) {
+            return .Some(.InvalidWitness)
+        }
+    }
+    if cbr_jtm_check_blocks(ctx, mut vm, pred_to_w, plans, mut sc) is .Some(refusal) {
+        return .Some(refusal)
+    }
+
+    try {
+        vm.check_unit(after)?
+    } catch {
+        blood.prove.BirFault { .. } => return .Some(.VerifierFailed)
+    }
+    .None
+}

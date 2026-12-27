@@ -1,0 +1,2864 @@
+/// Tests for `pkg/zip`: zero-allocation `@budget` guards,
+/// deterministic stored/deflated roundtrips, `into_entries`, `put_entry`, NUL-name rejection,
+/// creator/attribute preservation, size/count/inflation budgets and the 1032x deflate ratio guard,
+/// local/central header agreement, data descriptors, payload/descriptor overlap checks, ZIP64
+/// extras/extensible sectors/non-sentinel classic EOCDs, archive comments, decoy EOCDs and
+/// coincidental ZIP64 locators, `NameIndex`, `DecodeScratch`, warm chunked streaming, SIMD EOCD
+/// scanning, `DirWalkCache` binary lifting, short-suffix `Archive.remove` repair and fallback
+/// budgets, and external `unzip` oracle interop.
+///
+/// Layout: a dedicated zero-allocation `@budget` test (all budget wrappers live there), pure
+/// deterministic and `provide`-scoped `unzip`-oracle tests (under `SystemFs`, `SystemEnv`,
+/// `SystemProcess`, and `SystemStdio`), and pure native seeded differential tests.
+namespace zip
+
+// Zero-allocation budgets
+@budget(max_heap_allocs: 0)
+priv fn budget_ratio_impossible(plain: u64, compressed: u64) -> bool { ratio_impossible(plain, compressed) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_zip_narrow(n: u64) -> u32 { zip_narrow(n) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_has_zero_u64(w: u64) -> u64 { has_zero_u64(w) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_has_nul_fast(data: [u8]) -> bool { has_nul_fast(data) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_eq_bytes_fast(a: [u8], b: [u8]) -> bool { eq_bytes_fast(a, b) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hash_name(data: [u8]) -> u64 { hash_name(data) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_extra_has_zip64(extra: [u8]) -> bool { extra_has_zip64(extra) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_eocd_is_valid(candidate: EocdCandidate) -> bool { eocd_is_valid(candidate) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_dir_walk_next_off(data: [u8], cur: u64) -> Option<u64> { dir_walk_next_off(data, cur) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_method_code(method: Method) -> u16 { method_code(method) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_archive_remove(mut a: Archive, path: str) -> bool { a.remove(path) }
+
+// Helper types
+@derive(Copy, Eq)
+priv enum DescMode { Inline, Signed }
+
+@derive(Copy, Eq)
+priv enum DescWidth { Signed64, Unsigned64 }
+
+@derive(Copy, Eq)
+priv enum Z64ExtraKind { Sizes, OffsetOnly }
+
+@derive(Copy, Eq)
+priv enum CdOrder { Normal, Reversed }
+
+@derive(Copy, Eq)
+priv enum SpanLayout { Disjoint, OverlapDescriptor }
+
+// Data-driven contract tables
+priv const ZIP64_FIXTURE_HEX: [str; 7] = [
+    "504b03042d00080008000000210000000000ffffffffffffffff0b001400666978747572652e786d6c010010000d0000",
+    "00000000000f00000000000000abca2c30335148cbac28292d4a0500504b07082dc6c9b30f000000000000000d000000",
+    "00000000504b01022d002d0008000800000021002dc6c9b3ffffffffffffffff0b001c0000000000000000000000ffff",
+    "ffff666978747572652e786d6c010018000d000000000000000f000000000000000000000000000000504b06062c0000",
+    "00000000002d002d00000000000000000001000000000000000100000000000000550000000000000064000000000000",
+    "00504b060700000000b90000000000000001000000504b050600000000ffffffffffffffffffffffff0700636f6d6d65",
+    "6e74",
+]
+
+priv const ZIP64_EXT_CONTIG: [u8; 16] = [1, 0, 12, 0, 0, 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+
+priv const ZIP64_EXT_PADDED: [u8; 24] = [1, 0, 4, 0, 0, 0, 7, 8, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+priv const UNSUPPORTED_MANUAL_CASES: [(u16, u16, Error); 5] = [
+    (0, 0x0001, .Unsupported { feature: .Encrypted }),
+    (0, 0x0010, .Unsupported { feature: .EnhancedDeflate }),
+    (0, 0x0020, .Unsupported { feature: .PatchedData }),
+    (0, 0x0100, .Unsupported { feature: .UnsupportedFlags { bits: 0x0100 } }),
+    (12, 0, .Unsupported { feature: .CompressionMethod { method: 12 } }),
+]
+
+priv const RATIO_BOUNDARY_CASES: [(u64, u64, bool); 6] = [
+    (4_128, 4, false), (4_129, 4, true), (1_032, 1, false),
+    (1, 0, true), (0, 0, false), (std.u64.MAX, 1, true),
+]
+
+priv const NAME_LEN_TIERS: [u64; 14] = [1, 2, 3, 4, 7, 8, 16, 17, 32, 33, 48, 49, 64, 200]
+
+priv const WARM_STORED_SIZES: [u64; 4] = [CRC_COPY_THRESHOLD, CRC_COPY_THRESHOLD + 1, 300_000, CRC_COPY_CHUNK * 5]
+
+priv const ONE_ENTRY_DECOYS: [(u16, u32); 3] = [(0, 0), (0, 1), (1, 1)]
+
+priv const TWO_ENTRY_DECOYS: [(u16, u32); 2] = [(0, 1), (1, 0)]
+
+priv const LOCATOR_BUDGET_CASES: [(Options, Error); 4] = [
+    (Options { max_entries: 0 }, .TooManyEntries { count: 1, limit: 0 }),
+    (Options { max_entry_bytes: 22 }, .EntryTooLarge { size: 23, limit: 22 }),
+    (Options { max_inflated_bytes: 22 }, .AggregateTooLarge { used: 0, size: 23, limit: 22 }),
+    (Options { max_inflate_bytes: 22 }, .InflatedTooLarge { limit: 22 }),
+]
+
+priv const SIMD_DECOY_CYCLE: [u8; 6] = ['P', 'K', 0x01, 0x06, 'P', 'P']
+
+priv const OFFICE_PATHS: [str; 5] = [
+    "[Content_Types].xml", "_rels/.rels", "word/document.xml", "word/styles.xml", "word/vbaProject.bin",
+]
+
+priv const ATTR_EXPECTS: [(str, u16, u32); 4] = [
+    ("bin/tool", 0x0314, 0x81ed_0000),
+    ("bin/alias", 0x031e, 0xa1ff_0000),
+    ("default.txt", 20, 0),
+    ("plain.txt", 20, 0),
+]
+
+priv const SEED_KEY_POOL: [str; 12] = [
+    "a", "xy", "note.txt", "dir/file", "xl/styles.xml", "xl/workbook.xml",
+    "segment_0123456789", "nested/path/with/thirty_two_byte",
+    "exact_thirty_three_byte_entry_key", "k0", "k1", "word/vbaProject.bin",
+]
+
+priv const SEED_ALPHABET: [std.text.Ascii; 40] = [
+    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't',
+    'u', 'v', 'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '/', '_', '-', '.',
+]
+
+priv const SENTINEL_BYTE: u8 = 0xaa
+
+priv const BASE_BYTE_MUTS: [(u64, u8, Error); 3] = [
+    (8, 8, .Malformed), (30, 'b', .Malformed), (6, 0x01, .Unsupported { feature: .Encrypted }),
+]
+
+priv const LOCAL_Z64_PATCHES: [(u64, u8); 2] = [(37, 1), (33, 2)]
+
+priv const LOCATOR_BYTE_MUTS: [(u64, u8); 2] = [(8, 8), (81, 0x08)]
+
+priv const Z64_LOCATOR_CASES: [(u16, DescWidth, Z64ExtraKind, u64, u64, Option<u64>); 3] = [
+    (152, .Signed64, .Sizes, 225, 203, .Some(89)),
+    (148, .Unsigned64, .Sizes, 221, 199, .None),
+    (144, .Signed64, .OffsetOnly, 217, 195, .Some(81)),
+]
+
+priv const EOCD_ZERO_U16_OFFS: [u64; 4] = [4, 6, 8, 10]
+
+priv const EOCD_COUNT_OFFS: [u64; 2] = [8, 10]
+
+priv const EOCD_U32_OFFS: [u64; 2] = [12, 16]
+
+/// `(cap_hint, want_cap, live, old_len, suffix_len, want_short)` for `name_index_use_short_suffix`.
+priv const REMOVE_SUFFIX_THRESHOLDS: [(u64, u64, u64, u64, u64, bool); 12] = [
+    (0, 0, 0, 0, 0, false),
+    (0, 0, 0, 0, 1, false),
+    (10, 16, 10, 10, 0, false),
+    (10, 16, 10, 10, 1, false),
+    (20, 32, 20, 20, 0, false),
+    (20, 32, 20, 20, 1, true),
+    (20, 32, 20, 20, 2, false),
+    (20, 32, 20, 19, 1, false),
+    (1_536, 2_048, 1_536, 1_536, REMOVE_SUFFIX_CAP, true),
+    (1_536, 2_048, 1_536, 1_536, REMOVE_SUFFIX_CAP + 1, false),
+    (3_072, 4_096, 3_072, 3_072, REMOVE_SUFFIX_CAP, true),
+    (3_072, 4_096, 3_072, 3_072, REMOVE_SUFFIX_CAP + 1, false),
+]
+
+priv const REMOVE_SUFFIX_SEQ: [u64; 7] = [1, 1, 2, 7, 8, 9, 16]
+
+// Shared archive builders and assertion helpers
+priv fn make_entry(path: str, method: Method, crc32: u32, uncompressed_size: u64, move raw_compressed: Vec<u8>) -> Entry { Entry { path: path.clone(), method, crc32, uncompressed_size, raw_compressed } }
+
+priv fn assert_parse_err(data: [u8], want: Error) needs { std.r#test.Asserts } { assert (try Archive.from_bytes(data)).err() == .Some(want) }
+
+priv fn assert_parse_with_err(data: [u8], opts: Options, want: Error) needs { std.r#test.Asserts } { assert (try Archive.from_bytes_with(data, opts)).err() == .Some(want) }
+
+priv fn assert_read_err(archive: Archive, path: str, opts: Options, want: Error) needs { std.r#test.Asserts } { assert (try Archive.bytes(archive, path, opts)).err() == .Some(want) }
+
+priv fn assert_read_at_err(archive: Archive, index: u64, opts: Options, want: Error) needs { std.r#test.Asserts } { assert (try Archive.bytes_at(archive, index, opts)).err() == .Some(want) }
+
+priv fn assert_read_eq(archive: Archive, path: str, opts: Options, want: [u8]) needs { std.r#test.Asserts } fails { Error } { assert Archive.bytes(archive, path, opts)?.view_of().eq(want) }
+
+priv fn assert_put_err(mut archive: Archive, path: str, plain: [u8], method: Method, want: Error) needs { std.r#test.Asserts } { assert (try archive.put(path, plain, method)).err() == .Some(want) }
+
+priv fn assert_put_entry_err(mut archive: Archive, move entry: Entry, want: Error) needs { std.r#test.Asserts } { assert (try archive.put_entry(move entry)).err() == .Some(want) }
+
+priv fn assert_into_err(archive: Archive, path: str, opts: Options, want: Error, mut scratch: DecodeScratch, mut out: Vec<u8>) needs { std.r#test.Asserts } { assert (try Archive.bytes_into(archive, path, opts, mut scratch, mut out)).err() == .Some(want) }
+
+priv fn assert_into_keep_err(archive: Archive, path: str, opts: Options, want: Error, mut scratch: DecodeScratch, mut out: Vec<u8>) needs { std.r#test.Asserts } {
+    assert_into_err(archive, path, opts, want, mut scratch, mut out)
+    assert out.view_of().eq(b"KEEP")
+}
+
+priv fn assert_at_into_err(archive: Archive, index: u64, opts: Options, want: Error, mut scratch: DecodeScratch, mut out: Vec<u8>) needs { std.r#test.Asserts } { assert (try Archive.bytes_at_into(archive, index, opts, mut scratch, mut out)).err() == .Some(want) }
+
+priv fn assert_sentinel_tail(written: u64, want: [u8], out: [u8]) needs { std.r#test.Asserts } {
+    assert written == want.len()
+    assert out.len() == 1 + written
+    assert out[0] == SENTINEL_BYTE
+    assert out[1..1 + written].eq(want)
+}
+
+priv fn assert_into_sentinel_eq(archive: Archive, path: str, opts: Options, want: [u8], mut scratch: DecodeScratch, mut out: Vec<u8>) needs { std.r#test.Asserts } fails { Error } {
+    out.clear()
+    out.push(SENTINEL_BYTE)
+    let written = Archive.bytes_into(archive, path, opts, mut scratch, mut out)?
+    assert_sentinel_tail(written, want, out.view_of())
+}
+
+priv fn assert_at_into_sentinel_eq(archive: Archive, index: u64, opts: Options, want: [u8], mut scratch: DecodeScratch, mut out: Vec<u8>) needs { std.r#test.Asserts } fails { Error } {
+    out.clear()
+    out.push(SENTINEL_BYTE)
+    let written = Archive.bytes_at_into(archive, index, opts, mut scratch, mut out)?
+    assert_sentinel_tail(written, want, out.view_of())
+}
+
+priv fn assert_dir_eq(got: Directory, want: Directory) needs { std.r#test.Asserts } {
+    assert got.offset == want.offset
+    assert got.size == want.size
+    assert got.count == want.count
+}
+
+priv fn assert_empty_parse(data: [u8], opts: Options) needs { std.r#test.Asserts } fails { Error } { assert Archive.from_bytes_with(data, opts)?.entries().len() == 0 }
+
+priv fn assert_single_entry(archive: Archive, name: str, want: [u8]) needs { std.r#test.Asserts } fails { Error } {
+    assert archive.entries().len() == 1
+    assert archive.entries()[0].path == name
+    assert_read_eq(archive, name, Options.default(), want)?
+}
+
+priv fn assert_locator_pair(view: [u8], loc_at: u64, fb_at: u64) needs { std.r#test.Asserts } {
+    assert eocd_candidate(view, loc_at) is .LocatorFallback { .. }
+    assert eocd_candidate(view, fb_at) is .Fallback { .. }
+}
+
+priv fn assert_find_entry(archive: Archive, name: str) -> u64 needs { std.r#test.Asserts } {
+    match Archive.find(archive, name) {
+        .Some(idx) => {
+            assert idx < archive.entries().len()
+            idx
+        }
+        .None => {
+            std.r#test.fail_msg("missing entry ${name}")
+            0
+        }
+    }
+}
+
+priv fn assert_find_cd(data: [u8], name: str) -> u64 needs { std.r#test.Asserts } {
+    let nb: [u8] = name
+    let at: u64 = 0
+    while at + 46 + nb.len() <= data.len() {
+        if std.bytes.load_u32_le(data, at) == SIG_CENTRAL {
+            let nlen = std.bytes.load_u16_le(data, at + 28).to_u64()
+            if nlen == nb.len() && data[at + 46..at + 46 + nlen].eq(nb) {
+                assert at != 0
+                return at
+            }
+        }
+        at += 1
+    }
+    std.r#test.fail_msg("missing central entry ${name}")
+    0
+}
+
+priv fn assert_two_entry_comment(base: [u8], comment: [u8], path: str, want: [u8]) needs { std.r#test.Asserts } fails { Error } {
+    let parsed = Archive.from_bytes(with_archive_comment(base, comment).view_of())?
+    assert parsed.entries().len() == 2
+    assert_read_eq(parsed, path, Options.default(), want)?
+}
+
+priv fn read_classic_dir(base: [u8]) -> Directory {
+    let p = base.len() - 22
+    Directory { offset: std.bytes.load_u32_le(base, p + 16).to_u64(), size: std.bytes.load_u32_le(base, p + 12).to_u64(), count: std.bytes.load_u16_le(base, p + 10).to_u64() }
+}
+
+priv fn append_local_header(mut out: std.bytes.Bytes, version: u16, flags: u16, method: u16, mdate: u16, crc: u32, csize: u32, usize_: u32, name: str) {
+    let nb: [u8] = name
+    let h: [u8; 30] = [0; 30]
+    std.bytes.store_u32_le_slice(mut h, 0, SIG_LOCAL)
+    std.bytes.store_u16_le_slice(mut h, 4, version)
+    std.bytes.store_u16_le_slice(mut h, 6, flags)
+    std.bytes.store_u16_le_slice(mut h, 8, method)
+    std.bytes.store_u16_le_slice(mut h, 12, mdate)
+    std.bytes.store_u32_le_slice(mut h, 14, crc)
+    std.bytes.store_u32_le_slice(mut h, 18, csize)
+    std.bytes.store_u32_le_slice(mut h, 22, usize_)
+    std.bytes.store_u16_le_slice(mut h, 26, nb.len().to_u16())
+    out.push_bytes(h)
+    out.push_bytes(nb)
+}
+
+priv fn append_cd_header(mut out: std.bytes.Bytes, ver_made: u16, ver_need: u16, flags: u16, method: u16, mtime: u16, mdate: u16, crc: u32, csize: u32, usize_: u32, name: str, extra_len: u16, comment_len: u16, offset: u32) {
+    let nb: [u8] = name
+    let h: [u8; 46] = [0; 46]
+    std.bytes.store_u32_le_slice(mut h, 0, SIG_CENTRAL)
+    std.bytes.store_u16_le_slice(mut h, 4, ver_made)
+    std.bytes.store_u16_le_slice(mut h, 6, ver_need)
+    std.bytes.store_u16_le_slice(mut h, 8, flags)
+    std.bytes.store_u16_le_slice(mut h, 10, method)
+    std.bytes.store_u16_le_slice(mut h, 12, mtime)
+    std.bytes.store_u16_le_slice(mut h, 14, mdate)
+    std.bytes.store_u32_le_slice(mut h, 16, crc)
+    std.bytes.store_u32_le_slice(mut h, 20, csize)
+    std.bytes.store_u32_le_slice(mut h, 24, usize_)
+    std.bytes.store_u16_le_slice(mut h, 28, nb.len().to_u16())
+    std.bytes.store_u16_le_slice(mut h, 30, extra_len)
+    std.bytes.store_u16_le_slice(mut h, 32, comment_len)
+    std.bytes.store_u32_le_slice(mut h, 42, offset)
+    out.push_bytes(h)
+    out.push_bytes(nb)
+}
+
+priv fn append_classic_eocd(mut out: std.bytes.Bytes, count: u16, size: u32, offset: u32) {
+    let h: [u8; 22] = [0; 22]
+    std.bytes.store_u32_le_slice(mut h, 0, SIG_EOCD)
+    std.bytes.store_u16_le_slice(mut h, 8, count)
+    std.bytes.store_u16_le_slice(mut h, 10, count)
+    std.bytes.store_u32_le_slice(mut h, 12, size)
+    std.bytes.store_u32_le_slice(mut h, 16, offset)
+    out.push_bytes(h)
+}
+
+priv fn finish_classic_eocd(mut out: std.bytes.Bytes, count: u16, cd_at: u64) {
+    let cd_size = out.len() - cd_at
+    append_classic_eocd(mut out, count, cd_size.to_u32(), cd_at.to_u32())
+}
+
+priv fn append_zip64_locator(mut out: std.bytes.Bytes, offset: u64, total_disks: u32) {
+    let h: [u8; 20] = [0; 20]
+    std.bytes.store_u32_le_slice(mut h, 0, SIG_ZIP64_LOCATOR)
+    std.bytes.store_u64_le_slice(mut h, 8, offset)
+    std.bytes.store_u32_le_slice(mut h, 16, total_disks)
+    out.push_bytes(h)
+}
+
+priv fn append_zip64_eocd(mut out: std.bytes.Bytes, record_size: u64, disk: u32, count: u64, cd_size: u64, cd_offset: u64) {
+    let h: [u8; 56] = [0; 56]
+    std.bytes.store_u32_le_slice(mut h, 0, SIG_ZIP64_EOCD)
+    std.bytes.store_u64_le_slice(mut h, 4, record_size)
+    std.bytes.store_u16_le_slice(mut h, 12, 45)
+    std.bytes.store_u16_le_slice(mut h, 14, 45)
+    std.bytes.store_u32_le_slice(mut h, 16, disk)
+    std.bytes.store_u64_le_slice(mut h, 24, count)
+    std.bytes.store_u64_le_slice(mut h, 32, count)
+    std.bytes.store_u64_le_slice(mut h, 40, cd_size)
+    std.bytes.store_u64_le_slice(mut h, 48, cd_offset)
+    out.push_bytes(h)
+}
+
+priv fn append_desc_signed32(mut out: std.bytes.Bytes, crc: u32, csize: u32, usize_: u32) {
+    let d: [u8; 16] = [0; 16]
+    std.bytes.store_u32_le_slice(mut d, 0, SIG_DATA_DESC)
+    std.bytes.store_u32_le_slice(mut d, 4, crc)
+    std.bytes.store_u32_le_slice(mut d, 8, csize)
+    std.bytes.store_u32_le_slice(mut d, 12, usize_)
+    out.push_bytes(d)
+}
+
+priv fn manual_zip(name: str, method: u16, flags: u16, crc: u32, csize: u32, usize_: u32, payload: [u8], mode: DescMode) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let (lc, ls, lu): (u32, u32, u32) = if mode is .Signed { (0, 0, 0) } else { (crc, csize, usize_) }
+    append_local_header(mut out, 20, flags, method, 33, lc, ls, lu, name)
+    out.push_bytes(payload)
+    if mode is .Signed { append_desc_signed32(mut out, crc, csize, usize_) }
+    let central_at = out.len()
+    append_cd_header(mut out, 20, 20, flags, method, 0, 33, crc, csize, usize_, name, 0, 0, 0)
+    finish_classic_eocd(mut out, 1, central_at)
+    out.into_vec()
+}
+
+priv fn zero_local_fields(mut buf: Vec<u8>) {
+    buf.put_u32_le(14, 0)
+    buf.put_u32_le(18, 0)
+    buf.put_u32_le(22, 0)
+}
+
+priv fn zip64_extensible_archive(base: [u8], ext: [u8], record_size: u64) -> std.bytes.Bytes {
+    let z = base.len() - 22
+    let orig = read_classic_dir(base)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(base[0..z])
+    append_zip64_eocd(mut out, record_size, 0, orig.count, orig.size, orig.offset)
+    out.push_bytes(ext)
+    append_zip64_locator(mut out, z, 1)
+    append_classic_eocd(mut out, std.u16.MAX, std.u32.MAX, std.u32.MAX)
+    out
+}
+
+priv fn with_archive_comment(base: [u8], comment: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(base.len() + comment.len())
+    out.push_bytes(base)
+    out.put_u16_le(base.len() - 2, comment.len().to_u16())
+    out.push_bytes(comment)
+    out.into_vec()
+}
+
+priv fn forged_empty_eocd(cd_offset: u32, tail: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(22 + tail.len())
+    append_classic_eocd(mut out, 0, 0, cd_offset)
+    out.put_u16_le(20, tail.len().to_u16())
+    out.push_bytes(tail)
+    out.into_vec()
+}
+
+priv fn forged_zip64_empty_eocd(locator_z: u64, cd_offset: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    append_zip64_eocd(mut out, 44, 0, 0, 0, cd_offset)
+    append_zip64_locator(mut out, locator_z, 1)
+    append_classic_eocd(mut out, std.u16.MAX, std.u32.MAX, std.u32.MAX)
+    out.into_vec()
+}
+
+priv fn decoy_comment(len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..(len / 4) { out.push_u32_le(SIG_EOCD) }
+    for _ in 0..(len % 4) { out.push_byte('P') }
+    out
+}
+
+priv fn overwrite_empty_classic_eocd(mut buf: std.bytes.Bytes) {
+    let p = buf.len() - 22
+    for off in EOCD_ZERO_U16_OFFS { buf.put_u16_le(p + off, 0) }
+    buf.put_u32_le(p + 12, 0)
+    buf.put_u32_le(p + 16, p.to_u32())
+}
+
+priv fn assert_comment_decoy_eocd(base: [u8], bump_count: u16, total_disks: u32, pad: u32) -> Archive needs { std.r#test.Asserts } fails { Error } {
+    assert base.len() >= 22
+    let real_p = base.len() - 22
+    let orig = read_classic_dir(base)
+    let forged_count = orig.count.to_u16() + bump_count
+    let comment_len: u32 = 42 + pad
+    let forged_size = orig.size.to_u32() + comment_len
+    let comment = std.bytes.Bytes.with_capacity(comment_len.to_u64())
+    comment.resize(pad.to_u64(), 0)
+    append_zip64_locator(mut comment, 0, total_disks)
+    append_classic_eocd(mut comment, forged_count, forged_size, orig.offset.to_u32())
+    assert comment.len() == comment_len.to_u64()
+    let decoy = with_archive_comment(base, comment.view_of())
+    let view = decoy.view_of()
+    let fake_p = real_p + comment_len.to_u64()
+    assert std.bytes.load_u16_le(view, real_p + 20) == comment_len.to_u16()
+    assert std.bytes.load_u32_le(view, real_p + 22 + pad.to_u64()) == SIG_ZIP64_LOCATOR
+    assert std.bytes.load_u32_le(view, fake_p) == SIG_EOCD
+    assert std.bytes.load_u16_le(view, fake_p + 4) == 0
+    assert std.bytes.load_u16_le(view, fake_p + 6) == 0
+    assert std.bytes.load_u16_le(view, fake_p + 8) == forged_count
+    assert std.bytes.load_u16_le(view, fake_p + 10) == forged_count
+    assert std.bytes.load_u32_le(view, fake_p + 12) == forged_size
+    assert std.bytes.load_u32_le(view, fake_p + 16) == orig.offset.to_u32()
+    assert std.bytes.load_u16_le(view, fake_p + 20) == 0
+    let fake_dir = Directory { offset: orig.offset, size: forged_size.to_u64(), count: forged_count.to_u64() }
+    assert check_directory_bounds(view, fake_dir, fake_p, true) is .Exact { .. }
+    assert !directory_spans_exact(view, fake_dir)
+    assert eocd_candidate(view, fake_p) is .Reject
+    assert_dir_eq(zip_directory(view)?, orig)
+    Archive.from_bytes(view)?
+}
+
+priv fn build_two_header_comment_decoy(two_view: [u8], h0: u64, h0_len: u64, h1: u64, h1_len: u64, last_comment_len: u16) -> Vec<u8> {
+    let comment = std.bytes.Bytes.new()
+    // Reverse order so selecting the forged directory is observable from Archive.entries().
+    comment.push_bytes(two_view[h1..h1 + h1_len])
+    comment.push_bytes(two_view[h0..h0 + h0_len])
+    comment.put_u16_le(h1_len + 32, last_comment_len)
+    append_zip64_locator(mut comment, 0, 1)
+    let csize = comment.len().to_u32()
+    append_classic_eocd(mut comment, 2, csize, two_view.len().to_u32())
+    with_archive_comment(two_view, comment.view_of())
+}
+
+priv fn make_locator_name() -> str {
+    let out = "PK"
+    out.push_byte(6)
+    out.push_byte(7)
+    out.push("abcdefghijklmnop")
+    out
+}
+
+priv fn embedded_eocd_payload(cd_offset: u32, comment_len: u16) -> [u8; 23] {
+    let buf: [u8; 23] = [0; 23]
+    std.bytes.store_u32_le_slice(mut buf, 1, SIG_EOCD)
+    std.bytes.store_u32_le_slice(mut buf, 17, cd_offset)
+    std.bytes.store_u16_le_slice(mut buf, 21, comment_len)
+    buf
+}
+
+priv fn nested_locator_archive(base_offset: u64, name: str) -> Vec<u8> {
+    let payload = embedded_eocd_payload((base_offset + 51).to_u32(), 88)
+    let inner = manual_zip(name, 0, 0, std.hash.crc32(payload), 23, 23, payload, .Inline)
+    inner.put_u32_le(73 + 42, base_offset.to_u32())
+    inner.put_u32_le(73 + 46 + 20 + 16, (base_offset + 73).to_u32())
+    inner
+}
+
+priv fn make_prefixed_empty_decoy(prefix_len: u64, fill: u8, name: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.resize(prefix_len, fill)
+    out.push_bytes(forged_empty_eocd(prefix_len.to_u32(), nested_locator_archive(prefix_len + 22, name).view_of()).view_of())
+    out.into_vec()
+}
+
+priv fn base_locator_wire(name: str) -> Vec<u8> fails { Error } {
+    let pkg = Archive.new()
+    pkg.put(name, embedded_eocd_payload(51, 88), .Stored)?
+    Archive.to_bytes(pkg)
+}
+
+priv fn two_entry_locator_wire(name: str) -> Vec<u8> fails { Error } {
+    let pkg = Archive.new()
+    pkg.put("a", embedded_eocd_payload(32, 208), .Stored)?
+    pkg.put(name, embedded_eocd_payload(105, 135), .Stored)?
+    Archive.to_bytes(pkg)
+}
+
+priv fn deflate_stored_block(plain: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(5 + plain.len())
+    let n = plain.len().to_u16()
+    out.push_byte(0x01)
+    out.push_u16_le(n)
+    out.push_u16_le(n ^ 0xffff)
+    out.push_bytes(plain)
+    out
+}
+
+priv fn make_def_trail_locator(name: str) -> Vec<u8> {
+    let plain = embedded_eocd_payload(56, 105)
+    let raw = deflate_stored_block(plain)
+    raw.push_byte(0)
+    manual_zip(name, 8, FLAG_DESCRIPTOR, std.hash.crc32(plain), 29, 23, raw.view_of(), .Signed)
+}
+
+priv fn build_z64_locator_entry(name: str, payload: [u8], width: DescWidth, extra_kind: Z64ExtraKind) -> std.bytes.Bytes {
+    let nb: [u8] = name
+    let crc = std.hash.crc32(payload)
+    let out = std.bytes.Bytes.new()
+    append_local_header(mut out, 45, FLAG_DESCRIPTOR, 0, 33, 0, 0, 0, name)
+    out.push_bytes(payload)
+    if width is .Signed64 { out.push_u32_le(SIG_DATA_DESC) }
+    out.push_u32_le(crc)
+    out.push_u64_le(23)
+    out.push_u64_le(23)
+    let cd_at = out.len()
+    match extra_kind {
+        .Sizes => {
+            append_cd_header(mut out, 45, 45, FLAG_DESCRIPTOR, 0, 0, 33, crc, std.u32.MAX, std.u32.MAX, name, 20, 20, 0)
+            out.push_u16_le(1)
+            out.push_u16_le(16)
+            out.push_u64_le(23)
+            out.push_u64_le(23)
+        }
+        .OffsetOnly => {
+            append_cd_header(mut out, 45, 45, FLAG_DESCRIPTOR, 0, 0, 33, crc, 23, 23, name, 12, 20, std.u32.MAX)
+            out.push_u16_le(1)
+            out.push_u16_le(8)
+            out.push_u64_le(0)
+        }
+    }
+    out.push_bytes(nb)
+    finish_classic_eocd(mut out, 1, cd_at)
+    out
+}
+
+priv fn build_descriptor_overlap_zip(order: CdOrder, layout: SpanLayout) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // Descriptor bytes +4..+16 match a valid Stored local header prefix (version 20, flags 0, method 0, mtime 1).
+    let a_comp: u32 = 20
+    let a_plain: u32 = 65_536
+    let a_crc = SIG_LOCAL
+    append_local_header(mut out, 20, FLAG_DESCRIPTOR, 8, 0, 0, 0, 0, "a")
+    let pad_end = out.len() + a_comp.to_u64()
+    out.resize(pad_end, 0)
+    let a_desc_at = out.len()
+    append_desc_signed32(mut out, a_crc, a_comp, a_plain)
+    let b_body = b"hi"
+    let b_crc = std.hash.crc32(b_body)
+    let b_off = match layout {
+        .OverlapDescriptor => {
+            let tail: [u8; 18] = [0; 18]
+            std.bytes.store_u32_le_slice(mut tail, 2, b_crc)
+            std.bytes.store_u32_le_slice(mut tail, 6, 2)
+            std.bytes.store_u32_le_slice(mut tail, 10, 2)
+            std.bytes.store_u16_le_slice(mut tail, 14, 1)
+            out.push_bytes(tail)
+            out.push_bytes(b"bhi")
+            (a_desc_at + 4).to_u32()
+        }
+        .Disjoint => {
+            let off = out.len().to_u32()
+            append_local_header(mut out, 20, 0, 0, 0, b_crc, 2, 2, "b")
+            out.push_bytes(b_body)
+            off
+        }
+    }
+    let cd_off = out.len()
+    if order is .Normal { append_cd_header(mut out, 20, 20, FLAG_DESCRIPTOR, 8, 1, 0, a_crc, a_comp, a_plain, "a", 0, 0, 0) }
+    append_cd_header(mut out, 20, 20, 0, 0, 1, 0, b_crc, 2, 2, "b", 0, 0, b_off)
+    if order is .Reversed { append_cd_header(mut out, 20, 20, FLAG_DESCRIPTOR, 8, 1, 0, a_crc, a_comp, a_plain, "a", 0, 0, 0) }
+    finish_classic_eocd(mut out, 2, cd_off)
+    out.into_vec()
+}
+
+priv fn build_precompressed_sample() -> (Archive, str, Vec<u8>, u32) fails { Error } {
+    let plain = std.text.repeat("office worksheet cell ", 128)
+    let plain_bytes: [u8] = plain
+    let packed = std.compress.deflate.deflate(plain_bytes)
+    let crc = std.hash.crc32(plain_bytes)
+    let pkg = Archive.new()
+    pkg.put("a.txt", b"stored", .Stored)?
+    pkg.put_entry(make_entry("sheet.xml", .Deflated, crc, plain_bytes.len(), packed.clone()))?
+    let blob = b"raw-bytes"
+    pkg.put_entry(make_entry("blob.bin", .Stored, std.hash.crc32(blob), blob.len(), std.slice.to_vec(blob)))?
+    (pkg, plain, packed, crc)
+}
+
+priv fn drain_to_wire(mut list: Vec<Entry>) -> Vec<u8> fails { Error } {
+    let rebuilt = Archive.new()
+    let taken = std.mem.take(mut list)
+    for item in move taken { rebuilt.put_entry(move item)? }
+    Archive.to_bytes(rebuilt)
+}
+
+priv fn make_nul_name(len: u64, nul_at: u64) -> str {
+    let out = std.text.repeat("a", nul_at)
+    out.push_byte(0)
+    out.push(std.text.repeat("a", len - 1 - nul_at))
+    out
+}
+
+priv fn assert_overlap_pair(a_body: [u8], b_body: [u8], forged_csize: u32) needs { std.r#test.Asserts } fails { Error } {
+    let pkg = Archive.new()
+    pkg.put("a", a_body, .Stored)?
+    pkg.put("b", b_body, .Stored)?
+    let wire = Archive.to_bytes(pkg)
+    assert wire.len() >= 22
+    let dir_off = std.bytes.load_u32_le(wire.view_of(), wire.len() - 6).to_u64()
+    wire.put_u32_le(18, forged_csize)
+    wire.put_u32_le(dir_off + 20, forged_csize)
+    assert_parse_err(wire.view_of(), .Overlap)
+}
+
+priv fn assert_unzip_oracle(path: str, flags: str) needs { std.r#test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(unzip) = std.sys.which("unzip", .BinaryOnly) else { return }
+    let cmd = std.sys.command(unzip)
+    std.sys.arg(mut cmd, flags)
+    std.sys.arg(mut cmd, path)
+    let out = std.sys.Process.run_status(cmd)?
+    let exit_code: Option<u8> = match out.status {
+        .Code { code } => .Some(code)
+        .Signal { .. } => .None
+        .Unknown => .None
+    }
+    if exit_code != .Some(0) { std.sys.Stdio.eprintln("unzip ${flags} failed: ${out.stderr}") }
+    assert exit_code == .Some(0)
+}
+
+priv fn make_empty_indexed_archive(count: u64, prefix: str) -> Archive fails { Error } {
+    let arch = Archive.new()
+    for i in 0..count { arch.put("${prefix}${i}", b"", .Stored)? }
+    arch
+}
+
+priv fn assert_archive_matches_names(a: Archive, expected: [str], payloads: [str]) needs { std.r#test.Asserts } {
+    let es = a.entries()
+    assert es.len() == expected.len()
+    assert a.index.live == expected.len()
+    for i in 0..expected.len() {
+        assert es[i].path == expected[i]
+        assert Archive.find(a, expected[i]) == .Some(i)
+        assert es[i].raw_compressed.view_of().eq(payloads[i])
+    }
+    let seen_live: u64 = 0
+    for s in 0..a.index.ctrl.len() {
+        if (a.index.ctrl.get(s) & 0x80) == 0 {
+            let e = a.index.idx.get(s).to_u64()
+            assert e < es.len()
+            assert Archive.find(a, es[e].path) == .Some(e)
+            seen_live += 1
+        }
+    }
+    assert seen_live == expected.len()
+}
+
+priv fn assert_wire_matches_fresh(a: Archive, expected: [str], payloads: [str]) needs { std.r#test.Asserts } fails { Error } {
+    let fresh = Archive.new()
+    for i in 0..expected.len() { fresh.put(expected[i], payloads[i], .Stored)? }
+    assert Archive.to_bytes(a).view_of().eq(Archive.to_bytes(fresh).view_of())
+}
+
+priv fn count_tombstones(ix: NameIndex) -> u64 {
+    let n: u64 = 0
+    for s in 0..ix.ctrl.len() { if ix.ctrl.get(s) == IDX_TOMB { n += 1 } }
+    n
+}
+
+priv fn insert_with_ref(mut a: Archive, mut names: Vec<str>, mut payloads: Vec<str>, name: str, body: str) fails { Error } {
+    a.put(name, body, .Stored)?
+    match ref_find_str(names.view_of(), name) {
+        .Some(i) => payloads[i] = body.clone()
+        .None => {
+            names.push(name.clone())
+            payloads.push(body.clone())
+        }
+    }
+}
+
+priv fn assert_ref_remove(mut a: Archive, mut names: Vec<str>, mut payloads: Vec<str>, target: str) -> bool needs { std.r#test.Asserts } {
+    let got = a.remove(target)
+    match ref_find_str(names.view_of(), target) {
+        .Some(i) => {
+            assert got
+            assert names.try_remove(i) is .Some(_)
+            assert payloads.try_remove(i) is .Some(_)
+            true
+        }
+        .None => {
+            assert !got
+            false
+        }
+    }
+}
+
+priv fn insert_dup_index_slot(mut ix: NameIndex, key: [u8], entry_idx: u64) -> u64 {
+    let g_mask = (ix.ctrl.len() >> 4) - 1
+    let h = hash_name(key)
+    let h2 = (h >> 57).to_u8()
+    loop (g: u64 = h & g_mask, step: u64 = 0) {
+        let base = g << 4
+        for off in 0..16 {
+            let s = base + off
+            if ix.ctrl.get(s) == IDX_EMPTY {
+                ix.ctrl.set(s, h2)
+                ix.idx.set(s, entry_idx.to_u32())
+                ix.live += 1
+                ix.growth_left -= 1
+                return s
+            }
+        }
+        let ns = step + 1
+        continue((g + ns) & g_mask, ns)
+    }
+}
+
+priv fn seed_group0_h2_collisions(cap_hint: u64, want_h2: u8, need_h2: u64, need_other: u64, prefix: str) -> (Archive, Vec<str>, Vec<str>) fails { Error } {
+    let arch = Archive.new()
+    arch.index = name_index_with_capacity(cap_hint)
+    let names: Vec<str> = []
+    let vals: Vec<str> = []
+    let g_mask = (arch.index.ctrl.len() >> 4) - 1
+    let h2_hits: u64 = 0
+    let other_hits: u64 = 0
+    let probe: u64 = 0
+    while h2_hits < need_h2 || other_hits < need_other {
+        let cand = "${prefix}${probe}"
+        let h = hash_name(cand)
+        let h2 = (h >> 57).to_u8()
+        if (h & g_mask) == 0 {
+            if h2 == want_h2 && h2_hits < need_h2 {
+                insert_with_ref(mut arch, mut names, mut vals, cand, "h2_${probe}")?
+                h2_hits += 1
+            } else if h2 != want_h2 && other_hits < need_other {
+                insert_with_ref(mut arch, mut names, mut vals, cand, "g_${probe}")?
+                other_hits += 1
+            }
+        }
+        probe += 1
+    }
+    (arch, names, vals)
+}
+
+// Zero-allocation budgets
+test "zero-allocation budget wrappers stay allocation-free" {
+    assert !budget_ratio_impossible(0, 0)
+    assert !budget_ratio_impossible(RATIO_MAX * 4, 4)
+    assert budget_ratio_impossible(RATIO_MAX * 4 + 1, 4)
+    assert budget_ratio_impossible(std.u64.MAX, 1)
+    let u32_max = std.u32.MAX.to_u64()
+    assert budget_zip_narrow(0) == 0
+    assert budget_zip_narrow(u32_max - 1) == std.u32.MAX - 1
+    assert budget_zip_narrow(u32_max) == std.u32.MAX
+    assert budget_zip_narrow(u32_max + 99) == std.u32.MAX
+    assert budget_has_zero_u64(0x0102_0304_0506_0708) == 0
+    assert budget_has_zero_u64(0x0102_0300_0506_0708) != 0
+    assert budget_has_zero_u64(0) != 0
+    let clean_long = "abcdefghijklmnopqrstuvwxyz01234567890123456789abcd"
+    assert !budget_has_nul_fast(b"")
+    assert !budget_has_nul_fast(clean_long)
+    assert budget_has_nul_fast(b"abcd\x00efgh")
+    assert budget_has_nul_fast(b"0123456789abcdef0123456789abcdef\x00tail")
+    assert budget_eq_bytes_fast(b"abcdefgh12345678", b"abcdefgh12345678")
+    assert !budget_eq_bytes_fast(b"abcdefgh12345678", b"abcdefgh12345679")
+    assert !budget_eq_bytes_fast(b"abc", b"abcd")
+    assert budget_hash_name(b"") == 0
+    assert budget_hash_name(b"xl/workbook.xml") == 0xc62b_135e_ef3b_789e
+    assert budget_hash_name(b"xl/workbook.xmk") != 0xc62b_135e_ef3b_789e
+    assert budget_hash_name(clean_long) == std.hash.wyhash(clean_long, IDX_WYP0)
+    let z64_extra: [u8; 4] = [0x01, 0x00, 0x00, 0x00]
+    let other_extra: [u8; 6] = [0x55, 0x54, 0x02, 0x00, 0x01, 0x00]
+    assert budget_extra_has_zip64(z64_extra)
+    assert !budget_extra_has_zip64(other_extra)
+    assert !budget_extra_has_zip64(b"")
+    let empty_dir = Directory { offset: 0, size: 0, count: 0 }
+    assert budget_eocd_is_valid(.Exact { dir: empty_dir })
+    assert budget_eocd_is_valid(.Fallback { dir: empty_dir })
+    assert !budget_eocd_is_valid(.LocatorFallback { dir: empty_dir })
+    assert !budget_eocd_is_valid(.Split)
+    assert !budget_eocd_is_valid(.Reject)
+    let hdr: [u8; 46] = [0; 46]
+    std.bytes.store_u32_le_slice(mut hdr, 0, SIG_CENTRAL)
+    assert budget_dir_walk_next_off(hdr, 0) == .Some(46)
+    assert budget_dir_walk_next_off(hdr, 46) is .None
+    assert budget_dir_walk_next_off(b"PK", 0) is .None
+    assert budget_method_code(.Stored) == 0
+    assert budget_method_code(.Deflated) == 8
+    let big = make_empty_indexed_archive(1_200, "b_")?
+    assert big.index.ctrl.len() == 2_048
+    let slots: [u64; 64] = [0; 64]
+    assert !budget_archive_remove(mut big, "missing")
+    assert name_index_use_short_suffix(big.index, 1_200, 1)
+    assert name_index_collect_suffix_slots(big.index, big.items.view_of(), 1_199, 1, mut slots)
+    assert budget_archive_remove(mut big, "b_1198")
+    assert name_index_use_short_suffix(big.index, 1_199, 7)
+    assert name_index_collect_suffix_slots(big.index, big.items.view_of(), 1_192, 7, mut slots)
+    assert budget_archive_remove(mut big, "b_1191")
+    assert Archive.find(big, "b_1192") == .Some(1_191)
+    assert Archive.find(big, "b_1199") == .Some(1_197)
+}
+
+// Roundtrip, attributes, and entry mutations
+test "stored and deflated entries roundtrip deterministically and preserve untouched compressed bytes" {
+    let opts = Options.default()
+    let pkg = Archive.new()
+    let vba: [u8; 5] = [0, 255, 1, 2, 3]
+    pkg.put("xl/vbaProject.bin", vba, .Stored)?
+    pkg.put("xl/charts/chart1.xml", b"<chart>raw</chart>", .Deflated)?
+    pkg.put("xl/styles.xml", b"<styles>  </styles>", .Stored)?
+    pkg.put("xl/workbook.xml", b"<old/>", .Deflated)?
+    pkg.put("empty", b"", .Stored)?
+    let wire = Archive.to_bytes(pkg)
+    assert Archive.to_bytes(pkg).view_of().eq(wire.view_of())
+    let doc = Archive.from_bytes(wire.view_of())?
+    assert doc.entries().len() == 5
+    assert doc.entries()[0].method is .Stored
+    assert doc.entries()[1].method is .Deflated
+    assert_read_err(doc, "XL/VBAPROJECT.BIN", opts, .Missing)
+    assert Archive.find(doc, "XL/VBAPROJECT.BIN").is_none()
+    assert_read_eq(doc, "xl/vbaProject.bin", opts, vba)?
+    assert_read_eq(doc, "xl/charts/chart1.xml", opts, b"<chart>raw</chart>")?
+    assert Archive.bytes(doc, "empty", opts)?.len() == 0
+    let rewritten = Archive.to_bytes(doc)
+    assert rewritten.view_of().eq(wire.view_of())
+    let saved = Archive.from_bytes(rewritten.view_of())?
+    assert saved.entries().len() == 5
+    for i in 0..4 { assert saved.entries()[i].raw_compressed.view_of().eq(doc.entries()[i].raw_compressed.view_of()) }
+    doc.put("xl/workbook.xml", b"<new/>", .Deflated)?
+    let updated_back = Archive.from_bytes(Archive.to_bytes(doc).view_of())?
+    assert updated_back.entries().len() == 5
+    assert_read_eq(updated_back, "xl/workbook.xml", opts, b"<new/>")?
+    for i in 0..3 { assert updated_back.entries()[i].raw_compressed.view_of().eq(saved.entries()[i].raw_compressed.view_of()) }
+    assert doc.remove("xl/styles.xml")
+    assert !doc.remove("xl/styles.xml")
+    assert Archive.find(doc, "xl/styles.xml").is_none()
+    assert_read_eq(doc, "xl/charts/chart1.xml", opts, b"<chart>raw</chart>")?
+    let body = std.text.repeat("lossless passthrough ", 200)
+    let body_bytes: [u8] = body
+    doc.put("xl/sheet.xml", body_bytes, .Deflated)?
+    let back = Archive.from_bytes(Archive.to_bytes(doc).view_of())?
+    let at = assert_find_entry(back, "xl/sheet.xml")
+    assert back.entries()[at].raw_compressed.len() < body_bytes.len() / 4
+    assert_read_eq(back, "xl/sheet.xml", opts, body_bytes)?
+    let bad = Archive.new()
+    assert_put_err(mut bad, "", b"x", .Stored, .InvalidName { len: 0 })
+    let over_name = std.u16.MAX.to_u64() + 1
+    assert_put_err(mut bad, std.text.repeat("n", over_name), b"x", .Stored, .InvalidName { len: over_name })
+}
+
+test "Archive.into_entries moves parsed entries out in central-directory order" {
+    let opts = Options.default()
+    let plain = std.text.repeat("sheet cell ", 100)
+    let plain_bytes: [u8] = plain
+    let pkg = Archive.new()
+    pkg.put("first.bin", b"stored bytes", .Stored)?
+    pkg.put("sheet.xml", plain_bytes, .Deflated)?
+    pkg.put("last.bin", b"tail", .Stored)?
+    let wire = Archive.to_bytes(pkg)
+    let parsed = Archive.from_bytes(wire.view_of())?
+    let expected_sheet = Archive.bytes(parsed, "sheet.xml", opts)?
+    let list = parsed.into_entries()
+    assert list.len() == 3
+    assert list[0].path == "first.bin"
+    assert list[0].method is .Stored
+    assert list[0].crc32 == std.hash.crc32(b"stored bytes")
+    assert list[0].uncompressed_size == 12
+    assert list[0].raw_compressed.view_of().eq(b"stored bytes")
+    assert list[1].path == "sheet.xml"
+    assert list[1].method is .Deflated
+    assert list[1].uncompressed_size == plain_bytes.len()
+    assert list[1].crc32 == std.hash.crc32(plain_bytes)
+    assert list[2].path == "last.bin"
+    assert list[2].method is .Stored
+    assert list[2].raw_compressed.view_of().eq(b"tail")
+    let again = drain_to_wire(mut list)?
+    assert list.len() == 0
+    assert again.view_of().eq(wire.view_of())
+    assert_read_eq(Archive.from_bytes(again.view_of())?, "sheet.xml", opts, expected_sheet.view_of())?
+    assert Archive.new().into_entries().len() == 0
+}
+
+test "put_entry installs precompressed entries, replaces in place, and rejects invalid shapes" {
+    let opts = Options.default()
+    let (pkg, plain, packed, crc) = build_precompressed_sample()?
+    let plain_bytes: [u8] = plain
+    assert pkg.entries().len() == 3
+    assert pkg.entries()[1].path == "sheet.xml"
+    assert pkg.entries()[1].method is .Deflated
+    assert pkg.entries()[1].raw_compressed.view_of().eq(packed.view_of())
+    assert Archive.find(pkg, "sheet.xml") == .Some(1)
+    let parsed = Archive.from_bytes(Archive.to_bytes(pkg).view_of())?
+    assert parsed.entries().len() == 3
+    assert_read_eq(parsed, "sheet.xml", opts, plain_bytes)?
+    assert_read_eq(parsed, "blob.bin", opts, b"raw-bytes")?
+    let updated_src = b"updated"
+    pkg.put_entry(make_entry("sheet.xml", .Stored, std.hash.crc32(updated_src), updated_src.len(), std.slice.to_vec(updated_src)))?
+    assert pkg.entries().len() == 3
+    assert pkg.entries()[0].path == "a.txt"
+    assert pkg.entries()[1].path == "sheet.xml"
+    assert pkg.entries()[2].path == "blob.bin"
+    assert Archive.find(pkg, "sheet.xml") == .Some(1)
+    assert pkg.entries()[1].method is .Stored
+    assert pkg.entries()[0].raw_compressed.view_of().eq(parsed.entries()[0].raw_compressed.view_of())
+    assert pkg.entries()[2].raw_compressed.view_of().eq(parsed.entries()[2].raw_compressed.view_of())
+    assert_read_eq(Archive.from_bytes(Archive.to_bytes(pkg).view_of())?, "sheet.xml", opts, updated_src)?
+
+    let bad = Archive.new()
+    bad.put_entry(make_entry("bad-crc.xml", .Deflated, crc ^ 1, plain_bytes.len(), packed))?
+    assert_read_err(Archive.from_bytes(Archive.to_bytes(bad).view_of())?, "bad-crc.xml", opts, .CrcMismatch)
+
+    let shape = Archive.new()
+    assert_put_entry_err(mut shape, make_entry("", .Stored, 0, 0, []), .InvalidName { len: 0 })
+    let over_name = std.u16.MAX.to_u64() + 1
+    assert_put_entry_err(mut shape, make_entry(std.text.repeat("n", over_name), .Stored, 0, 0, []), .InvalidName { len: over_name })
+    assert_put_entry_err(mut shape, make_entry("mismatch.bin", .Stored, 0, 4, std.slice.to_vec(b"abc")), .SizeMismatch)
+    assert_put_entry_err(mut shape, make_entry("liar.xml", .Deflated, 0, 33_554_432, std.slice.to_vec(b"xxxx")), .Malformed)
+    assert shape.entries().len() == 0
+
+    let boundary = Archive.new()
+    boundary.put("sheet.xml", b"keep", .Stored)?
+    assert boundary.entries().len() == 1
+    let keep_crc = boundary.entries()[0].crc32
+    assert_put_entry_err(mut boundary, make_entry("sheet.xml", .Deflated, 0, 4_129, std.slice.to_vec(b"xxxx")), .Malformed)
+    assert_single_entry(boundary, "sheet.xml", b"keep")?
+    assert boundary.entries()[0].method is .Stored
+    assert boundary.entries()[0].crc32 == keep_crc
+    assert Archive.find(boundary, "sheet.xml") == .Some(0)
+    assert_put_entry_err(mut boundary, make_entry("new-impossible.xml", .Deflated, 0, 4_129, std.slice.to_vec(b"xxxx")), .Malformed)
+    assert boundary.entries().len() == 1
+}
+
+test "NUL bytes in entry names are refused on read, put, and put_entry without mutating" {
+    let pkg = Archive.new()
+    pkg.put("safe_evil.txt", b"x", .Stored)?
+    let nul = Archive.to_bytes(pkg)
+    let cd_at = assert_find_cd(nul.view_of(), "safe_evil.txt")
+    nul[34] = 0
+    nul[cd_at + 50] = 0
+    assert_parse_err(nul.view_of(), .InvalidName { len: 13 })
+
+    let bad = Archive.new()
+    assert_put_err(mut bad, "safe\0evil.txt", b"x", .Stored, .InvalidName { len: 13 })
+    assert_empty_parse(Archive.to_bytes(bad).view_of(), Options.default())?
+    let clean = Archive.new()
+    clean.put("safe evil.txt", b"x", .Stored)?
+    assert Archive.from_bytes(Archive.to_bytes(clean).view_of())?.entries().len() == 1
+
+    let guard = Archive.new()
+    guard.put("sheet.xml", b"keep", .Stored)?
+    guard.put("blob.bin", b"tail", .Stored)?
+    let before = Archive.to_bytes(guard)
+    assert guard.entries().len() == 2
+    let keep_crc = guard.entries()[0].crc32
+    let keep_raw = guard.entries()[0].raw_compressed.clone()
+    let nul_name = "sheet\0.xml"
+    let nope = b"nope"
+    assert_put_entry_err(mut guard, make_entry(nul_name, .Stored, std.hash.crc32(nope), nope.len(), std.slice.to_vec(nope)), .InvalidName { len: 10 })
+    assert guard.entries().len() == 2
+    assert guard.entries()[0].path == "sheet.xml"
+    assert guard.entries()[0].method is .Stored
+    assert guard.entries()[0].crc32 == keep_crc
+    assert guard.entries()[0].raw_compressed.view_of().eq(keep_raw.view_of())
+    assert guard.entries()[1].path == "blob.bin"
+    assert Archive.find(guard, "sheet.xml") == .Some(0)
+    assert Archive.find(guard, nul_name).is_none()
+    assert_read_eq(guard, "sheet.xml", Options.default(), b"keep")?
+    assert Archive.to_bytes(guard).view_of().eq(before.view_of())
+    assert_put_err(mut guard, nul_name, b"replace", .Stored, .InvalidName { len: 10 })
+    assert guard.entries().len() == 2
+    assert Archive.to_bytes(guard).view_of().eq(before.view_of())
+}
+
+test "version_made_by and external_attrs roundtrip and default cleanly" {
+    let pkg = Archive.new()
+    pkg.put_entry(Entry {
+        path: "bin/tool", method: .Stored, crc32: std.hash.crc32(b"bin"), uncompressed_size: 3,
+        raw_compressed: std.slice.to_vec(b"bin"), version_made_by: 0x0314, external_attrs: 0x81ed_0000,
+    })?
+    pkg.put_entry(Entry {
+        path: "bin/alias", method: .Deflated, crc32: std.hash.crc32(b"target"), uncompressed_size: 6,
+        raw_compressed: std.compress.deflate.deflate(b"target"), version_made_by: 0x031e, external_attrs: 0xa1ff_0000,
+    })?
+    pkg.put_entry(make_entry("default.txt", .Stored, std.hash.crc32(b"def"), 3, std.slice.to_vec(b"def")))?
+    pkg.put("plain.txt", b"ok", .Stored)?
+    let wire = Archive.to_bytes(pkg)
+    let wire_view = wire.view_of()
+    let parsed = Archive.from_bytes(wire_view)?
+    assert parsed.entries().len() == ATTR_EXPECTS.len()
+    for i in 0..ATTR_EXPECTS.len() {
+        let (name, ver, attrs) = ATTR_EXPECTS[i]
+        let cd_at = assert_find_cd(wire_view, name)
+        assert std.bytes.load_u16_le(wire_view, cd_at + 4) == ver
+        assert std.bytes.load_u32_le(wire_view, cd_at + 38) == attrs
+        assert parsed.entries()[i].version_made_by == ver
+        assert parsed.entries()[i].external_attrs == attrs
+    }
+    assert Archive.to_bytes(parsed).view_of().eq(wire_view)
+    let moved = parsed.into_entries()
+    assert drain_to_wire(mut moved)?.view_of().eq(wire_view)
+}
+
+// Limits, inflation budgets, and 1032x deflate ratio guard
+test "count, archive size, entry size, aggregate, and actual inflation budgets are configurable" {
+    let pkg = Archive.new()
+    let body = std.text.repeat("x", 1000)
+    let body_bytes: [u8] = body
+    for i in 0..3 { pkg.put("part${i}.xml", body_bytes, .Deflated)? }
+    let wire = Archive.to_bytes(pkg)
+    let view = wire.view_of()
+    assert view.len() >= 22
+    assert Archive.from_bytes_with(view, Options.default())?.entries().len() == 3
+    let cases: [(Options, Error); 4] = [
+        (Options { max_entries: 2 }, .TooManyEntries { count: 3, limit: 2 }),
+        (Options { max_archive_bytes: view.len() - 1 }, .ArchiveTooLarge { size: view.len(), limit: view.len() - 1 }),
+        (Options { max_entry_bytes: 999 }, .EntryTooLarge { size: 1000, limit: 999 }),
+        (Options { max_inflated_bytes: 2999 }, .AggregateTooLarge { used: 2000, size: 1000, limit: 2999 }),
+    ]
+    for (opts, want) in cases { assert_parse_with_err(view, opts, want) }
+    assert Archive.from_bytes_with(view, Options { max_inflated_bytes: 3000 })?.entries().len() == 3
+
+    let forged = wire.clone()
+    let cd_at = assert_find_cd(forged.view_of(), "part1.xml")
+    forged.put_u32_le(cd_at + 24, 0xf000_0000)
+    assert_parse_with_err(
+        forged.view_of(),
+        Options { max_entry_bytes: std.u32.MAX.to_u64(), max_inflated_bytes: 1_073_741_824 },
+        .AggregateTooLarge { used: 1000, size: 0xf000_0000, limit: 1_073_741_824 },
+    )
+    let actual = Options { max_inflate_bytes: 100 }
+    assert_read_err(Archive.from_bytes_with(view, actual)?, "part0.xml", actual, .InflatedTooLarge { limit: 100 })
+
+    let lied_text = std.text.repeat("A", 200)
+    let lied_bytes: [u8] = lied_text
+    let lied_packed = std.compress.deflate.deflate(lied_bytes)
+    let lied = manual_zip("liar.xml", 8, 0, std.hash.crc32(lied_bytes), lied_packed.len().to_u32(), 10, lied_packed.view_of(), .Inline)
+    assert_read_err(Archive.from_bytes(lied.view_of())?, "liar.xml", Options.default(), .InflatedTooLarge { limit: 10 })
+    let impossible = manual_zip("big.xml", 8, 0, 0, 4, 33_554_432, b"xxxx", .Inline)
+    assert_read_err(Archive.from_bytes(impossible.view_of())?, "big.xml", Options { max_entry_bytes: 67_108_864 }, .Malformed)
+}
+
+test "deflate ratio guard accepts 1032x boundary and refuses 1032x plus one without overflow" {
+    for (plain, comp, want) in RATIO_BOUNDARY_CASES { assert ratio_impossible(plain, comp) == want }
+    let sample = std.text.repeat("A", 64)
+    let sample_bytes: [u8] = sample
+    let packed = std.compress.deflate.deflate(sample_bytes)
+    let n = packed.len()
+    assert n > 0
+    let crc = std.hash.crc32(sample_bytes)
+    let exact_cap = RATIO_MAX * n
+    let over_cap = exact_cap + 1
+    let opts = Options { max_entry_bytes: over_cap + 1024, max_inflated_bytes: over_cap + 1024, max_inflate_bytes: over_cap + 1024 }
+    let at_limit = manual_zip("at.bin", 8, 0, crc, n.to_u32(), exact_cap.to_u32(), packed.view_of(), .Inline)
+    assert_read_err(Archive.from_bytes_with(at_limit.view_of(), opts)?, "at.bin", opts, .SizeMismatch)
+    let past_limit = manual_zip("past.bin", 8, 0, crc, n.to_u32(), over_cap.to_u32(), packed.view_of(), .Inline)
+    assert_read_err(Archive.from_bytes_with(past_limit.view_of(), opts)?, "past.bin", opts, .Malformed)
+    let zero_raw = manual_zip("zero.bin", 8, 0, 0, 0, 1, b"", .Inline)
+    assert_read_err(Archive.from_bytes_with(zero_raw.view_of(), opts)?, "zero.bin", opts, .Malformed)
+
+    let empty_pkg = Archive.new()
+    empty_pkg.put("empty.bin", b"", .Deflated)?
+    assert Archive.bytes(Archive.from_bytes(Archive.to_bytes(empty_pkg).view_of())?, "empty.bin", Options.default())?.len() == 0
+
+    let huge_pkg = Archive.new()
+    huge_pkg.items.push(make_entry("huge.bin", .Deflated, crc, std.u64.MAX, packed))
+    let huge_opts = Options { max_entry_bytes: std.u64.MAX, max_inflated_bytes: std.u64.MAX, max_inflate_bytes: std.u64.MAX }
+    let huge_back = Archive.from_bytes_with(Archive.to_bytes(huge_pkg).view_of(), huge_opts)?
+    assert huge_back.entries().len() == 1
+    assert huge_back.entries()[0].uncompressed_size == std.u64.MAX
+    assert_read_err(huge_back, "huge.bin", huge_opts, .Malformed)
+}
+
+test "stored entry decode enforces max_inflate_bytes" {
+    let pkg = Archive.new()
+    let payload = std.text.repeat("S", 128)
+    let payload_bytes: [u8] = payload
+    pkg.put("stored.bin", payload_bytes, .Stored)?
+    pkg.put("empty.bin", b"", .Stored)?
+    let tight = Options { max_inflate_bytes: 127 }
+    let parsed = Archive.from_bytes_with(Archive.to_bytes(pkg).view_of(), tight)?
+    assert_read_err(parsed, "stored.bin", tight, .InflatedTooLarge { limit: 127 })
+    assert_read_eq(parsed, "stored.bin", Options { max_inflate_bytes: 128 }, payload_bytes)?
+    let zero_cap = Options { max_inflate_bytes: 0 }
+    assert Archive.bytes(parsed, "empty.bin", zero_cap)?.len() == 0
+    assert_read_err(parsed, "stored.bin", zero_cap, .InflatedTooLarge { limit: 0 })
+}
+
+// Local and central header validation, descriptors, and overlaps
+test "signed descriptor entries decode and crafted malformed or unsupported headers are refused" {
+    let payload: [u8] = b"x"
+    let crc = std.hash.crc32(payload)
+    let dd = manual_zip("bgrep.exe", 0, FLAG_DESCRIPTOR, crc, 1, 1, payload, .Signed)
+    assert_read_eq(Archive.from_bytes(dd.view_of())?, "bgrep.exe", Options.default(), payload)?
+    let base = manual_zip("a", 0, 0, crc, 1, 1, payload, .Inline)
+    for (at, val, want) in BASE_BYTE_MUTS {
+        let mutated = base.clone()
+        mutated[at] = val
+        assert_parse_err(mutated.view_of(), want)
+    }
+    for (method, flags, want) in UNSUPPORTED_MANUAL_CASES {
+        assert_parse_err(manual_zip("a", method, flags, crc, 1, 1, payload, .Inline).view_of(), want)
+    }
+    let good_archive = Archive.from_bytes(base.view_of())?
+    let split = Archive.to_bytes(good_archive)
+    let split_len = split.len()
+    assert split_len >= 22
+    split[split_len - 18] = 1
+    assert_parse_err(split.view_of(), .Unsupported { feature: .SplitArchive })
+    let utf8 = Archive.to_bytes(good_archive)
+    let at = assert_find_cd(utf8.view_of(), "a")
+    utf8[at + 46] = 0xff
+    assert_parse_err(utf8.view_of(), .InvalidName { len: 1 })
+}
+
+test "truncated, malformed, trailing-deflate, and duplicate archives fail as specified" {
+    let opts = Options.default()
+    assert_parse_err(b"PK", .Truncated)
+    assert_parse_err(b"PK not a zip at all, just text that is long enough", .Malformed)
+    let pkg = Archive.new()
+    pkg.put("a", b"abcdef", .Stored)?
+    let wire = Archive.to_bytes(pkg)
+    assert wire.len() >= 9
+    assert_parse_err(wire.view_of()[0..wire.len() - 9], .Malformed)
+    let corrupt = wire.clone()
+    corrupt[31] = 42
+    let parsed = Archive.from_bytes(corrupt.view_of())?
+    assert_read_err(parsed, "a", opts, .CrcMismatch)
+    assert Archive.to_bytes(parsed).view_of().eq(corrupt.view_of())
+    wire[0] = 0
+    assert_parse_err(wire.view_of(), .Malformed)
+
+    let dup = Archive.new()
+    dup.put("a", b"1", .Stored)?
+    dup.put("b", b"2", .Stored)?
+    let dup_wire = Archive.to_bytes(dup)
+    let at = assert_find_cd(dup_wire.view_of(), "b")
+    dup_wire[at + 46] = 'a'
+    assert_parse_err(dup_wire.view_of(), .DuplicateEntry)
+    let stored_mismatch = manual_zip("a", 0, 0, std.hash.crc32(b"abc"), 3, 4, b"abc", .Inline)
+    assert_read_err(Archive.from_bytes(stored_mismatch.view_of())?, "a", opts, .SizeMismatch)
+
+    let hello: [u8] = b"hello zip"
+    let hello_crc = std.hash.crc32(hello)
+    let packed = std.compress.deflate.deflate(hello)
+    for (name, suffix) in [("tail.txt", "JUNK"), ("one.txt", "\0")] {
+        let sb: [u8] = suffix
+        let trailing = packed.clone()
+        trailing.push_bytes(sb)
+        let t_wire = manual_zip(name, 8, 0, hello_crc, trailing.len().to_u32(), hello.len().to_u32(), trailing.view_of(), .Inline)
+        assert_read_err(Archive.from_bytes(t_wire.view_of())?, name, opts, .Malformed)
+    }
+}
+
+test "overlapping compressed payloads are refused" {
+    let big = Vec.filled(512, 1u8)
+    assert_overlap_pair(b"", big.view_of(), 512)?
+    assert_overlap_pair(b"0123456789", b"abcdefghij", 20)?
+}
+
+test "local header CRC, sizes, and ZIP64 extras must agree with the central directory" {
+    let opts = Options.default()
+    let payload: [u8] = b"abc"
+    let crc = std.hash.crc32(payload)
+    let wire = manual_zip("a", 0, 0, crc, 3, 3, payload, .Inline)
+    assert_read_eq(Archive.from_bytes(wire.view_of())?, "a", opts, payload)?
+    let local_patches: [(u64, u32); 3] = [(14, crc ^ 1), (18, 2), (22, 4)]
+    for (at, val) in local_patches {
+        let mutated = wire.clone()
+        mutated.put_u32_le(at, val)
+        assert_parse_err(mutated.view_of(), .Malformed)
+    }
+    assert_parse_err(manual_zip("a", 0, 0, crc, 3, 3, payload, .Signed).view_of(), .Malformed)
+    let dd_parsed = Archive.from_bytes(manual_zip("dd", 0, FLAG_DESCRIPTOR, crc, 3, 3, payload, .Signed).view_of())?
+    assert_read_eq(dd_parsed, "dd", opts, payload)?
+    assert_read_eq(Archive.from_bytes(Archive.to_bytes(dd_parsed).view_of())?, "dd", opts, payload)?
+    assert_read_eq(Archive.from_bytes(manual_zip("dd", 0, FLAG_DESCRIPTOR, crc, 3, 3, payload, .Inline).view_of())?, "dd", opts, payload)?
+    let dd_bad = manual_zip("dd", 0, FLAG_DESCRIPTOR, crc, 3, 3, payload, .Inline)
+    dd_bad.put_u32_le(14, crc ^ 1)
+    assert_parse_err(dd_bad.view_of(), .Malformed)
+
+    let mixed = Archive.new()
+    mixed.put("stored.txt", b"stored", .Stored)?
+    mixed.put("deflated.txt", b"deflated deflated deflated deflated", .Deflated)?
+    let mixed_wire = Archive.to_bytes(mixed)
+    let mixed_back = Archive.from_bytes(mixed_wire.view_of())?
+    assert_read_eq(mixed_back, "stored.txt", opts, b"stored")?
+    assert_read_eq(mixed_back, "deflated.txt", opts, b"deflated deflated deflated deflated")?
+    assert Archive.to_bytes(mixed_back).view_of().eq(mixed_wire.view_of())
+
+    let big = std.u32.MAX.to_u64() + 1
+    let z64 = Archive.new()
+    z64.items.push(make_entry("big", .Stored, 0, big, []))
+    let z64_wire = Archive.to_bytes(z64)
+    let big_opts = Options { max_entry_bytes: big, max_inflated_bytes: big }
+    let z64_back = Archive.from_bytes_with(z64_wire.view_of(), big_opts)?
+    assert z64_back.entries().len() == 1
+    assert z64_back.entries()[0].uncompressed_size == big
+    for (at, val) in LOCAL_Z64_PATCHES {
+        let mutated = z64_wire.clone()
+        mutated[at] = val
+        assert_parse_with_err(mutated.view_of(), big_opts, .Malformed)
+    }
+}
+
+test "local and central data-descriptor flag bits must agree" {
+    let opts = Options.default()
+    let payload: [u8] = b"abc"
+    let crc = std.hash.crc32(payload)
+    let dd_lo = FLAG_DESCRIPTOR.to_u8()
+    let utf8_hi = (FLAG_UTF8 >> 8).to_u8()
+
+    let local_only_zero = manual_zip("a", 0, 0, crc, 3, 3, payload, .Inline)
+    local_only_zero[6] = dd_lo
+    zero_local_fields(mut local_only_zero)
+    assert_parse_err(local_only_zero.view_of(), .Malformed)
+
+    let local_only_dd = manual_zip("a", 0, 0, crc, 3, 3, payload, .Signed)
+    local_only_dd[6] = dd_lo
+    assert_parse_err(local_only_dd.view_of(), .Malformed)
+
+    let local_only_match = manual_zip("a", 0, 0, crc, 3, 3, payload, .Inline)
+    local_only_match[6] = dd_lo
+    assert_parse_err(local_only_match.view_of(), .Malformed)
+
+    let central_only_match = manual_zip("a", 0, 0, crc, 3, 3, payload, .Inline)
+    let cd_match = assert_find_cd(central_only_match.view_of(), "a")
+    central_only_match[cd_match + 8] = dd_lo
+    assert_parse_err(central_only_match.view_of(), .Malformed)
+
+    let central_only_zero = manual_zip("a", 0, FLAG_DESCRIPTOR, crc, 3, 3, payload, .Signed)
+    central_only_zero[6] = 0
+    assert_parse_err(central_only_zero.view_of(), .Malformed)
+
+    let local_enc_dd = manual_zip("a", 0, 0, crc, 3, 3, payload, .Inline)
+    local_enc_dd[6] = 0x09
+    assert_parse_err(local_enc_dd.view_of(), .Unsupported { feature: .Encrypted })
+
+    let utf8_local = manual_zip("a", 0, 0, crc, 3, 3, payload, .Inline)
+    utf8_local[7] = utf8_hi
+    assert_read_eq(Archive.from_bytes(utf8_local.view_of())?, "a", opts, payload)?
+
+    let utf8_central_dd = manual_zip("a", 0, FLAG_DESCRIPTOR, crc, 3, 3, payload, .Signed)
+    let cd_utf8 = assert_find_cd(utf8_central_dd.view_of(), "a")
+    utf8_central_dd[cd_utf8 + 9] = utf8_hi
+    assert_read_eq(Archive.from_bytes(utf8_central_dd.view_of())?, "a", opts, payload)?
+}
+
+test "from_bytes_with includes FLAG_DESCRIPTOR trailing descriptor in overlap checks and rejects missing descriptors" {
+    for order in [CdOrder.Normal, CdOrder.Reversed] {
+        assert_parse_err(build_descriptor_overlap_zip(order, .OverlapDescriptor).view_of(), .Overlap)
+        assert Archive.from_bytes(build_descriptor_overlap_zip(order, .Disjoint).view_of())?.entries().len() == 2
+    }
+    let body: [u8] = b"abc"
+    let z_crc = std.hash.crc32(body)
+    let no_dd = manual_zip("a", 0, FLAG_DESCRIPTOR, z_crc, 3, 3, body, .Inline)
+    zero_local_fields(mut no_dd)
+    assert_parse_err(no_dd.view_of(), .Malformed)
+    let part_dd = manual_zip("a", 0, FLAG_DESCRIPTOR, z_crc, 3, 3, body, .Inline)
+    part_dd.put_u32_le(14, 0)
+    assert_parse_err(part_dd.view_of(), .Malformed)
+    let rep_ov = build_descriptor_overlap_zip(.Normal, .OverlapDescriptor)
+    rep_ov.put_u32_le(14, SIG_LOCAL)
+    rep_ov.put_u32_le(18, 20)
+    rep_ov.put_u32_le(22, 65_536)
+    assert_parse_err(rep_ov.view_of(), .Overlap)
+    assert Archive.from_bytes(manual_zip("e", 0, FLAG_DESCRIPTOR, 0, 0, 0, b"", .Inline).view_of())?.entries().len() == 1
+
+    // Central ZIP64 extra paired with a classic 16-byte signed descriptor remains accepted.
+    let z_out = std.bytes.Bytes.new()
+    append_local_header(mut z_out, 20, FLAG_DESCRIPTOR, 0, 0, 0, 0, 0, "z")
+    z_out.push_bytes(body)
+    append_desc_signed32(mut z_out, z_crc, 3, 3)
+    let z_cd = z_out.len()
+    append_cd_header(mut z_out, 45, 45, FLAG_DESCRIPTOR, 0, 0, 0, z_crc, 3, 3, "z", 4, 0, 0)
+    z_out.push_u16_le(1)
+    z_out.push_u16_le(0)
+    finish_classic_eocd(mut z_out, 1, z_cd)
+    assert_read_eq(Archive.from_bytes(z_out.view_of())?, "z", Options.default(), body)?
+}
+
+// ZIP64 extras, extensible sectors, and non-sentinel classic EOCD fields
+test "ZIP64 central extras, data descriptor, and archive comment are parsed and raw bytes stay intact" {
+    let opts = Options.default()
+    let b = std.bytes.Bytes.new()
+    for hex in ZIP64_FIXTURE_HEX { let _ = b.push_hex_decoded(hex)? }
+    let pkg = Archive.from_bytes(b.view_of())?
+    assert_single_entry(pkg, "fixture.xml", b"zip64 fixture")?
+    assert pkg.entries()[0].method is .Deflated
+    let saved = Archive.from_bytes(Archive.to_bytes(pkg).view_of())?
+    assert saved.entries().len() == 1
+    assert pkg.entries()[0].raw_compressed.view_of().eq(saved.entries()[0].raw_compressed.view_of())
+
+    let disks = std.bytes.Bytes.new()
+    disks.push_bytes(b.view_of()[0..185])
+    disks.put_u16_le(130, 32)
+    disks.put_u16_le(134, std.u16.MAX)
+    disks.put_u16_le(159, 28)
+    disks.push_u32_le(0)
+    disks.push_bytes(b.view_of()[185..b.len()])
+    disks.put_u64_le(229, 89)
+    disks.put_u64_le(253, 189)
+    disks.put_u32_le(269, std.u32.MAX)
+    assert_read_eq(Archive.from_bytes(disks.view_of())?, "fixture.xml", opts, b"zip64 fixture")?
+    disks.put_u32_le(185, 1)
+    assert_parse_err(disks.view_of(), .Unsupported { feature: .SplitArchive })
+    b.put_u64_le(249, std.u64.MAX)
+    assert_parse_err(b.view_of(), .Malformed)
+
+    let empty_wire = Archive.to_bytes(Archive.new())
+    let empty_parsed = Archive.from_bytes(empty_wire.view_of())?
+    assert empty_parsed.entries().len() == 0
+    assert Archive.to_bytes(empty_parsed).view_of().eq(empty_wire.view_of())
+}
+
+test "checks ZIP64 EOCD extensible sectors and central directory overlap bounds" {
+    let pkg = Archive.new()
+    pkg.put("ext.xml", b"<ext>ok</ext>", .Deflated)?
+    let base = Archive.to_bytes(pkg)
+    assert base.len() >= 22
+    let z = base.len() - 22
+    assert_single_entry(Archive.from_bytes(zip64_extensible_archive(base.view_of(), ZIP64_EXT_CONTIG, 60).view_of())?, "ext.xml", b"<ext>ok</ext>")?
+    assert_read_eq(Archive.from_bytes(zip64_extensible_archive(base.view_of(), ZIP64_EXT_PADDED, 54).view_of())?, "ext.xml", Options.default(), b"<ext>ok</ext>")?
+    for bad_sz in [61u64, 43] { assert_parse_err(zip64_extensible_archive(base.view_of(), ZIP64_EXT_CONTIG, bad_sz).view_of(), .Malformed) }
+    let cd_overlap = zip64_extensible_archive(base.view_of(), ZIP64_EXT_CONTIG, 60)
+    let prev_cd_size = std.bytes.load_u64_le(cd_overlap.view_of(), z + 40)
+    cd_overlap.put_u64_le(z + 40, prev_cd_size + 1)
+    assert_parse_err(cd_overlap.view_of(), .Malformed)
+    let cd_overflow = zip64_extensible_archive(base.view_of(), ZIP64_EXT_CONTIG, 60)
+    cd_overflow.put_u64_le(z + 40, std.u64.MAX)
+    assert_parse_err(cd_overflow.view_of(), .Malformed)
+}
+
+test "writer emits per-entry ZIP64 extras deterministically" {
+    let pkg = Archive.new()
+    let big = std.u32.MAX.to_u64() + 1
+    pkg.items.push(make_entry("big", .Stored, 0, big, []))
+    let wire = Archive.to_bytes(pkg)
+    let opts = Options { max_entry_bytes: big, max_inflated_bytes: big }
+    let back = Archive.from_bytes_with(wire.view_of(), opts)?
+    assert back.entries().len() == 1
+    assert back.entries()[0].path == "big"
+    assert back.entries()[0].uncompressed_size == big
+    assert Archive.to_bytes(back).view_of().eq(wire.view_of())
+    assert_read_err(back, "big", opts, .SizeMismatch)
+}
+
+test "ZIP64 validates non-sentinel classic EOCD fields and ignores empty classic EOCD fallback" {
+    let pkg = Archive.new()
+    pkg.put("a.txt", b"abc", .Stored)?
+    let base = Archive.to_bytes(pkg)
+    let base_view = base.view_of()
+    assert base_view.len() >= 22
+    let orig = read_classic_dir(base_view)
+    let z64 = zip64_extensible_archive(base_view, b"", 44)
+    assert Archive.from_bytes(z64.view_of())?.entries().len() == 1
+    let matching = z64.clone()
+    let eocd = matching.len() - 22
+    matching.put_u16_le(eocd + 8, 1)
+    matching.put_u16_le(eocd + 10, 1)
+    matching.put_u32_le(eocd + 12, orig.size.to_u32())
+    matching.put_u32_le(eocd + 16, orig.offset.to_u32())
+    assert Archive.from_bytes(matching.view_of())?.entries().len() == 1
+    for off in EOCD_COUNT_OFFS {
+        let bad = matching.clone()
+        bad.put_u16_le(eocd + off, 2)
+        assert_parse_err(bad.view_of(), .Malformed)
+    }
+    let bad_u32s: [(u64, u32); 2] = [(12, orig.size.to_u32() - 1), (16, orig.offset.to_u32() + 1)]
+    for (off, val) in bad_u32s {
+        let bad = matching.clone()
+        bad.put_u32_le(eocd + off, val)
+        assert_parse_err(bad.view_of(), .Malformed)
+    }
+    let hidden = z64.clone()
+    overwrite_empty_classic_eocd(mut hidden)
+    assert_parse_err(hidden.view_of(), .Malformed)
+    z64.put_u32_le(base_view.len() - 22 + 16, 1)
+    overwrite_empty_classic_eocd(mut z64)
+    assert_parse_err(z64.view_of(), .Unsupported { feature: .SplitArchive })
+
+    let empty_z64 = zip64_extensible_archive(Archive.to_bytes(Archive.new()).view_of(), b"", 44)
+    let empty_p = empty_z64.len() - 22
+    for off in EOCD_COUNT_OFFS { empty_z64.put_u16_le(empty_p + off, 0) }
+    for off in EOCD_U32_OFFS { empty_z64.put_u32_le(empty_p + off, 0) }
+    assert_empty_parse(empty_z64.view_of(), Options.default())?
+    empty_z64.put_u32_le(empty_p + 16, empty_p.to_u32())
+    assert_parse_err(empty_z64.view_of(), .Malformed)
+}
+
+// Archive comments, decoy EOCDs, and coincidental ZIP64 locators
+test "archive comments with forged EOCDs do not shadow the real directory and CD gaps are refused" {
+    let opts = Options.default()
+    let pkg = Archive.new()
+    pkg.put("note.txt", b"real payload", .Deflated)?
+    let base = Archive.to_bytes(pkg)
+    assert base.len() >= 22
+    let real_eocd = base.len() - 22
+    let prose = std.bytes.Bytes.new()
+    prose.push_str("before ")
+    prose.push_u32_le(SIG_EOCD)
+    prose.push_str(" trailing text after signature that exceeds twenty-two bytes")
+    assert_read_eq(Archive.from_bytes(with_archive_comment(base.view_of(), prose.view_of()).view_of())?, "note.txt", opts, b"real payload")?
+    let overlap_fake = std.bytes.Bytes.new()
+    overlap_fake.push_str("pad:")
+    append_classic_eocd(mut overlap_fake, 1, 46, (base.len() + 4 - 45).to_u32())
+    assert_read_eq(Archive.from_bytes(with_archive_comment(base.view_of(), overlap_fake.view_of()).view_of())?, "note.txt", opts, b"real payload")?
+    let local_fake = std.bytes.Bytes.new()
+    append_classic_eocd(mut local_fake, 1, 46, 0)
+    local_fake.put_u16_le(20, 4)
+    local_fake.push_str("tail")
+    assert_read_eq(Archive.from_bytes(with_archive_comment(base.view_of(), local_fake.view_of()).view_of())?, "note.txt", opts, b"real payload")?
+    let bad_cd_sz = std.bytes.load_u32_le(base.view_of(), real_eocd + 12) + 1
+    base.put_u32_le(real_eocd + 12, bad_cd_sz)
+    assert_parse_err(base.view_of(), .Malformed)
+
+    let gap_pkg = Archive.new()
+    gap_pkg.put("a.txt", b"abc", .Stored)?
+    let gap_base = Archive.to_bytes(gap_pkg)
+    let gap_view = gap_base.view_of()
+    let split = gap_view.len() - 22
+    let gapped = std.bytes.Bytes.with_capacity(gap_view.len() + 8)
+    gapped.push_bytes(gap_view[0..split])
+    gapped.push_u64_le(0)
+    gapped.push_bytes(gap_view[split..gap_view.len()])
+    assert_parse_err(gapped.view_of(), .Malformed)
+}
+
+test "forged empty-directory EOCD records inside an archive comment do not hide real entries" {
+    let opts = Options.default()
+    let pkg = Archive.new()
+    pkg.put("note.txt", b"real payload", .Deflated)?
+    pkg.put("extra.bin", b"second", .Stored)?
+    let base = Archive.to_bytes(pkg)
+    let view = base.view_of()
+    let empty_wire = Archive.to_bytes(Archive.new())
+    let parsed_zero = Archive.from_bytes(with_archive_comment(view, empty_wire.view_of()).view_of())?
+    assert parsed_zero.entries().len() == 2
+    assert_read_eq(parsed_zero, "note.txt", opts, b"real payload")?
+    assert_read_eq(parsed_zero, "extra.bin", opts, b"second")?
+    assert_two_entry_comment(view, forged_empty_eocd(0, b"trailing comment bytes").view_of(), "note.txt", b"real payload")?
+    let boundary_fake = std.bytes.Bytes.new()
+    boundary_fake.push_str("pad:")
+    boundary_fake.push_bytes(forged_empty_eocd((view.len() + 4).to_u32(), b"tail").view_of())
+    assert_two_entry_comment(view, boundary_fake.view_of(), "extra.bin", b"second")?
+    assert_two_entry_comment(view, forged_zip64_empty_eocd(view.len(), 0).view_of(), "note.txt", b"real payload")?
+    assert_two_entry_comment(view, forged_zip64_empty_eocd(view.len(), view.len()).view_of(), "extra.bin", b"second")?
+    let partial_fake = std.bytes.Bytes.new()
+    append_classic_eocd(mut partial_fake, 1, 54, read_classic_dir(view).offset.to_u32())
+    assert_two_entry_comment(view, partial_fake.view_of(), "extra.bin", b"second")?
+    assert_empty_parse(empty_wire.view_of(), opts)?
+    assert_empty_parse(with_archive_comment(empty_wire.view_of(), b"empty archive comment").view_of(), opts)?
+    let genuine_z64_empty = forged_zip64_empty_eocd(0, 0)
+    assert_empty_parse(genuine_z64_empty.view_of(), opts)?
+    assert_empty_parse(with_archive_comment(genuine_z64_empty.view_of(), b"zip64 empty comment").view_of(), opts)?
+}
+
+test "maximum-length archive comment full of P bytes and forged EOCD signatures still finds the real directory" {
+    let pkg = Archive.new()
+    pkg.put("note.txt", b"real payload", .Deflated)?
+    let base = Archive.to_bytes(pkg)
+    let max_comment = std.u16.MAX.to_u64()
+    let comment = decoy_comment(max_comment)
+    assert_read_eq(Archive.from_bytes(with_archive_comment(base.view_of(), comment.view_of()).view_of())?, "note.txt", Options.default(), b"real payload")?
+    let over = decoy_comment(max_comment + 1)
+    let past = std.bytes.Bytes.with_capacity(base.len() + over.len())
+    past.push_bytes(base.view_of())
+    past.push_bytes(over.view_of())
+    assert_parse_err(past.view_of(), .Malformed)
+}
+
+test "classic archives accept coincidental ZIP64 locator bytes before EOCD while preserving ZIP64 errors" {
+    let name = make_locator_name()
+    assert name.len() == 20
+    let pkg = Archive.new()
+    pkg.put(name, b"hello", .Stored)?
+    let wire = Archive.to_bytes(pkg)
+    assert wire.len() >= 42
+    assert std.bytes.load_u32_le(wire.view_of(), wire.len() - 42) == SIG_ZIP64_LOCATOR
+    assert_single_entry(Archive.from_bytes(wire.view_of())?, name, b"hello")?
+
+    let short_prefix = std.bytes.Bytes.new()
+    short_prefix.push_u32_le(0)
+    short_prefix.push_u32_le(SIG_ZIP64_LOCATOR)
+    short_prefix.push_bytes(b"0123456789abcdef")
+    short_prefix.push_bytes(forged_empty_eocd(24, b"").view_of())
+    assert_parse_err(short_prefix.view_of(), .Malformed)
+    let short_count = short_prefix.clone()
+    short_count.put_u16_le(32, std.u16.MAX)
+    short_count.put_u16_le(34, std.u16.MAX)
+    assert_parse_err(short_count.view_of(), .Malformed)
+    for off in [36u64, 40] {
+        let short_field = short_prefix.clone()
+        short_field.put_u32_le(off, std.u32.MAX)
+        assert_parse_err(short_field.view_of(), .Malformed)
+    }
+
+    // A locator in a CD comment targeting a multi-disk ZIP64 EOCD preserves SplitArchive rejection.
+    let fake_z64 = std.bytes.Bytes.new()
+    append_zip64_eocd(mut fake_z64, 44, 1, 1, 67, 87)
+    let fake_crc = std.hash.crc32(fake_z64.view_of())
+    let tricked = std.bytes.Bytes.new()
+    append_local_header(mut tricked, 20, 0, 0, 33, fake_crc, 56, 56, "a")
+    let payload_at = tricked.len()
+    assert payload_at == 31
+    tricked.push_bytes(fake_z64.view_of())
+    let cd_at = tricked.len()
+    append_cd_header(mut tricked, 20, 20, 0, 0, 0, 33, fake_crc, 56, 56, "a", 0, 20, 0)
+    append_zip64_locator(mut tricked, payload_at, 1)
+    finish_classic_eocd(mut tricked, 1, cd_at)
+    assert_parse_err(tricked.view_of(), .Unsupported { feature: .SplitArchive })
+
+    let base_pkg = Archive.new()
+    base_pkg.put("a.txt", b"abc", .Stored)?
+    let base = Archive.to_bytes(base_pkg)
+    let split_z64 = zip64_extensible_archive(base.view_of(), b"", 44)
+    split_z64.put_u32_le(base.len() - 22 + 16, 1)
+    assert_parse_err(split_z64.view_of(), .Unsupported { feature: .SplitArchive })
+}
+
+test "42-byte, 46-byte, split-locator, and two-header comment decoys do not shadow the real directory" {
+    let opts = Options.default()
+    let one_pkg = Archive.new()
+    one_pkg.put("note.txt", b"real payload", .Deflated)?
+    let one_base = Archive.to_bytes(one_pkg)
+    let one_view = one_base.view_of()
+    for (bump, disks) in ONE_ENTRY_DECOYS {
+        assert_single_entry(assert_comment_decoy_eocd(one_view, bump, disks, 0)?, "note.txt", b"real payload")?
+    }
+    let two_pkg = Archive.new()
+    two_pkg.put("note.txt", b"real payload", .Deflated)?
+    two_pkg.put("extra.bin", b"second", .Stored)?
+    let two_base = Archive.to_bytes(two_pkg)
+    let two_view = two_base.view_of()
+    for (bump, disks) in TWO_ENTRY_DECOYS {
+        let parsed = assert_comment_decoy_eocd(two_view, bump, disks, 0)?
+        assert parsed.entries().len() == 2
+        assert_read_eq(parsed, "note.txt", opts, b"real payload")?
+        assert_read_eq(parsed, "extra.bin", opts, b"second")?
+    }
+
+    let one_real_p = one_view.len() - 22
+    let one_orig = read_classic_dir(one_view)
+    assert one_orig.offset + one_orig.size == one_real_p
+    assert std.bytes.load_u32_le(one_view, one_real_p) == SIG_EOCD
+    assert_single_entry(assert_comment_decoy_eocd(one_view, 1, 1, 4)?, "note.txt", b"real payload")?
+
+    let split_z = one_view.len()
+    let split_prefix = std.bytes.Bytes.with_capacity(76)
+    append_zip64_eocd(mut split_prefix, 44, 1, 1, 1, split_z + 1)
+    append_zip64_locator(mut split_prefix, split_z, 1)
+    let split_fake_p = split_z + 76
+    let split_nonspan_dir = Directory { offset: one_orig.offset, size: one_orig.size + 98, count: one_orig.count }
+    let split_comment = split_prefix.clone()
+    append_classic_eocd(mut split_comment, one_orig.count.to_u16(), split_nonspan_dir.size.to_u32(), one_orig.offset.to_u32())
+    let split_decoy = with_archive_comment(one_view, split_comment.view_of())
+    let sv = split_decoy.view_of()
+    let (split_z64, split_valid_struct) = eocd_zip64(sv, split_fake_p, 0, 0, one_orig.count, split_nonspan_dir)
+    assert split_z64 is .Split
+    assert !split_valid_struct
+    assert check_directory_bounds(sv, split_nonspan_dir, split_fake_p, true) is .Exact { .. }
+    assert !directory_spans_exact(sv, split_nonspan_dir)
+    assert eocd_candidate(sv, split_fake_p) is .Split
+    assert eocd_candidate(sv, one_real_p) is .Exact { .. }
+    assert_dir_eq(zip_directory(sv)?, one_orig)
+
+    append_classic_eocd(mut split_prefix, 0, 1, one_orig.offset.to_u32())
+    let split_bad_decoy = with_archive_comment(one_view, split_prefix.view_of())
+    let sbv = split_bad_decoy.view_of()
+    assert check_directory_bounds(sbv, Directory { offset: one_orig.offset, size: 1, count: 0 }, split_fake_p, true) is .Reject
+    assert eocd_candidate(sbv, split_fake_p) is .Split
+    assert eocd_candidate(sbv, one_real_p) is .Exact { .. }
+    assert_dir_eq(zip_directory(sbv)?, one_orig)
+
+    let real_p = two_view.len() - 22
+    let two_orig = read_classic_dir(two_view)
+    let h0 = assert_find_cd(two_view, "note.txt")
+    let h1 = assert_find_cd(two_view, "extra.bin")
+    assert h1 == h0 + 54
+    let fake_cd = two_view.len()
+    let fake_dir = Directory { offset: fake_cd, size: 129, count: 2 }
+    let fake_p = fake_cd + 129
+    let exact_decoy = build_two_header_comment_decoy(two_view, h0, 54, h1, 55, 20)
+    let ev = exact_decoy.view_of()
+    assert std.bytes.load_u32_le(ev, fake_p - 20) == SIG_ZIP64_LOCATOR
+    assert directory_spans_exact(ev, fake_dir)
+    assert eocd_candidate(ev, fake_p) is .LocatorFallback { .. }
+    assert eocd_candidate(ev, real_p) is .Exact { .. }
+    assert_dir_eq(zip_directory(ev)?, two_orig)
+    let exact_parsed = Archive.from_bytes(ev)?
+    assert exact_parsed.entries().len() == 2
+    assert exact_parsed.entries()[0].path == "note.txt"
+    assert exact_parsed.entries()[1].path == "extra.bin"
+    assert_read_eq(exact_parsed, "note.txt", opts, b"real payload")?
+    assert_read_eq(exact_parsed, "extra.bin", opts, b"second")?
+    for bad_clen in [21u16, 19] {
+        let decoy = build_two_header_comment_decoy(two_view, h0, 54, h1, 55, bad_clen)
+        let dv = decoy.view_of()
+        assert check_directory_bounds(dv, fake_dir, fake_p, true) is .Exact { .. }
+        assert !directory_spans_exact(dv, fake_dir)
+        assert eocd_candidate(dv, fake_p) is .Reject
+        let parsed = Archive.from_bytes(dv)?
+        assert parsed.entries().len() == 2
+        assert parsed.entries()[0].path == "note.txt"
+        assert parsed.entries()[1].path == "extra.bin"
+    }
+}
+
+test "coincidental-locator classic archives and embedded empty EOCD precedence" {
+    let opts = Options.default()
+    let name = make_locator_name()
+    let wire = base_locator_wire(name)?
+    let view = wire.view_of()
+    assert view.len() == 161
+    assert_locator_pair(view, 139, 51)
+    assert_single_entry(Archive.from_bytes(view)?, name, embedded_eocd_payload(51, 88))?
+
+    let z_payload = std.bytes.Bytes.new()
+    z_payload.push_byte(0)
+    let fake_z64 = forged_zip64_empty_eocd(51, 51)
+    z_payload.push_bytes(fake_z64.view_of())
+    z_payload.put_u16_le(fake_z64.len() - 1, 88)
+    let pkg_z = Archive.new()
+    pkg_z.put(name, z_payload.view_of(), .Stored)?
+    let wire_z = Archive.to_bytes(pkg_z)
+    assert wire_z.len() == 237
+    assert_locator_pair(wire_z.view_of(), wire_z.len() - 22, 127)
+    assert_single_entry(Archive.from_bytes(wire_z.view_of())?, name, z_payload.view_of())?
+
+    let pad_ext: [u8; 24] = [0; 24]
+    let pad_z64 = zip64_extensible_archive(Archive.to_bytes(Archive.new()).view_of(), pad_ext, 54)
+    let pad_len = pad_z64.len()
+    let pad_decoy = with_archive_comment(pad_z64.view_of(), nested_locator_archive(pad_len, name).view_of())
+    assert pad_decoy.len() == pad_len + 161
+    assert_locator_pair(pad_decoy.view_of(), pad_len + 139, pad_len + 51)
+    assert eocd_candidate(pad_decoy.view_of(), pad_len - 22) is .Fallback { .. }
+    assert_empty_parse(pad_decoy.view_of(), opts)?
+
+    let pref = make_prefixed_empty_decoy(1, 0x7f, name)
+    assert pref.len() == 184
+    assert_locator_pair(pref.view_of(), 162, 74)
+    assert eocd_candidate(pref.view_of(), 1) is .Fallback { .. }
+    assert_empty_parse(pref.view_of(), opts)?
+
+    let wire2 = two_entry_locator_wire(name)?
+    assert wire2.len() == 262
+    assert_locator_pair(wire2.view_of(), 240, 105)
+    assert eocd_candidate(wire2.view_of(), 32) is .Fallback { .. }
+    assert Archive.from_bytes(wire2.view_of())?.entries().len() == 2
+
+    let orig_crc = std.bytes.load_u32_le(view, 14)
+    let u32_muts: [(u64, u32, Option<(u64, u32)>); 3] = [
+        (18, 1, .Some((22, 1))),
+        (14, orig_crc ^ 1, .None),
+        (14, orig_crc ^ 1, .Some((89, orig_crc ^ 1))),
+    ]
+    for (a1, v1, second) in u32_muts {
+        let bad = wire.clone()
+        bad.put_u32_le(a1, v1)
+        if second is .Some((a2, v2)) { bad.put_u32_le(a2, v2) }
+        assert_empty_parse(bad.view_of(), opts)?
+    }
+    for (at, val) in LOCATOR_BYTE_MUTS {
+        let bad = wire.clone()
+        bad[at] = val
+        assert_empty_parse(bad.view_of(), opts)?
+    }
+}
+
+test "coincidental-locator archives handle descriptors, raw DEFLATE, and ZIP64 descriptor widths" {
+    let opts = Options.default()
+    let tight = Options { max_entry_bytes: 22 }
+    let name = make_locator_name()
+    let base_wire = base_locator_wire(name)?
+    let dd_payload = embedded_eocd_payload(51, 104)
+    let dd_crc = std.hash.crc32(dd_payload)
+    let good_dd = manual_zip(name, 0, FLAG_DESCRIPTOR, dd_crc, 23, 23, dd_payload, .Signed)
+    assert good_dd.len() == 177
+    assert_locator_pair(good_dd.view_of(), 155, 51)
+    assert_single_entry(Archive.from_bytes(good_dd.view_of())?, name, dd_payload)?
+
+    let bad_dd_size = good_dd.clone()
+    bad_dd_size.put_u32_le(18, 1)
+    assert_empty_parse(bad_dd_size.view_of(), opts)?
+    assert_empty_parse(manual_zip(name, 0, FLAG_DESCRIPTOR, dd_crc ^ 1, 23, 23, dd_payload, .Signed).view_of(), opts)?
+
+    let fake_dd_body = std.bytes.Bytes.new()
+    fake_dd_body.push_byte(0)
+    append_desc_signed32(mut fake_dd_body, std.hash.crc32(b"\x00"), 1, 1)
+    let eocd_67 = embedded_eocd_payload(67, 88)
+    fake_dd_body.push_bytes(eocd_67[1..23])
+    let no_dd = manual_zip(name, 0, FLAG_DESCRIPTOR, std.hash.crc32(fake_dd_body.view_of()), 39, 39, fake_dd_body.view_of(), .Inline)
+    zero_local_fields(mut no_dd)
+    assert_empty_parse(no_dd.view_of(), opts)?
+
+    let udd_payload = embedded_eocd_payload(51, 100)
+    let udd_crc = std.hash.crc32(udd_payload)
+    let udd = std.bytes.Bytes.new()
+    udd.push_bytes(good_dd.view_range(0, 50))
+    udd.push_bytes(udd_payload)
+    udd.push_u32_le(udd_crc)
+    udd.push_u32_le(23)
+    udd.push_u32_le(23)
+    let udd_cd_at = udd.len()
+    udd.push_bytes(good_dd.view_range(89, 177))
+    udd.put_u32_le(udd_cd_at + 16, udd_crc)
+    udd.put_u32_le(udd_cd_at + 66 + 16, udd_cd_at.to_u32())
+    assert udd.len() == 173
+    assert_locator_pair(udd.view_of(), 151, 51)
+    assert_single_entry(Archive.from_bytes(udd.view_of())?, name, udd_payload)?
+
+    let bad_def = good_dd.clone()
+    bad_def[8] = 8
+    bad_def[99] = 8
+    assert_empty_parse(bad_def.view_of(), opts)?
+    let def_plain = embedded_eocd_payload(56, 104)
+    let def_raw = deflate_stored_block(def_plain)
+    let good_def = manual_zip(name, 8, FLAG_DESCRIPTOR, std.hash.crc32(def_plain), 28, 23, def_raw.view_of(), .Signed)
+    assert good_def.len() == 182
+    assert_locator_pair(good_def.view_of(), 160, 56)
+    assert_single_entry(Archive.from_bytes(good_def.view_of())?, name, def_plain)?
+    assert_empty_parse(make_def_trail_locator(name).view_of(), opts)?
+
+    // Cross-boundary EOCD comment_len borrows descriptor's leading 0x50 byte (0x5051 = 20_561).
+    let cross_payload: [u8; 23] = [0; 23]
+    std.bytes.store_u32_le_slice(mut cross_payload, 2, SIG_EOCD)
+    std.bytes.store_u32_le_slice(mut cross_payload, 18, 52)
+    cross_payload[22] = 0x51
+    let cross_base = manual_zip(name, 0, FLAG_DESCRIPTOR, std.hash.crc32(cross_payload), 23, 23, cross_payload, .Signed)
+    assert cross_base.len() == 177
+    assert cross_base[73] == 'P'
+    let cross_pad = Vec.filled(20_458, 0u8)
+    let cross = with_archive_comment(cross_base.view_of(), cross_pad.view_of())
+    assert cross.len() == 20_635
+    assert_locator_pair(cross.view_of(), 155, 52)
+    assert_single_entry(Archive.from_bytes(cross.view_of())?, name, cross_payload)?
+
+    base_wire[6] = FLAG_DESCRIPTOR.to_u8()
+    base_wire[81] = FLAG_DESCRIPTOR.to_u8()
+    assert_empty_parse(base_wire.view_of(), opts)?
+    assert_empty_parse(base_wire.view_of(), tight)?
+    good_dd.put_u32_le(14, dd_crc)
+    good_dd.put_u32_le(18, 23)
+    good_dd.put_u32_le(22, 23)
+    assert Archive.from_bytes(good_dd.view_of())?.entries().len() == 1
+    good_dd[77] ^= 1
+    assert_empty_parse(good_dd.view_of(), opts)?
+    assert_empty_parse(good_dd.view_of(), tight)?
+
+    for (clen, width, kind, want_len, loc_at, flip_at) in Z64_LOCATOR_CASES {
+        let p = embedded_eocd_payload(51, clen)
+        let z = build_z64_locator_entry(name, p, width, kind)
+        assert z.len() == want_len
+        assert_locator_pair(z.view_of(), loc_at, 51)
+        assert_single_entry(Archive.from_bytes(z.view_of())?, name, p)?
+        if flip_at is .Some(at) {
+            let prev = z.byte(at)
+            z.set(at, prev ^ 1)
+            assert_empty_parse(z.view_of(), opts)?
+        }
+    }
+}
+
+test "coincidental-locator archives enforce tight policy budgets only after validating covering entries" {
+    let name = make_locator_name()
+    let wire = base_locator_wire(name)?
+    let wire2 = two_entry_locator_wire(name)?
+    for (o, want) in LOCATOR_BUDGET_CASES { assert_parse_with_err(wire.view_of(), o, want) }
+    assert_parse_with_err(wire2.view_of(), Options { max_inflated_bytes: 45 }, .AggregateTooLarge { used: 23, size: 23, limit: 45 })
+    assert_parse_with_err(wire2.view_of(), Options { max_inflate_bytes: 22 }, .InflatedTooLarge { limit: 22 })
+
+    let pref = make_prefixed_empty_decoy(1, 0x7f, name)
+    assert_empty_parse(pref.view_of(), Options { max_entry_bytes: 22 })?
+    assert_empty_parse(pref.view_of(), Options { max_entries: 0 })?
+    let gap = make_prefixed_empty_decoy(40, 0, name)
+    assert gap.len() == 223
+    assert_locator_pair(gap.view_of(), 201, 40)
+    assert_empty_parse(gap.view_of(), Options { max_entries: 0 })?
+
+    let orig_crc = std.bytes.load_u32_le(wire.view_of(), 14)
+    let bad_both_crc = wire.clone()
+    bad_both_crc.put_u32_le(14, orig_crc ^ 1)
+    bad_both_crc.put_u32_le(89, orig_crc ^ 1)
+    assert_empty_parse(bad_both_crc.view_of(), Options { max_entry_bytes: 22 })?
+    assert_empty_parse(bad_both_crc.view_of(), Options { max_entries: 0 })?
+    wire.put_u32_le(18, 1)
+    wire.put_u32_le(22, 1)
+    assert_empty_parse(wire.view_of(), Options { max_entries: 0 })?
+    let dd_payload = embedded_eocd_payload(51, 104)
+    let bad_def = manual_zip(name, 0, FLAG_DESCRIPTOR, std.hash.crc32(dd_payload), 23, 23, dd_payload, .Signed)
+    bad_def[8] = 8
+    bad_def[99] = 8
+    assert_empty_parse(bad_def.view_of(), Options { max_inflate_bytes: 22 })?
+    assert_empty_parse(bad_def.view_of(), Options { max_inflate_bytes: 0 })?
+    assert_empty_parse(make_def_trail_locator(name).view_of(), Options { max_entries: 0 })?
+
+    let def_plain = embedded_eocd_payload(56, 104)
+    let def_crc = std.hash.crc32(def_plain)
+    let def_raw = deflate_stored_block(def_plain)
+    let good_def = manual_zip(name, 8, FLAG_DESCRIPTOR, def_crc, 28, 23, def_raw.view_of(), .Signed)
+    for (o, want) in LOCATOR_BUDGET_CASES { assert_parse_with_err(good_def.view_of(), o, want) }
+    assert_parse_with_err(good_def.view_of(), Options { max_inflate_bytes: 0 }, .InflatedTooLarge { limit: 0 })
+
+    let over_def = manual_zip(name, 8, FLAG_DESCRIPTOR, def_crc, 28, 22, def_raw.view_of(), .Signed)
+    assert over_def.len() == 182
+    assert_locator_pair(over_def.view_of(), 160, 56)
+    for o in [Options.default(), Options { max_inflate_bytes: 22 }, Options { max_entry_bytes: 22 }] {
+        assert_empty_parse(over_def.view_of(), o)?
+    }
+    assert_parse_with_err(over_def.view_of(), Options { max_inflate_bytes: 21 }, .InflatedTooLarge { limit: 21 })
+
+    wire2[31] ^= 1
+    for o in [Options { max_inflate_bytes: 22 }, Options { max_inflated_bytes: 45 }, Options { max_entries: 1 }] {
+        assert_empty_parse(wire2.view_of(), o)?
+    }
+}
+
+// NameIndex, DecodeScratch, chunked streaming, SIMD EOCD filter, and DirWalkCache
+test "intrusive NameIndex covers length tiers, replacement, churn, and unindexed entries across rehash" {
+    let empty = Archive.new()
+    assert Archive.find(empty, "missing") is .None
+    assert !empty.remove("missing")
+    let pkg = Archive.new()
+    for li in 0..NAME_LEN_TIERS.len() {
+        let ln = NAME_LEN_TIERS[li]
+        let name = std.text.repeat("a", ln)
+        pkg.put(name, b"v1", .Stored)?
+        assert Archive.find(pkg, name) == .Some(li)
+        let miss = std.text.repeat("a", ln - 1)
+        miss.push("b")
+        assert Archive.find(pkg, miss) is .None
+        for pos in [0u64, ln / 2, ln - 1] {
+            assert_put_err(mut pkg, make_nul_name(ln, pos), b"x", .Stored, .InvalidName { len: ln })
+        }
+    }
+    let key33 = std.text.repeat("a", 33)
+    pkg.put(key33, b"v2", .Deflated)?
+    assert Archive.find(pkg, key33) == .Some(9)
+    assert_read_eq(pkg, key33, Options.default(), b"v2")?
+
+    let churn = Archive.new()
+    for i in 0..40 { churn.put("item_${i}", b"payload", .Stored)? }
+    assert churn.remove("item_39")
+    assert Archive.find(churn, "item_39") is .None
+    assert churn.remove("item_0")
+    assert Archive.find(churn, "item_1") == .Some(0)
+    assert churn.remove("item_20")
+    assert !churn.remove("item_20")
+    for i in 2..35 { if i != 20 { assert churn.remove("item_${i}") } }
+    for i in 40..80 { churn.put("item_${i}", b"fresh_${i}", .Stored)? }
+    assert churn.entries().len() == 45
+    let ch_es = churn.entries()
+    for i in 0..ch_es.len() { assert Archive.find(churn, ch_es[i].path) == .Some(i) }
+    let ch_back = Archive.from_bytes(Archive.to_bytes(churn).view_of())?
+    assert ch_back.entries().len() == 45
+    assert Archive.find(ch_back, "item_79") == .Some(44)
+
+    let wb = Archive.new()
+    wb.items.push(make_entry("ghost", .Stored, 0, 0, []))
+    assert Archive.find(wb, "ghost") is .None
+    for i in 0..20 { wb.put("k_${i}", b"x", .Stored)? }
+    assert Archive.find(wb, "ghost") is .None
+    assert Archive.find(wb, "k_0") == .Some(1)
+}
+
+test "Archive.remove short-suffix repair preserves index, order, wire bytes, and fallback budgets" {
+    for row in REMOVE_SUFFIX_THRESHOLDS {
+        let (hint, want_cap, live, old_len, suffix, want) = row
+        let ix = if hint == 0 { name_index_new() } else { name_index_with_capacity(hint) }
+        ix.live = live
+        assert ix.ctrl.len() == want_cap
+        assert name_index_use_short_suffix(ix, old_len, suffix) == want
+    }
+
+    let a = Archive.new()
+    let names: Vec<str> = []
+    let payloads: Vec<str> = []
+    for i in 0..140 { insert_with_ref(mut a, mut names, mut payloads, "k_${i}", "v_${i}")? }
+    assert a.index.ctrl.len() == 256
+    assert_archive_matches_names(a, names.view_of(), payloads.view_of())
+
+    assert !assert_ref_remove(mut a, mut names, mut payloads, "does_not_exist")
+    let last_k = names[names.len() - 1].clone()
+    assert assert_ref_remove(mut a, mut names, mut payloads, last_k)
+    assert !assert_ref_remove(mut a, mut names, mut payloads, last_k)
+    assert_archive_matches_names(a, names.view_of(), payloads.view_of())
+
+    let slots: [u64; 64] = [0; 64]
+    assert slots.len() == REMOVE_SUFFIX_CAP
+    for s in REMOVE_SUFFIX_SEQ {
+        let idx = names.len() - 1 - s
+        if s <= 8 {
+            assert name_index_use_short_suffix(a.index, names.len(), s)
+            assert name_index_collect_suffix_slots(a.index, a.items.view_of(), idx + 1, s, mut slots)
+        } else {
+            assert !name_index_use_short_suffix(a.index, names.len(), s)
+        }
+        let target = names[idx].clone()
+        assert assert_ref_remove(mut a, mut names, mut payloads, target)
+        assert_archive_matches_names(a, names.view_of(), payloads.view_of())
+    }
+    let first_k = names[0].clone()
+    assert assert_ref_remove(mut a, mut names, mut payloads, first_k)
+    let mid_k = names[names.len() / 2].clone()
+    assert assert_ref_remove(mut a, mut names, mut payloads, mid_k)
+    assert_archive_matches_names(a, names.view_of(), payloads.view_of())
+
+    let tail_k = names[names.len() - 1].clone()
+    insert_with_ref(mut a, mut names, mut payloads, tail_k, "replaced_tail")?
+    let pen_k = names[names.len() - 2].clone()
+    assert assert_ref_remove(mut a, mut names, mut payloads, pen_k)
+    assert_archive_matches_names(a, names.view_of(), payloads.view_of())
+    assert_wire_matches_fresh(a, names.view_of(), payloads.view_of())?
+
+    for _ in 0..40 {
+        let k = names[names.len() - 2].clone()
+        assert assert_ref_remove(mut a, mut names, mut payloads, k)
+    }
+    assert count_tombstones(a.index) >= 50
+    assert_archive_matches_names(a, names.view_of(), payloads.view_of())
+    assert_wire_matches_fresh(a, names.view_of(), payloads.view_of())?
+
+    for i in 0..90 { insert_with_ref(mut a, mut names, mut payloads, "k_${i}", "re_${i}")? }
+    for i in 0..120 { insert_with_ref(mut a, mut names, mut payloads, "new_${i}", "n_${i}")? }
+    assert_archive_matches_names(a, names.view_of(), payloads.view_of())
+    for _ in 0..12 {
+        let k = names[names.len() - 2].clone()
+        assert assert_ref_remove(mut a, mut names, mut payloads, k)
+    }
+    assert_archive_matches_names(a, names.view_of(), payloads.view_of())
+    assert_wire_matches_fresh(a, names.view_of(), payloads.view_of())?
+
+    // Exact REMOVE_SUFFIX_CAP (64) vs 65 boundary on a 2,048-slot table.
+    let big = make_empty_indexed_archive(1_200, "b_")?
+    assert big.index.ctrl.len() == 2_048
+    assert name_index_use_short_suffix(big.index, 1_200, REMOVE_SUFFIX_CAP)
+    assert name_index_collect_suffix_slots(big.index, big.items.view_of(), 1_136, REMOVE_SUFFIX_CAP, mut slots)
+    assert big.remove("b_1135")
+    assert !name_index_use_short_suffix(big.index, 1_199, REMOVE_SUFFIX_CAP + 1)
+    assert big.remove("b_1133")
+    assert name_index_use_short_suffix(big.index, 1_198, 1)
+    assert name_index_collect_suffix_slots(big.index, big.items.view_of(), 1_197, 1, mut slots)
+    assert big.remove("b_1198")
+    assert big.entries().len() == 1_197
+    assert Archive.find(big, "b_1134") == .Some(1_133)
+    assert Archive.find(big, "b_1136") == .Some(1_134)
+    assert Archive.find(big, "b_1199") == .Some(1_196)
+    assert Archive.find(big, "b_1135") is .None
+    assert Archive.find(big, "b_1133") is .None
+    assert Archive.find(big, "b_1198") is .None
+
+    // Same-group overflow (> 16 in group 0) and matching-h2 collisions across tombstones.
+    let (col, c_names, c_vals) = seed_group0_h2_collisions(96, 0x15, 4, 20, "c_")?
+    assert col.index.ctrl.len() == 128
+    let k0 = c_names[0].clone()
+    let k5 = c_names[5].clone()
+    assert assert_ref_remove(mut col, mut c_names, mut c_vals, k0)
+    assert assert_ref_remove(mut col, mut c_names, mut c_vals, k5)
+    assert count_tombstones(col.index) == 2
+    assert name_index_use_short_suffix(col.index, col.entries().len(), 1)
+    assert name_index_collect_suffix_slots(col.index, col.items.view_of(), col.entries().len() - 1, 1, mut slots)
+    for _ in 0..8 {
+        let kt = c_names[c_names.len() - 4].clone()
+        assert assert_ref_remove(mut col, mut c_names, mut c_vals, kt)
+        assert_archive_matches_names(col, c_names.view_of(), c_vals.view_of())
+    }
+    assert_wire_matches_fresh(col, c_names.view_of(), c_vals.view_of())?
+
+    // Whitebox bounds on empty, 16-slot, and out-of-range inputs.
+    let empty_ix = name_index_new()
+    let empty_items: [Entry; 0] = []
+    assert !name_index_collect_suffix_slots(empty_ix, empty_items, 0, 0, mut slots)
+    let small = Archive.new()
+    small.put("solo", b"x", .Stored)?
+    assert small.index.ctrl.len() == 16
+    assert name_index_collect_suffix_slots(small.index, small.items.view_of(), 0, 1, mut slots)
+    assert name_index_collect_suffix_slots(small.index, small.items.view_of(), 1, 0, mut slots)
+    assert !name_index_collect_suffix_slots(small.index, small.items.view_of(), 1, 1, mut slots)
+    assert !name_index_collect_suffix_slots(small.index, small.items.view_of(), 2, 0, mut slots)
+    assert !name_index_collect_suffix_slots(small.index, small.items.view_of(), 0, 2, mut slots)
+    assert !name_index_collect_suffix_slots(big.index, big.items.view_of(), 0, REMOVE_SUFFIX_CAP + 1, mut slots)
+    let dead_ix = name_index_with_capacity(8)
+    let rem_zero: u64 = 4
+    assert name_index_find_slot_bounded(dead_ix, 0, 0, mut rem_zero) is .None
+    assert rem_zero == 4
+    let rem_exhaust: u64 = 0
+    assert name_index_find_slot_bounded(small.index, hash_name("solo"), 0, mut rem_exhaust) is .None
+    name_index_remove(mut small.index, small.items.view_of(), 0, 1)
+    assert small.index.live == 1
+
+    // Whitebox anomalies: unindexed ghost entry, duplicate name slots, and exact name-byte budget.
+    let wb_ghost = Archive.new()
+    wb_ghost.index = name_index_with_capacity(48)
+    wb_ghost.put("a", b"1", .Stored)?
+    wb_ghost.put("b", b"2", .Stored)?
+    wb_ghost.items.push(make_entry("ghost", .Stored, 0, 0, []))
+    assert !name_index_use_short_suffix(wb_ghost.index, wb_ghost.items.len(), 1)
+    assert !name_index_collect_suffix_slots(wb_ghost.index, wb_ghost.items.view_of(), 1, 2, mut slots)
+    assert wb_ghost.remove("a")
+    assert Archive.find(wb_ghost, "b") == .Some(0)
+    assert Archive.find(wb_ghost, "ghost") is .None
+    assert wb_ghost.entries().len() == 2
+
+    let wb_dup = Archive.new()
+    wb_dup.index = name_index_with_capacity(48)
+    wb_dup.put("a", b"1", .Stored)?
+    wb_dup.put("dup", b"first", .Stored)?
+    let found_dup = name_index_find_slot(wb_dup.index, wb_dup.items.view_of(), "dup", hash_name("dup"))
+    assert found_dup is .Some(_)
+    let .Some((s_dup1, _)) = found_dup else { return }
+    let s_dup2 = insert_dup_index_slot(mut wb_dup.index, "dup", 2)
+    wb_dup.items.push(make_entry("dup", .Stored, std.hash.crc32(b"second"), 6, std.slice.to_vec(b"second")))
+    assert name_index_use_short_suffix(wb_dup.index, 3, 2)
+    assert name_index_collect_suffix_slots(wb_dup.index, wb_dup.items.view_of(), 1, 2, mut slots)
+    assert slots[0] == s_dup1
+    assert slots[1] == s_dup2
+    assert wb_dup.remove("a")
+    assert wb_dup.index.idx.get(s_dup1) == 0
+    assert wb_dup.index.idx.get(s_dup2) == 1
+
+    let wb_dup_rm = Archive.new()
+    wb_dup_rm.index = name_index_with_capacity(48)
+    wb_dup_rm.put("dup", b"first", .Stored)?
+    wb_dup_rm.put("mid", b"m", .Stored)?
+    let s_dup_tail = insert_dup_index_slot(mut wb_dup_rm.index, "dup", 2)
+    wb_dup_rm.items.push(make_entry("dup", .Stored, std.hash.crc32(b"second"), 6, std.slice.to_vec(b"second")))
+    assert wb_dup_rm.remove("dup")
+    assert wb_dup_rm.index.idx.get(s_dup_tail) == 1
+    assert Archive.find(wb_dup_rm, "mid") == .Some(0)
+    assert Archive.find(wb_dup_rm, "dup") == .Some(1)
+
+    let wb_exact = Archive.new()
+    wb_exact.index = name_index_with_capacity(24)
+    assert wb_exact.index.ctrl.len() == 32
+    wb_exact.put("head", b"1", .Stored)?
+    wb_exact.put(std.text.repeat("z", 128), b"2", .Stored)?
+    assert name_index_collect_suffix_slots(wb_exact.index, wb_exact.items.view_of(), 1, 1, mut slots)
+
+    let wb_long = Archive.new()
+    wb_long.index = name_index_with_capacity(24)
+    let long_name = std.text.repeat("z", 129)
+    wb_long.put("head", b"1", .Stored)?
+    wb_long.put(long_name, b"2", .Stored)?
+    assert !name_index_collect_suffix_slots(wb_long.index, wb_long.items.view_of(), 1, 1, mut slots)
+    assert wb_long.remove("head")
+    assert Archive.find(wb_long, long_name) == .Some(0)
+
+    // Probe-step budget fallback: cap=128 gives 16 steps; 4 late colliding entries exceed it.
+    let (wb_probe, p_names, _) = seed_group0_h2_collisions(96, 0x22, 12, 0, "p_")?
+    assert wb_probe.index.ctrl.len() == 128
+    assert name_index_use_short_suffix(wb_probe.index, 12, 4)
+    assert !name_index_collect_suffix_slots(wb_probe.index, wb_probe.items.view_of(), 8, 4, mut slots)
+    assert wb_probe.remove(p_names[7])
+    assert Archive.find(wb_probe, p_names[7]) is .None
+    for k in 0..4 { assert Archive.find(wb_probe, p_names[8 + k]) == .Some(7 + k) }
+}
+
+test "scratch-reusing put, chunked stored put, DecodeScratch, and SIMD EOCD scan match contracts" {
+    let opts = Options.default()
+    let comp = Archive.new()
+    let t_small_s = std.text.repeat("abcd1234", 32)
+    let t_mid_s = std.text.repeat("{\"key\":\"value\",\"n\":42}\n", 1500)
+    let t_big_s = std.text.repeat("zip-scratch-parity-line-0123456789\n", 2500)
+    let t_small: [u8] = t_small_s
+    let t_mid: [u8] = t_mid_s
+    let t_big: [u8] = t_big_s
+    comp.put("empty.bin", b"", .Deflated)?
+    comp.put("small.txt", t_small, .Deflated)?
+    comp.put("mid.json", t_mid, .Deflated)?
+    comp.put("big.log", t_big, .Deflated)?
+    assert comp.entries().len() == 4
+    assert comp.entries()[0].raw_compressed.view_of().eq(std.compress.deflate.deflate(b"").view_of())
+    assert comp.entries()[1].raw_compressed.view_of().eq(std.compress.deflate.deflate(t_small).view_of())
+    assert comp.entries()[2].raw_compressed.view_of().eq(std.compress.deflate.deflate(t_mid).view_of())
+    assert comp.entries()[3].raw_compressed.view_of().eq(std.compress.deflate.deflate(t_big).view_of())
+    let huge_st: Vec<u8> = Vec.with_capacity(300_000)
+    for i in 0..300_000 { huge_st.push(((i * 31 + 7) & 0xff).to_u8()) }
+    comp.put("stored_300k.bin", huge_st.view_of(), .Stored)?
+    assert comp.entries().len() == 5
+    assert comp.entries()[4].crc32 == std.hash.crc32(huge_st.view_of())
+    let comp_back = Archive.from_bytes(Archive.to_bytes(comp).view_of())?
+    assert_read_eq(comp_back, "stored_300k.bin", opts, huge_st.view_of())?
+
+    let scratch = DecodeScratch.new()
+    let out: Vec<u8> = []
+    out.push_bytes(b"PREFIX:")
+    assert Archive.bytes_into(comp_back, "empty.bin", opts, mut scratch, mut out)? == 0
+    assert out.len() == 7
+    let w1 = Archive.bytes_at_into(comp_back, 1, opts, mut scratch, mut out)?
+    assert w1 == t_small.len()
+    assert out.view_range(7, 7 + w1).eq(t_small)
+    out.clear()
+    let w2 = Archive.bytes_into(comp_back, "mid.json", opts, mut scratch, mut out)?
+    assert w2 == t_mid.len()
+    assert out.view_of().eq(t_mid)
+    out.clear()
+    let w3 = Archive.bytes_into(comp_back, "stored_300k.bin", opts, mut scratch, mut out)?
+    assert w3 == 300_000
+    assert out.view_of().eq(huge_st.view_of())
+    out.clear()
+    let w4 = Archive.bytes_at_into(comp_back, 1, opts, mut scratch, mut out)?
+    assert w4 == t_small.len()
+    assert out.view_of().eq(t_small)
+
+    out.clear()
+    out.push_bytes(b"KEEP")
+    assert_into_keep_err(comp_back, "nope", opts, .Missing, mut scratch, mut out)
+    assert_into_keep_err(comp_back, "mid.json", Options { max_inflate_bytes: 16 }, .InflatedTooLarge { limit: 16 }, mut scratch, mut out)
+    assert_into_keep_err(comp_back, "mid.json", Options { max_entry_bytes: 16 }, .EntryTooLarge { size: t_mid.len(), limit: 16 }, mut scratch, mut out)
+    let small_raw = comp.entries()[1].raw_compressed.view_of()
+    let small_crc = comp.entries()[1].crc32
+    let trail_raw = comp.entries()[1].raw_compressed.clone()
+    trail_raw.push(0)
+    assert_into_keep_err(Archive.from_bytes(manual_zip("bad.bin", 8, 0, small_crc ^ 1, small_raw.len().to_u32(), t_small.len().to_u32(), small_raw, .Inline).view_of())?, "bad.bin", opts, .CrcMismatch, mut scratch, mut out)
+    assert_into_keep_err(Archive.from_bytes(manual_zip("bad_st.bin", 0, 0, 1, 0, 0, b"", .Inline).view_of())?, "bad_st.bin", opts, .CrcMismatch, mut scratch, mut out)
+    assert_into_keep_err(Archive.from_bytes(manual_zip("trail.bin", 8, 0, small_crc, trail_raw.len().to_u32(), t_small.len().to_u32(), trail_raw.view_of(), .Inline).view_of())?, "trail.bin", opts, .Malformed, mut scratch, mut out)
+    assert_into_keep_err(Archive.from_bytes(manual_zip("sz.bin", 8, 0, small_crc, small_raw.len().to_u32(), (t_small.len() + 1).to_u32(), small_raw, .Inline).view_of())?, "sz.bin", opts, .SizeMismatch, mut scratch, mut out)
+
+    let base_z = Archive.to_bytes(Archive.new())
+    let with_cmt = std.bytes.Bytes.with_capacity(base_z.len() + 60_000)
+    with_cmt.push_bytes(base_z.view_of()[0..20])
+    with_cmt.push_u16_le(60_000)
+    for _ in 0..10_000 { with_cmt.push_bytes(SIMD_DECOY_CYCLE) }
+    assert_empty_parse(with_cmt.view_of(), opts)?
+}
+
+test "bytes_into streams large warm stored entries in chunks without allocating on mismatch" {
+    let opts = Options.default()
+    let pfx: [u8] = b"PREFIX:"
+    let scratch = DecodeScratch.new()
+    for si in 0..WARM_STORED_SIZES.len() {
+        let n = WARM_STORED_SIZES[si]
+        let payload: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n { payload.push(((i * 29 + si * 17 + 3) & 0xff).to_u8()) }
+        let pkg = Archive.new()
+        pkg.put("blob.bin", payload.view_of(), .Stored)?
+        let wire = Archive.to_bytes(pkg)
+        let arch = Archive.from_bytes(wire.view_of())?
+        let warm: Vec<u8> = Vec.with_capacity(pfx.len() + n)
+        let warm_cap = warm.cap()
+        warm.push_bytes(pfx)
+        assert Archive.bytes_into(arch, "blob.bin", opts, mut scratch, mut warm)? == n
+        assert warm.len() == pfx.len() + n
+        assert warm.cap() == warm_cap
+        assert warm.view_range(0, pfx.len()).eq(pfx)
+        assert std.hash.crc32(warm.view_range(pfx.len(), pfx.len() + n)) == std.hash.crc32(payload.view_of())
+        assert warm.view_range(pfx.len(), pfx.len() + n).eq(payload.view_of())
+        for flip in [0u64, n - 1] {
+            let bad_wire = wire.clone()
+            bad_wire[38 + flip] ^= 0x80
+            warm.clear()
+            warm.push_bytes(pfx)
+            assert_at_into_err(Archive.from_bytes(bad_wire.view_of())?, 0, opts, .CrcMismatch, mut scratch, mut warm)
+            assert warm.cap() == warm_cap
+            assert warm.view_of().eq(pfx)
+        }
+    }
+    let n: u64 = 300_000
+    let payload = Vec.filled(n, 0x42u8)
+    let bad_arch = Archive.from_bytes(manual_zip("bad.bin", 0, 0, std.hash.crc32(payload.view_of()) ^ 1, n.to_u32(), n.to_u32(), payload.view_of(), .Inline).view_of())?
+    let cold: Vec<u8> = []
+    assert_into_err(bad_arch, "bad.bin", opts, .CrcMismatch, mut scratch, mut cold)
+    assert cold.len() == 0
+    assert cold.cap() == 0
+    let short: Vec<u8> = Vec.with_capacity(4 + n - 1)
+    let short_cap = short.cap()
+    short.push_bytes(b"KEEP")
+    assert_at_into_err(bad_arch, 0, opts, .CrcMismatch, mut scratch, mut short)
+    assert short.cap() == short_cap
+    assert short.view_of().eq(b"KEEP")
+}
+
+test "dir_walk_cache shares long-chain binary lifting and bounds nodes at DIR_WALK_MAX_NODES" {
+    let n: u64 = 2000
+    let buf = Vec.filled(n * 46 + 64, 0u8)
+    for i in 0..n { buf.put_u32_le(i * 46, SIG_CENTRAL) }
+    let data = buf.view_of()
+    let cache = dir_walk_cache_empty()
+    assert directory_spans_exact_cached(data, Directory { offset: 0, size: n * 46, count: n }, mut cache)
+    let nodes_after_full = cache.offs.len()
+    assert nodes_after_full == n + 2
+    assert directory_spans_exact_cached(data, Directory { offset: 37 * 46, size: 1500 * 46, count: 1500 }, mut cache)
+    assert !directory_spans_exact_cached(data, Directory { offset: 37 * 46, size: 1500 * 46, count: 1499 }, mut cache)
+    assert !directory_spans_exact_cached(data, Directory { offset: 37 * 46, size: 1500 * 46 + 1, count: 1500 }, mut cache)
+    assert cache.offs.len() == nodes_after_full
+    let dead_dir = Directory { offset: n * 46, size: 46, count: 1 }
+    assert !directory_spans_exact_cached(data, dead_dir, mut cache)
+    assert !directory_spans_exact_cached(data, dead_dir, mut cache)
+    assert cache.offs.len() == nodes_after_full
+
+    let capped = dir_walk_cache_empty()
+    for i in 0..(DIR_WALK_MAX_NODES - 3) { assert dir_walk_intern(mut capped, 1_000_000_000 + i) != 0 }
+    assert directory_spans_exact_cached(data, Directory { offset: 0, size: 3 * 46, count: 3 }, mut capped)
+    assert capped.offs.len() == DIR_WALK_MAX_NODES + 1
+    assert directory_spans_exact_cached(data, Directory { offset: 0, size: 10 * 46, count: 10 }, mut capped)
+    assert !directory_spans_exact_cached(data, Directory { offset: 0, size: 10 * 46, count: 9 }, mut capped)
+    assert !directory_spans_exact_cached(data, Directory { offset: 0, size: 10 * 46 - 1, count: 10 }, mut capped)
+    assert directory_spans_exact_cached(data, Directory { offset: 500 * 46, size: 1200 * 46, count: 1200 }, mut capped)
+    assert !directory_spans_exact_cached(data, Directory { offset: 500 * 46, size: 1200 * 46, count: 1201 }, mut capped)
+    assert capped.offs.len() == DIR_WALK_MAX_NODES + 1
+}
+
+// External unzip oracle and fixture tests
+test "Office-like Info-ZIP fixture roundtrips and both copies pass unzip -t when unzip is on PATH" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let fixture = std.sys.Fs.read("pkg/zip/testdata/office-like.zip")?
+        let pkg = Archive.from_bytes(fixture.view_of())?
+        assert pkg.entries().len() == OFFICE_PATHS.len()
+        for path in OFFICE_PATHS { assert Archive.find(pkg, path).is_some() }
+        assert pkg.entries()[assert_find_entry(pkg, "word/vbaProject.bin")].method is .Stored
+        let doc_at = assert_find_entry(pkg, "word/document.xml")
+        assert pkg.entries()[doc_at].method is .Deflated
+        assert pkg.entries()[doc_at].raw_compressed.len() < pkg.entries()[doc_at].uncompressed_size
+        let want_vba = "VBA-STORED-PART ${std.text.repeat("0123456789abcdef", 8)}"
+        let want_vba_bytes: [u8] = want_vba
+        assert_read_eq(pkg, "word/vbaProject.bin", Options.default(), want_vba_bytes)?
+        let want_doc = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>"
+        for i in 1..9 {
+            want_doc.push("<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Office-like ZIP fixture paragraph ${i} from Info-ZIP</w:t></w:r></w:p>")
+        }
+        want_doc.push("</w:body></w:document>")
+        let want_doc_bytes: [u8] = want_doc
+        assert_read_eq(pkg, "word/document.xml", Options.default(), want_doc_bytes)?
+        let rewritten = Archive.to_bytes(pkg)
+        let saved = Archive.from_bytes(rewritten.view_of())?
+        assert Archive.to_bytes(saved).view_of().eq(rewritten.view_of())
+        assert saved.entries().len() == pkg.entries().len()
+        for i in 0..pkg.entries().len() {
+            assert pkg.entries()[i].version_made_by == 0x031e
+            assert pkg.entries()[i].external_attrs == 0x81a4_0000
+            assert saved.entries()[i].raw_compressed.view_of().eq(pkg.entries()[i].raw_compressed.view_of())
+            assert saved.entries()[i].path == pkg.entries()[i].path
+            assert saved.entries()[i].method == pkg.entries()[i].method
+            assert saved.entries()[i].crc32 == pkg.entries()[i].crc32
+            assert saved.entries()[i].version_made_by == 0x031e
+            assert saved.entries()[i].external_attrs == 0x81a4_0000
+        }
+        let td = std.r#test.TempDir.with_prefix("zip-unzip")?
+        defer { td.close_quiet() }
+        let original_copy = td.join("original.zip")?
+        let rewritten_copy = td.join("rewritten.zip")?
+        std.sys.Fs.write(original_copy, fixture)?
+        std.sys.Fs.write(rewritten_copy, rewritten)?
+        assert_unzip_oracle(original_copy, "-t")?
+        assert_unzip_oracle(rewritten_copy, "-t")?
+    }
+}
+
+test "precompressed put_entry archive passes unzip -t when unzip is on PATH" {
+    let (pkg, _, _, _) = build_precompressed_sample()?
+    assert pkg.entries().len() == 3
+    let wire = Archive.to_bytes(pkg)
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("zip-put-entry")?
+        defer { td.close_quiet() }
+        let path = td.join("precompressed.zip")?
+        std.sys.Fs.write(path, wire)?
+        assert_unzip_oracle(path, "-t")?
+    }
+}
+
+test "writer emits ZIP64 end records at 65,535 entries and passes unzip -tqq when unzip is on PATH" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let max_classic = std.u16.MAX.to_u64()
+        let pkg = make_empty_indexed_archive(max_classic, "e")?
+        let wire = Archive.to_bytes(pkg)
+        let back = Archive.from_bytes_with(wire.view_of(), Options { max_entries: max_classic })?
+        assert back.entries().len() == max_classic
+        assert back.entries()[0].path == "e0"
+        assert back.entries()[max_classic - 1].path == "e65534"
+        assert Archive.to_bytes(back).view_of().eq(wire.view_of())
+        let td = std.r#test.TempDir.with_prefix("zip-zip64")?
+        defer { td.close_quiet() }
+        let path = td.join("many.zip")?
+        std.sys.Fs.write(path, wire)?
+        assert_unzip_oracle(path, "-tqq")?
+    }
+}
+
+// Seeded differential and invariant helpers
+priv fn ref_ratio_impossible(plain: u64, compressed: u64) -> bool {
+    let q = plain / RATIO_MAX
+    let r = plain % RATIO_MAX
+    compressed < q || (compressed == q && r > 0)
+}
+
+priv fn ref_has_zero_u64(w: u64) -> bool {
+    for k in 0..8 { if ((w >> (8 * k)) & 0xff) == 0 { return true } }
+    false
+}
+
+/// Cursor-based TLV spec check used only for arbitrary raw bytes; structured TLV cases track
+/// `want_z64` directly as the generator emits each complete record.
+priv fn cursor_extra_has_zip64(extra: [u8]) -> bool {
+    let r = std.bytes.Reader.new(extra)
+    while r.u16_le() is .Some(tag) {
+        let .Some(len) = r.u16_le() else { return false }
+        if r.skip(len.to_u64()) is .None { return false }
+        if tag == 1 { return true }
+    }
+    false
+}
+
+/// Cursor-based central-directory step check used only for damaged bytes and arbitrary offsets;
+/// uncorrupted records are checked directly against generator-recorded `starts`.
+priv fn cursor_cd_next(data: [u8], cur: u64) -> Option<u64> {
+    let r = std.bytes.Reader.new(data)
+    if r.seek(cur) is .None { return .None }
+    let .Some(sig) = r.take(4) else { return .None }
+    if !sig.eq(b"PK\x01\x02") { return .None }
+    if r.skip(24) is .None { return .None }
+    let .Some(nlen) = r.u16_le() else { return .None }
+    let .Some(elen) = r.u16_le() else { return .None }
+    let .Some(clen) = r.u16_le() else { return .None }
+    if r.skip(12) is .None { return .None }
+    if r.skip(nlen.to_u64()) is .None { return .None }
+    if r.skip(elen.to_u64()) is .None { return .None }
+    if r.skip(clen.to_u64()) is .None { return .None }
+    .Some(r.pos())
+}
+
+priv fn cursor_cd_spans(data: [u8], dir: Directory) -> bool {
+    if dir.offset > data.len() || dir.size > data.len() - dir.offset { return false }
+    let end = dir.offset + dir.size
+    let cur = dir.offset
+    for _ in 0..dir.count {
+        let .Some(next) = cursor_cd_next(data, cur) else { return false }
+        if next > end { return false }
+        cur = next
+    }
+    cur == end
+}
+
+priv fn ref_find_str(keys: [str], target: str) -> Option<u64> {
+    for i in 0..keys.len() { if keys[i] == target { return .Some(i) } }
+    .None
+}
+
+priv fn seed_bytes(len: u64, mut t: std.Tape) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len { out.push(t.pick(256).to_u8()) }
+    out
+}
+
+priv fn seed_nonzero_bytes(len: u64, mut t: std.Tape) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len { out.push((1 + t.pick(255)).to_u8()) }
+    out
+}
+
+priv fn seed_ascii_key(len: u64, mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..len { out.push_ascii(SEED_ALPHABET[t.pick(SEED_ALPHABET.len())]) }
+    out
+}
+
+priv fn seed_small_archive(mut t: std.Tape) -> (Vec<u8>, Vec<str>, Vec<Vec<u8>>) fails { Error } {
+    let pkg = Archive.new()
+    let keys: Vec<str> = []
+    let vals: Vec<Vec<u8>> = []
+    let count = t.pick(5)
+    for i in 0..count {
+        let key = "f_${i}_${t.pick(1000)}"
+        let plen = t.pick(129)
+        let body = seed_bytes(plen, mut t)
+        let method = if t.bool() { Method.Deflated } else { Method.Stored }
+        pkg.put(key, body.view_of(), method)?
+        keys.push(key)
+        vals.push(body)
+    }
+    (Archive.to_bytes(pkg), keys, vals)
+}
+
+priv fn idx_lookup(ix: NameIndex, items: [Entry], key: str) -> Option<u64> {
+    match name_index_find_slot(ix, items, key, hash_name(key)) {
+        .Some((_, e)) => .Some(e)
+        .None => .None
+    }
+}
+
+// Seeded differential and invariant tests
+test "seeded scalar ratio, narrow, and SWAR byte helpers match references and hash_name is deterministic" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let mul_cap = std.u64.MAX / RATIO_MAX
+    let edges: [u64; 7] = [0, 1, RATIO_MAX, RATIO_MAX + 1, mul_cap, mul_cap + 1, std.u64.MAX]
+    for p in edges {
+        for c in edges {
+            let want = ref_ratio_impossible(p, c)
+            assert ratio_impossible(p, c) == want
+            if c <= mul_cap { assert want == (p > c * RATIO_MAX) }
+        }
+    }
+    for _ in 0..160 {
+        let mode = t.pick(4)
+        let (p, c) = if mode == 0 {
+            (t.uint_span(0, 65_536), t.uint_span(0, 64))
+        } else if mode == 1 {
+            let comp = t.uint_span(0, mul_cap)
+            let base = comp * RATIO_MAX
+            let delta = t.pick(3)
+            let plain = if delta == 0 && base > 0 { base - 1 } else if delta == 2 && base < std.u64.MAX { base + 1 } else { base }
+            (plain, comp)
+        } else if mode == 2 {
+            (t.uint_span(0, std.u64.MAX), t.uint_span(0, std.u64.MAX))
+        } else {
+            (t.uint_span(0, std.u64.MAX), t.uint_span(0, 1))
+        }
+        let want = ref_ratio_impossible(p, c)
+        assert ratio_impossible(p, c) == want
+        if c <= mul_cap { assert want == (p > c * RATIO_MAX) }
+    }
+    let u32_max = std.u32.MAX.to_u64()
+    for _ in 0..120 {
+        let n = if t.bool() { t.uint_span(u32_max - 8, u32_max + 8) } else { t.uint_span(0, std.u64.MAX) }
+        assert zip_narrow(n).to_u64() == std.num.min(n, u32_max)
+    }
+    for _ in 0..160 {
+        let w = if t.bool() {
+            let acc: u64 = 0
+            for k in 0..8 { acc |= (1 + t.pick(255)) << (8 * k) }
+            if t.bool() {
+                let lane = t.pick(8)
+                let byte_mask: u64 = 0xff
+                acc &= (byte_mask << (8 * lane)) ^ std.u64.MAX
+            }
+            acc
+        } else { t.uint_span(0, std.u64.MAX) }
+        assert (has_zero_u64(w) != 0) == ref_has_zero_u64(w)
+    }
+    assert hash_name(b"") == 0
+    for ln in 0..57 {
+        let clean = seed_nonzero_bytes(ln, mut t)
+        assert !has_nul_fast(clean.view_of())
+        let copy = clean.clone()
+        assert eq_bytes_fast(clean.view_of(), copy.view_of())
+        assert hash_name(clean.view_of()) == hash_name(copy.view_of())
+        if ln > 48 { assert hash_name(clean.view_of()) == std.hash.wyhash(clean.view_of(), IDX_WYP0) }
+        if ln > 0 {
+            copy[t.pick(ln)] = 0
+            assert has_nul_fast(copy.view_of())
+            assert !eq_bytes_fast(clean.view_of(), copy.view_of())
+            assert !eq_bytes_fast(clean.view_of(), clean.view_of()[0..ln - 1])
+        }
+    }
+}
+
+test "seeded Archive operations match parallel reference map across roundtrips" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let opts = Options.default()
+    let scratch = DecodeScratch.new()
+    let out: Vec<u8> = []
+    for _ in 0..5 {
+        let arch = Archive.new()
+        let ref_keys: Vec<str> = []
+        let ref_vals: Vec<Vec<u8>> = []
+        for _ in 0..22 {
+            let op = t.pick(7)
+            let key = if t.pick(5) == 0 {
+                let klen = 1 + t.pick(36)
+                seed_ascii_key(klen, mut t)
+            } else { SEED_KEY_POOL[t.pick(SEED_KEY_POOL.len())] }
+            if op <= 3 {
+                let plen = t.pick(193)
+                let body = seed_bytes(plen, mut t)
+                let use_def = t.bool()
+                let method = if use_def { Method.Deflated } else { Method.Stored }
+                if op <= 2 {
+                    arch.put(key, body.view_of(), method)?
+                } else {
+                    let raw = if use_def { std.compress.deflate.deflate(body.view_of()) } else { body.clone() }
+                    arch.put_entry(make_entry(key, method, std.hash.crc32(body.view_of()), body.len(), raw))?
+                }
+                match ref_find_str(ref_keys.view_of(), key) {
+                    .Some(idx) => {
+                        ref_vals[idx] = body
+                        assert Archive.find(arch, key) == .Some(idx)
+                    }
+                    .None => {
+                        assert Archive.find(arch, key) == .Some(ref_keys.len())
+                        ref_keys.push(key)
+                        ref_vals.push(body)
+                    }
+                }
+            } else if op == 4 {
+                if t.bool() {
+                    assert_put_err(mut arch, "", b"x", .Stored, .InvalidName { len: 0 })
+                } else {
+                    let bad_len = 1 + t.pick(16)
+                    assert_put_err(mut arch, make_nul_name(bad_len, t.pick(bad_len)), b"x", .Stored, .InvalidName { len: bad_len })
+                }
+            } else if op == 5 {
+                let removed = arch.remove(key)
+                match ref_find_str(ref_keys.view_of(), key) {
+                    .Some(idx) => {
+                        assert removed
+                        let _ = ref_keys.remove(idx)?
+                        let _ = ref_vals.remove(idx)?
+                    }
+                    .None => assert !removed
+                }
+            } else {
+                assert Archive.find(arch, key) == ref_find_str(ref_keys.view_of(), key)
+            }
+            assert arch.entries().len() == ref_keys.len()
+        }
+        let w1 = Archive.to_bytes(arch)
+        assert w1.view_of().eq(Archive.to_bytes(arch).view_of())
+        let back = Archive.from_bytes(w1.view_of())?
+        assert back.entries().len() == ref_keys.len()
+        for i in 0..ref_keys.len() {
+            let k = ref_keys[i]
+            let v = ref_vals[i].view_of()
+            assert back.entries()[i].path == k
+            assert Archive.find(back, k) == .Some(i)
+            assert_read_eq(back, k, opts, v)?
+            assert Archive.bytes_at(back, i, opts)?.view_of().eq(v)
+            assert_into_sentinel_eq(back, k, opts, v, mut scratch, mut out)?
+            assert_at_into_sentinel_eq(back, i, opts, v, mut scratch, mut out)?
+        }
+        assert_read_at_err(back, ref_keys.len(), opts, .Missing)
+        assert_at_into_err(back, ref_keys.len(), opts, .Missing, mut scratch, mut out)
+        let moved = back.into_entries()
+        assert moved.len() == ref_keys.len()
+        for i in 0..ref_keys.len() { assert moved[i].path == ref_keys[i] }
+    }
+}
+
+test "seeded archive comments with decoy signatures preserve directory and entries, and extra_has_zip64 matches emitted TLV records" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let opts = Options.default()
+    for _ in 0..20 {
+        let (base, keys, vals) = seed_small_archive(mut t)?
+        let base_view = base.view_of()
+        let orig = read_classic_dir(base_view)
+        let comment = std.bytes.Bytes.new()
+        let parts = t.pick(24)
+        for _ in 0..parts {
+            let kind = t.pick(5)
+            if kind == 0 {
+                comment.push_u32_le(SIG_EOCD)
+            } else if kind == 1 {
+                comment.push_u32_le(SIG_ZIP64_LOCATOR)
+            } else if kind == 2 {
+                comment.push_byte('P')
+            } else if kind == 3 {
+                comment.push_bytes(forged_empty_eocd(0, b"").view_of())
+            } else {
+                let rlen = t.pick(12)
+                comment.push_bytes(seed_bytes(rlen, mut t).view_of())
+            }
+        }
+        let commented = with_archive_comment(base_view, comment.view_of())
+        let c_view = commented.view_of()
+        assert_dir_eq(zip_directory(c_view)?, orig)
+        let back = Archive.from_bytes(c_view)?
+        assert back.entries().len() == keys.len()
+        for i in 0..keys.len() {
+            assert back.entries()[i].path == keys[i]
+            assert_read_eq(back, keys[i], opts, vals[i].view_of())?
+        }
+    }
+    let z64_hits: u64 = 0
+    let z64_misses: u64 = 0
+    for trial in 0..60 {
+        let extra = std.bytes.Bytes.new()
+        let want_z64 = false
+        let truncated = false
+        if trial == 0 {
+            extra.push_u16_le(0x5455)
+            extra.push_u16_le(4)
+            extra.push_u16_le(1)
+            extra.push_u16_le(0)
+            extra.push_u16_le(1)
+            extra.push_u16_le(0)
+            want_z64 = true
+        } else if trial == 1 {
+            extra.push_u16_le(1)
+            extra.push_u16_le(8)
+            extra.push_u16_le(1)
+            extra.push_u16_le(0)
+            truncated = true
+        } else {
+            let recs = t.pick(6)
+            for _ in 0..recs {
+                let tag: u16 = if t.pick(4) == 0 { 1 } else { t.pick(65_536).to_u16() }
+                let rlen = t.pick(12)
+                extra.push_u16_le(tag)
+                extra.push_u16_le(rlen.to_u16())
+                if rlen > 0 && t.pick(5) == 0 {
+                    let short = t.pick(rlen)
+                    if short >= 4 && t.bool() {
+                        extra.push_u16_le(1)
+                        extra.push_u16_le(0)
+                        extra.push_bytes(seed_bytes(short - 4, mut t).view_of())
+                    } else {
+                        extra.push_bytes(seed_bytes(short, mut t).view_of())
+                    }
+                    truncated = true
+                    break
+                }
+                if tag != 1 && rlen >= 4 && t.bool() {
+                    extra.push_u16_le(1)
+                    extra.push_u16_le(0)
+                    extra.push_bytes(seed_bytes(rlen - 4, mut t).view_of())
+                } else {
+                    extra.push_bytes(seed_bytes(rlen, mut t).view_of())
+                }
+                if tag == 1 { want_z64 = true }
+            }
+        }
+        if !truncated {
+            let tail = t.pick(4)
+            let stub: [u8; 3] = [0x01, 0x00, 0x00]
+            if tail > 0 { extra.push_bytes(stub[0..tail]) }
+        }
+        assert extra_has_zip64(extra.view_of()) == want_z64
+        if want_z64 { z64_hits += 1 } else { z64_misses += 1 }
+    }
+    assert z64_hits > 0
+    assert z64_misses > 0
+    for _ in 0..40 {
+        let rlen = t.pick(48)
+        let raw = seed_bytes(rlen, mut t)
+        assert extra_has_zip64(raw.view_of()) == cursor_extra_has_zip64(raw.view_of())
+    }
+}
+
+test "seeded corruption and truncation of valid archives stay deterministic and agree on cached directory spans" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let opts = Options { max_entries: 64, max_archive_bytes: 16_384, max_entry_bytes: 4_096, max_inflated_bytes: 16_384, max_inflate_bytes: 4_096 }
+    let err_count: u64 = 0
+    let dir_err_count: u64 = 0
+    for trial in 0..35 {
+        let (mut_buf, _, _) = seed_small_archive(mut t)?
+        let action = if trial == 0 { 0 } else { t.pick(4) }
+        let mlen = mut_buf.len()
+        if action == 0 {
+            let cut = if trial == 0 { mlen - 1 } else { t.pick(mlen + 1) }
+            mut_buf.truncate(cut)
+        } else if action == 1 && mlen > 0 {
+            let flips = 1 + t.pick(4)
+            for _ in 0..flips {
+                let at = t.pick(mlen)
+                mut_buf[at] ^= (1 + t.pick(255)).to_u8()
+            }
+        } else if action == 2 && mlen >= 4 {
+            let at = t.pick(mlen - 3)
+            let val = t.uint_span(0, std.u32.MAX.to_u64()).to_u32()
+            mut_buf.put_u32_le(at, val)
+        } else {
+            let elen = 1 + t.pick(32)
+            mut_buf.push_bytes(seed_bytes(elen, mut t).view_of())
+        }
+        let view = mut_buf.view_of()
+        match (try Archive.from_bytes_with(view, opts)) {
+            .Ok(a1) => {
+                let a2 = Archive.from_bytes_with(view, opts)?
+                assert Archive.to_bytes(a1).view_of().eq(Archive.to_bytes(a2).view_of())
+                assert a1.entries().len() == a2.entries().len()
+                for i in 0..a1.entries().len() {
+                    match (try Archive.bytes_at(a1, i, opts)) {
+                        .Ok(b1) => assert b1.view_of().eq(Archive.bytes_at(a2, i, opts)?.view_of())
+                        .Err(e1) => assert_read_at_err(a2, i, opts, e1)
+                    }
+                }
+            }
+            .Err(e1) => {
+                assert_parse_with_err(view, opts, e1)
+                err_count += 1
+            }
+        }
+        match (try zip_directory(view)) {
+            .Ok(dir) => {
+                let cache = dir_walk_cache_empty()
+                assert directory_spans_exact_cached(view, dir, mut cache) == directory_spans_exact(view, dir)
+            }
+            .Err(e1) => {
+                assert (try zip_directory(view)).err() == .Some(e1)
+                dir_err_count += 1
+            }
+        }
+    }
+    assert err_count > 0
+    assert dir_err_count > 0
+}
+
+test "seeded NameIndex upsert, lookup, and rehash match linear slice model" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for trial in 0..10 {
+        let init_cap = t.pick(32)
+        let ix = if trial % 2 == 0 { name_index_new() } else { name_index_with_capacity(init_cap) }
+        let items: Vec<Entry> = []
+        let ref_paths: Vec<str> = []
+        for step in 0..45 {
+            let kkind = t.pick(4)
+            let key = if kkind == 0 {
+                let klen = t.pick(65)
+                seed_ascii_key(klen, mut t)
+            } else if kkind == 1 {
+                "shared_prefix_${t.pick(20)}"
+            } else if kkind == 2 {
+                std.text.repeat("a", std.num.min(NAME_LEN_TIERS[t.pick(NAME_LEN_TIERS.len())], 64))
+            } else if ref_paths.len() > 0 {
+                ref_paths[t.pick(ref_paths.len())].clone()
+            } else { "" }
+            let want = ref_find_str(ref_paths.view_of(), key)
+            assert name_index_upsert(mut ix, items.view_of(), key, items.len()) == want
+            match want {
+                .Some(e) => items[e].crc32 = step.to_u32()
+                .None => {
+                    items.push(make_entry(key, .Stored, step.to_u32(), 0, []))
+                    ref_paths.push(key)
+                }
+            }
+            assert ix.live == ref_paths.len()
+            if t.pick(8) == 0 { name_index_rehash(mut ix, items.view_of()) }
+            let probe = if ref_paths.len() > 0 && t.bool() {
+                ref_paths[t.pick(ref_paths.len())].clone()
+            } else {
+                let plen = t.pick(65)
+                seed_ascii_key(plen, mut t)
+            }
+            assert idx_lookup(ix, items.view_of(), probe) == ref_find_str(ref_paths.view_of(), probe)
+        }
+        for i in 0..ref_paths.len() { assert idx_lookup(ix, items.view_of(), ref_paths[i]) == .Some(i) }
+        assert idx_lookup(ix, items.view_of(), "__never_inserted__") is .None
+    }
+}
+
+test "seeded dir_walk_next_off and directory_spans_exact_cached match recorded boundaries and cursor walker" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..14 {
+        let starts: Vec<u64> = []
+        let buf: Vec<u8> = if t.bool() {
+            let pkg = Archive.new()
+            let name_lens: Vec<u64> = []
+            let count = t.pick(41)
+            for i in 0..count {
+                let pad_len = t.pick(16)
+                let tail = seed_ascii_key(pad_len, mut t)
+                let name = "e_${i}_${tail}"
+                name_lens.push(name.len())
+                let plen = t.pick(17)
+                pkg.put(name, seed_bytes(plen, mut t).view_of(), .Stored)?
+            }
+            let wire = Archive.to_bytes(pkg)
+            let orig = read_classic_dir(wire.view_of())
+            let cur = orig.offset
+            starts.push(cur)
+            for nlen in name_lens.view_of() {
+                cur += 46 + nlen
+                starts.push(cur)
+            }
+            assert cur == orig.offset + orig.size
+            wire
+        } else {
+            let out = std.bytes.Bytes.new()
+            let count = t.pick(41)
+            for _ in 0..count {
+                let hdr_at = out.len()
+                starts.push(hdr_at)
+                let nlen = t.pick(17)
+                let elen = t.pick(17)
+                let clen = t.pick(17)
+                append_cd_header(mut out, 20, 20, 0, 0, 0, 0, 0, 0, 0, "", elen.to_u16(), clen.to_u16(), 0)
+                out.put_u16_le(hdr_at + 28, nlen.to_u16())
+                let var_len = nlen + elen + clen
+                out.push_bytes(seed_bytes(var_len, mut t).view_of())
+            }
+            starts.push(out.len())
+            let tlen = t.pick(64)
+            out.push_bytes(seed_bytes(tlen, mut t).view_of())
+            out.into_vec()
+        }
+
+        // Primary oracle on uncorrupted bytes: generator-recorded record boundaries.
+        let clean = buf.view_of()
+        let clean_cache = dir_walk_cache_empty()
+        for i in 0..starts.len() - 1 {
+            assert dir_walk_next_off(clean, starts[i]) == .Some(starts[i + 1])
+        }
+        assert dir_walk_next_off(clean, clean.len()) is .None
+        assert dir_walk_next_off(clean, clean.len() + 1) is .None
+        if starts.len() >= 2 {
+            let k = t.pick(starts.len() - 1)
+            assert dir_walk_next_off(clean[0..starts[k + 1] - 1], starts[k]) is .None
+            for _ in 0..12 {
+                let a = t.pick(starts.len() - 1)
+                let b = a + 1 + t.pick(starts.len() - 1 - a)
+                let exact_sz = starts[b] - starts[a]
+                let exact_cnt = b - a
+                let tweak = t.pick(5)
+                let (sz, cnt, want) = if tweak == 0 {
+                    (exact_sz, exact_cnt, true)
+                } else if tweak == 1 {
+                    (exact_sz + 1, exact_cnt, false)
+                } else if tweak == 2 {
+                    (exact_sz - 1, exact_cnt, false)
+                } else if tweak == 3 {
+                    (exact_sz, exact_cnt + 1, false)
+                } else {
+                    (exact_sz, exact_cnt - 1, false)
+                }
+                let dir = Directory { offset: starts[a], size: sz, count: cnt }
+                assert directory_spans_exact(clean, dir) == want
+                assert directory_spans_exact_cached(clean, dir, mut clean_cache) == want
+                assert directory_spans_exact_cached(clean, dir, mut clean_cache) == want
+            }
+            let bad_sig = buf.clone()
+            bad_sig[starts[k]] ^= 0xff
+            assert dir_walk_next_off(bad_sig.view_of(), starts[k]) is .None
+        }
+
+        // Damaged bytes and arbitrary offsets: cursor spec check plus cached vs uncached parity.
+        let cd_lo = starts[0]
+        let cd_span = starts[starts.len() - 1] - cd_lo
+        if cd_span > 0 { buf[cd_lo + t.pick(cd_span)] ^= 0xff }
+        let data = buf.view_of()
+        let cache = dir_walk_cache_empty()
+        for _ in 0..16 {
+            let (off, sz, cnt) = if starts.len() >= 2 && t.bool() {
+                let a = t.pick(starts.len() - 1)
+                let b = a + 1 + t.pick(starts.len() - 1 - a)
+                (starts[a], starts[b] - starts[a], b - a)
+            } else {
+                (t.pick(data.len() + 8), t.pick(data.len() + 8), t.pick(45))
+            }
+            assert dir_walk_next_off(data, off) == cursor_cd_next(data, off)
+            let dir = Directory { offset: off, size: sz, count: cnt }
+            let uncached = directory_spans_exact(data, dir)
+            assert uncached == cursor_cd_spans(data, dir)
+            assert directory_spans_exact_cached(data, dir, mut cache) == uncached
+            assert directory_spans_exact_cached(data, dir, mut cache) == uncached
+        }
+    }
+}

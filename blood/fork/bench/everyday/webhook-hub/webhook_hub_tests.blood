@@ -1,0 +1,608 @@
+/// Offline unit tests for `bench/everyday/webhook-hub`.
+namespace bench.everyday.webhook_hub
+
+struct ClockState {
+    now_ns: u64,
+    sleeps: Vec<u64>,
+}
+
+shareable service WhClockCtl {
+    fn now() -> u64;
+    fn advance(ns: u64);
+    fn record_sleep(ns: u64);
+    fn sleeps() -> Vec<u64>;
+}
+
+fn clock_store_new(start_ns: u64) -> std.sync.Shared<std.sync.Mutex<ClockState>> {
+    std.sync.Shared.new_mutex<ClockState>(ClockState { now_ns: start_ns, sleeps: [] })
+}
+
+layer WhClockCtlMem(start_ns: u64): WhClockCtl {
+    let state: std.sync.Shared<std.sync.Mutex<ClockState>> = clock_store_new(start_ns)
+    fn now() -> u64 { state.with_mutex(|mut st: ClockState| -> u64 { st.now_ns }) }
+    fn advance(ns: u64) { state.with_mutex(|mut st: ClockState| { st.now_ns += ns }) }
+    fn record_sleep(ns: u64) {
+        state.with_mutex(|mut st: ClockState| {
+            st.sleeps.push(ns)
+            st.now_ns += ns
+        })
+    }
+    fn sleeps() -> Vec<u64> { state.with_mutex(|mut st: ClockState| -> Vec<u64> { st.sleeps.clone() }) }
+}
+
+layer WhClock: std.sys.Clock needs { WhClockCtl } {
+    fn now() -> u64 { WhClockCtl.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: WhClockCtl.now().to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        if d.ns > 0 { WhClockCtl.record_sleep(d.ns.to_u64()) }
+    }
+}
+
+struct SeqState {
+    replies: Vec<http.StubReply>,
+    cursor: u64,
+}
+
+shareable service WhSeqCtl {
+    fn push(reply: http.StubReply);
+    fn next() -> Option<http.StubReply>;
+}
+
+fn clone_reply(r: http.StubReply) -> http.StubReply {
+    match r {
+        .Ok { status, headers, body } => .Ok { status, headers: headers.clone(), body: body.clone() },
+        .Err { kind } => .Err { kind: kind.clone() },
+        .BodyErr { status, headers, prefix, kind } => .BodyErr { status, headers: headers.clone(), prefix: prefix.clone(), kind: kind.clone() },
+    }
+}
+
+fn seq_store_new() -> std.sync.Shared<std.sync.Mutex<SeqState>> {
+    std.sync.Shared.new_mutex<SeqState>(SeqState { replies: [], cursor: 0 })
+}
+
+layer WhSeqCtlMem: WhSeqCtl {
+    let state: std.sync.Shared<std.sync.Mutex<SeqState>> = seq_store_new()
+    fn push(reply: http.StubReply) { state.with_mutex(|mut st: SeqState| { st.replies.push(clone_reply(reply)) }) }
+    fn next() -> Option<http.StubReply> {
+        let out: Option<http.StubReply> = .None
+        state.with_mutex(|mut st: SeqState| {
+            if st.cursor < st.replies.len() {
+                let idx: u64 = st.cursor
+                st.cursor += 1
+                out = .Some(clone_reply(st.replies[idx]))
+            }
+        })
+        out
+    }
+}
+
+layer WhSeqClient: http.Client needs { http.Client, http.ClientStubCtrl, WhSeqCtl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if WhSeqCtl.next() is .Some(reply) {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.set_default_reply(.Some(reply))
+        }
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            if WhSeqCtl.next() is .Some(reply) {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.set_default_reply(.Some(reply))
+            }
+            let res: Result<http.ClientResponse, http.ClientError> = try {
+                .Ok(http.Client.execute(req)?)
+            } catch {
+                err => .Err(err)
+            }
+            out.push(res)
+        }
+        out
+    }
+}
+
+fn ingest_stripe(
+    sig_header: Option<str>,
+    raw_body: [u8],
+    secret: [u8],
+    mut db: bsqlite.Database,
+    jobs: std.sync.Sink<EventJob>,
+    now_ms: i64,
+) -> AckBody needs { std.sys.Fs } fails { IngestError } {
+    let verified: VerifiedEvent = verify_and_decode(sig_header, raw_body, secret, now_ms / 1_000)?
+    claim_and_enqueue(verified.event_id, verified.payload, mut db, jobs, now_ms)?
+}
+
+fn open_test_db() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_memory([], .Exclusive)?
+    match (try init_db(mut db)) {
+        .Ok(_) => db,
+        .Err(err) => {
+            bsqlite.Database.close(move db)
+            fail err
+        }
+    }
+}
+
+fn post_raw(rts: http.Router, path: str, sig: Option<str>, body: str) -> str needs { http.App } {
+    let raw: str = std.text.with_capacity(body.len() + 256)
+    let method: str = if path == "/healthz" { "GET" } else { "POST" }
+    raw.push("$method $path HTTP/1.1\r\nHost: localhost:3001\r\n")
+    if sig is .Some(s) {
+        raw.push("Stripe-Signature: $s\r\n")
+    }
+    if body.len() > 0 {
+        raw.push("Content-Length: ${body.len()}\r\n")
+    }
+    raw.push("\r\n")
+    raw.push(body)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_str(raw)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    let scan: u64 = 0
+    let date: [u8; 0] = b""
+    let parsed: http.Parsed = http.next_request(rx.view_of(), mut scan, MAX_BODY_BYTES + 16)
+    match parsed {
+        .Whole { req } => {
+            let app_req: http.Request = http.Request.from_wire(req, move rx)
+            let _ = http.response_service(rts, mut app_req, date, mut tx)
+        }
+        .More | .Refused { .. } => (),
+    }
+    std.bytes.to_str(tx.view_of()) ?? ""
+}
+
+test "verifies signatures with key rotation, rejects stale or tampered payloads before JSON decode" {
+    let secret: str = "whsec_test_key"
+    let now_s: i64 = 1_700_000_000
+    provide { std.sys.MemFs, WhClockCtlMem(1_700_000_000_000_000_000), WhClock } {
+        let rts: http.Router = http.Router.compile(routes().view_of())?
+        let db: bsqlite.Database = open_test_db()?
+        let ch: std.sync.Channel<EventJob> = std.sync.Channel.new<EventJob>(8)
+        defer std.sync.Channel.release(move ch)
+        let sink: std.sync.Sink<EventJob> = ch.sink()
+        let raw_sec: Vec<u8> = std.bytes.of_str(secret)
+        let sec_box: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.new(move raw_sec)
+        provide { WebhookStore(move db), WebhookService(move sink, move sec_box) } {
+            assert post_raw(rts, "/healthz", .None, "").starts_with("HTTP/1.1 200 OK\r\n")
+
+            // Invalid JSON with bad signature must fail 401 (MAC checked before JSON decode).
+            let bad_sig_bad_json: str = post_raw(rts, "/v1/webhooks/stripe", .Some("t=1700000000,v1=00"), "{broken")
+            assert bad_sig_bad_json.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+
+            // Invalid JSON with valid signature returns 400.
+            let good_sig_bad_json: str = sign_outbound(secret, now_s, "{broken")
+            assert post_raw(rts, "/v1/webhooks/stripe", .Some(good_sig_bad_json), "{broken").starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+            // Stale timestamps (>300s past, >300s future, and i64.MIN) return 401 without trapping.
+            let stale: str = sign_outbound(secret, now_s - 301, r#"{"id":"evt_old"}"#)
+            let stale_resp: str = post_raw(rts, "/v1/webhooks/stripe", .Some(stale), r#"{"id":"evt_old"}"#)
+            assert stale_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+            assert stale_resp.contains("stale_timestamp")
+
+            let future_stale: str = sign_outbound(secret, now_s + 301, r#"{"id":"evt_fut"}"#)
+            assert post_raw(rts, "/v1/webhooks/stripe", .Some(future_stale), r#"{"id":"evt_fut"}"#).contains("stale_timestamp")
+
+            let min_resp: str = post_raw(rts, "/v1/webhooks/stripe", .Some("t=-9223372036854775808,v1=00"), r#"{"id":"evt_min"}"#)
+            assert min_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+            assert min_resp.contains("stale_timestamp")
+
+            // Exact inclusive 300s boundaries in both directions succeed.
+            let past_edge: str = sign_outbound(secret, now_s - 300, r#"{"id":"evt_edge_past"}"#)
+            assert post_raw(rts, "/v1/webhooks/stripe", .Some(past_edge), r#"{"id":"evt_edge_past"}"#).starts_with("HTTP/1.1 200 OK\r\n")
+            let fut_edge: str = sign_outbound(secret, now_s + 300, r#"{"id":"evt_edge_fut"}"#)
+            assert post_raw(rts, "/v1/webhooks/stripe", .Some(fut_edge), r#"{"id":"evt_edge_fut"}"#).starts_with("HTTP/1.1 200 OK\r\n")
+
+            // Overflow-safe skew when now_s itself is i64.MIN.
+            let min_sig: SignatureHeader = parse_stripe_header("t=10,v1=00")?
+            let min_now_err: Option<IngestError> = try {
+                verify_stripe(secret, min_sig, "{}", -9_223_372_036_854_775_808)?
+                .None
+            } catch { e => .Some(e) }
+            assert min_now_err == .Some(.StaleTimestamp)
+
+            // Key rotation: 8 v1 tags (at cap) succeeds when the 8th matches; 9 tags is rejected even for the matching payload.
+            let payload: str = r#"{"id":"evt_rot_1","extra":true}"#
+            let wrong_hdr: str = sign_outbound("whsec_old", now_s, payload)
+            let wrong_v1: str = std.text.split_once(wrong_hdr, ",v1=")?.after
+            let cur_hdr: str = sign_outbound(secret, now_s, payload)
+            let cur_v1: str = std.text.split_once(cur_hdr, ",v1=")?.after
+            let seven_bad: str = "t=$now_s,v1=$wrong_v1,v1=02,v1=03,v1=04,v1=05,v1=06,v1=07"
+            let eight_hdr: str = "$seven_bad,v1=$cur_v1"
+            let ok_resp: str = post_raw(rts, "/v1/webhooks/stripe", .Some(eight_hdr), payload)
+            assert ok_resp.starts_with("HTTP/1.1 200 OK\r\n")
+            assert ok_resp.contains(r#""duplicate":false"#)
+
+            // Same payload with a full-length wrong-key tag before the valid tag plus 7 more tags (9 total):
+            // without MAX_V1_TAGS this would verify and return 200, not 401.
+            let nine_hdr: str = "t=$now_s,v1=$wrong_v1,v1=$cur_v1,v1=03,v1=04,v1=05,v1=06,v1=07,v1=08,v1=09"
+            let nine_resp: str = post_raw(rts, "/v1/webhooks/stripe", .Some(nine_hdr), payload)
+            assert nine_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+            assert nine_resp.contains("bad_signature")
+        }
+        assert ch.len() == 3
+    }
+}
+
+test "enforces idempotency, queue backpressure, size limit, and worker drain" {
+    let secret: str = "whsec_idem"
+    let now_s: i64 = 1_700_000_000
+    let now_ms: i64 = now_s * 1_000
+    provide { std.sys.MemFs } {
+        let db: bsqlite.Database = bsqlite.Database.open_memory([], .Exclusive)?
+        defer bsqlite.Database.close(move db)
+        init_db(mut db)?
+        let ch: std.sync.Channel<EventJob> = std.sync.Channel.new<EventJob>(1)
+        defer std.sync.Channel.release(move ch)
+        let sink: std.sync.Sink<EventJob> = ch.sink()
+        defer std.sync.Sink.release(move sink)
+
+        let body1: str = r#"{"id":"evt_a1"}"#
+        let sig1: str = sign_outbound(secret, now_s, body1)
+        let ack1: AckBody = ingest_stripe(.Some(sig1.clone()), body1, secret, mut db, sink, now_ms)?
+        assert ack1.received && !ack1.duplicate
+        assert ch.len() == 1
+
+        // Duplicate event_id returns 200 duplicate without re-queuing even when queue is full.
+        let ack_dup: AckBody = ingest_stripe(.Some(sig1), body1, secret, mut db, sink, now_ms)?
+        assert ack_dup.received && ack_dup.duplicate
+        assert ch.len() == 1
+
+        // Distinct event on full queue fails QueueFull (503) and rolls back its DB row.
+        let body2: str = r#"{"id":"evt_a2"}"#
+        let sig2: str = sign_outbound(secret, now_s, body2)
+        let full_err: Option<IngestError> = try {
+            let _ = ingest_stripe(.Some(sig2.clone()), body2, secret, mut db, sink, now_ms)?
+            .None
+        } catch { e => .Some(e) }
+        assert full_err == .Some(.QueueFull)
+        let absent: bsqlite.RowSet = db.query("SELECT count(*) FROM webhook_events WHERE event_id = 'evt_a2'")?
+        assert absent.cell(0, 0) is .Some(v) && v.as_i64() == .Some(0)
+
+        // Worker drain marks evt_a1 processed; retrying evt_a2 now succeeds and processes once.
+        let processed: u64 = drain_worker(ch, mut db)?
+        assert processed == 1
+        assert ch.len() == 0
+        let rs: bsqlite.RowSet = db.query("SELECT status FROM webhook_events WHERE event_id = 'evt_a1'")?
+        assert rs.cell(0, 0) is .Some(v) && v.as_str() == .Some("processed")
+
+        let ack2: AckBody = ingest_stripe(.Some(sig2.clone()), body2, secret, mut db, sink, now_ms)?
+        assert ack2.received && !ack2.duplicate
+        let processed2: u64 = drain_worker(ch, mut db)?
+        assert processed2 == 1
+        let ack2_dup: AckBody = ingest_stripe(.Some(sig2), body2, secret, mut db, sink, now_ms)?
+        assert ack2_dup.received && ack2_dup.duplicate
+        let total: bsqlite.RowSet = db.query("SELECT count(*) FROM webhook_events WHERE status = 'processed'")?
+        assert total.cell(0, 0) is .Some(v) && v.as_i64() == .Some(2)
+
+        // Oversized payload is rejected with TooLarge before signature check.
+        let big: Vec<u8> = std.Vec.filled(MAX_BODY_BYTES + 1, 'a')
+        let big_err: Option<IngestError> = try {
+            let _ = ingest_stripe(.None, big.view_of(), secret, mut db, sink, now_ms)?
+            .None
+        } catch { e => .Some(e) }
+        assert big_err == .Some(.TooLarge)
+    }
+}
+
+test "dispatches signed outbound webhooks with Retry-After, backoff, and audit log" {
+    let secret: str = "whsec_out"
+    provide { std.sys.MemFs, WhClockCtlMem(1_700_000_000_000_000_000), WhClock, http.Client.Stub(http.ClientStubConfig.empty()), WhSeqCtlMem } {
+        let db: bsqlite.Database = bsqlite.Database.open_memory([], .Exclusive)?
+        defer bsqlite.Database.close(move db)
+        init_db(mut db)?
+        let breaker: Breaker = Breaker { threshold: 5, cooldown_ms: 60_000 }
+        let plan: DeliveryPlan = DeliveryPlan {
+            id: "del_1",
+            endpoint: "https://hook.example.test/receive",
+            body_json: r#"{"id":"evt_9"}"#,
+        }
+        provide { WhSeqClient } {
+            let h429: http.ClientHeaders = http.ClientHeaders.new()
+            h429.set("Retry-After", "3")?
+            WhSeqCtl.push(http.StubReply.Ok { status: 429, headers: h429, body: [] })
+            WhSeqCtl.push(http.StubReply.Ok { status: 503, headers: http.ClientHeaders.new(), body: [] })
+            WhSeqCtl.push(http.StubReply.Ok { status: 202, headers: http.ClientHeaders.new(), body: std.bytes.of_str("ok") })
+
+            let res: AttemptResult = dispatch_one(plan, secret, mut db, mut breaker, 5)?
+            assert res == .Delivered { status: 202, attempt: 3 }
+            assert breaker.failures == 0
+        }
+        let sleeps: Vec<u64> = WhClockCtl.sleeps()
+        assert sleeps.len() == 2
+        assert sleeps[0] == 3_000_000_000
+        assert sleeps[1] == 2_000_000_000
+
+        // Recorded outbound request carries a valid verifiable Stripe-Signature header.
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3
+        let .Some(sent_sig) = reqs[0].headers.get("Stripe-Signature") else { assert false; return }
+        let parsed: SignatureHeader = parse_stripe_header(sent_sig)?
+        verify_stripe(secret, parsed, plan.body_json, 1_700_000_000)?
+
+        let audit: bsqlite.RowSet = db.query("SELECT attempt, status_code, outcome FROM delivery_audit ORDER BY attempt")?
+        assert audit.len() == 3
+        assert audit.cell(0, 2) is .Some(v) && v.as_str() == .Some("retry")
+        assert audit.cell(1, 2) is .Some(v) && v.as_str() == .Some("retry")
+        assert audit.cell(2, 1) is .Some(v) && v.as_i64() == .Some(202)
+        assert audit.cell(2, 2) is .Some(v) && v.as_str() == .Some("delivered")
+    }
+}
+
+test "ignores 400 for breaker, stops without sleep on trip, recovers, and returns Dead when exhausted" {
+    let secret: str = "whsec_brk"
+    provide { std.sys.MemFs, WhClockCtlMem(1_700_000_000_000_000_000), WhClock, http.Client.Stub(http.ClientStubConfig.empty()), WhSeqCtlMem } {
+        let db: bsqlite.Database = bsqlite.Database.open_memory([], .Exclusive)?
+        defer bsqlite.Database.close(move db)
+        init_db(mut db)?
+        let breaker: Breaker = Breaker { threshold: 2, cooldown_ms: 10_000 }
+        let plan: DeliveryPlan = DeliveryPlan { id: "del_b", endpoint: "https://hook.example.test/rx", body_json: "{}" }
+        provide { WhSeqClient } {
+            WhSeqCtl.push(http.StubReply.Ok { status: 400, headers: http.ClientHeaders.new(), body: [] })
+            WhSeqCtl.push(http.StubReply.Ok { status: 503, headers: http.ClientHeaders.new(), body: [] })
+            WhSeqCtl.push(http.StubReply.Ok { status: 503, headers: http.ClientHeaders.new(), body: [] })
+            WhSeqCtl.push(http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body: [] })
+
+            // 400 stops immediately and does not increment breaker failures.
+            let r1: AttemptResult = dispatch_one(plan, secret, mut db, mut breaker, 3)?
+            assert r1 is .Dead { status: 400, .. }
+            assert breaker.failures == 0
+
+            // Two 503s trip the breaker on attempt 2 and return CircuitOpen with no sleep after the trip.
+            let r2: AttemptResult = dispatch_one(plan, secret, mut db, mut breaker, 5)?
+            assert r2 is .CircuitOpen { .. }
+            assert breaker.failures == 2
+            assert WhClockCtl.sleeps().len() == 1
+            assert http.ClientStubCtrl.request_count() == 3
+
+            // Breaker is now open; skips HTTP call.
+            let r3: AttemptResult = dispatch_one(plan, secret, mut db, mut breaker, 3)?
+            assert r3 is .CircuitOpen { .. }
+            assert http.ClientStubCtrl.request_count() == 3
+
+            // Advance past cooldown; next delivery succeeds and resets breaker.
+            WhClockCtl.advance(10_000_000_000)
+            let r4: AttemptResult = dispatch_one(plan, secret, mut db, mut breaker, 3)?
+            assert r4 == .Delivered { status: 200, attempt: 1 }
+            assert breaker.failures == 0
+
+            // Retry exhaustion returns Dead (not Retry) when breaker stays closed.
+            let loose: Breaker = Breaker { threshold: 10, cooldown_ms: 10_000 }
+            WhSeqCtl.push(http.StubReply.Ok { status: 503, headers: http.ClientHeaders.new(), body: [] })
+            WhSeqCtl.push(http.StubReply.Ok { status: 503, headers: http.ClientHeaders.new(), body: [] })
+            let r5: AttemptResult = dispatch_one(plan, secret, mut db, mut loose, 2)?
+            assert r5 == .Dead { status: 503, reason: "retries_exhausted" }
+        }
+    }
+}
+
+test "rejects empty secret at startup and configures explicit max body size" {
+    assert !validate_secret("")
+    assert validate_secret("whsec_non_empty")
+    assert serve_options().config.max_body == MAX_BODY_BYTES
+}
+
+test "drains accepted webhooks concurrently while server is active" {
+    let secret: str = "whsec_live"
+    let now_s: i64 = 1_700_000_000
+    provide { std.sys.MemFs, WhClockCtlMem(1_700_000_000_000_000_000), WhClock, std.tasks.PoolTasks } {
+        let rts: http.Router = http.Router.compile(routes().view_of())?
+        let db: bsqlite.Database = open_test_db()?
+        let ch: std.sync.Channel<EventJob> = std.sync.Channel.new<EventJob>(1)
+        defer std.sync.Channel.release(move ch)
+        let sink: std.sync.Sink<EventJob> = ch.sink()
+        let raw_sec: Vec<u8> = std.bytes.of_str(secret)
+        let sec_box: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.new(move raw_sec)
+        let pause: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move pause)
+        provide { WebhookStore(move db), WebhookService(move sink, move sec_box) } {
+            let (body_res, worker_res): (Result<bool, bsqlite.Error>, Result<(), WorkerFailure>) = scope {
+                let worker: std.tasks.Task<(), WorkerFailure> = fork {
+                    run_worker(ch)?
+                }
+                let bres: Result<bool, bsqlite.Error> = {
+                    defer ch.close()
+                    try {
+                        let b1: str = r#"{"id":"evt_live_1"}"#
+                        let s1: str = sign_outbound(secret, now_s, b1)
+                        let ok1: bool = post_raw(rts, "/v1/webhooks/stripe", .Some(s1), b1).starts_with("HTTP/1.1 200 OK\r\n")
+
+                        // Wait for worker to process evt_live_1 while queue is still open and server is active.
+                        let drained1: bool = false
+                        for _i in 0..2_000u64 {
+                            if WebhookCtrl.queue_stats()? == (0, 1) {
+                                drained1 = true
+                                break
+                            }
+                            let _ = pause.wait_timeout(1_000_000)
+                        }
+
+                        // Second webhook fits on the capacity-1 channel only because the first drained while active.
+                        let b2: str = r#"{"id":"evt_live_2"}"#
+                        let s2: str = sign_outbound(secret, now_s, b2)
+                        let ok2: bool = post_raw(rts, "/v1/webhooks/stripe", .Some(s2), b2).starts_with("HTTP/1.1 200 OK\r\n")
+
+                        let drained2: bool = false
+                        for _i in 0..2_000u64 {
+                            if WebhookCtrl.queue_stats()? == (0, 2) {
+                                drained2 = true
+                                break
+                            }
+                            let _ = pause.wait_timeout(1_000_000)
+                        }
+                        ok1 && drained1 && ok2 && drained2
+                    }
+                }
+                let wres: Result<(), WorkerFailure> = std.tasks.Task.join(move worker)
+                (bres, wres)
+            }
+            assert body_res is .Ok(true)
+            assert worker_res is .Ok(_)
+        }
+    }
+}
+
+service FaultyInspect {
+    fn count_event(event_id: str) -> i64 fails { bsqlite.Error };
+    fn recover(failed_seq: Option<i64>, ch: std.sync.Channel<EventJob>) -> u64 fails { bsqlite.Error };
+}
+
+fn new_fail_once_flag() -> std.sync.Atomic<bool> {
+    std.sync.Atomic.new<bool>(true)
+}
+
+fn drop_atomic_bool(move flag: std.sync.Atomic<bool>) {
+    let _ = std.sync.Atomic.into_inner<bool>(move flag)
+}
+
+layer FaultyWebhookStore(move db: bsqlite.Database): WebhookCtrl, FaultyInspect needs { std.sys.Fs } {
+    let mu: std.sync.Mutex<bsqlite.Database> = std.sync.Mutex.new(move db)
+    defer close_db_mutex(move mu)
+    let fail_once: std.sync.Atomic<bool> = new_fail_once_flag()
+    defer drop_atomic_bool(move fail_once)
+
+    fn claim_job(event_id: str, payload: str, jobs: std.sync.Sink<EventJob>, now_ms: i64) -> AckBody fails { IngestError } {
+        let res: Result<AckBody, IngestError> = mu.with(|mut conn: bsqlite.Database| -> Result<AckBody, IngestError> {
+            try claim_and_enqueue(event_id, payload, mut conn, jobs, now_ms)
+        })
+        match res {
+            .Ok(ack) => ack,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn process_job(seq: i64) fails { bsqlite.Error } {
+        if std.sync.Atomic.swap(fail_once, false, std.sync.Ordering.AcqRel) {
+            fail bsqlite.Error.Busy
+        }
+        let res: Result<(), bsqlite.Error> = mu.with(|mut conn: bsqlite.Database| -> Result<(), bsqlite.Error> {
+            try mark_processed(mut conn, seq)
+        })
+        match res {
+            .Ok(_) => (),
+            .Err(err) => fail err,
+        }
+    }
+
+    fn queue_stats() -> (i64, i64) fails { bsqlite.Error } {
+        let res: Result<(i64, i64), bsqlite.Error> = mu.with(|mut conn: bsqlite.Database| -> Result<(i64, i64), bsqlite.Error> {
+            try {
+                let queued: i64 = count_status(mut conn, "queued")?
+                let processed: i64 = count_status(mut conn, "processed")?
+                (queued, processed)
+            }
+        })
+        match res {
+            .Ok(pair) => pair,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn count_event(event_id: str) -> i64 fails { bsqlite.Error } {
+        let res: Result<i64, bsqlite.Error> = mu.with(|mut conn: bsqlite.Database| -> Result<i64, bsqlite.Error> {
+            try {
+                let params: Vec<bsqlite.OwnedVal> = [text_val(event_id)]
+                let rs: bsqlite.RowSet = conn.query_params("SELECT count(*) FROM webhook_events WHERE event_id = ?1", params.view_of())?
+                if rs.cell(0, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            }
+        })
+        match res {
+            .Ok(n) => n,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn recover(failed_seq: Option<i64>, ch: std.sync.Channel<EventJob>) -> u64 fails { bsqlite.Error } {
+        let res: Result<u64, bsqlite.Error> = mu.with(|mut conn: bsqlite.Database| -> Result<u64, bsqlite.Error> {
+            try recover_jobs(failed_seq, ch, mut conn)
+        })
+        match res {
+            .Ok(n) => n,
+            .Err(err) => fail err,
+        }
+    }
+}
+
+test "worker failure closes channel, stops serving, rejects new ingests, and recovers failed job" {
+    let secret: str = "whsec_fail"
+    let now_s: i64 = 1_700_000_000
+    provide { std.sys.MemFs, WhClockCtlMem(1_700_000_000_000_000_000), WhClock, std.tasks.PoolTasks } {
+        let rts: http.Router = http.Router.compile(routes().view_of())?
+        let db: bsqlite.Database = open_test_db()?
+        let ch: std.sync.Channel<EventJob> = std.sync.Channel.new<EventJob>(4)
+        defer std.sync.Channel.release(move ch)
+        let sink: std.sync.Sink<EventJob> = ch.sink()
+        let raw_sec: Vec<u8> = std.bytes.of_str(secret)
+        let sec_box: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.new(move raw_sec)
+        let pause: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move pause)
+        provide { FaultyWebhookStore(move db), WebhookService(move sink, move sec_box) } {
+            assert serve_tick(ch) is .Continue
+
+            // Queue two events before starting the worker so seq 1 fails first and seq 2 stays buffered.
+            let b1: str = r#"{"id":"evt_fail_1"}"#
+            let s1: str = sign_outbound(secret, now_s, b1)
+            assert post_raw(rts, "/v1/webhooks/stripe", .Some(s1), b1).starts_with("HTTP/1.1 200 OK\r\n")
+            let b2: str = r#"{"id":"evt_queued_2"}"#
+            let s2: str = sign_outbound(secret, now_s, b2)
+            assert post_raw(rts, "/v1/webhooks/stripe", .Some(s2), b2).starts_with("HTTP/1.1 200 OK\r\n")
+
+            let (body_res, worker_res): (Result<bool, bsqlite.Error>, Result<(), WorkerFailure>) = scope {
+                let worker: std.tasks.Task<(), WorkerFailure> = fork {
+                    run_worker(ch)?
+                }
+                let bres: Result<bool, bsqlite.Error> = {
+                    defer ch.close()
+                    try {
+                        let closed: bool = false
+                        for _i in 0..2_000u64 {
+                            if ch.is_closed() {
+                                closed = true
+                                break
+                            }
+                            let _ = pause.wait_timeout(1_000_000)
+                        }
+                        let stop_tick: bool = serve_tick(ch) is .Stop
+
+                        // New ingest fails closed with 503 and rolls back its SQLite insert.
+                        let b3: str = r#"{"id":"evt_after_fail"}"#
+                        let s3: str = sign_outbound(secret, now_s, b3)
+                        let rejected_503: bool = post_raw(rts, "/v1/webhooks/stripe", .Some(s3), b3).starts_with("HTTP/1.1 503 ")
+                        let no_orphan: bool = FaultyInspect.count_event("evt_after_fail")? == 0
+                        let both_queued: bool = WebhookCtrl.queue_stats()? == (2, 0)
+                        closed && stop_tick && rejected_503 && no_orphan && both_queued
+                    }
+                }
+                let wres: Result<(), WorkerFailure> = std.tasks.Task.join(move worker)
+                (bres, wres)
+            }
+            assert body_res is .Ok(true)
+
+            let failed_seq: Option<i64> = match worker_res {
+                .Ok(_) => .None,
+                .Err(WorkerFailure { failed_seq: seq, err }) => {
+                    assert err == bsqlite.Error.Busy
+                    .Some(seq)
+                }
+            }
+            assert failed_seq == .Some(1)
+            // seq 1 was already dequeued (only seq 2 remains in ch), so recovery needs failed_seq.
+            assert ch.len() == 1
+
+            let recovered: u64 = FaultyInspect.recover(failed_seq, ch)?
+            assert recovered == 2
+            assert ch.len() == 0
+            assert WebhookCtrl.queue_stats()? == (0, 2)
+            assert FaultyInspect.count_event("evt_after_fail")? == 0
+        }
+    }
+}

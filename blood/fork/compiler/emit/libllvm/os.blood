@@ -1,0 +1,586 @@
+/// OS-specific dynamic loader FFI declarations and first-load/probe shims for POSIX (Linux/macOS)
+/// and Windows, plus raw C `memcpy` draining of LLVM memory buffers.
+namespace blood.emit;
+
+/// Stack buffer holding a NUL-terminated UTF-16 Windows path (including `\\?\...` verbatim paths
+/// up to 1023 code units) passed by `mut` pointer to `LoadLibraryExW` with zero raw intrinsics.
+@derive(Copy)
+@repr(C)
+priv struct WinWidePath { priv units: [u16; 1024] }
+
+/// Stack staging chunk for copying bytes out of an LLVM `MemoryBuffer` via C89 `memcpy` with zero
+/// raw intrinsics.
+@derive(Copy)
+@repr(C)
+priv struct RawCopyChunk { priv bytes: [u8; 4096] }
+
+/// Nullable pointer wrapper crossing `WinLibllvmOs` / `LibllvmCopy` as LLVM `ptr`, matching
+/// `std.rt.WinKernelSys` and `WinCryptMem` byte-for-byte in single-shard builds.
+@derive(Copy)
+@repr(transparent)
+priv struct LibllvmPtr { priv addr: u64 }
+
+priv fn libllvm_opt_ptr(addr: u64) -> Option<LibllvmPtr> {
+    if addr == 0u64 { Option.None } else { Option.Some(LibllvmPtr { addr }) }
+}
+
+priv fn libllvm_opt_ptr_raw(p: Option<LibllvmPtr>) -> u64 {
+    match p { Option.Some(value) => value.addr, Option.None => 0u64 }
+}
+
+/// POSIX `Dl_info` populated by `dladdr(3)` on 64-bit Linux and macOS (four pointer-sized fields).
+@derive(Copy)
+@repr(C)
+priv struct LibllvmDlInfo {
+    priv dli_fname: u64
+    priv dli_fbase: u64
+    priv dli_sname: u64
+    priv dli_saddr: u64
+}
+
+/// The libc calls `libllvm` finds libLLVM through on POSIX. Intentionally NOT `shareable` so
+/// `PoolTasks` workers can never call `libllvm_load` or `libllvm_ensure_target` concurrently.
+@target(os: "linux", os: "macos")
+priv extern service LibllvmOs {
+    fn dlopen(path: str, flags: i32) -> u64 = "dlopen";
+    fn dlclose(handle: u64) -> i32 = "dlclose";
+    fn dlsym(handle: u64, name: str) -> u64 = "dlsym";
+    fn dladdr(addr: u64, mut info: LibllvmDlInfo) -> i32 = "dladdr";
+}
+
+/// Linux-only loader helpers: `dup3` swaps a verified descriptor atomically into a `link_map`-free
+/// `/proc/self/fd` slot without closing the reserved slot first, and `dlinfo` reads a handle's own
+/// `struct link_map*` (`RTLD_DI_LINKMAP`) so transitive `dlsym` matches are rejected.
+@target(os: "linux")
+priv extern service LibllvmLinuxOs {
+    fn dup3(oldfd: i32, newfd: i32, flags: i32) -> i32 fails { std.os.Errno } = "dup3";
+    fn dlinfo(handle: u64, request: i32, mut info: u64) -> i32 = "dlinfo";
+}
+
+/// The kernel32 calls `libllvm` loads `LLVM-C.dll` through on Windows (infallible: Win32 reports
+/// errors via `GetLastError`, never MSVC `_errno()`, returning `0` on failure). Intentionally NOT
+/// `shareable` so `PoolTasks` workers can never call `libllvm_load` or `libllvm_ensure_target` concurrently.
+@target(os: "windows")
+priv extern service WinLibllvmOs {
+    fn get_module_handle(name: str) -> Option<LibllvmPtr> = "GetModuleHandleA";
+    fn get_module_handle_ex_a(flags: u32, name: str, mut out: u64) -> i32 = "GetModuleHandleExA";
+    fn get_module_handle_ex_w(flags: u32, mut path: WinWidePath, mut out: u64) -> i32 = "GetModuleHandleExW";
+    fn get_module_file_name_w(hmod: u64, mut buf: WinWidePath, size: u32) -> u32 = "GetModuleFileNameW";
+    fn load_library_ex_w(mut path: WinWidePath, reserved: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    fn free_library(hmod: u64) -> i32 = "FreeLibrary";
+    fn get_proc_address(hmod: u64, name: str) -> Option<LibllvmPtr> = "GetProcAddress";
+}
+
+/// Standard C89 `memcpy` (MT-Safe) for draining an LLVM `MemoryBuffer` into an owned `Bytes`.
+priv shareable extern service LibllvmCopy {
+    fn memcpy_chunk(mut dst: RawCopyChunk, src: Option<LibllvmPtr>, n: std.ffi.CSize) -> Option<LibllvmPtr> = "memcpy";
+}
+
+/// Win32 `LoadLibraryExW` safe DLL search flags (never searching untrusted process CWD):
+/// - `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (`0x1000`): app dir, user DLL dirs, and System32.
+/// - `SAFE_ABS` adds `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` (`0x0100`): the DLL's own directory for deps.
+priv const WIN_LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000u32
+priv const WIN_LOAD_LIBRARY_SAFE_ABS_FLAGS: u32 = 0x0000_1100u32
+
+/// Safe `LoadLibraryExW` flags for `path` (never searching process CWD): fully qualified
+/// absolute paths without `.`/`..` segments use
+/// `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (`0x1100`); all other
+/// paths use `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (`0x1000`).
+priv fn libllvm_win_load_flags(path: str) -> u32 {
+    if libllvm_win_is_abs(path) && !libllvm_has_dot_segment(path) {
+        WIN_LOAD_LIBRARY_SAFE_ABS_FLAGS
+    } else {
+        WIN_LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+    }
+}
+
+/// Linux `F_DUPFD_CLOEXEC` (`<fcntl.h>`), `RTLD_DI_LINKMAP` (`<dlfcn.h>`), and bounded search cap
+/// mirroring `blood.dev_x64.dlopen_verified`.
+priv const LIBLLVM_F_DUPFD_CLOEXEC: i32 = 1030i32
+priv const LIBLLVM_RTLD_DI_LINKMAP: i32 = 2i32
+priv const LIBLLVM_DLOPEN_FD_MAX_TRIES: u64 = 1024u64
+/// POSIX `dlopen` flag constants (Linux `RTLD_NOLOAD=4, RTLD_GLOBAL=256`; macOS `16, 8`).
+priv const LIBLLVM_RTLD_LAZY: i32 = 1i32
+priv const LIBLLVM_RTLD_NOW: i32 = 2i32
+priv fn libllvm_rtld_default() -> u64 { if std.os.linux() { 0u64 } else { 0xFFFF_FFFF_FFFF_FFFEu64 } }
+priv fn libllvm_rtld_global() -> i32 { if std.os.linux() { 256i32 } else { 8i32 } }
+priv fn libllvm_rtld_noload() -> i32 { if std.os.linux() { 4i32 } else { 16i32 } }
+
+/// Looks up `LLVM<name>` in handle `h`, returning `0` if absent. Branches directly on
+/// `std.os.target() == std.os.Os.Windows` so `prune_target_blocks` drops POSIX symbols on Windows and Win32
+/// symbols on Unix.
+priv fn libllvm_sym_opt(h: u64, name: str) -> u64 {
+    let full = "LLVM$name"
+    if std.os.target() == std.os.Os.Windows {
+        libllvm_opt_ptr_raw(provide { WinLibllvmOs } { WinLibllvmOs.get_proc_address(h, full) })
+    } else {
+        provide { LibllvmOs } { LibllvmOs.dlsym(h, full) }
+    }
+}
+
+priv fn libllvm_sym(h: u64, name: str) -> u64 fails { LlvmFault } {
+    let fp = libllvm_sym_opt(h, name)
+    if fp == 0u64 { fail LlvmFault { msg: "libLLVM has no LLVM$name" } }
+    fp
+}
+
+/// Packs `path` as a NUL-terminated UTF-16 `WinWidePath` (using `std.sys.to_win32_wide_path`),
+/// returning `None` if the encoded path exceeds 1024 UTF-16 units.
+priv fn libllvm_make_win_wide_path(path: str) -> Option<WinWidePath> {
+    let wide: Vec<u16> = std.sys.to_win32_wide_path(path)
+    if wide.len() == 0u64 || wide.len() > 1024u64 { return Option.None }
+    let buf = WinWidePath { units: [0u16; 1024] }
+    for i in 0u64..wide.len() { buf.units[i] = wide[i] }
+    Option.Some(buf)
+}
+
+/// Loads `LLVM-C.dll` via `LoadLibraryExW` with UTF-16 verbatim/long-path handling and safe
+/// `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (`0x1100`) flags on
+/// Windows so untrusted repository CWD is never searched.
+priv fn libllvm_win_load_dll(path: str) -> u64 {
+    if std.os.target() == std.os.Os.Windows {
+        let Option.Some(wide) = libllvm_make_win_wide_path(path) else { return 0u64 }
+        let flags: u32 = libllvm_win_load_flags(path)
+        provide { WinLibllvmOs } { WinLibllvmOs.load_library_ex_w(mut wide, 0u64, flags) }
+    } else {
+        0u64
+    }
+}
+
+/// Copies `len` bytes from raw address `src` into an owned `std.bytes.Bytes` using C89 `memcpy`
+/// through a stack chunk (no raw slice/memcpy intrinsics). Fails `LlvmFault` if `len > 0 && src == 0`.
+priv fn libllvm_copy_raw_bytes(src: u64, len: u64) -> std.bytes.Bytes fails { LlvmFault } {
+    if len == 0u64 { return std.bytes.Bytes.new() }
+    if src == 0u64 { fail LlvmFault { msg: "LLVMGetBufferStart returned null for non-empty buffer" } }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let chunk = RawCopyChunk { bytes: [0u8; 4096] }
+    provide { LibllvmCopy } {
+        let off: u64 = 0u64
+        while off < len {
+            let rem = len - off
+            let take: u64 = if rem < 4096u64 { rem } else { 4096u64 }
+            let _ = LibllvmCopy.memcpy_chunk(mut chunk, libllvm_opt_ptr(src + off), std.ffi.CSize.from_u64(take))
+            out.push_bytes(chunk.bytes[0u64..take])
+            off = off + take
+        }
+    }
+    out
+}
+
+/// Acquires an owned, refcount-incremented Windows `HMODULE` for ANSI module name `name` via
+/// `GetModuleHandleExA(0, ...)` (never `UNCHANGED_REFCOUNT`). Returns `0` if absent.
+priv fn libllvm_win_module_handle_owned_a(name: str) -> u64 {
+    if std.os.target() == std.os.Os.Windows {
+        let out: u64 = 0u64
+        let ok: i32 = provide { WinLibllvmOs } { WinLibllvmOs.get_module_handle_ex_a(0u32, name, mut out) }
+        if ok != 0i32 { out } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+/// Acquires an owned, refcount-incremented Windows `HMODULE` for `path` (including arbitrary
+/// basenames) via `GetModuleHandleExW(0, ...)` (never `UNCHANGED_REFCOUNT`). Returns `0` if
+/// absent or outside the 1024-unit `WinWidePath` limit.
+priv fn libllvm_win_module_handle_owned_w(path: str) -> u64 {
+    if std.os.target() == std.os.Os.Windows {
+        let Option.Some(wide) = libllvm_make_win_wide_path(path) else { return 0u64 }
+        let out: u64 = 0u64
+        let ok: i32 = provide { WinLibllvmOs } { WinLibllvmOs.get_module_handle_ex_w(0u32, mut wide, mut out) }
+        if ok != 0i32 { out } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+/// Releases a single extra reference acquired by a probe (`FreeLibrary` on Windows, `dlclose` on
+/// POSIX, such as `RTLD_NOLOAD`). Never called on the handle returned by a fresh `dlopen` or
+/// `LoadLibraryExW`.
+priv fn libllvm_release_module_handle(handle: u64) {
+    if handle == 0u64 { return }
+    if std.os.target() == std.os.Os.Windows {
+        let _ = provide { WinLibllvmOs } { WinLibllvmOs.free_library(handle) }
+    } else {
+        let _ = provide { LibllvmOs } { LibllvmOs.dlclose(handle) }
+    }
+}
+
+/// Path of a loaded Windows module via `GetModuleFileNameW`, or `None` on failure, truncation at
+/// 1024 UTF-16 units, or invalid UTF-16.
+priv fn libllvm_win_module_path(hmod: u64) -> Option<str> {
+    if std.os.target() == std.os.Os.Windows {
+        if hmod == 0u64 { return Option.None }
+        let buf = WinWidePath { units: [0u16; 1024] }
+        let got: u32 = provide { WinLibllvmOs } { WinLibllvmOs.get_module_file_name_w(hmod, mut buf, 1024u32) }
+        if got == 0u32 || got >= 1024u32 { return Option.None }
+        let decoded: str = try {
+            std.utf16.utf16_to_utf8_strict(buf.units[0u64..got.to_u64()])?
+        } catch {
+            std.Malformed { .. } => return Option.None
+        }
+        if decoded == "" { Option.None } else { Option.Some(decoded) }
+    } else {
+        Option.None
+    }
+}
+
+/// Path and base address `(dli_fname, dli_fbase)` of the POSIX image owning `addr` via `dladdr(3)`,
+/// or `None` if unknown or not UTF-8.
+priv fn libllvm_posix_symbol_info(addr: u64) -> Option<(str, u64)> {
+    if std.os.target() != std.os.Os.Windows {
+        if addr == 0u64 { return Option.None }
+        let info = LibllvmDlInfo { dli_fname: 0u64, dli_fbase: 0u64, dli_sname: 0u64, dli_saddr: 0u64 }
+        let ok: i32 = provide { LibllvmOs } { LibllvmOs.dladdr(addr, mut info) }
+        if ok == 0i32 || info.dli_fname == 0u64 { return Option.None }
+        let path: str = try {
+            std.rt.ffi_cstr_to_str(info.dli_fname)?
+        } catch {
+            std.Malformed { .. } => return Option.None
+        }
+        if path == "" { Option.None } else { Option.Some((path, info.dli_fbase)) }
+    } else {
+        Option.None
+    }
+}
+
+/// Load base (`struct link_map::l_addr`, offset 0) of Linux `dlopen` handle `handle` via
+/// `dlinfo(handle, RTLD_DI_LINKMAP, &lm)`, or `None` off Linux, on failure, or on a null/zero base.
+priv fn libllvm_linux_handle_base(handle: u64) -> Option<u64> {
+    if std.os.linux() {
+        if handle == 0u64 { return Option.None }
+        let lm: u64 = 0u64
+        let rc: i32 = provide { LibllvmLinuxOs } { LibllvmLinuxOs.dlinfo(handle, LIBLLVM_RTLD_DI_LINKMAP, mut lm) }
+        if rc != 0i32 || lm == 0u64 { return Option.None }
+        let laddr: u64 = std.rt.atomic_load_at<u64>(lm, std.sync.Ordering.Relaxed)
+        if laddr == 0u64 { Option.None } else { Option.Some(laddr) }
+    } else {
+        Option.None
+    }
+}
+
+/// Whether `handle`'s own `link_map::l_addr` matches `fbase` (`dladdr(sym).dli_fbase`) on Linux,
+/// rejecting transitive `DT_NEEDED` wrappers whose `dlsym` resolved into another image.
+priv fn libllvm_linux_owns_fbase(handle: u64, fbase: u64) -> bool {
+    if std.os.linux() {
+        fbase != 0u64 && match libllvm_linux_handle_base(handle) {
+            Option.Some(lm_laddr) => lm_laddr == fbase
+            Option.None => false
+        }
+    } else {
+        false
+    }
+}
+
+/// Probes an already-verified descriptor `raw` on Linux through a `/proc/self/fd/$slot` number not
+/// held in any loaded glibc `link_map` (`l_name` / `l_libname`), mirroring
+/// `blood.dev_x64.dlopen_verified`. Reserving each candidate slot with an open directory descriptor
+/// before calling `RTLD_NOW | RTLD_NOLOAD` skips cached pathname entries without matching any
+/// loaded shared library by inode; `dup3` atomically swaps `raw` into the reserved slot so glibc
+/// checks the exact verified inode. Callers must pass `RTLD_NOW | RTLD_NOLOAD` only (never to load
+/// a fresh image, because `/proc/self/fd/$slot` breaks `DT_RUNPATH` `$ORIGIN` expansion). Returns
+/// `None` when off Linux or when slot reservation fails; returns `Some(handle)` (possibly `0`) when
+/// `dlopen` itself runs.
+priv fn libllvm_linux_dlopen_fd(canonical: str, raw: i32, flags: i32) -> Option<u64> needs { std.os.Libc } {
+    if std.os.linux() {
+        let dir_path = libllvm_parent_dir(canonical) ?? "/"
+        let dir: std.os.DirFd = match (try std.os.DirFd.open_dir(dir_path)) {
+            .Ok(d) => d
+            .Err(_) => match (try std.os.DirFd.open_dir("/")) {
+                .Ok(d) => d
+                .Err(_) => return Option.None
+            }
+        }
+        defer { std.os.DirFd.close_quiet(move dir) }
+        let dir_raw = dir.raw_fd()
+        let probe_flags = LIBLLVM_RTLD_NOW | libllvm_rtld_noload()
+        let cand: i32 = 3i32
+        for _ in 0u64..LIBLLVM_DLOPEN_FD_MAX_TRIES {
+            let slot: i32 = -1i32
+            loop {
+                match (try std.os.Libc.fcntl(dir_raw, LIBLLVM_F_DUPFD_CLOEXEC, cand)) {
+                    .Ok(s) => { slot = s; break }
+                    .Err(std.os.Errno { code }) => if code != std.os.EINTR { return Option.None }
+                }
+            }
+            let fd_path = "/proc/self/fd/$slot"
+            let existing = provide { LibllvmOs } { LibllvmOs.dlopen(fd_path, probe_flags) }
+            if existing != 0u64 {
+                let _ = provide { LibllvmOs } { LibllvmOs.dlclose(existing) }
+                std.sys.close_raw(slot)
+                if slot == 2147483647i32 { break }
+                cand = slot + 1i32
+                continue
+            }
+            let dup_ok = false
+            provide { LibllvmLinuxOs } {
+                loop {
+                    match (try LibllvmLinuxOs.dup3(raw, slot, std.os.O_CLOEXEC)) {
+                        .Ok(_) => { dup_ok = true; break }
+                        .Err(std.os.Errno { code }) => if code != std.os.EINTR { break }
+                    }
+                }
+            }
+            if !dup_ok {
+                std.sys.close_raw(slot)
+                return Option.None
+            }
+            let handle = provide { LibllvmOs } { LibllvmOs.dlopen(fd_path, flags) }
+            std.sys.close_raw(slot)
+            return Option.Some(handle)
+        }
+        Option.None
+    } else {
+        Option.None
+    }
+}
+
+/// Result of a canonical-path `dlopen` + post-open file-identity check, separating refusals (no
+/// module mapped) from post-open identity changes (module mapped; caller must poison).
+priv enum LibllvmDlopenResult {
+    Handle { handle: u64 }
+    Refused { err: LlvmFault }
+    ChangedAfterOpen { err: LlvmFault }
+}
+
+/// Outcome of the locked first-load attempt inside `libllvm_load`, separating failures before any
+/// new module is loaded (safe to retry) from failures after a new `dlopen`/`LoadLibraryExW`
+/// succeeded (caller latches `LIBLLVM_LOAD_POISONED` without unloading).
+priv enum LibllvmOpenAttempt {
+    Opened { llvm: Llvm, handle: u64, key: LibllvmFileKey, newly_loaded: bool }
+    FailedClean { err: LlvmFault }
+    FailedPoisoned { err: LlvmFault }
+}
+
+/// Verifies on Linux that freshly opened `opened` maps the exact inode behind descriptor `raw` via
+/// a `link_map`-free `/proc/self/fd` `RTLD_NOW | RTLD_NOLOAD` probe. Always releases the extra
+/// reference returned by `RTLD_NOLOAD` when non-null; returns a fault on probe failure or mismatch
+/// so the caller can return `FailedPoisoned` without unloading `opened`.
+priv fn libllvm_linux_verify_fd_handle(opened: u64, canonical: str, raw: i32, display_path: str) -> Option<LlvmFault> needs { std.os.Libc } {
+    if std.os.linux() {
+        let Option.Some(probed) = libllvm_linux_dlopen_fd(canonical, raw, LIBLLVM_RTLD_NOW | libllvm_rtld_noload()) else {
+            return Option.Some(LlvmFault { msg: "libLLVM at $display_path could not be verified through /proc/self/fd after loading" })
+        }
+        let matched = probed != 0u64 && probed == opened
+        if probed != 0u64 { libllvm_release_module_handle(probed) }
+        if !matched {
+            return Option.Some(LlvmFault { msg: "libLLVM at $display_path changed while loading" })
+        }
+        Option.None
+    } else {
+        Option.None
+    }
+}
+
+/// Confirms on Linux that `opened` directly defines `LLVMGetVersion` (`link_map::l_addr ==
+/// dladdr(sym).dli_fbase`) rather than resolving it through a transitive `DT_NEEDED` dependency.
+priv fn libllvm_linux_verify_defining_image(opened: u64, display_path: str) -> Option<LlvmFault> {
+    if std.os.linux() {
+        let sym = provide { LibllvmOs } { LibllvmOs.dlsym(opened, "LLVMGetVersion") }
+        if sym == 0u64 {
+            return Option.Some(LlvmFault { msg: "libLLVM has no LLVMGetVersion" })
+        }
+        let owner_ok = match libllvm_posix_symbol_info(sym) {
+            Option.Some((_, sym_fbase)) => libllvm_linux_owns_fbase(opened, sym_fbase)
+            Option.None => false
+        }
+        if !owner_ok {
+            return Option.Some(LlvmFault { msg: "$display_path does not define LLVMGetVersion" })
+        }
+        Option.None
+    } else {
+        Option.None
+    }
+}
+
+/// Opens `canon` via `dlopen` (preserving canonical `$ORIGIN` expansion for `DT_RUNPATH` on Linux)
+/// and re-checks its file identity immediately afterwards so a mid-load swap fails closed.
+priv fn libllvm_dlopen_checked(canon: str, flags: i32, expected: LibllvmFileKey, display_path: str) -> LibllvmDlopenResult needs { std.os.Libc } {
+    if std.os.target() != std.os.Os.Windows {
+        let opened = provide { LibllvmOs } { LibllvmOs.dlopen(canon, flags) }
+        if opened == 0u64 || opened == libllvm_rtld_default() {
+            return LibllvmDlopenResult.Refused { err: LlvmFault { msg: "dlopen refused $display_path" } }
+        }
+        let Option.Some(after) = libllvm_capture_file_key(canon) else {
+            return LibllvmDlopenResult.ChangedAfterOpen { err: LlvmFault { msg: "libLLVM at $display_path changed while loading" } }
+        }
+        if !libllvm_file_key_matches(expected, after) {
+            return LibllvmDlopenResult.ChangedAfterOpen { err: LlvmFault { msg: "libLLVM at $display_path changed while loading" } }
+        }
+        LibllvmDlopenResult.Handle { handle: opened }
+    } else {
+        LibllvmDlopenResult.Refused { err: LlvmFault { msg: "dlopen refused $display_path" } }
+    }
+}
+
+/// Binds LLVM-C symbols on a verified `handle`, releasing an externally pre-loaded probe ref on
+/// failure without poisoning, or returning `FailedPoisoned` (leaving `handle` pinned) for a
+/// freshly loaded image.
+priv fn libllvm_finish_open(handle: u64, move key: LibllvmFileKey, path: str, newly_loaded: bool) -> LibllvmOpenAttempt {
+    match (try { provide { LlvmC } { libllvm_bind_handle(handle, path)? } }) {
+        .Ok(bound) => LibllvmOpenAttempt.Opened { llvm: bound, handle, key: move key, newly_loaded }
+        .Err(err) => if newly_loaded {
+            LibllvmOpenAttempt.FailedPoisoned { err }
+        } else {
+            libllvm_release_module_handle(handle)
+            LibllvmOpenAttempt.FailedClean { err }
+        }
+    }
+}
+
+/// First-load path on Windows (called under `LIBLLVM_LOAD_LOCK`): acquires owned references via
+/// `GetModuleHandleExA("LLVM-C.dll")` and `GetModuleHandleExW` (covering arbitrary basenames) for
+/// externally pre-loaded modules, releasing them on any mismatch/failure without poisoning.
+/// Otherwise opens via `LoadLibraryExW`, fails closed (and poisons) if `GetModuleFileNameW`, file
+/// identity lookup, identity comparison, or symbol binding fails.
+priv fn libllvm_win_open_first(path: str) -> LibllvmOpenAttempt needs { std.os.Libc } {
+    if std.os.target() != std.os.Os.Windows {
+        return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "LoadLibraryExW refused $path" } }
+    }
+    let Option.Some(req_key) = libllvm_capture_file_key(path) else {
+        return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "LoadLibraryExW refused $path" } }
+    }
+    let h_std = libllvm_win_module_handle_owned_a("LLVM-C.dll")
+    let h_path = libllvm_win_module_handle_owned_w(path)
+    let h_req = if h_path != 0u64 {
+        h_path
+    } else if req_key.canonical != path {
+        libllvm_win_module_handle_owned_w(req_key.canonical)
+    } else {
+        0u64
+    }
+    if h_std != 0u64 && h_req != 0u64 && h_std != h_req {
+        libllvm_release_module_handle(h_std)
+        libllvm_release_module_handle(h_req)
+        return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "a different LLVM-C.dll is already loaded; refusing to load $path" } }
+    }
+    if h_std != 0u64 && h_req != 0u64 {
+        // Both probes incremented the same module's refcount; retain a single owned reference.
+        libllvm_release_module_handle(h_std)
+    }
+    let seen_mod = if h_req != 0u64 { h_req } else { h_std }
+    if seen_mod != 0u64 {
+        let Option.Some(loaded_path) = libllvm_win_module_path(seen_mod) else {
+            libllvm_release_module_handle(seen_mod)
+            return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "an already-loaded libLLVM with unknown path is present; refusing to load $path" } }
+        }
+        let Option.Some(loaded_key) = libllvm_capture_file_key(loaded_path) else {
+            libllvm_release_module_handle(seen_mod)
+            return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "libLLVM at $loaded_path is already loaded; refusing to load $path" } }
+        }
+        if !libllvm_file_key_matches(loaded_key, req_key) {
+            libllvm_release_module_handle(seen_mod)
+            return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "libLLVM at $loaded_path is already loaded; refusing to load $path" } }
+        }
+        return libllvm_finish_open(seen_mod, move req_key, path, false)
+    }
+    let opened = libllvm_win_load_dll(path)
+    if opened == 0u64 {
+        return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "LoadLibraryExW refused $path" } }
+    }
+    let Option.Some(after) = libllvm_capture_file_key(path) else {
+        return LibllvmOpenAttempt.FailedPoisoned { err: LlvmFault { msg: "libLLVM at $path changed while loading" } }
+    }
+    if !libllvm_file_key_matches(req_key, after) {
+        return LibllvmOpenAttempt.FailedPoisoned { err: LlvmFault { msg: "libLLVM at $path changed while loading" } }
+    }
+    let Option.Some(mod_path) = libllvm_win_module_path(opened) else {
+        return LibllvmOpenAttempt.FailedPoisoned { err: LlvmFault { msg: "cannot resolve loaded module path after opening $path" } }
+    }
+    let Option.Some(mod_key) = libllvm_capture_file_key(mod_path) else {
+        return LibllvmOpenAttempt.FailedPoisoned { err: LlvmFault { msg: "cannot verify file identity of loaded module $mod_path for $path" } }
+    }
+    if !libllvm_file_key_matches(mod_key, req_key) {
+        return LibllvmOpenAttempt.FailedPoisoned { err: LlvmFault { msg: "libLLVM at $mod_path is already loaded; refusing to load $path" } }
+    }
+    libllvm_finish_open(opened, move req_key, path, true)
+}
+
+/// First-load path on POSIX (called under `LIBLLVM_LOAD_LOCK`): opens and `fstat`s `path` once.
+/// When `LLVMGetVersion` is already externally visible via `RTLD_DEFAULT`, Linux proves mapped-inode
+/// identity via a `link_map`-free `/proc/self/fd` `RTLD_NOW | RTLD_NOLOAD` probe (failing closed if
+/// `/proc/self/fd` is unavailable) and macOS probes `RTLD_LAZY | RTLD_NOLOAD` on the canonical path
+/// plus `dladdr` path identity; in both cases `dlsym(h, "LLVMGetVersion")` must equal the global
+/// symbol, and `dlclose(h)` runs on any failure without poisoning. On a fresh load, POSIX opens the
+/// canonical path via `libllvm_dlopen_checked` so glibc expands `DT_RUNPATH` `$ORIGIN` relative to
+/// the real library rather than `/proc/self/fd`; when `/proc/self/fd` is available Linux then
+/// verifies the mapped handle matches `raw` via a `link_map`-free `RTLD_NOW | RTLD_NOLOAD` probe
+/// (releasing the extra probe reference) and always confirms `opened` directly defines
+/// `LLVMGetVersion` (`link_map::l_addr == dladdr(sym).dli_fbase`). Any failure after `dlopen`
+/// succeeds returns `FailedPoisoned` without unloading `opened` so the caller latches
+/// `LIBLLVM_LOAD_POISONED`.
+priv fn libllvm_posix_open_first(path: str) -> LibllvmOpenAttempt needs { std.os.Libc } {
+    if std.os.target() == std.os.Os.Windows {
+        return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "dlopen refused $path" } }
+    }
+    let fd: std.os.Fd = try {
+        std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+    } catch {
+        std.os.Errno { .. } => return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "dlopen refused $path" } }
+    }
+    defer { std.os.close_quiet(move fd) }
+    let st: std.sys.CStat = try {
+        fd.fstat()?
+    } catch {
+        std.os.Errno { .. } => return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "dlopen refused $path" } }
+    }
+    let Option.Some(req_key) = libllvm_file_key_from_stat(std.sys.stat_meta(st), path) else {
+        return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "dlopen refused $path" } }
+    }
+    let raw = fd.borrow().raw_fd()
+    let has_proc_fd = std.os.linux() && libllvm_exists("/proc/self/fd/$raw")
+    let anywhere = libllvm_rtld_default()
+    let seen = provide { LibllvmOs } { LibllvmOs.dlsym(anywhere, "LLVMGetVersion") }
+    if seen != 0u64 {
+        let Option.Some((loaded_path, seen_fbase)) = libllvm_posix_symbol_info(seen) else {
+            return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "an already-loaded libLLVM with unknown path is present; refusing to load $path" } }
+        }
+        let h: u64 = if std.os.linux() {
+            if !has_proc_fd {
+                return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "libLLVM at $loaded_path is already loaded and /proc/self/fd is unavailable to verify its mapped identity; refusing to load $path" } }
+            }
+            let Option.Some(probed) = libllvm_linux_dlopen_fd(req_key.canonical, raw, LIBLLVM_RTLD_NOW | libllvm_rtld_noload()) else {
+                return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "libLLVM at $loaded_path is already loaded and could not be verified through /proc/self/fd; refusing to load $path" } }
+            }
+            probed
+        } else {
+            provide { LibllvmOs } { LibllvmOs.dlopen(req_key.canonical, LIBLLVM_RTLD_LAZY | libllvm_rtld_noload()) }
+        }
+        if h == 0u64 || h == anywhere {
+            return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "libLLVM at $loaded_path is already loaded; refusing to load $path" } }
+        }
+        let h_sym = provide { LibllvmOs } { LibllvmOs.dlsym(h, "LLVMGetVersion") }
+        // On Linux `dlsym(h, ...)` searches transitive `DT_NEEDED` dependencies; confirm `h`'s own
+        // `link_map::l_addr` matches `dladdr(seen).dli_fbase` so a wrapper `.so` is rejected.
+        let owner_ok = if std.os.linux() {
+            libllvm_linux_owns_fbase(h, seen_fbase)
+        } else {
+            match libllvm_capture_file_key(loaded_path) {
+                Option.Some(loaded_key) => libllvm_file_key_matches(loaded_key, req_key)
+                Option.None => false
+            }
+        }
+        if h_sym != seen || !owner_ok {
+            libllvm_release_module_handle(h)
+            return LibllvmOpenAttempt.FailedClean { err: LlvmFault { msg: "libLLVM at $loaded_path is already loaded; refusing to load $path" } }
+        }
+        // Keep the single pinned `RTLD_NOLOAD` refcount on success; drop it on bind failure.
+        return libllvm_finish_open(h, move req_key, path, false)
+    }
+    let flags = (if std.os.linux() { LIBLLVM_RTLD_NOW } else { LIBLLVM_RTLD_LAZY }) | libllvm_rtld_global()
+    let opened: u64 = match libllvm_dlopen_checked(req_key.canonical, flags, req_key, path) {
+        .Handle { handle } => handle
+        .Refused { err } => return LibllvmOpenAttempt.FailedClean { err }
+        .ChangedAfterOpen { err } => return LibllvmOpenAttempt.FailedPoisoned { err }
+    }
+    if std.os.linux() {
+        if has_proc_fd {
+            if libllvm_linux_verify_fd_handle(opened, req_key.canonical, raw, path) is Option.Some(err) {
+                return LibllvmOpenAttempt.FailedPoisoned { err }
+            }
+        }
+        if libllvm_linux_verify_defining_image(opened, path) is Option.Some(err) {
+            return LibllvmOpenAttempt.FailedPoisoned { err }
+        }
+    }
+    libllvm_finish_open(opened, move req_key, path, true)
+}

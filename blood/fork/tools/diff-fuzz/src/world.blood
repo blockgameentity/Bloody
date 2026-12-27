@@ -1,0 +1,1278 @@
+/// Incremental-vs-fresh world model, isolated child environments, workspace tree edits,
+/// and per-workspace snapshot materialization for `diff-fuzz --incremental`.
+namespace diff_fuzz
+
+priv const MAX_INCREMENTAL_CHAINS: u64 = 1000
+priv const MAX_INCREMENTAL_CHAIN_STEPS: u64 = 256
+priv const MAX_REPLAY_SLEEP_NS: i64 = 60_000_000_000
+
+/// Scalar cache-bypass and verification knobs stripped from `.Fresh` (and from `.Cold` except
+/// `BLOOD_QUERY_V2_COLD=1`) so the fresh oracle stays strictly bypass-free.
+/// `validate_replay_env_edits` in `ablate.blood` also accepts these as scalar `warm_env` keys in
+/// `--replay`, so path-valued knobs belong in [[ORACLE_STRIP_PATH_ENV_KEYS]] instead.
+priv const ORACLE_BYPASS_ENV_KEYS: [str; 7] = [
+    "BLOOD_QUERY_V2_COLD",
+    "BLOOD_QUERY_V2_STRICT",
+    "BLOOD_VERIFY",
+    "BLOOD_VERIFY_INCREMENTAL",
+    "BLOOD_DEV_FRESH",
+    "BLOOD_NO_VERDICT_CACHE",
+    "BLOOD_RT_NOCACHE",
+]
+
+/// Path-valued diagnostic knobs stripped from `.Fresh` and `.Cold` oracle arms without admitting
+/// them to the scalar `--replay` `warm_env` allowlist.
+priv const ORACLE_STRIP_PATH_ENV_KEYS: [str; 1] = [
+    "BLOOD_BUDGET_AUDIT",
+]
+
+@derive(Copy, Eq)
+priv enum OracleMode {
+    Fresh
+    Cold
+    Both
+}
+
+priv fn parse_oracle_mode(raw: str) -> OracleMode fails { Problem } {
+    let trimmed = raw.trim()
+    if trimmed == "fresh" { return .Fresh }
+    if trimmed == "cold" { return .Cold }
+    if trimmed == "both" { return .Both }
+    fail Problem { message: "unknown --oracle '$raw' (expected fresh, cold, or both)" }
+}
+
+priv fn oracle_mode_name(mode: OracleMode) -> str {
+    match mode {
+        .Fresh => "fresh"
+        .Cold => "cold"
+        .Both => "both"
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ArmKind {
+    Warm
+    Fresh
+    Cold
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum ObjectCacheMode {
+    SharedDir
+    DefaultRoot
+    Disabled
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum CacheRootMode {
+    Explicit
+    XdgOnly
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum DaemonMode {
+    Off
+    On
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum WriteMode {
+    Normal
+    Backdate
+    InplaceSameMtime
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum LibKind {
+    Cdylib
+    Staticlib
+}
+
+priv fn lib_kind_name(kind: LibKind) -> str {
+    match kind {
+        .Cdylib => "cdylib"
+        .Staticlib => "staticlib"
+    }
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum StepAction {
+    WipeWorkspaceStore
+    /// Wipes `k2-objects`, host object caches, and `k2-tests` (leaving `k2-verdicts`/`k2-runs`).
+    WipeLocalAndHostObjects
+    RemoveOutput
+    RemoveHeader
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum StepExpect {
+    /// Compiler exits `code(0)` and any built binary/driver exits with a normal `code(N)`.
+    Succeed
+    /// Compiler exits `code(0)` and the built binary traps (`blood trap:` on stderr, non-zero exit).
+    RuntimeTrap
+    /// Compiler exits with a normal non-zero `code(N)` (no signal/timeout) and emits diagnostics.
+    CompileFail
+    /// `blood test` exits with a normal non-zero `code(N)`, `parsed_ok == false`, `failed > 0`,
+    /// `refused == 0`, and no `Crash` verdict.
+    TestFail
+    /// `blood lint --json` produces a parsed report whose exit matches `lint_warnings` (0 or 1).
+    LintReport
+    /// `blood run` exits with a normal `code(N)` matching `expected_exit` (no signal/timeout).
+    RunExit
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum CompareMode {
+    Skip
+    Compare
+    CompareAndDifferFrom(u64)
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum CacheCheck {
+    Any
+    ForbidCached
+    RequireCached(u64)
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum HitCheck {
+    Any
+    RequireSameOutput
+    RequireNewOutput
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum CacheRoutingCheck {
+    HomeEmpty
+    HomeAndXdgEmpty
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum HostRequirement {
+    Any
+    Posix
+    CCompiler
+    LinuxX64
+}
+
+@derive(Copy, Eq)
+priv enum BisectMode {
+    Off
+    On
+}
+
+@derive(Copy, Eq)
+priv enum ShrinkMode {
+    Off
+    On
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum ByteCheckMode {
+    Report
+    Strict
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum TimeoutPhase {
+    Compiler
+    Executable
+    DriverCompile
+    DriverRun
+    TestCase
+}
+
+priv fn timeout_phase_name(phase: TimeoutPhase) -> str {
+    match phase {
+        .Compiler => "compiler"
+        .Executable => "executable"
+        .DriverCompile => "driver_compile"
+        .DriverRun => "driver_run"
+        .TestCase => "test_case"
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CacheLayer {
+    WorkspaceStore
+    HostObjects
+    ObjectReceipts
+    LocalObjects
+    LocalAndHostObjects
+    FinishedProducts
+    PlanSidecars
+    QueryCache
+    SourcesStat
+    TestVerdicts
+    TestRuns
+    TestVerdictsAndRuns
+    TestCache
+    RunCache
+    ToolchainCache
+    ThinLto
+    AllCaches
+    QueryColdEnv
+    DevFreshEnv
+}
+
+priv fn cache_layer_name(layer: CacheLayer) -> str {
+    match layer {
+        .WorkspaceStore => "workspace_store"
+        .HostObjects => "host_objects"
+        .ObjectReceipts => "object_receipts"
+        .LocalObjects => "local_objects"
+        .LocalAndHostObjects => "local_and_host_objects"
+        .FinishedProducts => "finished_products"
+        .PlanSidecars => "plan_sidecars"
+        .QueryCache => "query_cache"
+        .SourcesStat => "sources_stat"
+        .TestVerdicts => "test_verdicts"
+        .TestRuns => "test_runs"
+        .TestVerdictsAndRuns => "test_verdicts_and_runs"
+        .TestCache => "test_cache"
+        .RunCache => "run_cache"
+        .ToolchainCache => "toolchain_cache"
+        .ThinLto => "thinlto"
+        .AllCaches => "all_caches"
+        .QueryColdEnv => "query_cold_env"
+        .DevFreshEnv => "dev_fresh_env"
+    }
+}
+
+@derive(std.Json, Eq)
+priv struct FileEntry {
+    priv path: str
+    priv content: str
+}
+
+priv fn file_entry(path: str, content: str) -> FileEntry {
+    FileEntry { path: path.clone(), content: content.clone() }
+}
+
+@derive(std.Json, Eq)
+priv enum EnvEdit {
+    Set { key: str, value: str }
+    Unset(str)
+}
+
+/// Workspace tree mutation applied before a step runs. File contents are written verbatim without
+/// placeholder expansion. All paths must be normalized, non-escaping relative paths outside
+/// top-level `.blood`; `Patch.deletes` trims trailing `/` and removes files or directory subtrees.
+@derive(Eq)
+priv enum TreeEdit {
+    Keep
+    Replace(Vec<FileEntry>)
+    Patch { writes: Vec<FileEntry>, deletes: Vec<str> }
+}
+
+@derive(std.Json, Eq)
+priv enum StepVerb {
+    Build { entry: str, args: Vec<str>, output_name: str }
+    BuildLib { entry: str, kind: LibKind, args: Vec<str>, output_name: str, header_name: str, driver_c: str }
+    Test(Vec<str>)
+    Run(Vec<str>)
+    Check(Vec<str>)
+    Lint(Vec<str>)
+}
+
+priv fn step_verb_name(verb: StepVerb) -> str {
+    match verb {
+        .Build => "build"
+        .BuildLib => "build_lib"
+        .Test => "test"
+        .Run => "run"
+        .Check => "check"
+        .Lint => "lint"
+    }
+}
+
+@derive(Eq)
+priv struct EditStep {
+    priv label: str
+    priv workspace: str = "ws"
+    priv tree: TreeEdit = .Keep
+    priv write_mode: WriteMode = .Normal
+    priv pre_sleep: Option<std.time.Duration> = .None
+    priv actions: Vec<StepAction> = []
+    priv verb: StepVerb
+    /// Shared compile-input environment edits applied to warm and oracle arms (bypass knobs are
+    /// still stripped from `.Fresh` and `.Cold`).
+    priv env: Vec<EnvEdit> = []
+    /// Warm-only environment edits (such as cache-bypass knobs or alternate warm cache roots).
+    priv warm_env: Vec<EnvEdit> = []
+    priv object_cache: ObjectCacheMode = .SharedDir
+    priv cache_root: CacheRootMode = .Explicit
+    priv daemon: DaemonMode = .Off
+    priv expect: StepExpect = .Succeed
+    priv expected_exit: Option<u8> = .None
+    /// Exit code signaling an unmet fixture precondition (reported as `FIXTURE_WARN`, never
+    /// `MISMATCH`, even if only the warm arm returns it).
+    priv precondition_exit: Option<u8> = .None
+    priv compare: CompareMode = .Skip
+    priv cache_check: CacheCheck = .Any
+    priv hit_check: HitCheck = .Any
+    priv routing_check: Option<CacheRoutingCheck> = .None
+}
+
+@derive(Eq)
+priv struct HistoryCase {
+    priv id: str
+    priv family: str
+    priv description: str
+    priv requirement: HostRequirement = .Any
+    priv steps: Vec<EditStep>
+}
+
+@derive(Copy, Eq)
+priv enum HostPlatform {
+    LinuxX64
+    Other
+}
+
+@derive(Copy, Eq)
+priv enum OutputFormat {
+    Text
+    Json
+}
+
+priv struct HostTools {
+    priv compiler: str
+    priv self_binary: str = "diff-fuzz"
+    priv std_store: str
+    priv c_compiler: str
+    priv path_env: str
+    priv platform: HostPlatform
+}
+
+priv struct IncrementalConfig {
+    priv tools: HostTools
+    priv oracle: OracleMode
+    priv bisect: BisectMode
+    priv shrink: ShrinkMode
+    priv byte_check: ByteCheckMode
+    priv output_format: OutputFormat
+    priv max_shrink_steps: u64
+    priv blood_jobs: u64
+    priv timeout_sec: u64
+    priv seed: u64
+}
+
+priv struct SlotDirs {
+    priv root: str
+    priv home: str
+    priv xdg: str
+    priv blood_cache: str
+    priv objects: str
+    priv packages: str
+    priv temp: str
+    priv runtime: str
+    priv outputs: str
+}
+
+/// Parsed `BLOOD_CACHE_DIR` setting, keeping invalid non-empty overrides distinct from `.Unset` so
+/// [[check_cache_routing]] never treats a rejected override as unset (matching `CacheEnv.select`).
+@derive(Eq)
+priv enum CacheDirOverride {
+    Unset
+    Dir(str)
+    Invalid(str)
+}
+
+/// Cache roots derived directly from a step's resolved child environment (the single source of
+/// truth for routing checks, store discovery, and cache-layer ablation).
+@derive(Eq)
+priv struct EffectiveCacheRoots {
+    priv home: str
+    priv xdg: str
+    priv blood_cache: CacheDirOverride
+    priv objects: Option<str>
+}
+
+priv struct PathContext {
+    priv slot: str
+    priv workspace: str
+    priv output: str
+    priv header: str
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum ReceiptKind {
+    Absent
+    Check
+    Test
+    Lint
+    Malformed
+}
+
+priv fn receipt_kind_name(kind: ReceiptKind) -> str {
+    match kind {
+        .Absent => "absent"
+        .Check => "check"
+        .Test => "test"
+        .Lint => "lint"
+        .Malformed => "malformed"
+    }
+}
+
+@derive(std.Json, Eq)
+priv struct Observation {
+    priv verb: str = ""
+    priv command_exit: str = ""
+    priv timeout: Option<TimeoutPhase> = .None
+    priv receipt_kind: ReceiptKind = .Absent
+    priv parsed_ok: Option<bool> = .None
+    priv command_stdout: str = ""
+    priv command_stderr: str = ""
+    priv diagnostics: Vec<str> = []
+    priv run_exit: str = ""
+    priv run_stdout: str = ""
+    priv run_stderr: str = ""
+    priv driver_compile_exit: str = ""
+    priv header_text: str = ""
+    priv artifact_hash: str = ""
+    priv passed: u64 = 0
+    priv failed: u64 = 0
+    priv skipped: u64 = 0
+    priv refused: u64 = 0
+    priv cached: u64 = 0
+    priv executed: u64 = 0
+    priv test_policy: str = ""
+    priv test_verdicts: Vec<str> = []
+    priv exclusions: Vec<str> = []
+    priv refusals: Vec<str> = []
+    priv lint_count: u64 = 0
+    priv lint_warnings: u64 = 0
+    priv lint_advice: u64 = 0
+    priv lint_findings: Vec<str> = []
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum CaseStatus {
+    Pass
+    Mismatch
+    OracleDiff
+    FixtureWarn
+    Skipped
+    Error
+}
+
+priv fn case_status_name(status: CaseStatus) -> str {
+    match status {
+        .Pass => "PASS"
+        .Mismatch => "MISMATCH"
+        .OracleDiff => "ORACLE_DIFF"
+        .FixtureWarn => "FIXTURE_WARN"
+        .Skipped => "SKIPPED"
+        .Error => "ERROR"
+    }
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum AblationStatus {
+    Fixed
+    StillFails
+    NoTarget
+    Invalid
+    ControlFailed
+    Error
+}
+
+@derive(std.Json, Eq)
+priv struct AblationRecord {
+    priv layer: str
+    priv status: AblationStatus
+    priv detail: str
+}
+
+@derive(std.Json, Eq)
+priv struct StepMismatch {
+    priv step_index: u64
+    priv step_label: str
+    priv diffs: Vec<str>
+    priv cold_vs_fresh: Vec<str> = []
+    priv warm: Observation
+    priv oracle: Observation
+}
+
+@derive(std.Json, Eq)
+priv struct CaseResult {
+    priv id: str
+    priv family: str
+    priv status: CaseStatus
+    priv compared_steps: u64 = 0
+    priv elapsed_ms: u64 = 0
+    priv skip_reason: str = ""
+    priv error: str = ""
+    priv fixture_issues: Vec<str> = []
+    priv byte_diffs: Vec<str> = []
+    priv oracle_diffs: Vec<str> = []
+    priv mismatches: Vec<StepMismatch> = []
+    priv ablations: Vec<AblationRecord> = []
+    priv original_steps: u64 = 0
+    priv shrunk_steps: u64 = 0
+    priv shrink_probes: u64 = 0
+    priv kept_step_indices: Vec<u64> = []
+    priv repro_dir: str = ""
+}
+
+@derive(std.Json, Eq)
+priv struct IncrementalSummary {
+    priv compiler: str
+    priv oracle: str
+    priv seed: u64
+    priv total: u64
+    priv passed: u64
+    priv mismatched: u64
+    priv oracle_diffs: u64
+    priv fixture_warnings: u64
+    priv skipped: u64
+    priv errors: u64
+    priv compared_steps: u64
+    priv byte_diffs: u64
+    priv elapsed_ms: u64
+    priv repro_dir: str
+    priv results: Vec<CaseResult>
+}
+
+/// Fixed past timestamp (2023-11-14T22:13:20Z) used by `WriteMode.Backdate` to place files well
+/// outside any recent-mtime guard window without sleeping.
+priv const BACKDATE_NS: i64 = 1_700_000_000_000_000_000
+
+priv const SLOT_HOME: str = "h"
+priv const SLOT_XDG: str = "x"
+priv const SLOT_BLOOD_CACHE: str = "c"
+priv const SLOT_OBJECTS: str = "o"
+priv const SLOT_PACKAGES: str = "p"
+priv const SLOT_TEMP: str = "t"
+priv const SLOT_RUNTIME: str = "r"
+priv const SLOT_OUTPUTS: str = "u"
+
+/// Single source of truth for per-slot subdirectories, shared by [[slot_dirs_for]],
+/// [[create_slot_dirs]], and replay workspace/cache-root collision checks.
+priv const SLOT_SUBDIRS: [str; 8] = [
+    SLOT_HOME,
+    SLOT_XDG,
+    SLOT_BLOOD_CACHE,
+    SLOT_OBJECTS,
+    SLOT_PACKAGES,
+    SLOT_TEMP,
+    SLOT_RUNTIME,
+    SLOT_OUTPUTS,
+]
+
+priv fn is_reserved_slot_name(name: str) -> bool {
+    for entry in SLOT_SUBDIRS {
+        if std.text.eq_ignore_ascii_case(entry, name) { return true }
+    }
+    false
+}
+
+priv fn is_reserved_workspace_store(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, ".blood")
+}
+
+priv fn slot_dirs_for(root: str) -> SlotDirs {
+    SlotDirs {
+        root: root.clone(),
+        home: std.path.join(root, SLOT_HOME),
+        xdg: std.path.join(root, SLOT_XDG),
+        blood_cache: std.path.join(root, SLOT_BLOOD_CACHE),
+        objects: std.path.join(root, SLOT_OBJECTS),
+        packages: std.path.join(root, SLOT_PACKAGES),
+        temp: std.path.join(root, SLOT_TEMP),
+        runtime: std.path.join(root, SLOT_RUNTIME),
+        outputs: std.path.join(root, SLOT_OUTPUTS),
+    }
+}
+
+priv fn create_slot_dirs(root: str) -> SlotDirs needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(root)?
+    std.sys.Fs.create_dir_mode(root, 0o700)?
+    for leaf in SLOT_SUBDIRS {
+        std.sys.Fs.create_dir_mode(std.path.join(root, leaf), 0o700)?
+    }
+    slot_dirs_for(root)
+}
+
+priv fn step_output_name(verb: StepVerb) -> str {
+    match verb {
+        .Build { output_name, .. } => output_name.clone()
+        .BuildLib { output_name, .. } => output_name.clone()
+        .Test | .Run | .Check | .Lint => ""
+    }
+}
+
+priv fn step_header_name(verb: StepVerb) -> str {
+    match verb {
+        .BuildLib { header_name, .. } => header_name.clone()
+        .Build | .Test | .Run | .Check | .Lint => ""
+    }
+}
+
+/// `--incremental` builds a POSIX-only replacement environment and publishes workspace files via
+/// descriptor-relative `renameat` (`ENOSYS` on Windows and Wasm).
+priv fn incremental_host_supported(os: std.os.Os) -> bool {
+    os is .Linux | .MacOs
+}
+
+/// Expands `{SLOT}` (the only supported placeholder) in step env edits, args, and C drivers.
+/// Workspace `FileEntry.content` is never expanded so materialized snapshots stay step-invariant.
+priv fn expand_placeholders(text: str, context: PathContext) -> str {
+    text.replace("{SLOT}", context.slot)
+}
+
+priv fn env_lookup(entries: [(str, str)], key: str) -> Option<str> {
+    for (entry_key, entry_value) in entries {
+        if entry_key == key { return .Some(entry_value.clone()) }
+    }
+    .None
+}
+
+/// Matches `blood.drive_core.env_value_disabled` (`compiler/drive_core/host.blood`): exact
+/// lowercase `"0"`, `"off"`, or `"none"` after trimming. Blank values return `false` and mean
+/// default/unset (per `compiler/emit/cc/objcache.blood`). Replay never accepts raw
+/// `BLOOD_OBJ_CACHE` overrides; callers use `ObjectCacheMode` instead.
+priv fn is_disabled_cache_value(raw: str) -> bool {
+    let trimmed = raw.trim()
+    trimmed == "0" || trimmed == "off" || trimmed == "none"
+}
+
+/// Local POSIX mirror of `blood.host.cache_override_dir(.Posix, raw)` (pain #5877):
+/// `compiler/host/cache_paths.blood` is `std`-only but lives inside `compiler/package.blood`, so
+/// standalone `tools/diff-fuzz` (no `compiler` dependency; `--incremental` is POSIX-only) cannot
+/// import it directly. Replace with `cache_override_dir(.Posix, raw)` once pain #5877 lands.
+/// Rejects empty values, leading/trailing whitespace before or after stripping trailing `/`, ASCII
+/// control bytes, non-absolute paths, leading `//`, and `.` or `..` segments.
+priv fn parse_posix_cache_override(raw: str) -> Option<str> {
+    if raw.len() == 0 || raw.trim() != raw || raw.starts_with("//") || has_control_byte(raw) { return .None }
+    let stripped = std.path.trim_dir_in(.Posix, raw)
+    if stripped.trim() != stripped || !std.path.is_abs_in(.Posix, stripped) { return .None }
+    let len = stripped.len()
+    let index: u64 = 1
+    while index < len {
+        while index < len && std.path.is_sep_in(.Posix, stripped.byte(index)) {
+            index += 1
+        }
+        let seg_start = index
+        while index < len && !std.path.is_sep_in(.Posix, stripped.byte(index)) {
+            index += 1
+        }
+        let seg_len = index - seg_start
+        if seg_len == 1 && stripped.byte(seg_start) == '.' { return .None }
+        if seg_len == 2 && stripped.byte(seg_start) == '.' && stripped.byte(seg_start + 1) == '.' { return .None }
+    }
+    .Some(stripped)
+}
+
+priv fn effective_cache_roots(entries: [(str, str)]) -> EffectiveCacheRoots {
+    let home = env_lookup(entries, "HOME") ?? ""
+    let xdg = env_lookup(entries, "XDG_CACHE_HOME") ?? ""
+    let blood_cache: CacheDirOverride = match env_lookup(entries, "BLOOD_CACHE_DIR") {
+        .Some(value) if value.len() > 0 => match parse_posix_cache_override(value) {
+            .Some(dir) => .Dir(dir)
+            .None => .Invalid(value)
+        }
+        _ => .Unset
+    }
+    let objects: Option<str> = match env_lookup(entries, "BLOOD_OBJ_CACHE") {
+        .Some(value) if value.trim().len() > 0 && !is_disabled_cache_value(value) => parse_posix_cache_override(value)
+        _ => .None
+    }
+    EffectiveCacheRoots { home, xdg, blood_cache, objects }
+}
+
+priv fn record_effective_roots(mut seen: Vec<EffectiveCacheRoots>, roots: EffectiveCacheRoots) {
+    if !seen.contains(roots) {
+        seen.push(roots.clone())
+    }
+}
+
+priv fn set_env_entry(mut entries: Vec<(str, str)>, key: str, value: str) {
+    for index in 0..entries.len() {
+        if entries[index].0 == key {
+            entries[index] = (key.clone(), value.clone())
+            return
+        }
+    }
+    entries.push((key.clone(), value.clone()))
+}
+
+priv fn remove_env_entry(mut entries: Vec<(str, str)>, key: str) {
+    let kept: Vec<(str, str)> = Vec.with_capacity(entries.len())
+    for (entry_key, entry_value) in entries {
+        if entry_key != key {
+            kept.push((entry_key.clone(), entry_value.clone()))
+        }
+    }
+    entries = kept
+}
+
+priv fn apply_env_edits(mut pairs: Vec<(str, str)>, edits: [EnvEdit], context: PathContext) {
+    for edit in edits {
+        match edit {
+            .Set { key, value } => set_env_entry(mut pairs, key, expand_placeholders(value, context))
+            .Unset(key) => remove_env_entry(mut pairs, key)
+        }
+    }
+}
+
+priv fn format_env_pairs(pairs: [(str, str)]) -> Vec<str> {
+    let formatted: Vec<str> = Vec.with_capacity(pairs.len())
+    for (key, value) in pairs {
+        formatted.push("$key=$value")
+    }
+    formatted
+}
+
+/// Builds the ordered POSIX `(key, value)` replacement child environment used for
+/// `execute_step_with_env`, daemon status/stop queries, and effective cache-root resolution, so no
+/// ambient host `BLOOD_*`, `HOME`, `XDG_*`, `CC`, or cache variable leaks into any arm. Callers are
+/// gated on [[incremental_host_supported]] because Windows host/cache/temp variables are omitted.
+priv fn build_isolated_env_pairs(
+    config: IncrementalConfig,
+    dirs: SlotDirs,
+    context: PathContext,
+    step: EditStep,
+    arm: ArmKind,
+) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    set_env_entry(mut pairs, "PATH", config.tools.path_env)
+    set_env_entry(mut pairs, "LANG", "C.UTF-8")
+    set_env_entry(mut pairs, "LC_ALL", "C.UTF-8")
+    set_env_entry(mut pairs, "HOME", dirs.home)
+    set_env_entry(mut pairs, "XDG_CACHE_HOME", dirs.xdg)
+    if step.cache_root is .Explicit {
+        set_env_entry(mut pairs, "BLOOD_CACHE_DIR", dirs.blood_cache)
+    }
+    set_env_entry(mut pairs, "TMPDIR", dirs.temp)
+    set_env_entry(mut pairs, "XDG_RUNTIME_DIR", dirs.runtime)
+    set_env_entry(mut pairs, "BLOOD_JOBS", "${config.blood_jobs}")
+    if config.tools.std_store.len() > 0 {
+        set_env_entry(mut pairs, "BLOOD_STD_STORE", config.tools.std_store)
+    }
+    // `ObjectCacheMode.Disabled` is a warm-only intervention; oracle arms always get their own
+    // fresh empty object-cache directory (or the default root) with no `BLOOD_OBJ_CACHE=0` bypass.
+    match step.object_cache {
+        .SharedDir => set_env_entry(mut pairs, "BLOOD_OBJ_CACHE", dirs.objects)
+        .Disabled => {
+            if arm is .Warm {
+                set_env_entry(mut pairs, "BLOOD_OBJ_CACHE", "0")
+            } else {
+                set_env_entry(mut pairs, "BLOOD_OBJ_CACHE", dirs.objects)
+            }
+        }
+        .DefaultRoot => ()
+    }
+    // Keep only daemon-allowlisted `BLOOD_*` variables on warm daemon steps so the client does not
+    // silently bypass the daemon into an in-process build. Non-daemon arms (including the fresh
+    // oracle) also set `BLOOD_PKG_CACHE`, `BLOOD_OFFLINE`, `BLOOD_TOOLCHAIN_AUTO`, and a short
+    // worker idle timeout; daemon fixtures have zero external dependencies, so this asymmetry
+    // does not alter compilation inputs.
+    if step.daemon is .On && arm is .Warm {
+        set_env_entry(mut pairs, "BLOOD_DAEMON", "1")
+        set_env_entry(mut pairs, "BLOOD_DAEMON_IDLE_MS", "15000")
+    } else {
+        set_env_entry(mut pairs, "BLOOD_PKG_CACHE", dirs.packages)
+        set_env_entry(mut pairs, "BLOOD_OFFLINE", "1")
+        set_env_entry(mut pairs, "BLOOD_TOOLCHAIN_AUTO", "0")
+        set_env_entry(mut pairs, "BLOOD_WORKER_IDLE_MS", "3000")
+        set_env_entry(mut pairs, "BLOOD_DAEMON", "0")
+    }
+    apply_env_edits(mut pairs, step.env.view_of(), context)
+    match arm {
+        .Warm => apply_env_edits(mut pairs, step.warm_env.view_of(), context)
+        .Fresh | .Cold => {
+            for key in ORACLE_BYPASS_ENV_KEYS {
+                remove_env_entry(mut pairs, key)
+            }
+            for key in ORACLE_STRIP_PATH_ENV_KEYS {
+                remove_env_entry(mut pairs, key)
+            }
+            if env_lookup(pairs.view_of(), "BLOOD_OBJ_CACHE") is .Some(value) && is_disabled_cache_value(value) {
+                set_env_entry(mut pairs, "BLOOD_OBJ_CACHE", dirs.objects)
+            }
+            if arm is .Cold {
+                set_env_entry(mut pairs, "BLOOD_QUERY_V2_COLD", "1")
+            }
+            set_env_entry(mut pairs, "BLOOD_DAEMON", "0")
+            remove_env_entry(mut pairs, "BLOOD_DAEMON_IDLE_MS")
+        }
+    }
+    pairs
+}
+
+/// Environment variable and value set by an env-var [[CacheLayer]] ablation, if any.
+/// Both knobs are read via `blood.drive_core.env_is_one` (`== "1"`, `compiler/drive_core/host.blood`).
+priv fn env_ablation_override(layer: CacheLayer) -> Option<(str, str)> {
+    match layer {
+        .QueryColdEnv => .Some(("BLOOD_QUERY_V2_COLD", "1"))
+        .DevFreshEnv => .Some(("BLOOD_DEV_FRESH", "1"))
+        .WorkspaceStore | .HostObjects | .ObjectReceipts | .LocalObjects |
+        .LocalAndHostObjects | .FinishedProducts | .PlanSidecars | .QueryCache |
+        .SourcesStat | .TestVerdicts | .TestRuns | .TestVerdictsAndRuns | .TestCache |
+        .RunCache | .ToolchainCache | .ThinLto | .AllCaches => .None
+    }
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+}
+
+priv const MAX_ATOMIC_TEMP_ATTEMPTS: u64 = 64
+
+/// Local `DirFd`-relative exclusive-temp staging (pain #5639): `std.sys.AtomicFile` is
+/// path-based only, and standalone `tools/diff-fuzz` builds against the released `std-store`.
+/// Replace with the shared `std` helper once pain #5639 lands in a released `std-store`.
+priv fn open_exclusive_temp_at(
+    parent: std.os.DirFd,
+    leaf: str,
+    full_path: str,
+) -> (str, std.os.Fd) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(leaf)
+    let flags = std.sys.open_flags(.CreateNew) | std.os.o_nofollow()
+    for attempt in 0..MAX_ATOMIC_TEMP_ATTEMPTS {
+        let tmp_name = std.os.temp_name("", leaf, pid, std.u64.wrapping_add(seed, attempt))
+        match try parent.open_at_bytes(tmp_name, flags, 0o644) {
+            .Ok(fd) => return (tmp_name, move fd)
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.EEXIST { fail std.sys.io_of(code, full_path) }
+            }
+        }
+    }
+    fail std.sys.io(.Exists, full_path)
+}
+
+priv fn replace_leaf_atomic_at(
+    parent: std.os.DirFd,
+    leaf: str,
+    full_path: str,
+    bytes: [u8],
+    mtime: Option<std.time.Timestamp>,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let (tmp_name, tmp_fd) = open_exclusive_temp_at(parent, leaf, full_path)?
+    errdefer {
+        // Best-effort cleanup of the unpublished sibling temp; keep the primary failure.
+        let _ = try parent.unlink_at(tmp_name, 0)
+    }
+    let wrote = try {
+        std.sys.Fs.write_all(tmp_fd, bytes)?
+        if mtime is .Some(ts) {
+            std.sys.Fs.set_times_fd(tmp_fd, .Omit, .At(ts))?
+        }
+    }
+    let closed = try std.sys.Fs.close(move tmp_fd)
+    if wrote is .Err(err) { fail err.with_path(full_path) }
+    if closed is .Err(err) { fail err.with_path(full_path) }
+    if (try parent.rename_at_bytes(tmp_name, parent, leaf)) is .Err(std.os.Errno { code }) {
+        if code != std.os.EISDIR { fail std.sys.io_of(code, full_path) }
+        if (try parent.remove_tree_at_bytes(leaf)) is .Err(std.os.Errno { code: rm_code }) {
+            if rm_code != std.os.ENOENT && rm_code != std.os.ENOTDIR {
+                fail std.sys.io_of(rm_code, full_path)
+            }
+        }
+        if (try parent.rename_at_bytes(tmp_name, parent, leaf)) is .Err(std.os.Errno { code: retry_code }) {
+            fail std.sys.io_of(retry_code, full_path)
+        }
+    }
+}
+
+priv fn regular_fd_matches(
+    fd: std.os.Fd,
+    st: std.sys.Stat,
+    bytes: [u8],
+    full_path: str,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if st.len != bytes.len { return false }
+    try {
+        let existing = std.sys.Fs.read_regular_bounded_fd(fd, bytes.len)?
+        std.bytes.eq(existing.view_of(), bytes)
+    } catch {
+        err => {
+            // Concurrent growth past `bytes.len` reports `Invalid`; treat as differing.
+            if err.kind is .Invalid { return false }
+            fail err.with_path(full_path)
+        }
+    }
+}
+
+/// Writes `content` to `full_path` strictly beneath `slot_root` using descriptor-relative
+/// `O_NOFOLLOW` traversal (POSIX-only; expects host `std.sys.SystemFs` descriptors). Refuses
+/// symlinked ancestor directories, never follows or blocks on a symlink or special file at the
+/// leaf, and replaces any non-regular leaf via a staged sibling temp file and `renameat` (removing
+/// an existing directory subtree first on `EISDIR`).
+priv fn write_workspace_file(
+    slot_root: str,
+    full_path: str,
+    content: str,
+    mode: WriteMode,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let .Some(segments) = slot_relative_segments(slot_root, full_path) else {
+        fail std.sys.io(.Invalid, full_path)
+    }
+    let parent = ensure_slot_dir_nofollow(slot_root, segments.view_of(), segments.len() - 1)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let leaf = segments[segments.len() - 1]
+    let bytes: [u8] = content
+    if mode is .Backdate {
+        replace_leaf_atomic_at(parent, leaf, full_path, bytes, .Some(std.time.Timestamp { ns: BACKDATE_NS }))?
+        return
+    }
+    let is_regular = match try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(raw) => std.sys.stat_meta(raw).kind is .File
+        .Err(std.os.Errno { code }) => {
+            if code != std.os.ENOENT { fail std.sys.io_of(code, full_path) }
+            false
+        }
+    }
+    if is_regular {
+        let flags = if mode is .InplaceSameMtime {
+            std.sys.open_flags(.ReadWriteNoFollow) | std.os.O_NONBLOCK
+        } else {
+            std.sys.open_flags(.ReadNonBlockNoFollow)
+        }
+        match try parent.open_at_bytes(leaf, flags, 0) {
+            .Ok(fd) => {
+                defer std.sys.Fs.close_quiet(move fd)
+                let st = try { std.sys.Fs.stat_fd(fd)? } catch { err => fail err.with_path(full_path) }
+                if st.kind is .File {
+                    if regular_fd_matches(fd, st, bytes, full_path)? { return }
+                    if mode is .InplaceSameMtime {
+                        try {
+                            let _ = std.sys.Fs.write_at(fd, 0, bytes)?
+                            std.sys.Fs.truncate(fd, bytes.len)?
+                            std.sys.Fs.set_times_fd(fd, .Omit, .At(st.modified))?
+                        } catch {
+                            err => fail err.with_path(full_path)
+                        }
+                        return
+                    }
+                }
+            }
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.ENOENT && code != std.os.ELOOP && code != std.os.EISDIR {
+                    fail std.sys.io_of(code, full_path)
+                }
+            }
+        }
+    }
+    replace_leaf_atomic_at(parent, leaf, full_path, bytes, .None)?
+}
+
+priv fn collect_relative_files(mut found: Vec<str>, slot_root: str, root: str, prefix: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    let current = if prefix.len() == 0 { root.clone() } else { std.path.join(root, prefix) }
+    let .Some(entries) = list_slot_dir_nofollow(slot_root, current)? else { return }
+    for entry in entries {
+        if prefix.len() == 0 && is_reserved_workspace_store(entry.name) { continue }
+        let relative = if prefix.len() == 0 { entry.name.clone() } else { "$prefix/${entry.name}" }
+        match entry.kind {
+            .Dir => collect_relative_files(mut found, slot_root, root, relative)?
+            .File | .Symlink | .Other => found.push(relative)
+        }
+    }
+}
+
+priv fn prune_empty_dirs(slot_root: str, root: str, prefix: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    let current = if prefix.len() == 0 { root.clone() } else { std.path.join(root, prefix) }
+    let .Some(entries) = list_slot_dir_nofollow(slot_root, current)? else { return }
+    for entry in entries {
+        if prefix.len() == 0 && is_reserved_workspace_store(entry.name) { continue }
+        if entry.kind is .Dir {
+            let relative = if prefix.len() == 0 { entry.name.clone() } else { "$prefix/${entry.name}" }
+            prune_empty_dirs(slot_root, root, relative)?
+            let child = std.path.join(root, relative)
+            if list_slot_dir_nofollow(slot_root, child)? is .Some(remaining) && remaining.len() == 0 {
+                let _ = remove_tree_if_present(slot_root, child)?
+            }
+        }
+    }
+}
+
+priv fn validate_workspace_file_rel(relative: str) fails { std.sys.IoError } {
+    if relative.len() == 0 {
+        fail std.sys.io(.Invalid, relative)
+    }
+    let segments = relative.split("/")
+    for index in 0..segments.len() {
+        let segment = segments[index]
+        if !is_safe_single_name(segment) || (index == 0 && is_reserved_workspace_store(segment)) {
+            fail std.sys.io(.Invalid, relative)
+        }
+    }
+}
+
+priv fn normalize_workspace_delete_rel(relative: str) -> str fails { std.sys.IoError } {
+    let end = relative.len()
+    while end > 0 && relative.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        fail std.sys.io(.Invalid, relative)
+    }
+    let trimmed = relative[0..end].clone()
+    try {
+        validate_workspace_file_rel(trimmed)?
+    } catch {
+        _ => fail std.sys.io(.Invalid, relative)
+    }
+    trimmed
+}
+
+/// Rejects `WriteMode` values that cannot survive lowering `.Keep`/`.Patch` to `.Replace` without
+/// rewriting untouched files. `.Backdate` unconditionally rewrites and resets mtime on every file,
+/// so it is restricted to `.Replace`; `.Keep` writes nothing, so it requires `.Normal`.
+priv fn validate_tree_write_mode(edit: TreeEdit, mode: WriteMode, label: str) fails { std.sys.IoError } {
+    match mode {
+        .Normal => ()
+        .Backdate => {
+            if !(edit is .Replace) {
+                fail std.sys.io(.Invalid, "$label: WriteMode.Backdate requires TreeEdit.Replace")
+            }
+        }
+        .InplaceSameMtime => {
+            if edit is .Keep {
+                fail std.sys.io(.Invalid, "$label: WriteMode.InplaceSameMtime cannot be used with TreeEdit.Keep")
+            }
+        }
+    }
+}
+
+priv fn has_ancestor_in(path: str, roots: Set<str>) -> bool {
+    if roots.len() == 0 { return false }
+    for index in 0..path.len() {
+        if path.byte(index) == '/' && roots.contains_str(path[0..index]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_self_or_ancestor_in(path: str, roots: Set<str>) -> bool {
+    roots.contains_str(path) || has_ancestor_in(path, roots)
+}
+
+priv fn has_live_file_ancestor(path: str, snapshot: Map<str, str>, deleted: Set<str>) -> bool {
+    if snapshot.len() == 0 { return false }
+    for index in 0..path.len() {
+        if path.byte(index) == '/' {
+            let prefix = path[0..index]
+            if deleted.contains_str(prefix) { return false }
+            if snapshot.contains_str(prefix) { return true }
+        }
+    }
+    false
+}
+
+/// Validates every write path and rejects a path placed beneath an earlier file write in the same
+/// edit (matching `ensure_slot_dir_nofollow` failing `ENOTDIR` on disk). A later write to an
+/// ancestor path is allowed and replaces the earlier subtree.
+priv fn validate_write_paths(writes: [FileEntry]) -> Set<str> fails { std.sys.IoError } {
+    let written = Set.new<str>()
+    for item in writes {
+        validate_workspace_file_rel(item.path)?
+        if has_ancestor_in(item.path, written) {
+            fail std.sys.io(.NotDir, item.path)
+        }
+        let _ = written.insert(item.path.clone())
+    }
+    written
+}
+
+/// Inserts `writes` in reverse so later duplicates and file-over-directory writes shadow earlier
+/// entries in `O(|writes| * depth)` without cloning or scanning the existing snapshot.
+priv fn insert_writes_last_wins(mut snapshot: Map<str, str>, writes: [FileEntry]) {
+    let seen = Set.new<str>()
+    let index = writes.len()
+    while index > 0 {
+        index -= 1
+        let item = writes[index]
+        if has_self_or_ancestor_in(item.path, seen) { continue }
+        let _ = seen.insert(item.path.clone())
+        snapshot.insert(item.path.clone(), item.content.clone())
+    }
+}
+
+/// Validates `files` and collapses duplicate or shadowed child-then-file writes to the surviving
+/// last-wins map so [[apply_tree_edit]] and [[apply_edit_to_snapshot]] agree on `.Replace`.
+priv fn normalize_replace_writes(files: [FileEntry]) -> Map<str, str> fails { std.sys.IoError } {
+    let _ = validate_write_paths(files)?
+    let effective = Map.new<str, str>()
+    insert_writes_last_wins(mut effective, files)
+    effective
+}
+
+priv fn normalize_delete_paths(deletes: [str]) -> Vec<str> fails { std.sys.IoError } {
+    let normalized: Vec<str> = Vec.with_capacity(deletes.len())
+    for relative in deletes {
+        normalized.push(normalize_workspace_delete_rel(relative)?)
+    }
+    normalized
+}
+
+priv fn apply_tree_edit(
+    workspace_dir: str,
+    edit: TreeEdit,
+    mode: WriteMode,
+    context: PathContext,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    validate_tree_write_mode(edit, mode, workspace_dir)?
+    let .Some(ws_segments) = slot_relative_segments(context.slot, workspace_dir) else {
+        fail std.sys.io(.Invalid, workspace_dir)
+    }
+    let replace_map = Map.new<str, str>()
+    let normalized_deletes: Vec<str> = []
+    match edit {
+        .Keep => ()
+        .Replace(files) => {
+            replace_map = normalize_replace_writes(files.view_of())?
+        }
+        .Patch { writes, deletes } => {
+            normalized_deletes = normalize_delete_paths(deletes.view_of())?
+            let _ = validate_write_paths(writes.view_of())?
+        }
+    }
+    let ws_fd = ensure_slot_dir_nofollow(context.slot, ws_segments.view_of(), ws_segments.len())?
+    std.os.DirFd.close_quiet(move ws_fd)
+    match edit {
+        .Keep => ()
+        .Replace(_) => {
+            let existing: Vec<str> = []
+            collect_relative_files(mut existing, context.slot, workspace_dir, "")?
+            for relative in existing {
+                if !replace_map.contains_str(relative) {
+                    let _ = remove_tree_if_present(context.slot, std.path.join(workspace_dir, relative))?
+                }
+            }
+            prune_empty_dirs(context.slot, workspace_dir, "")?
+            for item in snapshot_entries(replace_map) {
+                write_workspace_file(context.slot, std.path.join(workspace_dir, item.path), item.content, mode)?
+            }
+        }
+        .Patch { writes, .. } => {
+            for trimmed in normalized_deletes {
+                let target = std.path.join(workspace_dir, trimmed)
+                let _ = remove_tree_if_present(context.slot, target)?
+            }
+            prune_empty_dirs(context.slot, workspace_dir, "")?
+            for item in writes {
+                write_workspace_file(context.slot, std.path.join(workspace_dir, item.path), item.content, mode)?
+            }
+        }
+    }
+}
+
+priv fn apply_edit_to_snapshot(mut snapshot: Map<str, str>, edit: TreeEdit) fails { std.sys.IoError } {
+    match edit {
+        .Keep => ()
+        .Replace(files) => {
+            snapshot = normalize_replace_writes(files.view_of())?
+        }
+        .Patch { writes, deletes } => {
+            // Validate all delete and write paths before checking live file ancestors so error
+            // precedence and in-order delete semantics match apply_tree_edit on disk.
+            let normalized_deletes = normalize_delete_paths(deletes.view_of())?
+            let written = validate_write_paths(writes.view_of())?
+            let deleted = Set.new<str>()
+            for trimmed in move normalized_deletes {
+                if has_live_file_ancestor(trimmed, snapshot, deleted) {
+                    fail std.sys.io(.NotDir, trimmed)
+                }
+                let _ = deleted.insert(trimmed)
+            }
+            for item in writes {
+                if has_live_file_ancestor(item.path, snapshot, deleted) {
+                    fail std.sys.io(.NotDir, item.path)
+                }
+            }
+            let to_remove: Vec<str> = []
+            for key in snapshot.keys_view() {
+                if has_self_or_ancestor_in(key, deleted) || has_ancestor_in(key, written) {
+                    to_remove.push(key.clone())
+                }
+            }
+            for key in to_remove {
+                let _ = snapshot.remove(key)
+            }
+            insert_writes_last_wins(mut snapshot, writes.view_of())
+        }
+    }
+}
+
+priv fn snapshot_entries(snapshot: Map<str, str>) -> Vec<FileEntry> {
+    let keys = snapshot.keys()
+    keys.sort()
+    let entries: Vec<FileEntry> = Vec.with_capacity(keys.len())
+    for key in keys {
+        if snapshot.get_cloned(key) is .Some(content) {
+            entries.push(FileEntry { path: key.clone(), content })
+        }
+    }
+    entries
+}
+
+/// Converts every step's `TreeEdit` into a self-contained `TreeEdit.Replace` snapshot of that
+/// step's workspace so `ddmin` can drop arbitrary prefix steps while keeping every remaining step
+/// (and the final failing step's oracle tree) exact. Rejects invalid relative paths and
+/// `WriteMode` combinations forbidden by [[validate_tree_write_mode]]. `.InplaceSameMtime` on
+/// `.Patch` skips unchanged regular files in unshrunk replay; if `ddmin` drops an earlier edit to
+/// another file, the next kept `.InplaceSameMtime` step also updates that differing file in place
+/// (and saved repros record the same materialized step).
+priv fn materialize_steps(steps: [EditStep]) -> Vec<EditStep> fails { std.sys.IoError } {
+    let workspaces = Map.new<str, Map<str, str>>()
+    let out: Vec<EditStep> = Vec.with_capacity(steps.len())
+    for step in steps {
+        validate_tree_write_mode(step.tree, step.write_mode, "step '${step.label}'")?
+        let current = workspaces.get_cloned(step.workspace) ?? Map.new<str, str>()
+        apply_edit_to_snapshot(mut current, step.tree)?
+        let files = snapshot_entries(current)
+        workspaces.insert(step.workspace.clone(), current)
+        out.push(EditStep { tree: .Replace(files), ..step.clone() })
+    }
+    out
+}
+
+priv fn remap_compare_mode(mode: CompareMode, chosen: [u64], slot: u64) -> CompareMode {
+    match mode {
+        .Skip => .Skip
+        .Compare => .Compare
+        .CompareAndDifferFrom(earlier) => {
+            for candidate_slot in 0..slot {
+                if chosen[candidate_slot] == earlier {
+                    return .CompareAndDifferFrom(candidate_slot)
+                }
+            }
+            .Compare
+        }
+    }
+}
+
+priv fn select_steps_by_indices(materialized: [EditStep], chosen: [u64]) -> Vec<EditStep> {
+    let out: Vec<EditStep> = Vec.with_capacity(chosen.len())
+    for slot in 0..chosen.len() {
+        let step = materialized[chosen[slot]].clone()
+        step.compare = remap_compare_mode(step.compare, chosen, slot)
+        out.push(step)
+    }
+    out
+}
+
+priv fn select_materialized_steps(materialized: [EditStep], kept_prefix: [u64], fail_index: u64) -> Vec<EditStep> {
+    let chosen: Vec<u64> = Vec.with_capacity(kept_prefix.len() + 1)
+    for index in kept_prefix {
+        if index < fail_index {
+            chosen.push(index)
+        }
+    }
+    chosen.push(fail_index)
+    select_steps_by_indices(materialized, chosen.view_of())
+}
+
+priv fn workspace_snapshot_at(materialized: [EditStep], index: u64) -> Vec<FileEntry> {
+    match materialized[index].tree {
+        .Replace(files) => files.clone()
+        .Keep | .Patch => []
+    }
+}

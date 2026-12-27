@@ -1,0 +1,295 @@
+namespace blood.link;
+
+/// First-seen map over a string pool: text -> its first index.
+pub fn string_index(texts: Vec<str>) -> Map<str,u64> {
+    let index: Map<str,u64> = Map.with_capacity<str,u64>(texts.len())
+    for i in 0..texts.len() { let _ = index.ensure_str(texts[i], i) }
+    index
+}
+
+/// The pool index of `text`, appending it when the pool lacks it; existing indices never move.
+priv fn frame_string(mut strings: Vec<str>, mut index: Map<str,u64>, text: str) -> u64 {
+    let i = strings.len()
+    let slot = index.ensure_str(text, i)
+    let got = index.values_view()[slot]
+    if got == i { strings.push(text.clone()) }
+    got
+}
+
+/// The pool index of `text` backed by a `compiler.TableIndex`, syncing any external appends first
+/// (first-wins) and appending `text` once on miss without duplicating it in a side map.
+priv fn frame_string_table(mut strings: Vec<str>, mut index: compiler.TableIndex, text: str) -> u64 {
+    index.sync<str>(strings)
+    match index.lookup<str>(strings, text) {
+        Option.Some(id) => id
+        Option.None => index.intern<str>(mut strings, text.clone())
+    }
+}
+
+@inline
+priv fn edge_count(t: compiler.BirTerminator) -> u64 {
+    match t { compiler.BirTerminator.Branch => 2, compiler.BirTerminator.Switch { cases } => cases.len() + 1, compiler.BirTerminator.Jump | compiler.BirTerminator.Return | compiler.BirTerminator.Trap | compiler.BirTerminator.Interrupt => 1 }
+}
+
+/// One backwards last-use step over a register liveness row: `def` ends here, and a read
+/// not live after this instruction is its last use.
+priv fn counted_kills(mut live: Vec<bool>, reads: Vec<u32>, def: Option<u32>) -> compiler.InstOwnership {
+    let dead_uses: Vec<u32> = []
+    let single_use_dead: Vec<u32> = []
+    let unused_def: Option<u32> = Option.None
+    if def is .Some(value) {
+        if !live[value.to_u64()] { unused_def = def }
+        live[value.to_u64()] = false
+    }
+    for i in 0..reads.len() {
+        let r = reads[i]
+        if !live[r.to_u64()] {
+            dead_uses.push(r)
+            let single: bool = for j in i + 1..reads.len() { if r == reads[j] { break false } } else { true }
+            if single { single_use_dead.push(r) }
+            live[r.to_u64()] = true
+        }
+    }
+    compiler.InstOwnership { dead_uses, single_use_dead, unused_def, changes: [] }
+}
+
+priv fn exact_place(p: compiler.BirPlace, frames: compiler.BirFrames) -> bool {
+    p.root.to_u64() < frames.slots.len() && for proj in p.projections {
+        if proj is compiler.BirProj.Index { index } { if index.to_u64() >= frames.regs.len() { break false } }
+    } else { true }
+}
+
+priv fn exact_mem(m: compiler.BirMem, frames: compiler.BirFrames) -> bool {
+    match m {
+        compiler.BirMem.Root { at } => exact_place(at, frames),
+        compiler.BirMem.Through { at, loan, path } => loan < frames.loans && exact_place(at, frames) && for proj in path { if proj is compiler.BirProj.Index { break false } } else { true },
+    }
+}
+
+priv fn exact_optional(id: Option<u32>, n: u64) -> bool { match id { .None => true, .Some(value) => value.to_u64() < n } }
+
+priv fn exact_input(u: compiler.BirValueUse, frames: compiler.BirFrames) -> bool {
+    let i = compiler.operand_reg(u).to_u64()
+    i < frames.regs.len() && (!(u is compiler.BirValueUse.Consume) || frames.regs[i] is compiler.BirRegOwn.Owned)
+}
+
+@derive(Copy)
+priv enum OwnSite { Body, Effect }
+
+priv fn exact_own(op: compiler.OwnershipOp, frames: compiler.BirFrames, site: OwnSite) -> bool {
+    if site is OwnSite.Effect && !(op is compiler.OwnershipOp.Lend || op is compiler.OwnershipOp.LendValue || op is compiler.OwnershipOp.End) { false } else {
+        match op {
+            compiler.OwnershipOp.Read { dst, access, loan } => loan < frames.loans && dst.to_u64() < frames.regs.len() && (match frames.regs[dst.to_u64()] { compiler.BirRegOwn.Borrowed { loan: id } => id == loan, compiler.BirRegOwn.Plain | compiler.BirRegOwn.Owned | compiler.BirRegOwn.Static => false }) && exact_mem(access, frames),
+            compiler.OwnershipOp.Copy { dst, access } | compiler.OwnershipOp.Take { dst, access } => dst.to_u64() < frames.regs.len() && exact_mem(access, frames),
+            compiler.OwnershipOp.CopyReg { dst, src } => dst.to_u64() < frames.regs.len() && exact_input(src, frames) && !(src is compiler.BirValueUse.Consume) && (src is compiler.BirValueUse.Acquire) == (frames.regs[dst.to_u64()] is compiler.BirRegOwn.Owned),
+            compiler.OwnershipOp.Lend { loan, access, parent } => loan < frames.loans && exact_optional(parent, frames.loans.to_u64()) && exact_mem(access, frames),
+            compiler.OwnershipOp.LendValue { loan, src, parent } => loan < frames.loans && src.to_u64() < frames.regs.len() && exact_optional(parent, frames.loans.to_u64()),
+            compiler.OwnershipOp.End { loan } => loan < frames.loans,
+            compiler.OwnershipOp.Fill { access, src } | compiler.OwnershipOp.Replace { access, src } => exact_mem(access, frames) && !(src is compiler.BirValueUse.Inspect) && exact_input(src, frames),
+            compiler.OwnershipOp.Drop { access, flag, reuse } => exact_mem(access, frames) && exact_optional(flag, frames.flags.len()) && exact_optional(reuse, frames.tokens.to_u64()),
+            compiler.OwnershipOp.DropValue { src } => src is compiler.BirValueUse.Consume && exact_input(src, frames),
+            compiler.OwnershipOp.ScopeEnd { slots } => for s in slots { if s.to_u64() >= frames.slots.len() { break false } } else { true },
+            compiler.OwnershipOp.BeginEdit { dst, access, pair } => dst.to_u64() < frames.regs.len() && exact_mem(access, frames) && pair < frames.pairs,
+            compiler.OwnershipOp.CommitEdit { pair, access, src } => pair < frames.pairs && exact_mem(access, frames) && !(src is compiler.BirValueUse.Inspect) && exact_input(src, frames),
+        }
+    }
+}
+
+priv fn frame_intern_strings(f: compiler.BirFunction, mut strings: Vec<str>, mut index: Map<str,u64>) {
+    if f.export_name is .Some(value) { let _ = frame_string(mut strings, mut index, value) }
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            match f.blocks[bi].insts[ii].op {
+                compiler.BirOp.StrConst { value } => { let _ = frame_string(mut strings, mut index, value) }
+                compiler.BirOp.CCall { sig } => { let _ = frame_string(mut strings, mut index, sig.symbol) }
+                _ => ()
+            }
+        }
+    }
+}
+
+// Parallel to `frame_intern_strings` while `pub` `write_*_indexed` and remaining `Map<str, u64>` callers exist.
+priv fn frame_intern_strings_table(f: compiler.BirFunction, mut strings: Vec<str>, mut index: compiler.TableIndex) {
+    if f.export_name is .Some(value) { let _ = frame_string_table(mut strings, mut index, value) }
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            match f.blocks[bi].insts[ii].op {
+                compiler.BirOp.StrConst { value } => { let _ = frame_string_table(mut strings, mut index, value) }
+                compiler.BirOp.CCall { sig } => { let _ = frame_string_table(mut strings, mut index, sig.symbol) }
+                _ => ()
+            }
+        }
+    }
+}
+
+
+@derive(Copy)
+priv struct ExactCheck { slots_dirty: bool, has_strings: bool, total_insts: u64 }
+
+priv fn slot_own_eq(a: compiler.BirSlotOwn, b: compiler.BirSlotOwn) -> bool {
+    match (a, b) {
+        (compiler.BirSlotOwn.Ordinary, compiler.BirSlotOwn.Ordinary) => true
+        (compiler.BirSlotOwn.Lexical, compiler.BirSlotOwn.Lexical) => true
+        (compiler.BirSlotOwn.LendingTemp { loan: la }, compiler.BirSlotOwn.LendingTemp { loan: lb }) => la == lb
+        (compiler.BirSlotOwn.CellDrop, compiler.BirSlotOwn.CellDrop) => true
+        _ => false
+    }
+}
+
+priv fn validate_exact_frames(f: compiler.BirFunction, frames: compiler.BirFrames) -> ExactCheck fails { std.Malformed } {
+    let .Some(c) = f.counted else { fail std.Malformed { at: 0 } }
+    if frames.slots.len() != f.slots.len() || frames.regs.len() != f.reg_types.len() || frames.blocks.len() != f.blocks.len() { fail std.Malformed { at: 0 } }
+    if !compiler.counted_bounds_ok(c, f) { fail std.Malformed { at: 0 } }
+    let slots_dirty = false
+    for i in 0..frames.slots.len() {
+        let mode = frames.slots[i]
+        if c.slots[i].borrowed != (mode is compiler.BirSlotOwn.LendingTemp) { fail std.Malformed { at: i } }
+        if mode is compiler.BirSlotOwn.LendingTemp { loan } && (loan >= frames.loans || !(f.slots[i].kind is compiler.BirSlotKind.Temp)) { fail std.Malformed { at: i } }
+        if mode is compiler.BirSlotOwn.CellDrop && !(f.slots[i].kind is compiler.BirSlotKind.Temp) { fail std.Malformed { at: i } }
+        if !slot_own_eq(f.slots[i].ownership, mode) { slots_dirty = true }
+    }
+    for i in 0..frames.regs.len() {
+        let mode = frames.regs[i]
+        if c.regs[i].borrowed != (mode is compiler.BirRegOwn.Static || mode is compiler.BirRegOwn.Borrowed) { fail std.Malformed { at: i } }
+        if mode is compiler.BirRegOwn.Borrowed { loan } && loan >= frames.loans { fail std.Malformed { at: i } }
+    }
+    for i in 0..frames.flags.len() { if !exact_place(frames.flags[i], frames) { fail std.Malformed { at: 0 } } }
+    let has_strings = f.export_name is Option.Some
+    let total_insts: u64 = 0
+    for bi in 0..f.blocks.len() {
+        let n_insts = f.blocks[bi].insts.len()
+        total_insts = total_insts + n_insts
+        if frames.blocks[bi].insts.len() != n_insts || frames.blocks[bi].edges.len() != edge_count(f.blocks[bi].term) { fail std.Malformed { at: bi } }
+        for ii in 0..n_insts {
+            for k in 0..frames.blocks[bi].insts[ii].before.len() { if !exact_own(frames.blocks[bi].insts[ii].before[k], frames, OwnSite.Effect) { fail std.Malformed { at: ii } } }
+            match f.blocks[bi].insts[ii].ownership {
+                .Some(value) => {
+                    if !exact_own(value, frames, OwnSite.Body) { fail std.Malformed { at: ii } }
+                    if !has_strings {
+                        match f.blocks[bi].insts[ii].op {
+                            compiler.BirOp.StrConst | compiler.BirOp.CCall => { has_strings = true }
+                            _ => ()
+                        }
+                    }
+                }
+                .None => {
+                    match f.blocks[bi].insts[ii].op {
+                        compiler.BirOp.Copy | compiler.BirOp.LoadPlace | compiler.BirOp.TakeSlot | compiler.BirOp.DropSlot => fail std.Malformed { at: ii }
+                        compiler.BirOp.StrConst | compiler.BirOp.CCall => { has_strings = true }
+                        _ => ()
+                    }
+                }
+            }
+            for k in 0..frames.blocks[bi].insts[ii].after.len() { if !exact_own(frames.blocks[bi].insts[ii].after[k], frames, OwnSite.Effect) { fail std.Malformed { at: ii } } }
+        }
+        match f.blocks[bi].term {
+            compiler.BirTerminator.Return { value, .. } => {
+                let u = frames.blocks[bi].result ?? fail std.Malformed { at: bi }
+                if compiler.operand_reg(u) != value || !exact_input(u, frames) || u is compiler.BirValueUse.Acquire { fail std.Malformed { at: bi } }
+                let mode = frames.regs[value.to_u64()]
+                if (mode is compiler.BirRegOwn.Owned) != (u is compiler.BirValueUse.Consume) { fail std.Malformed { at: bi } }
+            }
+            compiler.BirTerminator.Jump | compiler.BirTerminator.Branch | compiler.BirTerminator.Switch | compiler.BirTerminator.Trap | compiler.BirTerminator.Interrupt => if frames.blocks[bi].result is Option.Some { fail std.Malformed { at: bi } }
+        }
+        for ei in 0..frames.blocks[bi].edges.len() {
+            for k in 0..frames.blocks[bi].edges[ei].len() { if !exact_own(frames.blocks[bi].edges[ei][k], frames, OwnSite.Effect) { fail std.Malformed { at: bi } } }
+        }
+    }
+    ExactCheck { slots_dirty, has_strings, total_insts }
+}
+
+priv fn pack_exact_frames(move f: compiler.BirFunction, move frames: compiler.BirFrames, chk: ExactCheck, cap_hint: u64) -> (compiler.BirFunction, Vec<u8>) {
+    if chk.slots_dirty {
+        for i in 0..frames.slots.len() { f.slots[i].ownership = frames.slots[i] }
+    }
+    let cap = if cap_hint > 0 { cap_hint } else { 64 + f.reg_types.len() * 4 + f.blocks.len() * 64 + chk.total_insts * 24 }
+    let out = std.buf.new<u8>()
+    out.reserve(cap)
+    out.push(compiler.FRAME_PACK_TAG)
+    let pf = compiler.BirPackedFunction { function: move f, frames: Option.Some(move frames) }
+    bind.Pack.pack(pf, mut out)
+    let compiler.BirPackedFunction { function: f_back, .. } = pf
+    (f_back, bind.derive.vec_from_buf(move out))
+}
+
+priv fn write_exact_indexed_owned(move f: compiler.BirFunction, move frames: compiler.BirFrames, mut strings: Vec<str>, mut index: Map<str,u64>, cap_hint: u64) -> (compiler.BirFunction, Vec<u8>) fails { std.Malformed } {
+    let chk = validate_exact_frames(f, frames)?
+    if chk.has_strings { frame_intern_strings(f, mut strings, mut index) }
+    pack_exact_frames(move f, move frames, chk, cap_hint)
+}
+
+priv fn write_exact_table_owned(move f: compiler.BirFunction, move frames: compiler.BirFrames, mut strings: Vec<str>, mut index: compiler.TableIndex, cap_hint: u64) -> (compiler.BirFunction, Vec<u8>) fails { std.Malformed } {
+    let chk = validate_exact_frames(f, frames)?
+    if chk.has_strings { frame_intern_strings_table(f, mut strings, mut index) }
+    pack_exact_frames(move f, move frames, chk, cap_hint)
+}
+
+priv fn write_exact_table(f: compiler.BirFunction, move frames: compiler.BirFrames, mut strings: Vec<str>, mut index: compiler.TableIndex) -> Vec<u8> fails { std.Malformed } {
+    let (_, bytes) = write_exact_table_owned(f.clone(), move frames, mut strings, mut index, 0)?
+    bytes
+}
+
+/// `write_function` with the caller's pool index.
+pub fn write_function_indexed(f: compiler.BirFunction, mut strings: Vec<str>, mut index: Map<str,u64>, version: u8) -> Vec<u8> fails { std.Malformed } {
+    if version != compiler.WIRE_VERSION { fail std.Malformed { at: 0 } }
+    let .Some(c) = f.counted else { fail std.Malformed { at: 0 } }
+    if c.slots.len() != f.slots.len() || c.regs.len() != f.reg_types.len() || c.blocks.len() != f.blocks.len() { fail std.Malformed { at: 0 } }
+    for s in c.slots { if s.borrowed { fail std.Malformed { at: 0 } } }
+    let slots = [if s.ownership is compiler.BirSlotOwn.CellDrop { compiler.BirSlotOwn.CellDrop } else { compiler.BirSlotOwn.Ordinary } for s in f.slots]
+    let regs = [if r.borrowed { compiler.BirRegOwn.Static } else { compiler.BirRegOwn.Plain } for r in c.regs]
+    let blocks: Vec<compiler.BirBlockEffects> = []
+    for b in f.blocks {
+        let result: Option<compiler.BirValueUse> = match b.term {
+            compiler.BirTerminator.Return { value, .. } => Option.Some(compiler.BirValueUse.Inspect { reg: value })
+            compiler.BirTerminator.Jump | compiler.BirTerminator.Branch | compiler.BirTerminator.Switch | compiler.BirTerminator.Trap | compiler.BirTerminator.Interrupt => Option.None
+        }
+        blocks.push(compiler.BirBlockEffects { insts: Vec.filled(b.insts.len(), compiler.BirInstEffects { before: [], after: [] }), result, edges: Vec.filled(edge_count(b.term), Vec.new<compiler.OwnershipOp>()) })
+    }
+    write_exact_indexed(f, compiler.BirFrames { slots, regs, loans: 0, flags: [], pairs: 0, tokens: 0, blocks }, mut strings, mut index)?
+}
+
+/// Validate and pack a solved `BirFunction` together with its exact frame annotations through the single
+/// `compiler.pack_function` codec.
+priv fn write_exact(f: compiler.BirFunction, frames: compiler.BirFrames, mut strings: Vec<str>) -> Vec<u8> fails { std.Malformed } {
+    let index = compiler.TableIndex.new()
+    write_exact_table(f, frames.clone(), mut strings, mut index)?
+}
+
+pub fn write_exact_indexed(f: compiler.BirFunction, frames: compiler.BirFrames, mut strings: Vec<str>, mut index: Map<str,u64>) -> Vec<u8> fails { std.Malformed } {
+    let (_, bytes) = write_exact_indexed_owned(f.clone(), frames.clone(), mut strings, mut index, 0)?
+    bytes
+}
+
+@derive(bind.Pack, Copy)
+pub struct SolvedGroupIdentity { group_hash: blood.Hash, index: u32, count: u32 }
+
+/// Canonical wire shape for `solved_hash`; keep field order in lockstep with `solved_hash`.
+@derive(bind.Pack)
+pub struct SolvedUnitIdentity {
+    strings: Vec<str>
+    types: Vec<compiler.BirTypeNode>
+    refs: Vec<blood.UnitRef>
+    body: Vec<u8>
+    args: Vec<blood.TyTree>
+    group: Option<SolvedGroupIdentity>
+    forwarded_caps: u32
+}
+
+/// Content hash of a solved `blood.Unit` matching `bind.Pack` on `SolvedUnitIdentity` from
+/// borrowed fields (avoiding cloning each `Vec`), independent of any BIR transport encoding.
+priv fn solved_hash(strings: Vec<str>, types: Vec<compiler.BirTypeNode>, refs: Vec<blood.UnitRef>, body: Vec<u8>, args: Vec<blood.TyTree>, group: Option<blood.GroupMember>, forwarded_caps: u32) -> blood.Hash fails { blood.Unsupported } {
+    if !compiler.bir_type_table_ok(types, refs.len()) { fail link_stop(LinkStop.BadIndex) }
+    let grp: Option<SolvedGroupIdentity> = match group {
+        .None => Option.None
+        .Some(value) => Option.Some(SolvedGroupIdentity { group_hash: value.group_hash, index: value.index, count: value.count })
+    }
+    let bytes = std.buf.new<u8>()
+    bind.Pack.pack(strings, mut bytes)
+    bind.Pack.pack(types, mut bytes)
+    bind.Pack.pack(refs, mut bytes)
+    bind.pack_u8_vec(body, mut bytes)
+    bind.Pack.pack(args, mut bytes)
+    bind.Pack.pack(grp, mut bytes)
+    bind.Pack.pack(forwarded_caps, mut bytes)
+    blood.digest(blood.SOLVED_UNIT_DOMAIN, bytes.view_of())
+}

@@ -1,0 +1,554 @@
+/// The `BLOOD_KEEP_SYMS` seam: a release link strips its symbol table (`-Wl,-s` on ELF,
+/// `-Wl,-x` on Darwin), which leaves a profile naming bare `0x...` addresses. A plan that
+/// keeps symbols still gets every other release flag, and a plan that does not keeps today's argv
+/// byte for byte.
+namespace blood.drive_core;
+
+priv fn link_publication_text(path: str) -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    std.os.read_file(path, mut bytes)?
+    (bytes).to_str()?
+}
+
+priv layer FailDsymProbe: DsymProbe {
+    fn lstat_code(_path: str, mut _st: std.sys.CStat) -> i32 {
+        std.os.EIO
+    }
+}
+
+test "link publication replaces metadata then removes it for an ordinary build" {
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-flags")?
+        defer { std.os.remove_all(dir) ?? () }
+        let out = "$dir/app"
+        let scratch = LinkScratch.of(out, 1, 1)
+        let hash = compiler.StateAbiHash { a: 1, b: 2, c: 3, d: 4 }
+        write_rsp(out, "old")?
+        write_rsp("$out.state-abi.json", "old metadata")?
+        write_rsp(scratch.tmp, "first")?
+        let host = host_target()
+        link_publish(LinkPlan { objects: [], out_path: out.clone(), target: host, state_abi: Option.Some(hash) }, scratch)?
+        assert link_publication_text(out)? == "first"
+        assert link_publication_text("$out.state-abi.json")? == "{\"schema\":\"blood.hot_state_abi.v3\",\"hash\":\"01000000000000000200000000000000\"}\n"
+        assert !std.os.exists(scratch.state)?
+        write_rsp(scratch.tmp, "second")?
+        link_publish(LinkPlan { objects: [], out_path: out.clone(), target: host }, scratch)?
+        assert link_publication_text(out)? == "second"
+        assert !std.os.exists("$out.state-abi.json")?
+        assert !std.os.exists("$out.publish.lock")?
+    }
+}
+
+test "link publication lock contention preserves the old pair and leaves staged metadata intact" {
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-flags")?
+        defer { std.os.remove_all(dir) ?? () }
+        let out = "$dir/app"
+        let scratch = LinkScratch.of(out, 1, 2)
+        write_rsp(out, "old")?
+        write_rsp("$out.state-abi.json", "old metadata")?
+        write_rsp(scratch.tmp, "new")?
+        defer { link_unlink_publish_lock(out) }
+        let lock = link_acquire_publish_lock(out)?
+        let error = try {
+            link_publish(LinkPlan { objects: [], out_path: out.clone(), target: host_target(), state_abi: Option.Some(compiler.StateAbiHash { a: 1, b: 2, c: 3, d: 4 }) }, scratch)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        std.os.close(move lock)?
+        assert error == std.os.EAGAIN
+        assert link_publication_text(out)? == "old"
+        assert link_publication_text("$out.state-abi.json")? == "old metadata"
+        assert std.os.exists(scratch.state)?
+        assert !std.os.exists("$out.publish.lock")?
+    }
+}
+
+test "link publication refuses a sidecar unlink error and releases its lock" {
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-flags")?
+        defer { std.os.remove_all(dir) ?? () }
+        let out = "$dir/app"
+        let scratch = LinkScratch.of(out, 1, 3)
+        write_rsp(out, "old")?
+        write_rsp(scratch.tmp, "new")?
+        std.os.mkdir_all("$out.state-abi.json")?
+        let error = try {
+            link_publish(LinkPlan { objects: [], out_path: out.clone(), target: host_target() }, scratch)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert error != 0
+        assert error != std.os.ENOENT
+        // The binary rename lands first; only the stale sidecar removal then fails.
+        assert link_publication_text(out)? == "new"
+        let lock = link_acquire_publish_lock(out.clone())?
+        std.os.close(move lock)?
+        link_unlink_publish_lock(out.clone())
+    }
+}
+
+test "link publication keeps existing binary and sidecars when the staged binary rename fails" {
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-flags")?
+        defer { std.os.remove_all(dir) ?? () }
+        let out = "$dir/app"
+        defer { link_unlink_publish_lock(out.clone()) }
+        write_rsp(out, "old")?
+        write_rsp("$out.state-abi.json", "old metadata")?
+        write_rsp("$out.pdb", "old pdb")?
+        write_rsp("$out.lib", "old lib")?
+        std.os.mkdir_all("$out.dSYM/Contents")?
+        write_rsp("$out.dSYM/Contents/Info.plist", "old dsym")?
+
+        let staged_state = "$dir/staged.state-abi.json"
+        write_rsp(staged_state, "new metadata")?
+        let staged_pdb = "$dir/staged.pdb"
+        write_rsp(staged_pdb, "new pdb")?
+        let staged_implib = "$dir/staged.lib"
+        write_rsp(staged_implib, "new lib")?
+        let staged_dsym = "$dir/staged.dSYM"
+        std.os.mkdir_all("$staged_dsym/Contents")?
+        write_rsp("$staged_dsym/Contents/Info.plist", "new dsym")?
+        let sidecars = PublishSidecars {
+            state_stage: Option.Some(staged_state.clone()),
+            pdb: Option.Some(StagedSidecar { tmp: staged_pdb.clone(), out: "$out.pdb" }),
+            implib: Option.Some(StagedSidecar { tmp: staged_implib.clone(), out: "$out.lib" }),
+            dsym_stage: Option.Some(staged_dsym.clone()),
+            keep_syms: true,
+        }
+        let missing = "$dir/missing.tmp"
+        let error = try {
+            link_publish_staged(out.clone(), missing.clone(), sidecars)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert error == std.os.ENOENT
+        assert link_publication_text(out)? == "old"
+        assert link_publication_text("$out.state-abi.json")? == "old metadata"
+        assert link_publication_text("$out.pdb")? == "old pdb"
+        assert link_publication_text("$out.lib")? == "old lib"
+        assert link_publication_text("$out.dSYM/Contents/Info.plist")? == "old dsym"
+        assert link_publication_text(staged_state)? == "new metadata"
+        assert link_publication_text(staged_pdb)? == "new pdb"
+        assert link_publication_text(staged_implib)? == "new lib"
+        assert link_publication_text("$staged_dsym/Contents/Info.plist")? == "new dsym"
+
+        // Even a retire-everything configuration (both staged sidecars present false, `keep_syms`
+        // off, and `.dSYM` retired) must not touch sidecars when the binary rename fails.
+        let retire_sidecars = PublishSidecars {
+            pdb: Option.Some(StagedSidecar { tmp: staged_pdb.clone(), out: "$out.pdb", present: Option.Some(false) }),
+            implib: Option.Some(StagedSidecar { tmp: staged_implib.clone(), out: "$out.lib", present: Option.Some(false) }),
+            retire_dsym: true,
+            keep_syms: false,
+        }
+        let missing_retire = "$dir/missing-retire.tmp"
+        let retire_error = try {
+            link_publish_staged(out.clone(), missing_retire.clone(), retire_sidecars)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert retire_error == std.os.ENOENT
+        assert link_publication_text(out)? == "old"
+        assert link_publication_text("$out.state-abi.json")? == "old metadata"
+        assert link_publication_text("$out.pdb")? == "old pdb"
+        assert link_publication_text("$out.lib")? == "old lib"
+        assert link_publication_text("$out.dSYM/Contents/Info.plist")? == "old dsym"
+
+        // A subsequent valid publish still replaces the binary and retires stale sidecars.
+        let apple = Target.parse_or_host("arm64-apple-darwin")?
+        let scratch = LinkScratch.of(out, 1, 4)
+        write_rsp(scratch.tmp, "new")?
+        link_publish(LinkPlan { objects: [], out_path: out.clone(), target: apple, keep_syms: false }, scratch)?
+        assert link_publication_text(out)? == "new"
+        assert !std.os.exists("$out.state-abi.json")?
+        assert !std.os.exists("$out.dSYM")?
+    }
+}
+
+test "link publication still retires stale sidecars when a staged sidecar rename fails" {
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-flags")?
+        defer { std.os.remove_all(dir) ?? () }
+        let out = "$dir/app"
+        defer { link_unlink_publish_lock(out.clone()) }
+        write_rsp(out, "old")?
+        write_rsp("$out.state-abi.json", "old metadata")?
+        write_rsp("$out.pdb", "old pdb")?
+        let staged_tmp = "$dir/staged.tmp"
+        write_rsp(staged_tmp, "new")?
+        let missing_abi = "$dir/missing.state-abi.json"
+        let missing_pdb = "$dir/missing.pdb"
+        let sidecars = PublishSidecars {
+            state_stage: Option.Some(missing_abi.clone()),
+            pdb: Option.Some(StagedSidecar { tmp: missing_pdb.clone(), out: "$out.pdb" }),
+            keep_syms: false,
+        }
+        let error = try {
+            link_publish_staged(out.clone(), staged_tmp.clone(), sidecars)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert error == std.os.ENOENT
+        // The binary rename landed first, and neither the failed .state-abi.json rename nor the
+        // retiring .pdb step short-circuited: both stale sidecars are gone beside the new binary.
+        assert link_publication_text(out)? == "new"
+        assert !std.os.exists("$out.state-abi.json")?
+        assert !std.os.exists("$out.pdb")?
+        let lock = link_acquire_publish_lock(out.clone())?
+        std.os.close(move lock)?
+    }
+}
+
+test "link publication preserves the first sidecar errno and finishes the remaining sidecars" {
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-flags")?
+        defer { std.os.remove_all(dir) ?? () }
+        let out = "$dir/app"
+        defer { link_unlink_publish_lock(out.clone()) }
+        write_rsp(out, "old")?
+        write_rsp("$out.state-abi.json", "old metadata")?
+        write_rsp("$out.lib", "old lib")?
+        std.os.mkdir_all("$out.dSYM/Contents")?
+        write_rsp("$out.dSYM/Contents/Info.plist", "old dsym")?
+        // Make the `.pdb` destination a directory so the staged `.pdb` rename fails with a
+        // non-ENOENT error after the state sidecar already recorded ENOENT.
+        std.os.mkdir_all("$out.pdb")?
+        let staged_tmp = "$dir/staged.tmp"
+        write_rsp(staged_tmp, "new")?
+        let missing_state = "$dir/missing.state-abi.json"
+        let staged_pdb = "$dir/staged.pdb"
+        write_rsp(staged_pdb.clone(), "new pdb")?
+        let staged_implib = "$dir/staged.lib"
+        write_rsp(staged_implib.clone(), "new lib")?
+        let staged_dsym = "$dir/staged.dSYM"
+        std.os.mkdir_all("$staged_dsym/Contents")?
+        write_rsp("$staged_dsym/Contents/Info.plist", "new dsym")?
+        let sidecars = PublishSidecars {
+            state_stage: Option.Some(missing_state.clone()),
+            pdb: Option.Some(StagedSidecar { tmp: staged_pdb.clone(), out: "$out.pdb" }),
+            implib: Option.Some(StagedSidecar { tmp: staged_implib.clone(), out: "$out.lib" }),
+            dsym_stage: Option.Some(staged_dsym.clone()),
+            keep_syms: true,
+        }
+        let error = try {
+            link_publish_staged(out.clone(), staged_tmp.clone(), sidecars)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        // The state sidecar's ENOENT is preserved even though the `.pdb` rename fails differently,
+        // and both the `.lib` and `.dSYM` sidecar steps still ran to completion.
+        assert error == std.os.ENOENT
+        assert link_publication_text(out)? == "new"
+        assert !std.os.exists("$out.state-abi.json")?
+        assert std.os.exists("$out.pdb")?
+        assert link_publication_text(staged_pdb)? == "new pdb"
+        assert link_publication_text("$out.lib")? == "new lib"
+        assert link_publication_text("$out.dSYM/Contents/Info.plist")? == "new dsym"
+        let lock = link_acquire_publish_lock(out.clone())?
+        std.os.close(move lock)?
+    }
+}
+
+test "link publication reports a sidecar probe errno, retires stale pdb, and still runs later sidecars" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-probe")?
+        defer { std.os.remove_all(dir) ?? () }
+        let out = "$dir/app"
+        defer { link_unlink_publish_lock(out.clone()) }
+        // A path longer than PATH_MAX (and with a component past NAME_MAX) makes the staged
+        // sidecar probe fail with ENAMETOOLONG on POSIX for root and non-root alike.
+        let overlong = path_join_sep(dir.clone(), std.text.repeat("x", 5000u64))
+        let probe_code: i32 = match sidecar_is_present(StagedSidecar { tmp: overlong.clone(), out: "$out.pdb" }) {
+            .Ok(_) => 0
+            .Err(code) => code
+        }
+        assert probe_code == std.os.ENAMETOOLONG
+
+        write_rsp(out.clone(), "old")?
+        write_rsp("$out.pdb", "old pdb")?
+        write_rsp("$out.lib", "old lib")?
+        let staged_tmp = "$dir/staged.tmp"
+        write_rsp(staged_tmp.clone(), "new")?
+        let staged_implib = "$dir/staged.lib"
+        write_rsp(staged_implib.clone(), "new lib")?
+        let sidecars = PublishSidecars {
+            pdb: Option.Some(StagedSidecar { tmp: overlong.clone(), out: "$out.pdb" }),
+            implib: Option.Some(StagedSidecar { tmp: staged_implib.clone(), out: "$out.lib" }),
+            keep_syms: true,
+        }
+        let error = try {
+            link_publish_staged(out.clone(), staged_tmp.clone(), sidecars)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        // The probe errno is reported instead of silently retiring the stale .pdb as absent, the
+        // stale .pdb is still unlinked beside the new binary, and the later .lib sidecar ran.
+        assert error == std.os.ENAMETOOLONG
+        assert link_publication_text(out)? == "new"
+        assert !std.os.exists("$out.pdb")?
+        assert link_publication_text("$out.lib")? == "new lib"
+        let lock = link_acquire_publish_lock(out.clone())?
+        std.os.close(move lock)?
+
+        // With keep_syms off, the .pdb stage is never probed, so the overlong tmp path is
+        // irrelevant and publication succeeds while retiring stale .pdb and publishing .lib.
+        write_rsp("$out.pdb", "stale pdb")?
+        let staged_tmp2 = "$dir/staged2.tmp"
+        write_rsp(staged_tmp2.clone(), "new2")?
+        let staged_implib2 = "$dir/staged2.lib"
+        write_rsp(staged_implib2.clone(), "new2 lib")?
+        let retire_sidecars = PublishSidecars {
+            pdb: Option.Some(StagedSidecar { tmp: overlong, out: "$out.pdb" }),
+            implib: Option.Some(StagedSidecar { tmp: staged_implib2.clone(), out: "$out.lib" }),
+            keep_syms: false,
+        }
+        let retire_error = try {
+            link_publish_staged(out.clone(), staged_tmp2, retire_sidecars)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert retire_error == 0
+        assert link_publication_text(out)? == "new2"
+        assert !std.os.exists("$out.pdb")?
+        assert link_publication_text("$out.lib")? == "new2 lib"
+        let lock2 = link_acquire_publish_lock(out.clone())?
+        std.os.close(move lock2)?
+    }
+}
+
+test "link publication reports an implib probe errno, retires stale lib, and still publishes dsym" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-implib-probe")?
+        defer { std.os.remove_all(dir) ?? () }
+        let out = "$dir/app"
+        defer { link_unlink_publish_lock(out.clone()) }
+        // An overlong staged .lib tmp makes its presence probe fail with ENAMETOOLONG on POSIX.
+        let overlong = path_join_sep(dir.clone(), std.text.repeat("x", 5000u64))
+        let probe_code: i32 = match sidecar_is_present(StagedSidecar { tmp: overlong.clone(), out: "$out.lib" }) {
+            .Ok(_) => 0
+            .Err(code) => code
+        }
+        assert probe_code == std.os.ENAMETOOLONG
+
+        write_rsp(out.clone(), "old")?
+        write_rsp("$out.pdb", "old pdb")?
+        write_rsp("$out.lib", "old lib")?
+        let staged_tmp = "$dir/staged.tmp"
+        write_rsp(staged_tmp.clone(), "new")?
+        let staged_pdb = "$dir/staged.pdb"
+        write_rsp(staged_pdb.clone(), "new pdb")?
+        let staged_dsym = "$dir/staged.dSYM"
+        std.os.mkdir_all("$staged_dsym/Contents")?
+        write_rsp("$staged_dsym/Contents/Info.plist", "new dsym")?
+        let sidecars = PublishSidecars {
+            pdb: Option.Some(StagedSidecar { tmp: staged_pdb.clone(), out: "$out.pdb" }),
+            implib: Option.Some(StagedSidecar { tmp: overlong.clone(), out: "$out.lib" }),
+            dsym_stage: Option.Some(staged_dsym.clone()),
+            keep_syms: true,
+        }
+        let error = try {
+            link_publish_staged(out.clone(), staged_tmp.clone(), sidecars)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        // The implib probe errno is reported rather than silently retiring the stale .lib as
+        // absent, the earlier .pdb published, the stale .lib is retired, the staged .dSYM still
+        // published, and the publish lock was released.
+        assert error == std.os.ENAMETOOLONG
+        assert link_publication_text(out)? == "new"
+        assert link_publication_text("$out.pdb")? == "new pdb"
+        assert !std.os.exists("$out.lib")?
+        assert link_publication_text("$out.dSYM/Contents/Info.plist")? == "new dsym"
+        assert !std.os.exists(staged_dsym)?
+        let lock = link_acquire_publish_lock(out.clone())?
+        std.os.close(move lock)?
+    }
+}
+
+test "link publication reports a dsym destination probe errno without renaming the staged bundle" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-dsym-probe")?
+        defer { std.os.remove_all(dir) ?? () }
+        let out = "$dir/app"
+        defer { link_unlink_publish_lock(out.clone()) }
+        write_rsp(out.clone(), "old")?
+        let staged_tmp = "$dir/staged.tmp"
+        write_rsp(staged_tmp.clone(), "new")?
+        let staged_dsym = "$dir/staged.dSYM"
+        std.os.mkdir_all("$staged_dsym/Contents")?
+        write_rsp("$staged_dsym/Contents/Info.plist", "new dsym")?
+        let sidecars = PublishSidecars {
+            dsym_stage: Option.Some(staged_dsym.clone()),
+            keep_syms: true,
+        }
+        let error = try {
+            provide { std.sys.Clock.Live, FailDsymProbe } {
+                link_publish_staged_wait_with(out, staged_tmp, sidecars, PUBLISH_LOCK_WAIT_MS)?
+                0i32
+            }
+        } catch { std.os.Errno { code } => code }
+        // The binary rename landed, the state-abi sidecar retired as absent, and the .dSYM probe
+        // that reports EIO must not rename the staged bundle onto a valid, renameable destination;
+        // the probe errno is returned and the lock was released.
+        assert error == std.os.EIO
+        assert link_publication_text(out)? == "new"
+        assert std.os.exists(staged_dsym)?
+        assert link_publication_text("$staged_dsym/Contents/Info.plist")? == "new dsym"
+        assert !std.os.exists("$out.dSYM")?
+        let lock = link_acquire_publish_lock(out.clone())?
+        std.os.close(move lock)?
+
+        // A pre-existing destination bundle is preserved untouched when the probe reports EIO.
+        write_rsp(out.clone(), "old2")?
+        let staged_tmp2 = "$dir/staged2.tmp"
+        write_rsp(staged_tmp2.clone(), "new2")?
+        let existing_dsym = "$out.dSYM"
+        std.os.mkdir_all("$existing_dsym/Contents")?
+        write_rsp("$existing_dsym/Contents/Info.plist", "old dsym")?
+        let staged_dsym2 = "$dir/staged2.dSYM"
+        std.os.mkdir_all("$staged_dsym2/Contents")?
+        write_rsp("$staged_dsym2/Contents/Info.plist", "new dsym2")?
+        let sidecars2 = PublishSidecars {
+            dsym_stage: Option.Some(staged_dsym2.clone()),
+            keep_syms: true,
+        }
+        let error2 = try {
+            provide { std.sys.Clock.Live, FailDsymProbe } {
+                link_publish_staged_wait_with(out, staged_tmp2, sidecars2, PUBLISH_LOCK_WAIT_MS)?
+                0i32
+            }
+        } catch { std.os.Errno { code } => code }
+        assert error2 == std.os.EIO
+        assert link_publication_text(out)? == "new2"
+        assert link_publication_text("$existing_dsym/Contents/Info.plist")? == "old dsym"
+        assert std.os.exists(staged_dsym2)?
+        assert link_publication_text("$staged_dsym2/Contents/Info.plist")? == "new dsym2"
+        let lock2 = link_acquire_publish_lock(out.clone())?
+        std.os.close(move lock2)?
+    }
+}
+
+test "drive link flags: Darwin dylibs use dynamic lookup without stripping exports" {
+    let mac = MACOS_ARM64
+    let plan = LinkPlan { objects: ["patch.o"], out_path: "patch.dylib", kind: LinkKind.Dylib, purpose: EmitPurpose.Release, target: mac }
+    let argv = link_argv(plan, LinkInputs {}, "patch.rsp", "patch.tmp", LinkLld.Absent)
+    assert argv.contains("-dynamiclib")
+    assert argv.contains("-Wl,-undefined,dynamic_lookup")
+    assert argv.contains("--target=arm64-apple-macosx15.0")
+    assert !argv.contains("-Wl,-dead_strip")
+    assert !argv.contains("-Wl,-x")
+    assert !argv.contains("-Wl,-s")
+    assert !argv.contains("-shared")
+    assert link_cc_program(LinkKind.Dylib, mac, "/custom/clang-23", LtoMode.Off) == "/usr/bin/clang"
+    assert link_cc_program(LinkKind.Dylib, mac, "/custom/clang-23", LtoMode.Thin) == "/custom/clang-23"
+    assert link_cc_program(LinkKind.Dylib, mac, "/custom/clang-23", LtoMode.Full) == "/custom/clang-23"
+    assert link_cc_program(LinkKind.Executable, mac, "/custom/clang-23", LtoMode.Off) == "/custom/clang-23"
+}
+
+test "drive link flags: ELF dylibs remain shared and exported on a release link" {
+    let lx = LINUX_X64
+    let plan = LinkPlan { objects: ["patch.o"], out_path: "patch.so", kind: LinkKind.Dylib, purpose: EmitPurpose.Release, target: lx }
+    let argv = link_argv(plan, LinkInputs {}, "patch.rsp", "patch.tmp", LinkLld.Versioned { ver: 23 })
+    assert argv.contains("-shared")
+    assert argv.contains("-fuse-ld=lld-23")
+    assert argv.contains("-lm")
+    assert !argv.contains("-Wl,--gc-sections")
+    assert !argv.contains("-Wl,-s")
+    assert !argv.contains("-dynamiclib")
+    assert !argv.contains("-Wl,-undefined,dynamic_lookup")
+    assert link_cc_program(LinkKind.Dylib, lx, "/custom/clang-23", LtoMode.Off) == "/custom/clang-23"
+}
+
+test "drive link flags: host export retains runtime and FFI symbols on both platforms" {
+    let mac_plan = LinkPlan { objects: ["host.o"], out_path: "host", kind: LinkKind.HostExport, purpose: EmitPurpose.Release, target: MACOS_ARM64 }
+    let mac = link_argv(mac_plan, LinkInputs {}, "host.rsp", "host.tmp", LinkLld.Absent)
+    assert mac.contains("-Wl,-export_dynamic")
+    assert !mac.contains("-Wl,-dead_strip")
+    assert !mac.contains("-Wl,-x")
+    assert !mac.contains("-dynamiclib")
+    let elf_plan = LinkPlan { objects: ["host.o"], out_path: "host", kind: LinkKind.HostExport, purpose: EmitPurpose.Release, target: LINUX_X64 }
+    let elf = link_argv(elf_plan, LinkInputs {}, "host.rsp", "host.tmp", LinkLld.Versioned { ver: 23 })
+    assert elf.contains("-Wl,--export-dynamic")
+    assert !elf.contains("-Wl,--gc-sections")
+    assert !elf.contains("-Wl,-s")
+    assert !elf.contains("-shared")
+}
+
+test "drive link flags: dylib response files exclude native objects even if supplied" {
+    let inputs = LinkInputs { native_objs: ["native-runtime.o"] }
+    let patch = LinkPlan { objects: ["patch.o"], out_path: "patch.dylib", kind: LinkKind.Dylib, target: MACOS_ARM64 }
+    assert link_rsp_text(patch, inputs) == "patch.o\n"
+    let host = LinkPlan { objects: ["host.o"], out_path: "host", kind: LinkKind.HostExport, target: LINUX_X64 }
+    assert link_rsp_text(host, inputs) == "host.o\nnative-runtime.o\n"
+    let exe = LinkPlan { objects: ["app.o"], out_path: "app", target: LINUX_X64 }
+    assert exe.kind is LinkKind.Executable
+    assert link_rsp_text(exe, inputs) == "app.o\nnative-runtime.o\n"
+}
+
+test "drive link flags: a release ELF link strips symbols unless keep_syms asks for them" {
+    // The other CPU's GNU/Linux triple is cross on every host, so production must nopack exactly.
+    let target = if std.os.host_cpu() is .X86_64 { LINUX_ARM64 } else { LINUX_X64 }
+    let triple = target.triple()
+    let stripped = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: EmitPurpose.Release, target }
+    let sargv = link_argv(stripped, LinkInputs {}, "r.rsp", "r.tmp", LinkLld.Versioned { ver: 23 })
+    assert sargv.contains("-Wl,-s") && sargv.contains("-Wl,--icf=safe")
+    assert sargv.contains("-Wl,-z,nopack-relative-relocs") && !sargv.contains("-Wl,-z,pack-relative-relocs")
+    let kept = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: EmitPurpose.Release, target, keep_syms: true, debug_symbols: true }
+    let kargv = link_argv(kept, LinkInputs {}, "r.rsp", "r.tmp", LinkLld.Versioned { ver: 23 })
+    assert !kargv.contains("-Wl,-s") && kargv.contains("--target=$triple")
+    assert kargv.contains("-fuse-ld=lld-23") && kargv.contains("-Wl,--gc-sections") && kargv.contains("-Wl,--build-id=sha1")
+    assert sargv.contains("-Wl,--build-id=none") && !kargv.contains("-Wl,--build-id=none")
+    let dev = LinkPlan { purpose: .Dev, ..kept.clone() }
+    assert link_argv(dev, LinkInputs {}, "r.rsp", "r.tmp", .Absent).contains("-Wl,--build-id=sha1")
+    let ordinary = LinkPlan { debug_symbols: false, ..dev.clone() }
+    assert link_argv(ordinary, LinkInputs {}, "r.rsp", "r.tmp", .Absent).contains("-Wl,--build-id=none")
+    assert kargv.contains("-Wl,--icf=safe") && kargv.contains("-lm")
+    assert kargv.contains("-Wl,-z,nopack-relative-relocs") && !kargv.contains("-Wl,-z,pack-relative-relocs")
+    assert kargv.len() == sargv.len() - 1
+}
+
+test "drive link flags: a Darwin keep_syms link drops -Wl,-x and keeps -dead_strip" {
+    let mac = MACOS_ARM64
+    let stripped = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: EmitPurpose.Release, target: mac }
+    let sargv = link_argv(stripped, LinkInputs {}, "r.rsp", "r.tmp", LinkLld.Absent)
+    assert sargv.contains("-Wl,-x") && sargv.contains("-Wl,-dead_strip") && !sargv.contains("-Wl,-s")
+    let kept = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: EmitPurpose.Release, target: mac, keep_syms: true }
+    let kargv = link_argv(kept, LinkInputs {}, "r.rsp", "r.tmp", LinkLld.Absent)
+    assert !kargv.contains("-Wl,-x") && !kargv.contains("-Wl,-s")
+    assert kargv.contains("-Wl,-dead_strip") && kargv.contains("--target=arm64-apple-macosx15.0")
+    assert !kargv.contains("-lm") && !kargv.contains("-fuse-ld=lld")
+    assert kargv.len() == sargv.len() - 1
+}
+
+test "drive link flags: a test link's argv is the same with or without keep_syms" {
+    let lx = LINUX_X64
+    let plain = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", target: lx }
+    let kept = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", target: lx, keep_syms: true }
+    let a = link_argv(plain, LinkInputs {}, "r.rsp", "r.tmp", LinkLld.Versioned { ver: 23 })
+    let b = link_argv(kept, LinkInputs {}, "r.rsp", "r.tmp", LinkLld.Versioned { ver: 23 })
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert a[i] == b[i] }
+}
+
+test "drive link flags: link_file_stamp_of fails closed without FileId and encodes a real one" {
+    provide { std.os.Libc } {
+        assert link_file_stamp_of("/bin/cc", std.sys.zero_stat()) is Option.None
+        // A fake stat carries a non-zero size and mode but no dev/inode, so no FileId.
+        assert link_file_stamp_of("/bin/cc", std.sys.stat_of(33188u16, 42i64)) is Option.None
+        let dir = scratch_work_dir("link-file-stamp-of")?
+        defer { std.os.remove_all(dir) ?? () }
+        let file = path_join_sep(dir.clone(), "tool")
+        write_rsp(file.clone(), "v1")?
+        let st: std.sys.CStat = {
+            let fd = std.os.open(file.clone(), std.os.O_RDONLY, 0)?
+            defer { std.os.close_quiet(move fd) }
+            fd.fstat()?
+        }
+        let Option.Some(stamp) = link_file_stamp_of(file.clone(), st) else { assert false; return }
+        let meta: std.sys.Stat = std.sys.stat_meta(st)
+        let Option.Some(fid) = meta.file_id() else { assert false; return }
+        let mt: std.os.Timespec = std.sys.stat_mtime(st)
+        let id_encoding = "${fid.dev}:${fid.low}:${fid.high}"
+        // Three decimal fields joined by two colons, at least one digit non-zero.
+        assert fid.dev != 0u64 || fid.low != 0u64 || fid.high != 0u64
+        assert id_encoding != "0:0:0"
+        assert stamp == "$file ${id_encoding} ${std.sys.stat_size(st)} ${mt.sec} ${mt.nsec}"
+        let Option.Some(by_path) = link_file_stamp(file.clone()) else { assert false; return }
+        assert stamp == by_path
+    }
+}

@@ -1,0 +1,782 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// RFC 9106 Argon2 password hashing and key derivation function (version `0x13`), supporting
+/// `Argon2id` (recommended default), `Argon2i`, and `Argon2d`, built on [[Blake2b]].
+///
+/// Pure Blood, zero `unsafe`, zero FFI, and zero `Tasks` capability requirement: even when
+/// `parallelism > 1`, lanes are processed deterministically on the calling thread in RFC 9106
+/// `(pass, slice, lane, index)` order so multi-lane outputs match the RFC 9106 specification
+/// byte-for-byte. All inputs and parameters are validated before writing `out` or allocating the
+/// working memory matrix (so rejected calls to [[argon2_into]], [[argon2]], [[argon2id_into]],
+/// and [[argon2id]] perform zero heap allocations and leave `out` untouched).
+///
+/// All explicit working buffers — the flat `u64` memory matrix, `H_0` seed buffer, `H'` chaining
+/// buffers, compression scratch blocks, and address-generation blocks — are zeroed in place via
+/// `defer` using DSE-proof `std.mem.volatile_zero` (bytes) and `std.mem.volatile_zero_slice`
+/// (`u64` arrays and slices). On native 64-bit Linux outside `BLOOD_RT_GUARD=1` and `--asan`,
+/// matrices of at least 128 KiB prefer anonymous `mmap`/`munmap` (falling back to an ordinary
+/// buffer on `MAP_FAILED`); callers stay uncached `TestTier.RunDependent` and still support
+/// `caps: []` and VM evaluation.
+/// Clearing CPU registers, LLVM backend spill slots, and unoptimized (`--dev` / `-O0`) copy
+/// temporaries is best-effort.
+///
+/// Callers accepting untrusted [[Argon2Params]] MUST enforce their own application-level upper
+/// bounds on `mem_kib` and `iterations` before calling Argon2, since RFC 9106 §3.1 permits
+/// `mem_kib` up to `2^32 - 1` KiB (~4 TiB) and `iterations` up to `2^32 - 1` (`std.u32.MAX`).
+///
+/// Tests: `argon2_tests.blood`.
+namespace std.crypto;
+
+/// Argon2 algorithm version number `0x13` (decimal 19, RFC 9106 §3.2).
+pub const ARGON2_VERSION_13: u32 = 0x13u32
+
+/// Size of a single Argon2 memory block in bytes (1 KiB, RFC 9106 §3.1).
+pub const ARGON2_BLOCK_BYTES: u64 = 1024u64
+
+/// Size of a single Argon2 memory block in `u64` words (`128 * 8 = 1024` bytes).
+pub const ARGON2_BLOCK_WORDS: u64 = 128u64
+
+/// Number of synchronization slices per pass (RFC 9106 §3.1.2).
+pub const ARGON2_SYNC_POINTS: u32 = 4u32
+
+/// Minimum parallelism (lane count `p`, RFC 9106 §3.1).
+pub const ARGON2_MIN_PARALLELISM: u32 = 1u32
+
+/// Maximum parallelism (lane count `p`, `2^24 - 1`, RFC 9106 §3.1).
+pub const ARGON2_MAX_PARALLELISM: u32 = 0x00ff_ffffu32
+
+/// Minimum number of passes (`t`, RFC 9106 §3.1).
+pub const ARGON2_MIN_ITERATIONS: u32 = 1u32
+
+/// Minimum salt length in bytes enforced by this API (RFC 9106 §3.1 permits `0..=2^32 - 1`
+/// bytes and recommends 16 bytes for password hashing, with 8 bytes as a typical minimum).
+pub const ARGON2_MIN_SALT_LEN: u64 = 8u64
+
+/// Minimum output tag length in bytes (RFC 9106 §3.1; 32 bytes recommended).
+pub const ARGON2_MIN_TAG_LEN: u64 = 4u64
+
+/// Maximum output tag length in bytes (`2^32 - 1`, RFC 9106 §3.1).
+pub const ARGON2_MAX_TAG_LEN: u64 = 0xffff_ffffu64
+
+/// Maximum byte length of password, salt, secret, or associated data (`2^32 - 1`, RFC 9106 §3.1).
+pub const ARGON2_MAX_INPUT_LEN: u64 = 0xffff_ffffu64
+
+/// Recommended output tag length in bytes (256 bits, RFC 9106 §4).
+pub const ARGON2_DEFAULT_TAG_LEN: u64 = 32u64
+
+/// Argon2 variant identifier `y` (RFC 9106 §3.1, §3.2).
+@derive(std.Eq, std.Show, Copy)
+pub enum Argon2Variant {
+    /// Data-dependent memory indexing (`y = 0`); maximizes GPU/ASIC cracking resistance.
+    Argon2d,
+    /// Data-independent memory indexing (`y = 1`); resists trade-off side-channel attacks.
+    Argon2i,
+    /// Hybrid indexing (`y = 2`): data-independent for the first two slices of the first pass,
+    /// data-dependent thereafter. Recommended default for password hashing (RFC 9106 §4).
+    Argon2id,
+}
+
+/// Returns the RFC 9106 §3.2 numeric type identifier `y` (`0` = Argon2d, `1` = Argon2i,
+/// `2` = Argon2id).
+@inline
+pub fn Argon2Variant.type_id(variant: Argon2Variant) -> u32 {
+    match variant {
+        Argon2Variant.Argon2d => 0u32
+        Argon2Variant.Argon2i => 1u32
+        Argon2Variant.Argon2id => 2u32
+    }
+}
+
+/// Failure returned when Argon2 parameters or input/output lengths violate RFC 9106 §3.1 or
+/// this API's [[ARGON2_MIN_SALT_LEN]] policy.
+@derive(std.Eq, std.Show, Copy)
+pub enum Argon2Error {
+    /// `parallelism` is `0` or exceeds [[ARGON2_MAX_PARALLELISM]] (`2^24 - 1`).
+    InvalidParallelism,
+    /// `iterations` is `0`.
+    InvalidIterations,
+    /// `mem_kib` is smaller than `8 * parallelism`.
+    MemoryTooSmall,
+    /// `password.len()` exceeds [[ARGON2_MAX_INPUT_LEN]] (`2^32 - 1`).
+    PasswordTooLong,
+    /// `salt.len()` is shorter than [[ARGON2_MIN_SALT_LEN]] (`8`).
+    SaltTooShort,
+    /// `salt.len()` exceeds [[ARGON2_MAX_INPUT_LEN]] (`2^32 - 1`).
+    SaltTooLong,
+    /// `secret.len()` exceeds [[ARGON2_MAX_INPUT_LEN]] (`2^32 - 1`).
+    SecretTooLong,
+    /// `associated_data.len()` exceeds [[ARGON2_MAX_INPUT_LEN]] (`2^32 - 1`).
+    AssociatedDataTooLong,
+    /// Requested tag length is shorter than [[ARGON2_MIN_TAG_LEN]] (`4`).
+    TagTooShort,
+    /// Requested tag length exceeds [[ARGON2_MAX_TAG_LEN]] (`2^32 - 1`).
+    TagTooLong,
+}
+
+/// Cost and variant parameters for RFC 9106 Argon2.
+@derive(std.Eq, std.Show, Copy)
+pub struct Argon2Params {
+    /// Memory size in KiB (`m`, number of 1024-byte blocks); must be `>= 8 * parallelism`.
+    /// The internal matrix uses `m' = floor(m / (4 * p)) * 4 * p` blocks, while the original
+    /// `mem_kib` is hashed into `H_0` per RFC 9106 §3.2. Callers accepting untrusted parameters
+    /// must cap `mem_kib` before calling Argon2 to avoid memory exhaustion, and callers on 32-bit
+    /// targets (such as `wasm32`) must keep `m' * 1024` within the target's address-space and
+    /// allocator limits.
+    pub mem_kib: u32
+    /// Number of passes over memory (`t`, `1..=2^32 - 1`).
+    pub iterations: u32
+    /// Degree of parallelism / lane count (`p`, `1..=16_777_215`).
+    pub parallelism: u32
+    /// Argon2 variant (`Argon2id` by default).
+    pub variant: Argon2Variant = Argon2Variant.Argon2id
+}
+
+/// RFC 9106 §4 first recommended option (uniformly safe): `Argon2id`, `2 GiB` (`2_097_152` KiB),
+/// `1` iteration, `4` lanes. Pair with a 16-byte random salt and 32-byte tag. Exceeds the
+/// usable linear-memory limit on 32-bit targets such as `wasm32`.
+@inline
+pub fn Argon2Params.rfc9106_first() -> Argon2Params {
+    Argon2Params {
+        mem_kib: 2_097_152u32,
+        iterations: 1u32,
+        parallelism: 4u32,
+        variant: Argon2Variant.Argon2id,
+    }
+}
+
+/// RFC 9106 §4 second recommended option (memory-constrained environments): `Argon2id`, `64 MiB`
+/// (`65_536` KiB), `3` iterations, `4` lanes. Pair with a 16-byte random salt and 32-byte tag.
+@inline
+pub fn Argon2Params.rfc9106_second() -> Argon2Params {
+    Argon2Params {
+        mem_kib: 65_536u32,
+        iterations: 3u32,
+        parallelism: 4u32,
+        variant: Argon2Variant.Argon2id,
+    }
+}
+
+/// Validates `params` against RFC 9106 §3.1 bounds (`parallelism`, `iterations`, then `mem_kib`).
+/// Does not enforce an application-level upper cap on `mem_kib` or `iterations`.
+pub fn Argon2Params.validate(params: Argon2Params) fails { Argon2Error } {
+    if params.parallelism < ARGON2_MIN_PARALLELISM || params.parallelism > ARGON2_MAX_PARALLELISM {
+        fail Argon2Error.InvalidParallelism
+    }
+    if params.iterations < ARGON2_MIN_ITERATIONS {
+        fail Argon2Error.InvalidIterations
+    }
+    let min_mem: u64 = params.parallelism.to_u64() * 8u64
+    if params.mem_kib.to_u64() < min_mem {
+        fail Argon2Error.MemoryTooSmall
+    }
+}
+
+/// Controls whether a compressed block overwrites (`pass == 0`) or XORs into (`pass > 0`) the
+/// target block in memory (RFC 9106 §3.2).
+@derive(Copy, std.Eq)
+priv enum A2WriteMode {
+    Overwrite,
+    Xor,
+}
+
+/// Validates RFC 9106 §3.1 byte lengths for password, salt, secret, associated data, and tag.
+priv fn a2_validate_lens(
+    password_len: u64,
+    salt_len: u64,
+    secret_len: u64,
+    ad_len: u64,
+    out_len: u64,
+) fails { Argon2Error } {
+    if password_len > ARGON2_MAX_INPUT_LEN { fail Argon2Error.PasswordTooLong }
+    if salt_len < ARGON2_MIN_SALT_LEN { fail Argon2Error.SaltTooShort }
+    if salt_len > ARGON2_MAX_INPUT_LEN { fail Argon2Error.SaltTooLong }
+    if secret_len > ARGON2_MAX_INPUT_LEN { fail Argon2Error.SecretTooLong }
+    if ad_len > ARGON2_MAX_INPUT_LEN { fail Argon2Error.AssociatedDataTooLong }
+    if out_len < ARGON2_MIN_TAG_LEN { fail Argon2Error.TagTooShort }
+    if out_len > ARGON2_MAX_TAG_LEN { fail Argon2Error.TagTooLong }
+}
+
+/// Feeds a little-endian `u32` into a running [[Blake2b]] state using caller-supplied `tmp4`.
+@inline(always)
+priv fn a2_feed_u32(mut h: Blake2b, mut tmp4: [u8; 4], v: u32) requires !h.is_wiped() {
+    std.bytes.store_u32_le_slice(mut tmp4, 0, v)
+    h.update(tmp4)
+}
+
+/// Computes unkeyed BLAKE2b(`data`) directly into `out` (`1 <= out.len <= 64`) via
+/// [[blake2b_into]]. The caller's precondition guarantees `blake2b_into` cannot fail.
+@inline(always)
+priv fn a2_b2b_into(data: [u8], mut out: [u8])
+    requires out.len >= 1 && out.len <= BLAKE2B_OUT_LEN {
+    match (try blake2b_into(data, mut out)) {
+        .Ok(()) => ()
+        .Err(Blake2bError.InvalidOutputLength) => { assert false }
+        .Err(Blake2bError.InvalidKeyLength) => { assert false }
+    }
+}
+
+/// Copies `n_words` little-endian `u64` words from `src` into `mem[dst_off..dst_off + n_words]`.
+@inline(always)
+priv fn a2_load_words_le(src: [u8], mut mem: [u64], dst_off: u64, n_words: u64)
+    requires n_words * 8u64 <= src.len && dst_off <= mem.len && mem.len - dst_off >= n_words {
+    for i in 0..n_words {
+        mem[dst_off + i] = std.bytes.load_u64_le(src, i * 8u64)
+    }
+}
+
+/// Computes RFC 9106 §3.2 `H'_1024(H_0 || LE32(col) || LE32(lane))` directly into
+/// `mem[dst_off..dst_off + 128]`. `seed76[0..4]` must already contain `LE32(1024)` and
+/// `seed76[4..68]` must contain `H_0`.
+priv fn a2_fill_initial_block(
+    mut seed76: [u8; 76],
+    col: u32,
+    lane: u32,
+    mut v_prev: [u8; 64],
+    mut v_cur: [u8; 64],
+    mut mem: [u64],
+    dst_off: u64,
+) requires dst_off <= mem.len && mem.len - dst_off >= ARGON2_BLOCK_WORDS {
+    std.bytes.store_u32_le_slice(mut seed76, 68, col)
+    std.bytes.store_u32_le_slice(mut seed76, 72, lane)
+    // T = 1024 => r = ceil(1024 / 32) - 2 = 30; final block V_31 is 1024 - 32 * 30 = 64 bytes.
+    a2_b2b_into(seed76, mut v_prev)
+    a2_load_words_le(v_prev, mut mem, dst_off, 4u64)
+    for step in 1u64..30u64 {
+        a2_b2b_into(v_prev, mut v_cur)
+        a2_load_words_le(v_cur, mut mem, dst_off + step * 4u64, 4u64)
+        let _ = std.slice.copy_bytes(mut v_prev, v_cur)
+    }
+    a2_b2b_into(v_prev, mut v_cur)
+    a2_load_words_le(v_cur, mut mem, dst_off + 120u64, 8u64)
+}
+
+/// Computes RFC 9106 §3.3 `H'_T(C)` into `out` (`4 <= out.len <= 2^32 - 1`). `c_buf[0..4]` must
+/// hold `LE32(out.len)` and `c_buf[4..1028]` must hold the 1024 little-endian bytes of `C`.
+priv fn a2_h_prime_final(
+    c_buf: [u8; 1028],
+    mut v_prev: [u8; 64],
+    mut v_cur: [u8; 64],
+    mut out: [u8],
+) requires out.len >= ARGON2_MIN_TAG_LEN && out.len <= ARGON2_MAX_TAG_LEN {
+    let out_len: u64 = out.len()
+    if out_len <= BLAKE2B_OUT_LEN {
+        a2_b2b_into(c_buf, mut out)
+        return
+    }
+    // r = ceil(T / 32) - 2; remaining tail length T - 32 * r lies in 33..=64.
+    let r: u64 = ((out_len - 1u64) / 32u64) - 1u64
+    a2_b2b_into(c_buf, mut v_prev)
+    let _ = std.slice.copy_bytes(mut out[0..32], v_prev[0..32])
+    for step in 1u64..r {
+        a2_b2b_into(v_prev, mut v_cur)
+        let at: u64 = step * 32u64
+        let _ = std.slice.copy_bytes(mut out[at..at + 32u64], v_cur[0..32])
+        let _ = std.slice.copy_bytes(mut v_prev, v_cur)
+    }
+    let tail_at: u64 = r * 32u64
+    a2_b2b_into(v_prev, mut out[tail_at..out_len])
+}
+
+priv fn a2_u64x4_load_slice(xs: [u64], at: u64) -> simd<u64, 4> = @intrinsic("simd_load_slice");
+priv fn a2_u64x4_rotr(v: simd<u64, 4>, n: u64) -> simd<u64, 4> = @intrinsic("rotate_right");
+
+/// Rotates a 4-lane `u64` row vector left by 1 lane for Argon2 diagonal mixing.
+@inline(always)
+priv fn a2_rot4_l1(v: simd<u64, 4>) -> simd<u64, 4> {
+    s5_u64x4_from([s5_u64x4_lane(v, 1), s5_u64x4_lane(v, 2), s5_u64x4_lane(v, 3), s5_u64x4_lane(v, 0)])
+}
+
+/// Rotates a 4-lane `u64` row vector left by 2 lanes for Argon2 diagonal mixing.
+@inline(always)
+priv fn a2_rot4_l2(v: simd<u64, 4>) -> simd<u64, 4> {
+    s5_u64x4_from([s5_u64x4_lane(v, 2), s5_u64x4_lane(v, 3), s5_u64x4_lane(v, 0), s5_u64x4_lane(v, 1)])
+}
+
+/// Rotates a 4-lane `u64` row vector left by 3 lanes for Argon2 diagonal mixing.
+@inline(always)
+priv fn a2_rot4_l3(v: simd<u64, 4>) -> simd<u64, 4> {
+    s5_u64x4_from([s5_u64x4_lane(v, 3), s5_u64x4_lane(v, 0), s5_u64x4_lane(v, 1), s5_u64x4_lane(v, 2)])
+}
+
+/// Four parallel RFC 9106 §3.6 `fBlaMka(x, y) = x + y + 2 * trunc32(x) * trunc32(y)` lanes.
+@inline(always)
+@overflow(wrap)
+priv fn a2_blamka4(x: simd<u64, 4>, y: simd<u64, 4>, mask32: simd<u64, 4>) -> simd<u64, 4> {
+    let p: simd<u64, 4> = (x & mask32) * (y & mask32)
+    x + y + p + p
+}
+
+/// Four parallel RFC 9106 §3.6 BlaMka quarter-rounds `GB` with rotations `(32, 24, 16, 63)`.
+@inline(always)
+@overflow(wrap)
+priv fn a2_gb4(
+    mut a: simd<u64, 4>,
+    mut b: simd<u64, 4>,
+    mut c: simd<u64, 4>,
+    mut d: simd<u64, 4>,
+    mask32: simd<u64, 4>,
+) {
+    a = a2_blamka4(a, b, mask32)
+    d = a2_u64x4_rotr(d ^ a, 32u64)
+    c = a2_blamka4(c, d, mask32)
+    b = a2_u64x4_rotr(b ^ c, 24u64)
+    a = a2_blamka4(a, b, mask32)
+    d = a2_u64x4_rotr(d ^ a, 16u64)
+    c = a2_blamka4(c, d, mask32)
+    b = a2_u64x4_rotr(b ^ c, 63u64)
+}
+
+/// RFC 9106 §3.6 permutation `P` applied to four 4-lane `simd<u64, 4>` rows (columns then diagonals).
+@inline(always)
+@overflow(wrap)
+priv fn a2_perm_p4(
+    mut r0: simd<u64, 4>,
+    mut r1: simd<u64, 4>,
+    mut r2: simd<u64, 4>,
+    mut r3: simd<u64, 4>,
+    mask32: simd<u64, 4>,
+) {
+    a2_gb4(mut r0, mut r1, mut r2, mut r3, mask32)
+    r1 = a2_rot4_l1(r1)
+    r2 = a2_rot4_l2(r2)
+    r3 = a2_rot4_l3(r3)
+    a2_gb4(mut r0, mut r1, mut r2, mut r3, mask32)
+    r1 = a2_rot4_l3(r1)
+    r2 = a2_rot4_l2(r2)
+    r3 = a2_rot4_l1(r3)
+}
+
+/// Pairs `[a0,a1,b0,b1]` / `[a2,a3,b2,b3]` across two `simd<u64, 4>` rows for 2-column `P`.
+@inline(always) priv fn a2_lo2_pair(a: simd<u64, 4>, b: simd<u64, 4>) -> simd<u64, 4> { s5_u64x4_from([s5_u64x4_lane(a, 0), s5_u64x4_lane(a, 1), s5_u64x4_lane(b, 0), s5_u64x4_lane(b, 1)]) }
+@inline(always) priv fn a2_hi2_pair(a: simd<u64, 4>, b: simd<u64, 4>) -> simd<u64, 4> { s5_u64x4_from([s5_u64x4_lane(a, 2), s5_u64x4_lane(a, 3), s5_u64x4_lane(b, 2), s5_u64x4_lane(b, 3)]) }
+@inline(always) priv fn a2_load_2col(z: [u64], s: u64) -> (simd<u64, 4>, simd<u64, 4>) requires s <= 108u64 && z.len == ARGON2_BLOCK_WORDS {
+    let p0 = a2_u64x4_load_slice(z, s); let p1 = a2_u64x4_load_slice(z, s + 16u64)
+    (a2_lo2_pair(p0, p1), a2_hi2_pair(p0, p1))
+}
+@inline(always) priv fn a2_write_2col(l: simd<u64, 4>, r: simd<u64, 4>, mut dst: [u64], s: u64) requires s <= 108u64 && dst.len == ARGON2_BLOCK_WORDS {
+    s5_u64x4_store_slice(a2_lo2_pair(l, r), mut dst, s); s5_u64x4_store_slice(a2_hi2_pair(l, r), mut dst, s + 16u64)
+}
+@inline(always) priv fn a2_wb_2col(a: simd<u64, 4>, b: simd<u64, 4>, r: [u64; 128], mut db: [u64], s: u64, xor: bool) requires s <= 108u64 && db.len == ARGON2_BLOCK_WORDS {
+    let o0 = a2_lo2_pair(a, b) ^ a2_u64x4_load_slice(r, s); let o1 = a2_hi2_pair(a, b) ^ a2_u64x4_load_slice(r, s + 16u64)
+    if xor { s5_u64x4_store_slice(o0 ^ a2_u64x4_load_slice(db, s), mut db, s); s5_u64x4_store_slice(o1 ^ a2_u64x4_load_slice(db, s + 16u64), mut db, s + 16u64) }
+    else { s5_u64x4_store_slice(o0, mut db, s); s5_u64x4_store_slice(o1, mut db, s + 16u64) }
+}
+
+/// Applies RFC 9106 §3.5 row-wise then column-wise `P` permutation across all 128 `u64` words.
+priv fn a2_permute_block(mut z: [u64; 128]) {
+    let mask32: simd<u64, 4> = s5_u64x4_splat(0xffff_ffffu64)
+    for row in 0u64..8u64 {
+        let s: u64 = (row & 7u64) << 4u64
+        let r0: simd<u64, 4> = a2_u64x4_load_slice(z, s)
+        let r1: simd<u64, 4> = a2_u64x4_load_slice(z, s + 4u64)
+        let r2: simd<u64, 4> = a2_u64x4_load_slice(z, s + 8u64)
+        let r3: simd<u64, 4> = a2_u64x4_load_slice(z, s + 12u64)
+        a2_perm_p4(mut r0, mut r1, mut r2, mut r3, mask32)
+        s5_u64x4_store_slice(r0, mut z, s)
+        s5_u64x4_store_slice(r1, mut z, s + 4u64)
+        s5_u64x4_store_slice(r2, mut z, s + 8u64)
+        s5_u64x4_store_slice(r3, mut z, s + 12u64)
+    }
+    for cp in 0u64..4u64 {
+        let s: u64 = (cp & 3u64) << 2u64
+        let (a0, b0) = a2_load_2col(z, s); let (a1, b1) = a2_load_2col(z, s + 32u64)
+        let (a2, b2) = a2_load_2col(z, s + 64u64); let (a3, b3) = a2_load_2col(z, s + 96u64)
+        a2_perm_p4(mut a0, mut a1, mut a2, mut a3, mask32); a2_perm_p4(mut b0, mut b1, mut b2, mut b3, mask32)
+        a2_write_2col(a0, b0, mut z, s); a2_write_2col(a1, b1, mut z, s + 32u64)
+        a2_write_2col(a2, b2, mut z, s + 64u64); a2_write_2col(a3, b3, mut z, s + 96u64)
+    }
+}
+
+/// Computes `out = G(0, src)` using `z` as scratch (RFC 9106 §3.4.1.2, §3.5).
+priv fn a2_compress_zero(src: [u64; 128], mut z: [u64; 128], mut out: [u64; 128]) {
+    for i in 0..128 { z[i] = src[i] }
+    a2_permute_block(mut z)
+    for i in 0..128 { out[i] = z[i] ^ src[i] }
+}
+
+/// Advances the RFC 9106 §3.4.1.2 data-independent address counter and computes
+/// `addr_block = G(0, G(0, input_block))` using `r` and `z` as scratch.
+priv fn a2_next_addresses(
+    mut input_block: [u64; 128],
+    mut r: [u64; 128],
+    mut z: [u64; 128],
+    mut addr_block: [u64; 128],
+) {
+    input_block[6] = input_block[6] + 1u64
+    a2_compress_zero(input_block, mut z, mut r)
+    a2_compress_zero(r, mut z, mut addr_block)
+}
+
+/// Fuses `r = pb ^ rb` with the row-wise `P` pass into `z` over bounded 128-word block slices so
+/// each vector load/store resolves without per-lane bounds branches.
+@inline(always)
+priv fn a2_row_pass4(pb: [u64], rb: [u64], mut r: [u64; 128], mut z: [u64; 128], mask32: simd<u64, 4>)
+    requires pb.len == ARGON2_BLOCK_WORDS && rb.len == ARGON2_BLOCK_WORDS {
+    for row in 0u64..8u64 {
+        let s: u64 = (row & 7u64) << 4u64
+        let r0: simd<u64, 4> = a2_u64x4_load_slice(pb, s) ^ a2_u64x4_load_slice(rb, s)
+        let r1: simd<u64, 4> = a2_u64x4_load_slice(pb, s + 4u64) ^ a2_u64x4_load_slice(rb, s + 4u64)
+        let r2: simd<u64, 4> = a2_u64x4_load_slice(pb, s + 8u64) ^ a2_u64x4_load_slice(rb, s + 8u64)
+        let r3: simd<u64, 4> = a2_u64x4_load_slice(pb, s + 12u64) ^ a2_u64x4_load_slice(rb, s + 12u64)
+        s5_u64x4_store_slice(r0, mut r, s)
+        s5_u64x4_store_slice(r1, mut r, s + 4u64)
+        s5_u64x4_store_slice(r2, mut r, s + 8u64)
+        s5_u64x4_store_slice(r3, mut r, s + 12u64)
+        a2_perm_p4(mut r0, mut r1, mut r2, mut r3, mask32)
+        s5_u64x4_store_slice(r0, mut z, s)
+        s5_u64x4_store_slice(r1, mut z, s + 4u64)
+        s5_u64x4_store_slice(r2, mut z, s + 8u64)
+        s5_u64x4_store_slice(r3, mut z, s + 12u64)
+    }
+}
+
+/// Fuses the column-wise `P` pass over `z` with the final `^ r` (and `^ db` for `Xor`) writeback.
+@inline(always)
+priv fn a2_col_pass4(mut db: [u64], z: [u64; 128], r: [u64; 128], mode: A2WriteMode, mask32: simd<u64, 4>)
+    requires db.len == ARGON2_BLOCK_WORDS {
+    let xor: bool = mode is A2WriteMode.Xor
+    for cp in 0u64..4u64 {
+        let s: u64 = (cp & 3u64) << 2u64
+        let (a0, b0) = a2_load_2col(z, s); let (a1, b1) = a2_load_2col(z, s + 32u64)
+        let (a2, b2) = a2_load_2col(z, s + 64u64); let (a3, b3) = a2_load_2col(z, s + 96u64)
+        a2_perm_p4(mut a0, mut a1, mut a2, mut a3, mask32); a2_perm_p4(mut b0, mut b1, mut b2, mut b3, mask32)
+        a2_wb_2col(a0, b0, r, mut db, s, xor); a2_wb_2col(a1, b1, r, mut db, s + 32u64, xor)
+        a2_wb_2col(a2, b2, r, mut db, s + 64u64, xor); a2_wb_2col(a3, b3, r, mut db, s + 96u64, xor)
+    }
+}
+
+/// Computes `G(mem[prev_off..], mem[ref_off..])` and either overwrites or XORs it into
+/// `mem[dst_off..]` using `r` and `z` as scratch (RFC 9106 §3.5), fusing the input XOR into the
+/// row pass and the final XOR/writeback into the column pass so `z` is written and read only once.
+priv fn a2_compress_mem(
+    mut mem: [u64],
+    prev_off: u64,
+    ref_off: u64,
+    dst_off: u64,
+    mode: A2WriteMode,
+    mut r: [u64; 128],
+    mut z: [u64; 128],
+) requires prev_off <= mem.len && mem.len - prev_off >= ARGON2_BLOCK_WORDS
+    && ref_off <= mem.len && mem.len - ref_off >= ARGON2_BLOCK_WORDS
+    && dst_off <= mem.len && mem.len - dst_off >= ARGON2_BLOCK_WORDS {
+    let mask32: simd<u64, 4> = s5_u64x4_splat(0xffff_ffffu64)
+    a2_row_pass4(
+        mem[prev_off..prev_off + ARGON2_BLOCK_WORDS],
+        mem[ref_off..ref_off + ARGON2_BLOCK_WORDS],
+        mut r,
+        mut z,
+        mask32,
+    )
+    a2_col_pass4(mut mem[dst_off..dst_off + ARGON2_BLOCK_WORDS], z, r, mode, mask32)
+}
+
+/// Maps `j1` (low 32 bits of the pseudorandom value) into a reference column index in
+/// `0..lane_len` for the current `(pass, slice, index, lane)` position (RFC 9106 §3.4.2).
+@inline
+priv fn a2_index_alpha(
+    pass: u64,
+    slice: u64,
+    index: u64,
+    segment_len: u64,
+    lane_len: u64,
+    lane: u64,
+    ref_lane: u64,
+    j1: u64,
+) -> u64 {
+    let same_lane: bool = lane == ref_lane
+    let ref_area: u64 = if pass == 0u64 {
+        if slice == 0u64 {
+            index - 1u64
+        } else if same_lane {
+            slice * segment_len + index - 1u64
+        } else if index == 0u64 {
+            slice * segment_len - 1u64
+        } else {
+            slice * segment_len
+        }
+    } else if same_lane {
+        lane_len - segment_len + index - 1u64
+    } else if index == 0u64 {
+        lane_len - segment_len - 1u64
+    } else {
+        lane_len - segment_len
+    }
+    let rel_sq: u64 = (j1 * j1) >> 32u64
+    let rel_pos: u64 = ref_area - 1u64 - ((ref_area * rel_sq) >> 32u64)
+    let start_pos: u64 = if pass != 0u64 && slice != 3u64 {
+        (slice + 1u64) * segment_len
+    } else {
+        0u64
+    }
+    let sum: u64 = start_pos + rel_pos
+    if sum >= lane_len { sum - lane_len } else { sum }
+}
+
+/// Runs the Argon2 seed, fill, and finalize phases over the caller-owned flat `mem` matrix.
+priv fn a2_run_with_mem(
+    password: [u8],
+    salt: [u8],
+    secret: [u8],
+    associated_data: [u8],
+    params: Argon2Params,
+    lane_len: u64,
+    segment_len: u64,
+    m_prime: u64,
+    mut mem: [u64],
+    mut out: [u8],
+) {
+    let p: u64 = params.parallelism.to_u64()
+    let iterations: u64 = params.iterations.to_u64()
+    let variant_id: u32 = params.variant.type_id()
+    let variant_id_u64: u64 = variant_id.to_u64()
+    let out_len_u32: u32 = out.len().to_u32()
+
+    let tmp4: [u8; 4] = [0u8; 4]
+    defer std.mem.volatile_zero(mut tmp4)
+
+    // seed76 = LE32(1024) || H_0 (64 bytes) || LE32(col) || LE32(lane)
+    let seed76: [u8; 76] = [0u8; 76]
+    defer std.mem.volatile_zero(mut seed76)
+    std.bytes.store_u32_le_slice(mut seed76, 0, ARGON2_BLOCK_BYTES.to_u32())
+
+    let h0_hash: Blake2b = Blake2b.new()
+    defer h0_hash.wipe()
+    a2_feed_u32(mut h0_hash, mut tmp4, params.parallelism)
+    a2_feed_u32(mut h0_hash, mut tmp4, out_len_u32)
+    a2_feed_u32(mut h0_hash, mut tmp4, params.mem_kib)
+    a2_feed_u32(mut h0_hash, mut tmp4, params.iterations)
+    a2_feed_u32(mut h0_hash, mut tmp4, ARGON2_VERSION_13)
+    a2_feed_u32(mut h0_hash, mut tmp4, variant_id)
+    a2_feed_u32(mut h0_hash, mut tmp4, password.len().to_u32())
+    h0_hash.update(password)
+    a2_feed_u32(mut h0_hash, mut tmp4, salt.len().to_u32())
+    h0_hash.update(salt)
+    a2_feed_u32(mut h0_hash, mut tmp4, secret.len().to_u32())
+    h0_hash.update(secret)
+    a2_feed_u32(mut h0_hash, mut tmp4, associated_data.len().to_u32())
+    h0_hash.update(associated_data)
+    h0_hash.finish_into_wipe(mut seed76[4..68])
+
+    let v_prev: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut v_prev)
+    let v_cur: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut v_cur)
+
+    for lane in 0u64..p {
+        let lane_u32: u32 = lane.to_u32()
+        let base_off: u64 = lane * lane_len * ARGON2_BLOCK_WORDS
+        a2_fill_initial_block(mut seed76, 0u32, lane_u32, mut v_prev, mut v_cur, mut mem, base_off)
+        a2_fill_initial_block(
+            mut seed76,
+            1u32,
+            lane_u32,
+            mut v_prev,
+            mut v_cur,
+            mut mem,
+            base_off + ARGON2_BLOCK_WORDS,
+        )
+    }
+
+    let r: [u64; 128] = [0u64; 128]
+    defer std.mem.volatile_zero_slice(mut r)
+    let z: [u64; 128] = [0u64; 128]
+    defer std.mem.volatile_zero_slice(mut z)
+    let input_block: [u64; 128] = [0u64; 128]
+    defer std.mem.volatile_zero_slice(mut input_block)
+    let addr_block: [u64; 128] = [0u64; 128]
+    defer std.mem.volatile_zero_slice(mut addr_block)
+
+    for pass in 0u64..iterations {
+        let mode: A2WriteMode = if pass == 0u64 { A2WriteMode.Overwrite } else { A2WriteMode.Xor }
+        for slice in 0u64..4u64 {
+            let is_first_segment: bool = pass == 0u64 && slice == 0u64
+            let data_independent: bool = match params.variant {
+                Argon2Variant.Argon2d => false
+                Argon2Variant.Argon2i => true
+                Argon2Variant.Argon2id => pass == 0u64 && slice < 2u64
+            }
+            let start_index: u64 = if is_first_segment { 2u64 } else { 0u64 }
+            for lane in 0u64..p {
+                if data_independent {
+                    input_block[0] = pass
+                    input_block[1] = lane
+                    input_block[2] = slice
+                    input_block[3] = m_prime
+                    input_block[4] = iterations
+                    input_block[5] = variant_id_u64
+                    input_block[6] = 0u64
+                    // RFC 9106 §3.4.1.2: still generate the first address block for pass 0,
+                    // slice 0 so index 2 consumes addr_block[2] rather than addr_block[0].
+                    if is_first_segment {
+                        a2_next_addresses(mut input_block, mut r, mut z, mut addr_block)
+                    }
+                }
+                let lane_base: u64 = lane * lane_len
+                for index in start_index..segment_len {
+                    let curr_col: u64 = slice * segment_len + index
+                    let prev_col: u64 = if curr_col == 0u64 { lane_len - 1u64 } else { curr_col - 1u64 }
+                    let prev_off: u64 = (lane_base + prev_col) * ARGON2_BLOCK_WORDS
+                    let pseudo_rand: u64 = if data_independent {
+                        let addr_idx: u64 = index & 127u64
+                        if addr_idx == 0u64 {
+                            a2_next_addresses(mut input_block, mut r, mut z, mut addr_block)
+                        }
+                        addr_block[addr_idx]
+                    } else {
+                        mem[prev_off]
+                    }
+                    let j1: u64 = pseudo_rand & 0xffff_ffffu64
+                    let j2: u64 = pseudo_rand >> 32u64
+                    let ref_lane: u64 = if is_first_segment { lane } else if p == 1u64 { 0u64 } else { j2 % p }
+                    let ref_col: u64 = a2_index_alpha(
+                        pass,
+                        slice,
+                        index,
+                        segment_len,
+                        lane_len,
+                        lane,
+                        ref_lane,
+                        j1,
+                    )
+                    let ref_off: u64 = (ref_lane * lane_len + ref_col) * ARGON2_BLOCK_WORDS
+                    let dst_off: u64 = (lane_base + curr_col) * ARGON2_BLOCK_WORDS
+                    a2_compress_mem(mut mem, prev_off, ref_off, dst_off, mode, mut r, mut z)
+                }
+            }
+        }
+    }
+
+    // Finalize: C = B[0][q - 1] XOR B[1][q - 1] XOR ... XOR B[p - 1][q - 1].
+    let last_col: u64 = lane_len - 1u64
+    let first_last_off: u64 = last_col * ARGON2_BLOCK_WORDS
+    for i in 0u64..ARGON2_BLOCK_WORDS { r[i] = mem[first_last_off + i] }
+    for lane in 1u64..p {
+        let off: u64 = (lane * lane_len + last_col) * ARGON2_BLOCK_WORDS
+        for i in 0u64..ARGON2_BLOCK_WORDS { r[i] = r[i] ^ mem[off + i] }
+    }
+
+    let c_buf: [u8; 1028] = [0u8; 1028]
+    defer std.mem.volatile_zero(mut c_buf)
+    std.bytes.store_u32_le_slice(mut c_buf, 0, out_len_u32)
+    for i in 0u64..ARGON2_BLOCK_WORDS {
+        std.bytes.store_u64_le_slice(mut c_buf, 4u64 + i * 8u64, r[i])
+    }
+    a2_h_prime_final(c_buf, mut v_prev, mut v_cur, mut out)
+}
+
+/// Shared validated RFC 9106 Argon2 core: allocates the flat `u64` matrix once, runs Argon2, and
+/// wipes the entire matrix via `defer` before dropping it.
+priv fn a2_core(
+    password: [u8],
+    salt: [u8],
+    secret: [u8],
+    associated_data: [u8],
+    params: Argon2Params,
+    mut out: [u8],
+) {
+    let p: u64 = params.parallelism.to_u64()
+    let m: u64 = params.mem_kib.to_u64()
+    let segment_len: u64 = m / (4u64 * p)
+    let lane_len: u64 = segment_len * 4u64
+    let m_prime: u64 = lane_len * p
+    let total_words: u64 = m_prime * ARGON2_BLOCK_WORDS
+    let mem_buf = std.rt.ScratchU64.new(total_words)
+    defer std.rt.ScratchU64.wipe(move mem_buf)
+    let mem: [u64] = mem_buf.as_slice_mut()
+    a2_run_with_mem(
+        password,
+        salt,
+        secret,
+        associated_data,
+        params,
+        lane_len,
+        segment_len,
+        m_prime,
+        mut mem,
+        mut out,
+    )
+}
+
+/// Derives an RFC 9106 Argon2 (v0x13) tag of length `out.len()` (`4..=2^32 - 1`) directly into
+/// `out`, supporting optional `secret` (`K`) and `associated_data` (`X`) and selecting the variant
+/// via `params.variant` (`Argon2d`, `Argon2i`, or `Argon2id`).
+///
+/// Validation runs in order — `params` (`parallelism`, `iterations`, `mem_kib`), `password`,
+/// `salt`, `secret`, `associated_data`, then `out.len()` — before allocating the working memory
+/// matrix or modifying `out`. On 32-bit targets (such as `wasm32`), callers must keep
+/// `params.mem_kib` within the target's address-space/allocator limit (for example,
+/// [[Argon2Params.rfc9106_first]]'s 2 GiB matrix exceeds `wasm32`'s limit).
+pub fn argon2_into(
+    password: [u8],
+    salt: [u8],
+    secret: [u8],
+    associated_data: [u8],
+    params: Argon2Params,
+    mut out: [u8],
+) fails { Argon2Error } {
+    params.validate()?
+    a2_validate_lens(password.len(), salt.len(), secret.len(), associated_data.len(), out.len())?
+    a2_core(password, salt, secret, associated_data, params, mut out)
+}
+
+/// Derives an RFC 9106 Argon2 (v0x13) tag of length `out_len` (`4..=2^32 - 1`) into a newly
+/// allocated `Vec<u8>`.
+///
+/// Validation runs in the same order as [[argon2_into]] before allocating either the output buffer
+/// or the working memory matrix. On 32-bit targets (such as `wasm32`), callers must keep both
+/// `params.mem_kib` and `out_len` within the target's address-space/allocator limit.
+pub fn argon2(
+    password: [u8],
+    salt: [u8],
+    secret: [u8],
+    associated_data: [u8],
+    params: Argon2Params,
+    out_len: u64,
+) -> Vec<u8> fails { Argon2Error } {
+    params.validate()?
+    a2_validate_lens(password.len(), salt.len(), secret.len(), associated_data.len(), out_len)?
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0, out_len)
+    a2_core(password, salt, secret, associated_data, params, mut dst)
+    out
+}
+
+/// Derives an RFC 9106 Argon2id (v0x13) tag with empty `secret` and `associated_data` directly
+/// into `out` (`4..=2^32 - 1` bytes). Fails [[Argon2Error]] before allocating or modifying `out`.
+pub fn argon2id_into(
+    password: [u8],
+    salt: [u8],
+    mem_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    mut out: [u8],
+) fails { Argon2Error } {
+    let params: Argon2Params = Argon2Params {
+        mem_kib,
+        iterations,
+        parallelism,
+        variant: Argon2Variant.Argon2id,
+    }
+    argon2_into(password, salt, b"", b"", params, mut out)?
+}
+
+/// Derives an RFC 9106 Argon2id (v0x13) tag with empty `secret` and `associated_data`, returning
+/// a newly allocated `Vec<u8>` of length `out_len` (`4..=2^32 - 1`). Fails [[Argon2Error]] before
+/// allocating.
+pub fn argon2id(
+    password: [u8],
+    salt: [u8],
+    mem_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    out_len: u64,
+) -> Vec<u8> fails { Argon2Error } {
+    let params: Argon2Params = Argon2Params {
+        mem_kib,
+        iterations,
+        parallelism,
+        variant: Argon2Variant.Argon2id,
+    }
+    argon2(password, salt, b"", b"", params, out_len)?
+}

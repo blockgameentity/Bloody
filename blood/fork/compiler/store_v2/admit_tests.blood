@@ -1,0 +1,1002 @@
+/// Tests for sidecar leases and cold admission in `compiler/store_v2/disk/admit.blood`.
+namespace blood.store_v2;
+
+/// Session-level sidecar leases scope backing_admitted and verified_backing_at to the disposable
+/// sidecar, transfer a lazily verified backing pack back on restore, reset cleanly on abort, and
+/// keep image admission best-effort on damaged objects.
+test "Session sidecar scopes backing_admitted, verified_backing_at, mounted pack, and abort" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/sidecar_adm", 0, "", mut cuts)?
+
+            // Clean genesis initialized with (0, "") never pairs a sidecar or opens objects.
+            let gen0 = recover_tip("/sidecar_adm")?
+            gen0.reads.pages = 0
+            assert !gen0.can_sidecar()
+            assert gen0.admit_image()
+            assert gen0.reads.pages == 0
+            let fence0 = gen0.view().fence()
+            let (img0, mark0) = gen0.lend_sidecar()
+            assert !mark0.is_active()
+            assert gen0.view().fence() != fence0
+            gen0.restore_sidecar(move img0, move mark0)
+            assert gen0.view().fence() == fence0
+
+            // release_heap leaves durable_count == 0: no sidecar and admission is a no-op.
+            let heap = recover_tip("/sidecar_adm")?
+            heap.release_heap()
+            assert heap.durable_count == 0
+            assert !heap.can_sidecar()
+            assert heap.admit_image()
+
+            // Publish two defs so the store has a real durable image at generation >= 1.
+            let seed = recover_tip("/sidecar_adm")?
+            let ops: Vec<blood_core.EditOp> = [
+                .CreateDef {
+                    birth: blood_core.Birth.Fresh(blood_core.DraftId { index: 0 })
+                    name: named("main", "sample", "admit_a")
+                    body: blood_core.DefDraft { form: std.bytes.of_str("admit_keep_a"), slots: [] }
+                }
+                .CreateDef {
+                    birth: blood_core.Birth.Fresh(blood_core.DraftId { index: 1 })
+                    name: named("main", "sample", "admit_b")
+                    body: blood_core.DefDraft { form: std.bytes.of_str("admit_flip_b"), slots: [] }
+                }
+            ]
+            let .Ok(_) = seed.prepare(seed.current(), move ops)? else { fail DiskFault.Corrupt }
+            seed.publish(mut cuts)?
+            let a_id = blood_core.DefId { hi: 0, lo: 1 }
+            let b_id = blood_core.DefId { hi: 0, lo: 2 }
+
+            // Post-recovery release_heap on a published store also clears durable_count and aligns history_len.
+            let heap_post = recover_tip("/sidecar_adm")?
+            assert heap_post.durable_count == 2
+            heap_post.release_heap()
+            assert heap_post.durable_count == 0
+            assert heap_post.history_len == heap_post.store.versions.len()
+            assert !heap_post.can_sidecar()
+            assert heap_post.admit_image()
+
+            let s = recover_tip("/sidecar_adm")?
+            assert s.durable_count == 2 && s.anchor.fence.generation.value >= 1
+            assert s.can_sidecar()
+
+            let keep_bytes = std.bytes.of_str("sidecar_adm_keep")
+            let side_bytes = std.bytes.of_str("sidecar_adm_side")
+            let h_keep = blood_core.blob_id(keep_bytes.view_of())
+            let h_side = blood_core.blob_id(side_bytes.view_of())
+            let h_side2 = blood_core.blob_id(b"sidecar_adm_side2")
+            let h_side3 = blood_core.blob_id(b"sidecar_adm_side3")
+
+            // Lend swaps in a tip-only sidecar and clears verified_backing_at; restore truncates
+            // untransferred sidecar-only backing admissions and restores the authorization stamp.
+            let _ = s.store.pages.backing_admitted.insert(h_keep)
+            let verified: Option<(u64, blood_core.SnapshotId)> = .Some((s.store.serial, s.store.tip_id))
+            s.verified_backing_at = verified
+            let (img1, mark1) = s.lend_sidecar()
+            assert mark1.is_active()
+            // `recover_tip` keeps both genesis and tip on the lent image; only the sidecar is tip-only.
+            assert img1.versions.len() == 2
+            assert s.store.versions.len() == 1
+            assert s.verified_backing_at is .None
+            let _ = s.store.pages.backing_admitted.insert(h_side)
+            s.restore_sidecar(move img1, move mark1)
+            assert s.store.pages.backing_admitted.len() == 1
+            assert s.store.pages.backing_admitted.contains(h_keep)
+            assert s.verified_backing_at == verified
+
+            // Full-history sessions keep all versions on the lent image while the sidecar is tip-only,
+            // and SidecarMark stays Copy.
+            let full = recover("/sidecar_adm")?
+            assert full.store.versions.len() == 2 && full.can_sidecar()
+            let (img_full, mark_full) = full.lend_sidecar()
+            let mark_copy = mark_full
+            assert mark_full.is_active() && mark_copy.is_active()
+            assert img_full.versions.len() == 2
+            assert full.store.versions.len() == 1
+            full.restore_sidecar(move img_full, move mark_full)
+            assert full.store.versions.len() == 2
+
+            // Evicting backing-admitted pages must not drop an untransferred sidecar-only digest from objects
+            // (it survives on the restored session because the sidecar's set was dropped).
+            s.store.pages.objects.insert(h_keep, move keep_bytes)
+            s.store.pages.objects.insert(h_side, move side_bytes)
+            let evicted = std.mem.replace(mut s.store.pages.backing_admitted, Set.new())
+            for h in evicted.items_view() {
+                let _ = s.store.pages.objects.remove(h)
+            }
+            assert !s.store.pages.objects.contains(h_keep)
+            assert s.store.pages.objects.contains(h_side)
+
+            // A sidecar miss that mounted a full backing pack transfers it back on restore and
+            // disables further sidecar pairing.
+            let (img2, mark2) = s.lend_sidecar()
+            assert mark2.is_active()
+            let ranges: Map<blood_core.ContentDigest, (u64, u64)> = []
+            ranges.insert(h_side2, (0u64, 2u64))
+            s.store.pages.attach([1u8, 2u8], move ranges)
+            let _ = s.store.pages.backing_admitted.insert(h_side2)
+            s.restore_sidecar(move img2, move mark2)
+            assert s.store.pages.mounted()
+            assert s.store.pages.backing == [1u8, 2u8]
+            assert s.store.pages.ranges.len() == 1
+            assert s.store.pages.ranges.get_cloned(h_side2) == .Some((0u64, 2u64))
+            assert s.store.pages.backing_admitted.len() == 0
+            assert s.verified_backing_at is .None
+            assert !s.can_sidecar()
+
+            // Disabled backing.idx lookup also prevents sidecar pairing on a fresh session.
+            let disabled = recover_tip("/sidecar_adm")?
+            assert disabled.can_sidecar()
+            disabled.backing_index_disabled = true
+            assert !disabled.can_sidecar()
+
+            // Aborting a lent image installs a distinct-scope sentinel and unwinds sidecar state.
+            let aborted = recover("/sidecar_adm")?
+            assert aborted.history_len == 2 && aborted.durable_count == 2
+            let afence = aborted.view().fence()
+            let _ = aborted.store.pages.backing_admitted.insert(h_keep)
+            aborted.verified_backing_at = .Some((aborted.store.serial, aborted.store.tip_id))
+            assert aborted.can_sidecar()
+            let (_, mark3) = aborted.lend_sidecar()
+            assert mark3.is_active()
+            let _ = aborted.store.pages.backing_admitted.insert(h_side3)
+            aborted.verified_backing_at = .Some((aborted.store.serial, aborted.store.tip_id))
+            aborted.abort_sidecar(mark3, afence.scope)
+            assert aborted.view().fence() != afence
+            assert aborted.view().fence().scope != afence.scope
+            assert aborted.store.pages.backing_admitted.len() == 0
+            assert aborted.verified_backing_at is .None
+            assert aborted.durable_count == 0
+            assert aborted.history_len == aborted.store.versions.len()
+            assert aborted.history_len == 1
+            assert aborted.sparse && !aborted.latest
+            assert !aborted.can_sidecar() && aborted.admit_image()
+            assert aborted.base is .None && aborted.directory.pages.len() == 0 && aborted.frames.len() == 0
+            assert aborted.blocks.len() == 0 && aborted.backing_index is .None
+            let aborted_hist_corrupt = try {
+                aborted.admit_history()?
+                false
+            } catch {
+                DiskFault.Corrupt => true
+                _ => ?
+            }
+            assert aborted_hist_corrupt
+
+            // Exercise the scope-collision branch where release_heap's replacement matches lent_scope.
+            let aborted_col = recover_tip("/sidecar_adm")?
+            let zero_scope = Store.new(0, "").scope
+            assert aborted_col.anchor.fence.scope == zero_scope
+            let collide_scope = Store.new(1, "").scope
+            let (_, mark_col) = aborted_col.lend_sidecar()
+            aborted_col.abort_sidecar(mark_col, collide_scope)
+            let got_scope = aborted_col.view().fence().scope
+            assert got_scope != afence.scope && got_scope != collide_scope && got_scope != aborted_col.anchor.fence.scope
+            assert aborted_col.history_len == aborted_col.store.versions.len()
+
+            // Flip one payload byte of def b on disk: admission stays best-effort (false, no
+            // fault), def a still fetches, and def b faults DiskFault.Corrupt on demand.
+            let dir = "/sidecar_adm"
+            let obj_path = "${dir}/objects"
+            for entry in std.sys.Fs.list(dir)? {
+                if entry.name.starts_with("objects") {
+                    obj_path = "${dir}/${entry.name}"
+                    break
+                }
+            }
+            let raw = std.sys.Fs.read(obj_path)?
+            let needle = std.bytes.of_str("admit_flip_b")
+            let at = std.bytes.rfind(raw.view_of(), needle.view_of()) ?? fail DiskFault.Corrupt
+            raw[at + 2u64] ^= 1u8
+            std.sys.Fs.write(obj_path, raw)?
+
+            let damaged = recover_tip("/sidecar_adm")?
+            assert !damaged.admit_image()
+            let dfence = damaged.view().fence()
+            let good = damaged.fetch_input(dfence, member(a_id, .Form))?
+            let .Some(raw_a) = good.bytes else { fail DiskFault.Corrupt }
+            let body_a = blood_core.unpacked<blood_core.DefContent>(raw_a.view_of())?
+            assert body_a.form == b"admit_keep_a"
+            let bad_fault = try {
+                let _ = damaged.fetch_input(dfence, member(b_id, .Form))?
+                false
+            } catch {
+                DiskFault.Corrupt => true
+                _ => ?
+            }
+            assert bad_fault
+        }
+    }
+}
+
+test "admit_batch admits multi-block frames and bases, detects corrupt blobs, and restore_sidecar keeps verified pages" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/admit-batch", 11, "main", mut cuts)?
+            let seed = recover_tip("/admit-batch")?
+            let ops: Vec<blood_core.EditOp> = []
+            for i in 0u64..180u64 {
+                ops.push(.CreateDef {
+                    birth: .Fresh(blood_core.DraftId { index: i.to_u32() })
+                    name: named("main", "m", "d$i")
+                    body: blood_core.DefDraft { form: std.bytes.of_str("admit_batch_payload_${i}_sentinel"), slots: [] }
+                })
+            }
+            let .Ok(_) = seed.prepare(seed.current(), move ops)? else { fail DiskFault.Corrupt }
+            seed.publish(mut cuts)?
+
+            // 1. Frame-backed admit_image (> BLOCK_WIDTH = 128) loads all 180 definition blobs
+            // and makes every blob directly resident (no fault-capable fetches needed).
+            let rf = recover_tip("/admit-batch")?
+            assert rf.admit_image()
+            let f_blobs = forest_definition_blobs(rf.store.pages, rf.current())?
+            assert f_blobs.len() == 180
+            for h in f_blobs.view_of() { assert rf.store.pages.has(h) }
+            let fence = rf.view().fence()
+            for i in [0u64, 1u64, 63u64, 127u64, 128u64, 179u64] {
+                let id = blood_core.DefId { hi: 11, lo: i + 1u64 }
+                let got = rf.fetch_input(fence, member(id, .Form))?
+                let .Some(raw) = got.bytes else { fail DiskFault.Corrupt }
+                let body = blood_core.unpacked<blood_core.DefContent>(raw.view_of())?
+                assert body.form == std.bytes.of_str("admit_batch_payload_${i}_sentinel")
+            }
+
+            // 2. Frame-backed admit_catalog returns all 180 sorted rows.
+            let rc = recover_tip("/admit-batch")?
+            assert rc.admit_catalog()?.len() == 180u64
+
+            // 3. restore_sidecar transfers verified local and indexed backing pages, recording
+            //    only distinct newly transferred backing digests in backing_admitted (leaving
+            //    pre-existing resident and local pages untouched by eviction).
+            let rs = recover_tip("/admit-batch")?
+            let loc_bytes = std.bytes.of_str("sidecar_verified_local")
+            let loc_h = blood_core.blob_id(loc_bytes.view_of())
+            let back_bytes = std.bytes.of_str("sidecar_backing_only")
+            let back_h = blood_core.blob_id(back_bytes.view_of())
+            let shared_bytes = std.bytes.of_str("sidecar_backing_shared")
+            let shared_h = blood_core.blob_id(shared_bytes.view_of())
+            forest_admit_verified(mut rs.store.pages, shared_h, shared_bytes.clone())
+            let (img, mark) = rs.lend_sidecar()
+            assert mark.is_active()
+            forest_admit_verified(mut rs.store.pages, loc_h, move loc_bytes)
+            forest_admit_verified(mut rs.store.pages, back_h, move back_bytes)
+            forest_admit_verified(mut rs.store.pages, shared_h, move shared_bytes)
+            let _ = rs.store.pages.backing_admitted.insert(back_h)
+            let _ = rs.store.pages.backing_admitted.insert(back_h)
+            let _ = rs.store.pages.backing_admitted.insert(shared_h)
+            rs.restore_sidecar(move img, move mark)
+            assert rs.store.pages.objects.contains(loc_h)
+            assert rs.store.pages.objects.contains(shared_h)
+            assert rs.store.pages.objects.contains(back_h)
+            assert rs.store.pages.backing_admitted.len() == 1
+            assert rs.store.pages.backing_admitted.contains(back_h)
+            clear_backing_mount(mut rs)
+            assert rs.store.pages.objects.contains(loc_h)
+            assert rs.store.pages.objects.contains(shared_h)
+            assert !rs.store.pages.objects.contains(back_h)
+            assert rs.store.pages.backing_admitted.len() == 0
+
+            // 3b. A full backing pack transferred on restore runs before object transfer, so
+            //     digests covered by its ranges are not duplicated into objects or tracked in
+            //     backing_admitted, while uncovered backing pages transfer with tracking and
+            //     uncovered local pages transfer untracked.
+            let rs_fb = recover_tip("/admit-batch")?
+            let cov_bytes = std.bytes.of_str("sidecar_pack_covered")
+            let cov_h = blood_core.blob_id(cov_bytes.view_of())
+            let cov_len = cov_bytes.len()
+            let uncov_bytes = std.bytes.of_str("sidecar_pack_uncovered")
+            let uncov_h = blood_core.blob_id(uncov_bytes.view_of())
+            let loc_fb_bytes = std.bytes.of_str("sidecar_pack_local")
+            let loc_fb_h = blood_core.blob_id(loc_fb_bytes.view_of())
+            let (img_fb, mark_fb) = rs_fb.lend_sidecar()
+            assert mark_fb.is_active()
+            forest_admit_verified(mut rs_fb.store.pages, cov_h, cov_bytes.clone())
+            forest_admit_verified(mut rs_fb.store.pages, uncov_h, move uncov_bytes)
+            forest_admit_verified(mut rs_fb.store.pages, loc_fb_h, move loc_fb_bytes)
+            let _ = rs_fb.store.pages.backing_admitted.insert(cov_h)
+            let _ = rs_fb.store.pages.backing_admitted.insert(uncov_h)
+            let fb_ranges: Map<blood_core.ContentDigest, (u64, u64)> = []
+            fb_ranges.insert(cov_h, (0, cov_len))
+            rs_fb.store.pages.attach(move cov_bytes, move fb_ranges)
+            rs_fb.restore_sidecar(move img_fb, move mark_fb)
+            assert rs_fb.store.pages.has(cov_h)
+            assert !rs_fb.store.pages.objects.contains(cov_h)
+            assert rs_fb.store.pages.bytes(cov_h)? == b"sidecar_pack_covered"
+            assert rs_fb.store.pages.objects.contains(uncov_h)
+            assert rs_fb.store.pages.objects.contains(loc_fb_h)
+            assert rs_fb.store.pages.backing_admitted.len() == 1
+            assert rs_fb.store.pages.backing_admitted.contains(uncov_h)
+
+            // 4. Compact to a base IndexTree and verify base-backed admit_image + corrupt-blob detection.
+            let comp = recover_tip("/admit-batch")?
+            comp.compact(mut cuts)?
+            let rb = recover_tip("/admit-batch")?
+            assert rb.base is .Some(_) && rb.admit_image()
+            let b_blobs = forest_definition_blobs(rb.store.pages, rb.current())?
+            assert b_blobs.len() == 180
+            for h in b_blobs.view_of() { assert rb.store.pages.has(h) }
+
+            // 4b. Cached base leaf hits still re-check full `IndexPage` endpoints.
+            let r_bnd = recover_tip("/admit-batch")?
+            let base_objs = match r_bnd.base {
+                .Some(b) => b.objects.clone()
+                .None => fail DiskFault.Corrupt
+            }
+            let fd_bnd = read_part(r_bnd.dir, r_bnd.anchor.format, "objects")?
+            defer std.sys.close_quiet(move fd_bnd)
+            let want_h = b_blobs[0]
+            let .Some(good_page) = locate_leaf(
+                mut r_bnd.directory, fd_bnd, base_objs, want_h, mut r_bnd.reads,
+            )? else { fail DiskFault.Corrupt }
+            let bad_page = IndexPage { last: blood_core.ContentDigest { a: good_page.last.a, b: good_page.last.b ^ 1, c: good_page.last.c, d: good_page.last.d }, ..good_page }
+            let bad_blk = Block { first: bad_page.first.a, last: bad_page.last.a, index: bad_page.index }
+            // Load via `find_row_in_block` (so the index is cached in `r_bnd.blocks` without leaf
+            // endpoint checks), then confirm `admit_batch_block` still rejects the bad leaf bounds.
+            let _ = find_row_in_block(fd_bnd, bad_blk, bad_page.start, want_h, mut r_bnd.blocks, mut r_bnd.reads)?
+            assert r_bnd.blocks.contains(bad_page.index.address)
+            let st_bounds = AdmitBatchState { done: [false], rem: 1 }
+            let bad_start = bad_page.start
+            let bounds_res: Option<()> = try admit_batch_block(
+                mut r_bnd, fd_bnd, bad_blk, bad_start, .Some(move bad_page),
+                [(0, want_h)], mut st_bounds,
+            )
+            assert bounds_res is .None && !r_bnd.store.pages.objects.contains(want_h)
+
+            // 4c. `flush_before_admit` flushes buffered jobs before crossing `ADMIT_BATCH_BYTES`.
+            let st_cap = AdmitBatchState {
+                jobs: [.Span { base_at: 0u64, raw: [0u8], picks: [] }],
+                bytes: ADMIT_BATCH_BYTES - 8u64,
+            }
+            flush_before_admit(mut r_bnd, mut st_cap, 8u64)?
+            assert st_cap.jobs.len() == 1u64 && st_cap.bytes == ADMIT_BATCH_BYTES - 8u64
+            flush_before_admit(mut r_bnd, mut st_cap, 9u64)?
+            assert st_cap.jobs.len() == 0u64 && st_cap.bytes == 0u64
+
+            let obj_path = part_path("/admit-batch", rb.anchor.format, "objects")
+            let raw_obj = std.sys.Fs.read(obj_path.clone())?
+            let needle = std.bytes.of_str("admit_batch_payload_179_sentinel")
+            let at = std.bytes.rfind(raw_obj.view_of(), needle.view_of()) ?? fail DiskFault.Corrupt
+            raw_obj[at + 3u64] ^= 1u8
+            std.sys.Fs.write(obj_path, raw_obj)?
+            let bad = recover_tip("/admit-batch")?
+            assert !bad.admit_image()
+        }
+    }
+}
+
+priv fn test_append_single_block(mut buf: Vec<u8>, payload: [u8], addr: blood_core.ContentDigest) -> (Block, Vec<Locator>) {
+    let at = buf.len()
+    for b in payload { buf.push(b) }
+    let rows: Vec<Locator> = [Locator { address: addr, at, len: payload.len() }]
+    let ix_raw = blood_core.packed(rows)
+    let ix_at = buf.len()
+    for b in ix_raw.view_of() { buf.push(b) }
+    let blk = Block { first: addr.a, last: addr.a, index: Locator { address: blood_core.blob_id(ix_raw), at: ix_at, len: ix_raw.len() } }
+    (blk, move rows)
+}
+
+priv fn test_run_tied_pair(first_addr: blood_core.ContentDigest, first_bytes: [u8], second_addr: blood_core.ContentDigest, second_bytes: [u8], want: blood_core.ContentDigest) -> (bool, bool) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let s = recover_tip("/admit-tie")?
+    let raw: Vec<u8> = []
+    let (b0, r0) = test_append_single_block(mut raw, first_bytes, first_addr)
+    let (b1, r1) = test_append_single_block(mut raw, second_bytes, second_addr)
+    let seg_path = "/admit-tie/tie.seg"
+    std.sys.Fs.write(seg_path, raw)?
+    let tfd = std.sys.Fs.open(seg_path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move tfd)
+    s.frames.push(Segment { start: 0, directory: [b0, b1] })
+    s.blocks.insert(b0.index.address, move r0)
+    s.blocks.insert(b1.index.address, move r1)
+    let st = AdmitBatchState { done: [false], rem: 1 }
+    let res: Option<()> = try admit_batch_segment(mut s, tfd, s.frames.len() - 1, [want], mut st)
+    (res is .Some, s.store.pages.has(want))
+}
+
+test "admit_batch_segment tied-prefix boundary and forest_definition_blobs damaged leaf" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/admit-tie", 12, "main", mut cuts)?
+            let p_a = b"tied_prefix_payload_a"
+            let d_a = blood_core.blob_id(p_a)
+            let d_lo = blood_core.ContentDigest { a: d_a.a, b: d_a.b - 1, c: d_a.c, d: d_a.d }
+            // Valid strict order (`d_lo < d_a`), duplicate (`d_a == d_a`), and reversed (`d_a > d_lo`)
+            // across two adjacent blocks sharing `block0.last == block1.first == d_a.a`.
+            let (ok_dup, _) = test_run_tied_pair(d_a, p_a, d_a, p_a, d_a)?
+            assert !ok_dup
+            let (ok_rev, _) = test_run_tied_pair(d_a, p_a, d_lo, b"other", d_a)?
+            assert !ok_rev
+            let (ok_valid, has_valid) = test_run_tied_pair(d_lo, b"other", d_a, p_a, d_a)?
+            assert ok_valid && has_valid
+            // Non-tied want (`a < block0.last`) does not trigger the boundary check even if `b0`
+            // and `b1` share a duplicate boundary digest.
+            let p_pre = b"tied_prefix_earlier"
+            let d_pre = blood_core.blob_id(p_pre)
+            let d_tie = blood_core.ContentDigest { a: if d_pre.a == u64.MAX { d_pre.a } else { d_pre.a + 1 }, b: 7, c: 0, d: 0 }
+            let s_nt = recover_tip("/admit-tie")?
+            let raw_nt: Vec<u8> = []
+            let at_pre = raw_nt.len()
+            for b in p_pre { raw_nt.push(b) }
+            let rows_nt0: Vec<Locator> = [Locator { address: d_pre, at: at_pre, len: p_pre.len() }, Locator { address: d_tie, at: raw_nt.len(), len: 0 }]
+            let ix_nt0 = blood_core.packed(rows_nt0)
+            let ix_nt0_at = raw_nt.len()
+            for b in ix_nt0.view_of() { raw_nt.push(b) }
+            let b_nt0 = Block { first: d_pre.a, last: d_tie.a, index: Locator { address: blood_core.blob_id(ix_nt0), at: ix_nt0_at, len: ix_nt0.len() } }
+            let (b_nt1, rows_nt1) = test_append_single_block(mut raw_nt, b"", d_tie)
+            std.sys.Fs.write("/admit-tie/nt.seg", raw_nt)?
+            let nt_fd = std.sys.Fs.open("/admit-tie/nt.seg", .ReadNonBlockNoFollow)?
+            defer std.sys.close_quiet(move nt_fd)
+            s_nt.frames.push(Segment { start: 0, directory: [b_nt0, b_nt1] })
+            s_nt.blocks.insert(b_nt0.index.address, move rows_nt0)
+            s_nt.blocks.insert(b_nt1.index.address, move rows_nt1)
+            let st_nt = AdmitBatchState { done: [false], rem: 1 }
+            admit_batch_segment(mut s_nt, nt_fd, s_nt.frames.len() - 1, [d_pre], mut st_nt)?
+            assert s_nt.store.pages.has(d_pre)
+
+            // Malformed `definitions` leaf payloads surface `Demand { address: leaf, damaged: true }`.
+            let f_bad_cells = Forest.new()
+            let bad_leaf1 = f_bad_cells.stage([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+            let links1: Vec<Link> = [Link { slot: 0, address: bad_leaf1 }]
+            let mid1 = f_bad_cells.stage(blood_core.packed(links1))
+            let links1_top: Vec<Link> = [Link { slot: 0, address: mid1 }]
+            let root1 = f_bad_cells.stage(blood_core.packed(links1_top))
+            let snap1 = recover_tip("/admit-tie")?.current()
+            let s1 = blood_core.Snapshot { image: blood_core.WorkspaceImage { definitions: root1, ..snap1.image }, ..snap1 }
+            let d1 = match (try forest_definition_blobs(f_bad_cells, s1)) {
+                .Err(d) => d
+                .Ok(_) => fail DiskFault.Corrupt
+            }
+            assert d1.address == bad_leaf1 && d1.damaged
+
+            let f_bad_val = Forest.new()
+            let cells2: Vec<Cell> = [Cell { key: [1u8], value: [0xFFu8] }]
+            let bad_leaf2 = f_bad_val.stage(blood_core.packed(cells2))
+            let links2: Vec<Link> = [Link { slot: 0, address: bad_leaf2 }]
+            let mid2 = f_bad_val.stage(blood_core.packed(links2))
+            let links2_top: Vec<Link> = [Link { slot: 0, address: mid2 }]
+            let root2 = f_bad_val.stage(blood_core.packed(links2_top))
+            let s2 = blood_core.Snapshot { image: blood_core.WorkspaceImage { definitions: root2, ..snap1.image }, ..snap1 }
+            let d2 = match (try forest_definition_blobs(f_bad_val, s2)) {
+                .Err(d) => d
+                .Ok(_) => fail DiskFault.Corrupt
+            }
+            assert d2.address == bad_leaf2 && d2.damaged
+        }
+    }
+}
+
+priv fn expect_blob_demand(f: Forest, snap: blood_core.Snapshot, root: blood_core.ContentDigest) -> Demand fails { DiskFault } {
+    let sn = blood_core.Snapshot { image: blood_core.WorkspaceImage { definitions: root, ..snap.image }, ..snap }
+    match (try forest_definition_blobs(f, sn)) {
+        .Err(err) => err
+        .Ok(_) => fail .Corrupt
+    }
+}
+
+priv fn bad_dir_cases(child: blood_core.ContentDigest, zero: blood_core.ContentDigest) -> Vec<Vec<u8>> {
+    [
+        blood_core.packed<Vec<Link>>([]),
+        blood_core.packed<Vec<Link>>([Link { slot: 0, address: zero }]),
+        blood_core.packed<Vec<Link>>([Link { slot: 0, address: child }, Link { slot: 0, address: child }]),
+        blood_core.packed<Vec<Link>>([Link { slot: 1, address: child }, Link { slot: 0, address: child }]),
+        blood_core.packed<Vec<Link>>([Link { slot: DIR_FANOUT, address: child }]),
+        blood_core.packed<Vec<Link>>([Link { slot, address: child } for slot in 0..DIR_FANOUT + 1]),
+    ]
+}
+
+priv fn assert_corrupt_dir_walk(
+    mut s: Session,
+    fd: std.os.Fd,
+    mut bfd: Option<std.os.Fd>,
+    snap: blood_core.Snapshot,
+    root: blood_core.ContentDigest,
+    bad_dir: blood_core.ContentDigest,
+) needs { std.sys.Fs, std.r#test.Asserts } fails { DiskFault, std.sys.IoError } {
+    let d = expect_blob_demand(s.store.pages, snap, root)?
+    assert d.address == bad_dir
+    assert d.damaged
+    let admitted = try {
+        admit_trees(mut s, fd, mut bfd, [root])?
+        true
+    } catch {
+        DiskFault.Corrupt => false
+        _ => ?
+    }
+    assert !admitted
+}
+
+/// Builds a non-zero `ContentDigest` keyed by `a` whose unseeded `std.Hash` is `0`.
+priv fn zero_hash_digest(a: u64) -> blood_core.ContentDigest {
+    let h = (std.hash.FNV_BASIS ^ a)
+        .wrapping_mul(std.hash.FNV_PRIME)
+        .wrapping_mul(std.hash.FNV_PRIME)
+        .wrapping_mul(std.hash.FNV_PRIME)
+    blood_core.ContentDigest { a, b: 0, c: 0, d: h }
+}
+
+test "canonical_level_children, forest_definition_blobs, and admit_trees reject non-canonical pages and deduplicate DAG nodes" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/admit-canon", 13, "main", mut cuts)?
+            let s = recover_tip("/admit-canon")?
+            let snap = s.current()
+            let fd = read_part(s.dir, s.anchor.format, "objects")?
+            defer std.sys.close_quiet(move fd)
+            let bfd: Option<std.os.Fd> = .None
+            defer close_backing_fd(move bfd)
+
+            let zero = blood_core.ContentDigest.zero()
+            let blob = blood_core.blob_id(b"shared_def_blob")
+            let hash_bytes = blood_core.packed(blood_core.ContentHash { blob })
+            let good_leaf_raw = blood_core.packed<Vec<Cell>>([Cell { key: [1], value: hash_bytes.clone() }])
+
+            // 64x64 shared-child DAG deduplicates to one mid node, one leaf, and one blob.
+            let f_dag = Forest.new()
+            let leaf = f_dag.stage(good_leaf_raw.clone())
+            let mid_raw = blood_core.packed<Vec<Link>>([Link { slot, address: leaf } for slot in 0..DIR_FANOUT])
+            let mid = f_dag.stage(mid_raw.clone())
+            let root_raw = blood_core.packed<Vec<Link>>([Link { slot, address: mid } for slot in 0..DIR_FANOUT])
+            let root = f_dag.stage(root_raw.clone())
+            assert canonical_level_children(f_dag, [root, root, zero])? == [mid]
+            let sn_dag = blood_core.Snapshot { image: blood_core.WorkspaceImage { definitions: root, ..snap.image }, ..snap }
+            assert forest_definition_blobs(f_dag, sn_dag)? == [blob]
+
+            // First-seen order across multiple sibling directory nodes.
+            let dx = blood_core.blob_id(b"child_x")
+            let dy = blood_core.blob_id(b"child_y")
+            let dz = blood_core.blob_id(b"child_z")
+            let na = f_dag.stage(blood_core.packed<Vec<Link>>([Link { slot: 0, address: dx }, Link { slot: 1, address: dy }]))
+            let nb = f_dag.stage(blood_core.packed<Vec<Link>>([Link { slot: 0, address: dy }, Link { slot: 2, address: dz }]))
+            assert canonical_level_children(f_dag, [na, nb])? == [dx, dy, dz]
+
+            // First-seen order and deduplication hold across BTreeSet splits even when every
+            // distinct child digest collides to the same unseeded `std.Hash` value (0).
+            let want_col: Vec<blood_core.ContentDigest> = Vec.with_capacity(DIR_FANOUT + 1)
+            let links_a: Vec<Link> = Vec.with_capacity(DIR_FANOUT)
+            let links_b: Vec<Link> = Vec.with_capacity(DIR_FANOUT)
+            for slot in 0..DIR_FANOUT {
+                let d = zero_hash_digest(DIR_FANOUT - slot)
+                assert std.Hash.hash(d) == 0
+                want_col.push(d)
+                links_a.push(Link { slot, address: d })
+                links_b.push(Link { slot, address: d })
+            }
+            let extra = zero_hash_digest(DIR_FANOUT + 1)
+            assert std.Hash.hash(extra) == 0
+            links_b[0] = Link { slot: 0, address: extra }
+            want_col.push(extra)
+            let ca = f_dag.stage(blood_core.packed<Vec<Link>>(links_a))
+            let cb = f_dag.stage(blood_core.packed<Vec<Link>>(links_b))
+            assert canonical_level_children(f_dag, [ca, cb])? == want_col
+
+            // Duplicate and zero roots are accepted without error in admit_trees.
+            let _ = s.store.pages.stage(move good_leaf_raw)
+            let _ = s.store.pages.stage(move mid_raw)
+            let _ = s.store.pages.stage(move root_raw)
+            admit_trees(mut s, fd, mut bfd, [root, zero, root])?
+
+            // Non-canonical directory pages fail at both depth 0 (linking to resident mid) and
+            // depth 1 (linking to resident leaf), so downstream fetches/decodes cannot mask checks.
+            let root_cases = bad_dir_cases(mid, zero)
+            for raw in move root_cases {
+                let bad_dir = s.store.pages.stage(move raw)
+                assert_corrupt_dir_walk(mut s, fd, mut bfd, snap, bad_dir, bad_dir)?
+            }
+            let mid_cases = bad_dir_cases(leaf, zero)
+            for raw in move mid_cases {
+                let bad_dir = s.store.pages.stage(move raw)
+                let wrap = s.store.pages.stage(blood_core.packed<Vec<Link>>([Link { slot: 0, address: bad_dir }]))
+                assert_corrupt_dir_walk(mut s, fd, mut bfd, snap, wrap, bad_dir)?
+            }
+
+            // Missing mid directory page reports its exact Demand with damaged == false.
+            let f_miss = Forest.new()
+            let missing_mid = blood_core.blob_id(b"missing_mid_page")
+            let miss_root = f_miss.stage(blood_core.packed<Vec<Link>>([Link { slot: 0, address: missing_mid }]))
+            let dm = expect_blob_demand(f_miss, snap, miss_root)?
+            assert dm.address == missing_mid
+            assert !dm.damaged
+
+            // Non-canonical leaf pages (empty, duplicate key, unsorted key) fail damaged.
+            let bad_leaves: Vec<Vec<u8>> = [
+                blood_core.packed<Vec<Cell>>([]),
+                blood_core.packed<Vec<Cell>>([Cell { key: [1], value: hash_bytes.clone() }, Cell { key: [1], value: hash_bytes.clone() }]),
+                blood_core.packed<Vec<Cell>>([Cell { key: [2], value: hash_bytes.clone() }, Cell { key: [1], value: move hash_bytes }]),
+            ]
+            for raw in move bad_leaves {
+                let bad_leaf = f_dag.stage(move raw)
+                let bl_mid = f_dag.stage(blood_core.packed<Vec<Link>>([Link { slot: 0, address: bad_leaf }]))
+                let bl_root = f_dag.stage(blood_core.packed<Vec<Link>>([Link { slot: 0, address: bl_mid }]))
+                let dl = expect_blob_demand(f_dag, snap, bl_root)?
+                assert dl.address == bad_leaf
+                assert dl.damaged
+            }
+        }
+    }
+}
+
+test "Session.incoming_counts handles resident, disk-admitted, guarded, and corrupt states" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/inc_cnt", 0, "", mut cuts)?
+
+            // Genesis has zero `tip.indexes`: succeeds even with `dir == ""`.
+            let gen0 = recover_tip("/inc_cnt")?
+            let f0 = gen0.view().fence()
+            let a_id = blood_core.DefId { hi: 0, lo: 1 }
+            let b_id = blood_core.DefId { hi: 0, lo: 2 }
+            let c_id = blood_core.DefId { hi: 0, lo: 3 }
+            gen0.dir = ""
+            assert gen0.incoming_counts(f0, [])? == .Some([])
+            assert gen0.incoming_counts(f0, [a_id, b_id])? == .Some([0i64, 0i64])
+
+            // Publish `a` referenced twice (once by `b`, once by `c`) plus `b` and `c`.
+            let seed = recover_tip("/inc_cnt")?
+            let ops: Vec<blood_core.EditOp> = [
+                .CreateDef {
+                    birth: .Fresh(blood_core.DraftId { index: 0 })
+                    name: named("main", "sample", "a")
+                    body: blood_core.DefDraft { form: std.bytes.of_str("a"), slots: [] }
+                }
+                .CreateDef {
+                    birth: .Fresh(blood_core.DraftId { index: 1 })
+                    name: named("main", "sample", "b")
+                    body: blood_core.DefDraft {
+                        form: std.bytes.of_str("b")
+                        slots: [.Local(blood_core.DraftId { index: 0 })]
+                    }
+                }
+                .CreateDef {
+                    birth: .Fresh(blood_core.DraftId { index: 2 })
+                    name: named("main", "sample", "c")
+                    body: blood_core.DefDraft {
+                        form: std.bytes.of_str("c")
+                        slots: [.Local(blood_core.DraftId { index: 0 })]
+                    }
+                }
+            ]
+            let .Ok(_) = seed.prepare(seed.current(), move ops)? else { fail DiskFault.Corrupt }
+            seed.publish(mut cuts)?
+
+            // Resident reads succeed even with `dir == ""` (after forcing pages resident).
+            let res = recover_tip("/inc_cnt")?
+            let fres = res.view().fence()
+            assert res.incoming_counts(fres, [a_id, b_id, c_id])? == .Some([2i64, 0i64, 0i64])
+            res.dir = ""
+            assert res.incoming_counts(fres, [])? == .Some([])
+            assert res.incoming_counts(fres, [a_id, b_id, c_id])? == .Some([2i64, 0i64, 0i64])
+
+            // Stale fence, `durable_count == 0`, and `sparse && !latest` return `.None`.
+            assert res.incoming_counts(f0, [a_id])? is .None
+            res.durable_count = 0
+            assert res.incoming_counts(fres, [a_id])? is .None
+            res.durable_count = 2
+            res.sparse = true
+            res.latest = false
+            assert res.incoming_counts(fres, [a_id])? is .None
+            res.latest = true
+            assert res.incoming_counts(fres, [a_id])? == .Some([2i64])
+
+            // Resident miss with `dir == ""` returns `.None`; intact `dir` admits from `objects`.
+            let miss = recover_tip("/inc_cnt")?
+            miss.store.pages = Forest.new()
+            let fmiss = miss.view().fence()
+            let saved_dir = miss.dir.clone()
+            miss.dir = ""
+            assert miss.incoming_counts(fmiss, [a_id])? is .None
+            miss.dir = move saved_dir
+            assert miss.incoming_counts(fmiss, [a_id, b_id])? == .Some([2i64, 0i64])
+
+            // Non-positive resident reference row returns `.None` without reopening `objects`.
+            let bad_val = recover_tip("/inc_cnt")?
+            let fbad = bad_val.view().fence()
+            let ak = blood_core.packed(a_id)
+            let ar = route(ak.view_of())
+            let zleaf = bad_val.store.pages.stage(blood_core.packed<Vec<Cell>>([
+                Cell { key: ak, value: blood_core.packed(0i64) },
+            ]))
+            let zmid = bad_val.store.pages.stage(blood_core.packed<Vec<Link>>([
+                Link { slot: ar % 64, address: zleaf },
+            ]))
+            let zroot = bad_val.store.pages.stage(blood_core.packed<Vec<Link>>([
+                Link { slot: ar / 64, address: zmid },
+            ]))
+            let zix = Indexes { references: zroot, ..empty_indexes() }
+            let zix_h = bad_val.store.pages.stage(blood_core.packed(zix))
+            bad_val.store.tip = blood_core.Snapshot { indexes: zix_h, ..bad_val.store.tip }
+            bad_val.dir = "/inc_cnt_missing_dir"
+            assert bad_val.incoming_counts(fbad, [a_id])? is .None
+
+            // Damaged resident indexes page returns `.None` without reopening `objects`.
+            let bad_ix = recover_tip("/inc_cnt")?
+            let fbix = bad_ix.view().fence()
+            let junk_h = bad_ix.store.pages.stage([0xFFu8])
+            bad_ix.store.tip = blood_core.Snapshot { indexes: junk_h, ..bad_ix.store.tip }
+            bad_ix.dir = "/inc_cnt_missing_dir"
+            assert bad_ix.incoming_counts(fbix, [a_id])? is .None
+
+            // Missing `objects` on a genuine resident miss still surfaces an error.
+            let gone = recover_tip("/inc_cnt")?
+            gone.store.pages = Forest.new()
+            gone.dir = "/inc_cnt_missing_dir"
+            let fgone = gone.view().fence()
+            let hit_fault = try {
+                let _ = gone.incoming_counts(fgone, [a_id])?
+                false
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => true
+                _ => ?
+            }
+            assert hit_fault
+        }
+    }
+}
+
+test "admit_inputs batches cold keys and preserves first-failing-key order" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/cnt", 19, "main", mut cuts)?
+            let seed = recover_tip("/cnt")?
+            let ops: Vec<blood_core.EditOp> = []
+            for i in 0u64..160u64 {
+                // Pad forms past the interleaved radix-tree leaves so cached-index span
+                // coalescing (`span <= matched * 2`) triggers, matching real form blobs.
+                let form = Vec.filled(2048u64, 0x61u8)
+                for b in std.bytes.of_str("admit_inputs_payload_${i}_sentinel") { form.push(b) }
+                ops.push(.CreateDef {
+                    birth: .Fresh(blood_core.DraftId { index: i.to_u32() }),
+                    name: named("main", "m", "d$i"),
+                    body: blood_core.DefDraft { form: move form, slots: [] },
+                })
+            }
+            let .Ok(_) = seed.prepare(seed.current(), move ops)? else { fail DiskFault.Corrupt }
+            seed.publish(mut cuts)?
+            let keys: Vec<blood_core.InputKey> = []
+            for i in 0u64..160u64 {
+                keys.push(member(blood_core.DefId { hi: 19, lo: i + 1u64 }, .Form))
+            }
+
+            // 1. Multi-block cold admission (with cold directory tree) opens objects once.
+            let cold = recover_tip("/cnt")?
+            cnt_reset()?
+            provide { CountOpenFs } { cold.admit_inputs(keys.view_of())? }
+            assert cnt_read_u64("/cnt-obj-opens")? == 1u64
+            assert cnt_read_u64("/cnt-all-opens")? == cnt_read_u64("/cnt-all-closes")?
+            let head = cold.current().id()
+            for k in keys.view_of() {
+                assert (try blood_core.SnapshotSource.fetch(cold.view(), head, k)).is_ok()
+            }
+
+            // 2. With the catalog resident, 160 form blobs coalesce into a handful of reads.
+            let cat = recover_tip("/cnt")?
+            let _ = cat.admit_catalog()?
+            let pages_before = cat.reads.pages
+            cnt_reset()?
+            provide { CountOpenFs } { cat.admit_inputs(keys.view_of())? }
+            assert cnt_read_u64("/cnt-obj-opens")? == 1u64
+            assert cat.reads.pages - pages_before < 16u64
+
+            // 3. A probe fault after a valid cold prefix still admits the prefix first.
+            let invalid = blood_core.InputKey {
+                subject: .Member(blood_core.DefId { hi: 19, lo: 1u64 }),
+                kind: .Form,
+                argument: .Some(blood_core.ContentDigest.zero()),
+            }
+            let probe_keys: Vec<blood_core.InputKey> = []
+            for i in 0u64..20u64 { probe_keys.push(keys[i]) }
+            probe_keys.push(invalid)
+            for i in 20u64..30u64 { probe_keys.push(keys[i]) }
+            let probe = recover_tip("/cnt")?
+            let probe_unavail = try {
+                probe.admit_inputs(probe_keys.view_of())?
+                false
+            } catch {
+                blood_core.SourceFault.Unavailable => true
+                _ => ?
+            }
+            assert probe_unavail
+            for i in 0u64..20u64 {
+                assert (try blood_core.SnapshotSource.fetch(probe.view(), head, keys[i])).is_ok()
+            }
+
+            // 4. Corrupt blobs at indices 10 and 35: earlier keys become resident and index 10
+            //    fails with DiskFault.Corrupt, even when an invalid key sits at index 20.
+            let obj_path = part_path("/cnt", seed.anchor.format, "objects")
+            let raw_obj = std.sys.Fs.read(obj_path)?
+            for victim in [25u64, 150u64] {
+                let needle = std.bytes.of_str("admit_inputs_payload_${victim}_sentinel")
+                let at = std.bytes.rfind(raw_obj.view_of(), needle.view_of()) ?? fail DiskFault.Corrupt
+                raw_obj[at + 3u64] ^= 1u8
+            }
+            std.sys.Fs.write(obj_path, raw_obj)?
+
+            let order: Vec<blood_core.InputKey> = []
+            for i in 0u64..40u64 {
+                let src = if i == 10u64 { 25u64 } else if i == 35u64 { 150u64 } else if i == 25u64 { 10u64 } else { i }
+                order.push(keys[src])
+            }
+            let bad = recover_tip("/cnt")?
+            cnt_reset()?
+            let hit_corrupt = provide { CountOpenFs } {
+                try { bad.admit_inputs(order.view_of())?; false } catch { DiskFault.Corrupt => true, _ => ? }
+            }
+            assert hit_corrupt
+            assert cnt_read_u64("/cnt-obj-opens")? == 1u64
+            assert cnt_read_u64("/cnt-all-opens")? == cnt_read_u64("/cnt-all-closes")?
+            for i in 0u64..10u64 {
+                assert (try blood_core.SnapshotSource.fetch(bad.view(), head, order[i])).is_ok()
+            }
+            assert (try blood_core.SnapshotSource.fetch(bad.view(), head, order[10])).is_err()
+
+            order[20] = invalid
+            let mixed = recover_tip("/cnt")?
+            let mixed_corrupt = try {
+                mixed.admit_inputs(order.view_of())?
+                false
+            } catch {
+                DiskFault.Corrupt => true
+                _ => ?
+            }
+            assert mixed_corrupt
+            for i in 0u64..10u64 {
+                assert (try blood_core.SnapshotSource.fetch(mixed.view(), head, order[i])).is_ok()
+            }
+            assert (try blood_core.SnapshotSource.fetch(mixed.view(), head, order[10])).is_err()
+        }
+    }
+}
+
+/// Forwarding `Fs` injecting one `TimedOut` failure on the next `read_at` while counting calls.
+priv layer FailOnceReadAtFs: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        cnt_bump("/cnt-read-at")?
+        if cnt_read_u64("/cnt-fail-read-at")? > 0u64 {
+            cnt_write_u64("/cnt-fail-read-at", 0u64)?
+            fail std.sys.io(std.sys.IoKind.TimedOut, "objects")
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "admit_inputs keeps backing order on one pinned fd and preserves one-shot read_at faults" {
+    // 1. Intact indexed backing blob before a corrupt one with a smaller digest (16-key batch).
+    provide { std.sim.SimDisk, IdxProbeStore } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/bk-adm", 7, "main", mut cuts)?
+            let seed = recover_tip("/bk-adm")?
+            let shared: Set<blood_core.DraftId> = []
+            let batch: Vec<blood_core.EditOp> = [
+                k2_create(0, "main", b"app", [.Local(blood_core.DraftId { index: 1 })]),
+            ]
+            for i in 1u32..17u32 {
+                let _ = shared.insert(blood_core.DraftId { index: i })
+                batch.push(k2_create(i, "lib_$i", Vec.filled(512u64, i.to_u8()), []))
+            }
+            let .Ok(tip) = seed.prepare_layers(batch, shared, 29)? else { fail DiskFault.Corrupt }
+            seed.seal_backing_in(blood_core.digest("test.seal", b"admit-inputs-bk"), .Some("/cache/blood"))
+            seed.publish(mut cuts)?
+
+            let oracle = recover_tip("/bk-adm")?
+            oracle.audit()?
+            let lo_id = blood_core.DefId { hi: 29, lo: 1u64 }
+            let hi_id = lo_id
+            let lo_h = (oracle.store.pages.definition(tip, lo_id)? ?? fail damaged()).content.blob
+            let hi_h = lo_h
+            for i in 2u64..17u64 {
+                let id = blood_core.DefId { hi: 29, lo: i }
+                let h = (oracle.store.pages.definition(tip, id)? ?? fail damaged()).content.blob
+                if digest_order(h, lo_h) is .Less { lo_id = id; lo_h = h }
+                if digest_order(hi_h, h) is .Less { hi_id = id; hi_h = h }
+            }
+            assert digest_order(lo_h, hi_h) is .Less
+
+            let pack = std.sys.Fs.read("/bk-adm/backing")?
+            let ranges = backing_ranges(pack.view_of())?
+            let (lo_off, _) = ranges.get_cloned(lo_h) ?? fail damaged()
+            pack[lo_off + 100u64] ^= 0xffu8
+            std.sys.Fs.write("/bk-adm/backing", pack)?
+
+            let bk_keys: Vec<blood_core.InputKey> = [member(hi_id, .Form), member(lo_id, .Form)]
+            for i in 1u64..17u64 {
+                let id = blood_core.DefId { hi: 29, lo: i }
+                if id != hi_id && id != lo_id { bk_keys.push(member(id, .Form)) }
+            }
+            let lazy = recover_tip("/bk-adm")?
+            let _ = lazy.admit_catalog()?
+            assert !lazy.store.pages.mounted() && !lazy.backing_index_disabled
+            assert !lazy.store.pages.has(hi_h) && !lazy.store.pages.has(lo_h)
+            IdxProbe.reset("/bk-adm/backing", "/bk-adm/backing.idx", 0u64, 0u64, false, false)
+            let hit_corrupt = provide { IdxProbeFs } {
+                try { lazy.admit_inputs(bk_keys.view_of())?; false } catch { DiskFault.Corrupt => true, _ => ? }
+            }
+            assert hit_corrupt
+            let counts = IdxProbe.snapshot()
+            assert counts.backing_opens == 1u64 && counts.backing_closes == 1u64
+            assert (try blood_core.SnapshotSource.fetch(lazy.view(), tip.id(), bk_keys[0])).is_ok()
+            assert (try blood_core.SnapshotSource.fetch(lazy.view(), tip.id(), bk_keys[1])).is_err()
+        }
+    }
+
+    // 2. One-shot read_at error propagates without retry on a shared scalar page, and is
+    //    re-raised (not swallowed) when a multi-digest batch replay succeeds.
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/io-adm", 23, "main", mut cuts)?
+            let seed = recover_tip("/io-adm")?
+            let ops: Vec<blood_core.EditOp> = []
+            for i in 0u32..16u32 {
+                ops.push(k2_create(i, "f_$i", std.bytes.of_str("io_payload_${i}_end"), []))
+            }
+            let .Ok(_) = seed.prepare(seed.current(), move ops)? else { fail DiskFault.Corrupt }
+            seed.publish(mut cuts)?
+            let keys: Vec<blood_core.InputKey> = []
+            for i in 1u64..17u64 { keys.push(member(blood_core.DefId { hi: 23, lo: i }, .Form)) }
+
+            let scalar = recover_tip("/io-adm")?
+            scalar.store.pages = Forest.new()
+            let head = scalar.current().id()
+            cnt_write_u64("/cnt-read-at", 0u64)?
+            cnt_write_u64("/cnt-fail-read-at", 1u64)?
+            let scalar_timeout = provide { FailOnceReadAtFs } {
+                try { scalar.admit_inputs(keys.view_of())?; false } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => true
+                    _ => ?
+                }
+            }
+            assert scalar_timeout
+            assert cnt_read_u64("/cnt-read-at")? == 1u64
+            assert (try blood_core.SnapshotSource.fetch(scalar.view(), head, keys[0])).is_err()
+
+            let multi = recover_tip("/io-adm")?
+            let _ = multi.admit_catalog()?
+            cnt_write_u64("/cnt-read-at", 0u64)?
+            cnt_write_u64("/cnt-fail-read-at", 1u64)?
+            let multi_timeout = provide { FailOnceReadAtFs } {
+                try { multi.admit_inputs(keys.view_of())?; false } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => true
+                    _ => ?
+                }
+            }
+            assert multi_timeout
+            assert cnt_read_u64("/cnt-read-at")? > 1u64
+
+            // Alternating duplicates (< ADMIT_BATCH_MIN distinct digests) take the unretried
+            // scalar path in caller order, so a one-shot timeout on A is never masked by a
+            // corrupt B (whether A's digest sorts before or after B's).
+            let io_tip = multi.current()
+            let trio: Vec<(u64, blood_core.ContentDigest)> = []
+            for idx in 0u64..3u64 {
+                let row = multi.store.pages.definition(io_tip, blood_core.DefId { hi: 23, lo: idx + 1u64 })? ?? fail damaged()
+                trio.push((idx, row.content.blob))
+            }
+            trio.sort_unstable_by { a, b => digest_order(a.1, b.1) }
+            let bad_i = trio[1].0
+            let io_obj = part_path("/io-adm", seed.anchor.format, "objects")
+            let io_raw = std.sys.Fs.read(io_obj)?
+            let b_at = std.bytes.rfind(io_raw.view_of(), std.bytes.of_str("io_payload_${bad_i}_end").view_of()) ?? fail DiskFault.Corrupt
+            io_raw[b_at + 3u64] ^= 1u8
+            std.sys.Fs.write(io_obj, io_raw)?
+            for a_i in [trio[0].0, trio[2].0] {
+                let alt_keys: Vec<blood_core.InputKey> = [keys[if k % 2u64 == 0u64 { a_i } else { bad_i }] for k in 0u64..16u64]
+                let alt = recover_tip("/io-adm")?
+                let _ = alt.admit_catalog()?
+                cnt_write_u64("/cnt-read-at", 0u64)?
+                cnt_write_u64("/cnt-fail-read-at", 1u64)?
+                let alt_timeout = provide { FailOnceReadAtFs } {
+                    try { alt.admit_inputs(alt_keys.view_of())?; false } catch { std.sys.IoError { kind: .TimedOut, .. } => true, _ => ? }
+                }
+                assert alt_timeout && cnt_read_u64("/cnt-read-at")? == 1u64
+                assert (try blood_core.SnapshotSource.fetch(alt.view(), head, keys[a_i])).is_err()
+            }
+        }
+    }
+}

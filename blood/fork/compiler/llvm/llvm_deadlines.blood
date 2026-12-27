@@ -1,0 +1,380 @@
+/// Heap and copy limits narrow the thread's deadline during a call, and every return puts
+/// it back. The charges are the runtime glue's (`__blood_cell_alloc`, the buffer runtime, and
+/// `stack_capture_cell` overflow nodes). The exhaustive BIR classifier itself lives in
+/// `compiler/codegen/heap_alloc.blood` so codegen and closed-bundle `alloc_cone` scans share
+/// one source of truth.
+namespace compiler;
+
+/// A heap limit is kept only where the module emits the heap globals at all and the definition
+/// can actually charge the counter.
+pub fn saves_heap_deadline(m: BirModule, mut memo: EmitMemo, f: BirFunction, flags: HeadFlags) -> bool {
+    flags.has_heap_allocations && function_counts_heap_calls(m, mut memo, f)
+}
+
+/// A copy limit is kept only where the module has the buffer runtime at all.
+pub fn saves_copy_deadline(f: BirFunction, flags: HeadFlags) -> bool {
+    flags.has_buf && match f.budget { Option.Some(value) => value.max_buffer_copies is Option.Some, Option.None => false }
+}
+
+priv fn dl_static_text_defs(m: BirModule, memo: EmitMemo, f: BirFunction) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for def_hash in body_load_const_defs(f) {
+        if memo_static_const_text(m, memo, def_hash) is Option.Some { out.push(def_hash) }
+    }
+    out
+}
+
+/// Whether this definition can charge the thread's heap counter: it holds a heap limit and its
+/// body charges the counter (it clones a buffer, swaps a place, writes thread state, or runs an op
+/// that may allocate). A definition that cannot charge (including one already proved clean in
+/// `memo.heap_clean`, e.g. via cross-shard `UnitInput.elide_heap_deadline`) never reads
+/// `__blood_heap_deadline`, so saving and restoring it would change nothing.
+pub fn function_counts_heap_calls(m: BirModule, mut memo: EmitMemo, f: BirFunction) -> bool {
+    if !bir_has_heap_budget(f) { return false }
+    if memo.heap_clean.contains(f.def) { return false }
+    let clean = std.mem.replace<Vec<u32>>(mut memo.heap_clean, Vec.new())
+    defer { memo.heap_clean = clean }
+    !body_charges_no_heap(m, mut memo, f, clean)
+}
+
+/// Whether a whole body charges no heap counter, given that every callee in `clean` charges none.
+/// A callee outside `clean` — an external helper, a stub, a body this writer cannot see — may.
+pub fn body_charges_no_heap(m: BirModule, mut memo: EmitMemo, f: BirFunction, clean: Vec<u32>) -> bool {
+    let tv = m.types.view_of()
+    let st = dl_static_text_defs(m, memo, f)
+    let (ro, ri) = bir_reg_owns_buf(m, mut memo.abi, f)
+    let (need_owns, need_im) = body_needs_type_tables(tv, f)
+    let ty_owns: Vec<bool> = if need_owns { bir_ty_owns_table(m, mut memo.abi) } else { [] }
+    let ty_im: Vec<bool> = if need_im { bir_ty_im_table(m, mut memo.abi) } else { [] }
+    body_first_alloc_cause(tv, f, ro.view_of(), ri.view_of(), ty_owns.view_of(), ty_im.view_of(), st.view_of(), clean.view_of(), false) is Option.None
+}
+
+/// The greatest fixed point of [[body_charges_no_heap]] over `bodies`, delegating to
+/// [[heap_clean_bodies_with]] (keeping clean cycles clean and failing closed on duplicate `def`s
+/// or incomplete nominal layouts).
+pub fn heap_clean_bodies(m: BirModule, mut memo: EmitMemo, bodies: Vec<BirFunction>) -> Vec<u32> {
+    let n = bodies.len()
+    if n == 0u64 { return [] }
+    let tv = m.types.view_of()
+    let ro_all: Vec<Vec<bool>> = Vec.with_capacity(n)
+    let ri_all: Vec<Vec<bool>> = Vec.with_capacity(n)
+    let st_all: Vec<Vec<u32>> = Vec.with_capacity(n)
+    let need_owns = false
+    let need_im = false
+    for bi in 0..n {
+        let f = bodies[bi]
+        st_all.push(dl_static_text_defs(m, memo, f))
+        let (ro, ri) = bir_reg_owns_buf(m, mut memo.abi, f)
+        ro_all.push(move ro)
+        ri_all.push(move ri)
+        if !need_owns || !need_im {
+            let (no, ni) = body_needs_type_tables(tv, f)
+            if no { need_owns = true }
+            if ni { need_im = true }
+        }
+    }
+    let ty_owns: Vec<bool> = if need_owns { bir_ty_owns_table(m, mut memo.abi) } else { [] }
+    let ty_im: Vec<bool> = if need_im { bir_ty_im_table(m, mut memo.abi) } else { [] }
+    heap_clean_bodies_with(tv, bodies, ro_all, ri_all, ty_owns.view_of(), ty_im.view_of(), st_all)
+}
+
+/// Whether a definition's own budget writes a thread deadline: it lowers a heap deadline its body
+/// can charge, a copy deadline the buffer runtime counts, or a step limit it counts down in
+/// `@__blood_steps_left` and traps on. A heap limit over a body that cannot charge writes nothing,
+/// so that body earns its own memory class and automatic inlining; a step limit always writes.
+pub fn budget_saves_deadline(m: BirModule, mut memo: EmitMemo, f: BirFunction) -> bool {
+    match f.budget {
+        Option.Some(b) => (b.max_steps is Option.Some) || (b.max_buffer_copies is Option.Some) || function_counts_heap_calls(m, mut memo, f)
+        Option.None => false
+    }
+}
+
+priv fn dl_reg_owns(m: BirModule, mut memo: AbiMemo, f: BirFunction, reg: u32) -> bool {
+    reg.to_u64() >= f.reg_types.len() || owns_buf_or_unknown(m, f.reg_types[reg.to_u64()], mut memo)
+}
+
+/// Every BIR op's allocation, delegating to [[op_alloc_kind_pure]] (fail-closed on incomplete
+/// nominal rows). Ops whose verdict depends on element/register ownership inspect only their own
+/// operands via [[owns_buf_or_unknown]] so per-op callers (e.g. `wasm.blood`) stay `O(1)` /
+/// `O(|captures|)`.
+pub fn op_alloc_kind(m: BirModule, mut memo: EmitMemo, f: BirFunction, clean: Vec<u32>, op: BirOp) -> AllocKind {
+    match op {
+        BirOp.LoadConstDef { dst, def_hash } => {
+            return if dl_reg_owns(m, mut memo.abi, f, dst) && memo_static_const_text(m, memo, def_hash) is Option.None {
+                AllocKind.Maybe
+            } else {
+                AllocKind.Never
+            }
+        }
+        BirOp.MakeStackFn { dst, captures, .. } => {
+            match bir_task_packet_dst_status(m.types.view_of(), f, dst, captures.len()) {
+                ValueReach.No => return AllocKind.Never
+                ValueReach.Unknown => return AllocKind.Maybe
+                ValueReach.Yes => ()
+            }
+            for a in captures {
+                if a is BirCallArg.ByValue { reg, .. } && !reg_is_borrowed(f, reg) && dl_reg_owns(m, mut memo.abi, f, reg) {
+                    return AllocKind.Maybe
+                }
+            }
+            return AllocKind.Never
+        }
+        BirOp.MakeArrayRepeat { dst, len, elem, .. } => {
+            return if len == 0u32 || (!dl_reg_owns(m, mut memo.abi, f, elem) && !dl_reg_owns(m, mut memo.abi, f, dst)) {
+                AllocKind.Never
+            } else {
+                AllocKind.Maybe
+            }
+        }
+        BirOp.BufPop { dst, place, .. } => {
+            return if !place_crosses_buf_in(m.types.view_of(), f, place) && !dl_reg_owns(m, mut memo.abi, f, dst) {
+                AllocKind.Never
+            } else {
+                AllocKind.Maybe
+            }
+        }
+        BirOp.BufTruncate { place, .. } => {
+            if place_crosses_buf_in(m.types.view_of(), f, place) { return AllocKind.Maybe }
+            let ty = place_type(f, place)
+            if ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is BirTypeNode.Buf { elem } {
+                return if !owns_buf_or_unknown(m, elem, mut memo.abi) { AllocKind.Never } else { AllocKind.Maybe }
+            }
+            return AllocKind.Maybe
+        }
+        _ => ()
+    }
+    let empty_b: Vec<bool> = []
+    let empty_u32: Vec<u32> = []
+    let (kind, _) = op_alloc_kind_pure(m.types.view_of(), f, empty_b.view_of(), empty_b.view_of(), empty_u32.view_of(), clean.view_of(), false, op)
+    kind
+}
+
+/// Lowers the thread's deadline for one counter: the saved word, the counter it adds to, and the
+/// new deadline written back, so a call cannot exceed what its budget left plus its own limit.
+priv struct DeadlineBumpSpec { cell: str, saved: str, counter: str, cur: str, cand: str, newv: str }
+
+priv fn bump_deadline(mut out: str, mut fe: FnEmitter, spec: DeadlineBumpSpec, limit: u64) {
+    let d = tls_local(mut out, mut fe, spec.cell)
+    push_ir_load(mut out, fe, spec.saved, "i64", d, 8)
+    let c = tls_local(mut out, mut fe, spec.counter)
+    push_ir_load(mut out, fe, spec.cur, "i64", c, 8)
+    inst_ir3(mut out, fe, "  ~0 = call i64 @llvm.uadd.sat.i64(i64 ~1, i64 ~2)", spec.cand, spec.cur, "${limit.to_i64()}")
+    inst_ir3(mut out, fe, "  ~0 = call i64 @llvm.umin.i64(i64 ~1, i64 ~2)", spec.newv, spec.saved, spec.cand)
+    let d2 = tls_local(mut out, mut fe, spec.cell)
+    push_ir_store(mut out, fe, "i64", spec.newv, d2, 8)
+}
+
+priv fn deadline_entry(mut out: str, mut fe: FnEmitter, f: BirFunction) {
+    let Option.Some(budget) = f.budget else { return }
+    match budget.max_heap_allocs {
+        Option.Some(limit) => if fe.saves_heap { bump_deadline(mut out, mut fe, DeadlineBumpSpec { cell: "__blood_heap_deadline", saved: "%__saved_hd", counter: "__blood_heap_allocs", cur: "%__cur_ha", cand: "%__cand_hd", newv: "%__new_hd" }, limit) }
+        Option.None => ()
+    }
+    match budget.max_buffer_copies {
+        Option.Some(limit) => if fe.saves_copies { bump_deadline(mut out, mut fe, DeadlineBumpSpec { cell: "__blood_copy_deadline", saved: "%__saved_bcd", counter: "__blood_buffer_copies", cur: "%__cur_bc", cand: "%__cand_bcd", newv: "%__new_bcd" }, limit) }
+        Option.None => ()
+    }
+}
+
+pub fn deadline_restore(mut out: str, mut fe: FnEmitter) {
+    if fe.saves_heap {
+        let hd = tls_local(mut out, mut fe, "__blood_heap_deadline")
+        push_ir_store(mut out, fe, "i64", "%__saved_hd", hd, 8)
+    }
+    if fe.saves_copies {
+        let cd = tls_local(mut out, mut fe, "__blood_copy_deadline")
+        push_ir_store(mut out, fe, "i64", "%__saved_bcd", cd, 8)
+    }
+}
+
+/// The step-counting mode emitted for `unit_name`: `StepCount.Off` when `unit_name` is a
+/// step-uncounted runtime commit boundary ([[unit_name_is_step_uncounted]]), otherwise `steps`.
+pub fn effective_unit_steps(unit_name: str, steps: StepCount) -> StepCount {
+    if !(steps is StepCount.Off) && unit_name_is_step_uncounted(unit_name) { StepCount.Off } else { steps }
+}
+
+/// Whether `mode` can unwind through `@__blood_export_unwind` and therefore maintains
+/// `TLS_STEPS_RESERVE` and `TLS_CONTRACT_STEPS` in `RtTls`.
+priv fn tracks_step_reserve(mode: RtMode) -> bool {
+    mode is .Library | .HostExport | .Shared
+}
+
+/// Emits `%__rt_tls_p` once in a function's entry block and registers the `RtTls` declaration.
+priv fn emit_rt_tls_base(mut out: str, mut fe: FnEmitter) {
+    let rc = rt_singleton(.Tls)
+    fe.traps.sites.push(rt_cell_row(fe.rt_mode, fe.target, .Tls))
+    let tls_call = rt_tls_addr_call(fe.rt_mode, fe.target, rc.sym)
+    inst_ir1(mut out, fe, "  %__rt_tls_p = ~0", tls_call)
+}
+
+/// Emits a pointer `dst` to the `RtTls` word at byte offset `off` from entry-block `%__rt_tls_p`.
+priv fn emit_rt_tls_word_ptr(mut out: str, fe: FnEmitter, dst: str, off: u64) {
+    let idx_ty = if target_ptr_width(fe.target) is .B32 { "i32" } else { "i64" }
+    inst_ir3(
+        mut out, fe,
+        "  ~0 = getelementptr inbounds i8, ptr %__rt_tls_p, ~1 ~2",
+        dst, idx_ty, "${off}",
+    )
+}
+
+pub fn step_entry(mut out: str, mut fe: FnEmitter, steps: StepCount, ops: Vec<BirOp>) {
+    let track = tracks_step_reserve(fe.rt_mode)
+    let has_contract = false
+    if !(steps is StepCount.Off) {
+        if fe.monotonic_contracts {
+            fe.traps.sites.push(c_decl("__blood_step_n", "declare hidden fastcc void @__blood_step_n(i64) nounwind"))
+        } else {
+            for i in 0..ops.len() {
+                if ops[i] is BirOp.ContractBegin {
+                    has_contract = true
+                    inst_push(mut out, fe, "  %__contract_sl = alloca i64, align 8")
+                    if track {
+                        inst_push(mut out, fe, "  %__contract_cs = alloca i64, align 8")
+                    }
+                    break
+                }
+            }
+        }
+    }
+    let is_own = steps is StepCount.Own
+    if track && (is_own || has_contract) {
+        emit_rt_tls_base(mut out, mut fe)
+        emit_rt_tls_word_ptr(mut out, fe, "%__cs_p", std.rt.TLS_CONTRACT_STEPS)
+    }
+    match steps {
+        StepCount.Own { limit } => {
+            let l1 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
+            push_ir_load(mut out, fe, "%__saved_sl", "i64", l1, 8)
+            inst_ir1(mut out, fe, "  %__entry_sl = call i64 @llvm.umin.i64(i64 %__saved_sl, i64 ~0)", "${limit.to_i64()}")
+            let l2 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
+            push_ir_store(mut out, fe, "i64", "%__entry_sl", l2, 8)
+            if track {
+                emit_rt_tls_word_ptr(mut out, fe, "%__sr_p", std.rt.TLS_STEPS_RESERVE)
+                inst_push(mut out, fe, "  %__saved_sr = load i64, ptr %__sr_p, align 8")
+                inst_push(mut out, fe, "  %__cur_cs = load i64, ptr %__cs_p, align 8")
+                inst_push(mut out, fe, "  %__in_cs = icmp ne i64 %__cur_cs, 0")
+                inst_push(mut out, fe, "  %__raw_delta_sr = sub i64 %__saved_sl, %__entry_sl")
+                inst_push(
+                    mut out, fe,
+                    "  %__delta_sr = select i1 %__in_cs, i64 0, i64 %__raw_delta_sr",
+                )
+                inst_push(mut out, fe, "  %__sum_sr = add i64 %__saved_sr, %__delta_sr")
+                inst_push(mut out, fe, "  %__ov_sr = icmp ult i64 %__sum_sr, %__saved_sr")
+                inst_push(
+                    mut out, fe,
+                    "  %__next_sr = select i1 %__ov_sr, i64 -1, i64 %__sum_sr",
+                )
+                inst_push(mut out, fe, "  store i64 %__next_sr, ptr %__sr_p, align 8")
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Charge `count` steps against `@__blood_steps_left`. In comptime libraries
+/// (`fe.monotonic_contracts`, where `@__blood_step_n` is supplied by the Resident runtime object),
+/// emit a single 1-argument `fastcc` helper call instead of an inline 11-line
+/// TLS-lookup/branch/trap sequence (and without a per-call site pointer — the Resident runtime
+/// passes `@.rt_site` when trapping, because `ct_trap_kind_from_reason` parses only the trap kind).
+pub fn step_charge_n(mut out: str, mut fe: FnEmitter, count: u64, origin: Option<u32>) {
+    if count == 0u64 || fe.steps is StepCount.Off { return }
+    if fe.monotonic_contracts {
+        out.push("  call fastcc void @__blood_step_n(i64 ")
+        out.push_u64(count)
+        out.push(")")
+        push_inst_end(mut out, fe)
+        return
+    }
+    let n = fresh_tmp(mut fe)
+    let nid = ir_id("", n)
+    let l1 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
+    inst_ir2(mut out, fe, "  %sb0_~0 = load i64, ptr ~1, align 8", nid, l1)
+    if count == 1u64 {
+        inst_ir1(mut out, fe, "  %sb_ov_~0 = icmp eq i64 %sb0_~0, 0", nid)
+    } else {
+        inst_ir2(mut out, fe, "  %sb_ov_~0 = icmp ult i64 %sb0_~0, ~1", nid, "${count.to_i64()}")
+    }
+    inst_ir1(mut out, fe, "  br i1 %sb_ov_~0, label %sb_trap_~0, label %sb_ok_~0", nid)
+    out.push("sb_trap_$n:\n")
+    push_body_trap(mut out, mut fe, origin, BirTrapKind.StepBudgetExceeded)
+    out.push("sb_ok_$n:\n")
+    if count == 1u64 {
+        inst_ir1(mut out, fe, "  %sb1_~0 = sub i64 %sb0_~0, 1", nid)
+    } else {
+        inst_ir2(mut out, fe, "  %sb1_~0 = sub i64 %sb0_~0, ~1", nid, "${count.to_i64()}")
+    }
+    let l2 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
+    inst_ir2(mut out, fe, "  store i64 %sb1_~0, ptr ~1, align 8", nid, l2)
+}
+
+pub fn step_charge(mut out: str, mut fe: FnEmitter, origin: Option<u32>) {
+    step_charge_n(mut out, mut fe, 1u64, origin)
+}
+
+/// One step per instruction. An ordinary build suspends the countdown across a contract
+/// (`ContractBegin` saves it and stores `-1`, `ContractEnd` restores it). A comptime library
+/// (`fe.monotonic_contracts`) charges the markers a step like any other, as the VM's `eval_inst`
+/// does, so a contract body that returns before its `ContractEnd` never hands its caller an
+/// unlimited countdown. `ContractBegin`/`ContractEnd` pairs must not nest within a single
+/// function activation (separate callees, sequential pairs, and balanced loop iterations are
+/// supported; no production lowering emits them today).
+pub fn step_inst(mut out: str, mut fe: FnEmitter, op: BirOp, origin: Option<u32>) {
+    if !(fe.steps is StepCount.Off) {
+        match op {
+            BirOp.ContractBegin if !fe.monotonic_contracts => {
+                let n = fresh_tmp(mut fe)
+                let nid = ir_id("", n)
+                let l1 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
+                inst_ir2(mut out, fe, "  %cb_~0 = load i64, ptr ~1, align 8", nid, l1)
+                inst_ir1(mut out, fe, "  store i64 %cb_~0, ptr %__contract_sl, align 8", nid)
+                if tracks_step_reserve(fe.rt_mode) {
+                    inst_ir1(mut out, fe, "  %cb_cs_~0 = load i64, ptr %__cs_p, align 8", nid)
+                    inst_ir1(
+                        mut out, fe, "  store i64 %cb_cs_~0, ptr %__contract_cs, align 8", nid,
+                    )
+                    inst_ir1(mut out, fe, "  %cb_arm_~0 = icmp ne i64 %cb_cs_~0, 0", nid)
+                    inst_ir1(mut out, fe, "  %cb_enc_~0 = xor i64 %cb_~0, -1", nid)
+                    inst_ir1(
+                        mut out, fe,
+                        "  %cb_ncs_~0 = select i1 %cb_arm_~0, i64 %cb_cs_~0, i64 %cb_enc_~0",
+                        nid,
+                    )
+                    inst_ir1(mut out, fe, "  store i64 %cb_ncs_~0, ptr %__cs_p, align 8", nid)
+                }
+                let l2 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
+                push_ir_store(mut out, fe, "i64", "-1", l2, 8)
+            }
+            BirOp.ContractEnd if !fe.monotonic_contracts => {
+                let n = fresh_tmp(mut fe)
+                let nid = ir_id("", n)
+                inst_ir1(mut out, fe, "  %ce_~0 = load i64, ptr %__contract_sl, align 8", nid)
+                let l = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
+                inst_ir2(mut out, fe, "  store i64 %ce_~0, ptr ~1, align 8", nid, l)
+                if tracks_step_reserve(fe.rt_mode) {
+                    inst_ir1(
+                        mut out, fe, "  %ce_cs_~0 = load i64, ptr %__contract_cs, align 8", nid,
+                    )
+                    inst_ir1(mut out, fe, "  store i64 %ce_cs_~0, ptr %__cs_p, align 8", nid)
+                }
+            }
+            BirOp.UnwindBegin { dst: _ } | BirOp.UnwindEnd { prev: _ } | BirOp.InterruptTake { dst: _ } => ()
+            _ => step_charge(mut out, mut fe, origin)
+        }
+    }
+}
+
+pub fn step_restore(mut out: str, mut fe: FnEmitter) {
+    if fe.steps is StepCount.Own {
+        let n = fresh_tmp(mut fe)
+        let nid = ir_id("", n)
+        let l1 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
+        inst_ir2(mut out, fe, "  %sr0_~0 = load i64, ptr ~1, align 8", nid, l1)
+        inst_ir1(mut out, fe, "  %sr1_~0 = sub i64 %__entry_sl, %sr0_~0", nid)
+        inst_ir1(mut out, fe, "  %sr2_~0 = sub i64 %__saved_sl, %sr1_~0", nid)
+        let l2 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
+        inst_ir2(mut out, fe, "  store i64 %sr2_~0, ptr ~1, align 8", nid, l2)
+        if tracks_step_reserve(fe.rt_mode) {
+            inst_push(mut out, fe, "  store i64 %__saved_sr, ptr %__sr_p, align 8")
+        }
+    }
+}

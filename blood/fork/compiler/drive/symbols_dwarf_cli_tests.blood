@@ -1,0 +1,433 @@
+/// End-to-end `blood build --symbols` through the compiler binary under test: DWARF must name
+/// the checkout root and exact store-relative source paths when invoked from a nested member's
+/// subdirectory or with an explicit `--db` from an unrelated working directory. Object files must
+/// carry `.debug_line` even before a linked judge exists; the linked DWARF and info-reader checks
+/// fail rather than pass silently when their host tool is unavailable. A separate macOS arm64
+/// test drives the warm K2 seal and its saved trap sources without live context.
+namespace blood.drive;
+
+/// The inherited environment minus every Blood switch, so ambient user settings cannot choose a
+/// driver, database, object cache or debug mode for the fixture compiler.
+priv fn sdc_base_env() -> Vec<str> needs { std.os.Libc } {
+    let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    let env = [e.clone() for e in inherited if !e.starts_with("BLOOD_")]
+    // Keep compiled objects inside the fixture's `$db/k2-objects` instead of the host cache.
+    env.push("BLOOD_OBJ_CACHE=0")
+    env
+}
+
+priv fn sdc_basename(path: str) -> str {
+    let last: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { last = i + 1 } }
+    path[last..path.len()].clone()
+}
+
+/// Run an optional host tool, or `None` when this machine does not have it.
+priv fn sdc_run_opt(prog: str, cwd: str, env: Vec<str>, argv: Vec<str>) -> Option<(u32, str)> needs { std.os.Libc } {
+    try {
+        let (code, text) = sse_run(prog, cwd, env, argv)?
+        Option<(u32, str)>.Some((code, text))
+    } catch { std.sys.IoError { .. } => Option<(u32, str)>.None }
+}
+
+/// Whether the compiler under test is a build of this tree (`--version` names its store vintage).
+/// A seed compiler that cannot read this tree's store is left to its own pass.
+priv fn sdc_compiler_ready(bin: str, cwd: str, env: Vec<str>) -> bool needs { std.os.Libc } {
+    if bin == "" { return false }
+    if !blood.emit.build_line_tables_target(blood.drive_core.host_target_triple()) { return false }
+    let made = sdc_run_opt(bin.clone(), cwd, env, ["--version"])
+    let Option.Some(out) = made else { return false }
+    let (code, text) = out
+    code == 0u32 && text.contains("store vintage")
+}
+
+/// A workspace whose member package is nested under `ws`, with a subdirectory for a member
+/// invocation and an unrelated directory for an explicit `--db` invocation. The stored paths are
+/// workspace-relative (`app/main.blood`), so the compile directory must stay `ws`, never `ws/app`.
+priv fn sdc_fixture(dir: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    std.os.mkdir_all("$dir/ws/app/sub")?
+    std.os.mkdir_all("$dir/out")?
+    std.os.mkdir_all("$dir/elsewhere")?
+    std.os.mkdir_all("$dir/qout")?
+    std.sys.Fs.write("$dir/ws/workspace.blood", std.bytes.of_str("Workspace { members: [\"app\"] }\n"))?
+    std.sys.Fs.write("$dir/ws/app/package.blood", std.bytes.of_str("Package { name: \"app\", src: \".\" }\n"))?
+    std.sys.Fs.write("$dir/ws/app/main.blood", std.bytes.of_str("namespace app;\nfn main() -> u8 {\n    let got: u64 = pick(5u64)\n    if got == 0u64 { 0u8 } else { 1u8 }\n}\n"))?
+    std.sys.Fs.write("$dir/ws/app/util.blood", std.bytes.of_str("namespace app;\n/// Reads past the end when `i` is 2 or more.\nfn pick(i: u64) -> u64 {\n    let xs: [u64; 2] = [10u64, 20u64]\n    xs[i]\n}\n"))?
+}
+
+/// The DWARF image `bin`'s line tables are linked into: an ELF image carries its own, and a
+/// Mach-O image names its objects in a debug map that `dsymutil` links into `<bin>.dSYM`. A missing
+/// `dsymutil` on macOS fails the test instead of skipping the linked checks.
+priv fn sdc_dwarf_image(bin: str, cwd: str, env: Vec<str>) -> str needs { std.os.Libc } fails { std.sys.IoError } {
+    if !std.os.macos() { return bin.clone() }
+    let (code, text) = sse_run("dsymutil", cwd, env, [bin.clone(), "-o", "$bin.dSYM"])?
+    if code != 0u32 { std.os.eprint("dsymutil failed for $bin: $text\n") ?? () }
+    assert code == 0u32
+    "$bin.dSYM/Contents/Resources/DWARF/${sdc_basename(bin)}"
+}
+
+/// The `.debug_line` section of `path`; a PE, WebAssembly or other non-Mach-O/non-ELF image
+/// answers `None` instead of being parsed as ELF.
+priv fn sdc_debug_line(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let image: Vec<u8> = std.sys.Fs.read(path)?
+    if binfmt.parse_macho64(image.view_of()) is Option.Some(m) {
+        return match binfmt.section_by_name(m, "__DWARF", "__debug_line") {
+            Option.Some(sec) => {
+                let bytes: [u8] = binfmt.span(image.view_of(), sec.offset.to_u64(), sec.size) ?? fail std.Malformed { at: 2 }
+                Option<Vec<u8>>.Some(std.slice.to_vec(bytes))
+            }
+            Option.None => Option<Vec<u8>>.None
+        }
+    }
+    match binfmt.parse_elf64(image.view_of()) {
+        Option.Some(elf) => match binfmt.find_section(image.view_of(), elf, ".debug_line") {
+            Option.Some(index) => {
+                let bytes: [u8] = binfmt.section_bytes(image.view_of(), elf, index) ?? fail std.Malformed { at: 4 }
+                Option<Vec<u8>>.Some(std.slice.to_vec(bytes))
+            }
+            Option.None => Option<Vec<u8>>.None
+        }
+        Option.None => Option<Vec<u8>>.None
+    }
+}
+
+/// Whether any object in `objs_dir` carries a `.debug_line` section: this checks the compiler's
+/// own output without depending on `dsymutil` or an external DWARF reader.
+priv fn sdc_objects_have_debug_line(objs_dir: str) -> bool needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, std.Malformed } {
+    for e in std.os.list_dir(objs_dir)? {
+        if e.name.ends_with(".o") && sdc_debug_line("$objs_dir/${e.name}")? is Option.Some { return true }
+    }
+    false
+}
+
+/// The first linked address `programs` place at exactly `path:line`.
+priv fn sdc_row_address(programs: Vec<binfmt.LineProgram>, path: str, line: u64) -> Option<u64> {
+    for pi in 0..programs.len() {
+        for ri in 0..programs[pi].rows.len() {
+            let r = programs[pi].rows[ri]
+            if !r.end_sequence && r.address > 0 && r.line == line && (programs[pi].file_path(r.file) ?? "") == path { return Option.Some(r.address) }
+        }
+    }
+    Option.None
+}
+
+/// One DWARF reader's `--debug-info` dump, or `None` when that program is not installed.
+priv fn sdc_tool_info(prog: str, image: str, cwd: str, env: Vec<str>) -> Option<str> needs { std.os.Libc } {
+    let made = sdc_run_opt(prog, cwd, env, ["--debug-info", image.clone()])
+    let Option.Some(out) = made else { return Option.None }
+    let (code, text) = out
+    assert code == 0u32
+    Option.Some(text)
+}
+
+/// The debug-info dump `image` from the first available DWARF reader on this host.
+priv fn sdc_info_text(image: str, cwd: str, env: Vec<str>) -> Option<str> needs { std.os.Libc } {
+    if std.os.macos() {
+        if sdc_tool_info("dwarfdump", image.clone(), cwd.clone(), env.clone()) is Option.Some(text) { return Option.Some(text) }
+    }
+    if sdc_tool_info("llvm-dwarfdump", image.clone(), cwd.clone(), env.clone()) is Option.Some(text) { return Option.Some(text) }
+    if sdc_tool_info("llvm-dwarfdump-23", image.clone(), cwd.clone(), env.clone()) is Option.Some(text) { return Option.Some(text) }
+    if sdc_tool_info("/usr/lib/llvm-23/bin/llvm-dwarfdump", image.clone(), cwd.clone(), env.clone()) is Option.Some(text) { return Option.Some(text) }
+    if sdc_tool_info("dwarfdump", image.clone(), cwd.clone(), env.clone()) is Option.Some(text) { return Option.Some(text) }
+    if !std.os.macos() {
+        let readelf = sdc_run_opt("readelf", cwd, env, ["--debug-dump=info", image.clone()])
+        if readelf is Option.Some(out) {
+            let (code, text) = out
+            assert code == 0u32
+            return Option.Some(text)
+        }
+    }
+    Option.None
+}
+
+/// Every quoted (or `readelf`-style) value of `attr` in a debug-info dump.
+priv fn sdc_attr_values(text: str, attr: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if !line.contains(attr) { continue }
+        let quoted: Option<str> = try {
+            let at = line.find("(\"")?
+            let rest = line[at + 2u64..line.len()].clone()
+            let close = std.text.find(rest, "\")")?
+            Option<str>.Some { value: rest[0u64..close].clone() }
+        } catch { NotFound {} => Option<str>.None }
+        if quoted is Option.Some(q) { out.push(q.clone()); continue }
+        let plain: Option<str> = try {
+            let at = std.text.rfind(line, ": ")?
+            let v = line[at + 2u64..line.len()].clone().trim()
+            if v == "" { Option<str>.None } else { Option<str>.Some(v) }
+        } catch { NotFound {} => Option<str>.None }
+        if plain is Option.Some(q) { out.push(q.clone()) }
+    }
+    out
+}
+
+/// The compile directory must be exactly the workspace root, and each source name exactly the
+/// store-relative `app/...` path, so joining them names the real file and repeats no component.
+priv fn sdc_assert_attrs(info: str, ws_root: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let dirs = sdc_attr_values(info, "DW_AT_comp_dir")
+    let names = sdc_attr_values(info, "DW_AT_name")
+    assert dirs.len() > 0u64
+    for d in dirs {
+        assert d == ws_root
+        assert std.os.exists("$d/app/main.blood")?
+        assert std.os.exists("$d/app/util.blood")?
+    }
+    let saw_main: bool = false
+    let saw_util: bool = false
+    for n in names {
+        if n == "app/main.blood" { saw_main = true }
+        if n == "app/util.blood" { saw_util = true }
+        assert n != "app/app/main.blood" && n != "app/app/util.blood"
+    }
+    assert saw_main && saw_util
+    assert !info.contains("$ws_root/$ws_root") && !info.contains("$ws_root/app/app")
+}
+
+/// The linked line table names `app/util.blood:5` and `app/main.blood:2` at exact paths, the
+/// object files carry `.debug_line`, and the debug-info reader's compile directory and source names
+/// are exact. Missing `dsymutil` or an info reader fails the check instead of skipping it.
+priv fn sdc_check_dwarf(bin: str, cwd: str, env: Vec<str>, ws_root: str, objs_dir: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, std.Malformed } {
+    assert sdc_objects_have_debug_line(objs_dir)?
+    let image = sdc_dwarf_image(bin.clone(), cwd.clone(), env.clone())?
+    let line_opt = sdc_debug_line(image.clone())?
+    let Option.Some(bytes) = line_opt else { fail std.Malformed { at: 20 } }
+    let programs = binfmt.parse_debug_line(bytes.view_of()) ?? fail std.Malformed { at: 21 }
+    assert programs.len() > 0u64
+    assert sdc_row_address(programs, "app/util.blood", 5) is Option.Some
+    assert sdc_row_address(programs, "app/main.blood", 2) is Option.Some
+    let Option.Some(info) = sdc_info_text(image, cwd, env) else { fail std.Malformed { at: 22 } }
+    sdc_assert_attrs(info, ws_root)?
+}
+
+/// Build from the nested member's subdirectory and from an unrelated cwd with explicit `--db`,
+/// then hold both binaries to the exact checkout root and source paths and their trap line.
+priv fn sdc_verify_driver_builds(bin: str, ws: str, db: str, dir: str, env: Vec<str>) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, std.Malformed } {
+    let sub_bin = "$dir/out/qv2_from_subdir"
+    let (sub_code, sub_text) = sse_run(bin.clone(), "$ws/app/sub", env.clone(), ["--db", db.clone(), "--json", "build", "app.main", "--symbols", "-o", sub_bin.clone()])?
+    assert sub_code == 0u32 && sub_text.contains("\"ok\":true") && sub_text.contains("\"route\":\"query-v2\"")
+    let else_bin = "$dir/out/qv2_from_elsewhere"
+    let (else_code, else_text) = sse_run(bin.clone(), "$dir/elsewhere", env.clone(), ["--db", db.clone(), "--json", "build", "app.main", "--symbols", "-o", else_bin.clone()])?
+    assert else_code == 0u32 && else_text.contains("\"ok\":true") && else_text.contains("\"route\":\"query-v2\"")
+    let objs_dir = "$db/k2-objects"
+    sdc_check_dwarf(sub_bin.clone(), "$dir/out", env.clone(), ws.clone(), objs_dir.clone())?
+    sdc_check_dwarf(else_bin.clone(), "$dir/out", env.clone(), ws.clone(), objs_dir)?
+    // The K2 driver spells the definition with its package prefix and keeps the full trap
+    // message with its exact source file and line.
+    let want_trap = "bounds_check in app:app.pick at app/util.blood:5:"
+    let (sub_run, sub_out) = sse_run(sub_bin, "$dir/out", env.clone(), [])?
+    assert sub_run == 101u32 && sub_out.contains(want_trap)
+    let (else_run, else_out) = sse_run(else_bin, "$dir/out", env, [])?
+    assert else_run == 101u32 && else_out.contains(want_trap)
+}
+
+test "build --symbols names the checkout root and exact source paths from a nested subdir and explicit --db" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        // Windows emits a PDB and cannot launch this extensionless Mach-O/ELF fixture.
+        if std.os.windows() || !blood.emit.build_line_tables_target(blood.drive_core.host_target_triple()) { return }
+        let compiler: Option<str> = try test_compiler_path()
+        let bin = compiler ?? ""
+        let env = sse_env(sdc_base_env(), "0", "off")
+        let raw = std.os.temp_dir(sse_tmp(), "b2-dwarf-cli")?
+        defer { std.os.remove_all(raw.clone()) ?? () }
+        let dir = std.sys.Fs.resolve(raw)?
+        if !sdc_compiler_ready(bin.clone(), dir.clone(), env.clone()) { return }
+        sdc_fixture(dir.clone())?
+        let ws = std.sys.Fs.resolve("$dir/ws")?
+        let db = "$ws/.blood/store-main"
+        let (load_code, _) = sse_run(bin.clone(), ws.clone(), env.clone(), ["--db", db.clone(), "load", "."])?
+        assert load_code == 0u32
+        // The default driver names the checkout root and exact source path from either launch.
+        sdc_verify_driver_builds(bin, ws, db, dir, env)?
+    }
+}
+
+test "repeated --symbols builds keep DWARF line entries on the second build" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        // Windows emits a PDB and cannot launch this extensionless Mach-O/ELF fixture.
+        if std.os.windows() || !blood.emit.build_line_tables_target(blood.drive_core.host_target_triple()) { return }
+        let compiler: Option<str> = try test_compiler_path()
+        let bin = compiler ?? ""
+        let env = sse_env(sdc_base_env(), "0", "off")
+        let raw = std.os.temp_dir(sse_tmp(), "b2-dwarf-qv2")?
+        defer { std.os.remove_all(raw.clone()) ?? () }
+        let dir = std.sys.Fs.resolve(raw)?
+        if !sdc_compiler_ready(bin.clone(), dir.clone(), env.clone()) { return }
+        sdc_fixture(dir.clone())?
+        let ws = std.sys.Fs.resolve("$dir/ws")?
+        let db = "$dir/qdb"
+        let first = "$dir/qout/first"
+        let (c1, t1) = sse_run(bin.clone(), ws.clone(), env.clone(), ["--db", db.clone(), "--json", "build", "app.main", "--symbols", "-o", first.clone()])?
+        assert c1 == 0u32 && t1.contains("\"route\":\"query-v2\"") && t1.contains("\"ok\":true")
+        assert std.sys.Fs.exists(first.clone())?
+        let second = "$dir/qout/second"
+        let (c2, t2) = sse_run(bin.clone(), ws.clone(), env.clone(), ["--db", db.clone(), "--json", "build", "app.main", "--symbols", "-o", second.clone()])?
+        assert c2 == 0u32 && t2.contains("\"route\":\"query-v2\"") && t2.contains("\"ok\":true")
+        assert std.sys.Fs.exists(second.clone())?
+        // Release --symbols uses the full-check K2 path (not the arm64 image cursor), so both
+        // builds are checked for line entries and object `.debug_line`; the warm seal/fallback
+        // path is proved end to end by the arm64 dev test below.
+        let objs_dir = "$db/k2-objects"
+        sdc_check_dwarf(first, "$dir/qout", env.clone(), ws.clone(), objs_dir.clone())?
+        sdc_check_dwarf(second, "$dir/qout", env, ws, objs_dir)?
+    }
+}
+
+test "warm arm64 dev build hits the seal and keeps saved trap sources without live context" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        // The dev arm64 image cursor exists only on a macOS arm64 host.
+        if std.os.windows() || !std.os.macos() || !(std.os.host_cpu() is std.os.CpuArch.Aarch64) { return }
+        let compiler: Option<str> = try test_compiler_path()
+        let bin = compiler ?? ""
+        let env = sse_env(sdc_base_env(), "0", "off")
+        env.push("BLOOD_DEV_BACKEND=arm64")
+        let raw = std.os.temp_dir(sse_tmp(), "b2-dwarf-warm")?
+        defer { std.os.remove_all(raw.clone()) ?? () }
+        let dir = std.sys.Fs.resolve(raw)?
+        if !sdc_compiler_ready(bin.clone(), dir.clone(), env.clone()) { return }
+        sdc_fixture(dir.clone())?
+        let ws = std.sys.Fs.resolve("$dir/ws")?
+        let db = "$dir/wdb"
+        let first = "$dir/qout/arm64_first"
+        let (c1, t1) = sse_run(bin.clone(), ws.clone(), env.clone(), ["--db", db.clone(), "--json", "build", "app.main", "--dev", "-o", first.clone()])?
+        assert c1 == 0u32 && t1.contains("\"route\":\"query-v2\"") && t1.contains("\"ok\":true")
+        assert t1.contains("\"seal_hit\":false")
+        assert std.sys.Fs.exists(first.clone())?
+        let second = "$dir/qout/arm64_second"
+        let (c2, t2) = sse_run(bin.clone(), ws.clone(), env.clone(), ["--db", db.clone(), "--json", "build", "app.main", "--dev", "-o", second.clone()])?
+        assert c2 == 0u32 && t2.contains("\"route\":\"query-v2\"") && t2.contains("\"ok\":true")
+        assert t2.contains("\"seal_hit\":true") && t2.contains("\"records\":0") && t2.contains("\"rechecked\":0") && t2.contains("\"rebuilds\":0")
+        assert std.sys.Fs.exists(second.clone())?
+        // The second build has no live capture context; its trap line proves saved source facts
+        // were reconstituted for the seal-hit path.
+        let (run_code, run_text) = sse_run(second, "$dir/out", env, [])?
+        assert run_code == 101u32 && run_text.contains("bounds_check in app:app.pick at app/util.blood:5:")
+    }
+}
+
+/// Both llvm-dwarfdump and readelf print one attribute per line. Match the
+/// method and its line within the same subprogram, in either attribute order.
+priv fn sdc_method_at(info: str, name: str, number: u64) -> bool {
+    let method = false
+    let line = false
+    for row in info.split("\n") {
+        if row.contains("DW_TAG_") { method = false; line = false }
+        if row.contains("DW_AT_name") && row.contains(name) { method = true }
+        if row.contains("DW_AT_decl_line") {
+            let text = row.trim()
+            line = text.ends_with("($number)") || text.ends_with(": $number")
+        }
+        if method && line { return true }
+    }
+    false
+}
+
+test "build --symbols emits typed arguments, locals, struct members and distinct layer operations" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !blood.emit.build_line_tables_target(blood.drive_core.host_target_triple()) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "blood-dwarf-values")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+        let root = "$dir/app"
+        let bin = "$dir/out/app"
+        bp_write("$root/package.blood", "Package { name: \"app\" }\n")?
+        // Service dispatch order differs from the sorted layer member table.
+        bp_write("$root/main.blood", """
+            namespace app
+            struct Point { x: u64, y: u64 }
+            @inline(never)
+            fn sum(p: Point) -> u64 {
+                let result = p.x + p.y
+                result
+            }
+            service Math {
+                fn triple(x: u64) -> u64
+                fn double(x: u64) -> u64
+            }
+            layer MathLive: Math {
+                @inline(never)
+                fn double(x: u64) -> u64 { x * 2 }
+                @inline(never)
+                fn triple(x: u64) -> u64 { x * 3 }
+            }
+            struct Age { years: u64 }
+            struct Weight { grams: u64 }
+            @inline(never)
+            fn read(a: Age, w: Weight) -> u64 { a.years + w.grams }
+            fn main() -> u8 {
+                let check = read(Age { years: 1 }, Weight { grams: 2 })
+                provide { MathLive } {
+                    if sum(Point { x: Math.double(check), y: Math.triple(4) }) == 18 { 0 } else { 1 }
+                }
+            }
+            """)?
+        let (built, _) = bp_run_sym("$dir/db", root, .Build { entry: "app.main", out: bin.clone(), dev: true, symbols: true })?
+        if built.code != 0 { std.os.eprint(built.text) ?? () }
+        assert built.code == 0
+        let env = sdc_base_env()
+        let image = sdc_dwarf_image(bin, dir, env)?
+        let info = sdc_info_text(image, dir, env) ?? fail NotFound {}
+        let names = sdc_attr_values(info, "DW_AT_name")
+        for tag in ["DW_TAG_formal_parameter", "DW_TAG_variable", "DW_TAG_structure_type", "DW_TAG_member"] {
+            assert info.contains(tag)
+        }
+        for name in ["app.sum", "p", "Point", "x", "y", "Age", "Weight", "years", "grams", "result", "u64", "app.MathLive.double", "app.MathLive.triple"] {
+            assert names.contains(name)
+        }
+        assert !info.contains("DW_LANG_Rust")
+        assert sdc_method_at(info, "app.MathLive.double", 14)
+        assert sdc_method_at(info, "app.MathLive.triple", 16)
+        assert info.contains("DW_TAG_lexical_block")
+        if std.os.linux() {
+            let raw = std.sys.Fs.read(bin)?
+            let elf = binfmt.parse_elf64(raw.view_of()) ?? fail NotFound {}
+            assert binfmt.find_section(raw.view_of(), elf, ".note.gnu.build-id") is .Some
+        }
+    }
+}
+
+test "build --symbols emits distinct names and declaration lines for impl trait methods" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !blood.emit.build_line_tables_target(blood.drive_core.host_target_triple()) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "blood-dwarf-impl")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+        let root = "$dir/app"
+        let bin = "$dir/out/app"
+        bp_write("$root/package.blood", "Package { name: \"app\" }\n")?
+        // Trait order, a skipped default method, and reversed impl order all diverge.
+        bp_write("$root/main.blood", """
+            namespace app
+            struct Counter { v: i64 }
+            trait Ops {
+                fn inc(c: Self, inc_d: i64) -> i64
+                fn keep(_c: Self) -> i64 { 0 }
+                fn dec(c: Self, dec_d: i64) -> i64
+            }
+            impl Ops for Counter {
+                @inline(never)
+                fn dec(c: Counter, dec_d: i64) -> i64 { c.v - dec_d }
+                @inline(never)
+                fn inc(c: Counter, inc_d: i64) -> i64 { c.v + inc_d }
+            }
+            pub fn main() -> u8 {
+                let c = Counter { v: 10 }
+                if Ops.inc(c, 3) + Ops.dec(c, 2) == 21 { 0 } else { 1 }
+            }
+            """)?
+        let (built, _) = bp_run_sym("$dir/db", root, .Build { entry: "app.main", out: bin.clone(), dev: true, symbols: true })?
+        if built.code != 0 { std.os.eprint(built.text) ?? () }
+        assert built.code == 0
+        let env = sdc_base_env()
+        let image = sdc_dwarf_image(bin, dir, env)?
+        let info = sdc_info_text(image, dir, env) ?? fail NotFound {}
+        let names = sdc_attr_values(info, "DW_AT_name")
+        assert !names.contains("app.Ops_for_Counter")
+        assert sdc_method_at(info, "app.Ops_for_Counter.dec", 10)
+        assert sdc_method_at(info, "app.Ops_for_Counter.inc", 12)
+        assert sdc_method_at(info, "dec_d", 10)
+        assert sdc_method_at(info, "inc_d", 12)
+    }
+}

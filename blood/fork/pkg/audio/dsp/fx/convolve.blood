@@ -1,0 +1,444 @@
+/// Uniform partitioned overlap-save FFT convolution (zero-allocation on the block hot paths):
+/// mono [[Convolver]] and stereo [[StereoConvolver]] supporting mono-IR, dual-mono
+/// stereo-IR, and true-stereo 4-channel (`LL/LR/RL/RR`) impulse responses.
+///
+/// Reuses [[fft_radix2_inplace]] and [[ifft_radix2_inplace]] from `core/fft.blood` with FFT length
+/// `2 * block_size` (default `block_size = 1024`, clamped and rounded to a power of two in
+/// `[256, 4096]`). All IR partition spectra, frequency-domain delay lines (FDLs), and FFT scratch
+/// buffers are pre-allocated once at construction.
+namespace audio
+
+/// Default overlap-save partition size in samples (`FFT` length `2048`).
+pub const CONVOLVER_DEFAULT_BLOCK: u64 = 1024
+/// Minimum allowed partition size in samples (`FFT` length `512`).
+pub const CONVOLVER_MIN_BLOCK: u64 = 256
+/// Maximum allowed partition size in samples (`FFT` length `8192`).
+pub const CONVOLVER_MAX_BLOCK: u64 = 4096
+/// Upper bound on impulse-response length in samples (`20 s` at `48 kHz`) to keep upfront memory
+/// bounded on oversized or corrupt inputs.
+pub const CONVOLVER_MAX_IR_SAMPLES: u64 = 960_000
+
+/// Clamps and rounds `block_size` up to a power of two in `[CONVOLVER_MIN_BLOCK,
+/// CONVOLVER_MAX_BLOCK]`. A zero input selects [[CONVOLVER_DEFAULT_BLOCK]].
+priv fn sanitize_convolver_block(block_size: u64) -> u64 {
+    if block_size == 0 { return CONVOLVER_DEFAULT_BLOCK }
+    if block_size <= CONVOLVER_MIN_BLOCK { return CONVOLVER_MIN_BLOCK }
+    if block_size >= CONVOLVER_MAX_BLOCK { return CONVOLVER_MAX_BLOCK }
+    let p = CONVOLVER_MIN_BLOCK
+    while p < block_size { p = p << 1 }
+    p
+}
+
+priv struct IrSpectra {
+    priv ir_len: u64
+    priv partitions: u64
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+}
+
+priv fn empty_ir_spectra() -> IrSpectra {
+    IrSpectra { ir_len: 0, partitions: 0, re: [], im: [] }
+}
+
+priv fn build_ir_spectra(ir: [f32], block: u64, mut scratch_re: Vec<f32>, mut scratch_im: Vec<f32>) -> IrSpectra {
+    let ir_len = std.num.min(ir.len(), CONVOLVER_MAX_IR_SAMPLES)
+    if ir_len == 0 { return empty_ir_spectra() }
+    let fft_n = block * 2
+    let partitions = (ir_len + block - 1) / block
+    let re: Vec<f32> = Vec.filled(partitions * fft_n, 0.0)
+    let im: Vec<f32> = Vec.filled(partitions * fft_n, 0.0)
+    for p in 0..partitions {
+        let src_base = p * block
+        let take = std.num.min(block, ir_len - src_base)
+        for i in 0..take {
+            scratch_re[i] = finite_f32_or_zero(ir[src_base + i])
+            scratch_im[i] = 0.0
+        }
+        for i in take..fft_n {
+            scratch_re[i] = 0.0
+            scratch_im[i] = 0.0
+        }
+        fft_radix2_inplace(mut scratch_re, mut scratch_im, fft_n)
+        let dst_base = p * fft_n
+        for k in 0..fft_n {
+            re[dst_base + k] = scratch_re[k]
+            im[dst_base + k] = scratch_im[k]
+        }
+    }
+    IrSpectra { ir_len, partitions, re: move re, im: move im }
+}
+
+priv struct FdlBank {
+    priv slots: u64
+    priv head: u64
+    priv prev: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+}
+
+priv fn fdl_new(slots: u64, block: u64) -> FdlBank {
+    if slots == 0 {
+        return FdlBank { slots: 0, head: 0, prev: [], re: [], im: [] }
+    }
+    let fft_n = block * 2
+    FdlBank {
+        slots
+        head: 0
+        prev: Vec.filled(block, 0.0)
+        re: Vec.filled(slots * fft_n, 0.0)
+        im: Vec.filled(slots * fft_n, 0.0)
+    }
+}
+
+priv fn fdl_reset(mut fdl: FdlBank) {
+    fdl.head = 0
+    for item in mut fdl.prev { item = 0.0 }
+    for i in 0..fdl.re.len() {
+        fdl.re[i] = 0.0
+        fdl.im[i] = 0.0
+    }
+}
+
+/// Forms `[prev[0..block], input[0..block]]` (sanitizing non-finite samples and zero-padding past
+/// `input.len()`), transforms it in place, and writes the spectrum into the next FDL slot.
+priv fn fdl_push(mut fdl: FdlBank, block: u64, input: [f32], mut fft_re: Vec<f32>, mut fft_im: Vec<f32>) {
+    if fdl.slots == 0 { return }
+    let fft_n = block * 2
+    let take = std.num.min(block, input.len())
+    for i in 0..block {
+        fft_re[i] = fdl.prev[i]
+        fft_im[i] = 0.0
+    }
+    for i in 0..take {
+        let s = finite_f32_or_zero(input[i])
+        fft_re[block + i] = s
+        fdl.prev[i] = s
+        fft_im[block + i] = 0.0
+    }
+    for i in take..block {
+        fft_re[block + i] = 0.0
+        fdl.prev[i] = 0.0
+        fft_im[block + i] = 0.0
+    }
+    fft_radix2_inplace(mut fft_re, mut fft_im, fft_n)
+    let cur = fdl.head % fdl.slots
+    fdl.head = (cur + 1) % fdl.slots
+    let dst = fdl.head * fft_n
+    for k in 0..fft_n {
+        fdl.re[dst + k] = fft_re[k]
+        fdl.im[dst + k] = fft_im[k]
+    }
+}
+
+/// Accumulates the complex product of `fdl` (newest-first) with `ir` into `(acc_re, acc_im)`.
+priv fn fdl_accum(fdl: FdlBank, ir: IrSpectra, fft_n: u64, mut acc_re: Vec<f32>, mut acc_im: Vec<f32>) {
+    if ir.partitions == 0 || fdl.slots == 0 { return }
+    let head = fdl.head % fdl.slots
+    let n_part = std.num.min(ir.partitions, fdl.slots)
+    for p in 0..n_part {
+        let slot = if p <= head { head - p } else { head + (fdl.slots - p) }
+        let f_off = slot * fft_n
+        let h_off = p * fft_n
+        for k in 0..fft_n {
+            let fr = fdl.re[f_off + k]
+            let fi = fdl.im[f_off + k]
+            let hr = ir.re[h_off + k]
+            let hi = ir.im[h_off + k]
+            acc_re[k] += fr * hr - fi * hi
+            acc_im[k] += fr * hi + fi * hr
+        }
+    }
+}
+
+priv fn zero_f32_prefix(mut dst: Vec<f32>, count: u64) {
+    let n = std.num.min(count, dst.len())
+    for i in 0..n { dst[i] = 0.0 }
+}
+
+priv fn zero_complex(mut re: Vec<f32>, mut im: Vec<f32>, n: u64) {
+    for k in 0..n {
+        re[k] = 0.0
+        im[k] = 0.0
+    }
+}
+
+priv fn copy_saved_block(acc_re: Vec<f32>, block: u64, mut dst: Vec<f32>) {
+    let n = std.num.min(block, dst.len())
+    for i in 0..n { dst[i] = acc_re[block + i] }
+}
+
+/// Mono uniform partitioned overlap-save FFT convolver.
+pub struct Convolver {
+    priv block: u64
+    priv fft_n: u64
+    priv ir: IrSpectra
+    priv fdl: FdlBank
+    priv fft_re: Vec<f32>
+    priv fft_im: Vec<f32>
+    priv acc_re: Vec<f32>
+    priv acc_im: Vec<f32>
+}
+
+/// Builds a mono convolver for `ir` using `block_size` (zero selects [[CONVOLVER_DEFAULT_BLOCK]];
+/// otherwise clamped and rounded up to a power of two in `[256, 4096]`). Non-finite IR samples are
+/// replaced with `0.0`, and IRs longer than [[CONVOLVER_MAX_IR_SAMPLES]] are truncated.
+pub fn Convolver.new(ir: [f32], block_size: u64) -> Convolver {
+    let block = sanitize_convolver_block(block_size)
+    let fft_n = block * 2
+    let fft_re: Vec<f32> = Vec.filled(fft_n, 0.0)
+    let fft_im: Vec<f32> = Vec.filled(fft_n, 0.0)
+    let spectra = build_ir_spectra(ir, block, mut fft_re, mut fft_im)
+    zero_complex(mut fft_re, mut fft_im, fft_n)
+    let fdl = fdl_new(spectra.partitions, block)
+    Convolver {
+        block
+        fft_n
+        ir: move spectra
+        fdl: move fdl
+        fft_re: move fft_re
+        fft_im: move fft_im
+        acc_re: Vec.filled(fft_n, 0.0)
+        acc_im: Vec.filled(fft_n, 0.0)
+    }
+}
+
+pub fn Convolver.block_size(c: Convolver) -> u64 { c.block }
+
+pub fn Convolver.ir_len(c: Convolver) -> u64 { c.ir.ir_len }
+
+pub fn Convolver.partitions(c: Convolver) -> u64 { c.ir.partitions }
+
+/// Clears the FDL history so subsequent output matches a freshly constructed convolver.
+pub fn Convolver.reset(mut c: Convolver) {
+    fdl_reset(mut c.fdl)
+}
+
+/// Processes one `block_size()`-sample overlap-save frame with zero algorithmic latency.
+/// Inputs shorter than `block_size()` are zero-padded (useful for final/tail flush blocks);
+/// non-finite input samples are treated as `0.0`. Writes up to `min(block_size(), output.len())`
+/// samples into `output`.
+pub fn Convolver.process_block(mut c: Convolver, input: [f32], mut output: Vec<f32>) {
+    if c.ir.partitions == 0 {
+        zero_f32_prefix(mut output, c.block)
+        return
+    }
+    fdl_push(mut c.fdl, c.block, input, mut c.fft_re, mut c.fft_im)
+    zero_complex(mut c.acc_re, mut c.acc_im, c.fft_n)
+    fdl_accum(c.fdl, c.ir, c.fft_n, mut c.acc_re, mut c.acc_im)
+    ifft_radix2_inplace(mut c.acc_re, mut c.acc_im, c.fft_n)
+    copy_saved_block(c.acc_re, c.block, mut output)
+}
+
+/// Offline helper: resets `c`, convolves all of `input` into a stereo `Buffer` (dual-mono
+/// L = R at [[SR]]), and flushes the full `ir_len() - 1` reverb tail when `tail` is `true`.
+pub fn Convolver.process_buffer(mut c: Convolver, input: [f32], tail: bool) -> Buffer {
+    c.reset()
+    let in_len = input.len()
+    if in_len == 0 { return Buffer.silent(SR, 0) }
+    let extra = if tail && c.ir.ir_len > 1 { c.ir.ir_len - 1 } else { 0 }
+    let out_frames = in_len + extra
+    let buf = Buffer.silent(SR, out_frames)
+    let tmp: Vec<f32> = Vec.filled(c.block, 0.0)
+    let empty: [f32; 0] = []
+    let off: u64 = 0
+    while off < out_frames {
+        if off < in_len {
+            let end = std.num.min(off + c.block, in_len)
+            c.process_block(input[off..end], mut tmp)
+        } else {
+            c.process_block(empty, mut tmp)
+        }
+        let take = std.num.min(c.block, out_frames - off)
+        for i in 0..take {
+            let s = tmp[i]
+            let j = (off + i) * 2
+            buf.samples[j] = s
+            buf.samples[j + 1] = s
+        }
+        off += c.block
+    }
+    buf
+}
+
+/// Stereo uniform partitioned overlap-save FFT convolver sharing two input FDLs across mono-IR,
+/// dual-mono stereo-IR, and true-stereo 4-channel (`LL/LR/RL/RR`) modes.
+pub struct StereoConvolver {
+    priv block: u64
+    priv fft_n: u64
+    priv ir_len: u64
+    priv shared_mono: bool
+    priv ll: IrSpectra
+    priv lr: IrSpectra
+    priv rl: IrSpectra
+    priv rr: IrSpectra
+    priv fdl_l: FdlBank
+    priv fdl_r: FdlBank
+    priv fft_re: Vec<f32>
+    priv fft_im: Vec<f32>
+    priv acc_re: Vec<f32>
+    priv acc_im: Vec<f32>
+}
+
+/// Builds a stereo convolver applying a single mono `ir` independently to both L and R channels
+/// without duplicating the partitioned IR spectra in memory.
+pub fn StereoConvolver.from_mono(ir: [f32], block_size: u64) -> StereoConvolver {
+    let block = sanitize_convolver_block(block_size)
+    let fft_n = block * 2
+    let fft_re: Vec<f32> = Vec.filled(fft_n, 0.0)
+    let fft_im: Vec<f32> = Vec.filled(fft_n, 0.0)
+    let ll = build_ir_spectra(ir, block, mut fft_re, mut fft_im)
+    zero_complex(mut fft_re, mut fft_im, fft_n)
+    let slots = ll.partitions
+    let ir_len = ll.ir_len
+    StereoConvolver {
+        block
+        fft_n
+        ir_len
+        shared_mono: true
+        ll: move ll
+        lr: empty_ir_spectra()
+        rl: empty_ir_spectra()
+        rr: empty_ir_spectra()
+        fdl_l: fdl_new(slots, block)
+        fdl_r: fdl_new(slots, block)
+        fft_re: move fft_re
+        fft_im: move fft_im
+        acc_re: Vec.filled(fft_n, 0.0)
+        acc_im: Vec.filled(fft_n, 0.0)
+    }
+}
+
+/// Builds a dual-mono stereo convolver (`out_l = in_l * ir_l`, `out_r = in_r * ir_r`).
+pub fn StereoConvolver.from_stereo(ir_l: [f32], ir_r: [f32], block_size: u64) -> StereoConvolver {
+    let empty: [f32; 0] = []
+    StereoConvolver.from_true_stereo(ir_l, empty, empty, ir_r, block_size)
+}
+
+/// Builds a true-stereo 4-channel convolver using the standard input-to-output convention:
+/// `out_l = in_l * ir_ll + in_r * ir_rl`, `out_r = in_l * ir_lr + in_r * ir_rr`.
+/// Empty cross channels are skipped at zero runtime cost.
+pub fn StereoConvolver.from_true_stereo(
+    ir_ll: [f32],
+    ir_lr: [f32],
+    ir_rl: [f32],
+    ir_rr: [f32],
+    block_size: u64,
+) -> StereoConvolver {
+    let block = sanitize_convolver_block(block_size)
+    let fft_n = block * 2
+    let fft_re: Vec<f32> = Vec.filled(fft_n, 0.0)
+    let fft_im: Vec<f32> = Vec.filled(fft_n, 0.0)
+    let ll = build_ir_spectra(ir_ll, block, mut fft_re, mut fft_im)
+    let lr = build_ir_spectra(ir_lr, block, mut fft_re, mut fft_im)
+    let rl = build_ir_spectra(ir_rl, block, mut fft_re, mut fft_im)
+    let rr = build_ir_spectra(ir_rr, block, mut fft_re, mut fft_im)
+    zero_complex(mut fft_re, mut fft_im, fft_n)
+    let slots_l = std.num.max(ll.partitions, lr.partitions)
+    let slots_r = std.num.max(rl.partitions, rr.partitions)
+    let len_l = std.num.max(ll.ir_len, lr.ir_len)
+    let len_r = std.num.max(rl.ir_len, rr.ir_len)
+    StereoConvolver {
+        block
+        fft_n
+        ir_len: std.num.max(len_l, len_r)
+        shared_mono: false
+        ll: move ll
+        lr: move lr
+        rl: move rl
+        rr: move rr
+        fdl_l: fdl_new(slots_l, block)
+        fdl_r: fdl_new(slots_r, block)
+        fft_re: move fft_re
+        fft_im: move fft_im
+        acc_re: Vec.filled(fft_n, 0.0)
+        acc_im: Vec.filled(fft_n, 0.0)
+    }
+}
+
+pub fn StereoConvolver.block_size(c: StereoConvolver) -> u64 { c.block }
+
+pub fn StereoConvolver.ir_len(c: StereoConvolver) -> u64 { c.ir_len }
+
+/// Clears both channel FDL histories.
+pub fn StereoConvolver.reset(mut c: StereoConvolver) {
+    fdl_reset(mut c.fdl_l)
+    fdl_reset(mut c.fdl_r)
+}
+
+/// Processes one `block_size()`-sample stereo overlap-save frame with zero algorithmic latency.
+pub fn StereoConvolver.process_stereo(
+    mut c: StereoConvolver,
+    in_l: [f32],
+    in_r: [f32],
+    mut out_l: Vec<f32>,
+    mut out_r: Vec<f32>,
+) {
+    if c.ir_len == 0 {
+        zero_f32_prefix(mut out_l, c.block)
+        zero_f32_prefix(mut out_r, c.block)
+        return
+    }
+    fdl_push(mut c.fdl_l, c.block, in_l, mut c.fft_re, mut c.fft_im)
+    fdl_push(mut c.fdl_r, c.block, in_r, mut c.fft_re, mut c.fft_im)
+
+    if c.ll.partitions > 0 || c.rl.partitions > 0 {
+        zero_complex(mut c.acc_re, mut c.acc_im, c.fft_n)
+        fdl_accum(c.fdl_l, c.ll, c.fft_n, mut c.acc_re, mut c.acc_im)
+        if !c.shared_mono {
+            fdl_accum(c.fdl_r, c.rl, c.fft_n, mut c.acc_re, mut c.acc_im)
+        }
+        ifft_radix2_inplace(mut c.acc_re, mut c.acc_im, c.fft_n)
+        copy_saved_block(c.acc_re, c.block, mut out_l)
+    } else {
+        zero_f32_prefix(mut out_l, c.block)
+    }
+
+    if c.shared_mono {
+        zero_complex(mut c.acc_re, mut c.acc_im, c.fft_n)
+        fdl_accum(c.fdl_r, c.ll, c.fft_n, mut c.acc_re, mut c.acc_im)
+        ifft_radix2_inplace(mut c.acc_re, mut c.acc_im, c.fft_n)
+        copy_saved_block(c.acc_re, c.block, mut out_r)
+    } else if c.lr.partitions > 0 || c.rr.partitions > 0 {
+        zero_complex(mut c.acc_re, mut c.acc_im, c.fft_n)
+        fdl_accum(c.fdl_l, c.lr, c.fft_n, mut c.acc_re, mut c.acc_im)
+        fdl_accum(c.fdl_r, c.rr, c.fft_n, mut c.acc_re, mut c.acc_im)
+        ifft_radix2_inplace(mut c.acc_re, mut c.acc_im, c.fft_n)
+        copy_saved_block(c.acc_re, c.block, mut out_r)
+    } else {
+        zero_f32_prefix(mut out_r, c.block)
+    }
+}
+
+/// Offline helper: resets `c`, convolves `(in_l, in_r)` into an interleaved stereo `Buffer`
+/// at [[SR]], and flushes the full `ir_len() - 1` tail when `tail` is `true`.
+pub fn StereoConvolver.process_buffer(
+    mut c: StereoConvolver,
+    in_l: [f32],
+    in_r: [f32],
+    tail: bool,
+) -> Buffer {
+    c.reset()
+    let len_l = in_l.len()
+    let len_r = in_r.len()
+    let in_frames = std.num.max(len_l, len_r)
+    if in_frames == 0 { return Buffer.silent(SR, 0) }
+    let extra = if tail && c.ir_len > 1 { c.ir_len - 1 } else { 0 }
+    let out_frames = in_frames + extra
+    let buf = Buffer.silent(SR, out_frames)
+    let tmp_l: Vec<f32> = Vec.filled(c.block, 0.0)
+    let tmp_r: Vec<f32> = Vec.filled(c.block, 0.0)
+    let off: u64 = 0
+    while off < out_frames {
+        let sl = if off < len_l { in_l[off..std.num.min(off + c.block, len_l)] } else { in_l[0..0] }
+        let sr = if off < len_r { in_r[off..std.num.min(off + c.block, len_r)] } else { in_r[0..0] }
+        c.process_stereo(sl, sr, mut tmp_l, mut tmp_r)
+        let take = std.num.min(c.block, out_frames - off)
+        for i in 0..take {
+            let j = (off + i) * 2
+            buf.samples[j] = tmp_l[i]
+            buf.samples[j + 1] = tmp_r[i]
+        }
+        off += c.block
+    }
+    buf
+}

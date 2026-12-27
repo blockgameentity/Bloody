@@ -1,0 +1,366 @@
+/// Tests for samplers, span recording, SpanLimits, status precedence, bounded BatchProcessor,
+/// and concurrent SharedBatchProcessor.
+namespace otel;
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_unsampled_span(mut tracer: Tracer) -> bool {
+    let s: Span = tracer.start_root("unsampled.op", 1000u64)
+    s.set_str("http.method", "GET")
+    s.set_int("http.status_code", 200i64)
+    s.set_bool("cache.hit", true)
+    s.set_status(.Error, "ignored")
+    let rec: bool = s.is_recording()
+    let ended: Option<SpanData> = s.finish(2000u64)
+    !rec && ended is .None
+}
+
+priv fn test_trace_ctx(hi: u64, lo: u64, sid: u64, flags: u8, is_remote: bool) -> TraceContext fails { NotFound } {
+    TraceContext {
+        span: std.log.SpanContext {
+            trace_id: std.log.TraceId.from_u64s(hi, lo).get()?,
+            span_id: std.log.SpanId.from_u64(sid).get()?,
+            flags,
+            is_remote,
+        },
+    }
+}
+
+test "samplers decide always_on always_off trace_id_ratio and parent_based matrix" {
+    let tid: std.log.TraceId = std.log.TraceId.from_u64s(0x0102_0304_0506_0708, 0x0010_0000_0000_0000).get()?
+    let none_parent: Option<TraceContext> = .None
+    assert Sampler.always_on().decide(none_parent, tid) == .RecordAndSample
+    assert Sampler.always_off().decide(none_parent, tid) == .Drop
+    assert Sampler.trace_id_ratio(0.0).decide(none_parent, tid) == .Drop
+    assert Sampler.trace_id_ratio(1.0).decide(none_parent, tid) == .RecordAndSample
+    assert Sampler.trace_id_ratio(-0.5).decide(none_parent, tid) == .Drop
+    assert Sampler.trace_id_ratio(2.0).decide(none_parent, tid) == .RecordAndSample
+
+    // Ratio distribution over 2000 deterministic trace IDs at 25%
+    let ratio_sampler: Sampler = Sampler.trace_id_ratio(0.25)
+    let ids: IdGenerator = IdGenerator.seeded(12345u64)
+    let sampled: u64 = 0u64
+    for _ in 0..2000u64 {
+        let id: std.log.TraceId = ids.next_trace_id()
+        let d1: SamplingDecision = ratio_sampler.decide(none_parent, id)
+        let d2: SamplingDecision = ratio_sampler.decide(none_parent, id)
+        assert d1 == d2
+        if d1.is_sampled() { sampled += 1u64 }
+    }
+    assert sampled >= 420u64 && sampled <= 580u64
+
+    // ParentBased 5-case matrix + should_sample trace_state inheritance
+    let pb: Sampler = Sampler.parent_based(SampleRule.always_off())
+    let rem_s_ctx: TraceContext = test_trace_ctx(tid.hi(), tid.lo(), 1, TRACE_FLAG_SAMPLED, true)?
+    rem_s_ctx.trace_state.insert("k", "v")?
+    let rem_s: Option<TraceContext> = .Some(move rem_s_ctx)
+    let rem_u: Option<TraceContext> = .Some(test_trace_ctx(tid.hi(), tid.lo(), 1, 0, true)?)
+    let loc_s: Option<TraceContext> = .Some(test_trace_ctx(tid.hi(), tid.lo(), 1, TRACE_FLAG_SAMPLED, false)?)
+    let loc_u: Option<TraceContext> = .Some(test_trace_ctx(tid.hi(), tid.lo(), 1, 0, false)?)
+    assert pb.decide(none_parent, tid) == .Drop
+    assert pb.decide(rem_s, tid) == .RecordAndSample
+    assert pb.decide(rem_u, tid) == .Drop
+    assert pb.decide(loc_s, tid) == .RecordAndSample
+    assert pb.decide(loc_u, tid) == .Drop
+    let sr_child = pb.should_sample(rem_s, tid, "op", .Server)
+    assert sr_child.decision == .RecordAndSample && sr_child.trace_state.get("k") == .Some("v")
+    let sr_root = pb.should_sample(.None, tid, "op", .Server)
+    assert sr_root.decision == .Drop && sr_root.trace_state.is_empty()
+}
+
+test "non-recording spans incur zero heap allocations on start mutate and finish" {
+    let tracer: Tracer = Tracer.seeded(TracerConfig {
+        scope: Scope.new("svc", "1.0.0"),
+        sampler: Sampler.always_off(),
+    }, 7u64)
+    assert zero_alloc_unsampled_span(mut tracer)
+}
+
+test "span recording enforces limits utf8 truncation status precedence and parent linkage" {
+    let limits: SpanLimits = SpanLimits {
+        max_attributes: 2u32,
+        max_events: 1u32,
+        max_links: 1u32,
+        max_attributes_per_event: 1u32,
+        max_attributes_per_link: 1u32,
+        max_attribute_value_len: 5u32,
+    }
+    let tracer: Tracer = Tracer.seeded(TracerConfig {
+        scope: Scope.new("pkg.otel", "0.1.0"),
+        sampler: Sampler.always_on(),
+        limits,
+    }, 99u64)
+
+    let parent_ctx: TraceContext = test_trace_ctx(
+        0xaaaa_bbbb_cccc_dddd,
+        0x1111_2222_3333_4444,
+        0x5555_6666_7777_8888,
+        TRACE_FLAG_SAMPLED,
+        true,
+    )?
+    let parent_span = parent_ctx.span
+    let sp: Span = tracer.start_span("db.query", .Client, .Some(move parent_ctx), 1_000_000u64)
+    assert sp.is_recording()
+    assert sp.context.span.trace_id == parent_span.trace_id
+    assert sp.context.span.flags == TRACE_FLAG_SAMPLED
+    assert !sp.context.span.is_remote
+    assert sp.parent_span_id == .Some(parent_span.span_id)
+    assert sp.parent_is_remote
+
+    // Root spans set TRACE_FLAG_RANDOM; children preserve it from a v00 parent.
+    let root_sp: Span = tracer.start_root("root", 1_000_000u64)
+    assert root_sp.context.span.flags == (TRACE_FLAG_SAMPLED | TRACE_FLAG_RANDOM)
+    assert root_sp.parent_span_id is .None
+    let rand_parent: TraceContext = test_trace_ctx(1, 2, 3, TRACE_FLAG_SAMPLED | TRACE_FLAG_RANDOM, true)?
+    let rand_child: Span = tracer.start_span("child", .Internal, .Some(move rand_parent), 1_000_000u64)
+    assert rand_child.context.span.flags == (TRACE_FLAG_SAMPLED | TRACE_FLAG_RANDOM)
+
+    // UTF-8 boundary truncation: "café" is 5 bytes ('c','a','f',0xC3,0xA9), "café!" is 6 -> truncates to "café"
+    // "a🦀b" is 1 + 4 + 1 = 6 bytes, limit 5 -> "a🦀" (5 bytes); limit 4 -> "a" (1 byte)
+    assert truncate_utf8("a🦀b", 4u32) == "a"
+    assert truncate_utf8("a🦀b", 5u32) == "a🦀"
+
+    sp.set_str("db.system", "postgresql") // truncated to 5 bytes -> "postg"
+    sp.set_int("db.rows", 10i64)
+    sp.set_int("db.rows", 42i64) // update existing key -> not dropped
+    sp.set_str("extra.key", "dropped") // exceeds max_attributes=2 -> dropped
+
+    sp.add_event("first", 1_000_100u64, [
+        Attribute.str("k1", "123456"),
+        Attribute.str("k2", "dropped"),
+    ])
+    sp.add_event("second", 1_000_200u64, []) // exceeds max_events=1 -> dropped
+
+    let link_ctx: TraceContext = test_trace_ctx(1, 2, 3, TRACE_FLAG_SAMPLED, true)?
+    sp.add_link(link_ctx.clone(), [Attribute.int("a", 1i64), Attribute.int("b", 2i64)])
+    sp.add_link(move link_ctx, []) // exceeds max_links=1 -> dropped
+
+    // Status precedence: Error -> Ok locks; subsequent Error and Unset are ignored
+    sp.set_status(.Error, "timeout")
+    assert sp.status == SpanStatus.error("timeout")
+    sp.set_status(.Ok, "ignored msg")
+    assert sp.status == SpanStatus.ok()
+    sp.set_status(.Error, "cannot override ok")
+    assert sp.status == SpanStatus.ok()
+
+    let data: SpanData = sp.finish(1_500_000u64) ?? fail Error.Encode { detail: "missing span" }
+    assert data.duration_ns() == 500_000u64
+    assert data.attributes.len() == 2u64
+    assert data.attributes[0u64] == Attribute.str("db.system", "postg")
+    assert data.attributes[1u64] == Attribute.int("db.rows", 42i64)
+    assert data.dropped_attributes_count == 1u32
+    assert data.events.len() == 1u64
+    assert data.events[0u64].attributes.len() == 1u64
+    assert data.events[0u64].attributes[0u64] == Attribute.str("k1", "12345")
+    assert data.events[0u64].dropped_attributes_count == 1u32
+    assert data.dropped_events_count == 1u32
+    assert data.links.len() == 1u64
+    assert data.links[0u64].attributes.len() == 1u64
+    assert data.links[0u64].dropped_attributes_count == 1u32
+    assert data.dropped_links_count == 1u32
+}
+
+test "batch processor enforces bounded queue fifo order unsampled skip and shutdown" {
+    let bp: BatchProcessor = BatchProcessor.new(
+        Resource.with_service_name("orders"),
+        BatchConfig {
+            max_queue_size: 3u64,
+            max_export_batch_size: 2u64,
+            scheduled_delay_ms: 1000u64,
+            export_timeout_ms: 5000u64,
+        },
+    )
+    let tracer: Tracer = Tracer.seeded(TracerConfig {
+        scope: Scope.new("orders"),
+        sampler: Sampler.always_on(),
+    }, 1u64)
+
+    for i in 0..4u64 {
+        let sp: Span = tracer.start_root("op-$i", i * 100u64)
+        let ok: bool = bp.end_span(move sp, i * 100u64 + 50u64)
+        if i < 3u64 { assert ok } else { assert !ok }
+    }
+    let st: BatchStats = bp.stats()
+    assert st.enqueued == 3u64
+    assert st.dropped == 1u64
+    assert st.queued == 3u64
+    assert bp.should_flush(0u64)
+
+    let batch1: Vec<SpanData> = bp.take_batch(100u64)
+    assert batch1.len() == 2u64
+    assert batch1[0u64].name == "op-0"
+    assert batch1[1u64].name == "op-1"
+    assert !bp.should_flush(500u64)
+    assert bp.should_flush(1100u64)
+
+    let rem: Vec<SpanData> = bp.shutdown()
+    assert rem.len() == 1u64
+    assert rem[0u64].name == "op-2"
+    assert bp.is_shutdown()
+    let after: Span = tracer.start_root("after-shutdown", 500u64)
+    assert !bp.end_span(move after, 600u64)
+    assert bp.stats().dropped == 2u64
+}
+
+test "shared batch processor handles concurrent workers safely" {
+    let shared: SharedBatchProcessor = SharedBatchProcessor.new(
+        Resource.with_service_name("concurrent-svc"),
+        BatchConfig { max_queue_size: 256u64, max_export_batch_size: 64u64 },
+    )
+    defer shared.release()
+
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let t1 = fork {
+                let tr: Tracer = Tracer.seeded(TracerConfig { sampler: Sampler.always_on() }, 101u64)
+                for i in 0..50u64 {
+                    let s: Span = tr.start_root("w1-$i", i)
+                    let _ = shared.end_span(move s, i + 10u64)
+                }
+            }
+            let t2 = fork {
+                let tr: Tracer = Tracer.seeded(TracerConfig { sampler: Sampler.always_on() }, 202u64)
+                for i in 0..50u64 {
+                    let s: Span = tr.start_root("w2-$i", i)
+                    let _ = shared.end_span(move s, i + 10u64)
+                }
+            }
+            t1.join_ok()
+            t2.join_ok()
+        }
+    }
+    let st: BatchStats = shared.stats()
+    assert st.enqueued == 100u64
+    assert st.dropped == 0u64
+    let drained: Vec<SpanData> = shared.drain_all()
+    assert drained.len() == 100u64
+}
+test "span finish_now clamps backward wall-clock jumps and dropped counters saturate" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000i64 })
+        let tr: Tracer = Tracer.seeded(TracerConfig {
+            scope: Scope.new("skew"),
+            sampler: Sampler.always_on(),
+        }, 17u64)
+        let sp: Span = tr.start_now("skew.op", .Internal)
+        // Simulate backward wall-clock reset below start_time_unix_nano
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000i64 })
+        let data: SpanData = sp.finish_now() ?? fail Error.Encode { detail: "missing span" }
+        assert data.start_time_unix_nano == 5_000_000u64
+        assert data.end_time_unix_nano == 5_000_000u64
+        assert data.duration_ns() == 0u64
+    }
+
+    // Saturating dropped_*_count does not trap at u32.MAX
+    let sp_sat: Span = Span {
+        context: test_trace_ctx(1, 2, 3, TRACE_FLAG_SAMPLED, false)?,
+        name: "sat",
+        limits: SpanLimits { max_attributes: 0u32, max_events: 0u32, max_links: 0u32 },
+        dropped_attributes_count: std.u32.MAX,
+        dropped_events_count: std.u32.MAX,
+        dropped_links_count: std.u32.MAX,
+        is_recording: true,
+    }
+    sp_sat.set_str("k", "v")
+    sp_sat.add_event("ev", 1u64, [])
+    sp_sat.add_link(test_trace_ctx(4, 5, 6, TRACE_FLAG_SAMPLED, false)?, [])
+    assert sp_sat.dropped_attributes_count == std.u32.MAX
+    assert sp_sat.dropped_events_count == std.u32.MAX
+    assert sp_sat.dropped_links_count == std.u32.MAX
+}
+
+test "batch processor clamps over-reported rejected_spans and saturates counters" {
+    let bp: BatchProcessor = BatchProcessor.new(Resource.with_service_name("clamp"), BatchConfig.default())
+    bp.record_export_ok(3u64, 99u64)
+    let st: BatchStats = bp.stats()
+    assert st.exported == 0u64
+    assert st.rejected == 3u64
+
+    let bp_sat: BatchProcessor = BatchProcessor.new(Resource.with_service_name("sat"), BatchConfig.default())
+    bp_sat.record_export_ok(std.u64.MAX - 2u64, 0u64)
+    bp_sat.record_export_ok(10u64, 0u64)
+    bp_sat.record_export_ok(std.u64.MAX - 1u64, std.u64.MAX)
+    bp_sat.record_export_ok(5u64, 99u64)
+    let st_sat: BatchStats = bp_sat.stats()
+    assert st_sat.exported == std.u64.MAX
+    assert st_sat.rejected == std.u64.MAX
+
+    bp_sat.record_export_error(std.u64.MAX - 3u64)
+    bp_sat.record_export_error(10u64)
+    let st_err: BatchStats = bp_sat.stats()
+    assert st_err.export_errors == 2u64
+    assert st_err.dropped == std.u64.MAX
+
+    // Pre-seeded export_errors near u64.MAX saturates on record_export_error (and on_end saturates dropped/enqueued).
+    let bp_max: BatchProcessor = BatchProcessor.new(Resource.with_service_name("max"), BatchConfig {
+        max_queue_size: 1u64,
+        max_export_batch_size: 1u64,
+        scheduled_delay_ms: 500u64,
+    })
+    bp_max.export_errors = std.u64.MAX
+    bp_max.enqueued = std.u64.MAX
+    bp_max.dropped = std.u64.MAX
+    bp_max.record_export_error(1u64)
+    let tr_sat: Tracer = Tracer.seeded(TracerConfig { sampler: Sampler.always_on() }, 9u64)
+    assert bp_max.end_span(tr_sat.start_root("s1", 1u64), 2u64)
+    assert !bp_max.end_span(tr_sat.start_root("s2", 1u64), 2u64)
+    let st_max: BatchStats = bp_max.stats()
+    assert st_max.export_errors == std.u64.MAX
+    assert st_max.enqueued == std.u64.MAX
+    assert st_max.dropped == std.u64.MAX
+
+    let shared: SharedBatchProcessor = SharedBatchProcessor.new(
+        Resource.with_service_name("shared-export"),
+        BatchConfig { max_queue_size: 16u64, max_export_batch_size: 2u64, scheduled_delay_ms: 500u64 },
+    )
+    defer shared.release()
+
+    let tr: Tracer = Tracer.seeded(TracerConfig { sampler: Sampler.always_on() }, 55u64)
+    for i in 0..3u64 {
+        let s: Span = tr.start_root("sh-$i", 100u64 + i)
+        assert shared.end_span(move s, 200u64 + i)
+    }
+    assert shared.len() == 3u64
+    assert !shared.is_empty()
+    assert shared.should_flush(0u64)
+}
+
+test "truncate_utf8 boundaries and otlp_flags parity across TraceContext and SpanData" {
+    // 1. truncate_utf8 edge cases: max_len == 0, empty, >= len, and 2-/4-byte UTF-8 boundaries.
+    let cafe: str = std.text.from_utf8_slice([99u8, 97u8, 102u8, 0xC3u8, 0xA9u8]) ?? ""
+    let crab: str = std.text.from_utf8_slice([0xF0u8, 0x9Fu8, 0xA6u8, 0x80u8]) ?? ""
+    let a_crab_b: str = "a${crab}b"
+    let a_crab: str = "a${crab}"
+    assert cafe.len() == 5u64 && crab.len() == 4u64
+    assert truncate_utf8("", 0u32) == ""
+    assert truncate_utf8("", 3u32) == ""
+    assert truncate_utf8(cafe, 0u32) == cafe
+    assert truncate_utf8(cafe, 3u32) == "caf"
+    assert truncate_utf8(cafe, 4u32) == "caf"
+    assert truncate_utf8(cafe, 5u32) == cafe
+    assert truncate_utf8(cafe, 99u32) == cafe
+    assert truncate_utf8(crab, 1u32) == ""
+    assert truncate_utf8(crab, 3u32) == ""
+    assert truncate_utf8(crab, 4u32) == crab
+    assert truncate_utf8(a_crab_b, 1u32) == "a"
+    assert truncate_utf8(a_crab_b, 2u32) == "a"
+    assert truncate_utf8(a_crab_b, 4u32) == "a"
+    assert truncate_utf8(a_crab_b, 5u32) == a_crab
+    assert truncate_utf8(a_crab_b, 6u32) == a_crab_b
+
+    // 2. TraceContext.otlp_flags and SpanData.otlp_flags share the exact OTLP v1.3+ bit layout,
+    //    and SpanData uses parent_is_remote rather than context.span.is_remote.
+    let raw_vals: [u8; 5] = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0xFFu8]
+    for r in raw_vals {
+        let base: u32 = r.to_u32() | 0x0000_0100u32
+        let ctx_local: TraceContext = test_trace_ctx(1, 2, 2, r, false)?
+        let ctx_remote: TraceContext = test_trace_ctx(1, 2, 2, r, true)?
+        assert ctx_local.otlp_flags() == base
+        assert ctx_remote.otlp_flags() == (base | 0x0000_0200u32)
+
+        let sd_local_parent: SpanData = SpanData { context: ctx_remote, parent_is_remote: false }
+        let sd_remote_parent: SpanData = SpanData { context: ctx_local, parent_is_remote: true }
+        assert sd_local_parent.otlp_flags() == base
+        assert sd_remote_parent.otlp_flags() == (base | 0x0000_0200u32)
+    }
+}

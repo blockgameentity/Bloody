@@ -1,0 +1,903 @@
+/// One endpoint per session, compiler, cache root and cohort. The client
+/// creates the listener, enforces the bounded LRU pool cap, spawns a
+/// single-threaded supervisor and leaves it no database, locks or application
+/// descriptors. No store access here.
+namespace blood.dev_x64;
+
+pub const WORKER_FLAG: str = "--internal-x64-worker"
+priv const LISTENER: i32 = blood.dev.WORKER_LISTENER_FD
+priv const FIRST_CLIENT_MS: i32 = blood.dev.WORKER_FIRST_CLIENT_MS
+priv const MAX_POOL_WORKERS: u64 = 8
+priv const EVICT_TERM_MS: u64 = 200
+priv const EVICT_KILL_MS: u64 = 1000
+priv const META_MAGIC: u32 = 0x42583634
+priv const META_VERSION: u32 = 1
+priv const MAX_WORKER_META_BYTES: u64 = 4096u64
+priv const PATH_LOCK_WAIT_MS: u64 = 20_000u64
+priv const POOL_LOCK_WAIT_MS: u64 = 15_000u64
+priv const BUSY_LOCK_WAIT_MS: u64 = 5_000u64
+/// Linux `SYS_pidfd_send_signal` (asm-generic 424, identical on x86-64 and arm64).
+priv const SYS_PIDFD_SEND_SIGNAL: i64 = 424i64
+
+@derive(bind.Pack, Copy)
+struct WorkerMeta {
+    magic: u32 = META_MAGIC
+    version: u32 = META_VERSION
+    pid: u32
+    uid: u32
+    sid: i32
+    start_ticks: u64
+    socket_ino: u64
+    cohort: blood.Hash
+    last_used_ns: u64
+}
+
+priv struct PoolEntry {
+    priv sock: str
+    priv meta: WorkerMeta
+}
+
+@target(os: "linux")
+priv extern service LocalSys {
+    fn session(pid: i32) -> i32 = "getsid";
+}
+
+@target(os: "linux")
+priv extern service PidfdSys {
+    fn pidfd_open(nr: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+    fn pidfd_signal(nr: i64, ...pfd: i64, sig: i64, info: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+}
+
+/// Bounded resident supervisor cap: `min(nproc, 8)`, at least `1`.
+fn pool_cap_for(nproc: u64) -> u64 {
+    if nproc <= 1u64 { 1u64 }
+    else if nproc > MAX_POOL_WORKERS { MAX_POOL_WORKERS }
+    else { nproc }
+}
+
+/// Maximum resident x64 supervisors allowed concurrently for this user.
+pub fn worker_pool_cap() -> u64 needs { std.os.Libc } {
+    pool_cap_for(std.os.cpu_count())
+}
+
+fn worker_dir() -> str needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("Linux worker") }
+    blood.dev.private_worker_dir("blood-x64")?
+}
+
+/// Key the supervisor socket by session, executable, cache root and cohort identity
+/// (the canonical cohort's immutable provider digest, which for thin shims covers the embedded
+/// `Layer1Binding` and digest-bound `DT_NEEDED`), yielding one supervisor per cohort.
+fn endpoint_in(dir: str, exe: str, root: str, cohort: blood.Hash) -> str needs { std.os.Libc, LocalSys, std.sys.Fs } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("Linux worker") }
+    let _ = blood.dev.ensure_private_dir(dir)?
+    let tool = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(exe)) ?? fail decline("stat worker executable")
+    if !(tool.kind is std.sys.FileKind.File) { fail decline("worker executable is not a regular file") }
+    // Only a process in the launcher's session can join its terminal group.
+    let sid = LocalSys.session(0)
+    if sid < 0 { fail decline("worker session") }
+    let bytes = blood.dev.encode((sid, (exe.clone(), tool.inode, tool.len), ("${tool.modified}", root.clone(), cohort)))
+    let key = blood.digest("blood.x64.worker.v3", bytes.view_of())
+    "$dir/${key.hex()}"
+}
+
+fn endpoint(exe: str, root: str, cohort: blood.Hash) -> str needs { std.os.Libc, LocalSys, std.sys.Fs } fails { blood.dev.Fallback } {
+    endpoint_in(worker_dir()?, exe, root, cohort)?
+}
+
+@derive(Copy)
+struct ProcStatInfo {
+    pgrp: u64
+    sid: u64
+    start_ticks: u64
+}
+
+/// Read fields 5 (`pgrp`), 6 (`session`) and 22 (`starttime`) of `/proc/<pid>/stat` so eviction
+/// never signals a recycled PID, another session, or a process group the worker does not lead.
+/// Returns `None` when the process is gone, zombie/dead, or unreadable.
+fn proc_stat_info(pid: u32) -> Option<ProcStatInfo> needs { std.sys.Fs } {
+    match provide { std.sys.ProcSys } { proc_stat_probe(pid) } {
+        .Found(info) => .Some(info)
+        .Gone | .Unknown => .None
+    }
+}
+
+@derive(Copy) priv enum ProcStatProbe { Found(ProcStatInfo), Gone, Unknown }
+@derive(Copy) priv enum WorkerLiveness { Live, Gone, Unknown }
+@derive(Copy) priv enum MetaProbe { Valid(WorkerMeta), Invalid, Unknown }
+
+priv fn proc_stat_probe(pid: u32) -> ProcStatProbe needs { std.sys.Fs, std.sys.ProcSys } {
+    if !std.os.linux() || pid <= 1u32 || pid > 2147483647u32 { return .Gone }
+    let raw = match (try std.sys.Fs.read("/proc/$pid/stat")) {
+        .Ok(raw) => raw
+        .Err(err) => if err.kind is std.sys.IoKind.NotFound || err.kind is std.sys.IoKind.NotDir || pid_gone(pid.to_i32()) { return .Gone } else { return .Unknown }
+    }
+    let text = std.bytes.to_str(raw.view_of()) ?? return .Unknown
+    // `comm` is wrapped in parentheses and may itself contain spaces or `)`; scan from the end.
+    let close: Option<u64> = .None
+    let i = text.len
+    while i > 0u64 {
+        i -= 1u64
+        if text.byte(i) == ')' { close = .Some(i); break }
+    }
+    let .Some(rparen) = close else { return .Unknown }
+    if rparen + 2u64 >= text.len { return .Unknown }
+    let rest = text[rparen + 2u64..text.len].clone()
+    let fields = rest.split(" ")
+    if fields.len() <= 19u64 { return .Unknown }
+    if fields[0] == "Z" || fields[0] == "X" { return .Gone }
+    let pgrp_opt: Option<u64> = try std.text.parse_u64(fields[2])
+    let sid_opt: Option<u64> = try std.text.parse_u64(fields[3])
+    let ticks_opt: Option<u64> = try std.text.parse_u64(fields[19])
+    match (pgrp_opt, sid_opt, ticks_opt) {
+        (.Some(pgrp), .Some(sid), .Some(start_ticks)) => .Found(ProcStatInfo { pgrp, sid, start_ticks })
+        _ => .Unknown
+    }
+}
+
+fn proc_start_ticks(pid: u32) -> Option<u64> needs { std.sys.Fs } {
+    match proc_stat_info(pid) {
+        .Some(info) => .Some(info.start_ticks)
+        .None => .None
+    }
+}
+
+fn write_worker_meta(path: str, meta: WorkerMeta) needs { std.sys.Fs } {
+    let bytes = blood.dev.encode(meta)
+    std.sys.Fs.write_atomic("$path.meta", bytes.view_of()) ?? ()
+}
+
+/// Classify a `.meta` file as valid, definitively corrupt/stale (safe to unlink), or
+/// indeterminate (e.g. `EACCES`/`EMFILE`, which must pin the slot instead of deleting the file).
+priv fn probe_worker_meta(meta_path: str) -> MetaProbe needs { std.sys.Fs } {
+    let raw = match (try std.sys.Fs.read_regular_bounded_nofollow(meta_path, MAX_WORKER_META_BYTES)) {
+        .Ok(raw) => raw
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.NotFound || err.kind is std.sys.IoKind.Invalid || err.kind is std.sys.IoKind.IsDir || err.kind is std.sys.IoKind.NotDir {
+                return .Invalid
+            }
+            if err.kind is std.sys.IoKind.Other { code } && code == std.os.ELOOP { return .Invalid }
+            if (try std.sys.Fs.lstat(meta_path)) is .Ok(st) && !(st.kind is std.sys.FileKind.File) {
+                return .Invalid
+            }
+            return .Unknown
+        }
+    }
+    let meta = (try blood.dev.decode<WorkerMeta>(raw.view_of())).ok() ?? return .Invalid
+    if meta.magic != META_MAGIC || meta.version != META_VERSION || meta.pid <= 1u32 || meta.pid > 2147483647u32 || meta.sid <= 0 {
+        return .Invalid
+    }
+    .Valid(meta)
+}
+
+priv fn read_worker_meta(meta_path: str) -> Option<WorkerMeta> needs { std.sys.Fs } {
+    match (probe_worker_meta(meta_path)) {
+        .Valid(meta) => .Some(meta)
+        .Invalid | .Unknown => .None
+    }
+}
+
+/// Retire a stale endpoint's sidecars only when `sock` still holds `expected_ino` or is gone.
+/// A live replacement sharing the same path has a different inode, so its files are preserved:
+/// a mismatched-inode `.meta` is left for the live replacement to overwrite, avoiding a
+/// non-atomic `lstat`+`unlink` race against lock-free `write_worker_meta` (pass 2 cleans both
+/// if the replacement later dies before overwriting it). Callers MUST hold `<dir>/pool.lock` so
+/// the `ENOENT` branch cannot race a concurrent `unix_listen` binding a replacement between
+/// unlinking the stale socket and its sidecars.
+priv fn retire_stale_endpoint(sock: str, expected_ino: u64) needs { std.os.Libc } {
+    if !std.os.linux() { return }
+    match (try std.os.lstat(sock)) {
+        .Ok(st) => if std.sys.stat_ino(st) == expected_ino {
+            remove_worker_sidecars(sock, expected_ino)
+        }
+        .Err(err) => if err.code == std.os.ENOENT {
+            std.os.unlink_quiet("$sock.meta")
+            std.os.unlink_quiet("$sock.busy")
+        }
+    }
+}
+
+@derive(Eq, Copy)
+priv enum EndpointProbe {
+    Free,
+    Occupied,
+    Unknown,
+}
+
+/// Non-blocking check whether an uncounted `S_IFSOCK` has a live listener (including a
+/// cold-starting worker whose parent released `.lock` before the supervisor wrote `.meta`).
+priv fn probe_live_listener(sock: str) -> EndpointProbe needs { std.os.Libc } {
+    match (try std.os.unix_connect_nonblocking(sock)) {
+        .Ok(fd) => {
+            std.os.close_quiet(move fd)
+            .Occupied
+        }
+        .Err(err) => {
+            if err.code == std.os.ENOENT || err.code == std.os.ECONNREFUSED { .Free }
+            else if err.code == std.os.EAGAIN || err.code == std.os.EINPROGRESS { .Occupied }
+            else { .Unknown }
+        }
+    }
+}
+
+priv fn remove_worker_sidecars(sock: str, expected_ino: u64) needs { std.os.Libc } {
+    if !std.os.linux() || !blood.dev.unlink_if_inode(sock, expected_ino) { return }
+    let _ = try std.os.Libc.unlink("$sock.meta")
+    let _ = try std.os.Libc.unlink("$sock.busy")
+}
+
+/// Refuse non-socket paths before unlinking stale endpoints (callers hold `<path>.lock` and
+/// `<dir>/pool.lock`). Missing sockets still drop orphan `.meta`/`.busy` sidecars so a new
+/// worker avoids opening a retiring worker's locked `.busy` inode (best-effort `unlink_quiet`).
+priv fn remove_stale_socket_sidecars(path: str) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    match (try std.os.lstat(path)) {
+        .Ok(st) => {
+            if (std.sys.stat_mode(st).to_u32() & 0xf000u32) != 0xc000u32 { fail decline("worker path is not a socket") }
+            remove_worker_sidecars(path, std.sys.stat_ino(st))
+        }
+        .Err(err) => if err.code == std.os.ENOENT {
+            std.os.unlink_quiet("$path.meta")
+            std.os.unlink_quiet("$path.busy")
+        } else { fail decline("stat stale worker socket") }
+    }
+}
+
+/// Retire this worker's own endpoint without deleting a replacement's sidecars.
+/// Acquires `<path>.lock` non-blocking so `connect_in` cannot bind a replacement between
+/// unlinking `<path>` and unlinking `<path>.meta`/`.busy`. If `<path>.lock` is currently
+/// held (or cannot be opened safely), only unlinks `<path>` when its inode still matches
+/// `own_ino`, leaving sidecar cleanup to the lock holder or the next `pool.lock` sweep.
+priv fn retire_own_endpoint(path: str, own_ino: u64) needs { std.os.Libc, std.sys.Fs } {
+    if !std.os.linux() { return }
+    match (try open_private_stage_parent("$path.lock", "worker lock")) {
+        .Ok((stage, leaf)) => {
+            defer blood.host.StageDir.close(move stage)
+            let opts = blood.host.Lock.Options { ownership: .Private, mode: PRIVATE_FILE_MODE }
+            match (try stage.try_lock(leaf, opts)) {
+                .Ok(.Some(lock)) => {
+                    defer blood.host.Lock.release(move lock)
+                    remove_worker_sidecars(path, own_ino)
+                    return
+                }
+                .Ok(.None) | .Err(_) => ()
+            }
+        }
+        .Err(_) => ()
+    }
+    let _ = blood.dev.unlink_if_inode(path, own_ino)
+}
+
+fn pid_gone(pid: i32) -> bool needs { std.sys.ProcSys } {
+    if !std.os.linux() || pid <= 1 { return true }
+    match (try std.sys.ProcSys.send_signal(pid, 0)) {
+        .Ok(_) => false
+        .Err(e) => e.code == std.os.ESRCH
+    }
+}
+
+fn wait_worker_stopped(pid: u32, start_ticks: u64, timeout_ms: u64) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
+    if !std.os.linux() || pid <= 1u32 || pid > 2147483647u32 { return true }
+    let deadline = blood.dev.deadline_after_ms(timeout_ms)
+    loop {
+        let stopped = pid_gone(pid.to_i32()) || (match proc_stat_probe(pid) { .Found(info) => info.start_ticks != start_ticks, .Gone => true, .Unknown => false })
+        if stopped { return true }
+        if std.rt.monotonic_ns() >= deadline { return false }
+        let _ = blood.dev.readable(-1, 5)
+    }
+}
+
+/// True when `meta` still names the exact live supervisor owned by `uid` in session `sid`,
+/// leading its own process group (`pgrp == pid`), for `sock`.
+priv fn worker_still_live(sock: str, meta: WorkerMeta, uid: u32, sid: i32) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
+    check_worker_live(sock, meta, uid, sid) is .Live
+}
+
+priv fn check_worker_live(sock: str, meta: WorkerMeta, uid: u32, sid: i32) -> WorkerLiveness needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
+    if !std.os.linux() || meta.uid != uid || meta.pid <= 1u32 || meta.pid > 2147483647u32 || meta.sid <= 0 || meta.sid != sid || meta.start_ticks == 0u64 {
+        return .Gone
+    }
+    let st = match (try std.os.lstat(sock)) {
+        .Ok(st) => st, .Err(e) => return if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { .Gone } else { .Unknown }
+    }
+    if std.sys.stat_ino(st) != meta.socket_ino { return .Gone }
+    let pst = match (try std.os.lstat("/proc/${meta.pid}")) {
+        .Ok(st) => st, .Err(e) => return if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { .Gone } else { .Unknown }
+    }
+    if std.sys.stat_uid(pst) != uid || pid_gone(meta.pid.to_i32()) { return .Gone }
+    match proc_stat_probe(meta.pid) {
+        .Found(info) => if info.start_ticks == meta.start_ticks && info.sid == sid.to_u64() && info.pgrp == meta.pid.to_u64() { .Live } else { .Gone },
+        .Gone => .Gone,
+        .Unknown => .Unknown,
+    }
+}
+
+/// Open a pidfd for `pid`, retrying `EINTR`. Reports the kernel's `Errno` (`ESRCH` when the
+/// process is already gone, `ENOSYS`/`EPERM` on kernels without pidfd support or seccomp).
+priv fn pidfd_open_for(pid: u32) -> Result<i32, std.os.Errno> needs { PidfdSys } {
+    if !std.os.linux() { return .Err(std.os.Errno { code: std.os.ENOSYS }) }
+    loop {
+        match (try PidfdSys.pidfd_open(SYS_PIDFD_OPEN, pid.to_i64(), 0i64)) {
+            .Ok(raw) => {
+                if raw < 0i64 || raw > 2147483647i64 { return .Err(std.os.Errno { code: std.os.EMFILE }) }
+                return .Ok(raw.to_i32())
+            }
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                return .Err(e)
+            }
+        }
+    }
+}
+
+/// Send `sig` to the process pinned by `pfd`, retrying `EINTR`.
+priv fn send_pidfd_sig(pfd: i32, sig: i32) -> Result<i64, std.os.Errno> needs { PidfdSys } {
+    if !std.os.linux() { return .Err(std.os.Errno { code: std.os.ENOSYS }) }
+    loop {
+        match (try PidfdSys.pidfd_signal(SYS_PIDFD_SEND_SIGNAL, pfd.to_i64(), sig.to_i64(), 0i64, 0i64)) {
+            .Ok(raw) => return .Ok(raw)
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                return .Err(e)
+            }
+        }
+    }
+}
+
+/// Unlink an orphan `<sock>.busy` only when it is a regular file owned by `uid`, unlocked, and
+/// still the exact inode opened here. Called under `<dir>/pool.lock` with socket and `.meta` gone.
+priv fn sweep_orphan_busy(busy_path: str, uid: u32) needs { std.os.Libc, std.sys.Fs } {
+    if !std.os.linux() { return }
+    match (try std.os.open(busy_path, std.os.O_RDWR | std.os.o_nofollow() | std.os.O_NONBLOCK, 0u32)) {
+        .Ok(fd) => {
+            defer std.os.close_quiet(move fd)
+            let st: std.sys.CStat = match (try fd.fstat()) {
+                .Ok(got) => got
+                .Err(_) => return
+            }
+            if (std.sys.stat_mode(st).to_u32() & 0xf000u32) != 0x8000u32 { return }
+            if std.sys.stat_uid(st) != uid { return }
+            if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() { return }
+            let ino = std.sys.stat_ino(st)
+            if ino == 0u64 { return }
+            let _ = blood.dev.unlink_if_inode(busy_path, ino)
+        }
+        .Err(_) => ()
+    }
+}
+
+@derive(Copy) priv enum SigOutcome { Sent, Gone, Failed }
+priv service EvictSignals { fn send(pidfd: i32, pid: i32, sig: i32, allow_pid_fallback: bool) -> SigOutcome; }
+priv layer LiveEvictSignals: EvictSignals needs { std.sys.ProcSys } { fn send(pidfd: i32, pid: i32, sig: i32, allow_pid_fallback: bool) -> SigOutcome { signal_worker(pidfd, pid, sig, allow_pid_fallback) } }
+
+/// Signal a worker pinned by `pidfd`; `ENOSYS`/`EPERM` may fall back to raw `kill(2)` when allowed, `ESRCH` means gone.
+priv fn signal_worker(pidfd: i32, pid: i32, sig: i32, allow_pid_fallback: bool) -> SigOutcome needs { std.sys.ProcSys } {
+    if pidfd >= 0i32 {
+        match (provide { PidfdSys } { send_pidfd_sig(pidfd, sig) }) {
+            .Ok(_) => return .Sent
+            .Err(e) => {
+                if e.code == std.os.ESRCH { return .Gone }
+                if !(allow_pid_fallback && (e.code == std.os.ENOSYS || e.code == std.os.EPERM)) { return .Failed }
+            }
+        }
+    } else if !allow_pid_fallback {
+        return .Failed
+    }
+    if !std.os.linux() { return .Failed }
+    match (try std.sys.ProcSys.send_signal(pid, sig)) {
+        .Ok(_) => .Sent
+        .Err(e) => if e.code == std.os.ESRCH { .Gone } else { .Failed }
+    }
+}
+
+/// Attempt to evict one idle supervisor. Callers must hold `<dir>/pool.lock`. Returns `true` when
+/// the worker is confirmed gone/stopped or `entry.sock` was already replaced by a different inode
+/// (preserving the replacement's socket and sidecars); `false` if `.busy` cannot be opened/locked,
+/// liveness cannot be confirmed (e.g. `EMFILE`), or signaling/termination fails.
+fn try_evict_idle(entry: PoolEntry, uid: u32, sid: i32) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
+    (provide { LiveEvictSignals } { try_evict_with_signaler(entry, uid, sid, EVICT_TERM_MS, EVICT_KILL_MS) }) is .Evicted
+}
+
+/// Eviction result: `.Evicted` means the worker is confirmed gone/stopped (or its endpoint was
+/// replaced); `.Busy` means `.busy` is held by the worker or another lock holder and may be retried after a short
+/// yield; `.Failed` means signaling, liveness, or sidecar inspection failed and must not retry.
+@derive(Copy, Eq) priv enum EvictOutcome { Evicted, Busy, Failed }
+
+priv fn try_evict_with_signaler(entry: PoolEntry, uid: u32, sid: i32, term_ms: u64, kill_ms: u64) -> EvictOutcome needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys, EvictSignals } {
+    if !std.os.linux() { return .Failed }
+    let (stage, leaf) = open_private_stage_parent(entry.sock, "worker busy") ?? return .Failed
+    defer blood.host.StageDir.close(move stage)
+    let busy_name = "$leaf.busy"
+    let exist = blood.host.Lock.Options { create: .Existing, ownership: .Private }
+    let busy = match (try stage.try_lock(busy_name, exist)) {
+        .Ok(.Some(lock)) => move lock
+        .Ok(.None) => return .Busy
+        .Err(blood.host.FsError { kind: .NotFound | .IdentityChanged, .. }) => {
+            // A missing `.busy` is a dead/stale endpoint or a live pre-`.busy` fixture. Sweep dead
+            // endpoints without creating an empty `.busy`; only create it for a live fixture.
+            match check_worker_live(entry.sock, entry.meta, uid, sid) {
+                .Live => ()
+                .Gone => { retire_stale_endpoint(entry.sock, entry.meta.socket_ino); return .Evicted }
+                .Unknown => return .Failed
+            }
+            let mk = blood.host.Lock.Options { ownership: .Private, mode: PRIVATE_FILE_MODE }
+            match (try stage.try_lock(busy_name, mk)) {
+                .Ok(.Some(lock)) => move lock
+                .Ok(.None) => return .Busy
+                .Err(_) => return .Failed
+            }
+        }
+        .Err(_) => return .Failed
+    }
+    defer blood.host.Lock.release(move busy)
+    // Guard against pid <= 1 (kill(0, sig) targets the caller's process group, pid 1 is init; pidfd_open(0, 0) yields EINVAL) so EINVAL/ENOENT below unambiguously means a non-leader TID.
+    if entry.meta.pid <= 1u32 || entry.meta.pid > 2147483647u32 {
+        retire_stale_endpoint(entry.sock, entry.meta.socket_ino)
+        return .Evicted
+    }
+    let pid = entry.meta.pid.to_i32()
+    // Pin the exact process with a pidfd (when available) before the liveness re-check so leader
+    // signaling cannot follow a recycled PID if it exits between check and kill; the ENOSYS/EPERM
+    // fallback uses numeric-PID signaling with a check-to-signal window despite the re-check below.
+    let pidfd: i32 = match (provide { PidfdSys } { pidfd_open_for(entry.meta.pid) }) {
+        .Ok(raw) => raw
+        .Err(e) => {
+            if e.code == std.os.ESRCH {
+                retire_stale_endpoint(entry.sock, entry.meta.socket_ino)
+                return .Evicted
+            }
+            if e.code == std.os.EINVAL || e.code == std.os.ENOENT {
+                // `pid` is already in 2..=2147483647, so EINVAL/ENOENT on Linux means a recycled non-thread-group-leader TID.
+                return match check_worker_live(entry.sock, entry.meta, uid, sid) {
+                    .Gone => { retire_stale_endpoint(entry.sock, entry.meta.socket_ino); .Evicted }
+                    .Live | .Unknown => .Failed
+                }
+            }
+            if e.code == std.os.ENOSYS || e.code == std.os.EPERM { -1i32 } else { return .Failed }
+        }
+    }
+    defer { if pidfd >= 0i32 { std.sys.close_raw(pidfd) } }
+    // Re-check liveness while holding `.busy` and any pidfd so leader signaling targets only the
+    // verified process (numeric-PID fallback and group SIGKILL retain a check-to-signal window).
+    match check_worker_live(entry.sock, entry.meta, uid, sid) {
+        .Live => ()
+        .Gone => { retire_stale_endpoint(entry.sock, entry.meta.socket_ino); return .Evicted }
+        .Unknown => return .Failed
+    }
+    match EvictSignals.send(pidfd, pid, std.os.SIGTERM, true) {
+        .Failed => return .Failed
+        .Gone => { retire_stale_endpoint(entry.sock, entry.meta.socket_ino); return .Evicted }
+        .Sent => ()
+    }
+    if wait_worker_stopped(entry.meta.pid, entry.meta.start_ticks, term_ms) {
+        retire_stale_endpoint(entry.sock, entry.meta.socket_ino)
+        return .Evicted
+    }
+    let matches_group = match proc_stat_probe(entry.meta.pid) {
+        .Found(info) => info.start_ticks == entry.meta.start_ticks && info.sid == sid.to_u64() && info.pgrp == entry.meta.pid.to_u64() && pid > 1,
+        .Gone | .Unknown => false,
+    }
+    // Escalating group `SIGKILL` always uses numeric-PID `kill(-pid, SIGKILL)` with a check-to-signal
+    // window even when a pidfd pins the leader, and precedes the leader `SIGKILL`.
+    if matches_group { let _ = EvictSignals.send(-1i32, 0 - pid, std.sys.SIGKILL, true) }
+    let stopped = (EvictSignals.send(pidfd, pid, std.sys.SIGKILL, matches_group) is .Gone)
+        || wait_worker_stopped(entry.meta.pid, entry.meta.start_ticks, kill_ms)
+    if stopped {
+        retire_stale_endpoint(entry.sock, entry.meta.socket_ino)
+        return .Evicted
+    }
+    .Failed
+}
+
+/// Sweep stale worker files and evict least-recently-used idle supervisors until at most
+/// `cap - 1` other live supervisors remain (leaving room for `keep_path`); callers must hold
+/// `<dir>/pool.lock`. Live/indeterminate un-`.meta`'d sockets and non-`ENOENT` `lstat` failures pin
+/// against `cap`; replaced-inode entries count as cleared (keeping replacement sidecars); active
+/// `.busy` and other-session workers stay untouched; `cap == 0u64` sweeps without evicting.
+fn evict_lru_in(dir: str, keep_path: str, cap: u64) -> u64 needs { std.os.Libc, LocalSys, std.sys.Fs } {
+    let (evicted, _) = sweep_and_evict_in(dir, keep_path, cap)
+    evicted
+}
+
+/// Sweep stale entries, dead sockets, and orphan `.busy` sidecars, evict idle supervisors, and
+/// answer `(evicted, has_capacity)`. Fails closed (`has_capacity` false) when inspection or an
+/// endpoint probe is indeterminate; `cap == 0u64` disables the cap and reports `true`.
+priv fn sweep_and_evict_in(dir: str, keep_path: str, cap: u64) -> (u64, bool) needs { std.os.Libc, LocalSys, std.sys.Fs } {
+    if !std.os.linux() { return (0u64, cap == 0u64) }
+    let .Some(uid) = std.os.current_euid() else { return (0u64, cap == 0u64) }
+    let sid = LocalSys.session(0)
+    if sid <= 0 { return (0u64, cap == 0u64) }
+    let entries = std.sys.Fs.list(dir) ?? return (0u64, cap == 0u64)
+    let active_socks = Set.new<str>()
+    let _ = active_socks.insert(keep_path.clone())
+    let live: Vec<PoolEntry> = []
+    let pinned: u64 = 0u64
+    let probe_unknown = false
+    provide { std.sys.ProcSys } {
+        for e in entries {
+            if !e.name.ends_with(".meta") { continue }
+            let stem = e.name[0..e.name.len - 5u64].clone()
+            let sock = "$dir/$stem"
+            let meta_path = "$dir/${e.name}"
+            if sock == keep_path { continue }
+            let meta = match (probe_worker_meta(meta_path)) {
+                .Valid(meta) => meta
+                .Invalid => { let _ = try std.os.Libc.unlink(meta_path); continue }
+                // Unreadable/indeterminate `.meta` (e.g. `EACCES`/`EMFILE`): preserve it, pin the
+                // slot, and mark the pool probe unknown so capacity stays fail-closed.
+                .Unknown => {
+                    pinned += 1u64
+                    probe_unknown = true
+                    let _ = active_socks.insert(sock)
+                    continue
+                }
+            }
+            if meta.sid != sid {
+                if meta.uid == uid {
+                    match check_worker_live(sock, meta, uid, meta.sid) {
+                        .Live => { pinned += 1u64; let _ = active_socks.insert(sock.clone()) }
+                        .Unknown => { pinned += 1u64; probe_unknown = true; let _ = active_socks.insert(sock.clone()) }
+                        .Gone => retire_stale_endpoint(sock, meta.socket_ino)
+                    }
+                } else {
+                    retire_stale_endpoint(sock, meta.socket_ino)
+                }
+                continue
+            }
+            match check_worker_live(sock, meta, uid, sid) {
+                .Live => { live.push(PoolEntry { sock: sock.clone(), meta }); let _ = active_socks.insert(sock.clone()) }
+                .Unknown => { pinned += 1u64; probe_unknown = true; let _ = active_socks.insert(sock.clone()) }
+                .Gone => retire_stale_endpoint(sock, meta.socket_ino)
+            }
+        }
+        // Sweep orphan sockets (and sidecars) with no valid `.meta` that refuse connections. Callers
+        // hold `<dir>/pool.lock`, so a held `<sock>.lock` never pins a slot, and `probe_live_listener`
+        // protects live pre-`.meta` and full-backlog listeners.
+        for e in entries {
+            if e.name.ends_with(".meta") || e.name.ends_with(".lock") || e.name.ends_with(".busy") || e.name.ends_with(".tmp") { continue }
+            let sock = "$dir/${e.name}"
+            if active_socks.contains(sock) { continue }
+            let st = match (try std.os.lstat(sock)) {
+                .Ok(s) => s, .Err(err) => if err.code == std.os.ENOENT { continue } else { pinned += 1u64; probe_unknown = true; let _ = active_socks.insert(sock); continue },
+            }
+            // Only touch sockets (`S_IFSOCK = 0xc000`), never arbitrary files.
+            if (std.sys.stat_mode(st).to_u32() & 0xf000u32) != 0xc000u32 { continue }
+            // Probe non-blocking so a full-backlog listener returns EAGAIN; only dead sockets unlink.
+            match probe_live_listener(sock) {
+                .Free => remove_worker_sidecars(sock, std.sys.stat_ino(st)),
+                .Occupied => { pinned += 1u64; let _ = active_socks.insert(sock.clone()) }
+                .Unknown => { pinned += 1u64; probe_unknown = true; let _ = active_socks.insert(sock.clone()) }
+            }
+        }
+        // Sweep orphan `.busy` sidecars whose socket and `.meta` are both gone. Never unlink
+        // `.lock`: flock is inode-keyed, so unlinking a held lock file splits mutual exclusion
+        // between old and new inodes.
+        for e in entries {
+            if !e.name.ends_with(".busy") { continue }
+            let stem = e.name[0..e.name.len - 5u64].clone()
+            let sock = "$dir/$stem"
+            if active_socks.contains(sock) { continue }
+            let sock_gone = match (try std.os.lstat(sock)) {
+                .Ok(_) => false,
+                .Err(err) => err.code == std.os.ENOENT,
+            }
+            if !sock_gone { continue }
+            let meta_gone = match (try std.os.lstat("$sock.meta")) {
+                .Ok(_) => false,
+                .Err(err) => err.code == std.os.ENOENT,
+            }
+            if !meta_gone { continue }
+            sweep_orphan_busy("$dir/${e.name}", uid)
+        }
+        if cap == 0u64 {
+            (0u64, true)
+        } else {
+            let target = if pinned < cap - 1u64 { cap - 1u64 - pinned } else { 0u64 }
+            let live_count = live.len()
+            let evicted: u64 = 0u64
+            if live_count > target {
+                live.sort_by(|a: PoolEntry, b: PoolEntry| -> Ordering {
+                    if a.meta.last_used_ns < b.meta.last_used_ns { .Less }
+                    else if a.meta.last_used_ns > b.meta.last_used_ns { .Greater }
+                    else if a.meta.pid < b.meta.pid { .Less }
+                    else if a.meta.pid > b.meta.pid { .Greater }
+                    else { a.sock.cmp(b.sock) }
+                })
+                let remaining = live_count
+                let skipped: Vec<PoolEntry> = []
+                for entry in live {
+                    if remaining <= target { break }
+                    match (provide { LiveEvictSignals } { try_evict_with_signaler(entry, uid, sid, EVICT_TERM_MS, EVICT_KILL_MS) }) {
+                        .Evicted => { remaining -= 1u64; evicted += 1u64 }
+                        .Busy => skipped.push(PoolEntry { sock: entry.sock.clone(), meta: entry.meta })
+                        .Failed => ()
+                    }
+                }
+                // One short retry for candidates that were just releasing `.busy` right after `Ack`.
+                if remaining > target && skipped.len() > 0u64 {
+                    let _ = blood.dev.readable(-1, 10)
+                    for entry in skipped {
+                        if remaining <= target { break }
+                        if try_evict_idle(entry, uid, sid) {
+                            remaining -= 1u64
+                            evicted += 1u64
+                        }
+                    }
+                }
+            }
+            let remaining_live = pinned + (live_count - evicted)
+            (evicted, !probe_unknown && remaining_live < cap)
+        }
+    }
+}
+
+/// Allow `host_exe` to honor `BLOOD_DEV_TEST_HOST` for the rest of this process. Test runners
+/// have no CLI and opt in here; production binaries leave the latch closed (`0`) so an ambient
+/// environment variable can never route a worker or launcher shebang to a different binary.
+pub fn enable_test_host_override() {
+    std.rt.atomic_store_at<u32>(std.rt.root_at(std.rt.ROOT_DEV_X64_TEST_HOST), 1u32, std.sync.Ordering.Release)
+}
+
+priv fn test_host_override_enabled() -> bool {
+    std.rt.atomic_load_at<u32>(std.rt.root_at(std.rt.ROOT_DEV_X64_TEST_HOST), std.sync.Ordering.Acquire) != 0u32
+}
+
+/// The executable that hosts the resident supervisor and interprets a launcher. A production
+/// compiler always names itself: only a test runner, which has no CLI and opts in through
+/// `enable_test_host_override`, reads `BLOOD_DEV_TEST_HOST`.
+fn host_exe() -> str needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let own = std.os.self_path() ?? fail decline("locate interpreter")
+    if !test_host_override_enabled() { return own }
+    let named = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_DEV_TEST_HOST") ?? "" }
+    if named == "" { return own }
+    // The endpoint key and the worker's own `self_path` must agree, so resolve symlinks here.
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.resolve(named) ?? fail decline("resolve BLOOD_DEV_TEST_HOST")
+    }
+}
+
+fn worker_peer(fd: i32) -> Option<i32> needs { std.os.Libc } {
+    if !std.os.linux() { return .None }
+    let peer = blood.dev.same_uid_peer(fd) ?? return .None
+    if peer.pid is .Some(pid) && pid > 0 { .Some(pid) } else { .None }
+}
+
+fn receive<T: bind.Pack>(fd: i32, ms: i32) -> T needs { std.os.Libc } fails { blood.dev.Fallback } {
+    try { blood.dev.receive_packet<T>(fd, ms)? } catch {
+        bind.TooLarge { len, limit } => fail decline("dev packet too large ($len > $limit)"),
+        std.Malformed { at } => fail decline("malformed dev packet at $at"),
+        blood.dev.Fallback { reason } => fail decline(reason),
+    }
+}
+
+priv const SEND_TIMEOUT_MS: u64 = 15_000u64
+
+priv fn send_packet_until<T: bind.Pack>(fd: i32, data: T, deadline_ns: u64) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    try { blood.dev.send_packet_until(fd, data, deadline_ns)? } catch {
+        bind.TooLarge { len, limit } => fail decline("dev packet too large ($len > $limit)"),
+        blood.dev.Fallback { reason } => fail decline(reason),
+    }
+}
+
+/// Encode and write one length-prefixed packet within a single monotonic deadline `ms` using
+/// `O_NONBLOCK` + `POLLOUT` so sends cannot block indefinitely on an unaccepted or stalled
+/// `AF_UNIX` peer (including while the supervisor holds `.busy` or a client submits a request
+/// exceeding the socket buffer). Always restores blocking mode before returning so shared-socket
+/// callers see blocking mode (`blood.dev.receive_bytes` retries `EAGAIN` unless `.PollOnce`).
+priv fn send_packet_timed<T: bind.Pack>(fd: i32, data: T, ms: u64) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    try { blood.dev.send_packet_timed(fd, data, ms)? } catch {
+        bind.TooLarge { len, limit } => fail decline("dev packet too large ($len > $limit)"),
+        blood.dev.Fallback { reason } => fail decline(reason),
+    }
+}
+
+fn send<T: bind.Pack>(fd: i32, data: T) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    send_packet_timed(fd, data, SEND_TIMEOUT_MS)?
+}
+
+priv const REPLY_ENTERED_CHUNK: u64 = 4096u64
+priv const REPLY_ERROR_MAX_BYTES: u64 = 4096u64
+
+@derive(bind.Pack)
+priv enum ObservedReplyHead {
+    Reply(blood.dev.WorkerReplyHead),
+    Failed(str),
+}
+
+priv fn truncate_utf8_prefix(text: str, max_bytes: u64) -> str {
+    if text.len <= max_bytes { return text.clone() }
+    let cut = max_bytes
+    while cut > 0u64 && (text.byte(cut) & 0xc0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    text[0u64..cut].clone()
+}
+
+/// Deliver a pre-stream post-commit failure to the waiting client before closing `fd` so the
+/// caller receives the explicit reason instead of an opaque EOF (`worker disconnected`).
+priv fn send_reply_failure(fd: i32, reason: str) needs { std.os.Libc } {
+    if fd < 0 { return }
+    let _ = try send(fd, ObservedReplyHead.Failed(truncate_utf8_prefix(reason, REPLY_ERROR_MAX_BYTES)))
+}
+
+priv fn validate_observed_reply(seen: ObservedReply, limits: blood.dev.ReplyLimits, entered_chunk: u64) fails { blood.dev.Fallback } {
+    blood.dev.validate_reply_limits(limits)?
+    if entered_chunk == 0u64 || entered_chunk > REPLY_ENTERED_CHUNK {
+        fail decline("invalid reply witness chunk ($entered_chunk, max $REPLY_ENTERED_CHUNK)")
+    }
+    if seen.entered.len() != seen.reply.results.len() {
+        fail decline("incomplete test witnesses")
+    }
+    try { blood.dev.check_case_streams(seen.reply.results, limits.max_stream_bytes)? } catch {
+        bind.TooLarge { len, limit } => fail decline("dev packet too large: worker output stream ($len > $limit)"),
+    }
+}
+
+priv fn send_observed_reply_with_timeout(
+    fd: i32,
+    seen: ObservedReply,
+    limits: blood.dev.ReplyLimits,
+    entered_chunk: u64,
+    timeout_ms: u64,
+) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    match (try validate_observed_reply(seen, limits, entered_chunk)) {
+        .Ok(_) => ()
+        .Err(blood.dev.Fallback { reason }) => {
+            send_reply_failure(fd, reason.clone())
+            fail decline(reason.clone())
+        }
+    }
+    let count = seen.reply.results.len()
+    let deadline_ns = blood.dev.deadline_after_ms(timeout_ms)
+    std.os.fcntl_nonblocking(fd, true) ?? fail decline("worker socket nonblocking")
+    let write_res: Result<(), blood.dev.Fallback> = try {
+        send_packet_until(fd, ObservedReplyHead.Reply(blood.dev.WorkerReplyHead {
+            pid: seen.reply.pid,
+            count,
+            run_ns: seen.reply.run_ns,
+        }), deadline_ns)?
+        try { blood.dev.send_case_heads_until(fd, seen.reply.results, limits.head_chunk, deadline_ns)? } catch {
+            bind.TooLarge { len, limit } => fail decline("dev packet too large ($len > $limit)"),
+            blood.dev.Fallback { reason } => fail decline(reason),
+        }
+        let eoff: u64 = 0u64
+        let batch: Vec<u64> = Vec.with_capacity(std.num.min<u64>(count, entered_chunk))
+        while eoff < count {
+            let take = std.num.min<u64>(count - eoff, entered_chunk)
+            batch.clear()
+            for i in 0u64..take { batch.push(seen.entered[eoff + i]) }
+            send_packet_until(fd, batch, deadline_ns)?
+            eoff += take
+        }
+        blood.dev.send_case_streams_until(fd, seen.reply.results, limits.chunk_bytes, deadline_ns)?
+    }
+    let restored = (try std.os.fcntl_nonblocking(fd, false)).is_ok()
+    if write_res is .Err(e) { fail e }
+    if !restored { fail decline("worker socket blocking") }
+}
+
+priv fn send_observed_reply_with(fd: i32, seen: ObservedReply, limits: blood.dev.ReplyLimits, entered_chunk: u64) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    // Share one monotonic deadline (`blood.dev.reply_send_ms(3u64)` = 35s: three 10s receiver
+    // phases plus 5s slack) across the reply stream so a stalled reader cannot hold `.busy`.
+    send_observed_reply_with_timeout(fd, seen, limits, entered_chunk, blood.dev.reply_send_ms(3u64))?
+}
+
+/// Stream an `ObservedReply` as an `ObservedReplyHead`, bounded `WorkerCaseHead` and `entered`
+/// witness batches, and raw `<= 4 MiB` coalesced byte chunks so combined captures across a batch
+/// (up to `std.sys.MAX_CAPTURE_BYTES` per stream) never overflow `blood.dev.MAX_PACKET_BYTES`
+/// (16 MiB).
+priv fn send_observed_reply(fd: i32, seen: ObservedReply) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    send_observed_reply_with(fd, seen, blood.dev.default_reply_limits(), REPLY_ENTERED_CHUNK)?
+}
+
+priv fn receive_witness_bytes(fd: i32, n: u64, deadline: u64, cap_ms: i32) -> Vec<u8> needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let (ms, _) = blood.dev.remaining_idle_ms_at(std.rt.monotonic_ns(), .Some(deadline), cap_ms)
+    if ms <= 0i32 { fail decline("timed out waiting for test witnesses") }
+    try { blood.dev.receive_bytes(fd, n, ms)? } catch {
+        bind.TooLarge { len, limit } => fail decline("dev packet too large ($len > $limit)"),
+        blood.dev.Fallback { reason } => fail decline(reason),
+    }
+}
+
+priv fn receive_entered_stream(fd: i32, expected: u64, timeout_ms: i32) -> Vec<u64> needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if timeout_ms <= 0i32 { fail decline("timed out waiting for test witnesses") }
+    let deadline = blood.dev.deadline_after_ms(timeout_ms.to_u64())
+    let entered: Vec<u64> = Vec.with_capacity(std.num.min<u64>(expected, REPLY_ENTERED_CHUNK))
+    while entered.len() < expected {
+        let len = std.bytes.load_u64_le(receive_witness_bytes(fd, 8u64, deadline, timeout_ms)?.view_of(), 0u64)
+        let part: Vec<u64> = blood.dev.decode<Vec<u64>>(receive_witness_bytes(fd, len, deadline, timeout_ms)?.view_of())?
+        if part.len() == 0u64 || part.len() > expected - entered.len() { fail decline("incomplete test witnesses") }
+        for w in part { entered.push(w) }
+    }
+    entered
+}
+
+priv fn receive_observed_reply_with(fd: i32, expected: u64, head_ms: i32, limits: blood.dev.ReplyLimits) -> ObservedReply needs { std.os.Libc } fails { blood.dev.Fallback } {
+    blood.dev.validate_receive_limits(limits.chunk_bytes, limits.max_stream_bytes)?
+    let head: blood.dev.WorkerReplyHead = match receive<ObservedReplyHead>(fd, head_ms)? {
+        .Reply(h) => h
+        .Failed(reason) => fail decline(reason)
+    }
+    if head.count != expected { fail decline("incomplete test window") }
+    let heads = try { blood.dev.receive_case_heads(fd, expected, blood.dev.REPLY_STREAM_MS)? } catch {
+        bind.TooLarge { len, limit } => fail decline("dev packet too large ($len > $limit)"),
+        std.Malformed { at } => fail decline("malformed dev packet at $at"),
+        blood.dev.Fallback { reason } => fail decline(reason),
+    }
+    let entered = receive_entered_stream(fd, expected, blood.dev.REPLY_STREAM_MS)?
+    let results = try { blood.dev.receive_case_results(fd, heads, blood.dev.REPLY_STREAM_MS, limits.chunk_bytes, limits.max_stream_bytes)? } catch {
+        bind.TooLarge { len, limit } => fail decline("dev packet too large: worker output stream ($len > $limit)"),
+        blood.dev.Fallback { reason } => fail decline(reason),
+    }
+    ObservedReply {
+        reply: blood.dev.WorkerReply { pid: head.pid, results, run_ns: head.run_ns },
+        entered,
+    }
+}
+
+priv fn receive_observed_reply(fd: i32, expected: u64, head_ms: i32) -> ObservedReply needs { std.os.Libc } fails { blood.dev.Fallback } { receive_observed_reply_with(fd, expected, head_ms, blood.dev.default_reply_limits())? }
+
+fn spawn_worker(listener: i32, exe: str, image: Image, path: str, idle_ms: i32) needs { std.sys.ProcSys } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("Linux worker") }
+    let bound_st = provide { std.os.Libc } { std.os.lstat(path) ?? fail decline("stat bound worker") }
+    let argv: Vec<str> = [exe.clone(), WORKER_FLAG.clone(), image.root.clone(), image.provider.hex(), path.clone()]
+    // fork inherits both sigaltstack and signal dispositions. Start the supervisor with
+    // neither; the provider initializer in each child reads *that child's* BLOOD_BACKTRACE
+    // after installing its environment. Forward only `BLOOD_WORKER_IDLE_MS` (test children
+    // call `clearenv()` before installing `cmd.env`).
+    let env: Vec<str> = ["BLOOD_BACKTRACE=0", "BLOOD_WORKER_IDLE_MS=$idle_ms", "BLOOD_WORKER_INO=${std.sys.stat_ino(bound_st)}"]
+    blood.dev.spawn_detached_worker(exe, argv, env, listener)?
+}
+
+@derive(Copy)
+enum DialMode { Fast, Locked }
+
+priv fn connect_in(dir: str, image: Image, mode: DialMode, cap: u64, idle_ms: i32) -> i32 needs { std.os.Libc, LocalSys, std.sys.Fs } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("Linux worker") }
+    check_private_dir(image.root)?
+    let exe = host_exe()?
+    let path = endpoint_in(dir, exe, image.root, image.provider)?
+    // Reject a bad path before unlinking a stale endpoint.
+    if path.len == 0u64 || path.len > std.os.UNIX_PATH_MAX || path.contains("\0") { fail decline("worker socket path") }
+    if mode is .Fast && blood.dev.dial_worker_attempt(path) is .Connected(fd) { return fd }
+    // Serialize only the initial bind and pool eviction, never execution or user I/O.
+    // Lock order is strictly `<path>.lock` -> `<dir>/pool.lock`.
+    // Only unlink and respawn on ENOENT/ECONNREFUSED; a backlog-full EAGAIN belongs to a live worker.
+    let (stage, leaf) = open_private_stage_parent(path, "worker lock")?
+    defer blood.host.StageDir.close(move stage)
+    let lock = lock_private_within(stage, "$leaf.lock", PATH_LOCK_WAIT_MS, "worker lock")?
+    defer blood.host.Lock.release(move lock)
+    match blood.dev.dial_worker_with_backoff(path) {
+        .Connected(fd) => return fd
+        .Absent => ()
+        .Busy => fail decline("worker socket busy")
+        .Failed(why) => fail decline(why)
+    }
+    let pool_lock = lock_private_within(stage, "pool.lock", POOL_LOCK_WAIT_MS, "worker pool lock")?
+    defer blood.host.Lock.release(move pool_lock)
+    match blood.dev.dial_worker_with_backoff(path) {
+        .Connected(fd) => return fd
+        .Absent => ()
+        .Busy => fail decline("worker socket busy")
+        .Failed(why) => fail decline(why)
+    }
+    verify_provider_layer1(image.root, image.provider)?
+    let (_, has_cap) = if cap == 0u64 {
+        // A zero cap disables eviction but still sweeps stale entries and orphan `.busy` files.
+        (evict_lru_in(dir, path, cap), true)
+    } else {
+        sweep_and_evict_in(dir, path, cap)
+    }
+    if !has_cap { fail decline("worker pool busy") }
+    remove_stale_socket_sidecars(path)?
+    let listener_fd: std.os.Fd = std.os.unix_listen(path, 16) ?? fail decline("bind worker")
+    let listener: i32 = std.os.into_raw(move listener_fd)
+    defer std.sys.close_raw(listener)
+    try { provide { std.sys.ProcSys } { spawn_worker(listener, exe, image, path, idle_ms)? } } catch {
+        e => { remove_stale_socket_sidecars(path) ?? (); fail e }
+    }
+    blood.dev.dial_worker(path)?
+}
+
+priv fn connect(image: Image, mode: DialMode, idle_ms: i32) -> i32 needs { std.os.Libc, LocalSys, std.sys.Fs } fails { blood.dev.Fallback } {
+    connect_in(worker_dir()?, image, mode, worker_pool_cap(), idle_ms)?
+}

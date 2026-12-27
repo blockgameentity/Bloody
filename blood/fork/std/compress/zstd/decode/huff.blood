@@ -1,0 +1,985 @@
+/// Dual-mode Huffman table decoding and 1-/4-stream Huffman decompressors.
+namespace std.compress.zstd
+
+/// Dual-mode Huffman table:
+/// - `rows`: 4 KiB L1-resident 11-bit 1-symbol table `nb | (sym << 8)`.
+/// - `rows2`: 16 KiB lazy 12-bit 2-symbol table `tot_bits | (out_bits << 8) | ((s1 | (s2 << 8)) << 16)`,
+///   built on demand for low-entropy 4-stream blocks (`>= 16384` B, or `>= 2048` B when already cached, `rem_s * 16 <= size * 10`, `<= 5.0` bits/sym) and cached across `kind == 3` blocks.
+priv struct Huff {
+    priv log: u64
+    priv rows: buf<u16>
+    priv rows2: buf<u32> = std.buf.new<u32>()
+    priv has_rows2: bool = false
+}
+
+@overflow(wrap)
+priv fn huff_read(input: [u8], mut at: u64, min_rem: u64, mut table: Huff) fails { Error } {
+    if at >= input.len { fail Error.Truncated }
+    let header: u64 = input[at].to_u64()
+    at = at + 1u64
+    let weights: [u8; 256] = [0u8; 256]
+    let wcount: [u16; 16] = [0u16; 16]
+    let w_len: u64 = 0u64
+    if header >= 128u64 {
+        let count: u64 = header - 127u64
+        let nbytes: u64 = (count + 1u64) >> 1u64
+        if nbytes > input.len - at { fail Error.Truncated }
+        for i in 0..nbytes {
+            let byte: u64 = input[at + i].to_u64()
+            let hi: u64 = byte >> 4u64
+            if hi > 11u64 { fail Error.Corrupt }
+            weights[w_len & 255u64] = hi.to_u8()
+            wcount[hi & 15u64] = wcount[hi & 15u64] + 1u16
+            w_len = w_len + 1u64
+            if w_len < count {
+                let lo: u64 = byte & 15u64
+                if lo > 11u64 { fail Error.Corrupt }
+                weights[w_len & 255u64] = lo.to_u8()
+                wcount[lo & 15u64] = wcount[lo & 15u64] + 1u16
+                w_len = w_len + 1u64
+            }
+        }
+        at = at + nbytes
+    } else {
+        if header > input.len - at { fail Error.Truncated }
+        let end: u64 = at + header
+        let counts: [i16; 64] = [0i16; 64]
+        let (acc, count_len): (u64, u64) = fse_read_counts_i16(input[..end], mut at, 11u64, 6u64, mut counts)?
+        if acc < 5u64 || acc > 6u64 || count_len > 12u64 { fail Error.Corrupt }
+        let fsize: u64 = 1u64 << (acc & 15u64)
+        let fsize_i: i64 = fsize.to_i64()
+        let fsyms: [u8; 64] = [0u8; 64]
+        let fnext: [u16; 16] = [0u16; 16]
+        let fspread: [u8; 72] = [0u8; 72]
+        let fsum: u64 = 0u64
+        let factive: u64 = 0u64
+        let fhigh: u64 = fsize
+        let fsp: u64 = 0u64
+        let fsv: u64 = 0u64
+        for sym in 0..count_len {
+            let c: i64 = counts[sym & 15u64].to_i64()
+            if c < -1i64 || c > fsize_i { fail Error.Corrupt }
+            if c == -1i64 {
+                fhigh = fhigh - 1u64
+                fsyms[fhigh & 63u64] = sym.to_u8()
+                fnext[sym & 15u64] = ((fsize << 1u64) + 1u64).to_u16()
+                factive = factive + 1u64
+                fsum = fsum + 1u64
+            } else {
+                let c_u: u64 = c.to_u64()
+                fnext[sym & 15u64] = ((fsize << 1u64) + c_u).to_u16()
+                factive = factive + (if c_u > 0u64 { 1u64 } else { 0u64 })
+                fsum = fsum + c_u
+                if fsp <= 64u64 {
+                    std.bytes.store_u64_le_slice(mut fspread, fsp, fsv)
+                    let k: u64 = 8u64
+                    while k < c_u && fsp + k <= 64u64 {
+                        std.bytes.store_u64_le_slice(mut fspread, fsp + k, fsv)
+                        k = k + 8u64
+                    }
+                }
+                fsp = fsp + c_u
+            }
+            fsv = fsv + 0x0101_0101_0101_0101u64
+        }
+        if fsum != fsize || factive < 2u64 { fail Error.Corrupt }
+        let fstep: u64 = (fsize >> 1u64) + (fsize >> 3u64) + 3u64
+        let fmask: u64 = fsize - 1u64
+        let fpos: u64 = 0u64
+        let ftbl: [u32; 64] = [0u32; 64]
+        if fsize <= 64u64 {
+            if fhigh == fsize {
+                let finv: u64 = if acc == 5u64 { 7u64 } else { 3u64 }
+                let fsp2: u64 = 0u64
+                for i in 0..fsize {
+                    let sym: u64 = fspread[fsp2 & 63u64].to_u64() & 15u64
+                    fsp2 = (fsp2 + finv) & fmask
+                    let n: u64 = fnext[sym].to_u64()
+                    fnext[sym] = (n + 1u64).to_u16()
+                    ftbl[i] = (sym | (FSE_PACK_LUT64[n & 255u64] >> 32u64)).to_u32()
+                }
+            } else {
+                for s2 in 0..fhigh {
+                    fsyms[fpos & 63u64] = fspread[s2 & 63u64]
+                    fpos = (fpos + fstep) & fmask
+                    while fpos >= fhigh { fpos = (fpos + fstep) & fmask }
+                }
+                if fpos != 0u64 { fail Error.Corrupt }
+                for i in 0..fsize {
+                    let sym: u64 = fsyms[i].to_u64() & 15u64
+                    let n: u64 = fnext[sym].to_u64()
+                    fnext[sym] = (n + 1u64).to_u16()
+                    ftbl[i] = (sym | (FSE_PACK_LUT64[n & 255u64] >> 32u64)).to_u32()
+                }
+            }
+        }
+        let stream: [u8] = input[at..end]
+        let slen: u64 = stream.len
+        let br: RevBits = RevBits { bits: 0u64, ptr: 0u64, bc: 0u64 }
+        let first: u64 = 0u64
+        let second: u64 = 0u64
+        if slen >= 8u64 {
+            let wcount2: [u16; 16] = [0u16; 16]
+            let last: u64 = stream[slen - 1u64].to_u64()
+            if last == 0u64 { fail Error.Corrupt }
+            let pad: u64 = last.leading_zeros() - 55u64
+            let slim: u64 = slen - 8u64
+            let ptr: u64 = slim
+            let bits: u64 = std.bytes.load_u64_le(stream, slim)
+            let amask: u64 = fmask
+            let bc: u64 = pad + acc
+            first = (bits >> ((64u64 - bc) & 63u64)) & amask
+            bc = bc + acc
+            second = (bits >> ((64u64 - bc) & 63u64)) & amask
+            while ptr >= 7u64 && ptr <= slim && w_len <= 244u64 {
+                ptr = ptr - ((bc >> 3u64) & 7u64)
+                let rb: u64 = 64u64 - (bc & 7u64)
+                bits = std.bytes.load_u64_le(stream, ptr)
+                let e1: u64 = ftbl[first & 63u64].to_u64(); let w1: u64 = e1 & 15u64; wcount[w1] = wcount[w1] + 1u16; weights[w_len] = w1.to_u8()
+                let nb1: u64 = (e1 >> 8u64) & 15u64; rb = rb - nb1; first = (e1 >> 16u64) + ((bits >> (rb & 63u64)) & ((1u64 << nb1) - 1u64))
+                let e2: u64 = ftbl[second & 63u64].to_u64(); let w2: u64 = e2 & 15u64; wcount2[w2] = wcount2[w2] + 1u16; weights[w_len + 1u64] = w2.to_u8()
+                let nb2: u64 = (e2 >> 8u64) & 15u64; rb = rb - nb2; second = (e2 >> 16u64) + ((bits >> (rb & 63u64)) & ((1u64 << nb2) - 1u64))
+                e1 = ftbl[first & 63u64].to_u64(); w1 = e1 & 15u64; wcount[w1] = wcount[w1] + 1u16; weights[w_len + 2u64] = w1.to_u8()
+                nb1 = (e1 >> 8u64) & 15u64; rb = rb - nb1; first = (e1 >> 16u64) + ((bits >> (rb & 63u64)) & ((1u64 << nb1) - 1u64))
+                e2 = ftbl[second & 63u64].to_u64(); w2 = e2 & 15u64; wcount2[w2] = wcount2[w2] + 1u16; weights[w_len + 3u64] = w2.to_u8()
+                nb2 = (e2 >> 8u64) & 15u64; rb = rb - nb2; second = (e2 >> 16u64) + ((bits >> (rb & 63u64)) & ((1u64 << nb2) - 1u64))
+                e1 = ftbl[first & 63u64].to_u64(); w1 = e1 & 15u64; wcount[w1] = wcount[w1] + 1u16; weights[w_len + 4u64] = w1.to_u8()
+                nb1 = (e1 >> 8u64) & 15u64; rb = rb - nb1; first = (e1 >> 16u64) + ((bits >> (rb & 63u64)) & ((1u64 << nb1) - 1u64))
+                e2 = ftbl[second & 63u64].to_u64(); w2 = e2 & 15u64; wcount2[w2] = wcount2[w2] + 1u16; weights[w_len + 5u64] = w2.to_u8()
+                nb2 = (e2 >> 8u64) & 15u64; rb = rb - nb2; second = (e2 >> 16u64) + ((bits >> (rb & 63u64)) & ((1u64 << nb2) - 1u64))
+                e1 = ftbl[first & 63u64].to_u64(); w1 = e1 & 15u64; wcount[w1] = wcount[w1] + 1u16; weights[w_len + 6u64] = w1.to_u8()
+                nb1 = (e1 >> 8u64) & 15u64; rb = rb - nb1; first = (e1 >> 16u64) + ((bits >> (rb & 63u64)) & ((1u64 << nb1) - 1u64))
+                e2 = ftbl[second & 63u64].to_u64(); w2 = e2 & 15u64; wcount2[w2] = wcount2[w2] + 1u16; weights[w_len + 7u64] = w2.to_u8()
+                nb2 = (e2 >> 8u64) & 15u64; rb = rb - nb2; second = (e2 >> 16u64) + ((bits >> (rb & 63u64)) & ((1u64 << nb2) - 1u64))
+                w_len = w_len + 8u64
+                bc = 64u64 - rb
+            }
+            loop {
+                if bc > 48u64 {
+                    let skip: u64 = bc >> 3u64
+                    if ptr < skip { break }
+                    ptr = ptr - skip
+                    bc = bc & 7u64
+                    if ptr > slim { break }
+                    bits = std.bytes.load_u64_le(stream, ptr)
+                }
+                if w_len >= 253u64 { fail Error.Corrupt }
+                let e1: u64 = ftbl[first & 63u64].to_u64()
+                let w1: u64 = e1 & 15u64
+                weights[w_len] = w1.to_u8()
+                wcount[w1] = wcount[w1] + 1u16
+                let nb1: u64 = (e1 >> 8u64) & 15u64
+                let rb1: u64 = 0u64 - (bc + nb1)
+                first = (e1 >> 16u64) + ((bits >> (rb1 & 63u64)) & ((1u64 << nb1) - 1u64))
+                let e2: u64 = ftbl[second & 63u64].to_u64()
+                let w2: u64 = e2 & 15u64
+                weights[w_len + 1u64] = w2.to_u8()
+                wcount[w2] = wcount[w2] + 1u16
+                w_len = w_len + 2u64
+                let nb2: u64 = (e2 >> 8u64) & 15u64
+                let rb2: u64 = rb1 - nb2
+                second = (e2 >> 16u64) + ((bits >> (rb2 & 63u64)) & ((1u64 << nb2) - 1u64))
+                bc = 0u64 - rb2
+            }
+            for w in 1u64..12u64 { wcount[w] = wcount[w] + wcount2[w] }
+            br = RevBits { bits: bits, ptr: ptr, bc: bc }
+        } else {
+            br = rev_init(stream)?
+            first = rev_read_checked(stream, mut br, acc)?
+            second = rev_read_checked(stream, mut br, acc)?
+        }
+        let t_bits: u64 = br.bits
+        let t_ptr: u64 = br.ptr
+        let t_bc: u64 = br.bc
+        let t_slim: u64 = if slen >= 8u64 { slen - 8u64 } else { 0u64 }
+        loop {
+            if w_len >= 254u64 { fail Error.Corrupt }
+            let e1: u64 = ftbl[first & 63u64].to_u64()
+            let w1: u64 = e1 & 15u64
+            weights[w_len] = w1.to_u8()
+            wcount[w1] = wcount[w1] + 1u16
+            w_len = w_len + 1u64
+            let nb: u64 = (e1 >> 8u64) & 15u64
+            if t_ptr != 0u64 && slen >= 8u64 {
+                let skip: u64 = t_bc >> 3u64
+                if t_ptr >= skip {
+                    let np: u64 = t_ptr - skip
+                    if np <= t_slim {
+                        t_ptr = np; t_bc = t_bc & 7u64; t_bits = std.bytes.load_u64_le(stream, t_ptr)
+                    }
+                } else {
+                    t_bc = t_bc - (t_ptr << 3u64); t_ptr = 0u64; t_bits = std.bytes.load_u64_le(stream, 0u64)
+                }
+            }
+            if nb > (t_ptr << 3u64) + (64u64 - t_bc) {
+                let w2: u64 = ftbl[second & 63u64].to_u64() & 15u64
+                weights[w_len] = w2.to_u8()
+                wcount[w2] = wcount[w2] + 1u16
+                w_len = w_len + 1u64
+                break
+            }
+            t_bc = t_bc + nb
+            let next_st: u64 = (e1 >> 16u64) + ((t_bits >> ((64u64 - t_bc) & 63u64)) & ((1u64 << nb) - 1u64))
+            first = second
+            second = next_st
+        }
+        at = end
+    }
+    let total: u64 = 0u64
+    for w in 1..12u64 {
+        total = total + (wcount[w & 15u64].to_u64() << ((w - 1u64) & 15u64))
+    }
+    if total == 0u64 { fail Error.Corrupt }
+    let depth: u64 = log2(total) + 1u64
+    if depth > 11u64 { fail Error.Corrupt }
+    let left: u64 = (1u64 << (depth & 15u64)) - total
+    if (left & (left - 1u64)) != 0u64 { fail Error.Corrupt }
+    let last_w: u64 = log2(left) + 1u64
+    weights[w_len & 255u64] = last_w.to_u8()
+    wcount[last_w & 15u64] = wcount[last_w & 15u64] + 1u16
+    w_len = w_len + 1u64
+    let wc1: u64 = wcount[1].to_u64()
+    if wc1 < 2u64 || (wc1 & 1u64) != 0u64 { fail Error.Corrupt }
+    let off: [u16; 16] = [0u16; 16]
+    off[0] = 256u16
+    let cur_off: u64 = 0u64
+    for w in 1..(depth + 1u64) {
+        let wc: u64 = wcount[w & 15u64].to_u64()
+        off[w & 15u64] = cur_off.to_u16()
+        cur_off = cur_off + wc
+    }
+    if input.len - at < min_rem { fail Error.Truncated }
+    // Counting-sort symbols by weight (weight 0 routed to discard half [256..511]) so each weight's fill is a tight, uniform-stride loop.
+    let sorted: [u8; 512] = [0u8; 512]
+    let symbol: u64 = 0u64
+    let w_lim8: u64 = if w_len <= 256u64 { w_len & 504u64 } else { 0u64 }
+    while symbol < w_lim8 {
+        let ww: u64 = std.bytes.load_u64_le(weights, symbol)
+        if ww != 0u64 {
+            let w0: u64 = ww & 15u64; let d0: u64 = off[w0].to_u64(); sorted[d0 & 511u64] = symbol.to_u8(); off[w0] = (d0 + 1u64).to_u16()
+            let w1: u64 = (ww >> 8u64) & 15u64; let d1: u64 = off[w1].to_u64(); sorted[d1 & 511u64] = (symbol + 1u64).to_u8(); off[w1] = (d1 + 1u64).to_u16()
+            let w2: u64 = (ww >> 16u64) & 15u64; let d2: u64 = off[w2].to_u64(); sorted[d2 & 511u64] = (symbol + 2u64).to_u8(); off[w2] = (d2 + 1u64).to_u16()
+            let w3: u64 = (ww >> 24u64) & 15u64; let d3: u64 = off[w3].to_u64(); sorted[d3 & 511u64] = (symbol + 3u64).to_u8(); off[w3] = (d3 + 1u64).to_u16()
+            let w4: u64 = (ww >> 32u64) & 15u64; let d4: u64 = off[w4].to_u64(); sorted[d4 & 511u64] = (symbol + 4u64).to_u8(); off[w4] = (d4 + 1u64).to_u16()
+            let w5: u64 = (ww >> 40u64) & 15u64; let d5: u64 = off[w5].to_u64(); sorted[d5 & 511u64] = (symbol + 5u64).to_u8(); off[w5] = (d5 + 1u64).to_u16()
+            let w6: u64 = (ww >> 48u64) & 15u64; let d6: u64 = off[w6].to_u64(); sorted[d6 & 511u64] = (symbol + 6u64).to_u8(); off[w6] = (d6 + 1u64).to_u16()
+            let w7: u64 = (ww >> 56u64) & 15u64; let d7: u64 = off[w7].to_u64(); sorted[d7 & 511u64] = (symbol + 7u64).to_u8(); off[w7] = (d7 + 1u64).to_u16()
+        }
+        symbol = symbol + 8u64
+    }
+    while symbol < w_len {
+        let w: u64 = weights[symbol & 255u64].to_u64() & 15u64
+        let dst_idx: u64 = off[w].to_u64()
+        sorted[dst_idx & 511u64] = symbol.to_u8()
+        off[w] = (dst_idx + 1u64).to_u16()
+        symbol = symbol + 1u64
+    }
+    if table.rows.len() < 2048u64 { huff_grow_rows(mut table) }
+    let hr: [u16] = table.rows.slice_mut(0, 2048u64)
+    let scale: u64 = 11u64 - depth
+    let dp1: u64 = depth + 1u64
+    let pos: u64 = 0u64
+    let s_start: u64 = 0u64
+    for w in 1..(depth + 1u64) {
+        let wc: u64 = wcount[w & 15u64].to_u64()
+        let s_end: u64 = s_start + wc
+        let fill: u64 = 1u64 << ((w - 1u64 + scale) & 15u64)
+        let nb: u64 = dp1 - w
+        if wc > 0u64 {
+            if fill == 1u64 {
+                let p0: u64 = pos
+                if wc <= 2048u64 && p0 <= 2048u64 - wc {
+                    for j in 0..wc {
+                        hr[p0 + j] = (nb | (sorted[(s_start + j) & 255u64].to_u64() << 8u64)).to_u16()
+                    }
+                    pos = p0 + wc
+                }
+            } else if fill == 2u64 {
+                let p0: u64 = pos
+                if wc <= 1024u64 && p0 <= 2048u64 - (wc << 1u64) {
+                    for j in 0..wc {
+                        let e: u16 = (nb | (sorted[(s_start + j) & 255u64].to_u64() << 8u64)).to_u16()
+                        let p: u64 = p0 + (j << 1u64)
+                        hr[p] = e; hr[p + 1u64] = e
+                    }
+                    pos = p0 + (wc << 1u64)
+                }
+            } else if fill == 4u64 {
+                let p0: u64 = pos
+                if wc <= 512u64 && p0 <= 2048u64 - (wc << 2u64) {
+                    for j in 0..wc {
+                        let e: u16 = (nb | (sorted[(s_start + j) & 255u64].to_u64() << 8u64)).to_u16()
+                        let p: u64 = p0 + (j << 2u64)
+                        hr[p] = e; hr[p + 1u64] = e; hr[p + 2u64] = e; hr[p + 3u64] = e
+                    }
+                    pos = p0 + (wc << 2u64)
+                }
+            } else if fill == 8u64 {
+                let p0: u64 = pos
+                if wc <= 256u64 && p0 <= 2048u64 - (wc << 3u64) {
+                    for j in 0..wc {
+                        let e: u16 = (nb | (sorted[(s_start + j) & 255u64].to_u64() << 8u64)).to_u16()
+                        let p: u64 = p0 + (j << 3u64)
+                        hr[p] = e; hr[p + 1u64] = e; hr[p + 2u64] = e; hr[p + 3u64] = e
+                        hr[p + 4u64] = e; hr[p + 5u64] = e; hr[p + 6u64] = e; hr[p + 7u64] = e
+                    }
+                    pos = p0 + (wc << 3u64)
+                }
+            } else if fill == 16u64 {
+                let p0: u64 = pos
+                if wc <= 128u64 && p0 <= 2048u64 - (wc << 4u64) {
+                    for j in 0..wc {
+                        let e: u16 = (nb | (sorted[(s_start + j) & 255u64].to_u64() << 8u64)).to_u16()
+                        std.simd.u16x16.store_slice(std.simd.u16x16.splat(e), mut hr, p0 + (j << 4u64))
+                    }
+                    pos = p0 + (wc << 4u64)
+                }
+            } else if fill == 32u64 {
+                let p0: u64 = pos
+                if wc <= 64u64 && p0 <= 2048u64 - (wc << 5u64) {
+                    for j in 0..wc {
+                        let e: u16 = (nb | (sorted[(s_start + j) & 255u64].to_u64() << 8u64)).to_u16()
+                        let v: simd<u16, 16> = std.simd.u16x16.splat(e)
+                        let p: u64 = p0 + (j << 5u64)
+                        std.simd.u16x16.store_slice(v, mut hr, p)
+                        std.simd.u16x16.store_slice(v, mut hr, p + 16u64)
+                    }
+                    pos = p0 + (wc << 5u64)
+                }
+            } else if fill == 64u64 {
+                let p0: u64 = pos
+                if wc <= 32u64 && p0 <= 2048u64 - (wc << 6u64) {
+                    for j in 0..wc {
+                        let e: u16 = (nb | (sorted[(s_start + j) & 255u64].to_u64() << 8u64)).to_u16()
+                        let v: simd<u16, 16> = std.simd.u16x16.splat(e)
+                        let p: u64 = p0 + (j << 6u64)
+                        std.simd.u16x16.store_slice(v, mut hr, p)
+                        std.simd.u16x16.store_slice(v, mut hr, p + 16u64)
+                        std.simd.u16x16.store_slice(v, mut hr, p + 32u64)
+                        std.simd.u16x16.store_slice(v, mut hr, p + 48u64)
+                    }
+                    pos = p0 + (wc << 6u64)
+                }
+            } else if fill == 128u64 {
+                let p0: u64 = pos
+                if wc <= 16u64 && p0 <= 2048u64 - (wc << 7u64) {
+                    for j in 0..wc {
+                        let e: u16 = (nb | (sorted[(s_start + j) & 255u64].to_u64() << 8u64)).to_u16()
+                        let v: simd<u16, 16> = std.simd.u16x16.splat(e)
+                        let p: u64 = p0 + (j << 7u64)
+                        std.simd.u16x16.store_slice(v, mut hr, p)
+                        std.simd.u16x16.store_slice(v, mut hr, p + 16u64)
+                        std.simd.u16x16.store_slice(v, mut hr, p + 32u64)
+                        std.simd.u16x16.store_slice(v, mut hr, p + 48u64)
+                        std.simd.u16x16.store_slice(v, mut hr, p + 64u64)
+                        std.simd.u16x16.store_slice(v, mut hr, p + 80u64)
+                        std.simd.u16x16.store_slice(v, mut hr, p + 96u64)
+                        std.simd.u16x16.store_slice(v, mut hr, p + 112u64)
+                    }
+                    pos = p0 + (wc << 7u64)
+                }
+            } else {
+                for k in s_start..s_end {
+                    let e: u16 = (nb | (sorted[k & 255u64].to_u64() << 8u64)).to_u16()
+                    let v: simd<u16, 16> = std.simd.u16x16.splat(e)
+                    let j: u64 = 0u64
+                    while j + 128u64 <= fill && pos + j <= 1920u64 {
+                        std.simd.u16x16.store_slice(v, mut hr, pos + j)
+                        std.simd.u16x16.store_slice(v, mut hr, pos + j + 16u64)
+                        std.simd.u16x16.store_slice(v, mut hr, pos + j + 32u64)
+                        std.simd.u16x16.store_slice(v, mut hr, pos + j + 48u64)
+                        std.simd.u16x16.store_slice(v, mut hr, pos + j + 64u64)
+                        std.simd.u16x16.store_slice(v, mut hr, pos + j + 80u64)
+                        std.simd.u16x16.store_slice(v, mut hr, pos + j + 96u64)
+                        std.simd.u16x16.store_slice(v, mut hr, pos + j + 112u64)
+                        j = j + 128u64
+                    }
+                    pos = pos + fill
+                }
+            }
+        }
+        s_start = s_end
+    }
+    table.log = depth
+    table.has_rows2 = false
+}
+
+@overflow(wrap)
+priv fn huff_ensure_rows2(mut table: Huff) {
+    if table.has_rows2 || table.rows.len() < 2048u64 { return }
+    if table.rows2.len() < 4096u64 { huff_grow_rows2(mut table) }
+    if table.rows2.len() < 4096u64 { return }
+    let hr1: [u16] = table.rows.slice(0, 2048u64)
+    let hr2: [u32] = table.rows2.slice_mut(0, 4096u64)
+    if hr1.len >= 2048u64 && hr2.len >= 4096u64 {
+        let min_l: u64 = hr1[2047u64].to_u64() & 15u64
+        if min_l == 0u64 || min_l > 11u64 { return }
+        let pos1: u64 = 0u64
+        while pos1 < 2048u64 {
+            let e1: u64 = hr1[pos1 & 2047u64].to_u64()
+            let l1: u64 = e1 & 15u64
+            if l1 == 0u64 || l1 > 11u64 { return }
+            let s1: u64 = e1 >> 8u64
+            let rem1: u64 = 12u64 - l1
+            let fill1: u64 = 1u64 << ((11u64 - l1) & 15u64)
+            let fill12: u64 = fill1 << 1u64
+            let pos: u64 = pos1 << 1u64
+            let ent1: u32 = (l1 | (8u64 << 8u64) | (s1 << 16u64)).to_u32()
+            if min_l > rem1 {
+                if pos <= 4096u64 && fill12 <= 4096u64 - pos {
+                    for k in 0..fill12 { hr2[pos + k] = ent1 }
+                }
+                pos1 = pos1 + fill1
+                continue
+            }
+            let base_ent2: u64 = (16u64 << 8u64) | (s1 << 16u64)
+            let sh: u64 = (l1 - 1u64) & 15u64
+            let j: u64 = 0u64
+            while j < fill12 {
+                let e2: u64 = hr1[(j << sh) & 2047u64].to_u64()
+                let l2: u64 = e2 & 15u64
+                if l2 > 0u64 && l2 <= rem1 {
+                    let s2: u64 = e2 >> 8u64
+                    let run: u64 = 1u64 << ((rem1 - l2) & 15u64)
+                    let ent: u32 = (base_ent2 | (l1 + l2) | (s2 << 24u64)).to_u32()
+                    let dst_at: u64 = pos + j
+                    if dst_at <= 4096u64 && run <= 4096u64 - dst_at {
+                        for k in 0..run { hr2[dst_at + k] = ent }
+                    }
+                    j = j + run
+                } else {
+                    hr2[(pos + j) & 4095u64] = ent1
+                    j = j + 1u64
+                }
+            }
+            pos1 = pos1 + fill1
+        }
+        table.has_rows2 = true
+    }
+}
+
+@overflow(wrap)
+priv fn huff_tail(
+    input: [u8], count: u64, i0: u64, br0: RevBits, log: u64,
+    rows: [u16], mut dst: [u8], out_at: u64,
+) fails { Error } {
+    if log == 0 || log > 11 || rows.len() < 2048u64 { fail Error.Corrupt }
+    if out_at > dst.len() || count > dst.len() - out_at { fail Error.Corrupt }
+    let tbl: [u16] = rows[0..2048u64]
+    let i: u64 = i0
+    let bits: u64 = br0.bits
+    let ptr: u64 = br0.ptr
+    let bc: u64 = br0.bc
+    let ilen: u64 = input.len()
+    if count >= 5u64 && ilen >= 16u64 && bc <= 64u64
+        && ptr >= 8u64 && ptr <= ilen - 8u64
+        && dst.len() <= 1_073_741_824u64 && out_at <= dst.len() - count {
+        let slim: u64 = ilen - 8u64
+        let lim_i: u64 = count - 5u64
+        let p: u64 = ptr - (bc >> 3u64)
+        let rbc: u64 = bc & 7u64
+        while i <= lim_i && p >= 8u64 && p <= slim {
+            let k: u64 = std.bytes.load_u64_le(input, p) << rbc
+            let e1: u64 = tbl[k >> 53u64].to_u64(); k = k << (e1 & 63u64); dst[out_at + i] = (e1 >> 8u64).to_u8()
+            let e2: u64 = tbl[k >> 53u64].to_u64(); k = k << (e2 & 63u64); dst[out_at + i + 1u64] = (e2 >> 8u64).to_u8()
+            let e3: u64 = tbl[k >> 53u64].to_u64(); k = k << (e3 & 63u64); dst[out_at + i + 2u64] = (e3 >> 8u64).to_u8()
+            let e4: u64 = tbl[k >> 53u64].to_u64(); k = k << (e4 & 63u64); dst[out_at + i + 3u64] = (e4 >> 8u64).to_u8()
+            let e5: u64 = tbl[k >> 53u64].to_u64(); dst[out_at + i + 4u64] = (e5 >> 8u64).to_u8()
+            // Each entry has 1 <= nb <= 11 with bits 4..7 clear, so 5 * 11 = 55 <= 63 never carries into symbol bits.
+            let nb: u64 = rbc + ((e1 + e2 + e3 + e4 + e5) & 63u64)
+            p = p - (nb >> 3u64)
+            rbc = nb & 7u64
+            i = i + 5u64
+        }
+        if i > i0 && p <= slim {
+            ptr = p
+            bc = rbc
+            if ptr == 0u64 && i < count { bits = std.bytes.load_u64_le(input, p) }
+        }
+    }
+    if ilen >= 8u64 && bc <= 64u64 {
+        let slim: u64 = ilen - 8u64
+        while ptr > 0u64 && i < count {
+            let skip: u64 = bc >> 3u64
+            if ptr >= skip {
+                ptr = ptr - skip
+                bc = bc & 7u64
+                if ptr <= slim { bits = std.bytes.load_u64_le(input, ptr) } else { break }
+            } else {
+                bc = bc - (ptr << 3u64)
+                ptr = 0u64
+                bits = std.bytes.load_u64_le(input, 0u64)
+            }
+            if count >= 4u64 && i <= count - 4u64 && bc <= 20u64 {
+                let k: u64 = bits << (bc & 63u64)
+                while bc <= 20u64 && i <= count - 4u64 {
+                    let e1: u64 = tbl[k >> 53u64].to_u64(); k = k << (e1 & 63u64); dst[out_at + i] = (e1 >> 8u64).to_u8()
+                    let e2: u64 = tbl[k >> 53u64].to_u64(); k = k << (e2 & 63u64); dst[out_at + i + 1u64] = (e2 >> 8u64).to_u8()
+                    let e3: u64 = tbl[k >> 53u64].to_u64(); k = k << (e3 & 63u64); dst[out_at + i + 2u64] = (e3 >> 8u64).to_u8()
+                    let e4: u64 = tbl[k >> 53u64].to_u64(); k = k << (e4 & 63u64); dst[out_at + i + 3u64] = (e4 >> 8u64).to_u8()
+                    bc = bc + ((e1 + e2 + e3 + e4) & 63u64)
+                    i = i + 4u64
+                }
+            } else {
+                let lim_bc: u64 = 64u64 - log
+                while i < count && bc <= lim_bc {
+                    let e: u64 = tbl[(bits << (bc & 63u64)) >> 53u64].to_u64()
+                    bc = bc + (e & 15u64)
+                    dst[out_at + i] = (e >> 8u64).to_u8()
+                    i = i + 1u64
+                }
+                if ptr == 0u64 { break }
+            }
+        }
+    }
+    if ptr == 0u64 && bc <= 64u64 {
+        let k: u64 = if bc < 64u64 { bits << bc } else { 0u64 }
+        if count >= 4u64 {
+            let lim4: u64 = count - 4u64
+            while i <= lim4 && bc <= 20u64 {
+                let e1: u64 = tbl[k >> 53u64].to_u64(); k = k << (e1 & 63u64); dst[out_at + i] = (e1 >> 8u64).to_u8()
+                let e2: u64 = tbl[k >> 53u64].to_u64(); k = k << (e2 & 63u64); dst[out_at + i + 1u64] = (e2 >> 8u64).to_u8()
+                let e3: u64 = tbl[k >> 53u64].to_u64(); k = k << (e3 & 63u64); dst[out_at + i + 2u64] = (e3 >> 8u64).to_u8()
+                let e4: u64 = tbl[k >> 53u64].to_u64(); k = k << (e4 & 63u64); dst[out_at + i + 3u64] = (e4 >> 8u64).to_u8()
+                bc = bc + ((e1 + e2 + e3 + e4) & 63u64)
+                i = i + 4u64
+            }
+        }
+        while i < count {
+            let e: u64 = tbl[k >> 53u64].to_u64()
+            let nb: u64 = e & 15u64
+            if bc + nb > 64u64 { fail Error.Corrupt }
+            bc = bc + nb
+            k = k << (nb & 63u64)
+            dst[out_at + i] = (e >> 8u64).to_u8()
+            i = i + 1u64
+        }
+        if bc != 64u64 { fail Error.Corrupt }
+        return
+    }
+    if ptr != 0u64 || bc != 64u64 { fail Error.Corrupt }
+}
+
+@overflow(wrap)
+priv fn huff_stream(input: [u8], count: u64, log: u64, rows: [u16], mut dst: [u8], out_at: u64) fails { Error } {
+    if log == 0 || log > 11 || rows.len < 2048u64 { fail Error.Corrupt }
+    if out_at > dst.len || count > dst.len - out_at { fail Error.Corrupt }
+    huff_tail(input, count, 0, rev_init(input)?, log, rows, mut dst, out_at)?
+}
+
+/// 4-stream 2-symbol 64-bit-accumulated Huffman loop (`Depth=1`, zero inner bounds-check traps).
+@overflow(wrap)
+priv fn huff_4stream_2sym(
+    src: [u8], n1: u64, n2: u64, n3: u64, each: u64, last_n: u64,
+    log: u64, rows1: [u16], rows2: [u32], mut dst: [u8],
+) fails { Error } {
+    let dlen: u64 = dst.len
+    if log == 0 || log > 11 || rows1.len < 2048u64 || rows2.len < 4096u64 { fail Error.Corrupt }
+    let total_out: u64 = each * 3u64 + last_n
+    if each > BLOCK_MAX || last_n > each || total_out != dlen
+        || dlen.to_i64() < 0i64 || dlen > BLOCK_MAX
+        || src.len.to_i64() < 0i64 || src.len > BLOCK_MAX {
+        fail Error.Corrupt
+    }
+    let off2: u64 = n1
+    let off3: u64 = n1 + n2
+    let off4: u64 = off3 + n3
+    if n1 > BLOCK_MAX || n2 > BLOCK_MAX || n3 > BLOCK_MAX || off4 >= src.len { fail Error.Corrupt }
+    let n4: u64 = src.len - off4
+    let tbl1: [u16] = rows1[0..2048u64]
+    let tbl2: [u32] = rows2[0..4096u64]
+    let o1: u64 = 0u64
+    let o2: u64 = each
+    let o3: u64 = each * 2u64
+    let o4: u64 = each * 3u64
+    let pad_o: u64 = 23u64
+    let min_n: u64 = 16u64
+    if last_n >= pad_o && dlen >= pad_o && src.len >= min_n * 4u64
+        && n1 >= min_n && n2 >= min_n && n3 >= min_n && n4 >= min_n
+        && off2 >= min_n && off2 < src.len && off3 >= min_n * 2u64 && off3 < src.len && off4 >= min_n * 3u64 && off4 < src.len {
+        let l1: u64 = src[off2 - 1u64].to_u64()
+        let l2: u64 = src[off3 - 1u64].to_u64()
+        let l3: u64 = src[off4 - 1u64].to_u64()
+        let l4: u64 = src[src.len - 1u64].to_u64()
+        if l1 == 0u64 || l2 == 0u64 || l3 == 0u64 || l4 == 0u64 { fail Error.Corrupt }
+        let pad1: u64 = l1.leading_zeros() - 55u64
+        let pad2: u64 = l2.leading_zeros() - 55u64
+        let pad3: u64 = l3.leading_zeros() - 55u64
+        let pad4: u64 = l4.leading_zeros() - 55u64
+        let p1: u64 = off2 - 8u64 - (pad1 >> 3u64)
+        let p2: u64 = off3 - 8u64 - (pad2 >> 3u64)
+        let p3: u64 = off4 - 8u64 - (pad3 >> 3u64)
+        let p4: u64 = src.len - 8u64 - (pad4 >> 3u64)
+        let slim: u64 = src.len - 8u64
+        let dlim: u64 = dlen - pad_o
+        let lim1: u64 = each - pad_o
+        let lim2: u64 = o3 - pad_o
+        let lim3: u64 = o4 - pad_o
+        let lim4: u64 = dlim
+        let lo1: u64 = 8u64
+        let lo2: u64 = off2 + lo1
+        let lo3: u64 = off3 + lo1
+        let lo4: u64 = off4 + lo1
+        if p1 <= slim && p2 <= slim && p3 <= slim && p4 <= slim {
+            let k1: u64 = (std.bytes.load_u64_le(src, p1) | 1u64) << (pad1 & 7u64)
+            let k2: u64 = (std.bytes.load_u64_le(src, p2) | 1u64) << (pad2 & 7u64)
+            let k3: u64 = (std.bytes.load_u64_le(src, p3) | 1u64) << (pad3 & 7u64)
+            let k4: u64 = (std.bytes.load_u64_le(src, p4) | 1u64) << (pad4 & 7u64)
+            loop {
+                if o1 > lim1 || o2 > lim2 || o3 > lim3 || o4 > lim4 || p1 < lo1 || p2 < lo2 || p3 < lo3 || p4 < lo4 { break }
+                let bo1: u64 = ((lim1 - o1) >> 3u64) + 1u64
+                let bo2: u64 = ((lim2 - o2) >> 3u64) + 1u64
+                let bo3: u64 = ((lim3 - o3) >> 3u64) + 1u64
+                let bo4: u64 = ((lim4 - o4) >> 3u64) + 1u64
+                let bp1: u64 = ((p1 - lo1) >> 3u64) + 1u64
+                let bp2: u64 = ((p2 - lo2) >> 3u64) + 1u64
+                let bp3: u64 = ((p3 - lo3) >> 3u64) + 1u64
+                let bp4: u64 = ((p4 - lo4) >> 3u64) + 1u64
+                let b: u64 = min_u64(min_u64(min_u64(bo1, bo2), min_u64(bo3, bo4)), min_u64(min_u64(bp1, bp2), min_u64(bp3, bp4)))
+                while b > 0u64 {
+                    if o1 > dlim || o2 > dlim || o3 > dlim || o4 > dlim { break }
+                    let e1: u64 = 0u64; let e2: u64 = 0u64; let w1: u64 = 0u64; let w2: u64 = 0u64; let f1: u64 = 0u64; let f2: u64 = 0u64
+                    e1 = tbl2[k1 >> 52u64].to_u64(); k1 = k1 << (e1 & 63u64); w1 = e1 >> 16u64; f1 = (e1 >> 8u64) & 31u64
+                    e2 = tbl2[k2 >> 52u64].to_u64(); k2 = k2 << (e2 & 63u64); w2 = e2 >> 16u64; f2 = (e2 >> 8u64) & 31u64
+                    e1 = tbl2[k1 >> 52u64].to_u64(); k1 = k1 << (e1 & 63u64); w1 = w1 | ((e1 >> 16u64) << f1); f1 = f1 + ((e1 >> 8u64) & 31u64)
+                    e2 = tbl2[k2 >> 52u64].to_u64(); k2 = k2 << (e2 & 63u64); w2 = w2 | ((e2 >> 16u64) << f2); f2 = f2 + ((e2 >> 8u64) & 31u64)
+                    e1 = tbl2[k1 >> 52u64].to_u64(); k1 = k1 << (e1 & 63u64); w1 = w1 | ((e1 >> 16u64) << f1); f1 = f1 + ((e1 >> 8u64) & 31u64)
+                    e2 = tbl2[k2 >> 52u64].to_u64(); k2 = k2 << (e2 & 63u64); w2 = w2 | ((e2 >> 16u64) << f2); f2 = f2 + ((e2 >> 8u64) & 31u64)
+                    e1 = tbl2[k1 >> 52u64].to_u64(); k1 = k1 << (e1 & 63u64); w1 = w1 | ((e1 >> 16u64) << f1); f1 = f1 + ((e1 >> 8u64) & 31u64)
+                    e2 = tbl2[k2 >> 52u64].to_u64(); k2 = k2 << (e2 & 63u64); w2 = w2 | ((e2 >> 16u64) << f2); f2 = f2 + ((e2 >> 8u64) & 31u64)
+                    std.bytes.store_u64_le_slice(mut dst, o1, w1); o1 = o1 + ((f1 >> 3u64) & 15u64)
+                    std.bytes.store_u64_le_slice(mut dst, o2, w2); o2 = o2 + ((f2 >> 3u64) & 15u64)
+                    let c1: u64 = k1.trailing_zeros(); p1 = p1 - ((c1 >> 3u64) & 7u64)
+                    let c2: u64 = k2.trailing_zeros(); p2 = p2 - ((c2 >> 3u64) & 7u64)
+                    let rp1: u64 = if p1 <= slim { p1 } else { slim }
+                    let rp2: u64 = if p2 <= slim { p2 } else { slim }
+                    k1 = (std.bytes.load_u64_le(src, rp1) | 1u64) << (c1 & 7u64)
+                    k2 = (std.bytes.load_u64_le(src, rp2) | 1u64) << (c2 & 7u64)
+                    e1 = tbl2[k3 >> 52u64].to_u64(); k3 = k3 << (e1 & 63u64); w1 = e1 >> 16u64; f1 = (e1 >> 8u64) & 31u64
+                    e2 = tbl2[k4 >> 52u64].to_u64(); k4 = k4 << (e2 & 63u64); w2 = e2 >> 16u64; f2 = (e2 >> 8u64) & 31u64
+                    e1 = tbl2[k3 >> 52u64].to_u64(); k3 = k3 << (e1 & 63u64); w1 = w1 | ((e1 >> 16u64) << f1); f1 = f1 + ((e1 >> 8u64) & 31u64)
+                    e2 = tbl2[k4 >> 52u64].to_u64(); k4 = k4 << (e2 & 63u64); w2 = w2 | ((e2 >> 16u64) << f2); f2 = f2 + ((e2 >> 8u64) & 31u64)
+                    e1 = tbl2[k3 >> 52u64].to_u64(); k3 = k3 << (e1 & 63u64); w1 = w1 | ((e1 >> 16u64) << f1); f1 = f1 + ((e1 >> 8u64) & 31u64)
+                    e2 = tbl2[k4 >> 52u64].to_u64(); k4 = k4 << (e2 & 63u64); w2 = w2 | ((e2 >> 16u64) << f2); f2 = f2 + ((e2 >> 8u64) & 31u64)
+                    e1 = tbl2[k3 >> 52u64].to_u64(); k3 = k3 << (e1 & 63u64); w1 = w1 | ((e1 >> 16u64) << f1); f1 = f1 + ((e1 >> 8u64) & 31u64)
+                    e2 = tbl2[k4 >> 52u64].to_u64(); k4 = k4 << (e2 & 63u64); w2 = w2 | ((e2 >> 16u64) << f2); f2 = f2 + ((e2 >> 8u64) & 31u64)
+                    std.bytes.store_u64_le_slice(mut dst, o3, w1); o3 = o3 + ((f1 >> 3u64) & 15u64)
+                    std.bytes.store_u64_le_slice(mut dst, o4, w2); o4 = o4 + ((f2 >> 3u64) & 15u64)
+                    let c3: u64 = k3.trailing_zeros(); p3 = p3 - ((c3 >> 3u64) & 7u64)
+                    let c4: u64 = k4.trailing_zeros(); p4 = p4 - ((c4 >> 3u64) & 7u64)
+                    let rp3: u64 = if p3 <= slim { p3 } else { slim }
+                    let rp4: u64 = if p4 <= slim { p4 } else { slim }
+                    k3 = (std.bytes.load_u64_le(src, rp3) | 1u64) << (c3 & 7u64)
+                    k4 = (std.bytes.load_u64_le(src, rp4) | 1u64) << (c4 & 7u64)
+                    b = b - 1u64
+                }
+            }
+            if p1 > slim || p2 < off2 || p2 > slim || p3 < off3 || p3 > slim || p4 < off4 || p4 > slim { fail Error.Corrupt }
+            if o1 > each || o2 < each || o2 > each * 2u64 || o3 < each * 2u64 || o3 > each * 3u64 || o4 < each * 3u64 || o4 > dlen { fail Error.Corrupt }
+            let b1: RevBits = RevBits { ptr: p1, bits: std.bytes.load_u64_le(src, p1), bc: k1.trailing_zeros() & 7u64 }
+            let b2: RevBits = RevBits { ptr: p2 - off2, bits: std.bytes.load_u64_le(src, p2), bc: k2.trailing_zeros() & 7u64 }
+            let b3: RevBits = RevBits { ptr: p3 - off3, bits: std.bytes.load_u64_le(src, p3), bc: k3.trailing_zeros() & 7u64 }
+            let b4: RevBits = RevBits { ptr: p4 - off4, bits: std.bytes.load_u64_le(src, p4), bc: k4.trailing_zeros() & 7u64 }
+            if off2 > off3 || off3 > off4 || off4 > src.len { fail Error.Corrupt }
+            huff_tail(src[0..off2], each, o1, b1, log, tbl1, mut dst[0..dlen], 0)?
+            huff_tail(src[off2..off3], each, o2 - each, b2, log, tbl1, mut dst[0..dlen], each)?
+            huff_tail(src[off3..off4], each, o3 - each * 2u64, b3, log, tbl1, mut dst[0..dlen], each * 2u64)?
+            huff_tail(src[off4..src.len], last_n, o4 - each * 3u64, b4, log, tbl1, mut dst[0..dlen], each * 3u64)?
+            return
+        }
+    }
+    huff_4stream_small(src, off2, off3, off4, each, last_n, log, tbl1, mut dst[0..dlen])?
+}
+
+@cold
+priv fn huff_4stream_small(
+    src: [u8], off2: u64, off3: u64, off4: u64, each: u64, last_n: u64,
+    log: u64, tbl: [u16], mut dst: [u8],
+) fails { Error } {
+    let dlen: u64 = dst.len
+    if each > BLOCK_MAX || last_n > each || each * 3u64 + last_n != dlen { fail Error.Corrupt }
+    if off2 > off3 || off3 > off4 || off4 > src.len { fail Error.Corrupt }
+    huff_tail(src[0..off2], each, 0u64, rev_init(src[0..off2])?, log, tbl, mut dst[0..dlen], 0)?
+    huff_tail(src[off2..off3], each, 0u64, rev_init(src[off2..off3])?, log, tbl, mut dst[0..dlen], each)?
+    huff_tail(src[off3..off4], each, 0u64, rev_init(src[off3..off4])?, log, tbl, mut dst[0..dlen], each * 2u64)?
+    huff_tail(src[off4..src.len], last_n, 0u64, rev_init(src[off4..src.len])?, log, tbl, mut dst[0..dlen], each * 3u64)?
+}
+
+/// Out-of-line tail handoff from `huff_4stream` for the remaining 4 substream symbols.
+/// Enforces per-substream pointer bounds (`off_i <= p_i <= off_{i+1} - 8`),
+/// bit counts (`s1..s4 <= 64`), and output partitioning (`each * 3 + last_n == dst.len`).
+@cold
+@overflow(wrap)
+priv fn huff_4stream_finish(
+    src: [u8], off2: u64, off3: u64, off4: u64, each: u64, last_n: u64, done: u64,
+    p1: u64, s1: u64, p2: u64, s2: u64, p3: u64, s3: u64, p4: u64, s4: u64,
+    log: u64, tbl: [u16], mut dst: [u8],
+) fails { Error } {
+    let dlen: u64 = dst.len
+    if each > BLOCK_MAX || last_n > each || done > last_n || each * 3u64 + last_n != dlen { fail Error.Corrupt }
+    if src.len < 8u64 || off2 > off3 || off3 > off4 || off4 > src.len
+        || off2 < 8u64 || off3 - off2 < 8u64 || off4 - off3 < 8u64 || src.len - off4 < 8u64 {
+        fail Error.Corrupt
+    }
+    let slim: u64 = src.len - 8u64
+    if p1 > slim || p1 > off2 - 8u64
+        || p2 < off2 || p2 > slim || p2 > off3 - 8u64
+        || p3 < off3 || p3 > slim || p3 > off4 - 8u64
+        || p4 < off4 || p4 > slim
+        || s1 > 64u64 || s2 > 64u64 || s3 > 64u64 || s4 > 64u64 {
+        fail Error.Corrupt
+    }
+    huff_tail(src[0..off2], each, done, RevBits { bits: std.bytes.load_u64_le(src, p1), ptr: p1, bc: s1 }, log, tbl, mut dst[0..dlen], 0)?
+    huff_tail(src[off2..off3], each, done, RevBits { bits: std.bytes.load_u64_le(src, p2), ptr: p2 - off2, bc: s2 }, log, tbl, mut dst[0..dlen], each)?
+    huff_tail(src[off3..off4], each, done, RevBits { bits: std.bytes.load_u64_le(src, p3), ptr: p3 - off3, bc: s3 }, log, tbl, mut dst[0..dlen], each * 2u64)?
+    huff_tail(src[off4..src.len], last_n, done, RevBits { bits: std.bytes.load_u64_le(src, p4), ptr: p4 - off4, bc: s4 }, log, tbl, mut dst[0..dlen], each * 3u64)?
+}
+/// 4-stream 1-symbol Huffman loop: 2-way interleaved pairs (1+2, 3+4), direct byte stores, pipelined bit windows.
+@overflow(wrap)
+priv fn huff_4stream(
+    src: [u8], n1: u64, n2: u64, n3: u64, each: u64, last_n: u64,
+    log: u64, rows: [u16], mut dst: [u8],
+) fails { Error } {
+    let dlen: u64 = dst.len
+    if log == 0 || log > 11 || rows.len < 2048u64 { fail Error.Corrupt }
+    let total_out: u64 = each * 3u64 + last_n
+    if each > BLOCK_MAX || last_n > each || total_out != dlen
+        || dlen.to_i64() < 0i64 || dlen > BLOCK_MAX
+        || src.len.to_i64() < 0i64 || src.len > BLOCK_MAX {
+        fail Error.Corrupt
+    }
+    let off2: u64 = n1
+    let off3: u64 = n1 + n2
+    let off4: u64 = off3 + n3
+    if n1 > BLOCK_MAX || n2 > BLOCK_MAX || n3 > BLOCK_MAX || off4 >= src.len { fail Error.Corrupt }
+    let n4: u64 = src.len - off4
+    let tbl: [u16] = rows[0..2048u64]
+    if last_n >= 26u64 && dlen >= 26u64 && src.len >= 64u64 && n1 >= 16u64 && n2 >= 16u64 && n3 >= 16u64 && n4 >= 16u64
+        && off2 >= 16u64 && off2 < src.len && off3 >= 32u64 && off3 < src.len && off4 >= 48u64 && off4 < src.len {
+        let l1: u64 = src[off2 - 1u64].to_u64()
+        let l2: u64 = src[off3 - 1u64].to_u64()
+        let l3: u64 = src[off4 - 1u64].to_u64()
+        let l4: u64 = src[src.len - 1u64].to_u64()
+        if l1 == 0u64 || l2 == 0u64 || l3 == 0u64 || l4 == 0u64 { fail Error.Corrupt }
+        let pad1: u64 = l1.leading_zeros() - 55u64
+        let pad2: u64 = l2.leading_zeros() - 55u64
+        let pad3: u64 = l3.leading_zeros() - 55u64
+        let pad4: u64 = l4.leading_zeros() - 55u64
+        let p1: u64 = off2 - 8u64 - (pad1 >> 3u64)
+        let p2: u64 = off3 - 8u64 - (pad2 >> 3u64)
+        let p3: u64 = off4 - 8u64 - (pad3 >> 3u64)
+        let p4: u64 = src.len - 8u64 - (pad4 >> 3u64)
+        let slim: u64 = src.len - 8u64
+        let dlim: u64 = dlen - 26u64
+        let lim: u64 = last_n - 26u64
+        let each2: u64 = each * 2u64
+        let each3: u64 = each * 3u64
+        let lo2: u64 = off2 + 36u64
+        let lo3: u64 = off3 + 36u64
+        let lo4: u64 = off4 + 36u64
+        if p1 <= slim && p2 <= slim && p3 <= slim && p4 <= slim {
+            let k1: u64 = (std.bytes.load_u64_le(src, p1) | 1u64) << (pad1 & 7u64)
+            let k2: u64 = (std.bytes.load_u64_le(src, p2) | 1u64) << (pad2 & 7u64)
+            let k3: u64 = (std.bytes.load_u64_le(src, p3) | 1u64) << (pad3 & 7u64)
+            let k4: u64 = (std.bytes.load_u64_le(src, p4) | 1u64) << (pad4 & 7u64)
+            let done: u64 = 0u64
+            while done <= lim && p1 >= 36u64 && p2 >= lo2 && p3 >= lo3 && p4 >= lo4 && p1 <= slim && p2 <= slim && p3 <= slim && p4 <= slim {
+                let o2: u64 = each + done; let o3: u64 = each2 + done; let o4: u64 = each3 + done
+                if done > dlim || o2 > dlim || o3 > dlim || o4 > dlim { fail Error.Corrupt }
+                let e: u64 = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 0u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 1u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 1u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 2u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 2u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 3u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 3u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 4u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 4u64] = (e >> 8u64).to_u8()
+                let c1_0: u64 = k1.trailing_zeros(); p1 = p1 - ((c1_0 >> 3u64) & 7u64)
+                k1 = (std.bytes.load_u64_le(src, p1) | 1u64) << (c1_0 & 7u64)
+                let c2_0: u64 = k2.trailing_zeros(); p2 = p2 - ((c2_0 >> 3u64) & 7u64)
+                k2 = (std.bytes.load_u64_le(src, p2) | 1u64) << (c2_0 & 7u64)
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 0u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 0u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 1u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 1u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 2u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 2u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 3u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 3u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 4u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 4u64] = (e >> 8u64).to_u8()
+                done = done + 5u64
+                let c3_0: u64 = k3.trailing_zeros(); p3 = p3 - ((c3_0 >> 3u64) & 7u64)
+                k3 = (std.bytes.load_u64_le(src, p3) | 1u64) << (c3_0 & 7u64)
+                let c4_0: u64 = k4.trailing_zeros(); p4 = p4 - ((c4_0 >> 3u64) & 7u64)
+                k4 = (std.bytes.load_u64_le(src, p4) | 1u64) << (c4_0 & 7u64)
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 5u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 1u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 6u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 2u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 7u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 3u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 8u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 4u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 9u64] = (e >> 8u64).to_u8()
+                let c1_1: u64 = k1.trailing_zeros(); p1 = p1 - ((c1_1 >> 3u64) & 7u64)
+                k1 = (std.bytes.load_u64_le(src, p1) | 1u64) << (c1_1 & 7u64)
+                let c2_1: u64 = k2.trailing_zeros(); p2 = p2 - ((c2_1 >> 3u64) & 7u64)
+                k2 = (std.bytes.load_u64_le(src, p2) | 1u64) << (c2_1 & 7u64)
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 5u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 5u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 6u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 6u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 7u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 7u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 8u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 8u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 9u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 9u64] = (e >> 8u64).to_u8()
+                done = done + 5u64
+                let c3_1: u64 = k3.trailing_zeros(); p3 = p3 - ((c3_1 >> 3u64) & 7u64)
+                k3 = (std.bytes.load_u64_le(src, p3) | 1u64) << (c3_1 & 7u64)
+                let c4_1: u64 = k4.trailing_zeros(); p4 = p4 - ((c4_1 >> 3u64) & 7u64)
+                k4 = (std.bytes.load_u64_le(src, p4) | 1u64) << (c4_1 & 7u64)
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 10u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 1u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 11u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 2u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 12u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 3u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 13u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 4u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 14u64] = (e >> 8u64).to_u8()
+                let c1_2: u64 = k1.trailing_zeros(); p1 = p1 - ((c1_2 >> 3u64) & 7u64)
+                k1 = (std.bytes.load_u64_le(src, p1) | 1u64) << (c1_2 & 7u64)
+                let c2_2: u64 = k2.trailing_zeros(); p2 = p2 - ((c2_2 >> 3u64) & 7u64)
+                k2 = (std.bytes.load_u64_le(src, p2) | 1u64) << (c2_2 & 7u64)
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 10u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 10u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 11u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 11u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 12u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 12u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 13u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 13u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 14u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 14u64] = (e >> 8u64).to_u8()
+                done = done + 5u64
+                let c3_2: u64 = k3.trailing_zeros(); p3 = p3 - ((c3_2 >> 3u64) & 7u64)
+                k3 = (std.bytes.load_u64_le(src, p3) | 1u64) << (c3_2 & 7u64)
+                let c4_2: u64 = k4.trailing_zeros(); p4 = p4 - ((c4_2 >> 3u64) & 7u64)
+                k4 = (std.bytes.load_u64_le(src, p4) | 1u64) << (c4_2 & 7u64)
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 15u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 1u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 16u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 2u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 17u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 3u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 18u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 4u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 19u64] = (e >> 8u64).to_u8()
+                let c1_3: u64 = k1.trailing_zeros(); p1 = p1 - ((c1_3 >> 3u64) & 7u64)
+                k1 = (std.bytes.load_u64_le(src, p1) | 1u64) << (c1_3 & 7u64)
+                let c2_3: u64 = k2.trailing_zeros(); p2 = p2 - ((c2_3 >> 3u64) & 7u64)
+                k2 = (std.bytes.load_u64_le(src, p2) | 1u64) << (c2_3 & 7u64)
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 15u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 15u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 16u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 16u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 17u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 17u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 18u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 18u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 19u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 19u64] = (e >> 8u64).to_u8()
+                done = done + 5u64
+                let c3_3: u64 = k3.trailing_zeros(); p3 = p3 - ((c3_3 >> 3u64) & 7u64)
+                k3 = (std.bytes.load_u64_le(src, p3) | 1u64) << (c3_3 & 7u64)
+                let c4_3: u64 = k4.trailing_zeros(); p4 = p4 - ((c4_3 >> 3u64) & 7u64)
+                k4 = (std.bytes.load_u64_le(src, p4) | 1u64) << (c4_3 & 7u64)
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 20u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 1u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 21u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 2u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 22u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 3u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 23u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 4u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 24u64] = (e >> 8u64).to_u8()
+                let c1_4: u64 = k1.trailing_zeros(); p1 = p1 - ((c1_4 >> 3u64) & 7u64)
+                k1 = (std.bytes.load_u64_le(src, p1) | 1u64) << (c1_4 & 7u64)
+                let c2_4: u64 = k2.trailing_zeros(); p2 = p2 - ((c2_4 >> 3u64) & 7u64)
+                k2 = (std.bytes.load_u64_le(src, p2) | 1u64) << (c2_4 & 7u64)
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 20u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 20u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 21u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 21u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 22u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 22u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 23u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 23u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 24u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 24u64] = (e >> 8u64).to_u8()
+                done = done + 5u64
+                let c3_4: u64 = k3.trailing_zeros(); p3 = p3 - ((c3_4 >> 3u64) & 7u64)
+                k3 = (std.bytes.load_u64_le(src, p3) | 1u64) << (c3_4 & 7u64)
+                let c4_4: u64 = k4.trailing_zeros(); p4 = p4 - ((c4_4 >> 3u64) & 7u64)
+                k4 = (std.bytes.load_u64_le(src, p4) | 1u64) << (c4_4 & 7u64)
+            }
+            let dlim_s: u64 = dlen - 6u64
+            let lim_s: u64 = last_n - 6u64
+            let lo2_s: u64 = off2 + 8u64
+            let lo3_s: u64 = off3 + 8u64
+            let lo4_s: u64 = off4 + 8u64
+            while done <= lim_s && p1 >= 8u64 && p2 >= lo2_s && p3 >= lo3_s && p4 >= lo4_s && p1 <= slim && p2 <= slim && p3 <= slim && p4 <= slim {
+                let o2: u64 = each + done; let o3: u64 = each2 + done; let o4: u64 = each3 + done
+                if done > dlim_s || o2 > dlim_s || o3 > dlim_s || o4 > dlim_s { fail Error.Corrupt }
+                let e: u64 = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 1u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 1u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 2u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 2u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 3u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 3u64] = (e >> 8u64).to_u8()
+                e = tbl[k1 >> 53u64].to_u64(); k1 = k1 << (e & 63u64); dst[done + 4u64] = (e >> 8u64).to_u8()
+                e = tbl[k2 >> 53u64].to_u64(); k2 = k2 << (e & 63u64); dst[o2 + 4u64] = (e >> 8u64).to_u8()
+                let c1: u64 = k1.trailing_zeros(); p1 = p1 - ((c1 >> 3u64) & 7u64)
+                k1 = (std.bytes.load_u64_le(src, p1) | 1u64) << (c1 & 7u64)
+                let c2: u64 = k2.trailing_zeros(); p2 = p2 - ((c2 >> 3u64) & 7u64)
+                k2 = (std.bytes.load_u64_le(src, p2) | 1u64) << (c2 & 7u64)
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 1u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 1u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 2u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 2u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 3u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 3u64] = (e >> 8u64).to_u8()
+                e = tbl[k3 >> 53u64].to_u64(); k3 = k3 << (e & 63u64); dst[o3 + 4u64] = (e >> 8u64).to_u8()
+                e = tbl[k4 >> 53u64].to_u64(); k4 = k4 << (e & 63u64); dst[o4 + 4u64] = (e >> 8u64).to_u8()
+                done = done + 5u64
+                let c3: u64 = k3.trailing_zeros(); p3 = p3 - ((c3 >> 3u64) & 7u64)
+                k3 = (std.bytes.load_u64_le(src, p3) | 1u64) << (c3 & 7u64)
+                let c4: u64 = k4.trailing_zeros(); p4 = p4 - ((c4 >> 3u64) & 7u64)
+                k4 = (std.bytes.load_u64_le(src, p4) | 1u64) << (c4 & 7u64)
+            }
+            huff_4stream_finish(
+                src, off2, off3, off4, each, last_n, done,
+                p1, k1.trailing_zeros() & 7u64,
+                p2, k2.trailing_zeros() & 7u64,
+                p3, k3.trailing_zeros() & 7u64,
+                p4, k4.trailing_zeros() & 7u64,
+                log, tbl, mut dst[0..dlen],
+            )?
+            return
+        }
+    }
+    huff_4stream_small(src, off2, off3, off4, each, last_n, log, tbl, mut dst[0..dlen])?
+}

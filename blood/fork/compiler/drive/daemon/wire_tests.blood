@@ -1,0 +1,112 @@
+/// Regression tests for routing daemon file locking through `std.sys.Fs.lock`.
+namespace blood.drive
+
+@derive(Copy, Eq)
+priv enum DaemonLockFault {
+    PassThrough
+    FailAcquire { kind: std.sys.IoKind }
+    FailSecondAcquire { kind: std.sys.IoKind }
+    InterruptOnce
+    HideNative
+}
+
+@derive(Copy, Eq)
+priv struct DaemonLockProbe {
+    priv fault: DaemonLockFault
+    priv exclusive: u64
+    priv shared: u64
+    priv unlocks: u64
+}
+
+priv fn daemon_probe_step(
+    state: std.sync.Shared<std.sync.Mutex<DaemonLockProbe>>,
+    next: DaemonLockFault,
+) -> (u64, u64, u64) {
+    std.sync.Shared.with_mutex(state, { mut p =>
+        let got = (p.exclusive, p.shared, p.unlocks)
+        p = DaemonLockProbe { fault: next, exclusive: 0, shared: 0, unlocks: 0 }
+        got
+    })
+}
+
+priv layer DaemonLockProbeFs(
+    move state: std.sync.Shared<std.sync.Mutex<DaemonLockProbe>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
+        let fault = std.sync.Shared.with_mutex(state, { mut p => p.fault })
+        if fault is .HideNative { .None } else { std.sys.Fs.native_fd(fd) }
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        let injected: Option<std.sys.IoKind> = std.sync.Shared.with_mutex(
+            state, { mut p =>
+                match how {
+                    .Unlock => { p.unlocks += 1; return .None }
+                    .ExclusiveNonBlocking => p.exclusive += 1
+                    .SharedNonBlocking => p.shared += 1
+                    _ => ()
+                }
+                let seq = p.exclusive + p.shared
+                match p.fault {
+                    .FailAcquire { kind } => .Some(kind)
+                    .FailSecondAcquire { kind } if seq == 2 => .Some(kind)
+                    .InterruptOnce if seq == 1 => .Some(.Other { code: std.os.EINTR })
+                    _ => .None
+                }
+            },
+        )
+        if injected is .Some(kind) { fail std.sys.io(kind, "") }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+@target(os: "linux", os: "macos")
+test "daemon locks route through Fs.lock, handle errors, and guard native_fd" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-daemon-wire")?
+        defer { std.os.remove_all(dir) ?? () }
+        let ep = "$dir/s"
+        let alive_path = daemon_alive_path(ep)
+        let id = k2r_identity()?
+        let init = DaemonLockProbe { fault: .PassThrough, exclusive: 0, shared: 0, unlocks: 0 }
+        let state = std.sync.Shared.new_mutex<DaemonLockProbe>(init)
+        defer std.sync.Shared.release_mutex<DaemonLockProbe>(move state)
+        let layer_state = state.share()
+        provide { DaemonLockProbeFs(move layer_state) } {
+            assert daemon_alive_unlocked(alive_path)
+            assert daemon_probe_step(state, .PassThrough) == (1, 0, 1)
+            assert !daemon_is_alive(ep)
+            assert daemon_probe_step(state, .FailAcquire { kind: .WouldBlock }) == (0, 2, 2)
+            assert daemon_is_alive(ep)
+            assert daemon_probe_step(state, .FailSecondAcquire { kind: .WouldBlock }) == (0, 1, 0)
+            assert daemon_is_alive(ep)
+            assert daemon_probe_step(state, .FailAcquire { kind: .Denied }) == (0, 2, 1)
+            assert !daemon_is_alive(ep)
+            assert daemon_probe_step(state, .FailSecondAcquire { kind: .Denied }) == (0, 1, 0)
+            assert !daemon_is_alive(ep)
+            assert daemon_probe_step(state, .InterruptOnce) == (0, 2, 1)
+            let fd = std.sys.Fs.open(alive_path, .ReadWriteCreateNoFollow)?
+            let far_dl = blood.dev.deadline_after_ms(60_000u64)
+            assert daemon_lock_exclusive_until(fd, far_dl)
+            std.sys.Fs.lock(fd, .Unlock) ?? ()
+            assert daemon_probe_step(state, .FailAcquire { kind: .Denied }) == (2, 0, 1)
+            assert !daemon_lock_exclusive_until(fd, far_dl) && std.rt.monotonic_ns() < far_dl
+            assert daemon_probe_step(state, .FailAcquire { kind: .WouldBlock }) == (1, 0, 0)
+            assert !daemon_lock_exclusive_until(fd, std.rt.monotonic_ns())
+            assert daemon_probe_step(state, .HideNative) == (1, 0, 0)
+            std.sys.Fs.close(move fd) ?? ()
+            let res = daemon_serve_foreground(ep, id, 100i32, 0u64)
+            assert res == .Err("daemon alive lock unavailable")
+            assert daemon_probe_step(state, .PassThrough) == (2, 0, 2)
+            let alive = std.sys.Fs.open(alive_path, .ReadWriteCreateNoFollow)?
+            let (lock_res, dup_res) = daemon_lock_and_dup_alive(move alive)
+            lock_res?
+            let .Some(dup_r) = dup_res else { assert false; return }
+            let dup_fd = dup_r?
+            defer std.sys.close_raw(dup_fd)
+            assert daemon_probe_step(state, .PassThrough) == (1, 0, 0)
+            assert !daemon_alive_unlocked(alive_path)
+        }
+        assert daemon_alive_unlocked(alive_path)
+    }
+}

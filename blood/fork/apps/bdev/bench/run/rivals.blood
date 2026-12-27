@@ -1,0 +1,655 @@
+/// `bdev bench-run` host probes and rival locks: child processes run through `std.sys.Process`
+/// with stdout and stderr merged into one file (as `2>&1`), manifest `version_cmd` probes run by
+/// direct `exec` (each `||` alternative in turn, no `sh -c`), the `sanitize_str` redaction of
+/// users, hosts and home paths, the 1-minute load average and CPU governor, and the
+/// `--lock-rivals` / `--check-rivals` modes.
+namespace bdev;
+
+/// What a `bench-run` invocation knows about its host: its scratch directory and the user names
+/// and host names that `sanitize_str` redacts.
+pub struct BrHost {
+    work: str,
+    home: str,
+    users: Vec<str>,
+    hostname: str,
+}
+
+/// How one child ended: whether it started, and its shell-style exit status (`128 + n` for a
+/// signal).
+pub struct BrProc {
+    spawned: bool,
+    code: u64,
+    why: str,
+}
+
+/// The shell-style status of `e`.
+pub fn br_exit_code(e: std.sys.Exit) -> u64 {
+    match e {
+        std.sys.Exit.Code { code } => code.to_u64(),
+        std.sys.Exit.Signal { number } => 128u64 + number.to_u64(),
+        std.sys.Exit.Unknown => 1u64,
+    }
+}
+
+/// A command for `argv` run in `cwd` (when non-empty) with environment `env` (inherited when
+/// `None`).
+pub fn br_command(argv: [str], cwd: str, env: Option<Vec<str>>) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    if cwd.len() > 0u64 { std.sys.in_dir(mut cmd, cwd) }
+    cmd.env = env.clone()
+    cmd
+}
+
+/// Runs `argv` with stdout to `out_path` and stderr to `err_path` (one file when equal).
+pub fn br_exec_files(argv: [str], cwd: str, env: Option<Vec<str>>, out_path: str, err_path: str) -> BrProc needs { std.sys.Process } {
+    let cmd: std.sys.Command = br_command(argv, cwd, env)
+    cmd.stdout = std.sys.Stream.File { path: out_path.clone() }
+    cmd.stderr = std.sys.Stream.File { path: err_path.clone() }
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        BrProc { spawned: true, code: br_exit_code(out.status), why: "" }
+    } catch {
+        std.sys.IoError { kind, .. } => BrProc { spawned: false, code: if kind == std.sys.IoKind.NotFound { 127u64 } else { 126u64 }, why: "${kind}" },
+    }
+}
+
+/// `$(argv 2>/dev/null)`: the child's stdout without trailing newlines when it exits `0`.
+pub fn br_cmd_out(argv: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = br_command(argv, "", .None)
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        if out.status is std.sys.Exit.Code { code: 0u8 } { .Some(bench_chomp(out.stdout)) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// `uname FLAG` through `PATH`, or empty when it fails.
+pub fn br_uname(flag: str) -> str needs { std.sys.Process } {
+    br_cmd_out(["uname", flag.clone()]) ?? ""
+}
+
+/// The inherited environment with `key=value` in place of any earlier `key`.
+pub fn br_env_set(mut env: Vec<str>, key: str, value: str) {
+    br_env_unset(mut env, key)
+    env.push("${key}=${value}")
+}
+
+/// The inherited environment without `key`.
+pub fn br_env_unset(mut env: Vec<str>, key: str) {
+    let kept: Vec<str> = []
+    let prefix: str = "${key}="
+    for e in env.view_of() {
+        if !(e.starts_with(prefix) || e == key) { kept.push(e.clone()) }
+    }
+    env = kept
+}
+
+/// Reads the redaction inputs once, as `init_host_user` does.
+pub fn br_host_init(work: str) -> BrHost needs { std.sys.Env, std.sys.Process } {
+    let users: Vec<str> = []
+    users.push(std.sys.Env.var("USER") ?? "")
+    users.push(std.sys.Env.var("LOGNAME") ?? "")
+    users.push(std.sys.Env.var("SUDO_USER") ?? "")
+    users.push(br_cmd_out(["id", "-un"]) ?? "")
+    BrHost { work: work.clone(), home: std.sys.Env.var("HOME") ?? "", users, hostname: br_uname("-n") }
+}
+
+/// `s` with ASCII upper case folded, byte for byte (awk `tolower` under `LC_ALL=C`).
+priv fn br_lower(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in s { out.push(std.text.ascii_lower(b)) }
+    out
+}
+
+/// The first index at or after `from` where `needle` occurs in `hay`.
+priv fn br_index(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len() == 0u64 || hay.len() < needle.len() { return .None }
+    let i: u64 = from
+    while i + needle.len() <= hay.len() {
+        let hit: bool = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                break false
+            }
+        } else { true }
+        if hit { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn br_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn br_push_all(mut out: Vec<u8>, bytes: [u8]) {
+    for b in bytes { out.push(b) }
+}
+
+/// awk `replace_lit`: every non-overlapping `needle` in `s` replaced by `repl`.
+priv fn br_replace_lit(s: [u8], needle: [u8], repl: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0u64
+    while br_index(s, needle, at) is .Some(i) {
+        br_push_all(mut out, s[at..i])
+        br_push_all(mut out, repl)
+        at = i + needle.len()
+    }
+    br_push_all(mut out, s[at..])
+    out
+}
+
+/// awk `replace_word_ci`: case-folded `needle` replaced where it stands between non-word bytes.
+priv fn br_replace_word_ci(s: [u8], needle: [u8], repl: [u8]) -> Vec<u8> {
+    let ls: Vec<u8> = br_lower(s)
+    let ln: Vec<u8> = br_lower(needle)
+    let n: u64 = needle.len()
+    let out: Vec<u8> = []
+    let at: u64 = 0u64
+    while br_index(ls.view_of(), ln.view_of(), at) is .Some(i) {
+        let prev_ok: bool = i == 0u64 || !br_ident_byte(s[i - 1u64])
+        let next_ok: bool = i + n >= s.len() || !br_ident_byte(s[i + n])
+        if prev_ok && next_ok {
+            br_push_all(mut out, s[at..i])
+            br_push_all(mut out, repl)
+        } else {
+            br_push_all(mut out, s[at..(i + n)])
+        }
+        at = i + n
+    }
+    br_push_all(mut out, s[at..])
+    out
+}
+
+/// awk: blanks trimmed at both ends and runs of spaces folded to one.
+priv fn br_squeeze(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pending: bool = false
+    for b in s {
+        if b == ' ' {
+            if out.len() > 0u64 { pending = true }
+            continue
+        }
+        if pending { out.push(' ') }
+        pending = false
+        out.push(b)
+    }
+    out
+}
+
+priv fn br_home_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+}
+
+/// `gsub(/\/(Users|home)\/[A-Za-z0-9._-]+/, "~")`.
+priv fn br_redact_homes(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        let skip: u64 = if std.bytes.starts_with(s[i..], b"/Users/") { 7u64 }
+            else if std.bytes.starts_with(s[i..], b"/home/") { 6u64 }
+            else { 0u64 }
+        if skip > 0u64 {
+            let j: u64 = i + skip
+            while j < s.len() && br_home_byte(s[j]) { j += 1u64 }
+            if j > i + skip {
+                out.push('~')
+                i = j
+                continue
+            }
+        }
+        out.push(s[i])
+        i += 1u64
+    }
+    out
+}
+
+/// One redaction token: the text to find and what replaces it.
+priv struct BrTok {
+    priv needle: str,
+    priv repl: str,
+}
+
+/// `add_tok`: appends `needle` unless empty or already present case-folded.
+priv fn br_add_tok(mut toks: Vec<BrTok>, needle: str, repl: str) {
+    if needle.len() == 0u64 { return }
+    let ln: str = std.text.ascii_lower_str(needle)
+    for t in toks.view_of() {
+        if std.text.ascii_lower_str(t.needle) == ln { return }
+    }
+    toks.push(BrTok { needle: needle.clone(), repl: repl.clone() })
+}
+
+/// `sanitize_str`: `raw` with whitespace folded, home directories, users and host names
+/// redacted, non-printable bytes as `?`, and at most 200 bytes.
+pub fn br_sanitize(host: BrHost, raw: [u8]) -> str {
+    let s: Vec<u8> = []
+    for b in raw { s.push(if b == '\r' || b == '\n' || b == '\t' { ' ' } else { b }) }
+    s = br_squeeze(s.view_of())
+    s = br_redact_homes(s.view_of())
+    let h: str = host.home.clone()
+    while h.len() > 1u64 && h.ends_with("/") { h = h[0u64..(h.len() - 1u64)].clone() }
+    if h.len() > 1u64 { s = br_replace_lit(s.view_of(), h, "~") }
+    let toks: Vec<BrTok> = []
+    for u in host.users.view_of() {
+        if u.len() >= 2u64 { br_add_tok(mut toks, u, "<user>") } else if u.len() == 1u64 { br_add_tok(mut toks, "${u}@", "<user>@") }
+    }
+    let hf: str = host.hostname.clone()
+    let dot: u64 = std.text.find(hf, ".") ?? hf.len()
+    let hs: str = hf[0u64..dot].clone()
+    if hf.len() > 0u64 && std.text.ascii_lower_str(hf) != "localhost" { br_add_tok(mut toks, hf, "<host>") }
+    if hs.len() >= 2u64 && std.text.ascii_lower_str(hs) != "localhost" { br_add_tok(mut toks, hs, "<host>") }
+    let sorted: Vec<BrTok> = []
+    for t in toks.view_of() {
+        let at: u64 = 0u64
+        while at < sorted.len() && sorted[at].needle.len() >= t.needle.len() { at += 1u64 }
+        let _ = try { sorted.insert(at, BrTok { needle: t.needle.clone(), repl: t.repl.clone() })?; true } catch { std.NotFound { .. } => false }
+    }
+    for t in sorted.view_of() { s = br_replace_word_ci(s.view_of(), t.needle, t.repl) }
+    let printable: Vec<u8> = []
+    for b in s.view_of() { printable.push(if b >= 32u8 && b <= 126u8 { b } else { '?' }) }
+    let folded: Vec<u8> = br_squeeze(printable.view_of())
+    let n: u64 = if folded.len() > 200u64 { 200u64 } else { folded.len() }
+    std.text.from_utf8_lossy(folded[0u64..n])
+}
+
+/// Whether one `version_cmd` alternative needs a shell to mean what it says.
+priv fn br_needs_shell(part: str) -> bool {
+    for i in 0..part.len() {
+        let b: u8 = part.byte(i)
+        if b == '|' || b == '&' || b == ';' || b == '<' || b == '>' || b == '(' || b == ')' || b == '$' || b == '`'
+            || b == '\\' || b == '"' || b == '\'' || b == '*' || b == '?' || b == '[' || b == '#' || b == '~' || b == '{' || b == '}' {
+            return true
+        }
+    }
+    let words: Vec<str> = std.text.split_whitespace(part)
+    words.len() > 0u64 && std.text.contains(words[0], "=")
+}
+
+/// The first line of `bytes` with a non-blank byte (awk `NF { print; exit }`), NULs dropped.
+pub fn br_first_nonblank(bytes: [u8]) -> Option<Vec<u8>> {
+    let line: Vec<u8> = []
+    let blank: bool = true
+    for b in bytes {
+        if b == '\n' {
+            if !blank { return .Some(line) }
+            line = []
+            continue
+        }
+        if b == 0u8 { continue }
+        if b != ' ' && b != '\t' { blank = false }
+        line.push(b)
+    }
+    if !blank { .Some(line) } else { .None }
+}
+
+/// `probe_cmd`: the sanitized first non-blank line of the first `||` alternative that exits
+/// `0` and prints one, run by `exec` with `LC_ALL=C`, stdin from `/dev/null` and `2>&1`.
+pub fn br_probe(host: BrHost, spec: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
+    let merged: str = bench_join(host.work, "probe.out")
+    let env: Vec<str> = std.sys.inherited_env()
+    br_env_set(mut env, "LC_ALL", "C")
+    let env_opt: Option<Vec<str>> = .Some(env)
+    for part in std.text.split(spec, "||") {
+        if br_needs_shell(part) { continue }
+        let words: Vec<str> = std.text.split_whitespace(part)
+        if words.len() == 0u64 { continue }
+        let run: BrProc = br_exec_files(words.view_of(), "", env_opt, merged, merged)
+        if !run.spawned || run.code != 0u64 { continue }
+        let bytes: Vec<u8> = try { std.sys.Fs.read(merged)? } catch { std.sys.IoError { .. } => continue }
+        if br_first_nonblank(bytes.view_of()) is .Some(line) { return .Some(br_sanitize(host, line.view_of())) }
+    }
+    .None
+}
+
+/// `/proc/loadavg`'s or `sysctl -n vm.loadavg`'s 1-minute load average.
+pub fn br_read_load() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if bench_is_file("/proc/loadavg") {
+        let text: str = br_text("/proc/loadavg")
+        let words: Vec<str> = std.text.split_whitespace(text)
+        return words.get_cloned(0u64)
+    }
+    if br_uname("-s") != "Darwin" { return .None }
+    let raw: str = br_cmd_out(["sysctl", "-n", "vm.loadavg"]) ?? ""
+    let cleaned: str = std.text.replace(std.text.replace(raw, "{", ""), "}", "")
+    let words: Vec<str> = std.text.split_whitespace(cleaned)
+    match words.get_cloned(0u64) {
+        .Some(w) => if w.len() > 0u64 { .Some(w) } else { .None },
+        .None => .None,
+    }
+}
+
+/// `read_cpu_governor`: the Linux `scaling_governor` of the first CPU in `spec` (CPU 0 without one).
+pub fn br_cpu_governor(spec: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let first: str = std.text.split(std.text.split(spec, ",")[0], "-")[0].clone()
+    let cpu: str = if first.len() > 0u64 && br_all_digits_pub(first) { first } else { "0" }
+    let path: str = "/sys/devices/system/cpu/cpu${cpu}/cpufreq/scaling_governor"
+    if br_uname("-s") != "Linux" || !bench_is_file(path) { return .None }
+    let text: str = br_text(path)
+    for line in bench_lines(text) {
+        let words: Vec<str> = std.text.split_whitespace(line)
+        if words.len() > 0u64 { return .Some(words[0].clone()) }
+    }
+    .None
+}
+
+/// Whether `s` is one or more ASCII digits.
+pub fn br_all_digits_pub(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// `read_cpu_model`: the sanitized CPU name, or `unknown`.
+priv fn br_cpu_model(host: BrHost) -> str needs { std.sys.Fs, std.sys.Process } {
+    let os: str = br_uname("-s")
+    let raw: str = ""
+    if os == "Linux" && bench_is_file("/proc/cpuinfo") {
+        let text: str = br_text("/proc/cpuinfo")
+        for line in bench_lines(text) {
+            let colon: u64 = std.text.find(line, ":") ?? line.len()
+            if colon >= line.len() { continue }
+            let label: str = std.text.trim_end(line[0u64..colon].clone())
+            let lead: str = line[0u64..colon].clone()
+            let tail_ok: bool = std.text.trim_bytes(lead[label.len()..].clone(), |b: u8| -> bool { b == ' ' || b == '\t' }).len() == 0u64
+            if !tail_ok || !(label == "model name" || label == "Model" || label == "Processor" || label == "Hardware") { continue }
+            let rest: str = line[(colon + 1u64)..].clone()
+            let next: u64 = std.text.find(rest, ":") ?? rest.len()
+            let field: str = rest[0u64..next].clone()
+            let k: u64 = 0u64
+            while k < field.len() && (field.byte(k) == ' ' || field.byte(k) == '\t') { k += 1u64 }
+            raw = field[k..].clone()
+            break
+        }
+    } else if os == "Darwin" {
+        raw = br_cmd_out(["sysctl", "-n", "machdep.cpu.brand_string"]) ?? ""
+    }
+    let raw_bytes: Vec<u8> = std.bytes.of_str(raw)
+    let s: str = br_sanitize(host, raw_bytes.view_of())
+    if s.len() > 0u64 { s } else { "unknown" }
+}
+
+/// `dirname -- p`.
+pub fn br_dirname(p: str) -> str {
+    let s: str = p.clone()
+    while s.len() > 1u64 && s.ends_with("/") { s = s[0u64..(s.len() - 1u64)].clone() }
+    let cut: u64 = std.text.rfind(s, "/") ?? s.len()
+    if cut >= s.len() { return "." }
+    let d: str = s[0u64..cut].clone()
+    while d.len() > 1u64 && d.ends_with("/") { d = d[0u64..(d.len() - 1u64)].clone() }
+    if d.len() == 0u64 { "/" } else { d }
+}
+
+/// One rival a manifest names: its name, `version_cmd` and whether any suite requires it.
+pub struct BrRival {
+    name: str,
+    cmd: str,
+    required: bool,
+}
+
+/// Appends the well-formed rival entries of suite `s` (`.rivals[]?` objects with string name
+/// and command) to `out`.
+pub fn br_suite_rivals(s: std.json.Value, mut out: Vec<BrRival>) {
+    if jtype(s) != "object" { return }
+    for r in jitems(jget(s, "rivals")) {
+        if jtype(r) != "object" { continue }
+        let Some(name) = jstr(jget(r, "name")) else { continue }
+        let Some(cmd) = jstr(jget(r, "version_cmd")) else { continue }
+        out.push(BrRival { name, cmd, required: br_is_true(jget(r, "required")) })
+    }
+}
+
+/// `sort_by(.name)` then `unique_by(.name)` / `group_by(.name)` with `required: any(...)`:
+/// one rival per name in byte order, keeping the first entry's command.
+pub fn br_group_rivals(rivals: [BrRival]) -> Vec<BrRival> {
+    let out: Vec<BrRival> = []
+    for r in rivals {
+        let at: u64 = 0u64
+        while at < out.len() && out[at].name < r.name { at += 1u64 }
+        if at < out.len() && out[at].name == r.name {
+            if r.required { out[at].required = true }
+            continue
+        }
+        let _ = try { out.insert(at, BrRival { name: r.name.clone(), cmd: r.cmd.clone(), required: r.required })?; true } catch { std.NotFound { .. } => false }
+    }
+    out
+}
+
+/// `{"present":…,"version":…}` (with `version_cmd` when `cmd` is given).
+priv fn br_lock_entry(ver: Option<str>, cmd: Option<str>) -> str {
+    let v: str = match ver {
+        .Some(s) => "\"present\":true,\"version\":${jquote(s)}",
+        .None => "\"present\":false,\"version\":null",
+    }
+    match cmd {
+        .Some(c) => "{${v},\"version_cmd\":${jquote(c)}}",
+        .None => "{${v}}",
+    }
+}
+
+/// `bench/run --lock-rivals`: the sorted rival and toolchain lockfile, to stdout or written
+/// atomically to the lock path.
+pub fn br_lock_rivals(o: BrOpts, host: BrHost) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { BrDie } {
+    let docs: Vec<std.json.Value> = br_manifest_docs(o)?
+    let rivals: Vec<str> = []
+    for doc in docs.view_of() {
+        let all: Vec<BrRival> = []
+        for s in jitems(jget(doc, "suites")) {
+            br_suite_rivals(s, mut all)
+        }
+        let grouped: Vec<BrRival> = br_group_rivals(all.view_of())
+        for r in grouped.view_of() {
+            if r.name.len() == 0u64 { continue }
+            rivals.push("${jquote(r.name)}:${br_lock_entry(br_probe(host, r.cmd), .Some(r.cmd.clone()))}")
+        }
+    }
+    let tools: Vec<str> = []
+    for tc in ["cc", "jq", "rustc"] {
+        tools.push("${jquote(tc)}:${br_lock_entry(br_probe(host, "${tc} --version"), .None)}")
+    }
+    let os: str = br_uname("-s")
+    let glibc: str = if os == "Linux" { br_glibc(host) } else { "" }
+    let glibc_json: str = if glibc.len() == 0u64 { "null" } else { jquote(glibc) }
+    let host_json: str = "{\"os\":${jquote(os)},\"arch\":${jquote(br_uname("-m"))},\"kernel\":${jquote(br_uname("-r"))},\"uname_srm\":${jquote(br_uname("-srm"))},\"cpu_model\":${jquote(br_cpu_model(host))},\"glibc\":${glibc_json}}"
+    let text: str = br_pretty(br_parse_one("{\"schema_version\":1,\"host\":${host_json},\"toolchains\":{${std.text.join(tools, ",")}},\"rivals\":{${std.text.join(rivals, ",")}}}"), true)
+    if o.lock_file == "-" { return bench_emit(bench_run(0u8, text, "")) }
+    if bench_is_dir(o.lock_file) { fail br_die("lockfile path is a directory: ${o.lock_file}") }
+    let dir: str = br_dirname(o.lock_file)
+    if dir.starts_with("-") { dir = "./${dir}" }
+    let made: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { fail br_die("cannot create directory for lockfile: ${dir}") }
+    if !br_write_file(o.lock_file, text, "rivals-lock") { fail br_die("cannot write lockfile: ${o.lock_file}") }
+    std.sys.Stdio.eprintln("bench/run: wrote ${o.lock_file}")
+    0u8
+}
+
+/// How creating one temporary file went.
+priv enum BrTmp {
+    Made { fd: std.os.Fd },
+    Taken,
+    Failed,
+}
+
+/// Creates `tmp` exclusively with mode `0666`, so the kernel applies the caller's umask.
+priv fn br_open_tmp(tmp: str) -> BrTmp needs { std.sys.Fs } {
+    try {
+        BrTmp.Made { fd: std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.CreateNew, 438u32)? }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.Exists { BrTmp.Taken } else { BrTmp.Failed },
+    }
+}
+
+/// Writes `text` straight into the existing non-regular file `path`.
+priv fn br_write_in_place(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.WriteOnly, 438u32)?
+        let wrote: bool = try { std.sys.Fs.write_all(fd, text)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close(move fd)?
+        wrote
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Replaces `path` with `text` atomically through a sibling `.NAME.<tag>` temporary file
+/// created under the umask (as `mktemp`, `chmod` from `umask -S` and `mv -f` do), leaving
+/// no temporary behind on failure.
+/// A directory at `path` fails; a device, FIFO or socket (`/dev/null`) is written in place, as
+/// renaming over it would fail or replace it. `std.os.open` sets close-on-exec on every fd.
+pub fn br_write_file(path: str, text: str, name: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if bench_stat(path) is .Some(st) {
+        if st.kind == std.sys.FileKind.Dir { return false }
+        if st.kind != std.sys.FileKind.File { return br_write_in_place(path, text) }
+    }
+    let dir: str = br_dirname(path)
+    let now: u64 = std.sys.Clock.now()
+    let pid: u32 = std.sys.Process.pid()
+    for attempt in 0..64u64 {
+        let tag: str = br_tmp_tag(now, pid, attempt)
+        let tmp: str = bench_join(dir, ".${name}.${tag}")
+        match br_open_tmp(tmp) {
+            BrTmp.Taken => continue,
+            BrTmp.Failed => return false,
+            BrTmp.Made { fd } => {
+                let wrote: bool = try { std.sys.Fs.write_all(fd, text)?; true } catch { std.sys.IoError { .. } => false }
+                let closed: bool = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+                let moved: bool = wrote && closed && (try { std.sys.Fs.rename(tmp, path)?; true } catch { std.sys.IoError { .. } => false })
+                if !moved { let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false } }
+                return moved
+            },
+        }
+    }
+    false
+}
+
+/// The sanitized first line of `ldd --version 2>&1`.
+priv fn br_glibc(host: BrHost) -> str needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
+    let merged: str = bench_join(host.work, "ldd.out")
+    let env: Vec<str> = std.sys.inherited_env()
+    br_env_set(mut env, "LC_ALL", "C")
+    let run: BrProc = br_exec_files(["ldd", "--version"], "", .Some(env), merged, merged)
+    if !run.spawned { return "" }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(merged)? } catch { std.sys.IoError { .. } => return "" }
+    let line: Vec<u8> = []
+    for b in bytes.view_of() {
+        if b == '\n' { break }
+        line.push(b)
+    }
+    br_sanitize(host, line.view_of())
+}
+/// The rival ids `--check-rivals` checks: every active suite (tag-filtered) for `all` or no
+/// `--suite`, else the listed ids.
+priv fn br_check_ids(o: BrOpts, doc: std.json.Value) -> Vec<str> fails { BrDie } {
+    let ids: Vec<str> = []
+    let spec: str = o.suite ?? "all"
+    let suites: Vec<std.json.Value> = jitems(jget(doc, "suites"))
+    if spec == "all" {
+        for s in suites.view_of() {
+            if jtype(s) != "object" || !jstr_is(jget(s, "status"), "active") { continue }
+            let Some(id) = jstr(jget(s, "id")) else { continue }
+            if o.tag.len() > 0u64 && !(jtype(jget(s, "tags")) == "array" && br_has_tag(s, o.tag)) { continue }
+            ids.push(id)
+        }
+        if ids.len() == 0u64 { fail br_die("no active suites matched filter") }
+        return ids
+    }
+    for req in br_split_spec(spec)? {
+        let found: Option<std.json.Value> = .None
+        for s in suites.view_of() {
+            if jtype(s) == "object" && jstr_is(jget(s, "id"), req) && found is .None { found = .Some(s.clone()) }
+        }
+        let Some(s) = found else { fail br_die("unknown suite: ${req}") }
+        if o.tag.len() > 0u64 && !(jtype(jget(s, "tags")) == "array" && br_has_tag(s, o.tag)) { continue }
+        if !ids.contains(req) { ids.push(req.clone()) }
+    }
+    if ids.len() == 0u64 { fail br_die("no selected suites matched filter") }
+    ids
+}
+
+/// The ids of a `--suite` list, refusing an empty one (`,a`, `a,`, `a,,b`).
+pub fn br_split_spec(spec: str) -> Vec<str> fails { BrDie } {
+    if spec.len() == 0u64 || spec.starts_with(",") || spec.ends_with(",") || std.text.contains(spec, ",,") {
+        fail br_die("empty suite id in --suite")
+    }
+    std.text.split(spec, ",")
+}
+
+/// Whether lockfile document `doc` has `schema_version` 1 and well-shaped `.rivals` entries.
+priv fn br_lock_shape_ok(doc: std.json.Value) -> bool {
+    if jtype(doc) != "object" || !br_eq(jget(doc, "schema_version"), br_num_value("1")) { return false }
+    let rivals: std.json.Value = jget(doc, "rivals")
+    if jtype(rivals) != "object" { return false }
+    for k in jkeys(rivals) {
+        let v: std.json.Value = jget(rivals, k)
+        if jtype(v) != "object" || jtype(jget(v, "present")) != "boolean" { return false }
+        let ver: std.json.Value = jget(v, "version")
+        if !(jtype(ver) == "null" || jtype(ver) == "string") { return false }
+    }
+    true
+}
+
+/// `bench/run --check-rivals FILE`: compares host rival versions against the lockfile; exit `1`
+/// on any drift.
+pub fn br_check_rivals(o: BrOpts, host: BrHost) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } fails { BrDie } {
+    if o.check_file.len() == 0u64 { fail br_die("--check-rivals needs a lockfile path") }
+    if !bench_is_file(o.check_file) { fail br_die("rival lockfile not found: ${o.check_file}") }
+    let file: str = if o.check_file.starts_with("-") { "./${o.check_file}" } else { o.check_file.clone() }
+    let Some(ldocs) = br_read_docs(file) else { fail br_die("rival lockfile is not valid JSON: ${file}") }
+    if ldocs.len() == 0u64 || !br_lock_shape_ok(ldocs[ldocs.len() - 1u64]) {
+        fail br_die("invalid rival lockfile (expected schema_version 1 with .rivals objects): ${file}")
+    }
+    let lock: std.json.Value = jget(ldocs[ldocs.len() - 1u64], "rivals")
+    let mdocs: Vec<std.json.Value> = br_manifest_docs(o)?
+    let doc: std.json.Value = mdocs[mdocs.len() - 1u64].clone()
+    let ids: Vec<str> = br_check_ids(o, doc)?
+    let wanted: Vec<BrRival> = []
+    for s in jitems(jget(doc, "suites")) {
+        if jtype(s) != "object" || jtype(jget(s, "rivals")) != "array" { continue }
+        let Some(id) = jstr(jget(s, "id")) else { continue }
+        if !ids.contains(id) { continue }
+        br_suite_rivals(s, mut wanted)
+    }
+    let out: str = ""
+    let checked: u64 = 0u64
+    let drift: u64 = 0u64
+    let grouped: Vec<BrRival> = br_group_rivals(wanted.view_of())
+    for r in grouped.view_of() {
+        if r.name.len() == 0u64 { continue }
+        let has: bool = jhas(lock, r.name)
+        let entry: std.json.Value = jget(lock, r.name)
+        let lpres: bool = has && br_is_true(jget(entry, "present"))
+        let lver: str = if has { jstr(jget(entry, "version")) ?? "" } else { "" }
+        let probe: Option<str> = br_probe(host, r.cmd)
+        let hver: str = probe.clone() ?? ""
+        let hpres: bool = probe is .Some(_)
+        if r.required {
+            checked += 1u64
+            let line: str = if !has { "DRIFT missing in lockfile: ${r.name} (required)\n" }
+                else if !lpres {
+                    if hpres { "DRIFT missing in lockfile: ${r.name} (locked=absent, actual=${hver})\n" } else { "DRIFT missing rival: ${r.name} (absent on host and in lockfile)\n" }
+                }
+                else if !hpres { "DRIFT missing rival: ${r.name} (locked=${lver})\n" }
+                else if hver != lver { "DRIFT version mismatch: ${r.name} (locked=${lver}, actual=${hver})\n" }
+                else { "" }
+            if line.len() > 0u64 {
+                out.push(line)
+                drift += 1u64
+            }
+        } else if has && lpres && hpres {
+            checked += 1u64
+            if hver != lver {
+                out.push("DRIFT version mismatch: ${r.name} (optional; locked=${lver}, actual=${hver})\n")
+                drift += 1u64
+            }
+        }
+    }
+    if drift > 0u64 {
+        return bench_emit(bench_run(1u8, out, "check-rivals: FAIL (${drift} drift(s) across ${checked} rival(s))\n"))
+    }
+    out.push("check-rivals: ok (${checked} rival(s) matched)\n")
+    bench_emit(bench_run(0u8, out, ""))
+}

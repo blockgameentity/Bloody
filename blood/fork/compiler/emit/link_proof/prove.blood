@@ -1,0 +1,1058 @@
+/// Single-pass fail-closed native compilation and link-input proof entrypoint
+/// (`prove_native_inputs`) for `link_proof.blood`.
+namespace blood.emit;
+
+/// Where an `ld_flags` token's argument lives once classified by `lp_classify_ld_flag`.
+@derive(Copy, Eq)
+priv enum LdArg {
+    Inline(u64) // attached to the flag itself, starting at this ASCII byte offset
+    Next        // carried in `flags[k + 1]`
+}
+
+/// Classified linker flag token shared by preflight validation and digest assembly.
+@derive(Copy, Eq)
+priv enum LdTok {
+    LibDir(LdArg)
+    FrameworkDir(LdArg)
+    Lib(LdArg)
+    Framework
+    Sysroot(LdArg)
+    WasmStackSize
+    InputFile
+    Pure
+}
+
+priv struct LpPreflight {
+    priv spec_digest: blood.Hash
+    priv parsed_target: blood.drive_core.Target
+    priv eff_target: str
+    priv eff_cc: str
+    priv raw_cc: str
+    priv tcc: CcIdentity
+    priv wasm: bool
+    priv apple: bool
+    priv windows: bool
+    priv elf: bool
+    priv lib_os: NativeLibOs
+    priv ins: blood.drive_core.LinkInputs
+    priv env_lib_dirs: Vec<str>
+}
+
+priv struct LpToolchain { priv resolved_cc_hash: Option<blood.Hash> = .None, priv win_tc_lib_dirs: Vec<str> = [] }
+
+priv struct LpInspectState {
+    priv deplibs: Vec<str> = []
+    priv dep_seen: Set<str>
+    priv win_crt_libs: Vec<str> = []
+    priv win_crt_seen: Set<str>
+    priv lib_cache: Map<str, LpCandidateRead>
+    priv init_sections: NativeBuildProof.InitSections = .Absent
+}
+
+priv struct LpLdWalk { priv user_ldirs: Vec<str>, priv fdirs: Vec<str>, priv extra_ld_libs: Vec<str>, priv extra_ld_frameworks: Vec<str> }
+
+priv struct LpSearchDirs { priv win_sys_ldirs: Vec<str>, priv ldirs: Vec<str>, priv apple_sdk: Option<str> }
+
+priv fn lp_extend_unique(mut dst: Vec<str>, src: [str]) {
+    for item in src {
+        if !dst.contains(item) { dst.push(item.clone()) }
+    }
+}
+
+priv fn lp_next_flag(flags: Vec<str>, k: u64) -> Option<str> {
+    if k + 1 < flags.len() { .Some(flags[k + 1].clone()) } else { .None }
+}
+
+priv fn lp_ld_arg_step(arg: LdArg) -> u64 {
+    match arg { .Inline(_) => 1u64, .Next => 2u64 }
+}
+
+priv fn lp_ld_tok_step(tok: LdTok) -> u64 {
+    match tok {
+        .LibDir(a) => lp_ld_arg_step(a)
+        .FrameworkDir(a) => lp_ld_arg_step(a)
+        .Lib(a) => lp_ld_arg_step(a)
+        .Sysroot(a) => lp_ld_arg_step(a)
+        .Framework | .WasmStackSize => 2u64
+        .InputFile | .Pure => 1u64
+    }
+}
+
+priv fn lp_ld_arg_text(f: str, flags: Vec<str>, k: u64, arg: LdArg) -> str {
+    match arg { .Inline(off) => f[off..f.len()].clone(), .Next => flags[k + 1].clone() }
+}
+
+priv fn lp_search_chain(
+    pf: LpPreflight, tag: str, name: str, dirs: Vec<str>, cands: Vec<str>, allow_missing: bool,
+    mut disk: blood.drive_core.Disk, mut ist: LpInspectState, mut m: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } {
+    let ctx = LpSearchChainCtx {
+        tag, name, dirs, cands, allow_unresolved: allow_missing,
+        fmt: pf.parsed_target.obj_format(),
+    }
+    lp_hash_search_chain_inspect(mut disk, ctx, mut ist, mut m)
+}
+
+/// Classify one `ld_flags` token (with its optional successor `next`) using the single platform-
+/// gated rule set shared by preflight validation and digest assembly. Returns `.None` (fail-closed)
+/// for response files (`@rsp`), missing required arguments, non-Apple framework and sysroot flags,
+/// empty Windows `/libpath:` / `-libpath:`, and any uninspected linker flag.
+priv fn lp_classify_ld_flag(f: str, next: Option<str>, wasm: bool, windows: bool, apple: bool) -> Option<LdTok> {
+    if f.starts_with("@") { return .None }
+    if f == "-L" { return if next is .Some(_) { .Some(.LibDir(.Next)) } else { .None } }
+    if f.starts_with("-L") && f.len() > 2 { return .Some(.LibDir(.Inline(2u64))) }
+    // Keep `-L` ahead of `-libpath:` to preserve existing precedence with GNU-style `-L<dir>`.
+    if windows && (blood.drive_core.ascii_starts_with_ignore_case(f, "/libpath:") || blood.drive_core.ascii_starts_with_ignore_case(f, "-libpath:")) {
+        return if f.len() > 9 { .Some(.LibDir(.Inline(9u64))) } else { .None }
+    }
+    if f == "-F" { return if apple && (next is .Some(_)) { .Some(.FrameworkDir(.Next)) } else { .None } }
+    if f.starts_with("-F") && f.len() > 2 { return if apple { .Some(.FrameworkDir(.Inline(2u64))) } else { .None } }
+    if f == "-l" {
+        return match next {
+            .Some(nv) if blood.drive_core.link_lib_name_ok(nv) => .Some(.Lib(.Next))
+            _ => .None
+        }
+    }
+    if f.starts_with("-l") && f.len() > 2 {
+        return if blood.drive_core.link_lib_name_ok(f[2..f.len()]) { .Some(.Lib(.Inline(2u64))) } else { .None }
+    }
+    if f == "-framework" || f == "-weak_framework" {
+        return if apple && (next is .Some(_)) { .Some(.Framework) } else { .None }
+    }
+    if f == "-isysroot" || f == "-syslibroot" {
+        return if apple && (next is .Some(_)) { .Some(.Sysroot(.Next)) } else { .None }
+    }
+    if f.starts_with("-isysroot") && f.len() > 9 { return if apple { .Some(.Sysroot(.Inline(9u64))) } else { .None } }
+    if wasm && f == "-z" {
+        return match next { .Some(nv) if nv.starts_with("stack-size=") => .Some(.WasmStackSize), _ => .None }
+    }
+    if windows && (f == blood.drive_core.WINDOWS_GUI_SUBSYSTEM_FLAG || blood.drive_core.windows_delayload_flag_allowed(f)) {
+        return .Some(.Pure)
+    }
+    if !f.starts_with("-") && !(windows && f.starts_with("/")) { return .Some(.InputFile) }
+    let rpath_target: blood.drive_core.RpathTarget = if apple { .MachO } else { .Other }
+    if lp_is_safe_pure_ld_flag(f, wasm, rpath_target) { return .Some(.Pure) }
+    // Fail closed on any uninspected linker flag (`-Wl,*`, `-Xlinker`, `-T*`, `--version-script*`, etc.).
+    .None
+}
+
+priv fn lp_preflight_ld_flags(flags: Vec<str>, wasm: bool, windows: bool, apple: bool) -> bool {
+    let k: u64 = 0
+    while k < flags.len() {
+        let .Some(tok) = lp_classify_ld_flag(flags[k], lp_next_flag(flags, k), wasm, windows, apple) else {
+            return false
+        }
+        k += lp_ld_tok_step(tok)
+    }
+    true
+}
+
+/// Whether a native Linux Clang runtime link (`PgoMode.Generate` or sanitizer) may switch to an
+/// exact vendor `--target=<triple>` and resolve a vendor-prefixed linker or `libclang_rt.*`
+/// outside `lp_hash_system_toolchain`'s canonical `resolve_elf_lld` and driver
+/// checks. Declining in preflight prevents both minting and warm stale reuse (including
+/// `build_fast_holds`) without spawning or duplicating driver resolution.
+priv fn proof_declines_linux_clang_rt_for_host(
+    parsed_target: blood.drive_core.Target, host: blood.drive_core.Target, eff_cc: str,
+    kind: blood.drive_core.LinkKind, purpose: blood.drive_core.EmitPurpose, tcc_flags: Vec<str>,
+) -> bool {
+    if !blood.drive_core.link_is_native_linux_clang(parsed_target, host, eff_cc) { return false }
+    let knobs = blood.drive_core.link_knobs_of_flags(tcc_flags, false)
+    blood.drive_core.link_needs_clang_rt(kind, purpose, knobs)
+}
+
+/// Whether a native link proof supports `profile` with `env`: rejects musl and Android ELF
+/// targets, and rejects COFF targets of any OS other than Windows because the linker, `LIB` and
+/// CRT probes below all read Windows conventions.
+priv fn link_proof_target_supported(profile: compiler.TargetProfile, env: compiler.ParsedEnv) -> bool {
+    if profile.obj_format is .Elf && (env is .Musl || profile.os is .Android) { return false }
+    !(profile.is_coff() && !profile.is_windows())
+}
+
+/// Fast <1 ms preflight before spawning any `clang -M` probes: reject unsupported ELF targets
+/// (`musl`, `android`, and native Linux Clang PGO-generate/sanitizer links), COFF targets of an OS
+/// other than Windows, non-Apple frameworks, raw unhandled C preprocessor flags, unsupported
+/// `ld_flags`, and bad library search environments.
+priv fn lp_preflight(
+    spec: NativeLinkSpec, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind,
+    target: str, objs_dir: str, cc_path: str, cc: CcIdentity,
+) -> Option<(LpPreflight, Option<NativePlan>)> needs { std.os.Libc } {
+    for cf in cc.flags {
+        if cf == "-static" || cf == "-Bstatic" || cf.starts_with("-fuse-ld=") || cf.starts_with("--ld-path=") {
+            return .None
+        }
+    }
+    let spec_digest = lp_spec_digest(spec, cc_path, objs_dir)
+    let raw_target = if target != "" { target.clone() } else { cc.target.clone() }
+    let .Some(parsed_target) = (try blood.drive_core.Target.parse_or_host(raw_target)).ok() else { return .None }
+    let eff_target = parsed_target.triple()
+    let eff_spec = link_spec_for_identity(spec, kind, eff_target, cc)
+    let target_flag = cc_target_flag_for_identity(cc, parsed_target)
+    let raw_cc = cc_path.clone()
+    let eff_cc = blood.drive_core.cc_resolve_for_target(cc_path, parsed_target)
+    // The identity as it compiles and links for `parsed_target`: a host identity's `-isysroot` and
+    // CPU flags never pick the SDK or C flags of a cross-target proof.
+    let tcc = cc_identity_for_target(cc, parsed_target)
+
+    let wasm = parsed_target.is_wasm()
+    let apple = parsed_target.is_apple()
+    let windows = parsed_target.is_windows()
+    let elf = parsed_target.is_elf()
+    if !link_proof_target_supported(parsed_target.profile(), parsed_target.env()) { return .None }
+    if elf && proof_declines_linux_clang_rt_for_host(
+        parsed_target, blood.drive_core.physical_host_target(), eff_cc, kind, purpose, tcc.flags,
+    ) {
+        return .None
+    }
+    if !apple && eff_spec.inputs.frameworks.len() > 0 { return .None }
+    if !windows && eff_spec.inputs.win_res is .Some { return .None }
+    let lib_os: NativeLibOs = match parsed_target.obj_format() {
+        .MachO => .Apple
+        .Coff => .Windows
+        .Elf | .Wasm => .Elf
+    }
+
+    let nplan_opt: Option<NativePlan> = if eff_spec.c_sources.len() > 0 {
+        // Only flags the shared `c_flags` allowlist admits earn a proof: one list decides what a
+        // manifest may write and what a warm build may trust.
+        if native_spec_refused(eff_spec) is .Some(_) { return .None }
+        .Some(NativePlan.for_spec(eff_spec, objs_dir, eff_cc, tcc, target_flag, purpose))
+    } else {
+        .None
+    }
+    let ins = eff_spec.inputs
+    if blood.drive_core.link_inputs_refused(ins) is .Some(_) { return .None }
+    if !lp_preflight_ld_flags(ins.ld_flags, wasm, windows, apple) { return .None }
+
+    let env_lib_dirs: Vec<str> = []
+    if !lp_push_env_search_dirs(if windows { "LIB" } else { "LIBRARY_PATH" }, mut env_lib_dirs) { return .None }
+
+    let pf = LpPreflight {
+        spec_digest, parsed_target, eff_target, eff_cc, raw_cc, tcc,
+        wasm, apple, windows, elf, lib_os, ins, env_lib_dirs,
+    }
+    .Some((pf, nplan_opt))
+}
+
+/// Proved ELF `ld.lld` executable returned by [[lp_prove_elf_lld]]: the resolved `LinkLld`
+/// choice, selected path (`argv[0]` / directory), canonical target, and 256-bit tool identity
+/// digest from [[tool_content]] (trusted-toolchain contract).
+priv struct LpElfLld {
+    priv lld: blood.drive_core.LinkLld
+    priv program: str
+    priv real_path: str
+    priv digest: blood.Hash
+}
+
+@derive(Copy)
+priv enum ElfLinkerProof { LldOnly, AllowDefault }
+
+/// Resolve, canonicalize, and identify the ELF linker executable for `req` via
+/// [[blood.drive_core.resolve_elf_lld]] and [[tool_content]] (trusted-toolchain contract).
+/// Under `.LldOnly`, `.Absent` fails closed so `ld.lld`-only callers (such as shared ThinLTO)
+/// never accept a default system linker; under `.AllowDefault`, a proved `.Absent` default
+/// linker is hashed under the `"elf-ld"` lane. Records both the selected path (`argv[0]` /
+/// directory) and its canonical target so a canonicalized symlink retarget or accepted relative
+/// `COMPILER_PATH` entry (such as `./cross-ld.lld`) is bound into the returned identity and
+/// changes it when the target shifts. Fails closed when resolution (including unproved choices
+/// or rejected overrides), canonicalization (for example, a non-UTF-8 symlink target), or
+/// [[tool_content]] fails.
+priv fn prove_elf_linker(
+    cache_dir: str,
+    req: blood.drive_core.ElfLldRequest,
+    policy: ElfLinkerProof,
+) -> Option<LpElfLld> needs { std.os.Libc } {
+    let resolved = blood.drive_core.resolve_elf_lld(req)
+    let .Some(program) = resolved.program else { return .None }
+    let lane = match resolved.lld {
+        .At => "elf-lld-at"
+        .Versioned(ver) => "elf-lld-$ver"
+        .Lld => "elf-lld"
+        .Absent => match policy {
+            .LldOnly => return .None
+            .AllowDefault => "elf-ld"
+        }
+    }
+    let .Some(real_path) = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.resolve(program)).ok()
+    } else {
+        return .None
+    }
+    let .Some(digest) = tool_content(cache_dir, real_path, lane) else { return .None }
+    .Some(LpElfLld { lld: resolved.lld, program, real_path, digest })
+}
+
+/// `ld.lld`-only wrapper around [[prove_elf_linker]] (rejects `.Absent`).
+priv fn lp_prove_elf_lld(
+    cache_dir: str,
+    req: blood.drive_core.ElfLldRequest,
+) -> Option<LpElfLld> needs { std.os.Libc } {
+    prove_elf_linker(cache_dir, req, .LldOnly)
+}
+
+/// Hash the link driver's default Clang config state into `m`: non-Clang, disabled, and absent
+/// configs record their tags, a hashed config appends its digest, and an unverified probe or a
+/// Clang-named alias resolving to a non-Clang target fails closed (without spawning the target).
+priv fn lp_hash_clang_config(
+    cache_dir: str,
+    raw_prog: str,
+    resolved_prog: str,
+    content: blood.Hash,
+    target_flag: str,
+    mut m: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } {
+    if !blood.drive_core.link_cc_is_clang(resolved_prog) {
+        if blood.drive_core.link_cc_is_clang(raw_prog) { return false }
+        native_field(mut m, "clang-cfg:non-clang")
+        return true
+    }
+    if blood.drive_core.clang_default_config_disabled() {
+        native_field(mut m, "clang-cfg:disabled")
+        return true
+    }
+    let probe_prog = c_driver_probe_program(raw_prog, resolved_prog)
+    match probe_cc_clang_config_cached(cache_dir, probe_prog, content, target_flag) {
+        .Absent => {
+            native_field(mut m, "clang-cfg:absent")
+            true
+        }
+        .Hashed { digest, .. } => {
+            native_field(mut m, "clang-cfg:${digest.hex()}")
+            true
+        }
+        .Unverified => false
+    }
+}
+
+priv fn lp_hash_system_toolchain(
+    pf: LpPreflight, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, mut m: std.bytes.Bytes,
+) -> Option<LpToolchain> needs { std.os.Libc } {
+    let win_tc_lib_dirs: Vec<str> = []
+    let cache_dir = emit_toolchain_cache_dir()
+    let .Some(resolved_cc) = np_resolve_cc_no_xcrun(pf.eff_cc) else { return .None }
+    let .Some(ch) = tool_content(cache_dir, resolved_cc, "clang") else { return .None }
+    native_field(mut m, resolved_cc)
+    native_field(mut m, ch.hex())
+    if pf.apple {
+        let (link_prog, link_lto) = lp_apple_link_program(kind, pf.parsed_target, pf.eff_cc, pf.tcc.flags)
+        let (apple_driver, apple_ch): (str, blood.Hash) = if link_prog != pf.eff_cc {
+            let .Some(usr_clang) = np_resolve_cc_no_xcrun(link_prog) else { return .None }
+            let .Some(ach) = tool_content(cache_dir, usr_clang, "apple-ld-clang") else { return .None }
+            native_field(mut m, "apple-clang:$usr_clang:${ach.hex()}")
+            (usr_clang, ach)
+        } else {
+            (resolved_cc.clone(), ch)
+        }
+        if !(kind is .StaticLib) {
+            if !lp_hash_clang_config(cache_dir, link_prog, apple_driver, apple_ch, cc_target_flag_for_identity(pf.tcc, pf.parsed_target), mut m) {
+                return .None
+            }
+        }
+        if !(kind is .StaticLib) && !(link_lto is blood.drive_core.LtoMode.Off) && !lp_hash_darwin_lto_library(cache_dir, apple_driver.clone(), mut m) {
+            return .None
+        }
+        if kind is .StaticLib {
+            if !std.os.macos() { return .None }
+            if !lp_hash_darwin_tools(cache_dir, "/usr/bin/libtool", "libtool", mut m) { return .None }
+        } else if !lp_hash_darwin_tools(cache_dir, apple_driver, "ld", mut m) {
+            return .None
+        }
+    } else if pf.wasm {
+        let wasm_ld = blood.drive_core.link_wasm_ld_program()
+        let .Some(res_wld) = np_resolve_cc_no_xcrun(wasm_ld) else { return .None }
+        let .Some(wh) = tool_content(cache_dir, res_wld, "wasm-ld") else { return .None }
+        native_field(mut m, "wld:$res_wld:${wh.hex()}")
+    } else if pf.elf {
+        if kind is .StaticLib {
+            let .Some(ar_prog) = blood.drive_core.elf_staticlib_ar_program(pf.eff_cc) else { return .None }
+            let .Some(ah) = tool_content(cache_dir, ar_prog, "elf-ar") else { return .None }
+            native_field(mut m, "ar:$ar_prog:${ah.hex()}")
+            match blood.drive_core.elf_staticlib_objcopy_program(pf.parsed_target, pf.eff_cc) {
+                .Some(oc) => {
+                    let .Some(oh) = tool_content(cache_dir, oc.path, "elf-objcopy") else { return .None }
+                    native_field(mut m, "objcopy:${oc.path}:${oh.hex()}")
+                    match blood.drive_core.elf_staticlib_ld_program(pf.parsed_target, pf.eff_cc, oc.is_gnu) {
+                        .Some(ldp) => {
+                            let .Some(lh) = tool_content(cache_dir, ldp.path, "elf-prelink-ld") else { return .None }
+                            native_field(mut m, "prelink-ld:${ldp.path}:${lh.hex()}")
+                        }
+                        .None => native_field(mut m, "prelink-ld:none")
+                    }
+                }
+                .None => native_field(mut m, "objcopy:none")
+            }
+            match blood.drive_core.elf_staticlib_lld_program(pf.parsed_target, pf.eff_cc) {
+                .Some(lldp) => {
+                    let .Some(lh) = tool_content(cache_dir, lldp, "elf-prelink-lld") else { return .None }
+                    native_field(mut m, "prelink-lld:${lldp}:${lh.hex()}")
+                }
+                .None => native_field(mut m, "prelink-lld:none")
+            }
+            return .Some(LpToolchain { resolved_cc_hash: .Some(ch), win_tc_lib_dirs })
+        }
+        let .Some(proved) = prove_elf_linker(cache_dir, blood.drive_core.ElfLldRequest {
+            target: pf.parsed_target,
+            cc_path: pf.eff_cc.clone(),
+            raw_cc: .Some(pf.raw_cc.clone()),
+            ld_flags: pf.ins.ld_flags.clone(),
+            target_triple: .Some(pf.eff_target.clone()),
+        }, .AllowDefault) else { return .None }
+        if !lp_hash_clang_config(cache_dir, pf.eff_cc, resolved_cc, ch, blood.drive_core.link_effective_target_flag(pf.parsed_target), mut m) {
+            return .None
+        }
+        native_field(mut m, lp_lld_tag(proved.lld))
+        native_field(mut m, "lld:${proved.program}:${proved.digest.hex()}")
+        native_field(mut m, "lld-real:${proved.real_path}")
+        let mold_knobs = blood.drive_core.link_knobs_of_flags(pf.tcc.flags, blood.drive_core.link_emit_relocs())
+        if std.os.linux() && !(proved.lld is .Absent) && blood.drive_core.direct_ld_enabled()
+            && pf.parsed_target == blood.drive_core.physical_host_target()
+            && blood.drive_core.elf_mold_eligible(
+                blood.drive_core.elf_mold_mode(), true, true, pf.parsed_target, kind, purpose,
+                mold_knobs, blood.drive_core.env_text("BLOOD_LD"), pf.ins.ld_flags.view_of(),
+            ) {
+            match blood.drive_core.elf_mold_path() {
+                .Some(mp) => {
+                    let resolved_mp = provide { std.sys.SystemFs } { std.sys.Fs.resolve(mp) ?? mp }
+                    let .Some(mh) = tool_content(cache_dir.clone(), resolved_mp.clone(), "elf-mold") else { return .None }
+                    native_field(mut m, "mold:$resolved_mp:${mh.hex()}")
+                }
+                .None => native_field(mut m, "mold:none")
+            }
+        }
+    } else if pf.windows {
+        if !(kind is .StaticLib) {
+            if !lp_hash_clang_config(cache_dir, pf.eff_cc, resolved_cc, ch, blood.drive_core.link_effective_target_flag(pf.parsed_target), mut m) {
+                return .None
+            }
+        }
+        if blood.drive_core.discover_win_lld_toolchain_cached(cache_dir, pf.eff_cc, pf.parsed_target) is .Some(wtc) {
+            lp_extend_unique(mut win_tc_lib_dirs, wtc.lib_paths)
+            let .Some(wth) = tool_content(cache_dir, wtc.lld_link, "win-lld-tc") else { return .None }
+            native_field(mut m, "winlld-tc:${wtc.lld_link}:${wth.hex()}")
+        }
+        let cc_dir = blood.drive_core.path_parent_dir(resolved_cc)
+        let cand_exe = if cc_dir != "" { blood.drive_core.path_join_sep(cc_dir, "lld-link.exe") } else { "" }
+        let cand_plain = if cc_dir != "" { blood.drive_core.path_join_sep(cc_dir, "lld-link") } else { "" }
+        let sib_exe: Option<str> = if cand_exe != "" && np_regular_file_follow_present(cand_exe.clone(), true) { .Some(cand_exe) } else { .None }
+        let sib_plain: Option<str> = if cand_plain != "" && np_regular_file_follow_present(cand_plain.clone(), true) { .Some(cand_plain) } else { .None }
+        let win_lld_opt: Option<str> = match sib_exe {
+            .Some(p) => .Some(p)
+            .None => match sib_plain {
+                .Some(p) => .Some(p)
+                .None => match np_resolve_cc_no_xcrun("lld-link.exe") {
+                    .Some(p) => .Some(p)
+                    .None => np_resolve_cc_no_xcrun("lld-link")
+                }
+            }
+        }
+        let .Some(wlp) = win_lld_opt else { return .None }
+        let .Some(wh) = tool_content(cache_dir, wlp.clone(), "win-lld") else { return .None }
+        native_field(mut m, "winlld:$wlp:${wh.hex()}")
+    } else {
+        // No linker above was hashed (COFF for an OS other than Windows): no proof.
+        return .None
+    }
+    .Some(LpToolchain { resolved_cc_hash: .Some(ch), win_tc_lib_dirs })
+}
+
+priv fn lp_hash_toolchain_and_env(
+    pf: LpPreflight, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind,
+    cc_path: str, cc: CcIdentity, is_system: bool, mut m: std.bytes.Bytes,
+) -> Option<LpToolchain> needs { std.os.Libc } {
+    if cc.trust is .Unverified { return .None }
+    native_field(mut m, pf.spec_digest.hex())
+    native_field(mut m, cc.version)
+    native_field(mut m, cc.target)
+    native_field(mut m, lp_backend_tag(cc.backend))
+    native_field(mut m, "${cc.flags.len()}")
+    for f in cc.flags { native_field(mut m, f) }
+    native_field(mut m, cc_path)
+    native_field(mut m, pf.eff_cc)
+    let tc = if is_system {
+        let .Some(sys_tc) = lp_hash_system_toolchain(pf, purpose, kind, mut m) else { return .None }
+        sys_tc
+    } else {
+        LpToolchain {}
+    }
+    native_field(mut m, pf.eff_target)
+    native_field(mut m, lp_purpose_tag(purpose))
+    native_field(mut m, lp_kind_tag(kind))
+    let raw_env_snap = provide { std.sys.SystemEnv } { std.sys.Env.snapshot() }
+    for env_name in NATIVE_LINK_RAW_ENV {
+        match raw_env_snap.get_bytes(env_name) {
+            .Some(val) => { m.push_byte(1); native_field_bytes(mut m, val.view_of()) }
+            .None => m.push_byte(0)
+        }
+    }
+    for knob in NATIVE_LINK_KNOBS {
+        native_field(mut m, "$knob=${blood.drive_core.env_text(knob)}")
+    }
+    .Some(tc)
+}
+
+/// Reuse `prior`'s C/Objective-C snapshot without re-reading `.d` receipts or re-scanning headers
+/// when every source is local and [[lp_proof_inputs_hold]] confirms all captured inputs still
+/// match. External sources always re-run the full probe so confinement checks are never skipped.
+priv fn reuse_prior_c_snapshot(
+    prior: Option<NativeBuildProof>,
+    pf: LpPreflight,
+    nplan: NativePlan,
+    snap_cdrv: str,
+    purpose: blood.drive_core.EmitPurpose,
+    kind: blood.drive_core.LinkKind,
+    cc: CcIdentity,
+    mut disk: blood.drive_core.Disk,
+) -> Option<NativeProofSnapshot> needs { std.os.Libc } {
+    let .Some(p) = prior else { return .None }
+    if snap_cdrv == "" || p.c_driver_id != snap_cdrv { return .None }
+    for s in nplan.sources {
+        if s.external { return .None }
+    }
+    if !lp_proof_inputs_hold(p, pf.spec_digest, nplan, pf.parsed_target, purpose, kind, cc, mut disk) {
+        return .None
+    }
+    .Some(NativeProofSnapshot {
+        jobs: p.jobs.clone(),
+        spawned_probes: 0,
+        file_digests: p.file_digests.clone(),
+        pragma_inodes: p.pragma_inodes.clone(),
+        has_active_timestamp: p.has_active_timestamp,
+        tz_env: p.tz_env.clone(),
+        timestamp_mtimes: p.timestamp_mtimes.clone(),
+        dotdot_deps: p.dotdot_deps.clone(),
+        watched_dirs: p.watched_dirs.clone(),
+        dirs_digest: p.dirs_digest,
+        sys_sdk_exempt: p.sys_sdk_exempt.clone(),
+        snapshot_ok: true,
+    })
+}
+
+priv fn lp_probe_c_snapshot(
+    pf: LpPreflight, nplan_opt: Option<NativePlan>, resolved_cc_hash: Option<blood.Hash>,
+    purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, cc: CcIdentity,
+    prior: Option<NativeBuildProof>, is_system: bool, mut disk: blood.drive_core.Disk,
+) -> Option<(NativeProofSnapshot, str)> needs { std.os.Libc } {
+    let .Some(nplan) = nplan_opt else {
+        return .Some((NativeProofSnapshot { jobs: [], spawned_probes: 0 }, ""))
+    }
+    if is_system && resolved_cc_hash is .None { return .None }
+    let drv = c_driver_id_status(nplan, disk)
+    if drv.trust is .Unverified { return .None }
+    let snap_cdrv = drv.id
+    if is_system {
+        if reuse_prior_c_snapshot(prior, pf, nplan, snap_cdrv, purpose, kind, cc, mut disk) is .Some(snap) {
+            return .Some((snap, snap_cdrv))
+        }
+    }
+    let probed: Option<NativeProofSnapshot> = try {
+        .Some(native_jobs_with_proof_snapshot(nplan, mut disk, NativeJobsMode.ProofSnapshot)?)
+    } catch {
+        NotFound { .. } => .None
+        blood.drive_core.IoFailed { .. } => .None
+    }
+    let .Some(snap) = probed else { return .None }
+    if !snap.snapshot_ok { return .None }
+    if is_system && (snap.dirs_digest is .None) { return .None }
+    for j in snap.jobs {
+        if j.force || j.uncertain { return .None }
+    }
+    .Some((snap, snap_cdrv))
+}
+
+priv fn lp_new_inspect_state(windows: bool, libs: Vec<str>) -> LpInspectState {
+    let dep_seen = Set.new<str>()
+    let win_crt_libs: Vec<str> = []
+    let win_crt_seen = Set.new<str>()
+    if windows {
+        for s in WINDOWS_IMPLICIT_CRT_STEMS {
+            if win_crt_seen.insert(s.clone()) { win_crt_libs.push(s.clone()) }
+        }
+    }
+    for l in libs {
+        if blood.drive_core.link_optional_lib_name(l) is .None {
+            let _ = dep_seen.insert(l.clone())
+        }
+    }
+    LpInspectState { dep_seen, win_crt_libs, win_crt_seen, lib_cache: Map.new() }
+}
+
+/// Read, inspect, and digest one `native_objs` input bounded to `max_bytes` (checked before
+/// allocation on host disks via `obj_receipt_read_bounded`). Returns `.Uncertain` when missing,
+/// symlinked, empty, oversized, or rejected by `lp_inspect_link_input_bytes`.
+priv fn lp_probe_native_obj(
+    mut disk: blood.drive_core.Disk,
+    path: str,
+    fmt: compiler.ObjFormat,
+    mut ist: LpInspectState,
+    max_bytes: u64 = EMIT_MAX_OBJ_BYTES,
+) -> LpCandidateRead needs { std.os.Libc } {
+    let ob = if disk.is_system() {
+        let .Some(raw_ob) = obj_receipt_read_bounded(path, max_bytes) else { return .Uncertain }
+        raw_ob
+    } else {
+        try { np_disk_read_regular_bounded(mut disk, path, max_bytes)? } catch {
+            NotFound { .. } => return .Uncertain
+            blood.drive_core.IoFailed { .. } => return .Uncertain
+        }
+    }
+    if ob.len() == 0 { return .Uncertain }
+    if !lp_inspect_link_input_bytes(
+        path, ob.view_of(), fmt, false,
+        mut ist.deplibs, mut ist.dep_seen, mut ist.win_crt_libs, mut ist.win_crt_seen,
+    ) {
+        return .Uncertain
+    }
+    record_init_sections(mut ist.init_sections, path, ob.view_of(), fmt)
+    .Hit { digest: blood.digest("b2.native.file.v1", ob.view_of()) }
+}
+
+/// Hash, authenticate (`.o.rcpt`), and inspect `jobs` and `native_objs` bytes across all targets
+/// (once per distinct `(obj, key)` or native object path within this call).
+priv fn lp_hash_object_inputs(
+    pf: LpPreflight, jobs: Vec<NativeJob>, mut disk: blood.drive_core.Disk,
+    mut ist: LpInspectState, mut m: std.bytes.Bytes,
+) -> Option<Vec<(str, blood.Hash)>> needs { std.os.Libc } {
+    let obj_digests: Vec<(str, blood.Hash)> = Vec.with_capacity(jobs.len())
+    let job_obj_cache: Map<str, (blood.Hash, blood.Hash)> = Map.new()
+    native_field(mut m, "${jobs.len()}")
+    for j in jobs {
+        native_field(mut m, "job:${j.src}:${j.key.hex()}")
+        let ckey = native_verified_key(j.obj, j.tier)
+        let jh: blood.Hash = match job_obj_cache.get_cloned(ckey) {
+            .Some((ck, ch)) if ck.eq(j.key) => ch
+            _ => {
+                let (jb, d): (Vec<u8>, blood.Hash) = if disk.is_system() {
+                    let .Some(ver_pair) = native_obj_verified_with_hash(
+                        mut disk, j.obj, j.key, j.tier,
+                    ) else {
+                        return .None
+                    }
+                    ver_pair
+                } else {
+                    let raw_jb = try { np_disk_read_regular_bounded(mut disk, j.obj, STD_ARCHIVE_FILE_MAX_BYTES)? } catch {
+                        NotFound { .. } => return .None
+                        blood.drive_core.IoFailed { .. } => return .None
+                    }
+                    let dh = blood.digest("b2.native.obj-bytes.v1", raw_jb.view_of())
+                    (raw_jb, dh)
+                }
+                if !lp_inspect_link_input_bytes(
+                    j.obj, jb.view_of(), pf.parsed_target.obj_format(), true,
+                    mut ist.deplibs, mut ist.dep_seen, mut ist.win_crt_libs, mut ist.win_crt_seen,
+                ) {
+                    return .None
+                }
+                record_init_sections(mut ist.init_sections, j.obj, jb.view_of(), pf.parsed_target.obj_format())
+                job_obj_cache.insert(ckey, (j.key, d))
+                d
+            }
+        }
+        obj_digests.push((j.obj.clone(), jh))
+        native_field(mut m, "jobj:${j.obj}:${jh.hex()}")
+    }
+
+    let nobj_cache: Map<str, blood.Hash> = Map.new()
+    native_field(mut m, "${pf.ins.native_objs.len()}")
+    for o in pf.ins.native_objs {
+        let h: blood.Hash = match nobj_cache.get_cloned(o) {
+            .Some(ch) => ch
+            .None => {
+                let dh = match lp_probe_native_obj(mut disk, o, pf.parsed_target.obj_format(), mut ist) {
+                    .Hit { digest } => digest
+                    .Absent | .Uncertain => return .None
+                }
+                nobj_cache.insert(o.clone(), dh)
+                dh
+            }
+        }
+        native_field(mut m, "ob:$o:${h.hex()}")
+    }
+    .Some(obj_digests)
+}
+
+/// Digest `ins.ld_flags` via `lp_classify_ld_flag`, collect search directories, libraries,
+/// frameworks, and positional input files, then inspect and digest each positional file.
+priv fn lp_hash_ld_flags(
+    pf: LpPreflight, mut disk: blood.drive_core.Disk, mut ist: LpInspectState, mut m: std.bytes.Bytes,
+) -> Option<LpLdWalk> needs { std.os.Libc } {
+    // Separate `user_ldirs` (`cwd`, `ins.lib_dirs`, `ld_flags` `-L`/`/LIBPATH:`) from Windows
+    // system/toolchain directories (`%LIB%` + `discover_win_lld_toolchain_cached` `tc.lib_paths`)
+    // so `%LIB%` in `VsDevShell`/`vcvars64` never self-shadows `win_crt_libs`!
+    let user_ldirs: Vec<str> = []
+    if pf.windows {
+        if disk.is_system() {
+            let .Some(win_cwd) = (try { provide { std.sys.FsSys } { std.sys.cwd()? } }).ok() else { return .None }
+            if win_cwd == "" { return .None }
+            user_ldirs.push(win_cwd)
+        } else {
+            user_ldirs.push(".")
+        }
+    }
+    lp_extend_unique(mut user_ldirs, pf.ins.lib_dirs)
+    let fdirs: Vec<str> = []
+    let extra_ld_libs: Vec<str> = []
+    let extra_ld_frameworks: Vec<str> = []
+    let extra_ld_files: Vec<str> = []
+
+    let flags = pf.ins.ld_flags
+    let k: u64 = 0
+    while k < flags.len() {
+        let f = flags[k]
+        native_field(mut m, "ldf:$f")
+        let .Some(tok) = lp_classify_ld_flag(f, lp_next_flag(flags, k), pf.wasm, pf.windows, pf.apple) else {
+            return .None
+        }
+        let step = lp_ld_tok_step(tok)
+        if step == 2u64 { native_field(mut m, "ldf:${flags[k + 1]}") }
+        match tok {
+            .LibDir(a) => {
+                let d = lp_ld_arg_text(f, flags, k, a)
+                if !user_ldirs.contains(d) { user_ldirs.push(d) }
+            }
+            .FrameworkDir(a) => fdirs.push(lp_ld_arg_text(f, flags, k, a))
+            .Lib(a) => extra_ld_libs.push(lp_ld_arg_text(f, flags, k, a))
+            .Framework => extra_ld_frameworks.push(flags[k + 1].clone())
+            .InputFile => extra_ld_files.push(f.clone())
+            .Sysroot(_) | .WasmStackSize | .Pure => {}
+        }
+        k += step
+    }
+
+    for ef in extra_ld_files {
+        match lp_probe_lib_file_inspect(
+            mut disk, ef, pf.parsed_target.obj_format(),
+            mut ist.deplibs, mut ist.dep_seen, mut ist.win_crt_libs, mut ist.win_crt_seen, mut ist.lib_cache,
+        ) {
+            .Hit { digest } => native_field(mut m, "ldfile:$ef:${digest.hex()}")
+            .Absent | .Uncertain => return .None
+        }
+    }
+    .Some(LpLdWalk { user_ldirs, fdirs, extra_ld_libs, extra_ld_frameworks })
+}
+
+priv fn lp_resolve_search_dirs(
+    pf: LpPreflight, win_tc_lib_dirs: Vec<str>, user_ldirs: Vec<str>, is_system: bool,
+) -> LpSearchDirs needs { std.os.Libc } {
+    let win_sys_ldirs: Vec<str> = []
+    if pf.windows {
+        // `lld-link` searches `/LIBPATH:` (`discover_win_lld_toolchain_cached` `tc.lib_paths`)
+        // AHEAD OF `%LIB%` (`win_lld.blood:667-670`, `lld/COFF/Driver.cpp:1620-1636`).
+        lp_extend_unique(mut win_sys_ldirs, win_tc_lib_dirs)
+        lp_extend_unique(mut win_sys_ldirs, pf.env_lib_dirs)
+    }
+    let ldirs = user_ldirs.clone()
+    if pf.windows { lp_extend_unique(mut ldirs, win_sys_ldirs) } else { lp_extend_unique(mut ldirs, pf.env_lib_dirs) }
+
+    let explicit_apple_sdk: Option<str> = if pf.apple { native_apple_link_sysroot(pf.tcc.flags, pf.ins.ld_flags) } else { .None }
+    let apple_sdk: Option<str> = if pf.apple {
+        match explicit_apple_sdk {
+            .Some(sr) => .Some(sr)
+            .None => if is_system { np_default_macos_sdk_dir() } else { .None }
+        }
+    } else {
+        .None
+    }
+    let sys_dirs: Vec<str> = if pf.apple {
+        match apple_sdk {
+            .Some(sr) => ["$sr/usr/local/lib", "$sr/usr/lib", "/usr/lib"]
+            .None => ["/usr/lib"]
+        }
+    } else if !pf.elf {
+        []
+    } else if pf.parsed_target.arch() is compiler.TargetArch.Aarch64 {
+        ["/usr/local/lib", "/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib", "/lib/aarch64-linux-gnu", "/lib64", "/lib"]
+    } else {
+        ["/usr/local/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib", "/lib/x86_64-linux-gnu", "/lib64", "/lib"]
+    }
+    lp_extend_unique(mut ldirs, sys_dirs)
+    LpSearchDirs { win_sys_ldirs, ldirs, apple_sdk }
+}
+
+priv fn lp_hash_libraries(
+    pf: LpPreflight, ldirs: Vec<str>, extra_ld_libs: Vec<str>,
+    mut disk: blood.drive_core.Disk, mut ist: LpInspectState, mut m: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } {
+    for l in pf.ins.libs {
+        match blood.drive_core.link_optional_lib_name(l) {
+            .Some(opt_name) => if !lp_search_chain(pf, "opt", opt_name, ldirs, lp_lib_cands(opt_name, pf.lib_os), true, mut disk, mut ist, mut m) { return false }
+            .None => if !lp_search_chain(pf, "l", l, ldirs, lp_lib_cands(l, pf.lib_os), false, mut disk, mut ist, mut m) { return false }
+        }
+    }
+    for xl in extra_ld_libs {
+        let _ = ist.dep_seen.insert(xl.clone())
+        if !lp_search_chain(pf, "ldl", xl, ldirs, lp_lib_cands(xl, pf.lib_os), false, mut disk, mut ist, mut m) {
+            return false
+        }
+    }
+    // Drain transitive ELF `.deplibs` worklist recursively (archives resolved here may push more!).
+    let dl_idx: u64 = 0
+    while dl_idx < ist.deplibs.len() {
+        if dl_idx >= 256 { return false }
+        let dl = ist.deplibs[dl_idx].clone()
+        dl_idx += 1
+        if !lp_search_chain(pf, "dl", dl, ldirs, lp_lib_cands(dl, NativeLibOs.Elf), false, mut disk, mut ist, mut m) {
+            return false
+        }
+    }
+    true
+}
+
+/// On Windows, verify every non-explicit implicit CRT/system library and `.drectve` `/DEFAULTLIB:`
+/// stem is not shadowed across `user_ldirs`, then resolve & hash it across `win_sys_ldirs`.
+priv fn lp_hash_win_crt_libs(
+    pf: LpPreflight, win_sys_ldirs: Vec<str>, user_ldirs: Vec<str>, extra_ld_libs: Vec<str>,
+    mut disk: blood.drive_core.Disk, mut ist: LpInspectState, mut m: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } {
+    // `link_argv_with_ver` appends `-ldelayimp` only when `/DELAYLOAD:` is present, so probe it
+    // only then to leave existing Windows link-proof digests unchanged.
+    let has_delayload = blood.drive_core.win_ld_flags_has_delayload(pf.ins.ld_flags)
+    if has_delayload {
+        let delayimp = blood.drive_core.WINDOWS_DELAYIMP_LIB_STEM
+        if ist.win_crt_seen.insert(delayimp.clone()) {
+            ist.win_crt_libs.push(delayimp.clone())
+        }
+    }
+    let explicit_win_stems = Set.new<str>()
+    for l in pf.ins.libs { let _ = explicit_win_stems.insert(lp_win_lib_stem(l)) }
+    for xl in extra_ld_libs { let _ = explicit_win_stems.insert(lp_win_lib_stem(xl)) }
+    let wc_idx: u64 = 0
+    while wc_idx < ist.win_crt_libs.len() {
+        if wc_idx >= 256 { return false }
+        let crt_stem = ist.win_crt_libs[wc_idx].clone()
+        wc_idx += 1
+        if explicit_win_stems.contains(crt_stem) { continue }
+        let crt_cands = lp_lib_cands(crt_stem, NativeLibOs.Windows)
+        for ud in user_ldirs {
+            for rel in crt_cands {
+                let cand = "$ud/$rel"
+                if !lp_file_absent_for_win_crt(mut disk, cand) { return false }
+                native_field(mut m, "wincrt-miss:$cand")
+            }
+        }
+        let is_std_crt = lp_is_win_std_crt_stem(crt_stem)
+            || (has_delayload && crt_stem == blood.drive_core.WINDOWS_DELAYIMP_LIB_STEM)
+        if !is_std_crt && win_sys_ldirs.len() == 0 { return false }
+        if win_sys_ldirs.len() > 0 && !lp_hash_search_chain_inspect(
+            mut disk,
+            LpSearchChainCtx {
+                tag: "wincrt", name: crt_stem, dirs: win_sys_ldirs, cands: crt_cands,
+                allow_unresolved: is_std_crt, fmt: compiler.ObjFormat.Coff,
+            },
+            mut ist, mut m,
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+/// Fold optional Windows PE resource metadata and validated `.ico` bytes into `m`, writing an
+/// explicit `"winres:0"` tag when `pf.ins.win_res` is `.None`. Fails closed on invalid metadata or
+/// a missing, symlinked, oversized, or malformed `.ico`.
+priv fn lp_hash_win_res(
+    pf: LpPreflight, mut disk: blood.drive_core.Disk, mut m: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } {
+    let .Some(meta) = pf.ins.win_res else {
+        native_field(mut m, "winres:0")
+        return true
+    }
+    let probe = blood.drive_core.WinResSpec.for_link("app.exe", .Executable, .Default)
+    if (try blood.drive_core.WinResSpec.with_meta(move probe, meta, .None)) is .Err {
+        return false
+    }
+    lp_hash_win_res_meta(mut m, meta)
+    if meta.icon == "" { return true }
+    let max_bytes = blood.drive_core.WIN_ICO_MAX_BYTES
+    let raw = if disk.is_system() {
+        let .Some(bytes) = obj_receipt_read_bounded(meta.icon, max_bytes) else { return false }
+        bytes
+    } else {
+        try { np_disk_read_regular_bounded(mut disk, meta.icon, max_bytes)? } catch {
+            NotFound { .. } => return false
+            blood.drive_core.IoFailed { .. } => return false
+        }
+    }
+    if (try blood.drive_core.WinIcon.decode(raw.view_of())) is .Err { return false }
+    let digest = lp_file_digest_vec(raw)
+    native_field(mut m, "wr_icon_hash:${digest.hex()}")
+    true
+}
+
+/// Implicit ELF link-time library stems passed by `link_platform_args` (`-lm`, `-ldl`,
+/// `-lpthread`) and Clang's Linux driver (`-lc`, `-lgcc`, `-lgcc_s`, `-lgcc_eh`, plus `-lunwind`
+/// and `-latomic` for `libunwind` / `compiler-rt` defaults).
+priv const ELF_IMPLICIT_LIB_STEMS: [str; 9] = [
+    "c", "m", "dl", "pthread", "gcc", "gcc_s", "gcc_eh", "unwind", "atomic",
+]
+/// Implicit Mach-O link-time library stems passed by Clang's macOS driver (`-lSystem`) and
+/// `darwin_direct_ld_argv` when rewriting `-pthread` to `-lpthread`.
+priv const MACHO_IMPLICIT_LIB_STEMS: [str; 2] = ["System", "pthread"]
+
+/// On ELF and Mach-O, verify every non-explicit implicit system/driver library (and on ELF,
+/// `libgcc_s.so.1`, which GCC's `libgcc_s.so` linker script names as a bare relative file in
+/// `GROUP ( libgcc_s.so.1 -lgcc )`) is absent across `user_ldirs`, failing closed on shadowing
+/// or unreadable probes.
+priv fn lp_hash_posix_implicit_libs(
+    pf: LpPreflight, user_ldirs: Vec<str>, extra_ld_libs: Vec<str>,
+    mut disk: blood.drive_core.Disk, ist: LpInspectState, mut m: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } {
+    if user_ldirs.len() == 0 { return true }
+    let stems: [str] = if pf.elf {
+        let s: [str] = ELF_IMPLICIT_LIB_STEMS
+        s
+    } else if pf.apple {
+        let s: [str] = MACHO_IMPLICIT_LIB_STEMS
+        s
+    } else {
+        return true
+    }
+    let explicit = Set.new<str>()
+    for l in pf.ins.libs {
+        let stem = blood.drive_core.link_optional_lib_name(l) ?? l.clone()
+        let _ = explicit.insert(move stem)
+    }
+    for xl in extra_ld_libs { let _ = explicit.insert(xl.clone()) }
+    for dl in ist.deplibs { let _ = explicit.insert(dl.clone()) }
+    let style: blood.drive_core.PathStyle = if disk.is_system() { blood.drive_core.host_path_style() } else { .Posix }
+    for stem in stems {
+        if explicit.contains_str(stem) { continue }
+        let cands = lp_lib_cands(stem, pf.lib_os)
+        for ud in user_ldirs {
+            for rel in cands {
+                let cand = lp_join_search_cand(ud, rel, style)
+                if !lp_file_absent_for_win_crt(mut disk, cand) { return false }
+                native_field(mut m, "implib-miss:$cand")
+            }
+        }
+    }
+    // `ist.dep_seen` excludes `optional=` entries (which may remain unresolved), so only a
+    // required explicit `gcc_s` (or `:libgcc_s.so.1`) skips the `libgcc_s.so.1` probe.
+    if pf.elf && !ist.dep_seen.contains_str("gcc_s") && !ist.dep_seen.contains_str(":libgcc_s.so.1") {
+        for ud in user_ldirs {
+            let cand = lp_join_search_cand(ud, "libgcc_s.so.1", style)
+            if !lp_file_absent_for_win_crt(mut disk, cand) { return false }
+            native_field(mut m, "implib-miss:$cand")
+        }
+    }
+    true
+}
+
+priv fn lp_hash_frameworks(
+    pf: LpPreflight, apple_sdk: Option<str>, mut fdirs: Vec<str>, extra_ld_frameworks: Vec<str>,
+    mut disk: blood.drive_core.Disk, mut ist: LpInspectState, mut m: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } {
+    if !pf.apple { return extra_ld_frameworks.len() == 0 && pf.ins.frameworks.len() == 0 }
+    if apple_sdk is .Some(sr) {
+        lp_extend_unique(mut fdirs, ["$sr/System/Library/Frameworks", "$sr/Library/Frameworks"])
+    }
+    lp_extend_unique(mut fdirs, ["/System/Library/Frameworks", "/Library/Frameworks"])
+    for fw in pf.ins.frameworks {
+        if !lp_search_chain(pf, "f", fw, fdirs, ["$fw.framework/$fw", "$fw.framework/$fw.tbd"], false, mut disk, mut ist, mut m) {
+            return false
+        }
+    }
+    for xfw in extra_ld_frameworks {
+        if !lp_search_chain(pf, "ldf", xfw, fdirs, ["$xfw.framework/$xfw", "$xfw.framework/$xfw.tbd"], false, mut disk, mut ist, mut m) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lp_assemble_proof(
+    pf: LpPreflight, cc: CcIdentity, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind,
+    is_system: bool, move snap: NativeProofSnapshot, move c_driver_id: str, move target_flag: str,
+    move cwd: Option<str>,
+    move obj_digests: Vec<(str, blood.Hash)>, move init_sections: NativeBuildProof.InitSections,
+    mut m: std.bytes.Bytes,
+) -> NativeBuildProof needs { std.os.Libc } {
+    let plan_args = blood.drive_core.link_plan_args(pf.ins)
+    native_field(mut m, "${plan_args.len()}")
+    for a in plan_args { native_field(mut m, "pa:$a") }
+    let epoch: Option<std.bytes.Bytes> = if is_system { provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("SOURCE_DATE_EPOCH") } } else { .None }
+    let env_inc: Vec<(str, std.bytes.Bytes)> = if is_system { np_env_inc() } else { [] }
+    let NativeProofSnapshot {
+        jobs, spawned_probes, file_digests, pragma_inodes, has_active_timestamp,
+        tz_env, timestamp_mtimes, dotdot_deps, watched_dirs, dirs_digest, sys_sdk_exempt, ..
+    } = move snap
+    NativeBuildProof {
+        input_digest: blood.digest(NATIVE_INPUTS_DOMAIN, m.view_of()),
+        spec_digest: pf.spec_digest,
+        jobs, spawned_probes, cc: cc.clone(), target: pf.parsed_target, purpose, kind,
+        file_digests, pragma_inodes, has_active_timestamp, tz_env, timestamp_mtimes,
+        dotdot_deps, obj_digests, watched_dirs, dirs_digest, epoch, env_inc, c_driver_id,
+        target_flag, cwd, sys_sdk_exempt, init_sections,
+    }
+}
+
+/// Prove all native C/Objective-C compilation and link-time inputs for `spec` in one pass.
+/// Any missing/malformed/unreceipted `.o`, failed or forced header probe, unresolved required
+/// library, GNU ld linker script, thin archive, `-static`/`-Bstatic`/`-fuse-ld=*`, uninspected
+/// `-Wl,`/`-Xlinker`/`-T`/`@rsp` flag, native Linux Clang PGO-generate/sanitizer image link, or
+/// missing tool binary digest fails closed (`.None`).
+///
+/// `prior` is an optional reuse hint returned by an earlier `prove_native_inputs` call: only its
+/// C/Objective-C snapshot is reused after [[lp_proof_inputs_hold]] re-verifies every captured
+/// input, while preflight, toolchain and environment, objects, `ld_flags`, libraries, and
+/// frameworks always re-run. Absent, stale, or external-source inputs fall back to a full probe
+/// without changing the resulting proof digest or fail-closed contract (`spawned_probes` is `0`
+/// when reused).
+/// `host_cache` (read-only; empty strings are ignored) lets `c_sources` jobs resolve and
+/// authenticate objects stored in the shared `objs/` cache; callers that link against the proved
+/// paths must hold the shared `objs/` reader lease (unleased readers see `.None` on eviction).
+pub fn prove_native_inputs(
+    spec: NativeLinkSpec,
+    purpose: blood.drive_core.EmitPurpose,
+    kind: blood.drive_core.LinkKind,
+    target: str,
+    objs_dir: str,
+    cc_path: str,
+    cc: CcIdentity,
+    mut disk: blood.drive_core.Disk,
+    prior: Option<NativeBuildProof> = .None,
+    host_cache: Option<str> = .None,
+) -> Option<NativeBuildProof> needs { std.os.Libc } {
+    let .Some((pf, raw_nplan)) = lp_preflight(
+        spec, purpose, kind, target, objs_dir, cc_path, cc,
+    ) else { return .None }
+    let nplan_opt: Option<NativePlan> = match move raw_nplan {
+        .Some(np) => .Some(NativePlan {
+            host_cache: host_cache.clone(), host_cache_access: .ReadOnly, ..np
+        })
+        .None => .None
+    }
+    let is_system = disk.is_system()
+    let snap_cwd: Option<str> = if is_system { blood.drive_core.call_cwd() } else { .None }
+    let snap_target_flag = match nplan_opt {
+        .Some(np) => np.target_flag.clone()
+        .None => ""
+    }
+    let m = std.bytes.Bytes.new()
+
+    let .Some(tc) = lp_hash_toolchain_and_env(pf, purpose, kind, cc_path, cc, is_system, mut m) else { return .None }
+    let .Some((snap, snap_cdrv)) = lp_probe_c_snapshot(pf, nplan_opt, tc.resolved_cc_hash, purpose, kind, cc, prior, is_system, mut disk) else {
+        return .None
+    }
+
+    let ist = lp_new_inspect_state(pf.windows, pf.ins.libs)
+    let .Some(obj_digests) = lp_hash_object_inputs(pf, snap.jobs, mut disk, mut ist, mut m) else { return .None }
+    let .Some(ld) = lp_hash_ld_flags(pf, mut disk, mut ist, mut m) else { return .None }
+
+    let dirs = lp_resolve_search_dirs(pf, tc.win_tc_lib_dirs, ld.user_ldirs, is_system)
+    if !lp_hash_libraries(pf, dirs.ldirs, ld.extra_ld_libs, mut disk, mut ist, mut m) { return .None }
+    if pf.windows && !lp_hash_win_crt_libs(pf, dirs.win_sys_ldirs, ld.user_ldirs, ld.extra_ld_libs, mut disk, mut ist, mut m) {
+        return .None
+    }
+    if pf.windows && !lp_hash_win_res(pf, mut disk, mut m) {
+        return .None
+    }
+    if (pf.elf || pf.apple) && !lp_hash_posix_implicit_libs(pf, ld.user_ldirs, ld.extra_ld_libs, mut disk, ist, mut m) {
+        return .None
+    }
+    if !lp_hash_frameworks(pf, dirs.apple_sdk, mut ld.fdirs, ld.extra_ld_frameworks, mut disk, mut ist, mut m) {
+        return .None
+    }
+
+    let LpInspectState { init_sections, .. } = move ist
+    .Some(lp_assemble_proof(pf, cc, purpose, kind, is_system, move snap, move snap_cdrv, move snap_target_flag, move snap_cwd, move obj_digests, move init_sections, mut m))
+}

@@ -1,0 +1,872 @@
+/// Structural and autolink inspection for objects, archives, and stubs (Mach-O, COFF `.drectve`,
+/// ELF64 `.deplibs`, WebAssembly, and bitcode rejection) for `link_proof.blood`.
+namespace blood.emit;
+
+priv fn lp_is_llvm_bitcode(b: [u8]) -> bool {
+    std.bytes.starts_with(b, [0x42u8, 0x43u8, 0xc0u8, 0xdeu8])
+        || std.bytes.starts_with(b, [0xdeu8, 0xc0u8, 0x17u8, 0x0bu8])
+}
+
+/// Inspect a thin Mach-O image (`MH_MAGIC_64 = 0xFEED_FACF`, or `0xFEED_FACE` 32-bit slice when
+/// `!require_64`) and fail closed (`false`) if malformed or if ANY load command carries
+/// `LC_LINKER_OPTION` (`0x2D`, emitted by `#pragma comment(lib, ...)` or Objective-C `@import`).
+priv fn lp_macho_thin_no_linker_option(slice: [u8], require_64: bool) -> bool {
+    if slice.len() < 28 || lp_is_llvm_bitcode(slice) { return false }
+    let magic = std.bytes.load_u32_le(slice, 0)
+    let hdr_len: u64 = if magic == 0xFEED_FACFu32 {
+        32u64
+    } else if !require_64 && magic == 0xFEED_FACEu32 {
+        28u64
+    } else {
+        return false
+    }
+    if slice.len() < hdr_len { return false }
+    let ncmds = std.bytes.load_u32_le(slice, 16).to_u64()
+    let sizeofcmds = std.bytes.load_u32_le(slice, 20).to_u64()
+    if sizeofcmds > slice.len() - hdr_len { return false }
+    let end = hdr_len + sizeofcmds
+    let pos = hdr_len
+    for _ in 0..ncmds {
+        if pos + 8 > end { return false }
+        let cmd = std.bytes.load_u32_le(slice, pos)
+        let cmdsize = std.bytes.load_u32_le(slice, pos + 4).to_u64()
+        if cmdsize < 8 || (cmdsize & 3u64) != 0 || cmdsize > end - pos { return false }
+        if (cmd & 0x7FFF_FFFFu32) == 0x2Du32 { return false }
+        pos += cmdsize
+    }
+    pos == end
+}
+
+@derive(Copy, Eq)
+priv enum LpArKind { Object, Skip, Reject }
+
+priv struct LpArMeta { priv symtabs: u8 = 0u8, priv sym64: bool = false, priv bsd_sym: bool = false, priv strtab: bool = false, priv ecsym: bool = false, priv seen_obj: bool = false }
+
+/// Classify an archive member as leading metadata (`Skip`), ordinary payload (`Object`), or
+/// malformed/out-of-order metadata (`Reject`). Rejects mixed BSD/GNU metadata, symbol tables after
+/// `//` or `/<ECSYMBOLS>/`, duplicate `//` or symbol tables (allowing COFF's two `/` linker
+/// members plus one `/<ECSYMBOLS>/` when `allow_coff` is set), and any metadata member after an
+/// object member (or BSD `__.SYMDEF*` past index 0).
+priv fn lp_ar_step_meta_bytes(mut st: LpArMeta, idx: u64, name: [u8], allow_coff: bool, is_sym: bool, is_str: bool) -> LpArKind {
+    if std.bytes.eq(name, b"__.SYMDEF")
+        || std.bytes.eq(name, b"__.SYMDEF SORTED")
+        || std.bytes.eq(name, b"__.SYMDEF_64")
+        || std.bytes.eq(name, b"__.SYMDEF_64 SORTED") {
+        if idx != 0u64 { return LpArKind.Reject }
+        st.bsd_sym = true; return LpArKind.Skip
+    }
+    if is_sym {
+        if st.seen_obj || st.bsd_sym || st.strtab || st.ecsym { return LpArKind.Reject }
+        if std.bytes.eq(name, b"/SYM64/") {
+            if st.sym64 || st.symtabs > 0u8 { return LpArKind.Reject }
+            st.sym64 = true; st.symtabs += 1u8; return LpArKind.Skip
+        }
+        let max_s: u8 = if allow_coff { 2u8 } else { 1u8 }
+        if st.sym64 || st.symtabs >= max_s { return LpArKind.Reject }
+        st.symtabs += 1u8; return LpArKind.Skip
+    }
+    if is_str {
+        if st.seen_obj || st.bsd_sym || st.strtab { return LpArKind.Reject }
+        st.strtab = true; return LpArKind.Skip
+    }
+    if allow_coff && std.bytes.eq(name, b"/<ECSYMBOLS>/") {
+        if st.seen_obj || st.bsd_sym || st.sym64 || st.ecsym { return LpArKind.Reject }
+        st.ecsym = true; return LpArKind.Skip
+    }
+    st.seen_obj = true; LpArKind.Object
+}
+
+priv fn lp_ar_step_meta(mut st: LpArMeta, idx: u64, name: str, allow_coff: bool, is_sym: bool, is_str: bool) -> LpArKind {
+    let nb: [u8] = name
+    lp_ar_step_meta_bytes(mut st, idx, nb, allow_coff, is_sym, is_str)
+}
+
+priv fn lp_ar_object_spans(bytes: [u8]) -> Option<Vec<(u64, u64)>> {
+    let .Some(ar) = binfmt.parse_ar(bytes) else { return .None }
+    if ar.thin { return .None }
+    let meta = LpArMeta {}
+    let out: Vec<(u64, u64)> = []
+    for idx in 0..ar.members.len() {
+        let mem = ar.members[idx]
+        match lp_ar_step_meta(mut meta, idx, mem.name, false, mem.is_symbol_table, mem.is_string_table) {
+            LpArKind.Skip => continue,
+            LpArKind.Reject => return .None,
+            LpArKind.Object => (),
+        }
+        if binfmt.span(bytes, mem.data_offset, mem.size) is Option.None { return .None }
+        out.push((mem.data_offset, mem.size))
+    }
+    .Some(out)
+}
+
+priv fn lp_macho_ar_no_linker_option(bytes: [u8]) -> bool {
+    let .Some(spans) = lp_ar_object_spans(bytes) else { return false }
+    for (off, sz) in spans {
+        let .Some(payload) = binfmt.span(bytes, off, sz) else { return false }
+        if !lp_macho_thin_no_linker_option(payload, false) { return false }
+    }
+    true
+}
+
+/// Inspect any Apple Mach-O object, `.a` archive, or thin/universal `.dylib` / framework binary.
+/// Fails closed on fat `.o` when `is_job_obj` is true, on >64 fat slices, on malformed load
+/// commands, on LTO bitcode, or on any `LC_LINKER_OPTION` (`0x2D`) command in any slice/member.
+priv fn lp_macho_no_linker_option(bytes: [u8], is_job_obj: bool) -> bool {
+    if bytes.len() < 4 || lp_is_llvm_bitcode(bytes) || std.bytes.starts_with(bytes, b"!<thin>\n") {
+        return false
+    }
+    if is_job_obj {
+        return lp_macho_thin_no_linker_option(bytes, true)
+    }
+    if std.bytes.starts_with(bytes, b"!<arch>\n") {
+        return lp_macho_ar_no_linker_option(bytes)
+    }
+    if binfmt.fat_header(bytes) is .Some(fh) {
+        let .Some(spans) = macho_fat_slice_spans(bytes, fh) else { return false }
+        for (off, sz) in spans {
+            let .Some(sub) = binfmt.span(bytes, off, sz) else { return false }
+            let ok = if std.bytes.starts_with(sub, b"!<arch>\n") {
+                lp_macho_ar_no_linker_option(sub)
+            } else {
+                lp_macho_thin_no_linker_option(sub, false)
+            }
+            if !ok { return false }
+        }
+        return true
+    }
+    lp_macho_thin_no_linker_option(bytes, false)
+}
+
+priv fn lp_is_win_std_crt_stem(stem: str) -> bool {
+    for s in WINDOWS_IMPLICIT_CRT_STEMS {
+        if stem == s { return true }
+    }
+    false
+}
+
+priv fn lp_is_harmless_msvc_drectve_opt(opt: [u8]) -> bool {
+    if std.bytes.eq(opt, b"throwingnew")
+        || std.bytes.eq(opt, b"editandcontinue")
+        || std.bytes.eq(opt, b"nodefaultlib") {
+        return true
+    }
+    (opt.len() > 6 && std.bytes.starts_with(opt, b"merge:"))
+        || (opt.len() > 14 && std.bytes.starts_with(opt, b"alternatename:"))
+        || (opt.len() > 9 && std.bytes.starts_with(opt, b"guardsym:"))
+        || (opt.len() > 8 && std.bytes.starts_with(opt, b"include:"))
+        || (opt.len() > 12 && std.bytes.starts_with(opt, b"disallowlib:"))
+        || (opt.len() > 15 && std.bytes.starts_with(opt, b"failifmismatch:"))
+        || (opt.len() > 13 && std.bytes.starts_with(opt, b"nodefaultlib:"))
+        || (opt.len() > 7 && std.bytes.starts_with(opt, b"export:"))
+}
+
+priv fn lp_coff_drectve_token_ok(
+    tv: [u8],
+    mut win_crt_libs: Vec<str>,
+    mut win_crt_seen: Set<str>,
+) -> bool {
+    if tv.len() == 0 { return true }
+    if !std.bytes.is_valid_utf8(tv) { return false }
+    if tv[0] != '/' && tv[0] != '-' { return false }
+    let opt = tv[1..tv.len()]
+    if lp_is_harmless_msvc_drectve_opt(opt) { return true }
+    if !std.bytes.starts_with(opt, b"defaultlib:") { return false }
+    let lib_raw = opt[11..opt.len()]
+    // Control bytes (`< ' '`) are already rejected during tokenization, and `str.trim()` is
+    // ASCII-only, so rejecting leading/trailing `' '` matches `lib_raw != lib_raw.trim()`.
+    if lib_raw.len() == 0 || lib_raw[0] == ' ' || lib_raw[lib_raw.len() - 1] == ' ' {
+        return false
+    }
+    let stem_b = if lib_raw.len() > 4 && std.bytes.ends_with(lib_raw, b".lib") {
+        lib_raw[0..(lib_raw.len() - 4)]
+    } else {
+        lib_raw
+    }
+    if stem_b.len() == 0 { return false }
+    for k in 0..stem_b.len() {
+        let ch = stem_b[k]
+        if ch == '/' || ch == '\\' || ch == ':' || ch == '.' { return false }
+    }
+    if !win_crt_seen.contains_bytes(stem_b) {
+        let .Some(stem) = (try std.bytes.to_str(stem_b)).ok() else { return false }
+        let _ = win_crt_seen.insert(stem.clone())
+        win_crt_libs.push(stem)
+    }
+    true
+}
+
+/// Parse a Windows COFF `.drectve` section: allows harmless non-file-loading MSVC linker metadata
+/// options (`/MERGE:`, `/alternatename:`, `/ThrowingNew`, `/GUARDSYM:`, `/include:`, `/disallowlib:`,
+/// `/FAILIFMISMATCH:`, `/EDITANDCONTINUE`, `/NODEFAULTLIB[:]`, `/EXPORT:`) and pushes EVERY
+/// `/DEFAULTLIB:<name>` (stripping optional quotes, e.g. `/DEFAULTLIB:"uuid.lib"`) onto the
+/// transitive `win_crt_libs` worklist for user-dir non-shadowing + system-dir hashing.
+priv fn lp_coff_parse_drectve_with_buf(
+    raw_dbytes: [u8],
+    mut tok_b: std.bytes.Bytes,
+    mut win_crt_libs: Vec<str>,
+    mut win_crt_seen: Set<str>,
+) -> bool {
+    let n = raw_dbytes.len()
+    if n == 0 { return true }
+    if n >= 2 && ((raw_dbytes[0] == 0xffu8 && raw_dbytes[1] == 0xfeu8) || (raw_dbytes[0] == 0xfeu8 && raw_dbytes[1] == 0xffu8)) {
+        return false
+    }
+    let start: u64 = if n >= 3 && raw_dbytes[0] == 0xefu8 && raw_dbytes[1] == 0xbbu8 && raw_dbytes[2] == 0xbfu8 {
+        3u64
+    } else {
+        0u64
+    }
+    // Allow trailing NUL padding only; reject interior NUL followed by non-NUL.
+    let end = n
+    let saw_nul = false
+    for idx in start..n {
+        if raw_dbytes[idx] == 0u8 {
+            if !saw_nul {
+                end = idx
+                saw_nul = true
+            }
+        } else if saw_nul {
+            return false
+        }
+    }
+    let i = start
+    while i < end {
+        while i < end && (raw_dbytes[i] == ' ' || raw_dbytes[i] == '\t' || raw_dbytes[i] == '\r' || raw_dbytes[i] == '\n') {
+            i += 1
+        }
+        if i >= end { break }
+        tok_b.clear()
+        let in_quote = false
+        while i < end {
+            let c = raw_dbytes[i]
+            if !in_quote && (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                break
+            }
+            if c == '"' {
+                in_quote = !in_quote
+                i += 1
+                continue
+            }
+            if c < ' ' || c == 127u8 { return false }
+            tok_b.push_byte(std.text.ascii_lower(c))
+            i += 1
+        }
+        if in_quote { return false }
+        if !lp_coff_drectve_token_ok(tok_b.view_of(), mut win_crt_libs, mut win_crt_seen) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum LpCoffSecSpan {
+    Invalid
+    Short(u64)
+    Strtab(u64, u64)
+}
+
+priv fn lp_coff_section_name_span(b: [u8], raw8: [u8], strtab_off: u64, has_strtab: bool) -> LpCoffSecSpan {
+    if raw8.len() < 8 { return LpCoffSecSpan.Invalid }
+    if raw8[0] != '/' {
+        let len: u64 = 0
+        while len < 8 && raw8[len] != 0u8 { len += 1 }
+        return LpCoffSecSpan.Short(len)
+    }
+    if !has_strtab || strtab_off > b.len() || b.len() - strtab_off < 4 { return LpCoffSecSpan.Invalid }
+    let off_val: u64 = 0
+    let saw_digit = false
+    for i in 1..8u64 {
+        let c = raw8[i]
+        if c == 0u8 || c == ' ' { break }
+        if c < '0' || c > '9' { return LpCoffSecSpan.Invalid }
+        saw_digit = true
+        off_val = off_val * 10u64 + (c - '0').to_u64()
+    }
+    if !saw_digit || off_val < 4 { return LpCoffSecSpan.Invalid }
+    let strtab_sz = std.bytes.load_u32_le(b, strtab_off).to_u64()
+    if strtab_sz < 4 || strtab_sz > b.len() - strtab_off || off_val >= strtab_sz { return LpCoffSecSpan.Invalid }
+    let start = strtab_off + off_val
+    let limit = strtab_off + strtab_sz
+    let end = std.bytes.find_byte(b, start, limit, 0u8)
+    if end >= limit { return LpCoffSecSpan.Invalid }
+    LpCoffSecSpan.Strtab(start, end)
+}
+
+priv fn lp_coff_section_name(b: [u8], raw8: [u8], strtab_off: u64, has_strtab: bool) -> Option<str> {
+    match lp_coff_section_name_span(b, raw8, strtab_off, has_strtab) {
+        LpCoffSecSpan.Invalid => .None,
+        LpCoffSecSpan.Short(len) => (try std.bytes.to_str(raw8[0..len])).ok(),
+        LpCoffSecSpan.Strtab(start, end) => (try std.bytes.to_str(b[start..end])).ok(),
+    }
+}
+
+priv fn lp_coff_section_is_drectve(b: [u8], raw8: [u8], strtab_off: u64, has_strtab: bool) -> Option<bool> {
+    match lp_coff_section_name_span(b, raw8, strtab_off, has_strtab) {
+        LpCoffSecSpan.Invalid => .None,
+        LpCoffSecSpan.Short(len) => {
+            let name = raw8[0..len]
+            if !std.bytes.is_valid_utf8(name) { return .None }
+            .Some(std.bytes.eq(name, b".drectve"))
+        }
+        LpCoffSecSpan.Strtab(start, end) => {
+            let name = b[start..end]
+            if !std.bytes.is_valid_utf8(name) { return .None }
+            .Some(std.bytes.eq(name, b".drectve"))
+        }
+    }
+}
+
+/// Inspect a Windows COFF `.obj` (or `.lib` archive member when `allow_short_import` is true):
+/// fails closed on `/bigobj` or LTCG (`00 00 FF FF` with `Version != 0` or standalone `.obj`),
+/// malformed COFF headers/sections, or non-CRT `.drectve` autolink directives.
+priv fn lp_is_coff_machine(m: u16) -> bool {
+    m == 0x8664u16 || m == 0xAA64u16 || m == 0xA641u16 || m == 0xA64Eu16 || m == 0x014Cu16 || m == 0x01C4u16
+}
+
+priv fn lp_coff_obj_inspect_with_buf(
+    b: [u8],
+    allow_short_import: bool,
+    mut tok_b: std.bytes.Bytes,
+    mut win_crt_libs: Vec<str>,
+    mut win_crt_seen: Set<str>,
+) -> bool {
+    let policy: CoffImportPolicy = if allow_short_import { .AllowShort } else { .Reject }
+    let tbl = match coff_classify_header(b, policy) {
+        .Invalid => return false
+        .ShortImport => return true
+        .Object(t) => t
+    }
+    for sidx in 0..tbl.count {
+        let sh = tbl.offset + sidx * 40u64
+        let .Some(is_drectve) = lp_coff_section_is_drectve(b, b[sh..(sh + 8)], tbl.strtab_off, tbl.has_strtab) else {
+            return false
+        }
+        if is_drectve {
+            let raw_sz = std.bytes.load_u32_le(b, sh + 16).to_u64()
+            let raw_ptr = std.bytes.load_u32_le(b, sh + 20).to_u64()
+            if raw_sz == 0 { continue }
+            if raw_ptr == 0 || raw_ptr > b.len() || raw_sz > b.len() - raw_ptr {
+                return false
+            }
+            if !lp_coff_parse_drectve_with_buf(b[raw_ptr..(raw_ptr + raw_sz)], mut tok_b, mut win_crt_libs, mut win_crt_seen) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn lp_coff_obj_inspect_strict(
+    b: [u8],
+    allow_short_import: bool,
+    mut win_crt_libs: Vec<str>,
+    mut win_crt_seen: Set<str>,
+) -> bool {
+    let tok_b = std.bytes.Bytes.new()
+    lp_coff_obj_inspect_with_buf(b, allow_short_import, mut tok_b, mut win_crt_libs, mut win_crt_seen)
+}
+
+priv fn lp_ar_parse_decimal_10(raw: [u8]) -> Option<u64> {
+    let val: u64 = 0
+    let saw_digit = false
+    let saw_space = false
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == ' ' {
+            if saw_digit { saw_space = true }
+            continue
+        }
+        if saw_space || c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if val > (18_446_744_073_709_551_615u64 - d) / 10u64 { return .None }
+        val = val * 10u64 + d
+        saw_digit = true
+    }
+    if saw_digit { .Some(val) } else { .None }
+}
+
+priv const LP_MAX_AR_MEMBERS: u64 = 100_000u64
+
+/// Walk a Windows COFF `.lib` (`!<arch>\n`) archive directly, recognizing standard COFF linker
+/// symbol tables (`"/"`, `"/SYM64/"`, and Windows 11 ARM64EC `"/<ECSYMBOLS>/"`), `//` longnames
+/// string tables, and `/N` longname offsets, and return `(offset, size)` payload spans for every
+/// object or import-thunk member. Fails closed on malformed headers or past `LP_MAX_AR_MEMBERS`
+/// members (matching `binfmt.parse_ar`); callers inspect each returned span.
+priv fn coff_ar_object_spans(b: [u8]) -> Option<Vec<(u64, u64)>> {
+    if !std.bytes.starts_with(b, b"!<arch>\n") { return .None }
+    let at: u64 = 8
+    let strtab_len: Option<u64> = .None
+    let meta = LpArMeta {}
+    let out: Vec<(u64, u64)> = []
+    let idx: u64 = 0
+    while at < b.len() {
+        if b.len() - at == 1 && b[at] == '\n' {
+            break
+        }
+        if idx >= LP_MAX_AR_MEMBERS { return .None }
+        if b.len() - at < 60 { return .None }
+        if b[at + 58] != '`' || b[at + 59] != '\n' { return .None }
+        let .Some(size) = lp_ar_parse_decimal_10(b[(at + 48)..(at + 58)]) else { return .None }
+        let data_at = at + 60
+        if size > b.len() - data_at { return .None }
+        let raw_name = b[at..(at + 16)]
+        let end_n: u64 = 16
+        while end_n > 0 && raw_name[end_n - 1] == ' ' { end_n -= 1 }
+        let trimmed = raw_name[0..end_n]
+        if !std.bytes.is_valid_utf8(trimmed) { return .None }
+        let is_str = std.bytes.eq(trimmed, b"//")
+        let is_sym = std.bytes.eq(trimmed, b"/") || std.bytes.eq(trimmed, b"/SYM64/")
+        match lp_ar_step_meta_bytes(mut meta, idx, trimmed, true, is_sym, is_str) {
+            .Reject => return .None
+            .Skip => if is_str { strtab_len = .Some(size) }
+            .Object => {
+                if end_n > 0 && trimmed[0] == '/' {
+                    if end_n <= 1 { return .None }
+                    let .Some(st_len) = strtab_len else { return .None }
+                    let .Some(off) = lp_ar_parse_decimal_10(raw_name[1..end_n]) else { return .None }
+                    if off >= st_len { return .None }
+                }
+                out.push((data_at, size))
+            }
+        }
+        let pad = size & 1u64
+        if pad > b.len() - (data_at + size) { return .None }
+        at = data_at + size + pad
+        idx += 1
+    }
+    .Some(out)
+}
+
+/// Inspect every object and import-thunk member of a Windows COFF `.lib` archive via
+/// [[coff_ar_object_spans]], collecting allowed CRT `/DEFAULTLIB` entries and failing closed on
+/// malformed members or disallowed `.drectve` directives.
+priv fn lp_inspect_coff_archive_strict(
+    b: [u8],
+    mut win_crt_libs: Vec<str>,
+    mut win_crt_seen: Set<str>,
+) -> bool {
+    let .Some(spans) = coff_ar_object_spans(b) else { return false }
+    let tok_b = std.bytes.Bytes.new()
+    for (off, sz) in spans {
+        if !lp_coff_obj_inspect_with_buf(b[off..(off + sz)], true, mut tok_b, mut win_crt_libs, mut win_crt_seen) {
+            return false
+        }
+    }
+    true
+}
+
+/// Strict ELF64 `.deplibs` extraction for `prove_native_inputs`: refuses LLVM bitcode and
+/// non-ELF64 or malformed images, and delegates `SHT_LLVM_DEPENDENT_LIBRARIES` parsing and entry
+/// validation to [[blood.drive_core.push_elf64_file_deplibs]].
+priv fn lp_push_elf64_file_deplibs_strict(bytes: [u8], mut out: Vec<str>, mut seen: Set<str>) -> bool {
+    if lp_is_llvm_bitcode(bytes) { return false }
+    let .Some(file) = binfmt.parse_elf64(bytes) else { return false }
+    blood.drive_core.push_elf64_file_deplibs(mut out, mut seen, bytes, file) is .Ok
+}
+
+priv fn lp_push_elf_deplibs_strict(bytes: [u8], mut out: Vec<str>, mut seen: Set<str>) -> bool {
+    if bytes.len() == 0 || lp_is_llvm_bitcode(bytes) { return false }
+    if std.bytes.starts_with(bytes, b"!<thin>\n") { return false }
+    if std.bytes.starts_with(bytes, b"!<arch>\n") {
+        let .Some(spans) = lp_ar_object_spans(bytes) else { return false }
+        for (off, sz) in spans {
+            let .Some(payload) = binfmt.span(bytes, off, sz) else { return false }
+            if !lp_push_elf64_file_deplibs_strict(payload, mut out, mut seen) { return false }
+        }
+        return true
+    }
+    lp_push_elf64_file_deplibs_strict(bytes, mut out, mut seen)
+}
+
+/// Unified structural + autolink validation for any object, archive, shared library, or `.tbd` stub
+/// across Apple Mach-O (`LC_LINKER_OPTION`), Linux ELF64 (`.deplibs`), Windows COFF (`.drectve`),
+/// and WebAssembly (`\0asm`). When `is_job_obj` is true, `ar` archives (plus fat binaries, `.tbd`
+/// stubs, and PE) are rejected; never accepts GNU ld ASCII linker scripts, thin archives, or
+/// LTO bitcode.
+priv fn lp_inspect_link_input_bytes(
+    path: str,
+    b: [u8],
+    fmt: compiler.ObjFormat,
+    is_job_obj: bool,
+    mut deplibs: Vec<str>,
+    mut dep_seen: Set<str>,
+    mut win_crt_libs: Vec<str>,
+    mut win_crt_seen: Set<str>,
+) -> bool {
+    if b.len() < 4 || std.bytes.starts_with(b, b"!<thin>\n") || lp_is_llvm_bitcode(b) {
+        return false
+    }
+    match fmt {
+        compiler.ObjFormat.MachO => {
+            if !is_job_obj && path.ends_with(".tbd") {
+                let i: u64 = 0
+                while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1 }
+                let rest = b[i..b.len()]
+                return std.bytes.starts_with(rest, b"---") || std.bytes.starts_with(rest, b"{")
+            }
+            return lp_macho_no_linker_option(b, is_job_obj)
+        }
+        compiler.ObjFormat.Elf => {
+            if is_job_obj {
+                return lp_push_elf64_file_deplibs_strict(b, mut deplibs, mut dep_seen)
+            }
+            return lp_push_elf_deplibs_strict(b, mut deplibs, mut dep_seen)
+        }
+        compiler.ObjFormat.Coff => {
+            if is_job_obj {
+                return lp_coff_obj_inspect_strict(b, false, mut win_crt_libs, mut win_crt_seen)
+            }
+            if std.bytes.starts_with(b, b"!<arch>\n") {
+                return lp_inspect_coff_archive_strict(b, mut win_crt_libs, mut win_crt_seen)
+            }
+            if blood.drive_core.ascii_ends_with_ignore_case(path, ".obj") || blood.drive_core.ascii_ends_with_ignore_case(path, ".o") {
+                return lp_coff_obj_inspect_strict(b, false, mut win_crt_libs, mut win_crt_seen)
+            }
+            if blood.drive_core.ascii_ends_with_ignore_case(path, ".res") {
+                return b.len() >= 32 && std.bytes.starts_with(b, [0u8, 0u8, 0u8, 0u8, 0x20u8, 0u8, 0u8, 0u8])
+            }
+            if binfmt.parse_pe(b) is .Some(_) {
+                return true
+            }
+            return lp_coff_obj_inspect_strict(b, false, mut win_crt_libs, mut win_crt_seen)
+        }
+        compiler.ObjFormat.Wasm => {
+            if std.bytes.starts_with(b, [0x00u8, 0x61u8, 0x73u8, 0x6du8]) { return true }
+            if !is_job_obj && std.bytes.starts_with(b, b"!<arch>\n") {
+                let .Some(spans) = lp_ar_object_spans(b) else { return false }
+                for (off, sz) in spans {
+                    let .Some(payload) = binfmt.span(b, off, sz) else { return false }
+                    if !std.bytes.starts_with(payload, [0x00u8, 0x61u8, 0x73u8, 0x6du8]) { return false }
+                }
+                return true
+            }
+            false
+        }
+    }
+}
+
+priv const ELF_SHT_NULL: u32 = 0u32
+priv const ELF_SHT_STRTAB: u32 = 3u32
+priv const ELF_SHT_INIT_ARRAY: u32 = 14u32
+priv const ELF_SHT_FINI_ARRAY: u32 = 15u32
+priv const ELF_SHT_PREINIT_ARRAY: u32 = 16u32
+priv const ELF_SHF_COMPRESSED: u64 = 0x800u64
+
+priv const MACHO_SECTION_TYPE_MASK: u32 = 0xFFu32
+priv const MACHO_S_MOD_INIT_FUNC_POINTERS: u32 = 0x09u32
+priv const MACHO_S_MOD_TERM_FUNC_POINTERS: u32 = 0x0Au32
+priv const MACHO_S_INIT_FUNC_OFFSETS: u32 = 0x16u32
+priv const MACHO_MAX_FAT_SLICES: u32 = 64u32
+
+@derive(Copy, Eq)
+priv struct CoffSectionTable {
+    priv offset: u64
+    priv count: u64
+    priv strtab_off: u64
+    priv has_strtab: bool
+    priv symtab_valid: bool
+}
+
+@derive(Copy, Eq)
+priv enum CoffImportPolicy { Reject, AllowShort }
+
+@derive(Copy, Eq)
+priv enum CoffHeaderKind {
+    Invalid
+    ShortImport { data_size: u64, type_info: u16 }
+    Object(CoffSectionTable)
+}
+
+/// Shared COFF header classifier for `.drectve` and init-section inspection.
+/// Rejects LLVM bitcode, `/bigobj` (`Version == 2`), LTCG/CIL (`Version == 1`), standalone
+/// `IMAGE_FILE_MACHINE_UNKNOWN` (`sig1 == 0`) or empty zeroed headers, and out-of-bounds short
+/// import payloads or section tables.
+priv fn coff_classify_header(b: [u8], imports: CoffImportPolicy) -> CoffHeaderKind {
+    if b.len() < 20 || lp_is_llvm_bitcode(b) { return .Invalid }
+    let sig1 = std.bytes.load_u16_le(b, 0)
+    let sig2 = std.bytes.load_u16_le(b, 2)
+    if sig1 == 0u16 && sig2 == 0xFFFFu16 {
+        if imports is .Reject { return .Invalid }
+        let ver = std.bytes.load_u16_le(b, 4)
+        let mach = std.bytes.load_u16_le(b, 6)
+        let data_size = std.bytes.load_u32_le(b, 12).to_u64()
+        let type_info = std.bytes.load_u16_le(b, 18)
+        if ver != 0u16 || !lp_is_coff_machine(mach) || data_size == 0 || data_size > b.len() - 20 {
+            return .Invalid
+        }
+        return .ShortImport { data_size, type_info }
+    }
+    let symtab_off = std.bytes.load_u32_le(b, 8).to_u64()
+    let num_syms = std.bytes.load_u32_le(b, 12).to_u64()
+    // `IMAGE_FILE_MACHINE_UNKNOWN` (`sig1 == 0`) is used by MSVC CRT alias/metadata archive
+    // members (`oldnames.lib`, `msvcrt.lib`, `libcmt.lib`); reject it standalone or when empty.
+    if sig1 == 0u16 {
+        if imports is .Reject || (sig2 == 0u16 && num_syms == 0) { return .Invalid }
+    } else if !lp_is_coff_machine(sig1) {
+        return .Invalid
+    }
+    let count = sig2.to_u64()
+    let opt_size = std.bytes.load_u16_le(b, 16).to_u64()
+    let offset = 20u64 + opt_size
+    if offset > b.len() || count > (b.len() - offset) / 40u64 { return .Invalid }
+    let has_strtab = symtab_off > 0 && symtab_off <= b.len() && num_syms <= (b.len() - symtab_off) / 18u64
+    let symtab_valid = if symtab_off == 0 { num_syms == 0 } else { has_strtab }
+    let strtab_off = if has_strtab { symtab_off + num_syms * 18u64 } else { 0u64 }
+    .Object(CoffSectionTable { offset, count, strtab_off, has_strtab, symtab_valid })
+}
+
+/// Validate the `Type`/`NameType` bitfield and NUL-terminated payload of a COFF
+/// `IMPORT_OBJECT_HEADER` (`Version == 0`): `SymbolName\0DllName\0` for `NameType` 0..=3, or
+/// `SymbolName\0DllName\0ExportName\0` for `IMPORT_OBJECT_NAME_EXPORTAS` (4, used by ARM64EC).
+priv fn coff_short_import_names_valid(data: [u8], type_info: u16) -> bool {
+    let import_type = type_info & 0x3u16
+    let name_type = (type_info >> 2) & 0x7u16
+    let reserved = type_info >> 5
+    if import_type > 2u16 || reserved != 0u16 { return false }
+    let expected: u64 = if name_type <= 3u16 { 2u64 } else if name_type == 4u16 { 3u64 } else { return false }
+    if data.len() < expected * 2u64 || data[data.len() - 1] != 0u8 { return false }
+    let parts: u64 = 0
+    let seg_start: u64 = 0
+    for i in 0..data.len() {
+        if data[i] == 0u8 {
+            if i == seg_start { return false }
+            parts += 1
+            seg_start = i + 1
+        }
+    }
+    parts == expected && std.bytes.is_valid_utf8(data)
+}
+
+priv fn macho_fat_slice_spans(bytes: [u8], fh: binfmt.FatHeader) -> Option<Vec<(u64, u64)>> {
+    if fh.slots == 0 || fh.slots > MACHO_MAX_FAT_SLICES { return .None }
+    let stride: u64 = if fh.wide { 32u64 } else { 20u64 }
+    if bytes.len() < 8 || fh.slots.to_u64() > (bytes.len() - 8) / stride { return .None }
+    let table_end = 8u64 + fh.slots.to_u64() * stride
+    let slices = binfmt.fat_slices(bytes)
+    if slices.len() != fh.slots.to_u64() { return .None }
+    let out: Vec<(u64, u64)> = Vec.with_capacity(slices.len())
+    for s in slices {
+        if s.offset < table_end || s.offset > bytes.len() || s.size > bytes.len() - s.offset {
+            return .None
+        }
+        out.push((s.offset, s.size))
+    }
+    .Some(out)
+}
+
+/// Whether a native object or archive carries constructor or destructor ("init") sections.
+@derive(Copy, Eq)
+priv enum ObjectInitSections { Absent, Present, Unknown }
+
+priv fn merge_init_sections(a: ObjectInitSections, b: ObjectInitSections) -> ObjectInitSections {
+    match (a, b) {
+        (.Present, _) | (_, .Present) => .Present
+        (.Unknown, _) | (_, .Unknown) => .Unknown
+        (.Absent, .Absent) => .Absent
+    }
+}
+
+priv fn elf_is_init_section_name(name: str) -> bool {
+    name == ".init" || name == ".fini"
+        || name == ".ctors" || name.starts_with(".ctors.")
+        || name == ".dtors" || name.starts_with(".dtors.")
+        || name == ".preinit_array" || name.starts_with(".preinit_array.")
+        || name == ".init_array" || name.starts_with(".init_array.")
+        || name == ".fini_array" || name.starts_with(".fini_array.")
+}
+
+priv fn elf64_init_sections(bytes: [u8]) -> ObjectInitSections {
+    if lp_is_llvm_bitcode(bytes) { return .Unknown }
+    let .Some(file) = binfmt.parse_elf64(bytes) else { return .Unknown }
+    if file.shdrs.len() == 0 { return .Unknown }
+    let si = file.ehdr.e_shstrndx
+    let strtab_ok = if si > 0 && si < file.shdrs.len() {
+        let st = file.shdrs[si]
+        // `binfmt.cstr` clamps oversized windows and accepts unterminated strings, so check the
+        // full `.shstrtab` span plus its leading and trailing NUL bytes before trusting names.
+        st.sh_type == ELF_SHT_STRTAB
+            && (st.sh_flags & ELF_SHF_COMPRESSED) == 0
+            && st.sh_size > 0
+            && st.sh_offset <= bytes.len()
+            && st.sh_size <= bytes.len() - st.sh_offset
+            && bytes[st.sh_offset] == 0u8
+            && bytes[st.sh_offset + st.sh_size - 1] == 0u8
+    } else {
+        false
+    }
+    let null_ok = file.shdrs[0].sh_type == ELF_SHT_NULL
+    // Only relocatable objects are fully described by section headers; ET_DYN/ET_EXEC may also
+    // invoke initializers via DT_INIT/DT_INIT_ARRAY even with stripped or unusual sections.
+    let state: ObjectInitSections = if file.ehdr.e_type == binfmt.ET_REL && strtab_ok && null_ok {
+        .Absent
+    } else {
+        .Unknown
+    }
+    for i in 0..file.shdrs.len() {
+        let sh = file.shdrs[i]
+        if i == 0 && sh.sh_type == ELF_SHT_NULL { continue }
+        if sh.sh_type == ELF_SHT_INIT_ARRAY || sh.sh_type == ELF_SHT_FINI_ARRAY || sh.sh_type == ELF_SHT_PREINIT_ARRAY {
+            return .Present
+        }
+        if !strtab_ok {
+            state = .Unknown
+            continue
+        }
+        match binfmt.section_name(bytes, file, i) {
+            .Some(name) => if elf_is_init_section_name(name) { return .Present }
+            .None => state = .Unknown
+        }
+    }
+    state
+}
+
+priv fn macho_is_init_section(sec: binfmt.Section64) -> bool {
+    let kind = sec.flags & MACHO_SECTION_TYPE_MASK
+    if kind == MACHO_S_MOD_INIT_FUNC_POINTERS || kind == MACHO_S_MOD_TERM_FUNC_POINTERS || kind == MACHO_S_INIT_FUNC_OFFSETS {
+        return true
+    }
+    let name = sec.name()
+    name == "__mod_init_func" || name == "__mod_term_func" || name == "__init_offsets"
+        || name == "__objc_nlclslist" || name == "__objc_nlcatlist"
+}
+
+priv fn macho_thin_init_sections(slice: [u8]) -> ObjectInitSections {
+    if lp_is_llvm_bitcode(slice) { return .Unknown }
+    let .Some(file) = binfmt.parse_macho64_at(slice, 0, slice.len()) else { return .Unknown }
+    for sec in file.sections {
+        if macho_is_init_section(sec) { return .Present }
+    }
+    if file.header.filetype != binfmt.MH_OBJECT { return .Unknown }
+    .Absent
+}
+
+priv fn coff_is_init_section_name(name: [u8]) -> bool {
+    if std.bytes.eq(name, b".CRT") || (name.len() >= 5 && std.bytes.starts_with(name, b".CRT") && name[4] == 0x24u8) {
+        return true
+    }
+    std.bytes.eq(name, b".ctors") || std.bytes.starts_with(name, b".ctors.")
+        || std.bytes.eq(name, b".dtors") || std.bytes.starts_with(name, b".dtors.")
+}
+
+priv fn coff_obj_init_sections(b: [u8], imports: CoffImportPolicy) -> ObjectInitSections {
+    let tbl = match coff_classify_header(b, imports) {
+        .Invalid => return .Unknown
+        .ShortImport { data_size, type_info } => {
+            return if coff_short_import_names_valid(b[20..(20 + data_size)], type_info) { .Absent } else { .Unknown }
+        }
+        .Object(t) => t
+    }
+    let state: ObjectInitSections = if tbl.symtab_valid { .Absent } else { .Unknown }
+    for sidx in 0..tbl.count {
+        let sh = tbl.offset + sidx * 40u64
+        let raw8 = b[sh..(sh + 8)]
+        match lp_coff_section_name_span(b, raw8, tbl.strtab_off, tbl.has_strtab) {
+            .Invalid => state = .Unknown
+            .Short(len) => {
+                let name = raw8[0..len]
+                if !std.bytes.is_valid_utf8(name) { state = .Unknown }
+                else if coff_is_init_section_name(name) { return .Present }
+            }
+            .Strtab(start, end) => {
+                let name = b[start..end]
+                if !std.bytes.is_valid_utf8(name) { state = .Unknown }
+                else if coff_is_init_section_name(name) { return .Present }
+            }
+        }
+    }
+    state
+}
+
+priv fn ar_init_sections(bytes: [u8], spans: Vec<(u64, u64)>, format: compiler.ObjFormat) -> ObjectInitSections {
+    let state: ObjectInitSections = .Absent
+    for (off, sz) in spans {
+        let .Some(payload) = binfmt.span(bytes, off, sz) else {
+            state = merge_init_sections(state, .Unknown)
+            continue
+        }
+        let item: ObjectInitSections = match format {
+            .Elf => elf64_init_sections(payload)
+            .MachO => macho_thin_init_sections(payload)
+            .Coff => coff_obj_init_sections(payload, .AllowShort)
+            .Wasm => .Unknown
+        }
+        state = merge_init_sections(state, item)
+        if state is .Present { return .Present }
+    }
+    state
+}
+
+/// Scan a native object, `ar` archive, or fat Mach-O for constructor or destructor sections
+/// (covering both init and fini hooks, plus Objective-C `+load` lists on Mach-O) by section type
+/// and name. For readable multi-member archives and fat Mach-O containers, `.Present` takes
+/// precedence over `.Unknown`, and `.Unknown` over `.Absent`. Returns `.Unknown` on LLVM bitcode,
+/// thin archives, non-relocatable images, unsupported formats (such as Wasm or 32-bit Mach-O), or
+/// malformed outer headers so callers fail closed.
+priv fn object_init_sections(bytes: [u8], format: compiler.ObjFormat) -> ObjectInitSections {
+    if bytes.len() < 4 || std.bytes.starts_with(bytes, b"!<thin>\n") || lp_is_llvm_bitcode(bytes) {
+        return .Unknown
+    }
+    match format {
+        .Elf => {
+            if std.bytes.starts_with(bytes, b"!<arch>\n") {
+                let .Some(spans) = lp_ar_object_spans(bytes) else { return .Unknown }
+                return ar_init_sections(bytes, spans, .Elf)
+            }
+            elf64_init_sections(bytes)
+        }
+        .MachO => {
+            if std.bytes.starts_with(bytes, b"!<arch>\n") {
+                let .Some(spans) = lp_ar_object_spans(bytes) else { return .Unknown }
+                return ar_init_sections(bytes, spans, .MachO)
+            }
+            if binfmt.fat_header(bytes) is .Some(fh) {
+                let .Some(spans) = macho_fat_slice_spans(bytes, fh) else { return .Unknown }
+                let state: ObjectInitSections = .Absent
+                for (off, sz) in spans {
+                    let .Some(sub) = binfmt.span(bytes, off, sz) else {
+                        state = merge_init_sections(state, .Unknown)
+                        continue
+                    }
+                    let item: ObjectInitSections = if std.bytes.starts_with(sub, b"!<arch>\n") {
+                        let ar_item: ObjectInitSections = match lp_ar_object_spans(sub) {
+                            .Some(ar_spans) => ar_init_sections(sub, ar_spans, .MachO)
+                            .None => .Unknown
+                        }
+                        ar_item
+                    } else {
+                        macho_thin_init_sections(sub)
+                    }
+                    state = merge_init_sections(state, item)
+                    if state is .Present { return .Present }
+                }
+                return state
+            }
+            macho_thin_init_sections(bytes)
+        }
+        .Coff => {
+            if std.bytes.starts_with(bytes, b"!<arch>\n") {
+                let .Some(spans) = coff_ar_object_spans(bytes) else { return .Unknown }
+                return ar_init_sections(bytes, spans, .Coff)
+            }
+            coff_obj_init_sections(bytes, .Reject)
+        }
+        .Wasm => .Unknown
+    }
+}
+
+/// Fold one authenticated object or archive's init-section classification into `acc`, keeping
+/// `.Present` over `.Unknown` and `.Unknown` over `.Absent` with the first offending `path`.
+priv fn record_init_sections(
+    mut acc: NativeBuildProof.InitSections,
+    path: str,
+    bytes: [u8],
+    fmt: compiler.ObjFormat,
+) {
+    if acc is .Present { return }
+    match object_init_sections(bytes, fmt) {
+        .Absent => ()
+        .Present => acc = .Present { path: path.clone() }
+        .Unknown => if acc is .Absent { acc = .Unknown { path: path.clone() } }
+    }
+}

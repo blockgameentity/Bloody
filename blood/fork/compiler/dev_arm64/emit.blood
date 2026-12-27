@@ -1,0 +1,363 @@
+/// The image linker consumes the shared assembler's relocatable output, not
+/// Blood instructions. One global text definition per independently editable
+/// object. Only the symbol directory and layout survive publication.
+namespace blood.dev_arm64;
+
+@derive(bind.Pack, Copy)
+pub struct Space {
+    entries: u64
+    entries_end: u64
+    tail: u64
+    names: u64 = 0
+}
+
+@derive(bind.Pack, Copy)
+pub struct Symbol {
+    entry: u64
+    body: u64 = 0
+    capacity: u64 = 0
+}
+
+@derive(bind.Pack)
+pub struct Image {
+    functions: Map<str, Symbol>
+    imports: Imports
+    mach: Mach
+    space: Space
+    path: str
+    inode: u64 = 0
+    modified: i64 = 0
+    stats: BackendStats
+}
+
+priv fn blank_stats() -> BackendStats {
+    BackendStats { compile_ns: 0, patch_ns: 0, sign_ns: 0, total_ns: 0, bytes_compiled: 0, pages_rehashed: 0, total_pages: 0, functions_compiled: 0, overflowed_slot: false }
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+priv fn slot_size(n: u64) -> u64 { round_up(n + larger(16, n / 8), 32) }
+
+/// A body whose entire slot fits a hash page dirties at most one code page.
+priv fn slot_start(at: u64, size: u64) -> u64 {
+    let next = round_up(at, HASH_PAGE)
+    if at < next && size <= HASH_PAGE && size > next - at { next } else { at }
+}
+
+priv fn dispatch_offset(m: Mach, sym: Symbol) -> u64 {
+    m.data + 16 + (sym.entry - (m.main + ENTRIES_AT))
+}
+
+priv fn dispatch_value(m: Mach, sym: Symbol) -> u64 { sym.body.wrapping_sub(m.data + 16) }
+
+priv fn definition(obj: compiler.ObjImage) -> str fails { blood.dev.BackendFault } {
+    if obj.target != .Aarch64 || obj.rodata.len() != 0 || obj.text.len() == 0 || obj.text.len() % 4 != 0 || obj.symbols.len() == 0 {
+        fail invalid("expected a single ARM64 text object")
+    }
+    let first = obj.symbols[0]
+    if first.kind != .Global || first.section != .Text || first.at != 0 || !first.name.starts_with("_") || first.name.contains("\0") {
+        fail invalid("missing ARM64 definition")
+    }
+    for i in 1..obj.symbols.len() {
+        if obj.symbols[i].kind != .Undefined { fail invalid("multiple definitions in object") }
+    }
+    first.name.clone()
+}
+
+priv fn external_name(symbol: str) -> str fails { blood.dev.BackendFault } {
+    let name = std.text.strip_prefix(symbol, "_") ?? fail invalid("expected Darwin symbol: $symbol")
+    if name.starts_with("blood$$") { fail invalid("missing internal edge: $symbol") }
+    name
+}
+
+priv fn object_imports(objects: Vec<compiler.ObjImage>, functions: Map<str, Symbol>, provider: Provisioned) -> Imports fails { blood.dev.BackendFault } {
+    let names: Vec<Import> = Vec.with_capacity(provider.exports.len() + 4)
+    let rt_exports = Set.with_capacity<str>(provider.exports.len())
+    for name in provider.exports {
+        names.push(Import { provider: .Runtime, name: name.clone() })
+        let _ = rt_exports.insert_str_view(name)
+    }
+    for name in ["memcpy", "memmove", "memset", "memcmp"] { names.push(Import { provider: .System, name: name.clone() }) }
+    let seen = Set.new<str>()
+    for obj in objects {
+        for site in obj.relocs {
+            if functions.contains(site.symbol) || seen.contains(site.symbol) { continue }
+            let name = external_name(site.symbol)?
+            if !name.starts_with("blood_dev_") && !rt_exports.contains(name) {
+                names.push(Import { provider: .System, name })
+            }
+            let _ = seen.insert_str_view(site.symbol)
+        }
+    }
+    import_plan(names, provider.dir)?
+}
+
+/// Size of one `adrp x16, target@PAGE; add x16, x16, #lo12; br x16` range-extension veneer.
+/// Both immutable entries (`entry_words`) and import stubs (`chained_imports`) immediately
+/// overwrite `x16`, so clobbering `x16` preserves all ABI registers, `LR`, `SP`, and flags.
+priv const FAR_VENEER_BYTES: u64 = 12
+
+priv fn reloc_target(
+    site: compiler.RelocSite,
+    text_len: u64,
+    functions: Map<str, Symbol>,
+    imports: Imports,
+) -> u64 fails { blood.dev.BackendFault } {
+    if site.section != .Text || site.at % 4 != 0 || text_len < 4 || site.at > text_len - 4
+        || site.addend != 0 {
+        fail invalid("invalid text relocation")
+    }
+    match functions.lookup(site.symbol) {
+        .Some(sym) => sym.entry
+        .None => {
+            let name = external_name(site.symbol)?
+            if name.starts_with("blood_dev_") {
+                import_stub(imports, .Runtime, name)?
+            } else {
+                (try import_stub(imports, .Runtime, name)).ok()
+                    ?? import_stub(imports, .System, name)?
+            }
+        }
+    }
+}
+
+/// Relocated byte length of `obj` placed at `body`: `obj.text.len()` plus one 12-byte trailing
+/// veneer per distinct target outside `arm64_branch26` range. When `entries_end > 0` bounds every
+/// entry and import stub below `body`, skips scanning `obj.relocs` if the whole body can reach 0.
+priv fn relocated_len(
+    obj: compiler.ObjImage,
+    functions: Map<str, Symbol>,
+    imports: Imports,
+    body: u64,
+    entries_end: u64,
+) -> u64 fails { blood.dev.BackendFault } {
+    let text_len = obj.text.len()
+    if entries_end > 0 && body >= entries_end && text_len > 0 && text_len % 4 == 0 {
+        if (try body.checked_add(text_len - 4)).ok() is .Some(last_pc)
+            && compiler.arm64_branch26(.Jump26, last_pc, 0) is .Some {
+            return text_len
+        }
+    }
+    let seen = Set.new<u64>()
+    for site in obj.relocs {
+        let target = reloc_target(site, text_len, functions, imports)?
+        let pc = body.checked_add(site.at) ?? fail too_large("branch to ${site.symbol}")
+        if compiler.arm64_branch26(site.kind, pc, target) is .None {
+            if !(site.kind is .Branch26 | .Jump26) || pc % 4 != 0 || target % 4 != 0 {
+                fail too_large("branch to ${site.symbol}")
+            }
+            let _ = seen.insert(target)
+        }
+    }
+    let extra = seen.len().checked_mul(FAR_VENEER_BYTES) ?? fail too_large("text")
+    text_len.checked_add(extra) ?? fail too_large("text")
+}
+
+/// Choose `(body, capacity)` at or after `at`, reserving room for any trailing range-extension
+/// veneers needed at `body`. `capacity` only grows so crossing `HASH_PAGE` (which can pull
+/// `slot_start` back from the next page to `at`) cannot oscillate; since `slot_start` returns only
+/// `at` or `round_up(at, HASH_PAGE)`, this terminates in at most three iterations.
+priv fn place_slot(
+    obj: compiler.ObjImage,
+    functions: Map<str, Symbol>,
+    imports: Imports,
+    at: u64,
+    entries_end: u64,
+) -> (u64, u64) fails { blood.dev.BackendFault } {
+    let text_len = obj.text.len()
+    if text_len > 0xffff_ffff || at > 0xffff_ffff { fail too_large("text") }
+    let cap = slot_size(text_len)
+    let body = slot_start(at, cap)
+    loop {
+        let needed = relocated_len(obj, functions, imports, body, entries_end)?
+        if needed > 0xffff_ffff { fail too_large("text") }
+        let want = slot_size(needed)
+        if want <= cap { return (body, cap) }
+        cap = want
+        body = slot_start(at, cap)
+    }
+}
+
+priv fn emit_far_veneer(
+    mut out: std.bytes.Bytes,
+    dst: u64,
+    pc: u64,
+    target: u64,
+) fails { blood.dev.BackendFault } {
+    let a = compiler.a64_new()
+    address(mut a, pc, .X16, target)?
+    compiler.br(mut a, .X16)
+    out.copy_from_slice(dst, compiler.a64_code(a), 0, FAR_VENEER_BYTES)
+}
+
+/// Resolve every branch against an immutable entry or an import stub, never against another body's
+/// current address, so a callee can grow freely. Out-of-range `Branch26`/`Jump26` sites share one
+/// trailing 12-byte `ADRP`+`ADD`+`BR x16` veneer per target inside `[dst, dst + limit)`.
+priv fn relocate_patch(
+    obj: compiler.ObjImage,
+    functions: Map<str, Symbol>,
+    imports: Imports,
+    body: u64,
+    mut out: std.bytes.Bytes,
+    dst: u64,
+    limit: u64,
+) fails { blood.dev.BackendFault } {
+    let text_len = obj.text.len()
+    let veneers = Map.new<u64, u64>()
+    for site in obj.relocs {
+        let target = reloc_target(site, text_len, functions, imports)?
+        let pc = body.checked_add(site.at) ?? fail too_large("branch to ${site.symbol}")
+        let word = match compiler.arm64_branch26(site.kind, pc, target) {
+            .Some(w) => w
+            .None => {
+                if !(site.kind is .Branch26 | .Jump26) || pc % 4 != 0 || target % 4 != 0 {
+                    fail too_large("branch to ${site.symbol}")
+                }
+                let off = match veneers.lookup(target) {
+                    .Some(existing) => existing
+                    .None => {
+                        let at = text_len + veneers.len() * FAR_VENEER_BYTES
+                        let end = at.checked_add(FAR_VENEER_BYTES)
+                            ?? fail too_large("branch to ${site.symbol}")
+                        let out_end = dst.checked_add(end)
+                            ?? fail too_large("branch to ${site.symbol}")
+                        if end > limit || out_end > out.len() {
+                            fail too_large("branch to ${site.symbol}")
+                        }
+                        let stub_pc = body.checked_add(at)
+                            ?? fail too_large("branch to ${site.symbol}")
+                        emit_far_veneer(mut out, dst + at, stub_pc, target)?
+                        veneers.insert(target, at)
+                        at
+                    }
+                }
+                let stub_pc = body.checked_add(off) ?? fail too_large("branch to ${site.symbol}")
+                compiler.arm64_branch26(site.kind, pc, stub_pc)
+                    ?? fail too_large("branch to ${site.symbol}")
+            }
+        }
+        out.put_u32_le(dst + site.at, word)
+    }
+}
+
+priv fn relocate(
+    obj: compiler.ObjImage,
+    functions: Map<str, Symbol>,
+    imports: Imports,
+    body: u64,
+) -> std.bytes.Bytes fails { blood.dev.BackendFault } {
+    let total = relocated_len(obj, functions, imports, body, 0)?
+    let bytes = std.bytes.Bytes.with_capacity(total)
+    bytes.push_bytes(obj.text.view_of())
+    if total > obj.text.len() { bytes.resize(total, 0) }
+    relocate_patch(obj, functions, imports, body, mut bytes, 0, total)?
+    bytes
+}
+
+priv fn materialize(objects: Vec<compiler.ObjImage>, provider: Provisioned, path: str) -> (Image, std.bytes.Bytes) fails { blood.dev.BackendFault } {
+    let slots = objects.len()
+    if slots == 0 || slots >= 0x20_0000 { fail too_large("entry count") }
+    let functions = Map.with_capacity<str, Symbol>(slots)
+    let stats = blank_stats()
+    for i in 0..slots {
+        let name = definition(objects[i])?
+        if functions.contains(name) { fail invalid("duplicate definition $name") }
+        functions.insert(name, Symbol { entry: i * 8 })
+    }
+    let imports = object_imports(objects, functions, provider)?
+    let main = round_up(rodata_start(imports), HASH_PAGE)
+    let first = main + ENTRIES_AT
+    let entries = first + 8 * slots
+    let entries_end = round_up(entries + 8 * larger(64, slots / 8), 64)
+    let space = Space { entries, entries_end, tail: entries_end }
+    let b = std.bytes.Bytes.with_capacity(entries_end + slots * 512)
+    b.resize(entries_end, 0)
+    // Veneers depend only on their address. Allocate code for the whole
+    // reserve once; adding an entry later changes only its dispatch cell.
+    let entry = first
+    while entry < entries_end {
+        b.put_u64_le(entry, entry_words(main, entry)?)
+        entry += 8
+    }
+    // Record every final entry address before sizing slots so forward calls measure distance
+    // against `first + j * 8` rather than the provisional `j * 8` offset.
+    for i in 0..slots {
+        functions.insert_str_view(objects[i].symbols[0].name, Symbol { entry: first + i * 8 })
+    }
+    let max_slot: u64 = 0
+    let names = 128 * ((entries_end - entries) / 8)
+    for i in 0..slots {
+        let obj = objects[i]
+        let name = obj.symbols[0].name
+        let (body, capacity) = place_slot(obj, functions, imports, b.len(), entries_end)?
+        if capacity > 0xffff_ffff || body > 0xffff_ffff - capacity { fail too_large("text") }
+        let sym = Symbol { entry: first + i * 8, body, capacity }
+        max_slot = larger(max_slot, sym.capacity)
+        names += function_names(name).len()
+        functions.insert_str_view(name, sym)
+        b.resize(sym.body + sym.capacity, 0)
+    }
+    let func_vals = functions.values_view()
+    for i in 0..slots {
+        let obj = objects[i]
+        let sym = func_vals[i]
+        let text_len = obj.text.len()
+        b.copy_from_slice(sym.body, obj.text.view_of(), 0, text_len)
+        relocate_patch(obj, functions, imports, sym.body, mut b, sym.body, sym.capacity)?
+        stats.functions_compiled += 1
+        stats.bytes_compiled += text_len
+    }
+    // Keep the first overflow independent of the final cold body's page.
+    space.tail = round_up(b.len(), HASH_PAGE)
+    // A run of checked operations grows far faster than its source. A
+    // 16 KiB tail ran out even on the first multi-page edit of a tiny app.
+    let reserve = larger(larger(128 * 1024, max_slot * 5), (b.len() - entries_end) / 8)
+    let mach = mach_layout(imports, main, space.tail + reserve, 16 + entries_end - first, names)?
+    b.resize(mach.size, 0)
+    let header = mach_header(mach, imports)?
+    b.copy_from_slice(0, header.view_of(), 0, header.len())
+    chained_imports(mut b, mach, imports)
+    symbols(mut b, mach, imports)
+    space.names = mach.names
+    for i in 0..slots {
+        let name = objects[i].symbols[0].name
+        let sym = func_vals[i]
+        let at = space.names
+        let (rows, text) = function_rows(mach, name, sym, mut space)?
+        b.copy_from_slice(symbol_at(mach, sym), rows.view_of(), 0, rows.len())
+        b.copy_from_slice(at, text.view_of(), 0, text.len())
+        b.put_u64_le(dispatch_offset(mach, sym), dispatch_value(mach, sym))
+    }
+    emit_runtime(mut b, mach, imports)?
+    (Image { functions, imports, mach, space, path: path.clone(), stats }, b)
+}
+
+/// The code reservation `[space.tail, mach.got)` is zero and never written
+/// by `materialize`: bodies end at or below the page-aligned tail, the
+/// header, stubs and runtime sit below the first body, and imports, the data
+/// table, symbols and names all start at or above the GOT.
+priv fn untouched_reserve(image: Image) -> ZeroSpan { ZeroSpan { lo: image.space.tail, hi: image.mach.got } }
+
+priv fn emit_image(objects: Vec<compiler.ObjImage>, provider: Provisioned, path: str) -> Image needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { blood.dev.BackendFault } {
+    let start = now()
+    let (image, bytes) = materialize(objects, provider, path)?
+    let signing = now()
+    image.stats.compile_ns = signing - start
+    image.stats.pages_rehashed = sign_image(mut bytes, image.mach.limit, image.mach.got, untouched_reserve(image))
+    image.stats.sign_ns = now() - signing
+    image.stats.total_pages = signed_pages(image.mach.limit)
+    let lock = acquire_image_lock(path)?
+    defer blood.host.Lock.release(move lock)
+    save_executable(path, bytes.view_of())?
+    let st = lstat_regular_sized(path, bytes.len(), path)?
+    image.inode = st.inode
+    image.modified = st.modified.ns
+    image.stats.total_ns = now() - start
+    image
+}
+
+/// Emit and publish a cold image at `path` under the shared per-UID writer
+/// lock (`image_lock_path`, ordered after `dev_lock` when both are held).
+pub fn publish_objects(objects: Vec<compiler.ObjImage>, provider: Provisioned, path: str) -> Image needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    provide { std.sys.Host } { emit_image(objects, provider, path)? }
+}

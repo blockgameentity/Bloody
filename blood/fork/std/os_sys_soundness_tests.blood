@@ -1,0 +1,857 @@
+/// Host regressions that exercise the raw OS layer and its system providers together.
+namespace std.sys;
+
+/// `leaf` under `is_windows`'s one-component rules: `0` when it is one leaf, else the `errno` it
+/// was refused with.
+priv fn leaf_code(is_windows: bool, leaf: [u8]) -> i32 {
+    try {
+        std.os.validate_single_leaf_bytes_in(is_windows, leaf)?
+        0i32
+    } catch { std.os.Errno { code } => code }
+}
+
+test "one leaf is one path component under each flavor's rules" {
+    // POSIX: a backslash and a colon are ordinary name bytes; a slash, `..` and a NUL are not.
+    for leaf in ["a\\b", "foo:bar", "leaf", ".hidden", "..leaf", "a b"] {
+        assert leaf_code(false, leaf) == 0
+    }
+    for leaf in ["a/b", "sub/leaf", "..", ".", "", "/", "a\0b"] {
+        assert leaf_code(false, leaf) == std.os.EINVAL
+    }
+    // Windows: a backslash and a drive colon are separators or worse, so `..\victim`, `sub\leaf`,
+    // `C:\victim`, `C:foo` and `\\server\share` can never name one leaf.
+    for leaf in [
+        "..\\victim",
+        "C:\\victim",
+        "\\\\server\\share\\victim",
+        "C:foo",
+        "sub\\leaf",
+        "a\\..\\b",
+        "C:",
+    ] {
+        assert leaf_code(true, leaf) == std.os.EINVAL
+    }
+    for leaf in ["a/b", "sub/leaf", "..", ".", "", "/", "a\0b"] {
+        assert leaf_code(true, leaf) == std.os.EINVAL
+    }
+    // The Windows flavor still takes an ordinary name with none of those bytes.
+    for leaf in ["leaf", ".hidden", "..leaf", "a b"] {
+        assert leaf_code(true, leaf) == 0
+    }
+}
+
+test "recursive removal requires a real leaf before making any filesystem call" {
+    // Exercise only the pure guard on dangerous inputs per flavor, keeping legal POSIX paths intact.
+    let posix_bad: Vec<str> = ["", "/", "///", ".", "..", "./", "../", "dir/.", "dir/..//"]
+    for path in posix_bad {
+        let code = try {
+            let _ = std.remove_tree_target_in(.Posix, path)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert code == std.os.EINVAL
+    }
+    assert std.remove_tree_target_in(.Posix, "dir/leaf///")? == "dir/leaf"
+    assert std.remove_tree_target_in(.Posix, "//tmp/leaf///")? == "//tmp/leaf"
+    assert std.remove_tree_target_in(.Posix, "\\")? == "\\"
+    assert std.remove_tree_target_in(.Posix, "C:\\")? == "C:\\"
+
+    let win_bad: Vec<str> = ["", "/", "\\", "C:", "C:.", "C:..", "C:\\", "C:/", "\\\\host\\share\\", "\\\\?\\C:\\", "\\\\.\\COM1", "dir\\.."]
+    for path in win_bad {
+        let code = try {
+            let _ = std.remove_tree_target_in(.Windows, path)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert code == std.os.EINVAL
+    }
+    assert std.remove_tree_target_in(.Windows, "C:\\dir\\leaf\\\\\\")? == "C:\\dir\\leaf"
+    provide { std.sys.SystemFs } {
+        let invalid = try {
+            std.sys.Fs.make_dir_all("")?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is .Invalid }
+        assert invalid
+    }
+}
+
+/// Dummy non-`AT_FDCWD` descriptor (`< 0`, distinct from `AT_FDCWD` on every OS) so probe calls
+/// can never alias a live descriptor and fail `EBADF` if they ever reach `win_fd_pin`.
+priv const INVALID_WIN_FD: i32 = -1
+
+/// Which Windows removal entry point [[win_remove_code]] probes.
+@derive(Copy)
+priv enum WinRemoveEntry {
+    Unlink,
+    Rmdir,
+    UnlinkAtCwd,
+    RmdirAtCwd,
+    UnlinkAtFd,
+    RmdirAtFd,
+}
+
+/// Runs `entry` on `path` and returns `0` on success or the raised `errno`. Call only on
+/// non-Windows hosts for arbitrary paths; live Windows probes stay inside a fresh temp directory
+/// in `std/sys/remove_all_tests.blood`.
+priv fn win_remove_code(entry: WinRemoveEntry, path: str) -> i32 {
+    try {
+        match entry {
+            .Unlink => std.rt.win_unlink(path)?,
+            .Rmdir => std.rt.win_rmdir(path)?,
+            .UnlinkAtCwd => std.rt.win_unlink_at(std.os.AT_FDCWD, path, 0)?,
+            .RmdirAtCwd => std.rt.win_unlink_at(std.os.AT_FDCWD, path, std.os.AT_REMOVEDIR)?,
+            .UnlinkAtFd => std.rt.win_unlink_at(INVALID_WIN_FD, path, 0)?,
+            .RmdirAtFd => std.rt.win_unlink_at(INVALID_WIN_FD, path, std.os.AT_REMOVEDIR)?,
+        }
+        0
+    } catch { std.os.Errno { code } => code }
+}
+
+/// Runs `std.remove_tree_target_in` and returns `0` when accepted or the raised `errno`.
+priv fn remove_target_code(flavor: std.path.PathFlavor, path: str) -> i32 {
+    try {
+        let _ = std.remove_tree_target_in(flavor, path)?
+        0
+    } catch { std.os.Errno { code } => code }
+}
+
+test "Windows removal guards reject trailing dots, spaces, and incomplete prefixes" {
+    assert INVALID_WIN_FD != std.os.AT_FDCWD
+    let on_windows = std.os.target() is .Windows
+
+    // POSIX keeps dot-and-space and trailing-dot/space components intact (final and intermediate).
+    let posix_ok: Vec<str> = [
+        "...", "dir/...", "dir/. ", "dir/.. ", "dir/ ", "dir/foo.", "dir/foo ",
+        "a/foo./b", "a/foo /b", "a/.../b", "a/foo../b",
+    ]
+    for path in posix_ok {
+        assert std.remove_tree_target_in(.Posix, path)? == path
+    }
+    assert std.remove_tree_target_in(.Posix, "dir/...///")? == "dir/..."
+
+    // Embedded NUL is rejected at the guard boundary on both flavors.
+    assert remove_target_code(.Posix, "dir/a\0b") == std.os.EINVAL
+
+    // Empty path stays EINVAL for remove_tree_target_in and ENOENT for win_unlink/win_rmdir.
+    assert remove_target_code(.Windows, "") == std.os.EINVAL
+    if !on_windows {
+        assert win_remove_code(.Unlink, "") == std.os.ENOENT
+        assert win_remove_code(.Rmdir, "") == std.os.ENOENT
+        assert win_remove_code(.UnlinkAtCwd, "") == std.os.ENOENT
+        assert win_remove_code(.RmdirAtCwd, "") == std.os.ENOENT
+        assert win_remove_code(.UnlinkAtFd, "") == std.os.ENOENT
+        assert win_remove_code(.RmdirAtFd, "") == std.os.ENOENT
+    }
+
+    let vol_root = "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\"
+    let bad: Vec<str> = [
+        "...", ". ", ".. ", " ", "   ", " . . ", "....",
+        "C:\\v\\...", "C:\\v\\. ", "C:\\v\\.. ", "C:\\v\\ ", "C:\\v\\ . . ", "C:\\v\\....",
+        "C:\\v\\...\\", "C:\\v\\.../", "C:/v/.../", "C:\\v\\. \\", "C:\\v\\.. \\", "C:\\v\\ \\",
+        "C:\\v\\..\\...", "C:\\v\\...\0x", "C:\\v\\a\0b",
+        "C:\\v\\foo.", "C:\\v\\foo ", "C:\\v\\foo. .", "C:\\v\\foo.\\", "C:\\v\\foo \\",
+        "C:\\v\\foo..", "C:\\v\\foo:stream", "C:\\v\\foo::$$DATA",
+        "C:\\v\\foo::$$DATA.", "C:\\v\\foo::$$DATA ",
+        ".", "..", ".\\", "..\\", "C:\\v\\.", "C:\\v\\..", "C:\\v\\.\\", "C:\\v\\..\\",
+        "C:", "C:.", "C:..", "C:...", "C:. ", "C:.. ", "C:foo.", "C:foo ",
+        "\\", "/", "\\...", "/...", "\\v\\...", "/v/...", "\\\\\\v\\...",
+        "\\??\\C:\\v\\...", "\\\\??\\C:\\v\\...",
+        "\\\\srv", "\\\\srv\\", "\\\\srv\\sh", "\\\\srv\\sh\\", "\\\\srv\\\\leaf",
+        "\\\\srv\\sh\\...", "//srv/sh/...", "\\\\srv\\sh\\v\\...",
+        "\\\\srv\\sh\\foo.", "\\\\srv\\sh\\foo ",
+        "\\\\.\\", "\\\\.", "\\\\?", "\\\\.\\COM1", "\\\\.\\C:", "\\\\.\\C:\\",
+        "\\\\.\\C:...", "\\\\.\\...", "\\\\.\\C:\\v\\...", "\\\\.\\C:\\v\\foo.",
+        "//./C:/v/...", "\\\\?/C:/v/...", "//?/C:/v/...", "/\\?\\C:\\v\\...", "\\/?\\C:\\v\\...",
+        "\\\\.\\pipe\\foo.", "\\\\.\\UNC\\srv\\sh\\v\\...", "\\\\.\\UNC\\srv\\\\leaf",
+        "\\\\?\\", "\\\\?\\C:", "\\\\?\\C:\\", "\\\\?\\C:\\v\\.", "\\\\?\\C:\\v\\..",
+        "\\\\?\\C:\\v\\.\\", "\\\\?\\C:\\v\\..\\", "\\\\?\\C:foo", "\\\\?\\..", "\\\\?\\\\leaf",
+        "\\\\?\\UNC", "\\\\?\\UNC\\", "\\\\?\\UNC\\srv", "\\\\?\\UNC\\\\leaf",
+        "\\\\?\\UNC\\srv\\sh", "\\\\?\\UNC\\srv\\sh\\", "\\\\?\\UNC\\srv\\sh\\.",
+        "\\\\?\\UNC\\srv\\sh\\..", vol_root,
+        "C:\\v\\日.", "C:\\v\\日 ", "C:\\v\\🦀.",
+        // Non-verbatim intermediate components ending in ASCII '.' or ' '.
+        "a/foo./b", "a/foo /b", "a/.../b", "a/foo../b", "a/foo ./b", "a/foo. /b",
+        "a/. /b", "a/.. /b", "a/ /b", "a/ ./b",
+        "C:\\a\\foo.\\b", "C:\\a\\foo \\b", "C:\\a\\...\\b", "C:\\a\\foo..\\b",
+        "C:\\a\\foo .\\b", "C:\\a\\\\foo.\\b", "C:\\a\\foo.\\..\\b", "C:\\a\\.\\foo.\\b",
+        "\\\\.\\C:\\a\\foo.\\b", "\\\\.\\C:.\\b", "\\\\.\\C: \\b", "\\\\.\\pipe.\\foo",
+        "\\\\.\\UNC\\srv\\sh\\foo.\\b", "\\\\.\\UNC\\srv\\sh.\\b", "\\\\.\\UNC\\srv.\\sh\\b",
+        "\\\\?/C:/a/foo./b", "//?/C:/a/foo./b",
+        "//./C:/a/foo./b", "\\\\?/C:./b", "\\\\srv\\sh\\foo.\\b", "//srv/sh/foo./b",
+        "C:foo.\\b", "\\a\\foo.\\b", "/a/foo./b", "\\\\\\a\\foo.\\b",
+        "C:\\a\\日.\\b", "C:\\a\\🦀 \\b",
+    ]
+    for path in bad {
+        assert remove_target_code(.Windows, path) == std.os.EINVAL
+        if !on_windows {
+            assert win_remove_code(.Unlink, path) == std.os.EINVAL
+            assert win_remove_code(.Rmdir, path) == std.os.EINVAL
+            assert win_remove_code(.UnlinkAtCwd, path) == std.os.EINVAL
+            assert win_remove_code(.RmdirAtCwd, path) == std.os.EINVAL
+        }
+    }
+
+    // Long non-verbatim paths (>= 248 chars) follow the exact same rule as short paths.
+    let pad = ""
+    for _ in 0..250 { pad.push("a") }
+    let long_plain = "C:\\$pad\\..."
+    let long_dot = "C:\\a\\.\\$pad\\..."
+    let long_unc = "\\\\srv\\sh\\$pad\\foo."
+    let long_mid = "C:\\a\\foo.\\$pad"
+    let long_mid_pad = "C:\\$pad\\foo.\\b"
+    for path in [long_plain, long_dot, long_unc, long_mid, long_mid_pad] {
+        assert remove_target_code(.Windows, path) == std.os.EINVAL
+        if !on_windows {
+            assert win_remove_code(.Unlink, path) == std.os.EINVAL
+            assert win_remove_code(.Rmdir, path) == std.os.EINVAL
+        }
+    }
+
+    // Non-AT_FDCWD win_unlink_at rejects dot/root leaves and unsafe fallback/standalone paths.
+    // Gated to non-Windows hosts so hardcoded paths never hit live Windows deletion APIs.
+    if !on_windows {
+        let at_bad: Vec<str> = [
+            ".", "..", ".\\", "./.", "sub\\.", "file\\.", "sub\\..", "\\", "/",
+            "C:", "C:.", "C:..", "C:...", "C:foo.", "C:.\\b", "C:..\\b", "C:foo",
+            "C:\\v\\foo:stream", "C:\\v\\foo::$$DATA", "foo:stream",
+            "\\v\\...", "/v/...", "sub\\..\\...",
+            "C:foo.\\b", "\\a\\foo.\\b", "/a/foo./b", "sub\\..\\foo.\\b", "foo.\\..\\b",
+            "C:\\v\\...", "C:\\v\\foo.", "C:\\v\\...\0x",
+            "C:\\a\\foo.\\b", "C:\\a\\foo \\b", "C:\\a\\...\\b",
+            "\\\\srv\\sh\\v\\...", "\\\\srv\\sh\\foo.\\b",
+            "\\\\.\\C:\\v\\...", "\\\\.\\C:\\a\\foo.\\b", "\\\\.\\C:.\\b",
+            "\\\\?/C:/v/...", "\\\\?/C:/a/foo./b", "\\\\\\v\\...",
+        ]
+        for path in at_bad {
+            assert win_remove_code(.UnlinkAtFd, path) == std.os.EINVAL
+            assert win_remove_code(.RmdirAtFd, path) == std.os.EINVAL
+        }
+    }
+
+    // Ordinary names, intermediate `.`/`..`, and strict verbatim `\\?\` paths stay allowed.
+    let vol = "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\v\\..."
+    let glob = "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\v\\..."
+    let ok_standalone: Vec<str> = [
+        "C:\\v\\.hidden", "C:\\v\\..hidden", "C:\\v\\...hidden",
+        "C:\\v\\a b", "C:\\v\\ a", "C:\\v\\a.b", "C:\\v\\foo..bar",
+        "C:\\v\\日", "C:\\v\\🦀", "\\\\srv\\sh\\leaf", "\\\\.\\C:\\v\\leaf",
+        "\\\\.\\UNC\\srv\\sh\\leaf", "C:\\a\\.\\b", "C:\\a\\..\\b", "C:\\a\\\\.\\b",
+        "C:\\a\\.hidden\\b", "C:\\a\\..hidden\\b", "C:\\a\\a b\\c", "C:\\a\\ a\\b",
+        "\\\\srv\\sh\\a\\.\\b", "\\\\srv\\sh.\\b", "\\\\srv.\\sh\\b", "\\\\.\\C:\\a\\.\\b",
+        "\\\\?\\C:\\v\\...", "\\\\?\\C:\\v\\. ", "\\\\?\\C:\\v\\.. ",
+        "\\\\?\\C:\\v\\ ", "\\\\?\\C:\\v\\foo.", "\\\\?\\C:\\v\\foo ",
+        "\\\\?\\C:\\a\\foo.\\b", "\\\\?\\C:\\a\\foo \\b", "\\\\?\\C:\\a\\...\\b",
+        "\\\\?\\UNC\\srv\\sh\\v\\...", "\\\\?\\UNC\\srv\\sh\\foo.\\b", vol, glob,
+    ]
+    for path in ok_standalone {
+        assert std.remove_tree_target_in(.Windows, path)? == path
+        if !on_windows {
+            assert win_remove_code(.Unlink, path) == std.os.ENOSYS
+            assert win_remove_code(.Rmdir, path) == std.os.ENOSYS
+            assert win_remove_code(.UnlinkAtCwd, path) == std.os.ENOSYS
+            assert win_remove_code(.RmdirAtCwd, path) == std.os.ENOSYS
+            assert win_remove_code(.UnlinkAtFd, path) == std.os.ENOSYS
+            assert win_remove_code(.RmdirAtFd, path) == std.os.ENOSYS
+        }
+    }
+    let ok_relative: Vec<str> = ["a/./b", "a/../b"]
+    for path in ok_relative {
+        assert std.remove_tree_target_in(.Windows, path)? == path
+        if !on_windows {
+            assert win_remove_code(.Unlink, path) == std.os.ENOSYS
+            assert win_remove_code(.Rmdir, path) == std.os.ENOSYS
+            assert win_remove_code(.UnlinkAtCwd, path) == std.os.ENOSYS
+            assert win_remove_code(.RmdirAtCwd, path) == std.os.ENOSYS
+            assert win_remove_code(.UnlinkAtFd, path) == std.os.EBADF
+            assert win_remove_code(.RmdirAtFd, path) == std.os.EBADF
+        }
+    }
+    for path in ["C:.\\b", "C:..\\b"] {
+        assert std.remove_tree_target_in(.Windows, path)? == path
+        if !on_windows {
+            assert win_remove_code(.Unlink, path) == std.os.ENOSYS
+            assert win_remove_code(.Rmdir, path) == std.os.ENOSYS
+            assert win_remove_code(.UnlinkAtCwd, path) == std.os.ENOSYS
+            assert win_remove_code(.RmdirAtCwd, path) == std.os.ENOSYS
+        }
+    }
+    assert std.remove_tree_target_in(.Windows, "\\\\?\\C:\\v\\...\\")? == "\\\\?\\C:\\v\\..."
+}
+
+test "system poll rejects duplicate registrations without replacing the original token" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Poll.Live, std.sys.ProcSys, std.os.Libc } {
+        let ends = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe(mut ends)?
+        defer std.sys.close_raw(ends.read)
+        defer std.sys.close_raw(ends.write)
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p); }
+        let read = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register(mut p, ends.read, std.sys.Token { raw: 7 }, read)?
+        let duplicate = try {
+            std.sys.Poll.register(mut p, ends.read, std.sys.Token { raw: 8 }, read)?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is .Exists }
+        assert duplicate
+        std.os.write_raw_all(ends.write, "x")?
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut p, mut events, .Some(0))? == 1
+        assert events[0].token.raw == 7
+        std.sys.Poll.modify(mut p, ends.read, std.sys.Token { raw: 9 }, read)?
+        std.sys.Poll.deregister(mut p, ends.read)?
+        std.sys.Poll.deregister(mut p, ends.read)?
+        std.sys.Poll.register(mut p, ends.read, std.sys.Token { raw: 10 }, read)?
+        assert std.sys.Poll.wait(mut p, mut events, .Some(0))? == 1
+        assert events[0].token.raw == 10
+        // Closing a registered descriptor without deregistering must evict stale Darwin tracking
+        // when the kernel reuses that lowest free descriptor number.
+        let closed_fd = ends.read
+        std.sys.close_raw(closed_fd)
+        ends.read = -1
+        let reused = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe(mut reused)?
+        defer std.sys.close_raw(reused.read)
+        defer std.sys.close_raw(reused.write)
+        assert reused.read == closed_fd
+        std.sys.Poll.register(mut p, reused.read, std.sys.Token { raw: 11 }, read)?
+        std.os.write_raw_all(reused.write, "y")?
+        assert std.sys.Poll.wait(mut p, mut events, .Some(0))? == 1
+        assert events[0].token.raw == 11
+    }
+}
+
+test "epoll rejects one slot before changes and deleting write-only interest removes the watch" {
+    if !std.os.linux() { return }
+    provide { std.os.EpollSys, std.os.Libc, std.mem.Arena } {
+        let ep = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)?
+        defer std.sys.close_raw(ep)
+        let fd = std.os.EpollSys.eventfd(1, std.os.EFD_NONBLOCK_CLOEXEC)?
+        defer std.sys.close_raw(fd)
+        let add = std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_WRITE, std.os.EV_ADD, 7)
+        let changes = std.slice.new<std.os.Kevent64>(1, add)
+        let one = std.slice.new<std.os.Kevent64>(1, std.os.Kevent64.zero())
+        let code = try {
+            let _ = std.os.epoll_wait_kevents(ep, changes, mut one, .Some(std.os.Timespec { sec: 0, nsec: 0 }))?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert code == std.os.EINVAL
+        let arch = std.os.host_cpu()
+        let empty_entry = std.os.ep_entry_for(arch, 0, 0)
+        assert std.os.ep_ctl(ep, std.os.EPOLL_CTL_DEL, fd, empty_entry) == std.os.ENOENT
+        let none = std.slice.new<std.os.Kevent64>(0, std.os.Kevent64.zero())
+        assert std.os.epoll_wait_kevents(ep, changes, mut none, .None)? == 0
+        assert std.os.ep_apply(ep, std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_WRITE, std.os.EV_DELETE, 0)) == 0
+        assert std.os.ep_ctl(ep, std.os.EPOLL_CTL_DEL, fd, empty_entry) == std.os.ENOENT
+    }
+}
+
+test "epoll duplicate read does not arm write and deleting write retains level reads and their tag" {
+    if !std.os.linux() { return }
+    provide { std.os.EpollSys, std.os.Libc, std.mem.Arena } {
+        let ep = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)?
+        defer std.sys.close_raw(ep)
+        let fd = std.os.EpollSys.eventfd(1, std.os.EFD_NONBLOCK_CLOEXEC)?
+        defer std.sys.close_raw(fd)
+        let read = std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_READ, std.os.EV_ADD, 11)
+        let write = std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_WRITE, std.os.EV_ADD, 11)
+        let no_write = std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_WRITE, std.os.EV_DISABLE, 0)
+        let changes = std.slice.new<std.os.Kevent64>(0, std.os.Kevent64.zero())
+        let events = std.slice.new<std.os.Kevent64>(2, std.os.Kevent64.zero())
+        let poll: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0, nsec: 0 })
+        assert std.os.ep_apply(ep, read) == 0
+        assert std.os.ep_apply(ep, read) == 0
+        assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 1
+        assert events[0].filter == std.os.EVFILT_READ
+        assert std.os.ep_apply(ep, write) == 0
+        assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 2
+        assert std.os.ep_apply(ep, no_write) == 0
+        // Don't drain eventfd: level-triggered readiness must be reported again.
+        for _ in 0..2 {
+            assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 1
+            assert events[0].filter == std.os.EVFILT_READ
+            assert events[0].udata == 11
+        }
+    }
+}
+
+test "epoll adding a second direction preserves one-shot and edge-triggered modes" {
+    if !std.os.linux() { return }
+    provide { std.os.EpollSys, std.os.Libc, std.mem.Arena } {
+        let ep = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)?
+        defer std.sys.close_raw(ep)
+        let fd = std.os.EpollSys.eventfd(1, std.os.EFD_NONBLOCK_CLOEXEC)?
+        defer std.sys.close_raw(fd)
+        let changes = std.slice.new<std.os.Kevent64>(0, std.os.Kevent64.zero())
+        let events = std.slice.new<std.os.Kevent64>(2, std.os.Kevent64.zero())
+        let poll: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0, nsec: 0 })
+        for mode in [std.os.EV_ONESHOT, std.os.EV_CLEAR] {
+            let flags = std.os.EV_ADD | mode
+            assert std.os.ep_apply(ep, std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_READ, flags, 5)) == 0
+            assert std.os.ep_apply(ep, std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_WRITE, std.os.EV_ADD, 5)) == 0
+            assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 2
+            assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 0
+            assert std.os.ep_apply(ep, std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_READ, std.os.EV_DELETE, 5)) == 0
+        }
+        // Re-arming a spent EV_ONESHOT entry with plain EV_ADD must not inherit sticky oneshot/ET.
+        assert std.os.ep_apply(ep, std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_READ, std.os.EV_ADD | std.os.EV_ONESHOT, 6)) == 0
+        assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 1
+        assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 0
+        assert std.os.ep_apply(ep, std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_READ, std.os.EV_ADD, 7)) == 0
+        for _ in 0..2 {
+            assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 1
+            assert events[0].filter == std.os.EVFILT_READ
+            assert events[0].udata == 7
+        }
+        assert std.os.ep_apply(ep, std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_READ, std.os.EV_DELETE, 0)) == 0
+        // Deleting write after a write-only EV_ONESHOT has fired must remove the spent epitem.
+        assert std.os.ep_apply(ep, std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_WRITE, std.os.EV_ADD | std.os.EV_ONESHOT, 8)) == 0
+        assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 1
+        assert std.os.ep_apply(ep, std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_WRITE, std.os.EV_DELETE, 0)) == 0
+        assert std.os.ep_ctl(ep, std.os.EPOLL_CTL_DEL, fd, std.os.ep_entry_for(std.os.host_cpu(), 0, 0)) == std.os.ENOENT
+    }
+}
+
+priv fn fill_until_would_block(fd: i32)
+    needs { std.os.Libc, std.mem.Arena }
+    fails { std.os.Errno }
+{
+    let chunk = std.slice.new<u8>(4096, 0)
+    loop {
+        let done = try {
+            let _ = std.os.Libc.write(fd, chunk)?
+            false
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN {
+                    true
+                } else if code == std.os.EINTR {
+                    false
+                } else {
+                    fail std.os.Errno { code }
+                }
+            },
+        }
+        if done { break }
+    }
+}
+
+priv fn assert_kevent_eof(ev: std.os.Kevent64, fd: i32, filter: i16, udata: u64) {
+    assert ev.ident == fd.to_u64()
+    assert ev.filter == filter
+    assert ev.flags == std.os.EV_EOF
+    assert ev.udata == udata
+}
+
+test "epoll delivers pipe EPOLLERR and EPOLLHUP with EV_EOF to armed filters" {
+    if !std.os.linux() { return }
+    provide { std.os.EpollSys, std.sys.ProcSys, std.os.Libc, std.mem.Arena } {
+        let ep = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)?
+        defer std.sys.close_raw(ep)
+        let changes = std.slice.new<std.os.Kevent64>(0, std.os.Kevent64.zero())
+        let events = std.slice.new<std.os.Kevent64>(2, std.os.Kevent64.zero())
+        let poll: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0, nsec: 0 })
+
+        // Full pipe, write-only, reader closed: EPOLLERR wakes EVFILT_WRITE only.
+        for mode in [0u16, std.os.EV_ONESHOT] {
+            let ends = std.sys.PipePair { read: -1, write: -1 }
+            let _ = std.sys.ProcSys.pipe(mut ends)?
+            defer std.sys.close_raw(ends.read)
+            defer std.sys.close_raw(ends.write)
+            std.os.fcntl_nonblocking(ends.write, true)?
+            fill_until_would_block(ends.write)?
+            let add = std.os.Kevent64.change(
+                ends.write.to_u64(),
+                std.os.EVFILT_WRITE,
+                std.os.EV_ADD | mode,
+                21,
+            )
+            assert std.os.ep_apply(ep, add) == 0
+            assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 0
+            std.sys.close_raw(ends.read)
+            ends.read = -1
+            assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 1
+            assert_kevent_eof(events[0], ends.write, std.os.EVFILT_WRITE, 21)
+            if mode == std.os.EV_ONESHOT {
+                assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 0
+            }
+        }
+
+        // Empty pipe, read-only, writer closed: EPOLLHUP wakes EVFILT_READ only.
+        let rd = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe(mut rd)?
+        defer std.sys.close_raw(rd.read)
+        defer std.sys.close_raw(rd.write)
+        let add_rd = std.os.Kevent64.change(rd.read.to_u64(), std.os.EVFILT_READ, std.os.EV_ADD, 22)
+        assert std.os.ep_apply(ep, add_rd) == 0
+        std.sys.close_raw(rd.write)
+        rd.write = -1
+        assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 1
+        assert_kevent_eof(events[0], rd.read, std.os.EVFILT_READ, 22)
+        std.sys.close_raw(rd.read)
+        rd.read = -1
+
+        // Direct ep_tag + ep_ctl leaves interest bits 62..=63 zero and wakes both filters.
+        let raw = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe(mut raw)?
+        defer std.sys.close_raw(raw.read)
+        defer std.sys.close_raw(raw.write)
+        std.os.fcntl_nonblocking(raw.write, true)?
+        fill_until_would_block(raw.write)?
+        let .Some(tag) = std.os.ep_tag(raw.write, 23) else { assert false; return }
+        assert (tag >> 62) == 0
+        let entry = std.os.ep_entry_for(std.os.host_cpu(), std.os.EPOLLOUT, tag)
+        assert std.os.ep_ctl(ep, std.os.EPOLL_CTL_ADD, raw.write, entry) == 0
+        std.sys.close_raw(raw.read)
+        raw.read = -1
+        assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 2
+        assert_kevent_eof(events[0], raw.write, std.os.EVFILT_READ, 23)
+        assert_kevent_eof(events[1], raw.write, std.os.EVFILT_WRITE, 23)
+    }
+}
+
+test "epoll routes AF_UNIX hangup and half-close events to armed filters only" {
+    if !std.os.linux() { return }
+    provide { std.os.EpollSys, std.os.Libc, std.mem.Arena } {
+        let ep = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)?
+        defer std.sys.close_raw(ep)
+        let changes = std.slice.new<std.os.Kevent64>(0, std.os.Kevent64.zero())
+        let events = std.slice.new<std.os.Kevent64>(2, std.os.Kevent64.zero())
+        let poll: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0, nsec: 0 })
+        let shut_rdwr: i32 = 2
+        let arch = std.os.host_cpu()
+        let empty = std.os.ep_entry_for(arch, 0, 0)
+
+        let rd = std.os.EVFILT_READ
+        let wr = std.os.EVFILT_WRITE
+        let add = std.os.EV_ADD
+
+        // Full pair, write-only, peer SHUT_RDWR: EPOLLHUP wakes EVFILT_WRITE only.
+        {
+            let (sock, peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move sock)
+            defer std.os.close_quiet(move peer)
+            fill_until_would_block(sock.raw)?
+            let id = sock.raw.to_u64()
+            assert std.os.ep_apply(ep, std.os.Kevent64.change(id, wr, add, 31)) == 0
+            assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 0
+            let _ = std.os.Libc.shutdown(peer.raw, shut_rdwr)?
+            assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 1
+            assert_kevent_eof(events[0], sock.raw, wr, 31)
+            let _ = std.os.ep_ctl(ep, std.os.EPOLL_CTL_DEL, sock.raw, empty)
+        }
+
+        // Full pair, read+write, peer SHUT_RDWR with 2-slot buffer: both filters returned.
+        {
+            let (sock, peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move sock)
+            defer std.os.close_quiet(move peer)
+            fill_until_would_block(sock.raw)?
+            let id = sock.raw.to_u64()
+            assert std.os.ep_apply(ep, std.os.Kevent64.change(id, rd, add, 32)) == 0
+            assert std.os.ep_apply(ep, std.os.Kevent64.change(id, wr, add, 32)) == 0
+            assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 0
+            let _ = std.os.Libc.shutdown(peer.raw, shut_rdwr)?
+            assert events.len() == 2
+            assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 2
+            assert_kevent_eof(events[0], sock.raw, rd, 32)
+            assert_kevent_eof(events[1], sock.raw, wr, 32)
+            let _ = std.os.ep_ctl(ep, std.os.EPOLL_CTL_DEL, sock.raw, empty)
+        }
+
+        // Full pair, read+write, peer SHUT_WR: EPOLLRDHUP wakes EVFILT_READ only.
+        {
+            let (sock, peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move sock)
+            defer std.os.close_quiet(move peer)
+            fill_until_would_block(sock.raw)?
+            let id = sock.raw.to_u64()
+            assert std.os.ep_apply(ep, std.os.Kevent64.change(id, rd, add, 33)) == 0
+            assert std.os.ep_apply(ep, std.os.Kevent64.change(id, wr, add, 33)) == 0
+            std.os.shutdown_write(peer)?
+            assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 1
+            assert_kevent_eof(events[0], sock.raw, rd, 33)
+            let _ = std.os.ep_ctl(ep, std.os.EPOLL_CTL_DEL, sock.raw, empty)
+        }
+
+        // Deleting EVFILT_WRITE from read+write clears write interest before peer SHUT_RDWR.
+        {
+            let (sock, peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move sock)
+            defer std.os.close_quiet(move peer)
+            fill_until_would_block(sock.raw)?
+            let id = sock.raw.to_u64()
+            assert std.os.ep_apply(ep, std.os.Kevent64.change(id, rd, add, 34)) == 0
+            assert std.os.ep_apply(ep, std.os.Kevent64.change(id, wr, add, 34)) == 0
+            let del_wr = std.os.Kevent64.change(id, wr, std.os.EV_DELETE, 0)
+            assert std.os.ep_apply(ep, del_wr) == 0
+            let _ = std.os.Libc.shutdown(peer.raw, shut_rdwr)?
+            assert std.os.epoll_wait_kevents(ep, changes, mut events, poll)? == 1
+            assert_kevent_eof(events[0], sock.raw, rd, 34)
+        }
+    }
+}
+
+test "interrupted sleep requests the remaining interval and rounds the final microsecond up" {
+    let ns: u64 = 400_000_001
+    assert std.sys.sleep_step_us(ns, 0) == 400_001
+    // A signal arrived 100 ms into the first call.
+    assert std.sys.sleep_step_us(ns, 100_000_000) == 300_001
+    assert std.sys.sleep_step_us(ns, 400_000_000) == 1
+    assert std.sys.sleep_step_us(ns, ns) == 0
+    assert std.sys.sleep_step_us(ns, ns + 1) == 0
+    assert std.sys.sleep_step_us(std.u64.MAX, 0) == 500_000
+}
+
+test "system and Winsock timeouts map to the same typed IO failure" {
+    assert std.sys.io_of(std.os.ETIMEDOUT, "socket").kind is .TimedOut
+    assert std.sys.io_of(std.sys.wsa_err_to_errno(10060), "socket").kind is .TimedOut
+}
+
+test "closing a pipe child reports the first fcntl error and still closes and reaps" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.SystemProcess, std.sys.ProcSys, std.os.Libc } {
+        let c = std.sys.spawn_stdin(std.sys.command("/bin/cat"))?
+        let pid = c.pid().to_i32()
+        let out_fd = match c.child.out.read {
+            std.sys.PipeEnd.Open { raw } => raw,
+            std.sys.PipeEnd.Closed => -1,
+        }
+        // Use an impossible descriptor rather than one another thread could have recycled.
+        if c.child.err.read is std.sys.PipeEnd.Open { raw } { std.sys.close_raw(raw) }
+        c.child.err.read = std.sys.PipeEnd.Open { raw: std.i32.MAX }
+        let failed = try {
+            let _ = std.sys.PipeChild.close(move c)?
+            false
+        } catch {
+            std.sys.IoError { kind, path } => path == "/bin/cat" && kind is .Other(code) && code == std.os.EBADF,
+        }
+        assert failed
+        let closed = try {
+            let _ = std.os.Libc.fcntl(out_fd, std.os.F_GETFL, 0)?
+            false
+        } catch { std.os.Errno { code } => code == std.os.EBADF }
+        assert closed
+        let status = std.sys.SpawnStatus { value: 0 }
+        let reaped = try {
+            let _ = std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)?
+            false
+        } catch { std.os.Errno { code } => code == std.os.ECHILD }
+        assert reaped
+    }
+}
+
+priv fn env_snd_str_bytes(s: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    b.push_str(s)
+    b
+}
+
+/// An [[std.sys.Env]] serving one synthetic entry and no arguments or host name.
+priv layer SingleVarEnv: std.sys.Env {
+    fn var(_name: str) -> Option<str> { Option.None }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { Option.None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let entries: Vec<std.sys.EnvEntryBytes> = [
+            std.sys.EnvEntryBytes { key: env_snd_str_bytes("ONLY"), value: env_snd_str_bytes("synthetic") },
+        ];
+        entries
+    }
+    fn arg(_i: u64) -> Option<str> { Option.None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+test "std.os.environ_bytes delegates to active Env layers without host entries" {
+    provide { std.sys.Env.Empty } {
+        assert std.os.environ_bytes().is_empty();
+    }
+    let fixed: std.sys.EnvMap = std.sys.EnvMap.from_in(.Exact, [
+        ("OK", "val"),
+        ("EMPTY", ""),
+        ("EQ", "a=b=c"),
+    ])?.set_bytes([82u8, 65u8, 87u8], [0xffu8, 0x80u8])?
+    provide { std.sys.Env.Fixed(move fixed) } {
+        let lines: Vec<std.bytes.Bytes> = std.os.environ_bytes()
+        assert lines.len() == 4u64;
+        assert std.bytes.eq(lines[0].view_of(), [79u8, 75u8, 61u8, 118u8, 97u8, 108u8]);
+        assert std.bytes.eq(lines[1].view_of(), [69u8, 77u8, 80u8, 84u8, 89u8, 61u8]);
+        assert std.bytes.eq(lines[2].view_of(), [69u8, 81u8, 61u8, 97u8, 61u8, 98u8, 61u8, 99u8]);
+        assert std.bytes.eq(lines[3].view_of(), [82u8, 65u8, 87u8, 61u8, 0xffu8, 0x80u8]);
+    }
+    let base: std.sys.EnvMap = std.sys.EnvMap.from_in(.Exact, [
+        ("A", "1"),
+        ("B", "2"),
+    ])?
+    let patch: std.sys.EnvPatch = std.sys.EnvPatch.new()
+        .set("A", "9")?
+        .unset("B")
+        .set("C", "3")?
+    provide { std.sys.Env.Fixed(move base) } {
+        provide { std.sys.Env.Overlay(move patch) } {
+            let lines: Vec<std.bytes.Bytes> = std.os.environ_bytes()
+            assert lines.len() == 2u64;
+            assert std.bytes.eq(lines[0].view_of(), [65u8, 61u8, 57u8]);
+            assert std.bytes.eq(lines[1].view_of(), [67u8, 61u8, 51u8]);
+        }
+    }
+    provide { SingleVarEnv } {
+        let lines: Vec<std.bytes.Bytes> = std.os.environ_bytes()
+        assert lines.len() == 1u64;
+        assert std.bytes.eq(lines[0].view_of(), [79u8, 78u8, 76u8, 89u8, 61u8, 115u8, 121u8, 110u8, 116u8, 104u8, 101u8, 116u8, 105u8, 99u8]);
+    }
+    provide { std.sys.SystemEnv } {
+        provide { SingleVarEnv } {
+            let lines: Vec<std.bytes.Bytes> = std.os.environ_bytes()
+            assert lines.len() == 1u64;
+            assert std.bytes.eq(lines[0].view_of(), [79u8, 78u8, 76u8, 89u8, 61u8, 115u8, 121u8, 110u8, 116u8, 104u8, 101u8, 116u8, 105u8, 99u8]);
+        }
+    }
+}
+
+test "std.os.environ_bytes returns empty under Env.Empty nested inside SystemEnv" {
+    provide { std.sys.SystemEnv } {
+        provide { std.sys.Env.Empty } {
+            assert std.os.environ_bytes().is_empty();
+        }
+        let host_count: u64 = std.os.environ_bytes().len()
+        let raw_count: u64 = std.sys.Env.vars_bytes().len()
+        assert host_count == raw_count;
+    }
+}
+
+/// An [[std.sys.Env]] whose `arg0_bytes` answers raw non-UTF-8 bytes and everything else is empty.
+priv layer RawArg0Env: std.sys.Env {
+    fn var(_name: str) -> Option<str> { Option.None }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { Option.None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_i: u64) -> Option<str> { Option.None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3u64)
+        b.push_byte(0x66u8)
+        b.push_byte(0x80u8)
+        b.push_byte(0xfeu8)
+        Option.Some(move b)
+    }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+test "std.os.argv0_bytes returns None for Env.Empty, Env.Fixed, and layers omitting arg0_bytes" {
+    let empty_none: bool = provide { std.sys.Env.Empty } {
+        std.os.argv0_bytes() is Option.None
+    }
+    assert empty_none
+
+    let fixed_map: std.sys.EnvMap = std.sys.EnvMap.empty()
+    let fixed_none: bool = provide { std.sys.Env.Fixed(move fixed_map) } {
+        std.os.argv0_bytes() is Option.None
+    }
+    assert fixed_none
+
+    let custom_none: bool = provide { SingleVarEnv } {
+        std.os.argv0_bytes() is Option.None
+    }
+    assert custom_none
+}
+
+test "std.os.argv0_bytes reads SystemEnv and Env.Snapshot identically and shadows under Env.Empty" {
+    let host_opt: Option<std.bytes.Bytes> = provide { std.sys.SystemEnv } { std.os.argv0_bytes() }
+    let snapshot_opt: Option<std.bytes.Bytes> = provide { std.sys.Env.Snapshot } { std.os.argv0_bytes() }
+    let same_bytes: bool = match host_opt {
+        .Some(host) => match snapshot_opt {
+            .Some(snapshot) => host.len() > 0u64
+                && host.len() == snapshot.len()
+                && std.bytes.eq(host.view_of(), snapshot.view_of()),
+            .None => false,
+        },
+        .None => false,
+    }
+    assert same_bytes
+
+    let host_nested: bool = provide { std.sys.SystemEnv } {
+        let inner_none: bool = provide { std.sys.Env.Empty } {
+            std.os.argv0_bytes() is Option.None
+        }
+        let outer_some: bool = match std.os.argv0_bytes() {
+            .Some(value) => value.len() > 0u64,
+            .None => false,
+        }
+        inner_none && outer_some
+    }
+    assert host_nested
+
+    let snapshot_nested: bool = provide { std.sys.Env.Snapshot } {
+        let inner_none: bool = provide { std.sys.Env.Empty } {
+            std.os.argv0_bytes() is Option.None
+        }
+        let outer_some: bool = match std.os.argv0_bytes() {
+            .Some(value) => value.len() > 0u64,
+            .None => false,
+        }
+        inner_none && outer_some
+    }
+    assert snapshot_nested
+}
+
+test "std.os.argv0_bytes forwards through Env.Overlay to the enclosing Env" {
+    let host_opt: Option<std.bytes.Bytes> = provide { std.sys.SystemEnv } { std.os.argv0_bytes() }
+    let over_host_ok: bool = provide { std.sys.SystemEnv } {
+        let patch: std.sys.EnvPatch = std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(move patch) } {
+            match host_opt {
+                .Some(want) => match std.os.argv0_bytes() {
+                    .Some(got) => want.len() > 0u64
+                        && want.len() == got.len()
+                        && std.bytes.eq(want.view_of(), got.view_of()),
+                    .None => false,
+                },
+                .None => false,
+            }
+        }
+    }
+    assert over_host_ok
+
+    let over_raw_ok: bool = provide { RawArg0Env } {
+        let patch: std.sys.EnvPatch = std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(move patch) } {
+            match std.os.argv0_bytes() {
+                .Some(value) => value.len() == 3u64
+                    && std.bytes.eq(value.view_of(), [0x66u8, 0x80u8, 0xfeu8]),
+                .None => false,
+            }
+        }
+    }
+    assert over_raw_ok
+
+    let over_empty_none: bool = provide { std.sys.Env.Empty } {
+        let patch: std.sys.EnvPatch = std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(move patch) } {
+            std.os.argv0_bytes() is Option.None
+        }
+    }
+    assert over_empty_none
+}
+
+test "std.os.argv0_bytes returns a custom Env arg0_bytes override verbatim" {
+    let raw_ok: bool = provide { RawArg0Env } {
+        match std.os.argv0_bytes() {
+            .Some(value) => value.len() == 3u64
+                && std.bytes.eq(value.view_of(), [0x66u8, 0x80u8, 0xfeu8]),
+            .None => false,
+        }
+    }
+    assert raw_ok
+
+    let repeat_ok: bool = provide { RawArg0Env } {
+        match std.os.argv0_bytes() {
+            .Some(first) => match std.os.argv0_bytes() {
+                .Some(second) => first.len() == 3u64
+                    && second.len() == 3u64
+                    && std.bytes.eq(first.view_of(), [0x66u8, 0x80u8, 0xfeu8])
+                    && std.bytes.eq(second.view_of(), [0x66u8, 0x80u8, 0xfeu8]),
+                .None => false,
+            },
+            .None => false,
+        }
+    }
+    assert repeat_ok
+}

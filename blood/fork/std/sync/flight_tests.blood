@@ -1,0 +1,667 @@
+/// Tests for [[SingleFlight]].
+namespace std.sync
+
+@derive(Copy, std.Eq, std.Show)
+priv struct FlightErr { code: u64 }
+
+/// Leaves the block of a call that asked for it.
+priv struct FlightOut {}
+
+/// What a call came back with, and what the work of a [[FlightTrial]] ends with.
+@derive(Copy, std.Eq, std.Show)
+priv enum FlightGot { Value(u64), Error(u64), Cancelled, Out }
+
+/// Work that says when it starts and waits until it may end.
+priv struct FlightTrial { runs: Atomic<u64>, started: WaitFlag, gate: WaitFlag }
+
+priv fn FlightTrial.new() -> FlightTrial {
+    FlightTrial { runs: Atomic.new<u64>(0), started: WaitFlag.new(), gate: WaitFlag.new() }
+}
+
+priv fn FlightTrial.work(t: FlightTrial, answer: FlightGot) -> Result<u64, FlightErr> fails { std.tasks.Cancelled, FlightOut } {
+    let _ = t.runs.fetch_add(1, .AcqRel)
+    t.started.notify_all()
+    flight_t_wait(t.gate)
+    match answer {
+        .Value(n) => .Ok(n),
+        .Error(code) => .Err(FlightErr { code }),
+        .Cancelled => fail std.tasks.Cancelled {},
+        .Out => fail FlightOut {},
+    }
+}
+
+/// How this thread stood before a test ran it as in an `@export` frame.
+@derive(Copy)
+priv struct FlightFrame { depth: u64, head: u64 }
+
+/// Runs on as in the frame of `depth` nested `@export` calls.
+priv fn FlightFrame.enter(depth: u64) -> FlightFrame {
+    let before = FlightFrame { depth: unwind_depth(), head: unwind_head() }
+    std.rt.tls_set(TLS_EXPORT_DEPTH, depth)
+    before
+}
+
+/// Goes back to how it was. However a call ended, a later trap in this frame is none of its business.
+priv fn FlightFrame.leave(before: FlightFrame) {
+    std.rt.tls_set(TLS_EXPORT_DEPTH, before.depth)
+    assert unwind_head() == before.head
+}
+
+/// Fails before a caller who waits would look again without being woken.
+priv fn flight_t_wait(flag: WaitFlag) {
+    let open = flag.wait_timeout(FLIGHT_WRAP_SLICE_NS / 2)
+    assert open
+}
+
+/// Long enough for a thread that is about to wait to do so.
+priv fn flight_t_nap() { let _ = WaitFlag.new().wait_timeout(30_000_000) }
+
+/// Calls `run_cloned` as from an `@export` frame when `owned`, or else `run_shared` as from anywhere.
+priv fn flight_t_ask<K: std.Eq + std.Hash + std.Portable + std.Shareable>(sf: SingleFlight<K, u64, FlightErr>, owned: bool, move key: K, t: FlightTrial, answer: FlightGot) -> FlightGot {
+    let before = FlightFrame.enter(if owned { 1 } else { 0 })
+    let got: FlightGot = try {
+        if owned {
+            let got = sf.run_cloned(move key) { t.work(answer)? }?
+            match got {
+                .Ok(n) => .Value(n),
+                .Err(FlightErr { code }) => .Error(code),
+            }
+        } else {
+            let got = sf.run_shared(move key) { t.work(answer)? }?
+            match move got {
+                .Ok(value) => {
+                    let n = value.with { v => v }
+                    value.release()
+                    .Value(n)
+                },
+                .Err(error) => {
+                    let code = error.with { e => e.code }
+                    error.release()
+                    .Error(code)
+                },
+            }
+        }
+    } catch {
+        std.tasks.Cancelled {} => .Cancelled,
+        FlightOut {} => .Out,
+    }
+    before.leave()
+    got
+}
+
+/// How many callers hold a flight whose key hashes like `key`: its leader, and everyone who waits.
+priv fn flight_t_callers<K: std.Hash, V, E>(sf: SingleFlight<K, V, E>, key: K) -> u64 {
+    let hash: u64 = key.hash()
+    sf.flying.with_mutex { mut names =>
+        for name in names.keys_view() {
+            if name.hash == hash { return std.rt.atomic_load_at<u64>(name.at, .Acquire) }
+        }
+        0
+    }
+}
+
+priv fn flight_t_until<K: std.Hash, V, E>(sf: SingleFlight<K, V, E>, key: K, callers: u64) {
+    let clock = WaitFlag.new()
+    for _ in 0u64..10_000 {
+        if flight_t_callers(sf, key) == callers { return }
+        let _ = clock.wait_timeout(1_000_000)
+    }
+    assert false
+}
+
+test "SingleFlight: whoever asks while the work runs gets its outcome, and the next call runs again" {
+    let sf = SingleFlight.new<str, u64, FlightErr>()
+    let answers: Vec<FlightGot> = [.Value(42), .Error(404)]
+    for owned in [false, true] {
+        for answer in answers {
+            let t = FlightTrial.new()
+            let same = true
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                scope {
+                    let tasks = Vec.new_linear<std.tasks.Task<FlightGot, std.tasks.NoError>>()
+                    for _ in 0u64..12 { tasks.push_linear(fork { flight_t_ask(sf, owned, "hot", t, answer) }) }
+                    flight_t_until(sf, "hot", 12)
+                    t.gate.notify_all()
+                    Vec.drain_with(move tasks) { move task => if task.join_ok() != answer { same = false } }
+                }
+            }
+            assert same && t.runs.load(.Acquire) == 1
+            assert sf.in_flight() == 0
+            assert flight_t_ask(sf, owned, "hot", t, .Value(43)) == .Value(43)
+            assert t.runs.load(.Acquire) == 2
+        }
+    }
+    sf.release()
+}
+
+test "SingleFlight: work that fails out of its block leaves the key to those who wait" {
+    let sf = SingleFlight.new<str, u64, FlightErr>()
+    for owned in [false, true] {
+        let out: FlightGot = if owned { .Out } else { .Cancelled }
+        let first = FlightTrial.new()
+        let next = FlightTrial.new()
+        next.gate.notify_all()
+        let (a, b, c) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let a = fork { flight_t_ask(sf, owned, "k", first, out) }
+                flight_t_wait(first.started)
+                let b = fork { flight_t_ask(sf, owned, "k", next, .Value(2)) }
+                let c = fork { flight_t_ask(sf, !owned, "k", next, .Value(2)) }
+                flight_t_until(sf, "k", 3)
+                first.gate.notify_all()
+                (a.join_ok(), b.join_ok(), c.join_ok())
+            }
+        }
+        assert a == out && b == .Value(2) && c == .Value(2)
+        assert first.runs.load(.Acquire) == 1 && next.runs.load(.Acquire) >= 1
+        assert sf.in_flight() == 0
+    }
+    sf.release()
+}
+
+/// A caller for "k" whose scope is cancelled once `callers` hold the flight.
+priv fn flight_t_leave(sf: SingleFlight<str, u64, FlightErr>, owned: bool, t: FlightTrial, callers: u64) -> FlightGot needs { std.tasks.Tasks } {
+    scope {
+        let own = std.tasks.scope_token()
+        let leaves = fork { flight_t_ask(sf, owned, "k", t, .Value(7)) }
+        flight_t_until(sf, "k", callers)
+        own.cancel()
+        leaves.join_ok()
+    }
+}
+
+test "SingleFlight: a cancelled caller leaves, and the others still get the outcome" {
+    let sf = SingleFlight.new<str, u64, FlightErr>()
+    for owned in [false, true] {
+        let alone = FlightTrial.new()
+        let t = FlightTrial.new()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let leader = fork { flight_t_ask(sf, true, "k", alone, .Value(4)) }
+                flight_t_wait(alone.started)
+                let left = flight_t_leave(sf, owned, alone, 2)
+                alone.gate.notify_all()
+                let got = (leader.join_ok(), left)
+                assert got == (FlightGot.Value(4), FlightGot.Cancelled)
+            }
+            scope {
+                let leader = fork { flight_t_ask(sf, true, "k", t, .Value(5)) }
+                flight_t_wait(t.started)
+                let stays = fork { flight_t_ask(sf, false, "k", t, .Value(6)) }
+                flight_t_until(sf, "k", 2)
+                let left = flight_t_leave(sf, owned, t, 3)
+                t.gate.notify_all()
+                let got = (leader.join_ok(), stays.join_ok(), left)
+                assert got == (FlightGot.Value(5), FlightGot.Value(5), FlightGot.Cancelled)
+            }
+        }
+        assert alone.runs.load(.Acquire) == 1 && t.runs.load(.Acquire) == 1 && sf.in_flight() == 0
+    }
+    sf.release()
+}
+
+/// Leads a flight whose work cancels the leader's own scope before it waits for `t`.
+priv fn flight_t_lead_cancelled(sf: SingleFlight<str, u64, FlightErr>, t: FlightTrial) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let own = std.tasks.scope_token()
+        try {
+            let got = sf.run_cloned("k") {
+                own.cancel()
+                t.work(if std.tasks.scope_cancelled() { .Value(5) } else { .Cancelled })?
+            }?
+            got.unwrap_or(0)
+        } catch {
+            std.tasks.Cancelled {} => 1,
+            FlightOut {} => 2,
+        }
+    }
+}
+
+/// A key that tells whether it equals another only once its caller is cancelled. All such keys hash alike.
+priv struct FlightSlow { id: u64 }
+
+impl std.Eq for FlightSlow {
+    fn eq(a: Self, b: Self) -> bool {
+        let clock = WaitFlag.new()
+        for _ in 0u64..10_000 {
+            if std.tasks.scope_cancelled() { return a.id == b.id }
+            let _ = clock.wait_timeout(1_000_000)
+        }
+        assert false
+        false
+    }
+}
+
+impl std.Hash for FlightSlow {
+    fn hash(_k: Self) -> u64 { 7 }
+}
+
+/// Waits until a caller holds the table.
+priv fn flight_t_until_held(sf: SingleFlight<FlightSlow, u64, FlightErr>) {
+    let clock = WaitFlag.new()
+    for _ in 0u64..10_000 {
+        let free = sf.flying.try_with_mutex { mut names => names.len() }
+        if free is .None { return }
+        let _ = clock.wait_timeout(1_000_000)
+    }
+    assert false
+}
+
+test "SingleFlight: a cancel that comes while the caller looks for its key still stops its work" {
+    let sf = SingleFlight.new<FlightSlow, u64, FlightErr>()
+    let never = FlightTrial.new()
+    let t = FlightTrial.new()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let leader = fork { flight_t_ask(sf, true, FlightSlow { id: 1 }, t, .Value(3)) }
+            flight_t_wait(t.started)
+            let late = scope {
+                let own = std.tasks.scope_token()
+                let late = fork { flight_t_ask(sf, true, FlightSlow { id: 2 }, never, .Value(1)) }
+                flight_t_until_held(sf)
+                own.cancel()
+                late.join_ok()
+            }
+            t.gate.notify_all()
+            let got = (leader.join_ok(), late)
+            assert got == (FlightGot.Value(3), FlightGot.Cancelled)
+        }
+    }
+    assert never.runs.load(.Acquire) == 0 && sf.in_flight() == 0
+    sf.release()
+}
+
+priv fn flight_t_too_late(sf: SingleFlight<str, u64, FlightErr>, never: FlightTrial) -> FlightGot needs { std.tasks.Tasks } {
+    scope {
+        std.tasks.scope_token().cancel()
+        flight_t_ask(sf, true, "k", never, .Value(1))
+    }
+}
+
+/// Whether the table turns a cancelled caller away, also from the run that it lists.
+priv fn flight_t_turned_away(sf: SingleFlight<str, u64, FlightErr>) -> bool needs { std.tasks.Tasks } {
+    scope {
+        std.tasks.scope_token().cancel()
+        let got: Option<u64> = try {
+            let at = sf.flying.with_mutex { mut names =>
+                let listed = names.keys_view()[0]
+                flight_claim<str, u64, FlightErr>(mut names, listed)?
+            }
+            .Some(at)
+        } catch { std.tasks.Cancelled {} => .None }
+        if got is .Some(at) && at != 0 { let _ = shared_dec(at) }
+        got is .None
+    }
+}
+
+test "SingleFlight: a cancelled scope starts no work, but work that already runs ends for everyone" {
+    let sf = SingleFlight.new<str, u64, FlightErr>()
+    let never = FlightTrial.new()
+    let t = FlightTrial.new()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert flight_t_too_late(sf, never) == .Cancelled
+        scope {
+            let leader = fork { flight_t_lead_cancelled(sf, t) }
+            flight_t_wait(t.started)
+            let late = (flight_t_too_late(sf, never), flight_t_turned_away(sf))
+            let waits = fork { flight_t_ask(sf, true, "k", never, .Value(6)) }
+            flight_t_until(sf, "k", 2)
+            t.gate.notify_all()
+            let got = (late, leader.join_ok(), waits.join_ok())
+            assert got == ((FlightGot.Cancelled, true), 5, FlightGot.Value(5))
+        }
+    }
+    assert never.runs.load(.Acquire) == 0 && t.runs.load(.Acquire) == 1
+    sf.release()
+}
+
+test "SingleFlight: forget lets the next call start afresh and leaves the earlier one alone" {
+    let sf = SingleFlight.new<str, u64, FlightErr>()
+    let more = sf.share()
+    let old = FlightTrial.new()
+    let new = FlightTrial.new()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let old_lead = fork { flight_t_ask(sf, true, "k", old, .Value(1)) }
+            flight_t_wait(old.started)
+            let old_wait = fork { flight_t_ask(sf, true, "k", old, .Value(9)) }
+            flight_t_until(sf, "k", 2)
+            let forgot = (more.forget("k"), sf.forget("k"), sf.in_flight())
+            more.release()
+
+            let new_lead = fork { flight_t_ask(sf, true, "k", new, .Value(2)) }
+            flight_t_wait(new.started)
+            let new_wait = fork { flight_t_ask(sf, true, "k", new, .Value(9)) }
+            flight_t_until(sf, "k", 2)
+
+            old.gate.notify_all()
+            let olds = (old_lead.join_ok(), old_wait.join_ok())
+            let still = flight_t_callers(sf, "k")
+            new.gate.notify_all()
+            let news = (new_lead.join_ok(), new_wait.join_ok())
+            assert forgot == (true, false, 0)
+            assert olds == (FlightGot.Value(1), FlightGot.Value(1)) && still == 2
+            assert news == (FlightGot.Value(2), FlightGot.Value(2))
+        }
+    }
+    assert old.runs.load(.Acquire) == 1 && new.runs.load(.Acquire) == 1 && sf.in_flight() == 0
+    sf.release()
+}
+
+/// A key, a value and an error that do not clone. All such keys hash alike.
+priv struct FlightPlain { id: u64, stamp: Atomic<u64> }
+
+priv fn FlightPlain.new(id: u64) -> FlightPlain { FlightPlain { id, stamp: Atomic.new(id) } }
+
+impl std.Eq for FlightPlain {
+    fn eq(a: Self, b: Self) -> bool { a.id == b.id }
+}
+
+impl std.Hash for FlightPlain {
+    fn hash(_k: Self) -> u64 { 7 }
+}
+
+/// Runs work for key `id`, as from an `@export` frame, that counts `at_work` down and waits for `gate`. Even
+/// keys succeed, odd ones fail.
+priv fn flight_t_meet(sf: SingleFlight<FlightPlain, FlightPlain, FlightPlain>, id: u64, at_work: Latch, gate: WaitFlag) -> u64 {
+    let before = FlightFrame.enter(1)
+    let got: u64 = try {
+        let got = sf.run_shared(FlightPlain.new(id)) {
+            at_work.count_down()
+            flight_t_wait(gate)
+            if id % 2 == 1 { return .Err(FlightPlain.new(id * 10)) }
+            .Ok(FlightPlain.new(id * 10))
+        }?
+        match move got {
+            .Ok(value) => {
+                let n = value.with { v => v.id }
+                value.release()
+                n
+            },
+            .Err(error) => {
+                let n = error.with { e => e.id }
+                error.release()
+                n + 1
+            },
+        }
+    } catch { std.tasks.Cancelled {} => 0 }
+    before.leave()
+    got
+}
+
+test "SingleFlight: keys that hash alike run side by side, and nothing has to clone" {
+    let sf = SingleFlight.new<FlightPlain, FlightPlain, FlightPlain>()
+    let at_work = Latch.new(3)
+    let gate = WaitFlag.new()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let a = fork { flight_t_meet(sf, 1, at_work, gate) }
+            let b = fork { flight_t_meet(sf, 2, at_work, gate) }
+            let c = fork { flight_t_meet(sf, 3, at_work, gate) }
+            at_work.wait()
+            assert sf.in_flight() == 3
+            assert sf.forget(FlightPlain.new(2)) && !sf.forget(FlightPlain.new(4)) && sf.in_flight() == 2
+            gate.notify_all()
+            let got = (a.join_ok(), b.join_ok(), c.join_ok())
+            assert got == (11, 20, 31)
+        }
+    }
+    assert sf.in_flight() == 0
+    sf.release()
+}
+
+priv service FlightNames { fn length(name: str) -> u64 }
+
+priv layer FlightNames.Default: FlightNames {
+    fn length(name: str) -> u64 { name.len() }
+}
+
+priv fn flight_t_length(sf: SingleFlight<str, u64, FlightErr>, name: str) -> u64 needs { FlightNames } {
+    let got = try {
+        sf.run_cloned(name.clone()) {
+            if name.len() == 0 { return .Err(FlightErr { code: 1 }) }
+            .Ok(FlightNames.length(name))
+        }?
+    }
+    match got {
+        .Ok(.Ok(n)) => n,
+        _ => 0,
+    }
+}
+
+test "SingleFlight: work may use the services its caller needs, and return early" {
+    let sf = SingleFlight.new<str, u64, FlightErr>()
+    let (a, b, c) = provide { FlightNames.Default, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let a = fork { flight_t_length(sf, "abc") }
+            (flight_t_length(sf, "abcde"), a.join_ok(), flight_t_length(sf, ""))
+        }
+    }
+    assert a == 5 && b == 3 && c == 0 && sf.in_flight() == 0
+    sf.release()
+}
+
+priv fn flight_t_bytes(sf: SingleFlight<str, Vec<u8>, FlightErr>, started: WaitFlag, gate: WaitFlag) -> Vec<u8> {
+    let got = try {
+        sf.run_cloned("k") {
+            started.notify_all()
+            flight_t_wait(gate)
+            let bytes: Vec<u8> = [1, 2, 3]
+            .Ok(move bytes)
+        }?
+    }
+    match move got {
+        .Ok(.Ok(bytes)) => move bytes,
+        _ => [],
+    }
+}
+
+priv fn flight_t_padded(sf: SingleFlight<str, CachePadded<u64>, FlightErr>, started: WaitFlag, gate: WaitFlag) -> u64 {
+    let got = try {
+        sf.run_cloned("k") {
+            started.notify_all()
+            flight_t_wait(gate)
+            .Ok(CachePadded.new<u64>(77))
+        }?
+    }
+    match move got {
+        .Ok(.Ok(padded)) => CachePadded.into_inner(move padded),
+        _ => 0,
+    }
+}
+
+test "SingleFlight: run_cloned gives everyone a value of their own" {
+    let bytes = SingleFlight.new<str, Vec<u8>, FlightErr>()
+    let padded = SingleFlight.new<str, CachePadded<u64>, FlightErr>()
+    let started = WaitFlag.new()
+    let gate = WaitFlag.new()
+    let padded_started = WaitFlag.new()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let a = fork { flight_t_bytes(bytes, started, gate) }
+            let c = fork { flight_t_padded(padded, padded_started, gate) }
+            flight_t_wait(started)
+            flight_t_wait(padded_started)
+            let b = fork { flight_t_bytes(bytes, started, gate) }
+            let d = fork { flight_t_padded(padded, padded_started, gate) }
+            flight_t_until(bytes, "k", 2)
+            flight_t_until(padded, "k", 2)
+            gate.notify_all()
+            let (a, b, c, d) = (a.join_ok(), b.join_ok(), c.join_ok(), d.join_ok())
+            assert a.len() == 3 && a == b
+            assert !std.rt.vec_backing(a).same(std.rt.vec_backing(b))
+            assert c == 77 && d == 77
+        }
+    }
+    bytes.release()
+    padded.release()
+}
+
+/// Whether `run_cloned` gave back the very buffer that its block made.
+priv fn flight_t_keeps_buffer(sf: SingleFlight<str, Vec<u8>, FlightErr>) -> bool {
+    let made = std.rt.empty_backing<u8>()
+    let got = try {
+        sf.run_cloned("k") {
+            let bytes: Vec<u8> = [1, 2, 3]
+            made = std.rt.vec_backing(bytes)
+            .Ok(move bytes)
+        }?
+    }
+    match move got {
+        .Ok(.Ok(bytes)) => made.same(std.rt.vec_backing(bytes)),
+        _ => false,
+    }
+}
+
+test "SingleFlight: nothing is cloned for a caller who is alone" {
+    let sf = SingleFlight.new<str, Vec<u8>, FlightErr>()
+    let kept = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope { fork { flight_t_keeps_buffer(sf) }.join_ok() }
+    }
+    assert kept
+    sf.release()
+}
+
+/// Loses the flight that this thread leads once `callers` hold it, as when a trap unwinds the leader's
+/// `@export` frame. A real trap never comes back to that frame. This one waits for `gate`, then heals the
+/// lock, so that the leader can give its box back.
+priv fn flight_t_lost_work(sf: SingleFlight<str, u64, FlightErr>, callers: u64, lost: WaitFlag, gate: WaitFlag) -> Result<u64, FlightErr> {
+    flight_t_until(sf, "k", callers)
+    if callers > 1 { flight_t_nap() }
+    let node = sem_t_replay_unwind_head(unwind_head())
+    lost.notify_all()
+    flight_t_wait(gate)
+    std.rt.atomic_store_at<u32>(unwind_word(node, MUTEX_NODE_STATE), MUTEX_UNLOCKED, .Release)
+    .Ok(1)
+}
+
+/// Leads a flight that is lost, with `run_cloned` when `owned`, or else with `run_shared`.
+priv fn flight_t_lose(sf: SingleFlight<str, u64, FlightErr>, owned: bool, callers: u64, lost: WaitFlag, gate: WaitFlag) {
+    let before = FlightFrame.enter(1)
+    let _ = try {
+        if owned {
+            let _ = sf.run_cloned("k") { flight_t_lost_work(sf, callers, lost, gate) }?
+        } else {
+            let got = sf.run_shared("k") { flight_t_lost_work(sf, callers, lost, gate) }?
+            flight_drop(.Some(move got))
+        }
+    }
+    before.leave()
+}
+
+test "SingleFlight: after a trap in an export frame the next call for the key starts afresh" {
+    let sf = SingleFlight.new<str, u64, FlightErr>()
+    let next = FlightTrial.new()
+    next.gate.notify_all()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for forget in [false, true] {
+            let lost = WaitFlag.new()
+            let gate = WaitFlag.new()
+            scope {
+                let leader = fork { flight_t_lose(sf, forget, 1, lost, gate) }
+                flight_t_wait(lost)
+                let listed = sf.in_flight()
+                let forgot = forget && sf.forget("k")
+                let got = flight_t_ask(sf, forget, "k", next, .Value(8))
+                gate.notify_all()
+                leader.join_ok()
+                assert listed == 1 && forgot == forget && got == .Value(8)
+            }
+            assert sf.in_flight() == 0
+        }
+    }
+    assert next.runs.load(.Acquire) == 2
+    sf.release()
+}
+
+priv fn flight_t_wait_for_lost(in_export: bool) {
+    let sf = SingleFlight.new<str, u64, FlightErr>()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let leader = fork { flight_t_lose(sf, in_export, 2, WaitFlag.new(), WaitFlag.new()) }
+            flight_t_until(sf, "k", 1)
+            let _ = flight_t_ask(sf, in_export, "k", FlightTrial.new(), .Value(1))
+            // Not reached, or else the parent sees a child that ended well.
+            provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0) }
+            leader.join_ok()
+        }
+    }
+    sf.release()
+}
+
+test "SingleFlight: a trap in an export frame ends those who wait with a trap of their own" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("mutex_trap_unrecoverable") { flight_t_wait_for_lost(false) }
+        std.test.expect_trap_msg("mutex_trap_unrecoverable") { flight_t_wait_for_lost(true) }
+    }
+}
+
+priv fn flight_t_slow(sf: SingleFlight<u64, u64, FlightErr>, key: u64, runs: Atomic<u64>) -> u64 {
+    let got = try {
+        sf.run_cloned(key) {
+            std.tasks.fiber_sleep(10_000_000)
+            .Ok(runs.fetch_add(1, .AcqRel))
+        }?
+    }
+    match got {
+        .Ok(.Ok(n)) => n,
+        _ => 99,
+    }
+}
+
+test "SingleFlight: fibers share one run per key" (seed: u64) {
+    if !std.rt.fibers_active() { return }
+    std.tasks.fiber_seed(seed)
+    let sf = SingleFlight.new<u64, u64, FlightErr>()
+    let runs = Atomic.new<u64>(0)
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        scope {
+            let a = fork { flight_t_slow(sf, 1, runs) }
+            let b = fork { flight_t_slow(sf, 1, runs) }
+            let c = fork { flight_t_slow(sf, 2, runs) }
+            let (a, b, c) = (a.join_ok(), b.join_ok(), c.join_ok())
+            assert a == b && a + c == 1
+        }
+    }
+    assert runs.load(.Acquire) == 2 && sf.in_flight() == 0
+    sf.release()
+}
+
+namespace flight_user
+
+priv service Rates { fn rate(currency: str) -> u64 }
+
+priv layer Rates.Fixed: Rates {
+    fn rate(currency: str) -> u64 { currency.len() * 10 }
+}
+
+priv fn rate_of(flights: std.sync.SingleFlight<str, u64, str>, currency: str) -> u64 needs { Rates } {
+    let got = try { flights.run_shared(currency.clone()) { .Ok(Rates.rate(currency)) }? }
+    match move got {
+        .Ok(.Ok(rate)) => {
+            let n = rate.with { r => r }
+            rate.release()
+            n
+        },
+        .Ok(.Err(error)) => {
+            error.release()
+            0
+        },
+        .Err(_) => 0,
+    }
+}
+
+test "SingleFlight: callers outside std.sync need nothing private" {
+    let flights = std.sync.SingleFlight.new<str, u64, str>()
+    let more = flights.share()
+    let (a, b) = provide { Rates.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let a = fork { rate_of(more, "EUR") }
+            (a.join_ok(), rate_of(flights, "GULDEN"))
+        }
+    }
+    assert a == 30 && b == 60 && flights.in_flight() == 0
+    more.release()
+    flights.release()
+}

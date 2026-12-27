@@ -1,0 +1,506 @@
+/// Value-fact store (`FlowFacts`) tracking per-value spans, stamped difference edges,
+/// scaled bounds, unsigned sub-relations, tightening, propagation, and boolean guards.
+namespace blood.prove;
+
+/// Value-fact store: dense per-value spans, difference edges, scaled bounds, and unsigned sub relations.
+pub struct FlowFacts {
+    spans: Vec<Option<Span>> = []
+    edges: Vec<DiffEdge> = []
+    scaled_edges: Vec<ScaledEdge> = []
+    sub_rels: Vec<SubRel> = []
+    span_undo: Vec<(u32, Option<Span>)> = []
+    edge_undo: Vec<(u32, i64)> = []
+    scaled_undo: Vec<(u32, i64)> = []
+    tracking: bool = false
+    settled: bool = false
+    prop_su: u64 = 0
+    prop_eu: u64 = 0
+    prop_ne: u64 = 0
+    prop_scu: u64 = 0
+    prop_nse: u64 = 0
+    prop_ns: u64 = 0
+    prop_sr: u64 = 0
+    priv edges_ver: u64 = 0u64
+    priv edges_hash: u64 = 0u64
+}
+
+pub fn FlowFacts.new() -> FlowFacts { FlowFacts { spans: [], edges: [] } }
+
+pub fn FlowFacts.set_span(mut f: FlowFacts, idx: u64, v: Option<Span>) { if f.tracking { f.span_undo.push((idx.to_u32(), f.spans[idx])) }; f.spans[idx] = v }
+
+/// Evaluate `aff` against a raw per-value span table, fusing `scale * x + offset` for unsigned
+/// spans when `scale >= 2 && offset < 0` so intermediate `scale * x` overflow does not drop an
+/// in-range result.
+priv fn vb_aff_span_raw(spans: Vec<Option<Span>>, aff: Aff) -> Option<Span> {
+    let idx = aff.root.to_u64()
+    if idx >= spans.len() || aff.scale < 1 { return .None }
+    if aff.scale == 1 && aff.offset == 0 { return spans.items.get(idx) }
+    match spans.items.get(idx) {
+        .Some(.Unsigned { bits, lo, hi }) if aff.scale >= 2 && aff.offset < 0 =>
+            affine_u_span_neg(bits, lo, hi, aff.scale, aff.offset)
+        .Some(r) => match scale_span_exact(r, aff.scale) {
+            .Some(scaled) => shift_span_exact(scaled, aff.offset)
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn FlowFacts.aff_span(f: FlowFacts, aff: Aff) -> Option<Span> {
+    vb_aff_span_raw(f.spans, aff)
+}
+
+pub fn FlowFacts.const_i64(f: FlowFacts, aff: Aff) -> Option<i64> {
+    match FlowFacts.aff_span(f, aff) {
+        .Some(r) => span_point(r)
+        .None => Option<i64>.None
+    }
+}
+
+priv fn facts_invalidate_edges(mut f: FlowFacts) {
+    f.edges_ver = 0u64
+    f.edges_hash = 0u64
+}
+
+priv fn facts_push_edge(mut f: FlowFacts, e: DiffEdge) {
+    f.edges.push(e)
+    facts_invalidate_edges(mut f)
+}
+
+priv fn facts_stamp_edges(mut f: FlowFacts, mut sc: DiffScratch) {
+    let ne = f.edges.len()
+    if ne == 0u64 {
+        facts_invalidate_edges(mut f)
+        return
+    }
+    if f.edges_ver > 0u64 && f.edges_ver == sc.sssp_ver && ne == sc.sssp_edges.len() && f.edges_hash == sc.sssp_edges_hash {
+        return
+    }
+    let hash = sc_sync_sssp_edges(f.edges, mut sc)
+    f.edges_ver = sc.sssp_ver
+    f.edges_hash = hash
+}
+
+@inline
+priv fn facts_diff_query(
+    f: FlowFacts,
+    ns: u64,
+    from: u32,
+    to: u32,
+    mut sc: DiffScratch,
+    do_sync: bool,
+) -> Option<i64> {
+    if from == to { return Option<i64>.Some(0) }
+    if f.edges.len() == 0 || from.to_u64() >= ns || to.to_u64() >= ns { return Option<i64>.None }
+    if do_sync { facts_ensure_synced(f, mut sc, true) }
+    diff_bound_synced(ns, f.edges, from, to, mut sc)
+}
+
+/// `diff_bound_with` for a `FlowFacts` paired exclusively with one `DiffScratch` (`pool.sc`).
+/// Skips edge comparison in O(1) when `(edges_ver, edges_hash, edges.len())` match `sc`'s active
+/// generation (a row miss still solves the graph); otherwise verifies exact edge equality via
+/// `sc_sync_sssp_edges`. Every mutation to `f.edges` clears `edges_ver` via
+/// `facts_invalidate_edges`.
+@inline
+priv fn facts_diff_bound(f: FlowFacts, from: u32, to: u32, mut sc: DiffScratch) -> Option<i64> {
+    facts_diff_query(f, f.spans.len(), from, to, mut sc, true)
+}
+
+priv fn facts_ensure_synced(f: FlowFacts, mut sc: DiffScratch, trust_stamp: bool) {
+    if f.edges.len() == 0 { return }
+    let stamped = trust_stamp && f.edges_ver > 0u64 && f.edges_ver == sc.sssp_ver
+        && f.edges.len() == sc.sssp_edges.len() && f.edges_hash == sc.sssp_edges_hash
+    if !stamped { let _ = sc_sync_sssp_edges(f.edges, mut sc) }
+}
+
+@inline
+priv fn facts_diff_synced_q(f: FlowFacts, ns: u64, from: u32, to: u32, mut sc: DiffScratch) -> Option<i64> {
+    facts_diff_query(f, ns, from, to, mut sc, false)
+}
+
+priv fn facts_query_diff(f: FlowFacts, ns: u64, from: u32, to: u32, mut sc: DiffScratch, trust_stamp: bool) -> Option<i64> {
+    if trust_stamp { facts_diff_bound(f, from, to, mut sc) } else { diff_bound_with(ns, f.edges, from, to, mut sc) }
+}
+
+priv fn facts_add_edge_hit(mut f: FlowFacts, a: u32, b: u32, off_b: i64, off_a: i64, bound: BoundKind) -> bool {
+    let .Some(w) = edge_weight(off_b, off_a, bound) else { return false }
+    let ne = f.edges.len()
+    for i in 0..ne {
+        let e = f.edges.items.get(i)
+        if e.a == a && e.b == b {
+            if w < e.c {
+                if f.tracking { f.edge_undo.push((i.to_u32(), e.c)) }
+                f.edges[i].c = w
+                facts_invalidate_edges(mut f)
+                return true
+            }
+            return false
+        }
+    }
+    facts_push_edge(mut f, DiffEdge { a, b, c: w })
+    true
+}
+
+pub fn FlowFacts.add_edge(mut f: FlowFacts, a: u32, b: u32, off_b: i64, off_a: i64, bound: BoundKind) {
+    let _ = facts_add_edge_hit(mut f, a, b, off_b, off_a, bound)
+}
+
+/// Record or tighten `sa * a - sb * b <= c` (`sa >= 1, sb >= 1, sa != sb`), bounded by
+/// `MAX_SCALED_EDGES`. Updating an existing edge always succeeds; bridging into unscaled queries
+/// happens lazily in `facts_proves_le_inner` to avoid quadratic edge materialization.
+pub fn FlowFacts.add_scaled_rel(mut f: FlowFacts, a: u32, sa: i64, b: u32, sb: i64, c: i64) { let _ = facts_add_scaled_rel_hit(mut f, a, sa, b, sb, c) }
+
+/// Record or tighten `scale * a - b <= c` (`scale >= 2`).
+pub fn FlowFacts.add_scaled_edge(mut f: FlowFacts, a: u32, scale: i64, b: u32, c: i64) {
+    FlowFacts.add_scaled_rel(mut f, a, scale, b, 1, c)
+}
+
+/// Record exact unsigned non-wrapping subtraction `dst == lhs - rhs` (`lhs.scale == 1 && rhs.scale >= 1`)
+/// when valid for `f.spans`, not yet present, and under `MAX_SUBREL_SCAN`, and materialize the two
+/// edges that hold whatever `dst`'s span turns out to be.
+pub fn FlowFacts.add_sub_rel(mut f: FlowFacts, dst: u32, lhs: Aff, rhs: Aff) {
+    let ns = f.spans.len()
+    if lhs.scale != 1 || rhs.scale < 1 || f.sub_rels.len() >= MAX_SUBREL_SCAN { return }
+    if dst.to_u64() >= ns || lhs.root.to_u64() >= ns || rhs.root.to_u64() >= ns { return }
+    let sr = SubRel { dst, lhs, rhs }
+    if sub_rel_contains(f.sub_rels, sr) { return }
+    f.sub_rels.push(sr)
+    let _ = facts_sub_rel_edges(mut f, sr)
+}
+
+/// Number of leading `SubRel` entries a bounded scan inspects (at most `MAX_SUBREL_SCAN`).
+priv fn sub_rel_scan_len(rels: Vec<SubRel>) -> u64 {
+    let n = rels.len()
+    if n > MAX_SUBREL_SCAN { MAX_SUBREL_SCAN } else { n }
+}
+
+priv fn sub_rel_contains_bounded(rels: Vec<SubRel>, sr: SubRel, limit: u64) -> bool {
+    let n = rels.len()
+    let end = if n > limit { limit } else { n }
+    for i: u64 in 0..end { if rels.items.get(i) == sr { return true } }
+    false
+}
+
+priv fn sub_rel_contains(rels: Vec<SubRel>, sr: SubRel) -> bool {
+    sub_rel_contains_bounded(rels, sr, rels.len())
+}
+
+/// Append `sr` via `FlowFacts.add_sub_rel` and report whether it was newly recorded.
+priv fn facts_try_add_sub_rel(mut f: FlowFacts, sr: SubRel) -> bool {
+    let before = f.sub_rels.len()
+    FlowFacts.add_sub_rel(mut f, sr.dst, sr.lhs, sr.rhs)
+    f.sub_rels.len() > before
+}
+
+/// The edges `dst == lhs - rhs` implies on its own, before `dst`'s span says anything: `rhs <= lhs`
+/// (the difference never wraps, so it is non-negative) and, when `rhs` is non-negative, `dst <= lhs`.
+/// Offsets fold into the weight through `sub_i64`, so a weight that would leave i64 is skipped
+/// rather than wrapped; the sign guard reads `rhs`'s own span, which is non-negative for any value
+/// derived from an unsigned root and only when its span says so for a signed one.
+/// Returns true when an edge was added or tightened, so a stamped pass can revisit both endpoints.
+priv fn facts_sub_rel_edges(mut f: FlowFacts, sr: SubRel) -> bool {
+    let moved = false
+    if sub_i64(sr.lhs.offset, sr.rhs.offset) is .Some(c) {
+        if (if sr.rhs.scale == 1 { facts_add_edge_hit(mut f, sr.rhs.root, sr.lhs.root, c, 0, BoundKind.Inclusive) } else { facts_add_scaled_rel_hit(mut f, sr.rhs.root, sr.rhs.scale, sr.lhs.root, 1, c) }) { moved = true }
+    }
+    let rhs_nonneg = match FlowFacts.aff_span(f, sr.rhs) {
+        Option.Some { value: Span.Unsigned { .. } } => true
+        Option.Some { value: Span.Signed { lo, .. } } => lo >= 0
+        _ => false
+    }
+    if rhs_nonneg {
+        if facts_add_edge_hit(mut f, sr.dst, sr.lhs.root, sr.lhs.offset, 0, BoundKind.Inclusive) { moved = true }
+    }
+    moved
+}
+
+priv fn facts_proves_scaled_bridge_any(f: FlowFacts, ns: u64, lhs_root: u32, rhs_root: u32, want: i64, max_q: u64, mut sc: DiffScratch, trust_stamp: bool) -> bool {
+    facts_proves_scaled_bridge(f, ns, lhs_root, rhs_root, want, max_q, mut sc, trust_stamp, false)
+        || facts_proves_scaled_bridge(f, ns, lhs_root, rhs_root, want, max_q, mut sc, trust_stamp, true)
+}
+
+/// Tightest proved `total` with `sa * lhs_root - sb * rhs_root <= total` (`sa, sb >= 1, sa != sb`)
+/// from a 2-hop scaled-edge chain `e1` (`k1 * e1.sa == sa`), `e2` (`k2 * e2.sb == sb`) with
+/// matching scaled middle `sm == k1 * e1.sb == k2 * e2.sa` (covering `s1 * a <= m + c1`,
+/// `s2 * m <= b + c2` => `s1*s2 * a <= b + c2 + s2*c1`, the dual right-scaled chain, and
+/// matching-middle chaining). Does not mutate `f`; drops any step that overflows `i64`; caps the
+/// scan at `MAX_SCALED_EDGES` and non-trivial middle difference queries at `max_q`.
+priv fn facts_scaled_chain_bound(f: FlowFacts, ns: u64, lhs_root: u32, sa: i64, rhs_root: u32, sb: i64, max_q: u64, mut sc: DiffScratch, trust_stamp: bool) -> Option<i64> {
+    if sa < 1 || sb < 1 || sa == sb { return Option.None }
+    let raw_n = f.scaled_edges.len()
+    if raw_n < 2 { return Option.None }
+    let nse = if raw_n > MAX_SCALED_EDGES { MAX_SCALED_EDGES } else { raw_n }
+    let rhs_idx: Vec<(u64, i64, i64)> = []
+    for j: u64 in 0..nse {
+        let e2 = f.scaled_edges[j]
+        if e2.sa < 1 || e2.sb < 1 || sb % e2.sb != 0 { continue }
+        let k2 = sb / e2.sb
+        let .Some(sm) = mul_i64(k2, e2.sa) else { continue }
+        let paired = false
+        for i: u64 in 0..nse {
+            if i == j { continue }
+            let e1 = f.scaled_edges[i]
+            if e1.sa < 1 || e1.sb < 1 || sa % e1.sa != 0 { continue }
+            let k1 = sa / e1.sa
+            if mul_i64(k1, e1.sb) is .Some(sm1) && sm1 == sm { paired = true; break }
+        }
+        if paired { rhs_idx.push((j, k2, sm)) }
+    }
+    if rhs_idx.len() == 0 { return Option.None }
+    facts_ensure_synced(f, mut sc, trust_stamp)
+    let rhs_hits: Vec<(u64, i64, u32, i64)> = []
+    for (j, k2, sm) in rhs_idx {
+        let e2 = f.scaled_edges[j]
+        let .Some(d2) = facts_diff_synced_q(f, ns, e2.b, rhs_root, mut sc) else { continue }
+        let .Some(k2c2) = mul_i64(k2, e2.c) else { continue }
+        let .Some(sbd2) = mul_i64(sb, d2) else { continue }
+        let .Some(tr) = add_i64(k2c2, sbd2) else { continue }
+        rhs_hits.push((j, sm, e2.a, tr))
+    }
+    if rhs_hits.len() == 0 { return Option.None }
+    let budget = max_q
+    let best: Option<i64> = Option.None
+    for i: u64 in 0..nse {
+        let e1 = f.scaled_edges[i]
+        if e1.sa < 1 || e1.sb < 1 || sa % e1.sa != 0 { continue }
+        let k1 = sa / e1.sa
+        let .Some(sm) = mul_i64(k1, e1.sb) else { continue }
+        let match_sm = false
+        for rh in rhs_hits { if rh.1 == sm && rh.0 != i { match_sm = true; break } }
+        if !match_sm { continue }
+        let .Some(d1) = facts_diff_synced_q(f, ns, lhs_root, e1.a, mut sc) else { continue }
+        let .Some(sad1) = mul_i64(sa, d1) else { continue }
+        let .Some(k1c1) = mul_i64(k1, e1.c) else { continue }
+        let .Some(tl) = add_i64(sad1, k1c1) else { continue }
+        for rh in rhs_hits {
+            if rh.1 != sm || rh.0 == i { continue }
+            let dm_opt: Option<i64> = if e1.b == rh.2 {
+                Option.Some(0i64)
+            } else if f.edges.len() == 0 || budget == 0u64 {
+                continue
+            } else {
+                budget -= 1u64
+                facts_diff_synced_q(f, ns, e1.b, rh.2, mut sc)
+            }
+            let .Some(dm) = dm_opt else { continue }
+            let .Some(smdm) = mul_i64(sm, dm) else { continue }
+            let .Some(t1) = add_i64(tl, smdm) else { continue }
+            let .Some(total) = add_i64(t1, rh.3) else { continue }
+            best = match best {
+                Option.Some(cur) if cur <= total => best
+                _ => Option.Some(total)
+            }
+        }
+    }
+    best
+}
+
+pub fn FlowFacts.proves_le_with(f: FlowFacts, lhs: Aff, rhs: Aff, bound: BoundKind, mut sc: DiffScratch) -> bool {
+    facts_proves_le_inner(f, lhs, rhs, bound, mut sc, false)
+}
+
+/// `FlowFacts.proves_le_with` for `FlowFacts` paired with one `DiffScratch` (`pool.sc`).
+priv fn facts_proves_le_with(f: FlowFacts, lhs: Aff, rhs: Aff, bound: BoundKind, mut sc: DiffScratch) -> bool {
+    facts_proves_le_inner(f, lhs, rhs, bound, mut sc, true)
+}
+
+/// Whether `lhs_hi - dk * rlo <= want` over exact integers for `dk >= 1` and `rlo >= 0`.
+priv fn facts_scale_gap_ok(lhs_hi: i64, want: i64, dk: u64, rlo: u64) -> bool {
+    if lhs_hi <= want { return true }
+    let gap: u64 = if want >= 0 || lhs_hi < 0 { (lhs_hi - want).to_u64() }
+        else { lhs_hi.to_u64() + ((want ^ -1i64).to_u64() + 1u64) }
+    rlo >= (gap - 1u64) / dk + 1u64
+}
+
+priv fn facts_proves_le_inner(f: FlowFacts, lhs: Aff, rhs: Aff, bound: BoundKind, mut sc: DiffScratch, trust_stamp: bool) -> bool {
+    if lhs.scale < 1 || rhs.scale < 1 { return false }
+    if lhs.root == rhs.root && lhs.scale == rhs.scale {
+        return match bound {
+            .Strict => lhs.offset < rhs.offset
+            .Inclusive => lhs.offset <= rhs.offset
+        }
+    }
+    let both_u = false
+    match (FlowFacts.aff_span(f, lhs), FlowFacts.aff_span(f, rhs)) {
+        (Option.Some(Span.Unsigned { bits: _, lo: _, hi: lh }), Option.Some(Span.Unsigned { bits: _, lo: rl, hi: _ })) => {
+            both_u = true
+            if match bound { BoundKind.Strict => lh < rl, BoundKind.Inclusive => lh <= rl } {
+                return true
+            }
+        }
+        (Option.Some(Span.Signed { bits: _, lo: _, hi: lh }), Option.Some(Span.Signed { bits: _, lo: rl, hi: _ })) => {
+            if match bound { BoundKind.Strict => lh < rl, BoundKind.Inclusive => lh <= rl } {
+                return true
+            }
+        }
+        (_, _) => ()
+    }
+    let .Some(want) = edge_weight(rhs.offset, lhs.offset, bound) else { return false }
+    let ns = f.spans.len()
+    if lhs.scale == rhs.scale {
+        let .Some(w_unscaled) = floor_div_pos(want, lhs.scale) else { return false }
+        if facts_query_diff(f, ns, lhs.root, rhs.root, mut sc, trust_stamp) is .Some(c) && c <= w_unscaled {
+            return true
+        }
+        if (lhs.scale == 1 || both_u) && f.scaled_edges.len() >= 2 {
+            return facts_proves_scaled_bridge_any(
+                f, ns, lhs.root, rhs.root, w_unscaled, MAX_BRIDGE_DIFF_QUERIES, mut sc, trust_stamp,
+            )
+        }
+        return false
+    }
+    // For 1 <= k1 < k2 and b >= rlo >= 0: k1*a - k2*b = k1*(a - b) - (k2 - k1)*b <= k1*c - dk*rlo.
+    if lhs.scale < rhs.scale {
+        let ri = rhs.root.to_u64()
+        let rlo_o: Option<u64> = if ri < ns {
+            match f.spans[ri] {
+                Option.Some(Span.Unsigned { lo, .. }) => Option.Some { value: lo }
+                Option.Some(Span.Signed { lo, .. }) if lo >= 0 => Option.Some { value: lo.to_u64() }
+                _ => Option.None
+            }
+        } else { Option.None }
+        if rlo_o is Option.Some { value: rlo } {
+            let dk: u64 = (rhs.scale - lhs.scale).to_u64()
+            let ok = if lhs.root == rhs.root {
+                facts_scale_gap_ok(0, want, dk, rlo)
+            } else if facts_query_diff(f, ns, lhs.root, rhs.root, mut sc, trust_stamp) is Option.Some { value: c } {
+                mul_i64(lhs.scale, c) is Option.Some { value: sc1 } && facts_scale_gap_ok(sc1, want, dk, rlo)
+            } else { false }
+            if ok {
+                return true
+            }
+        }
+    }
+    let one_synced = false
+    for ei in 0..f.scaled_edges.len() {
+        let se = f.scaled_edges[ei]
+        if se.sa != lhs.scale || se.sb != rhs.scale { continue }
+        if !one_synced { facts_ensure_synced(f, mut sc, trust_stamp); one_synced = true }
+        let .Some(d1) = facts_diff_synced_q(f, ns, lhs.root, se.a, mut sc) else { continue }
+        let .Some(d2) = facts_diff_synced_q(f, ns, se.b, rhs.root, mut sc) else { continue }
+        let .Some(sd1) = mul_i64(se.sa, d1) else { continue }
+        let .Some(sd2) = mul_i64(se.sb, d2) else { continue }
+        let .Some(t1) = add_i64(sd1, se.c) else { continue }
+        let .Some(total) = add_i64(t1, sd2) else { continue }
+        if total <= want {
+            return true
+        }
+    }
+    if both_u && f.scaled_edges.len() >= 2 {
+        if facts_scaled_chain_bound(f, ns, lhs.root, lhs.scale, rhs.root, rhs.scale, MAX_BRIDGE_DIFF_QUERIES, mut sc, trust_stamp) is .Some(total) && total <= want {
+            return true
+        }
+    }
+    false
+}
+
+pub fn FlowFacts.proves_lt_const(f: FlowFacts, aff: Aff, limit: u64) -> bool {
+    match FlowFacts.aff_span(f, aff) {
+        Option.Some(Span.Unsigned { bits: _, lo: _, hi }) => hi < limit
+        _ => false
+    }
+}
+
+/// Tighten `a + ao <(=) b + bo` in `f`; returns true on contradiction.
+pub fn FlowFacts.tighten(mut f: FlowFacts, a: u32, ao: i64, b: u32, bo: i64, bound: BoundKind) -> bool {
+    let ai = a.to_u64()
+    let bi = b.to_u64()
+    if ai >= f.spans.len() || bi >= f.spans.len() { return false }
+    let .Some(ra) = f.spans[ai] else { return false }
+    let .Some(rb) = f.spans[bi] else { return false }
+    match tighten_spans(ra, ao, rb, bo, bound) {
+        TightenResult.Same => false
+        TightenResult.Conflict => true
+        TightenResult.Narrowed { a: na, b: nb } => {
+            if na is .Some(value) { FlowFacts.set_span(mut f, ai, Option<Span>.Some(value)) }
+            if nb is .Some(value) { FlowFacts.set_span(mut f, bi, Option<Span>.Some(value)) }
+            false
+        }
+    }
+}
+
+pub fn FlowFacts.ne_const(mut f: FlowFacts, v: u32, k_aff: Aff) -> bool {
+    let vi = v.to_u64()
+    if vi >= f.spans.len() { return false }
+    let .Some(r) = f.spans[vi] else { return false }
+    let .Some(k) = FlowFacts.aff_span(f, k_aff) else { return false }
+    match tighten_ne_const(r, k) {
+        NeResult.Same => false
+        NeResult.Conflict => true
+        NeResult.Narrowed { span } => { FlowFacts.set_span(mut f, vi, Option<Span>.Some(span)); false }
+    }
+}
+
+/// Apply one inequality `a <(=) b` between possibly scaled affine forms; returns true on contradiction.
+priv fn facts_apply_le_aff(mut f: FlowFacts, a: Aff, b: Aff, bound: BoundKind) -> bool {
+    if a.scale < 1 || b.scale < 1 { return false }
+    if a.scale == b.scale {
+        if a.root == b.root {
+            return match bound { BoundKind.Strict => a.offset >= b.offset, BoundKind.Inclusive => a.offset > b.offset }
+        }
+        if a.scale == 1 {
+            FlowFacts.add_edge(mut f, a.root, b.root, b.offset, a.offset, bound)
+            return FlowFacts.tighten(mut f, a.root, a.offset, b.root, b.offset, bound)
+        }
+        let .Some(raw_w) = edge_weight(b.offset, a.offset, bound) else { return false }
+        let .Some(w) = floor_div_pos(raw_w, a.scale) else { return false }
+        FlowFacts.add_edge(mut f, a.root, b.root, w, 0, BoundKind.Inclusive)
+        return FlowFacts.tighten(mut f, a.root, 0, b.root, w, BoundKind.Inclusive)
+    }
+    if edge_weight(b.offset, a.offset, bound) is .Some(w) {
+        FlowFacts.add_scaled_rel(mut f, a.root, a.scale, b.root, b.scale, w)
+    }
+    if a.scale == 1 && b.scale > 1 {
+        if FlowFacts.aff_span(f, b) is .Some(bs) {
+            let ai = a.root.to_u64()
+            if ai < f.spans.len() && f.spans[ai] is .Some(ra) {
+                match tighten_spans(ra, a.offset, bs, 0, bound) {
+                    TightenResult.Conflict => return true
+                    TightenResult.Narrowed { a: Option.Some(na), .. } => FlowFacts.set_span(mut f, ai, Option<Span>.Some(na))
+                    _ => ()
+                }
+            }
+        }
+    } else if a.scale > 1 && b.scale == 1 { return facts_apply_scaled_lhs_le(mut f, a, b, bound) }
+    false
+}
+
+@inline priv fn facts_sub_rel_edge(mut f: FlowFacts, rhs_base: i64, bound: u64, lhs_root: u32, lhs_off: i64, rhs_root: u32, is_lo: bool, mut stamp: compiler.StampBuf, mark: u32, ns: u64, stamped: bool) {
+    if bound > std.i64.MAX.to_u64() { return }
+    let .Some(rhs_off) = add_i64(rhs_base, bound.to_i64()) else { return }
+    let hit = if is_lo { facts_add_edge_hit(mut f, rhs_root, lhs_root, lhs_off, rhs_off, BoundKind.Inclusive) }
+        else { facts_add_edge_hit(mut f, lhs_root, rhs_root, rhs_off, lhs_off, BoundKind.Inclusive) }
+    if hit && stamped {
+        let li = lhs_root.to_u64(); let ri = rhs_root.to_u64()
+        if li < ns { stamp.set(li, mark) }
+        if ri < ns { stamp.set(ri, mark) }
+    }
+}
+
+/// Materialize difference edges implied by `dst == lhs - rhs` from `dst`'s current unsigned span.
+/// When `stamped` is true, only revisits `dst` (and `rhs.root` for `rhs >= 0` base edges) stamped at
+/// `mark` and stamps endpoints of any added/tightened edge.
+priv fn facts_sync_sub_rels(mut f: FlowFacts, mut stamp: compiler.StampBuf, mark: u32, stamped: bool) {
+    let ns = f.spans.len()
+    for si in 0..f.sub_rels.len() {
+        let sr = f.sub_rels.items.get(si)
+        let di = sr.dst.to_u64()
+        if !stamped {
+            let _ = facts_sub_rel_edges(mut f, sr)
+        } else {
+            let rri = sr.rhs.root.to_u64()
+            if rri < ns && stamp.get(rri) == mark && facts_sub_rel_edges(mut f, sr) {
+                let li = sr.lhs.root.to_u64()
+                if di < ns { stamp.set(di, mark) }
+                if li < ns { stamp.set(li, mark) }
+            }
+        }
+        if di >= ns { continue }
+        if stamped && stamp.get(di) != mark { continue }
+        let Option.Some(Span.Unsigned { bits, lo, hi }) = f.spans.items.get(di) else { continue }
+        let max_u = unsigned_max(bits)
+        if sr.rhs.scale >= 2 { facts_sync_sub_rel_scaled(mut f, sr, lo, hi, max_u, mut stamp, mark, stamped); continue }
+        if lo > 0 { facts_sub_rel_edge(mut f, sr.rhs.offset, lo, sr.lhs.root, sr.lhs.offset, sr.rhs.root, true, mut stamp, mark, ns, stamped) }
+        if hi < max_u { facts_sub_rel_edge(mut f, sr.rhs.offset, hi, sr.lhs.root, sr.lhs.offset, sr.rhs.root, false, mut stamp, mark, ns, stamped) }
+    }
+}

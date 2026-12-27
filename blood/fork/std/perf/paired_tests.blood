@@ -1,0 +1,789 @@
+/// Tests for paired A/B runs and the epoch lock: the alternating schedule, the JSONL checkpoint
+/// and its resume, the report's deltas and ratios on synthetic pairs, and the lock's contention,
+/// epoch counter, stale reclaim and pruning, in memory and on a real temporary directory.
+namespace std.perf;
+
+priv fn ptest_sample(pair_idx: u64, base_ns: u64, cand_ns: u64) -> std.perf.PairedSample {
+    std.perf.PairedSample { pair_idx, order: std.perf.PairOrder.of(pair_idx), base_ns, cand_ns }
+}
+
+priv fn ptest_slot(phase: std.perf.PairPhase, pair_idx: u64) -> std.perf.PairSlot {
+    std.perf.PairSlot { phase, pair_idx, order: std.perf.PairOrder.of(pair_idx) }
+}
+
+/// Runs every remaining slot of `run` with fixed durations, answering the slots in order.
+priv fn ptest_drain(mut run: std.perf.PairedRun, base_ns: u64, cand_ns: u64) -> Vec<std.perf.PairSlot> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slots: Vec<std.perf.PairSlot> = []
+    while run.next() is .Some(slot) {
+        slots.push(slot)
+        let _ = run.record(base_ns, cand_ns)?
+    }
+    slots
+}
+
+priv fn ptest_malformed_at(text: str, pairs: u64) -> Option<u64> {
+    try {
+        let _ = std.perf.paired_decode_log(text, pairs)?
+        .None
+    } catch {
+        std.Malformed { at } => .Some(at)
+    }
+}
+
+test "pairs alternate base-first and candidate-first, warmups first" {
+    provide { std.sys.MemFs } {
+        let run: std.perf.PairedRun = std.perf.PairedRun.open(std.perf.PairedConfig { pairs: 4, warmup_pairs: 2 })?
+        let slots: Vec<std.perf.PairSlot> = ptest_drain(mut run, 100, 90)?
+        assert slots.len() == 6
+        assert slots[0] == ptest_slot(std.perf.PairPhase.Warmup, 0)
+        assert slots[1] == ptest_slot(std.perf.PairPhase.Warmup, 1)
+        assert slots[0].order == std.perf.PairOrder.BaseFirst
+        assert slots[1].order == std.perf.PairOrder.CandFirst
+        for i in 0..4 {
+            assert slots[i + 2] == ptest_slot(std.perf.PairPhase.Timed, i)
+        }
+        assert slots[4].order == std.perf.PairOrder.BaseFirst
+        assert slots[5].order == std.perf.PairOrder.CandFirst
+        assert run.next() == .None
+        assert run.samples().len() == 4
+        assert run.record(1, 1)? == .None
+    }
+}
+
+test "record answers the timed sample and discards warmup durations" {
+    provide { std.sys.MemFs } {
+        let run: std.perf.PairedRun = std.perf.PairedRun.open(std.perf.PairedConfig { pairs: 2, warmup_pairs: 1 })?
+        assert run.record(5, 5)? == .None
+        assert run.record(100, 80)? == .Some(ptest_sample(0, 100, 80))
+        assert run.record(100, 70)? == .Some(ptest_sample(1, 100, 70))
+        let got: Vec<std.perf.PairedSample> = run.samples()
+        assert got.len() == 2 && got[0].cand_ns == 80 && got[1].cand_ns == 70
+    }
+}
+
+test "the checkpoint log round-trips samples through JSONL" {
+    let samples: Vec<std.perf.PairedSample> = [ptest_sample(0, 1000, 900), ptest_sample(1, 1010, 905), ptest_sample(2, 990, 1100)]
+    let text: str = std.perf.paired_encode_log(samples.view_of())
+    assert std.text.lines(text).len() == 3
+    assert text.byte(text.len - 1) == '\n'
+    let (back, torn): (Vec<std.perf.PairedSample>, bool) = std.perf.paired_decode_log(text, 3)?
+    assert !torn
+    assert back.len() == 3
+    for i in 0..3 { assert back[i] == samples[i] }
+}
+
+test "a torn last line is dropped and every complete line is kept" {
+    let whole: Vec<std.perf.PairedSample> = [ptest_sample(0, 10, 9), ptest_sample(1, 10, 8)]
+    let text: str = std.perf.paired_encode_log(whole.view_of())
+    text.push("{\"pair_idx\":2,\"ord")
+    let (back, torn): (Vec<std.perf.PairedSample>, bool) = std.perf.paired_decode_log(text, 4)?
+    assert torn
+    assert back.len() == 2 && back[1] == ptest_sample(1, 10, 8)
+}
+
+test "a log that repeats a pair, breaks the schedule, or overruns the run is refused" {
+    let first: str = ptest_sample(0, 10, 9).to_jsonl()
+    let twice: str = first.clone()
+    twice.push(first)
+    assert ptest_malformed_at(twice, 4) == .Some(first.len)
+    let wrong: std.perf.PairedSample = std.perf.PairedSample { pair_idx: 1, order: std.perf.PairOrder.BaseFirst, base_ns: 1, cand_ns: 1 }
+    assert ptest_malformed_at(wrong.to_jsonl(), 4) == .Some(0)
+    assert ptest_malformed_at(ptest_sample(4, 1, 1).to_jsonl(), 4) == .Some(0)
+    assert ptest_malformed_at("not json\n", 4) == .Some(0)
+}
+
+test "a CRLF log round-trips and a bad line is refused at its own first byte" {
+    let first: str = ptest_sample(0, 10, 9).to_jsonl()
+    let second: str = ptest_sample(1, 10, 8).to_jsonl()
+    let text: str = std.text.replace(first, "\n", "\r\n")
+    text.push(std.text.replace(second, "\n", "\r\n"))
+    let (back, torn): (Vec<std.perf.PairedSample>, bool) = std.perf.paired_decode_log(text, 4)?
+    assert !torn
+    assert back.len() == 2 && back[0] == ptest_sample(0, 10, 9) && back[1] == ptest_sample(1, 10, 8)
+    let bad: str = std.text.replace(first, "\n", "\r\n")
+    let line_two: u64 = bad.len
+    bad.push("not json\r\n")
+    assert ptest_malformed_at(bad, 4) == .Some(line_two)
+}
+
+test "a resumed run re-warms, skips logged pairs, and never logs a pair twice" {
+    provide { std.sys.MemFs } {
+        let log: str = "/pairs.jsonl"
+        let first: std.perf.PairedRun = std.perf.PairedRun.open(std.perf.PairedConfig { pairs: 6, warmup_pairs: 1, checkpoint: .Some(log.clone()) })?
+        let _ = first.record(0, 0)?
+        for i in 0..3 {
+            let _ = first.record(1000, 900 + i)?
+        }
+        {
+            let torn: std.os.Fd = std.sys.Fs.open(log, std.sys.OpenHow.Append)?
+            defer std.sys.close_quiet(move torn)
+            let partial: Vec<u8> = std.bytes.of_str("{\"pair_idx\":3,\"or")
+            std.sys.Fs.write_all(torn, partial.view_of())?
+        }
+
+        let resumed: std.perf.PairedRun = std.perf.PairedRun.open(std.perf.PairedConfig { pairs: 6, warmup_pairs: 1, checkpoint: .Some(log.clone()) })?
+        assert resumed.samples().len() == 3
+        assert resumed.next() == .Some(ptest_slot(std.perf.PairPhase.Warmup, 0))
+        let slots: Vec<std.perf.PairSlot> = ptest_drain(mut resumed, 1000, 950)?
+        assert slots.len() == 4
+        assert slots[1] == ptest_slot(std.perf.PairPhase.Timed, 3)
+        assert slots[1].order == std.perf.PairOrder.CandFirst
+        assert slots[3] == ptest_slot(std.perf.PairPhase.Timed, 5)
+
+        let (logged, again_torn): (Vec<std.perf.PairedSample>, bool) = std.perf.paired_decode_log(std.sys.Fs.read_text(log)?, 6)?
+        assert !again_torn
+        assert logged.len() == 6
+        for i in 0..6 { assert logged[i].pair_idx == i }
+        assert logged[2].cand_ns == 902 && logged[3].cand_ns == 950
+
+        let done: std.perf.PairedRun = std.perf.PairedRun.open(std.perf.PairedConfig { pairs: 6, warmup_pairs: 1, checkpoint: .Some(log) })?
+        assert done.next() == .None
+        assert done.report(std.perf.stats.VerdictConfig.default()).pairs == 6
+    }
+}
+
+test "a uniformly faster candidate reports exact deltas, every win, and a Faster verdict" {
+    let samples: Vec<std.perf.PairedSample> = [ptest_sample(i, 1000, 800) for i in 0..8]
+    let r: std.perf.PairedReport = std.perf.PairedReport.from_samples(samples.view_of(), std.perf.stats.VerdictConfig.default())
+    assert r.pairs == 8
+    assert r.cand_faster_pairs == 8
+    assert r.base.median_ns_per_iter == 1000.0 && r.cand.median_ns_per_iter == 800.0
+    assert r.median_delta_ns == -200.0
+    assert r.p95_delta_ns == -200.0
+    let .Some(ci) = r.ratio_ci else { assert false; return }
+    assert ci.median == 0.8 && ci.ci_lo == 0.8 && ci.ci_hi == 0.8
+    assert r.verdict is std.perf.stats.PerfVerdict.Faster { .. }
+    assert r.verdict.ratio() == 1.25
+}
+
+test "mixed pairs count only strict wins and keep the p95 delta apart from the median" {
+    // Base 1000 everywhere; the candidate wins four pairs at 900, ties one, and loses three,
+    // the slowest at 1500 so the p95 moves while the median stays.
+    let cands: Vec<u64> = [900, 1100, 900, 1000, 900, 1100, 900, 1500]
+    let samples: Vec<std.perf.PairedSample> = [ptest_sample(i, 1000, cands[i]) for i in 0..8]
+    let r: std.perf.PairedReport = std.perf.PairedReport.from_samples(samples.view_of(), std.perf.stats.VerdictConfig.default())
+    assert r.cand_faster_pairs == 4
+    assert r.cand.median_ns_per_iter == 950.0
+    assert r.median_delta_ns == -50.0
+    assert r.p95_delta_ns == 500.0
+    assert r.verdict is std.perf.stats.PerfVerdict.Inconclusive { .. }
+}
+
+test "the report is independent of sample order and renders as JSON and a table" {
+    let a: Vec<std.perf.PairedSample> = [ptest_sample(i, 1000 + i, 900 + 2 * i) for i in 0..6]
+    let b: Vec<std.perf.PairedSample> = [a[5 - i] for i in 0..6]
+    let ra: std.perf.PairedReport = std.perf.PairedReport.from_samples(a.view_of(), std.perf.stats.VerdictConfig.default())
+    let rb: std.perf.PairedReport = std.perf.PairedReport.from_samples(b.view_of(), std.perf.stats.VerdictConfig.default())
+    assert ra == rb
+    let json: str = ra.to_json()
+    assert json.contains("\"cand_faster_pairs\":6")
+    assert json.contains("\"median_delta_ns\"")
+    let table: str = ra.to_table()
+    assert table.contains("candidate faster in 6 of 6 pairs")
+    assert table.contains("median_ns")
+}
+
+test "an empty run reports zero pairs and no ratio" {
+    let none: Vec<std.perf.PairedSample> = []
+    let r: std.perf.PairedReport = std.perf.PairedReport.from_samples(none.view_of(), std.perf.stats.VerdictConfig.default())
+    assert r.pairs == 0 && r.cand_faster_pairs == 0
+    assert r.ratio_ci == .None
+    assert r.verdict.reason() == .Some(std.perf.stats.InconclusiveReason.InsufficientSamples)
+}
+
+test "huge pair counts track seen indices sparsely without upfront allocation" {
+    let a0: u64 = std.perf.heap_allocs()
+    let (empty, torn): (Vec<std.perf.PairedSample>, bool) = std.perf.paired_decode_log("", std.u64.MAX)?
+    let a1: u64 = std.perf.heap_allocs()
+    assert empty.len() == 0 && !torn && a1 == a0
+
+    assert ptest_malformed_at("not json\n", std.u64.MAX) == .Some(0)
+
+    let high_idx: u64 = std.u64.MAX - 1
+    let high_line: str = ptest_sample(high_idx, 120, 100).to_jsonl()
+    let (one, one_torn): (Vec<std.perf.PairedSample>, bool) = std.perf.paired_decode_log(high_line, std.u64.MAX)?
+    assert one.len() == 1 && !one_torn && one[0].pair_idx == high_idx
+    let dup: str = high_line.clone()
+    dup.push(high_line)
+    assert ptest_malformed_at(dup, std.u64.MAX) == .Some(high_line.len)
+
+    provide { std.sys.MemFs } {
+        let b0: u64 = std.perf.heap_allocs()
+        let run: std.perf.PairedRun = std.perf.PairedRun.open(std.perf.PairedConfig { pairs: std.u64.MAX, warmup_pairs: 0 })?
+        let b1: u64 = std.perf.heap_allocs()
+        assert b1 == b0
+        assert run.next() == .Some(ptest_slot(std.perf.PairPhase.Timed, 0))
+        assert run.record(100, 90)? == .Some(ptest_sample(0, 100, 90))
+        assert run.next() == .Some(ptest_slot(std.perf.PairPhase.Timed, 1))
+
+        let log: str = "/sparse.jsonl"
+        let seed_samples: Vec<std.perf.PairedSample> = [ptest_sample(0, 10, 9), ptest_sample(2, 10, 8)]
+        std.sys.Fs.write(log, std.bytes.of_str(std.perf.paired_encode_log(seed_samples.view_of())))?
+        let resumed: std.perf.PairedRun = std.perf.PairedRun.open(std.perf.PairedConfig {
+            pairs: std.u64.MAX,
+            warmup_pairs: 0,
+            checkpoint: .Some(log),
+        })?
+        assert resumed.next() == .Some(ptest_slot(std.perf.PairPhase.Timed, 1))
+        assert resumed.record(10, 7)? == .Some(ptest_sample(1, 10, 7))
+        assert resumed.next() == .Some(ptest_slot(std.perf.PairPhase.Timed, 3))
+    }
+}
+
+priv fn ptest_record_io_kind(mut run: std.perf.PairedRun, base_ns: u64, cand_ns: u64) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        let _ = run.record(base_ns, cand_ns)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind)
+    }
+}
+
+/// Writes only a prefix of each payload before failing, leaving a partial line unless rolled back.
+priv layer PartialWriteFs: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len > 6 { std.sys.Fs.write_all(fd, bytes[0..6])? }
+        fail std.sys.io(std.sys.IoKind.BrokenPipe, "partial")
+    }
+    ..
+}
+
+/// Writes only a prefix and also rejects `truncate`, verifying the write error is preserved.
+priv layer PartialWriteAndTruncateFailFs: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len > 6 { std.sys.Fs.write_all(fd, bytes[0..6])? }
+        fail std.sys.io(std.sys.IoKind.BrokenPipe, "partial")
+    }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, "no-truncate")
+    }
+    ..
+}
+
+/// Fails `close` after forwarding it once `write_all` has completed.
+priv layer FailCloseFs: std.sys.Fs needs { std.sys.Fs } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        fail std.sys.io(std.sys.IoKind.TimedOut, "close-failed")
+    }
+    ..
+}
+
+/// Fails `close` and blocks `WriteOnly` reopen during rollback, preserving the close error.
+priv layer FailCloseAndReopenFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is std.sys.OpenHow.WriteOnly { fail std.sys.io(std.sys.IoKind.Denied, "no-reopen") }
+        std.sys.Fs.open(path, how)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        fail std.sys.io(std.sys.IoKind.TimedOut, "close-failed")
+    }
+    ..
+}
+
+/// Fails `size` before any write runs.
+priv layer FailSizeFs: std.sys.Fs needs { std.sys.Fs } {
+    fn size(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, "no-size")
+    }
+    ..
+}
+
+test "checkpoint append rolls back on partial write or close failure so retries stay clean" {
+    provide { std.sys.MemFs } {
+        // Fresh file: partial write rolls back to empty and retry records pair 0 cleanly.
+        let fresh: str = "/fresh.jsonl"
+        let r0: std.perf.PairedRun = std.perf.PairedRun.open(std.perf.PairedConfig {
+            pairs: 2,
+            warmup_pairs: 0,
+            checkpoint: .Some(fresh.clone()),
+        })?
+        let k_fresh: Option<std.sys.IoKind> = provide { PartialWriteFs } { ptest_record_io_kind(mut r0, 50, 40) }
+        assert k_fresh == .Some(std.sys.IoKind.BrokenPipe)
+        assert r0.next() == .Some(ptest_slot(std.perf.PairPhase.Timed, 0))
+        assert r0.samples().len() == 0
+        assert std.sys.Fs.read_text(fresh)? == ""
+        assert r0.record(50, 40)? == .Some(ptest_sample(0, 50, 40))
+
+        // Existing log: partial write, size failure, and close failure each keep log and cursor in sync.
+        let log: str = "/retry.jsonl"
+        let run: std.perf.PairedRun = std.perf.PairedRun.open(std.perf.PairedConfig {
+            pairs: 3,
+            warmup_pairs: 0,
+            checkpoint: .Some(log.clone()),
+        })?
+        assert run.record(100, 90)? == .Some(ptest_sample(0, 100, 90))
+        let before: str = std.sys.Fs.read_text(log)?
+
+        let k_size: Option<std.sys.IoKind> = provide { FailSizeFs } { ptest_record_io_kind(mut run, 100, 88) }
+        assert k_size == .Some(std.sys.IoKind.Denied)
+        assert run.next() == .Some(ptest_slot(std.perf.PairPhase.Timed, 1))
+        assert std.sys.Fs.read_text(log)? == before
+
+        let k_part: Option<std.sys.IoKind> = provide { PartialWriteFs } { ptest_record_io_kind(mut run, 100, 88) }
+        assert k_part == .Some(std.sys.IoKind.BrokenPipe)
+        assert run.next() == .Some(ptest_slot(std.perf.PairPhase.Timed, 1))
+        assert run.samples().len() == 1
+        assert std.sys.Fs.read_text(log)? == before
+
+        let k_close: Option<std.sys.IoKind> = provide { FailCloseFs } { ptest_record_io_kind(mut run, 100, 88) }
+        assert k_close == .Some(std.sys.IoKind.TimedOut)
+        assert run.next() == .Some(ptest_slot(std.perf.PairPhase.Timed, 1))
+        assert run.samples().len() == 1
+        assert std.sys.Fs.read_text(log)? == before
+
+        assert run.record(100, 85)? == .Some(ptest_sample(1, 100, 85))
+        assert run.record(100, 80)? == .Some(ptest_sample(2, 100, 80))
+        assert run.next() == .None
+
+        let (decoded, torn): (Vec<std.perf.PairedSample>, bool) = std.perf.paired_decode_log(std.sys.Fs.read_text(log)?, 3)?
+        assert !torn && decoded.len() == 3
+        assert decoded[0].cand_ns == 90 && decoded[1].cand_ns == 85 && decoded[2].cand_ns == 80
+
+        let reopened: std.perf.PairedRun = std.perf.PairedRun.open(std.perf.PairedConfig {
+            pairs: 3,
+            warmup_pairs: 0,
+            checkpoint: .Some(log),
+        })?
+        assert reopened.next() == .None && reopened.samples().len() == 3
+
+        // When rollback itself fails, the primary write or close error is preserved and run does not advance.
+        let r_pt: std.perf.PairedRun = std.perf.PairedRun.open(std.perf.PairedConfig {
+            pairs: 1,
+            warmup_pairs: 0,
+            checkpoint: .Some("/pt.jsonl"),
+        })?
+        assert (provide { PartialWriteAndTruncateFailFs } { ptest_record_io_kind(mut r_pt, 10, 9) }) == .Some(std.sys.IoKind.BrokenPipe)
+        assert r_pt.next() == .Some(ptest_slot(std.perf.PairPhase.Timed, 0))
+
+        let r_cr: std.perf.PairedRun = std.perf.PairedRun.open(std.perf.PairedConfig {
+            pairs: 1,
+            warmup_pairs: 0,
+            checkpoint: .Some("/cr.jsonl"),
+        })?
+        assert (provide { FailCloseAndReopenFs } { ptest_record_io_kind(mut r_cr, 10, 9) }) == .Some(std.sys.IoKind.TimedOut)
+        assert r_cr.next() == .Some(ptest_slot(std.perf.PairPhase.Timed, 0))
+    }
+}
+
+/// The live holder `try_acquire` met, or `None` when it took (and gave back) the lock.
+priv fn ptest_busy_holder(dir: str, owner: str, cfg: std.perf.EpochLockConfig) -> Option<std.perf.EpochRecord> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.perf.LockLost } {
+    try {
+        let l: std.perf.EpochLock = std.perf.EpochLock.try_acquire(dir, owner, cfg)?
+        std.perf.EpochLock.release(move l)?
+        .None
+    } catch {
+        std.perf.LockBusy { holder } => .Some(holder),
+        e => fail e,
+    }
+}
+
+/// How renewing `l` was refused, or `None` when it renewed or failed otherwise.
+priv fn ptest_renew_lost(mut l: std.perf.EpochLock) -> Option<std.perf.LockLost> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        l.renew()?
+        .None
+    } catch {
+        std.perf.LockLost { epoch, top } => .Some(std.perf.LockLost { epoch, top }),
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Whether renewing `l` failed `Invalid`.
+priv fn ptest_renew_invalid(mut l: std.perf.EpochLock) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        l.renew()?
+        false
+    } catch {
+        std.perf.LockLost { .. } => false,
+        std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Invalid,
+    }
+}
+
+/// Whether taking the lock in `dir` failed `Invalid`; a lock it did take is given back.
+priv fn ptest_acquire_invalid(dir: str, owner: str, cfg: std.perf.EpochLockConfig) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let l: std.perf.EpochLock = std.perf.EpochLock.try_acquire(dir, owner, cfg)?
+        std.perf.EpochLock.release_quiet(move l)
+        false
+    } catch {
+        std.perf.LockBusy { .. } => false,
+        std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Invalid,
+    }
+}
+
+/// How releasing `l` was refused, or `None` when it released cleanly or failed otherwise.
+priv fn ptest_lost(move l: std.perf.EpochLock) -> Option<std.perf.LockLost> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        std.perf.EpochLock.release(move l)?
+        .None
+    } catch {
+        std.perf.LockLost { epoch, top } => .Some(std.perf.LockLost { epoch, top }),
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn ptest_lock_files(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(".lock") { n += 1 }
+    }
+    n
+}
+
+/// Contention, release and the climbing epoch, under whichever `Fs` and `Clock` are provided.
+priv fn ptest_contend(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.perf.LockBusy, std.perf.LockLost } {
+    let cfg: std.perf.EpochLockConfig = std.perf.EpochLockConfig {}
+    assert std.perf.EpochLock.peek(dir)? == .None
+    let a: std.perf.EpochLock = std.perf.EpochLock.try_acquire(dir, "agent-a", cfg)?
+    let a_epoch: u64 = a.epoch()
+    let busy: Option<std.perf.EpochRecord> = {
+        errdefer std.perf.EpochLock.release_quiet(move a)
+        ptest_busy_holder(dir, "agent-b", cfg)?
+    }
+    std.perf.EpochLock.release(move a)?
+    assert a_epoch == 1
+    let .Some(holder) = busy else { assert false; return }
+    assert holder.owner == "agent-a" && holder.epoch == 1 && holder.state == std.perf.EpochState.Held
+    let after: Option<std.perf.EpochRecord> = std.perf.EpochLock.peek(dir)?
+    let .Some(released) = after else { assert false; return }
+    assert released.epoch == 1 && released.state == std.perf.EpochState.Released
+
+    let b: std.perf.EpochLock = std.perf.EpochLock.try_acquire(dir, "agent-b", cfg)?
+    let b_epoch: u64 = b.epoch()
+    let refused: Option<std.perf.EpochRecord> = {
+        errdefer std.perf.EpochLock.release_quiet(move b)
+        ptest_busy_holder(dir, "agent-a", cfg)?
+    }
+    std.perf.EpochLock.release(move b)?
+    assert b_epoch == 2
+    assert refused != .None
+    for want in 3..7 {
+        let c: std.perf.EpochLock = std.perf.EpochLock.try_acquire(dir, "agent-c", cfg)?
+        let c_epoch: u64 = c.epoch()
+        std.perf.EpochLock.release(move c)?
+        assert c_epoch == want
+    }
+    assert ptest_lock_files(dir)? == 1
+}
+
+test "a second owner is refused while the first holds the lock and the epoch climbs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        ptest_contend("/bench-lock")?
+    }
+}
+
+test "the epoch lock serializes owners in a real temporary directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("perf-epoch-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        ptest_contend(tmp.join("lock")?)?
+    }
+}
+
+test "a stale holder is reclaimed with the next epoch and learns it lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let cfg: std.perf.EpochLockConfig = std.perf.EpochLockConfig { stale_after_ns: 1_000 }
+        let a: std.perf.EpochLock = std.perf.EpochLock.try_acquire("/l", "agent-a", cfg)?
+        let b: std.perf.EpochLock = {
+            errdefer std.perf.EpochLock.release_quiet(move a)
+            std.sys.Clock.Test.advance(std.time.nanos(999))
+            assert ptest_busy_holder("/l", "agent-b", cfg)? != .None
+            std.sys.Clock.Test.advance(std.time.nanos(1))
+            std.perf.EpochLock.try_acquire("/l", "agent-b", cfg)?
+        }
+        let lost: Option<std.perf.LockLost> = ptest_lost(move a)
+        let files: u64 = {
+            errdefer std.perf.EpochLock.release_quiet(move b)
+            ptest_lock_files("/l")?
+        }
+        assert b.epoch() == 2
+        std.perf.EpochLock.release(move b)?
+        assert files == 1
+        assert lost == .Some(std.perf.LockLost { epoch: 1, top: .Some(2) })
+    }
+}
+
+test "renew restarts the stale timeout" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let cfg: std.perf.EpochLockConfig = std.perf.EpochLockConfig { stale_after_ns: 1_000 }
+        let a: std.perf.EpochLock = std.perf.EpochLock.try_acquire("/l", "agent-a", cfg)?
+        let busy: Option<std.perf.EpochRecord> = {
+            errdefer std.perf.EpochLock.release_quiet(move a)
+            std.sys.Clock.Test.advance(std.time.nanos(900))
+            a.renew()?
+            std.sys.Clock.Test.advance(std.time.nanos(900))
+            ptest_busy_holder("/l", "agent-b", cfg)?
+        }
+        std.perf.EpochLock.release(move a)?
+        assert busy != .None
+    }
+}
+
+test "a holder from before a clock reset and an unreadable record are both reclaimable" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let cfg: std.perf.EpochLockConfig = std.perf.EpochLockConfig {}
+        std.sys.Fs.make_dir_all("/l")?
+        let future: std.perf.EpochRecord = std.perf.EpochRecord { epoch: 4, owner: "old-boot", since_ns: 5_000, state: std.perf.EpochState.Held }
+        std.sys.Fs.write(std.path.join("/l", std.perf.epoch_lock_name(4)), std.bytes.of_str(std.json.encode<std.perf.EpochRecord>(future)))?
+        let a: std.perf.EpochLock = std.perf.EpochLock.try_acquire("/l", "agent-a", cfg)?
+        assert a.epoch() == 5
+        std.perf.EpochLock.release(move a)?
+        std.sys.Fs.write(std.path.join("/l", std.perf.epoch_lock_name(9)), std.bytes.of_str("garbage"))?
+        let b: std.perf.EpochLock = std.perf.EpochLock.try_acquire("/l", "agent-b", cfg)?
+        assert b.epoch() == 10
+        let files: u64 = {
+            errdefer std.perf.EpochLock.release_quiet(move b)
+            ptest_lock_files("/l")?
+        }
+        std.perf.EpochLock.release(move b)?
+        assert files == 1
+    }
+}
+
+test "a late publish under an epoch older than the top is withdrawn" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        let top: std.perf.EpochRecord = std.perf.EpochRecord { epoch: 3, owner: "winner", since_ns: 0, state: std.perf.EpochState.Held }
+        assert elock_publish("/l", top)?
+        let late: std.perf.EpochRecord = std.perf.EpochRecord { epoch: 2, owner: "late", since_ns: 0, state: std.perf.EpochState.Held }
+        assert !elock_publish("/l", late)?
+        let again: std.perf.EpochRecord = std.perf.EpochRecord { epoch: 3, owner: "twin", since_ns: 0, state: std.perf.EpochState.Held }
+        assert !elock_publish("/l", again)?
+        let names: Vec<std.sys.DirEntry> = std.sys.Fs.list("/l")?
+        assert names.len() == 1 && names[0].name == std.perf.epoch_lock_name(3)
+        let .Some(held) = std.perf.EpochLock.peek("/l")? else { assert false; return }
+        assert held.owner == "winner"
+    }
+}
+
+test "renew takes the next epoch and fails LockLost once another owner published it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let cfg: std.perf.EpochLockConfig = std.perf.EpochLockConfig {}
+        let a: std.perf.EpochLock = std.perf.EpochLock.try_acquire("/l", "agent-a", cfg)?
+        let renewed: Option<std.perf.LockLost> = ptest_renew_lost(mut a)
+        let renewed_epoch: u64 = a.epoch()
+        let files: u64 = {
+            errdefer std.perf.EpochLock.release_quiet(move a)
+            ptest_lock_files("/l")?
+        }
+        let other: std.perf.EpochRecord = std.perf.EpochRecord { epoch: 3, owner: "agent-b", since_ns: 0, state: std.perf.EpochState.Held }
+        let published: bool = {
+            errdefer std.perf.EpochLock.release_quiet(move a)
+            elock_publish("/l", other)?
+        }
+        let lost: Option<std.perf.LockLost> = ptest_renew_lost(mut a)
+        let kept_epoch: u64 = a.epoch()
+        let released: Option<std.perf.LockLost> = ptest_lost(move a)
+        assert renewed == .None && renewed_epoch == 2
+        assert files == 1
+        assert published
+        assert lost == .Some(std.perf.LockLost { epoch: 2, top: .Some(3) })
+        assert kept_epoch == 2
+        assert released == .Some(std.perf.LockLost { epoch: 2, top: .Some(3) })
+        let .Some(held) = std.perf.EpochLock.peek("/l")? else { assert false; return }
+        assert held.owner == "agent-b" && held.epoch == 3
+    }
+}
+
+test "the last epoch a name can carry fails Invalid instead of overflowing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let cfg: std.perf.EpochLockConfig = std.perf.EpochLockConfig {}
+        std.sys.Fs.make_dir_all("/max")?
+        std.sys.Fs.write(std.path.join("/max", std.perf.epoch_lock_name(18_446_744_073_709_551_615)), std.bytes.of_str("garbage"))?
+        assert ptest_acquire_invalid("/max", "agent-a", cfg)
+
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.Fs.write(std.path.join("/l", std.perf.epoch_lock_name(18_446_744_073_709_551_614)), std.bytes.of_str("garbage"))?
+        let a: std.perf.EpochLock = std.perf.EpochLock.try_acquire("/l", "agent-a", cfg)?
+        let a_epoch: u64 = a.epoch()
+        let refused: bool = ptest_renew_invalid(mut a)
+        std.perf.EpochLock.release(move a)?
+        assert a_epoch == 18_446_744_073_709_551_615
+        assert refused
+        assert ptest_acquire_invalid("/l", "agent-b", cfg)
+    }
+}
+
+test "a publish never opens or links a claim another contender left under the same name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        let theirs: std.perf.EpochRecord = std.perf.EpochRecord { epoch: 3, owner: "theirs", since_ns: 0, state: std.perf.EpochState.Held }
+        let theirs_text: str = std.json.encode<std.perf.EpochRecord>(theirs)
+        let planted: str = std.path.join("/l", "${elock_digits(3)}.claim-0-0")
+        std.sys.Fs.write(planted, std.bytes.of_str(theirs_text))?
+        let mine: std.perf.EpochRecord = std.perf.EpochRecord { epoch: 3, owner: "mine", since_ns: 0, state: std.perf.EpochState.Held }
+        assert elock_publish("/l", mine)?
+        let .Some(held) = std.perf.EpochLock.peek("/l")? else { assert false; return }
+        assert held.owner == "mine"
+        assert std.sys.Fs.read_text(planted)? == theirs_text
+        assert ptest_lock_files("/l")? == 1
+    }
+}
+
+/// Pauses the first caller right after its first clock read (`100`) while a second contender
+/// advances the clock to `150` and acquires epoch 1 on `/l`.
+priv layer EpochRaceFs: std.sys.Fs needs { std.sys.Fs, std.sys.Clock.TestControl } {
+    fn temp_seed(leaf: str) -> (i32, u64) {
+        if std.sys.Clock.Test.reading() == 100 {
+            std.sys.Clock.Test.advance(std.time.nanos(50))
+            let holder: std.perf.EpochRecord = std.perf.EpochRecord {
+                epoch: 1,
+                owner: "agent-b",
+                since_ns: 150,
+                state: std.perf.EpochState.Held,
+            }
+            let published: bool = try {
+                elock_publish("/l", holder)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !published { std.sys.Clock.Test.reset() }
+        }
+        std.sys.Fs.temp_seed(leaf)
+    }
+    ..
+}
+
+test "a caller paused after reading the clock fails LockBusy when another contender acquires" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(100))
+        let cfg: std.perf.EpochLockConfig = std.perf.EpochLockConfig { stale_after_ns: 1_000 }
+        let busy: Option<std.perf.EpochRecord> = provide { EpochRaceFs } {
+            ptest_busy_holder("/l", "agent-a", cfg)?
+        }
+        let .Some(holder) = busy else { assert false; return }
+        assert holder.owner == "agent-b" && holder.epoch == 1 && holder.since_ns == 150
+        assert holder.state == std.perf.EpochState.Held
+        assert std.sys.Clock.Test.reading() == 150
+        let .Some(held) = std.perf.EpochLock.peek("/l")? else { assert false; return }
+        assert held == holder
+        assert ptest_lock_files("/l")? == 1
+    }
+}
+
+priv struct PtestFile {
+    priv name: str
+    priv body: str
+}
+
+/// Checks that `try_acquire` and `renew` prune stale exact lock/claim files while preserving every
+/// unrelated sibling with its original bytes intact.
+priv fn ptest_assert_prune_exact(dir: str, strict_names: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.perf.LockBusy, std.perf.LockLost } {
+    std.sys.Fs.make_dir_all(dir)?
+    let kept: Vec<PtestFile> = [
+        PtestFile { name: "00000000000000000000.csv", body: "a,b\n1,2\n" },
+        PtestFile { name: "00000000000000000000.lock.bak", body: "bak" },
+        PtestFile { name: "00000000000000000000.lock.tmp", body: "lock-tmp" },
+        PtestFile { name: "00000000000000000000.claim", body: "bare-claim" },
+        PtestFile { name: "00000000000000000000.claim.tmp", body: "claim-tmp" },
+        PtestFile { name: "00000000000000000000.claim-1", body: "one-num" },
+        PtestFile { name: "00000000000000000000.claim-12-", body: "empty-nonce" },
+        PtestFile { name: "00000000000000000000.claim--1", body: "neg-only" },
+        PtestFile { name: "00000000000000000000.claim-1--2", body: "neg-nonce" },
+        PtestFile { name: "00000000000000000000.claim-1-2.tmp", body: "claim-suffix" },
+        PtestFile { name: "00000000000000000000.claim-1-2-3", body: "extra-dash" },
+        PtestFile { name: "00000000000000000000.claim-01-2", body: "lead-zero-pid" },
+        PtestFile { name: "00000000000000000000.claim-1-02", body: "lead-zero-nonce" },
+        PtestFile { name: "00000000000000000000.claim--0-1", body: "neg-zero" },
+        PtestFile { name: "00000000000000000000.claim-+1-2", body: "plus-pid" },
+        PtestFile { name: "00000000000000000000.claim-1-+2", body: "plus-nonce" },
+        PtestFile { name: "00000000000000000000.claim-abc-2", body: "alpha-pid" },
+        PtestFile { name: "00000000000000000000.claim-2147483648-0", body: "pid-overflow" },
+        PtestFile { name: "00000000000000000000.claim--2147483649-0", body: "pid-underflow" },
+        PtestFile { name: "00000000000000000000.claim-1-18446744073709551616", body: "nonce-overflow" },
+        PtestFile { name: "0000000000000000000.lock", body: "short-digits" },
+        PtestFile { name: "000000000000000000000.lock", body: "long-digits" },
+        PtestFile { name: "00000000000000000001.csv", body: "ep1-csv" },
+        PtestFile { name: "18446744073709551615.csv", body: "max-csv" },
+        PtestFile { name: "99999999999999999999.csv", body: "over-csv" },
+        PtestFile { name: "18446744073709551616.claim-0-0", body: "over-epoch-claim" },
+        PtestFile { name: "18446744073709551615.claim-0-0", body: "max-claim" },
+    ]
+    if strict_names {
+        kept.push(PtestFile { name: "00000000000000000000.", body: "empty-suffix" })
+        kept.push(PtestFile { name: "00000000000000000000.LOCK", body: "upper-lock" })
+    }
+    for f in kept {
+        std.sys.Fs.write(std.path.join(dir, f.name), std.bytes.of_str(f.body))?
+    }
+    let stale_lock: str = std.path.join(dir, std.perf.epoch_lock_name(0))
+    let stale_rec: std.perf.EpochRecord = std.perf.EpochRecord {
+        epoch: 0,
+        owner: "old-owner",
+        since_ns: 0,
+        state: std.perf.EpochState.Released,
+    }
+    std.sys.Fs.write(stale_lock, std.bytes.of_str(std.json.encode<std.perf.EpochRecord>(stale_rec)))?
+    let stale_zero_claim: str = std.path.join(dir, "00000000000000000000.claim-0-0")
+    let stale_claim: str = std.path.join(dir, "00000000000000000000.claim-42-7")
+    let stale_max_claim: str = std.path.join(dir, "00000000000000000000.claim-2147483647-0")
+    let stale_neg_claim: str = std.path.join(dir, "00000000000000000000.claim--1-18446744073709551615")
+    let stale_min_claim: str = std.path.join(dir, "00000000000000000000.claim--2147483648-0")
+    let ep1_claim: str = std.path.join(dir, "00000000000000000001.claim-9-3")
+    std.sys.Fs.write(stale_zero_claim, std.bytes.of_str("zero-claim"))?
+    std.sys.Fs.write(stale_claim, std.bytes.of_str("claim"))?
+    std.sys.Fs.write(stale_max_claim, std.bytes.of_str("max-claim"))?
+    std.sys.Fs.write(stale_neg_claim, std.bytes.of_str("neg-claim"))?
+    std.sys.Fs.write(stale_min_claim, std.bytes.of_str("min-claim"))?
+    std.sys.Fs.write(ep1_claim, std.bytes.of_str("ep1-claim"))?
+
+    let cfg: std.perf.EpochLockConfig = std.perf.EpochLockConfig {}
+    let l: std.perf.EpochLock = std.perf.EpochLock.try_acquire(dir, "agent-a", cfg)?
+    let ep1: u64 = l.epoch()
+    let (all_stale_gone, ep1_claim_kept): (bool, bool) = {
+        errdefer std.perf.EpochLock.release_quiet(move l)
+        let gone: bool = !std.sys.Fs.exists(stale_lock)?
+            && !std.sys.Fs.exists(stale_zero_claim)?
+            && !std.sys.Fs.exists(stale_claim)?
+            && !std.sys.Fs.exists(stale_max_claim)?
+            && !std.sys.Fs.exists(stale_neg_claim)?
+            && !std.sys.Fs.exists(stale_min_claim)?
+        let kept_same: bool = std.sys.Fs.exists(ep1_claim)?
+        l.renew()?
+        (gone, kept_same)
+    }
+    let ep2: u64 = l.epoch()
+    std.perf.EpochLock.release(move l)?
+    assert ep1 == 1 && ep2 == 2
+    assert all_stale_gone
+    // Same-epoch claim is not older than keep=1 until renew advances to epoch 2.
+    assert ep1_claim_kept
+
+    assert !std.sys.Fs.exists(std.path.join(dir, std.perf.epoch_lock_name(1)))?
+    assert !std.sys.Fs.exists(ep1_claim)?
+    assert std.sys.Fs.exists(std.path.join(dir, std.perf.epoch_lock_name(2)))?
+    for f in kept {
+        let path: str = std.path.join(dir, f.name)
+        assert std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read_text(path)? == f.body
+    }
+}
+
+test "pruning removes only stale exact lock and claim files in memory and on disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        ptest_assert_prune_exact("/l", true)?
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("perf-epoch-prune")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // Skip trailing-dot and uppercase-LOCK entries on SystemFs (Windows strips trailing dots;
+        // macOS and Windows are case-insensitive, so .LOCK would alias the pruned .lock file).
+        ptest_assert_prune_exact(tmp.join("lock")?, false)?
+
+        // Acquire beside only zero- and max-prefixed CSVs: epoch 1 wins and every CSV survives.
+        let csv_dir: str = tmp.join("csv-only")?
+        std.sys.Fs.make_dir_all(csv_dir)?
+        let zero_csv: str = std.path.join(csv_dir, "00000000000000000000.csv")
+        let high_csv: str = std.path.join(csv_dir, "99999999999999999999.csv")
+        std.sys.Fs.write(zero_csv, std.bytes.of_str("keep-zero"))?
+        std.sys.Fs.write(high_csv, std.bytes.of_str("keep-high"))?
+        let l: std.perf.EpochLock = std.perf.EpochLock.try_acquire(csv_dir, "agent-a", std.perf.EpochLockConfig {})?
+        let ep: u64 = l.epoch()
+        std.perf.EpochLock.release(move l)?
+        assert ep == 1
+        assert std.sys.Fs.read_text(zero_csv)? == "keep-zero"
+        assert std.sys.Fs.read_text(high_csv)? == "keep-high"
+    }
+}

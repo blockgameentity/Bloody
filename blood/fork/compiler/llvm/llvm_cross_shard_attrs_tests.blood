@@ -1,0 +1,1429 @@
+/// Cross-shard LLVM function effect attributes: a pure or read-only callee states its proved
+/// `memory(...)` / `nofree nosync` / `willreturn mustprogress` attributes on the declaration a
+/// caller emits, an impure, trapping, looping or recursively recrossing callee states none (or no
+/// `willreturn`), the caller's own line consumes the same summary, and real `clang -O3` accepts
+/// every module.
+namespace compiler;
+
+priv fn csa_own_fn(
+    def: u32, params: Vec<BirParam>, slots: Vec<BirSlot>, ret: u32,
+    reg_types: Vec<u32>, borrowed_regs: Vec<bool>, blocks: Vec<BirBlock>,
+) -> BirFunction {
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let borrowed = RcFlags { borrowed: true, needs_zero: false }
+    let slot_flags: Vec<RcFlags> = []
+    for s in slots {
+        slot_flags.push(if s.kind is BirSlotKind.ParamBorrow || s.kind is BirSlotKind.ParamInout { borrowed } else { no_rc })
+    }
+    let reg_flags: Vec<RcFlags> = []
+    for i in 0..reg_types.len() {
+        let is_borrowed = if i < borrowed_regs.len() { borrowed_regs[i] } else { false }
+        reg_flags.push(if is_borrowed { borrowed } else { no_rc })
+    }
+    let blocks_own: Vec<BlockOwnership> = []
+    for b in blocks {
+        let inst_own = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+        blocks_own.push(BlockOwnership { dead_on_entry: [], entry: [], insts: Vec.filled(b.insts.len(), inst_own) })
+    }
+    BirFunction {
+        counted: Option.Some(FnOwnership { regs: reg_flags, slots: slot_flags, blocks: blocks_own }),
+        def, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: params.clone(), return_type: ret, slots: slots.clone(), reg_types: reg_types.clone(), blocks: blocks.clone(),
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+}
+
+priv fn csa_wire(m: BirModule) -> BirWire {
+    BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m.clone(), library: Option<AbiPlan>.None }
+}
+
+pub fn csa_pure_caller_input() -> UnitInput fails { Malformed, BodyGap } {
+    let w = three_fn_wire(7, true)
+    fixture_with_syms(fixture_unit_input(w, 1, StepCount.Off, false)?, 2, test_fn_syms("csa_pure", Option<str>.None)?)?
+}
+
+/// A caller (def 0) calling a read-only callee (def 1) that binds a string constant and measures
+/// its length.
+pub fn csa_read_wire() -> BirWire {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0x6101), tcallee(0x6102)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Str]
+    m.names = [BirName { def: 0, name: "csa.read_caller" }, BirName { def: 1, name: "csa.read_callee" }]
+    let callee = csa_own_fn(1, [], [], 1, [2, 1], [true, false],
+        [quiet_block(0, [
+            quiet_inst(BirOp.StrConst { dst: 0, value: "ab" }),
+            quiet_inst(BirOp.StrLen { dst: 1, src: 0 }),
+        ], BirTerminator.Return { value: 1, origin: Option<u32>.None })])
+    let caller = csa_own_fn(0, [], [], 1, [1], [],
+        [quiet_block(0, [
+            quiet_inst(BirOp.Call { dst: 0, callee: 1, args: [] }),
+        ], BirTerminator.Return { value: 0, origin: Option<u32>.None })])
+    m.functions = [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee }]
+    csa_wire(m)
+}
+
+/// One caller (def 0) and one callee (def 1) whose body the test states.
+pub fn csa_callee_wire(callee: BirFunction) -> BirWire {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0x6201), tcallee(0x6202)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64)]
+    m.names = [BirName { def: 0, name: "csa.caller" }, BirName { def: 1, name: "csa.callee" }]
+    let caller = csa_own_fn(0, [], [], 0, [0], [],
+        [quiet_block(0, [
+            quiet_inst(BirOp.Call { dst: 0, callee: 1, args: [] }),
+        ], BirTerminator.Return { value: 0, origin: Option<u32>.None })])
+    m.functions = [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee.clone() }]
+    csa_wire(m)
+}
+
+pub fn csa_caller_input_for(callee: BirFunction) -> UnitInput fails { Malformed, BodyGap } {
+    let w = csa_callee_wire(callee)
+    let inp = fixture_unit_input(w, 0, StepCount.Off, false)?
+    fixture_with_syms(inp, 1, test_fn_syms("csa_callee", Option<str>.None)?)?
+}
+
+/// The memory class a caller assigns to a cross-shard call to `callee`, read from the unit-input
+/// stub's effect summary the way emission does.
+priv fn csa_call_class_for(callee: BirFunction) -> FnMemory fails { Malformed, BodyGap } {
+    let caller_in = csa_caller_input_for(callee)?
+    let module = unit_input_module(caller_in.clone(), caller_in.function.clone())
+    let caller_fn = module.functions[0].function
+    let key = caller_in.callees[0].def
+    let memo = emit_memo(module)
+    let seen: Vec<u32> = Vec.new()
+    call_memory_class(module, mut memo, caller_fn, .Checked, .Off, key, [], mut seen)
+}
+
+/// Two callees calling each other (def 1 <-> def 2), plus a caller def 0 calling def 1.
+pub fn csa_mutual_wire() -> BirWire {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0x6301), tcallee(0x6302), tcallee(0x6303)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64)]
+    m.names = [BirName { def: 0, name: "csa.mcall" }, BirName { def: 1, name: "csa.ma" }, BirName { def: 2, name: "csa.mb" }]
+    let ma = csa_own_fn(1, [], [], 1, [1], [],
+        [quiet_block(0, [quiet_inst(BirOp.Call { dst: 0, callee: 2, args: [] })], BirTerminator.Return { value: 0, origin: Option<u32>.None })])
+    let mb = csa_own_fn(2, [], [], 1, [1], [],
+        [quiet_block(0, [quiet_inst(BirOp.Call { dst: 0, callee: 1, args: [] })], BirTerminator.Return { value: 0, origin: Option<u32>.None })])
+    let caller = csa_own_fn(0, [], [], 1, [1], [],
+        [quiet_block(0, [quiet_inst(BirOp.Call { dst: 0, callee: 1, args: [] })], BirTerminator.Return { value: 0, origin: Option<u32>.None })])
+    m.functions = [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: ma }, BirFunctionEntry { def: 2, function: mb }]
+    csa_wire(m)
+}
+
+priv fn csa_clang_o3(what: str, ir: str) needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let cc = ir_judge_cc()
+    assert cc != ""
+    let dir = std.os.temp_dir("/tmp", "blood-cross-attrs")?
+    shard_test_write("$dir/$what.ll", ir)?
+    let cmd = std.sys.command(cc)
+    let triple = ir_judge_triple(ir)
+    if triple != "" { std.sys.arg(mut cmd, "--target=$triple") }
+    for arg in ["-x", "ir", "-Werror", "-Wno-override-module", "-O3", "-c", "$dir/$what.ll", "-o", ir_judge_null_out()] { std.sys.arg(mut cmd, arg) }
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    std.os.remove_all(dir)?
+    if !(out.status is std.sys.Exit.Code { code: 0 }) || out.stderr.len != 0 {
+        std.os.print("clang -O3 rejected $what.ll\n")?
+        std.os.print(out.stderr)?
+        assert false
+    }
+}
+
+/// A pure cross-shard callee states `memory(none) willreturn mustprogress` on the caller's
+/// declaration, the caller's own definition earns it too, and `clang -O3` accepts both modules.
+test "a pure cross-shard callee declares memory(none) willreturn and its caller consumes it" {
+    let caller_in = csa_pure_caller_input()?
+    let caller_ir = emit_fn_unit(caller_in.clone())?
+    assert caller_ir.contains("declare hidden fastcc noundef i64 @bfn_csa_pure() memory(none) willreturn mustprogress #0\n")
+    assert caller_ir.contains("define hidden fastcc noundef i8 @blood$")
+    let caller_line = for line in caller_ir.split("\n") { if line.starts_with("define hidden fastcc noundef i8 @blood$") { break line } } else { "" }
+    assert caller_line.contains("memory(none) willreturn mustprogress #0 {")
+
+    let module = unit_input_module(caller_in.clone(), caller_in.function.clone())
+    let caller_fn = module.functions[0].function
+    let key = caller_in.callees[0].def
+    let memo = emit_memo(module)
+    let seen: Vec<u32> = Vec.new()
+    assert call_memory_class(
+        module, mut memo, caller_fn, .Checked, .Off, key, [], mut seen,
+    ) is .None
+
+    provide { std.os.Libc } {
+        csa_clang_o3("csa_pure_caller", caller_ir)?
+        let callee_ir = emit_fn_unit(fixture_with_syms(fixture_unit_input(three_fn_wire(7, true), 2, StepCount.Off, false)?, 2, test_fn_syms("csa_pure", Option<str>.None)?)?)?
+        csa_clang_o3("csa_pure_callee", callee_ir)?
+    }
+}
+
+/// A callee that only reads a static string literal declares `nofree nosync memory(read)
+/// willreturn mustprogress`; the caller's call class stays `Reads`.
+test "a read-only cross-shard callee declares memory read and clang -O3 accepts the declaration" {
+    let w = csa_read_wire()
+    let caller_in = fixture_with_syms(fixture_unit_input(w, 0, StepCount.Off, false)?, 1, test_fn_syms("csa_read", Option<str>.None)?)?
+    let ir = emit_fn_unit(caller_in.clone())?
+    let decl = for line in ir.split("\n") { if line.starts_with("declare hidden fastcc noundef i64 @bfn_csa_read(") { break line } } else { "" }
+    assert decl.len > 0 && decl.contains(") nofree nosync memory(read) willreturn mustprogress #0")
+    let module = unit_input_module(caller_in.clone(), caller_in.function.clone())
+    let caller_fn = module.functions[0].function
+    let key = caller_in.callees[0].def
+    let memo = emit_memo(module)
+    let seen: Vec<u32> = Vec.new()
+    assert call_memory_class(
+        module, mut memo, caller_fn, .Checked, .Off, key, [], mut seen,
+    ) is .Reads
+    provide { std.os.Libc } { csa_clang_o3("csa_read_caller", ir)? }
+}
+
+/// A callee that only loops keeps `memory(none)` but withholds `willreturn`; a callee that
+/// traps states neither; a callee that runs an impure op states neither.
+test "a looping, trapping or impure cross-shard callee never over-claims its attributes" {
+    let looping = csa_own_fn(1, [], [], 0, [0], [],
+        [
+            quiet_block(0, [quiet_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })], BirTerminator.Jump { target: 1 }),
+            quiet_block(1, [quiet_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })], BirTerminator.Jump { target: 0 }),
+        ])
+    let loop_ir = emit_fn_unit(csa_caller_input_for(looping)?)?
+    assert loop_ir.contains("declare hidden fastcc i8 @bfn_csa_callee() memory(none) #0\n")
+    assert !loop_ir.contains("willreturn")
+
+    let trapping = csa_own_fn(1, [], [], 0, [0], [],
+        [quiet_block(0, [], BirTerminator.Trap { kind: BirTrapKind.IntegerOverflow, origin: Option<u32>.None })])
+    let trap_ir = emit_fn_unit(csa_caller_input_for(trapping)?)?
+    let trap_decl = for line in trap_ir.split("\n") { if line.starts_with("declare hidden fastcc i8 @bfn_csa_callee()") { break line } } else { "" }
+    assert trap_decl.len > 0 && !trap_decl.contains("memory(") && !trap_decl.contains("nofree") && !trap_decl.contains("willreturn")
+
+    let impure = csa_own_fn(1, [], [], 0, [1, 1, 0], [],
+        [quiet_block(0, [
+            quiet_inst(BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 } }),
+            quiet_inst(BirOp.BlackBox { dst: 1, ty: 1, src: 0 }),
+            quiet_inst(BirOp.Const { dst: 2, value: BirLiteral.Unit }),
+        ], BirTerminator.Return { value: 2, origin: Option<u32>.None })])
+    let impure_ir = emit_fn_unit(csa_caller_input_for(impure)?)?
+    let impure_decl = for line in impure_ir.split("\n") { if line.starts_with("declare hidden fastcc i8 @bfn_csa_callee()") { break line } } else { "" }
+    assert impure_decl.len > 0 && !impure_decl.contains("memory(") && !impure_decl.contains("nofree") && !impure_decl.contains("willreturn")
+
+    // A loop keeps its memory class but not willreturn; a trap or impure body keeps neither.
+    assert csa_call_class_for(looping)? is FnMemory.None
+    assert csa_call_class_for(trapping)? is FnMemory.Impure
+    assert csa_call_class_for(impure)? is FnMemory.Impure
+}
+
+/// Mutual recursion across shards is a call cycle: neither callee claims memory or willreturn,
+/// and a caller's `call_memory_class` keeps the cross-shard call `Impure`.
+test "mutual recursion across shards claims no effect and its call stays Impure" {
+    let w = csa_mutual_wire()
+    let caller_in = fixture_with_syms(fixture_unit_input(w, 0, StepCount.Off, false)?, 1, test_fn_syms("csa_mutual", Option<str>.None)?)?
+    let ir = emit_fn_unit(caller_in.clone())?
+    let decl = for line in ir.split("\n") { if line.starts_with("declare hidden fastcc noundef i64 @bfn_csa_mutual()") { break line } } else { "" }
+    assert decl.len > 0 && !decl.contains("memory(") && !decl.contains("nofree") && !decl.contains("willreturn")
+
+    let module = unit_input_module(caller_in.clone(), caller_in.function.clone())
+    let caller_fn = module.functions[0].function
+    let key = caller_in.callees[0].def
+    let memo = emit_memo(module)
+    let seen: Vec<u32> = Vec.new()
+    assert call_memory_class(
+        module, mut memo, caller_fn, .Checked, .Off, key, [], mut seen,
+    ) is .Impure
+    provide { std.os.Libc } { csa_clang_o3("csa_mutual_caller", ir)? }
+}
+
+
+/// A minimal module holding one counted function over `types`, for effect-summary tests.
+priv fn csa_effect_only_module(types: Vec<BirTypeNode>, f: BirFunction) -> BirModule {
+    let m = empty_module()
+    m.refs = [tcallee(0x6501)]
+    m.types = types.clone()
+    m.names = [BirName { def: 0, name: "csa.effect" }]
+    m.functions = [BirFunctionEntry { def: 0, function: f.clone() }]
+    m
+}
+
+/// A caller at `arg_ty` (zero, one or two thin view levels over `view str`) passing its whole
+/// parameter to a pure callee whose parameter is `view str`.
+priv fn csa_view_peel_wire(arg_ty: u32) -> BirWire {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0x6601), tcallee(0x6602)]
+    m.types = [
+        BirTypeNode.Unit, // 0
+        ty_scalar(BirScalar.U64), // 1
+        BirTypeNode.Str, // 2
+        BirTypeNode.View { elem: 2 }, // 3: view str (pair base)
+        BirTypeNode.View { elem: 3 }, // 4: view (view str)
+        BirTypeNode.View { elem: 4 }, // 5: view (view (view str))
+    ]
+    m.names = [BirName { def: 0, name: "csa.view_caller" }, BirName { def: 1, name: "csa.view_len" }]
+    let callee = csa_own_fn(1, [BirParam { name: "t", slot: 0, ty: 3, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "t", ty: 3, kind: BirSlotKind.ParamBorrow }],
+        1, [1], [false],
+        [quiet_block(0, [quiet_inst(BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 } })],
+            BirTerminator.Return { value: 0, origin: Option<u32>.None })])
+    let caller = csa_own_fn(0, [BirParam { name: "s", slot: 0, ty: arg_ty, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "s", ty: arg_ty, kind: BirSlotKind.ParamBorrow }],
+        1, [1, arg_ty], [false, false],
+        [quiet_block(0, [
+            quiet_inst(BirOp.LoadPlace { dst: 1, place: BirPlace { root: 0, projections: [] } }),
+            quiet_inst(BirOp.Call { dst: 0, callee: 1, args: [BirCallArg.ByValue { reg: 1, convention: ParamConvention.Read }] }),
+        ], BirTerminator.Return { value: 0, origin: Option<u32>.None })])
+    m.functions = [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee }]
+    csa_wire(m)
+}
+
+/// A target-blind summary took the B64 ABI: `[view u64; 1]` returns in a register there, while
+/// wasm32 returns it through `sret`, so the body must claim neither memory nor willreturn.
+/// `([u8], u64)` is likewise not dense on B32, so an argmem-reading body there is `Impure`.
+test "body effect summary intersects B64 and B32 for [view u64; 1] and ([u8], u64)" {
+    let types_a: Vec<BirTypeNode> = [
+        BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.View { elem: 1 },
+        BirTypeNode.Array { elem: 2, len: 1 },
+    ]
+    let fa = csa_own_fn(0, [], [], 3, [3], [],
+        [quiet_block(0, [], BirTerminator.Return { value: 0, origin: Option<u32>.None })])
+    let own_a = fa.counted ?? fail NotFound {}
+    let ma = csa_effect_only_module(types_a, fa.clone())
+    let memo64a = emit_memo_at(ma.clone(), PtrWidth.B64)
+    let abi64a = for_function(ma.clone(), mut memo64a.abi, fa.clone())
+    let e64a = fn_effect_summary(ma.clone(), mut memo64a, fa.clone(), abi64a, own_a, BoundsPolicy.Checked, StepCount.Off)
+    assert e64a.memory is FnMemory.None
+    let sum_a = body_effect_summary(fa, ma.types)
+    assert sum_a.memory is FnMemory.Impure && !sum_a.willreturn
+    assert render_effect_attrs(sum_a) == ""
+
+    let types_b: Vec<BirTypeNode> = [
+        BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.U8),
+        BirTypeNode.Slice { elem: 2 }, BirTypeNode.Tuple { items: [3, 1] },
+    ]
+    let fb = csa_own_fn(0, [BirParam { name: "n", slot: 0, ty: 1, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "n", ty: 1, kind: BirSlotKind.ParamValue }],
+        4, [1], [false],
+        [quiet_block(0, [quiet_inst(BirOp.LoadPlace { dst: 0, place: BirPlace { root: 0, projections: [] } })],
+            BirTerminator.Return { value: 0, origin: Option<u32>.None })])
+    let own_b = fb.counted ?? fail NotFound {}
+    let mb = csa_effect_only_module(types_b, fb.clone())
+    let memo64b = emit_memo_at(mb.clone(), PtrWidth.B64)
+    let abi64b = for_function(mb.clone(), mut memo64b.abi, fb.clone())
+    let e64b = fn_effect_summary(mb.clone(), mut memo64b, fb.clone(), abi64b, own_b, BoundsPolicy.Checked, StepCount.Off)
+    assert e64b.memory is FnMemory.ArgRead
+    let sum_b = body_effect_summary(fb, mb.types)
+    assert sum_b.memory is FnMemory.Impure && !sum_b.willreturn
+    assert render_effect_attrs(sum_b) == ""
+}
+
+/// One thin-view peel through the caller's own parameter pointer reads `argmem` (never
+/// `memory(none)`); a two-level peel loads a pointer out of that memory first, so it is
+/// `memory(read)`, never `memory(argmem: read)`.
+test "a call peeling one thin view level is argmem and a deeper peel is memory read" {
+    let w1 = csa_view_peel_wire(4)
+    let f1 = w1.module.functions[0].function.clone()
+    assert fn_effect_of_module(w1.module, f1, BoundsPolicy.Checked, StepCount.Off).memory is FnMemory.ArgRead
+    let w2 = csa_view_peel_wire(5)
+    let f2 = w2.module.functions[0].function.clone()
+    assert fn_effect_of_module(w2.module, f2, BoundsPolicy.Checked, StepCount.Off).memory is FnMemory.Reads
+}
+
+/// A unit's type table can hold a struct its body never reaches; the pure body's cross-unit summary
+/// still states `memory(none) willreturn mustprogress` on the caller's declaration. A body reaching
+/// that struct through a `view` parameter claims nothing, since the struct's row is not at hand.
+test "a pure cross-unit body keeps memory(none) willreturn beside a struct it never reaches" {
+    let types: Vec<BirTypeNode> = [
+        BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Struct { def: 0 }, BirTypeNode.View { elem: 2 },
+    ]
+    let ret7: Vec<BirBlock> = [quiet_block(0, [quiet_inst(BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 } })],
+        BirTerminator.Return { value: 0, origin: Option<u32>.None })]
+    let pure = csa_own_fn(0, [], [], 1, [1], [], ret7)
+    assert !body_reaches_nominal(pure, types)
+    let sum = body_effect_summary(pure, types)
+    assert sum.memory is FnMemory.None && sum.willreturn
+    assert render_effect_attrs(sum) == "memory(none) willreturn mustprogress "
+
+    let reaching = csa_own_fn(0, [BirParam { name: "p", slot: 0, ty: 3, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "p", ty: 3, kind: BirSlotKind.ParamBorrow }], 1, [1], [false], ret7)
+    assert body_reaches_nominal(reaching, types)
+    let held = body_effect_summary(reaching, types)
+    assert held.memory is FnMemory.Impure && !held.willreturn
+    assert render_effect_attrs(held) == ""
+}
+
+/// A `@target`-restricted body (`target_mask != 255u8`) is cut to a `noreturn` stderr trap on
+/// excluded targets by `prune_target_blocks`, so target-independent summaries withhold both
+/// `memory(...)` and `willreturn mustprogress` so callers cannot hoist calls past OS guards.
+test "a target-restricted pure body claims no memory or willreturn effect summary" {
+    let types: Vec<BirTypeNode> = [BirTypeNode.Unit, ty_scalar(BirScalar.U64)]
+    let ret7: Vec<BirBlock> = [quiet_block(0, [quiet_inst(BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 } })],
+        BirTerminator.Return { value: 0, origin: Option<u32>.None })]
+    let all_targets = csa_own_fn(0, [], [], 1, [1], [], ret7)
+    assert all_targets.target_mask == 255u8
+    let m_all = csa_effect_only_module(types, all_targets)
+    let mod_all = fn_effect_of_module(m_all, all_targets, BoundsPolicy.Checked, StepCount.Off)
+    assert mod_all.memory is FnMemory.None && mod_all.willreturn
+    assert render_effect_attrs(mod_all) == "memory(none) willreturn mustprogress "
+    let body_all = body_effect_summary(all_targets, types)
+    assert body_all.memory is FnMemory.None && body_all.willreturn
+    assert render_effect_attrs(body_all) == "memory(none) willreturn mustprogress "
+
+    let linux_only = all_targets.clone()
+    linux_only.target_mask = 1u8
+    let m_linux = csa_effect_only_module(types, linux_only)
+    let mod_linux = fn_effect_of_module(m_linux, linux_only, BoundsPolicy.Checked, StepCount.Off)
+    assert mod_linux.memory is FnMemory.Impure && !mod_linux.willreturn
+    assert render_effect_attrs(mod_linux) == ""
+    let body_linux = body_effect_summary(linux_only, types)
+    assert body_linux.memory is FnMemory.Impure && !body_linux.willreturn
+    assert render_effect_attrs(body_linux) == ""
+}
+
+priv fn csa_def_line(ir: str, prefix: str, needle: str) -> str {
+    for line in ir.split("\n") { if line.starts_with(prefix) && line.contains(needle) { break line.clone() } } else { "" }
+}
+
+/// Cross-unit `body_nocapture` propagation on `mut buf<u64>` definitions (such as
+/// `std.vd_split_half` calling `std.vd_reverse` and returning `Option<u64>`, or a caller calling a
+/// scalar `requires` helper with `caller_site = true`), and attached `available_externally` leaves.
+test "cross-unit body_nocapture propagates to caller defs, requires stubs, and available_externally leaves" {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0x6801), tcallee(0x6802), tcallee(0x6803), BirRef.Layout { id: LayoutHash { a: 0x6804, b: 0, c: 0, d: 0 } }, tcallee(0x6805)]
+    // 0: Unit, 1: u64, 2: buf<u64>, 3: Option<u64>, 4: view u64
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Buf { elem: 1 }, BirTypeNode.Enum { def: 3 }, BirTypeNode.View { elem: 1 }]
+    m.enums = [BirEnumDef {
+        def: 3,
+        variants: [
+            BirVariantDef { name: "None", fields: [], field_ranges: [] },
+            BirVariantDef { name: "Some", fields: [BirField { name: "value", ty: 1, align: 0 }], field_ranges: [] },
+        ],
+        group: [],
+    }]
+    m.enum_order = [0]
+    m.names = [
+        BirName { def: 0, name: "csa.split_like" },
+        BirName { def: 1, name: "csa.rev_like" },
+        BirName { def: 2, name: "csa.cap_like" },
+        BirName { def: 3, name: "csa.OptU64" },
+        BirName { def: 4, name: "csa.ret_view" },
+    ]
+    let rev_like = csa_own_fn(
+        1,
+        [BirParam { name: "b", slot: 0, ty: 2, convention: ParamConvention.Inout }],
+        [BirSlot { id: 0, name: "b", ty: 2, kind: BirSlotKind.ParamInout }],
+        0, [0], [false],
+        [quiet_block(0, [quiet_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })], BirTerminator.Return { value: 0, origin: Option<u32>.None })],
+    )
+    let cap_like = csa_own_fn(
+        2,
+        [BirParam { name: "n", slot: 0, ty: 1, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "n", ty: 1, kind: BirSlotKind.ParamValue }],
+        1, [1], [false],
+        [quiet_block(0, [quiet_inst(BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 8 } })], BirTerminator.Return { value: 0, origin: Option<u32>.None })],
+    )
+    let split_like = csa_own_fn(
+        0,
+        [
+            BirParam { name: "src", slot: 0, ty: 2, convention: ParamConvention.Inout },
+            BirParam { name: "dst", slot: 1, ty: 2, convention: ParamConvention.Inout },
+        ],
+        [
+            BirSlot { id: 0, name: "src", ty: 2, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "dst", ty: 2, kind: BirSlotKind.ParamInout },
+        ],
+        3, [0, 1, 1, 3], [false, false, false, false],
+        [quiet_block(0, [
+            quiet_inst(BirOp.Call { dst: 0, callee: 1, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }] }),
+            quiet_inst(BirOp.BufLen { dst: 1, source: BirBufRead.Place { place: BirPlace { root: 1, projections: [] } } }),
+            quiet_inst(BirOp.Call { dst: 2, callee: 2, args: [BirCallArg.ByValue { reg: 1, convention: ParamConvention.Read }] }),
+            quiet_inst(BirOp.MakeEnum { dst: 3, enum_hash: 3, variant_idx: 1, fields: [2] }),
+        ], BirTerminator.Return { value: 3, origin: Option<u32>.None })],
+    )
+    let rv_place = BirPlace { root: 0, projections: [] }
+    let ret_view = csa_own_fn(
+        4,
+        [BirParam { name: "x", slot: 0, ty: 4, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "x", ty: 4, kind: BirSlotKind.ParamBorrow }],
+        4, [4], [true],
+        [quiet_block(0, [BirInst { origin: Option<u32>.None, op: BirOp.LoadPlace { dst: 0, place: rv_place.clone() }, ownership: Option<OwnershipOp>.Some(OwnershipOp.Read { dst: 0, access: BirMem.Root { at: rv_place }, loan: 0 }), body_start: 0, body_len: 0 }], BirTerminator.Return { value: 0, origin: Option<u32>.None })],
+    )
+    m.functions = [
+        BirFunctionEntry { def: 0, function: split_like },
+        BirFunctionEntry { def: 1, function: rev_like.clone() },
+        BirFunctionEntry { def: 2, function: cap_like },
+        BirFunctionEntry { def: 4, function: ret_view },
+    ]
+    let w = csa_wire(m.clone())
+    let base_in = fixture_unit_input(w, 0, StepCount.Off, false)?
+    // Mark the scalar callee as `caller_site = true` (single-block `RequiresViolation` stub).
+    for i in 0..base_in.callees.len() {
+        assert base_in.callees[i].body_nocapture
+        if base_in.callees[i].def == 2 { base_in.callees[i].caller_site = true }
+    }
+    let clean_ir = emit_fn_unit(base_in.clone())?
+    let self_sym = unit_sym_text(base_in.self_sym.fn_sym)
+    let clean_def = csa_def_line(clean_ir, "define hidden fastcc ", "$self_sym(")
+    assert clean_def.contains("(ptr noalias nonnull nocapture align 8 dereferenceable(24) %arg_0, ptr noalias nonnull nocapture align 8 dereferenceable(24) %arg_1)")
+    provide { std.os.Libc } { csa_clang_o3("csa_split_like", clean_ir)? }
+
+    // Dropping `body_nocapture` on the pointer-taking callee (`rev_like`) removes `nocapture`
+    // from the caller's definition. The scalar callee (`cap_like`) is called with only a
+    // `ByValue` `Read` `u64` and returns `u64`, so it cannot capture and keeps `nocapture`.
+    let unproved_rev = base_in.clone()
+    for i in 0..unproved_rev.callees.len() { if unproved_rev.callees[i].def == 1 { unproved_rev.callees[i].body_nocapture = false } }
+    let unproved_rev_def = csa_def_line(emit_fn_unit(unproved_rev)?, "define hidden fastcc ", "$self_sym(")
+    assert unproved_rev_def.len > 0 && !unproved_rev_def.contains("nocapture")
+    let unproved_cap = base_in.clone()
+    for i in 0..unproved_cap.callees.len() { if unproved_cap.callees[i].def == 2 { unproved_cap.callees[i].body_nocapture = false } }
+    let unproved_cap_def = csa_def_line(emit_fn_unit(unproved_cap)?, "define hidden fastcc ", "$self_sym(")
+    assert unproved_cap_def.contains("(ptr noalias nonnull nocapture align 8 dereferenceable(24) %arg_0, ptr noalias nonnull nocapture align 8 dereferenceable(24) %arg_1)")
+
+    // A `requires` stub (`caller_site = true`) on the pointer-taking callee keeps `nocapture`
+    // while its body is proved, and loses it once `body_nocapture` is dropped.
+    let req_rev = base_in.clone()
+    for i in 0..req_rev.callees.len() { if req_rev.callees[i].def == 1 { req_rev.callees[i].caller_site = true } }
+    let req_rev_def = csa_def_line(emit_fn_unit(req_rev.clone())?, "define hidden fastcc ", "$self_sym(")
+    assert req_rev_def.contains("(ptr noalias nonnull nocapture align 8 dereferenceable(24) %arg_0, ptr noalias nonnull nocapture align 8 dereferenceable(24) %arg_1)")
+    let unproved_req_rev = req_rev.clone()
+    for i in 0..unproved_req_rev.callees.len() { if unproved_req_rev.callees[i].def == 1 { unproved_req_rev.callees[i].body_nocapture = false } }
+    let unproved_req_rev_def = csa_def_line(emit_fn_unit(unproved_req_rev)?, "define hidden fastcc ", "$self_sym(")
+    assert unproved_req_rev_def.len > 0 && !unproved_req_rev_def.contains("nocapture")
+
+    // Returning a `view` stays without `nocapture`.
+    let rv_in = fixture_unit_input(w, 4, StepCount.Off, false)?
+    let rv_sym = unit_sym_text(rv_in.self_sym.fn_sym)
+    let rv_def = csa_def_line(emit_fn_unit(rv_in)?, "define hidden fastcc ", "$rv_sym(")
+    assert rv_def.len > 0 && !rv_def.contains("nocapture")
+
+    // An attached `available_externally` leaf keeps `nocapture` instead of losing `lf.counted` first.
+    let rev_sym = for c in base_in.callees { if c.def == 1 { break unit_sym_text(c.syms.fn_sym) } } else { "" }
+    let leaf_ir = emit_fn_unit(unit_input_with_leaves(base_in.clone(), [UnitLeaf { sym: rev_sym.clone(), function: rev_like.clone() }]))?
+    let leaf_def = csa_def_line(leaf_ir, "define available_externally fastcc ", "$rev_sym(")
+    assert leaf_def.contains("(ptr noalias nonnull nocapture align 8 dereferenceable(24) %arg_0)")
+    provide { std.os.Libc } { csa_clang_o3("csa_split_leaf", leaf_ir)? }
+}
+
+priv fn csa_call_fn(def: u32, callees: Vec<u32>) -> BirFunction {
+    let insts: Vec<BirInst> = []
+    for c in callees {
+        insts.push(quiet_inst(BirOp.Call { dst: 0u32, callee: c, args: [] }))
+    }
+    csa_own_fn(def, [], [], 0u32, [0u32], [], [quiet_block(0u32, insts, BirTerminator.Return { value: 0u32, origin: Option<u32>.None })])
+}
+
+test "fn_effect_summary preserves memory(none) and willreturn across repeated calls and diamond DAGs while keeping cycles impure" {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0x6900), tcallee(0x6901), tcallee(0x6902), tcallee(0x6903), tcallee(0x6904), tcallee(0x6905)]
+    m.types = [BirTypeNode.Unit]
+    m.names = [
+        BirName { def: 0, name: "csa.leaf" }, BirName { def: 1, name: "csa.twice" },
+        BirName { def: 2, name: "csa.left" }, BirName { def: 3, name: "csa.right" },
+        BirName { def: 4, name: "csa.diamond" }, BirName { def: 5, name: "csa.rec" },
+    ]
+    let leaf = csa_own_fn(0u32, [], [], 0u32, [0u32], [], [quiet_block(0u32, [], BirTerminator.Return { value: 0u32, origin: Option<u32>.None })])
+    let twice = csa_call_fn(1u32, [0u32, 0u32])
+    let left = csa_call_fn(2u32, [0u32])
+    let right = csa_call_fn(3u32, [0u32])
+    let diamond = csa_call_fn(4u32, [2u32, 3u32])
+    let rec = csa_call_fn(5u32, [5u32])
+    m.functions = [
+        BirFunctionEntry { def: 0, function: leaf.clone() }, BirFunctionEntry { def: 1, function: twice.clone() },
+        BirFunctionEntry { def: 2, function: left.clone() }, BirFunctionEntry { def: 3, function: right.clone() },
+        BirFunctionEntry { def: 4, function: diamond.clone() }, BirFunctionEntry { def: 5, function: rec.clone() },
+    ]
+    let et = fn_effect_of_module(m.clone(), twice.clone(), BoundsPolicy.Checked, StepCount.Off)
+    assert et.memory is FnMemory.None && et.willreturn
+    let ed = fn_effect_of_module(m.clone(), diamond, BoundsPolicy.Checked, StepCount.Off)
+    assert ed.memory is FnMemory.None && ed.willreturn
+    let er = fn_effect_of_module(m.clone(), rec, BoundsPolicy.Checked, StepCount.Off)
+    assert er.memory is FnMemory.Impure && !er.willreturn
+    // `seen` passed to `fn_memory_class` and `fn_returns` is restored on exit.
+    let memo = emit_memo(m)
+    let abi = callee_abi(m, mut memo.abi, 1u32, twice)
+    let Option.Some(own) = twice.counted else { assert false; return }
+    let seen: Vec<u32> = [99u32]
+    assert fn_memory_class(m, mut memo, twice, abi, own, BoundsPolicy.Checked, StepCount.Off, mut seen) is FnMemory.None
+    assert seen.len() == 1u64 && seen[0] == 99u32
+    assert fn_returns(m, mut memo, twice, abi, own, BoundsPolicy.Checked, StepCount.Off, FnMemory.None, mut seen)
+    assert seen.len() == 1u64 && seen[0] == 99u32
+}
+test "fn_effect_summary handles deep ArgRead diamond DAG without losing precision or recomputing" {
+    let m = unit_empty_module()
+    let levels: u32 = 14u32
+    for i in 0u32..levels {
+        m.refs.push(tcallee(0x6a00u64 + i.to_u64()))
+        m.names.push(BirName { def: i, name: "csa.d$i" })
+    }
+    m.types = [BirTypeNode.Unit]
+    let leaf = BirFunction {
+        counted: Option<FnOwnership>.None, def: 0u32, always_inline: false,
+        budget: Option.None, overflow: Option.None, params: [], return_type: 0u32,
+        slots: [], reg_types: [], blocks: [], uses_arena: false, fails: Option.None,
+        wired: [], needs: [], call_caps: [],
+    }
+    m.functions.push(BirFunctionEntry { def: 0u32, function: leaf })
+    m.callee_effects.insert(0u32, FnEffect { memory: FnMemory.ArgRead, willreturn: true })
+    for i in 1u32..levels {
+        let f = csa_call_fn(i, [i - 1u32, i - 1u32, i - 1u32, i - 1u32])
+        m.functions.push(BirFunctionEntry { def: i, function: f })
+    }
+    let top = m.functions[(levels - 1u32).to_u64()].function.clone()
+    let eff = fn_effect_of_module(m, top, BoundsPolicy.Checked, StepCount.Off)
+    assert eff.memory is FnMemory.ArgRead && eff.willreturn
+}
+
+/// Shared callee memory memo across `fn_memory_class_in` and `fn_returns_in` keeps pure diamonds
+/// and looping callees exact without caching cycles, `Impure` skips `fn_returns` without touching
+/// `seen` or callee ABI memos, and `fn_effect_of_module` skips B32 only when B64 is `Impure`.
+test "fn_effect_summary shares ok_mem safely and fn_effect_of_module skips B32 only when B64 is impure" {
+    let m = unit_empty_module()
+    for i in 0u32..11u32 {
+        m.refs.push(tcallee(0x6b00u64 + i.to_u64()))
+        m.names.push(BirName { def: i, name: "csa.sm$i" })
+    }
+    // 0: Unit, 1: u64, 2: view u64, 3: [view u64; 1] (register on B64, sret on B32)
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.View { elem: 1u32 },
+        BirTypeNode.Array { elem: 2u32, len: 1u32 },
+    ]
+    let leaf = csa_own_fn(0u32, [], [], 0u32, [0u32], [], [quiet_block(0u32, [], BirTerminator.Return { value: 0u32, origin: Option<u32>.None })])
+    let loop_leaf = csa_own_fn(1u32, [], [], 0u32, [0u32], [], [
+        quiet_block(0u32, [quiet_inst(BirOp.Const { dst: 0u32, value: BirLiteral.Unit })], BirTerminator.Jump { target: 1u32 }),
+        quiet_block(1u32, [quiet_inst(BirOp.Const { dst: 0u32, value: BirLiteral.Unit })], BirTerminator.Jump { target: 0u32 }),
+    ])
+    let left = csa_call_fn(2u32, [0u32])
+    let diamond_loop = csa_call_fn(3u32, [2u32, 0u32, 1u32])
+    let cyc_a = csa_call_fn(4u32, [0u32, 5u32])
+    let cyc_b = csa_call_fn(5u32, [4u32])
+    let trap_leaf = csa_own_fn(6u32, [], [], 0u32, [0u32], [], [quiet_block(0u32, [], BirTerminator.Trap { kind: BirTrapKind.IntegerOverflow, origin: Option<u32>.None })])
+    let imp_after_pure = csa_call_fn(7u32, [0u32, 6u32])
+    let stub = BirFunction {
+        counted: Option<FnOwnership>.None, def: 8u32, always_inline: false,
+        budget: Option.None, overflow: Option.None, params: [], return_type: 0u32,
+        slots: [], reg_types: [], blocks: [], uses_arena: false, fails: Option.None,
+        wired: [], needs: [], call_caps: [],
+    }
+    let stub_caller = csa_call_fn(9u32, [8u32, 8u32])
+    let b32_sret_loop = csa_own_fn(10u32, [], [], 3u32, [3u32], [], [
+        quiet_block(0u32, [], BirTerminator.Jump { target: 1u32 }),
+        quiet_block(1u32, [], BirTerminator.Jump { target: 0u32 }),
+    ])
+    m.functions = [
+        BirFunctionEntry { def: 0u32, function: leaf.clone() },
+        BirFunctionEntry { def: 1u32, function: loop_leaf },
+        BirFunctionEntry { def: 2u32, function: left.clone() },
+        BirFunctionEntry { def: 3u32, function: diamond_loop.clone() },
+        BirFunctionEntry { def: 4u32, function: cyc_a.clone() },
+        BirFunctionEntry { def: 5u32, function: cyc_b },
+        BirFunctionEntry { def: 6u32, function: trap_leaf },
+        BirFunctionEntry { def: 7u32, function: imp_after_pure.clone() },
+        BirFunctionEntry { def: 8u32, function: stub },
+        BirFunctionEntry { def: 9u32, function: stub_caller.clone() },
+        BirFunctionEntry { def: 10u32, function: b32_sret_loop.clone() },
+    ]
+    m.callee_effects.insert(8u32, FnEffect { memory: FnMemory.ArgRead, willreturn: false })
+
+    // Shared ok_mem preserves None without falsely claiming willreturn for a looping callee.
+    let edl = fn_effect_of_module(m.clone(), diamond_loop, BoundsPolicy.Checked, StepCount.Off)
+    assert edl.memory is FnMemory.None && !edl.willreturn
+
+    // A pure callee visited before a mutual cycle does not mask the cycle's impurity.
+    let ec = fn_effect_of_module(m.clone(), cyc_a.clone(), BoundsPolicy.Checked, StepCount.Off)
+    assert ec.memory is FnMemory.Impure && !ec.willreturn
+
+    // A non-returning cross-unit stub cached in ok_mem still keeps willreturn false.
+    let es = fn_effect_of_module(m.clone(), stub_caller, BoundsPolicy.Checked, StepCount.Off)
+    assert es.memory is FnMemory.ArgRead && !es.willreturn
+
+    // Impure on B64 short-circuits to FnEffect {} (both trapping callee and StepCount.Shared).
+    let ei = fn_effect_of_module(m.clone(), imp_after_pure, BoundsPolicy.Checked, StepCount.Off)
+    assert ei.memory is FnMemory.Impure && !ei.willreturn
+    let esh = fn_effect_of_module(m.clone(), leaf, BoundsPolicy.Checked, StepCount.Shared)
+    assert esh.memory is FnMemory.Impure && !esh.willreturn
+
+    // Non-impure B64 with willreturn == false must still evaluate B32 (sret on B32 -> Impure).
+    let memo64 = emit_memo_at(m.clone(), PtrWidth.B64)
+    let abi64 = for_function(m.clone(), mut memo64.abi, b32_sret_loop.clone())
+    let Option.Some(own_sret) = b32_sret_loop.counted else { assert false; return }
+    let e64 = fn_effect_summary(m.clone(), mut memo64, b32_sret_loop.clone(), abi64, own_sret, BoundsPolicy.Checked, StepCount.Off)
+    assert e64.memory is FnMemory.None && !e64.willreturn
+    let e_both = fn_effect_of_module(m.clone(), b32_sret_loop, BoundsPolicy.Checked, StepCount.Off)
+    assert e_both.memory is FnMemory.Impure && !e_both.willreturn
+
+    // fn_returns with Impure returns false immediately without walking callees or mutating seen.
+    let memo = emit_memo(m)
+    let abi_left = for_function(m, mut memo.abi, left)
+    let Option.Some(own_left) = left.counted else { assert false; return }
+    let seen: Vec<u32> = [77u32]
+    assert !fn_returns(m, mut memo, left, abi_left, own_left, BoundsPolicy.Checked, StepCount.Off, FnMemory.Impure, mut seen)
+    assert seen.len() == 1u64 && seen[0] == 77u32
+    assert memo.abi.fn_abis.lookup(0u32) is Option.None
+
+    // fn_effect_summary with StepCount.Shared skips fn_returns and leaves callee ABI untouched.
+    let e_step = fn_effect_summary(m, mut memo, left, abi_left, own_left, BoundsPolicy.Checked, StepCount.Shared)
+    assert e_step.memory is FnMemory.Impure && !e_step.willreturn
+    assert memo.abi.fn_abis.lookup(0u32) is Option.None
+
+    // Direct fn_returns on a mutual cycle calling a pure leaf stays false and restores seen.
+    let abi_cyc = for_function(m, mut memo.abi, cyc_a)
+    let Option.Some(own_cyc) = cyc_a.counted else { assert false; return }
+    assert !fn_returns(m, mut memo, cyc_a, abi_cyc, own_cyc, BoundsPolicy.Checked, StepCount.Off, FnMemory.None, mut seen)
+    assert seen.len() == 1u64 && seen[0] == 77u32
+}
+
+priv fn csa_load_copy(dst: u32, root: u32, projs: Vec<BirProj>) -> BirInst {
+    let p = BirPlace { root, projections: projs.clone() }
+    BirInst {
+        origin: Option<u32>.None,
+        op: BirOp.LoadPlace { dst, place: p.clone() },
+        ownership: Option<OwnershipOp>.Some(OwnershipOp.Copy { dst, access: BirMem.Root { at: move p } }),
+        body_start: 0, body_len: 0,
+    }
+}
+
+priv fn csa_load_read(dst: u32, root: u32, projs: Vec<BirProj>) -> BirInst {
+    let p = BirPlace { root, projections: projs.clone() }
+    BirInst {
+        origin: Option<u32>.None,
+        op: BirOp.LoadPlace { dst, place: p.clone() },
+        ownership: Option<OwnershipOp>.Some(OwnershipOp.Read { dst, access: BirMem.Root { at: move p }, loan: 0 }),
+        body_start: 0, body_len: 0,
+    }
+}
+
+priv fn csa_is_linux_x86_64() -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    if !std.os.linux() { return false }
+    let cmd = std.sys.command("uname")
+    std.sys.arg(mut cmd, "-m")
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    out.status is std.sys.Exit.Code { code: 0 } && out.stdout.trim() == "x86_64"
+}
+
+priv fn csa_clang_o3_ir(what: str, ir: str) -> str needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let cc = ir_judge_cc()
+    assert cc != ""
+    let dir = std.os.temp_dir("/tmp", "blood-cross-opt")?
+    defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+    shard_test_write("$dir/$what.ll", ir)?
+    let cmd = std.sys.command(cc)
+    for arg in ["-x", "ir", "-O3", "-Wno-override-module", "-S", "-emit-llvm", "$dir/$what.ll", "-o", "-"] { std.sys.arg(mut cmd, arg) }
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        std.os.print("clang -O3 -emit-llvm failed for $what\n")?
+        std.os.print(out.stderr)?
+        let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false }
+        assert false
+    }
+    out.stdout
+}
+
+priv fn csa_clang_o3_run(what: str, files: Vec<(str, str)>) needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let cc = ir_judge_cc()
+    assert cc != ""
+    let dir = std.os.temp_dir("/tmp", "blood-cross-run")?
+    defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+    let build = std.sys.command(cc)
+    for arg in ["-O3", "-Wno-override-module", "-o", "$dir/bin"] { std.sys.arg(mut build, arg) }
+    for pair in files {
+        let (name, body): (str, str) = pair
+        let path = "$dir/$name"
+        shard_test_write(path, body)?
+        std.sys.arg(mut build, path)
+    }
+    let bout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(build)? }
+    if !(bout.status is std.sys.Exit.Code { code: 0 }) {
+        std.os.print("clang -O3 link failed for $what\n")?
+        std.os.print(bout.stderr)?
+        let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false }
+        assert false
+    }
+    let run = std.sys.command("$dir/bin")
+    let rout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(run)? }
+    if !(rout.status is std.sys.Exit.Code { code: 0 }) {
+        let rc: u8 = match rout.status { std.sys.Exit.Code { code } => code, _ => 255u8 }
+        std.os.print("clang -O3 run failed for $what (status $rc)\n")?
+        std.os.print(rout.stdout)?
+        std.os.print(rout.stderr)?
+        let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false }
+        assert false
+    }
+}
+
+/// A 2-level thin-view peel (`view (view (view [u64]))` -> `view [u64]`, where the leaf `SliceLen`
+/// stays `memory(argmem: read)`) must declare `nofree nosync memory(read)` rather than
+/// `memory(argmem: read)` so `clang -O3` cannot CSE two calls across a write to the inner
+/// pointee while the outer pointer stays untouched.
+test "clang-23 -O3 does not CSE a 2-level pointer cross-shard call across an inner mutation" {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0x6c01), tcallee(0x6c02), tcallee(0x6c03)]
+    // 0: Unit, 1: u64, 2: [u64], 3: view [u64] (pair base), 4: view (view [u64]), 5: view (view (view [u64]))
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Slice { elem: 1u32 },
+        BirTypeNode.View { elem: 2u32 },
+        BirTypeNode.View { elem: 3u32 },
+        BirTypeNode.View { elem: 4u32 },
+    ]
+    m.names = [
+        BirName { def: 0u32, name: "csa.read2_caller" },
+        BirName { def: 1u32, name: "csa.read2" },
+        BirName { def: 2u32, name: "csa.read2_leaf" },
+    ]
+    let leaf = csa_own_fn(
+        2u32,
+        [BirParam { name: "t", slot: 0u32, ty: 3u32, convention: ParamConvention.Read }],
+        [BirSlot { id: 0u32, name: "t", ty: 3u32, kind: BirSlotKind.ParamBorrow }],
+        1u32, [1u32], [false],
+        [quiet_block(0u32, [
+            quiet_inst(BirOp.SliceLen { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } }),
+        ], BirTerminator.Return { value: 0u32, origin: Option<u32>.None })],
+    )
+    let callee = csa_own_fn(
+        1u32,
+        [BirParam { name: "p", slot: 0u32, ty: 5u32, convention: ParamConvention.Read }],
+        [BirSlot { id: 0u32, name: "p", ty: 5u32, kind: BirSlotKind.ParamBorrow }],
+        1u32, [1u32, 5u32], [false, true],
+        [quiet_block(0u32, [
+            csa_load_read(1u32, 0u32, []),
+            quiet_inst(BirOp.Call { dst: 0u32, callee: 2u32, args: [BirCallArg.ByValue { reg: 1u32, convention: ParamConvention.Read }] }),
+        ], BirTerminator.Return { value: 0u32, origin: Option<u32>.None })],
+    )
+    let caller = csa_own_fn(
+        0u32,
+        [BirParam { name: "p", slot: 0u32, ty: 5u32, convention: ParamConvention.Read }],
+        [BirSlot { id: 0u32, name: "p", ty: 5u32, kind: BirSlotKind.ParamBorrow }],
+        1u32, [1u32, 5u32], [false, true],
+        [quiet_block(0u32, [
+            csa_load_read(1u32, 0u32, []),
+            quiet_inst(BirOp.Call { dst: 0u32, callee: 1u32, args: [BirCallArg.ByValue { reg: 1u32, convention: ParamConvention.Read }] }),
+        ], BirTerminator.Return { value: 0u32, origin: Option<u32>.None })],
+    )
+    m.functions = [
+        BirFunctionEntry { def: 0u32, function: move caller },
+        BirFunctionEntry { def: 1u32, function: move callee },
+        BirFunctionEntry { def: 2u32, function: move leaf },
+    ]
+    let w = csa_wire(m)
+    let sym = test_fn_syms("csa_read2", Option<str>.None)?
+    let leaf_sym = test_fn_syms("csa_read2_leaf", Option<str>.None)?
+    let caller_ir = emit_fn_unit(fixture_with_syms(fixture_unit_input(w, 0u32, StepCount.Off, false)?, 1u32, sym)?)?
+    let callee_in = fixture_with_syms(fixture_unit_input(w, 1u32, StepCount.Off, false)?, 1u32, sym)?
+    let callee_ir = emit_fn_unit(fixture_with_syms(callee_in, 2u32, leaf_sym)?)?
+    let leaf_ir = emit_fn_unit(fixture_with_syms(fixture_unit_input(w, 2u32, StepCount.Off, false)?, 2u32, leaf_sym)?)?
+    let leaf_decl = csa_def_line(callee_ir, "declare hidden fastcc ", "@bfn_csa_read2_leaf(")
+    assert leaf_decl.len > 0 && leaf_decl.contains("memory(argmem: read)")
+    assert callee_ir.contains("%vderef_")
+    let decl = csa_def_line(caller_ir, "declare hidden fastcc ", "@bfn_csa_read2(")
+    assert decl.len > 0
+    assert decl.contains("nofree nosync memory(read)")
+    assert !decl.contains("memory(argmem: read)")
+
+    provide { std.os.Libc } {
+        if !csa_is_linux_x86_64()? { return () }
+        let wrap = "target triple = \"x86_64-unknown-linux-gnu\"\n@.dummy_buf = private constant [64 x i64] zeroinitializer, align 8\n$decl\n"
+        wrap.push("define i64 @probe_allocas(i64 %v1, i64 %v2) nounwind {\nentry:\n  %inner = alloca { ptr, i64 }, align 8\n  %outer = alloca ptr, align 8\n  store ptr @.dummy_buf, ptr %inner, align 8\n  %lenp = getelementptr inbounds { ptr, i64 }, ptr %inner, i32 0, i32 1\n  store i64 %v1, ptr %lenp, align 8\n  store ptr %inner, ptr %outer, align 8\n  %a = call fastcc i64 @bfn_csa_read2(ptr %outer)\n  store i64 %v2, ptr %lenp, align 8\n  %b = call fastcc i64 @bfn_csa_read2(ptr %outer)\n  %hi = shl i64 %a, 32\n  %res = or i64 %hi, %b\n  ret i64 %res\n}\n")
+        wrap.push("define i64 @probe_ptrs(ptr %outer, ptr %alias, i64 %v2) nounwind {\nentry:\n  %a = call fastcc i64 @bfn_csa_read2(ptr %outer)\n  store i64 %v2, ptr %alias, align 8\n  %b = call fastcc i64 @bfn_csa_read2(ptr %outer)\n  %hi = shl i64 %a, 32\n  %res = or i64 %hi, %b\n  ret i64 %res\n}\n")
+        wrap.push("attributes #0 = { nounwind }\n")
+        let opt_ir = csa_clang_o3_ir("csa_read2_wrap", wrap)?
+        assert std.text.count(opt_ir, "@bfn_csa_read2(") >= 5u64
+        let c_src = "#include <stdint.h>\ntypedef struct { const uint64_t *p; uint64_t len; } Pair;\nextern uint64_t probe_allocas(uint64_t, uint64_t);\nextern uint64_t probe_ptrs(const Pair *const *, uint64_t *, uint64_t);\nstatic const uint64_t g_data[64] = { 0 };\nstatic Pair g_inner = { g_data, 11 };\nint main(void) {\n  volatile uint64_t v1 = 11, v2 = 42;\n  uint64_t r1 = probe_allocas(v1, v2);\n  if ((r1 >> 32) != 11 || (r1 & 0xffffffffULL) != 42) return 1;\n  const Pair *p = &g_inner;\n  uint64_t r2 = probe_ptrs(&p, &g_inner.len, v2);\n  if ((r2 >> 32) != 11 || (r2 & 0xffffffffULL) != 42) return 2;\n  return 0;\n}\n"
+        csa_clang_o3_run("csa_read2_no_cse", [("leaf.ll", move leaf_ir), ("callee.ll", move callee_ir), ("wrap.ll", move wrap), ("main.c", move c_src)])?
+    }
+}
+
+/// A trapping cross-shard callee omits `memory(...)` and `willreturn mustprogress`, and a looping
+/// callee omits `willreturn mustprogress`, so `clang -O3` keeps discarded calls to both and traps
+/// fire at runtime instead of being DCE'd.
+test "clang-23 -O3 preserves trapping and potentially-nonterminating cross-shard callees (no willreturn/memory(none) elision)" {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0x6d01), tcallee(0x6d02), tcallee(0x6d03)]
+    // 0: Unit, 1: u64, 2: bool
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Bool]
+    m.names = [
+        BirName { def: 0u32, name: "csa.tl_caller" },
+        BirName { def: 1u32, name: "csa.tl_trap" },
+        BirName { def: 2u32, name: "csa.tl_loop" },
+    ]
+    let trapping = csa_own_fn(
+        1u32,
+        [
+            BirParam { name: "a", slot: 0u32, ty: 1u32, convention: ParamConvention.Read },
+            BirParam { name: "b", slot: 1u32, ty: 1u32, convention: ParamConvention.Read },
+        ],
+        [
+            BirSlot { id: 0u32, name: "a", ty: 1u32, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1u32, name: "b", ty: 1u32, kind: BirSlotKind.ParamValue },
+        ],
+        1u32, [1u32, 1u32, 1u32], [false, false, false],
+        [quiet_block(0u32, [
+            csa_load_copy(0u32, 0u32, []),
+            csa_load_copy(1u32, 1u32, []),
+            quiet_inst(BirOp.Binary { dst: 2u32, operand_ty: 1u32, op: BirBinOp.IntDivChecked, lhs: 0u32, rhs: 1u32 }),
+        ], BirTerminator.Return { value: 2u32, origin: Option<u32>.None })],
+    )
+    let looping = csa_own_fn(
+        2u32,
+        [BirParam { name: "x", slot: 0u32, ty: 1u32, convention: ParamConvention.Read }],
+        [
+            BirSlot { id: 0u32, name: "x", ty: 1u32, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1u32, name: "cur", ty: 1u32, kind: BirSlotKind.Local },
+        ],
+        1u32, [1u32, 1u32, 1u32, 1u32, 2u32, 1u32], [false, false, false, false, false, false],
+        [
+            quiet_block(0u32, [
+                csa_load_copy(0u32, 0u32, []),
+                quiet_inst(BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 0u32 }),
+                quiet_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0u64 } }),
+                quiet_inst(BirOp.Const { dst: 2u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1u64 } }),
+            ], BirTerminator.Jump { target: 1u32 }),
+            quiet_block(1u32, [
+                csa_load_copy(3u32, 1u32, []),
+                quiet_inst(BirOp.Binary { dst: 4u32, operand_ty: 1u32, op: BirBinOp.Ne, lhs: 3u32, rhs: 1u32 }),
+            ], BirTerminator.Branch { cond: 4u32, then_bb: 2u32, else_bb: 3u32, weights: Option.None }),
+            quiet_block(2u32, [
+                quiet_inst(BirOp.Binary { dst: 5u32, operand_ty: 1u32, op: BirBinOp.IntSubWrap, lhs: 3u32, rhs: 2u32 }),
+                quiet_inst(BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 5u32 }),
+            ], BirTerminator.Jump { target: 1u32 }),
+            quiet_block(3u32, [], BirTerminator.Return { value: 3u32, origin: Option<u32>.None }),
+        ],
+    )
+    let caller = csa_own_fn(
+        0u32,
+        [
+            BirParam { name: "a", slot: 0u32, ty: 1u32, convention: ParamConvention.Read },
+            BirParam { name: "b", slot: 1u32, ty: 1u32, convention: ParamConvention.Read },
+        ],
+        [
+            BirSlot { id: 0u32, name: "a", ty: 1u32, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1u32, name: "b", ty: 1u32, kind: BirSlotKind.ParamValue },
+        ],
+        1u32, [1u32, 1u32, 1u32, 1u32], [false, false, false, false],
+        [quiet_block(0u32, [
+            csa_load_copy(0u32, 0u32, []),
+            csa_load_copy(1u32, 1u32, []),
+            quiet_inst(BirOp.Call { dst: 2u32, callee: 1u32, args: [
+                BirCallArg.ByValue { reg: 0u32, convention: ParamConvention.Read },
+                BirCallArg.ByValue { reg: 1u32, convention: ParamConvention.Read },
+            ] }),
+            quiet_inst(BirOp.Call { dst: 3u32, callee: 2u32, args: [
+                BirCallArg.ByValue { reg: 2u32, convention: ParamConvention.Read },
+            ] }),
+        ], BirTerminator.Return { value: 3u32, origin: Option<u32>.None })],
+    )
+    m.functions = [
+        BirFunctionEntry { def: 0u32, function: move caller },
+        BirFunctionEntry { def: 1u32, function: move trapping },
+        BirFunctionEntry { def: 2u32, function: move looping },
+    ]
+    let w = csa_wire(m)
+    let trap_sym = test_fn_syms("csa_trap", Option<str>.None)?
+    let loop_sym = test_fn_syms("csa_loop", Option<str>.None)?
+    let caller_in = fixture_with_syms(fixture_unit_input(w, 0u32, StepCount.Off, false)?, 1u32, trap_sym)?
+    let caller_in2 = fixture_with_syms(caller_in, 2u32, loop_sym)?
+    let caller_ir = emit_fn_unit(caller_in2)?
+    let trap_ir = emit_fn_unit(fixture_with_syms(fixture_unit_input(w, 1u32, StepCount.Off, false)?, 1u32, trap_sym)?)?
+    let loop_ir = emit_fn_unit(fixture_with_syms(fixture_unit_input(w, 2u32, StepCount.Off, false)?, 2u32, loop_sym)?)?
+
+    let trap_decl = csa_def_line(caller_ir, "declare hidden fastcc ", "@bfn_csa_trap(")
+    assert trap_decl.len > 0 && !trap_decl.contains("memory(") && !trap_decl.contains("nofree") && !trap_decl.contains("willreturn") && !trap_decl.contains("mustprogress")
+    let loop_decl = csa_def_line(caller_ir, "declare hidden fastcc ", "@bfn_csa_loop(")
+    assert loop_decl.len > 0 && loop_decl.contains("nofree nosync memory(argmem: read)") && !loop_decl.contains("willreturn") && !loop_decl.contains("mustprogress")
+
+    provide { std.os.Libc } {
+        if !csa_is_linux_x86_64()? { return () }
+        let wrap = "target triple = \"x86_64-unknown-linux-gnu\"\n@.fn_csa_trap = hidden constant i8 0\n@.fn_csa_loop = hidden constant i8 0\n$trap_decl\n$loop_decl\n"
+        wrap.push("define void @call_trap_discard(i64 %a, i64 %b) nounwind {\nentry:\n  %u = call fastcc i64 @bfn_csa_trap(i64 %a, i64 %b)\n  ret void\n}\n")
+        wrap.push("define i64 @call_trap_val(i64 %a, i64 %b) nounwind {\nentry:\n  %r = call fastcc i64 @bfn_csa_trap(i64 %a, i64 %b)\n  ret i64 %r\n}\n")
+        wrap.push("define void @call_loop_discard(i64 %x) nounwind {\nentry:\n  %u = call fastcc i64 @bfn_csa_loop(i64 %x)\n  ret void\n}\n")
+        wrap.push("define i64 @call_loop_val(i64 %x) nounwind {\nentry:\n  %r = call fastcc i64 @bfn_csa_loop(i64 %x)\n  ret i64 %r\n}\n")
+        wrap.push("attributes #0 = { nounwind }\n")
+        let opt_ir = csa_clang_o3_ir("csa_trap_loop_wrap", wrap)?
+        assert std.text.count(opt_ir, "@bfn_csa_trap(") >= 3u64
+        assert std.text.count(opt_ir, "@bfn_csa_loop(") >= 3u64
+        let c_src = "#include <stdint.h>\n#include <sys/wait.h>\n#include <unistd.h>\nextern void call_trap_discard(uint64_t, uint64_t);\nextern uint64_t call_trap_val(uint64_t, uint64_t);\nextern void call_loop_discard(uint64_t);\nextern uint64_t call_loop_val(uint64_t);\nvoid __blood_trap_division_by_zero(const void *s) { (void)s; _exit(75); }\nvoid __blood_trap_integer_overflow(const void *s) { (void)s; _exit(75); }\nint main(void) {\n  pid_t pid = fork();\n  if (pid < 0) return 10;\n  if (pid == 0) { call_trap_discard(10, 0); _exit(0); }\n  int st = 0;\n  if (waitpid(pid, &st, 0) != pid) return 11;\n  if (!WIFEXITED(st) || WEXITSTATUS(st) != 75) return 12;\n  call_trap_discard(10, 2);\n  if (call_trap_val(10, 2) != 5) return 13;\n  volatile uint64_t n = 10;\n  call_loop_discard(n);\n  if (call_loop_val(n) != 0) return 14;\n  return 0;\n}\n"
+        csa_clang_o3_run("csa_trap_loop_keep", [("trap.ll", move trap_ir), ("loop.ll", move loop_ir), ("wrap.ll", move wrap), ("main.c", move c_src)])?
+    }
+}
+
+priv const CSA_WC_TY_UNIT: u32 = 0u32
+priv const CSA_WC_TY_U64: u32 = 1u32
+priv const CSA_WC_TY_BOOL: u32 = 2u32
+priv const CSA_WC_TY_BUF_U64: u32 = 3u32
+priv const CSA_WC_TY_BUF_U8: u32 = 4u32
+priv const CSA_WC_TY_U8: u32 = 5u32
+priv const CSA_WC_TY_VEC_U64: u32 = 6u32
+priv const CSA_WC_TY_WRAP_BUF_U64: u32 = 7u32
+priv const CSA_WC_STRUCT_DEF: u32 = 10u32
+
+priv fn csa_wc_place(slot: u32) -> BirPlace { BirPlace { root: slot, projections: [] } }
+
+priv fn csa_wc_reg(mut regs: Vec<u32>, ty: u32) -> u32 {
+    let r = regs.len().to_u32()
+    regs.push(ty)
+    r
+}
+
+priv fn csa_wc_types() -> Vec<BirTypeNode> {
+    [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Bool,
+        ty_buf(CSA_WC_TY_U64),
+        ty_buf(CSA_WC_TY_U8),
+        ty_scalar(BirScalar.U8),
+        BirTypeNode.Struct { def: CSA_WC_STRUCT_DEF },
+        ty_buf(CSA_WC_TY_U64),
+    ]
+}
+
+priv fn csa_wc_structs() -> Vec<BirStructDef> {
+    [BirStructDef { def: CSA_WC_STRUCT_DEF, fields: [BirField { name: "items", ty: CSA_WC_TY_BUF_U64 }], field_ranges: [Option.None] }]
+}
+
+priv fn csa_wc_counted_for(
+    n_regs: u64, n_slots: u64, blocks: Vec<BirBlock>, move_field: bool,
+) -> Option<FnOwnership> {
+    let regs: Vec<RcFlags> = Vec.filled(n_regs, RcFlags { borrowed: false, needs_zero: false })
+    let slots: Vec<RcFlags> = Vec.filled(n_slots, RcFlags { borrowed: false, needs_zero: false })
+    let own_blocks: Vec<BlockOwnership> = Vec.new()
+    for b in blocks {
+        let insts: Vec<InstOwnership> = Vec.new()
+        for inst in b.insts {
+            let dead: Vec<u32> = []
+            if move_field {
+                let op = inst.op
+                if op is BirOp.MakeStruct { fields, .. } && fields.len() == 1u64 { dead.push(fields[0]) }
+            }
+            insts.push(InstOwnership { dead_uses: [], single_use_dead: dead, unused_def: Option<u32>.None, changes: [] })
+        }
+        own_blocks.push(BlockOwnership { dead_on_entry: [], entry: Vec.filled(n_slots, SlotState.Uninit), insts })
+    }
+    Option.Some(FnOwnership { regs, slots, blocks: own_blocks })
+}
+
+/// A minimal `with_capacity(cap: u64) -> Vec<u64>` (wrapped single-field struct 10) or raw `buf<u64>` body.
+priv fn csa_wc_fn(wrapped: bool) -> BirFunction {
+    let regs: Vec<u32> = Vec.new()
+    let v_ty: u32 = CSA_WC_TY_BUF_U64
+    let ret_ty: u32 = if wrapped { CSA_WC_TY_VEC_U64 } else { CSA_WC_TY_BUF_U64 }
+    let r_b = csa_wc_reg(mut regs, v_ty)
+    let b_store = quiet_inst(BirOp.StorePlace { place: csa_wc_place(1u32), src: r_b })
+    b_store.ownership = Option.Some(OwnershipOp.Fill {
+        access: BirMem.Root { at: csa_wc_place(1u32) }, src: BirValueUse.Consume { reg: r_b },
+    })
+    let blk0: Vec<BirInst> = [quiet_inst(BirOp.BufNew { dst: r_b, elem_ty: CSA_WC_TY_U64 }), b_store]
+    let r_cap = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    let r_zero = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    let r_cond = csa_wc_reg(mut regs, CSA_WC_TY_BOOL)
+    let blk1: Vec<BirInst> = [
+        csa_load_copy(r_cap, 0u32, []),
+        quiet_inst(BirOp.Const { dst: r_zero, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0u64 } }),
+        quiet_inst(BirOp.Binary { dst: r_cond, operand_ty: CSA_WC_TY_U64, op: BirBinOp.Gt, lhs: r_cap, rhs: r_zero }),
+    ]
+    let blk2: Vec<BirInst> = [
+        quiet_inst(BirOp.BufGrowU8 { place: csa_wc_place(1u32), used: r_zero, new_cap: r_cap, bounds: Bounds.Checked }),
+        quiet_inst(BirOp.BufTruncate { place: csa_wc_place(1u32), len: r_zero }),
+    ]
+    let r_unit = csa_wc_reg(mut regs, CSA_WC_TY_UNIT)
+    let blk3: Vec<BirInst> = [csa_load_copy(r_unit, 2u32, [])]
+    let r_taken = csa_wc_reg(mut regs, v_ty)
+    let take_inst = quiet_inst(BirOp.TakeSlot { dst: r_taken, slot: 1u32 })
+    take_inst.ownership = Option.Some(OwnershipOp.Take {
+        dst: r_taken, access: BirMem.Root { at: csa_wc_place(1u32) },
+    })
+    let blk4: Vec<BirInst> = [take_inst]
+    let ret_reg: u32 = r_taken
+    if wrapped {
+        let r_struct = csa_wc_reg(mut regs, ret_ty)
+        blk4.push(quiet_inst(BirOp.MakeStruct { dst: r_struct, struct_hash: CSA_WC_STRUCT_DEF, fields: [r_taken] }))
+        ret_reg = r_struct
+    }
+    let blocks: Vec<BirBlock> = [
+        BirBlock { id: 0u32, label: "pre", insts: blk0, term: BirTerminator.Jump { target: 1u32 }, loop_origin: Option.None },
+        BirBlock { id: 1u32, label: "cond", insts: blk1, term: BirTerminator.Branch { cond: r_cond, then_bb: 2u32, else_bb: 3u32, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 2u32, label: "then", insts: blk2, term: BirTerminator.Jump { target: 4u32 }, loop_origin: Option.None },
+        BirBlock { id: 3u32, label: "else", insts: blk3, term: BirTerminator.Jump { target: 4u32 }, loop_origin: Option.None },
+        BirBlock { id: 4u32, label: "join", insts: blk4, term: BirTerminator.Return { value: ret_reg, origin: Option.None }, loop_origin: Option.None },
+    ]
+    let counted = csa_wc_counted_for(regs.len(), 3u64, blocks.clone(), true)
+    BirFunction {
+        counted,
+        def: 1u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [BirParam { name: "cap", slot: 0u32, ty: CSA_WC_TY_U64, convention: ParamConvention.Read }],
+        return_type: ret_ty,
+        slots: [
+            BirSlot { id: 0u32, name: "cap", ty: CSA_WC_TY_U64, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1u32, name: "v", ty: v_ty, kind: BirSlotKind.Local },
+            BirSlot { id: 2u32, name: "unit", ty: CSA_WC_TY_UNIT, kind: BirSlotKind.Local },
+        ],
+        reg_types: regs, blocks, uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+}
+
+/// A caller `for i in 0..100 { v.push(i) }` over `Vec<u64>` initialized by `callee(100)`.
+priv fn csa_wc_caller(callee: u32) -> BirFunction {
+    let regs: Vec<u32> = Vec.new()
+    let pre: Vec<BirInst> = Vec.new()
+    let r_i0 = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    pre.push(quiet_inst(BirOp.Const { dst: r_i0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0u64 } }))
+    pre.push(quiet_inst(BirOp.StorePlace { place: csa_wc_place(0u32), src: r_i0 }))
+    let r_limc = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    pre.push(quiet_inst(BirOp.Const { dst: r_limc, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 100u64 } }))
+    pre.push(quiet_inst(BirOp.StorePlace { place: csa_wc_place(4u32), src: r_limc }))
+    let r_cap = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    pre.push(quiet_inst(BirOp.Const { dst: r_cap, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 100u64 } }))
+    let r_call = csa_wc_reg(mut regs, CSA_WC_TY_VEC_U64)
+    pre.push(quiet_inst(BirOp.Call { dst: r_call, callee: callee, args: [BirCallArg.ByValue { reg: r_cap, convention: ParamConvention.Read }] }))
+    let store_v = quiet_inst(BirOp.StorePlace { place: csa_wc_place(1u32), src: r_call })
+    store_v.ownership = Option.Some(OwnershipOp.Fill {
+        access: BirMem.Root { at: csa_wc_place(1u32) }, src: BirValueUse.Consume { reg: r_call },
+    })
+    pre.push(store_v)
+    let r_i = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    let r_lim = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    let r_cond = csa_wc_reg(mut regs, CSA_WC_TY_BOOL)
+    let head: Vec<BirInst> = [
+        csa_load_copy(r_i, 0u32, []),
+        csa_load_copy(r_lim, 4u32, []),
+        quiet_inst(BirOp.Binary { dst: r_cond, operand_ty: CSA_WC_TY_U64, op: BirBinOp.Lt, lhs: r_i, rhs: r_lim }),
+    ]
+    let r_elem = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    let push_place = BirPlace { root: 1u32, projections: [BirProj.Field { field_idx: 0u64, field_ty: CSA_WC_TY_BUF_U64 }] }
+    let body: Vec<BirInst> = [
+        quiet_inst(BirOp.Const { dst: r_elem, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0u64 } }),
+        quiet_inst(BirOp.BufPush { place: push_place, elem: r_elem }),
+    ]
+    let r_li = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    let r_one = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    let r_inc = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    let latch: Vec<BirInst> = [
+        csa_load_copy(r_li, 0u32, []),
+        quiet_inst(BirOp.Const { dst: r_one, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1u64 } }),
+        quiet_inst(BirOp.Binary { dst: r_inc, operand_ty: CSA_WC_TY_U64, op: BirBinOp.IntAddChecked, lhs: r_li, rhs: r_one }),
+        quiet_inst(BirOp.StorePlace { place: csa_wc_place(0u32), src: r_inc }),
+    ]
+    let r_ret = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    let exit: Vec<BirInst> = [csa_load_copy(r_ret, 0u32, [])]
+    let blocks: Vec<BirBlock> = [
+        BirBlock { id: 0u32, label: "pre", insts: pre, term: BirTerminator.Jump { target: 1u32 }, loop_origin: Option.None },
+        BirBlock { id: 1u32, label: "head", insts: head, term: BirTerminator.Branch { cond: r_cond, then_bb: 2u32, else_bb: 4u32, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 2u32, label: "body", insts: body, term: BirTerminator.Jump { target: 3u32 }, loop_origin: Option.None },
+        BirBlock { id: 3u32, label: "latch", insts: latch, term: BirTerminator.Jump { target: 1u32 }, loop_origin: Option.None },
+        BirBlock { id: 4u32, label: "exit", insts: exit, term: BirTerminator.Return { value: r_ret, origin: Option.None }, loop_origin: Option.None },
+    ]
+    let counted = csa_wc_counted_for(regs.len(), 5u64, blocks.clone(), false)
+    BirFunction {
+        counted,
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: CSA_WC_TY_U64,
+        slots: [
+            BirSlot { id: 0u32, name: "i", ty: CSA_WC_TY_U64, kind: BirSlotKind.Local },
+            BirSlot { id: 1u32, name: "v", ty: CSA_WC_TY_VEC_U64, kind: BirSlotKind.Local },
+            BirSlot { id: 2u32, name: "n", ty: CSA_WC_TY_U64, kind: BirSlotKind.Local },
+            BirSlot { id: 3u32, name: "start", ty: CSA_WC_TY_U64, kind: BirSlotKind.Local },
+            BirSlot { id: 4u32, name: "lim", ty: CSA_WC_TY_U64, kind: BirSlotKind.Local },
+        ],
+        reg_types: regs, blocks, uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+}
+
+/// A `buf<u64>` allocation in slot 1 (type `slot_ty`) taken through a register typed `taken_ty`,
+/// then wrapped as `Vec<u64>`: the wrapper checker must reject each register-type lie at its own
+/// guard (the duplicate `buf<u64>` type 7 keeps the `BufNew` element check green).
+priv fn csa_wc_spoof_take_fn(use_take_slot: bool, slot_ty: u32, taken_ty: u32) -> BirFunction {
+    let regs: Vec<u32> = Vec.new()
+    let v_ty: u32 = slot_ty
+    let r_b = csa_wc_reg(mut regs, v_ty)
+    let b_store = quiet_inst(BirOp.StorePlace { place: csa_wc_place(1u32), src: r_b })
+    b_store.ownership = Option.Some(OwnershipOp.Fill {
+        access: BirMem.Root { at: csa_wc_place(1u32) }, src: BirValueUse.Consume { reg: r_b },
+    })
+    let blk0: Vec<BirInst> = [quiet_inst(BirOp.BufNew { dst: r_b, elem_ty: CSA_WC_TY_U64 }), b_store]
+    let r_cap = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    let r_zero = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    let r_cond = csa_wc_reg(mut regs, CSA_WC_TY_BOOL)
+    let blk1: Vec<BirInst> = [
+        csa_load_copy(r_cap, 0u32, []),
+        quiet_inst(BirOp.Const { dst: r_zero, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0u64 } }),
+        quiet_inst(BirOp.Binary { dst: r_cond, operand_ty: CSA_WC_TY_U64, op: BirBinOp.Gt, lhs: r_cap, rhs: r_zero }),
+    ]
+    let blk2: Vec<BirInst> = [
+        quiet_inst(BirOp.BufGrowU8 { place: csa_wc_place(1u32), used: r_zero, new_cap: r_cap, bounds: Bounds.Checked }),
+        quiet_inst(BirOp.BufTruncate { place: csa_wc_place(1u32), len: r_zero }),
+    ]
+    let r_unit = csa_wc_reg(mut regs, CSA_WC_TY_UNIT)
+    let blk3: Vec<BirInst> = [csa_load_copy(r_unit, 2u32, [])]
+    let r_taken = csa_wc_reg(mut regs, taken_ty)
+    let take_inst = quiet_inst(BirOp.TakeSlot { dst: r_taken, slot: 1u32 })
+    if !use_take_slot {
+        take_inst.op = BirOp.LoadPlace { dst: r_taken, place: csa_wc_place(1u32) }
+    }
+    take_inst.ownership = Option.Some(OwnershipOp.Take {
+        dst: r_taken, access: BirMem.Root { at: csa_wc_place(1u32) },
+    })
+    let r_struct = csa_wc_reg(mut regs, CSA_WC_TY_VEC_U64)
+    let blk4: Vec<BirInst> = [
+        take_inst,
+        quiet_inst(BirOp.MakeStruct { dst: r_struct, struct_hash: CSA_WC_STRUCT_DEF, fields: [r_taken] }),
+    ]
+    let blocks: Vec<BirBlock> = [
+        BirBlock { id: 0u32, label: "pre", insts: blk0, term: BirTerminator.Jump { target: 1u32 }, loop_origin: Option.None },
+        BirBlock { id: 1u32, label: "cond", insts: blk1, term: BirTerminator.Branch { cond: r_cond, then_bb: 2u32, else_bb: 3u32, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 2u32, label: "then", insts: blk2, term: BirTerminator.Jump { target: 4u32 }, loop_origin: Option.None },
+        BirBlock { id: 3u32, label: "else", insts: blk3, term: BirTerminator.Jump { target: 4u32 }, loop_origin: Option.None },
+        BirBlock { id: 4u32, label: "join", insts: blk4, term: BirTerminator.Return { value: r_struct, origin: Option.None }, loop_origin: Option.None },
+    ]
+    let counted = csa_wc_counted_for(regs.len(), 3u64, blocks.clone(), true)
+    BirFunction {
+        counted,
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [BirParam { name: "cap", slot: 0u32, ty: CSA_WC_TY_U64, convention: ParamConvention.Read }],
+        return_type: CSA_WC_TY_VEC_U64,
+        slots: [
+            BirSlot { id: 0u32, name: "cap", ty: CSA_WC_TY_U64, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1u32, name: "v", ty: v_ty, kind: BirSlotKind.Local },
+            BirSlot { id: 2u32, name: "unit", ty: CSA_WC_TY_UNIT, kind: BirSlotKind.Local },
+        ],
+        reg_types: regs, blocks, uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+}
+
+/// Wrapper struct whose single field is the duplicate `buf<u64>` type 7, so a slot/register typed
+/// 3 and a wrapper field typed 7 disagree only at the guarded register-type checks.
+priv fn csa_wc_spoof_structs() -> Vec<BirStructDef> {
+    [BirStructDef { def: CSA_WC_STRUCT_DEF, fields: [BirField { name: "items", ty: CSA_WC_TY_WRAP_BUF_U64 }], field_ranges: [Option.None] }]
+}
+
+/// A leaf body that allocates and wraps `Vec<u64>` without ever growing or checking `cap`; it
+/// is not proved `with_capacity_empty`, so callers must still emit the grow path.
+priv fn csa_wc_neg_leaf() -> BirFunction {
+    let regs: Vec<u32> = Vec.new()
+    let r_b = csa_wc_reg(mut regs, CSA_WC_TY_BUF_U64)
+    let r_struct = csa_wc_reg(mut regs, CSA_WC_TY_VEC_U64)
+    let blocks: Vec<BirBlock> = [
+        BirBlock { id: 0u32, label: "pre", insts: [
+            quiet_inst(BirOp.BufNew { dst: r_b, elem_ty: CSA_WC_TY_U64 }),
+            quiet_inst(BirOp.MakeStruct { dst: r_struct, struct_hash: CSA_WC_STRUCT_DEF, fields: [r_b] }),
+        ], term: BirTerminator.Return { value: r_struct, origin: Option.None }, loop_origin: Option.None },
+    ]
+    let counted = csa_wc_counted_for(regs.len(), 1u64, blocks.clone(), true)
+    BirFunction {
+        counted,
+        def: 1u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [BirParam { name: "cap", slot: 0u32, ty: CSA_WC_TY_U64, convention: ParamConvention.Read }],
+        return_type: CSA_WC_TY_VEC_U64,
+        slots: [BirSlot { id: 0u32, name: "cap", ty: CSA_WC_TY_U64, kind: BirSlotKind.ParamValue }],
+        reg_types: regs, blocks, uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+}
+
+priv fn csa_wc_emit_input(with_capacity_empty: bool, with_leaf: bool) -> UnitInput fails { Malformed, BodyGap } {
+    let callee = csa_wc_fn(true)
+    let caller = csa_wc_caller(1u32)
+    let m = unit_empty_module()
+    m.refs = [
+        tcallee(0x7A00), tcallee(0x7A01), tcallee(0x7A02), tcallee(0x7A03), tcallee(0x7A04),
+        tcallee(0x7A05), tcallee(0x7A06), tcallee(0x7A07), tcallee(0x7A08), tcallee(0x7A09), tlayout(0x7A0A),
+    ]
+    m.types = csa_wc_types()
+    m.structs = csa_wc_structs()
+    m.struct_order = [CSA_WC_STRUCT_DEF]
+    m.functions = [
+        BirFunctionEntry { def: 0u32, function: caller },
+        BirFunctionEntry { def: 1u32, function: callee.clone() },
+    ]
+    ir_probe_rt_args(mut m, 2u32, "std.rt.buf_grow_val", 5u64)
+    ir_probe_rt(mut m, 3u32, "std.rt.buf_regrow_u8_val")
+    ir_probe_rt_args(mut m, 4u32, "std.rt.buf_free_sized", 3u64)
+    ir_probe_rt_args(mut m, 5u32, "std.rt.buf_copy_val_aligned", 5u64)
+    let w = csa_wire(m)
+    let base = fixture_unit_input(w, 0u32, StepCount.Off, false)?
+    let inp = fixture_with_runtime(base, w.module, ["std.rt.buf_grow_val", "std.rt.buf_regrow_u8_val", "std.rt.buf_free_sized", "std.rt.buf_copy_val_aligned"])?
+    if with_capacity_empty {
+        for i in 0..inp.callees.len() {
+            if inp.callees[i].def == 1u32 { inp.callees[i].with_capacity_empty = true }
+        }
+    }
+    if !with_leaf { return inp }
+    let leaf_sym = for c in inp.callees { if c.def == 1u32 { break unit_sym_text(c.syms.fn_sym) } } else { "" }
+    let need = needed_unit_rt_syms(inp.function.clone(), StepCount.Off, inp.unchecked_bounds, inp.types.clone(), inp.enums.clone())
+    add_rt_syms(mut need, needed_unit_rt_syms(callee.clone(), StepCount.Off, inp.unchecked_bounds, inp.types.clone(), inp.enums.clone()))
+    let out = inp.clone()
+    out.rt_decls = select_unit_rt_decls(runtime_decls(out.rt_mode), need)?
+    unit_input_with_leaves(out, [UnitLeaf { sym: leaf_sym, function: callee }])
+}
+
+priv fn csa_wc_fn_body(ir: str, sym: str) -> str {
+    let lines: Vec<str> = Vec.new()
+    let inside = false
+    for line in ir.split("\n") {
+        if !inside {
+            if line.starts_with("define ") && line.contains("${sym}(") { inside = true; lines.push(line.clone()) }
+        } else {
+            lines.push(line.clone())
+            if line.starts_with("}") { break }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+test "body_is_with_capacity_empty_in verifies struct wrapper definitions" {
+    let types = csa_wc_types()
+    let structs = csa_wc_structs()
+    let none: Vec<BirStructDef> = []
+
+    assert body_is_with_capacity_empty_in(csa_wc_fn(true), types, structs)
+    assert body_is_with_capacity_empty_in(csa_wc_fn(false), types, none)
+    assert !body_is_with_capacity_empty_in(csa_wc_fn(true), types, none)
+
+    // `@repr(C)` and `@repr(transparent)` single-field wrappers are accepted alongside the default.
+    for repr in [BirRepr.C { nopad: false }, BirRepr.Transparent] {
+        let ok = csa_wc_structs()
+        ok[0u64].repr = repr
+        assert body_is_with_capacity_empty_in(csa_wc_fn(true), types, ok)
+    }
+
+    let union = csa_wc_structs()
+    union[0u64].repr = BirRepr.Union
+    assert !body_is_with_capacity_empty_in(csa_wc_fn(true), types, union)
+
+    let tag = csa_wc_structs()
+    tag[0u64].repr = BirRepr.Tag { tag: BirScalar.U8 }
+    assert !body_is_with_capacity_empty_in(csa_wc_fn(true), types, tag)
+
+    let target_int = csa_wc_structs()
+    target_int[0u64].repr = BirRepr.TargetInt { kind: CTargetIntKind.Long, signed: false }
+    assert !body_is_with_capacity_empty_in(csa_wc_fn(true), types, target_int)
+
+    // A consistent duplicate `buf<u64>` type 7 wrapper is accepted; each register-type lie fails
+    // only at its own guard: slot 1 holds 3 while the wrapper field is 7, and LoadPlace/TakeSlot
+    // produces 7 (the slot/register checks), or 3 into MakeStruct (the wrapper-field check).
+    let wrap = csa_wc_spoof_structs()
+    assert body_is_with_capacity_empty_in(csa_wc_spoof_take_fn(false, CSA_WC_TY_WRAP_BUF_U64, CSA_WC_TY_WRAP_BUF_U64), types, wrap)
+    assert !body_is_with_capacity_empty_in(csa_wc_spoof_take_fn(false, CSA_WC_TY_BUF_U64, CSA_WC_TY_WRAP_BUF_U64), types, wrap)
+    assert !body_is_with_capacity_empty_in(csa_wc_spoof_take_fn(true, CSA_WC_TY_BUF_U64, CSA_WC_TY_WRAP_BUF_U64), types, wrap)
+    assert !body_is_with_capacity_empty_in(csa_wc_spoof_take_fn(false, CSA_WC_TY_BUF_U64, CSA_WC_TY_BUF_U64), types, wrap)
+    assert !body_is_with_capacity_empty_in(csa_wc_spoof_take_fn(true, CSA_WC_TY_BUF_U64, CSA_WC_TY_BUF_U64), types, wrap)
+
+    let interior = csa_wc_structs()
+    interior[0u64].interior_mut = true
+    assert !body_is_with_capacity_empty_in(csa_wc_fn(true), types, interior)
+
+    let two = csa_wc_structs()
+    two[0u64].fields.push(BirField { name: "extra", ty: CSA_WC_TY_U64 })
+    assert !body_is_with_capacity_empty_in(csa_wc_fn(true), types, two)
+
+    let nonbuf = csa_wc_structs()
+    nonbuf[0u64].fields[0u64].ty = CSA_WC_TY_U64
+    assert !body_is_with_capacity_empty_in(csa_wc_fn(true), types, nonbuf)
+
+    let mismatch = csa_wc_structs()
+    mismatch[0u64].fields[0u64].ty = CSA_WC_TY_BUF_U8
+    assert !body_is_with_capacity_empty_in(csa_wc_fn(true), types, mismatch)
+}
+
+test "emit_fn_unit elides buf_grow_val when with_capacity is wired via UnitCallee or UnitLeaf" {
+    let base = csa_wc_emit_input(false, false)?
+    let grow_sym = for c in base.callees { if c.def == 2u32 { break unit_sym_text(c.syms.fn_sym) } } else { "" }
+    assert grow_sym.len > 0
+    let self_sym = unit_sym_text(base.self_sym.fn_sym)
+
+    let ir_plain = emit_fn_unit(base.clone())?
+    let body_plain = csa_wc_fn_body(ir_plain, self_sym)
+    assert body_plain.len > 0 && body_plain.contains(grow_sym)
+
+    let ir_callee = emit_fn_unit(csa_wc_emit_input(true, false)?)?
+    let body_callee = csa_wc_fn_body(ir_callee, self_sym)
+    assert body_callee.len > 0 && !body_callee.contains(grow_sym)
+
+    let ir_leaf = emit_fn_unit(csa_wc_emit_input(false, true)?)?
+    let body_leaf = csa_wc_fn_body(ir_leaf, self_sym)
+    assert body_leaf.len > 0 && !body_leaf.contains(grow_sym)
+
+    // A leaf that never grows or checks `cap` is not proved `with_capacity_empty`: the grow path stays.
+    let neg_base = csa_wc_emit_input(false, false)?
+    let neg_sym = for c in neg_base.callees { if c.def == 1u32 { break unit_sym_text(c.syms.fn_sym) } } else { "" }
+    let ir_neg_leaf = emit_fn_unit(unit_input_with_leaves(neg_base, [UnitLeaf { sym: neg_sym, function: csa_wc_neg_leaf() }]))?
+    let body_neg_leaf = csa_wc_fn_body(ir_neg_leaf, self_sym)
+    assert body_neg_leaf.len > 0 && body_neg_leaf.contains(grow_sym)
+}
+
+/// A unit whose def 0 calls leaf caller def 6, which pushes in a loop over the `Vec<u64>` returned
+/// by sibling leaf def 1. `proved_sibling` makes def 1 a proved `with_capacity_empty` leaf body;
+/// `flag_callee` instead marks def 1's callee record, exercising the callee-flag path.
+priv fn csa_wc_leaf_main(callee: u32) -> BirFunction {
+    let regs: Vec<u32> = Vec.new()
+    let r_call = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    let blocks: Vec<BirBlock> = [
+        BirBlock { id: 0u32, label: "pre", insts: [
+            quiet_inst(BirOp.Call { dst: r_call, callee: callee, args: [] }),
+        ], term: BirTerminator.Return { value: r_call, origin: Option.None }, loop_origin: Option.None },
+    ]
+    let counted = csa_wc_counted_for(regs.len(), 0u64, blocks.clone(), false)
+    BirFunction {
+        counted,
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: CSA_WC_TY_U64, slots: [], reg_types: regs, blocks,
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+}
+
+priv fn csa_wc_leaf_prop_input(proved_sibling: bool, flag_callee: bool) -> UnitInput fails { Malformed, BodyGap } {
+    let callee_fn = csa_wc_fn(true)
+    let leaf_caller = csa_wc_caller(1u32)
+    leaf_caller.def = 6u32
+    let main_caller = csa_wc_leaf_main(6u32)
+    let m = unit_empty_module()
+    m.refs = [
+        tcallee(0x7A00), tcallee(0x7A01), tcallee(0x7A02), tcallee(0x7A03), tcallee(0x7A04),
+        tcallee(0x7A05), tcallee(0x7A06), tcallee(0x7A07), tcallee(0x7A08), tcallee(0x7A09), tlayout(0x7A0A),
+    ]
+    m.types = csa_wc_types()
+    m.structs = csa_wc_structs()
+    m.struct_order = [CSA_WC_STRUCT_DEF]
+    m.functions = [
+        BirFunctionEntry { def: 0u32, function: main_caller },
+        BirFunctionEntry { def: 1u32, function: callee_fn.clone() },
+        BirFunctionEntry { def: 6u32, function: leaf_caller.clone() },
+    ]
+    ir_probe_rt_args(mut m, 2u32, "std.rt.buf_grow_val", 5u64)
+    ir_probe_rt(mut m, 3u32, "std.rt.buf_regrow_u8_val")
+    ir_probe_rt_args(mut m, 4u32, "std.rt.buf_free_sized", 3u64)
+    ir_probe_rt_args(mut m, 5u32, "std.rt.buf_copy_val_aligned", 5u64)
+    let w = csa_wire(m.clone())
+    let base = fixture_unit_input(w, 0u32, StepCount.Off, false)?
+    let inp = fixture_with_runtime(base, w.module, ["std.rt.buf_grow_val", "std.rt.buf_regrow_u8_val", "std.rt.buf_free_sized", "std.rt.buf_copy_val_aligned"])?
+    let c1 = fixture_callee(m, 1u32)?
+    if flag_callee { c1.with_capacity_empty = true }
+    inp.callees.push(c1)
+    let need = needed_unit_rt_syms(inp.function.clone(), StepCount.Off, inp.unchecked_bounds, inp.types.clone(), inp.enums.clone())
+    add_rt_syms(mut need, needed_unit_rt_syms(callee_fn.clone(), StepCount.Off, inp.unchecked_bounds, inp.types.clone(), inp.enums.clone()))
+    add_rt_syms(mut need, needed_unit_rt_syms(leaf_caller.clone(), StepCount.Off, inp.unchecked_bounds, inp.types.clone(), inp.enums.clone()))
+    inp.rt_decls = select_unit_rt_decls(runtime_decls(inp.rt_mode), need)?
+    let leaf1_sym = for c in inp.callees { if c.def == 1u32 { break unit_sym_text(c.syms.fn_sym) } } else { "" }
+    let leaf6_sym = for c in inp.callees { if c.def == 6u32 { break unit_sym_text(c.syms.fn_sym) } } else { "" }
+    assert leaf1_sym.len > 0 && leaf6_sym.len > 0
+    let leaves: Vec<UnitLeaf> = if flag_callee {
+        // Omit leaf 1 so the external with_capacity_empty summary is not contradicted by a visible body.
+        [UnitLeaf { sym: leaf6_sym, function: leaf_caller }]
+    } else {
+        let leaf1 = if proved_sibling { callee_fn } else { csa_wc_neg_leaf() }
+        [
+            UnitLeaf { sym: leaf1_sym, function: leaf1 },
+            UnitLeaf { sym: leaf6_sym, function: leaf_caller },
+        ]
+    }
+    unit_input_with_leaves(inp, leaves)
+}
+
+test "emit_unit_leaves propagates with_cap_defs into an available_externally leaf caller" {
+    let proved = csa_wc_leaf_prop_input(true, false)?
+    let grow_sym = for c in proved.callees { if c.def == 2u32 { break unit_sym_text(c.syms.fn_sym) } } else { "" }
+    let leaf6_sym = for c in proved.callees { if c.def == 6u32 { break unit_sym_text(c.syms.fn_sym) } } else { "" }
+    assert grow_sym.len > 0 && leaf6_sym.len > 0
+    let body_proved = csa_wc_fn_body(emit_fn_unit(proved)?, leaf6_sym)
+    assert body_proved.starts_with("define available_externally ") && !body_proved.contains(grow_sym)
+
+    let unproved = csa_wc_leaf_prop_input(false, false)?
+    let body_unproved = csa_wc_fn_body(emit_fn_unit(unproved)?, leaf6_sym)
+    assert body_unproved.len > 0 && body_unproved.contains(grow_sym)
+
+    let flagged = csa_wc_leaf_prop_input(false, true)?
+    let body_flagged = csa_wc_fn_body(emit_fn_unit(flagged)?, leaf6_sym)
+    assert body_flagged.len > 0 && !body_flagged.contains(grow_sym)
+}

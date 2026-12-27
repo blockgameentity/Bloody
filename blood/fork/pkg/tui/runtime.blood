@@ -1,0 +1,422 @@
+/// Application runtime for `pkg/tui`: retained headless `Runtime<Msg>`, host polling over
+/// `terminal.Host` and `terminal.WakeChannel`, input decoding, and the optional `run` loop.
+namespace tui
+
+/// What an application update asks the runtime to do after handling a message.
+@derive(std.Eq, std.Show, Copy)
+pub enum Action {
+    None,
+    Redraw,
+    Quit,
+}
+
+/// Entry options for a `Runtime` and its `terminal.Host`.
+pub struct RunConfig {
+    alt_screen: bool = true,
+    inline_rows: u16 = 0u16,
+    /// Enables mouse tracking (disabled automatically in inline mode, when `alt_screen: false`).
+    mouse: bool = true,
+    kitty: bool = true,
+    probes: bool = true,
+    tick_ms: u64 = 0u64,
+    title: str = "",
+    init_cap: u64 = 256u64,
+}
+
+/// Retained TUI runtime: one `View`, layout, focus, terminal grid, encoder, input stream and
+/// host output buffers, all reused across frames.
+pub struct Runtime<Msg> {
+    view: View<Msg>,
+    laid: tui.engine.Laid,
+    focus: tui.engine.FocusState,
+    grid: terminal.Grid,
+    enc: terminal.Encoder,
+    keys: terminal.InputStream,
+    modes: terminal.Modes,
+    out: std.bytes.Bytes,
+    rx: std.bytes.Bytes,
+    caps: terminal.Caps,
+    mode: ui.tokens.Theme,
+    theme: Theme,
+    cols: u16,
+    rows: u16,
+    inline_rows: u16,
+    priv out_inline_rows: u16 = 0u16,
+    dirty: bool,
+    layout_dirty: bool = true,
+    focused_win: bool,
+    title: str,
+    progress: terminal.ProgressState,
+    cursor_shape: terminal.CursorShape,
+    meta_dirty: u8,
+    frame_count: u64,
+    hover_chain: Vec<Id>,
+    prev_hover_chain: Vec<Id>,
+    last_hover_msg_id: Id,
+    mouse_col: i16,
+    mouse_row: i16,
+    host_cursor_dirty: bool = false,
+    out_cursor_end: u64 = 0u64,
+    ground: terminal.Ground = terminal.Ground {},
+    priv out_has_progress: bool = false,
+    priv host_progress_active: bool = false,
+    priv rx_chunks: Vec<RxChunk> = [],
+    priv pending_resumed: bool = false,
+    priv out_meta_mask: u8 = 0u8,
+    priv out_flushed: bool = true,
+    priv out_written_from: u64 = 0u64,
+    /// Inline height (rows) of the most recently written frame awaiting `Host.set_inline_rows` shrink.
+    /// Kept independent of `out_inline_rows` / `out_written_from` so later un-flushed re-encodes
+    /// (e.g. title/cursor metadata followed by an unchanged render) cannot erase a pending shrink.
+    priv pending_inline_rows: u16 = 0u16,
+    priv last_hover_owner_id: u64 = 0u64,
+    priv host: HostState,
+    priv canvas: CanvasScratch,
+}
+
+priv fn max_term_cols() -> u16 { terminal.MAX_TERM_COLS.to_u16() }
+
+priv fn max_term_rows() -> u16 { terminal.MAX_TERM_ROWS.to_u16() }
+
+priv fn clamp_cols(cols: u16) -> u16 {
+    let max_c = max_term_cols()
+    if cols == 0 { 1u16 } else if cols > max_c { max_c } else { cols }
+}
+
+priv fn clamp_rows(rows: u16) -> u16 {
+    let max_r = max_term_rows()
+    if rows == 0 { 1u16 } else if rows > max_r { max_r } else { rows }
+}
+
+priv fn u16_from_u32(v: u32) -> u16 {
+    if v > 65535 { 65535u16 } else { v.to_u16() }
+}
+
+priv const META_TITLE: u8 = 1u8
+priv const META_PROGRESS: u8 = 2u8
+priv const META_CURSOR: u8 = 4u8
+/// Cap on eager `Runtime.out` preallocation (256 KiB); larger worst-case frames grow on demand.
+priv const INIT_OUT_CAP: u64 = 262_144u64
+
+/// Creates a runtime for a terminal with `caps`, clamped to terminal bounds.
+pub fn Runtime.new<Msg>(cols: u16, rows: u16, mode: ui.tokens.Theme, caps: terminal.Caps, config: RunConfig) -> Runtime<Msg> {
+    let c = clamp_cols(cols)
+    let r0 = clamp_rows(rows)
+    let inline = !config.alt_screen
+    let inline_limit = resolve_inline_rows(config)
+    let r = if inline && r0 > inline_limit { inline_limit } else { r0 }
+    let theme = Theme.from(mode, caps.color)
+    let enc = terminal.new_encoder(false)
+    terminal.encoder_follow(mut enc, terminal.look_from_caps(caps, mode))
+    if caps.rep { enc.rep = true }
+    if inline { terminal.encoder_inline(mut enc) }
+    enc.rows_clamped = rows.to_u32() > terminal.MAX_TERM_ROWS
+    let g = terminal.new_grid(c.to_u64(), r.to_u64())
+    g.glyphs = caps.glyphs
+    g.width_method = caps.width_method
+    let out_cap = std.num.min<u64>(terminal.frame_capacity(c.to_u64(), r.to_u64()), INIT_OUT_CAP)
+    let modes = terminal.Modes {
+        mouse: config.mouse && config.alt_screen,
+        kitty: if config.kitty && caps.kitty_keyboard { if inline { 7u8 } else { 31u8 } } else { 0u8 },
+    }
+    let has_title = config.title.len() > 0
+    let view = View.new<Msg>(config.init_cap, c, r, theme)
+    view.width_method = caps.width_method
+    let laid = tui.engine.Laid.new(config.init_cap)
+    laid.width_method = caps.width_method
+    Runtime<Msg> {
+        view,
+        laid,
+        focus: tui.engine.FocusState.new(),
+        grid: g,
+        enc,
+        keys: terminal.input_stream(),
+        modes,
+        out: std.bytes.Bytes.with_capacity(out_cap),
+        rx: std.bytes.Bytes.with_capacity(512),
+        caps: caps.clone(),
+        mode,
+        theme,
+        cols: c,
+        rows: r,
+        inline_rows: inline_limit,
+        dirty: true,
+        focused_win: true,
+        title: config.title.clone(),
+        progress: terminal.ProgressState.Hidden,
+        cursor_shape: terminal.CursorShape.Default,
+        meta_dirty: if has_title { META_TITLE } else { 0u8 },
+        frame_count: 0,
+        hover_chain: Vec.with_capacity<Id>(16),
+        prev_hover_chain: Vec.with_capacity<Id>(16),
+        last_hover_msg_id: Id.none(),
+        mouse_col: -1,
+        mouse_row: -1,
+        host: host_state_new(r0, if has_title { META_TITLE } else { 0u8 }),
+        canvas: canvas_scratch_new(),
+    }
+}
+
+/// Resizes the runtime grid and invalidates the encoder for a full redraw.
+pub fn Runtime.resize<Msg>(mut rt: Runtime<Msg>, cols: u16, rows: u16) {
+    host_resize(mut rt, cols, rows)
+}
+
+/// Switches the semantic color mode and rebuilds the theme and encoder look.
+pub fn Runtime.set_mode<Msg>(mut rt: Runtime<Msg>, mode: ui.tokens.Theme) {
+    host_set_custom_palette(mut rt, false)
+    rt.mode = mode
+    if rt.ground.follow && rt.ground.rgb is .Some(value) {
+        rt.ground = rt.ground.heard(value, mode, rt.enc.palette)
+    }
+    rt.theme = Theme.from_ground(mode, rt.caps.color, rt.ground)
+    terminal.encoder_follow(mut rt.enc, terminal.look_from_caps(rt.caps, mode))
+    rt.dirty = true; rt.layout_dirty = true
+}
+
+/// Enables or disables tracking terminal background reports (`Event.Background`).
+/// Enabling immediately applies the last reported background, if any, without losing it on disable.
+pub fn Runtime.set_ground_follow<Msg>(mut rt: Runtime<Msg>, follow: bool) {
+    host_set_ground_follow(mut rt, follow)
+}
+
+/// Replaces the active semantic theme and marks the runtime dirty for redraw.
+pub fn Runtime.set_theme<Msg>(mut rt: Runtime<Msg>, theme: Theme) {
+    host_set_custom_palette(mut rt, true)
+    rt.theme = theme.clone()
+    rt.mode = theme.mode
+    rt.dirty = true; rt.layout_dirty = true
+}
+
+/// Returns a clone of the active semantic theme (zero heap allocations).
+pub fn Runtime.theme<Msg>(rt: Runtime<Msg>) -> Theme {
+    rt.theme.clone()
+}
+
+/// Deepest named node currently hovered, or `Id.none()`.
+pub fn Runtime.hovered_id<Msg>(rt: Runtime<Msg>) -> Id {
+    rt.focus.hovered
+}
+
+/// Whether `id` (or any of its descendants) is currently hovered.
+pub fn Runtime.hovered_contains<Msg>(rt: Runtime<Msg>, id: Id) -> bool {
+    if id.is_none() { return false }
+    let n = rt.hover_chain.len()
+    for i in 0..n {
+        if rt.hover_chain[i] == id { return true }
+    }
+    false
+}
+
+/// Runs overlay-aware hit testing against the current laid-out frame at cell `(col, row)`.
+pub fn Runtime.hit_node_at<Msg>(rt: Runtime<Msg>, col: u16, row: u16) -> Option<tui.engine.Hit> {
+    tui.engine.hit_test(rt.view.decl, rt.laid, col, row)
+}
+
+/// Whether `id` equals the hit node at `(col, row)` or an ancestor up to the enclosing overlay.
+pub fn Runtime.hit_chain_contains<Msg>(rt: Runtime<Msg>, col: u16, row: u16, id: Id) -> bool {
+    if id.is_none() { return false }
+    match tui.engine.hit_test(rt.view.decl, rt.laid, col, row) {
+        .None => false,
+        .Some(h) => {
+            let n = rt.view.decl.len()
+            let cur = h.node
+            let guard = 0u64
+            while cur != tui.engine.NO_NODE && cur.to_u64() < n && guard < tui.engine.MAX_TREE_DEPTH {
+                let ci = cur.to_u64()
+                if rt.view.decl.id[ci] == id { return true }
+                if rt.view.decl.kind[ci] is tui.engine.NodeKind.Overlay { break }
+                cur = rt.view.decl.parent[ci]
+                guard = guard + 1
+            }
+            false
+        },
+    }
+}
+
+/// Clears hover state, resets pointer coordinates to `-1`, and marks dirty if anything was hovered.
+pub fn Runtime.clear_hover<Msg>(mut rt: Runtime<Msg>) {
+    reset_hover(mut rt)
+}
+
+/// Returns the laid-out outer rectangle of the node matching `id`, if present.
+pub fn Runtime.node_rect<Msg>(rt: Runtime<Msg>, id: Id) -> Option<ui.tokens.Area> {
+    let node = rt.view.decl.find(id)
+    if node != tui.engine.NO_NODE && node.to_u64() < rt.laid.rect.len() {
+        .Some(rt.laid.rect[node.to_u64()])
+    } else {
+        .None
+    }
+}
+
+/// Returns the laid-out inner rectangle of the node matching `id`, if present.
+pub fn Runtime.node_inner_rect<Msg>(rt: Runtime<Msg>, id: Id) -> Option<ui.tokens.Area> {
+    let node = rt.view.decl.find(id)
+    if node != tui.engine.NO_NODE && node.to_u64() < rt.laid.inner.len() {
+        .Some(rt.laid.inner[node.to_u64()])
+    } else {
+        .None
+    }
+}
+
+/// Returns the laid-out outer rectangle of node index `node`, if in bounds.
+pub fn Runtime.node_rect_at<Msg>(rt: Runtime<Msg>, node: u32) -> Option<ui.tokens.Area> {
+    let i = node.to_u64()
+    if i < rt.view.decl.len() && i < rt.laid.rect.len() {
+        .Some(rt.laid.rect[i])
+    } else {
+        .None
+    }
+}
+
+/// Returns the node index matching `id` in the current frame, or `None` if absent.
+pub fn Runtime.find_node<Msg>(rt: Runtime<Msg>, id: Id) -> Option<u32> {
+    let node = rt.view.decl.find(id)
+    if node != tui.engine.NO_NODE && node.to_u64() < rt.view.decl.len() { .Some(node) } else { .None }
+}
+
+/// Number of declared nodes in the current frame.
+pub fn Runtime.node_count<Msg>(rt: Runtime<Msg>) -> u64 {
+    rt.view.decl.len()
+}
+
+/// Returns the `Id` of node index `node`, or `Id.none()` if out of bounds.
+pub fn Runtime.node_id<Msg>(rt: Runtime<Msg>, node: u32) -> Id {
+    let i = node.to_u64()
+    if i < rt.view.decl.id.len() { rt.view.decl.id[i] } else { Id.none() }
+}
+
+/// Returns the `NodeKind` of node index `node`, or `None` if out of bounds.
+pub fn Runtime.node_kind<Msg>(rt: Runtime<Msg>, node: u32) -> Option<tui.engine.NodeKind> {
+    let i = node.to_u64()
+    if i < rt.view.decl.kind.len() {
+        .Some(rt.view.decl.kind[i])
+    } else {
+        .None
+    }
+}
+
+/// Returns the parent node index of `node`, or `None` if out of bounds or root.
+pub fn Runtime.node_parent<Msg>(rt: Runtime<Msg>, node: u32) -> Option<u32> {
+    let i = node.to_u64()
+    if i < rt.view.decl.parent.len() {
+        let p = rt.view.decl.parent[i]
+        if p != tui.engine.NO_NODE { .Some(p) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// Returns the click message index attached to `node`, if in bounds and valid.
+pub fn Runtime.node_click_msg<Msg>(rt: Runtime<Msg>, node: u32) -> Option<u32> {
+    let i = node.to_u64()
+    if i < rt.view.decl.msg_idx.len() {
+        let mi = rt.view.decl.msg_idx[i]
+        if mi >= 0 && mi.to_u64() < rt.view.msgs.len() {
+            return .Some(mi.to_u32())
+        }
+    }
+    .None
+}
+
+/// Whether node index `node` has a hover message index attached.
+pub fn Runtime.node_has_hover_msg<Msg>(rt: Runtime<Msg>, node: u32) -> bool {
+    let i = node.to_u64()
+    i < rt.view.decl.hover_msg_idx.len() && rt.view.decl.hover_msg_idx[i] >= 0 && rt.view.decl.hover_msg_idx[i].to_u64() < rt.view.msgs.len()
+}
+
+/// Drops the current keyboard focus, clears its retained `FOCUS_ACTIVE` flag, and clears
+/// `view.focused` without marking the runtime dirty. If a later render has any focusable node,
+/// layout-focus sync auto-focuses the first one in scope.
+pub fn Runtime.clear_focus<Msg>(mut rt: Runtime<Msg>) {
+    let old = rt.focus.current
+    rt.focus.current = Id.none()
+    rt.view.focused = Id.none()
+    if !old.is_none() {
+        patch_focus_flags(mut rt.view.decl, old, Id.none())
+    }
+}
+
+/// Returns a clone of the message at `ix`, or `None` if out of bounds.
+pub fn Runtime.msg_at<Msg: std.Clone>(rt: Runtime<Msg>, ix: u32) -> Option<Msg> {
+    rt.view.msgs.get_cloned(ix.to_u64())
+}
+
+/// Sets the OSC 2 window title (written once on the next encoded frame, and retained for `flush`
+/// even if a later unchanged encode replaces `rt.out` before flushing).
+pub fn Runtime.set_title<Msg>(mut rt: Runtime<Msg>, title: str) {
+    rt.title = title.clone()
+    rt.meta_dirty = rt.meta_dirty | META_TITLE
+    host_mark_meta_dirty(mut rt, META_TITLE)
+    rt.out_meta_mask = rt.out_meta_mask & (0xff ^ META_TITLE)
+    rt.dirty = true; rt.layout_dirty = true
+}
+
+/// Sets the OSC 9;4 progress state (written once on the next encoded frame, and retained for
+/// `flush` even if a later unchanged encode replaces `rt.out` before flushing).
+pub fn Runtime.set_progress<Msg>(mut rt: Runtime<Msg>, p: terminal.ProgressState) {
+    rt.progress = p
+    rt.meta_dirty = rt.meta_dirty | META_PROGRESS
+    host_mark_meta_dirty(mut rt, META_PROGRESS)
+    rt.out_meta_mask = rt.out_meta_mask & (0xff ^ META_PROGRESS)
+    rt.dirty = true; rt.layout_dirty = true
+}
+
+/// Sets the DECSCUSR cursor shape (written once on the next encoded frame).
+pub fn Runtime.set_cursor_shape<Msg>(mut rt: Runtime<Msg>, s: terminal.CursorShape) {
+    rt.cursor_shape = s
+    rt.meta_dirty = rt.meta_dirty | META_CURSOR
+    rt.host_cursor_dirty = true
+    rt.dirty = true; rt.layout_dirty = true
+}
+
+/// Marks the runtime dirty so the next loop iteration renders.
+pub fn Runtime.mark_dirty<Msg>(mut rt: Runtime<Msg>) {
+    rt.dirty = true; rt.layout_dirty = true
+}
+
+/// Whether the runtime needs another frame.
+pub fn Runtime.is_dirty<Msg>(rt: Runtime<Msg>) -> bool {
+    rt.dirty
+}
+
+/// Byte length of the last encoded frame or metadata write.
+pub fn Runtime.last_len<Msg>(rt: Runtime<Msg>) -> u64 {
+    rt.out.len()
+}
+
+/// One row of the current painted grid as text, skipping continuation cells and trimming trailing
+/// ASCII spaces.
+pub fn Runtime.capture_row<Msg>(rt: Runtime<Msg>, row: u64) -> str {
+    if row >= rt.grid.rows || rt.grid.cols == 0 { return "" }
+    let cols = rt.grid.cols
+    let out = std.bytes.Bytes.with_capacity(cols + 1)
+    let base = row * cols
+    for c in 0..cols {
+        let a = rt.grid.next_a.get(base + c)
+        if terminal.unpack_width(a) != 0 {
+            let gl = terminal.unpack_glyph(a)
+            if terminal.is_pooled_glyph(gl) {
+                out.push_str(terminal.cell_text(rt.grid, c, row))
+            } else {
+                let _ = out.push_scalar(gl)
+            }
+        }
+    }
+    let n = out.len()
+    while n > 0 && out.byte(n - 1) == 32 { n -= 1 }
+    if n == 0 { return "" }
+    out.truncate(n)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Every row of the current painted grid joined by newlines.
+pub fn Runtime.capture_text<Msg>(rt: Runtime<Msg>) -> str {
+    let rows = rt.grid.rows
+    let out = std.text.with_capacity(rows * (rt.grid.cols + 1))
+    for r in 0..rows {
+        if r > 0 { out.push("\n") }
+        out.push(rt.capture_row(r))
+    }
+    out
+}

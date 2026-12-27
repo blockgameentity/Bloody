@@ -1,0 +1,1188 @@
+/// Regression tests for `evidence_file`, `qv2_save_evidence`, and `qv2_load_evidence` (MA-017):
+/// bounded, non-following, non-blocking reads and bounded atomic writes through `CheckoutFile`.
+namespace blood.drive;
+
+priv extern service EvPosix {
+    @target(os: "linux", os: "macos") fn symlink(target: str, linkpath: str) -> i32 fails { std.os.Errno } = "symlink";
+    @target(os: "linux", os: "macos") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+}
+
+priv fn ev_digest(seed: u8) -> blood_core.ContentDigest {
+    blood_core.digest("b2.drive.evidence.test.v1", [seed])
+}
+
+priv fn ev_sample(seed: u8) -> QueryEvidence {
+    QueryEvidence {
+        key: ev_digest(seed)
+        obs: blood.query.ReplayObservation {
+            exit_code: 0u8
+            accepted: true
+            head: blood_core.SnapshotId { root: ev_digest(seed + 1u8) }
+            roots: ev_digest(seed + 2u8)
+            diagnostics: ev_digest(seed + 3u8)
+            projections: ev_digest(seed + 4u8)
+        }
+        defs: 42u64 + seed.to_u64()
+        packages: ["app", "core"]
+        bindings: ev_digest(seed + 5u8)
+    }
+}
+
+priv fn ev_same(a: QueryEvidence, b: QueryEvidence) -> bool {
+    a.key == b.key && a.obs == b.obs && a.defs == b.defs && a.packages == b.packages && a.bindings == b.bindings
+}
+
+priv fn ev_test_base_header(index_digest: blood_core.ContentDigest) -> EvidenceBaseHeader {
+    let zero = blood_core.ContentDigest.zero()
+    let empty: [u8] = []
+    let span = blood.query.Span { at: 0u64, len: 0u32, plain: 0u32, digest: zero }
+    let space = blood_core.CacheSpace { toolchain: zero, format: blood_core.CACHE_FORMAT }
+    let domain = blood_core.DomainDigest { space, policy: zero }
+    let packages: Vec<str> = []
+    EvidenceBaseHeader {
+        bindings_root: zero
+        image_root: span
+        slot: .Main
+        tail: .None
+        base: 0u64
+        base_tier_root: span
+        prefix: .None
+        borrowed: .None
+        intern_len: 0u32
+        intern_digest: zero
+        library: 0u32
+        domains: blood.query.StageDomains {
+            expand: domain, contract: domain, check: domain, access: domain, emit: domain,
+            bake: domain, instance: domain, link: domain, tests: domain
+        }
+        ban: blood.query.BanFence { space, epoch: 0u64, state: .Clean }
+        coverage: zero
+        defs: 0u64
+        packages
+        bindings: zero
+        count: 0u64
+        index_digest
+        answers_len: 0u64
+        answers_digest: blood_core.digest("b2.query.answers.v1", empty)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum EvMode {
+    Pass
+    OtherKind
+    SymlinkKind
+    Oversized
+    SwapId
+    SwapToOther
+}
+
+priv struct EvState {
+    target: str = ""
+    mode: EvMode = EvMode.Pass
+    oversized_len: u64 = 0u64
+    opens: u64 = 0u64
+    blocking_opens: u64 = 0u64
+    raw_reads: u64 = 0u64
+    read_ats: u64 = 0u64
+    closes: u64 = 0u64
+    target_fd: i32 = -1i32
+    target_reads: u64 = 0u64
+    target_read_end: u64 = 0u64
+}
+
+priv shareable service EvGate {
+    fn arm(target: str, mode: EvMode, oversized_len: u64);
+    fn on_stat(path: str, st: std.sys.Stat) -> std.sys.Stat;
+    fn on_stat_fd(st: std.sys.Stat) -> std.sys.Stat;
+    fn on_open(path: str, how: std.sys.OpenHow);
+    fn on_opened(path: str, fd: i32);
+    fn on_raw_read();
+    fn on_read_at(fd: i32, at: u64, len: u64);
+    fn on_close(fd: i32);
+    fn snapshot() -> EvState;
+}
+
+priv layer EvStore(): EvGate {
+    let state: std.sync.Shared<std.sync.Mutex<EvState>> =
+        std.sync.Shared.new_mutex<EvState>(EvState {})
+
+    fn arm(target: str, mode: EvMode, oversized_len: u64) {
+        std.sync.Shared.with_mutex<EvState, ()>(state, |mut s: EvState| {
+            s.target = target.clone()
+            s.mode = mode
+            s.oversized_len = oversized_len
+            s.opens = 0u64
+            s.blocking_opens = 0u64
+            s.raw_reads = 0u64
+            s.read_ats = 0u64
+            s.closes = 0u64
+            s.target_fd = -1i32
+            s.target_reads = 0u64
+            s.target_read_end = 0u64
+        })
+    }
+
+    fn on_stat(path: str, st: std.sys.Stat) -> std.sys.Stat {
+        let out = st
+        std.sync.Shared.with_mutex<EvState, ()>(state, |mut s: EvState| {
+            if path != s.target { return }
+            match s.mode {
+                EvMode.Pass => ()
+                EvMode.OtherKind => { out.kind = std.sys.FileKind.Other }
+                EvMode.SymlinkKind => { out.kind = std.sys.FileKind.Symlink }
+                EvMode.Oversized => { out.kind = std.sys.FileKind.File; out.len = s.oversized_len }
+                EvMode.SwapId => { out.kind = std.sys.FileKind.File; out.inode = 101u64; out.inode_hi = 0u64; out.len = 64u64 }
+                EvMode.SwapToOther => { out.kind = std.sys.FileKind.File }
+            }
+        })
+        out
+    }
+
+    fn on_stat_fd(st: std.sys.Stat) -> std.sys.Stat {
+        let out = st
+        std.sync.Shared.with_mutex<EvState, ()>(state, |mut s: EvState| {
+            match s.mode {
+                EvMode.Pass => ()
+                EvMode.OtherKind => ()
+                EvMode.SymlinkKind => ()
+                EvMode.Oversized => { out.kind = std.sys.FileKind.File; out.len = s.oversized_len }
+                EvMode.SwapId => { out.kind = std.sys.FileKind.File; out.inode = 202u64; out.inode_hi = 0u64; out.len = 64u64 }
+                EvMode.SwapToOther => { out.kind = std.sys.FileKind.Other }
+            }
+        })
+        out
+    }
+
+    fn on_open(path: str, how: std.sys.OpenHow) {
+        std.sync.Shared.with_mutex<EvState, ()>(state, |mut s: EvState| {
+            if path != s.target { return }
+            s.opens += 1u64
+            if !(how is std.sys.OpenHow.ReadNonBlock | std.sys.OpenHow.ReadNonBlockNoFollow) { s.blocking_opens += 1u64 }
+        })
+    }
+
+    fn on_opened(path: str, fd: i32) {
+        std.sync.Shared.with_mutex<EvState, ()>(state, |mut s: EvState| {
+            if path == s.target { s.target_fd = fd }
+        })
+    }
+
+    fn on_raw_read() {
+        std.sync.Shared.with_mutex<EvState, ()>(state, |mut s: EvState| { s.raw_reads += 1u64 })
+    }
+
+    fn on_read_at(fd: i32, at: u64, len: u64) {
+        std.sync.Shared.with_mutex<EvState, ()>(state, |mut s: EvState| {
+            s.read_ats += 1u64
+            if s.target_fd >= 0i32 && fd == s.target_fd {
+                s.target_reads += 1u64
+                let end = if at > std.u64.MAX - len { std.u64.MAX } else { at + len }
+                if end > s.target_read_end { s.target_read_end = end }
+            }
+        })
+    }
+
+    fn on_close(fd: i32) {
+        std.sync.Shared.with_mutex<EvState, ()>(state, |mut s: EvState| {
+            s.closes += 1u64
+            if s.target_fd >= 0i32 && fd == s.target_fd { s.target_fd = -1i32 }
+        })
+    }
+
+    fn snapshot() -> EvState {
+        let out = EvState {}
+        std.sync.Shared.with_mutex<EvState, ()>(state, |mut s: EvState| {
+            out = s.clone()
+        })
+        out
+    }
+}
+
+priv layer EvFaultFs: std.sys.Fs needs { std.sys.Fs, EvGate } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { EvGate.on_raw_read(); std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { EvGate.on_raw_read(); std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { EvGate.on_raw_read(); std.sys.Fs.read_text(path)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { EvGate.on_stat(path.clone(), std.sys.Fs.stat(path)?) }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { EvGate.on_stat_fd(std.sys.Fs.stat_fd(fd)?) }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        EvGate.on_open(path.clone(), how)
+        let fd = std.sys.Fs.open(path.clone(), how)?
+        EvGate.on_opened(path, fd.borrow().raw_fd())
+        fd
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { EvGate.on_raw_read(); std.sys.Fs.read_some(fd, mut into)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        EvGate.on_read_at(fd.borrow().raw_fd(), at, len)
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        EvGate.on_close(fd.borrow().raw_fd())
+        std.sys.Fs.close(move fd)?
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { EvGate.on_raw_read(); std.sys.Fs.read_into_os(path, mut into)? }
+    ..
+}
+
+priv fn ev_probe(dir: str, key: blood_core.ContentDigest, mode: EvMode, oversized_len: u64) -> (Option<QueryEvidence>, EvState) needs { std.sys.Fs } {
+    provide { EvStore } {
+        EvGate.arm(evidence_file(dir).path, mode, oversized_len)
+        let got = provide { EvFaultFs } { qv2_load_evidence(dir, key) }
+        (got, EvGate.snapshot())
+    }
+}
+
+test "query_v2 evidence: round-trip accepts matching key and rejects wrong key, corrupt, missing, and directory" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qv2-ev-rt")?
+        defer { std.os.remove_all(dir) ?? () }
+        let slot = evidence_file(dir)
+        assert slot.path == "$dir/evidence"
+        assert slot.limit == blood.store_v2.MAX_FRAME + blood.store_v2.ENVELOPE_OVERHEAD
+
+        let sample = ev_sample(1u8)
+        assert qv2_load_evidence(dir, sample.key) is .None
+
+        qv2_save_evidence(dir, sample.clone())
+        assert qv2_load_evidence(dir, sample.key) is .Some(got) && ev_same(got, sample)
+        assert qv2_load_evidence(dir, ev_digest(99u8)) is .None
+
+        // Corrupt envelope byte -> miss.
+        let raw = std.sys.Fs.read(slot.path)?
+        raw[raw.len() / 2u64] = raw[raw.len() / 2u64] ^ 1u8
+        std.sys.Fs.write(slot.path, raw)?
+        assert qv2_load_evidence(dir, sample.key) is .None
+
+        // Truncated envelope -> miss.
+        std.sys.Fs.write(slot.path, [1u8, 2u8])?
+        assert qv2_load_evidence(dir, sample.key) is .None
+
+        // Directory standing at `$dir/evidence` -> miss.
+        std.sys.Fs.remove(slot.path)?
+        std.sys.Fs.make_dir_all(slot.path)?
+        assert qv2_load_evidence(dir, sample.key) is .None
+    }
+}
+
+test "query_v2 evidence: POSIX symlink and writerless FIFO are rejected and save does not write through symlink" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        if std.os.target() is .Windows { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qv2-ev-posix")?
+        defer { std.os.remove_all(dir) ?? () }
+        let decoy_dir = "$dir/decoy"
+        let cache_dir = "$dir/cache"
+        std.sys.Fs.make_dir_all(decoy_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+
+        let sample = ev_sample(10u8)
+        qv2_save_evidence(decoy_dir, sample.clone())
+        let decoy_path = evidence_file(decoy_dir).path
+        let decoy_bytes = std.sys.Fs.read(decoy_path)?
+        assert decoy_bytes.len() > blood.store_v2.ENVELOPE_OVERHEAD
+
+        let cache_path = evidence_file(cache_dir).path
+        let _ = provide { EvPosix } { EvPosix.symlink(decoy_path.clone(), cache_path.clone())? }
+        // Never follows a symlink even when its target holds a valid envelope for the same key.
+        assert qv2_load_evidence(cache_dir, sample.key) is .None
+
+        // Saving atomically replaces the symlink without modifying its target.
+        let replacement = ev_sample(20u8)
+        qv2_save_evidence(cache_dir, replacement.clone())
+        assert std.sys.Fs.read(decoy_path)? == decoy_bytes
+        assert std.sys.Fs.lstat(cache_path)?.kind is std.sys.FileKind.File
+        assert qv2_load_evidence(cache_dir, replacement.key) is .Some(got) && ev_same(got, replacement)
+
+        // A writerless FIFO returns None without blocking.
+        std.sys.Fs.remove(cache_path)?
+        let _ = provide { EvPosix } { EvPosix.mkfifo(cache_path.clone(), 420u32)? }
+        assert qv2_load_evidence(cache_dir, replacement.key) is .None
+    }
+}
+
+test "query_v2 evidence: rejects non-regular, symlink, oversized, and TOCTOU file_id swap without reading" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qv2-ev-fault")?
+        defer { std.os.remove_all(dir) ?? () }
+        let sample = ev_sample(30u8)
+        qv2_save_evidence(dir, sample.clone())
+        let over = evidence_file(dir).limit + 1u64
+
+        // Normal load opens non-blocking, uses read_at (never raw Fs.read), and closes fd.
+        let (ok_got, ok_st) = ev_probe(dir, sample.key, EvMode.Pass, over)
+        assert ok_got is .Some(got) && ev_same(got, sample)
+        assert ok_st.raw_reads == 0u64 && ok_st.opens == 1u64 && ok_st.blocking_opens == 0u64
+        assert ok_st.read_ats == 1u64 && ok_st.closes == 1u64
+
+        // Non-regular entry (FIFO/device -> FileKind.Other) is rejected before open.
+        let (other_got, other_st) = ev_probe(dir, sample.key, EvMode.OtherKind, over)
+        assert other_got is .None && other_st.opens == 0u64 && other_st.raw_reads == 0u64 && other_st.read_ats == 0u64
+
+        // Symlink is rejected before open.
+        let (sym_got, sym_st) = ev_probe(dir, sample.key, EvMode.SymlinkKind, over)
+        assert sym_got is .None && sym_st.opens == 0u64 && sym_st.raw_reads == 0u64 && sym_st.read_ats == 0u64
+
+        // Oversized regular file (limit + 1) is rejected without reading/allocating and fd is closed.
+        let (big_got, big_st) = ev_probe(dir, sample.key, EvMode.Oversized, over)
+        assert big_got is .None && big_st.raw_reads == 0u64 && big_st.read_ats == 0u64
+        assert big_st.blocking_opens == 0u64 && big_st.closes == big_st.opens
+
+        // TOCTOU file_id swap between lstat and stat_fd is rejected without reading and fd is closed.
+        let (swap_got, swap_st) = ev_probe(dir, sample.key, EvMode.SwapId, over)
+        assert swap_got is .None && swap_st.raw_reads == 0u64 && swap_st.read_ats == 0u64
+        assert swap_st.blocking_opens == 0u64 && swap_st.closes == swap_st.opens
+
+        // TOCTOU swap from regular file to non-regular entry opens non-blocking and never reads.
+        let (kind_got, kind_st) = ev_probe(dir, sample.key, EvMode.SwapToOther, over)
+        assert kind_got is .None && kind_st.raw_reads == 0u64 && kind_st.read_ats == 0u64
+        assert kind_st.opens == 1u64 && kind_st.blocking_opens == 0u64 && kind_st.closes == 1u64
+    }
+}
+
+test "query_v2 evidence: oversized save guard refuses writes above limit and keeps prior file" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qv2-ev-save")?
+        defer { std.os.remove_all(dir) ?? () }
+        assert evidence_file(dir).limit == blood.store_v2.MAX_FRAME + blood.store_v2.ENVELOPE_OVERHEAD
+
+        let bounded = CheckoutFile { path: "$dir/evidence-bounded", limit: 8u64 }
+        let too_big = bounded.save([0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+        assert too_big.written == 0u64 && too_big.miss is .Some
+        assert !std.sys.Fs.exists(bounded.path)?
+
+        let exact = bounded.save([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+        assert exact.written == 8u64 && exact.miss is .None
+        assert bounded.read() == .Some([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+
+        let rejected = bounded.save([9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8])
+        assert rejected.written == 0u64 && rejected.miss is .Some
+        assert bounded.read() == .Some([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+    }
+}
+
+priv fn ev_reach_probe(path: str, limit: u64, mode: EvMode, oversized_len: u64) -> (Option<Vec<u8>>, EvState) needs { std.sys.Fs } {
+    provide { EvStore } {
+        EvGate.arm(path, mode, oversized_len)
+        let got = provide { EvFaultFs } { k2_reach_bytes_read(path, limit) }
+        (got, EvGate.snapshot())
+    }
+}
+
+test "k2_reach_bytes_read: opens non-blocking and rejects non-regular, symlink, FIFO, oversized, and TOCTOU swap" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-reach-nb")?
+        defer { std.os.remove_all(dir) ?? () }
+        let path = "$dir/reach"
+        let limit = 1024u64
+        let framed = blood.store_v2.envelope("b2.drive.reach.test.v1", [1u8, 2u8, 3u8, 4u8])
+        assert CheckoutFile { path: path.clone(), limit }.save(framed.clone()).miss is .None
+
+        let (ok_got, ok_st) = ev_reach_probe(path, limit, EvMode.Pass, limit + 1u64)
+        assert ok_got == .Some(framed.clone())
+        assert ok_st.raw_reads == 0u64 && ok_st.opens == 1u64 && ok_st.blocking_opens == 0u64
+        assert ok_st.read_ats == 2u64 && ok_st.closes == 1u64
+
+        for mode in [EvMode.OtherKind, EvMode.SymlinkKind, EvMode.Oversized] {
+            let (got, st) = ev_reach_probe(path, limit, mode, limit + 1u64)
+            assert got is .None && st.opens == 0u64 && st.raw_reads == 0u64 && st.read_ats == 0u64
+        }
+        for mode in [EvMode.SwapId, EvMode.SwapToOther] {
+            let (got, st) = ev_reach_probe(path, limit, mode, limit + 1u64)
+            assert got is .None && st.opens == 1u64 && st.blocking_opens == 0u64
+            assert st.raw_reads == 0u64 && st.read_ats == 0u64 && st.closes == 1u64
+        }
+
+        if std.os.target() is .Windows { return }
+        let link_path = "$dir/reach.link"
+        let _ = provide { EvPosix } { EvPosix.symlink(path.clone(), link_path.clone())? }
+        assert k2_reach_bytes_read(link_path, limit) is .None
+        let fifo_path = "$dir/reach.fifo"
+        let _ = provide { EvPosix } { EvPosix.mkfifo(fifo_path.clone(), 420u32)? }
+        assert k2_reach_bytes_read(fifo_path, limit) is .None
+    }
+}
+
+/// True when no usable base could be opened, closing any descriptor that was.
+priv fn ev_base_open_missing(dir: str, mut saw_file: bool) -> bool needs { std.sys.Fs } {
+    let opened = ev_open_base_fd(dir, mut saw_file)
+    match move opened {
+        .Some(pair) => {
+            let (fd, _) = pair
+            std.sys.close_quiet(move fd)
+            false
+        }
+        .None => true
+    }
+}
+
+priv fn ev_delta_read_probe(cs: blood.query.QuerySession, request: blood.query.QueryRequest, base_path: str) -> (Option<(blood.query.ReplayObservation, u64, blood.query.ReplayBindings, u64, u64)>, bool, EvState) needs { std.sys.Fs } {
+    let coverage = blood.query.seal_coverage(request)
+    provide { EvStore } {
+        EvGate.arm(base_path, EvMode.Pass, 0u64)
+        let saw = false
+        let res = provide { EvFaultFs } {
+            let got = qv2_delta_workspace_evidence(cs, request, coverage, mut saw)
+            (got, saw)
+        }
+        let (out, saw_base) = res
+        (out, saw_base, EvGate.snapshot())
+    }
+}
+
+priv fn ev_ws_write(root: str, f0_body: str, extra_fn: bool) needs { std.sys.Fs } {
+    for k in 0..32u64 {
+        let s = "namespace app.m${k};\n"
+        for j in 0..8u64 {
+            if k == 0u64 && j == 0u64 {
+                s.push("pub fn f${k}_${j}() -> u64 { ${f0_body} }\n")
+            } else {
+                s.push("pub fn f${k}_${j}() -> u64 { ${j} }\n")
+            }
+        }
+        if k == 0u64 && extra_fn { s.push("pub fn f_new() -> u64 { 7u64 }\n") }
+        let _ = try std.sys.Fs.write("$root/m${k}.blood", std.bytes.of_str(s))
+    }
+}
+
+priv fn ev_report_matches(obs: blood.query.ReplayObservation, defs: u64, names: blood.query.ReplayBindings, r: V2Report) -> bool {
+    r.ok == obs.accepted && r.defs == defs && r.packages == names.packages &&
+        r.bindings == qv2_hex(names.bindings) && r.answers == qv2_hex(obs.projections) &&
+        r.causes == qv2_hex(obs.diagnostics) && r.head == qv2_hex(obs.head.root) &&
+        r.roots == qv2_hex(obs.roots)
+}
+
+priv fn ev_oracle(root: str, db: str, id: blood.emit.BinaryIdentity) -> (blood.query.ReplayObservation, u64, blood.query.ReplayBindings) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive_core.WorkspaceFault, ManifestRefusal } {
+    let disk = blood.drive_core.system_disk()
+    let program = blood.drive_core.pkg_discover(mut disk, root)?
+    let owner = blood.query.QuerySession.open(k2_store_dir(db))?
+    let oracle_req = qv2_request(db, .Check { names: [] }, id)
+    oracle_req.mode = .Incremental
+    qv2_pkg_parameters(program.names, program.pkgs, [], mut oracle_req)
+    let oracle_cs = blood.query.QuerySession.inspect(move owner, oracle_req)?
+    defer oracle_cs.close()
+    oracle_cs.replay_evidence()?
+}
+
+test "query_v2 evidence-base: ev_cmp_member_product_key matches blood_core.packed byte order" {
+    let vals: [u64; 12] = [
+        0u64, 1u64, 2u64, 127u64, 128u64, 129u64, 255u64, 16383u64, 16384u64,
+        (1u64 << 56u64) - 1u64, 1u64 << 56u64, std.u64.MAX,
+    ]
+    let phases = [blood_core.Phase.Contract, blood_core.Phase.Access, blood_core.Phase.Check]
+    let tags = [2u8, 3u8, 4u8]
+    let ids: Vec<blood_core.DefId> = []
+    for ai in 0..12u64 {
+        for bi in 0..12u64 {
+            ids.push(blood_core.DefId { hi: vals[ai], lo: vals[bi] })
+        }
+    }
+    let id_list: Vec<blood_core.DefId> = []
+    let tag_list: Vec<u8> = []
+    let keys: Vec<Vec<u8>> = []
+    for id in ids.view_of() {
+        for pi in 0..3u64 {
+            let p = blood_core.Product { subject: .Member(id), phase: phases[pi] }
+            id_list.push(id)
+            tag_list.push(tags[pi])
+            keys.push(blood_core.packed(p))
+        }
+    }
+    for i in 0..id_list.len() {
+        for j in 0..id_list.len() {
+            let got = ev_cmp_member_product_key(id_list[i], tag_list[i], id_list[j], tag_list[j])
+            let want = std.bytes.cmp(keys[i].view_of(), keys[j].view_of())
+            assert got == want
+        }
+    }
+}
+
+test "query_v2 evidence-base delta preserves exact replay parity across body and intervening compact edits" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") == "1" { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qv2-evb-delta")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        std.os.mkdir_all(root)?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        ev_ws_write(root, "0", false)
+        let db = "$dir/db"
+        let cache = k2_cache_dir(db)
+        let base_path = evidence_base_file(cache).path
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.off()
+        let cmp = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
+        let js = CliInvocation { db: db.clone(), branch: "main", format: .Json, cmd: .Check { names: [] } }
+        let frz = CliInvocation { db: db.clone(), branch: "main", format: .Json, read_only_store: true, cmd: .Check { names: [] } }
+
+        // Compact checks never write an evidence-base.
+        assert qv2_run(cmp, root, mut lib, id, mut prof)?.code == 0u8
+        assert !(std.sys.Fs.exists(base_path) ?? true)
+
+        // First --json check writes the base and counts every member and product.
+        let w0 = std.json.decode<V2Report>(std.text.trim(qv2_run(js, root, mut lib, id, mut prof)?.text))?
+        assert w0.ok && w0.defs == 256u64
+        assert w0.work.evidence_members_read == 256u64 && w0.work.evidence_products_read == 768u64
+        assert w0.work.blobs_read == 0u64
+        assert std.sys.Fs.exists(base_path) ?? false
+
+        // Body edit: delta path reads only dirty-page products and matches replay_evidence.
+        ev_ws_write(root, "101", false)
+        let e1 = std.json.decode<V2Report>(std.text.trim(qv2_run(js, root, mut lib, id, mut prof)?.text))?
+        assert e1.ok && !e1.seal_hit && e1.answers != w0.answers && e1.bindings == w0.bindings
+        assert e1.work.evidence_members_read == 0u64 && e1.work.evidence_products_read > 0u64 && e1.work.evidence_products_read < 768u64
+        assert e1.work.blobs_read == 0u64
+        let (o1, d1, n1) = ev_oracle(root, db, id)?
+        assert ev_report_matches(o1, d1, n1, e1)
+
+        // Intervening compact edit, then another body edit still patches only dirty pages.
+        ev_ws_write(root, "102", false)
+        assert qv2_run(cmp, root, mut lib, id, mut prof)?.code == 0u8
+        ev_ws_write(root, "103", false)
+        let e2 = std.json.decode<V2Report>(std.text.trim(qv2_run(js, root, mut lib, id, mut prof)?.text))?
+        assert e2.ok && e2.answers != e1.answers && e2.bindings == w0.bindings
+        assert e2.work.evidence_members_read == 0u64 && e2.work.evidence_products_read > 0u64 && e2.work.evidence_products_read < 768u64
+        let (o2, d2, n2) = ev_oracle(root, db, id)?
+        assert ev_report_matches(o2, d2, n2, e2)
+
+        // --frozen reads the base without creating evidence files, even when the base is gone.
+        std.sys.Fs.remove("$cache/evidence")?
+        std.sys.Fs.remove("$cache/evidence-pin")?
+        let rf = std.json.decode<V2Report>(std.text.trim(qv2_run(frz, root, mut lib, id, mut prof)?.text))?
+        assert rf.ok && ev_report_matches(o2, d2, n2, rf)
+        assert !(std.sys.Fs.exists("$cache/evidence") ?? true) && !(std.sys.Fs.exists("$cache/evidence-pin") ?? true)
+        std.sys.Fs.remove(base_path)?
+        let rf2 = std.json.decode<V2Report>(std.text.trim(qv2_run(frz, root, mut lib, id, mut prof)?.text))?
+        assert rf2.ok && ev_report_matches(o2, d2, n2, rf2)
+        assert !(std.sys.Fs.exists(base_path) ?? true)
+        assert !(std.sys.Fs.exists("$cache/evidence") ?? true) && !(std.sys.Fs.exists("$cache/evidence-pin") ?? true)
+
+        // Restore the base via an unfrozen --json check.
+        let e3 = std.json.decode<V2Report>(std.text.trim(qv2_run(js, root, mut lib, id, mut prof)?.text))?
+        assert e3.ok && e3.answers == e2.answers && ev_report_matches(o2, d2, n2, e3)
+        assert std.sys.Fs.exists(base_path) ?? false
+
+        // Corrupt the answers region: the delta hash rejects it, falls back and removes the file.
+        let raw0 = std.sys.Fs.read(base_path)?
+        assert raw0.len() > 60u64
+        raw0[raw0.len() - 1u64] = raw0[raw0.len() - 1u64] ^ 1u8
+        std.sys.Fs.write(base_path, raw0)?
+        ev_ws_write(root, "104", false)
+        let e4a = std.json.decode<V2Report>(std.text.trim(qv2_run(js, root, mut lib, id, mut prof)?.text))?
+        let (o4a, d4a, n4a) = ev_oracle(root, db, id)?
+        assert e4a.ok && ev_report_matches(o4a, d4a, n4a, e4a)
+        assert !(std.sys.Fs.exists(base_path) ?? true)
+        std.sys.Fs.remove("$cache/evidence")?
+        std.sys.Fs.remove("$cache/evidence-pin")?
+        let restore1 = std.json.decode<V2Report>(std.text.trim(qv2_run(js, root, mut lib, id, mut prof)?.text))?
+        assert restore1.ok && ev_report_matches(o4a, d4a, n4a, restore1) && (std.sys.Fs.exists(base_path) ?? false)
+
+        // Corrupt the index region: index digest rejects it and the base is removed.
+        let raw1 = std.sys.Fs.read(base_path)?
+        let hdr_len1 = std.bytes.load_u64_le(raw1.view_of(), 8u64)
+        let index_offset1 = 48u64 + hdr_len1
+        assert index_offset1 + 24u64 <= raw1.len()
+        raw1[index_offset1] = raw1[index_offset1] ^ 1u8
+        std.sys.Fs.write(base_path, raw1)?
+        ev_ws_write(root, "105", false)
+        let e4b = std.json.decode<V2Report>(std.text.trim(qv2_run(js, root, mut lib, id, mut prof)?.text))?
+        let (o4b, d4b, n4b) = ev_oracle(root, db, id)?
+        assert e4b.ok && ev_report_matches(o4b, d4b, n4b, e4b)
+        assert !(std.sys.Fs.exists(base_path) ?? true)
+        std.sys.Fs.remove("$cache/evidence")?
+        std.sys.Fs.remove("$cache/evidence-pin")?
+        let restore2 = std.json.decode<V2Report>(std.text.trim(qv2_run(js, root, mut lib, id, mut prof)?.text))?
+        assert restore2.ok && ev_report_matches(o4b, d4b, n4b, restore2) && (std.sys.Fs.exists(base_path) ?? false)
+
+        // Truncated/corrupt header: fast path replaces the file cleanly with exact parity.
+        std.sys.Fs.write(base_path, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8])?
+        ev_ws_write(root, "106", false)
+        let e4c = std.json.decode<V2Report>(std.text.trim(qv2_run(js, root, mut lib, id, mut prof)?.text))?
+        let (o4c, d4c, n4c) = ev_oracle(root, db, id)?
+        assert e4c.ok && ev_report_matches(o4c, d4c, n4c, e4c)
+        assert std.sys.Fs.exists(base_path) ?? false
+        assert ev_read_base_header(cache) is .Some(_)
+
+        // Adding a function changes bindings: the old base is not used and the new one is written.
+        ev_ws_write(root, "106", true)
+        let e5 = std.json.decode<V2Report>(std.text.trim(qv2_run(js, root, mut lib, id, mut prof)?.text))?
+        assert e5.ok && e5.defs == 257u64 && e5.bindings != e4c.bindings
+        assert e5.work.evidence_members_read == 257u64 && e5.work.evidence_products_read == 771u64
+        let (o5, d5, n5) = ev_oracle(root, db, id)?
+        assert ev_report_matches(o5, d5, n5, e5)
+
+        // Rejected body edit fails closed and repeats deterministically through replay_evidence.
+        ev_ws_write(root, "oops", true)
+        let bad_out = qv2_run(js, root, mut lib, id, mut prof)?
+        let bad = std.json.decode<V2Report>(std.text.trim(bad_out.text))?
+        assert !bad.ok && bad_out.code == 1u8
+        let bad2 = std.json.decode<V2Report>(std.text.trim(qv2_run(js, root, mut lib, id, mut prof)?.text))?
+        assert !bad2.ok && bad2.answers == bad.answers && bad2.causes == bad.causes && bad2.roots == bad.roots
+        assert bad2.head == bad.head && bad2.defs == bad.defs && bad2.bindings == bad.bindings && bad2.packages == bad.packages
+        assert bad2.diagnostics == bad.diagnostics
+
+        // Scoped --json check stays on its exact replay path and is unaffected.
+        ev_ws_write(root, "106", true)
+        let scoped = CliInvocation { db: db.clone(), branch: "main", format: .Json, cmd: .Check { names: ["app.m0.f0_0"] } }
+        let srep = std.json.decode<V2Report>(std.text.trim(qv2_run(scoped, root, mut lib, id, mut prof)?.text))?
+        assert srep.ok
+    }
+}
+
+test "query_v2 evidence-base rejects symlink and fifo" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        if std.os.target() is .Windows { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qv2-evb-posix")?
+        defer { std.os.remove_all(dir) ?? () }
+        std.sys.Fs.make_dir_all(dir)?
+        let decoy = "$dir/decoy"
+        std.sys.Fs.write(decoy, [1u8, 2u8, 3u8, 4u8])?
+        let path = evidence_base_file(dir).path
+        let _ = provide { EvPosix } { EvPosix.symlink(decoy, path)? }
+        assert ev_read_base_header(dir) is .None
+        let saw_sym = false
+        assert ev_base_open_missing(dir, mut saw_sym) && !saw_sym
+        std.sys.Fs.remove(path)?
+        let _ = provide { EvPosix } { EvPosix.mkfifo(path, 420u32)? }
+        assert ev_read_base_header(dir) is .None
+        let saw_fifo = false
+        assert ev_base_open_missing(dir, mut saw_fifo) && !saw_fifo
+    }
+}
+
+test "query_v2 evidence-base: ev_index_find searches relative offsets in a validated index slice" {
+    let id1 = blood_core.DefId { hi: 1u64, lo: 1u64 }
+    let id2 = blood_core.DefId { hi: 1u64, lo: 2u64 }
+    let phases = [blood_core.Phase.Contract, blood_core.Phase.Access, blood_core.Phase.Check]
+    assert [ev_phase_tag(phases[0]), ev_phase_tag(phases[1]), ev_phase_tag(phases[2])] == [2u8, 3u8, 4u8]
+    let index: Vec<u8> = []
+    index.push_u64_le(id1.hi)
+    index.push_u64_le(id1.lo)
+    index.push_u64_le((10u64 << 8u64) | ev_phase_tag(phases[0]).to_u64())
+    index.push_u64_le(id2.hi)
+    index.push_u64_le(id2.lo)
+    index.push_u64_le((34u64 << 8u64) | ev_phase_tag(phases[1]).to_u64())
+    let view = index.view_of()
+    assert ev_index_find(view, 2u64, id1, ev_phase_tag(phases[0])) == .Some(0u64)
+    assert ev_index_find(view, 2u64, id2, ev_phase_tag(phases[1])) == .Some(1u64)
+    assert ev_index_find(view, 2u64, id2, ev_phase_tag(phases[2])) is .None
+    // Counts beyond the slice are rejected instead of reading past it.
+    assert ev_index_find(view, 3u64, id1, ev_phase_tag(phases[0])) is .None
+    assert ev_index_find(view[0u64..EV_BASE_REC_LEN], 1u64, id1, ev_phase_tag(phases[0])) == .Some(0u64)
+}
+
+test "query_v2 evidence-base: header parser rejects malformed prefixes and mismatched hdr_len" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qv2-evb-hdr")?
+        defer { std.os.remove_all(dir) ?? () }
+        std.sys.Fs.make_dir_all(dir)?
+        let path = evidence_base_file(dir).path
+        let empty: [u8] = []
+        ev_save_base(dir, ev_test_base_header(blood_core.digest(EVIDENCE_BASE_IDX_TAG, empty)), [], [])
+        let raw = std.sys.Fs.read(path)?
+        let file_len = raw.len()
+        let hdr_len = std.bytes.load_u64_le(raw.view_of(), 8u64)
+        let hdr_end = EV_BASE_PREFIX_LEN + hdr_len
+        assert file_len == hdr_end
+        let pfx = raw.view_of()[0u64..EV_BASE_PREFIX_LEN]
+        let hdr_bytes = raw.view_of()[EV_BASE_PREFIX_LEN..hdr_end]
+        // Control: the saved header parses cleanly.
+        let .Some(control) = ev_parse_base_header(pfx, file_len, hdr_bytes) else {
+            assert false
+            return
+        }
+        assert control.defs == 0u64 && control.count == 0u64
+        assert ev_read_base_header(dir) is .Some(_)
+
+        // Mutate only the magic, keeping the valid header bytes and digest.
+        let bad_magic: Vec<u8> = raw.clone()
+        bad_magic[0u64] = bad_magic[0u64] ^ 1u8
+        assert ev_parse_base_header(bad_magic.view_of()[0u64..EV_BASE_PREFIX_LEN], file_len, bad_magic.view_of()[EV_BASE_PREFIX_LEN..hdr_end]) is .None
+        std.sys.Fs.write(path, bad_magic)?
+        assert ev_read_base_header(dir) is .None
+
+        // Mutate only hdr_len, keeping the valid header bytes and digest.
+        let wrong_len: Vec<u8> = raw.clone()
+        wrong_len[8u64] = wrong_len[8u64] ^ 1u8
+        assert std.bytes.load_u64_le(wrong_len.view_of(), 8u64) != hdr_len
+        assert ev_parse_base_header(wrong_len.view_of()[0u64..EV_BASE_PREFIX_LEN], file_len, wrong_len.view_of()[EV_BASE_PREFIX_LEN..hdr_end]) is .None
+        std.sys.Fs.write(path, wrong_len)?
+        assert ev_read_base_header(dir) is .None
+
+        // Zero and oversized hdr_len are rejected.
+        let zero_len: Vec<u8> = raw.clone()
+        for i in 8u64..16u64 { zero_len[i] = 0u8 }
+        assert ev_parse_base_header(zero_len.view_of()[0u64..EV_BASE_PREFIX_LEN], file_len, hdr_bytes) is .None
+        let big_len: Vec<u8> = raw.clone()
+        for i in 8u64..16u64 { big_len[i] = 0u8 }
+        big_len[8u64] = 1u8
+        big_len[10u64] = 16u8
+        assert std.bytes.load_u64_le(big_len.view_of(), 8u64) == EV_BASE_HDR_MAX + 1u64
+        assert ev_parse_base_header(big_len.view_of()[0u64..EV_BASE_PREFIX_LEN], file_len, hdr_bytes) is .None
+        std.sys.Fs.write(path, big_len)?
+        assert ev_read_base_header(dir) is .None
+
+        // Mutate only the stored header digest.
+        let bad_digest: Vec<u8> = raw.clone()
+        bad_digest[16u64] = bad_digest[16u64] ^ 1u8
+        assert ev_parse_base_header(bad_digest.view_of()[0u64..EV_BASE_PREFIX_LEN], file_len, bad_digest.view_of()[EV_BASE_PREFIX_LEN..hdr_end]) is .None
+        std.sys.Fs.write(path, bad_digest)?
+        assert ev_read_base_header(dir) is .None
+
+        // Truncated prefix and file length are rejected.
+        assert ev_parse_base_header(pfx[0u64..47u64], file_len, hdr_bytes) is .None
+        assert ev_parse_base_header(pfx, file_len - 1u64, hdr_bytes) is .None
+        std.sys.Fs.write(path, raw.clone())?
+        assert ev_read_base_header(dir) is .Some(_)
+    }
+}
+
+test "query_v2 evidence-base: tail index digest rejects a valid header with a mismatched digest" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qv2-evb-idx")?
+        defer { std.os.remove_all(dir) ?? () }
+        std.sys.Fs.make_dir_all(dir)?
+        let path = evidence_base_file(dir).path
+        let empty: [u8] = []
+        ev_save_base(dir, ev_test_base_header(ev_digest(9u8)), [], [])
+        let raw = std.sys.Fs.read(path)?
+        let file_len = raw.len()
+        let hdr_len = std.bytes.load_u64_le(raw.view_of(), 8u64)
+        let .Some(hdr) = ev_parse_base_header(raw.view_of()[0u64..EV_BASE_PREFIX_LEN], file_len, raw.view_of()[EV_BASE_PREFIX_LEN..EV_BASE_PREFIX_LEN + hdr_len]) else {
+            assert false
+            return
+        }
+        let tail = raw.view_of()[EV_BASE_PREFIX_LEN + hdr_len..file_len]
+        assert !ev_base_tail_ok(hdr, tail)
+
+        ev_save_base(dir, ev_test_base_header(blood_core.digest(EVIDENCE_BASE_IDX_TAG, empty)), [], [])
+        let good = std.sys.Fs.read(path)?
+        let good_hdr_len = std.bytes.load_u64_le(good.view_of(), 8u64)
+        let .Some(good_hdr) = ev_parse_base_header(good.view_of()[0u64..EV_BASE_PREFIX_LEN], good.len(), good.view_of()[EV_BASE_PREFIX_LEN..EV_BASE_PREFIX_LEN + good_hdr_len]) else {
+            assert false
+            return
+        }
+        let good_tail = good.view_of()[EV_BASE_PREFIX_LEN + good_hdr_len..good.len()]
+        assert ev_base_tail_ok(good_hdr, good_tail)
+    }
+}
+
+test "query_v2 evidence-base: saves and owned reads share the DERIVED_FRAME_MAX ceiling and probe only the prefix and header via read_at" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qv2-evb-owned")?
+        defer { std.os.remove_all(dir) ?? () }
+        std.sys.Fs.make_dir_all(dir)?
+        let path = evidence_base_file(dir).path
+        assert evidence_base_file(dir).limit == blood.codec.DERIVED_FRAME_MAX
+        let empty: [u8] = []
+        ev_save_base(dir, ev_test_base_header(blood_core.digest(EVIDENCE_BASE_IDX_TAG, empty)), [], [])
+        let expected_len = std.sys.Fs.stat(path)?.len
+        assert expected_len > EV_BASE_PREFIX_LEN
+        let saw = false
+        let opened_len = 0u64
+        let st = EvState {}
+        provide { EvStore } {
+            EvGate.arm(path.clone(), EvMode.Pass, 0u64)
+            provide { EvFaultFs } {
+                let opened = ev_open_base_fd(dir, mut saw)
+                match move opened {
+                    .Some(pair) => {
+                        let (fd, len) = pair
+                        opened_len = len
+                        std.sys.close_quiet(move fd)
+                    }
+                    .None => assert false
+                }
+            }
+            st = EvGate.snapshot()
+        }
+        assert saw && opened_len == expected_len
+        assert st.opens == 1u64 && st.blocking_opens == 0u64
+        assert st.read_ats == 0u64 && st.raw_reads == 0u64 && st.closes == 1u64
+
+        let hdr_ok = false
+        let hdr_st = EvState {}
+        provide { EvStore } {
+            EvGate.arm(path.clone(), EvMode.Pass, 0u64)
+            hdr_ok = provide { EvFaultFs } { ev_read_base_header(dir) is .Some(_) }
+            hdr_st = EvGate.snapshot()
+        }
+        assert hdr_ok
+        assert hdr_st.opens == 1u64 && hdr_st.blocking_opens == 0u64
+        assert hdr_st.read_ats == 2u64 && hdr_st.raw_reads == 0u64 && hdr_st.closes == 1u64
+
+        let saw_big = false
+        let missing_big = false
+        let big_st = EvState {}
+        provide { EvStore } {
+            EvGate.arm(path.clone(), EvMode.Oversized, blood.codec.DERIVED_FRAME_MAX + 1u64)
+            missing_big = provide { EvFaultFs } { ev_base_open_missing(dir, mut saw_big) }
+            big_st = EvGate.snapshot()
+        }
+        assert missing_big && saw_big
+        assert big_st.opens == 1u64 && big_st.blocking_opens == 0u64
+        assert big_st.read_ats == 0u64 && big_st.raw_reads == 0u64 && big_st.closes == 1u64
+    }
+}
+
+test "query_v2 evidence-base: delta mismatches read only the prefix and header of a non-empty base" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") == "1" { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qv2-evb-delta-probe")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        std.os.mkdir_all(root)?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        let s0 = "namespace app.m0;\npub fn f0() -> u64 { 1u64 }\npub fn f1() -> u64 { 2u64 }\npub fn f2() -> u64 { 3u64 }\npub fn f3() -> u64 { 4u64 }\n"
+        let s1 = "namespace app.m1;\npub fn g0() -> u64 { 5u64 }\npub fn g1() -> u64 { 6u64 }\npub fn g2() -> u64 { 7u64 }\npub fn g3() -> u64 { 8u64 }\n"
+        std.sys.Fs.write("$root/m0.blood", std.bytes.of_str(s0))?
+        std.sys.Fs.write("$root/m1.blood", std.bytes.of_str(s1))?
+        let db = "$dir/db"
+        let cache = k2_cache_dir(db)
+        let base_path = evidence_base_file(cache).path
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.off()
+        let js = CliInvocation { db: db.clone(), branch: "main", format: .Json, cmd: .Check { names: [] } }
+
+        // A green --json check writes a base with a non-empty index+answers tail.
+        let w0 = std.json.decode<V2Report>(std.text.trim(qv2_run(js, root, mut lib, id, mut prof)?.text))?
+        assert w0.ok && w0.defs >= 8u64
+        assert std.sys.Fs.exists(base_path) ?? false
+        let raw = std.sys.Fs.read(base_path)?
+        let hdr_len = std.bytes.load_u64_le(raw.view_of(), 8u64)
+        let hdr_end = EV_BASE_PREFIX_LEN + hdr_len
+        assert raw.len() > hdr_end + 64u64
+
+        let disk = blood.drive_core.system_disk()
+        let program = blood.drive_core.pkg_discover(mut disk, root)?
+        let probe_req = qv2_request(db.clone(), .Check { names: [] }, id)
+        probe_req.mode = .Incremental
+        qv2_pkg_parameters(program.names, program.pkgs, [], mut probe_req)
+        let seal_opt = (try blood.query.read_seal(cache)).ok()
+        let .Some(seal) = seal_opt else {
+            assert false
+            return
+        }
+        probe_req.checkout = seal.checkout
+        probe_req.catalog = seal.catalog
+        let owner = blood.query.QuerySession.open(k2_store_dir(db))?
+        let cs = blood.query.QuerySession.inspect(move owner, probe_req.clone())?
+        defer cs.close()
+
+        // Control: the unmodified base reads prefix, header and tail.
+        let (control, control_saw, control_st) = ev_delta_read_probe(cs, probe_req, base_path.clone())
+        assert control is .Some(_) && control_saw
+        assert control_st.target_reads == 3u64 && control_st.target_read_end == raw.len()
+
+        // Damaged header bytes fail the digest after reading only prefix and header.
+        let bad_hdr = raw.clone()
+        bad_hdr[hdr_end - 1u64] = bad_hdr[hdr_end - 1u64] ^ 1u8
+        std.sys.Fs.write(base_path, bad_hdr)?
+        let (hdr_miss, _, hdr_st) = ev_delta_read_probe(cs, probe_req, base_path.clone())
+        assert hdr_miss is .None
+        assert hdr_st.target_reads > 0u64 && hdr_st.target_reads <= 2u64 && hdr_st.target_read_end <= hdr_end
+
+        // A valid header with a different bindings root misses before the seal and tail.
+        let bind_hdr_opt = (try blood_core.unpacked_within<EvidenceBaseHeader>(raw.view_of()[EV_BASE_PREFIX_LEN..hdr_end], EV_BASE_HDR_MAX)).ok()
+        let .Some(bind_hdr) = bind_hdr_opt else {
+            assert false
+            return
+        }
+        bind_hdr.bindings_root = ev_digest(201u8)
+        let bind_index_len = bind_hdr.count * EV_BASE_REC_LEN
+        let bind_tail = raw.view_of()[hdr_end..raw.len()]
+        ev_save_base(cache, bind_hdr, bind_tail[0u64..bind_index_len], bind_tail[bind_index_len..bind_tail.len()])
+        let bind_raw = std.sys.Fs.read(base_path)?
+        let bind_hdr_end = EV_BASE_PREFIX_LEN + std.bytes.load_u64_le(bind_raw.view_of(), 8u64)
+        assert bind_raw.len() > bind_hdr_end
+        let (bind_miss, _, bind_st) = ev_delta_read_probe(cs, probe_req, base_path.clone())
+        assert bind_miss is .None
+        assert bind_st.target_reads > 0u64 && bind_st.target_reads <= 2u64 && bind_st.target_read_end <= bind_hdr_end
+
+        // A valid header incompatible with the live seal misses before the tail.
+        let seal_hdr_opt = (try blood_core.unpacked_within<EvidenceBaseHeader>(raw.view_of()[EV_BASE_PREFIX_LEN..hdr_end], EV_BASE_HDR_MAX)).ok()
+        let .Some(seal_hdr) = seal_hdr_opt else {
+            assert false
+            return
+        }
+        seal_hdr.library = seal_hdr.library + 1u32
+        let seal_index_len = seal_hdr.count * EV_BASE_REC_LEN
+        let seal_tail = raw.view_of()[hdr_end..raw.len()]
+        ev_save_base(cache, seal_hdr, seal_tail[0u64..seal_index_len], seal_tail[seal_index_len..seal_tail.len()])
+        let seal_raw = std.sys.Fs.read(base_path)?
+        let seal_hdr_end = EV_BASE_PREFIX_LEN + std.bytes.load_u64_le(seal_raw.view_of(), 8u64)
+        assert seal_raw.len() > seal_hdr_end
+        let (seal_miss, _, seal_st) = ev_delta_read_probe(cs, probe_req, base_path.clone())
+        assert seal_miss is .None
+        assert seal_st.target_reads > 0u64 && seal_st.target_reads <= 2u64 && seal_st.target_read_end <= seal_hdr_end
+
+        // A valid header whose image root is not in the run chain misses in the dirty scan.
+        let dirty_hdr_opt = (try blood_core.unpacked_within<EvidenceBaseHeader>(raw.view_of()[EV_BASE_PREFIX_LEN..hdr_end], EV_BASE_HDR_MAX)).ok()
+        let .Some(dirty_hdr) = dirty_hdr_opt else {
+            assert false
+            return
+        }
+        dirty_hdr.image_root.digest = ev_digest(202u8)
+        let dirty_index_len = dirty_hdr.count * EV_BASE_REC_LEN
+        let dirty_tail = raw.view_of()[hdr_end..raw.len()]
+        ev_save_base(cache, dirty_hdr, dirty_tail[0u64..dirty_index_len], dirty_tail[dirty_index_len..dirty_tail.len()])
+        let dirty_raw = std.sys.Fs.read(base_path)?
+        let dirty_hdr_end = EV_BASE_PREFIX_LEN + std.bytes.load_u64_le(dirty_raw.view_of(), 8u64)
+        assert dirty_raw.len() > dirty_hdr_end
+        let (dirty_miss, _, dirty_st) = ev_delta_read_probe(cs, probe_req, base_path.clone())
+        assert dirty_miss is .None
+        assert dirty_st.target_reads > 0u64 && dirty_st.target_reads <= 2u64 && dirty_st.target_read_end <= dirty_hdr_end
+    }
+}
+
+priv fn ev_assert_substrings_in_order(haystack: str, needles: [str]) {
+    let prev: u64 = 0u64
+    let has_prev = false
+    for needle in needles {
+        let pos = haystack.find(needle) ?? 999999u64
+        assert pos < 999999u64
+        if has_prev { assert prev < pos }
+        prev = pos
+        has_prev = true
+    }
+}
+
+priv fn ev_diag_frame_locs(doc: Option<blood.diag.HumanDoc>) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc is Option.Some(blood.diag.HumanDoc.Frames { frames, .. }) {
+        for fr in frames { out.push(fr.loc.clone()) }
+    }
+    out
+}
+
+test "blood check emits diagnostics in source order (3, 5, 9) across TTY, compact, --json, and --all-errors (#1083)" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qv2-1083-ord")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ord"
+        std.os.mkdir_all(root)?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"ord\", src: \".\", caps: [] }\n"))?
+        // Exact #1083 layout: line 3 zebra ([check]), line 5 apple ([check]), line 9 local_view ([access] view_escapes).
+        let src = "namespace ord\n\npub fn zebra() -> u64 { let bad: u64 = \"nope\"; bad }\n\npub fn apple() -> u64 { let bad: u64 = \"nope\"; bad }\n\npub struct Boxed { x: u64 }\npub fn local_view() -> view Boxed {\n    let s = Boxed { x: 1u64 }; s\n}\n"
+        std.sys.Fs.write("$root/ord.blood", std.bytes.of_str(src))?
+
+        let db = "$dir/db"
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1083, b: 1, c: 2, d: 3 }, "")?
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.off()
+
+        let compact = qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib, id, mut prof)?
+        assert compact.code == 1u8
+        ev_assert_substrings_in_order(compact.text, ["ord.blood:3:", "ord.blood:5:", "ord.blood:9:"])
+        ev_assert_substrings_in_order(compact.text, ["(ord.zebra)", "(ord.apple)", "ord.local_view"])
+        assert compact.text.contains("[access] rejected view_escapes")
+
+        let tty = qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Tty, cmd: .Check { names: [] } }, root, mut lib, id, mut prof)?
+        assert tty.code == 1u8
+        ev_assert_substrings_in_order(tty.text, ["ord.blood:3:", "ord.blood:5:", "ord.blood:9:"])
+        let tty_compact = tty.compact_text ?? ""
+        ev_assert_substrings_in_order(tty_compact, ["ord.blood:3:", "ord.blood:5:", "ord.blood:9:"])
+        let locs = ev_diag_frame_locs(tty.doc)
+        assert locs.len() == 3u64
+        assert locs[0].starts_with("ord.blood:3:") && locs[1].starts_with("ord.blood:5:") && locs[2].starts_with("ord.blood:9:")
+
+        let all_err = qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Compact, errors: .All, cmd: .Check { names: [] } }, root, mut lib, id, mut prof)?
+        assert all_err.code == 1u8
+        assert all_err.text == compact.text
+
+        let js_out = qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Json, cmd: .Check { names: [] } }, root, mut lib, id, mut prof)?
+        assert js_out.code == 1u8
+        let rep = std.json.decode<V2Report>(std.text.trim(js_out.text))?
+        assert !rep.ok && rep.diagnostics.len() == 3u64
+        assert rep.diagnostics[0].contains("ord.blood:3:") && rep.diagnostics[0].contains("(ord.zebra)")
+        assert rep.diagnostics[1].contains("ord.blood:5:") && rep.diagnostics[1].contains("(ord.apple)")
+        assert rep.diagnostics[2].contains("ord.blood:9:") && rep.diagnostics[2].contains("ord.local_view") && rep.diagnostics[2].contains("[access] rejected view_escapes")
+    }
+}
+
+test "blood check sorts diagnostics by file path then line then column across TTY, compact, and --json (#1083)" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qv2-1083-multi")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/multi"
+        std.os.mkdir_all(root)?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"multi\", src: \".\", caps: [] }\n"))?
+        // a.blood has a late line (line 10) and late alphabetical name (zebra).
+        let a_src = "namespace multi\n\n\n\n\n\n\n\n\npub fn zebra() -> u64 { let x: u64 = \"nope\"; x }\n"
+        // b.blood has an earlier [access] error (line 3) and two same-line errors at different columns (line 5: z_left before a_right).
+        let b_src = "namespace multi\npub struct Boxed { x: u64 }\npub fn local_view() -> view Boxed { let s = Boxed { x: 1u64 }; s }\n\npub fn z_left() -> u64 { let x: u64 = \"a\"; x } pub fn a_right() -> u64 { let y: u64 = \"b\"; y }\n"
+        std.sys.Fs.write("$root/a.blood", std.bytes.of_str(a_src))?
+        std.sys.Fs.write("$root/b.blood", std.bytes.of_str(b_src))?
+
+        let db = "$dir/db"
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1083, b: 4, c: 5, d: 6 }, "")?
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.off()
+
+        let compact = qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib, id, mut prof)?
+        assert compact.code == 1u8
+        ev_assert_substrings_in_order(compact.text, ["a.blood:10:", "b.blood:3:", "b.blood:5:39", "b.blood:5:87"])
+        ev_assert_substrings_in_order(compact.text, ["(multi.zebra)", "multi.local_view", "(multi.z_left)", "(multi.a_right)"])
+
+        let tty = qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Tty, cmd: .Check { names: [] } }, root, mut lib, id, mut prof)?
+        assert tty.code == 1u8
+        let locs = ev_diag_frame_locs(tty.doc)
+        assert locs.len() == 4u64
+        assert locs[0].starts_with("a.blood:10:") && locs[1].starts_with("b.blood:3:") && locs[2] == "b.blood:5:39" && locs[3] == "b.blood:5:87"
+
+        let js_out = qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Json, cmd: .Check { names: [] } }, root, mut lib, id, mut prof)?
+        assert js_out.code == 1u8
+        let rep = std.json.decode<V2Report>(std.text.trim(js_out.text))?
+        assert !rep.ok && rep.diagnostics.len() == 4u64
+        assert rep.diagnostics[0].contains("a.blood:10:") && rep.diagnostics[0].contains("(multi.zebra)")
+        assert rep.diagnostics[1].contains("b.blood:3:") && rep.diagnostics[1].contains("multi.local_view")
+        assert rep.diagnostics[2].contains("b.blood:5:39") && rep.diagnostics[2].contains("(multi.z_left)")
+        assert rep.diagnostics[3].contains("b.blood:5:87") && rep.diagnostics[3].contains("(multi.a_right)")
+    }
+}
+
+test "qv2_render_verdict and qv2_messages break same-position ties by rendered text and place unlocated faults last" {
+    let text_src = "namespace tie\n\npub fn f() -> u64 { \"x\" }\n"
+    let id_loc_check = blood_core.DefId { hi: 10u64, lo: 1u64 }
+    let id_loc_access = blood_core.DefId { hi: 10u64, lo: 2u64 }
+    let id_unloc_a = blood_core.DefId { hi: 10u64, lo: 3u64 }
+    let id_unloc_z = blood_core.DefId { hi: 10u64, lo: 4u64 }
+
+    let d_check = blood.Diag { code: blood.Code.TypeMismatch, site: blood.Site.Text { lo: 35u32, hi: 38u32 }, args: [] }
+    let d_access = blood.Diag { code: blood.Code.ViewEscapes, site: blood.Site.Text { lo: 35u32, hi: 38u32 }, args: [] }
+    let issues: Vec<blood.query.QueryIssue> = [
+        blood.query.QueryIssue { root: id_unloc_z, member: id_unloc_z, blocked: false, fault: blood_core.packed(blood.drive_core.Fault.rejected(.Check, "tie.unloc_z", [d_check.clone()])) },
+        blood.query.QueryIssue { root: id_loc_check, member: id_loc_check, blocked: false, fault: blood_core.packed(blood.drive_core.Fault.rejected(.Check, "tie.same", [d_check.clone()])) },
+        blood.query.QueryIssue { root: id_unloc_a, member: id_unloc_a, blocked: false, fault: blood_core.packed(blood.drive_core.Fault.rejected(.Access, "tie.unloc_a", [d_access.clone()])) },
+        blood.query.QueryIssue { root: id_loc_access, member: id_loc_access, blocked: false, fault: blood_core.packed(blood.drive_core.Fault.rejected(.Access, "tie.same", [d_access])) },
+    ]
+    let contexts = Map.new<blood_core.DefId, blood.diag.DiagSpanContext>()
+    let ctx = blood.diag.DiagSpanContext.Text { path: "tie.blood", source: text_src }
+    contexts.insert(id_loc_check, ctx.clone())
+    contexts.insert(id_loc_access, ctx)
+
+    let compact = qv2_render_verdict(issues.view_of(), .Compact, "check", contexts)
+    let tty = qv2_render_verdict(issues.view_of(), .Tty, "check", contexts)
+    let msgs = qv2_messages(issues.view_of(), contexts) ?? fail NotFound {}
+
+    assert compact.code == 1u8 && tty.code == 1u8 && msgs.len() == 4u64
+    // Located tie at tie.blood:3:21 breaks by compact text ([access] before [check]), then unlocated ([access] before [check]).
+    assert msgs[0].contains("[access]") && msgs[0].contains("tie.blood:3:21")
+    assert msgs[1].contains("[check]") && msgs[1].contains("tie.blood:3:21")
+    assert msgs[2].contains("[access]") && msgs[2].contains("tie.unloc_a")
+    assert msgs[3].contains("[check]") && msgs[3].contains("tie.unloc_z")
+    ev_assert_substrings_in_order(compact.text, ["[access] rejected view_escapes", "[check] rejected type_mismatch", "tie.unloc_a", "tie.unloc_z"])
+    let expected = ""
+    for line in msgs {
+        expected.push(line)
+        if !line.ends_with("\n") { expected.push("\n") }
+    }
+    expected.push("error: 4 definition(s) refused\n")
+    assert compact.text == expected
+    assert (tty.compact_text ?? "") == expected
+}
+
+test "scoped check --json reads memo-index digests with zero answer blobs and matches replay_evidence" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let saved_env = bp_save_env(["BLOOD_QUERY_V2_COLD"])
+        defer { bp_restore_env(saved_env) }
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+
+        let dir = std.os.temp_dir(sse_tmp(), "qv2-scoped-memo-ev")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        std.os.mkdir_all("$root/sub")?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        std.sys.Fs.write("$root/sub/a.blood", std.bytes.of_str("namespace app.a\npub const LIMIT: u64 = 10\npub fn first() -> u64 { 1 }\n"))?
+        std.sys.Fs.write("$root/sub/b.blood", std.bytes.of_str("namespace app.b\npub fn second() -> u64 { app.a.LIMIT + 2 }\n"))?
+        std.sys.Fs.write("$root/other.blood", std.bytes.of_str("namespace app.other\npub fn outside() -> u64 { 7 }\n"))?
+
+        let db = "$dir/db"
+        let cache = k2_cache_dir(db)
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 11, b: 12, c: 13, d: 14 }, "")?
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.off()
+        let scoped = CliInvocation { db: db.clone(), branch: "main", format: .Json, cmd: .Check { names: ["sub/"] } }
+
+        // 1. Cold scoped check seals `$cache/selected` for the 3 `sub/` definitions.
+        let c0 = std.json.decode<V2Report>(std.text.trim(qv2_run(scoped, root, mut lib, id, mut prof)?.text))?
+        assert c0.ok && c0.defs == 3
+
+        // 2. Warm no-op scoped --json check hits the seal and reads zero answer blobs.
+        let w1 = std.json.decode<V2Report>(std.text.trim(qv2_run(scoped, root, mut lib, id, mut prof)?.text))?
+        assert w1.ok && w1.seal_hit && w1.producers == 0 && w1.defs == 3
+        assert w1.work.blobs_read == 0 && w1.work.evidence_products_read == 3
+        assert w1.answers == c0.answers && w1.causes == c0.causes && w1.roots == c0.roots
+        assert w1.bindings == c0.bindings && w1.packages == c0.packages && w1.head == c0.head
+
+        // 3. Direct parity against the blob-reading `replay_evidence` oracle and release behavior.
+        let disk = blood.drive_core.system_disk()
+        let program = blood.drive_core.pkg_discover(mut disk, root)?
+        let owner = blood.query.QuerySession.open(k2_store_dir(db))?
+        let id_limit = qv2_maybe_id(mut owner, blood_core.DefName { pkg: "app", ns: "app.a", label: "LIMIT" }) ?? fail NotFound {}
+        let id_first = qv2_maybe_id(mut owner, blood_core.DefName { pkg: "app", ns: "app.a", label: "first" }) ?? fail NotFound {}
+        let id_second = qv2_maybe_id(mut owner, blood_core.DefName { pkg: "app", ns: "app.b", label: "second" }) ?? fail NotFound {}
+        let roots: Vec<blood_core.Product> = [
+            blood.query.member_product(id_limit, .Access),
+            blood.query.member_product(id_first, .Access),
+            blood.query.member_product(id_second, .Access),
+        ]
+        let req = qv2_request(db, .Check { names: ["sub/"] }, id)
+        req.cache_dir = "$cache/selected"
+        req.mode = .Incremental
+        req.copy_answers = false
+        req.scope = .Roots(roots)
+        qv2_pkg_parameters(program.names, program.pkgs, [], mut req)
+
+        let cs = blood.query.QuerySession.inspect(move owner, req)?
+        defer cs.close()
+        let blobs_before = cs.ledger().work.blobs_read
+        let (memo_obs, memo_defs, memo_names) = cs.memo_replay_evidence()?
+        assert cs.ledger().work.blobs_read == blobs_before
+        let (blob_obs, blob_defs, blob_names) = cs.replay_evidence()?
+        assert cs.ledger().work.blobs_read > blobs_before
+        assert memo_obs == blob_obs && memo_defs == blob_defs
+        assert memo_names.packages == blob_names.packages && memo_names.bindings == blob_names.bindings
+        assert qv2_hex(memo_obs.projections) == w1.answers && qv2_hex(memo_obs.diagnostics) == w1.causes
+        assert memo_defs == w1.defs && qv2_hex(memo_names.bindings) == w1.bindings
+
+        cs.retain_evidence_on_release()
+        cs.release_for_emit()
+        let (rel_obs, rel_defs, rel_names) = cs.memo_replay_evidence()?
+        assert rel_obs == blob_obs && rel_defs == blob_defs && rel_names.bindings == blob_names.bindings
+
+        let owner_drop = blood.query.QuerySession.open(k2_store_dir(db))?
+        let cs_drop = blood.query.QuerySession.inspect(move owner_drop, req)?
+        defer cs_drop.close()
+        cs_drop.release_for_emit()
+        assert (try cs_drop.memo_replay_evidence()) is .Err(.Unavailable)
+
+        // 4. Clean 1-line body edit (mixed produced + cached roots) matches a cold-mode oracle.
+        std.sys.Fs.write("$root/sub/a.blood", std.bytes.of_str("namespace app.a\npub const LIMIT: u64 = 10\npub fn first() -> u64 { 99 }\n"))?
+        let e_inc = std.json.decode<V2Report>(std.text.trim(qv2_run(scoped, root, mut lib, id, mut prof)?.text))?
+        assert e_inc.ok && !e_inc.seal_hit && e_inc.defs == 3 && e_inc.answers != w1.answers
+        assert e_inc.head != e_inc.evaluated
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
+        let e_cold = std.json.decode<V2Report>(std.text.trim(qv2_run(scoped, root, mut lib, id, mut prof)?.text))?
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        assert e_cold.ok && e_cold.cold
+        assert e_inc.answers == e_cold.answers && e_inc.causes == e_cold.causes && e_inc.roots == e_cold.roots
+        assert e_inc.bindings == e_cold.bindings && e_inc.packages == e_cold.packages && e_inc.defs == e_cold.defs
+
+        // 5. Failing body edit stays refused and matches cold-mode evidence.
+        std.sys.Fs.write("$root/sub/a.blood", std.bytes.of_str("namespace app.a\npub const LIMIT: u64 = 10\npub fn first() -> u64 { false }\n"))?
+        let bad_raw = qv2_run(scoped, root, mut lib, id, mut prof)?
+        let bad = std.json.decode<V2Report>(std.text.trim(bad_raw.text))?
+        assert !bad.ok && bad_raw.code == 1u8
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
+        let bad_cold = std.json.decode<V2Report>(std.text.trim(qv2_run(scoped, root, mut lib, id, mut prof)?.text))?
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        assert !bad_cold.ok && bad.answers == bad_cold.answers && bad.causes == bad_cold.causes && bad.roots == bad_cold.roots
+    }
+}

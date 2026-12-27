@@ -1,0 +1,282 @@
+/// Thompson NFA -> deterministic ByteDfa compiler, ECMA/JSON-Schema wire regex engine,
+/// built-in string `format` DFAs, Digit-DP numeric range/`multipleOf` DFAs, and
+/// excluded-key `additionalProperties` DFAs.
+/// Pure safe Blood (`0` raw-pointer blocks, `0` explicit copies, no capabilities).
+namespace grammar;
+
+priv const MAX_NFA_STATES: u64 = 2048u64;
+priv const MAX_DFA_STATES: u64 = 2048u64;
+
+/// Compile a JSON Schema `"pattern"` string into a wire-exact `ByteDfa`.
+priv fn compile_json_regex_dfa(
+    pat: [u8],
+    dialect: u32,
+    has_char_bounds: bool,
+    min_chars: u32,
+    max_chars: u32,
+) -> Option<ByteDfa> {
+    let nfa: NfaBuilder = nfa_new();
+    let (from, to, anc_start, anc_end): (u64, u64, bool, bool) = rx_strip_outer_anchors(pat);
+    let slen: u64 = to - from;
+    let src_v: Vec<u8> = Vec.with_capacity<u8>(slen);
+    for i in from..to { src_v.push(pat[i]); };
+    let rx = RxCursor { src: src_v, pos: 0u64, end: slen, json_wire: true, dialect };
+    let .Some(body) = rx_parse_alt(mut rx, mut nfa, 0u32) else { return .None };
+    if rx.pos != rx.end { return .None };
+
+    if dialect == DIALECT_XGRAMMAR {
+        return nfa_to_byte_dfa(nfa, body, has_char_bounds, min_chars, max_chars)
+    };
+
+    // JSON Schema (and llguidance) match substrings unless `^`/`$` pins the boundary. Because the
+    // NFA enforces `^` and `$` through groups and alternatives, wrapping `body` in `any_json_char*`
+    // only when an unanchored entry or exit exists is exact and avoids padding anchored patterns.
+    let need_pre: bool = !anc_start && nfa_needs_pre(nfa, body);
+    let need_suf: bool = !anc_end && nfa_needs_suf(nfa, body);
+    let root: NfaFrag = body;
+    if need_pre {
+        let .Some(pre) = nfa_any_json_char_star(mut nfa, dialect) else { return .None };
+        root = nfa_concat(mut nfa, pre, root);
+    };
+    if need_suf {
+        let .Some(suf) = nfa_any_json_char_star(mut nfa, dialect) else { return .None };
+        root = nfa_concat(mut nfa, root, suf);
+    };
+    let .Some(dfa0) = nfa_to_byte_dfa(nfa, root, false, 0u32, NO_BOUND) else { return .None };
+    let dfa: ByteDfa = dfa0;
+    dfa.uses_utf8_transducer = dialect == DIALECT_RFC8259;
+    if has_char_bounds {
+        // RFC 8259 decodes wire escapes and UTF-8 before the DFA steps, so an ASCII-only DFA
+        // counts one byte per codepoint and its length window folds into the states.
+        if dialect == DIALECT_RFC8259 {
+            if fold_ascii_char_bounds(dfa.num_states.to_u64(), dfa.trans.view_of(), dfa.accept.view_of(), min_chars, max_chars) is .Some(fd0) {
+                let fd: ByteDfa = fd0;
+                fd.uses_utf8_transducer = true;
+                return .Some(fd)
+            };
+        };
+        dfa.has_char_bounds = true;
+        dfa.min_chars = min_chars;
+        dfa.max_chars = max_chars;
+    };
+    .Some(dfa)
+}
+
+/// Compile a raw byte-level regex (for EBNF `Regex("...")` / `compile_regex`).
+priv fn compile_raw_regex_dfa(pat: [u8], dialect: u32) -> Option<ByteDfa> {
+    let nfa: NfaBuilder = nfa_new();
+    let (from, to, _, _): (u64, u64, bool, bool) = rx_strip_outer_anchors(pat);
+    let slen: u64 = to - from;
+    let src_v: Vec<u8> = Vec.with_capacity<u8>(slen);
+    for i in from..to { src_v.push(pat[i]); };
+    let rx = RxCursor { src: src_v, pos: 0u64, end: slen, json_wire: false, dialect };
+    let .Some(root) = rx_parse_alt(mut rx, mut nfa, 0u32) else { return .None };
+    if rx.pos != rx.end { return .None };
+    nfa_to_byte_dfa(nfa, root, false, 0u32, NO_BOUND)
+}
+
+priv fn parse_wire_alt(raw: [u8], dialect: u32, mut nfa: NfaBuilder) -> Option<NfaFrag> {
+    let buf: Vec<u8> = [];
+    for b in raw { buf.push(b); };
+    let end: u64 = buf.len();
+    let rx = RxCursor { src: buf, pos: 0u64, end, json_wire: true, dialect };
+    rx_parse_alt(mut rx, mut nfa, 0u32)
+}
+
+/// Result of compiling a JSON Schema `format` keyword: `.Unknown` marks an unrecognized
+/// annotation-only format, whereas `.Limit` marks a recognized format whose NFA/DFA hit a cap.
+priv enum FormatDfa { Ok(ByteDfa), Unknown, Limit }
+
+/// Compile recognized JSON Schema string `format`s (`hostname`, `duration`, `ipv6`, `uuid`,
+/// `date`, `time`, `date-time`, `ipv4`, `email`).
+priv fn compile_format_dfa(fmt: str, dialect: u32, has_char_bounds: bool, min_c: u32, max_c: u32) -> FormatDfa {
+    let xgr: bool = dialect == DIALECT_XGRAMMAR;
+    if fmt == "email" && xgr {
+        // Note: XGR email allows quoted local-part `\"...\"@...` in wire form
+        let nfa: NfaBuilder = nfa_new();
+        let .Some(f_unq) = parse_wire_alt(b"[a-zA-Z0-9_!#$%&'*+/=?^`{|}~-]+(\\.[a-zA-Z0-9_!#$%&'*+/=?^`{|}~-]+)*", dialect, mut nfa) else { return .Limit };
+
+        // Wire quoted local part: `\"` ( [ !#-\[\]-~] | `\` [ -~] )* `\"`
+        let .Some(f_qopen) = nfa_lit_bytes(mut nfa, b"\\\"") else { return .Limit };
+        let .Some(f_qclose) = nfa_lit_bytes(mut nfa, b"\\\"") else { return .Limit };
+        let qbody_bm: [u64; 4] = [0u64; 4];
+        bm_set_raw(mut qbody_bm, ' ');
+        bm_set_raw(mut qbody_bm, '!');
+        bm_set_range_raw(mut qbody_bm, '#', '[');
+        bm_set_range_raw(mut qbody_bm, ']', '~');
+        let .Some(f_qch) = nfa_single_bitmap(mut nfa, qbody_bm) else { return .Limit };
+        let .Some(f_qbs) = nfa_lit_bytes(mut nfa, b"\\") else { return .Limit };
+        let qesc_bm: [u64; 4] = [0u64; 4];
+        bm_set_range_raw(mut qesc_bm, ' ', '~');
+        let .Some(f_qe2) = nfa_single_bitmap(mut nfa, qesc_bm) else { return .Limit };
+        let f_qesc: NfaFrag = nfa_concat(mut nfa, f_qbs, f_qe2);
+        let .Some(f_qitem) = nfa_alt(mut nfa, f_qch, f_qesc) else { return .Limit };
+        let .Some(f_qstar) = nfa_star(mut nfa, f_qitem) else { return .Limit };
+        let f_quoted: NfaFrag = nfa_concat3(mut nfa, f_qopen, f_qstar, f_qclose);
+
+        let .Some(f_local) = nfa_alt(mut nfa, f_unq, f_quoted) else { return .Limit };
+
+        let .Some(f_dom) = parse_wire_alt(b"@[A-Za-z0-9]([-A-Za-z0-9]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([-A-Za-z0-9]*[A-Za-z0-9])?)*", dialect, mut nfa) else { return .Limit };
+
+        let root: NfaFrag = nfa_concat(mut nfa, f_local, f_dom);
+        return match nfa_to_byte_dfa(nfa, root, has_char_bounds, min_c, max_c) { .Some(d) => .Ok(d), .None => .Limit }
+    };
+    let pat: str = if fmt == "hostname" {
+        "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+    } else if fmt == "duration" {
+        // RFC 3339 Appendix A alternatives (standalone weeks, or non-empty date/time with
+        // non-empty T body), retaining optional fractional seconds for ISO-8601/dialect parity.
+        let d_date: str = "([0-9]+Y([0-9]+M)?([0-9]+D)?|[0-9]+M([0-9]+D)?|[0-9]+D)";
+        let d_time: str = "T([0-9]+H([0-9]+M)?([0-9]+(\\.[0-9]+)?S)?|[0-9]+M([0-9]+(\\.[0-9]+)?S)?|[0-9]+(\\.[0-9]+)?S)";
+        "^P([0-9]+W|${d_date}(${d_time})?|${d_time})$"
+    } else if fmt == "ipv6" {
+        // 8 explicit hextets, or `::` eliding at least one (L + R <= 7 explicit hextets).
+        let h: str = "[0-9A-Fa-f]{1,4}";
+        let v6: str = "^((${h}:){7}(${h}|:)";
+        v6.push("|(${h}:){6}:(${h})?");
+        v6.push("|(${h}:){5}:(${h}(:${h})?)?");
+        v6.push("|(${h}:){4}:(${h}(:${h}){0,2})?");
+        v6.push("|(${h}:){3}:(${h}(:${h}){0,3})?");
+        v6.push("|(${h}:){2}:(${h}(:${h}){0,4})?");
+        v6.push("|${h}::(${h}(:${h}){0,5})?");
+        v6.push("|::(${h}(:${h}){0,6})?)$");
+        v6
+    } else if fmt == "uuid" {
+        "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+    } else if fmt == "date" {
+        if xgr { "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$" }
+        else { "^[0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|[12][0-9]))$" }
+    } else if fmt == "time" {
+        if xgr { "^([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$" }
+        else { "^([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$" }
+    } else if fmt == "date-time" {
+        if xgr { "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$" }
+        else { "^[0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|[12][0-9]))[Tt]([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$" }
+    } else if fmt == "ipv4" {
+        if xgr { "^(25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])$" }
+        else { "^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])$" }
+    } else if fmt == "email" {
+        "^[a-zA-Z0-9_!#$%&'*+/=?^`{|}~-]+(\\.[a-zA-Z0-9_!#$%&'*+/=?^`{|}~-]+)*@[A-Za-z0-9]([-A-Za-z0-9]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([-A-Za-z0-9]*[A-Za-z0-9])?)*$"
+    } else {
+        return .Unknown
+    };
+    match compile_json_regex_dfa(pat, dialect, has_char_bounds, min_c, max_c) { .Some(d) => .Ok(d), .None => .Limit }
+}
+
+// ============================================================================
+// Excluded-Key `additionalProperties` ByteDfa (`ValidJsonString \ {excluded}`)
+// ============================================================================
+
+priv fn push_json_wire_unescaped_inner(mut dst: Vec<u8>, s: str) {
+    let raw: [u8] = s;
+    for i in 0..raw.len {
+        let c: u8 = raw[i];
+        if c == '"' { dst.push('\\'); dst.push('"'); }
+        else if c == '\\' { dst.push('\\'); dst.push('\\'); }
+        else if c == '\x08' { dst.push('\\'); dst.push('b'); }
+        else if c == '\x0c' { dst.push('\\'); dst.push('f'); }
+        else if c == '\n' { dst.push('\\'); dst.push('n'); }
+        else if c == '\r' { dst.push('\\'); dst.push('r'); }
+        else if c == '\t' { dst.push('\\'); dst.push('t'); }
+        else if c < 0x20u8 {
+            dst.push('\\'); dst.push('u'); dst.push('0'); dst.push('0');
+            dst.push(std.enc.hex_digit_lower((c >> 4u8).to_u64()));
+            dst.push(std.enc.hex_digit_lower(c.to_u64()));
+        } else {
+            dst.push(c);
+        };
+    };
+}
+
+priv fn excluded_key_step(is_rfc: bool, smode: u8, st: u8, b: u8) -> i32 {
+    if is_rfc { return step_utf8_free(st, b) };
+    match step_str_byte(smode, st + 1u8, b) {
+        .CharDone => 0i32,
+        .Cont(ns) => (ns - 1u8).to_i32(),
+        _ => -1i32,
+    }
+}
+
+/// Build a deterministic `ByteDfa` matching any valid JSON string body EXCEPT `excluded_keys`.
+priv fn build_excluded_key_dfa(excluded_keys: [str], dialect: u32) -> Option<ByteDfa> {
+    let state_cap: u64 = if MAX_DFA_STATES < 0xfffeu64 { MAX_DFA_STATES } else { 0xfffeu64 };
+    let is_rfc: bool = dialect == DIALECT_RFC8259;
+    let smode: u8 = if dialect == DIALECT_XGRAMMAR { STR_MODE_XGR_UNBOUNDED } else { STR_MODE_LLG };
+    let n_gen: u64 = if is_rfc { 8u64 } else { 24u64 };
+    if state_cap <= n_gen { return .None };
+    let trie_trans: Vec<i32> = [];
+    for _ in 0..256u64 { trie_trans.push(-1i32); };
+    let trie_is_excl: Vec<bool> = [false];
+    let trie_st: Vec<u8> = [0u8];
+    let tmp_key: Vec<u8> = [];
+
+    for ki in 0..excluded_keys.len {
+        if !is_rfc {
+            tmp_key.clear();
+            push_json_wire_unescaped_inner(mut tmp_key, excluded_keys[ki]);
+        };
+        let kb: [u8] = if is_rfc { excluded_keys[ki] } else { tmp_key.view_of() };
+        let u: u64 = 0u64;
+        let cur_st: u8 = 0u8;
+        let ok_k: bool = for bi in 0..kb.len {
+            let b: u8 = kb[bi];
+            let nu: i32 = excluded_key_step(is_rfc, smode, cur_st, b);
+            if nu < 0i32 { break false };
+            let next_st: u8 = nu.to_u8();
+            let nxt: i32 = trie_trans[u * 256u64 + b.to_u64()];
+            if nxt >= 0i32 {
+                u = nxt.to_u64();
+            } else {
+                let nn: u64 = trie_is_excl.len();
+                if nn >= state_cap - n_gen { return .None };
+                for _ in 0..256u64 { trie_trans.push(-1i32); };
+                trie_is_excl.push(false);
+                trie_st.push(next_st);
+                trie_trans[u * 256u64 + b.to_u64()] = nn.to_i32();
+                u = nn;
+            };
+            cur_st = next_st;
+        } else { true };
+        if ok_k && cur_st == 0u8 { trie_is_excl[u] = true; };
+    };
+
+    let n_trie: u64 = trie_is_excl.len();
+    let n_total: u64 = n_trie + n_gen;
+    let trans: Vec<u16> = Vec.with_capacity<u16>(n_total * 256u64);
+    let accept: Vec<u8> = Vec.with_capacity<u8>(n_total);
+
+    for u in 0..n_trie {
+        let ust: u8 = trie_st[u];
+        accept.push(if ust == 0u8 && !trie_is_excl[u] { 1u8 } else { 0u8 });
+        for b_u64 in 0..256u64 {
+            let t_child: i32 = trie_trans[u * 256u64 + b_u64];
+            if t_child >= 0i32 {
+                trans.push(t_child.to_u16());
+            } else {
+                let nu: i32 = excluded_key_step(is_rfc, smode, ust, b_u64.to_u8());
+                trans.push(if nu < 0i32 { DFA_DEAD } else { (n_trie + nu.to_u64()).to_u16() });
+            };
+        };
+    };
+    for g in 0..n_gen {
+        accept.push(if g == 0u64 { 1u8 } else { 0u8 });
+        for b_u64 in 0..256u64 {
+            let nu: i32 = excluded_key_step(is_rfc, smode, g.to_u8(), b_u64.to_u8());
+            trans.push(if nu < 0i32 { DFA_DEAD } else { (n_trie + nu.to_u64()).to_u16() });
+        };
+    };
+    .Some(ByteDfa {
+        num_states: n_total.to_u16(),
+        start_state: 0u16,
+        uses_utf8_transducer: is_rfc,
+        has_char_bounds: false,
+        min_chars: 0u32,
+        max_chars: NO_BOUND,
+        trans,
+        accept,
+    })
+}
+
+// ============================================================================
+// Digit-DP Integer & Decimal Number Range + `multipleOf` ByteDfa Compilers
+// ============================================================================

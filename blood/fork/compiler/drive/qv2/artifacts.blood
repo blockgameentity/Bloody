@@ -1,0 +1,1531 @@
+namespace blood.drive;
+
+/// Files and command-line spellings are host-only. The query receives ids
+/// allocated by prepare, never legacy lineages or caller-guessed ordinals.
+/// `lexical` is the namespace block the declaration is written in (`ItemProjection.lexical`).
+/// `has_text` mirrors `Binding.text is .Some(_)`; textless synthetic `@derive` companions stay
+/// absent from `ImportSites.names` and `presentations-v2`, so lazy site loading skips them.
+@derive(bind.Pack)
+struct V2Decl { store_name: str, name: blood_core.DefName, lexical: str, path: str, is_test: bool, key: blood.ingest.BindKey, lineage: blood.ingest.Lineage, priv has_text: bool = true }
+struct V2Root { product: blood_core.Product, name: str, native: blood.emit.NativeLinkSpec, path: str = "" }
+/// Why the host refused a verb before evaluating it. `--json` names the reason instead of text.
+@derive(Copy)
+enum HostReason { Refused, EmptySelection, Workspace }
+struct HostRefusal { text: str, reason: HostReason = .Refused }
+
+@derive(std.Json)
+struct V2HostRefusal { route: str, ok: bool, error: str, message: str }
+
+/// An empty selection exits 2, as the default driver does; any other refusal keeps its verb's code.
+fn qv2_host_refused(refusal: HostRefusal, fmt: blood.diag.RenderFormat, code: u8) -> blood.diag.Rendered {
+    let (error, exit) = match refusal.reason {
+        .Refused => ("host_refused", code)
+        .EmptySelection => ("empty_selection", 2u8)
+        .Workspace => ("workspace_refused", code)
+    }
+    if !(fmt is .Json) { return blood.diag.Rendered { text: "error: ${refusal.text}\n", code: exit } }
+    blood.diag.Rendered.json(V2HostRefusal { route: "query-v2", ok: false, error, message: refusal.text.clone() }, exit)
+}
+
+priv fn qv2_workspace_fault_text(err: blood.drive_core.WorkspaceFault) -> str {
+    match err {
+        blood.drive_core.WorkspaceFault.Missing { path } => "missing manifest $path"
+        blood.drive_core.WorkspaceFault.Unreadable { path } => "unreadable manifest $path"
+        blood.drive_core.WorkspaceFault.Malformed { path, at } => "$path: $at"
+    }
+}
+
+fn qv2_id(mut owner: blood.store_v2.Session, name: blood_core.DefName) -> blood_core.DefId needs { std.sys.Fs } fails { HostRefusal } {
+    let fence = owner.view().fence()
+    let current = owner.fetch_input(fence, blood.store_v2.candidate(name))
+        ?? fail HostRefusal { text: "unavailable prepared binding ${name.label}" }
+    let bytes = current.bytes ?? fail HostRefusal { text: "missing prepared binding ${name.label}" }
+    blood_core.unpacked<blood_core.DefId>(bytes) ?? fail HostRefusal { text: "invalid id for ${name.label}" }
+}
+
+/// Whether the branch answers, at `fence`, that no prepared candidate names `name`. A fetch
+/// fault or any held bytes (an id, or a malformed row) is not that answer.
+priv fn qv2_unclaimed(mut owner: blood.store_v2.Session, fence: blood_core.PublishFence, name: blood_core.DefName) -> bool needs { std.sys.Fs } {
+    let current = owner.fetch_input(fence, blood.store_v2.candidate(name)) ?? return false
+    current.bytes is .None
+}
+
+/// The id a prepared candidate gives `name`, or `None` while no candidate names it yet.
+priv fn qv2_maybe_id(mut owner: blood.store_v2.Session, name: blood_core.DefName) -> Option<blood_core.DefId> needs { std.sys.Fs } {
+    (try qv2_id(mut owner, name)).ok()
+}
+
+fn qv2_runtime_labels() -> Set<str> {
+    let wanted = Set.new<str>()
+    for name in blood.link.rt_roots() { let _ = wanted.insert(name.clone()) }
+    for name in blood.link.rt_print_roots() { let _ = wanted.insert(name.clone()) }
+    wanted
+}
+
+/// Whether `id` is a stored public member of package `std` carrying `PackageTrust.Std`.
+/// Returns `.Err` when the form is missing, unreadable, or fails to decode so callers can
+/// distinguish a non-`std`/private member (`.Ok(false)`) from a store fault and fail closed.
+priv fn is_trusted_std_runtime_form(
+    mut owner: blood.store_v2.Session, name: blood_core.DefName, id: blood_core.DefId,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if name.pkg != "std" { return .Ok(false) }
+    match qv2_member_form_result(mut owner, name, id) {
+        .Ok(member) => .Ok(member.trust is .Std && member.visibility is .Public)
+        .Err(why) => .Err(why)
+    }
+}
+
+/// Shared collector for `qv2_runtime` and `qv2_b2b_runtime`: only public `std` declarations whose
+/// stored form is vouched `PackageTrust.Std` and public may become implicit runtime roots.
+priv fn collect_std_runtime_roots(
+    mut owner: blood.store_v2.Session,
+    decls: [V2Decl],
+    move target: blood.query.CloseTarget,
+) -> blood.query.CloseTarget needs { std.sys.Fs } {
+    let wanted = qv2_runtime_labels()
+    let seen = Set.new<str>()
+    for d in decls {
+        if d.name.pkg != "std" || !(d.key is .Item { scope: .Public, .. }) { continue }
+        let full = blood.declared_join(d.name.ns, d.name.label)
+        if !wanted.contains(full) || seen.contains(full) { continue }
+        let .Some(id) = qv2_maybe_id(mut owner, d.name) else { continue }
+        if !(is_trusted_std_runtime_form(mut owner, d.name, id) is .Ok(true)) { continue }
+        let _ = seen.insert_str_view(full)
+        target.runtime.push(blood.query.RuntimeRoot { name: full, id })
+    }
+    target
+}
+
+/// Every vouched public `std` runtime helper this checkout declares, as a root the close cone
+/// walks: a deriver and a non-literal `const` reach `std.rt.*` from a body that never names them,
+/// so a verb that only checks (`check`, `load`, `edit`) still has to hand the linker their ids. A
+/// helper the branch has not bound yet is left out: a name the store cannot answer is not a root.
+pub fn qv2_runtime(
+    mut owner: blood.store_v2.Session,
+    decls: Vec<V2Decl>,
+    move target: blood.query.CloseTarget,
+) -> blood.query.CloseTarget needs { std.sys.Fs } {
+    collect_std_runtime_roots(mut owner, decls.view_of(), move target)
+}
+
+/// The close target carrying its runtime roots: reused from the staged sites, the mounted library
+/// catalog, or every runtime helper the checkout declares.
+pub fn qv2_close_target_runtime(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, sites: ImportSites, move target: blood.query.CloseTarget) -> blood.query.CloseTarget needs { std.sys.Fs } {
+    if sites.reuse is .Some((_, runtime)) { return blood.query.CloseTarget { runtime: runtime.clone(), ..target } }
+    if sites.library.catalog is .Some(c) { return blood.query.CloseTarget { runtime: c.runtime.clone(), ..target } }
+    qv2_runtime(mut owner, decls, target)
+}
+
+/// Host path spelling reduced to a slash key with an upper-case drive letter, so Windows drive
+/// casing never splits one root into two keys.
+fn qv2_path_key(path: str) -> str {
+    let key = cli_path_key(path)
+    if blood.drive_core.path_is_drive_prefix(key) {
+        let d = key.byte(0)
+        if d >= 97u8 && d <= 122u8 {
+            let out = std.bytes.Bytes.with_capacity(key.len)
+            out.push_byte(d - 32u8)
+            out.push_str(key[1u64..key.len])
+            return out.to_str() ?? key
+        }
+    }
+    key
+}
+
+priv fn qv2_path_key_in(flavor: std.path.PathFlavor, path: str) -> str {
+    if flavor is .Windows { qv2_path_key(path) } else { cli_path_key_in(flavor, path) }
+}
+
+/// `arg` relative to `cwd` resolved under `root` in the host path flavor, so Windows backslashes,
+/// `..` and drive-letter case fold before a relative store key is compared or returned.
+fn qv2_rel_under(flavor: std.path.PathFlavor, root: str, cwd: str, arg: str) -> Option<str> {
+    if !cli_split_root_in(flavor, root).is_abs || cli_split_root_in(flavor, arg).is_abs { return Option<str>.None }
+    let abs = qv2_path_key_in(flavor, std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, arg)))
+    let root_key = qv2_path_key_in(flavor, root)
+    let pref = if root_key.ends_with("/") { root_key.clone() } else { "$root_key/" }
+    if abs == root_key { return Option<str>.Some { value: "." } }
+    if abs.starts_with(pref) { return Option<str>.Some { value: cli_path_key_in(flavor, abs[pref.len..abs.len].clone()) } }
+    Option<str>.None
+}
+
+/// Portable folded relativization for `Mem` disks (no host filesystem semantics), folding both `/`
+/// and `\\` and normalizing Windows drive-letter roots even when running on a POSIX host.
+fn qv2_rel_under_mem(root: str, cwd: str, arg: str) -> Option<str> {
+    let r = qv2_path_key(root)
+    let c = qv2_path_key(cwd)
+    let a = cli_path_key(arg)
+    if !blood.drive_core.path_is_abs(r) || blood.drive_core.path_is_abs(a) { return Option<str>.None }
+    let abs = qv2_path_key(std.path.normalize_in(std.path.PathFlavor.Windows, std.path.join_in(std.path.PathFlavor.Windows, c, a)))
+    let pref = if r.ends_with("/") { r.clone() } else { "$r/" }
+    if abs == r { return Option<str>.Some { value: "." } }
+    if abs.starts_with(pref) { return Option<str>.Some { value: cli_path_key(abs[pref.len..abs.len].clone()) } }
+    Option<str>.None
+}
+
+/// A path operand under `root`. Retained for callers that wrap it in `cli_path_key`
+/// (`lint/scope.blood`, `profile/query_prove.blood`, `test_run/bench.blood`) and synthetic Windows
+/// paths on POSIX (`lint/fix_tests.blood`); POSIX non-folding conversion is `qv2_rel_key_in`.
+fn qv2_rel_key(root: str, arg: str) -> str {
+    let flavor = std.path.host_flavor()
+    if blood.drive_core.call_cwd() is Option.Some(cwd) {
+        if qv2_rel_under(flavor, root, cwd, arg) is Option.Some(rel) { return rel }
+    }
+    lint_rel_key(root, arg)
+}
+
+priv fn qv2_rel_key_in(flavor: std.path.PathFlavor, root: str, arg: str) -> str {
+    if blood.drive_core.call_cwd() is Option.Some(cwd) {
+        if qv2_rel_under(flavor, root, cwd, arg) is Option.Some(rel) { return rel }
+    }
+    if flavor is .Windows { return lint_rel_key(root, arg) }
+    let r = cli_path_key_in(flavor, root)
+    let a = cli_path_key_in(flavor, arg)
+    if r != "" && r != "." {
+        if a == r { return "." }
+        let pref = if r.ends_with("/") { r.clone() } else { "$r/" }
+        if a.starts_with(pref) { return cli_path_key_in(flavor, a[pref.len()..a.len()].clone()) }
+        if qv2_posix_climbed_rel(root, arg) is .Some(value) { return value }
+    }
+    a
+}
+
+/// Convert path operands once. Symbols are not relative to the working directory.
+fn qv2_target(root: str, arg: str) -> str {
+    let flavor = std.path.host_flavor()
+    if blood.host.has_blood_source_ext(arg) { return qv2_rel_key_in(flavor, root, arg) }
+    if arg == "." || arg.ends_with("/") || (flavor is .Windows && arg.ends_with("\\")) {
+        let rel = qv2_rel_key_in(flavor, root, arg)
+        return if rel == "" || rel == "." { "." } else { "$rel/" }
+    }
+    arg.clone()
+}
+
+/// Disk-aware counterpart to `qv2_target`: system disks preserve host-flavor semantics, while
+/// `Mem` disks keep portable folded `lint_rel_key` conversion and treat trailing `\` as a
+/// directory separator (matching `dir_target_tests` and `qv2_rel_under_mem`).
+priv fn qv2_target_for_disk(disk: blood.drive_core.Disk, root: str, arg: str) -> str {
+    if disk.is_system() { return qv2_target(root, arg) }
+    if blood.host.has_blood_source_ext(arg) { return qv2_rel_key(root, arg) }
+    if arg == "." || arg.ends_with("/") || arg.ends_with("\\") {
+        let rel = qv2_rel_key(root, arg)
+        return if rel == "" || rel == "." { "." } else { "$rel/" }
+    }
+    arg.clone()
+}
+
+/// The source request a build asks of the checkout: line tables under the compile directory
+/// exactly when `--symbols` targets DWARF, trap sites otherwise (no path probe for them).
+fn qv2_source_request(cmd: Command, root: str) -> blood.emit.SourceRequest needs { std.os.Libc } {
+    if cmd is .Build { symbols: true, .. } && blood.emit.build_line_tables_target(qv2_target_triple(cmd)) {
+        blood.emit.SourceRequest.Lines { dir: blood.emit.build_comp_dir(root) }
+    } else { blood.emit.SourceRequest.Traps }
+}
+
+/// A bare check, full load, or `bench` skips `.Std` packages only when they are mounted from an
+/// upstream standard-library store; a local workspace `std/` stays in the proof. Explicit paths
+/// can still select library declarations, and any root may depend on them.
+fn qv2_scope(cmd: Command, program: blood.drive_core.PkgProgram, mounted: Vec<blood.PkgMeta>, upstream: Option<blood_core.ContentDigest>) -> blood.query.QueryScope {
+    if !qv2_skips_mounted_std(cmd) || upstream is .None || mounted.len() == 0 {
+        return .Workspace([])
+    }
+    let skipped: Vec<str> = []
+    for pkg in program.pkgs {
+        if pkg.trust is .Std && mounted.contains(pkg) && program.names.get_cloned(pkg.id) is .Some(name) { skipped.push(name) }
+    }
+    .Default(skipped)
+}
+
+@derive(Copy, Eq)
+priv enum Qv2WantedKind { Any, FileOnly, SymbolOnly, PkgOnly }
+
+@derive(Copy, Eq)
+priv enum Qv2WantedMode { All, NonTest }
+
+priv struct Qv2WantedArg {
+    priv key: str
+    priv kind: Qv2WantedKind = .Any
+}
+
+priv fn qv2_name_matches(decl: V2Decl, full: str, n: str) -> bool {
+    n == "." || n == decl.name.label || n == full || n == decl.path || n == decl.name.ns
+        || (n.ends_with("/") && decl.path.starts_with(n))
+}
+
+priv fn qv2_wanted_arg_matches(decl: V2Decl, full: str, arg: Qv2WantedArg) -> bool {
+    match arg.kind {
+        .Any => qv2_name_matches(decl, full, arg.key)
+        .FileOnly => arg.key == decl.path
+        .SymbolOnly => arg.key == decl.name.label || arg.key == full || arg.key == decl.name.ns
+        .PkgOnly => arg.key != "" && arg.key == decl.name.pkg
+    }
+}
+
+priv fn qv2_has_pkg(decls: [V2Decl], name: str) -> bool {
+    if blood.drive_core.pkg_name_fault(name) is .Some { return false }
+    for d in decls { if d.name.pkg == name { return true } }
+    false
+}
+
+/// Whether `path` resolves to an existing regular file (following symlinks via `stat_follow_os`,
+/// rejecting directories and dangling symlinks).
+priv fn qv2_fs_is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() is .Some(st) && st.kind is .File
+}
+
+/// Whether an in-memory `disk` holds `path` (with or without a leading `./`).
+priv fn qv2_mem_has_file(disk: blood.drive_core.Disk, path: str) -> bool {
+    if disk.mem_contains(path) { return true }
+    if path.starts_with("./") { return disk.mem_contains(path[2..path.len()]) }
+    disk.mem_contains("./$path")
+}
+
+/// Collect `.blood` operands in `names` that exist under `root` as regular files (following
+/// symlinks via `qv2_fs_is_regular_file`, rejecting directories like `foo.blood/` and dangling symlinks).
+priv fn qv2_existing_blood_files_fs(root: str, names: Vec<str>) -> Set<str> needs { std.sys.Fs } {
+    let out = Set.new<str>()
+    for n in names {
+        if !blood.host.has_blood_source_ext(n) || blood.drive_core.pkg_external_dir(n) { continue }
+        if qv2_fs_is_regular_file(cli_disk_for_rel(root, n)) {
+            let _ = out.insert(n.clone())
+        }
+    }
+    out
+}
+
+/// Disk-aware variant of `qv2_existing_blood_files_fs` for `qv2_host_roots`: delegates to
+/// `qv2_existing_blood_files_fs` on system disks and checks memory-file entries on in-memory disks.
+priv fn qv2_existing_blood_files(disk: blood.drive_core.Disk, root: str, names: Vec<str>) -> Set<str> needs { std.sys.Fs } {
+    if disk.is_system() { return qv2_existing_blood_files_fs(root, names) }
+    let out = Set.new<str>()
+    for n in names {
+        if !blood.host.has_blood_source_ext(n) { continue }
+        if qv2_mem_has_file(disk, cli_disk_for_rel(root, n)) {
+            let _ = out.insert(n.clone())
+        }
+    }
+    out
+}
+
+/// Normalize raw-identifier symbol operands once before scanning `decls`, leaving filesystem
+/// operands (path separators, `.blood`, or any existing `decl.path`) and verbatim matches
+/// (such as quoted `test "r#foo"` titles) untouched. Existing file operands are tagged
+/// `FileOnly` so `check r#foo.blood` never selects an unrelated quoted test with that title;
+/// non-`.blood` `Package.name` operands in `.All` mode (`check`, not `build`) are tagged `PkgOnly` ahead
+/// of symbols and namespaces (matching `lint` and `map`); normalized entries are tagged `PkgOnly`
+/// or `SymbolOnly` so `foo.r#blood` never matches `foo.blood`.
+/// Bump `SCOPED_DECLS_TAG` (`compiler/drive/qv2/evidence.blood`) if matching semantics change.
+priv fn qv2_prepare_wanted(decls: [V2Decl], names: Vec<str>, mode: Qv2WantedMode = .All, disk_files: Set<str> = Set.new()) -> Vec<Qv2WantedArg> {
+    let out: Vec<Qv2WantedArg> = Vec.with_capacity<Qv2WantedArg>(names.len())
+    for n in names {
+        let is_file = disk_files.contains(n) || (for d in decls { if d.path == n { break true } } else { false })
+        if is_file {
+            out.push(Qv2WantedArg { key: n.clone(), kind: .FileOnly })
+            continue
+        }
+        if mode is .All && !blood.host.has_blood_source_ext(n) && qv2_has_pkg(decls, n) {
+            out.push(Qv2WantedArg { key: n.clone(), kind: .PkgOnly })
+            continue
+        }
+        if !n.contains("r#") || blood.host.has_blood_source_ext(n) || n.contains("/") || n.contains("\\") {
+            out.push(Qv2WantedArg { key: n.clone() })
+            continue
+        }
+        let verbatim = for d in decls {
+            if mode is .NonTest && d.is_test { continue }
+            if d.name.label == n || d.name.ns == n || blood.declared_join(d.name.ns, d.name.label) == n { break true }
+        } else { false }
+        if verbatim {
+            out.push(Qv2WantedArg { key: n.clone() })
+        } else {
+            let norm = normalize_raw_ident_path(n)
+            let kind: Qv2WantedKind = if norm != n {
+                if mode is .All && qv2_has_pkg(decls, norm) { .PkgOnly } else { .SymbolOnly }
+            } else { .Any }
+            out.push(Qv2WantedArg { key: norm, kind })
+        }
+    }
+    out
+}
+
+priv fn qv2_wanted_mark_args(decl: V2Decl, full: str, names: Vec<Qv2WantedArg>, scope: blood.query.QueryScope, mut matched: Vec<bool>) -> bool {
+    if scope is .Default(skip) && skip.contains(decl.name.pkg) { return false }
+    if names.len() == 0 { return true }
+    let hit = false
+    for i in 0..names.len() {
+        if qv2_wanted_arg_matches(decl, full, names[i]) {
+            matched[i] = true
+            hit = true
+        }
+    }
+    hit
+}
+
+/// Bump `SCOPED_DECLS_TAG` (`compiler/drive/qv2/evidence.blood`) if matching semantics change.
+priv fn qv2_wanted_args(decl: V2Decl, full: str, names: Vec<Qv2WantedArg>, scope: blood.query.QueryScope) -> bool {
+    if scope is .Default(skip) && skip.contains(decl.name.pkg) { return false }
+    if names.len() == 0 { return true }
+    for arg in names {
+        if qv2_wanted_arg_matches(decl, full, arg) { return true }
+    }
+    false
+}
+
+/// Pack `ffi_packages` and `native_callbacks` onto `target` and pin `close_target_key()` on
+/// `request`. Shared by library, executable, read-only build roots, and
+/// `k2_request_with_native_callbacks` so `ffi_packages` keeps its exact BFS order from
+/// `PkgNativeResolver.resolve`.
+priv fn qv2_set_native_target(
+    mut request: blood.query.QueryRequest,
+    move target: blood.query.CloseTarget,
+    move ffi_packages: Vec<str>,
+    move native_callbacks: Vec<str>,
+) {
+    target.ffi_packages = move ffi_packages
+    target.native_callbacks = move native_callbacks
+    request.parameters.insert(blood.query.close_target_key(), blood_core.packed(target))
+}
+
+/// Keep the native resolver's package grants and C-only `@c_fn`/`@export` callback names in
+/// the link query. Dependency definitions and native callbacks stay internal without joining a
+/// library's public exports or generated header.
+priv fn qv2_library_link(
+    mut request: blood.query.QueryRequest,
+    move target: blood.query.CloseTarget,
+    move link: blood.drive_core.LinkSpec,
+    product: blood_core.Product,
+    consts: [blood_core.DefId],
+) -> blood.emit.NativeLinkSpec {
+    let ffi_packages: Vec<str> = std.mem.take(mut link.ffi_packages)
+    let native_callbacks: Vec<str> = std.mem.take(mut link.native_callbacks)
+    qv2_set_native_target(mut request, move target, move ffi_packages, move native_callbacks)
+    request.scope = .Roots(qv2_library_roots(product, consts))
+    blood.emit.native_link_from_spec(move link)
+}
+
+/// Query roots for a library build: its anchor `.Link` product plus `.Contract` for every scoped
+/// `@export` const so unreferenced invalid consts are rejected even without `--emit-header`.
+priv fn qv2_library_roots(
+    product: blood_core.Product, consts: [blood_core.DefId],
+) -> Vec<blood_core.Product> {
+    let roots: Vec<blood_core.Product> = Vec.with_capacity(consts.len() + 1)
+    roots.push(product)
+    for id in consts { roots.push(blood.query.member_product(id, .Contract)) }
+    roots
+}
+
+priv enum Qv2WorkspaceMembers { Unloaded, Absent, Loaded(Vec<str>) }
+
+/// Explain an unmatched `blood check` directory target that holds its own regular `package.blood`
+/// inside a workspace checkout without being owned by `workspace.blood`. Returns `.None` for
+/// missing or non-package folders, declared members (including empty ones), reserved `.blood`
+/// paths, single-package checkouts, and unreadable or malformed workspace manifests.
+priv fn qv2_unlisted_member_message(
+    mut disk: blood.drive_core.Disk,
+    root_key: str,
+    target: str,
+    mut ws_cache: Qv2WorkspaceMembers,
+) -> Option<str> needs { std.os.Libc } {
+    if ws_cache is .Absent || !target.ends_with("/") { return .None }
+    let rel = target[0..target.len() - 1].clone()
+    if rel == "." || !blood.drive_core.pkg_workspace_member_covers([rel.clone()], rel) {
+        return .None
+    }
+    let dir = cli_disk_for_rel(root_key, rel)
+    let .Some(canon_rel) = qv2_dir_rel_under_root(disk, root_key, dir) else { return .None }
+    if canon_rel == "" || canon_rel == "." || blood.drive_core.pkg_external_dir(canon_rel) {
+        return .None
+    }
+    // Reuse the workspace membership predicate's own validity gate (rejects escapes and `.blood`).
+    if !blood.drive_core.pkg_workspace_member_covers([canon_rel.clone()], canon_rel) {
+        return .None
+    }
+    let canon_dir = cli_disk_for_rel(root_key, canon_rel)
+    if !qv2_has_regular_manifest(disk, qv2_manifest_path(disk, canon_dir, "package.blood")) {
+        return .None
+    }
+    if ws_cache is .Unloaded {
+        let ws_path = qv2_manifest_path(disk, root_key, "workspace.blood")
+        ws_cache = .Absent
+        if qv2_has_regular_manifest(disk, ws_path)
+            && (try blood.drive_core.pkg_read_workspace(mut disk, ws_path)) is .Ok(ws) {
+            ws_cache = .Loaded(ws.members)
+        }
+    }
+    let .Loaded(members) = ws_cache else { return .None }
+    if blood.drive_core.pkg_workspace_member_covers(members, canon_rel) { return .None }
+    let .Some(owner) = blood.drive_core.pkg_root_above(mut disk, canon_dir) else { return .None }
+    let owner_key = if disk.is_system() { checkout_dir_key(disk, owner) ?? owner } else { owner }
+    if query_v2_same_root(disk, root_key, owner_key) { return .None }
+    let has_own_ws = blood.drive_core.pkg_has_workspace_manifest(
+        mut disk, qv2_manifest_path(disk, canon_dir, "workspace.blood"),
+    )
+    let shown = qv2_sanitize_ctrl(canon_rel)
+    if !has_own_ws && query_v2_same_root(disk, canon_dir, owner_key) {
+        let msg = "$shown is not a member of this workspace; "
+        msg.push("add it to `members` in workspace.blood, or run `blood check` inside $shown")
+        return .Some(msg)
+    }
+    .Some("$shown is not a member of this workspace; run `blood check` inside $shown")
+}
+
+fn qv2_host_roots(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.store_v2.Session, mut request: blood.query.QueryRequest, cmd: Command, decls: Vec<V2Decl>, shape: V2BuildShape, purpose: blood.drive_core.LoadPurpose) -> Vec<V2Root> needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
+    let key = blood.query.close_target_key()
+    let target = match request.parameters.get_view(key) {
+        Option.Some(raw) => blood_core.unpacked<blood.query.CloseTarget>(raw.view_of()) ?? fail HostRefusal { text: "invalid target" },
+        Option.None => fail HostRefusal { text: "missing target" },
+    }
+    // A library build anchors on its first resolved `@export` member: the target name may be a
+    // package, a directory or a namespace, none of which names one definition.
+    let root_key = checkout_dir_key(disk, root) ?? root
+    if shape.exports.len() != 0 {
+        let anchor_path = shape.anchor_path.clone()
+            ?? fail HostRefusal { text: "library root resolution names no admitted definition" }
+        let product = blood.query.member_product(shape.exports[0], .Link)
+        let link = try { blood.drive_core.pkg_native_link(mut disk, root_key, anchor_path, target.triple, purpose)? } catch {
+            err => fail HostRefusal { text: qv2_workspace_fault_text(err) }
+        }
+        let native = qv2_library_link(mut request, move target, move link, product, shape.consts.view_of())
+        if request.index is .BranchGreen { request.cache_dir.push("/selected") }
+        let root_name = if shape.canonical_name != "" { shape.canonical_name.clone() } else { match cmd { .Build { entry, .. } => entry.clone(), _ => "" } }
+        return [V2Root { product, name: root_name, native, path: anchor_path }]
+    }
+    let raw_names: Vec<str> = match cmd {
+        .Check { names, .. } if names.len() != 0 => names.clone()
+        _ => []
+    }
+    let raw_targets: Vec<str> = match cmd {
+        .Build { entry, .. } => [entry.clone()]
+        .Check { names, .. } if names.len() != 0 => [qv2_target_for_disk(disk, root, arg) for arg in names]
+        _ => return []
+    }
+    let disk_files = qv2_existing_blood_files(disk, root, raw_targets)
+    let want_mode: Qv2WantedMode = if cmd is .Build { .. } { .NonTest } else { .All }
+    let names = qv2_prepare_wanted(decls.view_of(), raw_targets, want_mode, disk_files)
+    let selected: Vec<V2Root> = []
+    let products: Vec<blood_core.Product> = []
+    let matched: Vec<bool> = [false for _ in 0..names.len()]
+    let pending_ffi_packages: Vec<str> = []
+    let pending_native_callbacks: Vec<str> = []
+    for d in decls {
+        let full = blood.declared_join(d.name.ns, d.name.label)
+        if !qv2_wanted_mark_args(d, full, names, request.scope, mut matched) { continue }
+        let phase: blood_core.Phase = match cmd {
+            .Build { .. } if !d.is_test => .Link
+            .Check { .. } => .Access
+            _ => continue
+        }
+        let id = qv2_id(mut owner, d.name)?
+        let product = blood.query.member_product(id, phase)
+        products.push(product)
+        if phase is .Access { continue }
+        let link_spec = try { blood.drive_core.pkg_native_link(mut disk, root_key, d.path, target.triple, purpose)? } catch {
+            err => fail HostRefusal { text: qv2_workspace_fault_text(err) }
+        }
+        // A hot image imports the host's native symbols, including those from package C files.
+        let native = if shape.kind is .Dylib {
+            blood.emit.NativeLinkSpec {}
+        } else {
+            if link_spec.native_callbacks.len() != 0 {
+                pending_ffi_packages = std.mem.take(mut link_spec.ffi_packages)
+                pending_native_callbacks = std.mem.take(mut link_spec.native_callbacks)
+            }
+            blood.emit.native_link_from_spec(move link_spec)
+        }
+        selected.push(V2Root { product, name: full, native, path: d.path.clone() })
+    }
+    if cmd is .Build { entry, .. } && selected.len() != 1 { fail HostRefusal { text: "expected exactly one build entry: $entry" } }
+    if pending_native_callbacks.len() != 0 {
+        qv2_set_native_target(mut request, move target, move pending_ffi_packages, move pending_native_callbacks)
+    }
+    if cmd is .Check {
+        let ws: Qv2WorkspaceMembers = .Unloaded
+        if products.len() == 0 {
+            for i in 0..names.len() {
+                if qv2_unlisted_member_message(mut disk, root_key, raw_targets[i], mut ws)
+                    is .Some(text) {
+                    fail HostRefusal { text, reason: .EmptySelection }
+                }
+            }
+            fail HostRefusal { text: "no matching definitions", reason: .EmptySelection }
+        }
+        for i in 0..names.len() {
+            if !matched[i] {
+                if qv2_unlisted_member_message(mut disk, root_key, raw_targets[i], mut ws)
+                    is .Some(text) {
+                    fail HostRefusal { text, reason: .EmptySelection }
+                }
+                fail HostRefusal {
+                    text: "no matching definitions for ${raw_names[i]}",
+                    reason: .EmptySelection,
+                }
+            }
+        }
+    }
+    // An explicit request has its own seal: a build or filtered check must neither
+    // answer a workspace check nor evict its cached verdict.
+    request.scope = .Roots(products)
+    if request.index is .BranchGreen { request.cache_dir.push("/selected") }
+    selected
+}
+
+/// Host object cache for K2 builds: resolves `BLOOD_OBJ_CACHE` (defaulting to
+/// `~/.cache/blood/objs`), and stays disabled for cold-oracle runs so they neither read nor
+/// mutate the shared host cache. A `--frozen` build stages in scratch, so it passes
+/// `cold_oracle` too; a `--frozen` test reads the cache under [[qv2_host_cache_access]], and
+/// only one `BLOOD_OBJ_CACHE` names explicitly: never the ambient `$HOME`/`%LOCALAPPDATA%` default.
+priv fn qv2_host_obj_cache_dir(frozen: bool, cold_oracle: bool, checkout_root: Option<str> = .None) -> Option<str> {
+    if cold_oracle { return .None }
+    if frozen && !(provide { std.os.Libc } { obj_cache_explicit() }) { return .None }
+    guarded_host_obj_cache_dir(checkout_root)
+}
+
+/// `--frozen` reuses the host cache's content-addressed objects but never publishes a miss into
+/// it, nor prunes it.
+fn qv2_host_cache_access(frozen: bool) -> blood.emit.HostCacheAccess {
+    if frozen { .ReadOnly } else { .ReadWrite }
+}
+
+/// Native LLVM emission and execution stay outside the query producers.
+/// Only an accepted, revalidated Link may supply a program to the host.
+priv fn qv2_std_backing_objs_dir(std_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if std_dir == "" { return .None }
+    let objs = std.path.join_in(std.path.host_flavor(), std_dir, "objs")
+    let st = (try std.sys.Fs.stat(objs)).ok() ?? return .None
+    if st.kind is std.sys.FileKind.Dir { .Some(objs) } else { .None }
+}
+
+/// Validates a shared ThinLTO host-cache root with S6a's lexical and safe-root opener parity:
+/// rejects leading/trailing whitespace exposed after `emit_host_obj_cache_dir_for_host` stripped
+/// trailing separators (e.g. `BLOOD_OBJ_CACHE="/a /"` -> `"/a "`), symlinked ancestors, and roots
+/// resolving to a forbidden directory for both `objs` and `objs/thinlto`.
+priv fn qv2_shared_thinlto_root(hc_dir: str) -> Option<str> needs { std.os.Libc } {
+    if hc_dir == "" || hc_dir.trim() != hc_dir { return Option<str>.None }
+    let env = hc_current_env()
+    let Option.Some(_) = hc_strip_base_for(env.flavor, hc_dir) else { return Option<str>.None }
+    let Option.Some(valid_hc) = host_cache_validate_root_for(hc_dir, env) else { return Option<str>.None }
+    let thin_dir = std.path.join_in(env.flavor, valid_hc, "thinlto")
+    if host_cache_validate_root_for(thin_dir, env) is Option.None { return Option<str>.None }
+    let ctx = hc_ctx_new(move env)
+    // Reuse S6a's safe-root opener for both `objs` and `objs/thinlto` (rejecting symlinked
+    // ancestors and resolved forbidden roots, and honoring verified macOS/OS aliases).
+    let ok: bool = provide { std.sys.SystemFs } {
+        try {
+            let fd1 = hc_open_safe_root_raw(valid_hc, mut ctx)?
+            if fd1 != HC_FD_NONE { std.os.DirFd.close_quiet(std.os.DirFd.from_raw(fd1)) }
+            let fd2 = hc_open_safe_root_raw(thin_dir, mut ctx)?
+            if fd2 != HC_FD_NONE { std.os.DirFd.close_quiet(std.os.DirFd.from_raw(fd2)) }
+            true
+        } catch {
+            HostCacheError { .. } => false
+        }
+    }
+    if ok { Option<str>.Some(valid_hc) } else { Option<str>.None }
+}
+
+/// Plans the ThinLTO cache directory for one QV2 link and whether it uses the shared host
+/// partition. A host cache that may alias `dir` (including a missing `hc_dir`, a symlinked or
+/// relative alias, `<hc>/missing/..`, or `<dir>/thinlto -> <hc>/thinlto`) answers
+/// `Some("")` with `false` so `link_plan_for` keeps the cache disabled instead of
+/// synthesizing an unlocked per-DB partition inside the shared host-cache root.
+priv fn qv2_plan_thinlto_cache_dir(purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, target: blood.drive_core.Target, cc: blood.emit.CcIdentity, dir: str, host_cache: Option<str>, host_cache_access: blood.emit.HostCacheAccess) -> (Option<str>, bool) needs { std.os.Libc } {
+    let is_thin = blood.drive_core.link_knobs_of_flags(cc.flags, false).lto is blood.drive_core.LtoMode.Thin
+    let is_rel_lto_img = purpose is blood.drive_core.EmitPurpose.Release
+        && blood.drive_core.link_is_image(kind)
+        && (target.is_wasm() || is_thin)
+    if !is_rel_lto_img { return (Option<str>.None, false) }
+    let Option.Some { value: hc_dir } = host_cache else { return (Option<str>.None, false) }
+    let fmt = target.obj_format()
+    if is_thin
+        && host_cache_access is blood.emit.HostCacheAccess.ReadWrite
+        && ((fmt is compiler.ObjFormat.Elf) || (fmt is compiler.ObjFormat.Coff))
+    {
+        if qv2_shared_thinlto_root(hc_dir) is Option.Some { value: valid_hc } {
+            if blood.emit.emit_thinlto_cache_dir(valid_hc, dir, cc, target) is Option.Some { value: sdir } {
+                return (Option<str>.Some { value: sdir }, true)
+            }
+        }
+    }
+    // Whenever `host_cache` is set and may alias `dir` (including `valid_hc == dir`, trailing-slash,
+    // symlinked `host_cache -> dir`, `<hc>/missing/..`, or `dir/thinlto -> hc/thinlto`), emit
+    // `Some("")` so `link_plan_for` preserves disabled cache instead of synthesizing an unlocked
+    // `<dir>/thinlto/<hex>` inside the shared host-cache root.
+    if blood.emit.emit_thinlto_roots_may_alias(hc_dir, dir) {
+        return (Option<str>.Some { value: "" }, false)
+    }
+    (Option<str>.None, false)
+}
+
+priv fn qv2_binary_archived(
+    mut disk: blood.drive_core.Disk,
+    move prog: blood.query.ClosedBundle,
+    root: V2Root,
+    emitter: compiler.UnitEmitterId,
+    dir: str,
+    dest: str,
+    cmd: Command,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    nominal_labels: Map<blood.link.LayoutId, str>,
+    move debug_labels: Vec<(blood.link.LayoutId, str)>,
+    host_cache: Option<str>,
+    host_cache_access: blood.emit.HostCacheAccess,
+    cold_oracle: bool,
+    state_abi: Option<compiler.StateAbiHash>,
+    export_symbols: Option<Vec<str>>,
+    header: Option<(str, str)>,
+    mut prof: blood.drive_core.RunProfile,
+    mut phase: blood.drive_core.ProfileSpan,
+    mut product: BuildProduct,
+    move backing_objs: Option<str>,
+    move std_archive: Option<blood.emit.StdArchiveRef>,
+    output_mode: blood.drive_core.LinkOutputMode = .Default,
+) needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
+    blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+    let target = try { blood.drive_core.Target.parse_or_host(prog.target)? } catch {
+        blood.drive_core.TargetInvalid.Unrecognized { text } => fail HostRefusal { text: blood.drive_core.unrecognized_target_message(text) }
+    }
+    let .Build { dev, kind, symbols, strip_blame, rt_prefix, sanitizer, lto, pgo, opt, .. } = cmd else { fail HostRefusal { text: "expected a build request" } }
+    let cc_path = try { blood.drive_core.cc_program_for_link(target, kind, sanitizer)? } catch {
+        why => fail HostRefusal { text: blood.diag.render_fault(why, .Compact) }
+    }
+    let knobs = blood.drive_core.BuildKnobs { lto, pgo: pgo.clone(), opt }
+    let purpose: blood.drive_core.EmitPurpose = if dev { .Dev } else { .Release }
+    // Preflight both cold builds and warm link-only rebuilds before IR emission, object receipts,
+    // or `wasm-ld` so a Clang lacking the `wasm32` backend is blamed up front.
+    if target.is_wasm() && blood.drive_core.check_cc_supports_target(blood.drive_core.toolchain_cache_dir(), cc_path, target) is .Some(diag) {
+        fail HostRefusal { text: diag }
+    }
+    let keep_syms = symbols || purpose is .Dev
+    let locate: compiler.LocateMode = if strip_blame { .Strip } else if symbols && blood.emit.build_line_tables_target(prog.target) { .Lines } else { .Off }
+    // Object evidence lives in `$db/k2-objects/object_receipt` alone: one framed file per shard,
+    // never a V1 `ReceiptBank`. A release build therefore warms across processes.
+    let receipts = blood.emit.ObjectReceipts.at(dir)
+    let objs_lease = acquire_objs_read_lease(host_cache, host_cache_access)
+    defer release_objs_read_lease(move objs_lease)
+    // A release executable that binds the compiler's stage roots links its stage-id record, the rule
+    // V1's banked build keeps (`compiler/emit/build.blood` `stage_ids_object`): digested here,
+    // before `emit_with_sources_for_build_archived` takes `prog`, under the compiler identity that emit probes,
+    // and compiled into `dir` beside the shards, so a cold oracle's scratch stays its own. Any other
+    // program, a `--dev` build or a library links none (`StageIds.whole_image`).
+    let eff_host_cache = leased_host_cache(host_cache, host_cache_access, objs_lease)
+    let stage_out: Option<(str, blood.emit.PgoReport)> = if purpose is .Release && !blood.drive_core.link_is_embedded_library(kind) {
+        try {
+            let sid_cc = blood.emit.cc_identity_from_digest(blood.emit.emit_cc_digest_for_build(cc_path, prog.target, purpose, kind, sanitizer, knobs)?)
+            let sid_emitter = compiler.unit_emitter_id_sanitizer(emitter, sanitizer)
+            let sid_cache: Option<str> = if host_cache_access is .ReadWrite {
+                eff_host_cache.clone()
+            } else { Option<str>.None }
+            let sid_cfg = blood.emit.EmitConfig { purpose, emitter: sid_emitter, cc: sid_cc, cc_path: cc_path.clone(), host_cache: sid_cache }
+            blood.emit.stage_ids_object(prog, sid_cfg, dir)?
+        } catch {
+            why => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(why, root.name), .Compact) }
+        }
+    } else { Option<(str, blood.emit.PgoReport)>.None }
+    let (stage_obj, stage_pgo): (Option<str>, blood.emit.PgoReport) = match stage_out {
+        Option.Some { value: (sp, report) } => (Option<str>.Some { value: sp }, report)
+        Option.None => (Option<str>.None, blood.emit.emit_pgo_report_empty())
+    }
+    let (staged_archive, archive_stage_dir) = k2_std_archive_stage(move std_archive)
+    defer {
+        if archive_stage_dir is Option.Some { value } { let _ = try std.os.remove_all(value) }
+    }
+    let (result, cc) = try {
+        blood.emit.emit_with_sources_for_build_archived(
+            move prog, purpose, kind, cc_path, dir, receipts, emitter, eff_host_cache,
+            host_cache_access, sources, locate, cold_oracle, nominal_labels, move debug_labels,
+            sanitizer, knobs, move backing_objs, move staged_archive,
+        )?
+    } catch {
+        why => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(why, root.name), .Compact) }
+    }
+    // Assemble `link_objs` before fencing so the embedded stage-id object (built before shard
+    // emission) receives the same regular-file check as every shard object.
+    let link_objs = move result.objects
+    if stage_obj is Option.Some(sp) { link_objs.push(sp.clone()) }
+    if result.std_archive is Option.Some(ap) { link_objs.push(ap.clone()) }
+    for obj in link_objs {
+        if !blood.emit.obj_receipt_regular(obj) { fail HostRefusal { text: "object changed under the build: $obj" } }
+    }
+    // Emit one aggregated PGO staleness summary to stderr per build (including warm all-hit
+    // builds and the stage-id object compile) strictly before linking; stdout stays untouched for
+    // `--json`. Persist the same formatted text on the finished-build receipt so verified warm
+    // first- and second-chance hits replay it without recompiling.
+    let pgo_combined = blood.emit.emit_pgo_report_merge(result.pgo, stage_pgo)
+    let pgo_report = blood.emit.emit_format_pgo_report(pgo_combined)
+    if pgo_report != "" {
+        std.os.eprint(pgo_report) ?? ()
+    }
+    // Charge the profile's reuse counters in shards, the unit a receipt answers: two shards that
+    // render identical objects compile once, so the compiled count under-counts the shards a
+    // warm build answers and makes a real miss look flatter than it is.
+    blood.drive_core.record_reuse(mut prof, .Emit, result.hits, result.misses)
+    blood.drive_core.RunProfile.add_emit(mut prof, result.breakdown)
+    // Objects are a finer unit than shards: charge the native stage what it compiled and what the
+    // object directory, its backing directory or the host cache answered instead.
+    let obj_reused = result.breakdown.obj_local_hits + result.breakdown.obj_backing_hits + result.breakdown.obj_host_hits
+    let stage: blood.drive_core.ProfileStage = if cc.backend is .LibLlvm { .LibLlvm } else { .Clang }
+    if result.compiled > 0 {
+        blood.drive_core.record_stage_between(mut prof, stage, result.cc_start_ns, result.cc_start_ns + result.cc_ns)
+    } else if obj_reused > 0 {
+        blood.drive_core.record_stage(mut prof, stage, 0u64)
+    }
+    if result.compiled > 0 || obj_reused > 0 { blood.drive_core.record_reuse(mut prof, stage, obj_reused, result.compiled) }
+    blood.drive_core.advance_excluding(mut prof, mut phase, .Link, result.cc_ns)
+    // Only ELF `ld.lld` and COFF `lld-link` honor the shared ThinLTO cache policy; Mach-O `ld64`
+    // and Wasm stay per-DB (ld64 would prune its shared directory unsynchronized).
+    let thin_access: blood.emit.HostCacheAccess = if eff_host_cache is .Some(_) {
+        host_cache_access
+    } else { .ReadOnly }
+    let (shared_thinlto, used_host_thinlto) = qv2_plan_thinlto_cache_dir(
+        purpose, kind, target, cc, dir, host_cache, thin_access,
+    )
+    let plan_knobs = blood.drive_core.LinkKnobs { thinlto_cache_shared: used_host_thinlto }
+    let plan = blood.drive_core.LinkPlan { objects: link_objs, out_path: dest.clone(), purpose, target, keep_syms, debug_symbols: symbols, kind, export_symbols: export_symbols.clone(), state_abi, rt_prefix: rt_prefix.clone(), thinlto_cache_dir: shared_thinlto, knobs: plan_knobs, output_mode }
+    let native_host_cache: Option<str> = if blood.emit.emit_receipt_oracle(cold_oracle) {
+        .None
+    } else {
+        eff_host_cache.clone()
+    }
+    build_product_link(
+        mut product, root, plan, dir, cc_path, cc, mut disk, native_host_cache, host_cache_access,
+    )?
+    build_product_pgo_report(mut product, pgo_report)
+    if symbols && target.is_apple() && blood.drive_core.link_is_image(kind) {
+        build_product_dsym(mut product, dest, mut disk)
+    }
+    // Release the shared `objs/` reader lease past link and dsymutil, before auto-prune.
+    release_objs_read_lease_early(mut objs_lease)
+    if header is Option.Some { value: (hp, hbody) } {
+        // Re-check after linking so aliases only visible once `dest` exists on disk (such as
+        // distinct Unicode spellings on normalization-insensitive APFS) never replace the library.
+        if qv2_header_output_collision(dest, hp) {
+            fail HostRefusal { text: QV2_HEADER_OUTPUT_COLLISION_MSG }
+        }
+        if !qv2_write_header(hp, hbody) { fail HostRefusal { text: "could not write C header $hp" } }
+        build_product_header(mut product, hp, hbody, mut disk)
+    }
+    let native_published = product.native_spawned > 0 && native_host_cache is .Some(_)
+    if (result.compiled > 0 || used_host_thinlto || native_published)
+        && host_cache_access is .ReadWrite && host_cache is Option.Some(hc_dir) {
+        host_cache_auto_prune_if_under(hc_dir)
+    }
+}
+
+/// IR has its own report in both terminal and JSON formats.
+enum Artifacts { Built { text: str }, Ir(blood.emit.EmitIrReport) }
+
+/// Where [[qv2_artifacts]] stages emitted objects: `$db/k2-objects` for writable incremental
+/// builds, or disposable scratch (bypassing object receipts) for `--frozen` and cold-oracle runs.
+@derive(Copy)
+enum ArtifactsCache { Shared, Scratch }
+
+/// Selects disposable scratch for `--frozen`, `BLOOD_QUERY_V2_COLD=1`, or `BLOOD_VERIFY=1|full`,
+/// and `$db/k2-objects` otherwise.
+fn qv2_artifacts_cache(frozen: bool, mode: blood.query.CacheMode) -> ArtifactsCache needs { std.os.Libc } {
+    if frozen || blood.emit.emit_receipt_oracle(mode is blood.query.CacheMode.Cold) {
+        ArtifactsCache.Scratch
+    } else {
+        ArtifactsCache.Shared
+    }
+}
+
+/// On-demand presentation-page loader used by `build` and `test` runs when `checkout_edit`
+/// deferred untouched pages under `CheckoutTextUse.LazySource`.
+priv struct Qv2LazySites {
+    active: bool = false
+    dir: str = ""
+    slot: CatalogSlot = .Accepted
+    policy: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    catalog: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    changed: Set<str> = Set.new()
+    mounted: Set<str> = Set.new()
+    files: Map<str, blood_core.ContentDigest> = Map.new()
+    paths: Option<Map<blood_core.DefName, str>> = .None
+    priv textless: Set<blood_core.DefName> = Set.new()
+    loaded: Set<str> = Set.new()
+}
+
+/// Untouched non-mounted `DefName -> path` entries and all non-mounted textless declarations
+/// (including in `changed` files) extracted from an authenticated `checkout.pack` directory.
+priv struct LazySiteIndex {
+    priv paths: Map<blood_core.DefName, str>
+    priv textless: Set<blood_core.DefName>
+}
+
+/// Shared catalog projection for [[qv2_lazy_paths_from_decls]] and [[qv2_lazy_ensure_paths]].
+/// Keeps untouched textless entries in `paths` as well so `build_product_closure` still resolves
+/// their declaring file, while releasing `BindKey` / `ImplTypeKey` storage.
+priv fn qv2_lazy_index_from_decls(move decls: Vec<V2Decl>, changed: Set<str>, mounted: Set<str>) -> LazySiteIndex {
+    let keep: u64 = 0
+    let no_text: u64 = 0
+    for d in decls.view_of() {
+        if mounted.contains(d.name.pkg) { continue }
+        if !d.has_text { no_text += 1 }
+        if d.path != "" && !changed.contains(d.path) { keep += 1 }
+    }
+    let paths = Map.with_capacity<blood_core.DefName, str>(keep)
+    let textless = if no_text == 0 { Set.new<blood_core.DefName>() } else { Set.with_capacity<blood_core.DefName>(no_text) }
+    for d in move decls {
+        if mounted.contains(d.name.pkg) { continue }
+        let keep_path = d.path != "" && !changed.contains(d.path)
+        if !d.has_text {
+            if keep_path {
+                let _ = textless.insert(d.name.clone())
+                paths.insert(move d.name, move d.path)
+            } else {
+                let _ = textless.insert(move d.name)
+            }
+        } else if keep_path {
+            paths.insert(move d.name, move d.path)
+        }
+    }
+    LazySiteIndex { paths, textless }
+}
+
+priv fn qv2_lazy_sites_for(move dir: str, slot: CatalogSlot, policy: blood_core.ContentDigest, catalog: blood_core.ContentDigest, move changed: Set<str>, lib: QueryStd) -> Qv2LazySites {
+    let mounted = Set.with_capacity<str>(lib.packages.len())
+    for pkg in lib.packages { let _ = mounted.insert(pkg.root.clone()) }
+    Qv2LazySites { active: true, dir, slot, policy, catalog, changed, mounted }
+}
+
+/// Build an active `Qv2LazySites` pre-seeded from already-decoded `decls` and admitted `files`.
+priv fn qv2_lazy_sites_seeded(
+    move dir: str, slot: CatalogSlot, policy: blood_core.ContentDigest,
+    catalog: blood_core.ContentDigest, move changed: Set<str>, lib: QueryStd,
+    move decls: Vec<V2Decl>, move files: Map<str, blood_core.ContentDigest>,
+) -> Qv2LazySites {
+    let LazySiteIndex { paths, textless } = qv2_lazy_paths_from_decls(move decls, changed, lib)
+    let built = qv2_lazy_sites_for(move dir, slot, policy, catalog, move changed, lib)
+    built.paths = .Some(move paths)
+    built.textless = move textless
+    built.files = move files
+    built
+}
+
+priv fn qv2_lazy_has_source(lazy: Qv2LazySites, sites: ImportSites, name: blood_core.DefName) -> bool {
+    sites.names.contains(name) ||
+        sites.sources.contains(name) ||
+        lazy.textless.contains(name) ||
+        lazy.mounted.contains(name.pkg) ||
+        (sites.origin is .Mounted && sites.library.source(name, .Traps) is .Some(_))
+}
+
+priv fn qv2_lazy_collect_link(lazy: Qv2LazySites, link: blood.query.LinkInputs, sites: ImportSites, mut need: Set<blood_core.DefName>) {
+    for row in link.units {
+        if !qv2_lazy_has_source(lazy, sites, row.name) && !need.contains(row.name) {
+            let _ = need.insert(row.name.clone())
+        }
+    }
+}
+
+/// Populate `lazy.paths`, `lazy.textless`, and `lazy.files` when not already seeded by the caller.
+/// `lazy.paths` keeps only untouched, non-mounted entries from the authenticated `checkout.pack`
+/// directory; `lazy.textless` keeps every non-mounted `!has_text` entry (including changed paths);
+/// `lazy.files` keeps every admitted file digest, including changed paths.
+priv fn qv2_lazy_ensure_paths(mut lazy: Qv2LazySites, program: blood.drive_core.PkgProgram, digests: [blood_core.ContentDigest]) -> bool needs { std.sys.Fs } {
+    if lazy.paths is .Some(_) { return true }
+    if digests.len() != program.files.len() { return false }
+    let table = checkout_directory_or_accepted(lazy.dir, lazy.slot, lazy.catalog) ?? return false
+    let LazySiteIndex { paths, textless } = qv2_lazy_index_from_decls(move table.declarations, lazy.changed, lazy.mounted)
+    lazy.paths = .Some(move paths)
+    lazy.textless = move textless
+    let files = Map.with_capacity<str, blood_core.ContentDigest>(program.files.len())
+    for i in 0..digests.len() {
+        files.insert(program.files[i].path.clone(), digests[i])
+    }
+    lazy.files = move files
+    true
+}
+
+priv fn qv2_lazy_ensure_reason(mut lazy: Qv2LazySites, program: blood.drive_core.PkgProgram, digests: [blood_core.ContentDigest], need: Set<blood_core.DefName>, mut sites: ImportSites) -> Option<str> needs { std.sys.Fs } {
+    if !lazy.active || need.len() == 0 { return .None }
+    let missing: Vec<blood_core.DefName> = Vec.with_capacity(need.len())
+    for name in need.items_view() {
+        if !qv2_lazy_has_source(lazy, sites, name) {
+            missing.push(name.clone())
+        }
+    }
+    if missing.len() == 0 { return .None }
+    if !qv2_lazy_ensure_paths(mut lazy, program, digests) { return .Some("paths") }
+    let want = Set.new<str>()
+    let .Some(map) = lazy.paths else { return .Some("no_map") }
+    for name in missing {
+        if lazy.textless.contains(name) { continue }
+        let .Some(p) = map.get_view(name) else { return .Some("unlisted") }
+        if lazy.loaded.contains(p) { return .Some("already_loaded") }
+        if !lazy.files.contains(p) { return .Some("absent_file") }
+        let _ = want.insert_str_view(p)
+    }
+    if want.len() == 0 { return .None }
+    if !checkout_text_load_paths(lazy.dir, lazy.policy, lazy.catalog, lazy.files, want, mut sites) { return .Some("page_load") }
+    for p in want.items_view() { let _ = lazy.loaded.insert_str_view(p) }
+    for name in missing {
+        if !lazy.textless.contains(name) && !sites.names.contains(name) { return .Some("omitted_from_page") }
+    }
+    .None
+}
+
+priv fn qv2_lazy_ensure(mut lazy: Qv2LazySites, program: blood.drive_core.PkgProgram, digests: [blood_core.ContentDigest], need: Set<blood_core.DefName>, mut sites: ImportSites) -> bool needs { std.sys.Fs } {
+    qv2_lazy_ensure_reason(mut lazy, program, digests, need, mut sites) is .None
+}
+
+priv fn qv2_lazy_ensure_or_restore(
+    mut lazy: Qv2LazySites,
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    program: blood.drive_core.PkgProgram,
+    digests: Vec<blood_core.ContentDigest>,
+    mut prof: blood.drive_core.RunProfile,
+    mut lib: QueryStd,
+    std_cache: Option<str>,
+    workers: u64,
+    need: Set<blood_core.DefName>,
+    mut sites: ImportSites,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let .Some(reason) = qv2_lazy_ensure_reason(mut lazy, program, digests.view_of(), need, mut sites) else { return true }
+    if blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" {
+        provide { std.sys.SystemStdio } {
+            std.sys.Stdio.eprintln("lazy_sites fallback=$reason need=${need.len()}")
+        }
+    }
+    lazy.active = false
+    lazy.paths = .None
+    lazy.textless = Set.new()
+    lazy.files = Map.new()
+    let loaded: Option<()> = try lib.load(mut disk, std_cache)
+    if loaded is .None { return false }
+    let stats = StatCacheV3 {}
+    let fresh = query_v2_capture_profiled(mut disk, root, program, mut stats, false, mut prof)
+    if fresh.faults.len() != 0 || fresh.digests != digests { return false }
+    let rebuilt = ImportSites {}
+    restore_sites(mut rebuilt, lib, fresh.delta, .WhenClean, workers, program.names)
+    if rebuilt.names.len() == 0 { return false }
+    rebuilt.library = move sites.library
+    rebuilt.origin = sites.origin
+    rebuilt.sources = move sites.sources
+    rebuilt.reuse = move sites.reuse
+    rebuilt.reuse_slot = sites.reuse_slot
+    sites = move rebuilt
+    true
+}
+
+/// Read-only inputs of [[qv2_artifacts]]; mutable session, site, disk, profile and product cursors
+/// stay explicit parameters.
+priv struct Qv2ArtifactsEnv {
+    cmd: view Command
+    roots: view Vec<V2Root>
+    identity: view blood.emit.BinaryIdentity
+    db: view str
+    source_request: view blood.emit.SourceRequest
+    std_cache: view Option<str>
+    host_cache: view Option<str>
+    cache: ArtifactsCache
+    shape: view V2BuildShape
+    program: view blood.drive_core.PkgProgram
+    checkout: view str
+    inv: view CliInvocation
+    lib: view QueryStd
+    request: view blood.query.QueryRequest
+    digests: view Vec<blood_core.ContentDigest>
+    emit_retention: EmitSessionRetention = .Release
+    priv output_mode: blood.drive_core.LinkOutputMode = .Default
+}
+
+priv fn format_def_display(name: blood_core.DefName) -> str {
+    if name.ns == "" { name.label.clone() } else { "${name.ns}.${name.label}" }
+}
+
+/// PoolTasks also links the VM hooks, and serial helpers use Tasks.Deterministic
+/// just to poll cancellation. Check the actual clock layer or the provider wired
+/// into each reachable std.tasks.sleep specialization, even in mixed programs.
+priv fn native_simulation_warning(link: blood.query.LinkInputs, request: blood.query.QueryRequest) -> Option<str> {
+    // Specialized symbols use source hashes, so a row's memo cannot reconstruct its linked name.
+    // Check the same package trust that qualifies std names during linking.
+    if !k2_pkg_is_std_meta(request.parameters, "std") { return .None }
+    let deterministic: Option<blood.ingest.Lineage> = .None
+    let sleeps = Set.new<blood.link.UnitId>()
+    for row in link.units {
+        if row.name.pkg != "std" || !(row.name.ns == "std.tasks" || row.name.ns == "std.tasks.Tasks") { continue }
+        let name = format_def_display(row.name)
+        if name == "std.tasks.SimClock" {
+            return .Some("warning[native_simulation]: SimClock stays at zero and its sleep returns immediately in native builds. Tasks.Deterministic runs forks inline, so race winners can change. Use blood test --engine vm for virtual time.")
+        }
+        if name == "std.tasks.sleep" { let _ = sleeps.insert(row.id) }
+        else if name == "std.tasks.Tasks.Deterministic" { deterministic = .Some(blood.query.as_lineage(row.key.id)) }
+    }
+    let .Some(layer) = deterministic else { return .None }
+    if sleeps.len() == 0 { return .None }
+    for node in link.graph {
+        if !sleeps.contains(node.summary.id) { continue }
+        for edge in node.summary.callees {
+            if edge is .Inst { req } && req.template == layer {
+                return .Some("warning[native_simulation]: Tasks.Deterministic runs forks inline in native builds. std.tasks.sleep can block and race can pick a different winner. Use blood test --engine vm for simulation or PoolTasks for native concurrency.")
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum ReleaseDbgHint {
+    Build
+    EmitIr
+    Test
+}
+
+/// Deduplicated accumulator of trusted `std.dbg` callers reached during a release build or
+/// `blood test --release` run, formatted through [[release_dbg_finish]].
+priv struct ReleaseDbgCollector {
+    priv reached: bool = false
+    priv seen: Set<str> = Set.new()
+    priv callers: Vec<str> = []
+}
+
+priv fn release_dbg_collector() -> ReleaseDbgCollector { ReleaseDbgCollector {} }
+
+priv fn release_dbg_closed_has_unit(prog: blood.query.ClosedBundle) -> bool {
+    for fu in prog.units {
+        if blood.link.is_release_dbg_unit(fu.unit) { return true }
+    }
+    false
+}
+
+/// Records any trusted `std.dbg` units and their caller display names from `prog` / `link`.
+priv fn release_dbg_collect(mut c: ReleaseDbgCollector, link: blood.query.LinkInputs, prog: blood.query.ClosedBundle) {
+    let dbg_ids = Set.new<blood.link.UnitId>()
+    let dbg_hashes = Set.new<blood.Hash>()
+    for fu in prog.units {
+        if blood.link.is_release_dbg_unit(fu.unit) {
+            let _ = dbg_ids.insert(fu.id)
+            let _ = dbg_hashes.insert(fu.content)
+        }
+    }
+    if dbg_ids.len() == 0u64 { return }
+    c.reached = true
+    let id_to_name = Map.with_capacity<blood.link.UnitId, str>(link.units.len())
+    for row in link.units {
+        id_to_name.insert(row.id, format_def_display(row.name))
+    }
+    for fu in prog.units {
+        if dbg_ids.contains(fu.id) { continue }
+        let calls_dbg = for r in fu.unit.refs {
+            if r is .Some(h) && dbg_hashes.contains(h) { break true }
+        } else { false }
+        if !calls_dbg { continue }
+        let label: str = id_to_name.get_cloned(fu.id) ?? match fu.unit.symbol {
+            .Some(sym) => compiler.symbol_wire_name(sym),
+            .None => fu.content.hex(),
+        }
+        if !c.seen.contains(label) {
+            let _ = c.seen.insert(label.clone())
+            c.callers.push(label)
+        }
+    }
+}
+
+/// Formats one deterministic `warning[dbg_in_release]` line when `c` reached at least one
+/// trusted `std.dbg` unit, naming up to 8 sorted callers.
+priv fn release_dbg_finish(c: ReleaseDbgCollector, hint_kind: ReleaseDbgHint) -> Option<str> {
+    if !c.reached { return .None }
+    let sorted = compiler.sorted_text(c.callers.view_of())
+    let shown: u64 = if sorted.len() > 8u64 { 8u64 } else { sorted.len() }
+    let hint: str = match hint_kind {
+        .EmitIr => "`--emit-ir` always emits release IR"
+        .Build => "pass `--dev` or use `blood run` to print"
+        .Test => "omit `--release` or pass `--dev` to print"
+    }
+    let msg: str = if shown == 0u64 {
+        "warning[dbg_in_release]: `dbg` is stripped in release builds; $hint"
+    } else {
+        let listed: str = ""
+        for i in 0u64..shown {
+            if i > 0u64 { listed.push(", ") }
+            listed.push(sorted[i])
+        }
+        if sorted.len() > shown {
+            listed.push(" (+${sorted.len() - shown} more)")
+        }
+        "warning[dbg_in_release]: `dbg` is stripped in release builds (called from ${listed}); $hint"
+    }
+    .Some(msg)
+}
+
+/// Collects a deterministic `warning[dbg_in_release]` line when a Release build reaches any
+/// trusted `std.dbg` unit, naming up to 8 sorted callers from `prog` / `link`.
+priv fn release_dbg_warning(link: blood.query.LinkInputs, prog: blood.query.ClosedBundle, hint: ReleaseDbgHint) -> Option<str> {
+    let c = release_dbg_collector()
+    release_dbg_collect(mut c, link, prog)
+    release_dbg_finish(c, hint)
+}
+
+priv fn emit_should_release_session(retention: EmitSessionRetention, rss: Option<u64>) -> bool {
+    match retention {
+        .Release => true
+        .KeepUnderRss(limit) => match rss {
+            .Some(bytes) => bytes > limit
+            .None => true
+        }
+        .Keep => false
+    }
+}
+
+/// Clears `link`'s per-unit buffers and, when `retention` allows, releases `cs`'s query heap
+/// before backend emission.
+priv fn release_session_for_emit(
+    mut cs: blood.query.QuerySession,
+    mut link: blood.query.LinkInputs,
+    retention: EmitSessionRetention,
+) needs { std.os.Libc, std.sys.Fs } {
+    k2_clear_link_inputs(mut link)
+    let sampled_rss: Option<u64> = if retention is .KeepUnderRss { std.perf.rss_bytes() } else { .None }
+    if emit_should_release_session(retention, sampled_rss) {
+        k2_release_session_for_emit(mut cs)
+    }
+}
+
+priv fn apply_located_method(mut src: compiler.UnitSource, index: u64) {
+    if index >= src.layer_methods.len() { return }
+    let (name, line, count) = src.layer_methods[index].clone()
+    src.name.push(".$name")
+    src.line = line
+    src.explicit_params = count
+}
+
+/// Specializations of one layer or trait impl share an item source and expression
+/// IDs. A layer's dense body number follows service order; an impl's follows
+/// ascending written trait-op ordinal (`blood.impl_dense_op`). Because written
+/// impl members and `SigNode.Impl.ops` are both sorted by name, `blood.sort_order`
+/// maps each dense body index straight to its `layer_methods` entry (cached once
+/// per impl row). Resolve only after hashing the shared source for the
+/// build-product cache.
+priv fn locate_layer_methods(prog: blood.query.ClosedBundle, mut sources: Map<blood.link.UnitId, compiler.UnitSource>) {
+    let impl_orders: Map<u32, Vec<u64>> = Map.new()
+    for unit in prog.units {
+        let .Instance { key } = unit.unit.origin else { continue }
+        let .Some(op) = key.op else { continue }
+        let .Some(at) = sources.index_of_opt(unit.id) else { continue }
+        let rows = sources.values_view_mut()
+        if rows[at].layer_methods.is_empty() { continue }
+        let .Some(row) = prog.def_rows.get_cloned(blood.DefSubject.id(key.def)) else { continue }
+        if row.to_u64() >= prog.sigs.sig_count() { continue }
+        let sig = prog.sigs.sig_view(row.to_u64())
+        match sig.node {
+            .Layer { routes, .. } => {
+                for route in routes {
+                    if route is .Written { body, member, .. } && blood.Ordinal.index(body) == op.to_u64() {
+                        apply_located_method(mut rows[at], member.to_u64())
+                        break
+                    }
+                }
+            }
+            .Impl { ops, .. } => {
+                let dense = op.to_u64()
+                if rows[at].layer_methods.len() != ops.len() || dense >= ops.len() { continue }
+                if !impl_orders.contains(row) {
+                    impl_orders.insert(row, blood.sort_order<u32>(ops))
+                }
+                if impl_orders.get_view(row) is .Some(order) && dense < order.len() {
+                    apply_located_method(mut rows[at], order[dense])
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv enum UnitSourceFilter {
+    All
+    SkipStd
+    OnlyStd
+}
+
+priv fn qv2_collect_unit_sources_with(
+    units: [blood.query.DevRow],
+    sites: ImportSites,
+    request: blood.emit.SourceRequest,
+    std_request: blood.emit.SourceRequest,
+    filter: UnitSourceFilter,
+    mut spec_memo: Map<blood_core.DefName, Option<compiler.UnitSource>>,
+    mut sources: Map<blood.link.UnitId, compiler.UnitSource>,
+) {
+    for row in units {
+        match filter {
+            .All => ()
+            .SkipStd => if row.name.pkg == "std" { continue }
+            .OnlyStd => if row.name.pkg != "std" { continue }
+        }
+        let found = if row.key.specialization is .Some {
+            unit_source_memo_with_std(mut spec_memo, sites, row.name, request, std_request)
+        } else {
+            query_unit_source_with_std(sites, row.name, request, std_request)
+        }
+        match move found {
+            Option.Some(src) => sources.insert(row.id, move src)
+            Option.None => ()
+        }
+    }
+}
+
+priv fn qv2_collect_unit_sources(
+    units: [blood.query.DevRow],
+    sites: ImportSites,
+    request: blood.emit.SourceRequest,
+    std_request: blood.emit.SourceRequest,
+    filter: UnitSourceFilter,
+    mut sources: Map<blood.link.UnitId, compiler.UnitSource>,
+) {
+    // Only monomorphized rows share a generic `DefName` across instances; keep `spec_memo`
+    // local to this pass so it drops before `qv2_image_with_pre_proof` and `cs.closed`.
+    let spec_memo = Map.new<blood_core.DefName, Option<compiler.UnitSource>>()
+    qv2_collect_unit_sources_with(units, sites, request, std_request, filter, mut spec_memo, mut sources)
+}
+
+/// Build-only. A selected test never reaches this driver: `dispatch_test_plan_k2` owns every
+/// Test invocation, its selection, its receipt and its native child.
+/// `prefetched` holds `.Link` `LinkInputs` already returned by `cs.selected_link` on this same
+/// unreleased `cs` (sole caller: `qv2_run` in `session/execute.blood`), so `cs.reader.members` is
+/// already populated; each hit still verifies `cs.complete_selection()` (checking `live_fence`)
+/// and falls back to `cs.selected_link` on miss, duplicate, or fence drift.
+fn qv2_artifacts(
+    mut cs: blood.query.QuerySession,
+    env: Qv2ArtifactsEnv,
+    mut sites: ImportSites,
+    mut lazy: Qv2LazySites,
+    mut disk: blood.drive_core.Disk,
+    mut prof: blood.drive_core.RunProfile,
+    mut phase: blood.drive_core.ProfileSpan,
+    mut product: BuildProduct,
+    move prefetched: Map<blood_core.Product, blood.query.LinkInputs>,
+) -> Artifacts needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
+    blood.drive_core.advance_span(mut prof, mut phase, .ArtifactPrep)
+    let triple = qv2_target_triple(env.cmd)
+    let cold_oracle = env.cache is ArtifactsCache.Scratch
+    // Skip direct dev-image assembly under scratch isolation: its emitted executable embeds paths
+    // into the provider directory, which cannot outlive the disposable scratch dir.
+    let native = !cold_oracle && !(env.cmd is .Build { strip_blame: true, .. }) && qv2_native(env.cmd, triple)
+    let no_fallback = env.cmd is .Build { no_fallback: true, .. }
+    if no_fallback && !native {
+        fail HostRefusal { text: "native dev backend refused for this build (--no-fallback): target $triple, selected build flags, cold-oracle mode, or BLOOD_DEV_BACKEND require the LLVM backend" }
+    }
+    for ri in 0..env.roots.len() {
+        let root = env.roots[ri]
+        let prefetched_hit: Option<blood.query.LinkInputs> = if prefetched.len() != 0 && root.product.phase is .Link && cs.complete_selection() {
+            prefetched.remove(root.product)
+        } else {
+            Option<blood.query.LinkInputs>.None
+        }
+        let link = match move prefetched_hit {
+            Option.Some(held) => move held
+            Option.None => try { cs.selected_link(root.product)? } catch {
+                why => fail HostRefusal { text: "cannot read selected link: ${qv2_query_fault_text(why)}" }
+            }
+        }
+        if prefetched.len() == 0 { prefetched = Map.new() }
+        let .Build { out, dev, emit_ir, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
+        product.warnings = []
+        if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
+        // Bankless IR export writes every shard and its bootstrap files without compiling objects.
+        if emit_ir {
+            prefetched = Map.new()
+            blood.drive_core.advance_span(mut prof, mut phase, .Close)
+            let prog = try { cs.closed_with_link(root.product, link)? } catch {
+                why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
+            }
+            let library_prog = qv2_target_program(prog, env.shape.kind)
+            if release_dbg_warning(link, library_prog, .EmitIr) is .Some(warning) { product.warnings.push(warning) }
+            blood.drive_core.advance_span(mut prof, mut phase, .ReleaseForEmit)
+            release_session_for_emit(mut cs, mut link, env.emit_retention)
+            blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+            let report = try {
+                blood.emit.emit_ir_export(mut disk, library_prog, env.identity.emitter, root.name, triple, out, root.native)?
+            } catch {
+                ef => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(ef, root.name), .Compact) }
+            }
+            return .Ir(report)
+        }
+        // Populate `sources` directly for unspecialized rows (memoizing only specialized rows
+        // inside `qv2_collect_unit_sources` so the temporary memo drops before emit/close). The
+        // build receipt's effective digest reads `sources` directly when `sources_complete` holds.
+        let src_cap = if native {
+            let n: u64 = 0u64
+            for row in link.units {
+                if row.name.pkg != "std" { n += 1u64 }
+            }
+            n
+        } else {
+            link.units.len()
+        }
+        let std_source_request = blood.emit.sealed_std_source_request(env.source_request, triple)
+        let sources = Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(src_cap)
+        qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, std_source_request, if native { .SkipStd } else { .All }, mut sources)
+        let sources_complete = !native
+        if native {
+            prefetched = Map.new()
+            blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+            let img_access: blood.emit.HostCacheAccess = if env.inv.read_only_store || cold_oracle || env.request.mode is .Cold || blood.drive_core.env_is_one("BLOOD_QUERY_V2_COLD") {
+                .ReadOnly
+            } else {
+                qv2_host_cache_access(env.inv.read_only_store)
+            }
+            let want_receipt = env.cache is ArtifactsCache.Shared && env.roots.len() == 1 && product.slot is .Some(_) && product.key is .Some(_) && root.path != ""
+            let is_x64 = compiler.target_from_triple(triple) is .Some(.X86_64Linux)
+            let img_objs_lease = acquire_objs_read_lease(env.host_cache.to_owned(), img_access)
+            defer release_objs_read_lease(move img_objs_lease)
+            let std_dev_runtime: Option<blood.dev.Layer1Ref> = if is_x64 {
+                k2_std_resolve_layer1_ref(env.lib.to_owned(), env.std_cache.to_owned(), env.identity.to_owned(), env.request.to_owned(), "${env.db}/k2-objects", env.host_cache.to_owned(), img_access, triple)
+            } else {
+                Option<blood.dev.Layer1Ref>.None
+            }
+            let (published_opt, pre_dev_proof) = qv2_image_with_pre_proof(mut cs, mut disk, root, env.identity, link, "${env.db}/k2-objects", env.host_cache.clone(), img_access, std_dev_runtime, out, triple, env.inv.read_only_store, want_receipt, sources, no_fallback)?
+            if published_opt is .Some(published) {
+                try { blood.emit.retire_output_state_abi(out, mut disk)? } catch {
+                    blood.drive_core.IoFailed { path, code } => fail HostRefusal { text: "cannot retire stale state ABI sidecar: ${blood.drive_core.io_code_text(path, code)}" }
+                }
+                if want_receipt {
+                    build_product_install_dev_image(mut product, root, published, pre_dev_proof, "${env.db}/k2-objects", out, triple, mut disk, .Some(env.checkout.to_owned()))
+                    if !published.dynamic_layer1 {
+                        qv2_install_dev_x64_companions(mut product, published, out, mut disk)
+                    }
+                }
+                return .Built { text: "ok: built ${root.name} -> $out\n" }
+            }
+            release_objs_read_lease_early(mut img_objs_lease)
+            if no_fallback {
+                fail HostRefusal { text: "native dev backend fell back to LLVM (--no-fallback)" }
+            }
+            blood.drive_core.advance_span(mut prof, mut phase, .ArtifactPrep)
+            qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, std_source_request, .OnlyStd, mut sources)
+            sources_complete = true
+        }
+        blood.drive_core.advance_span(mut prof, mut phase, .Close)
+        let prog = try { cs.closed_with_link(root.product, link)? } catch {
+            why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
+        }
+        if !dev && release_dbg_warning(link, prog, .Build) is .Some(warning) { product.warnings.push(warning) }
+        blood.drive_core.advance_span(mut prof, mut phase, .ProductPrep)
+        let state = try { qv2_state_abi(prog, env.shape.state)? } catch {
+            ef => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(ef, root.name), .Compact) }
+        }
+        if env.cache is ArtifactsCache.Shared && env.roots.len() == 1 && product.slot is .Some(_) && product.key is .Some(_) {
+            let closure_ok = true
+            let pre_closure: Option<BuildClosurePre> = .None
+            let need_closure = !env.inv.read_only_store && product.closure is .None &&
+                !(link.request.roots is .Tests) && cs.complete_selection() &&
+                root.path != "" && root.product.phase is .Link &&
+                (product.effective is .Some(_) || env.request.parameters.contains(blood.query.close_target_key()))
+            if need_closure && (env.program.files.len() == env.digests.len() || lazy.active) {
+                let ids = build_product_closure_ids(link, prog, env.shape)
+                let bindings = build_product_resolve_bindings(mut cs, ids.defs.view_of(), link)
+                if lazy.active && bindings is .Some(names) {
+                    // `qv2_lazy_collect_link` already loaded `presentations-v2` pages for every
+                    // `link.units` entry before `qv2_artifacts`. `build_product_closure` only
+                    // needs `site.path` for the remaining closure members, so reuse authenticated
+                    // `lazy.paths` entries instead of unpacking presentation pages for them.
+                    let need = Set.new<blood_core.DefName>()
+                    let checked_paths = false
+                    for name in names.view_of() {
+                        if qv2_lazy_has_source(lazy, sites, name) { continue }
+                        if !checked_paths {
+                            checked_paths = true
+                            let _ = qv2_lazy_ensure_paths(mut lazy, env.program, env.digests.view_of())
+                        }
+                        let covered = match lazy.paths {
+                            .Some(map) => match map.get_view(name) {
+                                .Some(p) => !lazy.changed.contains(p) && lazy.files.contains(p)
+                                .None => false
+                            }
+                            .None => false
+                        }
+                        if !covered && !need.contains(name) { let _ = need.insert(name.clone()) }
+                    }
+                    if need.len() != 0 {
+                        let fb_lib = env.lib.to_owned()
+                        closure_ok = qv2_lazy_ensure_or_restore(mut lazy, mut disk, env.checkout, env.program, env.digests, mut prof, mut fb_lib, env.std_cache.to_owned(), env.request.workers, need, mut sites)
+                        sources_complete = false
+                    }
+                }
+                pre_closure = .Some(BuildClosurePre { ids: move ids, bindings: move bindings })
+            }
+            if closure_ok {
+                let empty_paths = Map.new<blood_core.DefName, str>()
+                if lazy.active && lazy.paths is .Some(map) {
+                    build_product_prepare_save(mut product, mut cs, disk, env.inv, env.checkout, env.lib, env.identity, env.request, root, env.shape, env.source_request, sites, sources, sources_complete, env.program, link, prog, env.digests, map, move pre_closure)
+                } else {
+                    build_product_prepare_save(mut product, mut cs, disk, env.inv, env.checkout, env.lib, env.identity, env.request, root, env.shape, env.source_request, sites, sources, sources_complete, env.program, link, prog, env.digests, empty_paths, move pre_closure)
+                }
+            } else {
+                product.slot = .None
+                product.key = .None
+            }
+        }
+        // Drop build-only state before release so `trim_heap` reclaims its pages; the caller
+        // returns on every arm without reading `sites` again.
+        prefetched = Map.new()
+        lazy = Qv2LazySites {}
+        sites = ImportSites {}
+        let library = qv2_target_program(prog, env.shape.kind)
+        let is_wasm = (try blood.drive_core.Target.parse_or_host(triple)).ok() is Option.Some(pt) && pt.is_wasm()
+        let native_spec: blood.emit.NativeLinkSpec = if is_wasm {
+            let reached = qv2_reached_packages(link, env.program.pkgs, env.program.names)
+            build_product_reach(mut product, reached)
+            let root_key = checkout_dir_key(disk, env.checkout.to_owned()) ?? env.checkout.to_owned()
+            qv2_wasm_filter_native(mut disk, root_key, reached, root.native, triple)
+        } else { root.native.clone() }
+        let header: Option<(str, str)> = match emit_header {
+            Option.Some(hp) => {
+                let text = try { qv2_header_text(mut cs, library, env.shape.exports, env.shape.consts, hp, rt_prefix)? } catch {
+                    ef => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(ef, root.name), .Compact) }
+                }
+                Option.Some { value: (hp.clone(), text) }
+            }
+            Option.None => Option.None
+        }
+        let built = V2Root { product: root.product, name: root.name.clone(), native: native_spec, path: root.path.clone() }
+        let export_symbols: Option<Vec<str>> = if blood.drive_core.link_is_library(env.shape.kind) {
+            Option.Some { value: qv2_export_symbols(mut cs, env.shape.exports)? }
+        } else { Option.None }
+        blood.drive_core.advance_span(mut prof, mut phase, .NominalLabels)
+        let raw_labels = prof_nominal_raw(prof_nominal_defs_from_session(mut cs, library), library)
+        let nominal_labels = try { prof_nominal_canonical(library, raw_labels)? } catch {
+            gap => fail HostRefusal { text: "${root.name}: ${blood.drive_core.render_why_human(blood.drive.Why.Unsupported { gap })}" }
+        }
+        blood.drive_core.advance_span(mut prof, mut phase, .ReleaseForEmit)
+        let tmp_objs: Option<str> = if cold_oracle {
+            let created = try { blood.drive_core.scratch_work_dir("blood-k2-objects")? } catch {
+                blood.drive_core.IoFailed { path, code } => fail HostRefusal { text: "cannot create object scratch directory: ${blood.drive_core.io_code_text(path, code)}" }
+            }
+            Option<str>.Some { value: created }
+        } else { Option<str>.None }
+        defer {
+            if tmp_objs is Option.Some { value } { let _ = try std.os.remove_all(value) }
+        }
+        let dir: str = match tmp_objs {
+            Option.Some { value } => "$value/k2-objects"
+            Option.None => "${env.db}/k2-objects"
+        }
+        let debug_labels: Vec<(blood.link.LayoutId, str)> = []
+        if env.source_request is .Lines {
+            locate_layer_methods(library, mut sources)
+            for id in library.nominal_order {
+                if raw_labels.get_cloned(id) is .Some(name) && nominal_labels.get_cloned(id) != .Some(name.clone()) {
+                    debug_labels.push((id, name))
+                }
+            }
+        }
+        release_session_for_emit(mut cs, mut link, env.emit_retention)
+        let backing_objs: Option<str> = if cold_oracle { .None } else { qv2_std_backing_objs_dir(env.lib.dir) }
+        let std_archive: Option<blood.emit.StdArchiveRef> = if !blood.emit.emit_receipt_oracle(cold_oracle)
+            && env.lib.k2
+            && env.cmd is .Build { kind: .Executable, symbols: false, strip_blame: false, sanitizer, rt_prefix, .. }
+            && env.source_request is .Traps
+            && !sanitizer.is_enabled()
+            && rt_prefix == ""
+        {
+            k2_std_archive_root(env.lib)
+        } else {
+            .None
+        }
+        qv2_binary_archived(mut disk, library, built, env.identity.emitter, dir, out, env.cmd, sources, nominal_labels, move debug_labels, env.host_cache.clone(), qv2_host_cache_access(env.inv.read_only_store), cold_oracle, state, export_symbols, header, mut prof, mut phase, mut product, move backing_objs, move std_archive, env.output_mode)?
+        return .Built { text: "ok: built ${root.name} -> $out\n" }
+    }
+    fail HostRefusal { text: "expected exactly one build entry" }
+}

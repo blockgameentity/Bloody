@@ -1,0 +1,232 @@
+/// Pure byte lexer for Git configuration files (sections, bare keys, and assigned values).
+/// Operates on raw bytes so a leading UTF-8 BOM is stripped before any UTF-8 decoding and
+/// non-UTF-8 bytes in comments, quoted subsections, and values pass through untouched.
+namespace git.config
+
+/// One parsed `[section]`, `[section.sub]`, or `[section "sub"]` header.
+@derive(Copy, Eq, Show)
+pub struct Section {
+    /// Half-open byte span `data[from..to]` of the base section name (before `.` or `"..."`).
+    pub from: u64,
+    pub to: u64,
+    pub has_subsection: bool,
+}
+
+/// One top-level token returned by [[next_item]].
+@derive(Copy, Eq, Show)
+pub enum Item {
+    Section(Section)
+    /// Bare key with no `=` (implicit boolean `true`); `data[from..to]`.
+    BareKey { from: u64, to: u64 }
+    /// Key followed by `=`; `at` stops right after `=` for `scan_value_into` or `skip_value`.
+    Key { from: u64, to: u64 }
+}
+
+@derive(Copy)
+priv enum ValueMode { Skip, Collect }
+
+priv fn is_key_char(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '-'
+}
+
+priv fn is_section_char(c: u8) -> bool {
+    is_key_char(c) || c == '.'
+}
+
+priv fn is_hws(c: u8) -> bool {
+    c == ' ' || c == '\t'
+}
+
+priv fn skip_comment(data: [u8], mut at: u64) fails { std.Malformed } {
+    let n = data.len()
+    at += 1
+    while at < n && data[at] != '\n' {
+        if data[at] == 0 { fail std.Malformed { at } }
+        at += 1
+    }
+    if at < n { at += 1 }
+}
+
+/// Parses a `[section]` header at `at` (pointing at `[`), advancing `at` past the closing `]`.
+/// Space, tab, or bare CR may separate the section name from a quoted subsection. Subsection
+/// quotes accept `\"` and `\\` and pass through other escaped non-newline, non-NUL bytes,
+/// rejecting newlines, NUL, and empty headers such as `[]` or `[ "x"]`.
+priv fn scan_section(data: [u8], mut at: u64) -> Section fails { std.Malformed } {
+    let n = data.len()
+    if at >= n || data[at] != '[' { fail std.Malformed { at } }
+    at += 1
+    let name_start = at
+    while at < n && is_section_char(data[at]) { at += 1 }
+    if at == name_start || at >= n { fail std.Malformed { at } }
+    let dot = std.bytes.find_byte(data, name_start, at, '.')
+    let has_subsection = dot < at
+    if data[at] == ']' {
+        at += 1
+    } else if is_hws(data[at]) || data[at] == '\r' {
+        while at < n && (is_hws(data[at]) || data[at] == '\r') { at += 1 }
+        if at >= n || data[at] != '"' { fail std.Malformed { at } }
+        has_subsection = true
+        at += 1
+        while at < n {
+            let c = data[at]
+            if c == '\n' || c == 0 { fail std.Malformed { at } }
+            if c == '\\' {
+                at += 1
+                if at >= n || data[at] == '\n' || data[at] == 0 {
+                    fail std.Malformed { at }
+                }
+                at += 1
+            } else if c == '"' {
+                at += 1
+                break
+            } else {
+                at += 1
+            }
+        }
+        if at >= n || data[at] != ']' { fail std.Malformed { at } }
+        at += 1
+    } else {
+        fail std.Malformed { at }
+    }
+    Section { from: name_start, to: dot, has_subsection }
+}
+
+/// Scans the next section header, bare key, or assigned key starting at `at`, returning `.None`
+/// at EOF. Skips a single leading UTF-8 BOM only when `at == 0`, plus spaces, tabs, CR, LF, and
+/// standalone `#`/`;` comments. Inline headers and assignments after `]` are yielded on
+/// subsequent calls. Bare keys reject trailing inline comments; `[include]` and `[includeIf]` are
+/// not followed. Fails with `std.Malformed` at the first invalid byte (or `data.len()` on
+/// truncated input), including any NUL byte or empty section header.
+pub fn next_item(data: [u8], mut at: u64) -> Option<Item> fails { std.Malformed } {
+    let n = data.len()
+    if at == 0 && n >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+        at = 3
+    }
+    while at < n {
+        let b = data[at]
+        if is_hws(b) || b == '\r' || b == '\n' {
+            at += 1
+            continue
+        }
+        if b == '#' || b == ';' {
+            skip_comment(data, mut at)?
+            continue
+        }
+        if b == '[' {
+            return .Some(.Section(scan_section(data, mut at)?))
+        }
+        if !std.text.is_ascii_alpha(b) { fail std.Malformed { at } }
+        let from = at
+        at += 1
+        while at < n && is_key_char(data[at]) { at += 1 }
+        let to = at
+        while at < n && is_hws(data[at]) { at += 1 }
+        let is_bare = at >= n || data[at] == '\n'
+            || (data[at] == '\r' && at + 1 < n && data[at + 1] == '\n')
+        if is_bare {
+            if at < n && data[at] == '\r' { at += 1 }
+            if at < n && data[at] == '\n' { at += 1 }
+            return .Some(.BareKey { from, to })
+        }
+        if data[at] != '=' { fail std.Malformed { at } }
+        at += 1
+        return .Some(.Key { from, to })
+    }
+    .None
+}
+
+priv fn scan_value(
+    data: [u8],
+    mut at: u64,
+    mode: ValueMode,
+    mut out: Vec<u8>,
+) fails { std.Malformed } {
+    let collect = mode is .Collect
+    if collect { out.clear() }
+    let n = data.len()
+    let in_quote = false
+    let trim_len: u64 = 0
+    while at < n {
+        let c = data[at]
+        if c == 0 { fail std.Malformed { at } }
+        if c == '\n' {
+            if in_quote { fail std.Malformed { at } }
+            at += 1
+            break
+        }
+        if c == '\r' && at + 1 < n && data[at + 1] == '\n' {
+            if in_quote { fail std.Malformed { at } }
+            at += 2
+            break
+        }
+        if !in_quote && (c == '#' || c == ';') {
+            skip_comment(data, mut at)?
+            break
+        }
+        if c == '"' {
+            at += 1
+            in_quote = !in_quote
+            if collect { trim_len = out.len() }
+            continue
+        }
+        if c == '\\' {
+            if collect { trim_len = out.len() }
+            at += 1
+            if at >= n { break }
+            let esc_at = at
+            let e = data[at]
+            at += 1
+            if e == '\n' { continue }
+            if e == '\r' {
+                if at < n && data[at] == '\n' {
+                    at += 1
+                    continue
+                }
+                fail std.Malformed { at: esc_at }
+            }
+            let decoded: u8 = match e {
+                '\\' => '\\',
+                '"' => '"',
+                'n' => '\n',
+                't' => '\t',
+                'b' => 0x08,
+                _ => fail std.Malformed { at: esc_at },
+            }
+            if collect {
+                out.push(decoded)
+                trim_len = out.len()
+            }
+            continue
+        }
+        at += 1
+        if in_quote || (!is_hws(c) && c != '\r') {
+            if collect {
+                out.push(c)
+                trim_len = out.len()
+            }
+        } else if collect && out.len() > 0 {
+            out.push(c)
+        }
+    }
+    if in_quote { fail std.Malformed { at: n } }
+    if collect { out.truncate(trim_len) }
+}
+
+/// Decodes one Git config value starting at `at` (right after `=`), clearing and replacing `out`
+/// and advancing `at` past the terminating line break or to `data.len()`. Handles quoted
+/// segments, `\\`, `\"`, `\n`, `\t`, and `\b` escapes, `\\\n` and `\\\r\n` continuations, bare
+/// CR, inline `#`/`;` comments, and outer unquoted whitespace trimming. Fails with
+/// `std.Malformed` at the offending byte (or `data.len()` at EOF) on NUL bytes, unterminated
+/// quotes, or invalid escapes; `out` is cleared before scanning and may hold a partial prefix on
+/// failure.
+pub fn scan_value_into(data: [u8], mut at: u64, mut out: Vec<u8>) fails { std.Malformed } {
+    scan_value(data, mut at, .Collect, mut out)?
+}
+
+/// Validates and skips one Git config value starting at `at` (right after `=`) without
+/// allocating, advancing `at` past the terminating line break or to `data.len()`. Applies the
+/// same syntax and `std.Malformed` rules as [[scan_value_into]].
+pub fn skip_value(data: [u8], mut at: u64) fails { std.Malformed } {
+    let sink: Vec<u8> = []
+    scan_value(data, mut at, .Skip, mut sink)?
+}

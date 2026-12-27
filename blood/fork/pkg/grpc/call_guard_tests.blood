@@ -1,0 +1,1226 @@
+/// Call-handle guards, deadline cleanup, HTTP fallback and early-response reuse regressions.
+namespace grpc;
+
+fn cg_channel(port: u16) -> Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { Status } {
+    let cfg = ChannelConfig.cleartext("127.0.0.1", port)?
+        .with_private_ips()
+        .with_connect_timeout_ms(2_000)
+        .with_default_timeout_ms(5_000)
+    Channel.open(move cfg)?
+}
+
+fn cg_tls_config(host: str) -> ChannelConfig fails { Status } {
+    let roots = tls.TrustStore.new()
+    ChannelConfig.tls(host, 8443, move roots)?
+}
+
+fn cg_send_error(mut ch: Channel, tx: CallSender, payload: [u8]) -> Option<Status>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        Channel.send(mut ch, tx, payload)?
+        .None
+    } catch { err => .Some(err) }
+}
+
+fn cg_send_last_error(mut ch: Channel, tx: CallSender, payload: [u8]) -> Option<Status>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        Channel.send_last(mut ch, tx, payload)?
+        .None
+    } catch { err => .Some(err) }
+}
+
+fn cg_half_close_error(mut ch: Channel, tx: CallSender) -> Option<Status>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        Channel.half_close(mut ch, tx)?
+        .None
+    } catch { err => .Some(err) }
+}
+
+fn cg_recv_error(mut ch: Channel, rx: CallReceiver) -> Option<Status>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let _ = Channel.recv(mut ch, rx)?
+        .None
+    } catch { err => .Some(err) }
+}
+
+fn cg_check_failed_precondition(err: Option<Status>, what: str) -> () fails { Status } {
+    match err {
+        .Some(st) => if !(st.code is .FailedPrecondition) {
+            fail Status.internal("${what}: expected FailedPrecondition")
+        },
+        .None => fail Status.internal("${what}: expected rejection"),
+    }
+}
+
+struct CgService {}
+
+impl ServerHandler for CgService {
+    fn start(mut h: Self, mut call: ServerCall) fails { Status } {
+        let p: str = call.path()
+        if p == "/cg/never" || p == "/cg/full" || p == "/cg/echo" { return }
+        fail Status.unimplemented("unknown method: ${p}")
+    }
+
+    fn message(mut h: Self, mut call: ServerCall, payload: Vec<u8>) fails { Status } {
+        let p: str = call.path()
+        if p == "/cg/echo" {
+            call.send_message(payload.clone())?
+            return
+        }
+    }
+
+    fn half_close(mut h: Self, mut call: ServerCall) fails { Status } {
+        let p: str = call.path()
+        if p == "/cg/full" {
+            let headers = Metadata.new()
+            headers.append("x-owner", "full")?
+            call.send_initial_metadata(move headers)?
+            let reply: Vec<u8> = []
+            reply.push_bytes(b"full-reply")
+            call.send_message(move reply)?
+            let trailers = Metadata.new()
+            trailers.append("x-tail", "done")?
+            call.set_trailing_metadata(move trailers)
+            call.finish(Status.ok())
+            return
+        }
+        if p == "/cg/echo" { call.finish(Status.ok()) }
+    }
+
+    fn cancel(mut h: Self, mut call: ServerCall, cause: CancelCause) {
+        let _ = call.id()
+        let _ = cause
+    }
+}
+
+fn cg_serve_connection(listener: std.os.Fd, timeout_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+    match accepted {
+        .None => false,
+        .Some { value: peer } => {
+            let socket: http.H2Socket = try {
+                http.H2Socket.accept(move peer, http.H2Config.streaming())?
+            } catch { _ => return false }
+            let conn = ServerConnection.new(move socket, CgService {})
+            let started: u64 = std.sys.Clock.now()
+            while !conn.is_closed() && std.sys.Clock.now() - started < timeout_ns {
+                let until: u64 = std.sys.Clock.now() + 2_000_000
+                conn.poll(until)
+            }
+            let clean: bool = conn.is_closed()
+            conn.close()
+            clean
+        },
+    }
+}
+
+fn cg_cross_body(mut b: Channel, mut a: Channel) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let b1 = Channel.open_call(mut b, "/cg/full", CallOptions.default().with_timeout_ms(5_000), .Open)?
+    let b1_tx: CallSender = b1.0
+    let b1_rx: CallReceiver = b1.1
+    Channel.send_last(mut b, b1_tx, b"req")?
+    let first: Option<Vec<u8>> = Channel.recv(mut b, b1_rx)?
+    let .Some(msg) = first else { fail Status.internal("expected full reply") }
+    if !std.bytes.eq(msg.view_of(), b"full-reply") { fail Status.internal("wrong full reply") }
+    if Channel.recv(mut b, b1_rx)? is .Some(_) { fail Status.internal("unexpected extra reply") }
+    let b_headers = Channel.headers(b, b1_rx) ?? Metadata.new()
+    if (b_headers.get("x-owner") ?? "") != "full" { fail Status.internal("missing initial metadata") }
+    let b_trailers = Channel.trailers(b, b1_rx)
+    if (b_trailers.get("x-tail") ?? "") != "done" { fail Status.internal("missing trailers") }
+
+    let a1 = Channel.bidi_stream(mut a, "/cg/never", CallOptions.default().with_timeout_ms(5_000))?
+    let a1_tx: CallSender = a1.0
+    let a1_rx: CallReceiver = a1.1
+    let _ = a1_tx
+    if Channel.headers(b, a1_rx) is .Some(_) {
+        fail Status.internal("cross-channel headers reached another channel")
+    }
+    if Channel.trailers(b, a1_rx).len() != 0 {
+        fail Status.internal("cross-channel trailers reached another channel")
+    }
+    cg_check_failed_precondition(cg_recv_error(mut b, a1_rx), "cross-channel recv")?
+    if (Channel.headers(b, b1_rx) ?? Metadata.new()).get("x-owner") != .Some("full") {
+        fail Status.internal("cross-channel guard mutated owner metadata")
+    }
+
+    let b2 = Channel.bidi_stream(mut b, "/cg/echo", CallOptions.default().with_timeout_ms(5_000))?
+    let b2_tx: CallSender = b2.0
+    let b2_rx: CallReceiver = b2.1
+    let a2 = Channel.bidi_stream(mut a, "/cg/never", CallOptions.default().with_timeout_ms(5_000))?
+    let a2_tx: CallSender = a2.0
+    let a2_rx: CallReceiver = a2.1
+    cg_check_failed_precondition(cg_send_error(mut b, a2_tx, b"secret"), "cross-channel send")?
+    cg_check_failed_precondition(cg_send_last_error(mut b, a2_tx, b"secret2"), "cross-channel send_last")?
+    cg_check_failed_precondition(cg_half_close_error(mut b, a2_tx), "cross-channel half_close")?
+    Channel.send(mut b, b2_tx, b"ok")?
+    cg_check_failed_precondition(cg_recv_error(mut b, a2_rx), "cross-channel recv after send")?
+    let echoed: Option<Vec<u8>> = Channel.recv(mut b, b2_rx)?
+    let .Some(echo) = echoed else { fail Status.internal("expected echo reply") }
+    if !std.bytes.eq(echo.view_of(), b"ok") { fail Status.internal("cross-channel send mutated owner call") }
+    Channel.cancel(mut b, b2_rx)
+    Channel.release(mut b, b2_rx)
+    Channel.cancel(mut a, a2_rx)
+    Channel.release(mut a, a2_rx)
+
+    let b3 = Channel.bidi_stream(mut b, "/cg/never", CallOptions.default().with_timeout_ms(5_000))?
+    let b3_tx: CallSender = b3.0
+    let b3_rx: CallReceiver = b3.1
+    let a3 = Channel.bidi_stream(mut a, "/cg/never", CallOptions.default().with_timeout_ms(5_000))?
+    let a3_rx: CallReceiver = a3.1
+    Channel.send(mut b, b3_tx, b"first")?
+    Channel.cancel(mut b, a3_rx)
+    Channel.send(mut b, b3_tx, b"still-open")?
+    Channel.cancel(mut b, b3_rx)
+    match cg_recv_error(mut b, b3_rx) {
+        .Some(st) => if !(st.code is .Cancelled) { fail Status.internal("valid cancel status changed") },
+        .None => fail Status.internal("expected Cancelled after valid cancel"),
+    }
+    Channel.release(mut b, b3_rx)
+    Channel.cancel(mut a, a3_rx)
+    Channel.release(mut a, a3_rx)
+
+    let b4 = Channel.bidi_stream(mut b, "/cg/never", CallOptions.default().with_timeout_ms(5_000))?
+    let b4_tx: CallSender = b4.0
+    let b4_rx: CallReceiver = b4.1
+    let a4 = Channel.bidi_stream(mut a, "/cg/never", CallOptions.default().with_timeout_ms(5_000))?
+    let a4_rx: CallReceiver = a4.1
+    Channel.send(mut b, b4_tx, b"first")?
+    Channel.release(mut b, a4_rx)
+    Channel.send(mut b, b4_tx, b"still-here")?
+    Channel.cancel(mut b, b4_rx)
+    Channel.release(mut b, b4_rx)
+    Channel.cancel(mut a, a4_rx)
+    Channel.release(mut a, a4_rx)
+
+    Channel.cancel(mut a, a1_rx)
+    Channel.release(mut a, a1_rx)
+    Channel.release(mut b, b1_rx)
+}
+
+fn cg_cross_client(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let b_opt: Option<Channel> = try { .Some(cg_channel(port)?) } catch { _ => .None }
+    let .Some(b_ch) = b_opt else { return false }
+    let a_opt: Option<Channel> = try { .Some(cg_channel(port)?) } catch { _ => .None }
+    let .Some(a_ch) = a_opt else {
+        Channel.close(move b_ch)
+        return false
+    }
+    let ok: bool = try {
+        cg_cross_body(mut b_ch, mut a_ch)?
+        true
+    } catch { _ => false }
+    Channel.close(move b_ch)
+    Channel.close(move a_ch)
+    ok
+}
+
+test "call guard rejects cross-channel handles before mutation metadata release and cancel" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                cg_cross_client(port)
+            }
+            let server_ok: bool = cg_serve_connection(listener, 8_000_000_000)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}
+
+fn cg_stale_body(mut ch: Channel, stale_tx: CallSender, stale_rx: CallReceiver) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let fresh = Channel.bidi_stream(mut ch, "/cg/never", CallOptions.default().with_timeout_ms(200))?
+    let fresh_tx: CallSender = fresh.0
+    let fresh_rx: CallReceiver = fresh.1
+    cg_check_failed_precondition(cg_send_error(mut ch, stale_tx, b"stale"), "stale send")?
+    if Channel.headers(ch, stale_rx) is .Some(_) { fail Status.internal("stale headers matched") }
+    if Channel.trailers(ch, stale_rx).len() != 0 { fail Status.internal("stale trailers matched") }
+    cg_check_failed_precondition(cg_recv_error(mut ch, stale_rx), "stale recv")?
+    Channel.release(mut ch, stale_rx)
+    Channel.cancel(mut ch, stale_rx)
+    Channel.send(mut ch, fresh_tx, b"still-here")?
+    Channel.cancel(mut ch, fresh_rx)
+    match cg_recv_error(mut ch, fresh_rx) {
+        .Some(st) => if !(st.code is .Cancelled) { fail Status.internal("fresh cancel changed") },
+        .None => fail Status.internal("fresh call did not cancel"),
+    }
+    Channel.release(mut ch, fresh_rx)
+}
+
+fn cg_stale_client(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch1_opt: Option<Channel> = try { .Some(cg_channel(port)?) } catch { _ => .None }
+    let .Some(ch1) = ch1_opt else { return false }
+    let pair_opt: Option<(CallSender, CallReceiver)> = try {
+        .Some(Channel.bidi_stream(mut ch1, "/cg/never", CallOptions.default().with_timeout_ms(2_000))?)
+    } catch { _ => .None }
+    let .Some(pair) = pair_opt else {
+        Channel.close(move ch1)
+        return false
+    }
+    let stale_tx: CallSender = pair.0
+    let stale_rx: CallReceiver = pair.1
+    Channel.close(move ch1)
+    let ch2_opt: Option<Channel> = try { .Some(cg_channel(port)?) } catch { _ => .None }
+    let .Some(ch2) = ch2_opt else { return false }
+    let ok: bool = try {
+        cg_stale_body(mut ch2, stale_tx, stale_rx)?
+        true
+    } catch { _ => false }
+    Channel.close(move ch2)
+    ok
+}
+
+test "call guard rejects stale handles after reconnect while same channel reuse works" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                cg_stale_client(port)
+            }
+            let first: bool = cg_serve_connection(listener, 8_000_000_000)
+            let second: bool = cg_serve_connection(listener, 8_000_000_000)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            first && second && client_ok
+        }
+        assert both
+    }
+}
+
+test "call state discards non-grpc error body without queueing messages" {
+    let limits = EnvelopeLimits.default()
+    let c = CallState.new(1u32, std.u64.MAX, .Identity, limits, 4, 1_000_000)
+    let head = parse_response_headers([
+        http.H2Field.new(":status", "502"),
+        http.H2Field.new("content-type", "text/html"),
+    ])?
+    c.apply_initial_headers(move head)?
+    c.feed_data(b"Bad Gateway")?
+    assert c.take_message() is .None
+    c.apply_end_without_trailers()
+    let st: Status = match c.terminal_status() { .Some(s) => s, .None => Status.ok() }
+    assert st.code is .Unavailable
+
+    let zeros = CallState.new(3u32, std.u64.MAX, .Identity, limits, 4, 1_000_000)
+    let head2 = parse_response_headers([
+        http.H2Field.new(":status", "502"),
+        http.H2Field.new("content-type", "text/html"),
+    ])?
+    zeros.apply_initial_headers(move head2)?
+    zeros.feed_data([0u8, 0u8, 0u8, 0u8, 0u8])?
+    assert zeros.take_message() is .None
+    zeros.apply_end_without_trailers()
+    let st2: Status = match zeros.terminal_status() { .Some(s) => s, .None => Status.ok() }
+    assert st2.code is .Unavailable
+}
+
+fn cg_queue_msg(limits: EnvelopeLimits, n: u32) -> Vec<u8> fails { Status } {
+    let p: Vec<u8> = []
+    p.push((n % 251).to_u8())
+    p.push((n / 251).to_u8())
+    frame_message(p.view_of(), .Identity, limits)?
+}
+
+fn cg_queue_take_is(mut c: CallState, n: u32) -> bool {
+    match c.take_message() {
+        .Some(m) => m.len() == 2 && m[0] == ((n % 251).to_u8()) && m[1] == ((n / 251).to_u8()),
+        .None => false,
+    }
+}
+
+fn cg_queue_push(mut c: CallState, limits: EnvelopeLimits, n: u32) -> () fails { Status } {
+    let m = cg_queue_msg(limits, n)?
+    c.feed_data(m.view_of())?
+}
+
+fn cg_queue_overflows(mut c: CallState, limits: EnvelopeLimits, n: u32) -> bool {
+    let r: bool = try {
+        cg_queue_push(mut c, limits, n)?
+        false
+    } catch { e => e.code is .ResourceExhausted }
+    r
+}
+
+fn cg_queue_state(max_messages: u64, max_bytes: u64) -> CallState fails { Status } {
+    let c = CallState.new(1u32, std.u64.MAX, .Identity, EnvelopeLimits.default(), max_messages, max_bytes)
+    let head = test_ok_head_cg()?
+    c.apply_initial_headers(move head)?
+    c
+}
+
+test "call state queue keeps FIFO across compaction and drains to empty" {
+    let limits = EnvelopeLimits.default()
+    let c = cg_queue_state(100, 1_000_000)?
+    let next_in: u32 = 0
+    let next_out: u32 = 0
+    for _ in 0..40 {
+        cg_queue_push(mut c, limits, next_in)?
+        next_in += 1
+    }
+    for _ in 0..250 {
+        cg_queue_push(mut c, limits, next_in)?
+        next_in += 1
+        cg_queue_push(mut c, limits, next_in)?
+        next_in += 1
+        assert cg_queue_take_is(mut c, next_out)
+        next_out += 1
+        assert cg_queue_take_is(mut c, next_out)
+        next_out += 1
+    }
+    assert next_in == next_out + 40
+    for _ in 0..40 {
+        assert cg_queue_take_is(mut c, next_out)
+        next_out += 1
+    }
+    assert c.take_message() is .None
+    // Drained queue resets and accepts a full max_messages window again.
+    for _ in 0..100 {
+        cg_queue_push(mut c, limits, next_in)?
+        next_in += 1
+    }
+    assert cg_queue_overflows(mut c, limits, next_in)
+}
+
+test "call state queue enforces max_messages and max_bytes with a nonzero head" {
+    let limits = EnvelopeLimits.default()
+    let c = cg_queue_state(100, 1_000_000)?
+    for i in 0..100u32 { cg_queue_push(mut c, limits, i)? }
+    for i in 0..10u32 { assert cg_queue_take_is(mut c, i) }
+    for i in 100..110u32 { cg_queue_push(mut c, limits, i)? }
+    assert cg_queue_overflows(mut c, limits, 110)
+
+    // 2-byte payloads, 10-byte budget.
+    let d = cg_queue_state(100, 10)?
+    for i in 0..5u32 { cg_queue_push(mut d, limits, i)? }
+    assert cg_queue_take_is(mut d, 0)
+    assert cg_queue_take_is(mut d, 1)
+    for i in 5..7u32 { cg_queue_push(mut d, limits, i)? }
+    assert cg_queue_overflows(mut d, limits, 7)
+}
+
+test "call state cancel clears a partially drained queue" {
+    let limits = EnvelopeLimits.default()
+    let c = cg_queue_state(100, 1_000_000)?
+    for i in 0..3u32 { cg_queue_push(mut c, limits, i)? }
+    assert cg_queue_take_is(mut c, 0)
+    c.cancel()
+    assert c.take_message() is .None
+}
+
+fn test_ok_head_cg() -> ResponseHead fails { Status } {
+    parse_response_headers([
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+    ])?
+}
+
+fn cg_h2_value(fields: Vec<http.H2Field>, name: str) -> Option<str> {
+    for f in fields {
+        if f.named(name) { return .Some(std.text.from_utf8_lossy(f.value.view_of())) }
+    }
+    .None
+}
+
+fn cg_fallback_server(listener: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+    match accepted {
+        .None => false,
+        .Some { value: peer } => {
+            let sock: http.H2Socket = try {
+                http.H2Socket.accept(move peer, http.H2Config.streaming())?
+            } catch { _ => return false }
+            let ok: bool = try {
+                let started: u64 = std.sys.Clock.now()
+                let handled: u64 = 0
+                let closed: bool = false
+                while !closed && std.sys.Clock.now() - started < 10_000_000_000 {
+                    let until: u64 = std.sys.Clock.now() + 200_000_000
+                    let polled: Option<http.H2Poll> = try { .Some(sock.poll_stream(until)?) } catch { _ => .None }
+                    let .Some(step) = polled else { closed = true; continue }
+                    match step {
+                        http.H2Poll.Event(ev) => match ev {
+                            http.H2StreamEvent.Headers { stream, headers, .. } => {
+                                let path: str = cg_h2_value(headers, ":path") ?? ""
+                                if path == "/cg/badgateway" {
+                                    let fields: Vec<http.H2Field> = [
+                                        http.H2Field.new(":status", "502"),
+                                        http.H2Field.new("content-type", "text/html"),
+                                    ]
+                                    sock.send_headers(stream, move fields, false)?
+                                    sock.send_data(stream, b"Bad Gateway", true)?
+                                    sock.flush(http.read_deadline(std.sys.Clock.now(), 2_000))?
+                                    handled += 1
+                                } else if path == "/cg/zeros" {
+                                    let fields: Vec<http.H2Field> = [
+                                        http.H2Field.new(":status", "502"),
+                                        http.H2Field.new("content-type", "text/html"),
+                                    ]
+                                    sock.send_headers(stream, move fields, false)?
+                                    sock.send_data(stream, [0u8, 0u8, 0u8, 0u8, 0u8], true)?
+                                    sock.flush(http.read_deadline(std.sys.Clock.now(), 2_000))?
+                                    handled += 1
+                                }
+                            },
+                            http.H2StreamEvent.Data { .. } => (),
+                            http.H2StreamEvent.Trailers { .. } => (),
+                            http.H2StreamEvent.Reset { .. } => (),
+                            http.H2StreamEvent.Informational { .. } => (),
+                            http.H2StreamEvent.GoAway { .. } => (),
+                        },
+                        http.H2Poll.Progress => (),
+                        http.H2Poll.Timeout => (),
+                        http.H2Poll.Eof => closed = true,
+                    }
+                }
+                handled == 2
+            } catch { _ => false }
+            http.H2Socket.close(move sock)
+            ok
+        },
+    }
+}
+
+fn cg_fallback_body(mut ch: Channel) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let pair1 = Channel.open_call(mut ch, "/cg/badgateway", CallOptions.default().with_timeout_ms(3_000), .Open)?
+    let tx1: CallSender = pair1.0
+    let rx1: CallReceiver = pair1.1
+    Channel.send_last(mut ch, tx1, b"req1")?
+    let err1: Option<Status> = try {
+        let _ = Channel.recv(mut ch, rx1)?
+        .None
+    } catch { e => .Some(e) }
+    let .Some(st1) = err1 else { fail Status.internal("Bad Gateway body returned a message") }
+    if !(st1.code is .Unavailable) { fail Status.internal("Bad Gateway body did not map to Unavailable") }
+    Channel.release(mut ch, rx1)
+
+    let pair2 = Channel.open_call(mut ch, "/cg/zeros", CallOptions.default().with_timeout_ms(3_000), .Open)?
+    let tx2: CallSender = pair2.0
+    let rx2: CallReceiver = pair2.1
+    Channel.send_last(mut ch, tx2, b"req2")?
+    let wrong: bool = try {
+        let msg: Option<Vec<u8>> = Channel.recv(mut ch, rx2)?
+        let _ = msg
+        true
+    } catch { e => !(e.code is .Unavailable) }
+    if wrong { fail Status.internal("five-zero body was emitted or mapped wrong") }
+    Channel.release(mut ch, rx2)
+}
+
+fn cg_fallback_client(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch_opt: Option<Channel> = try { .Some(cg_channel(port)?) } catch { _ => .None }
+    let .Some(ch) = ch_opt else { return false }
+    let ok: bool = try {
+        cg_fallback_body(mut ch)?
+        true
+    } catch { _ => false }
+    Channel.close(move ch)
+    ok
+}
+
+test "call guard discards HTTP error body and falls back to Unavailable" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                cg_fallback_client(port)
+            }
+            let server_ok: bool = cg_fallback_server(listener)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}
+
+fn cg_early_server_fd(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let ok: bool = try {
+        let cfg = http.H2Config.streaming()
+        cfg.max_streams = 1u32
+        cfg.initial_stream_window = 0u32
+        let out = std.bytes.Bytes.new()
+        let conn = http.H2Conn.open(.Server, cfg, mut out)
+        std.sys.Net.send(fd, out.view_of())?
+        out.clear()
+        let input = std.bytes.Bytes.new()
+        let at: u64 = 0
+        let reset_ok: bool = false
+        let no_data_3: bool = true
+        let saw_headers_5: bool = false
+        let responded_5: bool = false
+        let done: bool = false
+        while !done {
+            while at < input.len() && !done {
+                let ev = conn.receive_stream(input.view_of(), mut at, mut out)?
+                if out.len() > 0 {
+                    std.sys.Net.send(fd, out.view_of())?
+                    out.clear()
+                }
+                match ev {
+                    .None => (),
+                    .Some(event) => match event {
+                        http.H2StreamEvent.Headers { stream, .. } => {
+                            if stream == 1u32 || stream == 3u32 {
+                                let fields: Vec<http.H2Field> = [
+                                    http.H2Field.new(":status", "200"),
+                                    http.H2Field.new("content-type", "application/grpc+proto"),
+                                    http.H2Field.new("grpc-status", "14"),
+                                    http.H2Field.new("grpc-message", "early-unavailable"),
+                                ]
+                                conn.send_headers(stream, move fields, true, mut out)?
+                            } else if stream == 5u32 {
+                                saw_headers_5 = true
+                                let fields: Vec<http.H2Field> = [
+                                    http.H2Field.new(":status", "200"),
+                                    http.H2Field.new("content-type", "application/grpc+proto"),
+                                    http.H2Field.new("grpc-status", "0"),
+                                ]
+                                conn.send_headers(5u32, move fields, true, mut out)?
+                                responded_5 = true
+                            }
+                        },
+                        http.H2StreamEvent.Data { stream, .. } => {
+                            if stream == 3u32 { no_data_3 = false }
+                        },
+                        http.H2StreamEvent.Reset { stream, code } => {
+                            if stream == 3u32 && code == 0u32 {
+                                reset_ok = true
+                            }
+                            if stream == 5u32 && code == 0u32 && responded_5 {
+                                done = true
+                            }
+                        },
+                        http.H2StreamEvent.Trailers { .. } => (),
+                        http.H2StreamEvent.Informational { .. } => (),
+                        http.H2StreamEvent.GoAway { .. } => (),
+                    },
+                }
+                if out.len() > 0 {
+                    std.sys.Net.send(fd, out.view_of())?
+                    out.clear()
+                }
+            }
+            if done { break }
+            if at == input.len() {
+                input.clear()
+                at = 0
+            }
+            let n: u64 = try { std.sys.Net.recv_upto(fd, mut input, 65536)? } catch { _ => 0u64 }
+            if n == 0 { break }
+        }
+        reset_ok && no_data_3 && saw_headers_5 && responded_5 && done
+    } catch { _ => false }
+    ok
+}
+
+fn cg_early_server(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+    match accepted {
+        .None => false,
+        .Some { value: fd } => {
+            let ok: bool = cg_early_server_fd(fd)
+            std.sys.Net.close(move fd) ?? ()
+            ok
+        },
+    }
+}
+
+fn cg_early_body(mut ch: Channel) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let warm = Channel.open_call(mut ch, "/cg/warm", CallOptions.default().with_timeout_ms(3_000), .Open)?
+    let warm_rx: CallReceiver = warm.1
+    match cg_recv_error(mut ch, warm_rx) {
+        .Some(st) => if !(st.code is .Unavailable) { fail Status.internal("warmup status changed") },
+        .None => fail Status.internal("warmup expected error"),
+    }
+    Channel.release(mut ch, warm_rx)
+
+    let early = Channel.open_call(mut ch, "/cg/early", CallOptions.default().with_timeout_ms(3_000), .Open)?
+    let early_tx: CallSender = early.0
+    let early_rx: CallReceiver = early.1
+    Channel.send_last(mut ch, early_tx, b"pending-final")?
+    match cg_recv_error(mut ch, early_rx) {
+        .Some(st) => if !(st.code is .Unavailable) { fail Status.internal("early status changed") },
+        .None => fail Status.internal("early response did not fail"),
+    }
+    Channel.release(mut ch, early_rx)
+
+    let after = Channel.open_call(mut ch, "/cg/after", CallOptions.default().with_timeout_ms(3_000), .Open)?
+    let after_tx: CallSender = after.0
+    let after_rx: CallReceiver = after.1
+    Channel.send_last(mut ch, after_tx, b"after-early")?
+    let got: Option<Vec<u8>> = Channel.recv(mut ch, after_rx)?
+    if got is .Some(_) { fail Status.internal("unexpected post-early message") }
+    Channel.release(mut ch, after_rx)
+}
+
+fn cg_early_client(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch_opt: Option<Channel> = try { .Some(cg_channel(port)?) } catch { _ => .None }
+    let .Some(ch) = ch_opt else { return false }
+    let ok: bool = try {
+        cg_early_body(mut ch)?
+        true
+    } catch { _ => false }
+    Channel.close(move ch)
+    ok
+}
+
+test "call guard releases early response with pending flow-controlled request and reuses channel" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let pair: (bool, bool) = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                cg_early_client(port)
+            }
+            let server_ok: bool = cg_early_server(listener)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            (server_ok, client_ok)
+        }
+        assert pair.0
+        assert pair.1
+    }
+}
+
+struct CgWireScan {
+    headers: bool,
+    data_bytes: u64,
+    reset_cancel: bool,
+}
+
+fn cg_scan_wire(raw: std.bytes.Bytes) -> CgWireScan {
+    let out = CgWireScan { headers: false, data_bytes: 0, reset_cancel: false }
+    let at: u64 = if raw.len() >= 24 && std.bytes.eq(raw.view_range(0, 24), b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") { 24u64 } else { 0u64 }
+    let total: u64 = raw.len()
+    while at + 9 <= total {
+        let len: u64 = (raw.byte(at).to_u64() << 16) | (raw.byte(at + 1).to_u64() << 8) | raw.byte(at + 2).to_u64()
+        let end: u64 = at + 9 + len
+        if end > total { break }
+        let kind: u8 = raw.byte(at + 3)
+        let sid: u32 = ((raw.byte(at + 5).to_u32() << 24) | (raw.byte(at + 6).to_u32() << 16)
+            | (raw.byte(at + 7).to_u32() << 8) | raw.byte(at + 8).to_u32()) & 0x7fff_ffff
+        if kind == 1u8 && sid == 1u32 { out.headers = true }
+        if kind == 0u8 { out.data_bytes += len }
+        if kind == 3u8 && sid == 1u32 && len == 4u64 {
+            let code: u32 = (raw.byte(at + 9).to_u32() << 24) | (raw.byte(at + 10).to_u32() << 16)
+                | (raw.byte(at + 11).to_u32() << 8) | raw.byte(at + 12).to_u32()
+            if code == 8u32 { out.reset_cancel = true }
+        }
+        at = end
+    }
+    out
+}
+
+test "call guard never sends framed data on deadline cleanup and sends cancel control" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let ch: Channel = cg_channel(port)?
+        std.sys.Clock.Test.set_step(std.time.nanos(10))
+        let err: Option<Status> = try {
+            let _reply = Channel.unary(mut ch, "/cg/expire", b"expired-secret", CallOptions.default().with_timeout_ns(45))?
+            .None
+        } catch { e => .Some(e) }
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        Channel.close(move ch)
+        let .Some(st) = err else { fail Status.internal("expired unary unexpectedly succeeded") }
+        if !(st.code is .DeadlineExceeded) { fail Status.internal("expired unary must fail DeadlineExceeded") }
+        let peer = std.sys.Net.accept(listener)?
+        let input = std.bytes.Bytes.new()
+        loop {
+            let n: u64 = try { std.sys.Net.recv_upto(peer, mut input, 65536)? } catch { _ => 0u64 }
+            if n == 0 { break }
+        }
+        std.sys.Net.close(move peer) ?? ()
+        let scan: CgWireScan = cg_scan_wire(input)
+        assert scan.headers
+        assert scan.data_bytes == 0
+        assert scan.reset_cancel
+    }
+}
+
+fn cg_cancelled_body(mut ch: Channel) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl } fails { Status } {
+    let pair = Channel.bidi_stream(mut ch, "/cg/cancel", CallOptions.default().with_timeout_ns(100))?
+    let tx: CallSender = pair.0
+    let rx: CallReceiver = pair.1
+    Channel.send(mut ch, tx, b"hold")?
+    Channel.cancel(mut ch, rx)
+    std.sys.Clock.Test.advance(std.time.nanos(200))
+    match cg_recv_error(mut ch, rx) {
+        .Some(st) => if !(st.code is .Cancelled) { fail Status.internal("explicit Cancelled became another code") },
+        .None => fail Status.internal("expected explicit Cancelled"),
+    }
+    Channel.release(mut ch, rx)
+}
+
+test "call guard preserves explicit Cancelled after deadline passes" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let ch: Channel = cg_channel(port)?
+        let ok: bool = try {
+            cg_cancelled_body(mut ch)?
+            true
+        } catch { _ => false }
+        Channel.close(move ch)
+        assert ok
+    }
+}
+
+test "call guard validates host argument before building TLS or cleartext URL" {
+    for bad in [
+        "localhost:444#x",
+        "localhost:444",
+        "user@localhost",
+        "localhost/path",
+        "localhost?query",
+        "localhost#frag",
+        "localhost\\tail",
+        "[::1]:444",
+        "",
+        " localhost",
+    ] {
+        let tls_err: Option<Status> = try {
+            let _ = cg_tls_config(bad)?
+            .None
+        } catch { e => .Some(e) }
+        match tls_err {
+            .Some(st) => if !(st.code is .InvalidArgument) { fail Status.internal("bad TLS host was not InvalidArgument") },
+            .None => fail Status.internal("malformed TLS host accepted"),
+        }
+        let clear_err: Option<Status> = try {
+            let _ = ChannelConfig.cleartext(bad, 8443)?
+            .None
+        } catch { e => .Some(e) }
+        match clear_err {
+            .Some(st) => if !(st.code is .InvalidArgument) { fail Status.internal("bad cleartext host was not InvalidArgument") },
+            .None => fail Status.internal("malformed cleartext host accepted"),
+        }
+    }
+    let local = ChannelConfig.cleartext("localhost", 8443)?
+    if local.url.host != "localhost" || local.url.port != 8443u16 {
+        fail Status.internal("valid cleartext host or port changed")
+    }
+    let tls_local = cg_tls_config("localhost")?
+    if tls_local.url.host != "localhost" || tls_local.url.port != 8443u16 {
+        fail Status.internal("valid tls host or port changed")
+    }
+    let v6 = ChannelConfig.cleartext("[::1]", 8443)?
+    if v6.url.port != 8443u16 { fail Status.internal("valid IPv6 host port changed") }
+}
+
+test "channel config url constructors reject mismatched schemes and non-root targets" {
+    for bad_clear in ["https://localhost:443/", "http://localhost:8080/api", "http://localhost:8080/?a=1"] {
+        let u = try { http.parse_url(bad_clear)? } catch { _ => fail Status.internal("parse failed") }
+        let rejected: bool = try {
+            let _ = ChannelConfig.cleartext_url(move u)?
+            false
+        } catch { st => st.code is .InvalidArgument }
+        assert rejected
+    }
+    let ok_clear_u = try { http.parse_url("http://localhost:8080")? } catch { _ => fail Status.internal("parse failed") }
+    let ok_clear = ChannelConfig.cleartext_url(move ok_clear_u)?
+    assert ok_clear.url.host == "localhost" && ok_clear.url.port == 8080u16
+
+    for bad_tls in ["http://localhost:8080/", "https://localhost:8443/api", "https://localhost:8443/?a=1"] {
+        let u = try { http.parse_url(bad_tls)? } catch { _ => fail Status.internal("parse failed") }
+        let rejected: bool = try {
+            let _ = ChannelConfig.tls_url(move u, tls.TrustStore.new())?
+            false
+        } catch { st => st.code is .InvalidArgument }
+        assert rejected
+    }
+    let ok_tls_u = try { http.parse_url("https://localhost:8443/")? } catch { _ => fail Status.internal("parse failed") }
+    let ok_tls = ChannelConfig.tls_url(move ok_tls_u, tls.TrustStore.new())?
+    assert ok_tls.url.host == "localhost" && ok_tls.url.port == 8443u16
+}
+
+fn cg_check_index_invariants(ch: Channel, alive: [u32], dead: [u32]) {
+    assert ch.calls.len() == alive.len()
+    assert ch.call_index.len() == 0 || ch.call_index.len() == ch.calls.len()
+    for i in 0..alive.len() {
+        let sid: u32 = alive[i]
+        let .Some(idx) = channel_find(ch, sid) else { assert false; return }
+        assert idx < ch.calls.len() && ch.calls[idx].stream_id() == sid
+    }
+    for i in 0..dead.len() {
+        assert channel_find(ch, dead[i]) is .None
+    }
+}
+
+fn cg_index_body(mut ch: Channel) {
+    let lim = EnvelopeLimits.default()
+    assert ch.calls.len() == 0 && ch.call_index.len() == 0 && ch.active_deadlines == 0
+    assert channel_earliest_deadline(ch, 999) == 999
+    let empty_take = channel_take_call_at(mut ch, 0)
+    assert empty_take is .None
+
+    // 1..=16 stay linear (no Map allocation).
+    let alive: Vec<u32> = []
+    for k in 0u32..16u32 {
+        let sid: u32 = k * 2u32 + 1u32
+        let _ = channel_push_call(mut ch, CallState.new(sid, std.u64.MAX, Compression.Identity, lim, 8, 1024))
+        alive.push(sid)
+    }
+    assert ch.call_index.len() == 0 && ch.active_deadlines == 0
+    cg_check_index_invariants(ch, alive.view_of(), [2u32, 33u32])
+
+    // 17th promotes to the lazy Map index and tracks finite deadlines.
+    let _ = channel_push_call(mut ch, CallState.new(33u32, 500u64, Compression.Identity, lim, 8, 1024))
+    alive.push(33u32)
+    assert ch.call_index.len() == 17 && ch.active_deadlines == 1
+    assert channel_earliest_deadline(ch, 999u64) == 500u64
+    let _ = channel_push_call(mut ch, CallState.new(35u32, 300u64, Compression.Identity, lim, 8, 1024))
+    alive.push(35u32)
+    assert ch.active_deadlines == 2 && channel_earliest_deadline(ch, 999u64) == 300u64
+
+    // Remove slot 0 (swaps last entry into 0), out-of-bounds, and middle; verify index updates.
+    let oob_take = channel_take_call_at(mut ch, ch.calls.len())
+    assert oob_take is .None
+    let dead: Vec<u32> = []
+    for target in [0u64, 5u64, ch.calls.len() - 3u64] {
+        let .Some(removed) = channel_take_call_at(mut ch, target) else { assert false; return }
+        let rid: u32 = removed.stream_id()
+        dead.push(rid)
+        for i in 0..alive.len() {
+            if alive[i] == rid {
+                let _ = try alive.swap_remove(i)
+                break
+            }
+        }
+        cg_check_index_invariants(ch, alive.view_of(), dead.view_of())
+    }
+
+    // Removing slot 0 swapped stream 35 (deadline 300) into index 0 and removed stream 1;
+    // removing stream 35 directly decrements active_deadlines from 2 to 1 and raises earliest to 500.
+    let .Some(idx35) = channel_find(ch, 35u32) else { assert false; return }
+    let taken35 = channel_take_call_at(mut ch, idx35)
+    assert taken35 is .Some(_) && ch.active_deadlines == 1 && channel_earliest_deadline(ch, 999u64) == 500u64
+
+    // Drain to 0: index and active_deadlines return cleanly to 0.
+    while ch.calls.len() > 0 {
+        let drained = channel_take_call_at(mut ch, 0)
+        assert drained is .Some(_)
+    }
+    assert ch.call_index.len() == 0 && ch.active_deadlines == 0
+    assert channel_earliest_deadline(ch, 777u64) == 777u64
+
+    // Re-insert below threshold stays unindexed, then re-promotes past threshold.
+    for k in 0u32..10u32 {
+        let _ = channel_push_call(mut ch, CallState.new(101u32 + k * 2u32, std.u64.MAX, Compression.Identity, lim, 8, 1024))
+    }
+    assert ch.call_index.len() == 0
+    for k in 10u32..20u32 {
+        let _ = channel_push_call(mut ch, CallState.new(101u32 + k * 2u32, std.u64.MAX, Compression.Identity, lim, 8, 1024))
+    }
+    assert ch.call_index.len() == 20
+    while ch.calls.len() > 0 {
+        let _ = channel_take_call_at(mut ch, ch.calls.len() - 1)
+    }
+    assert ch.call_index.len() == 0 && ch.active_deadlines == 0
+}
+
+test "channel call index promotes past threshold keeps swap-remove parity and resets on drain" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let ok: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ch_opt: Option<Channel> = try { .Some(cg_channel(port)?) } catch { Status { .. } => .None }
+                match ch_opt {
+                    .None => false,
+                    .Some(ch) => { cg_index_body(mut ch); Channel.close(move ch); true },
+                }
+            }
+            let server_ok: bool = cg_serve_connection(listener, 8_000_000_000)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert ok
+    }
+}
+
+fn cg_drain_peer(listener: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    let input = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = try { std.sys.Net.recv_upto(peer, mut input, 65536)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0 { break }
+    }
+    std.sys.Net.close(move peer) ?? ()
+    input
+}
+
+fn cg_count_resets(raw: std.bytes.Bytes, target_sid: u32) -> (u64, u32) {
+    let at: u64 = if raw.len() >= 24 && std.bytes.eq(raw.view_range(0, 24), b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") { 24u64 } else { 0u64 }
+    let total: u64 = raw.len()
+    let count: u64 = 0u64
+    let last_code: u32 = 0u32
+    while at + 9 <= total {
+        let len: u64 = (raw.byte(at).to_u64() << 16) | (raw.byte(at + 1).to_u64() << 8) | raw.byte(at + 2).to_u64()
+        let end: u64 = at + 9 + len
+        if end > total { break }
+        let kind: u8 = raw.byte(at + 3)
+        let sid: u32 = ((raw.byte(at + 5).to_u32() << 24) | (raw.byte(at + 6).to_u32() << 16)
+            | (raw.byte(at + 7).to_u32() << 8) | raw.byte(at + 8).to_u32()) & 0x7fff_ffff
+        if kind == 3u8 && sid == target_sid && len == 4u64 {
+            count += 1u64
+            last_code = (raw.byte(at + 9).to_u32() << 24) | (raw.byte(at + 10).to_u32() << 16)
+                | (raw.byte(at + 11).to_u32() << 8) | raw.byte(at + 12).to_u32()
+        }
+        at = end
+    }
+    (count, last_code)
+}
+
+fn cg_proto_send_body(mut ch: Channel) -> Vec<u32>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let (sib_tx, sib_rx) = Channel.open_call(mut ch, "/cg/sibling", CallOptions.default().with_timeout_ms(5_000), .Open)?
+    let sib_sid: u32 = sib_tx.stream_id()
+
+    // 1. Protocol error in client_send_impl fails and resets the stream once.
+    let (p1_tx, p1_rx) = Channel.open_call(mut ch, "/cg/proto-send", CallOptions.default().with_timeout_ms(5_000), .Open)?
+    let p1_sid: u32 = p1_tx.stream_id()
+    try { ch.socket.send_data(p1_sid, b"", true)? } catch { _ => assert false }
+    match cg_send_error(mut ch, p1_tx, b"boom") {
+        .Some(st) => assert st.code is .Internal,
+        .None => assert false,
+    }
+    match channel_find(ch, p1_sid) {
+        .Some(i) => assert ch.calls[i].is_finished() && !ch.calls[i].send_open() && !ch.calls[i].needs_wire_reset(),
+        .None => assert false,
+    }
+    assert !ch.socket.has_stream(p1_sid)
+    cg_check_failed_precondition(cg_send_error(mut ch, p1_tx, b"again"), "send after protocol error")?
+    Channel.half_close(mut ch, p1_tx)?
+    match cg_recv_error(mut ch, p1_rx) {
+        .Some(st) => assert st.code is .Internal,
+        .None => assert false,
+    }
+    assert Channel.failure(ch) is .None
+    Channel.release(mut ch, p1_rx)
+
+    // 2. Protocol error in half_close fails and resets the stream once.
+    let (p2_tx, p2_rx) = Channel.open_call(mut ch, "/cg/proto-hc", CallOptions.default().with_timeout_ms(5_000), .Open)?
+    let p2_sid: u32 = p2_tx.stream_id()
+    try { ch.socket.send_data(p2_sid, b"", true)? } catch { _ => assert false }
+    match cg_half_close_error(mut ch, p2_tx) {
+        .Some(st) => assert st.code is .Internal,
+        .None => assert false,
+    }
+    match channel_find(ch, p2_sid) {
+        .Some(i) => assert ch.calls[i].is_finished() && !ch.calls[i].send_open() && !ch.calls[i].needs_wire_reset(),
+        .None => assert false,
+    }
+    assert !ch.socket.has_stream(p2_sid)
+    cg_check_failed_precondition(cg_send_error(mut ch, p2_tx, b"again"), "send after half_close protocol error")?
+    Channel.half_close(mut ch, p2_tx)?
+    match cg_recv_error(mut ch, p2_rx) {
+        .Some(st) => assert st.code is .Internal,
+        .None => assert false,
+    }
+    assert Channel.failure(ch) is .None
+    Channel.release(mut ch, p2_rx)
+
+    // 3. StreamClosed on an already-reset stream fails CallState without emitting a second RST_STREAM.
+    let (c1_tx, c1_rx) = Channel.open_call(mut ch, "/cg/closed-send", CallOptions.default().with_timeout_ms(5_000), .Open)?
+    let c1_sid: u32 = c1_tx.stream_id()
+    ch.socket.reset(c1_sid, http.H2Code.Cancel)
+    match cg_send_error(mut ch, c1_tx, b"late") {
+        .Some(st) => assert st.code is .Unavailable,
+        .None => assert false,
+    }
+    match channel_find(ch, c1_sid) {
+        .Some(i) => assert ch.calls[i].is_finished() && !ch.calls[i].send_open(),
+        .None => assert false,
+    }
+    match cg_recv_error(mut ch, c1_rx) {
+        .Some(st) => assert st.code is .Unavailable,
+        .None => assert false,
+    }
+    Channel.release(mut ch, c1_rx)
+
+    // 4. StreamClosed in half_close preserves the closed-request-side contract for recv.
+    let (c2_tx, c2_rx) = Channel.open_call(mut ch, "/cg/closed-hc", CallOptions.default().with_timeout_ms(5_000), .Open)?
+    let c2_sid: u32 = c2_tx.stream_id()
+    ch.socket.reset(c2_sid, http.H2Code.Cancel)
+    Channel.half_close(mut ch, c2_tx)?
+    match channel_find(ch, c2_sid) {
+        .Some(i) => assert !ch.calls[i].send_open() && !ch.calls[i].is_finished(),
+        .None => assert false,
+    }
+    Channel.release(mut ch, c2_rx)
+
+    // Sibling stream stays usable; its single RST_STREAM comes only from explicit release.
+    Channel.send(mut ch, sib_tx, b"ok")?
+    Channel.half_close(mut ch, sib_tx)?
+    assert ch.socket.has_stream(sib_sid) && Channel.failure(ch) is .None
+    Channel.release(mut ch, sib_rx)
+    [p1_sid, p2_sid, c1_sid, c2_sid, sib_sid]
+}
+
+test "call guard fails and resets raw stream on Protocol H2 errors without double-resetting or poisoning channel" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let ch: Channel = cg_channel(port)?
+        let res: Result<Vec<u32>, Status> = try { .Ok(cg_proto_send_body(mut ch)?) } catch { e => .Err(e) }
+        Channel.close(move ch)
+        let sids: Vec<u32> = match res { .Ok(v) => v, .Err(e) => fail e }
+
+        let raw = cg_drain_peer(listener)?
+        for sid in sids {
+            let r = cg_count_resets(raw, sid)
+            assert r.0 == 1u64 && r.1 == 8u32
+        }
+    }
+}
+
+fn cg_calm_send_body(mut ch: Channel) -> u32
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let (tx, _rx) = Channel.open_call(mut ch, "/cg/calm", CallOptions.default().with_timeout_ms(5_000), .Open)?
+    let sid: u32 = tx.stream_id()
+
+    // 5-byte envelope + 10-byte payload = 15 > 8 triggers EnhanceYourCalm -> ResourceExhausted.
+    match cg_send_error(mut ch, tx, b"0123456789") {
+        .Some(st) => assert st.code is .ResourceExhausted,
+        .None => assert false,
+    }
+    match channel_find(ch, sid) {
+        .Some(i) => assert !ch.calls[i].is_finished() && ch.calls[i].send_open(),
+        .None => assert false,
+    }
+    assert ch.socket.has_stream(sid) && Channel.failure(ch) is .None
+
+    // Same for send_last: rejected before setting END_STREAM, so caller can still send a smaller message.
+    match cg_send_last_error(mut ch, tx, b"0123456789") {
+        .Some(st) => assert st.code is .ResourceExhausted,
+        .None => assert false,
+    }
+    match channel_find(ch, sid) {
+        .Some(i) => assert !ch.calls[i].is_finished() && ch.calls[i].send_open(),
+        .None => assert false,
+    }
+
+    // 5-byte envelope + 2-byte payload = 7 <= 8 succeeds on the untouched stream with no RST_STREAM.
+    Channel.send(mut ch, tx, b"hi")?
+    Channel.half_close(mut ch, tx)?
+    sid
+}
+
+test "call guard leaves raw stream open on retriable EnhanceYourCalm send buffer overflow" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let cfg = ChannelConfig.cleartext("127.0.0.1", port)?
+            .with_private_ips()
+            .with_connect_timeout_ms(2_000)
+            .with_default_timeout_ms(5_000)
+        cfg.h2.max_send_body = 8u64
+        let ch: Channel = Channel.open(move cfg)?
+        let res: Result<u32, Status> = try { .Ok(cg_calm_send_body(mut ch)?) } catch { e => .Err(e) }
+        Channel.close(move ch)
+        let sid: u32 = match res { .Ok(v) => v, .Err(e) => fail e }
+
+        let raw = cg_drain_peer(listener)?
+        assert cg_count_resets(raw, sid).0 == 0u64
+    }
+}
+test "call state feed_data ignores late bytes after finished or cancelled" {
+    let limits = EnvelopeLimits.default()
+    let bad: [u8] = [1u8, 0u8, 0u8, 0u8, 1u8, 'x']
+
+    // 1. After apply_trailers: existing queued message stays; late valid/malformed data ignored.
+    let c_done = cg_queue_state(4, 1024)?
+    cg_queue_push(mut c_done, limits, 1)?
+    c_done.apply_trailers(parse_trailers([http.H2Field.new("grpc-status", "0")])?)
+    cg_queue_push(mut c_done, limits, 2)?
+    c_done.feed_data(bad)?
+    assert cg_queue_take_is(mut c_done, 1)
+    assert c_done.take_message() is .None
+    match c_done.terminal_status() {
+        .Some(s) => assert s.code is .Ok,
+        .None => assert false,
+    }
+
+    // 2. After cancel: late data does not enqueue or change Cancelled status.
+    let c_cancel = cg_queue_state(4, 1024)?
+    c_cancel.cancel()
+    cg_queue_push(mut c_cancel, limits, 3)?
+    c_cancel.feed_data(bad)?
+    assert c_cancel.take_message() is .None
+    match c_cancel.terminal_status() {
+        .Some(s) => assert s.code is .Cancelled,
+        .None => assert false,
+    }
+
+    // 3. After fail_stream: existing queued prefix stays; late data ignored and status unchanged.
+    let c_fail = cg_queue_state(4, 1024)?
+    cg_queue_push(mut c_fail, limits, 4)?
+    c_fail.fail_stream(Status.internal("boom"))
+    cg_queue_push(mut c_fail, limits, 5)?
+    c_fail.feed_data(bad)?
+    assert cg_queue_take_is(mut c_fail, 4)
+    assert c_fail.take_message() is .None
+    match c_fail.terminal_status() {
+        .Some(s) => assert s.code is .Internal,
+        .None => assert false,
+    }
+
+    // 4. After queue overflow: subsequent feed_data is ignored and status stays ResourceExhausted.
+    let c_ov = cg_queue_state(1, 1024)?
+    cg_queue_push(mut c_ov, limits, 6)?
+    assert cg_queue_overflows(mut c_ov, limits, 7)
+    cg_queue_push(mut c_ov, limits, 8)?
+    c_ov.feed_data(bad)?
+    assert c_ov.take_message() is .None
+    match c_ov.terminal_status() {
+        .Some(s) => assert s.code is .ResourceExhausted,
+        .None => assert false,
+    }
+
+    // Sanity check: the malformed frame actually fails on an open call.
+    let c_open = cg_queue_state(4, 1024)?
+    let failed: bool = try { c_open.feed_data(bad)?; false } catch { e => e.code is .Internal }
+    assert failed
+}

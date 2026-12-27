@@ -1,0 +1,460 @@
+/// Single-block 4/8-byte little-endian `BitOr` shift-or tree matcher and single-use DAG
+/// elision planner (`bl_match_root`) for `byte_load_opt.blood`.
+namespace blood.emit;
+
+@derive(Copy)
+priv struct BlMatchCtx {
+    priv types: view Vec<compiler.BirTypeNode>
+    priv f: view compiler.BirFunction
+    priv bo: view compiler.FnOwnership
+    priv stats: view CbrRegStats
+    priv deaths: view BlBlockDeaths
+    priv own_mentions: view Vec<u32>
+    priv bi: u64
+    priv root_ii: u64
+    priv word_ty: u32
+    priv width: u64
+    priv word_sc: compiler.BirScalar
+}
+
+priv fn bl_local_def(ctx: BlMatchCtx, r: u32, limit: u64) -> Option<u64> {
+    let ru = r.to_u64()
+    if ru >= ctx.f.reg_types.len() || ctx.stats.def_count[ru] != 1u32 || ctx.stats.def_block[ru].to_u64() != ctx.bi {
+        return .None
+    }
+    let di = ctx.stats.def_inst[ru].to_u64()
+    if di >= limit { .None } else { .Some(di) }
+}
+
+// Collect the single-block single-use `BitOr` tree.
+priv fn bl_collect_or_tree(ctx: BlMatchCtx, lhs: u32, rhs: u32) -> Option<(Vec<u64>, Vec<u32>)> {
+    let b_insts = ctx.f.blocks[ctx.bi].insts
+    let bo_io = ctx.bo.blocks[ctx.bi].insts
+    let work: Vec<u32> = [lhs, rhs]
+    let internal_ors: Vec<u64> = Vec.with_capacity(ctx.width - 2u64)
+    let leaves: Vec<u32> = Vec.with_capacity(ctx.width)
+    loop {
+        let r = work.pop() ?? break
+        let expanded = false
+        if bl_local_def(ctx, r, ctx.root_ii) is .Some(di) {
+            let inst = b_insts[di]
+            if inst.ownership is .None {
+                if cbr_io_empty(bo_io[di]) {
+                    match inst.op {
+                        .Binary { dst, operand_ty: oty, op: .BitOr, lhs: l2, rhs: r2 } => {
+                            if dst == r && oty == ctx.word_ty && bl_can_elide_pure(ctx.stats, ctx.bo, r) {
+                                if internal_ors.len() >= ctx.width - 2u64 || internal_ors.contains(di) {
+                                    return .None
+                                }
+                                internal_ors.push(di)
+                                work.push(l2)
+                                work.push(r2)
+                                expanded = true
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+        if !expanded {
+            if leaves.len() >= ctx.width { return .None }
+            leaves.push(r)
+        }
+    }
+    if leaves.len() != ctx.width || internal_ors.len() != ctx.width - 2u64 { return .None }
+    .Some((internal_ors, leaves))
+}
+
+priv fn bl_parse_leaf_load(
+    ctx: BlMatchCtx,
+    load_ii: u64,
+    byte_r: u32,
+    mut lane: BlLane,
+    mut earliest_ii: u64,
+    mut sc: CbrPackScratch,
+) -> bool {
+    let bo_io = ctx.bo.blocks[ctx.bi].insts
+    let binst = ctx.f.blocks[ctx.bi].insts[load_ii]
+    let lio = bo_io[load_ii]
+    match binst.op {
+        .StrByte { dst, src, index, bounds: .Proved } => {
+            if dst != byte_r || !(binst.ownership is .None) || src.to_u64() >= ctx.f.reg_types.len() { return false }
+            let sty = ctx.f.reg_types[src.to_u64()].to_u64()
+            if sty >= ctx.types.len() || !bl_node_is_utf8_src(ctx.types, ctx.types[sty]) { return false }
+            if lio.changes.len() != 0u64
+                || !(lio.unused_def is .None)
+                || !bl_only_reg_list(lio.dead_uses, src)
+                || !bl_only_reg_list(lio.single_use_dead, src)
+            {
+                return false
+            }
+            lane.is_str_byte = true
+            lane.src_reg = src
+            lane.index_reg = index
+            if bl_plain_slot_load(ctx.f, bo_io, ctx.stats, ctx.bi, load_ii, src) is .Some((ss, sli)) {
+                lane.src_slot = ss
+                lane.src_load_ii = sli
+                if sli < earliest_ii { earliest_ii = sli }
+            }
+        }
+        .LoadPlace { dst, place } => {
+            let pr = place.root.to_u64()
+            if dst != byte_r || pr >= ctx.f.slots.len() || !cbr_io_empty(lio) { return false }
+            let slot = ctx.f.slots[pr]
+            let sty = slot.ty.to_u64()
+            if slot.id != place.root || slot.guarded || ctx.bo.slots[pr].needs_zero || sty >= ctx.types.len() {
+                return false
+            }
+            if !bl_node_is_slice_u8_src(ctx.types, ctx.types[sty]) || place.projections.len() != 1u64 { return false }
+            let .Index { index, elem_ty, bounds: .Proved } = place.projections[0] else { return false }
+            if !bl_is_u8(ctx.types, elem_ty) { return false }
+            let (own_ok, is_copy) = bl_place_load_own_ok(binst.ownership, dst, place, mut sc)
+            if !own_ok { return false }
+            lane.src_slot = place.root
+            lane.copy_own = is_copy
+            lane.index_reg = index
+        }
+        _ => return false
+    }
+    if load_ii < earliest_ii { earliest_ii = load_ii }
+    true
+}
+
+priv fn bl_parse_lane(
+    ctx: BlMatchCtx,
+    leaf_r: u32,
+    mut seen: u8,
+    mut earliest_ii: u64,
+    mut sc: CbrPackScratch,
+) -> Option<(u64, BlLane)> {
+    let b_insts = ctx.f.blocks[ctx.bi].insts
+    let bo_io = ctx.bo.blocks[ctx.bi].insts
+    let .Some(di) = bl_local_def(ctx, leaf_r, ctx.root_ii) else { return .None }
+    let linst = b_insts[di]
+    let lane_idx: u64 = 0u64
+    let shl_ii: u64 = std.u64.MAX
+    let shl_dst: u32 = std.u32.MAX
+    let cast_r = leaf_r
+    let cast_limit = ctx.root_ii
+    match linst.op {
+        .Binary { dst, operand_ty: oty, op: bop, lhs: sh_lhs, rhs: sh_rhs } => {
+            if bop is .ShlInRange | .ShlChecked | .ShlWrap {
+                if dst != leaf_r || oty != ctx.word_ty || !(linst.ownership is .None) || !cbr_io_empty(bo_io[di]) {
+                    return .None
+                }
+                let .Some(shift_bits) = bl_const_uint(ctx.types, ctx.f, ctx.stats, ctx.bi, di, sh_rhs, ctx.word_sc) else {
+                    return .None
+                }
+                if shift_bits >= ctx.width * 8u64 || (shift_bits & 7u64) != 0u64 { return .None }
+                lane_idx = shift_bits >> 3u64
+                shl_ii = di
+                shl_dst = dst
+                cast_r = sh_lhs
+                cast_limit = di
+            }
+        }
+        _ => ()
+    }
+    let bit: u8 = 1u8 << lane_idx.to_u8()
+    if (seen & bit) != 0u8 { return .None }
+    seen = seen | bit
+
+    let .Some(cast_ii) = bl_local_def(ctx, cast_r, cast_limit) else { return .None }
+    let cinst = b_insts[cast_ii]
+    if !(cinst.ownership is .None) || !cbr_io_empty(bo_io[cast_ii]) { return .None }
+    let .Cast { dst: cdst, src_ty, dst_ty, kind: .IntExtendUnsigned, src: byte_r } = cinst.op else { return .None }
+    if cdst != cast_r || dst_ty != ctx.word_ty || !bl_is_u8(ctx.types, src_ty) { return .None }
+    let .Some(load_ii) = bl_local_def(ctx, byte_r, cast_ii) else { return .None }
+
+    let lane = BlLane { shl_ii, cast_ii, load_ii, shl_dst, cast_dst: cdst, byte_dst: byte_r }
+    if !bl_parse_leaf_load(ctx, load_ii, byte_r, mut lane, mut earliest_ii, mut sc) { return .None }
+    let iru = lane.index_reg.to_u64()
+    if iru >= ctx.f.reg_types.len() { return .None }
+    let idx_ty = ctx.f.reg_types[iru]
+    if idx_ty.to_u64() >= ctx.types.len() { return .None }
+    let .Scalar { scalar: idx_sc } = ctx.types[idx_ty.to_u64()] else { return .None }
+    if !compiler.is_int(idx_sc) || compiler.is_signed_int(idx_sc) { return .None }
+    let .Some(idx_kind) = bl_parse_index(ctx.types, ctx.f, bo_io, ctx.stats, ctx.bi, load_ii, lane.index_reg, idx_ty, idx_sc) else {
+        return .None
+    }
+    if idx_kind is .SlotPlus { base_load_ii, .. } {
+        if base_load_ii < earliest_ii { earliest_ii = base_load_ii }
+    }
+    lane.idx_ty = idx_ty
+    lane.idx_kind = idx_kind
+    .Some((lane_idx, lane))
+}
+
+// Parse each leaf into its lane slot (0..width).
+priv fn bl_parse_lanes(ctx: BlMatchCtx, leaves: Vec<u32>, is_u64: bool, mut sc: CbrPackScratch) -> Option<(Vec<BlLane>, u64)> {
+    let lanes: Vec<BlLane> = Vec.with_capacity(ctx.width)
+    for _ in 0..ctx.width { lanes.push(BlLane {}) }
+    let seen: u8 = 0u8
+    let earliest_ii = ctx.root_ii
+    for leaf_r in leaves {
+        let .Some((lane_idx, lane)) = bl_parse_lane(ctx, leaf_r, mut seen, mut earliest_ii, mut sc) else { return .None }
+        lanes[lane_idx] = lane
+    }
+    let want_mask: u8 = if is_u64 { 255u8 } else { 15u8 }
+    if seen != want_mask { return .None }
+    .Some((lanes, earliest_ii))
+}
+
+// Verify source and contiguous non-wrapping index agreement across all lanes.
+priv fn bl_check_lanes_and_region(ctx: BlMatchCtx, lanes: Vec<BlLane>, earliest_ii: u64) -> Option<bool> {
+    let l0 = lanes[0]
+    let .Scalar { scalar: base_sc } = ctx.types[l0.idx_ty.to_u64()] else { return .None }
+    let base_max = compiler.mask_scalar(std.u64.MAX, base_sc)
+    let off0 = bl_idx_off(l0.idx_kind)
+    if ctx.width - 1u64 > base_max || off0 > base_max - (ctx.width - 1u64) { return .None }
+    let all_same_src_reg = l0.is_str_byte
+    let all_same_src_slot = l0.src_slot != std.u32.MAX
+    for li in 1..ctx.width {
+        let lk = lanes[li]
+        if lk.is_str_byte != l0.is_str_byte || lk.idx_ty != l0.idx_ty { return .None }
+        if !bl_idx_same_base(l0.idx_kind, lk.idx_kind) || bl_idx_off(lk.idx_kind) != off0 + li { return .None }
+        if lk.src_reg != l0.src_reg { all_same_src_reg = false }
+        if lk.src_slot == std.u32.MAX || lk.src_slot != l0.src_slot { all_same_src_slot = false }
+    }
+    if l0.is_str_byte {
+        if !all_same_src_reg && !all_same_src_slot { return .None }
+        if all_same_src_reg && ctx.stats.def_count[l0.src_reg.to_u64()] != 1u32 { return .None }
+        if !all_same_src_reg {
+            let s0u = l0.src_slot.to_u64()
+            if s0u >= ctx.f.slots.len() || ctx.f.slots[s0u].ty.to_u64() >= ctx.types.len()
+                || !bl_node_is_utf8_src(ctx.types, ctx.types[ctx.f.slots[s0u].ty.to_u64()])
+            {
+                return .None
+            }
+            for a in 0..ctx.width {
+                for b in (a + 1u64)..ctx.width {
+                    if lanes[a].src_reg == lanes[b].src_reg { return .None }
+                }
+            }
+        }
+    } else if !all_same_src_slot {
+        return .None
+    }
+    // Reject any intervening write, call, atomic, ownership mutation, or slot state change.
+    let b_insts = ctx.f.blocks[ctx.bi].insts
+    let bo_io = ctx.bo.blocks[ctx.bi].insts
+    for ii in earliest_ii..ctx.root_ii {
+        let inst = b_insts[ii]
+        if !bl_op_is_readonly(inst.op) || !bl_own_is_read_or_none(inst.ownership) || bo_io[ii].changes.len() != 0u64 {
+            return .None
+        }
+    }
+    if bl_reg_dead_before(ctx.deaths, ctx.root_ii, l0.index_reg, std.u64.MAX) { return .None }
+    .Some(all_same_src_reg)
+}
+
+// Determine single-use DAG elision set and retained instructions.
+priv fn bl_plan_dag_elision(ctx: BlMatchCtx, internal_ors: Vec<u64>, lanes: Vec<BlLane>, index_reg: u32) -> (Vec<u64>, Vec<u64>, Vec<bool>) {
+    let elided: Vec<u64> = []
+    let kept: Vec<u64> = []
+    for oi in internal_ors { elided.push(oi) }
+    let elide_load: Vec<bool> = Vec.filled(ctx.width, false)
+    for li in 0..ctx.width {
+        let lk = lanes[li]
+        let has_shl = lk.shl_ii != std.u64.MAX
+        let e_shl = !has_shl || bl_can_elide_pure(ctx.stats, ctx.bo, lk.shl_dst)
+        if has_shl {
+            if e_shl { elided.push(lk.shl_ii) } else { kept.push(lk.shl_ii) }
+        }
+        let e_cast = e_shl && bl_can_elide_pure(ctx.stats, ctx.bo, lk.cast_dst)
+        if e_cast { elided.push(lk.cast_ii) } else { kept.push(lk.cast_ii) }
+        elide_load[li] = e_cast && bl_can_elide_pure(ctx.stats, ctx.bo, lk.byte_dst)
+        if lk.idx_kind is .SlotPlus { base_load_ii, .. } {
+            if !kept.contains(base_load_ii) { kept.push(base_load_ii) }
+        }
+    }
+    let iru0 = index_reg.to_u64()
+    if ctx.stats.def_block[iru0].to_u64() == ctx.bi {
+        let idi = ctx.stats.def_inst[iru0].to_u64()
+        if idi < ctx.root_ii && !kept.contains(idi) { kept.push(idi) }
+    }
+    (elided, kept, elide_load)
+}
+
+priv fn bl_resolve_shared_str_src(
+    ctx: BlMatchCtx,
+    lanes: Vec<BlLane>,
+    elide_load: Vec<bool>,
+    mut kept: Vec<u64>,
+    mut root_dead: Vec<u32>,
+    mut root_sud: Vec<u32>,
+) -> Option<u32> {
+    let bo_blk = ctx.bo.blocks[ctx.bi]
+    let bo_io = bo_blk.insts
+    let l0 = lanes[0]
+    let rs = l0.src_reg
+    if cbr_u32_vec_contains(bo_blk.dead_on_entry, rs) { return .None }
+    let dead_hits: u64 = 0u64
+    let sud_hits: u64 = 0u64
+    let elided_reads: u32 = 0u32
+    for li in 0..ctx.width {
+        if elide_load[li] { elided_reads += 1u32 }
+    }
+    for ii in 0..ctx.root_ii {
+        let io = bo_io[ii]
+        let in_d = cbr_u32_vec_contains(io.dead_uses, rs)
+        let in_s = cbr_u32_vec_contains(io.single_use_dead, rs)
+        if !in_d && !in_s { continue }
+        let is_elided_sb = for li in 0..ctx.width {
+            if elide_load[li] && lanes[li].load_ii == ii { break true }
+        } else { false }
+        if !is_elided_sb { return .None }
+        if in_d { dead_hits += 1u64 }
+        if in_s { sud_hits += 1u64 }
+    }
+    if dead_hits > 0u64 || sud_hits > 0u64 {
+        if dead_hits != 1u64 || !ctx.bo.regs[rs.to_u64()].borrowed || ctx.bo.regs[rs.to_u64()].needs_zero { return .None }
+        root_dead.push(rs)
+        if sud_hits > 0u64 && ctx.stats.use_count[rs.to_u64()] == elided_reads {
+            root_sud.push(rs)
+        }
+    }
+    if l0.src_load_ii != std.u64.MAX && !kept.contains(l0.src_load_ii) {
+        kept.push(l0.src_load_ii)
+    }
+    .Some(rs)
+}
+
+priv fn bl_pick_str_keep_lane(ctx: BlMatchCtx, lanes: Vec<BlLane>, elide_load: Vec<bool>) -> u64 {
+    let bo_io = ctx.bo.blocks[ctx.bi].insts
+    for li in 0..ctx.width {
+        if !elide_load[li] { continue }
+        let lk = lanes[li]
+        let lio = bo_io[lk.load_ii]
+        let has_dead = lio.dead_uses.len() > 0u64 || lio.single_use_dead.len() > 0u64 || !(lio.unused_def is .None)
+        let rc = ctx.bo.regs[lk.src_reg.to_u64()]
+        if has_dead && (lio.dead_uses.len() == 0u64 || !rc.borrowed || rc.needs_zero) { continue }
+        if !bl_reg_dead_before(ctx.deaths, ctx.root_ii, lk.src_reg, lk.load_ii) { return li }
+    }
+    for li in 0..ctx.width {
+        let lk = lanes[li]
+        let lio = bo_io[lk.load_ii]
+        if lio.unused_def is .None {
+            if lio.dead_uses.len() == 0u64
+                && lio.single_use_dead.len() == 0u64
+                && !bl_reg_dead_before(ctx.deaths, ctx.root_ii, lk.src_reg, std.u64.MAX)
+            {
+                return li
+            }
+        }
+    }
+    std.u64.MAX
+}
+
+priv fn bl_resolve_split_str_src(
+    ctx: BlMatchCtx,
+    lanes: Vec<BlLane>,
+    mut elide_load: Vec<bool>,
+    mut elided: Vec<u64>,
+    mut kept: Vec<u64>,
+    mut root_dead: Vec<u32>,
+    mut root_sud: Vec<u32>,
+) -> Option<u32> {
+    let b_insts = ctx.f.blocks[ctx.bi].insts
+    let bo_io = ctx.bo.blocks[ctx.bi].insts
+    let keep_lane = bl_pick_str_keep_lane(ctx, lanes, elide_load)
+    if keep_lane == std.u64.MAX { return .None }
+    let kl = lanes[keep_lane]
+    let chosen_src = kl.src_reg
+    if !kept.contains(kl.src_load_ii) { kept.push(kl.src_load_ii) }
+    if elide_load[keep_lane] {
+        let klio = bo_io[kl.load_ii]
+        if cbr_u32_vec_contains(klio.dead_uses, chosen_src) {
+            root_dead.push(chosen_src)
+            if cbr_u32_vec_contains(klio.single_use_dead, chosen_src) && ctx.stats.use_count[chosen_src.to_u64()] == 1u32 {
+                root_sud.push(chosen_src)
+            }
+        }
+    }
+    for li in 0..ctx.width {
+        if li == keep_lane { continue }
+        let lk = lanes[li]
+        let rl = lk.src_reg
+        let rlu = rl.to_u64()
+        let rc = ctx.bo.regs[rlu]
+        let lio = bo_io[lk.load_ii]
+        // Only elide a redundant per-lane source `LoadPlace` when it is a single-use,
+        // borrowed (`.None`/`.Read`), non-zeroing load whose only ownership reference is this
+        // `StrByte`. Otherwise keep the `LoadPlace`, and if `StrByte` carries any death or
+        // `unused_def` (e.g. an owning `.Copy` `str`), keep the `StrByte` too so its release
+        // is never dropped.
+        let elide_src = false
+        if elide_load[li] && ctx.stats.use_count[rlu] == 1u32 && rc.borrowed && !rc.needs_zero {
+            if b_insts[lk.src_load_ii].ownership is .None | .Some(.Read) {
+                elide_src = !bl_reg_own_mentioned_outside(ctx.own_mentions, lio, rl)
+            }
+        }
+        if elide_src {
+            elided.push(lk.src_load_ii)
+        } else {
+            let has_dead = lio.dead_uses.len() > 0u64 || lio.single_use_dead.len() > 0u64 || !(lio.unused_def is .None)
+            if elide_load[li] && has_dead { elide_load[li] = false }
+            if !kept.contains(lk.src_load_ii) { kept.push(lk.src_load_ii) }
+        }
+    }
+    .Some(chosen_src)
+}
+
+priv fn bl_match_root(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    bo: compiler.FnOwnership,
+    stats: CbrRegStats,
+    deaths: BlBlockDeaths,
+    own_mentions: Vec<u32>,
+    bi: u64,
+    root_ii: u64,
+    mut sc: CbrPackScratch,
+) -> Option<BlMatch> {
+    let root_inst = f.blocks[bi].insts[root_ii]
+    if !(root_inst.ownership is .None) || !cbr_io_empty(bo.blocks[bi].insts[root_ii]) { return .None }
+    let .Binary { dst: root_dst, operand_ty, op: .BitOr, lhs, rhs } = root_inst.op else { return .None }
+    let rdu = root_dst.to_u64()
+    if rdu >= f.reg_types.len() || stats.def_count[rdu] != 1u32 { return .None }
+    let word_ty = f.reg_types[rdu]
+    if operand_ty != word_ty || word_ty.to_u64() >= types.len() { return .None }
+    let (is_u64, width, word_sc): (bool, u64, compiler.BirScalar) = match types[word_ty.to_u64()] {
+        .Scalar { scalar: .U32 } => (false, 4u64, .U32)
+        .Scalar { scalar: .U64 } => (true, 8u64, .U64)
+        _ => return .None
+    }
+    let ctx = BlMatchCtx { types, f, bo, stats, deaths, own_mentions, bi, root_ii, word_ty, width, word_sc }
+    let .Some((internal_ors, leaves)) = bl_collect_or_tree(ctx, lhs, rhs) else { return .None }
+    let .Some((lanes, earliest_ii)) = bl_parse_lanes(ctx, leaves, is_u64, mut sc) else { return .None }
+    let .Some(all_same_src_reg) = bl_check_lanes_and_region(ctx, lanes, earliest_ii) else { return .None }
+    let l0 = lanes[0]
+    let index_reg = l0.index_reg
+    let (elided, kept, elide_load) = bl_plan_dag_elision(ctx, internal_ors, lanes, index_reg)
+
+    // Resolve `src_reg`, `LoadLe` liveness transfer, and redundant per-lane `StrByte` source loads.
+    let chosen_src: u32 = std.u32.MAX
+    let root_dead: Vec<u32> = []
+    let root_sud: Vec<u32> = []
+    if l0.is_str_byte && all_same_src_reg {
+        let .Some(rs) = bl_resolve_shared_str_src(ctx, lanes, elide_load, mut kept, mut root_dead, mut root_sud) else {
+            return .None
+        }
+        chosen_src = rs
+    } else if l0.is_str_byte {
+        let .Some(rs) = bl_resolve_split_str_src(ctx, lanes, mut elide_load, mut elided, mut kept, mut root_dead, mut root_sud) else {
+            return .None
+        }
+        chosen_src = rs
+    }
+    for li in 0..width {
+        let lii = lanes[li].load_ii
+        if elide_load[li] { elided.push(lii) } else if !kept.contains(lii) { kept.push(lii) }
+    }
+    .Some(BlMatch {
+        block: bi.to_u32(), root_ii, root_dst, is_u64,
+        needs_src_load: !l0.is_str_byte, copy_own: l0.copy_own,
+        src_reg: chosen_src, src_slot: l0.src_slot, index_reg,
+        elided, kept, root_dead, root_sud,
+    })
+}

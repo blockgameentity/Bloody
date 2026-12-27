@@ -1,0 +1,2708 @@
+/// Tests for `pkg/git/index`: hand-built buffers for every version in both hash layouts (20-byte
+/// SHA-1 and 32-byte SHA-256 object names), every refusal, Windows drive paths on any host, and
+/// real `git` repositories in temporary directories whose `git ls-files` output must match byte
+/// for byte, in v2, v3 (extended flags), v4 (prefix compression), a SHA-256 repository, a linked
+/// worktree and a subdirectory.
+namespace git.index
+
+// ---------------------------------------------------------------------------------------------
+// Building index buffers
+// ---------------------------------------------------------------------------------------------
+
+/// A `DIRC` header declaring `count` entries at `version`.
+priv fn index_header(count: u32, version: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"DIRC")
+    out.push_u32_be(version)
+    out.push_u32_be(count)
+    out
+}
+
+/// The ten stat words and `oid_len` zeroed object-name bytes (`20` for SHA-1, `32` for SHA-256,
+/// `0` when the caller appends an explicit OID) that every version starts with.
+priv fn push_stat_words(
+    mut out: Vec<u8>, mtime_s: u32, mode: u32, size: u32, oid_len: u64 = 20, mtime_ns: u32 = 0,
+) {
+    let words: [u32; 10] = [0, 0, mtime_s, mtime_ns, 0, 0, mode, 0, 0, size]
+    for w in words { out.push_u32_be(w) }
+    for _ in 0..oid_len { out.push(0) }
+}
+
+/// `flags` with the given name length, stage and extended bit.
+priv fn flags_for(path_len: u64, stage: u8, extended: bool) -> u16 {
+    let len_bits: u16 = if path_len >= NAME_SATURATED { FLAG_NAME_MASK } else { path_len.to_u16() }
+    let stage_bits: u16 = (stage.to_u16() << FLAG_STAGE_SHIFT) & 0x3000
+    let ext_bit: u16 = if extended { FLAG_EXTENDED } else { 0 }
+    len_bits | stage_bits | ext_bit
+}
+
+/// One v2/v3 record with arbitrary path bytes and an `oid_len`-byte zeroed object name,
+/// padded to an eight-byte boundary measured from its own start.
+priv fn record_oid_bytes(path: [u8], oid_len: u64, mtime_s: u32, mode: u32, size: u32, flags: u16, extended: u16, has_extended: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_stat_words(mut out, mtime_s, mode, size, oid_len)
+    out.push_u16_be(flags)
+    if has_extended { out.push_u16_be(extended) }
+    out.push_bytes(path)
+    out.push(0)
+    while out.len() % 8 != 0 { out.push(0) }
+    out
+}
+
+/// One v2/v3 record, padded to an eight-byte boundary measured from its own start.
+priv fn record(path: str, mtime_s: u32, mode: u32, size: u32, flags: u16, extended: u16, has_extended: bool) -> Vec<u8> {
+    let path_bytes: Vec<u8> = std.bytes.of_str(path)
+    record_oid_bytes(path_bytes.view_of(), git.ObjectFormat.Sha1.checksum(), mtime_s, mode, size, flags, extended, has_extended)
+}
+
+/// One v2/v3 record in a SHA-256 repository: the same stat words, a 32-byte object name, the flags
+/// word, the path and the eight-byte padding, so its header is 74 bytes rather than 62.
+priv fn record_sha256(path: str, mtime_s: u32, mode: u32, size: u32, flags: u16) -> Vec<u8> {
+    let path_bytes: Vec<u8> = std.bytes.of_str(path)
+    record_oid_bytes(path_bytes.view_of(), git.ObjectFormat.Sha256.checksum(), mtime_s, mode, size, flags, 0, false)
+}
+
+/// One v2/v3 record whose path is arbitrary bytes, not required to be valid UTF-8.
+priv fn record_bytes(path: [u8], mtime_s: u32, mode: u32, size: u32, flags: u16) -> Vec<u8> {
+    record_oid_bytes(path, git.ObjectFormat.Sha1.checksum(), mtime_s, mode, size, flags, 0, false)
+}
+
+/// Git's index-v4 varint, most-significant chunk first.
+priv fn push_varint(mut out: Vec<u8>, value: u64) {
+    let chunks: Vec<u8> = []
+    let v: u64 = value
+    chunks.push((v & 127).to_u8())
+    v >>= 7
+    while v > 0 {
+        v -= 1
+        chunks.push((128 | (v & 127)).to_u8())
+        v >>= 7
+    }
+    let i: u64 = chunks.len()
+    while i > 0 {
+        i -= 1
+        out.push(chunks[i])
+    }
+}
+
+/// One v4 record with an arbitrary-byte suffix (not required to be valid UTF-8), optional extended
+/// 16-bit flags word, prefix strip varint, and trailing NUL (no padding).
+priv fn record_v4(
+    strip: u64, suffix: [u8], mtime_s: u32, mode: u32, size: u32, flags: u16,
+    extended: Option<u16> = .None,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_stat_words(mut out, mtime_s, mode, size)
+    out.push_u16_be(flags)
+    if extended is .Some(ext) { out.push_u16_be(ext) }
+    push_varint(mut out, strip)
+    out.push_bytes(suffix)
+    out.push(0)
+    out
+}
+
+/// Appends the real trailing checksum over everything written so far.
+priv fn push_checksum(mut out: Vec<u8>, width: u64) {
+    if width == 32u64 {
+        let h: [u8; 32] = std.crypto.sha256(out.view_of())
+        out.push_bytes(h)
+    } else {
+        let h: [u8; 20] = std.crypto.sha1(out.view_of())
+        out.push_bytes(h)
+    }
+}
+
+/// The 4-byte signature as the big-endian code [[Error.UnsupportedExtension]] reports.
+priv fn signature(text: str) -> u32 {
+    std.bytes.load_u32_be(text, 0)
+}
+
+/// One optional extension block: signature, big-endian body length, body.
+priv fn extension(sig: str, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(sig)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body)
+    out
+}
+
+/// `parse`'s failure as a value, so a test can compare it.
+priv fn parse_err(bytes: [u8]) -> Option<Error> {
+    try { let _ = parse(bytes)?; .None } catch { e => .Some(e) }
+}
+
+/// The decoded path as text; the buffers these tests build hold ASCII.
+priv fn path_text(ix: Index, e: Entry) -> str fails { std.Malformed } {
+    std.bytes.to_str(e.path(ix))?
+}
+
+/// The entry at `i`; tests only ask for indices inside the list.
+priv fn entry_at(ix: Index, i: u64) -> Entry needs { std.test.Asserts } {
+    match ix.entry(i) {
+        .Some(e) => e,
+        .None => {
+            assert false
+            Entry { path_off: 0, path_len: 0, mode: 0, mtime_s: 0, size: 0, flags: 0, extended: 0, stage: 0 }
+        },
+    }
+}
+
+/// Whether the entry named `want` carries any bit in `flag`.
+priv fn entry_has_flag(ix: Index, want: str, flag: u16) -> bool {
+    let i: u64 = 0
+    while i < ix.len() {
+        if ix.entry(i) is .Some(e) {
+            if std.slice.eq(e.path(ix), want) { return (e.extended & flag) != 0 }
+        }
+        i += 1
+    }
+    false
+}
+
+/// How many stages the index holds for `want`.
+priv fn stage_count(ix: Index, want: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < ix.len() {
+        if ix.entry(i) is .Some(e) {
+            if std.slice.eq(e.path(ix), want) { n += 1 }
+        }
+        i += 1
+    }
+    n
+}
+
+/// Checks the three entry-summary booleans on a decoded index.
+priv fn assert_summary(ix: Index, conflicts: bool, ita: bool, gitlinks: bool) needs { std.test.Asserts } {
+    assert ix.has_conflicts() == conflicts
+    assert ix.has_intent_to_add() == ita
+    assert ix.has_gitlinks() == gitlinks
+}
+
+// ---------------------------------------------------------------------------------------------
+// The decoder
+// ---------------------------------------------------------------------------------------------
+
+test "a v2 index decodes paths, stat fields, mode and flags" {
+    let buf: Vec<u8> = index_header(2, 2)
+    buf.push_bytes(record("a.txt", 1_700_000_000, 0x81A4, 3, flags_for(5, 0, false), 0, false))
+    buf.push_bytes(record("dir/b.txt", 1_700_000_001, 0x81A4, 9, flags_for(9, 0, false), 0, false))
+    push_checksum(mut buf, 20)
+    let ix: Index = parse(buf.view_of())?
+    assert ix.version == 2
+    assert ix.declared == 2
+    assert ix.len() == 2
+    let first: Entry = entry_at(ix, 0)
+    let second: Entry = entry_at(ix, 1)
+    assert path_text(ix, first)? == "a.txt"
+    assert path_text(ix, second)? == "dir/b.txt"
+    assert first.mtime_s == 1_700_000_000
+    assert first.size == 3
+    assert first.mode == 0x81A4
+    assert first.stage0()
+    assert ix.entry(2) is .None
+}
+
+test "a v3 index keeps the extended flags word and its intent-to-add and skip-worktree bits" {
+    let buf: Vec<u8> = index_header(3, 3)
+    buf.push_bytes(record("plain.txt", 1, 0x81A4, 1, flags_for(9, 0, false), 0, false))
+    buf.push_bytes(record("new.txt", 2, 0x81A4, 2, flags_for(7, 0, true), EXT_INTENT_TO_ADD, true))
+    buf.push_bytes(record("skip.txt", 3, 0x81A4, 3, flags_for(8, 0, true), EXT_SKIP_WORKTREE, true))
+    push_checksum(mut buf, 20)
+    let ix: Index = parse(buf.view_of())?
+    assert ix.version == 3
+    assert entry_has_flag(ix, "new.txt", EXT_INTENT_TO_ADD)
+    assert entry_has_flag(ix, "skip.txt", EXT_SKIP_WORKTREE)
+    assert !entry_has_flag(ix, "plain.txt", EXT_INTENT_TO_ADD)
+    let without_ita: Index = parse_with(buf.view_of(), Options { include_intent_to_add: false })?
+    assert without_ita.len() == 2
+    let without_skip: Index = parse_with(buf.view_of(), Options { include_skip_worktree: false })?
+    assert without_skip.len() == 2
+}
+
+test "a v4 index rebuilds prefix-compressed paths, including a two-byte strip varint" {
+    let long_a: str = std.text.repeat("n", 200)
+    long_a.push("/a.txt")
+    let buf: Vec<u8> = index_header(3, 4)
+    buf.push_bytes(record_v4(0, long_a, 10, 0x81A4, 1, flags_for(long_a.len(), 0, false)))
+    buf.push_bytes(record_v4(long_a.len(), "z", 11, 0x81A4, 2, flags_for(1, 0, false)))
+    buf.push_bytes(record_v4(0, "zz", 12, 0x81A4, 3, flags_for(3, 0, false)))
+    push_checksum(mut buf, 20)
+    let ix: Index = parse(buf.view_of())?
+    assert ix.version == 4
+    assert path_text(ix, entry_at(ix, 0))? == long_a
+    assert path_text(ix, entry_at(ix, 1))? == "z"
+    assert path_text(ix, entry_at(ix, 2))? == "zzz"
+    assert entry_at(ix, 2).size == 3
+}
+
+test "v2 and v4 paths preserve arbitrary bytes and long prefix compression" {
+    let first: Vec<u8> = []
+    let i: u64 = 0
+    while i < 90 {
+        first.push((0x80u64 + i % 32).to_u8())
+        i += 1
+    }
+    let buf: Vec<u8> = index_header(3, 4)
+    buf.push_bytes(record_v4(0, first.view_of(), 1, 0x81A4, 1, flags_for(first.len(), 0, false)))
+    let keep: u64 = 50
+    let suffix: Vec<u8> = []
+    i = 0
+    while i < 40 {
+        suffix.push((0xA0u64 + i % 24).to_u8())
+        i += 1
+    }
+    let second: Vec<u8> = []
+    second.push_bytes(first.view_of()[0..keep])
+    second.push_bytes(suffix.view_of())
+    buf.push_bytes(record_v4(first.len() - keep, suffix.view_of(), 2, 0x81A4, 2, flags_for(second.len(), 0, false)))
+    let seg: Vec<u8> = []
+    i = 0
+    while i < 70 {
+        seg.push((0xC0u64 + i % 30).to_u8())
+        i += 1
+    }
+    let third: Vec<u8> = []
+    third.push_bytes(seg.view_of())
+    third.push('/')
+    third.push_bytes(seg.view_of())
+    buf.push_bytes(record_v4(second.len(), third.view_of(), 3, 0x81A4, 3, flags_for(third.len(), 0, false)))
+    push_checksum(mut buf, 20)
+    let ix: Index = parse(buf.view_of())?
+    assert ix.version == 4
+    assert std.bytes.eq(entry_at(ix, 0).path(ix), first.view_of())
+    assert std.bytes.eq(entry_at(ix, 1).path(ix), second.view_of())
+    assert std.bytes.eq(entry_at(ix, 2).path(ix), third.view_of())
+    let v2buf: Vec<u8> = index_header(1, 2)
+    v2buf.push_bytes(record_bytes(third.view_of(), 1, 0x81A4, 4, flags_for(third.len(), 0, false)))
+    push_checksum(mut v2buf, 20)
+    let v2: Index = parse(v2buf.view_of())?
+    assert v2.version == 2
+    assert std.bytes.eq(entry_at(v2, 0).path(v2), third.view_of())
+}
+
+test "an optional extension is skipped and the SHA-1 checksum is found" {
+    let buf: Vec<u8> = index_header(1, 2)
+    buf.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false))
+    buf.push_bytes(extension("TREE", b""))
+    push_checksum(mut buf, 20)
+    let ix: Index = parse(buf.view_of())?
+    assert ix.object is git.ObjectFormat.Sha1
+    assert ix.len() == 1
+}
+
+test "a SHA-256 index has 32-byte object names and a 32-byte checksum" {
+    let buf: Vec<u8> = index_header(2, 2)
+    buf.push_bytes(record_sha256("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false)))
+    buf.push_bytes(record_sha256("dir/b.txt", 2, 0x81A4, 2, flags_for(9, 0, false)))
+    buf.push_bytes(extension("TREE", b""))
+    push_checksum(mut buf, 32)
+    // `Auto` finds the wider layout on its own, from the bytes alone.
+    let ix: Index = parse(buf.view_of())?
+    assert ix.object is git.ObjectFormat.Sha256
+    assert ix.declared == 2
+    assert ix.len() == 2
+    assert path_text(ix, entry_at(ix, 1))? == "dir/b.txt"
+    assert entry_at(ix, 1).size == 2
+    let forced: Index = parse_with(buf.view_of(), Options { object: git.ObjectFormat.Sha256 })?
+    assert forced.len() == 2
+    // The same bytes read as SHA-1 disagree with the 74-byte record layout, so they are refused
+    // rather than decoded into entries with 20-byte object names.
+    assert parse_err_sized(buf.view_of(), git.ObjectFormat.Sha1) is .Some(_)
+    // A 20-byte checksum on a 32-byte-object-name buffer is not a SHA-1 index either.
+    let short_trailer: Vec<u8> = index_header(2, 2)
+    short_trailer.push_bytes(record_sha256("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false)))
+    short_trailer.push_bytes(record_sha256("dir/b.txt", 2, 0x81A4, 2, flags_for(9, 0, false)))
+    short_trailer.push_bytes(extension("TREE", b""))
+    push_checksum(mut short_trailer, 20)
+    assert parse_err_sized(short_trailer.view_of(), git.ObjectFormat.Sha1) is .Some(_)
+    assert parse_err_sized(short_trailer.view_of(), git.ObjectFormat.Sha256) is .Some(_)
+}
+
+test "every malformed buffer becomes a typed error and no input traps" {
+    assert parse_err(b"") == .Some(Error.TooShort { at: 0 })
+    let short: Vec<u8> = index_header(0, 2)
+    assert parse_err(short.view_of()) == .Some(Error.TooShort { at: 12 })
+    let bad_magic: Vec<u8> = index_header(0, 2)
+    bad_magic[0] = 'X'
+    push_checksum(mut bad_magic, 20)
+    assert parse_err(bad_magic.view_of()) == .Some(Error.BadMagic)
+    let v1: Vec<u8> = index_header(0, 1)
+    push_checksum(mut v1, 20)
+    assert parse_err(v1.view_of()) == .Some(Error.UnsupportedVersion { version: 1 })
+    let v99: Vec<u8> = index_header(0, 99)
+    push_checksum(mut v99, 20)
+    assert parse_err(v99.view_of()) == .Some(Error.UnsupportedVersion { version: 99 })
+    let impossible: Vec<u8> = index_header(0xFFFF_FFFF, 2)
+    push_checksum(mut impossible, 20)
+    assert parse_err(impossible.view_of()) == .Some(Error.Truncated { at: 12 })
+    let good: Vec<u8> = index_header(1, 2)
+    good.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false))
+    push_checksum(mut good, 20)
+    assert parse_err(good.view_of()[0..good.len() - 10]) == .Some(Error.Truncated { at: 12 })
+    let ext_in_v2: Vec<u8> = index_header(1, 2)
+    ext_in_v2.push_bytes(record("a", 1, 0x81A4, 1, flags_for(1, 0, true), 0, true))
+    push_checksum(mut ext_in_v2, 20)
+    assert parse_err(ext_in_v2.view_of()) == .Some(Error.BadEntry { at: 12 })
+    let hint: Vec<u8> = index_header(1, 2)
+    hint.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(4, 0, false), 0, false))
+    push_checksum(mut hint, 20)
+    assert parse_err(hint.view_of()) == .Some(Error.BadPath { at: 12 })
+    let empty_path: Vec<u8> = index_header(1, 2)
+    empty_path.push_bytes(record("", 1, 0x81A4, 1, flags_for(0, 0, false), 0, false))
+    push_checksum(mut empty_path, 20)
+    assert parse_err(empty_path.view_of()) == .Some(Error.BadPath { at: 12 })
+    let long_path: Vec<u8> = index_header(1, 2)
+    long_path.push_bytes(record(std.text.repeat("p", 5000), 1, 0x81A4, 1, flags_for(5000, 0, false), 0, false))
+    push_checksum(mut long_path, 20)
+    assert parse_err(long_path.view_of()) == .Some(Error.BadPath { at: 12 })
+    let link: Vec<u8> = index_header(1, 2)
+    link.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false))
+    link.push_bytes(extension("link", b""))
+    push_checksum(mut link, 20)
+    assert parse_err(link.view_of()) == .Some(Error.UnsupportedExtension { code: signature("link") })
+    let overrun: Vec<u8> = index_header(1, 2)
+    overrun.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false))
+    overrun.push_bytes(b"TREE")
+    overrun.push_u32_be(1000)
+    push_checksum(mut overrun, 20)
+    assert parse_err(overrun.view_of()) == .Some(Error.BadExtension { at: 12 + 72 })
+    let strip: Vec<u8> = index_header(1, 4)
+    strip.push_bytes(record_v4(5, "x", 1, 0x81A4, 1, flags_for(1, 0, false)))
+    push_checksum(mut strip, 20)
+    assert parse_err(strip.view_of()) == .Some(Error.BadPath { at: 74 })
+    let cut_varint: Vec<u8> = index_header(1, 4)
+    let header_only: Vec<u8> = []
+    push_stat_words(mut header_only, 1, 0x81A4, 1)
+    header_only.push(0)
+    header_only.push(0)
+    cut_varint.push_bytes(header_only)
+    cut_varint.push(0x80)
+    push_checksum(mut cut_varint, 20)
+    assert parse_err(cut_varint.view_of()) == .Some(Error.BadPath { at: 74 })
+    // Version 4 refuses an empty reconstructed path and a name hint that disagrees with it, exactly
+    // as versions 2 and 3 do.
+    let v4_empty: Vec<u8> = index_header(1, 4)
+    v4_empty.push_bytes(record_v4(0, "", 1, 0x81A4, 1, flags_for(0, 0, false)))
+    push_checksum(mut v4_empty, 20)
+    assert parse_err(v4_empty.view_of()) == .Some(Error.BadPath { at: 12 })
+    let v4_hint: Vec<u8> = index_header(1, 4)
+    v4_hint.push_bytes(record_v4(0, "a.txt", 1, 0x81A4, 1, flags_for(4, 0, false)))
+    push_checksum(mut v4_hint, 20)
+    assert parse_err(v4_hint.view_of()) == .Some(Error.BadPath { at: 12 })
+    // A signature whose first byte is not an uppercase letter is no optional extension: it is
+    // refused with its 4-byte code (NUL included), never skipped as an unknown block.
+    let nul_ext: Vec<u8> = index_header(1, 2)
+    nul_ext.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false))
+    nul_ext.push(0)
+    nul_ext.push(0)
+    nul_ext.push(0)
+    nul_ext.push(0)
+    nul_ext.push_u32_be(0)
+    push_checksum(mut nul_ext, 20)
+    assert parse_err(nul_ext.view_of()) == .Some(Error.UnsupportedExtension { code: 0 })
+    // An optional block ahead of a mandatory one does not end the scan: the mandatory one is found.
+    let opt_then_link: Vec<u8> = index_header(1, 2)
+    opt_then_link.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false))
+    opt_then_link.push_bytes(extension("TREE", b""))
+    opt_then_link.push_bytes(extension("sdir", b""))
+    push_checksum(mut opt_then_link, 20)
+    assert parse_err(opt_then_link.view_of()) == .Some(Error.UnsupportedExtension { code: signature("sdir") })
+    // A v3 sparse-directory entry (mode 040000, skip-worktree, trailing `/`) is deferred until
+    // extension framing and checksum verification: `sdir` reports `UnsupportedExtension`, a bad
+    // checksum reports `BadChecksum`, and any missing or mismatched extension reports `BadPath`.
+    let sparse_with_sdir: Vec<u8> = index_header(2, 3)
+    sparse_with_sdir.push_bytes(record("docs/", 1, MODE_DIR, 0, flags_for(5, 0, true), EXT_SKIP_WORKTREE, true))
+    sparse_with_sdir.push_bytes(record("src/b.c", 1, 0x81A4, 1, flags_for(7, 0, false), 0, false))
+    sparse_with_sdir.push_bytes(extension("TREE", b""))
+    sparse_with_sdir.push_bytes(extension("sdir", b""))
+    push_checksum(mut sparse_with_sdir, 20)
+    assert parse_err(sparse_with_sdir.view_of()) == .Some(Error.UnsupportedExtension { code: signature("sdir") })
+    let sparse_last: u64 = sparse_with_sdir.len() - 1
+    sparse_with_sdir[sparse_last] = sparse_with_sdir[sparse_last] ^ 1u8
+    assert parse_err(sparse_with_sdir.view_of()) == .Some(Error.BadChecksum { at: sparse_last })
+    let sparse_no_sdir: Vec<u8> = index_header(1, 3)
+    sparse_no_sdir.push_bytes(record("docs/", 1, MODE_DIR, 0, flags_for(5, 0, true), EXT_SKIP_WORKTREE, true))
+    push_checksum(mut sparse_no_sdir, 20)
+    assert parse_err(sparse_no_sdir.view_of()) == .Some(Error.BadPath { at: 12 })
+    let sparse_wrong_ext: Vec<u8> = index_header(1, 3)
+    sparse_wrong_ext.push_bytes(record("docs/", 1, MODE_DIR, 0, flags_for(5, 0, true), EXT_SKIP_WORKTREE, true))
+    sparse_wrong_ext.push_bytes(extension("link", b""))
+    push_checksum(mut sparse_wrong_ext, 20)
+    assert parse_err(sparse_wrong_ext.view_of()) == .Some(Error.BadPath { at: 12 })
+    let sparse_no_skip: Vec<u8> = index_header(1, 3)
+    sparse_no_skip.push_bytes(record("docs/", 1, MODE_DIR, 0, flags_for(5, 0, true), 0, true))
+    sparse_no_skip.push_bytes(extension("sdir", b""))
+    push_checksum(mut sparse_no_skip, 20)
+    assert parse_err(sparse_no_skip.view_of()) == .Some(Error.BadPath { at: 12 })
+    let sparse_file_mode: Vec<u8> = index_header(1, 3)
+    sparse_file_mode.push_bytes(record("docs/", 1, 0x81A4, 0, flags_for(5, 0, true), EXT_SKIP_WORKTREE, true))
+    sparse_file_mode.push_bytes(extension("sdir", b""))
+    push_checksum(mut sparse_file_mode, 20)
+    assert parse_err(sparse_file_mode.view_of()) == .Some(Error.BadPath { at: 12 })
+    let sparse_dotdot: Vec<u8> = index_header(1, 3)
+    sparse_dotdot.push_bytes(record("../", 1, MODE_DIR, 0, flags_for(3, 0, true), EXT_SKIP_WORKTREE, true))
+    sparse_dotdot.push_bytes(extension("sdir", b""))
+    push_checksum(mut sparse_dotdot, 20)
+    assert parse_err(sparse_dotdot.view_of()) == .Some(Error.BadPath { at: 12 })
+    let sparse_git: Vec<u8> = index_header(1, 3)
+    sparse_git.push_bytes(record(".git/", 1, MODE_DIR, 0, flags_for(5, 0, true), EXT_SKIP_WORKTREE, true))
+    sparse_git.push_bytes(extension("sdir", b""))
+    push_checksum(mut sparse_git, 20)
+    assert parse_err(sparse_git.view_of()) == .Some(Error.BadPath { at: 12 })
+    let sparse_trunc: Vec<u8> = index_header(1, 3)
+    sparse_trunc.push_bytes(record("docs/", 1, MODE_DIR, 0, flags_for(5, 0, true), EXT_SKIP_WORKTREE, true))
+    sparse_trunc.push_bytes(b"sdir")
+    sparse_trunc.push_u32_be(100)
+    push_checksum(mut sparse_trunc, 20)
+    assert parse_err(sparse_trunc.view_of()) == .Some(Error.BadExtension { at: 12 + 72 })
+    // An empty split-index replacement name (with zero length hint) is likewise deferred until
+    // extension framing and checksum verification, requiring `link` to report `UnsupportedExtension`.
+    let split_with_link: Vec<u8> = index_header(2, 2)
+    split_with_link.push_bytes(record("", 1, 0x81A4, 1, flags_for(0, 0, false), 0, false))
+    split_with_link.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false))
+    split_with_link.push_bytes(extension("link", b""))
+    push_checksum(mut split_with_link, 20)
+    assert parse_err(split_with_link.view_of()) == .Some(Error.UnsupportedExtension { code: signature("link") })
+    let split_last: u64 = split_with_link.len() - 1
+    split_with_link[split_last] = split_with_link[split_last] ^ 1u8
+    assert parse_err(split_with_link.view_of()) == .Some(Error.BadChecksum { at: split_last })
+    let split_no_link: Vec<u8> = index_header(1, 2)
+    split_no_link.push_bytes(record("", 1, 0x81A4, 1, flags_for(0, 0, false), 0, false))
+    push_checksum(mut split_no_link, 20)
+    assert parse_err(split_no_link.view_of()) == .Some(Error.BadPath { at: 12 })
+    let split_wrong_ext: Vec<u8> = index_header(1, 2)
+    split_wrong_ext.push_bytes(record("", 1, 0x81A4, 1, flags_for(0, 0, false), 0, false))
+    split_wrong_ext.push_bytes(extension("sdir", b""))
+    push_checksum(mut split_wrong_ext, 20)
+    assert parse_err(split_wrong_ext.view_of()) == .Some(Error.BadPath { at: 12 })
+    let split_bad_hint: Vec<u8> = index_header(1, 2)
+    split_bad_hint.push_bytes(record("", 1, 0x81A4, 1, flags_for(1, 0, false), 0, false))
+    split_bad_hint.push_bytes(extension("link", b""))
+    push_checksum(mut split_bad_hint, 20)
+    assert parse_err(split_bad_hint.view_of()) == .Some(Error.BadPath { at: 12 })
+    let split_v4_with_link: Vec<u8> = index_header(1, 4)
+    split_v4_with_link.push_bytes(record_v4(0, "", 1, 0x81A4, 1, flags_for(0, 0, false)))
+    split_v4_with_link.push_bytes(extension("link", b""))
+    push_checksum(mut split_v4_with_link, 20)
+    assert parse_err(split_v4_with_link.view_of()) == .Some(Error.UnsupportedExtension { code: signature("link") })
+    // When both deferred kinds appear, only the one missing its extension fails `BadPath`, and both
+    // extensions together surface the first refused signature.
+    let both_missing_link: Vec<u8> = index_header(2, 3)
+    both_missing_link.push_bytes(record("", 1, 0x81A4, 1, flags_for(0, 0, false), 0, false))
+    both_missing_link.push_bytes(record("docs/", 1, MODE_DIR, 0, flags_for(5, 0, true), EXT_SKIP_WORKTREE, true))
+    both_missing_link.push_bytes(extension("sdir", b""))
+    push_checksum(mut both_missing_link, 20)
+    assert parse_err(both_missing_link.view_of()) == .Some(Error.BadPath { at: 12 })
+    let both_missing_sdir: Vec<u8> = index_header(2, 3)
+    both_missing_sdir.push_bytes(record("", 1, 0x81A4, 1, flags_for(0, 0, false), 0, false))
+    both_missing_sdir.push_bytes(record("docs/", 1, MODE_DIR, 0, flags_for(5, 0, true), EXT_SKIP_WORKTREE, true))
+    both_missing_sdir.push_bytes(extension("link", b""))
+    push_checksum(mut both_missing_sdir, 20)
+    assert parse_err(both_missing_sdir.view_of()) == .Some(Error.BadPath { at: 12 + 64 })
+    let both_exts: Vec<u8> = index_header(2, 3)
+    both_exts.push_bytes(record("", 1, 0x81A4, 1, flags_for(0, 0, false), 0, false))
+    both_exts.push_bytes(record("docs/", 1, MODE_DIR, 0, flags_for(5, 0, true), EXT_SKIP_WORKTREE, true))
+    both_exts.push_bytes(extension("sdir", b""))
+    both_exts.push_bytes(extension("link", b""))
+    push_checksum(mut both_exts, 20)
+    assert parse_err(both_exts.view_of()) == .Some(Error.UnsupportedExtension { code: signature("sdir") })
+    // The scan walks past a refused block too, so a truncated one after it is BadExtension: a wrong
+    // checksum width is never reported as an unimplemented extension.
+    let trunc_after: Vec<u8> = index_header(1, 2)
+    trunc_after.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false))
+    trunc_after.push_bytes(extension("link", b""))
+    trunc_after.push_bytes(b"TREE")
+    trunc_after.push_u32_be(100)
+    push_checksum(mut trunc_after, 20)
+    assert parse_err(trunc_after.view_of()) == .Some(Error.BadExtension { at: 12 + 72 })
+    // Every truncation of a valid buffer is a refusal, never a trap.
+    let cut: u64 = 0
+    while cut < good.len() {
+        assert parse_err(good.view_of()[0..cut]) is .Some(_)
+        cut += 1
+    }
+    // Every single-byte corruption is a typed refusal, never a trap or silent pass.
+    let at: u64 = 0
+    while at < good.len() {
+        good[at] = good[at] ^ 0x5A
+        assert parse_err(good.view_of()) is .Some(_)
+        good[at] = good[at] ^ 0x5A
+        at += 1
+    }
+}
+
+test "index paths that could leave the worktree are refused" {
+    for bad: str in [
+        "../escape", "../../../../etc/passwd", "a/../../etc/passwd", "/etc/passwd",
+        "a//b", "a/./b", "a/..", "a/", "C:/Windows/win.ini", "a\\..\\b",
+        ".git", "a/.git/config", "a/.git",
+    ] {
+        let buf: Vec<u8> = index_header(1, 2)
+        buf.push_bytes(record(bad.clone(), 1, 0x81A4, 1, flags_for(bad.len, 0, false), 0, false))
+        push_checksum(mut buf, 20)
+        assert parse_err(buf.view_of()) == .Some(Error.BadPath { at: 12 })
+    }
+    assert path_safe("dir/a.txt") && path_safe("...") && path_safe("a/b.")
+    assert path_safe(".gitignore") && path_safe(".gitx") && path_safe(".GIT")
+    assert !path_safe([46u8, 46u8]) && !path_safe([97u8, 0u8, 98u8])
+}
+
+test "a one-bit change to the trailing checksum is refused" {
+    let buf: Vec<u8> = index_header(1, 2)
+    buf.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false))
+    push_checksum(mut buf, 20)
+    let at: u64 = buf.len() - 1u64
+    buf[at] = buf[at] ^ 1u8
+    assert parse_err(buf.view_of()) == .Some(Error.BadChecksum { at: at })
+    // The payload is covered too: a flipped stat word is not a silently accepted index.
+    let body: Vec<u8> = index_header(1, 2)
+    body.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false))
+    push_checksum(mut body, 20)
+    body[12] = body[12] ^ 1u8
+    let payload_refused: bool = try {
+        let _ = parse(body.view_of())?; false
+    } catch {
+        Error.BadChecksum { .. } => true,
+        _ => { assert false; false },
+    }
+    assert payload_refused
+}
+
+/// [[parse_with]] with only the hash layout forced, so a test can see the other layout's refusal.
+priv fn parse_err_sized(bytes: [u8], object: git.ObjectFormat) -> Option<Error> {
+    try { let _ = parse_with(bytes, Options { object: object })?; .None } catch { e => .Some(e) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Repository paths on both host flavors
+// ---------------------------------------------------------------------------------------------
+
+test "path helpers climb, join and compare through drive letters and both separators" {
+    let win: std.path.PathFlavor = std.path.PathFlavor.Windows
+    assert std.path.is_abs_in(win, "C:\\a\\b")
+    assert std.path.is_abs_in(win, "C:/a/b")
+    assert std.path.is_abs_in(win, "\\\\srv\\share\\a")
+    assert !std.path.is_abs_in(win, "a\\b")
+    assert !std.path.is_abs_in(win, "C:a")
+    assert parent_dir_in(win, "C:\\a\\b") is .Some(up) && up == "C:\\a"
+    assert parent_dir_in(win, "C:\\a") is .Some(root_drive) && root_drive == "C:\\"
+    assert parent_dir_in(win, "C:\\") is .None
+    assert std.path.relative_in(win, "C:\\a", "C:\\a\\b") == "b"
+    assert prefix_below_in(win, "C:\\a", "C:\\a\\b") == "b/"
+    assert prefix_below_in(win, "C:\\a", "C:\\a") == ""
+    assert anchored_path_in(win, "C:\\repo\\.git", "..\\wt") == "C:\\repo\\wt"
+    let posix: std.path.PathFlavor = std.path.PathFlavor.Posix
+    assert parent_dir_in(posix, "/a/b") is .Some(up) && up == "/a"
+    assert parent_dir_in(posix, "/") is .None
+    assert prefix_below_in(posix, "/a", "/a/b") == "b/"
+    assert anchored_path_in(posix, "/repo/.git", "../wt") == "/repo/wt"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real repositories
+// ---------------------------------------------------------------------------------------------
+
+/// The `git` program: `GIT` when set, otherwise `git` from `PATH`.
+priv fn git_program() -> str needs { std.sys.Env } {
+    std.sys.Env.var("GIT") ?? "git"
+}
+
+/// Runs git in `dir`, answering its output whether it succeeded or not.
+priv fn git_run(dir: str, words: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(git_program())
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for w in words { std.sys.arg(mut cmd, w) }
+    std.sys.Process.run_status(cmd)?
+}
+
+/// Runs git and asserts a zero exit, printing stderr when it did not.
+priv fn git_ok(dir: str, words: Vec<str>) -> std.sys.Output needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let out: std.sys.Output = git_run(dir, words)?
+    if out.status != .Code(0) { std.sys.Stdio.eprintln("git failed: ${out.stderr}") }
+    assert out.status == .Code(0)
+    out
+}
+
+/// Runs git and captures its stdout byte for byte, asserting a zero exit.
+priv fn git_bytes_ok(dir: str, words: Vec<str>) -> std.sys.BytesOutput needs { std.test.Asserts, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(git_program())
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for w in words { std.sys.arg(mut cmd, w) }
+    let out: std.sys.BytesOutput = std.sys.run_bytes(cmd, 0u64)?
+    assert out.status == .Code(0)
+    out
+}
+
+/// The NUL-terminated listed paths, matching what `git ls-files -z` writes.
+priv fn listed_z(ix: Index, prefix: str, opts: Options) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for l in ix.list(prefix, opts) {
+        out.push_bytes(l.path(ix))
+        out.push(0u8)
+    }
+    out
+}
+
+/// The NUL-terminated tracked paths, matching what `git ls-files -z` writes.
+priv fn joined_z(paths: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in paths {
+        let bytes: Vec<u8> = std.bytes.of_str(p)
+        out.push_bytes(bytes.view_of())
+        out.push(0u8)
+    }
+    out
+}
+
+/// Requests index format `version` and checks both `listed_z` and `joined_z` against
+/// `git ls-files -z` byte for byte at the repository root and its `dir` subdirectory.
+priv fn check_index_z(repo: str, version: u32) needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.Malformed, std.sys.IoError } {
+    let _ = git_ok(repo.clone(), ["update-index", "--index-version", "${version}"])?
+    let opened: (git.Repo, Index) = open_with(repo.clone(), Options.all())?
+    assert opened.1.version == version
+    let root_got: Vec<u8> = listed_z(opened.1, opened.0.prefix.clone(), Options.all())
+    let root_want: std.sys.BytesOutput = git_bytes_ok(repo.clone(), ["ls-files", "-z"])?
+    assert std.bytes.eq(root_got.view_of(), root_want.stdout.view_of())
+    let under_got: Vec<u8> = joined_z(tracked_under(repo.clone(), Options.all())?)
+    assert std.bytes.eq(under_got.view_of(), root_want.stdout.view_of())
+    let sub: str = std.path.join(repo, "dir")
+    let sub_opened: (git.Repo, Index) = open_with(sub.clone(), Options.all())?
+    assert sub_opened.0.prefix == "dir/"
+    let sub_got: Vec<u8> = listed_z(sub_opened.1, sub_opened.0.prefix.clone(), Options.all())
+    let sub_want: std.sys.BytesOutput = git_bytes_ok(sub.clone(), ["ls-files", "-z"])?
+    assert std.bytes.eq(sub_got.view_of(), sub_want.stdout.view_of())
+    let sub_under: Vec<u8> = joined_z(tracked_under(sub, Options.all())?)
+    assert std.bytes.eq(sub_under.view_of(), sub_want.stdout.view_of())
+}
+
+/// Writes `text` to `dir/rel`, creating the parent directories.
+priv fn write_file_in(dir: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = std.path.join(dir, rel)
+    let parent: str = std.path.parent(path.clone()) ?? dir.clone()
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// Commits everything with a test identity, so no repository needs global config.
+priv fn commit_all(dir: str, message: str) needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = git_ok(dir, ["add", "-A"])?
+    let _ = git_ok(dir, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", message.clone()])?
+}
+
+/// The newline-separated paths of a list, matching what `git ls-files` writes.
+priv fn joined(paths: Vec<str>) -> str {
+    let out: str = ""
+    for p in paths {
+        out.push(p)
+        out.push("\n")
+    }
+    out
+}
+
+/// A fresh repository with `files` staged files spread over four directories.
+priv fn seed_repo(repo: str, files: u64) needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = git_ok(repo, ["init", "-q"])?
+    let i: u64 = 0
+    while i < files {
+        let rel: str = "dir${i % 4}/file${i}.txt"
+        write_file_in(repo, rel, "body $i\n")?
+        i += 1
+    }
+    commit_all(repo, "seed")?
+}
+
+test "a v2 index lists exactly what git ls-files prints" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-v2")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let repo: str = std.r#test.TempDir.path(td)
+        seed_repo(repo, 12)?
+        write_file_in(repo, "sp ace.txt", "s")?
+        write_file_in(repo, "dir/deep/nested.txt", "n")?
+        let _ = git_ok(repo, ["add", "-A"])?
+        let opened: (git.Repo, Index) = open_with(repo, Options.all())?
+        assert opened.1.version == 2
+        let expected: str = git_ok(repo, ["ls-files"])?.stdout
+        assert joined(tracked_under(repo, Options.all())?) == expected
+        assert std.text.contains(expected, "dir/deep/nested.txt\n")
+        assert std.text.contains(expected, "sp ace.txt\n")
+    }
+}
+
+test "a v3 index matches git ls-files with an intent-to-add and a skip-worktree entry" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-v3")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let repo: str = std.r#test.TempDir.path(td)
+        seed_repo(repo, 2)?
+        write_file_in(repo, "new.txt", "new")?
+        let _ = git_ok(repo, ["add", "-N", "new.txt"])?
+        let _ = git_ok(repo, ["update-index", "--skip-worktree", "dir0/file0.txt"])?
+        let opened: (git.Repo, Index) = open_with(repo, Options.all())?
+        assert opened.1.version == 3
+        assert entry_has_flag(opened.1, "new.txt", EXT_INTENT_TO_ADD)
+        assert entry_has_flag(opened.1, "dir0/file0.txt", EXT_SKIP_WORKTREE)
+        let expected: str = git_ok(repo, ["ls-files"])?.stdout
+        assert joined(tracked_under(repo, Options.all())?) == expected
+        let no_ita: Vec<str> = tracked_under(repo, Options { include_intent_to_add: false })?
+        assert joined(no_ita) == "dir0/file0.txt\ndir1/file1.txt\n"
+        let no_skip: Vec<str> = tracked_under(repo, Options { include_skip_worktree: false })?
+        assert joined(no_skip) == "dir1/file1.txt\nnew.txt\n"
+    }
+}
+
+test "a v4 prefix-compressed index lists exactly what git ls-files prints" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-v4")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let repo: str = std.r#test.TempDir.path(td)
+        seed_repo(repo, 40)?
+        let _ = git_ok(repo, ["update-index", "--index-version", "4"])?
+        let opened: (git.Repo, Index) = open_with(repo, Options.all())?
+        assert opened.1.version == 4
+        let expected: str = git_ok(repo, ["ls-files"])?.stdout
+        assert joined(tracked_under(repo, Options.all())?) == expected
+    }
+}
+
+test "path edge cases match git ls-files -z in v2, v3 and v4, at the root and a subdirectory" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-z")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let repo: str = std.r#test.TempDir.path(td)
+        let _ = git_ok(repo, ["init", "-q"])?
+        write_file_in(repo, "dir/a file.txt", "a")?
+        write_file_in(repo, "dir/-leading.txt", "d")?
+        write_file_in(repo, "dir/nested/deep/path/with/a/long leaf name that crosses find thresholds.txt", "l")?
+        write_file_in(repo, "dir2/sibling.txt", "s")?
+        if std.os.target_os() != 2u8 {
+            write_file_in(repo, "dir/tab\tname.txt", "t")?
+            write_file_in(repo, "dir/line\nbreak.txt", "n")?
+            write_file_in(repo, "dir/quote\"name.txt", "q")?
+        }
+        commit_all(repo.clone(), "edge paths")?
+        check_index_z(repo.clone(), 2)?
+        write_file_in(repo.clone(), "dir/intent.txt", "i")?
+        let _ = git_ok(repo.clone(), ["add", "-N", "dir/intent.txt"])?
+        let _ = git_ok(repo.clone(), ["update-index", "--skip-worktree", "dir/a file.txt"])?
+        check_index_z(repo.clone(), 3)?
+        check_index_z(repo, 4)?
+    }
+}
+
+test "a linked worktree reads its own index and a subdirectory filters to its prefix" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-wt")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = std.r#test.TempDir.join(td, "repo")?
+        let wt: str = std.r#test.TempDir.join(td, "wt")?
+        std.sys.Fs.make_dir_all(root.clone())?
+        let _ = git_ok(root.clone(), ["init", "-q"])?
+        write_file_in(root.clone(), "base.txt", "base")?
+        write_file_in(root.clone(), "sub/root-only.txt", "r")?
+        commit_all(root.clone(), "base")?
+        let _ = git_ok(root.clone(), ["worktree", "add", "-q", wt.clone(), "-b", "feat"])?
+        write_file_in(wt.clone(), "only-in-wt.txt", "w")?
+        write_file_in(wt.clone(), "sub/inside.txt", "i")?
+        let _ = git_ok(wt.clone(), ["add", "-A"])?
+        let repo: git.Repo = resolve(wt.clone())?
+        assert repo.prefix == ""
+        assert repo.git_dir != repo.common_dir
+        assert std.text.contains(repo.git_dir, "worktrees")
+        assert joined(tracked_under(wt.clone(), Options.all())?) == git_ok(wt.clone(), ["ls-files"])?.stdout
+        let sub: str = std.path.join(wt.clone(), "sub")
+        let sub_repo: git.Repo = resolve(sub.clone())?
+        assert sub_repo.prefix == "sub/"
+        assert joined(tracked_under(sub.clone(), Options.all())?) == git_ok(sub.clone(), ["ls-files"])?.stdout
+        assert joined(tracked_under(sub, Options.all())?) == "inside.txt\nroot-only.txt\n"
+        assert !std.text.contains(joined(tracked_under(sub.clone(), Options.all())?), "only-in-wt.txt")
+    }
+}
+
+test "an unmerged path keeps every stage under All and none under Stage0" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-conflict")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let repo: str = std.r#test.TempDir.path(td)
+        let _ = git_ok(repo, ["init", "-q"])?
+        write_file_in(repo, "a.txt", "base")?
+        write_file_in(repo, "b.txt", "b")?
+        commit_all(repo, "base")?
+        let base: str = std.text.trim(git_ok(repo, ["rev-parse", "--abbrev-ref", "HEAD"])?.stdout)
+        let _ = git_ok(repo, ["checkout", "-q", "-b", "side"])?
+        write_file_in(repo, "a.txt", "side")?
+        let _ = git_ok(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "side"])?
+        let _ = git_ok(repo, ["checkout", "-q", base.clone()])?
+        write_file_in(repo, "a.txt", "main")?
+        let _ = git_ok(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "main"])?
+        let merge: std.sys.Output = git_run(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "merge", "side"])?
+        assert merge.status == .Code(1)
+        let all: (git.Repo, Index) = open_with(repo, Options.all())?
+        assert stage_count(all.1, "a.txt") == 3
+        assert joined(tracked_under(repo, Options.all())?) == git_ok(repo, ["ls-files"])?.stdout
+        assert joined(tracked_under(repo, Options.default())?) == "b.txt\n"
+    }
+}
+
+test "a repository that never staged anything lists no files" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-empty")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let repo: str = std.r#test.TempDir.path(td)
+        let _ = git_ok(repo, ["init", "-q"])?
+        assert tracked_under(repo, Options.default())?.len() == 0
+        assert open_with(repo, Options.default())?.1.is_empty()
+    }
+}
+
+/// Creates `link` as a symbolic link to `target` with the host's `ln`, answering whether it
+/// succeeded. The tests skip where `ln` is absent (Windows).
+priv fn make_symlink(target: str, link: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("ln")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, target)
+    std.sys.arg(mut cmd, link)
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    out.status == .Code(0)
+}
+
+test "a .git symlink to a directory resolves like a .git directory" {
+    provide { std.sys.Host } {
+        if std.os.target_os() != 2u8 {
+            assert std.os.target_os() != 2u8
+            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-symlink")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let repo: str = std.path.join(std.r#test.TempDir.path(td), "repo")
+            std.sys.Fs.make_dir_all(repo.clone())?
+            let _ = git_ok(repo.clone(), ["init", "-q"])?
+            write_file_in(repo.clone(), "base.txt", "base")?
+            commit_all(repo.clone(), "base")?
+            let meta: str = std.path.join(std.r#test.TempDir.path(td), "meta")
+            std.sys.Fs.rename(std.path.join(repo.clone(), ".git"), meta.clone())?
+            assert make_symlink(meta, std.path.join(repo.clone(), ".git"))?
+            let found: git.Repo = resolve(repo.clone())?
+            assert found.git_dir == std.path.join(repo.clone(), ".git")
+            assert found.common_dir == found.git_dir
+            assert joined(tracked_under(repo, Options.all())?) == "base.txt\n"
+        } else {
+            // No ln on Windows; assert the skip itself so the test never passes silently.
+            assert std.os.target_os() == 2u8
+        }
+    }
+}
+
+/// Whether resolving `start` fails with `Error.BadGitFile`; any other failure, including a leaked
+/// `std.sys.IoError`, answers `false`.
+priv fn resolve_is_bad_gitfile(start: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = resolve(start)?
+        false
+    } catch {
+        Error.BadGitFile => true,
+        Error.NotARepo => false,
+        Error.TooShort { .. } => false,
+        Error.BadMagic => false,
+        Error.UnsupportedVersion { .. } => false,
+        Error.Truncated { .. } => false,
+        Error.BadEntry { .. } => false,
+        Error.BadPath { .. } => false,
+        Error.BadExtension { .. } => false,
+        Error.BadChecksum { .. } => false,
+        Error.UnsupportedExtension { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "a dangling .git symlink and one to a file are BadGitFile, never a leaked IoError" {
+    provide { std.sys.Host } {
+        if std.os.target_os() != 2u8 {
+            assert std.os.target_os() != 2u8
+            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-badlink")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let base: str = std.r#test.TempDir.path(td)
+            let repo: str = std.path.join(base.clone(), "repo")
+            std.sys.Fs.make_dir_all(repo.clone())?
+            let dot_git: str = std.path.join(repo.clone(), ".git")
+            // A link whose target does not exist: `resolve` folds the missing name instead of
+            // failing, so only the stat below can turn it into BadGitFile rather than NotFound.
+            assert make_symlink("missing-git-dir", dot_git.clone())?
+            assert resolve_is_bad_gitfile(repo.clone())
+            // A link to a regular file, here a `gitdir:` pointer, is not a git directory either.
+            std.sys.Fs.remove(dot_git.clone())?
+            let gitfile: str = std.path.join(base.clone(), "gitfile")
+            std.sys.Fs.write(gitfile.clone(), std.bytes.of_str("gitdir: /nowhere\n"))?
+            assert make_symlink(gitfile, dot_git.clone())?
+            assert resolve_is_bad_gitfile(repo.clone())
+        } else {
+            // No ln on Windows; assert the skip itself so the test never passes silently.
+            assert std.os.target_os() == 2u8
+        }
+    }
+}
+
+test "a relative commondir behind a .git symlink anchors to the resolved target" {
+    provide { std.sys.Host } {
+        if std.os.target_os() != 2u8 {
+            assert std.os.target_os() != 2u8
+            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-commondir")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let base: str = std.r#test.TempDir.path(td)
+            let repo: str = std.path.join(base.clone(), "repo")
+            let meta: str = std.path.join(base.clone(), "meta")
+            let shared: str = std.path.join(base.clone(), "shared")
+            std.sys.Fs.make_dir_all(repo.clone())?
+            std.sys.Fs.make_dir_all(meta.clone())?
+            std.sys.Fs.make_dir_all(shared)?
+            write_file_in(meta.clone(), "commondir", "../shared\n")?
+            assert make_symlink(meta.clone(), std.path.join(repo.clone(), ".git"))?
+            let found: git.Repo = resolve(repo.clone())?
+            // A relative `commondir` is relative to the directory the link names, so anchoring it
+            // to the link's own `.git` would answer `repo/shared` instead of `meta/../shared`.
+            let real_meta: str = std.sys.Fs.resolve(meta.clone())?
+            assert found.common_dir == std.path.normalize(std.path.join(real_meta, "../shared"))
+            assert found.common_dir != std.path.join(repo.clone(), "shared")
+        } else {
+            // No ln on Windows; assert the skip itself so the test never passes silently.
+            assert std.os.target_os() == 2u8
+        }
+    }
+}
+
+test "a SHA-256 repository lists exactly what git ls-files prints, in v2 and v4" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-sha256")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let repo: str = std.r#test.TempDir.path(td)
+        // A git older than 2.29 has no SHA-256 repositories; skip only on an unsupported-format refusal.
+        let init: std.sys.Output = git_run(repo, ["init", "-q", "--object-format=sha256"])?
+        if init.status == .Code(0) {
+            write_file_in(repo, "dir/a.txt", "a")?
+            write_file_in(repo, "b.txt", "b")?
+            commit_all(repo, "seed")?
+            let opened: (git.Repo, Index) = open_with(repo, Options.all())?
+            assert opened.1.object is git.ObjectFormat.Sha256
+            assert opened.1.version == 2
+            assert joined(tracked_under(repo, Options.all())?) == git_ok(repo, ["ls-files"])?.stdout
+            let _ = git_ok(repo, ["update-index", "--index-version", "4"])?
+            let v4: (git.Repo, Index) = open_with(repo, Options.all())?
+            assert v4.1.object is git.ObjectFormat.Sha256
+            assert v4.1.version == 4
+            assert joined(tracked_under(repo, Options.all())?) == git_ok(repo, ["ls-files"])?.stdout
+        } else {
+            let err: str = std.text.ascii_lower_str(init.stderr)
+            let unsupported: bool = (std.text.contains(err, "unknown option") && std.text.contains(err, "object-format"))
+                || std.text.contains(err, "unknown hash algorithm")
+                || std.text.contains(err, "invalid object format")
+                || std.text.contains(err, "unsupported object format")
+            if !unsupported { std.sys.Stdio.eprintln("git failed: ${init.stderr}") }
+            assert unsupported
+        }
+    }
+}
+
+test "a directory with no repository above it fails NotARepo" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-norepo")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let start: str = std.r#test.TempDir.path(td)
+        let not_repo: bool = try { let _ = resolve(start)?; false } catch {
+            Error.NotARepo => true,
+            Error.TooShort { .. } => false,
+            Error.BadMagic => false,
+            Error.UnsupportedVersion { .. } => false,
+            Error.Truncated { .. } => false,
+            Error.BadEntry { .. } => false,
+            Error.BadPath { .. } => false,
+            Error.BadExtension { .. } => false,
+            Error.BadChecksum { .. } => false,
+            Error.UnsupportedExtension { .. } => false,
+            Error.BadGitFile => false,
+            std.sys.IoError { .. } => false,
+        }
+        assert not_repo
+    }
+}
+test "Darwin APFS case and NFC/NFD directory spellings match git ls-files" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-apfs")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let repo: str = std.r#test.TempDir.path(td)
+        let _ = git_ok(repo, ["init", "-q"])?
+        // 1. Mixed-case directory opened in lowercase (`Folder` -> `folder`).
+        write_file_in(repo, "Folder/leaf.txt", "case")?
+        // 2. NFC directory on disk (`Café`) opened in NFD (`Cafe\u0301`).
+        write_file_in(repo, "Caf\u{e9}/leaf.txt", "nfc")?
+        // 3. Physically NFD directory on disk (`Re\u0301sume\u0301`), which macOS Git's default
+        //    `core.precomposeUnicode = true` records as NFC (`Résumé`) in `.git/index`.
+        write_file_in(repo, "Re\u{301}sume\u{301}/leaf.txt", "nfd")?
+        commit_all(repo, "seed")?
+
+        let lower_dir: str = std.path.join(repo, "folder")
+        assert joined(tracked_under(lower_dir, Options.all())?) == git_ok(lower_dir, ["ls-files"])?.stdout
+        assert joined(tracked_under(lower_dir, Options.all())?) == "leaf.txt\n"
+
+        let nfd_of_nfc: str = std.path.join(repo, "Cafe\u{301}")
+        assert joined(tracked_under(nfd_of_nfc, Options.all())?) == git_ok(nfd_of_nfc, ["ls-files"])?.stdout
+        assert joined(tracked_under(nfd_of_nfc, Options.all())?) == "leaf.txt\n"
+
+        let nfd_on_disk: str = std.path.join(repo, "Re\u{301}sume\u{301}")
+        assert joined(tracked_under(nfd_on_disk, Options.all())?) == git_ok(nfd_on_disk, ["ls-files"])?.stdout
+        assert joined(tracked_under(nfd_on_disk, Options.all())?) == "leaf.txt\n"
+
+        let nfc_of_nfd: str = std.path.join(repo, "R\u{e9}sum\u{e9}")
+        assert joined(tracked_under(nfc_of_nfd, Options.all())?) == git_ok(nfc_of_nfd, ["ls-files"])?.stdout
+        assert joined(tracked_under(nfc_of_nfd, Options.all())?) == "leaf.txt\n"
+
+        // 4. Repository with `core.precomposeUnicode = false` (NFD stored in index), queried in NFC.
+        let td2: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-apfs-nopre")?
+        defer { std.r#test.TempDir.close_quiet(move td2) }
+        let repo2: str = std.r#test.TempDir.path(td2)
+        let _ = git_ok(repo2, ["init", "-q"])?
+        let _ = git_ok(repo2, ["config", "core.precomposeUnicode", "false"])?
+        write_file_in(repo2, "Re\u{301}sume\u{301}/leaf.txt", "nfd-raw")?
+        commit_all(repo2, "seed")?
+        let nfc_query2: str = std.path.join(repo2, "R\u{e9}sum\u{e9}")
+        assert joined(tracked_under(nfc_query2, Options.all())?) == git_ok(nfc_query2, ["ls-files"])?.stdout
+        assert joined(tracked_under(nfc_query2, Options.all())?) == "leaf.txt\n"
+    }
+}
+
+/// Whether opening `start` fails with `Error.BadGitFile` rather than succeeding (e.g. `Index.empty`)
+/// or leaking another error.
+priv fn open_is_bad_gitfile(start: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = open_with(start, Options.all())?
+        false
+    } catch {
+        Error.BadGitFile => true,
+        Error.NotARepo => false,
+        Error.TooShort { .. } => false,
+        Error.BadMagic => false,
+        Error.UnsupportedVersion { .. } => false,
+        Error.Truncated { .. } => false,
+        Error.BadEntry { .. } => false,
+        Error.BadPath { .. } => false,
+        Error.BadExtension { .. } => false,
+        Error.BadChecksum { .. } => false,
+        Error.UnsupportedExtension { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "SHA-256 checksum and extension refusals surface under Auto and verify checksum before extensions" {
+    // Valid SHA-256 indexes (1 entry and 0 entries) with a mandatory `link` extension surface
+    // `UnsupportedExtension` instead of a bogus SHA-1 layout error.
+    let s256_link: Vec<u8> = index_header(1, 2)
+    s256_link.push_bytes(record_sha256("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false)))
+    s256_link.push_bytes(extension("link", b""))
+    push_checksum(mut s256_link, 32)
+    assert parse_err(s256_link.view_of()) == .Some(Error.UnsupportedExtension { code: signature("link") })
+
+    let s256_empty_link: Vec<u8> = index_header(0, 2)
+    s256_empty_link.push_bytes(extension("sdir", b""))
+    push_checksum(mut s256_empty_link, 32)
+    assert parse_err(s256_empty_link.view_of()) == .Some(Error.UnsupportedExtension { code: signature("sdir") })
+
+    // Flipping the checksum of a mandatory-extension index reports `BadChecksum` before
+    // `UnsupportedExtension` in both SHA-1 and SHA-256 (Auto and forced).
+    let s1_link_bad: Vec<u8> = index_header(1, 2)
+    s1_link_bad.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false))
+    s1_link_bad.push_bytes(extension("link", b""))
+    push_checksum(mut s1_link_bad, 20)
+    let s1_last: u64 = s1_link_bad.len() - 1u64
+    s1_link_bad[s1_last] = s1_link_bad[s1_last] ^ 1u8
+    assert parse_err(s1_link_bad.view_of()) == .Some(Error.BadChecksum { at: s1_last })
+
+    let s256_link_bad: Vec<u8> = s256_link.clone()
+    let s256_last: u64 = s256_link_bad.len() - 1u64
+    s256_link_bad[s256_last] = s256_link_bad[s256_last] ^ 1u8
+    assert parse_err(s256_link_bad.view_of()) == .Some(Error.BadChecksum { at: s256_last })
+    assert parse_err_sized(s256_link_bad.view_of(), git.ObjectFormat.Sha256) == .Some(Error.BadChecksum { at: s256_last })
+
+    // SHA-256 checksum mismatch (1 entry and 0 entries, checksum flip and payload flip) under Auto.
+    let s256_bad: Vec<u8> = index_header(1, 2)
+    s256_bad.push_bytes(record_sha256("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false)))
+    push_checksum(mut s256_bad, 32)
+    let bad_at: u64 = s256_bad.len() - 1u64
+    s256_bad[bad_at] = s256_bad[bad_at] ^ 1u8
+    assert parse_err(s256_bad.view_of()) == .Some(Error.BadChecksum { at: bad_at })
+
+    let s256_body: Vec<u8> = index_header(1, 2)
+    s256_body.push_bytes(record_sha256("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false)))
+    push_checksum(mut s256_body, 32)
+    // Truncated checksum (31 bytes instead of 32) is refused.
+    assert parse_err(s256_body.view_of()[0..s256_body.len() - 1u64]) is .Some(_)
+    s256_body[12] = s256_body[12] ^ 1u8
+    assert parse_err(s256_body.view_of()) is .Some(Error.BadChecksum { .. })
+
+    let s256_empty_bad: Vec<u8> = index_header(0, 2)
+    push_checksum(mut s256_empty_bad, 32)
+    let empty_last: u64 = s256_empty_bad.len() - 1u64
+    s256_empty_bad[empty_last] = s256_empty_bad[empty_last] ^ 1u8
+    assert parse_err(s256_empty_bad.view_of()) == .Some(Error.BadChecksum { at: empty_last })
+
+    // A 1-entry SHA-256 index with an overrun extension surfaces `BadExtension`.
+    let s256_overrun: Vec<u8> = index_header(1, 2)
+    s256_overrun.push_bytes(record_sha256("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false)))
+    s256_overrun.push_bytes(b"TREE")
+    s256_overrun.push_u32_be(1000)
+    push_checksum(mut s256_overrun, 32)
+    assert parse_err(s256_overrun.view_of()) == .Some(Error.BadExtension { at: 12 + 80 })
+
+    // A 44-byte 0-entry SHA-1 index with a malformed 12-byte extension and valid SHA-1 checksum
+    // keeps `BadExtension` instead of being misreported as a SHA-256 `BadChecksum`.
+    let s1_empty_bad_ext: Vec<u8> = index_header(0, 2)
+    s1_empty_bad_ext.push_bytes(b"TREE")
+    s1_empty_bad_ext.push_u32_be(1000)
+    s1_empty_bad_ext.push_bytes(b"ABCD")
+    push_checksum(mut s1_empty_bad_ext, 20)
+    assert parse_err(s1_empty_bad_ext.view_of()) == .Some(Error.BadExtension { at: 12 })
+
+    // Multiple optional uppercase extensions remain accepted in both layouts.
+    let s256_opt: Vec<u8> = index_header(1, 2)
+    s256_opt.push_bytes(record_sha256("a.txt", 1, 0x81A4, 1, flags_for(5, 0, false)))
+    s256_opt.push_bytes(extension("TREE", b""))
+    s256_opt.push_bytes(extension("REUC", b""))
+    s256_opt.push_bytes(extension("EOIE", b""))
+    push_checksum(mut s256_opt, 32)
+    assert parse(s256_opt.view_of())?.object is git.ObjectFormat.Sha256
+}
+
+test "reserved extended flag bits are refused while valid v3 and v4 flags are accepted" {
+    for bad_ext in [0x8000u16, 0x1000u16, 0x0001u16, 0x9FFFu16, EXT_SKIP_WORKTREE | 0x0001u16, EXT_INTENT_TO_ADD | 0x8000u16] {
+        let v3: Vec<u8> = index_header(1, 3)
+        v3.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5, 0, true), bad_ext, true))
+        push_checksum(mut v3, 20)
+        assert parse_err(v3.view_of()) == .Some(Error.BadEntry { at: 12 })
+
+        let v4: Vec<u8> = index_header(1, 4)
+        v4.push_bytes(record_v4(0, "a.txt", 1, 0x81A4, 1, flags_for(5, 0, true), .Some(bad_ext)))
+        push_checksum(mut v4, 20)
+        assert parse_err(v4.view_of()) == .Some(Error.BadEntry { at: 12 })
+    }
+
+    // A SHA-256 v3 index with a reserved extended bit and valid checksum surfaces `BadEntry` under Auto.
+    let s256_v3: Vec<u8> = index_header(1, 3)
+    s256_v3.push_bytes(record_oid_bytes(b"a.txt", 32, 1, 0x81A4, 1, flags_for(5, 0, true), 0x0001, true))
+    push_checksum(mut s256_v3, 32)
+    assert parse_err(s256_v3.view_of()) == .Some(Error.BadEntry { at: 12 })
+
+    for good_ext in [0u16, EXT_INTENT_TO_ADD, EXT_SKIP_WORKTREE, EXT_INTENT_TO_ADD | EXT_SKIP_WORKTREE] {
+        let v3: Vec<u8> = index_header(1, 3)
+        v3.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5, 0, true), good_ext, true))
+        push_checksum(mut v3, 20)
+        assert entry_at(parse(v3.view_of())?, 0).extended == good_ext
+
+        let v4: Vec<u8> = index_header(1, 4)
+        v4.push_bytes(record_v4(0, "a.txt", 1, 0x81A4, 1, flags_for(5, 0, true), .Some(good_ext)))
+        push_checksum(mut v4, 20)
+        assert entry_at(parse(v4.view_of())?, 0).extended == good_ext
+    }
+}
+
+test "path slab rejects reconstructed bytes beyond 256 MiB" {
+    check_path(MAX_PATH_SLAB_BYTES - 1u64, 1u64, flags_for(1u64, 0u8, false), 77u64)?
+    let over: Option<Error> = try { check_path(MAX_PATH_SLAB_BYTES - 1u64, 2u64, flags_for(2u64, 0u8, false), 88u64)?; .None } catch { e => .Some(e) }
+    assert over == .Some(Error.BadPath { at: 88u64 })
+    let past: Option<Error> = try { check_path(MAX_PATH_SLAB_BYTES + 1u64, 0u64, flags_for(0u64, 0u8, false), 99u64)?; .None } catch { e => .Some(e) }
+    assert past == .Some(Error.BadPath { at: 99u64 })
+}
+
+test "saturated 0xFFF name-length hint rejects short paths and accepts 4095 and 4096 bytes" {
+    let p_4094: str = std.text.repeat("a", 4094)
+    let p_4095: str = std.text.repeat("a", 4095)
+    let p_4096: str = std.text.repeat("a", 4096)
+
+    for short_p in ["a.txt", p_4094.clone()] {
+        let v2: Vec<u8> = index_header(1, 2)
+        v2.push_bytes(record(short_p, 1, 0x81A4, 1, FLAG_NAME_MASK, 0, false))
+        push_checksum(mut v2, 20)
+        assert parse_err(v2.view_of()) == .Some(Error.BadPath { at: 12 })
+
+        let v3: Vec<u8> = index_header(1, 3)
+        v3.push_bytes(record(short_p, 1, 0x81A4, 1, FLAG_NAME_MASK | FLAG_EXTENDED, 0, true))
+        push_checksum(mut v3, 20)
+        assert parse_err(v3.view_of()) == .Some(Error.BadPath { at: 12 })
+
+        let v4: Vec<u8> = index_header(1, 4)
+        v4.push_bytes(record_v4(0, short_p, 1, 0x81A4, 1, FLAG_NAME_MASK))
+        push_checksum(mut v4, 20)
+        assert parse_err(v4.view_of()) == .Some(Error.BadPath { at: 12 })
+    }
+
+    let s256_short: Vec<u8> = index_header(1, 2)
+    s256_short.push_bytes(record_sha256("a.txt", 1, 0x81A4, 1, FLAG_NAME_MASK))
+    push_checksum(mut s256_short, 32)
+    assert parse_err(s256_short.view_of()) == .Some(Error.BadPath { at: 12 })
+
+    // Non-saturated hint for a 4095-byte path is refused.
+    let under_hint: Vec<u8> = index_header(1, 2)
+    under_hint.push_bytes(record(p_4095.clone(), 1, 0x81A4, 1, 4094u16, 0, false))
+    push_checksum(mut under_hint, 20)
+    assert parse_err(under_hint.view_of()) == .Some(Error.BadPath { at: 12 })
+
+    // Exact 4095 (NAME_SATURATED) and 4096 (MAX_PATH) are accepted with 0xFFF in v2 and v4.
+    for long_p in [p_4095, p_4096] {
+        let v2: Vec<u8> = index_header(1, 2)
+        v2.push_bytes(record(long_p, 1, 0x81A4, 1, FLAG_NAME_MASK, 0, false))
+        push_checksum(mut v2, 20)
+        let ix_v2: Index = parse(v2.view_of())?
+        assert path_text(ix_v2, entry_at(ix_v2, 0))? == long_p
+
+        let v4: Vec<u8> = index_header(1, 4)
+        v4.push_bytes(record_v4(0, long_p, 1, 0x81A4, 1, FLAG_NAME_MASK))
+        push_checksum(mut v4, 20)
+        let ix_v4: Index = parse(v4.view_of())?
+        assert path_text(ix_v4, entry_at(ix_v4, 0))? == long_p
+    }
+}
+
+test "a .git file validates its target as a directory, handles CRLF/spaces, and rejects bad pointers" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-gitfile")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let base: str = std.r#test.TempDir.path(td)
+        let repo: str = std.path.join(base.clone(), "repo")
+        let meta: str = std.path.join(base.clone(), "meta")
+        let plain: str = std.path.join(base.clone(), "plain-file")
+        let dot_git: str = std.path.join(repo.clone(), ".git")
+        std.sys.Fs.make_dir_all(repo.clone())?
+        std.sys.Fs.make_dir_all(meta.clone())?
+        std.sys.Fs.write(plain.clone(), std.bytes.of_str("gitdir: ../meta\n"))?
+        let real_meta: str = std.sys.Fs.resolve(meta.clone())?
+
+        // Valid relative and absolute targets with LF, CRLF, CR, no newline, and double LF.
+        for valid in [
+            "gitdir: ../meta\n",
+            "gitdir: ../meta\r\n",
+            "gitdir: ../meta\r",
+            "gitdir: ../meta",
+            "gitdir: ../meta\n\n",
+            "gitdir: ${meta}\n",
+            "gitdir: ${meta}\r\n",
+        ] {
+            std.sys.Fs.write(dot_git, std.bytes.of_str(valid))?
+            let found: git.Repo = resolve(repo)?
+            assert found.git_dir == real_meta
+            assert open_with(repo, Options.all())?.1.is_empty()
+        }
+
+        // Missing target, regular file target, and malformed/empty/multiline `gitdir:` lines fail
+        // `BadGitFile` (never `Index.empty` or a leaked `IoError`).
+        for bad in [
+            "gitdir: ../missing\n",
+            "gitdir: ${plain}\n",
+            "gitdir: ../plain-file\n",
+            "",
+            "gitdir:",
+            "gitdir:\n",
+            "gitdir: \n",
+            "gitdir: \r\n",
+            "gitdir:   \n",
+            "gitdir:../meta\n",
+            " gitdir: ../meta\n",
+            "gitdir:\t../meta\n",
+            "gitdir:  ../meta\n",
+            "not-a-gitfile\n",
+            "gitdir: ../meta\nextra\n",
+        ] {
+            std.sys.Fs.write(dot_git, std.bytes.of_str(bad))?
+            assert resolve_is_bad_gitfile(repo)
+            assert open_is_bad_gitfile(repo)
+        }
+
+        // Embedded NUL is rejected rather than silently truncating at the NUL.
+        let with_nul: Vec<u8> = std.bytes.of_str("gitdir: ../meta")
+        with_nul.push(0u8)
+        with_nul.push_bytes(b"extra\n")
+        std.sys.Fs.write(dot_git.clone(), with_nul)?
+        assert resolve_is_bad_gitfile(repo.clone())
+        assert open_is_bad_gitfile(repo.clone())
+
+        // Trailing spaces are preserved when the directory actually ends in a space (POSIX),
+        // and `commondir` handles CRLF while rejecting empty/NUL/multiline entries.
+        if std.os.target_os() != 2u8 {
+            // On POSIX a trailing space is not stripped (unlike Win32 CreateFileW).
+            std.sys.Fs.write(dot_git, std.bytes.of_str("gitdir: ../meta \n"))?
+            assert resolve_is_bad_gitfile(repo)
+            assert open_is_bad_gitfile(repo)
+
+            let space_meta: str = std.path.join(base.clone(), "space ")
+            std.sys.Fs.make_dir_all(space_meta.clone())?
+            std.sys.Fs.write(dot_git.clone(), std.bytes.of_str("gitdir: ../space \n"))?
+            assert resolve(repo.clone())?.git_dir == std.sys.Fs.resolve(space_meta.clone())?
+
+            std.sys.Fs.make_dir_all(std.path.join(base.clone(), "shared "))?
+            write_file_in(space_meta.clone(), "commondir", "../shared \r\n")?
+            let expected_cd: str = std.path.normalize(std.path.join(std.sys.Fs.resolve(space_meta.clone())?, "../shared "))
+            assert resolve(repo.clone())?.common_dir == expected_cd
+
+            let bad_cd_nul: Vec<u8> = std.bytes.of_str("../shared")
+            bad_cd_nul.push(0u8)
+            bad_cd_nul.push(10u8)
+            std.sys.Fs.write(std.path.join(space_meta.clone(), "commondir"), bad_cd_nul)?
+            assert resolve_is_bad_gitfile(repo.clone())
+
+            write_file_in(space_meta.clone(), "commondir", "\r\n")?
+            assert resolve_is_bad_gitfile(repo.clone())
+
+            write_file_in(space_meta, "commondir", "../a\n../b\n")?
+            assert resolve_is_bad_gitfile(repo.clone())
+
+            // `.git` file pointing through a symlink anchors relative `commondir` to the resolved
+            // directory; dangling symlinks and symlink cycles fail `BadGitFile`.
+            let nested: str = std.path.join(base.clone(), "deep/wt")
+            std.sys.Fs.make_dir_all(nested.clone())?
+            std.sys.Fs.make_dir_all(std.path.join(base.clone(), "deep/common"))?
+            write_file_in(nested.clone(), "commondir", "../common\n")?
+            let wt_link: str = std.path.join(base.clone(), "wt-link")
+            assert make_symlink(nested.clone(), wt_link)?
+            std.sys.Fs.write(dot_git.clone(), std.bytes.of_str("gitdir: ../wt-link\n"))?
+            let sym_repo: git.Repo = resolve(repo.clone())?
+            let real_nested: str = std.sys.Fs.resolve(nested)?
+            assert sym_repo.git_dir == real_nested
+            assert sym_repo.common_dir == std.path.normalize(std.path.join(real_nested, "../common"))
+
+            let dangling: str = std.path.join(base.clone(), "dangling")
+            assert make_symlink("no-such-dir", dangling)?
+            std.sys.Fs.write(dot_git.clone(), std.bytes.of_str("gitdir: ../dangling\n"))?
+            assert resolve_is_bad_gitfile(repo.clone())
+
+            let lead_meta: str = std.path.join(base.clone(), " lead")
+            std.sys.Fs.make_dir_all(lead_meta.clone())?
+            std.sys.Fs.write(dot_git.clone(), std.bytes.of_str("gitdir: ../ lead\n"))?
+            assert resolve(repo.clone())?.git_dir == std.sys.Fs.resolve(lead_meta)?
+
+            // Symlink ahead of `..` is expanded before folding `..` (not collapsed lexically).
+            let deep_common: str = std.path.join(base.clone(), "deep/common")
+            std.sys.Fs.make_dir_all(deep_common.clone())?
+            std.sys.Fs.write(dot_git.clone(), std.bytes.of_str("gitdir: ../wt-link/../common\n"))?
+            assert resolve(repo.clone())?.git_dir == std.sys.Fs.resolve(deep_common)?
+
+            // Missing or non-directory segments ahead of `..` must fail (including inside a
+            // symlink target) instead of being folded away by `Fs.resolve`.
+            let dangling_dotdot: str = std.path.join(base.clone(), "alias")
+            assert make_symlink("missing/../meta", dangling_dotdot)?
+            std.sys.Fs.write(dot_git, std.bytes.of_str("gitdir: ../alias\n"))?
+            assert resolve_is_bad_gitfile(repo)
+            assert open_is_bad_gitfile(repo)
+
+            std.sys.Fs.write(dot_git, std.bytes.of_str("gitdir: ../missing/../meta\n"))?
+            assert resolve_is_bad_gitfile(repo)
+            assert open_is_bad_gitfile(repo)
+
+            std.sys.Fs.write(dot_git, std.bytes.of_str("gitdir: ../plain-file/../meta\n"))?
+            assert resolve_is_bad_gitfile(repo)
+
+            let cyc: str = std.path.join(base, "loop")
+            assert make_symlink("loop", cyc)?
+            std.sys.Fs.write(dot_git, std.bytes.of_str("gitdir: ../loop\n"))?
+            assert resolve_is_bad_gitfile(repo)
+        } else {
+            assert std.os.target_os() == 2u8
+        }
+    }
+}
+
+test "resolve works on virtual MemFs without bypassing to host paths" {
+    provide { std.sys.MemFs } {
+        if std.os.target_os() != 2u8 {
+            std.sys.Fs.make_dir_all("/tmp/.git")?
+            let found: git.Repo = resolve("/tmp")?
+            assert found.root == "/tmp"
+            assert found.git_dir == "/tmp/.git"
+
+            std.sys.Fs.make_dir_all("/mem-meta")?
+            std.sys.Fs.make_dir_all("/mem-wt")?
+            std.sys.Fs.write("/mem-file", std.bytes.of_str("not a dir"))?
+            std.sys.Fs.write("/mem-wt/.git", std.bytes.of_str("gitdir: ../mem-meta\n"))?
+            assert resolve("/mem-wt")?.git_dir == "/mem-meta"
+
+            std.sys.Fs.write("/mem-wt/.git", std.bytes.of_str("gitdir: ../absent\n"))?
+            assert resolve_is_bad_gitfile("/mem-wt")
+            assert open_is_bad_gitfile("/mem-wt")
+
+            std.sys.Fs.write("/mem-wt/.git", std.bytes.of_str("gitdir: ../mem-file\n"))?
+            assert resolve_is_bad_gitfile("/mem-wt")
+            assert open_is_bad_gitfile("/mem-wt")
+        } else {
+            assert std.os.target_os() == 2u8
+        }
+    }
+}
+
+/// Creates a FIFO at `path` with the host's `mkfifo` (POSIX only).
+priv fn make_fifo(path: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("mkfifo")
+    std.sys.arg(mut cmd, path)
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    out.status == .Code(0)
+}
+
+/// Runs `chmod <mode> <path>` on POSIX, answering whether it succeeded.
+priv fn run_chmod(mode: str, path: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("chmod")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, path)
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    out.status == .Code(0)
+}
+
+/// Whether the current POSIX process runs as root (uid 0), where `chmod 000` still permits `stat`.
+priv fn is_root_user() -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("id")
+    std.sys.arg(mut cmd, "-u")
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    out.status == .Code(0) && std.text.trim(out.stdout) == "0"
+}
+
+/// Returns the `IoKind` produced by `read_with(git_dir, opts)`, or `None` if it succeeded or failed
+/// with a `git.index.Error`.
+priv fn read_io_kind(git_dir: str, opts: Options) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        let _ = read_with(git_dir, opts)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind),
+        Error.NotARepo => .None,
+        Error.TooShort { .. } => .None,
+        Error.BadMagic => .None,
+        Error.UnsupportedVersion { .. } => .None,
+        Error.Truncated { .. } => .None,
+        Error.BadEntry { .. } => .None,
+        Error.BadPath { .. } => .None,
+        Error.BadExtension { .. } => .None,
+        Error.BadChecksum { .. } => .None,
+        Error.UnsupportedExtension { .. } => .None,
+        Error.BadGitFile => .None,
+    }
+}
+
+/// Returns the `IoKind` produced by `resolve(start)`, or `None` if it succeeded or failed with a
+/// `git.index.Error`.
+priv fn resolve_io_kind(start: str) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        let _ = resolve(start)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind),
+        Error.NotARepo => .None,
+        Error.TooShort { .. } => .None,
+        Error.BadMagic => .None,
+        Error.UnsupportedVersion { .. } => .None,
+        Error.Truncated { .. } => .None,
+        Error.BadEntry { .. } => .None,
+        Error.BadPath { .. } => .None,
+        Error.BadExtension { .. } => .None,
+        Error.BadChecksum { .. } => .None,
+        Error.UnsupportedExtension { .. } => .None,
+        Error.BadGitFile => .None,
+    }
+}
+
+test "POSIX prefix preserves literal backslashes and Windows joins drive-root and verbatim paths" {
+    let posix: std.path.PathFlavor = std.path.PathFlavor.Posix
+    let win: std.path.PathFlavor = std.path.PathFlavor.Windows
+    let posix_pref: str = prefix_below_in(posix, "/repo", "/repo/a\\b")
+    assert posix_pref == "a\\b/"
+    let buf: Vec<u8> = index_header(1, 2)
+    buf.push_bytes(record("a/b/file.txt", 1, 0x81A4, 1, flags_for(12, 0, false), 0, false))
+    push_checksum(mut buf, 20)
+    let ix: Index = parse(buf.view_of())?
+    assert ix.list(posix_pref, Options.all()).len() == 0
+    assert ix.list(prefix_below_in(posix, "/repo", "/repo/a/b"), Options.all()).len() == 1
+    assert prefix_below_in(win, "C:\\repo", "C:\\repo\\a\\b") == "a/b/"
+    assert prefix_below_in(win, "C:\\repo", "C:\\repo\\a\\b\\c") == "a/b/c/"
+    assert join_anchored_in(win, "C:\\", ".git") == "C:\\.git"
+    assert join_anchored_in(win, "C:\\", "index") == "C:\\index"
+    assert join_anchored_in(win, "\\\\?\\C:\\", ".git") == "\\\\?\\C:\\.git"
+    assert join_anchored_in(win, "\\\\?\\C:\\repo", ".git") == "\\\\?\\C:\\repo\\.git"
+    assert join_anchored_in(win, "\\\\?\\C:\\repo\\.git", "commondir") == "\\\\?\\C:\\repo\\.git\\commondir"
+}
+
+test "filtered-out v2 and v4 entries do not leak into paths and v4 keeps prefix reconstruction" {
+    let v4: Vec<u8> = index_header(3, 4)
+    // Entry 0 (stage 1, dropped): "dir/hidden-stage1.txt" (21 bytes).
+    v4.push_bytes(record_v4(0, "dir/hidden-stage1.txt", 1, 0x81A4, 1, flags_for(21, 1, false)))
+    // Entry 1 (stage 0, kept): strips 17 bytes -> "dir/", appends "visible.txt" -> "dir/visible.txt" (15 bytes).
+    v4.push_bytes(record_v4(17, "visible.txt", 2, 0x81A4, 2, flags_for(15, 0, false)))
+    // Entry 2 (intent-to-add, dropped): strips 11 bytes -> "dir/", appends "ita.txt" -> "dir/ita.txt" (11 bytes).
+    v4.push_bytes(record_v4(11, "ita.txt", 1, 0x81A4, 1, flags_for(11, 0, true), .Some(EXT_INTENT_TO_ADD)))
+    push_checksum(mut v4, 20)
+    let ix4: Index = parse_with(v4.view_of(), Options { stages: StagePolicy.Stage0, include_intent_to_add: false })?
+    assert ix4.declared == 3
+    assert ix4.len() == 1
+    assert path_text(ix4, entry_at(ix4, 0))? == "dir/visible.txt"
+    assert ix4.paths.len() == 15
+
+    let v2: Vec<u8> = index_header(2, 2)
+    v2.push_bytes(record("dropped-conflict.txt", 1, 0x81A4, 1, flags_for(20, 2, false), 0, false))
+    v2.push_bytes(record("kept.txt", 2, 0x81A4, 2, flags_for(8, 0, false), 0, false))
+    push_checksum(mut v2, 20)
+    let ix2: Index = parse_with(v2.view_of(), Options.default())?
+    assert ix2.declared == 2
+    assert ix2.len() == 1
+    assert path_text(ix2, entry_at(ix2, 0))? == "kept.txt"
+    assert ix2.paths.len() == 8
+
+    // Zero-entry index with an optional extension stores no path bytes.
+    let empty_ext: Vec<u8> = index_header(0, 2)
+    empty_ext.push_bytes(extension("TREE", b"0123456789abcdef"))
+    push_checksum(mut empty_ext, 20)
+    let ix0: Index = parse(empty_ext.view_of())?
+    assert ix0.is_empty()
+    assert ix0.paths.len() == 0
+}
+
+test "bounded reads reject writerless FIFOs and oversized index or pointer files without hanging" {
+    if !(std.os.target() is std.os.Os.Linux || std.os.target() is std.os.Os.MacOs) {
+        return
+    }
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-bound")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let base: str = std.r#test.TempDir.path(td)
+
+        // 1. Writerless FIFO at `.git`, direct `read_gitfile` (TOCTOU swap), `commondir`, and `index`.
+        let r_fifo: str = std.path.join(base.clone(), "r-fifo")
+        std.sys.Fs.make_dir_all(r_fifo.clone())?
+        let dot_fifo: str = std.path.join(r_fifo.clone(), ".git")
+        assert make_fifo(dot_fifo.clone())?
+        assert resolve_is_bad_gitfile(r_fifo.clone())
+        let direct_bad: bool = try { let _ = read_gitfile(r_fifo.clone(), dot_fifo.clone())?; false } catch {
+            Error.BadGitFile => true,
+            _ => ?,
+        }
+        assert direct_bad
+
+        let r_dir: str = std.path.join(base.clone(), "r-dir")
+        let r_git: str = std.path.join(r_dir.clone(), ".git")
+        std.sys.Fs.make_dir_all(r_git.clone())?
+        // Missing index returns empty and preserves forced SHA-256 object format.
+        let empty_s1: Index = read_with(r_git.clone(), Options.default())?
+        assert empty_s1.is_empty() && (empty_s1.object is git.ObjectFormat.Sha1)
+        let empty_s256: Index = read_with(r_git.clone(), Options { object: git.ObjectFormat.Sha256 })?
+        assert empty_s256.is_empty() && (empty_s256.object is git.ObjectFormat.Sha256)
+
+        let idx_path: str = std.path.join(r_git.clone(), "index")
+        assert make_fifo(idx_path.clone())?
+        assert read_io_kind(r_git.clone(), Options.default()) is .Some(std.sys.IoKind.Invalid)
+        std.sys.Fs.remove(idx_path.clone())?
+
+        let cd_path: str = std.path.join(r_git.clone(), "commondir")
+        assert make_fifo(cd_path.clone())?
+        assert resolve_is_bad_gitfile(r_dir.clone())
+        std.sys.Fs.remove(cd_path.clone())?
+
+        // 2. Exact 64 KiB valid pointers succeed; 64 KiB + 1 fails `BadGitFile` (and sparse `index` fails `Invalid`).
+        let r_big: str = std.path.join(base.clone(), "r-big")
+        let big_dot_git: str = std.path.join(r_big.clone(), ".git")
+        let shared: str = std.path.join(base.clone(), "shared")
+        std.sys.Fs.make_dir_all(r_big.clone())?
+        std.sys.Fs.make_dir_all(shared.clone())?
+        let real_r_git: str = std.sys.Fs.resolve(r_git.clone())?
+        let real_shared: str = std.sys.Fs.resolve(shared)?
+        let ok_gitfile_prefix: str = "gitdir: ../r-dir/.git"
+        let pad_gitfile: u64 = MAX_POINTER_BYTES - ok_gitfile_prefix.len()
+        let ok_gitfile: str = std.text.concat(ok_gitfile_prefix.clone(), std.text.repeat("\n", pad_gitfile))
+        std.sys.Fs.write(big_dot_git.clone(), std.bytes.of_str(ok_gitfile))?
+        assert resolve(r_big.clone())?.git_dir == real_r_git
+        let over_gitfile: str = std.text.concat(ok_gitfile_prefix, std.text.repeat("\n", pad_gitfile + 1))
+        std.sys.Fs.write(big_dot_git, std.bytes.of_str(over_gitfile))?
+        assert resolve_is_bad_gitfile(r_big)
+
+        let ok_cd_prefix: str = "../../shared"
+        let pad_cd: u64 = MAX_POINTER_BYTES - ok_cd_prefix.len()
+        let ok_cd: str = std.text.concat(ok_cd_prefix.clone(), std.text.repeat("\n", pad_cd))
+        std.sys.Fs.write(cd_path.clone(), std.bytes.of_str(ok_cd))?
+        assert resolve(r_dir.clone())?.common_dir == real_shared
+        let over_cd: str = std.text.concat(ok_cd_prefix, std.text.repeat("\n", pad_cd + 1))
+        std.sys.Fs.write(cd_path.clone(), std.bytes.of_str(over_cd))?
+        assert resolve_is_bad_gitfile(r_dir.clone())
+        std.sys.Fs.remove(cd_path.clone())?
+
+        {
+            let fd: std.os.Fd = std.sys.Fs.open(idx_path.clone(), std.sys.OpenHow.ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, MAX_INDEX_BYTES + 1)?
+        }
+        assert read_io_kind(r_git.clone(), Options.default()) is .Some(std.sys.IoKind.Invalid)
+        std.sys.Fs.remove(idx_path.clone())?
+
+        // 3. `index` and `commondir` as directories propagate `IsDir` (never `Index.empty()` or absent).
+        std.sys.Fs.make_dir_all(idx_path.clone())?
+        assert read_io_kind(r_git.clone(), Options.default()) is .Some(std.sys.IoKind.IsDir)
+        std.sys.Fs.remove_tree(idx_path)?
+
+        std.sys.Fs.make_dir_all(cd_path.clone())?
+        assert resolve_io_kind(r_dir.clone()) is .Some(std.sys.IoKind.IsDir)
+        std.sys.Fs.remove_tree(cd_path)?
+
+        // 4. Unreadable subdirectory propagates `Denied` instead of climbing into an ancestor repo.
+        if !is_root_user()? {
+            let locked: str = std.path.join(r_dir.clone(), "locked")
+            std.sys.Fs.make_dir_all(locked.clone())?
+            assert run_chmod("000", locked.clone())?
+            let denied_kind: Option<std.sys.IoKind> = resolve_io_kind(locked.clone())
+            let _ = run_chmod("700", locked)?
+            assert denied_kind is .Some(std.sys.IoKind.Denied)
+        }
+    }
+}
+
+test "resolve reads commondir on a .git directory, validates targets, and rejects symlinked align dirs" {
+    if !(std.os.target() is std.os.Os.Linux || std.os.target() is std.os.Os.MacOs) {
+        return
+    }
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("gi-dir-cd")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let base: str = std.r#test.TempDir.path(td)
+        let repo: str = std.path.join(base.clone(), "repo")
+        let dot_git: str = std.path.join(repo.clone(), ".git")
+        let deep_a: str = std.path.join(base.clone(), "deep/a")
+        let deep_shared: str = std.path.join(base.clone(), "deep/shared")
+        let plain: str = std.path.join(base.clone(), "plain")
+        let link_a: str = std.path.join(base.clone(), "link-a")
+        std.sys.Fs.make_dir_all(dot_git.clone())?
+        std.sys.Fs.make_dir_all(deep_a.clone())?
+        std.sys.Fs.make_dir_all(deep_shared.clone())?
+        std.sys.Fs.write(plain, std.bytes.of_str("x"))?
+        assert make_symlink(deep_a, link_a)?
+
+        // Symlink ahead of `..` inside `commondir` expands before folding `..`.
+        write_file_in(dot_git.clone(), "commondir", "../../link-a/../shared\n")?
+        let found: git.Repo = resolve(repo.clone())?
+        assert found.git_dir == std.path.join(std.sys.Fs.resolve(repo.clone())?, ".git")
+        assert found.common_dir == std.sys.Fs.resolve(deep_shared)?
+
+        // Missing or non-directory `commondir` targets fail `BadGitFile`.
+        write_file_in(dot_git.clone(), "commondir", "../../missing\n")?
+        assert resolve_is_bad_gitfile(repo.clone())
+        write_file_in(dot_git, "commondir", "../../plain\n")?
+        assert resolve_is_bad_gitfile(repo.clone())
+
+        // `is_real_dir_below` accepts real directories and refuses symlink segments.
+        let real_sub: str = std.path.join(repo.clone(), "real/nested")
+        std.sys.Fs.make_dir_all(real_sub)?
+        assert make_symlink("real", std.path.join(repo.clone(), "alias"))?
+        assert is_real_dir_below(repo.clone(), "real")
+        assert is_real_dir_below(repo.clone(), "real/nested")
+        assert !is_real_dir_below(repo.clone(), "alias")
+        assert !is_real_dir_below(repo.clone(), "alias/nested")
+        assert !is_real_dir_below(repo.clone(), "")
+        assert !is_real_dir_below(repo.clone(), "real/")
+        assert !is_real_dir_below(repo.clone(), "real//nested")
+        assert !is_real_dir_below(repo.clone(), ".")
+        assert !is_real_dir_below(repo.clone(), "..")
+        assert !is_real_dir_below(repo, "real/..")
+    }
+}
+
+test "resolve propagates stat I/O errors instead of climbing into an ancestor repo" {
+    if !(std.os.target() is std.os.Os.Linux || std.os.target() is std.os.Os.MacOs) {
+        return
+    }
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/outer/.git")?
+            std.sys.Fs.make_dir_all("/outer/inner")?
+            // The two `make_dir_all` calls consume meta ops 1 and 2. On macOS, `darwin_canonical_dir`
+            // first calls `Fs.open("/outer/inner", ReadNonBlock)` (meta op 3), so `stat("/outer/inner/.git")`
+            // runs at op 4 on macOS and op 3 on Linux.
+            let fault_at: u64 = if std.os.macos() { 4u64 } else { 3u64 }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: fault_at })
+            let got: Option<std.sys.IoKind> = resolve_io_kind("/outer/inner")
+            assert got is .Some(std.sys.IoKind.Other { code }) && code == std.os.EIO
+        }
+    }
+}
+
+/// One v4 sparse-directory record (`MODE_DIR` + `EXT_SKIP_WORKTREE`).
+priv fn record_v4_sparse(strip: u64, suffix: str, path_len: u64) -> Vec<u8> {
+    record_v4(strip, suffix, 1, MODE_DIR, 0, flags_for(path_len, 0, true), .Some(EXT_SKIP_WORKTREE))
+}
+
+/// Builds a two-entry v4 index with optional `sdir` and `link` extensions and a valid SHA-1
+/// checksum, returning the parse outcome.
+priv fn v4_pair_err(first: [u8], second: [u8], with_sdir: bool, with_link: bool) -> Option<Error> {
+    let buf: Vec<u8> = index_header(2, 4)
+    buf.push_bytes(first)
+    buf.push_bytes(second)
+    if with_sdir { buf.push_bytes(extension("sdir", b"")) }
+    if with_link { buf.push_bytes(extension("link", b"")) }
+    push_checksum(mut buf, 20)
+    parse_err(buf.view_of())
+}
+
+test "v4 prefix compression following a sparse directory validates boundary segments and trailing slashes" {
+    let docs: Vec<u8> = record_v4_sparse(0, "docs/", 5)
+    let after_docs: u64 = 12 + docs.len()
+    let sdir: Option<Error> = .Some(Error.UnsupportedExtension { code: signature("sdir") })
+
+    // Normal entries extending or trimming the trailing `/` of `docs/` stay deferred for `sdir`.
+    let child: Vec<u8> = record_v4(0, "a.txt", 1, 0x81A4, 1, flags_for(10, 0, false))
+    assert v4_pair_err(docs.view_of(), child.view_of(), true, false) == sdir
+    assert v4_pair_err(docs.view_of(), child.view_of(), false, false) == .Some(Error.BadPath { at: 12 })
+
+    let reslash: Vec<u8> = record_v4(1, "/a.txt", 1, 0x81A4, 1, flags_for(10, 0, false))
+    assert v4_pair_err(docs.view_of(), reslash.view_of(), true, false) == sdir
+
+    let trimmed_file: Vec<u8> = record_v4(1, "", 1, 0x81A4, 1, flags_for(4, 0, false))
+    assert v4_pair_err(docs.view_of(), trimmed_file.view_of(), true, false) == sdir
+
+    // Nested sparse dir and an identical sparse dir (`keep == p.len()`, clamped to `trimmed`).
+    let nested_sparse: Vec<u8> = record_v4_sparse(0, "sub/", 9)
+    assert v4_pair_err(docs.view_of(), nested_sparse.view_of(), true, false) == sdir
+    assert v4_pair_err(docs.view_of(), nested_sparse.view_of(), false, false) == .Some(Error.BadPath { at: 12 })
+
+    let same_sparse: Vec<u8> = record_v4_sparse(0, "", 5)
+    assert v4_pair_err(docs.view_of(), same_sparse.view_of(), true, false) == sdir
+
+    // Stripping a file's basename down to its parent directory (`keep == p.len()` with `strip > 0`).
+    let deep_file: Vec<u8> = record_v4(0, "a/b/c", 1, 0x81A4, 1, flags_for(5, 0, false))
+    let parent_sparse: Vec<u8> = record_v4_sparse(1, "", 4)
+    assert v4_pair_err(deep_file.view_of(), parent_sparse.view_of(), true, false) == sdir
+    assert v4_pair_err(deep_file.view_of(), parent_sparse.view_of(), false, false) == .Some(Error.BadPath { at: 12 + deep_file.len() })
+
+    // A normal entry inheriting `docs/` keeps its trailing `/` and is rejected immediately.
+    let same_normal: Vec<u8> = record_v4(0, "", 1, 0x81A4, 1, flags_for(5, 0, false))
+    assert v4_pair_err(docs.view_of(), same_normal.view_of(), true, false) == .Some(Error.BadPath { at: after_docs })
+
+    // Double slash, dot, and dot-dot segments after `docs/` are rejected immediately even with `sdir`.
+    let double_slash_sparse: Vec<u8> = record_v4_sparse(0, "/", 6)
+    assert v4_pair_err(docs.view_of(), double_slash_sparse.view_of(), true, false) == .Some(Error.BadPath { at: after_docs })
+
+    let bad_csum: Vec<u8> = index_header(2, 4)
+    bad_csum.push_bytes(docs.view_of())
+    bad_csum.push_bytes(double_slash_sparse.view_of())
+    bad_csum.push_bytes(extension("sdir", b""))
+    push_checksum(mut bad_csum, 20)
+    let last: u64 = bad_csum.len() - 1
+    bad_csum[last] = bad_csum[last] ^ 1u8
+    assert parse_err_sized(bad_csum.view_of(), git.ObjectFormat.Sha1) == .Some(Error.BadPath { at: after_docs })
+
+    let double_slash_file: Vec<u8> = record_v4(0, "/a", 1, 0x81A4, 1, flags_for(7, 0, false))
+    assert v4_pair_err(docs.view_of(), double_slash_file.view_of(), true, false) == .Some(Error.BadPath { at: after_docs })
+
+    let dotdot_sparse: Vec<u8> = record_v4_sparse(0, "../", 8)
+    assert v4_pair_err(docs.view_of(), dotdot_sparse.view_of(), true, false) == .Some(Error.BadPath { at: after_docs })
+
+    let dot_sparse: Vec<u8> = record_v4_sparse(0, "./", 7)
+    assert v4_pair_err(docs.view_of(), dot_sparse.view_of(), true, false) == .Some(Error.BadPath { at: after_docs })
+
+    let dotdot_file: Vec<u8> = record_v4(0, "../a", 1, 0x81A4, 1, flags_for(9, 0, false))
+    assert v4_pair_err(docs.view_of(), dotdot_file.view_of(), true, false) == .Some(Error.BadPath { at: after_docs })
+
+    // Stripping into `..` or `.` right before appending `/` is rejected immediately.
+    let near_dotdot: Vec<u8> = record_v4(0, "a/..b", 1, 0x81A4, 1, flags_for(5, 0, false))
+    let slash_after_dotdot: Vec<u8> = record_v4_sparse(1, "/", 5)
+    assert v4_pair_err(near_dotdot.view_of(), slash_after_dotdot.view_of(), true, false) == .Some(Error.BadPath { at: 12 + near_dotdot.len() })
+
+    let near_dot: Vec<u8> = record_v4(0, "a/.b", 1, 0x81A4, 1, flags_for(4, 0, false))
+    let slash_after_dot: Vec<u8> = record_v4_sparse(1, "/", 4)
+    assert v4_pair_err(near_dot.view_of(), slash_after_dot.view_of(), true, false) == .Some(Error.BadPath { at: 12 + near_dot.len() })
+
+    // Stripping into exact `.git` right before appending `/` is rejected immediately (even with
+    // `sdir` and before checksum verification), never deferred as a sparse directory.
+    let near_git: Vec<u8> = record_v4(0, ".gitx", 1, 0x81A4, 1, flags_for(5, 0, false))
+    let after_git: u64 = 12 + near_git.len()
+    let slash_after_git: Vec<u8> = record_v4_sparse(1, "/", 5)
+    assert v4_pair_err(near_git.view_of(), slash_after_git.view_of(), true, false) == .Some(Error.BadPath { at: after_git })
+    let git_bad_csum: Vec<u8> = index_header(2, 4)
+    git_bad_csum.push_bytes(near_git.view_of())
+    git_bad_csum.push_bytes(slash_after_git.view_of())
+    git_bad_csum.push_bytes(extension("sdir", b""))
+    push_checksum(mut git_bad_csum, 20)
+    let git_last: u64 = git_bad_csum.len() - 1
+    git_bad_csum[git_last] = git_bad_csum[git_last] ^ 1u8
+    assert parse_err_sized(git_bad_csum.view_of(), git.ObjectFormat.Sha1) == .Some(Error.BadPath { at: after_git })
+
+    let nested_near_git: Vec<u8> = record_v4(0, "a/.gitx", 1, 0x81A4, 1, flags_for(7, 0, false))
+    let slash_after_nested_git: Vec<u8> = record_v4_sparse(1, "/", 7)
+    assert v4_pair_err(nested_near_git.view_of(), slash_after_nested_git.view_of(), true, false) == .Some(Error.BadPath { at: 12 + nested_near_git.len() })
+
+    let trimmed_git_file: Vec<u8> = record_v4(1, "", 1, 0x81A4, 1, flags_for(4, 0, false))
+    assert v4_pair_err(near_git.view_of(), trimmed_git_file.view_of(), true, false) == .Some(Error.BadPath { at: after_git })
+
+    // Stripping a one-letter sparse directory to `keep == 1` still rejects Windows drive prefixes.
+    let drive_dir: Vec<u8> = record_v4_sparse(0, "C/", 2)
+    let after_drive: u64 = 12 + drive_dir.len()
+    let drive_file: Vec<u8> = record_v4(1, ":a", 1, 0x81A4, 1, flags_for(3, 0, false))
+    assert v4_pair_err(drive_dir.view_of(), drive_file.view_of(), true, false) == .Some(Error.BadPath { at: after_drive })
+    let drive_sparse: Vec<u8> = record_v4_sparse(1, ":/", 3)
+    assert v4_pair_err(drive_dir.view_of(), drive_sparse.view_of(), true, false) == .Some(Error.BadPath { at: after_drive })
+
+    // An empty split-index replacement after a sparse directory requires both `sdir` and `link`.
+    let split_empty: Vec<u8> = record_v4(5, "", 1, 0x81A4, 1, flags_for(0, 0, false))
+    assert v4_pair_err(docs.view_of(), split_empty.view_of(), true, false) == .Some(Error.BadPath { at: after_docs })
+    assert v4_pair_err(docs.view_of(), split_empty.view_of(), true, true) == sdir
+}
+
+/// Builds a single-entry SHA-1 index at `version` with optional `sdir` and `link` extensions and a
+/// valid checksum, returning the parse outcome.
+priv fn single_entry_err(version: u32, rec: [u8], with_sdir: bool, with_link: bool) -> Option<Error> {
+    let buf: Vec<u8> = index_header(1, version)
+    buf.push_bytes(rec)
+    if with_sdir { buf.push_bytes(extension("sdir", b"")) }
+    if with_link { buf.push_bytes(extension("link", b"")) }
+    push_checksum(mut buf, 20)
+    parse_err(buf.view_of())
+}
+
+/// Builds a single-entry SHA-1 index with `sdir` and a flipped trailing checksum byte, checking
+/// with forced SHA-1 that an invalid entry fails before checksum verification.
+priv fn single_entry_bad_csum_err(version: u32, rec: [u8]) -> Option<Error> {
+    let buf: Vec<u8> = index_header(1, version)
+    buf.push_bytes(rec)
+    buf.push_bytes(extension("sdir", b""))
+    push_checksum(mut buf, 20)
+    let last: u64 = buf.len() - 1
+    buf[last] = buf[last] ^ 1u8
+    parse_err_sized(buf.view_of(), git.ObjectFormat.Sha1)
+}
+
+test "directory-mode entries require trailing slash, skip-worktree and sdir" {
+    let bad0: Option<Error> = .Some(Error.BadPath { at: 12 })
+    let sdir: Option<Error> = .Some(Error.UnsupportedExtension { code: signature("sdir") })
+    let link: Option<Error> = .Some(Error.UnsupportedExtension { code: signature("link") })
+
+    // v3 directory mode without a trailing slash is rejected immediately, with or without `sdir`.
+    let v3_no_slash: Vec<u8> = record("docs", 1, MODE_DIR, 0, flags_for(4, 0, true), EXT_SKIP_WORKTREE, true)
+    assert single_entry_err(3, v3_no_slash.view_of(), false, false) == bad0
+    assert single_entry_err(3, v3_no_slash.view_of(), true, false) == bad0
+    assert single_entry_bad_csum_err(3, v3_no_slash.view_of()) == bad0
+
+    // v3 directory mode without skip-worktree is rejected whether or not the path ends in `/`.
+    let v3_no_skip_ext: Vec<u8> = record("docs", 1, MODE_DIR, 0, flags_for(4, 0, true), 0, true)
+    let v3_no_skip_plain: Vec<u8> = record("docs", 1, MODE_DIR, 0, flags_for(4, 0, false), 0, false)
+    let v3_slash_no_ext: Vec<u8> = record("docs/", 1, MODE_DIR, 0, flags_for(5, 0, false), 0, false)
+    assert single_entry_err(3, v3_no_skip_ext.view_of(), false, false) == bad0
+    assert single_entry_err(3, v3_no_skip_ext.view_of(), true, false) == bad0
+    assert single_entry_err(3, v3_no_skip_plain.view_of(), false, false) == bad0
+    assert single_entry_err(3, v3_no_skip_plain.view_of(), true, false) == bad0
+    assert single_entry_err(3, v3_slash_no_ext.view_of(), false, false) == bad0
+    assert single_entry_err(3, v3_slash_no_ext.view_of(), true, false) == bad0
+
+    // v2 cannot carry extended flags, so directory mode fails regardless of trailing slash or `sdir`.
+    assert single_entry_err(2, v3_no_skip_plain.view_of(), false, false) == bad0
+    assert single_entry_err(2, v3_no_skip_plain.view_of(), true, false) == bad0
+    assert single_entry_err(2, v3_slash_no_ext.view_of(), true, false) == bad0
+
+    // Non-canonical `S_IFDIR` modes (e.g. `040755`) are never accepted as ordinary files or `SparseDir`.
+    let v3_perm_no_slash: Vec<u8> = record("docs", 1, 0x41ED, 0, flags_for(4, 0, true), EXT_SKIP_WORKTREE, true)
+    let v3_perm_slash: Vec<u8> = record("docs/", 1, 0x41ED, 0, flags_for(5, 0, true), EXT_SKIP_WORKTREE, true)
+    assert single_entry_err(3, v3_perm_no_slash.view_of(), false, false) == bad0
+    assert single_entry_err(3, v3_perm_no_slash.view_of(), true, false) == bad0
+    assert single_entry_err(3, v3_perm_slash.view_of(), true, false) == bad0
+
+    // Root-only `/` with directory mode and skip-worktree is rejected immediately.
+    let v3_root_slash: Vec<u8> = record("/", 1, MODE_DIR, 0, flags_for(1, 0, true), EXT_SKIP_WORKTREE, true)
+    assert single_entry_err(3, v3_root_slash.view_of(), true, false) == bad0
+
+    // Empty-name split-index replacement with `MODE_DIR` stays deferred for `link` and fails without it.
+    let v3_split_dir: Vec<u8> = record("", 1, MODE_DIR, 0, flags_for(0, 0, true), EXT_SKIP_WORKTREE, true)
+    assert single_entry_err(3, v3_split_dir.view_of(), false, true) == link
+    assert single_entry_err(3, v3_split_dir.view_of(), true, false) == bad0
+    assert single_entry_err(3, v3_split_dir.view_of(), false, false) == bad0
+
+    // Valid v3 and v4 sparse-directory entries still defer until `sdir` is checked.
+    let v3_valid_dir: Vec<u8> = record("docs/", 1, MODE_DIR, 0, flags_for(5, 0, true), EXT_SKIP_WORKTREE, true)
+    assert single_entry_err(3, v3_valid_dir.view_of(), true, false) == sdir
+    assert single_entry_err(3, v3_valid_dir.view_of(), false, false) == bad0
+
+    let v4_valid_dir: Vec<u8> = record_v4_sparse(0, "docs/", 5)
+    assert single_entry_err(4, v4_valid_dir.view_of(), true, false) == sdir
+    assert single_entry_err(4, v4_valid_dir.view_of(), false, false) == bad0
+
+    // v4 directory mode without trailing slash, without skip-worktree, or with extra permission bits.
+    let v4_no_slash: Vec<u8> = record_v4_sparse(0, "docs", 4)
+    assert single_entry_err(4, v4_no_slash.view_of(), false, false) == bad0
+    assert single_entry_err(4, v4_no_slash.view_of(), true, false) == bad0
+    assert single_entry_bad_csum_err(4, v4_no_slash.view_of()) == bad0
+
+    let v4_no_skip: Vec<u8> = record_v4(0, "docs", 1, MODE_DIR, 0, flags_for(4, 0, true), .Some(0))
+    let v4_slash_no_skip: Vec<u8> = record_v4(0, "docs/", 1, MODE_DIR, 0, flags_for(5, 0, true), .Some(0))
+    let v4_perm_no_slash: Vec<u8> = record_v4(0, "docs", 1, 0x41ED, 0, flags_for(4, 0, true), .Some(EXT_SKIP_WORKTREE))
+    assert single_entry_err(4, v4_no_skip.view_of(), false, false) == bad0
+    assert single_entry_err(4, v4_no_skip.view_of(), true, false) == bad0
+    assert single_entry_err(4, v4_slash_no_skip.view_of(), true, false) == bad0
+    assert single_entry_err(4, v4_perm_no_slash.view_of(), false, false) == bad0
+
+    // v4 prefix compression: stripping `docs/` down to `docs` under directory mode, or inheriting a
+    // normal `docs` path under directory mode without adding `/`, fails immediately; an invalid
+    // leading `MODE_DIR` `docs` fails at entry 0 before a derived child entry is read.
+    let after_v4_dir: u64 = 12 + v4_valid_dir.len()
+    let v4_trimmed_dir: Vec<u8> = record_v4_sparse(1, "", 4)
+    assert v4_pair_err(v4_valid_dir.view_of(), v4_trimmed_dir.view_of(), true, false) == .Some(Error.BadPath { at: after_v4_dir })
+
+    let v4_file_docs: Vec<u8> = record_v4(0, "docs", 1, 0x81A4, 1, flags_for(4, 0, false))
+    let after_v4_file: u64 = 12 + v4_file_docs.len()
+    let v4_same_as_dir: Vec<u8> = record_v4_sparse(0, "", 4)
+    assert v4_pair_err(v4_file_docs.view_of(), v4_same_as_dir.view_of(), false, false) == .Some(Error.BadPath { at: after_v4_file })
+    assert v4_pair_err(v4_file_docs.view_of(), v4_same_as_dir.view_of(), true, false) == .Some(Error.BadPath { at: after_v4_file })
+
+    let v4_add_slash_dir: Vec<u8> = record_v4_sparse(0, "/", 5)
+    assert v4_pair_err(v4_file_docs.view_of(), v4_add_slash_dir.view_of(), true, false) == sdir
+    assert v4_pair_err(v4_file_docs.view_of(), v4_add_slash_dir.view_of(), false, false) == .Some(Error.BadPath { at: after_v4_file })
+
+    let v4_child: Vec<u8> = record_v4(0, "/a.txt", 1, 0x81A4, 1, flags_for(10, 0, false))
+    assert v4_pair_err(v4_no_slash.view_of(), v4_child.view_of(), false, false) == bad0
+    assert v4_pair_err(v4_no_slash.view_of(), v4_child.view_of(), true, false) == bad0
+}
+
+priv fn make_v4_triple(r0: [u8], r1: [u8], r2: [u8]) -> Vec<u8> {
+    let buf: Vec<u8> = index_header(3u32, 4u32)
+    buf.push_bytes(r0)
+    buf.push_bytes(r1)
+    buf.push_bytes(r2)
+    push_checksum(mut buf, git.ObjectFormat.Sha1.checksum())
+    buf
+}
+
+test "v4 fast-path dot-tail tracking preserves dot state across long segments and filters" {
+    // `a/.gitignore` -> `a/.gitignore2` (len > 4 stays dot-leading!) -> `a/.git` / `a/..` / `a/.`.
+    let r0: Vec<u8> = record_v4(0, "a/.gitignore", 1, 0x81A4, 1, flags_for(12, 0, false))
+    let r1: Vec<u8> = record_v4(0, "2", 2, 0x81A4, 1, flags_for(13, 0, false))
+    let off2: u64 = 12 + r0.len() + r1.len()
+    let r2_git: Vec<u8> = record_v4(7, "", 3, 0x81A4, 1, flags_for(6, 0, false))
+    let r2_dd: Vec<u8> = record_v4(10, ".", 3, 0x81A4, 1, flags_for(4, 0, false))
+    let r2_d: Vec<u8> = record_v4(10, "", 3, 0x81A4, 1, flags_for(3, 0, false))
+    assert parse_err(make_v4_triple(r0.view_of(), r1.view_of(), r2_git.view_of()).view_of()) == .Some(Error.BadPath { at: off2 })
+    assert parse_err(make_v4_triple(r0.view_of(), r1.view_of(), r2_dd.view_of()).view_of()) == .Some(Error.BadPath { at: off2 })
+    assert parse_err(make_v4_triple(r0.view_of(), r1.view_of(), r2_d.view_of()).view_of()) == .Some(Error.BadPath { at: off2 })
+
+    // Valid sibling after `a/.gitignore2` and strip back into a dot-segment crossing `/`.
+    let r2_ok: Vec<u8> = record_v4(7, "x", 3, 0x81A4, 1, flags_for(7, 0, false))
+    assert parse_err(make_v4_triple(r0.view_of(), r1.view_of(), r2_ok.view_of()).view_of()) is .None
+
+    let d0: Vec<u8> = record_v4(0, "a/.hidden/sub/f", 1, 0x81A4, 1, flags_for(15, 0, false))
+    let d1: Vec<u8> = record_v4(11, "git", 2, 0x81A4, 1, flags_for(7, 0, false))
+    assert v4_pair_err(d0.view_of(), d1.view_of(), false, false) is .None
+    let d0_g: Vec<u8> = record_v4(0, "a/.gxxx/sub/f", 1, 0x81A4, 1, flags_for(13, 0, false))
+    let d1_git: Vec<u8> = record_v4(9, "it", 2, 0x81A4, 1, flags_for(6, 0, false))
+    assert v4_pair_err(d0_g.view_of(), d1_git.view_of(), false, false) == .Some(Error.BadPath { at: 12 + d0_g.len() })
+
+    // Filtered-out dot-leading entry followed by kept invalid `a/.git` and valid sibling.
+    let f0: Vec<u8> = record_v4(0, "a/.gitignore", 1, 0x81A4, 1, flags_for(12, 1, false))
+    let f1: Vec<u8> = record_v4(0, "2", 2, 0x81A4, 1, flags_for(13, 2, false))
+    let f_bad_off: u64 = 12 + f0.len() + f1.len()
+    assert parse_err(make_v4_triple(f0.view_of(), f1.view_of(), r2_git.view_of()).view_of()) == .Some(Error.BadPath { at: f_bad_off })
+    let f_ok_buf: Vec<u8> = make_v4_triple(f0.view_of(), f1.view_of(), r2_ok.view_of())
+    let f_res: std.Result<(u64, u64), Error> = try {
+        let f_ix: Index = parse(f_ok_buf.view_of())?
+        .Ok((f_ix.len(), f_ix.paths.len()))
+    } catch { e => .Err(e) }
+    assert f_res == .Ok((1u64, 7u64))
+}
+
+test "v4 strip boundaries, empty indices, SIMD chunk edges, and embedded NUL hints" {
+    // 0-entry SHA-1, SHA-256, and Auto across v2/v4.
+    let e2_1: Vec<u8> = index_header(0u32, 2u32); push_checksum(mut e2_1, 20u64)
+    let e4_2: Vec<u8> = index_header(0u32, 4u32); push_checksum(mut e4_2, 32u64)
+    assert parse_err_sized(e2_1.view_of(), git.ObjectFormat.Auto) is .None
+    assert parse_err_sized(e4_2.view_of(), git.ObjectFormat.Auto) is .None
+    assert parse_err_sized(e4_2.view_of(), git.ObjectFormat.Sha256) is .None
+
+    // v4 strip == 0, strip == prev_len, empty suffix, and strip > prev_len.
+    let s0: Vec<u8> = record_v4(0, "a/bc", 1, 0x81A4, 1, flags_for(4, 0, false))
+    let s1_append: Vec<u8> = record_v4(0, "d", 2, 0x81A4, 1, flags_for(5, 0, false))
+    let s2_empty_suf: Vec<u8> = record_v4(2, "", 3, 0x81A4, 1, flags_for(3, 0, false))
+    assert parse_err(make_v4_triple(s0.view_of(), s1_append.view_of(), s2_empty_suf.view_of()).view_of()) is .None
+    let s_full: Vec<u8> = record_v4(4, "z", 2, 0x81A4, 1, flags_for(1, 0, false))
+    assert v4_pair_err(s0.view_of(), s_full.view_of(), false, false) is .None
+    let s_ovr: Vec<u8> = record_v4(5, "z", 2, 0x81A4, 1, flags_for(1, 0, false))
+    assert v4_pair_err(s0.view_of(), s_ovr.view_of(), false, false) == .Some(Error.BadPath { at: 12 + s0.len() + 62 })
+    let s_trail: Vec<u8> = record_v4(2, "", 2, 0x81A4, 1, flags_for(2, 0, false))
+    assert v4_pair_err(s0.view_of(), s_trail.view_of(), false, false) == .Some(Error.BadPath { at: 12 + s0.len() })
+
+    // v4 keep == 1 Windows drive-letter boundary.
+    let c0: Vec<u8> = record_v4(0, "c/x", 1, 0x81A4, 1, flags_for(3, 0, false))
+    let c1: Vec<u8> = record_v4(2, ":y", 2, 0x81A4, 1, flags_for(3, 0, false))
+    assert v4_pair_err(c0.view_of(), c1.view_of(), false, false) == .Some(Error.BadPath { at: 12 + c0.len() })
+
+    // Embedded NUL inside hinted path length reports BadPath (not Truncated).
+    let nul_p: [u8; 5] = [97u8, 98u8, 0u8, 99u8, 100u8]
+    let rn: Vec<u8> = record_bytes(nul_p, 1, 0x81A4, 1, flags_for(5, 0, false))
+    assert single_entry_err(2, rn.view_of(), false, false) == .Some(Error.BadPath { at: 12 })
+
+    // SIMD 16/32/64-byte chunk boundary paths (valid and invalid at exact seam).
+    let p31: Vec<u8> = Vec.filled<u8>(31, 'a')
+    p31.push_bytes("/x")
+    assert single_entry_err(2, record_bytes(p31.view_of(), 1, 0x81A4, 1, flags_for(33, 0, false)).view_of(), false, false) is .None
+    let p31_dot: Vec<u8> = Vec.filled<u8>(31, 'a')
+    p31_dot.push_bytes("/.")
+    assert single_entry_err(2, record_bytes(p31_dot.view_of(), 1, 0x81A4, 1, flags_for(33, 0, false)).view_of(), false, false) == .Some(Error.BadPath { at: 12 })
+    let p63: Vec<u8> = Vec.filled<u8>(63, 'a')
+    p63.push_bytes("//b")
+    assert single_entry_err(2, record_bytes(p63.view_of(), 1, 0x81A4, 1, flags_for(66, 0, false)).view_of(), false, false) == .Some(Error.BadPath { at: 12 })
+
+    // Index.list across prefix-length dispatch buckets (0, 2, 4, 5, 13, 18 bytes) and filters.
+    let lbuf: Vec<u8> = index_header(4u32, 3u32)
+    lbuf.push_bytes(record("a/one", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false).view_of())
+    lbuf.push_bytes(record("pkg/git/index/x", 1, 0x81A4, 1, flags_for(15, 1, false), 0, false).view_of())
+    lbuf.push_bytes(record("src/compiler/llvm/a", 1, 0x81A4, 1, flags_for(19, 0, true), EXT_SKIP_WORKTREE, true).view_of())
+    lbuf.push_bytes(record("src/compiler/opt/b", 1, 0x81A4, 1, flags_for(18, 0, false), 0, false).view_of())
+    push_checksum(mut lbuf, 20u64)
+    let l_res: std.Result<u64, Error> = try {
+        let ix: Index = parse_with(lbuf.view_of(), Options.all())?
+        let no_skip: Options = Options { stages: StagePolicy.Stage0, include_skip_worktree: false }
+        let ok: bool = ix.list("", Options.all()).len() == 4u64
+            && ix.list("", Options.default()).len() == 3u64
+            && ix.list("a/", Options.all()).len() == 1u64
+            && ix.list("pkg/", Options.all()).len() == 1u64
+            && ix.list("nope/", Options.all()).len() == 0u64
+            && ix.list("src/compiler/", Options.all()).len() == 2u64
+            && ix.list("src/compiler/llvm/", Options.all()).len() == 1u64
+            && ix.list("src/compiler/", no_skip).len() == 1u64
+        .Ok(if ok { 1u64 } else { 0u64 })
+    } catch { e => .Err(e) }
+    assert l_res == .Ok(1u64)
+}
+
+test "Index.list enforces slash boundary without trailing slash and exposes coupled fields read-only" {
+    let buf: Vec<u8> = index_header(10u32, 2u32)
+    buf.push_bytes(record("0123456789abcdef/z", 1, 0x81A4, 1, flags_for(18, 0, false), 0, false).view_of())
+    buf.push_bytes(record("0123456789abcdefg/w", 1, 0x81A4, 1, flags_for(19, 0, false), 0, false).view_of())
+    buf.push_bytes(record("a/one", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false).view_of())
+    buf.push_bytes(record("ab/two", 1, 0x81A4, 1, flags_for(6, 0, false), 0, false).view_of())
+    buf.push_bytes(record("abcdefg/x", 1, 0x81A4, 1, flags_for(9, 0, false), 0, false).view_of())
+    buf.push_bytes(record("abcdefgh/y", 1, 0x81A4, 1, flags_for(10, 0, false), 0, false).view_of())
+    buf.push_bytes(record("src", 1, 0x81A4, 1, flags_for(3, 0, false), 0, false).view_of())
+    buf.push_bytes(record("src/a", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false).view_of())
+    buf.push_bytes(record("src/conflict", 1, 0x81A4, 1, flags_for(12, 1, false), 0, false).view_of())
+    buf.push_bytes(record("src2/a", 1, 0x81A4, 1, flags_for(6, 0, false), 0, false).view_of())
+    push_checksum(mut buf, 20u64)
+    let ix: Index = parse_with(buf.view_of(), Options.all())?
+    let all: Options = Options.all()
+    let def: Options = Options.default()
+
+    // Segment boundary across all prefix-length dispatch buckets (1->2, 3->4, 7->8, 16->17).
+    assert std.bytes.eq(listed_z(ix, "a", all).view_of(), b"one\x00")
+    assert std.bytes.eq(listed_z(ix, "src", def).view_of(), b"a\x00")
+    assert std.bytes.eq(listed_z(ix, "src/", def).view_of(), b"a\x00")
+    assert std.bytes.eq(listed_z(ix, "src", all).view_of(), b"a\x00conflict\x00")
+    assert std.bytes.eq(listed_z(ix, "src/", all).view_of(), b"a\x00conflict\x00")
+    assert std.bytes.eq(listed_z(ix, "abcdefg", all).view_of(), b"x\x00")
+    assert std.bytes.eq(listed_z(ix, "0123456789abcdef", all).view_of(), b"z\x00")
+    assert ix.list("sr", all).len() == 0u64
+    assert ix.list("/", all).len() == 0u64
+    assert ix.list("src//", all).len() == 0u64
+
+    // Sealed coupled fields remain readable on Index, Entry, and Listed.
+    assert ix.entries.len() == 10u64 && ix.paths.len() > 0u64
+    let listed: Vec<Listed> = ix.list("src", def)
+    assert listed.len() == 1u64
+    let item: Listed = listed[0u64]
+    assert item.entry.mode == 0x81A4u32 && item.entry.path_len == 5u32
+    assert item.off == item.entry.path_off + 4u32 && item.len == 1u32
+    assert std.bytes.eq(item.path(ix), b"a")
+    assert std.bytes.eq(item.entry.path(ix), b"src/a")
+}
+
+test "Index.list binary search matches linear scan on sorted, unsorted, duplicate, non-canonical v4, and 0xFF paths" {
+    // Sorted v2 with 32/64-byte path seams, duplicates, 0xFF bytes, and non-NUL padding.
+    let p64: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let p65: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
+    let p32: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let p33: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc"
+    let s2: Vec<u8> = index_header(12u32, 2u32)
+    s2.push_bytes(record(p64, 1, 0x81A4, 1, flags_for(64, 0, false), 0, false).view_of())
+    s2.push_bytes(record(p65, 1, 0x81A4, 1, flags_for(65, 0, false), 0, false).view_of())
+    s2.push_bytes(record(p32, 1, 0x81A4, 1, flags_for(32, 0, false), 0, false).view_of())
+    s2.push_bytes(record(p33, 1, 0x81A4, 1, flags_for(33, 0, false), 0, false).view_of())
+    s2.push_bytes(record("src", 1, 0x81A4, 1, flags_for(3, 0, false), 0, false).view_of())
+    s2.push_bytes(record("src/a", 1, 0x81A4, 1, flags_for(5, 1, false), 0, false).view_of())
+    s2.push_bytes(record("src/a", 1, 0x81A4, 2, flags_for(5, 2, false), 0, false).view_of())
+    s2.push_bytes(record("src/b", 1, 0x81A4, 3, flags_for(5, 0, false), 0, false).view_of())
+    s2.push_bytes(record("src0/x", 1, 0x81A4, 1, flags_for(6, 0, false), 0, false).view_of())
+    s2.push_bytes(record("src-/x", 1, 0x81A4, 1, flags_for(6, 0, false), 0, false).view_of())
+    s2.push_bytes(record_oid_bytes(b"src/\xFF", 20u64, 1, 0x81A4, 1, flags_for(5, 0, false), 0, false).view_of())
+    s2.push_bytes(record_oid_bytes(b"z/\xFF\xFE/leaf", 20u64, 1, 0x81A4, 1, flags_for(9, 0, false), 0, false).view_of())
+    // Note: "src0/x" precedes "src-/x" and "src/\xFF", so this buffer is intentionally unsorted!
+    push_checksum(mut s2, 20u64)
+    let ix_u2: Index = parse_with(s2.view_of(), Options.all())?
+    assert !ix_u2.sorted
+    assert std.bytes.eq(listed_z(ix_u2, "src", Options.all()).view_of(), b"a\x00a\x00b\x00\xFF\x00")
+    assert std.bytes.eq(listed_z(ix_u2, "src/", Options.default()).view_of(), b"b\x00\xFF\x00")
+
+    // Strictly sorted v2 including 64/65-byte seam, 32/33-byte seam, and 0xFF separator neighbor.
+    let ok2: Vec<u8> = index_header(11u32, 2u32)
+    ok2.push_bytes(record(p64, 1, 0x81A4, 1, flags_for(64, 0, false), 0, false).view_of())
+    ok2.push_bytes(record(p65, 1, 0x81A4, 1, flags_for(65, 0, false), 0, false).view_of())
+    ok2.push_bytes(record(p32, 1, 0x81A4, 1, flags_for(32, 0, false), 0, false).view_of())
+    ok2.push_bytes(record(p33, 1, 0x81A4, 1, flags_for(33, 0, false), 0, false).view_of())
+    ok2.push_bytes(record("src", 1, 0x81A4, 1, flags_for(3, 0, false), 0, false).view_of())
+    ok2.push_bytes(record("src-/x", 1, 0x81A4, 1, flags_for(6, 0, false), 0, false).view_of())
+    ok2.push_bytes(record("src/a", 1, 0x81A4, 1, flags_for(5, 1, false), 0, false).view_of())
+    ok2.push_bytes(record("src/a", 1, 0x81A4, 2, flags_for(5, 2, false), 0, false).view_of())
+    ok2.push_bytes(record("src/b", 1, 0x81A4, 3, flags_for(5, 0, false), 0, false).view_of())
+    ok2.push_bytes(record("src0/x", 1, 0x81A4, 1, flags_for(6, 0, false), 0, false).view_of())
+    ok2.push_bytes(record_oid_bytes(b"z\xFF/leaf", 20u64, 1, 0x81A4, 1, flags_for(7, 0, false), 0, false).view_of())
+    push_checksum(mut ok2, 20u64)
+    let ix_s2: Index = parse_with(ok2.view_of(), Options.all())?
+    assert ix_s2.sorted
+    assert std.bytes.eq(listed_z(ix_s2, "src", Options.all()).view_of(), b"a\x00a\x00b\x00")
+    assert std.bytes.eq(listed_z(ix_s2, "src/", Options.default()).view_of(), b"b\x00")
+    assert std.bytes.eq(listed_z(ix_s2, "src-", Options.all()).view_of(), b"x\x00")
+    assert std.bytes.eq(listed_z(ix_s2, "src0", Options.all()).view_of(), b"x\x00")
+    assert ix_s2.list("sr", Options.all()).len() == 0u64
+    assert ix_s2.list("z", Options.all()).len() == 0u64
+    assert ix_s2.list("/", Options.all()).len() == 0u64
+    assert ix_s2.list("src//", Options.all()).len() == 0u64
+
+    // Reversed 65->64 seam sets sorted = false.
+    let rev2: Vec<u8> = index_header(2u32, 2u32)
+    rev2.push_bytes(record(p65, 1, 0x81A4, 1, flags_for(65, 0, false), 0, false).view_of())
+    rev2.push_bytes(record(p64, 1, 0x81A4, 1, flags_for(64, 0, false), 0, false).view_of())
+    push_checksum(mut rev2, 20u64)
+    assert !(parse_with(rev2.view_of(), Options.all())?).sorted
+
+    // Non-canonical v4 strip (prev[keep] == bytes[after]) degrades conservatively to sorted = false.
+    let nc4: Vec<u8> = index_header(2u32, 4u32)
+    nc4.push_bytes(record_v4(0, "src/b", 1, 0x81A4, 1, flags_for(5, 0, false)).view_of())
+    nc4.push_bytes(record_v4(3, "c/a", 1, 0x81A4, 1, flags_for(5, 0, false)).view_of())
+    push_checksum(mut nc4, 20u64)
+    let ix_nc4: Index = parse_with(nc4.view_of(), Options.all())?
+    assert !ix_nc4.sorted
+    assert std.bytes.eq(listed_z(ix_nc4, "src", Options.all()).view_of(), b"b\x00a\x00")
+}
+
+test "v2 SHA-256 64-byte padding truncation, EOF prev-path seam, and v4 long-keep slab copy" {
+    // SHA-256 v2 entry with 64-byte path needs 74 + 64 + 6 = 144 bytes; truncating 3 pad bytes
+    // before the 32-byte checksum must still fail Truncated at entry start (12), not BadExtension.
+    let p64: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let bad: Vec<u8> = index_header(1u32, 2u32)
+    push_stat_words(mut bad, 1, 0x81A4, 1, 32)
+    bad.push(0u8); bad.push(64u8)
+    bad.push_bytes(p64)
+    bad.push(0u8); bad.push(0u8); bad.push(0u8)
+    push_checksum(mut bad, 32u64)
+    let bad_err: Option<Error> = try { let _ = parse_with(bad.view_of(), Options { object: git.ObjectFormat.Sha256 })?; .None } catch { e => .Some(e) }
+    assert bad_err == .Some(Error.Truncated { at: 12u64 })
+
+    // Last two short v2 entries where entry 0 runs slow ('.git' suffix-safe '.gitignore') and entry 1
+    // starts within 64 bytes of EOF (guards prev_w slice in parse_v23_run_h).
+    let eof2: Vec<u8> = index_header(3u32, 2u32)
+    eof2.push_bytes(record("a/one", 1, 0x81A4, 1, flags_for(5, 0, false), 0, false).view_of())
+    eof2.push_bytes(record("b/.keep", 1, 0x81A4, 1, flags_for(7, 0, false), 0, false).view_of())
+    eof2.push_bytes(record("c/z", 1, 0x81A4, 1, flags_for(3, 0, false), 0, false).view_of())
+    push_checksum(mut eof2, 20u64)
+    let ix_eof: Index = parse_with(eof2.view_of(), Options.all())?
+    assert ix_eof.len() == 3u64 && ix_eof.sorted
+
+    // v4 keep > 64 bytes, 32-byte slash boundary, and filtered entry returning to slab fast path.
+    let deep: str = "d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/"
+    let d_a: str = std.text.concat(deep, "alpha.blood")
+    let v4: Vec<u8> = index_header(3u32, 4u32)
+    v4.push_bytes(record_v4(0, d_a, 1, 0x81A4, 1, flags_for(d_a.len(), 0, false)).view_of())
+    v4.push_bytes(record_v4(11, "beta.blood", 1, 0x81A4, 2, flags_for(deep.len() + 10u64, 1, false)).view_of())
+    v4.push_bytes(record_v4(10, "gamma.blood", 1, 0x81A4, 3, flags_for(deep.len() + 11u64, 0, false)).view_of())
+    push_checksum(mut v4, 20u64)
+    let ix_v4: Index = parse_with(v4.view_of(), Options.default())?
+    assert ix_v4.len() == 2u64 && ix_v4.sorted
+    assert std.bytes.eq(listed_z(ix_v4, "d1/d2", Options.default()).view_of(), b"d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/alpha.blood\x00d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/gamma.blood\x00")
+}
+
+test "last_slash_after_in and cmp_dir_prefix handle exact 32-byte and empty boundaries" {
+    assert last_slash_after_in(b"", 0u64, 0u64) == 0u64
+    assert last_slash_after_in(b"abc/", 0u64, 4u64) == 4u64
+    assert last_slash_after_in(b"/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0u64, 32u64) == 1u64
+    assert last_slash_after_in(b"x/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0u64, 34u64) == 2u64
+    assert last_slash_after_in(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0u64, 32u64) == 0u64
+    let empty: Index = Index.empty()
+    assert empty.sorted && empty.list("src", Options.all()).len() == 0u64
+}
+
+
+test "include_oids extracts SHA-1 and SHA-256 entry OIDs, mtime_ns, find and has_dir_prefix" {
+    // Build a v2 SHA-1 buffer with explicit non-zero OID and mtime_ns
+    let raw_oid: [u8; 20] = [
+        0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8, 0xBCu8, 0xDEu8, 0xF0u8, 0x11u8, 0x22u8,
+        0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8,
+    ]
+    let rec: Vec<u8> = []
+    push_stat_words(mut rec, 1700000001, 0x81A4, 42, 0, 123456789)
+    rec.push_bytes(raw_oid)
+    rec.push_u16_be(flags_for(9, 0, false))
+    rec.push_bytes(b"src/a.txt")
+    rec.push(0)
+    while rec.len() % 8 != 0 { rec.push(0) }
+
+    let buf: Vec<u8> = index_header(1, 2)
+    buf.push_bytes(rec.view_of())
+    push_checksum(mut buf, 20)
+
+    // Default parse skips OID slab
+    let ix_light: Index = parse(buf.view_of())?
+    assert ix_light.len() == 1u64
+    assert ix_light.entry_oid(0u64) is .None
+    assert ix_light.entry_mtime_ns(0u64) is .None
+
+    // With OIDs captures exact OID and mtime_ns
+    let ix: Index = parse_with(buf.view_of(), Options.with_oids())?
+    assert ix.len() == 1u64
+    let .Some(oid) = ix.entry_oid(0u64) else { assert false; return }
+    assert oid == git.Oid.from_sha1(raw_oid)
+    assert ix.entry_mtime_ns(0u64) == .Some(123456789u32)
+    assert ix.find(b"src/a.txt") == .Some(0u64)
+    assert ix.find(b"src/b.txt") is .None
+    assert ix.has_dir_prefix(b"src")
+    assert !ix.has_dir_prefix(b"sr")
+    assert !ix.has_dir_prefix(b"other")
+
+    // Build a v2 SHA-256 buffer with explicit non-zero 32-byte OID and mtime_ns
+    let raw_oid32: [u8; 32] = [
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8,
+        0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xBAu8, 0xDCu8, 0xFEu8,
+        0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x11u8, 0x22u8,
+        0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0x00u8,
+    ]
+    let rec256: Vec<u8> = []
+    push_stat_words(mut rec256, 1700000002, 0x81A4, 77, 0, 987654321)
+    rec256.push_bytes(raw_oid32)
+    rec256.push_u16_be(flags_for(13, 0, false))
+    rec256.push_bytes(b"src/sub/c.txt")
+    rec256.push(0)
+    while rec256.len() % 8 != 0 { rec256.push(0) }
+
+    let buf256: Vec<u8> = index_header(1, 2)
+    buf256.push_bytes(rec256.view_of())
+    push_checksum(mut buf256, 32)
+
+    // SHA-256 default parse skips the OID and mtime slabs
+    let ix256_light: Index = parse_with(buf256.view_of(), Options { object: git.ObjectFormat.Sha256 })?
+    assert ix256_light.len() == 1u64
+    assert ix256_light.object == git.ObjectFormat.Sha256
+    assert ix256_light.entry_oid(0u64) is .None
+    assert ix256_light.entry_mtime_ns(0u64) is .None
+
+    // SHA-256 with OIDs captures the exact 32-byte OID and mtime_ns
+    let ix256: Index = parse_with(buf256.view_of(), Options { object: git.ObjectFormat.Sha256, include_oids: true })?
+    assert ix256.len() == 1u64
+    let .Some(oid256) = ix256.entry_oid(0u64) else { assert false; return }
+    assert oid256 == git.Oid.from_sha256(raw_oid32)
+    assert ix256.entry_mtime_ns(0u64) == .Some(987654321u32)
+    assert ix256.find(b"src/sub/c.txt") == .Some(0u64)
+    assert ix256.find(b"src/a.txt") is .None
+    assert ix256.has_dir_prefix(b"src/sub")
+    assert ix256.has_dir_prefix(b"src")
+    assert !ix256.has_dir_prefix(b"src/su")
+    assert !ix256.has_dir_prefix(b"other")
+}
+
+
+test "TREE cache-tree extension parses valid and invalidated nodes when include_oids is true, ignores malformed TREE safely" {
+    // Build a v2 SHA-1 index with 2 entries: a/x.txt and b/y.txt
+    let raw_oid_a: [u8; 20] = [0x11u8; 20]
+    let raw_oid_b: [u8; 20] = [0x22u8; 20]
+    let root_tree: [u8; 20] = [0xAAu8; 20]
+    let sub_a_tree: [u8; 20] = [0xBBu8; 20]
+    let sub_b_tree: [u8; 20] = [0xCCu8; 20]
+
+    let buf: Vec<u8> = index_header(2u32, 2u32)
+    buf.push_bytes(record("a/x.txt", 10u32, 0x81A4u32, 1u32, flags_for(7u64, 0u8, false), 0u16, false).view_of())
+    buf.push_bytes(record("b/y.txt", 10u32, 0x81A4u32, 1u32, flags_for(7u64, 0u8, false), 0u16, false).view_of())
+
+    // Valid TREE extension: root "" (2 entries, 2 subtrees, root_tree), "a" (1, 0, sub_a_tree), "b" (-1 invalidated, 0)
+    let tree_ext: Vec<u8> = []
+    tree_ext.push(0u8)
+    tree_ext.push_bytes(b"2 2\n")
+    for b in root_tree { tree_ext.push(b) }
+    tree_ext.push_bytes(b"a")
+    tree_ext.push(0u8)
+    tree_ext.push_bytes(b"1 0\n")
+    for b in sub_a_tree { tree_ext.push(b) }
+    tree_ext.push_bytes(b"b")
+    tree_ext.push(0u8)
+    tree_ext.push_bytes(b"-1 0\n")
+
+    let full: Vec<u8> = []
+    full.push_bytes(buf.view_of())
+    full.push_bytes(extension("TREE", tree_ext.view_of()))
+    push_checksum(mut full, 20)
+
+    // Default (include_oids=false) skips cache_tree completely
+    let ix_light: Index = parse(full.view_of())?
+    assert ix_light.cache_tree().root() is .None
+
+    // With include_oids=true, valid root and subdir "a" resolve; invalidated "b" returns None
+    let ix: Index = parse_with(full.view_of(), Options.with_oids())?
+    let ct: CacheTree = ix.cache_tree()
+    assert ct.root() == .Some((2u32, git.Oid.from_sha1(root_tree)))
+    assert ct.find(b"a") == .Some((1u32, git.Oid.from_sha1(sub_a_tree)))
+    assert ct.find(b"b") is .None
+    assert ct.find(b"missing") is .None
+
+    // Truncated/malformed optional TREE extension must NOT fail index parsing; falls back to empty cache_tree
+    let bad_full: Vec<u8> = []
+    bad_full.push_bytes(buf.view_of())
+    bad_full.push_bytes(b"TREE")
+    bad_full.push_u32_be(5)
+    bad_full.push_bytes(b"\0")
+    bad_full.push_bytes(b"2 2\n") // missing 20-byte OID
+    push_checksum(mut bad_full, 20)
+    let ix_bad: Index = parse_with(bad_full.view_of(), Options.with_oids())?
+    assert ix_bad.len() == 2u64
+    assert ix_bad.cache_tree().root() is .None
+    let _ = raw_oid_a; let _ = raw_oid_b; let _ = sub_b_tree
+}
+
+test "cache-tree rejects oversized paths, cumulative byte bombs, and duplicate siblings" {
+    // 1. Single segment one byte past MAX_PATH -> rejected.
+    let ext1: Vec<u8> = []
+    ext1.push(0u8)
+    ext1.push_bytes(b"-1 1\n")
+    for _ in 0u64..4097u64 { ext1.push('a') }
+    ext1.push(0u8)
+    ext1.push_bytes(b"-1 0\n")
+    assert parse_cache_tree(ext1.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    // 2. parent (2048) + "/" + child (2047) == MAX_PATH is accepted.
+    let ext2: Vec<u8> = []
+    ext2.push(0u8)
+    ext2.push_bytes(b"-1 1\n")
+    for _ in 0u64..2048u64 { ext2.push('a') }
+    ext2.push(0u8)
+    ext2.push_bytes(b"-1 1\n")
+    for _ in 0u64..2047u64 { ext2.push('b') }
+    ext2.push(0u8)
+    ext2.push_bytes(b"-1 0\n")
+    let ct2: Vec<CacheTreeEntry> = parse_cache_tree(ext2.view_of(), git.ObjectFormat.Sha1)
+    assert ct2.len() == 3u64
+    assert ct2[2u64].path.len() == 4096u64
+
+    // 3. parent (2048) + "/" + child (2048) == MAX_PATH + 1 is rejected.
+    let ext3: Vec<u8> = []
+    ext3.push(0u8)
+    ext3.push_bytes(b"-1 1\n")
+    for _ in 0u64..2048u64 { ext3.push('a') }
+    ext3.push(0u8)
+    ext3.push_bytes(b"-1 1\n")
+    for _ in 0u64..2048u64 { ext3.push('b') }
+    ext3.push(0u8)
+    ext3.push_bytes(b"-1 0\n")
+    assert parse_cache_tree(ext3.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    // 4. Invalid UTF-8 bytes are rejected directly before decoding.
+    let ext4: Vec<u8> = []
+    ext4.push(0u8)
+    ext4.push_bytes(b"-1 1\n")
+    for _ in 0u64..2000u64 { ext4.push(0x80u8) }
+    ext4.push(0u8)
+    ext4.push_bytes(b"-1 0\n")
+    assert parse_cache_tree(ext4.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    // 5. Many children share a long parent: expansion exceeds the cumulative byte budget.
+    let ext5: Vec<u8> = []
+    ext5.push(0u8)
+    ext5.push_bytes(b"-1 1\n")
+    for _ in 0u64..2000u64 { ext5.push('a') }
+    ext5.push(0u8)
+    ext5.push_bytes(b"-1 200\n")
+    for i in 0u64..200u64 {
+        ext5.push('c')
+        ext5.push('0' + (i / 100u64).to_u8())
+        ext5.push('0' + ((i / 10u64) % 10u64).to_u8())
+        ext5.push('0' + (i % 10u64).to_u8())
+        ext5.push(0u8)
+        ext5.push_bytes(b"-1 0\n")
+    }
+    assert parse_cache_tree(ext5.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    // 6a. Exact duplicate siblings are rejected.
+    let ext6a: Vec<u8> = []
+    ext6a.push(0u8)
+    ext6a.push_bytes(b"-1 2\n")
+    ext6a.push('a')
+    ext6a.push(0u8)
+    ext6a.push_bytes(b"-1 0\n")
+    ext6a.push('a')
+    ext6a.push(0u8)
+    ext6a.push_bytes(b"-1 0\n")
+    assert parse_cache_tree(ext6a.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    // 6b. Invalid UTF-8 siblings are rejected before decoding.
+    let ext6b: Vec<u8> = []
+    ext6b.push(0u8)
+    ext6b.push_bytes(b"-1 2\n")
+    ext6b.push('a')
+    ext6b.push(0x80u8)
+    ext6b.push(0u8)
+    ext6b.push_bytes(b"-1 0\n")
+    ext6b.push('a')
+    ext6b.push(0x81u8)
+    ext6b.push(0u8)
+    ext6b.push_bytes(b"-1 0\n")
+    assert parse_cache_tree(ext6b.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    // 6c. Out-of-order duplicate siblings are caught after sorting.
+    let ext6c: Vec<u8> = []
+    ext6c.push(0u8)
+    ext6c.push_bytes(b"-1 3\n")
+    ext6c.push('b')
+    ext6c.push(0u8)
+    ext6c.push_bytes(b"-1 0\n")
+    ext6c.push('a')
+    ext6c.push(0u8)
+    ext6c.push_bytes(b"-1 0\n")
+    ext6c.push('a')
+    ext6c.push(0u8)
+    ext6c.push_bytes(b"-1 0\n")
+    assert parse_cache_tree(ext6c.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    // 7. Valid unsorted siblings still sort and are accepted.
+    let ext7: Vec<u8> = []
+    ext7.push(0u8)
+    ext7.push_bytes(b"-1 2\n")
+    ext7.push('b')
+    ext7.push(0u8)
+    ext7.push_bytes(b"-1 0\n")
+    ext7.push('a')
+    ext7.push(0u8)
+    ext7.push_bytes(b"-1 0\n")
+    let ct7: Vec<CacheTreeEntry> = parse_cache_tree(ext7.view_of(), git.ObjectFormat.Sha1)
+    assert ct7.len() == 3u64
+    assert ct7[1u64].path.cmp("a") is .Equal
+    assert ct7[2u64].path.cmp("b") is .Equal
+}
+
+test "summary flags populate without include_oids across v2, v3, and v4" {
+    // Plain v2 index: only regular stage-0 files carry no summary flags.
+    let plain: Vec<u8> = index_header(2u32, 2u32)
+    plain.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5u64, 0u8, false), 0u16, false))
+    plain.push_bytes(record("b.txt", 1, 0x81A4, 1, flags_for(5u64, 0u8, false), 0u16, false))
+    push_checksum(mut plain, 20u64)
+    assert_summary(parse(plain.view_of())?, false, false, false)
+    assert_summary(parse_with(plain.view_of(), Options.with_oids())?, false, false, false)
+
+    // v3 index with a regular file, all three conflict stages, an intent-to-add entry, and a gitlink.
+    let v3: Vec<u8> = index_header(6u32, 3u32)
+    v3.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5u64, 0u8, false), 0u16, false))
+    v3.push_bytes(record("b.txt", 1, 0x81A4, 1, flags_for(5u64, 1u8, false), 0u16, false))
+    v3.push_bytes(record("b.txt", 1, 0x81A4, 1, flags_for(5u64, 2u8, false), 0u16, false))
+    v3.push_bytes(record("b.txt", 1, 0x81A4, 1, flags_for(5u64, 3u8, false), 0u16, false))
+    v3.push_bytes(record("c.txt", 1, 0x81A4, 1, flags_for(5u64, 0u8, true), EXT_INTENT_TO_ADD, true))
+    v3.push_bytes(record("d.git", 1, MODE_GITLINK, 0, flags_for(5u64, 0u8, false), 0u16, false))
+    push_checksum(mut v3, 20u64)
+
+    // Stage0 drops the conflict stages but still reports ITA and gitlinks.
+    assert_summary(parse(v3.view_of())?, false, true, true)
+    assert_summary(parse_with(v3.view_of(), Options.default())?, false, true, true)
+    assert_summary(parse_with(v3.view_of(), Options.with_oids())?, false, true, true)
+    assert_summary(parse_with(v3.view_of(), Options { include_intent_to_add: false })?, false, false, true)
+    // All keeps the conflict stages, so conflicts is true.
+    assert_summary(parse_with(v3.view_of(), Options.all())?, true, true, true)
+    assert_summary(parse_with(v3.view_of(), Options.all_with_oids())?, true, true, true)
+
+    // v2 index with a conflict stage and a gitlink.
+    let v2: Vec<u8> = index_header(3u32, 2u32)
+    v2.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5u64, 0u8, false), 0u16, false))
+    v2.push_bytes(record("b.txt", 1, 0x81A4, 1, flags_for(5u64, 2u8, false), 0u16, false))
+    v2.push_bytes(record("c.git", 1, MODE_GITLINK, 0, flags_for(5u64, 0u8, false), 0u16, false))
+    push_checksum(mut v2, 20u64)
+    assert_summary(parse(v2.view_of())?, false, false, true)
+    assert_summary(parse_with(v2.view_of(), Options.with_oids())?, false, false, true)
+    assert_summary(parse_with(v2.view_of(), Options.all())?, true, false, true)
+    assert_summary(parse_with(v2.view_of(), Options.all_with_oids())?, true, false, true)
+
+    // v4 prefix-compressed index with a regular file, a stage-2 conflict, an ITA entry, and a gitlink.
+    let v4: Vec<u8> = index_header(4u32, 4u32)
+    v4.push_bytes(record_v4(0u64, "dir/a.txt", 1, 0x81A4, 1, flags_for(9u64, 0u8, false)))
+    v4.push_bytes(record_v4(5u64, "b.txt", 1, 0x81A4, 1, flags_for(9u64, 2u8, false)))
+    v4.push_bytes(record_v4(5, "c.txt", 1, 0x81A4, 1, flags_for(9, 0, true), .Some(EXT_INTENT_TO_ADD)))
+    v4.push_bytes(record_v4(5, "d.git", 1, MODE_GITLINK, 0, flags_for(9, 0, false)))
+    push_checksum(mut v4, 20u64)
+    let ix4_stage0: Index = parse(v4.view_of())?
+    assert ix4_stage0.len() == 3u64
+    assert_summary(ix4_stage0, false, true, true)
+    assert_summary(parse_with(v4.view_of(), Options.with_oids())?, false, true, true)
+    let ix4_all: Index = parse_with(v4.view_of(), Options.all())?
+    assert ix4_all.len() == 4u64
+    assert_summary(ix4_all, true, true, true)
+    assert_summary(parse_with(v4.view_of(), Options.all_with_oids())?, true, true, true)
+
+    // Many plain v2 entries plus a gitlink exercise the SIMD fast path parse_v23_run_h.
+    let many: Vec<u8> = index_header(12u32, 2u32)
+    for i in 0u64..11u64 {
+        let name: str = "f${i}.txt"
+        many.push_bytes(record(name, 1, 0x81A4, 1, flags_for(name.len(), 0u8, false), 0u16, false))
+    }
+    many.push_bytes(record("z.git", 1, MODE_GITLINK, 0, flags_for(5u64, 0u8, false), 0u16, false))
+    push_checksum(mut many, 20u64)
+    let ix_many: Index = parse(many.view_of())?
+    assert ix_many.len() == 12u64
+    assert_summary(ix_many, false, false, true)
+    assert_summary(parse_with(many.view_of(), Options.with_oids())?, false, false, true)
+}
+
+test "cache-tree rejects dot segments and invalid UTF-8 while keeping valid UTF-8" {
+    // Single short invalid UTF-8 segment.
+    let bad_short: Vec<u8> = []
+    bad_short.push(0u8)
+    bad_short.push_bytes(b"-1 1\n")
+    bad_short.push_bytes(b"a\x80")
+    bad_short.push(0u8)
+    bad_short.push_bytes(b"-1 0\n")
+    assert parse_cache_tree(bad_short.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    // Overlong UTF-8 and truncated multi-byte sequence.
+    let overlong: Vec<u8> = []
+    overlong.push(0u8)
+    overlong.push_bytes(b"-1 1\n")
+    overlong.push_bytes(b"\xC0\xAF")
+    overlong.push(0u8)
+    overlong.push_bytes(b"-1 0\n")
+    assert parse_cache_tree(overlong.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    let truncated: Vec<u8> = []
+    truncated.push(0u8)
+    truncated.push_bytes(b"-1 1\n")
+    truncated.push_bytes(b"\xC3")
+    truncated.push(0u8)
+    truncated.push_bytes(b"-1 0\n")
+    assert parse_cache_tree(truncated.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    // Invalid UTF-8 sibling cannot collide with a literal U+FFFD name.
+    let collide: Vec<u8> = []
+    collide.push(0u8)
+    collide.push_bytes(b"-1 2\n")
+    collide.push_bytes(b"a\x80")
+    collide.push(0u8)
+    collide.push_bytes(b"-1 0\n")
+    collide.push_bytes("a\u{FFFD}")
+    collide.push(0u8)
+    collide.push_bytes(b"-1 0\n")
+    assert parse_cache_tree(collide.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    // "." at depth 1 and depth 2.
+    let dot1: Vec<u8> = []
+    dot1.push(0u8)
+    dot1.push_bytes(b"-1 1\n")
+    dot1.push_bytes(b".")
+    dot1.push(0u8)
+    dot1.push_bytes(b"-1 0\n")
+    assert parse_cache_tree(dot1.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    let dot2: Vec<u8> = []
+    dot2.push(0u8)
+    dot2.push_bytes(b"-1 1\n")
+    dot2.push_bytes(b"a")
+    dot2.push(0u8)
+    dot2.push_bytes(b"-1 1\n")
+    dot2.push_bytes(b".")
+    dot2.push(0u8)
+    dot2.push_bytes(b"-1 0\n")
+    assert parse_cache_tree(dot2.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    // ".." at depth 1 and depth 2.
+    let dotdot1: Vec<u8> = []
+    dotdot1.push(0u8)
+    dotdot1.push_bytes(b"-1 1\n")
+    dotdot1.push_bytes(b"..")
+    dotdot1.push(0u8)
+    dotdot1.push_bytes(b"-1 0\n")
+    assert parse_cache_tree(dotdot1.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    let dotdot2: Vec<u8> = []
+    dotdot2.push(0u8)
+    dotdot2.push_bytes(b"-1 1\n")
+    dotdot2.push_bytes(b"a")
+    dotdot2.push(0u8)
+    dotdot2.push_bytes(b"-1 1\n")
+    dotdot2.push_bytes(b"..")
+    dotdot2.push(0u8)
+    dotdot2.push_bytes(b"-1 0\n")
+    assert parse_cache_tree(dotdot2.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    // ".." on an invalidated or valid node is rejected too.
+    let valid_oid: [u8; 20] = [0x33u8; 20]
+    let dotdot_valid: Vec<u8> = []
+    dotdot_valid.push(0u8)
+    dotdot_valid.push_bytes(b"1 1\n")
+    for b in valid_oid { dotdot_valid.push(b) }
+    dotdot_valid.push_bytes(b"..")
+    dotdot_valid.push(0u8)
+    dotdot_valid.push_bytes(b"1 0\n")
+    for b in valid_oid { dotdot_valid.push(b) }
+    assert parse_cache_tree(dotdot_valid.view_of(), git.ObjectFormat.Sha1).len() == 0u64
+
+    // Valid dot-bearing names and multi-byte UTF-8 survive with exact paths.
+    let ok_oid: [u8; 20] = [0x44u8; 20]
+    let valid: Vec<u8> = []
+    valid.push(0u8)
+    valid.push_bytes(b"-1 4\n")
+    valid.push_bytes(b".hidden")
+    valid.push(0u8)
+    valid.push_bytes(b"1 0\n")
+    for b in ok_oid { valid.push(b) }
+    valid.push_bytes(b"..a")
+    valid.push(0u8)
+    valid.push_bytes(b"1 0\n")
+    for b in ok_oid { valid.push(b) }
+    valid.push_bytes(b"a.")
+    valid.push(0u8)
+    valid.push_bytes(b"1 0\n")
+    for b in ok_oid { valid.push(b) }
+    valid.push_bytes(b"caf\xC3\xA9")
+    valid.push(0u8)
+    valid.push_bytes(b"1 0\n")
+    for b in ok_oid { valid.push(b) }
+    let entries: Vec<CacheTreeEntry> = parse_cache_tree(valid.view_of(), git.ObjectFormat.Sha1)
+    assert entries.len() == 5u64
+    assert entries[0u64].path.cmp("") is .Equal
+    assert entries[1u64].path.cmp("..a") is .Equal
+    assert entries[2u64].path.cmp(".hidden") is .Equal
+    assert entries[3u64].path.cmp("a.") is .Equal
+    assert entries[4u64].path.cmp("caf\u{e9}") is .Equal
+    let ct: CacheTree = CacheTree { nodes: entries }
+    let want_oid: git.Oid = git.Oid.from_sha1(ok_oid)
+    assert ct.find(b"..a") == .Some((1u32, want_oid))
+    assert ct.find(b".hidden") == .Some((1u32, want_oid))
+    assert ct.find(b"a.") == .Some((1u32, want_oid))
+    assert ct.find(b"caf\xC3\xA9") == .Some((1u32, want_oid))
+
+    // Index.cache_tree falls back to empty without failing parse when TREE carries a bad segment.
+    let base_ix: Vec<u8> = index_header(1u32, 2u32)
+    base_ix.push_bytes(record("a.txt", 1, 0x81A4, 1, flags_for(5u64, 0u8, false), 0u16, false))
+
+    let bad_tree_dot: Vec<u8> = []
+    bad_tree_dot.push(0u8)
+    bad_tree_dot.push_bytes(b"1 1\n")
+    for b in ok_oid { bad_tree_dot.push(b) }
+    bad_tree_dot.push_bytes(b"..")
+    bad_tree_dot.push(0u8)
+    bad_tree_dot.push_bytes(b"1 0\n")
+    for b in ok_oid { bad_tree_dot.push(b) }
+    let full_dot: Vec<u8> = []
+    full_dot.push_bytes(base_ix.view_of())
+    full_dot.push_bytes(extension("TREE", bad_tree_dot.view_of()).view_of())
+    push_checksum(mut full_dot, 20u64)
+    let ix_dot: Index = parse_with(full_dot.view_of(), Options.with_oids())?
+    assert ix_dot.len() == 1u64
+    let ct_dot: CacheTree = ix_dot.cache_tree()
+    assert ct_dot.root() is .None
+    assert ct_dot.find(b"..") is .None
+
+    let bad_tree_utf8: Vec<u8> = []
+    bad_tree_utf8.push(0u8)
+    bad_tree_utf8.push_bytes(b"1 1\n")
+    for b in ok_oid { bad_tree_utf8.push(b) }
+    bad_tree_utf8.push_bytes(b"a\x80")
+    bad_tree_utf8.push(0u8)
+    bad_tree_utf8.push_bytes(b"1 0\n")
+    for b in ok_oid { bad_tree_utf8.push(b) }
+    let full_utf8: Vec<u8> = []
+    full_utf8.push_bytes(base_ix.view_of())
+    full_utf8.push_bytes(extension("TREE", bad_tree_utf8.view_of()).view_of())
+    push_checksum(mut full_utf8, 20u64)
+    let ix_utf8: Index = parse_with(full_utf8.view_of(), Options.with_oids())?
+    assert ix_utf8.len() == 1u64
+    let ct_utf8: CacheTree = ix_utf8.cache_tree()
+    assert ct_utf8.root() is .None
+    assert ct_utf8.find(b"a\x80") is .None
+}

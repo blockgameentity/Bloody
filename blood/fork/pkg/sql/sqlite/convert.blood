@@ -1,0 +1,312 @@
+/// Direct value, error, and prepared-statement conversions between `pkg/sql` and `pkg/bsqlite`.
+namespace sql.sqlite
+
+priv const MAX_PARAMS: u64 = sql.Dialect.Sqlite.caps().max_bind_params
+
+/// Map a `bsqlite.Error` onto the uniform `sql.Error` taxonomy.
+priv fn map_bs_error(e: bsqlite.Error) -> sql.Error {
+    match e {
+        .Io => .Connection,
+        .BrokenPipe => .Connection,
+        .Busy => .Busy,
+        .Constraint => .Constraint,
+        .Sql { at } => .Syntax { at },
+        // bsqlite.Error.NotFound covers schema/name resolution, not zero-row results.
+        .NotFound => .Usage,
+        .Mismatch => .Decode,
+        .IntegerOverflow => .Decode,
+        .Transaction => .Transaction,
+        .Usage => .Usage,
+        .Unsupported => .Usage,
+        .Ambiguous => .Usage,
+        .Truncated => .Internal,
+        .Corrupt => .Internal,
+        .InvalidHeader => .Internal,
+        .ResourceLimit => .Internal,
+        .Full => .Internal,
+    }
+}
+
+/// Map a `bsqlite.ConstraintKind` subcode onto the uniform `sql.Error` taxonomy,
+/// matching `pkg/sql/pg` (`UniqueViolation`, `ForeignKeyViolation`, fallback `Constraint`).
+priv fn map_constraint_kind(kind: Option<bsqlite.ConstraintKind>) -> sql.Error {
+    match kind {
+        .Some(.Unique) | .Some(.PrimaryKey) | .Some(.RowId) => .UniqueViolation,
+        .Some(.ForeignKey) => .ForeignKeyViolation,
+        _ => .Constraint,
+    }
+}
+
+/// Map a `bsqlite.Error` using `db.last_constraint_kind()` when `e` is `Error.Constraint`.
+/// Call immediately after the failing `bsqlite` call, before statement cleanup or rollback.
+priv fn map_bs_error_for(db: bsqlite.Database, e: bsqlite.Error) -> sql.Error {
+    if e is .Constraint { map_constraint_kind(db.last_constraint_kind()) } else { map_bs_error(e) }
+}
+
+/// Map `sql.TxMode` to SQLite's `BEGIN` statement.
+/// SQLite has no `BEGIN READ ONLY` syntax, so `ReadOnly` starts a `BEGIN DEFERRED` transaction.
+priv fn tx_begin_sql(mode: sql.TxMode) -> str {
+    match mode {
+        .Deferred => "BEGIN DEFERRED",
+        .Immediate => "BEGIN IMMEDIATE",
+        .Exclusive => "BEGIN EXCLUSIVE",
+        .ReadOnly => "BEGIN DEFERRED",
+    }
+}
+
+/// Convert an application-level `sql.Val` to a `bsqlite.OwnedVal` for binding.
+/// Rejects `sql.Val.Ext` with `sql.Error.Usage` until SQLite defines extension tags.
+priv fn val_to_owned(v: sql.Val) -> bsqlite.OwnedVal fails { sql.Error } {
+    match v {
+        sql.Val.Null => bsqlite.OwnedVal.Null,
+        sql.Val.Bool(b) => bsqlite.OwnedVal.bool(b),
+        sql.Val.Int(i) => bsqlite.OwnedVal.Int(i),
+        sql.Val.Real(f) => bsqlite.OwnedVal.Real(f),
+        sql.Val.Text(s) => bsqlite.OwnedVal.text(s),
+        sql.Val.Bytes(b) => bsqlite.OwnedVal.blob(b.view_of()),
+        sql.Val.Ext { .. } => fail sql.Error.Usage,
+    }
+}
+
+/// Convert a borrowed `bsqlite.OwnedVal` into an owned `sql.Val`, validating UTF-8 on `Text`.
+priv fn owned_to_val(v: bsqlite.OwnedVal) -> sql.Val fails { sql.Error } {
+    match v {
+        bsqlite.OwnedVal.Null => sql.Val.Null,
+        bsqlite.OwnedVal.Int(i) => sql.Val.Int(i),
+        bsqlite.OwnedVal.Real(f) => sql.Val.Real(f),
+        bsqlite.OwnedVal.Text(b) => {
+            let s = try {
+                std.bytes.to_str(b.view_of())?
+            } catch {
+                std.Malformed { .. } => fail sql.Error.Decode,
+            }
+            sql.Val.Text(move s)
+        }
+        bsqlite.OwnedVal.Blob(b) => sql.Val.Bytes(b.clone()),
+    }
+}
+
+priv fn read_columns(st: bsqlite.Statement, ncols: u32) -> Vec<str> fails { sql.Error } {
+    let cols: Vec<str> = Vec.with_capacity(ncols.to_u64())
+    for c in 0u32..ncols {
+        let raw = try { st.column_name(c)? } catch { e => fail map_bs_error(e) }
+        let name = try {
+            std.bytes.to_str(raw)?
+        } catch {
+            std.Malformed { .. } => fail sql.Error.Decode,
+        }
+        cols.push(move name)
+    }
+    cols
+}
+
+priv fn read_record(st: bsqlite.Statement, ncols: u32) -> sql.Record fails { sql.Error } {
+    let vals: Vec<sql.Val> = Vec.with_capacity(ncols.to_u64())
+    for c in 0u32..ncols {
+        let cell = try { st.column(c)? } catch { e => fail map_bs_error(e) }
+        let val = owned_to_val(cell)?
+        vals.push(move val)
+    }
+    sql.Record { vals }
+}
+
+priv fn trap_wrong_owner(wrong: bool) requires !wrong {}
+
+priv fn consume_unreachable_stmt(move st: bsqlite.Statement) {
+    let _: () = loop (cur: bsqlite.Statement = move st) {
+        match move bsqlite.Statement.release_closed(move cur) {
+            .None => break,
+            .Some(still) => {
+                trap_wrong_owner(true)
+                continue(move still)
+            }
+        }
+    }
+}
+
+priv fn end_stmt(move end: bsqlite.StatementEnd) -> Option<bsqlite.Error> {
+    match move end {
+        .Closed => .None,
+        .Failed(e) => .Some(e),
+        .WrongOwner(still) => {
+            // Unreachable: `st` was prepared directly on `db`.
+            consume_unreachable_stmt(move still)
+            .Some(bsqlite.Error.Usage)
+        }
+    }
+}
+
+@derive(Copy)
+priv enum StmtMode { Rows, Exec }
+
+/// Bind `params` and drain `st` to `.Done`. Caller owns cancelling on error or resetting/finishing on ok.
+priv fn exec_bound_stmt(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    params: [sql.Val],
+    mode: StmtMode,
+) -> (sql.Rows, i64) needs { std.sys.Fs } fails { sql.Error } {
+    if params.len() != st.parameter_count().to_u64() { fail sql.Error.Usage }
+    for i in 0u64..params.len() {
+        let ov = val_to_owned(params[i])?
+        try { st.bind((i + 1u64).to_u32(), ov)? } catch { e => fail map_bs_error_for(db, e) }
+    }
+    let columns: Vec<str> = []
+    let items: Vec<sql.Record> = []
+    let described = false
+    let ncols = 0u32
+    while (try { st.step(mut db)? } catch { e => fail map_bs_error_for(db, e) }) is .Row {
+        if mode is .Rows {
+            if !described {
+                ncols = st.column_count()
+                columns = read_columns(st, ncols)?
+                described = true
+            }
+            items.push(read_record(st, ncols)?)
+        }
+    }
+    let changes = match mode {
+        .Rows => {
+            if !described { columns = read_columns(st, st.column_count())? }
+            0i64
+        }
+        .Exec => db.changes(),
+    }
+    (sql.Rows { columns, items }, changes)
+}
+
+/// Prepare, bind, and step a statement, canceling on failure and finishing on success.
+/// `Rows` returns populated `sql.Rows` and `0`; `Exec` discards rows and returns `db.changes()`.
+priv fn run_stmt(mut db: bsqlite.Database, query: str, params: [sql.Val], mode: StmtMode) -> (sql.Rows, i64) needs { std.sys.Fs } fails { sql.Error } {
+    if params.len() > MAX_PARAMS { fail sql.Error.Usage }
+    let st = try { db.prepare(query)? } catch { e => fail map_bs_error_for(db, e) }
+    let ran: Result<(sql.Rows, i64), sql.Error> = try exec_bound_stmt(mut db, mut st, params, mode)
+    match move ran {
+        .Err(e) => {
+            let _ = end_stmt(bsqlite.Statement.cancel(move st, mut db))
+            fail e
+        }
+        .Ok(out) => {
+            if end_stmt(bsqlite.Statement.finish(move st, mut db)) is .Some(fe) {
+                fail map_bs_error_for(db, fe)
+            }
+            out
+        }
+    }
+}
+
+/// Prepare, bind, and step a single statement directly into `sql.Rows` without an intermediate
+/// `bsqlite.RowSet`. Column names are read after the first `.Row` (or after `.Done` when empty)
+/// so any schema-change rebind performed on the first step is reflected.
+/// On failure (such as a mid-drain UTF-8 `Decode` error on `RETURNING`), cancels the statement so
+/// any pending draining write boundary is rolled back instead of committed.
+priv fn stmt_query_rows(mut db: bsqlite.Database, query: str, params: [sql.Val]) -> sql.Rows needs { std.sys.Fs } fails { sql.Error } {
+    let (rows, _) = run_stmt(mut db, query, params, .Rows)?
+    rows
+}
+
+/// Prepare, bind, and drain a single statement, returning `Database.changes()`.
+priv fn stmt_exec(mut db: bsqlite.Database, query: str, params: [sql.Val]) -> i64 needs { std.sys.Fs } fails { sql.Error } {
+    let (_, changes) = run_stmt(mut db, query, params, .Exec)?
+    changes
+}
+
+priv fn run_exec_script(mut db: bsqlite.Database, script: str) needs { std.sys.Fs } fails { sql.Error } {
+    try {
+        let _ = db.exec(script)?
+    } catch {
+        e => fail map_bs_error_for(db, e),
+    }
+}
+
+priv fn ascii_eq_lower(s: str, lower: str) -> bool {
+    if s.len() != lower.len() { return false }
+    for i in 0u64..s.len() {
+        if std.text.ascii_lower(s.byte(i)) != lower.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+priv fn is_pragma_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+/// Validate a `PRAGMA` body passed to `Sqlite.pragma_exec` (no leading `PRAGMA`, no `;`, no NUL).
+priv fn validate_pragma_expr(expr: str) fails { sql.Error } {
+    let n = expr.len()
+    let start = 0u64
+    while start < n && is_ascii_space(expr.byte(start)) {
+        start += 1u64
+    }
+    if start >= n || !is_pragma_ident_start(expr.byte(start)) {
+        fail sql.Error.Usage
+    }
+    for i in start..n {
+        let b = expr.byte(i)
+        if b == 0u8 || b == 59u8 { fail sql.Error.Usage }
+    }
+    if n - start >= 7u64 && is_ascii_space(expr.byte(start + 6u64)) {
+        let p0 = std.text.ascii_lower(expr.byte(start))
+        let p1 = std.text.ascii_lower(expr.byte(start + 1u64))
+        let p2 = std.text.ascii_lower(expr.byte(start + 2u64))
+        let p3 = std.text.ascii_lower(expr.byte(start + 3u64))
+        let p4 = std.text.ascii_lower(expr.byte(start + 4u64))
+        let p5 = std.text.ascii_lower(expr.byte(start + 5u64))
+        if p0 == 112u8 && p1 == 114u8 && p2 == 97u8 && p3 == 103u8 && p4 == 109u8 && p5 == 97u8 {
+            fail sql.Error.Usage
+        }
+    }
+}
+
+priv fn checkpoint_mode_sql(mode: CheckpointMode) -> str {
+    match mode {
+        .Passive => "PRAGMA wal_checkpoint(PASSIVE)",
+        .Full => "PRAGMA wal_checkpoint(FULL)",
+        .Restart => "PRAGMA wal_checkpoint(RESTART)",
+        .Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
+    }
+}
+
+priv fn decode_scalar_i64_rows(rows: sql.Rows) -> i64 fails { sql.Error } {
+    if rows.items.len() == 0u64 { fail sql.Error.NotFound }
+    if rows.items.len() != 1u64 || rows.items[0u64].vals.len() != 1u64 { fail sql.Error.Decode }
+    match rows.items[0u64].vals[0u64] {
+        sql.Val.Int(n) => n,
+        _ => fail sql.Error.Decode,
+    }
+}
+
+priv fn decode_scalar_str_rows(move rows: sql.Rows) -> str fails { sql.Error } {
+    if rows.items.len() == 0u64 { fail sql.Error.NotFound }
+    if rows.items.len() != 1u64 || rows.items[0u64].vals.len() != 1u64 { fail sql.Error.Decode }
+    let sql.Rows { items, .. } = move rows
+    let rec = try { items.pop()? } catch { std.NotFound => fail sql.Error.NotFound }
+    let sql.Record { vals } = move rec
+    let val = try { vals.pop()? } catch { std.NotFound => fail sql.Error.Decode }
+    match move val {
+        sql.Val.Text(s) => move s,
+        _ => fail sql.Error.Decode,
+    }
+}
+
+priv fn decode_checkpoint_rows(rows: sql.Rows) -> CheckpointStatus fails { sql.Error } {
+    if rows.items.len() != 1u64 || rows.items[0u64].vals.len() != 3u64 { fail sql.Error.Decode }
+    let vals = rows.items[0u64].vals.view_of()
+    let busy = match vals[0u64] {
+        sql.Val.Int(n) => n,
+        _ => fail sql.Error.Decode,
+    }
+    let log = match vals[1u64] {
+        sql.Val.Int(n) => n,
+        _ => fail sql.Error.Decode,
+    }
+    let checkpointed = match vals[2u64] {
+        sql.Val.Int(n) => n,
+        _ => fail sql.Error.Decode,
+    }
+    CheckpointStatus { busy, log, checkpointed }
+}

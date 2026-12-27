@@ -1,0 +1,840 @@
+/// Atomic publish I/O, deterministic `ar`/`libtool` packing, and compiler config resolution
+/// alongside IR preparation and archive building for `std_archive.blood`.
+namespace blood.emit;
+
+priv fn std_archive_unlink_quiet_at(dfd: std.os.DirFd, name: [u8]) needs { std.os.Libc } {
+    dfd.unlink_at_bytes(name, 0i32) ?? ()
+}
+
+/// `fchmod`, `sync`, and `close` an opened temporary file `fd` inside `dfd`. When `write_code` is
+/// already `Option.Some`, skips `fchmod` and `sync` so the write errno wins over a later `close`
+/// error. Unlinks `tmp_bytes` and fails `StoreIo` attributed to `err_path` on any error.
+priv fn std_archive_seal_tmp_at(
+    dfd: std.os.DirFd,
+    tmp_bytes: [u8],
+    move fd: std.os.Fd,
+    mode: u32,
+    write_code: Option<i32>,
+    err_path: str,
+) needs { std.os.Libc } fails { EmitFault } {
+    let finish_code: Option<i32> = match write_code {
+        Option.Some(code) => Option.Some(code)
+        Option.None => try {
+            std.os.fchmod(fd.borrow().raw_fd(), mode)?
+            std.os.sync(fd)?
+            Option.None
+        } catch {
+            std.os.Errno { code } => Option.Some(code)
+        }
+    }
+    let close_code: Option<i32> = try { std.os.close(move fd)?; Option.None } catch {
+        std.os.Errno { code } => Option.Some(code)
+    }
+    let io_code: Option<i32> = match finish_code {
+        Option.Some(code) => Option.Some(code)
+        Option.None => close_code
+    }
+    if io_code is Option.Some(code) {
+        std_archive_unlink_quiet_at(dfd, tmp_bytes)
+        fail EmitFault.StoreIo { path: err_path.clone(), code }
+    }
+}
+
+/// Rename `tmp_bytes` to `dst_leaf` inside `dfd`, unlinking `tmp_bytes` on failure.
+priv fn std_archive_rename_tmp_at(
+    dfd: std.os.DirFd,
+    tmp_bytes: [u8],
+    dst_leaf: str,
+) needs { std.os.Libc } fails { EmitFault } {
+    let dst_bytes = std.bytes.of_str(dst_leaf)
+    try {
+        dfd.rename_at_bytes(tmp_bytes, dfd, dst_bytes.view_of())?
+    } catch {
+        std.os.Errno { code } => {
+            std_archive_unlink_quiet_at(dfd, tmp_bytes)
+            fail EmitFault.StoreIo { path: dst_leaf.clone(), code }
+        }
+    }
+}
+
+priv fn std_archive_write_atomic_at(dfd: std.os.DirFd, leaf: str, bytes: [u8], mode: u32) needs { std.os.Libc } fails { EmitFault } {
+    if !std_archive_single_leaf_ok(leaf) {
+        fail EmitFault.BodyGap { item: "std-archive", reason: "invalid archive output filename: $leaf" }
+    }
+    let opts = blood.host.StageDir.WriteOptions { mode, durability: .File(.Stable) }
+    try { blood.host.write_atomic_at(dfd, leaf, bytes, opts)? } catch {
+        std.os.Errno { code } => fail EmitFault.StoreIo { path: leaf.clone(), code }
+    }
+}
+
+priv fn std_archive_copy_stream_to_fd(src_fd: std.os.Fd, dst_fd: std.os.Fd, max_bytes: u64) -> Option<blood.Hash> needs { std.os.Libc } {
+    std_archive_stream_fd(src_fd, dst_fd, true, max_bytes)
+}
+
+priv fn std_archive_publish_file_at(dfd: std.os.DirFd, src_path: str, mode: u32) -> (str, blood.Hash) needs { std.os.Libc } fails { EmitFault } {
+    let rflags: i32 = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let src_fd: std.os.Fd = try { std.os.open(src_path, rflags, 0u32)? } catch {
+        std.os.Errno { code } => fail EmitFault.StoreIo { path: src_path.clone(), code }
+    }
+    defer std.os.close_quiet(move src_fd)
+    let (tmp_name, dst_fd) = try { blood.host.create_temp_at(dfd, "sa-ar")? } catch {
+        std.os.Errno { code } => fail EmitFault.StoreIo { path: "sa-ar", code }
+    }
+    let tmp_bytes = std.bytes.of_str(tmp_name)
+    let digest_opt = std_archive_copy_stream_to_fd(src_fd, dst_fd, STD_ARCHIVE_FILE_MAX_BYTES)
+    let write_code: Option<i32> = if digest_opt is Option.Some { Option.None } else { Option.Some(std.os.EIO) }
+    std_archive_seal_tmp_at(dfd, tmp_bytes.view_of(), move dst_fd, mode, write_code, src_path)?
+    let digest = digest_opt ?? fail EmitFault.StoreCorrupt { what: "std archive copy", at: 0u64 }
+    if digest == blood.zero_hash() {
+        std_archive_unlink_quiet_at(dfd, tmp_bytes.view_of())
+        fail EmitFault.StoreCorrupt { what: "zero std archive digest", at: 0u64 }
+    }
+    let final_name = std_archive_file_name(digest)
+    std_archive_rename_tmp_at(dfd, tmp_bytes.view_of(), final_name)?
+    (final_name, digest)
+}
+
+priv fn std_archive_copy_member_obj(src_path: str, dst_path: str) needs { std.os.Libc } fails { EmitFault } {
+    let rflags: i32 = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let src_fd: std.os.Fd = try { std.os.open(src_path, rflags, 0u32)? } catch {
+        std.os.Errno { code } => fail EmitFault.StoreIo { path: src_path.clone(), code }
+    }
+    defer std.os.close_quiet(move src_fd)
+    let wflags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let dst_fd: std.os.Fd = try { std.os.open(dst_path, wflags, STD_ARCHIVE_FILE_MODE)? } catch {
+        std.os.Errno { code } => fail EmitFault.StoreIo { path: dst_path.clone(), code }
+    }
+    let ok = std_archive_copy_stream_to_fd(src_fd, dst_fd, STD_ARCHIVE_FILE_MAX_BYTES) is Option.Some
+    let close_code: Option<i32> = try { std.os.close(move dst_fd)?; Option.None } catch {
+        std.os.Errno { code } => Option.Some(code)
+    }
+    if !ok {
+        std.os.unlink_quiet(dst_path)
+        fail EmitFault.StoreIo { path: dst_path.clone(), code: std.os.EIO }
+    }
+    if close_code is Option.Some(code) {
+        std.os.unlink_quiet(dst_path)
+        fail EmitFault.StoreIo { path: dst_path.clone(), code }
+    }
+}
+
+priv fn std_archive_ensure_dir(path: str) -> std.os.DirFd needs { std.os.Libc } fails { EmitFault } {
+    let clean = emit_trim_slash(path)
+    let parent = (try std.path.parent_in(std.path.host_flavor(), clean)).ok() ?? ""
+    if parent != "" && parent != clean {
+        emit_make_dir_all(parent)?
+    }
+    let _ = try { std.os.mkdir(clean, STD_ARCHIVE_DIR_MODE)? } catch {
+        std.os.Errno { code } => if code != std.os.EEXIST { fail EmitFault.StoreIo { path: clean.clone(), code } }
+    }
+    let dfd: std.os.DirFd = try { std.os.DirFd.open_dir_nofollow(clean)? } catch {
+        std.os.Errno { code } => fail EmitFault.StoreIo { path: clean.clone(), code }
+    }
+    errdefer std.os.DirFd.close_quiet(move dfd)
+    let st = try { dfd.borrow().fstat()? } catch {
+        std.os.Errno { code } => fail EmitFault.StoreIo { path: clean.clone(), code }
+    }
+    if (std.sys.stat_mode(st) & 0xf000u16) != 0x4000u16 {
+        fail EmitFault.StoreIo { path: clean.clone(), code: std.os.ENOTDIR }
+    }
+    move dfd
+}
+
+/// Refuse unsupported `std` archive targets and hosts lacking the target's archiver (Apple
+/// `libtool` for macOS) before creating staging files or compiling modules.
+priv fn std_archive_check_pack_host(target: compiler.LlvmTarget, triple: str) fails { EmitFault } {
+    if std.os.windows() || !std_archive_supported_target(target) {
+        fail .InvalidTarget(triple.clone())
+    }
+    if target is .Aarch64MacOs && !std.os.macos() {
+        fail .BodyGap { item: "std-archive", reason: "packing $triple requires a macOS host (Apple libtool)" }
+    }
+}
+
+/// Write a deterministic static archive at `<stage_dir>/archive.a.tmp` from sorted member object
+/// basenames under `<stage_dir>/members` (running the archiver with `cwd = <stage_dir>/members` so
+/// host paths never enter headers and relative staging directories stay valid), returning its path.
+priv fn std_archive_pack_a(
+    target: compiler.LlvmTarget,
+    triple: str,
+    cc_path: str,
+    stage_dir: str,
+    sorted_names: Vec<str>,
+) -> str needs { std.os.Libc } fails { EmitFault } {
+    std_archive_check_pack_host(target, triple)?
+    if sorted_names.len() == 0u64 {
+        fail EmitFault.BodyGap { item: "std-archive", reason: "cannot archive zero object files" }
+    }
+    let rsp_name = "members.rsp"
+    let tmp_a_name = "archive.a.tmp"
+    let members_dir = "$stage_dir/members"
+    let rsp_path = "$stage_dir/$rsp_name"
+    let tmp_a_path = "$stage_dir/$tmp_a_name"
+    let lines: str = ""
+    for nm in sorted_names {
+        if !std_archive_member_name_ok(nm) {
+            fail EmitFault.BodyGap { item: "std-archive", reason: "invalid archive member name: $nm" }
+        }
+        lines.push(nm)
+        lines.push("\n")
+    }
+    try { blood.drive_core.write_file_bytes(rsp_path, lines)? } catch {
+        std.os.Errno { code } => fail EmitFault.StoreIo { path: rsp_path.clone(), code }
+    }
+    std.os.unlink_quiet(tmp_a_path)
+    let cmd = match target {
+        compiler.LlvmTarget.X86_64Linux | compiler.LlvmTarget.Aarch64Linux => {
+            let ar_prog = blood.drive_core.find_host_tool_for_cc("llvm-ar", blood.drive_core.ToolKind.Llvm, cc_path)
+                ?? (blood.drive_core.find_host_tool("ar", blood.drive_core.ToolKind.Plain) ?? "ar")
+            let c = std.sys.command(ar_prog)
+            c.cwd = members_dir
+            std.sys.arg(mut c, "rcsD")
+            std.sys.arg(mut c, "../$tmp_a_name")
+            std.sys.arg(mut c, "@../$rsp_name")
+            c
+        }
+        compiler.LlvmTarget.Aarch64MacOs => {
+            let libtool_prog = blood.drive_core.apple_xcrun_find("libtool", "/usr/bin/libtool")
+            let c = std.sys.command(libtool_prog)
+            c.cwd = members_dir
+            std.sys.arg(mut c, "-static")
+            std.sys.arg(mut c, "-D")
+            std.sys.arg(mut c, "-no_warning_for_no_symbols")
+            std.sys.arg(mut c, "-filelist")
+            std.sys.arg(mut c, "../$rsp_name")
+            std.sys.arg(mut c, "-o")
+            std.sys.arg(mut c, "../$tmp_a_name")
+            c
+        }
+        _ => fail EmitFault.InvalidTarget { target: triple.clone() }
+    }
+    let out: std.sys.Output = provide { std.sys.SystemProcess } {
+        try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { path, .. } => fail EmitFault.CcSpawn { at: "std-archive", path }
+        }
+    }
+    let ec = blood.drive_core.exit_code(out.status)
+    if ec != 0u32 {
+        fail EmitFault.CcFailed { at: "std-archive", exit: ec, stderr: out.stderr }
+    }
+    tmp_a_path
+}
+
+pub fn std_archive_resolve_cc(
+    cc_path: str,
+    triple: str,
+    purpose: blood.drive_core.EmitPurpose,
+    opt: blood.drive_core.OptLevel,
+) -> (CcIdentity, BackingObjSpec) needs { std.os.Libc } fails { EmitFault } {
+    let knobs = blood.drive_core.BuildKnobs {
+        lto: Option.Some(blood.drive_core.LtoMode.Off),
+        pgo: Option.Some(blood.drive_core.PgoMode.Off),
+        opt: Option.Some(opt),
+    }
+    let cc = cc_identity_from_digest(emit_cc_digest_with_knobs(
+        cc_path, triple, purpose, blood.drive_core.LinkKind.Executable, knobs,
+    )?)
+    let spec = emit_backing_spec_for_std_archive(cc, purpose, false)
+    if cc.trust is .Unverified || !emit_backing_spec_eligible(spec) {
+        fail EmitFault.BodyGap { item: "std-archive", reason: "compiler configuration is not eligible for std archive" }
+    }
+    (cc, spec)
+}
+
+priv struct StdArchiveFnLayout {
+    priv bucket_ids: Vec<u8>
+    priv unit_member: Map<blood.link.UnitId, u32>
+    priv raw_sym_member: Map<str, u32>
+    priv member_names: Vec<str>
+    priv member_syms: Vec<Vec<str>>
+    priv member_raw_refs: Vec<Vec<blood.link.UnitId>>
+    priv units_out: Vec<StdArchiveUnit>
+    priv arch_shards: Vec<ShardSpec>
+    priv fn_idxs: Vec<u64>
+    priv rt_member_by_name: Map<str, u32>
+}
+
+priv struct StdArchiveEmittedFns {
+    priv nodes: Vec<blood.query.ClosedNodeEntry>
+    priv pending_consts: Map<u8, Vec<ConstShardRow>>
+    priv modules: Vec<(str, EmittedUnit)>
+    priv pool: GluePool
+    priv member_glue_buckets: Vec<Set<u32>>
+}
+
+priv struct StdArchiveConstBuckets {
+    priv fn_deps: Vec<Set<u32>>
+    priv id_to_bucket: Map<blood.link.UnitId, u32>
+    priv sym_to_bucket: Map<str, u32>
+}
+
+priv fn std_archive_partition_fns(
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    table: EmitFrozenTable,
+    dep: ShardDepIndex,
+) -> StdArchiveFnLayout fails { EmitFault } {
+    let width = std_archive_bucket_count(fn_units.len())
+    let by_bucket = Map.new<u8, Vec<(blood.query.CloseNode, str)>>()
+    let fn_keys = fn_units.keys_view()
+    let fn_vals = fn_units.values_view()
+    for i: u64 in 0..fn_keys.len() {
+        let bucket = compiler.shard_index(fn_vals[i].fname, width).to_u8()
+        let list = by_bucket.remove(bucket) ?? Vec.new<(blood.query.CloseNode, str)>()
+        list.push((fn_keys[i], fn_vals[i].fname.clone()))
+        by_bucket.insert(bucket, list)
+    }
+    let bucket_ids = by_bucket.keys()
+    bucket_ids.sort()
+    let nm = bucket_ids.len()
+
+    let unit_member = Map.new<blood.link.UnitId, u32>()
+    let raw_sym_member = Map.new<str, u32>()
+    let member_names: Vec<str> = Vec.with_capacity(nm)
+    let member_syms: Vec<Vec<str>> = Vec.with_capacity(nm)
+    let member_raw_refs: Vec<Vec<blood.link.UnitId>> = Vec.with_capacity(nm)
+    let units_out: Vec<StdArchiveUnit> = []
+    let arch_shards: Vec<ShardSpec> = Vec.with_capacity(nm)
+    let fn_idxs: Vec<u64> = Vec.with_capacity(nm)
+    let nc = emit_refs_cache()
+
+    for m_idx: u64 in 0..nm {
+        let bucket = bucket_ids[m_idx]
+        let list = by_bucket.remove(bucket) ?? continue
+        list.sort_by(|a: (blood.query.CloseNode, str), b: (blood.query.CloseNode, str)| -> Ordering { a.1.cmp(b.1) })
+        let mname = "fn_${std_archive_pad2(bucket)}.o"
+        let syms_here: Vec<str> = Vec.with_capacity(list.len())
+        let refs_here: Vec<blood.link.UnitId> = []
+        let members: Vec<blood.query.CloseNode> = Vec.with_capacity(list.len())
+        for (node, _fname) in list {
+            let Option.Some(u) = fn_units.get_view(node) else { continue }
+            let sym = emit_unit_syms(u.id, dep.label_by_id)?.fn_sym
+            let raw = compiler.sym_ident(compiler.unit_sym_text(sym))
+            unit_member.insert(u.id, m_idx.to_u32())
+            raw_sym_member.insert(raw.clone(), m_idx.to_u32())
+            syms_here.push(raw.clone())
+            let stamp = std_archive_unit_stamp(dep, u, mut nc)
+            units_out.push(StdArchiveUnit { raw_sym: raw, content: u.content, member: m_idx.to_u32(), unit_stamp: stamp })
+            for r in u.refs {
+                if r is Option.Some(blood.link.DefRef.Unit { id: rid }) {
+                    refs_here.push(rid)
+                }
+            }
+            members.push(node)
+        }
+        syms_here.sort()
+        member_names.push(mname)
+        member_syms.push(syms_here)
+        member_raw_refs.push(refs_here)
+        fn_idxs.push(arch_shards.len())
+        arch_shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.std_archive(bucket) }, spec_digest: blood.zero_hash(), members })
+    }
+
+    let rt_member_by_name = Map.with_capacity<str, u32>(table.rt_by_name.len())
+    for rt in table.rt_by_name {
+        if unit_member.get_cloned(rt.id) is Option.Some(rm) {
+            rt_member_by_name.insert_str_view(rt.name, rm)
+        }
+    }
+    StdArchiveFnLayout {
+        bucket_ids, unit_member, raw_sym_member, member_names, member_syms,
+        member_raw_refs, units_out, arch_shards, fn_idxs, rt_member_by_name,
+    }
+}
+
+priv fn std_archive_emit_fn_shards(
+    move plan: ShardPlan,
+    mut inp: DirectEmitInput,
+    mut layout: StdArchiveFnLayout,
+    workers: u64,
+) -> StdArchiveEmittedFns fails { EmitFault } {
+    let arch_shards = std.mem.replace<Vec<ShardSpec>>(mut layout.arch_shards, [])
+    let arch_plan = ShardPlan { roots: plan.roots, target: plan.target, nodes: plan.nodes, shards: move arch_shards }
+    let rlp = emit_direct_plan_release_leaves(arch_plan, mut inp)?
+    // Keep every canonical archive definition exported (`hidden`, never `internal`) and drop
+    // `never_static` assumptions: any downstream program may call an archived `std` function with
+    // a static `.rodata` buffer. `clean` masks stay sound because they depend only on `std`'s own
+    // callees, and `plan_std_archive_filter` blocks callers whenever any transitive callee differs.
+    rlp.private_by_bucket = Map.new()
+    rlp.buf_ns_by_bucket = Map.new()
+    let pending = std.mem.replace<Option<PendingShards>>(mut inp.pending, Option.None)
+        ?? fail EmitFault.BodyGap { item: "std-archive", reason: "missing pending shards" }
+    inp.dep_index = Option.None
+    inp.leaf_cands = Option.None
+    inp.call_sites = Option.None
+    inp.make_fn_targets = Option.None
+    let leaves: Option<ReleaseLeafPlan> = Option.Some(move rlp)
+    let built_list: Vec<DirectBuiltShard> = if layout.fn_idxs.len() == 0u64 {
+        Vec.new<DirectBuiltShard>()
+    } else {
+        emit_direct_run_fn_specs_take(
+            mut inp.table, arch_plan.shards, layout.fn_idxs, mut inp.fn_units, mut leaves,
+            .Off, .None,
+            // Archived std shards always emit optimized; only -Os/-Oz disables clmul cloning.
+            if libllvm_level_is_size(direct_emit_opt_level(inp.cc)) { .Size } else { .Speed },
+            workers,
+        )?
+    }
+    let ordered = Map.with_capacity<ShardBucket, DirectBuiltShard>(built_list.len())
+    while built_list.len() != 0u64 {
+        let b = built_list.pop() ?? break
+        ordered.insert(b.bucket, b)
+    }
+
+    let nm = layout.bucket_ids.len()
+    let modules: Vec<(str, EmittedUnit)> = []
+    let pool = GluePool {}
+    let member_glue_buckets: Vec<Set<u32>> = [Set.new<u32>() for _: u64 in 0..nm]
+    for m_idx: u64 in 0..nm {
+        let bucket = layout.bucket_ids[m_idx]
+        let built = ordered.remove(ShardBucket.std_archive(bucket)) ?? fail EmitFault.BodyGap { item: "std-archive", reason: "missing fn shard $bucket" }
+        for gd in built.glue_defs {
+            let gb = compiler.shard_index(gd.sym, EMIT_GLUE_SHARD_COUNT)
+            let _ = member_glue_buckets[m_idx].insert(gb)
+        }
+        emit_record_glue_pool(mut pool, built.glue_defs, built.glue_support)?
+        let unit = EmittedUnit {
+            name: built.name,
+            ir: built.ir,
+            key: built.key,
+            bytes_hex: built.bytes_hex,
+            shared: [],
+        }
+        modules.push((layout.member_names[m_idx].clone(), unit))
+    }
+    StdArchiveEmittedFns {
+        nodes: arch_plan.nodes,
+        pending_consts: pending.consts,
+        modules,
+        pool,
+        member_glue_buckets,
+    }
+}
+
+/// Record one referenced symbol from a `const` or `glue` bucket into its direct `fn` member
+/// dependencies (`fn_deps`) and cross-bucket edges (`edge_set`), returning the normalized
+/// identifier (`compiler.sym_ident(sym)`) for callers that perform extra lookups.
+priv fn std_archive_record_bucket_sym_dep(
+    sym: str,
+    self_bucket: u32,
+    raw_sym_member: Map<str, u32>,
+    sym_to_bucket: Map<str, u32>,
+    mut fn_deps: Set<u32>,
+    mut edge_set: Set<u32>,
+) -> str {
+    let ident = compiler.sym_ident(sym)
+    if raw_sym_member.get_cloned(ident) is Option.Some(q) {
+        let _ = fn_deps.insert(q)
+    }
+    if sym_to_bucket.get_cloned(ident) is Option.Some(tb) {
+        if tb != self_bucket {
+            let _ = edge_set.insert(tb)
+        }
+    }
+    ident
+}
+
+priv fn std_archive_record_const_ptrs(
+    ptrs: Vec<compiler.ConstPtr>,
+    self_bucket: u32,
+    raw_sym_member: Map<str, u32>,
+    const_sym_to_bucket: Map<str, u32>,
+    mut fn_deps: Set<u32>,
+    mut edge_set: Set<u32>,
+) {
+    for p in ptrs {
+        let _ = std_archive_record_bucket_sym_dep(
+            p.sym, self_bucket, raw_sym_member, const_sym_to_bucket, mut fn_deps, mut edge_set,
+        )
+    }
+}
+
+/// Re-bucket constants into 16 deterministic `weak_odr hidden` buckets and close pointer deps.
+priv fn std_archive_emit_const_buckets(
+    mut pending_consts: Map<u8, Vec<ConstShardRow>>,
+    raw_sym_member: Map<str, u32>,
+    triple: str,
+    emitter: compiler.UnitEmitterId,
+    mut modules: Vec<(str, EmittedUnit)>,
+) -> StdArchiveConstBuckets fails { EmitFault } {
+    let const_by_name = Map.new<str, ConstShardRow>()
+    let ckeys = pending_consts.keys()
+    ckeys.sort()
+    for cb in ckeys {
+        if pending_consts.remove(cb) is Option.Some(rows) {
+            for r in move rows {
+                if !const_by_name.contains(r.name) {
+                    let name = r.name.clone()
+                    const_by_name.insert(move name, move r)
+                }
+            }
+        }
+    }
+    let n_cb = STD_ARCHIVE_CONST_BUCKETS.to_u64()
+    let const_buckets: Vec<Vec<ConstShardRow>> = [Vec.new<ConstShardRow>() for _: u64 in 0..n_cb]
+    let id_to_bucket = Map.new<blood.link.UnitId, u32>()
+    let sym_to_bucket = Map.new<str, u32>()
+    for cname in compiler.sorted_text(const_by_name.keys_view()) {
+        let Option.Some(row) = const_by_name.remove(cname) else { continue }
+        let cb = compiler.shard_index(row.name, STD_ARCHIVE_CONST_BUCKETS)
+        if row.id is Option.Some(cid) { id_to_bucket.insert(cid, cb) }
+        sym_to_bucket.insert(compiler.sym_ident(compiler.unit_sym_text(row.input.sym)), cb)
+        const_buckets[cb.to_u64()].push(row)
+    }
+    let fn_deps: Vec<Set<u32>> = [Set.new<u32>() for _: u64 in 0..n_cb]
+    let edges: Vec<Vec<u32>> = [Vec.new<u32>() for _: u64 in 0..n_cb]
+    for cb: u64 in 0..n_cb {
+        if const_buckets[cb].len() == 0u64 { continue }
+        let cb_u = cb.to_u32()
+        let edge_set = Set.new<u32>()
+        for row in const_buckets[cb] {
+            std_archive_record_const_ptrs(row.input.ptrs, cb_u, raw_sym_member, sym_to_bucket, mut fn_deps[cb], mut edge_set)
+            for sr in row.input.side {
+                std_archive_record_const_ptrs(sr.ptrs, cb_u, raw_sym_member, sym_to_bucket, mut fn_deps[cb], mut edge_set)
+            }
+        }
+        edges[cb] = std_archive_sorted_u32_set(edge_set, Option.None)
+        let rows = std.mem.replace<Vec<ConstShardRow>>(mut const_buckets[cb], Vec.new<ConstShardRow>())
+        let cunit = emit_render_const_shard_weak(cb.to_u8(), rows, triple, emitter)?
+        modules.push(("const_${std_archive_pad2(cb.to_u8())}.o", cunit))
+    }
+    std_archive_close_bucket_deps(mut fn_deps, edges)
+    StdArchiveConstBuckets { fn_deps, id_to_bucket, sym_to_bucket }
+}
+
+/// Partition hoisted glue into 16 deterministic `weak_odr` buckets and close glue references.
+priv fn std_archive_emit_glue_buckets(
+    mut pool: GluePool,
+    raw_sym_member: Map<str, u32>,
+    const_sym_to_bucket: Map<str, u32>,
+    const_fn_deps: Vec<Set<u32>>,
+    triple: str,
+    emitter: compiler.UnitEmitterId,
+    mut modules: Vec<(str, EmittedUnit)>,
+) -> Vec<Set<u32>> fails { EmitFault } {
+    let n_gb = EMIT_GLUE_SHARD_COUNT.to_u64()
+    let glue_buckets: Vec<Vec<compiler.IrGlueDef>> = [Vec.new<compiler.IrGlueDef>() for _: u64 in 0..n_gb]
+    let glue_sym_to_bucket = Map.new<str, u32>()
+    for sym in compiler.sorted_text(pool.defs.keys_view()) {
+        let Option.Some(def) = pool.defs.remove(sym) else { continue }
+        let gb = compiler.shard_index(sym, EMIT_GLUE_SHARD_COUNT)
+        glue_sym_to_bucket.insert(compiler.sym_ident(sym), gb)
+        glue_buckets[gb.to_u64()].push(def)
+    }
+    let fn_deps: Vec<Set<u32>> = [Set.new<u32>() for _: u64 in 0..n_gb]
+    let edges: Vec<Vec<u32>> = [Vec.new<u32>() for _: u64 in 0..n_gb]
+    for gb: u64 in 0..n_gb {
+        if glue_buckets[gb].len() == 0u64 { continue }
+        let gb_u = gb.to_u32()
+        let edge_set = Set.new<u32>()
+        for def in glue_buckets[gb] {
+            for s in def.used_syms {
+                let ident = std_archive_record_bucket_sym_dep(
+                    s, gb_u, raw_sym_member, glue_sym_to_bucket, mut fn_deps[gb], mut edge_set,
+                )
+                if const_sym_to_bucket.get_cloned(ident) is Option.Some(cb) {
+                    for q in const_fn_deps[cb.to_u64()].items_view() {
+                        let _ = fn_deps[gb].insert(q)
+                    }
+                }
+            }
+        }
+        edges[gb] = std_archive_sorted_u32_set(edge_set, Option.None)
+        let defs = std.mem.replace<Vec<compiler.IrGlueDef>>(mut glue_buckets[gb], Vec.new<compiler.IrGlueDef>())
+        let gunit = emit_assemble_one_glue_shard(gb_u, defs, pool.types, pool.decls, pool.attrs, triple, emitter)?
+        modules.push(("glue_${std_archive_pad2(gb.to_u8())}.o", gunit))
+    }
+    std_archive_close_bucket_deps(mut fn_deps, edges)
+    fn_deps
+}
+
+priv fn std_archive_insert_deps_except(src: Set<u32>, exclude: u32, mut dst: Set<u32>) {
+    for q in src.items_view() {
+        if q != exclude { let _ = dst.insert(q) }
+    }
+}
+
+/// Assemble per-member dependency sets from structured refs/call-graph edges (including
+/// `CalleeEdge.Runtime`), consts, glue, and external symbol references scanned directly from
+/// every rendered LLVM IR module (`fn`, `const`, `glue`, `blame`) so implicit runtime helpers
+/// added during decode/direct lowering (`PerfCounter.NowNs`, `rt_op_bits`, etc.) and transitive
+/// weak-member chains cannot be missed.
+priv fn std_archive_build_members(
+    nodes: Vec<blood.query.ClosedNodeEntry>,
+    mut layout: StdArchiveFnLayout,
+    const_id_to_bucket: Map<blood.link.UnitId, u32>,
+    const_fn_deps: Vec<Set<u32>>,
+    member_glue_buckets: Vec<Set<u32>>,
+    glue_fn_deps: Vec<Set<u32>>,
+    modules: Vec<(str, EmittedUnit)>,
+) -> Vec<StdArchiveMember> {
+    let nm = layout.bucket_ids.len()
+    let member_dep_sets: Vec<Set<u32>> = [Set.new<u32>() for _: u64 in 0..nm]
+    let by_def = Map.with_capacity<blood.ingest.Lineage, blood.link.UnitId>(nodes.len())
+    let by_memo = Map.with_capacity<blood.Hash, blood.link.UnitId>(nodes.len())
+    for e in nodes {
+        match e.node {
+            blood.query.CloseNode.Member { def } => { by_def.insert(def, e.summary.id); () }
+            blood.query.CloseNode.Inst { memo } => { by_memo.insert(memo, e.summary.id); () }
+        }
+    }
+    for e in nodes {
+        let Option.Some(p) = layout.unit_member.get_cloned(e.summary.id) else { continue }
+        for ce in e.summary.callees {
+            let target_id: Option<blood.link.UnitId> = match ce {
+                blood.query.CalleeEdge.Concrete { def } => by_def.get_cloned(def)
+                blood.query.CalleeEdge.Inst { req } => by_memo.get_cloned(req.memo)
+                blood.query.CalleeEdge.Runtime { sym } => {
+                    std_archive_add_runtime_callee_dep(mut member_dep_sets[p.to_u64()], p, sym, layout.rt_member_by_name)
+                    Option.None
+                }
+            }
+            if target_id is Option.Some(tid) {
+                if layout.unit_member.get_cloned(tid) is Option.Some(q) {
+                    if q != p { let _ = member_dep_sets[p.to_u64()].insert(q) }
+                }
+            }
+        }
+    }
+    for m_idx: u64 in 0..nm {
+        let self_m = m_idx.to_u32()
+        for rid in layout.member_raw_refs[m_idx] {
+            let added = match layout.unit_member.get_cloned(rid) {
+                Option.Some(q) => if q != self_m { let _ = member_dep_sets[m_idx].insert(q); true } else { false }
+                Option.None => false
+            }
+            if !added {
+                if const_id_to_bucket.get_cloned(rid) is Option.Some(cb) {
+                    std_archive_insert_deps_except(const_fn_deps[cb.to_u64()], self_m, mut member_dep_sets[m_idx])
+                }
+            }
+        }
+        for gb in member_glue_buckets[m_idx].items_view() {
+            std_archive_insert_deps_except(glue_fn_deps[gb.to_u64()], self_m, mut member_dep_sets[m_idx])
+        }
+    }
+    let resolved_deps = std_archive_resolve_member_deps(nm, modules, member_dep_sets)
+
+    let members_out: Vec<StdArchiveMember> = Vec.with_capacity(nm)
+    let m_idx: u64 = 0u64
+    for m_deps in move resolved_deps {
+        members_out.push(StdArchiveMember {
+            name: std.mem.replace<str>(mut layout.member_names[m_idx], ""),
+            raw_syms: std.mem.replace<Vec<str>>(mut layout.member_syms[m_idx], Vec.new<str>()),
+            deps: m_deps,
+        })
+        m_idx += 1u64
+    }
+    members_out
+}
+
+/// Whether `purpose` belongs to the move-specialized `.Release` precompiled `std` archive class
+/// rather than the shared unspecialized `.Dev`/`.Test` class.
+pub fn std_archive_is_release(purpose: blood.drive_core.EmitPurpose) -> bool {
+    match purpose {
+        .Release => true
+        .Dev | .Test => false
+    }
+}
+
+/// Lower and render a closed `std` bundle into deterministic, archive-ready LLVM IR modules
+/// under one `EmitPurpose` class: `.Dev | .Test` keep `std.dbg` and skip `$$own` move
+/// specialization, while `.Release` strips `std.dbg` and runs `$$own` move specialization with
+/// empty entry roots (keeping `prog.runtime`). Both scan and plan with `.Release` leaf
+/// candidates for cross-bucket `available_externally` leaves and `clean` buffer facts (up to 64
+/// strong `hidden` `fn_XX` buckets with mirrored pure constants; 16 `weak_odr` `glue_XX` buckets;
+/// 16 `weak_odr hidden` `const_XX` buckets; and `weak_odr hidden` `blame`), excluding `rt_unit`
+/// and `entry_unit`.
+pub fn prepare_std_archive_ir(
+    move prog: blood.query.ClosedBundle,
+    purpose: blood.drive_core.EmitPurpose,
+    cc: CcIdentity,
+    emitter: compiler.UnitEmitterId,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    nominal_labels: Map<blood.link.LayoutId, str>,
+    workers: u64,
+) -> StdArchivePrepared fails { EmitFault } {
+    let triple = prog.target.clone()
+    let target = compiler.target_from_triple(triple) ?? fail EmitFault.InvalidTarget { target: triple.clone() }
+    if !std_archive_supported_target(target) {
+        fail EmitFault.InvalidTarget { target: triple.clone() }
+    }
+    if !(prog.const_trap is blood.query.ConstTrap.None) {
+        fail EmitFault.BodyGap { item: "std-archive", reason: "const trap bundle cannot be archived" }
+    }
+    prog.rt_mode = compiler.RtMode.Program
+    prog.entry_abi = compiler.EntryAbi.Library
+    let orig_n = prog.units.len()
+    if std_archive_is_release(purpose) {
+        emit_strip_release_dbg(mut prog)?
+        // Archive bundles list every archived `std` root in `BundleEntry.Exports`, which
+        // `emit_specialize_owned` would skip as entry roots. Pass empty roots (keeping
+        // `prog.runtime`) to match downstream executables whose `main` is the sole root.
+        let _ = emit_specialize_owned_with_roots(mut prog, [], [])
+    }
+    let labels = emit_program_label_map(prog)
+    let blames = emit_entry_blames(prog, labels)?
+    let blame_ir = emit_library_metadata_mode(triple, target, blames, true, false)
+    let w = if workers == 0u64 { 1u64 } else { workers }
+    let (plan, inp, _, _) = emit_build_direct_input_prepared(
+        move prog, orig_n, .Release, "", cc, "", emitter, w, .None, nominal_labels,
+    )?
+    if inp.table.apple_objc {
+        fail EmitFault.BodyGap { item: "std-archive", reason: "apple_objc bundle cannot be archived" }
+    }
+    emit_attach_fn_sources(mut inp, sources)
+    if inp.pending is Option.None {
+        fail EmitFault.BodyGap { item: "std-archive", reason: "missing pending shards" }
+    }
+
+    // Promote export cones conservatively without calling `selection_full_export_cones`. Keep
+    // `elide_heap_deadline` from the closed `std` bundle: `seed_alloc_cone` is callee-only and
+    // fails closed on missing callees, indirect closure calls, and missing local seeds, while
+    // `std_archive_unit_stamp_with_sources` and reverse-BFS still reject any mismatch.
+    inp.fn_units.for_each_mut(|_node: blood.query.CloseNode, mut u: DirectFnUnit| -> () {
+        u.uses_arena_cone = true
+        u.uses_frame_cone = true
+        u.counted = false
+    })
+
+    let dep = match std.mem.replace<Option<ShardDepIndex>>(mut inp.dep_index, Option.None) {
+        Option.Some(d) => move d
+        Option.None => emit_shard_dep_index_w(inp.table, w)
+    }
+    let saved_noms: Option<StdArchiveStrippedNoms> = if inp.table.nominal_labels.len() != 0u64 {
+        let stripped = std_archive_strip_nominals(inp.table, dep.label_by_id, w)
+        Option.Some(std_archive_swap_nominals(mut dep, move stripped))
+    } else {
+        Option.None
+    }
+    let shared_rt = dep.shared_rt
+
+    let layout = std_archive_partition_fns(inp.fn_units, inp.table, dep)?
+    match move saved_noms {
+        Option.Some(orig) => { let _ = std_archive_swap_nominals(mut dep, move orig) }
+        Option.None => ()
+    }
+    inp.dep_index = Option.Some(move dep)
+    if std_archive_is_release(purpose) { inp.leaf_policy = .StdArchive }
+    let StdArchiveEmittedFns { nodes, pending_consts, modules, pool, member_glue_buckets } =
+        std_archive_emit_fn_shards(move plan, mut inp, mut layout, w)?
+    let StdArchiveConstBuckets { fn_deps: const_fn_deps, id_to_bucket: const_id_to_bucket, sym_to_bucket: const_sym_to_bucket } =
+        std_archive_emit_const_buckets(mut pending_consts, layout.raw_sym_member, triple, emitter, mut modules)?
+    let glue_fn_deps = std_archive_emit_glue_buckets(
+        mut pool, layout.raw_sym_member, const_sym_to_bucket, const_fn_deps, triple, emitter, mut modules,
+    )?
+    if blames.len() > 0u64 {
+        let blame_hex = emit_bytes_hex(blame_ir)
+        let blame_key = compiler.unit_blob_key("b2.unit-blame-weak.v1", emitter, blame_hex)
+        modules.push(("blame.o", EmittedUnit { name: "blame", ir: blame_ir, key: blame_key, bytes_hex: blame_hex, shared: [] }))
+    }
+    let members_out = std_archive_build_members(
+        nodes, mut layout, const_id_to_bucket, const_fn_deps, member_glue_buckets, glue_fn_deps, modules,
+    )
+    layout.units_out.sort_by(|a: StdArchiveUnit, b: StdArchiveUnit| -> Ordering { a.raw_sym.cmp(b.raw_sym) })
+    StdArchivePrepared {
+        target_triple: triple,
+        target,
+        purpose,
+        emitter: emitter.clone(),
+        shared_rt,
+        units: move layout.units_out,
+        members: members_out,
+        modules,
+    }
+}
+
+/// Compile `prepared.modules` with `host_cache = .None, backing_objs = .None` under explicit
+/// `(purpose, opt)` (`lto = Off`, `pgo = Off`), pack them into a deterministic `.a`, and publish
+/// both `libblood_std-<digest>.a` and `index.pack` atomically into `out_dir`. `purpose` must
+/// match `prepared`'s `.Release` vs `.Dev`/`.Test` class.
+pub fn build_prepared_std_archive_at(
+    prepared: StdArchivePrepared,
+    row_key: blood_core.ContentDigest,
+    out_dir: str,
+    purpose: blood.drive_core.EmitPurpose,
+    opt: blood.drive_core.OptLevel,
+    cc_path: str,
+) -> BuiltStdArchive needs { std.os.Libc } fails { EmitFault } {
+    if std_archive_is_release(prepared.purpose) != std_archive_is_release(purpose) {
+        fail EmitFault.BodyGap { item: "std-archive", reason: "prepared IR purpose does not match archive spec" }
+    }
+    std_archive_check_pack_host(prepared.target, prepared.target_triple)?
+    let (cc, spec) = std_archive_resolve_cc(cc_path, prepared.target_triple, purpose, opt)?
+    let key = std_archive_key(row_key, prepared.emitter, spec)
+    let clean_out = emit_trim_slash(out_dir)
+    let out_dfd = std_archive_ensure_dir(clean_out)?
+    defer std.os.DirFd.close_quiet(move out_dfd)
+
+    let pid: i32 = std.os.current_pid().to_i32()
+    let seed: u64 = std.rt.temp_nonce(pid, "stdarch")
+    let stage_dir = emit_make_stage_dir(clean_out, pid, seed)?
+    defer { std.os.remove_all(stage_dir) ?? () }
+    let objs_dir = "$stage_dir/objs"
+    let members_dir = "$stage_dir/members"
+    emit_make_dir(objs_dir)?
+    emit_make_dir(members_dir)?
+
+    let plan_units: Vec<EmittedUnit> = Vec.with_capacity(prepared.modules.len())
+    let names: Vec<str> = Vec.with_capacity(prepared.modules.len())
+    for (mname, unit) in prepared.modules {
+        if !std_archive_member_name_ok(mname) {
+            fail EmitFault.BodyGap { item: "std-archive", reason: "invalid archive member name: $mname" }
+        }
+        names.push(mname.clone())
+        plan_units.push(unit.clone())
+    }
+    let compile_plan = EmitPlan {
+        target: prepared.target_triple.clone(),
+        units: move plan_units,
+        hits: 0u64,
+        renders: 0u64,
+    }
+    let cfg = EmitConfig {
+        purpose,
+        emitter: prepared.emitter.clone(),
+        cc: cc.clone(),
+        cc_path: cc_path.clone(),
+        host_cache: Option<str>.None,
+        host_cache_access: HostCacheAccess.ReadOnly,
+        remarks: false,
+    }
+    let run = compile_objects_backed(compile_plan, cfg, objs_dir, false, Option<str>.None)?
+
+    for (mname, unit) in prepared.modules {
+        let src_obj = emit_obj_path(objs_dir, cc, unit.bytes_hex)
+        std_archive_copy_member_obj(src_obj, "$members_dir/$mname")?
+    }
+    names.sort()
+    let tmp_a_path = std_archive_pack_a(prepared.target, prepared.target_triple, cc_path, stage_dir, names)?
+
+    let (archive_name, archive_digest) = std_archive_publish_file_at(out_dfd, tmp_a_path, STD_ARCHIVE_FILE_MODE)?
+    let index = StdArchiveIndex {
+        format_version: STD_ARCHIVE_FORMAT_VERSION,
+        key,
+        row_key,
+        target: spec.target.clone(),
+        archive_name: archive_name.clone(),
+        archive_digest,
+        shared_rt: prepared.shared_rt,
+        units: prepared.units.clone(),
+        members: prepared.members.clone(),
+    }
+    if !std_archive_index_valid(index) {
+        fail EmitFault.BodyGap { item: "std-archive", reason: "generated std archive index failed validation" }
+    }
+    let env_bytes = std_archive_encode_index(index)
+    if env_bytes.len() > STD_ARCHIVE_INDEX_MAX_BYTES {
+        fail EmitFault.BodyGap { item: "std-archive", reason: "std archive index exceeds 4 MiB limit" }
+    }
+    std_archive_write_atomic_at(out_dfd, STD_ARCHIVE_INDEX_NAME, env_bytes.view_of(), STD_ARCHIVE_FILE_MODE)?
+    try { std.os.DirFd.sync(out_dfd)? } catch {
+        std.os.Errno { code } => fail EmitFault.StoreIo { path: clean_out.clone(), code }
+    }
+    BuiltStdArchive {
+        dir: clean_out.clone(),
+        archive_path: "$clean_out/$archive_name",
+        index,
+        reused: false,
+        compiled: run.compiled,
+    }
+}

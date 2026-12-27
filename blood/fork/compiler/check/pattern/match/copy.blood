@@ -1,0 +1,630 @@
+namespace blood.check;
+
+/// Queues the detached-copy check of a `match` over a view: the bindings each arm judged
+/// (match_pat_judge).
+priv fn match_copy_queue(mut s: State, scrutinee: std.meta.Expr, move drafts: Vec<ArmDraft>, arms: Vec<std.meta.MatchArm>) {
+    if drafts.len() == 0 { return }
+    let out: Vec<MatchCopyArm> = []
+    for i in 0..drafts.len() {
+        if drafts[i].binds.len() != 0 {
+            out.push(MatchCopyArm { block: drafts[i].block, defer_start: drafts[i].defer_start, defer_end: drafts[i].defer_end, body_site: site(arms[i].body), binds: std.mem.take(mut drafts[i].binds) })
+        }
+    }
+    if out.len() != 0 {
+        s.match_copy_checks.push(MatchCopyCheck { body: s.cur, base_block: blood.Ordinal.index(drafts[0].block), join_block: s.b.at, at: site(scrutinee), arms: out })
+    }
+}
+
+/// Queues the detached-copy check of an `if` or boolean condition's `is` tests. Each is watched
+/// from its own matching side to where the branches meet, so a later test filling its bindings is
+/// not treated as a mutation of them.
+priv fn match_copy_queue_is(mut s: State, cond: std.meta.Expr, body: std.meta.Expr, defers_from: u64, tests: Vec<IsBinds>) {
+    for t in tests {
+        let arm = MatchCopyArm { block: t.entry, defer_start: defers_from, defer_end: s.b.defers.len(), body_site: site(body), binds: t.binds.clone() }
+        s.match_copy_checks.push(MatchCopyCheck { body: s.cur, base_block: blood.Ordinal.index(t.entry), join_block: s.b.at, at: site(cond), from: MatchCopyFrom.Is, arms: [arm] })
+    }
+}
+
+/// What may run once a source's staging read is done, in the match's own body: those ops, and the
+/// blocks they sit in.
+priv struct MatchLive { priv ops: Set<u64>, priv blocks: Set<u64> }
+
+/// Whether the match consumes every source: nothing the CFG can reach past its staging read reads
+/// or writes one, nor any body whose literal may run alongside it (match_body_runs).
+priv fn match_sources_dead(s: State, c: MatchCopyCheck, sources: Vec<MatchCopySource>) -> bool {
+    let own_body = c.body.to_u64()
+    for src in sources {
+        let lid: blood.LocalId = blood.Ordinal.of(src.local.to_u64())
+        let live = match_body_live(s, own_body, src)
+        let n = if s.bodies.len() == 0 { 1u64 } else { s.bodies.len() }
+        for k in 0..n {
+            let own = k == own_body
+            if !own && !match_body_runs(s, own_body, k, live, src) { continue }
+            if k == s.cur.to_u64() {
+                if match_source_touched_in(s.b, live, lid, own) { return false }
+            } else if s.bodies[k].b is .Some(parked) {
+                if match_source_touched_in(parked, live, lid, own) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// match_live in body `k`'s builder, the current one or a parked one.
+priv fn match_body_live(s: State, k: u64, src: MatchCopySource) -> MatchLive {
+    if k == s.cur.to_u64() { return match_live(s.b, src) }
+    if k < s.bodies.len() {
+        if s.bodies[k].b is .Some(parked) { return match_live(parked, src) }
+    }
+    MatchLive { ops: Set.new(), blocks: Set.new() }
+}
+
+/// Whether body `k` may run alongside a source of a match written in body `own_body`: a body nested
+/// in the match's is judged by the literal of its ancestor written there (OpenBody.parent and
+/// .gap). A literal past the staging read runs with the match. One written before it runs with
+/// the match only while the source still holds its value (match_gap_reenters). Any other body may.
+/// A task forked anywhere on the way down (the ancestor or a body inside it, such as a `fork` in a
+/// callback whose call has finished) outlives that call: while its scope is open, it runs on.
+priv fn match_body_runs(s: State, own_body: u64, k: u64, live: MatchLive, src: MatchCopySource) -> bool {
+    let anc: Option<(u64, bool)> = loop (cur: u64 = k, hops: u64 = 0, task: bool = false) {
+        if cur >= s.bodies.len() || hops > s.bodies.len() { break Option<(u64, bool)>.None }
+        let open = task || (s.bodies[cur].snapshot_bits && match_task_open(s.bodies[cur].joined_by, src))
+        let parent = s.bodies[cur].parent.to_u64()
+        if parent == own_body { break Option.Some((cur, open)) }
+        if cur == 0 || parent == cur { break Option<(u64, bool)>.None }
+        continue(parent, hops + 1, open)
+    }
+    let .Some((a, task)) = anc else { return true }
+    let found: Option<(u64, blood.cfg.TempId)> = match s.bodies[a].gap {
+        .Some(gap) => .Some((blood.Ordinal.index(gap.entry_bb), gap.dst_temp)),
+        .None => .None,
+    }
+    let .Some((bb, dst)) = found else { return true }
+    if bb == src.block || live.blocks.contains(bb) { return true }
+    let lid: blood.LocalId = blood.Ordinal.of(src.local.to_u64())
+    if own_body == s.cur.to_u64() { return match_gap_reenters(s.b, bb, dst, task, lid, live, src) }
+    if own_body < s.bodies.len() {
+        if s.bodies[own_body].b is .Some(parked) { return match_gap_reenters(parked, bb, dst, task, lid, live, src) }
+    }
+    true
+}
+
+/// Whether a literal written before a source's staging read (its gap enters block `bb` and leaves
+/// its value in `dst`) still runs once that read is done. A closure is second-class: it runs only
+/// inside the call it is passed to, so one whose call finished before the read is done with the
+/// source. It runs after only when the staging block is reached from it while the source still
+/// holds its value (a path through the source's `ScopeEnd` reaches a new value), and either the
+/// call taking it is live (match_temp_live) or it is a forked task still running (`task`,
+/// match_task_open), which runs alongside whatever its parent does next.
+priv fn match_gap_reenters(b: CfgBuilder, bb: u64, dst: blood.cfg.TempId, task: bool, lid: blood.LocalId, live: MatchLive, src: MatchCopySource) -> bool {
+    if !match_reaches_in_life(b, bb, src.block, lid) { return false }
+    task || match_temp_live(b, dst, live)
+}
+
+/// Whether a task literal forked before a source's staging read may still run there: a `scope`'s
+/// exit joins every task forked in it, so one whose scope (`joined_by`) is not open around the
+/// match has finished. Scopes are lexical, so the frame is open exactly where its `scope` body is:
+/// inside it the task runs on, past its exit it is done. One no scope joins may run on.
+priv fn match_task_open(joined_by: Option<u32>, src: MatchCopySource) -> bool {
+    match joined_by {
+        .Some(frame) => src.scopes.contains(frame),
+        .None => true,
+    }
+}
+
+/// Whether block `to` is reached from block `from` without passing a `ScopeEnd` of local `lid`.
+priv fn match_reaches_in_life(b: CfgBuilder, from: u64, to: u64, lid: blood.LocalId) -> bool {
+    let succs = match_succs(b)
+    let seen: Set<u64> = Set.new()
+    let queue: Vec<u64> = [from]
+    let qpos: u64 = 0
+    while qpos < queue.len() {
+        let bi = queue[qpos]
+        qpos += 1
+        if bi >= b.blocks.len() || !seen.insert(bi) { continue }
+        if bi == to { return true }
+        if !match_scope_ends(b, bi, lid) { match_push_block_succs(b, succs, bi, mut queue) }
+    }
+    false
+}
+
+/// Whether block `bi` ends local `lid`'s scope.
+priv fn match_scope_ends(b: CfgBuilder, bi: u64, lid: blood.LocalId) -> bool {
+    for op_id in b.blocks[bi].ops {
+        let oi = blood.Ordinal.index(op_id)
+        if oi < b.g.ops.rows.len() && (b.g.ops.rows[oi] is blood.cfg.Op.ScopeEnd { locals } && locals.contains(lid)) { return true }
+    }
+    false
+}
+
+/// Whether a live op takes literal value `t`, or a temp read or built from it. A literal stored
+/// into a place may be called wherever the place is read, so that counts as live too.
+priv fn match_temp_live(b: CfgBuilder, t: blood.cfg.TempId, live: MatchLive) -> bool {
+    let temps: Set<u64> = Set.new()
+    let _ = temps.insert(blood.Ordinal.index(t))
+    let grew = true
+    while grew {
+        grew = false
+        for oi in 0..b.g.ops.rows.len() {
+            let into: Option<blood.cfg.TempId> = match b.g.ops.rows[oi] {
+                blood.cfg.Op.Read { dst, site } => if match_site_in(b, site, temps) { .Some(dst) } else { .None },
+                blood.cfg.Op.Make { dst, parts } => if match_temps_hit(parts, temps) { .Some(dst) } else { .None },
+                _ => .None,
+            }
+            if into is .Some(d) && temps.insert(blood.Ordinal.index(d)) { grew = true }
+        }
+    }
+    for oi in 0..b.g.ops.rows.len() {
+        if b.g.ops.rows[oi] is blood.cfg.Op.Fill { src, .. } && temps.contains(blood.Ordinal.index(src)) { return true }
+        if !live.ops.contains(oi) { continue }
+        let hit = match b.g.ops.rows[oi] {
+            blood.cfg.Op.Read { site, .. } => match_site_in(b, site, temps),
+            blood.cfg.Op.Make { parts, .. } => match_temps_hit(parts, temps),
+            blood.cfg.Op.Call { args, .. } | blood.cfg.Op.Intrinsic { args, .. } | blood.cfg.Op.Pure { args, .. } => match_args_hit(b, args, temps),
+            blood.cfg.Op.Closure { captures, .. } => match_sites_hit(b, captures, temps),
+            _ => false,
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// Whether use `site` names a place rooted at one of `temps`.
+priv fn match_site_in(b: CfgBuilder, site: blood.cfg.UseId, temps: Set<u64>) -> bool {
+    let ui = blood.Ordinal.index(site)
+    if ui >= b.uses.len() { return false }
+    let pi = blood.Ordinal.index(b.uses[ui].place)
+    pi < b.g.places.rows.len() && (b.g.places.rows[pi].root is blood.cfg.Root.Temp { temp } && temps.contains(blood.Ordinal.index(temp)))
+}
+
+priv fn match_sites_hit(b: CfgBuilder, sites: Vec<blood.cfg.UseId>, temps: Set<u64>) -> bool {
+    for site in sites { if match_site_in(b, site, temps) { return true } }
+    false
+}
+
+priv fn match_temps_hit(parts: Vec<blood.cfg.TempId>, temps: Set<u64>) -> bool {
+    for p in parts { if temps.contains(blood.Ordinal.index(p)) { return true } }
+    false
+}
+
+priv fn match_args_hit(b: CfgBuilder, args: Vec<blood.cfg.Arg>, temps: Set<u64>) -> bool {
+    for a in args {
+        let hit = match a {
+            blood.cfg.Arg.Temp { temp } => temps.contains(blood.Ordinal.index(temp)),
+            blood.cfg.Arg.Site { site } => match_site_in(b, site, temps),
+        }
+        if hit { return true }
+    }
+    false
+}
+
+priv fn match_place_rooted(g: blood.cfg.Cfg, pid: blood.cfg.PlaceId, lid: blood.LocalId) -> bool {
+    let idx = blood.Ordinal.index(pid)
+    idx < g.places.rows.len() && (g.places.rows[idx].root is blood.cfg.Root.Local { local } && local == lid)
+}
+
+/// Whether body builder `b` reads or writes local `lid`: anywhere in another body, and in the
+/// match's own (`own`) only on a live op (match_live).
+priv fn match_source_touched_in(b: CfgBuilder, live: MatchLive, lid: blood.LocalId, own: bool) -> bool {
+    for u in b.uses {
+        if match_place_rooted(b.g, u.place, lid) && (!own || live.ops.contains(blood.Ordinal.index(u.op))) { return true }
+    }
+    for oi in 0..b.g.ops.rows.len() {
+        if b.g.ops.rows[oi] is blood.cfg.Op.Fill { dst, .. } && match_place_rooted(b.g, dst, lid) && (!own || live.ops.contains(oi)) { return true }
+    }
+    false
+}
+
+/// What may run once a source's staging read is done: the staging block's ops past `op_after`,
+/// every op of a block the CFG reaches from it (match_push_block_succs), so a use on a branch the match's
+/// path never takes is not live, and the defer templates open over the source (nested defers'
+/// templates included). A path back into the staging block makes all of it live. The walk stops at
+/// the source's `ScopeEnd`: past it the local holds no value, so a loop-local source's next turn
+/// is a new one. Nothing runs past a staging read written while the builder was dead.
+priv fn match_live(b: CfgBuilder, src: MatchCopySource) -> MatchLive {
+    let ops: Set<u64> = Set.new()
+    let blocks: Set<u64> = Set.new()
+    let lid: blood.LocalId = blood.Ordinal.of(src.local.to_u64())
+    let succs = match_succs(b)
+    if src.live && src.block < b.blocks.len() {
+        let _ = blocks.insert(src.block)
+        let queue: Vec<u64> = []
+        if match_live_block(b, src.block, src.op_after, lid, mut ops) { match_push_block_succs(b, succs, src.block, mut queue) }
+        let seen: Set<u64> = Set.new()
+        let qpos: u64 = 0
+        while qpos < queue.len() {
+            let bi = queue[qpos]
+            qpos += 1
+            if bi >= b.blocks.len() || !seen.insert(bi) { continue }
+            let _ = blocks.insert(bi)
+            if match_live_block(b, bi, 0, lid, mut ops) { match_push_block_succs(b, succs, bi, mut queue) }
+        }
+    }
+    for di in src.defers {
+        if di >= b.defers.len() { continue }
+        for bi in match_arm_blocks(b, succs, b.defers[di].entry, 0, Option<blood.cfg.BlockId>.None) {
+            let _ = blocks.insert(bi)
+            for op_id in b.blocks[bi].ops { let _ = ops.insert(blood.Ordinal.index(op_id)) }
+        }
+    }
+    MatchLive { ops, blocks }
+}
+
+/// Adds block `bi`'s ops from op `from` on to `ops`, up to a `ScopeEnd` of local `lid`: whether
+/// the block goes on to its successors with the local still holding its value.
+priv fn match_live_block(b: CfgBuilder, bi: u64, from: u64, lid: blood.LocalId, mut ops: Set<u64>) -> bool {
+    for op_id in b.blocks[bi].ops {
+        let oi = blood.Ordinal.index(op_id)
+        if oi < from { continue }
+        if oi < b.g.ops.rows.len() && (b.g.ops.rows[oi] is blood.cfg.Op.ScopeEnd { locals } && locals.contains(lid)) { return false }
+        let _ = ops.insert(oi)
+    }
+    true
+}
+
+/// Runs every queued detached-copy check: called once elaboration has nothing left to settle, so
+/// each binding's type is closed and every call in its arm is written.
+pub fn match_copy_drain(env: Env, mut s: State) fails { blood.Rejected, blood.Unsupported } {
+    if s.match_copy_checks.len() == 0 { return }
+    let checks = std.mem.take(mut s.match_copy_checks)
+    // Read once for every check: the drain below retypes locals and their places, never an op.
+    let written = match_written_roots(s)
+    for c in checks {
+        for arm in c.arms {
+            let arm_written: bool = for mb in arm.binds { if written.contains(mb.local.to_u64()) { break true } } else { false }
+            let own_blocks: Vec<u64> = if arm_written { match_copy_own_blocks(s, c, arm) } else { [] }
+            for mb in arm.binds {
+                if mb.local.to_u64() >= s.b.g.locals.rows.len() { continue }
+                let bty = local_ty(mut s, mb.local)?
+                if ty_open(mut s, bty) || match_ty_allows_in_place_mut(s.b.g.types, bty) { continue }
+                // No op roots a write at the binding, so match_copy_find has nothing to find
+                // (match_written_roots). Only the type rule's own refusal is still asked.
+                if !arm_written || !written.contains(mb.local.to_u64()) {
+                    if mb.owned { let _ = call_type_ok(env, mut s, bty, CallTypeRule.Bits, c.at)? }
+                    continue
+                }
+                if mb.owned && !call_type_ok(env, mut s, bty, CallTypeRule.Bits, c.at)? && match_sources_dead(s, c, mb.sources) { continue }
+                let lid: blood.LocalId = blood.Ordinal.of(mb.local.to_u64())
+                if match_copy_find(s, c, arm, own_blocks, lid) is .Some(at_site) {
+                    fail reject(at_site, blood.Code.CannotMutateImmutableBorrow, [
+                        blood.DiagArg.Word { text: match c.from { .Match => MATCH_COPY_MUT_MSG, .Is => IS_COPY_MUT_MSG } },
+                    ])
+                }
+            }
+        }
+    }
+}
+
+/// Answers a body's queued detached-copy checks once every read it makes is written (its return
+/// value and `ensures` clauses included), then settles what they asked.
+pub fn match_copy_settle(env: Env, mut s: State) fails { blood.Rejected, blood.Unsupported } {
+    if s.match_copy_checks.len() == 0 { return }
+    match_copy_drain(env, mut s)?
+    elab_finalize(env, mut s)?
+}
+
+/// Where binding `lid` is mutated in place, if anywhere: in its arm's blocks or the defer templates
+/// the arm opened, or in any closure or block literal body (each binding's local is its own, so a
+/// body naming it sits in the arm). `own_blocks` are the arm's blocks in its own body
+/// (match_copy_own_blocks), the same for every binding of the arm.
+priv fn match_copy_find(s: State, c: MatchCopyCheck, arm: MatchCopyArm, own_blocks: Vec<u64>, lid: blood.LocalId) -> Option<blood.Site> {
+    let n = if s.bodies.len() == 0 { 1u64 } else { s.bodies.len() }
+    for k in 0..n {
+        let own = k == c.body.to_u64()
+        if k == s.cur.to_u64() {
+            if match_copy_find_in(s.b, s.b.g.types, own_blocks, arm, lid, own) is .Some(hit) { return .Some(hit) }
+        } else if s.bodies[k].b is .Some(parked) {
+            if match_copy_find_in(parked, s.b.g.types, own_blocks, arm, lid, own) is .Some(hit) { return .Some(hit) }
+        }
+    }
+    .None
+}
+
+/// `match_copy_find` in one body's builder. `types` are the shared tables (a parked builder holds
+/// none): the arm's own body is walked over `own_blocks`, any other whole.
+priv fn match_copy_find_in(b: CfgBuilder, types: blood.Types, own_blocks: Vec<u64>, arm: MatchCopyArm, lid: blood.LocalId, own: bool) -> Option<blood.Site> {
+    if own {
+        for bi in own_blocks {
+            if match_copy_find_block(b, types, bi, arm, lid) is .Some(hit) { return .Some(hit) }
+        }
+    } else {
+        for bi in 0..b.blocks.len() {
+            if match_copy_find_block(b, types, bi, arm, lid) is .Some(hit) { return .Some(hit) }
+        }
+    }
+    .None
+}
+
+/// The first op of block `bi` that mutates binding `lid` in place, as a site.
+priv fn match_copy_find_block(b: CfgBuilder, types: blood.Types, bi: u64, arm: MatchCopyArm, lid: blood.LocalId) -> Option<blood.Site> {
+    for op_id in b.blocks[bi].ops {
+        if match_op_mutates_local(b, types, blood.Ordinal.index(op_id), lid) {
+            return match b.g.op_span(op_id) {
+                .Some(eid) => Option.Some(blood.Site.Expr { id: eid }),
+                .None => Option.Some(arm.body_site),
+            }
+        }
+    }
+    .None
+}
+
+/// An arm's blocks in the match's own body, the current builder or a parked one: those it reaches
+/// from its block, then each defer template it opened (match_arm_blocks).
+priv fn match_copy_own_blocks(s: State, c: MatchCopyCheck, arm: MatchCopyArm) -> Vec<u64> {
+    let k = c.body.to_u64()
+    if k == s.cur.to_u64() { return match_copy_arm_blocks(s.b, c, arm) }
+    if k < s.bodies.len() {
+        if s.bodies[k].b is .Some(parked) { return match_copy_arm_blocks(parked, c, arm) }
+    }
+    let none: Vec<u64> = []
+    none
+}
+
+priv fn match_copy_arm_blocks(b: CfgBuilder, c: MatchCopyCheck, arm: MatchCopyArm) -> Vec<u64> {
+    let succs = match_succs(b)
+    let blocks = match_arm_blocks(b, succs, arm.block, c.base_block, c.join_block)
+    for di in arm.defer_start..arm.defer_end {
+        if di < b.defers.len() {
+            for bi in match_arm_blocks(b, succs, b.defers[di].entry, c.base_block, Option.None) { blocks.push(bi) }
+        }
+    }
+    blocks
+}
+
+/// Every local an op of any body's builder may write in place: the root of a `Fill`'s place, of a
+/// `SpliceMut`'s use, and of a call or intrinsic operand lent `mut` or written through
+/// (match_op_mutates_local, whose every `true` needs a place rooted at the binding). A binding
+/// outside it is never found by match_copy_find, in any arm's blocks.
+priv fn match_written_roots(s: State) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    match_written_roots_in(s.b, mut out)
+    for k in 0..s.bodies.len() {
+        if s.bodies[k].b is .Some(parked) { match_written_roots_in(parked, mut out) }
+    }
+    out
+}
+
+priv fn match_written_roots_in(b: CfgBuilder, mut out: Set<u64>) {
+    for oi in 0..b.g.ops.rows.len() {
+        match b.g.ops.rows[oi] {
+            blood.cfg.Op.Fill { dst, .. } => match_written_root(b.g, dst, mut out),
+            blood.cfg.Op.SpliceMut { site } => {
+                let ui = blood.Ordinal.index(site)
+                if ui < b.uses.len() { match_written_root(b.g, b.uses[ui].place, mut out) }
+            },
+            blood.cfg.Op.Call { args, conventions, .. } => {
+                for k in 0..args.len() {
+                    let by_mut = k < conventions.len() && conventions[k] is blood.Binder.Mut
+                    match_written_arg(b, args[k], by_mut, false, mut out)
+                }
+            },
+            blood.cfg.Op.Intrinsic { row, args, .. } => {
+                let spec = blood.intrinsics.row_at(row)
+                for m in 0..args.len() {
+                    let by_mut = m < spec.args.len() && blood.intrinsics.slot_binder(spec.args[m]) is blood.Binder.Mut
+                    match_written_arg(b, args[m], by_mut, blood.intrinsics.writes_elements_at(spec, m), mut out)
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// match_arg_mutates_local's roots: an operand's place counts when it is lent `mut` or its
+/// elements are written, whatever the place's type.
+priv fn match_written_arg(b: CfgBuilder, a: blood.cfg.Arg, by_mut: bool, elems: bool, mut out: Set<u64>) {
+    let ui: u64 = match match_arg_use(b, a) {
+        .Some(value) => value,
+        .None => return,
+    }
+    let lent_mut = b.uses[ui].how is blood.cfg.Use.Mut || (by_mut && a is blood.cfg.Arg.Site)
+    if lent_mut || elems { match_written_root(b.g, b.uses[ui].place, mut out) }
+}
+
+priv fn match_written_root(g: blood.cfg.Cfg, pid: blood.cfg.PlaceId, mut out: Set<u64>) {
+    let idx = blood.Ordinal.index(pid)
+    if idx >= g.places.rows.len() { return }
+    if g.places.rows[idx].root is blood.cfg.Root.Local { local } { let _ = out.insert(blood.Ordinal.index(local)) }
+}
+
+priv fn match_ty_allows_in_place_mut(types: blood.Types, root: blood.TyId) -> bool {
+    let ri = blood.Ordinal.index(root)
+    if ri >= types.nodes.len() { return false }
+    if types.nodes[ri] is blood.TyNode.Mut { .. } { return true }
+    if !(types.nodes[ri] is blood.TyNode.View | blood.TyNode.Slice | blood.TyNode.Array | blood.TyNode.Tuple) { return false }
+    let stack: Vec<u64> = [ri]
+    let seen: Set<u64> = Set.new()
+    while stack.len() > 0 {
+        let idx = stack.pop() ?? break
+        if idx >= types.nodes.len() || !seen.insert(idx) { continue }
+        match types.nodes[idx] {
+            blood.TyNode.Mut { .. } => return true,
+            blood.TyNode.View { elem } | blood.TyNode.Slice { elem } | blood.TyNode.Array { elem, .. } => stack.push(blood.Ordinal.index(elem)),
+            blood.TyNode.Tuple { items } => for it in items { stack.push(blood.Ordinal.index(it)) },
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Whether a write to place `pid` lands in local `lid`'s own storage: rooted at it, and reaching
+/// no step through a pointer it holds (a deref, or an element of a slice), which writes
+/// the memory the matched value shares rather than the detached copy.
+priv fn match_place_writes_local(types: blood.Types, g: blood.cfg.Cfg, pid: blood.cfg.PlaceId, lid: blood.LocalId) -> bool {
+    let idx = blood.Ordinal.index(pid)
+    if idx >= g.places.rows.len() { return false }
+    if !(g.places.rows[idx].root is blood.cfg.Root.Local { local } && local == lid) { return false }
+    loop (cur: u64 = idx, hops: u64 = 0) {
+        if cur >= g.places.rows.len() || hops > g.places.rows.len() { break true }
+        let n = g.places.rows[cur].steps.len()
+        if n == 0 { break true }
+        match g.places.rows[cur].up {
+            .Some(up) => {
+                let ui = blood.Ordinal.index(up)
+                if ui >= g.places.rows.len() { break true }
+                let through = match g.places.rows[cur].steps[n - 1] {
+                    blood.cfg.Step.Deref => true,
+                    blood.cfg.Step.Element { .. } => {
+                        let ti = blood.Ordinal.index(g.places.rows[ui].ty)
+                        ti < types.nodes.len() && types.nodes[ti] is blood.TyNode.Slice
+                    },
+                    _ => false,
+                }
+                if through { break false }
+                continue(ui, hops + 1)
+            },
+            .None => break true,
+        }
+    }
+}
+
+/// Whether lending place `pid` as `mut` lets the callee write local `lid`'s own storage: a `[T]`
+/// or `mut` place lends the memory it points at, not the copy.
+priv fn match_lend_writes_local(types: blood.Types, g: blood.cfg.Cfg, pid: blood.cfg.PlaceId, lid: blood.LocalId) -> bool {
+    if !match_place_writes_local(types, g, pid, lid) { return false }
+    let ti = blood.Ordinal.index(g.places.rows[blood.Ordinal.index(pid)].ty)
+    !(ti < types.nodes.len() && types.nodes[ti] is blood.TyNode.Slice | blood.TyNode.Mut)
+}
+
+/// Whether an element write through place `pid` writes local `lid`'s own storage: only an inline
+/// array holds its elements in the copy.
+priv fn match_elems_write_local(types: blood.Types, g: blood.cfg.Cfg, pid: blood.cfg.PlaceId, lid: blood.LocalId) -> bool {
+    if !match_place_writes_local(types, g, pid, lid) { return false }
+    let ti = blood.Ordinal.index(g.places.rows[blood.Ordinal.index(pid)].ty)
+    ti < types.nodes.len() && types.nodes[ti] is blood.TyNode.Array
+}
+
+/// The use an operand lends: its site, or the read that wrote its temp.
+priv fn match_arg_use(b: CfgBuilder, a: blood.cfg.Arg) -> Option<u64> {
+    let found: Option<blood.cfg.UseId> = match a {
+        blood.cfg.Arg.Site { site } => .Some(site),
+        blood.cfg.Arg.Temp { temp } => b.read_site(temp),
+    }
+    match found {
+        .Some(site) => {
+            let ui = blood.Ordinal.index(site)
+            if ui < b.uses.len() { .Some(ui) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+/// Whether operand `a`, passed `mut` when `by_mut` (or as a `mut` use), writes local `lid`, or its
+/// elements when `elems`. A temp counts only when the read that wrote it lent its place `mut`.
+priv fn match_arg_mutates_local(b: CfgBuilder, types: blood.Types, a: blood.cfg.Arg, by_mut: bool, elems: bool, lid: blood.LocalId) -> bool {
+    let ui: u64 = match match_arg_use(b, a) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let lent_mut = b.uses[ui].how is blood.cfg.Use.Mut || (by_mut && a is blood.cfg.Arg.Site)
+    if lent_mut && match_lend_writes_local(types, b.g, b.uses[ui].place, lid) { return true }
+    elems && match_elems_write_local(types, b.g, b.uses[ui].place, lid)
+}
+
+/// The blocks of an arm (or defer template) from `entry`: every block the CFG reaches from it at or
+/// past `base_block`, stopping at the arms' join (match_reach).
+priv fn match_arm_blocks(b: CfgBuilder, succs: MatchSuccs, entry: blood.cfg.BlockId, base_block: u64, join_block: Option<blood.cfg.BlockId>) -> Vec<u64> {
+    match_reach(b, succs, blood.Ordinal.index(entry), base_block, join_block)
+}
+
+/// The blocks reachable from `start` while the graph is open, in first-reached order: none below
+/// `base_block` and none past `join_block` (match_push_block_succs).
+priv fn match_reach(b: CfgBuilder, succs: MatchSuccs, start: u64, base_block: u64, join_block: Option<blood.cfg.BlockId>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let queue: Vec<u64> = [start]
+    let qpos: u64 = 0
+    while qpos < queue.len() {
+        let bi = queue[qpos]
+        qpos += 1
+        if bi < base_block || bi >= b.blocks.len() { continue }
+        if join_block is .Some(jb) && bi == blood.Ordinal.index(jb) { continue }
+        if !seen.insert(bi) { continue }
+        out.push(bi)
+        match_push_block_succs(b, succs, bi, mut queue)
+    }
+    out
+}
+
+/// Appends where block `bi` goes on to while the graph is open: its successors (an Open gap's or defer
+/// run's continuation and side exits included, CfgBuilder.successors), a settled gap's
+/// continuation (its entry may end in a diverging terminator, yet the continuation holds what was
+/// written after the call), and the template of each defer run it enters, which the graph copies
+/// in only once it finishes (so a nested defer's template is reached through its run). The last
+/// two come from `succs` (match_succs), built once per walk rather than scanned per block.
+priv fn match_push_block_succs(b: CfgBuilder, succs: MatchSuccs, bi: u64, mut out: Vec<u64>) {
+    if bi >= b.blocks.len() { return }
+    for succ in b.successors(bi) { out.push(blood.Ordinal.index(succ)) }
+    if bi + 1 < succs.at.len() {
+        for j in succs.at[bi]..succs.at[bi + 1] { out.push(succs.to[j]) }
+    }
+}
+
+/// What match_push_block_succs adds past a block's own successors, by block: `to[at[bi]..at[bi + 1]]`
+/// holds each gap's continuation whose entry is `bi` in `gaps` order, then each defer template
+/// one of whose runs enters at `bi`, in `defers` and expansion order.
+priv struct MatchSuccs { priv at: Vec<u64>, priv to: Vec<u64> }
+
+priv fn match_succs(b: CfgBuilder) -> MatchSuccs {
+    if b.gaps.len() == 0 && b.defers.len() == 0 { return MatchSuccs { at: [], to: [] } }
+    let n = b.blocks.len()
+    let at: Vec<u64> = Vec.filled(n + 1, 0u64)
+    for gap in b.gaps {
+        let gi = blood.Ordinal.index(gap.0)
+        if gi < n { at[gi + 1] += 1 }
+    }
+    for tpl in b.defers {
+        for e in tpl.expansions {
+            let ei = blood.Ordinal.index(e.entry_bb)
+            if ei < n { at[ei + 1] += 1 }
+        }
+    }
+    for bi in 0..n { at[bi + 1] += at[bi] }
+    let fill: Vec<u64> = [at[bi] for bi in 0..n]
+    let to: Vec<u64> = Vec.filled(at[n], 0u64)
+    for gap in b.gaps {
+        let gi = blood.Ordinal.index(gap.0)
+        if gi < n {
+            to[fill[gi]] = blood.Ordinal.index(gap.1)
+            fill[gi] += 1
+        }
+    }
+    for tpl in b.defers {
+        let entry = blood.Ordinal.index(tpl.entry)
+        for e in tpl.expansions {
+            let ei = blood.Ordinal.index(e.entry_bb)
+            if ei < n {
+                to[fill[ei]] = entry
+                fill[ei] += 1
+            }
+        }
+    }
+    MatchSuccs { at, to }
+}
+
+priv fn match_op_mutates_local(b: CfgBuilder, types: blood.Types, op_idx: u64, lid: blood.LocalId) -> bool {
+    if op_idx >= b.g.ops.rows.len() { return false }
+    match b.g.ops.rows[op_idx] {
+        blood.cfg.Op.Fill { dst, .. } => match_place_writes_local(types, b.g, dst, lid),
+        blood.cfg.Op.SpliceMut { site } => {
+            let ui = blood.Ordinal.index(site)
+            ui < b.uses.len() && match_lend_writes_local(types, b.g, b.uses[ui].place, lid)
+        },
+        blood.cfg.Op.Call { args, conventions, .. } => {
+            for k in 0..args.len() {
+                let by_mut = k < conventions.len() && conventions[k] is blood.Binder.Mut
+                if match_arg_mutates_local(b, types, args[k], by_mut, false, lid) { return true }
+            }
+            false
+        },
+        blood.cfg.Op.Intrinsic { row, args, .. } => {
+            let spec = blood.intrinsics.row_at(row)
+            for m in 0..args.len() {
+                let by_mut = m < spec.args.len() && blood.intrinsics.slot_binder(spec.args[m]) is blood.Binder.Mut
+                if match_arg_mutates_local(b, types, args[m], by_mut, blood.intrinsics.writes_elements_at(spec, m), lid) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}

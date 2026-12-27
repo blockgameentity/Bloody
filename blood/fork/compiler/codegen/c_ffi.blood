@@ -1,0 +1,309 @@
+/// Backend-neutral C FFI helpers shared by codegen, native lowering, LLVM emission, and linking.
+///
+/// Pure BIR queries with zero LLVM IR spelling: target-sized C integer widths (`c_long`, `size_t`,
+/// `nfds_t`, `off_t`), layout mismatch scans, and `Bytes` / `StringPool` / `argv` shape checks.
+namespace compiler;
+
+/// Maximum structural nesting depth scanned by [[c_layout_target_int_mismatch]] (inclusive).
+priv const C_TARGET_INT_MAX_DEPTH: u32 = 24u32
+
+/// High-bit tag separating nominal `def` ids from `BirModule.types` indices in [[DepthCache]].
+priv const C_TARGET_INT_DEF_TAG: u64 = 0x1_0000_0000u64
+
+/// Whether every [[CTargetIntKind]] is 64 bits wide on `t` (Linux LP64; excludes `Aarch64Android`
+/// because Bionic `nfds_t` is 32-bit `unsigned int`).
+@inline
+priv fn c_target_int_all_64(t: LlvmTarget) -> bool {
+    t is LlvmTarget.X86_64Linux | LlvmTarget.Aarch64Linux
+}
+
+/// The bits a `CTargetIntKind` has on `t`: `long` is 32 on Windows (LLP64) and follows pointer
+/// width on every other OS (32 on WASM, 64 elsewhere), `size_t` follows pointer width, `nfds_t` is
+/// 32 everywhere but Linux (`unsigned int` on Darwin and Android Bionic, `ULONG` for `WSAPoll`),
+/// and `off_t` is 32 on Windows/UCRT (`_off_t` is a `long`).
+pub fn c_target_int_bits(t: LlvmTarget, kind: CTargetIntKind) -> u64 {
+    let p = target_profile(t)
+    let ptr_bits = ptr_bytes(p.ptr_width) * 8
+    let linux = c_target_int_all_64(t)
+    match kind {
+        .Long => match p.os {
+            .Windows => 32
+            .Linux | .Android | .MacOs | .Ios | .IosSimulator | .MacCatalyst
+            | .Tvos | .TvosSimulator | .VisionOs | .VisionOsSimulator
+            | .WatchOs | .WatchOsSimulator | .Wasi | .Unknown => ptr_bits
+        }
+        .Size => ptr_bits
+        .Nfds => if linux { 64 } else { 32 }
+        .Off => if p.is_windows() { 32 } else { 64 }
+    }
+}
+
+/// The scalar C sees for a `CTargetIntKind` on `t`.
+pub fn c_target_int_scalar(t: LlvmTarget, kind: CTargetIntKind, signed: bool) -> BirScalar {
+    if c_target_int_bits(t, kind) == 32 { if signed { BirScalar.I32 } else { BirScalar.U32 } } else { if signed { BirScalar.I64 } else { BirScalar.U64 } }
+}
+
+/// Whether `ty` is out of range or a leaf `BirTypeNode` that cannot embed a target-sized C integer.
+priv fn c_target_int_is_leaf(m: BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return true }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Str
+        | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } | BirTypeNode.Simd { .. }
+        | BirTypeNode.RuntimeCell { .. } => true
+        BirTypeNode.Struct { .. } | BirTypeNode.Enum { .. } | BirTypeNode.Tuple { .. }
+        | BirTypeNode.Array { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Buf { .. }
+        | BirTypeNode.View { .. } | BirTypeNode.Mut { .. } => false
+    }
+}
+
+/// Peels transparent `View`/`Mut` wrappers without spending `depth`, returning `.None` on an
+/// out-of-range index or a cycle (staying in `View`/`Mut` for `m.types.len()` hops guarantees one
+/// by pigeonhole principle).
+priv fn c_target_int_peel_ty(m: BirModule, ty: u32) -> Option<u32> {
+    let n = m.types.len()
+    if ty.to_u64() >= n { return .None }
+    let cur = ty
+    for _ in 0..n {
+        match m.types[cur.to_u64()] {
+            BirTypeNode.View { elem: next } | BirTypeNode.Mut { elem: next } => {
+                if next.to_u64() >= n { return .None }
+                cur = next
+            }
+            BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. }
+            | BirTypeNode.Struct { .. } | BirTypeNode.Enum { .. } | BirTypeNode.Tuple { .. }
+            | BirTypeNode.Array { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Str
+            | BirTypeNode.Buf { .. } | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. }
+            | BirTypeNode.Simd { .. } | BirTypeNode.RuntimeCell { .. } => return .Some(cur)
+        }
+    }
+    .None
+}
+
+/// Runs [[c_layout_target_int_walk]] with a fresh [[DepthCache]].
+priv fn c_layout_target_int_cached(m: BirModule, t: LlvmTarget, ty: u32, depth: u32) -> Option<u64> {
+    let cache = DepthCache {}
+    c_layout_target_int_walk(m, t, ty, depth, mut cache)
+}
+
+/// Walks `items[start..]` with one shared [[DepthCache]].
+priv fn c_items_target_int_mismatch(m: BirModule, t: LlvmTarget, items: Vec<u32>, start: u64, depth: u32) -> Option<u64> {
+    let cache = DepthCache {}
+    for i in start..items.len() {
+        if c_layout_target_int_walk(m, t, items[i], depth, mut cache) is .Some(value) { return .Some(value) }
+    }
+    .None
+}
+
+/// Walks `fields[start..]` with one shared [[DepthCache]].
+priv fn c_fields_target_int_mismatch(m: BirModule, t: LlvmTarget, fields: Vec<BirField>, start: u64, depth: u32) -> Option<u64> {
+    let cache = DepthCache {}
+    for i in start..fields.len() {
+        if c_layout_target_int_walk(m, t, fields[i].ty, depth, mut cache) is .Some(value) { return .Some(value) }
+    }
+    .None
+}
+
+/// Walks `variants` starting at `(start_v, start_f)` with one shared [[DepthCache]].
+priv fn c_enum_target_int_mismatch(m: BirModule, t: LlvmTarget, variants: Vec<BirVariantDef>, start_v: u64, start_f: u64, depth: u32) -> Option<u64> {
+    let cache = DepthCache {}
+    for vi in start_v..variants.len() {
+        let fs = variants[vi].fields
+        let f0 = if vi == start_v { start_f } else { 0u64 }
+        for fi in f0..fs.len() {
+            if c_layout_target_int_walk(m, t, fs[fi].ty, depth, mut cache) is .Some(value) { return .Some(value) }
+        }
+    }
+    .None
+}
+
+/// Cached recursive worker for [[c_layout_target_int_mismatch]]; caller already filtered Linux.
+priv fn c_layout_target_int_walk(m: BirModule, t: LlvmTarget, ty: u32, depth: u32, mut cache: DepthCache) -> Option<u64> {
+    if depth > C_TARGET_INT_MAX_DEPTH || ty.to_u64() >= m.types.len() { return .None }
+    let key = ty.to_u64()
+    match m.types[key] {
+        BirTypeNode.Struct { def } | BirTypeNode.Enum { def } =>
+            c_def_target_int_walk(m, t, def, depth, mut cache)
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => {
+            if depth_cache_min_hit(cache, key, depth) { return .None }
+            match c_target_int_peel_ty(m, elem) {
+                .Some(cur) => {
+                    let found = c_layout_target_int_walk(m, t, cur, depth, mut cache)
+                    if found is .None { depth_cache_put(mut cache, key, depth, .Min) }
+                    return found
+                }
+                .None => {
+                    depth_cache_put(mut cache, key, 0u32, .Min)
+                    return .None
+                }
+            }
+        }
+        BirTypeNode.Array { elem, .. } | BirTypeNode.Slice { elem } | BirTypeNode.Buf { elem } => {
+            if depth == C_TARGET_INT_MAX_DEPTH || c_target_int_is_leaf(m, elem) { return .None }
+            if depth_cache_min_hit(cache, key, depth) { return .None }
+            let found = c_layout_target_int_walk(m, t, elem, depth + 1u32, mut cache)
+            if found is .None { depth_cache_put(mut cache, key, depth, .Min) }
+            found
+        }
+        BirTypeNode.Tuple { items } => {
+            if depth == C_TARGET_INT_MAX_DEPTH || items.len() == 0u64 { return .None }
+            if depth_cache_min_hit(cache, key, depth) { return .None }
+            for item in items {
+                if c_layout_target_int_walk(m, t, item, depth + 1u32, mut cache) is .Some(value) { return .Some(value) }
+            }
+            depth_cache_put(mut cache, key, depth, .Min)
+            .None
+        }
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Str
+        | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } | BirTypeNode.Simd { .. }
+        | BirTypeNode.RuntimeCell { .. } => .None
+    }
+}
+
+/// Cached recursive worker for [[c_def_target_int_mismatch]]; caller already filtered Linux.
+priv fn c_def_target_int_walk(m: BirModule, t: LlvmTarget, def: u32, depth: u32, mut cache: DepthCache) -> Option<u64> {
+    if depth > C_TARGET_INT_MAX_DEPTH { return .None }
+    let key = def.to_u64() | C_TARGET_INT_DEF_TAG
+    if depth_cache_min_hit(cache, key, depth) { return .None }
+    if struct_at(m, def) is .Some(at) {
+        let s = m.structs[at.to_u64()]
+        if s.repr is BirRepr.TargetInt { kind, .. } {
+            let bits = c_target_int_bits(t, kind)
+            if bits != 64u64 { return .Some(bits) }
+            depth_cache_put(mut cache, key, 0u32, .Min)
+            return .None
+        }
+        if depth < C_TARGET_INT_MAX_DEPTH {
+            for f in s.fields {
+                if c_layout_target_int_walk(m, t, f.ty, depth + 1u32, mut cache) is .Some(value) { return .Some(value) }
+            }
+        }
+        depth_cache_put(mut cache, key, depth, .Min)
+        return .None
+    }
+    if enum_at(m, def) is .Some(at) {
+        if depth < C_TARGET_INT_MAX_DEPTH {
+            for v in m.enums[at.to_u64()].variants {
+                for f in v.fields {
+                    if c_layout_target_int_walk(m, t, f.ty, depth + 1u32, mut cache) is .Some(value) { return .Some(value) }
+                }
+            }
+        }
+        depth_cache_put(mut cache, key, depth, .Min)
+        return .None
+    }
+    depth_cache_put(mut cache, key, 0u32, .Min)
+    .None
+}
+
+/// Whether `ty` (inside a C record, pointer, or slice layout) embeds a `std.ffi` target-sized C
+/// integer whose C width on `t` differs from Blood's 64-bit word. Returns the C width in bits if so.
+pub fn c_layout_target_int_mismatch(m: BirModule, t: LlvmTarget, ty: u32, depth: u32) -> Option<u64> {
+    if c_target_int_all_64(t) || depth > C_TARGET_INT_MAX_DEPTH { return .None }
+    let .Some(cur) = c_target_int_peel_ty(m, ty) else { return .None }
+    match m.types[cur.to_u64()] {
+        BirTypeNode.Struct { def } | BirTypeNode.Enum { def } =>
+            c_def_target_int_mismatch(m, t, def, depth)
+        BirTypeNode.Array { elem, .. } | BirTypeNode.Slice { elem } | BirTypeNode.Buf { elem } => {
+            if depth == C_TARGET_INT_MAX_DEPTH || c_target_int_is_leaf(m, elem) { return .None }
+            c_layout_target_int_cached(m, t, elem, depth + 1u32)
+        }
+        BirTypeNode.Tuple { items } => {
+            if depth == C_TARGET_INT_MAX_DEPTH { return .None }
+            for i in 0..items.len() {
+                if !c_target_int_is_leaf(m, items[i]) {
+                    return c_items_target_int_mismatch(m, t, items, i, depth + 1u32)
+                }
+            }
+            .None
+        }
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Str
+        | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } | BirTypeNode.Simd { .. }
+        | BirTypeNode.View { .. } | BirTypeNode.Mut { .. } | BirTypeNode.RuntimeCell { .. } => .None
+    }
+}
+
+/// [[c_layout_target_int_mismatch]] for nominal layout `def`.
+pub fn c_def_target_int_mismatch(m: BirModule, t: LlvmTarget, def: u32, depth: u32) -> Option<u64> {
+    if c_target_int_all_64(t) || depth > C_TARGET_INT_MAX_DEPTH { return .None }
+    if struct_at(m, def) is .Some(at) {
+        let s = m.structs[at.to_u64()]
+        if s.repr is BirRepr.TargetInt { kind, .. } {
+            let bits = c_target_int_bits(t, kind)
+            if bits != 64u64 { return .Some(bits) }
+            return .None
+        }
+        if depth == C_TARGET_INT_MAX_DEPTH { return .None }
+        for i in 0..s.fields.len() {
+            if !c_target_int_is_leaf(m, s.fields[i].ty) {
+                return c_fields_target_int_mismatch(m, t, s.fields, i, depth + 1u32)
+            }
+        }
+        return .None
+    }
+    if enum_at(m, def) is .Some(at) {
+        if depth == C_TARGET_INT_MAX_DEPTH { return .None }
+        let vs = m.enums[at.to_u64()].variants
+        for vi in 0..vs.len() {
+            let fs = vs[vi].fields
+            for fi in 0..fs.len() {
+                if !c_target_int_is_leaf(m, fs[fi].ty) {
+                    return c_enum_target_int_mismatch(m, t, vs, vi, fi, depth + 1u32)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether `ty` is `std.bytes.Bytes` (`{ data: buf<u8>, len: u64 }`) with its standard layout
+/// (offsets 0 and 24, size 32 — excluding unions and explicit `@align` overrides).
+pub fn is_bytes_ty(m: BirModule, ty: u32) -> bool {
+    let .Some(at) = ty_struct_at(m, ty) else { return false }
+    let s = m.structs[at.to_u64()]
+    if !(s.repr is BirRepr.Default || s.repr is BirRepr.C { .. }) || s.align != 0 { return false }
+    let fs = s.fields
+    if fs.len() != 2 || fs[0].align != 0 || fs[1].align != 0 || fs[0].ty.to_u64() >= m.types.len() { return false }
+    let data_ok = match m.types[fs[0].ty.to_u64()] {
+        BirTypeNode.Buf { elem } => elem.to_u64() < m.types.len() && m.types[elem.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U8 }
+        _ => false
+    }
+    data_ok && fs[1].ty.to_u64() < m.types.len() && m.types[fs[1].ty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U64 }
+}
+
+/// Whether `ty` is `std.ffi.StringPool` (a 1-field struct wrapping `std.bytes.Bytes` at offset 0,
+/// excluding unions and explicit `@align` overrides).
+pub fn is_string_pool_ty(m: BirModule, ty: u32) -> bool {
+    let .Some(at) = ty_struct_at(m, ty) else { return false }
+    let s = m.structs[at.to_u64()]
+    if !(s.repr is BirRepr.Default || s.repr is BirRepr.C { .. } || s.repr is BirRepr.Transparent) || s.align != 0 { return false }
+    let fs = s.fields
+    fs.len() == 1 && fs[0].align == 0 && is_bytes_ty(m, fs[0].ty)
+}
+
+/// Whether a resolved struct row matches a C argv list wrapper: a `Default`, `C`, or `Transparent`
+/// record with `s.align == 0` and a single unaligned (`align == 0`) `buf<str>` field. Shared by
+/// `argv_list` and `verify_bir`'s `c_argv_ty_ok` so verifier and emitters agree on wrapper layouts.
+pub fn argv_list_struct(m: BirModule, s: BirStructDef) -> bool {
+    if !(s.repr is BirRepr.Default || s.repr is BirRepr.C { .. } || s.repr is BirRepr.Transparent) || s.align != 0 { return false }
+    let fields = s.fields
+    fields.len() == 1 && fields[0].align == 0 && fields[0].ty.to_u64() < m.types.len() && m.types[fields[0].ty.to_u64()] is BirTypeNode.Buf { elem }
+        && elem.to_u64() < m.types.len() && m.types[elem.to_u64()] is BirTypeNode.Str
+}
+
+/// A list a C argv may also come from: a record whose one field is a `buf<str>`, as `std.Vec<str>`
+/// is. Its buffer's items sit as a `[str]`'s do, so the argv emitter reads them in place (b3459:
+/// until a program can lend a `[str]` to a call).
+pub fn argv_list(m: BirModule, ty: u32) -> bool {
+    let .Some(at) = ty_struct_at(m, ty) else { return false }
+    argv_list_struct(m, m.structs[at.to_u64()])
+}
+
+/// The element type of slice parameter type `ty` (`[T]`, or a `view`/`mut` one), or `None` for
+/// `str` text and anything else C hands as bytes.
+pub fn c_slice_elem(m: BirModule, ty: u32) -> Option<u32> {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Slice { elem } => .Some(elem)
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => match m.types[elem.to_u64()] { BirTypeNode.Slice { elem: inner } => .Some(inner), _ => .None }
+        _ => .None
+    }
+}

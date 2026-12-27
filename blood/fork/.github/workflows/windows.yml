@@ -1,0 +1,2106 @@
+name: Windows Native CI
+
+on:
+  # Without a published Windows seed the PR job builds no Blood: it runs the installer self-test.
+  # It triggers on what that probe and the Windows platform
+  # layer read. Compiler and std PRs are proven on Linux by grades.yml.
+  pull_request:
+    branches: [dev]
+    paths:
+      - "tools/install/*.ps1"
+      - "std/sys/pal/win/**"
+      - "std/sys/win_*"
+      - "compiler/ir/version.blood"
+      - ".github/release/lib.sh"
+      - ".github/release/seed.json"
+      - ".github/release/seed.sh"
+      - ".github/workflows/windows.yml"
+      - "tools/stage-compiler-share.sh"
+      - "pkg/**"
+      - "std/**"
+      - "compiler/drive_core/**"
+      - "compiler/drive/pkg*/**"
+      - "compiler/drive/pkg*"
+      - "compiler/drive/packages/**"
+      - "compiler/emit/**"
+      - "compiler/link/**"
+      - "workspace.blood"
+      - "package.blood"
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      cold_bootstrap:
+        description: "Run cold cross-emit (ubuntu-latest) -> Windows 3-stage B2 == B3 bootstrap"
+        required: false
+        type: boolean
+        default: true
+      run_clean_room:
+        description: "Run Gate 2 Windows MSVC clean-room package installation check (windows-2025)"
+        required: false
+        type: boolean
+        default: true
+      run_nightly:
+        description: "Also run nightly windows-2025 & windows-2022 release B2 == B3 + scrub matrix"
+        required: false
+        type: boolean
+        default: false
+      seed_tag:
+        description: "Optional GitHub release tag override for Windows B0 seed (defaults to .github/release/seed.json)"
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      release_sha:
+        description: "40-hex commit SHA to check out and build"
+        required: true
+        type: string
+      version:
+        description: "Expected BLOOD_VERSION (X.Y.Z) from compiler/ir/version.blood"
+        required: true
+        type: string
+      prev_tag:
+        description: "Previous release tag from .github/release/seed.json for api-diff"
+        required: true
+        type: string
+      publish:
+        description: "True when building for a publish run (requires UPGRADE.md parity)"
+        required: false
+        type: boolean
+        default: false
+      initial_release:
+        description: "Skip --fetch-prev when true (valid only when publish is false)"
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      manifest_digest:
+        description: "SHA-256 of the Windows SHA256SUMS.txt manifest"
+        value: ${{ jobs.cold-bootstrap-gate.outputs.manifest_digest }}
+      archive_sha256:
+        description: "SHA-256 of blood-<version>-windows-x86_64.zip"
+        value: ${{ jobs.cold-bootstrap-gate.outputs.archive_sha256 }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-native-ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+env:
+  LLVM_VERSION: "21.1.8"
+  LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+  LLVM_WIN64_SHA256: "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+  BLOOD_WIN_DIRECT_LLD: "1"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 0. PR path scope (ubuntu-latest, ~3s): keeps `windows-pr` untouched for PRs
+  #    that only touch pkg/, std/, or package/emit/link inputs for clean-room.
+  # ---------------------------------------------------------------------------
+  windows-scope:
+    name: Windows PR scope
+    if: inputs.release_sha == '' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      windows_pr: ${{ steps.scope.outputs.windows_pr }}
+      clean_room: ${{ steps.scope.outputs.clean_room }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          filter: blob:none
+          sparse-checkout: .github/
+          persist-credentials: false
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "pull_request" ]; then
+            { echo "windows_pr=false"; echo "clean_room=true"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          fail_closed() {
+            echo "::notice::$1; enabling windows-pr and windows-clean-room."
+            { echo "windows_pr=true"; echo "clean_room=true"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          if ! git cat-file -e "HEAD^1^{commit}" 2>/dev/null; then
+            fail_closed "Unable to inspect PR base commit HEAD^1"
+          fi
+          TMP_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/win-scope.XXXXXX")
+          trap 'rm -rf -- "$TMP_DIR"' EXIT
+          CHANGED="$TMP_DIR/changed.z"
+          CODE="$TMP_DIR/code.z"
+          if ! GIT_NO_LAZY_FETCH=1 git diff --name-only -z --no-renames HEAD^1 HEAD > "$CHANGED" 2>/dev/null; then
+            fail_closed "Unable to compute git diff HEAD^1..HEAD"
+          fi
+          rc=0
+          LC_ALL=C grep -aizvE -e '(\.md$|^docs/|^skills/)' -- "$CHANGED" > "$CODE" 2>/dev/null || rc=$?
+          [ "$rc" -le 1 ] || fail_closed "Doc filter failed with exit $rc"
+          match_z() {
+            local f="$1" pat="$2" mrc=0
+            LC_ALL=C grep -aqzE -e "$pat" -- "$f" 2>/dev/null || mrc=$?
+            [ "$mrc" -eq 0 ] && return 0
+            [ "$mrc" -eq 1 ] && return 1
+            fail_closed "Scope pattern match failed with exit $mrc"
+          }
+          OUT_PR=false
+          OUT_CR=false
+          if match_z "$CHANGED" '^(tools/install/[^/]*\.ps1$|std/sys/pal/win/|std/sys/win_|compiler/ir/version\.blood$|\.github/release/lib\.sh$|\.github/release/seed\.json$|\.github/release/seed\.sh$|\.github/workflows/windows\.yml$|tools/stage-compiler-share\.sh$)'; then
+            OUT_PR=true
+          fi
+          if match_z "$CODE" '^(pkg/|std/|compiler/drive_core/|compiler/drive/pkg|compiler/drive/packages/|compiler/emit/|compiler/link/|workspace\.blood$|package\.blood$|\.github/workflows/windows\.yml$)'; then
+            OUT_CR=true
+          fi
+          {
+            echo "windows_pr=$OUT_PR"
+            echo "clean_room=$OUT_CR"
+          } >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # 1. PR probe (windows-2025): installer self-test; with a published
+  #    Windows seed, also B0/B1 build and tests (zero .blood/ cache, immutable LLVM 21 + B0)
+  # ---------------------------------------------------------------------------
+  windows-pr:
+    name: Windows installer & ARM64 C probes (windows-2025)
+    needs: windows-scope
+    if: inputs.release_sha == '' && github.event_name == 'pull_request' && needs.windows-scope.outputs.windows_pr == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 110
+    env:
+      BLOOD_TEST_TIMEOUT_MS: "120000"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned seed tag
+        env:
+          INPUT_SEED_TAG: ${{ inputs.seed_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:INPUT_SEED_TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = [string](Get-Content -LiteralPath .github/release/seed.json -Raw | ConvertFrom-Json).tag
+          }
+          if ($tag -cnotmatch '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
+            throw "Invalid seed tag '$tag' (expected vX.Y.Z)"
+          }
+          "BLOOD_SEED_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Pinned seed tag: $tag"
+
+      - name: Resolve compiler version from compiler/ir/version.blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          . .github/release/lib.sh
+          ver=$(compiler_version .)
+          printf 'BLOOD_VERSION=%s\n' "$ver" >> "$GITHUB_ENV"
+          echo "BLOOD_VERSION=$ver"
+
+      - name: Add Windows Defender exclusions for CI workspace and temp
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            "C:\blood-ci-tools",
+            (Join-Path $env:LOCALAPPDATA "blood")
+          )
+          foreach ($p in $paths) {
+            if ([string]::IsNullOrWhiteSpace($p)) { continue }
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Defender exclusion added: $p"
+            } catch {
+              Write-Warning "Could not add Defender exclusion for ${p}: $($_.Exception.Message)"
+            }
+          }
+
+      - name: Locate MSVC & Windows 11 SDK (vswhere + Enter-VsDevShell amd64)
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) {
+            throw "No Visual Studio installation with VC.Tools.x86.x64 found."
+          }
+          $devShellDll = Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Import-Module $devShellDll
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $afterPath = $env:PATH -split ';'
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in $afterPath) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+          Write-Host "Entered VsDevShell amd64: $vsPath (SDK $($env:WindowsSDKVersion))"
+
+      - name: Preflight check for published Windows B0 seed release asset (fail-closed on non-404)
+        id: preflight
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $seedTag = $env:BLOOD_SEED_TAG
+          $seedVer = $seedTag.TrimStart('v')
+          $wantZip = "blood-$seedVer-windows-x86_64.zip"
+          $hasSeed = $false
+          $apiPath = "repos/$($env:GITHUB_REPOSITORY)/releases/tags/$seedTag"
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $rawOut = & gh api $apiPath 2>&1
+          $rc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          $outText = ($rawOut | ForEach-Object { [string]$_ }) -join "`n"
+          if ($rc -eq 0) {
+            $rel = $outText | ConvertFrom-Json
+            $names = @($rel.assets | ForEach-Object { [string]$_.name })
+            if (($names -contains $wantZip) -and ($names -contains "SHA256SUMS.txt")) {
+              $hasSeed = $true
+            } else {
+              Write-Host "::notice::Release '$seedTag' exists but does not publish '$wantZip' + SHA256SUMS.txt yet; skipping B0/B1 build and test steps."
+            }
+          } elseif ($outText -match '\b404\b|Not Found') {
+            Write-Host "::notice::Release tag '$seedTag' is not published yet (HTTP 404); skipping B0/B1 build and test steps. The installer probe still runs."
+          } else {
+            throw "Preflight GitHub API query failed closed (exit $rc) for $apiPath : $outText"
+          }
+          if ($hasSeed) {
+            "has_seed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host "Preflight: found Windows B0 seed asset '$wantZip' on release '$seedTag'."
+          } else {
+            "has_seed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host "::warning::No Windows seed: the installer check still runs, but Blood itself will not be built or tested."
+            # The PR probe only needs clang and lld-link. Scheduled jobs and all
+            # Blood builds still use pinned LLVM, as do images missing either tool.
+            $bin = Join-Path $env:ProgramFiles "LLVM\bin"
+            if ($env:GITHUB_EVENT_NAME -eq "pull_request" -and
+                (Test-Path "$bin\clang.exe") -and (Test-Path "$bin\lld-link.exe")) {
+              $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              "runner_llvm=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+              & "$bin\clang.exe" --version
+              if ($LASTEXITCODE -ne 0) { throw "Runner clang failed" }
+            }
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: Restore immutable LLVM ${{ env.LLVM_VERSION }} cache (same-repo PRs, read-only)
+        id: restore-llvm
+        if: steps.preflight.outputs.runner_llvm != 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\blood-ci-tools\llvm-${{ env.LLVM_VERSION }}
+          key: win-llvm-${{ env.LLVM_VERSION }}-x64-${{ env.LLVM_WIN64_SHA256 }}
+
+      - name: Provision LLVM ${{ env.LLVM_VERSION }} on cache miss and export paths
+        if: steps.preflight.outputs.runner_llvm != 'true'
+        timeout-minutes: 15
+        env:
+          RESTORE_OUTCOME: ${{ steps.restore-llvm.outcome }}
+        run: |
+          $llvmRoot = "C:\blood-ci-tools\llvm-$($env:LLVM_VERSION)"
+          if ($env:RESTORE_OUTCOME -eq 'failure' -and (Test-Path -LiteralPath $llvmRoot)) { Remove-Item -LiteralPath $llvmRoot -Recurse -Force }
+          $llvmBin = Join-Path $llvmRoot "bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
+            New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+            Write-Host "Downloading $url ..."
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $($env:LLVM_VERSION)" }
+            $actualSha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (-not $env:LLVM_WIN64_SHA256 -or $actualSha -ne $env:LLVM_WIN64_SHA256.ToLowerInvariant()) {
+              Remove-Item -LiteralPath $archive -Force
+              throw "LLVM $($env:LLVM_VERSION) SHA-256 mismatch: expected $($env:LLVM_WIN64_SHA256), got $actualSha"
+            }
+            tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract $archive" }
+            Remove-Item -LiteralPath $archive -Force
+          }
+          foreach ($req in @("clang.exe", "lld-link.exe", "llvm-objdump.exe", "LLVM-C.dll")) {
+            $full = Join-Path $llvmBin $req
+            if (-not (Test-Path -LiteralPath $full)) {
+              throw "Missing required LLVM component: $full"
+            }
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_LLVM_DLL=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_LIBLLVM=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & (Join-Path $llvmBin "clang.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "clang.exe --version failed ($LASTEXITCODE)" }
+          & (Join-Path $llvmBin "lld-link.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "lld-link.exe --version failed ($LASTEXITCODE)" }
+
+      - name: PowerShell AST syntax & live installer self-test (always runs)
+        timeout-minutes: 10
+        run: |
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          pwsh -NoProfile -File tools/install/test_installer_windows.ps1
+          $rc = $LASTEXITCODE
+          Write-Host "win-timing: step=test_installer_windows elapsed_ms=$($sw.ElapsedMilliseconds) exit=$rc"
+          if ($rc -ne 0) { throw "tools/install/test_installer_windows.ps1 failed ($rc)" }
+
+      - name: Restore immutable B0 seed ${{ env.BLOOD_SEED_TAG }} cache (same-repo PRs, read-only, zero .blood cache)
+        id: cache-b0
+        if: steps.preflight.outputs.has_seed == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\blood-ci-tools\b0-${{ env.BLOOD_SEED_TAG }}
+          key: win-b0-seed-${{ env.BLOOD_SEED_TAG }}-x64-v1
+
+      - name: Provision B0 Windows seed on cache miss (fail-closed SHA-256 via install.ps1)
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESTORE_OUTCOME: ${{ steps.cache-b0.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $b0Root = "C:\blood-ci-tools\b0-$($env:BLOOD_SEED_TAG)"
+          if ($env:RESTORE_OUTCOME -eq 'failure' -and (Test-Path -LiteralPath $b0Root)) { Remove-Item -LiteralPath $b0Root -Recurse -Force }
+          $b0Exe = Join-Path $b0Root "bin\blood.exe"
+          if (-not (Test-Path -LiteralPath $b0Exe)) {
+            $seedVer = $env:BLOOD_SEED_TAG.TrimStart('v')
+            $zipName = "blood-$seedVer-windows-x86_64.zip"
+            $dlDir = Join-Path $env:RUNNER_TEMP "b0-seed-$($env:BLOOD_SEED_TAG)"
+            if (Test-Path -LiteralPath $dlDir) { Remove-Item -LiteralPath $dlDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+            try {
+              & gh release download $env:BLOOD_SEED_TAG --repo $env:GITHUB_REPOSITORY --pattern $zipName --pattern "SHA256SUMS.txt" --dir $dlDir --clobber
+              if ($LASTEXITCODE -ne 0) { throw "Failed to download B0 seed $($env:BLOOD_SEED_TAG) via gh ($LASTEXITCODE)" }
+              pwsh -NoProfile -File tools/install/install.ps1 `
+                -ArchivePath (Join-Path $dlDir $zipName) `
+                -ChecksumsPath (Join-Path $dlDir "SHA256SUMS.txt") `
+                -InstallRoot $b0Root `
+                -NoPathUpdate `
+                -SkipDoctor
+              if ($LASTEXITCODE -ne 0) { throw "Failed to install B0 seed $($env:BLOOD_SEED_TAG) ($LASTEXITCODE)" }
+            } finally {
+              Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          if (-not (Test-Path -LiteralPath $b0Exe)) {
+            throw "B0 seed binary missing at $b0Exe"
+          }
+          "B0_BLOOD=$b0Exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $b0Exe --version
+          if ($LASTEXITCODE -ne 0) { throw "B0 --version failed ($LASTEXITCODE)" }
+
+      - name: Build B1 (blood.exe + bdev.exe) from fresh store & verify GetACP() == 65001 + FileVersionInfo
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 30
+        run: |
+          # Guarantee zero .blood/ store cache on every CI run; K2 auto-syncs on build/check/test
+          # without a full-workspace `load .` (no `--frozen` step runs here).
+          if (Test-Path -LiteralPath ".blood") {
+            Remove-Item -LiteralPath ".blood" -Recurse -Force
+          }
+
+          $b1Dir = Join-Path $env:RUNNER_TEMP "b1"
+          New-Item -ItemType Directory -Force -Path $b1Dir | Out-Null
+          $b1Blood = Join-Path $b1Dir "blood.exe"
+          $b1Bdev = Join-Path $b1Dir "bdev.exe"
+
+          # Build an optimized B1 compiler (same as cold-bootstrap-windows) so downstream B1
+          # check/lint/test/verify steps do not run an unoptimized compiler on 2-vCPU windows-2025.
+          & $env:B0_BLOOD build blood.drive.main -o $b1Blood
+          if ($LASTEXITCODE -ne 0) { throw "B0 build blood.drive.main failed ($LASTEXITCODE)" }
+          & $env:B0_BLOOD build --dev bdev.main -o $b1Bdev
+          if ($LASTEXITCODE -ne 0) { throw "B0 build bdev.main failed ($LASTEXITCODE)" }
+
+          "B1_BLOOD=$b1Blood" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "B1_BDEV=$b1Bdev" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $verOut = & $b1Blood --version
+          if ($LASTEXITCODE -ne 0) { throw "B1 --version failed ($LASTEXITCODE)" }
+          Write-Host "B1 version: $verOut"
+
+          # Verify PE FileVersionInfo resource metadata matches BLOOD_VERSION SSOT
+          $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($b1Blood)
+          Write-Host "FileVersionInfo: ProductName='$($fvi.ProductName)' FileVersion='$($fvi.FileVersion)' ProductVersion='$($fvi.ProductVersion)'"
+          $wantPeVer = "$($env:BLOOD_VERSION).0"
+          if ($fvi.ProductName -ne "Blood" -or $fvi.FileVersion -ne $wantPeVer -or $fvi.ProductVersion -ne $wantPeVer) {
+            throw "B1 blood.exe PE FileVersionInfo mismatch: expected ProductName='Blood' FileVersion/ProductVersion='$wantPeVer', got ProductName='$($fvi.ProductName)' FileVersion='$($fvi.FileVersion)' ProductVersion='$($fvi.ProductVersion)'."
+          }
+
+          # Extract embedded RT_MANIFEST (type 24, id 1) from B1 and verify Windows SxS loader activates GetACP() == 65001
+          Add-Type -Language CSharp -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+
+          public static class PeManifestReader {
+              private const uint LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              private static extern IntPtr LoadLibraryExW(string lpFileName, IntPtr hFile, uint dwFlags);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern bool FreeLibrary(IntPtr hModule);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern IntPtr LockResource(IntPtr hResData);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+
+              public static string ReadManifestXml(string exePath) {
+                  IntPtr hMod = LoadLibraryExW(exePath, IntPtr.Zero, LOAD_LIBRARY_AS_DATAFILE);
+                  if (hMod == IntPtr.Zero) throw new InvalidOperationException("LoadLibraryExW failed: " + Marshal.GetLastWin32Error());
+                  try {
+                      IntPtr hRes = FindResourceW(hMod, new IntPtr(1), new IntPtr(24));
+                      if (hRes == IntPtr.Zero) return null;
+                      uint size = SizeofResource(hMod, hRes);
+                      IntPtr hData = LoadResource(hMod, hRes);
+                      IntPtr ptr = LockResource(hData);
+                      byte[] buf = new byte[size];
+                      Marshal.Copy(ptr, buf, 0, (int)size);
+                      return Encoding.UTF8.GetString(buf);
+                  } finally {
+                      FreeLibrary(hMod);
+                  }
+              }
+          }
+          '@
+          $manifestXml = [PeManifestReader]::ReadManifestXml($b1Blood)
+          if ([string]::IsNullOrWhiteSpace($manifestXml) -or ($manifestXml -notmatch '<activeCodePage[^>]*>UTF-8</activeCodePage>')) {
+            throw "B1 blood.exe is missing an embedded UTF-8 activeCodePage RT_MANIFEST."
+          }
+          $acpDir = Join-Path $env:RUNNER_TEMP "acp-probe"
+          New-Item -ItemType Directory -Force -Path $acpDir | Out-Null
+          $manifestFile = Join-Path $acpDir "b1.manifest"
+          [System.IO.File]::WriteAllText($manifestFile, $manifestXml, [System.Text.UTF8Encoding]::new($false))
+          $acpC = Join-Path $acpDir "acp_probe.c"
+          @'
+          #include <windows.h>
+          #include <stdio.h>
+          int main(void) {
+              UINT acp = GetACP();
+              printf("GetACP=%u\n", (unsigned)acp);
+              return acp == 65001u ? 0 : 1;
+          }
+          '@ | Set-Content -Path $acpC -Encoding utf8
+          $acpExe = Join-Path $acpDir "acp_probe.exe"
+          & clang.exe -O1 -fms-runtime-lib=dll --target=x86_64-pc-windows-msvc $acpC `
+            -fuse-ld=lld "-Wl,/Brepro,/NODEFAULTLIB:libcmt,/MANIFEST:EMBED,/MANIFESTINPUT:$manifestFile" `
+            -lmsvcrt -lucrt -lvcruntime -llegacy_stdio_definitions -lkernel32 -o $acpExe
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build GetACP probe with B1 manifest." }
+          $acpOut = & $acpExe
+          if ($LASTEXITCODE -ne 0) { throw "GetACP() probe failed with B1 manifest (output: $acpOut)" }
+          Write-Host "Verified B1 manifest SxS activation: $acpOut"
+
+      - name: Windows 11 SDK 390+ _Static_assert ABI gate (std/os/sys_abi_tests.blood)
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 10
+        run: |
+          & $env:B1_BLOOD test std/os/sys_abi_tests.blood
+          if ($LASTEXITCODE -ne 0) { throw "std/os/sys_abi_tests.blood failed ($LASTEXITCODE)" }
+
+      - name: B1 check (std, compiler, pkg, apps/bdev)
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 20
+        run: |
+          & $env:B1_BLOOD check std/ compiler/ pkg/ apps/bdev/
+          if ($LASTEXITCODE -ne 0) { throw "B1 check failed ($LASTEXITCODE)" }
+
+      - name: B1 lint --json (partitioned full-tree smoke)
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 25
+        run: |
+          # Full-workspace `blood lint` peaks at ~8.5-18.5 GB RSS (lint-ratchet.yml runs on 128 GB
+          # Linux), exceeding the 7 GiB `windows-2025` runner, and `render_commands.blood` exits 1
+          # iff `warnings >= 1` (Linux enforces the warning ratchet via `tools/lint-ratchet.sh`;
+          # `B1 check` above already gates errors). Dynamically partition the full `std/`,
+          # `compiler/`, `pkg/`, and `apps/bdev/` roots into small invocations so 100% of those
+          # paths stay linted while each process releases its heap, and verify `findings` + exact
+          # integer counters against the exit code.
+          $batches = [System.Collections.Generic.List[object]]::new()
+          $batches.Add(@("std", @("std/")))
+          foreach ($spec in @(@("compiler", 12), @("pkg", 18))) {
+            $root = $spec[0]; $chunk = $spec[1]
+            $items = [System.Collections.Generic.List[string]]::new()
+            foreach ($d in (Get-ChildItem -LiteralPath $root -Directory | Sort-Object Name)) { $items.Add("$root/$($d.Name)/") }
+            foreach ($f in (Get-ChildItem -LiteralPath $root -File -Filter "*.blood" | Sort-Object Name)) { $items.Add("$root/$($f.Name)") }
+            if ($items.Count -eq 0) { throw "B1 lint found no entries under $root/" }
+            $idx = 0
+            for ($i = 0; $i -lt $items.Count; $i += $chunk) {
+              $end = [math]::Min($i + $chunk - 1, $items.Count - 1)
+              $slice = [string[]]$items.GetRange($i, $end - $i + 1).ToArray()
+              $idx++
+              $batches.Add(@("$root-$idx", $slice))
+            }
+          }
+          $batches.Add(@("apps-bdev", @("apps/bdev/")))
+          foreach ($b in $batches) {
+            $label = $b[0]; [string[]]$argsList = $b[1]
+            $outFile = Join-Path $env:RUNNER_TEMP "lint-$label.json"
+            try {
+              & $env:B1_BLOOD lint --json @argsList 1> $outFile
+              $rc = $LASTEXITCODE
+              if ($rc -ne 0 -and $rc -ne 1) { throw "B1 lint ($label) crashed ($rc)" }
+              $rep = Get-Content -Raw -Encoding utf8 $outFile | ConvertFrom-Json -NoEnumerate
+              if ($null -eq $rep -or $rep -isnot [pscustomobject] -or $null -ne $rep.PSObject.Properties["error"]) { throw "B1 lint ($label) returned error or non-object JSON" }
+              if ($null -eq $rep.PSObject.Properties["findings"] -or $rep.findings -isnot [System.Array]) { throw "B1 lint ($label) missing findings array" }
+              foreach ($k in @("count", "warnings", "advice")) {
+                $prop = $rep.PSObject.Properties[$k]
+                if ($null -eq $prop -or ($prop.Value -isnot [int64] -and $prop.Value -isnot [int32])) { throw "B1 lint ($label) non-integer $k" }
+              }
+              $actualWarn = 0; $actualAdv = 0
+              foreach ($entry in $rep.findings) {
+                if ($null -eq $entry -or $null -eq $entry.PSObject.Properties["severity"] -or $entry.severity -isnot [string]) { throw "B1 lint ($label) invalid finding entry" }
+                if ($entry.severity -ceq "warning") { $actualWarn++ }
+                elseif ($entry.severity -ceq "advice") { $actualAdv++ }
+                else { throw "B1 lint ($label) returned unexpected finding severity" }
+              }
+              if ($rep.findings.Count -ne $rep.count -or $actualWarn -ne $rep.warnings -or $actualAdv -ne $rep.advice) {
+                throw "B1 lint ($label) counter mismatch: findings=$($rep.findings.Count) w=$actualWarn a=$actualAdv vs count=$($rep.count) w=$($rep.warnings) a=$($rep.advice)"
+              }
+              $wantRc = if ($actualWarn -gt 0) { 1 } else { 0 }
+              if ($rc -ne $wantRc) { throw "B1 lint ($label) exited $rc with $actualWarn warning(s)" }
+              Write-Host "lint ${label}: args=$($argsList.Count) exit=$rc count=$($rep.count) warnings=$actualWarn advice=$actualAdv"
+            } finally {
+              Remove-Item -Force $outFile -ErrorAction SilentlyContinue
+            }
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: B1 bdev verify (core Windows PAL & compiler suites)
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 40
+        run: |
+          $failedDirs = [System.Collections.Generic.List[string]]::new()
+          foreach ($dir in @("std/os/", "std/sys/", "compiler/drive_core/", "compiler/emit/", "apps/bdev/")) {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            Write-Host "=== bdev verify: $dir ==="
+            & $env:B1_BDEV verify --blood $env:B1_BLOOD --dirs $dir
+            $rc = $LASTEXITCODE
+            Write-Host "win-timing: step=bdev-verify dir=$dir elapsed_ms=$($sw.ElapsedMilliseconds) exit=$rc"
+            if ($rc -ne 0) { $failedDirs.Add("$dir (exit $rc)") }
+          }
+          if ($failedDirs.Count -gt 0) {
+            throw ("bdev verify failed for: " + ($failedDirs -join ", "))
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: WARP D3D12 + debug layer UI tests (win_shell_tests & window_host_tests)
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 15
+        run: |
+          & $env:B1_BLOOD test pkg/ui/win_shell_tests.blood pkg/ui/window_host_tests.blood
+          if ($LASTEXITCODE -ne 0) { throw "Windows UI tests failed ($LASTEXITCODE)" }
+
+      - name: Live bdu.exe + packager + install.ps1 -> standalone compile -> uninstall.ps1 smoke
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 15
+        run: |
+          $smoke = Join-Path $env:RUNNER_TEMP "win-smoke"
+          New-Item -ItemType Directory -Force -Path $smoke | Out-Null
+
+          # 1. Live native CLI app: bdu.exe
+          $duExe = Join-Path $smoke "bdu.exe"
+          & $env:B1_BLOOD build --dev bdu.main -o $duExe
+          if ($LASTEXITCODE -ne 0) { throw "bdu.exe build failed ($LASTEXITCODE)" }
+          & $duExe $smoke | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "bdu.exe smoke run failed ($LASTEXITCODE)" }
+          Write-Host "Verified bdu.exe live scan."
+
+          # 2. Build sealed std-store and package unified archive + SHA256SUMS.txt
+          $stdStore = Join-Path $smoke "std-store"
+          & $env:B1_BLOOD build --std-store $stdStore
+          if ($LASTEXITCODE -ne 0) { throw "blood build --std-store failed ($LASTEXITCODE)" }
+          $leakedPdbs = @(Get-ChildItem -LiteralPath $stdStore -Recurse -Filter "*.pdb" -File -Force -ErrorAction SilentlyContinue)
+          if ($leakedPdbs.Count -gt 0) {
+            throw "Sealed std-store leaked .pdb file(s): $(($leakedPdbs | ForEach-Object { $_.FullName }) -join ', ')"
+          }
+
+          $distDir = Join-Path $smoke "dist"
+          $pkg = & pwsh -NoProfile -File tools/install/package-windows.ps1 `
+            -Version $env:BLOOD_VERSION `
+            -BloodExe $env:B1_BLOOD `
+            -BdevExe $env:B1_BDEV `
+            -StdStoreDir $stdStore `
+            -OutDir $distDir
+          if ($LASTEXITCODE -ne 0) { throw "package-windows.ps1 failed ($LASTEXITCODE)" }
+
+          # 3. Install packaged archive into isolated root (-NoPathUpdate), run hermetic vanilla
+          #    PowerShell smoke (stripped VS/LLVM/BLOOD env vars, spaced+Unicode+bracketed path),
+          #    then uninstall cleanly.
+          $installRoot = Join-Path $smoke ("installed [blood] " + [char]0x03BB)
+          $zipPath = Join-Path $distDir "blood-$($env:BLOOD_VERSION)-windows-x86_64.zip"
+          $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
+          pwsh -NoProfile -File tools/install/install.ps1 `
+            -ArchivePath $zipPath `
+            -ChecksumsPath $sumsPath `
+            -InstallRoot $installRoot `
+            -NoPathUpdate
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 smoke install failed ($LASTEXITCODE)" }
+
+          $projParent = Join-Path $smoke ("vanilla [proj] " + [char]0x03BB)
+          New-Item -ItemType Directory -Force -Path $projParent | Out-Null
+          $smokeScript = Join-Path $smoke "vanilla_smoke.ps1"
+          $smokeBody = @'
+          param([string]$InstallRoot, [string]$ProjParent, [string]$WantVer)
+          $ErrorActionPreference = 'Stop'
+          $blood = Join-Path $InstallRoot 'bin\blood.exe'
+          $ver = (& $blood --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "blood --version failed ($LASTEXITCODE)" }
+          Write-Host "Vanilla smoke version: $ver"
+          if (-not $ver.Contains($WantVer)) { throw "Expected version '$WantVer' in '$ver'" }
+          Set-Location -LiteralPath $ProjParent
+          & $blood new hello
+          if ($LASTEXITCODE -ne 0) { throw "blood new hello failed ($LASTEXITCODE)" }
+          $helloDir = Join-Path $ProjParent 'hello'
+          Set-Location -LiteralPath $helloDir
+          & $blood load .
+          if ($LASTEXITCODE -ne 0) { throw "blood load failed ($LASTEXITCODE)" }
+          & $blood check
+          if ($LASTEXITCODE -ne 0) { throw "blood check failed ($LASTEXITCODE)" }
+          & $blood test
+          if ($LASTEXITCODE -ne 0) { throw "blood test failed ($LASTEXITCODE)" }
+          & $blood build hello.main -o hello.exe
+          if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
+          $runOut = (& (Join-Path $helloDir 'hello.exe') | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "hello.exe exited $LASTEXITCODE" }
+          if (-not $runOut.Contains('hello from hello')) { throw "Unexpected hello.exe output: '$runOut'" }
+          Write-Host "Vanilla smoke output: $runOut"
+          '@
+          [System.IO.File]::WriteAllText($smokeScript, $smokeBody, [System.Text.UTF8Encoding]::new($false))
+
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = (Get-Process -Id $PID).Path
+          $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$smokeScript`" -InstallRoot `"$installRoot`" -ProjParent `"$projParent`" -WantVer `"$($env:BLOOD_VERSION)`""
+          $psi.WorkingDirectory = $smoke
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.CreateNoWindow = $true
+          foreach ($drop in @('INCLUDE','LIB','LIBPATH','VCINSTALLDIR','VCToolsInstallDir','VCToolsVersion','WindowsSdkDir','WindowsSDKVersion','UniversalCRTSdkDir','UCRTVersion','VSINSTALLDIR','DevEnvDir','BLOOD_STD_STORE','BLOOD_LLVM_DLL','B2_LIBLLVM','B2_CC','CC','B2_WIN_DIRECT_LLD','B2_DB')) {
+            [void]$psi.EnvironmentVariables.Remove($drop)
+          }
+          foreach ($drop in @('BLOOD_LIBLLVM','BLOOD_CC','BLOOD_WIN_DIRECT_LLD','BLOOD_DB')) {
+            [void]$psi.EnvironmentVariables.Remove($drop)
+          }
+          $sysRoot = $env:SystemRoot
+          $psi.EnvironmentVariables['PATH'] = "$(Join-Path $installRoot 'bin');$sysRoot\System32;$sysRoot;$sysRoot\System32\Wbem;$sysRoot\System32\WindowsPowerShell\v1.0"
+          $p = [System.Diagnostics.Process]::Start($psi)
+          try {
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            [void]$p.WaitForExit()
+            $sOut = $outTask.GetAwaiter().GetResult()
+            $sErr = $errTask.GetAwaiter().GetResult()
+            if ($sOut) { Write-Host $sOut }
+            if ($sErr) { Write-Host $sErr }
+            if ($p.ExitCode -ne 0) { throw "Hermetic vanilla PowerShell smoke failed (exit $($p.ExitCode))" }
+          } finally {
+            $p.Dispose()
+          }
+
+          pwsh -NoProfile -File (Join-Path $installRoot "uninstall.ps1") -NoPathUpdate
+          if ($LASTEXITCODE -ne 0) { throw "uninstall.ps1 smoke failed ($LASTEXITCODE)" }
+          if (Test-Path -LiteralPath (Join-Path $installRoot "bin\blood.exe")) {
+            throw "uninstall.ps1 left bin\blood.exe behind!"
+          }
+          Write-Host "Clean install -> hermetic vanilla PowerShell smoke -> uninstall passed."
+
+      - name: ARM64 Windows cross-emit & COFF 0xAA64 verification (aarch64-pc-windows-msvc)
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 10
+        run: |
+          $armIrDir = Join-Path $env:RUNNER_TEMP "arm64-cross-ir"
+          $armObjDir = Join-Path $env:RUNNER_TEMP "arm64-cross-objs"
+          if (Test-Path -LiteralPath $armIrDir) { Remove-Item -LiteralPath $armIrDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $armObjDir | Out-Null
+          & $env:B1_BLOOD build --dev --emit-ir --target aarch64-pc-windows-msvc bdu.main -o $armIrDir
+          if ($LASTEXITCODE -ne 0) { throw "ARM64 --emit-ir failed ($LASTEXITCODE)" }
+          $llFiles = @(Get-ChildItem -LiteralPath $armIrDir -Filter "*.ll" | Sort-Object Name)
+          if ($llFiles.Count -eq 0) { throw "ARM64 --emit-ir produced 0 .ll shards" }
+          if (-not (Test-Path -LiteralPath (Join-Path $armIrDir "bootstrap.ps1"))) {
+            throw "ARM64 --emit-ir missing bootstrap.ps1"
+          }
+          $verified = 0
+          foreach ($ll in $llFiles) {
+            $obj = Join-Path $armObjDir ($ll.BaseName + ".obj")
+            & clang.exe -c -O0 -Wno-override-module -fms-runtime-lib=dll --target=aarch64-pc-windows-msvc $ll.FullName -o $obj
+            if ($LASTEXITCODE -ne 0) { throw "ARM64 clang.exe failed on $($ll.Name) ($LASTEXITCODE)" }
+            $bytes = [System.IO.File]::ReadAllBytes($obj)
+            $mach = [System.BitConverter]::ToUInt16($bytes, 0)
+            if ($mach -ne 0xAA64) {
+              throw "Expected COFF Machine 0xAA64 for $($ll.Name), got 0x$($mach.ToString('X4'))"
+            }
+            $verified++
+          }
+          Write-Host "[PASS] ARM64 cross-emit verified $verified/$($llFiles.Count) COFF 0xAA64 objects (aarch64-pc-windows-msvc)."
+
+  # ---------------------------------------------------------------------------
+  # 1B. Gate 2 — Windows MSVC clean-room official package check (windows-2025)
+  # ---------------------------------------------------------------------------
+  windows-clean-room:
+    name: Windows MSVC clean-room packages (windows-2025)
+    needs: windows-scope
+    if: >-
+      inputs.release_sha == '' && (
+        (github.event_name == 'pull_request' && needs.windows-scope.outputs.clean_room == 'true') ||
+        (github.event_name == 'workflow_dispatch' && inputs.run_clean_room)
+      )
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      BLOOD_TEST_TIMEOUT_MS: "120000"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned seed tag
+        env:
+          INPUT_SEED_TAG: ${{ inputs.seed_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:INPUT_SEED_TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = [string](Get-Content -LiteralPath .github/release/seed.json -Raw | ConvertFrom-Json).tag
+          }
+          if ($tag -cnotmatch '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
+            throw "Invalid seed tag '$tag' (expected vX.Y.Z)"
+          }
+          "BLOOD_SEED_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Pinned seed tag: $tag"
+
+      - name: Resolve compiler version from compiler/ir/version.blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          . .github/release/lib.sh
+          ver=$(compiler_version .)
+          printf 'BLOOD_VERSION=%s\n' "$ver" >> "$GITHUB_ENV"
+          echo "BLOOD_VERSION=$ver"
+
+      - name: Preflight check for published Windows B0 seed release asset (fail-closed on non-404)
+        id: preflight
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $seedTag = $env:BLOOD_SEED_TAG
+          $seedVer = $seedTag.TrimStart('v')
+          $wantZip = "blood-$seedVer-windows-x86_64.zip"
+          $hasSeed = $false
+          $ProgressPreference = 'SilentlyContinue'
+          if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+            throw "GH_TOKEN is required for preflight GitHub API query."
+          }
+          $apiPath = "repos/$($env:GITHUB_REPOSITORY)/releases/tags/$seedTag"
+          $apiBase = if ([string]::IsNullOrWhiteSpace($env:GITHUB_API_URL)) { "https://api.github.com" } else { $env:GITHUB_API_URL.TrimEnd('/') }
+          $headers = @{
+            Authorization          = "Bearer $($env:GH_TOKEN)"
+            Accept                 = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
+            "User-Agent"           = "blood-ci"
+          }
+          $resp = Invoke-WebRequest -Uri "$apiBase/$apiPath" -Headers $headers -SkipHttpErrorCheck -TimeoutSec 60
+          $statusCode = [int]$resp.StatusCode
+          if ($statusCode -eq 200) {
+            $rel = $resp.Content | ConvertFrom-Json
+            $names = @($rel.assets | ForEach-Object { [string]$_.name })
+            if (($names -contains $wantZip) -and ($names -contains "SHA256SUMS.txt")) {
+              $hasSeed = $true
+            } else {
+              Write-Host "::notice::Release '$seedTag' does not publish '$wantZip' + SHA256SUMS.txt yet; skipping Windows clean-room."
+            }
+          } elseif ($statusCode -eq 404) {
+            Write-Host "::notice::Release tag '$seedTag' is not published yet (HTTP 404); skipping Windows clean-room."
+          } else {
+            $body = [string]$resp.Content
+            if ($body.Length -gt 500) { $body = $body.Substring(0, 500) + "..." }
+            throw "Preflight GitHub API query failed closed (HTTP $statusCode) for $apiPath : $body"
+          }
+          if ($hasSeed) {
+            "has_seed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            "has_seed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host "::warning::No Windows seed published for '$seedTag'; Windows clean-room skipped."
+            $global:LASTEXITCODE = 0
+            exit 0
+          }
+
+      - name: Add Windows Defender exclusions for CI workspace and temp
+        if: steps.preflight.outputs.has_seed == 'true'
+        run: |
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\blood-ci-tools", (Join-Path $env:LOCALAPPDATA "blood"))) {
+            if ([string]::IsNullOrWhiteSpace($p)) { continue }
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
+          }
+
+      - name: Locate MSVC & Windows 11 SDK (vswhere + Enter-VsDevShell amd64)
+        if: steps.preflight.outputs.has_seed == 'true'
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) { throw "No Visual Studio installation with VC.Tools.x86.x64 found." }
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+
+      - name: Restore immutable LLVM ${{ env.LLVM_VERSION }} cache (same-repo PRs, read-only)
+        id: restore-llvm
+        if: steps.preflight.outputs.has_seed == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\blood-ci-tools\llvm-${{ env.LLVM_VERSION }}
+          key: win-llvm-${{ env.LLVM_VERSION }}-x64-${{ env.LLVM_WIN64_SHA256 }}
+
+      - name: Provision LLVM ${{ env.LLVM_VERSION }} on cache miss and export paths
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 15
+        env:
+          RESTORE_OUTCOME: ${{ steps.restore-llvm.outcome }}
+        run: |
+          $llvmRoot = "C:\blood-ci-tools\llvm-$($env:LLVM_VERSION)"
+          if ($env:RESTORE_OUTCOME -eq 'failure' -and (Test-Path -LiteralPath $llvmRoot)) { Remove-Item -LiteralPath $llvmRoot -Recurse -Force }
+          $llvmBin = Join-Path $llvmRoot "bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
+            New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $($env:LLVM_VERSION)" }
+            $actualSha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (-not $env:LLVM_WIN64_SHA256 -or $actualSha -ne $env:LLVM_WIN64_SHA256.ToLowerInvariant()) {
+              Remove-Item -LiteralPath $archive -Force
+              throw "LLVM $($env:LLVM_VERSION) SHA-256 mismatch: expected $($env:LLVM_WIN64_SHA256), got $actualSha"
+            }
+            tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract $archive" }
+            Remove-Item -LiteralPath $archive -Force
+          }
+          foreach ($req in @("clang.exe", "lld-link.exe", "llvm-objdump.exe", "LLVM-C.dll")) {
+            $full = Join-Path $llvmBin $req
+            if (-not (Test-Path -LiteralPath $full)) { throw "Missing required LLVM component: $full" }
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_LLVM_DLL=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_LIBLLVM=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Restore immutable B0 seed ${{ env.BLOOD_SEED_TAG }} cache (same-repo PRs, read-only, zero .blood cache)
+        id: cache-b0
+        if: steps.preflight.outputs.has_seed == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\blood-ci-tools\b0-${{ env.BLOOD_SEED_TAG }}
+          key: win-b0-seed-${{ env.BLOOD_SEED_TAG }}-x64-v1
+
+      - name: Provision B0 Windows seed on cache miss (fail-closed SHA-256 via install.ps1)
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESTORE_OUTCOME: ${{ steps.cache-b0.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $b0Root = "C:\blood-ci-tools\b0-$($env:BLOOD_SEED_TAG)"
+          if ($env:RESTORE_OUTCOME -eq 'failure' -and (Test-Path -LiteralPath $b0Root)) { Remove-Item -LiteralPath $b0Root -Recurse -Force }
+          $b0Exe = Join-Path $b0Root "bin\blood.exe"
+          if (-not (Test-Path -LiteralPath $b0Exe)) {
+            $seedVer = $env:BLOOD_SEED_TAG.TrimStart('v')
+            $zipName = "blood-$seedVer-windows-x86_64.zip"
+            $dlDir = Join-Path $env:RUNNER_TEMP "b0-seed-$($env:BLOOD_SEED_TAG)"
+            if (Test-Path -LiteralPath $dlDir) { Remove-Item -LiteralPath $dlDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+            try {
+              & gh release download $env:BLOOD_SEED_TAG --repo $env:GITHUB_REPOSITORY --pattern $zipName --pattern "SHA256SUMS.txt" --dir $dlDir --clobber
+              if ($LASTEXITCODE -ne 0) { throw "Failed to download B0 seed $($env:BLOOD_SEED_TAG) via gh ($LASTEXITCODE)" }
+              pwsh -NoProfile -File tools/install/install.ps1 `
+                -ArchivePath (Join-Path $dlDir $zipName) `
+                -ChecksumsPath (Join-Path $dlDir "SHA256SUMS.txt") `
+                -InstallRoot $b0Root `
+                -NoPathUpdate `
+                -SkipDoctor
+              if ($LASTEXITCODE -ne 0) { throw "Failed to install B0 seed $($env:BLOOD_SEED_TAG) ($LASTEXITCODE)" }
+            } finally {
+              Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          if (-not (Test-Path -LiteralPath $b0Exe)) { throw "B0 seed binary missing at $b0Exe" }
+          "B0_BLOOD=$b0Exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $b0Exe --version
+          if ($LASTEXITCODE -ne 0) { throw "B0 --version failed ($LASTEXITCODE)" }
+
+      - name: Build B1 blood.exe, bdev.exe, and sealed std-store
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 30
+        env:
+          BLOOD_STD_STORE: "0"
+        run: |
+          if (Test-Path -LiteralPath ".blood") { Remove-Item -LiteralPath ".blood" -Recurse -Force }
+          $b1Dir = Join-Path $env:RUNNER_TEMP "b1-clean-room"
+          $b1Db = Join-Path $env:RUNNER_TEMP "b1-clean-room-db"
+          $stdStore = Join-Path $b1Dir "std-store"
+          if (Test-Path -LiteralPath $b1Dir) { Remove-Item -LiteralPath $b1Dir -Recurse -Force }
+          if (Test-Path -LiteralPath $b1Db) { Remove-Item -LiteralPath $b1Db -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $b1Dir | Out-Null
+          $b1Blood = Join-Path $b1Dir "blood.exe"
+          $b1Bdev = Join-Path $b1Dir "bdev.exe"
+          & $env:B0_BLOOD build blood.drive.main -o $b1Blood
+          if ($LASTEXITCODE -ne 0) { throw "B0 build blood.drive.main failed ($LASTEXITCODE)" }
+          $prevCache = $env:BLOOD_CACHE_DIR
+          try {
+            $env:BLOOD_CACHE_DIR = $b1Db
+            & $b1Blood build --dev bdev.main -o $b1Bdev
+            if ($LASTEXITCODE -ne 0) { throw "B1 build bdev.main failed ($LASTEXITCODE)" }
+            & $b1Blood build --std-store $stdStore
+            if ($LASTEXITCODE -ne 0) { throw "B1 build --std-store failed ($LASTEXITCODE)" }
+          } finally {
+            if ($null -eq $prevCache) { Remove-Item -LiteralPath "Env:BLOOD_CACHE_DIR" -ErrorAction SilentlyContinue } else { $env:BLOOD_CACHE_DIR = $prevCache }
+          }
+          "B1_BLOOD=$b1Blood" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "B1_BDEV=$b1Bdev" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "B1_STD_STORE=$stdStore" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Gate 2 — Clean-room official packages (MSVC)
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 25
+        run: |
+          & $env:B1_BDEV ci clean-room --blood $env:B1_BLOOD --std-store $env:B1_STD_STORE
+          if ($LASTEXITCODE -ne 0) { throw "Windows clean-room failed ($LASTEXITCODE)" }
+
+  # ---------------------------------------------------------------------------
+  # 2A. Cold Bootstrap Stage A (Linux 32-vCPU): emit native Win64 LLVM IR shards
+  # ---------------------------------------------------------------------------
+  cold-bootstrap-emit:
+    name: Cold Bootstrap — Emit Win64 IR (Linux 32-vCPU)
+    if: inputs.release_sha != '' || (github.event_name == 'workflow_dispatch' && inputs.cold_bootstrap)
+    runs-on: blacksmith-32vcpu-ubuntu-2404
+    timeout-minutes: 60
+    outputs:
+      blood_version: ${{ steps.version.outputs.value }}
+    steps:
+      # Stage 1 needs apps/ empty (the pinned seed loads at most 64 packages), exactly as
+      # grades.yml k2-stage2 does; apps/ stays excluded because bdev.exe is built on Windows.
+      - name: Checkout repository (sparse, apps/ excluded for the seed)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/apps/
+
+      - id: version
+        name: Resolve compiler version from compiler/ir/version.blood
+        env:
+          INPUT_RELEASE_SHA: ${{ inputs.release_sha }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          . .github/release/lib.sh
+          declare -F check_release_metadata_parity >/dev/null || {
+            echo "::error::.github/release/lib.sh at this commit does not define check_release_metadata_parity"
+            exit 1
+          }
+          ver=$(compiler_version .)
+          if [ -n "$INPUT_RELEASE_SHA$INPUT_VERSION" ] && [ "$ver" != "$INPUT_VERSION" ]; then
+            echo "::error::Expected BLOOD_VERSION '$INPUT_VERSION' drifted from compiler/ir/version.blood '$ver'"
+            exit 1
+          fi
+          printf 'BLOOD_VERSION=%s\n' "$ver" >> "$GITHUB_ENV"
+          printf 'value=%s\n' "$ver" >> "$GITHUB_OUTPUT"
+          echo "BLOOD_VERSION=$ver"
+
+      - name: Download Linux seed compiler (pinned in seed.json)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/release/seed.sh linux-x86_64
+
+      - name: Seed builds this commit's compiler (Stage 1, release)
+        run: |
+          set -euo pipefail
+          unset BLOOD_DB B2_DB B2_STD_STORE || true
+          blood --version
+          rm -rf "$RUNNER_TEMP/stage1-store"
+          sh tools/stage-bootstrap-ws.sh "$RUNNER_TEMP/bootstrap-ws"
+          (cd "$RUNNER_TEMP/bootstrap-ws" && BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0 blood --db "$RUNNER_TEMP/stage1-store" build blood.drive.main -o "$RUNNER_TEMP/blood-stage1")
+          "$RUNNER_TEMP/blood-stage1" --version
+          case $("$RUNNER_TEMP/blood-stage1" --version | head -n 1) in
+            "blood $BLOOD_VERSION "* | "blood $BLOOD_VERSION") ;;
+            *) echo "::error::Stage 1 does not report blood $BLOOD_VERSION"; exit 1 ;;
+          esac
+
+      # Emit directly from the staged bootstrap closure (no prior `blood load .`);
+      # apps/ stays excluded because bdev.exe is built natively by verified B3 on Windows.
+      - name: Stage 1 (K2) emits x86_64-pc-windows-msvc LLVM IR for blood.drive.main
+        env:
+          # Pin baseline x86-64 so the emitted IR and MANIFEST.txt carry no x86-64-v3 ISA.
+          BLOOD_CPU: x86-64
+        run: |
+          set -euo pipefail
+          unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_DB B2_DB B2_STD_STORE || true
+          export BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0
+          S1="$RUNNER_TEMP/blood-stage1"
+          CACHE="$RUNNER_TEMP/k2-emit-cache"
+          WS="$RUNNER_TEMP/bootstrap-ws"
+          rm -rf "$CACHE" "$RUNNER_TEMP/win-ir"
+          sh tools/stage-bootstrap-ws.sh "$WS"
+          mkdir -p "$RUNNER_TEMP/win-ir/blood"
+          (cd "$WS" && BLOOD_CACHE_DIR="$CACHE" "$S1" build --emit-ir --target x86_64-pc-windows-msvc blood.drive.main -o "$RUNNER_TEMP/win-ir/blood")
+          dir="$RUNNER_TEMP/win-ir/blood"
+          test -f "$dir/MANIFEST.txt" || { echo "::error::blood: no MANIFEST.txt"; exit 1; }
+          test -f "$dir/bootstrap.ps1" || { echo "::error::blood: no bootstrap.ps1 (not a Windows emit)"; exit 1; }
+          grep -qx 'target: x86_64-pc-windows-msvc' "$dir/MANIFEST.txt" || { echo "::error::blood: MANIFEST.txt target is not x86_64-pc-windows-msvc"; exit 1; }
+          grep -qE '^cflags:(.* )?-march=x86-64( |$)' "$dir/MANIFEST.txt" || { echo "::error::blood: MANIFEST.txt cflags missing -march=x86-64"; exit 1; }
+          shards=$(grep -cE '^[0-9]{4}-[^ ]+\.ll [0-9]' "$dir/MANIFEST.txt" || true)
+          [ "$shards" -gt 0 ] || { echo "::error::blood: MANIFEST.txt lists no .ll shards"; exit 1; }
+          printf 'blood: %s IR shard(s)\n' "$shards"
+
+      - name: Upload Win64 LLVM IR shards
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: win-cold-bootstrap-ir
+          path: ${{ runner.temp }}/win-ir
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # 2B. Cold Bootstrap Stage B (windows-2025): link B0 -> 3-stage B2 == B3 + PE32+
+  # ---------------------------------------------------------------------------
+  cold-bootstrap-windows:
+    name: Cold Bootstrap — Link B0 & 3-Stage B2 == B3 (windows-2025)
+    needs: cold-bootstrap-emit
+    runs-on: windows-2025
+    # Release self-builds (B1, B2, plus B3 when B1 != B2), B3's bdev, and sealed std-store.
+    timeout-minutes: 150
+    env:
+      BLOOD_VERSION: ${{ needs.cold-bootstrap-emit.outputs.blood_version }}
+      # Pin baseline x86-64 so shipped blood.exe and bdev.exe run on CPUs without AVX2/BMI2.
+      BLOOD_CPU: x86-64
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Resolve release version
+        if: inputs.release_sha != '' || inputs.version != ''
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          . .github/release/lib.sh
+          want=$(compiler_version .)
+          if [ "$want" != "$INPUT_VERSION" ]; then
+            echo "::error::Expected BLOOD_VERSION '$INPUT_VERSION' drifted from compiler/ir/version.blood '$want'"
+            exit 1
+          fi
+          echo "BLOOD_VERSION=$want" >> "$GITHUB_ENV"
+
+      - name: Fetch previous release signatures
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PREV_TAG: ${{ inputs.prev_tag }}
+          INITIAL_RELEASE: ${{ inputs.initial_release && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "$INITIAL_RELEASE" = true ]; then
+            rm -rf "$RUNNER_TEMP/prev-sigs" && mkdir -p "$RUNNER_TEMP/prev-sigs" && : > "$RUNNER_TEMP/prev-sigs/none"
+          else
+            prev_tag="${PREV_TAG:-$(jq -er '.tag' .github/release/seed.json | tr -d '\r')}"
+            sh tools/stage-compiler-share.sh --fetch-prev \
+              --tag "$prev_tag" \
+              --repo "$GITHUB_WORKSPACE" \
+              --gh-repo "$GH_REPO" \
+              --out "$RUNNER_TEMP/prev-sigs" \
+              --allow-missing
+          fi
+
+      - name: Add Windows Defender exclusions
+        run: |
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\blood-ci-tools")) {
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
+          }
+
+      - name: Locate MSVC & Windows 11 SDK (vswhere + Enter-VsDevShell amd64)
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+
+      # compiler-release.yml builds use no shared caches; skip actions/cache on workflow_call.
+      - name: Restore immutable LLVM ${{ env.LLVM_VERSION }} cache (trusted dev only)
+        id: restore-llvm
+        if: inputs.release_sha == '' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev' && github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\blood-ci-tools\llvm-${{ env.LLVM_VERSION }}
+          key: win-llvm-${{ env.LLVM_VERSION }}-x64-${{ env.LLVM_WIN64_SHA256 }}
+
+      - name: Provision LLVM ${{ env.LLVM_VERSION }} on cache miss
+        env:
+          RESTORE_OUTCOME: ${{ steps.restore-llvm.outcome }}
+        run: |
+          $llvmRoot = "C:\blood-ci-tools\llvm-$($env:LLVM_VERSION)"
+          if ($env:RESTORE_OUTCOME -eq 'failure' -and (Test-Path -LiteralPath $llvmRoot)) { Remove-Item -LiteralPath $llvmRoot -Recurse -Force }
+          $llvmBin = Join-Path $llvmRoot "bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
+            New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $($env:LLVM_VERSION) ($LASTEXITCODE)" }
+            $actualSha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (-not $env:LLVM_WIN64_SHA256 -or $actualSha -ne $env:LLVM_WIN64_SHA256.ToLowerInvariant()) {
+              Remove-Item -LiteralPath $archive -Force
+              throw "LLVM $($env:LLVM_VERSION) SHA-256 mismatch: expected $($env:LLVM_WIN64_SHA256), got $actualSha"
+            }
+            tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract $archive ($LASTEXITCODE)" }
+            Remove-Item -LiteralPath $archive -Force
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_LLVM_DLL=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_LIBLLVM=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Save immutable LLVM ${{ env.LLVM_VERSION }} cache (trusted dev only)
+        if: success() && inputs.release_sha == '' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev' && github.event_name == 'workflow_dispatch' && steps.restore-llvm.outcome == 'success' && steps.restore-llvm.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\blood-ci-tools\llvm-${{ env.LLVM_VERSION }}
+          key: win-llvm-${{ env.LLVM_VERSION }}-x64-${{ env.LLVM_WIN64_SHA256 }}
+
+      - name: Download Win64 LLVM IR shards
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: win-cold-bootstrap-ir
+          path: ${{ runner.temp }}/win-ir
+
+      - name: Compile IR shards, link B0 (blood-b0.exe), verify PE32+, and run fixed-point bootstrap
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $winLibs = @(
+            "kernel32.lib", "synchronization.lib", "bcrypt.lib", "ws2_32.lib",
+            "legacy_stdio_definitions.lib", "msvcrt.lib", "ucrt.lib", "vcruntime.lib"
+          )
+
+          function Build-WinExeFromIr {
+            param([string]$IrDir, [string]$OutExe)
+            $winCpu = $env:BLOOD_CPU
+            if ([string]::IsNullOrWhiteSpace($winCpu)) {
+              throw "BLOOD_CPU must be set in cold-bootstrap-windows"
+            }
+            $marchFlag = "-march=$winCpu"
+            $objDir = "$IrDir-obj"
+            if (Test-Path -LiteralPath $objDir) { Remove-Item -LiteralPath $objDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $objDir | Out-Null
+
+            $manifestPath = Join-Path $IrDir "MANIFEST.txt"
+            $manifestLines = if (Test-Path -LiteralPath $manifestPath) { @(Get-Content -LiteralPath $manifestPath) } else { @() }
+
+            $llPaths = @()
+            foreach ($line in $manifestLines) {
+              if ($line -match '^([0-9]{4}-[^ ]+\.ll) [0-9]') {
+                $llPaths += (Join-Path $IrDir $Matches[1])
+              }
+            }
+            if ($llPaths.Count -eq 0) {
+              $llPaths = @(Get-ChildItem -LiteralPath $IrDir -Filter "*.ll" | Sort-Object Name | ForEach-Object { $_.FullName })
+            }
+            if ($llPaths.Count -eq 0) { throw "No .ll shards found in $IrDir" }
+
+            $llPaths | ForEach-Object -Parallel {
+              $base = [System.IO.Path]::GetFileNameWithoutExtension($_)
+              $obj = Join-Path $using:objDir ($base + ".obj")
+              & clang.exe -c -O2 $using:marchFlag -Wno-override-module -fms-runtime-lib=dll `
+                --target=x86_64-pc-windows-msvc $_ -o $obj
+              if ($LASTEXITCODE -ne 0) { throw "clang failed on $_ (exit $LASTEXITCODE)" }
+            } -ThrottleLimit ([Environment]::ProcessorCount)
+
+            $nativeSrcs = @()
+            foreach ($line in $manifestLines) {
+              if ($line -match '^native-src: ([^ ]+) [0-9]') {
+                $nativeSrcs += $Matches[1]
+              }
+            }
+            if ($nativeSrcs.Count -eq 0) {
+              $nativeRoot = Join-Path $IrDir "native"
+              if (Test-Path -LiteralPath $nativeRoot) {
+                $unlistedC = @(Get-ChildItem -LiteralPath $nativeRoot -Recurse -Filter "*.c")
+                if ($unlistedC.Count -gt 0) {
+                  throw "MANIFEST.txt in $IrDir has no native-src: entries, but native/ contains $($unlistedC.Count) .c file(s)"
+                }
+              }
+            }
+
+            if ($nativeSrcs.Count -gt 0) {
+              $nativeCflagsLine = ($manifestLines | Where-Object { $_ -like 'native-cflags: *' } | Select-Object -First 1)
+              $rawNativeCflags = @()
+              if ($nativeCflagsLine) {
+                $rawNativeCflags = @($nativeCflagsLine.Substring(15).Trim() -split '\s+' | Where-Object { $_ -ne '' })
+              }
+              if ($rawNativeCflags.Count -eq 0) {
+                $rawNativeCflags = @("-O3", $marchFlag, "-fms-runtime-lib=dll", "--target=x86_64-pc-windows-msvc")
+              }
+              if ($rawNativeCflags | Where-Object { $_ -like '-march=*' -and $_ -cne $marchFlag }) {
+                throw "MANIFEST.txt native-cflags overrides CPU target (expected $marchFlag)"
+              }
+              if (-not ($rawNativeCflags -contains $marchFlag)) {
+                $rawNativeCflags += $marchFlag
+              }
+              if (-not ($rawNativeCflags -contains "-fms-runtime-lib=dll")) {
+                $rawNativeCflags += "-fms-runtime-lib=dll"
+              }
+              if (-not ($rawNativeCflags | Where-Object { $_ -like '--target=*' })) {
+                $rawNativeCflags += "--target=x86_64-pc-windows-msvc"
+              }
+              $nativeCflags = @()
+              for ($i = 0; $i -lt $rawNativeCflags.Count; $i++) {
+                $tok = $rawNativeCflags[$i]
+                if ($tok -eq "-I" -and ($i + 1) -lt $rawNativeCflags.Count) {
+                  $i++
+                  $inc = $rawNativeCflags[$i]
+                  if (-not [System.IO.Path]::IsPathRooted($inc)) {
+                    $inc = Join-Path $IrDir ($inc.Replace('/', '\'))
+                  }
+                  $nativeCflags += "-I"
+                  $nativeCflags += $inc
+                } elseif ($tok.StartsWith("-I") -and $tok.Length -gt 2) {
+                  $inc = $tok.Substring(2)
+                  if (-not [System.IO.Path]::IsPathRooted($inc)) {
+                    $inc = Join-Path $IrDir ($inc.Replace('/', '\'))
+                  }
+                  $nativeCflags += ("-I" + $inc)
+                } else {
+                  $nativeCflags += $tok
+                }
+              }
+
+              $nativeSrcs | ForEach-Object -Parallel {
+                $rel = $_
+                $srcPath = Join-Path $using:IrDir ($rel.Replace('/', '\'))
+                if (-not (Test-Path -LiteralPath $srcPath)) { throw "Staged native source missing: $srcPath" }
+                $cname = ($rel -replace '[/\\:]', '_')
+                $obj = Join-Path $using:objDir ("native_" + $cname + ".obj")
+                $flags = @($using:nativeCflags)
+                & clang.exe -c @flags $srcPath -o $obj
+                if ($LASTEXITCODE -ne 0) { throw "clang failed on native source $rel (exit $LASTEXITCODE)" }
+              } -ThrottleLimit ([Environment]::ProcessorCount)
+            }
+
+            $objs = @(Get-ChildItem -LiteralPath $objDir -Filter "*.obj" | Sort-Object Name | ForEach-Object { $_.FullName })
+            $resFiles = @(Get-ChildItem -LiteralPath $IrDir -Filter "*.res" -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { $_.FullName })
+            $linkInputs = @($objs + $resFiles)
+            $rsp = Join-Path $objDir "link.rsp"
+            $rspLines = @($linkInputs | ForEach-Object { '"' + ($_.Replace('\', '/').Replace('"', '\"')) + '"' })
+            [System.IO.File]::WriteAllText($rsp, (($rspLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+            & lld-link.exe /NOLOGO /Brepro /SUBSYSTEM:CONSOLE /STACK:8388608 /NODEFAULTLIB:libcmt `
+              /OPT:REF /OPT:SAFEICF /DEBUG:NONE `
+              "/OUT:$OutExe" "@$rsp" @winLibs
+            if ($LASTEXITCODE -ne 0) { throw "lld-link failed for $OutExe (exit $LASTEXITCODE)" }
+          }
+
+          function Assert-Pe32Plus {
+            param([string]$ExePath)
+            $b = [System.IO.File]::ReadAllBytes($ExePath)
+            $peOff = [System.BitConverter]::ToInt32($b, 0x3C)
+            $machine = [System.BitConverter]::ToUInt16($b, $peOff + 4)
+            $magic = [System.BitConverter]::ToUInt16($b, $peOff + 24)
+            if ($b[0] -ne 0x4D -or $b[1] -ne 0x5A -or $machine -ne 0x8664 -or $magic -ne 0x020B) {
+              throw "Invalid PE32+ x64 image: $ExePath (machine=0x$($machine.ToString('X4')), magic=0x$($magic.ToString('X4')))"
+            }
+            Write-Host "PE32+ x64 verified: $ExePath ($($b.Length) bytes)"
+          }
+
+          $b0Dir = Join-Path $env:RUNNER_TEMP "cold-b0"
+          New-Item -ItemType Directory -Force -Path $b0Dir | Out-Null
+          $b0Blood = Join-Path $b0Dir "blood-b0.exe"
+
+          Build-WinExeFromIr -IrDir (Join-Path $env:RUNNER_TEMP "win-ir\blood") -OutExe $b0Blood
+          Assert-Pe32Plus -ExePath $b0Blood
+          $b0Ver = (& $b0Blood --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "blood-b0.exe --version failed ($LASTEXITCODE)" }
+          Write-Host "B0 version: $b0Ver"
+          if ($b0Ver -notmatch ("^blood " + [regex]::Escape($env:BLOOD_VERSION) + "(\s|$)")) {
+            throw "blood-b0.exe reports '$b0Ver', expected blood $($env:BLOOD_VERSION)"
+          }
+
+          # Guarantee zero .blood/ cache and isolated store/object-cache env for all bootstrap builds
+          if (Test-Path -LiteralPath ".blood") { Remove-Item -LiteralPath ".blood" -Recurse -Force }
+          foreach ($v in @("BLOOD_DB", "BLOOD_QUERY_V2", "FORCE_COLOR", "CLICOLOR_FORCE")) {
+            Remove-Item -LiteralPath "Env:$v" -ErrorAction SilentlyContinue
+          }
+          $env:BLOOD_STD_STORE = "0"
+          $env:BLOOD_OBJ_CACHE = "0"
+          $env:NO_COLOR = "1"
+
+          $repoRoot = [System.IO.Path]::GetFullPath((Get-Location).Path)
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          function New-StagedWorkspace {
+            param(
+              [string]$DstDir,
+              [string[]]$Members,
+              [string]$WorkspaceDecl,
+              [switch]$IncludeRootPackage
+            )
+            if (Test-Path -LiteralPath $DstDir) { Remove-Item -LiteralPath $DstDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $DstDir | Out-Null
+            if ($IncludeRootPackage) {
+              $rootPkg = Join-Path $repoRoot "package.blood"
+              if (-not (Test-Path -LiteralPath $rootPkg -PathType Leaf)) { throw "Missing root package.blood: $rootPkg" }
+              if ((Get-Item -LiteralPath $rootPkg -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing symlinked root package.blood: $rootPkg"
+              }
+              Copy-Item -LiteralPath $rootPkg -Destination (Join-Path $DstDir "package.blood")
+            }
+            $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($m in $Members) {
+              if (-not $seen.Add($m)) { throw "Duplicate workspace member: '$m'" }
+              $cur = $repoRoot
+              foreach ($seg in ($m -split '/')) {
+                $cur = Join-Path $cur $seg
+                if (-not (Test-Path -LiteralPath $cur -PathType Container)) { throw "Missing workspace directory: $cur" }
+                if ((Get-Item -LiteralPath $cur -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                  throw "Refusing symlinked workspace directory: $cur"
+                }
+              }
+              $srcPkg = Join-Path $cur "package.blood"
+              if (-not (Test-Path -LiteralPath $srcPkg -PathType Leaf)) { throw "Missing member package.blood: $srcPkg" }
+              if ((Get-Item -LiteralPath $srcPkg -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing symlinked member package.blood: $srcPkg"
+              }
+              $dst = Join-Path $DstDir ($m.Replace('/', '\'))
+              New-Item -ItemType Directory -Force -Path (Split-Path -Path $dst -Parent) | Out-Null
+              Copy-Item -LiteralPath $cur -Destination $dst -Recurse
+              if (-not (Test-Path -LiteralPath (Join-Path $dst "package.blood") -PathType Leaf)) {
+                throw "Staged workspace member missing package.blood: $dst"
+              }
+            }
+            [System.IO.File]::WriteAllText((Join-Path $DstDir "workspace.blood"), ($WorkspaceDecl + "`n"), $utf8NoBom)
+          }
+
+          # Mirror tools/stage-bootstrap-ws.sh using tools/bootstrap-members.txt so each stage
+          # only ingests the compiler closure (skipping unrelated pkg/* and apps/*).
+          $membersFile = Join-Path $repoRoot "tools\bootstrap-members.txt"
+          if (-not (Test-Path -LiteralPath $membersFile -PathType Leaf)) { throw "Missing $membersFile" }
+          if ((Get-Item -LiteralPath $membersFile -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing symlinked $membersFile"
+          }
+          $bootMembers = @()
+          foreach ($rawLine in [System.IO.File]::ReadAllLines($membersFile)) {
+            $trimmed = $rawLine.Trim()
+            if ($trimmed -eq "" -or $trimmed.StartsWith("#")) { continue }
+            if ($trimmed -cnotmatch '^[A-Za-z0-9._/-]+$' -or $trimmed.StartsWith('-') -or $trimmed.StartsWith('/') -or $trimmed.EndsWith('/') -or $trimmed.Contains('//') -or (@($trimmed -split '/' | Where-Object { $_ -eq '.' -or $_ -eq '..' }).Count -gt 0)) {
+              throw "Invalid member path in tools/bootstrap-members.txt: '$trimmed'"
+            }
+            $bootMembers += $trimmed
+          }
+          if ($bootMembers.Count -eq 0) { throw "No members listed in tools/bootstrap-members.txt" }
+
+          $bootWs = Join-Path $env:RUNNER_TEMP "bootstrap-ws"
+          New-StagedWorkspace -DstDir $bootWs -Members $bootMembers -WorkspaceDecl 'Workspace { members: ["std", "compiler", "pkg/*"] }' -IncludeRootPackage
+          Write-Host "Staged bootstrap workspace ($($bootMembers.Count) members): $bootWs"
+
+          $bootDir = Join-Path $env:RUNNER_TEMP "boot3"
+          if (Test-Path -LiteralPath $bootDir) { Remove-Item -LiteralPath $bootDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $bootDir | Out-Null
+
+          $stageSeconds = [ordered]@{}
+          function Invoke-BootstrapStage {
+            param([string]$Label, [string]$Compiler, [string]$StoreDir, [string]$OutExe)
+            if (Test-Path -LiteralPath $StoreDir) { Remove-Item -LiteralPath $StoreDir -Recurse -Force }
+            $outParent = Split-Path -Path $OutExe -Parent
+            New-Item -ItemType Directory -Force -Path $outParent | Out-Null
+            Write-Host "=== Bootstrap $Label : $Compiler -> $OutExe ==="
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            Push-Location -LiteralPath $bootWs
+            $prevCache = $env:BLOOD_CACHE_DIR
+            try {
+              $env:BLOOD_CACHE_DIR = $StoreDir
+              & $Compiler build blood.drive.main --target x86_64-pc-windows-msvc -o $OutExe
+              $rc = $LASTEXITCODE
+            } finally {
+              Pop-Location
+              if ($null -eq $prevCache) { Remove-Item -LiteralPath "Env:BLOOD_CACHE_DIR" -ErrorAction SilentlyContinue } else { $env:BLOOD_CACHE_DIR = $prevCache }
+            }
+            $sw.Stop()
+            $sec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+            $stageSeconds[$Label] = $sec
+            if ($rc -ne 0) { throw "Bootstrap $Label failed (exit $rc) after ${sec}s" }
+            if (-not (Test-Path -LiteralPath $OutExe -PathType Leaf)) { throw "Bootstrap $Label exited 0 without writing $OutExe" }
+            Write-Host "=== Bootstrap $Label finished in ${sec}s ==="
+          }
+
+          $b1Bin = Join-Path $bootDir "stage1\blood.exe"
+          $b2Bin = Join-Path $bootDir "stage2\blood.exe"
+          $b3Bin = Join-Path $bootDir "stage3\blood.exe"
+          $store1 = Join-Path $bootDir "store1"
+          $store2 = Join-Path $bootDir "store2"
+          $store3 = Join-Path $bootDir "store3"
+
+          Invoke-BootstrapStage -Label "stage1" -Compiler $b0Blood -StoreDir $store1 -OutExe $b1Bin
+          Invoke-BootstrapStage -Label "stage2" -Compiler $b1Bin -StoreDir $store2 -OutExe $b2Bin
+
+          $b1Hash = (Get-FileHash -LiteralPath $b1Bin -Algorithm SHA256).Hash.ToLowerInvariant()
+          $b2Hash = (Get-FileHash -LiteralPath $b2Bin -Algorithm SHA256).Hash.ToLowerInvariant()
+          $b1Len = (Get-Item -LiteralPath $b1Bin).Length
+          $b2Len = (Get-Item -LiteralPath $b2Bin).Length
+          Write-Host "B1: $b1Len bytes, sha256=$b1Hash"
+          Write-Host "B2: $b2Len bytes, sha256=$b2Hash"
+          if ($b1Len -le 0 -or $b2Len -le 0) {
+            throw "Bootstrap produced an empty compiler binary (B1=$b1Len B, B2=$b2Len B)"
+          }
+
+          $b1EqB2 = ($b1Len -eq $b2Len) -and ($b1Hash -ceq $b2Hash)
+          if ($b1EqB2) {
+            Write-Host "::notice::B1 == B2 (SHA256 $b2Hash, $b2Len bytes); skipping redundant Stage 3."
+            $b3 = $b2Bin
+            $b3Hash = $b2Hash
+            $b3Len = $b2Len
+            $stage3Skipped = $true
+          } else {
+            Write-Host "B1 != B2; running Stage 3 (B2 -> B3) to verify fixed point B2 == B3."
+            Invoke-BootstrapStage -Label "stage3" -Compiler $b2Bin -StoreDir $store3 -OutExe $b3Bin
+            $b3Hash = (Get-FileHash -LiteralPath $b3Bin -Algorithm SHA256).Hash.ToLowerInvariant()
+            $b3Len = (Get-Item -LiteralPath $b3Bin).Length
+            Write-Host "B3: $b3Len bytes, sha256=$b3Hash"
+            if ($b3Len -le 0 -or $b2Len -ne $b3Len -or $b2Hash -cne $b3Hash) {
+              throw "3-stage bootstrap fixed point failed: B2 ($b2Len B, sha256=$b2Hash) != B3 ($b3Len B, sha256=$b3Hash)"
+            }
+            $b3 = $b3Bin
+            $stage3Skipped = $false
+          }
+
+          Assert-Pe32Plus -ExePath $b3
+          $b3Ver = (& $b3 --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "B3 --version failed ($LASTEXITCODE)" }
+          Write-Host "B3 version: $b3Ver"
+          if ($b3Ver -notmatch ("^blood " + [regex]::Escape($env:BLOOD_VERSION) + "(\s|$)")) {
+            throw "B3 reports '$b3Ver', expected blood $($env:BLOOD_VERSION)"
+          }
+
+          $summary = [ordered]@{
+            b1_bytes       = $b1Len
+            b2_bytes       = $b2Len
+            b3_bytes       = $b3Len
+            b1_sha256      = $b1Hash
+            b2_sha256      = $b2Hash
+            b3_sha256      = $b3Hash
+            b1_eq_b2       = $b1EqB2
+            stage3_skipped = $stage3Skipped
+            reproducible   = $true
+            version        = $b3Ver
+            stage_seconds  = $stageSeconds
+          } | ConvertTo-Json -Compress
+          Write-Host "Bootstrap receipt: $summary"
+
+          # Package release archive from verified B3 (no prior `load .`; minimal bdev closure matches Linux/macOS releases)
+          $distOut = Join-Path $env:RUNNER_TEMP "cold-dist"
+          $b3Bdev = Join-Path $env:RUNNER_TEMP "b3-bdev.exe"
+          $b3Std = Join-Path $env:RUNNER_TEMP "b3-std-store"
+          $bdevWs = Join-Path $env:RUNNER_TEMP "bdev-ws"
+          $bdevDb = Join-Path $env:RUNNER_TEMP "bdev-store"
+          if (Test-Path -LiteralPath $b3Std) { Remove-Item -LiteralPath $b3Std -Recurse -Force }
+          if (Test-Path -LiteralPath $bdevDb) { Remove-Item -LiteralPath $bdevDb -Recurse -Force }
+          if (Test-Path -LiteralPath $b3Bdev) { Remove-Item -LiteralPath $b3Bdev -Force }
+
+          New-StagedWorkspace -DstDir $bdevWs -Members @("std", "pkg/binfmt", "pkg/tar", "apps/bdev") -WorkspaceDecl 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }'
+          Push-Location -LiteralPath $bdevWs
+          $prevCache = $env:BLOOD_CACHE_DIR
+          try {
+            $env:BLOOD_CACHE_DIR = $bdevDb
+            & $b3 build bdev.main -o $b3Bdev
+            $rc = $LASTEXITCODE
+          } finally {
+            Pop-Location
+            if ($null -eq $prevCache) { Remove-Item -LiteralPath "Env:BLOOD_CACHE_DIR" -ErrorAction SilentlyContinue } else { $env:BLOOD_CACHE_DIR = $prevCache }
+          }
+          if ($rc -ne 0) { throw "B3 build bdev.main failed ($rc)" }
+          & $b3Bdev --version
+          if ($LASTEXITCODE -ne 0) { throw "B3 bdev.exe --version failed ($LASTEXITCODE)" }
+
+          Push-Location -LiteralPath $bootWs
+          try {
+            & $b3 build --std-store $b3Std
+            $rc = $LASTEXITCODE
+          } finally {
+            Pop-Location
+          }
+          if ($rc -ne 0) { throw "B3 build --std-store failed ($rc)" }
+          if (-not (Test-Path -LiteralPath (Join-Path $b3Std "sysroot.k2") -PathType Leaf)) {
+            throw "B3 sealed std-store holds no K2 manifest (sysroot.k2)"
+          }
+          $leakedPdbs = @(Get-ChildItem -LiteralPath $b3Std -Recurse -Filter "*.pdb" -File -Force -ErrorAction SilentlyContinue)
+          if ($leakedPdbs.Count -gt 0) {
+            throw "B3 sealed std-store leaked .pdb file(s): $(($leakedPdbs | ForEach-Object { $_.FullName }) -join ', ')"
+          }
+          Copy-Item -LiteralPath $b3 -Destination (Join-Path $env:RUNNER_TEMP "b3-blood.exe") -Force
+
+      - name: Stage share/blood and stamped README.md
+        shell: bash
+        env:
+          REQUIRE_UPGRADE: ${{ inputs.publish && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          stage_args=(--stage --root "$GITHUB_WORKSPACE" --version "$BLOOD_VERSION" --bdev "$RUNNER_TEMP/b3-bdev.exe" --share-out "$RUNNER_TEMP/win-share" --readme-out "$RUNNER_TEMP/win-README.md" --prev-dir "$RUNNER_TEMP/prev-sigs")
+          if [ "$REQUIRE_UPGRADE" = 1 ]; then
+            stage_args+=(--require-upgrade)
+          fi
+          sh tools/stage-compiler-share.sh "${stage_args[@]}"
+          . .github/release/lib.sh
+          check_release_metadata_parity --allow-older-seed --root . --staged-skill "$RUNNER_TEMP/win-share/skill/SKILL.md"
+
+      - name: Package Windows compiler archive
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -File tools/install/package-windows.ps1 `
+            -Version $env:BLOOD_VERSION `
+            -BloodExe (Join-Path $env:RUNNER_TEMP "b3-blood.exe") `
+            -BdevExe (Join-Path $env:RUNNER_TEMP "b3-bdev.exe") `
+            -StdStoreDir (Join-Path $env:RUNNER_TEMP "b3-std-store") `
+            -ReadmePath (Join-Path $env:RUNNER_TEMP "win-README.md") `
+            -ShareDir (Join-Path $env:RUNNER_TEMP "win-share") `
+            -OutDir (Join-Path $env:RUNNER_TEMP "cold-dist")
+          if ($LASTEXITCODE -ne 0) { throw "package-windows.ps1 failed ($LASTEXITCODE)" }
+
+      # The packaged archive, installed with install.ps1 and run from a directory outside the
+      # checkout with BLOOD_STD_STORE unset, must find its own sealed K2 std-store and build and
+      # run a fresh app (exit 37) on the default K2 route; then uninstall.ps1 removes it.
+      - name: Install packaged archive, build & run a fresh app from an external cwd, uninstall
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $distOut = Join-Path $env:RUNNER_TEMP "cold-dist"
+          $zipPath = Join-Path $distOut "blood-$($env:BLOOD_VERSION)-windows-x86_64.zip"
+          $sumsPath = Join-Path $distOut "SHA256SUMS.txt"
+          $smoke = Join-Path $env:RUNNER_TEMP ("installed-smoke [k2] " + [char]0x03BB)
+          $installRoot = Join-Path $smoke "root"
+          New-Item -ItemType Directory -Force -Path $smoke | Out-Null
+          pwsh -NoProfile -File tools/install/install.ps1 `
+            -ArchivePath $zipPath `
+            -ChecksumsPath $sumsPath `
+            -InstallRoot $installRoot `
+            -NoPathUpdate `
+            -SkipDoctor
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed ($LASTEXITCODE)" }
+          $blood = Join-Path $installRoot "bin\blood.exe"
+          $shareBlood = Join-Path $installRoot "share\blood"
+          $slot = ([System.IO.File]::ReadAllText((Join-Path $shareBlood "std-store.current"))).Trim()
+          if (-not (Test-Path -LiteralPath (Join-Path $shareBlood "$slot\sysroot.k2") -PathType Leaf)) {
+            throw "Installed std-store slot '$slot' holds no sysroot.k2"
+          }
+          foreach ($v in @("BLOOD_STD_STORE", "B2_STD_STORE", "BLOOD_DB", "B2_DB", "BLOOD_QUERY_V2", "B2_QUERY_V2")) {
+            Remove-Item -LiteralPath "Env:$v" -ErrorAction SilentlyContinue
+          }
+          # Clear BLOOD_CPU so the smoke build exercises the default user environment.
+          Remove-Item -LiteralPath "Env:BLOOD_CPU" -ErrorAction SilentlyContinue
+          $app = Join-Path $smoke "app"
+          New-Item -ItemType Directory -Force -Path (Join-Path $app "src") | Out-Null
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path $app "package.blood"), "Package { name: `"app`", src: `"src`", entry: `"app.main`", batches: [Batch { name: `"app`", include: [`"src/`"] }] }`n", $utf8)
+          [System.IO.File]::WriteAllText((Join-Path $app "src\main.blood"), "namespace app;`npub fn main() -> u8 { 37 }`n", $utf8)
+          [System.IO.File]::WriteAllText((Join-Path $app "src\main_tests.blood"), "namespace app;`ntest `"installed k2: main answers 37`" { assert main() == 37u8 }`n", $utf8)
+          Push-Location -LiteralPath $app
+          try {
+            $ver = (& $blood --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "installed blood --version failed ($LASTEXITCODE)" }
+            Write-Host "Installed: $ver"
+            if ($ver -notmatch ("^blood " + [regex]::Escape($env:BLOOD_VERSION) + "(\s|$)")) {
+              throw "installed blood reports '$ver', expected blood $($env:BLOOD_VERSION)"
+            }
+            $buildJson = (& $blood --json build app.main -o app.exe | Out-String)
+            if ($LASTEXITCODE -ne 0) { throw "installed blood build failed ($LASTEXITCODE): $buildJson" }
+            Write-Host $buildJson
+            $receipt = $buildJson | ConvertFrom-Json
+            if (-not ($receipt.ok -eq $true -and $receipt.route -eq "query-v2")) {
+              throw "installed blood build is not an ok query-v2 (K2) receipt"
+            }
+            & (Join-Path $app "app.exe")
+            if ($LASTEXITCODE -ne 37) { throw "fresh app exited $LASTEXITCODE, want 37" }
+            $testJson = (& $blood --json test src/main_tests.blood | Out-String)
+            if ($LASTEXITCODE -ne 0) { throw "installed blood test failed ($LASTEXITCODE): $testJson" }
+            Write-Host $testJson
+            $t = $testJson | ConvertFrom-Json
+            if (-not ($t.route -eq "query-v2" -and $t.ok -eq $true -and $t.executed -eq 1 -and $t.passed -eq 1 -and $t.failed -eq 0)) {
+              throw "installed blood test did not execute and pass exactly once on the K2 route"
+            }
+          } finally {
+            Pop-Location
+          }
+          $global:LASTEXITCODE = 0
+          pwsh -NoProfile -File (Join-Path $installRoot "uninstall.ps1") -NoPathUpdate
+          if ($LASTEXITCODE -ne 0) { throw "uninstall.ps1 failed ($LASTEXITCODE)" }
+          if (Test-Path -LiteralPath $blood) { throw "uninstall.ps1 left bin\blood.exe behind" }
+          Write-Host "Installed K2 archive built and ran a fresh app (exit 37) from an external cwd; uninstall clean."
+
+      - name: Upload cold-bootstrapped Windows release archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: win-compiler-dist
+          path: ${{ runner.temp }}/cold-dist
+          if-no-files-found: error
+          retention-days: 7
+
+  cold-bootstrap-gate:
+    name: Verify the Windows compiler archive
+    needs: [cold-bootstrap-emit, cold-bootstrap-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      manifest_digest: ${{ steps.digest.outputs.manifest_digest }}
+      archive_sha256: ${{ steps.digest.outputs.archive_sha256 }}
+    env:
+      BLOOD_VERSION: ${{ needs.cold-bootstrap-emit.outputs.blood_version }}
+    steps:
+      - name: Check the dispatch ref
+        if: inputs.release_sha == ''
+        run: |
+          set -euo pipefail
+          # The workflow runs API reports head_branch=<name> for both a branch and a tag sharing that name.
+          if [[ ( "$GITHUB_REF_NAME" == dev || "$GITHUB_REF_NAME" == production ) &&
+                ( "$GITHUB_REF_TYPE" != branch || "$GITHUB_REF" != "refs/heads/$GITHUB_REF_NAME" ) ]]; then
+            echo "::error::A Windows archive for $GITHUB_REF_NAME must be built from refs/heads/$GITHUB_REF_NAME."
+            exit 1
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: win-compiler-dist
+          path: ${{ runner.temp }}/win-compiler-dist
+      - id: digest
+        name: Verify the checksum and inspect both packaged executables
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/win-compiler-dist"
+          version="${INPUT_VERSION:-$BLOOD_VERSION}"
+          archive="blood-${version}-windows-x86_64.zip"
+          expected_list=$(printf '%s\n%s\n' "SHA256SUMS.txt" "$archive" | LC_ALL=C sort)
+          actual_list=$(cd "$dist" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)
+          [ "$actual_list" = "$expected_list" ] || {
+            echo "::error::Unexpected files in Windows artifact (expected: SHA256SUMS.txt, $archive; got: $(tr '\n' ' ' <<< "$actual_list"))"
+            exit 1
+          }
+          [ -f "$dist/$archive" ] && [ ! -L "$dist/$archive" ] || { echo "::error::Missing $dist/$archive"; exit 1; }
+          [ -f "$dist/SHA256SUMS.txt" ] && [ ! -L "$dist/SHA256SUMS.txt" ] || { echo "::error::Missing $dist/SHA256SUMS.txt"; exit 1; }
+          archive_sha=$(sha256sum "$dist/$archive" | awk '{print $1}')
+          if ! printf '%s  %s\n' "$archive_sha" "$archive" | cmp -s "$dist/SHA256SUMS.txt" -; then
+            echo "::error::Windows SHA256SUMS.txt does not match expected single-line entry for $archive"
+            exit 1
+          fi
+          (cd "$dist" && sha256sum -c SHA256SUMS.txt)
+          sh tools/check-release-tarball.sh --strict --name blood --target windows-x86_64 "$dist/$archive"
+          if [ "$PUBLISH" = true ]; then
+            for path in \
+              share/blood/skill/SKILL.md \
+              share/blood/skill/.version \
+              share/blood/skill/std.sig \
+              share/blood/skill/pkg.sig \
+              share/blood/migrations/UPGRADE.md \
+              share/blood/migrations/api-diff.txt; do
+              count=$(unzip -Z1 "$dist/$archive" | awk -v p="$path" '$0 == p { n++ } END { print n + 0 }')
+              [ "$count" -eq 1 ] || { echo "::error::Windows archive must contain $path exactly once (found $count)"; exit 1; }
+              unzip -Zl "$dist/$archive" | awk -v p="$path" '
+                {
+                  if (NF < 10) next
+                  mode = $1
+                  if (!(substr(mode, 1, 1) == "-" || (substr(mode, 1, 1) == "?" && $3 != "unx"))) next
+                  tail = $0
+                  for (i = 1; i <= 9; i++) sub(/^[[:space:]]*[^[:space:]]+[[:space:]]/, "", tail)
+                  if (tail == p) c++
+                }
+                END { if (c != 1) exit 1 }
+              ' || { echo "::error::Windows archive entry $path must be a unique regular file"; exit 1; }
+            done
+            pending="releases/pending/v${version}.md"
+            upgrade="$RUNNER_TEMP/win-upgrade.md"
+            [ -f "$pending" ] && [ ! -L "$pending" ] || {
+              echo "::error::Missing regular file $pending in checkout"
+              exit 1
+            }
+            unzip -p "$dist/$archive" share/blood/migrations/UPGRADE.md > "$upgrade"
+            cmp -s "$upgrade" "$pending" || {
+              echo "::error::Windows UPGRADE.md does not match $pending"
+              exit 1
+            }
+          fi
+          echo "manifest_digest=$(sha256sum "$dist/SHA256SUMS.txt" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "archive_sha256=$archive_sha" >> "$GITHUB_OUTPUT"
+      - if: inputs.release_sha != ''
+        name: Upload compiler release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-windows-x86_64-release
+          path: |
+            ${{ runner.temp }}/win-compiler-dist/blood-*-windows-x86_64.zip
+            ${{ runner.temp }}/win-compiler-dist/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+      - if: inputs.release_sha == ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-windows-x86_64-cold-bootstrap
+          path: ${{ runner.temp }}/win-compiler-dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # 3. Nightly Release B2 == B3 + SCRUB/NOCACHE Matrix (windows-2025 & windows-2022)
+  # ---------------------------------------------------------------------------
+  windows-nightly:
+    name: Windows Nightly Release B2 == B3 + Scrub (${{ matrix.os }})
+    if: inputs.release_sha == '' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_nightly))
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-2022]
+    env:
+      BLOOD_TEST_TIMEOUT_MS: "120000"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned seed tag
+        env:
+          INPUT_SEED_TAG: ${{ inputs.seed_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:INPUT_SEED_TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = [string](Get-Content -LiteralPath .github/release/seed.json -Raw | ConvertFrom-Json).tag
+          }
+          if ($tag -cnotmatch '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
+            throw "Invalid seed tag '$tag' (expected vX.Y.Z)"
+          }
+          "BLOOD_SEED_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Pinned seed tag: $tag"
+
+      - name: Add Windows Defender exclusions
+        run: |
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\blood-ci-tools", (Join-Path $env:LOCALAPPDATA "blood"))) {
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
+          }
+
+      - name: Locate MSVC & Windows SDK (vswhere + Enter-VsDevShell amd64)
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+
+      - name: Restore immutable LLVM ${{ env.LLVM_VERSION }} cache (trusted dev only)
+        id: restore-llvm
+        if: github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\blood-ci-tools\llvm-${{ env.LLVM_VERSION }}
+          key: win-llvm-${{ env.LLVM_VERSION }}-x64-${{ env.LLVM_WIN64_SHA256 }}
+
+      - name: Provision LLVM ${{ env.LLVM_VERSION }} on cache miss
+        timeout-minutes: 15
+        env:
+          RESTORE_OUTCOME: ${{ steps.restore-llvm.outcome }}
+        run: |
+          $llvmRoot = "C:\blood-ci-tools\llvm-$($env:LLVM_VERSION)"
+          if ($env:RESTORE_OUTCOME -eq 'failure' -and (Test-Path -LiteralPath $llvmRoot)) { Remove-Item -LiteralPath $llvmRoot -Recurse -Force }
+          $llvmBin = Join-Path $llvmRoot "bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
+            New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $($env:LLVM_VERSION) ($LASTEXITCODE)" }
+            $actualSha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (-not $env:LLVM_WIN64_SHA256 -or $actualSha -ne $env:LLVM_WIN64_SHA256.ToLowerInvariant()) {
+              Remove-Item -LiteralPath $archive -Force
+              throw "LLVM $($env:LLVM_VERSION) SHA-256 mismatch: expected $($env:LLVM_WIN64_SHA256), got $actualSha"
+            }
+            tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract $archive ($LASTEXITCODE)" }
+            Remove-Item -LiteralPath $archive -Force
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_LLVM_DLL=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_LIBLLVM=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Save immutable LLVM ${{ env.LLVM_VERSION }} cache (trusted dev only)
+        if: success() && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.restore-llvm.outcome == 'success' && steps.restore-llvm.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\blood-ci-tools\llvm-${{ env.LLVM_VERSION }}
+          key: win-llvm-${{ env.LLVM_VERSION }}-x64-${{ env.LLVM_WIN64_SHA256 }}
+
+      - name: Preflight check for published Windows B0 seed release asset (fail-closed on non-404)
+        id: preflight
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $seedTag = $env:BLOOD_SEED_TAG
+          $seedVer = $seedTag.TrimStart('v')
+          $wantZip = "blood-$seedVer-windows-x86_64.zip"
+          $hasSeed = $false
+          $apiPath = "repos/$($env:GITHUB_REPOSITORY)/releases/tags/$seedTag"
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $rawOut = & gh api $apiPath 2>&1
+          $rc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          $outText = ($rawOut | ForEach-Object { [string]$_ }) -join "`n"
+          if ($rc -eq 0) {
+            $rel = $outText | ConvertFrom-Json
+            $names = @($rel.assets | ForEach-Object { [string]$_.name })
+            if (($names -contains $wantZip) -and ($names -contains "SHA256SUMS.txt")) {
+              $hasSeed = $true
+            } else {
+              Write-Host "::notice::Release '$seedTag' exists but does not publish '$wantZip' + SHA256SUMS.txt yet; skipping nightly B0/B3 bootstrap and scrub test steps."
+            }
+          } elseif ($outText -match '\b404\b|Not Found') {
+            Write-Host "::notice::Release tag '$seedTag' is not published yet (HTTP 404); skipping nightly B0/B3 bootstrap and scrub test steps."
+          } else {
+            throw "Preflight GitHub API query failed closed (exit $rc) for $apiPath : $outText"
+          }
+          if ($hasSeed) {
+            "has_seed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host "Preflight: found Windows B0 seed asset '$wantZip' on release '$seedTag'."
+          } else {
+            "has_seed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: Restore immutable B0 seed ${{ env.BLOOD_SEED_TAG }} cache (trusted dev only, zero .blood cache)
+        id: cache-b0
+        if: steps.preflight.outputs.has_seed == 'true' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\blood-ci-tools\b0-${{ env.BLOOD_SEED_TAG }}
+          key: win-b0-seed-${{ env.BLOOD_SEED_TAG }}-x64-v1
+
+      - name: Provision B0 Windows seed on cache miss
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESTORE_OUTCOME: ${{ steps.cache-b0.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $b0Root = "C:\blood-ci-tools\b0-$($env:BLOOD_SEED_TAG)"
+          if ($env:RESTORE_OUTCOME -eq 'failure' -and (Test-Path -LiteralPath $b0Root)) { Remove-Item -LiteralPath $b0Root -Recurse -Force }
+          $b0Exe = Join-Path $b0Root "bin\blood.exe"
+          if (-not (Test-Path -LiteralPath $b0Exe)) {
+            $seedVer = $env:BLOOD_SEED_TAG.TrimStart('v')
+            $zipName = "blood-$seedVer-windows-x86_64.zip"
+            $dlDir = Join-Path $env:RUNNER_TEMP "b0-seed-$($env:BLOOD_SEED_TAG)"
+            if (Test-Path -LiteralPath $dlDir) { Remove-Item -LiteralPath $dlDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+            try {
+              & gh release download $env:BLOOD_SEED_TAG --repo $env:GITHUB_REPOSITORY --pattern $zipName --pattern "SHA256SUMS.txt" --dir $dlDir --clobber
+              if ($LASTEXITCODE -ne 0) { throw "Nightly B0 seed download failed via gh ($LASTEXITCODE)" }
+              pwsh -NoProfile -File tools/install/install.ps1 `
+                -ArchivePath (Join-Path $dlDir $zipName) `
+                -ChecksumsPath (Join-Path $dlDir "SHA256SUMS.txt") `
+                -InstallRoot $b0Root `
+                -NoPathUpdate `
+                -SkipDoctor
+              if ($LASTEXITCODE -ne 0) { throw "Nightly B0 seed install failed ($LASTEXITCODE)" }
+            } finally {
+              Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          if (-not (Test-Path -LiteralPath $b0Exe)) {
+            throw "Nightly B0 seed binary missing at $b0Exe"
+          }
+          "B0_BLOOD=$b0Exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "B0_BDEV=$(Join-Path $b0Root 'bin\bdev.exe')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Save immutable B0 seed ${{ env.BLOOD_SEED_TAG }} cache (trusted dev only)
+        if: success() && steps.preflight.outputs.has_seed == 'true' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.cache-b0.outcome == 'success' && steps.cache-b0.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\blood-ci-tools\b0-${{ env.BLOOD_SEED_TAG }}
+          key: win-b0-seed-${{ env.BLOOD_SEED_TAG }}-x64-v1
+
+      - name: Cold Release 3-stage bootstrap (B0 -> B1 -> B2 -> B3, B2 == B3)
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 60
+        run: |
+          if (Test-Path -LiteralPath ".blood") { Remove-Item -LiteralPath ".blood" -Recurse -Force }
+          $bootDir = Join-Path $env:RUNNER_TEMP "nightly-boot3"
+          $bdevCmd = $env:B0_BDEV
+          if (-not (Test-Path -LiteralPath $bdevCmd)) {
+            & $env:B0_BLOOD load --stage-only .
+            if ($LASTEXITCODE -ne 0) { throw "Nightly B0 load failed ($LASTEXITCODE)" }
+            $bdevCmd = Join-Path $env:RUNNER_TEMP "b0-bdev.exe"
+            & $env:B0_BLOOD build bdev.main -o $bdevCmd
+            if ($LASTEXITCODE -ne 0) { throw "Nightly B0 build bdev.main failed ($LASTEXITCODE)" }
+            Remove-Item -LiteralPath ".blood" -Recurse -Force
+          }
+          $receiptJson = & $bdevCmd bootstrap --seed $env:B0_BLOOD --out-dir $bootDir --src . --target x86_64-pc-windows-msvc --json
+          $bootstrapExit = $LASTEXITCODE
+          Write-Host ($receiptJson -join "`n")
+          if ($bootstrapExit -ne 0) { throw "Nightly bdev bootstrap failed ($bootstrapExit)" }
+          $receipt = $receiptJson | ConvertFrom-Json
+          if (-not ($receipt.stage1_ok -and $receipt.stage2_ok -and $receipt.stage3_ok -and $receipt.reproducible)) {
+            throw "Nightly Release B2 == B3 fixed-point failed!"
+          }
+          $b3 = $receipt.stage3_bin
+          "B3_BLOOD=$b3" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $b3 load .
+          if ($LASTEXITCODE -ne 0) { throw "Nightly B3 load failed ($LASTEXITCODE)" }
+          $b3Bdev = Join-Path $env:RUNNER_TEMP "b3-bdev.exe"
+          & $b3 build bdev.main -o $b3Bdev
+          if ($LASTEXITCODE -ne 0) { throw "Nightly B3 build bdev.main failed ($LASTEXITCODE)" }
+          "B3_BDEV=$b3Bdev" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Full BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 test suite + M1 proof + UI + installer tests
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 45
+        run: |
+          & $env:B3_BDEV verify --blood $env:B3_BLOOD --scrub --dirs "std/,compiler/,pkg/,apps/bdev/"
+          if ($LASTEXITCODE -ne 0) { throw "Nightly bdev verify --scrub failed ($LASTEXITCODE)" }
+
+          & $env:B3_BLOOD test pkg/ui/win_shell_tests.blood pkg/ui/window_host_tests.blood
+          if ($LASTEXITCODE -ne 0) { throw "Nightly Windows UI tests failed ($LASTEXITCODE)" }
+
+          pwsh -NoProfile -File tools/verify/windows-abi/run_proof_windows.ps1 -BloodExe $env:B3_BLOOD
+          if ($LASTEXITCODE -ne 0) { throw "Nightly win-m1-proof failed ($LASTEXITCODE)" }
+
+          pwsh -NoProfile -File tools/install/test_installer_windows.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Nightly installer self-test failed ($LASTEXITCODE)" }
+
+      - name: Gate 2 — Clean-room official packages (B3, MSVC)
+        if: steps.preflight.outputs.has_seed == 'true'
+        timeout-minutes: 25
+        env:
+          BLOOD_STD_STORE: "0"
+        run: |
+          $nightlyStdStore = Join-Path $env:RUNNER_TEMP "nightly-std-store"
+          if (Test-Path -LiteralPath $nightlyStdStore) { Remove-Item -LiteralPath $nightlyStdStore -Recurse -Force }
+          & $env:B3_BLOOD build --std-store $nightlyStdStore
+          if ($LASTEXITCODE -ne 0) { throw "Nightly blood build --std-store failed ($LASTEXITCODE)" }
+          & $env:B3_BDEV ci clean-room --blood $env:B3_BLOOD --std-store $nightlyStdStore
+          if ($LASTEXITCODE -ne 0) { throw "Nightly Windows clean-room failed ($LASTEXITCODE)" }

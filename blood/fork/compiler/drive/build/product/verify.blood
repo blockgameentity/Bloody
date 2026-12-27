@@ -1,0 +1,454 @@
+/// Build-product fast-stamp checks, installed-artifact verification, and hit probes.
+namespace blood.drive;
+
+/// Group/world-write permission bits (`0o022`), matching `compiler/dev_x64/provider.blood`.
+priv const BUILD_GROUP_OTHER_WRITE_MASK: u32 = 0x12u32
+/// Any execute bit (`0o111`).
+priv const BUILD_EXEC_MASK: u32 = 73u32
+
+/// Whether `mode` clears group/world-write bits (`0o022`).
+priv fn build_companion_mode_private(mode: u32) -> bool {
+    (mode & BUILD_GROUP_OTHER_WRITE_MASK) == 0u32
+}
+
+/// Stamp a dev-image companion file and verify both its expected digest and that it has no
+/// group- or world-write mode bits (`0o022`).
+priv fn build_stamp_private_companion(path: str, want: blood.Hash, mut disk: blood.drive_core.Disk) -> Option<blood.emit.OutputFileStamp> needs { std.os.Libc } {
+    let .Some(stamp) = blood.emit.stamp_output_file(path, mut disk) else { return .None }
+    if !stamp.digest.eq(want) || !build_companion_mode_private(stamp.mode) {
+        return .None
+    }
+    .Some(stamp)
+}
+
+/// Whether any output companion is a dev_x64 `.units` manifest or `.unit` body.
+priv fn build_product_has_dev_unit_companion(companions: [blood.emit.OutputFileStamp]) -> bool {
+    for c in companions {
+        if c.path.ends_with(".units") || c.path.ends_with(".unit") { return true }
+    }
+    false
+}
+
+fn build_fast_env() -> blood_core.ContentDigest needs { std.os.Libc } {
+    let snap = provide { std.sys.SystemEnv } { std.sys.Env.snapshot() }
+    let raw: Vec<u8> = []
+    for name in BUILD_FAST_ENV {
+        let set: u8 = if snap.get_bytes(name) is .Some(_) { 1 } else { 0 }
+        bind.Pack.pack(set, mut raw.items)
+        bind.Pack.pack(blood.drive_core.env_text(name), mut raw.items)
+    }
+    blood_core.digest("b2.drive.artifact-fast-env.v1", raw)
+}
+
+/// `stat` following links: `.Some(.Some)` for a present path, `.Some(.None)` for an absent one
+/// (`ENOENT` / `ENOTDIR`), and `.None` when the answer is not a plain fact.
+fn build_stat(path: str) -> Option<Option<blood.drive_core.ProbeStat>> needs { std.os.Libc } {
+    let raw = std.bytes.of_str(path)
+    let st = try { std.os.stat_bytes(raw.view_of())? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR { return .Some(.None) }
+            return .None
+        }
+    }
+    let size = std.sys.stat_size(st)
+    if size < 0 { return .None }
+    let mt = std.sys.stat_mtime(st)
+    let ct = std.sys.stat_ctime(st)
+    .Some(.Some(blood.drive_core.ProbeStat {
+        dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st), mode: std.sys.stat_mode(st), size: size.to_u64(),
+        mtime_sec: mt.sec, mtime_nsec: mt.nsec, ctime_sec: ct.sec, ctime_nsec: ct.nsec,
+    }))
+}
+
+/// A mark for `path`, or `.None` when its stamp is too fresh to stand for its contents.
+fn build_mark(path: str, cutoff: (i64, i64)) -> Option<BuildMark> needs { std.os.Libc } {
+    let st = build_stat(path) ?? return .None
+    if st is .Some(present) && !blood.drive_core.probe_stat_safe(present, cutoff) { return .None }
+    .Some(BuildMark { path: path.clone(), st })
+}
+
+fn build_under(path: str, root: str) -> bool {
+    root != "" && root != "/" && path.starts_with(if root.ends_with("/") { root.clone() } else { "$root/" })
+}
+
+/// The link-side half of a native proof: the compiled objects become plain link inputs, so the
+/// resolver re-reads them, every library, framework and tool, without the preprocessor.
+fn build_link_side(spec: blood.emit.NativeLinkSpec, objs: Vec<str>) -> blood.emit.NativeLinkSpec {
+    let inputs = spec.inputs.clone()
+    for o in objs { inputs.native_objs.push(o.clone()) }
+    blood.emit.NativeLinkSpec { inputs }
+}
+
+/// Restate `proof` as stamps. `cutoff` was sampled before `proof` read anything, so a stamp that
+/// clears it describes the bytes the proof hashed. Declines (`.None`) whatever a stamp cannot
+/// stand for: an unreadable directory or a stamp inside the race window.
+fn build_fast_proof(spec: blood.emit.NativeLinkSpec, proof: blood.emit.NativeBuildProof, cutoff: (i64, i64), root_key: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, target: str, dir: str, cc_path: str, cc: blood.emit.CcIdentity, mut disk: blood.drive_core.Disk) -> Option<BuildFast> needs { std.os.Libc } {
+    match build_fast_stamps(spec, proof, cutoff, root_key, purpose, kind, target, dir, cc_path, cc, mut disk) {
+        .Ok(fast) => .Some(fast)
+        .Err(why) => {
+            if blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" && proof.jobs.len() != 0 {
+                provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("artifact stamps=none why=$why") }
+            }
+            .None
+        }
+    }
+}
+
+fn build_marks_hold(marks: Vec<BuildMark>) -> bool needs { std.os.Libc } {
+    for m in marks {
+        let now = build_stat(m.path) ?? return false
+        if now != m.st { return false }
+    }
+    true
+}
+
+fn build_fast_stamps(spec: blood.emit.NativeLinkSpec, proof: blood.emit.NativeBuildProof, cutoff: (i64, i64), root_key: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, target: str, dir: str, cc_path: str, cc: blood.emit.CcIdentity, mut disk: blood.drive_core.Disk) -> Result<BuildFast, str> needs { std.os.Libc } {
+    if !disk.is_system() || proof.jobs.len() == 0 { return .Err("no C jobs") }
+    let .Some(boot_id) = blood.drive_core.host_boot_id() else { return .Err("no boot id") }
+    let .Some(want_dirs_digest) = proof.dirs_digest else { return .Err("no dir digest") }
+    let env = build_fast_env()
+    if !blood.emit.proof_env_holds(proof) { return .Err("env moved") }
+    let ts_mtimes: Map<str, i64> = Map.new()
+    if proof.has_active_timestamp {
+        if proof.timestamp_mtimes.len() == 0 || proof.timestamp_mtimes.len() != proof.file_digests.len() {
+            return .Err("timestamp mtimes")
+        }
+        for (tpath, sec) in proof.timestamp_mtimes {
+            ts_mtimes.insert(tpath.clone(), sec)
+        }
+    }
+    let ponce_ids: Map<str, std.sys.FileId> = Map.new()
+    for (ipath, fid) in proof.pragma_inodes {
+        ponce_ids.insert(ipath.clone(), fid)
+    }
+    let locals: Vec<BuildLocal> = []
+    let marks: Vec<BuildMark> = []
+    for (path, digest) in proof.file_digests {
+        let want_mtime: Option<i64> = if proof.has_active_timestamp {
+            let .Some(sec) = ts_mtimes.get_cloned(path) else { return .Err("timestamp $path") }
+            .Some(sec)
+        } else {
+            .None
+        }
+        let want_fid = ponce_ids.get_cloned(path)
+        if build_under(path, root_key) {
+            let .Some(.Some(st)) = build_stat(path) else { return .Err("local stat $path") }
+            if want_mtime is .Some(sec) {
+                if st.mtime_sec != sec { return .Err("local timestamp $path") }
+            }
+            if want_fid is .Some(fid) {
+                if fid.high != 0 || fid.dev != st.dev || fid.low != st.ino { return .Err("local inode $path") }
+            }
+            locals.push(BuildLocal { path: path.clone(), digest, dev: st.dev, ino: st.ino, mtime_sec: want_mtime })
+        } else {
+            let .Some(mark) = build_mark(path, cutoff) else { return .Err("file $path") }
+            let .Some(present) = mark.st else { return .Err("missing file $path") }
+            if want_mtime is .Some(sec) {
+                if present.mtime_sec != sec { return .Err("file timestamp $path") }
+            }
+            if want_fid is .Some(fid) {
+                if fid.high != 0 || fid.dev != present.dev || fid.low != present.ino { return .Err("file inode $path") }
+            }
+            let bytes = try { blood.drive_core.disk_read(mut disk, path)? } catch {
+                NotFound { .. } => return .Err("file read $path")
+                blood.drive_core.IoFailed { .. } => return .Err("file read $path")
+            }
+            if !blood.digest("b2.native.file.v1", bytes.view_of()).eq(digest) {
+                return .Err("file digest $path")
+            }
+            if build_stat(path) != .Some(mark.st) { return .Err("file moved $path") }
+            marks.push(mark)
+        }
+    }
+    for d in proof.watched_dirs {
+        let .Some(mark) = build_mark(d, cutoff) else { return .Err("dir $d") }
+        let present = mark.st is .Some(_)
+        marks.push(mark)
+        if !present { continue }
+        // A directory's stamp covers its names, not where a link inside it points; the proof's
+        // listing records each link's target kind, so each link's target is stamped as well.
+        let entries = try { std.os.list_dir(d)? } catch { std.os.Errno { code } => return .Err("list $d errno=$code") }
+        for e in entries {
+            if e.kind is .Symlink {
+                let linked = blood.drive_core.path_join_sep(d, e.name)
+                let .Some(mark) = build_mark(linked, cutoff) else { return .Err("link $linked") }
+                marks.push(mark)
+            }
+        }
+    }
+    if !blood.emit.np_verify_watched_dirs_digest(proof.watched_dirs, want_dirs_digest) {
+        return .Err("dir digest")
+    }
+    if !build_marks_hold(marks) { return .Err("marks moved") }
+    let objs: Vec<str> = [j.obj.clone() for j in proof.jobs]
+    let side = blood.emit.prove_native_inputs(build_link_side(spec, objs), purpose, kind, target, dir, cc_path, cc, mut disk) ?? return .Err("link side")
+    let dotdots: Vec<BuildDotdot> = []
+    for (raw, resolved) in proof.dotdot_deps {
+        let .Some(now) = blood.emit.np_resolve_dep_dotdot_path(raw) else { return .Err("dotdot $raw") }
+        if now != resolved { return .Err("dotdot $raw") }
+        dotdots.push(BuildDotdot { raw: raw.clone(), resolved: resolved.clone() })
+    }
+    if proof.c_driver_id == "" { return .Err("no C driver id") }
+    let c_driver_id = blood.emit.native_c_driver_id(cc_path, cc, target, disk) ?? return .Err("C driver unverified")
+    if c_driver_id == "" || c_driver_id != proof.c_driver_id { return .Err("C driver moved") }
+    if build_fast_env() != env { return .Err("env moved") }
+    .Ok(BuildFast { locals, marks, dotdots, objs, env, link: side.input_digest, c_driver_id, boot_id })
+}
+
+/// Whether every stamp, local byte and the link side still read as they did.
+fn build_fast_holds(
+    fast: BuildFast, spec: blood.emit.NativeLinkSpec, purpose: blood.drive_core.EmitPurpose,
+    kind: blood.drive_core.LinkKind, target: str, dir: str, cc_path: str,
+    cc: blood.emit.CcIdentity, mut disk: blood.drive_core.Disk,
+    host_cache: Option<str> = .None,
+) -> bool needs { std.os.Libc } {
+    if !disk.is_system() || blood.drive_core.host_boot_id() != .Some(fast.boot_id) || fast.env != build_fast_env() { return false }
+    if !blood.emit.native_saved_objs_allowed(fast.objs.view_of(), dir, host_cache, cc) {
+        return false
+    }
+    if !build_marks_hold(fast.marks) { return false }
+    for dd in fast.dotdots {
+        let .Some(now) = blood.emit.np_resolve_dep_dotdot_path(dd.raw) else { return false }
+        if now != dd.resolved { return false }
+    }
+    for l in fast.locals {
+        let .Some(.Some(st)) = build_stat(l.path) else { return false }
+        if st.dev != l.dev || st.ino != l.ino { return false }
+        if l.mtime_sec is .Some(sec) {
+            if st.mtime_sec != sec { return false }
+        }
+        let bytes = try { blood.drive_core.disk_read(mut disk, l.path)? } catch {
+            NotFound { .. } => return false
+            blood.drive_core.IoFailed { .. } => return false
+        }
+        if !blood.digest("b2.native.file.v1", bytes.view_of()).eq(l.digest) { return false }
+    }
+    if fast.c_driver_id == "" { return false }
+    let live_cdrv = blood.emit.native_c_driver_id(cc_path, cc, target, disk) ?? return false
+    if live_cdrv != fast.c_driver_id { return false }
+    let side = blood.emit.prove_native_inputs(build_link_side(spec, fast.objs), purpose, kind, target, dir, cc_path, cc, mut disk) ?? return false
+    side.input_digest.eq(fast.link)
+}
+
+/// Decline a finished receipt, naming why under `BLOOD_QUERY_PROFILE=1`.
+fn build_product_miss(why: str) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
+    if blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" {
+        provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("artifact miss=$why") }
+    }
+    .None
+}
+
+/// Verify the installed output artifact, its companions (including any C header),
+/// the live native link specification, recipe, and native-input proof (via stamps
+/// or a fresh resolver probe). Shared by both first- and second-chance lookups.
+fn build_product_verify_installed(mut product: BuildProduct, mut disk: blood.drive_core.Disk, inv: CliInvocation, root_key: str, dir: str, saved: BuildInstalled, symbols_cache: Option<(str, blood.Hash)>) -> Result<BuildVerified, str> needs { std.os.Libc } {
+    let prior = std.mem.replace<Option<BuildNativeProofMemo>>(mut product.native_proof, .None)
+    let .Build { out, dev, kind, symbols, strip_blame, emit_header, sanitizer, lto, pgo, opt, .. } = inv.cmd else { return .Err("cmd") }
+    let opt_enabled = opt is .Some(lvl) && blood.drive_core.opt_level_is_optimized(lvl)
+    if saved.dev_private_dir != "" && (try blood.dev_x64.check_private_dir(saved.dev_private_dir)) is .Err {
+        return .Err("dev provider dir")
+    }
+    // The output receipt verifies every companion (C header and dev provider included), byte for
+    // byte or via settled POSIX `ProbeStat` marks under `VerifyMode.Remember`.
+    let verify_output = if saved.dev_dynamic {
+        let .Some(dc) = saved.dev_dynamic_companion else { return .Err("dynamic") }
+        let comps = saved.output.companions.clone()
+        if !comps.any(|c| c.path == dc.path) { comps.push(dc.clone()) }
+        blood.emit.OutputReceipt { companions: comps, ..saved.output.clone() }
+    } else {
+        if saved.dev_dynamic_companion is .Some(_) { return .Err("dynamic") }
+        saved.output.clone()
+    }
+    let target = qv2_target_triple(inv.cmd)
+    let parsed_opt = (try blood.drive_core.Target.parse_or_host(target)).ok()
+    let need_apple_dsym = symbols && blood.drive_core.link_is_image(kind) && match parsed_opt {
+        .Some(t) => t.is_apple()
+        .None => false
+    }
+    if need_apple_dsym && !saved.dev_standalone && !saved.dev_dynamic && saved.dev_private_dir == "" {
+        if !build_product_dsym_companions_ok(saved.output.companions, out) { return .Err("dsym") }
+        if disk.is_system() && !build_product_dsym_dirs_ok("$out.dSYM") { return .Err("dsym") }
+    }
+    let .Hit { upgraded: upgraded_output } = blood.emit.verify_output_artifact(out, verify_output, mut disk, saved.output_stats) else { return .Err("output") }
+    if emit_header is .Some(hp) {
+        if !saved.output.companions.any(|c| c.path == hp) { return .Err("header") }
+    }
+    let parsed_t = parsed_opt ?? return .Err("target")
+    let purpose: blood.drive_core.EmitPurpose = if dev { .Dev } else { .Release }
+    let spec = build_product_spec(mut disk, root_key, saved, target, kind, symbols_cache) ?? return .Err("manifest")
+    if saved.dev_standalone {
+        let empty_native = spec.c_sources.len() == 0 && spec.inputs.native_objs.len() == 0 && blood.drive_core.link_plan_args(spec.inputs).len() == 0
+        if saved.dev_private_dir != "" || saved.dev_dynamic || saved.dev_units_manifest != "" || build_product_has_dev_unit_companion(saved.output.companions.view_of()) || !empty_native || !(kind is .Executable) || !dev || symbols || strip_blame || sanitizer.is_enabled() || opt_enabled || !blood.drive_core.env_is_one("BLOOD_DEV_STANDALONE") {
+            return .Err("standalone")
+        }
+        return .Ok(BuildVerified { how: "standalone", probes: 0, upgraded: .None, upgraded_output })
+    }
+    if saved.dev_dynamic {
+        let empty_native = spec.c_sources.len() == 0 && spec.inputs.native_objs.len() == 0 && blood.drive_core.link_plan_args(spec.inputs).len() == 0
+        if !empty_native || !(kind is .Executable) || !dev || symbols || strip_blame || sanitizer.is_enabled() || opt_enabled || !(compiler.target_from_triple(target) is .Some(.X86_64Linux)) || saved.dev_units_manifest != "" || build_product_has_dev_unit_companion(saved.output.companions.view_of()) || blood.drive_core.env_is_one("BLOOD_DEV_STANDALONE") {
+            return .Err("dynamic")
+        }
+        if saved.dev_private_dir != "" {
+            let want_raw = build_product_expected_dev_provider_dir(true, dir, inv.read_only_store, .Some(root_key.clone()))
+            if !build_product_dev_provider_matches(saved.dev_private_dir, want_raw, true) {
+                return .Err("dev provider dir")
+            }
+        }
+        let .Some(dc) = saved.dev_dynamic_companion else { return .Err("dynamic") }
+        let l1_so_name: str = ""
+        let l1_so_parent: str = ""
+        let l1_so_digest = blood.zero_hash()
+        let exp_parent: str = ""
+        for c in saved.output.companions {
+            if !build_companion_mode_private(c.mode) { return .Err("dynamic") }
+            let base = blood.drive_core.path_basename(c.path)
+            if blood.dev_x64.layer1_so_name_digest(base) is .Some(_) {
+                if l1_so_name != "" { return .Err("dynamic") }
+                l1_so_name = base
+                l1_so_parent = blood.drive_core.path_parent_dir(c.path)
+                l1_so_digest = c.digest
+            } else if base == blood.dev.LAYER1_EXPORTS_NAME {
+                if exp_parent != "" { return .Err("dynamic") }
+                exp_parent = blood.drive_core.path_parent_dir(c.path)
+            } else {
+                return .Err("dynamic")
+            }
+        }
+        if l1_so_name == "" || exp_parent == "" || l1_so_parent != exp_parent { return .Err("dynamic") }
+        if dc.path != blood.dev_x64.dynamic_companion_path(out, l1_so_name) || !dc.digest.eq(l1_so_digest) || (dc.mode & BUILD_EXEC_MASK) == 0u32 || !build_companion_mode_private(dc.mode) {
+            return .Err("dynamic")
+        }
+        return .Ok(BuildVerified { how: "dynamic", probes: 0, upgraded: .None, upgraded_output })
+    }
+    let is_dev_x64 = saved.dev_private_dir != "" && compiler.target_from_triple(target) is .Some(.X86_64Linux)
+    if saved.dev_private_dir != "" {
+        if !dev || symbols || strip_blame || sanitizer.is_enabled() || opt_enabled { return .Err("dev provider dir") }
+        let want_raw = build_product_expected_dev_provider_dir(is_dev_x64, dir, inv.read_only_store, .Some(root_key.clone()))
+        if !build_product_dev_provider_matches(saved.dev_private_dir, want_raw, is_dev_x64) {
+            return .Err("dev provider dir")
+        }
+        for c in saved.output.companions.clone() {
+            if !build_companion_mode_private(c.mode) { return .Err("dev companion mode") }
+        }
+    }
+    if saved.dev_units_manifest != "" {
+        if !is_dev_x64 || !disk.is_system() { return .Err("dev units") }
+        let want_path = "${saved.dev_private_dir}/${saved.dev_units_manifest}"
+        let found: u64 = 0u64
+        let manifest_digest = blood.zero_hash()
+        for c in saved.output.companions.clone() {
+            if c.path == want_path {
+                manifest_digest = c.digest
+                found += 1u64
+                continue
+            }
+            if c.path.ends_with(".units") || c.path.ends_with(".unit") { return .Err("dev units") }
+        }
+        if found != 1u64 { return .Err("dev units") }
+        if !blood.dev_x64.verify_units_manifest(saved.dev_private_dir, saved.dev_units_manifest, blood.emit.dev_output_file_domain(), manifest_digest) {
+            return .Err("dev units")
+        }
+    } else if is_dev_x64 {
+        if build_product_has_dev_unit_companion(saved.output.companions.view_of()) { return .Err("dev units") }
+    }
+    if need_apple_dsym {
+        if !build_product_dsym_companions_ok(saved.output.companions, out) { return .Err("dsym") }
+        if disk.is_system() && !build_product_dsym_dirs_ok("$out.dSYM") { return .Err("dsym") }
+    }
+    let cc_path = blood.drive_core.cc_program_for_link(parsed_t, kind, sanitizer) ?? return .Err("cc")
+    let info = blood.emit.emit_cc_digest_for_build(cc_path, target, purpose, kind, sanitizer, blood.drive_core.BuildKnobs { lto, pgo: pgo.clone(), opt }) ?? return .Err("cc")
+    let cc = blood.emit.cc_identity_from_digest(info)
+    let recipe = build_product_recipe(spec, cc_path, cc, purpose, kind, target)
+    let check_recipe = if is_dev_x64 {
+        let dev_links = blood.emit.dev_x64_provider_link_args(spec)
+        let dev_linker = blood.emit.dev_x64_effective_linker_id(cc_path, dev_links) ?? return .Err("linker")
+        let dev_compiler = blood.emit.dev_x64_effective_compiler_id(cc_path, cc) ?? return .Err("compiler")
+        build_product_dev_x64_recipe(recipe, dev_linker, dev_compiler)
+    } else {
+        recipe
+    }
+    if check_recipe != saved.recipe { return .Err("recipe") }
+    let cwd = blood.drive_core.call_cwd()
+    if cwd is .Some(live_cwd) && prior is .Some(memo) &&
+        !memo.proof.input_digest.eq(saved.native) &&
+        build_native_proof_valid(memo, recipe, dir, live_cwd, mut disk) {
+        return .Err("native inputs")
+    }
+    let host_cache: Option<str> = if saved.dev_private_dir != "" || spec.c_sources.len() == 0 {
+        .None
+    } else {
+        let ck_root: Option<str> = if root_key == "" { .None } else { .Some(root_key.clone()) }
+        qv2_host_obj_cache_dir(inv.read_only_store, false, ck_root)
+    }
+    if saved.fast is .Some(fast) && build_fast_holds(
+        fast, spec, purpose, kind, target, dir, cc_path, cc, mut disk, host_cache,
+    ) {
+        return .Ok(BuildVerified { how: "stamps", probes: 0, upgraded: .None, upgraded_output })
+    }
+    let cutoff = blood.drive_core.probe_cutoff()
+    let proof = blood.emit.prove_native_inputs(
+        spec, purpose, kind, target, dir, cc_path, cc, mut disk, .None, host_cache,
+    ) ?? return .Err("unprovable")
+    if !proof.input_digest.eq(saved.native) {
+        if cwd is .Some(live_cwd) {
+            product.native_proof = .Some(BuildNativeProofMemo {
+                recipe, dir: dir.clone(), cwd: live_cwd.clone(), disk_system: disk.is_system(), proof: move proof,
+            })
+        }
+        return .Err("native inputs")
+    }
+    let upgraded = build_fast_proof(spec, proof, cutoff, root_key, purpose, kind, target, dir, cc_path, cc, mut disk)
+    .Ok(BuildVerified { how: "proof", probes: proof.spawned_probes, upgraded, upgraded_output })
+}
+
+/// Only a byte-for-byte match can bypass import and lowering. Re-read the live
+/// package's link specification from the exact declaration selected last time.
+/// Non-JSON hits validate exact checkout + native + output identity even across
+/// an intervening clean `blood check` that advanced the workspace owner; `--json`
+/// still requires the exact live `owner` so reported head/generation stay exact.
+fn build_product_hit(mut product: BuildProduct, mut disk: blood.drive_core.Disk, inv: CliInvocation, root: str, owner: blood.store_v2.Session, identity: blood.emit.BinaryIdentity) -> Option<blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    if inv.read_only_store { return .None }
+    let slot = product.slot ?? return .None
+    let key = product.key ?? return .None
+    let .Build { out, kind, .. } = inv.cmd else { return .None }
+    if !build_product_kind_ok(kind) { return .None }
+    let root_key = checkout_dir_key(disk, root) ?? root
+    product.root = root_key.clone()
+    let dir = "${inv.db}/k2-objects"
+    let raw = build_product_file(dir, slot).read() ?? return build_product_miss("none")
+    let held = blood.store_v2.open_envelope<BuildReceipt>(BUILD_PRODUCT_TAG, raw.view_of()) ?? return build_product_miss("envelope")
+    let pin = held.evaluated
+    if held.key != key { return build_product_miss("key") }
+    if pin.fence.scope != held.owner.scope || pin.snapshot.id() != pin.fence.head { return build_product_miss("pin") }
+    if inv.format is .Json && (held.owner != owner.owner() || held.evidence is .None) { return build_product_miss("json owner") }
+    let saved = held.installed.clone()
+    let symbols_cache = build_symbols_cache(inv, identity, .Incremental)
+    let verified = match build_product_verify_installed(mut product, mut disk, inv, root_key, dir, saved, symbols_cache) {
+        .Ok(v) => v
+        .Err(why) => return build_product_miss(why)
+    }
+    if !(owner.current_on_disk() ?? false) { return build_product_miss("owner moved") }
+    if verified.upgraded is .Some || verified.upgraded_output is .Some {
+        let next_fast: Option<BuildFast> = match verified.upgraded { .Some(f) => .Some(f), .None => saved.fast.clone() }
+        let next_stats: Option<blood.emit.OutputReceipt.StatMarks> = match verified.upgraded_output { .Some(s) => .Some(s), .None => saved.output_stats.clone() }
+        let receipt = BuildReceipt { installed: BuildInstalled { fast: next_fast, output_stats: next_stats, ..saved.clone() }, ..held.clone() }
+        build_product_write(dir, slot, receipt)
+    }
+    if blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" {
+        provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("artifact hit=1 via=${verified.how} native_probes=${verified.probes}") }
+    }
+    if inv.format is .Json {
+        let e = held.evidence ?? return .None
+        if !e.obs.accepted || e.obs.exit_code != 0 || e.obs.head != held.owner.head { return .None }
+        if disk.is_system() { blood.drive_core.link_sweep_stale_for_output(out) }
+        build_product_replay_pgo(saved.pgo_report)
+        product.warnings = move held.warnings
+        let stats = blood.query.QueryStats { seal_hit: true, work: blood.query.WorkLedger.with_reads(blood.query.WorkLedger {}, owner.reads()) }
+        let report = qv2_report(e, held.owner.generation.value, pin.fence.head.root, false, 0, [], stats)
+        return .Some(qv2_report_json(move report, 0, []))
+    }
+    if disk.is_system() { blood.drive_core.link_sweep_stale_for_output(out) }
+    build_product_replay_pgo(saved.pgo_report)
+    product.warnings = move held.warnings
+    .Some(blood.diag.Rendered { text: "ok: built ${saved.name} -> $out\n", code: 0u8 })
+}

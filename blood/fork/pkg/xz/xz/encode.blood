@@ -1,0 +1,164 @@
+/// XZ encoder: emits valid XZ streams using LZMA2 range-coded chunks with a simple bounded
+/// hash-chain match finder, falling back to stored (uncompressed) chunks when compression is not
+/// smaller. Every stream decodes with XZ Utils and this package. Integrity checks (None, CRC32,
+/// CRC64, SHA-256) are all supported.
+namespace xz
+
+priv const STORED_CHUNK_MAX: u64 = 65_536u64
+priv const ENC_STORED_ONLY_MAX: u64 = 8u64
+
+/// Options for the XZ encoder.
+@derive(Eq, Show, Copy)
+pub struct EncodeOptions {
+    pub check: Check = Check.Crc64
+}
+
+pub fn EncodeOptions.default() -> EncodeOptions { EncodeOptions {} }
+
+/// Encode `input` as an XZ stream with the default CRC64 check.
+pub fn compress(input: [u8]) -> Vec<u8> {
+    compress_with(input, EncodeOptions.default())
+}
+
+/// Encode `input` as an XZ stream with LZMA2 chunks and the selected integrity check; falls back
+/// to stored chunks when the compressed candidate is not smaller.
+pub fn compress_with(input: [u8], options: EncodeOptions) -> Vec<u8> {
+    let data: Vec<u8> = if input.len() == 0u64 {
+        Vec.new<u8>()
+    } else if input.len() <= ENC_STORED_ONLY_MAX {
+        encode_stored_chunks(input)
+    } else {
+        encode_lzma2_candidate(input)
+    }
+    let comp_size: u64 = data.len()
+    let out: Vec<u8> = Vec.with_capacity_u8(comp_size + 128u64)
+    let check: Check = options.check
+    out.push_bytes(STREAM_MAGIC)
+    let flags: [u8; 2] = [0x00u8, Check.id(check)]
+    out.push_bytes(flags)
+    out.push_u32_le(crc32(flags))
+
+    let unpadded: u64 = 0u64
+    let uncomp: u64 = 0u64
+    if input.len() > 0u64 {
+        // Block header: size byte, flags 0xC0 (compressed+uncompressed sizes, one filter),
+        // VLIs, filter 0x21 LZMA2 + one dictionary property byte, zero padding, CRC32.
+        let hdr: Vec<u8> = Vec.new<u8>()
+        hdr.push(0u8)
+        hdr.push(0xc0u8)
+        write_vli(mut hdr, comp_size)
+        write_vli(mut hdr, input.len())
+        hdr.push(0x21u8)
+        hdr.push(0x01u8)
+        hdr.push(ENC_DICT_PROP)
+        let hpad: u64 = (4u64 - ((hdr.len() + 4u64) % 4u64)) % 4u64
+        let p: u64 = 0u64
+        while p < hpad {
+            hdr.push(0u8)
+            p += 1u64
+        }
+        let header_size: u64 = hdr.len() + 4u64
+        hdr[0] = (header_size / 4u64 - 1u64).to_u8()
+        let hcrc: u32 = crc32(hdr.view_of())
+        hdr.push_u32_le(hcrc)
+
+        out.push_bytes(hdr.view_of())
+        out.push_bytes(data.view_of())
+        let dpad: u64 = (4u64 - (comp_size % 4u64)) % 4u64
+        let d: u64 = 0u64
+        while d < dpad {
+            out.push(0u8)
+            d += 1u64
+        }
+        let check_size: u64 = Check.size(check)
+        match check {
+            Check.None => {}
+            Check.Crc32 => { out.push_u32_le(crc32(input)) }
+            Check.Crc64 => { out.push_u64_le(crc64(input)) }
+            Check.Sha256 => {
+                let digest: [u8; 32] = std.crypto.sha256(input)
+                out.push_bytes(digest[0u64..32u64])
+            }
+        }
+        unpadded = header_size + comp_size + check_size
+        uncomp = input.len()
+    }
+
+    // Index: indicator 0, one record (or zero for empty input), zero padding, CRC32.
+    let index: Vec<u8> = Vec.new<u8>()
+    index.push(0u8)
+    if input.len() > 0u64 {
+        write_vli(mut index, 1u64)
+        write_vli(mut index, unpadded)
+        write_vli(mut index, uncomp)
+    } else {
+        write_vli(mut index, 0u64)
+    }
+    let ipad: u64 = (4u64 - (index.len() % 4u64)) % 4u64
+    let iq: u64 = 0u64
+    while iq < ipad {
+        index.push(0u8)
+        iq += 1u64
+    }
+    let icrc: u32 = crc32(index.view_of())
+    let index_size: u64 = index.len() + 4u64
+    out.push_bytes(index.view_of())
+    out.push_u32_le(icrc)
+
+    // Footer: CRC32 of (Backward Size + Stream Flags), Backward Size, Flags, "YZ".
+    let footer_body: [u8; 6] = footer_bytes(index_size / 4u64 - 1u64, Check.id(check))
+    out.push_u32_le(crc32(footer_body))
+    out.push_bytes(footer_body)
+    out.push(0x59u8)
+    out.push(0x5au8)
+    out
+}
+
+priv fn footer_bytes(backward: u64, check_id: u8) -> [u8; 6] {
+    let f: [u8; 6] = [0u8; 6]
+    let b: u32 = backward.to_u32()
+    f[0] = (b & 0xffu32).to_u8()
+    f[1] = ((b >> 8u32) & 0xffu32).to_u8()
+    f[2] = ((b >> 16u32) & 0xffu32).to_u8()
+    f[3] = ((b >> 24u32) & 0xffu32).to_u8()
+    f[4] = 0x00u8
+    f[5] = check_id
+    f
+}
+
+/// Appends `input` as LZMA2 stored chunks (`0x01` when `!dict_ready`, `0x02` thereafter) of at
+/// most `STORED_CHUNK_MAX` bytes, without writing the trailing `0x00` end marker.
+priv fn push_stored_chunks(mut out: Vec<u8>, input: [u8], mut dict_ready: bool) {
+    let at: u64 = 0u64
+    while at < input.len() {
+        let piece: u64 = std.num.min<u64>(STORED_CHUNK_MAX, input.len() - at)
+        out.push(if dict_ready { 0x02u8 } else { 0x01u8 })
+        let size_m1: u64 = piece - 1u64
+        out.push((size_m1 >> 8u64).to_u8())
+        out.push((size_m1 & 0xffu64).to_u8())
+        out.push_bytes(input[at..at + piece])
+        dict_ready = true
+        at += piece
+    }
+}
+
+/// Number of `STORED_CHUNK_MAX`-byte LZMA2 stored chunks required for `n` raw bytes.
+priv fn stored_chunk_count(n: u64) -> u64 {
+    if n == 0u64 { 0u64 } else { (n - 1u64) / STORED_CHUNK_MAX + 1u64 }
+}
+
+/// Exact encoded byte length of `n` raw bytes written as LZMA2 stored chunks, excluding the
+/// trailing `0x00` end marker.
+priv fn stored_payload_len(n: u64) -> u64 {
+    n + stored_chunk_count(n) * 3u64
+}
+
+/// Stored LZMA2 chunk stream: first chunk `0x01` (dictionary reset), following 64 KiB chunks
+/// `0x02`, then the `0x00` end marker.
+priv fn encode_stored_chunks(input: [u8]) -> Vec<u8> {
+    let data: Vec<u8> = Vec.with_capacity_u8(stored_payload_len(input.len()) + 1u64)
+    let dict_ready: bool = false
+    push_stored_chunks(mut data, input, mut dict_ready)
+    data.push(0x00u8)
+    data
+}

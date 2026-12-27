@@ -1,0 +1,971 @@
+/// Precompiled `std` static archive (`libblood_std-<digest>.a` + `index.pack`): layout keys,
+/// deterministic IR partitioning and `ar`/`libtool` archival, pinned `O_NOFOLLOW | O_NONBLOCK`
+/// streaming BLAKE3 verification, and reverse-BFS dependency-safe plan filtering.
+namespace blood.emit;
+
+pub const STD_ARCHIVE_FORMAT_VERSION: u8 = 1u8
+pub const STD_ARCHIVE_SUBDIR: str = "std-archive"
+pub const STD_ARCHIVE_INDEX_NAME: str = "index.pack"
+
+/// Key domain bumped to v4 when `prepare_std_archive_ir` split `.Release` move-specialized IR
+/// from unspecialized `.Dev`/`.Test` IR (v3 preserved `elide_heap_deadline` and normalized
+/// export-cone bits for non-`@export` units; v2 enabled intra-archive cross-bucket leaf/const
+/// mirroring and `clean` buffer facts).
+priv const STD_ARCHIVE_KEY_DOMAIN: str = "b2.emit.std-archive-key.v4"
+priv const STD_ARCHIVE_INDEX_DOMAIN: str = "b2.emit.std-archive.v1"
+priv const STD_ARCHIVE_STAMP_DOMAIN: str = "b2.emit.std-archive-stamp.v3"
+priv const STD_ARCHIVE_SOURCE_STAMP_DOMAIN: str = "b2.emit.std-archive-source-stamp.v1"
+priv const STD_ARCHIVE_FILE_PREFIX: str = "libblood_std-"
+priv const STD_ARCHIVE_FILE_SUFFIX: str = ".a"
+priv const STD_ARCHIVE_INDEX_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+/// Shared 512 MiB hard ceiling for `std` archives, compiled C objects, and library/rpath inputs.
+pub const STD_ARCHIVE_FILE_MAX_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+priv const STD_ARCHIVE_CONST_BUCKETS: u32 = 16u32
+priv const STD_ARCHIVE_FILE_MODE: u32 = 0o644
+priv const STD_ARCHIVE_STAGE_FILE_MODE: u32 = 0o600
+priv const STD_ARCHIVE_CACHE_FILE_MODE: u32 = 0o400
+priv const STD_ARCHIVE_DIR_MODE: u32 = 0o700
+priv const STD_ARCHIVE_IO_CHUNK: u64 = 65536u64
+priv const STD_ARCHIVE_WRITABLE_BITS: u16 = 0o222
+priv const STD_ARCHIVE_MODE_MASK: u16 = 0o7777 // includes special bits
+priv const STD_ARCHIVE_CACHE_FILE_EXACT_MODE: u16 = 0o400
+priv const STD_ARCHIVE_MEMO_MAX_BYTES: u64 = 4096u64
+
+/// One function unit archived inside a deterministic `fn_XX.o` bucket.
+@derive(Eq, bind.Pack)
+pub struct StdArchiveUnit {
+    raw_sym: str
+    content: blood.Hash
+    member: u32
+    unit_stamp: blood.Hash
+}
+
+/// One strong function-bucket member inside `libblood_std-<digest>.a`, with its sorted symbol list
+/// and the indices of other archived function-bucket members it may transitively pull at link time
+/// (directly, via closure/const pointers, or through shared weak glue/const buckets).
+@derive(Eq, bind.Pack)
+pub struct StdArchiveMember {
+    name: str
+    raw_syms: Vec<str>
+    deps: Vec<u32>
+}
+
+/// Self-authenticated `index.pack` payload (`blood.store_v2.envelope("b2.emit.std-archive.v1", ...)`).
+@derive(Eq, bind.Pack)
+pub struct StdArchiveIndex {
+    format_version: u8
+    key: blood.Hash
+    row_key: blood_core.ContentDigest
+    target: str
+    archive_name: str
+    archive_digest: blood.Hash
+    shared_rt: blood.Hash
+    units: Vec<StdArchiveUnit>
+    members: Vec<StdArchiveMember>
+}
+
+/// Caller-supplied pointer to a mounted K2 sysroot (`sysroot`), `row_key`, and private `0700`
+/// `stage_dir` for the sealed `std-archive` tree at `<sysroot>/k2-std/<row_key>/std-archive`.
+/// Consumption never reopens a pre-validated sub-path string or passes the sysroot path to a
+/// linker: `std_archive_try_apply_with_sources` walks `k2-std`, `<row_key>`, `std-archive`, `<target>`, and
+/// `<key>` via `open_dir_at_nofollow` in one pinned descriptor chain, checks that the archive
+/// index skips at least one unit, and resolves `libblood_std-<digest>.a` before filtering the
+/// emit plan. When the sealed source is aged, not group/other-writable, and `BLOOD_VERIFY` is inactive, a cache hit returns
+/// `<cache_dir>/std-archive/<name>` leaving `stage_dir` empty, and a miss populates that private
+/// `0700` cache and returns the same path; otherwise a single BLAKE3-verified `0600` stream copy
+/// is staged into `stage_dir` (also used as the fallback whenever cache setup fails).
+pub struct StdArchiveRef {
+    sysroot: str
+    row_key: blood_core.ContentDigest
+    rt_prefix: str = ""
+    stage_dir: str = ""
+    /// Suppress host cache writes while staging sealed std archives.
+    frozen: bool = false
+}
+
+/// Verified persistent cache copy key: neither the source archive nor the cached copy is
+/// mutated per build, so both ctimes stay stable; a tampered source or cached copy changes its
+/// generation and forces a miss and fresh verification.
+@derive(Copy, Eq, bind.Pack)
+priv struct StdArchiveCacheMemo {
+    priv src_gen: ToolGeneration
+    priv dst_gen: ToolGeneration
+    priv content: blood.Hash
+}
+
+priv enum StdArchiveDstOutcome { Hit, Reject, Replace }
+
+priv enum StdArchiveCopyOutcome {
+    Copied(blood.Hash)
+    DstWriteFailed
+    SrcRejected
+}
+
+priv enum StdArchiveCacheOutcome {
+    Hit(str)
+    Reject
+    MissFallback
+}
+
+/// Verified on-disk `std` static archive entry.
+pub struct VerifiedStdArchive {
+    dir: str
+    archive_path: str
+    index: StdArchiveIndex
+}
+
+/// Outcome of building or reusing a `std` static archive entry.
+pub struct BuiltStdArchive {
+    dir: str
+    archive_path: str
+    index: StdArchiveIndex
+    reused: bool = false
+    compiled: u64 = 0u64
+}
+
+/// Rendered target-neutral-opt LLVM IR for a closed `std` bundle within one `EmitPurpose` class
+/// (`.Release` vs `.Dev`/`.Test`), ready to compile across one or more explicit `OptLevel`
+/// profiles without re-rendering IR.
+pub struct StdArchivePrepared {
+    target_triple: str
+    target: compiler.LlvmTarget
+    priv purpose: blood.drive_core.EmitPurpose
+    emitter: compiler.UnitEmitterId
+    shared_rt: blood.Hash
+    units: Vec<StdArchiveUnit>
+    members: Vec<StdArchiveMember>
+    modules: Vec<(str, EmittedUnit)>
+}
+
+@derive(Copy)
+priv struct StdArchiveStatStamp {
+    priv dev: u64
+    priv ino: u64
+    priv size: u64
+}
+
+/// Targets supported for sealed `std` static archives (Linux x86_64/aarch64 and macOS arm64).
+pub fn std_archive_supported_target(target: compiler.LlvmTarget) -> bool {
+    target is compiler.LlvmTarget.X86_64Linux
+        | compiler.LlvmTarget.Aarch64Linux
+        | compiler.LlvmTarget.Aarch64MacOs
+}
+
+/// Canonical digest-bound archive filename (`libblood_std-<64-hex>.a`).
+pub fn std_archive_file_name(digest: blood.Hash) -> str {
+    "$STD_ARCHIVE_FILE_PREFIX${digest.hex()}$STD_ARCHIVE_FILE_SUFFIX"
+}
+
+/// Entry directory `<root>/<target>/<key_hex>` beneath a `std-archive` root.
+pub fn std_archive_entry_dir(root: str, target: str, key: blood.Hash) -> str {
+    let clean = emit_trim_slash(root)
+    "$clean/$target/${key.hex()}"
+}
+
+/// Deterministic `std` archive key (`b2.emit.std-archive-key.v4`) over
+/// `(format_version: 1u8, row_key, emitter, archive_spec, rt_mode: 0u8, apple_objc: false)`.
+pub fn std_archive_key(
+    row_key: blood_core.ContentDigest,
+    emitter: compiler.UnitEmitterId,
+    archive_spec: BackingObjSpec,
+) -> blood.Hash {
+    let raw: Vec<u8> = []
+    bind.Pack.pack(STD_ARCHIVE_FORMAT_VERSION, mut raw.items)
+    bind.Pack.pack(row_key, mut raw.items)
+    bind.Pack.pack(emitter, mut raw.items)
+    bind.Pack.pack(archive_spec, mut raw.items)
+    bind.Pack.pack(0u8, mut raw.items)
+    bind.Pack.pack(false, mut raw.items)
+    blood.digest(STD_ARCHIVE_KEY_DOMAIN, raw.view_of())
+}
+
+priv fn std_archive_pad2(n: u8) -> str {
+    if n < 10u8 { "0${n.to_u64()}" } else { "${n.to_u64()}" }
+}
+
+priv fn std_archive_bucket_count(count: u64) -> u32 {
+    let n = dev_module_count(count)
+    if n > 64u32 { 64u32 } else { n }
+}
+
+priv fn std_archive_single_leaf_ok(name: str) -> bool {
+    if name.len == 0u64 { return false }
+    let bytes = std.bytes.of_str(name)
+    let posix_ok = try { std.os.validate_single_leaf_bytes_in(false, bytes.view_of())?; true } catch {
+        std.os.Errno { .. } => false
+    }
+    if !posix_ok { return false }
+    try { std.os.validate_single_leaf_bytes_in(true, bytes.view_of())?; true } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+pub fn std_archive_target_ok(target: str) -> bool {
+    if target.len == 0u64 || target.len > 128u64 { return false }
+    if !std_archive_single_leaf_ok(target) { return false }
+    for i: u64 in 0..target.len {
+        let b = target.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn std_archive_member_name_ok(name: str) -> bool {
+    if name.len == 0u64 || name.len > 64u64 || !name.ends_with(".o") { return false }
+    if !std_archive_single_leaf_ok(name) { return false }
+    for i: u64 in 0..name.len {
+        let b = name.byte(i)
+        let ok = std.text.is_ascii_digit(b) || std.text.is_ascii_lower(b) || b == 95u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn std_archive_name_matches_digest(name: str, digest: blood.Hash) -> bool {
+    if digest == blood.zero_hash() { return false }
+    if !std_archive_single_leaf_ok(name) { return false }
+    name == std_archive_file_name(digest)
+}
+
+priv fn std_archive_stat_regular(fd: std.os.Fd, max_bytes: u64) -> Option<StdArchiveStatStamp> needs { std.os.Libc } {
+    let st = (try fd.fstat()).ok() ?? return Option.None
+    if (std.sys.stat_mode(st) & 0xf000u16) != 0x8000u16 { return Option.None }
+    let size_i = std.sys.stat_size(st)
+    if size_i <= 0i64 { return Option.None }
+    let size = size_i.to_u64()
+    if size > max_bytes { return Option.None }
+    Option.Some(StdArchiveStatStamp {
+        dev: std.sys.stat_dev(st),
+        ino: std.sys.stat_ino(st),
+        size,
+    })
+}
+
+priv fn std_archive_stat_same(a: StdArchiveStatStamp, b: StdArchiveStatStamp) -> bool {
+    a.dev == b.dev && a.ino == b.ino && a.size == b.size
+}
+
+@derive(Copy)
+priv enum StdArchiveReadSink {
+    Collect
+    Hash
+    HashAndCopy
+}
+
+/// Stream exactly `expected_size` bytes from `src_fd` in 64 KiB chunks into `sink`. Takes
+/// `hasher` as a 0- or 1-element slice so `Collect` avoids zero-initializing `std.hash.Blake3`
+/// while `Hash`/`HashAndCopy` update a stack-resident hasher in place with no per-chunk copy.
+priv fn std_archive_read_chunks(
+    src_fd: std.os.Fd,
+    dst_fd: std.os.Fd,
+    sink: StdArchiveReadSink,
+    expected_size: u64,
+    mut out: Vec<u8>,
+    mut hasher: [std.hash.Blake3],
+) -> bool needs { std.os.Libc } {
+    match sink {
+        StdArchiveReadSink.Collect => ()
+        StdArchiveReadSink.Hash | StdArchiveReadSink.HashAndCopy => {
+            if hasher.len() == 0u64 { return false }
+        }
+    }
+    let buf = std.bytes.Bytes.zeroed(STD_ARCHIVE_IO_CHUNK)
+    let raw = src_fd.borrow().raw_fd()
+    let total: u64 = 0u64
+    loop {
+        let chunk = buf.slice_mut(0u64, STD_ARCHIVE_IO_CHUNK)
+        let n = (try std.sys.read_raw(raw, mut chunk)).ok() ?? return false
+        if n == 0u64 { break }
+        if total + n > expected_size { return false }
+        let slice = buf.view_of()[0u64..n]
+        match sink {
+            StdArchiveReadSink.Collect => out.push_bytes(slice)
+            StdArchiveReadSink.Hash => hasher[0u64].update(slice)
+            StdArchiveReadSink.HashAndCopy => {
+                hasher[0u64].update(slice)
+                if (try std.os.write_all(dst_fd, slice)).ok() is Option.None { return false }
+            }
+        }
+        total += n
+    }
+    total == expected_size
+}
+
+/// Read a pinned regular file `src_fd` in 64 KiB chunks while verifying via `fstat` before and
+/// after that it remains the same regular file within `1..=max_bytes` bytes (rejecting growth,
+/// truncation, or concurrent replacement). `Collect` appends into `out` (pre-reserved to the
+/// initial `fstat` size) and returns `blood.zero_hash()`; `Hash` and `HashAndCopy` return the
+/// BLAKE3 digest (forwarding each chunk to `dst_fd` for `HashAndCopy`).
+priv fn std_archive_read_regular_fd(
+    src_fd: std.os.Fd,
+    dst_fd: std.os.Fd,
+    sink: StdArchiveReadSink,
+    max_bytes: u64,
+    mut out: Vec<u8>,
+) -> Option<blood.Hash> needs { std.os.Libc } {
+    let before = std_archive_stat_regular(src_fd, max_bytes)?
+    let digest = match sink {
+        StdArchiveReadSink.Collect => {
+            out.reserve(before.size)
+            let no_hash: [std.hash.Blake3; 0] = []
+            if !std_archive_read_chunks(src_fd, dst_fd, sink, before.size, mut out, mut no_hash) { return Option.None }
+            blood.zero_hash()
+        }
+        StdArchiveReadSink.Hash | StdArchiveReadSink.HashAndCopy => {
+            let hasher: [std.hash.Blake3; 1] = [std.hash.Blake3.new()]
+            if !std_archive_read_chunks(src_fd, dst_fd, sink, before.size, mut out, mut hasher) { return Option.None }
+            blood.hash_from_bytes(hasher[0u64].finish())
+        }
+    }
+    let after = std_archive_stat_regular(src_fd, max_bytes)?
+    if !std_archive_stat_same(before, after) { return Option.None }
+    Option.Some(digest)
+}
+
+priv fn std_archive_read_bounded_at(dfd: std.os.DirFd, leaf: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if !std_archive_single_leaf_ok(leaf) { return Option.None }
+    let name_bytes = std.bytes.of_str(leaf)
+    let flags: i32 = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let fd: std.os.Fd = (try dfd.open_at_bytes(name_bytes.view_of(), flags, 0u32)).ok() ?? return Option.None
+    defer std.os.close_quiet(move fd)
+    let out: Vec<u8> = Vec.new<u8>()
+    let _ = std_archive_read_regular_fd(fd, fd, StdArchiveReadSink.Collect, max_bytes, mut out)?
+    Option.Some(out)
+}
+
+priv fn std_archive_stream_fd(src_fd: std.os.Fd, dst_fd: std.os.Fd, write_dst: bool, max_bytes: u64) -> Option<blood.Hash> needs { std.os.Libc } {
+    let sink = if write_dst { StdArchiveReadSink.HashAndCopy } else { StdArchiveReadSink.Hash }
+    let out: Vec<u8> = Vec.new<u8>()
+    std_archive_read_regular_fd(src_fd, dst_fd, sink, max_bytes, mut out)
+}
+
+priv fn std_archive_hash_regular_fd(fd: std.os.Fd, max_bytes: u64) -> Option<blood.Hash> needs { std.os.Libc } {
+    std_archive_stream_fd(fd, fd, false, max_bytes)
+}
+
+priv fn std_archive_index_meta_valid(index: StdArchiveIndex) -> bool {
+    if index.format_version != STD_ARCHIVE_FORMAT_VERSION { return false }
+    if index.key == blood.zero_hash() || index.row_key == blood_core.ContentDigest.zero() { return false }
+    if !std_archive_target_ok(index.target) { return false }
+    if !std_archive_name_matches_digest(index.archive_name, index.archive_digest) { return false }
+    let nm = index.members.len()
+    for m in index.members {
+        if !std_archive_member_name_ok(m.name) { return false }
+        for d in m.deps {
+            if d.to_u64() >= nm { return false }
+        }
+    }
+    true
+}
+
+/// Validate `units` against `nm` members and build `raw_sym -> unit_index` in one pass, moving
+/// each `raw_sym` string into the map (leaving `""` behind in `units[i].raw_sym`) so callers that
+/// only inspect `content`, `member`, and `unit_stamp` avoid cloning every archived symbol name.
+priv fn std_archive_take_sym_map(mut units: Vec<StdArchiveUnit>, nm: u64) -> Option<Map<str, u64>> {
+    let by_sym = Map.with_capacity<str, u64>(units.len())
+    for i: u64 in 0..units.len() {
+        if units[i].raw_sym.len == 0u64 || units[i].member.to_u64() >= nm { return Option.None }
+        if by_sym.contains(units[i].raw_sym) { return Option.None }
+        let sym = std.mem.replace<str>(mut units[i].raw_sym, "")
+        by_sym.insert(move sym, i)
+    }
+    Option.Some(move by_sym)
+}
+
+priv fn std_archive_index_units_valid(index: StdArchiveIndex) -> bool {
+    let nm = index.members.len()
+    let seen_syms = Set.with_capacity<str>(index.units.len())
+    for u in index.units {
+        if u.raw_sym.len == 0u64 || u.member.to_u64() >= nm { return false }
+        if !seen_syms.insert_str_view(u.raw_sym) { return false }
+    }
+    true
+}
+
+priv fn std_archive_index_valid(index: StdArchiveIndex) -> bool {
+    std_archive_index_meta_valid(index) && std_archive_index_units_valid(index)
+}
+
+/// Encode `index` into its self-authenticated `store_v2` envelope (`b2.emit.std-archive.v1`).
+priv fn std_archive_encode_index(index: StdArchiveIndex) -> Vec<u8> {
+    blood.store_v2.envelope(STD_ARCHIVE_INDEX_DOMAIN, blood_core.packed(index).view_of())
+}
+
+priv fn std_archive_is_dir_fd(dfd: std.os.DirFd) -> bool needs { std.os.Libc } {
+    let st = (try dfd.borrow().fstat()).ok() ?? return false
+    (std.sys.stat_mode(st) & 0xf000u16) == 0x4000u16
+}
+
+/// Open `<sysroot>/k2-std/<row_key_hex>` by opening `sysroot` and walking `k2-std` and
+/// `<row_key_hex>` with `open_dir_at_nofollow`, rejecting symlinks and non-directories.
+/// The caller owns and must close the returned descriptor.
+pub fn open_std_bundle_at_sysroot(
+    sysroot: str,
+    row_key: blood_core.ContentDigest,
+) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    if sysroot == "" || row_key == blood_core.ContentDigest.zero() { return Option.None }
+    let clean = emit_trim_slash(sysroot)
+    if clean == "" { return Option.None }
+    let row_hex = std.text.to_hex(blood_core.packed(row_key))
+    if !std_archive_single_leaf_ok(row_hex) { return Option.None }
+    let base_fd: std.os.DirFd = (try std.os.DirFd.open_dir(clean)).ok() ?? return Option.None
+    defer std.os.DirFd.close_quiet(move base_fd)
+    if !std_archive_is_dir_fd(base_fd) { return Option.None }
+    let k2_fd: std.os.DirFd = (try base_fd.open_dir_at_nofollow("k2-std")).ok() ?? return Option.None
+    defer std.os.DirFd.close_quiet(move k2_fd)
+    if !std_archive_is_dir_fd(k2_fd) { return Option.None }
+    let bundle_fd: std.os.DirFd = (try k2_fd.open_dir_at_nofollow(row_hex)).ok() ?? return Option.None
+    if !std_archive_is_dir_fd(bundle_fd) {
+        std.os.DirFd.close_quiet(move bundle_fd)
+        return Option.None
+    }
+    Option.Some(move bundle_fd)
+}
+
+/// Open `<sysroot>/k2-std/<row_key_hex>/std-archive` by opening `sysroot` and walking every
+/// internal component with `open_dir_at_nofollow`, rejecting symlinks and non-directories.
+/// The caller owns and must close the returned descriptor.
+pub fn open_std_archive_root_at_sysroot(
+    sysroot: str,
+    row_key: blood_core.ContentDigest,
+) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    let bundle_fd: std.os.DirFd = open_std_bundle_at_sysroot(sysroot, row_key) ?? return Option.None
+    defer std.os.DirFd.close_quiet(move bundle_fd)
+    let sa_fd: std.os.DirFd = (try bundle_fd.open_dir_at_nofollow(STD_ARCHIVE_SUBDIR)).ok() ?? return Option.None
+    if !std_archive_is_dir_fd(sa_fd) {
+        std.os.DirFd.close_quiet(move sa_fd)
+        return Option.None
+    }
+    Option.Some(move sa_fd)
+}
+
+priv fn std_archive_open_entry_at(
+    sa_fd: std.os.DirFd,
+    target: str,
+    key: blood.Hash,
+) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    if !std_archive_target_ok(target) || key == blood.zero_hash() { return Option.None }
+    let key_hex = key.hex()
+    if !std_archive_single_leaf_ok(key_hex) { return Option.None }
+    if !std_archive_is_dir_fd(sa_fd) { return Option.None }
+    let target_fd: std.os.DirFd = (try sa_fd.open_dir_at_nofollow(target)).ok() ?? return Option.None
+    defer std.os.DirFd.close_quiet(move target_fd)
+    if !std_archive_is_dir_fd(target_fd) { return Option.None }
+    let key_fd: std.os.DirFd = (try target_fd.open_dir_at_nofollow(key_hex)).ok() ?? return Option.None
+    if !std_archive_is_dir_fd(key_fd) {
+        std.os.DirFd.close_quiet(move key_fd)
+        return Option.None
+    }
+    Option.Some(move key_fd)
+}
+
+priv fn std_archive_read_index_meta_at(dfd: std.os.DirFd) -> Option<StdArchiveIndex> needs { std.os.Libc } {
+    if !std_archive_is_dir_fd(dfd) { return Option.None }
+    let raw = std_archive_read_bounded_at(dfd, STD_ARCHIVE_INDEX_NAME, STD_ARCHIVE_INDEX_MAX_BYTES)?
+    let index: StdArchiveIndex = (try blood.store_v2.open_envelope<StdArchiveIndex>(STD_ARCHIVE_INDEX_DOMAIN, raw.view_of())).ok() ?? return Option.None
+    if !std_archive_index_meta_valid(index) { return Option.None }
+    Option.Some(move index)
+}
+
+priv fn std_archive_read_index_at(dfd: std.os.DirFd) -> Option<StdArchiveIndex> needs { std.os.Libc } {
+    let index = std_archive_read_index_meta_at(dfd)?
+    if !std_archive_index_units_valid(index) { return Option.None }
+    Option.Some(move index)
+}
+
+/// Verify a `std` static archive entry directly inside an already-pinned directory descriptor
+/// `dfd` using `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` opens and regular-file `fstat` checks before
+/// and after each read, capping `index.pack` at 4 MiB and streaming BLAKE3 over
+/// `libblood_std-<digest>.a`. This is hash-only verification for sealing and cache reuse checks;
+/// build consumption stages a private copy via `std_archive_stage_verified_at`.
+priv fn std_archive_verify_dir(dfd: std.os.DirFd, dir_label: str) -> Option<VerifiedStdArchive> needs { std.os.Libc } {
+    let index = std_archive_read_index_at(dfd)?
+    let arch_name_bytes = std.bytes.of_str(index.archive_name)
+    let flags: i32 = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let arch_fd: std.os.Fd = (try dfd.open_at_bytes(arch_name_bytes.view_of(), flags, 0u32)).ok() ?? return Option.None
+    defer std.os.close_quiet(move arch_fd)
+    let digest = std_archive_hash_regular_fd(arch_fd, STD_ARCHIVE_FILE_MAX_BYTES)?
+    if digest != index.archive_digest { return Option.None }
+    let clean = emit_trim_slash(dir_label)
+    let archive_path = "$clean/${index.archive_name}"
+    Option.Some(VerifiedStdArchive { dir: clean, archive_path, index })
+}
+
+/// Whether `gen` is a POSIX file generation changed at least two whole seconds before `now_sec`
+/// (`gen.changed < now_sec - 1`). Windows `CStat` reports creation time rather than change time, so
+/// generation reuse stays disabled there.
+priv fn std_archive_gen_aged(gen: ToolGeneration, now_sec: i64) -> bool {
+    !std.os.windows() && gen.ino != 0 && gen.changed > 0 && now_sec > std.i64.MIN + 1 && gen.changed < now_sec - 1
+}
+
+/// Whether a source archive may use the persistent cache via its generation memo. Rejects
+/// group/other-writable sources (`0022`) while allowing owner-writable `0644` release-tarball
+/// archives: the linker only ever receives the verified private `0400` cached copy, and any later
+/// in-place write moves POSIX `ctime` and invalidates the memo.
+priv fn std_archive_source_gen_reusable(gen: ToolGeneration, mode: u16, now_sec: i64) -> bool {
+    (mode & blood.dev.GROUP_OTHER_WRITE_MASK) == 0 && std_archive_gen_aged(gen, now_sec)
+}
+
+/// Whether a private cached archive copy may be trusted or recorded in a generation memo. Keeps the
+/// strict `0222` no-write-bits guard alongside the caller's exact `0400` mode check.
+priv fn std_archive_cached_gen_reusable(gen: ToolGeneration, mode: u16, now_sec: i64) -> bool {
+    (mode & STD_ARCHIVE_WRITABLE_BITS) == 0 && std_archive_gen_aged(gen, now_sec)
+}
+
+/// Rewind a pinned descriptor to offset zero, failing `false` on any `lseek` error.
+priv fn std_archive_rewind_fd(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    try {
+        fd.lseek(0i64, std.os.SEEK_SET)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+/// Read and unpack `StdArchiveCacheMemo` from `memo_name` inside the pinned private cache `sa_fd`
+/// using `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, exact `0400`/`0600` permissions, `euid` ownership,
+/// `nlink == 1`, and a `<= 4096`-byte bounded read that rejects growth or truncation.
+priv fn std_archive_read_memo_at(sa_fd: std.os.DirFd, memo_name: str, euid: u32) -> Option<StdArchiveCacheMemo> needs { std.os.Libc } {
+    if !std_archive_single_leaf_ok(memo_name) { return .None }
+    let out = blood.host.read_private_memo_at(sa_fd, memo_name, euid, STD_ARCHIVE_MEMO_MAX_BYTES)
+        ?? return .None
+    (try blood.codec.unpack_bytes<StdArchiveCacheMemo>(out.view_of())).ok()
+}
+
+/// Atomically write `memo` as `0o400` file `memo_name` inside the pinned private cache `sa_fd` via
+/// `blood.host.write_atomic_at` (stages an exclusive `0o600` temp, writes every byte, calls
+/// `fchmod` to `0o400`, syncs the file fd, closes, and renames, unlinking the temp on any error).
+priv fn std_archive_write_memo_at(sa_fd: std.os.DirFd, memo_name: str, memo: StdArchiveCacheMemo) -> bool needs { std.os.Libc } {
+    if !std_archive_single_leaf_ok(memo_name) { return false }
+    let bytes = blood.codec.pack(memo)
+    let opts = blood.host.StageDir.WriteOptions {
+        mode: STD_ARCHIVE_CACHE_FILE_MODE,
+        durability: .File(.Stable),
+    }
+    (try blood.host.write_atomic_at(sa_fd, memo_name, bytes.view_of(), opts)).is_ok()
+}
+
+/// Hash `arch_fd` from its current position (callers must pass it positioned at offset zero),
+/// rewind it to offset zero after hashing succeeds, and confirm that its digest matches
+/// `archive_digest` and its generation is still `src_gen`.
+priv fn std_archive_verify_source_fd(
+    arch_fd: std.os.Fd,
+    archive_digest: blood.Hash,
+    src_gen: ToolGeneration,
+) -> bool needs { std.os.Libc } {
+    let .Some(src_digest) = std_archive_hash_regular_fd(arch_fd, STD_ARCHIVE_FILE_MAX_BYTES) else {
+        return false
+    }
+    if !std_archive_rewind_fd(arch_fd) { return false }
+    let .Some(after_st) = (try arch_fd.borrow().fstat()).ok() else { return false }
+    src_digest == archive_digest && tool_generation(after_st) == src_gen
+}
+
+/// Check an existing cached copy `dst` in `sa_cache_fd`. Returns `.Hit` when `StdArchiveCacheMemo`
+/// matches both aged generations, or when both `arch_fd` and the existing `0400` copy (aged or
+/// unaged) verify against `archive_digest` (backfilling the memo only when the copy is aged and
+/// `!frozen`); `.Reject` when the pinned source fails to match `archive_digest`, cannot be rewound,
+/// or changes mid-read; and `.Replace` when the cached copy is missing, not exact `0400`, not
+/// `euid`-owned, hard-linked, writable, or corrupt so the caller may overwrite it (or fall back
+/// when frozen).
+priv fn std_archive_cache_check_dst(
+    sa_cache_fd: std.os.DirFd,
+    arch_name_bytes: [u8],
+    archive_digest: blood.Hash,
+    arch_fd: std.os.Fd,
+    src_gen: ToolGeneration,
+    frozen: bool,
+    memo_name: str,
+    euid: u32,
+    now_sec: i64,
+) -> StdArchiveDstOutcome needs { std.os.Libc } {
+    let rflags: i32 = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let dst_fd_opt: Option<std.os.Fd> = (try sa_cache_fd.open_at_bytes(arch_name_bytes, rflags, 0u32)).ok()
+    let dst_fd = match dst_fd_opt {
+        Option.Some(value) => move value,
+        Option.None => return StdArchiveDstOutcome.Replace,
+    }
+    defer std.os.close_quiet(move dst_fd)
+    let dst_st_opt = (try dst_fd.borrow().fstat()).ok()
+    let dst_st = match dst_st_opt {
+        Option.Some(value) => value,
+        Option.None => return StdArchiveDstOutcome.Replace,
+    }
+    let dmeta = std.sys.stat_meta(dst_st)
+    let dmode = std.sys.stat_mode(dst_st)
+    if !(dmeta.kind is .File)
+        || dmeta.len == 0u64 || dmeta.len > STD_ARCHIVE_FILE_MAX_BYTES
+        || std.sys.stat_uid(dst_st) != euid
+        || std.sys.stat_nlink(dst_st) != 1u64
+        || (dmode & STD_ARCHIVE_MODE_MASK) != STD_ARCHIVE_CACHE_FILE_EXACT_MODE {
+        return StdArchiveDstOutcome.Replace
+    }
+    let dst_gen = tool_generation(dst_st)
+    let dst_reusable = std_archive_cached_gen_reusable(dst_gen, dmode, now_sec)
+    if dst_reusable && std_archive_read_memo_at(sa_cache_fd, memo_name, euid) is Option.Some(memo)
+        && memo.src_gen == src_gen && memo.dst_gen == dst_gen && memo.content == archive_digest {
+        return StdArchiveDstOutcome.Hit
+    }
+    if !std_archive_verify_source_fd(arch_fd, archive_digest, src_gen) {
+        return .Reject
+    }
+    let dst_digest_opt = std_archive_hash_regular_fd(dst_fd, STD_ARCHIVE_FILE_MAX_BYTES)
+    let dst_after_st_opt = (try dst_fd.borrow().fstat()).ok()
+    let dst_after_ok = match dst_after_st_opt {
+        Option.Some(st) => tool_generation(st) == dst_gen,
+        Option.None => false,
+    }
+    if dst_digest_opt is Option.Some(value) && value == archive_digest && dst_after_ok {
+        if dst_reusable && !frozen {
+            let _ = std_archive_write_memo_at(
+                sa_cache_fd,
+                memo_name,
+                StdArchiveCacheMemo { src_gen: src_gen, dst_gen: dst_gen, content: archive_digest },
+            )
+        }
+        return StdArchiveDstOutcome.Hit
+    }
+    StdArchiveDstOutcome.Replace
+}
+
+/// Stream a verified copy of regular source `src_fd` into `dst_fd`, distinguishing a `dst_fd`
+/// write failure (cache population should fall back to `stage_dir`) from a source read, size, or
+/// BLAKE3 mismatch (the source itself is rejected).
+priv fn std_archive_copy_verified_to_fd(src_fd: std.os.Fd, dst_fd: std.os.Fd, max_bytes: u64) -> StdArchiveCopyOutcome needs { std.os.Libc } {
+    let before = match std_archive_stat_regular(src_fd, max_bytes) {
+        Option.Some(value) => value,
+        Option.None => return StdArchiveCopyOutcome.SrcRejected,
+    }
+    let hasher = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.zeroed(STD_ARCHIVE_IO_CHUNK)
+    let raw = src_fd.borrow().raw_fd()
+    let total: u64 = 0u64
+    loop {
+        let chunk = buf.slice_mut(0u64, STD_ARCHIVE_IO_CHUNK)
+        let n = (try std.sys.read_raw(raw, mut chunk)).ok() ?? return StdArchiveCopyOutcome.SrcRejected
+        if n == 0u64 { break }
+        if total + n > before.size { return StdArchiveCopyOutcome.SrcRejected }
+        let slice = buf.view_of()[0u64..n]
+        hasher.update(slice)
+        let wrote: bool = try {
+            std.os.write_all(dst_fd, slice)?
+            true
+        } catch {
+            std.os.Errno { .. } => false
+        }
+        if !wrote { return StdArchiveCopyOutcome.DstWriteFailed }
+        total += n
+    }
+    if total != before.size { return StdArchiveCopyOutcome.SrcRejected }
+    let after = match std_archive_stat_regular(src_fd, max_bytes) {
+        Option.Some(value) => value,
+        Option.None => return StdArchiveCopyOutcome.SrcRejected,
+    }
+    if !std_archive_stat_same(before, after) { return StdArchiveCopyOutcome.SrcRejected }
+    StdArchiveCopyOutcome.Copied(blood.hash_from_bytes(hasher.finish()))
+}
+
+/// Try to serve `archive_name` from the persistent private cache under `cache_dir`. With
+/// `BLOOD_VERIFY` inactive, opens the cache directory without creating it first; a hit returns
+/// `<cache_dir>/std-archive/<archive_name>` leaving `stage_dir` empty. When the cache directory
+/// is missing under verified creatable ancestors and `!frozen`, verifies `arch_fd` before retrying
+/// with `create = true` so a mismatched source returns `.Reject` without creating missing
+/// directories. A miss populates that
+/// pinned `0700` directory with a BLAKE3-verified, `std.os.sync`-flushed `0400` copy and returns
+/// the same path; it writes `StdArchiveCacheMemo` only when the new copy is already aged relative
+/// to `now_sec` (so a normal cold miss, where `std_archive_stage_verified_at` samples `now_sec`
+/// before creating the copy, leaves the memo absent for a later aged unfrozen build to backfill).
+/// A dst write, `fchmod`, `sync`, `close`, or rename failure during population returns
+/// `.MissFallback` so the caller stream-copies into `stage_dir`; a source that fails to match
+/// `archive_digest` or changes mid-read returns `.Reject`. Unusable cache directories (returned
+/// before hashing `arch_fd`), missing, unaged, or group/other-writable sources, and a frozen cold
+/// cache also return `.MissFallback`.
+priv fn std_archive_try_cache_at(
+    arch_fd: std.os.Fd,
+    archive_name: str,
+    archive_digest: blood.Hash,
+    frozen: bool,
+    cache_dir: str,
+    now_sec: i64,
+) -> StdArchiveCacheOutcome needs { std.os.Libc } {
+    if !(std.os.target() is .Linux | .MacOs) || verify_knob_on() || cache_dir == "" {
+        return StdArchiveCacheOutcome.MissFallback
+    }
+    let arch_st_opt = (try arch_fd.borrow().fstat()).ok()
+    let arch_st = match arch_st_opt {
+        Option.Some(value) => value,
+        Option.None => return StdArchiveCacheOutcome.MissFallback,
+    }
+    let meta = std.sys.stat_meta(arch_st)
+    let mode = std.sys.stat_mode(arch_st)
+    let src_gen = tool_generation(arch_st)
+    if !(meta.kind is .File)
+        || meta.len == 0u64 || meta.len > STD_ARCHIVE_FILE_MAX_BYTES
+        || !std_archive_source_gen_reusable(src_gen, mode, now_sec) {
+        return StdArchiveCacheOutcome.MissFallback
+    }
+    let opened = blood.host.open_private_cache_dir(cache_dir, STD_ARCHIVE_SUBDIR)
+    let cache_triple = match move opened {
+        .Open { dir, euid, root } => (move dir, euid, root),
+        .Invalid => return .MissFallback,
+        .Missing => {
+            if frozen { return .MissFallback }
+            if !std_archive_verify_source_fd(arch_fd, archive_digest, src_gen) {
+                return .Reject
+            }
+            match blood.host.open_private_cache_dir(cache_dir, STD_ARCHIVE_SUBDIR, .CreateMissing) {
+                .Open { dir, euid, root } => (move dir, euid, root),
+                .Missing | .Invalid => return .MissFallback,
+            }
+        }
+    }
+    let (sa_cache_fd, euid, resolved_cache) = cache_triple
+    defer std.os.DirFd.close_quiet(move sa_cache_fd)
+    let digest_hex = archive_digest.hex()
+    let memo_name = "std-archive-${digest_hex}.v2.memo"
+    let cached_path = "$resolved_cache/$STD_ARCHIVE_SUBDIR/$archive_name"
+    let arch_name_bytes = std.bytes.of_str(archive_name)
+    let dst_outcome = std_archive_cache_check_dst(
+        sa_cache_fd,
+        arch_name_bytes.view_of(),
+        archive_digest,
+        arch_fd,
+        src_gen,
+        frozen,
+        memo_name,
+        euid,
+        now_sec,
+    )
+    if dst_outcome is StdArchiveDstOutcome.Reject { return StdArchiveCacheOutcome.Reject }
+    if dst_outcome is StdArchiveDstOutcome.Hit { return StdArchiveCacheOutcome.Hit(cached_path) }
+    if frozen { return StdArchiveCacheOutcome.MissFallback }
+
+    // Populate `<cache_dir>/std-archive/<archive_name>` via a fresh `tmp` streaming copy that
+    // verifies both the source bytes and its generation, then atomically renames into place.
+    let tag_hex: str = digest_hex[0u64..16u64].clone()
+    let tag = "sa-$tag_hex"
+    let (tmp_name, tmp_fd) = blood.host.create_temp_at(sa_cache_fd, tag)
+        ?? return StdArchiveCacheOutcome.MissFallback
+    let tmp_bytes = std.bytes.of_str(tmp_name)
+    let copy_outcome = std_archive_copy_verified_to_fd(arch_fd, tmp_fd, STD_ARCHIVE_FILE_MAX_BYTES)
+    let digest = match copy_outcome {
+        StdArchiveCopyOutcome.Copied(value) => value,
+        StdArchiveCopyOutcome.DstWriteFailed => {
+            std.os.close_quiet(move tmp_fd)
+            std_archive_unlink_quiet_at(sa_cache_fd, tmp_bytes.view_of())
+            let _ = std_archive_rewind_fd(arch_fd)
+            return StdArchiveCacheOutcome.MissFallback
+        }
+        StdArchiveCopyOutcome.SrcRejected => {
+            std.os.close_quiet(move tmp_fd)
+            std_archive_unlink_quiet_at(sa_cache_fd, tmp_bytes.view_of())
+            return StdArchiveCacheOutcome.Reject
+        }
+    }
+    let src_after_ok = match (try arch_fd.borrow().fstat()).ok() {
+        .Some(st) => tool_generation(st) == src_gen,
+        .None => false,
+    }
+    if digest != archive_digest || !src_after_ok {
+        std.os.close_quiet(move tmp_fd)
+        std_archive_unlink_quiet_at(sa_cache_fd, tmp_bytes.view_of())
+        return .Reject
+    }
+    // Flush archive data and 0400 inode metadata before rename so a later StdArchiveCacheMemo
+    // cannot outlive unsynced archive blocks across power loss.
+    let seal_ok = try {
+        std.os.fchmod(tmp_fd.borrow().raw_fd(), STD_ARCHIVE_CACHE_FILE_MODE)?
+        std.os.sync(tmp_fd)?
+        true
+    } catch {
+        std.os.Errno => false
+    }
+    let tmp_st_opt: Option<std.sys.CStat> = if seal_ok {
+        (try tmp_fd.borrow().fstat()).ok()
+    } else {
+        .None
+    }
+    let close_ok = try {
+        std.os.close(move tmp_fd)?
+        true
+    } catch {
+        std.os.Errno => false
+    }
+    if !seal_ok || !close_ok {
+        std_archive_unlink_quiet_at(sa_cache_fd, tmp_bytes.view_of())
+        let _ = std_archive_rewind_fd(arch_fd)
+        return .MissFallback
+    }
+    let tmp_st = match tmp_st_opt {
+        Option.Some(value) => value,
+        Option.None => {
+            std_archive_unlink_quiet_at(sa_cache_fd, tmp_bytes.view_of())
+            let _ = std_archive_rewind_fd(arch_fd)
+            return StdArchiveCacheOutcome.MissFallback
+        }
+    }
+    let tmp_meta = std.sys.stat_meta(tmp_st)
+    let tmp_len = tmp_meta.len
+    if !(tmp_meta.kind is .File)
+        || tmp_len == 0u64 || tmp_len > STD_ARCHIVE_FILE_MAX_BYTES
+        || std.sys.stat_uid(tmp_st) != euid
+        || std.sys.stat_nlink(tmp_st) != 1u64
+        || (std.sys.stat_mode(tmp_st) & STD_ARCHIVE_MODE_MASK) != STD_ARCHIVE_CACHE_FILE_EXACT_MODE {
+        std_archive_unlink_quiet_at(sa_cache_fd, tmp_bytes.view_of())
+        let _ = std_archive_rewind_fd(arch_fd)
+        return StdArchiveCacheOutcome.MissFallback
+    }
+    let tmp_dev = std.sys.stat_dev(tmp_st)
+    let tmp_ino = std.sys.stat_ino(tmp_st)
+    let renamed: bool = try {
+        sa_cache_fd.rename_at_bytes(tmp_bytes.view_of(), sa_cache_fd, arch_name_bytes.view_of())?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if !renamed {
+        std_archive_unlink_quiet_at(sa_cache_fd, tmp_bytes.view_of())
+        let _ = std_archive_rewind_fd(arch_fd)
+        return StdArchiveCacheOutcome.MissFallback
+    }
+    let rflags: i32 = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let dst_after_opt: Option<std.os.Fd> = (try sa_cache_fd.open_at_bytes(arch_name_bytes.view_of(), rflags, 0u32)).ok()
+    let dst_after_fd = match dst_after_opt {
+        Option.Some(value) => move value,
+        Option.None => {
+            let _ = std_archive_rewind_fd(arch_fd)
+            return StdArchiveCacheOutcome.MissFallback
+        }
+    }
+    let dst_after_st_opt = (try dst_after_fd.borrow().fstat()).ok()
+    std.os.close_quiet(move dst_after_fd)
+    let dst_after_st = match dst_after_st_opt {
+        Option.Some(value) => value,
+        Option.None => {
+            let _ = std_archive_rewind_fd(arch_fd)
+            return StdArchiveCacheOutcome.MissFallback
+        }
+    }
+    if std.sys.stat_dev(dst_after_st) != tmp_dev || std.sys.stat_ino(dst_after_st) != tmp_ino {
+        let _ = std_archive_rewind_fd(arch_fd)
+        return StdArchiveCacheOutcome.MissFallback
+    }
+    let ameta = std.sys.stat_meta(dst_after_st)
+    let amode = std.sys.stat_mode(dst_after_st)
+    if !(ameta.kind is .File)
+        || ameta.len != tmp_len || ameta.len == 0u64 || ameta.len > STD_ARCHIVE_FILE_MAX_BYTES
+        || std.sys.stat_uid(dst_after_st) != euid
+        || std.sys.stat_nlink(dst_after_st) != 1u64
+        || (amode & STD_ARCHIVE_MODE_MASK) != STD_ARCHIVE_CACHE_FILE_EXACT_MODE {
+        let _ = std_archive_rewind_fd(arch_fd)
+        return StdArchiveCacheOutcome.MissFallback
+    }
+    let dst_gen = tool_generation(dst_after_st)
+    // Write the memo only once `dst` is aged relative to `now_sec` (the same generation guard
+    // `std_archive_cache_check_dst` requires before trusting a memo, since `dst` was just created
+    // in this tick); a later aged build verifies once and records it if still absent.
+    if std_archive_cached_gen_reusable(dst_gen, amode, now_sec) {
+        let _ = std_archive_write_memo_at(
+            sa_cache_fd,
+            memo_name,
+            StdArchiveCacheMemo { src_gen: src_gen, dst_gen: dst_gen, content: archive_digest },
+        )
+    }
+    StdArchiveCacheOutcome.Hit(cached_path)
+}
+
+/// Stage `archive_name` from `key_fd` into private `stage_dir`. On Linux/macOS with `BLOOD_VERIFY`
+/// inactive, a cache hit returns `<cache_dir>/std-archive/<name>` leaving `stage_dir` empty; a miss
+/// populates that pinned private cache via a verified `tmp` rename and returns the same path.
+/// Group/other-writable or unaged sources, unsupported targets, `BLOOD_VERIFY`, and cache fallbacks (frozen cold cache, unsafe cache directory, or dst write
+/// failures) stream a single BLAKE3-verified `0600` copy into `stage_dir` (`O_CREAT | O_EXCL`).
+/// On any failure, unlinks the staged file and returns `.None`.
+priv fn std_archive_stage_verified_at(
+    key_fd: std.os.DirFd,
+    archive_name: str,
+    archive_digest: blood.Hash,
+    stage_dir: str,
+    frozen: bool,
+) -> Option<str> needs { std.os.Libc } {
+    std_archive_stage_verified_at_in(
+        key_fd,
+        archive_name,
+        archive_digest,
+        stage_dir,
+        frozen,
+        emit_toolchain_cache_dir(),
+        std.rt.wall_ns() / 1000000000i64,
+    )
+}
+
+priv fn std_archive_stage_verified_at_in(
+    key_fd: std.os.DirFd,
+    archive_name: str,
+    archive_digest: blood.Hash,
+    stage_dir: str,
+    frozen: bool,
+    cache_dir: str,
+    now_sec: i64,
+) -> Option<str> needs { std.os.Libc } {
+    if stage_dir == "" { return Option.None }
+    let clean_stage = emit_trim_slash(stage_dir)
+    if clean_stage == "" || clean_stage == "/" { return Option.None }
+    if !std_archive_name_matches_digest(archive_name, archive_digest) { return Option.None }
+    let arch_name_bytes = std.bytes.of_str(archive_name)
+    let rflags: i32 = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let arch_fd: std.os.Fd = (try key_fd.open_at_bytes(arch_name_bytes.view_of(), rflags, 0u32)).ok() ?? return Option.None
+    defer std.os.close_quiet(move arch_fd)
+    let stage_fd: std.os.DirFd = (try std.os.DirFd.open_dir_nofollow(clean_stage)).ok() ?? return Option.None
+    defer std.os.DirFd.close_quiet(move stage_fd)
+    if !std_archive_is_dir_fd(stage_fd) { return Option.None }
+    if (std.os.target() is .Linux | .MacOs) && !verify_knob_on() && cache_dir != "" {
+        let cache_outcome = std_archive_try_cache_at(arch_fd, archive_name, archive_digest, frozen, cache_dir, now_sec)
+        match cache_outcome {
+            StdArchiveCacheOutcome.Hit(path) => return Option.Some(move path)
+            StdArchiveCacheOutcome.Reject => return Option.None
+            StdArchiveCacheOutcome.MissFallback => ()
+        }
+    }
+    let wflags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let dst_fd: std.os.Fd = (try stage_fd.open_at_bytes(arch_name_bytes.view_of(), wflags, STD_ARCHIVE_STAGE_FILE_MODE)).ok() ?? return Option.None
+    let digest_opt = std_archive_copy_stream_to_fd(arch_fd, dst_fd, STD_ARCHIVE_FILE_MAX_BYTES)
+    let chmod_ok = if digest_opt is Option.Some {
+        try { std.os.fchmod(dst_fd.borrow().raw_fd(), STD_ARCHIVE_STAGE_FILE_MODE)?; true } catch {
+            std.os.Errno { .. } => false
+        }
+    } else {
+        false
+    }
+    let close_ok = try { std.os.close(move dst_fd)?; true } catch {
+        std.os.Errno { .. } => false
+    }
+    let digest = match digest_opt {
+        Option.Some(d) => d
+        Option.None => {
+            std_archive_unlink_quiet_at(stage_fd, arch_name_bytes.view_of())
+            return Option.None
+        }
+    }
+    if !chmod_ok || !close_ok || digest != archive_digest {
+        std_archive_unlink_quiet_at(stage_fd, arch_name_bytes.view_of())
+        return Option.None
+    }
+    Option.Some("$clean_stage/$archive_name")
+}
+
+/// Walk `<target>/<key_hex>` strictly beneath a pinned `std-archive` descriptor `sa_fd` via
+/// `open_dir_at_nofollow` and verify the entry through the resulting pinned descriptor. Returns
+/// `.None` if the decoded `index.key` or `index.target` does not match `key` and `target`.
+pub fn load_verified_std_archive_at(
+    sa_fd: std.os.DirFd,
+    target: str,
+    key: blood.Hash,
+    sa_label: str,
+) -> Option<VerifiedStdArchive> needs { std.os.Libc } {
+    let key_fd = std_archive_open_entry_at(sa_fd, target, key) ?? return .None
+    defer std.os.DirFd.close_quiet(move key_fd)
+    let verified = std_archive_verify_dir(key_fd, std_archive_entry_dir(sa_label, target, key))?
+    if verified.index.key != key || verified.index.target != target { return .None }
+    .Some(verified)
+}

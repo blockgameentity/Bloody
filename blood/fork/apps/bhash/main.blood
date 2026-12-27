@@ -1,0 +1,404 @@
+/// `bhash`: BLAKE3 and SHA-256 checksums in GNU `sha256sum`'s shape, in Blood. Files and
+/// standard input stream through a fixed buffer; `-c` verifies every checksum list named,
+/// streaming line-by-line with exact raw OS filename bytes.
+namespace bhash
+
+/// The release triple: the one place this build's `X.Y.Z` is stated. `--version` derives from it.
+pub const VERSION_TRIPLE: str = "0.1.0"
+
+/// `--version`'s line passed to `cli.with_version`, derived so the number above is
+/// the only copy.
+pub const VERSION: str = "bhash ${VERSION_TRIPLE}"
+
+pub const HELP: str = "usage: bhash [OPTION]... [FILE]...\nPrint or check BLAKE3 (default) or SHA-256 checksums.\n  -a, --algorithm NAME   blake3 (default) or sha256\n      --blake3           same as -a blake3\n      --sha256           same as -a sha256\n  -c, --check            verify the checksums listed in the FILEs (standard input when none)\n      --tag              BSD-style output: ALG (FILE) = HEX\n  -q, --quiet            print only failed checks when checking\n  -h, --help             show this help\n  -V, --version          show the version\nWith no FILE, or when FILE is -, read standard input (use -- - for a literal -).\n"
+
+@derive(Copy)
+pub enum Fault {
+    Help,
+    Version,
+    Usage,
+    BrokenPipe,
+    StdoutIo { kind: std.sys.IoKind },
+}
+
+@derive(Copy)
+pub enum Mode {
+    Hash,
+    Check,
+}
+
+pub struct Options {
+    alg: Alg,
+    alg_explicit: bool,
+    mode: Mode,
+    tag: bool,
+    quiet: bool,
+    files: Vec<Source>,
+}
+
+priv const OUT_FLUSH: u64 = 8192
+
+pub fn new_out() -> std.io.StdoutWriter needs { std.sys.Stdio } {
+    std.io.StdoutWriter.with_capacity(if std.sys.Stdio.is_tty(1i32) { 0u64 } else { OUT_FLUSH })
+}
+
+priv fn stdout_fault(e: std.sys.IoError) -> Fault {
+    if e.kind is .BrokenPipe { Fault.BrokenPipe } else { Fault.StdoutIo { kind: e.kind } }
+}
+
+pub fn flush_out(mut o: std.io.StdoutWriter) needs { std.sys.Stdio } fails { Fault } {
+    try { o.flush()? } catch { e => fail stdout_fault(e) }
+}
+
+pub fn write_out_with(mut o: std.io.StdoutWriter, f: |mut std.bytes.Bytes|) needs { std.sys.Stdio } fails { Fault } {
+    try { o.write_with(f)? } catch { e => fail stdout_fault(e) }
+}
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(short: "a") algorithm: Vec<str>,
+    blake3: bool,
+    sha256: bool,
+    @cli.Command(short: "c") check: bool,
+    tag: bool,
+    @cli.Command(short: "q") quiet: bool,
+}
+
+priv fn alg_of(text: str) -> Alg fails { Fault } {
+    if text == "blake3" { Alg.Blake3 }
+    else if text == "sha256" { Alg.Sha256 }
+    else { fail Fault.Usage }
+}
+
+priv fn takes_alg_next_bytes(w: [u8]) -> bool {
+    if std.bytes.eq(w, b"--algorithm") { return true }
+    if w.len < 2u64 || w[0u64] != 45u8 || w[1u64] == 45u8 { return false }
+    for j in 1..w.len {
+        if w[j] == 97u8 { return j + 1u64 == w.len }
+    }
+    false
+}
+
+pub fn bytes_from_slice(s: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    out.push_bytes(s)
+    out
+}
+
+/// Display label for `src`: `-` for stdin, `./-` for a literal `-` file so `-c` reads the file
+/// instead of stdin, and the exact raw path bytes otherwise.
+priv fn source_label(src: Source) -> std.bytes.Bytes {
+    match src {
+        Source.Stdin => bytes_from_slice(b"-"),
+        Source.File { path } => {
+            let pv: [u8] = path.view_of()
+            if std.bytes.eq(pv, b"-") { bytes_from_slice(b"./-") } else { bytes_from_slice(pv) }
+        },
+    }
+}
+
+pub fn write_stdout_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { Fault } {
+    try { std.sys.Stdio.write_out(bytes)? } catch { e => fail stdout_fault(e) }
+}
+
+pub fn emit_stderr_line(mut msg: std.bytes.Bytes) needs { std.sys.Stdio, std.os.Libc } {
+    let wrote: bool = try {
+        let s: str = std.bytes.to_str(msg.view_of())?
+        std.sys.Stdio.eprintln(s)
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if !wrote {
+        msg.push_byte(10u8)
+        std.os.write_stderr(msg.view_of())
+    }
+}
+
+pub fn report_io_err(path: [u8], kind: std.sys.IoKind) needs { std.sys.Stdio, std.os.Libc } {
+    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len + 32u64)
+    msg.push_str("bhash: ")
+    push_display_path_bytes(mut msg, path)
+    msg.push_str(": $kind")
+    emit_stderr_line(mut msg)
+}
+
+/// Splits raw OS arguments into UTF-8 flag words (decoded by `cli.Command`) and exact raw-byte
+/// positional sources so `-` before `--` reads stdin, `-- -` reads the literal file `-`, and
+/// non-UTF-8 paths never undergo lossy `U+FFFD` aliasing.
+pub fn parse_raw_words(raw_words: Vec<std.bytes.Bytes>) -> Options fails { Fault } {
+    let flags: Vec<str> = Vec.new()
+    let files: Vec<Source> = Vec.new()
+    let literal: bool = false
+    let need_alg: bool = false
+    for i in 0..raw_words.len() {
+        let w: std.bytes.Bytes = raw_words[i]
+        {
+            let ws: [u8] = w.view_of()
+            if need_alg {
+                let s: str = try { std.bytes.to_str(ws)? } catch { std.Malformed { .. } => fail Fault.Usage }
+                flags.push(s)
+                need_alg = false
+            } else if literal {
+                files.push(Source.File { path: bytes_from_slice(ws) })
+            } else if std.bytes.eq(ws, b"--") {
+                literal = true
+            } else if std.bytes.eq(ws, b"-") {
+                files.push(Source.Stdin)
+            } else if ws.len > 1u64 && ws[0u64] == 45u8 {
+                let s: str = try { std.bytes.to_str(ws)? } catch { std.Malformed { .. } => fail Fault.Usage }
+                flags.push(s)
+                need_alg = takes_alg_next_bytes(ws)
+            } else {
+                files.push(Source.File { path: bytes_from_slice(ws) })
+            }
+        }
+    }
+    let m: cli.Matches = try { cli.matches(cli.with_version(cli.describe<Cli>("bhash"), VERSION), flags)? } catch {
+        cli.Usage { kind, .. } => fail match kind {
+            .Version => Fault.Version,
+            .Help | .Completion => Fault.Help,
+            .Error => Fault.Usage,
+        },
+    }
+    let c: Cli = try { cli.Command.decode<Cli>(m, cli.ROOT_CMD)? } catch { cli.Usage { .. } => fail Fault.Usage }
+    for name in c.algorithm { let _ = alg_of(name)? }
+    let (alg, alg_explicit): (Alg, bool) = match cli.last_of(m, cli.ROOT_CMD, ["algorithm", "blake3", "sha256"]) {
+        Option.Some { value } => (
+            if value == "sha256" { Alg.Sha256 } else if value == "blake3" { Alg.Blake3 } else { alg_of(c.algorithm.try_pop() ?? "")? },
+            true,
+        ),
+        Option.None => (Alg.Blake3, false),
+    }
+    Options { alg, alg_explicit, mode: if c.check { Mode.Check } else { Mode.Hash }, tag: c.tag, quiet: c.quiet, files }
+}
+
+pub fn alg_name(alg: Alg) -> str {
+    if alg is Alg.Blake3 { "BLAKE3" } else { "SHA256" }
+}
+
+/// Whether GNU's leading-backslash escape is needed for raw path bytes `name`: a path holding a
+/// backslash, newline, or carriage return starts its line with `\\` and escapes them as `\\\\`,
+/// `\\n`, and `\\r`.
+pub fn needs_escape_bytes(name: [u8]) -> bool {
+    for i in 0..name.len {
+        let c: u8 = name[i]
+        if c == '\\' || c == '\n' || c == '\r' { return true }
+    }
+    false
+}
+
+/// Appends `name` with `\\`, `\n`, and `\r` escaped into `out`, copying plain runs verbatim
+/// (preserving arbitrary non-UTF-8 bytes).
+pub fn push_escaped_bytes(mut out: std.bytes.Bytes, name: [u8]) {
+    let start: u64 = 0u64
+    for i in 0..name.len {
+        let c: u8 = name[i]
+        if c == '\\' || c == '\n' || c == '\r' {
+            if i > start { out.push_bytes(name[start..i]) }
+            out.push_byte(92u8)
+            out.push_byte(if c == '\\' { 92u8 } else if c == '\n' { 110u8 } else { 114u8 })
+            start = i + 1u64
+        }
+    }
+    if start < name.len { out.push_bytes(name[start..name.len]) }
+}
+
+/// Appends `path` formatted the way GNU `sha256sum -c` prints verdict paths.
+pub fn push_display_path_bytes(mut out: std.bytes.Bytes, path: [u8]) {
+    if needs_escape_bytes(path) {
+        out.push_byte(92u8)
+        push_escaped_bytes(mut out, path)
+    } else {
+        out.push_bytes(path)
+    }
+}
+
+/// Decodes GNU record escapes (`\\`, `\n`, `\r`) into cleared `out`; returns `false` on
+/// unknown escapes or trailing lone backslashes, matching GNU `sha256sum -c`.
+priv fn unescape_into(name: [u8], mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < name.len {
+        if name[i] == 92u8 {
+            if i + 1u64 >= name.len { return false }
+            if i > start { out.push_bytes(name[start..i]) }
+            let d: u8 = name[i + 1u64]
+            if d == 92u8 { out.push_byte(92u8) }
+            else if d == 110u8 { out.push_byte(10u8) }
+            else if d == 114u8 { out.push_byte(13u8) }
+            else { return false }
+            i = i + 2u64
+            start = i
+        } else {
+            i = i + 1u64
+        }
+    }
+    if start < name.len { out.push_bytes(name[start..name.len]) }
+    true
+}
+
+priv fn unescape_bytes(name: [u8]) -> Option<std.bytes.Bytes> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len)
+    if unescape_into(name, mut out) { Option.Some(out) } else { Option.None }
+}
+
+/// One digest as 64 lowercase hex digits formatted on the stack via `std.enc.hex_digit_lower`
+/// (zero heap allocation per file).
+priv fn push_hex_32(mut out: std.bytes.Bytes, d: [u8; 32]) {
+    let hex: [u8; 64] = [0u8; 64]
+    for i in 0..32u64 {
+        let b: u64 = d[i].to_u64()
+        hex[i * 2u64] = std.enc.hex_digit_lower(b >> 4u64)
+        hex[i * 2u64 + 1u64] = std.enc.hex_digit_lower(b)
+    }
+    out.push_bytes(hex)
+}
+
+/// Appends one digest in GNU's shape (or BSD's `ALG (FILE) =` with `--tag`), preserving raw bytes.
+priv fn emit(mut out: std.io.StdoutWriter, o: Options, name: [u8], d: [u8; 32]) needs { std.sys.Stdio } fails { Fault } {
+    write_out_with(mut out, |mut b: std.bytes.Bytes| {
+        let escaped: bool = needs_escape_bytes(name)
+        if escaped { b.push_byte(92u8) }
+        if o.tag {
+            b.push_str(alg_name(o.alg))
+            b.push_str(" (")
+            if escaped { push_escaped_bytes(mut b, name) } else { b.push_bytes(name) }
+            b.push_str(") = ")
+            push_hex_32(mut b, d)
+            b.push_byte(10u8)
+        } else {
+            push_hex_32(mut b, d)
+            b.push_str("  ")
+            if escaped { push_escaped_bytes(mut b, name) } else { b.push_bytes(name) }
+            b.push_byte(10u8)
+        }
+    })?
+}
+
+priv const HASH_OUT_FLUSH: u64 = 65536u64
+priv const PAR_FILES_MIN: u64 = 32u64
+
+@derive(Copy)
+priv enum HashOutcome { Ok { digest: [u8; 32] }, Err { kind: std.sys.IoKind }, NonReg }
+
+priv fn report_or_emit(mut out: std.io.StdoutWriter, o: Options, label: [u8], res: HashOutcome) -> bool needs { std.sys.Stdio, std.os.Libc } fails { Fault } {
+    match res {
+        HashOutcome.Ok { digest } => { emit(mut out, o, label, digest)?; false },
+        HashOutcome.Err { kind } => { flush_out(mut out)?; report_io_err(label, kind); true },
+        HashOutcome.NonReg => false,
+    }
+}
+
+priv fn hash_one_seq(base: std.os.DirFd, o: Options, src: Source, cfg: RunCfg, probe: bool, mut buf: std.bytes.Bytes, mut out: std.io.StdoutWriter) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    match src {
+        Source.Stdin => report_or_emit(mut out, o, b"-", try { HashOutcome.Ok { digest: digest_stdin_fast(o.alg, mut buf, cfg)? } } catch { std.sys.IoError { kind, .. } => HashOutcome.Err { kind } })?,
+        Source.File { path } => {
+            let pv: [u8] = path.view_of()
+            let lv: [u8] = if std.bytes.eq(pv, b"-") { b"./-" } else { pv }
+            report_or_emit(mut out, o, lv, try { HashOutcome.Ok { digest: digest_file_fast(base, pv, o.alg, mut buf, probe, cfg)? } } catch { std.sys.IoError { kind, .. } => HashOutcome.Err { kind } })?
+        },
+    }
+}
+
+priv fn hash_all(base: std.os.DirFd, o: Options, cfg: RunCfg) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    let bad: bool = false
+    let out: std.io.StdoutWriter = std.io.StdoutWriter.with_capacity(if std.sys.Stdio.is_tty(1i32) { 0u64 } else { HASH_OUT_FLUSH })
+    let n: u64 = o.files.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if n > 1u64 { 4096u64 } else { READ_CHUNK })
+    let tail: u64 = 0u64
+    if n >= PAR_FILES_MIN {
+        let cpus: u64 = par_cpus(cfg)
+        if cpus >= 2u64 {
+            let raw_dir: i32 = base.borrow_dir().raw_fd()
+            let alg: Alg = o.alg
+            let seq: RunCfg = RunCfg { native_stdin: false, parallel: false }
+            let files: [Source] = o.files.view_of()
+            let reg: Vec<u8> = Vec.filled<u8>(n, 0u8)
+            let i: u64 = 0u64
+            while i < n {
+                while i < n && !(files[i] is Source.File { path } && is_par_reg_file(base, path.view_of())) { flush_out(mut out)?; if hash_one_seq(base, o, o.files[i], cfg, true, mut buf, mut out)? { bad = true }; i += 1u64 }
+                let rem: u64 = n - i; if rem < PAR_FILES_MIN { break }
+                let base_i: u64 = i
+                let win: u64 = if base_i == 0u64 { rem } else { std.num.min(rem, 4096u64) }
+                reg.truncate(win)
+                let c_len: u64 = std.num.max(1u64, (win + cpus - 1u64) / cpus)
+                std.tasks.par_for_chunks_mut<u8>(mut reg.view_of_mut(), c_len, |ci: u64, mut slot: [u8]| -> () {
+                    let dfd: std.os.DirFd = std.os.DirFd.from_raw(raw_dir)
+                    defer { let _ = std.os.DirFd.into_raw(move dfd); () }
+                    for k in 0..slot.len { slot[k] = if files[base_i + ci * c_len + k] is Source.File { path } && is_par_reg_file(dfd, path.view_of()) { 1u8 } else { 0u8 } }
+                })
+                let off: u64 = 0u64; while off < win && reg[off] != 0u8 { off += 1u64 }
+                let run: u64 = base_i + off
+                if off >= PAR_FILES_MIN {
+                    let chunk_len: u64 = std.num.max(1u64, (off + cpus - 1u64) / cpus)
+                    let results: Vec<HashOutcome> = Vec.filled<HashOutcome>(off, HashOutcome.Err { kind: std.sys.IoKind.Invalid })
+                    std.tasks.par_for_chunks_mut<HashOutcome>(mut results.view_of_mut(), chunk_len, |ci: u64, mut slot: [HashOutcome]| -> () {
+                        let start: u64 = base_i + ci * chunk_len
+                        let wbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+                        let dfd: std.os.DirFd = std.os.DirFd.from_raw(raw_dir)
+                        defer { let _ = std.os.DirFd.into_raw(move dfd); () }
+                        for k in 0..slot.len {
+                            if files[start + k] is Source.File { path } {
+                                slot[k] = try { match digest_posix_reg_only(dfd, path.view_of(), alg, mut wbuf, seq)? { .Some(digest) => HashOutcome.Ok { digest }, .None => HashOutcome.NonReg } } catch { std.sys.IoError { kind, .. } => HashOutcome.Err { kind } }
+                            }
+                        }
+                    })
+                    for k in 0..off {
+                        if results[k] is HashOutcome.NonReg { flush_out(mut out)?; if hash_one_seq(base, o, o.files[base_i + k], cfg, true, mut buf, mut out)? { bad = true } }
+                        else if o.files[base_i + k] is Source.File { path } && report_or_emit(mut out, o, path.view_of(), results[k])? { bad = true }
+                    }
+                } else {
+                    for j in base_i..run { if hash_one_seq(base, o, o.files[j], cfg, true, mut buf, mut out)? { bad = true } }
+                }
+                if off < win { flush_out(mut out)?; if hash_one_seq(base, o, o.files[run], cfg, true, mut buf, mut out)? { bad = true }; i = run + 1u64 } else { i = run }
+            }
+            tail = i
+        }
+    }
+    if n == 0u64 { bad = hash_one_seq(base, o, Source.Stdin, cfg, false, mut buf, mut out)? }
+    else { for j in tail..n { if tail > 0u64 && !out.is_empty() && !(o.files[j] is Source.File { path } && is_par_reg_file(base, path.view_of())) { flush_out(mut out)? }; if hash_one_seq(base, o, o.files[j], cfg, n > 1u64, mut buf, mut out)? { bad = true } } }
+    flush_out(mut out)?
+    if bad { 2u8 } else { 0u8 }
+}
+
+priv fn run_raw_words(base: std.os.DirFd, raw_words: Vec<std.bytes.Bytes>, cfg: RunCfg) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    let o: Options = try { parse_raw_words(raw_words)? } catch {
+        Fault.Help => { write_stdout_bytes(HELP)?; return 0u8 },
+        Fault.Version => { write_stdout_bytes("$VERSION\n")?; return 0u8 },
+        Fault.Usage => fail Fault.Usage,
+        Fault.BrokenPipe => fail Fault.BrokenPipe,
+        Fault.StdoutIo { kind } => fail Fault.StdoutIo { kind },
+    }
+    match o.mode { Mode.Hash => hash_all(base, o, cfg)?, Mode.Check => check_lists(base, o, cfg)? }
+}
+
+priv fn exec_raw_words_cfg(base: std.os.DirFd, raw_words: Vec<std.bytes.Bytes>, cfg: RunCfg) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    try { run_raw_words(base, raw_words, cfg)? } catch {
+        Fault.BrokenPipe => 0u8,
+        Fault.StdoutIo { kind } => { std.sys.Stdio.eprintln("bhash: <stdout>: $kind"); 2u8 },
+        Fault.Usage => { std.sys.Stdio.eprintln("bhash: bad command line; try `bhash --help`"); 2u8 },
+        Fault.Help | Fault.Version => 0u8,
+    }
+}
+
+priv fn exec_raw_words_at(base: std.os.DirFd, raw_words: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { exec_raw_words_cfg(base, raw_words, RunCfg { native_stdin: false, parallel: false }) }
+}
+
+priv fn exec_raw_words(raw_words: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _ = std.os.DirFd.into_raw(move cwd) }
+    exec_raw_words_at(cwd, raw_words)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.os.Argv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        defer { let _ = std.os.DirFd.into_raw(move cwd) }
+        exec_raw_words_cfg(cwd, raw_args, RunCfg { native_stdin: true, parallel: true })
+    }
+}

@@ -1,0 +1,125 @@
+/// Process identity and bounded reads for an owned child stdout pipe and shared POSIX descriptors.
+namespace std;
+
+/// The child's OS process ID, or zero when there is no active child.
+pub fn std.sys.ReadPipeChild.pid(c: std.sys.ReadPipeChild) -> u32 {
+    if std.os.target() is .Windows {
+        return if c.win.active { c.win.child.pid } else { 0u32 }
+    }
+    match c.child.phase {
+        .Spawned { pid } if pid.value > 0 => pid.value.to_u32()
+        _ => 0
+    }
+}
+
+priv fn read_fd_until(
+    fd: i32,
+    program: str,
+    mut into: std.bytes.Bytes,
+    now: u64,
+    deadline: u64,
+    eio_is_eof: bool,
+) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOSYS, program) }
+    if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, program) }
+    let fds = std.os.poll_batch(fd, std.os.POLLIN)
+    let blocks = deadline > now
+    let tok = if blocks { std.rt.enter_blocking(.Syscall) } else { std.rt.block_token_none() }
+    defer std.rt.exit_blocking(tok)
+    loop {
+        // While the pool has no confirmed-running rescue thread each poll is cut to a bounded
+        // slice ([[std.rt.pool_host_wait_slice_ns]]) and an empty slice re-runs the scheduler
+        // handoff, so a carrier lost mid-wait is replaced without waiting out the whole timeout.
+        let s: u64 = if blocks { std.rt.pool_host_wait_slice_ns() } else { 0 }
+        // Re-measured after the handoff and the slice query, so neither stretches the wait past
+        // `deadline`: an expired one polls once without waiting.
+        let left: i32 = if blocks { std.os.remaining_ms(deadline, std.rt.monotonic_ns()) } else { 0 }
+        let step: i32 = if s == 0 { left } else {
+            let cap: i32 = std.sys.poll_timeout_ms(.Some(s))
+            if left > cap { cap } else { left }
+        }
+        let ready: i32 = try {
+            std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), step)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0i32 } else { fail std.sys.io_of(code, program) }
+        }
+        if ready == 0 && step != left { std.rt.pool_block_hint() }
+        if ready > 0 {
+            // Read once inside the active blocking bracket to drain buffered bytes on hangup
+            // without a second `enter_blocking` or `poll(2)`, returning to the deadline loop on
+            // `EINTR` or `EAGAIN` (if `O_NONBLOCK` is set).
+            let start = into.len()
+            let end = start + std.sys.READ_SPARE
+            into.resize(end, 0)
+            let got: Option<u64> = try {
+                let raw_n: i64 = {
+                    let tail = into.slice_mut(start, end)
+                    std.os.Libc.read(fd, mut tail)?
+                }
+                let n = raw_n.to_u64()
+                into.truncate(start + n)
+                .Some(n)
+            } catch {
+                std.os.Errno { code } => {
+                    into.truncate(start)
+                    if code == std.os.EINTR || code == std.os.EAGAIN {
+                        .None
+                    } else if eio_is_eof && code == std.os.EIO {
+                        .Some(0)
+                    } else {
+                        fail std.sys.io_of(code, program)
+                    }
+                }
+            }
+            if got is .Some(n) { break n }
+        }
+        if std.rt.monotonic_ns() >= deadline { fail std.sys.io(.TimedOut, program) }
+    }
+}
+
+/// Waits up to `timeout_ns` for POSIX descriptor `fd` to become readable and reads up to
+/// `std.sys.READ_SPARE` bytes into `into` inside a single `std.rt` blocking bracket, using the
+/// runtime monotonic clock and slicing waits by `pool_host_wait_slice_ns`. Zero polls once.
+/// When `eio_is_eof` is true (such as a Linux PTY master whose slave closed), `EIO` yields `0`.
+pub fn std.sys.read_fd_within(
+    fd: i32,
+    program: str,
+    mut into: std.bytes.Bytes,
+    timeout_ns: u64,
+    eio_is_eof: bool,
+) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    if std.os.target() is .Wasm || std.os.target() is .Windows {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    let now = std.rt.monotonic_ns()
+    let deadline = now.saturating_add(timeout_ns)
+    read_fd_until(fd, program, mut into, now, deadline, eio_is_eof)?
+}
+
+/// Like [[std.sys.ReadPipeChild.read_some]], but waits at most `timeout_ns` for stdout.
+/// Zero polls once. A timeout fails with `IoKind.TimedOut`, leaving the buffer unchanged
+/// and the pipe open for the next read. A successful zero-byte read means EOF.
+pub fn std.sys.ReadPipeChild.read_within(mut c: std.sys.ReadPipeChild, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, c.program) }
+    let now = std.rt.monotonic_ns()
+    let deadline = now.saturating_add(timeout_ns)
+    if std.os.target() is .Windows {
+        return win_read_pipe_until(mut c.win, c.program, mut into, .Some(deadline))?
+    }
+    if c.eof { return 0 }
+    let fd = raw_of(c.stdout)
+    if fd < 0 {
+        c.eof = true
+        return 0
+    }
+    let read_n: u64 = provide { std.os.Libc } {
+        read_fd_until(fd, c.program, mut into, now, deadline, false)?
+    }
+    if read_n == 0 {
+        c.eof = true
+        let end = c.stdout
+        c.stdout = .Closed
+        provide { std.os.Libc } { close_end(end) }
+    }
+    read_n
+}

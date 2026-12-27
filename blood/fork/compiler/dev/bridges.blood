@@ -1,0 +1,215 @@
+/// The IR a development provider exposes to its executable, built from solved signatures rather
+/// than hand-written prototypes. Target-neutral: the Darwin dylib and the resident Linux x64
+/// provider both consume these declarations, and only their startup and object writers differ.
+namespace blood.dev;
+
+pub struct Bridges {
+    ir: str = ""
+    exports: Set<str> = Set.new()
+}
+
+/// A native register result, no result, or a caller-owned output cell.
+@derive(Eq, Copy)
+pub enum BridgeReturn { Unit, Direct, Out }
+
+/// Both symbol and signature come from the solved unit. In particular an
+/// Option or tuple can change from register return to sret with its layout.
+pub struct HelperBridge {
+    name: str
+    raw: str
+    abi: compiler.FnAbi
+    result: BridgeReturn
+    out_size: u64
+    out_align: u64
+}
+
+/// Resolve the bridge shape from a placed signature, not from a hand-written
+/// prototype. The signatures may come from entry stubs without bodies; use
+/// for_signature so a missing body cannot promise pointer non-escape.
+pub fn solved_helper(m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction, name: str, symbol: compiler.UnitSym, caller_site: bool) -> HelperBridge fails { BackendFault } {
+    if f.fails is .Some || f.return_type.to_u64() >= m.types.len() { fail invalid("bad helper signature $name") }
+    let params: Vec<(u32, compiler.ParamConvention)> = []
+    for p in f.params {
+        if p.ty.to_u64() >= m.types.len() || p.convention != .Read { fail invalid("bad helper parameter $name") }
+        match m.types[p.ty.to_u64()] {
+            .Bool | .Scalar { .. } | .Str => ()
+            _ => fail invalid("unexpected helper parameter type $name")
+        }
+        params.push((p.ty, p.convention))
+    }
+    let result: BridgeReturn = match m.types[f.return_type.to_u64()] {
+        .Unit => .Unit
+        .Bool | .Scalar { .. } => .Direct
+        .Enum { .. } | .Tuple { .. } | .Str => .Out
+        _ => fail invalid("unexpected helper result type $name")
+    }
+    let out_layout = compiler.type_layout(m, mut memo, f.return_type) ?? fail invalid("missing result layout for $name")
+    if out_layout.align == 0 { fail invalid("zero result alignment for $name") }
+    let abi = compiler.for_signature(m, mut memo, params, f.return_type, caller_site)
+    HelperBridge { name: name.clone(), raw: compiler.unit_sym_text(symbol), abi, result, out_size: out_layout.size, out_align: out_layout.align }
+}
+
+priv fn invalid(move reason: str) -> BackendFault { .InvalidIr(reason) }
+
+priv fn rt_bridge_name(sym: str) -> str fails { BackendFault } {
+    let raw = compiler.sym_ident(sym)
+    if raw.starts_with("__blood_") { return "blood_dev_${raw[8..raw.len]}" }
+    if raw == "blood_rt_run_job" { return "blood_dev_rt_run_job" }
+    fail invalid("unrecognized runtime symbol $sym")
+}
+
+priv fn helper_name(name: str) -> str fails { BackendFault } {
+    if !name.starts_with("std.rt.") || name.len <= 7 { fail invalid("invalid helper $name") }
+    let short = name[7..name.len]
+    if !blood.export_name_ok(short) { fail invalid("invalid runtime helper $name") }
+    "blood_dev_$short"
+}
+
+pub fn export_bridge(mut b: Bridges, name: str) fails { BackendFault } {
+    if !b.exports.insert(name.clone()) { fail invalid("duplicate runtime bridge $name") }
+}
+
+/// The runtime signature registry contains C prototypes, not Blood FnAbis.
+/// Keep parameter and function attributes in the definition and declaration.
+priv fn support_bridge(mut b: Bridges, sym: str, ret: str, params: str, attrs: str) fails { BackendFault } {
+    let name = rt_bridge_name(sym)?
+    export_bridge(mut b, name)?
+    let args: Vec<str> = []
+    if params != "" {
+        for ty in params.split(", ") {
+            let i = args.len()
+            args.push("$ty %a$i")
+        }
+    }
+    let call = std.text.join(args, ", ")
+    let dst: str = if ret == "void" { "" } else { "%v = " }
+    b.ir.push("declare hidden $ret $sym($params)$attrs\ndefine $ret @$name($call)$attrs {\nentry:\n  ${dst}musttail call $ret $sym($call)\n")
+    if ret == "void" { b.ir.push("  ret void\n") }
+    else {
+        let ty: str = if ret == "noalias nonnull ptr" { "ptr" } else { ret.clone() }
+        b.ir.push("  ret $ty %v\n")
+    }
+    b.ir.push("}\n\n")
+}
+
+priv fn storage_bridge(mut b: Bridges, sym: str, tls: bool) fails { BackendFault } {
+    let name = "${rt_bridge_name(sym)?}_address"
+    export_bridge(mut b, name)?
+    b.ir.push("define ptr @$name() nounwind {\nentry:\n")
+    if tls { b.ir.push("  %p = call ptr @llvm.threadlocal.address.p0(ptr $sym)\n  ret ptr %p\n") }
+    else { b.ir.push("  ret ptr $sym\n") }
+    b.ir.push("}\n\n")
+}
+
+/// The C hooks and storage addresses every development provider exports, in either
+/// mode. No image, startup or Darwin state: those belong to the target's publisher.
+pub fn runtime_support(mode: compiler.RtMode, target: compiler.LlvmTarget) -> Bridges fails { BackendFault } {
+    let b = Bridges {}
+    b.ir.push("declare ptr @llvm.threadlocal.address.p0(ptr) nounwind\n")
+    for row in compiler.RT_SIGS {
+        match row.shape {
+            .Type { body } => b.ir.push("${row.sym} = type $body\n")
+            .Function { ret, params, attrs } => support_bridge(mut b, row.sym, ret, params, attrs)?
+            .Export { .. } => () // only Library/HostExport own these
+            .Global { ty, storage, align, .. } => {
+                if storage is .String || row.sym == "@__blood_trap_code" { continue }
+                let decl = compiler.rt_global_decl_for(mode, target, row.sym, ty, storage, align)
+                b.ir.push("$decl\n")
+                storage_bridge(mut b, row.sym, storage is .Tls)?
+            }
+        }
+    }
+    for kind in [compiler.RtSingleton.Root, compiler.RtSingleton.Tls, compiler.RtSingleton.Tid] {
+        let row = compiler.rt_singleton(kind)
+        b.ir.push(compiler.rt_cell_global_for(mode, target, kind))
+        storage_bridge(mut b, row.sym, row.tls)?
+    }
+    b
+}
+
+/// A helper takes integers, a double, booleans (u8 on the public side),
+/// or borrowed addresses of complete 24-byte string handles. Never pass the
+/// contents of the handle directly through Darwin's C record classifier.
+pub fn helper_bridge(mut b: Bridges, h: HelperBridge) fails { BackendFault } {
+    let name = helper_name(h.name)?
+    export_bridge(mut b, name)?
+    let ret = compiler.render_ret_abi(h.abi.ret)
+    let args: Vec<str> = []
+    let call: Vec<str> = []
+    let before: str = ""
+    let sret_ty: str = ""
+    let coerced = h.abi.ret is .Coerced
+    let stage_coerced = false
+    if h.result == .Out { args.push("ptr %out") }
+    if h.abi.ret is .Sret { size, align, .. } {
+        if h.result != .Out { fail invalid("sret helper needs output: $name") }
+        sret_ty = "[$size x i8]"
+        call.push(compiler.render_sret_sized(sret_ty, size, align, .Blood, "%out"))
+    }
+    if h.result == .Out && ret != "void" {
+        if h.out_align == 0 { fail invalid("zero output alignment for $name") }
+        if coerced {
+            if h.out_size > 16 { fail invalid("coerced helper result too large: $name") }
+            if h.out_size > 0 && !(h.out_size == 16 && h.out_align >= 8) {
+                stage_coerced = true
+                before.push("  %tmp = alloca ${compiler.WORD_PAIR_TY}, align 8\n")
+            }
+        }
+    }
+    for i in 0..h.abi.params.len() {
+        let p = h.abi.params[i]
+        let arg: str = match p {
+            .Scalar { value: .Bool } => {
+                args.push("i8 %b$i")
+                before.push("  %v$i = icmp ne i8 %b$i, 0\n")
+                "%v$i"
+            }
+            .Scalar { value: .Handle } => {
+                args.push("ptr %p$i")
+                before.push("  %v$i = load ${compiler.handle_ty()}, ptr %p$i, align 8\n")
+                "%v$i"
+            }
+            .Scalar { value: .Scalar { scalar } } => {
+                args.push("${compiler.llvm_scalar(scalar)} %v$i")
+                "%v$i"
+            }
+            .RefPtr { .. } => { args.push("ptr %v$i"); "%v$i" }
+            _ => fail invalid("unsupported helper argument $i of $name")
+        }
+        compiler.render_param_abi(mut call, p, .Call, compiler.escape_at(h.abi, i), arg, "")
+    }
+    compiler.push_caller_site(h.abi, mut call, "@.dev_origin", "-1")
+    let internal = std.text.join(compiler.render_abi_params(h.abi, .Omitted, sret_ty), ", ")
+    let external = if h.result != .Direct { "void" } else if ret == "i1" { "i8" } else { ret.clone() }
+    let dest: str = if ret == "void" { "" } else { "%r = " }
+    if stage_coerced {
+        compiler.ensure_rt_decl(mut b.ir, "@llvm.memcpy.p0.p0.i64", compiler.DECL_MEMCPY)
+    }
+    b.ir.push("declare hidden fastcc $ret ${h.raw}($internal)\ndefine $external @$name(${std.text.join(args, ", ")}) {\nentry:\n$before")
+    b.ir.push("  ${dest}call fastcc $ret ${h.raw}(${std.text.join(call, ", ")})\n")
+    if h.result == .Out && ret != "void" {
+        if stage_coerced {
+            b.ir.push("  store ${compiler.WORD_PAIR_TY} %r, ptr %tmp, align 8\n")
+            b.ir.push("  call void @llvm.memcpy.p0.p0.i64(ptr align ${h.out_align} %out, ptr align 8 %tmp, i64 ${h.out_size}, i1 false)\n")
+        } else if !coerced || h.out_size != 0 {
+            b.ir.push("  store $ret %r, ptr %out, align ${h.out_align}\n")
+        }
+    }
+    if external == "void" { b.ir.push("  ret void\n") }
+    else if ret == "i1" { b.ir.push("  %z = zext i1 %r to i8\n  ret i8 %z\n") }
+    else { b.ir.push("  ret $ret %r\n") }
+    b.ir.push("}\n\n")
+}
+
+/// The solved helper signatures and storage address functions for a resident
+/// program: no startup, entry shim or image state. Both target providers share it.
+pub fn dev_helper_bridges(helpers: Vec<HelperBridge>, target: compiler.LlvmTarget = .X86_64Linux) -> Bridges fails { BackendFault } {
+    let b = runtime_support(.Resident, target)?
+    compiler.push_cstr_global(mut b.ir, "@.dev_origin", "<std.rt>")
+    for h in helpers { helper_bridge(mut b, h)? }
+    b
+}
+
+pub fn dev_helper_ir(helpers: Vec<HelperBridge>, target: compiler.LlvmTarget = .X86_64Linux) -> str fails { BackendFault } {
+    dev_helper_bridges(helpers, target)?.ir
+}

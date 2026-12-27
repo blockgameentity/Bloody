@@ -1,0 +1,2595 @@
+/// Tests for deterministic sliding mark-compact GC and per-entry billing in program-mode VM runs.
+namespace blood.eval
+
+@derive(Copy, Eq)
+priv enum CompactRunKind { Program, Const }
+
+@derive(Copy, Eq)
+priv enum CompactTraceMode { Off, On }
+
+@derive(Copy, Eq)
+priv enum CompactKeepFirst { Drop, Keep }
+
+@derive(Copy, Eq)
+priv struct CompactStats {
+    priv value: u64,
+    priv steps: u64,
+    priv allocs: u64,
+    priv heap_bytes: u64,
+    priv bytes: u64,
+    priv cells: u64,
+    priv copies: u64,
+}
+
+priv fn compact_billed_sum(h: Heap) -> u64 {
+    let total: u64 = h.gc.transient_billed
+    for x in h.gc.cell_billed { total = seq_cap_add(total, x) }
+    for x in h.gc.bank_billed { total = seq_cap_add(total, x) }
+    for x in h.gc.byte_billed { total = seq_cap_add(total, x) }
+    total
+}
+
+priv fn compact_clock(max_bytes: u64) -> EvalClock {
+    let m = interp_module([])
+    let clk = eval_clock(m, Budget { max_steps: 100_000, max_bytes }, .None, Reach {})
+    clk.rt.program = true
+    clk
+}
+
+priv fn compact_empty_frame() -> EvalFrame {
+    eval_frame_with([], [], 0, 0)
+}
+
+priv fn compact_raw(max_bytes: u64, slots: u64) -> (Heap, EvalClock, EvalFrame) {
+    let init: Vec<Val> = []
+    for _ in 0..slots { init.push(.Unit) }
+    (heap_new(), compact_clock(max_bytes), eval_frame_with([], move init, 0, 0))
+}
+
+priv fn compact_collect(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame) {
+    let stack: Vec<EvalResume> = []
+    let fib = Fibers {}
+    heap_gc_collect(mut h, mut clk, mut f, mut stack, mut fib)
+}
+
+/// Pushes each `vals` entry as `.Bits` onto a fresh empty buffer, sealing a `0..len` view
+/// immediately after reaching any length in `seal_lens`, and returns every non-empty prefix.
+priv fn compact_push_prefixes(
+    mut h: Heap,
+    vals: Vec<u64>,
+    seal_lens: Vec<u64>,
+    mut clk: EvalClock,
+    f: EvalFrame,
+) -> Vec<Val> fails { Trap, Gap } {
+    let cur = heap_reserve_empty_buf(mut h, mut clk, f)?
+    let out: Vec<Val> = []
+    for v in vals {
+        cur = heap_buf_push(mut h, cur, .Bits(v), mut clk, f)?
+        let len = out.len() + 1
+        for sl in seal_lens {
+            if sl == len {
+                let sv = heap_reserve_view(mut h, cur, 0, len, mut clk, f)?
+                heap_seal_cell(mut h, heap_id(sv)?.raw.to_u64())
+            }
+        }
+        out.push(cur.clone())
+    }
+    out
+}
+
+priv fn compact_push_tip(
+    mut h: Heap,
+    vals: Vec<u64>,
+    seal_lens: Vec<u64>,
+    mut clk: EvalClock,
+    f: EvalFrame,
+) -> Val fails { Trap, Gap } {
+    let ps = compact_push_prefixes(mut h, vals, seal_lens, mut clk, f)?
+    ps[ps.len() - 1].clone()
+}
+
+priv fn compact_rt_read_gap(h: Heap, base: u64) -> str {
+    try {
+        let _ = heap_rt_slot_cell(h, base, 0)?
+        ""
+    } catch {
+        Gap { what } => what,
+    }
+}
+
+priv fn compact_rt_free_gap(mut h: Heap, base: u64, mut clk: EvalClock) -> str {
+    try {
+        heap_rt_free(mut h, base, mut clk)?
+        ""
+    } catch {
+        Gap { what } => what,
+    }
+}
+
+priv fn compact_types() -> Vec<compiler.BirTypeNode> {
+    [
+        .Scalar(.U64),
+        .Bool,
+        .Scalar(.U8),
+        .Buf(0),
+        .Buf(2),
+    ]
+}
+
+priv fn compact_types_with(move extra: Vec<compiler.BirTypeNode>) -> Vec<compiler.BirTypeNode> {
+    let out = compact_types()
+    for t in move extra { out.push(move t) }
+    out
+}
+
+/// Emits `r0 = 0`, `r1 = bytes`, `r2 = u8(fill)`, `r3 = BufFilled`, stores `r3` into `slot`,
+/// appends `tail`, and clears `r3` and `slot` when `keep` is `.Drop`.
+priv fn compact_ballast_ops(
+    bytes: u64,
+    fill: u64,
+    slot: u32,
+    keep: CompactKeepFirst,
+    move tail: Vec<compiler.BirOp>,
+) -> Vec<compiler.BirOp> {
+    let ops: Vec<compiler.BirOp> = [
+        interp_u(0, 0),
+        interp_u(1, bytes),
+        .Const { dst: 2, value: .Scalar { scalar: .U8, bits: fill } },
+        .BufFilled { dst: 3, count: 1, elem_ty: 2, elem: 2 },
+        .StorePlace { place: interp_root(slot), src: 3 },
+    ]
+    for op in move tail { ops.push(move op) }
+    if keep is .Drop {
+        ops.push(interp_u(3, 0))
+        ops.push(.StorePlace { place: interp_root(slot), src: 0 })
+    }
+    ops
+}
+
+priv fn compact_set_list_enum(mut m: compiler.BirModule) {
+    m.enums = [compiler.BirEnumDef {
+        def: 10,
+        variants: [
+            compiler.BirVariantDef { name: "Nil", fields: [], field_ranges: [] },
+            compiler.BirVariantDef {
+                name: "Cons",
+                fields: [
+                    compiler.BirField { name: "head", ty: 0 },
+                    compiler.BirField { name: "tail", ty: 5 },
+                ],
+                field_ranges: [.None, .None],
+            },
+        ],
+        group: [10],
+    }]
+    m.enum_order = [10]
+}
+
+priv fn compact_assert_cons42(h: Heap, clk: EvalClock, out: Val) fails { Gap } {
+    let .Some(memo_v) = clk.const_memo[0] else { fail Gap { what: "expected memoized const" } }
+    assert heap_id(out)?.raw != heap_id(memo_v)?.raw
+    let .Enum { variant, fields } = heap_try_get(h, heap_id(out)?)? else {
+        fail Gap { what: "expected enum cell" }
+    }
+    assert variant == 1
+    assert eval_bits(fields[0])? == 42
+}
+
+priv fn compact_run_raw(
+    m: compiler.BirModule,
+    budget: Budget,
+    kind: CompactRunKind,
+    trace: CompactTraceMode,
+    left: Option<u64>,
+) -> (Val, u64, Heap, EvalClock, TraceRing) fails { Trap, Gap } {
+    let h = heap_new()
+    let index = eval_callees(m)
+    let EvalRunOpts { hosts, bc, clk } = eval_run_opts_of(m, mut h, EvalRun { budget })
+    clk.rt.program = kind is .Program
+    if left is .Some(n) { clk.left = n }
+    let cap = TraceCapture { ring: TraceRing { on: trace is .On } }
+    let cov = EdgeCoverage {}
+    let deadline = NoDeadline {}
+    let ans = eval_run_loop(
+        m, index, 0, [], mut h, hosts, mut cap, mut bc, mut clk, mut cov, mut deadline, FIBER_SEED,
+    )?
+    let steps = ans.steps
+    (ans.value, steps, h, clk, cap.ring)
+}
+
+priv fn compact_run_full(
+    m: compiler.BirModule,
+    budget: Budget,
+    kind: CompactRunKind,
+    trace: CompactTraceMode,
+    left: Option<u64>,
+) -> (CompactStats, u64, TraceRing) fails { Trap, Gap } {
+    let (value, steps, h, clk, ring) = compact_run_raw(m, budget, kind, trace, left)?
+    let stats = CompactStats {
+        value: eval_bits(value)?,
+        steps,
+        allocs: clk.allocs,
+        heap_bytes: clk.heap_bytes,
+        bytes: clk.bytes,
+        cells: h.cells.len(),
+        copies: heap_copies_total(h),
+    }
+    (stats, clk.left, ring)
+}
+
+priv fn compact_run(
+    m: compiler.BirModule,
+    budget: Budget,
+    kind: CompactRunKind,
+    trace: CompactTraceMode,
+) -> CompactStats fails { Trap, Gap } {
+    let (stats, _, _) = compact_run_full(m, budget, kind, trace, .None)?
+    stats
+}
+
+priv fn compact_run_gap_with(
+    m: compiler.BirModule,
+    budget: Budget,
+    kind: CompactRunKind,
+) -> str fails { Gap } {
+    try {
+        let _ = compact_run_raw(m, budget, kind, .Off, .None)?
+        ""
+    } catch {
+        Gap { what } => what,
+        Trap => fail Gap { what: "unexpected trap" },
+    }
+}
+
+/// Loops `iters` times allocating `BufFilled(count, i)` plus a 1-field record wrapper, dropping
+/// both by overwriting their registers and slot, and summing element 0 of each buffer.
+priv fn compact_churn_module(iters: u64, count: u64) -> compiler.BirModule {
+    // Slots: 0 = i, 1 = sum, 2 = buf.
+    let b0 = interp_block(0, [
+        interp_u(0, 0),
+        interp_u(1, 1),
+        interp_u(2, iters),
+        interp_u(3, count),
+        .StorePlace { place: interp_root(0), src: 0 },
+        .StorePlace { place: interp_root(1), src: 0 },
+    ], .Jump(1))
+    let b1 = interp_block(1, [
+        .LoadPlace { dst: 4, place: interp_root(0) },
+        .Binary { dst: 5, operand_ty: 0, op: .Lt, lhs: 4, rhs: 2 },
+    ], .Branch { cond: 5, then_bb: 2, else_bb: 3, weights: .None })
+    let b2 = interp_block(2, [
+        .BufFilled { dst: 6, count: 3, elem_ty: 0, elem: 4 },
+        .MakeStruct { dst: 7, struct_hash: 0, fields: [6] },
+        .StorePlace { place: interp_root(2), src: 6 },
+        .BufGet { dst: 8, source: .Place(interp_root(2)), index: 0, bounds: .Checked, take: false },
+        .LoadPlace { dst: 9, place: interp_root(1) },
+        .Binary { dst: 10, operand_ty: 0, op: .IntAddWrap, lhs: 9, rhs: 8 },
+        .StorePlace { place: interp_root(1), src: 10 },
+        .Binary { dst: 11, operand_ty: 0, op: .IntAddWrap, lhs: 4, rhs: 1 },
+        .StorePlace { place: interp_root(0), src: 11 },
+    ], .Jump(1))
+    let b3 = interp_block(3, [
+        .LoadPlace { dst: 12, place: interp_root(1) },
+    ], interp_ret(12))
+    let regs: Vec<u32> = [0, 0, 0, 0, 0, 1, 3, 0, 0, 0, 0, 0, 0]
+    let slots: Vec<compiler.BirSlot> = [interp_slot(0, 0), interp_slot(1, 0), interp_slot(2, 3)]
+    let m = interp_module([interp_function(0, [b0, b1, b2, b3], regs, slots, [])])
+    m.types = compact_types()
+    m
+}
+
+/// Allocates a `first`-byte `buf<u8>`, optionally drops it by overwriting its register, then
+/// allocates a `second`-byte `buf<u8>` and returns `second[0]`.
+priv fn compact_two_alloc_module(first: u64, second: u64, keep: CompactKeepFirst) -> compiler.BirModule {
+    let ops: Vec<compiler.BirOp> = [
+        interp_u(0, first),
+        interp_u(1, second),
+        .Const { dst: 2, value: .Scalar { scalar: .U8, bits: 7 } },
+        .Const { dst: 3, value: .Scalar { scalar: .U8, bits: 9 } },
+        .BufFilled { dst: 4, count: 0, elem_ty: 2, elem: 2 },
+    ]
+    if keep is .Drop {
+        ops.push(interp_u(4, 0))
+    }
+    ops.push(.BufFilled { dst: 5, count: 1, elem_ty: 2, elem: 3 })
+    ops.push(.StorePlace { place: interp_root(0), src: 5 })
+    ops.push(interp_u(6, 0))
+    ops.push(.BufGet { dst: 7, source: .Place(interp_root(0)), index: 6, bounds: .Checked, take: false })
+    let b0 = interp_block(0, ops, interp_ret(7))
+    let regs: Vec<u32> = [0, 0, 2, 2, 4, 4, 0, 2]
+    let m = interp_module([interp_function(0, [b0], regs, [interp_slot(0, 4)], [])])
+    m.types = compact_types()
+    m
+}
+
+/// Builds a program combining an exposed `AtomicAddr` word, an older `Prefix` snapshot with
+/// in-place `Diff` updates at the tip, `Bytes` grow/push, a spawned fiber that parks and wakes,
+/// and a short-lived `BufFilled` churn loop.
+priv fn compact_stress_module() -> compiler.BirModule {
+    // Main slots: 0 = i, 1 = sum, 2 = snap (len 2), 3 = buf (len 4), 4 = bytes, 5 = atom, 6 = tmp.
+    let b0 = interp_block(0, [
+        interp_u(0, 0),
+        interp_u(1, 1),
+        interp_u(2, 60),
+        interp_u(3, 32),
+        interp_u(4, 8),
+        interp_u(5, 3),
+        // Spawn child fiber waiting on `a` (r6) and replying through `b` (r7).
+        .RtAlloc { dst: 6, size: 4 },
+        .RtAlloc { dst: 7, size: 4 },
+        .MakeFn { dst: 8, code: 1, captures: [6, 7] },
+        .Call { dst: 9, callee: 2, args: [.ByValue { reg: 8, convention: .Read }] },
+        // Exposed atomic record cell; drop slot reference so only `exposed` roots it.
+        interp_u(10, 11),
+        .MakeStruct { dst: 11, struct_hash: 0, fields: [10] },
+        .StorePlace { place: interp_root(5), src: 11 },
+        .AtomicAddr { dst: 12, place: interp_root(5) },
+        interp_u(11, 0),
+        .StorePlace { place: interp_root(5), src: 0 },
+        // Prefix buffer: keep len-2 snapshot in slot 2, grow slot 3 to len 4.
+        .BufNew { dst: 13, elem_ty: 0 },
+        .StorePlace { place: interp_root(3), src: 13 },
+        interp_u(14, 100),
+        .BufPush { place: interp_root(3), elem: 14 },
+        interp_u(14, 200),
+        .BufPush { place: interp_root(3), elem: 14 },
+        .LoadPlace { dst: 13, place: interp_root(3) },
+        .StorePlace { place: interp_root(2), src: 13 },
+        interp_u(14, 300),
+        .BufPush { place: interp_root(3), elem: 14 },
+        interp_u(14, 400),
+        .BufPush { place: interp_root(3), elem: 14 },
+        // Byte buffer: grow to 16, push one byte.
+        .BufNew { dst: 15, elem_ty: 2 },
+        .StorePlace { place: interp_root(4), src: 15 },
+        interp_u(16, 16),
+        .BufGrowU8 { place: interp_root(4), used: 0, new_cap: 16, bounds: .Checked },
+        .Const { dst: 17, value: .Scalar { scalar: .U8, bits: 5 } },
+        .BufPush { place: interp_root(4), elem: 17 },
+        .StorePlace { place: interp_root(0), src: 0 },
+        .StorePlace { place: interp_root(1), src: 0 },
+    ], .Jump(1))
+    let b1 = interp_block(1, [
+        .LoadPlace { dst: 18, place: interp_root(0) },
+        .Binary { dst: 19, operand_ty: 0, op: .Lt, lhs: 18, rhs: 2 },
+    ], .Branch { cond: 19, then_bb: 2, else_bb: 3, weights: .None })
+    let b2 = interp_block(2, [
+        .BufFilled { dst: 20, count: 3, elem_ty: 0, elem: 18 },
+        .StorePlace { place: interp_root(6), src: 20 },
+        .BufGet { dst: 21, source: .Place(interp_root(6)), index: 0, bounds: .Checked, take: false },
+        // Update index 3 (above every older prefix) so compacted and uncompacted paths both write in place.
+        .BufSet { place: interp_root(3), index: 5, elem: 18, bounds: .Checked, taken: false },
+        .LoadPlace { dst: 22, place: interp_root(1) },
+        .Binary { dst: 22, operand_ty: 0, op: .IntAddWrap, lhs: 22, rhs: 21 },
+        .StorePlace { place: interp_root(1), src: 22 },
+        .Binary { dst: 18, operand_ty: 0, op: .IntAddWrap, lhs: 18, rhs: 1 },
+        .StorePlace { place: interp_root(0), src: 18 },
+    ], .Jump(1))
+    let b3 = interp_block(3, [
+        // Wake child and wait for its reply (42).
+        .AtomicStore { target: .Addr(6), val: 1, width: .U32, order: 2 },
+        .Park { op: .WakeOne, addr: 6, expected: .None },
+        .Park { op: .Wait, addr: 7, expected: .Some(0) },
+        .AtomicLoad { dst: 23, target: .Addr(7), width: .U32, order: 6 },
+        .AtomicLoad { dst: 24, target: .Addr(12), width: .U64, order: 6 },
+        // Write index 2 (above live len-2 snapshot, below pruned len-3 snapshot) to verify copy parity.
+        interp_u(28, 2),
+        interp_u(29, 77),
+        .BufSet { place: interp_root(3), index: 28, elem: 29, bounds: .Checked, taken: false },
+        .PerfCounter { dst: 28, counter: .BufferCopies },
+        .BufGet { dst: 25, source: .Place(interp_root(2)), index: 1, bounds: .Checked, take: false },
+        .BufGet { dst: 26, source: .Place(interp_root(3)), index: 5, bounds: .Checked, take: false },
+        .BufGet { dst: 27, source: .Place(interp_root(4)), index: 16, bounds: .Checked, take: false },
+        .LoadPlace { dst: 22, place: interp_root(1) },
+        .Binary { dst: 22, operand_ty: 0, op: .IntAddWrap, lhs: 22, rhs: 23 },
+        .Binary { dst: 22, operand_ty: 0, op: .IntAddWrap, lhs: 22, rhs: 24 },
+        .Binary { dst: 22, operand_ty: 0, op: .IntAddWrap, lhs: 22, rhs: 25 },
+        .Binary { dst: 22, operand_ty: 0, op: .IntAddWrap, lhs: 22, rhs: 26 },
+        .Binary { dst: 22, operand_ty: 0, op: .IntAddWrap, lhs: 22, rhs: 27 },
+        .Binary { dst: 22, operand_ty: 0, op: .IntAddWrap, lhs: 22, rhs: 28 },
+    ], interp_ret(22))
+    let regs: Vec<u32> = Vec.filled(30, 0)
+    regs[13] = 3
+    regs[15] = 4
+    regs[17] = 2
+    regs[19] = 1
+    regs[20] = 3
+    let slots: Vec<compiler.BirSlot> = [
+        interp_slot(0, 0),
+        interp_slot(1, 0),
+        interp_slot(2, 3),
+        interp_slot(3, 3),
+        interp_slot(4, 4),
+        interp_slot(5, 0),
+        interp_slot(6, 3),
+    ]
+    let main_fn = interp_function(0, [b0, b1, b2, b3], regs, slots, [])
+    let child_ops: Vec<compiler.BirOp> = [
+        .LoadPlace { dst: 0, place: interp_root(0) },
+        .LoadPlace { dst: 1, place: interp_root(1) },
+        interp_u(2, 0),
+        .Park { op: .Wait, addr: 0, expected: .Some(2) },
+        interp_u(3, 42),
+        .AtomicStore { target: .Addr(1), val: 3, width: .U32, order: 2 },
+        .Park { op: .WakeOne, addr: 1, expected: .None },
+    ]
+    let child_params: Vec<compiler.BirParam> = [
+        compiler.BirParam { name: "p0", slot: 0, ty: 0, convention: .Read },
+        compiler.BirParam { name: "p1", slot: 1, ty: 0, convention: .Read },
+    ]
+    let child_fn = interp_function(1, [interp_block(0, child_ops, interp_ret(3))], Vec.filled(4, 0), [interp_slot(0, 0), interp_slot(1, 0)], child_params)
+    let spawn_param: Vec<compiler.BirParam> = [compiler.BirParam { name: "p0", slot: 0, ty: 0, convention: .Read }]
+    let spawn_stub = interp_function(2, [interp_block(0, [], .Trap { kind: .AssertionFailed, origin: .None })], [0], [interp_slot(0, 0)], spawn_param)
+    let m = interp_module([main_fn, child_fn, spawn_stub])
+    m.types = compact_types()
+    m.names = [
+        compiler.BirName { def: 0, name: "demo.main" },
+        compiler.BirName { def: 1, name: "demo.child" },
+        compiler.BirName { def: 2, name: "std.tasks.fiber_spawn" },
+    ]
+    m.refs = interp_refs("demo.main", m.names)
+    m
+}
+
+test "program-mode GC reclaims buffer and record churn past max_bytes" {
+    let m = compact_churn_module(2_000, 100)
+    let stats = compact_run(m, Budget { max_steps: 200_000, max_bytes: 65_536 }, .Program, .Off)?
+    assert stats.value == 1_999_000
+    assert stats.bytes <= 65_536
+    assert stats.cells < 500
+    assert stats.allocs == 2_000
+    assert stats.heap_bytes == 1_600_000
+}
+
+test "const-mode churn stays cumulative and program-mode alloc caps stay monotonic" {
+    let m = compact_churn_module(2_000, 100)
+    let const_budget = Budget { max_steps: 200_000, max_bytes: 65_536 }
+    let const_gap = compact_run_gap_with(m, const_budget, .Const)?
+    assert const_gap.contains("VM byte cap spent")
+
+    let alloc_budget = Budget { max_steps: 200_000, max_allocs: 500, max_bytes: 65_536 }
+    let alloc_gap = compact_run_gap_with(m, alloc_budget, .Program)?
+    assert alloc_gap.contains("VM allocation cap spent")
+
+    let scoped = compact_churn_module(2_000, 100)
+    scoped.functions[0].function.budget = .Some(compiler.BirBudget { max_buffer_copies: .None, max_heap_allocs: .Some(500), max_steps: .None })
+    let trapped_heap = try {
+        let _ = compact_run(scoped, Budget { max_steps: 200_000, max_bytes: 65_536 }, .Program, .Off)?
+        false
+    } catch {
+        Trap { kind, .. } => kind is .HeapBudgetExceeded,
+        Gap { .. } => false,
+    }
+    assert trapped_heap
+}
+
+test "program-mode GC stress matches uncompacted and traced runs deterministically" {
+    let m = compact_stress_module()
+    let expected: u64 = 1_770 + 42 + 11 + 200 + 59 + 5 + 1
+    let wide = compact_run(m, Budget { max_steps: 100_000, max_bytes: VM_MAX_BYTES }, .Program, .Off)?
+    let tight_a = compact_run(m, Budget { max_steps: 100_000, max_bytes: 8_192 }, .Program, .Off)?
+    let tight_b = compact_run(m, Budget { max_steps: 100_000, max_bytes: 8_192 }, .Program, .Off)?
+    let traced = compact_run(m, Budget { max_steps: 100_000, max_bytes: 8_192 }, .Program, .On)?
+    assert wide.value == expected
+    assert wide.copies == 1
+    for (label, s) in [("tight_a", tight_a), ("tight_b", tight_b), ("traced", traced)] {
+        std.test.assert_msg(s.value == wide.value, "${label} value")
+        std.test.assert_msg(s.steps == wide.steps, "${label} steps")
+        std.test.assert_msg(s.allocs == wide.allocs, "${label} allocs")
+        std.test.assert_msg(s.heap_bytes == wide.heap_bytes, "${label} heap_bytes")
+        std.test.assert_msg(s.copies == wide.copies, "${label} copies")
+    }
+    assert tight_a.bytes == tight_b.bytes
+    assert tight_a.cells == tight_b.cells
+    assert tight_a.cells < wide.cells
+}
+
+test "monotonic rt_alloc handles reject use-after-free, double-free, and ABA across compaction and leave" {
+    let (h, clk, f) = compact_raw(65_536, 1)
+    let guard = heap_gc_enter(mut h, clk, heap_mark(h))
+
+    // Free handle 0 and compact to an empty heap.
+    let addr = heap_rt_alloc(mut h, 8, mut clk, f)?
+    let base = (addr >> 32) - 1
+    heap_rt_free(mut h, base, mut clk)?
+    compact_collect(mut h, mut clk, mut f)
+    assert h.cells.len() == 0
+    assert clk.bytes == 0
+    let uaf1 = compact_rt_read_gap(h, base)
+    assert uaf1 == "use after rt_free"
+    let df1 = compact_rt_free_gap(mut h, base, mut clk)
+    assert df1 == "double rt_free"
+
+    // Slide a header-shaped 2-field Record directly into cell 0.
+    let _dead = heap_own(mut h, .Record([.Bits(99)]), mut clk, f)?
+    let shaped = heap_own(mut h, .Record([.Bits(2), .Bits(8)]), mut clk, f)?
+    f.slots[0] = shaped
+    compact_collect(mut h, mut clk, mut f)
+    let slid_id = heap_id(f.slots[0])?
+    assert slid_id.raw == 0
+    assert eval_bits(heap_field(h, f.slots[0], 2, 0)?)? == 2
+    assert eval_bits(heap_field(h, f.slots[0], 2, 1)?)? == 8
+    let uaf2 = compact_rt_read_gap(h, base)
+    assert uaf2 == "use after rt_free"
+    let df2 = compact_rt_free_gap(mut h, base, mut clk)
+    assert df2 == "double rt_free"
+
+    // Drop the record so the heap empties, then allocate a fresh rt_alloc that reuses cell 0.
+    f.slots[0] = .Unit
+    compact_collect(mut h, mut clk, mut f)
+    assert h.cells.len() == 0
+    let addr2 = heap_rt_alloc(mut h, 8, mut clk, f)?
+    let base2 = (addr2 >> 32) - 1
+    assert base2 == base + 1
+    let slot2 = heap_rt_slot_cell(h, base2, 0)?
+    assert slot2.raw == 1
+    assert h.cells.len() == 4
+    let _gap = heap_own(mut h, .Record([.Bits(0)]), mut clk, f)?
+    let target = heap_own(mut h, .Record([.Bits(777)]), mut clk, f)?
+    let target_before = heap_id(target)?.raw
+    heap_atom_write(mut h, slot2, target, mut clk)?
+    compact_collect(mut h, mut clk, mut f)
+    assert heap_rt_block_bytes(h, addr2)? == 8
+    let stored = heap_field(h, .Cell(slot2), 1, 0)?
+    assert heap_id(stored)?.raw < target_before
+    assert eval_bits(heap_field(h, stored, 1, 0)?)? == 777
+    let uaf3 = compact_rt_read_gap(h, base)
+    assert uaf3 == "use after rt_free"
+
+    // The monotonic handle survives heap_gc_leave.
+    heap_gc_leave(mut h, guard)
+    let uaf4 = compact_rt_read_gap(h, base)
+    assert uaf4 == "use after rt_free"
+}
+
+test "rt_alloc reuses compacted cells without padding, rewinds on rollback, and bounds handles" {
+    let (h, clk, f) = compact_raw(65_536, 1)
+    let guard = heap_gc_enter(mut h, clk, heap_mark(h))
+    for i in 0..8 {
+        let a = heap_rt_alloc(mut h, 8, mut clk, f)?
+        assert (a >> 32) == i + 1
+        assert h.cells.len() == 4
+        heap_rt_free(mut h, (a >> 32) - 1, mut clk)?
+        compact_collect(mut h, mut clk, mut f)
+        assert h.cells.len() == 0
+        assert clk.bytes == 0
+    }
+    let mk = heap_mark(h)
+    let ar = heap_rt_alloc(mut h, 8, mut clk, f)?
+    assert h.rt_next_handle == 9
+    assert h.rt_live.len() == 1
+    heap_rollback(mut h, mk)
+    assert h.rt_next_handle == 8
+    assert h.rt_live.len() == 0
+    assert compact_rt_read_gap(h, (ar >> 32) - 1) == "invalid rt_alloc header"
+    h.rt_next_handle = std.u32.MAX - 1
+    let last = heap_rt_alloc(mut h, 8, mut clk, f)?
+    assert (last >> 32) == std.u32.MAX.to_u64()
+    assert h.rt_next_handle == std.u32.MAX
+    let b0 = clk.bytes
+    let a0 = clk.allocs
+    let c0 = h.cells.len()
+    let full = try {
+        let _ = heap_rt_alloc(mut h, 8, mut clk, f)?
+        false
+    } catch {
+        Gap { what } => what == "rt_alloc address exceeds cell address space",
+        Trap { .. } => false,
+    }
+    assert full
+    assert clk.bytes == b0
+    assert clk.allocs == a0
+    assert h.cells.len() == c0
+    heap_gc_leave(mut h, guard)
+}
+
+test "GC preserves deep Diff chains and remaps olders, byte_olders, and byte_newest" {
+    let (h, clk, f) = compact_raw(262_144, 6)
+    let guard = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, guard)
+
+    // Dead prefix so every live cell slides downward.
+    let _d0 = heap_own(mut h, .Record([.Bits(1)]), mut clk, f)?
+    let _d1 = heap_own(mut h, .Record([.Bits(2)]), mut clk, f)?
+
+    // 250-step Diff chain keeping oldest and newest live.
+    let oldest = heap_own(mut h, .Buf([.Bits(10)]), mut clk, f)?
+    let cur = oldest.clone()
+    for i in 1..251 {
+        cur = heap_buf_set(mut h, cur, 0, .Bits(10 + i), .Native, mut clk, f)?
+    }
+    f.slots[0] = oldest
+    f.slots[1] = cur
+
+    // Item bank `olders`: keep len-1 and len-3, drop len-2.
+    let ps = compact_push_prefixes(mut h, [1, 2, 3], [], mut clk, f)?
+    f.slots[2] = ps[0].clone()
+    f.slots[3] = ps[2].clone()
+
+    // Byte bank `byte_olders` and `byte_newest`: keep len-1 and len-3 (newest), drop len-2.
+    let y0 = heap_reserve_empty_bytes(mut h, mut clk, f)?
+    let y1 = heap_buf_push_typed(mut h, y0, .Bits(11), .Byte, mut clk, f)?
+    let y2 = heap_buf_push_typed(mut h, y1, .Bits(22), .Byte, mut clk, f)?
+    let y3 = heap_buf_push_typed(mut h, y2, .Bits(33), .Byte, mut clk, f)?
+    f.slots[4] = y1
+    f.slots[5] = y3
+
+    compact_collect(mut h, mut clk, mut f)
+    let .Buf(old_items) = heap_get(h, heap_id(f.slots[0])?)? else { fail Gap { what: "unexpected shape" } }
+    assert eval_bits(old_items[0])? == 10
+    let .Buf(new_items) = heap_get(h, heap_id(f.slots[1])?)? else { fail Gap { what: "unexpected shape" } }
+    assert eval_bits(new_items[0])? == 260
+
+    let .Prefix { bank: pb, .. } = h.cells[heap_id(f.slots[3])?.raw.to_u64()] else { fail Gap { what: "unexpected shape" } }
+    assert h.olders[pb.raw.to_u64()].len() == 1
+    assert h.olders[pb.raw.to_u64()][0].raw == heap_id(f.slots[2])?.raw
+
+    let .Bytes { bank: yb, .. } = h.cells[heap_id(f.slots[5])?.raw.to_u64()] else { fail Gap { what: "unexpected shape" } }
+    assert h.byte_olders[yb.to_u64()].len() == 1
+    assert h.byte_olders[yb.to_u64()][0].raw == heap_id(f.slots[4])?.raw
+    assert h.byte_newest[yb.to_u64()].raw == heap_id(f.slots[5])?.raw
+
+    // Drop newest byte prefix; `byte_newest` must become `std.u32.MAX`.
+    f.slots[5] = .Unit
+    compact_collect(mut h, mut clk, mut f)
+    let .Bytes { bank: yb2, .. } = h.cells[heap_id(f.slots[4])?.raw.to_u64()] else { fail Gap { what: "unexpected shape" } }
+    assert h.byte_newest[yb2.to_u64()].raw == std.u32.MAX
+    assert heap_read_bytes(h, f.slots[4], 0, 1)? == [11]
+}
+
+test "GC wipes dead Prefix tail to Unit without shrinking bank length" {
+    let (h, clk, f) = compact_raw(65_536, 1)
+    let guard = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, guard)
+
+    let r0 = heap_own(mut h, .Record([.Bits(10)]), mut clk, f)?
+    let r1 = heap_own(mut h, .Record([.Bits(20)]), mut clk, f)?
+    let r2 = heap_own(mut h, .Record([.Bits(30)]), mut clk, f)?
+    let r3 = heap_own(mut h, .Record([.Bits(40)]), mut clk, f)?
+    let r4 = heap_own(mut h, .Record([.Bits(50)]), mut clk, f)?
+    let b0 = heap_reserve_empty_buf(mut h, mut clk, f)?
+    let b1 = heap_buf_push(mut h, b0, r0, mut clk, f)?
+    let b2 = heap_buf_push(mut h, b1, r1, mut clk, f)?
+    let b3 = heap_buf_push(mut h, b2, r2, mut clk, f)?
+    let b4 = heap_buf_push(mut h, b3, r3, mut clk, f)?
+    let _b5 = heap_buf_push(mut h, b4, r4, mut clk, f)?
+    f.slots[0] = b2
+
+    compact_collect(mut h, mut clk, mut f)
+    // Only r0, r1, and b2 survive.
+    assert h.cells.len() == 3
+    let .Prefix { bank, .. } = h.cells[heap_id(f.slots[0])?.raw.to_u64()] else { fail Gap { what: "unexpected shape" } }
+    let bk = bank.raw.to_u64()
+    assert h.banks[bk].len() == 5
+    assert eval_bits(heap_field(h, h.banks[bk][0], 1, 0)?)? == 10
+    assert eval_bits(heap_field(h, h.banks[bk][1], 1, 0)?)? == 20
+    assert h.banks[bk][2] is .Unit
+    assert h.banks[bk][3] is .Unit
+    assert h.banks[bk][4] is .Unit
+}
+
+test "GC moves sealed flags with live cells and rebuilds bank_locked_hint" {
+    let (h, clk, f) = compact_raw(65_536, 1)
+    let guard = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, guard)
+
+    let _dead = heap_own(mut h, .Record([.Bits(1)]), mut clk, f)?
+    let buf = heap_own(mut h, .Buf([.Bits(42)]), mut clk, f)?
+    let old_k = heap_id(buf)?.raw.to_u64()
+    heap_seal_cell(mut h, old_k)
+    f.slots[0] = buf
+
+    compact_collect(mut h, mut clk, mut f)
+    let new_k = heap_id(f.slots[0])?.raw.to_u64()
+    assert new_k == 0
+    assert heap_is_sealed(h, 0)
+    assert !h.bank_locked_unknown
+    assert h.frozen_banks_at == h.frozen
+    assert heap_bank_has_locked(h, BufBank { raw: 0 })
+}
+
+test "GC pins exposed, entry, and frozen cells while rewriting outgoing references" {
+    let (h, clk, f) = compact_raw(65_536, 0)
+    let entry_cell = heap_put(mut h, .Record([.Bits(0)]))
+    let entry_hmk = heap_mark(h)
+    let guard = heap_gc_enter(mut h, clk, entry_hmk)
+    defer heap_gc_leave(mut h, guard)
+
+    let frozen_cell = heap_own(mut h, .Record([.Bits(5)]), mut clk, f)?
+    let _ = heap_freeze(mut h)
+    let _dead_a = heap_own(mut h, .Record([.Bits(1)]), mut clk, f)?
+    let exposed_cell = heap_own(mut h, .Record([.Bits(0)]), mut clk, f)?
+    let exp_id = heap_id(exposed_cell)?
+    heap_expose_cell(mut h, exp_id)?
+    let _dead_b = heap_own(mut h, .Record([.Bits(2)]), mut clk, f)?
+    let target = heap_own(mut h, .Record([.Bits(999)]), mut clk, f)?
+    let target_old = heap_id(target)?.raw
+    heap_atom_write(mut h, exp_id, target.clone(), mut clk)?
+    h.cells[heap_id(entry_cell)?.raw.to_u64()] = .Plain(.Record([target]))
+
+    assert heap_id(entry_cell)?.raw == 0
+    assert heap_id(frozen_cell)?.raw == 1
+    assert target_old == 5
+    compact_collect(mut h, mut clk, mut f)
+    assert eval_bits(heap_field(h, frozen_cell, 1, 0)?)? == 5
+    assert heap_exposed_cell(h, exp_id.raw.to_u64() + 1)?.raw == exp_id.raw
+    let from_exp = heap_field(h, .Cell(exp_id), 1, 0)?
+    let from_entry = heap_field(h, entry_cell, 1, 0)?
+    assert heap_id(from_exp)?.raw == 2
+    assert heap_id(from_entry)?.raw == heap_id(from_exp)?.raw
+    assert eval_bits(heap_field(h, from_exp, 1, 0)?)? == 999
+}
+
+test "GC respects ArenaSave floor, tombstones dead cells, and refunds restored arena banks" {
+    let (h, clk, f) = compact_raw(65_536, 1)
+    let guard = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, guard)
+
+    let _dead_below = heap_alloc_record_fill(mut h, 10, .Bits(3), "limit", mut clk, f)?
+    let mark = heap_cell_count(h)
+    heap_arena_save(mut h)
+    let _dead_above = heap_own(mut h, .Record([.Bits(4)]), mut clk, f)?
+    let slice = heap_arena_alloc(mut h, 64, .Bits(7), mut clk, f)?
+    f.slots[0] = slice
+
+    compact_collect(mut h, mut clk, mut f)
+    assert h.cells.len() >= mark
+    let .Plain(.Record(tomb_fields)) = h.cells[0] else { fail Gap { what: "expected tombstone record" } }
+    assert tomb_fields.len() == 0
+    assert h.gc.cell_billed[0] <= heap_cell_bytes(0)
+    let .View { base, .. } = h.cells[heap_id(f.slots[0])?.raw.to_u64()] else { fail Gap { what: "unexpected shape" } }
+    assert base.raw.to_u64() >= mark
+    let .Prefix { bank, kind: .Arena } = h.cells[base.raw.to_u64()] else { fail Gap { what: "unexpected shape" } }
+    let bytes_before_restore = clk.bytes
+
+    assert heap_arena_restore(mut h, mark)?
+    assert h.banks[bank.raw.to_u64()].len() == 0
+    compact_collect(mut h, mut clk, mut f)
+    let .View { base: base2, .. } = h.cells[heap_id(f.slots[0])?.raw.to_u64()] else { fail Gap { what: "unexpected shape" } }
+    let .Prefix { bank: bank2, .. } = h.cells[base2.raw.to_u64()] else { fail Gap { what: "unexpected shape" } }
+    assert h.gc.bank_billed[bank2.raw.to_u64()] == EMPTY_BUF_BYTES
+    assert clk.bytes < bytes_before_restore
+}
+
+test "GC skips during const_stack and roots const_memo, harness cells, and parked fibers" {
+    let (h, clk, f) = compact_raw(65_536, 0)
+    let guard = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, guard)
+    let stack: Vec<EvalResume> = []
+    let fib = Fibers {}
+
+    let _dead = heap_own(mut h, .Record([.Bits(0)]), mut clk, f)?
+    clk.const_stack.push(0)
+    h.gc.next_bytes = 1
+    assert !heap_gc_due(h, clk, 0)
+    heap_gc_collect(mut h, mut clk, mut f, mut stack, mut fib)
+    assert h.cells.len() == 1
+    clk.const_stack.clear()
+
+    let memo_v = heap_own(mut h, .Record([.Bits(11)]), mut clk, f)?
+    let ft_v = heap_own(mut h, .Record([.Bits(12)]), mut clk, f)?
+    let fr_v = heap_own(mut h, .Record([.Bits(13)]), mut clk, f)?
+    let ct_v = heap_own(mut h, .Record([.Bits(14)]), mut clk, f)?
+    let cr_v = heap_own(mut h, .Record([.Bits(15)]), mut clk, f)?
+    let park_v = heap_own(mut h, .Record([.Bits(16)]), mut clk, f)?
+    let fib_slot_v = heap_own(mut h, .Record([.Bits(17)]), mut clk, f)?
+    let fib_caller_v = heap_own(mut h, .Record([.Bits(18)]), mut clk, f)?
+    let done_v = heap_own(mut h, .Record([.Bits(19)]), mut clk, f)?
+
+    clk.const_memo = [.Some(memo_v)]
+    fib.harness_tape = .Some(heap_id(ft_v)?)
+    fib.harness_rng = .Some(heap_id(fr_v)?)
+    clk.harness_tape = .Some(heap_id(ct_v)?)
+    clk.harness_rng = .Some(heap_id(cr_v)?)
+    fib.cur = 0
+    fib.all = [
+        VmFiber { state: .Ready, f: compact_empty_frame() },
+        VmFiber {
+            state: .Parked { cell: heap_id(park_v)?.raw, wake_ns: .Some(50) },
+            f: eval_frame_with([], [fib_slot_v], 0, 0),
+            stack: [EvalResume { caller: eval_frame_with([], [fib_caller_v], 0, 0), pc: EvalPc {}, dst: 0, has_args: false }],
+        },
+        VmFiber { state: .Done, f: eval_frame_with([], [done_v], 0, 0) },
+    ]
+
+    heap_gc_collect(mut h, mut clk, mut f, mut stack, mut fib)
+    assert h.cells.len() == 8
+    let .Some(mv) = clk.const_memo[0] else { fail Gap { what: "unexpected shape" } }
+    assert eval_bits(heap_field(h, mv, 1, 0)?)? == 11
+    let .Some(ft) = fib.harness_tape else { fail Gap { what: "unexpected shape" } }
+    assert eval_bits(heap_field(h, .Cell(ft), 1, 0)?)? == 12
+    let .Some(fr) = fib.harness_rng else { fail Gap { what: "unexpected shape" } }
+    assert eval_bits(heap_field(h, .Cell(fr), 1, 0)?)? == 13
+    let .Some(ct) = clk.harness_tape else { fail Gap { what: "unexpected shape" } }
+    assert eval_bits(heap_field(h, .Cell(ct), 1, 0)?)? == 14
+    let .Some(cr) = clk.harness_rng else { fail Gap { what: "unexpected shape" } }
+    assert eval_bits(heap_field(h, .Cell(cr), 1, 0)?)? == 15
+    let .Parked { cell: pc_raw, wake_ns } = fib.all[1].state else { fail Gap { what: "unexpected shape" } }
+    assert wake_ns == .Some(50)
+    assert eval_bits(heap_field(h, .Cell(CellId { raw: pc_raw }), 1, 0)?)? == 16
+    assert eval_bits(heap_field(h, fib.all[1].f.slots[0], 1, 0)?)? == 17
+    assert eval_bits(heap_field(h, fib.all[1].stack[0].caller.slots[0], 1, 0)?)? == 18
+}
+
+test "heap_rollback restores billing tables exactly, nested enter pauses, and bill_log drains" {
+    let (h, clk, f) = compact_raw(65_536, 2)
+    let entry_hmk = heap_mark(h)
+    let guard = heap_gc_enter(mut h, clk, entry_hmk)
+    defer heap_gc_leave(mut h, guard)
+
+    let buf = heap_own(mut h, .Buf([.Bits(1)]), mut clk, f)?
+    let empty_bytes = heap_reserve_empty_bytes(mut h, mut clk, f)?
+    f.slots[0] = buf.clone()
+    f.slots[1] = empty_bytes.clone()
+    assert compact_billed_sum(h) <= clk.bytes
+
+    let snap_cells = h.gc.cell_billed.clone()
+    let snap_banks = h.gc.bank_billed.clone()
+    let snap_bytes = h.gc.byte_billed.clone()
+    let snap_log = h.gc.bill_log.len()
+    let hmk = heap_mark(h)
+    let cmk = eval_clock_mark(clk)
+
+    let pushed = heap_buf_push(mut h, buf, .Bits(2), mut clk, f)?
+    let long_str = Val.Str { s: "01234567890123456789012345678901" }
+    let _updated = heap_buf_set(mut h, pushed, 1, long_str, .Native, mut clk, f)?
+    let _rec = heap_own(mut h, .Record([.Bits(9)]), mut clk, f)?
+    let _grown = heap_grow_bytes(mut h, empty_bytes, 0, 16, mut clk, f)?
+    assert compact_billed_sum(h) <= clk.bytes
+    assert h.gc.bill_log.len() > snap_log
+
+    heap_rollback(mut h, hmk)
+    eval_clock_restore(mut clk, move cmk)
+    assert h.gc.cell_billed == snap_cells
+    assert h.gc.bank_billed == snap_banks
+    assert h.gc.byte_billed == snap_bytes
+    assert h.gc.bill_log.len() == snap_log
+    assert compact_billed_sum(h) <= clk.bytes
+
+    // Nested enter pauses collection while keeping billing aligned.
+    h.gc.next_bytes = 1
+    let inner = heap_gc_enter(mut h, clk, entry_hmk)
+    assert h.gc.mode is .Paused
+    let inner2 = heap_gc_enter(mut h, clk, entry_hmk)
+    assert inner2 is .Inactive
+    let _paused_dead = heap_own(mut h, .Record([.Bits(55)]), mut clk, f)?
+    let before_paused = h.cells.len()
+    assert h.gc.cell_billed.len() == before_paused
+    assert !heap_gc_due(h, clk, 0)
+    assert !heap_gc_can_retry_at(h, clk, clk.steps, clk.bytes)
+    compact_collect(mut h, mut clk, mut f)
+    assert h.cells.len() == before_paused
+
+    // `bill_log` stays intact while paused and drains at the slow-path safe-point when `.On`.
+    for _i in 0..GC_BILL_LOG_DRAIN {
+        h.gc.bill_log.push(.Bill { target: .Cell, index: 0, delta: 0 })
+    }
+    let noop_m = interp_module([interp_function(0, [interp_block(0, [interp_u(0, 1)], interp_ret(0))], [0], [], [])])
+    let noop_idx = eval_callees(noop_m)
+    let noop_bc = bc_new(noop_m)
+    let noop_cov = EdgeCoverage {}
+    let noop_dl = NoDeadline {}
+    clk.trace.on = true
+    let nf1 = eval_frame_with([.Unit], [], 0, 0)
+    let npc1 = EvalPc {}
+    let _ = vm_run_fn(noop_m, noop_m.functions[0].function, noop_idx, meta_hosts_empty(), 0, mut nf1, mut npc1, mut h, mut clk, mut noop_cov, mut noop_bc, mut noop_dl)?
+    assert h.gc.bill_log.len() >= GC_BILL_LOG_DRAIN
+
+    heap_gc_leave(mut h, inner2)
+    assert h.gc.mode is .Paused
+    heap_gc_leave(mut h, inner)
+    assert h.gc.mode is .On
+    assert h.gc.next_bytes == 1
+    h.gc.next_bytes = NO_LIMIT
+    let nf2 = eval_frame_with([.Unit], [], 0, 0)
+    let npc2 = EvalPc {}
+    let _ = vm_run_fn(noop_m, noop_m.functions[0].function, noop_idx, meta_hosts_empty(), 0, mut nf2, mut npc2, mut h, mut clk, mut noop_cov, mut noop_bc, mut noop_dl)?
+    assert h.gc.bill_log.len() == 0
+
+    compact_collect(mut h, mut clk, mut f)
+    assert compact_billed_sum(h) <= clk.bytes
+}
+
+test "GC threshold collection and byte-cap retry handle large single-shot alloc and anti-thrash always advances" {
+    // 10 KiB sits below initial `next_bytes` (12 KiB), so only 1-shot retry frees it before 40 KiB.
+    let m_below = compact_two_alloc_module(10_240, 40_960, .Drop)
+    let s_below = compact_run(m_below, Budget { max_steps: 1_000, max_bytes: 49_152 }, .Program, .Off)?
+    assert s_below.value == 9
+
+    // 15 KiB garbage + 40 KiB alloc in a 48 KiB cap succeeds.
+    let m_drop = compact_two_alloc_module(15_360, 40_960, .Drop)
+    let s_drop = compact_run(m_drop, Budget { max_steps: 1_000, max_bytes: 49_152 }, .Program, .Off)?
+    assert s_drop.value == 9
+
+    // 20 KiB live + 40 KiB alloc in a 48 KiB cap fails cleanly without looping.
+    let m_live = compact_two_alloc_module(20_480, 40_960, .Keep)
+    let live_budget = Budget { max_steps: 1_000, max_bytes: 49_152 }
+    let live_gap = compact_run_gap_with(m_live, live_budget, .Program)?
+    assert live_gap.contains("VM byte cap spent")
+
+    // Anti-thrash for `bytes_max` in 1..=3.
+    let tiny_caps: Vec<u64> = [1, 2, 3]
+    for cap in tiny_caps {
+        let (h, clk, f) = compact_raw(cap, 0)
+        let g = heap_gc_enter(mut h, clk, heap_mark(h))
+        for used in 0..(cap + 1) {
+            clk.bytes = used
+            compact_collect(mut h, mut clk, mut f)
+            let live = heap_used_bytes(clk, 0)
+            if live < cap {
+                assert h.gc.next_bytes > live
+                assert h.gc.next_bytes <= cap
+            } else {
+                assert h.gc.next_bytes == NO_LIMIT
+            }
+        }
+        heap_gc_leave(mut h, g)
+    }
+
+    // Anti-thrash under monotonic live growth.
+    let (h, clk, f) = compact_raw(1_024, 0)
+    let g = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, g)
+    let collected: u64 = 0
+    for i in 0..32 {
+        let v = heap_own(mut h, .Record([.Bits(i)]), mut clk, f)?
+        f.slots.push(v)
+        if heap_gc_due(h, clk, 0) {
+            compact_collect(mut h, mut clk, mut f)
+            collected += 1
+            let live = heap_used_bytes(clk, 0)
+            if live < 1_024 {
+                assert h.gc.next_bytes > live
+                assert h.gc.next_bytes <= 1_024
+            } else {
+                assert h.gc.next_bytes == NO_LIMIT
+            }
+        }
+    }
+    assert collected > 0
+}
+
+priv fn compact_assert_full_refund(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, before: u64) {
+    assert clk.bytes > before
+    assert compact_billed_sum(h) == clk.bytes
+    compact_collect(mut h, mut clk, mut f)
+    assert clk.bytes == before
+}
+
+test "GC refunds 100 percent of BufFilled, clone_cell_mode, and clone_array_repeat string bytes" {
+    let m = interp_module([])
+    // 0 = Str, 1 = View(Str), 2 = Tuple([Str]), 3 = Tuple([Str, View(Str)]).
+    m.types = [.Str, .View(0), .Tuple([0]), .Tuple([0, 1])]
+    let (h, clk, f) = compact_raw(65_536, 1)
+    let guard = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, guard)
+
+    let text = std.text.repeat("x", 25)
+    let owned = Val.Str { s: text.clone(), cap: str_usable_cap(25) }
+    let borrowed = Val.Str { s: text, cap: 0 }
+
+    // BufFilled of 4 owned 25-byte strings.
+    let before_str = clk.bytes
+    let memo_s = Map.new()
+    let cs = seq_slot_cost(m, h, owned, 0, true, 0, mut memo_s)?
+    let sb_s = seq_cap_mul(cs.bytes, 4)
+    let sa_s = seq_cap_mul(std.u64.saturating_sub(cs.allocs, cs.boxes), 4)
+    let _bf_str = heap_fill_buf_typed(m, mut h, .Value, owned, 0, 4, sb_s, sa_s, mut clk, f)?
+    compact_assert_full_refund(mut h, mut clk, mut f, before_str)
+
+    // BufFilled of 4 records each holding an owned 25-byte string.
+    let rec_one = heap_own(mut h, .Record([owned.clone()]), mut clk, f)?
+    f.slots[0] = rec_one.clone()
+    let before_rec = clk.bytes
+    let memo_r = Map.new()
+    let cr = seq_slot_cost(m, h, rec_one, 2, true, 0, mut memo_r)?
+    let sb_r = seq_cap_mul(cr.bytes, 4)
+    let sa_r = seq_cap_mul(std.u64.saturating_sub(cr.allocs, cr.boxes), 4)
+    let _bf_rec = heap_fill_buf_typed(m, mut h, .Value, rec_one, 2, 4, sb_r, sa_r, mut clk, f)?
+    compact_assert_full_refund(mut h, mut clk, mut f, before_rec)
+
+    // heap_clone_cell_mode of a record with an owned 25-byte string + a kept borrowed 25-byte string.
+    let pair = heap_own(mut h, .Record([owned.clone(), borrowed]), mut clk, f)?
+    f.slots[0] = pair
+    compact_collect(mut h, mut clk, mut f)
+    let before_clone = clk.bytes
+    let pair_id = heap_id(f.slots[0])?
+    let _cloned = heap_clone_cell_mode(m, mut h, pair_id, 3, BC_CLONE_STR, mut clk, f)?
+    compact_assert_full_refund(mut h, mut clk, mut f, before_clone)
+
+    // heap_clone_array_repeat for both an owned string leaf and the owned+borrowed record.
+    let _rep_str = heap_clone_array_repeat(m, mut h, 3, owned, 0, BC_CLONE_STR, "limit", mut clk, f)?
+    compact_assert_full_refund(mut h, mut clk, mut f, before_clone)
+
+    let live_pair = f.slots[0].clone()
+    let _rep_rec = heap_clone_array_repeat(m, mut h, 3, live_pair, 3, BC_CLONE_STR, "limit", mut clk, f)?
+    compact_assert_full_refund(mut h, mut clk, mut f, before_clone)
+
+    // tape_detach_rebuild credits its precharged estimate and refunds it on GC.
+    let tape_src = heap_id(f.slots[0])?
+    let tape_memo: Map<u64, CellId> = Map.new()
+    let rebuilt = tape_detach_rebuild(mut h, tape_src, tape_memo, mut clk, f)?
+    assert rebuilt is .Some
+    // heap_own promoted both 25-byte strings to Val.StrRef, so tape_detach_rebuild shares them.
+    assert clk.bytes == before_clone + 64 + 2 * 32
+    compact_assert_full_refund(mut h, mut clk, mut f, before_clone)
+}
+
+test "GC preserves buffer-copy accounting and rollback across pruned olders" {
+    // Push twice into empty Vec, drop len-1 snapshot, GC, write index 0 -> 1 copy (matches uncompacted).
+    let (h, clk, f) = compact_raw(65_536, 1)
+    let g = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, g)
+
+    f.slots[0] = compact_push_tip(mut h, [10, 20], [], mut clk, f)?
+    compact_collect(mut h, mut clk, mut f)
+
+    let (hu, clku, fu) = compact_raw(65_536, 0)
+    let pu2 = compact_push_tip(mut hu, [10, 20], [], mut clku, fu)?
+
+    // With max_copies = 0, both compacted and uncompacted reject writing index 0 with Gap.
+    let tip = f.slots[0].clone()
+    compact_assert_set_copies_once(mut h, tip, 0, 99, mut clk, f)?
+    compact_assert_set_copies_once(mut hu, pu2, 0, 99, mut clku, fu)?
+
+    // BufFilled(5) -> push to 6 -> GC -> pop to 5 -> write index 0 gives 0 copies.
+    let m = interp_module([])
+    m.types = compact_types()
+    let (h5, clk5, f5) = compact_raw(65_536, 1)
+    let g5 = heap_gc_enter(mut h5, clk5, heap_mark(h5))
+    defer heap_gc_leave(mut h5, g5)
+    let b5 = heap_fill_buf_typed(m, mut h5, .Value, .Bits(1), 0, 5, 0, 0, mut clk5, f5)?
+    let b6 = heap_buf_push(mut h5, b5, .Bits(2), mut clk5, f5)?
+    f5.slots[0] = b6
+    compact_collect(mut h5, mut clk5, mut f5)
+    let popped5 = heap_buf_truncate(mut h5, f5.slots[0].clone(), 5, mut clk5, f5)?
+    let _ = heap_buf_set(mut h5, popped5, 0, .Bits(7), .Native, mut clk5, f5)?
+    assert h5.total_copies == 0
+
+    // [] -> push 3 -> GC -> rollback restores pruned_banks.olders; then pop to 2 -> write 1 (0 copies), write 0 (1 copy).
+    let (h3, clk3, f3) = compact_raw(65_536, 1)
+    let g3 = heap_gc_enter(mut h3, clk3, heap_mark(h3))
+    defer heap_gc_leave(mut h3, g3)
+    f3.slots[0] = compact_push_tip(mut h3, [1, 2, 3], [], mut clk3, f3)?
+    compact_collect(mut h3, mut clk3, mut f3)
+    let .Prefix { bank: qb, .. } = h3.cells[heap_id(f3.slots[0])?.raw.to_u64()] else { fail Gap { what: "unexpected shape" } }
+    let qbk = qb.raw.to_u64()
+    assert heap_floor_peek(h3, qbk) == 2
+
+    let rmk = heap_mark(h3)
+    let rcmk = eval_clock_mark(clk3)
+    let snap = seq_buf_trunc_snap(h3, f3.slots[0].clone(), rmk.cells, 1)
+    let _ = heap_buf_truncate(mut h3, f3.slots[0].clone(), 1, mut clk3, f3)?
+    assert heap_floor_peek(h3, qbk) == 0
+    seq_buf_trunc_restore(mut h3, move snap)
+    heap_rollback(mut h3, rmk)
+    eval_clock_restore(mut clk3, move rcmk)
+    assert heap_floor_peek(h3, qbk) == 2
+
+    let popped2 = heap_buf_truncate(mut h3, f3.slots[0].clone(), 2, mut clk3, f3)?
+    let after1 = heap_buf_set(mut h3, popped2, 1, .Bits(22), .Native, mut clk3, f3)?
+    assert h3.total_copies == 0
+    let _ = heap_buf_set(mut h3, after1, 0, .Bits(11), .Native, mut clk3, f3)?
+    assert h3.total_copies == 1
+}
+
+test "GC does not refund empty non-arena bank while a Diff snapshot retains its string" {
+    let big = std.text.repeat("a", 1_024)
+    let (h, clk, f) = compact_raw(4_096, 0)
+    let g = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, g)
+
+    let v0 = heap_reserve_empty_buf(mut h, mut clk, f)?
+    let snap = heap_buf_push(mut h, v0, .Str { s: big.clone() }, mut clk, f)?
+    let _empty_tip = heap_buf_truncate(mut h, snap, 0, mut clk, f)?
+    f.slots.push(snap)
+    compact_collect(mut h, mut clk, mut f)
+    assert clk.bytes >= 1_024
+
+    // Repeating retained popped 1 KiB snapshots hits the byte cap instead of leaking past bytes_max.
+    let hit_cap = false
+    for _i in 0..8 {
+        let ok = try {
+            let b0 = heap_reserve_empty_buf(mut h, mut clk, f)?
+            let b1 = heap_buf_push(mut h, b0, .Str { s: big.clone() }, mut clk, f)?
+            let _t = heap_buf_truncate(mut h, b1, 0, mut clk, f)?
+            f.slots.push(b1)
+            true
+        } catch {
+            Gap { what } => {
+                assert what.contains("VM byte cap spent")
+                false
+            }
+            Trap { .. } => fail Gap { what: "unexpected trap" },
+        }
+        if !ok {
+            hit_cap = true
+            break
+        }
+        compact_collect(mut h, mut clk, mut f)
+    }
+    assert hit_cap
+
+    // Dropping all retained snapshots refunds the banks and their string bytes in full.
+    f.slots.clear()
+    compact_collect(mut h, mut clk, mut f)
+    assert clk.bytes == 0
+}
+
+test "GC charges stranded ArenaSave tombstones and moved-from holes out of refund" {
+    let (h, clk, f) = compact_raw(64, 0)
+    let g = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, g)
+
+    let prev_bytes: u64 = 0
+    let hit_cap = false
+    for _i in 0..16 {
+        let ok = try {
+            let _s = heap_arena_alloc(mut h, 1, .Bits(1), mut clk, f)?
+            true
+        } catch {
+            Gap { what } => {
+                assert what.contains("VM byte cap spent")
+                false
+            }
+            Trap { .. } => fail Gap { what: "unexpected trap" },
+        }
+        if !ok {
+            hit_cap = true
+            break
+        }
+        heap_arena_save(mut h)
+        compact_collect(mut h, mut clk, mut f)
+        assert clk.bytes > prev_bytes
+        prev_bytes = clk.bytes
+    }
+    assert hit_cap
+
+    // Moved-from hole stranded below a pinned exposed cell retains heap_cell_bytes(0) from refund.
+    let (hp, clkp, fp) = compact_raw(4_096, 1)
+    let gp = heap_gc_enter(mut hp, clkp, heap_mark(hp))
+    defer heap_gc_leave(mut hp, gp)
+    let _dead = heap_alloc_record_fill(mut hp, 10, .Bits(0), "limit", mut clkp, fp)?
+    let live = heap_own(mut hp, .Record([.Bits(7)]), mut clkp, fp)?
+    let pin = heap_own(mut hp, .Record([.Bits(8)]), mut clkp, fp)?
+    heap_expose_cell(mut hp, heap_id(pin)?)?
+    fp.slots[0] = live
+    compact_collect(mut hp, mut clkp, mut fp)
+    assert heap_id(fp.slots[0])?.raw == 0
+    assert hp.gc.cell_billed[1] == heap_cell_bytes(0)
+    assert compact_billed_sum(hp) == clkp.bytes
+}
+
+priv fn compact_at_cap_module(keep: CompactKeepFirst) -> compiler.BirModule {
+    let ops = compact_ballast_ops(1_024, 3, 0, keep, [
+        // Slow-path no-op grow hits heap_gc_due while the 1,024-byte buffer is live, setting next_bytes = NO_LIMIT.
+        .BufGrowU8 { place: interp_root(0), used: 1, new_cap: 1, bounds: .Checked },
+    ])
+    ops.push(.MakeStruct { dst: 4, struct_hash: 0, fields: [0] })
+    ops.push(interp_u(5, 5))
+    let cm = interp_module([interp_function(0, [interp_block(0, ops, interp_ret(5))], [0, 0, 2, 4, 0, 0], [interp_slot(0, 4)], [])])
+    cm.types = compact_types()
+    cm
+}
+
+test "GC byte-cap retry handles non-inline strings, projected writable BufSlice, no-op grow, and at-cap MakeStruct" {
+    let s100 = std.text.repeat("z", 100)
+    let str_types = compact_types_with([
+        .Str, .Buf(5), .Slice(5), .Array { elem: 5, len: 10 }, .Tuple([4]),
+    ])
+
+    // 1. BufFilled of ten 100-byte literal strings (1,080 B) after 200 B dead (below 300 B threshold).
+    let bf_ops: Vec<compiler.BirOp> = [
+        interp_u(0, 200),
+        .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 1 } },
+        .BufFilled { dst: 2, count: 0, elem_ty: 2, elem: 1 },
+        interp_u(2, 0),
+        interp_u(3, 10),
+        .StrConst { dst: 4, value: s100.clone() },
+        .BufFilled { dst: 5, count: 3, elem_ty: 5, elem: 4 },
+        interp_u(6, 1),
+    ]
+    let m_bf = interp_module([interp_function(0, [interp_block(0, bf_ops, interp_ret(6))], [0, 2, 4, 0, 5, 6, 0], [], [])])
+    m_bf.types = str_types.clone()
+    let s_bf = compact_run(m_bf, Budget { max_steps: 1_000, max_bytes: 1_200 }, .Program, .Off)?
+    assert s_bf.value == 1
+
+    // 2a. ArenaAllocSlice of ten 100-byte literal strings (1,080 B) after 200 B dead.
+    let ar_ops: Vec<compiler.BirOp> = [
+        interp_u(0, 200),
+        .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 1 } },
+        .BufFilled { dst: 2, count: 0, elem_ty: 2, elem: 1 },
+        interp_u(2, 0),
+        interp_u(3, 10),
+        .StrConst { dst: 4, value: s100.clone() },
+        .ArenaAllocSlice { dst: 5, elem_ty: 5, len: 3, init: 4 },
+        interp_u(6, 2),
+    ]
+    let m_ar = interp_module([interp_function(0, [interp_block(0, ar_ops, interp_ret(6))], [0, 2, 4, 0, 5, 7, 0], [], [])])
+    m_ar.types = str_types.clone()
+    let s_ar = compact_run(m_ar, Budget { max_steps: 1_000, max_bytes: 1_200 }, .Program, .Off)?
+    assert s_ar.value == 2
+
+    // 2b. MakeArrayRepeat of ten 100-byte literal strings (1,096 B) after 200 B dead.
+    let mr_ops: Vec<compiler.BirOp> = [
+        interp_u(0, 200),
+        .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 1 } },
+        .BufFilled { dst: 2, count: 0, elem_ty: 2, elem: 1 },
+        interp_u(2, 0),
+        .StrConst { dst: 3, value: s100 },
+        .MakeArrayRepeat { dst: 4, elem_ty: 5, len: 10, elem: 3 },
+        interp_u(5, 3),
+    ]
+    let m_mr = interp_module([interp_function(0, [interp_block(0, mr_ops, interp_ret(5))], [0, 2, 4, 5, 8, 0], [], [])])
+    m_mr.types = str_types.clone()
+    let s_mr = compact_run(m_mr, Budget { max_steps: 1_000, max_bytes: 1_200 }, .Program, .Off)?
+    assert s_mr.value == 3
+
+    // 3. Projected writable BufSlice s.0[0..1] over 100-byte buf<u8> (274 B < 280 B threshold; needs 888 B).
+    let proj_place = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 4 }] }
+    let ws_ops: Vec<compiler.BirOp> = [
+        interp_u(0, 150),
+        .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 4 } },
+        .BufFilled { dst: 2, count: 0, elem_ty: 2, elem: 1 },
+        interp_u(2, 0),
+        interp_u(3, 100),
+        .BufFilled { dst: 4, count: 3, elem_ty: 2, elem: 1 },
+        .MakeTuple { dst: 5, ty: 9, elems: [4] },
+        .StorePlace { place: interp_root(0), src: 5 },
+        interp_u(6, 0),
+        interp_u(7, 1),
+        .BufSlice { dst: 8, elem_ty: 2, place: proj_place, start: 6, end: 7, writable: true, bounds: .Checked },
+        interp_u(9, 4),
+    ]
+    let m_ws = interp_module([interp_function(0, [interp_block(0, ws_ops, interp_ret(9))], [0, 2, 4, 0, 4, 9, 0, 0, 0, 0], [interp_slot(0, 9)], [])])
+    m_ws.types = str_types.clone()
+    let s_ws = compact_run(m_ws, Budget { max_steps: 1_000, max_bytes: 1_120 }, .Program, .Off)?
+    assert s_ws.value == 4
+
+    // 4. In-capacity no-op BufGrowU8 at cap does not trigger GC.
+    let m_ng = interp_module([interp_function(0, [interp_block(0, [.BufGrowU8 { place: interp_root(0), used: 0, new_cap: 1, bounds: .Checked }], interp_ret(0))], [0, 0], [interp_slot(0, 4)], [])])
+    m_ng.types = str_types
+    let (hg, clkg, _) = compact_raw(64, 0)
+    let gg = heap_gc_enter(mut hg, clkg, heap_mark(hg))
+    defer heap_gc_leave(mut hg, gg)
+    let fg = eval_frame_with([.Bits(64), .Bits(64)], [.Unit], 0, 0)
+    fg.slots[0] = heap_fill_buf_typed(m_ng, mut hg, .Byte, .Bits(0), 2, 64, 0, 0, mut clkg, fg)?
+    hg.gc.next_bytes = NO_LIMIT
+    let (_, ng_gcs) = compact_drive_fn(m_ng, mut fg, mut hg, mut clkg)?
+    assert ng_gcs == 0
+
+    // 5. At-cap 1,024-byte buffer: force GC while live (next_bytes == NO_LIMIT), then drop vs keep before MakeStruct.
+    let s_cap_drop = compact_run(compact_at_cap_module(.Drop), Budget { max_steps: 1_000, max_bytes: 1_024 }, .Program, .Off)?
+    assert s_cap_drop.value == 5
+
+    let cap_budget = Budget { max_steps: 1_000, max_bytes: 1_024 }
+    let cap_keep_gap = compact_run_gap_with(compact_at_cap_module(.Keep), cap_budget, .Program)?
+    assert cap_keep_gap == "VM byte cap spent (1024)"
+
+    // 6. Fast-path push and pop stay unlogged (0 bill_log entries).
+    let (hf, clkf, ff) = compact_raw(4_096, 0)
+    let gf = heap_gc_enter(mut hf, clkf, heap_mark(hf))
+    defer heap_gc_leave(mut hf, gf)
+    let fb0 = heap_reserve_empty_buf(mut hf, mut clkf, ff)?
+    let .Some(fb1) = heap_buf_push_fast(mut hf, heap_id(fb0)?, .Bits(1), false, mut clkf) else { fail Gap { what: "expected fast push" } }
+    let .Some(fb2) = heap_buf_push_fast(mut hf, heap_id(fb1)?, .Bits(2), false, mut clkf) else { fail Gap { what: "expected fast push" } }
+    assert heap_buf_pop_fast(mut hf, heap_id(fb2)?, mut clkf) is .Some
+    assert hf.gc.bill_log.len() == 0
+}
+
+priv fn compact_drive_fn(
+    m: compiler.BirModule,
+    mut f: EvalFrame,
+    mut h: Heap,
+    mut clk: EvalClock,
+) -> (Val, u64) fails { Trap, Gap } {
+    let bc = bc_new(m)
+    let index = eval_callees(m)
+    let pc = EvalPc {}
+    let stack: Vec<EvalResume> = []
+    let fib = Fibers {}
+    let cap = TraceCapture { ring: TraceRing { on: clk.trace.on } }
+    let cov = EdgeCoverage {}
+    let dl = NoDeadline {}
+    let gcs: u64 = 0
+    loop {
+        let step = vm_run_fn(m, m.functions[0].function, index, meta_hosts_empty(), 0, mut f, mut pc, mut h, mut clk, mut cov, mut bc, mut dl)?
+        match move step {
+            .Return { value, .. } => break (value, gcs),
+            .Gc => {
+                heap_gc_collect(mut h, mut clk, mut f, mut stack, mut fib)
+                gcs += 1
+            }
+            .Swap { a, b, origin } => {
+                let _ = heap_gc_swap_step(m, a, b, origin, mut f, pc, mut stack, mut fib, mut h, mut clk, mut cap)?
+            }
+            .Call | .Fiber | .Interrupt => fail Gap { what: "unexpected eval step" },
+        }
+    }
+}
+
+priv fn compact_drive_gap(
+    m: compiler.BirModule,
+    mut f: EvalFrame,
+    mut h: Heap,
+    mut clk: EvalClock,
+) -> str fails { Gap } {
+    try {
+        let _ = compact_drive_fn(m, mut f, mut h, mut clk)?
+        ""
+    } catch {
+        Gap { what } => what,
+        Trap => fail Gap { what: "unexpected trap" },
+    }
+}
+
+priv fn compact_assert_no_gc(
+    m: compiler.BirModule,
+    mut f: EvalFrame,
+    mut h: Heap,
+    mut clk: EvalClock,
+) fails { Trap, Gap } {
+    h.gc.next_bytes = NO_LIMIT
+    h.gc.last_step = 0
+    clk.steps = 5
+    let cells = h.cells.len()
+    let (_, gcs) = compact_drive_fn(m, mut f, mut h, mut clk)?
+    assert gcs == 0
+    assert h.gc.last_step == 0
+    assert h.cells.len() == cells
+}
+
+test "GC retries owned BufGet and counted MakeTuple clones on byte cap" {
+    // 0 = U64, 1 = Bool, 2 = U8, 3 = Buf(0), 4 = Buf(2), 5 = Buf(4), 6 = Tuple([4, 4]).
+    let types = compact_types_with([.Buf(4), .Tuple([4, 4])])
+
+    // 1. Non-taking BufGet cloning an owned buf<u8> element at cap (next_bytes == NO_LIMIT).
+    let bg_ops: Vec<compiler.BirOp> = [
+        .BufGet { dst: 1, source: .Place(interp_root(0)), index: 0, bounds: .Checked, take: false },
+    ]
+    let m_bg = interp_module([interp_function(0, [interp_block(0, bg_ops, interp_ret(1))], [0, 4], [interp_slot(0, 5), interp_slot(1, 4)], [])])
+    m_bg.types = types.clone()
+    for keep in [CompactKeepFirst.Drop, CompactKeepFirst.Keep] {
+        let (h, clk, _) = compact_raw(720, 0)
+        let g = heap_gc_enter(mut h, clk, heap_mark(h))
+        defer heap_gc_leave(mut h, g)
+        let f = eval_frame_with([.Bits(0), .Unit], [.Unit, .Unit], 0, 0)
+        let inner = heap_fill_buf_typed(m_bg, mut h, .Byte, .Bits(7), 2, 200, 0, 0, mut clk, f)?
+        let outer = heap_own(mut h, .Buf([inner]), mut clk, f)?
+        let junk = heap_fill_buf_typed(m_bg, mut h, .Byte, .Bits(1), 2, 512, 0, 0, mut clk, f)?
+        assert clk.bytes == 720
+        f.slots[0] = outer
+        f.slots[1] = junk
+        compact_collect(mut h, mut clk, mut f)
+        assert h.gc.next_bytes == NO_LIMIT
+        clk.steps = 1
+        if keep is .Drop { f.slots[1] = .Unit }
+        if keep is .Drop {
+            let (out, gcs) = compact_drive_fn(m_bg, mut f, mut h, mut clk)?
+            assert gcs == 1
+            assert heap_buf_len(h, out)? == 200
+            assert eval_bits(heap_buf_at(h, out, 0)?)? == 7
+        } else {
+            assert compact_drive_gap(m_bg, mut f, mut h, mut clk)? == "VM byte cap spent (720)"
+        }
+    }
+
+    // 2. Counted MakeTuple([r, r]) with owned buf<u8> when 32 B are free below next_bytes.
+    let mt_ops: Vec<compiler.BirOp> = [
+        .MakeTuple { dst: 1, ty: 6, elems: [0, 0] },
+    ]
+    let m_mt = interp_module([interp_function(0, [interp_block(0, mt_ops, interp_ret(1))], [4, 6], [interp_slot(0, 4)], [])])
+    m_mt.types = types
+    m_mt.functions[0].function.counted = .Some(r3_counted_single(2, 1, 1, .None, .None))
+    let mt_cap: u64 = 200 + 1_024 + 32
+    for keep in [CompactKeepFirst.Drop, CompactKeepFirst.Keep] {
+        let (h, clk, _) = compact_raw(mt_cap, 0)
+        let g = heap_gc_enter(mut h, clk, heap_mark(h))
+        defer heap_gc_leave(mut h, g)
+        let f = eval_frame_with([.Unit, .Unit], [.Unit], 0, 0)
+        let inner = heap_fill_buf_typed(m_mt, mut h, .Byte, .Bits(9), 2, 200, 0, 0, mut clk, f)?
+        let junk = heap_fill_buf_typed(m_mt, mut h, .Byte, .Bits(2), 2, 1_024, 0, 0, mut clk, f)?
+        assert clk.bytes == mt_cap - 32
+        eval_put(mut f, 0, move inner)
+        if keep is .Keep { f.slots[0] = junk }
+        h.gc.next_bytes = mt_cap
+        if keep is .Drop {
+            let (out, gcs) = compact_drive_fn(m_mt, mut f, mut h, mut clk)?
+            assert gcs == 1
+            let first = heap_field(h, out, 2, 0)?
+            let second = heap_field(h, out, 2, 1)?
+            assert heap_id(first)?.raw != heap_id(second)?.raw
+            assert eval_bits(heap_buf_at(h, second, 0)?)? == 9
+        } else {
+            assert compact_drive_gap(m_mt, mut f, mut h, mut clk)? == "VM byte cap spent ($mt_cap)"
+        }
+    }
+}
+
+test "zero-alloc ops at byte cap do not trigger GC" {
+    let types = compact_types_with([.Str])
+
+    // 1. Zero-capture MakeStackFn.
+    let m_sf = interp_module([interp_function(0, [interp_block(0, [.MakeStackFn { dst: 0, code: 0, captures: [] }], interp_ret(0))], [0], [], [])])
+    m_sf.types = types.clone()
+    let (h1, clk1, _) = compact_raw(64, 0)
+    let g1 = heap_gc_enter(mut h1, clk1, heap_mark(h1))
+    defer heap_gc_leave(mut h1, g1)
+    let f1 = eval_frame_with([.Unit], [], 0, 0)
+    let _dead1 = heap_fill_buf_typed(m_sf, mut h1, .Byte, .Bits(1), 2, 64, 0, 0, mut clk1, f1)?
+    compact_assert_no_gc(m_sf, mut f1, mut h1, mut clk1)?
+
+    // 2. Movable StrPush into an empty cap == 0 root slot.
+    let m_sp = interp_module([interp_function(0, [interp_block(0, [.StrPush { place: interp_root(0), src: 0 }], interp_ret(1))], [5, 0], [interp_slot(0, 5)], [])])
+    m_sp.types = types.clone()
+    m_sp.functions[0].function.counted = .Some(r3_counted_single(2, 1, 1, .Some((0, 0)), .None))
+    let (h2, clk2, _) = compact_raw(64, 0)
+    let g2 = heap_gc_enter(mut h2, clk2, heap_mark(h2))
+    defer heap_gc_leave(mut h2, g2)
+    let moved_text = std.text.repeat("m", 40)
+    let f2 = eval_frame_with([.Str { s: moved_text.clone(), cap: 0 }, .Bits(0)], [.Str { s: "", cap: 0 }], 0, 0)
+    let _dead2 = heap_fill_buf_typed(m_sp, mut h2, .Byte, .Bits(2), 2, 64, 0, 0, mut clk2, f2)?
+    compact_assert_no_gc(m_sp, mut f2, mut h2, mut clk2)?
+    let .Str { s: got_s, .. } = f2.slots[0] else { fail Gap { what: "expected moved string" } }
+    assert got_s == moved_text
+
+    // 3. No-op BufGrowU8 within existing capacity.
+    let m_gr = interp_module([interp_function(0, [interp_block(0, [.BufGrowU8 { place: interp_root(0), used: 0, new_cap: 1, bounds: .Checked }], interp_ret(0))], [0, 0], [interp_slot(0, 4)], [])])
+    m_gr.types = types
+    let (h3, clk3, _) = compact_raw(64, 0)
+    let g3 = heap_gc_enter(mut h3, clk3, heap_mark(h3))
+    defer heap_gc_leave(mut h3, g3)
+    let f3 = eval_frame_with([.Bits(32), .Bits(32)], [.Unit], 0, 0)
+    f3.slots[0] = heap_fill_buf_typed(m_gr, mut h3, .Byte, .Bits(3), 2, 32, 0, 0, mut clk3, f3)?
+    let _dead3 = heap_fill_buf_typed(m_gr, mut h3, .Byte, .Bits(4), 2, 32, 0, 0, mut clk3, f3)?
+    compact_assert_no_gc(m_gr, mut f3, mut h3, mut clk3)?
+}
+
+test "GC retries SwapPlaces on second store for flat-projected and dual-projected places" {
+    let types = compact_types_with([.Tuple([0]), .Tuple([5])])
+
+    // 1. Flat `a` + projected `b`: rollback must restore `a` before retrying so `b.0` gets 11, not 22.
+    let pb = compiler.BirPlace { root: 1, projections: [.Field { field_idx: 0, field_ty: 0 }] }
+    let m_fp = interp_module([interp_function(0, [interp_block(0, [.SwapPlaces { a: interp_root(0), b: pb }], interp_ret(0))], [0], [interp_slot(0, 0), interp_slot(1, 5), interp_slot(2, 4)], [])])
+    m_fp.types = types.clone()
+    for keep in [CompactKeepFirst.Drop, CompactKeepFirst.Keep] {
+        let (h, clk, _) = compact_raw(224, 0)
+        let g = heap_gc_enter(mut h, clk, heap_mark(h))
+        defer heap_gc_leave(mut h, g)
+        let f = eval_frame_with([.Bits(0)], [.Bits(11), .Unit, .Unit], 0, 0)
+        f.slots[1] = heap_own(mut h, .Record([.Bits(22)]), mut clk, f)?
+        let junk = heap_fill_buf_typed(m_fp, mut h, .Byte, .Bits(0), 2, 200, 0, 0, mut clk, f)?
+        assert clk.bytes == 224
+        if keep is .Keep { f.slots[2] = junk }
+        h.gc.next_bytes = NO_LIMIT
+        if keep is .Drop {
+            let (_, gcs) = compact_drive_fn(m_fp, mut f, mut h, mut clk)?
+            assert gcs == 1
+            assert eval_bits(f.slots[0])? == 22
+            assert eval_bits(heap_field(h, f.slots[1], 1, 0)?)? == 11
+        } else {
+            assert compact_drive_gap(m_fp, mut f, mut h, mut clk)? == "VM byte cap spent (224)"
+        }
+    }
+
+    // 2. Dual-projected `a` + `b` holding heap cells: first store fits, second store triggers GC while rooting `va`.
+    let pa = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 5 }] }
+    let pb2 = compiler.BirPlace { root: 1, projections: [.Field { field_idx: 0, field_ty: 5 }] }
+    let m_dp = interp_module([interp_function(0, [interp_block(0, [.SwapPlaces { a: pa, b: pb2 }], interp_ret(0))], [0], [interp_slot(0, 6), interp_slot(1, 6), interp_slot(2, 4), interp_slot(3, 6)], [])])
+    m_dp.types = types
+    let dp_cap: u64 = 4 * 24 + 200 + 24
+    for keep in [CompactKeepFirst.Drop, CompactKeepFirst.Keep] {
+        let (h, clk, _) = compact_raw(dp_cap, 0)
+        let g = heap_gc_enter(mut h, clk, heap_mark(h))
+        defer heap_gc_leave(mut h, g)
+        let f = eval_frame_with([.Bits(0)], [.Unit, .Unit, .Unit, .Unit], 0, 0)
+        // Allocate junk first so `ra` and `rb` actually slide to lower indices during GC.
+        let junk = heap_fill_buf_typed(m_dp, mut h, .Byte, .Bits(0), 2, 200, 0, 0, mut clk, f)?
+        let ra = heap_own(mut h, .Record([.Bits(11)]), mut clk, f)?
+        let rb = heap_own(mut h, .Record([.Bits(22)]), mut clk, f)?
+        let oa = heap_own(mut h, .Record([ra]), mut clk, f)?
+        let ob = heap_own(mut h, .Record([rb]), mut clk, f)?
+        assert clk.bytes == dp_cap - 24
+        f.slots[0] = oa.clone()
+        f.slots[1] = ob
+        if keep is .Keep {
+            f.slots[2] = junk
+            f.slots[3] = oa
+        }
+        h.gc.next_bytes = NO_LIMIT
+        if keep is .Drop {
+            let _ = compact_drive_fn(m_dp, mut f, mut h, mut clk)?
+            let got_a = heap_field(h, f.slots[0], 1, 0)?
+            let got_b = heap_field(h, f.slots[1], 1, 0)?
+            assert eval_bits(heap_field(h, got_a, 1, 0)?)? == 22
+            assert eval_bits(heap_field(h, got_b, 1, 0)?)? == 11
+        } else {
+            assert compact_drive_gap(m_dp, mut f, mut h, mut clk)? == "VM byte cap spent ($dp_cap)"
+        }
+    }
+}
+
+test "GC retry unwinds baked LoadConstDef memo and does not duplicate trace Step" {
+    let m = interp_module([interp_function(0, [interp_block(0, [.LoadConstDef { dst: 0, def_hash: 5 }], interp_ret(0))], [5], [], [])])
+    m.types = compact_types_with([.Enum(10)])
+    compact_set_list_enum(mut m)
+    m.baked = [
+        .Scalar { scalar: .U64, bits: 42 },
+        .Enum { def: 10, variant: "Nil", fields: [] },
+        .Enum {
+            def: 10,
+            variant: "Cons",
+            fields: [
+                compiler.BirConstField { name: "head", value: 0 },
+                compiler.BirConstField { name: "tail", value: 1 },
+            ],
+        },
+    ]
+    let init = interp_function(5, [interp_block(0, [], interp_ret(0))], [0], [], [])
+    m.consts = [compiler.BirConstDef { def: 5, ty: 5, init_fn: init.function, value: .None, blob: .None, baked: .Some(.Value(2)) }]
+    m.functions[0].function.counted = .Some(r3_counted_single(1, 0, 1, .None, .None))
+
+    // Measure exact bytes `eval_const_shared` bills before `eval_clone_const_cells` runs.
+    let hm = heap_new()
+    let clkm = eval_clock(m, Budget { max_steps: 1_000, max_bytes: 4_096 }, .None, Reach {})
+    let fm = eval_frame_with([.Unit], [], 0, 0)
+    let _ = eval_const_shared(m, 5, mut hm, fm, mut clkm)?
+    let const_bytes = clkm.bytes
+    assert const_bytes > 0
+
+    let h = heap_new()
+    let cap_bytes = 512 + const_bytes
+    let clk = eval_clock(m, Budget { max_steps: 1_000, max_bytes: cap_bytes }, .None, Reach {})
+    clk.rt.program = true
+    clk.trace.on = true
+    let mk = heap_mark(h)
+    let g = heap_gc_enter(mut h, clk, mk)
+    defer heap_gc_leave(mut h, g)
+    let f = eval_frame_with([.Unit], [], 0, 0)
+    let _junk = heap_fill_buf_typed(m, mut h, .Byte, .Bits(0), 2, 512, 0, 0, mut clk, f)?
+    h.gc.next_bytes = NO_LIMIT
+
+    let index = eval_callees(m)
+    let bc = bc_new(m)
+    let pc = EvalPc {}
+    let cov = EdgeCoverage {}
+    let dl = NoDeadline {}
+    let first = vm_run_fn(m, m.functions[0].function, index, meta_hosts_empty(), 0, mut f, mut pc, mut h, mut clk, mut cov, mut bc, mut dl)?
+    assert first is .Gc
+    assert clk.const_memo[0] is .None
+    assert clk.const_phase[0] is .Cold
+    assert clk.const_fresh.len() == 0
+    assert clk.bytes == 512
+    assert clk.steps == 0
+    let written_before = clk.trace.written
+    assert written_before == 1
+
+    compact_collect(mut h, mut clk, mut f)
+    assert clk.bytes == 0
+
+    let second = vm_run_fn(m, m.functions[0].function, index, meta_hosts_empty(), 0, mut f, mut pc, mut h, mut clk, mut cov, mut bc, mut dl)?
+    let .Return { value: out, .. } = move second else { fail Gap { what: "expected return after retry" } }
+    let step_events: u64 = 0
+    for ev in clk.trace.events {
+        if ev.kind is .Step { step_events += 1 }
+    }
+    assert step_events == 1
+    assert clk.trace.written == written_before
+    compact_assert_cons42(h, clk, out)?
+}
+
+test "GC preserves heap_share_slice parity for pruned older Prefix" {
+    let (h, clk, f) = compact_raw(65_536, 1)
+    let g = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, g)
+    f.slots[0] = compact_push_tip(mut h, [10, 20], [], mut clk, f)?
+    compact_collect(mut h, mut clk, mut f)
+
+    let (hu, clku, fu) = compact_raw(65_536, 0)
+    let pu2 = compact_push_tip(mut hu, [10, 20], [], mut clku, fu)?
+
+    heap_copies_bound(mut h, Budget { max_steps: 100_000, max_copies: 0 })
+    heap_copies_bound(mut hu, Budget { max_steps: 100_000, max_copies: 0 })
+    let tip = f.slots[0].clone()
+    let _sv = heap_share_slice(mut h, tip, mut clk, f)?
+    let _svu = heap_share_slice(mut hu, pu2, mut clku, fu)?
+    let after = compact_set_no_copy(mut h, tip, 0, 99, mut clk, f)?
+    let after_u = compact_set_no_copy(mut hu, pu2, 0, 99, mut clku, fu)?
+    assert eval_bits(heap_buf_at(h, after, 1)?)? == 20
+    assert eval_bits(heap_buf_at(hu, after_u, 1)?)? == 20
+}
+
+test "GC preserves locked-snapshot parity for pruned byte, arena, view, and empty-older cells" {
+    // (a) Sealed dead older byte prefix y2 forces copy on write to index 1 of y3.
+    let (hb, clkb, fb) = compact_raw(65_536, 1)
+    let gb = heap_gc_enter(mut hb, clkb, heap_mark(hb))
+    defer heap_gc_leave(mut hb, gb)
+    let y0 = heap_reserve_empty_bytes(mut hb, mut clkb, fb)?
+    let y1 = heap_buf_push_typed(mut hb, y0, .Bits(1), .Byte, mut clkb, fb)?
+    let y2 = heap_buf_push_typed(mut hb, y1, .Bits(2), .Byte, mut clkb, fb)?
+    let y3 = heap_buf_push_typed(mut hb, y2, .Bits(3), .Byte, mut clkb, fb)?
+    heap_seal_cell(mut hb, heap_id(y2)?.raw.to_u64())
+    fb.slots[0] = y3
+    compact_collect(mut hb, mut clkb, mut fb)
+
+    let (hbu, clkbu, fbu) = compact_raw(65_536, 0)
+    let yu0 = heap_reserve_empty_bytes(mut hbu, mut clkbu, fbu)?
+    let yu1 = heap_buf_push_typed(mut hbu, yu0, .Bits(1), .Byte, mut clkbu, fbu)?
+    let yu2 = heap_buf_push_typed(mut hbu, yu1, .Bits(2), .Byte, mut clkbu, fbu)?
+    let yu3 = heap_buf_push_typed(mut hbu, yu2, .Bits(3), .Byte, mut clkbu, fbu)?
+    heap_seal_cell(mut hbu, heap_id(yu2)?.raw.to_u64())
+
+    let ytip = fb.slots[0].clone()
+    compact_assert_set_copies_once(mut hb, ytip, 1, 9, mut clkb, fb)?
+    compact_assert_set_copies_once(mut hbu, yu3, 1, 9, mut clkbu, fbu)?
+
+    // (b) Sealed dead non-empty subview of a live arena view forces copy-out and blocks arena restore.
+    let (ha, clka, fa) = compact_raw(65_536, 1)
+    let ga = heap_gc_enter(mut ha, clka, heap_mark(ha))
+    defer heap_gc_leave(mut ha, ga)
+    let av = heap_arena_alloc(mut ha, 3, .Bits(5), mut clka, fa)?
+    let sub = heap_reserve_view(mut ha, av, 0, 2, mut clka, fa)?
+    heap_seal_cell(mut ha, heap_id(sub)?.raw.to_u64())
+    fa.slots[0] = av
+    compact_collect(mut ha, mut clka, mut fa)
+
+    let (hau, clkau, fau) = compact_raw(65_536, 0)
+    let avu = heap_arena_alloc(mut hau, 3, .Bits(5), mut clkau, fau)?
+    let subu = heap_reserve_view(mut hau, avu, 0, 2, mut clkau, fau)?
+    heap_seal_cell(mut hau, heap_id(subu)?.raw.to_u64())
+
+    let live_av = fa.slots[0].clone()
+    let aw = heap_buf_set(mut ha, live_av, 0, .Bits(77), .Native, mut clka, fa)?
+    let awu = heap_buf_set(mut hau, avu, 0, .Bits(77), .Native, mut clkau, fau)?
+    assert eval_bits(heap_buf_at(ha, live_av, 0)?)? == 5
+    assert eval_bits(heap_buf_at(hau, avu, 0)?)? == 5
+    assert eval_bits(heap_buf_at(ha, aw, 0)?)? == 77
+    assert eval_bits(heap_buf_at(hau, awu, 0)?)? == 77
+    assert ha.total_copies == hau.total_copies
+    assert !heap_arena_restore(mut ha, 0)?
+    assert !heap_arena_restore(mut hau, 0)?
+    assert eval_bits(heap_buf_at(ha, live_av, 1)?)? == 5
+
+    // (c) Sealed dead View of a live Fixed tip: owner writes in place (0 copies), sibling sees lock.
+    let (hv, clkv, fv) = compact_raw(65_536, 2)
+    let gv = heap_gc_enter(mut hv, clkv, heap_mark(hv))
+    defer heap_gc_leave(mut hv, gv)
+    let vtip = heap_own(mut hv, .Buf([.Bits(1), .Bits(2)]), mut clkv, fv)?
+    let .Prefix { bank: vb0, .. } = hv.cells[heap_id(vtip)?.raw.to_u64()] else { fail Gap { what: "expected prefix" } }
+    let sib = heap_entry(mut hv, .Prefix { bank: vb0, kind: .Fixed(2) }, 0)
+    let dv = heap_reserve_view(mut hv, vtip, 0, 2, mut clkv, fv)?
+    heap_seal_cell(mut hv, heap_id(dv)?.raw.to_u64())
+    fv.slots[0] = vtip
+    fv.slots[1] = sib
+    compact_collect(mut hv, mut clkv, mut fv)
+    let live_tip = fv.slots[0].clone()
+    let .Prefix { bank: vb1, .. } = hv.cells[heap_id(live_tip)?.raw.to_u64()] else { fail Gap { what: "expected prefix" } }
+    assert heap_bank_has_locked_other(hv, heap_id(fv.slots[1])?.raw.to_u64(), vb1, 0)
+    heap_copies_bound(mut hv, Budget { max_steps: 100_000, max_copies: 0 })
+    let _ = heap_buf_set(mut hv, live_tip, 0, .Bits(42), .Native, mut clkv, fv)?
+    assert hv.total_copies == 0
+
+    // Sealed dead length-0 older in h.olders blocks in-place shrink to 0.
+    let (hz, clkz, fz) = compact_raw(65_536, 1)
+    let gz = heap_gc_enter(mut hz, clkz, heap_mark(hz))
+    defer heap_gc_leave(mut hz, gz)
+    let z0 = heap_reserve_empty_buf(mut hz, mut clkz, fz)?
+    let z1 = heap_buf_push(mut hz, z0, .Bits(1), mut clkz, fz)?
+    let z0_cap = heap_buf_truncate(mut hz, z1, 0, mut clkz, fz)?
+    let z1_tip = heap_buf_push(mut hz, z0_cap, .Bits(2), mut clkz, fz)?
+    heap_seal_cell(mut hz, heap_id(z0_cap)?.raw.to_u64())
+    fz.slots[0] = z1_tip
+    compact_collect(mut hz, mut clkz, mut fz)
+    let zk = heap_id(fz.slots[0])?.raw.to_u64()
+    let .Prefix { bank: zbank, .. } = hz.cells[zk] else { fail Gap { what: "expected prefix" } }
+    assert heap_has_locked_older(hz, zbank.raw.to_u64(), 0, .Items)
+    assert !heap_prefix_can_shrink_in_place(hz, zk, zbank, 1, 0)
+    let _ = heap_buf_truncate(mut hz, fz.slots[0].clone(), 0, mut clkz, fz)?
+    assert hz.banks[zbank.raw.to_u64()].len() == 1
+}
+
+test "GC keeps billing bounded across repeated push, pop, truncate, copy_bytes, and str overwrite" {
+    // (a1) 200 scalar push/pop cycles on one live capacity-bearing item vector.
+    let (hs, clks, fs) = compact_raw(512, 1)
+    let gs = heap_gc_enter(mut hs, clks, heap_mark(hs))
+    defer heap_gc_leave(mut hs, gs)
+    let s0 = heap_reserve_empty_buf(mut hs, mut clks, fs)?
+    let s1 = heap_buf_push(mut hs, s0, .Bits(0), mut clks, fs)?
+    fs.slots[0] = heap_buf_truncate(mut hs, s1, 0, mut clks, fs)?
+    compact_collect(mut hs, mut clks, mut fs)
+    let s_after_20: u64 = 0
+    for i in 0..200 {
+        let cur = fs.slots[0].clone()
+        let p = heap_buf_push(mut hs, cur, .Bits(i), mut clks, fs)?
+        fs.slots[0] = heap_buf_truncate(mut hs, p, 0, mut clks, fs)?
+        if (i + 1) % 4 == 0 {
+            compact_collect(mut hs, mut clks, mut fs)
+        }
+        if i == 19 { s_after_20 = clks.bytes }
+    }
+    assert clks.bytes == s_after_20
+    assert compact_billed_sum(hs) == clks.bytes
+
+    // (a2) 200 non-inline str push/pop cycles on one live capacity-bearing item vector.
+    let big128 = std.text.repeat("s", 128)
+    let (ht, clkt, ft) = compact_raw(1_024, 1)
+    let gt = heap_gc_enter(mut ht, clkt, heap_mark(ht))
+    defer heap_gc_leave(mut ht, gt)
+    let t0 = heap_reserve_empty_buf(mut ht, mut clkt, ft)?
+    let t1 = heap_buf_push(mut ht, t0, .Str { s: big128.clone() }, mut clkt, ft)?
+    ft.slots[0] = heap_buf_truncate(mut ht, t1, 0, mut clkt, ft)?
+    compact_collect(mut ht, mut clkt, mut ft)
+    let t_after_20: u64 = 0
+    for i in 0..200 {
+        let cur = ft.slots[0].clone()
+        let p = heap_buf_push(mut ht, cur, .Str { s: big128.clone() }, mut clkt, ft)?
+        ft.slots[0] = heap_buf_truncate(mut ht, p, 0, mut clkt, ft)?
+        if (i + 1) % 2 == 0 {
+            compact_collect(mut ht, mut clkt, mut ft)
+        }
+        if i == 19 { t_after_20 = clkt.bytes }
+    }
+    assert clkt.bytes == t_after_20
+    assert clkt.bytes < 512
+
+    // (b) Repeated 3-push + multi-element heap_buf_truncate reusing at[0].
+    let big64 = std.text.repeat("t", 64)
+    let (hm, clkm, fm) = compact_raw(2_048, 1)
+    let gm = heap_gc_enter(mut hm, clkm, heap_mark(hm))
+    defer heap_gc_leave(mut hm, gm)
+    let m0 = heap_reserve_empty_buf(mut hm, mut clkm, fm)?
+    let m1 = heap_buf_push(mut hm, m0, .Bits(1), mut clkm, fm)?
+    fm.slots[0] = heap_buf_truncate(mut hm, m1, 0, mut clkm, fm)?
+    compact_collect(mut hm, mut clkm, mut fm)
+    let m_after_10: u64 = 0
+    for i in 0..100 {
+        let c0 = fm.slots[0].clone()
+        let c1 = heap_buf_push(mut hm, c0, .Str { s: big64.clone() }, mut clkm, fm)?
+        let c2 = heap_buf_push(mut hm, c1, .Str { s: big64.clone() }, mut clkm, fm)?
+        let c3 = heap_buf_push(mut hm, c2, .Str { s: big64.clone() }, mut clkm, fm)?
+        fm.slots[0] = heap_buf_truncate(mut hm, c3, 0, mut clkm, fm)?
+        compact_collect(mut hm, mut clkm, mut fm)
+        if i == 9 { m_after_10 = clkm.bytes }
+    }
+    assert clkm.bytes == m_after_10
+
+    // (c) Rooted Diff holding a popped 512 B string stays billed until the Diff is dropped.
+    let big512 = std.text.repeat("d", 512)
+    let (hd, clkd, fd) = compact_raw(2_048, 2)
+    let gd = heap_gc_enter(mut hd, clkd, heap_mark(hd))
+    defer heap_gc_leave(mut hd, gd)
+    let d0 = heap_reserve_empty_buf(mut hd, mut clkd, fd)?
+    let d_snap = heap_buf_push(mut hd, d0, .Str { s: big512 }, mut clkd, fd)?
+    let d_tip = heap_buf_truncate(mut hd, d_snap, 0, mut clkd, fd)?
+    fd.slots[0] = d_tip
+    fd.slots[1] = d_snap
+    compact_collect(mut hd, mut clkd, mut fd)
+    assert clkd.bytes >= 512
+    fd.slots[1] = .Unit
+    compact_collect(mut hd, mut clkd, mut fd)
+    assert clkd.bytes < 256
+
+    // (d1) Repeated writable-view heap_buf_copy_bytes stays bounded via transient_billed.
+    let (hc, clkc, fc) = compact_raw(2_048, 2)
+    let gc_ = heap_gc_enter(mut hc, clkc, heap_mark(hc))
+    defer heap_gc_leave(mut hc, gc_)
+    let mod_c = interp_module([])
+    mod_c.types = compact_types()
+    fc.slots[0] = heap_arena_alloc(mut hc, 64, .Bits(0), mut clkc, fc)?
+    fc.slots[1] = heap_fill_buf_typed(mod_c, mut hc, .Byte, .Bits(5), 2, 64, 0, 0, mut clkc, fc)?
+    compact_collect(mut hc, mut clkc, mut fc)
+    let c_after_12: u64 = 0
+    for i in 0..100 {
+        let dst = fc.slots[0].clone()
+        let src = fc.slots[1].clone()
+        let res = heap_buf_copy_bytes(mut hc, dst, src, 0, 0, 64, .Native, mut clkc, fc)?
+        assert res is .None
+        if (i + 1) % 4 == 0 {
+            compact_collect(mut hc, mut clkc, mut fc)
+        }
+        if i == 11 { c_after_12 = clkc.bytes }
+    }
+    assert clkc.bytes == c_after_12
+
+    // (d2) Repeated in-place Bytes extend + truncate stays bounded via transient_billed.
+    let (hx, clkx, fx) = compact_raw(2_048, 2)
+    let gx = heap_gc_enter(mut hx, clkx, heap_mark(hx))
+    defer heap_gc_leave(mut hx, gx)
+    let x_full = heap_fill_buf_typed(mod_c, mut hx, .Byte, .Bits(0), 2, 16, 0, 0, mut clkx, fx)?
+    fx.slots[0] = heap_buf_truncate(mut hx, x_full, 0, mut clkx, fx)?
+    fx.slots[1] = heap_fill_buf_typed(mod_c, mut hx, .Byte, .Bits(8), 2, 16, 0, 0, mut clkx, fx)?
+    compact_collect(mut hx, mut clkx, mut fx)
+    let x_after_10: u64 = 0
+    for i in 0..200 {
+        let dst = fx.slots[0].clone()
+        let src = fx.slots[1].clone()
+        let .Some(ext) = heap_buf_copy_bytes(mut hx, dst, src, 0, 0, 16, .Native, mut clkx, fx)? else { fail Gap { what: "expected extended bytes" } }
+        fx.slots[0] = heap_buf_truncate(mut hx, ext, 0, mut clkx, fx)?
+        compact_collect(mut hx, mut clkx, mut fx)
+        if i == 9 { x_after_10 = clkx.bytes }
+    }
+    assert clkx.bytes == x_after_10
+
+    // (e) Repeated in-place non-inline str overwrite on a live Fixed prefix stays bounded.
+    let (hw, clkw, fw) = compact_raw(1_024, 1)
+    let gw = heap_gc_enter(mut hw, clkw, heap_mark(hw))
+    defer heap_gc_leave(mut hw, gw)
+    fw.slots[0] = heap_own(mut hw, .Buf([.Str { s: big128.clone() }]), mut clkw, fw)?
+    let w_after_10: u64 = 0
+    for i in 0..100 {
+        let cur = fw.slots[0].clone()
+        fw.slots[0] = heap_buf_set(mut hw, cur, 0, .Str { s: big128.clone() }, .Native, mut clkw, fw)?
+        if (i + 1) % 2 == 0 {
+            compact_collect(mut hw, mut clkw, mut fw)
+        }
+        if i == 9 { w_after_10 = clkw.bytes }
+    }
+    assert clkw.bytes == w_after_10
+    assert clkw.bytes < 512
+}
+
+test "GC best-effort tombstone top-up exhausts refund without over-refunding" {
+    let (h, clk, f) = compact_raw(1_024, 0)
+    let g = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, g)
+
+    let _s = heap_arena_alloc(mut h, 1, .Bits(7), mut clk, f)?
+    assert clk.bytes == 8
+    heap_arena_save(mut h)
+    compact_collect(mut h, mut clk, mut f)
+    assert h.cells.len() == 2
+    assert clk.bytes == 8
+    assert h.gc.cell_billed[0] + h.gc.cell_billed[1] == 8
+    assert h.gc.cell_billed[0] <= heap_cell_bytes(0)
+    assert h.gc.cell_billed[1] <= heap_cell_bytes(0)
+    assert compact_billed_sum(h) == 8
+}
+
+test "paused GC logs fast-path push and pop for billing and pruned-metadata rollback" {
+    let (h, clk, f) = compact_raw(4_096, 1)
+    let mk = heap_mark(h)
+    let g = heap_gc_enter(mut h, clk, mk)
+    defer heap_gc_leave(mut h, g)
+
+    f.slots[0] = compact_push_tip(mut h, [1, 2], [], mut clk, f)?
+    compact_collect(mut h, mut clk, mut f)
+    assert heap_gc_pruned_floor(h, 0) == 1
+
+    let inner = heap_gc_enter(mut h, clk, mk)
+    defer heap_gc_leave(mut h, inner)
+    assert h.gc.mode is .Paused
+
+    let snap_banks = h.gc.bank_billed.clone()
+    let snap_cells = h.gc.cell_billed.clone()
+    let snap_pruned = h.gc.pruned_banks.clone()
+    let hmk = heap_mark(h)
+    let cmk = eval_clock_mark(clk)
+
+    let tip2 = heap_id(f.slots[0])?
+    let push_snap = seq_try_push_snap(h, f.slots[0].clone(), h.cells.len())
+    let .Some(b3) = heap_buf_push_fast(mut h, tip2, .Bits(3), false, mut clk) else { fail Gap { what: "expected fast push" } }
+    let pop1_snap = seq_buf_pop_snap(h, b3, h.cells.len(), 3)
+    let .Some((p2, _)) = heap_buf_pop_fast(mut h, heap_id(b3)?, mut clk) else { fail Gap { what: "expected first fast pop" } }
+    let pop2_snap = seq_buf_pop_snap(h, p2, h.cells.len(), 2)
+    let .Some((_, _)) = heap_buf_pop_fast(mut h, heap_id(p2)?, mut clk) else { fail Gap { what: "expected second fast pop" } }
+    assert heap_gc_pruned_floor(h, 0) == 0
+    assert h.gc.bill_log.len() > hmk.bill_log
+
+    seq_buf_pop_restore(mut h, move pop2_snap)
+    seq_buf_pop_restore(mut h, move pop1_snap)
+    seq_try_push_restore(mut h, move push_snap)
+    heap_rollback(mut h, hmk)
+    eval_clock_restore(mut clk, move cmk)
+    assert heap_buf_len(h, f.slots[0])? == 2
+    assert eval_bits(heap_buf_at(h, f.slots[0], 0)?)? == 1
+    assert eval_bits(heap_buf_at(h, f.slots[0], 1)?)? == 2
+    assert h.gc.bank_billed == snap_banks
+    assert h.gc.cell_billed == snap_cells
+    assert h.gc.pruned_banks == snap_pruned
+    assert heap_gc_pruned_floor(h, 0) == 1
+}
+
+priv fn compact_run_gap(m: compiler.BirModule, max_bytes: u64) -> str fails { Gap } {
+    compact_run_gap_with(m, Budget { max_steps: 10_000, max_bytes }, .Program)?
+}
+
+priv fn compact_run_with_left(
+    m: compiler.BirModule,
+    max_bytes: u64,
+    left: u64,
+    trace: CompactTraceMode,
+) -> (CompactStats, u64, TraceRing) fails { Trap, Gap } {
+    compact_run_full(m, Budget { max_steps: 10_000, max_bytes }, .Program, trace, .Some(left))?
+}
+
+priv fn compact_assert_trace_eq(a: TraceRing, b: TraceRing) {
+    assert a.written == b.written
+    assert a.events.len() == b.events.len()
+    for i in 0..a.events.len() {
+        assert a.events[i].step == b.events[i].step
+        assert a.events[i].func == b.events[i].func
+        assert a.events[i].origin == b.events[i].origin
+        assert a.events[i].kind == b.events[i].kind
+    }
+}
+
+priv fn compact_field0(root: u32) -> compiler.BirPlace {
+    compiler.BirPlace { root, projections: [.Field { field_idx: 0, field_ty: 0 }] }
+}
+
+priv fn compact_pair_module(
+    move caller: compiler.BirFunctionEntry,
+    move callee: compiler.BirFunctionEntry,
+    callee_name: str,
+    move extra_types: Vec<compiler.BirTypeNode>,
+) -> compiler.BirModule {
+    let m = interp_module([caller, callee])
+    m.types = compact_types_with(move extra_types)
+    m.names = [
+        compiler.BirName { def: 0, name: "demo.main" },
+        compiler.BirName { def: 1, name: callee_name.clone() },
+    ]
+    m.refs = interp_refs("demo.main", m.names)
+    m
+}
+
+priv fn compact_return_wb_module(keep: CompactKeepFirst) -> compiler.BirModule {
+    let caller_ops: Vec<compiler.BirOp> = [
+        interp_u(0, 10),
+        .MakeStruct { dst: 1, struct_hash: 0, fields: [0] },
+        .StorePlace { place: interp_root(0), src: 1 },
+        interp_u(1, 0),
+        .Call { dst: 2, callee: 1, args: [.ByPlace { place: compact_field0(0), convention: .Inout }] },
+        .LoadPlace { dst: 3, place: compact_field0(0) },
+        .StorePlace { place: interp_root(1), src: 2 },
+        .LoadPlace { dst: 4, place: compact_field0(1) },
+        .Binary { dst: 5, operand_ty: 0, op: .IntAddWrap, lhs: 3, rhs: 4 },
+    ]
+    let caller = interp_function(0, [interp_block(0, caller_ops, interp_ret(5))], [0, 5, 5, 0, 0, 0], [interp_slot(0, 5), interp_slot(1, 5)], [])
+
+    // Allocate the 1,000-byte buffer before the returned record so GC slides the returned CellId down.
+    let callee_ops = compact_ballast_ops(1_000, 3, 1, keep, [
+        interp_u(4, 900),
+        .MakeStruct { dst: 5, struct_hash: 0, fields: [4] },
+        // No-op grow at cap while the buffer is live drives next_bytes to NO_LIMIT before Return.
+        .BufGrowU8 { place: interp_root(1), used: 1, new_cap: 1, bounds: .Checked },
+        interp_u(6, 77),
+        .StorePlace { place: interp_root(0), src: 6 },
+    ])
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "x", slot: 0, ty: 0, convention: .Inout }]
+    let callee = interp_function(1, [interp_block(0, callee_ops, interp_ret(5))], [0, 0, 2, 4, 0, 5, 0], [interp_slot(0, 0), interp_slot(1, 4)], params)
+
+    compact_pair_module(move caller, move callee, "demo.callee", [.Tuple([0])])
+}
+
+test "GC retries projected inout writeback on Return and rewrites returned cell" {
+    let cap_bytes: u64 = 24 + 1_000 + 24
+    let m_drop = compact_return_wb_module(.Drop)
+    let wide = compact_run(m_drop, Budget { max_steps: 10_000, max_bytes: VM_MAX_BYTES }, .Program, .Off)?
+    let tight = compact_run(m_drop, Budget { max_steps: 10_000, max_bytes: cap_bytes }, .Program, .Off)?
+    assert wide.value == 977
+    assert tight.value == 977
+    assert tight.steps == wide.steps
+    assert wide.cells == 4
+    assert tight.cells == 3
+    assert tight.bytes == 72
+
+    let m_keep = compact_return_wb_module(.Keep)
+    assert compact_run_gap(m_keep, cap_bytes)? == "VM byte cap spent ($cap_bytes)"
+}
+
+priv fn compact_two_wb_module(keep: CompactKeepFirst) -> compiler.BirModule {
+    let caller_ops: Vec<compiler.BirOp> = [
+        interp_u(0, 1),
+        .MakeStruct { dst: 1, struct_hash: 0, fields: [0] },
+        .StorePlace { place: interp_root(0), src: 1 },
+        interp_u(0, 2),
+        .MakeStruct { dst: 2, struct_hash: 0, fields: [0] },
+        .StorePlace { place: interp_root(1), src: 2 },
+        // Keep r1 pointing at the original first record so the .Keep control cannot reclaim its 24 B after writeback 0.
+        interp_u(2, 0),
+        .Call {
+            dst: 3,
+            callee: 1,
+            args: [
+                .ByPlace { place: compact_field0(0), convention: .Inout },
+                .ByPlace { place: compact_field0(1), convention: .Inout },
+            ],
+        },
+        .LoadPlace { dst: 4, place: compact_field0(0) },
+        .LoadPlace { dst: 5, place: compact_field0(1) },
+        .Binary { dst: 6, operand_ty: 0, op: .IntAddWrap, lhs: 4, rhs: 5 },
+    ]
+    let caller = interp_function(0, [interp_block(0, caller_ops, interp_ret(6))], [0, 5, 5, 0, 0, 0, 0], [interp_slot(0, 5), interp_slot(1, 5)], [])
+
+    let callee_ops = compact_ballast_ops(1_000, 4, 2, keep, [
+        // At 1,048 of 1,072 bytes, no-op grow sets next_bytes to 1,072 so the first writeback fits and the second triggers GC.
+        .BufGrowU8 { place: interp_root(2), used: 1, new_cap: 1, bounds: .Checked },
+        interp_u(4, 300),
+        .StorePlace { place: interp_root(0), src: 4 },
+        interp_u(5, 40),
+        .StorePlace { place: interp_root(1), src: 5 },
+    ])
+    let params: Vec<compiler.BirParam> = [
+        compiler.BirParam { name: "a", slot: 0, ty: 0, convention: .Inout },
+        compiler.BirParam { name: "b", slot: 1, ty: 0, convention: .Inout },
+    ]
+    let callee = interp_function(1, [interp_block(0, callee_ops, interp_ret(0))], [0, 0, 2, 4, 0, 0], [interp_slot(0, 0), interp_slot(1, 0), interp_slot(2, 4)], params)
+
+    compact_pair_module(move caller, move callee, "demo.callee", [.Tuple([0])])
+}
+
+priv fn compact_interrupt_wb_module(keep: CompactKeepFirst) -> compiler.BirModule {
+    let caller_ops: Vec<compiler.BirOp> = [
+        interp_u(0, 5),
+        .MakeStruct { dst: 1, struct_hash: 0, fields: [0] },
+        .StorePlace { place: interp_root(0), src: 1 },
+        interp_u(1, 0),
+        .Call { dst: 2, callee: 1, args: [.ByPlace { place: compact_field0(0), convention: .Inout }] },
+        .LoadPlace { dst: 3, place: compact_field0(0) },
+    ]
+    let caller = interp_function(0, [interp_block(0, caller_ops, interp_ret(3))], [0, 5, 0, 0], [interp_slot(0, 5)], [])
+
+    let callee_ops = compact_ballast_ops(1_000, 6, 1, keep, [
+        .BufGrowU8 { place: interp_root(1), used: 1, new_cap: 1, bounds: .Checked },
+        interp_u(4, 88),
+        .StorePlace { place: interp_root(0), src: 4 },
+    ])
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "x", slot: 0, ty: 0, convention: .Inout }]
+    let callee = interp_function(1, [interp_block(0, callee_ops, .Interrupt(.None))], [0, 0, 2, 4, 0], [interp_slot(0, 0), interp_slot(1, 4)], params)
+    callee.function.signal_safe = true
+
+    compact_pair_module(move caller, move callee, "demo.callee", [.Tuple([0])])
+}
+
+test "GC retries second projected inout writeback on Return and writeback on Interrupt" {
+    let two_cap: u64 = 24 + 24 + 1_000 + 24
+    let m_two = compact_two_wb_module(.Drop)
+    let two_res = compact_run(m_two, Budget { max_steps: 10_000, max_bytes: two_cap }, .Program, .Off)?
+    assert two_res.value == 340
+    assert two_res.bytes == 96
+    assert compact_run_gap(compact_two_wb_module(.Keep), two_cap)? == "VM byte cap spent ($two_cap)"
+
+    let int_cap: u64 = 24 + 1_000
+    let m_int = compact_interrupt_wb_module(.Drop)
+    let int_res = compact_run(m_int, Budget { max_steps: 10_000, max_bytes: int_cap }, .Program, .Off)?
+    assert int_res.value == 88
+    assert int_res.bytes == 48
+    assert compact_run_gap(compact_interrupt_wb_module(.Keep), int_cap)? == "VM byte cap spent ($int_cap)"
+}
+
+priv fn compact_call_lent_module(keep: CompactKeepFirst) -> compiler.BirModule {
+    let ops = compact_ballast_ops(1_000, 3, 0, keep, [
+        .StrConst { dst: 5, value: std.text.repeat("a", 64) },
+        interp_u(6, 64),
+        .StrSlice { dst: 4, src: 5, start: 0, end: 6, bounds: .Checked },
+        .BufGrowU8 { place: interp_root(0), used: 1, new_cap: 1, bounds: .Checked },
+    ])
+    ops.push(.Call { dst: 7, callee: 1, args: [.ByValue { reg: 4, convention: .Read }] })
+    let n_insts = ops.len()
+    let caller = interp_function(0, [interp_block(0, ops, interp_ret(7))], [0, 0, 2, 4, 5, 5, 0, 0], [interp_slot(0, 4)], [])
+    caller.function.counted = .Some(r3_counted_single(8, 1, n_insts, .Some((4, 3)), .Some(4)))
+
+    let callee_ops: Vec<compiler.BirOp> = [
+        .LoadPlace { dst: 0, place: interp_root(0) },
+        .StrLen { dst: 1, src: 0 },
+    ]
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "s", slot: 0, ty: 5, convention: .Read }]
+    let callee = interp_function(1, [interp_block(0, callee_ops, interp_ret(1))], [5, 0], [interp_slot(0, 5)], params)
+
+    compact_pair_module(move caller, move callee, "demo.callee", [.Str])
+}
+
+priv fn compact_call_rt_alloc_module(keep: CompactKeepFirst) -> compiler.BirModule {
+    let ops = compact_ballast_ops(1_000, 7, 0, keep, [
+        .BufGrowU8 { place: interp_root(0), used: 1, new_cap: 1, bounds: .Checked },
+    ])
+    ops.push(interp_u(4, 64))
+    ops.push(.Call { dst: 5, callee: 1, args: [.ByValue { reg: 4, convention: .Read }] })
+    let caller = interp_function(0, [interp_block(0, ops, interp_ret(5))], [0, 0, 2, 4, 0, 0], [interp_slot(0, 4)], [])
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "bytes", slot: 0, ty: 0, convention: .Read }]
+    let stub = interp_function(1, [interp_block(0, [], .Trap { kind: .AssertionFailed, origin: .None })], [0], [interp_slot(0, 0)], params)
+
+    compact_pair_module(move caller, move stub, "std.rt.rt_alloc", [])
+}
+
+test "GC retries EvalStep.Call once with exact step, left, and trace parity" {
+    // Direct eval_call_enter path (lent borrowed str arg check in eval_frame_direct_in).
+    let lent_cap: u64 = 1_000 + 64
+    let m_lent = compact_call_lent_module(.Drop)
+    let (lw, lw_left, _) = compact_run_with_left(m_lent, VM_MAX_BYTES, 500, .Off)?
+    let (lt, lt_left, _) = compact_run_with_left(m_lent, lent_cap, 500, .Off)?
+    assert lt.value == 64
+    assert lt.steps == lw.steps
+    assert lt_left == lw_left
+    assert lt_left == 500 - lt.steps
+    assert lt.bytes == 0
+
+    let (lwt, lwt_left, lw_ring) = compact_run_with_left(m_lent, VM_MAX_BYTES, 500, .On)?
+    let (ltt, ltt_left, lt_ring) = compact_run_with_left(m_lent, lent_cap, 500, .On)?
+    assert ltt.value == 64
+    assert ltt.steps == lwt.steps
+    assert ltt_left == lwt_left
+    compact_assert_trace_eq(lt_ring, lw_ring)
+    assert compact_run_gap(compact_call_lent_module(.Keep), lent_cap)? == "VM byte cap spent ($lent_cap)"
+
+    // Intercepted is_special path (std.rt.rt_alloc via eval_rollback_call + heap_gc_retry_call).
+    let rt_cap: u64 = 1_000
+    let m_rt = compact_call_rt_alloc_module(.Drop)
+    let (rw, rw_left, rw_ring) = compact_run_with_left(m_rt, VM_MAX_BYTES, 500, .On)?
+    let (rt, rt_left, rt_ring) = compact_run_with_left(m_rt, rt_cap, 500, .On)?
+    assert rt.value != 0
+    assert rt.steps == rw.steps
+    assert rt_left == rw_left
+    assert rt.bytes == 64
+    compact_assert_trace_eq(rt_ring, rw_ring)
+    assert compact_run_gap(compact_call_rt_alloc_module(.Keep), rt_cap)? == "VM byte cap spent ($rt_cap)"
+}
+
+test "GC retries projected mut stack-closure capture writeback in fiber_finish_in" {
+    let parent_fn = interp_function(0, [interp_block(0, [], interp_ret(0))], [0], [interp_slot(0, 5)], [])
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "cap", slot: 0, ty: 0, convention: .Inout }]
+    let worker_fn = interp_function(1, [interp_block(0, [], interp_ret(0))], [0], [interp_slot(0, 0), interp_slot(1, 4)], params)
+    let m = interp_module([parent_fn, worker_fn])
+    m.types = compact_types_with([.Tuple([0])])
+
+    let cap_bytes: u64 = 1_000 + 24
+    for keep in [CompactKeepFirst.Drop, CompactKeepFirst.Keep] {
+        let (h, clk, pf) = compact_raw(cap_bytes, 1)
+        let g = heap_gc_enter(mut h, clk, heap_mark(h))
+        defer heap_gc_leave(mut h, g)
+        pf.id = 7
+        // Allocate the dead buffer before the parent record so the parent record slides on GC.
+        let junk = heap_fill_buf_typed(m, mut h, .Byte, .Bits(1), 2, 1_000, 0, 0, mut clk, pf)?
+        pf.slots[0] = heap_own(mut h, .Record([.Bits(11)]), mut clk, pf)?
+        assert clk.bytes == cap_bytes
+
+        let se = StackEnvResume {
+            owner_depth: 0,
+            frame: 7,
+            captures: [.ByPlace { place: compact_field0(0), convention: .Inout }],
+        }
+        let held: Val = if keep is .Keep { junk } else { .Unit }
+        let wf = eval_frame_with([], [.Bits(66), held], 1, 0)
+        let fib = Fibers {}
+        fib.cur = 1
+        fib.all = [
+            VmFiber { state: .Joining(1), f: pf },
+            VmFiber { state: .Ready, f: compact_empty_frame(), base: .Some(se) },
+        ]
+
+        if keep is .Drop {
+            fiber_finish_in(m, mut fib, mut wf, mut h, mut clk)?
+            assert fib.all[1].state is .Done
+            assert fib.all[0].state is .Ready
+            assert eval_bits(heap_field(h, fib.all[0].f.slots[0], 1, 0)?)? == 66
+            assert clk.bytes == 48
+        } else {
+            let gap = try {
+                fiber_finish_in(m, mut fib, mut wf, mut h, mut clk)?
+                ""
+            } catch {
+                Gap { what } => what,
+                Trap { .. } => fail Gap { what: "unexpected trap" },
+            }
+            assert gap == "VM byte cap spent ($cap_bytes)"
+        }
+    }
+}
+
+priv fn compact_unbaked_const_module(keep: CompactKeepFirst) -> compiler.BirModule {
+    let ops = compact_ballast_ops(1_000, 0, 0, keep, [
+        // At 1,000 of 1,048 bytes, no-op grow sets next_bytes to 1,048 so LoadConstDef enters init_fn without collecting.
+        .BufGrowU8 { place: interp_root(0), used: 1, new_cap: 1, bounds: .Checked },
+    ])
+    ops.push(.LoadConstDef { dst: 4, def_hash: 5 })
+    let n_insts = ops.len()
+    let caller = interp_function(0, [interp_block(0, ops, interp_ret(4))], [0, 0, 2, 4, 5], [interp_slot(0, 4)], [])
+    caller.function.counted = .Some(r3_counted_single(5, 1, n_insts, .Some((4, 3)), .None))
+
+    let init_ops: Vec<compiler.BirOp> = [
+        .MakeEnum { dst: 0, enum_hash: 10, variant_idx: 0, fields: [] },
+        interp_u(1, 42),
+        .MakeEnum { dst: 2, enum_hash: 10, variant_idx: 1, fields: [1, 0] },
+    ]
+    let init = interp_function(5, [interp_block(0, init_ops, interp_ret(2))], [5, 0, 5], [], [])
+
+    let m = interp_module([caller])
+    m.types = compact_types_with([.Enum(10)])
+    compact_set_list_enum(mut m)
+    m.consts = [compiler.BirConstDef { def: 5, ty: 5, init_fn: init.function, value: .None, blob: .None, baked: .None }]
+    m
+}
+
+test "GC retries recursive-enum clone on Return from unbaked const initializer" {
+    // Nil (16 B) + Cons (32 B) = 48 B fits alongside the 1,000 B buffer; cloning on Return hits the cap.
+    let cap_bytes: u64 = 1_000 + 16 + 32
+    let m_drop = compact_unbaked_const_module(.Drop)
+    let budget = Budget { max_steps: 10_000, max_bytes: cap_bytes }
+    let (out, _, h, clk, _) = compact_run_raw(m_drop, budget, .Program, .Off, .None)?
+    compact_assert_cons42(h, clk, out)?
+    assert clk.bytes < 200
+
+    let m_keep = compact_unbaked_const_module(.Keep)
+    assert compact_run_gap(m_keep, cap_bytes)? == "VM byte cap spent ($cap_bytes)"
+}
+
+test "GC rebinds pruned locked chain on dead unlocked older prefix when shrinking back to its length" {
+    // (a) Push 1, seal view of len-1 prefix, push 2, GC, pop to 1, write index 0 twice with max_copies = 0.
+    let (h, clk, f) = compact_raw(65_536, 1)
+    let g = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, g)
+    f.slots[0] = compact_push_tip(mut h, [10, 20], [1], mut clk, f)?
+    compact_collect(mut h, mut clk, mut f)
+    assert h.gc.pruned_banks[0].locked_terms.len() == 1
+    assert h.gc.pruned_banks[0].locked_terms[0].term is .PrunedOlder
+
+    let (hu, clku, fu) = compact_raw(65_536, 0)
+    let pu2 = compact_push_tip(mut hu, [10, 20], [1], mut clku, fu)?
+
+    let .Some((pop1, _)) = heap_buf_pop_fast(mut h, heap_id(f.slots[0])?, mut clk) else { fail Gap { what: "expected fast pop" } }
+    let .Some((popu1, _)) = heap_buf_pop_fast(mut hu, heap_id(pu2)?, mut clku) else { fail Gap { what: "expected uncompacted fast pop" } }
+    assert h.gc.pruned_banks[0].locked_terms.len() == 1
+    assert h.gc.pruned_banks[0].locked_terms[0].term is .Live
+    heap_copies_bound(mut h, Budget { max_steps: 100_000, max_copies: 0 })
+    heap_copies_bound(mut hu, Budget { max_steps: 100_000, max_copies: 0 })
+    let w1 = compact_set_no_copy(mut h, pop1, 0, 11, mut clk, f)?
+    let wu1 = compact_set_no_copy(mut hu, popu1, 0, 11, mut clku, fu)?
+    let w2 = compact_set_no_copy(mut h, w1, 0, 12, mut clk, f)?
+    let _ = compact_set_no_copy(mut hu, wu1, 0, 12, mut clku, fu)?
+
+    // (b) Multi-element heap_buf_truncate 3 -> 1 with a sealed view of dead len-1 prefix.
+    let (ht, clkt, ft) = compact_raw(65_536, 1)
+    let gt = heap_gc_enter(mut ht, clkt, heap_mark(ht))
+    defer heap_gc_leave(mut ht, gt)
+    ft.slots[0] = compact_push_tip(mut ht, [1, 2, 3], [1], mut clkt, ft)?
+    compact_collect(mut ht, mut clkt, mut ft)
+
+    let (htu, clktu, ftu) = compact_raw(65_536, 0)
+    let tu3 = compact_push_tip(mut htu, [1, 2, 3], [1], mut clktu, ftu)?
+
+    let cut = heap_buf_truncate(mut ht, ft.slots[0].clone(), 1, mut clkt, ft)?
+    let cutu = heap_buf_truncate(mut htu, tu3, 1, mut clktu, ftu)?
+    heap_copies_bound(mut ht, Budget { max_steps: 100_000, max_copies: 0 })
+    heap_copies_bound(mut htu, Budget { max_steps: 100_000, max_copies: 0 })
+    let _ = compact_set_no_copy(mut ht, cut, 0, 99, mut clkt, ft)?
+    let _ = compact_set_no_copy(mut htu, cutu, 0, 99, mut clktu, ftu)?
+
+    // (c) Re-push to 2 after rebind, second GC re-demotes .Live to .PrunedOlder, pop to 1, write 0 (0 copies).
+    let r2 = heap_buf_push(mut h, w2, .Bits(30), mut clk, f)?
+    f.slots[0] = r2
+    compact_collect(mut h, mut clk, mut f)
+    assert h.gc.pruned_banks[0].locked_terms.len() == 1
+    assert h.gc.pruned_banks[0].locked_terms[0].term is .PrunedOlder
+    let .Some((r1, _)) = heap_buf_pop_fast(mut h, heap_id(f.slots[0])?, mut clk) else { fail Gap { what: "expected second fast pop" } }
+    let _ = compact_set_no_copy(mut h, r1, 0, 13, mut clk, f)?
+
+    // Distinct sealed view of dead len-2 prefix still rejects set at index 0 and 1 when not popped to 2.
+    let (hd, clkd, fd) = compact_raw(65_536, 1)
+    let gd = heap_gc_enter(mut hd, clkd, heap_mark(hd))
+    defer heap_gc_leave(mut hd, gd)
+    fd.slots[0] = compact_push_tip(mut hd, [1, 2, 3], [2], mut clkd, fd)?
+    compact_collect(mut hd, mut clkd, mut fd)
+    let dtip = fd.slots[0].clone()
+    let .Prefix { bank: db, .. } = hd.cells[heap_id(dtip)?.raw.to_u64()] else { fail Gap { what: "expected prefix" } }
+    assert heap_bank_has_locked_other(hd, heap_id(dtip)?.raw.to_u64(), db, 0)
+    assert heap_bank_has_locked_other(hd, heap_id(dtip)?.raw.to_u64(), db, 1)
+    heap_copies_bound(mut hd, Budget { max_steps: 100_000, max_copies: 0 })
+    for idx in 0..2 {
+        let d_gap = compact_set_gap(mut hd, dtip, idx, 55, mut clkd, fd)?
+        assert d_gap == "VM buffer copy cap spent (0 remaining)"
+    }
+
+    // (d) Rollback of a .PrunedOlder -> .Live rebind in .Paused mode restores .PrunedOlder and blocks sibling write.
+    let (hr, clkr, fr) = compact_raw(65_536, 1)
+    let mkr = heap_mark(hr)
+    let gr = heap_gc_enter(mut hr, clkr, mkr)
+    defer heap_gc_leave(mut hr, gr)
+    fr.slots[0] = compact_push_tip(mut hr, [1, 2], [1], mut clkr, fr)?
+    compact_collect(mut hr, mut clkr, mut fr)
+    assert hr.gc.pruned_banks[0].locked_terms.len() == 1
+    assert hr.gc.pruned_banks[0].locked_terms[0].term is .PrunedOlder
+
+    let inner = heap_gc_enter(mut hr, clkr, mkr)
+    defer heap_gc_leave(mut hr, inner)
+    assert hr.gc.mode is .Paused
+    let snap_pruned = hr.gc.pruned_banks.clone()
+    let rhmk = heap_mark(hr)
+    let rcmk = eval_clock_mark(clkr)
+    let pop_snap = seq_buf_pop_snap(hr, fr.slots[0].clone(), hr.cells.len(), 2)
+    let .Some((rp1, _)) = heap_buf_pop_fast(mut hr, heap_id(fr.slots[0])?, mut clkr) else { fail Gap { what: "expected paused fast pop" } }
+    let rp1_raw = heap_id(rp1)?.raw
+    assert hr.gc.pruned_banks[0].locked_terms.len() == 1
+    assert hr.gc.pruned_banks[0].locked_terms[0].term is .Live
+
+    seq_buf_pop_restore(mut hr, move pop_snap)
+    heap_rollback(mut hr, rhmk)
+    eval_clock_restore(mut clkr, move rcmk)
+    assert hr.gc.pruned_banks == snap_pruned
+    assert hr.gc.pruned_banks[0].locked_terms.len() == 1
+    assert hr.gc.pruned_banks[0].locked_terms[0].term is .PrunedOlder
+
+    let .Prefix { bank: rb, .. } = hr.cells[heap_id(fr.slots[0])?.raw.to_u64()] else { fail Gap { what: "expected prefix" } }
+    let sib = heap_entry(mut hr, .Prefix { bank: rb, kind: .Fixed(1) }, 0)
+    assert heap_id(sib)?.raw == rp1_raw
+    assert heap_bank_has_locked_other(hr, heap_id(sib)?.raw.to_u64(), rb, 0)
+    heap_copies_bound(mut hr, Budget { max_steps: 100_000, max_copies: 0 })
+    let sib_gap = compact_set_gap(mut hr, sib, 0, 88, mut clkr, fr)?
+    assert sib_gap == "VM buffer copy cap spent (0 remaining)"
+}
+
+@derive(Copy, Eq)
+priv enum CompactRootMid { TipOnly, MidAndTip }
+
+priv fn compact_set_gap(mut h: Heap, buf: Val, idx: u64, bits: u64, mut clk: EvalClock, f: EvalFrame) -> str fails { Gap } {
+    try {
+        let _ = heap_buf_set(mut h, buf, idx, .Bits(bits), .Native, mut clk, f)?
+        ""
+    } catch {
+        Gap { what } => what,
+        Trap { .. } => fail Gap { what: "unexpected trap" },
+    }
+}
+
+priv fn compact_assert_set_copies_once(
+    mut h: Heap,
+    buf: Val,
+    idx: u64,
+    bits: u64,
+    mut clk: EvalClock,
+    f: EvalFrame,
+) fails { Trap, Gap } {
+    heap_copies_bound(mut h, Budget { max_steps: 100_000, max_copies: 0 })
+    let gap = compact_set_gap(mut h, buf, idx, bits, mut clk, f)?
+    assert gap == "VM buffer copy cap spent (0 remaining)"
+    heap_copies_bound(mut h, Budget { max_steps: 100_000 })
+    let _ = heap_buf_set(mut h, buf, idx, .Bits(bits), .Native, mut clk, f)?
+    assert h.total_copies == 1
+}
+
+priv fn compact_set_no_copy(
+    mut h: Heap,
+    buf: Val,
+    idx: u64,
+    bits: u64,
+    mut clk: EvalClock,
+    f: EvalFrame,
+) -> Val fails { Trap, Gap } {
+    let out = heap_buf_set(mut h, buf, idx, .Bits(bits), .Native, mut clk, f)?
+    assert h.total_copies == 0
+    assert eval_bits(heap_buf_at(h, out, idx)?)? == bits
+    out
+}
+
+priv fn compact_check_three_locked_terms(roots: CompactRootMid) fails { Trap, Gap } {
+    let (h, clk, f) = compact_raw(65_536, if roots is .TipOnly { 1 } else { 2 })
+    let g = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, g)
+    let ps = compact_push_prefixes(mut h, [1, 2, 3], [1, 2, 3], mut clk, f)?
+    f.slots[0] = ps[2].clone()
+    if roots is .MidAndTip { f.slots[1] = ps[1].clone() }
+    compact_collect(mut h, mut clk, mut f)
+    assert h.gc.pruned_banks[0].locked_terms.len() == 3
+
+    let (hu, clku, fu) = compact_raw(65_536, 0)
+    let pu3 = compact_push_tip(mut hu, [1, 2, 3], [1, 2, 3], mut clku, fu)?
+
+    let .Some((pop2, _)) = heap_buf_pop_fast(mut h, heap_id(f.slots[0])?, mut clk) else { fail Gap { what: "expected pop 3 to 2" } }
+    let .Some((popu2, _)) = heap_buf_pop_fast(mut hu, heap_id(pu3)?, mut clku) else { fail Gap { what: "expected uncompacted pop 3 to 2" } }
+    assert h.gc.pruned_banks[0].locked_terms.len() == 2
+    heap_copies_bound(mut h, Budget { max_steps: 100_000, max_copies: 0 })
+    heap_copies_bound(mut hu, Budget { max_steps: 100_000, max_copies: 0 })
+    let w2 = compact_set_no_copy(mut h, pop2, 1, 22, mut clk, f)?
+    let wu2 = compact_set_no_copy(mut hu, popu2, 1, 22, mut clku, fu)?
+    assert compact_set_gap(mut h, w2, 0, 99, mut clk, f)? == "VM buffer copy cap spent (0 remaining)"
+    assert compact_set_gap(mut hu, wu2, 0, 99, mut clku, fu)? == "VM buffer copy cap spent (0 remaining)"
+
+    let .Some((pop1, _)) = heap_buf_pop_fast(mut h, heap_id(w2)?, mut clk) else { fail Gap { what: "expected pop 2 to 1" } }
+    let .Some((popu1, _)) = heap_buf_pop_fast(mut hu, heap_id(wu2)?, mut clku) else { fail Gap { what: "expected uncompacted pop 2 to 1" } }
+    assert h.gc.pruned_banks[0].locked_terms.len() == 1
+    let w1 = compact_set_no_copy(mut h, pop1, 0, 11, mut clk, f)?
+    let wu1 = compact_set_no_copy(mut hu, popu1, 0, 11, mut clku, fu)?
+
+    let .Some(_) = heap_buf_pop_fast(mut h, heap_id(w1)?, mut clk) else { fail Gap { what: "expected pop 1 to 0" } }
+    let .Some(_) = heap_buf_pop_fast(mut hu, heap_id(wu1)?, mut clku) else { fail Gap { what: "expected uncompacted pop 1 to 0" } }
+    assert h.gc.pruned_banks[0].locked_terms.len() == 0
+    assert heap_bank_has_locked(h, BufBank { raw: 0 })
+    assert heap_bank_has_locked(hu, BufBank { raw: 0 })
+}
+
+test "GC preserves all reusable pruned locked Fixed terminals across sequential shrinks and rollback" {
+    // (1) Two terminals: sealed views of p1 (len 1) and p2 (len 2), only p2 rooted, pop 2 -> 1, set(0) with 0 copies.
+    let (h, clk, f) = compact_raw(65_536, 1)
+    let g = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, g)
+    f.slots[0] = compact_push_tip(mut h, [1, 2], [1, 2], mut clk, f)?
+    compact_collect(mut h, mut clk, mut f)
+    assert h.gc.pruned_banks[0].locked_terms.len() == 2
+
+    let (hu, clku, fu) = compact_raw(65_536, 0)
+    let pu2 = compact_push_tip(mut hu, [1, 2], [1, 2], mut clku, fu)?
+
+    let .Some((pop1, _)) = heap_buf_pop_fast(mut h, heap_id(f.slots[0])?, mut clk) else { fail Gap { what: "expected fast pop" } }
+    let .Some((popu1, _)) = heap_buf_pop_fast(mut hu, heap_id(pu2)?, mut clku) else { fail Gap { what: "expected uncompacted fast pop" } }
+    assert h.gc.pruned_banks[0].locked_terms.len() == 1
+    assert h.gc.pruned_banks[0].locked_terms[0].term is .Live
+    heap_copies_bound(mut h, Budget { max_steps: 100_000, max_copies: 0 })
+    heap_copies_bound(mut hu, Budget { max_steps: 100_000, max_copies: 0 })
+    let _ = compact_set_no_copy(mut h, pop1, 0, 11, mut clk, f)?
+    let _ = compact_set_no_copy(mut hu, popu1, 0, 11, mut clku, fu)?
+
+    // (2) Three terminals: all-pruned-older plus live tip, and middle-live p2 plus live tip.
+    compact_check_three_locked_terms(.TipOnly)?
+    compact_check_three_locked_terms(.MidAndTip)?
+
+    // (3) Multi-terminal rollback in .Paused mode restores [PrunedOlder(1), Live(p2, 2)] and blocks set(0).
+    let (hr, clkr, fr) = compact_raw(65_536, 1)
+    let mkr = heap_mark(hr)
+    let gr = heap_gc_enter(mut hr, clkr, mkr)
+    defer heap_gc_leave(mut hr, gr)
+    fr.slots[0] = compact_push_tip(mut hr, [1, 2], [1, 2], mut clkr, fr)?
+    compact_collect(mut hr, mut clkr, mut fr)
+    assert hr.gc.pruned_banks[0].locked_terms.len() == 2
+    assert hr.gc.pruned_banks[0].locked_terms[0].term is .PrunedOlder
+    assert hr.gc.pruned_banks[0].locked_terms[1].term is .Live
+
+    let inner = heap_gc_enter(mut hr, clkr, mkr)
+    defer heap_gc_leave(mut hr, inner)
+    assert hr.gc.mode is .Paused
+    let snap_pruned = hr.gc.pruned_banks.clone()
+    let rhmk = heap_mark(hr)
+    let rcmk = eval_clock_mark(clkr)
+    let pop_snap = seq_buf_pop_snap(hr, fr.slots[0].clone(), hr.cells.len(), 2)
+    let .Some(_) = heap_buf_pop_fast(mut hr, heap_id(fr.slots[0])?, mut clkr) else { fail Gap { what: "expected paused pop" } }
+    assert hr.gc.pruned_banks[0].locked_terms.len() == 1
+
+    seq_buf_pop_restore(mut hr, move pop_snap)
+    heap_rollback(mut hr, rhmk)
+    eval_clock_restore(mut clkr, move rcmk)
+    assert hr.gc.pruned_banks == snap_pruned
+    assert heap_buf_len(hr, fr.slots[0])? == 2
+    assert eval_bits(heap_buf_at(hr, fr.slots[0], 0)?)? == 1
+    assert eval_bits(heap_buf_at(hr, fr.slots[0], 1)?)? == 2
+    heap_copies_bound(mut hr, Budget { max_steps: 100_000, max_copies: 0 })
+    let rtip = fr.slots[0].clone()
+    assert compact_set_gap(mut hr, rtip, 0, 88, mut clkr, fr)? == "VM buffer copy cap spent (0 remaining)"
+
+    // (4) Re-pop no-op: collapse to [Live(rp1, 1)], push to 2, and pop back to 1 reusing rp1 without pushing PrunedShrink.
+    let .Some((rp1, _)) = heap_buf_pop_fast(mut hr, heap_id(fr.slots[0])?, mut clkr) else { fail Gap { what: "expected collapse pop" } }
+    let rp1_raw = heap_id(rp1)?.raw
+    assert hr.gc.pruned_banks[0].locked_terms.len() == 1
+    let expected = hr.gc.pruned_banks[0].locked_terms[0]
+    assert expected.len == 1
+    let .Live(expected_raw) = expected.term else { fail Gap { what: "expected live terminal" } }
+    assert expected_raw == rp1_raw
+    let rp2 = heap_buf_push(mut hr, rp1, .Bits(3), mut clkr, fr)?
+    let log_before = hr.gc.bill_log.len()
+    let .Some((rp1_again, _)) = heap_buf_pop_fast(mut hr, heap_id(rp2)?, mut clkr) else { fail Gap { what: "expected re-pop" } }
+    assert heap_id(rp1_again)?.raw == rp1_raw
+    assert hr.gc.pruned_banks[0].locked_terms.len() == 1
+    assert hr.gc.pruned_banks[0].locked_terms[0] == expected
+    for i in log_before..hr.gc.bill_log.len() {
+        assert !(hr.gc.bill_log[i] is .PrunedShrink)
+    }
+}
+
+test "heap_bytes saturates at u64.MAX after GC refunds live bytes" {
+    let (h, clk, f) = compact_raw(std.u64.MAX - 1, 0)
+    let _ = heap_gc_enter(mut h, clk, heap_mark(h))
+    let _ = heap_own(mut h, .Buf([.Bits(1)]), mut clk, f)?
+    compact_collect(mut h, mut clk, mut f)
+    assert clk.bytes < clk.heap_bytes
+    clk.heap_bytes = std.u64.MAX - 8
+    heap_reserve(mut clk, f, Spend { host_bytes: 64, native_allocs: 1 })?
+    assert clk.heap_bytes == std.u64.MAX
+    clk.heap_bytes = std.u64.MAX - 8
+    assert heap_try_reserve(mut clk, Spend { host_bytes: 64, native_allocs: 1 })
+    assert clk.heap_bytes == std.u64.MAX
+}
+
+test "heap_share_slice widens bank lock hint when sealed view was pruned by GC" {
+    let (h, clk, f) = compact_raw(65_536, 1)
+    let guard = heap_gc_enter(mut h, clk, heap_mark(h))
+    defer heap_gc_leave(mut h, guard)
+    f.slots[0] = heap_own(mut h, .Buf([.Bits(1), .Bits(2)]), mut clk, f)?
+    let _ = heap_entry(mut h, .View { base: heap_id(f.slots[0])?, start: 0, len: 2 })
+    heap_seal_from(mut h, heap_cell_count(h) - 1)
+    compact_collect(mut h, mut clk, mut f)
+    assert h.cells.len() == 1
+    assert h.bank_locked_hint[0] is .Tracked
+    let live_id = heap_id(f.slots[0])?
+    let _ = heap_share_slice(mut h, f.slots[0].clone(), mut clk, f)?
+    assert h.bank_locked_hint[0] is .Any
+    assert h.banks.len() == 2
+    assert heap_bank_has_locked_other(h, live_id.raw.to_u64(), BufBank { raw: 0 }, 0)
+    assert heap_bank_has_snapshot(h, .Some(live_id.raw.to_u64()), BufBank { raw: 0 }, .LockedOtherAt(0))
+}
+
+test "heap_gc_enter stays inactive while pending Off bill_log entries await rollback" {
+    let (h, clk, f) = compact_raw(65_536, 1)
+    let guard = heap_gc_enter(mut h, clk, heap_mark(h))
+    assert guard is .Started
+    let base = heap_own(mut h, .Buf([.Bits(1)]), mut clk, f)?
+    f.slots[0] = heap_buf_push(mut h, base, .Bits(2), mut clk, f)?
+    compact_collect(mut h, mut clk, mut f)
+    heap_gc_leave(mut h, guard)
+    let .Some(before_span) = h.gc.pruned_banks[0].olders else { fail Gap { what: "expected pruned olders" } }
+    let mk = heap_mark(h)
+    assert h.undo.len() == 0
+    assert h.gc.bill_log.len() == 0
+    let .Some(_) = heap_buf_pop_fast(mut h, heap_id(f.slots[0])?, mut clk) else { fail Gap { what: "expected fast pop" } }
+    assert h.undo.len() == 0
+    assert h.gc.bill_log.len() > 0
+    assert h.gc.pruned_banks[0].olders != .Some(before_span)
+    let g2 = heap_gc_enter(mut h, clk, heap_mark(h))
+    assert g2 is .Inactive
+    heap_gc_leave(mut h, g2)
+    assert h.gc.bill_log.len() > 0
+    heap_rollback(mut h, mk)
+    assert h.gc.bill_log.len() == 0
+    assert h.gc.pruned_banks[0].olders == .Some(before_span)
+    let g3 = heap_gc_enter(mut h, clk, heap_mark(h))
+    assert g3 is .Started
+    heap_gc_leave(mut h, g3)
+}
+
+test "GC reclaims dead unbaked const initializer scratch in boxed reg on Return" {
+    let m = compact_unbaked_const_module(.Drop)
+    m.functions[0] = interp_function(0, [interp_block(0, [.LoadConstDef { dst: 0, def_hash: 5 }], interp_ret(0))], [5], [], [])
+    m.functions[0].function.counted = .Some(r3_counted_single(1, 0, 1, .None, .None))
+    let init = interp_function(5, [interp_block(0, [
+        interp_u(3, 1_000), .Const { dst: 4, value: .Scalar { scalar: .U8, bits: 0 } },
+        .BufFilled { dst: 5, count: 3, elem_ty: 2, elem: 4 }, .MakeEnum { dst: 0, enum_hash: 10, variant_idx: 0, fields: [] },
+        interp_u(1, 42), .MakeEnum { dst: 2, enum_hash: 10, variant_idx: 1, fields: [1, 0] },
+    ], interp_ret(2))], [5, 0, 5, 0, 2, 4], [], [])
+    m.consts[0].init_fn = init.function
+    let budget = Budget { max_steps: 10_000, max_bytes: 1_000 + 16 + 32 }
+    let (out, _, h, clk, _) = compact_run_raw(m, budget, .Program, .Off, .None)?
+    compact_assert_cons42(h, clk, out)?
+    assert clk.bytes < 200
+}
+
+test "GC reclaims dead callee scratch on lent Return after same-step flat lent writeback GC" {
+    let caller_ops: Vec<compiler.BirOp> = [
+        interp_u(0, 0),
+        .MakeTuple { dst: 1, ty: 5, elems: [0, 0, 0, 0] },
+        .StorePlace { place: interp_root(1), src: 1 },
+        .StrConst { dst: 3, value: "" },
+        .StorePlace { place: interp_root(0), src: 3 },
+        .Call { dst: 2, callee: 1, args: [.ByPlace { place: compact_field0(1), convention: .Inout }, .ByPlace { place: interp_root(0), convention: .Inout }] },
+        .LoadPlace { dst: 4, place: compact_field0(1) },
+        .StrByte { dst: 5, src: 2, index: 0, bounds: .Checked },
+        .Binary { dst: 6, operand_ty: 0, op: .IntAddWrap, lhs: 4, rhs: 5 },
+    ]
+    let caller = interp_function(0, [interp_block(0, caller_ops, interp_ret(6))], [0, 5, 7, 6, 0, 0, 0], [interp_slot(0, 6), interp_slot(1, 5)], [])
+    let callee_ops: Vec<compiler.BirOp> = [
+        interp_u(0, 7),
+        .StorePlace { place: interp_root(0), src: 0 },
+        interp_u(0, 1_000),
+        .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 0 } },
+        .BufFilled { dst: 2, count: 0, elem_ty: 2, elem: 1 },
+        interp_u(0, 32),
+        .BufFilled { dst: 3, count: 0, elem_ty: 2, elem: 1 },
+        interp_u(3, 0),
+        .StrConst { dst: 4, value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+        interp_u(6, 0),
+        .StrSlice { dst: 5, src: 4, start: 6, end: 0, bounds: .Checked },
+        .StorePlace { place: interp_root(1), src: 5 },
+        interp_u(5, 0),
+        .StrConst { dst: 4, value: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+        .StrSlice { dst: 5, src: 4, start: 6, end: 0, bounds: .Checked },
+    ]
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "n", slot: 0, ty: 0, convention: .Inout }, compiler.BirParam { name: "s", slot: 1, ty: 6, convention: .Inout }]
+    let callee = interp_function(1, [interp_block(0, callee_ops, interp_ret(5))], [0, 2, 4, 4, 6, 7, 0], [interp_slot(0, 0), interp_slot(1, 6)], params)
+    let extra: Vec<compiler.BirTypeNode> = [.Tuple([0, 0, 0, 0]), .Str, .View { elem: 6 }]
+    let m = compact_pair_module(move caller, move callee, "demo.callee", move extra)
+    let budget = Budget { max_steps: 10_000, max_bytes: 1_144 }
+    let res = compact_run(m, budget, .Program, .Off)?
+    assert res.value == 105
+    assert res.bytes < 200
+    m.functions[1].function.blocks[0].term = interp_ret(4)
+    m.functions[0].function.blocks[0].insts[6].op = .MakeTuple { dst: 1, ty: 5, elems: [0, 0, 0, 0] }
+    m.functions[0].function.blocks[0].insts.truncate(7)
+    m.functions[0].function.blocks[0].term = interp_ret(0)
+    assert compact_run(m, budget, .Program, .Off)?.bytes < 200
+}

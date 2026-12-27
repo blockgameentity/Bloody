@@ -1,0 +1,224 @@
+/// Address and address-range evaluation helpers for the `bsed` bytecode VM.
+namespace bsed
+
+/// Whether an address may be evaluated ahead of `G;h` when folding `G;h;d`: forms that record VM
+/// state (a regex updates `last_regex`, a range advances a slot) are refused. `.Last` is allowed
+/// even though it may flush due output, latch `broken_pipe`, or probe the reader (opening a later
+/// file, reporting an unreadable file, or failing on a read error), because `G` and unaddressed `h`
+/// always fall straight through to `d` without touching output, the reader, `w` files, or control
+/// flow.
+priv fn vm_addr_is_pure(addr: AddrRange) -> bool {
+    match addr.spec {
+        .Any => true,
+        .Range { .. } => false,
+        .One { addr: a } => match a {
+            .Line { .. } | .Last | .Step { .. } => true,
+            .Regex { .. } | .RelPlus { .. } | .RelMult { .. } => false,
+        },
+    }
+}
+
+// ============================================================================
+// Addresses
+// ============================================================================
+
+/// Resolves `re` to an index into `prog.regexes`, remembering it as the last regex. `//` (`None`)
+/// takes the remembered one and fails with exit code 2 when no regex has been evaluated yet.
+priv fn vm_resolve_regex(mut st: VmState, re: Option<RegexId>) -> u64 fails { SedError } {
+    match re {
+        .Some(id) => {
+            st.last_regex = .Some(id)
+            id.raw.to_u64()
+        },
+        .None => match st.last_regex {
+            .Some(prev) => prev.raw.to_u64(),
+            .None => fail make_error("no previous regular expression"),
+        },
+    }
+}
+
+/// `!` inverts a decision: `No` becomes a match, and `Inside`/`End` become no match.
+priv fn vm_apply_neg(mk: MatchKind, negated: bool) -> MatchKind {
+    if !negated { return mk }
+    match mk {
+        .No => MatchKind.End,
+        .Inside => MatchKind.No,
+        .End => MatchKind.No,
+    }
+}
+
+/// Whether `a` is the `0` of `0,/re/`, whose range is already open on the first line.
+priv fn vm_is_zero_line(a: AddrKind) -> bool {
+    match a {
+        .Line { n } => n == 0u64,
+        .Last | .Step { .. } | .Regex { .. } | .RelPlus { .. } | .RelMult { .. } => false,
+    }
+}
+
+/// Whether `a` is a plain line number, the one address kind GNU treats as absolute in a range.
+priv fn vm_is_plain_line(a: AddrKind) -> bool {
+    match a {
+        .Line { .. } => true,
+        .Last | .Step { .. } | .Regex { .. } | .RelPlus { .. } | .RelMult { .. } => false,
+    }
+}
+
+/// The line number of a `.Line` address, and `0` for every other kind.
+priv fn vm_line_addr(a: AddrKind) -> u64 {
+    match a {
+        .Line { n } => n,
+        .Last | .Step { .. } | .Regex { .. } | .RelPlus { .. } | .RelMult { .. } => 0u64,
+    }
+}
+
+/// Evaluates one address against this line, updating the last regex and probing EOF lazily for `$`.
+/// A `.Step` has a positive stride: the parser represents `M~0` as `.Line(M)`.
+priv fn vm_match_single(
+    prog: Program, mut st: VmState, mut out: OutWriter, a: AddrKind,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    match a {
+        .Line { n } => st.line_num == n,
+        .Last => vm_is_last_line(mut st, mut out)?,
+        .Step { first, step } => st.line_num >= first && (st.line_num - first) % step == 0,
+        .Regex { re } => {
+            let idx: u64 = vm_resolve_regex(mut st, re)?
+            regex_is_match(prog.regexes[idx], idx, vm_ps_view(st.ps, st.ps_start), mut st.re_scratch)?
+        },
+        .RelPlus { .. } | .RelMult { .. } => false,
+    }
+}
+
+/// Opens a range whose first address matched: decides whether it also ends on this line.
+priv fn vm_open_range(
+    prog: Program, mut st: VmState, mut out: OutWriter, a2: AddrKind, slot: u64,
+) -> MatchKind needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    match a2 {
+        .Line { n } => {
+            if n <= st.line_num {
+                st.range_states[slot].active = false
+                return MatchKind.End
+            }
+            st.range_states[slot].end_line = n
+            MatchKind.Inside
+        },
+        .RelPlus { offset } => {
+            if offset == 0u64 {
+                st.range_states[slot].active = false
+                return MatchKind.End
+            }
+            st.range_states[slot].end_line = std.u64.saturating_add(st.line_num, offset)
+            MatchKind.Inside
+        },
+        .RelMult { mult } => {
+            if mult == 0u64 {
+                st.range_states[slot].active = false
+                return MatchKind.End
+            }
+            let q: u64 = st.line_num / mult
+            st.range_states[slot].end_line = if q >= std.u64.MAX / mult { std.u64.MAX } else { (q + 1u64) * mult }
+            MatchKind.Inside
+        },
+        .Last | .Step => {
+            let hit: bool = vm_match_single(prog, mut st, mut out, a2)?
+            if hit {
+                st.range_states[slot].active = false
+                return MatchKind.End
+            }
+            MatchKind.Inside
+        },
+        .Regex { .. } => MatchKind.Inside,
+    }
+}
+
+/// Decides whether a second address ends an open range on this line.
+priv fn vm_close_range(
+    prog: Program, mut st: VmState, mut out: OutWriter, a2: AddrKind, slot: u64,
+) -> MatchKind needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    match a2 {
+        .Line { .. } => {
+            if st.line_num > st.range_states[slot].end_line {
+                st.range_states[slot].active = false
+                return MatchKind.No
+            }
+            if st.line_num == st.range_states[slot].end_line {
+                st.range_states[slot].active = false
+                return MatchKind.End
+            }
+            MatchKind.Inside
+        },
+        .RelPlus { .. } | .RelMult { .. } => {
+            if st.line_num >= st.range_states[slot].end_line {
+                st.range_states[slot].active = false
+                return MatchKind.End
+            }
+            MatchKind.Inside
+        },
+        .Last | .Step | .Regex => {
+            let hit: bool = vm_match_single(prog, mut st, mut out, a2)?
+            if hit {
+                st.range_states[slot].active = false
+                return MatchKind.End
+            }
+            MatchKind.Inside
+        },
+    }
+}
+
+/// A two-address range: `(active, hit_zero)` spells GNU's inactive / active / closed states, since
+/// a range that has already run is `!active && hit_zero`.
+priv fn vm_eval_range(
+    prog: Program, mut st: VmState, mut out: OutWriter, a1: AddrKind, a2: AddrKind, slot: u64,
+) -> MatchKind needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    let active: bool = st.range_states[slot].active
+    let started: bool = st.range_states[slot].hit_zero
+    if !active {
+        if vm_is_zero_line(a1) {
+            // `0,/re/` is open before the first line, so the regex is tested on line 1.
+            if started { return MatchKind.No }
+            st.range_states[slot].hit_zero = true
+            st.range_states[slot].active = true
+            let hit2: bool = vm_match_single(prog, mut st, mut out, a2)?
+            if hit2 {
+                st.range_states[slot].active = false
+                return MatchKind.End
+            }
+            return MatchKind.Inside
+        }
+        if vm_is_plain_line(a1) {
+            // A line number is absolute: it opens once input reaches it, except an N,M range
+            // whose start was skipped by an earlier delete does not match past M.
+            let n1: u64 = vm_line_addr(a1)
+            if started || st.line_num < n1 { return MatchKind.No }
+            if st.line_num > n1 && vm_is_plain_line(a2) && st.line_num > vm_line_addr(a2) {
+                st.range_states[slot].hit_zero = true
+                return MatchKind.No
+            }
+        } else {
+            let hit1: bool = vm_match_single(prog, mut st, mut out, a1)?
+            if !hit1 { return MatchKind.No }
+        }
+        st.range_states[slot].hit_zero = true
+        st.range_states[slot].active = true
+        return vm_open_range(prog, mut st, mut out, a2, slot)?
+    }
+    vm_close_range(prog, mut st, mut out, a2, slot)?
+}
+
+/// Evaluates a command's address range, including `!`. Callers must check `st.broken_pipe` because
+/// probing `$` flushes due output before reading or opening a later file.
+priv fn vm_eval_addr(
+    prog: Program, mut st: VmState, mut out: OutWriter, addr: AddrRange,
+) -> MatchKind needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    match addr.spec {
+        .Any => vm_apply_neg(MatchKind.End, addr.negated),
+        .One { addr: a1 } => {
+            let hit: bool = vm_match_single(prog, mut st, mut out, a1)?
+            let base: MatchKind = if hit { MatchKind.End } else { MatchKind.No }
+            vm_apply_neg(base, addr.negated)
+        },
+        .Range { a1, a2, slot } => {
+            let raw: MatchKind = vm_eval_range(prog, mut st, mut out, a1, a2, slot.to_u64())?
+            vm_apply_neg(raw, addr.negated)
+        },
+    }
+}

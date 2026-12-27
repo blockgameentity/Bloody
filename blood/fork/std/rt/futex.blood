@@ -1,0 +1,484 @@
+/// Timed waits on a 32-bit word, paired with the wake intrinsics in `std/sync/atomic.blood`.
+namespace std.rt;
+
+/// Timed 0-FD wait: Linux `syscall(SYS_futex, ...)` (`202` x86-64, `98` aarch64), Darwin's public
+/// `os_sync_wait_on_address_with_timeout` (libSystem, macOS 14.4+ / iOS 17.4+ / tvOS 17.4+ /
+/// visionOS 1.1+ / watchOS 10.4+), and POSIX `nanosleep` for the bounded backoff used when a
+/// native timed wait is absent or fails persistently.
+@target(os: "linux", os: "macos")
+priv shareable extern service WaitSys {
+    @target(os: "linux") fn futex_wait(
+        nr: i64,
+        ...uaddr: u64,
+        op: i32,
+        val: u32,
+        mut timeout: std.os.Timespec,
+        uaddr2: u64,
+        val3: u32,
+    ) -> i64 = "syscall";
+    @target(os: "macos") fn os_sync_wait_timeout(
+        addr: u64,
+        val: u64,
+        size: u64,
+        flags: u32,
+        clockid: u32,
+        timeout_ns: u64,
+    ) -> i32 = "os_sync_wait_on_address_with_timeout"
+    @target(os: "linux", os: "macos") fn nanosleep(mut req: std.os.Timespec, mut rem: std.os.Timespec) -> i32 = "nanosleep";
+}
+
+/// Timed futex / Darwin `os_sync_wait_on_address_with_timeout` constants.
+/// `OS_CLOCK_MACH_ABSOLUTE_TIME` (`32`) matches `std.rt.monotonic_ns()` (`CLOCK_UPTIME_RAW`).
+/// `DARWIN_WAIT_MAX_NS` (`0x7FFF_FFFF * 1_000_000_000`) matches Linux's max slice, avoiding
+/// 1 s spurious wakeups while staying well below `i64`/`u64` and `ns * 3` overflow on arm64.
+pub const FUTEX_WAIT_PRIVATE: i32 = 128i32;
+priv const OS_SYNC_WAIT_ON_ADDRESS_NONE: u32 = 0
+priv const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32
+pub const DARWIN_WAIT_MAX_NS: u64 = 2_147_483_647_000_000_000
+priv const LINUX_FUTEX_MAX_SEC: u64 = 0x7FFF_FFFFu64;
+
+/// Target-independent OS error codes used by the pure wait classifiers so unit tests cover
+/// Linux, Darwin, and Windows branches identically on any host.
+priv const LINUX_EINTR: i32 = 4i32;
+priv const LINUX_EAGAIN: i32 = 11i32;
+priv const LINUX_ETIMEDOUT: i32 = 110i32;
+priv const DARWIN_EINTR: i32 = 4i32;
+priv const DARWIN_ETIMEDOUT: i32 = 60i32;
+priv const WIN_ERROR_TIMEOUT: u32 = 1460u32;
+
+/// Bounded exponential backoff bounds (nanoseconds) when native timed wait is unavailable or
+/// fails with a non-transient error (`100 us` initial, doubling up to `10 ms`).
+pub const WAIT_FALLBACK_INIT_NS: u64 = 100_000u64;
+pub const WAIT_FALLBACK_MAX_NS: u64 = 10_000_000u64;
+
+/// Prompt native returns allowed in a row without clock progress before one bounded nap. A real
+/// `EINTR` or spurious wake inside one clock tick never sleeps, and a stopped clock cannot spin.
+priv const WAIT_STALLED_RETRY_LIMIT: u32 = 64u32;
+
+/// Normalized outcome of one native timed wait call.
+@derive(std.Eq, Copy)
+pub enum WaitOutcome {
+    /// Kernel reported a wake (or value mismatch before sleeping on Darwin/Windows).
+    Woken,
+    /// Transient signal interruption (`EINTR`) or word changed before sleeping (`EAGAIN`).
+    Retry,
+    /// Requested wait slice expired (`ETIMEDOUT` / `ERROR_TIMEOUT`).
+    Timeout,
+    /// Wait primitive is absent or failed persistently (`ENOSYS`, `EPERM`, `EINVAL`, `EFAULT`, etc.).
+    Unsupported,
+}
+
+/// Action taken by `park_u32_timeout` after one native wait completes.
+@derive(std.Eq, Copy)
+pub enum WaitAction {
+    /// Exit `park_u32_timeout` (deadline reached or unclamped timeout completed).
+    Break,
+    /// Re-check the atomic word and deadline and continue using the native wait primitive.
+    ContinueNative { backoff_ns: u64 },
+    /// Switch to bounded fallback sleeping for `sleep_ns` nanoseconds, then re-check.
+    SleepFallback { sleep_ns: u64, next_backoff_ns: u64 },
+}
+
+/// What is left of one native timed wait. `last_now` is the latest time already charged: the
+/// last clock reading, plus any sleep charged while the clock stood still, so a coarse clock that
+/// ticks later never charges the same sleep twice.
+@derive(Copy)
+pub struct WaitBudget { priv rem: u64, priv last_now: u64, priv stalled_retries: u32 }
+
+/// Linux `SYS_futex` syscall number (`202` on `x86_64`, `98` on `aarch64`).
+pub fn linux_futex_nr(arch: std.os.CpuArch) -> i64 {
+    match arch {
+        std.os.CpuArch.Aarch64 => 98i64,
+        std.os.CpuArch.X86_64 => 202i64,
+    }
+}
+
+/// Maps an optional CPU architecture to Linux `SYS_futex`, returning `None` when unknown instead
+/// of guessing `x86_64` (`202` is `SYS_accept` on `aarch64`).
+pub fn linux_futex_nr_opt(arch: Option<std.os.CpuArch>) -> Option<i64> {
+    match arch {
+        Option.Some(a) => Option<i64>.Some(linux_futex_nr(a)),
+        Option.None => Option<i64>.None,
+    }
+}
+
+/// Maps a cached `std.rt.host_cpu_word()` (`1` = `x86_64`, `2` = `aarch64`) to Linux `SYS_futex`.
+/// Any other value (including `0` uncached) returns `None`.
+pub fn linux_futex_nr_from_word(word: u64) -> Option<i64> {
+    if word == 2u64 {
+        Option<i64>.Some(98i64)
+    } else if word == 1u64 {
+        Option<i64>.Some(202i64)
+    } else {
+        Option<i64>.None
+    }
+}
+
+/// Resolves Linux `SYS_futex` from `std.rt.host_cpu_word()` or the shared `std.rt` `uname(2)`
+/// probe without falling back to `x86_64`, caching a failed/unknown probe, or calling
+/// step-counted helpers outside `std.rt`.
+priv fn resolve_linux_futex_nr() -> Option<i64> {
+    let cached = linux_futex_nr_from_word(std.rt.host_cpu_word())
+    if cached is .Some { return cached }
+    let word = if std.os.target() is .Linux { uname_arch_word() } else { 0 }
+    let nr = linux_futex_nr_from_word(word)
+    if nr is .Some { std.rt.set_host_cpu_word(word) }
+    nr
+}
+
+/// Classifies Linux `syscall(SYS_futex, FUTEX_WAIT_PRIVATE, ...)` return value `rc` and `errno`.
+pub fn classify_linux_futex_wait(rc: i64, err: i32) -> WaitOutcome {
+    if rc == 0i64 {
+        WaitOutcome.Woken
+    } else if rc == -1i64 {
+        if err == LINUX_EINTR || err == LINUX_EAGAIN {
+            WaitOutcome.Retry
+        } else if err == LINUX_ETIMEDOUT {
+            WaitOutcome.Timeout
+        } else {
+            WaitOutcome.Unsupported
+        }
+    } else {
+        WaitOutcome.Unsupported
+    }
+}
+
+/// Classifies Darwin `os_sync_wait_on_address_with_timeout` return value `rc` and `errno`.
+/// Returns `>= 0` (remaining waiters, or `0` on mismatch) on wake and `-1` with `errno` set on
+/// failure. `EINVAL`, `EFAULT`, `ENOMEM`, and any `rc < -1` map to `.Unsupported`; because
+/// `fallback` in `park_u32_timeout_since` is per-call local, a transient `EFAULT` or `ENOMEM`
+/// sleeps with bounded backoff (`100 us`..`10 ms`) instead of spinning 64 times.
+pub fn classify_darwin_os_sync_wait(rc: i32, err: i32) -> WaitOutcome {
+    if rc >= 0 {
+        .Woken
+    } else if rc == -1 && err == DARWIN_EINTR {
+        .Retry
+    } else if rc == -1 && err == DARWIN_ETIMEDOUT {
+        .Timeout
+    } else {
+        .Unsupported
+    }
+}
+
+/// Classifies Windows `WaitOnAddress` `BOOL` return (`!= 0` woken, `0` failed) and `GetLastError()`.
+pub fn classify_win_wait_on_address(ok: i32, last_err: u32) -> WaitOutcome {
+    if ok != 0i32 {
+        WaitOutcome.Woken
+    } else if last_err == WIN_ERROR_TIMEOUT {
+        WaitOutcome.Timeout
+    } else {
+        WaitOutcome.Unsupported
+    }
+}
+
+/// Computes `(sleep_ns, next_backoff_ns)` for one fallback-sleep iteration, clamping `backoff_ns`
+/// to `WAIT_FALLBACK_INIT_NS..=WAIT_FALLBACK_MAX_NS` and capping `sleep_ns` at `rem`.
+@overflow(trap)
+pub fn wait_fallback_step(rem: u64, backoff_ns: u64) -> (u64, u64) {
+    let cur: u64 = if backoff_ns < WAIT_FALLBACK_INIT_NS {
+        WAIT_FALLBACK_INIT_NS
+    } else if backoff_ns > WAIT_FALLBACK_MAX_NS {
+        WAIT_FALLBACK_MAX_NS
+    } else {
+        backoff_ns
+    };
+    let sleep_ns: u64 = if rem < cur { rem } else { cur };
+    let next: u64 = if cur >= WAIT_FALLBACK_MAX_NS / 2u64 {
+        WAIT_FALLBACK_MAX_NS
+    } else {
+        cur * 2u64
+    };
+    (sleep_ns, next)
+}
+
+/// Pure transition after a native wait yields `outcome` on a slice where `clamped` records
+/// whether the OS timeout capped `rem`, and `rem_after` is the remaining nanoseconds to deadline.
+@overflow(trap)
+pub fn wait_action_after(outcome: WaitOutcome, clamped: bool, rem_after: u64, backoff_ns: u64) -> WaitAction {
+    match outcome {
+        WaitOutcome.Woken => WaitAction.ContinueNative { backoff_ns },
+        WaitOutcome.Retry => WaitAction.ContinueNative { backoff_ns },
+        WaitOutcome.Timeout => {
+            if clamped {
+                WaitAction.ContinueNative { backoff_ns }
+            } else if rem_after == 0u64 {
+                WaitAction.Break
+            } else {
+                let (sleep_ns, next_backoff_ns): (u64, u64) = wait_fallback_step(rem_after, backoff_ns);
+                WaitAction.SleepFallback { sleep_ns, next_backoff_ns }
+            }
+        },
+        WaitOutcome.Unsupported => {
+            if rem_after == 0u64 {
+                WaitAction.Break
+            } else {
+                let (sleep_ns, next_backoff_ns): (u64, u64) = wait_fallback_step(rem_after, backoff_ns);
+                WaitAction.SleepFallback { sleep_ns, next_backoff_ns }
+            }
+        },
+    }
+}
+
+/// Seeds a native `WaitBudget` for `timeout_ns`, flooring the initial clock reading `now` at
+/// `min_last_now` so nested callers (such as [[park_point]]) do not let a clock catch-up over a
+/// previously stalled or backward span also satisfy the inner slice. Passing `std.u64.MAX` as
+/// `min_last_now`, or passing `now == 0` with `min_last_now == 0` (a failed native `monotonic_ns`
+/// read with no baseline), pins `last_now` to `std.u64.MAX` for pure sleep-only accounting so a
+/// later `0 -> T` recovery cannot drain `rem` at once. Do not use for VM fiber clocks, which start
+/// at `0` as a valid virtual timestamp.
+@overflow(trap)
+pub fn wait_budget_start(timeout_ns: u64, now: u64, min_last_now: u64) -> WaitBudget {
+    let last_now = if now == 0 && min_last_now == 0 {
+        std.u64.MAX
+    } else if now > min_last_now {
+        now
+    } else {
+        min_last_now
+    }
+    WaitBudget { rem: timeout_ns, last_now, stalled_retries: 0 }
+}
+
+/// Charges one wait step that ended at clock reading `now`. A clock that moved forward charges the
+/// exact elapsed time. A clock that stood still or went backward charges `slept_ns`, the sleep
+/// requested or known to have been served, and a step with no sleep adds one to `stalled_retries`.
+@overflow(trap)
+pub fn wait_budget_charge(b: WaitBudget, now: u64, slept_ns: u64) -> WaitBudget {
+    if now > b.last_now {
+        return WaitBudget { rem: sub_sat_u64(b.rem, now - b.last_now), last_now: now, stalled_retries: 0u32 }
+    }
+    let charge: u64 = if slept_ns < b.rem { slept_ns } else { b.rem };
+    let stalled_retries: u32 = if charge != 0u64 {
+        0u32
+    } else if b.stalled_retries < WAIT_STALLED_RETRY_LIMIT {
+        b.stalled_retries + 1u32
+    } else {
+        WAIT_STALLED_RETRY_LIMIT
+    };
+    WaitBudget { rem: b.rem - charge, last_now: add_sat_u64(b.last_now, charge), stalled_retries }
+}
+
+/// Nanoseconds a native wait on a `chunk_ns` slice is known to have slept from `outcome` alone.
+/// Only an expired slice proves any: a wake or an error may return at once.
+@overflow(trap)
+priv fn wait_outcome_slept_ns(outcome: WaitOutcome, chunk_ns: u64) -> u64 {
+    if outcome is WaitOutcome.Timeout { chunk_ns } else { 0u64 }
+}
+
+/// Nap owed before the next native wait: `0` until `WAIT_STALLED_RETRY_LIMIT` prompt returns in a
+/// row saw no clock progress, then at most `WAIT_FALLBACK_INIT_NS`.
+@overflow(trap)
+pub fn wait_stalled_nap_ns(b: WaitBudget) -> u64 {
+    if b.stalled_retries < WAIT_STALLED_RETRY_LIMIT {
+        0u64
+    } else if b.rem < WAIT_FALLBACK_INIT_NS {
+        b.rem
+    } else {
+        WAIT_FALLBACK_INIT_NS
+    }
+}
+
+/// `std.sync`-private wrapper around [[WaitBudget]] so native timed-wait loops in `std/sync` share
+/// `std.rt`'s stalled-clock accounting without adding public API surface.
+@derive(Copy)
+priv struct std.sync.WaitBudget {
+    priv inner: std.rt.WaitBudget,
+}
+
+/// [[wait_budget_start]] for `std.sync` native timed-wait callers (with `min_last_now == 0`).
+@inline
+@overflow(trap)
+priv fn std.sync.wait_budget_start(timeout_ns: u64, now: u64) -> std.sync.WaitBudget {
+    std.sync.WaitBudget { inner: std.rt.wait_budget_start(timeout_ns, now, 0) }
+}
+
+/// [[wait_budget_charge]] for `std.sync` native timed-wait callers.
+@inline
+@overflow(trap)
+priv fn std.sync.wait_budget_charge(
+    b: std.sync.WaitBudget,
+    now: u64,
+    slept_ns: u64,
+) -> std.sync.WaitBudget {
+    std.sync.WaitBudget { inner: std.rt.wait_budget_charge(b.inner, now, slept_ns) }
+}
+
+/// Remaining nanoseconds tracked by `b`.
+@inline
+priv fn std.sync.wait_budget_rem(b: std.sync.WaitBudget) -> u64 {
+    b.inner.rem
+}
+
+/// Whether `b` holds a monotonic baseline rather than the `std.u64.MAX` sleep-only pin.
+@inline
+priv fn std.sync.wait_budget_has_baseline(b: std.sync.WaitBudget) -> bool {
+    b.inner.last_now != std.u64.MAX
+}
+
+/// Monotonic baseline watermark (or `std.u64.MAX` when sleep-only) tracked by `b`, for passing as
+/// `min_last_now` to [[park_u32_timeout]] and detecting forward clock progress without charging.
+@inline
+priv fn std.sync.wait_budget_last_now(b: std.sync.WaitBudget) -> u64 {
+    b.inner.last_now
+}
+
+/// [[wait_stalled_nap_ns]] for `std.sync` native timed-wait callers.
+@inline
+@overflow(trap)
+priv fn std.sync.wait_stalled_nap_ns(b: std.sync.WaitBudget) -> u64 {
+    std.rt.wait_stalled_nap_ns(b.inner)
+}
+
+/// Longest slice of `rem` one native timed wait accepts on `os` (a `std.os.target_os()` tag).
+@overflow(trap)
+priv fn native_wait_chunk_ns(os: u8, rem: u64) -> u64 {
+    let max_ns: u64 = if os == 2u8 {
+        WIN_WAIT_MAX_NS
+    } else if os == 1u8 {
+        DARWIN_WAIT_MAX_NS
+    } else {
+        LINUX_FUTEX_MAX_SEC * 1_000_000_000u64
+    };
+    if rem > max_ns { max_ns } else { rem }
+}
+
+/// Converts remaining nanoseconds `rem > 0` into one Windows `WaitOnAddress` millisecond slice,
+/// rounded up and clamped to `1..=0x7FFF_FFFF` (never `0` and never `INFINITE = 0xFFFF_FFFF`).
+@overflow(trap)
+pub fn win_wait_chunk_ms(rem: u64) -> u32 {
+    if rem >= WIN_WAIT_MAX_NS {
+        WIN_WAIT_MAX_MS
+    } else {
+        let ms: u64 = (rem + 999_999u64) / 1_000_000u64;
+        if ms == 0u64 { 1u32 } else if ms > WIN_WAIT_MAX_MS.to_u64() { WIN_WAIT_MAX_MS } else { ms.to_u32() }
+    }
+}
+
+/// Saturating `u64` addition for monotonic deadline arithmetic.
+@overflow(trap)
+pub fn add_sat_u64(a: u64, b: u64) -> u64 {
+    if b > 0xFFFF_FFFF_FFFF_FFFFu64 - a { 0xFFFF_FFFF_FFFF_FFFFu64 } else { a + b }
+}
+
+/// Sleeps for at most `WAIT_FALLBACK_MAX_NS` (`10 ms`) without busy-spinning when a native timed
+/// wait is absent or fails persistently.
+@overflow(trap)
+priv fn fallback_sleep_ns(ns: u64) {
+    if ns == 0u64 { return }
+    let clamped: u64 = if ns > WAIT_FALLBACK_MAX_NS { WAIT_FALLBACK_MAX_NS } else { ns };
+    if std.os.target_os() == 2u8 {
+        let ms: u32 = win_wait_chunk_ms(clamped);
+        provide { WinKernelSys } { WinKernelSys.sleep_ms(ms) }
+    } else if std.os.target_os() != 3u8 {
+        let req: std.os.Timespec = std.os.Timespec { sec: 0i64, nsec: clamped.to_i64() };
+        let rem: std.os.Timespec = std.os.Timespec { sec: 0i64, nsec: 0i64 };
+        let rc: i32 = provide { WaitSys } { WaitSys.nanosleep(mut req, mut rem) };
+        if rc == -1i32 && rt_posix_errno(0i32) != std.os.EINTR {
+            pool_yield()
+        }
+    }
+}
+
+/// Issues one platform-native timed wait for `chunk_ns > 0` nanoseconds, a slice from
+/// [[native_wait_chunk_ns]], returning its classified outcome.
+@overflow(trap)
+priv fn native_wait_once(addr: u64, expected: u32, chunk_ns: u64) -> WaitOutcome {
+    if std.os.target_os() == 2u8 {
+        let ms: u32 = win_wait_chunk_ms(chunk_ns);
+        let exp: u32 = expected;
+        let ok: i32 = provide { std.rt.WinRtSys } {
+            std.rt.WinRtSys.wait_on_address(win_ptr(addr), mut exp, 4u64, ms)
+        };
+        let err: u32 = if ok == 0i32 {
+            provide { WinKernelSys } { WinKernelSys.get_last_error() }
+        } else {
+            0u32
+        };
+        classify_win_wait_on_address(ok, err)
+    } else if std.os.linux() {
+        let nr: i64 = match resolve_linux_futex_nr() {
+            Option.Some(n) => n,
+            Option.None => return WaitOutcome.Unsupported,
+        };
+        let sec: i64 = (chunk_ns / 1_000_000_000u64).to_i64();
+        let nsec: i64 = (chunk_ns % 1_000_000_000u64).to_i64();
+        let ts: std.os.Timespec = std.os.Timespec { sec, nsec };
+        let rc: i64 = provide { WaitSys } {
+            WaitSys.futex_wait(nr, addr, FUTEX_WAIT_PRIVATE, expected, mut ts, 0u64, 0u32)
+        };
+        let err: i32 = if rc == -1i64 { rt_posix_errno(0i32) } else { 0i32 };
+        classify_linux_futex_wait(rc, err)
+    } else if std.os.target_os() == 1u8 {
+        let rc = provide { WaitSys } {
+            WaitSys.os_sync_wait_timeout(
+                addr,
+                expected.to_u64(),
+                4,
+                OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                OS_CLOCK_MACH_ABSOLUTE_TIME,
+                chunk_ns,
+            )
+        }
+        let err = if rc == -1 { rt_posix_errno(0) } else { 0 }
+        classify_darwin_os_sync_wait(rc, err)
+    } else {
+        WaitOutcome.Unsupported
+    }
+}
+
+@overflow(trap)
+priv fn park_u32_timeout_since(addr: u64, expected: u32, timeout_ns: u64, min_last_now: u64) {
+    if timeout_ns == 0u64 { return }
+    if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { return }
+    if std.os.target_os() == 3u8 { return }
+    let start: WaitBudget = wait_budget_start(timeout_ns, std.rt.monotonic_ns(), min_last_now);
+    loop (fallback: bool = false, backoff_ns: u64 = WAIT_FALLBACK_INIT_NS, budget: WaitBudget = start) {
+        if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { break }
+        if budget.rem == 0u64 { break }
+        if fallback {
+            let (sleep_ns, next_backoff): (u64, u64) = wait_fallback_step(budget.rem, backoff_ns);
+            fallback_sleep_ns(sleep_ns);
+            continue(true, next_backoff, wait_budget_charge(budget, std.rt.monotonic_ns(), sleep_ns))
+        }
+        let chunk_ns: u64 = native_wait_chunk_ns(std.os.target_os(), budget.rem);
+        let clamped: bool = chunk_ns < budget.rem;
+        let outcome: WaitOutcome = native_wait_once(addr, expected, chunk_ns);
+        if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { break }
+        let after: WaitBudget = wait_budget_charge(budget, std.rt.monotonic_ns(), wait_outcome_slept_ns(outcome, chunk_ns));
+        match wait_action_after(outcome, clamped, after.rem, backoff_ns) {
+            WaitAction.Break => break,
+            WaitAction.ContinueNative { backoff_ns: nb } => {
+                let nap_ns: u64 = wait_stalled_nap_ns(after);
+                if nap_ns == 0u64 { continue(false, nb, after) }
+                fallback_sleep_ns(nap_ns);
+                continue(false, nb, wait_budget_charge(after, std.rt.monotonic_ns(), nap_ns))
+            },
+            WaitAction.SleepFallback { sleep_ns, next_backoff_ns } => {
+                fallback_sleep_ns(sleep_ns);
+                continue(true, next_backoff_ns, wait_budget_charge(after, std.rt.monotonic_ns(), sleep_ns))
+            },
+        }
+    }
+}
+
+/// Parks the calling thread while `*addr == expected` for up to `timeout_ns` nanoseconds with
+/// zero file descriptors (`WaitOnAddress` on Windows, `SYS_futex` on Linux, and
+/// `os_sync_wait_on_address_with_timeout` on Darwin, clamped to [[DARWIN_WAIT_MAX_NS]] per call).
+/// Persistent OS errors or an unrecognized Linux architecture drop into
+/// bounded exponential backoff sleeps (`100 us`..`10 ms`) instead of tight-looping. When the
+/// monotonic clock fails or stops, each sleep is charged as requested, so the wait still ends.
+@overflow(trap)
+pub fn park_u32_timeout_raw(addr: u64, expected: u32, timeout_ns: u64) {
+    park_u32_timeout_since(addr, expected, timeout_ns, 0u64)
+}
+
+/// Hookable timed futex wait; calls [[park_u32_timeout_since]] directly (sharing it with
+/// [[park_u32_timeout_raw]]) with an optional `min_last_now` watermark floor so outer callers
+/// sharing a `WaitBudget` (such as [[park_point]]) do not double-charge a catch-up jump after a
+/// stall or backward clock step. Passing `std.u64.MAX` as `min_last_now` disables clock-based
+/// charging (pure sleep-only accounting, since no `u64` reading is strictly greater than
+/// `std.u64.MAX`) for callers without a baseline clock reading.
+@inline
+@overflow(trap)
+pub fn park_u32_timeout(addr: u64, expected: u32, timeout_ns: u64, min_last_now: u64 = 0u64) {
+    park_u32_timeout_since(addr, expected, timeout_ns, min_last_now)
+}

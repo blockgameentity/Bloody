@@ -1,0 +1,555 @@
+/// Regression tests for PDF lexer, predictor, xref, text, and stream-decode fast paths.
+namespace pdf
+
+test "pdf.w1: SIMD hex decode, bounded literal error order, and name 64B boundary parity" {
+    let hex_chars: [u8] = b"0123456789abcdefABCDEF"
+    let ws: [u8; 6] = [0u8, 9u8, 10u8, 12u8, 13u8, 32u8]
+    for n in 0u64..99u64 {
+        let raw = std.bytes.Bytes.with_capacity(n + 4u64)
+        for i in 0u64..n {
+            if n > 0u64 && i == n / 2u64 { raw.push_byte(ws[n % 6u64]) }
+            raw.push_byte(hex_chars[(i * 5u64 + n) % hex_chars.len()])
+        }
+        let dec = std.bytes.Bytes.new()
+        decode_hex_str_into(raw.view_of(), 0u64, raw.len(), mut dec)?
+        assert dec.len() == (n + 1u64) / 2u64
+    }
+    // Exhaustive single-byte check across 0..=255 at SIMD lane 17.
+    let probe: [u8; 34] = ['4'; 34]
+    for b in 0u64..256u64 {
+        let u = b.to_u8()
+        probe[17] = u
+        let is_hex = (u >= '0' && u <= '9') || (u >= 'A' && u <= 'F') || (u >= 'a' && u <= 'f')
+        let out = std.bytes.Bytes.new()
+        let res: Result<(), Error> = try { decode_hex_str_into(probe, 0u64, 34u64, mut out)?; .Ok(()) } catch { e => .Err(e) }
+        if is_hex || is_pdf_ws(u) { assert res is .Ok(()) }
+        else { assert res is .Err(.Syntax { at: 17u64, .. }) }
+    }
+    // Bounded literal decode exact error order vs continuation.
+    let o1 = std.bytes.Bytes.new()
+    assert (try decode_lit_into_bounded(b"abc\\", 0u64, 4u64, mut o1, 2u64)) is .Err(.LimitExceeded { .. })
+    let o2 = std.bytes.Bytes.new()
+    assert (try decode_lit_into_bounded(b"ab\\", 0u64, 3u64, mut o2, 2u64)) is .Err(.UnexpectedEof { .. })
+    let o3 = std.bytes.Bytes.new()
+    decode_lit_into_bounded(b"ab\\\n", 0u64, 4u64, mut o3, 2u64)?
+    assert std.bytes.eq(o3.view_of(), b"ab")
+    // Name 64B chunk boundary and NUL rejection.
+    let nm = std.bytes.Bytes.with_capacity(80u64)
+    for _ in 0u64..63u64 { nm.push_byte('A') }
+    nm.push_str("#20#2F")
+    for _ in 0u64..10u64 { nm.push_byte('Z') }
+    let nd = std.bytes.Bytes.new()
+    decode_name_into(nm.view_of(), 0u64, nm.len(), mut nd)?
+    assert nd.len() == 75u64 && nd.view_of()[63] == ' ' && nd.view_of()[64] == '/'
+    let nb = std.bytes.Bytes.new()
+    assert (try decode_name_into(b"A#00B", 0u64, 5u64, mut nb)) is .Err(.Syntax { .. })
+}
+
+test "pdf.w1: lexer numbers, refs, and text fast-path edge cases" {
+    let l1 = Lexer.new(0u64, 19u64)
+    assert next_token(b"9223372036854775807", mut l1)?.kind is .Int(9_223_372_036_854_775_807i64)
+    let l2 = Lexer.new(0u64, 19u64)
+    assert next_token(b"9223372036854775808", mut l2)?.kind is .Real
+    let l3 = Lexer.new(0u64, 21u64)
+    assert next_token(b"000000000000000000001", mut l3)?.kind is .Int(1i64)
+    let l4 = Lexer.new(0u64, 3u64)
+    assert (try next_token(b"-. ", mut l4)) is .Err(.Syntax { .. })
+    let lr1 = Lexer.new(0u64, 5u64)
+    assert try_read_ref_tail(b" 0 Rx", mut lr1) is .None && lr1.pos == 0u64
+    let lr2 = Lexer.new(0u64, 4u64)
+    assert try_read_ref_tail(b" 0 R", mut lr2) is .Some((0u16, 4u64)) && lr2.pos == 4u64
+    let out = std.bytes.Bytes.new()
+    let ops: Vec<ContentOp> = []; let tj: Vec<TjItem> = []
+    extract_stream_text(b"q 10 20 m S Q BT [(A) -179 (B) -180 (C) -179.9 (D) -180.0 (E)] TJ (F) Tj ET", mut out, mut ops, mut tj, 1024u64)?
+    assert std.bytes.eq(out.view_of(), b"AB CD EF\n")
+    let out2 = std.bytes.Bytes.new()
+    assert (try extract_stream_text(b"12abc BT (x) Tj ET", mut out2, mut ops, mut tj, 1024u64)) is .Err(.Syntax { .. })
+}
+
+test "pdf.w1: predictor SIMD and narrow SWAR Up match scalar across widths" {
+    let widths: [u64; 6] = [1u64, 5u64, 6u64, 8u64, 9u64, 17u64]
+    let bpps: [u64; 3] = [1u64, 3u64, 4u64]
+    for bi in 0u64..3u64 {
+        let bpp = bpps[bi]
+        for wi in 0u64..6u64 {
+            let cols = widths[wi]
+            let rb = cols * bpp
+            let a = ObjArena.new()
+            let ds = "<< /Predictor 12 /Colors ${bpp} /BitsPerComponent 8 /Columns ${cols} >>"
+            let dbytes: [u8] = ds
+            let lx = Lexer.new(0u64, dbytes.len())
+            let pid = parse_value(dbytes, b"", .Main, mut lx, mut a, 0u64)?
+            let rows: u64 = 10u64
+            let enc = std.bytes.Bytes.with_capacity(rows * (rb + 1u64))
+            for r in 0u64..rows {
+                // Mix Up run with Paeth/Sub/Avg/None rows to verify SWAR loop exit handoff.
+                let filt: u8 = if r >= 1u64 && r <= 4u64 { 2u8 } else { (r % 5u64).to_u8() }
+                enc.push_byte(filt)
+                for c in 0u64..rb { enc.push_byte(((r * 37u64 + c * 13u64 + bpp) & 255u64).to_u8()) }
+            }
+            let got = apply_predictor(dbytes, a, b"", pid, enc.view_of())?
+            assert got.len() == rows * rb
+            let ref_out: Vec<u8> = Vec.filled(rows * rb, 0u8)
+            let ev = enc.view_of()
+            for r in 0u64..rows {
+                let sb = r * (rb + 1u64); let db = r * rb; let f = ev[sb]
+                for c in 0u64..rb {
+                    let s = ev[sb + 1u64 + c]
+                    let left: u8 = if c >= bpp { ref_out[db + c - bpp] } else { 0u8 }
+                    let up: u8 = if r > 0u64 { ref_out[db - rb + c] } else { 0u8 }
+                    let ul: u8 = if r > 0u64 && c >= bpp { ref_out[db - rb + c - bpp] } else { 0u8 }
+                    let pr: u8 = if f == 0u8 { 0u8 } else if f == 1u8 { left } else if f == 2u8 { up }
+                        else if f == 3u8 { ((left.to_u32() + up.to_u32()) >> 1u32).to_u8() }
+                        else { paeth_predictor(left.to_i32(), up.to_i32(), ul.to_i32()) }
+                    ref_out[db + c] = s.wrapping_add(pr)
+                }
+            }
+            assert std.bytes.eq(got.view_of(), ref_out.view_of())
+        }
+    }
+}
+
+test "pdf.w1: classic xref SWAR error offset and unfiltered single-element Contents array" {
+    for pos in 0u64..16u64 {
+        if pos == 10u64 { continue }
+        let row: [u8; 20] = ['0', '0', '0', '0', '0', '0', '0', '0', '0', '9', ' ', '0', '0', '0', '0', '0', ' ', 'n', ' ', '\n']
+        row[pos] = 'Z'
+        let b = std.bytes.Bytes.with_capacity(256u64)
+        b.push_str("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n")
+        let xo = b.len()
+        b.push_str("xref\n1 1\n")
+        let rstart = b.len()
+        b.push_bytes(row)
+        b.push_str("trailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n${xo}\n%%EOF\n")
+        let res: Result<(), Error> = try { let _ = parse_doc(b.view_of())?; .Ok(()) } catch { e => .Err(e) }
+        let exp = rstart + pos
+        assert match res { .Err(.InvalidXref { at }) => at == exp, _ => false }
+    }
+    let raw = build_mini_pdf([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents [4 0 R] >>",
+        "<< /Length 13 >>\nstream\nBT (OK) Tj ET\nendstream",
+    ], 1u64)
+    let doc = parse_doc(raw.view_of())?
+    let pages = collect_pages(raw.view_of(), mut doc)?
+    let out = std.bytes.Bytes.new()
+    extract_all_text(raw.view_of(), mut doc, pages.view_of(), mut out)?
+    assert std.bytes.eq(out.view_of(), b"OK\n\x0c")
+    // try_read_ref_tail must not wrap p + 3 under @overflow(wrap) when lex.pos > lim.
+    let lw1 = Lexer.new(0xFFFF_FFFF_FFFF_FFFFu64, 4u64)
+    assert try_read_ref_tail(b" 0 R", mut lw1) is .None
+    let lw2 = Lexer.new(0xFFFF_FFFF_FFFF_FFFDu64, 4u64)
+    assert try_read_ref_tail(b" 0 R", mut lw2) is .None
+    // Dict value at MAX_DEPTH rejects DepthLimitExceeded before lexing an unterminated value.
+    let dsrc = b"<< /K ("
+    let dlex = Lexer.new(0u64, dsrc.len())
+    let darena = ObjArena.new()
+    let dres: Result<ObjId, Error> = try { .Ok(parse_value(dsrc, b"", .Main, mut dlex, mut darena, MAX_DEPTH)?) } catch { e => .Err(e) }
+    assert dres is .Err(.DepthLimitExceeded)
+    // Inflated /Count on /Kids [] must succeed without preallocating.
+    let empty_pg = build_mini_pdf([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 2000000 /Kids [] >>",
+    ], 1u64)
+    let edoc = parse_doc(empty_pg.view_of())?
+    let epages = collect_pages(empty_pg.view_of(), mut edoc)?
+    assert epages.len() == 0u64
+}
+
+priv fn ref_png_unfilter(ev: [u8], rows: u64, rb: u64, bpp: u64) -> Vec<u8> {
+    let ref_out: Vec<u8> = Vec.filled(rows * rb, 0u8)
+    for r in 0u64..rows {
+        let sb = r * (rb + 1u64); let db = r * rb; let f = ev[sb]
+        for c in 0u64..rb {
+            let s = ev[sb + 1u64 + c]
+            let left: u8 = if c >= bpp { ref_out[db + c - bpp] } else { 0u8 }
+            let up: u8 = if r > 0u64 { ref_out[db - rb + c] } else { 0u8 }
+            let ul: u8 = if r > 0u64 && c >= bpp { ref_out[db - rb + c - bpp] } else { 0u8 }
+            let pr: u8 = if f == 0u8 { 0u8 } else if f == 1u8 { left } else if f == 2u8 { up }
+                else if f == 3u8 { ((left.to_u32() + up.to_u32()) >> 1u32).to_u8() }
+                else { paeth_predictor(left.to_i32(), up.to_i32(), ul.to_i32()) }
+            ref_out[db + c] = s.wrapping_add(pr)
+        }
+    }
+    ref_out
+}
+
+test "pdf.w2: wave4 Avg/Paeth SIMD widths, boundaries, and mixed runs" {
+    let extreme: [u8; 8] = [0u8, 1u8, 127u8, 128u8, 129u8, 254u8, 255u8, 64u8]
+    let bpps: [u64; 4] = [1u64, 2u64, 3u64, 4u64]
+    let cols_list: [u64; 14] = [1u64, 2u64, 3u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 23u64, 24u64, 25u64, 31u64, 37u64]
+    let state: u64 = 0x9E37_79B9_7F4A_7C15u64
+    for bi in 0u64..4u64 {
+        let bpp = bpps[bi]
+        for ci in 0u64..14u64 {
+            let cols = cols_list[ci]
+            let rb = cols * bpp
+            let ds = "<< /Predictor 15 /Colors ${bpp} /BitsPerComponent 8 /Columns ${cols} >>"
+            let dbytes: [u8] = ds
+            let a = ObjArena.new()
+            let lx = Lexer.new(0u64, dbytes.len())
+            let pid = parse_value(dbytes, b"", .Main, mut lx, mut a, 0u64)?
+            let rows: u64 = 12u64
+            let enc = std.bytes.Bytes.with_capacity(rows * (rb + 1u64))
+            // Pattern: r=0 Avg, r=1..=3 3-row Paeth (no wave4), r=4 None, r=5..=8 4-row Paeth (wave4), r=9..=11 3-row Avg.
+            for r in 0u64..rows {
+                let f: u8 = if r == 0u64 { 3u8 } else if r <= 3u64 { 4u8 } else if r == 4u64 { 0u8 }
+                    else if r <= 8u64 { if (ci & 1u64) == 0u64 { 4u8 } else { 3u8 } } else { 3u8 }
+                enc.push_byte(f)
+                for c in 0u64..rb {
+                    if r <= 5u64 { enc.push_byte(extreme[(r * 3u64 + c + bpp) & 7u64]) }
+                    else { state = state ^ (state << 13u64); state = state ^ (state >> 7u64); state = state ^ (state << 17u64); enc.push_byte((state & 255u64).to_u8()) }
+                }
+            }
+            let got = apply_predictor(dbytes, a, b"", pid, enc.view_of())?
+            let want = ref_png_unfilter(enc.view_of(), rows, rb, bpp)
+            assert std.bytes.eq(got.view_of(), want.view_of())
+        }
+    }
+    // 5-row consecutive Avg and Paeth runs at rb=24..=27 for bpp=1 plus r=0 Paeth.
+    for filt in 3u64..5u64 {
+        for rb in 24u64..28u64 {
+            let ds = "<< /Predictor 15 /Colors 1 /BitsPerComponent 8 /Columns ${rb} >>"
+            let dbytes: [u8] = ds
+            let a = ObjArena.new(); let lx = Lexer.new(0u64, dbytes.len())
+            let pid = parse_value(dbytes, b"", .Main, mut lx, mut a, 0u64)?
+            let enc = std.bytes.Bytes.with_capacity(6u64 * (rb + 1u64))
+            for r in 0u64..6u64 {
+                enc.push_byte(filt.to_u8())
+                for c in 0u64..rb { enc.push_byte(((r * 53u64 + c * 19u64 + filt * 7u64) & 255u64).to_u8()) }
+            }
+            assert std.bytes.eq(apply_predictor(dbytes, a, b"", pid, enc.view_of())?.view_of(), ref_png_unfilter(enc.view_of(), 6u64, rb, 1u64).view_of())
+        }
+    }
+}
+
+priv fn ref_hex_decode(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let have_hi = false
+    let hi: u8 = 0u8
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 0u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8 { continue }
+        let d: u8 = if b >= '0' && b <= '9' { b - '0' }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10u8 }
+            else { b - 'a' + 10u8 }
+        if !have_hi { hi = d; have_hi = true }
+        else { out.push((hi << 4u8) | d); have_hi = false }
+    }
+    if have_hi { out.push(hi << 4u8) }
+    out
+}
+
+priv fn hex_digit_char(nib: u8, upper: bool) -> u8 {
+    if nib < 10u8 { '0' + nib } else if upper { 'A' + (nib - 10u8) } else { 'a' + (nib - 10u8) }
+}
+
+test "pdf.w2: hex 64B/72B wrap, adaptive name/lit fast paths, and decode limits" {
+    let hex_chars: [u8] = b"0123456789ABCDEFabcdef"
+    let ws_chars: [u8; 6] = [0u8, 9u8, 10u8, 12u8, 13u8, 32u8]
+    // Wrapped 72-column hex crossing 32B/64B SIMD and 512B staging chunk boundaries (exact bytes).
+    let raw = std.bytes.Bytes.with_capacity(1400u64)
+    for i in 0u64..1100u64 {
+        if i > 0u64 && i % 72u64 == 0u64 { raw.push_bytes(b"\r\n") }
+        raw.push_byte(hex_chars[(i * 7u64 + 3u64) % hex_chars.len()])
+    }
+    let want_raw = ref_hex_decode(raw.view_of())
+    let out = std.bytes.Bytes.new()
+    decode_hex_str_into(raw.view_of(), 0u64, raw.len(), mut out)?
+    assert std.bytes.eq(out.view_of(), want_raw.view_of())
+    // Exact max_out boundaries on 511-byte (1022-digit), 512-byte (1024-digit), and 550-byte inputs.
+    let o550 = std.bytes.Bytes.new()
+    decode_hex_into_bounded(raw.view_of(), 0u64, raw.len(), mut o550, 550u64, false)?
+    assert std.bytes.eq(o550.view_of(), want_raw.view_of())
+    let o549 = std.bytes.Bytes.new()
+    assert (try decode_hex_into_bounded(raw.view_of(), 0u64, raw.len(), mut o549, 549u64, false)) is .Err(.LimitExceeded { .. })
+    let o512_short = std.bytes.Bytes.new()
+    assert (try decode_hex_into_bounded(raw.view_of(), 0u64, raw.len(), mut o512_short, 512u64, false)) is .Err(.LimitExceeded { .. })
+    let h1024 = std.bytes.Bytes.with_capacity(1024u64)
+    for i in 0u64..1024u64 { h1024.push_byte(hex_digit_char(((i * 5u64 + (i >> 3u64) + 1u64) & 15u64).to_u8(), (i & 1u64) == 0u64)) }
+    let w512 = ref_hex_decode(h1024.view_of())
+    let w511 = ref_hex_decode(h1024.view_of()[..1022u64])
+    let b512_ok = std.bytes.Bytes.new()
+    decode_hex_into_bounded(h1024.view_of(), 0u64, 1024u64, mut b512_ok, 512u64, false)?
+    assert std.bytes.eq(b512_ok.view_of(), w512.view_of())
+    let b512_err = std.bytes.Bytes.new()
+    assert (try decode_hex_into_bounded(h1024.view_of(), 0u64, 1024u64, mut b512_err, 511u64, false)) is .Err(.LimitExceeded { .. })
+    let b511_ok = std.bytes.Bytes.new()
+    decode_hex_into_bounded(h1024.view_of(), 0u64, 1022u64, mut b511_ok, 511u64, false)?
+    assert std.bytes.eq(b511_ok.view_of(), w511.view_of())
+    let b511_err = std.bytes.Bytes.new()
+    assert (try decode_hex_into_bounded(h1024.view_of(), 0u64, 1022u64, mut b511_err, 510u64, false)) is .Err(.LimitExceeded { .. })
+    // Exact byte content across SIMD/chunk lengths (contiguous and mixed-whitespace, even and odd).
+    let lens: [u64; 10] = [32u64, 33u64, 64u64, 65u64, 511u64, 512u64, 513u64, 1023u64, 1024u64, 1025u64]
+    for li in 0u64..10u64 {
+        let n = lens[li]
+        for with_ws in 0u64..2u64 {
+            let hx = std.bytes.Bytes.with_capacity(n + 64u64)
+            for i in 0u64..n {
+                if with_ws == 1u64 && i > 0u64 && i % 37u64 == 0u64 { hx.push_byte(ws_chars[(i + li) % 6u64]) }
+                let nib = ((i * 11u64 + li * 3u64 + (i >> 2u64)) & 15u64).to_u8()
+                hx.push_byte(hex_digit_char(nib, ((i + li) & 1u64) == 0u64))
+            }
+            let got = std.bytes.Bytes.new()
+            decode_hex_str_into(hx.view_of(), 0u64, hx.len(), mut got)?
+            let want = ref_hex_decode(hx.view_of())
+            assert std.bytes.eq(got.view_of(), want.view_of())
+        }
+    }
+    // Invalid hex byte at 32B/64B SIMD boundary lanes (0, 8, 15, 31, 32, 63, 64).
+    let bad_lanes: [u64; 7] = [0u64, 8u64, 15u64, 31u64, 32u64, 63u64, 64u64]
+    for li in 0u64..7u64 {
+        let lane = bad_lanes[li]
+        let p: [u8; 70] = ['a'; 70]
+        p[lane] = 'g'
+        let bo = std.bytes.Bytes.new()
+        assert match (try decode_hex_str_into(p, 0u64, 70u64, mut bo)) { .Err(.Syntax { at, .. }) => at == lane, _ => false }
+    }
+    // Literal: initial >= 24B plain run sets last_run=30, escape sets wi=1, next >= 32B run hits wi > 0 SIMD flush.
+    let sp = std.bytes.Bytes.with_capacity(200u64)
+    let sp_want = std.bytes.Bytes.with_capacity(200u64)
+    for i in 0u64..30u64 { let c = 'a' + (i % 26u64).to_u8(); sp.push_byte(c); sp_want.push_byte(c) }
+    sp.push_str("\\n"); sp_want.push_byte('\n')
+    for i in 0u64..40u64 { let c = 'A' + (i % 26u64).to_u8(); sp.push_byte(c); sp_want.push_byte(c) }
+    sp.push_str("\\("); sp_want.push_byte('(')
+    for i in 0u64..40u64 { let c = '0' + (i % 10u64).to_u8(); sp.push_byte(c); sp_want.push_byte(c) }
+    let so = std.bytes.Bytes.new()
+    decode_lit_into_bounded(sp.view_of(), 0u64, sp.len(), mut so, 112u64)?
+    assert std.bytes.eq(so.view_of(), sp_want.view_of())
+    // Tight max_out error order across wi > 0 flush (30 plain + '\n' + 40 plain = 71).
+    let wt = std.bytes.Bytes.with_capacity(80u64)
+    let wt_want = std.bytes.Bytes.with_capacity(80u64)
+    for i in 0u64..30u64 { let c = 'A' + (i % 26u64).to_u8(); wt.push_byte(c); wt_want.push_byte(c) }
+    wt.push_str("\\n"); wt_want.push_byte('\n')
+    for i in 0u64..40u64 { let c = 'a' + (i % 26u64).to_u8(); wt.push_byte(c); wt_want.push_byte(c) }
+    wt.push_byte('\\')
+    let we1 = std.bytes.Bytes.new()
+    assert (try decode_lit_into_bounded(wt.view_of(), 0u64, wt.len(), mut we1, 71u64)) is .Err(.UnexpectedEof { .. })
+    wt.push_byte('\n')
+    let we2 = std.bytes.Bytes.new()
+    decode_lit_into_bounded(wt.view_of(), 0u64, wt.len(), mut we2, 71u64)?
+    assert std.bytes.eq(we2.view_of(), wt_want.view_of())
+    let wt_over = std.bytes.Bytes.with_capacity(80u64)
+    wt_over.push_bytes(wt.view_of()[..72u64])
+    wt_over.push_byte('Z')
+    let we3 = std.bytes.Bytes.new()
+    assert (try decode_lit_into_bounded(wt_over.view_of(), 0u64, wt_over.len(), mut we3, 71u64)) is .Err(.LimitExceeded { .. })
+    // Literal wi > 0 across 511/512/513 chunk lengths.
+    let sl = std.bytes.Bytes.with_capacity(1700u64)
+    let sl_want = std.bytes.Bytes.with_capacity(1700u64)
+    for i in 0u64..30u64 { let c = 'A' + (i % 26u64).to_u8(); sl.push_byte(c); sl_want.push_byte(c) }
+    sl.push_str("\\n"); sl_want.push_byte('\n')
+    for i in 0u64..511u64 { let c = 'a' + (i % 26u64).to_u8(); sl.push_byte(c); sl_want.push_byte(c) }
+    sl.push_str("\\("); sl_want.push_byte('(')
+    for i in 0u64..512u64 { let c = 'A' + ((i + 7u64) % 26u64).to_u8(); sl.push_byte(c); sl_want.push_byte(c) }
+    sl.push_str("\\)"); sl_want.push_byte(')')
+    for i in 0u64..513u64 { let c = '0' + (i % 10u64).to_u8(); sl.push_byte(c); sl_want.push_byte(c) }
+    let slo = std.bytes.Bytes.new()
+    decode_lit_into_bounded(sl.view_of(), 0u64, sl.len(), mut slo, sl_want.len())?
+    assert std.bytes.eq(slo.view_of(), sl_want.view_of())
+    // Dense escapes (12 '\n') + 116 'X' fills 128B buffer (last_run=128); 30 'X' + '\t' + 40 'Y' re-enters wi > 0 SIMD flush.
+    let dn = std.bytes.Bytes.with_capacity(240u64)
+    let dn_want = std.bytes.Bytes.with_capacity(240u64)
+    for _ in 0u64..12u64 { dn.push_str("\\n"); dn_want.push_byte('\n') }
+    for i in 0u64..146u64 { let c = 'A' + (i % 26u64).to_u8(); dn.push_byte(c); dn_want.push_byte(c) }
+    dn.push_str("\\t"); dn_want.push_byte('\t')
+    for i in 0u64..40u64 { let c = 'a' + (i % 26u64).to_u8(); dn.push_byte(c); dn_want.push_byte(c) }
+    let do_ = std.bytes.Bytes.new()
+    decode_lit_into_bounded(dn.view_of(), 0u64, dn.len(), mut do_, 250u64)?
+    assert std.bytes.eq(do_.view_of(), dn_want.view_of())
+    // Name: initial 30B plain run sets last_run=30, #20 sets wi=1, next >= 48B run hits wi > 0 SIMD flush (plus 511/512/513).
+    let nm = std.bytes.Bytes.with_capacity(1700u64)
+    let nm_want = std.bytes.Bytes.with_capacity(1700u64)
+    for i in 0u64..30u64 { let c = 'a' + (i % 26u64).to_u8(); nm.push_byte(c); nm_want.push_byte(c) }
+    nm.push_str("#20"); nm_want.push_byte(' ')
+    for i in 0u64..511u64 { let c = 'K' + (i % 10u64).to_u8(); nm.push_byte(c); nm_want.push_byte(c) }
+    nm.push_str("#41"); nm_want.push_byte('A')
+    for i in 0u64..512u64 { let c = 'a' + ((i + 5u64) % 26u64).to_u8(); nm.push_byte(c); nm_want.push_byte(c) }
+    nm.push_str("#2f"); nm_want.push_byte('/')
+    for i in 0u64..513u64 { let c = '0' + (i % 10u64).to_u8(); nm.push_byte(c); nm_want.push_byte(c) }
+    let no = std.bytes.Bytes.new()
+    decode_name_into(nm.view_of(), 0u64, nm.len(), mut no)?
+    assert std.bytes.eq(no.view_of(), nm_want.view_of())
+    // Name: 64B flush recovery (#20 + 63 plain -> flush, last_run=64, #2f -> wi=1) then 50B plain hits wi > 0 SIMD flush.
+    let nr = std.bytes.Bytes.with_capacity(140u64)
+    let nr_want = std.bytes.Bytes.with_capacity(140u64)
+    nr.push_str("#20"); nr_want.push_byte(' ')
+    for i in 0u64..63u64 { let c = 'a' + (i % 26u64).to_u8(); nr.push_byte(c); nr_want.push_byte(c) }
+    nr.push_str("#2f"); nr_want.push_byte('/')
+    for i in 0u64..50u64 { let c = 'A' + (i % 26u64).to_u8(); nr.push_byte(c); nr_want.push_byte(c) }
+    let nro = std.bytes.Bytes.new()
+    decode_name_into(nr.view_of(), 0u64, nr.len(), mut nro)?
+    assert std.bytes.eq(nro.view_of(), nr_want.view_of())
+    let nbad = std.bytes.Bytes.with_capacity(80u64)
+    for _ in 0u64..55u64 { nbad.push_byte('K') }
+    nbad.push_str("#00")
+    let nbo = std.bytes.Bytes.new()
+    assert (try decode_name_into(nbad.view_of(), 0u64, nbad.len(), mut nbo)) is .Err(.Syntax { .. })
+    let ninc = std.bytes.Bytes.new()
+    assert (try decode_name_into(b"abc#2", 0u64, 5u64, mut ninc)) is .Err(.Syntax { .. })
+}
+
+test "pdf.w2: text skip_non_text, try_emit_tj_fast, and escaped literal without rescan" {
+    let ops: Vec<ContentOp> = []; let tj: Vec<TjItem> = []
+    let out = std.bytes.Bytes.new()
+    extract_stream_text(
+        b"q 1 0 0 1 0 0 cm /GS0 gs (ignored (nest) \\)) [1 2] BI /W 1 ID x EI % cmt\nBT [-200 (A) -179 (B) -180 (C) +200 (D) 180 (E) -00180 (F)]TJ [-200 (G)] TJ T* [(H)]  TJ [(I\\nJ)] TJ [(K) [1] (L)] TJ [(M) -1000000000000000000 (N)] TJ [(O)] TJ2 ET 3 4 m S Q",
+        mut out, mut ops, mut tj, 4096u64,
+    )?
+    assert std.bytes.eq(out.view_of(), b"AB CDE F G\nHI\nJKLM N\n")
+    // TJ array exceeding 256B staging buffer falls back cleanly.
+    let big = std.bytes.Bytes.with_capacity(320u64)
+    big.push_str("BT [(")
+    for _ in 0u64..265u64 { big.push_byte('P') }
+    big.push_str(")] TJ ET")
+    let bo = std.bytes.Bytes.new()
+    extract_stream_text(big.view_of(), mut bo, mut ops, mut tj, 300u64)?
+    assert bo.len() == 266u64
+    // TJ max_out fallback: exact fit succeeds, 1 short fails LimitExceeded.
+    let mo = std.bytes.Bytes.new()
+    extract_stream_text(b"BT [(abc) -200 (de)] TJ", mut mo, mut ops, mut tj, 7u64)?
+    assert std.bytes.eq(mo.view_of(), b"abc de\n")
+    let mf = std.bytes.Bytes.new()
+    assert (try extract_stream_text(b"BT [(abc) -200 (de)] TJ", mut mf, mut ops, mut tj, 5u64)) is .Err(.LimitExceeded { .. })
+    // Malformed standalone numbers outside BT..ET still fail.
+    let o1 = std.bytes.Bytes.new()
+    assert (try extract_stream_text(b"-. BT (x) Tj ET", mut o1, mut ops, mut tj, 64u64)) is .Err(.Syntax { .. })
+    let o2 = std.bytes.Bytes.new()
+    assert (try extract_stream_text(b"- BT (x) Tj ET", mut o2, mut ops, mut tj, 64u64)) is .Err(.Syntax { .. })
+}
+
+test "pdf.w2: indirect header, classic xref, and writer shared attrs" {
+    // Gen > 0, comment fallback, >10-digit leading zeros, delimiter after obj, trailing regular rejected.
+    let doc = empty_doc(1024u64)
+    let id1 = parse_indirect_at(b"7 42 obj<<>>\nendobj", mut doc, 7u32, 0u64, 42u32, 0u64)?
+    assert arena_get(doc.arena, id1) is .Dict { .. }
+    let id2 = parse_indirect_at(b"00000000001  % cmt\n 0  obj 99 endobj", mut doc, 1u32, 0u64, 0u32, 0u64)?
+    assert arena_get(doc.arena, id2) is .Int(99i64)
+    assert (try parse_indirect_at(b"1 0 object\n1\nendobj", mut doc, 1u32, 0u64, 0u32, 0u64)) is .Err(.InvalidObject { .. })
+    let id3 = parse_indirect_at(b"2 0 obj<< /Length 2 >>\nstream\nhi\nendstream\nendobj", mut doc, 2u32, 0u64, 0u32, 0u64)?
+    assert arena_get(doc.arena, id3) is .Stream { data_len: 2u64, .. }
+    let id4 = parse_indirect_at(b"3 0 obj<< /Length 2 >>\nstream\r\nhi\r\nendstream\r\nendobj", mut doc, 3u32, 0u64, 0u32, 0u64)?
+    assert arena_get(doc.arena, id4) is .Stream { data_len: 2u64, .. }
+    // Trailing-regular guards on both canonical `\nendobj` and `\nendstream\nendobj` fast paths.
+    assert (try parse_indirect_at(b"4 0 obj<< /Length 0 >>\nstream\n\nendstream\nendobjx", mut doc, 4u32, 0u64, 0u32, 0u64)) is .Err(.InvalidObject { .. })
+    assert (try parse_indirect_at(b"6 0 obj<<>>\nendobjx", mut doc, 6u32, 0u64, 0u32, 0u64)) is .Err(.InvalidObject { .. })
+    let id8 = parse_indirect_at(b"8 0 obj<< /Length 0 >>\nstream\n\nendstream\nendobj", mut doc, 8u32, 0u64, 0u32, 0u64)?
+    assert arena_get(doc.arena, id8) is .Stream { data_len: 0u64, .. }
+    assert (try parse_indirect_at(b"5 0 obj<< /Length 2 >>\nstream\rhi\nendstream\nendobj", mut doc, 5u32, 0u64, 0u32, 0u64)) is .Err(.InvalidStream { .. })
+    // Extra whitespace after canonical 20B classic xref entry (accepted alongside slow-path whitespace).
+    // Descending offsets in check_doc are covered in the next test.
+    let xb = std.bytes.Bytes.with_capacity(320u64)
+    xb.push_str("%PDF-1.7\n")
+    let o2 = xb.len(); xb.push_str("2 0 obj\n<< /Type /Pages /Count 0 /Kids [] >>\nendobj\n")
+    let o1 = xb.len(); xb.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let xo = xb.len()
+    let s1 = "0000000000$o1"; let s2 = "0000000000$o2"
+    let b1: [u8] = s1; let b2: [u8] = s2
+    xb.push_str("xref\n0 3\n0000000000 65535 f \n  \n")
+    xb.push_bytes(b1[b1.len() - 10u64..]); xb.push_str(" 00000 n \n")
+    xb.push_bytes(b2[b2.len() - 10u64..]); xb.push_str(" 00000 n\r\n\ntrailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n$xo\n%%EOF\n")
+    let xd = parse_doc(xb.view_of())?
+    assert xd.xref.len() == 3u64 && (xd.xref[1].kind is .InUse) && (xd.xref[2].kind is .InUse)
+    // Writer dedup of repeated shared inherited attrs (verified by shared /Resources and /MediaBox refs) + empty inh_map.
+    let raw = build_mini_pdf([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 4 /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /MediaBox [0 0 612 792] /Resources << /Font << /F1 1 >> >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ], 1u64)
+    let cd = parse_doc(raw.view_of())?
+    let pages = collect_pages(raw.view_of(), mut cd)?
+    let dirty_base = cd.obj_cache_dirty.len()
+    let w = Writer.new(1024u64)
+    append_doc_pages(mut w, raw.view_of(), mut cd, pages.view_of(), [0u64, 1u64, 2u64, 3u64])?
+    finish_pdf(mut w)?
+    let out_doc = parse_doc(w.out.view_of())?
+    let out_pages = collect_pages(w.out.view_of(), mut out_doc)?
+    assert out_pages.len() == 4u64
+    let res_ref: u32 = 0u32
+    let mb_ref: u32 = 0u32
+    for pi in 0u64..4u64 {
+        let poid = get_obj(w.out.view_of(), mut out_doc, out_pages[pi].obj_num)?
+        let .Some(rid) = dict_get(w.out.view_of(), out_doc.arena, out_doc.objstm_pool.view_of(), poid, "Resources") else { assert false; return }
+        let .Ref { num: rn, .. } = arena_get(out_doc.arena, rid) else { assert false; return }
+        let .Some(mid) = dict_get(w.out.view_of(), out_doc.arena, out_doc.objstm_pool.view_of(), poid, "MediaBox") else { assert false; return }
+        let .Ref { num: mn, .. } = arena_get(out_doc.arena, mid) else { assert false; return }
+        if pi == 0u64 { res_ref = rn; mb_ref = mn } else { assert rn == res_ref && mn == mb_ref }
+    }
+    assert res_ref != 0u32 && mb_ref != 0u32 && res_ref != mb_ref
+    clear_dirty_cache_from(mut cd, dirty_base)
+    clear_dirty_cache_from(mut cd, 0u64)
+    assert cd.obj_cache_dirty.is_empty()
+    let no_inh = build_mini_pdf([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+    ], 1u64)
+    let nd = parse_doc(no_inh.view_of())?
+    let np = collect_pages(no_inh.view_of(), mut nd)?
+    let w2 = Writer.new(512u64)
+    append_doc_pages(mut w2, no_inh.view_of(), mut nd, np.view_of(), [0u64])?
+    finish_pdf(mut w2)?
+    let od2 = parse_doc(w2.out.view_of())?
+    assert collect_pages(w2.out.view_of(), mut od2)?.len() == 1u64
+}
+
+test "pdf.w2: check_doc cache reuse, unsorted offsets, and error cleanup" {
+    let xb = std.bytes.Bytes.with_capacity(320u64)
+    xb.push_str("%PDF-1.7\n")
+    let o2 = xb.len(); xb.push_str("2 0 obj\n<< /Type /Pages /Count 0 /Kids [] >>\nendobj\n")
+    let o1 = xb.len(); xb.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let xo = xb.len()
+    let s1 = "0000000000$o1"; let s2 = "0000000000$o2"
+    let b1: [u8] = s1; let b2: [u8] = s2
+    xb.push_str("xref\n0 3\n0000000000 65535 f \n")
+    xb.push_bytes(b1[b1.len() - 10u64..]); xb.push_str(" 00000 n \n")
+    xb.push_bytes(b2[b2.len() - 10u64..]); xb.push_str(" 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n$xo\n%%EOF\n")
+    let xd = parse_doc(xb.view_of())?
+    assert check_doc(xb.view_of(), mut xd)?.objects == 2u64 && xd.obj_cache_dirty.is_empty()
+    let raw = build_mini_pdf([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ], 1u64)
+    let cd = parse_doc(raw.view_of())?
+    let s_a = check_doc(raw.view_of(), mut cd)?
+    assert cd.obj_cache_dirty.is_empty()
+    let s_b = check_doc(raw.view_of(), mut cd)?
+    assert s_a.pages == 2u64 && s_b.pages == 2u64 && s_a.objects == s_b.objects && cd.obj_cache_dirty.is_empty()
+    // Aliased xref offset triggers InvalidObject header mismatch and still clears obj_cache_dirty via defer.
+    let dup = parse_doc(raw.view_of())?
+    dup.xref[4].field2 = dup.xref[3].field2
+    assert (try check_doc(raw.view_of(), mut dup)) is .Err(.InvalidObject { .. })
+    assert dup.obj_cache_dirty.is_empty()
+}
+
+test "load_classic_xref falls back cleanly on short or tab-prefixed xref rows" {
+    let doc1: std.bytes.Bytes = std.bytes.Bytes.new()
+    doc1.push_str("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n")
+    let xo1: u64 = doc1.len()
+    // Row 0 via slow path leaves trailing '\n'; row 1 is "\n000000009 00000 n\n" (9-digit offset after '\n').
+    doc1.push_str("xref\n0 3\n0 65535 f\n000000009 00000 n\n0000000058 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n${xo1}\n%%EOF\n")
+    let d1 = parse_doc(doc1.view_of())?
+    assert d1.xref.len() >= 3u64 && d1.xref[1].kind is .InUse && d1.xref[1].field2 == 9u64
+
+    let doc2: std.bytes.Bytes = std.bytes.Bytes.new()
+    doc2.push_str("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n")
+    let xo2: u64 = doc2.len()
+    // Standard row 0 followed by tab-prefixed 9-digit offset row 1 matching line-100 spacing.
+    doc2.push_str("xref\n0 3\n0000000000 65535 f \n\t000000009 00000 n\n0000000058 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n${xo2}\n%%EOF\n")
+    let d2 = parse_doc(doc2.view_of())?
+    assert d2.xref.len() >= 3u64 && d2.xref[1].kind is .InUse && d2.xref[1].field2 == 9u64
+
+    let doc3: std.bytes.Bytes = std.bytes.Bytes.new()
+    doc3.push_str("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n")
+    let xo3: u64 = doc3.len()
+    // Double space between offset and gen and tab-prefixed gen matching line-100 spacing.
+    doc3.push_str("xref\n0 3\n0000000000 65535 f \n0000000009 \t0000 n\n0000000058  0000 n\ntrailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n${xo3}\n%%EOF\n")
+    let d3 = parse_doc(doc3.view_of())?
+    assert d3.xref.len() >= 3u64 && d3.xref[1].kind is .InUse && d3.xref[2].kind is .InUse
+}

@@ -1,0 +1,390 @@
+/// `std.rt` lockdep hash table, pair cache, BFS cycle detection, and stderr reporting.
+namespace std.rt;
+
+/// Preserves low bits for sequential tagged `Mutex.ld_id` keys while dropping 3 alignment bits
+/// from raw `state_a` addresses so consecutive mutex IDs distribute across distinct buckets.
+@inline(always)
+@overflow(wrap)
+priv fn lockdep_mix_key(key: u64) -> u64 {
+    if (key & LOCKDEP_ID_TAG) != 0u64 { key } else { key >> 3u64 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lockdep_hash_addr(addr: u64) -> u32 {
+    let x: u64 = lockdep_mix_key(addr) * LOCKDEP_HASH_MUL;
+    ((x ^ (x >> 32u64)).to_u32()) & LOCKDEP_NODE_BUCKET_MASK
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lockdep_cache_slot(from_addr: u64, to_addr: u64) -> u64 {
+    let h: u64 = (lockdep_mix_key(from_addr) * LOCKDEP_HASH_MUL)
+        ^ (lockdep_mix_key(to_addr) * 0xBF58_476D_1CE4_E5B9u64);
+    (h ^ (h >> 17u64)) & LOCKDEP_CACHE_MASK
+}
+
+@inline
+@overflow(wrap)
+priv fn lockdep_cache_has(ts: u64, from_addr: u64, to_addr: u64, rgen: u64) -> bool {
+    let cp: u64 = cache_ptr(ts, lockdep_cache_slot(from_addr, to_addr));
+    rt_load_u64(cp, CACHE_GEN) == rgen
+        && rt_load_u64(cp, CACHE_FROM) == from_addr
+        && rt_load_u64(cp, CACHE_TO) == to_addr
+}
+
+@inline
+@overflow(wrap)
+priv fn lockdep_cache_put(ts: u64, from_addr: u64, to_addr: u64, rgen: u64) {
+    let cp: u64 = cache_ptr(ts, lockdep_cache_slot(from_addr, to_addr));
+    rt_store_u64(cp, CACHE_FROM, from_addr);
+    rt_store_u64(cp, CACHE_TO, to_addr);
+    rt_store_u64(cp, CACHE_GEN, rgen);
+}
+
+/// Rebuilds the open-addressed `node_hash` table in place once tombstones fill 75% of buckets.
+/// Caller holds `g + G_LOCK`.
+@cold
+@overflow(trap)
+priv fn graph_rehash(g: u64) {
+    let b: u32 = 0u32;
+    while b < LOCKDEP_NODE_BUCKETS {
+        st_u32(g + G_HASH_OFF, b.to_u64() << 2u64, 0u32);
+        b = b + 1u32;
+    }
+    let bump: u32 = ld_u32(g, G_NODE_BUMP);
+    let id: u32 = 1u32;
+    while id < bump {
+        let addr: u64 = rt_load_u64(node_ptr(g, id), NODE_ADDR);
+        if addr != 0u64 {
+            let slot: u32 = lockdep_hash_addr(addr);
+            loop (step: u32 = 0u32) {
+                if step >= LOCKDEP_NODE_BUCKETS { break () }
+                let cur: u32 = (slot + step) & LOCKDEP_NODE_BUCKET_MASK;
+                if ld_u32(g + G_HASH_OFF, cur.to_u64() << 2u64) == 0u32 {
+                    st_u32(g + G_HASH_OFF, cur.to_u64() << 2u64, id);
+                    break ()
+                }
+                continue(step + 1u32)
+            }
+        }
+        id = id + 1u32;
+    }
+    st_u32(g, G_NODE_TOMBS, 0u32);
+}
+
+/// Looks up `addr` in `node_hash`, returning `(node_id, bucket)` with `node_id == 0` when absent.
+/// Caller holds `g + G_LOCK`.
+@overflow(trap)
+priv fn graph_find_node(g: u64, addr: u64) -> (u32, u32) {
+    if addr == 0u64 { return (0u32, 0u32) }
+    let start: u32 = lockdep_hash_addr(addr);
+    let first_tomb: u32 = LOCKDEP_HASH_TOMB;
+    loop (step: u32 = 0u32) {
+        if step >= LOCKDEP_NODE_BUCKETS { break (0u32, first_tomb) }
+        let bucket: u32 = (start + step) & LOCKDEP_NODE_BUCKET_MASK;
+        let v: u32 = ld_u32(g + G_HASH_OFF, bucket.to_u64() << 2u64);
+        if v == 0u32 {
+            break (0u32, if first_tomb != LOCKDEP_HASH_TOMB { first_tomb } else { bucket })
+        } else if v == LOCKDEP_HASH_TOMB {
+            if first_tomb == LOCKDEP_HASH_TOMB { first_tomb = bucket }
+            continue(step + 1u32)
+        } else if rt_load_u64(node_ptr(g, v), NODE_ADDR) == addr {
+            break (v, bucket)
+        } else {
+            continue(step + 1u32)
+        }
+    }
+}
+
+/// Looks up or allocates a node for `addr`, returning `0` on saturation. Caller holds `g + G_LOCK`.
+@overflow(trap)
+priv fn graph_intern_node(g: u64, addr: u64) -> u32 {
+    if addr == 0u64 { return 0u32 }
+    let (found, bucket): (u32, u32) = graph_find_node(g, addr);
+    if found != 0u32 { return found }
+    let free_id: u32 = ld_u32(g, G_NODE_FREE);
+    let id: u32 = if free_id != 0u32 {
+        st_u32(g, G_NODE_FREE, ld_u32(node_ptr(g, free_id), NODE_FIRST_EDGE));
+        free_id
+    } else {
+        let bump: u32 = ld_u32(g, G_NODE_BUMP);
+        if bump >= LOCKDEP_NODE_SLOTS { return 0u32 }
+        st_u32(g, G_NODE_BUMP, bump + 1u32);
+        bump
+    };
+    let np: u64 = node_ptr(g, id);
+    let prev_ep: u32 = ld_u32(np, NODE_EPOCH);
+    let next_ep: u32 = prev_ep.wrapping_add(1u32);
+    let ep: u32 = if next_ep == 0u32 { 1u32 } else { next_ep };
+    rt_store_u64(np, NODE_ADDR, addr);
+    st_u32(np, NODE_FIRST_EDGE, 0u32);
+    st_u32(np, NODE_EPOCH, ep);
+    let ins_bucket: u32 = if bucket == LOCKDEP_HASH_TOMB {
+        graph_rehash(g);
+        graph_find_node(g, addr).1
+    } else {
+        bucket
+    };
+    if ld_u32(g + G_HASH_OFF, ins_bucket.to_u64() << 2u64) == LOCKDEP_HASH_TOMB {
+        let t: u32 = ld_u32(g, G_NODE_TOMBS);
+        if t > 0u32 { st_u32(g, G_NODE_TOMBS, t - 1u32) }
+    }
+    st_u32(g + G_HASH_OFF, ins_bucket.to_u64() << 2u64, id);
+    st_u32(g, G_NODE_LIVE, ld_u32(g, G_NODE_LIVE) + 1u32);
+    id
+}
+
+/// Returns `true` if `from_id -> to_id` (matching live `to_ep`) exists, lazily reclaiming any
+/// stale outgoing edges pointing at retired epochs. Caller holds `g + G_LOCK`.
+@overflow(trap)
+priv fn graph_has_edge_prune(g: u64, from_id: u32, to_id: u32, to_ep: u32) -> bool {
+    let fnp: u64 = node_ptr(g, from_id);
+    let prev_link: u64 = fnp + NODE_FIRST_EDGE;
+    let cur: u32 = ld_u32(prev_link, 0u64);
+    while cur != 0u32 {
+        let ep: u64 = edge_ptr(g, cur);
+        let nxt: u32 = ld_u32(ep, EDGE_NEXT);
+        let dst: u32 = ld_u32(ep, EDGE_TO);
+        let dst_ep: u32 = ld_u32(ep, EDGE_TO_EPOCH);
+        let live_ep: u32 = ld_u32(node_ptr(g, dst), NODE_EPOCH);
+        let live_addr: u64 = rt_load_u64(node_ptr(g, dst), NODE_ADDR);
+        if live_addr == 0u64 || dst_ep != live_ep {
+            st_u32(prev_link, 0u64, nxt);
+            st_u32(ep, EDGE_NEXT, ld_u32(g, G_EDGE_FREE));
+            st_u32(g, G_EDGE_FREE, cur);
+            let el: u32 = ld_u32(g, G_EDGE_LIVE);
+            if el > 0u32 { st_u32(g, G_EDGE_LIVE, el - 1u32) }
+            cur = nxt;
+        } else if dst == to_id && dst_ep == to_ep {
+            return true
+        } else {
+            prev_link = ep + EDGE_NEXT;
+            cur = nxt;
+        }
+    }
+    false
+}
+
+/// Allocates an edge slot, returning `0` on saturation. Caller holds `g + G_LOCK`.
+@overflow(trap)
+priv fn graph_alloc_edge(g: u64) -> u32 {
+    let free_id: u32 = ld_u32(g, G_EDGE_FREE);
+    let id: u32 = if free_id != 0u32 {
+        st_u32(g, G_EDGE_FREE, ld_u32(edge_ptr(g, free_id), EDGE_NEXT));
+        free_id
+    } else {
+        let bump: u32 = ld_u32(g, G_EDGE_BUMP);
+        if bump >= LOCKDEP_EDGE_SLOTS { return 0u32 }
+        st_u32(g, G_EDGE_BUMP, bump + 1u32);
+        bump
+    };
+    st_u32(g, G_EDGE_LIVE, ld_u32(g, G_EDGE_LIVE) + 1u32);
+    id
+}
+
+/// Returns `true` if `target` is reachable from `start` via live edges. When `true`,
+/// `bfs_parent_edge` traces the shortest path from `start` to `target`. Caller holds `g + G_LOCK`.
+@overflow(trap)
+priv fn graph_bfs_reaches(g: u64, start: u32, target: u32) -> bool {
+    let next_gen: u32 = ld_u32(g, G_BFS_GEN).wrapping_add(1u32);
+    let gen: u32 = if next_gen == 0u32 {
+        let i: u32 = 0u32;
+        while i < LOCKDEP_NODE_SLOTS {
+            st_u32(g + G_BFS_VISIT_OFF, i.to_u64() << 2u64, 0u32);
+            i = i + 1u32;
+        }
+        1u32
+    } else {
+        next_gen
+    };
+    st_u32(g, G_BFS_GEN, gen);
+    st_u32(g + G_BFS_VISIT_OFF, start.to_u64() << 2u64, gen);
+    st_u32(g + G_BFS_PARENT_OFF, start.to_u64() << 2u64, 0u32);
+    st_u32(g + G_BFS_QUEUE_OFF, 0u64, start);
+    let head: u32 = 0u32;
+    let tail: u32 = 1u32;
+    while head < tail {
+        let u: u32 = ld_u32(g + G_BFS_QUEUE_OFF, head.to_u64() << 2u64);
+        head = head + 1u32;
+        let prev_link: u64 = node_ptr(g, u) + NODE_FIRST_EDGE;
+        let e: u32 = ld_u32(prev_link, 0u64);
+        while e != 0u32 {
+            let ep: u64 = edge_ptr(g, e);
+            let nxt: u32 = ld_u32(ep, EDGE_NEXT);
+            let v: u32 = ld_u32(ep, EDGE_TO);
+            let v_ep: u32 = ld_u32(ep, EDGE_TO_EPOCH);
+            let vnp: u64 = node_ptr(g, v);
+            if rt_load_u64(vnp, NODE_ADDR) == 0u64 || ld_u32(vnp, NODE_EPOCH) != v_ep {
+                st_u32(prev_link, 0u64, nxt);
+                st_u32(ep, EDGE_NEXT, ld_u32(g, G_EDGE_FREE));
+                st_u32(g, G_EDGE_FREE, e);
+                let el: u32 = ld_u32(g, G_EDGE_LIVE);
+                if el > 0u32 { st_u32(g, G_EDGE_LIVE, el - 1u32) }
+                e = nxt;
+            } else {
+                if ld_u32(g + G_BFS_VISIT_OFF, v.to_u64() << 2u64) != gen {
+                    st_u32(g + G_BFS_VISIT_OFF, v.to_u64() << 2u64, gen);
+                    st_u32(g + G_BFS_PARENT_OFF, v.to_u64() << 2u64, e);
+                    if v == target { return true }
+                    if tail < LOCKDEP_MAX_NODES {
+                        st_u32(g + G_BFS_QUEUE_OFF, tail.to_u64() << 2u64, v);
+                        tail = tail + 1u32;
+                    }
+                }
+                prev_link = ep + EDGE_NEXT;
+                e = nxt;
+            }
+        }
+    }
+    false
+}
+
+/// Appends `0x<hex>` for `v` to `w` without allocating.
+@overflow(trap)
+priv fn lockdep_w_hex(mut w: ProfWriter, v: u64) {
+    prof_w_str(mut w, "0x");
+    if v == 0u64 {
+        prof_w_byte(mut w, 48u8);
+        return ()
+    }
+    let rev: [u8; 16] = [0u8; 16];
+    let x: u64 = v;
+    let n: u64 = 0u64;
+    while x > 0u64 && n < 16u64 {
+        let d: u64 = x & 15u64;
+        rev[n] = (if d < 10u64 { 48u64 + d } else { 87u64 + d }).to_u8();
+        x = x >> 4u64;
+        n = n + 1u64;
+    }
+    while n > 0u64 {
+        n = n - 1u64;
+        prof_w_byte(mut w, rev[n]);
+    }
+}
+
+/// Appends a single decoded site description (`fn (file:line)`) to `w`.
+@overflow(trap)
+priv fn lockdep_w_site(mut w: ProfWriter, site: u64) {
+    let (fp, fl, lp, ll, eid): (u64, u64, u64, u64, i32) = prof_site_decode(site);
+    if fl > 0u64 {
+        prof_w_sanitized(mut w, fp, fl);
+    } else {
+        prof_w_str(mut w, "<unknown>");
+    }
+    if ll > 0u64 {
+        prof_w_str(mut w, " (");
+        prof_w_sanitized(mut w, lp, ll);
+        prof_w_byte(mut w, 41u8);
+    } else if eid > 0i32 {
+        prof_w_str(mut w, " (expr #");
+        prof_w_u64(mut w, eid.to_u64());
+        prof_w_byte(mut w, 41u8);
+    }
+}
+
+@overflow(trap)
+priv fn lockdep_w_edge_line(mut w: ProfWriter, from_addr: u64, to_addr: u64, site: u64) {
+    prof_w_str(mut w, "    ");
+    lockdep_w_hex(mut w, from_addr);
+    prof_w_str(mut w, " -> ");
+    lockdep_w_hex(mut w, to_addr);
+    prof_w_str(mut w, " at ");
+    lockdep_w_site(mut w, site);
+    prof_w_byte(mut w, 10u8);
+}
+
+/// Formats and writes a cycle report to stderr using `g + G_REPORT_OFF` (`0` heap allocations).
+/// Caller holds `g + G_LOCK`, and `bfs_parent_edge` holds a path from `to_id` to `from_id`.
+@cold
+@overflow(trap)
+priv fn lockdep_report_cycle(g: u64, from_id: u32, to_id: u32, from_addr: u64, to_addr: u64, site: u64) {
+    let path: [u32; 64] = [0u32; 64];
+    let stored: u64 = 0u64;
+    let total: u64 = 0u64;
+    let cur: u32 = from_id;
+    let guard: u32 = 0u32;
+    while cur != to_id && guard < LOCKDEP_MAX_NODES {
+        let e: u32 = ld_u32(g + G_BFS_PARENT_OFF, cur.to_u64() << 2u64);
+        if e == 0u32 { break }
+        if stored < LOCKDEP_MAX_CYCLE_PRINT {
+            path[stored] = e;
+            stored = stored + 1u64;
+        }
+        total = total + 1u64;
+        cur = ld_u32(edge_ptr(g, e), EDGE_FROM);
+        guard = guard + 1u32;
+    }
+    let buf: u64 = g + G_REPORT_OFF;
+    let w: ProfWriter = ProfWriter { fd: -1i32, base: buf, cap: LOCKDEP_REPORT_BYTES, pos: 0u64, total: 0u64, ok: true };
+    prof_w_str(mut w, "blood lockdep: lock-order inversion (potential deadlock)\n  held ");
+    lockdep_w_hex(mut w, from_addr);
+    prof_w_str(mut w, " -> acquiring ");
+    lockdep_w_hex(mut w, to_addr);
+    prof_w_str(mut w, " at ");
+    lockdep_w_site(mut w, site);
+    prof_w_str(mut w, "\n  cycle (");
+    prof_w_u64(mut w, total + 1u64);
+    prof_w_str(mut w, " edges):\n");
+    if total > stored {
+        prof_w_str(mut w, "    ... (");
+        prof_w_u64(mut w, total - stored);
+        prof_w_str(mut w, " earlier edges omitted)\n");
+    }
+    let i: u64 = stored;
+    while i > 0u64 {
+        i = i - 1u64;
+        let ep: u64 = edge_ptr(g, path[i]);
+        let u: u32 = ld_u32(ep, EDGE_FROM);
+        let v: u32 = ld_u32(ep, EDGE_TO);
+        lockdep_w_edge_line(mut w, rt_load_u64(node_ptr(g, u), NODE_ADDR), rt_load_u64(node_ptr(g, v), NODE_ADDR), rt_load_u64(ep, EDGE_SITE));
+    }
+    lockdep_w_edge_line(mut w, from_addr, to_addr, site);
+    if !w.ok && w.pos > 0u64 && rt_load_u8(buf, w.pos - 1u64) != 10u8 {
+        rt_store_u8(buf, w.pos - 1u64, 10u8);
+    }
+    lockdep_write_stderr(buf, w.pos);
+}
+
+/// Formats and writes a waker-under-lock report to stderr using `g + G_REPORT_OFF` (`0` heap
+/// allocations). Caller holds `g + G_LOCK`.
+@cold
+@overflow(trap)
+priv fn lockdep_report_waker_under_lock(
+    g: u64,
+    kind: u64,
+    held_len: u32,
+    top_addr: u64,
+    top_site: u64,
+    site: u64,
+) {
+    let op_name: str = if kind == LOCKDEP_WAKER_WAKE.to_u64() {
+        "Waker.wake"
+    } else if kind == LOCKDEP_WAKER_RELEASE.to_u64() {
+        "Waker.release"
+    } else {
+        "Waker.<unknown>"
+    };
+    let buf: u64 = g + G_REPORT_OFF;
+    let w: ProfWriter = ProfWriter { fd: -1i32, base: buf, cap: LOCKDEP_REPORT_BYTES, pos: 0u64, total: 0u64, ok: true };
+    prof_w_str(mut w, "blood lockdep: ");
+    prof_w_str(mut w, op_name);
+    prof_w_str(mut w, " called while holding mutex (tid=");
+    prof_w_u64(mut w, lockdep_os_tid());
+    prof_w_str(mut w, ", held=");
+    prof_w_u64(mut w, held_len.to_u64());
+    prof_w_str(mut w, ", top=");
+    lockdep_w_hex(mut w, top_addr);
+    prof_w_str(mut w, " at ");
+    lockdep_w_site(mut w, top_site);
+    prof_w_byte(mut w, 41u8);
+    if site != 0u64 {
+        prof_w_str(mut w, " at ");
+        lockdep_w_site(mut w, site);
+    }
+    prof_w_byte(mut w, 10u8);
+    if !w.ok && w.pos > 0u64 && rt_load_u8(buf, w.pos - 1u64) != 10u8 {
+        rt_store_u8(buf, w.pos - 1u64, 10u8);
+    }
+    lockdep_write_stderr(buf, w.pos);
+}

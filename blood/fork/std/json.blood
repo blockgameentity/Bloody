@@ -1,0 +1,1253 @@
+/// JSON text. [[std.Json]] says how `@derive(std.Json)` reads and writes a type, and
+/// [[std.json.Attrs]] what `@std.Json(..)` can change about it.
+///
+/// Choosing a `std.json` entry point (all strict RFC 8259):
+/// - **Typed codec (default):** `@derive(std.Json)` with `std.json.decode` / `decode_bytes`
+///   and `std.json.encode` (or `encode_pretty` in `std/json/emit.blood`).
+/// - **Owned dynamic DOM:** `std.json.Value` (`decode<Value>`, `Value.parse` / `parse_bytes`,
+///   `decode_value_bytes` for a custom depth cap up to `MAX_VALUE_DEPTH`, `Value.encode`, and
+///   `std.json.object()` / `ObjectBuilder`). Keeps member order and duplicate keys; `get` and
+///   `get_view` are last-key-wins, while `get_first_view` is first-key-wins.
+/// - **Parse-once tape DOM:** `std.json.Doc` (`std/json/doc.blood`) stores a flat-arena tape for
+///   repeated reads of one document (`Doc.parse` / `parse_bytes` borrow input zero-copy;
+///   `parse_into` / `parse_bytes_into` copy input into `Doc` and reuse buffers, plus `*_with`
+///   variants). `DocNode.get` is last-key-wins; `DocNode.fields` iterates in source order.
+/// - **Zero-alloc navigation / pull:** `std.json.Cursor` (bounded child cursors, first-key-wins
+///   lookup, `next_doc`, `skip_value` + `at_end`) and `std.json.Pull` (single-pass in-place
+///   pull, no child rescan) with `std.json.KeyNeedle` and `std.json.key_eq` / `key_str` free
+///   functions (also `Field.key_eq` / `Field.key_str`) in `std/json/cursor.blood`.
+/// - **Incremental framing:** `std.json.Framer` (`std/json/framer.blood`) splits arbitrary byte
+///   chunks into complete validated top-level values.
+/// - **Streaming / direct emit:** `std.json.Writer` (`std/json/writer.blood`) tracks punctuation,
+///   escaping, and rollback scopes; `std/json/emit.blood` provides low-level `put*` / `push*`,
+///   encoded-length helpers, and `format_pretty*` / `encode_pretty*`.
+namespace std;
+
+@inline
+priv fn json_raw_str(bytes: [u8]) -> str = @intrinsic("str_from_utf8_unchecked");
+@inline
+priv fn store_u64_le(mut out: [u8], at: u64, w: u64) = @intrinsic("store_u64_le");
+@inline
+priv fn store_u32_le(mut out: [u8], at: u64, w: u32) = @intrinsic("store_u32_le");
+@inline
+priv fn json_into_str(move b: buf<u8>, len: u64) -> str = @intrinsic("buf_into_str_unchecked");
+@inline
+priv fn json_type_id_lo<T: ?Discard>() -> u64 = @intrinsic("type_id_lo");
+@inline
+priv fn json_type_id_hi<T: ?Discard>() -> u64 = @intrinsic("type_id_hi");
+
+/// Whether `T` is [[std.json.Value]] (defined in `std/json/dom.blood` with only `Null`,
+/// `Bool`, `Number`, `Str`, `List`, and `Object` — no raw-byte variant; remove or gate this
+/// shortcut if a raw-byte variant is ever added). `type_id_lo`/`type_id_hi` hash each nominal's
+/// 128-bit origin pre-layout (so aliases match while newtypes/wrappers stay distinct), and
+/// coherence/orphan rules allow only one `impl std.Json` for `Value`. Its writer emits only
+/// `str` text (escaping ASCII and copying UTF-8 unchanged), ASCII tokens, and grammar-checked
+/// ASCII numbers, advancing `at` monotonically with saturation, so the output is UTF-8 by
+/// construction and [[std.json.encode]] need not re-scan it.
+@inline
+priv fn json_trusted_utf8<T>() -> bool {
+    json_type_id_lo<T>() == json_type_id_lo<std.json.Value>() && json_type_id_hi<T>() == json_type_id_hi<std.json.Value>()
+}
+
+/// `bytes` as an owned `str`: one copy when they are well-formed UTF-8 (a SIMD ASCII pass over
+/// valid JSON), and U+FFFD for each ill-formed subsequence otherwise, so bytes an implementor's
+/// `to_json` wrote can never become an invalid `str`.
+priv fn json_utf8_str(bytes: [u8]) -> str {
+    if std.bytes.is_valid_utf8(bytes) { json_raw_str(bytes) } else { std.text.from_utf8_lossy(bytes) }
+}
+
+/// One piece of JSON text. [[std.json.lex]] returns `End` between tokens at end of input
+/// and `Other` for malformed or incomplete tokens. Only [[std.json.Bad]] uses `Missing`
+/// for a required field without a default or an absent array element.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.json.Token {
+    Open,
+    Close,
+    OpenList,
+    CloseList,
+    Comma,
+    Colon,
+    Str,
+    Number,
+    True,
+    False,
+    Null,
+    End,
+    Missing,
+    Other,
+}
+
+/// Why `from_json` stopped: at byte `at` it wanted a value of type `expected` (a type name,
+/// or the punctuation it wanted) and found `found`. `field` is the innermost field being read,
+/// or `Option.None` outside any record. `End` means input ended between tokens or inside a
+/// valid RFC 8259 token prefix in a value or string-key position. For a prefix, `at` points
+/// to its start. Only token syntax matters: `decode<i64>("\"x")` also reports `End`,
+/// `get_str_bytes` applies the same strict UTF-8 prefix check, and `Surrogates.Reject`
+/// reports `Other` for unpaired-surrogate prefixes (such as `"\uDC` or `"\uD800x`).
+@derive(std.Eq, std.Show)
+pub struct std.json.Bad {
+    pub at: u64,
+    pub field: Option<str> = Option.None,
+    pub expected: str,
+    pub found: std.json.Token,
+}
+
+/// Source position of a [[std.json.Bad]] error: zero-based byte `offset` plus one-based `line`
+/// and byte `column` within the document passed to [[std.json.Bad.location]].
+@derive(Copy, std.Eq, std.Show)
+pub struct std.json.Location {
+    pub offset: u64,
+    pub line: u64,
+    pub column: u64,
+}
+
+/// Zero-based byte offset where decoding stopped (`b.at`).
+@inline
+pub fn std.json.Bad.offset(b: std.json.Bad) -> u64 {
+    b.at
+}
+
+/// Innermost object field name where decoding stopped, or `.None` outside any field.
+/// (Full dotted ancestor paths require extending `std.meta.derive_json` in a follow-up.)
+@inline
+pub fn std.json.Bad.path(b: std.json.Bad) -> Option<str> {
+    match b.field {
+        .None => .None,
+        .Some(f) => .Some(f.clone()),
+    }
+}
+
+/// Computes the one-based `line` and byte `column` of `b` in `src` without allocating.
+/// Scans `src[0..min(b.at, src.len())]` and keeps `offset` equal to `b.at`.
+pub fn std.json.Bad.location(b: std.json.Bad, src: [u8]) -> std.json.Location {
+    let limit: u64 = if b.at < src.len() { b.at } else { src.len() }
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..limit {
+        if src[i] == '\n' {
+            line += 1
+            column = 1
+        } else {
+            column += 1
+        }
+    }
+    std.json.Location { offset: b.at, line, column }
+}
+
+/// One-line human-readable summary of `b` naming `field` (when set), `expected`, `found`, and `at`.
+pub fn std.json.Bad.format(b: std.json.Bad) -> str {
+    match b.field {
+        .None => "expected ${b.expected}, found ${b.found} at byte ${b.at}",
+        .Some(f) => "field `${f}`: expected ${b.expected}, found ${b.found} at byte ${b.at}",
+    }
+}
+
+/// One-line human-readable summary of `b` with one-based `line:column` resolved against `src`.
+pub fn std.json.Bad.format_in(b: std.json.Bad, src: [u8]) -> str {
+    let loc: std.json.Location = b.location(src)
+    match b.field {
+        .None => "expected ${b.expected}, found ${b.found} at ${loc.line}:${loc.column} (byte ${b.at})",
+        .Some(f) => "field `${f}`: expected ${b.expected}, found ${b.found} at ${loc.line}:${loc.column} (byte ${b.at})",
+    }
+}
+
+/// What `@std.Json(..)` may set on a struct or enum header, a field, or an enum variant.
+///
+/// - `omit_empty`: skip the key when the field holds its empty value (`Option.None`, `""`, an
+///   empty `Vec`, or an empty `Map<str, T>`). A key that's missing on decode is the field's declared
+///   default, or the empty value if it has none.
+/// - `rename`: explicit JSON wire name for this field or enum variant (overrides `rename_all`).
+/// - `alias`: additional JSON wire name accepted when decoding a field (encode keeps the
+///   canonical or renamed wire name; not valid on enum variants or `flatten` fields). An object
+///   with both names has the field twice, and a field given twice fails (see [[std.Json]]).
+/// - `rename_all`: case conversion (`"snake_case"`, `"camelCase"`, `"kebab-case"`, `"lowercase"`,
+///   `"UPPERCASE"`, `"PascalCase"`, `"SCREAMING_SNAKE_CASE"`) applied to all fields of a struct or variant when written on
+///   the struct header (or on any field), and to all variants of an enum
+///   when written on the enum header (or on any variant).
+/// - `rename_all_fields`: header-only case conversion (same choices as `rename_all`) on an enum,
+///   applied to the fields inside every variant unless overridden on a single variant's fields
+///   (via field-level `rename_all`) or on a single field (via `rename`). Refused on structs,
+///   fields, variants, and recursive/walked enums.
+/// - `default`: populate a missing key during decode via `std.Default.default()`.
+/// - `flatten`: inline a nested struct field's keys directly into the enclosing JSON object.
+/// - `raw`: the field is a `str` holding one complete JSON value as text. Its writer copies
+///   the bytes unquoted and its reader takes the value's exact source text back, so a
+///   hand-written `serde_json::Value`-like field needs no custom codec. Decode validates the
+///   value (grammar, nesting, UTF-8, nothing after it) and fails `std.json.Bad`; encode
+///   validates it too and writes `null` instead of text that is not one value, because
+///   `to_json` cannot fail.
+/// - `transparent`: header-only on a single-field struct (bare `@std.Json(transparent)` or
+///   `transparent: true`). Encodes and decodes the struct directly as its sole field's JSON value
+///   with no enclosing object or key. Refused on enums, structs whose field count is not 1, fields,
+///   variants, `flatten` targets, `()` fields, direct recursive `Self` fields, and alongside
+///   `rename_all`, `tag`, `deny_unknown_fields`, or any field-level `@std.Json(..)` attribute other
+///   than `raw`.
+/// - `tag`: header-only non-empty key name on an enum (for example `@std.Json(tag: "type")`).
+///   Encodes unit variants as `{"type":"Wire"}` and payload variants as `{"type":"Wire",...}`, and
+///   decodes objects whose `tag` key appears at any position (rejecting non-objects, missing or
+///   duplicate `tag` keys, non-string `tag` values, and unknown variant names). Refused on structs,
+///   fields, variants, recursive/walked enums, empty strings (`tag: ""`), alongside `transparent`,
+///   and when any participating variant field's wire name (including `flatten` fields) or `alias`
+///   equals `tag`.
+/// - `deny_unknown_fields`: header-only on a struct or enum (bare `@std.Json(deny_unknown_fields)`
+///   or `deny_unknown_fields: true`). Fails `std.json.Bad` naming the unrecognized key on decode
+///   instead of skipping unknown keys (the internal `tag` key itself and declared field aliases are
+///   accepted; externally-tagged wrapped unit variants reject non-empty payloads). Refused on
+///   fields, variants, alongside `transparent`, and on records with `flatten` fields (or structs
+///   inlined by `flatten`).
+pub struct std.json.Attrs {
+    pub omit_empty: bool = false,
+    pub rename: str = "",
+    pub alias: str = "",
+    pub rename_all: str = "",
+    pub rename_all_fields: str = "",
+    pub default: bool = false,
+    pub flatten: bool = false,
+    pub raw: bool = false,
+    pub transparent: bool = false,
+    pub tag: str = "",
+    pub deny_unknown_fields: bool = false,
+}
+
+/// A type that [[std.json.decode]] reads from JSON text and [[std.json.encode]] writes as JSON
+/// text. `@derive(std.Json)` implements it for a struct or an enum:
+///
+///     @derive(std.Json)
+///     pub struct Server { pub host: str, pub port: u16 = 8080, pub note: Option<str> }
+///
+/// What `std.json.decode<Server>(text)` does with these texts:
+///
+/// - `{"host":"a"}`: `port` is 8080 and `note` is `.None`.
+/// - `{"host":"a","extra":[1]}`: the same, `extra` is skipped.
+/// - `{"port":80}` fails: `host` is missing.
+/// - `{"host":"a","port":"80"}` fails: `port` is a `u16`, not a string.
+/// - `{"host":"a","port":null}` fails, although `port` has a default.
+///
+/// The rules, for a struct and for an enum's variant:
+///
+/// - **Missing:** a field gets its declared default. Without one, a field declared as `Option<..>`
+///   is `.None`, and any other field is required.
+/// - **Unknown:** a key that isn't a field is skipped, also when it's there twice. Its value must
+///   still be valid JSON, and its nesting counts towards [[std.json.MAX_DEPTH]].
+/// - **Wrong type:** fails, also when the field has a default. That includes a number that doesn't
+///   fit the field's type, and `null` where the type doesn't allow it. An `Option` does.
+/// - **Given twice:** a field that's there twice fails.
+///
+/// A field of type `()` isn't part of the JSON: it's never written and never required, and its name
+/// is an unknown key.
+///
+/// A failure is a [[std.json.Bad]]: `expected` is what should be there, `found` is what the text
+/// has, or `Missing`, and `field`, when it's set, is the field's name in JSON.
+///
+/// A struct is written as an object with its fields' names as keys. An enum's variant is written as
+/// `{"Name":{..fields}}`, or just `"Name"` when it has no fields, or only `()` ones. Fields without
+/// a name have the keys `"0"`, `"1"` and so on: `Pair(1, 2)` is `{"Pair":{"0":1,"1":2}}`.
+///
+/// All of this is the default. `@std.Json(..)` can rename keys, refuse unknown ones, make more
+/// fields optional and change the shape: see [[std.json.Attrs]].
+///
+/// A field that can hold any JSON, such as a number or a string, can be a [[std.json.Value]]. To
+/// read a text without a type for all of it, use [[std.json.Cursor]].
+///
+/// To implement it by hand: `to_json` writes `x` as JSON into `out` from `at` on and moves `at`
+/// past it; bytes that don't fit are counted but not written, so `at > out.len` afterwards means
+/// `out` needed `at` bytes. `from_json` delegates to `from_json_at(bytes, mut at, 0)` and enforces
+/// `std.json.MAX_DEPTH` in a single `O(N)` pass at any offset `at`.
+@deriver(std.meta.derive_json, attrs: std.json.Attrs, uses: [std.json.lex, std.json.skip_ws, std.json.skip_value_at, std.json.check_depth_at, std.json.raw_value_at, std.json.put, std.json.put_raw_or_null, std.Default, std.Option, std.Map.len])
+pub trait std.Json {
+    fn to_json(x: Self, mut out: [u8], mut at: u64);
+    fn from_json(bytes: [u8], mut at: u64) -> Self from {} fails { std.json.Bad };
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self from {} fails { std.json.Bad };
+    fn absent() -> Self from {} fails { std.json.Bad };
+}
+
+@inline @overflow(wrap)
+priv fn put_utf8_scalar(mut dst: [u8], at: u64, c: u32) -> u64 {
+    at + (std.bytes.encode_utf8_at(mut dst, at, c) ?? 0u64)
+}
+
+/// Scans a quoted JSON string whose opening `"` is at `start` and whose first non-plain byte is
+/// `first_stop`. Returns `(first_esc, end_q)` where `first_esc` is the first escape or closing
+/// quote and `end_q` is the offset past the closing `"`, advancing `at` to `end_q`. On failure
+/// resets `at` to the opening quote.
+@inline(always) @overflow(wrap)
+priv fn scan_quoted_str(
+    bytes: [u8],
+    mut at: u64,
+    start: u64,
+    first_stop: u64,
+    surrogates: std.json.Surrogates,
+) -> (u64, u64) fails { std.json.Bad } {
+    let n = bytes.len()
+    let first_esc = std.json.find_escape(bytes, first_stop)
+    if first_esc >= n || bytes[first_esc] < ' ' {
+        at = start
+        fail json_bad_str_at(bytes, start, "str", surrogates)
+    }
+    if bytes[first_esc] == '"' {
+        let end_q: u64 = first_esc + 1u64
+        at = end_q
+        return (first_esc, end_q)
+    }
+    let end_q: u64 = if first_esc + 1u64 >= n || bytes[first_esc + 1u64] < ' ' {
+        start
+    } else {
+        string_end_from(bytes, start, first_esc + 2u64)
+    }
+    if end_q == start {
+        at = start
+        fail json_bad_str_at(bytes, start, "str", surrogates)
+    }
+    at = end_q
+    (first_esc, end_q)
+}
+
+/// Leading checks shared by every unescape path: `raw[first_esc]` must be a backslash, and
+/// when `check_utf8` is true the plain prefix `raw[ascii_ok..first_esc]` the caller did not
+/// prove ASCII must be well-formed UTF-8. Callers pass `first_esc < raw.len` and
+/// `ascii_ok <= first_esc`. Kept free of allocation so a bad prefix fails before any heap
+/// buffer is grown for `raw.len > 23`.
+@inline(always) @overflow(wrap)
+priv fn check_unescape_prefix(
+    raw: [u8],
+    base_off: u64,
+    ascii_ok: u64,
+    first_esc: u64,
+    check_utf8: bool,
+) -> () fails { std.json.Bad } {
+    if raw[first_esc] != '\\' {
+        fail std.json.Bad { at: base_off + first_esc, field: .None, expected: "str", found: .Other }
+    }
+    if check_utf8 && first_esc > ascii_ok && !json_is_valid_utf8(raw[ascii_ok..first_esc]) {
+        fail std.json.Bad { at: base_off, field: .None, expected: "str", found: .Str }
+    }
+}
+
+/// Decodes the escapes and plain runs of `raw` (whose first escape is at `first_esc`, strictly
+/// inside `raw`) into `dst`, which must have at least `raw.len` bytes. Returns the written byte
+/// count; every JSON escape decodes to strictly fewer UTF-8 bytes than its source, so `raw.len`
+/// bytes always suffice, and on successful decode the first escape always emits at least one
+/// byte so the count is never zero. `base_off` is `raw[0]`'s offset in the document. Callers
+/// supply `first_esc < raw.len` and `ascii_ok <= first_esc` and must invoke
+/// [[check_unescape_prefix]] first to verify `raw[first_esc] == '\\'` and the leading UTF-8
+/// contract; `check_utf8` still selects whether later plain runs are validated.
+/// `@inline(always)` constant-folds `check_utf8` at both call sites.
+@inline(always) @overflow(wrap)
+priv fn unescape_into(
+    raw: [u8],
+    mut dst: [u8],
+    base_off: u64,
+    first_esc: u64,
+    check_utf8: bool,
+    surrogates: std.json.Surrogates,
+) -> u64 fails { std.json.Bad } {
+    let n: u64 = raw.len
+    let out_at: u64 = first_esc
+    if out_at > 0 { copy_bytes_range(mut dst, 0, raw, 0, out_at) }
+    let i: u64 = first_esc
+    while i < n {
+        while i < n && raw[i] == '\\' {
+            let esc_at: u64 = i
+            let cp: u32 = decode_escape_with(raw, mut i, n, surrogates)
+            if cp == UNESCAPE_BAD {
+                fail std.json.Bad { at: base_off + esc_at, field: .None, expected: "str", found: .Str }
+            }
+            out_at = put_utf8_scalar(mut dst, out_at, cp)
+        }
+        if i >= n { break }
+        let next_esc: u64 = if check_utf8 {
+            let s: u64 = std.json.stop_at(raw, i)
+            if s < n && raw[s] >= 0x80u8 {
+                let ne: u64 = std.json.find_escape(raw, s)
+                if ne < n && raw[ne] != '\\' {
+                    fail std.json.Bad { at: base_off + ne, field: .None, expected: "str", found: .Other }
+                }
+                if !json_is_valid_utf8(raw[s..ne]) {
+                    fail std.json.Bad { at: base_off + i, field: .None, expected: "str", found: .Str }
+                }
+                ne
+            } else {
+                if s < n && raw[s] != '\\' {
+                    fail std.json.Bad { at: base_off + s, field: .None, expected: "str", found: .Other }
+                }
+                s
+            }
+        } else {
+            let ne: u64 = std.json.find_escape(raw, i)
+            if ne < n && raw[ne] != '\\' {
+                fail std.json.Bad { at: base_off + ne, field: .None, expected: "str", found: .Other }
+            }
+            ne
+        }
+        let seg_len: u64 = next_esc - i
+        if seg_len > 0 {
+            copy_bytes_range(mut dst, out_at, raw, i, seg_len)
+            out_at += seg_len
+            i = next_esc
+        }
+    }
+    out_at
+}
+
+/// Shared unescape kernel for [[unescape_str_body]] (`check_utf8 = true`) and [[get_bytes_from]]
+/// (`check_utf8 = false`). `first_esc` must be strictly less than `raw.len` (callers handle empty
+/// and escape-free bodies without allocating). Returns the owned buffer and written byte count;
+/// every JSON escape decodes to strictly fewer UTF-8 bytes than its source, so one `raw.len`
+/// allocation suffices. `@inline(always)` constant-folds `check_utf8` at both call sites.
+@inline(always) @overflow(wrap)
+priv fn unescape_body_buf(
+    raw: [u8],
+    base_off: u64,
+    ascii_ok: u64,
+    first_esc: u64,
+    check_utf8: bool,
+) -> (buf<u8>, u64) fails { std.json.Bad } {
+    unescape_body_buf_with(raw, base_off, ascii_ok, first_esc, check_utf8, .Replace)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn unescape_body_buf_with(
+    raw: [u8],
+    base_off: u64,
+    ascii_ok: u64,
+    first_esc: u64,
+    check_utf8: bool,
+    surrogates: std.json.Surrogates,
+) -> (buf<u8>, u64) fails { std.json.Bad } {
+    let n: u64 = raw.len
+    check_unescape_prefix(raw, base_off, ascii_ok, first_esc, check_utf8)?
+    let out_buf: buf<u8> = std.buf.new<u8>()
+    grow_u8(mut out_buf, 0, n)
+    let dst: [u8] = std.buf.slice_u8_mut(mut out_buf, 0, n)
+    let out_at: u64 = unescape_into(raw, mut dst, base_off, first_esc, check_utf8, surrogates)?
+    (out_buf, out_at)
+}
+
+/// Decodes a string whose opening `"` is at `start` and whose first non-plain byte is `first_stop`
+/// into its unescaped bytes, moving `at` past the closing quote. A lone surrogate escape becomes
+/// U+FFFD (jq 1.7.1's answer and the only value RFC 8259 leaves to the reader). Plain runs are
+/// **not** UTF-8 validated: [[std.json.get_str]] validates what it hands back as a `str`, and
+/// [[std.json.get_str_bytes]] keeps a name's raw bytes for a caller that owns them as bytes.
+@overflow(wrap)
+priv fn get_bytes_from(bytes: [u8], mut at: u64, start: u64, first_stop: u64) -> std.bytes.Bytes fails { std.json.Bad } {
+    let from: u64 = start + 1u64
+    let (first_esc, end_q) = scan_quoted_str(bytes, mut at, start, first_stop, .Replace)?
+    let end: u64 = end_q - 1u64
+    if first_esc == end {
+        let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - from)
+        if end > from { plain.push_bytes(bytes[from..end]) }
+        return plain
+    }
+    let (out_buf, out_at) = try {
+        unescape_body_buf(bytes[from..end], from, first_stop - from, first_esc - from, false)?
+    } catch {
+        std.json.Bad { found, .. } => fail std.json.Bad { at: start, field: .None, expected: "str", found: found },
+    }
+    out_buf.truncate(out_at)
+    std.bytes.Bytes.from_vec(Vec { items: out_buf })
+}
+
+/// Unescapes a raw JSON string body `raw` (the bytes between a string's quotes, its closing
+/// `"` not included) into an owned UTF-8 `str`, validating every escape, surrogate pair and plain
+/// run. `base_off` is `raw[0]`'s offset in the document, `ascii_ok` is a prefix length the caller
+/// already proved plain ASCII (skipping redundant UTF-8 validation on it), and `first_esc` is
+/// [[std.json.find_escape]]'s answer for `raw`. A `Bad` carries `base_off` plus the raw offset of
+/// the first bad byte or broken escape backslash.
+@overflow(wrap)
+priv fn unescape_str_body_with(
+    raw: [u8],
+    base_off: u64,
+    ascii_ok: u64,
+    first_esc: u64,
+    surrogates: std.json.Surrogates,
+) -> str fails { std.json.Bad } {
+    let n: u64 = raw.len
+    if n == 0 { return "" }
+    if first_esc == n {
+        if ascii_ok < n && !json_is_valid_utf8(raw[ascii_ok..n]) {
+            fail std.json.Bad { at: base_off, field: .None, expected: "str", found: .Str }
+        }
+        return json_raw_str(raw)
+    }
+    if n <= 23 {
+        check_unescape_prefix(raw, base_off, ascii_ok, first_esc, true)?
+        let scratch: [u8; 24] = [0u8; 24]
+        let out_at: u64 = unescape_into(raw, mut scratch, base_off, first_esc, true, surrogates)?
+        return json_raw_str(scratch[0..out_at])
+    }
+    let (out_buf, out_at) = unescape_body_buf_with(raw, base_off, ascii_ok, first_esc, true, surrogates)?
+    json_into_str(out_buf, out_at)
+}
+
+priv fn unescape_str_body(raw: [u8], base_off: u64, ascii_ok: u64, first_esc: u64) -> str fails { std.json.Bad } {
+    unescape_str_body_with(raw, base_off, ascii_ok, first_esc, .Replace)?
+}
+
+/// Decodes the string whose opening `"` is at `start` and whose first non-plain byte is
+/// `first_stop` into an owned UTF-8 `str`, failing `Bad` at `start` (the opening quote) when it
+/// is unterminated, holds a raw control byte, or has a broken escape or UTF-8. Moves `at` past
+/// the closing quote.
+@overflow(wrap)
+priv fn get_str_from_with(
+    bytes: [u8],
+    mut at: u64,
+    start: u64,
+    first_stop: u64,
+    surrogates: std.json.Surrogates,
+) -> str fails { std.json.Bad } {
+    let from: u64 = start + 1u64
+    let (first_esc, end_q) = scan_quoted_str(bytes, mut at, start, first_stop, surrogates)?
+    let end: u64 = end_q - 1u64
+    if first_esc == end {
+        if !json_is_valid_utf8(bytes[first_stop..end]) {
+            fail std.json.Bad { at: start, field: .None, expected: "str", found: .Str }
+        }
+        return if end == from { "" } else { json_raw_str(bytes[from..end]) }
+    }
+    try { unescape_str_body_with(bytes[from..end], from, first_stop - from, first_esc - from, surrogates)? } catch {
+        std.json.Bad { found, .. } => fail std.json.Bad { at: start, field: .None, expected: "str", found: found },
+    }
+}
+
+@inline(never)
+priv fn get_str_from(bytes: [u8], mut at: u64, start: u64, first_stop: u64) -> str fails { std.json.Bad } {
+    get_str_from_with(bytes, mut at, start, first_stop, .Replace)?
+}
+
+/// Out-of-line whitespace skip so `@inline(always)` `Option.from_json_at` does not duplicate
+/// `skip_indent` at every monomorphized call site.
+@inline(never)
+priv fn skip_ws_out_of_line(bytes: [u8], at: u64) -> u64 { std.json.skip_ws(bytes, at) }
+
+/// Scans and returns a JSON string starting at the opening `"` at `start` (`start < bytes.len()`).
+@inline(always) @overflow(wrap)
+priv fn get_str_quoted(bytes: [u8], mut at: u64, start: u64) -> str fails { std.json.Bad } {
+    let from: u64 = start + 1
+    let stop: u64 = std.json.stop_at(bytes, from)
+    if stop < bytes.len() && bytes[stop] == '"' {
+        at = stop + 1
+        return if stop > from { json_raw_str(bytes[from..stop]) } else { "" }
+    }
+    get_str_from(bytes, mut at, start, stop)?
+}
+
+/// Out-of-line string decode for leading whitespace or non-quote inputs.
+@inline(never)
+priv fn get_str_slow(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } {
+    let start: u64 = std.json.skip_ws(bytes, at)
+    if start < bytes.len() && bytes[start] == '"' {
+        return get_str_quoted(bytes, mut at, start)?
+    }
+    fail json_bad_at(bytes, mut at, start, "str")
+}
+
+/// The string at `at`, unescaped; `Bad` at its `"` when an escape or its UTF-8 is broken.
+@inline(always)
+pub fn std.json.get_str(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } {
+    if at < bytes.len() && bytes[at] == '"' {
+        let start: u64 = at
+        return get_str_quoted(bytes, mut at, start)?
+    }
+    get_str_slow(bytes, mut at)?
+}
+
+/// The string at `at`, unescaped, keeping bytes that are not UTF-8 exactly as they are: an
+/// `ncdu` export names a file by its raw bytes, and refusing them would reject a whole export
+/// over one name. It answers **bytes**, never a `str`: a Blood `str` is always UTF-8, so handing
+/// these bytes out as one would trap the first `std.path` slice over `0x80..0xBF`. A display
+/// layer escapes or replaces them ([[std.bytes.is_valid_utf8]]). An unclosed string still applies
+/// the same strict UTF-8 prefix rule as [[std.json.get_str]]: valid UTF-8 prefixes report `End`,
+/// while non-UTF-8 bytes in an unclosed string report `Other`.
+@overflow(wrap)
+pub fn std.json.get_str_bytes(bytes: [u8], mut at: u64) -> std.bytes.Bytes fails { std.json.Bad } {
+    let n: u64 = bytes.len
+    let start: u64 = std.json.skip_ws(bytes, at)
+    if start < n && bytes[start] == '"' {
+        let stop: u64 = std.json.stop_at(bytes, start + 1u64)
+        return get_bytes_from(bytes, mut at, start, stop)?
+    }
+    fail json_bad_at(bytes, mut at, start, "str")
+}
+
+@inline(never) @overflow(wrap)
+priv fn get_bool_slow(bytes: [u8], mut at: u64) -> bool fails { std.json.Bad } {
+    let start: u64 = std.json.skip_ws(bytes, at)
+    if start < bytes.len() {
+        let c: u8 = bytes[start]
+        if c == 't' && match_true(bytes, start) { at = start + 4; return true }
+        if c == 'f' && match_false(bytes, start) { at = start + 5; return false }
+    }
+    fail json_bad_at(bytes, mut at, start, "bool")
+}
+impl std.Json for bool {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { put_bool(x, mut out, mut at) }
+    @inline(always)
+    fn from_json(bytes: [u8], mut at: u64) -> bool fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    // from_json -> from_json_at keeps Option<T> and plain T within the 5-hop direct-bucket inline cap.
+    @inline(always) @overflow(wrap)
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> bool fails { std.json.Bad } {
+        if at < bytes.len() {
+            let c: u8 = bytes[at]
+            if c == 't' && match_true(bytes, at) { at = at + 4; return true }
+            if c == 'f' && match_false(bytes, at) { at = at + 5; return false }
+        }
+        get_bool_slow(bytes, mut at)?
+    }
+    fn absent() -> bool fails { std.json.Bad } { false }
+}
+impl std.Json for u8 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { put_u64(mut out, mut at, x.to_u64()) }
+    fn from_json(bytes: [u8], mut at: u64) -> u8 fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let v: u64 = 0
+        let next: u64 = try_parse_uint_in(bytes, start, std.u8.MAX.to_u64(), mut v)
+        if next != 0 { at = next; return v.to_u8() }
+        fail json_bad_at(bytes, mut at, start, "u8")
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> u8 fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let v: u64 = 0
+        let next: u64 = try_parse_uint_in(bytes, start, std.u8.MAX.to_u64(), mut v)
+        if next != 0 { at = next; return v.to_u8() }
+        fail json_bad_at(bytes, mut at, start, "u8")
+    }
+    fn absent() -> u8 fails { std.json.Bad } { 0 }
+}
+impl std.Json for u16 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { put_u64(mut out, mut at, x.to_u64()) }
+    fn from_json(bytes: [u8], mut at: u64) -> u16 fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let v: u64 = 0
+        let next: u64 = try_parse_uint_in(bytes, start, std.u16.MAX.to_u64(), mut v)
+        if next != 0 { at = next; return v.to_u16() }
+        fail json_bad_at(bytes, mut at, start, "u16")
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> u16 fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let v: u64 = 0
+        let next: u64 = try_parse_uint_in(bytes, start, std.u16.MAX.to_u64(), mut v)
+        if next != 0 { at = next; return v.to_u16() }
+        fail json_bad_at(bytes, mut at, start, "u16")
+    }
+    fn absent() -> u16 fails { std.json.Bad } { 0 }
+}
+@inline(never)
+priv fn get_u32_slow(bytes: [u8], mut at: u64) -> u32 fails { std.json.Bad } {
+    let start: u64 = std.json.skip_ws(bytes, at)
+    let v: u64 = 0
+    let next: u64 = try_parse_uint_in(bytes, start, std.u32.MAX.to_u64(), mut v)
+    if next != 0 { at = next; return v.to_u32() }
+    fail json_bad_at(bytes, mut at, start, "u32")
+}
+impl std.Json for u32 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { put_u64(mut out, mut at, x.to_u64()) }
+    @inline(always)
+    fn from_json(bytes: [u8], mut at: u64) -> u32 fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    // from_json delegates to from_json_at so Option<u32> stays within the 5-hop leaf-pooling cap.
+    @inline(always)
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> u32 fails { std.json.Bad } {
+        let v: u64 = 0
+        let next: u64 = try_parse_uint_in(bytes, at, std.u32.MAX.to_u64(), mut v)
+        if next != 0 { at = next; return v.to_u32() }
+        get_u32_slow(bytes, mut at)?
+    }
+    fn absent() -> u32 fails { std.json.Bad } { 0 }
+}
+@inline(never)
+priv fn get_u64_slow(bytes: [u8], mut at: u64) -> u64 fails { std.json.Bad } {
+    let start: u64 = std.json.skip_ws(bytes, at)
+    let v: u64 = 0
+    let next: u64 = try_parse_uint_in(bytes, start, std.u64.MAX, mut v)
+    if next != 0 { at = next; return v }
+    fail json_bad_at(bytes, mut at, start, "u64")
+}
+impl std.Json for u64 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { put_u64(mut out, mut at, x) }
+    @inline(always)
+    fn from_json(bytes: [u8], mut at: u64) -> u64 fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    @inline(always)
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> u64 fails { std.json.Bad } {
+        let v: u64 = 0
+        let next: u64 = try_parse_uint_in(bytes, at, std.u64.MAX, mut v)
+        if next != 0 { at = next; return v }
+        get_u64_slow(bytes, mut at)?
+    }
+    fn absent() -> u64 fails { std.json.Bad } { 0 }
+}
+impl std.Json for i8 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { put_i64(mut out, mut at, x.to_i64()) }
+    fn from_json(bytes: [u8], mut at: u64) -> i8 fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let v: i64 = 0
+        let next: u64 = try_parse_signed_in(bytes, start, std.i8.MIN.to_i64(), std.i8.MAX.to_i64(), mut v)
+        if next != 0 { at = next; return v.to_i8() }
+        fail json_bad_at(bytes, mut at, start, "i8")
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> i8 fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let v: i64 = 0
+        let next: u64 = try_parse_signed_in(bytes, start, std.i8.MIN.to_i64(), std.i8.MAX.to_i64(), mut v)
+        if next != 0 { at = next; return v.to_i8() }
+        fail json_bad_at(bytes, mut at, start, "i8")
+    }
+    fn absent() -> i8 fails { std.json.Bad } { 0 }
+}
+impl std.Json for i16 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { put_i64(mut out, mut at, x.to_i64()) }
+    fn from_json(bytes: [u8], mut at: u64) -> i16 fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let v: i64 = 0
+        let next: u64 = try_parse_signed_in(bytes, start, std.i16.MIN.to_i64(), std.i16.MAX.to_i64(), mut v)
+        if next != 0 { at = next; return v.to_i16() }
+        fail json_bad_at(bytes, mut at, start, "i16")
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> i16 fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let v: i64 = 0
+        let next: u64 = try_parse_signed_in(bytes, start, std.i16.MIN.to_i64(), std.i16.MAX.to_i64(), mut v)
+        if next != 0 { at = next; return v.to_i16() }
+        fail json_bad_at(bytes, mut at, start, "i16")
+    }
+    fn absent() -> i16 fails { std.json.Bad } { 0 }
+}
+impl std.Json for i32 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { put_i64(mut out, mut at, x.to_i64()) }
+    fn from_json(bytes: [u8], mut at: u64) -> i32 fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let v: i64 = 0
+        let next: u64 = try_parse_signed_in(bytes, start, std.i32.MIN.to_i64(), std.i32.MAX.to_i64(), mut v)
+        if next != 0 { at = next; return v.to_i32() }
+        fail json_bad_at(bytes, mut at, start, "i32")
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> i32 fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let v: i64 = 0
+        let next: u64 = try_parse_signed_in(bytes, start, std.i32.MIN.to_i64(), std.i32.MAX.to_i64(), mut v)
+        if next != 0 { at = next; return v.to_i32() }
+        fail json_bad_at(bytes, mut at, start, "i32")
+    }
+    fn absent() -> i32 fails { std.json.Bad } { 0 }
+}
+impl std.Json for i64 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { put_i64(mut out, mut at, x) }
+    fn from_json(bytes: [u8], mut at: u64) -> i64 fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let v: i64 = 0
+        let next: u64 = try_parse_signed_in(bytes, start, std.i64.MIN, std.i64.MAX, mut v)
+        if next != 0 { at = next; return v }
+        fail json_bad_at(bytes, mut at, start, "i64")
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> i64 fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let v: i64 = 0
+        let next: u64 = try_parse_signed_in(bytes, start, std.i64.MIN, std.i64.MAX, mut v)
+        if next != 0 { at = next; return v }
+        fail json_bad_at(bytes, mut at, start, "i64")
+    }
+    fn absent() -> i64 fails { std.json.Bad } { 0 }
+}
+impl std.Json for str {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x) }
+    @inline(always)
+    fn from_json(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } {
+        std.json.get_str(bytes, mut at)?
+    }
+    @inline(always)
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> str fails { std.json.Bad } {
+        std.json.get_str(bytes, mut at)?
+    }
+    fn absent() -> str fails { std.json.Bad } { "" }
+}
+
+@cold
+priv fn json_get_f64_delim_slow(
+    bytes: [u8],
+    mut at: u64,
+    start: u64,
+    ty: str,
+    delim: ScalarDelim,
+    surrogates: std.json.Surrogates,
+) -> f64 fails { std.json.Bad } {
+    let end = scan_number_end(bytes, start)
+    if end == 0 || !json_at_scalar_end(bytes, end, delim) {
+        fail json_bad_at_delim_with(bytes, mut at, start, ty, delim, surrogates)
+    }
+    let v: f64 = try { std.num.parse_f64_bytes(bytes[start..end])? } catch {
+        Malformed { .. } => fail std.json.Bad { at: start, field: .None, expected: ty.clone(), found: .Number },
+    }
+    at = end
+    if !std.f64.is_finite(v) {
+        fail std.json.Bad { at: start, field: .None, expected: ty.clone(), found: .Number }
+    }
+    v
+}
+
+@inline
+priv fn json_get_f64_delim(
+    bytes: [u8],
+    mut at: u64,
+    ty: str,
+    delim: ScalarDelim,
+    surrogates: std.json.Surrogates,
+) -> f64 fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    let v: f64 = 0.0
+    let next = try_parse_f64_in(bytes, start, delim, mut v)
+    if next != 0 {
+        at = next
+        return v
+    }
+    json_get_f64_delim_slow(bytes, mut at, start, ty, delim, surrogates)?
+}
+
+/// An `f64` writes the shortest text that reads back as it, laid out byte for byte as
+/// serde_json does (`std.json.put_f64`), and NaN or an infinity as `null` (RFC 8259 has no
+/// non-finite numbers and `to_json` cannot fail). It reads any JSON number that fits in a finite
+/// `f64` (never `null`, `NaN`, or `Infinity`), failing `std.json.Bad` with `found: .Number` on
+/// overflow; use `std.json.Number` to preserve arbitrary-range exact text.
+impl std.Json for f64 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_f64(mut out, mut at, x) }
+    fn from_json(bytes: [u8], mut at: u64) -> f64 fails { std.json.Bad } {
+        json_get_f64_delim(bytes, mut at, "f64", .InContainer, .Replace)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> f64 fails { std.json.Bad } {
+        json_get_f64_delim(bytes, mut at, "f64", .InContainer, .Replace)?
+    }
+    fn absent() -> f64 fails { std.json.Bad } { 0.0 }
+}
+
+@cold
+priv fn get_f32_slow(bytes: [u8], mut at: u64, start: u64) -> f32 fails { std.json.Bad } {
+    let end: u64 = scan_number_end(bytes, start)
+    if end == 0 || !json_at_value_end(bytes, end) {
+        fail json_bad_at(bytes, mut at, start, "f32")
+    }
+    let v: f32 = try { std.num.parse_f32_bytes(bytes[start..end])? } catch {
+        Malformed { .. } => fail std.json.Bad { at: start, field: .None, expected: "f32", found: .Number },
+    }
+    at = end
+    if !std.f32.is_finite(v) {
+        fail std.json.Bad { at: start, field: .None, expected: "f32", found: .Number }
+    }
+    v
+}
+
+/// An `f32` writes the shortest text that reads back as it as an `f32`, laid out byte for byte
+/// as serde_json does (`std.json.put_f32`), and NaN or an infinity as `null` (RFC 8259 has no
+/// non-finite numbers and `to_json` cannot fail). It reads any JSON number, rounded once directly
+/// to the nearest `f32` (ties to even), that fits in a finite `f32` (never `null`, `NaN`, or
+/// `Infinity`), failing `std.json.Bad` with `found: .Number` on overflow; use `std.json.Number` to
+/// preserve arbitrary-range exact text.
+impl std.Json for f32 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_f32(mut out, mut at, x) }
+    fn from_json(bytes: [u8], mut at: u64) -> f32 fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let v: f32 = 0.0f32
+        let next: u64 = try_parse_f32_in(bytes, start, mut v)
+        if next != 0 { at = next; return v }
+        get_f32_slow(bytes, mut at, start)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> f32 fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let v: f32 = 0.0f32
+        let next: u64 = try_parse_f32_in(bytes, start, mut v)
+        if next != 0 { at = next; return v }
+        get_f32_slow(bytes, mut at, start)?
+    }
+    fn absent() -> f32 fails { std.json.Bad } { 0.0f32 }
+}
+/// A `Vec` is a JSON array of its items.
+impl<T: std.Json> std.Json for Vec<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        json_put_byte(mut out, mut at, '[')
+        for i in 0..x.len() {
+            if i > 0 { json_put_byte(mut out, mut at, ',') }
+            std.Json.to_json(x[i], mut out, mut at)
+        }
+        json_put_byte(mut out, mut at, ']')
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Vec<T> fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Vec<T> fails { std.json.Bad } {
+        let n: u64 = bytes.len
+        let start: u64 = std.json.skip_ws(bytes, at)
+        if start >= n || bytes[start] != '[' { fail json_bad_at(bytes, mut at, start, "a list") }
+        if depth >= std.json.MAX_DEPTH { fail json_bad_depth(start, false) }
+        let next_depth: u64 = depth + 1
+        let v: Vec<T> = []
+        let after: u64 = std.json.skip_ws(bytes, start + 1)
+        if after < n && bytes[after] == ']' {
+            at = after + 1
+        } else {
+            at = after
+            loop {
+                v.push(std.Json.from_json_at(bytes, mut at, next_depth)?)
+                let p: u64 = std.json.skip_ws(bytes, at)
+                if p < n && bytes[p] == ',' { at = p + 1; continue }
+                if p < n && bytes[p] == ']' { at = p + 1; break }
+                fail json_bad_punct_at(bytes, mut at, p, "`,` or `]`")
+            }
+        }
+        v
+    }
+    fn absent() -> Vec<T> fails { std.json.Bad } { [] }
+}
+
+/// An `Option` is its value or `null`.
+impl<T: std.Json> std.Json for Option<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            Option.Some(value) => std.Json.to_json(value, mut out, mut at),
+            Option.None => put_null(mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Option<T> fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    @inline(always) @overflow(wrap)
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Option<T> fails { std.json.Bad } {
+        let n: u64 = bytes.len()
+        let p: u64 = if at < n && bytes[at] > ' ' { at } else { skip_ws_out_of_line(bytes, at) }
+        if p < n && bytes[p] == 'n' && match_null(bytes, p) {
+            at = p + 4
+            .None
+        } else {
+            at = p
+            .Some(std.Json.from_json_at(bytes, mut at, depth)?)
+        }
+    }
+    fn absent() -> Option<T> fails { std.json.Bad } { .None }
+}
+
+/// Writes `ks[0..n]` / `vs[0..n]` as one JSON object in entry order, where
+/// `n = min(ks.len, vs.len)`.
+priv fn json_put_object_views<T: std.Json>(ks: [str], vs: [T], mut out: [u8], mut at: u64) {
+    let n: u64 = std.num.min<u64>(ks.len, vs.len)
+    json_put_byte(mut out, mut at, '{')
+    for i in 0..n {
+        if i > 0 { json_put_byte(mut out, mut at, ',') }
+        std.json.put_str(mut out, mut at, ks[i])
+        json_put_byte(mut out, mut at, ':')
+        std.Json.to_json(vs[i], mut out, mut at)
+    }
+    json_put_byte(mut out, mut at, '}')
+}
+
+/// Cursor over one JSON object, shared by `Map` and `SecureMap` decoders through
+/// [[json_object_enter]], [[json_object_next_key]], and [[json_object_after_value]].
+@derive(Copy)
+priv struct JsonObjectReader {
+    at: u64,
+    next_depth: u64,
+    empty: bool,
+}
+
+/// Validates `{`, enforces `std.json.MAX_DEPTH`, and advances to the first key or past `{}`.
+priv fn json_object_enter(bytes: [u8], mut at: u64, depth: u64) -> JsonObjectReader fails { std.json.Bad } {
+    let n: u64 = bytes.len
+    let start: u64 = std.json.skip_ws(bytes, at)
+    if start >= n || bytes[start] != '{' { fail json_bad_at(bytes, mut at, start, "an object") }
+    if depth >= std.json.MAX_DEPTH { fail json_bad_depth(start, true) }
+    let after: u64 = std.json.skip_ws(bytes, start + 1)
+    if after < n && bytes[after] == '}' {
+        at = after + 1
+        return JsonObjectReader { at: after + 1, next_depth: depth + 1, empty: true }
+    }
+    at = after
+    JsonObjectReader { at: after, next_depth: depth + 1, empty: false }
+}
+
+/// Reads the next member's string key and its `:`, moving the reader past the colon; `.None`
+/// after the closing `}` (or on `{}`). A trailing comma therefore fails here expecting a `str`.
+priv fn json_object_next_key(bytes: [u8], mut r: JsonObjectReader) -> Option<str> fails { std.json.Bad } {
+    if r.empty { return .None }
+    let at = std.json.skip_ws(bytes, r.at)
+    if at < bytes.len() && bytes[at] != '"' {
+        let pos = at
+        let bad = json_bad_punct_at(bytes, mut pos, at, "str")
+        r.at = pos
+        fail bad
+    }
+    let key: str = try {
+        std.Json.from_json_at<str>(bytes, mut at, r.next_depth)?
+    } catch { e => { r.at = at; fail e } }
+    r.at = at
+    let colon: u64 = std.json.skip_ws(bytes, at)
+    if colon >= bytes.len || bytes[colon] != ':' {
+        let pos: u64 = colon
+        let bad: std.json.Bad = json_bad_punct_at(bytes, mut pos, colon, "`:`")
+        r.at = pos
+        fail bad
+    }
+    r.at = colon + 1
+    .Some(key)
+}
+
+/// Consumes the `,` or `}` after a member value and moves the reader past it; returns `true`
+/// when another member follows.
+priv fn json_object_after_value(bytes: [u8], mut r: JsonObjectReader) -> bool fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, r.at)
+    if p < bytes.len && bytes[p] == ',' {
+        r.at = p + 1
+        return true
+    }
+    if p < bytes.len && bytes[p] == '}' {
+        r.at = p + 1
+        r.empty = true
+        return false
+    }
+    let pos: u64 = p
+    let bad: std.json.Bad = json_bad_punct_at(bytes, mut pos, p, "`,` or `}`")
+    r.at = pos
+    fail bad
+}
+
+/// Fails unless `bytes[at..]` is only JSON whitespace.
+priv fn json_check_end(bytes: [u8], at: u64) fails { std.json.Bad } {
+    let end: u64 = std.json.skip_ws(bytes, at)
+    if end < bytes.len {
+        let after: u64 = end
+        fail std.json.Bad { at: end, field: .None, expected: "the end of the input", found: std.json.lex(bytes, mut after) }
+    }
+}
+
+/// A `Map<str, T>` is a JSON object of its entries in the map's dense entry order: insertion
+/// order until a `remove` moves the last entry into the hole (not sorted by key). Duplicate keys
+/// keep the last value, matching `std.json.Value.get` and `DocNode.get` (unlike
+/// `@derive(std.Json)` structs, which refuse a duplicate recognized field key), and
+/// `std.Json.absent<std.Map<str, T>>()` returns an empty map (while a plain `@derive(std.Json)`
+/// `Map<str, T>` field without `omit_empty` or a declared default remains required).
+///
+/// `std.Map` hashes keys deterministically and is not HashDoS-safe: for untrusted JSON keys use
+/// [[std.json.decode_secure_map]] or [[std.json.decode_secure_map_bytes]] instead. A
+/// `SecureMap` cannot implement `std.Json` itself because `std.Json.from_json` and `absent` are
+/// pure, while seeding a `SecureMap` needs `std.sys.Random`; its JSON codec is the explicit
+/// `std.json.encode_secure_map` / `decode_secure_map*` functions rather than a silent fixed key.
+impl<T: std.Json> std.Json for std.Map<str, T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        json_put_object_views<T>(x.keys_view(), x.values_view(), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> std.Map<str, T> fails { std.json.Bad } {
+        std.Json.from_json_at<std.Map<str, T>>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> std.Map<str, T> fails { std.json.Bad } {
+        let m: std.Map<str, T> = std.Map.new<str, T>()
+        let reader: JsonObjectReader = json_object_enter(bytes, mut at, depth)?
+        defer { at = reader.at }
+        loop {
+            match json_object_next_key(bytes, mut reader)? {
+                .Some(key) => {
+                    let vat: u64 = reader.at
+                    let val: T = try {
+                        std.Json.from_json_at<T>(bytes, mut vat, reader.next_depth)?
+                    } catch { e => { reader.at = vat; fail e } }
+                    reader.at = vat
+                    m.insert(move key, move val)
+                    if json_object_after_value(bytes, mut reader)? { continue }
+                    break
+                }
+                .None => break,
+            }
+        }
+        m
+    }
+    fn absent() -> std.Map<str, T> fails { std.json.Bad } {
+        std.Map.new<str, T>()
+    }
+}
+
+@inline
+priv fn lex_punct_token(bytes: [u8], mut at: u64) -> std.json.Token fails { std.json.Bad } {
+    let t = std.json.lex(bytes, mut at)
+    if t is .End | .Other {
+        fail std.json.Bad { at, field: .None, expected: "a JSON value", found: t }
+    }
+    t
+}
+
+/// The rest of a wrapped variant that holds nothing, `{"Name":` already read: an object whose
+/// members are all skipped, then the `}` closing the wrapper. `depth` is the enum's own reading
+/// depth and `name` the enum's name, which a missing `{` reports. Every derived enum shares this
+/// one reader instead of spelling a scan for each such variant; its errors are the ones that
+/// scan gave.
+pub fn std.json.skip_unit_variant(bytes: [u8], mut at: u64, depth: u64, name: str) fails { std.json.Bad } {
+    let n: u64 = bytes.len
+    let p: u64 = std.json.skip_ws(bytes, at)
+    if p < n && bytes[p] == '{' {
+        if depth >= std.json.MAX_DEPTH - 1 { fail json_bad_depth(p, true) }
+        at = p + 1
+    } else {
+        let start: u64 = at
+        let t: std.json.Token = std.Json.from_json_at(bytes, mut at, 0)?
+        if !(t is .Open) { fail std.json.Bad { at: start, field: .None, expected: name.clone(), found: t } }
+    }
+    loop (i: u64 = 0) {
+        let start: u64 = at
+        let dp: u64 = std.json.skip_ws(bytes, at)
+        let got: std.json.Token = if dp < n && bytes[dp] == ',' { at = dp + 1; .Comma }
+            else if dp < n && bytes[dp] == '}' { at = dp + 1; .Close }
+            else if dp < n && bytes[dp] == '"' { .Str }
+            else { std.json.lex(bytes, mut at) }
+        let go: bool = match got {
+            .Close => false,
+            .Comma => if i > 0 { true } else { fail std.json.Bad { at: start, field: .None, expected: "a key or `}`", found: got } },
+            .Str => if i == 0 { at = start; true } else { fail std.json.Bad { at: start, field: .None, expected: "a key or `}`", found: got } },
+            .End | .Other => fail std.json.Bad { at: std.json.skip_ws(bytes, start), field: .None, expected: "a JSON value", found: got },
+            other => fail std.json.Bad { at: start, field: .None, expected: "a key or `}`", found: other },
+        }
+        if !go { break }
+        let ks: u64 = std.json.skip_ws(bytes, at)
+        let k_tok: std.json.Token = std.json.lex(bytes, mut at)
+        if !(k_tok is .Str) {
+            if ks < n && bytes[ks] == '"' {
+                fail json_bad_str_at(bytes, ks, "str", .Replace)
+            }
+            fail std.json.Bad { at: ks, field: .None, expected: "str", found: k_tok }
+        }
+        let klo: u64 = ks + 1
+        let khi: u64 = at - 1
+        if std.bytes.find_byte(bytes, klo, khi, '\\') < khi || !std.bytes.is_ascii(bytes[klo..khi]) {
+            at = ks
+            let _: str = std.Json.from_json_at(bytes, mut at, 0)?
+        }
+        if at < n && bytes[at] == ':' {
+            at += 1
+        } else {
+            let cs: u64 = at
+            let c: std.json.Token = lex_punct_token(bytes, mut at)?
+            if !(c is .Colon) { fail std.json.Bad { at: cs, field: .None, expected: "`:`", found: c } }
+        }
+        std.json.skip_value_at(bytes, mut at, depth + 2)?
+        continue(i + 1)
+    }
+    let cs: u64 = at
+    let c: std.json.Token = lex_punct_token(bytes, mut at)?
+    if !(c is .Close) { fail std.json.Bad { at: cs, field: .None, expected: "`}`", found: c } }
+}
+
+/// `x` as JSON text: `std.json.encode(p)` is `{"x":1,"y":2}` for a derived `Point`.
+///
+/// `to_json` is any implementor's code, so what it leaves in the buffer is not trusted: the
+/// scratch and the heap block are zeroed before it runs (a `to_json` that moves `at` past bytes
+/// it never wrote discloses zeros, never uninitialized heap), and the result is UTF-8 checked
+/// before it becomes a `str` (bytes that are not UTF-8 become U+FFFD, so no implementation can
+/// forge an invalid `str` in safe code). Well-formed JSON pays one SIMD ASCII pass, except a
+/// [[std.json.Value]]'s: its writer is std's own and UTF-8 by construction, so when it wrote
+/// exactly the length it counted its bytes become the `str` as they are.
+pub fn std.json.encode<T: std.Json>(x: T) -> str {
+    let need: u64 = 0
+    {
+        // Zero-initialized stack buffer avoids `provide { Arena }` enter/exit while keeping the
+        // same disclosure guard against an untrusted `to_json` advancing `need` past written bytes.
+        let scratch: [u8; 256] = [0u8; 256]
+        std.Json.to_json(x, mut scratch, mut need)
+        if need == 0 { return "" }
+        if need <= 256 {
+            // Both helpers copy into an owned `str`, leaving no
+            // reference to `scratch`.
+            if json_trusted_utf8<T>() { return json_raw_str(scratch[0..need]) }
+            return json_utf8_str(scratch[0..need])
+        }
+    }
+    let out_buf: buf<u8> = std.buf.filled<u8>(need, 0u8)
+    let at: u64 = 0
+    {
+        let dst: [u8] = std.buf.slice_u8_mut(mut out_buf, 0, need)
+        std.Json.to_json(x, mut dst, mut at)
+    }
+    let len: u64 = if at < need { at } else { need }
+    if len == 0 { return "" }
+    if !(json_trusted_utf8<T>() && at == need) {
+        let written: [u8] = std.buf.slice_u8(out_buf, 0, len)
+        if !std.bytes.is_valid_utf8(written) {
+            return std.text.from_utf8_lossy(written)
+        }
+    }
+    json_into_str(out_buf, len)
+}
+
+/// Writes `ks[0..n]` / `vs[0..n]` as JSON object text in entry order with the same 256-byte
+/// zeroed stack scratch, heap fallback, saturation guard, and UTF-8 repair as [[std.json.encode]]
+/// against a hostile `T: std.Json` writer. Output is treated as UTF-8 by construction only when
+/// `T` is [[std.json.Value]] (keys are valid `str` and punctuation is ASCII).
+priv fn json_encode_object_views<T: std.Json>(ks: [str], vs: [T]) -> str {
+    let trusted: bool = json_trusted_utf8<T>()
+    let need: u64 = 0
+    {
+        let scratch: [u8; 256] = [0u8; 256]
+        json_put_object_views<T>(ks, vs, mut scratch, mut need)
+        if need == 0 { return "" }
+        if need <= 256 {
+            if trusted { return json_raw_str(scratch[0..need]) }
+            return json_utf8_str(scratch[0..need])
+        }
+    }
+    let out_buf: buf<u8> = std.buf.filled<u8>(need, 0u8)
+    let at: u64 = 0
+    {
+        let dst: [u8] = std.buf.slice_u8_mut(mut out_buf, 0, need)
+        json_put_object_views<T>(ks, vs, mut dst, mut at)
+    }
+    let len: u64 = if at < need { at } else { need }
+    if len == 0 { return "" }
+    if !(trusted && at == need) {
+        let written: [u8] = std.buf.slice_u8(out_buf, 0, len)
+        if !std.bytes.is_valid_utf8(written) {
+            return std.text.from_utf8_lossy(written)
+        }
+    }
+    json_into_str(out_buf, len)
+}
+
+/// Read exactly one `T` from `bytes`, allowing trailing JSON whitespace.
+pub fn std.json.decode_bytes<T: std.Json>(bytes: [u8]) -> T fails { std.json.Bad } {
+    let at: u64 = 0
+    let x: T = std.Json.from_json(bytes, mut at)?
+    json_check_end(bytes, at)?
+    x
+}
+
+/// The `T` that `text` holds, with nothing but whitespace after it, or the `Bad` that says
+/// where and why it isn't one: `std.json.decode<Value>("[1, 2]")`.
+pub fn std.json.decode<T: std.Json>(text: str) -> T fails { std.json.Bad } {
+    std.json.decode_bytes<T>(text)?
+}
+
+/// A token writes its punctuation or literal (`Str` as `""`, `Number` as `0`, the rest as
+/// `null`) and reads one token; derived code reads records through it.
+impl std.Json for std.json.Token {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let text: str = match x {
+            std.json.Token.Open => "{",
+            std.json.Token.Close => "}",
+            std.json.Token.OpenList => "[",
+            std.json.Token.CloseList => "]",
+            std.json.Token.Comma => ",",
+            std.json.Token.Colon => ":",
+            std.json.Token.Str => "\"\"",
+            std.json.Token.Number => "0",
+            std.json.Token.True => "true",
+            std.json.Token.False => "false",
+            std.json.Token.Null | std.json.Token.End | std.json.Token.Missing | std.json.Token.Other => "null",
+        }
+        std.json.put(mut out, mut at, text)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> std.json.Token fails { std.json.Bad } {
+        let t = lex_token_with(bytes, mut at, .InContainer, .Replace, .AsEnd)
+        if t is .End | .Other {
+            fail std.json.Bad { at, field: .None, expected: "a JSON value", found: t }
+        }
+        t
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> std.json.Token fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> std.json.Token fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "Token", found: .Missing }
+    }
+}

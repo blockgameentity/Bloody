@@ -1,0 +1,699 @@
+/// Colourless `Suspends` call-graph inference and suspend-barrier checking over BIR.
+///
+/// Foundation for stackless continuation lowering (`frame_size` and `frame_align` remain outside
+/// `CalleeAbi`). Expected input is a verified BIR module with unique `BirFunctionEntry.def` IDs
+/// (if duplicates exist, the first entry wins to match VM lookup). Instruction coordinates in the
+/// returned analysis are valid only for the exact analyzed BIR revision.
+///
+/// Soundness rules:
+/// - Seeds declared and built-in leaf suspend symbols for *every* definition (including entries
+///   with non-empty fallback bodies such as `std.tasks.fiber_yield` / `fiber_join` / `fiber_sleep`),
+///   then also scans reachable body instructions.
+/// - Treats `BirFunction` signature stubs (`counted` is `None` with either zero blocks or a single
+///   empty `Trap.RequiresViolation` block) as external definitions rather than synchronous bodies.
+/// - Supports both symbol-keyed (via [[bir_ref_symbol]], rejecting all-zero placeholder hashes)
+///   and def-keyed external summaries. Does *not* treat `FnMemory` as proof of synchrony.
+/// - Treats `BirOp.Park { op: ParkOp.Wait, .. }` as a direct leaf suspend point and `WakeOne` /
+///   `WakeAll` as non-suspending. Treats `BirOp.CallFn` as conservatively suspending unless listed
+///   in `sync_call_sites`. Never erases the original `Call.callee` when `BirFunction.wired` is
+///   present (conservatively unions the original callee with matching wired targets).
+/// - Propagates `may_suspend` in `O(V + E)` via iterative Tarjan SCCs ([[csr_sccs]]) in reverse
+///   topological order. Pass 3 emits exact immediate `TransitiveCall` reasons; SCC-level entries
+///   record `SccWitness` so callers never mistake an indirect SCC seed for a direct edge.
+/// - Tracks `ArenaSave`/`ArenaRestore` using a watermark-register stack with an absorbing `Unknown`
+///   state on depth overflow, mismatched restore, or differing CFG join stacks (skipped entirely
+///   for arena-free functions).
+/// - Enforces synchronous barriers for `sync_only_defs` (including definition-level violations for
+///   suspending stubs, leaves, and external ref-only defs checked in sorted `def` order) and
+///   `BirOp.CCall` `callbacks` targets (including unknown/null-target callbacks unconditionally as
+///   `ForeignCallback`).
+namespace compiler
+
+/// Built-in runtime and VM wait primitives whose invocation may park or yield without `Tasks`.
+/// Generic stdlib wrappers such as `Channel.recv<T>` propagate through their instantiated bodies
+/// reaching `park_point`.
+priv const SUSP_PARK_POINT_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.park_point"))
+priv const SUSP_PARK_U32_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.park_u32"))
+priv const SUSP_PARK_U32_RAW_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.park_u32_raw"))
+priv const SUSP_PARK_U32_TIMEOUT_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.park_u32_timeout"))
+priv const SUSP_PARK_U32_TIMEOUT_RAW_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.park_u32_timeout_raw"))
+priv const SUSP_BLOCKING_WAIT_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.blocking_wait"))
+priv const SUSP_VM_WAIT_PARK_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.vm_wait_park"))
+priv const SUSP_WAIT_ROUND_PARK_NATIVE_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.wait_round_park_native"))
+priv const SUSP_WAIT_ROUND_WAIT_PUBLISHED_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.wait_round_wait_published"))
+priv const SUSP_WAIT_ROUND_RETIRE_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.wait_round_retire"))
+priv const SUSP_FIBER_SPAWN_SYM: SymbolHash = symbol_hash(public_symbol("std.tasks.fiber_spawn"))
+priv const SUSP_FIBER_YIELD_SYM: SymbolHash = symbol_hash(public_symbol("std.tasks.fiber_yield"))
+priv const SUSP_FIBER_JOIN_SYM: SymbolHash = symbol_hash(public_symbol("std.tasks.fiber_join"))
+priv const SUSP_FIBER_SLEEP_SYM: SymbolHash = symbol_hash(public_symbol("std.tasks.fiber_sleep"))
+priv const SUSP_FIBER_PARK_TIMEOUT_SYM: SymbolHash = symbol_hash(public_symbol("std.tasks.fiber_park_timeout"))
+priv const SUSP_WAIT_FLAG_TIMEOUT_SYM: SymbolHash = symbol_hash(public_symbol("std.sync.WaitFlag.wait_timeout"))
+priv const SUSP_WAIT_FLAG_CANCEL_SYM: SymbolHash = symbol_hash(public_symbol("std.sync.WaitFlag.wait_cancel"))
+
+/// Maximum tracked `ArenaSave` nesting depth before transitioning to absorbing `ArenaState.Unknown`.
+priv const SUSP_ARENA_DEPTH_CAP: u64 = 64u64
+
+/// Exact instruction coordinate inside a `BirModule` (valid for the analyzed BIR revision only).
+@derive(std.Eq, std.Hash, Copy)
+pub struct SuspendCallSite {
+    pub fn_def: u32,
+    pub block_id: u32,
+    pub inst_idx: u32,
+}
+
+/// Why a function or instruction is classified as `may_suspend`.
+@derive(std.Eq, Copy)
+pub enum SuspendReason {
+    None,
+    LeafPark,
+    LeafSymbol { sym: SymbolHash },
+    LeafDef { def: u32 },
+    ExternalSummary { sym: SymbolHash },
+    ExternalDefSummary { def: u32 },
+    IndirectCall,
+    UnknownCallee { callee: u32 },
+    /// Immediate callee (or matched wired target) inside the function body may suspend.
+    TransitiveCall { callee_def: u32 },
+    /// Propagated within a strongly connected component from `witness_def` (not necessarily a
+    /// direct callee of this function).
+    SccWitness { witness_def: u32 },
+}
+
+/// Kind of compile-time suspend barrier violated.
+@derive(std.Eq, Copy)
+pub enum SuspendBarrierKind {
+    /// Suspending instruction executed while an `ArenaSave` watermark is live or `Unknown`.
+    Arena,
+    /// Suspending instruction or definition inside `sync_only_defs`.
+    SyncCallback,
+    /// `BirOp.CCall` callback target crossing a synchronous foreign frame is suspending or unknown.
+    ForeignCallback,
+}
+
+/// One suspend-barrier violation reported by [[suspend_analysis_run]].
+@derive(std.Eq, Copy)
+pub struct SuspendBarrierViolation {
+    pub fn_def: u32,
+    pub block_id: u32,
+    pub inst_idx: u32,
+    pub kind: SuspendBarrierKind,
+    pub reason: SuspendReason,
+}
+
+/// One suspending instruction paired with its immediate reason (indexed via `site_start`).
+@derive(std.Eq, Copy)
+pub struct SuspendSite {
+    pub site: SuspendCallSite,
+    pub reason: SuspendReason,
+}
+
+/// Configuration and cross-unit summaries fed into [[suspend_analysis_run]].
+pub struct SuspendConfig {
+    /// Extra declared leaf suspend symbols (for example `suspend fn` service ops).
+    pub leaf_syms: Set<SymbolHash> = Set.new(),
+    /// External callees already proved to have `may_suspend == true`.
+    pub external_may_suspend: Set<SymbolHash> = Set.new(),
+    /// External callees already proved to have `may_suspend == false`.
+    pub external_no_suspend: Set<SymbolHash> = Set.new(),
+    /// Def-keyed declared leaf suspend IDs (for unit modules with placeholder `m.refs`).
+    pub def_leaf: Set<u32> = Set.new(),
+    /// Def-keyed external summaries with `may_suspend == true`.
+    pub def_may_suspend: Set<u32> = Set.new(),
+    /// Def-keyed external summaries proved `may_suspend == false`.
+    pub def_no_suspend: Set<u32> = Set.new(),
+    /// `BirOp.CallFn` sites statically guaranteed synchronous (from a contextual `sync` param).
+    pub sync_call_sites: Set<SuspendCallSite> = Set.new(),
+    /// Intra-module or external `def`s required to stay synchronous (e.g. `sync` lock callbacks).
+    pub sync_only_defs: Set<u32> = Set.new(),
+    /// When `true` (default, fail-closed), any external callee without a summary may suspend.
+    pub unknown_extern_suspends: bool = true,
+}
+
+/// Result of running [[suspend_analysis_run]] over a `BirModule`.
+pub struct SuspendAnalysis {
+    /// Indexed by `m.functions` slot (`0..m.functions.len()`).
+    pub may_suspend: Vec<bool>,
+    /// Primary reason each function was marked `may_suspend` (`.None` when `false`).
+    pub reasons: Vec<SuspendReason>,
+    /// All suspending instruction sites grouped by `m.functions` index via [[site_start]].
+    pub suspend_sites: Vec<SuspendSite>,
+    /// CSR offsets into [[suspend_sites]] (length `m.functions.len() + 1`): function `i`'s sites
+    /// occupy `suspend_sites[site_start[i]..site_start[i + 1]]`.
+    pub site_start: Vec<u64>,
+    /// Detected `Arena`, `SyncCallback`, and `ForeignCallback` barrier violations.
+    pub violations: Vec<SuspendBarrierViolation>,
+    /// First-wins lookup from `BirFunctionEntry.def` to its index in `m.functions`.
+    pub def_to_idx: Map<u32, u64>,
+}
+
+/// Returns `true` iff `sym` is a built-in runtime/VM suspend primitive.
+@inline
+priv fn bir_is_builtin_suspend_sym(sym: SymbolHash) -> bool {
+    sym == SUSP_PARK_POINT_SYM
+        || sym == SUSP_PARK_U32_SYM
+        || sym == SUSP_PARK_U32_RAW_SYM
+        || sym == SUSP_PARK_U32_TIMEOUT_SYM
+        || sym == SUSP_PARK_U32_TIMEOUT_RAW_SYM
+        || sym == SUSP_BLOCKING_WAIT_SYM
+        || sym == SUSP_VM_WAIT_PARK_SYM
+        || sym == SUSP_WAIT_ROUND_PARK_NATIVE_SYM
+        || sym == SUSP_WAIT_ROUND_WAIT_PUBLISHED_SYM
+        || sym == SUSP_WAIT_ROUND_RETIRE_SYM
+        || sym == SUSP_FIBER_SPAWN_SYM
+        || sym == SUSP_FIBER_YIELD_SYM
+        || sym == SUSP_FIBER_JOIN_SYM
+        || sym == SUSP_FIBER_SLEEP_SYM
+        || sym == SUSP_FIBER_PARK_TIMEOUT_SYM
+        || sym == SUSP_WAIT_FLAG_TIMEOUT_SYM
+        || sym == SUSP_WAIT_FLAG_CANCEL_SYM
+}
+
+/// Returns `true` iff `f` is a signature-only stub (`counted` is `None` and either zero blocks or
+/// one empty block ending in `BirTrapKind.RequiresViolation`).
+@inline
+priv fn bir_fn_is_signature_stub(f: BirFunction) -> bool {
+    if !(f.counted is Option.None) { return false }
+    if f.blocks.len() == 0u64 { return true }
+    f.blocks.len() == 1u64
+        && f.blocks[0u64].insts.len() == 0u64
+        && f.blocks[0u64].term is BirTerminator.Trap { kind: BirTrapKind.RequiresViolation, .. }
+}
+
+@inline
+priv fn map_get_u64(m: Map<u32, u64>, k: u32) -> Option<u64> {
+    try { Option<u64>.Some(m.get(k)?) } catch { std.NotFound {} => Option<u64>.None }
+}
+
+/// Looks up `def` in `a`, returning `None` if `def` is not an intra-module function.
+@inline
+priv fn suspend_analysis_get(a: SuspendAnalysis, def: u32) -> Option<bool> {
+    match map_get_u64(a.def_to_idx, def) {
+        .Some(i) => Option<bool>.Some(a.may_suspend[i]),
+        .None => Option<bool>.None,
+    }
+}
+
+@inline
+priv fn is_zero_sym(sym: SymbolHash) -> bool {
+    sym.a == 0u64 && sym.b == 0u64 && sym.c == 0u64 && sym.d == 0u64
+}
+
+@inline
+priv fn ref_sym_for_def(m: BirModule, def: u32) -> Option<SymbolHash> {
+    let slot: u64 = def.to_u64()
+    if slot >= m.refs.len() { return Option.None }
+    match bir_ref_symbol(m.refs[slot]) {
+        .Some(sym) => if is_zero_sym(sym) { Option.None } else { Option.Some(sym) },
+        .None => Option.None,
+    }
+}
+
+/// Checks whether `def` is explicitly seeded as a leaf or external-suspending summary (used both
+/// before scanning real bodies and when classifying stubs/external callees).
+priv fn classify_explicit_seed(m: BirModule, cfg: SuspendConfig, def: u32) -> SuspendReason {
+    if cfg.def_leaf.contains(def) { return SuspendReason.LeafDef { def } }
+    if cfg.def_may_suspend.contains(def) { return SuspendReason.ExternalDefSummary { def } }
+    match ref_sym_for_def(m, def) {
+        .Some(sym) => {
+            if bir_is_builtin_suspend_sym(sym) || cfg.leaf_syms.contains(sym) {
+                return SuspendReason.LeafSymbol { sym }
+            }
+            if cfg.external_may_suspend.contains(sym) {
+                return SuspendReason.ExternalSummary { sym }
+            }
+        },
+        .None => (),
+    }
+    SuspendReason.None
+}
+
+/// Classifies an external or signature-stub `def` without using `FnMemory`.
+priv fn classify_external_callee(m: BirModule, cfg: SuspendConfig, def: u32) -> SuspendReason {
+    let seed = classify_explicit_seed(m, cfg, def)
+    if !(seed is SuspendReason.None) { return seed }
+    if cfg.def_no_suspend.contains(def) { return SuspendReason.None }
+    match ref_sym_for_def(m, def) {
+        .Some(sym) => {
+            if cfg.external_no_suspend.contains(sym) { return SuspendReason.None }
+        },
+        .None => (),
+    }
+    if cfg.unknown_extern_suspends {
+        SuspendReason.UnknownCallee { callee: def }
+    } else {
+        SuspendReason.None
+    }
+}
+
+/// Collects `callee` together with any matching `f.wired` targets (never dropping `callee`).
+priv fn collect_call_targets(f: BirFunction, callee: u32, mut out: Vec<u32>) {
+    out.clear()
+    out.push(callee)
+    if f.wired.len() == 0u64 { return }
+    let wi: u64 = 0u64
+    while wi < out.len() {
+        let cur: u32 = out[wi]
+        wi += 1u64
+        for i in 0u64..f.wired.len() {
+            if f.wired[i].key == cur {
+                let dst: u32 = f.wired[i].wired.callee
+                let dup: bool = for j in 0u64..out.len() {
+                    if out[j] == dst { break true }
+                } else { false }
+                if !dup { out.push(dst) }
+            }
+        }
+    }
+}
+
+/// Persistent watermark-register stack state for `ArenaSave` / `ArenaRestore` barrier checking.
+priv enum ArenaState {
+    Unvisited,
+    Active { stack: Vec<u32> },
+    /// Overflow, mismatched restore, or differing CFG join stacks (absorbing, fail-closed active).
+    Unknown,
+}
+
+priv fn arena_state_clone(s: ArenaState) -> ArenaState {
+    match s {
+        .Unvisited => ArenaState.Unvisited,
+        .Unknown => ArenaState.Unknown,
+        .Active { stack } => ArenaState.Active { stack: stack.clone() },
+    }
+}
+
+priv fn arena_stacks_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn arena_step(move s: ArenaState, op: BirOp) -> ArenaState {
+    match move s {
+        .Unvisited => ArenaState.Unvisited,
+        .Unknown => ArenaState.Unknown,
+        .Active { stack } => {
+            let next_stack: Vec<u32> = move stack
+            match op {
+                BirOp.ArenaSave { dst } => {
+                    if next_stack.len() >= SUSP_ARENA_DEPTH_CAP {
+                        ArenaState.Unknown
+                    } else {
+                        next_stack.push(dst)
+                        ArenaState.Active { stack: move next_stack }
+                    }
+                },
+                BirOp.ArenaRestore { watermark } => {
+                    // Trim back to the matching saved watermark (handles nested outer restores too);
+                    // a missing/duplicate watermark becomes absorbing Unknown (fail-closed).
+                    let found: Option<u64> = Option.None
+                    let k: u64 = next_stack.len()
+                    while k > 0u64 {
+                        k -= 1u64
+                        if next_stack[k] == watermark { found = Option.Some(k); break }
+                    }
+                    match found {
+                        .Some(idx) => {
+                            while next_stack.len() > idx { let _ = next_stack.pop() ?? break }
+                            ArenaState.Active { stack: move next_stack }
+                        },
+                        .None => ArenaState.Unknown,
+                    }
+                },
+                _ => ArenaState.Active { stack: move next_stack },
+            }
+        },
+    }
+}
+
+@inline
+priv fn arena_is_live(s: ArenaState) -> bool {
+    match s {
+        .Unknown => true,
+        .Active { stack } => stack.len() > 0u64,
+        .Unvisited => false,
+    }
+}
+
+priv fn arena_has_ops(f: BirFunction) -> bool {
+    for bi in 0u64..f.blocks.len() {
+        let blk = f.blocks[bi]
+        for ii in 0u64..blk.insts.len() {
+            match blk.insts[ii].op {
+                BirOp.ArenaSave { .. } | BirOp.ArenaRestore { .. } => return true,
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+priv fn push_term_succs(term: BirTerminator, id_to_idx: Map<u32, u64>, mut out: Vec<u64>) {
+    out.clear()
+    match term {
+        BirTerminator.Jump { target } => {
+            if map_get_u64(id_to_idx, target) is .Some(ti) { out.push(ti) }
+        },
+        BirTerminator.Branch { then_bb, else_bb, .. } => {
+            if map_get_u64(id_to_idx, then_bb) is .Some(ti) { out.push(ti) }
+            if map_get_u64(id_to_idx, else_bb) is .Some(ei) { out.push(ei) }
+        },
+        BirTerminator.Switch { cases, default_bb, .. } => {
+            for ci in 0u64..cases.len() {
+                if map_get_u64(id_to_idx, cases[ci].block) is .Some(ti) { out.push(ti) }
+            }
+            if map_get_u64(id_to_idx, default_bb) is .Some(di) { out.push(di) }
+        },
+        BirTerminator.Return { .. } | BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. } => (),
+    }
+}
+
+priv fn reachable_blocks(f: BirFunction) -> Vec<bool> {
+    let nb: u64 = f.blocks.len()
+    if nb == 0u64 { return [] }
+    if nb == 1u64 { return [true] }
+    let id_to_idx: Map<u32, u64> = Map.with_capacity(nb)
+    for bi in 0u64..nb { id_to_idx.insert(f.blocks[bi].id, bi) }
+    let seen: Vec<bool> = Vec.filled(nb, false)
+    let work: Vec<u64> = Vec.with_capacity(nb)
+    let succs: Vec<u64> = Vec.new()
+    seen[0u64] = true
+    work.push(0u64)
+    let head: u64 = 0u64
+    while head < work.len() {
+        let bi: u64 = work[head]
+        head += 1u64
+        push_term_succs(f.blocks[bi].term, id_to_idx, mut succs)
+        for si in 0u64..succs.len() {
+            let ti: u64 = succs[si]
+            if !seen[ti] { seen[ti] = true; work.push(ti) }
+        }
+    }
+    seen
+}
+
+priv fn arena_entry_states(f: BirFunction) -> Vec<ArenaState> {
+    let nb: u64 = f.blocks.len()
+    let states: Vec<ArenaState> = Vec.with_capacity(nb)
+    for _ in 0u64..nb { states.push(ArenaState.Unvisited) }
+    if nb == 0u64 { return states }
+    let id_to_idx: Map<u32, u64> = Map.with_capacity(nb)
+    for bi in 0u64..nb { id_to_idx.insert(f.blocks[bi].id, bi) }
+    let in_queue: Vec<bool> = Vec.filled(nb, false)
+    let work: Vec<u64> = Vec.with_capacity(nb)
+    let succs: Vec<u64> = Vec.new()
+    states[0u64] = ArenaState.Active { stack: [] }
+    in_queue[0u64] = true
+    work.push(0u64)
+    let head: u64 = 0u64
+    while head < work.len() {
+        let bi: u64 = work[head]
+        head += 1u64
+        in_queue[bi] = false
+        let st: ArenaState = arena_state_clone(states[bi])
+        let blk = f.blocks[bi]
+        for ii in 0u64..blk.insts.len() {
+            st = arena_step(move st, blk.insts[ii].op)
+        }
+        push_term_succs(blk.term, id_to_idx, mut succs)
+        for si in 0u64..succs.len() {
+            let ti: u64 = succs[si]
+            let join_kind: u8 = match states[ti] {
+                .Unvisited => 1u8,
+                .Unknown => 0u8,
+                .Active { stack: cur_s } => match st {
+                    .Unknown => 2u8,
+                    .Active { stack: new_s } => if arena_stacks_eq(cur_s.view_of(), new_s.view_of()) { 0u8 } else { 2u8 },
+                    .Unvisited => 0u8,
+                },
+            }
+            if join_kind == 1u8 {
+                states[ti] = arena_state_clone(st)
+            } else if join_kind == 2u8 {
+                states[ti] = ArenaState.Unknown
+            }
+            if join_kind != 0u8 && !in_queue[ti] {
+                in_queue[ti] = true
+                work.push(ti)
+            }
+        }
+    }
+    states
+}
+
+/// Computes `Suspends` inference over `m.functions` via [[csr_sccs]] in reverse topological order
+/// and collects per-function suspending sites plus `Arena`, `SyncCallback`, and `ForeignCallback`
+/// barrier violations.
+priv fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis {
+    let n: u64 = m.functions.len()
+    let def_to_idx: Map<u32, u64> = Map.with_capacity(n)
+    for i in 0u64..n {
+        let d: u32 = m.functions[i].def
+        if map_get_u64(def_to_idx, d) is .None { def_to_idx.insert(d, i) }
+    }
+
+    let may_suspend: Vec<bool> = Vec.filled(n, false)
+    let reasons: Vec<SuspendReason> = Vec.filled(n, SuspendReason.None)
+    let is_stub: Vec<bool> = Vec.filled(n, false)
+    let all_reach: Vec<Vec<bool>> = Vec.with_capacity(n)
+    let edge_start: Vec<u64> = Vec.with_capacity(n + 1u64)
+    let edge_targets: Vec<u64> = Vec.new()
+    let targets_buf: Vec<u32> = Vec.new()
+
+    // Pass 1: seed declared/built-in leaves for every def, classify stubs, and build CSR graph.
+    for i in 0u64..n {
+        edge_start.push(edge_targets.len())
+        let fn_def: u32 = m.functions[i].def
+        let f = m.functions[i].function
+        let stub: bool = bir_fn_is_signature_stub(f)
+        is_stub[i] = stub
+        if stub {
+            let ext = classify_external_callee(m, cfg, fn_def)
+            if !(ext is SuspendReason.None) {
+                may_suspend[i] = true
+                reasons[i] = ext
+            }
+            all_reach.push([])
+            continue
+        }
+        // Always check explicit leaf/built-in seeds even when a body is present (e.g. fiber_yield).
+        let seed = classify_explicit_seed(m, cfg, fn_def)
+        if !(seed is SuspendReason.None) {
+            may_suspend[i] = true
+            reasons[i] = seed
+        }
+        let reach: Vec<bool> = reachable_blocks(f)
+        for bi in 0u64..f.blocks.len() {
+            if !reach[bi] { continue }
+            let blk = f.blocks[bi]
+            for ii in 0u64..blk.insts.len() {
+                match blk.insts[ii].op {
+                    BirOp.Park { op: ParkOp.Wait, .. } => {
+                        if !may_suspend[i] {
+                            may_suspend[i] = true
+                            reasons[i] = SuspendReason.LeafPark
+                        }
+                    },
+                    BirOp.CallFn { .. } => {
+                        let site = SuspendCallSite { fn_def, block_id: blk.id, inst_idx: ii.to_u32() }
+                        if !cfg.sync_call_sites.contains(site) && !may_suspend[i] {
+                            may_suspend[i] = true
+                            reasons[i] = SuspendReason.IndirectCall
+                        }
+                    },
+                    BirOp.Call { callee, .. } => {
+                        collect_call_targets(f, callee, mut targets_buf)
+                        for ti in 0u64..targets_buf.len() {
+                            let resolved: u32 = targets_buf[ti]
+                            match map_get_u64(def_to_idx, resolved) {
+                                .Some(dst) => { edge_targets.push(dst) },
+                                .None => {
+                                    let ext = classify_external_callee(m, cfg, resolved)
+                                    if !(ext is SuspendReason.None) && !may_suspend[i] {
+                                        may_suspend[i] = true
+                                        reasons[i] = ext
+                                    }
+                                },
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+        all_reach.push(move reach)
+    }
+    edge_start.push(edge_targets.len())
+
+    // Pass 2: propagate across Tarjan SCCs in reverse topological order (O(V + E)).
+    let sccs: CsrScc = csr_sccs(edge_start.view_of(), edge_targets.view_of())
+    let num_sccs: u64 = if sccs.at.len() > 0u64 { sccs.at.len() - 1u64 } else { 0u64 }
+    for ci in 0u64..num_sccs {
+        let lo: u64 = sccs.at[ci]
+        let hi: u64 = sccs.at[ci + 1u64]
+        let scc_suspends: bool = false
+        let witness_def: u32 = 0u32
+        let has_witness: bool = false
+        for mi in lo..hi {
+            let u: u64 = sccs.members[mi]
+            if may_suspend[u] {
+                scc_suspends = true
+                if !has_witness { witness_def = m.functions[u].def; has_witness = true }
+            } else {
+                for ei in edge_start[u]..edge_start[u + 1u64] {
+                    let v: u64 = edge_targets[ei]
+                    if sccs.comp[v] != ci && may_suspend[v] {
+                        scc_suspends = true
+                        witness_def = m.functions[v].def
+                        has_witness = true
+                        break
+                    }
+                }
+            }
+            if scc_suspends && has_witness { break }
+        }
+        if scc_suspends {
+            let single: bool = (hi - lo) == 1u64
+            for mi in lo..hi {
+                let u: u64 = sccs.members[mi]
+                if !may_suspend[u] {
+                    may_suspend[u] = true
+                    reasons[u] = if single {
+                        SuspendReason.TransitiveCall { callee_def: witness_def }
+                    } else {
+                        SuspendReason.SccWitness { witness_def }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: collect per-function suspending sites and check Arena / SyncCallback / ForeignCallback.
+    let suspend_sites: Vec<SuspendSite> = Vec.new()
+    let site_start: Vec<u64> = Vec.with_capacity(n + 1u64)
+    let violations: Vec<SuspendBarrierViolation> = Vec.new()
+    for i in 0u64..n {
+        let fn_sites_lo: u64 = suspend_sites.len()
+        site_start.push(fn_sites_lo)
+        let fn_def: u32 = m.functions[i].def
+        let is_sync_fn: bool = cfg.sync_only_defs.contains(fn_def)
+        let f = m.functions[i].function
+        if is_stub[i] {
+            if is_sync_fn && may_suspend[i] {
+                violations.push(SuspendBarrierViolation {
+                    fn_def, block_id: 0u32, inst_idx: 0u32, kind: SuspendBarrierKind.SyncCallback, reason: reasons[i],
+                })
+            }
+            continue
+        }
+        let reach = all_reach[i]
+        let track_arena: bool = may_suspend[i] && arena_has_ops(f)
+        let a_states: Vec<ArenaState> = if track_arena { arena_entry_states(f) } else { [] }
+        for bi in 0u64..f.blocks.len() {
+            if !reach[bi] { continue }
+            let blk = f.blocks[bi]
+            let a_st: ArenaState = if track_arena { arena_state_clone(a_states[bi]) } else { ArenaState.Unvisited }
+            for ii in 0u64..blk.insts.len() {
+                let op = blk.insts[ii].op
+                if track_arena {
+                    match op {
+                        BirOp.ArenaSave { .. } | BirOp.ArenaRestore { .. } => {
+                            a_st = arena_step(move a_st, op)
+                            continue
+                        },
+                        _ => (),
+                    }
+                }
+                match op {
+                    BirOp.CCall { sig, .. } => {
+                        for cbi in 0u64..sig.callbacks.len() {
+                            match sig.callbacks[cbi].target {
+                                .Some(cb_def) => {
+                                    let cb_reason: SuspendReason = match map_get_u64(def_to_idx, cb_def) {
+                                        .Some(ci) => if may_suspend[ci] { SuspendReason.TransitiveCall { callee_def: cb_def } } else { SuspendReason.None },
+                                        .None => classify_external_callee(m, cfg, cb_def),
+                                    }
+                                    if !(cb_reason is SuspendReason.None) {
+                                        violations.push(SuspendBarrierViolation {
+                                            fn_def, block_id: blk.id, inst_idx: ii.to_u32(), kind: SuspendBarrierKind.ForeignCallback, reason: cb_reason,
+                                        })
+                                    }
+                                },
+                                .None => {
+                                    violations.push(SuspendBarrierViolation {
+                                        fn_def, block_id: blk.id, inst_idx: ii.to_u32(), kind: SuspendBarrierKind.ForeignCallback, reason: SuspendReason.IndirectCall,
+                                    })
+                                },
+                            }
+                        }
+                        continue
+                    },
+                    _ => (),
+                }
+                if !may_suspend[i] { continue }
+                let site = SuspendCallSite { fn_def, block_id: blk.id, inst_idx: ii.to_u32() }
+                let reason: SuspendReason = match op {
+                    BirOp.Park { op: ParkOp.Wait, .. } => SuspendReason.LeafPark,
+                    BirOp.CallFn { .. } => if cfg.sync_call_sites.contains(site) { SuspendReason.None } else { SuspendReason.IndirectCall },
+                    BirOp.Call { callee, .. } => {
+                        collect_call_targets(f, callee, mut targets_buf)
+                        let found_r: SuspendReason = SuspendReason.None
+                        for ti in 0u64..targets_buf.len() {
+                            let resolved: u32 = targets_buf[ti]
+                            let r: SuspendReason = match map_get_u64(def_to_idx, resolved) {
+                                .Some(dst) => if may_suspend[dst] { SuspendReason.TransitiveCall { callee_def: resolved } } else { SuspendReason.None },
+                                .None => classify_external_callee(m, cfg, resolved),
+                            }
+                            if !(r is SuspendReason.None) { found_r = r; break }
+                        }
+                        found_r
+                    },
+                    _ => SuspendReason.None,
+                }
+                if !(reason is SuspendReason.None) {
+                    suspend_sites.push(SuspendSite { site, reason })
+                    if track_arena && arena_is_live(a_st) {
+                        violations.push(SuspendBarrierViolation {
+                            fn_def, block_id: blk.id, inst_idx: ii.to_u32(), kind: SuspendBarrierKind.Arena, reason,
+                        })
+                    }
+                    if is_sync_fn {
+                        violations.push(SuspendBarrierViolation {
+                            fn_def, block_id: blk.id, inst_idx: ii.to_u32(), kind: SuspendBarrierKind.SyncCallback, reason,
+                        })
+                    }
+                }
+            }
+        }
+        // Def-level violation when a sync_only_def is a declared/built-in leaf with no suspending ops.
+        if is_sync_fn && may_suspend[i] && suspend_sites.len() == fn_sites_lo {
+            violations.push(SuspendBarrierViolation {
+                fn_def, block_id: 0u32, inst_idx: 0u32, kind: SuspendBarrierKind.SyncCallback, reason: reasons[i],
+            })
+        }
+    }
+    // External / ref-only sync_only_defs absent from m.functions still need barrier checking.
+    if !cfg.sync_only_defs.is_empty() {
+        let ext_sync: Vec<u32> = Vec.new()
+        for d in cfg.sync_only_defs.items_view() {
+            if map_get_u64(def_to_idx, d) is .None { ext_sync.push(d) }
+        }
+        if !ext_sync.is_empty() {
+            ext_sync.sort()
+            for ei in 0u64..ext_sync.len() {
+                let fn_def: u32 = ext_sync[ei]
+                let reason: SuspendReason = classify_external_callee(m, cfg, fn_def)
+                if !(reason is SuspendReason.None) {
+                    violations.push(SuspendBarrierViolation {
+                        fn_def, block_id: 0u32, inst_idx: 0u32, kind: SuspendBarrierKind.SyncCallback, reason,
+                    })
+                }
+            }
+        }
+    }
+    site_start.push(suspend_sites.len())
+
+    SuspendAnalysis { may_suspend, reasons, suspend_sites, site_start, violations, def_to_idx }
+}

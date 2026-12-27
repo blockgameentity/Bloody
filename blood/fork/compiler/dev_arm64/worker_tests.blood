@@ -1,0 +1,1336 @@
+/// Worker receipts carry process results, never formatted test reports.
+namespace blood.dev_arm64;
+
+/// Send one packet using `PRECOMMIT_SEND_MS` (shared across `dev_arm64` tests).
+priv fn send<T: bind.Pack>(fd: i32, data: T) needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    send_packet_timed(fd, data, PRECOMMIT_SEND_MS)?
+}
+
+priv fn unix_listen_fails(path: str) -> bool needs { std.os.Libc } {
+    try {
+        let fd: std.os.Fd = std.os.unix_listen(path, 1)?
+        std.os.close_quiet(move fd)
+        false
+    } catch {
+        std.os.Errno { .. } => true,
+    }
+}
+
+priv fn unix_connect_fails(path: str) -> bool needs { std.os.Libc } {
+    try {
+        let fd: std.os.Fd = std.os.unix_connect(path)?
+        std.os.close_quiet(move fd)
+        false
+    } catch {
+        std.os.Errno { .. } => true,
+    }
+}
+
+test "worker replies preserve arbitrary output, signals and deadline attribution" {
+    let answers: Vec<blood.dev.WorkerCaseResult> = []
+    let exits: Vec<i32> = [0, 1, 2, 101, 255, -11, -9, 256]
+    for code in exits {
+        answers.push(blood.dev.WorkerCaseResult {
+            status: code, stdout: [0, 128, 255], stderr: [10, 0],
+            timed_out: code == -9, elapsed_ms: 57, truncated: false,
+        })
+    }
+    let packet = encode_packet(blood.dev.WorkerReply { pid: 55, results: answers, run_ns: 4242 })
+    let decoded: blood.dev.WorkerReply = decode_packet(packet.view_of()) ?? return assert false
+    let reply = blood.dev.worker_results(decoded)
+    assert reply.pid == 55 && reply.run_ns == 4242
+    let rows = reply.outputs
+    assert rows.len() == 8
+    assert rows[0].status == .Code(0) && rows[1].status == .Code(1)
+    assert rows[2].status == .Code(2) && rows[3].status == .Code(101)
+    assert rows[4].status == .Code(255) && rows[5].status == .Signal(11)
+    assert rows[6].status == .Signal(9) && rows[7].status == .Unknown
+    for i in 0..rows.len() {
+        assert rows[i].stdout == [0u8, 128u8, 255u8] && rows[i].stderr == [10u8, 0u8]
+        assert rows[i].timed_out == (i == 6) && rows[i].elapsed_ms == 57
+    }
+    packet.push(1)
+    assert (try decode_packet<blood.dev.WorkerReply>(packet.view_of())) is .Err
+    assert (try decode_packet<blood.dev.WorkerReply>(packet.view_of()[0..packet.len() - 2])) is .Err
+}
+
+test "Darwin worker socket path is terminated and bounded by sockaddr_un" {
+    if !std.os.macos() { return }
+    provide { std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "blood-arm64-path")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let leaf_len: u64 = std.os.UNIX_PATH_MAX - root.len - 1u64
+        let leaf: str = ""
+        for _i in 0..leaf_len { leaf.push("a") }
+        let path: str = std.path.join(root, leaf)
+        assert std.os.UNIX_PATH_MAX == 103u64 && path.len == std.os.UNIX_PATH_MAX
+        let listener: std.os.Fd = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move listener)
+        let client: std.os.Fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move client)
+        let server: std.os.Fd = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+        let peer: std.os.UnixPeer = std.os.unix_peer(server)?
+        assert peer.pid is .None
+        assert unix_listen_fails("bad\0path");
+        assert unix_connect_fails("bad\0path");
+        path.push("a")
+        assert path.len == std.os.UNIX_PATH_MAX + 1u64
+        assert unix_listen_fails(path);
+        assert unix_connect_fails(path);
+    }
+}
+
+test "worker install refuses changed origin, mismatched extent and malformed import ranges" {
+    if !std.os.macos() { return }
+    let imports = import_plan(fixture_imports().names, "/provider") ?? return assert false
+    let mach = mach_layout(imports, 4096, 8192, 128, 80) ?? return assert false
+    let digest = std.enc.hex_32(std.hash.blake3(b"a"))
+    let arena = JitArena { base: 0, system: 0, runtime: 0, root: "/elsewhere", digest: digest.clone(), main: 4096 }
+    let image = JitImage { path: "", mach, imports, digest }
+    provide { std.sys.SystemFs } {
+        assert (try install_image(mut arena, image)) is .Err
+        arena.root = "/provider"
+        image.mach.size = JIT_SIZE + 1
+        assert (try install_image(mut arena, image)) is .Err
+        image.mach = mach
+        image.mach.got = mach.data
+        assert (try install_image(mut arena, image)) is .Err
+    }
+}
+
+@derive(Copy)
+@repr(C)
+priv struct SpawnFlagsOut { priv value: i16 }
+
+@target(os: "macos")
+priv extern service SpawnAttrProbe {
+    fn get_flags(mut attrs: std.sys.SpawnAttrs, mut out: SpawnFlagsOut) -> i32 = "posix_spawnattr_getflags";
+    fn get_pgroup(mut attrs: std.sys.SpawnAttrs, mut out: std.sys.SpawnPid) -> i32 = "posix_spawnattr_getpgroup";
+    fn get_sigmask(mut attrs: std.sys.SpawnAttrs, mut out: std.sys.SigSet) -> i32 = "posix_spawnattr_getsigmask";
+    fn get_sigdefault(mut attrs: std.sys.SpawnAttrs, mut out: std.sys.SigSet) -> i32 = "posix_spawnattr_getsigdefault";
+}
+
+priv fn spawn_raise_with_worker_attrs(attrs: std.sys.SpawnAttrs, sig_text: str) -> std.sys.Exit needs { std.sys.ProcSys } fails { std.os.Errno } {
+    if std.os.target_os() != 1u8 { fail std.os.Errno { code: std.os.ENOSYS } }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let argv: Vec<str> = ["/bin/sh", "-c", "kill -$$1 $$$$; exit 0", "sh", sig_text.clone()]
+    let env: Vec<str> = []
+    let rc = std.sys.ProcSys.spawn_attrs(mut pid, "/bin/sh", Option.None, Option.Some(attrs), argv, env)?
+    if rc != 0 { fail std.os.Errno { code: rc } }
+    let st = std.sys.SpawnStatus { value: 0 }
+    loop {
+        match (try std.sys.ProcSys.wait(pid.value, mut st, 0)) {
+            Result.Ok(done) => if done == pid.value { return std.sys.wait_exit(st.value) },
+            Result.Err(e) => if e.code != std.os.EINTR { fail e },
+        }
+    }
+}
+
+test "Darwin worker spawn flags and attributes clear inherited signal mask and dispositions" {
+    let flags = blood.dev.worker_spawn_flags(true)
+    assert flags == 0x400ei16
+    assert (flags & blood.dev.DARWIN_SPAWN_CLOEXEC_DEFAULT) == blood.dev.DARWIN_SPAWN_CLOEXEC_DEFAULT
+    assert (flags & std.sys.SPAWN_SETPGROUP) == std.sys.SPAWN_SETPGROUP
+    assert (flags & std.sys.SPAWN_SETSIGMASK) == std.sys.SPAWN_SETSIGMASK
+    assert (flags & std.sys.SPAWN_SETSIGDEF) == std.sys.SPAWN_SETSIGDEF
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.ProcSys, SpawnAttrProbe } {
+        let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
+        defer std.sys.WatchedSpawn.release(move held)
+        let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+        assert std.sys.ProcSys.attrs_init(mut attrs) == 0
+        defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+        assert blood.dev.configure_worker_spawn_attrs(mut attrs)
+        let got_flags = SpawnFlagsOut { value: 0 }
+        let got_pgroup = std.sys.SpawnPid { value: -1 }
+        let got_mask = std.sys.SigSet { words: [std.u64.MAX; 16] }
+        let got_def = std.sys.SigSet { words: [0; 16] }
+        assert SpawnAttrProbe.get_flags(mut attrs, mut got_flags) == 0 && got_flags.value == 0x400ei16
+        assert SpawnAttrProbe.get_pgroup(mut attrs, mut got_pgroup) == 0 && got_pgroup.value == 0
+        assert SpawnAttrProbe.get_sigmask(mut attrs, mut got_mask) == 0 && (got_mask.words[0] & 0xffff_ffffu64) == 0u64
+        assert SpawnAttrProbe.get_sigdefault(mut attrs, mut got_def) == 0 && (got_def.words[0] & 0xffff_ffffu64) == 0xffff_ffffu64
+        let ign = std.os.DarwinSigaction { handler: std.os.SIG_IGN, mask: 0u32, flags: 0 }
+        let old_term = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0 }
+        assert std.sys.ProcSys.darwin_sigaction(15, Option.Some(ign), mut old_term)? == 0
+        defer {
+            let dummy = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0 }
+            let _ = try std.sys.ProcSys.darwin_sigaction(15, Option.Some(old_term), mut dummy)
+        }
+        let blocked = std.sys.SigSet { words: [0; 16] }
+        blocked.words[0] = 1u64
+        let prior = std.sys.SigSet { words: [0; 16] }
+        assert std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut blocked, mut prior) == 0
+        defer {
+            let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut prior, mut blocked)
+        }
+        assert spawn_raise_with_worker_attrs(attrs, "15")? == .Signal(15)
+        assert spawn_raise_with_worker_attrs(attrs, "1")? == .Signal(1)
+    }
+}
+
+test "parse_worker_idle_ms defaults to 30s and supports 0 one-shot mode" {
+    assert blood.dev.parse_worker_idle_ms("") == 30000
+    assert blood.dev.parse_worker_idle_ms("0") == 0
+    assert blood.dev.parse_worker_idle_ms("2500") == 2500
+    assert blood.dev.parse_worker_idle_ms("+5") == 30000
+    assert blood.dev.parse_worker_idle_ms("-1") == 30000
+    assert blood.dev.parse_worker_idle_ms("nope") == 30000
+    assert blood.dev.parse_worker_idle_ms("999999999999") == 2147483647
+    assert !should_reuse_worker(0i32)
+    assert !should_reuse_worker(-1i32)
+    assert should_reuse_worker(1000i32)
+}
+
+test "closes JIT arena handles on partial open failure and repeated open and close" {
+    close_arena(JitArena { base: 0, system: 0, runtime: 0, root: "" })
+    provide { std.os.Libc, std.sys.Host } {
+        assert (try open_arena("relative/provider")) is .Err(.Unsupported(_))
+        if !std.os.macos() {
+            assert (try open_arena("/tmp")) is .Err(.Unsupported(_))
+            return
+        }
+        let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let parent = std.os.temp_dir(root, "blood-arm64-jit")?
+        defer { std.sys.Fs.remove_tree(parent) ?? () }
+        let hash = std.enc.hex_32(std.hash.blake3(b"arm64-jit-probe"))
+        let dir = "$parent/$hash"
+        std.sys.Fs.create_dir_mode(dir, blood.dev.PRIVATE_DIR_CREATE_MODE)?
+        // Missing receipt and DEV_DYLIB fails pin_provider_dir_for_dlopen and rolls back the mapped arena and libSystem.
+        match (try open_arena(dir)) {
+            .Ok(a) => { close_arena(a); assert false }
+            .Err(.Io(_)) => ()
+            .Err(.Unsupported(_)) => return
+            .Err(.InvalidIr(_) | .LayoutOverflow(_)) => assert false
+        }
+        // A valid-mode non-Mach-O dylib maps the arena, opens libSystem, passes pin verification, then fails dlopen, exercising partial-open rollback.
+        let dylib = "$dir/$DEV_DYLIB"
+        std.sys.Fs.write(dylib, std.bytes.of_str("not-a-macho"))?
+        tighten_staged_regular(dylib, 420u32)?
+        let bad_digest = std.enc.hex_32(std.hash.blake3(b"not-a-macho"))
+        write_packet("$dir/receipt", ProviderReceipt { hash: hash.clone(), digest: bad_digest.clone(), exports: [] })?
+        match (try open_arena(dir)) {
+            .Ok(a) => { close_arena(a); assert false }
+            .Err(.Io(_)) => ()
+            .Err(.Unsupported(_)) => return
+            .Err(.InvalidIr(_) | .LayoutOverflow(_)) => assert false
+        }
+        // Build a side-effect-free dylib so open_arena succeeds without loading rt.ll's constructor.
+        let src = "$parent/probe.c"
+        write_text(src, "int blood_arm64_jit_probe(void) { return 7; }\n")?
+        let _ = run_tool("/usr/bin/clang", ["-dynamiclib", "-o", dylib.clone(), src.clone()])?
+        tighten_staged_regular(dylib, 493u32)?
+        let payload = std.sys.Fs.read(dylib)?
+        let digest = std.enc.hex_32(std.hash.blake3(payload.view_of()))
+        write_packet("$dir/receipt", ProviderReceipt { hash: hash.clone(), digest: digest.clone(), exports: [] })?
+        let first = match (try open_arena(dir)) {
+            .Ok(a) => a
+            .Err(.Unsupported(_)) => return
+            .Err(.Io(_) | .InvalidIr(_) | .LayoutOverflow(_)) => return assert false
+        }
+        let first_ok = first.base != 0 && first.system != 0 && first.runtime != 0
+        close_arena(first)
+        assert first_ok
+        let second = match (try open_arena(dir)) {
+            .Ok(a) => a
+            .Err(.Unsupported(_)) => return
+            .Err(.Io(_) | .InvalidIr(_) | .LayoutOverflow(_)) => return assert false
+        }
+        let second_ok = second.base != 0 && second.system != 0 && second.runtime != 0
+        close_arena(second)
+        assert second_ok
+        // Darwin RTLD_NOLOAD (0x10) returns NULL once dlclose drops the last handle reference.
+        let lingering = blood.dev.posix_dlopen(dylib, 0x10i32)
+        if lingering != 0 {
+            let _ = blood.dev.posix_dlclose(lingering)
+            assert false
+        }
+    }
+}
+
+test "arena_matches_image checks full install key and shrink_zero_and_flush covers old tail" {
+    let imports = import_plan(fixture_imports().names, "/provider") ?? return assert false
+    let mach = mach_layout(imports, 4096, 8192, 128, 80) ?? return assert false
+    let digest = std.enc.hex_32(std.hash.blake3(b"a"))
+    let ih = image_imports_hash(imports.clone())
+    let image = JitImage { path: "/provider/img", mach, imports: imports.clone(), digest: digest.clone() }
+    let arena = JitArena { base: 0, system: 0, runtime: 0, root: "/provider", digest: digest.clone(), main: mach.main }
+    arena.got = mach.got
+    arena.data = mach.data
+    arena.link = mach.link
+    arena.size = mach.size
+    arena.imports_hash = ih.clone()
+    arena.installed_size = mach.size
+    assert arena_matches_image(arena, image, ih)
+    assert !arena_matches_image(JitArena { base: 0, system: 0, runtime: 0, root: "/provider" }, image, ih)
+    let wrong_digest = arena.clone()
+    wrong_digest.digest = std.enc.hex_32(std.hash.blake3(b"b"))
+    assert !arena_matches_image(wrong_digest, image, ih)
+    let wrong_main = arena.clone()
+    wrong_main.main = mach.main + 16u64
+    assert !arena_matches_image(wrong_main, image, ih)
+    let wrong_got = arena.clone()
+    wrong_got.got = mach.got + 8u64
+    assert !arena_matches_image(wrong_got, image, ih)
+    let wrong_data = arena.clone()
+    wrong_data.data = mach.data + 8u64
+    assert !arena_matches_image(wrong_data, image, ih)
+    let wrong_link = arena.clone()
+    wrong_link.link = mach.link + 8u64
+    assert !arena_matches_image(wrong_link, image, ih)
+    let wrong_size = arena.clone()
+    wrong_size.size = mach.size + 8u64
+    assert !arena_matches_image(wrong_size, image, ih)
+    assert !arena_matches_image(arena, image, "different-imports")
+    let (zt_same, fl_same) = shrink_zero_and_flush(mach.size, mach)
+    assert zt_same == 0u64 && fl_same == mach.size
+    let (zt_grow, fl_grow) = shrink_zero_and_flush(mach.size - 1u64, mach)
+    assert zt_grow == 0u64 && fl_grow == mach.size
+    let (zt_shrink, fl_shrink) = shrink_zero_and_flush(mach.size + 96u64, mach)
+    assert zt_shrink == 96u64 && fl_shrink == mach.size + 96u64
+}
+
+test "checks single-threaded before installing an image in prepare_cases" {
+    if !std.os.macos() { return }
+    let imports = import_plan(fixture_imports().names, "/provider") ?? return assert false
+    let mach = mach_layout(imports, 4096, 8192, 128, 80) ?? return assert false
+    let digest = std.enc.hex_32(std.hash.blake3(b"a"))
+    // Mismatched root makes install_image fail with InvalidIr if it runs before the thread check.
+    let arena = JitArena { base: 0, system: 0, runtime: 0, root: "/elsewhere", digest: digest.clone(), main: 4096 }
+    let image = JitImage { path: "", mach, imports, digest }
+    let batch = WorkerBatch { image, cases: [], width: 1 }
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if blood.dev.single_threaded() {
+            assert (try prepare_cases(mut arena, batch)) is .Err(.InvalidIr(_))
+            scope {
+                let t = fork { 1u32 }
+                let _ = std.tasks.Task.join(move t)
+            }
+        }
+        assert !blood.dev.single_threaded()
+        assert (try prepare_cases(mut arena, batch)) is .Err(.Unsupported(_))
+    }
+}
+
+test "send_reply_until fails closed with write deadline on an expired monotonic deadline" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "blood-arm64-dl")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move listener)
+        let client: std.os.Fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move client)
+        let server: std.os.Fd = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+        let sfd = server.borrow().raw_fd()
+        let reply = blood.dev.WorkerReply { pid: 1u32, run_ns: 2u64, results: [] }
+        let expired = try {
+            send_reply_until(sfd, reply, blood.dev.default_reply_limits(), 0u64)?
+            false
+        } catch {
+            e => match e {
+                .Io(reason) => reason.contains("deadline"),
+                .InvalidIr(_) | .Unsupported(_) | .LayoutOverflow(_) => false,
+            }
+        }
+        assert expired
+        // A failed deadline write restores blocking mode before the next packet.
+        let flags: i32 = std.os.Libc.fcntl(sfd, std.os.F_GETFL, 0i32)?
+        assert (flags & std.os.O_NONBLOCK) == 0i32
+        send_packet_timed(sfd, 9u64, 1000u64)?
+        assert receive<u64>(client.borrow().raw_fd(), 1000)? == 9u64
+    }
+}
+
+test "Darwin channel framing maps oversize headers to LayoutOverflow and bad payloads to InvalidIr" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "blood-arm64-pkt")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move listener)
+        let client: std.os.Fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move client)
+        let server: std.os.Fd = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+        let cfd = client.borrow().raw_fd()
+        let sfd = server.borrow().raw_fd()
+
+        send(cfd, 77u64)?
+        assert receive<u64>(sfd, 1000)? == 77u64
+
+        let hdr = std.bytes.Bytes.with_capacity(8u64)
+        hdr.push_u64_le(blood.dev.MAX_PACKET_BYTES + 1u64)
+        std.os.send_all(client, hdr.view_of())?
+        assert (try receive<u64>(sfd, 1000)) is .Err(.LayoutOverflow(_))
+
+        let bad = std.bytes.Bytes.with_capacity(9u64)
+        bad.push_u64_le(1u64)
+        bad.push_byte(2u8)
+        std.os.send_all(client, bad.view_of())?
+        assert (try receive<bool>(sfd, 1000)) is .Err(.InvalidIr(_))
+    }
+}
+
+test "Darwin channel streams replies past 16 MiB packet cap and rejects oversize streams" {
+    assert should_retry_precommit(true, .Io("eof"))
+    assert !should_retry_precommit(false, .Io("eof"))
+    assert !should_retry_precommit(true, .LayoutOverflow("big"))
+    assert !should_retry_precommit(true, .InvalidIr("bad"))
+    assert !should_retry_precommit(true, .Unsupported("no"))
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert (try {
+            let _ = blood.dev.receive_case_results(-1i32, [blood.dev.WorkerCaseHead { status: 0, stdout_len: std.sys.MAX_CAPTURE_BYTES + 1u64, stderr_len: 0u64, timed_out: false, elapsed_ms: 0u64, truncated: false }], 100, blood.dev.REPLY_CHUNK_BYTES, std.sys.MAX_CAPTURE_BYTES)?
+            false
+        } catch {
+            bind.TooLarge { .. } => true,
+            blood.dev.Fallback { .. } => false,
+        })
+        let root: str = std.os.temp_dir("/tmp", "blood-arm64-stream")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path, 2)?
+        let lraw: i32 = std.os.into_raw(move listener)
+        let own = std.os.lstat(path)?
+        let own_ino = std.sys.stat_ino(own)
+        let retired = false
+        defer retire_listener_fd(path, own_ino, lraw, mut retired)
+
+        let client: std.os.Fd = std.os.unix_connect(path)?
+        let cfd: i32 = std.os.into_raw(move client)
+        let c_closed = false
+        defer { if !c_closed { std.sys.close_raw(cfd) } }
+        let sfd: i32 = {
+            let ltmp: std.os.Fd = std.os.from_raw(lraw)
+            defer { let _ = std.os.into_raw(move ltmp) }
+            let accepted: std.os.Fd = std.os.unix_accept(ltmp)?
+            std.os.into_raw(move accepted)
+        }
+        defer std.sys.close_raw(sfd)
+
+        // Retiring the listener unlinks the matching inode and closes the listening descriptor immediately.
+        retire_listener_fd(path, own_ino, lraw, mut retired)
+        assert retired && (try std.os.lstat(path)) is .Err && unix_connect_fails(path)
+        // Idempotent second call must not close a subsequently reused descriptor.
+        retire_listener_fd(path, own_ino, lraw, mut retired)
+
+        // Two 9 MiB stdout/stderr streams total 18 MiB (> 16 MiB MAX_PACKET_BYTES) plus small coalesced case.
+        let big_len: u64 = 9u64 * 1024u64 * 1024u64
+        let a_out = std.bytes.Bytes.zeroed(big_len).into_vec()
+        a_out[0] = 0x11u8
+        a_out[big_len / 2u64] = 0x22u8
+        a_out[big_len - 1u64] = 0x33u8
+        let b_out = std.bytes.Bytes.zeroed(big_len).into_vec()
+        b_out[0] = 0x44u8
+        b_out[big_len - 1u64] = 0x55u8
+        let reply = blood.dev.WorkerReply {
+            pid: 909u32,
+            run_ns: 12345u64,
+            results: [
+                blood.dev.WorkerCaseResult { status: 0, stdout: a_out, stderr: [7u8], timed_out: false, elapsed_ms: 11u64, truncated: false },
+                blood.dev.WorkerCaseResult { status: -9, stdout: [], stderr: b_out, timed_out: true, elapsed_ms: 22u64, truncated: true },
+                blood.dev.WorkerCaseResult { status: 1, stdout: [40u8, 41u8, 10u8], stderr: [], timed_out: false, elapsed_ms: 3u64, truncated: false },
+            ],
+        }
+        let (send_ok, got_res) = scope {
+            let t = fork { (try send_reply(sfd, reply)).is_ok() }
+            let r = try receive_reply(cfd, 3u64, 5000)
+            if r is .Err { c_closed = true; std.sys.close_raw(cfd) }
+            (std.tasks.Task.join_ok(move t), r)
+        }
+        assert send_ok
+        let .Ok(got) = got_res else { return assert false }
+        assert got.pid == 909u32 && got.run_ns == 12345u64 && got.results.len() == 3u64
+        assert got.results[0].status == 0 && got.results[0].stdout.len() == big_len && got.results[0].stdout[0] == 0x11u8 && got.results[0].stdout[big_len / 2u64] == 0x22u8 && got.results[0].stdout[big_len - 1u64] == 0x33u8 && got.results[0].stderr == [7u8]
+        assert got.results[1].status == -9 && got.results[1].timed_out && got.results[1].truncated && got.results[1].stderr.len() == big_len && got.results[1].stderr[0] == 0x44u8 && got.results[1].stderr[big_len - 1u64] == 0x55u8
+        assert got.results[2].status == 1 && got.results[2].stdout == [40u8, 41u8, 10u8] && got.results[2].stderr.len() == 0u64
+
+        // Empty reply (0 cases) round-trips cleanly.
+        send_reply(sfd, blood.dev.WorkerReply { pid: 1u32, run_ns: 2u64, results: [] })?
+        let empty = receive_reply(cfd, 0u64, 1000)?
+        assert empty.pid == 1u32 && empty.run_ns == 2u64 && empty.results.len() == 0u64
+
+        // Mismatched head count fails as `.Io`.
+        send(sfd, blood.dev.WorkerReplyHead { pid: 1u32, count: 2u64, run_ns: 0u64 })?
+        assert (try receive_reply(cfd, 1u64, 1000)) is .Err(.Io(_))
+
+        // Empty `WorkerCaseHead` batch chunk fails as `.Io` (cannot spin forever).
+        send(sfd, blood.dev.WorkerReplyHead { pid: 1u32, count: 1u64, run_ns: 0u64 })?
+        let no_heads: Vec<blood.dev.WorkerCaseHead> = []
+        send(sfd, no_heads)?
+        assert (try receive_reply(cfd, 1u64, 1000)) is .Err(.Io(_))
+
+        // Retiring with a stale inode (e.g. replacement worker bound at `path`) leaves the new socket intact.
+        let repl_fd: std.os.Fd = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move repl_fd)
+        let stale_retired = false
+        retire_listener_fd(path, own_ino, -1i32, mut stale_retired)
+        assert stale_retired && (try std.os.lstat(path)) is .Ok
+
+        // Truncated stream (EOF partway through declared `stdout_len`) fails as `.Io`.
+        let t_client: std.os.Fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move t_client)
+        {
+            let truncated_server = std.os.unix_accept(repl_fd)?
+            defer std.os.close_quiet(move truncated_server)
+            let truncated_server_fd = truncated_server.borrow().raw_fd()
+            send(truncated_server_fd, blood.dev.WorkerReplyHead { pid: 2, count: 1, run_ns: 0 })?
+            let one_head: Vec<blood.dev.WorkerCaseHead> = [blood.dev.WorkerCaseHead {
+                status: 0, stdout_len: 10, stderr_len: 0,
+                timed_out: false, elapsed_ms: 0, truncated: false,
+            }]
+            send(truncated_server_fd, one_head)?
+            std.os.send_all(truncated_server, [1, 2, 3])?
+        }
+        assert (try receive_reply(t_client.borrow().raw_fd(), 1u64, 1000)) is .Err(.Io(_))
+
+        // Unlinking `path` while `repl_fd` stays open (stalled worker post-commit timeout) stops
+        // new connects immediately and lets a successor bind a distinct inode that the old worker
+        // cannot unlink later.
+        let repl_ino = std.sys.stat_ino(std.os.lstat(path)?)
+        let _ = try std.os.Libc.unlink(path)
+        assert unix_connect_fails(path)
+        let succ_fd: std.os.Fd = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move succ_fd)
+        let succ_ino = std.sys.stat_ino(std.os.lstat(path)?)
+        assert succ_ino != repl_ino
+        assert !blood.dev.unlink_if_inode(path, repl_ino)
+        assert (try std.os.lstat(path)) is .Ok
+
+        // Sending > 8192 B (1 MiB, exceeding both Darwin 8 KiB and Linux default AF_UNIX buffers)
+        // to an unaccepted listener fails with `.Io` within the bounded deadline instead of hanging,
+        // and oversize payloads still fail with `.LayoutOverflow`.
+        let stuck_client: std.os.Fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move stuck_client)
+        let scfd = stuck_client.borrow().raw_fd()
+        let huge = std.bytes.Bytes.zeroed(blood.dev.MAX_PACKET_BYTES).into_vec()
+        assert (try send_packet_timed(scfd, huge, 100u64)) is .Err(.LayoutOverflow(_))
+        let stall_payload = std.bytes.Bytes.zeroed(1024u64 * 1024u64).into_vec()
+        let t0 = std.rt.monotonic_ns()
+        assert (try send_packet_timed(scfd, stall_payload, 100u64)) is .Err(.Io(_))
+        let elapsed_ms = (std.rt.monotonic_ns() - t0) / 1_000_000u64
+        assert elapsed_ms < 5_000u64
+
+        // `send_packet_timed` succeeds on a live socket and restores blocking mode for `receive`.
+        let live_path: str = std.path.join(root, "live")
+        let live_l: std.os.Fd = std.os.unix_listen(live_path, 1)?
+        defer std.os.close_quiet(move live_l)
+        let live_c: std.os.Fd = std.os.unix_connect(live_path)?
+        defer std.os.close_quiet(move live_c)
+        let live_s: std.os.Fd = std.os.unix_accept(live_l)?
+        defer std.os.close_quiet(move live_s)
+        let lcfd = live_c.borrow().raw_fd()
+        let lsfd = live_s.borrow().raw_fd()
+        send_packet_timed(lcfd, 4242u64, 1000u64)?
+        assert receive<u64>(lsfd, 1000)? == 4242u64
+        send(lsfd, true)?
+        assert receive<bool>(lcfd, 1000)?
+    }
+}
+
+priv fn open_raw_pair(path: str, listener: std.os.Fd) -> (i32, i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let client: std.os.Fd = std.os.unix_connect(path)?
+    let cfd: i32 = std.os.into_raw(move client)
+    let server: std.os.Fd = match (try std.os.unix_accept(listener)) {
+        .Ok(s) => s
+        .Err(e) => { std.sys.close_raw(cfd); fail e }
+    }
+    (cfd, std.os.into_raw(move server))
+}
+
+test "Darwin channel releases jobs lock after commit and retires only matching inodes" {
+    assert batch_reply_limit_ms([]) == 15000i32
+    let timed = blood.dev.WorkerCase { args: [], cwd: "/", env: [], timeout_ns: 2_500_000_000u64 }
+    let untimed = blood.dev.WorkerCase { args: [], cwd: "/", env: [], timeout_ns: 0u64 }
+    assert batch_reply_limit_ms([timed.clone(), timed.clone()]) == 20002i32
+    assert batch_reply_limit_ms([timed, untimed]) == 2147483647i32
+
+    let imports = import_plan(fixture_imports().names, "/tmp") ?? return assert false
+    let mach = mach_layout(imports, 4096, 8192, 16, 0) ?? return assert false
+    let dummy_img = JitImage { path: "/tmp/x", mach, imports, digest: std.enc.hex_32(std.hash.blake3(b"x")) }
+    let dummy_batch = WorkerBatch { image: dummy_img.clone(), cases: [], width: 1 }
+
+    // Pre-commit interpretation preserves exact reasons, retry eligibility, and unlink rules.
+    assert interpret_precommit(true, .Ok(.Ready)) == (.Ready, false)
+    assert interpret_precommit(true, .Ok(.Refused("unsupported: test worker acquired a thread"))) == (.Declined("unsupported: test worker acquired a thread"), false)
+    assert interpret_precommit(false, .Ok(.Refused("invalid IR: incompatible test image"))) == (.Declined("invalid IR: incompatible test image"), false)
+    assert interpret_precommit(true, .Ok(.Retry("I/O: test image changed before installation"))) == (.Retry("I/O: test image changed before installation"), false)
+    assert interpret_precommit(false, .Ok(.Retry("I/O: test image changed before installation"))) == (.Declined("I/O: test image changed before installation"), true)
+    assert interpret_precommit(true, .Err(.Io("eof"))) == (.Retry("I/O: eof"), false)
+    assert interpret_precommit(false, .Err(.Io("eof"))) == (.Declined("I/O: eof"), true)
+    assert interpret_precommit(true, .Err(.LayoutOverflow("big"))) == (.Declined("layout overflow: big"), false)
+    assert interpret_precommit(true, .Err(.InvalidIr("bad"))) == (.Declined("invalid IR: bad"), false)
+
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if !std.os.macos() {
+            let .Declined(why) = run_worker_checked(dummy_img, [], 1) else { return assert false }
+            assert why == "Darwin test worker"
+            assert (run_worker(dummy_img, [], 1)?) is .None
+        }
+
+        let root: str = std.os.temp_dir("/tmp", "blood-arm64-lockrel")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let lock_path = "$root/provider.jobs.lock"
+        let probe = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.close(move probe) ?? () }
+
+        // 1. PrecommitReply preserves exact refusal and retry reasons over AF_UNIX.
+        {
+            let hs_path = "$root/hs.sock"
+            let hs_l: std.os.Fd = std.os.unix_listen(hs_path, 4)?
+            defer std.os.close_quiet(move hs_l)
+            let hs_ino = std.sys.stat_ino(std.os.lstat(hs_path)?)
+
+            let (c1, s1) = open_raw_pair(hs_path, hs_l)?
+            defer std.sys.close_raw(s1)
+            let (c1_res, s1_ok) = scope {
+                let t = fork {
+                    let got_ok = (try receive<WorkerBatch>(s1, 1000)).is_ok()
+                    let sent_ok = (try send(s1, PrecommitReply.Refused("unsupported: test worker acquired a thread"))).is_ok()
+                    got_ok && sent_ok
+                }
+                let r = attempt_precommit(c1, hs_path, hs_ino, true, dummy_batch.clone())
+                if r is .Ready { std.sys.close_raw(c1) }
+                let ok = match std.tasks.Task.join(move t) { .Ok(v) => v, .Err(_) => false }
+                (r, ok)
+            }
+            assert s1_ok && c1_res == .Declined("unsupported: test worker acquired a thread")
+            assert (try std.os.lstat(hs_path)) is .Ok
+
+            let (c2, s2) = open_raw_pair(hs_path, hs_l)?
+            defer std.sys.close_raw(s2)
+            let (c2_res, s2_ok) = scope {
+                let t = fork {
+                    let got_ok = (try receive<WorkerBatch>(s2, 1000)).is_ok()
+                    let sent_ok = (try send(s2, PrecommitReply.Retry("I/O: test image changed before installation"))).is_ok()
+                    got_ok && sent_ok
+                }
+                let r = attempt_precommit(c2, hs_path, hs_ino, false, dummy_batch.clone())
+                if r is .Ready { std.sys.close_raw(c2) }
+                let ok = match std.tasks.Task.join(move t) { .Ok(v) => v, .Err(_) => false }
+                (r, ok)
+            }
+            assert s2_ok && c2_res == .Declined("I/O: test image changed before installation")
+            assert (try std.os.lstat(hs_path)) is .Err
+        }
+
+        // 2 & 3. commit_fd_and_release_lock releases `.jobs.lock` BEFORE await_committed_reply completes,
+        //        and post-commit failure unlinks only the matching inode.
+        {
+            let sock = "$root/live.sock"
+            let listener: std.os.Fd = std.os.unix_listen(sock, 2)?
+            defer std.os.close_quiet(move listener)
+            let sock_ino = std.sys.stat_ino(std.os.lstat(sock)?)
+            let (cfd, sfd) = open_raw_pair(sock, listener)?
+            defer std.sys.close_raw(sfd)
+            let c_owned = true
+            defer { if c_owned { std.sys.close_raw(cfd) } }
+
+            let lock = acquire_image_lock_at(lock_path)?
+            let contended = (try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)).is_err()
+            c_owned = false
+            let commit_res = commit_fd_and_release_lock(move lock, cfd, sock, sock_ino)
+            assert contended
+            let .Ok(worker) = commit_res else { return assert false }
+            c_owned = true
+            // Lock is released immediately after commit handoff, before any server reply.
+            assert (try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)).is_ok()
+            std.sys.Fs.lock(probe, .Unlock)?
+
+            let reply = blood.dev.WorkerReply {
+                pid: 77u32,
+                run_ns: 99u64,
+                results: [blood.dev.WorkerCaseResult { status: 0, stdout: [65u8], stderr: [], timed_out: false, elapsed_ms: 1u64, truncated: false }],
+            }
+            let lock_srv = lock_path.clone()
+            c_owned = false
+            let (srv_ok, out_res) = scope {
+                let t = fork {
+                    provide { std.sys.SystemFs } {
+                        let committed_byte = (try receive<bool>(sfd, 1000)).ok() ?? false
+                        let free = match (try std.sys.Fs.open(lock_srv, .ReadWriteCreateNoFollow)) {
+                            .Ok(p2) => {
+                                let ok = (try std.sys.Fs.lock(p2, .ExclusiveNonBlocking)).is_ok()
+                                if ok { std.sys.Fs.lock(p2, .Unlock) ?? () }
+                                std.sys.Fs.close(move p2) ?? ()
+                                ok
+                            }
+                            .Err(_) => false
+                        }
+                        let sent = (try send_reply(sfd, reply)).is_ok()
+                        committed_byte && free && sent
+                    }
+                }
+                let r = try await_committed_reply(lock_path, sock, worker, 1u64, 5000i32)
+                let ok = match std.tasks.Task.join(move t) { .Ok(v) => v, .Err(_) => false }
+                (ok, r)
+            }
+            assert srv_ok
+            let .Ok(out) = out_res else { return assert false }
+            assert out.pid == 77u32 && out.run_ns == 99u64 && out.outputs.len() == 1u64 && out.outputs[0].stdout == [65u8]
+            assert (try std.os.lstat(sock)) is .Ok
+
+            let (fc1, fs1) = open_raw_pair(sock, listener)?
+            std.sys.close_raw(fs1)
+            let stale_w = CommittedWorker { fd: fc1, ino: sock_ino + 1u64 }
+            assert (try await_committed_reply(lock_path, sock, stale_w, 1u64, 1000i32)) is .Err(.Io(_))
+            assert (try std.os.lstat(sock)) is .Ok
+            assert (try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)).is_ok()
+            std.sys.Fs.lock(probe, .Unlock)?
+
+            let (fc2, fs2) = open_raw_pair(sock, listener)?
+            std.sys.close_raw(fs2)
+            let match_w = CommittedWorker { fd: fc2, ino: sock_ino }
+            assert (try await_committed_reply(lock_path, sock, match_w, 1u64, 1000i32)) is .Err(.Io(_))
+            assert (try std.os.lstat(sock)) is .Err
+            assert (try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)).is_ok()
+            std.sys.Fs.lock(probe, .Unlock)?
+        }
+
+        // 4. commit_fd_and_release_lock write failure releases lock and unlinks only matching inode.
+        {
+            let dead_sock = "$root/dead.sock"
+            let dead_l: std.os.Fd = std.os.unix_listen(dead_sock, 2)?
+            defer std.os.close_quiet(move dead_l)
+            let dead_ino = std.sys.stat_ino(std.os.lstat(dead_sock)?)
+
+            let (dc1, ds1) = open_raw_pair(dead_sock, dead_l)?
+            std.sys.close_raw(ds1)
+            let dc1_owned = true
+            defer { if dc1_owned { std.sys.close_raw(dc1) } }
+            let lock2 = acquire_image_lock_at(lock_path)?
+            dc1_owned = false
+            assert (commit_fd_and_release_lock(move lock2, dc1, dead_sock, dead_ino + 1u64)) is .Err(.Io(_))
+            assert (try std.os.lstat(dead_sock)) is .Ok
+            assert (try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)).is_ok()
+            std.sys.Fs.lock(probe, .Unlock)?
+
+            let (dc2, ds2) = open_raw_pair(dead_sock, dead_l)?
+            std.sys.close_raw(ds2)
+            let dc2_owned = true
+            defer { if dc2_owned { std.sys.close_raw(dc2) } }
+            let lock3 = acquire_image_lock_at(lock_path)?
+            dc2_owned = false
+            assert (commit_fd_and_release_lock(move lock3, dc2, dead_sock, dead_ino)) is .Err(.Io(_))
+            assert (try std.os.lstat(dead_sock)) is .Err
+            assert (try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)).is_ok()
+            std.sys.Fs.lock(probe, .Unlock)?
+        }
+
+        // 5. retire_endpoint_under_lock skips when `.jobs.lock` is contended and unlinks once free.
+        {
+            let r_sock = "$root/retire.sock"
+            let r_l: std.os.Fd = std.os.unix_listen(r_sock, 1)?
+            defer std.sys.close_quiet(move r_l)
+            let r_ino = std.sys.stat_ino(std.os.lstat(r_sock)?)
+            std.sys.Fs.lock(probe, .Exclusive)?
+            retire_endpoint_under_lock(lock_path.clone(), r_sock.clone(), r_ino)
+            let kept_while_held = (try std.os.lstat(r_sock)) is .Ok
+            std.sys.Fs.lock(probe, .Unlock)?
+            retire_endpoint_under_lock(lock_path.clone(), r_sock.clone(), r_ino)
+            assert kept_while_held && (try std.os.lstat(r_sock)) is .Err
+        }
+    }
+}
+
+fn arm_fill_bytes(n: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    for i in 0u64..n {
+        out.push(((seed * 31u64 + i * 17u64 + 5u64) & 255u64).to_u8())
+    }
+    out
+}
+
+fn arm_marked_bytes(n: u64, tag: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(n).into_vec()
+    if n > 0u64 {
+        out[0] = tag
+        out[n / 2u64] = tag ^ 0x55u8
+        out[n - 1u64] = tag ^ 0xaau8
+    }
+    if n > blood.dev.REPLY_CHUNK_BYTES {
+        out[blood.dev.REPLY_CHUNK_BYTES - 1u64] = tag ^ 0x33u8
+        out[blood.dev.REPLY_CHUNK_BYTES] = tag ^ 0xccu8
+    }
+    out
+}
+
+test "Darwin channel reply streams at chunk boundaries and rejects oversized streams" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root: str = std.os.temp_dir("/tmp", "blood-arm64-bounds")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path.clone(), 4)?
+        defer std.os.close_quiet(move listener)
+        let (cfd, sfd) = open_raw_pair(path.clone(), listener)?
+        let c_closed = false
+        defer { if !c_closed { std.sys.close_raw(cfd) } }
+        defer std.sys.close_raw(sfd)
+
+        let zero_reply = blood.dev.WorkerReply { pid: 1u32, run_ns: 0u64, results: [] }
+        assert (try send_reply_with(sfd, zero_reply, blood.dev.ReplyLimits { chunk_bytes: 0u64, head_chunk: 1u64, max_stream_bytes: 64u64 })) is .Err(.InvalidIr(_))
+        assert (try send_reply_with(sfd, zero_reply, blood.dev.ReplyLimits { chunk_bytes: 16u64, head_chunk: 0u64, max_stream_bytes: 64u64 })) is .Err(.InvalidIr(_))
+        assert (try send_reply_with(sfd, zero_reply, blood.dev.ReplyLimits { chunk_bytes: 16u64, head_chunk: 1u64, max_stream_bytes: std.sys.MAX_CAPTURE_BYTES + 1u64 })) is .Err(.InvalidIr(_))
+        assert (try receive_reply_with(cfd, 0u64, 100i32, blood.dev.ReplyLimits { chunk_bytes: 0u64, head_chunk: 1u64, max_stream_bytes: 64u64 })) is .Err(.InvalidIr(_))
+
+        // Exercise 0, cap - 1, cap, cap + 1, 2 * cap, exact max_stream_bytes, and coalescing pairs.
+        let cap: u64 = 16u64
+        let small = blood.dev.ReplyLimits { chunk_bytes: cap, head_chunk: 2u64, max_stream_bytes: 64u64 }
+        let reply = blood.dev.WorkerReply {
+            pid: 314u32,
+            run_ns: 2718u64,
+            results: [
+                blood.dev.WorkerCaseResult { status: 0, stdout: [], stderr: arm_fill_bytes(cap - 1u64, 1u64), timed_out: false, elapsed_ms: 1u64, truncated: false },
+                blood.dev.WorkerCaseResult { status: 1, stdout: arm_fill_bytes(cap, 2u64), stderr: arm_fill_bytes(cap + 1u64, 3u64), timed_out: true, elapsed_ms: 2u64, truncated: false },
+                blood.dev.WorkerCaseResult { status: 2, stdout: arm_fill_bytes(2u64 * cap, 4u64), stderr: arm_fill_bytes(64u64, 5u64), timed_out: false, elapsed_ms: 3u64, truncated: true },
+                blood.dev.WorkerCaseResult { status: 3, stdout: arm_fill_bytes(cap - 1u64, 6u64), stderr: [0x77u8], timed_out: false, elapsed_ms: 4u64, truncated: false },
+                blood.dev.WorkerCaseResult { status: 4, stdout: arm_fill_bytes(cap - 1u64, 7u64), stderr: [0x88u8, 0x99u8], timed_out: false, elapsed_ms: 5u64, truncated: false },
+            ],
+        }
+        send_reply_with(sfd, reply, small)?
+        let got = receive_reply_with(cfd, 5u64, 1000i32, small)?
+        assert got.pid == 314u32 && got.run_ns == 2718u64 && got.results.len() == 5u64
+        assert got.results[0].stdout.len() == 0u64 && got.results[0].stderr == arm_fill_bytes(cap - 1u64, 1u64)
+        assert got.results[1].stdout == arm_fill_bytes(cap, 2u64) && got.results[1].stderr == arm_fill_bytes(cap + 1u64, 3u64)
+        assert got.results[2].stdout == arm_fill_bytes(2u64 * cap, 4u64) && got.results[2].stderr == arm_fill_bytes(64u64, 5u64)
+        assert got.results[3].stdout == arm_fill_bytes(cap - 1u64, 6u64) && got.results[3].stderr == [0x77u8]
+        assert got.results[4].stdout == arm_fill_bytes(cap - 1u64, 7u64) && got.results[4].stderr == [0x88u8, 0x99u8]
+
+        // Header batch boundaries (0, 1, 2, 3, 4) with head_chunk = 2.
+        for n in 0u64..5u64 {
+            let cases: Vec<blood.dev.WorkerCaseResult> = []
+            for i in 0u64..n {
+                cases.push(blood.dev.WorkerCaseResult { status: i.to_i32(), stdout: arm_fill_bytes(i, i), stderr: [], timed_out: false, elapsed_ms: i, truncated: false })
+            }
+            send_reply_with(sfd, blood.dev.WorkerReply { pid: 10u32 + n.to_u32(), run_ns: n, results: cases }, small)?
+            let rec = receive_reply_with(cfd, n, 1000i32, small)?
+            assert rec.pid == 10u32 + n.to_u32() && rec.results.len() == n
+        }
+
+        // Wire check: arm64 emits a bare WorkerReplyHead followed by WorkerCaseHead batches and raw bytes.
+        let wire_reply = blood.dev.WorkerReply {
+            pid: 55u32,
+            run_ns: 66u64,
+            results: [
+                blood.dev.WorkerCaseResult { status: 0, stdout: [1u8, 2u8], stderr: [3u8], timed_out: false, elapsed_ms: 1u64, truncated: false },
+                blood.dev.WorkerCaseResult { status: 1, stdout: [], stderr: [4u8, 5u8], timed_out: false, elapsed_ms: 2u64, truncated: false },
+                blood.dev.WorkerCaseResult { status: 2, stdout: [6u8], stderr: [], timed_out: false, elapsed_ms: 3u64, truncated: false },
+            ],
+        }
+        send_reply_with(sfd, wire_reply, small)?
+        let wh: blood.dev.WorkerReplyHead = receive(cfd, 1000i32)?
+        assert wh.pid == 55u32 && wh.count == 3u64 && wh.run_ns == 66u64
+        let wb1: Vec<blood.dev.WorkerCaseHead> = receive(cfd, 1000i32)?
+        let wb2: Vec<blood.dev.WorkerCaseHead> = receive(cfd, 1000i32)?
+        assert wb1.len() == 2u64 && wb2.len() == 1u64
+        assert blood.dev.receive_bytes(cfd, 6u64, 1000i32)? == [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+
+        // Oversized sender-side stdout/stderr fail with LayoutOverflow before writing anything to the socket.
+        let over_out = blood.dev.WorkerReply {
+            pid: 2u32,
+            run_ns: 0u64,
+            results: [blood.dev.WorkerCaseResult { status: 0, stdout: std.bytes.Bytes.zeroed(65u64).into_vec(), stderr: [], timed_out: false, elapsed_ms: 0u64, truncated: false }],
+        }
+        let over_err = blood.dev.WorkerReply {
+            pid: 2u32,
+            run_ns: 0u64,
+            results: [blood.dev.WorkerCaseResult { status: 0, stdout: [], stderr: std.bytes.Bytes.zeroed(65u64).into_vec(), timed_out: false, elapsed_ms: 0u64, truncated: false }],
+        }
+        assert (try send_reply_with(sfd, over_out, small)) is .Err(.LayoutOverflow(_))
+        assert (try send_reply_with(sfd, over_err, small)) is .Err(.LayoutOverflow(_))
+        assert !blood.dev.readable(cfd, 0i32)
+
+        // Oversized receiver-side declared streams and overshooting head batch fail closed.
+        let blank_h = blood.dev.WorkerCaseHead { status: 0, stdout_len: 0u64, stderr_len: 0u64, timed_out: false, elapsed_ms: 0u64, truncated: false }
+        let two_heads: Vec<blood.dev.WorkerCaseHead> = [blank_h, blank_h]
+        send(sfd, blood.dev.WorkerReplyHead { pid: 1u32, count: 1u64, run_ns: 0u64 })?
+        send(sfd, two_heads)?
+        assert (try receive_reply_with(cfd, 1u64, 1000i32, small)) is .Err(.Io(_))
+
+        let over_out_h: Vec<blood.dev.WorkerCaseHead> = [blood.dev.WorkerCaseHead { status: 0, stdout_len: 65u64, stderr_len: 0u64, timed_out: false, elapsed_ms: 0u64, truncated: false }]
+        send(sfd, blood.dev.WorkerReplyHead { pid: 1u32, count: 1u64, run_ns: 0u64 })?
+        send(sfd, over_out_h)?
+        assert (try receive_reply_with(cfd, 1u64, 1000i32, small)) is .Err(.LayoutOverflow(_))
+
+        let over_err_h: Vec<blood.dev.WorkerCaseHead> = [blood.dev.WorkerCaseHead { status: 0, stdout_len: 0u64, stderr_len: std.sys.MAX_CAPTURE_BYTES + 1u64, timed_out: false, elapsed_ms: 0u64, truncated: false }]
+        send(sfd, blood.dev.WorkerReplyHead { pid: 1u32, count: 1u64, run_ns: 0u64 })?
+        send(sfd, over_err_h)?
+        assert (try receive_reply(cfd, 1u64, 1000i32)) is .Err(.LayoutOverflow(_))
+
+        // Default 4 MiB chunk boundary round-trip: 0, chunk - 1, chunk, chunk + 1, 2 * chunk.
+        let c4 = blood.dev.REPLY_CHUNK_BYTES
+        let big = blood.dev.WorkerReply {
+            pid: 808u32,
+            run_ns: 404u64,
+            results: [
+                blood.dev.WorkerCaseResult { status: 0, stdout: [], stderr: arm_marked_bytes(c4 - 1u64, 0x11u8), timed_out: false, elapsed_ms: 0u64, truncated: false },
+                blood.dev.WorkerCaseResult { status: 1, stdout: arm_marked_bytes(c4, 0x22u8), stderr: arm_marked_bytes(c4 + 1u64, 0x33u8), timed_out: false, elapsed_ms: 1u64, truncated: false },
+                blood.dev.WorkerCaseResult { status: 2, stdout: arm_marked_bytes(2u64 * c4, 0x44u8), stderr: [], timed_out: false, elapsed_ms: 2u64, truncated: false },
+            ],
+        }
+        let (send_ok, big_res) = scope {
+            let t = fork { (try send_reply(sfd, big)).is_ok() }
+            let r = try receive_reply(cfd, 3u64, 10_000i32)
+            if r is .Err { c_closed = true; std.sys.close_raw(cfd) }
+            (std.tasks.Task.join_ok(move t), r)
+        }
+        assert send_ok
+        let .Ok(bg) = big_res else { return assert false }
+        assert bg.results[0].stderr.len() == c4 - 1u64 && bg.results[0].stderr[c4 - 2u64] == (0x11u8 ^ 0xaau8)
+        assert bg.results[1].stdout.len() == c4 && bg.results[1].stdout[c4 - 1u64] == (0x22u8 ^ 0xaau8)
+        assert bg.results[1].stderr.len() == c4 + 1u64 && bg.results[1].stderr[c4 - 1u64] == (0x33u8 ^ 0x33u8) && bg.results[1].stderr[c4] == (0x33u8 ^ 0xccu8)
+        assert bg.results[2].stdout.len() == 2u64 * c4 && bg.results[2].stdout[c4 - 1u64] == (0x44u8 ^ 0x33u8) && bg.results[2].stdout[2u64 * c4 - 1u64] == (0x44u8 ^ 0xaau8)
+    }
+}
+
+test "spawn_worker_with_ino and dial_or_start_with_idle reap children and keep non-absent paths" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys } {
+        let root: str = std.os.temp_dir("/tmp", "blood-arm64-reap")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+
+        // spawn_worker_with_ino reaps both zero-exit and non-zero-exit children immediately.
+        let ok_script = "$root/ok.sh"
+        let ok_body = std.bytes.of_str("#!/bin/sh\necho \"$$$$\" >&3\nexit 0\n")
+        save_executable(ok_script, ok_body.view_of())?
+        let ok_pipe = blood.dev.open_cloexec_pipe()?
+        let ok_rfd = ok_pipe.read
+        let ok_wfd = ok_pipe.write
+        defer {
+            std.sys.close_raw(ok_rfd)
+            if ok_wfd >= 0i32 { std.sys.close_raw(ok_wfd) }
+        }
+        spawn_worker_with_ino(ok_wfd, ok_script, root, "$root/s", false, 1000i32, .None)?
+        std.sys.close_raw(ok_wfd)
+        ok_wfd = -1i32
+        let buf = std.bytes.Bytes.zeroed(64u64)
+        let n: u64 = { let part = buf.slice_mut(0u64, 64u64); std.sys.read_raw(ok_rfd, mut part) ?? 0u64 }
+        let ok_text = std.bytes.to_str(buf.view_range(0u64, n))?
+        let ok_pid = std.text.parse_u64(ok_text.trim())?.to_i32()
+        let st = std.sys.SpawnStatus { value: 0i32 }
+        assert match (try std.sys.ProcSys.wait(ok_pid, mut st, std.sys.WNOHANG)) {
+            .Err(e) => e.code == std.os.ECHILD,
+            .Ok(_) => false,
+        }
+
+        let fail_script = "$root/fail.sh"
+        let fail_body = std.bytes.of_str("#!/bin/sh\nexit 3\n")
+        save_executable(fail_script, fail_body.view_of())?
+        let fail_pipe = blood.dev.open_cloexec_pipe()?
+        defer { std.sys.close_raw(fail_pipe.read); std.sys.close_raw(fail_pipe.write) }
+        assert (try spawn_worker_with_ino(fail_pipe.write, fail_script, root, "$root/s", false, 1000i32, .None)) is .Err(.Io(_))
+
+        // start_worker_socket_with_idle unlinks the bound socket when spawn fails to detach cleanly.
+        let fail_sock = "$root/fail.sock"
+        assert (try start_worker_socket_with_idle(fail_script, root, fail_sock, false, 1000i32)) is .Err(.Io(_))
+        assert (try std.os.lstat(fail_sock)) is .Err
+
+        // dial_attempt classifies missing/stale sockets as Absent, live listener as Connected,
+        // and non-socket files as Failed; dial_or_start_with_idle does not unlink a Failed entry.
+        assert blood.dev.dial_worker_attempt("$root/missing.sock") == .Absent
+        assert blood.dev.dial_worker_with_backoff("$root/missing.sock") == .Absent
+        let sock = "$root/live.sock"
+        let listener: std.os.Fd = std.os.unix_listen(sock, 2)?
+        let conn = blood.dev.dial_worker_attempt(sock)
+        let .Connected(cfd) = conn else { std.os.close_quiet(move listener); return assert false }
+        std.sys.close_raw(cfd)
+        std.os.close_quiet(move listener)
+        assert blood.dev.dial_worker_attempt(sock) == .Absent
+
+        let plain = "$root/not-a-sock"
+        std.sys.Fs.write(plain, std.bytes.of_str("keep"))?
+        assert blood.dev.dial_worker_attempt(plain) is .Failed(_)
+        assert (try dial_or_start_with_idle(ok_script, root, plain, false, true, 1000i32)) is .Err(.Io(_))
+        assert std.sys.Fs.read(plain)? == [107u8, 101u8, 101u8, 112u8]
+        // A forced fresh start also refuses to unlink a non-socket path.
+        assert (try dial_or_start_with_idle(ok_script, root, plain, false, false, 1000i32)) is .Err(.Io(_))
+        assert std.sys.Fs.read(plain)? == [107u8, 101u8, 101u8, 112u8]
+
+        // One-shot endpoints use a distinct socket path from resident workers.
+        let dylib_file = "$root/$DEV_DYLIB"
+        std.sys.Fs.write(dylib_file, std.bytes.of_str("x"))?
+        let resident_path = worker_path_for(ok_script, root, false, false)?
+        let one_shot_path = worker_path_for(ok_script, root, false, true)?
+        assert resident_path != one_shot_path
+        assert worker_path_for(ok_script, root, true, false)? != resident_path
+    }
+}
+
+test "open_runtime_lock_bounded times out on contention, acquires after release, and rejects symlinked locks" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let base: str = std.os.temp_dir("/tmp", "blood-arm64-rtlock")?
+        defer { let _ = (try std.os.remove_all(base)).ok() }
+        let root: std.os.DirFd = std.os.DirFd.open_dir(base)?
+        defer std.os.DirFd.close_quiet(move root)
+        {
+            let first = open_runtime_lock_bounded(root, "held.lock", 1_000u64)?
+            defer blood.host.Lock.release(move first)
+            let contended = try {
+                let lfd = open_runtime_lock_bounded(root, "held.lock", 40u64)?
+                blood.host.Lock.release(move lfd)
+                false
+            } catch {
+                e => e is .Io(reason) && reason.contains("timed out"),
+            }
+            assert contended
+        }
+        let fresh = open_runtime_lock_bounded(root, "held.lock", 1_000u64)?
+        blood.host.Lock.release(move fresh)
+
+        let decoy = "$base/decoy"
+        std.sys.Fs.write(decoy, [9u8])?
+        std.os.symlinkat(decoy, root, "sym.lock")?
+        let rejected = try {
+            let lfd = open_runtime_lock_bounded(root, "sym.lock", 1_000u64)?
+            blood.host.Lock.release(move lfd)
+            false
+        } catch {
+            e => e is .Io(_),
+        }
+        assert rejected && std.sys.Fs.read(decoy)? == [9u8]
+    }
+}
+
+test "open_runtime_lock_bounded rejects non-leaf names without creating files" {
+    if std.os.target_os() > 1 { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let base = std.os.temp_dir("/tmp", "blood-arm64-lock-leaf")?
+        defer { let _ = (try std.os.remove_all(base)).ok() }
+        let nested = "$base/nested"
+        std.os.mkdir(nested, blood.dev.PRIVATE_DIR_CREATE_MODE)?
+        let root = std.os.DirFd.open_dir(nested)?
+        defer std.os.DirFd.close_quiet(move root)
+        let subdir = "$nested/sub"
+        std.os.mkdir(subdir, blood.dev.PRIVATE_DIR_CREATE_MODE)?
+        let escaped = "$base/escaped.lock"
+        let absolute = "$base/abs.lock"
+        let inner = "$subdir/inner.lock"
+        let bad_names = [
+            "", ".", "..", "../escaped.lock", "sub/inner.lock", "a/b",
+            "bad\0.lock", "aaaaaaaaaaaaaaaaaaaaaaaa/b.lock", absolute.clone(),
+        ]
+        for bad in move bad_names {
+            let rejected = try {
+                let lock_fd = open_runtime_lock_bounded(root, bad, 0u64)?
+                blood.host.Lock.release(move lock_fd)
+                false
+            } catch {
+                fault => fault is .Io(reason) && reason == "invalid runtime lock name",
+            }
+            assert rejected
+        }
+        assert (try std.sys.Fs.read(escaped)).is_err()
+        assert (try std.sys.Fs.read(absolute)).is_err()
+        assert (try std.sys.Fs.read(inner)).is_err()
+        assert (try std.sys.Fs.read("$nested/bad")).is_err()
+        let valid = open_runtime_lock_bounded(root, "ok.lock", 1_000u64)?
+        blood.host.Lock.release(move valid)
+    }
+}
+
+test "runtime_digest rejects symlinked files and hashes regular files" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let base: str = std.os.temp_dir("/tmp", "blood-arm64-digest")?
+        defer { let _ = (try std.os.remove_all(base)).ok() }
+        let real = "$base/real"
+        std.sys.Fs.write(real, std.bytes.of_str("x"))?
+        let root: std.os.DirFd = std.os.DirFd.open_dir(base)?
+        defer std.os.DirFd.close_quiet(move root)
+        std.os.symlinkat(real, root, "link")?
+        assert (try runtime_digest("$base/link")) is .Err(.Io(_))
+        assert runtime_digest(real)? == std.enc.hex_32(std.hash.blake3(std.bytes.of_str("x").view_of()))
+    }
+}
+
+priv fn shrink_sndbuf(fd: i32) needs { std.os.Libc } {
+    let sock: std.os.Fd = std.os.from_raw(fd)
+    let _ = try std.os.set_option(sock, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 4096i32)
+    let _ = std.os.into_raw(move sock)
+}
+
+test "send_reply_until hits the write deadline under backpressure and restores blocking mode" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "blood-arm64-bp")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move listener)
+        let client: std.os.Fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move client)
+        let server: std.os.Fd = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+        let sfd = server.borrow().raw_fd()
+        shrink_sndbuf(sfd)
+        let reply = blood.dev.WorkerReply {
+            pid: 3u32,
+            run_ns: 4u64,
+            results: [blood.dev.WorkerCaseResult {
+                status: 0,
+                stdout: std.bytes.Bytes.zeroed(4u64 * 1024u64 * 1024u64).into_vec(),
+                stderr: [],
+                timed_out: false,
+                elapsed_ms: 1u64,
+                truncated: false,
+            }],
+        }
+        let deadline = blood.dev.deadline_after_ms(50u64)
+        let t0 = std.rt.monotonic_ns()
+        let timed_out = try {
+            send_reply_until(sfd, reply, blood.dev.default_reply_limits(), deadline)?
+            false
+        } catch {
+            e => match e {
+                .Io(reason) => reason.contains("deadline"),
+                .InvalidIr(_) | .Unsupported(_) | .LayoutOverflow(_) => false,
+            }
+        }
+        assert timed_out
+        let t1 = std.rt.monotonic_ns()
+        let elapsed_ms = if t1 > t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+        assert elapsed_ms < 2_000u64
+        let flags: i32 = std.os.Libc.fcntl(sfd, std.os.F_GETFL, 0i32)?
+        assert (flags & std.os.O_NONBLOCK) == 0i32
+        let head: blood.dev.WorkerReplyHead = receive(client.borrow().raw_fd(), 500i32)?
+        assert head.pid == 3u32 && head.count == 1u64 && head.run_ns == 4u64
+    }
+}
+
+test "prepare_worker_socket_path accepts absent paths, rejects symlinks and non-ENOENT lstat errors" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let root: str = std.os.temp_dir("/tmp", "blood-arm64-sockprep")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        assert (try prepare_worker_socket_path(std.path.join(root, "absent"))) is .Ok
+        let target = std.path.join(root, "target")
+        std.sys.Fs.write(target, [107u8, 101u8, 101u8, 112u8])?
+        let link = std.path.join(root, "link")
+        std.os.symlink(target, link)?
+        assert (try prepare_worker_socket_path(link)) is .Err(.Io(_))
+        assert (try std.os.lstat(link)) is .Ok
+        assert std.sys.Fs.read(target)? == [107u8, 101u8, 101u8, 112u8]
+        assert std.sys.Fs.read(link)? == [107u8, 101u8, 101u8, 112u8]
+        let regular = std.path.join(root, "regular")
+        std.sys.Fs.write(regular, [1u8])?
+        let not_dir = match (try prepare_worker_socket_path("$regular/child")) {
+            .Ok(_) => false,
+            .Err(e) => match e {
+                .Io(reason) => reason.contains("errno"),
+                .InvalidIr(_) | .Unsupported(_) | .LayoutOverflow(_) => false,
+            },
+        }
+        assert not_dir
+    }
+}
+
+test "remaining_idle_ms_at keeps one monotonic deadline across retries" {
+    let (first, deadline) = remaining_idle_ms_at(1_000_000_000u64, .None, 50i32)
+    assert first == 50i32
+    let .Some(dl) = deadline else { return assert false }
+    assert dl == 1_050_000_000u64
+    let (shrunk, kept) = remaining_idle_ms_at(1_010_000_000u64, deadline, 50i32)
+    assert shrunk == 40i32 && kept == .Some(dl)
+    let (rounded, rounded_dl) = remaining_idle_ms_at(dl - 1u64, deadline, 50i32)
+    assert rounded == 1i32 && rounded_dl == .Some(dl)
+    let (clamped, clamped_dl) = remaining_idle_ms_at(1_000_000_000u64, .Some(std.u64.MAX), 50i32)
+    assert clamped == 50i32 && clamped_dl == .Some(std.u64.MAX)
+    let (expired, expired_dl) = remaining_idle_ms_at(dl, deadline, 50i32)
+    assert expired == 0i32 && expired_dl == .Some(dl)
+    let (past, past_dl) = remaining_idle_ms_at(dl + 1u64, deadline, 50i32)
+    assert past == 0i32 && past_dl == .Some(dl)
+    let (infinite, infinite_dl) = remaining_idle_ms_at(5u64, .None, -1i32)
+    assert infinite == -1i32 && infinite_dl is .None
+    let (zero, zero_dl) = remaining_idle_ms_at(5u64, .Some(dl), 0i32)
+    assert zero == 0i32 && zero_dl == .Some(dl)
+}
+
+test "normalize_worker_rpath trims trailing slashes and stat_worker_exe follows regular files" {
+    assert normalize_worker_rpath("") is .None
+    assert normalize_worker_rpath("/") is .None
+    assert normalize_worker_rpath("///") is .None
+    assert normalize_worker_rpath("/a/b") == .Some("/a/b")
+    assert normalize_worker_rpath("/a/b/") == .Some("/a/b")
+    assert normalize_worker_rpath("/a/b///") == .Some("/a/b")
+
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let root: str = std.os.temp_dir("/tmp", "blood-arm64-wcomp")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let target = std.path.join(root, "target")
+        std.sys.Fs.write(target, [107u8, 101u8, 101u8, 112u8])?
+        let target_st = std.sys.Fs.lstat(target)?
+        let link = std.path.join(root, "link")
+        std.os.symlink(target, link)?
+        let followed = stat_worker_exe(link)?
+        assert followed.kind is .File
+            && followed.len == 4u64 && followed.inode == target_st.inode
+        let dangling = std.path.join(root, "dangling")
+        std.os.symlink(std.path.join(root, "missing"), dangling)?
+        assert (try stat_worker_exe(dangling)) is .Err(.Io(_))
+        let dir = std.path.join(root, "dir")
+        std.sys.Fs.make_dir_all(dir)?
+        assert (try stat_worker_exe(dir)) is .Err(.Io(_))
+        let reg = std.path.join(root, "regular")
+        std.sys.Fs.write(reg, [1u8])?
+        let st = stat_worker_exe(reg)?
+        assert st.kind is .File && st.len == 1u64
+    }
+}
+
+priv fn assert_jobs_declined(
+    move res: Result<blood.host.Lock, RunWorkerResult>,
+    needle: str,
+) needs { std.sys.Fs } {
+    match move res {
+        .Err(.Declined(why)) => assert why.contains(needle)
+        .Err(_) => assert false
+        .Ok(lock) => { blood.host.Lock.release(move lock); assert false }
+    }
+}
+
+test "rpath validation rejects empty, dot, relative, NUL, and oversize segments in both helpers" {
+    for bad in [
+        "", "/", "///", "relative", "a/b", "/a//b", "/a/.", "/a/..",
+        "/a/./b", "/a/../b", "/a/./", "/a/../", "/bad\0rpath", "/./a", "/../a",
+    ] {
+        assert normalize_worker_rpath(bad) is .None
+        if !bad.is_empty() {
+            assert (try import_plan([], bad)) is .Err(.InvalidIr(_))
+        }
+    }
+    assert (try import_plan([], "/a/b/")) is .Err(.InvalidIr(_))
+    assert normalize_worker_rpath("/a/b/") == .Some("/a/b")
+    assert normalize_worker_rpath("/a/..hidden/b.c") == .Some("/a/..hidden/b.c")
+    assert (try import_plan([], "/a/..hidden/b.c")) is .Ok(_)
+
+    let exact_ok: str = "/"
+    for _ in 0u64..1022u64 { exact_ok.push("a") }
+    assert exact_ok.len() == 1023u64
+    assert normalize_worker_rpath(exact_ok) == .Some(exact_ok.clone())
+    assert (try import_plan([], exact_ok)) is .Ok(_)
+
+    let trailing_over = "$exact_ok/"
+    assert trailing_over.len() == 1024u64
+    assert normalize_worker_rpath(trailing_over) is .None
+    assert (try import_plan([], trailing_over)) is .Err(.InvalidIr(_))
+}
+
+test "acquire_jobs_lock and stat_worker_dylib pin 0700 dirs and reject symlinks and loose modes" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let base = std.os.temp_dir("/tmp", "blood-arm64-rpath")?
+        defer { let _ = (try std.os.remove_all(base)).ok() }
+        let cache = "$base/cache"
+        let rpath = "$cache/prov"
+        std.os.mkdir(cache, blood.dev.PRIVATE_DIR_CREATE_MODE)?
+        std.os.mkdir(rpath, blood.dev.PRIVATE_DIR_CREATE_MODE)?
+
+        // Reject malformed, relative, and dot-segment paths without creating files.
+        for bad in [
+            "", "rel.jobs.lock", "/a//b.lock", "$cache/./x.lock",
+            "$cache/../x.lock", "$cache/",
+        ] {
+            assert_jobs_declined(acquire_jobs_lock(bad, 0u64), "invalid worker lock path")
+        }
+        assert !std.sys.Fs.exists("$base/x.lock")?
+        assert !std.sys.Fs.exists("$cache/x.lock")?
+
+        // Clean lock: no group/other/exec bits, at least one owner rw bit; after fchmod
+        // 0o600u32, a contended acquire at 0u64 declines with "worker lock busy".
+        let lock_path = "$rpath.jobs.lock"
+        {
+            let held = match acquire_jobs_lock(lock_path, 0u64) {
+                .Ok(fd) => move fd
+                .Err(_) => { assert false; return }
+            }
+            defer blood.host.Lock.release(move held)
+            let lst = std.os.lstat(lock_path)?
+            assert (std.sys.stat_mode(lst) & 0xf000u16) == 0x8000u16
+            let perm = std.sys.stat_mode(lst).to_u32() & 0o777u32
+            assert (perm & 0o177u32) == 0u32 && (perm & 0o600u32) != 0u32
+            {
+                let mfd = std.os.open(lock_path, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+                defer std.os.close_quiet(move mfd)
+                std.os.fchmod(mfd.borrow().raw_fd(), 0o600u32)?
+            }
+            match acquire_jobs_lock(lock_path, 0u64) {
+                .Err(.Declined(why)) => assert why == "worker lock busy"
+                .Err(_) => assert false
+                .Ok(fd) => { blood.host.Lock.release(move fd); assert false }
+            }
+        }
+
+        // Group-writable lock, symlink lock, symlink parent, and 0o750 parent decline.
+        {
+            let lfd = std.os.open(lock_path, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+            defer std.os.close_quiet(move lfd)
+            std.os.fchmod(lfd.borrow().raw_fd(), 0o620u32)?
+            assert_jobs_declined(acquire_jobs_lock(lock_path, 0u64), "not a private worker lock")
+            if std.os.current_euid() is .Some(uid) && uid != 0u32 {
+                std.os.fchmod(lfd.borrow().raw_fd(), 0o400u32)?
+                assert_jobs_declined(acquire_jobs_lock(lock_path, 0u64), "worker lock:")
+            }
+            std.os.fchmod(lfd.borrow().raw_fd(), 0o600u32)?
+        }
+
+        let sym_lock = "$cache/sym.jobs.lock"
+        std.os.symlink(lock_path, sym_lock)?
+        assert_jobs_declined(acquire_jobs_lock(sym_lock, 0u64), "open worker lock")
+
+        let sock_lock = "$cache/sock.jobs.lock"
+        {
+            let sfd: std.os.Fd = std.os.unix_listen(sock_lock, 1)?
+            defer std.os.close_quiet(move sfd)
+            assert_jobs_declined(acquire_jobs_lock(sock_lock, 0u64), "worker lock")
+        }
+
+        let link_cache = "$base/link-cache"
+        std.os.symlink(cache, link_cache)?
+        assert_jobs_declined(acquire_jobs_lock("$link_cache/p.jobs.lock", 0u64), "0700")
+
+        {
+            let cdfd = open_private_dir(cache)?
+            defer std.os.DirFd.close_quiet(move cdfd)
+            std.os.fchmod(cdfd.raw_fd(), 0o750u32)?
+            defer { let _ = try std.os.fchmod(cdfd.raw_fd(), blood.dev.PRIVATE_DIR_CREATE_MODE) }
+            assert_jobs_declined(acquire_jobs_lock(lock_path, 0u64), "0700")
+        }
+
+        // stat_worker_dylib accepts a private regular dylib and rejects loose, dir, or symlink.
+        let dylib = "$rpath/$DEV_DYLIB"
+        std.sys.Fs.write(dylib, std.bytes.of_str("dy"))?
+        let st = stat_worker_dylib(rpath)?
+        assert st.len == 2u64
+        {
+            let dfd = std.os.open(dylib, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+            defer std.os.close_quiet(move dfd)
+            std.os.fchmod(dfd.borrow().raw_fd(), 0o620u32)?
+            assert (try stat_worker_dylib(rpath)) is .Err(.Io(_))
+            std.os.fchmod(dfd.borrow().raw_fd(), 0o600u32)?
+        }
+
+        {
+            let rdfd = open_private_dir(rpath)?
+            defer std.os.DirFd.close_quiet(move rdfd)
+            std.os.fchmod(rdfd.raw_fd(), 0o750u32)?
+            defer { let _ = try std.os.fchmod(rdfd.raw_fd(), blood.dev.PRIVATE_DIR_CREATE_MODE) }
+            assert (try stat_worker_dylib(rpath)) is .Err(.Io(_))
+        }
+
+        let real_dy = "$base/real.dylib"
+        std.sys.Fs.rename(dylib, real_dy)?
+        std.os.symlink(real_dy, dylib)?
+        assert (try stat_worker_dylib(rpath)) is .Err(.Io(_))
+        std.sys.Fs.remove(dylib)?
+        std.os.mkdir(dylib, blood.dev.PRIVATE_DIR_CREATE_MODE)?
+        assert (try stat_worker_dylib(rpath)) is .Err(.Io(_))
+    }
+}

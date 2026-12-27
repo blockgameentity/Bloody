@@ -1,0 +1,526 @@
+/// Slot occupancy, hole pool, and hole-tracking helpers for `plan/slots.blood`,
+/// extracted mechanically into cohesive sibling files with no behavior changes.
+namespace blood.own;
+
+priv fn plan_state_same(a: compiler.SlotState, b: compiler.SlotState) -> bool {
+    match (a, b) {
+        (compiler.SlotState.Uninit, compiler.SlotState.Uninit) => true
+        (compiler.SlotState.Init, compiler.SlotState.Init) => true
+        (compiler.SlotState.Maybe, compiler.SlotState.Maybe) => true
+        _ => false
+    }
+}
+
+/// What a slot holds on entry, the verifier's `own_start_state`: every parameter full.
+priv fn plan_start_state(kind: compiler.BirSlotKind) -> compiler.SlotState {
+    match kind {
+        compiler.BirSlotKind.ParamValue | compiler.BirSlotKind.ParamSink
+        | compiler.BirSlotKind.ParamBorrow | compiler.BirSlotKind.ParamInout => compiler.SlotState.Init
+        _ => compiler.SlotState.Uninit
+    }
+}
+
+priv fn plan_steps_prefix(a: Vec<blood.cfg.Step>, b: Vec<blood.cfg.Step>) -> bool {
+    if a.len() > b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { break false } } else { true }
+}
+
+/// A path through fields and variants only: the slot's own storage, which holes track.
+priv fn plan_direct(steps: Vec<blood.cfg.Step>) -> bool {
+    for step in steps { if !(step is blood.cfg.Step.Field || step is blood.cfg.Step.VariantField || step is blood.cfg.Step.UnionField) { break false } } else { true }
+}
+
+/// Resolves the enum row and variant index of `variant` on `base_ty`, when in range.
+priv fn plan_enum_variant_at(m: compiler.BirModule, memo: compiler.AbiMemo, base_ty: u32, variant: u32) -> Option<(u64, u64)> {
+    if base_ty.to_u64() >= m.types.len() { return .None }
+    match m.types[base_ty.to_u64()] {
+        compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(memo, def) {
+            .Some(ei) => {
+                let e = ei.to_u64()
+                let vi = variant.to_u64()
+                if vi < m.enums[e].variants.len() { .Some((e, vi)) } else { .None }
+            }
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn plan_step_ty_memo(m: compiler.BirModule, memo: compiler.AbiMemo, base_ty: u32, step: blood.cfg.Step) -> Option<u32> {
+    if base_ty.to_u64() >= m.types.len() { return .None }
+    match step {
+        blood.cfg.Step.Field { index } | blood.cfg.Step.UnionField { index } => match m.types[base_ty.to_u64()] {
+            compiler.BirTypeNode.Tuple { items } => if index.to_u64() < items.len() { .Some(items[index.to_u64()]) } else { .None }
+            compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(memo, def) {
+                .Some(si) => if index.to_u64() < m.structs[si.to_u64()].fields.len() { .Some(m.structs[si.to_u64()].fields[index.to_u64()].ty) } else { .None }
+                .None => .None
+            }
+            _ => .None
+        }
+        blood.cfg.Step.VariantField { variant, index } => {
+            let .Some((e, vi)) = plan_enum_variant_at(m, memo, base_ty, variant) else { return .None }
+            let fi = index.to_u64()
+            if fi < m.enums[e].variants[vi].fields.len() { .Some(m.enums[e].variants[vi].fields[fi].ty) } else { .None }
+        }
+        blood.cfg.Step.Element { .. } | blood.cfg.Step.Deref => .None
+    }
+}
+
+priv fn plan_path_ty_memo(m: compiler.BirModule, memo: compiler.AbiMemo, root_ty: u32, steps: [blood.cfg.Step]) -> Option<u32> {
+    let ty = root_ty
+    for step in steps {
+        let .Some(next) = plan_step_ty_memo(m, memo, ty, step) else { return .None }
+        ty = next
+    }
+    .Some(ty)
+}
+
+priv fn plan_path_tys_into(m: compiler.BirModule, memo: compiler.AbiMemo, root_ty: u32, steps: [blood.cfg.Step], mut out_tys: Vec<u32>) -> Option<u32> {
+    out_tys.clear()
+    let ty = root_ty
+    for step in steps {
+        out_tys.push(ty)
+        let .Some(next) = plan_step_ty_memo(m, memo, ty, step) else { return .None }
+        ty = next
+    }
+    .Some(ty)
+}
+
+/// Whether the place at `steps` owns storage a drop frees: the only kind of hole that has to
+/// be zeroed.
+priv fn plan_owning_at_memo(m: compiler.BirModule, mut memo: compiler.AbiMemo, root_ty: u32, steps: [blood.cfg.Step]) -> bool {
+    match plan_path_ty_memo(m, memo, root_ty, steps) {
+        .Some(value) => value.to_u64() < m.types.len() && compiler.owns_buf(m, value, mut memo)
+        .None => false
+    }
+}
+
+priv fn plan_slot_has_owning_hole(m: compiler.BirModule, mut memo: compiler.AbiMemo, pool: PlanHolePool, root_ty: u32, set_id: u32) -> bool {
+    if set_id == 0u32 { return false }
+    let si = (set_id - 1u32).to_u64()
+    let off = pool.set_off[si]
+    let len = pool.set_len[si]
+    for k in 0..len {
+        let pi = pool.set_elems[off + k].to_u64()
+        let poff = pool.path_off[pi]
+        let plen = pool.path_len[pi]
+        if plan_owning_at_memo(m, mut memo, root_ty, pool.path_steps.view_of()[poff..poff + plen]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn plan_pure_owning(m: compiler.BirModule, mut memo: compiler.AbiMemo, mut w: PlanWalk, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    if w.pure_owning.get_cloned(ty) is .Some(cached) { return cached }
+    let ans = blood.prove.own_pure_owning(m, mut memo, ty, 0)
+    w.pure_owning.insert(ty, ans)
+    ans
+}
+
+@inline
+priv fn plan_count_owned_children(m: compiler.BirModule, mut memo: compiler.AbiMemo, lin: Vec<u8>, n: u64, child_ty: |u64| -> u32) -> Option<u64> {
+    let ntypes = m.types.len()
+    let count: u64 = 0
+    for k in 0..n {
+        let fty = child_ty(k)
+        if fty.to_u64() >= ntypes { return .None }
+        if blood.prove.owns_or_linear(m, mut memo, lin, fty) { count += 1 }
+    }
+    .Some(count)
+}
+
+priv fn plan_compute_field_count(m: compiler.BirModule, mut memo: compiler.AbiMemo, lin: Vec<u8>, parent_ty: u32) -> Option<u64> {
+    match m.types[parent_ty.to_u64()] {
+        compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(memo, def) {
+            .Some(si) => {
+                let s = si.to_u64()
+                let nf = m.structs[s].fields.len()
+                plan_count_owned_children(m, mut memo, lin, nf, |k: u64| -> u32 { m.structs[s].fields[k].ty })
+            }
+            .None => .None
+        }
+        compiler.BirTypeNode.Tuple { items } => {
+            let nf = items.len()
+            plan_count_owned_children(m, mut memo, lin, nf, |k: u64| -> u32 { items[k] })
+        }
+        _ => .None
+    }
+}
+
+priv fn plan_compute_variant_count(m: compiler.BirModule, mut memo: compiler.AbiMemo, lin: Vec<u8>, parent_ty: u32, variant: u32) -> Option<u64> {
+    let .Some((e, vi)) = plan_enum_variant_at(m, memo, parent_ty, variant) else { return .None }
+    let nf = m.enums[e].variants[vi].fields.len()
+    plan_count_owned_children(m, mut memo, lin, nf, |k: u64| -> u32 { m.enums[e].variants[vi].fields[k].ty })
+}
+
+/// Number of counted children of `parent_ty` under `step`'s struct, tuple or variant, cached
+/// per `(parent_ty, variant)`. Returns `None` whenever the module cannot name every child type.
+priv fn plan_counted_child_count(m: compiler.BirModule, mut memo: compiler.AbiMemo, mut w: PlanWalk, parent_ty: u32, step: blood.cfg.Step) -> Option<u64> {
+    if parent_ty.to_u64() >= m.types.len() { return .None }
+    match step {
+        blood.cfg.Step.Field { .. } => {
+            if w.field_counts.get_cloned(parent_ty) is .Some(cached) { return cached }
+            let ans = plan_compute_field_count(m, mut memo, w.lin, parent_ty)
+            w.field_counts.insert(parent_ty, ans)
+            ans
+        }
+        blood.cfg.Step.VariantField { variant, .. } => {
+            let key = (parent_ty.to_u64() << 32) | variant.to_u64()
+            if w.variant_counts.get_cloned(key) is .Some(cached) { return cached }
+            let ans = plan_compute_variant_count(m, mut memo, w.lin, parent_ty, variant)
+            w.variant_counts.insert(key, ans)
+            ans
+        }
+        blood.cfg.Step.Element { .. } | blood.cfg.Step.Deref | blood.cfg.Step.UnionField { .. } => .None
+    }
+}
+
+priv fn plan_child_is_counted(m: compiler.BirModule, mut memo: compiler.AbiMemo, lin: Vec<u8>, parent_ty: u32, child: blood.cfg.Step) -> bool {
+    match plan_step_ty_memo(m, memo, parent_ty, child) {
+        .Some(fty) => blood.prove.owns_or_linear(m, mut memo, lin, fty)
+        .None => false
+    }
+}
+
+/// Whether all `needed` counted children of `(parent_ty, step)` under `parent` are covered by
+/// `set_id` together with `parent ++ [step]`. Uses binary-search bounds over the sorted
+/// prefix-free hole set so incomplete parents fail in `O(log |set|)`.
+priv fn plan_all_kids_covered(m: compiler.BirModule, mut memo: compiler.AbiMemo, w: PlanWalk, set_id: u32, parent_ty: u32, parent: [blood.cfg.Step], step: blood.cfg.Step, needed: u64) -> bool {
+    if plan_pool_in_holes(w.pool, set_id, parent) { return true }
+    let need = needed
+    let d = parent.len()
+    let (tag, match_variant, variant) = match step {
+        blood.cfg.Step.VariantField { variant: v, .. } => (1u8, true, v)
+        blood.cfg.Step.Field { .. } => (0u8, false, 0u32)
+        blood.cfg.Step.Element { .. } | blood.cfg.Step.Deref | blood.cfg.Step.UnionField { .. } => return false
+    }
+    let off: u64 = 0
+    let lo: u64 = 0
+    let hi: u64 = 0
+    if set_id != 0u32 {
+        let si = (set_id - 1u32).to_u64()
+        off = w.pool.set_off[si]
+        let len = w.pool.set_len[si]
+        lo = plan_pool_bound_kind(w.pool, off, len, parent, tag, match_variant, variant, false)
+        hi = plan_pool_bound_kind(w.pool, off, len, parent, tag, match_variant, variant, true)
+    }
+    if (hi - lo) + 1 < need { return false }
+    let count: u64 = 0
+    let saw_extra = false
+    for i in lo..hi {
+        let pi = w.pool.set_elems[off + i].to_u64()
+        if w.pool.path_len[pi] == d + 1 {
+            let cs = w.pool.path_steps[w.pool.path_off[pi] + d]
+            if plan_child_is_counted(m, mut memo, w.lin, parent_ty, cs) {
+                count += 1
+                if cs == step { saw_extra = true }
+            }
+        }
+    }
+    if !saw_extra && plan_child_is_counted(m, mut memo, w.lin, parent_ty, step) {
+        count += 1
+    }
+    count >= need
+}
+
+/// Widens a counted hole placed at `steps` against `set_id` using prefix types already filled
+/// in `w.scratch_tys`. Returns `None` when widening reaches the slot itself (`depth == 0`),
+/// otherwise `Some(top_len)` where the hole comes to rest.
+priv fn plan_widen_len(m: compiler.BirModule, mut memo: compiler.AbiMemo, mut w: PlanWalk, set_id: u32, steps: [blood.cfg.Step]) -> Option<u64> {
+    let top_len = steps.len()
+    for rev in 0..steps.len() {
+        let depth = steps.len() - rev - 1
+        let step = steps[depth]
+        let parent_ty = w.scratch_tys[depth]
+        if !(step is blood.cfg.Step.UnionField) {
+            let .Some(needed) = plan_counted_child_count(m, mut memo, mut w, parent_ty, step) else { break }
+            if !plan_all_kids_covered(m, mut memo, w, set_id, parent_ty, steps[0..depth], step, needed) { break }
+        }
+        if depth == 0 { return .None }
+        top_len = depth
+    }
+    .Some(top_len)
+}
+
+/// Remember `slot`'s state before the current step changes it.
+priv fn plan_touch(mut w: PlanWalk, occ: PlanOcc, slot: u32) {
+    for t in w.touched { if t.slot == slot { return } }
+    w.touched.push(compiler.SlotChange { slot, state: occ.states[slot.to_u64()] })
+}
+
+/// The step's slot flips, sorted by slot: exactly the changes the verifier's walk makes.
+priv fn plan_changes(occ: PlanOcc, w: PlanWalk) -> Vec<compiler.SlotChange> {
+    let out: Vec<compiler.SlotChange> = []
+    for t in w.touched {
+        let now = occ.states[t.slot.to_u64()]
+        if !plan_state_same(t.state, now) { out.push(compiler.SlotChange { slot: t.slot, state: now }) }
+    }
+    out.sort_by(|a: compiler.SlotChange, b: compiler.SlotChange| -> Ordering { a.slot.cmp(b.slot) })
+    out
+}
+
+/// A move or drop out of `steps`, the verifier's `own_add_hole`: the place becomes a hole, a
+/// parent whose counted children are all holes becomes one, and a slot with every counted child
+/// gone holds nothing. A slot with a hole over storage must be zeroed so codegen can free around
+/// it; a hole over a linear part that owns none (a moved-out `Fd`) leaves bytes no drop reads.
+priv fn plan_add_hole(m: compiler.BirModule, mut memo: compiler.AbiMemo, mut occ: PlanOcc, mut w: PlanWalk, slot: u32, steps: Vec<blood.cfg.Step>) fails { blood.Unsupported } {
+    let si = slot.to_u64()
+    let root_ty = w.slot_tys[si]
+    let slice = steps.view_of()
+    let .Some(at_ty) = plan_resolve_path(m, mut memo, mut w, root_ty, slice) else { return }
+    if !w.lending[si] && at_ty.to_u64() < m.types.len() && compiler.owns_buf(m, at_ty, mut memo) { w.zero[si] = true }
+    let cur_id = plan_hole_id(occ, si)
+    match plan_widen_len(m, mut memo, mut w, cur_id, slice) {
+        .None => {
+            plan_set_hole_id(mut occ, si, 0u32)
+            // A take of the last *common* field can leave a sibling on one incoming path.
+            // Keep the zeroed slot in the cleanup set until it is replaced or returned.
+            if plan_mixed(occ, si) && compiler.owns_buf(m, root_ty, mut memo) {
+                occ.states[si] = compiler.SlotState.Maybe
+                w.zero[si] = true
+            } else { occ.states[si] = compiler.SlotState.Uninit }
+            plan_set_mixed(mut occ, si, false)
+        }
+        .Some(top_len) => {
+            let pid = plan_pool_intern_slice(mut w.pool, slice[0..top_len])?
+            let new_id = plan_pool_insert_pid(mut w.pool, cur_id, pid)?
+            if new_id != cur_id { plan_set_hole_id(mut occ, si, new_id) }
+        }
+    }
+}
+
+priv fn plan_clear_record_sibling(m: compiler.BirModule, mut memo: compiler.AbiMemo, mut w: PlanWalk, cur_id: u32, si: u64, j: u64, fty: u32, k: u64, mut pending: Vec<u32>) fails { blood.Unsupported } {
+    if !blood.prove.owns_or_linear(m, mut memo, w.lin, fty) { return }
+    if k > std.u32.MAX.to_u64() { fail plan_invalid() }
+    w.scratch_steps[j] = blood.cfg.Step.Field { index: k.to_u32() }
+    if cur_id != 0u32 && plan_pool_in_holes(w.pool, cur_id, w.scratch_steps.view_of()[0..j + 1]) { return }
+    let pid = plan_pool_intern_slice(mut w.pool, w.scratch_steps.view_of()[0..j + 1])?
+    pending.push(pid)
+    if !w.lending[si] && compiler.owns_buf(m, fty, mut memo) { w.zero[si] = true }
+}
+
+/// Resolves the type at `steps`, filling `w.scratch_tys` with each prefix type, and admits
+/// only places that own storage or are linear.
+@inline
+priv fn plan_resolve_path(m: compiler.BirModule, mut memo: compiler.AbiMemo, mut w: PlanWalk, root_ty: u32, steps: [blood.cfg.Step]) -> Option<u32> {
+    let .Some(at_ty) = plan_path_tys_into(m, memo, root_ty, steps, mut w.scratch_tys) else { return .None }
+    if !blood.prove.owns_or_linear(m, mut memo, w.lin, at_ty) { return .None }
+    .Some(at_ty)
+}
+
+priv fn plan_clear_record_siblings(m: compiler.BirModule, mut memo: compiler.AbiMemo, mut w: PlanWalk, cur: u32, si: u64, j: u64, skip: u64, n: u64, child_ty: |u64| -> u32, mut pending: Vec<u32>) -> bool fails { blood.Unsupported } {
+    let ntypes = m.types.len()
+    for k in 0..n {
+        if child_ty(k).to_u64() >= ntypes { return false }
+    }
+    for k in 0..n {
+        if k != skip {
+            plan_clear_record_sibling(m, mut memo, mut w, cur, si, j, child_ty(k), k, mut pending)?
+        }
+    }
+    true
+}
+
+/// A store into `steps`, the verifier's `own_clear_hole`: holes at or under the place fill, and
+/// the counted siblings along the path from the hole that covered it (or from the empty slot,
+/// `from_empty`) stay holes.
+priv fn plan_clear_hole(m: compiler.BirModule, mut memo: compiler.AbiMemo, mut occ: PlanOcc, mut w: PlanWalk, slot: u32, steps: Vec<blood.cfg.Step>, from_empty: bool) fails { blood.Unsupported } {
+    let si = slot.to_u64()
+    let slice = steps.view_of()
+    let .Some(at_ty) = plan_resolve_path(m, mut memo, mut w, w.slot_tys[si], slice) else { return }
+    let old_id = plan_hole_id(occ, si)
+    let cur = plan_pool_drop_prefix(mut w.pool, old_id, slice)?
+    if cur != old_id { plan_set_hole_id(mut occ, si, cur) }
+    defer { if plan_mixed(occ, si) && plan_hole_id(occ, si) == 0u32 { plan_set_mixed(mut occ, si, false) } }
+    let cover_len: u64 = 0
+    if !from_empty {
+        let .Some(cover_pid) = plan_pool_find_cover(w.pool, cur, slice) else { return }
+        cover_len = w.pool.path_len[cover_pid.to_u64()]
+        cur = plan_pool_remove_exact(mut w.pool, cur, cover_pid)?
+        plan_set_hole_id(mut occ, si, cur)
+    }
+    w.scratch_steps.clear()
+    for s in steps { w.scratch_steps.push(s) }
+    let pending: Vec<u32> = []
+    let ntypes = m.types.len()
+    for j in cover_len..steps.len() {
+        let blood.cfg.Step.Field { index: skip_idx } = steps[j] else { break }
+        let parent_ty = w.scratch_tys[j]
+        if parent_ty.to_u64() >= ntypes { break }
+        let skip = skip_idx.to_u64()
+        let ok = match m.types[parent_ty.to_u64()] {
+            compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(memo, def) {
+                .Some(srow) => {
+                    let s = srow.to_u64()
+                    let nf = m.structs[s].fields.len()
+                    plan_clear_record_siblings(m, mut memo, mut w, cur, si, j, skip, nf, |k: u64| -> u32 { m.structs[s].fields[k].ty }, mut pending)?
+                }
+                .None => false
+            }
+            compiler.BirTypeNode.Tuple { items } => {
+                let nf = items.len()
+                plan_clear_record_siblings(m, mut memo, mut w, cur, si, j, skip, nf, |k: u64| -> u32 { items[k] }, mut pending)?
+            }
+            _ => false
+        }
+        w.scratch_steps[j] = steps[j]
+        if !ok { break }
+    }
+    if pending.len() > 0 {
+        pending.sort_by(|a: u32, b: u32| -> Ordering { plan_pool_pids_cmp(w.pool, a, b) })
+        let merged = plan_pool_union_sorted(mut w.pool, cur, pending.view_of())?
+        plan_set_hole_id(mut occ, si, merged)
+    }
+}
+
+/// Clears `slot`'s holes and mixed flag and records its whole-slot `state`.
+priv fn plan_set_whole(mut occ: PlanOcc, mut w: PlanWalk, slot: u32, state: compiler.SlotState) {
+    plan_touch(mut w, occ, slot)
+    let si = slot.to_u64()
+    plan_set_hole_id(mut occ, si, 0u32)
+    plan_set_mixed(mut occ, si, false)
+    occ.states[si] = state
+}
+
+/// The slot holds nothing: a whole move, a whole drop, a staged drop.
+priv fn plan_empty(mut occ: PlanOcc, mut w: PlanWalk, slot: u32) {
+    plan_set_whole(mut occ, mut w, slot, compiler.SlotState.Uninit)
+}
+
+/// The slot holds a whole value: a staged fill or a defined local.
+priv fn plan_full(mut occ: PlanOcc, mut w: PlanWalk, slot: u32) {
+    plan_set_whole(mut occ, mut w, slot, compiler.SlotState.Init)
+}
+
+/// A move out of `steps`. One through an index or deref leaves the slot's own storage alone.
+priv fn plan_take(m: compiler.BirModule, mut memo: compiler.AbiMemo, mut occ: PlanOcc, mut w: PlanWalk, slot: u32, steps: Vec<blood.cfg.Step>) fails { blood.Unsupported } {
+    if steps.len() == 0 { plan_empty(mut occ, mut w, slot); return }
+    if !plan_direct(steps) { return }
+    plan_touch(mut w, occ, slot)
+    plan_add_hole(m, mut memo, mut occ, mut w, slot, steps)?
+}
+
+
+priv fn plan_hole_top_fast(m: compiler.BirModule, mut memo: compiler.AbiMemo, mut w: PlanWalk, set_id: u32, root_ty: u32, steps: [blood.cfg.Step]) -> Option<(u64, u32)> {
+    let .Some(at_ty) = plan_path_tys_into(m, memo, root_ty, steps, mut w.scratch_tys) else { return .None }
+    if !blood.prove.owns_or_linear(m, mut memo, w.lin, at_ty) { return .None }
+    let .Some(top_len) = plan_widen_len(m, mut memo, mut w, set_id, steps) else { return .None }
+    let top_ty = if top_len < steps.len() { w.scratch_tys[top_len] } else { at_ty }
+    .Some((top_len, top_ty))
+}
+
+/// Whether a planned `DropKind.Value` or `DropKind.Shell` drop applies at the current state.
+/// A lending slot owns nothing. `emit_bir` writes no drop flag, and `verify_bir_own` checks each
+/// value or linear-shell drop on every partial walk of its fixpoint, so `plan_drop_applies` runs
+/// a whole-slot `Value`/`Shell` drop only when every path leaves the slot `SlotState.Init`: an
+/// `owns_buf` slot only `SlotState.Maybe` full (a loop local live keeps across the back edge and
+/// drops at the loop's exit, Judge #2's 565) sets `needs_zero` and waits for the next store or
+/// return, while a non-owning `Maybe` slot needs no stack zeroing (`plan_drops_at` separately
+/// admits no-free `DropKind.ScopeEnd` markers on non-linear `Maybe` non-owning lenders to reset
+/// them to `Uninit`). A projected drop needs its slot full and the place clear of holes, and must
+/// not leave a hole over plain data: the verifier widens a hole to a parent whose owning children
+/// are all holes, so after `r.span.path` drops, a read of `r.span.start` reads the hole (Judge
+/// #2's `call_test_site` UseUninit). Such a drop waits for the slot's own drop or the return.
+/// A skipped drop never leaks past the slot: what stays full is freed with it.
+priv fn plan_drop_applies(m: compiler.BirModule, mut memo: compiler.AbiMemo, occ: PlanOcc, mut w: PlanWalk, slot: u32, steps: Vec<blood.cfg.Step>) -> bool {
+    let si = slot.to_u64()
+    if w.lending[si] || !(occ.states[si] is compiler.SlotState.Init) { return false }
+    if steps.len() == 0 || !plan_direct(steps) { return true }
+    let set_id = plan_hole_id(occ, si)
+    let slice = steps.view_of()
+    if plan_pool_hits_hole(w.pool, set_id, slice) { return false }
+    let root_ty = w.slot_tys[si]
+    match plan_hole_top_fast(m, mut memo, mut w, set_id, root_ty, slice) {
+        .Some((_, ty)) => plan_pure_owning(m, mut memo, mut w, ty)
+        .None => true
+    }
+}
+
+/// Whether a drop that would run must wait for good: it empties the slot by its holes (the
+/// verifier widens a hole whose siblings are all holes up to the slot), but the slot's holes
+/// differ by path, so on a path that still holds a sibling it empties nothing and that sibling
+/// leaks (`inst_collect_symbols`' row `b`, its `targets` moved out on some paths only). The slot
+/// keeps what it holds, zeroed where it is a hole, and the return frees it whole.
+priv fn plan_drop_waits(m: compiler.BirModule, mut memo: compiler.AbiMemo, occ: PlanOcc, mut w: PlanWalk, slot: u32, steps: Vec<blood.cfg.Step>) -> bool {
+    let si = slot.to_u64()
+    if steps.len() == 0 || !plan_mixed(occ, si) { return false }
+    let root_ty = w.slot_tys[si]
+    let slice = steps.view_of()
+    plan_owning_at_memo(m, mut memo, root_ty, slice)
+        && plan_hole_top_fast(m, mut memo, mut w, plan_hole_id(occ, si), root_ty, slice) is .None
+}
+
+/// A store into `steps`, with the action `emit_bir` writes when the value is counted and the slot
+/// owns (`owned`): into an empty place a `Fill`, over a full one a `Replace`, over a whole slot
+/// only maybe full a zeroed `Replace` with no ownership op (`maybe`). The answer is read from the
+/// state the store meets, after any drop before it (AGY #1). Through an index the slot stays full
+/// and the old element is replaced in place (Probe B's refill).
+priv fn plan_store(m: compiler.BirModule, mut memo: compiler.AbiMemo, mut occ: PlanOcc, mut w: PlanWalk, slot: u32, steps: Vec<blood.cfg.Step>, owned: bool) -> (blood.cfg.StoreAction, bool) fails { blood.Unsupported } {
+    let si = slot.to_u64()
+    let st = occ.states[si]
+    let held = if st is compiler.SlotState.Uninit { blood.cfg.StoreAction.IntoEmpty } else { blood.cfg.StoreAction.ReplaceOld }
+    if steps.len() == 0 {
+        let maybe = owned && st is compiler.SlotState.Maybe
+        if maybe { w.zero[si] = true }
+        plan_set_whole(mut occ, mut w, slot, compiler.SlotState.Init)
+        return (held, maybe)
+    }
+    plan_touch(mut w, occ, slot)
+    let slice = steps.view_of()
+    if !owned {
+        // A linear value that owns no storage is stored plainly, and still fills its place, as
+        // the verifier's plain projected store does: a hole there closes, and an emptied slot
+        // holds something again.
+        if !w.lending[si] && plan_direct(steps) {
+            if plan_path_ty_memo(m, memo, w.slot_tys[si], slice) is .Some(ty)
+                && blood.prove.owns_or_linear(m, mut memo, w.lin, ty)
+                && !compiler.owns_buf(m, ty, mut memo) {
+                match st {
+                    compiler.SlotState.Uninit => { plan_clear_hole(m, mut memo, mut occ, mut w, slot, steps, true)?; occ.states[si] = compiler.SlotState.Init }
+                    compiler.SlotState.Init => plan_clear_hole(m, mut memo, mut occ, mut w, slot, steps, false)?
+                    compiler.SlotState.Maybe => ()
+                }
+            }
+        }
+        return (held, false)
+    }
+    let direct = plan_direct(steps)
+    match st {
+        compiler.SlotState.Maybe => {
+            if !w.lending[si] { w.zero[si] = true }
+            if direct { plan_clear_hole(m, mut memo, mut occ, mut w, slot, steps, false)? }
+            (blood.cfg.StoreAction.ReplaceOld, false)
+        }
+        compiler.SlotState.Init => {
+            // Holes join by union. A mixed hole may still own storage; projected takes
+            // zero the moved path, so Replace drops precisely the surviving value.
+            let into_hole = direct && !plan_mixed(occ, si) && plan_pool_in_holes(w.pool, plan_hole_id(occ, si), slice)
+            if direct { plan_clear_hole(m, mut memo, mut occ, mut w, slot, steps, false)? }
+            (if into_hole { blood.cfg.StoreAction.IntoEmpty } else { blood.cfg.StoreAction.ReplaceOld }, false)
+        }
+        compiler.SlotState.Uninit => {
+            if direct && plan_owning_at_memo(m, mut memo, w.slot_tys[si], slice) {
+                plan_clear_hole(m, mut memo, mut occ, mut w, slot, steps, true)?
+                occ.states[si] = compiler.SlotState.Init
+            }
+            (blood.cfg.StoreAction.IntoEmpty, false)
+        }
+    }
+}
+
+/// A `Bind`'s store into its whole local.
+priv fn plan_bind_store(env: blood.cfg.WriteEnv, p: blood.cfg.Plan, oi: blood.cfg.OpId, local: blood.LocalId, mut memo: compiler.AbiMemo, mut occ: PlanOcc, mut w: PlanWalk, mut out: PlanOut, record: bool) fails { blood.Unsupported } {
+    let slot = blood.Ordinal.index(local)
+    if slot >= w.slot_tys.len() { return }
+    let idx = blood.Ordinal.index(oi)
+    let counted = if idx < env.ops.len() && env.ops[idx].bind_reg is .Some(reg) {
+        blood.Ordinal.index(reg) < p.temps.flags.len() && p.temps.flags[blood.Ordinal.index(reg)].kind.storage is blood.cfg.TempStorage.Counted
+    } else { false }
+    let (action, maybe) = plan_store(env.module, mut memo, mut occ, mut w, slot.to_u32(), Vec.new<blood.cfg.Step>(), counted && !w.lending[slot])?
+    if record {
+        out.stores[idx] = Option.Some(action)
+        out.maybe[idx] = maybe
+    }
+}

@@ -1,0 +1,373 @@
+/// Strict `RESULT` parser, timing/rusage validator, full `TIMEOUT` schema checker, and
+/// row-level checksum parity (including `ERROR` completed lines and missing toolchains).
+namespace bench.sched_runner;
+
+pub struct ParseOut {
+    ok: bool,
+    fields: Vec<Kv>,
+    error: str,
+}
+
+pub struct JudgeOut {
+    status: str,
+    detail: Option<str>,
+    has_fields: bool,
+    fields: Vec<Kv>,
+    extra_checksums: Vec<str>,
+}
+
+pub struct RunRecord {
+    kind: str,
+    round: i64,
+    status: str,
+    detail: Option<str>,
+    has_result: bool,
+    result: Vec<Kv>,
+    extra_checksums: Vec<str> = [],
+    exit: i32,
+    proc_wall_ns: u64,
+    user_ns: u64,
+    sys_ns: u64,
+    maxrss_bytes: u64,
+    rss_floor_bytes: u64,
+    rss_floored: bool,
+    has_peak_threads: bool,
+    peak_threads: u64,
+}
+
+pub struct IncompleteItem {
+    variant: str,
+    status: str,
+    detail: str,
+}
+
+pub struct ParityRow {
+    workload: str,
+    config: str,
+    status: str,
+    checksums: Vec<str>,
+    pinned: Option<str>,
+    wrong: Vec<str>,
+    incomplete: Vec<IncompleteItem>,
+}
+
+priv fn is_lower_key_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_val_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+pub fn is_all_digits(s: str) -> bool {
+    if s.len == 0 { return false }
+    for i in 0..s.len {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Whether `s` is a canonical RFC-8259 unsigned integer (no leading zeros) that fits in `u64`.
+pub fn is_canonical_u64(s: str) -> bool {
+    if !is_all_digits(s) { return false }
+    if s.len > 1 && s.byte(0) == '0' { return false }
+    try { let _ = std.text.parse_u64(s)?; true } catch { std.Malformed { .. } => false, std.Overflow { .. } => false }
+}
+
+priv fn is_text_field(k: str) -> bool {
+    k == "workload" || k == "runtime" || k == "status" || k == "checksum"
+}
+
+pub fn kv_get(fields: Vec<Kv>, key: str) -> Option<Kv> {
+    for kv in fields { if kv.key == key { return .Some(kv.clone()) } }
+    .None
+}
+
+pub fn kv_str(fields: Vec<Kv>, key: str) -> Option<str> {
+    match kv_get(fields, key) { .Some(kv) => .Some(kv.val), .None => .None }
+}
+
+pub fn kv_u64(fields: Vec<Kv>, key: str) -> Option<u64> {
+    match kv_get(fields, key) {
+        .Some(kv) => try { .Some(std.text.parse_u64(kv.val)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None },
+        .None => .None,
+    }
+}
+
+pub fn parse_result(stdout: str) -> ParseOut {
+    let lines: Vec<str> = []
+    for l in split_lines(stdout) {
+        if std.text.trim(l).len > 0 { lines.push(l.clone()) }
+    }
+    if lines.len() != 1 {
+        return ParseOut { ok: false, fields: [], error: "stdout must be exactly one RESULT line, got ${lines.len()} lines" }
+    }
+    let line = lines[0]
+    if !std.text.starts_with(line, "RESULT ") {
+        return ParseOut { ok: false, fields: [], error: "stdout is not a RESULT line" }
+    }
+    let fields: Vec<Kv> = []
+    let tokens = split_char(line[7..line.len], ' ')
+    for tok in tokens {
+        let eq = std.text.find_byte_from(tok, 0, |b: u8| -> bool { b == '=' })
+        let pos = match eq {
+            .Some(p) => p,
+            .None => return ParseOut { ok: false, fields: [], error: "malformed field '${tail_chars(tok, 40)}'" },
+        }
+        let k = tok[0..pos].clone()
+        let v = tok[pos + 1..tok.len].clone()
+        if k.len == 0 || v.len == 0 {
+            return ParseOut { ok: false, fields: [], error: "malformed field '${tail_chars(tok, 40)}'" }
+        }
+        for i in 0..k.len {
+            if !is_lower_key_char(k.byte(i)) { return ParseOut { ok: false, fields: [], error: "malformed key '${tail_chars(k, 40)}'" } }
+        }
+        for i in 0..v.len {
+            if !is_val_char(v.byte(i)) { return ParseOut { ok: false, fields: [], error: "malformed value for '$k'" } }
+        }
+        if kv_get(fields, k) is .Some(_) {
+            return ParseOut { ok: false, fields: [], error: "field $k appears twice" }
+        }
+        let txt = is_text_field(k)
+        if !txt {
+            if !is_all_digits(v) { return ParseOut { ok: false, fields: [], error: "field $k is not a number" } }
+            if v.len > 1 && v.byte(0) == '0' { return ParseOut { ok: false, fields: [], error: "field $k has leading zero" } }
+            let fits: bool = try { let _ = std.text.parse_u64(v)?; true } catch { std.Malformed { .. } => false, std.Overflow { .. } => false }
+            if !fits { return ParseOut { ok: false, fields: [], error: "field $k overflows u64" } }
+        }
+        fields.push(Kv { key: k, val: v, is_text: txt })
+    }
+    ParseOut { ok: true, fields, error: "" }
+}
+
+priv fn check_exact_keys(fields: Vec<Kv>, need: Vec<str>) -> Option<str> {
+    let missing: Vec<str> = []
+    let extra: Vec<str> = []
+    for k in need { if kv_get(fields, k) is .None { missing.push(k.clone()) } }
+    for kv in fields { if !need.contains(kv.key) { extra.push(kv.key.clone()) } }
+    if missing.len() == 0 && extra.len() == 0 { return .None }
+    missing.sort()
+    extra.sort()
+    .Some("missing fields [${join_vec(missing, ", ")}], unexpected fields [${join_vec(extra, ", ")}]")
+}
+
+pub fn wall_limit(proc_wall_ns: u64) -> u64 {
+    sat_add_u64(sat_add_u64(proc_wall_ns, 5_000_000), proc_wall_ns / 50)
+}
+
+pub fn cpu_limit(wait4_cpu_ns: u64) -> u64 {
+    sat_add_u64(sat_add_u64(wait4_cpu_ns, 10_000_000), wait4_cpu_ns / 20)
+}
+
+/// Validates a completed `RESULT` line against expected fields, `wait4` accounting, monotonic
+/// latency percentiles, and pinned digest.
+pub fn validate_result(row: Row, variant: str, fields: Vec<Kv>, proc_wall_ns: u64, wait4_cpu_ns: u64) -> Option<str> {
+    let want = expected_fields(row, variant)
+    for w in want {
+        let got = kv_str(fields, w.key) ?? "<missing>"
+        if got != w.val { return .Some("${w.key}=$got where the row needs ${w.key}=${w.val}") }
+    }
+    let need: Vec<str> = ["elapsed_ns", "cpu_ns", "checksum"]
+    for w in want { if !need.contains(w.key) { need.push(w.key.clone()) } }
+    for m in measured_fields(row, variant) { if !need.contains(m) { need.push(m.clone()) } }
+    if check_exact_keys(fields, need) is .Some(why) { return .Some(why) }
+
+    let csum = kv_str(fields, "checksum") ?? ""
+    if !is_canonical_u64(csum) { return .Some("checksum is not a canonical u64 decimal number") }
+    let elapsed = kv_u64(fields, "elapsed_ns") ?? 0
+    let cpu = kv_u64(fields, "cpu_ns") ?? 0
+    if elapsed == 0 || cpu == 0 { return .Some("elapsed_ns and cpu_ns must be positive") }
+    if proc_wall_ns == 0 { return .Some("proc_wall_ns must be positive") }
+    if elapsed > wall_limit(proc_wall_ns) {
+        return .Some("elapsed_ns ($elapsed) exceeds process wall time ($proc_wall_ns)")
+    }
+    if cpu > cpu_limit(wait4_cpu_ns) {
+        return .Some("cpu_ns ($cpu) exceeds wait4 CPU time ($wait4_cpu_ns)")
+    }
+    if kv_u64(fields, "setup_ns") is .Some(setup) {
+        if setup > elapsed { return .Some("setup_ns is longer than elapsed_ns") }
+    }
+    if kv_get(fields, "p50_ns") is .Some(_) {
+        let p50 = kv_u64(fields, "p50_ns") ?? return .Some("p50_ns is not a valid u64")
+        let p99 = kv_u64(fields, "p99_ns") ?? return .Some("p99_ns is not a valid u64")
+        if p50 > p99 { return .Some("p50_ns <= p99_ns does not hold") }
+        if p99 > sat_add_u64(elapsed, 2_000_000) { return .Some("p99_ns ($p99) exceeds elapsed_ns ($elapsed)") }
+        if row.workload == "w4" && row.arg == "pingpong" && sat_mul_u64(p50, 2500) > sat_add_u64(elapsed, 10_000_000) {
+            return .Some("2500 * p50_ns exceeds elapsed_ns ($elapsed)")
+        }
+    }
+    if kv_get(fields, "lag_p50_ns") is .Some(_) {
+        let l50 = kv_u64(fields, "lag_p50_ns") ?? return .Some("lag_p50_ns is not a valid u64")
+        let l99 = kv_u64(fields, "lag_p99_ns") ?? return .Some("lag_p99_ns is not a valid u64")
+        let lmax = kv_u64(fields, "lag_max_ns") ?? return .Some("lag_max_ns is not a valid u64")
+        if l50 > l99 || l99 > lmax { return .Some("lag_p50_ns <= lag_p99_ns <= lag_max_ns does not hold") }
+        if lmax > sat_add_u64(elapsed, 2_000_000) { return .Some("lag_max_ns ($lmax) exceeds elapsed_ns ($elapsed)") }
+    }
+    if row.workload == "w5" {
+        let busy = kv_u64(fields, "busy_ns") ?? return .Some("busy_ns is not a valid u64")
+        if busy == 0 || busy > elapsed { return .Some("busy_ns is outside the measured region") }
+    }
+    if row.workload == "w7" {
+        let hog = kv_u64(fields, "hog_ns") ?? return .Some("hog_ns is not a valid u64")
+        if hog == 0 { return .Some("hog_ns must be positive") }
+        if hog > sat_add_u64(elapsed, 2_000_000) { return .Some("hog_ns ($hog) exceeds elapsed_ns ($elapsed)") }
+    }
+    if row.workload == "w8" {
+        let b1 = kv_u64(fields, "burst1_ns") ?? return .Some("burst1_ns is not a valid u64")
+        let b2 = kv_u64(fields, "burst2_ns") ?? return .Some("burst2_ns is not a valid u64")
+        if b1 == 0 || b2 == 0 { return .Some("burst1_ns and burst2_ns must be positive") }
+        if b1 > elapsed || b2 != elapsed - b1 { return .Some("burst1_ns + burst2_ns is not elapsed_ns") }
+        let icpu = kv_u64(fields, "idle_cpu_ns") ?? return .Some("idle_cpu_ns is not a valid u64")
+        if sat_add_u64(cpu, icpu) > cpu_limit(wait4_cpu_ns) { return .Some("cpu_ns + idle_cpu_ns exceeds wait4 CPU time ($wait4_cpu_ns)") }
+        if sat_add_u64(proc_wall_ns, 10_000_000) < sat_add_u64(elapsed, 200_000_000) {
+            return .Some("w8 proc_wall_ns ($proc_wall_ns) is shorter than elapsed_ns + 200 ms idle")
+        }
+    }
+    if pinned_digest(row) is .Some(pin) {
+        if csum != pin { return .Some("checksum $csum is not the pinned $pin") }
+    }
+    .None
+}
+
+/// Validates the full `w5` watchdog `TIMEOUT` line emitted on exit code 3.
+pub fn validate_timeout_line(row: Row, variant: str, fields: Vec<Kv>, proc_wall_ns: u64) -> Option<str> {
+    if row.workload != "w5" { return .Some("no watchdog here") }
+    let need: Vec<str> = ["workload", "runtime", "threads", "shards", "status", "served", "elapsed_ns", "checksum"]
+    if is_blood(variant) { need.push("width") }
+    if check_exact_keys(fields, need) is .Some(why) { return .Some(why) }
+    if (kv_str(fields, "workload") ?? "") != "w5" { return .Some("workload mismatch") }
+    if (kv_str(fields, "runtime") ?? "") != runtime_name(variant) { return .Some("runtime mismatch") }
+    if (kv_str(fields, "threads") ?? "") != "${row.threads}" { return .Some("threads mismatch") }
+    if (kv_str(fields, "shards") ?? "") != row.arg { return .Some("shards mismatch") }
+    if is_blood(variant) {
+        let w = kv_u64(fields, "width") ?? 0
+        if variant == V_POOL && w != row.threads { return .Some("width=$w where pool needs ${row.threads}") }
+        if w == 0 { return .Some("width must be positive") }
+    }
+    let served = kv_u64(fields, "served") ?? return .Some("served is not a number")
+    // Client sleeps 1 ms after the final burst before signaling completion, so served == target is legal.
+    if served > W5_TARGET_SERVED { return .Some("TIMEOUT reported served=$served > $W5_TARGET_SERVED") }
+    let elapsed = kv_u64(fields, "elapsed_ns") ?? 0
+    if elapsed < 1_500_000_000 { return .Some("TIMEOUT elapsed_ns ($elapsed) is below the 2 s watchdog floor") }
+    if proc_wall_ns > 0 && elapsed > wall_limit(proc_wall_ns) {
+        return .Some("TIMEOUT elapsed_ns ($elapsed) exceeds process wall time ($proc_wall_ns)")
+    }
+    if (kv_str(fields, "checksum") ?? "") != "0" { return .Some("TIMEOUT checksum must be 0") }
+    .None
+}
+
+/// Collects every non-`TIMEOUT` checksum from complete (newline-terminated) `RESULT ` lines in `stdout`
+/// so extra stdout lines or multiple `RESULT` lines emitted before a kill cannot hide a wrong digest.
+priv fn collect_complete_checksums(stdout: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let ls = split_lines(stdout)
+    let complete_n = if std.text.ends_with(stdout, "\n") { ls.len() } else if ls.len() > 0 { ls.len() - 1 } else { 0 }
+    for i in 0..complete_n {
+        let line = ls[i]
+        if std.text.starts_with(line, "RESULT ") {
+            let lp = parse_result(line)
+            if lp.ok && (kv_str(lp.fields, "status") ?? "") != "TIMEOUT" {
+                if kv_str(lp.fields, "checksum") is .Some(cs) && !out.contains(cs) {
+                    out.push(cs.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn judge_run(row: Row, variant: str, raw: RawRun, timeout_s: f64, priv_pairs: Vec<ScrubPair>) -> JudgeOut {
+    let all_cs = collect_complete_checksums(raw.stdout)
+    if raw.spawn_error is .Some(msg) {
+        return JudgeOut { status: "ERROR", detail: .Some(scrub(msg, priv_pairs)), has_fields: false, fields: [], extra_checksums: all_cs }
+    }
+    if raw.killed {
+        // Preserve any complete (newline-terminated) RESULT line emitted before the kill so
+        // check_row_parity still catches a wrong digest printed before a hung teardown, without
+        // trusting a line truncated mid-write by SIGKILL.
+        let ls = split_lines(raw.stdout)
+        let complete_n = if std.text.ends_with(raw.stdout, "\n") { ls.len() } else if ls.len() > 0 { ls.len() - 1 } else { 0 }
+        for i in 0..complete_n {
+            let line = ls[i]
+            if std.text.starts_with(line, "RESULT ") {
+                let lp = parse_result(line)
+                if lp.ok {
+                    return JudgeOut { status: "TIMEOUT", detail: .Some("killed by the runner after ${fmt_metric(timeout_s)} s (after RESULT)"), has_fields: true, fields: lp.fields, extra_checksums: all_cs }
+                }
+            }
+        }
+        return JudgeOut { status: "TIMEOUT", detail: .Some("killed by the runner after ${fmt_metric(timeout_s)} s"), has_fields: false, fields: [], extra_checksums: all_cs }
+    }
+    let tail = tail_chars(scrub(std.text.trim(raw.stderr), priv_pairs), 300)
+    let said = if tail.len > 0 { "; stderr: $tail" } else { "" }
+    let parsed = parse_result(raw.stdout)
+    if !parsed.ok {
+        let perr = scrub(parsed.error, priv_pairs)
+        return JudgeOut { status: "ERROR", detail: .Some("exit ${raw.exit}: $perr$said"), has_fields: false, fields: [], extra_checksums: all_cs }
+    }
+    let st_field = kv_str(parsed.fields, "status") ?? ""
+    if raw.exit == 3 && st_field == "TIMEOUT" {
+        match validate_timeout_line(row, variant, parsed.fields, raw.proc_wall_ns) {
+            .Some(why) => return JudgeOut { status: "INVALID", detail: .Some("a TIMEOUT line that does not describe this run: $why"), has_fields: true, fields: parsed.fields, extra_checksums: all_cs },
+            .None => {
+                let served = kv_str(parsed.fields, "served") ?? "0"
+                return JudgeOut { status: "TIMEOUT", detail: .Some("the program's own watchdog fired with served=$served"), has_fields: true, fields: parsed.fields, extra_checksums: all_cs }
+            }
+        }
+    }
+    if raw.exit != 0 {
+        return JudgeOut { status: "ERROR", detail: .Some("exit ${raw.exit} after a RESULT line$said"), has_fields: true, fields: parsed.fields, extra_checksums: all_cs }
+    }
+    match validate_result(row, variant, parsed.fields, raw.proc_wall_ns, sat_add_u64(raw.user_ns, raw.sys_ns)) {
+        .Some(why) => JudgeOut { status: "INVALID", detail: .Some(why), has_fields: true, fields: parsed.fields, extra_checksums: all_cs },
+        .None => JudgeOut { status: "OK", detail: .None, has_fields: true, fields: parsed.fields, extra_checksums: all_cs },
+    }
+}
+
+/// Checks parity across every parsed completed `RESULT` line — including `ERROR` runs whose
+/// program exited nonzero after printing a completed digest — and flags missing toolchains.
+pub fn check_row_parity(row: Row, variant_statuses: Vec<(str, str, Option<str>, Vec<RunRecord>)>, missing_langs: Vec<(str, str)>) -> ParityRow {
+    let pin = pinned_digest(row)
+    let seen: Vec<str> = []
+    let incomplete: Vec<IncompleteItem> = []
+    let present: Vec<str> = []
+    for entry in variant_statuses {
+        let (v, vst, vdet, runs) = entry
+        present.push(v.clone())
+        for run in runs {
+            if run.has_result {
+                let r_st = kv_str(run.result, "status") ?? ""
+                if r_st != "TIMEOUT" {
+                    if kv_str(run.result, "checksum") is .Some(cs) {
+                        if !seen.contains(cs) { seen.push(cs.clone()) }
+                    }
+                }
+            }
+            for cs in run.extra_checksums {
+                if !seen.contains(cs) { seen.push(cs.clone()) }
+            }
+        }
+        if vst != "OK" {
+            incomplete.push(IncompleteItem { variant: v.clone(), status: vst.clone(), detail: (vdet ?? "").clone() })
+        }
+    }
+    for v in row.variants {
+        if !present.contains(v) {
+            let lang = variant_lang(v)
+            let det = "toolchain $lang unavailable"
+            for ml in missing_langs { if ml.0 == lang { det = ml.1.clone(); break } }
+            incomplete.push(IncompleteItem { variant: v.clone(), status: "MISSING", detail: det })
+        }
+    }
+    seen.sort()
+    let wrong: Vec<str> = []
+    match pin {
+        .Some(p) => for c in seen { if c != p { wrong.push(c.clone()) } },
+        .None => if seen.len() > 1 { for c in seen { wrong.push(c.clone()) } },
+    }
+    let status = if wrong.len() > 0 { "FAIL" }
+        else if incomplete.len() > 0 || present.len() == 0 { "INCOMPLETE" }
+        else { "PASS" }
+    ParityRow { workload: row.workload.clone(), config: row.label.clone(), status, checksums: seen, pinned: pin, wrong, incomplete }
+}

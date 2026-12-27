@@ -1,0 +1,341 @@
+/// Shared configuration, statistics, error, ticket, and internal idle-entry helpers for `pool`.
+namespace pool
+
+/// Configuration governing capacity, expiration, and key bounds for [[Pool]] and [[KeyedPool]].
+///
+/// For [[Pool]], `max_size` is the maximum total live count (`idle + in_use`), `min_idle` is the
+/// warm idle floor preserved against `idle_ttl_ns` eviction (never against `max_lifetime_ns`), and
+/// `max_keys` is ignored. For [[KeyedPool]], `max_size` is the global live cap across all keys,
+/// `min_idle` is the per-key warm idle floor, and `max_keys` bounds the number of simultaneously
+/// active keys (`0` disables the distinct-key cap).
+@derive(Eq, Show, Copy)
+pub struct Config {
+    /// Maximum number of live resources (`idle + in_use`). Must be at least `1`.
+    pub max_size: u64,
+    /// Minimum number of idle resources kept when pruning by `idle_ttl_ns`. Must be `<= max_size`
+    /// (and `<= max_per_key` for [[KeyedPool]]).
+    pub min_idle: u64 = 0,
+    /// Maximum idle duration in nanoseconds before an idle entry expires (`0` disables).
+    pub idle_ttl_ns: u64 = 0,
+    /// Maximum total age in nanoseconds since creation before a resource expires (`0` disables).
+    pub max_lifetime_ns: u64 = 0,
+    /// Maximum number of active distinct keys in a [[KeyedPool]] (`0` = unlimited).
+    pub max_keys: u64 = 0,
+}
+
+/// Validates `config`, failing with [[Error.InvalidConfig]] if `max_size == 0` or
+/// `min_idle > max_size`.
+pub fn Config.validate(config: Config) fails { Error } {
+    if config.max_size == 0 || config.min_idle > config.max_size {
+        fail Error.InvalidConfig
+    }
+}
+
+/// Point-in-time occupancy and lifetime counters for a [[Pool]] or [[KeyedPool]].
+@derive(Eq, Show)
+pub struct Stats {
+    /// Number of currently pooled idle resources (excluding retired entries awaiting drain).
+    pub idle: u64,
+    /// Number of resources currently checked out under live tickets.
+    pub in_use: u64,
+    /// Configured maximum live capacity (`idle + in_use <= max_size`).
+    pub max_size: u64,
+    /// Total acquires satisfied by reusing an idle resource.
+    pub hits: u64,
+    /// Total acquires that reserved a fresh slot for the caller to create a resource.
+    pub misses: u64,
+    /// Total idle resources evicted because their idle time reached `idle_ttl_ns`.
+    pub evicted_idle: u64,
+    /// Total resources evicted or rejected on release because their age reached `max_lifetime_ns`.
+    pub evicted_lifetime: u64,
+    /// Total slots retired via `discard` or unhealthy release.
+    pub invalidated: u64,
+    /// Total acquires rejected with [[Error.Full]].
+    pub rejected_full: u64,
+}
+
+/// Failures returned while constructing or acquiring from a [[Pool]] or [[KeyedPool]].
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// The pool (or target key in a [[KeyedPool]]) has reached its live capacity.
+    Full,
+    /// The pool has been closed and no longer accepts acquires.
+    Closed,
+    /// The supplied [[Config]] or `max_per_key` violates invariants.
+    InvalidConfig,
+    /// A [[KeyedPool]] already holds `max_keys` distinct active keys.
+    KeyLimitReached,
+}
+
+/// Linear checkout token representing one checked-out slot in a specific [[Pool]].
+///
+/// Because `LeaseTicket` is `linear`, every acquired ticket must be consumed via [[Pool.release]],
+/// [[Pool.release_if_healthy]], or [[Pool.discard]], preventing leaked `in_use` slots. Passing a
+/// ticket to a different pool traps.
+pub linear struct LeaseTicket {
+    priv pool_id: u64,
+    priv created_at_ns: u64,
+}
+
+/// Returns the monotonic identifier of the [[Pool]] that issued `ticket`.
+pub fn LeaseTicket.pool_id(ticket: LeaseTicket) -> u64 {
+    ticket.pool_id
+}
+
+/// Returns the creation timestamp (in nanoseconds) tracked for the leased resource.
+pub fn LeaseTicket.created_at_ns(ticket: LeaseTicket) -> u64 {
+    ticket.created_at_ns
+}
+
+/// Constructs a [[LeaseTicket]] at home in `namespace pool`.
+@inline
+priv fn lease_ticket_new(pool_id: u64, created_at_ns: u64) -> LeaseTicket {
+    LeaseTicket { pool_id, created_at_ns }
+}
+
+/// Consumes `ticket` at home in `namespace pool`, returning `(pool_id, created_at_ns)`.
+@inline
+priv fn lease_ticket_unpack(move ticket: LeaseTicket) -> (u64, u64) {
+    let LeaseTicket { pool_id, created_at_ns } = move ticket
+    (pool_id, created_at_ns)
+}
+
+/// Linear checkout token representing one checked-out slot for a key in a specific [[KeyedPool]].
+///
+/// Carries the owning pool's identifier and the bucket's slot index and generation so returning a
+/// ticket after `close` or bucket pruning still decrements `in_use` accurately without underflow.
+/// Passing a ticket to a different pool traps.
+pub linear struct KeyedTicket {
+    priv pool_id: u64,
+    priv slot: u64,
+    priv key_gen: u64,
+    priv created_at_ns: u64,
+}
+
+/// Returns the monotonic identifier of the [[KeyedPool]] that issued `ticket`.
+pub fn KeyedTicket.pool_id(ticket: KeyedTicket) -> u64 {
+    ticket.pool_id
+}
+
+/// Returns the creation timestamp (in nanoseconds) tracked for the leased resource.
+pub fn KeyedTicket.created_at_ns(ticket: KeyedTicket) -> u64 {
+    ticket.created_at_ns
+}
+
+/// Constructs a [[KeyedTicket]] at home in `namespace pool`.
+@inline
+priv fn keyed_ticket_new(pool_id: u64, slot: u64, key_gen: u64, created_at_ns: u64) -> KeyedTicket {
+    KeyedTicket { pool_id, slot, key_gen, created_at_ns }
+}
+
+/// Consumes `ticket` at home in `namespace pool`, returning
+/// `(pool_id, slot, key_gen, created_at_ns)`.
+@inline
+priv fn keyed_ticket_unpack(move ticket: KeyedTicket) -> (u64, u64, u64, u64) {
+    let KeyedTicket { pool_id, slot, key_gen, created_at_ns } = move ticket
+    (pool_id, slot, key_gen, created_at_ns)
+}
+
+/// Result of calling [[Pool.acquire]].
+///
+/// Returning a ticket instead of invoking a factory closure lets callers construct and tear down
+/// resources with arbitrary `needs` (such as `std.sys.Net` or `std.sys.Fs`) outside the pool and
+/// outside any surrounding `Mutex` critical section.
+pub enum AcquireOutcome<T> {
+    /// An idle resource was popped from the pool in LIFO order and leased under `ticket`.
+    Reused { value: T, ticket: LeaseTicket },
+    /// A slot was reserved under `ticket`; the caller must create the resource or call
+    /// [[Pool.discard]] if creation fails.
+    Create { ticket: LeaseTicket },
+}
+
+/// Result of calling [[KeyedPool.acquire]].
+pub enum KeyedAcquireOutcome<T> {
+    /// An idle resource for the requested key was popped in LIFO order and leased under `ticket`.
+    Reused { value: T, ticket: KeyedTicket },
+    /// A slot was reserved under `ticket`; the caller must create the resource or call
+    /// [[KeyedPool.discard]] if creation fails.
+    Create { ticket: KeyedTicket },
+}
+
+/// One pooled idle resource paired with its creation and most-recent return timestamps.
+@derive(Copy)
+priv struct IdleEntry<T> {
+    priv value: T,
+    priv created_at_ns: u64,
+    priv returned_at_ns: u64,
+}
+
+/// Allocates a non-zero process-unique monotonic identifier for a pool instance.
+@inline
+priv fn next_pool_id() -> u64 {
+    let id: u64 = std.sync.next_unique_id()
+    if id == 0 { std.sync.next_unique_id() } else { id }
+}
+
+/// Returns `true` when `max_lifetime_ns` is enabled and `now_ns - created_at_ns >= max_lifetime_ns`
+/// (using saturating subtraction so backwards clock jumps never expire an entry or trap).
+@inline
+priv fn is_lifetime_expired(created_at_ns: u64, now_ns: u64, max_lifetime_ns: u64) -> bool {
+    max_lifetime_ns > 0 && std.u64.saturating_sub(now_ns, created_at_ns) >= max_lifetime_ns
+}
+
+/// Returns `true` when `idle_ttl_ns` is enabled and `now_ns - returned_at_ns >= idle_ttl_ns`
+/// (using saturating subtraction so backwards clock jumps never expire an entry or trap).
+@inline
+priv fn is_idle_expired(returned_at_ns: u64, now_ns: u64, idle_ttl_ns: u64) -> bool {
+    idle_ttl_ns > 0 && std.u64.saturating_sub(now_ns, returned_at_ns) >= idle_ttl_ns
+}
+
+/// Moves `src` out and leaves an empty `Vec` without dropping elements or requiring `std.Storable`.
+@inline
+priv fn take_vec<T: ?Discard>(mut src: Vec<T>) -> Vec<T> {
+    let out: Vec<T> = move src
+    src = Vec.new<T>()
+    out
+}
+
+/// Moves every entry's value from `entries` into `out` in push order without dropping elements.
+priv fn drain_entries<T: ?Discard>(move entries: Vec<IdleEntry<T>>, mut out: Vec<T>) {
+    for entry in move entries {
+        let IdleEntry { value, .. } = move entry
+        out.push(move value)
+    }
+}
+
+/// Stable compaction moving lifetime-expired and earliest-pushed idle-expired entries above
+/// `min_idle` into `out` (push order, not `returned_at_ns` after a backward clock jump), keeping
+/// surviving entries in push order. Returns `(evicted_idle, evicted_lifetime)`.
+priv fn evict_stack<T: ?Discard>(
+    mut entries: Vec<IdleEntry<T>>,
+    mut out: Vec<T>,
+    min_idle: u64,
+    idle_ttl_ns: u64,
+    max_lifetime_ns: u64,
+    now_ns: u64,
+) -> (u64, u64) {
+    if idle_ttl_ns == 0 && max_lifetime_ns == 0 {
+        return (0, 0)
+    }
+    let n: u64 = entries.len()
+    if n == 0 {
+        return (0, 0)
+    }
+    let life_exp: u64 = 0
+    let idle_exp: u64 = 0
+    let view: [IdleEntry<T>] = entries.view_of()
+    for i in 0..n {
+        if is_lifetime_expired(view[i].created_at_ns, now_ns, max_lifetime_ns) {
+            life_exp += 1
+        } else if is_idle_expired(view[i].returned_at_ns, now_ns, idle_ttl_ns) {
+            idle_exp += 1
+        }
+    }
+    let surviving: u64 = n - life_exp
+    let budget: u64 = std.u64.saturating_sub(surviving, min_idle)
+    let idle_to_evict: u64 = if idle_exp < budget { idle_exp } else { budget }
+    if life_exp == 0 && idle_to_evict == 0 {
+        return (0, 0)
+    }
+    let rem_idle: u64 = idle_to_evict
+    let write: u64 = 0
+    for read in 0..n {
+        let cur: [IdleEntry<T>] = entries.view_of()
+        let created: u64 = cur[read].created_at_ns
+        let returned: u64 = cur[read].returned_at_ns
+        let drop_it: bool = if is_lifetime_expired(created, now_ns, max_lifetime_ns) {
+            true
+        } else if rem_idle > 0 && is_idle_expired(returned, now_ns, idle_ttl_ns) {
+            rem_idle -= 1
+            true
+        } else {
+            false
+        }
+        if !drop_it {
+            if write != read {
+                entries.swap(write, read)
+            }
+            write += 1
+        }
+    }
+    let to_pop: u64 = n - write
+    for _ in 0..to_pop {
+        let .Some(entry) = entries.try_pop() else { break }
+        let IdleEntry { value, .. } = move entry
+        out.push(move value)
+    }
+    (idle_to_evict, life_exp)
+}
+
+/// Pops the warmest (top-of-stack) non-expired entry from `entries`, staging any skipped expired
+/// entries into `retired` and recording `(evicted_idle, evicted_lifetime)` in the return tuple.
+/// Returns `Option.None` only when `entries` is empty.
+priv fn pop_fresh_stack<T: ?Discard>(
+    mut entries: Vec<IdleEntry<T>>,
+    mut retired: Vec<T>,
+    min_idle: u64,
+    idle_ttl_ns: u64,
+    max_lifetime_ns: u64,
+    now_ns: u64,
+) -> (Option<IdleEntry<T>>, u64, u64) {
+    let ev_idle: u64 = 0
+    let ev_life: u64 = 0
+    loop {
+        let n: u64 = entries.len()
+        if n == 0 {
+            break (Option<IdleEntry<T>>.None, ev_idle, ev_life)
+        }
+        let view: [IdleEntry<T>] = entries.view_of()
+        let created: u64 = view[n - 1].created_at_ns
+        let returned: u64 = view[n - 1].returned_at_ns
+        if is_lifetime_expired(created, now_ns, max_lifetime_ns) {
+            let .Some(entry) = entries.try_pop() else { break (.None, ev_idle, ev_life) }
+            let IdleEntry { value, .. } = move entry
+            retired.push(move value)
+            ev_life += 1
+            continue
+        }
+        if is_idle_expired(returned, now_ns, idle_ttl_ns) {
+            if min_idle == 0 {
+                let .Some(entry) = entries.try_pop() else { break (.None, ev_idle, ev_life) }
+                let IdleEntry { value, .. } = move entry
+                retired.push(move value)
+                ev_idle += 1
+                continue
+            }
+            if n > min_idle {
+                let (di, dl): (u64, u64) = evict_stack<T>(
+                    mut entries,
+                    mut retired,
+                    min_idle,
+                    idle_ttl_ns,
+                    max_lifetime_ns,
+                    now_ns,
+                )
+                ev_idle += di
+                ev_life += dl
+                continue
+            }
+        }
+        break (entries.try_pop(), ev_idle, ev_life)
+    }
+}
+/// Traps if `got != want`, verifying a linear ticket belongs to the pool receiving it.
+/// Kept in a separate helper without `Asserts` so it unconditionally traps even inside tests and
+/// does not introduce a divergent branch across live linear values in callers.
+@inline
+priv fn check_pool_match(got: u64, want: u64) {
+    assert got == want
+}
+
+/// Traps if `n == 0`, guarding against `in_use` underflow.
+@inline
+priv fn check_nonzero_in_use(n: u64) {
+    assert n > 0
+}
+
+/// Traps if `n != 0`, ensuring a pool is only consumed by `into_idle` once every lease returned.
+@inline
+priv fn check_no_live_leases(n: u64) {
+    assert n == 0
+}

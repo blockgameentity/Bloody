@@ -1,0 +1,1682 @@
+/// Arena-backed adaptive compressed radix/Patricia trie (`RadixMap<V>`).
+///
+/// Nodes live in a flat 32-byte `buf<RadixNode>` (two nodes per 64-byte cache line) indexed by
+/// `u32` IDs, with per-fanout child slabs (`Node4`, SIMD `Node16`, `Node48`, `Node256`) and free
+/// lists for slot reuse. Edge prefixes up to 16 bytes are stored inline inside each `RadixNode`
+/// (`prefix_lo`, `prefix_hi`); longer prefixes live in a flat `prefix_pool: buf<u8>` with
+/// disjoint ownership and automatic compaction under churn. Values live directly on
+/// `RadixMap.values: buf<V>` with O(1) swap-remove via `val_owner`, allowing borrowed
+/// `Option<view V>` lookups with zero trait bounds on `V`.
+namespace trie;
+
+priv const NO_NODE: u32 = 0xffff_ffffu32
+priv const NO_VAL: u32 = 0xffff_ffffu32
+priv const N48_EMPTY: u8 = 255u8
+
+priv const KIND_LEAF: u8 = 0u8
+priv const KIND_ONE: u8 = 1u8
+priv const KIND_TWO: u8 = 2u8
+priv const KIND_THREE: u8 = 3u8
+priv const KIND_N4: u8 = 4u8
+priv const KIND_N16: u8 = 5u8
+priv const KIND_N48: u8 = 6u8
+priv const KIND_N256: u8 = 7u8
+priv const KIND_FREE: u8 = 255u8
+
+priv const INLINE8_MAX: u64 = 8u64
+priv const INLINE_MAX: u64 = 16u64
+
+@derive(Copy)
+priv struct RadixNode {
+    priv prefix_lo: u64,
+    priv prefix_hi: u64,
+    priv prefix_len: u32,
+    priv val_id: u32,
+    priv child_idx: u32,
+    priv count: u16,
+    priv kind: u8,
+    priv one_byte: u8,
+}
+
+@derive(Copy)
+priv struct Node4 {
+    priv keys: [u8; 4],
+    priv children: [u32; 4],
+}
+
+priv struct Node16 {
+    priv keys: [u8; 16],
+    priv children: [u32; 16],
+}
+
+priv struct Node48 {
+    priv index: [u8; 256],
+    priv children: [u32; 48],
+    priv free_mask: u64,
+    priv present: [u64; 4],
+}
+
+priv struct Node256 {
+    priv children: [u32; 256],
+    priv present: [u64; 4],
+}
+
+@inline(always)
+priv fn RadixNode.empty() -> RadixNode {
+    RadixNode {
+        prefix_lo: 0u64,
+        prefix_hi: 0u64,
+        prefix_len: 0u32,
+        val_id: NO_VAL,
+        child_idx: NO_NODE,
+        count: 0u16,
+        kind: KIND_LEAF,
+        one_byte: 0u8,
+    }
+}
+
+@inline(always)
+priv fn Node4.empty() -> Node4 {
+    Node4 { keys: [0u8; 4], children: [NO_NODE; 4] }
+}
+
+@inline(always)
+priv fn Node16.empty() -> Node16 {
+    Node16 { keys: [0u8; 16], children: [NO_NODE; 16] }
+}
+
+@inline(always)
+priv fn Node48.empty() -> Node48 {
+    Node48 {
+        index: [N48_EMPTY; 256],
+        children: [NO_NODE; 48],
+        free_mask: 0u64,
+        present: [0u64; 4],
+    }
+}
+
+@inline(always)
+priv fn Node256.empty() -> Node256 {
+    Node256 { children: [NO_NODE; 256], present: [0u64; 4] }
+}
+
+/// An adaptive compressed byte radix/Patricia trie mapping arbitrary `[u8]` keys to `V`.
+///
+/// Exact lookup (`get_view`, `get_str`), longest-prefix lookup (`longest_prefix`,
+/// `longest_prefix_str`), ancestor scans (`for_each_prefixes_of`), and stack-bounded
+/// `for_each` / `for_each_prefix` traversals perform zero heap allocations and require no
+/// `Clone`, `Default`, or `Storable` bound on `V`.
+pub struct RadixMap<V> {
+    priv nodes: buf<RadixNode>,
+    priv free_nodes: buf<u32>,
+    priv n4: buf<Node4>,
+    priv free_n4: buf<u32>,
+    priv n16: buf<Node16>,
+    priv free_n16: buf<u32>,
+    priv n48: buf<Node48>,
+    priv free_n48: buf<u32>,
+    priv n256: buf<Node256>,
+    priv free_n256: buf<u32>,
+    priv prefix_pool: buf<u8>,
+    priv prefix_live_bytes: u64,
+    priv values: buf<V>,
+    priv val_owner: buf<u32>,
+    priv root: u32,
+}
+
+/// Creates an empty `RadixMap`. Allocates nothing until the first insert.
+pub fn RadixMap.new<V>() -> RadixMap<V> {
+    RadixMap<V> {
+        nodes: std.buf.new<RadixNode>(),
+        free_nodes: std.buf.new<u32>(),
+        n4: std.buf.new<Node4>(),
+        free_n4: std.buf.new<u32>(),
+        n16: std.buf.new<Node16>(),
+        free_n16: std.buf.new<u32>(),
+        n48: std.buf.new<Node48>(),
+        free_n48: std.buf.new<u32>(),
+        n256: std.buf.new<Node256>(),
+        free_n256: std.buf.new<u32>(),
+        prefix_pool: std.buf.new<u8>(),
+        prefix_live_bytes: 0u64,
+        values: std.buf.new<V>(),
+        val_owner: std.buf.new<u32>(),
+        root: NO_NODE,
+    }
+}
+
+/// Creates an empty `RadixMap` pre-sized for approximately `cap` keys.
+pub fn RadixMap.with_capacity<V>(cap: u64) -> RadixMap<V> {
+    let m: RadixMap<V> = RadixMap.new<V>()
+    if cap > 0u64 {
+        m.values.reserve(cap)
+        m.val_owner.reserve(cap)
+        m.nodes.reserve(cap + (cap >> 1u64))
+    }
+    m
+}
+
+/// Number of key-value entries stored in `m`.
+@inline
+pub fn RadixMap.len<V>(m: RadixMap<V>) -> u64 { m.values.len() }
+
+/// Returns `true` when `m` holds zero entries.
+@inline
+pub fn RadixMap.is_empty<V>(m: RadixMap<V>) -> bool { m.values.len() == 0u64 }
+
+/// Removes all entries while retaining backing arena capacity.
+pub fn RadixMap.clear<V>(mut m: RadixMap<V>) {
+    m.nodes.truncate(0u64)
+    m.free_nodes.truncate(0u64)
+    m.n4.truncate(0u64)
+    m.free_n4.truncate(0u64)
+    m.n16.truncate(0u64)
+    m.free_n16.truncate(0u64)
+    m.n48.truncate(0u64)
+    m.free_n48.truncate(0u64)
+    m.n256.truncate(0u64)
+    m.free_n256.truncate(0u64)
+    m.prefix_pool.truncate(0u64)
+    m.prefix_live_bytes = 0u64
+    m.values.clear()
+    m.val_owner.truncate(0u64)
+    m.root = NO_NODE
+}
+
+/// Inline child accessors for `KIND_TWO` and `KIND_THREE` (invariant: `prefix_len <= 8`).
+@inline(always)
+@overflow(wrap)
+priv fn inline_byte1(node: RadixNode) -> u8 { (node.count & 0xffu16).to_u8() }
+
+@inline(always)
+@overflow(wrap)
+priv fn inline_byte2(node: RadixNode) -> u8 { (node.count >> 8u16).to_u8() }
+
+@inline(always)
+@overflow(wrap)
+priv fn inline_child1(node: RadixNode) -> u32 { (node.prefix_hi & 0xffff_ffffu64).to_u32() }
+
+@inline(always)
+@overflow(wrap)
+priv fn inline_child2(node: RadixNode) -> u32 { (node.prefix_hi >> 32u64).to_u32() }
+
+@inline(always)
+@overflow(wrap)
+priv fn node_set_two(mut node: RadixNode, b0: u8, c0: u32, b1: u8, c1: u32) {
+    node.kind = KIND_TWO
+    node.one_byte = b0
+    node.child_idx = c0
+    node.count = b1.to_u16()
+    node.prefix_hi = c1.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn node_set_three(mut node: RadixNode, b0: u8, c0: u32, b1: u8, c1: u32, b2: u8, c2: u32) {
+    node.kind = KIND_THREE
+    node.one_byte = b0
+    node.child_idx = c0
+    node.count = b1.to_u16() | (b2.to_u16() << 8u16)
+    node.prefix_hi = c1.to_u64() | (c2.to_u64() << 32u64)
+}
+
+/// Packs `bs[0..bs.len]` (`bs.len <= 8`) into a little-endian `u64` with upper bytes zeroed.
+@inline(always)
+@overflow(wrap)
+priv fn pack_inline8(bs: [u8]) -> u64 requires bs.len <= 8u64 {
+    let n: u64 = bs.len
+    if n == 0u64 { return 0u64 }
+    if n == 8u64 { return std.bytes.load_u64_le(bs, 0u64) }
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        w |= bs[i].to_u64() << (i << 3u64)
+        i += 1u64
+    }
+    w
+}
+
+/// Packs `bs[0..bs.len]` (`bs.len <= 16`) into `(lo, hi)` little-endian words with unused bytes zeroed.
+@inline(always)
+@overflow(wrap)
+priv fn pack_inline16(bs: [u8]) -> (u64, u64) requires bs.len <= INLINE_MAX {
+    let n: u64 = bs.len
+    if n <= 8u64 { return (pack_inline8(bs), 0u64) }
+    (std.bytes.load_u64_le(bs, 0u64), pack_inline8(bs[8u64..n]))
+}
+
+/// Reads byte `i` (`i < 16`) from a packed inline `(lo, hi)` pair.
+@inline(always)
+@overflow(wrap)
+priv fn inline16_byte(lo: u64, hi: u64, i: u64) -> u8 {
+    if i < 8u64 {
+        ((lo >> (i << 3u64)) & 0xffu64).to_u8()
+    } else {
+        ((hi >> ((i - 8u64) << 3u64)) & 0xffu64).to_u8()
+    }
+}
+
+/// Compares `plen` (`<= 8`) bytes packed in `data` against `key[pos..pos + plen]`.
+@inline(always)
+@overflow(wrap)
+priv fn inline8_matches_exact(data: u64, plen: u64, key: [u8], pos: u64) -> bool
+requires plen <= 8u64
+requires pos <= key.len
+requires key.len - pos >= plen {
+    if plen == 0u64 { return true }
+    let rem: u64 = key.len - pos
+    if rem >= 8u64 {
+        let kw: u64 = std.bytes.load_u64_le(key, pos)
+        let mask: u64 = if plen == 8u64 { std.u64.MAX } else { (1u64 << (plen << 3u64)) - 1u64 }
+        return (kw & mask) == data
+    }
+    if pos + plen >= 8u64 {
+        let kw: u64 = std.bytes.load_u64_le(key, pos + plen - 8u64) >> ((8u64 - plen) << 3u64)
+        return kw == data
+    }
+    let i: u64 = 0u64
+    while i < plen {
+        if key[pos + i] != ((data >> (i << 3u64)) & 0xffu64).to_u8() { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Compares an inline prefix (`plen <= 16`) against `key[pos..pos + plen]`.
+@inline(always)
+@overflow(wrap)
+priv fn inline16_matches_exact(lo: u64, hi: u64, plen: u64, key: [u8], pos: u64) -> bool
+requires plen <= INLINE_MAX
+requires pos <= key.len
+requires key.len - pos >= plen {
+    if plen <= 8u64 {
+        return inline8_matches_exact(lo, plen, key, pos)
+    }
+    if std.bytes.load_u64_le(key, pos) != lo { return false }
+    let rem_p: u64 = plen - 8u64
+    let kw2: u64 = std.bytes.load_u64_le(key, pos + plen - 8u64) >> ((8u64 - rem_p) << 3u64)
+    kw2 == hi
+}
+
+/// Outlined fast-equality helper comparing a pooled prefix (`plen > 16`) against `key[pos..pos + plen]`.
+/// Kept non-`@cold` to avoid cold-call register spills on long-key workloads.
+@overflow(wrap)
+priv fn pool_matches_exact(pool_buf: buf<u8>, off: u64, plen: u64, key: [u8], pos: u64) -> bool {
+    let a: [u8] = pool_buf.slice_u8(off, off + plen)
+    let b: [u8] = key[pos..pos + plen]
+    let i: u64 = 0u64
+    while plen - i >= 8u64 {
+        if std.bytes.load_u64_le(a, i) != std.bytes.load_u64_le(b, i) { return false }
+        i += 8u64
+    }
+    if i < plen {
+        let tail: u64 = plen - 8u64
+        if std.bytes.load_u64_le(a, tail) != std.bytes.load_u64_le(b, tail) { return false }
+    }
+    true
+}
+
+/// Computes common prefix length between `plen <= 8` packed bytes and `key[pos..]`.
+@inline(always)
+@overflow(wrap)
+priv fn inline8_common_prefix(data: u64, plen: u64, key: [u8], pos: u64) -> u64
+requires plen <= 8u64
+requires pos <= key.len {
+    let rem: u64 = key.len - pos
+    let lim: u64 = if plen < rem { plen } else { rem }
+    if lim == 0u64 { return 0u64 }
+    if rem >= 8u64 {
+        let diff: u64 = std.bytes.load_u64_le(key, pos) ^ data
+        if diff == 0u64 { return lim }
+        let k: u64 = diff.trailing_zeros() >> 3u64
+        return if k < lim { k } else { lim }
+    }
+    let i: u64 = 0u64
+    while i < lim {
+        if key[pos + i] != ((data >> (i << 3u64)) & 0xffu64).to_u8() { return i }
+        i += 1u64
+    }
+    lim
+}
+
+/// Computes common prefix length between an inline prefix (`plen <= 16`) and `key[pos..]`.
+@inline(always)
+@overflow(wrap)
+priv fn inline16_common_prefix(lo: u64, hi: u64, plen: u64, key: [u8], pos: u64) -> u64
+requires plen <= INLINE_MAX
+requires pos <= key.len {
+    if plen <= 8u64 {
+        return inline8_common_prefix(lo, plen, key, pos)
+    }
+    let rem: u64 = key.len - pos
+    if rem <= 8u64 {
+        return inline8_common_prefix(lo, 8u64, key, pos)
+    }
+    let d0: u64 = std.bytes.load_u64_le(key, pos) ^ lo
+    if d0 != 0u64 { return d0.trailing_zeros() >> 3u64 }
+    8u64 + inline8_common_prefix(hi, plen - 8u64, key, pos + 8u64)
+}
+
+/// Checks if `node`'s full prefix matches `key[pos..pos + node.prefix_len]`.
+@inline(always)
+@overflow(wrap)
+priv fn node_prefix_matches(node: RadixNode, pool_buf: buf<u8>, key: [u8], pos: u64) -> bool {
+    let plen: u64 = node.prefix_len.to_u64()
+    if plen == 0u64 { return true }
+    if key.len - pos < plen { return false }
+    if plen <= INLINE_MAX {
+        return inline16_matches_exact(node.prefix_lo, node.prefix_hi, plen, key, pos)
+    }
+    pool_matches_exact(pool_buf, node.prefix_lo, plen, key, pos)
+}
+
+/// Appends `node`'s prefix bytes onto `out`.
+@inline
+@overflow(wrap)
+priv fn node_append_prefix(node: RadixNode, pool: [u8], mut out: Vec<u8>) {
+    let plen: u64 = node.prefix_len.to_u64()
+    if plen == 0u64 { return }
+    if plen <= INLINE_MAX {
+        let i: u64 = 0u64
+        while i < plen {
+            out.push(inline16_byte(node.prefix_lo, node.prefix_hi, i))
+            i += 1u64
+        }
+    } else {
+        let off: u64 = node.prefix_lo
+        out.push_bytes(pool[off..off + plen])
+    }
+}
+
+/// Looks up child node ID for edge byte `b` on `node` from hoisted slab slices without
+/// copying `Node16`/`Node48`/`Node256` structs.
+@inline(always)
+@overflow(wrap)
+priv fn node_find_child(
+    node: RadixNode,
+    n4: [Node4],
+    n16: [Node16],
+    n48: [Node48],
+    n256: [Node256],
+    b: u8,
+) -> u32 {
+    match node.kind {
+        0u8 => NO_NODE,
+        1u8 => if node.one_byte == b { node.child_idx } else { NO_NODE },
+        2u8 => {
+            if node.one_byte == b { return node.child_idx }
+            if inline_byte1(node) == b { return inline_child1(node) }
+            NO_NODE
+        },
+        3u8 => {
+            if node.one_byte == b { return node.child_idx }
+            if inline_byte1(node) == b { return inline_child1(node) }
+            if inline_byte2(node) == b { return inline_child2(node) }
+            NO_NODE
+        },
+        4u8 => {
+            let idx: u64 = node.child_idx.to_u64()
+            let cnt: u64 = node.count.to_u64()
+            let ks: [u8; 4] = n4[idx].keys
+            if ks[0u64] == b { return n4[idx].children[0u64] }
+            if ks[1u64] == b { return n4[idx].children[1u64] }
+            if cnt > 2u64 && ks[2u64] == b { return n4[idx].children[2u64] }
+            if cnt > 3u64 && ks[3u64] == b { return n4[idx].children[3u64] }
+            NO_NODE
+        },
+        5u8 => {
+            let idx: u64 = node.child_idx.to_u64()
+            let cnt: u32 = node.count.to_u32()
+            let v: simd<u8, 16> = std.simd.u8x16.from_array(n16[idx].keys)
+            let mask: u32 = (v == std.simd.u8x16.splat(b)).bitmask() & ((1u32 << cnt) - 1u32)
+            if mask != 0u32 { n16[idx].children[(mask.trailing_zeros() & 15u32).to_u64()] } else { NO_NODE }
+        },
+        6u8 => {
+            let idx: u64 = node.child_idx.to_u64()
+            let pos: u8 = n48[idx].index[b.to_u64()]
+            if pos < 48u8 { n48[idx].children[pos.to_u64()] } else { NO_NODE }
+        },
+        _ => n256[node.child_idx.to_u64()].children[b.to_u64()],
+    }
+}
+
+/// Core exact lookup returning the `values` index or `NO_VAL`.
+@inline
+@overflow(wrap)
+priv fn radix_lookup_val_id<V>(m: RadixMap<V>, key: [u8]) -> u32 {
+    let nid: u32 = m.root
+    if nid == NO_NODE { return NO_VAL }
+    let nodes: [RadixNode] = m.nodes.slice(0u64, m.nodes.len())
+    let n4: [Node4] = m.n4.slice(0u64, m.n4.len())
+    let n16: [Node16] = m.n16.slice(0u64, m.n16.len())
+    let n48: [Node48] = m.n48.slice(0u64, m.n48.len())
+    let n256: [Node256] = m.n256.slice(0u64, m.n256.len())
+    let klen: u64 = key.len
+    let pos: u64 = 0u64
+    while nid != NO_NODE {
+        let node: RadixNode = nodes[nid.to_u64()]
+        let plen: u64 = node.prefix_len.to_u64()
+        if plen != 0u64 {
+            if klen - pos < plen { return NO_VAL }
+            if plen <= INLINE_MAX {
+                if !inline16_matches_exact(node.prefix_lo, node.prefix_hi, plen, key, pos) {
+                    return NO_VAL
+                }
+            } else {
+                if !pool_matches_exact(m.prefix_pool, node.prefix_lo, plen, key, pos) {
+                    return NO_VAL
+                }
+            }
+            pos += plen
+        }
+        if pos == klen { return node.val_id }
+        nid = node_find_child(node, n4, n16, n48, n256, key[pos])
+        pos += 1u64
+    }
+    NO_VAL
+}
+
+/// Borrows the value stored at `key`, or `.None` if absent. Zero heap allocations.
+@inline
+pub fn RadixMap.get_view<V>(m: RadixMap<V>, key: [u8]) -> Option<view V> {
+    let vid: u32 = radix_lookup_val_id<V>(m, key)
+    if vid == NO_VAL { .None } else { .Some(m.values[vid.to_u64()]) }
+}
+
+/// Borrows the value stored at UTF-8 string `key`, or `.None` if absent. Zero heap allocations.
+@inline
+pub fn RadixMap.get_str<V>(m: RadixMap<V>, key: str) -> Option<view V> {
+    let bs: [u8] = key
+    m.get_view(bs)
+}
+
+/// Returns a cloned copy of the value stored at `key`, or `.None` if absent.
+@inline
+pub fn RadixMap.get_cloned<V: std.Clone>(m: RadixMap<V>, key: [u8]) -> Option<V> {
+    let vid: u32 = radix_lookup_val_id<V>(m, key)
+    if vid == NO_VAL { .None } else { .Some(m.values[vid.to_u64()].clone()) }
+}
+
+/// Returns `true` if `key` is present in `m`. Zero heap allocations.
+@inline
+pub fn RadixMap.contains<V>(m: RadixMap<V>, key: [u8]) -> bool {
+    radix_lookup_val_id<V>(m, key) != NO_VAL
+}
+
+/// Returns `true` if UTF-8 string `key` is present in `m`. Zero heap allocations.
+@inline
+pub fn RadixMap.contains_str<V>(m: RadixMap<V>, key: str) -> bool {
+    let bs: [u8] = key
+    radix_lookup_val_id<V>(m, bs) != NO_VAL
+}
+
+/// Core longest-prefix search returning `(matched_len, val_id)` (`val_id == NO_VAL` on miss).
+@inline
+@overflow(wrap)
+priv fn radix_lpm_val_id<V>(m: RadixMap<V>, key: [u8]) -> (u64, u32) {
+    let nid: u32 = m.root
+    if nid == NO_NODE { return (0u64, NO_VAL) }
+    let nodes: [RadixNode] = m.nodes.slice(0u64, m.nodes.len())
+    let n4: [Node4] = m.n4.slice(0u64, m.n4.len())
+    let n16: [Node16] = m.n16.slice(0u64, m.n16.len())
+    let n48: [Node48] = m.n48.slice(0u64, m.n48.len())
+    let n256: [Node256] = m.n256.slice(0u64, m.n256.len())
+    let klen: u64 = key.len
+    let pos: u64 = 0u64
+    let best_len: u64 = 0u64
+    let best_val: u32 = NO_VAL
+    while nid != NO_NODE {
+        let node: RadixNode = nodes[nid.to_u64()]
+        let plen: u64 = node.prefix_len.to_u64()
+        if plen != 0u64 {
+            if klen - pos < plen { break }
+            if plen <= INLINE_MAX {
+                if !inline16_matches_exact(node.prefix_lo, node.prefix_hi, plen, key, pos) { break }
+            } else {
+                if !pool_matches_exact(m.prefix_pool, node.prefix_lo, plen, key, pos) { break }
+            }
+            pos += plen
+        }
+        if node.val_id != NO_VAL {
+            best_len = pos
+            best_val = node.val_id
+        }
+        if pos == klen { break }
+        nid = node_find_child(node, n4, n16, n48, n256, key[pos])
+        pos += 1u64
+    }
+    (best_len, best_val)
+}
+
+/// Finds the longest key in `m` that is a byte prefix of `key`, returning
+/// `.Some((matched_len, value_view))` with zero heap allocations.
+@inline
+pub fn RadixMap.longest_prefix<V>(m: RadixMap<V>, key: [u8]) -> Option<(u64, view V)> {
+    let (mlen, vid): (u64, u32) = radix_lpm_val_id<V>(m, key)
+    if vid == NO_VAL { .None } else { .Some((mlen, m.values[vid.to_u64()])) }
+}
+
+/// Finds the longest key in `m` that is a byte prefix of `key`, returning
+/// `.Some((matched_len, value_view))` with zero heap allocations.
+@inline
+pub fn RadixMap.longest_prefix_str<V>(m: RadixMap<V>, key: str) -> Option<(u64, view V)> {
+    let bs: [u8] = key
+    m.longest_prefix(bs)
+}
+
+/// Finds the longest key in `m` that is a byte prefix of `key`, returning a cloned value.
+@inline
+pub fn RadixMap.longest_prefix_cloned<V: std.Clone>(m: RadixMap<V>, key: [u8]) -> Option<(u64, V)> {
+    let (mlen, vid): (u64, u32) = radix_lpm_val_id<V>(m, key)
+    if vid == NO_VAL { .None } else { .Some((mlen, m.values[vid.to_u64()].clone())) }
+}
+
+/// Calls `f(prefix_len, value)` for every stored prefix of `key` in shortest-to-longest order,
+/// with zero heap allocations.
+@inline
+pub fn RadixMap.for_each_prefixes_of<V>(m: RadixMap<V>, key: [u8], f: |u64, V| -> () fails E) fails E {
+    let nid: u32 = m.root
+    if nid == NO_NODE { return }
+    let nodes: [RadixNode] = m.nodes.slice(0u64, m.nodes.len())
+    let n4: [Node4] = m.n4.slice(0u64, m.n4.len())
+    let n16: [Node16] = m.n16.slice(0u64, m.n16.len())
+    let n48: [Node48] = m.n48.slice(0u64, m.n48.len())
+    let n256: [Node256] = m.n256.slice(0u64, m.n256.len())
+    let vals: [V] = m.values.slice(0u64, m.values.len())
+    let klen: u64 = key.len
+    let pos: u64 = 0u64
+    while nid != NO_NODE {
+        let node: RadixNode = nodes[nid.to_u64()]
+        let plen: u64 = node.prefix_len.to_u64()
+        if plen != 0u64 {
+            if !node_prefix_matches(node, m.prefix_pool, key, pos) { return }
+            pos += plen
+        }
+        if node.val_id != NO_VAL {
+            f(pos, vals[node.val_id.to_u64()])?
+        }
+        if pos == klen { return }
+        nid = node_find_child(node, n4, n16, n48, n256, key[pos])
+        pos += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arena allocation, prefix pool, and mutation helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn radix_alloc_node<V>(mut m: RadixMap<V>) -> u32 {
+    if m.free_nodes.len() > 0u64 {
+        let id: u32 = m.free_nodes.pop()
+        m.nodes.set(id.to_u64(), RadixNode.empty())
+        return id
+    }
+    let raw: u64 = m.nodes.len()
+    assert raw < NO_NODE.to_u64()
+    m.nodes.push(RadixNode.empty())
+    raw.to_u32()
+}
+
+@inline
+priv fn radix_free_node<V>(mut m: RadixMap<V>, id: u32) {
+    let node: RadixNode = m.nodes.get(id.to_u64())
+    let plen: u64 = node.prefix_len.to_u64()
+    if plen > INLINE_MAX {
+        m.prefix_live_bytes -= plen
+    }
+    let kind: u8 = node.kind
+    let cidx: u32 = node.child_idx
+    if kind == KIND_N4 {
+        m.free_n4.push(cidx)
+    } else if kind == KIND_N16 {
+        m.free_n16.push(cidx)
+    } else if kind == KIND_N48 {
+        m.free_n48.push(cidx)
+    } else if kind == KIND_N256 {
+        m.free_n256.push(cidx)
+    }
+    let dead: RadixNode = RadixNode.empty()
+    dead.kind = KIND_FREE
+    m.nodes.set(id.to_u64(), dead)
+    m.free_nodes.push(id)
+}
+
+@inline
+priv fn radix_alloc_n4<V>(mut m: RadixMap<V>, move slot: Node4) -> u32 {
+    if m.free_n4.len() > 0u64 {
+        let id: u32 = m.free_n4.pop()
+        m.n4.set(id.to_u64(), slot)
+        return id
+    }
+    let raw: u64 = m.n4.len()
+    assert raw < NO_NODE.to_u64()
+    m.n4.push(slot)
+    raw.to_u32()
+}
+
+@inline
+priv fn radix_alloc_n16<V>(mut m: RadixMap<V>, move slot: Node16) -> u32 {
+    if m.free_n16.len() > 0u64 {
+        let id: u32 = m.free_n16.pop()
+        m.n16.set(id.to_u64(), move slot)
+        return id
+    }
+    let raw: u64 = m.n16.len()
+    assert raw < NO_NODE.to_u64()
+    m.n16.push(move slot)
+    raw.to_u32()
+}
+
+@inline
+priv fn radix_alloc_n48<V>(mut m: RadixMap<V>, move slot: Node48) -> u32 {
+    if m.free_n48.len() > 0u64 {
+        let id: u32 = m.free_n48.pop()
+        m.n48.set(id.to_u64(), move slot)
+        return id
+    }
+    let raw: u64 = m.n48.len()
+    assert raw < NO_NODE.to_u64()
+    m.n48.push(move slot)
+    raw.to_u32()
+}
+
+@inline
+priv fn radix_alloc_n256<V>(mut m: RadixMap<V>, move slot: Node256) -> u32 {
+    if m.free_n256.len() > 0u64 {
+        let id: u32 = m.free_n256.pop()
+        m.n256.set(id.to_u64(), move slot)
+        return id
+    }
+    let raw: u64 = m.n256.len()
+    assert raw < NO_NODE.to_u64()
+    m.n256.push(move slot)
+    raw.to_u32()
+}
+
+/// Compacts dead bytes from the out-of-line prefix pool. Called automatically under heavy churn.
+@cold
+@overflow(wrap)
+pub fn RadixMap.compact<V>(mut m: RadixMap<V>) {
+    if m.prefix_pool.len() == m.prefix_live_bytes { return }
+    let next_pool: buf<u8> = std.buf.new<u8>()
+    next_pool.reserve(m.prefix_live_bytes)
+    let old_pool: [u8] = m.prefix_pool.slice_u8(0u64, m.prefix_pool.len())
+    let n: u64 = m.nodes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let node: RadixNode = m.nodes.get(i)
+        if node.kind != KIND_FREE {
+            let plen: u64 = node.prefix_len.to_u64()
+            if plen > INLINE_MAX {
+                let off: u64 = node.prefix_lo
+                let new_off: u64 = next_pool.len()
+                next_pool.reserve(plen)
+                next_pool.copy_from_slice(new_off, old_pool, off, plen)
+                node.prefix_lo = new_off
+                m.nodes.set(i, node)
+            }
+        }
+        i += 1u64
+    }
+    m.prefix_pool = move next_pool
+}
+
+/// Stores `bs` as an inline (`<= 16` B) or pooled prefix, returning `(prefix_lo, prefix_hi, prefix_len)`.
+@inline
+@overflow(wrap)
+priv fn radix_store_prefix<V>(mut m: RadixMap<V>, bs: [u8]) -> (u64, u64, u32) {
+    let plen: u64 = bs.len
+    if plen <= INLINE_MAX {
+        let (lo, hi): (u64, u64) = pack_inline16(bs)
+        return (lo, hi, plen.to_u32())
+    }
+    if m.prefix_pool.len() >= 65_536u64 && m.prefix_live_bytes * 4u64 < m.prefix_pool.len() {
+        m.compact()
+    }
+    assert plen <= NO_NODE.to_u64()
+    let off: u64 = m.prefix_pool.len()
+    m.prefix_pool.reserve(plen)
+    m.prefix_pool.copy_from_slice(off, bs, 0u64, plen)
+    m.prefix_live_bytes += plen
+    (off, 0u64, plen.to_u32())
+}
+
+@inline
+priv fn radix_alloc_val<V>(mut m: RadixMap<V>, owner_nid: u32, move v: V) -> u32 {
+    let raw: u64 = m.values.len()
+    assert raw < NO_VAL.to_u64()
+    m.values.push(move v)
+    m.val_owner.push(owner_nid)
+    raw.to_u32()
+}
+
+@inline
+priv fn radix_replace_val<V>(mut m: RadixMap<V>, vid: u32, move v: V) -> V {
+    let last: u64 = m.values.len()
+    m.values.push(move v)
+    m.values.swap(vid.to_u64(), last)
+    m.values.pop()
+}
+
+@inline
+priv fn radix_remove_val<V>(mut m: RadixMap<V>, vid: u32) -> V {
+    let idx: u64 = vid.to_u64()
+    let last: u64 = m.values.len() - 1u64
+    if idx != last {
+        let tail_owner: u32 = m.val_owner.get(last)
+        let owner_node: RadixNode = m.nodes.get(tail_owner.to_u64())
+        owner_node.val_id = vid
+        m.nodes.set(tail_owner.to_u64(), owner_node)
+        m.values.swap(idx, last)
+        m.val_owner.set(idx, tail_owner)
+    }
+    m.val_owner.truncate(last)
+    m.values.pop()
+}
+
+@inline
+@overflow(wrap)
+priv fn radix_replace_edge<V>(mut m: RadixMap<V>, parent_id: u32, b: u8, new_child: u32) {
+    if parent_id == NO_NODE {
+        m.root = new_child
+        return
+    }
+    let p: RadixNode = m.nodes.get(parent_id.to_u64())
+    let kind: u8 = p.kind
+    if kind == KIND_ONE {
+        p.child_idx = new_child
+        m.nodes.set(parent_id.to_u64(), p)
+        return
+    }
+    if kind == KIND_TWO {
+        if p.one_byte == b {
+            p.child_idx = new_child
+        } else {
+            p.prefix_hi = new_child.to_u64()
+        }
+        m.nodes.set(parent_id.to_u64(), p)
+        return
+    }
+    if kind == KIND_THREE {
+        if p.one_byte == b {
+            p.child_idx = new_child
+        } else if inline_byte1(p) == b {
+            p.prefix_hi = (p.prefix_hi & 0xffff_ffff_0000_0000u64) | new_child.to_u64()
+        } else {
+            p.prefix_hi = (p.prefix_hi & 0x0000_0000_ffff_ffffu64) | (new_child.to_u64() << 32u64)
+        }
+        m.nodes.set(parent_id.to_u64(), p)
+        return
+    }
+    let cidx: u64 = p.child_idx.to_u64()
+    if kind == KIND_N4 {
+        let s4: [Node4] = m.n4.slice_mut(0u64, m.n4.len())
+        let cnt: u64 = p.count.to_u64()
+        let i: u64 = 0u64
+        while i < cnt {
+            if s4[cidx].keys[i] == b {
+                s4[cidx].children[i] = new_child
+                return
+            }
+            i += 1u64
+        }
+        return
+    }
+    if kind == KIND_N16 {
+        let s16: [Node16] = m.n16.slice_mut(0u64, m.n16.len())
+        let cnt: u32 = p.count.to_u32()
+        let v: simd<u8, 16> = std.simd.u8x16.from_array(s16[cidx].keys)
+        let mask: u32 = (v == std.simd.u8x16.splat(b)).bitmask() & ((1u32 << cnt) - 1u32)
+        if mask != 0u32 {
+            s16[cidx].children[mask.trailing_zeros().to_u64()] = new_child
+        }
+        return
+    }
+    if kind == KIND_N48 {
+        let s48: [Node48] = m.n48.slice_mut(0u64, m.n48.len())
+        let pos: u8 = s48[cidx].index[b.to_u64()]
+        if pos != N48_EMPTY {
+            s48[cidx].children[pos.to_u64()] = new_child
+        }
+        return
+    }
+    let s256: [Node256] = m.n256.slice_mut(0u64, m.n256.len())
+    s256[cidx].children[b.to_u64()] = new_child
+}
+
+@overflow(wrap)
+priv fn radix_add_child<V>(mut m: RadixMap<V>, nid: u32, b: u8, child_id: u32) {
+    let node: RadixNode = m.nodes.get(nid.to_u64())
+    let kind: u8 = node.kind
+    if kind == KIND_LEAF {
+        node.kind = KIND_ONE
+        node.count = 1u16
+        node.one_byte = b
+        node.child_idx = child_id
+        m.nodes.set(nid.to_u64(), node)
+        return
+    }
+    if kind == KIND_ONE {
+        if node.prefix_len.to_u64() <= INLINE8_MAX {
+            if b < node.one_byte {
+                node_set_two(mut node, b, child_id, node.one_byte, node.child_idx)
+            } else {
+                node_set_two(mut node, node.one_byte, node.child_idx, b, child_id)
+            }
+            m.nodes.set(nid.to_u64(), node)
+            return
+        }
+        let s4: Node4 = Node4.empty()
+        if b < node.one_byte {
+            s4.keys[0u64] = b
+            s4.children[0u64] = child_id
+            s4.keys[1u64] = node.one_byte
+            s4.children[1u64] = node.child_idx
+        } else {
+            s4.keys[0u64] = node.one_byte
+            s4.children[0u64] = node.child_idx
+            s4.keys[1u64] = b
+            s4.children[1u64] = child_id
+        }
+        node.kind = KIND_N4
+        node.count = 2u16
+        node.child_idx = radix_alloc_n4<V>(mut m, move s4)
+        m.nodes.set(nid.to_u64(), node)
+        return
+    }
+    if kind == KIND_TWO {
+        let b0: u8 = node.one_byte
+        let c0: u32 = node.child_idx
+        let b1: u8 = inline_byte1(node)
+        let c1: u32 = inline_child1(node)
+        if b < b0 {
+            node_set_three(mut node, b, child_id, b0, c0, b1, c1)
+        } else if b < b1 {
+            node_set_three(mut node, b0, c0, b, child_id, b1, c1)
+        } else {
+            node_set_three(mut node, b0, c0, b1, c1, b, child_id)
+        }
+        m.nodes.set(nid.to_u64(), node)
+        return
+    }
+    if kind == KIND_THREE {
+        let s4: Node4 = Node4.empty()
+        s4.keys[0u64] = node.one_byte
+        s4.children[0u64] = node.child_idx
+        s4.keys[1u64] = inline_byte1(node)
+        s4.children[1u64] = inline_child1(node)
+        s4.keys[2u64] = inline_byte2(node)
+        s4.children[2u64] = inline_child2(node)
+        let pos: u64 = 3u64
+        while pos > 0u64 && s4.keys[pos - 1u64] > b {
+            s4.keys[pos] = s4.keys[pos - 1u64]
+            s4.children[pos] = s4.children[pos - 1u64]
+            pos -= 1u64
+        }
+        s4.keys[pos] = b
+        s4.children[pos] = child_id
+        node.prefix_hi = 0u64
+        node.kind = KIND_N4
+        node.count = 4u16
+        node.child_idx = radix_alloc_n4<V>(mut m, move s4)
+        m.nodes.set(nid.to_u64(), node)
+        return
+    }
+    let cidx: u64 = node.child_idx.to_u64()
+    let cnt: u64 = node.count.to_u64()
+    if kind == KIND_N4 {
+        if cnt < 4u64 {
+            let s4: [Node4] = m.n4.slice_mut(0u64, m.n4.len())
+            let pos: u64 = cnt
+            while pos > 0u64 && s4[cidx].keys[pos - 1u64] > b {
+                s4[cidx].keys[pos] = s4[cidx].keys[pos - 1u64]
+                s4[cidx].children[pos] = s4[cidx].children[pos - 1u64]
+                pos -= 1u64
+            }
+            s4[cidx].keys[pos] = b
+            s4[cidx].children[pos] = child_id
+            node.count = (cnt + 1u64).to_u16()
+            m.nodes.set(nid.to_u64(), node)
+            return
+        }
+        let s16: Node16 = Node16.empty()
+        let i: u64 = 0u64
+        while i < 4u64 {
+            s16.keys[i] = m.n4[cidx].keys[i]
+            s16.children[i] = m.n4[cidx].children[i]
+            i += 1u64
+        }
+        let pos: u64 = 4u64
+        while pos > 0u64 && s16.keys[pos - 1u64] > b {
+            s16.keys[pos] = s16.keys[pos - 1u64]
+            s16.children[pos] = s16.children[pos - 1u64]
+            pos -= 1u64
+        }
+        s16.keys[pos] = b
+        s16.children[pos] = child_id
+        m.free_n4.push(node.child_idx)
+        node.kind = KIND_N16
+        node.count = 5u16
+        node.child_idx = radix_alloc_n16<V>(mut m, move s16)
+        m.nodes.set(nid.to_u64(), node)
+        return
+    }
+    if kind == KIND_N16 {
+        if cnt < 16u64 {
+            let s16: [Node16] = m.n16.slice_mut(0u64, m.n16.len())
+            let pos: u64 = cnt
+            while pos > 0u64 && s16[cidx].keys[pos - 1u64] > b {
+                s16[cidx].keys[pos] = s16[cidx].keys[pos - 1u64]
+                s16[cidx].children[pos] = s16[cidx].children[pos - 1u64]
+                pos -= 1u64
+            }
+            s16[cidx].keys[pos] = b
+            s16[cidx].children[pos] = child_id
+            node.count = (cnt + 1u64).to_u16()
+            m.nodes.set(nid.to_u64(), node)
+            return
+        }
+        let s48: Node48 = Node48.empty()
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let kb: u64 = m.n16[cidx].keys[i].to_u64()
+            s48.index[kb] = i.to_u8()
+            s48.children[i] = m.n16[cidx].children[i]
+            s48.present[kb >> 6u64] |= 1u64 << (kb & 63u64)
+            i += 1u64
+        }
+        let bu: u64 = b.to_u64()
+        s48.index[bu] = 16u8
+        s48.children[16u64] = child_id
+        s48.present[bu >> 6u64] |= 1u64 << (bu & 63u64)
+        s48.free_mask = (1u64 << 17u64) - 1u64
+        m.free_n16.push(node.child_idx)
+        node.kind = KIND_N48
+        node.count = 17u16
+        node.child_idx = radix_alloc_n48<V>(mut m, move s48)
+        m.nodes.set(nid.to_u64(), node)
+        return
+    }
+    if kind == KIND_N48 {
+        if cnt < 48u64 {
+            let s48: [Node48] = m.n48.slice_mut(0u64, m.n48.len())
+            let slot: u64 = (~s48[cidx].free_mask).trailing_zeros()
+            let bu: u64 = b.to_u64()
+            s48[cidx].index[bu] = slot.to_u8()
+            s48[cidx].children[slot] = child_id
+            s48[cidx].free_mask |= 1u64 << slot
+            s48[cidx].present[bu >> 6u64] |= 1u64 << (bu & 63u64)
+            node.count = (cnt + 1u64).to_u16()
+            m.nodes.set(nid.to_u64(), node)
+            return
+        }
+        let s256: Node256 = Node256.empty()
+        let w: u64 = 0u64
+        while w < 4u64 {
+            let bits: u64 = m.n48[cidx].present[w]
+            s256.present[w] = bits
+            while bits != 0u64 {
+                let tz: u64 = bits.trailing_zeros()
+                let kb: u64 = (w << 6u64) | tz
+                s256.children[kb] = m.n48[cidx].children[m.n48[cidx].index[kb].to_u64()]
+                bits &= bits - 1u64
+            }
+            w += 1u64
+        }
+        let bu: u64 = b.to_u64()
+        s256.children[bu] = child_id
+        s256.present[bu >> 6u64] |= 1u64 << (bu & 63u64)
+        m.free_n48.push(node.child_idx)
+        node.kind = KIND_N256
+        node.count = 49u16
+        node.child_idx = radix_alloc_n256<V>(mut m, move s256)
+        m.nodes.set(nid.to_u64(), node)
+        return
+    }
+    let s256: [Node256] = m.n256.slice_mut(0u64, m.n256.len())
+    let bu: u64 = b.to_u64()
+    s256[cidx].children[bu] = child_id
+    s256[cidx].present[bu >> 6u64] |= 1u64 << (bu & 63u64)
+    node.count = (cnt + 1u64).to_u16()
+    m.nodes.set(nid.to_u64(), node)
+}
+
+@overflow(wrap)
+priv fn radix_remove_child<V>(mut m: RadixMap<V>, nid: u32, b: u8) {
+    let node: RadixNode = m.nodes.get(nid.to_u64())
+    let kind: u8 = node.kind
+    if kind == KIND_ONE {
+        node.kind = KIND_LEAF
+        node.count = 0u16
+        node.child_idx = NO_NODE
+        node.one_byte = 0u8
+        m.nodes.set(nid.to_u64(), node)
+        return
+    }
+    if kind == KIND_TWO {
+        let rem_b: u8 = if node.one_byte == b { inline_byte1(node) } else { node.one_byte }
+        let rem_c: u32 = if node.one_byte == b { inline_child1(node) } else { node.child_idx }
+        node.prefix_hi = 0u64
+        node.kind = KIND_ONE
+        node.count = 1u16
+        node.one_byte = rem_b
+        node.child_idx = rem_c
+        m.nodes.set(nid.to_u64(), node)
+        return
+    }
+    if kind == KIND_THREE {
+        let b0: u8 = node.one_byte
+        let c0: u32 = node.child_idx
+        let b1: u8 = inline_byte1(node)
+        let c1: u32 = inline_child1(node)
+        let b2: u8 = inline_byte2(node)
+        let c2: u32 = inline_child2(node)
+        if b == b0 {
+            node_set_two(mut node, b1, c1, b2, c2)
+        } else if b == b1 {
+            node_set_two(mut node, b0, c0, b2, c2)
+        } else {
+            node_set_two(mut node, b0, c0, b1, c1)
+        }
+        m.nodes.set(nid.to_u64(), node)
+        return
+    }
+    let cidx: u64 = node.child_idx.to_u64()
+    let cnt: u64 = node.count.to_u64()
+    if kind == KIND_N4 {
+        let s4: [Node4] = m.n4.slice_mut(0u64, m.n4.len())
+        let pos: u64 = 0u64
+        while pos < cnt && s4[cidx].keys[pos] != b { pos += 1u64 }
+        let k: u64 = pos
+        while k + 1u64 < cnt {
+            s4[cidx].keys[k] = s4[cidx].keys[k + 1u64]
+            s4[cidx].children[k] = s4[cidx].children[k + 1u64]
+            k += 1u64
+        }
+        let next_cnt: u64 = cnt - 1u64
+        if next_cnt == 1u64 {
+            let rem_b: u8 = s4[cidx].keys[0u64]
+            let rem_c: u32 = s4[cidx].children[0u64]
+            m.free_n4.push(node.child_idx)
+            node.kind = KIND_ONE
+            node.count = 1u16
+            node.one_byte = rem_b
+            node.child_idx = rem_c
+            m.nodes.set(nid.to_u64(), node)
+            return
+        }
+        if next_cnt == 2u64 && node.prefix_len.to_u64() <= INLINE8_MAX {
+            let b0: u8 = s4[cidx].keys[0u64]
+            let c0: u32 = s4[cidx].children[0u64]
+            let b1: u8 = s4[cidx].keys[1u64]
+            let c1: u32 = s4[cidx].children[1u64]
+            m.free_n4.push(node.child_idx)
+            node_set_two(mut node, b0, c0, b1, c1)
+            m.nodes.set(nid.to_u64(), node)
+            return
+        }
+        node.count = next_cnt.to_u16()
+        m.nodes.set(nid.to_u64(), node)
+        return
+    }
+    if kind == KIND_N16 {
+        let next_cnt: u64 = cnt - 1u64
+        let s16: [Node16] = m.n16.slice_mut(0u64, m.n16.len())
+        let v: simd<u8, 16> = std.simd.u8x16.from_array(s16[cidx].keys)
+        let mask: u32 = (v == std.simd.u8x16.splat(b)).bitmask() & ((1u32 << cnt.to_u32()) - 1u32)
+        let pos: u64 = mask.trailing_zeros().to_u64()
+        let k: u64 = pos
+        while k + 1u64 < cnt {
+            s16[cidx].keys[k] = s16[cidx].keys[k + 1u64]
+            s16[cidx].children[k] = s16[cidx].children[k + 1u64]
+            k += 1u64
+        }
+        if next_cnt <= 3u64 {
+            let s4: Node4 = Node4.empty()
+            let i: u64 = 0u64
+            while i < next_cnt {
+                s4.keys[i] = s16[cidx].keys[i]
+                s4.children[i] = s16[cidx].children[i]
+                i += 1u64
+            }
+            m.free_n16.push(node.child_idx)
+            node.kind = KIND_N4
+            node.count = next_cnt.to_u16()
+            node.child_idx = radix_alloc_n4<V>(mut m, move s4)
+            m.nodes.set(nid.to_u64(), node)
+            return
+        }
+        node.count = next_cnt.to_u16()
+        m.nodes.set(nid.to_u64(), node)
+        return
+    }
+    if kind == KIND_N48 {
+        let next_cnt: u64 = cnt - 1u64
+        let s48: [Node48] = m.n48.slice_mut(0u64, m.n48.len())
+        let bu: u64 = b.to_u64()
+        let slot: u64 = s48[cidx].index[bu].to_u64()
+        s48[cidx].index[bu] = N48_EMPTY
+        s48[cidx].children[slot] = NO_NODE
+        s48[cidx].free_mask &= ~(1u64 << slot)
+        s48[cidx].present[bu >> 6u64] &= ~(1u64 << (bu & 63u64))
+        if next_cnt <= 12u64 {
+            let s16: Node16 = Node16.empty()
+            let out: u64 = 0u64
+            let w: u64 = 0u64
+            while w < 4u64 {
+                let bits: u64 = s48[cidx].present[w]
+                while bits != 0u64 {
+                    let tz: u64 = bits.trailing_zeros()
+                    let kb: u64 = (w << 6u64) | tz
+                    s16.keys[out] = kb.to_u8()
+                    s16.children[out] = s48[cidx].children[s48[cidx].index[kb].to_u64()]
+                    out += 1u64
+                    bits &= bits - 1u64
+                }
+                w += 1u64
+            }
+            m.free_n48.push(node.child_idx)
+            node.kind = KIND_N16
+            node.count = next_cnt.to_u16()
+            node.child_idx = radix_alloc_n16<V>(mut m, move s16)
+            m.nodes.set(nid.to_u64(), node)
+            return
+        }
+        node.count = next_cnt.to_u16()
+        m.nodes.set(nid.to_u64(), node)
+        return
+    }
+    let next_cnt: u64 = cnt - 1u64
+    let s256: [Node256] = m.n256.slice_mut(0u64, m.n256.len())
+    let bu: u64 = b.to_u64()
+    s256[cidx].children[bu] = NO_NODE
+    s256[cidx].present[bu >> 6u64] &= ~(1u64 << (bu & 63u64))
+    if next_cnt <= 36u64 {
+        let s48: Node48 = Node48.empty()
+        let slot: u64 = 0u64
+        let w: u64 = 0u64
+        while w < 4u64 {
+            let bits: u64 = s256[cidx].present[w]
+            s48.present[w] = bits
+            while bits != 0u64 {
+                let tz: u64 = bits.trailing_zeros()
+                let kb: u64 = (w << 6u64) | tz
+                s48.index[kb] = slot.to_u8()
+                s48.children[slot] = s256[cidx].children[kb]
+                slot += 1u64
+                bits &= bits - 1u64
+            }
+            w += 1u64
+        }
+        s48.free_mask = (1u64 << slot) - 1u64
+        m.free_n256.push(node.child_idx)
+        node.kind = KIND_N48
+        node.count = next_cnt.to_u16()
+        node.child_idx = radix_alloc_n48<V>(mut m, move s48)
+        m.nodes.set(nid.to_u64(), node)
+        return
+    }
+    node.count = next_cnt.to_u16()
+    m.nodes.set(nid.to_u64(), node)
+}
+
+@derive(Copy)
+priv struct SplitPrefix {
+    priv hlo: u64,
+    priv hhi: u64,
+    priv hlen: u32,
+    priv sb: u8,
+    priv tlo: u64,
+    priv thi: u64,
+    priv tlen: u32,
+}
+
+/// Splits `nid`'s stored prefix at `split_at` (`< node.prefix_len`), preserving exact
+/// `prefix_live_bytes` and slicing pooled storage in place with zero extra pool allocation.
+@overflow(wrap)
+priv fn radix_split_node_prefix<V>(mut m: RadixMap<V>, nid: u32, split_at: u64) -> SplitPrefix {
+    let node: RadixNode = m.nodes.get(nid.to_u64())
+    let plen: u64 = node.prefix_len.to_u64()
+    let tail_len: u64 = plen - split_at - 1u64
+    if plen <= INLINE_MAX {
+        let tmp: [u8; 16] = [0u8; 16]
+        std.bytes.store_u64_le_slice(mut tmp, 0u64, node.prefix_lo)
+        std.bytes.store_u64_le_slice(mut tmp, 8u64, node.prefix_hi)
+        let (hlo, hhi): (u64, u64) = pack_inline16(tmp[0u64..split_at])
+        let sb: u8 = tmp[split_at]
+        let (tlo, thi): (u64, u64) = pack_inline16(tmp[split_at + 1u64..plen])
+        return SplitPrefix { hlo, hhi, hlen: split_at.to_u32(), sb, tlo, thi, tlen: tail_len.to_u32() }
+    }
+    let off: u64 = node.prefix_lo
+    let pool: [u8] = m.prefix_pool.slice_u8(0u64, m.prefix_pool.len())
+    let sb: u8 = pool[off + split_at]
+    m.prefix_live_bytes -= 1u64
+    let (hlo, hhi): (u64, u64) = if split_at <= INLINE_MAX {
+        m.prefix_live_bytes -= split_at
+        pack_inline16(pool[off..off + split_at])
+    } else {
+        (off, 0u64)
+    }
+    let tail_off: u64 = off + split_at + 1u64
+    let (tlo, thi): (u64, u64) = if tail_len <= INLINE_MAX {
+        m.prefix_live_bytes -= tail_len
+        pack_inline16(pool[tail_off..tail_off + tail_len])
+    } else {
+        (tail_off, 0u64)
+    }
+    SplitPrefix { hlo, hhi, hlen: split_at.to_u32(), sb, tlo, thi, tlen: tail_len.to_u32() }
+}
+
+/// Inserts `(key, value)` into `m`, returning the previous value if `key` already existed.
+@overflow(wrap)
+pub fn RadixMap.replace<V>(mut m: RadixMap<V>, key: [u8], move val: V) -> Option<V> {
+    let klen: u64 = key.len
+    if m.root == NO_NODE {
+        let rid: u32 = radix_alloc_node<V>(mut m)
+        let (plo, phi, plen): (u64, u64, u32) = radix_store_prefix<V>(mut m, key)
+        let vid: u32 = radix_alloc_val<V>(mut m, rid, move val)
+        let rnode: RadixNode = RadixNode.empty()
+        rnode.prefix_lo = plo
+        rnode.prefix_hi = phi
+        rnode.prefix_len = plen
+        rnode.val_id = vid
+        m.nodes.set(rid.to_u64(), rnode)
+        m.root = rid
+        return .None
+    }
+
+    let parent_id: u32 = NO_NODE
+    let parent_byte: u8 = 0u8
+    let nid: u32 = m.root
+    let pos: u64 = 0u64
+    loop {
+        let node: RadixNode = m.nodes.get(nid.to_u64())
+        let plen: u64 = node.prefix_len.to_u64()
+        let cpl: u64 = if plen == 0u64 {
+            0u64
+        } else if plen <= INLINE_MAX {
+            inline16_common_prefix(node.prefix_lo, node.prefix_hi, plen, key, pos)
+        } else {
+            let pool: [u8] = m.prefix_pool.slice_u8(0u64, m.prefix_pool.len())
+            let off: u64 = node.prefix_lo
+            std.bytes.common_prefix_len(pool[off..off + plen], key[pos..klen])
+        }
+
+        if cpl < plen {
+            let sp: SplitPrefix = radix_split_node_prefix<V>(mut m, nid, cpl)
+            let upd_old: RadixNode = m.nodes.get(nid.to_u64())
+            upd_old.prefix_lo = sp.tlo
+            if upd_old.kind != KIND_TWO && upd_old.kind != KIND_THREE {
+                upd_old.prefix_hi = sp.thi
+            }
+            upd_old.prefix_len = sp.tlen
+            m.nodes.set(nid.to_u64(), upd_old)
+
+            let split_id: u32 = radix_alloc_node<V>(mut m)
+            let split_node: RadixNode = RadixNode.empty()
+            split_node.prefix_lo = sp.hlo
+            split_node.prefix_hi = sp.hhi
+            split_node.prefix_len = sp.hlen
+            if pos + cpl == klen {
+                split_node.val_id = radix_alloc_val<V>(mut m, split_id, move val)
+                split_node.kind = KIND_ONE
+                split_node.count = 1u16
+                split_node.one_byte = sp.sb
+                split_node.child_idx = nid
+                m.nodes.set(split_id.to_u64(), split_node)
+            } else {
+                let new_b: u8 = key[pos + cpl]
+                let leaf_id: u32 = radix_alloc_node<V>(mut m)
+                // Publish `split_node` before `radix_store_prefix` may compact `prefix_pool`, then reload
+                // its relocated `prefix_lo` so pooled heads (`sp.hlen > INLINE_MAX`) survive compaction.
+                m.nodes.set(split_id.to_u64(), split_node)
+                let (llo, lhi, llen): (u64, u64, u32) = radix_store_prefix<V>(mut m, key[pos + cpl + 1u64..klen])
+                let lnode: RadixNode = RadixNode.empty()
+                lnode.prefix_lo = llo
+                lnode.prefix_hi = lhi
+                lnode.prefix_len = llen
+                lnode.val_id = radix_alloc_val<V>(mut m, leaf_id, move val)
+                m.nodes.set(leaf_id.to_u64(), lnode)
+
+                let sn: RadixNode = m.nodes.get(split_id.to_u64())
+                if sp.hlen.to_u64() <= INLINE8_MAX {
+                    if sp.sb < new_b {
+                        node_set_two(mut sn, sp.sb, nid, new_b, leaf_id)
+                    } else {
+                        node_set_two(mut sn, new_b, leaf_id, sp.sb, nid)
+                    }
+                } else {
+                    let s4: Node4 = Node4.empty()
+                    if sp.sb < new_b {
+                        s4.keys[0u64] = sp.sb
+                        s4.children[0u64] = nid
+                        s4.keys[1u64] = new_b
+                        s4.children[1u64] = leaf_id
+                    } else {
+                        s4.keys[0u64] = new_b
+                        s4.children[0u64] = leaf_id
+                        s4.keys[1u64] = sp.sb
+                        s4.children[1u64] = nid
+                    }
+                    sn.kind = KIND_N4
+                    sn.count = 2u16
+                    sn.child_idx = radix_alloc_n4<V>(mut m, move s4)
+                }
+                m.nodes.set(split_id.to_u64(), sn)
+            }
+            radix_replace_edge<V>(mut m, parent_id, parent_byte, split_id)
+            return .None
+        }
+
+        pos += plen
+        if pos == klen {
+            if node.val_id != NO_VAL {
+                return .Some(radix_replace_val<V>(mut m, node.val_id, move val))
+            }
+            let upd: RadixNode = m.nodes.get(nid.to_u64())
+            upd.val_id = radix_alloc_val<V>(mut m, nid, move val)
+            m.nodes.set(nid.to_u64(), upd)
+            return .None
+        }
+
+        let b: u8 = key[pos]
+        let child: u32 = node_find_child(
+            node,
+            m.n4.slice(0u64, m.n4.len()),
+            m.n16.slice(0u64, m.n16.len()),
+            m.n48.slice(0u64, m.n48.len()),
+            m.n256.slice(0u64, m.n256.len()),
+            b,
+        )
+        if child == NO_NODE {
+            let leaf_id: u32 = radix_alloc_node<V>(mut m)
+            let (llo, lhi, llen): (u64, u64, u32) = radix_store_prefix<V>(mut m, key[pos + 1u64..klen])
+            let lnode: RadixNode = RadixNode.empty()
+            lnode.prefix_lo = llo
+            lnode.prefix_hi = lhi
+            lnode.prefix_len = llen
+            lnode.val_id = radix_alloc_val<V>(mut m, leaf_id, move val)
+            m.nodes.set(leaf_id.to_u64(), lnode)
+            radix_add_child<V>(mut m, nid, b, leaf_id)
+            return .None
+        }
+
+        parent_id = nid
+        parent_byte = b
+        nid = child
+        pos += 1u64
+    }
+}
+
+/// Inserts `(key, val)` into `m`, overwriting any previous value for `key`.
+@inline
+pub fn RadixMap.insert<V>(mut m: RadixMap<V>, key: [u8], move val: V) {
+    let _ = m.replace(key, move val)
+}
+
+/// Inserts UTF-8 string `(key, val)` into `m`, overwriting any previous value for `key`.
+@inline
+pub fn RadixMap.insert_str<V>(mut m: RadixMap<V>, key: str, move val: V) {
+    let bs: [u8] = key
+    let _ = m.replace(bs, move val)
+}
+
+/// Inserts UTF-8 string `(key, val)` into `m`, returning any previous value for `key`.
+@inline
+pub fn RadixMap.replace_str<V>(mut m: RadixMap<V>, key: str, move val: V) -> Option<V> {
+    let bs: [u8] = key
+    m.replace(bs, move val)
+}
+
+/// Promotes an inline `KIND_TWO` or `KIND_THREE` node to `KIND_N4` before its prefix grows > 8B.
+@cold
+@overflow(wrap)
+priv fn radix_promote_inline_to_n4<V>(mut m: RadixMap<V>, cid: u32) {
+    let child: RadixNode = m.nodes.get(cid.to_u64())
+    let s4: Node4 = Node4.empty()
+    s4.keys[0u64] = child.one_byte
+    s4.children[0u64] = child.child_idx
+    s4.keys[1u64] = inline_byte1(child)
+    s4.children[1u64] = inline_child1(child)
+    let cnt: u16 = if child.kind == KIND_THREE {
+        s4.keys[2u64] = inline_byte2(child)
+        s4.children[2u64] = inline_child2(child)
+        3u16
+    } else {
+        2u16
+    }
+    child.prefix_hi = 0u64
+    child.kind = KIND_N4
+    child.count = cnt
+    child.child_idx = radix_alloc_n4<V>(mut m, move s4)
+    m.nodes.set(cid.to_u64(), child)
+}
+
+/// Cold path for `radix_merge_single_child` when compaction is due: stages merged bytes in a
+/// temporary `Vec<u8>`, clears both dead pooled prefixes before calling `compact()`, then appends.
+@cold
+@overflow(wrap)
+priv fn radix_merge_pooled_compact<V>(
+    mut m: RadixMap<V>,
+    nid: u32,
+    cid: u32,
+    node: RadixNode,
+    child: RadixNode,
+    cb: u8,
+    total: u64,
+    dead_bytes: u64,
+) {
+    let buf_vec: Vec<u8> = Vec.with_capacity<u8>(total)
+    let pool: [u8] = m.prefix_pool.slice_u8(0u64, m.prefix_pool.len())
+    node_append_prefix(node, pool, mut buf_vec)
+    buf_vec.push(cb)
+    node_append_prefix(child, pool, mut buf_vec)
+
+    let clr_n: RadixNode = m.nodes.get(nid.to_u64())
+    clr_n.prefix_len = 0u32
+    m.nodes.set(nid.to_u64(), clr_n)
+    let clr_c: RadixNode = m.nodes.get(cid.to_u64())
+    clr_c.prefix_len = 0u32
+    m.nodes.set(cid.to_u64(), clr_c)
+    m.prefix_live_bytes -= dead_bytes
+
+    m.compact()
+
+    assert total <= NO_NODE.to_u64()
+    let off: u64 = m.prefix_pool.len()
+    m.prefix_pool.reserve(total)
+    m.prefix_pool.copy_from_slice(off, buf_vec.view_of(), 0u64, total)
+    m.prefix_live_bytes += total
+
+    let upd_child: RadixNode = m.nodes.get(cid.to_u64())
+    upd_child.prefix_lo = off
+    upd_child.prefix_hi = 0u64
+    upd_child.prefix_len = total.to_u32()
+    m.nodes.set(cid.to_u64(), upd_child)
+}
+
+/// Merges single-child non-value node `nid` (`KIND_ONE`) with its sole child, re-compressing
+/// `nid.prefix + nid.one_byte + child.prefix` into `child` and freeing `nid`.
+@overflow(wrap)
+priv fn radix_merge_single_child<V>(mut m: RadixMap<V>, parent_id: u32, parent_byte: u8, nid: u32) {
+    let node: RadixNode = m.nodes.get(nid.to_u64())
+    let cb: u8 = node.one_byte
+    let cid: u32 = node.child_idx
+    let child: RadixNode = m.nodes.get(cid.to_u64())
+
+    let plen: u64 = node.prefix_len.to_u64()
+    let clen: u64 = child.prefix_len.to_u64()
+    let total: u64 = plen + 1u64 + clen
+    if total > INLINE8_MAX && (child.kind == KIND_TWO || child.kind == KIND_THREE) {
+        radix_promote_inline_to_n4<V>(mut m, cid)
+        child = m.nodes.get(cid.to_u64())
+    }
+    if total <= INLINE_MAX {
+        let tmp: [u8; 16] = [0u8; 16]
+        let i: u64 = 0u64
+        while i < plen {
+            tmp[i] = inline16_byte(node.prefix_lo, node.prefix_hi, i)
+            i += 1u64
+        }
+        tmp[plen] = cb
+        let j: u64 = 0u64
+        while j < clen {
+            tmp[plen + 1u64 + j] = inline16_byte(child.prefix_lo, child.prefix_hi, j)
+            j += 1u64
+        }
+        let (mlo, mhi): (u64, u64) = pack_inline16(tmp[0u64..total])
+        child.prefix_lo = mlo
+        if child.kind != KIND_TWO && child.kind != KIND_THREE {
+            child.prefix_hi = mhi
+        }
+        child.prefix_len = total.to_u32()
+        m.nodes.set(cid.to_u64(), child)
+    } else {
+        let dead_bytes: u64 = (if plen > INLINE_MAX { plen } else { 0u64 }) + (if clen > INLINE_MAX { clen } else { 0u64 })
+        if m.prefix_pool.len() >= 65_536u64 && (m.prefix_live_bytes - dead_bytes) * 4u64 < m.prefix_pool.len() {
+            radix_merge_pooled_compact<V>(mut m, nid, cid, node, child, cb, total, dead_bytes)
+        } else if total <= 256u64 {
+            // Fast zero-alloc path: stage into a 256B stack buffer and bulk-copy into `prefix_pool`.
+            let tmp: [u8; 256] = [0u8; 256]
+            let pool: [u8] = m.prefix_pool.slice_u8(0u64, m.prefix_pool.len())
+            if plen > 0u64 {
+                if plen <= INLINE_MAX {
+                    std.bytes.store_u64_le_slice(mut tmp[0u64..256u64], 0u64, node.prefix_lo)
+                    if plen > 8u64 {
+                        std.bytes.store_u64_le_slice(mut tmp[0u64..256u64], 8u64, node.prefix_hi)
+                    }
+                } else {
+                    let _ = std.slice.copy_bytes(mut tmp[0u64..plen], pool[node.prefix_lo..node.prefix_lo + plen])
+                }
+            }
+            tmp[plen] = cb
+            let cbase: u64 = plen + 1u64
+            if clen > 0u64 {
+                if clen <= INLINE_MAX {
+                    if cbase + 16u64 <= 256u64 {
+                        std.bytes.store_u64_le_slice(mut tmp[0u64..256u64], cbase, child.prefix_lo)
+                        if clen > 8u64 {
+                            std.bytes.store_u64_le_slice(mut tmp[0u64..256u64], cbase + 8u64, child.prefix_hi)
+                        }
+                    } else {
+                        let j: u64 = 0u64
+                        while j < clen {
+                            tmp[cbase + j] = inline16_byte(child.prefix_lo, child.prefix_hi, j)
+                            j += 1u64
+                        }
+                    }
+                } else {
+                    let _ = std.slice.copy_bytes(mut tmp[cbase..total], pool[child.prefix_lo..child.prefix_lo + clen])
+                }
+            }
+            let off: u64 = m.prefix_pool.len()
+            m.prefix_pool.reserve(total)
+            m.prefix_pool.copy_from_slice(off, tmp[0u64..total], 0u64, total)
+            m.prefix_live_bytes = m.prefix_live_bytes - dead_bytes + total
+            // Clear nid.prefix_len so radix_free_node does not double-subtract `plen`.
+            let clr_n: RadixNode = m.nodes.get(nid.to_u64())
+            clr_n.prefix_len = 0u32
+            m.nodes.set(nid.to_u64(), clr_n)
+            child.prefix_lo = off
+            child.prefix_hi = 0u64
+            child.prefix_len = total.to_u32()
+            m.nodes.set(cid.to_u64(), child)
+        } else {
+            assert total <= NO_NODE.to_u64()
+            let buf_vec: Vec<u8> = Vec.with_capacity<u8>(total)
+            let pool: [u8] = m.prefix_pool.slice_u8(0u64, m.prefix_pool.len())
+            node_append_prefix(node, pool, mut buf_vec)
+            buf_vec.push(cb)
+            node_append_prefix(child, pool, mut buf_vec)
+            let off: u64 = m.prefix_pool.len()
+            m.prefix_pool.reserve(total)
+            m.prefix_pool.copy_from_slice(off, buf_vec.view_of(), 0u64, total)
+            m.prefix_live_bytes = m.prefix_live_bytes - dead_bytes + total
+            let clr_n: RadixNode = m.nodes.get(nid.to_u64())
+            clr_n.prefix_len = 0u32
+            m.nodes.set(nid.to_u64(), clr_n)
+            child.prefix_lo = off
+            child.prefix_hi = 0u64
+            child.prefix_len = total.to_u32()
+            m.nodes.set(cid.to_u64(), child)
+        }
+    }
+    radix_replace_edge<V>(mut m, parent_id, parent_byte, cid)
+    radix_free_node<V>(mut m, nid)
+}
+
+/// Removes `key` from `m` and returns its stored value, re-compressing affected paths.
+@overflow(wrap)
+pub fn RadixMap.remove<V>(mut m: RadixMap<V>, key: [u8]) -> Option<V> {
+    let nid: u32 = m.root
+    if nid == NO_NODE { return .None }
+    let klen: u64 = key.len
+    let gp_id: u32 = NO_NODE
+    let gp_byte: u8 = 0u8
+    let p_id: u32 = NO_NODE
+    let p_byte: u8 = 0u8
+    let pos: u64 = 0u64
+
+    while nid != NO_NODE {
+        let node: RadixNode = m.nodes.get(nid.to_u64())
+        let plen: u64 = node.prefix_len.to_u64()
+        if plen != 0u64 {
+            if klen - pos < plen { return .None }
+            if plen <= INLINE_MAX {
+                if !inline16_matches_exact(node.prefix_lo, node.prefix_hi, plen, key, pos) { return .None }
+            } else {
+                if !pool_matches_exact(m.prefix_pool, node.prefix_lo, plen, key, pos) { return .None }
+            }
+            pos += plen
+        }
+        if pos == klen {
+            if node.val_id == NO_VAL { return .None }
+            let vid: u32 = node.val_id
+            node.val_id = NO_VAL
+            m.nodes.set(nid.to_u64(), node)
+            let removed: V = radix_remove_val<V>(mut m, vid)
+
+            let cur: RadixNode = m.nodes.get(nid.to_u64())
+            if cur.kind == KIND_ONE {
+                radix_merge_single_child<V>(mut m, p_id, p_byte, nid)
+            } else if cur.kind == KIND_LEAF {
+                radix_free_node<V>(mut m, nid)
+                if p_id == NO_NODE {
+                    m.root = NO_NODE
+                } else {
+                    radix_remove_child<V>(mut m, p_id, p_byte)
+                    let parent: RadixNode = m.nodes.get(p_id.to_u64())
+                    if parent.kind == KIND_ONE && parent.val_id == NO_VAL {
+                        radix_merge_single_child<V>(mut m, gp_id, gp_byte, p_id)
+                    }
+                }
+            }
+            return .Some(move removed)
+        }
+
+        let b: u8 = key[pos]
+        let child: u32 = node_find_child(
+            node,
+            m.n4.slice(0u64, m.n4.len()),
+            m.n16.slice(0u64, m.n16.len()),
+            m.n48.slice(0u64, m.n48.len()),
+            m.n256.slice(0u64, m.n256.len()),
+            b,
+        )
+        gp_id = p_id
+        gp_byte = p_byte
+        p_id = nid
+        p_byte = b
+        nid = child
+        pos += 1u64
+    }
+    .None
+}
+
+/// Removes UTF-8 string `key` from `m` and returns its stored value.
+@inline
+pub fn RadixMap.remove_str<V>(mut m: RadixMap<V>, key: str) -> Option<V> {
+    let bs: [u8] = key
+    m.remove(bs)
+}

@@ -1,0 +1,902 @@
+/// JSON output: disambiguated key prefixes and the streaming `to-json` / `dump` sinks.
+namespace bcsv
+
+@derive(Copy)
+priv enum JsonShape { Array, Object }
+
+/// Pre-encoded disambiguated JSON key prefixes (`{"k0":`, `,"k1":`, ...) plus fused opening-quote
+/// prefixes (`{"k0":"`, `","k1":"`, ...) built once on header setup. Invalid UTF-8 in headers is
+/// deferred until the first non-blank data row so header-only files keep exact exit-0 parity.
+priv struct JsonHeader {
+    shape: JsonShape = .Object
+    ncols: u64
+    has_err: bool
+    err_line: u64
+    err_at: u64
+    has_extra_collision: bool
+    extra_lo: Vec<u64>
+    extra_hi: Vec<u64>
+    buf: std.bytes.Bytes
+    starts: Vec<u64>
+    ends: Vec<u64>
+    qbuf: std.bytes.Bytes
+    qoffs: Vec<u64>
+    row_overhead: u64
+}
+
+priv fn json_header_empty(shape: JsonShape) -> JsonHeader {
+    JsonHeader {
+        shape,
+        ncols: 0u64,
+        has_err: false,
+        err_line: 1u64,
+        err_at: 0u64,
+        has_extra_collision: false,
+        extra_lo: Vec.new<u64>(),
+        extra_hi: Vec.new<u64>(),
+        buf: std.bytes.Bytes.new(),
+        starts: Vec.new<u64>(),
+        ends: Vec.new<u64>(),
+        qbuf: std.bytes.Bytes.new(),
+        qoffs: Vec.new<u64>(),
+        row_overhead: 4u64,
+    }
+}
+
+priv fn json_header_build(data: [u8], hdr: Vec<csv.FieldSpan>, opts: csv.Options) -> JsonHeader {
+    let k: u64 = hdr.len()
+    if k == 0u64 { return json_header_empty(.Object) }
+    let has_err: bool = false
+    let err_line: u64 = 1u64
+    let err_at: u64 = 0u64
+    let names: Vec<str> = try {
+        disambiguate_headers(data, hdr, opts)?
+    } catch {
+        BadUtf8.Invalid { line, at } => {
+            has_err = true
+            err_line = line
+            err_at = at
+            Vec.new<str>()
+        },
+    }
+    if has_err {
+        let h = json_header_empty(.Object)
+        h.ncols = k
+        h.has_err = true
+        h.err_line = err_line
+        h.err_at = err_at
+        return h
+    }
+    let raw_extras: Vec<u64> = Vec.new<u64>()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(k * 16u64 + 16u64)
+    let qbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(k * 18u64 + 16u64)
+    let starts: Vec<u64> = Vec.with_capacity<u64>(k)
+    let ends: Vec<u64> = Vec.with_capacity<u64>(k)
+    let qoffs: Vec<u64> = Vec.with_capacity<u64>(k + 1u64)
+    for i in 0..k {
+        let name: str = names[i]
+        if parse_canonical_extra_num(name) is .Some(num) {
+            raw_extras.push(num)
+        }
+        let s: u64 = buf.len()
+        buf.push_byte(if i == 0u64 { 123u8 } else { 44u8 })
+        std.json.push_str(mut buf, name)
+        buf.push_byte(58u8)
+        let e: u64 = buf.len()
+        starts.push(s)
+        ends.push(e)
+        qoffs.push(qbuf.len())
+        if i > 0u64 { qbuf.push_byte(34u8) }
+        qbuf.push_bytes(buf.view_range(s, e))
+        qbuf.push_byte(34u8)
+    }
+    let qtot: u64 = qbuf.len()
+    qoffs.push(qtot)
+    // Pad 32 zero bytes so `u8x32.load(hv, ks)` is always in bounds for every `ks < qtot`.
+    for _p in 0..32 { qbuf.push_byte(0u8) }
+    let (extra_lo, extra_hi) = merge_extra_runs(move raw_extras)
+    let has_extra_collision: bool = extra_lo.len() > 0u64
+    let row_overhead: u64 = qtot + 4u64
+    JsonHeader {
+        ncols: k,
+        has_err,
+        err_line,
+        err_at,
+        has_extra_collision,
+        extra_lo,
+        extra_hi,
+        buf,
+        starts,
+        ends,
+        qbuf,
+        qoffs,
+        row_overhead,
+    }
+}
+
+/// Parses the canonical decimal `u64` suffix of `"_extra_<n>"` (no leading zeros except `"0"`, no
+/// overflow), matching the exact keys emitted by `emit_extra_key`.
+priv fn parse_canonical_extra_num(name: str) -> Option<u64> {
+    if name.len <= 7u64 || !name.starts_with("_extra_") { return .None }
+    let first: u8 = name.byte(7u64)
+    if first == '0' { return if name.len == 8u64 { .Some(0u64) } else { .None } }
+    if first < '1' || first > '9' { return .None }
+    let acc: u64 = (first - '0').to_u64()
+    for i in 8u64..name.len {
+        let b: u8 = name.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn merge_extra_runs(move raw_in: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    let raw: Vec<u64> = move raw_in
+    let m: u64 = raw.len()
+    if m == 0u64 { return (Vec.new<u64>(), Vec.new<u64>()) }
+    if m > 1u64 { raw.sort_by(|a: u64, b: u64| -> std.Ordering { a.cmp(b) }) }
+    let los: Vec<u64> = Vec.with_capacity<u64>(m)
+    let his: Vec<u64> = Vec.with_capacity<u64>(m)
+    let cur_lo: u64 = raw[0]
+    let cur_hi: u64 = raw[0]
+    for i in 1u64..m {
+        let v: u64 = raw[i]
+        if cur_hi == std.u64.MAX || v <= cur_hi + 1u64 {
+            if v > cur_hi { cur_hi = v }
+        } else {
+            los.push(cur_lo)
+            his.push(cur_hi)
+            cur_lo = v
+            cur_hi = v
+        }
+    }
+    los.push(cur_lo)
+    his.push(cur_hi)
+    (los, his)
+}
+
+priv fn emit_extra_key(mut out: Out, jh: JsonHeader, next_num: u64) -> u64 {
+    let n: u64 = next_num
+    if jh.has_extra_collision {
+        let lo: u64 = 0u64
+        let hi: u64 = jh.extra_hi.len()
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2u64
+            if jh.extra_hi[mid] < n { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo < jh.extra_lo.len() && jh.extra_lo[lo] <= n {
+            n = jh.extra_hi[lo] + 1u64
+        }
+    }
+    out.ensure(34u64)
+    out.push_byte(if jh.ncols == 0 && next_num == 1 { '{' } else { ',' })
+    out.push_str("\"_extra_")
+    out.push_u64(n)
+    out.push_str("\":")
+    n + 1u64
+}
+
+/// Encode `field` as a JSON string into `out` while tracking exact 1-based line numbers across
+/// multiline quoted fields and rolling back `out.len` to `row_out_save` on invalid UTF-8.
+priv fn push_json_field_tracked(
+    mut out: Out,
+    field: [u8],
+    quoting: csv.Quoting,
+    utf8_ok: bool,
+    mut cur_line: u64,
+    row_out_save: u64,
+    mut has_err: bool,
+    mut err_line: u64,
+    mut err_at: u64,
+) {
+    if utf8_ok {
+        out_push_json_valid(mut out, field)
+    } else {
+        try {
+            out_push_json_range(mut out, field, 0u64, field.len)?
+        } catch {
+            std.Malformed { at } => {
+                let stop: u64 = if at <= field.len { at } else { field.len }
+                out.len = row_out_save
+                has_err = true
+                err_line = cur_line + count_line_breaks(field, 0u64, stop)
+                err_at = at
+                return
+            },
+        }
+    }
+    if !(quoting is csv.Quoting.Plain) && has_any(field, 10u8, 13u8, 13u8) {
+        cur_line += count_line_breaks(field, 0u64, field.len)
+    }
+}
+
+/// For an ASCII or pre-validated UTF-8 block without backslashes, CR or other control
+/// characters, only quotes and LF need JSON escaping. In a valid quoted field a pair of
+/// CSV quotes takes exactly the same space as the JSON escape. Write it
+/// directly, without decoding the entire field to scratch first.
+@derive(Copy)
+enum JsonText { General, Ascii }
+
+@inline
+fn json_key(mut s: JsonSink) {
+    if s.col < s.jhdr.ncols {
+        let start = s.jhdr.starts[s.col]
+        s.out.append(s.jhdr.buf.view_of(), start, s.jhdr.ends[s.col] - start)
+    } else if s.jhdr.shape is .Array {
+        s.out.push_byte(if s.col == 0 { '[' } else { ',' })
+    } else {
+        s.extra_n = emit_extra_key(mut s.out, s.jhdr, s.extra_n)
+    }
+}
+
+/// Append the body of an ASCII or pre-validated UTF-8 JSON string (without surrounding quotes) into `out`, escaping
+/// `"` (consuming `q_step` input bytes) as `\"` and `\n` as `\n`. Returns newlines consumed.
+@overflow(wrap)
+priv fn write_json_ascii_body(mut out: Out, field: [u8], q_step: u64) -> u64 {
+    let n: u64 = field.len
+    if n == 0u64 { return 0u64 }
+    let max_add: u64 = n * 2u64
+    let base: u64 = out.len
+    out.ensure(max_add)
+    let dst: [u8] = out.b.slice_mut(base, base + max_add)
+    let pos: u64 = 0u64
+    let at: u64 = 0u64
+    let lines: u64 = 0u64
+    while at < n {
+        let stop = std.bytes.find_byte2(field, at, n, 34u8, 10u8)
+        let run = stop - at
+        if run > 0u64 {
+            pos = copy_into(mut dst, pos, field, at, run)
+        }
+        if stop == n { break }
+        if field[stop] == 10u8 {
+            std.bytes.store_u16_le_slice(mut dst, pos, 0x6e5cu16)
+            pos += 2u64
+            lines += 1u64
+            at = stop + 1u64
+        } else {
+            std.bytes.store_u16_le_slice(mut dst, pos, 0x225cu16)
+            pos += 2u64
+            at = stop + q_step
+        }
+    }
+    out.len = base + pos
+    lines
+}
+
+fn json_quoted_ascii(mut s: JsonSink, field: [u8], quoting: csv.Quoting) {
+    // A bare quote in a permissive plain field is a single byte.
+    let q_step: u64 = if quoting is .Escaped { 2u64 } else { 1u64 }
+    s.out.push_byte(34u8)
+    s.cur_line += write_json_ascii_body(mut s.out, field, q_step)
+    s.out.push_byte(34u8)
+}
+
+@derive(Copy)
+priv enum BlankRow { Skip, Emit }
+
+/// Streaming `FieldSink` for `to-json`: decodes general fields through `StreamReader`,
+/// emits keyed JSON objects (or JSON arrays under `--no-headers`), handles blank rows per `blank`,
+/// preserves duplicate headers and ragged `_extra_N` fields, and records exact 1-based line on `BadUtf8`.
+priv struct JsonSink {
+    out: Out
+    jhdr: JsonHeader
+    priv blank: BlankRow
+    text: JsonText = .General
+    chunk_utf8_ok: bool = false
+    q_open: bool = false
+    col: u64
+    extra_n: u64
+    cur_line: u64
+    row_line_start: u64 = 1u64
+    row_out_save: u64
+    has_err: bool
+    err_line: u64
+    err_at: u64
+}
+
+priv fn json_sink_with(blank: BlankRow) -> JsonSink {
+    JsonSink {
+        out: Out.new(),
+        jhdr: json_header_empty(.Array),
+        blank,
+        col: 0u64,
+        extra_n: 1u64,
+        cur_line: 1u64,
+        row_out_save: 0u64,
+        has_err: false,
+        err_line: 1u64,
+        err_at: 0u64,
+    }
+}
+
+pub fn json_sink() -> JsonSink { json_sink_with(.Skip) }
+
+impl csv.FieldSink for JsonSink {
+    @inline
+    fn unescape(s: JsonSink) -> bool { s.text is .General }
+    fn on_field(mut s: JsonSink, field: [u8], _opts: csv.Options, span: csv.FieldSpan) {
+        if s.has_err { return }
+        if s.col == 0u64 {
+            s.row_out_save = s.out.len
+            if s.jhdr.has_err {
+                s.has_err = true
+                s.err_line = s.jhdr.err_line
+                s.err_at = s.jhdr.err_at
+                return
+            }
+        }
+        json_key(mut s)
+        if s.text is .Ascii {
+            if span.quoting is .Plain && !has_any(field, '"', '"', '"') {
+                wrap_quoted_raw(mut s.out, field, 0, field.len, '"')
+            } else {
+                json_quoted_ascii(mut s, field, span.quoting)
+            }
+        } else {
+            push_json_field_tracked(mut s.out, field, span.quoting, s.chunk_utf8_ok, mut s.cur_line, s.row_out_save,
+                mut s.has_err, mut s.err_line, mut s.err_at)
+        }
+        s.col += 1
+    }
+    fn on_row(mut s: JsonSink, row: csv.Row) {
+        if s.has_err { return }
+        if row.fields == 0u64 {
+            if s.blank is .Emit { s.out.push_str("[]\n") }
+            s.col = 0u64
+            s.cur_line = row.line
+            return
+        }
+        let k: u64 = s.jhdr.ncols
+        if s.jhdr.shape is .Array {
+            s.out.push_u16_le(0x0a5du16) // "]\n"
+        } else {
+            let c: u64 = s.col
+            if c < k {
+                let hv: [u8] = s.jhdr.buf.view_of()
+                while c < k {
+                    let ks: u64 = s.jhdr.starts[c]
+                    let ke: u64 = s.jhdr.ends[c]
+                    s.out.append(hv, ks, ke - ks)
+                    s.out.push_u16_le(0x2222u16) // "\"\""
+                    c += 1u64
+                }
+            }
+            s.out.push_u16_le(0x0a7du16) // "}\n"
+        }
+        s.col = 0u64
+        s.extra_n = 1u64
+        s.cur_line = row.line
+    }
+}
+
+/// Streaming `FieldSink` for `dump`: emits canonical JSON arrays for every record (including `[]`
+/// for blank lines) directly from `StreamReader`'s unescaped fields.
+priv struct DumpSink {
+    inner: JsonSink
+}
+
+pub fn dump_sink() -> DumpSink { DumpSink { inner: json_sink_with(.Emit) } }
+
+impl csv.FieldSink for DumpSink {
+    @inline
+    fn unescape(s: DumpSink) -> bool { csv.FieldSink.unescape(s.inner) }
+    @inline
+    fn on_field(mut s: DumpSink, field: [u8], opts: csv.Options, span: csv.FieldSpan) {
+        csv.FieldSink.on_field(mut s.inner, field, opts, span)
+    }
+    @inline
+    fn on_row(mut s: DumpSink, row: csv.Row) { csv.FieldSink.on_row(mut s.inner, row) }
+}
+
+impl csv.PlainSink for DumpSink {
+    fn accepts(s: DumpSink) -> bool { csv.PlainSink.accepts(s.inner) }
+    fn next_column(s: DumpSink) -> Option<u64> { csv.PlainSink.next_column(s.inner) }
+    fn on_plain_field(mut s: DumpSink, field: [u8]) { csv.PlainSink.on_plain_field(mut s.inner, field) }
+    fn on_plain_row(mut s: DumpSink, raw: [u8], row: csv.Row) { csv.PlainSink.on_plain_row(mut s.inner, raw, row) }
+}
+
+impl csv.QuotedSink for DumpSink {
+    fn accepts_quoted(s: DumpSink) -> bool { csv.QuotedSink.accepts_quoted(s.inner) }
+    @inline(always) fn next_quoted_col(s: DumpSink) -> Option<u64> { csv.QuotedSink.next_quoted_col(s.inner) }
+    @inline(always) fn on_quoted_field(mut s: DumpSink, f: [u8], sp: csv.FieldSpan, nq: bool) { csv.QuotedSink.on_quoted_field(mut s.inner, f, sp, nq) }
+    @inline(always) fn on_quoted_row(mut s: DumpSink, raw: [u8], hq: bool, row: csv.Row) { csv.QuotedSink.on_quoted_row(mut s.inner, raw, hq, row) }
+    fn rollback_row(mut s: DumpSink) { csv.QuotedSink.rollback_row(mut s.inner) }
+}
+
+/// Quoted and plain runs share this input check. Reject every non-ASCII
+/// byte, backslash and control byte except LF using `2x u8x32` (0 `%zmm`).
+priv fn json_ascii(data: [u8]) -> bool { let k = scan_json_chunk(data, data.len, 34u8); k == 1u8 || k == 2u8 }
+
+/// Classify `data[0..end]` (ending at `'\n'` when `end > 0`) in one `2x u8x32` pass:
+/// - `0`: backslash, disallowed control byte, bare CR, or quoted + CR
+/// - `1`: ASCII-clean quoted LF (only `"` and `\n` need escaping)
+/// - `2` / `3`: plain LF / CRLF-only ASCII
+/// - `4` / `5`: plain LF / CRLF-only with non-ASCII bytes (caller checks `is_valid_utf8`)
+/// - `6`: quoted LF with non-ASCII bytes (caller checks `is_valid_utf8`)
+@overflow(wrap)
+priv fn scan_json_chunk(data: [u8], end: u64, quote: u8) -> u8 {
+    let at: u64 = 0u64
+    let v32 = std.simd.u8x32.splat(32u8)
+    let v128 = std.simd.u8x32.splat(128u8)
+    let vnl = std.simd.u8x32.splat(10u8)
+    let vcr = std.simd.u8x32.splat(13u8)
+    let vbs = std.simd.u8x32.splat(92u8)
+    let vq = std.simd.u8x32.splat(quote)
+    let has_q: bool = false
+    let has_cr: bool = false
+    let has_hi: bool = false
+    while end - at >= 64u64 {
+        let w = data[at..at + 64u64]
+        let v0 = std.simd.u8x32.load(w, 0u64)
+        let v1 = std.simd.u8x32.load(w, 32u64)
+        let b0 = ((v0 < v32) & (v0 != vnl) & (v0 != vcr)) | (v0 == vbs)
+        let b1 = ((v1 < v32) & (v1 != vnl) & (v1 != vcr)) | (v1 == vbs)
+        if (b0 | b1).bitmask() != 0u32 { return 0u8 }
+        if ((v0 | v1) >= v128).bitmask() != 0u32 { has_hi = true }
+        if ((v0 == vq) | (v1 == vq)).bitmask() != 0u32 { has_q = true }
+        let cr0 = (v0 == vcr).bitmask()
+        let cr1 = (v1 == vcr).bitmask()
+        if (cr0 | cr1) != 0u32 {
+            has_cr = true
+            let lf_m = (v0 == vnl).bitmask().to_u64() | ((v1 == vnl).bitmask().to_u64() << 32u64)
+            if !crlf_mask_ok(data, end, at + 64u64, cr0, cr1, lf_m) { return 0u8 }
+        }
+        at += 64u64
+    }
+    while at < end {
+        let b = data[at]
+        if (b < 32u8 && b != 10u8 && b != 13u8) || b == 92u8 { return 0u8 }
+        if b >= 128u8 { has_hi = true }
+        if b == quote { has_q = true }
+        if b == 13u8 {
+            has_cr = true
+            if at + 1u64 >= end || data[at + 1u64] != 10u8 { return 0u8 }
+        }
+        at += 1u64
+    }
+    if has_q { return if has_cr { 0u8 } else if has_hi { 6u8 } else { 1u8 } }
+    if has_hi { if has_cr { 5u8 } else { 4u8 } } else if has_cr { 3u8 } else { 2u8 }
+}
+
+@cold
+@overflow(wrap)
+priv fn json_obj_emit_mid_slow(
+    mut dst: [u8], pos_in: u64, dlim: u64, hv: [u8], ks: u64, klen: u64, data: [u8], fstart: u64, flen: u64,
+) -> Option<u64> {
+    let room = dlim - pos_in
+    if klen > room || flen > room - klen { return .None }
+    let pos = copy_into(mut dst, pos_in, hv, ks, klen)
+    .Some(if flen > 0u64 { copy_into(mut dst, pos, data, fstart, flen) } else { pos })
+}
+
+@cold
+@overflow(wrap)
+priv fn json_obj_emit_last_slow(
+    mut dst: [u8], pos_in: u64, dlim: u64, hv: [u8], qoffs: [u64], k: u64, qtot: u64,
+    ks: u64, klen: u64, data: [u8], fstart: u64, flen: u64, c_next: u64,
+) -> Option<u64> {
+    let pos = pos_in
+    let tail_len = if c_next < k { qtot - qoffs[c_next] } else { 0u64 }
+    let need_fixed = klen + tail_len + 3u64
+    let room = dlim - pos
+    if need_fixed > room || flen > room - need_fixed { return .None }
+    pos = copy_into(mut dst, pos, hv, ks, klen)
+    if flen > 0u64 { pos = copy_into(mut dst, pos, data, fstart, flen) }
+    if tail_len > 0u64 { pos = copy_into(mut dst, pos, hv, qoffs[c_next], tail_len) }
+    std.bytes.store_u16_le_slice(mut dst, pos, 0x7d22u16)
+    dst[pos + 2u64] = 10u8
+    .Some(pos + 3u64)
+}
+
+@cold
+@overflow(wrap)
+priv fn json_arr_emit_field_slow(
+    mut dst: [u8], pos_in: u64, dlim: u64, data: [u8], fstart: u64, flen: u64, col: u64, close: bool,
+) -> Option<u64> {
+    let pos = pos_in
+    let room = dlim - pos
+    let pfx: u64 = if col == 0u64 { 2u64 } else { 3u64 }
+    let fixed: u64 = if close { pfx + 3u64 } else { pfx }
+    if fixed > room || flen > room - fixed { return .None }
+    if col == 0u64 {
+        std.bytes.store_u16_le_slice(mut dst, pos, 0x225bu16)
+        pos += 2u64
+    } else {
+        std.bytes.store_u16_le_slice(mut dst, pos, 0x2c22u16)
+        dst[pos + 2u64] = 34u8
+        pos += 3u64
+    }
+    if flen > 0u64 { pos = copy_into(mut dst, pos, data, fstart, flen) }
+    if close {
+        std.bytes.store_u16_le_slice(mut dst, pos, 0x5d22u16)
+        dst[pos + 2u64] = 10u8
+        pos += 3u64
+    }
+    .Some(pos)
+}
+
+@derive(Copy)
+priv struct JsonPlainStep {
+    next: u64
+    rows: u64
+    pos: u64
+    hit_extra: bool
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn json_copy_wild32(mut dst: [u8], pos: u64, src: [u8], from: u64) {
+    let v = std.simd.u8x32.load(src, from)
+    std.simd.u8x32.store(v, mut dst, pos)
+}
+
+@derive(Copy)
+priv struct JsonPlainSpec {
+    priv from: u64
+    priv end: u64
+    priv delim: u8
+    priv strip_cr: bool
+    priv k: u64
+    priv is_obj: bool
+    priv emit_empty: bool
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn json_arr_write_fast32(mut dst: [u8], pos: u64, data: [u8], fstart: u64, flen: u64, col: u64) -> u64 {
+    let p = if col == 0u64 {
+        std.bytes.store_u16_le_slice(mut dst, pos, 0x225bu16)
+        pos + 2u64
+    } else {
+        std.bytes.store_u32_le_slice(mut dst, pos, 0x00222c22u32)
+        pos + 3u64
+    }
+    json_copy_wild32(mut dst, p, data, fstart)
+    p + flen
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn emit_json_plain_core(
+    data: [u8],
+    hv: [u8],
+    qoffs: [u64],
+    spec: JsonPlainSpec,
+    mut out: Out,
+) -> JsonPlainStep {
+    let dlim: u64 = out.b.len()
+    let dst: [u8] = out.b.slice_mut(0u64, dlim)
+    let dlim64: u64 = if dlim >= 64u64 { dlim - 64u64 } else { 0u64 }
+    let pos: u64 = out.len
+    if spec.is_obj && (spec.end > data.len || spec.k + 1u64 > qoffs.len) {
+        return JsonPlainStep { next: spec.from, rows: 0u64, pos, hit_extra: false }
+    }
+    let row_start: u64 = spec.from
+    let row_out_start: u64 = pos
+    let fstart: u64 = spec.from
+    let col: u64 = 0u64
+    let rows: u64 = 0u64
+    let base: u64 = spec.from
+    let qtot: u64 = if spec.is_obj { qoffs[spec.k] } else { 0u64 }
+    let vd = std.simd.u8x32.splat(spec.delim)
+    let vnl = std.simd.u8x32.splat(10u8)
+    let end96: u64 = if spec.end >= 96u64 { spec.end - 96u64 } else { 0u64 }
+    if spec.end >= 96u64 && dlim >= 64u64 {
+        while base <= end96 {
+            let w = data[base..base + 64u64]
+            let v0 = std.simd.u8x32.load(w, 0u64)
+            let v1 = std.simd.u8x32.load(w, 32u64)
+            let nl = (v0 == vnl).bitmask().to_u64() | ((v1 == vnl).bitmask().to_u64() << 32u64)
+            let d_all = (v0 == vd).bitmask().to_u64() | ((v1 == vd).bitmask().to_u64() << 32u64)
+            let sep = nl | d_all
+            while sep != 0u64 {
+                let bit = sep.trailing_zeros() & 63u64
+                let bmask = 1u64 << bit
+                sep = sep & (sep - 1u64)
+                let stop = base + bit
+                if (nl & bmask) == 0u64 {
+                    let flen = stop - fstart
+                    if spec.is_obj {
+                        if col >= spec.k { return JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: true } }
+                        let ks = qoffs[col]
+                        let klen = qoffs[col + 1u64] - ks
+                        if klen <= 32u64 && flen <= 32u64 && pos <= dlim64 {
+                            json_copy_wild32(mut dst, pos, hv, ks)
+                            json_copy_wild32(mut dst, pos + klen, data, fstart)
+                            pos += klen + flen
+                        } else {
+                            let .Some(np) = json_obj_emit_mid_slow(mut dst, pos, dlim, hv, ks, klen, data, fstart, flen) else {
+                                return JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: false }
+                            }
+                            pos = np
+                        }
+                    } else if flen <= 32u64 && pos <= dlim64 {
+                        pos = json_arr_write_fast32(mut dst, pos, data, fstart, flen, col)
+                    } else {
+                        let .Some(np) = json_arr_emit_field_slow(mut dst, pos, dlim, data, fstart, flen, col, false) else {
+                            return JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: false }
+                        }
+                        pos = np
+                    }
+                    col += 1u64
+                    fstart = stop + 1u64
+                } else {
+                    let rstop = if spec.strip_cr && stop > row_start && data[stop - 1u64] == 13u8 { stop - 1u64 } else { stop }
+                    if row_start < rstop {
+                        let flen = rstop - fstart
+                        if spec.is_obj {
+                            if col >= spec.k { return JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: true } }
+                            let ks = qoffs[col]
+                            let klen = qoffs[col + 1u64] - ks
+                            let c_next = col + 1u64
+                            if c_next == spec.k && klen <= 32u64 && flen <= 29u64 && pos <= dlim64 {
+                                json_copy_wild32(mut dst, pos, hv, ks)
+                                json_copy_wild32(mut dst, pos + klen, data, fstart)
+                                pos += klen + flen
+                                std.bytes.store_u16_le_slice(mut dst, pos, 0x7d22u16)
+                                dst[pos + 2u64] = 10u8
+                                pos += 3u64
+                            } else {
+                                let .Some(np) = json_obj_emit_last_slow(mut dst, pos, dlim, hv, qoffs, spec.k, qtot, ks, klen, data, fstart, flen, c_next) else {
+                                    return JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: false }
+                                }
+                                pos = np
+                            }
+                        } else if flen <= 32u64 && pos <= dlim64 {
+                            pos = json_arr_write_fast32(mut dst, pos, data, fstart, flen, col)
+                            std.bytes.store_u32_le_slice(mut dst, pos, 0x000a5d22u32)
+                            pos += 3u64
+                        } else {
+                            let .Some(np) = json_arr_emit_field_slow(mut dst, pos, dlim, data, fstart, flen, col, true) else {
+                                return JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: false }
+                            }
+                            pos = np
+                        }
+                    } else if !spec.is_obj && spec.emit_empty {
+                        if dlim - pos < 3u64 { return JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: false } }
+                        std.bytes.store_u16_le_slice(mut dst, pos, 0x5d5bu16)
+                        dst[pos + 2u64] = 10u8
+                        pos += 3u64
+                    }
+                    rows += 1u64
+                    row_start = stop + 1u64
+                    row_out_start = pos
+                    fstart = row_start
+                    col = 0u64
+                }
+            }
+            base += 64u64
+        }
+    }
+    while base < spec.end {
+        let b = data[base]
+        if b == spec.delim {
+            let flen = base - fstart
+            if spec.is_obj {
+                if col >= spec.k { return JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: true } }
+                let ks = qoffs[col]
+                let klen = qoffs[col + 1u64] - ks
+                let room = dlim - pos
+                if klen > room || flen > room - klen { return JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: false } }
+                pos = copy_into(mut dst, pos, hv, ks, klen)
+                if flen > 0u64 { pos = copy_into(mut dst, pos, data, fstart, flen) }
+            } else {
+                let .Some(np) = json_arr_emit_field_slow(mut dst, pos, dlim, data, fstart, flen, col, false) else {
+                    return JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: false }
+                }
+                pos = np
+            }
+            col += 1u64
+            fstart = base + 1u64
+        } else if b == 10u8 {
+            let rstop = if spec.strip_cr && base > row_start && data[base - 1u64] == 13u8 { base - 1u64 } else { base }
+            if row_start < rstop {
+                let flen = rstop - fstart
+                if spec.is_obj {
+                    if col >= spec.k { return JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: true } }
+                    let ks = qoffs[col]
+                    let klen = qoffs[col + 1u64] - ks
+                    let .Some(np) = json_obj_emit_last_slow(mut dst, pos, dlim, hv, qoffs, spec.k, qtot, ks, klen, data, fstart, flen, col + 1u64) else {
+                        return JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: false }
+                    }
+                    pos = np
+                } else {
+                    let .Some(np) = json_arr_emit_field_slow(mut dst, pos, dlim, data, fstart, flen, col, true) else {
+                        return JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: false }
+                    }
+                    pos = np
+                }
+            } else if !spec.is_obj && spec.emit_empty {
+                if dlim - pos < 3u64 { return JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: false } }
+                std.bytes.store_u16_le_slice(mut dst, pos, 0x5d5bu16)
+                dst[pos + 2u64] = 10u8
+                pos += 3u64
+            }
+            rows += 1u64
+            row_start = base + 1u64
+            row_out_start = pos
+            fstart = row_start
+            col = 0u64
+        }
+        base += 1u64
+    }
+    JsonPlainStep { next: row_start, rows, pos: row_out_start, hit_extra: false }
+}
+
+/// Write a plain (quote-free, LF or CRLF-only) ASCII or pre-validated UTF-8 JSON object stream from `data[from..end]`
+/// directly into `out`, using branchless 32-byte overlapping copies whenever `klen <= 32`,
+/// `flen <= 32`, and 64 bytes of spare tail remain. Stops cleanly at a row boundary before
+/// overflowing `out.b` or when a row exceeds `k` columns.
+@overflow(wrap)
+priv fn emit_json_plain_obj_into(
+    data: [u8], from: u64, end: u64, delim: u8, strip_cr: bool, hv: [u8], qoffs: [u64], k: u64, mut out: Out,
+) -> JsonPlainStep {
+    emit_json_plain_core(data, hv, qoffs, JsonPlainSpec { from, end, delim, strip_cr, k, is_obj: true, emit_empty: false }, mut out)
+}
+
+/// Write a plain (quote-free, LF or CRLF-only) ASCII or pre-validated UTF-8 JSON array stream (`to-json --no-headers`
+/// when `emit_empty` is false, `dump` when `emit_empty` is true) directly into `out`.
+@overflow(wrap)
+priv fn emit_json_plain_arr_into(
+    data: [u8], from: u64, end: u64, delim: u8, strip_cr: bool, emit_empty: bool, mut out: Out,
+) -> JsonPlainStep {
+    let no_hv: [u8; 0] = []
+    let no_q: [u64; 0] = []
+    emit_json_plain_core(data, no_hv, no_q, JsonPlainSpec { from, end, delim, strip_cr, k: 0u64, is_obj: false, emit_empty }, mut out)
+}
+
+impl csv.PlainSink for JsonSink {
+    fn accepts(s: JsonSink) -> bool {
+        !s.has_err && !s.jhdr.has_err && s.text is .Ascii
+    }
+
+    @inline
+    fn next_column(s: JsonSink) -> Option<u64> { .Some(s.col) }
+
+    @inline
+    fn on_plain_field(mut s: JsonSink, field: [u8]) {
+        json_key(mut s)
+        wrap_quoted_raw(mut s.out, field, 0, field.len, '"')
+        s.col += 1
+    }
+
+    @inline
+    fn on_plain_row(mut s: JsonSink, _raw: [u8], row: csv.Row) {
+        csv.FieldSink.on_row(mut s, row)
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn json_quoted_field_slow(mut s: JsonSink, field: [u8], span: csv.FieldSpan, need_quotes: bool) {
+    let q_step: u64 = if span.quoting is csv.Quoting.Escaped { 2u64 } else { 1u64 }
+    let need_esc = span.quoting is csv.Quoting.Escaped || (need_quotes && has_any(field, 10u8, 10u8, 10u8))
+    if s.col < s.jhdr.ncols || s.jhdr.shape is .Array {
+        if s.col < s.jhdr.ncols {
+            let ks = s.jhdr.qoffs[s.col]
+            s.out.append(s.jhdr.qbuf.view_of(), ks, s.jhdr.qoffs[s.col + 1u64] - ks)
+        } else if s.col == 0u64 { s.out.push_u16_le(0x225bu16) }
+        else { s.out.push_u16_le(0x2c22u16); s.out.push_byte(34u8) }
+        if need_esc { s.cur_line += write_json_ascii_body(mut s.out, field, q_step) }
+        else { s.out.append(field, 0u64, field.len) }
+        s.q_open = true
+    } else {
+        if s.q_open {
+            s.out.push_byte(34u8)
+            s.q_open = false
+        }
+        s.extra_n = emit_extra_key(mut s.out, s.jhdr, s.extra_n)
+        if span.quoting is csv.Quoting.Escaped || (need_quotes && has_any(field, 10u8, 10u8, 10u8)) {
+            json_quoted_ascii(mut s, field, span.quoting)
+        } else {
+            wrap_quoted_raw(mut s.out, field, 0u64, field.len, 34u8)
+        }
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn json_quoted_row_slow(mut s: JsonSink, row: csv.Row) {
+    let k: u64 = s.jhdr.ncols
+    if s.q_open {
+        let tail_len: u64 = if s.col < k { s.jhdr.qoffs[k] - s.jhdr.qoffs[s.col] } else { 0u64 }
+        let base: u64 = s.out.len
+        s.out.ensure(tail_len + 3u64)
+        let dst: [u8] = s.out.b.slice_mut(base, base + tail_len + 3u64)
+        let mid: u64 = if tail_len > 0u64 {
+            copy_into(mut dst, 0u64, s.jhdr.qbuf.view_of(), s.jhdr.qoffs[s.col], tail_len)
+        } else { 0u64 }
+        std.bytes.store_u16_le_slice(mut dst, mid, 0x7d22u16)
+        dst[mid + 2u64] = 10u8
+        s.out.len = base + tail_len + 3u64
+        s.q_open = false
+    } else {
+        s.out.push_u16_le(0x0a7du16)
+    }
+    s.col = 0u64
+    s.extra_n = 1u64
+    s.cur_line = row.line
+}
+
+impl csv.QuotedSink for JsonSink {
+    fn accepts_quoted(s: JsonSink) -> bool {
+        !s.has_err && !s.jhdr.has_err && s.text is .Ascii && (s.jhdr.shape is .Array || s.jhdr.ncols > 0u64)
+    }
+
+    @inline(always)
+    fn next_quoted_col(s: JsonSink) -> Option<u64> { .Some(s.col) }
+
+    @inline(always)
+    @overflow(wrap)
+    fn on_quoted_field(mut s: JsonSink, field: [u8], span: csv.FieldSpan, need_quotes: bool) {
+        let c: u64 = s.col
+        if c == 0u64 {
+            s.row_out_save = s.out.len
+            s.row_line_start = s.cur_line
+        }
+        let plain = !(span.quoting is csv.Quoting.Escaped) && !(need_quotes && has_any(field, 10u8, 10u8, 10u8))
+        if plain && c < s.jhdr.ncols && s.jhdr.qoffs[c + 1u64] - s.jhdr.qoffs[c] <= 32u64 {
+            let ks: u64 = s.jhdr.qoffs[c]
+            let klen: u64 = s.jhdr.qoffs[c + 1u64] - ks
+            let flen: u64 = field.len
+            let base: u64 = s.out.len
+            s.out.ensure(klen + flen + 32u64)
+            let dst: [u8] = s.out.b.slice_mut(base, base + klen + flen + 32u64)
+            json_copy_wild32(mut dst, 0u64, s.jhdr.qbuf.view_of(), ks)
+            if flen > 0u64 { let _ = copy_into(mut dst, klen, field, 0u64, flen) }
+            s.out.len = base + klen + flen
+            s.q_open = true
+        } else if plain && s.jhdr.shape is .Array {
+            let flen: u64 = field.len
+            let pfx: u64 = if c == 0u64 { 2u64 } else { 3u64 }
+            let base: u64 = s.out.len
+            s.out.ensure(pfx + flen + 1u64)
+            let dst: [u8] = s.out.b.slice_mut(base, base + pfx + flen + 1u64)
+            if c == 0u64 { std.bytes.store_u16_le_slice(mut dst, 0u64, 0x225bu16) }
+            else { std.bytes.store_u32_le_slice(mut dst, 0u64, 0x00222c22u32) }
+            if flen > 0u64 { let _ = copy_into(mut dst, pfx, field, 0u64, flen) }
+            s.out.len = base + pfx + flen
+            s.q_open = true
+        } else {
+            json_quoted_field_slow(mut s, field, span, need_quotes)
+        }
+        s.col = c + 1u64
+    }
+
+    @inline(always)
+    @overflow(wrap)
+    fn on_quoted_row(mut s: JsonSink, _raw: [u8], _has_quote: bool, row: csv.Row) {
+        if row.fields == 0u64 {
+            if s.blank is .Emit { s.out.push_str("[]\n") }
+            s.cur_line = row.line
+            return
+        }
+        if s.q_open && (s.jhdr.shape is .Array || s.col == s.jhdr.ncols) {
+            let base: u64 = s.out.len
+            s.out.ensure(3u64)
+            let dst: [u8] = s.out.b.slice_mut(base, base + 3u64)
+            std.bytes.store_u16_le_slice(mut dst, 0u64, if s.jhdr.shape is .Array { 0x5d22u16 } else { 0x7d22u16 })
+            dst[2u64] = 10u8
+            s.out.len = base + 3u64
+            s.q_open = false
+            s.col = 0u64
+            s.extra_n = 1u64
+            s.cur_line = row.line
+            return
+        }
+        json_quoted_row_slow(mut s, row)
+    }
+
+    fn rollback_row(mut s: JsonSink) {
+        if s.col > 0u64 {
+            s.out.len = s.row_out_save
+            s.cur_line = s.row_line_start
+        }
+        s.col = 0u64
+        s.extra_n = 1u64
+        s.q_open = false
+    }
+}

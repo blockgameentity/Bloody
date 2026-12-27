@@ -1,0 +1,1926 @@
+/// End-to-end tests for K2 `@c_symbol` -> `@c_fn` root closure (docs/blood-pain.md 184):
+/// singleton `stage_link` (`Main`, `Tests`, `library`), `conduct_close_full`, package scoping,
+/// cohort `stage_link_group`, `slice_cohort_link`, and `close_test_process`.
+/// The `cs.closed` fixtures use `std.ffi.CFn<u64>` so `finish_bind_runtime` does not ask a `std`-free
+/// store for `BufGlue`/`Flush` on `BirTypeNode.Fn`; the cohort test uses `std.ffi.CFn<fn(i64) -> i64>`.
+namespace blood.query;
+
+priv const CSYM_STD_FFI: str = "namespace std.ffi;\n@repr(transparent) @derive(Copy) pub struct CFn<F> { priv addr: u64 }\n"
+
+priv fn csym_pkg(root: str, is_root: bool) -> blood.PkgMeta {
+    blood.PkgMeta {
+        id: blood.PackageId.of_root(root)
+        trust: .Std
+        allow_ffi: true
+        is_root
+        is_external: false
+        caps: blood.Cap.Ffi.bit() | blood.Cap.Unsafe.bit()
+        test_caps: blood.Cap.Ffi.bit() | blood.Cap.Unsafe.bit()
+        root: root.clone()
+        entry: ""
+    }
+}
+
+priv fn csym_import(pkgs: Vec<(str, blood.PkgMeta)>, units: Vec<(str, str, str)>) -> (blood.store_v2.Session, Map<str, blood_core.DefId>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, blood.store_v2.DiskFault, QueryFault, blood.drive.ImportFault, blood_core.SourceFault } {
+    std.sys.Fs.make_dir_all("/cache")?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+    let owner = blood.store_v2.recover_tip("/store")?
+    let names = Map.new<blood.PackageId, str>()
+    let pkg_list: Vec<blood.PkgMeta> = []
+    let ops: Vec<blood.ingest.DeltaOp> = []
+    let has_std = false
+    for (pname, _) in pkgs {
+        if pname == "std" { has_std = true }
+    }
+    if !has_std {
+        let std_meta = csym_pkg("std", false)
+        names.insert(std_meta.id, "std")
+        pkg_list.push(std_meta)
+        ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: "std/ffi.blood", batch: "std", text: CSYM_STD_FFI } })
+    }
+    for (pname, meta) in pkgs {
+        names.insert(meta.id, pname.clone())
+        pkg_list.push(meta.clone())
+    }
+    for (path, batch, text) in units {
+        ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: path.clone(), batch: batch.clone(), text: text.clone() } })
+    }
+    let delta = blood.ingest.IngestDelta { pkgs: pkg_list, ops }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+    let _ = ingest_k2(mut owner, move edits)?
+    let by_name = Map.new<str, blood_core.DefId>()
+    for entry in owner.admit_catalog()? {
+        let full = blood.ingest.vis_label(display_name(entry.name))
+        let short = blood.ingest.vis_label(entry.name.label)
+        by_name.insert("${entry.name.pkg}:$full", entry.id)
+        by_name.insert("${entry.name.pkg}:$short", entry.id)
+    }
+    (owner, by_name)
+}
+
+priv fn csym_has_unit(link: LinkInputs, id: blood_core.DefId) -> bool {
+    for row in link.units {
+        if row.key.specialization is .None && row.key.id == id { break true }
+    } else { false }
+}
+
+priv fn csym_has_node(link: LinkInputs, id: blood_core.DefId) -> bool {
+    let want = CloseNode.Member { def: as_lineage(id) }
+    for entry in link.graph {
+        if entry.node == want { break true }
+    } else { false }
+}
+
+priv fn csym_req(roots: Vec<blood_core.Product>, pkgs: Vec<(str, blood.PkgMeta)>, target: CloseTarget, cache_dir: str, workers: u64) -> QueryRequest {
+    let req = cutoff_request()
+    req.cache_dir = cache_dir.clone()
+    req.scope = .Roots(roots.clone())
+    req.index = .Selection
+    req.workers = workers
+    req.copy_answers = false
+    req.parameters.insert(close_target_key(), blood_core.packed(target))
+    let has_std = false
+    for (pname, meta) in pkgs {
+        if pname == "std" { has_std = true }
+        req.parameters.insert(pkg_meta_key(pname), blood_core.packed(meta))
+    }
+    if !has_std {
+        req.parameters.insert(pkg_meta_key("std"), blood_core.packed(csym_pkg("std", false)))
+    }
+    req
+}
+
+test "k2 c_symbol: singleton stage_link and conduct_close_full retain callback, transitive helper, and dependency only" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let app = csym_pkg("pkg/app", true)
+            let dep = csym_pkg("pkg/dep", false)
+            let other = csym_pkg("pkg/other", true)
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("app", app), ("dep", dep), ("other", other)]
+            let dep_src = "namespace dep;\nfn leaf(x: i64) -> i64 { x + 7 }\n@c_fn(\"k2_cb_hook\")\npriv fn hook(x: i64) -> i64 { leaf(x) }\n@c_fn(\"k2_cb_unused\")\npub fn unused(x: i64) -> i64 { x }\n"
+            let other_src = "namespace other;\n@c_fn(\"k2_cb_hook\")\npub fn hook(x: i64) -> i64 { x - 1 }\n"
+            let app_src = "namespace app;\nextern service CbSys {\n    @c_symbol(\"k2_cb_hook\")\n    fn hook_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_cb_external_only\")\n    fn ext_addr() -> std.ffi.CFn<u64>;\n}\n@export(\"k2_cb_go\")\nfn go(x: i64) -> i64 {\n    provide { CbSys } {\n        let a = CbSys.hook_addr()\n        let b = CbSys.ext_addr()\n        let _ = a\n        let _ = b\n    }\n    x\n}\nfn quiet() -> i64 { 1 }\n"
+            let (owner, ids) = csym_import(pkgs.clone(), [
+                ("pkg/dep/src/cb.blood", "dep", dep_src)
+                ("pkg/other/src/cb.blood", "other", other_src)
+                ("pkg/app/src/main.blood", "app", app_src)
+            ])?
+            let go = ids.get_cloned("app:app.go") ?? fail NotFound {}
+            let quiet = ids.get_cloned("app:app.quiet") ?? fail NotFound {}
+            let hook = ids.get_cloned("dep:dep.hook") ?? fail NotFound {}
+            let leaf = ids.get_cloned("dep:dep.leaf") ?? fail NotFound {}
+            let unused = ids.get_cloned("dep:dep.unused") ?? fail NotFound {}
+            let other_hook = ids.get_cloned("other:other.hook") ?? fail NotFound {}
+
+            // Program link (`Main`) + `conduct_close_full`.
+            let prod = member_product(go, .Link)
+            let req = csym_req([prod], pkgs.clone(), CloseTarget { triple: "aarch64-apple-darwin" }, "/cache-main", 1)
+            std.sys.Fs.make_dir_all(req.cache_dir.clone())?
+            let cs = QuerySession.check(move owner, req)?
+            assert cs.is_clean()
+            let link = cs.selected_link(prod)?
+            assert csym_has_unit(link, hook) && csym_has_node(link, hook)
+            assert csym_has_unit(link, leaf) && csym_has_node(link, leaf)
+            assert !csym_has_unit(link, unused) && !csym_has_unit(link, other_hook)
+            let closed = cs.closed(prod)?
+            assert closed.unit_by_hash.contains(close_identity(go))
+            assert closed.unit_by_hash.contains(close_identity(hook))
+            assert closed.unit_by_hash.contains(close_identity(leaf))
+            assert !closed.unit_by_hash.contains(close_identity(other_hook))
+
+            // Library link (`--cdylib`).
+            let lib_req = csym_req([prod], pkgs.clone(), CloseTarget { triple: "aarch64-apple-darwin", exports: [go] }, "/cache-lib", 1)
+            std.sys.Fs.make_dir_all(lib_req.cache_dir.clone())?
+            let lcs = QuerySession.check(blood.store_v2.recover_tip("/store")?, lib_req)?
+            assert lcs.is_clean()
+            let llink = lcs.selected_link(prod)?
+            assert csym_has_unit(llink, hook) && csym_has_node(llink, hook)
+            assert csym_has_unit(llink, leaf) && !csym_has_unit(llink, other_hook)
+            let lclosed = lcs.closed(prod)?
+            assert lclosed.unit_by_hash.contains(close_identity(hook))
+            assert lclosed.unit_by_hash.contains(close_identity(leaf))
+
+            // Root that does not take `@c_symbol` pulls nothing in.
+            let qprod = member_product(quiet, .Link)
+            let qreq = csym_req([qprod], pkgs, CloseTarget { triple: "aarch64-apple-darwin" }, "/cache-quiet", 1)
+            std.sys.Fs.make_dir_all(qreq.cache_dir.clone())?
+            let qcs = QuerySession.check(blood.store_v2.recover_tip("/store")?, qreq)?
+            assert qcs.is_clean()
+            let qlink = qcs.selected_link(qprod)?
+            assert !csym_has_unit(qlink, hook) && !csym_has_unit(qlink, other_hook)
+        }
+    }
+}
+
+test "k2 c_symbol: already-carried callback is not duplicated and transitive @c_symbol chain closes" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let app = csym_pkg("pkg/app", true)
+            let dep = csym_pkg("pkg/dep", false)
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("app", app), ("dep", dep)]
+            let dep_src = "namespace dep;\n@c_fn(\"k2_dup_cb\")\npub fn dep_cb() -> i64 { 2 }\n@c_fn(\"k2_chain_b\")\npriv fn chain_b() -> i64 { 9 }\n"
+            let app_src = "namespace app;\nextern service Sys {\n    @c_symbol(\"k2_dup_cb\") fn dup() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_chain_a\") fn ca() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_chain_b\") fn cb() -> std.ffi.CFn<u64>;\n}\n@c_fn(\"k2_dup_cb\")\npub fn local_cb() -> i64 { 1 }\n@c_fn(\"k2_chain_a\")\npriv fn chain_a() -> i64 {\n    provide { Sys } { let p = Sys.cb(); let _ = p }\n    3\n}\n@export(\"k2_calls_local\")\nfn calls_local() -> i64 {\n    provide { Sys } { let p = Sys.dup(); let _ = p }\n    local_cb()\n}\n@export(\"k2_starts_chain\")\nfn starts_chain() -> i64 {\n    provide { Sys } { let p = Sys.ca(); let _ = p }\n    0\n}\n"
+            let (owner, ids) = csym_import(pkgs.clone(), [
+                ("pkg/dep/src/dep.blood", "dep", dep_src)
+                ("pkg/app/src/app.blood", "app", app_src)
+            ])?
+            let calls_local = ids.get_cloned("app:app.calls_local") ?? fail NotFound {}
+            let local_cb = ids.get_cloned("app:app.local_cb") ?? fail NotFound {}
+            let dep_cb = ids.get_cloned("dep:dep.dep_cb") ?? fail NotFound {}
+            let starts_chain = ids.get_cloned("app:app.starts_chain") ?? fail NotFound {}
+            let chain_a = ids.get_cloned("app:app.chain_a") ?? fail NotFound {}
+            let chain_b = ids.get_cloned("dep:dep.chain_b") ?? fail NotFound {}
+
+            let p1 = member_product(calls_local, .Link)
+            let r1 = csym_req([p1], pkgs.clone(), CloseTarget { triple: "aarch64-apple-darwin" }, "/cache-dup", 1)
+            std.sys.Fs.make_dir_all(r1.cache_dir.clone())?
+            let c1 = QuerySession.check(move owner, r1)?
+            let l1 = c1.selected_link(p1)?
+            assert csym_has_unit(l1, local_cb) && !csym_has_unit(l1, dep_cb)
+
+            let p2 = member_product(starts_chain, .Link)
+            let r2 = csym_req([p2], pkgs, CloseTarget { triple: "aarch64-apple-darwin" }, "/cache-chain", 1)
+            std.sys.Fs.make_dir_all(r2.cache_dir.clone())?
+            let c2 = QuerySession.check(blood.store_v2.recover_tip("/store")?, r2)?
+            let l2 = c2.selected_link(p2)?
+            assert csym_has_unit(l2, chain_a) && csym_has_unit(l2, chain_b)
+            assert csym_has_node(l2, chain_a) && csym_has_node(l2, chain_b)
+            let b2 = c2.closed(p2)?
+            assert b2.unit_by_hash.contains(close_identity(chain_a))
+            assert b2.unit_by_hash.contains(close_identity(chain_b))
+        }
+    }
+}
+
+test "k2 c_symbol: cohort stage_link_group matches singletons, isolates slice_cohort_link, and respects root package scope" {
+    let manifests: Vec<Vec<u8>> = []
+    let links: Vec<Vec<u8>> = []
+    for workers in [1u64, 4u64] {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Process.Test } {
+                let app = csym_pkg("pkg/app", true)
+                let other = csym_pkg("pkg/other", true)
+                let pkgs: Vec<(str, blood.PkgMeta)> = [("app", app), ("other", other)]
+                let other_src = "namespace other;\n@c_fn(\"k2_coh_other_only\")\npub fn foreign_cb() -> i64 { 5 }\ntest \"other_plain\" { () }\n"
+                let app_src = "namespace app;\nextern service Sys {\n    @c_symbol(\"k2_coh_cb\") fn cb() -> std.ffi.CFn<fn(i64) -> i64>;\n    @c_symbol(\"k2_coh_other_only\") fn foreign() -> std.ffi.CFn<fn() -> i64>;\n}\nfn cb_helper(x: i64) -> i64 { x * 2 }\n@c_fn(\"k2_coh_cb\")\npriv fn cb_fn(x: i64) -> i64 { cb_helper(x) }\nfn take_cb() -> i64 needs { Sys } {\n    let p = Sys.cb(); let q = Sys.foreign(); let _ = p; let _ = q\n    1\n}\ntest \"uses_cb\" { provide { Sys } { let _ = take_cb(); () } }\ntest \"plain\" { () }\n"
+                let (owner, ids) = csym_import(pkgs.clone(), [
+                    ("pkg/other/src/other.blood", "other", other_src)
+                    ("pkg/app/src/app.blood", "app", app_src)
+                ])?
+                let uses_cb = ids.get_cloned("app:app.uses_cb") ?? fail NotFound {}
+                let plain = ids.get_cloned("app:app.plain") ?? fail NotFound {}
+                let other_plain = ids.get_cloned("other:other.other_plain") ?? fail NotFound {}
+                let cb_fn = ids.get_cloned("app:app.cb_fn") ?? fail NotFound {}
+                let cb_helper = ids.get_cloned("app:app.cb_helper") ?? fail NotFound {}
+                let foreign_cb = ids.get_cloned("other:other.foreign_cb") ?? fail NotFound {}
+
+                let (_, d, raw) = test_cohort_roster([other_plain, plain, uses_cb])
+                let prod = test_cohort_product(d)
+                let req = csym_req([prod], pkgs.clone(), CloseTarget { triple: "aarch64-apple-darwin" }, "/cache-coh", workers)
+                req.parameters.insert(test_cohort_param_key(d), move raw)
+                std.sys.Fs.make_dir_all(req.cache_dir.clone())?
+                let cs = QuerySession.check(move owner, req)?
+                assert cs.is_clean()
+                let m = cs.test_manifest(prod)?
+                assert m.all_in_link && m.rows.len() == 3
+                manifests.push(blood_core.packed(m.clone()))
+                let link = cs.selected_link(prod)?
+                assert csym_has_unit(link, cb_fn) && csym_has_unit(link, cb_helper)
+                assert !csym_has_unit(link, foreign_cb)
+                links.push(blood_core.packed(link))
+
+                // Per-test singleton parity (even across two root packages in one cohort).
+                for idx in 0..3 {
+                    let tid = as_id(m.rows[idx].test_def)
+                    let sp = member_product(tid, .Test)
+                    let sreq = csym_req([sp], pkgs.clone(), CloseTarget { triple: "aarch64-apple-darwin" }, "/cache-s-$idx", 1)
+                    std.sys.Fs.make_dir_all(sreq.cache_dir.clone())?
+                    let sc = QuerySession.check(blood.store_v2.recover_tip("/store")?, sreq)?
+                    let sl = sc.selected_link(sp)?
+                    assert m.rows[idx].cone == sl.cones[0]
+                }
+
+                // `slice_cohort_link` retains callback + helper for `uses_cb`, omits them for `plain`.
+                let b_cb = cs.selected_test_batch(prod, [uses_cb])?
+                assert csym_has_unit(b_cb.link, cb_fn) && csym_has_node(b_cb.link, cb_fn)
+                assert csym_has_unit(b_cb.link, cb_helper) && csym_has_node(b_cb.link, cb_helper)
+                assert !csym_has_unit(b_cb.link, foreign_cb)
+                let b_plain = cs.selected_test_batch(prod, [plain])?
+                assert !csym_has_unit(b_plain.link, cb_fn) && !csym_has_unit(b_plain.link, cb_helper)
+                // `close_test_process` propagates a callback helper process bit only to `uses_cb`.
+                let proc = Set.new<blood.link.UnitId>()
+                let helper_uid: Option<blood.link.UnitId> = for row in link.units { if row.key.specialization is .None && row.key.id == cb_helper { break .Some(row.id) } } else { .None }
+                let .Some(huid) = helper_uid else { fail NotFound {} }
+                let _ = proc.insert(huid)
+                assert close_test_process(link.graph, proc, [as_lineage(uses_cb), as_lineage(plain), as_lineage(other_plain)]) == [true, false, false]
+            }
+        }
+    }
+    assert manifests[0] == manifests[1]
+    assert links[0] == links[1]
+}
+
+priv fn csym_count_unit(link: LinkInputs, id: blood_core.DefId) -> u64 {
+    let n: u64 = 0
+    for row in link.units {
+        if row.key.specialization is .None && row.key.id == id { n += 1 }
+    }
+    n
+}
+
+priv fn csym_count_node(link: LinkInputs, id: blood_core.DefId) -> u64 {
+    let want = CloseNode.Member { def: as_lineage(id) }
+    let n: u64 = 0
+    for entry in link.graph {
+        if entry.node == want { n += 1 }
+    }
+    n
+}
+
+priv fn csym_count_callee(link: LinkInputs, from_id: blood_core.DefId, to_id: blood_core.DefId) -> u64 {
+    let want_from = CloseNode.Member { def: as_lineage(from_id) }
+    let want_to = as_lineage(to_id)
+    let n: u64 = 0
+    for entry in link.graph {
+        if entry.node == want_from {
+            for edge in entry.summary.callees {
+                if edge is .Concrete { def } && def == want_to { n += 1 }
+            }
+        }
+    }
+    n
+}
+
+priv fn csym_count_runtime(link: LinkInputs, id: blood_core.DefId) -> u64 {
+    let want: Option<blood.link.UnitId> = for row in link.units {
+        if row.key.specialization is .None && row.key.id == id { break .Some(row.id) }
+    } else { .None }
+    let .Some(uid) = want else { return 0 }
+    let n: u64 = 0
+    for rid in link.runtime { if rid == uid { n += 1 } }
+    n
+}
+
+priv fn csym_has_runtime(link: LinkInputs, id: blood_core.DefId) -> bool {
+    csym_count_runtime(link, id) != 0
+}
+
+priv fn csym_link_reads_process(link: LinkInputs) -> bool {
+    link_reads_process(link)
+}
+
+test "k2 c_symbol: runtime @c_symbol resolves against full closure (no duplicate on override, shared when unanimous, exact cohort parity)" {
+    assert blood_core.CACHE_FORMAT == 39
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let rtpkg = csym_pkg("pkg/rtpkg", false)
+            let dep = csym_pkg("pkg/dep", false)
+            let app = csym_pkg("pkg/app", true)
+            let other = csym_pkg("pkg/other", true)
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("rtpkg", rtpkg), ("dep", dep), ("app", app), ("other", other)]
+            let rt_src = "namespace rtpkg;\npub extern service RtSys { @c_symbol(\"k2_rt_foo\") fn foo_addr() -> std.ffi.CFn<u64>; }\npub fn rt_init() -> i64 { 0 }\npub fn rt_boot() -> i64 needs { RtSys } {\n    let p = RtSys.foo_addr()\n    let _ = p\n    0\n}\n"
+            let dep_src = "namespace dep;\nfn dep_leaf() -> i64 { 11 }\n@c_fn(\"k2_rt_foo\")\npub fn dep_foo() -> i64 { dep_leaf() }\n"
+            let app_src = "namespace app;\n@c_fn(\"k2_rt_foo\")\npub fn app_foo() -> i64 { 22 }\ntest \"calls_app_foo\" { let _ = app_foo(); () }\ntest \"calls_app_and_rt\" { let _ = app_foo(); provide { rtpkg.RtSys } { let _ = rtpkg.rt_boot(); () } }\ntest \"app_uncalled\" { () }\n"
+            let other_src = "namespace other;\ntest \"other_a\" { () }\ntest \"other_b\" { () }\ntest \"other_calls_init\" { let _ = rtpkg.rt_init(); () }\ntest \"other_calls_rt\" { provide { rtpkg.RtSys } { let _ = rtpkg.rt_boot(); () } }\ntest \"other_takes_foo\" { provide { rtpkg.RtSys } { let p = rtpkg.RtSys.foo_addr(); let _ = p } }\n"
+            let (owner, ids) = csym_import(pkgs.clone(), [
+                ("pkg/rtpkg/src/rt.blood", "rtpkg", rt_src)
+                ("pkg/dep/src/dep.blood", "dep", dep_src)
+                ("pkg/app/src/app.blood", "app", app_src)
+                ("pkg/other/src/other.blood", "other", other_src)
+            ])?
+            let rt_init = ids.get_cloned("rtpkg:rtpkg.rt_init") ?? fail NotFound {}
+            let rt_boot = ids.get_cloned("rtpkg:rtpkg.rt_boot") ?? fail NotFound {}
+            let dep_foo = ids.get_cloned("dep:dep.dep_foo") ?? fail NotFound {}
+            let dep_leaf = ids.get_cloned("dep:dep.dep_leaf") ?? fail NotFound {}
+            let app_foo = ids.get_cloned("app:app.app_foo") ?? fail NotFound {}
+            let calls_app_foo = ids.get_cloned("app:app.calls_app_foo") ?? fail NotFound {}
+            let calls_app_and_rt = ids.get_cloned("app:app.calls_app_and_rt") ?? fail NotFound {}
+            let app_uncalled = ids.get_cloned("app:app.app_uncalled") ?? fail NotFound {}
+            let other_a = ids.get_cloned("other:other.other_a") ?? fail NotFound {}
+            let other_b = ids.get_cloned("other:other.other_b") ?? fail NotFound {}
+            let other_calls_init = ids.get_cloned("other:other.other_calls_init") ?? fail NotFound {}
+            let other_calls_rt = ids.get_cloned("other:other.other_calls_rt") ?? fail NotFound {}
+            let other_takes_foo = ids.get_cloned("other:other.other_takes_foo") ?? fail NotFound {}
+            let target = CloseTarget {
+                triple: "aarch64-apple-darwin"
+                runtime: [RuntimeRoot { name: "rtpkg.rt_init", id: rt_init }, RuntimeRoot { name: "rtpkg.rt_boot", id: rt_boot }]
+            }
+
+            // Singleton: `calls_app_foo` carries `app_foo`, so `dep_foo` must not be pulled in.
+            let p_app = member_product(calls_app_foo, .Test)
+            let r_app = csym_req([p_app], pkgs.clone(), target.clone(), "/cache-rt-app", 1)
+            std.sys.Fs.make_dir_all(r_app.cache_dir.clone())?
+            let c_app = QuerySession.check(move owner, r_app)?
+            assert c_app.is_clean()
+            let l_app = c_app.selected_link(p_app)?
+            assert csym_has_unit(l_app, app_foo) && !csym_has_unit(l_app, dep_foo) && !csym_has_unit(l_app, dep_leaf)
+            let b_app = c_app.closed(p_app)?
+            assert b_app.unit_by_hash.contains(close_identity(app_foo)) && !b_app.unit_by_hash.contains(close_identity(dep_foo))
+
+            // Singleton: `other_a` cannot see `app_foo` (`app` is another root), so it pulls in `dep_foo`.
+            let p_oa = member_product(other_a, .Test)
+            let r_oa = csym_req([p_oa], pkgs.clone(), target.clone(), "/cache-rt-oa", 1)
+            std.sys.Fs.make_dir_all(r_oa.cache_dir.clone())?
+            let c_oa = QuerySession.check(blood.store_v2.recover_tip("/store")?, r_oa)?
+            assert c_oa.is_clean()
+            let l_oa = c_oa.selected_link(p_oa)?
+            assert csym_has_unit(l_oa, dep_foo) && csym_has_unit(l_oa, dep_leaf) && !csym_has_unit(l_oa, app_foo)
+            let b_oa = c_oa.closed(p_oa)?
+            assert b_oa.unit_by_hash.contains(close_identity(dep_foo)) && b_oa.unit_by_hash.contains(close_identity(dep_leaf))
+
+            // Diverged cohort: `rt_boot` (`target.runtime[1]`) requests `k2_rt_foo`, while
+            // `rt_init` (`target.runtime[0]`) does not. Verifies exact `cone`, `process`, and
+            // `plan` singleton parity and ensures `dep_foo` is folded into `other_calls_rt`
+            // (which reaches `rt_boot`) without leaking into `other_calls_init` (which reaches
+            // only `rt_init`), `calls_app_and_rt`, or `calls_app_foo`.
+            let (_, d_div, raw_div) = test_cohort_roster([calls_app_foo, calls_app_and_rt, app_uncalled, other_a, other_calls_init, other_calls_rt, other_takes_foo])
+            let p_div = test_cohort_product(d_div)
+            let r_div = csym_req([p_div], pkgs.clone(), target.clone(), "/cache-rt-div", 1)
+            r_div.parameters.insert(test_cohort_param_key(d_div), move raw_div)
+            std.sys.Fs.make_dir_all(r_div.cache_dir.clone())?
+            let c_div = QuerySession.check(blood.store_v2.recover_tip("/store")?, r_div)?
+            assert c_div.is_clean()
+            let m_div = c_div.test_manifest(p_div)?
+            let l_div = c_div.selected_link(p_div)?
+            assert !csym_has_runtime(l_div, dep_foo) && !csym_has_runtime(l_div, app_foo)
+            assert csym_count_callee(l_div, other_takes_foo, dep_foo) == 1
+            assert csym_count_node(l_div, dep_foo) == 1
+            assert m_div.rows.len() == 7
+            for idx in 0..m_div.rows.len() {
+                let row = m_div.rows[idx]
+                let tid = as_id(row.test_def)
+                let sp = member_product(tid, .Test)
+                let sr = csym_req([sp], pkgs.clone(), target.clone(), "/cache-rt-ds-$idx", 1)
+                std.sys.Fs.make_dir_all(sr.cache_dir.clone())?
+                let sc = QuerySession.check(blood.store_v2.recover_tip("/store")?, sr)?
+                let sl = sc.selected_link(sp)?
+                assert row.cone == sl.cones[0]
+                assert row.plan == sl.cases[0].plan
+                assert row.process == csym_link_reads_process(sl)
+                if tid == other_calls_rt || tid == other_takes_foo {
+                    assert csym_count_node(sl, dep_foo) == 1 && csym_count_node(sl, dep_leaf) == 1
+                }
+                if tid == other_calls_init || tid == calls_app_and_rt || tid == calls_app_foo {
+                    assert !csym_has_node(sl, dep_foo) && !csym_has_node(sl, dep_leaf)
+                }
+            }
+            let s_app = c_div.selected_test_batch(p_div, [calls_app_foo])?
+            assert csym_has_unit(s_app.link, app_foo) && !csym_has_unit(s_app.link, dep_foo) && !csym_has_unit(s_app.link, dep_leaf)
+            let s_art = c_div.selected_test_batch(p_div, [calls_app_and_rt])?
+            assert csym_has_unit(s_art.link, app_foo) && !csym_has_unit(s_art.link, dep_foo) && !csym_has_unit(s_art.link, dep_leaf)
+            let s_oa = c_div.selected_test_batch(p_div, [other_a])?
+            assert csym_has_unit(s_oa.link, dep_foo) && csym_has_unit(s_oa.link, dep_leaf) && !csym_has_unit(s_oa.link, app_foo)
+            let s_oinit = c_div.selected_test_batch(p_div, [other_calls_init])?
+            assert csym_has_unit(s_oinit.link, dep_foo) && csym_has_unit(s_oinit.link, dep_leaf) && !csym_has_unit(s_oinit.link, app_foo)
+            let s_ort = c_div.selected_test_batch(p_div, [other_calls_rt])?
+            assert csym_has_unit(s_ort.link, dep_foo) && csym_has_unit(s_ort.link, dep_leaf) && !csym_has_unit(s_ort.link, app_foo)
+            let s_unc = c_div.selected_test_batch(p_div, [app_uncalled])?
+            let app_wins = lineage_before(as_lineage(app_foo), as_lineage(dep_foo))
+            assert csym_has_unit(s_unc.link, app_foo) == app_wins && csym_has_unit(s_unc.link, dep_foo) == !app_wins
+
+            // Unanimous cohort: `other_a` and `other_b` both resolve `dep_foo` -> shared in `link.runtime`.
+            let (_, d_uni, raw_uni) = test_cohort_roster([other_a, other_b])
+            let p_uni = test_cohort_product(d_uni)
+            let r_uni = csym_req([p_uni], pkgs.clone(), target.clone(), "/cache-rt-uni", 1)
+            r_uni.parameters.insert(test_cohort_param_key(d_uni), move raw_uni)
+            std.sys.Fs.make_dir_all(r_uni.cache_dir.clone())?
+            let c_uni = QuerySession.check(blood.store_v2.recover_tip("/store")?, r_uni)?
+            assert c_uni.is_clean()
+            let m_uni = c_uni.test_manifest(p_uni)?
+            let l_uni = c_uni.selected_link(p_uni)?
+            assert csym_has_runtime(l_uni, dep_foo) && csym_has_runtime(l_uni, dep_leaf) && !csym_has_unit(l_uni, app_foo)
+            for idx in 0..m_uni.rows.len() {
+                let tid = as_id(m_uni.rows[idx].test_def)
+                let sp = member_product(tid, .Test)
+                let sr = csym_req([sp], pkgs.clone(), target.clone(), "/cache-rt-us-$idx", 1)
+                std.sys.Fs.make_dir_all(sr.cache_dir.clone())?
+                let sc = QuerySession.check(blood.store_v2.recover_tip("/store")?, sr)?
+                let sl = sc.selected_link(sp)?
+                assert m_uni.rows[idx].cone == sl.cones[0]
+            }
+        }
+    }
+}
+
+test "k2 c_symbol: cohort_eval_group folds split_rt_extra into cone, tier, and process only for tests reaching target.runtime[0]" {
+    let lin_t_rt = cd_lin(1)
+    let lin_t_override = cd_lin(2)
+    let lin_t_plain = cd_lin(3)
+    let lin_rt0 = cd_lin(4)
+    let lin_dep_foo = cd_lin(5)
+    let lin_dep_leaf = cd_lin(6)
+    let id_t_rt = as_id(lin_t_rt)
+    let id_t_override = as_id(lin_t_override)
+    let id_t_plain = as_id(lin_t_plain)
+    let id_rt0 = as_id(lin_rt0)
+    let id_dep_foo = as_id(lin_dep_foo)
+    let pure = UnitFlags { bits: 0u8 }
+    let proc_flag = UnitFlags { bits: UNIT_FLAG_PROCESS }
+    let uid_leaf = blood.link.UnitId.Content { hash: cd_hash(16) }
+    let summaries = Map.new<CloseNode, UnitSummary>()
+    summaries.insert(.Member { def: lin_t_rt }, summary_with_digest(blood.link.UnitId.Content { hash: cd_hash(11) }, cd_hash(21), .None, .None, pure, [.Concrete { def: lin_rt0 }], [], []))
+    summaries.insert(.Member { def: lin_t_override }, summary_with_digest(blood.link.UnitId.Content { hash: cd_hash(12) }, cd_hash(22), .None, .None, pure, [.Concrete { def: lin_rt0 }], [], []))
+    summaries.insert(.Member { def: lin_t_plain }, summary_with_digest(blood.link.UnitId.Content { hash: cd_hash(13) }, cd_hash(23), .None, .None, pure, [], [], []))
+    summaries.insert(.Member { def: lin_rt0 }, summary_with_digest(blood.link.UnitId.Content { hash: cd_hash(14) }, cd_hash(24), .None, .None, pure, [], [], []))
+    summaries.insert(.Member { def: lin_dep_foo }, summary_with_digest(blood.link.UnitId.Content { hash: cd_hash(15) }, cd_hash(25), .None, .None, pure, [.Concrete { def: lin_dep_leaf }], [], []))
+    summaries.insert(.Member { def: lin_dep_leaf }, summary_with_digest(uid_leaf, cd_hash(26), .None, .None, proc_flag, [], [], []))
+    let proc_ids = Set.new<blood.link.UnitId>()
+    let _ = proc_ids.insert(uid_leaf)
+    let target = CloseTarget {
+        triple: "aarch64-apple-darwin"
+        runtime: [RuntimeRoot { name: "rtpkg.rt_init", id: id_rt0 }]
+    }
+    let g_ids = close_sort_ids([id_t_rt, id_t_override, id_t_plain])
+    let g_lins: Vec<blood.ingest.Lineage> = [as_lineage(id) for id in g_ids]
+    let plans = Map.new<blood_core.DefId, TestCasePlan>()
+    let g_split_rt: Vec<Vec<(u64, blood_core.DefId)>> = []
+    for id in g_ids {
+        plans.insert(id, TestCasePlan.single())
+        if id == id_t_override { g_split_rt.push([]) } else { g_split_rt.push([(0u64, id_dep_foo)]) }
+    }
+    let rec = WaveRecorder.new(blood_core.SnapshotId { root: blood_core.digest("csym.split", b"0") }, member_product(id_t_rt, .Test))
+    let eval = cohort_eval_group(mut rec, g_ids.clone(), g_lins.clone(), [], summaries.clone(), proc_ids.clone(), plans, target.clone(), 0u32, g_split_rt.clone())?
+    assert eval.rows.len() == 3
+    for k in 0..3 {
+        let id = g_ids[k]
+        let lin = g_lins[k]
+        let row = eval.rows[k]
+        // Reference singleton summary mirrors `stage_link`: `rt_extra[0]` is attached onto `target.runtime[0]`.
+        let s_sum = summaries.clone()
+        if g_split_rt[k].len() != 0 {
+            let ids: Vec<blood_core.DefId> = [pair.1 for pair in g_split_rt[k]]
+            summary_add_concrete(mut s_sum, .Member { def: lin_rt0 }, ids)
+        }
+        let (s_graph, s_cones) = close_cold_walk(.Tests { tests: [lin] }, target.triple, s_sum, Map.new())
+        let s_rt_keys: Vec<(blood.link.UnitId, blood.Hash)> = []
+        for node in close_reach([.Member { def: lin_rt0 }], s_sum).items() {
+            let sr = s_sum.get_view(node) ?? fail NotFound {}
+            s_rt_keys.push((sr.id, sr.unit_digest))
+        }
+        let want_cone = s_cones[0].with_runtime(test_cone_digest(s_rt_keys, []), TestCasePlan.single())
+        let want_proc = close_test_process(s_graph, proc_ids, [lin])[0]
+        assert row.cone == want_cone && row.process == want_proc
+        if id == id_t_rt {
+            assert row.process && row.cone.tier is .HostEffectful
+            let (_, base_cones) = close_cold_walk(.Tests { tests: [lin] }, target.triple, summaries, Map.new())
+            assert row.cone != base_cones[0].with_runtime(test_cone_digest(s_rt_keys, []), TestCasePlan.single())
+        } else {
+            assert !row.process && row.cone.tier is .Pure
+        }
+    }
+}
+
+test "k2 c_symbol: shared @c_symbol requested by runtime and user stays in user graph, cone, and process without leaking runtime-only symbols" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let rtpkg = csym_pkg("pkg/rtpkg", false)
+            let dep = csym_pkg("pkg/dep", false)
+            let app = csym_pkg("pkg/app", true)
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("rtpkg", rtpkg), ("dep", dep), ("app", app)]
+            let rt_src = "namespace rtpkg;\npub extern service RtSys {\n    @c_symbol(\"k2_shared_cb\") fn shared_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_rt_only_cb\") fn rt_only_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_helper_cb\") fn helper_addr() -> std.ffi.CFn<u64>;\n}\npub fn shared_helper() -> i64 needs { RtSys } {\n    let p = RtSys.helper_addr()\n    let _ = p\n    1\n}\npub fn rt0() -> i64 needs { RtSys } {\n    let a = RtSys.shared_addr()\n    let b = RtSys.rt_only_addr()\n    let _ = a\n    let _ = b\n    shared_helper()\n}\n"
+            let dep_src = "namespace dep;\npriv extern service DepSys { @c_symbol(\"k2_shared_chain\") fn chain_addr() -> std.ffi.CFn<u64>; }\npub fn dep_shared_leaf() -> i64 { 3 }\n@c_fn(\"k2_shared_chain\")\npub fn dep_chain() -> i64 { 4 }\n@c_fn(\"k2_shared_cb\")\npub fn dep_shared() -> i64 {\n    provide { DepSys } { let p = DepSys.chain_addr(); let _ = p }\n    dep_shared_leaf()\n}\n@c_fn(\"k2_rt_only_cb\")\npub fn dep_rt_only() -> i64 { 5 }\n@c_fn(\"k2_helper_cb\")\npub fn dep_helper() -> i64 { 6 }\n"
+            let app_src = "namespace app;\npriv extern service AppSys { @c_symbol(\"k2_shared_cb\") fn shared_addr() -> std.ffi.CFn<u64>; }\n@export(\"k2_main_shared\")\npub fn main_shared() -> i64 {\n    provide { AppSys } { let p = AppSys.shared_addr(); let _ = p }\n    0\n}\ntest \"takes_shared\" { provide { AppSys } { let p = AppSys.shared_addr(); let _ = p } }\ntest \"calls_helper\" { provide { rtpkg.RtSys } { let _ = rtpkg.shared_helper(); () } }\ntest \"plain\" { () }\n"
+            let (owner, ids) = csym_import(pkgs.clone(), [
+                ("pkg/rtpkg/src/rt.blood", "rtpkg", rt_src)
+                ("pkg/dep/src/dep.blood", "dep", dep_src)
+                ("pkg/app/src/app.blood", "app", app_src)
+            ])?
+            let rt0 = ids.get_cloned("rtpkg:rtpkg.rt0") ?? fail NotFound {}
+            let dep_shared = ids.get_cloned("dep:dep.dep_shared") ?? fail NotFound {}
+            let dep_shared_leaf = ids.get_cloned("dep:dep.dep_shared_leaf") ?? fail NotFound {}
+            let dep_chain = ids.get_cloned("dep:dep.dep_chain") ?? fail NotFound {}
+            let dep_rt_only = ids.get_cloned("dep:dep.dep_rt_only") ?? fail NotFound {}
+            let dep_helper = ids.get_cloned("dep:dep.dep_helper") ?? fail NotFound {}
+            let main_shared = ids.get_cloned("app:app.main_shared") ?? fail NotFound {}
+            let takes_shared = ids.get_cloned("app:app.takes_shared") ?? fail NotFound {}
+            let calls_helper = ids.get_cloned("app:app.calls_helper") ?? fail NotFound {}
+            let plain = ids.get_cloned("app:app.plain") ?? fail NotFound {}
+            let target = CloseTarget {
+                triple: "aarch64-apple-darwin"
+                runtime: [RuntimeRoot { name: "rtpkg.rt0", id: rt0 }]
+            }
+
+            // Singleton `Main`: receives `dep_shared` + transitive `dep_chain` once, not `dep_rt_only`.
+            let pm = member_product(main_shared, .Link)
+            let rm = csym_req([pm], pkgs.clone(), target.clone(), "/cache-sh-main", 1)
+            std.sys.Fs.make_dir_all(rm.cache_dir.clone())?
+            let cm = QuerySession.check(move owner, rm)?
+            assert cm.is_clean()
+            let lm = cm.selected_link(pm)?
+            assert csym_count_unit(lm, dep_shared) == 1 && csym_count_node(lm, dep_shared) == 1
+            assert csym_count_unit(lm, dep_shared_leaf) == 1 && csym_count_node(lm, dep_shared_leaf) == 1
+            assert csym_count_unit(lm, dep_chain) == 1 && csym_count_node(lm, dep_chain) == 1
+            assert csym_count_callee(lm, main_shared, dep_shared) == 1
+            assert csym_count_callee(lm, main_shared, dep_chain) == 1
+            assert csym_count_unit(lm, dep_rt_only) == 1 && csym_count_node(lm, dep_rt_only) == 0
+            assert csym_count_node(lm, dep_helper) == 0
+
+            // Singleton `library`: same routing when seeded from `exports`.
+            let lib_target = CloseTarget { triple: "aarch64-apple-darwin", runtime: target.runtime.clone(), exports: [main_shared] }
+            let rl = csym_req([pm], pkgs.clone(), lib_target, "/cache-sh-lib", 1)
+            std.sys.Fs.make_dir_all(rl.cache_dir.clone())?
+            let cl = QuerySession.check(blood.store_v2.recover_tip("/store")?, rl)?
+            assert cl.is_clean()
+            let ll = cl.selected_link(pm)?
+            assert csym_count_node(ll, dep_shared) == 1 && csym_count_node(ll, dep_chain) == 1
+            assert csym_count_node(ll, dep_rt_only) == 0 && csym_count_node(ll, dep_helper) == 0
+
+            // Cohort + per-test singleton parity + process propagation + runtime-only isolation.
+            let (_, d_coh, raw_coh) = test_cohort_roster([calls_helper, plain, takes_shared])
+            let p_coh = test_cohort_product(d_coh)
+            let r_coh = csym_req([p_coh], pkgs.clone(), target.clone(), "/cache-sh-coh", 1)
+            r_coh.parameters.insert(test_cohort_param_key(d_coh), move raw_coh)
+            std.sys.Fs.make_dir_all(r_coh.cache_dir.clone())?
+            let c_coh = QuerySession.check(blood.store_v2.recover_tip("/store")?, r_coh)?
+            assert c_coh.is_clean()
+            let m_coh = c_coh.test_manifest(p_coh)?
+            let l_coh = c_coh.selected_link(p_coh)?
+            assert csym_count_runtime(l_coh, dep_shared) == 1
+            assert csym_count_runtime(l_coh, dep_chain) == 1
+            assert csym_count_runtime(l_coh, dep_rt_only) == 1
+            assert csym_count_runtime(l_coh, dep_helper) == 1
+            assert csym_count_node(l_coh, dep_shared) == 1 && csym_count_node(l_coh, dep_chain) == 1
+            assert csym_count_node(l_coh, dep_helper) == 1 && csym_count_node(l_coh, dep_rt_only) == 0
+            assert csym_count_callee(l_coh, takes_shared, dep_shared) == 1
+            assert csym_count_callee(l_coh, takes_shared, dep_chain) == 1
+            assert csym_count_callee(l_coh, calls_helper, dep_helper) == 1
+            assert csym_count_callee(l_coh, plain, dep_shared) == 0
+            for idx in 0..m_coh.rows.len() {
+                let row = m_coh.rows[idx]
+                let tid = as_id(row.test_def)
+                let sp = member_product(tid, .Test)
+                let sr = csym_req([sp], pkgs.clone(), target.clone(), "/cache-sh-s-$idx", 1)
+                std.sys.Fs.make_dir_all(sr.cache_dir.clone())?
+                let sc = QuerySession.check(blood.store_v2.recover_tip("/store")?, sr)?
+                let sl = sc.selected_link(sp)?
+                assert row.cone == sl.cones[0] && row.plan == sl.cases[0].plan
+                if tid == takes_shared {
+                    assert csym_count_node(sl, dep_shared) == 1 && csym_count_node(sl, dep_chain) == 1
+                    assert csym_count_node(sl, dep_rt_only) == 0 && csym_count_node(sl, dep_helper) == 0
+                } else if tid == calls_helper {
+                    assert csym_count_node(sl, dep_helper) == 1
+                    assert csym_count_node(sl, dep_shared) == 0 && csym_count_node(sl, dep_rt_only) == 0
+                } else {
+                    assert csym_count_node(sl, dep_shared) == 0 && csym_count_node(sl, dep_rt_only) == 0 && csym_count_node(sl, dep_helper) == 0
+                }
+            }
+            let leaf_uid: Option<blood.link.UnitId> = for row in l_coh.units {
+                if row.key.specialization is .None && row.key.id == dep_shared_leaf { break .Some(row.id) }
+            } else { .None }
+            let .Some(luid) = leaf_uid else { fail NotFound {} }
+            let proc = Set.new<blood.link.UnitId>()
+            let _ = proc.insert(luid)
+            assert close_test_process(l_coh.graph, proc, [as_lineage(takes_shared), as_lineage(calls_helper), as_lineage(plain)]) == [true, false, false]
+
+            let b_takes = c_coh.selected_test_batch(p_coh, [takes_shared])?
+            assert csym_count_node(b_takes.link, dep_shared) == 1 && csym_count_node(b_takes.link, dep_chain) == 1
+            assert csym_count_runtime(b_takes.link, dep_shared) == 1 && csym_count_node(b_takes.link, dep_rt_only) == 0
+            let b_plain = c_coh.selected_test_batch(p_coh, [plain])?
+            assert csym_count_node(b_plain.link, dep_shared) == 0 && csym_count_node(b_plain.link, dep_rt_only) == 0
+
+            // Empty `target.runtime`: zero out-of-bounds panic, user root still closes `dep_shared`.
+            let re = csym_req([pm], pkgs, CloseTarget { triple: "aarch64-apple-darwin" }, "/cache-sh-empty", 1)
+            std.sys.Fs.make_dir_all(re.cache_dir.clone())?
+            let ce = QuerySession.check(blood.store_v2.recover_tip("/store")?, re)?
+            assert ce.is_clean()
+            let le = ce.selected_link(pm)?
+            assert csym_count_node(le, dep_shared) == 1 && csym_count_node(le, dep_chain) == 1
+            assert csym_count_unit(le, dep_rt_only) == 0
+        }
+    }
+}
+
+test "k2 c_symbol: target.runtime[k] (k >= 1) attaches matching @c_symbol alone, shared with runtime[0], and shared with user root" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let rtpkg = csym_pkg("pkg/rtpkg", false)
+            let dep = csym_pkg("pkg/dep", false)
+            let app = csym_pkg("pkg/app", true)
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("rtpkg", rtpkg), ("dep", dep), ("app", app)]
+            let rt_src = "namespace rtpkg;\npub extern service RtSys {\n    @c_symbol(\"k2_r0_only\") fn r0_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_r1_only\") fn r1_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_r0_r1\") fn both_addr() -> std.ffi.CFn<u64>;\n}\npub fn rt0() -> i64 needs { RtSys } { let a = RtSys.r0_addr(); let b = RtSys.both_addr(); let _ = a; let _ = b; 0 }\npub fn rt1() -> i64 needs { RtSys } { let a = RtSys.r1_addr(); let b = RtSys.both_addr(); let _ = a; let _ = b; 1 }\npub fn rt2() -> i64 { 2 }\n"
+            let dep_src = "namespace dep;\n@c_fn(\"k2_r0_only\") pub fn cb_r0() -> i64 { 10 }\n@c_fn(\"k2_r1_only\") pub fn cb_r1() -> i64 { 11 }\n@c_fn(\"k2_r0_r1\") pub fn cb_both() -> i64 { 12 }\n"
+            let app_src = "namespace app;\npriv extern service AppSys { @c_symbol(\"k2_r1_only\") fn r1_addr() -> std.ffi.CFn<u64>; }\ntest \"calls_r0\" { provide { rtpkg.RtSys } { let _ = rtpkg.rt0(); () } }\ntest \"calls_r1\" { provide { rtpkg.RtSys } { let _ = rtpkg.rt1(); () } }\ntest \"calls_r2\" { let _ = rtpkg.rt2(); () }\ntest \"user_takes_r1\" { provide { AppSys } { let p = AppSys.r1_addr(); let _ = p } }\ntest \"plain\" { () }\n"
+            let (owner, ids) = csym_import(pkgs.clone(), [
+                ("pkg/rtpkg/src/rt.blood", "rtpkg", rt_src)
+                ("pkg/dep/src/dep.blood", "dep", dep_src)
+                ("pkg/app/src/app.blood", "app", app_src)
+            ])?
+            let rt0 = ids.get_cloned("rtpkg:rtpkg.rt0") ?? fail NotFound {}
+            let rt1 = ids.get_cloned("rtpkg:rtpkg.rt1") ?? fail NotFound {}
+            let rt2 = ids.get_cloned("rtpkg:rtpkg.rt2") ?? fail NotFound {}
+            let cb_r0 = ids.get_cloned("dep:dep.cb_r0") ?? fail NotFound {}
+            let cb_r1 = ids.get_cloned("dep:dep.cb_r1") ?? fail NotFound {}
+            let cb_both = ids.get_cloned("dep:dep.cb_both") ?? fail NotFound {}
+            let calls_r0 = ids.get_cloned("app:app.calls_r0") ?? fail NotFound {}
+            let calls_r1 = ids.get_cloned("app:app.calls_r1") ?? fail NotFound {}
+            let calls_r2 = ids.get_cloned("app:app.calls_r2") ?? fail NotFound {}
+            let user_takes_r1 = ids.get_cloned("app:app.user_takes_r1") ?? fail NotFound {}
+            let plain = ids.get_cloned("app:app.plain") ?? fail NotFound {}
+            let target = CloseTarget {
+                triple: "aarch64-apple-darwin"
+                runtime: [
+                    RuntimeRoot { name: "rtpkg.rt0", id: rt0 }
+                    RuntimeRoot { name: "rtpkg.rt1", id: rt1 }
+                    RuntimeRoot { name: "rtpkg.rt2", id: rt2 }
+                ]
+            }
+            let (_, d, raw) = test_cohort_roster([calls_r0, calls_r1, calls_r2, plain, user_takes_r1])
+            let prod = test_cohort_product(d)
+            let req = csym_req([prod], pkgs.clone(), target.clone(), "/cache-mr-coh", 1)
+            req.parameters.insert(test_cohort_param_key(d), move raw)
+            std.sys.Fs.make_dir_all(req.cache_dir.clone())?
+            let cs = QuerySession.check(move owner, req)?
+            assert cs.is_clean()
+            let m = cs.test_manifest(prod)?
+            let link = cs.selected_link(prod)?
+            assert csym_count_runtime(link, cb_r0) == 1
+            assert csym_count_runtime(link, cb_r1) == 1
+            assert csym_count_runtime(link, cb_both) == 1
+            assert csym_count_callee(link, rt0, cb_r0) == 1
+            assert csym_count_callee(link, rt0, cb_both) == 1
+            assert csym_count_callee(link, rt0, cb_r1) == 0
+            assert csym_count_callee(link, rt1, cb_r1) == 1
+            assert csym_count_callee(link, rt1, cb_both) == 1
+            assert csym_count_callee(link, rt1, cb_r0) == 0
+            assert csym_count_callee(link, rt2, cb_r0) == 0
+            assert csym_count_callee(link, rt2, cb_r1) == 0
+            assert csym_count_callee(link, rt2, cb_both) == 0
+            assert csym_count_callee(link, user_takes_r1, cb_r1) == 1
+            for idx in 0..m.rows.len() {
+                let row = m.rows[idx]
+                let tid = as_id(row.test_def)
+                let sp = member_product(tid, .Test)
+                let sr = csym_req([sp], pkgs.clone(), target.clone(), "/cache-mr-s-$idx", 1)
+                std.sys.Fs.make_dir_all(sr.cache_dir.clone())?
+                let sc = QuerySession.check(blood.store_v2.recover_tip("/store")?, sr)?
+                let sl = sc.selected_link(sp)?
+                assert row.cone == sl.cones[0] && row.plan == sl.cases[0].plan
+                if tid == calls_r0 {
+                    assert csym_count_node(sl, cb_r0) == 1 && csym_count_node(sl, cb_both) == 1 && csym_count_node(sl, cb_r1) == 0
+                } else if tid == calls_r1 {
+                    assert csym_count_node(sl, cb_r1) == 1 && csym_count_node(sl, cb_both) == 1 && csym_count_node(sl, cb_r0) == 0
+                } else if tid == user_takes_r1 {
+                    assert csym_count_node(sl, cb_r1) == 1 && csym_count_node(sl, cb_r0) == 0 && csym_count_node(sl, cb_both) == 0
+                } else {
+                    assert csym_count_node(sl, cb_r0) == 0 && csym_count_node(sl, cb_r1) == 0 && csym_count_node(sl, cb_both) == 0
+                }
+            }
+            let r1_uid: Option<blood.link.UnitId> = for row in link.units {
+                if row.key.specialization is .None && row.key.id == cb_r1 { break .Some(row.id) }
+            } else { .None }
+            let .Some(uid) = r1_uid else { fail NotFound {} }
+            let proc = Set.new<blood.link.UnitId>()
+            let _ = proc.insert(uid)
+            assert close_test_process(link.graph, proc, [as_lineage(calls_r0), as_lineage(calls_r1), as_lineage(calls_r2), as_lineage(user_takes_r1), as_lineage(plain)]) == [false, true, false, true, false]
+        }
+    }
+}
+
+test "k2 c_symbol: cohort_eval_group folds split_rt_extra for target.runtime[1] without leaking into target.runtime[0]" {
+    let lin_t_rt0 = cd_lin(1)
+    let lin_t_rt1 = cd_lin(2)
+    let lin_t_override = cd_lin(3)
+    let lin_t_plain = cd_lin(4)
+    let lin_rt0 = cd_lin(5)
+    let lin_rt1 = cd_lin(6)
+    let lin_dep_foo = cd_lin(7)
+    let lin_dep_leaf = cd_lin(8)
+    let id_t_rt0 = as_id(lin_t_rt0)
+    let id_t_rt1 = as_id(lin_t_rt1)
+    let id_t_override = as_id(lin_t_override)
+    let id_t_plain = as_id(lin_t_plain)
+    let id_rt0 = as_id(lin_rt0)
+    let id_rt1 = as_id(lin_rt1)
+    let id_dep_foo = as_id(lin_dep_foo)
+    let pure = UnitFlags { bits: 0u8 }
+    let proc_flag = UnitFlags { bits: UNIT_FLAG_PROCESS }
+    let uid_leaf = blood.link.UnitId.Content { hash: cd_hash(38) }
+    let summaries = Map.new<CloseNode, UnitSummary>()
+    summaries.insert(.Member { def: lin_t_rt0 }, summary_with_digest(blood.link.UnitId.Content { hash: cd_hash(31) }, cd_hash(41), .None, .None, pure, [.Concrete { def: lin_rt0 }], [], []))
+    summaries.insert(.Member { def: lin_t_rt1 }, summary_with_digest(blood.link.UnitId.Content { hash: cd_hash(32) }, cd_hash(42), .None, .None, pure, [.Concrete { def: lin_rt1 }], [], []))
+    summaries.insert(.Member { def: lin_t_override }, summary_with_digest(blood.link.UnitId.Content { hash: cd_hash(33) }, cd_hash(43), .None, .None, pure, [.Concrete { def: lin_rt1 }], [], []))
+    summaries.insert(.Member { def: lin_t_plain }, summary_with_digest(blood.link.UnitId.Content { hash: cd_hash(34) }, cd_hash(44), .None, .None, pure, [], [], []))
+    summaries.insert(.Member { def: lin_rt0 }, summary_with_digest(blood.link.UnitId.Content { hash: cd_hash(35) }, cd_hash(45), .None, .None, pure, [], [], []))
+    summaries.insert(.Member { def: lin_rt1 }, summary_with_digest(blood.link.UnitId.Content { hash: cd_hash(36) }, cd_hash(46), .None, .None, pure, [], [], []))
+    summaries.insert(.Member { def: lin_dep_foo }, summary_with_digest(blood.link.UnitId.Content { hash: cd_hash(37) }, cd_hash(47), .None, .None, pure, [.Concrete { def: lin_dep_leaf }], [], []))
+    summaries.insert(.Member { def: lin_dep_leaf }, summary_with_digest(uid_leaf, cd_hash(48), .None, .None, proc_flag, [], [], []))
+    let proc_ids = Set.new<blood.link.UnitId>()
+    let _ = proc_ids.insert(uid_leaf)
+    let target = CloseTarget {
+        triple: "aarch64-apple-darwin"
+        runtime: [RuntimeRoot { name: "rtpkg.rt0", id: id_rt0 }, RuntimeRoot { name: "rtpkg.rt1", id: id_rt1 }]
+    }
+    let g_ids = close_sort_ids([id_t_rt0, id_t_rt1, id_t_override, id_t_plain])
+    let g_lins: Vec<blood.ingest.Lineage> = [as_lineage(id) for id in g_ids]
+    let plans = Map.new<blood_core.DefId, TestCasePlan>()
+    let g_split_rt: Vec<Vec<(u64, blood_core.DefId)>> = []
+    for id in g_ids {
+        plans.insert(id, TestCasePlan.single())
+        if id == id_t_override { g_split_rt.push([]) } else { g_split_rt.push([(1u64, id_dep_foo)]) }
+    }
+    let rec = WaveRecorder.new(blood_core.SnapshotId { root: blood_core.digest("csym.split1", b"0") }, member_product(id_t_rt1, .Test))
+    let eval = cohort_eval_group(mut rec, g_ids.clone(), g_lins.clone(), [], summaries.clone(), proc_ids.clone(), plans, target.clone(), 0u32, g_split_rt.clone())?
+    assert eval.rows.len() == 4
+    let rt_nodes: Vec<CloseNode> = [.Member { def: lin_rt0 }, .Member { def: lin_rt1 }]
+    for k in 0..4 {
+        let id = g_ids[k]
+        let lin = g_lins[k]
+        let row = eval.rows[k]
+        let s_sum = summaries.clone()
+        if g_split_rt[k].len() != 0 {
+            summary_add_concrete(mut s_sum, .Member { def: lin_rt1 }, [id_dep_foo])
+        }
+        let (s_graph, s_cones) = close_cold_walk(.Tests { tests: [lin] }, target.triple, s_sum, Map.new())
+        let s_rt_keys: Vec<(blood.link.UnitId, blood.Hash)> = []
+        for node in close_reach(rt_nodes.clone(), s_sum).items() {
+            let sr = s_sum.get_view(node) ?? fail NotFound {}
+            s_rt_keys.push((sr.id, sr.unit_digest))
+        }
+        let want_cone = s_cones[0].with_runtime(test_cone_digest(s_rt_keys, []), TestCasePlan.single())
+        let want_proc = close_test_process(s_graph, proc_ids, [lin])[0]
+        assert row.cone == want_cone && row.process == want_proc
+        if id == id_t_rt1 {
+            assert row.process && row.cone.tier is .HostEffectful
+        } else {
+            assert !row.process && row.cone.tier is .Pure
+        }
+    }
+}
+
+priv fn csym_unit_id(link: LinkInputs, want: blood_core.DefId) -> blood.link.UnitId fails { NotFound } {
+    for row in link.units {
+        if row.key.specialization is .None && row.key.id == want { return row.id }
+    }
+    fail NotFound {}
+}
+
+priv fn csym_contains_id(xs: Vec<blood_core.DefId>, want: blood_core.DefId) -> bool {
+    for x in xs { if x == want { break true } } else { false }
+}
+
+test "k2 c_symbol: carried runtime @c_symbol propagates to depth-2 user root, direct-call runtime, and split_rt_extra" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let rtpkg = csym_pkg("pkg/rtpkg", false)
+            let dep = csym_pkg("pkg/dep", false)
+            let app = csym_pkg("pkg/app", true)
+            let other = csym_pkg("pkg/other", true)
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("rtpkg", rtpkg), ("dep", dep), ("app", app), ("other", other)]
+            let rt_src = "namespace rtpkg;\npub extern service RtSys {\n    @c_symbol(\"k2_eq_b\") fn b_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_eq_split\") fn split_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_eq_direct\") fn direct_addr() -> std.ffi.CFn<u64>;\n}\n@c_fn(\"k2_eq_direct\")\npub fn rt_direct() -> i64 needs { RtSys } { 19 }\npub fn rt0() -> i64 needs { RtSys } {\n    let a = RtSys.b_addr()\n    let b = RtSys.split_addr()\n    let _ = a\n    let _ = b\n    rt_direct()\n}\n"
+            let dep_src = "namespace dep;\npriv extern service DepSys {\n    @c_symbol(\"k2_eq_b\") fn b_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_eq_split\") fn split_addr() -> std.ffi.CFn<u64>;\n}\npub fn dep_b_leaf() -> i64 { 7 }\n@c_fn(\"k2_eq_b\")\npub fn dep_b() -> i64 { dep_b_leaf() }\n@c_fn(\"k2_eq_a\")\npub fn dep_a() -> i64 {\n    provide { DepSys } { let p = DepSys.b_addr(); let _ = p }\n    2\n}\n@c_fn(\"k2_eq_split\")\npub fn dep_split() -> i64 { 3 }\n@c_fn(\"k2_eq_split_a\")\npub fn dep_split_a() -> i64 {\n    provide { DepSys } { let p = DepSys.split_addr(); let _ = p }\n    4\n}\n"
+            let app_src = "namespace app;\n@c_fn(\"k2_eq_split\")\npub fn app_split() -> i64 { 99 }\ntest \"t_app_override\" { let _ = app_split(); () }\n"
+            let other_src = "namespace other;\npriv extern service OtherSys {\n    @c_symbol(\"k2_eq_a\") fn a_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_eq_split_a\") fn sa_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_eq_direct\") fn direct_addr() -> std.ffi.CFn<u64>;\n}\n@export(\"k2_eq_main_d2\")\npub fn main_d2() -> i64 {\n    provide { OtherSys } { let p = OtherSys.a_addr(); let _ = p }\n    0\n}\ntest \"t_depth2\" { provide { OtherSys } { let p = OtherSys.a_addr(); let _ = p } }\ntest \"t_direct\" { provide { OtherSys } { let p = OtherSys.direct_addr(); let _ = p } }\ntest \"t_split_depth2\" { provide { OtherSys } { let p = OtherSys.sa_addr(); let _ = p } }\ntest \"t_plain\" { () }\n"
+            let (owner, ids) = csym_import(pkgs.clone(), [
+                ("pkg/rtpkg/src/rt.blood", "rtpkg", rt_src)
+                ("pkg/dep/src/dep.blood", "dep", dep_src)
+                ("pkg/app/src/app.blood", "app", app_src)
+                ("pkg/other/src/other.blood", "other", other_src)
+            ])?
+            let rt0 = ids.get_cloned("rtpkg:rtpkg.rt0") ?? fail NotFound {}
+            let rt_direct = ids.get_cloned("rtpkg:rtpkg.rt_direct") ?? fail NotFound {}
+            let dep_a = ids.get_cloned("dep:dep.dep_a") ?? fail NotFound {}
+            let dep_b = ids.get_cloned("dep:dep.dep_b") ?? fail NotFound {}
+            let dep_b_leaf = ids.get_cloned("dep:dep.dep_b_leaf") ?? fail NotFound {}
+            let dep_split = ids.get_cloned("dep:dep.dep_split") ?? fail NotFound {}
+            let dep_split_a = ids.get_cloned("dep:dep.dep_split_a") ?? fail NotFound {}
+            let app_split = ids.get_cloned("app:app.app_split") ?? fail NotFound {}
+            let main_d2 = ids.get_cloned("other:other.main_d2") ?? fail NotFound {}
+            let t_app_override = ids.get_cloned("app:app.t_app_override") ?? fail NotFound {}
+            let t_depth2 = ids.get_cloned("other:other.t_depth2") ?? fail NotFound {}
+            let t_direct = ids.get_cloned("other:other.t_direct") ?? fail NotFound {}
+            let t_split_depth2 = ids.get_cloned("other:other.t_split_depth2") ?? fail NotFound {}
+            let t_plain = ids.get_cloned("other:other.t_plain") ?? fail NotFound {}
+            let target = CloseTarget {
+                triple: "aarch64-apple-darwin"
+                runtime: [RuntimeRoot { name: "rtpkg.rt0", id: rt0 }]
+            }
+
+            // Singleton `Main` and `library`: `dep_b` (carried in `rt_held` on iter 1) still
+            // propagates to `main_d2` when `dep_a` requests `k2_eq_b` on iter 2.
+            let pm = member_product(main_d2, .Link)
+            let rm = csym_req([pm], pkgs.clone(), target.clone(), "/cache-fa-main", 1)
+            std.sys.Fs.make_dir_all(rm.cache_dir.clone())?
+            let cm = QuerySession.check(move owner, rm)?
+            assert cm.is_clean()
+            let lm = cm.selected_link(pm)?
+            assert csym_count_unit(lm, dep_a) == 1 && csym_count_node(lm, dep_a) == 1
+            assert csym_count_unit(lm, dep_b) == 1 && csym_count_node(lm, dep_b) == 1
+            assert csym_count_unit(lm, dep_b_leaf) == 1 && csym_count_node(lm, dep_b_leaf) == 1
+            assert csym_count_callee(lm, main_d2, dep_a) == 1 && csym_count_callee(lm, main_d2, dep_b) == 1
+            assert csym_count_unit(lm, rt_direct) == 1 && csym_count_node(lm, rt_direct) == 0
+            assert csym_count_node(lm, dep_split) == 0
+
+            let lib_target = CloseTarget { triple: "aarch64-apple-darwin", runtime: target.runtime.clone(), exports: [main_d2] }
+            let rl = csym_req([pm], pkgs.clone(), lib_target, "/cache-fa-lib", 1)
+            std.sys.Fs.make_dir_all(rl.cache_dir.clone())?
+            let cl = QuerySession.check(blood.store_v2.recover_tip("/store")?, rl)?
+            assert cl.is_clean()
+            let ll = cl.selected_link(pm)?
+            assert csym_count_node(ll, dep_a) == 1 && csym_count_node(ll, dep_b) == 1 && csym_count_node(ll, dep_b_leaf) == 1
+            assert csym_count_node(ll, rt_direct) == 0
+
+            // Diverged cohort: covers depth-2 `rt_held` (`t_depth2`), iter-1 direct-call `rt_held`
+            // (`t_direct`), depth-2 `split_rt_extra` (`t_split_depth2`), and root override suppression.
+            let (_, d, raw) = test_cohort_roster([t_app_override, t_depth2, t_direct, t_plain, t_split_depth2])
+            let prod = test_cohort_product(d)
+            let req = csym_req([prod], pkgs.clone(), target.clone(), "/cache-fa-coh", 1)
+            req.parameters.insert(test_cohort_param_key(d), move raw)
+            std.sys.Fs.make_dir_all(req.cache_dir.clone())?
+            let cs = QuerySession.check(blood.store_v2.recover_tip("/store")?, req)?
+            assert cs.is_clean()
+            let m = cs.test_manifest(prod)?
+            let link = cs.selected_link(prod)?
+            assert csym_count_runtime(link, dep_b) == 1
+            assert csym_count_runtime(link, rt_direct) == 1
+            assert !csym_has_runtime(link, dep_split) && !csym_has_runtime(link, app_split)
+            assert csym_count_callee(link, t_depth2, dep_b) == 1
+            assert csym_count_callee(link, t_direct, rt_direct) == 1
+            assert csym_count_callee(link, t_split_depth2, dep_split) == 1
+            let proc_b = Set.new<blood.link.UnitId>()
+            let _ = proc_b.insert(csym_unit_id(link, dep_b_leaf)?)
+            let proc_dir = Set.new<blood.link.UnitId>()
+            let _ = proc_dir.insert(csym_unit_id(link, rt_direct)?)
+            let proc_sp = Set.new<blood.link.UnitId>()
+            let _ = proc_sp.insert(csym_unit_id(link, dep_split)?)
+            for idx in 0..m.rows.len() {
+                let row = m.rows[idx]
+                let tid = as_id(row.test_def)
+                let sp = member_product(tid, .Test)
+                let sr = csym_req([sp], pkgs.clone(), target.clone(), "/cache-fa-s-$idx", 1)
+                std.sys.Fs.make_dir_all(sr.cache_dir.clone())?
+                let sc = QuerySession.check(blood.store_v2.recover_tip("/store")?, sr)?
+                let sl = sc.selected_link(sp)?
+                assert row.cone == sl.cones[0] && row.plan == sl.cases[0].plan
+                if tid == t_depth2 {
+                    assert csym_count_node(sl, dep_a) == 1 && csym_count_node(sl, dep_b) == 1 && csym_count_node(sl, dep_b_leaf) == 1
+                    assert csym_count_node(sl, rt_direct) == 0 && csym_count_node(sl, dep_split) == 0
+                    assert close_test_process(sl.graph, proc_b, [row.test_def]) == [true]
+                    assert close_test_process(sl.graph, proc_sp, [row.test_def]) == [false]
+                } else if tid == t_direct {
+                    assert csym_count_node(sl, rt_direct) == 1
+                    assert csym_count_node(sl, dep_b) == 0 && csym_count_node(sl, dep_split) == 0
+                    assert close_test_process(sl.graph, proc_dir, [row.test_def]) == [true]
+                } else if tid == t_split_depth2 {
+                    assert csym_count_node(sl, dep_split_a) == 1 && csym_count_node(sl, dep_split) == 1
+                    assert csym_count_node(sl, app_split) == 0 && csym_count_node(sl, dep_b) == 0
+                    assert close_test_process(sl.graph, proc_sp, [row.test_def]) == [true]
+                } else if tid == t_app_override {
+                    assert csym_count_node(sl, app_split) == 1 && csym_count_unit(sl, dep_split) == 0
+                } else {
+                    assert csym_count_node(sl, dep_a) == 0 && csym_count_node(sl, dep_b) == 0
+                    assert csym_count_node(sl, rt_direct) == 0 && csym_count_node(sl, dep_split) == 0
+                    assert close_test_process(sl.graph, proc_b, [row.test_def]) == [false]
+                }
+            }
+            let b_d2 = cs.selected_test_batch(prod, [t_depth2])?
+            assert csym_count_node(b_d2.link, dep_b) == 1 && csym_count_unit(b_d2.link, dep_b) == 1 && csym_count_runtime(b_d2.link, dep_b) == 1
+            let b_ov = cs.selected_test_batch(prod, [t_app_override])?
+            assert csym_count_unit(b_ov.link, dep_split) == 0
+        }
+    }
+    // Direct-call runtime root `rt_direct` with zero `@c_symbol`s on runtime (`rt_has_addrs == false`)
+    // still propagates to a user root taking `@c_symbol("k2_eq_direct")`.
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let rtpkg = csym_pkg("pkg/rtpkg", false)
+            let other = csym_pkg("pkg/other", true)
+            let direct_only_src = "namespace rtpkg;\npub extern service RtSys { @c_symbol(\"k2_eq_direct\") fn direct_addr() -> std.ffi.CFn<u64>; }\n@c_fn(\"k2_eq_direct\")\npub fn rt_direct() -> i64 needs { RtSys } { 19 }\npub fn rt0() -> i64 needs { RtSys } { rt_direct() }\n"
+            let d_pkgs: Vec<(str, blood.PkgMeta)> = [("rtpkg", rtpkg), ("other", other)]
+            let (d_owner, d_ids) = csym_import(d_pkgs.clone(), [
+                ("pkg/rtpkg/src/rt.blood", "rtpkg", direct_only_src)
+                ("pkg/other/src/other.blood", "other", "namespace other;\npriv extern service S { @c_symbol(\"k2_eq_direct\") fn d() -> std.ffi.CFn<u64>; }\ntest \"td\" { provide { S } { let p = S.d(); let _ = p } }\n")
+            ])?
+            let d_rt0 = d_ids.get_cloned("rtpkg:rtpkg.rt0") ?? fail NotFound {}
+            let d_dir = d_ids.get_cloned("rtpkg:rtpkg.rt_direct") ?? fail NotFound {}
+            let d_td = d_ids.get_cloned("other:other.td") ?? fail NotFound {}
+            let d_prod = member_product(d_td, .Test)
+            let d_req = csym_req([d_prod], d_pkgs, CloseTarget { triple: "aarch64-apple-darwin", runtime: [RuntimeRoot { name: "rtpkg.rt0", id: d_rt0 }] }, "/cache-fa-dironly", 1)
+            std.sys.Fs.make_dir_all(d_req.cache_dir.clone())?
+            let d_cs = QuerySession.check(move d_owner, d_req)?
+            assert d_cs.is_clean()
+            let d_link = d_cs.selected_link(d_prod)?
+            assert csym_count_node(d_link, d_dir) == 1 && csym_count_callee(d_link, d_td, d_dir) == 1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct EmptyGroupsProbeStage {
+    priv dep_a: blood_core.DefId
+    priv dep_b: blood_core.DefId
+    priv rt_direct: blood_core.DefId
+}
+
+impl blood_core.Stage<WaveRecorder> for EmptyGroupsProbeStage {
+    fn produce(s: Self, mut ctx: WaveRecorder, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        if !(product.phase is .Link) {
+            return blood_core.Stage.produce(QueryStage<WaveRecorder> {}, mut ctx, product)?
+        }
+        FrontReads.follow_calls(mut ctx, INST_BUDGET)
+        let target = close_target(mut ctx)?
+        let reach = link_reach(mut ctx, .Tests { tests: [] }, target, INST_BUDGET)?
+        let cached = Map.new<(u64, bool), UnitRecord>()
+        let rt_extra: Vec<Vec<blood_core.DefId>> = [Vec.new<blood_core.DefId>() for _ in 0..target.runtime.len()]
+        let root_extra: Vec<Vec<blood_core.DefId>> = [Vec.new<blood_core.DefId>()]
+        let split_rt_extra: Vec<Vec<(u64, blood_core.DefId)>> = [Vec.new<(u64, blood_core.DefId)>()]
+        let iters: u64 = 0
+        loop {
+            assert iters < 8
+            iters += 1
+            let reqs: Vec<(u64, bool)> = [(u, false) for u in 0..reach.units.len()]
+            cohort_ensure_dev_rows(mut ctx, reach, mut cached, reqs)?
+            let (changed, added) = resolve_c_symbols(mut ctx, reach, cached, target, [[]], mut rt_extra, mut root_extra, mut split_rt_extra)?
+            if !changed { break }
+            if added.len() != 0 { reach_extend(mut ctx, mut reach, added, target.dev_image)? }
+        }
+        let r0 = close_sort_ids(rt_extra[0])
+        let r1 = close_sort_ids(rt_extra[1])
+        assert csym_contains_id(r0, s.dep_a) && csym_contains_id(r0, s.dep_b) && csym_contains_id(r0, s.rt_direct)
+        assert csym_contains_id(r1, s.dep_b) && !csym_contains_id(r1, s.dep_a) && !csym_contains_id(r1, s.rt_direct)
+        [blood_core.Output { facet: .LinkInputs, answer: .Ready([1u8]) }]
+    }
+}
+
+test "k2 c_symbol: carried runtime @c_symbol propagates across target.runtime[ri] at unequal depth, direct call, split_rt_extra, and active_groups == 0" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let rtpkg = csym_pkg("pkg/rtpkg", false)
+            let dep = csym_pkg("pkg/dep", false)
+            let app = csym_pkg("pkg/app", true)
+            let other = csym_pkg("pkg/other", true)
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("rtpkg", rtpkg), ("dep", dep), ("app", app), ("other", other)]
+            let rt_src = "namespace rtpkg;\npub extern service RtSys {\n    @c_symbol(\"k2_fb_a\") fn a_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_fb_b\") fn b_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_fb_b2\") fn b2_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_fb_sa\") fn sa_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_fb_direct\") fn dir_addr() -> std.ffi.CFn<u64>;\n}\n@c_fn(\"k2_fb_direct\")\npub fn rt_direct() -> i64 needs { RtSys } { 29 }\npub fn rt0() -> i64 needs { RtSys } {\n    let a = RtSys.a_addr()\n    let b = RtSys.sa_addr()\n    let c = RtSys.dir_addr()\n    let _ = a; let _ = b; let _ = c\n    0\n}\npub fn rt1() -> i64 needs { RtSys } {\n    let a = RtSys.b_addr()\n    let b = RtSys.b2_addr()\n    let _ = a; let _ = b\n    rt_direct()\n}\n"
+            let dep_src = "namespace dep;\npriv extern service DepSys {\n    @c_symbol(\"k2_fb_b\") fn b_addr() -> std.ffi.CFn<u64>;\n    @c_symbol(\"k2_fb_b2\") fn b2_addr() -> std.ffi.CFn<u64>;\n}\npub fn dep_b_leaf() -> i64 { 13 }\n@c_fn(\"k2_fb_b\")\npub fn dep_b() -> i64 { dep_b_leaf() }\n@c_fn(\"k2_fb_b2\")\npub fn dep_b2() -> i64 { 14 }\n@c_fn(\"k2_fb_a\")\npub fn dep_a() -> i64 {\n    provide { DepSys } { let p = DepSys.b_addr(); let _ = p }\n    15\n}\n@c_fn(\"k2_fb_sa\")\npub fn dep_sa() -> i64 {\n    provide { DepSys } { let p = DepSys.b2_addr(); let _ = p }\n    16\n}\n"
+            let app_src = "namespace app;\n@c_fn(\"k2_fb_sa\")\npub fn app_sa() -> i64 { 77 }\ntest \"t_app_override_r0\" { let _ = app_sa(); provide { rtpkg.RtSys } { let _ = rtpkg.rt0(); () } }\n"
+            let other_src = "namespace other;\ntest \"t_r0\" { provide { rtpkg.RtSys } { let _ = rtpkg.rt0(); () } }\ntest \"t_r1\" { provide { rtpkg.RtSys } { let _ = rtpkg.rt1(); () } }\ntest \"t_plain\" { () }\n"
+            let (owner, ids) = csym_import(pkgs.clone(), [
+                ("pkg/rtpkg/src/rt.blood", "rtpkg", rt_src)
+                ("pkg/dep/src/dep.blood", "dep", dep_src)
+                ("pkg/app/src/app.blood", "app", app_src)
+                ("pkg/other/src/other.blood", "other", other_src)
+            ])?
+            let rt0 = ids.get_cloned("rtpkg:rtpkg.rt0") ?? fail NotFound {}
+            let rt1 = ids.get_cloned("rtpkg:rtpkg.rt1") ?? fail NotFound {}
+            let rt_direct = ids.get_cloned("rtpkg:rtpkg.rt_direct") ?? fail NotFound {}
+            let dep_a = ids.get_cloned("dep:dep.dep_a") ?? fail NotFound {}
+            let dep_b = ids.get_cloned("dep:dep.dep_b") ?? fail NotFound {}
+            let dep_b_leaf = ids.get_cloned("dep:dep.dep_b_leaf") ?? fail NotFound {}
+            let dep_b2 = ids.get_cloned("dep:dep.dep_b2") ?? fail NotFound {}
+            let dep_sa = ids.get_cloned("dep:dep.dep_sa") ?? fail NotFound {}
+            let app_sa = ids.get_cloned("app:app.app_sa") ?? fail NotFound {}
+            let t_app_override_r0 = ids.get_cloned("app:app.t_app_override_r0") ?? fail NotFound {}
+            let t_r0 = ids.get_cloned("other:other.t_r0") ?? fail NotFound {}
+            let t_r1 = ids.get_cloned("other:other.t_r1") ?? fail NotFound {}
+            let t_plain = ids.get_cloned("other:other.t_plain") ?? fail NotFound {}
+            let target = CloseTarget {
+                triple: "aarch64-apple-darwin"
+                runtime: [RuntimeRoot { name: "rtpkg.rt0", id: rt0 }, RuntimeRoot { name: "rtpkg.rt1", id: rt1 }]
+            }
+
+            // Unanimous cohort: `rt0` gets depth-2 `dep_b` (carried by `rt1` on iter 1),
+            // depth-2 `dep_b2`, and `rt_direct` (directly called by `rt1`).
+            let (_, d_uni, raw_uni) = test_cohort_roster([t_plain, t_r0, t_r1])
+            let p_uni = test_cohort_product(d_uni)
+            let r_uni = csym_req([p_uni], pkgs.clone(), target.clone(), "/cache-fb-uni", 1)
+            r_uni.parameters.insert(test_cohort_param_key(d_uni), move raw_uni)
+            std.sys.Fs.make_dir_all(r_uni.cache_dir.clone())?
+            let c_uni = QuerySession.check(move owner, r_uni)?
+            assert c_uni.is_clean()
+            let m_uni = c_uni.test_manifest(p_uni)?
+            let l_uni = c_uni.selected_link(p_uni)?
+            assert csym_count_callee(l_uni, rt0, dep_a) == 1
+            assert csym_count_callee(l_uni, rt0, dep_b) == 1
+            assert csym_count_callee(l_uni, rt0, dep_b2) == 1
+            assert csym_count_callee(l_uni, rt0, rt_direct) == 1
+            assert csym_count_callee(l_uni, rt1, dep_b) == 1
+            assert csym_count_callee(l_uni, rt1, dep_b2) == 1
+            assert csym_count_callee(l_uni, rt1, rt_direct) == 1
+            assert csym_count_callee(l_uni, rt1, dep_a) == 0 && csym_count_callee(l_uni, rt1, dep_sa) == 0
+            for idx in 0..m_uni.rows.len() {
+                let row = m_uni.rows[idx]
+                let tid = as_id(row.test_def)
+                let sp = member_product(tid, .Test)
+                let sr = csym_req([sp], pkgs.clone(), target.clone(), "/cache-fb-us-$idx", 1)
+                std.sys.Fs.make_dir_all(sr.cache_dir.clone())?
+                let sc = QuerySession.check(blood.store_v2.recover_tip("/store")?, sr)?
+                let sl = sc.selected_link(sp)?
+                assert row.cone == sl.cones[0] && row.plan == sl.cases[0].plan
+                if tid == t_r0 {
+                    assert csym_count_node(sl, dep_a) == 1 && csym_count_node(sl, dep_b) == 1 && csym_count_node(sl, dep_b_leaf) == 1
+                    assert csym_count_node(sl, dep_sa) == 1 && csym_count_node(sl, dep_b2) == 1 && csym_count_node(sl, rt_direct) == 1
+                } else if tid == t_r1 {
+                    assert csym_count_node(sl, dep_b) == 1 && csym_count_node(sl, dep_b_leaf) == 1
+                    assert csym_count_node(sl, dep_b2) == 1 && csym_count_node(sl, rt_direct) == 1
+                    assert csym_count_node(sl, dep_a) == 0 && csym_count_node(sl, dep_sa) == 0
+                } else {
+                    assert csym_count_node(sl, dep_b) == 0 && csym_count_node(sl, rt_direct) == 0 && csym_count_node(sl, dep_b2) == 0
+                }
+            }
+            let proc_b = Set.new<blood.link.UnitId>()
+            let _ = proc_b.insert(csym_unit_id(l_uni, dep_b_leaf)?)
+            let proc_dir = Set.new<blood.link.UnitId>()
+            let _ = proc_dir.insert(csym_unit_id(l_uni, rt_direct)?)
+            assert close_test_process(l_uni.graph, proc_b, [as_lineage(t_r0), as_lineage(t_r1), as_lineage(t_plain)]) == [true, true, false]
+            assert close_test_process(l_uni.graph, proc_dir, [as_lineage(t_r0), as_lineage(t_r1), as_lineage(t_plain)]) == [true, true, false]
+
+            // Diverged cohort (`s_owners` + `rt_held`): `dep_sa` stays in `split_rt_extra` for
+            // `t_r0` and pulls carried `dep_b2` (from `rt_extra[1]`) onto `rt0` for `t_r0` only,
+            // while `t_app_override_r0` keeps `app_sa` and sees neither `dep_sa` nor `dep_b2`.
+            let (_, d_div, raw_div) = test_cohort_roster([t_app_override_r0, t_plain, t_r0, t_r1])
+            let p_div = test_cohort_product(d_div)
+            let r_div = csym_req([p_div], pkgs.clone(), target.clone(), "/cache-fb-div", 1)
+            r_div.parameters.insert(test_cohort_param_key(d_div), move raw_div)
+            std.sys.Fs.make_dir_all(r_div.cache_dir.clone())?
+            let c_div = QuerySession.check(blood.store_v2.recover_tip("/store")?, r_div)?
+            assert c_div.is_clean()
+            let m_div = c_div.test_manifest(p_div)?
+            let l_div = c_div.selected_link(p_div)?
+            assert !csym_has_runtime(l_div, dep_sa) && !csym_has_runtime(l_div, app_sa)
+            assert csym_count_callee(l_div, rt0, dep_b2) == 0 && csym_count_callee(l_div, rt1, dep_b2) == 1
+            for idx in 0..m_div.rows.len() {
+                let row = m_div.rows[idx]
+                let tid = as_id(row.test_def)
+                let sp = member_product(tid, .Test)
+                let sr = csym_req([sp], pkgs.clone(), target.clone(), "/cache-fb-ds-$idx", 1)
+                std.sys.Fs.make_dir_all(sr.cache_dir.clone())?
+                let sc = QuerySession.check(blood.store_v2.recover_tip("/store")?, sr)?
+                let sl = sc.selected_link(sp)?
+                assert row.cone == sl.cones[0] && row.plan == sl.cases[0].plan
+                if tid == t_app_override_r0 {
+                    assert csym_count_node(sl, app_sa) == 1 && csym_count_unit(sl, dep_sa) == 0 && csym_count_node(sl, dep_b2) == 0
+                    assert csym_count_node(sl, dep_b) == 1 && csym_count_node(sl, rt_direct) == 1
+                } else if tid == t_r0 {
+                    assert csym_count_node(sl, dep_sa) == 1 && csym_count_node(sl, dep_b2) == 1
+                }
+            }
+            let b_ov = c_div.selected_test_batch(p_div, [t_app_override_r0])?
+            assert csym_count_unit(b_ov.link, dep_sa) == 0
+
+            // `active_groups == 0` branch: `rt0` receives depth-2 `dep_b` and `rt_direct` without
+            // adding redundant `rt_direct` onto `rt1`, and terminates cleanly.
+            let ep = member_product(rt0, .Link)
+            let er = csym_req([ep], pkgs, target, "/cache-fb-empty", 1)
+            std.sys.Fs.make_dir_all(er.cache_dir.clone())?
+            let stage = EmptyGroupsProbeStage { dep_a, dep_b, rt_direct }
+            let ev = run_query(blood.store_v2.recover_tip("/store")?, stage, er, .WhenClean)?
+            assert ev.result.issues.len() == 0
+        }
+    }
+}
+
+/// Answers `.Output` reads from `rows` alone, counting each observe; a missing row is `Unavailable`.
+priv struct CsymRowTape {
+    priv rows: Map<blood_core.OutputKey, Vec<u8>> = Map.new()
+    priv observed: u64 = 0
+}
+
+impl blood_core.Reads for CsymRowTape {
+    fn observe(mut ctx: Self, selector: blood_core.Selector) -> Option<blood_core.Answer> fails { blood_core.ReadFault } {
+        let .Output(key) = selector else { fail blood_core.ReadFault.Inconsistent }
+        ctx.observed += 1
+        let .Some(bytes) = ctx.rows.get_view(key) else { fail blood_core.ReadFault.Unavailable }
+        .Some(.Ready(bytes.to_owned()))
+    }
+    fn peer(mut ctx: Self, target: blood_core.OutputKey) { let _ = target }
+    fn untracked(mut ctx: Self, reason: blood_core.Gap) { let _ = reason }
+}
+
+impl FrontReads for CsymRowTape {
+    fn joint(mut ctx: Self) -> bool { false }
+    fn follow_calls(mut ctx: Self, budget: u64) { let _ = budget }
+    fn direct_unit(mut ctx: Self, _id: blood.link.UnitId, _dec: blood.link.DecodedClosed, _steps: compiler.StepCount, _opts: blood.link.UnitDirectOptions, move _env: blood.link.DirectEmitEnv) -> compiler.UnitInput fails { std.Malformed, compiler.BodyGap } {
+        fail compiler.BodyGap { reason: "CsymRowTape does not support direct_unit" }
+    }
+    fn derive(mut ctx: Self, _id: blood_core.DefId, _world: blood.eval.World, move _seal: blood.eval.Sealed) -> Option<blood.eval.DerivedBatch> fails { blood_core.ReadFault, blood.eval.Gap, blood.eval.Trap, blood.eval.Refused } {
+        fail blood_core.ReadFault.Inconsistent
+    }
+    fn signature(mut ctx: Self, id: blood_core.DefId) -> Option<SigShellRow> fails { blood_core.ReadFault } { let _ = id; fail blood_core.ReadFault.Inconsistent }
+    fn layout(mut ctx: Self, id: blood_core.DefId) -> Option<FrontSigRow> fails { blood_core.ReadFault } { let _ = id; fail blood_core.ReadFault.Inconsistent }
+    fn fields(mut ctx: Self, id: blood_core.DefId) -> FrontSigRow fails { blood_core.ReadFault } { let _ = id; fail blood_core.ReadFault.Inconsistent }
+    fn shared_row(mut ctx: Self, id: blood_core.DefId, want: SharedRowUse) -> Option<SharedSigRow> fails { blood_core.ReadFault } { let _ = id; let _ = want; .None }
+    fn head_key(mut ctx: Self, head: ImplHead) -> blood_core.ContentDigest { qt_head_digest(head) }
+    fn candidates(mut ctx: Self, bucket: CandidateBucket) -> Vec<blood_core.DefId> fails { blood_core.ReadFault } { let _ = bucket; fail blood_core.ReadFault.Inconsistent }
+    fn binding(mut ctx: Self, id: blood_core.DefId) -> Option<blood_core.DefName> fails { blood_core.ReadFault } { let _ = id; fail blood_core.ReadFault.Inconsistent }
+    fn loan(mut ctx: Self, id: blood_core.DefId) -> LoanRow fails { blood_core.ReadFault } { let _ = id; fail blood_core.ReadFault.Inconsistent }
+    fn pkg_meta(mut ctx: Self, pkg: str) -> Option<blood.PkgMeta> fails { blood_core.ReadFault } { let _ = pkg; fail blood_core.ReadFault.Inconsistent }
+    fn reflection(mut ctx: Self, _id: blood_core.DefId, _h: blood.Hash, mut _world: blood.eval.World) fails { blood_core.ReadFault } { fail blood_core.ReadFault.Inconsistent }
+    fn hint(mut ctx: Self, product: blood_core.Product) { let _ = product }
+    fn blocked(mut ctx: Self) -> bool { false }
+    fn poison(mut ctx: Self) {}
+}
+
+priv fn csym_row_call(n: u64) -> UnitCall {
+    UnitCall { id: cd_hash(3000 + n), key: DevKey { id: as_id(cd_lin(1000 + n)) } }
+}
+
+priv fn csym_row_record(n: u64) -> UnitRecord {
+    let call = csym_row_call(n)
+    let uid = blood.link.UnitId.Content { hash: cd_hash(2000 + n) }
+    let syms: Vec<str> = if n % 3 == 0 { ["sym_$n"] } else { [] }
+    UnitRecord {
+        row: DevRow {
+            id: uid, key: call.key, name: blood_core.DefName { pkg: "app", ns: "app", label: "f$n" },
+            owner: "app", memo: call.id, stamp: cd_hash(4000 + n), signature: cd_hash(5000 + n),
+            process: false, counted: false, step_impure: false,
+        }
+        summary: summary_with_digest(uid, cd_hash(6000 + n), .None, .None, UnitFlags { bits: 0u8 }, [], [], [])
+        data: []
+        plan: .None
+        c_symbols: syms
+    }
+}
+
+/// `n` units with one stored `.DevRow` each; `bad`, when given, overwrites one row's bytes.
+priv fn csym_row_fixture(n: u64, move bad: Option<(u64, Vec<u8>)>) -> (Reach, CsymRowTape) fails { blood_core.ReadFault } {
+    let reach = Reach {}
+    let tape = CsymRowTape {}
+    for i in 0..n {
+        let call = csym_row_call(i)
+        reach.add(call)?
+        tape.rows.insert(output_key(call.key.projection(false), .DevRow), blood_core.packed(csym_row_record(i)))
+    }
+    let .Some((at, raw)) = move bad else { return (reach, tape) }
+    tape.rows.insert(output_key(csym_row_call(at).key.projection(false), .DevRow), move raw)
+    (reach, tape)
+}
+
+/// Ensure every row of an `n`-unit fixture, true when each cached record packs to its stored row.
+priv fn csym_rows_roundtrip(n: u64) -> bool fails { blood_core.ReadFault } {
+    let (reach, tape) = csym_row_fixture(n, .None)?
+    let cached = Map.new<(u64, bool), UnitRecord>()
+    let reqs: Vec<(u64, bool)> = [(u, false) for u in 0..n]
+    cohort_ensure_dev_rows(mut tape, reach, mut cached, reqs)?
+    if tape.observed != n || cached.len() != n { return false }
+    for u in 0..n {
+        let .Some(rec) = cached.get_view((u, false)) else { return false }
+        if blood_core.packed(rec) != blood_core.packed(csym_row_record(u)) { return false }
+    }
+    // A second ensure finds every row cached and reads nothing.
+    cohort_ensure_dev_rows(mut tape, reach, mut cached, reqs)?
+    tape.observed == n
+}
+
+/// Ensure an `n`-unit fixture whose row `bad` is `bad_raw`; true when the ensure fails
+/// `Inconsistent` with exactly the rows before `bad` cached.
+priv fn csym_rows_reject(n: u64, bad: u64, move bad_raw: Vec<u8>) -> bool fails { blood_core.ReadFault } {
+    let (reach, tape) = csym_row_fixture(n, .Some((bad, move bad_raw)))?
+    let cached = Map.new<(u64, bool), UnitRecord>()
+    let reqs: Vec<(u64, bool)> = [(u, false) for u in 0..n]
+    let rejected = try { cohort_ensure_dev_rows(mut tape, reach, mut cached, reqs)?; false } catch {
+        blood_core.ReadFault.Inconsistent => true
+        _ => ?
+    }
+    rejected && cached.len() == bad
+}
+
+test "k2 close: cohort_ensure_dev_rows decodes 64+ rows across threads exactly like one thread" {
+    assert csym_rows_roundtrip(COHORT_DECODE_PAR_MIN - 1)?
+    assert csym_rows_roundtrip(COHORT_DECODE_PAR_MIN)?
+    assert csym_rows_roundtrip(200)?
+    let raws: Vec<Vec<u8>> = [blood_core.packed(csym_row_record(i)) for i in 0..150]
+    let par = cohort_decode_rows(raws.view_of())
+    let one = cohort_decode_slice(raws.view_of(), WorkSlice { lo: 0, hi: raws.len() })
+    assert par.len() == 150 && one.len() == 150
+    for i in 0..par.len() {
+        assert par[i] is .Some(_) && one[i] is .Some(_)
+        assert blood_core.packed(par[i]) == blood_core.packed(one[i])
+        if par[i] is .Some(rec) { assert blood_core.packed(rec) == raws[i] }
+    }
+}
+
+test "k2 close: cohort_ensure_dev_rows rejects a foreign memo, a foreign key, or a corrupt row at its index" {
+    let sizes: Vec<u64> = [8, 100]
+    for n in sizes {
+        let bad = n / 2
+        let wrong_memo = csym_row_record(bad)
+        wrong_memo.row.memo = cd_hash(9999)
+        let wrong_key = csym_row_record(bad)
+        wrong_key.row.key = DevKey { id: as_id(cd_lin(9999)) }
+        let corrupt: Vec<u8> = [0xFFu8, 0x01u8, 0x02u8]
+        assert csym_rows_reject(n, bad, blood_core.packed(wrong_memo))?
+        assert csym_rows_reject(n, bad, blood_core.packed(wrong_key))?
+        assert csym_rows_reject(n, bad, move corrupt)?
+    }
+}
+
+priv fn csym_calls_key(call: UnitCall) -> blood_core.OutputKey {
+    output_key(call.key.instance(), .Calls)
+}
+
+/// Units 0 -> 1 -> 2 -> 0; `reach_drain` caches every `.Calls` read, and
+/// `reach_edges` then rebuilds the same edges without one more read.
+priv fn csym_edges_after_drain() -> bool fails { blood_core.ReadFault } {
+    let a = csym_row_call(0)
+    let b = csym_row_call(1)
+    let c = csym_row_call(2)
+    let tape = CsymRowTape {}
+    let a_calls: Vec<UnitCall> = [b]
+    let b_calls: Vec<UnitCall> = [c]
+    let c_calls: Vec<UnitCall> = [a]
+    tape.rows.insert(csym_calls_key(a), blood_core.packed(a_calls))
+    tape.rows.insert(csym_calls_key(b), blood_core.packed(b_calls))
+    tape.rows.insert(csym_calls_key(c), blood_core.packed(c_calls))
+    let reach = Reach {}
+    reach.add(a)?
+    reach_drain(mut tape, mut reach, 0, false)?
+    if reach.units.len() != 3 || reach.calls.len() != 3 || tape.observed != 3 { return false }
+    let idx_by_memo = Map.new<blood.Hash, u64>()
+    for u in 0..reach.units.len() { idx_by_memo.insert(reach.units[u].id, u) }
+    let (fwd, rev) = reach_edges(mut tape, reach, idx_by_memo)?
+    let want_fwd: Vec<Vec<u64>> = [[1u64], [2u64], [0u64]]
+    let want_rev: Vec<Vec<u64>> = [[2u64], [0u64], [1u64]]
+    tape.observed == 3 && fwd == want_fwd && rev == want_rev
+}
+
+/// A cached `.Some([])` is trusted as no callees (its `.Calls` is not stored, so a re-read would
+/// fail), while `.None` and a unit past `calls` fall back to one `.Calls` read each.
+priv fn csym_edges_cached_vs_fallback() -> bool fails { blood_core.ReadFault } {
+    let a = csym_row_call(10)
+    let b = csym_row_call(11)
+    let c = csym_row_call(12)
+    let d = csym_row_call(13)
+    let tape = CsymRowTape {}
+    let c_calls: Vec<UnitCall> = [a, csym_row_call(99)]
+    let d_calls: Vec<UnitCall> = [c, b]
+    tape.rows.insert(csym_calls_key(c), blood_core.packed(c_calls))
+    tape.rows.insert(csym_calls_key(d), blood_core.packed(d_calls))
+    let reach = Reach {}
+    reach.add(a)?
+    reach.add(b)?
+    reach.add(c)?
+    reach.add(d)?
+    let a_ids: Vec<blood.Hash> = [b.id]
+    let b_ids: Vec<blood.Hash> = []
+    reach.cache_calls(0, move a_ids)
+    reach.cache_calls(1, move b_ids)
+    if !(reach.calls[1] is .Some(_)) || !(reach.calls[2] is .None) { return false }
+    // A hand-built `Reach` may hold fewer `calls` than `units`: unit 3 has no slot at all.
+    reach.calls.truncate(3)
+    let idx_by_memo = Map.new<blood.Hash, u64>()
+    for u in 0..reach.units.len() { idx_by_memo.insert(reach.units[u].id, u) }
+    let (fwd, rev) = reach_edges(mut tape, reach, idx_by_memo)?
+    let want_fwd: Vec<Vec<u64>> = [[1u64], [], [0u64], [2u64, 1u64]]
+    let want_rev: Vec<Vec<u64>> = [[2u64], [0u64, 3u64], [3u64], []]
+    tape.observed == 2 && fwd == want_fwd && rev == want_rev
+}
+
+test "k2 close: resolve_c_symbols edges reuse reach_step's cached .Calls and fall back only when unread" {
+    assert csym_edges_after_drain()?
+    assert csym_edges_cached_vs_fallback()?
+}
+
+test "k2 native_callbacks: roots C-only @c_fn and helpers, respects @target and ffi_packages, and keeps pure VM tests pure" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let app = csym_pkg("pkg/app", true)
+            let unused = csym_pkg("pkg/unused", true)
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("app", app), ("unused", unused)]
+            let app_src = """
+namespace app
+extern service C { fn run(n: u32) -> u32 = "repro_run" }
+priv fn helper(n: u32) -> u32 { n + 1 }
+@c_fn("repro_step") priv fn step(n: u32) -> u32 { helper(n) }
+@c_fn("repro_mac_only") @target(os: "macos") priv fn mac_only(n: u32) -> u32 { n + 99 }
+pub fn main() -> u32 { provide { C } { C.run(4) } }
+test "calls_c" { provide { C } { let _ = C.run(4); () } }
+test "pure_only" { () }
+"""
+            let unused_src = """
+namespace unused
+@c_fn("repro_step") priv fn wrong_step(n: u32) -> u32 { n + 200 }
+@c_fn("unused_only") priv fn unused_only(n: u32) -> u32 { n + 300 }
+"""
+            let (owner, ids) = csym_import(pkgs, [
+                ("pkg/app/src/main.blood", "app", app_src),
+                ("pkg/unused/src/u.blood", "unused", unused_src),
+            ])?
+            let entry_main = ids.get_cloned("app:app.main") ?? fail NotFound {}
+            let step = ids.get_cloned("app:app.step") ?? fail NotFound {}
+            let helper = ids.get_cloned("app:app.helper") ?? fail NotFound {}
+            let mac_only = ids.get_cloned("app:app.mac_only") ?? fail NotFound {}
+            let wrong_step = ids.get_cloned("unused:unused.wrong_step") ?? fail NotFound {}
+            let unused_only = ids.get_cloned("unused:unused.unused_only") ?? fail NotFound {}
+            let calls_c = ids.get_cloned("app:app.calls_c") ?? fail NotFound {}
+            let pure_only = ids.get_cloned("app:app.pure_only") ?? fail NotFound {}
+
+            // 1. Linux Main link: roots app.step + app.helper, omits @target(macos) and unused pkg.
+            let target_linux = CloseTarget {
+                triple: "x86_64-unknown-linux-gnu",
+                ffi_packages: ["app"],
+                native_callbacks: ["repro_mac_only", "repro_step", "unused_only"],
+            }
+            let mprod = member_product(entry_main, .Link)
+            let mreq = csym_req([mprod], pkgs, target_linux, "/cache-ncb-linux", 1)
+            std.sys.Fs.make_dir_all(mreq.cache_dir)?
+            let mcs = QuerySession.check(move owner, mreq)?
+            assert mcs.is_clean()
+            let mlink = mcs.selected_link(mprod)?
+            assert csym_has_unit(mlink, step) && csym_has_node(mlink, step)
+            assert csym_has_unit(mlink, helper) && csym_has_node(mlink, helper)
+            assert !csym_has_unit(mlink, mac_only)
+            assert !csym_has_unit(mlink, wrong_step) && !csym_has_unit(mlink, unused_only)
+            assert mlink.native_roots.len() == 1
+            let mclosed = mcs.closed(mprod)?
+            assert mclosed.unit_by_hash.contains(close_identity(step))
+            assert mclosed.unit_by_hash.contains(close_identity(helper))
+            assert mclosed.native_roots == mlink.native_roots
+
+            // 2. Wasm32 Main link: @target(macos) still excluded.
+            let target_wasm = CloseTarget {
+                triple: "wasm32-unknown-unknown",
+                ffi_packages: ["app"],
+                native_callbacks: ["repro_mac_only"],
+            }
+            let wreq = csym_req([mprod], pkgs, target_wasm, "/cache-ncb-wasm", 1)
+            std.sys.Fs.make_dir_all(wreq.cache_dir)?
+            let wcs = QuerySession.check(blood.store_v2.recover_tip("/store")?, wreq)?
+            assert wcs.is_clean()
+            let wlink = wcs.selected_link(mprod)?
+            assert !csym_has_unit(wlink, mac_only) && wlink.native_roots.len() == 0
+
+            // 3. Test cohort + singleton parity: pure_only stays Pure/vm_safe while calls_c pulls
+            //    repro_step into its cone, and both cohort slices retain native_roots/units.
+            let (_, d, raw) = test_cohort_roster([calls_c, pure_only])
+            let cprod = test_cohort_product(d)
+            let creq = csym_req([cprod], pkgs, target_linux, "/cache-ncb-coh", 1)
+            creq.parameters.insert(test_cohort_param_key(d), move raw)
+            std.sys.Fs.make_dir_all(creq.cache_dir)?
+            let ccs = QuerySession.check(blood.store_v2.recover_tip("/store")?, creq)?
+            assert ccs.is_clean()
+            let man = ccs.test_manifest(cprod)?
+            assert man.all_in_link && man.rows.len() == 2
+            for row in man.rows {
+                if as_id(row.test_def) == pure_only {
+                    assert row.cone.tier is .Pure
+                    assert row.plan.vm_safe == row.plan.has_tape
+                } else {
+                    assert row.cone.tier is .HostEffectful
+                }
+            }
+            let batch_c = ccs.selected_test_batch(cprod, [calls_c])?
+            assert csym_has_unit(batch_c.link, step) && csym_has_unit(batch_c.link, helper)
+            assert csym_has_node(batch_c.link, step) && csym_has_node(batch_c.link, helper)
+            assert batch_c.link.native_roots.len() == 1
+            let batch_p = ccs.selected_test_batch(cprod, [pure_only])?
+            assert csym_has_unit(batch_p.link, step) && csym_has_unit(batch_p.link, helper)
+            assert !csym_has_node(batch_p.link, step)
+            assert batch_p.link.native_roots.len() == 1
+
+            // Singleton parity for both tests.
+            for tid in [calls_c, pure_only] {
+                let sp = member_product(tid, .Test)
+                let sreq = csym_req([sp], pkgs, target_linux, "/cache-ncb-s-${tid.lo}", 1)
+                std.sys.Fs.make_dir_all(sreq.cache_dir)?
+                let scs = QuerySession.check(blood.store_v2.recover_tip("/store")?, sreq)?
+                assert scs.is_clean()
+                let slink = scs.selected_link(sp)?
+                assert csym_has_unit(slink, step) && csym_has_unit(slink, helper)
+                assert slink.native_roots.len() == 1
+                if tid == pure_only {
+                    assert slink.cones[0].tier is .Pure
+                    assert slink.cases[0].plan.vm_safe == slink.cases[0].plan.has_tape
+                    assert !csym_has_node(slink, step)
+                } else {
+                    assert slink.cones[0].tier is .HostEffectful
+                    assert csym_has_node(slink, step)
+                }
+            }
+        }
+    }
+}
+
+test "k2 native_callbacks: enforces ffi_packages on carried and transitive @c_symbol lookups, excludes unrelated non-root deps, and isolates singleton @budget step counts" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let app = csym_pkg("pkg/app", true)
+            let dep = csym_pkg("pkg/dep", false)
+            let other_dep = csym_pkg("pkg/other_dep", false)
+            let ungranted = csym_pkg("pkg/aaa_ungranted", true)
+            let pkgs: Vec<(str, blood.PkgMeta)> = [
+                ("aaa_ungranted", ungranted),
+                ("app", app),
+                ("dep", dep),
+                ("other_dep", other_dep),
+            ]
+            let ungranted_src = """
+namespace aaa_ungranted
+pub extern service USys {
+    @c_symbol("shared_cb") fn h_addr() -> std.ffi.CFn<u64>
+    @c_symbol("ungranted_trans") fn b_addr() -> std.ffi.CFn<u64>
+}
+@c_fn("shared_cb") priv fn hijacker(n: u32) -> u32 { n + 500 }
+@c_fn("ungranted_trans") priv fn bad_trans(n: u32) -> u32 { n + 600 }
+pub fn touch_hijacker() -> u32 needs { USys } { let p = USys.h_addr(); let _ = p; 1 }
+pub fn touch_bad_trans() -> u32 needs { USys } { let p = USys.b_addr(); let _ = p; 1 }
+"""
+            let dep_src = """
+namespace dep
+pub extern service DSys {
+    @c_symbol("dep_trans_cb") fn t_addr() -> std.ffi.CFn<u64>
+    @c_symbol("other_dep_cb") fn other_addr() -> std.ffi.CFn<u64>
+}
+@c_fn("dep_trans_cb") priv fn trans_ok(n: u32) -> u32 { n + 70 }
+@c_fn("dep_plain_fn") priv fn dep_plain(n: u32) -> u32 {
+    provide { DSys } {
+        let p = DSys.t_addr()
+        let q = DSys.other_addr()
+        let _ = p
+        let _ = q
+    }
+    n + 5
+}
+pub fn touch_trans() -> u32 needs { DSys } { let p = DSys.t_addr(); let _ = p; 1 }
+"""
+            let other_dep_src = """
+namespace other_dep
+pub fn plain_helper(n: u32) -> u32 { n + 2 }
+@c_fn("other_dep_cb") pub fn foreign_dep_cb(n: u32) -> u32 { n + 900 }
+"""
+            let app_src = """
+namespace app
+extern service C {
+    fn run(n: u32) -> u32 = "repro_run"
+    fn dep_plain(n: u32) -> u32 = "dep_plain_fn"
+    @c_symbol("dep_trans_cb") fn dep_trans_addr() -> std.ffi.CFn<u64>
+    @c_symbol("ungranted_trans") fn bad_trans_addr() -> std.ffi.CFn<u64>
+    @c_symbol("other_dep_cb") fn other_dep_addr() -> std.ffi.CFn<u64>
+}
+priv fn shared_helper(n: u32) -> u32 { n + 1 }
+@c_fn("shared_cb")
+@budget(max_steps: 100)
+priv fn app_cb(n: u32) -> u32 {
+    let h = other_dep.plain_helper(n)
+    let p = provide { C } {
+        let a = C.dep_trans_addr()
+        let b = C.bad_trans_addr()
+        let c = C.other_dep_addr()
+        let _ = a
+        let _ = b
+        let _ = c
+        C.dep_plain(h)
+    }
+    shared_helper(p)
+}
+@export("lib_go")
+pub fn lib_go(n: u32) -> u32 { n + 1 }
+pub fn main() -> u32 {
+    // Reaches `aaa_ungranted.hijacker` (same C name, outside `ffi_packages`) via `aaa_ungranted.touch_hijacker`.
+    let a = provide { aaa_ungranted.USys } { aaa_ungranted.touch_hijacker() }
+    let b = provide { C } { C.run(4) }
+    a + b
+}
+test "sibling_uses_dep_trans" {
+    // Already pulls `dep.trans_ok` and `aaa_ungranted.bad_trans` into cohort `reach`.
+    let a = provide { dep.DSys } { dep.touch_trans() }
+    let b = provide { aaa_ungranted.USys } { aaa_ungranted.touch_bad_trans() }
+    let _ = a + b
+    ()
+}
+test "pure_shared" {
+    let _ = shared_helper(1)
+    ()
+}
+test "c_shared" {
+    provide { C } { let _ = C.run(1); () }
+}
+"""
+            let (owner, ids) = csym_import(pkgs, [
+                ("pkg/aaa_ungranted/src/u.blood", "aaa_ungranted", ungranted_src),
+                ("pkg/dep/src/d.blood", "dep", dep_src),
+                ("pkg/other_dep/src/o.blood", "other_dep", other_dep_src),
+                ("pkg/app/src/main.blood", "app", app_src),
+            ])?
+            let main_id = ids.get_cloned("app:app.main") ?? fail NotFound {}
+            let app_cb = ids.get_cloned("app:app.app_cb") ?? fail NotFound {}
+            let shared_helper = ids.get_cloned("app:app.shared_helper") ?? fail NotFound {}
+            let hijacker = ids.get_cloned("aaa_ungranted:aaa_ungranted.hijacker") ?? fail NotFound {}
+            let bad_trans = ids.get_cloned("aaa_ungranted:aaa_ungranted.bad_trans") ?? fail NotFound {}
+            let trans_ok = ids.get_cloned("dep:dep.trans_ok") ?? fail NotFound {}
+            let dep_plain = ids.get_cloned("dep:dep.dep_plain") ?? fail NotFound {}
+            let plain_helper = ids.get_cloned("other_dep:other_dep.plain_helper") ?? fail NotFound {}
+            let foreign_dep_cb = ids.get_cloned("other_dep:other_dep.foreign_dep_cb") ?? fail NotFound {}
+            let lib_go = ids.get_cloned("app:app.lib_go") ?? fail NotFound {}
+            let sib = ids.get_cloned("app:app.sibling_uses_dep_trans") ?? fail NotFound {}
+            let pure_shared = ids.get_cloned("app:app.pure_shared") ?? fail NotFound {}
+            let c_shared = ids.get_cloned("app:app.c_shared") ?? fail NotFound {}
+
+            let target = CloseTarget {
+                triple: "x86_64-unknown-linux-gnu",
+                ffi_packages: ["app", "dep"],
+                native_callbacks: ["shared_cb"],
+            }
+
+            // Already-reached `aaa_ungranted.hijacker` must not bypass `ffi_packages` via the carried shortcut.
+            let mprod = member_product(main_id, .Link)
+            let mreq = csym_req([mprod], pkgs, target, "/cache-ncb-main", 1)
+            std.sys.Fs.make_dir_all(mreq.cache_dir)?
+            let mcs = QuerySession.check(move owner, mreq)?
+            assert mcs.is_clean()
+            let mlink = mcs.selected_link(mprod)?
+            assert csym_has_unit(mlink, hijacker)
+            assert csym_has_unit(mlink, app_cb) && csym_has_node(mlink, app_cb)
+            assert csym_has_unit(mlink, plain_helper) && csym_has_node(mlink, plain_helper)
+            assert csym_has_unit(mlink, trans_ok) && csym_has_node(mlink, trans_ok)
+            assert !csym_has_unit(mlink, bad_trans) && !csym_has_unit(mlink, foreign_dep_cb)
+
+            // Library (`--cdylib`) link: `app_cb` calls `other_dep.plain_helper` (ordinary helper)
+            // and plain extern `dep_plain_fn` (which takes `@c_symbol("other_dep_cb")`). `dep_plain`
+            // is routed through `native_cb_all` until convergence so `other_dep.foreign_dep_cb` stays excluded.
+            let lprod = member_product(lib_go, .Link)
+            let lib_target = CloseTarget { exports: [lib_go], ..target.clone() }
+            let lreq = csym_req([lprod], pkgs, lib_target, "/cache-ncb-lib", 1)
+            std.sys.Fs.make_dir_all(lreq.cache_dir)?
+            let lcs = QuerySession.check(blood.store_v2.recover_tip("/store")?, lreq)?
+            assert lcs.is_clean()
+            let llink = lcs.selected_link(lprod)?
+            assert csym_has_unit(llink, app_cb) && csym_has_node(llink, app_cb)
+            assert csym_has_unit(llink, plain_helper) && csym_has_unit(llink, dep_plain) && csym_has_unit(llink, trans_ok)
+            assert !csym_has_unit(llink, bad_trans) && !csym_has_unit(llink, foreign_dep_cb)
+            let app_cb_uid: Option<blood.link.UnitId> = for row in mlink.units {
+                if row.key.specialization is .None && row.key.id == app_cb { break .Some(row.id) }
+            } else { .None }
+            assert app_cb_uid is .Some(uid) && mlink.native_roots == [uid]
+
+            // Cohort with sibling pulling `dep.trans_ok` + `aaa_ungranted.bad_trans` into reach,
+            // plus `pure_shared` and `c_shared` sharing `shared_helper` with `@budget(max_steps)` on `app_cb`.
+            let (_, d, raw) = test_cohort_roster([sib, pure_shared, c_shared])
+            let cprod = test_cohort_product(d)
+            let creq = csym_req([cprod], pkgs, target, "/cache-ncb-coh2", 1)
+            creq.parameters.insert(test_cohort_param_key(d), move raw)
+            std.sys.Fs.make_dir_all(creq.cache_dir)?
+            let ccs = QuerySession.check(blood.store_v2.recover_tip("/store")?, creq)?
+            assert ccs.is_clean()
+            let man = ccs.test_manifest(cprod)?
+            assert man.rows.len() == 3
+            let coh_pure_cone: Option<TestConeSpec> = .None
+            let coh_c_cone: Option<TestConeSpec> = .None
+            for row in man.rows {
+                if as_id(row.test_def) == pure_shared {
+                    assert row.counted_group == 0 && row.cone.tier is .Pure
+                    coh_pure_cone = .Some(row.cone)
+                } else if as_id(row.test_def) == c_shared {
+                    assert row.counted_group != 0 && row.cone.tier is .HostEffectful
+                    coh_c_cone = .Some(row.cone)
+                }
+            }
+            // Slicing `[pure_shared]` alone retains sibling-held `dep.trans_ok` (in `ffi_packages`)
+            // while excluding both ungranted root `aaa_ungranted.bad_trans` and unrelated non-root
+            // dependency `other_dep.foreign_dep_cb`.
+            let batch_p = ccs.selected_test_batch(cprod, [pure_shared])?
+            assert csym_has_unit(batch_p.link, app_cb) && csym_has_unit(batch_p.link, trans_ok)
+            assert !csym_has_unit(batch_p.link, bad_trans)
+            assert !csym_has_unit(batch_p.link, foreign_dep_cb)
+            let coh_pure_helper_counted = for row in batch_p.link.units {
+                if row.key.specialization is .None && row.key.id == shared_helper { break row.counted }
+            } else { true }
+            assert !coh_pure_helper_counted
+
+            // Singleton `pure_shared` matches cohort `pure_shared` bit-for-bit (`shared_helper.counted == false`),
+            // and singleton `c_shared` matches cohort `c_shared` bit-for-bit (`shared_helper.counted == true`).
+            let sp_pure = member_product(pure_shared, .Test)
+            let sreq_pure = csym_req([sp_pure], pkgs, target, "/cache-ncb-sp", 1)
+            std.sys.Fs.make_dir_all(sreq_pure.cache_dir)?
+            let scs_pure = QuerySession.check(blood.store_v2.recover_tip("/store")?, sreq_pure)?
+            assert scs_pure.is_clean()
+            let slink_pure = scs_pure.selected_link(sp_pure)?
+            assert !csym_has_unit(slink_pure, foreign_dep_cb)
+            let s_pure_helper_counted = for row in slink_pure.units {
+                if row.key.specialization is .None && row.key.id == shared_helper { break row.counted }
+            } else { true }
+            assert !s_pure_helper_counted
+            assert coh_pure_cone is .Some(want_p) && slink_pure.cones[0] == want_p
+
+            let sp_c = member_product(c_shared, .Test)
+            let sreq_c = csym_req([sp_c], pkgs, target, "/cache-ncb-sc", 1)
+            std.sys.Fs.make_dir_all(sreq_c.cache_dir)?
+            let scs_c = QuerySession.check(blood.store_v2.recover_tip("/store")?, sreq_c)?
+            assert scs_c.is_clean()
+            let slink_c = scs_c.selected_link(sp_c)?
+            assert csym_has_unit(slink_c, app_cb) && csym_has_unit(slink_c, trans_ok)
+            assert !csym_has_unit(slink_c, bad_trans) && !csym_has_unit(slink_c, foreign_dep_cb)
+            let s_c_helper_counted = for row in slink_c.units {
+                if row.key.specialization is .None && row.key.id == shared_helper { break row.counted }
+            } else { false }
+            assert s_c_helper_counted
+            assert coh_c_cone is .Some(want_c) && slink_c.cones[0] == want_c
+        }
+    }
+}
+
+test "k2 native_callbacks: budgeted cohort slow path retains an already-reached native callback in unbudgeted group 0" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let app = csym_pkg("pkg/app", true)
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("app", app)]
+            let app_src = """
+namespace app
+extern service C {
+    @c_symbol("already_cb") fn cb_addr() -> std.ffi.CFn<u64>
+}
+@c_fn("already_cb") priv fn cb(n: u32) -> u32 { n + 1 }
+@budget(max_steps: 100)
+priv fn budgeted_take() -> u32 needs { C } {
+    let p = C.cb_addr()
+    let _ = p
+    1
+}
+test "pure_unbudgeted" { () }
+test "budgeted_reaches_cb" { provide { C } { let _ = budgeted_take(); () } }
+"""
+            let (owner, ids) = csym_import(pkgs, [("pkg/app/src/main.blood", "app", app_src)])?
+            let pure_t = ids.get_cloned("app:app.pure_unbudgeted") ?? fail NotFound {}
+            let bud_t = ids.get_cloned("app:app.budgeted_reaches_cb") ?? fail NotFound {}
+            let cb_id = ids.get_cloned("app:app.cb") ?? fail NotFound {}
+            let target = CloseTarget {
+                triple: "x86_64-unknown-linux-gnu",
+                ffi_packages: ["app"],
+                native_callbacks: ["already_cb"],
+            }
+            let (_, d, raw) = test_cohort_roster([pure_t, bud_t])
+            let cprod = test_cohort_product(d)
+            let creq = csym_req([cprod], pkgs, target, "/cache-ncb-pre-reached", 1)
+            creq.parameters.insert(test_cohort_param_key(d), move raw)
+            std.sys.Fs.make_dir_all(creq.cache_dir)?
+            let ccs = QuerySession.check(move owner, creq)?
+            assert ccs.is_clean()
+            let man = ccs.test_manifest(cprod)?
+            assert man.rows.len() == 2 && !man.all_in_link
+            let batch_p = ccs.selected_test_batch(cprod, [pure_t])?
+            assert csym_has_unit(batch_p.link, cb_id) && batch_p.link.native_roots.len() == 1
+        }
+    }
+}
+
+test "k2 wasm callback rooting respects C-call reachability and std trust (#1695)" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let std_pkg = csym_pkg("std", false)
+            let app = csym_pkg("pkg/app", true)
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("std", std_pkg.clone()), ("app", app.clone())]
+            let std_src = """
+namespace std
+pub extern service StdHost { fn probe(n: u32) -> u32 = "std_host_probe" }
+pub fn std_ccall_helper(n: u32) -> u32 needs { StdHost } { StdHost.probe(n) }
+"""
+            let app_src = """
+namespace app
+priv extern service C { fn run(n: u32) -> u32 = "wasm_run" }
+priv fn helper(n: u32) -> u32 { n + 1 }
+@c_fn("wasm_cb") priv fn cb(n: u32) -> u32 { helper(n) }
+pub fn pure_entry() -> u32 { 7 }
+pub fn std_only_entry() -> u32 needs { std.StdHost } { std.std_ccall_helper(3) }
+pub fn main() -> u32 { provide { C } { C.run(4) } }
+test "wasm_app_ccall" { provide { C } { let _ = C.run(4); () } }
+test "wasm_std_ccall_only" { provide { std.StdHost } { let _ = std.std_ccall_helper(3); () } }
+"""
+            let (owner, ids) = csym_import(pkgs, [
+                ("std/ffi.blood", "std", CSYM_STD_FFI),
+                ("std/lib.blood", "std", std_src),
+                ("pkg/app/src/main.blood", "app", app_src),
+            ])?
+            let pure_entry = ids.get_cloned("app:app.pure_entry") ?? fail NotFound {}
+            let std_only_entry = ids.get_cloned("app:app.std_only_entry") ?? fail NotFound {}
+            let ccall_entry = ids.get_cloned("app:app.main") ?? fail NotFound {}
+            let t_app = ids.get_cloned("app:app.wasm_app_ccall") ?? fail NotFound {}
+            let t_std = ids.get_cloned("app:app.wasm_std_ccall_only") ?? fail NotFound {}
+            let cb_id = ids.get_cloned("app:app.cb") ?? fail NotFound {}
+            let helper_id = ids.get_cloned("app:app.helper") ?? fail NotFound {}
+            let target_wasm = CloseTarget {
+                triple: "wasm32-unknown-unknown",
+                ffi_packages: ["app"],
+                native_callbacks: ["wasm_cb"],
+            }
+
+            // 1. Pure wasm32 root: callback stays unrooted.
+            let pure_prod = member_product(pure_entry, .Link)
+            let pure_req = csym_req([pure_prod], pkgs, target_wasm, "/cache-wasm-pure", 1)
+            std.sys.Fs.make_dir_all(pure_req.cache_dir)?
+            let pure_cs = QuerySession.check(move owner, pure_req)?
+            assert pure_cs.is_clean()
+            let pure_link = pure_cs.selected_link(pure_prod)?
+            assert !csym_has_unit(pure_link, cb_id) && pure_link.native_roots.len() == 0
+
+            // 2. Trusted std-only UNIT_FLAG_CCALL root on wasm32: callback stays unrooted.
+            let std_prod = member_product(std_only_entry, .Link)
+            let std_req = csym_req([std_prod], pkgs, target_wasm, "/cache-wasm-std-only", 1)
+            std.sys.Fs.make_dir_all(std_req.cache_dir)?
+            let std_cs = QuerySession.check(blood.store_v2.recover_tip("/store")?, std_req)?
+            assert std_cs.is_clean()
+            let std_link = std_cs.selected_link(std_prod)?
+            assert !csym_has_unit(std_link, cb_id) && std_link.native_roots.len() == 0
+
+            // 3. Unvouched PackageTrust.User package named "std": C calls are NOT skipped,
+            //    while a pure root still stays unrooted under the Wasm admission gate.
+            let unvouched_std = blood.PkgMeta { trust: .User, ..std_pkg }
+            let unvouched_pkgs: Vec<(str, blood.PkgMeta)> = [("std", unvouched_std), ("app", app)]
+            let uv_pure_req = csym_req(
+                [pure_prod], unvouched_pkgs, target_wasm, "/cache-wasm-uv-pure", 1,
+            )
+            std.sys.Fs.make_dir_all(uv_pure_req.cache_dir)?
+            let uv_pure_cs = QuerySession.check(
+                blood.store_v2.recover_tip("/store")?, uv_pure_req,
+            )?
+            assert uv_pure_cs.is_clean()
+            let uv_pure_link = uv_pure_cs.selected_link(pure_prod)?
+            assert !csym_has_unit(uv_pure_link, cb_id) && uv_pure_link.native_roots.len() == 0
+
+            let uv_req = csym_req([std_prod], unvouched_pkgs, target_wasm, "/cache-wasm-uv-std", 1)
+            std.sys.Fs.make_dir_all(uv_req.cache_dir)?
+            let uv_cs = QuerySession.check(blood.store_v2.recover_tip("/store")?, uv_req)?
+            assert uv_cs.is_clean()
+            let uv_link = uv_cs.selected_link(std_prod)?
+            assert csym_has_unit(uv_link, cb_id) && uv_link.native_roots.len() == 1
+
+            // 4. C-calling wasm32 program root: callback and its helper are rooted cleanly.
+            let ccall_prod = member_product(ccall_entry, .Link)
+            let ccall_req = csym_req([ccall_prod], pkgs, target_wasm, "/cache-wasm-ccall", 1)
+            std.sys.Fs.make_dir_all(ccall_req.cache_dir)?
+            let ccall_cs = QuerySession.check(blood.store_v2.recover_tip("/store")?, ccall_req)?
+            assert ccall_cs.is_clean()
+            let ccall_link = ccall_cs.selected_link(ccall_prod)?
+            assert csym_has_unit(ccall_link, cb_id) && csym_has_unit(ccall_link, helper_id)
+            assert ccall_link.native_roots.len() == 1
+
+            // 5. Canonical cohort vs singleton parity on wasm32: t_app attaches cb_id while t_std
+            //    (trusted std-only CCALL) never attaches cb_id, with exact TestConeSpec parity.
+            let s_app_prod = member_product(t_app, .Test)
+            let s_app_req = csym_req([s_app_prod], pkgs, target_wasm, "/cache-wasm-s-app", 1)
+            std.sys.Fs.make_dir_all(s_app_req.cache_dir)?
+            let s_app_cs = QuerySession.check(blood.store_v2.recover_tip("/store")?, s_app_req)?
+            assert s_app_cs.is_clean()
+            let s_app_link = s_app_cs.selected_link(s_app_prod)?
+            assert csym_has_node(s_app_link, cb_id) && s_app_link.native_roots.len() == 1
+
+            let s_std_prod = member_product(t_std, .Test)
+            let s_std_req = csym_req([s_std_prod], pkgs, target_wasm, "/cache-wasm-s-std", 1)
+            std.sys.Fs.make_dir_all(s_std_req.cache_dir)?
+            let s_std_cs = QuerySession.check(blood.store_v2.recover_tip("/store")?, s_std_req)?
+            assert s_std_cs.is_clean()
+            let s_std_link = s_std_cs.selected_link(s_std_prod)?
+            assert !csym_has_node(s_std_link, cb_id) && s_std_link.native_roots.len() == 0
+
+            let (_, d, raw) = test_cohort_roster([t_app, t_std])
+            let cprod = test_cohort_product(d)
+            let creq = csym_req([cprod], pkgs, target_wasm, "/cache-wasm-coh", 1)
+            creq.parameters.insert(test_cohort_param_key(d), move raw)
+            std.sys.Fs.make_dir_all(creq.cache_dir)?
+            let ccs = QuerySession.check(blood.store_v2.recover_tip("/store")?, creq)?
+            assert ccs.is_clean()
+            let man = ccs.test_manifest(cprod)?
+            assert man.rows.len() == 2
+            let coh_app_cone: Option<TestConeSpec> = .None
+            let coh_std_cone: Option<TestConeSpec> = .None
+            for row in man.rows {
+                if as_id(row.test_def) == t_app { coh_app_cone = .Some(row.cone) }
+                else if as_id(row.test_def) == t_std { coh_std_cone = .Some(row.cone) }
+            }
+            assert coh_app_cone is .Some(want_app) && s_app_link.cones[0] == want_app
+            assert coh_std_cone is .Some(want_std) && s_std_link.cones[0] == want_std
+            let b_app = ccs.selected_test_batch(cprod, [t_app])?
+            let b_std = ccs.selected_test_batch(cprod, [t_std])?
+            assert csym_has_node(b_app.link, cb_id)
+            assert !csym_has_node(b_std.link, cb_id)
+        }
+    }
+}
+
+test "k2 native_callbacks: C-only callbacks do not strip uses_fibers behind VM-safe boundaries" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let std_pkg = csym_pkg("std", false)
+            let app = csym_pkg("pkg/app", true)
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("std", std_pkg), ("app", app)]
+            let rt_src = """
+namespace std.rt
+pub fn pool_block_hint(n: u32) -> u32 needs { std.tasks.RtHost } { std.tasks.RtHost.park(n) }
+"""
+            let tasks_src = """
+namespace std.tasks
+pub extern service RtHost { fn park(n: u32) -> u32 = "std_rt_park" }
+pub fn fiber_sleep(ns: u64) -> u64 { ns }
+pub fn guarded_step(n: u32) -> u32 needs { RtHost } { std.rt.pool_block_hint(n) }
+"""
+            let app_src = """
+namespace app
+priv extern service C { fn run(n: u32) -> u32 = "app_run" }
+@c_fn("app_cb") priv fn cb(n: u32) -> u32 needs { C } { C.run(n) }
+@budget(max_steps: 100)
+priv fn bounded(n: u32) -> u32 { n + 1 }
+test "fiber_guarded" { provide { std.tasks.RtHost } { let _ = std.tasks.guarded_step(1); let _ = std.tasks.fiber_sleep(1); () } }
+test "fiber_direct_c" { provide { C } { let _ = C.run(1); let _ = std.tasks.fiber_sleep(1); () } }
+test "fiber_budgeted" { provide { std.tasks.RtHost } { let _ = std.tasks.guarded_step(1); let _ = bounded(1); let _ = std.tasks.fiber_sleep(1); () } }
+"""
+            let (owner, ids) = csym_import(pkgs, [
+                ("std/ffi.blood", "std", CSYM_STD_FFI),
+                ("std/rt.blood", "std", rt_src),
+                ("std/tasks.blood", "std", tasks_src),
+                ("pkg/app/src/main.blood", "app", app_src),
+            ])?
+            let t_guard = ids.get_cloned("app:app.fiber_guarded") ?? fail NotFound {}
+            let t_direct = ids.get_cloned("app:app.fiber_direct_c") ?? fail NotFound {}
+            let t_budget = ids.get_cloned("app:app.fiber_budgeted") ?? fail NotFound {}
+            let cb_id = ids.get_cloned("app:app.cb") ?? fail NotFound {}
+            let target = CloseTarget {
+                triple: "x86_64-unknown-linux-gnu",
+                ffi_packages: ["app"],
+                native_callbacks: ["app_cb"],
+            }
+            // Fast-path cohort (no @budget) and slow-path cohort (with @budget).
+            let (_, d_fast, raw_fast) = test_cohort_roster([t_guard, t_direct])
+            let p_fast = test_cohort_product(d_fast)
+            let r_fast = csym_req([p_fast], pkgs, target, "/cache-ncb-fib-fast", 1)
+            r_fast.parameters.insert(test_cohort_param_key(d_fast), move raw_fast)
+            std.sys.Fs.make_dir_all(r_fast.cache_dir)?
+            let cs_fast = QuerySession.check(move owner, r_fast)?
+            assert cs_fast.is_clean()
+            let m_fast = cs_fast.test_manifest(p_fast)?
+            assert m_fast.all_in_link && m_fast.rows.len() == 2
+            for row in m_fast.rows {
+                assert row.plan.uses_fibers == (as_id(row.test_def) == t_guard)
+            }
+            let b_guard = cs_fast.selected_test_batch(p_fast, [t_guard])?
+            assert csym_has_node(b_guard.link, cb_id) && b_guard.link.native_roots.len() == 1
+
+            let (_, d_slow, raw_slow) = test_cohort_roster([t_guard, t_budget])
+            let p_slow = test_cohort_product(d_slow)
+            let r_slow = csym_req([p_slow], pkgs, target, "/cache-ncb-fib-slow", 1)
+            r_slow.parameters.insert(test_cohort_param_key(d_slow), move raw_slow)
+            std.sys.Fs.make_dir_all(r_slow.cache_dir)?
+            let cs_slow = QuerySession.check(blood.store_v2.recover_tip("/store")?, r_slow)?
+            assert cs_slow.is_clean()
+            let m_slow = cs_slow.test_manifest(p_slow)?
+            assert !m_slow.all_in_link && m_slow.rows.len() == 2
+            for row in m_slow.rows {
+                assert row.plan.uses_fibers
+            }
+
+            // Singleton parity for guarded and direct-C fiber tests.
+            for (tid, want) in [(t_guard, true), (t_direct, false)] {
+                let sp = member_product(tid, .Test)
+                let sreq = csym_req([sp], pkgs, target, "/cache-ncb-fib-s-${tid.lo}", 1)
+                std.sys.Fs.make_dir_all(sreq.cache_dir)?
+                let scs = QuerySession.check(blood.store_v2.recover_tip("/store")?, sreq)?
+                assert scs.is_clean()
+                let slink = scs.selected_link(sp)?
+                assert slink.cases[0].plan.uses_fibers == want
+                assert csym_has_node(slink, cb_id) && slink.native_roots.len() == 1
+            }
+        }
+    }
+}
+
+test "k2 close: cohort_decode_slice accepts UnitRecord payloads above 16 MiB" {
+    let rec = csym_row_record(0)
+    rec.row.owner = std.text.repeat("x", bind.MAX_PACK_BYTES)
+    let packed = blood_core.packed(rec)
+    assert packed.len() > bind.MAX_PACK_BYTES
+    assert (try blood_core.unpacked<UnitRecord>(packed.view_of())) is .Err(_)
+    let raws: Vec<Vec<u8>> = [move packed, []]
+    let out = cohort_decode_slice(raws.view_of(), WorkSlice { lo: 0, hi: 2 })
+    assert out.len() == 2
+    assert out[0] is .Some(got) && got.row.owner.len() == bind.MAX_PACK_BYTES
+    assert out[1] is .None
+}

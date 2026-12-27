@@ -1,0 +1,190 @@
+/// AArch64 (arm64) scalar floating-point, logical-immediate, fixup-finish, and atomic
+/// encoders shared with `compiler/asm/arm64.blood`; `AsmFinish`/`asm_finish_record` are
+/// shared cross-architecture with `compiler/asm/x64.blood` and `compiler/asm/native.blood`.
+namespace compiler;
+
+// ---------------------------------------------------------------------------
+// Scalar floating point
+// ---------------------------------------------------------------------------
+
+/// `fadd dd, dn, dm`.
+priv fn fadd(mut a: Arm64Asm, dd: DReg, dn: DReg, dm: DReg) {
+    a64_rrr(mut a, 0x1E60_2800, dd.code(), dn.code(), dm.code())
+}
+
+/// `fsub dd, dn, dm`.
+priv fn fsub(mut a: Arm64Asm, dd: DReg, dn: DReg, dm: DReg) {
+    a64_rrr(mut a, 0x1E60_3800, dd.code(), dn.code(), dm.code())
+}
+
+/// `fmul dd, dn, dm`.
+priv fn fmul(mut a: Arm64Asm, dd: DReg, dn: DReg, dm: DReg) {
+    a64_rrr(mut a, 0x1E60_0800, dd.code(), dn.code(), dm.code())
+}
+
+/// `fdiv dd, dn, dm`.
+priv fn fdiv(mut a: Arm64Asm, dd: DReg, dn: DReg, dm: DReg) {
+    a64_rrr(mut a, 0x1E60_1800, dd.code(), dn.code(), dm.code())
+}
+
+/// `fcmp dn, dm`.
+priv fn fcmp(mut a: Arm64Asm, dn: DReg, dm: DReg) {
+    emit_word(mut a, 0x1E60_2000 | (dm.code().to_u32() << 16) | (dn.code().to_u32() << 5))
+}
+
+/// `scvtf dd, xn`: signed integer to double, natively rounding.
+priv fn scvtf(mut a: Arm64Asm, dd: DReg, xn: XReg) {
+    emit_word(mut a, 0x9E62_0000 | (xn.code().to_u32() << 5) | dd.code().to_u32())
+}
+
+/// `fcvtzs xd, dn`: double to signed integer, saturating exactly like `@llvm.fptosi.sat`.
+priv fn fcvtzs(mut a: Arm64Asm, xd: XReg, dn: DReg) {
+    emit_word(mut a, 0x9E78_0000 | (dn.code().to_u32() << 5) | xd.code().to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Logical bitmask immediate solver
+// ---------------------------------------------------------------------------
+
+/// Rotates the 64-bit `v` right by `n` bits.
+priv fn rotr64(v: u64, n: u32) -> u64 {
+    let k: u32 = n & 63
+    if k == 0 { return v }
+    (v >> k.to_u64()) | (v << (64 - k).to_u64())
+}
+
+/// The `(xor N, immr, imms)` fields of a 64-bit (or 32-bit) logical bitmask immediate.
+///
+/// A logical immediate is one run of set bits (`e`-bit element) repeated across the register, so
+/// the solver finds the smallest repeating element and rotates the run **within that element** to
+/// bit 0. A run that wraps the element boundary (bit 0 meets the top) is the common case a 64-bit
+/// rotation misses: 2,547 of the 5,334 valid 64-bit masks. `None` is a constant no `and`/`orr`/
+/// `eor` immediate can name.
+priv fn encode_logical_imm(val: u64, wide: bool) -> Option<u32> {
+    let v: u64 = if wide { val } else { let w: u64 = val & 0xFFFF_FFFFu64; w | (w << 32) }
+    if v == 0 || v == 0xFFFF_FFFF_FFFF_FFFFu64 { return .None }
+    let e: u32 = 2
+    let size: u32 = 64
+    while e <= 64 {
+        if (!wide && e > 32) { break }
+        if rotr64(v, e) == v { size = e; break }
+        e = e * 2
+    }
+    let mask: u64 = if size == 64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << size.to_u64()) - 1 }
+    let elem: u64 = v & mask
+    let ones: u32 = elem.popcount().to_u32()
+    if ones == 0 || ones >= size { return .None }
+    let ror: u32 = 0
+    if (elem & (elem + 1)) == 0 {
+        ror = 0
+    } else if (elem & 1) != 0 {
+        // The run starts at bit 0 and wraps to the top: rotating it right by the top run length
+        // lands the whole run at bit 0. Both lengths must account for every set bit in the element.
+        let top: u64 = elem << (64 - size).to_u64()
+        let lead: u32 = (top ^ 0xFFFF_FFFF_FFFF_FFFFu64).leading_zeros().to_u32()
+        let trail: u32 = (elem ^ mask).trailing_zeros().to_u32()
+        if lead + trail != ones { return .None }
+        ror = lead
+    } else {
+        let tz: u32 = elem.trailing_zeros().to_u32()
+        let shifted: u64 = elem >> tz.to_u64()
+        if (shifted & (shifted + 1)) != 0 { return .None }
+        ror = (size - tz) % size
+    }
+    let n: u32 = if size == 64 { 1 } else { 0 }
+    let imms: u32 = ((0x3F ^ ((size * 2 - 1) & 0x3F)) | (ones - 1)) & 0x3F
+    let immr: u32 = ror & (size - 1)
+    .Some((n << 12) | ((immr & 0x3F) << 6) | (imms & 0x3F))
+}
+
+// ---------------------------------------------------------------------------
+// Finishing
+// ---------------------------------------------------------------------------
+
+/// Reads the little-endian word at `at` of the bytes written so far.
+priv fn word_at(a: Arm64Asm, at: u64) -> u32 {
+    std.bytes.load_u32_le(a.bytes.view(), at)
+}
+
+/// Encodes a 4-byte-aligned PC-relative branch `delta` into `word`, or `.None` when misaligned or out of range.
+priv fn arm64_patch_br(word: u32, kind: BrKind, delta: i64) -> Option<u32> {
+    if delta % 4 != 0 { return .None }
+    match kind {
+        BrKind.B26 => arm64_patch26(word, delta)
+        BrKind.Cond19 | BrKind.Cbz19 => {
+            let imm: i64 = delta / 4
+            if imm < 0 - 262_144 || imm > 262_143 { return .None }
+            .Some((word & 0xFF00_001Fu32) | ((imm.to_i32().to_u32() & 0x7FFFF) << 5))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum AsmFinish { Ok, UnboundLabel, BranchOutOfRange }
+
+/// Keeps the first failure recorded across a whole image patch pass.
+priv fn asm_finish_record(cur: AsmFinish, err: AsmFinish) -> AsmFinish {
+    if cur is .Ok { err } else { cur }
+}
+
+/// Patches every pending branch and reports whether each label was bound, aligned, and in range.
+/// Every fixup is visited in emission order: valid fixups are still patched and invalid ones are
+/// left unpatched, and the first error encountered is returned (first-error-wins). A fixup offset
+/// outside the emitted bytes is reported as `.BranchOutOfRange` rather than trapping.
+priv fn a64_finish_status(mut a: Arm64Asm) -> AsmFinish {
+    let i: u64 = 0
+    let n: u64 = a.fixups.len()
+    let status: AsmFinish = .Ok
+    while i < n {
+        let f: ArmFixup = a.fixups[i]
+        let li: u64 = f.label.raw.to_u64()
+        if li >= a.labels.len() {
+            status = asm_finish_record(status, .UnboundLabel)
+            i += 1
+            continue
+        }
+        match a.labels[li] {
+            Option.Some(target) => {
+                match arm64_branch_delta(f.at, target) {
+                    Option.Some(delta) => {
+                        if f.at > a.bytes.len() || a.bytes.len() - f.at < 4u64 {
+                            status = asm_finish_record(status, .BranchOutOfRange)
+                        } else {
+                            let word: u32 = word_at(a, f.at)
+                            match arm64_patch_br(word, f.kind, delta) {
+                                Option.Some(patched) => {
+                                    if !a.bytes.patch_u32_le(f.at, patched) {
+                                        status = asm_finish_record(status, .BranchOutOfRange)
+                                    }
+                                }
+                                Option.None => { status = asm_finish_record(status, .BranchOutOfRange) }
+                            }
+                        }
+                    }
+                    Option.None => { status = asm_finish_record(status, .BranchOutOfRange) }
+                }
+            }
+            Option.None => { status = asm_finish_record(status, .UnboundLabel) }
+        }
+        i += 1
+    }
+    status
+}
+
+/// ARMv8.0 baseline, including byte and halfword variants. The exclusive
+/// store's status must be distinct from the address and value registers.
+@derive(Copy)
+priv enum A64Atomic { Acquire, Release, LoadExclusive, StoreExclusive(XReg) }
+priv fn a64_atomic(mut a: Arm64Asm, op: A64Atomic, bytes: u64, rt: XReg, rn: XReg) {
+    let size: u32 = match bytes { 1 => 0, 2 => 1, 4 => 2, _ => 3 }
+    let bits: u32 = match op {
+        .Acquire => 0x08df_fc00
+        .Release => 0x089f_fc00
+        .LoadExclusive => 0x085f_fc00
+        .StoreExclusive(status) => 0x0800_fc00 | (status.code().to_u32() << 16)
+    }
+    a64_rr(mut a, bits | (size << 30), rt.code(), rn.code())
+}
+priv fn a64_dmb_ish(mut a: Arm64Asm) { emit_word(mut a, 0xd503_3bbf) }
+priv fn a64_isb(mut a: Arm64Asm) { emit_word(mut a, 0xd503_3fdf) }
+priv fn a64_clrex(mut a: Arm64Asm) { emit_word(mut a, 0xd503_3f5f) }

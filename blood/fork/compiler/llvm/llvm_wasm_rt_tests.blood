@@ -1,0 +1,1865 @@
+/// Outside-judge verification for the freestanding `wasm32-unknown-unknown` runtime (`llvm_wasm_rt`):
+/// `RT_SIGS` 99-symbol program coverage, 32-bit pointer alignment invariants, real `clang-23` `-O3`/`-O0`
+/// object codegen, real `wasm-ld-23 --no-entry --gc-sections` linking, raw `.wasm` binary section
+/// inspection (0 imports, clean exports), and live JS/Wasm VM execution when `bun`/`node` is present.
+namespace compiler;
+
+priv struct WasmBinSummary {
+    priv import_sections: u64
+    priv func_count: u64
+    priv exports: Vec<(str, u8)>
+}
+
+priv fn wasm_rt_input(mode: RtMode) -> RtInput {
+    RtInput {
+        target: "wasm32-unknown-unknown",
+        arena_capacity_bytes: 65536,
+        unchecked_bounds: false,
+        apple_objc: false,
+        mode,
+    }
+}
+
+priv fn wasm_read_uleb(bytes: Vec<u8>, mut at: u64) -> u64 fails { BodyGap } {
+    let acc: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= bytes.len() || shift >= 35 {
+            fail BodyGap { reason: "truncated ULEB128 in .wasm binary at offset $at" }
+        }
+        let b = bytes[at]
+        at = at + 1
+        acc = acc | ((b.to_u64() & 127u64) << shift)
+        if (b & 128u8) == 0u8 { break acc }
+        shift = shift + 7
+    }
+}
+
+priv fn wasm_parse_binary(bytes: Vec<u8>) -> WasmBinSummary fails { BodyGap } {
+    if bytes.len() < 8
+        || bytes[0] != 0u8 || bytes[1] != 'a' || bytes[2] != 's' || bytes[3] != 'm'
+        || bytes[4] != 1u8 || bytes[5] != 0u8 || bytes[6] != 0u8 || bytes[7] != 0u8 {
+        fail BodyGap { reason: "invalid WebAssembly magic/version header" }
+    }
+    let at: u64 = 8
+    let import_sections: u64 = 0
+    let func_count: u64 = 0
+    let exports: Vec<(str, u8)> = Vec.new()
+    while at < bytes.len() {
+        let sec_id = bytes[at]
+        at = at + 1
+        let sec_len = wasm_read_uleb(bytes, mut at)?
+        if at + sec_len > bytes.len() {
+            fail BodyGap { reason: "truncated WebAssembly section $sec_id" }
+        }
+        let sec_end = at + sec_len
+        if sec_id == 2u8 {
+            import_sections = import_sections + 1
+        } else if sec_id == 3u8 {
+            let cur = at
+            func_count = wasm_read_uleb(bytes, mut cur)?
+        } else if sec_id == 7u8 {
+            let cur = at
+            let count = wasm_read_uleb(bytes, mut cur)?
+            for _i in 0..count {
+                let nlen = wasm_read_uleb(bytes, mut cur)?
+                if cur + nlen + 1 > sec_end {
+                    fail BodyGap { reason: "truncated export entry in .wasm" }
+                }
+                let name = try { std.text.from_utf8([bytes[cur + bi] for bi in 0..nlen])? }
+                    catch { std.Malformed {} => fail BodyGap { reason: "non-UTF-8 export name in .wasm" } }
+                cur = cur + nlen
+                let kind = bytes[cur]
+                cur = cur + 1
+                let _idx = wasm_read_uleb(bytes, mut cur)?
+                exports.push((name, kind))
+            }
+        }
+        at = sec_end
+    }
+    WasmBinSummary { import_sections, func_count, exports }
+}
+
+priv fn wasm_has_export(sum: WasmBinSummary, want_name: str, want_kind: u8) -> bool {
+    for e in sum.exports {
+        let (name, kind): (str, u8) = e
+        if name == want_name && kind == want_kind { return true }
+    }
+    false
+}
+
+priv fn wasm_rt_fn(ir: str, header: str) -> str {
+    let start = try { ir.find(header)? } catch { NotFound {} => return "" }
+    let end = try { ir.find_from("\n}\n", start)? } catch { NotFound {} => ir.len }
+    ir[start..end].clone()
+}
+
+priv fn wasm_tool_works(bin: str, flag: str) -> bool needs { std.os.Libc } {
+    if bin.len == 0 { return false }
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, flag)
+    match try {
+        Option.Some(provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? })
+    } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None } {
+        Option.Some(out) => out.status is std.sys.Exit.Code { code: 0 }
+        Option.None => false
+    }
+}
+
+priv fn wasm_find_ld() -> str needs { std.os.Libc } {
+    let named = ir_judge_env("BLOOD_WASM_LD")
+    if named != "" && wasm_tool_works(named, "--version") { return named }
+    for cand in [
+        "/usr/bin/wasm-ld-23", "/usr/lib/llvm-23/bin/wasm-ld", "/bin/wasm-ld-23", "wasm-ld-23",
+        "/opt/homebrew/opt/lld@23/bin/wasm-ld", "/opt/homebrew/opt/llvm@23/bin/wasm-ld", "wasm-ld",
+    ] {
+        if wasm_tool_works(cand, "--version") { return cand.clone() }
+    }
+    ""
+}
+
+priv fn wasm_find_js_runner() -> str needs { std.os.Libc } {
+    for cand in ["bun", "node"] {
+        if wasm_tool_works(cand, "--version") { return cand.clone() }
+    }
+    ""
+}
+
+priv fn wasm_run_checked(bin: str, args: Vec<str>) needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        std.os.print("command failed: $bin\n")?
+        std.os.print(out.stderr)?
+        fail std.sys.Nonzero { output: out }
+    }
+}
+
+priv fn wasm_harness_ir() -> str {
+    let s = str_cap_seed(16000u64, "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\ntarget triple = \"wasm32-unknown-unknown\"\n\n")
+    s.push("declare i32 @llvm.wasm.memory.size.i32(i32 immarg) nounwind readonly\n")
+    s.push("declare ptr @llvm.threadlocal.address.p0(ptr nonnull) nounwind readnone\n")
+    s.push("declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64) nounwind readnone\n")
+    s.push("declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64) nounwind readnone\n")
+    s.push("declare ptr @blood_alloc(i32, i32) nounwind\n")
+    s.push("declare void @blood_free(ptr, i32) nounwind\n")
+    // Check the shim's exact failure boundary. LLVM can fold builtin allocator null tests away.
+    s.push("declare hidden noalias ptr @malloc(i32) nobuiltin nounwind\n")
+    s.push("declare hidden void @free(ptr) nounwind\n")
+    s.push("declare hidden i32 @posix_memalign(ptr, i32, i32) nounwind\n")
+    s.push("declare hidden ptr @calloc(i32, i32) nobuiltin nounwind\n")
+    s.push("declare hidden ptr @realloc(ptr, i32) nobuiltin nounwind\n")
+    s.push("declare hidden ptr @memcpy(ptr, ptr nocapture readonly, i32) nounwind\n")
+    s.push("declare hidden ptr @memmove(ptr, ptr nocapture readonly, i32) nounwind\n")
+    s.push("declare hidden ptr @memset(ptr, i32, i32) nounwind\n")
+    s.push("declare hidden i32 @strlen(ptr nocapture readonly) nounwind readonly\n")
+    s.push("declare hidden i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i32) nounwind readonly\n")
+    s.push("declare hidden ptr @memchr(ptr readonly, i32, i32) nounwind readonly\n")
+    s.push("declare hidden i32 @strcmp(ptr nocapture readonly, ptr nocapture readonly) nounwind readonly\n")
+    s.push("declare hidden i32 @clock_gettime(i32, ptr) nounwind\n")
+    s.push("declare hidden i64 @mmap(i64, i64, i32, i32, i32, i64) nounwind\n")
+    s.push("declare hidden i64 @dlsym(i64, ptr nocapture readonly) nounwind\n")
+    s.push("declare hidden ptr @getenv(ptr nocapture readonly) nounwind\n")
+    s.push("declare hidden ptr @__errno_location() nounwind\n")
+    s.push("declare hidden i32 @pthread_create(ptr, ptr, ptr, ptr) nounwind\n")
+    s.push("declare hidden i64 @sysconf(i32) nounwind\n")
+    s.push("declare hidden i64 @__blood_rt_state_get(i8) nounwind\n")
+    s.push("declare hidden void @__blood_rt_state_set(i8, i64) nounwind\n")
+    s.push("declare hidden noalias nonnull ptr @__blood_cell_alloc(i64, i64, ptr) nounwind\n")
+    s.push("declare hidden void @__blood_schedule_clone(ptr nonnull, ptr nonnull) noinline nounwind\n")
+    s.push("declare hidden void @__blood_cell_drop(ptr, ptr) nounwind\n")
+    s.push("declare hidden void @__blood_arena_link_drop(ptr, i64, ptr, i64, ptr) nounwind\n")
+    s.push("declare hidden void @__blood_arena_restore(i64) nounwind\n")
+    s.push("declare hidden void @blood_rt_run_job(i64, i64) nounwind\n")
+    s.push("declare hidden void @__blood_trap_bounds_check(ptr) cold noreturn nounwind\n\n")
+    s.push("@__blood_arena_wm = external hidden thread_local global i64, align 8\n")
+    s.push("@g_cell_drops = private global i32 0, align 4\n")
+    s.push("@g_cell_clones = private global i32 0, align 4\n")
+    s.push("@g_arena_order = private global i32 0, align 4\n")
+    s.push("@.str_abc = private unnamed_addr constant [7 x i8] c\"abcdef\\00\", align 1\n")
+    s.push("@.str_abd = private unnamed_addr constant [7 x i8] c\"abcdeg\\00\", align 1\n")
+    s.push("@.harness_blame = private unnamed_addr constant [16 x i8] c\"wasm_harness_fn\\00\", align 1\n")
+    s.push("@.harness_site = private unnamed_addr constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @.harness_blame to i64), i64 ptrtoint (ptr @.harness_site to i64)) to i32), i32 77 }, align 4\n")
+    s.push("@llvm.used = appending global [4 x ptr] [ptr @harness_run_all, ptr @harness_trigger_trap, ptr @harness_trigger_double_free, ptr @harness_realloc], section \"llvm.metadata\"\n\n")
+    s.push("define private void @on_cell_dispose(ptr %rec) #0 {\nentry:\n  %h64 = load i64, ptr %rec, align 8\n  %h32 = trunc i64 %h64 to i32\n  %hp = inttoptr i32 %h32 to ptr\n  call void @free(ptr %hp)\n  %old = load i32, ptr @g_cell_drops, align 4\n  %nxt = add i32 %old, 1\n  store i32 %nxt, ptr @g_cell_drops, align 4\n  ret void\n}\n\n")
+    s.push("define private void @harness_clone_count(ptr %slot) #0 {\nentry:\n  %h = load ptr, ptr %slot, align 4\n  %nn = icmp ne ptr %h, null\n  %inc = select i1 %nn, i32 1, i32 0\n  %old = load i32, ptr @g_cell_clones, align 4\n  %nxt = add i32 %old, %inc\n  store i32 %nxt, ptr @g_cell_clones, align 4\n  ret void\n}\n\n")
+    s.push("define private void @on_arena_drop(ptr %data, i64 %len) #0 {\nentry:\n  %old = load i32, ptr @g_arena_order, align 4\n  %sh = mul i32 %old, 10\n  %l32 = trunc i64 %len to i32\n  %nxt = add i32 %sh, %l32\n  store i32 %nxt, ptr @g_arena_order, align 4\n  ret void\n}\n\n")
+    s.push("define private fastcc i8 @job_fn(ptr %env) #0 {\nentry:\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  store i64 999, ptr %wmp, align 8\n  store i32 42, ptr %env, align 4\n  ret i8 0\n}\n\n")
+    s.push("define i32 @harness_run_all() \"wasm-export-name\"=\"harness_run_all\" #0 {\n")
+    s.push("entry:\n")
+    s.push("  call void @__blood_rt_state_set(i8 1, i64 123)\n")
+    s.push("  %st_v = call i64 @__blood_rt_state_get(i8 1)\n")
+    s.push("  call void @__blood_rt_state_set(i8 1, i64 0)\n")
+    s.push("  %ok1 = icmp eq i64 %st_v, 123\n")
+    s.push("  br i1 %ok1, label %t2, label %f1\nf1: ret i32 1\n")
+    s.push("t2:\n")
+    s.push("  %bad_a0 = call ptr @blood_alloc(i32 16, i32 0)\n")
+    s.push("  %bad_a3 = call ptr @blood_alloc(i32 16, i32 3)\n")
+    s.push("  %bad_2g = call ptr @blood_alloc(i32 2147483632, i32 16)\n")
+    s.push("  %bad_m2g = call ptr @malloc(i32 2147483632)\n")
+    s.push("  %ok2a = icmp eq ptr %bad_a0, null\n  %ok2b = icmp eq ptr %bad_a3, null\n  %ok2c = icmp eq ptr %bad_2g, null\n  %ok2d = icmp eq ptr %bad_m2g, null\n  %ok20 = and i1 %ok2a, %ok2b\n  %ok21 = and i1 %ok2c, %ok2d\n  %ok2 = and i1 %ok20, %ok21\n")
+    s.push("  br i1 %ok2, label %t3, label %f2\nf2: ret i32 2\n")
+    s.push("t3:\n")
+    s.push("  %z0 = call ptr @blood_alloc(i32 0, i32 1)\n")
+    s.push("  %ok3 = icmp ne ptr %z0, null\n")
+    s.push("  br i1 %ok3, label %t4, label %f3\nf3: ret i32 3\n")
+    s.push("t4:\n")
+    s.push("  call void @blood_free(ptr %z0, i32 0)\n")
+    s.push("  %z1 = call ptr @blood_alloc(i32 8, i32 1)\n")
+    s.push("  %ok4 = icmp eq ptr %z0, %z1\n")
+    s.push("  call void @blood_free(ptr %z1, i32 8)\n")
+    s.push("  br i1 %ok4, label %t5, label %f4\nf4: ret i32 4\n")
+    s.push("t5:\n")
+    s.push("  %p4096 = call ptr @blood_alloc(i32 100, i32 4096)\n")
+    s.push("  %a4096 = ptrtoint ptr %p4096 to i32\n")
+    s.push("  %m4096 = and i32 %a4096, 4095\n")
+    s.push("  %nn5 = icmp ne ptr %p4096, null\n  %al5 = icmp eq i32 %m4096, 0\n  %ok5 = and i1 %nn5, %al5\n")
+    s.push("  call void @blood_free(ptr %p4096, i32 100)\n")
+    s.push("  br i1 %ok5, label %t6, label %f5\nf5: ret i32 5\n")
+    s.push("t6:\n")
+    s.push("  %pg0 = call i32 @llvm.wasm.memory.size.i32(i32 0)\n")
+    s.push("  %big1 = call ptr @blood_alloc(i32 200000, i32 64)\n")
+    s.push("  %pg1 = call i32 @llvm.wasm.memory.size.i32(i32 0)\n")
+    s.push("  %grew = icmp ugt i32 %pg1, %pg0\n  %bnn = icmp ne ptr %big1, null\n  %ok6a = and i1 %grew, %bnn\n")
+    s.push("  br i1 %ok6a, label %t6_touch, label %f6\nf6: ret i32 6\n")
+    s.push("t6_touch:\n")
+    s.push("  store i32 135792468, ptr %big1, align 4\n")
+    s.push("  %btail = getelementptr inbounds i8, ptr %big1, i32 199996\n")
+    s.push("  store i32 246813579, ptr %btail, align 4\n")
+    s.push("  call void @blood_free(ptr %big1, i32 200000)\n")
+    s.push("  %big2 = call ptr @blood_alloc(i32 200000, i32 64)\n")
+    s.push("  %pg2 = call i32 @llvm.wasm.memory.size.i32(i32 0)\n")
+    s.push("  %same_p = icmp eq ptr %big1, %big2\n  %no_grow = icmp eq i32 %pg1, %pg2\n  %ok6 = and i1 %same_p, %no_grow\n")
+    s.push("  call void @blood_free(ptr %big2, i32 200000)\n")
+    s.push("  br i1 %ok6, label %t7, label %f7\nf7: ret i32 7\n")
+    s.push("t7:\n")
+    s.push("  %mslot = alloca ptr, align 4\n")
+    s.push("  %sentinel = inttoptr i32 4660 to ptr\n")
+    s.push("  store ptr %sentinel, ptr %mslot, align 4\n")
+    s.push("  %rc_bad = call i32 @posix_memalign(ptr %mslot, i32 3, i32 64)\n")
+    s.push("  %kept1 = load ptr, ptr %mslot, align 4\n")
+    s.push("  %rc_oom = call i32 @posix_memalign(ptr %mslot, i32 64, i32 -1)\n")
+    s.push("  %kept2 = load ptr, ptr %mslot, align 4\n")
+    s.push("  %rc_ok = call i32 @posix_memalign(ptr %mslot, i32 256, i32 512)\n")
+    s.push("  %mp = load ptr, ptr %mslot, align 4\n")
+    s.push("  %mpa = ptrtoint ptr %mp to i32\n  %mpm = and i32 %mpa, 255\n")
+    s.push("  %c7a = icmp eq i32 %rc_bad, 22\n  %c7b = icmp eq ptr %kept1, %sentinel\n")
+    s.push("  %c7c = icmp eq i32 %rc_oom, 12\n  %c7d = icmp eq ptr %kept2, %sentinel\n")
+    s.push("  %c7e = icmp eq i32 %rc_ok, 0\n  %c7f = icmp eq i32 %mpm, 0\n")
+    s.push("  %c70 = and i1 %c7a, %c7b\n  %c71 = and i1 %c7c, %c7d\n  %c72 = and i1 %c7e, %c7f\n  %c73 = and i1 %c70, %c71\n  %ok7 = and i1 %c73, %c72\n")
+    s.push("  call void @free(ptr %mp)\n")
+    s.push("  br i1 %ok7, label %t8, label %f8\nf8: ret i32 8\n")
+    s.push("t8:\n")
+    s.push("  %dirty = call ptr @malloc(i32 64)\n")
+    s.push("  %d_set = call ptr @memset(ptr %dirty, i32 170, i32 64)\n")
+    s.push("  call void @free(ptr %dirty)\n")
+    s.push("  %cal_ov = call ptr @calloc(i32 -1, i32 8)\n")
+    s.push("  %cal_p = call ptr @calloc(i32 8, i32 8)\n")
+    s.push("  %cal_w0 = load i64, ptr %cal_p, align 8\n")
+    s.push("  %cal_p7 = getelementptr inbounds i64, ptr %cal_p, i32 7\n")
+    s.push("  %cal_w7 = load i64, ptr %cal_p7, align 8\n")
+    s.push("  %c8a = icmp eq ptr %cal_ov, null\n  %c8b = icmp ne ptr %cal_p, null\n  %c8c = icmp eq i64 %cal_w0, 0\n  %c8d = icmp eq i64 %cal_w7, 0\n")
+    s.push("  %c80 = and i1 %c8a, %c8b\n  %c81 = and i1 %c8c, %c8d\n  %ok8 = and i1 %c80, %c81\n")
+    s.push("  br i1 %ok8, label %t9, label %f9\nf9: ret i32 9\n")
+    s.push("t9:\n")
+    s.push("  %re_null = call ptr @realloc(ptr null, i32 32)\n")
+    s.push("  %c9n = icmp ne ptr %re_null, null\n")
+    s.push("  call void @free(ptr %re_null)\n")
+    s.push("  store i64 81985529216486895, ptr %cal_p, align 8\n")
+    s.push("  %re_same = call ptr @realloc(ptr %cal_p, i32 80)\n")
+    s.push("  %re_shr = call ptr @realloc(ptr %re_same, i32 24)\n")
+    s.push("  %rg_p = call ptr @realloc(ptr %re_shr, i32 512)\n")
+    s.push("  %re_oom = call ptr @realloc(ptr %rg_p, i32 -1)\n")
+    s.push("  %rg_w0 = load i64, ptr %rg_p, align 8\n")
+    s.push("  %c9a = icmp eq ptr %re_same, %cal_p\n  %c9b = icmp ne ptr %rg_p, null\n  %c9c = icmp eq ptr %re_oom, null\n  %c9d = icmp eq i64 %rg_w0, 81985529216486895\n")
+    s.push("  %c90 = and i1 %c9a, %c9b\n  %c91 = and i1 %c9c, %c9d\n  %c92 = and i1 %c90, %c91\n  %ok9 = and i1 %c92, %c9n\n")
+    s.push("  call void @free(ptr %rg_p)\n")
+    s.push("  br i1 %ok9, label %t10, label %f10\nf10: ret i32 10\n")
+    s.push("t10:\n")
+    s.push("  %buf16 = alloca [16 x i8], align 16\n")
+    s.push("  %cp_r = call ptr @memcpy(ptr %buf16, ptr @.str_abc, i32 7)\n")
+    s.push("  %b_p2 = getelementptr inbounds i8, ptr %buf16, i32 2\n")
+    s.push("  %mv_r = call ptr @memmove(ptr %b_p2, ptr %buf16, i32 4)\n")
+    s.push("  %sl32 = call i32 @strlen(ptr @.str_abc)\n")
+    s.push("  %sl = zext i32 %sl32 to i64\n")
+    s.push("  %mc0 = call i32 @memcmp(ptr @.str_abc, ptr @.str_abc, i32 6)\n")
+    s.push("  %mc1 = call i32 @memcmp(ptr @.str_abc, ptr @.str_abd, i32 6)\n")
+    s.push("  %sc1 = call i32 @strcmp(ptr @.str_abd, ptr @.str_abc)\n")
+    s.push("  %mch = call ptr @memchr(ptr @.str_abc, i32 100, i32 6)\n")
+    s.push("  %want_d = getelementptr inbounds i8, ptr @.str_abc, i32 3\n")
+    s.push("  %mch_miss = call ptr @memchr(ptr @.str_abc, i32 122, i32 6)\n")
+    s.push("  %c10a = icmp eq i64 %sl, 6\n  %c10b = icmp eq i32 %mc0, 0\n  %c10c = icmp slt i32 %mc1, 0\n")
+    s.push("  %c10d = icmp sgt i32 %sc1, 0\n  %c10e = icmp eq ptr %mch, %want_d\n  %c10f = icmp eq ptr %mch_miss, null\n")
+    s.push("  %c100 = and i1 %c10a, %c10b\n  %c101 = and i1 %c10c, %c10d\n  %c102 = and i1 %c10e, %c10f\n  %c103 = and i1 %c100, %c101\n  %ok10 = and i1 %c103, %c102\n")
+    s.push("  br i1 %ok10, label %t11, label %f11\nf11: ret i32 11\n")
+    s.push("t11:\n")
+    s.push("  %ts = alloca { i64, i64 }, align 8\n")
+    s.push("  store i64 99, ptr %ts, align 8\n")
+    s.push("  %cg = call i32 @clock_gettime(i32 0, ptr %ts)\n")
+    s.push("  %tsv = load i64, ptr %ts, align 8\n")
+    s.push("  %mm = call i64 @mmap(i64 0, i64 4096, i32 3, i32 2, i32 -1, i64 0)\n")
+    s.push("  %dl = call i64 @dlsym(i64 0, ptr @.str_abc)\n")
+    s.push("  %ge = call ptr @getenv(ptr @.str_abc)\n")
+    s.push("  %ep = call ptr @__errno_location()\n")
+    s.push("  %pt = call i32 @pthread_create(ptr null, ptr null, ptr null, ptr null)\n")
+    s.push("  %sc = call i64 @sysconf(i32 84)\n")
+    s.push("  %c11a = icmp eq i32 %cg, 0\n  %c11b = icmp eq i64 %tsv, 0\n  %c11c = icmp eq i64 %mm, -1\n  %c11d = icmp eq i64 %dl, 0\n")
+    s.push("  %c11e = icmp eq ptr %ge, null\n  %c11f = icmp ne ptr %ep, null\n  %c11g = icmp eq i32 %pt, 11\n  %c11h = icmp eq i64 %sc, 1\n")
+    s.push("  %c110 = and i1 %c11a, %c11b\n  %c111 = and i1 %c11c, %c11d\n  %c112 = and i1 %c11e, %c11f\n  %c113 = and i1 %c11g, %c11h\n")
+    s.push("  %c114 = and i1 %c110, %c111\n  %c115 = and i1 %c112, %c113\n  %ok11 = and i1 %c114, %c115\n")
+    s.push("  br i1 %ok11, label %t12, label %f12\nf12: ret i32 12\n")
+    s.push("t12:\n")
+    s.push("  %cslot = alloca ptr, align 4\n")
+    s.push("  %cell = call ptr @__blood_cell_alloc(i64 32, i64 64, ptr @.harness_site)\n")
+    s.push("  store ptr %cell, ptr %cslot, align 4\n")
+    s.push("  call void @__blood_schedule_clone(ptr nonnull %cslot, ptr nonnull @harness_clone_count)\n")
+    s.push("  call void @__blood_cell_drop(ptr %cslot, ptr @on_cell_dispose)\n")
+    s.push("  %d_end = load i32, ptr @g_cell_drops, align 4\n")
+    s.push("  store ptr null, ptr %cslot, align 4\n")
+    s.push("  call void @__blood_cell_drop(ptr %cslot, ptr @on_cell_dispose)\n")
+    s.push("  %d_null = load i32, ptr @g_cell_drops, align 4\n")
+    s.push("  %cl_n = load i32, ptr @g_cell_clones, align 4\n")
+    s.push("  %ok12a = icmp eq i32 %d_end, 1\n  %ok12b = icmp eq i32 %d_null, 1\n  %ok12c = icmp eq i32 %cl_n, 1\n  %ok12ab = and i1 %ok12a, %ok12b\n  %ok12 = and i1 %ok12ab, %ok12c\n")
+    s.push("  br i1 %ok12, label %t13, label %f13\nf13: ret i32 13\n")
+    s.push("t13:\n")
+    s.push("  %n1 = alloca { ptr, i64, ptr, i64, ptr }, align 8\n")
+    s.push("  %n2 = alloca { ptr, i64, ptr, i64, ptr }, align 8\n")
+    s.push("  call void @__blood_arena_link_drop(ptr %n1, i64 64, ptr null, i64 1, ptr @on_arena_drop)\n")
+    s.push("  call void @__blood_arena_link_drop(ptr %n2, i64 128, ptr null, i64 2, ptr @on_arena_drop)\n")
+    s.push("  call void @__blood_arena_restore(i64 64)\n")
+    s.push("  %ord = load i32, ptr @g_arena_order, align 4\n")
+    s.push("  %jenv = alloca i32, align 4\n  store i32 0, ptr %jenv, align 4\n")
+    s.push("  %jfp = ptrtoint ptr @job_fn to i32\n  %jfp64 = zext i32 %jfp to i64\n")
+    s.push("  %jep = ptrtoint ptr %jenv to i32\n  %jep64 = zext i32 %jep to i64\n")
+    s.push("  call void @blood_rt_run_job(i64 %jfp64, i64 %jep64)\n")
+    s.push("  %wm_after = call i64 @__blood_rt_state_get(i8 1)\n")
+    s.push("  %jv = load i32, ptr %jenv, align 4\n")
+    s.push("  %c13a = icmp eq i32 %ord, 21\n  %c13b = icmp eq i64 %wm_after, 64\n  %c13c = icmp eq i32 %jv, 42\n")
+    s.push("  %c130 = and i1 %c13a, %c13b\n  %ok13 = and i1 %c130, %c13c\n")
+    s.push("  br i1 %ok13, label %t14, label %f14\nf14: ret i32 14\n")
+    s.push("t14:\n")
+    s.push("  %v_big = add i64 4294967296, 7\n")
+    s.push("  %um1 = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %v_big, i64 4294967296)\n")
+    s.push("  %um1_ov = extractvalue { i64, i1 } %um1, 1\n")
+    s.push("  %um2 = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %v_big, i64 1000)\n")
+    s.push("  %um2_v = extractvalue { i64, i1 } %um2, 0\n")
+    s.push("  %um2_ov = extractvalue { i64, i1 } %um2, 1\n")
+    s.push("  %sm1 = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 -9223372036854775808, i64 2)\n")
+    s.push("  %sm1_ov = extractvalue { i64, i1 } %sm1, 1\n")
+    s.push("  %c14a = icmp eq i1 %um1_ov, true\n  %c14b = icmp eq i1 %um2_ov, false\n")
+    s.push("  %c14c = icmp eq i64 %um2_v, 4294967303000\n  %c14d = icmp eq i1 %sm1_ov, true\n")
+    s.push("  %c140 = and i1 %c14a, %c14b\n  %c141 = and i1 %c14c, %c14d\n  %ok14 = and i1 %c140, %c141\n")
+    s.push("  br i1 %ok14, label %pass, label %f15\nf15: ret i32 15\n")
+    s.push("pass:\n  ret i32 0\n}\n\n")
+    s.push("define void @harness_trigger_trap() \"wasm-export-name\"=\"harness_trigger_trap\" #0 {\nentry:\n  call void @__blood_trap_bounds_check(ptr @.harness_site)\n  unreachable\n}\n\n")
+    s.push("define void @harness_trigger_double_free() \"wasm-export-name\"=\"harness_trigger_double_free\" #0 {\nentry:\n  %p = call ptr @blood_alloc(i32 32, i32 16)\n  call void @blood_free(ptr %p, i32 32)\n  call void @blood_free(ptr %p, i32 32)\n  ret void\n}\n\n")
+    s.push("define ptr @harness_realloc(ptr %p, i32 %bytes) \"wasm-export-name\"=\"harness_realloc\" #0 {\nentry:\n  %r = tail call ptr @realloc(ptr %p, i32 %bytes)\n  ret ptr %r\n}\n\n")
+    s.push("attributes #0 = { nounwind \"frame-pointer\"=\"non-leaf\" }\n")
+    s
+}
+
+priv fn wasm_js_judge_script() -> str {
+    let js = "const fs = require('node:fs');\n"
+    js.push("(async () => {\n")
+    js.push("  for (const path of process.argv.slice(2)) {\n")
+    js.push("    const bytes = fs.readFileSync(path);\n")
+    js.push("    const mod = new WebAssembly.Module(bytes);\n")
+    js.push("    if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('unexpected imports');\n")
+    js.push("    const inst = new WebAssembly.Instance(mod, {});\n")
+    js.push("    const { memory, blood_alloc, blood_free, __blood_last_trap_ptr, harness_run_all, harness_trigger_trap } = inst.exports;\n")
+    js.push("    const rc = harness_run_all();\n")
+    js.push("    if (rc !== 0) throw new Error('harness_run_all failed at check ' + rc);\n")
+    js.push("    const p = blood_alloc(24, 16);\n")
+    js.push("    if (!p || (p & 15) !== 0) throw new Error('bad blood_alloc ptr ' + p);\n")
+    js.push("    new Uint8Array(memory.buffer, p, 5).set([66, 108, 111, 111, 100]);\n")
+    js.push("    blood_free(p, 24);\n")
+    js.push("    let trapped = false;\n")
+    js.push("    try { harness_trigger_trap(); } catch (e) { trapped = e instanceof WebAssembly.RuntimeError; }\n")
+    js.push("    if (!trapped) throw new Error('expected WebAssembly.RuntimeError on trap');\n")
+    js.push("    const tp = __blood_last_trap_ptr();\n")
+    js.push("    const rec = new Int32Array(memory.buffer, tp, 4);\n")
+    js.push("    if (rec[0] !== 4 || rec[1] !== 77) throw new Error('bad trap record: ' + rec.join(','));\n")
+    js.push("    const fnName = Buffer.from(memory.buffer, rec[2], rec[3]).toString('utf8');\n")
+    js.push("    if (fnName !== 'wasm_harness_fn') throw new Error('bad trap fn_name: ' + fnName);\n")
+    js.push("    const inst2 = new WebAssembly.Instance(mod, {});\n")
+    js.push("    let dfTrapped = false;\n")
+    js.push("    try { inst2.exports.harness_trigger_double_free(); } catch (e) { dfTrapped = e instanceof WebAssembly.RuntimeError; }\n")
+    js.push("    if (!dfTrapped) throw new Error('expected double_free trap');\n")
+    js.push("    const rec2 = new Int32Array(inst2.exports.memory.buffer, inst2.exports.__blood_last_trap_ptr(), 4);\n")
+    js.push("    if (rec2[0] !== 19) throw new Error('expected double_free kind 19, got ' + rec2[0]);\n")
+    js.push("    const expectTrap = (fn, kind, label) => {\n")
+    js.push("      const ti = new WebAssembly.Instance(mod, {});\n")
+    js.push("      let ok = false;\n")
+    js.push("      try { fn(ti.exports); } catch (e) { if (e instanceof WebAssembly.RuntimeError) ok = true; else throw e; }\n")
+    js.push("      if (!ok) throw new Error('expected trap: ' + label);\n")
+    js.push("      const tr = new Int32Array(ti.exports.memory.buffer, ti.exports.__blood_last_trap_ptr(), 4);\n")
+    js.push("      if (tr[0] !== kind) throw new Error(label + ': expected kind ' + kind + ', got ' + tr[0]);\n")
+    js.push("    };\n")
+    js.push("    const assertEq = (a, b, msg) => { if (a !== b) throw new Error(msg + ': got ' + a + ', want ' + b); };\n")
+    js.push("    const assertOk = (c, msg) => { if (!c) throw new Error(msg); };\n")
+    js.push("    const M = 1048576;\n")
+    js.push("    const fresh = () => new WebAssembly.Instance(mod, {}).exports;\n")
+    js.push("    // Forward coalesce: 8M + 8M freed -> 16M reuses without growing.\n")
+    js.push("    { const e = fresh(); const a = e.blood_alloc(8 * M, 8) >>> 0, b = e.blood_alloc(8 * M, 8) >>> 0;\n")
+    js.push("      const m0 = e.memory.buffer.byteLength; e.blood_free(a, 8 * M); e.blood_free(b, 8 * M);\n")
+    js.push("      const c = e.blood_alloc(16 * M, 8) >>> 0; assertEq(c, a, 'fwd coalesce ptr'); assertEq(e.memory.buffer.byteLength, m0, 'fwd coalesce mem'); }\n")
+    js.push("    // Backward coalesce (reverse free order): free(b), free(a) -> 16M.\n")
+    js.push("    { const e = fresh(); const a = e.blood_alloc(8 * M, 8) >>> 0, b = e.blood_alloc(8 * M, 8) >>> 0;\n")
+    js.push("      const m0 = e.memory.buffer.byteLength; e.blood_free(b, 8 * M); e.blood_free(a, 8 * M);\n")
+    js.push("      const c = e.blood_alloc(16 * M, 8) >>> 0; assertEq(c, a, 'rev coalesce ptr'); assertEq(e.memory.buffer.byteLength, m0, 'rev coalesce mem'); }\n")
+    js.push("    // 3-way coalesce with live trailing guard.\n")
+    js.push("    { const e = fresh(); const l = e.blood_alloc(4 * M, 16) >>> 0, m = e.blood_alloc(4 * M, 16) >>> 0, r = e.blood_alloc(4 * M, 16) >>> 0, g = e.blood_alloc(64, 16) >>> 0;\n")
+    js.push("      const m0 = e.memory.buffer.byteLength; e.blood_free(l, 4 * M); e.blood_free(r, 4 * M); e.blood_free(m, 4 * M);\n")
+    js.push("      const c = e.blood_alloc(12 * M, 16) >>> 0; assertEq(c, l, '3way ptr'); assertEq(e.memory.buffer.byteLength, m0, '3way mem'); e.blood_free(c, 12 * M); e.blood_free(g, 64); }\n")
+    js.push("    // Split: 8M freed -> 4M + 4M, and 1000 x 1024 (zero growth, then full recoalesce).\n")
+    js.push("    { const e = fresh(); const a = e.blood_alloc(8 * M, 8) >>> 0, m0 = e.memory.buffer.byteLength;\n")
+    js.push("      e.blood_free(a, 8 * M); const c = e.blood_alloc(4 * M, 8) >>> 0, d = e.blood_alloc(4 * M, 8) >>> 0;\n")
+    js.push("      assertEq(c, a, 'split 4+4 ptr'); assertOk(d !== 0 && d >= c + 4 * M, 'split 4+4 disjoint'); assertOk(e.memory.buffer.byteLength <= m0 + 65536, 'split 4+4 mem'); }\n")
+    js.push("    { const e = fresh(); const a = e.blood_alloc(8 * M, 16) >>> 0, m0 = e.memory.buffer.byteLength;\n")
+    js.push("      e.blood_free(a, 8 * M); const pts = []; for (let i = 0; i < 1000; i++) pts.push(e.blood_alloc(1024, 16) >>> 0);\n")
+    js.push("      assertEq(e.memory.buffer.byteLength, m0, 'split 1000x1k mem'); for (const q of pts) e.blood_free(q, 1024);\n")
+    js.push("      assertEq(e.blood_alloc(8 * M, 16) >>> 0, a, 'split 1000x1k recoalesce'); assertEq(e.memory.buffer.byteLength, m0, 'split 1000x1k recoalesce mem'); }\n")
+    js.push("    // Top-block growth: free 1M at top, alloc 2M extends in place.\n")
+    js.push("    { const e = fresh(); const a = e.blood_alloc(M, 16) >>> 0, m0 = e.memory.buffer.byteLength;\n")
+    js.push("      e.blood_free(a, M); const b = e.blood_alloc(2 * M, 16) >>> 0;\n")
+    js.push("      assertEq(b, a, 'top grow ptr'); assertOk(e.memory.buffer.byteLength <= m0 + M + 65536, 'top grow mem'); }\n")
+    js.push("    // Non-power-of-two tightness (no 2x blowup above 2^k - 16).\n")
+    js.push("    { const e = fresh(); const a = e.blood_alloc(8 * M - 16, 8) >>> 0, b = e.blood_alloc(8 * M - 16, 8) >>> 0;\n")
+    js.push("      assertEq(b - a, 8 * M, 'stride 8M-16'); }\n")
+    js.push("    { const e = fresh(); const a = e.blood_alloc(8 * M - 8, 8) >>> 0, b = e.blood_alloc(8 * M - 8, 8) >>> 0;\n")
+    js.push("      assertEq(b - a, 8 * M + 16, 'stride 8M-8'); }\n")
+    js.push("    // Growing copy loop stabilizes across laps.\n")
+    js.push("    { const e = fresh(); let lap1 = 0;\n")
+    js.push("      for (let lap = 0; lap < 5; lap++) {\n")
+    js.push("        let n = 1024, cur = e.blood_alloc(n, 16) >>> 0;\n")
+    js.push("        while (n < 4 * M) { const m = n * 2, nxt = e.blood_alloc(m, 16) >>> 0; assertOk(nxt !== 0, 'grow loop oom'); e.blood_free(cur, n); cur = nxt; n = m; }\n")
+    js.push("        e.blood_free(cur, n); if (lap === 0) lap1 = e.memory.buffer.byteLength;\n")
+    js.push("      }\n")
+    js.push("      assertEq(e.memory.buffer.byteLength, lap1, 'grow loop bounded'); assertOk(lap1 < 12 * M, 'grow loop compact'); }\n")
+    js.push("    // Over-alignment: hit both prefix == 16 (shifted) and prefix >= 32 (split) and trap on shifted prefix free.\n")
+    js.push("    { let shiftK = -1, hitSplit = false;\n")
+    js.push("      for (let k = 0; k < 4; k++) {\n")
+    js.push("        const e = fresh(); const leads = [];\n")
+    js.push("        for (let j = 0; j < k; j++) leads.push(e.blood_alloc(32, 16) >>> 0);\n")
+    js.push("        const anchor = e.blood_alloc(16, 16) >>> 0; e.blood_free(anchor, 16);\n")
+    js.push("        const q = e.blood_alloc(48, 64) >>> 0; assertOk(q !== 0 && (q & 63) === 0, 'align64');\n")
+    js.push("        const pre = (q - 16) - (anchor - 16);\n")
+    js.push("        if (pre === 16) shiftK = k; if (pre >= 32) hitSplit = true;\n")
+    js.push("        e.blood_free(q, 48); const r = e.blood_alloc(128, 16) >>> 0; assertEq(r, anchor, 'align64 recoalesce');\n")
+    js.push("        e.blood_free(r, 128); for (const l of leads) e.blood_free(l, 32);\n")
+    js.push("      }\n")
+    js.push("      assertOk(shiftK >= 0 && hitSplit, 'hit both shift16 and split prefix');\n")
+    js.push("      expectTrap((e) => {\n")
+    js.push("        for (let j = 0; j < shiftK; j++) e.blood_alloc(32, 16);\n")
+    js.push("        const q = e.blood_alloc(48, 64) >>> 0; e.blood_free(q - 16, 16);\n")
+    js.push("      }, 19, 'free shifted prefix');\n")
+    js.push("      expectTrap((e) => {\n")
+    js.push("        for (let j = 0; j < shiftK; j++) e.blood_alloc(32, 16);\n")
+    js.push("        const q = e.blood_alloc(48, 64) >>> 0; e.blood_free(q, 48); e.blood_free(q, 48);\n")
+    js.push("      }, 19, 'double free shifted');\n")
+    js.push("      const es = fresh(); for (let j = 0; j < shiftK; j++) es.blood_alloc(32, 16);\n")
+    js.push("      const qs = es.blood_alloc(48, 64) >>> 0; new Uint8Array(es.memory.buffer, qs, 48).fill(0x3c);\n")
+    js.push("      assertEq(es.harness_realloc(qs, 2147483632) >>> 0, 0, 'shifted realloc 2^31-16');\n")
+    js.push("      assertEq(es.harness_realloc(qs, 0x7fffffff) >>> 0, 0, 'shifted realloc 2^31-1');\n")
+    js.push("      assertOk(new Uint8Array(es.memory.buffer, qs, 48).every((v) => v === 0x3c), 'shifted realloc oom intact');\n")
+    js.push("      es.blood_free(qs, 48); }\n")
+    js.push("    expectTrap((e) => { const a = e.blood_alloc(64, 16) >>> 0, b = e.blood_alloc(64, 16) >>> 0; e.blood_free(a, 64); e.blood_free(b, 64); e.blood_free(b, 64); }, 19, 'double free after coalesce');\n")
+    js.push("    expectTrap((e) => { e.blood_alloc(64, 16); e.blood_free(16, 16); }, 19, 'free before heap_start');\n")
+    js.push("    expectTrap((e) => { const a = e.blood_alloc(64, 16) >>> 0; e.blood_free(a + 8, 64); }, 19, 'free unaligned');\n")
+    js.push("    expectTrap((e) => { e.blood_free(65536, 16); }, 19, 'free on empty heap');\n")
+    js.push("    // Boundary failures return 0 and preserve heap; free(0) is a no-op.\n")
+    js.push("    { const e = fresh(); e.blood_free(0, 0);\n")
+    js.push("      assertEq(e.blood_alloc(16, 0), 0, 'align 0'); assertEq(e.blood_alloc(16, 3), 0, 'align 3');\n")
+    js.push("      assertEq(e.blood_alloc(16, -2147483648), 0, 'align 2^31'); assertEq(e.blood_alloc(2147483632, 16), 0, 'size 2^31-16');\n")
+    js.push("      assertEq(e.blood_alloc(1073741824, 1073741824), 0, 'size+align 2^31'); assertEq(e.blood_alloc(-1, 16), 0, 'size u32::MAX');\n")
+    js.push("      const ok = e.blood_alloc(64, 16) >>> 0; assertOk(ok !== 0, 'alloc after failed calls'); e.blood_free(ok, 64); }\n")
+    js.push("    // realloc: in-place grow into next free, top grow across trailing free, shrink-split, blocked move, OOM, 0.\n")
+    js.push("    { const e = fresh();\n")
+    js.push("      const a = e.blood_alloc(64, 16) >>> 0, b = e.blood_alloc(256, 16) >>> 0, g = e.blood_alloc(32, 16) >>> 0;\n")
+    js.push("      new Uint8Array(e.memory.buffer, a, 64).fill(0x5a);\n")
+    js.push("      e.blood_free(b, 256);\n")
+    js.push("      const a2 = e.harness_realloc(a, 128) >>> 0; assertEq(a2, a, 'realloc grow in place');\n")
+    js.push("      assertOk(new Uint8Array(e.memory.buffer, a2, 64).every((v) => v === 0x5a), 'realloc data');\n")
+    js.push("      const a3 = e.harness_realloc(a2, 32) >>> 0; assertEq(a3, a, 'realloc shrink in place');\n")
+    js.push("      const a4 = e.harness_realloc(a3, 24) >>> 0; assertEq(a4, a, 'realloc tiny shrink');\n")
+    js.push("      const a5 = e.harness_realloc(a4, 320) >>> 0; assertEq(a5, a, 'realloc reclaim full gap');\n")
+    js.push("      const a6 = e.harness_realloc(a5, 1024) >>> 0; assertOk(a6 !== 0 && a6 !== a, 'realloc blocked move');\n")
+    js.push("      assertOk(new Uint8Array(e.memory.buffer, a6, 24).every((v) => v === 0x5a), 'realloc move data');\n")
+    js.push("      const a7 = e.harness_realloc(a6, 200000) >>> 0; assertEq(a7, a6, 'realloc top grow');\n")
+    js.push("      const oom = e.harness_realloc(a7, -1) >>> 0; assertEq(oom, 0, 'realloc oom');\n")
+    js.push("      const oom2 = e.harness_realloc(a7, 2147483632) >>> 0; assertEq(oom2, 0, 'realloc 2^31-16');\n")
+    js.push("      const oom3 = e.harness_realloc(a7, 0x7fffffff) >>> 0; assertEq(oom3, 0, 'realloc 2^31-1');\n")
+    js.push("      assertOk(new Uint8Array(e.memory.buffer, a7, 24).every((v) => v === 0x5a), 'realloc oom intact');\n")
+    js.push("      const rz = e.harness_realloc(a7, 0) >>> 0; assertOk(rz !== 0, 'realloc 0 non-null');\n")
+    js.push("      e.blood_free(rz, 0); e.blood_free(g, 32); }\n")
+    js.push("    { const e = fresh(); const t1 = e.blood_alloc(64, 16) >>> 0, t2 = e.blood_alloc(64, 16) >>> 0; e.blood_free(t2, 64);\n")
+    js.push("      assertEq(e.harness_realloc(t1, 1024) >>> 0, t1, 'realloc top grow across free'); e.blood_free(t1, 1024); }\n")
+    js.push("    // Deterministic PRNG fuzz: 3000 ops, byte-exact canaries, zero overlap, bounded heap.\n")
+    js.push("    { const e = fresh(); let s = 0x12345678 >>> 0;\n")
+    js.push("      const rnd = () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return s >>> 0; };\n")
+    js.push("      const aligns = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 4096];\n")
+    js.push("      const live = []; let maxLive = 0, curLive = 0;\n")
+    js.push("      const checkCanary = (it) => {\n")
+    js.push("        if (it.n === 0) return;\n")
+    js.push("        const v = new Uint8Array(e.memory.buffer, it.p, it.n);\n")
+    js.push("        if (v[0] !== it.tag || (it.n >= 2 && v[it.n - 1] !== (it.tag ^ 0xa5)) || (it.n >= 3 && v[it.n >> 1] !== (it.tag ^ 0x5a)))\n")
+    js.push("          throw new Error('canary corrupted at ' + it.p + ' len ' + it.n);\n")
+    js.push("      };\n")
+    js.push("      const writeCanary = (it) => {\n")
+    js.push("        if (it.n === 0) return;\n")
+    js.push("        const v = new Uint8Array(e.memory.buffer, it.p, it.n);\n")
+    js.push("        v[0] = it.tag; if (it.n >= 2) v[it.n - 1] = it.tag ^ 0xa5; if (it.n >= 3) v[it.n >> 1] = it.tag ^ 0x5a;\n")
+    js.push("      };\n")
+    js.push("      for (let op = 0; op < 3000; op++) {\n")
+    js.push("        const act = rnd() % 10;\n")
+    js.push("        if (live.length > 0 && act < 4) {\n")
+    js.push("          const idx = rnd() % live.length; const it = live.splice(idx, 1)[0];\n")
+    js.push("          checkCanary(it); e.blood_free(it.p, it.n); curLive -= it.n;\n")
+    js.push("        } else if (live.length > 0 && act === 4) {\n")
+    js.push("          const idx = rnd() % live.length; const it = live[idx]; checkCanary(it);\n")
+    js.push("          const nn = (rnd() % 8 === 0) ? (rnd() % 32768) : (rnd() % 512);\n")
+    js.push("          const np = e.harness_realloc(it.p, nn) >>> 0; assertOk(np !== 0 && (np & 15) === 0, 'fuzz realloc');\n")
+    js.push("          const kept = Math.min(it.n, nn);\n")
+    js.push("          if (kept > 0) assertEq(new Uint8Array(e.memory.buffer, np, 1)[0], it.tag, 'fuzz realloc head');\n")
+    js.push("          curLive += nn - it.n; if (curLive > maxLive) maxLive = curLive;\n")
+    js.push("          it.p = np; it.n = nn; writeCanary(it);\n")
+    js.push("        } else if (live.length < 180) {\n")
+    js.push("          const al = aligns[rnd() % aligns.length];\n")
+    js.push("          const n = (rnd() % 16 === 0) ? (rnd() % 65536) : (rnd() % 1024);\n")
+    js.push("          const p = e.blood_alloc(n, al) >>> 0; const ea = Math.max(al, 16);\n")
+    js.push("          assertOk(p !== 0 && (p & (ea - 1)) === 0, 'fuzz align');\n")
+    js.push("          const end = p + Math.max(n, 1);\n")
+    js.push("          for (const o of live) if (p < o.p + Math.max(o.n, 1) && o.p < end) throw new Error('fuzz overlap');\n")
+    js.push("          const it = { p, n, tag: (op * 73 + 19) & 0xff }; writeCanary(it); live.push(it);\n")
+    js.push("          curLive += n; if (curLive > maxLive) maxLive = curLive;\n")
+    js.push("        }\n")
+    js.push("      }\n")
+    js.push("      for (const it of live) { checkCanary(it); e.blood_free(it.p, it.n); }\n")
+    js.push("      const peak = e.memory.buffer.byteLength;\n")
+    js.push("      assertOk(peak < maxLive * 4 + 2 * M, 'fuzz peak mem ' + peak + ' vs live ' + maxLive);\n")
+    js.push("      const big = e.blood_alloc(Math.max(maxLive, 65536), 16) >>> 0; assertOk(big !== 0, 'fuzz recoalesce');\n")
+    js.push("      assertEq(e.memory.buffer.byteLength, peak, 'fuzz recoalesce no grow'); }\n")
+    js.push("    // Scan-cap (>64 nodes in same bin) does not shrink heap_top when top_free fits.\n")
+    js.push("    { const e = fresh(); const holes = []; const pins = [];\n")
+    js.push("      for (let i = 0; i < 80; i++) { holes.push(e.blood_alloc(48, 16) >>> 0); pins.push(e.blood_alloc(16, 16) >>> 0); }\n")
+    js.push("      const tf = e.blood_alloc(64, 16) >>> 0; e.blood_free(tf, 64);\n")
+    js.push("      for (const h of holes) e.blood_free(h, 48);\n")
+    js.push("      const m0 = e.memory.buffer.byteLength;\n")
+    js.push("      const got = e.blood_alloc(64, 16) >>> 0; assertEq(got, tf, 'top_free rescue past scan cap');\n")
+    js.push("      assertEq(e.memory.buffer.byteLength, m0, 'top_free rescue no grow');\n")
+    js.push("      for (const pin of pins) e.blood_free(pin, 16); e.blood_free(got, 64); }\n")
+    js.push("  }\n")
+    js.push("})().catch((e) => { console.error(e); process.exit(1); });\n")
+    js
+}
+
+test "freestanding wasm32 runtime satisfies every RT_SIGS row and rejects invalid modes" {
+    let shared_rt = wasm_rt_input(RtMode.Shared)
+    assert try { let _ = shared_rt.emit_wasm_rt_ir()?; false } catch { BodyGap { .. } => true }
+    let native_rt = RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false }
+    assert try { let _ = native_rt.emit_wasm_rt_ir()?; false } catch { BodyGap { .. } => true }
+    let wasi_rt = RtInput { target: "wasm32-wasip1", arena_capacity_bytes: 65536, unchecked_bounds: false }
+    assert try { let _ = wasi_rt.emit_wasm_rt_ir()?; false } catch { BodyGap { .. } => true }
+
+    let short_rt = RtInput { target: "wasm32", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library }
+    assert short_rt.emit_wasm_rt_ir()?.contains("target triple = \"wasm32-unknown-unknown\"")
+
+    let host_ir = wasm_rt_input(RtMode.HostExport).emit_wasm_rt_ir()?
+    assert !host_ir.contains("define hidden ")
+    assert !host_ir.contains("@__blood_buf_cache")
+    assert !host_ir.contains("call i32 @fflush")
+    // A host that exports its runtime exports all three singletons, the freestanding one too.
+    assert host_ir.contains("@__blood_rt_root = global [1024 x i8] zeroinitializer, align 64")
+    assert host_ir.contains("@__blood_rt_tls = thread_local global [512 x i8] zeroinitializer, align 16")
+    assert host_ir.contains("@__blood_tls_tid = thread_local global [1 x i8] zeroinitializer, align 16")
+    assert !host_ir.contains("alloca ptr, align 8")
+    for line in std.text.lines(host_ir) {
+        if line.starts_with("declare ") {
+            assert line.contains("@llvm.")
+        }
+        if line.contains("load ptr,") || line.contains("store ptr ") || line.contains("alloca ptr,") {
+            assert !line.ends_with("align 8")
+        }
+    }
+    for sig in RT_SIGS {
+        let found = for line in std.text.lines(host_ir) {
+            let matches = match sig.shape {
+                RtShape.Function { ret, .. } => line.starts_with("define $ret ${sig.sym}(")
+                RtShape.Type { body } => line == "${sig.sym} = type $body"
+                RtShape.Global { .. } | RtShape.Export { .. } => line.starts_with("${sig.sym} = ")
+                    && !line.contains(" = private ") && !line.contains(" = internal ") && !line.contains(" = external ")
+            }
+            if matches { break true }
+        } else { false }
+        assert found
+    }
+
+    let lib_ir = wasm_rt_input(RtMode.Library).emit_wasm_rt_ir()?
+    assert lib_ir.contains("@__blood_export_jmp = hidden thread_local global ptr null")
+    assert lib_ir.contains("\"wasm-export-name\"=\"blood_alloc\"")
+    assert lib_ir.contains("\"wasm-export-name\"=\"blood_free\"")
+    assert lib_ir.contains("\"wasm-export-name\"=\"__blood_last_trap_ptr\"")
+
+    let prog_ir = wasm_rt_input(RtMode.Program).emit_wasm_rt_ir()?
+    assert !prog_ir.contains("@__blood_export_jmp")
+    assert !prog_ir.contains("@__blood_buf_cache")
+    assert !prog_ir.contains("@llvm.used")
+    assert !prog_ir.contains("\"wasm-export-name\"")
+    assert !prog_ir.contains("call i32 @fflush")
+
+    let on_demand_ir = RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Library }.emit_wasm_rt_ir()?
+    assert !on_demand_ir.contains("@llvm.used")
+    assert on_demand_ir.contains("\"wasm-export-name\"=\"blood_alloc\"")
+    assert on_demand_ir.contains("\"wasm-export-name\"=\"blood_free\"")
+    assert on_demand_ir.contains("\"wasm-export-name\"=\"__blood_last_trap_ptr\"")
+    assert on_demand_ir.contains("define hidden void @__blood_trap_bounds_check_id(i32 %fn_id, i32 %expr_id)")
+    assert on_demand_ir.contains("define hidden void @__blood_trap_integer_overflow_id(i32 %fn_id, i32 %expr_id)")
+    assert on_demand_ir.contains("%hi = icmp uge i32 %need, -2147483648")
+    assert !on_demand_ir.contains("%hi = icmp ugt i32 %need, -2147483648")
+    assert on_demand_ir.contains("@__blood_wasm_bmap = private global i64 0, align 8")
+    assert on_demand_ir.contains("@__blood_wasm_top_free = private global i32 0, align 4")
+    assert on_demand_ir.contains("declare i64 @llvm.cttz.i64(i64, i1 immarg) nounwind readnone")
+    let p_realloc = std.text.find(on_demand_ir, "define hidden ptr @realloc(ptr %p, i32 %bytes) #0")?
+    let p_max = std.text.find(on_demand_ir, "chk_max:\n  %too_big = icmp uge i32 %bytes, 2147483632\n  br i1 %too_big, label %oom, label %chk_fit\n")?
+    let p_fit = std.text.find(on_demand_ir, "chk_fit:\n  %le = icmp ule i32 %bytes, %old_use\n  br i1 %le, label %shrink_q, label %try_grow\n")?
+    assert p_realloc < p_max && p_max < p_fit
+    assert on_demand_ir.contains("  br i1 %bz, label %move_blk, label %chk_max\nchk_max:\n")
+    assert !on_demand_ir.contains("grow_q:")
+}
+
+test "clang-23 compiles freestanding wasm32 runtime at -O3 -msimd128 and -O0, and wasm-ld-23 links a zero-import .wasm" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-rt-judge")?
+        for (tag, mode) in [("prog", RtMode.Program), ("lib", RtMode.Library), ("host", RtMode.HostExport)] {
+            let ir = wasm_rt_input(mode).emit_wasm_rt_ir()?
+            shard_test_write("$dir/rt_$tag.ll", ir)?
+            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O3", "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/rt_$tag.ll", "-o", "$dir/rt_${tag}_o3.o"])?
+            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O0", "-Werror", "-Wno-override-module", "-c", "$dir/rt_$tag.ll", "-o", "$dir/rt_${tag}_o0.o"])?
+        }
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        if ld != "" {
+            wasm_run_checked(ld, ["--no-entry", "--gc-sections", "$dir/rt_lib_o3.o", "-o", "$dir/rt_lib_o3.wasm"])?
+            wasm_run_checked(ld, ["--no-entry", "--gc-sections", "$dir/rt_prog_o3.o", "-o", "$dir/rt_prog_o3.wasm"])?
+            let lib_bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/rt_lib_o3.wasm")? }
+            assert lib_bytes.len() > 64 && lib_bytes.len() < 8192
+            let lib_sum = wasm_parse_binary(lib_bytes)?
+            assert lib_sum.import_sections == 0
+            assert wasm_has_export(lib_sum.clone(), "memory", 2u8)
+            assert wasm_has_export(lib_sum.clone(), "blood_alloc", 0u8)
+            assert wasm_has_export(lib_sum.clone(), "blood_free", 0u8)
+            assert wasm_has_export(lib_sum.clone(), "__blood_last_trap_ptr", 0u8)
+            assert !wasm_has_export(lib_sum.clone(), "malloc", 0u8)
+            assert !wasm_has_export(lib_sum.clone(), "printf", 0u8)
+            assert !wasm_has_export(lib_sum, "__blood_rt_trap", 0u8)
+
+            let prog_bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/rt_prog_o3.wasm")? }
+            assert prog_bytes.len() >= 8 && prog_bytes.len() < 350
+            let prog_sum = wasm_parse_binary(prog_bytes)?
+            assert prog_sum.import_sections == 0
+            assert wasm_has_export(prog_sum.clone(), "memory", 2u8)
+            assert !wasm_has_export(prog_sum.clone(), "blood_alloc", 0u8)
+            assert !wasm_has_export(prog_sum.clone(), "blood_free", 0u8)
+            assert !wasm_has_export(prog_sum, "__blood_last_trap_ptr", 0u8)
+        }
+        std.os.remove_all(dir)?
+    }
+}
+
+test "freestanding wasm32 allocator, RtSys shims, state cells, drops, and trap record link and execute end-to-end" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-rt-e2e")?
+        let rt_ir = wasm_rt_input(RtMode.Library).emit_wasm_rt_ir()?
+        let h_ir = wasm_harness_ir()
+        shard_test_write("$dir/rt.ll", rt_ir)?
+        shard_test_write("$dir/harness.ll", h_ir)?
+        wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O3", "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/rt.ll", "-o", "$dir/rt_o3.o"])?
+        wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O3", "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/harness.ll", "-o", "$dir/harness_o3.o"])?
+        wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O0", "-Werror", "-Wno-override-module", "-c", "$dir/rt.ll", "-o", "$dir/rt_o0.o"])?
+        wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O0", "-Werror", "-Wno-override-module", "-c", "$dir/harness.ll", "-o", "$dir/harness_o0.o"])?
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        if ld != "" {
+            wasm_run_checked(ld, ["--no-entry", "--gc-sections", "--export-dynamic", "$dir/rt_o3.o", "$dir/harness_o3.o", "-o", "$dir/e2e_o3.wasm"])?
+            wasm_run_checked(ld, ["--no-entry", "--gc-sections", "--export-dynamic", "$dir/rt_o0.o", "$dir/harness_o0.o", "-o", "$dir/e2e_o0.wasm"])?
+            for wpath in ["$dir/e2e_o3.wasm", "$dir/e2e_o0.wasm"] {
+                let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read(wpath)? }
+                let sum = wasm_parse_binary(bytes)?
+                assert sum.import_sections == 0
+                assert wasm_has_export(sum.clone(), "memory", 2u8)
+                assert wasm_has_export(sum.clone(), "blood_alloc", 0u8)
+                assert wasm_has_export(sum.clone(), "blood_free", 0u8)
+                assert wasm_has_export(sum.clone(), "__blood_last_trap_ptr", 0u8)
+                assert wasm_has_export(sum.clone(), "harness_run_all", 0u8)
+                assert wasm_has_export(sum.clone(), "harness_trigger_trap", 0u8)
+                assert wasm_has_export(sum, "harness_trigger_double_free", 0u8)
+                assert wasm_has_export(sum, "harness_realloc", 0u8)
+            }
+            let js = wasm_find_js_runner()
+            if js != "" {
+                shard_test_write("$dir/judge.cjs", wasm_js_judge_script())?
+                wasm_run_checked(js, ["$dir/judge.cjs", "$dir/e2e_o3.wasm", "$dir/e2e_o0.wasm"])?
+            }
+        }
+        std.os.remove_all(dir)?
+    }
+}
+
+priv fn wasm_f16_harness_ir() -> str {
+    let s = "source_filename = \"f16_harness\"\n"
+    s.push("target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\n")
+    s.push("target triple = \"wasm32-unknown-unknown\"\n\n")
+    s.push("declare hidden double @__extendhfdf2(i32) nounwind\n\n")
+    s.push("@llvm.used = appending global [5 x ptr] [ptr @f16_from_f32, ptr @f16_to_f32, ptr @f16_from_f64, ptr @f16_to_f64, ptr @f16_to_f64_direct], section \"llvm.metadata\"\n\n")
+    s.push("define i32 @f16_from_f32(float %x) \"wasm-export-name\"=\"f16_from_f32\" #0 {\nentry:\n  %h = fptrunc float %x to half\n  %b = bitcast half %h to i16\n  %r = zext i16 %b to i32\n  ret i32 %r\n}\n\n")
+    s.push("define float @f16_to_f32(i32 %x) \"wasm-export-name\"=\"f16_to_f32\" #0 {\nentry:\n  %b = trunc i32 %x to i16\n  %h = bitcast i16 %b to half\n  %f = fpext half %h to float\n  ret float %f\n}\n\n")
+    s.push("define i32 @f16_from_f64(double %x) \"wasm-export-name\"=\"f16_from_f64\" #0 {\nentry:\n  %h = fptrunc double %x to half\n  %b = bitcast half %h to i16\n  %r = zext i16 %b to i32\n  ret i32 %r\n}\n\n")
+    s.push("define double @f16_to_f64(i32 %x) \"wasm-export-name\"=\"f16_to_f64\" #0 {\nentry:\n  %b = trunc i32 %x to i16\n  %h = bitcast i16 %b to half\n  %d = fpext half %h to double\n  ret double %d\n}\n\n")
+    s.push("define double @f16_to_f64_direct(i32 %x) \"wasm-export-name\"=\"f16_to_f64_direct\" #0 {\nentry:\n  %d = call double @__extendhfdf2(i32 %x)\n  ret double %d\n}\n\n")
+    s.push("attributes #0 = { nounwind }\n")
+    s
+}
+
+priv fn wasm_f16_js_judge_script() -> str {
+    let js = "const fs = require('node:fs');\n"
+    js.push("const f64Buf = new ArrayBuffer(8);\nconst f64View = new DataView(f64Buf);\n")
+    js.push("const f32Buf = new ArrayBuffer(4);\nconst f32View = new DataView(f32Buf);\n")
+    js.push("function f64FromBits(hi, lo) { f64View.setUint32(0, lo >>> 0, true); f64View.setUint32(4, hi >>> 0, true); return f64View.getFloat64(0, true); }\n")
+    js.push("function f32FromBits(u) { f32View.setUint32(0, u >>> 0, true); return f32View.getFloat32(0, true); }\n")
+    js.push("function f64ToF16Ref(d) {\n")
+    js.push("  f64View.setFloat64(0, d, true);\n")
+    js.push("  const lo = BigInt(f64View.getUint32(0, true));\n")
+    js.push("  const hi = BigInt(f64View.getUint32(4, true));\n")
+    js.push("  const bits = (hi << 32n) | lo;\n")
+    js.push("  const sign = Number((bits >> 48n) & 0x8000n);\n")
+    js.push("  const exp = Number((bits >> 52n) & 0x7ffn);\n")
+    js.push("  const mant = bits & 0xfffffffffffffn;\n")
+    js.push("  if (exp === 0x7ff) return mant === 0n ? (sign | 0x7c00) : (sign | 0x7e00 | Number(mant >> 42n));\n")
+    js.push("  if (exp > 1038) return sign | 0x7c00;\n")
+    js.push("  if (exp >= 1009) {\n")
+    js.push("    const hm = Number(mant >> 42n);\n")
+    js.push("    const rem = mant & 0x3ffffffffffn;\n")
+    js.push("    const inc = (rem > 0x20000000000n || (rem === 0x20000000000n && (hm & 1) !== 0)) ? 1 : 0;\n")
+    js.push("    return sign | (((exp - 1008) << 10) | hm) + inc;\n")
+    js.push("  }\n")
+    js.push("  if (exp < 998) return sign;\n")
+    js.push("  const sig = mant | 0x10000000000000n;\n")
+    js.push("  const shift = BigInt(1051 - exp);\n")
+    js.push("  const hm = Number(sig >> shift);\n")
+    js.push("  const half = 1n << (shift - 1n);\n")
+    js.push("  const rem = sig & ((1n << shift) - 1n);\n")
+    js.push("  const inc = (rem > half || (rem === half && (hm & 1) !== 0)) ? 1 : 0;\n")
+    js.push("  return sign | (hm + inc);\n")
+    js.push("}\n")
+    js.push("for (const path of process.argv.slice(2)) {\n")
+    js.push("  const mod = new WebAssembly.Module(fs.readFileSync(path));\n")
+    js.push("  if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('unexpected imports');\n")
+    js.push("  const { f16_from_f32, f16_to_f32, f16_from_f64, f16_to_f64, f16_to_f64_direct } = new WebAssembly.Instance(mod, {}).exports;\n")
+    js.push("  const eq = (got, want, label) => { if (got !== want) throw new Error(label + ': got 0x' + (got >>> 0).toString(16) + ' want 0x' + (want >>> 0).toString(16)); };\n")
+    js.push("  const f32Cases = [\n")
+    js.push("    [0.0, 0x0000], [-0.0, 0x8000], [1.0, 0x3c00], [-1.0, 0xbc00], [18.0, 0x4c80], [-18.0, 0xcc80],\n")
+    js.push("    [65504.0, 0x7bff], [-65504.0, 0xfbff], [65519.0, 0x7bff], [65520.0, 0x7c00], [-65520.0, 0xfc00],\n")
+    js.push("    [100000.0, 0x7c00], [Infinity, 0x7c00], [-Infinity, 0xfc00],\n")
+    js.push("    [Math.pow(2, -14), 0x0400], [Math.pow(2, -24), 0x0001], [-Math.pow(2, -24), 0x8001],\n")
+    js.push("    [Math.pow(2, -25), 0x0000], [-Math.pow(2, -25), 0x8000],\n")
+    js.push("    [Math.pow(2, -25) + Math.pow(2, -35), 0x0001], [3 * Math.pow(2, -25), 0x0002], [5 * Math.pow(2, -25), 0x0002],\n")
+    js.push("    [1023 * Math.pow(2, -24), 0x03ff], [Math.pow(2, -14) - Math.pow(2, -25), 0x0400],\n")
+    js.push("    [1.0 + Math.pow(2, -11), 0x3c00], [1.0 + Math.pow(2, -10) + Math.pow(2, -11), 0x3c02],\n")
+    js.push("  ];\n")
+    js.push("  for (const [val, want] of f32Cases) {\n")
+    js.push("    eq(f16_from_f32(val), want, 'f32(' + val + ')');\n")
+    js.push("    eq(f16_from_f64(val), want, 'f64(' + val + ')');\n")
+    js.push("  }\n")
+    js.push("  for (const nb of [0x7fc00000, 0x7f800001, 0xffc01234, 0x7fa54000]) {\n")
+    js.push("    const h = f16_from_f32(f32FromBits(nb));\n")
+    js.push("    if ((h & 0x7c00) !== 0x7c00 || (h & 0x03ff) === 0) throw new Error('bad f32 NaN -> 0x' + h.toString(16));\n")
+    js.push("  }\n")
+    js.push("  const noDblCases = [\n")
+    js.push("    [1.0 + Math.pow(2, -11) + Math.pow(2, -52), 0x3c01],\n")
+    js.push("    [1.0 + Math.pow(2, -10) + Math.pow(2, -11) - Math.pow(2, -50), 0x3c01],\n")
+    js.push("    [Math.pow(2, -25) + Math.pow(2, -70), 0x0001],\n")
+    js.push("    [3 * Math.pow(2, -25) - Math.pow(2, -70), 0x0001],\n")
+    js.push("    [f64FromBits(0x7ff00000, 0x00000001), 0x7e00],\n")
+    js.push("  ];\n")
+    js.push("  for (const [val, want] of noDblCases) eq(f16_from_f64(val), want, 'no-dbl');\n")
+    js.push("  for (let h = 0; h < 65536; h++) {\n")
+    js.push("    const f = f16_to_f32(h);\n")
+    js.push("    const d = f16_to_f64(h);\n")
+    js.push("    const d2 = f16_to_f64_direct(h);\n")
+    js.push("    const exp = (h >> 10) & 0x1f, mant = h & 0x3ff;\n")
+    js.push("    if (exp === 31 && mant !== 0) {\n")
+    js.push("      if (!Number.isNaN(f) || !Number.isNaN(d) || !Number.isNaN(d2)) throw new Error('NaN lost for 0x' + h.toString(16));\n")
+    js.push("      const r32 = f16_from_f32(f), r64 = f16_from_f64(d);\n")
+    js.push("      if ((r32 & 0x7c00) !== 0x7c00 || (r32 & 0x3ff) === 0) throw new Error('NaN rt32 0x' + h.toString(16));\n")
+    js.push("      if ((r64 & 0x7c00) !== 0x7c00 || (r64 & 0x3ff) === 0) throw new Error('NaN rt64 0x' + h.toString(16));\n")
+    js.push("    } else {\n")
+    js.push("      if (f !== d || d !== d2 || Object.is(f, -0) !== ((h & 0x8000) !== 0 && (h & 0x7fff) === 0)) throw new Error('extend mismatch 0x' + h.toString(16));\n")
+    js.push("      eq(f16_from_f32(f), h, 'rt32 0x' + h.toString(16));\n")
+    js.push("      eq(f16_from_f64(d), h, 'rt64 0x' + h.toString(16));\n")
+    js.push("      eq(f64ToF16Ref(d), h, 'ref 0x' + h.toString(16));\n")
+    js.push("    }\n")
+    js.push("  }\n")
+    js.push("}\n")
+    js
+}
+
+test "freestanding wasm32 f16 IEEE-754 libcalls compile, link with zero imports, and pass round-to-nearest-even judge" {
+    provide { std.os.Libc } {
+        let rt_ir = wasm_rt_input(RtMode.Library).emit_wasm_rt_ir()?
+        assert rt_ir.contains("define hidden i32 @__truncsfhf2(float %a) #0")
+        assert rt_ir.contains("define hidden float @__extendhfsf2(i32 %a) #0")
+        assert rt_ir.contains("define hidden i32 @__truncdfhf2(double %a) #0")
+        assert rt_ir.contains("define hidden double @__extendhfdf2(i32 %a) #0")
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-f16-judge")?
+        shard_test_write("$dir/rt.ll", rt_ir)?
+        shard_test_write("$dir/f16.ll", wasm_f16_harness_ir())?
+        for (opt, tag) in [("-O3", "o3"), ("-O0", "o0")] {
+            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", opt.clone(), "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/rt.ll", "-o", "$dir/rt_$tag.o"])?
+            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", opt.clone(), "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/f16.ll", "-o", "$dir/f16_$tag.o"])?
+        }
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        if ld != "" {
+            for tag in ["o3", "o0"] {
+                wasm_run_checked(ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576", "--export-if-defined=__wasm_call_ctors", "$dir/rt_$tag.o", "$dir/f16_$tag.o", "-o", "$dir/f16_$tag.wasm"])?
+                let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/f16_$tag.wasm")? }
+                let sum = wasm_parse_binary(bytes)?
+                assert sum.import_sections == 0
+                for exp in ["f16_from_f32", "f16_to_f32", "f16_from_f64", "f16_to_f64", "f16_to_f64_direct"] {
+                    assert wasm_has_export(sum.clone(), exp, 0u8)
+                }
+            }
+            let js = wasm_find_js_runner()
+            if js != "" {
+                shard_test_write("$dir/f16_judge.cjs", wasm_f16_js_judge_script())?
+                wasm_run_checked(js, ["$dir/f16_judge.cjs", "$dir/f16_o3.wasm", "$dir/f16_o0.wasm"])?
+            }
+        }
+        std.os.remove_all(dir)?
+    }
+}
+
+priv fn wasm_f16_cast_only_ir(triple: str) -> str {
+    let dl = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
+    let s = "target datalayout = \"$dl\"\ntarget triple = \"$triple\"\n"
+    s.push("define float @c32(float %x) \"wasm-export-name\"=\"c32\" #0 {\n")
+    s.push("entry:\n  %h = fptrunc float %x to half\n  %r = fpext half %h to float\n")
+    s.push("  ret float %r\n}\n")
+    s.push("define double @c64(double %x) \"wasm-export-name\"=\"c64\" #0 {\n")
+    s.push("entry:\n  %h = fptrunc double %x to half\n  %r = fpext half %h to double\n")
+    s.push("  ret double %r\n}\n")
+    s.push("attributes #0 = { nounwind }\n")
+    s
+}
+
+priv fn wasm_read_summary(
+    path: str,
+) -> WasmBinSummary needs { std.os.Libc } fails { BodyGap, std.sys.IoError } {
+    let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read(path)? }
+    wasm_parse_binary(bytes)?
+}
+
+priv fn wasm_noop_ir(triple: str) -> str {
+    let s = "target triple = \"$triple\"\n"
+    s.push("define i32 @noop(i32 %a, i32 %b) \"wasm-export-name\"=\"noop\" {\n")
+    s.push("  %r = add i32 %a, %b\n  ret i32 %r\n}\n")
+    s
+}
+
+test "freestanding f16 libcalls survive wasm32 ThinLTO and strip cleanly when unused" {
+    // CI runs LLVM 23 (which already preserves both symbols), so this exact `@llvm.compiler.used`
+    // line is what guards LLVM 19 and 20 ThinLTO links there.
+    let want_cu = "@llvm.compiler.used = appending global [2 x ptr] "
+    want_cu.push("[ptr @__extendhfsf2, ptr @__truncsfhf2], section \"llvm.metadata\"\n")
+    let rt_lib = wasm_rt_input(.Library).emit_wasm_rt_ir()?
+    let rt_prog = wasm_rt_input(.Program).emit_wasm_rt_ir()?
+    let rt_host = wasm_rt_input(.HostExport).emit_wasm_rt_ir()?
+    let rt_wasi = unit_rt_ir(RtInput {
+        target: "wasm32-wasip1",
+        arena_capacity_bytes: 0,
+        unchecked_bounds: false,
+        mode: .Library,
+    })?
+    let rt_wasi_prog = unit_rt_ir(RtInput {
+        target: "wasm32-wasip1",
+        arena_capacity_bytes: 0,
+        unchecked_bounds: false,
+        mode: .Program,
+    })?
+    let rt_wasi_host = unit_rt_ir(RtInput {
+        target: "wasm32-wasip1",
+        arena_capacity_bytes: 0,
+        unchecked_bounds: false,
+        mode: .HostExport,
+    })?
+    let irs = [
+        rt_lib.clone(), rt_prog.clone(), rt_host, rt_wasi.clone(), rt_wasi_prog, rt_wasi_host,
+    ]
+    for ir in irs {
+        assert std.text.count(ir, "@llvm.compiler.used") == 1
+        assert ir.contains(want_cu)
+    }
+    let win_ir = ""
+    push_windows_f16_libcalls(mut win_ir)
+    assert !win_ir.contains("@llvm.compiler.used")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert cc != "" && ld != "" }
+        if cc == "" || ld == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-f16-lto")?
+        defer {
+            let _ = try { std.os.remove_all(dir)?; true }
+                catch { std.os.Errno { .. } => false }
+        }
+        shard_test_write("$dir/rt_lib.ll", rt_lib)?
+        shard_test_write("$dir/rt_prog.ll", rt_prog)?
+        shard_test_write("$dir/rt_wasi.ll", rt_wasi)?
+        shard_test_write("$dir/f16.ll", wasm_f16_harness_ir())?
+        shard_test_write("$dir/cast.ll", wasm_f16_cast_only_ir("wasm32-unknown-unknown"))?
+        shard_test_write("$dir/cast_wasi.ll", wasm_f16_cast_only_ir("wasm32-wasip1"))?
+        shard_test_write("$dir/noop.ll", wasm_noop_ir("wasm32-unknown-unknown"))?
+        shard_test_write("$dir/noop_wasi.ll", wasm_noop_ir("wasm32-wasip1"))?
+        let strong = "target triple = \"wasm32-wasip1\"\n"
+        strong.push("define i32 @__truncsfhf2(float %a) { ret i32 7 }\n")
+        strong.push("define float @__extendhfsf2(i32 %a) {\n")
+        strong.push("  %f = sitofp i32 %a to float\n  %r = fadd float %f, 100.0\n  ret float %r\n")
+        strong.push("}\n")
+        shard_test_write("$dir/strong.ll", strong)?
+        for (triple, name) in [
+            ("wasm32-unknown-unknown", "rt_lib"),
+            ("wasm32-unknown-unknown", "rt_prog"),
+            ("wasm32-unknown-unknown", "f16"),
+            ("wasm32-unknown-unknown", "cast"),
+            ("wasm32-unknown-unknown", "noop"),
+            ("wasm32-wasip1", "rt_wasi"),
+            ("wasm32-wasip1", "cast_wasi"),
+            ("wasm32-wasip1", "noop_wasi"),
+        ] {
+            wasm_run_checked(cc, [
+                "--target=$triple", "-x", "ir", "-O3", "-flto=thin", "-msimd128",
+                "-Werror", "-Wno-override-module", "-c", "$dir/$name.ll", "-o", "$dir/$name.o",
+            ])?
+        }
+        wasm_run_checked(cc, [
+            "--target=wasm32-wasip1", "-x", "ir", "-O3", "-Werror", "-Wno-override-module",
+            "-c", "$dir/strong.ll", "-o", "$dir/strong.o",
+        ])?
+        let base_ld: Vec<str> = [
+            "--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576",
+            "--lto-O3", "-O3", "--strip-all",
+        ]
+        let lto_args = base_ld.clone()
+        lto_args.append_move([
+            "--export-if-defined=__wasm_call_ctors", "$dir/rt_lib.o", "$dir/f16.o",
+            "-o", "$dir/f16_lto.wasm",
+        ])
+        wasm_run_checked(ld, lto_args)?
+        let lto_sum = wasm_read_summary("$dir/f16_lto.wasm")?
+        assert lto_sum.import_sections == 0
+        let f16_exps = [
+            "f16_from_f32", "f16_to_f32", "f16_from_f64", "f16_to_f64", "f16_to_f64_direct",
+        ]
+        for exp in f16_exps { assert wasm_has_export(lto_sum.clone(), exp, 0u8) }
+        for (rt_name, cast_name, out_name) in [
+            ("rt_prog", "cast", "cast"),
+            ("rt_wasi", "cast_wasi", "cast_wasi"),
+        ] {
+            let args = base_ld.clone()
+            args.append_move([
+                "--export-if-defined=c32", "--export-if-defined=c64",
+                "$dir/$rt_name.o", "$dir/$cast_name.o", "-o", "$dir/$out_name.wasm",
+            ])
+            wasm_run_checked(ld, args)?
+            let sum = wasm_read_summary("$dir/$out_name.wasm")?
+            assert sum.import_sections == 0
+            assert wasm_has_export(sum.clone(), "c32", 0u8)
+            assert wasm_has_export(sum, "c64", 0u8)
+        }
+        for (first, second, out_name) in [
+            ("strong", "rt_wasi", "ovr_sr"),
+            ("rt_wasi", "strong", "ovr_rs"),
+        ] {
+            let args = base_ld.clone()
+            args.append_move([
+                "--export-if-defined=c32", "$dir/$first.o", "$dir/$second.o",
+                "$dir/cast_wasi.o", "-o", "$dir/$out_name.wasm",
+            ])
+            wasm_run_checked(ld, args)?
+            let sum = wasm_read_summary("$dir/$out_name.wasm")?
+            assert sum.import_sections == 0
+            assert wasm_has_export(sum, "c32", 0u8)
+        }
+        for (rt_name, noop_name, out_name) in [
+            ("rt_prog", "noop", "noop"),
+            ("rt_wasi", "noop_wasi", "noop_wasi"),
+        ] {
+            let args = base_ld.clone()
+            args.append_move([
+                "--export-if-defined=noop", "$dir/$rt_name.o", "$dir/$noop_name.o",
+                "-o", "$dir/$out_name.wasm",
+            ])
+            wasm_run_checked(ld, args)?
+            let sum = wasm_read_summary("$dir/$out_name.wasm")?
+            assert sum.import_sections == 0
+            assert sum.func_count == 1
+            assert wasm_has_export(sum, "noop", 0u8)
+        }
+        let js = wasm_find_js_runner()
+        if js != "" {
+            shard_test_write("$dir/f16_judge.cjs", wasm_f16_js_judge_script())?
+            wasm_run_checked(js, ["$dir/f16_judge.cjs", "$dir/f16_lto.wasm"])?
+            let ovr_js = "const fs=require('fs');\nfor (const p of process.argv.slice(2)) {\n"
+            ovr_js.push("  const e=new WebAssembly.Instance(new WebAssembly.Module(")
+            ovr_js.push("fs.readFileSync(p)),{}).exports;\n")
+            ovr_js.push("  if (e.c32(1.0)!==107) throw new Error(p+': '+e.c32(1.0));\n}\n")
+            shard_test_write("$dir/ovr_judge.cjs", ovr_js)?
+            wasm_run_checked(js, [
+                "$dir/ovr_judge.cjs", "$dir/ovr_sr.wasm", "$dir/ovr_rs.wasm",
+            ])?
+        }
+    }
+}
+
+
+priv fn wasm_math_harness_ir() -> str {
+    let out = "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\n"
+    out.push("target triple = \"wasm32-unknown-unknown\"\n")
+    out.push("\n")
+    out.push("declare hidden double @fma(double, double, double) nounwind\n")
+    out.push("declare hidden float @fmaf(float, float, float) nounwind\n")
+    out.push("declare hidden double @fmod(double, double) nounwind\n")
+    out.push("declare hidden float @fmodf(float, float) nounwind\n")
+    out.push("@llvm.used = appending global [4 x ptr] [ptr @math_fma, ptr @math_fmaf, ptr @math_fmod, ptr @math_fmodf], section \"llvm.metadata\"\n")
+    out.push("\n")
+    out.push("define double @math_fma(double %x, double %y, double %z) \"wasm-export-name\"=\"fma\" #0 {\n")
+    out.push("entry:\n")
+    out.push("  %r = call double @fma(double %x, double %y, double %z)\n")
+    out.push("  ret double %r\n")
+    out.push("}\n")
+    out.push("define float @math_fmaf(float %x, float %y, float %z) \"wasm-export-name\"=\"fmaf\" #0 {\n")
+    out.push("entry:\n")
+    out.push("  %r = call float @fmaf(float %x, float %y, float %z)\n")
+    out.push("  ret float %r\n")
+    out.push("}\n")
+    out.push("define double @math_fmod(double %x, double %y) \"wasm-export-name\"=\"fmod\" #0 {\n")
+    out.push("entry:\n")
+    out.push("  %r = call double @fmod(double %x, double %y)\n")
+    out.push("  ret double %r\n")
+    out.push("}\n")
+    out.push("define float @math_fmodf(float %x, float %y) \"wasm-export-name\"=\"fmodf\" #0 {\n")
+    out.push("entry:\n")
+    out.push("  %r = call float @fmodf(float %x, float %y)\n")
+    out.push("  ret float %r\n")
+    out.push("}\n")
+    out.push("attributes #0 = { nounwind }\n")
+    out
+}
+
+priv fn wasm_math_oracle_c() -> str {
+    let out = "#include <stdint.h>\n"
+    out.push("#include <stdio.h>\n")
+    out.push("#include <math.h>\n")
+    out.push("#include <string.h>\n")
+    out.push("\n")
+    out.push("static uint64_t state = UINT64_C(0x9e3779b97f4a7c15);\n")
+    out.push("static uint64_t next_u64(void) {\n")
+    out.push("    uint64_t z = (state += UINT64_C(0x9e3779b97f4a7c15));\n")
+    out.push("    z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);\n")
+    out.push("    z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);\n")
+    out.push("    return z ^ (z >> 31);\n")
+    out.push("}\n")
+    out.push("static double d(uint64_t u) { double x; memcpy(&x, &u, 8); return x; }\n")
+    out.push("static float f(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }\n")
+    out.push("static uint64_t db(double x) { uint64_t u; memcpy(&u, &x, 8); return u; }\n")
+    out.push("static uint32_t fb(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }\n")
+    out.push("static void u64out(uint64_t u) { fwrite(&u, 8, 1, stdout); }\n")
+    out.push("static void u32out(uint32_t u) { fwrite(&u, 4, 1, stdout); }\n")
+    out.push("\n")
+    out.push("static const uint64_t edges64[] = {\n")
+    out.push("    0, UINT64_C(1)<<63, 1, (UINT64_C(1)<<63)|1,\n")
+    out.push("    UINT64_C(1)<<52, (UINT64_C(1)<<52)-1, (UINT64_C(1)<<63)|((UINT64_C(1)<<52)-1),\n")
+    out.push("    UINT64_C(0x0010000000000000), UINT64_C(0x8010000000000000),\n")
+    out.push("    UINT64_C(0x000fffffffffffff), UINT64_C(0x800fffffffffffff),\n")
+    out.push("    UINT64_C(0x3ff0000000000000), UINT64_C(0xbff0000000000000),\n")
+    out.push("    UINT64_C(0x3fe0000000000000), UINT64_C(0x4000000000000000),\n")
+    out.push("    UINT64_C(0x7fefffffffffffff), UINT64_C(0xffefffffffffffff),\n")
+    out.push("    UINT64_C(0x7ff0000000000000), UINT64_C(0xfff0000000000000),\n")
+    out.push("    UINT64_C(0x7ff8000000000000), UINT64_C(0x7ff0000000000001),\n")
+    out.push("    UINT64_C(0x0010000000000001), UINT64_C(0x0008000000000000),\n")
+    out.push("    UINT64_C(0x3ca0000000000000), UINT64_C(0x4340000000000000),\n")
+    out.push("    UINT64_C(0x3ff0000000000001), UINT64_C(0x3fefffffffffffff),\n")
+    out.push("    UINT64_C(0x0350000000000000), UINT64_C(0x7cd0000000000000),\n")
+    out.push("    UINT64_C(0x4690000000000000), UINT64_C(0x3690000000000000)\n")
+    out.push("};\n")
+    out.push("static const uint32_t edges32[] = {\n")
+    out.push("    0, 0x80000000, 1, 0x80000001, 0x007fffff, 0x807fffff,\n")
+    out.push("    0x00800000, 0x80800000, 0x3f800000, 0xbf800000,\n")
+    out.push("    0x3f000000, 0x40000000, 0x7f7fffff, 0xff7fffff,\n")
+    out.push("    0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001,\n")
+    out.push("    0x00800001, 0x00400000, 0x1a000000, 0x65800000,\n")
+    out.push("    0x3f800001, 0x3f7fffff, 0x01000000, 0x77000000\n")
+    out.push("};\n")
+    out.push("#define N64 (sizeof(edges64)/sizeof(edges64[0]))\n")
+    out.push("#define N32 (sizeof(edges32)/sizeof(edges32[0]))\n")
+    out.push("#define RANDOM 300000\n")
+    out.push("int main(void) {\n")
+    out.push("    for (unsigned i=0;i<N64;i++) for (unsigned j=0;j<N64;j++) for (unsigned k=0;k<N64;k++) {\n")
+    out.push("        u64out(edges64[i]); u64out(edges64[j]); u64out(edges64[k]);\n")
+    out.push("        u64out(db(fma(d(edges64[i]),d(edges64[j]),d(edges64[k]))));\n")
+    out.push("    }\n")
+    out.push("    for (unsigned i=0;i<RANDOM;i++) {\n")
+    out.push("        uint64_t a=next_u64(),b=next_u64(),c=next_u64();\n")
+    out.push("        u64out(a);u64out(b);u64out(c);u64out(db(fma(d(a),d(b),d(c))));\n")
+    out.push("    }\n")
+    out.push("    for (unsigned i=0;i<N64;i++) for (unsigned j=0;j<N64;j++) {\n")
+    out.push("        u64out(edges64[i]);u64out(edges64[j]);u64out(db(fmod(d(edges64[i]),d(edges64[j]))));\n")
+    out.push("    }\n")
+    out.push("    for (unsigned i=0;i<RANDOM;i++) {\n")
+    out.push("        uint64_t a=next_u64(),b=next_u64();\n")
+    out.push("        u64out(a);u64out(b);u64out(db(fmod(d(a),d(b))));\n")
+    out.push("    }\n")
+    out.push("    for (unsigned i=0;i<N32;i++) for (unsigned j=0;j<N32;j++) for (unsigned k=0;k<N32;k++) {\n")
+    out.push("        u32out(edges32[i]);u32out(edges32[j]);u32out(edges32[k]);\n")
+    out.push("        u32out(fb(fmaf(f(edges32[i]),f(edges32[j]),f(edges32[k]))));\n")
+    out.push("    }\n")
+    out.push("    for (unsigned i=0;i<RANDOM;i++) {\n")
+    out.push("        uint32_t a=(uint32_t)next_u64(),b=(uint32_t)next_u64(),c=(uint32_t)next_u64();\n")
+    out.push("        u32out(a);u32out(b);u32out(c);u32out(fb(fmaf(f(a),f(b),f(c))));\n")
+    out.push("    }\n")
+    out.push("    for (unsigned i=0;i<N32;i++) for (unsigned j=0;j<N32;j++) {\n")
+    out.push("        u32out(edges32[i]);u32out(edges32[j]);u32out(fb(fmodf(f(edges32[i]),f(edges32[j]))));\n")
+    out.push("    }\n")
+    out.push("    for (unsigned i=0;i<RANDOM;i++) {\n")
+    out.push("        uint32_t a=(uint32_t)next_u64(),b=(uint32_t)next_u64();\n")
+    out.push("        u32out(a);u32out(b);u32out(fb(fmodf(f(a),f(b))));\n")
+    out.push("    }\n")
+    out.push("    return ferror(stdout) ? 1 : 0;\n")
+    out.push("}\n")
+    out
+}
+
+priv fn wasm_math_judge_script() -> str {
+    let out = "const fs = require('node:fs');\n"
+    out.push("const bytes = fs.readFileSync(process.argv[2]);\n")
+    out.push("const oracle = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);\n")
+    out.push("let off = 0;\n")
+    out.push("const u64 = () => { const x = oracle.getBigUint64(off, true); off += 8; return x; };\n")
+    out.push("const u32 = () => { const x = oracle.getUint32(off, true); off += 4; return x; };\n")
+    out.push("const f64buf = new ArrayBuffer(8), f64view = new DataView(f64buf);\n")
+    out.push("const f32buf = new ArrayBuffer(4), f32view = new DataView(f32buf);\n")
+    out.push("function d(u) { f64view.setBigUint64(0, u, true); return f64view.getFloat64(0, true); }\n")
+    out.push("function f(u) { f32view.setUint32(0, u, true); return f32view.getFloat32(0, true); }\n")
+    out.push("function db(x) { f64view.setFloat64(0, x, true); return f64view.getBigUint64(0, true); }\n")
+    out.push("function fb(x) { f32view.setFloat32(0, x, true); return f32view.getUint32(0, true); }\n")
+    out.push("const N64 = 31, N32 = 26, RANDOM = 300000;\n")
+    out.push("let count = 0;\n")
+    out.push("function check(got, want, label, inputs) {\n")
+    out.push("  count++;\n")
+    out.push("  if (label.includes('32')) {\n")
+    out.push("    const wantNaN = (want & 0x7f800000) === 0x7f800000 && (want & 0x007fffff) !== 0;\n")
+    out.push("    const gotNaN = (got & 0x7f800000) === 0x7f800000 && (got & 0x007fffff) !== 0;\n")
+    out.push("    if (wantNaN ? !gotNaN : got !== want) throw new Error(`$${label}: got 0x$${got.toString(16)}, want 0x$${want.toString(16)}; $${inputs}`);\n")
+    out.push("    return;\n")
+    out.push("  }\n")
+    out.push("  if (Number.isNaN(want)) {\n")
+    out.push("    if (!Number.isNaN(got)) throw new Error(`$${label}: expected NaN, got $${got}; $${inputs}`);\n")
+    out.push("    return;\n")
+    out.push("  }\n")
+    out.push("  const g = db(got), w = db(want);\n")
+    out.push("  if (g !== w) throw new Error(`$${label}: got $${got} 0x$${g.toString(16)}, want $${want} 0x$${w.toString(16)}; $${inputs}`);\n")
+    out.push("}\n")
+    out.push("for (const wasmPath of process.argv.slice(3)) {\n")
+    out.push("  const mod = new WebAssembly.Module(fs.readFileSync(wasmPath));\n")
+    out.push("  if (WebAssembly.Module.imports(mod).length) throw new Error('unexpected imports');\n")
+    out.push("  const ex = new WebAssembly.Instance(mod, {}).exports;\n")
+    out.push("  off = 0; count = 0;\n")
+    out.push("  for (let i=0;i<N64;i++) for (let j=0;j<N64;j++) for (let k=0;k<N64;k++) {\n")
+    out.push("    const a=u64(),b=u64(),c=u64(),want=u64();\n")
+    out.push("    check(ex.fma(d(a),d(b),d(c)), d(want), 'fma64', [a,b,c].map(x=>'0x'+x.toString(16)).join(','));\n")
+    out.push("  }\n")
+    out.push("  for (let i=0;i<RANDOM;i++) {\n")
+    out.push("    const a=u64(),b=u64(),c=u64(),want=u64();\n")
+    out.push("    check(ex.fma(d(a),d(b),d(c)), d(want), 'fma64-random', [a,b,c].map(x=>'0x'+x.toString(16)).join(','));\n")
+    out.push("  }\n")
+    out.push("  for (let i=0;i<N64;i++) for (let j=0;j<N64;j++) {\n")
+    out.push("    const a=u64(),b=u64(),want=u64();\n")
+    out.push("    check(ex.fmod(d(a),d(b)), d(want), 'fmod64', [a,b].map(x=>'0x'+x.toString(16)).join(','));\n")
+    out.push("  }\n")
+    out.push("  for (let i=0;i<RANDOM;i++) {\n")
+    out.push("    const a=u64(),b=u64(),want=u64();\n")
+    out.push("    check(ex.fmod(d(a),d(b)), d(want), 'fmod64-random', [a,b].map(x=>'0x'+x.toString(16)).join(','));\n")
+    out.push("  }\n")
+    out.push("  for (let i=0;i<N32;i++) for (let j=0;j<N32;j++) for (let k=0;k<N32;k++) {\n")
+    out.push("    const a=u32(),b=u32(),c=u32(),want=u32();\n")
+    out.push("    check(fb(ex.fmaf(f(a),f(b),f(c))), want, 'fmaf32', [a,b,c].map(x=>'0x'+x.toString(16)).join(','));\n")
+    out.push("  }\n")
+    out.push("  for (let i=0;i<RANDOM;i++) {\n")
+    out.push("    const a=u32(),b=u32(),c=u32(),want=u32();\n")
+    out.push("    check(fb(ex.fmaf(f(a),f(b),f(c))), want, 'fmaf32-random', [a,b,c].map(x=>'0x'+x.toString(16)).join(','));\n")
+    out.push("  }\n")
+    out.push("  for (let i=0;i<N32;i++) for (let j=0;j<N32;j++) {\n")
+    out.push("    const a=u32(),b=u32(),want=u32();\n")
+    out.push("    check(fb(ex.fmodf(f(a),f(b))), want, 'fmodf32', [a,b].map(x=>'0x'+x.toString(16)).join(','));\n")
+    out.push("  }\n")
+    out.push("  for (let i=0;i<RANDOM;i++) {\n")
+    out.push("    const a=u32(),b=u32(),want=u32();\n")
+    out.push("    check(fb(ex.fmodf(f(a),f(b))), want, 'fmodf32-random', [a,b].map(x=>'0x'+x.toString(16)).join(','));\n")
+    out.push("  }\n")
+    out.push("  if (off !== bytes.length) throw new Error(`offset $${off} != $${bytes.length}`);\n")
+    out.push("  console.log(`$${wasmPath}: $${count} differential cases passed`);\n")
+    out.push("}\n")
+    out
+}
+
+test "freestanding wasm32 fma and fmod match native libm on edges and 300000 random cases" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.os.Libc } {
+        let rt_ir = wasm_rt_input(RtMode.Library).emit_wasm_rt_ir()?
+        assert rt_ir.contains("define hidden double @fma(double %x, double %y, double %z) #0")
+        assert rt_ir.contains("define hidden float @fmaf(float %x, float %y, float %z) #0")
+        assert rt_ir.contains("define hidden double @fmod(double %x, double %y) #0")
+        assert rt_ir.contains("define hidden float @fmodf(float %x, float %y) #0")
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        let js = wasm_find_js_runner()
+        if ld == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-math-judge")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/rt.ll", rt_ir)?
+        shard_test_write("$dir/math.ll", wasm_math_harness_ir())?
+        for (opt, tag) in [("-O3", "o3"), ("-O0", "o0")] {
+            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", opt.clone(), "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/rt.ll", "-o", "$dir/rt_$tag.o"])?
+            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", opt.clone(), "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/math.ll", "-o", "$dir/math_$tag.o"])?
+            wasm_run_checked(ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576", "--export-if-defined=__wasm_call_ctors", "$dir/rt_$tag.o", "$dir/math_$tag.o", "-o", "$dir/math_$tag.wasm"])?
+            let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/math_$tag.wasm")? }
+            let sum = wasm_parse_binary(bytes)?
+            assert sum.import_sections == 0
+            for exp in ["fma", "fmaf", "fmod", "fmodf"] { assert wasm_has_export(sum.clone(), exp, 0u8) }
+        }
+        for nm in ["rt", "math"] {
+            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O3", "-flto=thin", "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/$nm.ll", "-o", "$dir/${nm}_lto.o"])?
+        }
+        wasm_run_checked(ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576", "--lto-O3", "-O3", "--export-if-defined=__wasm_call_ctors", "$dir/rt_lto.o", "$dir/math_lto.o", "-o", "$dir/math_lto.wasm"])?
+        let lto_bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/math_lto.wasm")? }
+        assert wasm_parse_binary(lto_bytes)?.import_sections == 0
+        if js != "" {
+            shard_test_write("$dir/oracle.c", wasm_math_oracle_c())?
+            shard_test_write("$dir/judge.cjs", wasm_math_judge_script())?
+            wasm_run_checked(cc, ["-std=c11", "-O2", "-fno-builtin", "$dir/oracle.c", "-lm", "-o", "$dir/oracle"])?
+            let _ = shard_test_command(["-c", "\"$$1/oracle\" > \"$$1/oracle.bin\"", "sh", dir.clone()])?
+            wasm_run_checked(js, ["$dir/judge.cjs", "$dir/oracle.bin", "$dir/math_o3.wasm", "$dir/math_o0.wasm", "$dir/math_lto.wasm"])?
+        }
+    }
+}
+
+test "wasm32 ThinLTO demand-driven exports drop allocator on pure scalar add (< 350 B) and record compact trap IDs" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        if ld == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-w2-lto")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+
+        let rt_ir = RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Library }.emit_wasm_rt_ir()?
+        let add_ir = "source_filename = \"pure_add\"\ntarget datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\ntarget triple = \"wasm32-unknown-unknown\"\n@llvm.used = appending global [1 x ptr] [ptr @add], section \"llvm.metadata\"\ndefine i32 @add(i32 %a, i32 %b) \"wasm-export-name\"=\"add\" #0 {\nentry:\n  %c = add i32 %a, %b\n  ret i32 %c\n}\nattributes #0 = { nounwind }\n"
+        let trap_ir = "source_filename = \"compact_trap\"\ntarget datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\ntarget triple = \"wasm32-unknown-unknown\"\ndeclare hidden void @__blood_trap_bounds_check_id(i32, i32) cold noreturn noinline nounwind\ndeclare ptr @__blood_last_trap_ptr() nounwind\n@llvm.used = appending global [2 x ptr] [ptr @trip_oob, ptr @__blood_last_trap_ptr], section \"llvm.metadata\"\ndefine void @trip_oob() \"wasm-export-name\"=\"trip_oob\" #0 {\nentry:\n  call void @__blood_trap_bounds_check_id(i32 1234567, i32 42) #1\n  unreachable\n}\nattributes #0 = { nounwind }\nattributes #1 = { cold noreturn nounwind }\n"
+        shard_test_write("$dir/rt.ll", rt_ir)?
+        shard_test_write("$dir/add.ll", add_ir)?
+        shard_test_write("$dir/trap.ll", trap_ir)?
+        for nm in ["rt", "add", "trap"] {
+            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O3", "-flto=thin", "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/$nm.ll", "-o", "$dir/$nm.o"])?
+        }
+        wasm_run_checked(ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576", "--lto-O3", "-O3", "--mllvm=-mattr=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint", "--strip-all", "$dir/rt.o", "$dir/add.o", "-o", "$dir/add.wasm"])?
+        let add_bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/add.wasm")? }
+        assert add_bytes.len() > 8 && add_bytes.len() < 350
+        let add_sum = wasm_parse_binary(add_bytes)?
+        assert add_sum.import_sections == 0
+        assert wasm_has_export(add_sum.clone(), "add", 0u8)
+        assert !wasm_has_export(add_sum.clone(), "blood_alloc", 0u8)
+        assert !wasm_has_export(add_sum.clone(), "blood_free", 0u8)
+        assert !wasm_has_export(add_sum, "__blood_last_trap_ptr", 0u8)
+
+        wasm_run_checked(ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576", "--lto-O3", "-O3", "--mllvm=-mattr=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint", "--strip-all", "$dir/rt.o", "$dir/trap.o", "-o", "$dir/trap.wasm"])?
+        let trap_bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/trap.wasm")? }
+        assert trap_bytes.len() > 8 && trap_bytes.len() < 350
+        let trap_sum = wasm_parse_binary(trap_bytes)?
+        assert trap_sum.import_sections == 0
+        assert wasm_has_export(trap_sum.clone(), "trip_oob", 0u8)
+        assert wasm_has_export(trap_sum.clone(), "__blood_last_trap_ptr", 0u8)
+        assert !wasm_has_export(trap_sum, "blood_alloc", 0u8)
+        let js = wasm_find_js_runner()
+        if js != "" {
+            let script = "const fs = require('node:fs');\nconst inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {});\nlet ok = false;\ntry { inst.exports.trip_oob(); } catch (e) { ok = e instanceof WebAssembly.RuntimeError; }\nif (!ok) throw new Error('expected trap');\nconst r = new Int32Array(inst.exports.memory.buffer, inst.exports.__blood_last_trap_ptr(), 4);\nif (r[0] !== 4 || r[1] !== 42 || r[2] !== 1234567 || r[3] !== 0) throw new Error('bad rec ' + Array.from(r));\n"
+            shard_test_write("$dir/trap.cjs", script)?
+            wasm_run_checked(js, ["$dir/trap.cjs", "$dir/trap.wasm"])?
+        }
+    }
+}
+
+priv fn wasm_clone_reset_harness_ir() -> str {
+    let s = "source_filename = \"clone_reset\"\n"
+    s.push("target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\n")
+    s.push("target triple = \"wasm32-unknown-unknown\"\n\n")
+    s.push("declare hidden void @__blood_schedule_clone(ptr nonnull, ptr nonnull) noinline nounwind\n")
+    s.push("declare hidden void @__blood_trap_heap_budget_exceeded(ptr) cold noreturn noinline nounwind\n\n")
+    s.push("@.clone_slot = private global ptr null, align 4\n")
+    s.push("@g_fresh = private global i32 0, align 4\n")
+    s.push("@g_stale = private global i32 0, align 4\n\n")
+    s.push("define private void @on_fresh_clone(ptr %slot) #0 {\nentry:\n  %v = load i32, ptr @g_fresh, align 4\n  %n = add i32 %v, 1\n  store i32 %n, ptr @g_fresh, align 4\n  ret void\n}\n\n")
+    s.push("define private void @on_stale_clone(ptr %slot) #0 {\nentry:\n  %v = load i32, ptr @g_stale, align 4\n  %n = add i32 %v, 1\n  store i32 %n, ptr @g_stale, align 4\n  ret void\n}\n\n")
+    s.push("define private void @on_trip_clone(ptr %slot) #0 {\nentry:\n  br label %loop\nloop:\n  %i = phi i32 [ 0, %entry ], [ %i1, %loop ]\n  call void @__blood_schedule_clone(ptr nonnull @.clone_slot, ptr nonnull @on_stale_clone)\n  %i1 = add nuw nsw i32 %i, 1\n  %more = icmp ult i32 %i1, 70\n  br i1 %more, label %loop, label %trap\ntrap:\n  call void @__blood_trap_heap_budget_exceeded(ptr null) #1\n  unreachable\n}\n\n")
+    s.push("define void @trip_clone_trap() \"wasm-export-name\"=\"trip_clone_trap\" #0 {\nentry:\n  call void @__blood_schedule_clone(ptr nonnull @.clone_slot, ptr nonnull @on_trip_clone)\n  ret void\n}\n\n")
+    s.push("define i32 @probe_clone_after() \"wasm-export-name\"=\"probe_clone_after\" #0 {\nentry:\n  call void @__blood_schedule_clone(ptr nonnull @.clone_slot, ptr nonnull @on_fresh_clone)\n  %f = load i32, ptr @g_fresh, align 4\n  %st = load i32, ptr @g_stale, align 4\n  %scale = mul i32 %f, 1000\n  %res = add i32 %scale, %st\n  ret i32 %res\n}\n\n")
+    s.push("@llvm.used = appending global [2 x ptr] [ptr @trip_clone_trap, ptr @probe_clone_after], section \"llvm.metadata\"\n\n")
+    s.push("attributes #0 = { nounwind }\nattributes #1 = { cold noreturn nounwind }\n")
+    s
+}
+
+test "wasm32 runtime clamps zero-size cell allocations to 1 byte and resets the TLS clone stack before trapping" {
+    let rt_ir = RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Library }.emit_wasm_rt_ir()?
+    let alloc = wasm_rt_fn(rt_ir.clone(), "define hidden noalias nonnull ptr @__blood_cell_alloc(")
+    assert alloc.contains("%sz_z = icmp eq i64 %size, 0\n  %sz = select i1 %sz_z, i64 1, i64 %size")
+    assert alloc.contains("%next_b = add i64 %cur_b, %sz") && !alloc.contains("%cur_b, %size")
+    assert !alloc.contains("store i64 1, ptr")
+    let drop = wasm_rt_fn(rt_ir.clone(), "define hidden void @__blood_cell_drop(")
+    assert drop.contains("%null = icmp eq ptr %h, null\n  br i1 %null, label %done, label %free")
+    assert !drop.contains("load atomic") && !drop.contains("atomicrmw") && !drop.contains("fence")
+    let reset = wasm_rt_fn(rt_ir.clone(), "define private void @__blood_wasm_reset_clone_stack() cold #0")
+    assert reset != ""
+    assert reset.contains("%cl_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_len)")
+    assert reset.contains("%cg_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_cloning)")
+    assert reset.contains("%ch_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_head)")
+    assert reset.contains("%cc_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_cap)")
+    assert reset.contains("  store i64 0, ptr %cl_p, align 8\n  store i1 false, ptr %cg_p, align 1\n  store ptr null, ptr %ch_p, align 4\n  store i64 0, ptr %cc_p, align 8")
+    assert reset.contains("clone_free:\n  %rel_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_heap_free)\n  %rel = load ptr, ptr %rel_p, align 4\n  %has_rel = icmp ne ptr %rel, null\n  br i1 %has_rel, label %do_free, label %clone_kept\ndo_free:\n  call void %rel(ptr %ch)\n  br label %clone_kept")
+    let rec_id = wasm_rt_fn(rt_ir.clone(), "define private void @__blood_wasm_record_trap_id(")
+    assert rec_id.contains("  call void @__blood_wasm_reset_clone_stack()\n  call void @llvm.trap()")
+    let rec_trap = wasm_rt_fn(rt_ir.clone(), "define private void @__blood_wasm_record_trap(")
+    assert rec_trap.contains("  call void @__blood_wasm_reset_clone_stack()\n  call void @llvm.trap()")
+    let wasi_ir = unit_rt_ir(RtInput { target: "wasm32-wasip1", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Program })?
+    let lj = wasm_rt_fn(wasi_ir.clone(), "define weak void @_longjmp(")
+    assert lj.contains("  call void @__blood_wasm_reset_clone_stack()\n  call void @llvm.trap()")
+    let wasi_reset = wasm_rt_fn(wasi_ir.clone(), "define private void @__blood_wasm_reset_clone_stack() cold #0")
+    assert wasi_reset != ""
+    assert wasi_reset.contains("clone_free:\n  call void @free(ptr %ch)\n  br label %clone_kept")
+    assert !wasi_ir.contains("__blood_clone_heap_free")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        if ld == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-clone-reset")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        let harness_ir = wasm_clone_reset_harness_ir()
+        shard_test_write("$dir/rt.ll", rt_ir)?
+        shard_test_write("$dir/harness.ll", harness_ir)?
+        for nm in ["rt", "harness"] {
+            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O3", "-flto=thin", "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/$nm.ll", "-o", "$dir/$nm.o"])?
+        }
+        wasm_run_checked(ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576", "--lto-O3", "-O3", "--mllvm=-mattr=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint", "--strip-all", "$dir/rt.o", "$dir/harness.o", "-o", "$dir/clone_reset.wasm"])?
+        let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/clone_reset.wasm")? }
+        let sum = wasm_parse_binary(bytes)?
+        assert sum.import_sections == 0
+        assert wasm_has_export(sum.clone(), "trip_clone_trap", 0u8)
+        assert wasm_has_export(sum, "probe_clone_after", 0u8)
+        let js = wasm_find_js_runner()
+        if js != "" {
+            let script = "const fs = require('node:fs');\n"
+            script.push("const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {});\n")
+            script.push("let trapped = false;\n")
+            script.push("try { inst.exports.trip_clone_trap(); } catch (e) { trapped = e instanceof WebAssembly.RuntimeError; }\n")
+            script.push("if (!trapped) throw new Error('expected WebAssembly.RuntimeError after clone stack spill');\n")
+            script.push("const first = inst.exports.probe_clone_after();\n")
+            script.push("if (first !== 1000) throw new Error('probe_clone_after first: got ' + first + ', want 1000');\n")
+            script.push("const second = inst.exports.probe_clone_after();\n")
+            script.push("if (second !== 2000) throw new Error('probe_clone_after second: got ' + second + ', want 2000');\n")
+            shard_test_write("$dir/clone_reset.cjs", script)?
+            wasm_run_checked(js, ["$dir/clone_reset.cjs", "$dir/clone_reset.wasm"])?
+        }
+    }
+}
+
+/// Three wasm32 units whose export edges the demand pass must classify: a trap-free body behind a
+/// C pointer's non-null check, a scalar body that allocates through `RtAlloc`, and a pure scalar.
+priv fn wasm_demand_wire() -> BirWire {
+    let m = empty_module()
+    // 0: (), 1: u64, 2: u8
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.U8)]
+    m.refs = [tcallee(0xB1301u64), tcallee(0xB1302u64), tcallee(0xB1303u64)]
+    let p0 = BirPlace { root: 0, projections: [] }
+    // def 0: @export("wasm_abi_ptr") fn(mut x: u8) -> u8 = x. The body has no trap; the C edge's
+    // non-null check does, so the wrapper alone must anchor `@__blood_last_trap_ptr`.
+    let f0 = ir_probe_fn(0, [
+        BirParam { name: "x", slot: 0, ty: 2, convention: ParamConvention.Inout },
+    ], [
+        BirSlot { id: 0, name: "x", ty: 2, kind: BirSlotKind.ParamInout },
+    ], 2, [2], [ir_probe_copy_load(0, p0.clone())], 0)
+    f0.export_name = Option<str>.Some("wasm_abi_ptr")
+    m.functions.push(BirFunctionEntry { def: 0, function: f0 })
+    // def 1: @export("wasm_alloc_scalar") fn(n: u64) -> u64 = rt_alloc(n): one scalar handle in,
+    // one out, allocated on the heap the host must be able to free.
+    let f1 = ir_probe_fn(1, [
+        BirParam { name: "n", slot: 0, ty: 1, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "n", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 1, [1, 1], [ir_probe_copy_load(0, p0.clone()), ir_probe_inst(BirOp.RtAlloc { dst: 1, size: 0 })], 1)
+    f1.export_name = Option<str>.Some("wasm_alloc_scalar")
+    m.functions.push(BirFunctionEntry { def: 1, function: f1 })
+    // def 2: @export("wasm_add_scalar") fn(a: u64, b: u64) -> u64 = a + b: nothing to demand.
+    let f2 = ir_probe_fn(2, [
+        BirParam { name: "a", slot: 0, ty: 1, convention: ParamConvention.Read },
+        BirParam { name: "b", slot: 1, ty: 1, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "a", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "b", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 1, [1, 1, 1], [
+        ir_probe_copy_load(0, p0.clone()),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.Binary { dst: 2, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 0, rhs: 1 }),
+    ], 2)
+    f2.export_name = Option<str>.Some("wasm_add_scalar")
+    m.functions.push(BirFunctionEntry { def: 2, function: f2 })
+    BirWire { target: "wasm32-unknown-unknown", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+/// `def` of [[wasm_demand_wire]] emitted as a freestanding wasm32 library unit (locate mode Off,
+/// so trap sites compact).
+priv fn wasm_demand_unit_ir(w: BirWire, def: u32) -> str fails { Malformed, BodyGap } {
+    let u = fixture_unit_input(w, def, StepCount.Off, false)?
+    u.rt_mode = RtMode.Library
+    u.simd_isa = SimdIsa.WasmSimd128
+    emit_fn_unit(u)?
+}
+
+test "wasm32 library export demands follow the wrapper's ABI traps and the body's allocators" {
+    let w = wasm_demand_wire()
+    // A trap-free body behind a C pointer's non-null check: the wrapper's trap compacts into the
+    // same `(fn_id, expr)` form the body pass writes and anchors the host's trap record, while
+    // the `Inout` parameter also anchors the host allocator exports.
+    let abi = wasm_demand_unit_ir(w.clone(), 0)?
+    assert abi.contains("declare ptr @__blood_last_trap_ptr() nounwind")
+    assert abi.contains("call void @__blood_trap_assertion_failed_id(i32 ")
+    assert abi.contains("declare hidden void @__blood_trap_assertion_failed_id(i32, i32) cold noreturn noinline nounwind")
+    assert std.text.count(abi, "@llvm.used = appending global [") == 1
+    assert abi.contains("@llvm.used = appending global [4 x ptr] [ptr @__blood_last_trap_ptr, ptr @blood_alloc, ptr @blood_free, ptr @wasm_abi_ptr], section \"llvm.metadata\"\n")
+    assert !abi.contains("ptr @.site_")
+    assert !abi.contains("call void @__blood_trap_assertion_failed(ptr ")
+
+    // A scalar export that allocates through `RtAlloc` keeps the host's allocator exports alive.
+    let alloc = wasm_demand_unit_ir(w.clone(), 1)?
+    assert alloc.contains("declare ptr @blood_alloc(i32, i32) nounwind")
+    assert alloc.contains("declare void @blood_free(ptr, i32) nounwind")
+    assert std.text.count(alloc, "@llvm.used = appending global [") == 1
+    assert alloc.contains("@llvm.used = appending global [3 x ptr] [ptr @blood_alloc, ptr @blood_free, ptr @wasm_alloc_scalar], section \"llvm.metadata\"\n")
+    assert !alloc.contains("__blood_last_trap_ptr")
+
+    // A pure scalar export demands neither: still just its own `@llvm.used` entry.
+    let pure = wasm_demand_unit_ir(w, 2)?
+    assert !pure.contains("blood_alloc") && !pure.contains("__blood_last_trap_ptr")
+    assert pure.contains("define ccc i64 @wasm_add_scalar(")
+    assert std.text.count(pure, "@llvm.used = appending global [") == 1
+    assert pure.contains("@llvm.used = appending global [1 x ptr] [ptr @wasm_add_scalar], section \"llvm.metadata\"\n")
+}
+priv fn wasm_internal_hook_wire(sym: str, triple: str, arena_cap: u64) -> BirWire {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64)]
+    m.refs = [tcallee(0xB7401u64), tcallee(0xB7402u64)]
+    // def 0: internal runtime hook with `uses_arena: true` and a trapping terminator so both
+    // allocator and `__blood_last_trap_ptr` demand suppression are exercised.
+    let f_hook = ir_probe_fn(0, [], [], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+    f_hook.uses_arena = true
+    f_hook.blocks[0].term = BirTerminator.Trap { kind: BirTrapKind.AssertionFailed, origin: Option.None }
+    f_hook.export_name = Option<str>.Some(sym.clone())
+    m.functions.push(BirFunctionEntry { def: 0, function: f_hook })
+    // def 1: pure user `@export("blood_rt_custom")` (exact-match check, never prefix).
+    let f_user = ir_probe_fn(1, [], [], 1, [1], [ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 42u64 })], 0)
+    f_user.export_name = Option<str>.Some("blood_rt_custom")
+    m.functions.push(BirFunctionEntry { def: 1, function: f_user })
+    BirWire { target: triple.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: arena_cap, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+priv fn wasm_internal_hook_unit_ir(sym: str, triple: str, mode: RtMode, arena_cap: u64) -> str fails { Malformed, BodyGap } {
+    let u = fixture_unit_input(wasm_internal_hook_wire(sym, triple, arena_cap), 0, StepCount.Off, false)?
+    u.rt_mode = mode
+    if triple.starts_with("wasm32") { u.simd_isa = SimdIsa.WasmSimd128 }
+    emit_fn_unit(u)?
+}
+
+/// Internal runtime `@c_fn` hooks (`blood_rt_profile_exit`, `blood_rt_pool_entry`, etc.) stay
+/// local on WebAssembly: no `"wasm-export-name"`, no `@llvm.used` anchor, and no spurious host
+/// allocator or trap-record demand. User `@export` symbols sharing the `blood_rt_` prefix remain
+/// exported, native targets emit `blood_rt_profile_exit` with `rt_visibility` (`hidden` in
+/// `Program`/`Library`, still addressable in-image for `atexit` registration), and Windows
+/// `cdylib` omits `dllexport`.
+test "wasm32 omits internal runtime hooks like blood_rt_profile_exit from exports while preserving native symbol and user blood_rt_ prefix" {
+    for hook in ["blood_rt_profile_exit", "blood_rt_pool_entry"] {
+        assert blood.internal_runtime_symbol(hook)
+        for triple in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
+            for mode in [RtMode.Library, RtMode.HostExport, RtMode.Program] {
+                let ir = wasm_internal_hook_unit_ir(hook, triple, mode, 0)?
+                assert !ir.contains("wasm-export-name")
+                assert !ir.contains("@llvm.used")
+                assert !ir.contains("@blood_alloc") && !ir.contains("@blood_free") && !ir.contains("@__blood_last_trap_ptr")
+                let want_vis = if mode is RtMode.HostExport { "" } else { "hidden " }
+                assert ir.contains("define ${want_vis}ccc void @${hook}(")
+            }
+        }
+    }
+
+    // Native targets emit `blood_rt_profile_exit` with `rt_visibility` (`hidden` in
+    // `Program`/`Library`, still addressable in-image for `atexit`); Windows cdylib omits `dllexport`.
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
+        for mode in [RtMode.Program, RtMode.Library] {
+            let ir = wasm_internal_hook_unit_ir("blood_rt_profile_exit", triple, mode, 65536)?
+            assert ir.contains("define hidden ccc void @blood_rt_profile_exit(")
+            assert !ir.contains("dllexport") && !ir.contains("wasm-export-name")
+        }
+    }
+
+    // User `@export("blood_rt_custom")` stays exported and anchored on wasm32.
+    assert !blood.internal_runtime_symbol("blood_rt_custom")
+    let ww = wasm_internal_hook_wire("blood_rt_profile_exit", "wasm32-unknown-unknown", 0)
+    let u_hook = fixture_unit_input(ww, 0, StepCount.Off, false)?
+    u_hook.rt_mode = RtMode.Library
+    u_hook.simd_isa = SimdIsa.WasmSimd128
+    u_hook.rt_decls = runtime_decls_for(RtMode.Library, PtrWidth.B32)
+    let u_user = fixture_unit_input(ww, 1, StepCount.Off, false)?
+    u_user.rt_mode = RtMode.Library
+    u_user.simd_isa = SimdIsa.WasmSimd128
+    let user_ir = emit_fn_unit(u_user)?
+    assert user_ir.contains("\"wasm-export-name\"=\"blood_rt_custom\"")
+    assert user_ir.contains("@llvm.used = appending global [1 x ptr] [ptr @blood_rt_custom], section \"llvm.metadata\"\n")
+    assert !user_ir.contains("@blood_alloc") && !user_ir.contains("@blood_free") && !user_ir.contains("@__blood_last_trap_ptr")
+
+    // Link a freestanding wasm32-unknown-unknown cdylib containing both units and verify
+    // `blood_rt_profile_exit` is omitted from the `.wasm` export table while `blood_rt_custom`
+    // survives `--gc-sections` with zero spurious allocator or trap exports.
+    let shard_ir = emit_fn_shard([u_hook, u_user], ShardConfig { target: "wasm32-unknown-unknown" })?
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        if ld == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-internal-hooks")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let rt_ir = RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Library }.emit_wasm_rt_ir()?
+        shard_test_write("$dir/rt.ll", rt_ir)?
+        shard_test_write("$dir/shard.ll", shard_ir)?
+        for nm in ["rt", "shard"] {
+            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O3", "-flto=thin", "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/$nm.ll", "-o", "$dir/$nm.o"])?
+        }
+        wasm_run_checked(ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576", "--lto-O3", "-O3", "--mllvm=-mattr=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint", "--strip-all", "$dir/rt.o", "$dir/shard.o", "-o", "$dir/out.wasm"])?
+        let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/out.wasm")? }
+        let sum = wasm_parse_binary(bytes)?
+        assert sum.import_sections == 0
+        assert wasm_has_export(sum.clone(), "blood_rt_custom", 0u8)
+        assert !wasm_has_export(sum.clone(), "blood_rt_profile_exit", 0u8)
+        assert !wasm_has_export(sum.clone(), "blood_alloc", 0u8)
+        assert !wasm_has_export(sum.clone(), "blood_free", 0u8)
+        assert !wasm_has_export(sum, "__blood_last_trap_ptr", 0u8)
+    }
+}
+
+/// The freestanding math libcalls carry the runtime's own linkage word, as `@__ashlti3` does.
+test "push_wasm_math_libcalls carries the runtime linkage on fma and fmod" {
+    let out = ""
+    push_wasm_math_libcalls(mut out, "weak ")
+    assert out.contains("define weak double @fma(")
+    assert out.contains("define weak float @fmaf(")
+    assert out.contains("define weak double @fmod(")
+    assert out.contains("define weak float @fmodf(")
+}
+
+test "wasm32 runtime delegates arena overflow teardown to arena_release and omits it for arena-free images" {
+    let rel: UnitSym = unit_sym("@b2_test_wasm_arena_release")?
+    let with_rel = RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library, arena_release_sym: Option<UnitSym>.Some { value: rel.clone() } }.emit_wasm_rt_ir()?
+    assert std.text.count(with_rel, "declare hidden fastcc i8 @b2_test_wasm_arena_release() #0\n") == 1
+    assert with_rel.contains("free_block:\n  call fastcc i8 @b2_test_wasm_arena_release()\n  store ptr null, ptr %base_p, align 4\n  store i64 0, ptr %wm_p, align 8\n  call void @free(ptr %base)\n  br label %done\n")
+    assert !with_rel.contains("chain_loop") && !with_rel.contains("spare_loop")
+
+    let rel_opt: Option<UnitSym> = Option<UnitSym>.Some { value: rel }
+    let zero = RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 0u64, unchecked_bounds: false, mode: RtMode.Library, arena_release_sym: rel_opt.clone() }.emit_wasm_rt_ir()?
+    assert !zero.contains("@b2_test_wasm_arena_release") && !zero.contains("chain_loop") && !zero.contains("spare_loop")
+    assert zero.contains("free_block:\n  store ptr null, ptr %base_p, align 4\n  store i64 0, ptr %wm_p, align 8\n  call void @free(ptr %base)\n  br label %done\n")
+    let small = RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: std.rt.ARENA_TAIL_BYTES - 1u64, unchecked_bounds: false, mode: RtMode.Library, arena_release_sym: rel_opt }.emit_wasm_rt_ir()?
+    assert !small.contains("@b2_test_wasm_arena_release") && !small.contains("chain_loop") && !small.contains("spare_loop")
+    assert small.contains("free_block:\n  store ptr null, ptr %base_p, align 4\n  store i64 0, ptr %wm_p, align 8\n  call void @free(ptr %base)\n  br label %done\n")
+    let none = wasm_rt_input(RtMode.Library).emit_wasm_rt_ir()?
+    assert !none.contains("@b2_test_wasm_arena_release") && !none.contains("chain_loop") && !none.contains("spare_loop")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-arena-rel")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        shard_test_write("$dir/rt_rel.ll", with_rel)?
+        shard_test_write("$dir/rt_none.ll", none)?
+        wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O2", "-Werror", "-Wno-override-module", "-c", "$dir/rt_rel.ll", "-o", "$dir/rt_rel.o"])?
+        wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O2", "-Werror", "-Wno-override-module", "-c", "$dir/rt_none.ll", "-o", "$dir/rt_none.o"])?
+    }
+}
+
+test "freestanding_rt_ir isolates target-specific page sources and rejects hosted or malformed inputs" {
+    let wasm_pages = wasm_linear_memory_page_source()
+    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Shared), LlvmTarget.Wasm32Unknown, wasm_pages)?; false } catch { BodyGap { .. } => true }
+    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.X86_64Linux, wasm_pages)?; false } catch { BodyGap { .. } => true }
+    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Wasi, wasm_pages)?; false } catch { BodyGap { .. } => true }
+    let mismatched_rt = RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false }
+    assert try { let _ = freestanding_rt_ir(mismatched_rt, LlvmTarget.Wasm32Unknown, wasm_pages)?; false } catch { BodyGap { .. } => true }
+    for bad in ["__heap_base", "@", "@bad name"] {
+        let bad_sym = FreestandingPageSource { intrinsics: [], global_decls: "", heap_base_sym: bad.clone(), grow_to_blocks: [("entry", ["ret i1 false"])] }
+        assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, bad_sym)?; false } catch { BodyGap { .. } => true }
+    }
+    let bad_blocks = FreestandingPageSource { intrinsics: [], global_decls: "", heap_base_sym: "@__heap_base", grow_to_blocks: [] }
+    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, bad_blocks)?; false } catch { BodyGap { .. } => true }
+    let empty_label = FreestandingPageSource { intrinsics: [], global_decls: "", heap_base_sym: "@__heap_base", grow_to_blocks: [("", ["ret i1 false"])] }
+    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, empty_label)?; false } catch { BodyGap { .. } => true }
+    let empty_body = FreestandingPageSource { intrinsics: [], global_decls: "", heap_base_sym: "@__heap_base", grow_to_blocks: [("entry", [])] }
+    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, empty_body)?; false } catch { BodyGap { .. } => true }
+
+    let alias_rt = RtInput { target: "wasm32-unknown", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library }
+    assert alias_rt.emit_wasm_rt_ir()? == wasm_rt_input(RtMode.Library).emit_wasm_rt_ir()?
+    let padded_rt = RtInput { target: " wasm32 ", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Program }
+    assert try { let _ = padded_rt.emit_wasm_rt_ir()?; false } catch { BodyGap { .. } => true }
+    assert try { let _ = unit_rt_ir(padded_rt)?; false } catch { BodyGap { .. } => true }
+
+    for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport] {
+        let rt = wasm_rt_input(mode)
+        assert unit_rt_ir(rt)? == rt.emit_wasm_rt_ir()?
+    }
+
+    let custom_pages = FreestandingPageSource {
+        intrinsics: [],
+        global_decls: "@__custom_heap_start = external hidden global i8\n@__custom_heap_end = external hidden global i8\n",
+        heap_base_sym: "@__custom_heap_start",
+        grow_to_blocks: [
+            ("entry", [
+                "%lim32 = ptrtoint ptr @__custom_heap_end to i32",
+                "%lim = zext i32 %lim32 to i64",
+                "%ok = icmp ule i64 %end64, %lim",
+                "ret i1 %ok",
+            ]),
+        ],
+    }
+    let custom_ir = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, custom_pages)?
+    assert custom_ir.contains("@__custom_heap_start = external hidden global i8\n")
+    assert custom_ir.contains("%hb = ptrtoint ptr @__custom_heap_start to i32")
+    assert !custom_ir.contains("@__heap_base")
+    assert !custom_ir.contains("@llvm.wasm.memory.size.i32")
+    assert !custom_ir.contains("@llvm.wasm.memory.grow.i32")
+    assert !custom_ir.contains("call i32 @fflush")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-freestanding-rt-judge")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        shard_test_write("$dir/custom_rt.ll", custom_ir)?
+        wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O2", "-Werror", "-Wno-override-module", "-c", "$dir/custom_rt.ll", "-o", "$dir/custom_rt.o"])?
+    }
+}
+
+/// Freestanding runtime TLS globals derive their model from `rt_tls_model(mode, target)` (via
+/// `push_rt_global_def` where `RT_SIGS` defines matching alignment, or explicit `tls` otherwise),
+/// staying plain `thread_local` on Wasm, Windows, and `Library`/`Shared`/`Resident` modes while
+/// adopting `initialexec` on ELF and Mach-O `Program` and `HostExport` modes.
+test "freestanding TLS globals use rt_tls_model across targets and modes" {
+    let pages = wasm_linear_memory_page_source()
+    let def_alloc: str = ""
+    push_freestanding_alloc_globals(mut def_alloc, pages)
+    assert def_alloc.contains("@__blood_wasm_errno = private thread_local global i32 0, align 4\n")
+    let ie_alloc: str = ""
+    push_freestanding_alloc_globals(mut ie_alloc, pages, "thread_local(initialexec)")
+    assert ie_alloc.contains("@__blood_wasm_errno = private thread_local(initialexec) global i32 0, align 4\n")
+
+    for (target, mode, want_tls) in [
+        (LlvmTarget.X86_64Linux, RtMode.Program, "thread_local(initialexec)"),
+        (LlvmTarget.X86_64Linux, RtMode.HostExport, "thread_local(initialexec)"),
+        (LlvmTarget.X86_64Linux, RtMode.Library, "thread_local"),
+        (LlvmTarget.X86_64Linux, RtMode.Shared, "thread_local"),
+        (LlvmTarget.X86_64Linux, RtMode.Resident, "thread_local"),
+        (LlvmTarget.Aarch64MacOs, RtMode.Program, "thread_local(initialexec)"),
+        (LlvmTarget.Aarch64MacOs, RtMode.HostExport, "thread_local(initialexec)"),
+        (LlvmTarget.X86_64Windows, RtMode.Program, "thread_local"),
+        (LlvmTarget.Wasm32Unknown, RtMode.Program, "thread_local"),
+        (LlvmTarget.Wasm32Unknown, RtMode.HostExport, "thread_local"),
+        (LlvmTarget.Wasm32Unknown, RtMode.Library, "thread_local"),
+        (LlvmTarget.Wasm32Wasi, RtMode.Program, "thread_local"),
+    ] {
+        let link = rt_visibility(mode)
+        let ir: str = ""
+        push_freestanding_globals(mut ir, target, mode, link, 65536u64, FreestandingExportFrame.Tracked, FreestandingHostExports.Anchored, pages)
+        push_freestanding_cell_and_arena(mut ir, target, link, mode, FreestandingExportFrame.Tracked, Option.None)
+        if want_tls == "thread_local(initialexec)" {
+            assert !ir.contains("thread_local global")
+        } else {
+            assert !ir.contains("thread_local(")
+        }
+        assert ir.contains("@__blood_fail = ${link}${want_tls} global %FailTrace zeroinitializer, align 8\n")
+        assert ir.contains("@__blood_export_err = ${link}${want_tls} global [${EXPORT_ERR_BYTES} x i8] zeroinitializer, align 16\n")
+        assert ir.contains("@__blood_export_jmp = ${link}${want_tls} global ptr null, align 8\n")
+        assert ir.contains("@$STEPS_LEFT_GLOBAL = ${link}${want_tls} global i64 -1, align 8\n\n")
+        assert ir.contains("@__blood_wasm_errno = private ${want_tls} global i32 0, align 4\n")
+        assert ir.contains("@__blood_dead_head = ${link}${want_tls} global ptr null, align 8\n")
+        assert ir.contains("@__blood_dead_len = private ${want_tls} global i64 0, align 8\n")
+        assert ir.contains("@__blood_dead_cap = private ${want_tls} global i64 0, align 8\n")
+        assert ir.contains("@__blood_dead_inline = private ${want_tls} global [${CELL_DROP_INLINE_CAP} x { [3 x i64], ptr }] zeroinitializer, align 8\n")
+        assert ir.contains("@__blood_draining = ${link}${want_tls} global i1 false, align 1\n")
+        let clone_stack = "@__blood_clone_head = private ${want_tls} global ptr null, align 4\n"
+        clone_stack.push("@__blood_clone_len = private ${want_tls} global i64 0, align 8\n")
+        clone_stack.push("@__blood_clone_cap = private ${want_tls} global i64 0, align 8\n")
+        clone_stack.push("@__blood_clone_inline = private ${want_tls} global [${CELL_DROP_INLINE_CAP} x { ptr, ptr }] zeroinitializer, align 4\n")
+        clone_stack.push("@__blood_cloning = private ${want_tls} global i1 false, align 1\n")
+        assert ir.contains(clone_stack)
+        assert ir.contains("@__blood_clone_heap_free = private ${want_tls} global ptr null, align 4\n")
+        assert ir.contains("@__blood_export_frame = ${link}${want_tls} global ptr null, align 8\n")
+    }
+}
+
+priv fn push_i128_bin_harness(mut harness: str, name: str, rhs: str) {
+    harness.push("define void @${name}(i64 %al, i64 %ah, i64 %bl, i64 %bh, ptr %out) \"wasm-export-name\"=\"${name}\" #0 {\nentry:\n")
+    harness.push("  %a0 = zext i64 %al to i128\n  %a1 = zext i64 %ah to i128\n  %a2 = shl i128 %a1, 64\n  %a = or i128 %a2, %a0\n")
+    harness.push("  %b0 = zext i64 %bl to i128\n  %b1 = zext i64 %bh to i128\n  %b2 = shl i128 %b1, 64\n  %b = or i128 %b2, %b0\n")
+    harness.push("  %r = ${rhs}\n  store i128 %r, ptr %out, align 8\n  ret void\n}\n")
+}
+
+priv fn wasm_i128_judge_script() -> str {
+    let js = "const fs = require('node:fs');\n"
+    js.push("const M128 = (1n << 128n) - 1n;\n")
+    js.push("const M64 = (1n << 64n) - 1n;\n")
+    js.push("const toS = (x) => BigInt.asIntN(128, x);\n")
+    js.push("const split = (x) => [BigInt.asIntN(64, x & M64), BigInt.asIntN(64, (x >> 64n) & M64)];\n")
+    js.push("const edge = [0n, 1n, 2n, 3n, 7n, M64 - 1n, M64, 1n << 64n, (1n << 64n) + 1n,\n")
+    js.push("  (1n << 127n) - 1n, 1n << 127n, (1n << 127n) + 1n, M128 - 1n, M128];\n")
+    js.push("let seed = 0x123456789abcdef1n;\n")
+    js.push("const next64 = () => {\n")
+    js.push("  seed ^= (seed << 13n) & M64;\n")
+    js.push("  seed ^= seed >> 7n;\n")
+    js.push("  seed ^= (seed << 17n) & M64;\n")
+    js.push("  return seed;\n")
+    js.push("};\n")
+    js.push("const nextBits = (bits) => {\n")
+    js.push("  const v = next64() | (next64() << 64n);\n")
+    js.push("  return bits === 128 ? v : (v & ((1n << BigInt(bits)) - 1n));\n")
+    js.push("};\n")
+    js.push("const widths = [32, 64, 96, 128];\n")
+    js.push("for (const path of process.argv.slice(2)) {\n")
+    js.push("  const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(path)), {}).exports;\n")
+    js.push("  const out = e.memory.grow(1) * 65536;\n")
+    js.push("  const dv = new DataView(e.memory.buffer);\n")
+    js.push("  const readU = () => dv.getBigUint64(out, true) | (dv.getBigUint64(out + 8, true) << 64n);\n")
+    js.push("  const checkPair = (a, b, tag) => {\n")
+    js.push("    const [al, ah] = split(a), [bl, bh] = split(b);\n")
+    js.push("    e.h_udiv(al, ah, bl, bh, out); if (readU() !== a / b) throw new Error(path + ' udiv ' + tag);\n")
+    js.push("    e.h_umod(al, ah, bl, bh, out); if (readU() !== a % b) throw new Error(path + ' umod ' + tag);\n")
+    js.push("    const sa = toS(a), sb = toS(b);\n")
+    js.push("    const wantQ = BigInt.asUintN(128, sa / sb), wantR = BigInt.asUintN(128, sa % sb);\n")
+    js.push("    if (a === (1n << 127n) && b === M128) {\n")
+    js.push("      e.h_sdiv_raw(al, ah, bl, bh, out); if (readU() !== wantQ) throw new Error(path + ' sdiv_raw ' + tag);\n")
+    js.push("      e.h_srem_raw(al, ah, bl, bh, out); if (readU() !== wantR) throw new Error(path + ' srem_raw ' + tag);\n")
+    js.push("    } else {\n")
+    js.push("      e.h_sdiv(al, ah, bl, bh, out); if (readU() !== wantQ) throw new Error(path + ' sdiv ' + tag);\n")
+    js.push("      e.h_srem(al, ah, bl, bh, out); if (readU() !== wantR) throw new Error(path + ' srem ' + tag);\n")
+    js.push("    }\n")
+    js.push("  };\n")
+    js.push("  for (const a of edge) for (const b of edge) { if (b !== 0n) checkPair(a, b, a + '/' + b); }\n")
+    js.push("  for (let i = 0; i < 2000; i++) {\n")
+    js.push("    const aw = widths[i & 3], bw = widths[(i >> 2) & 3];\n")
+    js.push("    checkPair(nextBits(aw), nextBits(bw) || 1n, 'r' + i);\n")
+    js.push("  }\n")
+    js.push("  for (const a of edge) {\n")
+    js.push("    const [al, ah] = split(a), sa = toS(a);\n")
+    js.push("    for (const sh of [0, 1, 7, 63, 64, 65, 127]) {\n")
+    js.push("      e.h_ashr(al, ah, sh, out);\n")
+    js.push("      if (readU() !== BigInt.asUintN(128, sa >> BigInt(sh))) throw new Error(path + ' ashr ' + a + '>>' + sh);\n")
+    js.push("    }\n")
+    js.push("    const fill = sa < 0n ? M128 : 0n;\n")
+    js.push("    for (const sh of [128, 129, 255, -1, -64, -2147483648]) {\n")
+    js.push("      e.h_ashr_raw(al, ah, sh, out);\n")
+    js.push("      if (readU() !== fill) throw new Error(path + ' ashr_raw ' + a + '>>' + sh);\n")
+    js.push("    }\n")
+    js.push("  }\n")
+    js.push("  for (const fn of ['h_udiv_raw', 'h_umod_raw', 'h_sdiv_raw', 'h_srem_raw']) {\n")
+    js.push("    let trapped = false;\n")
+    js.push("    try { e[fn](1n, 0n, 0n, 0n, out); } catch (err) { trapped = err instanceof WebAssembly.RuntimeError; }\n")
+    js.push("    if (!trapped) throw new Error(path + ' ' + fn + ' by 0 must trap');\n")
+    js.push("  }\n")
+    js.push("}\n")
+    js
+}
+
+test "wasm32 i128 division, remainder, and arithmetic shift libcalls match BigInt" {
+    let wasi_out = ""
+    push_wasi_weak_libc_fallbacks(mut wasi_out)
+    for sym in ["__udivti3", "__umodti3", "__divti3", "__modti3", "__ashrti3"] {
+        assert wasi_out.contains("define weak i128 @${sym}(")
+    }
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-i128")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let rt_ir = wasm_rt_input(.Library).emit_wasm_rt_ir()?
+        shard_test_write("$dir/rt.ll", rt_ir)?
+        let layout = shard_layout(.Wasm32Unknown)
+        let harness = "target datalayout = \"${layout}\"\ntarget triple = \"wasm32-unknown-unknown\"\n"
+        let div_ops = [("udiv", "udiv", "__udivti3"), ("umod", "urem", "__umodti3"), ("sdiv", "sdiv", "__divti3"), ("srem", "srem", "__modti3")]
+        for (_, _, sym) in div_ops {
+            harness.push("declare i128 @${sym}(i128, i128) nounwind\n")
+        }
+        harness.push("declare i128 @__ashrti3(i128, i32) nounwind\n")
+        harness.push("@llvm.used = appending global [10 x ptr] [ptr @h_udiv, ptr @h_umod, ptr @h_sdiv, ptr @h_srem, ptr @h_udiv_raw, ptr @h_umod_raw, ptr @h_sdiv_raw, ptr @h_srem_raw, ptr @h_ashr, ptr @h_ashr_raw], section \"llvm.metadata\"\n")
+        for (name, inst, sym) in div_ops {
+            push_i128_bin_harness(mut harness, "h_${name}", "${inst} i128 %a, %b")
+            push_i128_bin_harness(mut harness, "h_${name}_raw", "call i128 @${sym}(i128 %a, i128 %b)")
+        }
+        harness.push("define void @h_ashr(i64 %al, i64 %ah, i32 %sh, ptr %out) \"wasm-export-name\"=\"h_ashr\" #0 {\nentry:\n")
+        harness.push("  %a0 = zext i64 %al to i128\n  %a1 = zext i64 %ah to i128\n  %a2 = shl i128 %a1, 64\n  %a = or i128 %a2, %a0\n")
+        harness.push("  %s = zext i32 %sh to i128\n  %r = ashr i128 %a, %s\n  store i128 %r, ptr %out, align 8\n  ret void\n}\n")
+        harness.push("define void @h_ashr_raw(i64 %al, i64 %ah, i32 %sh, ptr %out) \"wasm-export-name\"=\"h_ashr_raw\" #0 {\nentry:\n")
+        harness.push("  %a0 = zext i64 %al to i128\n  %a1 = zext i64 %ah to i128\n  %a2 = shl i128 %a1, 64\n  %a = or i128 %a2, %a0\n")
+        harness.push("  %r = call i128 @__ashrti3(i128 %a, i32 %sh)\n  store i128 %r, ptr %out, align 8\n  ret void\n}\n")
+        harness.push("attributes #0 = { nounwind }\n")
+        shard_test_write("$dir/h.ll", harness)?
+        for (opt, tag) in [("-O0", "o0"), ("-O3", "o3")] {
+            for nm in ["rt", "h"] {
+                wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", opt.clone(), "-Werror", "-Wno-override-module", "-c", "$dir/$nm.ll", "-o", "$dir/${nm}_$tag.o"])?
+            }
+        }
+        for nm in ["rt", "h"] {
+            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O3", "-flto=thin", "-Werror", "-Wno-override-module", "-c", "$dir/$nm.ll", "-o", "$dir/${nm}_lto.o"])?
+        }
+        let wasm_ld = wasm_find_ld()
+        if std.os.linux() { assert wasm_ld != "" }
+        if wasm_ld != "" {
+            for tag in ["o0", "o3"] {
+                wasm_run_checked(wasm_ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576", "--export-memory", "$dir/h_$tag.o", "$dir/rt_$tag.o", "-o", "$dir/i128_$tag.wasm"])?
+                assert wasm_parse_binary(provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/i128_$tag.wasm")? })?.import_sections == 0
+            }
+            wasm_run_checked(wasm_ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576", "--lto-O3", "-O3", "--export-memory", "$dir/h_lto.o", "$dir/rt_lto.o", "-o", "$dir/i128_lto.wasm"])?
+            assert wasm_parse_binary(provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/i128_lto.wasm")? })?.import_sections == 0
+            let js_bin = wasm_find_js_runner()
+            if js_bin != "" {
+                shard_test_write("$dir/check_i128.cjs", wasm_i128_judge_script())?
+                wasm_run_checked(js_bin, ["$dir/check_i128.cjs", "$dir/i128_o0.wasm", "$dir/i128_o3.wasm", "$dir/i128_lto.wasm"])?
+            }
+        }
+    }
+}

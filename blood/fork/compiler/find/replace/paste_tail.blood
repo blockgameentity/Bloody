@@ -1,0 +1,944 @@
+/// Rightmost-tail classification, rendered-expression parsing, and paste-boundary grouping
+/// checks (`TailEnd` through `needs_paste_parens`) for `find --replace`.
+namespace blood.find;
+
+/// Rightmost unparenthesized leaf shape of a rendered expression whose parse depends on the
+/// immediately following continuation token:
+/// - `BareControl`: value-less `return` or `break` (`control_value` fails on `Tok.End` and
+///   absorbs any following token other than `}`, `;`, `,`, `)`, or newline).
+/// - `BareRecur`: argumentless `continue` or `recur` without `()` (`parse_control` calls
+///   `eat_punct(LParen)` without checking `!peek_newline`).
+/// - `BraceTry`: brace-headed `try { ... }` without `catch` (`parse_control` consumes `catch {`
+///   without checking `!peek_newline`).
+/// - `ElseLess`: `if` (including `else if` chains) without a final `else`, or `for` without
+///   `else` (`parse_control` consumes `else` without checking `!peek_newline`).
+/// - `IsRangeLit`: `is` pattern ending in an unparenthesized numeric (including signed) or char
+///   literal (`refuse_pat_range` rejects a following `..` / `..=`).
+/// - `IsBarePat`: `is` pattern ending in an unparenthesized, unbraced, argumentless `Name` or
+///   `Variant` (`parse_pat` consumes `{ ... }` when `braces` is true or `pat_fields_follow`).
+/// - `IsOther`: any other exposed `is` pattern (still vulnerable to a following single `|`
+///   or-pattern continuation in `parse_pat_mode`, regardless of newline).
+/// - `FailName` / `AssertName` / `ScopeName` / `ProvideName` / `BraceExprHead`: unescaped
+///   contextual `ExprHead` names (`fail`/`try`, `assert`, `scope`/`with_timeout`, `provide`, and
+///   brace heads).
+///   `ProvideName` wraps before any `{` even when `provably_no_struct` holds so same-line
+///   `if $x { a } { b }` cannot turn into `provide { a } { b }`.
+/// - `Applied`: type-argument list (`worker<u64>`) requiring `expr_type_args_follow` (and
+///   conservatively wrapping before newline-separated `(` even though `expr_word_primary` now
+///   checks `!peek_newline(c)`).
+/// - `Plain`: closed or continuation-independent rightmost leaf.
+@derive(Copy)
+priv enum TailEnd {
+    Plain
+    BareControl
+    BareRecur
+    BraceTry
+    ElseLess
+    IsRangeLit
+    IsBarePat
+    IsOther
+    FailName
+    AssertName
+    ScopeName
+    ProvideName
+    BraceExprHead
+    Applied
+}
+
+/// Rightmost unparenthesized tail classification of a rendered expression.
+/// `greedy` is true when the rightmost chain crosses an unparenthesized construct (`return e`,
+/// `break e`, `assert`, `fail`, `defer`, `errdefer`, any pipe closure including block-bodied
+/// `|x| { ... }` since `parse_closure` parses a full expression via `parse_expr_mode`, or any
+/// non-brace `try` operand including `try ({ ... })` since `parse_try_kind` checks `!LBrace`)
+/// that would absorb a trailing continuation (`..10`, `{ ... }`, or infix operators).
+/// `open_header` holds the span of the rightmost unparenthesized else-less `if`/`for`, `while`, or
+/// `match`, so `open_header_conflicts` can probe post-`}` lookahead with `blood.parse_control`.
+@derive(Copy)
+priv struct SurfaceTail {
+    priv greedy: bool
+    priv end: TailEnd
+    priv open_header: Option<blood.TextSpan>
+}
+
+priv fn pat_tail_end(t: blood.Surface, pid: blood.SurfacePatId, whole: str) -> TailEnd {
+    let cur = pid.index()
+    let limit = t.pats.len()
+    let steps: u64 = 0u64
+    while cur < limit && steps <= limit {
+        steps = steps + 1u64
+        let p = t.pats[cur]
+        if text_span_wrapped(whole, p.span) { return TailEnd.IsOther }
+        match p.kind {
+            blood.SurfacePatKind.Lit { spelling } => {
+                if spelling.len == 0u64 { return TailEnd.IsOther }
+                let b = spelling.byte(0u64)
+                return if (b >= '0' && b <= '9') || b == '-' || b == '\'' { TailEnd.IsRangeLit } else { TailEnd.IsOther }
+            }
+            blood.SurfacePatKind.Name { .. } => return TailEnd.IsBarePat
+            blood.SurfacePatKind.Variant { fields, rest, braced, .. } => {
+                return if !braced && !rest && fields.len() == 0u64 { TailEnd.IsBarePat } else { TailEnd.IsOther }
+            }
+            blood.SurfacePatKind.Or { alts } => {
+                if alts.len() == 0u64 { return TailEnd.IsOther }
+                cur = alts[alts.len() - 1u64].index()
+            }
+            blood.SurfacePatKind.Wildcard | blood.SurfacePatKind.Tuple { .. }
+            | blood.SurfacePatKind.Splice { .. } | blood.SurfacePatKind.QuoteVariant { .. } => return TailEnd.IsOther
+        }
+    }
+    TailEnd.IsOther
+}
+
+/// Classify a lexed word token when it is a contextual `blood.ExprHead` keyword.
+/// Exhaustive over `blood.ExprHead` so new expression heads fail to compile until classified.
+priv fn tok_expr_head_tail_end(tok: blood.Tok) -> TailEnd {
+    match tok {
+        blood.Tok.ExprHead { k } => match k {
+            blood.ExprHead.Fail | blood.ExprHead.Try => TailEnd.FailName
+            blood.ExprHead.Assert => TailEnd.AssertName
+            blood.ExprHead.Scope | blood.ExprHead.WithTimeout => TailEnd.ScopeName
+            blood.ExprHead.Provide => TailEnd.ProvideName
+            blood.ExprHead.All | blood.ExprHead.Race | blood.ExprHead.RaceOk
+            | blood.ExprHead.Fork | blood.ExprHead.Quote => TailEnd.BraceExprHead
+        }
+        _ => TailEnd.Plain
+    }
+}
+
+/// Classify `text[at..at+len]` when it spells a contextual `blood.ExprHead` keyword.
+priv fn expr_head_tail_end(text: str, at: u64, len: u64) -> TailEnd {
+    if len == 0u64 { return TailEnd.Plain }
+    tok_expr_head_tail_end(blood.token_word_kind(text, at, len))
+}
+
+priv fn surface_tail_kind(t: blood.Surface, id: blood.SurfaceExprId, whole: str) -> SurfaceTail {
+    let root = id.index()
+    let cur = root
+    let limit = t.exprs.len()
+    let steps: u64 = 0u64
+    let greedy = false
+    let end = TailEnd.Plain
+    let open_header: Option<blood.TextSpan> = .None
+    while cur < limit && steps <= limit {
+        steps = steps + 1u64
+        if cur != root && text_span_wrapped(whole, t.exprs[cur].span) { break }
+        match t.exprs[cur].kind {
+            blood.SurfaceExprKind.Return { value } | blood.SurfaceExprKind.Break { value } => match value {
+                .Some(v) => { greedy = true; cur = v.index() }
+                .None => { end = TailEnd.BareControl; break }
+            }
+            blood.SurfaceExprKind.Recur { args } => {
+                if args.len() == 0u64 {
+                    let sp = t.exprs[cur].span
+                    if match slice_span(whole, sp.lo.to_u64(), sp.hi.to_u64()) {
+                        .Some(seg) => last_non_ws_byte(seg) != ')'
+                        .None => true
+                    } {
+                        end = TailEnd.BareRecur
+                    }
+                }
+                break
+            }
+            blood.SurfaceExprKind.Assert { cond } => { greedy = true; cur = cond.index() }
+            blood.SurfaceExprKind.Fail { value } => { greedy = true; cur = value.index() }
+            blood.SurfaceExprKind.Defer { action, .. } | blood.SurfaceExprKind.Errdefer { action, .. } => {
+                greedy = true
+                cur = action.index()
+            }
+            blood.SurfaceExprKind.Closure { body: cbody, .. } => {
+                let clo = t.exprs[cur].span.lo.to_u64()
+                if clo < whole.len && whole.byte(clo) == '|' {
+                    greedy = true
+                    cur = cbody.index()
+                } else {
+                    break
+                }
+            }
+            blood.SurfaceExprKind.TryResult { operand } => {
+                let oidx = operand.index()
+                if oidx < limit && (!(t.exprs[oidx].kind is blood.SurfaceExprKind.Block) || text_span_wrapped(whole, t.exprs[oidx].span)) {
+                    greedy = true
+                    cur = oidx
+                } else {
+                    end = TailEnd.BraceTry
+                    break
+                }
+            }
+            blood.SurfaceExprKind.If { else_branch, .. } => match else_branch {
+                .Some(eb) => cur = eb.index()
+                .None => {
+                    end = TailEnd.ElseLess
+                    open_header = .Some(t.exprs[cur].span)
+                    break
+                }
+            }
+            blood.SurfaceExprKind.For { otherwise, .. } => {
+                if otherwise is .None {
+                    end = TailEnd.ElseLess
+                    open_header = .Some(t.exprs[cur].span)
+                }
+                break
+            }
+            blood.SurfaceExprKind.While { .. } | blood.SurfaceExprKind.Match { .. } => {
+                open_header = .Some(t.exprs[cur].span)
+                break
+            }
+            blood.SurfaceExprKind.Binary { rhs, .. } => cur = rhs.index()
+            blood.SurfaceExprKind.Default { fallback, .. } => cur = fallback.index()
+            blood.SurfaceExprKind.Assign { value, .. } => cur = value.index()
+            blood.SurfaceExprKind.Unary { operand, .. } => cur = operand.index()
+            blood.SurfaceExprKind.Move { value, .. } => cur = value.index()
+            blood.SurfaceExprKind.Let { body, .. } => {
+                if surface_same_span_idx(t, cur, body.index()) { cur = body.index() } else { break }
+            }
+            blood.SurfaceExprKind.Call { callee, args, .. } => {
+                if args.len() > 0u64 && (synthetic_call_surface(t, callee) || has_trailing_closure_byte_idx(t, cur, whole, '|')) {
+                    cur = args[args.len() - 1u64].value.index()
+                } else {
+                    break
+                }
+            }
+            blood.SurfaceExprKind.DotCall { args, .. } => {
+                if args.len() > 0u64 && has_trailing_closure_byte_idx(t, cur, whole, '|') {
+                    cur = args[args.len() - 1u64].value.index()
+                } else {
+                    break
+                }
+            }
+            blood.SurfaceExprKind.Is { pat, .. } => {
+                end = pat_tail_end(t, pat, whole)
+                break
+            }
+            blood.SurfaceExprKind.Path { name } => {
+                let cand = expr_head_tail_end(name, 0u64, name.len)
+                if !(cand is TailEnd.Plain) {
+                    let sp = t.exprs[cur].span
+                    if slice_span(whole, sp.lo.to_u64(), sp.hi.to_u64()) == Option.Some(name.clone()) {
+                        end = cand
+                    }
+                }
+                break
+            }
+            blood.SurfaceExprKind.Applied { .. } => { end = TailEnd.Applied; break }
+            blood.SurfaceExprKind.Lit { .. } | blood.SurfaceExprKind.Format { .. } | blood.SurfaceExprKind.TaggedFormat { .. }
+            | blood.SurfaceExprKind.Pinned { .. } | blood.SurfaceExprKind.Field { .. } | blood.SurfaceExprKind.Index { .. }
+            | blood.SurfaceExprKind.ByteSlice { .. } | blood.SurfaceExprKind.Provide { .. }
+            | blood.SurfaceExprKind.Hole { .. } | blood.SurfaceExprKind.Quote { .. }
+            | blood.SurfaceExprKind.Splice { .. } | blood.SurfaceExprKind.SpliceList { .. } | blood.SurfaceExprKind.QuoteRecord { .. }
+            | blood.SurfaceExprKind.SpliceField { .. } | blood.SurfaceExprKind.ImplicitVariant { .. } | blood.SurfaceExprKind.QuoteMatch { .. }
+            | blood.SurfaceExprKind.LetPat { .. } | blood.SurfaceExprKind.Construct { .. } | blood.SurfaceExprKind.Propagate { .. }
+            | blood.SurfaceExprKind.List { .. } | blood.SurfaceExprKind.Comprehension { .. }
+            | blood.SurfaceExprKind.Repeat { .. } | blood.SurfaceExprKind.Tuple { .. } | blood.SurfaceExprKind.Block { .. }
+            | blood.SurfaceExprKind.Try { .. }
+            | blood.SurfaceExprKind.TailLoop { .. }
+            | blood.SurfaceExprKind.Scope { .. } | blood.SurfaceExprKind.All { .. }
+            | blood.SurfaceExprKind.Race { .. } | blood.SurfaceExprKind.Fork { .. } | blood.SurfaceExprKind.WithTimeout { .. } => break
+        }
+    }
+    SurfaceTail { greedy, end, open_header }
+}
+
+/// Delegate `fail`/`try` operand-start checks to `blood.fail_is_name` (both share
+/// `prefix_expr_head_is_name`). Uses `hi: 4` to match `lex_next_tok`'s adjacency convention,
+/// not token length; `-=`/`|=` and operand `|| ->` stay conservatively wrapped.
+priv fn fail_next_is_name(next: blood.LexToken) -> bool {
+    let fail_tok = blood.LexToken {
+        text: "",
+        kind: blood.Tok.ExprHead { k: blood.ExprHead.Fail },
+        span: blood.TextSpan { lo: 0u32, hi: 4u32 },
+        newline: false,
+    }
+    blood.fail_is_name(blood.ParseCursor { tokens: [fail_tok, next.clone()], pos: 0u64, quote_depth: 0u32, pattern: false })
+}
+
+/// Delegate `assert` operand-start checks to `blood.assert_takes_operand`, using `hi: 4` to match
+/// `lex_next_tok`'s adjacency convention (`4` touching, `5` detached).
+priv fn assert_next_takes_operand(next: blood.LexToken) -> bool {
+    let assert_tok = blood.LexToken {
+        text: "",
+        kind: blood.Tok.ExprHead { k: blood.ExprHead.Assert },
+        span: blood.TextSpan { lo: 0u32, hi: 4u32 },
+        newline: false,
+    }
+    blood.assert_takes_operand(blood.ParseCursor { tokens: [assert_tok, next.clone()], pos: 0u64, quote_depth: 0u32, pattern: false })
+}
+
+/// Delegate `fail`/`try` operand-start checks to `blood.fail_is_name`. Leaves a 1-byte gap so
+/// detached `.Variant` stays an operand; adjacent token pasting is handled in `fill`.
+priv fn fail_head_rejected(first: blood.Tok) -> bool {
+    fail_next_is_name(blood.LexToken { text: "", kind: first, span: blood.TextSpan { lo: 5u32, hi: 5u32 }, newline: false })
+}
+
+priv fn applied_tail_rejected(next: blood.LexToken) -> bool {
+    // Kept conservatively even though `expr_word_primary` now checks `!peek_newline(c)`.
+    if next.newline && next.kind is blood.Tok.Punct { p: blood.Punct.LParen } { return true }
+    let z = blood.TextSpan { lo: 0u32, hi: 0u32 }
+    let lt = blood.LexToken { text: "", kind: blood.Tok.Punct { p: blood.Punct.Lt }, span: z, newline: false }
+    let ty = blood.LexToken { text: "T", kind: blood.Tok.Word, span: z, newline: false }
+    let gt = blood.LexToken { text: "", kind: blood.Tok.Punct { p: blood.Punct.Gt }, span: z, newline: false }
+    !blood.expr_type_args_follow(blood.ParseCursor { tokens: [lt, ty, gt, next.clone()], pos: 0u64, quote_depth: 0u32, pattern: false })
+}
+
+/// Whether the next non-trivia byte at `text[hi..]` can be absorbed by a greedy trailing operand
+/// (anything other than EOF or a hard closing/separating delimiter `)`, `]`, `}`, `,`, `;`).
+priv fn token_can_continue_greedy(text: str, hi: u64) -> bool {
+    if hi >= text.len { return false }
+    let next_i = skip_trivia_fwd(text, hi, text.len)
+    if next_i >= text.len { return false }
+    !match text.byte(next_i) {
+        ')' | ']' | '}' | ',' | ';' => true
+        _ => false
+    }
+}
+
+priv fn gates_require_parens(t: blood.Surface, id: blood.SurfaceExprId, whole: str, first: blood.Tok, gates: OuterGates) -> bool {
+    if gates.under_neg && ((first is blood.Tok.Punct { p: blood.Punct.Minus }) || (first is blood.Tok.Number)) { return true }
+    if gates.no_struct && surface_has_construct(t, id, whole) { return true }
+    if gates.no_range && surface_has_range(t, id, whole) { return true }
+    if gates.no_move_head && surface_starts_with_move(t, id, whole) { return true }
+    if gates.no_brace_head && (first is blood.Tok.Punct { p: blood.Punct.LBrace }) { return true }
+    if gates.no_question_head && (first is blood.Tok.Punct { p: blood.Punct.Question }) { return true }
+    if gates.fail_head && fail_head_rejected(first) { return true }
+    if gates.assert_head && !blood.assert_operand_start(first) { return true }
+    false
+}
+
+priv struct RenderedExpr { priv tree: blood.Surface, priv id: blood.SurfaceExprId, priv first: blood.Tok }
+
+/// Parse a rendered (hole-free) replacement snippet at `quote_depth = 0` so ordinary syntax
+/// disallowed inside `quote { ... }` (hoisted compound assignment `a[f()] += rhs`, `scope`/`all`/
+/// `race`/`fork`) is inspected directly instead of failing closed.
+priv fn parse_rendered_expr(whole: str) -> Option<RenderedExpr> {
+    try {
+        let tree = blood.Surface { ns: "", items: [], exprs: [], types: [], pats: [] }
+        let toks = blood.parse_lex(whole)?
+        let first = if toks.len() > 1u64 { toks[1u64].kind } else { blood.Tok.End }
+        let c = blood.ParseCursor { tokens: move toks, pos: 0, quote_depth: 0, pattern: false }
+        if blood.empty_body(c) { return Option<RenderedExpr>.None }
+        let block = blood.parse_braces(mut c, mut tree)?
+        if !(blood.peek_kind(c) is blood.Tok.End) { return Option<RenderedExpr>.None }
+        let blood.SurfaceExprKind.Block { stmts, tail } = tree.exprs[block.index()].kind else { return Option<RenderedExpr>.None }
+        let id: blood.SurfaceExprId = match (stmts.len(), tail) {
+            (0u64, Option.Some(v)) => v
+            (1u64, Option.None) => stmts[0]
+            _ => return Option<RenderedExpr>.None
+        }
+        Option<RenderedExpr>.Some(RenderedExpr { tree, id, first })
+    } catch { blood.Rejected { .. } => Option<RenderedExpr>.None }
+}
+
+priv fn needs_outer_parens(code: str, ctx: OuterCtx, gates: OuterGates) -> bool {
+    needs_outer_parens_at(code, ctx, gates, true)
+}
+
+priv fn needs_outer_parens_at(code: str, ctx: OuterCtx, gates: OuterGates, can_continue_greedy: bool) -> bool {
+    if ctx is OuterCtx.Free && gates_empty(gates) { return false }
+    if (gates.fail_head || gates.no_newline_head) && has_newline_before_token(code) { return true }
+    if wrapped(code) { return false }
+    let q_ctx = match ctx {
+        OuterCtx.Postfix { propagate } => propagate
+        OuterCtx.Coalesce { right } => !right
+        _ => false
+    }
+    if q_ctx && last_non_ws_byte(code) == '?' { return true }
+    let whole = stmts_source(code)
+    let .Some(rendered) = parse_rendered_expr(whole) else { return true }
+    let tree = rendered.tree
+    let id = rendered.id
+    let first = rendered.first
+    let kind = tree.exprs[id.index()].kind
+    if !gates_empty(gates) && gates_require_parens(tree, id, whole, first, gates) { return true }
+    if (ctx is OuterCtx.IsBase) && gates.no_struct && surface_ends_with_brace_expr(tree, id, whole) { return true }
+    let need_greedy = can_continue_greedy && (!(ctx is OuterCtx.Free) || gates.no_struct || gates.no_range)
+    if gates.no_bare_control || need_greedy {
+        let tail_info = surface_tail_kind(tree, id, whole)
+        if tail_info.end is TailEnd.BareControl { return true }
+        if need_greedy && tail_info.greedy { return true }
+    }
+    if atomic_surface(tree, id, whole) {
+        return match ctx {
+            OuterCtx.Postfix { propagate } => propagate && kind is blood.SurfaceExprKind.Propagate
+            OuterCtx.Unary { op } => if op is std.meta.UnOp.Neg {
+                (first is blood.Tok.Punct { p: blood.Punct.Minus })
+                    || (!(kind is blood.SurfaceExprKind.Lit) && (first is blood.Tok.Number))
+            } else { false }
+            OuterCtx.Condition | OuterCtx.Range | OuterCtx.Assert | OuterCtx.Free | OuterCtx.Index
+            | OuterCtx.Coalesce { .. } | OuterCtx.TryOperand | OuterCtx.IsBase | OuterCtx.Binary { .. } => false
+        }
+    }
+    match kind {
+        blood.SurfaceExprKind.Binary { op, .. } => {
+            let lc = blood.pratt_level(op)
+            match ctx {
+                OuterCtx.Postfix { .. } | OuterCtx.Unary { .. } => true
+                OuterCtx.Binary { op: pop, right } => {
+                    let lp = blood.pratt_level(pop)
+                    if right { lc <= lp } else { lc < lp || ((pop is std.meta.BinOp.Gt | std.meta.BinOp.Ge) && surface_holds_lt(tree, id)) }
+                }
+                OuterCtx.IsBase => lc < blood.PRATT_IS_LEVEL
+                OuterCtx.Condition | OuterCtx.Range | OuterCtx.Assert | OuterCtx.TryOperand
+                | OuterCtx.Coalesce { .. } | OuterCtx.Index | OuterCtx.Free => false
+            }
+        }
+        blood.SurfaceExprKind.Is { .. } => {
+            let lc = blood.PRATT_IS_LEVEL
+            match ctx {
+                OuterCtx.Postfix { .. } | OuterCtx.Unary { .. } => true
+                OuterCtx.Binary { op: pop, right } => {
+                    let lp = blood.pratt_level(pop)
+                    if right { lc <= lp } else { lc < lp }
+                }
+                OuterCtx.Condition | OuterCtx.Range | OuterCtx.Assert | OuterCtx.IsBase | OuterCtx.TryOperand
+                | OuterCtx.Coalesce { .. } | OuterCtx.Index | OuterCtx.Free => false
+            }
+        }
+        blood.SurfaceExprKind.Unary { op: cop, .. } => match ctx {
+            OuterCtx.Postfix { .. } => true
+            OuterCtx.Unary { op: pop } => pop is std.meta.UnOp.Neg && cop is std.meta.UnOp.Neg
+            OuterCtx.Condition | OuterCtx.Range | OuterCtx.Assert | OuterCtx.Binary { .. } | OuterCtx.IsBase
+            | OuterCtx.TryOperand | OuterCtx.Coalesce { .. } | OuterCtx.Index | OuterCtx.Free => false
+        }
+        blood.SurfaceExprKind.Default { .. } => match ctx {
+            OuterCtx.Postfix { .. } | OuterCtx.Unary { .. } | OuterCtx.Binary { .. }
+            | OuterCtx.IsBase | OuterCtx.TryOperand => true
+            OuterCtx.Coalesce { right } => !right
+            OuterCtx.Condition | OuterCtx.Range | OuterCtx.Assert | OuterCtx.Index | OuterCtx.Free => false
+        }
+        blood.SurfaceExprKind.Block { .. } => match ctx {
+            OuterCtx.Free | OuterCtx.Index => false
+            _ => true
+        }
+        blood.SurfaceExprKind.Move { .. } => match ctx {
+            OuterCtx.Postfix { .. } | OuterCtx.Unary { .. } | OuterCtx.Assert => true
+            OuterCtx.Condition | OuterCtx.Range | OuterCtx.Binary { .. } | OuterCtx.IsBase
+            | OuterCtx.TryOperand | OuterCtx.Coalesce { .. } | OuterCtx.Index | OuterCtx.Free => false
+        }
+        blood.SurfaceExprKind.Call { .. } | blood.SurfaceExprKind.DotCall { .. } | blood.SurfaceExprKind.Assign { .. }
+        | blood.SurfaceExprKind.Closure { .. } | blood.SurfaceExprKind.Provide { .. } | blood.SurfaceExprKind.Return { .. }
+        | blood.SurfaceExprKind.Hole { .. } | blood.SurfaceExprKind.Quote { .. } | blood.SurfaceExprKind.SpliceList { .. }
+        | blood.SurfaceExprKind.QuoteRecord { .. } | blood.SurfaceExprKind.SpliceField { .. } | blood.SurfaceExprKind.QuoteMatch { .. }
+        | blood.SurfaceExprKind.TryResult { .. } | blood.SurfaceExprKind.LetPat { .. }
+        | blood.SurfaceExprKind.Fail { .. } | blood.SurfaceExprKind.Let { .. } | blood.SurfaceExprKind.If { .. }
+        | blood.SurfaceExprKind.Match { .. } | blood.SurfaceExprKind.Try { .. } | blood.SurfaceExprKind.For { .. }
+        | blood.SurfaceExprKind.TailLoop { .. } | blood.SurfaceExprKind.While { .. } | blood.SurfaceExprKind.Recur { .. }
+        | blood.SurfaceExprKind.Break { .. } | blood.SurfaceExprKind.Assert { .. } | blood.SurfaceExprKind.Defer { .. }
+        | blood.SurfaceExprKind.Scope { .. } | blood.SurfaceExprKind.All { .. } | blood.SurfaceExprKind.Race { .. }
+        | blood.SurfaceExprKind.Fork { .. } | blood.SurfaceExprKind.WithTimeout { .. } | blood.SurfaceExprKind.Errdefer { .. }
+        | blood.SurfaceExprKind.Lit { .. } | blood.SurfaceExprKind.Format { .. } | blood.SurfaceExprKind.TaggedFormat { .. } | blood.SurfaceExprKind.Path { .. }
+        | blood.SurfaceExprKind.Pinned { .. } | blood.SurfaceExprKind.Field { .. } | blood.SurfaceExprKind.Index { .. }
+        | blood.SurfaceExprKind.ByteSlice { .. } | blood.SurfaceExprKind.Applied { .. } | blood.SurfaceExprKind.Splice { .. }
+        | blood.SurfaceExprKind.Construct { .. } | blood.SurfaceExprKind.Propagate { .. } | blood.SurfaceExprKind.List { .. }
+        | blood.SurfaceExprKind.Comprehension { .. } | blood.SurfaceExprKind.Repeat { .. } | blood.SurfaceExprKind.Tuple { .. }
+        | blood.SurfaceExprKind.ImplicitVariant { .. } => !(ctx is OuterCtx.Free)
+    }
+}
+
+priv fn ends_with_word(code: str, tail: u64, word: str) -> bool {
+    if tail < word.len { return false }
+    let start = tail - word.len
+    if start > 0u64 && is_ident_paste_byte(code.byte(start - 1u64)) { return false }
+    slice_span(code, start, tail) == Option.Some(word.clone())
+}
+
+priv fn lex_single_tok(seg: str) -> Option<blood.Tok> {
+    let toks: Vec<blood.LexToken> = try { blood.parse_lex(seg)? } catch { blood.Rejected { .. } => return Option.None }
+    if toks.len() > 0u64 { Option.Some(toks[0u64].kind) } else { Option.None }
+}
+
+/// Lex only the first non-trivia token at or after `text[hi..]` without scanning past it (so e.g.
+/// `}` before the closing `"` of an interpolation template never trips an unterminated string).
+/// Sets `span.lo = 4` when directly adjacent to `hi` and `5` otherwise, matching `fail_next_is_name`.
+/// Populates `text` with the ASCII word slice for `Tok.Word` (keeping `r#` on raw idents, and
+/// returning `Option.None` on non-ASCII `r#` idents via `scan_literal_end`).
+priv fn lex_next_tok(text: str, hi: u64, next_i: u64, has_nl: bool, adjacent_end: bool) -> Option<blood.LexToken> {
+    let span_lo: u32 = if adjacent_end && next_i == hi { 4u32 } else { 5u32 }
+    let sp = blood.TextSpan { lo: span_lo, hi: span_lo }
+    if next_i >= text.len {
+        return Option.Some(blood.LexToken { text: "", kind: blood.Tok.End, span: sp, newline: has_nl })
+    }
+    let b = text.byte(next_i)
+    if b >= 128u8 { return Option.None }
+    let tok_text = ""
+    let kind_opt: Option<blood.Tok> = if b == '"' {
+        Option.Some(blood.Tok.Quoted)
+    } else if b == '\'' {
+        Option.Some(blood.Tok.Char)
+    } else if b == '@' {
+        if next_i + 1u64 < text.len && text.byte(next_i + 1u64) == '#' { Option.Some(blood.Tok.Pin) }
+        else { Option.Some(blood.Tok.Punct { p: blood.Punct.At }) }
+    } else if b == '.' {
+        let end = if next_i + 1u64 < text.len && text.byte(next_i + 1u64) == '.' {
+            if next_i + 2u64 < text.len && text.byte(next_i + 2u64) == '.' { next_i + 3u64 } else { next_i + 2u64 }
+        } else { next_i + 1u64 }
+        match slice_span(text, next_i, end) { .Some(seg) => lex_single_tok(seg), .None => Option.None }
+    } else if b >= '0' && b <= '9' {
+        Option.Some(blood.Tok.Number)
+    } else if is_ascii_ident_byte(b) {
+        let j = next_i + 1u64
+        while j < text.len && is_ascii_ident_byte(text.byte(j)) { j = j + 1u64 }
+        if j == next_i + 1u64 && j < text.len && text.byte(j) == '"' && (b == 'b' || b == 'c' || b == 'r') {
+            Option.Some(if b == 'b' { blood.Tok.Bytes } else if b == 'c' { blood.Tok.CStr } else { blood.Tok.Quoted })
+        } else if j == next_i + 1u64 && j < text.len && b == 'r' && text.byte(j) == '#' {
+            let bytes: [u8] = text
+            if blood.raw_string_quote(bytes, next_i) != 0u64 {
+                Option.Some(blood.Tok.Quoted)
+            } else {
+                let wend = try { scan_literal_end(text, bytes, next_i, next_i)? ?? j }
+                    catch { blood.Rejected { .. } => return Option.None }
+                tok_text = slice_span(text, next_i, wend) ?? return Option.None
+                Option.Some(blood.Tok.Word)
+            }
+        } else {
+            match slice_span(text, next_i, j) {
+                .Some(seg) => {
+                    let got = lex_single_tok(seg)
+                    if got is .Some(blood.Tok.Word) { tok_text = move seg }
+                    got
+                }
+                .None => Option.None
+            }
+        }
+    } else {
+        let nb: u8 = if next_i + 1u64 < text.len { text.byte(next_i + 1u64) } else { 0u8 }
+        let two = (b == '=' && (nb == '=' || nb == '>'))
+            || (b == '-' && nb == '>')
+            || (b == '<' && (nb == '=' || nb == '<'))
+            || (b == '>' && (nb == '=' || nb == '>'))
+            || (b == '&' && nb == '&')
+            || (b == '|' && nb == '|')
+            || (b == '!' && nb == '=')
+            || (b == '?' && nb == '?')
+            || (b == ':' && nb == ':' && !(next_i + 2u64 < text.len && text.byte(next_i + 2u64) == '<'))
+            || (b == '/' && nb == '*')
+            || (b == '#' && nb == '[')
+        let end = if two { next_i + 2u64 } else { next_i + 1u64 }
+        match slice_span(text, next_i, end) { .Some(seg) => lex_single_tok(seg), .None => Option.None }
+    }
+    match kind_opt {
+        .Some(kind) => Option.Some(blood.LexToken { text: tok_text, kind, span: sp, newline: has_nl })
+        .None => Option.None
+    }
+}
+
+/// Advance past an escaped identifier (`r#<ident>`) or a Blood string, raw string, byte string,
+/// C string, or char literal starting at `bytes[i]` (with `start` the inclusive scan boundary for
+/// preceding-word-byte checks), reusing the compiler's own
+/// `compiler/syntax/parse/string/scan.blood` scanners.
+/// Skipping `r#<ident>` mirrors `lex_one` so a tagged string like `r#b"..."`, `r#c"..."`, or
+/// `r#r"..."` scans its opening `"` as a normal string instead of a `b`/`c`/`r` literal. Returns
+/// `Option.None` if `bytes[i]` does not open such a token, and fails with `blood.Rejected` on
+/// malformed/unterminated literals or non-ASCII escaped identifiers.
+priv fn scan_literal_end(text: str, bytes: [u8], i: u64, start: u64) -> Option<u64> fails { blood.Rejected } {
+    let n = bytes.len
+    let b = bytes[i]
+    let at_word_start = i == start || !blood.lex_word_byte(bytes[i - 1u64])
+    if b == 'r' && at_word_start && i + 2u64 < n && bytes[i + 1u64] == '#' {
+        let c2 = bytes[i + 2u64]
+        if c2 >= 128u8 { fail blood.parse_gap((i + 2u64).to_u32(), "expected ASCII identifier") }
+        if is_ascii_ident_byte(c2) && (c2 < '0' || c2 > '9') {
+            let j = i + 3u64
+            while j < n && is_ascii_ident_byte(bytes[j]) { j = j + 1u64 }
+            if j < n && bytes[j] >= 128u8 { fail blood.parse_gap(j.to_u32(), "expected ASCII identifier") }
+            return Option.Some(j)
+        }
+    }
+    if b == 'b' && i + 1u64 < n && bytes[i + 1u64] == '"' && at_word_start {
+        Option.Some(blood.bytes_scan_end(bytes, i)?)
+    } else if b == 'c' && i + 1u64 < n && bytes[i + 1u64] == '"' && at_word_start {
+        Option.Some(blood.cstr_scan_end(bytes, i)?)
+    } else if b == 'r' && at_word_start && blood.raw_string_quote(bytes, i) != 0u64 {
+        Option.Some(blood.raw_string_scan_end(bytes, i)?)
+    } else if b == '"' || b == '\'' {
+        Option.Some(blood.string_token_end(text, i, b)?)
+    } else {
+        Option.None
+    }
+}
+
+/// First byte past the balanced `{ ... }` block starting at `text[open]`, skipping `//` comments
+/// and all Blood string/char/raw/bytes/cstr literals. Returns `Option.None` on scan rejection or
+/// unmatched braces so callers can fail closed.
+priv fn scan_balanced_brace_end(text: str, open: u64) -> Option<u64> {
+    let bytes: [u8] = text
+    let n = bytes.len
+    if open >= n || bytes[open] != '{' { return Option.None }
+    let i = open + 1u64
+    let depth: u64 = 1u64
+    try {
+        while i < n && depth > 0u64 {
+            let b = bytes[i]
+            if b == '/' && i + 1u64 < n && bytes[i + 1u64] == '/' {
+                i = i + 2u64
+                while i < n && bytes[i] != 10u8 && bytes[i] != 13u8 { i = i + 1u64 }
+            } else if scan_literal_end(text, bytes, i, open + 1u64)? is .Some(end_i) {
+                if end_i <= i { return Option.None }
+                i = end_i
+            } else if b == '{' {
+                depth = depth + 1u64
+                i = i + 1u64
+            } else if b == '}' {
+                depth = depth - 1u64
+                i = i + 1u64
+            } else {
+                i = i + 1u64
+            }
+        }
+    } catch { blood.Rejected { .. } => return Option.None }
+    if depth == 0u64 { Option.Some(i) } else { Option.None }
+}
+
+/// Whether the byte at `at` starts a continuation that makes `pat_fields_follow` in
+/// `compiler/syntax/parse/pat.blood` treat a preceding brace block `{ ... }` as pattern fields:
+/// `&&`, `||`, `|`, `is`, or `{`. Over-approximates `is`/`|` without the parser's field-shape
+/// and `if`-condition context checks.
+priv fn starts_pat_fields_follow(s: str, at: u64) -> bool {
+    let n = s.len
+    if at >= n { return false }
+    let ab = s.byte(at)
+    ab == '{'
+        || ab == '|'
+        || (at + 1u64 < n && ab == '&' && s.byte(at + 1u64) == '&')
+        || (at + 1u64 < n && ab == 'i' && s.byte(at + 1u64) == 's'
+            && (at + 2u64 >= n || !blood.lex_word_byte(s.byte(at + 2u64))))
+}
+
+/// Whether `text[open]` opens a balanced `{ ... }` block followed (ignoring trivia/newlines, and
+/// continuing into `tail` when `text` ends right after the block) by `&&`, `||`, `|`, `is`, or
+/// `{` (matching `pat_fields_follow` in `compiler/syntax/parse/pat.blood`). Fails closed (`true`)
+/// on scanner rejection or unmatched EOF.
+priv fn brace_block_pat_fields_follow_with_tail(text: str, open: u64, tail: str) -> bool {
+    let .Some(i) = scan_balanced_brace_end(text, open) else { return true }
+    let after = skip_trivia_fwd(text, i, text.len)
+    if after < text.len { return starts_pat_fields_follow(text, after) }
+    if tail.len == 0u64 { return false }
+    let ta = skip_trivia_fwd(tail, 0u64, tail.len)
+    ta < tail.len && starts_pat_fields_follow(tail, ta)
+}
+
+priv fn brace_block_pat_fields_follow(text: str, open: u64) -> bool {
+    brace_block_pat_fields_follow_with_tail(text, open, "")
+}
+
+/// Conservative check for whether an `if` condition and `then`-branch `text[lo..hi]` can cause
+/// `if_cond_reads_constructors` (`compiler/syntax/parse/control.blood`) to return `true` (a
+/// depth-0 `{ ... }` block closing right before `is`, including the `then`-branch itself in
+/// `if c { 1 } is _`). Over-approximates by omitting the parser's `cannot_head` check and
+/// treating `..`, `...`, and `///` before `is` as dotted `is`. Fails closed (`true`) on invalid
+/// spans, malformed literals, unmatched delimiters, or reaching `hi` (or EOF after `{ ... }`)
+/// without confirming a non-`is` terminator.
+priv fn cond_may_read_constructors(text: str, lo: u64, hi: u64) -> bool {
+    let bytes: [u8] = text
+    let n = bytes.len
+    if hi < lo || hi > n { return true }
+    let i = lo
+    let depth: u64 = 0u64
+    let saw_tok = false
+    let prev_dot = false
+    try {
+        while i < hi {
+            let b = bytes[i]
+            if is_ascii_ws(b) {
+                i = i + 1u64
+            } else if b == '/' && i + 1u64 < hi && bytes[i + 1u64] == '/' {
+                i = i + 2u64
+                while i < hi && bytes[i] != 10u8 && bytes[i] != 13u8 { i = i + 1u64 }
+            } else if scan_literal_end(text, bytes, i, lo)? is .Some(end_i) {
+                if end_i <= i { return true }
+                saw_tok = true
+                prev_dot = false
+                i = end_i
+            } else if b == '(' || b == '[' {
+                depth = depth + 1u64
+                saw_tok = true
+                prev_dot = false
+                i = i + 1u64
+            } else if b == ')' || b == ']' || b == '}' {
+                if depth == 0u64 { return true }
+                depth = depth - 1u64
+                saw_tok = true
+                prev_dot = false
+                i = i + 1u64
+            } else if b == ';' && depth == 0u64 {
+                return false
+            } else if b == 'i' && depth == 0u64 && !prev_dot
+                && i + 1u64 < hi && bytes[i + 1u64] == 's'
+                && (i == lo || (bytes[i - 1u64] != '#' && bytes[i - 1u64] != '$'
+                    && !blood.lex_word_byte(bytes[i - 1u64])))
+                && (i + 2u64 >= hi || !blood.lex_word_byte(bytes[i + 2u64])) {
+                return false
+            } else if b == '{' {
+                if depth > 0u64 {
+                    depth = depth + 1u64
+                    saw_tok = true
+                    prev_dot = false
+                    i = i + 1u64
+                } else {
+                    if !saw_tok { return false }
+                    let .Some(end_i) = scan_balanced_brace_end(text, i) else { return true }
+                    let after = skip_trivia_fwd(text, end_i, n)
+                    if after >= n { return true }
+                    return after + 1u64 < n && bytes[after] == 'i' && bytes[after + 1u64] == 's'
+                        && (after + 2u64 >= n || !blood.lex_word_byte(bytes[after + 2u64]))
+                }
+            } else {
+                saw_tok = true
+                prev_dot = b == '.'
+                i = i + 1u64
+            }
+        }
+    } catch { blood.Rejected { .. } => return true }
+    true
+}
+
+@derive(Copy)
+priv struct TailNext {
+    priv bare_cont: bool
+    priv lparen: bool
+    priv lbrace: bool
+    priv pipe: bool
+    priv catch_brace: bool
+    priv else_kw: bool
+    priv range_op: bool
+    priv is_brace: bool
+    priv is_touching_lparen: bool
+    priv open_header_next: bool
+    priv provably_no_struct: bool
+}
+
+/// Classify the trailing ASCII word ending at `tail` (if not glued to a non-ASCII ident byte).
+/// Raw identifiers (`r#kw`) classify as `Tok.Word`, matching `compiler/syntax/parse/lex.blood`.
+priv fn trailing_word_tok(code: str, tail: u64) -> Option<blood.Tok> {
+    if tail == 0u64 || !is_ascii_ident_byte(code.byte(tail - 1u64)) { return .None }
+    let start = tail - 1u64
+    while start > 0u64 && is_ascii_ident_byte(code.byte(start - 1u64)) { start = start - 1u64 }
+    if start > 0u64 && is_ident_paste_byte(code.byte(start - 1u64)) { return .None }
+    let b0 = code.byte(start)
+    if start >= 2u64 && (b0 < '0' || b0 > '9')
+        && code.byte(start - 1u64) == '#' && code.byte(start - 2u64) == 'r'
+        && (start == 2u64 || !is_ident_paste_byte(code.byte(start - 3u64))) {
+        return .Some(blood.Tok.Word)
+    }
+    .Some(blood.token_word_kind(code, start, tail - start))
+}
+
+
+/// Cheap pre-lex gate mirroring [[tail_end_conflicts]] on the first non-trivia byte `nb`.
+priv fn tail_end_may_trigger(end: TailEnd, nb: u8, provably_no_struct: bool) -> bool {
+    match end {
+        TailEnd.FailName | TailEnd.AssertName | TailEnd.BareControl | TailEnd.Applied => true
+        TailEnd.BareRecur => nb == '('
+        TailEnd.BraceTry => nb == 'c'
+        TailEnd.ElseLess => nb == 'e'
+        TailEnd.IsRangeLit => nb == '.' || nb == '|'
+        TailEnd.IsBarePat => nb == '{' || nb == '|'
+        TailEnd.IsOther => nb == '|'
+        TailEnd.ScopeName => !provably_no_struct && (nb == '{' || nb == '(')
+        TailEnd.ProvideName => nb == '{'
+        TailEnd.BraceExprHead => !provably_no_struct && nb == '{'
+        TailEnd.Plain => false
+    }
+}
+
+/// Shared conflict predicate for `TailEnd`, used by both the prefilter and parsed-tail check.
+priv fn tail_end_conflicts(end: TailEnd, next: blood.LexToken, tn: TailNext) -> bool {
+    match end {
+        TailEnd.BareControl => tn.bare_cont
+        TailEnd.BareRecur => tn.lparen
+        TailEnd.BraceTry => tn.catch_brace
+        TailEnd.ElseLess => tn.else_kw
+        TailEnd.IsRangeLit => tn.range_op || tn.pipe
+        TailEnd.IsBarePat => tn.is_brace || tn.pipe
+        TailEnd.IsOther => tn.pipe
+        TailEnd.FailName => !fail_next_is_name(next) || (!tn.provably_no_struct && tn.lbrace)
+        TailEnd.AssertName => assert_next_takes_operand(next)
+        TailEnd.ScopeName => !tn.provably_no_struct && (tn.lbrace || tn.lparen)
+        TailEnd.ProvideName => tn.lbrace
+        TailEnd.BraceExprHead => !tn.provably_no_struct && tn.lbrace
+        TailEnd.Applied => applied_tail_rejected(next)
+        TailEnd.Plain => false
+    }
+}
+
+priv fn range_has_nl(s: str, lo: u64, hi: u64) -> bool {
+    if lo >= hi || hi > s.len { return false }
+    std.bytes.find_byte2(s, lo, hi, 10u8, 13u8) < hi
+}
+
+/// Probe whether `next` immediately after a trailing else-less `if`/`for`, `while`, or `match`
+/// span flips any parser lookahead past its closing `}` by re-parsing that span with
+/// `blood.parse_control` and `next` appended (plus a touching `(` when `is` is immediately
+/// followed by `(`, and a detached `Tok.End`). Fails closed on invalid spans, `u32` overflow,
+/// lex/parse rejection, or `parse_control` not stopping cleanly at `end_pos`. A trailing newline
+/// `|` and same-line `{` carry no body tokens after `next`, so `expr_line_prefix_at` and
+/// `provide_has_second_brace` (before `{ pat => ... }`) stay conservatively wrapped.
+priv fn open_header_conflicts(
+    sp: blood.TextSpan,
+    whole: str,
+    next: blood.LexToken,
+    is_touching_lparen: bool,
+) -> bool {
+    let .Some(seg) = slice_span(whole, sp.lo.to_u64(), sp.hi.to_u64()) else { return true }
+    let toks: Vec<blood.LexToken> = try { blood.parse_lex_for_parse(seg)? } catch {
+        blood.Rejected { .. } => return true
+    }
+    while toks.len() > 0u64 && (toks[toks.len() - 1u64].kind is blood.Tok.End) {
+        let _ = toks.pop() ?? break
+    }
+    let end_pos = toks.len()
+    if end_pos == 0u64 { return true }
+    let base_hi = toks[end_pos - 1u64].span.hi
+    if base_hi > std.u32.MAX - 8u32 { return true }
+    let gap: u32 = if next.span.lo == 4u32 && !next.newline { 0u32 } else { 1u32 }
+    let n_lo = base_hi + gap
+    let n_len: u32 = match next.kind {
+        blood.Tok.Context { k: blood.ContextWord.Is }
+        | blood.Tok.Punct { p: blood.Punct.And | blood.Punct.Or } => 2u32
+        _ => 1u32
+    }
+    let n_hi = n_lo + n_len
+    toks.push(blood.LexToken {
+        text: "",
+        kind: next.kind,
+        span: blood.TextSpan { lo: n_lo, hi: n_hi },
+        newline: next.newline,
+    })
+    let last_hi = if is_touching_lparen {
+        let p_hi = n_hi + 1u32
+        toks.push(blood.LexToken {
+            text: "",
+            kind: blood.Tok.Punct { p: blood.Punct.LParen },
+            span: blood.TextSpan { lo: n_hi, hi: p_hi },
+            newline: false,
+        })
+        p_hi
+    } else {
+        n_hi
+    }
+    let end_lo = last_hi + 1u32
+    toks.push(blood.LexToken {
+        text: "",
+        kind: blood.Tok.End,
+        span: blood.TextSpan { lo: end_lo, hi: end_lo },
+        newline: false,
+    })
+    let tree = blood.Surface { ns: "", items: [], exprs: [], types: [], pats: [] }
+    let c = blood.ParseCursor { tokens: move toks, pos: 0u64 }
+    try {
+        let _ = blood.parse_control(mut c, mut tree, false)?
+    } catch {
+        blood.Rejected { .. } => return true
+    }
+    c.pos != end_pos || (c.angle_tail is .Some)
+}
+
+/// Whether the rightmost unparenthesized leaf of `code` conflicts with the next token at `next`.
+priv fn tail_conflicts_with_next(code: str, next: blood.LexToken, tn: TailNext) -> bool {
+    if first_non_trivia_is_lparen(code) && wrapped(code) { return false }
+    let whole = stmts_source(code)
+    let .Some(rendered) = parse_rendered_expr(whole) else { return true }
+    let tail = surface_tail_kind(rendered.tree, rendered.id, whole)
+    if tn.open_header_next && tail.open_header is .Some(sp)
+        && open_header_conflicts(sp, whole, next, tn.is_touching_lparen) {
+        return true
+    }
+    tail_end_conflicts(tail.end, next, tn)
+}
+
+/// Core splice-boundary check taking the immediate byte to the left of `code` (`0` when absent or
+/// already separated by a synthesized `mut `/`move ` binder) and the suffix slice `right[right_lo..]`.
+priv fn needs_paste_parens_lr(prev: u8, right: str, right_lo: u64, right_tail: str, code: str, provably_no_struct: bool) -> bool {
+    if code.len == 0u64 { return false }
+    if prev != 0u8 {
+        let first = code.byte(0u64)
+        let pastes_left = (is_ident_paste_byte(prev)
+            && (is_ident_paste_byte(first) || first == '.' || first == '?' || first == '"'
+                || first == '\''
+                || (first == '/' && code.len > 1u64 && code.byte(1u64) == '/')))
+            || (prev == '|' && first == '|')
+            || (prev == '.' && first == '.')
+            || (prev == '/' && (first == '/' || first == '*'))
+            || (prev == '?' && first == '?')
+        if pastes_left { return true }
+    }
+    if right_lo < right.len {
+        let next = right.byte(right_lo)
+        let last = code.byte(code.len - 1u64)
+        let pastes_right = (is_ident_paste_byte(last) && (is_ident_paste_byte(next) || next == '"' || next == '\''))
+            || (next == '?' && last_non_ws_byte(code) == '?')
+            || (last == '>' && (next == '>' || next == '='))
+        if pastes_right { return true }
+        let (tail, code_nl, has_tok) = if code.contains("//") {
+            scan_trailing_trivia(code, code.len)
+        } else {
+            let t = skip_ws_bwd(code, code.len)
+            (t, range_has_nl(code, t, code.len), t > 0u64)
+        }
+        if !has_tok || tail == 0u64 { return false }
+        let last_b = code.byte(tail - 1u64)
+        let next_i = skip_trivia_fwd(right, right_lo, right.len)
+        if next_i >= right.len { return false }
+        let nb = right.byte(next_i)
+        let pipe_next = nb == '|' && !(next_i + 1u64 < right.len && right.byte(next_i + 1u64) == '|')
+        let tail_tok = trailing_word_tok(code, tail)
+        let maybe_bare = tail_tok is .Some(blood.Tok.Keyword { k: blood.Keyword.Return | blood.Keyword.Break })
+        let maybe_recur = tail_tok is .Some(blood.Tok.Keyword { k: blood.Keyword.Continue | blood.Keyword.Recur })
+        let word_end = match tail_tok { .Some(k) => tok_expr_head_tail_end(k), .None => TailEnd.Plain }
+        let maybe_head = tail_end_may_trigger(word_end, nb, provably_no_struct)
+        let maybe_applied = last_b == '>'
+        let maybe_close_brace = last_b == '}'
+        let range_next = nb == '.' && next_i + 1u64 < right.len && right.byte(next_i + 1u64) == '.'
+        let brace_next = nb == '{'
+        let paren_next = nb == '('
+        let maybe_is_range = range_next && (last_b == '\'' || is_ascii_ident_byte(last_b))
+        let maybe_is_brace = brace_next && is_ident_paste_byte(last_b)
+        let maybe_is_pipe = pipe_next && !(last_b == ')' && first_non_ws_byte(code) == '(' && wrapped(code))
+        let maybe_brace_kw = maybe_close_brace && (nb == 'c' || nb == 'e')
+        let maybe_open_header = maybe_close_brace && starts_pat_fields_follow(right, next_i)
+            && (code.contains("if") || code.contains("while")
+                || code.contains("for") || code.contains("match"))
+        let maybe_recur_call = maybe_recur && paren_next
+        if maybe_bare || maybe_head || maybe_applied || maybe_is_range || maybe_is_brace
+            || maybe_is_pipe || maybe_brace_kw || maybe_open_header || maybe_recur_call {
+            let has_nl = code_nl || range_has_nl(right, right_lo, next_i)
+            let .Some(ntok) = lex_next_tok(right, right_lo, next_i, has_nl, tail == code.len) else { return true }
+            let bare_cont = !ntok.newline && !(ntok.kind is blood.Tok.End | blood.Tok.Punct { p: blood.Punct.RBrace | blood.Punct.Semi | blood.Punct.Comma | blood.Punct.RParen })
+            let lparen = ntok.kind is blood.Tok.Punct { p: blood.Punct.LParen }
+            let lbrace = ntok.kind is blood.Tok.Punct { p: blood.Punct.LBrace }
+            let pipe = ntok.kind is blood.Tok.Punct { p: blood.Punct.Pipe }
+            let catch_brace = maybe_brace_kw && (ntok.kind is blood.Tok.Context { k: blood.ContextWord.Catch }) && {
+                let ac = skip_trivia_fwd(right, next_i + 5u64, right.len)
+                ac < right.len && right.byte(ac) == '{'
+            }
+            let else_kw = maybe_brace_kw && (ntok.kind is blood.Tok.Keyword { k: blood.Keyword.Else })
+            let range_op = ntok.kind is blood.Tok.Punct { p: blood.Punct.Range }
+            let is_brace = maybe_is_brace && lbrace && (!provably_no_struct || brace_block_pat_fields_follow_with_tail(right, next_i, right_tail))
+            let is_kw = ntok.kind is blood.Tok.Context { k: blood.ContextWord.Is }
+            let is_touching_lparen = is_kw
+                && next_i + 2u64 < right.len && right.byte(next_i + 2u64) == '('
+            let open_header_next = maybe_open_header && (lbrace || pipe || is_kw
+                || (ntok.kind is blood.Tok.Punct { p: blood.Punct.And | blood.Punct.Or }))
+            let tn = TailNext {
+                bare_cont, lparen, lbrace, pipe, catch_brace, else_kw,
+                range_op, is_brace, is_touching_lparen, open_header_next, provably_no_struct,
+            }
+            let bare_hit = maybe_bare && bare_cont
+            let head_hit = tail_end_conflicts(word_end, ntok, tn)
+            let applied_hit = maybe_applied && applied_tail_rejected(ntok)
+            let range_hit = maybe_is_range && range_op
+            let pipe_hit = maybe_is_pipe && pipe
+            let recur_hit = maybe_recur && lparen
+            if bare_hit || head_hit || applied_hit || range_hit || pipe_hit || is_brace
+                || catch_brace || else_kw || recur_hit || open_header_next {
+                return tail_conflicts_with_next(code, ntok, tn)
+            }
+        }
+    }
+    false
+}
+
+/// Whether splicing `code` over `text[lo..hi]` would paste adjacent tokens or cause an exposed
+/// rightmost tail to conflict with the next token in `text`.
+priv fn needs_paste_parens(text: str, lo: u64, hi: u64, code: str, provably_no_struct: bool, has_prefix: bool) -> bool {
+    let prev: u8 = if !has_prefix && lo > 0u64 && lo <= text.len { text.byte(lo - 1u64) } else { 0u8 }
+    needs_paste_parens_lr(prev, text, hi, "", code, provably_no_struct)
+}

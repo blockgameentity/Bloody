@@ -1,0 +1,262 @@
+/// The four ways arena memory could still leave the `provide { Arena }` block that owns it, each
+/// pinned here as refused: a helper that names no arena at all, a block lifted out of the block it
+/// was checked in, a trait op that fills a caller's `mut` formal, and a copied `mut` arena slice
+/// aliased behind one `noalias` pair or behind a live view of its storage. A single owner filling
+/// its own slice in place still passes, and a `needs { Arena }` helper still lends its caller a
+/// writable slice. The two rules whose decision is made past `check_body` — a block
+/// demoted out of its `provide { Arena }` block, and a write through a copy beside an unread
+/// sibling — are pinned at the driver's own stages in `compiler/check/w4_cp4_regressions_tests.blood`.
+namespace blood.own;
+
+pub const ASR_STD: str = "namespace p;\nfn std.slice.new<T>(len: u64, init: T) -> [T] needs { std.mem.Arena } = @intrinsic(\"region_slice_new\")\nfn f2(mut a: [u64], mut b: [u64]) { a[0] = 1u64; b[0] = 2u64 }\nstruct Row { s: str }\n"
+
+priv fn asr_verdict(src: str, want: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    compile_probe_closed("${ASR_STD}${src}", want)?.verdict
+}
+
+/// Whether the probe is accepted at all: a refusal and a gap both mean the compiler said no.
+priv fn asr_accepted(src: str, want: str) -> bool fails { std.Malformed, NotFound } {
+    try { asr_verdict(src, want)? == "accepted" } catch {
+        blood.Rejected { .. } => false
+        blood.Unsupported { .. } => false
+        std.Malformed { at } => fail std.Malformed { at }
+        NotFound {} => fail NotFound {}
+    }
+}
+
+test "arena soundness: a helper that names no arena cannot hand one back" {
+    // Its `[u32]` has no arena at all: no `provide { Arena }` is open, and no `needs { Arena }` lends one.
+    assert asr_verdict("fn leak() -> [u32] { std.slice.new<u32>(4, 99) }", ".leak")? == "check:service_wiring"
+    // Nor may a `provide { Arena }` caller adopt what it minted: the block's `Leave` never saw a
+    // loan on it, so the caller cannot be checked against a body the compiler refused.
+    let leak = "fn leak() -> [u32] { std.slice.new<u32>(4, 99) }\n"
+    let accepted = asr_accepted("${leak}fn bad() -> u64 { provide { std.mem.Arena } { let s: [u32] = leak()\n let _ = s[0]\n 0u64 } }", ".bad")?
+    assert !accepted
+}
+
+test "arena soundness: a block lifted out of its provide block cannot carry the allocation out" {
+    // The block type-checks inside the block (`in_region`), but the callee's `from { f }` keeps the
+    // splice gate shut, so it lowers to a closure of its own: no `Op.Enter`, no `needs` slot.
+    let take = "@inline fn take(f: || -> [u32] from { f }) -> [u32] from { f } { f() }\n"
+    assert asr_verdict("${take}fn bad() -> [u32] { provide { std.mem.Arena } { take(|| -> [u32] { std.slice.new<u32>(4, 99) }) } }", ".bad")? != "accepted"
+}
+
+/// The first operation matching `name` a service declares, as a layer op's caller reads it.
+priv fn asr_service_op(env: blood.Sigs, name: str) -> Option<blood.SigOp> {
+    for s in env.sigs {
+        if s.node is blood.SigNode.Service { ops } {
+            for o in ops { if o.name == name { return Option.Some(o.clone()) } }
+        }
+    }
+    Option.None
+}
+
+test "arena soundness: a layer op cannot fill a caller's mut formal from the arena and impl needs are banned" {
+    let bad = "trait Fill { fn fill(w: Self, mut out: [u64]); }\nstruct F {}\nimpl Fill for F { fn fill(w: Self, mut out: [u64]) needs { std.mem.Arena } { out = std.slice.new<u64>(4, 0) } }\n"
+    assert compile_probe_closed("${ASR_STD}${bad}", "")?.verdict == "resolve:old_syntax"
+    let t = "service Fill { fn fill(mut out: [u64]); }\nlayer Lay: Fill needs { std.mem.Arena } { fn fill(mut out: [u64]) { out = std.slice.new<u64>(4, 0) } }\n"
+    let p = compile_probe_closed("${ASR_STD}${t}", "")?
+    let facts = check_body_full(p.cfg, p.env, p.callees, Option<u32>.None)?
+    let Option.Some(fill) = asr_service_op(p.env, "fill") else { fail NotFound {} }
+    assert impl_op_unlisted_escape(fill, facts.facts.sig) is Option.Some
+}
+
+test "arena soundness: an impl op cannot declare needs { Arena }" {
+    let t = "trait Make { fn make(w: Self) -> [u64] }\nstruct M {}\nimpl Make for M { fn make(w: Self) -> [u64] needs { std.mem.Arena } { std.slice.new<u64>(4, 99) } }\n"
+    assert compile_probe_closed("${ASR_STD}${t}", "")?.verdict == "resolve:old_syntax"
+}
+
+test "arena soundness: a layer op cannot return arena storage its service op cannot name" {
+    // The layer's node states `needs { Arena }`, but the service op's callers read the op's rows:
+    // the returned slice holds the caller's arena the same way, and a layer op with no `from` row
+    // is refused exactly as an impl op is (neither may skip the check).
+    let t = "service Svc { fn make() -> [u64] }\nlayer Lay: Svc needs { std.mem.Arena } { fn make() -> [u64] { std.slice.new<u64>(4, 99) } }\n"
+    let p = compile_probe_closed("${ASR_STD}${t}", "")?
+    let facts = check_body_full(p.cfg, p.env, p.callees, Option<u32>.None)?
+    let make_row: u32 = for ri in 0..p.env.sigs.len() {
+        if p.env.sigs[ri].node is blood.SigNode.Service { ops } && ops.any(|o| o.name == "make") { break ri.to_u32() }
+    } else { fail NotFound {} }
+    let Option.Some(make) = asr_service_op(p.env, "make") else { fail NotFound {} }
+    let make_rows = match effective_op_from(p.env, make_row, make) { EffectiveFrom.Rows { rows } => rows, EffectiveFrom.Ambiguous { .. } => Vec.new<blood.SigFromRow>() }
+    assert impl_op_unlisted_borrow_rows(make_rows, facts.facts.sig) is Option.Some(SigLeak.Arena)
+}
+
+test "arena soundness: a copied mut arena slice cannot alias" {
+    // Two `mut` bindings of one allocation handed to one `noalias` pair.
+    assert asr_verdict("fn bad() -> u64 { provide { std.mem.Arena } { let a: [u64] = std.slice.new<u64>(4, 0)\n let b: [u64] = a\n f2(mut a, mut b)\n 0u64 } }", ".bad")? != "accepted"
+    // Writing one copy while a view of the other's element is live.
+    assert asr_verdict("fn bad() -> u64 { provide { std.mem.Arena } { let a: [u64] = std.slice.new<u64>(4, 0)\n let b: [u64] = a\n let v: view u64 = a[0]\n b[0] = 2u64\n let _ = v\n 0u64 } }", ".bad")? == "live_view"
+    // ... and through a field of an element, as `v.len` reads it.
+    assert asr_verdict("fn bad() -> u64 { provide { std.mem.Arena } { let a: [Row] = std.slice.new<Row>(2, Row { s: \"ab\" })\n let b: [Row] = a\n let v: view str = a[0].s\n b[0] = Row { s: \"other\" }\n let _ = v.len\n 0u64 } }", ".bad")? == "live_view"
+    // A single owner still fills its own slice in place.
+    assert asr_verdict("fn ok() -> u64 { provide { std.mem.Arena } { let a: [u64] = std.slice.new<u64>(4, 0)\n a[0] = 42u64\n a[0] } }", ".ok")? == "accepted"
+    // ... and a `needs { Arena }` helper hands a lent slice back for exactly that.
+    assert asr_verdict("fn scratch(n: u64) -> [u64] needs { std.mem.Arena } { std.slice.new<u64>(n, 0) }\nfn ok() -> u64 { provide { std.mem.Arena } { let a: [u64] = scratch(4u64)\n a[0] = 42u64\n a[0] } }", ".ok")? == "accepted"
+}
+
+test "arena soundness: a read sibling that opens no pair cannot suppress the live view" {
+    // `p.z` is read by the call and overlaps the lender `p` that `See.see(p)` reads, yet it holds
+    // a different arena slice from the one the write goes through (`b`, a copy of `p.x`): the pair
+    // rule opens no alias, so skipping on the overlap alone would swallow the write's `live_view`
+    // and let `clobber_copy` free `p.x[0].s` under `vs`.
+    let pair = "struct Pair { x: [Row], z: [u64] }\nfn see(p: Pair) -> view str from { p } { p.x[0].s }\nfn clobber_copy(mut b: [Row], z: [u64]) { b[0] = Row { s: \"x\" }\n let _ = z[0] }\n"
+    assert asr_verdict("${pair}fn bad() -> u64 { provide { std.mem.Arena } { let p: Pair = Pair { x: std.slice.new<Row>(2, Row { s: \"ab\" }), z: std.slice.new<u64>(2, 0) }\n let vs: view str = see(p)\n let b: [Row] = p.x\n clobber_copy(mut b, p.z)\n vs.len } }", ".bad")? == "live_view"
+}
+
+test "arena soundness: a layer op may bump the arena its body was lent and keep none of it" {
+    let bad = "trait Sum { fn sum(w: Self) -> u64; }\nstruct T { n: u64 }\nimpl Sum for T { fn sum(w: Self) -> u64 needs { std.mem.Arena } { let s: [u64] = std.slice.new<u64>(2, 7)\n s[0] + w.n } }\n"
+    assert compile_probe_closed("${ASR_STD}${bad}", "")?.verdict == "resolve:old_syntax"
+    let t = "service Sum { fn sum(n: u64) -> u64; }\nlayer SumLay: Sum needs { std.mem.Arena } { fn sum(n: u64) -> u64 { let s: [u64] = std.slice.new<u64>(2, 7)\n s[0] + n } }\n"
+    let p = compile_probe_closed("${ASR_STD}${t}", "")?
+    assert p.verdict == "accepted"
+    let facts = check_body_full(p.cfg, p.env, p.callees, Option<u32>.None)?
+    let Option.Some(sum) = asr_service_op(p.env, "sum") else { fail NotFound {} }
+    assert impl_op_unlisted_escape(sum, facts.facts.sig) is Option.None
+}
+
+priv fn asr_scratch(n: u64) -> [u64] needs { std.mem.Arena } { std.slice.new<u64>(n, 0u64) }
+
+priv service AsrFill { fn total(n: u64) -> u64 }
+
+priv layer AsrSum: AsrFill needs { std.mem.Arena } {
+    fn total(n: u64) -> u64 {
+        let s: [u64] = std.slice.new<u64>(2u64, 7u64)
+        s[0] + n
+    }
+}
+
+test "arena soundness: a bumped arena serves its frame and a layer op's body (runs)" {
+    let got = provide { std.mem.Arena } {
+        let xs: [u64] = asr_scratch(4u64)
+        xs[0] = 42u64
+        provide { AsrSum } { AsrFill.total(1u64) } + xs[0]
+    }
+    assert got == 50u64
+}
+
+test "arena soundness: rebinding a copy is no write, but writing through it still is" {
+    // `b = a` stores a handle and writes no arena memory; the element write after it goes through
+    // the allocation `v` views, so it is still a live view, on every turn of the loop.
+    assert asr_verdict("fn bad() -> u64 { provide { std.mem.Arena } { let a: [u64] = std.slice.new<u64>(4, 0)\n let b: [u64] = std.slice.new<u64>(4, 0)\n let i: u64 = 0u64\n while i < 2u64 { let v: view u64 = a[0]\n b = a\n b[0] = 2u64\n let _ = v\n i = i + 1u64 }\n 0u64 } }", ".bad")? == "live_view"
+    assert asr_verdict("fn ok() -> u64 { provide { std.mem.Arena } { let a: [u64] = std.slice.new<u64>(4, 0)\n let b: [u64] = std.slice.new<u64>(4, 0)\n let i: u64 = 0u64\n while i < 2u64 { let v: view u64 = a[0]\n b = a\n let _ = v\n i = i + 1u64 }\n b[0] } }", ".ok")? == "accepted"
+}
+
+test "arena soundness: a slice rebound on every loop turn writes no arena memory (runs)" {
+    // `le` names a fresh view of `buf` each turn: the store replaces which slice the slot holds and
+    // writes none of the allocation, so it is no write through a copy of `buf` (`check_opaque_conflict`).
+    let got = provide { std.mem.Arena } {
+        let buf: [u64] = std.slice.new<u64>(4u64, 0u64)
+        let acc: u64 = 0
+        for p in 0..3 {
+            buf[0] = p + 1
+            for n in 1..4 {
+                let le: [u64] = buf[0..n]
+                acc += le[0] * le.len
+            }
+        }
+        acc
+    }
+    assert got == 36u64
+}
+
+priv const ASR_JOIN_DEFS: str = """
+@derive(Copy)
+struct Part { data: [u64] }
+@derive(Copy)
+struct Pair { x: Part, y: Part }
+struct NcPart { data: [u64] }
+struct NcPair { x: NcPart, y: NcPart }
+@derive(Copy)
+struct GenPart<T> { data: [T] }
+@derive(Copy)
+struct GenPair<T> { x: GenPart<T>, y: GenPart<T> }
+struct SliceRow { s: str, data: [u64] }
+fn pair(x: Part, y: Part) -> Pair { Pair { x, y } }
+fn gen_pair<T>(x: GenPart<T>, y: GenPart<T>) -> GenPair<T> { GenPair<T> { x, y } }
+fn fresh() -> Part needs { std.mem.Arena } { Part { data: std.slice.new<u64>(1, 0) } }
+fn read2(a: [u64], b: [u64]) -> u64 { a.len + b.len }
+fn nc_read2(a: NcPart, b: NcPart) -> u64 { a.data.len + b.data.len }
+"""
+
+priv const ASR_JOIN_WR: str = """
+fn mut_p(mut a: Part, b: Part) { a.data[0] = b.data[0] }
+fn mut_s(mut a: [u64], b: [u64]) -> u64 {
+    a[0] = b[0]
+    a[0]
+}
+fn mut_s_rev(a: [u64], mut b: [u64]) -> u64 {
+    b[0] = a[0]
+    b[0]
+}
+fn move_p_wr(move p: Part) { p.data[0] = 99 }
+fn move_nc_wr(move p: NcPart) { p.data[0] = 99 }
+fn move_2_wr(a: Part, move b: Part) -> u64 {
+    b.data[0] = 99
+    a.data[0]
+}
+fn move_s_wr(move s: [u64]) { s[0] = 99 }
+fn keep_mut(mut s: [u64]) -> [u64] { s }
+"""
+
+priv const ASR_JOIN_INTR: str = """
+namespace std
+fn std.rt_slice_mut_at<T>(addr: u64) -> [T] = @intrinsic("rt_slice_mut_at")
+fn std.slice.split_at_mut<T>(mut xs: [T], mid: u64) -> ([T], [T]) = @intrinsic("slice_split_at_mut")
+namespace p
+"""
+
+test "arena soundness: inline if/match join of slice-bearing fields is accepted beside a live view (#2835)" {
+    let d = "${ASR_JOIN_DEFS}\n"
+    assert asr_verdict("${d}fn ok(flag: bool) -> Pair needs { std.mem.Arena } { let v = pair(fresh(), fresh())\n pair(v.x, if flag { v.x } else { v.y }) }", ".ok")? == "accepted"
+    assert asr_verdict("${d}fn ok(flag: bool) -> Pair needs { std.mem.Arena } { let v = pair(fresh(), fresh())\n pair(v.x, if flag { v.x } else { v.x }) }", ".ok")? == "accepted"
+    assert asr_verdict("${d}fn ok(flag: bool) -> Pair needs { std.mem.Arena } { let v = pair(fresh(), fresh())\n pair(v.x, match flag { true => v.x, false => v.y }) }", ".ok")? == "accepted"
+    assert asr_verdict("${d}fn ok(flag: bool) -> Pair needs { std.mem.Arena } { let v = pair(fresh(), fresh())\n pair(v.x, { let z = if flag { v.x } else { v.y }; z }) }", ".ok")? == "accepted"
+    assert asr_verdict("${d}fn ok(flag: bool, mut s: [u64], mut t: [u64]) -> u64 { read2(s, if flag { s } else { t }) }", ".ok")? == "accepted"
+    assert asr_verdict("${d}fn ok(flag: bool, mut v: Pair) -> Pair { pair(v.x, if flag { v.x } else { v.y }) }", ".ok")? == "accepted"
+    assert asr_verdict("${d}fn ok<T>(flag: bool, mut v: GenPair<T>) -> GenPair<T> { gen_pair<T>(v.x, if flag { v.x } else { v.y }) }", ".ok")? == "accepted"
+    assert asr_verdict("${d}fn ok(flag: bool, mut v: NcPair) -> u64 { nc_read2(v.x, if flag { v.x } else { v.y }) }", ".ok")? == "accepted"
+    assert asr_verdict("${d}fn ok(flag: bool, mut s: [u64], mut t: [u64]) -> u64 { let v: view u64 = s[0]\n let y = if flag { s } else { t }\n v + y.len }", ".ok")? == "accepted"
+    assert asr_verdict("${d}fn ok(mut s: [u64]) -> u64 { let a = s\n let v: view u64 = s[0]\n let b = move a\n v + b.len }", ".ok")? == "accepted"
+    assert asr_verdict("${d}fn ok(mut s: [u64]) -> u64 { let r = SliceRow { s: \"hi\", data: s }\n let v: view u64 = s[0]\n let q = move r\n v + q.s.len + q.data.len }", ".ok")? == "accepted"
+}
+
+test "arena soundness: mut and writing-move aliasing across inline if joins stays rejected (#2835)" {
+    let d = "${ASR_JOIN_DEFS}\n${ASR_JOIN_WR}\n"
+    assert asr_verdict("${d}fn bad(flag: bool) needs { std.mem.Arena } { let v = Pair { x: fresh(), y: fresh() }\n mut_p(mut v.x, if flag { v.x } else { v.y }) }", ".bad")? == "aliased_call_arguments"
+    assert asr_verdict("${d}fn bad(flag: bool, mut s: [u64], mut t: [u64]) -> u64 { mut_s(mut s, if flag { s } else { t }) }", ".bad")? == "aliased_call_arguments"
+    assert asr_verdict("${d}fn bad(flag: bool, mut s: [u64], mut t: [u64]) -> u64 { mut_s_rev(if flag { s } else { t }, mut s) }", ".bad")? == "aliased_call_arguments"
+    assert asr_verdict("${d}fn bad(flag: bool, mut s: [u64], mut t: [u64]) -> u64 { read2(s, if flag { keep_mut(mut s) } else { t }) }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(flag: bool, mut s: [u64], mut t: [u64]) -> u64 { read2(s, if flag { s[0] = 1\n s } else { t }) }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(flag: bool, mut s: [u64], mut t: [u64]) -> u64 { let v: view u64 = s[0]\n let y = if flag { s } else { t }\n y[0] = 1\n v }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(flag: bool, mut s: [u64], mut t: [u64]) -> u64 { let v: view u64 = s[0]\n let y = if flag { s } else { t }\n let m = keep_mut(mut y[0..1])\n m[0] = 1\n v }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(flag: bool, mut s: [u64], mut t: [u64]) -> u64 { let v: view u64 = s[0]\n move_p_wr(Part { data: if flag { s } else { t } })\n v }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(flag: bool, mut s: [u64], mut t: [u64]) -> u64 { let v: view u64 = s[0]\n move_nc_wr(NcPart { data: if flag { s } else { t } })\n v }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(flag: bool, mut s: [u64], mut t: [u64]) -> u64 { let a = Part { data: s }\n move_2_wr(a, Part { data: if flag { s } else { t } }) }", ".bad")? == "aliased_call_arguments"
+    assert asr_verdict("${d}fn bad(flag: bool, mut s: [u64], mut t: [u64], g: fn(move Part) -> u64) -> u64 { let v: view u64 = s[0]\n let n = g(Part { data: if flag { s } else { t } })\n v + n }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(mut s: [u64]) -> u64 { let a = s\n let v: view u64 = s[0]\n let b = move a\n move_s_wr(move b)\n v }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(mut s: [u64]) -> u64 { let a = s\n let v: view u64 = s[0]\n let b = move a\n b[0] = 1\n v }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(mut s: [u64]) -> u64 { let r = SliceRow { s: \"hi\", data: s }\n let v: view u64 = s[0]\n let q = move r\n q.data[0] = 1\n v }", ".bad")? == "live_view"
+}
+
+test "arena soundness: direct borrow overlap, active mut loans, and split/scoped-cell joins (#2835)" {
+    let d = "${ASR_JOIN_DEFS}\n${ASR_JOIN_WR}\n${ASR_JOIN_INTR}\n"
+    assert asr_verdict("${d}fn bad(mut s: [u64]) -> u64 { let a = s\n let v: view u64 = a[0]\n let b = move a\n v + b.len }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(mut s: [u64]) -> u64 { let p = Part { data: s }\n let v: view [u64] = p.data\n let q = move p\n v.len + q.data.len }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(mut s: [u64]) -> u64 { let r = SliceRow { s: \"hi\", data: s }\n let v: view str = r.s\n let q = move r\n v.len + q.data.len }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(mut s: [u64]) -> u64 { let a = s\n let m: [u64] = keep_mut(mut s[0..1])\n let b = move a\n m[0] = 1\n b.len }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(flag: bool, mut s: [u64], mut t: [u64]) -> u64 { let m: [u64] = keep_mut(mut s[0..1])\n let y = if flag { s } else { t }\n m[0] = 1\n y.len }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(flag: bool, mut s: [u64], mut t: [u64]) -> (view u64, [u64]) { let v: view u64 = s[0]\n (v, if flag { s } else { t }) }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(flag: bool) -> [u64] { provide { std.mem.Arena } { let a: [u64] = std.slice.new<u64>(1, 0)\n let b: [u64] = std.slice.new<u64>(1, 0)\n if flag { a } else { b } } }", ".bad")? == "region_escape_return"
+    assert asr_verdict("${d}fn bad(flag: bool, mut t: [u64]) -> [u64] { provide { std.mem.Arena } { let a: [u64] = std.slice.new<u64>(1, 0)\n if flag { a } else { t } } }", ".bad")? == "region_escape_return"
+    assert asr_verdict("${d}fn bad(flag: bool, at: u64, mut t: [u64]) -> [u64] from { t } { let c: [u64] = std.rt_slice_mut_at<u64>(at)\n if flag { c } else { t } }", ".bad")? == "view_escapes"
+    assert asr_verdict("${d}fn bad(flag: bool, mut out: [u64], mut t: [u64]) { provide { std.mem.Arena } { let a: [u64] = std.slice.new<u64>(1, 0)\n out = if flag { a } else { t } } }", ".bad")? == "region_escape_return"
+    assert asr_verdict("${d}fn bad(flag: bool, mut s: [u64], mut t: [u64]) -> [u64] from { t } { if flag { s } else { t } }", ".bad")? == "view_escapes"
+    // Indexed writes hit `check_store_reaches_opaque`; indexed moves stay refused at type check.
+    assert asr_verdict("${d}fn bad(flag: bool, mut xs: [[u64]], mut t: [u64]) -> u64 { let ys = xs\n let v: view [u64] = ys[0]\n xs[0] = if flag { ys[0] } else { t }\n v.len }", ".bad")? == "live_view"
+    assert asr_verdict("${d}fn bad(mut xs: [SliceRow]) -> u64 { let ys = xs\n let v: view str = ys[0].s\n let q = move xs[0]\n v.len + q.data.len }", ".bad")? == "check:move_from_index"
+    assert asr_verdict("${d}fn bad(mut xs: [NcPart]) -> u64 { let ys = xs\n let v: view u64 = ys[0].data[0]\n let q = move xs[0]\n v + q.data.len }", ".bad")? == "check:move_from_index"
+    assert asr_verdict("${d}fn ok(flag: bool, mut s: [u64]) -> u64 { let (lo, hi) = std.slice.split_at_mut<u64>(mut s, 1)\n read2(lo, if flag { lo } else { hi }) }", ".ok")? == "accepted"
+    assert asr_verdict("${d}fn bad(flag: bool, mut s: [u64]) -> u64 { let (lo, hi) = std.slice.split_at_mut<u64>(mut s, 1)\n mut_s(mut lo, if flag { lo } else { hi }) }", ".bad")? == "aliased_call_arguments"
+    assert asr_verdict("${d}fn ok(flag: bool, at: u64, mut t: [u64]) -> u64 { let c: [u64] = std.rt_slice_mut_at<u64>(at)\n read2(c, if flag { c } else { t }) }", ".ok")? == "accepted"
+    assert asr_verdict("${d}fn bad(flag: bool, at: u64, mut t: [u64]) -> u64 { let c: [u64] = std.rt_slice_mut_at<u64>(at)\n let v: view u64 = c[0]\n let y = if flag { c } else { t }\n y[0] = 1\n v }", ".bad")? == "live_view"
+}

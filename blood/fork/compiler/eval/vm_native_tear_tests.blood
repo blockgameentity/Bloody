@@ -1,0 +1,1455 @@
+/// The VM-vs-native immune system. A tear tape draws typed Blood programs: four integer types with
+/// checked, wrapping, shift and bit ops, casts, comparisons, short-circuit logic, if/else, match
+/// on a payload enum with guards, for and while loops with break, continue and loop-carried
+/// state, Vec push/pop/truncate/slice/index, str bytes, struct fields, a capturing closure, ?
+/// and ?? propagation and folded consts. Each program runs three ways: on the BIR VM, as a real
+/// clang Release binary (-O3) under BLOOD_RT_SCRUB=1 and BLOOD_RT_NOCACHE=1, and in the
+/// reference model written here, and all three must answer the same bits or the same trap.
+/// One sweep stages once, closes once and builds one binary that picks its case from argv. A second
+/// batch walks the SSO string boundary (0, 1, 2, 22, 23, 24 and 56 bytes) through a `view str` pass,
+/// a slice, a push and both `Option<str>` arms, and calls a function whose four returns each drop a
+/// different set of owned `str`/`Vec` locals through one cleanup epilogue.
+namespace blood.eval;
+
+/// The integer types a generated program computes in.
+@derive(Copy)
+pub enum GTy { U64, I64, U32, I32 }
+
+/// A binary operator: checked, unless it says it wraps.
+@derive(Copy)
+pub enum GOp { Add, Sub, Mul, Div, Rem, And, Or, Xor, Shl, Shr, WrapAdd, WrapMul }
+
+@derive(Copy)
+pub enum GRel { Lt, Le, Eq, Ne }
+
+/// One expression node; children index GProg.nodes. Integer nodes carry their type, and a U64
+/// Var's slot names a0, a1, i (loop index or closure parameter), p.x, p.y or cap.
+@derive(Copy)
+pub enum GNode {
+    Lit { ty: GTy, bits: u64 }
+    Var { ty: GTy, slot: u64 }
+    Konst { ty: GTy }
+    Bin { ty: GTy, op: GOp, l: u32, r: u32 }
+    Neg { ty: GTy, x: u32 }
+    Cast { from: GTy, to: GTy, x: u32 }
+    If { ty: GTy, c: u32, t: u32, f: u32 }
+    Truth { b: bool }
+    Cmp { ty: GTy, rel: GRel, l: u32, r: u32 }
+    All { l: u32, r: u32 }
+    Any { l: u32, r: u32 }
+    Not { x: u32 }
+    Len
+    At { i: u32 }
+    Byte { i: u32 }
+    Look { x: u32 }
+    Chk { x: u32 }
+    Shape { sel: u32, x: u32, y: u32 }
+}
+
+/// One statement, which is one tape step: tear deletes, zeroes and swaps whole statements.
+@derive(Copy)
+pub enum GStmt {
+    Set { ty: GTy, slot: u64, e: u32 }
+    When { c: u32, ty: GTy, slot: u64, t: u32, f: u32 }
+    For { n: u64, skip: u32, stop: u32, slot: u64, e: u32 }
+    While { n: u64, slot: u64, e: u32 }
+    Push { e: u32 }
+    Pop { slot: u64 }
+    Trunc { e: u32 }
+    Slice { l: u32, r: u32 }
+    Apply { cap: u32, body: u32, slot: u64 }
+}
+
+pub struct GProg { nodes: Vec<GNode>, stmts: Vec<GStmt> }
+
+/// The names a node may read: the loop index or closure parameter i, the closure's cap, the case's own locals.
+@derive(Copy)
+pub struct GScope { i: bool, cap: bool, outer: bool }
+
+/// What one run answered: the bits, a trap by the runtime's own name, or why it ran nowhere.
+pub enum GOut { Value { bits: u64 }, Trapped { name: str }, Missing { why: str } }
+
+pub const G_DEPTH: u64 = 3
+pub const G_CASES: u64 = 48
+pub const G_SEED: u64 = 4242
+pub const G_STEPS: u64 = 6
+pub const G_U64: [u64; 10] = [0, 1, 2, 3, 7, 63, 64, 255, 4294967296, 18446744073709551615]
+pub const G_I64: [i64; 9] = [0, 1, -1, 2, -7, 63, 64, -9223372036854775808, 9223372036854775807]
+pub const G_U32: [u32; 8] = [0, 1, 2, 7, 31, 32, 255, 4294967295]
+pub const G_I32: [i32; 9] = [0, 1, -1, 2, -7, 31, 32, -2147483648, 2147483647]
+
+/// The lengths the SSO ladder walks: empty, the two smallest, both sides of the 23-byte inline
+/// boundary, and one well past it.
+pub const G_LEN: [u64; 7] = [0, 1, 2, 22, 23, 24, 56]
+
+/// How many cases each half of the string batch (`s` and `r`) adds.
+pub const G_LN: u64 = 7
+
+/// The generated program's consts, folded by the compiler we build with: the generated header spells the same expressions.
+pub const G_TEXT: str = "immune-system"
+pub const G_KU64: u64 = (1u64 << 40u64) ^ 48879u64
+pub const G_KI64: i64 = 3i64 - 7i64 * 11i64
+pub const G_KU32: u32 = 4000000000u32 / 7u32
+pub const G_KI32: i32 = -2147483647i32 + 12i32 % 5i32
+
+priv fn g_signed(ty: GTy) -> bool { ty is GTy.I64 || ty is GTy.I32 }
+priv fn g_width(ty: GTy) -> u64 { if ty is GTy.U64 || ty is GTy.I64 { 64 } else { 32 } }
+priv fn g_mask(ty: GTy) -> u64 { if g_width(ty) == 64 { std.u64.MAX } else { 4294967295 } }
+priv fn g_min(ty: GTy) -> i64 { if ty is GTy.I64 { std.i64.MIN } else { -2147483648 } }
+priv fn g_of(k: u64) -> GTy { match k { 0 => GTy.U64, 1 => GTy.I64, 2 => GTy.U32, _ => GTy.I32 } }
+priv fn g_ix(ty: GTy) -> u64 { match ty { GTy.U64 => 0, GTy.I64 => 1, GTy.U32 => 2, GTy.I32 => 3 } }
+
+/// The signed value of bits at ty's width.
+priv fn g_sx(ty: GTy, bits: u64) -> i64 {
+    if ty is GTy.I32 && bits & 2147483648 != 0 { (bits | 18446744069414584320).to_i64() } else { bits.to_i64() }
+}
+
+
+priv fn g_add(mut p: GProg, n: GNode) -> u32 { p.nodes.push(n); (p.nodes.len() - 1).to_u32() }
+
+priv fn g_lit(mut t: std.Tape, ty: GTy) -> u64 {
+    match ty {
+        GTy.U64 => G_U64[t.pick(10)]
+        GTy.I64 => G_I64[t.pick(9)].to_u64()
+        GTy.U32 => G_U32[t.pick(8)].to_u64()
+        GTy.I32 => G_I32[t.pick(9)].to_u64() & 4294967295
+    }
+}
+
+priv fn g_op(mut t: std.Tape) -> GOp {
+    match t.pick(12) {
+        0 => GOp.Add, 1 => GOp.Sub, 2 => GOp.Mul, 3 => GOp.Div, 4 => GOp.Rem, 5 => GOp.And
+        6 => GOp.Or, 7 => GOp.Xor, 8 => GOp.Shl, 9 => GOp.Shr, 10 => GOp.WrapAdd, _ => GOp.WrapMul
+    }
+}
+
+priv fn g_rel(mut t: std.Tape) -> GRel { match t.pick(4) { 0 => GRel.Lt, 1 => GRel.Le, 2 => GRel.Eq, _ => GRel.Ne } }
+
+/// A local of ty the scope sees, or a literal when it sees none.
+priv fn g_var(mut t: std.Tape, s: GScope, ty: GTy) -> GNode {
+    let slots: Vec<u64> = if s.outer { if ty is GTy.U64 { [0, 1, 3, 4] } else { [0, 1] } } else { [] }
+    if ty is GTy.U64 && s.i { slots.push(2) }
+    if ty is GTy.U64 && s.cap { slots.push(5) }
+    if slots.len() == 0 { return GNode.Lit { ty, bits: g_lit(mut t, ty) } }
+    GNode.Var { ty, slot: slots[t.pick(slots.len())] }
+}
+
+priv fn g_int(mut p: GProg, mut t: std.Tape, s: GScope, ty: GTy, depth: u64) -> u32 {
+    let kinds: u64 = if depth >= G_DEPTH { 3 } else if ty is GTy.U64 { 13 } else { 7 }
+    let d = depth + 1
+    let n: GNode = match t.pick(kinds) {
+        0 => GNode.Lit { ty, bits: g_lit(mut t, ty) }
+        1 => g_var(mut t, s, ty)
+        2 => GNode.Konst { ty }
+        3 => { let op = g_op(mut t); let l = g_int(mut p, mut t, s, ty, d); let r = g_int(mut p, mut t, s, ty, d); GNode.Bin { ty, op, l, r } }
+        4 => {
+            let x = g_int(mut p, mut t, s, ty, d)
+            if g_signed(ty) { GNode.Neg { ty, x } } else { GNode.Bin { ty, op: GOp.WrapMul, l: x, r: g_int(mut p, mut t, s, ty, d) } }
+        }
+        5 => { let from = g_of((g_ix(ty) + 1 + t.pick(3)) % 4); GNode.Cast { from, to: ty, x: g_int(mut p, mut t, s, from, d) } }
+        6 => { let c = g_bool(mut p, mut t, s, d); let a = g_int(mut p, mut t, s, ty, d); let b = g_int(mut p, mut t, s, ty, d); GNode.If { ty, c, t: a, f: b } }
+        7 => GNode.Len
+        8 => GNode.At { i: g_int(mut p, mut t, s, GTy.U64, d) }
+        9 => GNode.Byte { i: g_int(mut p, mut t, s, GTy.U64, d) }
+        10 => GNode.Look { x: g_int(mut p, mut t, s, GTy.U64, d) }
+        11 => GNode.Chk { x: g_int(mut p, mut t, s, GTy.U64, d) }
+        _ => { let sel = g_int(mut p, mut t, s, GTy.U64, d); let x = g_int(mut p, mut t, s, GTy.U64, d); let y = g_int(mut p, mut t, s, GTy.U64, d); GNode.Shape { sel, x, y } }
+    }
+    g_add(mut p, n)
+}
+
+priv fn g_bool(mut p: GProg, mut t: std.Tape, s: GScope, depth: u64) -> u32 {
+    let d = depth + 1
+    let n: GNode = match t.pick(if depth >= G_DEPTH { 1 } else { 5 }) {
+        0 => GNode.Truth { b: t.pick(2) == 1 }
+        1 => { let ty = g_of(t.pick(4)); let rel = g_rel(mut t); let l = g_int(mut p, mut t, s, ty, d); let r = g_int(mut p, mut t, s, ty, d); GNode.Cmp { ty, rel, l, r } }
+        2 => { let l = g_bool(mut p, mut t, s, d); let r = g_bool(mut p, mut t, s, d); GNode.All { l, r } }
+        3 => { let l = g_bool(mut p, mut t, s, d); let r = g_bool(mut p, mut t, s, d); GNode.Any { l, r } }
+        _ => GNode.Not { x: g_bool(mut p, mut t, s, d) }
+    }
+    g_add(mut p, n)
+}
+
+/// A writable local of ty: a0, a1, p.x or p.y for U64, else one of the type's two.
+priv fn g_slot(mut t: std.Tape, ty: GTy) -> u64 { if ty is GTy.U64 { [0u64, 1u64, 3u64, 4u64][t.pick(4)] } else { t.pick(2) } }
+
+priv fn g_stmt(mut p: GProg, mut t: std.Tape) -> GStmt {
+    let top = GScope { i: false, cap: false, outer: true }
+    let body = GScope { i: true, cap: false, outer: true }
+    match t.pick(9) {
+        0 => { let ty = g_of(t.pick(4)); let slot = g_slot(mut t, ty); GStmt.Set { ty, slot, e: g_int(mut p, mut t, top, ty, 0) } }
+        1 => {
+            let c = g_bool(mut p, mut t, top, 1); let ty = g_of(t.pick(4)); let slot = g_slot(mut t, ty)
+            let a = g_int(mut p, mut t, top, ty, 1); let b = g_int(mut p, mut t, top, ty, 1)
+            GStmt.When { c, ty, slot, t: a, f: b }
+        }
+        2 => { let n = t.pick(6); let skip = g_bool(mut p, mut t, body, 1); let stop = g_bool(mut p, mut t, body, 1); let slot = t.pick(2); GStmt.For { n, skip, stop, slot, e: g_int(mut p, mut t, body, GTy.U64, 0) } }
+        3 => { let n = t.pick(6); let slot = t.pick(2); GStmt.While { n, slot, e: g_int(mut p, mut t, body, GTy.U64, 0) } }
+        4 => GStmt.Push { e: g_int(mut p, mut t, top, GTy.U64, 0) }
+        5 => GStmt.Pop { slot: t.pick(2) }
+        6 => GStmt.Trunc { e: g_int(mut p, mut t, top, GTy.U64, 1) }
+        7 => { let l = g_int(mut p, mut t, top, GTy.U64, 1); let r = g_int(mut p, mut t, top, GTy.U64, 1); GStmt.Slice { l, r } }
+        _ => { let cap = g_int(mut p, mut t, top, GTy.U64, 1); let f = g_int(mut p, mut t, GScope { i: true, cap: true, outer: false }, GTy.U64, 0); GStmt.Apply { cap, body: f, slot: t.pick(2) } }
+    }
+}
+
+priv fn g_tag(s: GStmt) -> str {
+    match s { GStmt.Set { .. } => "set", GStmt.When { .. } => "when", GStmt.For { .. } => "for", GStmt.While { .. } => "while", GStmt.Push { .. } => "push", GStmt.Pop { .. } => "pop", GStmt.Trunc { .. } => "trunc", GStmt.Slice { .. } => "slice", GStmt.Apply { .. } => "apply" }
+}
+
+/// The program a tape draws: its planned step count of statements, optionally recording frames.
+priv fn g_prog_tape(mut t: std.Tape, planned: u64, mut frames: Vec<verify.StepFrame>, record: bool) -> GProg {
+    let p = GProg { nodes: [], stmts: [] }
+    for _k in 0..planned {
+        let start = t.at
+        let s = g_stmt(mut p, mut t)
+        if record { frames.push(verify.StepFrame { start, end: t.at, action_tag: g_tag(s) }) }
+        p.stmts.push(s)
+    }
+    p
+}
+
+
+priv fn r_ty(ty: GTy) -> str { match ty { GTy.U64 => "u64", GTy.I64 => "i64", GTy.U32 => "u32", GTy.I32 => "i32" } }
+
+priv fn r_var(ty: GTy, slot: u64) -> str {
+    match ty {
+        GTy.U64 => match slot { 0 => "a0", 1 => "a1", 2 => "i", 3 => "p.x", 4 => "p.y", _ => "cap" }
+        GTy.I64 => if slot == 0 { "b0" } else { "b1" }
+        GTy.U32 => if slot == 0 { "c0" } else { "c1" }
+        GTy.I32 => if slot == 0 { "d0" } else { "d1" }
+    }
+}
+
+priv fn r_lit(ty: GTy, bits: u64) -> str {
+    if !g_signed(ty) { return "${bits}${r_ty(ty)}" }
+    let v = g_sx(ty, bits)
+    if v == g_min(ty) { "std.${r_ty(ty)}.MIN" } else if v < 0 { "(-${0 - v}${r_ty(ty)})" } else { "${v}${r_ty(ty)}" }
+}
+
+priv fn r_op(op: GOp) -> str {
+    match op { GOp.Add => "+", GOp.Sub => "-", GOp.Mul => "*", GOp.Div => "/", GOp.Rem => "%", GOp.And => "&", GOp.Or => "|", GOp.Xor => "^", GOp.Shl => "<<", GOp.Shr => ">>", GOp.WrapAdd => "wrapping_add", GOp.WrapMul => "wrapping_mul" }
+}
+
+priv fn r_rel(rel: GRel) -> str { match rel { GRel.Lt => "<", GRel.Le => "<=", GRel.Eq => "==", GRel.Ne => "!=" } }
+
+/// The bits a node spells as one literal: a literal, or a negated literal the parser folds.
+priv fn r_fold(p: GProg, n: u32) -> Option<u64> {
+    match p.nodes[n.to_u64()] {
+        GNode.Lit { bits, .. } => Option.Some(bits)
+        GNode.Neg { ty, x } => match p.nodes[x.to_u64()] {
+            GNode.Lit { bits, .. } if g_sx(ty, bits) != g_min(ty) => Option.Some((0 - g_sx(ty, bits)).to_u64() & g_mask(ty))
+            _ => Option<u64>.None
+        }
+        _ => Option<u64>.None
+    }
+}
+
+/// A negation of anything that folds to a literal is spelled as the folded literal: resolve folds
+/// - over a literal by prefixing its spelling, so -(-32i32) becomes --32i32 and is rejected as
+/// literal_out_of_range (compiler/resolve/expr.blood, expr_unary_node). A const receiver takes its
+/// methods like any value: Ku64.to_u32(), Ku64.wrapping_mul(x).
+priv fn r_e(p: GProg, n: u32) -> str {
+    match p.nodes[n.to_u64()] {
+        GNode.Lit { ty, bits } => r_lit(ty, bits)
+        GNode.Var { ty, slot } => r_var(ty, slot)
+        GNode.Konst { ty } => "K${r_ty(ty)}"
+        GNode.Bin { ty, op, l, r } => {
+            if !(op is GOp.WrapAdd || op is GOp.WrapMul) { "(${r_e(p, l)} ${r_op(op)} ${r_e(p, r)})" }
+            else if p.nodes[l.to_u64()] is GNode.Konst { .. } { "${r_e(p, l)}.${r_op(op)}(${r_e(p, r)})" }
+            else { "(${r_e(p, l)}).${r_op(op)}(${r_e(p, r)})" }
+        }
+        GNode.Neg { ty, x } => match r_fold(p, x) {
+            Option.Some(value) if g_sx(ty, value) != g_min(ty) => r_lit(ty, (0 - g_sx(ty, value)).to_u64() & g_mask(ty))
+            _ => "(-${r_e(p, x)})"
+        }
+        GNode.Cast { from, to, x } => if p.nodes[x.to_u64()] is GNode.Konst { .. } { "${r_e(p, x)}.to_${r_ty(to)}()" } else { "(${r_e(p, x)}).to_${r_ty(to)}()" }
+        GNode.If { c, t, f, .. } => "(if ${r_e(p, c)} { ${r_e(p, t)} } else { ${r_e(p, f)} })"
+        GNode.Truth { b } => if b { "true" } else { "false" }
+        GNode.Cmp { rel, l, r, .. } => "(${r_e(p, l)} ${r_rel(rel)} ${r_e(p, r)})"
+        GNode.All { l, r } => "(${r_e(p, l)} && ${r_e(p, r)})"
+        GNode.Any { l, r } => "(${r_e(p, l)} || ${r_e(p, r)})"
+        GNode.Not { x } => "(!${r_e(p, x)})"
+        GNode.Len => "v.len()"
+        GNode.At { i } => "v[${r_e(p, i)}]"
+        GNode.Byte { i } => "TEXT.byte(${r_e(p, i)}).to_u64()"
+        GNode.Look { x } => "(look(${r_e(p, x)}) ?? 7u64)"
+        GNode.Chk { x } => "(try { chk2(${r_e(p, x)})? } catch { Bad { code } => code })"
+        GNode.Shape { sel, x, y } => "(match mk(${r_e(p, sel)}, ${r_e(p, x)}, ${r_e(p, y)}) { Sh.Pt(m, q) if m > q => m - q, Sh.Pt(m, q) => q - m, Sh.Lin { n } if n % 2u64 == 0u64 => n / 2u64, Sh.Lin { n } => n * 3u64 + 1u64, Sh.Nil => 0u64 })"
+    }
+}
+
+priv fn r_stmt(p: GProg, s: GStmt) -> str {
+    match s {
+        GStmt.Set { ty, slot, e } => "    ${r_var(ty, slot)} = ${r_e(p, e)}\n"
+        GStmt.When { c, ty, slot, t, f } => "    if ${r_e(p, c)} { ${r_var(ty, slot)} = ${r_e(p, t)} } else { ${r_var(ty, slot)} = ${r_e(p, f)} }\n"
+        GStmt.For { n, skip, stop, slot, e } => "    for i: u64 in 0u64..${n}u64 {\n        if ${r_e(p, skip)} { continue }\n        if ${r_e(p, stop)} { break }\n        ${r_var(GTy.U64, slot)} = ${r_e(p, e)}\n    }\n"
+        GStmt.While { n, slot, e } => "    {\n        let i: u64 = 0u64\n        while i < ${n}u64 {\n            i = i + 1u64\n            ${r_var(GTy.U64, slot)} = ${r_e(p, e)}\n        }\n    }\n"
+        GStmt.Push { e } => "    { let x: u64 = ${r_e(p, e)}; v.push(x) }\n"
+        GStmt.Pop { slot } => "    ${r_var(GTy.U64, slot)} = pop_or(mut v)\n"
+        GStmt.Trunc { e } => "    { let x: u64 = ${r_e(p, e)}; v.truncate(x) }\n"
+        GStmt.Slice { l, r } => "    { let lo: u64 = ${r_e(p, l)}; let hi: u64 = ${r_e(p, r)}; v = v.slice(lo, hi) }\n"
+        GStmt.Apply { cap, body, slot } => "    {\n        let cap: u64 = ${r_e(p, cap)}\n        ${r_var(GTy.U64, slot)} = app(${r_var(GTy.U64, slot)}, |i: u64| -> u64 { ${r_e(p, body)} })\n    }\n"
+    }
+}
+
+/// Case k as a function of no arguments over fresh locals, folded to one u64 by fin.
+priv fn r_case(p: GProg, k: u64) -> str {
+    let out = "fn t${k}() -> u64 {\n    let a0: u64 = 7u64\n    let a1: u64 = 1000003u64\n    let b0: i64 = -5i64\n    let b1: i64 = 123456789i64\n    let c0: u32 = 4000000000u32\n    let c1: u32 = 3u32\n    let d0: i32 = -2000000000i32\n    let d1: i32 = 17i32\n    let p = Pt2 { x: 11u64, y: 29u64 }\n    let v: Vec<u64> = [3u64, 1u64, 4u64]\n"
+    for s in p.stmts { out = "${out}${r_stmt(p, s)}" }
+    "${out}    fin(a0, a1, p, b0, b1, c0, c1, d0, d1, v)\n}\n"
+}
+
+pub const G_ITEMS: str = """
+const TEXT: str = "immune-system"
+const Ku64: u64 = (1u64 << 40u64) ^ 48879u64
+const Ki64: i64 = 3i64 - 7i64 * 11i64
+const Ku32: u32 = 4000000000u32 / 7u32
+const Ki32: i32 = -2147483647i32 + 12i32 % 5i32
+struct Pt2 { x: u64, y: u64 }
+enum Sh { Pt(u64, u64), Lin { n: u64 }, Nil }
+struct Bad { code: u64 }
+fn mk(sel: u64, x: u64, y: u64) -> Sh { let k = sel % 3u64; if k == 0u64 { Sh.Pt(x, y) } else if k == 1u64 { Sh.Lin { n: x ^ y } } else { Sh.Nil } }
+fn look(x: u64) -> Option<u64> { if x % 4u64 == 0u64 { Option.None } else { Option.Some { value: x / 4u64 } } }
+fn chk(x: u64) -> u64 fails { Bad } { if x % 3u64 == 1u64 { fail Bad { code: x / 3u64 } }; x + 1u64 }
+fn chk2(x: u64) -> u64 fails { Bad } { let a = chk(x)?; chk(a ^ 1u64)? }
+fn app(x: u64, f: |u64| -> u64) -> u64 { f(x) }
+fn pop_or(mut v: Vec<u64>) -> u64 { try { v.pop()? } catch { std.NotFound {} => 9u64 } }
+fn fin(a0: u64, a1: u64, p: Pt2, b0: i64, b1: i64, c0: u32, c1: u32, d0: i32, d1: i32, v: Vec<u64>) -> u64 {
+    let n: u64 = v.len()
+    let h: u64 = a0
+    for x in [a1, p.x, p.y, b0.to_u64(), b1.to_u64(), c0.to_u64(), c1.to_u64(), d0.to_u64(), d1.to_u64()] { h = h.wrapping_mul(31u64) ^ x }
+    for x in v { h = h.wrapping_mul(31u64) ^ x }
+    h.wrapping_mul(31u64) ^ n
+}
+"""
+
+/// The string half of the sweep. `build` makes an owned `str` one push at a time; `str_case` walks it
+/// as a `view str`, slices it, pushes past the inline boundary and matches both `Option<str>` arms;
+/// `pick_back` has four returns, each dropping a different set of owned `str`/`Vec` locals through
+/// the one cleanup epilogue they share.
+pub const G_STR_ITEMS: str = """
+fn build(n: u64) -> str { let s: str = \"\".clone(); let j: u64 = 0; while j < n { s.push(\"a\"); j = j + 1 }; s }
+fn peek(v: view str) -> u64 { v.len + (if v.len > 0 { v.byte(0).to_u64() } else { 0u64 }) }
+fn pick_back(k: u64) -> str {
+    let a = build(k + 1)
+    if k % 4u64 == 0u64 { return a }
+    let v: Vec<u64> = [k, k + 1u64]
+    if k % 4u64 == 1u64 { a.push(\"z\"); return a }
+    if k % 4u64 == 2u64 { let w = a; return w }
+    a.push(\"zz\"); v.push(3u64); a
+}
+fn str_case(n: u64) -> u64 {
+    let a = build(n)
+    let v: view str = a[0..a.len]
+    let n1 = peek(v)
+    let sl: view str = a[a.len / 2u64..a.len]
+    let n2 = sl.len
+    a.push(\"zz\")
+    let some: Option<str> = Option.Some { value: a.clone() }
+    let none: Option<str> = Option.None
+    let n3 = match some { Option.Some { value } => value.len + value.byte(value.len - 1u64).to_u64(), Option.None => 0u64 }
+    let n4 = match none { Option.Some { .. } => 0u64, Option.None => 0u64 }
+    n1 + n2 + n3 + n4 + a.len
+}
+"""
+
+/// Case `k` of the string batch: `s$k` walks the ladder at its length and `r$k` returns through
+/// `pick_back`.
+priv fn r_str(k: u64, n: u64) -> str { "fn s$k() -> u64 { str_case($n) }\nfn r$k() -> u64 { let t = pick_back($n); t.len + peek(t) }\n" }
+
+/// The whole sweep as one source: the header, every case, and a main that runs case argv[0] and prints its bits.
+priv fn r_source(progs: Vec<GProg>) -> str {
+    let out = "namespace gen;\n${G_ITEMS}${G_STR_ITEMS}"
+    let arms = ""
+    for k in 0..progs.len() {
+        out = "${out}${r_case(progs[k], k)}"
+        arms = "${arms}${k} => t${k}(), "
+    }
+    for k in 0..G_LN {
+        out = "${out}${r_str(k, G_LEN[k])}"
+        arms = "${arms}${progs.len() + k} => s${k}(), ${progs.len() + G_LN + k} => r${k}(), "
+    }
+    "${out}fn main() -> u8 {\n    provide { std.sys.SystemEnv, std.os.Libc } {\n        let args = std.os.args()\n        let a: str = args[0]\n        let k: u64 = 0u64\n        for j: u64 in 0u64..a.len { k = k * 10u64 + (a.byte(j) - 48u8).to_u64() }\n        let r: u64 = match k { ${arms}_ => 0u64 }\n        try { std.os.print(\"R $${r}\\n\")? } catch { std.os.Errno { .. } => () }\n        0u8\n    }\n}\n"
+}
+
+
+/// A trap the model predicts, by the runtime's own name.
+pub struct GTrap { name: str }
+
+/// The case's locals by type: u holds a0, a1, i, p.x, p.y, cap; s, w and z the i64, u32 and i32 pairs as bits.
+pub struct GEnv { u: Vec<u64>, s: Vec<u64>, w: Vec<u64>, z: Vec<u64>, v: Vec<u64> }
+
+priv fn m_env() -> GEnv {
+    GEnv { u: [7, 1000003, 0, 11, 29, 0], s: [(-5i64).to_u64(), 123456789], w: [4000000000, 3], z: [(-2000000000i64).to_u64() & 4294967295, 17], v: [3, 1, 4] }
+}
+
+priv fn m_get(env: GEnv, ty: GTy, slot: u64) -> u64 {
+    match ty { GTy.U64 => env.u[slot], GTy.I64 => env.s[slot], GTy.U32 => env.w[slot], GTy.I32 => env.z[slot] }
+}
+
+priv fn m_set(mut env: GEnv, ty: GTy, slot: u64, bits: u64) {
+    match ty { GTy.U64 => { env.u[slot] = bits }, GTy.I64 => { env.s[slot] = bits }, GTy.U32 => { env.w[slot] = bits }, GTy.I32 => { env.z[slot] = bits } }
+}
+
+priv fn m_trap(name: str) -> GTrap { GTrap { name: name.clone() } }
+
+priv fn m_konst(ty: GTy) -> u64 {
+    match ty { GTy.U64 => G_KU64, GTy.I64 => G_KI64.to_u64(), GTy.U32 => G_KU32.to_u64(), GTy.I32 => G_KI32.to_u64() & 4294967295 }
+}
+
+/// Checked add, sub or mul at ty: integer_overflow outside the type's range.
+priv fn m_checked(ty: GTy, op: GOp, a: u64, b: u64) -> u64 fails { GTrap } {
+    let got: Option<u64> = try {
+        if g_signed(ty) {
+            let l = g_sx(ty, a); let r = g_sx(ty, b)
+            let x: i64 = match op { GOp.Add => std.i64.checked_add(l, r)?, GOp.Sub => std.i64.checked_sub(l, r)?, _ => std.i64.checked_mul(l, r)? }
+            if ty is GTy.I32 && (x < -2147483648 || x > 2147483647) { Option<u64>.None } else { Option.Some(x.to_u64() & g_mask(ty)) }
+        } else {
+            let x: u64 = match op { GOp.Add => a.checked_add(b)?, GOp.Sub => a.checked_sub(b)?, _ => a.checked_mul(b)? }
+            if x > g_mask(ty) { Option<u64>.None } else { Option.Some(x) }
+        }
+    } catch { std.Overflow {} => Option<u64>.None }
+    got ?? fail m_trap("integer_overflow")
+}
+
+priv fn m_bin(ty: GTy, op: GOp, a: u64, b: u64) -> u64 fails { GTrap } {
+    let mask = g_mask(ty)
+    match op {
+        GOp.And => a & b, GOp.Or => a | b, GOp.Xor => a ^ b
+        GOp.WrapAdd => a.wrapping_add(b) & mask, GOp.WrapMul => a.wrapping_mul(b) & mask
+        GOp.Shl | GOp.Shr => {
+            if b >= g_width(ty) { fail m_trap("shift_out_of_bounds") }
+            if op is GOp.Shl { (a << b) & mask } else if g_signed(ty) { (g_sx(ty, a) >> b.to_i64()).to_u64() & mask } else { a >> b }
+        }
+        GOp.Div | GOp.Rem => {
+            if b == 0 { fail m_trap("division_by_zero") }
+            if g_signed(ty) {
+                let l = g_sx(ty, a); let r = g_sx(ty, b)
+                if r == -1 && l == g_min(ty) { fail m_trap("integer_overflow") }
+                (if op is GOp.Div { l / r } else { l % r }).to_u64() & mask
+            } else if op is GOp.Div { a / b } else { a % b }
+        }
+        _ => m_checked(ty, op, a, b)?
+    }
+}
+
+priv fn m_cast(from: GTy, to: GTy, bits: u64) -> u64 {
+    if g_width(to) > g_width(from) && g_signed(from) { g_sx(from, bits).to_u64() } else { bits & g_mask(to) }
+}
+
+@derive(Copy)
+priv enum GChk { Ok { v: u64 }, Bad { code: u64 } }
+
+priv fn m_chk(x: u64) -> GChk fails { GTrap } { if x % 3 == 1 { GChk.Bad { code: x / 3 } } else { GChk.Ok { v: m_checked(GTy.U64, GOp.Add, x, 1)? } } }
+
+priv fn m_chk2(x: u64) -> u64 fails { GTrap } {
+    match m_chk(x)? {
+        GChk.Bad { code } => code
+        GChk.Ok { v } => match m_chk(v ^ 1)? { GChk.Bad { code } => code, GChk.Ok { v: w } => w }
+    }
+}
+
+priv fn m_e(p: GProg, env: GEnv, n: u32) -> u64 fails { GTrap } {
+    match p.nodes[n.to_u64()] {
+        GNode.Lit { bits, .. } => bits
+        GNode.Var { ty, slot } => m_get(env, ty, slot)
+        GNode.Konst { ty } => m_konst(ty)
+        GNode.Bin { ty, op, l, r } => { let a = m_e(p, env, l)?; let b = m_e(p, env, r)?; m_bin(ty, op, a, b)? }
+        GNode.Neg { ty, x } => { let a = m_e(p, env, x)?; let v = g_sx(ty, a); if v == g_min(ty) { fail m_trap("integer_overflow") }; (0 - v).to_u64() & g_mask(ty) }
+        GNode.Cast { from, to, x } => m_cast(from, to, m_e(p, env, x)?)
+        GNode.If { c, t, f, .. } => if m_b(p, env, c)? { m_e(p, env, t)? } else { m_e(p, env, f)? }
+        GNode.Len => env.v.len()
+        GNode.At { i } => { let k = m_e(p, env, i)?; if k >= env.v.len() { fail m_trap("bounds_check") }; env.v[k] }
+        GNode.Byte { i } => { let k = m_e(p, env, i)?; if k >= G_TEXT.len { fail m_trap("bounds_check") }; G_TEXT.byte(k).to_u64() }
+        GNode.Look { x } => { let a = m_e(p, env, x)?; if a % 4 == 0 { 7 } else { a / 4 } }
+        GNode.Chk { x } => m_chk2(m_e(p, env, x)?)?
+        GNode.Shape { sel, x, y } => {
+            let k = m_e(p, env, sel)? % 3; let a = m_e(p, env, x)?; let b = m_e(p, env, y)?
+            if k == 0 { if a > b { a - b } else { b - a } }
+            else if k == 1 { let m = a ^ b; if m % 2 == 0 { m / 2 } else { m_checked(GTy.U64, GOp.Add, m_checked(GTy.U64, GOp.Mul, m, 3)?, 1)? } }
+            else { 0 }
+        }
+        _ => fail m_trap("model: not an integer node")
+    }
+}
+
+priv fn m_b(p: GProg, env: GEnv, n: u32) -> bool fails { GTrap } {
+    match p.nodes[n.to_u64()] {
+        GNode.Truth { b } => b
+        GNode.Cmp { ty, rel, l, r } => {
+            let a = m_e(p, env, l)?; let b = m_e(p, env, r)?
+            let lt = if g_signed(ty) { g_sx(ty, a) < g_sx(ty, b) } else { a < b }
+            match rel { GRel.Lt => lt, GRel.Le => lt || a == b, GRel.Eq => a == b, GRel.Ne => a != b }
+        }
+        GNode.All { l, r } => m_b(p, env, l)? && m_b(p, env, r)?
+        GNode.Any { l, r } => m_b(p, env, l)? || m_b(p, env, r)?
+        GNode.Not { x } => !m_b(p, env, x)?
+        _ => fail m_trap("model: not a bool node")
+    }
+}
+
+priv fn m_stmt(p: GProg, mut env: GEnv, s: GStmt) fails { GTrap } {
+    match s {
+        GStmt.Set { ty, slot, e } => { let x = m_e(p, env, e)?; m_set(mut env, ty, slot, x) }
+        GStmt.When { c, ty, slot, t, f } => { let x = if m_b(p, env, c)? { m_e(p, env, t)? } else { m_e(p, env, f)? }; m_set(mut env, ty, slot, x) }
+        GStmt.For { n, skip, stop, slot, e } => {
+            for i in 0..n {
+                env.u[2] = i
+                if m_b(p, env, skip)? { continue }
+                if m_b(p, env, stop)? { break }
+                let x = m_e(p, env, e)?
+                env.u[slot] = x
+            }
+        }
+        GStmt.While { n, slot, e } => { for i in 1..(n + 1) { env.u[2] = i; let x = m_e(p, env, e)?; env.u[slot] = x } }
+        GStmt.Push { e } => { let x = m_e(p, env, e)?; env.v.push(x) }
+        GStmt.Pop { slot } => { let x = if env.v.len() > 0 { let top = env.v[env.v.len() - 1]; env.v.truncate(env.v.len() - 1); top } else { 9 }; env.u[slot] = x }
+        GStmt.Trunc { e } => { let x = m_e(p, env, e)?; if x < env.v.len() { env.v.truncate(x) } }
+        GStmt.Slice { l, r } => {
+            let lo = m_e(p, env, l)?; let hi = m_e(p, env, r)?
+            if lo > hi || hi > env.v.len() { fail m_trap("bounds_check") }
+            env.v = [env.v[k] for k in lo..hi]
+        }
+        GStmt.Apply { cap, body, slot } => {
+            let c = m_e(p, env, cap)?
+            let inner = env.clone(); inner.u[2] = env.u[slot]; inner.u[5] = c
+            let x = m_e(p, inner, body)?
+            env.u[slot] = x
+        }
+    }
+}
+
+priv fn m_fin(env: GEnv) -> u64 {
+    let h = env.u[0]
+    for x in [env.u[1], env.u[3], env.u[4], env.s[0], env.s[1], env.w[0], env.w[1], m_cast(GTy.I32, GTy.U64, env.z[0]), m_cast(GTy.I32, GTy.U64, env.z[1])] { h = h.wrapping_mul(31) ^ x }
+    for x in env.v { h = h.wrapping_mul(31) ^ x }
+    h.wrapping_mul(31) ^ env.v.len()
+}
+
+priv fn m_run(p: GProg) -> GOut {
+    let env = m_env()
+    try { for s in p.stmts { m_stmt(p, mut env, s)? }; GOut.Value { bits: m_fin(env) } } catch { GTrap { name } => GOut.Trapped { name } }
+}
+
+pub fn g_same(a: GOut, b: GOut) -> bool {
+    match (a, b) { (GOut.Value { bits: x }, GOut.Value { bits: y }) => x == y, (GOut.Trapped { name: m }, GOut.Trapped { name: n }) => m == n, _ => false }
+}
+
+pub fn g_text(o: GOut) -> str {
+    match o { GOut.Value { bits } => "${bits}", GOut.Trapped { name } => "trap ${name}", GOut.Missing { why } => "missing (${why})" }
+}
+
+
+/// The planted 1-bit fault: a program holding an xor answers its value with the low bit flipped.
+priv fn g_flip(p: GProg, o: GOut) -> GOut {
+    let has = for n in p.nodes { if n is GNode.Bin { op: GOp.Xor, .. } { break true } } else { false }
+    match o { GOut.Value { bits } => if has { GOut.Value { bits: bits ^ 1 } } else { GOut.Value { bits } }, _ => o.clone() }
+}
+
+priv fn g_flip_id() -> verify.FailureId { verify.FailureId.in_suite("vm-native", "case", verify.FailureKind.Custom("diverge.bit0")) }
+
+/// A trial: the tape's program, its model answer standing in for native, the flipped answer for the VM.
+@derive(Copy)
+priv struct FlipJudge {}
+impl verify.Judge for FlipJudge { fn run(_j: Self, mut tr: verify.Trial) -> verify.Check { flip_trial(mut tr) } }
+
+priv fn flip_trial(mut tr: verify.Trial) -> verify.Check {
+    let t = tr.take_tape()
+    let frames: Vec<verify.StepFrame> = []
+    let p = g_prog_tape(mut t, tr.planned(), mut frames, true)
+    tr.put_tape(move t)
+    for f in frames { tr.record_span(f.start, f.end, f.action_tag) }
+    let want = m_run(p)
+    let got = g_flip(p, want)
+    if g_same(want, got) || p.stmts.len() == 0 {
+        verify.Check.Pass
+    } else {
+        verify.Check.fail("case", verify.FailureKind.Custom("diverge.bit0"), "vm ${g_text(got)} != native ${g_text(want)}")
+    }
+}
+
+
+pub fn vnt_hash(n: u64) -> blood.Hash { blood.Hash { a: n, b: n * 7 + 1, c: n * 13 + 3, d: n * 19 + 5 } }
+
+pub fn vnt_ms(t0: u64) -> u64 { (std.rt.monotonic_ns() - t0) / 1000000 }
+
+pub fn vnt_say(s: str) { provide { std.os.Libc } { let _ = try std.os.print(s) } }
+
+priv const VNT_STD_SNAP_DOMAIN: str = "b2.eval.vnt-std-snap.v2"
+priv const VNT_STD_NAMES_LIMIT: u64 = 64 * 1024 * 1024
+
+/// Reusable per-test scratch root paired with a shared, read-only, pre-sealed K2 `std` snapshot.
+pub struct VntK2 {
+    dir: str
+    std_files: Vec<(str, str)> = []
+    priv snap: str = ""
+    priv root: str = ""
+    priv producer: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    priv key: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+}
+
+priv fn vnt_std_meta() -> blood.PkgMeta {
+    blood.PkgMeta {
+        id: blood.PackageId.of_root("std"), trust: .Std, allow_ffi: false, is_root: true,
+        is_external: false, caps: blood.Cap.Unsafe.bit(), test_caps: blood.Cap.Unsafe.bit(),
+        root: "std", entry: "",
+    }
+}
+
+priv fn vnt_linux_worker_cmdline(raw: [u8]) -> bool {
+    let first = std.bytes.find_byte_opt(raw, 0u8) ?? return true
+    let start = first + 1u64
+    if start >= raw.len() { return false }
+    let rest = raw[start..raw.len()]
+    let end = std.bytes.find_byte_opt(rest, 0u8) ?? rest.len()
+    let tok1 = rest[0u64..end]
+    let flag = std.bytes.of_str(blood.dev_x64.WORKER_FLAG)
+    std.bytes.eq(tok1, flag.view_of()) || std.bytes.starts_with(tok1, b"--internal-")
+}
+
+/// Returns `exe_id` when `/proc/self/exe` (or the platform equivalent) identifies the loaded
+/// test image. On Linux, returns `None` when `/proc/self/cmdline` is unreadable, empty or
+/// unterminated, or launched as an internal supervisor (e.g. `dev_x64`'s `--internal-x64-worker`,
+/// which forks and invokes distinct loaded test images without `exec`).
+priv fn vnt_select_producer(is_linux: bool, cmdline: Option<Vec<u8>>, exe_id: Option<blood_core.ContentDigest>) -> Option<blood_core.ContentDigest> {
+    if is_linux {
+        let .Some(raw) = cmdline else { return .None }
+        if vnt_linux_worker_cmdline(raw.view_of()) { return .None }
+    }
+    exe_id
+}
+
+priv fn vnt_read_linux_cmdline() -> Option<Vec<u8>> needs { std.os.Libc } {
+    let buf = std.bytes.Bytes.new()
+    std.os.read_file("/proc/self/cmdline", mut buf) ?? return .None
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn vnt_producer_digest() -> Option<blood_core.ContentDigest> needs { std.os.Libc } {
+    let is_linux = std.os.linux()
+    let cmdline: Option<Vec<u8>> = if is_linux { vnt_read_linux_cmdline() } else { .None }
+    if vnt_select_producer(is_linux, cmdline, .Some(blood_core.ContentDigest { a: 1, b: 0, c: 0, d: 0 })) is .None {
+        return .None
+    }
+    let id = (try blood.emit.resolve_image_identity_cached(.ReadOnly)).ok() ?? return .None
+    .Some(blood_core.ContentDigest { a: id.image.a, b: id.image.b, c: id.image.c, d: id.image.d })
+}
+
+/// Pure snapshot key over `producer` (stabilized executing-image digest), format constants, and sorted `(path, raw)` `std/` files.
+priv fn vnt_std_snapshot_key(producer: blood_core.ContentDigest, files: view Vec<(str, Vec<u8>)>) -> blood_core.ContentDigest {
+    let hasher = std.hash.Blake3.derive_key(VNT_STD_SNAP_DOMAIN)
+    let hdr: Vec<u8> = []
+    bind.Pack.pack(2u8, mut hdr.items)
+    bind.Pack.pack(producer, mut hdr.items)
+    bind.Pack.pack(blood.BLOOD_VERSION_QUAD, mut hdr.items)
+    bind.Pack.pack(blood.query.FORM_VERSION, mut hdr.items)
+    bind.Pack.pack(blood.ingest.SLOT_FORM_VERSION, mut hdr.items)
+    bind.Pack.pack(compiler.WIRE_VERSION, mut hdr.items)
+    bind.Pack.pack(blood.store_v2.WAL_FORMAT, mut hdr.items)
+    bind.Pack.pack(blood_core.CACHE_FORMAT, mut hdr.items)
+    bind.Pack.pack(blood.query.LIBRARY_WRITER, mut hdr.items)
+    bind.Pack.pack(blood.query.K2_WRITER, mut hdr.items)
+    bind.Pack.pack(blood.query.IMAGE_WRITER, mut hdr.items)
+    bind.Pack.pack(blood.query.IMAGE_BRANCH, mut hdr.items)
+    bind.Pack.pack(blood.store_v2.STD_DIRECTORY_DOMAIN, mut hdr.items)
+    bind.Pack.pack(blood.store_v2.PART_DOMAIN, mut hdr.items)
+    bind.Pack.pack(blood.drive.STD_NAMES_DOMAIN, mut hdr.items)
+    bind.Pack.pack(blood.drive.STD_SOURCES_DOMAIN, mut hdr.items)
+    bind.Pack.pack(blood.query.SEAL_DOMAIN, mut hdr.items)
+    bind.Pack.pack(vnt_std_meta(), mut hdr.items)
+    bind.Pack.pack(files.len(), mut hdr.items)
+    hasher.update(hdr.view_of())
+    for i in 0..files.len() {
+        let (path, raw) = files[i]
+        let pbytes = std.bytes.of_str(path)
+        let lens = blood_core.packed((pbytes.len(), raw.len()))
+        hasher.update(lens.view_of())
+        hasher.update(pbytes.view_of())
+        hasher.update(raw.view_of())
+    }
+    let sum = hasher.finish()
+    blood_core.ContentDigest {
+        a: std.bytes.load_u64_le(sum, 0), b: std.bytes.load_u64_le(sum, 8),
+        c: std.bytes.load_u64_le(sum, 16), d: std.bytes.load_u64_le(sum, 24),
+    }
+}
+
+priv fn vnt_read_std_files() -> Vec<(str, Vec<u8>)> needs { std.os.Libc } fails { NotFound, blood.drive_core.IoFailed } {
+    let fs = blood.drive_core.system_disk()
+    let paths: Vec<str> = []
+    let std_files = try { blood.drive_core.pkg_discover_for(mut fs, "std", blood.drive_core.LoadPurpose.Ordinary)?.files } catch {
+        blood.drive_core.WorkspaceFault.Missing { .. } => fail NotFound {}
+        _ => fail blood.drive_core.io("std", std.os.EIO)
+    }
+    for mf in std_files {
+        let path = "std/${mf.path}"
+        if path.ends_with("_tests.blood") || path.ends_with("/tests.blood") || path.starts_with("std/abi/") || path.starts_with("std/cli/") || path.starts_with("std/ws/") { continue }
+        paths.push(path)
+    }
+    paths.sort()
+    let files: Vec<(str, Vec<u8>)> = Vec.with_capacity(paths.len())
+    for path in paths {
+        let raw = blood.drive_core.disk_read(mut fs, path)?
+        files.push((path.clone(), move raw))
+    }
+    move files
+}
+
+priv fn vnt_shared_root_in(base_dir: str) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    let base = blood.drive_core.trim_trailing_seps(base_dir)
+    if base == "" { return .None }
+    if std.os.target_os() == 2u8 {
+        let root = blood.drive_core.path_join_sep(base, "vnt-k2-std")
+        std.sys.Fs.make_dir_all(root) ?? return .None
+        let st = std.sys.Fs.lstat(root) ?? return .None
+        if st.kind is .Dir { .Some(root) } else { .None }
+    } else if std.os.target_os() <= 1u8 {
+        std.sys.Fs.make_dir_all(base) ?? return .None
+        let root = blood.drive_core.path_join_sep(base, "vnt-k2-std-u${blood.dev.worker_uid().to_u64()}")
+        (try blood.dev.ensure_private_dir(root)).ok()
+    } else {
+        .None
+    }
+}
+
+priv fn vnt_build_std_snapshot(stage: str, parent: str, key: blood_core.ContentDigest, raw_files: Vec<(str, Vec<u8>)>) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let work = std.os.temp_dir(parent, "vnt-k2-std-work") ?? return false
+    defer { let _ = try std.os.remove_all(work) }
+    let .Ok(owner) = blood.drive.qv2_open_writer("$work/k2", blood.query.K2_WRITER, "library") else { return false }
+    let std_meta = vnt_std_meta()
+    let names = Map.new<blood.PackageId, str>()
+    names.insert(std_meta.id, "std")
+    let ops: Vec<blood.ingest.DeltaOp> = Vec.with_capacity(raw_files.len())
+    for (path, raw) in raw_files {
+        let text = std.bytes.to_str(raw.view_of()) ?? return false
+        ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: path.clone(), batch: "std", text } })
+    }
+    let delta = blood.ingest.IngestDelta { pkgs: [std_meta], ops }
+    let index = blood.query.MethodIndex {}
+    let sites = blood.drive.ImportSites {}
+    let decls: Vec<blood.drive.V2Decl> = []
+    let edits = blood.drive.import_query_batch(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], blood.drive.ingest_workers(), names, mut decls, mut sites, mut index, .None) ?? return false
+    let _ = blood.query.ingest_k2(mut owner, move edits) ?? return false
+    let packed_names = blood.drive.std_names(mut owner, stage, decls, index, sites) ?? return false
+    if packed_names.len() > VNT_STD_NAMES_LIMIT { return false }
+    std.sys.Fs.write("$stage/std.names", packed_names) ?? return false
+    owner.save_genesis(stage, key, blood.query.LIBRARY_WRITER, blood_core.digest(blood.drive.STD_NAMES_DOMAIN, packed_names)) ?? return false
+    true
+}
+
+priv fn vnt_build_private_snapshot(dir: str, key: blood_core.ContentDigest, raw_files: Vec<(str, Vec<u8>)>, disk: blood.drive_core.Disk) -> Option<(str, (blood.drive.StdOverlay, blood.drive.StdNames))> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let stage = std.os.temp_dir(dir, "vnt-k2-std-tmp") ?? return .None
+    if !vnt_build_std_snapshot(stage, dir, key, raw_files) {
+        let _ = try std.os.remove_all(stage)
+        return .None
+    }
+    match blood.drive.open_genesis(stage, key, false, disk) {
+        .Some(hit) => .Some((stage, move hit))
+        .None => {
+            let _ = try std.os.remove_all(stage)
+            .None
+        }
+    }
+}
+
+priv fn vnt_ensure_std_snapshot(root: str, shared: str, key: blood_core.ContentDigest, raw_files: Vec<(str, Vec<u8>)>, disk: blood.drive_core.Disk) -> Option<(blood.drive.StdOverlay, blood.drive.StdNames)> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let lock = std.sys.Fs.open("$shared.lock", .ReadWriteCreateNoFollow) ?? return .None
+    defer std.sys.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive) ?? return .None
+    if blood.drive.open_genesis(shared, key, false, disk) is .Some(hit) { return .Some(move hit) }
+    let stage = std.os.temp_dir(root, "vnt-k2-std-tmp") ?? return .None
+    defer { let _ = try std.os.remove_all(stage) }
+    if !vnt_build_std_snapshot(stage, root, key, raw_files) { return .None }
+    if blood.drive.open_genesis(stage, key, false, disk) is .None { return .None }
+    if (try std.sys.Fs.lstat(shared)).ok() is .Some(_) {
+        std.os.remove_all(shared) ?? return .None
+    }
+    std.sys.Fs.rename(stage, shared) ?? return .None
+    blood.drive.open_genesis(shared, key, false, disk)
+}
+
+priv fn vnt_shared_root_matches(root: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    root != "" && vnt_shared_root_in(blood.drive_core.host_temp_dir()) is .Some(sr) && sr == root
+}
+
+priv fn vnt_resolve_std_snapshot(shared_base: str, dir: str, producer_opt: Option<blood_core.ContentDigest>, key: blood_core.ContentDigest, raw_files: Vec<(str, Vec<u8>)>, disk: blood.drive_core.Disk) -> Option<(str, str)> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if producer_opt is .Some(_) && vnt_shared_root_in(shared_base) is .Some(sr) {
+        let hex = std.text.to_hex(blood_core.packed(key))
+        let cand = blood.drive_core.path_join_sep(sr, "vnt-k2-std-$hex")
+        let ready = (std.sys.Fs.exists("$cand/genesis.k2") ?? false) && (std.sys.Fs.exists("$cand/std.names") ?? false)
+        if ready || vnt_ensure_std_snapshot(sr, cand, key, raw_files, disk) is .Some(_) {
+            return .Some((cand, sr))
+        }
+    }
+    let (priv_snap, _) = vnt_build_private_snapshot(dir, key, raw_files, disk) ?? return .None
+    .Some((priv_snap, ""))
+}
+
+/// Opens a fresh per-test scratch directory backed by a shared, content-keyed sealed K2 `std` snapshot.
+pub fn vnt_k2_open_std() -> VntK2 needs { std.os.Libc } fails { NotFound, blood.drive_core.IoFailed, blood.drive_core.Corrupt, std.os.Errno, std.sys.IoError, blood.store_v2.DiskFault } {
+    let raw_files = vnt_read_std_files()?
+    let producer_opt = vnt_producer_digest()
+    let producer = producer_opt ?? blood_core.ContentDigest.zero()
+    let key = vnt_std_snapshot_key(producer, raw_files)
+    let dir = blood.drive_core.scratch_work_dir("vnt-k2")?
+    let (snap, root) = provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let disk = blood.drive_core.system_disk()
+        vnt_resolve_std_snapshot(blood.drive_core.host_temp_dir(), dir, producer_opt, key, raw_files, disk) ?? {
+            vnt_k2_close_std(dir)
+            fail blood.drive_core.Corrupt { what: "vnt std snapshot $dir", at: 0 }
+        }
+    }
+    VntK2 { dir, snap, root, producer, key }
+}
+
+/// Removes the per-test scratch directory created by `vnt_k2_open_std` (never the shared `std` snapshot).
+pub fn vnt_k2_close_std(dir: str) needs { std.os.Libc } {
+    let _ = (try std.os.remove_all(dir)).ok()
+}
+
+/// Mounts the shared sealed `std` snapshot, imports `user_files` into a per-call K2 store, checks and closes `entry_name`.
+pub fn vnt_k2_close_files(f: VntK2, user_files: Vec<(str, str)>, entry_name: str) -> blood.query.ClosedBundle needs { std.os.Libc } fails { NotFound, std.sys.IoError, blood.store_v2.DiskFault, blood.query.QueryFault, blood.Rejected, blood.drive.CloseFault } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let disk = blood.drive_core.system_disk()
+        let ephem_snap = ""
+        defer { if ephem_snap != "" { let _ = (try std.os.remove_all(ephem_snap)).ok() } }
+        let shared_ok = f.root != "" && vnt_shared_root_matches(f.root)
+        let initial: Option<(blood.drive.StdOverlay, blood.drive.StdNames)> = if f.root == "" || shared_ok { blood.drive.open_genesis(f.snap, f.key, false, disk) } else { .None }
+        let (overlay, table) = match move initial {
+            .Some(hit) => move hit
+            .None => {
+                let raw_files = (try vnt_read_std_files()).ok() ?? fail blood.store_v2.DiskFault.Corrupt
+                if vnt_std_snapshot_key(f.producer, raw_files) != f.key { fail blood.store_v2.DiskFault.Corrupt }
+                let rebuilt: Option<(blood.drive.StdOverlay, blood.drive.StdNames)> = if shared_ok && vnt_shared_root_matches(f.root) {
+                    vnt_ensure_std_snapshot(f.root, f.snap, f.key, raw_files, disk)
+                } else { .None }
+                match move rebuilt {
+                    .Some(hit) => move hit
+                    .None => {
+                        if f.root == "" && f.snap != "" { let _ = (try std.os.remove_all(f.snap)).ok() }
+                        let (priv_snap, hit) = vnt_build_private_snapshot(f.dir, f.key, raw_files, disk) ?? fail blood.store_v2.DiskFault.Corrupt
+                        ephem_snap = priv_snap
+                        move hit
+                    }
+                }
+            }
+        }
+        let call_dir = try { std.os.temp_dir(f.dir, "run")? } catch { std.os.Errno { code } => fail std.sys.io_of(code, f.dir) }
+        defer { let _ = (try std.os.remove_all(call_dir)).ok() }
+        std.sys.Fs.make_dir_all("$call_dir/cache")?
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize("$call_dir/store", blood.query.IMAGE_WRITER, blood.query.IMAGE_BRANCH, mut cuts)?
+        let owner = blood.store_v2.recover_tip("$call_dir/store")?
+        let std_meta = vnt_std_meta()
+        let app_meta = blood.PkgMeta {
+            id: blood.PackageId.of_root("src"), trust: .User, allow_ffi: true, is_root: true,
+            is_external: false, caps: blood.drive_core.pkg_derived_caps() | blood.Cap.Ffi.bit(),
+            test_caps: 0u32, root: "src", entry: "",
+        }
+        let names: Map<blood.PackageId, str> = Map.new()
+        names.insert(std_meta.id, "std")
+        names.insert(app_meta.id, "app")
+        let pkgs: Vec<blood.PkgMeta> = [std_meta, app_meta]
+        let ops: Vec<blood.ingest.DeltaOp> = Vec.with_capacity(user_files.len())
+        for (path, text) in user_files {
+            ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: path.clone(), batch: "app", text: text.clone() } })
+        }
+        let delta = blood.ingest.IngestDelta { pkgs: pkgs.clone(), ops }
+        let registry: Vec<blood.drive.V2Decl> = []
+        let sites = blood.drive.ImportSites {}
+        let index = blood.query.MethodIndex { library: move table.methods }
+        let edits = try {
+            blood.drive.import_query_batch(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 4, names.clone(), mut registry, mut sites, mut index, .Some(move table.names))?
+        } catch {
+            blood.drive.ImportFault.Rejected(fs) => {
+                let diags: Vec<blood.Diag> = []
+                for lf in fs { for d in lf.diags { diags.push(d.clone()) } }
+                fail blood.Rejected { diags }
+            }
+            blood.drive.ImportFault.Duplicate(_) => fail blood.Rejected { diags: [] }
+            blood.drive.ImportFault.Query(qf) => fail qf
+            blood.drive.ImportFault.Malformed(_) => fail blood.query.QueryFault.Invalid
+        }
+        let _ = blood.query.ingest_mounted(mut owner, move edits, move overlay.prefix)?
+        let catalog = owner.admit_catalog()?
+        let by_id = Map.new<blood_core.DefId, str>()
+        let entry_id: Option<blood_core.DefId> = .None
+        for entry in catalog {
+            let full = blood.ingest.vis_label(blood.declared_join(entry.name.ns.clone(), entry.name.label.clone()))
+            by_id.insert(entry.id, full.clone())
+            if full == entry_name { entry_id = .Some(entry.id) }
+        }
+        let id = entry_id ?? fail NotFound {}
+        let prod = blood.query.member_product(id, .Link)
+        let target = blood.drive.qv2_runtime(mut owner, registry, blood.query.CloseTarget { triple: blood.drive_core.host_target_triple(), runtime: move table.summary.runtime })
+        let req = blood.drive.evidence_request()
+        req.cache_dir = "$call_dir/cache"
+        req.checkout = .None
+        req.upstream = .Some(f.key)
+        req.scope = .Roots([prod])
+        req.index = .Selection
+        req.workers = 4
+        req.mode = .Incremental
+        req.copy_answers = false
+        req.parameters.insert(blood.query.close_target_key(), blood_core.packed(target))
+        for meta in pkgs {
+            if names.get_cloned(meta.id) is .Some(pname) {
+                if meta.trust is .Std && !req.durable.contains(pname) { req.durable.push(pname.clone()) }
+                req.parameters.insert(blood.query.pkg_meta_key(pname), blood_core.packed(meta))
+            }
+        }
+        let cs = blood.query.QuerySession.check(move owner, req)?
+        defer cs.close()
+        if !cs.is_clean() {
+            for issue in blood.query.reported_issues(cs.result.issues.view_of()) {
+                if (try blood_core.unpacked<blood.drive_core.Fault>(issue.fault.view_of())).ok() is .Some(flt) {
+                    let item = match issue.member_id() {
+                        .Some(mid) => by_id.get_cloned(mid) ?? blood.ingest.vis_label(flt.item)
+                        .None => blood.ingest.vis_label(flt.item)
+                    }
+                    fail blood.drive.CloseFault.Check { fault: blood.drive_core.Fault { stage: flt.stage, item, why: flt.why } }
+                }
+            }
+            fail blood.query.QueryFault.Invalid
+        }
+        cs.closed(prod)?
+    }
+}
+
+/// Convenience wrapper for a single generated `src/gen.blood` file.
+pub fn vnt_k2_close(f: VntK2, text: str, entry_name: str) -> blood.query.ClosedBundle needs { std.os.Libc } fails { NotFound, std.sys.IoError, blood.store_v2.DiskFault, blood.query.QueryFault, blood.Rejected, blood.drive.CloseFault } {
+    vnt_k2_close_files(f, [("src/gen.blood", text.clone())], entry_name)?
+}
+
+/// Emits and links a K2 `ClosedBundle` into a native executable using `ObjectReceipts`.
+pub fn vnt_k2_build(move closed: blood.query.ClosedBundle, out_bin: str, objs_dir: str, purpose: blood.drive_core.EmitPurpose, seed: u64) needs { std.os.Libc } fails { std.os.Errno, NotFound, blood.drive_core.IoFailed, blood.drive_core.LinkFault, blood.emit.EmitFault, blood.emit.NativeFault, blood.drive_core.TargetInvalid } {
+    std.os.mkdir_all(objs_dir.clone())?
+    let id = blood.emit.BinaryIdentity.from_hash(vnt_hash(seed), "")?
+    let cc_path = blood.drive_core.cc_program()
+    let receipts = blood.emit.ObjectReceipts.at(objs_dir.clone())
+    let (res, cc) = blood.emit.emit_with_sources_sanitized(
+        move closed, purpose, blood.drive_core.LinkKind.Executable,
+        cc_path.clone(), objs_dir.clone(), receipts, id.emitter,
+        Option<str>.None, blood.emit.HostCacheAccess.ReadWrite, Map.new<blood.link.UnitId, compiler.UnitSource>(),
+        compiler.LocateMode.Off, false, Map.new<blood.link.LayoutId, str>(), compiler.Sanitizer.None
+    )?
+    let target = blood.drive_core.Target.parse_or_host(blood.drive_core.host_target_triple())?
+    let plan = blood.drive_core.LinkPlan { objects: res.objects, out_path: out_bin.clone(), purpose, target, keep_syms: purpose is .Dev }
+    let disk = blood.drive_core.system_disk()
+    let _ = blood.emit.link_package(plan, blood.emit.NativeLinkSpec {}, objs_dir, cc_path, cc, mut disk)?
+}
+
+/// Case k on the BIR VM.
+priv fn vm_case(m: compiler.BirModule, ix: TestIndex, k: u64) -> GOut { vm_named(m, ix, "gen.t$k") }
+
+/// The no-argument function `name` on the BIR VM: its bits, the trap it hit, or why it ran nowhere.
+pub fn vm_named(m: compiler.BirModule, ix: TestIndex, name: str) -> GOut {
+    // K2 links `app`-package units as `app:<name>` (`blood.query.qualified_name`).
+    match ix.function_of(compiler.symbol_hash(compiler.public_symbol("app:$name"))) {
+        Option.Some(value) => {
+            let heap = heap_new()
+            try { let v = run(m, value, [], mut heap, Budget { max_steps: 2000000 })?; GOut.Value { bits: eval_bits(v)? } }
+            catch { Trap { kind, .. } => GOut.Trapped { name: compiler.trap_name(kind) }, Gap { what } => GOut.Missing { why: "vm gap: $what" } }
+        }
+        Option.None => GOut.Missing { why: "vm: $name is not in the module" }
+    }
+}
+
+/// A native child's answer: R and its bits on stdout, or the trap its stderr names.
+pub fn native_case(o: std.sys.Output) -> GOut {
+    if o.status is std.sys.Exit.Code { code: 0 } && o.stdout.starts_with("R ") {
+        let bits: u64 = 0
+        for j in 2..o.stdout.len { let c = o.stdout.byte(j); if c < '0' || c > '9' { break }; bits = bits * 10 + (c - 48u8).to_u64() }
+        return GOut.Value { bits }
+    }
+    for name in compiler.trap_names() { if o.stderr.contains("blood trap: $name in") { return GOut.Trapped { name: name.clone() } } }
+    GOut.Missing { why: "native: ${o.stdout}${o.stderr}" }
+}
+
+test "48 generated programs and 14 string cases answer bit for bit alike on the VM, a clang -O3 binary and the model, and a planted 1-bit flip is caught and shrunk by tear" {
+    provide { std.os.Libc } {
+        let t0 = std.rt.monotonic_ns()
+        let progs: Vec<GProg> = []
+        let tapes: Vec<Vec<u64>> = []
+        for k in 0..G_CASES {
+            let t = std.tape.fresh(G_SEED + k)
+            let planned = t.uint_span(0u64, G_STEPS)
+            let unused: Vec<verify.StepFrame> = []
+            progs.push(g_prog_tape(mut t, planned, mut unused, false))
+            tapes.push(t.used_draws())
+        }
+        let text = r_source(progs)
+        let fx = vnt_k2_open_std()?
+        let fx_dir = fx.dir.clone()
+        defer { vnt_k2_close_std(fx_dir) }
+        let t_stage = vnt_ms(t0)
+        let closed = try { vnt_k2_close(fx, text.clone(), "gen.main")? } catch {
+            blood.Rejected { diags } => { vnt_say("${text}\n"); for d in diags { vnt_say("diag ${blood.code_name(d.code)}\n") }; fail blood.Rejected { diags } }
+            blood.drive.CloseFault.Check { fault } => { vnt_say("close rejected ${fault.item}: ${blood.drive_core.render_why_human(fault.why)}\n"); fail blood.drive.CloseFault.Check { fault: fault.clone() } }
+            _ => ?
+        }
+        let m = blood.drive.link_test_main(closed.clone())?
+        let ix = test_index(m)
+        let vm: Vec<GOut> = [vm_case(m, ix, k) for k in 0..G_CASES]
+        let vs: Vec<GOut> = []
+        for k in 0..G_LN { vs.push(vm_named(m, ix, "gen.s$k")) }
+        for k in 0..G_LN { vs.push(vm_named(m, ix, "gen.r$k")) }
+        let t_vm = vnt_ms(t0)
+
+        let cc = blood.drive_core.cc_program()
+        let dir = blood.drive_core.scratch_work_dir("vnt")?
+        vnt_k2_build(move closed, "$dir/gen.bin", "$dir/objs", blood.drive_core.EmitPurpose.Release, 77)?
+        let t_build = vnt_ms(t0)
+        let cmds: Vec<std.sys.Command> = []
+        for k in 0..G_CASES + 2 * G_LN {
+            let c = std.sys.argv_command(["/usr/bin/env", "BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1", "$dir/gen.bin", "$k"])
+            c.stdout = std.sys.Stream.Capture
+            cmds.push(c)
+        }
+        let outs = provide { std.sys.SystemProcess } { std.sys.run_batch(cmds, 8)? }
+        let native: Vec<GOut> = [native_case(o) for o in outs]
+        try { std.os.remove_all(dir)? } catch { std.os.Errno { .. } => vnt_say("could not remove $dir\n") }
+
+        let values: u64 = 0
+        let bad: u64 = 0
+        for k in 0..G_CASES {
+            let model = m_run(progs[k])
+            if vm[k] is GOut.Value { .. } { values = values + 1 }
+            if !g_same(vm[k], native[k]) || !g_same(vm[k], model) {
+                bad = bad + 1
+                vnt_say("DIVERGE t$k: vm=${g_text(vm[k])} native=${g_text(native[k])} model=${g_text(model)} token=${std.tape.replay_token("vm-native", G_SEED + k, tapes[k])}\n${r_case(progs[k], k)}\n")
+            }
+        }
+        let svalues: u64 = 0
+        let sbad: u64 = 0
+        for k in 0..2 * G_LN {
+            if vs[k] is GOut.Value { .. } { svalues = svalues + 1 }
+            if !g_same(vs[k], native[G_CASES + k]) { sbad = sbad + 1; vnt_say("DIVERGE str#$k: vm=${g_text(vs[k])} native=${g_text(native[G_CASES + k])}\n") }
+        }
+        let caught: Vec<u64> = [k for k in 0..G_CASES if !g_same(g_flip(progs[k], vm[k]), native[k])]
+        let first: u64 = if caught.len() > 0 { caught[0] } else { 0 }
+        let shrunk = verify.shrink<FlipJudge>(FlipJudge {}, g_flip_id(), G_STEPS, 512, tapes[first].clone())
+        let back = std.Tape.replaying(shrunk.draws.clone())
+        let back_planned = back.uint_span(0u64, G_STEPS)
+        let back_unused: Vec<verify.StepFrame> = []
+        let small = g_prog_tape(mut back, back_planned, mut back_unused, false)
+        vnt_say("TEAR-H2 cc=$cc programs=$G_CASES values=$values traps=${G_CASES - values} diverge=$bad str=${G_LN * 2} str_values=$svalues str_diverge=$sbad flip_caught=${caught.len()} stage_ms=$t_stage vm_ms=${t_vm - t_stage} build_ms=${t_build - t_vm} total_ms=${vnt_ms(t0)}\n")
+        vnt_say("shrunk t$first from ${tapes[first].len()} to ${shrunk.draws.len()} draws in ${shrunk.replays} replays, ${small.stmts.len()} statement(s), ${small.nodes.len()} node(s):\n${r_case(small, 0)}")
+        assert bad == 0
+        assert sbad == 0 && svalues == 2 * G_LN
+        assert caught.len() > 0
+        assert small.stmts.len() == 1 && small.nodes.len() <= 4
+        assert !g_same(m_run(small), g_flip(small, m_run(small)))
+    }
+}
+
+/// The consuming-`for` batch. `for x in move xs` over a `Vec` takes each item out of the vector
+/// (no copy) and gives the vector up with the count taken, on every way out: the walk running out,
+/// a `break`, a `return` and a `?`. Linear items are each consumed by the body; their vector is
+/// a literal, since `Vec.push` takes no linear `T` until std's `Vec` is `<linear T>`. The `l_`
+/// cases take linear values apart: a shell that owns no storage is stated spent by a drop that
+/// frees nothing, in a loop, a generic and beside owned fields.
+pub const G_DRAIN_ITEMS: str = """
+struct Tok { name: str, n: u64 }
+linear struct Fd { raw: u64 }
+fn shut(move f: Fd) -> u64 { let Fd { raw } = f; raw }
+fn words(n: u64) -> Vec<str> { let v: Vec<str> = []; let j: u64 = 0u64; while j < n { v.push(build(j + 20u64)); j = j + 1u64 }; v }
+fn fds3() -> Vec<Fd> { [Fd { raw: 1u64 }, Fd { raw: 2u64 }, Fd { raw: 3u64 }] }
+fn fds0() -> Vec<Fd> { let v: Vec<Fd> = []; v }
+fn d_all(n: u64) -> u64 { let h: u64 = 7u64; for w in move words(n) { h = h.wrapping_mul(31u64) ^ w.len }; h }
+fn d_break(n: u64, stop: u64) -> u64 { let h: u64 = 7u64; let i: u64 = 0u64; for w in move words(n) { if i == stop { break }; h = h.wrapping_mul(31u64) ^ w.len; i = i + 1u64 }; h }
+fn d_return(n: u64, stop: u64) -> u64 { let i: u64 = 0u64; for w in move words(n) { if i == stop { return w.len + 1000u64 }; i = i + 1u64 }; 5u64 }
+fn d_keep(n: u64) -> u64 { let kept: Vec<str> = []; for w in move words(n) { if w.len % 2u64 == 0u64 { kept.push(w) } }; let h: u64 = kept.len(); for k in kept { h = h.wrapping_mul(31u64) ^ k.len }; h }
+fn d_try(n: u64, bad: u64) -> u64 fails { Bad } { let h: u64 = 0u64; for w in move words(n) { h = h + chk(w.len + bad)? }; h }
+fn d_tried(n: u64, bad: u64) -> u64 { try { d_try(n, bad)? } catch { Bad { code } => code + 9000u64 } }
+fn d_fds() -> u64 { let h: u64 = 0u64; for f in move fds3() { h = h.wrapping_mul(3u64) + shut(move f) }; h }
+fn d_fds0() -> u64 { let h: u64 = 4u64; for f in move fds0() { h = h.wrapping_mul(3u64) + shut(move f) }; h }
+fn d_nested(n: u64) -> u64 { let vv: Vec<Vec<str>> = []; let j: u64 = 0u64; while j < n { vv.push(words(j + 1u64)); j = j + 1u64 }; let h: u64 = 1u64; for v in move vv { for w in move v { if w.len == 22u64 { break }; h = h.wrapping_mul(31u64) ^ w.len } }; h }
+fn d_toks(n: u64) -> u64 { let v: Vec<Tok> = []; let j: u64 = 0u64; while j < n { v.push(Tok { name: build(j + 30u64), n: j }); j = j + 1u64 }; let h: u64 = 3u64; for t in move v { h = h.wrapping_mul(31u64) ^ (t.name.len + t.n) }; h }
+fn d_pairs(n: u64) -> u64 { let v: Vec<(str, u64)> = []; let j: u64 = 0u64; while j < n { v.push((build(j + 25u64), j)); j = j + 1u64 }; let h: u64 = 5u64; for (s, k) in move v { h = h.wrapping_mul(31u64) ^ (s.len + k) }; h }
+fn d_else(n: u64, want: u64) -> u64 { for w in move words(n) { if w.len == want { break w.len } } else { 3u64 } }
+fn d_bits(n: u64) -> u64 { let v: Vec<u64> = []; let j: u64 = 0u64; while j < n { v.push(j * 3u64); j = j + 1u64 }; let h: u64 = 9u64; for x in move v { h = h.wrapping_mul(31u64) ^ x }; h }
+fn d_many() -> u64 { let h: u64 = 0u64; let r: u64 = 0u64; while r < 40u64 { h = h ^ d_break(9u64, r % 9u64) ^ d_all(5u64) ^ d_return(6u64, r % 7u64); r = r + 1u64 }; h }
+struct DrainBag { xs: Vec<str>, tag: str, n: u64 }
+fn d_field(n: u64) -> u64 { let b = DrainBag { xs: words(n), tag: build(27u64), n: 13u64 }; let h: u64 = 7u64; for w in move b.xs { h = h.wrapping_mul(31u64) ^ w.len }; h ^ b.tag.len ^ b.n }
+fn d_field_break(n: u64, stop: u64) -> u64 { let b = DrainBag { xs: words(n), tag: build(29u64), n: 17u64 }; let h: u64 = 7u64; let i: u64 = 0u64; for w in move b.xs { if i == stop { break }; h = h.wrapping_mul(31u64) ^ w.len; i = i + 1u64 }; h ^ b.tag.len ^ b.n }
+fn d_field_bits(n: u64) -> u64 { let b = (words(n), 41u64); let h: u64 = 7u64; for w in move b.0 { h = h.wrapping_mul(31u64) ^ w.len }; h ^ b.1 }
+fn d_allocs(n: u64) -> u64 { let v = words(n); let before = std.perf.heap_allocs(); let h: u64 = 0u64; for w in move v { h = h + w.len }; std.perf.heap_allocs() - before + h - h }
+linear struct Pair { a: Fd, b: u64 }
+linear struct Guard<T> { v: T }
+linear struct Sess { name: str, fd: Fd }
+struct Inner { s: str, k: u64 }
+linear struct Outer { x: Inner, y: Inner, n: u64 }
+fn l_pair(n: u64) -> u64 { let p = Pair { a: Fd { raw: n }, b: n + 1u64 }; let Pair { a, b } = p; shut(move a) * 10u64 + b }
+fn l_open<T>(move g: Guard<T>) -> T { let Guard { v } = g; v }
+fn l_guard(n: u64) -> u64 { let g = Guard<u64> { v: n }; let s = Guard<str> { v: build(n + 20u64) }; l_open<u64>(move g) + l_open<str>(move s).len }
+fn l_opt(move o: Option<Fd>) -> u64 { match o { Option.Some { value } => shut(move value) + 1u64, Option.None => 0u64 } }
+fn l_opts(n: u64) -> u64 { let a: Option<Fd> = Option.Some { value: Fd { raw: n } }; let b: Option<Fd> = Option.None; l_opt(move a) * 100u64 + l_opt(move b) }
+fn l_sess(n: u64) -> u64 { let s = Sess { name: build(n + 20u64), fd: Fd { raw: n } }; let Sess { name, fd } = s; shut(move fd) * 100u64 + name.len }
+fn l_outer(n: u64) -> u64 { let o = Outer { x: Inner { s: build(n + 20u64), k: 1u64 }, y: Inner { s: build(n + 30u64), k: 2u64 }, n }; let Outer { x, n: m, .. } = o; m * 1000u64 + x.s.len + x.k }
+fn l_spin(k: u64) -> u64 { let s: u64 = 0u64; let i: u64 = 0u64; while i < k { let Fd { raw } = Fd { raw: i * 3u64 }; s = s + raw; i = i + 1u64 }; s }
+fn l_tuple(n: u64) -> u64 { let pr: (Fd, u64) = (Fd { raw: n }, 7u64); let (f, k) = pr; shut(move f) + k }
+fn l_match(n: u64) -> u64 { let f = Fd { raw: n }; match f { Fd { raw } => raw + 2u64 } }
+"""
+
+/// The batch as one source: the header, case `k` as `c$k`, and a main that runs case argv[0] and prints its bits.
+priv fn drain_source(calls: Vec<str>) -> str {
+    let out = "namespace gen;\n${G_ITEMS}${G_STR_ITEMS}${G_DRAIN_ITEMS}"
+    let arms = ""
+    for k in 0..calls.len() {
+        out = "${out}fn c${k}() -> u64 { ${calls[k]} }\n"
+        arms = "${arms}${k} => c${k}(), "
+    }
+    "${out}fn main() -> u8 {\n    provide { std.sys.SystemEnv, std.os.Libc } {\n        let args = std.os.args()\n        let a: str = args[0]\n        let k: u64 = 0u64\n        for j: u64 in 0u64..a.len { k = k * 10u64 + (a.byte(j) - 48u8).to_u64() }\n        let r: u64 = match k { ${arms}_ => 0u64 }\n        try { std.os.print(\"R $${r}\\n\")? } catch { std.os.Errno { .. } => () }\n        0u8\n    }\n}\n"
+}
+
+/// The reference answers: `words(n)` holds strings of 20, 21, ... bytes.
+priv fn dm_walk(n: u64, stop: u64) -> u64 { let h: u64 = 7; for j in 0..n { if j == stop { break }; h = h.wrapping_mul(31) ^ (j + 20) }; h }
+priv fn dm_return(n: u64, stop: u64) -> u64 { if stop < n { stop + 20 + 1000 } else { 5 } }
+priv fn dm_keep(n: u64) -> u64 {
+    let kept: Vec<u64> = [j + 20 for j in 0..n if (j + 20) % 2 == 0]
+    let h: u64 = kept.len()
+    for k in kept { h = h.wrapping_mul(31) ^ k }
+    h
+}
+priv fn dm_tried(n: u64, bad: u64) -> u64 {
+    let h: u64 = 0
+    for j in 0..n { let x = j + 20 + bad; if x % 3 == 1 { return x / 3 + 9000 }; h = h + x + 1 }
+    h
+}
+priv fn dm_fds(n: u64) -> u64 { let h: u64 = 0; for j in 0..n { h = h.wrapping_mul(3) + j + 1 }; h }
+priv fn dm_nested(n: u64) -> u64 {
+    let h: u64 = 1
+    for outer in 0..n { for j in 0..outer + 1 { if j + 20 == 22 { break }; h = h.wrapping_mul(31) ^ (j + 20) } }
+    h
+}
+priv fn dm_fold(n: u64, seed: u64, base: u64) -> u64 { let h: u64 = seed; for j in 0..n { h = h.wrapping_mul(31) ^ (j + base + j) }; h }
+priv fn dm_else(n: u64, want: u64) -> u64 { if want >= 20 && want < 20 + n { want } else { 3 } }
+priv fn dm_bits(n: u64) -> u64 { let h: u64 = 9; for j in 0..n { h = h.wrapping_mul(31) ^ (j * 3) }; h }
+priv fn dm_many() -> u64 { let h: u64 = 0; for r in 0..40 { h = h ^ dm_walk(9, r % 9) ^ dm_walk(5, 5) ^ dm_return(6, r % 7) }; h }
+
+test "a consuming for over a Vec takes its items without a copy and frees the rest on every way out, and linear values taken apart run: VM, a clang -O3 binary under poison, and the model agree" {
+    provide { std.os.Libc } {
+        let t0 = std.rt.monotonic_ns()
+        // Each case: the call, what the model answers, and whether the VM is held to it too (the
+        // allocation count is native's own).
+        let cases: Vec<(str, u64, bool)> = [
+            ("d_all(0u64)", dm_walk(0, 0), true), ("d_all(1u64)", dm_walk(1, 1), true), ("d_all(9u64)", dm_walk(9, 9), true),
+            ("d_break(9u64, 0u64)", dm_walk(9, 0), true), ("d_break(9u64, 4u64)", dm_walk(9, 4), true), ("d_break(9u64, 8u64)", dm_walk(9, 8), true), ("d_break(3u64, 7u64)", dm_walk(3, 7), true),
+            ("d_return(6u64, 0u64)", dm_return(6, 0), true), ("d_return(6u64, 5u64)", dm_return(6, 5), true), ("d_return(6u64, 6u64)", dm_return(6, 6), true),
+            ("d_keep(8u64)", dm_keep(8), true), ("d_keep(0u64)", dm_keep(0), true),
+            ("d_tried(6u64, 0u64)", dm_tried(6, 0), true), ("d_tried(6u64, 1u64)", dm_tried(6, 1), true), ("d_tried(6u64, 2u64)", dm_tried(6, 2), true),
+            ("d_fds0()", 4, true), ("d_fds()", dm_fds(3), true),
+            ("d_nested(5u64)", dm_nested(5), true),
+            ("d_toks(6u64)", dm_fold(6, 3, 30), true), ("d_pairs(6u64)", dm_fold(6, 5, 25), true),
+            ("d_else(6u64, 23u64)", dm_else(6, 23), true), ("d_else(6u64, 99u64)", dm_else(6, 99), true), ("d_else(0u64, 20u64)", dm_else(0, 20), true),
+            ("d_bits(0u64)", dm_bits(0), true), ("d_bits(11u64)", dm_bits(11), true),
+            ("d_many()", dm_many(), true),
+            ("l_pair(4u64)", 45, true), ("l_guard(5u64)", 30, true), ("l_opts(6u64)", 700, true), ("l_sess(3u64)", 323, true),
+            ("l_outer(2u64)", 2023, true), ("l_spin(5u64)", 30, true), ("l_tuple(9u64)", 16, true), ("l_match(8u64)", 10, true),
+            ("d_field(0u64)", dm_walk(0, 0) ^ 27u64 ^ 13u64, true), ("d_field(6u64)", dm_walk(6, 6) ^ 27u64 ^ 13u64, true),
+            ("d_field_break(6u64, 2u64)", dm_walk(6, 2) ^ 29u64 ^ 17u64, true), ("d_field_bits(5u64)", dm_walk(5, 5) ^ 41u64, true),
+            ("d_allocs(12u64)", 0, false),
+        ]
+        let text = drain_source([c.0.clone() for c in cases])
+        let fx = vnt_k2_open_std()?
+        let fx_dir = fx.dir.clone()
+        defer { vnt_k2_close_std(fx_dir) }
+        let closed = try { vnt_k2_close(fx, text.clone(), "gen.main")? } catch {
+            blood.Rejected { diags } => { vnt_say("${text}\n"); for d in diags { vnt_say("diag ${blood.code_name(d.code)}\n") }; fail blood.Rejected { diags } }
+            blood.drive.CloseFault.Check { fault } => { vnt_say("close rejected ${fault.item}: ${blood.drive_core.render_why_human(fault.why)}\n"); fail blood.drive.CloseFault.Check { fault: fault.clone() } }
+            _ => ?
+        }
+        let m = blood.drive.link_test_main(closed.clone())?
+        // The lowering is the one under test: the module really holds the take and the drop.
+        let takes: u64 = 0
+        let drops: u64 = 0
+        for f in m.functions { for b in f.function.blocks { for inst in b.insts {
+            if inst.op is compiler.BirOp.BufGet { take: true, .. } { takes = takes + 1 }
+            if inst.op is compiler.BirOp.BufDropFrom { .. } { drops = drops + 1 }
+        } } }
+        let ix = test_index(m)
+        let vm: Vec<GOut> = [vm_named(m, ix, "gen.c$k") for k in 0..cases.len()]
+        let t_vm = vnt_ms(t0)
+
+        let cc = blood.drive_core.cc_program()
+        let dir = blood.drive_core.scratch_work_dir("vnd")?
+        vnt_k2_build(move closed, "$dir/gen.bin", "$dir/objs", blood.drive_core.EmitPurpose.Release, 115)?
+        let cmds: Vec<std.sys.Command> = []
+        for k in 0..cases.len() {
+            let c = std.sys.argv_command(["/usr/bin/env", "BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1", "$dir/gen.bin", "$k"])
+            c.stdout = std.sys.Stream.Capture
+            cmds.push(c)
+        }
+        let outs = provide { std.sys.SystemProcess } { std.sys.run_batch(cmds, 8)? }
+        let native: Vec<GOut> = [native_case(o) for o in outs]
+        try { std.os.remove_all(dir)? } catch { std.os.Errno { .. } => vnt_say("could not remove $dir\n") }
+
+        let bad: u64 = 0
+        for k in 0..cases.len() {
+            let want = GOut.Value { bits: cases[k].1 }
+            if !g_same(native[k], want) || (cases[k].2 && !g_same(vm[k], want)) {
+                bad = bad + 1
+                vnt_say("DRAIN DIVERGE c$k ${cases[k].0}: vm=${g_text(vm[k])} native=${g_text(native[k])} model=${g_text(want)}\n")
+            }
+        }
+        vnt_say("DRAIN cc=$cc cases=${cases.len()} takes=$takes drops=$drops diverge=$bad vm_ms=$t_vm total_ms=${vnt_ms(t0)}\n")
+        assert takes > 0 && drops > 0
+        assert bad == 0
+    }
+}
+/// `body` as its own program beside a linear `Fd` and `Pair`, through ingest and the full close:
+/// "ok", or the first thing that turned it away.
+priv fn linear_close(fx: VntK2, body: str, n: u64) -> str needs { std.os.Libc } fails { std.sys.IoError, blood.store_v2.DiskFault, blood.query.QueryFault, blood.drive.CloseFault } {
+    let _ = n
+    let text = "namespace gen;\nlinear struct Fd { raw: u64 }\nlinear struct Pair { a: Fd, b: u64 }\nfn shut(move f: Fd) -> u64 { let Fd { raw } = f; raw }\n${body}\n"
+    try { let _ = vnt_k2_close(fx, text, "gen.main")?; "ok" } catch {
+        blood.Rejected { diags } => "stage:${if diags.len() > 0 { blood.code_name(diags[0].code) } else { "?" }}"
+        NotFound { .. } => "no main"
+        blood.drive.CloseFault.Check { fault } => "${fault.item}: ${match fault.why { blood.drive.Why.Rejected { diags } if diags.len() > 0 => blood.code_name(diags[0].code), _ => "?" }}"
+        blood.drive.CloseFault.BodyGap { item, reason } => "body gap ${item}: ${reason}"
+        blood.drive.CloseFault.InvalidBir { item, reason } => "invalid bir ${item}: ${reason}"
+        blood.drive.CloseFault.Unsupported { item, .. } => "unsupported ${item}"
+        _ => ?
+    }
+}
+
+test "a linear value nothing consumes is turned away by the full close, whatever its type's name is to the body: an unused binding, a walk a break leaves, a parameter never read" {
+    provide { std.os.Libc } {
+        let fx = vnt_k2_open_std()?
+        let fx_dir = fx.dir.clone()
+        defer { vnt_k2_close_std(fx_dir) }
+        // `leak` never names `Fd`: the binding's type reaches it only through `Pair`'s field.
+        assert linear_close(fx, "fn leak(move p: Pair) -> u64 { let Pair { a, b } = p; b }\nfn main() -> u8 { let p = Pair { a: Fd { raw: 1u64 }, b: 2u64 }; leak(move p).to_u8() }", 0)? == "gen.leak: linear_not_consumed"
+        // The items a `break` leaves are linear and `Fd` is no `Discard`: they cannot be dropped.
+        assert linear_close(fx, "fn first(move fs: Vec<Fd>) -> u64 { let h: u64 = 0u64; for f in move fs { h = shut(move f); break }; h }\nfn main() -> u8 { first([Fd { raw: 1u64 }, Fd { raw: 2u64 }]).to_u8() }", 1)? == "gen.first: linear_not_consumed"
+        assert linear_close(fx, "fn idle(move f: Fd) -> u64 { 1u64 }\nfn main() -> u8 { idle(Fd { raw: 1u64 }).to_u8() }", 2)? == "gen.idle: linear_not_consumed"
+        // The same store still closes a program that consumes every one.
+        assert linear_close(fx, "fn both(move p: Pair) -> u64 { let Pair { a, b } = p; shut(move a) + b }\nfn main() -> u8 { both(Pair { a: Fd { raw: 1u64 }, b: 2u64 }).to_u8() }", 3)? == "ok"
+    }
+}
+/// One hand-written wrap-shift case: its call text, its bit answer, or the trap a checked shift takes.
+pub struct WCase { call: str, bits: u64, traps: bool }
+
+/// The low `w` bits set: a scalar's mask.
+priv fn wsh_mask(w: u64) -> u64 { if w == 64 { std.u64.MAX } else { (1u64 << w) - 1u64 } }
+
+/// The bits a wrap left shift keeps: the amount is taken mod the width.
+priv fn wsh_shl(w: u64, x: u64, n: u64) -> u64 { (x << (n % w)) & wsh_mask(w) }
+
+/// The bits a wrap right shift keeps: logical for an unsigned width, arithmetic for a signed one.
+priv fn wsh_shr(w: u64, signed: bool, x: u64, n: u64) -> u64 {
+    let mask = wsh_mask(w)
+    let k = n % w
+    if k == 0 { x & mask } else if signed && w == 64 { (x.to_i64() >> k.to_i64()).to_u64() } else if signed {
+        let sh = 64 - w
+        (((x << sh).to_i64() >> sh.to_i64()) >> k.to_i64()).to_u64() & mask
+    } else { (x & mask) >> k }
+}
+
+/// The generated program's conversion of a typed result to u64: identity but for i32, masked to its 32 bits.
+priv fn wsh_to_u64(ty: str, expr: str) -> str { if ty == "u64" { expr.clone() } else if ty == "i32" { "(${expr}.to_u64() & 4294967295u64)" } else { "${expr}.to_u64()" } }
+
+/// The matrix's source: wrap and checked shifts for every width, four folded consts, one `c$k` per case and argv dispatch.
+priv fn wrap_shift_source(cases: Vec<WCase>) -> str {
+    let out = "namespace gen;\n"
+    for t in ["u8", "u32", "u64", "i32", "i64"] {
+        out = "${out}@overflow(wrap)\nfn wshl_${t}(x: ${t}, n: ${t}) -> ${t} { x << n }\n@overflow(wrap)\nfn wshr_${t}(x: ${t}, n: ${t}) -> ${t} { x >> n }\n"
+        out = "${out}fn cshl_${t}(x: ${t}, n: ${t}) -> ${t} { x << n }\nfn cshr_${t}(x: ${t}, n: ${t}) -> ${t} { x >> n }\n"
+    }
+    out = "${out}const KW0: u8 = wshl_u8(165u8, 8u8)\nconst KW1: i32 = wshl_i32((-129i32), 32i32)\nconst KW2: i64 = wshr_i64((-129i64), 64i64)\nconst KW3: u32 = wshr_u32(3735928559u32, 255u32)\n"
+    out = "${out}fn kw0() -> u64 { KW0.to_u64() }\nfn kw1() -> u64 { (KW1.to_u64() & 4294967295u64) }\nfn kw2() -> u64 { KW2.to_u64() }\nfn kw3() -> u64 { KW3.to_u64() }\n"
+    for k in 0..cases.len() {
+        let call = cases[k].call.clone()
+        out = "${out}fn c${k}() -> u64 { ${call} }\n"
+    }
+    let arms = ""
+    for k in 0..cases.len() { arms = "${arms}${k} => c${k}(), " }
+    for j in 0..4 { arms = "${arms}${cases.len() + j} => kw${j}(), " }
+    "${out}fn main() -> u8 {\n    provide { std.sys.SystemEnv, std.os.Libc } {\n        let args = std.os.args()\n        let a: str = args[0]\n        let k: u64 = 0u64\n        for j: u64 in 0u64..a.len { k = k * 10u64 + (a.byte(j) - 48u8).to_u64() }\n        let r: u64 = match k { ${arms}_ => 0u64 }\n        try { std.os.print(\"R $${r}\\n\")? } catch { std.os.Errno { .. } => () }\n        0u8\n    }\n}\n"
+}
+
+test "wrap shifts mask their amount bit for bit on the VM, a clang -O3 binary and the model at every width, and const folding agrees" {
+    provide { std.os.Libc } {
+        let t0 = std.rt.monotonic_ns()
+        let rows: Vec<(str, u64, bool, u64, str)> = [
+            ("u8", 8, false, 165u64, "165u8"),
+            ("u32", 32, false, 3735928559u64, "3735928559u32"),
+            ("u64", 64, false, 81985529216486895u64, "81985529216486895u64"),
+            ("i32", 32, true, 4294967167u64, "(-129i32)"),
+            ("i64", 64, true, 18446744073709551487u64, "(-129i64)"),
+        ]
+        let cases: Vec<WCase> = []
+        for i in 0..rows.len() {
+            let t = rows[i].0.clone()
+            let w = rows[i].1
+            let signed = rows[i].2
+            let x = rows[i].3
+            let xlit = rows[i].4.clone()
+            for n in [0u64, 1u64, w - 1u64, w, w + 1u64, 255u64] {
+                cases.push(WCase { call: wsh_to_u64(t.clone(), "wshl_${t}(${xlit}, ${n}${t})"), bits: wsh_shl(w, x, n), traps: false })
+                cases.push(WCase { call: wsh_to_u64(t.clone(), "wshr_${t}(${xlit}, ${n}${t})"), bits: wsh_shr(w, signed, x, n), traps: false })
+            }
+            // A checked shift still traps at the width and computes the same bits below it.
+            for n in [w - 1u64, w] {
+                cases.push(WCase { call: wsh_to_u64(t.clone(), "cshl_${t}(${xlit}, ${n}${t})"), bits: wsh_shl(w, x, n), traps: n >= w })
+                cases.push(WCase { call: wsh_to_u64(t.clone(), "cshr_${t}(${xlit}, ${n}${t})"), bits: wsh_shr(w, signed, x, n), traps: n >= w })
+            }
+        }
+        let konst: Vec<u64> = [wsh_shl(8, 165, 8), wsh_shl(32, 4294967167, 32), wsh_shr(64, true, 18446744073709551487u64, 64), wsh_shr(32, false, 3735928559u64, 255)]
+        let text = wrap_shift_source(cases)
+        let fx = vnt_k2_open_std()?
+        let fx_dir = fx.dir.clone()
+        defer { vnt_k2_close_std(fx_dir) }
+        let t_stage = vnt_ms(t0)
+        let closed = try { vnt_k2_close(fx, text.clone(), "gen.main")? } catch {
+            blood.Rejected { diags } => { vnt_say("${text}\n"); for d in diags { vnt_say("diag ${blood.code_name(d.code)}\n") }; fail blood.Rejected { diags } }
+            blood.drive.CloseFault.Check { fault } => { vnt_say("close rejected ${fault.item}: ${blood.drive_core.render_why_human(fault.why)}\n"); fail blood.drive.CloseFault.Check { fault: fault.clone() } }
+            _ => ?
+        }
+        let m = blood.drive.link_test_main(closed.clone())?
+        let wrap_ops: u64 = 0
+        let checked_ops: u64 = 0
+        for f in m.functions { for b in f.function.blocks { for inst in b.insts {
+            if inst.op is compiler.BirOp.Binary { op: compiler.BirBinOp.ShlWrap | compiler.BirBinOp.ShrWrap, .. } { wrap_ops = wrap_ops + 1 }
+            if inst.op is compiler.BirOp.Binary { op: compiler.BirBinOp.ShlChecked | compiler.BirBinOp.ShrChecked, .. } { checked_ops = checked_ops + 1 }
+        } } }
+        let ix = test_index(m)
+        let total: u64 = cases.len() + 4
+        let vm: Vec<GOut> = [vm_named(m, ix, "gen.c${k}") for k in 0..cases.len()]
+        let vk: Vec<GOut> = [vm_named(m, ix, "gen.kw0"), vm_named(m, ix, "gen.kw1"), vm_named(m, ix, "gen.kw2"), vm_named(m, ix, "gen.kw3")]
+        let t_vm = vnt_ms(t0)
+
+        let cc = blood.drive_core.cc_program()
+        let dir = blood.drive_core.scratch_work_dir("vnw")?
+        vnt_k2_build(move closed, "$dir/gen.bin", "$dir/objs", blood.drive_core.EmitPurpose.Release, 331)?
+        let t_build = vnt_ms(t0)
+        let cmds: Vec<std.sys.Command> = []
+        for k in 0..total {
+            let c = std.sys.argv_command(["/usr/bin/env", "BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1", "$dir/gen.bin", "$k"])
+            c.stdout = std.sys.Stream.Capture
+            cmds.push(c)
+        }
+        let outs = provide { std.sys.SystemProcess } { std.sys.run_batch(cmds, 8)? }
+        let native: Vec<GOut> = [native_case(o) for o in outs]
+        try { std.os.remove_all(dir)? } catch { std.os.Errno { .. } => vnt_say("could not remove $dir\n") }
+
+        let bad: u64 = 0
+        let values: u64 = 0
+        let traps: u64 = 0
+        for k in 0..cases.len() {
+            let want: GOut = if cases[k].traps { GOut.Trapped { name: "shift_out_of_bounds" } } else { GOut.Value { bits: cases[k].bits } }
+            if cases[k].traps { traps = traps + 1 } else { values = values + 1 }
+            if !g_same(vm[k], want) || !g_same(native[k], want) {
+                bad = bad + 1
+                let call = cases[k].call.clone()
+                vnt_say("WSHIFT DIVERGE c$k ${call}: vm=${g_text(vm[k])} native=${g_text(native[k])} want=${g_text(want)}\n")
+            }
+        }
+        for j in 0..4 {
+            let at = cases.len() + j
+            let want = GOut.Value { bits: konst[j] }
+            if !g_same(vk[j], want) || !g_same(native[at], want) {
+                bad = bad + 1
+                vnt_say("WSHIFT CONST DIVERGE kw$j: vm=${g_text(vk[j])} native=${g_text(native[at])} want=${g_text(want)}\n")
+            }
+        }
+        vnt_say("WSHIFT cc=$cc cases=$total wrap_ops=$wrap_ops checked_ops=$checked_ops values=$values traps=$traps diverge=$bad stage_ms=$t_stage vm_ms=${t_vm - t_stage} build_ms=${t_build - t_vm} total_ms=${vnt_ms(t0)}\n")
+        assert wrap_ops > 0 && checked_ops > 0 && values > 0 && traps > 0
+        assert bad == 0
+    }
+}
+
+test "vnt std snapshot key mixes producer identity and shared root rejects symlinks, files and loose modes" {
+    let files: Vec<(str, Vec<u8>)> = [("std/a.blood", [1u8, 2u8, 3u8])]
+    let p1 = blood_core.ContentDigest { a: 1, b: 2, c: 3, d: 4 }
+    let p2 = blood_core.ContentDigest { a: 1, b: 2, c: 3, d: 5 }
+    let k1 = vnt_std_snapshot_key(p1, files)
+    assert k1 == vnt_std_snapshot_key(p1, files)
+    assert k1 != vnt_std_snapshot_key(p2, files)
+    let standalone: Option<Vec<u8>> = .Some(std.bytes.of_str("test-bin\0--case\0foo\0"))
+    let worker_cmd: Option<Vec<u8>> = .Some(std.bytes.of_str("blood\0${blood.dev_x64.WORKER_FLAG}\0/root\0deadbeef\0/sock\0"))
+    assert vnt_select_producer(true, standalone, .Some(p1)) == .Some(p1)
+    assert vnt_select_producer(true, standalone, .Some(p2)) == .Some(p2)
+    assert vnt_select_producer(true, standalone, .None) is .None
+    assert vnt_select_producer(true, .Some(std.bytes.of_str("test-bin\0")), .Some(p1)) == .Some(p1)
+    assert vnt_select_producer(true, .Some(std.bytes.of_str("test-bin\0\0")), .Some(p1)) == .Some(p1)
+    assert vnt_select_producer(true, .Some(std.bytes.of_str("/tmp/${blood.dev_x64.WORKER_FLAG}/test-bin\00\0")), .Some(p1)) == .Some(p1)
+    assert vnt_select_producer(true, .Some(std.bytes.of_str("test-bin\0--internal\0")), .Some(p1)) == .Some(p1)
+    assert vnt_select_producer(true, worker_cmd, .Some(p1)) is .None
+    assert vnt_select_producer(true, .Some(std.bytes.of_str("\0${blood.dev_x64.WORKER_FLAG}\0")), .Some(p1)) is .None
+    assert vnt_select_producer(true, .Some(std.bytes.of_str("blood\0${blood.dev_x64.WORKER_FLAG}")), .Some(p1)) is .None
+    assert vnt_select_producer(true, .Some(std.bytes.of_str("blood\0--internal-comptime-worker\0/sock\01\0")), .Some(p1)) is .None
+    assert vnt_select_producer(true, .Some([]), .Some(p1)) is .None
+    assert vnt_select_producer(true, .Some(std.bytes.of_str("blood")), .Some(p1)) is .None
+    assert vnt_select_producer(true, .None, .Some(p1)) is .None
+    assert vnt_select_producer(false, .None, .Some(p1)) == .Some(p1)
+    assert vnt_select_producer(false, worker_cmd, .Some(p1)) == .Some(p1)
+    assert vnt_select_producer(false, worker_cmd, .None) is .None
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let live = vnt_producer_digest()
+        if std.os.linux() {
+            let cmd = vnt_read_linux_cmdline()
+            assert cmd is .Some(raw) && if vnt_linux_worker_cmdline(raw.view_of()) { live is .None } else { live is .Some(p) && !p.is_zero() }
+        } else {
+            assert live is .Some(p) && !p.is_zero()
+        }
+        let scratch = blood.drive_core.scratch_work_dir("vnt-root-test")?
+        defer { let _ = (try std.os.remove_all(scratch)).ok() }
+        let ok_root = vnt_shared_root_in(scratch)
+        assert ok_root is .Some(r) && vnt_shared_root_in(scratch) is .Some(r2) && r2 == r
+        if std.os.target_os() <= 1u8 {
+            let uid = blood.dev.worker_uid().to_u64()
+            let leaf = "vnt-k2-std-u$uid"
+            if ok_root is .Some(r) {
+                let st = std.os.lstat(r)?
+                assert std.sys.stat_mode(st).to_u32() == blood.dev.PRIVATE_DIR_MODE
+                assert std.sys.stat_uid(st) == blood.dev.worker_uid()
+            }
+            let sym_base = "$scratch/sym"
+            std.os.mkdir(sym_base, blood.dev.PRIVATE_DIR_CREATE_MODE)?
+            let target = "$scratch/target"
+            std.os.mkdir(target, blood.dev.PRIVATE_DIR_CREATE_MODE)?
+            let pdir = std.os.DirFd.open_dir(sym_base)?
+            defer std.os.DirFd.close_quiet(move pdir)
+            std.os.symlinkat(target, pdir, leaf)?
+            assert vnt_shared_root_in(sym_base) is .None
+
+            let file_base = "$scratch/file"
+            std.os.mkdir(file_base, blood.dev.PRIVATE_DIR_CREATE_MODE)?
+            std.sys.Fs.write("$file_base/$leaf", [1u8])?
+            assert vnt_shared_root_in(file_base) is .None
+
+            let loose_base = "$scratch/loose"
+            std.os.mkdir(loose_base, blood.dev.PRIVATE_DIR_CREATE_MODE)?
+            let loose = "$loose_base/$leaf"
+            std.os.mkdir(loose, 493u32)?
+            let ld = std.os.DirFd.open_dir_nofollow(loose)?
+            defer std.os.DirFd.close_quiet(move ld)
+            std.os.fchmod(ld.raw_fd(), 493u32)?
+            assert vnt_shared_root_in(loose_base) is .None
+        }
+        let disk = blood.drive_core.system_disk()
+        let tiny: Vec<(str, Vec<u8>)> = [("std/a.blood", std.bytes.of_str("namespace std;\npub fn vnt_probe() -> u64 { 1u64 }\n"))]
+        let shared_base = "$scratch/shared"
+        let d1 = "$scratch/img1"
+        let d2 = "$scratch/img2"
+        std.sys.Fs.make_dir_all(d1)?
+        std.sys.Fs.make_dir_all(d2)?
+        let wp1 = vnt_select_producer(true, worker_cmd, .Some(p1))
+        let wp2 = vnt_select_producer(true, worker_cmd, .Some(p1))
+        let wkey = vnt_std_snapshot_key(wp1 ?? blood_core.ContentDigest.zero(), tiny)
+        let .Some((s1, r1)) = vnt_resolve_std_snapshot(shared_base, d1, wp1, wkey, tiny, disk) else { assert false; return }
+        let .Some((s2, r2)) = vnt_resolve_std_snapshot(shared_base, d2, wp2, wkey, tiny, disk) else { assert false; return }
+        assert r1 == "" && r2 == "" && s1 != s2 && s1.starts_with(d1) && s2.starts_with(d2)
+        assert !(std.sys.Fs.exists(shared_base) ?? true)
+        let sk1 = vnt_std_snapshot_key(p1, tiny)
+        let sk2 = vnt_std_snapshot_key(p2, tiny)
+        assert sk1 != sk2
+        let .Some((sh1, sr1)) = vnt_resolve_std_snapshot(shared_base, d1, .Some(p1), sk1, tiny, disk) else { assert false; return }
+        let .Some((sh1_again, sr1_again)) = vnt_resolve_std_snapshot(shared_base, d2, .Some(p1), sk1, tiny, disk) else { assert false; return }
+        let .Some((sh2, sr2)) = vnt_resolve_std_snapshot(shared_base, d2, .Some(p2), sk2, tiny, disk) else { assert false; return }
+        assert sr1 != "" && sr1_again == sr1 && sr2 == sr1 && sh1 == sh1_again && sh1 != sh2
+    }
+}

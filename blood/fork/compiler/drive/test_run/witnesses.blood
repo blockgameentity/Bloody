@@ -1,0 +1,899 @@
+/// Disposable test-witness store under `<db>/test-witnesses/`.
+/// Saves deterministic witnesses (strict draw tapes or seed-only) for a test identity that omits
+/// the test body hash: branch, definition id, target triple, build mode, and generation protocol.
+/// Keys are content digests of that scope, sharded by their first two hex digits. Writes and reads
+/// are pinned to `DirFd`s with `O_NOFOLLOW` so symlinked roots, shards, keys, or witness files are
+/// refused rather than followed. The store is best-effort and disposable: save failures return
+/// `None`, corrupt entries are skipped on load, and per-key plus global caps evict the oldest files.
+/// Every witness-tree mutator coordinates through a sibling `<db>/test-witnesses.lock` opened
+/// under the same pinned `<db>` descriptor.
+namespace blood.drive;
+
+const TEST_WITNESS_LEAF: str = "test-witnesses"
+priv const TEST_WITNESS_LOCK_LEAF: str = "test-witnesses.lock"
+priv const TEST_WITNESS_KEY_DOMAIN: str = "b2.test-witness.v1"
+priv const TEST_WITNESS_BODY_DOMAIN: str = "b2.test-witness.body.v1"
+priv const TEST_WITNESS_MAGIC: u32 = 0x3157_4242u32
+priv const TEST_WITNESS_MAX_BYTES: u64 = 65_536u64
+priv const TEST_WITNESS_MAX_DRAWS: u64 = 4_096u64
+priv const TEST_WITNESS_MAX_PER_KEY: u64 = 4u64
+priv const TEST_WITNESS_MAX_TOTAL: u64 = 1_024u64
+const TEST_WITNESS_MAX_ATTEMPTS: u64 = TEST_WITNESS_MAX_PER_KEY * 2u64
+/// v2 adds `prop` trial-0 zeros and `fresh_biased` exploration.
+const TEST_WITNESS_GEN_PROTO_VER: u32 = 2u32
+
+@derive(Copy, Eq, bind.Pack)
+enum TestWitnessKind {
+    StrictDraws
+    SeedOnly
+}
+
+struct TestWitnessScope {
+    branch: str
+    def_id: blood_core.DefId
+    target: str
+    build_mode: u8
+    gen_proto_ver: u32 = TEST_WITNESS_GEN_PROTO_VER
+}
+
+@derive(bind.Pack)
+priv struct TestWitnessBody {
+    magic: u32 = TEST_WITNESS_MAGIC
+    kind: TestWitnessKind = .StrictDraws
+    seed: u64 = 0u64
+    draws: Vec<u64> = []
+}
+
+struct SavedTestWitness {
+    hash: str
+    kind: TestWitnessKind
+    seed: u64
+    draws: Vec<u64>
+}
+
+/// A corrupt regular `.bw1` entry observed while loading, carrying the name and file identity
+/// of the exact file that failed to decode.
+struct CorruptWitness {
+    name: str
+    file_id: Option<std.sys.FileId>
+}
+
+struct TestWitnessLoad {
+    witnesses: Vec<SavedTestWitness> = []
+    /// `true` when the key directory or a matching `.bw1` entry could not be opened/read as
+    /// a regular file (for an error other than `ENOENT`), so the caller must bypass cached
+    /// `k2-verdicts` passes for this test instead of failing open.
+    unreadable: bool = false
+    /// Regular `.bw1` entries at or below the byte cap whose bytes failed to decode, each
+    /// recording its name and file identity so a writable store may unlink the still-corrupt file
+    /// best-effort without touching healed, swapped, symlinked, oversized or unreadable entries.
+    corrupt: Vec<CorruptWitness> = []
+}
+
+enum TestWitnessIndex {
+    Absent
+    Empty
+    Keys(Set<str>)
+    Unusable
+}
+
+priv enum TestWitnessSaveOnce {
+    Saved { hash: str }
+    Retry
+    Refused
+}
+
+priv struct TestWitnessTarget {
+    shard: str
+    key: str
+    file_name: str
+    hash: str
+}
+
+priv struct TestWitnessKeyEvict {
+    modified_ns: i64
+    name: str
+}
+
+priv struct TestWitnessEvict {
+    modified_ns: i64
+    shard: str
+    key: str
+    name: str
+}
+
+/// Lower-case hex spelling of exactly `want` digits (upper case and any other byte fail).
+priv fn is_hex_lower(s: str, want: u64) -> bool {
+    s.len() == want && std.enc.is_lower_hex(s)
+}
+
+/// The 64-hex stem of `<64-lower-hex>.bw1`, or `None` for any other name.
+priv fn test_witness_parse_file_name(name: str) -> Option<str> {
+    if name.len() != 68u64 || !name.ends_with(".bw1") { return Option<str>.None }
+    let stem = name[0u64..64u64]
+    if !is_hex_lower(stem, 64u64) { return Option<str>.None }
+    Option<str>.Some(stem.clone())
+}
+
+/// Fold a request's orthogonal build flags into the witness scope byte: bit 0 release, bits 1..2
+/// the guard mode selector (`GuardMode.code`: 0 off, 1 on, 2 underflow), bits 3..4 the sanitizer
+/// selector (0 none, 1 address, 2 thread, 3 undefined).
+fn test_witness_build_mode(req: TestRequest) -> u8 {
+    let release: u8 = if req.effective_release() { 1u8 } else { 0u8 }
+    let guard: u8 = req.effective_guard().code() & 3u8
+    let sanitizer: u8 = req.sanitizer.code() & 3u8
+    release | (guard << 1u8) | (sanitizer << 3u8)
+}
+
+/// The POSIX `openat`/`fstatat`/`renameat` tree the witness store relies on; Windows and WASM
+/// fall back to no witnesses.
+priv fn test_witness_supported_os() -> bool needs { std.os.Libc } {
+    !(std.os.target() is .Windows | .Wasm)
+}
+
+/// Witness leaf directory under store `db`, joining with the host path flavor.
+priv fn test_witness_root(db: str) -> str {
+    std.path.join_in(std.path.host_flavor(), db, TEST_WITNESS_LEAF)
+}
+
+/// Digest the scope that identifies a witness independently of the test body bytes.
+priv fn test_witness_key(scope: TestWitnessScope) -> str {
+    test_witness_key_of(scope.branch, scope.def_id, scope.target, scope.build_mode, scope.gen_proto_ver)
+}
+
+priv fn test_witness_key_of(branch: str, def_id: blood_core.DefId, target: str, build_mode: u8, gen_proto_ver: u32) -> str {
+    let out: Vec<u8> = []
+    bind.Pack.pack(branch, mut out.items)
+    bind.Pack.pack(def_id.hi, mut out.items)
+    bind.Pack.pack(def_id.lo, mut out.items)
+    bind.Pack.pack(target, mut out.items)
+    bind.Pack.pack(build_mode, mut out.items)
+    bind.Pack.pack(gen_proto_ver, mut out.items)
+    let h = blood_core.digest(TEST_WITNESS_KEY_DOMAIN, out.view_of())
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    h.append_le(mut raw)
+    std.enc.hex_str(raw.view_of())
+}
+
+priv fn test_witness_framed(move framed: Vec<u8>) -> Option<(str, Vec<u8>)> {
+    let hash = std.enc.hex_str(framed.view_of()[framed.len() - 32u64..framed.len()])
+    Option<(str, Vec<u8>)>.Some((hash, framed))
+}
+
+/// Encode a witness within the draw and byte caps; anything oversized downgrades to `SeedOnly`.
+priv fn test_witness_encode(kind: TestWitnessKind, seed: u64, draws: Vec<u64>) -> Option<(str, Vec<u8>)> {
+    if kind is TestWitnessKind.StrictDraws && draws.len() <= TEST_WITNESS_MAX_DRAWS {
+        let strict = TestWitnessBody { magic: TEST_WITNESS_MAGIC, kind: TestWitnessKind.StrictDraws, seed, draws: draws.clone() }
+        match k2_pack_enveloped(TEST_WITNESS_BODY_DOMAIN, strict) {
+            .Some(framed) => {
+                if framed.len() <= TEST_WITNESS_MAX_BYTES { return test_witness_framed(move framed) }
+            }
+            .None => ()
+        }
+    }
+    let seed_only = TestWitnessBody { magic: TEST_WITNESS_MAGIC, kind: TestWitnessKind.SeedOnly, seed, draws: [] }
+    let .Some(framed) = k2_pack_enveloped(TEST_WITNESS_BODY_DOMAIN, seed_only) else { return Option<(str, Vec<u8>)>.None }
+    if framed.len() > TEST_WITNESS_MAX_BYTES { return Option<(str, Vec<u8>)>.None }
+    test_witness_framed(move framed)
+}
+
+/// Verify and decode one framed witness, requiring its digest footer to match `expect_hash`.
+priv fn test_witness_decode(raw: [u8], expect_hash: str) -> Option<SavedTestWitness> {
+    if raw.len() > TEST_WITNESS_MAX_BYTES || raw.len() < blood.store_v2.ENVELOPE_OVERHEAD || !is_hex_lower(expect_hash, 64u64) {
+        return Option<SavedTestWitness>.None
+    }
+    let .Some(body) = k2_reach_open<TestWitnessBody>(TEST_WITNESS_BODY_DOMAIN, raw) else { return Option<SavedTestWitness>.None }
+    if body.magic != TEST_WITNESS_MAGIC || body.draws.len() > TEST_WITNESS_MAX_DRAWS { return Option<SavedTestWitness>.None }
+    if body.kind is TestWitnessKind.SeedOnly && body.draws.len() != 0u64 { return Option<SavedTestWitness>.None }
+    let footer = raw[raw.len() - 32u64..raw.len()]
+    if std.enc.hex_str(footer) != expect_hash { return Option<SavedTestWitness>.None }
+    Option<SavedTestWitness>.Some(SavedTestWitness {
+        hash: expect_hash.clone()
+        kind: body.kind
+        seed: body.seed
+        draws: body.draws
+    })
+}
+
+/// Open or create one direct child directory under `parent`, refusing symlinks and non-directories.
+priv fn test_witness_ensure_child_dir(parent: std.os.DirFd, leaf: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let leaf_bytes = std.bytes.of_str(leaf)
+    try {
+        parent.mkdir_at_bytes(leaf_bytes.view_of(), 448u32)?
+    } catch {
+        std.os.Errno { code } => if code != std.os.EEXIST { fail std.os.Errno { code } }
+    }
+    parent.open_dir_at_nofollow(leaf)?
+}
+
+priv fn test_witness_rmdir(dir: std.os.DirFd, name: str) -> bool needs { std.os.Libc } {
+    let ok: bool = try { dir.unlink_at(name, std.os.AT_REMOVEDIR)?; true } catch { std.os.Errno { .. } => false }
+    ok
+}
+
+priv fn test_witness_rmdir_quiet(dir: std.os.DirFd, name: str) needs { std.os.Libc } {
+    let _ = test_witness_rmdir(dir, name)
+}
+
+/// Remove the witness leaf directory under pinned `db_fd` when pruning left it empty.
+priv fn test_witness_prune_leaf_at(db_fd: std.os.DirFd) needs { std.os.Libc } {
+    test_witness_rmdir_quiet(db_fd, TEST_WITNESS_LEAF)
+}
+
+/// Open and exclusively lock `<db>/test-witnesses.lock` relative to pinned `db_fd`, checking
+/// `test-witnesses` relative to the same descriptor before any `O_CREAT` so a missing leaf,
+/// symlink, or non-directory refusal never creates a stray lock file. `require_leaf` refuses a
+/// missing leaf (deletes); save passes `false` so a missing leaf is created under the lock while
+/// a symlinked or non-directory leaf is still refused before opening the lock.
+priv fn test_witness_lock_at(
+    db_fd: std.os.DirFd,
+    blocking: bool,
+    require_leaf: bool,
+    outer_lock_ids: Vec<std.sys.FileId> = [],
+) -> Option<blood.host.Lock> needs { std.os.Libc, std.sys.Fs } {
+    match move (try db_fd.open_dir_at_nofollow(TEST_WITNESS_LEAF)) {
+        .Ok(leaf_fd) => std.os.DirFd.close_quiet(move leaf_fd),
+        .Err(std.os.Errno { code }) => {
+            if code != std.os.ENOENT || require_leaf { return .None }
+        }
+    }
+    let .Ok(dup_fd) = (try db_fd.open_dir_at_nofollow(".")) else { return .None }
+    let .Ok(stage) = (try blood.host.StageDir.from_pinned(move dup_fd, TEST_WITNESS_LEAF)) else { return .None }
+    defer blood.host.StageDir.close(move stage)
+    let opts = blood.host.Lock.Options { create: .CreateMissing, mode: 0o600, tighten_mode: true }
+    provide { K2TestLockGuardFs(outer_lock_ids.clone()) } {
+        if blocking {
+            match move (try stage.lock(TEST_WITNESS_LOCK_LEAF, opts)) {
+                .Ok(lock) => .Some(move lock),
+                .Err(_) => .None,
+            }
+        } else {
+            match move (try stage.try_lock(TEST_WITNESS_LOCK_LEAF, opts)) {
+                .Ok(lock) => move lock,
+                .Err(_) => .None,
+            }
+        }
+    }
+}
+
+/// Pin `<db>` once with `O_NOFOLLOW`, verify `test-witnesses` relative to it before creating
+/// `<db>/test-witnesses.lock`, and return the pinned `(db_fd, lock_fd)` pair so every witness-tree
+/// mutator runs its `*at` operations and leaf pruning against the same locked directory inode.
+priv fn test_witness_lock_pinned(
+    db: str,
+    blocking: bool,
+    require_leaf: bool,
+    outer_lock_ids: Vec<std.sys.FileId> = [],
+) -> Option<(std.os.DirFd, blood.host.Lock)> needs { std.os.Libc, std.sys.Fs } {
+    if db == "" || !test_witness_supported_os() { return .None }
+    let trimmed = k2_run_trim_dir(db)
+    if trimmed == "" { return .None }
+    let db_fd = try { std.os.DirFd.open_dir_nofollow(trimmed)? } catch { std.os.Errno { .. } => return .None }
+    let .Some(lock_fd) = test_witness_lock_at(db_fd, blocking, require_leaf, outer_lock_ids) else {
+        std.os.DirFd.close_quiet(move db_fd)
+        return .None
+    }
+    .Some((move db_fd, move lock_fd))
+}
+
+/// Ensure `<db>` exists before a blocking save opens it; existing paths (including symlinks and
+/// non-directories) are left for the pinned `O_NOFOLLOW` open to accept or refuse.
+priv fn test_witness_ensure_db(db: str) needs { std.sys.Fs } {
+    let trimmed = k2_run_trim_dir(db)
+    if trimmed == "" { return }
+    match (try std.sys.Fs.lstat(trimmed)) {
+        .Ok(_) => ()
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.NotFound {
+                let _ = try std.sys.Fs.make_dir_all(trimmed)
+            }
+        }
+    }
+}
+
+priv fn test_witness_list(dir: std.os.DirFd) -> Vec<std.sys.DirEntry> needs { std.os.Libc } {
+    let entries: Vec<std.sys.DirEntry> = try { dir.list_dir()? } catch { std.os.Errno { .. } => return [] }
+    entries
+}
+
+priv fn test_witness_key_evict_cmp(a: TestWitnessKeyEvict, b: TestWitnessKeyEvict) -> Ordering {
+    if a.modified_ns != b.modified_ns { return std.Ord.cmp(a.modified_ns, b.modified_ns) }
+    std.text.cmp(a.name, b.name)
+}
+
+priv fn test_witness_evict_cmp(a: TestWitnessEvict, b: TestWitnessEvict) -> Ordering {
+    if a.modified_ns != b.modified_ns { return std.Ord.cmp(a.modified_ns, b.modified_ns) }
+    let sc = std.text.cmp(a.shard, b.shard)
+    if !(sc is Ordering.Equal) { return sc }
+    let kc = std.text.cmp(a.key, b.key)
+    if !(kc is Ordering.Equal) { return kc }
+    std.text.cmp(a.name, b.name)
+}
+
+/// Keep at most `max_per_key` regular `.bw1` files in `key_fd`, never unlinking `keep_name`.
+priv fn test_witness_prune_key(key_fd: std.os.DirFd, keep_name: str, max_per_key: u64) needs { std.os.Libc } {
+    let entries = test_witness_list(key_fd)
+    let names: Vec<str> = []
+    for ent in entries {
+        if test_witness_parse_file_name(ent.name) is .None { continue }
+        names.push(ent.name.clone())
+    }
+    if names.len() <= max_per_key { return }
+    let items: Vec<TestWitnessKeyEvict> = []
+    for name in names {
+        let cst = try { key_fd.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => continue }
+        let meta = std.sys.stat_meta(cst)
+        if !(meta.kind is std.sys.FileKind.File) { continue }
+        items.push(TestWitnessKeyEvict { modified_ns: meta.modified.ns, name: name.clone() })
+    }
+    if items.len() <= max_per_key { return }
+    items.sort_by(|a: TestWitnessKeyEvict, b: TestWitnessKeyEvict| -> Ordering { test_witness_key_evict_cmp(a, b) })
+    let excess = items.len() - max_per_key
+    let evicted = 0u64
+    for item in items {
+        if evicted >= excess { break }
+        if item.name == keep_name { continue }
+        let gone: bool = try { key_fd.unlink_at(item.name, 0)?; true } catch {
+            std.os.Errno { code } => code == std.os.ENOENT
+        }
+        if gone { evicted += 1u64 }
+    }
+}
+
+/// Keep at most `max_total` regular `.bw1` files across the store, never unlinking the just-written
+/// `(keep_shard, keep_key, keep_name)`, and best-effort remove directories emptied by eviction.
+priv fn test_witness_prune_total(root_fd: std.os.DirFd, keep_shard: str, keep_key: str, keep_name: str, max_total: u64) needs { std.os.Libc } {
+    let shard_entries = test_witness_list(root_fd)
+    let candidates: Vec<TestWitnessEvict> = []
+    for se in shard_entries {
+        if !is_hex_lower(se.name, 2u64) { continue }
+        let shard_fd = try { root_fd.open_dir_at_nofollow(se.name)? } catch { std.os.Errno { .. } => continue }
+        defer std.os.DirFd.close_quiet(move shard_fd)
+        let shard_name = se.name.clone()
+        let key_entries = test_witness_list(shard_fd)
+        for ke in key_entries {
+            if !is_hex_lower(ke.name, 64u64) || !ke.name.starts_with(shard_name) { continue }
+            let key_fd = try { shard_fd.open_dir_at_nofollow(ke.name)? } catch { std.os.Errno { .. } => continue }
+            defer std.os.DirFd.close_quiet(move key_fd)
+            let key_name = ke.name.clone()
+            let file_entries = test_witness_list(key_fd)
+            for fe in file_entries {
+                if test_witness_parse_file_name(fe.name) is .None { continue }
+                if fe.kind is std.sys.FileKind.Dir { continue }
+                candidates.push(TestWitnessEvict {
+                    modified_ns: 0i64
+                    shard: shard_name.clone()
+                    key: key_name.clone()
+                    name: fe.name.clone()
+                })
+            }
+        }
+    }
+    if candidates.len() <= max_total { return }
+    let items: Vec<TestWitnessEvict> = []
+    for cand in candidates {
+        let shard_fd = try { root_fd.open_dir_at_nofollow(cand.shard)? } catch { std.os.Errno { .. } => continue }
+        defer std.os.DirFd.close_quiet(move shard_fd)
+        let key_fd = try { shard_fd.open_dir_at_nofollow(cand.key)? } catch { std.os.Errno { .. } => continue }
+        defer std.os.DirFd.close_quiet(move key_fd)
+        let cst = try { key_fd.fstatat(cand.name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => continue }
+        let meta = std.sys.stat_meta(cst)
+        if !(meta.kind is std.sys.FileKind.File) { continue }
+        items.push(TestWitnessEvict {
+            modified_ns: meta.modified.ns
+            shard: cand.shard.clone()
+            key: cand.key.clone()
+            name: cand.name.clone()
+        })
+    }
+    if items.len() <= max_total { return }
+    items.sort_by(|a: TestWitnessEvict, b: TestWitnessEvict| -> Ordering { test_witness_evict_cmp(a, b) })
+    let excess = items.len() - max_total
+    let evicted = 0u64
+    for item in items {
+        if evicted >= excess { break }
+        if item.shard == keep_shard && item.key == keep_key && item.name == keep_name { continue }
+        let shard_fd = try { root_fd.open_dir_at_nofollow(item.shard)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { evicted += 1u64 }
+                continue
+            }
+        }
+        let key_fd = match move (try shard_fd.open_dir_at_nofollow(item.key)) {
+            .Ok(kfd) => kfd
+            .Err(std.os.Errno { code }) => {
+                std.os.DirFd.close_quiet(move shard_fd)
+                if code == std.os.ENOENT { evicted += 1u64 }
+                continue
+            }
+        }
+        let unlinked: bool = try { key_fd.unlink_at(item.name, 0)?; true } catch {
+            std.os.Errno { code } => code == std.os.ENOENT
+        }
+        std.os.DirFd.close_quiet(move key_fd)
+        if !unlinked {
+            std.os.DirFd.close_quiet(move shard_fd)
+            continue
+        }
+        test_witness_rmdir_quiet(shard_fd, item.key)
+        std.os.DirFd.close_quiet(move shard_fd)
+        test_witness_rmdir_quiet(root_fd, item.shard)
+        evicted += 1u64
+    }
+}
+
+priv fn test_witness_save_once(db_fd: std.os.DirFd, _lock_fd: blood.host.Lock, target: TestWitnessTarget, framed: Vec<u8>, max_per_key: u64, max_total: u64) -> TestWitnessSaveOnce needs { std.os.Libc, std.sys.Fs } {
+    let root_fd = try { test_witness_ensure_child_dir(db_fd, TEST_WITNESS_LEAF)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return TestWitnessSaveOnce.Retry }
+            return TestWitnessSaveOnce.Refused
+        }
+    }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let shard_fd = try { test_witness_ensure_child_dir(root_fd, target.shard)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return TestWitnessSaveOnce.Retry }
+            return TestWitnessSaveOnce.Refused
+        }
+    }
+    defer std.os.DirFd.close_quiet(move shard_fd)
+    let key_fd = try { test_witness_ensure_child_dir(shard_fd, target.key)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return TestWitnessSaveOnce.Retry }
+            return TestWitnessSaveOnce.Refused
+        }
+    }
+    defer std.os.DirFd.close_quiet(move key_fd)
+    match (try key_fd.fstatat(target.file_name, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Ok(cst) => {
+            let meta = std.sys.stat_meta(cst)
+            if meta.kind is std.sys.FileKind.File {
+                if meta.len == framed.len() {
+                    let name_bytes = std.bytes.of_str(target.file_name)
+                    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+                    let opened = try { Result<std.os.Fd, std.os.Errno>.Ok(key_fd.open_at_bytes(name_bytes.view_of(), flags, 0u32)?) } catch {
+                        e => Result<std.os.Fd, std.os.Errno>.Err(e)
+                    }
+                    match move opened {
+                        .Ok(fd) => {
+                            let existing = test_run_log_read_fd_bounded(fd, TEST_WITNESS_MAX_BYTES)
+                            std.os.close_quiet(move fd)
+                            if existing is .Some(held) && held == framed { return TestWitnessSaveOnce.Saved { hash: target.hash.clone() } }
+                        }
+                        .Err(_) => ()
+                    }
+                }
+            } else {
+                return TestWitnessSaveOnce.Refused
+            }
+        }
+        .Err(std.os.Errno { code }) => {
+            if code != std.os.ENOENT { return TestWitnessSaveOnce.Refused }
+        }
+    }
+    let .Ok(key_dup) = (try key_fd.open_dir_at_nofollow(".")) else { return TestWitnessSaveOnce.Retry }
+    let .Ok(key_stage) = (try blood.host.StageDir.from_pinned(move key_dup, target.key)) else { return TestWitnessSaveOnce.Refused }
+    let write_res = try key_stage.write(target.file_name, framed.view_of(), blood.host.StageDir.WriteOptions { mode: 0o600, durability: .File(.Ordered) })
+    blood.host.StageDir.close(move key_stage)
+    if write_res is .Err(_) { return TestWitnessSaveOnce.Retry }
+    test_witness_prune_key(key_fd, target.file_name, max_per_key)
+    test_witness_prune_total(root_fd, target.shard, target.key, target.file_name, max_total)
+    TestWitnessSaveOnce.Saved { hash: target.hash.clone() }
+}
+
+/// Save a witness under `db` with the production per-key and total caps; `None` on any refusal
+/// or I/O error. Saves coordinate under `<db>/test-witnesses.lock` (rejecting `nlink != 1`, and
+/// when `outer_lock_ids` is non-empty rejecting any lock descriptor whose `FileId` matches an
+/// entry or is absent before calling `std.sys.Fs.lock`) and dedupe existing regular files without rewriting
+/// only when their bytes match `framed`; a corrupt regular file is atomically healed.
+priv fn test_witness_save(
+    db: str,
+    scope: TestWitnessScope,
+    kind: TestWitnessKind,
+    seed: u64,
+    draws: Vec<u64>,
+    outer_lock_ids: Vec<std.sys.FileId> = [],
+) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    test_witness_save_capped(db, scope, kind, seed, draws, TEST_WITNESS_MAX_PER_KEY, TEST_WITNESS_MAX_TOTAL, outer_lock_ids)
+}
+
+/// Save seam with explicit caps so tests can exercise both eviction bounds with tiny numbers.
+priv fn test_witness_save_capped(
+    db: str,
+    scope: TestWitnessScope,
+    kind: TestWitnessKind,
+    seed: u64,
+    draws: Vec<u64>,
+    max_per_key: u64,
+    max_total: u64,
+    outer_lock_ids: Vec<std.sys.FileId> = [],
+) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    if db == "" || !test_witness_supported_os() { return .None }
+    let .Some(encoded) = test_witness_encode(kind, seed, draws) else { return .None }
+    let (hash, framed) = encoded
+    let key = test_witness_key(scope)
+    let shard = key[0..2].clone()
+    let file_name = "${hash}.bw1"
+    let target = TestWitnessTarget { shard, key, file_name, hash }
+    test_witness_ensure_db(db)
+    let .Some((db_fd, lock_fd)) = test_witness_lock_pinned(db, true, false, outer_lock_ids) else { return .None }
+    defer std.os.DirFd.close_quiet(move db_fd)
+    defer blood.host.Lock.release(move lock_fd)
+    let attempt = 0u64
+    while attempt < 4u64 {
+        attempt += 1u64
+        match test_witness_save_once(db_fd, lock_fd, target, framed, max_per_key, max_total) {
+            TestWitnessSaveOnce.Saved { hash: saved } => return Option<str>.Some(saved)
+            TestWitnessSaveOnce.Retry => continue
+            TestWitnessSaveOnce.Refused => return Option<str>.None
+        }
+    }
+    Option<str>.None
+}
+
+/// Return stored witnesses for `scope` in deterministic order. Skips all directory I/O when the
+/// pre-scanned index shows the store is absent, empty, or lacks `scope`'s key; `Unusable` falls
+/// back to the pinned `test_witness_load` so valid sibling keys still replay safely.
+fn test_witness_load_indexed(db: str, idx: TestWitnessIndex, scope: TestWitnessScope) -> TestWitnessLoad needs { std.os.Libc } {
+    match idx {
+        TestWitnessIndex.Keys(keys) => {
+            if !keys.contains(test_witness_key(scope)) { return TestWitnessLoad {} }
+        }
+        TestWitnessIndex.Absent | TestWitnessIndex.Empty => return TestWitnessLoad {}
+        TestWitnessIndex.Unusable => return test_witness_load(db, scope)
+    }
+    test_witness_load(db, scope)
+}
+
+/// Load every valid witness for `scope` without creating directories, reporting corrupt
+/// regular entries with their name and file identity (while marking symlinked, non-regular,
+/// oversized, or unreadable entries `unreadable`), and return valid witnesses in deterministic
+/// order.
+priv fn test_witness_load(db: str, scope: TestWitnessScope) -> TestWitnessLoad needs { std.os.Libc } {
+    if db == "" || !test_witness_supported_os() { return TestWitnessLoad {} }
+    let key = test_witness_key(scope)
+    let shard = key[0u64..2u64].clone()
+    let root_fd = try { test_run_log_open_dir_existing(test_witness_root(db))? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return TestWitnessLoad {} }
+            return TestWitnessLoad { unreadable: true }
+        }
+    }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let shard_fd = try { root_fd.open_dir_at_nofollow(shard)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return TestWitnessLoad {} }
+            return TestWitnessLoad { unreadable: true }
+        }
+    }
+    defer std.os.DirFd.close_quiet(move shard_fd)
+    let key_fd = try { shard_fd.open_dir_at_nofollow(key)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return TestWitnessLoad {} }
+            return TestWitnessLoad { unreadable: true }
+        }
+    }
+    defer std.os.DirFd.close_quiet(move key_fd)
+    let entries = try { key_fd.list_dir()? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return TestWitnessLoad {} }
+            return TestWitnessLoad { unreadable: true }
+        }
+    }
+    let out: Vec<SavedTestWitness> = []
+    let unreadable = false
+    let corrupt: Vec<CorruptWitness> = []
+    for ent in entries {
+        let .Some(stem) = test_witness_parse_file_name(ent.name) else { continue }
+        if ent.kind is std.sys.FileKind.Symlink { unreadable = true; continue }
+        let name_bytes = std.bytes.of_str(ent.name)
+        let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+        let fd = try { key_fd.open_at_bytes(name_bytes.view_of(), flags, 0u32)? } catch {
+            std.os.Errno { code } => {
+                if code != std.os.ENOENT { unreadable = true }
+                continue
+            }
+        }
+        defer std.os.close_quiet(move fd)
+        let st = try { Option<std.sys.CStat>.Some(fd.borrow().fstat()?) } catch { std.os.Errno { .. } => Option<std.sys.CStat>.None }
+        let .Some(cst) = st else { unreadable = true; continue }
+        let meta = std.sys.stat_meta(cst)
+        if !(meta.kind is std.sys.FileKind.File) { unreadable = true; continue }
+        let .Some(raw) = test_run_log_read_fd_bounded(fd, TEST_WITNESS_MAX_BYTES) else { unreadable = true; continue }
+        let .Some(saved) = test_witness_decode(raw.view_of(), stem) else {
+            corrupt.push(CorruptWitness { name: ent.name.clone(), file_id: meta.file_id() })
+            continue
+        }
+        out.push(saved)
+    }
+    out.sort_by(|a: SavedTestWitness, b: SavedTestWitness| -> Ordering {
+        let ak: u8 = if a.kind is TestWitnessKind.StrictDraws { 0u8 } else { 1u8 }
+        let bk: u8 = if b.kind is TestWitnessKind.StrictDraws { 0u8 } else { 1u8 }
+        if ak != bk { return std.Ord.cmp(ak, bk) }
+        let dl = std.Ord.cmp(a.draws.len(), b.draws.len())
+        if !(dl is Ordering.Equal) { return dl }
+        std.text.cmp(a.hash, b.hash)
+    })
+    TestWitnessLoad { witnesses: out, unreadable, corrupt }
+}
+
+/// Unlink exactly `<hash>.bw1` for `scope` and prune directories the removal emptied, holding
+/// `<db>/test-witnesses.lock` relative to the pinned `<db>` descriptor. Acquires the lock
+/// non-blockingly and returns `false` without removing when the lock is busy or refused.
+fn test_witness_remove(db: str, scope: TestWitnessScope, hash: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if db == "" || !is_hex_lower(hash, 64u64) || !test_witness_supported_os() { return false }
+    let key = test_witness_key(scope)
+    let shard = key[0u64..2u64].clone()
+    let file_name = "${hash}.bw1"
+    let .Some((db_fd, lock_fd)) = test_witness_lock_pinned(db, false, true) else { return false }
+    defer std.os.DirFd.close_quiet(move db_fd)
+    defer blood.host.Lock.release(move lock_fd)
+    test_witness_remove_locked(db_fd, lock_fd, shard, key, file_name)
+}
+
+@derive(Copy, Eq)
+priv enum WitnessDirCleanup {
+    Prune
+    CloseOnly
+}
+
+priv struct WitnessKeyDirs {
+    priv root: std.os.DirFd
+    priv shard: std.os.DirFd
+    priv key: std.os.DirFd
+}
+
+/// Open the `test-witnesses/<shard>/<key>` directory chain without following symlinks, closing
+/// earlier descriptors if any step fails.
+priv fn WitnessKeyDirs.open(db_fd: std.os.DirFd, shard: str, key: str) -> Option<WitnessKeyDirs> needs { std.os.Libc } {
+    let .Ok(root) = (try db_fd.open_dir_at_nofollow(TEST_WITNESS_LEAF)) else { return .None }
+    let .Ok(shard_fd) = (try root.open_dir_at_nofollow(shard)) else {
+        std.os.DirFd.close_quiet(move root)
+        return .None
+    }
+    let .Ok(key_fd) = (try shard_fd.open_dir_at_nofollow(key)) else {
+        std.os.DirFd.close_quiet(move shard_fd)
+        std.os.DirFd.close_quiet(move root)
+        return .None
+    }
+    .Some(WitnessKeyDirs { root: move root, shard: move shard_fd, key: move key_fd })
+}
+
+/// Close `key`, `shard`, and `root` in leaf-to-root order, removing each emptied directory after
+/// its handle closes when `cleanup` is `.Prune`. Returns whether removing `key` succeeded
+/// (always `false` for `.CloseOnly`).
+priv fn WitnessKeyDirs.close(
+    move dirs: WitnessKeyDirs,
+    db_fd: std.os.DirFd,
+    shard: str,
+    key: str,
+    cleanup: WitnessDirCleanup,
+) -> bool needs { std.os.Libc } {
+    let WitnessKeyDirs { root, shard: shard_fd, key: key_fd } = move dirs
+    std.os.DirFd.close_quiet(move key_fd)
+    let pruned_key = cleanup is .Prune && test_witness_rmdir(shard_fd, key)
+    std.os.DirFd.close_quiet(move shard_fd)
+    if cleanup is .Prune { test_witness_rmdir_quiet(root, shard) }
+    std.os.DirFd.close_quiet(move root)
+    if cleanup is .Prune { test_witness_prune_leaf_at(db_fd) }
+    pruned_key
+}
+
+priv fn test_witness_remove_locked(db_fd: std.os.DirFd, _lock_fd: blood.host.Lock, shard: str, key: str, file_name: str) -> bool needs { std.os.Libc } {
+    let .Some(dirs) = WitnessKeyDirs.open(db_fd, shard, key) else { return false }
+    let removed: bool = try { dirs.key.unlink_at(file_name, 0)?; true } catch { std.os.Errno { .. } => false }
+    let _ = dirs.close(db_fd, shard, key, .Prune)
+    removed
+}
+
+/// Unlink `entry.name` under `key_fd` only while its opened descriptor and current directory
+/// entry both still name the recorded regular file, its bytes remain within the cap, and they
+/// still fail decode. The descriptor closes before the caller prunes directories.
+priv fn test_witness_unlink_corrupt_at(key_fd: std.os.DirFd, entry: CorruptWitness, stem: str, want_id: std.sys.FileId) -> bool needs { std.os.Libc } {
+    let name_bytes = std.bytes.of_str(entry.name)
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = try { key_fd.open_at_bytes(name_bytes.view_of(), flags, 0u32)? } catch { std.os.Errno { .. } => return false }
+    defer std.os.close_quiet(move fd)
+    let st = try { Option<std.sys.CStat>.Some(fd.borrow().fstat()?) } catch { std.os.Errno { .. } => Option<std.sys.CStat>.None }
+    let .Some(cst) = st else { return false }
+    let meta = std.sys.stat_meta(cst)
+    if !(meta.kind is std.sys.FileKind.File) || meta.len > TEST_WITNESS_MAX_BYTES { return false }
+    if meta.file_id() != .Some(want_id) { return false }
+    let .Some(raw) = test_run_log_read_fd_bounded(fd, TEST_WITNESS_MAX_BYTES) else { return false }
+    if test_witness_decode(raw.view_of(), stem) is .Some(_) { return false }
+    let named = try { Option<std.sys.CStat>.Some(key_fd.fstatat(entry.name, std.os.AT_SYMLINK_NOFOLLOW)?) } catch { std.os.Errno { .. } => Option<std.sys.CStat>.None }
+    let .Some(ncst) = named else { return false }
+    let nmeta = std.sys.stat_meta(ncst)
+    if !(nmeta.kind is std.sys.FileKind.File) || nmeta.len > TEST_WITNESS_MAX_BYTES || nmeta.file_id() != .Some(want_id) { return false }
+    let removed: bool = try { key_fd.unlink_at(entry.name, 0)?; true } catch { std.os.Errno { .. } => false }
+    removed
+}
+
+/// Remove one corrupt regular witness entry reported by [[test_witness_load]] only while its
+/// recorded file identity still matches, it is still a regular file at or below the byte cap,
+/// and its bytes still fail decode; coordinates with writers through `test-witnesses.lock`
+/// under the pinned `<db>` descriptor and skips cleanup when the lock is busy or the store
+/// refuses access.
+fn test_witness_remove_corrupt(db: str, scope: TestWitnessScope, entry: CorruptWitness) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if db == "" || !test_witness_supported_os() { return false }
+    let .Some(stem) = test_witness_parse_file_name(entry.name) else { return false }
+    let .Some(want_id) = entry.file_id else { return false }
+    let key = test_witness_key(scope)
+    let shard = key[0u64..2u64].clone()
+    let .Some((db_fd, lock_fd)) = test_witness_lock_pinned(db, false, true) else { return false }
+    defer std.os.DirFd.close_quiet(move db_fd)
+    defer blood.host.Lock.release(move lock_fd)
+    test_witness_remove_corrupt_locked(db_fd, lock_fd, shard, key, entry, stem, want_id)
+}
+
+priv fn test_witness_remove_corrupt_locked(db_fd: std.os.DirFd, _lock_fd: blood.host.Lock, shard: str, key: str, entry: CorruptWitness, stem: str, want_id: std.sys.FileId) -> bool needs { std.os.Libc } {
+    let .Some(dirs) = WitnessKeyDirs.open(db_fd, shard, key) else { return false }
+    let removed = test_witness_unlink_corrupt_at(dirs.key, entry, stem, want_id)
+    let cleanup: WitnessDirCleanup = if removed { .Prune } else { .CloseOnly }
+    let _ = dirs.close(db_fd, shard, key, cleanup)
+    removed
+}
+
+/// Unlink every regular `<64-hex>.bw1` file under `scope`'s key directory without following
+/// symlinks, then prune the key, shard, and leaf directories the removal emptied under the
+/// pinned `<db>/test-witnesses.lock`. Acquires the lock non-blockingly and returns `false`
+/// without removing when the lock is busy or refused. Returns `true` only when at least one
+/// regular witness file was actually unlinked and the key directory was fully cleared with no
+/// remaining, skipped, or failed entries.
+fn test_witness_remove_key(db: str, scope: TestWitnessScope) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if db == "" || !test_witness_supported_os() { return false }
+    let key = test_witness_key(scope)
+    let shard = key[0u64..2u64].clone()
+    let .Some((db_fd, lock_fd)) = test_witness_lock_pinned(db, false, true) else { return false }
+    defer std.os.DirFd.close_quiet(move db_fd)
+    defer blood.host.Lock.release(move lock_fd)
+    test_witness_remove_key_locked(db_fd, lock_fd, shard, key)
+}
+
+priv fn test_witness_remove_key_locked(db_fd: std.os.DirFd, _lock_fd: blood.host.Lock, shard: str, key: str) -> bool needs { std.os.Libc } {
+    let .Some(dirs) = WitnessKeyDirs.open(db_fd, shard, key) else { return false }
+    let entries = try { dirs.key.list_dir()? } catch {
+        std.os.Errno { .. } => {
+            let _ = dirs.close(db_fd, shard, key, .CloseOnly)
+            return false
+        }
+    }
+    let removed: u64 = 0
+    let clean = true
+    for ent in entries {
+        if test_witness_parse_file_name(ent.name) is .None { clean = false; continue }
+        let cst = try { dirs.key.fstatat(ent.name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => { clean = false; continue } }
+        let meta = std.sys.stat_meta(cst)
+        if !(meta.kind is std.sys.FileKind.File) { clean = false; continue }
+        let unlinked: bool = try { dirs.key.unlink_at(ent.name, 0)?; true } catch { std.os.Errno { .. } => false }
+        if unlinked { removed += 1 } else { clean = false }
+    }
+    let pruned = dirs.close(db_fd, shard, key, .Prune)
+    removed > 0 && clean && pruned
+}
+
+/// Whether directory entry `name` under `dir` is safe for the witness index: symlinks fail
+/// closed, `Other` (including `DT_UNKNOWN`) is re-probed via `fstatat(AT_SYMLINK_NOFOLLOW)`
+/// so a symlink or stat error other than a raced `ENOENT` fails closed, and other kinds pass.
+priv fn test_witness_entry_safe(dir: std.os.DirFd, name: str, kind: std.sys.FileKind) -> bool needs { std.os.Libc } {
+    if kind is std.sys.FileKind.Symlink { return false }
+    if !(kind is std.sys.FileKind.Other) { return true }
+    let cst = try { dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+        std.os.Errno { code } => return code == std.os.ENOENT
+    }
+    !(std.sys.stat_meta(cst).kind is std.sys.FileKind.Symlink)
+}
+
+/// Inspect the witness leaf without following symlinks: checks direct children of the witness
+/// root, valid 2-hex shard directories, and matching-prefix 64-hex key directories, without
+/// descending into non-hex or wrong-prefix subdirectories. `FileKind.Other` entries are
+/// re-probed via `fstatat(AT_SYMLINK_NOFOLLOW)`, so `DT_UNKNOWN` stat errors and symlinks fail
+/// closed as `Unusable` while raced `ENOENT` is ignored. Returns `Absent` when missing,
+/// `Unusable` when any checked entry is a symlink or unreadable, even under a non-hex or
+/// wrong-prefix name (fail closed), `Keys` for every key directory holding at least one witness
+/// file, or `Empty` when the tree is clean but has none. Listings come from `DirFd.list_dir`,
+/// which covers valid UTF-8 directory entry names.
+fn test_witness_index(db: str) -> TestWitnessIndex needs { std.os.Libc } {
+    if db == "" || !test_witness_supported_os() { return TestWitnessIndex.Absent }
+    let root_fd = try { test_run_log_open_dir_existing(test_witness_root(db))? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return TestWitnessIndex.Absent }
+            return TestWitnessIndex.Unusable
+        }
+    }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let shard_entries = try { root_fd.list_dir()? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return TestWitnessIndex.Absent }
+            return TestWitnessIndex.Unusable
+        }
+    }
+    let keys = Set.new<str>()
+    for se in shard_entries {
+        if !test_witness_entry_safe(root_fd, se.name, se.kind) { return TestWitnessIndex.Unusable }
+        if !is_hex_lower(se.name, 2u64) { continue }
+        let shard_fd = try { root_fd.open_dir_at_nofollow(se.name)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { continue }
+                return TestWitnessIndex.Unusable
+            }
+        }
+        defer std.os.DirFd.close_quiet(move shard_fd)
+        let shard_name = se.name.clone()
+        let key_entries = try { shard_fd.list_dir()? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { continue }
+                return TestWitnessIndex.Unusable
+            }
+        }
+        for ke in key_entries {
+            if !test_witness_entry_safe(shard_fd, ke.name, ke.kind) { return TestWitnessIndex.Unusable }
+            if !is_hex_lower(ke.name, 64u64) || !ke.name.starts_with(shard_name) { continue }
+            let key_fd = try { shard_fd.open_dir_at_nofollow(ke.name)? } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.ENOENT { continue }
+                    return TestWitnessIndex.Unusable
+                }
+            }
+            defer std.os.DirFd.close_quiet(move key_fd)
+            let file_entries = try { key_fd.list_dir()? } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.ENOENT { continue }
+                    return TestWitnessIndex.Unusable
+                }
+            }
+            let has_witness = false
+            for fe in file_entries {
+                if !test_witness_entry_safe(key_fd, fe.name, fe.kind) { return TestWitnessIndex.Unusable }
+                if test_witness_parse_file_name(fe.name) is .Some(_) { has_witness = true }
+            }
+            if has_witness { let _ = keys.insert(ke.name.clone()) }
+        }
+    }
+    if keys.len() == 0u64 { TestWitnessIndex.Empty } else { TestWitnessIndex.Keys(keys) }
+}
+
+priv fn test_witness_blocks_id(keys: Set<str>, branch: str, target: str, build_mode: u8, id: str) -> bool {
+    let .Some(def_id) = test_run_log_parse_def_id(id) else { return true }
+    keys.contains(test_witness_key_of(branch, def_id, target, build_mode, TEST_WITNESS_GEN_PROTO_VER))
+}
+
+/// Fail closed on an unusable witness index; evaluate `check` only when `idx` holds `.Keys`.
+priv fn TestWitnessIndex.blocks_if(idx: TestWitnessIndex, check: Set<str> -> bool) -> bool {
+    match idx {
+        .Absent | .Empty => false
+        .Unusable => true
+        .Keys(keys) => check(keys)
+    }
+}
+
+/// Whether any chosen run id is blocked by a witness for this scope; malformed ids and an unusable
+/// index fail closed, matching the `k2-runs` revocation policy.
+fn test_witness_blocks_choices(idx: TestWitnessIndex, branch: str, target: str, build_mode: u8, choices: Vec<K2RunChoice>) -> bool {
+    idx.blocks_if { keys =>
+        for c in choices {
+            if test_witness_blocks_id(keys, branch, target, build_mode, c.id) { return true }
+        }
+        false
+    }
+}
+
+/// Same fail-closed witness check over a live `K2Choice` selection guarded by `k2_run_keep`.
+fn test_witness_blocks_k2_choices(idx: TestWitnessIndex, branch: str, target: str, build_mode: u8, choices: Vec<K2Choice>) -> bool {
+    idx.blocks_if { keys =>
+        for c in choices {
+            if test_witness_blocks_id(keys, branch, target, build_mode, c.id) { return true }
+        }
+        false
+    }
+}
+
+/// Same fail-closed witness check over the recalled ids of a partial run replay.
+fn test_witness_blocks_partial(idx: TestWitnessIndex, branch: str, target: str, build_mode: u8, recalled: Map<str, K2Choice>) -> bool {
+    idx.blocks_if { keys =>
+        for id in recalled.keys_view() {
+            if test_witness_blocks_id(keys, branch, target, build_mode, id) { return true }
+        }
+        false
+    }
+}

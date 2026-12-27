@@ -1,0 +1,1349 @@
+/// Unified `trait ReportSource` renderers (`--top N`, `--by-ext`, `--flat`, `--tree`, `--json`,
+/// `--paths-only`, `-0`, `--max-depth`, `--min-bytes`) shared bit-for-bit across `Tree` and `SummaryReport`.
+namespace bdu
+
+pub const TOP_K_FAST_CAP: u64 = 256u64
+
+/// Identifies the entry backing a [[ReportRow]] inside its [[ReportSource]] without sentinel
+/// integers: `Entry` holds a source-local `u32` slot (`Tree` `NodeId.raw`, or `SummaryReport`
+/// dir/file index) and `RootFile` names the standalone file of a single-file `SummaryReport`.
+@derive(std.Eq, std.Ord, std.Show, Copy)
+pub enum EntryHandle {
+    Entry(u32),
+    RootFile,
+}
+
+/// Trailing separator appended to directory names in human output: `\` on Windows, `/` on POSIX.
+pub fn dir_trail_sep(os: u8) -> u8 { if os == 2u8 { '\\' } else { '/' } }
+
+@derive(Copy)
+pub enum RowFilter { Dirs, Files, All }
+priv fn RowFilter.matches(f: RowFilter, is_dir: bool) -> bool {
+    match f { RowFilter.Dirs => is_dir, RowFilter.Files => !is_dir, RowFilter.All => true }
+}
+
+/// How a `du`-style size field is counted: a fixed unit for `-b`/`-k`/`-m`, `Human` for `-h`,
+/// and `Blocks` for `-B SIZE`, which carries the multiplier the command line named.
+@derive(std.Eq, std.Show, Copy)
+pub enum BlockUnit { Bytes, KiB, MiB, Human, Blocks { size: u64 } }
+
+@derive(Copy)
+pub struct ReportOpts {
+    top: Option<u64>, max_depth: Option<u64>, min_bytes: u64, max_bytes: Option<u64> = .None,
+    apparent: bool, by_ext: bool, flat: bool, tree_view: bool,
+    paths_only: bool, nul_delim: bool, si: bool, scan_ms: u64,
+    sort: SortKey = SortKey.Size, summarize: bool = false, total: bool = false, skip_hl_dups: bool = false, block: BlockUnit = BlockUnit.KiB,
+    separate_dirs: bool = false, inodes: bool = false, show_time: bool = false,
+}
+pub fn ReportOpts.default() -> ReportOpts {
+    ReportOpts { top: .None, max_depth: .None, min_bytes: 0u64, max_bytes: .None, apparent: false, by_ext: false, flat: false, tree_view: false, paths_only: false, nul_delim: false, si: false, scan_ms: 0u64, sort: SortKey.Size, summarize: false, total: false, block: BlockUnit.KiB, separate_dirs: false, inodes: false, show_time: false }
+}
+
+pub struct ExtStat { ext: str, bytes: u64, count: u64 }
+@inline pub fn depth_ok(depth: u64, limit: Option<u64>) -> bool { match limit { .None => true, .Some(v) => depth <= v } }
+@inline pub fn size_ok(sz: u64, opts: ReportOpts) -> bool {
+    sz >= opts.min_bytes && (match opts.max_bytes { .None => true, .Some(lim) => sz <= lim })
+}
+@inline priv fn opt_min(limit: Option<u64>, total: u64) -> u64 { match limit { .Some(k) => if k < total { k } else { total }, .None => total } }
+@inline priv fn opt_zero(limit: Option<u64>) -> bool { match limit { .Some(k) => k == 0u64, .None => false } }
+pub fn depth_of(t: Tree, id: NodeId) -> u64 {
+    let d: u64 = 0u64; let cur: NodeId = id
+    while cur != ROOT_ID { d += 1u64; cur = t.nodes[cur.raw.to_u64()].parent }
+    d
+}
+
+@overflow(wrap) priv fn hash_bytes_fnv(raw: [u8]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0..raw.len { h = (h ^ raw[i].to_u64()) * 0x0000_0100_0000_01B3u64 }
+    h ^ (h >> 33u64)
+}
+
+priv fn str_eq_bytes(s: str, raw: [u8]) -> bool {
+    if s.len != raw.len { return false }
+    for i in 0..raw.len { if s.byte(i) != raw[i] { return false } }
+    true
+}
+
+priv fn grow_ext_slots(stats: Vec<ExtStat>, mut slots: Vec<u32>) {
+    let new_cap: u64 = if slots.len() == 0u64 { 64u64 } else { slots.len() * 2u64 }
+    let ns: Vec<u32> = Vec.filled<u32>(new_cap, 0u32)
+    let mask: u64 = new_cap - 1u64
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..stats.len() {
+        scratch.clear(); scratch.push_str(stats[i].ext)
+        let p: u64 = hash_bytes_fnv(scratch.view_of()) & mask
+        while ns[p] != 0u32 { p = (p + 1u64) & mask }
+        ns[p] = (i + 1u64).to_u32()
+    }
+    slots = ns
+}
+
+pub fn fill_ext_from_slice(raw: [u8], mut scratch: std.bytes.Bytes) {
+    scratch.clear()
+    let end: u64 = raw.len
+    loop {
+        let d: u64 = end; let i: u64 = end
+        while i > 0u64 { i -= 1u64; if raw[i] == '.' { d = i; break } }
+        if d == 0u64 || d + 1u64 >= end { break }
+        let all_digits: bool = true
+        for k in (d + 1u64)..end { if !std.text.is_ascii_digit(raw[k]) { all_digits = false; break } }
+        if all_digits { end = d } else { break }
+    }
+    let dot: u64 = end; let j: u64 = end
+    while j > 0u64 { j -= 1u64; if raw[j] == '.' { dot = j; break } }
+    if dot == 0u64 || dot + 1u64 >= end { scratch.push_str("(no ext)"); return }
+    let ext_slice: [u8] = raw[dot..end]
+    if std.bytes.is_valid_utf8(ext_slice) {
+        let take: u64 = clamp_utf8_prefix(ext_slice, 256u64)
+        for k in 0..take { scratch.push_byte(std.text.ascii_lower(ext_slice[k])) }
+    } else {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ext_slice.len + 4u64)
+        let _ = push_sanitized_utf8(ext_slice, 256u64, mut tmp)
+        for k in 0..tmp.len() { scratch.push_byte(std.text.ascii_lower(tmp.byte(k))) }
+    }
+}
+
+pub fn record_ext_key_bytes(mut stats: Vec<ExtStat>, mut slots: Vec<u32>, ext_raw: [u8], sz: u64, count: u64) {
+    if slots.len() == 0u64 || (stats.len() + 1u64) * 10u64 >= slots.len() * 7u64 { grow_ext_slots(stats, mut slots) }
+    let mask: u64 = slots.len() - 1u64
+    let p: u64 = hash_bytes_fnv(ext_raw) & mask
+    loop {
+        let v: u32 = slots[p]
+        if v == 0u32 { stats.push(ExtStat { ext: std.text.from_utf8_lossy(ext_raw), bytes: sz, count }); slots[p] = stats.len().to_u32(); return }
+        let idx: u64 = (v - 1u32).to_u64()
+        if str_eq_bytes(stats[idx].ext, ext_raw) { stats[idx].bytes = add_sat(stats[idx].bytes, sz); stats[idx].count = add_sat(stats[idx].count, count); return }
+        p = (p + 1u64) & mask
+    }
+}
+
+pub fn record_ext_bytes(mut tab: ExtTable, raw_leaf: [u8], sz: u64) {
+    let n: u64 = raw_leaf.len
+    let i: u64 = n
+    let all_digits: bool = true
+    let all_lower_ascii: bool = true
+    let dot: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let b: u8 = raw_leaf[i]
+        if b == '.' { dot = i; break }
+        if b < 48u8 || b > 57u8 { all_digits = false }
+        if (b >= 65u8 && b <= 90u8) || b >= 128u8 { all_lower_ascii = false; break }
+    }
+    if all_lower_ascii {
+        if dot == n || dot == 0u64 || dot + 1u64 >= n {
+            record_ext_key_bytes(mut tab.stats, mut tab.slots, b"(no ext)", sz, 1u64)
+            return
+        }
+        if !all_digits && (n - dot) <= 256u64 {
+            record_ext_key_bytes(mut tab.stats, mut tab.slots, raw_leaf[dot..n], sz, 1u64)
+            return
+        }
+    }
+    fill_ext_from_slice(raw_leaf, mut tab.scratch)
+    record_ext_key_bytes(mut tab.stats, mut tab.slots, tab.scratch.view_of(), sz, 1u64)
+}
+
+/// Records the extension of a single-file root using its basename only, so a dot in a parent
+/// directory never turns into a bogus extension.
+priv fn record_root_ext_bytes(mut tab: ExtTable, raw_path: [u8], sz: u64) {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let floor: u64 = match flavor {
+        std.path.PathFlavor.Posix => 0u64,
+        std.path.PathFlavor.Windows => std.path.parse_win_prefix(raw_path).root_end,
+    }
+    let end: u64 = raw_path.len
+    while end > floor && std.path.is_sep_in(flavor, raw_path[end - 1u64]) { end -= 1u64 }
+    let start: u64 = end
+    while start > floor && !std.path.is_sep_in(flavor, raw_path[start - 1u64]) { start -= 1u64 }
+    record_ext_bytes(mut tab, raw_path[start..end], sz)
+}
+
+pub fn merge_ext_table(mut dst: ExtTable, src: ExtTable) {
+    for i in 0..src.stats.len() {
+        let e: view ExtStat = src.stats[i]
+        dst.scratch.clear(); dst.scratch.push_str(e.ext)
+        record_ext_key_bytes(mut dst.stats, mut dst.slots, dst.scratch.view_of(), e.bytes, e.count)
+    }
+}
+
+pub fn finalize_ext_table(move tab: ExtTable) -> Vec<ExtStat> {
+    let ExtTable { stats, .. } = move tab
+    stats.sort_by(|a: ExtStat, b: ExtStat| -> std.Ordering { b.bytes.cmp(a.bytes).then(a.ext.cmp(b.ext)) })
+    stats
+}
+
+@derive(Copy)
+pub struct ReportRow {
+    handle: EntryHandle, is_dir: bool, kind: EntryKind,
+    dsize: u64, asize: u64, items: u64, depth: u32, tie_a: u32, tie_b: u32,
+}
+@inline priv fn row_sz(r: ReportRow, apparent: bool) -> u64 { if apparent { r.asize } else { r.dsize } }
+pub trait ReportSource {
+    fn root_path(s: Self) -> str;
+    fn root_dsize(s: Self) -> u64;
+    fn root_asize(s: Self) -> u64;
+    fn file_count(s: Self) -> u64;
+    fn symlink_count(s: Self) -> u64;
+    fn dir_count(s: Self) -> u64;
+    fn error_count(s: Self) -> u64;
+    fn cmp_row_names(s: Self, a: ReportRow, b: ReportRow) -> std.Ordering;
+    fn push_row_path(s: Self, r: ReportRow, mut out: std.bytes.Bytes);
+    /// The row's own name as the raw bytes the filesystem holds (never a lossy rendering), so
+    /// `--json` can tell a non-UTF-8 name from one that only looks like its replacement.
+    fn push_row_name_raw(s: Self, r: ReportRow, mut out: std.bytes.Bytes);
+    /// The scan root's raw bytes, for the same reason.
+    fn push_root_raw(s: Self, mut out: std.bytes.Bytes);
+    fn top_dirs_and_files(s: Self, opts: ReportOpts, limit: Option<u64>, exact: bool, include_hl_dups: bool) -> (Vec<ReportRow>, Vec<ReportRow>);
+    fn by_ext(s: Self, opts: ReportOpts) -> Vec<ExtStat>;
+    /// How many rows the uncapped `entries` view would list: a `--top` that is smaller than this
+    /// is what `"truncated": true` reports, and this number is `"total_entries"`.
+    fn ranked_entry_count(s: Self, opts: ReportOpts) -> u64;
+}
+
+/// Display order: `--sort size` ranks by the current size column, `name` is ascending bytes,
+/// and `count` ranks by recursive item count. Name then stable tie-breakers keep it total.
+priv fn cmp_rows_ordered<S: ReportSource>(src: S, a: ReportRow, b: ReportRow, apparent: bool, sort: SortKey) -> std.Ordering {
+    let primary: std.Ordering = match sort {
+        // Name order compares whole paths, not just the leaf, so equal basenames stay stable by
+        // location instead of falling through to a scan-order tie-breaker.
+        SortKey.Name => {
+            let ab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+            let bb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+            src.push_row_path(a, mut ab); src.push_row_path(b, mut bb)
+            cmp_byte_slices(ab.view_of(), bb.view_of())
+        },
+        SortKey.Count => b.items.cmp(a.items),
+        SortKey.Size | SortKey.Apparent => row_sz(b, apparent).cmp(row_sz(a, apparent)),
+    }
+    if !(primary is std.Ordering.Equal) { return primary }
+    let c: std.Ordering = src.cmp_row_names(a, b)
+    if !(c is std.Ordering.Equal) { return c }
+    if !(sort is SortKey.Name) {
+        let ab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+        let bb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+        src.push_row_path(a, mut ab); src.push_row_path(b, mut bb)
+        let pc: std.Ordering = cmp_byte_slices(ab.view_of(), bb.view_of())
+        if !(pc is std.Ordering.Equal) { return pc }
+    }
+    a.tie_a.cmp(b.tie_a).then(a.tie_b.cmp(b.tie_b))
+}
+
+priv fn insert_row_top_k<S: ReportSource>(src: S, mut out: Vec<ReportRow>, cand: ReportRow, limit: u64, apparent: bool, sort: SortKey) {
+    let sz: u64 = row_sz(cand, apparent)
+    if limit > 0u64 && out.len() == limit {
+        let worst: ReportRow = out[limit - 1u64]
+        let wsz: u64 = row_sz(worst, apparent)
+        if sz < wsz || (sz == wsz && !(cmp_rows_ordered<S>(src, cand, worst, apparent, sort) is std.Ordering.Less)) { return }
+        out[limit - 1u64] = cand
+    } else { out.push(cand) }
+    let pos: u64 = out.len() - 1u64
+    while pos > 0u64 {
+        let prev: ReportRow = out[pos - 1u64]
+        if cmp_rows_ordered<S>(src, cand, prev, apparent, sort) is std.Ordering.Less { out[pos] = prev; out[pos - 1u64] = cand; pos -= 1u64 } else { break }
+    }
+}
+
+priv fn sort_row_slice_by_path<S: ReportSource>(src: S, mut sl: [ReportRow]) {
+    let m: u64 = sl.len
+    let cap_bytes: u64 = if m > 1048576u64 { 33554432u64 } else { m * 32u64 }
+    let arena: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap_bytes)
+    let ties: Vec<TieSortKey> = Vec.with_capacity(m)
+    for i in 0..m {
+        let off: u64 = arena.len()
+        src.push_row_path(sl[i], mut arena)
+        let end: u64 = arena.len()
+        ties.push(TieSortKey { pfx: prefix8_be(arena.view_range(off, end)), off, len: end - off, id: i.to_u32() })
+    }
+    let av: [u8] = arena.view_of()
+    sort_tie_keys(mut ties, |a: TieSortKey, b: TieSortKey| -> std.Ordering {
+        let pc: std.Ordering = cmp_tie_tail(av, a, b)
+        if !(pc is std.Ordering.Equal) { return pc }
+        let ra: ReportRow = sl[a.id.to_u64()]; let rb: ReportRow = sl[b.id.to_u64()]
+        let nc: std.Ordering = src.cmp_row_names(ra, rb)
+        if !(nc is std.Ordering.Equal) { nc } else { ra.tie_a.cmp(rb.tie_a).then(ra.tie_b.cmp(rb.tie_b)) }
+    })
+    let tmp: Vec<ReportRow> = Vec.with_capacity(m)
+    for i in 0..m { tmp.push(sl[ties[i].id.to_u64()]) }
+    let _ = std.slice.copy_from(mut sl, tmp.view_of())
+}
+
+/// Sorts `rows` in `cmp_rows_ordered` order. For `SortKey.Name` and non-`Name` basename tie runs
+/// of at least 16 rows, materializes every row's full path once into a contiguous byte arena and
+/// sorts an index vector instead of allocating and rebuilding paths on every comparator call.
+priv fn sort_rows_ordered<S: ReportSource>(src: S, mut rows: Vec<ReportRow>, apparent: bool, sort: SortKey) {
+    let n: u64 = rows.len()
+    if n < 2u64 { return }
+    if !(sort is SortKey.Name) {
+        if n >= 64u64 {
+            let by_cnt: bool = sort is SortKey.Count
+            rows.sort_by_key(|r: ReportRow| -> u64 { std.u64.MAX - (if by_cnt { r.items } else { row_sz(r, apparent) }) })
+            let lo: u64 = 0u64
+            while lo < n {
+                let p0: u64 = if by_cnt { rows[lo].items } else { row_sz(rows[lo], apparent) }
+                let hi: u64 = lo + 1u64
+                while hi < n && (if by_cnt { rows[hi].items } else { row_sz(rows[hi], apparent) }) == p0 { hi += 1u64 }
+                let rlen: u64 = hi - lo
+                if rlen > 1u64 {
+                    if rlen >= 16u64 {
+                        let sl0: [ReportRow] = rows.slice_mut(lo, hi)
+                        sl0.sort_unstable_by(|a: ReportRow, b: ReportRow| -> std.Ordering { src.cmp_row_names(a, b) })
+                        let nlo: u64 = 0u64
+                        while nlo < rlen {
+                            let nhi: u64 = nlo + 1u64
+                            while nhi < rlen && (src.cmp_row_names(rows[lo + nlo], rows[lo + nhi]) is std.Ordering.Equal) { nhi += 1u64 }
+                            if nhi - nlo >= 16u64 {
+                                let sub: [ReportRow] = rows.slice_mut(lo + nlo, lo + nhi)
+                                sort_row_slice_by_path<S>(src, mut sub)
+                            } else if nhi - nlo > 1u64 {
+                                let sub: [ReportRow] = rows.slice_mut(lo + nlo, lo + nhi)
+                                sub.sort_unstable_by(|a: ReportRow, b: ReportRow| -> std.Ordering { cmp_rows_ordered<S>(src, a, b, apparent, sort) })
+                            }
+                            nlo = nhi
+                        }
+                    } else {
+                        let sl: [ReportRow] = rows.slice_mut(lo, hi)
+                        sl.sort_unstable_by(|a: ReportRow, b: ReportRow| -> std.Ordering { cmp_rows_ordered<S>(src, a, b, apparent, sort) })
+                    }
+                }
+                lo = hi
+            }
+            return
+        }
+        rows.sort_unstable_by(|a: ReportRow, b: ReportRow| -> std.Ordering { cmp_rows_ordered<S>(src, a, b, apparent, sort) })
+        return
+    }
+    let all: [ReportRow] = rows.slice_mut(0u64, n)
+    sort_row_slice_by_path<S>(src, mut all)
+}
+
+priv fn merge_top_rows<S: ReportSource>(src: S, a: Vec<ReportRow>, b: Vec<ReportRow>, limit: Option<u64>, apparent: bool, sort: SortKey) -> Vec<ReportRow> {
+    let total: u64 = a.len() + b.len()
+    let cap: u64 = opt_min(limit, total)
+    let out: Vec<ReportRow> = Vec.with_capacity(cap)
+    let ia: u64 = 0u64; let ib: u64 = 0u64
+    if (sort is SortKey.Name) && a.len() > 0u64 && b.len() > 0u64 {
+        let ab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+        let bb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+        let ab_idx: u64 = a.len()
+        let bb_idx: u64 = b.len()
+        while out.len() < cap {
+            if ia < a.len() && ib < b.len() {
+                if ab_idx != ia { ab.clear(); src.push_row_path(a[ia], mut ab); ab_idx = ia }
+                if bb_idx != ib { bb.clear(); src.push_row_path(b[ib], mut bb); bb_idx = ib }
+                let ra: ReportRow = a[ia]; let rb: ReportRow = b[ib]
+                let pc: std.Ordering = cmp_byte_slices(ab.view_of(), bb.view_of())
+                let ord: std.Ordering = if !(pc is std.Ordering.Equal) {
+                    pc
+                } else {
+                    let nc: std.Ordering = src.cmp_row_names(ra, rb)
+                    if !(nc is std.Ordering.Equal) { nc } else { ra.tie_a.cmp(rb.tie_a).then(ra.tie_b.cmp(rb.tie_b)) }
+                }
+                if ord is std.Ordering.Less { out.push(ra); ia += 1u64 } else { out.push(rb); ib += 1u64 }
+            } else if ia < a.len() {
+                out.push(a[ia]); ia += 1u64
+            } else if ib < b.len() {
+                out.push(b[ib]); ib += 1u64
+            } else {
+                break
+            }
+        }
+        return out
+    }
+    while out.len() < cap {
+        if ia < a.len() && (ib >= b.len() || (cmp_rows_ordered<S>(src, a[ia], b[ib], apparent, sort) is std.Ordering.Less)) { out.push(a[ia]); ia += 1u64 }
+        else if ib < b.len() { out.push(b[ib]); ib += 1u64 } else { break }
+    }
+    out
+}
+
+priv fn tree_handle_node(h: EntryHandle) -> NodeId {
+    match h {
+        EntryHandle.Entry(raw) => NodeId { raw },
+        EntryHandle.RootFile => ROOT_ID,
+    }
+}
+
+priv fn tree_node_row(t: Tree, id: NodeId, depth: u64) -> ReportRow {
+    let n: Node = t.nodes[id.raw.to_u64()]; let kind: EntryKind = n.flags.kind()
+    ReportRow { handle: EntryHandle.Entry(id.raw), is_dir: kind is EntryKind.Dir, kind, dsize: n.dsize, asize: n.asize, items: t.items_of(id), depth: depth.to_u32(), tie_a: id.raw, tie_b: 0u32 }
+}
+
+pub fn collect_top_rows(t: Tree, opts: ReportOpts, filter: RowFilter, limit: Option<u64>) -> Vec<ReportRow> {
+    collect_top_rows_mode(t, opts, filter, limit, false)
+}
+
+/// `exact` turns single-child folding off: every directory keeps its own row and its own byte
+/// count, so `-d N`, `--flat`, `--json` and `--paths-only` match GNU `du` row for row.
+/// Folding stays on for the interactive/ranked summary view only.
+priv fn collect_top_rows_mode(t: Tree, opts: ReportOpts, filter: RowFilter, limit: Option<u64>, exact: bool) -> Vec<ReportRow> {
+    collect_top_rows_ex(t, opts, filter, limit, exact, false)
+}
+
+priv fn collect_top_rows_ex(t: Tree, opts: ReportOpts, filter: RowFilter, limit: Option<u64>, exact: bool, include_hl_dups: bool) -> Vec<ReportRow> {
+    if opt_zero(limit) { return [] }
+    if !t.is_dir(ROOT_ID) {
+        let rn: Node = t.nodes[0]
+        let ok: bool = filter.matches(false) && !rn.flags.has(FLAG_DELETED) && (rn.flags.exclude() is ExcludeKind.None) && size_ok(if opts.apparent { rn.asize } else { rn.dsize }, opts) && depth_ok(0u64, opts.max_depth)
+        return if ok { [tree_node_row(t, ROOT_ID, 0u64)] } else { [] }
+    }
+    let cap: u64 = match limit { .Some(k) => if k <= TOP_K_FAST_CAP { k } else { 0u64 }, .None => 0u64 }
+    // A non-size order needs every row before it can pick the leaders, so skip the top-k heap.
+    let bounded: bool = cap > 0u64 && (opts.sort is SortKey.Size)
+    let has_depth: bool = opts.max_depth is .Some(_)
+    let rows: Vec<ReportRow> = if bounded { Vec.with_capacity(cap) } else { [] }
+    for i in 1..t.nodes.len() {
+        let n: Node = t.nodes[i]
+        if n.flags.has(FLAG_DELETED) || !(n.flags.exclude() is ExcludeKind.None) { continue }
+        let is_d: bool = n.flags.kind() is EntryKind.Dir
+        if !filter.matches(is_d) { continue }
+        let sz: u64 = if opts.apparent { n.asize } else { n.dsize }
+        if !size_ok(sz, opts) { continue }
+        if !is_d && bounded && !n.flags.has(FLAG_HARDLINK) && rows.len() == cap && sz < row_sz(rows[cap - 1u64], opts.apparent) { continue }
+        let id: NodeId = NodeId { raw: i.to_u32() }
+        let d: u64 = depth_of(t, id)
+        if has_depth && !depth_ok(d, opts.max_depth) { continue }
+        let row: ReportRow = tree_node_row(t, id, d)
+        if is_d {
+            if !exact {
+                // Fold a single-child wrapper away, but keep the surviving row's own bytes/items:
+                // the path printed is the child's, so its size must be the child's too.
+                if t.single_child_dir(id) is .Some(cid) {
+                    if depth_ok(d + 1u64, opts.max_depth) && size_ok(t.bytes_of(cid, opts.apparent), opts) { continue }
+                }
+            }
+            if bounded && rows.len() == cap && row_sz(row, opts.apparent) < row_sz(rows[cap - 1u64], opts.apparent) { continue }
+        } else if !include_hl_dups && n.flags.has(FLAG_HARDLINK) {
+            // Only the inode's one credited path is a row; the other names carry 0 bytes.
+            if t.hl.recs[n.aux.to_u64()].first_node != id { continue }
+        }
+        if bounded { insert_row_top_k<Tree>(t, mut rows, row, cap, opts.apparent, opts.sort) } else { rows.push(row) }
+    }
+    if !bounded { sort_rows_ordered<Tree>(t, mut rows, opts.apparent, opts.sort); rows.truncate(opt_min(limit, rows.len())) }
+    rows
+}
+
+impl ReportSource for Tree {
+    fn root_path(s: Self) -> str { s.root_path.clone() }
+    fn root_dsize(s: Self) -> u64 { s.nodes[0].dsize }
+    fn root_asize(s: Self) -> u64 { s.nodes[0].asize }
+    fn file_count(s: Self) -> u64 { s.file_count }
+    fn symlink_count(s: Self) -> u64 { s.symlink_count }
+    fn dir_count(s: Self) -> u64 { s.dir_count }
+    fn error_count(s: Self) -> u64 { s.error_count }
+    fn cmp_row_names(s: Self, a: ReportRow, b: ReportRow) -> std.Ordering {
+        let na: Node = s.nodes[tree_handle_node(a.handle).raw.to_u64()]
+        let nb: Node = s.nodes[tree_handle_node(b.handle).raw.to_u64()]
+        s.names.cmp_at(na.name_off, na.name_len, nb.name_off, nb.name_len)
+    }
+    fn push_row_path(s: Self, r: ReportRow, mut out: std.bytes.Bytes) { s.push_path_into(tree_handle_node(r.handle), mut out) }
+    fn push_row_name_raw(s: Self, r: ReportRow, mut out: std.bytes.Bytes) { let n: Node = s.nodes[tree_handle_node(r.handle).raw.to_u64()]; s.names.push_into(n.name_off, n.name_len, mut out) }
+    fn push_root_raw(s: Self, mut out: std.bytes.Bytes) { s.push_root_raw_into(mut out) }
+    fn top_dirs_and_files(s: Self, opts: ReportOpts, limit: Option<u64>, exact: bool, include_hl_dups: bool) -> (Vec<ReportRow>, Vec<ReportRow>) {
+        let dirs: Vec<ReportRow> = if exact { collect_top_rows_mode(s, opts, RowFilter.Dirs, limit, true) } else { collect_top_rows(s, opts, RowFilter.Dirs, limit) }
+        let files: Vec<ReportRow> = if include_hl_dups { collect_top_rows_ex(s, opts, RowFilter.Files, limit, exact, true) } else if exact { collect_top_rows_mode(s, opts, RowFilter.Files, limit, true) } else { collect_top_rows(s, opts, RowFilter.Files, limit) }
+        (dirs, files)
+    }
+    fn ranked_entry_count(s: Self, opts: ReportOpts) -> u64 {
+        // `--top 0` hides every row, but `total_entries` names how many rows the view hid, so it
+        // is the tree's whole count rather than zero.
+        if !s.is_dir(ROOT_ID) {
+            let rn: Node = s.nodes[0]
+            let ok: bool = !rn.flags.has(FLAG_DELETED) && (rn.flags.exclude() is ExcludeKind.None)
+                && size_ok(if opts.apparent { rn.asize } else { rn.dsize }, opts) && depth_ok(0u64, opts.max_depth)
+            return if ok { 1u64 } else { 0u64 }
+        }
+        let n: u64 = 0u64
+        for i in 1..s.nodes.len() {
+            let node: Node = s.nodes[i]
+            if node.flags.has(FLAG_DELETED) || !(node.flags.exclude() is ExcludeKind.None) { continue }
+            let id: NodeId = NodeId { raw: i.to_u32() }
+            let is_d: bool = node.flags.kind() is EntryKind.Dir
+            let sz: u64 = if opts.apparent { node.asize } else { node.dsize }
+            if !size_ok(sz, opts) { continue }
+            if !depth_ok(depth_of(s, id), opts.max_depth) { continue }
+            if !is_d && node.flags.has(FLAG_HARDLINK) && s.hl.recs[node.aux.to_u64()].first_node != id { continue }
+            n += 1u64
+        }
+        n
+    }
+    fn by_ext(s: Self, opts: ReportOpts) -> Vec<ExtStat> {
+        let tab: ExtTable = ExtTable.new()
+        {
+            let slab_raw: [u8] = s.names.bytes.view_of()
+            for i in 0..s.nodes.len() {
+                let n: Node = s.nodes[i]
+                if n.flags.has(FLAG_DELETED) || (n.flags.kind() is EntryKind.Dir) || !(n.flags.exclude() is ExcludeKind.None) { continue }
+                if n.flags.has(FLAG_HARDLINK) && s.hl.recs[n.aux.to_u64()].first_node.raw != i.to_u32() { continue }
+                let fo: u64 = n.name_off.raw.to_u64()
+                let raw: [u8] = slab_raw[fo..(fo + n.name_len.to_u64())]
+                let sz: u64 = if opts.apparent { n.asize } else { n.dsize }
+                if i == 0u64 { record_root_ext_bytes(mut tab, raw, sz) } else { record_ext_bytes(mut tab, raw, sz) }
+            }
+        }
+        finalize_ext_table(move tab)
+    }
+}
+
+priv fn push_sum_root_raw(rep: view SummaryReport, mut out: std.bytes.Bytes) { if rep.root_raw.len() > 0u64 { out.push_bytes(rep.root_raw.view_of()) } else { out.push_str(rep.root_path) } }
+
+pub fn push_sum_dir_path(rep: view SummaryReport, dir_tk: u32, mut out: std.bytes.Bytes) {
+    push_sum_root_raw(rep, mut out)
+    if dir_tk == 0u32 || dir_tk.to_u64() >= rep.dirs.len() { return }
+    push_path_sep_if_needed(mut out)
+    push_sum_rel_path(rep.dirs, rep.names, dir_tk, mut out)
+}
+
+priv fn sum_file_at(rep: view SummaryReport, idx: u64) -> SumTopFile {
+    if idx < rep.top_files.len() { rep.top_files[idx] } else { rep.hl_dup_files[idx - rep.top_files.len()] }
+}
+
+priv fn sum_row_name(rep: view SummaryReport, raw: u32, is_dir: bool) -> (NameOff, u16) {
+    if is_dir { let d: SumDir = rep.dirs[raw.to_u64()]; (d.name_off, d.name_len) }
+    else { let f: SumTopFile = sum_file_at(rep, raw.to_u64()); (f.name_off, f.name_len) }
+}
+
+impl ReportSource for SummaryReport {
+    fn root_path(s: Self) -> str { s.root_path.clone() }
+    fn root_dsize(s: Self) -> u64 { s.root_dsize }
+    fn root_asize(s: Self) -> u64 { s.root_asize }
+    fn file_count(s: Self) -> u64 { s.file_count }
+    fn symlink_count(s: Self) -> u64 { s.symlink_count }
+    fn dir_count(s: Self) -> u64 { s.dir_count }
+    fn error_count(s: Self) -> u64 { s.error_count }
+    fn cmp_row_names(s: Self, a: ReportRow, b: ReportRow) -> std.Ordering {
+        match (a.handle, b.handle) {
+            (EntryHandle.Entry(ra), EntryHandle.Entry(rb)) => {
+                let (ao, al) = sum_row_name(s, ra, a.is_dir)
+                let (bo, bl) = sum_row_name(s, rb, b.is_dir)
+                s.names.cmp_at(ao, al, bo, bl)
+            },
+            (ha, hb) => ha.cmp(hb),
+        }
+    }
+    fn push_row_path(s: Self, r: ReportRow, mut out: std.bytes.Bytes) {
+        match r.handle {
+            EntryHandle.RootFile => push_sum_root_raw(s, mut out),
+            EntryHandle.Entry(raw) => {
+                if r.is_dir { push_sum_dir_path(s, raw, mut out); return }
+                let f: SumTopFile = sum_file_at(s, raw.to_u64())
+                push_sum_dir_path(s, f.parent_ticket, mut out)
+                push_path_sep_if_needed(mut out)
+                s.names.push_into(f.name_off, f.name_len, mut out)
+            },
+        }
+    }
+    fn push_row_name_raw(s: Self, r: ReportRow, mut out: std.bytes.Bytes) {
+        match r.handle {
+            EntryHandle.RootFile => push_sum_root_raw(s, mut out),
+            EntryHandle.Entry(raw) => {
+                let (no, nl) = sum_row_name(s, raw, r.is_dir)
+                s.names.push_into(no, nl, mut out)
+            },
+        }
+    }
+    fn push_root_raw(s: Self, mut out: std.bytes.Bytes) { push_sum_root_raw(s, mut out) }
+    fn top_dirs_and_files(s: Self, opts: ReportOpts, limit: Option<u64>, exact: bool, include_hl_dups: bool) -> (Vec<ReportRow>, Vec<ReportRow>) {
+        if opt_zero(limit) { return ([], []) }
+        if !s.root_is_dir {
+            let ok: bool = s.excluded_count == 0u64 && size_ok(if opts.apparent { s.root_asize } else { s.root_dsize }, opts) && depth_ok(0u64, opts.max_depth)
+            return ([], if ok { [ReportRow { handle: EntryHandle.RootFile, is_dir: false, kind: s.root_kind, dsize: s.root_dsize, asize: s.root_asize, items: 1u64, depth: 0u32, tie_a: 0u32, tie_b: 0u32 }] } else { [] })
+        }
+        let d_rows: Vec<ReportRow> = []
+        let cap: u64 = limit ?? 0u64
+        let bounded: bool = cap > 0u64 && cap <= TOP_K_FAST_CAP && (opts.sort is SortKey.Size)
+        if s.dirs.len() > 1u64 {
+            if bounded { d_rows.reserve(cap) }
+            for tk in 1..s.dirs.len() {
+                let d: SumDir = s.dirs[tk]
+                if !d.present { continue }
+                let sz: u64 = if opts.apparent { d.asize } else { d.dsize }
+                if !size_ok(sz, opts) || !depth_ok(d.depth.to_u64(), opts.max_depth) { continue }
+                if !exact {
+                    let c_tk: u64 = d.only_child_ticket.to_u64()
+                    if c_tk > 0u64 && c_tk < s.dirs.len() && s.dirs[c_tk].present {
+                        let cd: SumDir = s.dirs[c_tk]
+                        if depth_ok(cd.depth.to_u64(), opts.max_depth) && size_ok(if opts.apparent { cd.asize } else { cd.dsize }, opts) { continue }
+                    }
+                }
+                if bounded && d_rows.len() == cap && sz < row_sz(d_rows[cap - 1u64], opts.apparent) { continue }
+                let row: ReportRow = ReportRow { handle: EntryHandle.Entry(tk.to_u32()), is_dir: true, kind: EntryKind.Dir, dsize: d.dsize, asize: d.asize, items: d.items, depth: d.depth, tie_a: d.parent_ticket, tie_b: d.entry_ord }
+                if bounded { insert_row_top_k<SummaryReport>(s, mut d_rows, row, cap, opts.apparent, opts.sort) } else { d_rows.push(row) }
+            }
+        }
+        if !bounded {
+            sort_rows_ordered<SummaryReport>(s, mut d_rows, opts.apparent, opts.sort)
+            d_rows.truncate(opt_min(limit, d_rows.len()))
+        }
+        // A name/count order ranks every file before truncating; taking the first `cap` rows of
+        // the size-sorted list here would silently drop the smallest names.
+        let need_resort: bool = !(opts.sort is SortKey.Size) || (include_hl_dups && s.hl_dup_files.len() > 0u64)
+        let nf: u64 = if need_resort { s.top_files.len() } else if cap > 0u64 && s.top_files.len() > cap { cap } else { s.top_files.len() }
+        let f_rows: Vec<ReportRow> = Vec.with_capacity(nf + if include_hl_dups { s.hl_dup_files.len() } else { 0u64 })
+        for i in 0..nf {
+            let f: SumTopFile = s.top_files[i]
+            f_rows.push(ReportRow { handle: EntryHandle.Entry(i.to_u32()), is_dir: false, kind: f.kind, dsize: f.dsize, asize: f.asize, items: 1u64, depth: f.depth, tie_a: f.parent_ticket, tie_b: f.entry_ord })
+        }
+        if include_hl_dups {
+            let base: u64 = s.top_files.len()
+            for j in 0..s.hl_dup_files.len() {
+                let f: SumTopFile = s.hl_dup_files[j]
+                let sz: u64 = if opts.apparent { f.asize } else { f.dsize }
+                if !size_ok(sz, opts) || !depth_ok(f.depth.to_u64(), opts.max_depth) { continue }
+                f_rows.push(ReportRow { handle: EntryHandle.Entry((base + j).to_u32()), is_dir: false, kind: f.kind, dsize: f.dsize, asize: f.asize, items: 1u64, depth: f.depth, tie_a: f.parent_ticket, tie_b: f.entry_ord })
+            }
+        }
+        if need_resort {
+            sort_rows_ordered<SummaryReport>(s, mut f_rows, opts.apparent, opts.sort)
+            f_rows.truncate(opt_min(limit, f_rows.len()))
+        }
+        (d_rows, f_rows)
+    }
+    fn ranked_entry_count(s: Self, opts: ReportOpts) -> u64 {
+        if !s.root_is_dir {
+            let ok: bool = s.excluded_count == 0u64 && size_ok(if opts.apparent { s.root_asize } else { s.root_dsize }, opts) && depth_ok(0u64, opts.max_depth)
+            return if ok { 1u64 } else { 0u64 }
+        }
+        let d_n: u64 = 0u64
+        if s.root_is_dir {
+            for tk in 1..s.dirs.len() {
+                let d: SumDir = s.dirs[tk]
+                if !d.present { continue }
+                let sz: u64 = if opts.apparent { d.asize } else { d.dsize }
+                if !size_ok(sz, opts) || !depth_ok(d.depth.to_u64(), opts.max_depth) { continue }
+                d_n += 1u64
+            }
+        }
+        d_n + s.file_rows
+    }
+    fn by_ext(s: Self, opts: ReportOpts) -> Vec<ExtStat> { let _ = opts.apparent; s.exts.clone() }
+}
+
+priv fn push_row_prefix_with(mut out: std.bytes.Bytes, sz: u64, total: u64, si: bool, mut sbuf: std.bytes.Bytes) {
+    sbuf.clear(); push_bytes_human(mut sbuf, sz, si)
+    let slen: u64 = sbuf.len()
+    if slen < 10u64 { out.push_bytes(b"          "[0u64..(10u64 - slen)]) }
+    out.push_bytes(sbuf.view_of()); out.push_bytes(b"  "); push_pct(mut out, sz, total)
+    out.push_bytes(b"  ["); push_bar(mut out, if sz == 0u64 { 0u64 } else { scale_ratio(sz, total, 1000u64, false) }, 12u64); out.push_bytes(b"]  ")
+}
+
+priv fn push_row_prefix(mut out: std.bytes.Bytes, sz: u64, total: u64, si: bool) {
+    let sbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    push_row_prefix_with(mut out, sz, total, si, mut sbuf)
+}
+
+priv fn push_human_header<S: ReportSource>(src: S, opts: ReportOpts, mut out: std.bytes.Bytes) {
+    let dsize: u64 = src.root_dsize(); let asize: u64 = src.root_asize()
+    out.push_str("bdu: "); push_human_str(src.root_path(), mut out); out.push_str("  total=")
+    if opts.apparent { push_bytes_human(mut out, asize, opts.si); out.push_str(" (apparent; disk="); push_bytes_human(mut out, dsize, opts.si) }
+    else { push_bytes_human(mut out, dsize, opts.si); out.push_str(" (disk; apparent="); push_bytes_human(mut out, asize, opts.si) }
+    out.push_str(")  files="); out.push_u64(src.file_count())
+    let syms: u64 = src.symlink_count()
+    if syms > 0u64 { out.push_str(" symlinks="); out.push_u64(syms) }
+    out.push_str(" dirs="); out.push_u64(src.dir_count()); out.push_str(" errors="); out.push_u64(src.error_count()); out.push_str(" scan="); out.push_u64(opts.scan_ms); out.push_str("ms\n")
+}
+
+priv fn push_ranked_src_rows<S: ReportSource>(src: S, rows: Vec<ReportRow>, limit: u64, total: u64, opts: ReportOpts, mut out: std.bytes.Bytes) {
+    let n: u64 = if rows.len() < limit { rows.len() } else { limit }
+    let pbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0..n {
+        let r: ReportRow = rows[i]
+        push_row_prefix(mut out, row_sz(r, opts.apparent), total, opts.si); pbuf.clear(); src.push_row_path(r, mut pbuf); push_human_sanitized(pbuf.view_of(), std.u64.MAX, mut out)
+        if r.is_dir { out.push_byte(dir_trail_sep(std.os.target_os())); out.push_str(" ("); out.push_u64(r.items); out.push_byte(')') }
+        out.push_byte('\n')
+    }
+}
+
+priv fn push_by_ext_human(exts: Vec<ExtStat>, limit: u64, total: u64, opts: ReportOpts, mut out: std.bytes.Bytes) {
+    if limit == 0u64 { return }
+    out.push_str("\nBy extension:\n")
+    let emitted: u64 = 0u64
+    for i in 0..exts.len() {
+        let e: ExtStat = exts[i]
+        if !size_ok(e.bytes, opts) { continue }
+        push_pad_left(mut out, format_bytes_str(e.bytes, opts.si), 10u64); out.push_str("  "); push_pct(mut out, e.bytes, total)
+        out.push_str("  "); push_pad_left(mut out, "${e.count}", 7u64); out.push_str("  "); push_human_str(e.ext, mut out); out.push_byte('\n')
+        emitted += 1u64
+        if emitted == limit { break }
+    }
+}
+
+/// Pre-order walk over a tree view's rows: siblings largest first, a directory's children pushed
+/// as soon as it is yielded, and `--top` / `--max-depth` / `--min-bytes` honored. The in-memory
+/// and streaming renderers both drive this one state machine, so they cannot drift.
+pub struct TreeWalk { stack: Vec<NodeId>, depths: Vec<u64>, shown: u64 }
+
+pub fn TreeWalk.new() -> TreeWalk { TreeWalk { stack: [ROOT_ID], depths: [0u64], shown: 0u64 } }
+
+priv fn tree_walk_next_with(t: Tree, opts: ReportOpts, mut w: TreeWalk, mut kids: Vec<NodeId>) -> Option<(NodeId, u64)> {
+    let key: SortKey = if opts.apparent { SortKey.Apparent } else { SortKey.Size }
+    while w.stack.len() > 0u64 {
+        if !(match opts.top { .None => true, .Some(lim) => w.shown < lim }) { return .None }
+        let cid: NodeId = try { w.stack.pop()? } catch { NotFound {} => return .None }
+        let d: u64 = try { w.depths.pop()? } catch { NotFound {} => 0u64 }
+        let nd: Node = t.nodes[cid.raw.to_u64()]
+        if nd.flags.has(FLAG_DELETED) { continue }
+        let sz: u64 = if opts.apparent { nd.asize } else { nd.dsize }
+        if d > 0u64 && !size_ok(sz, opts) { continue }
+        w.shown += 1u64
+        if (nd.flags.kind() is EntryKind.Dir) && depth_ok(d + 1u64, opts.max_depth) {
+            let dm: DirMeta = t.dirs[nd.aux.to_u64()]
+            let cs: u64 = dm.child_start.to_u64()
+            let cl: u64 = dm.child_len.to_u64()
+            kids.clear(); kids.reserve(cl)
+            for i in cs..(cs + cl) {
+                let kid: NodeId = t.children[i]
+                if t.nodes[kid.raw.to_u64()].flags.exclude() is ExcludeKind.None { kids.push(kid) }
+            }
+            if kids.len() > 1u64 { t.sort_ids(mut kids, key, SortOrder.Desc, false) }
+            let k: u64 = kids.len()
+            while k > 0u64 { k -= 1u64; w.stack.push(kids[k]); w.depths.push(d + 1u64) }
+        }
+        return .Some((cid, d))
+    }
+    .None
+}
+
+/// One `--tree` row into `out`: the size prefix, the depth's indent, the name (root path at
+/// depth 0) and a directory's trailing `/`.
+@inline(always) priv fn push_tree_line(t: Tree, nb: [u8], psep: u8, opts: ReportOpts, total: u64, id: NodeId, d: u64, mut sbuf: std.bytes.Bytes, mut pfx: std.bytes.Bytes, mut prev_sz: u64, mut out: std.bytes.Bytes) {
+    let nd: Node = t.nodes[id.raw.to_u64()]
+    let sz: u64 = if opts.apparent { nd.asize } else { nd.dsize }
+    if pfx.len() == 0u64 || sz != prev_sz { pfx.clear(); push_row_prefix_with(mut pfx, sz, total, opts.si, mut sbuf); prev_sz = sz }
+    out.push_bytes(pfx.view_of())
+    if d <= 8u64 { out.push_bytes(b"                "[0u64..(d * 2u64)]) } else { for _k in 0..d { out.push_bytes(b"  ") } }
+    if d == 0u64 { push_human_str(t.root_path, mut out) }
+    else { let no: u64 = nd.name_off.raw.to_u64(); push_human_sanitized(nb[no..(no + nd.name_len.to_u64())], std.u64.MAX, mut out) }
+    if d > 0u64 && (nd.flags.kind() is EntryKind.Dir) { out.push_byte(psep) }
+    out.push_byte('\n')
+}
+
+priv fn render_tree_lines(t: Tree, opts: ReportOpts, total: u64, mut out: std.bytes.Bytes) {
+    let w: TreeWalk = TreeWalk.new(); let kids: Vec<NodeId> = []; let prev_sz: u64 = 0u64
+    let sbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64); let pfx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    let nb: [u8] = t.names.bytes.view_of(); let psep: u8 = dir_trail_sep(std.os.target_os())
+    while tree_walk_next_with(t, opts, mut w, mut kids) is .Some((cid, d)) { push_tree_line(t, nb, psep, opts, total, cid, d, mut sbuf, mut pfx, mut prev_sz, mut out) }
+}
+
+/// `--tree` written as it is walked: a 200k-row tree is megabytes of text, and none of it has to
+/// be held once it is on stdout.
+pub fn render_tree_stream(t: Tree, opts: ReportOpts, mut ob: std.io.StdoutWriter) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let total: u64 = t.bytes_of(ROOT_ID, opts.apparent)
+    let batch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66048u64)
+    push_human_header<Tree>(t, opts, mut batch); batch.push_byte(10u8)
+    let w: TreeWalk = TreeWalk.new(); let kids: Vec<NodeId> = []; let prev_sz: u64 = 0u64
+    let sbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64); let pfx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    let nb: [u8] = t.names.bytes.view_of(); let psep: u8 = dir_trail_sep(std.os.target_os())
+    while tree_walk_next_with(t, opts, mut w, mut kids) is .Some((cid, d)) {
+        push_tree_line(t, nb, psep, opts, total, cid, d, mut sbuf, mut pfx, mut prev_sz, mut batch)
+        if batch.len() >= 65536u64 { ob.write_bytes(batch.view_of())?; batch.clear() }
+    }
+    if opts.by_ext { push_by_ext_human(t.by_ext(opts), opts.top ?? 20u64, total, opts, mut batch) }
+    if batch.len() > 0u64 { ob.write_bytes(batch.view_of())? }
+}
+
+priv fn render_human_src<S: ReportSource>(src: S, opts: ReportOpts, mut out: std.bytes.Bytes) {
+    let total: u64 = if opts.apparent { src.root_asize() } else { src.root_dsize() }
+    push_human_header<S>(src, opts, mut out)
+    let limit: u64 = opts.top ?? 20u64
+    if opts.by_ext && !opts.flat && !opts.tree_view && (opts.top is .None) && (opts.max_depth is .None) && opts.min_bytes == 0u64 && (opts.max_bytes is .None) {
+        // `--by-ext` alone is the extension view: the two ranked sections would push the table off
+        // the first screen, which is exactly what `bdu --by-ext . | head` must show.
+        push_by_ext_human(src.by_ext(opts), limit, total, opts, mut out)
+        return
+    }
+    let exact: bool = opts.flat || opts.paths_only || (opts.max_depth is .Some(_))
+    let (dirs, files) = src.top_dirs_and_files(opts, .Some(limit), exact, opts.flat)
+    if opts.flat {
+        let rows: Vec<ReportRow> = merge_top_rows<S>(src, dirs, files, .Some(limit), opts.apparent, opts.sort)
+        if rows.len() > 0u64 { out.push_str("\nTop entries:\n"); push_ranked_src_rows<S>(src, rows, limit, total, opts, mut out) }
+    } else {
+        if dirs.len() > 0u64 { out.push_str("\nLargest directories:\n"); push_ranked_src_rows<S>(src, dirs, limit, total, opts, mut out) }
+        // Symlinks are their own section: a symlink-only root must never print an empty
+        // "Largest files:" header (its lstat size is usually 0 disk blocks).
+        let real_files: Vec<ReportRow> = []
+        let sym_files: Vec<ReportRow> = []
+        for i in 0..files.len() {
+            if files[i].kind is EntryKind.Symlink { sym_files.push(files[i]) } else { real_files.push(files[i]) }
+        }
+        if real_files.len() > 0u64 { out.push_str("\nLargest files:\n"); push_ranked_src_rows<S>(src, real_files, limit, total, opts, mut out) }
+        if sym_files.len() > 0u64 { out.push_str("\nLargest symlinks:\n"); push_ranked_src_rows<S>(src, sym_files, limit, total, opts, mut out) }
+    }
+    if opts.by_ext { push_by_ext_human(src.by_ext(opts), limit, total, opts, mut out) }
+}
+
+priv fn render_paths_src<S: ReportSource>(src: S, opts: ReportOpts, mut out: std.bytes.Bytes) {
+    let (dirs, files) = src.top_dirs_and_files(opts, opts.top, true, true)
+    let all: Vec<ReportRow> = merge_top_rows<S>(src, dirs, files, opts.top, opts.apparent, opts.sort)
+    let take: u64 = opt_min(opts.top, all.len())
+    let sep: u8 = if opts.nul_delim { 0u8 } else { '\n' }
+    for i in 0..take { src.push_row_path(all[i], mut out); out.push_byte(sep) }
+}
+
+priv fn kind_str(k: EntryKind) -> str { match k { EntryKind.File => "file", EntryKind.Dir => "dir", EntryKind.Symlink => "symlink", EntryKind.Other => "other" } }
+/// The bytes `--json` cannot carry in its `"path"`/`"name"` strings, written as the
+/// `*_raw_hex` field that keeps the entry identifiable and the document valid RFC 8259.
+priv fn push_raw_hex_field(mut out: std.bytes.Bytes, key: str, raw: [u8]) {
+    if std.bytes.is_valid_utf8(raw) { return }
+    out.push_str(",\"");
+    out.push_str(key)
+    out.push_str("\":")
+    push_hex_quoted(mut out, raw)
+}
+
+priv fn push_json_src_rows<S: ReportSource>(
+    src: S, rows: Vec<ReportRow>, limit: Option<u64>, total: u64, apparent: bool,
+    mut path_buf: std.bytes.Bytes, mut name_buf: std.bytes.Bytes, mut out: std.bytes.Bytes,
+) {
+    out.push_byte('[')
+    // .None is the whole list (`--tree` without a `--top`), so no row is dropped silently.
+    let n_emit: u64 = match limit {
+        .Some(k) => if rows.len() < k { rows.len() } else { k },
+        .None => rows.len(),
+    }
+    for i in 0..n_emit {
+        if i > 0u64 { out.push_byte(',') }
+        let r: ReportRow = rows[i]
+        let sz: u64 = row_sz(r, apparent)
+        let pct_x100: u64 = scale_ratio(sz, total, 10000u64, true)
+        path_buf.clear(); src.push_row_path(r, mut path_buf)
+        out.push_str("{\"path\":"); push_json_bytes(mut out, path_buf.view_of())
+        push_raw_hex_field(mut out, "path_raw_hex", path_buf.view_of())
+        name_buf.clear(); src.push_row_name_raw(r, mut name_buf)
+        out.push_str(",\"name\":"); push_json_bytes(mut out, name_buf.view_of())
+        push_raw_hex_field(mut out, "name_raw_hex", name_buf.view_of())
+        push_kv_str(mut out, "kind", kind_str(r.kind))
+        push_kv_u64(mut out, "bytes", sz); push_kv_u64(mut out, "disk_bytes", r.dsize); push_kv_u64(mut out, "apparent_bytes", r.asize)
+        out.push_str(",\"share_pct\":"); out.push_u64(pct_x100 / 100u64); out.push_byte('.')
+        let rem: u64 = pct_x100 % 100u64
+        if rem < 10u64 { out.push_byte('0') }
+        out.push_u64(rem); push_kv_u64(mut out, "items", r.items); push_kv_u64(mut out, "depth", r.depth.to_u64()); out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn render_json_src<S: ReportSource>(src: S, opts: ReportOpts, mut out: std.bytes.Bytes) {
+    let total: u64 = if opts.apparent { src.root_asize() } else { src.root_dsize() }
+    // `--tree` promises the whole tree, so its JSON is uncapped unless `--top` names a cap;
+    // every other JSON view keeps the documented default of 20 rows.
+    let limit: Option<u64> = match opts.top {
+        .Some(k) => .Some(k),
+        .None => if opts.tree_view { .None } else { .Some(20u64) },
+    }
+    let (top_dirs, top_files) = src.top_dirs_and_files(opts, limit, true, false)
+    let entries: Vec<ReportRow> = merge_top_rows<S>(src, top_dirs, top_files, limit, opts.apparent, opts.sort)
+    let rp: str = src.root_path()
+    let path_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rp.len + 64u64)
+    let name_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    let root_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rp.len + 8u64)
+    src.push_root_raw(mut root_buf)
+    out.push_str("{\"root\":"); std.json.push_str(mut out, rp)
+    push_raw_hex_field(mut out, "root_raw_hex", root_buf.view_of())
+    push_kv_u64(mut out, "total_bytes", total); push_kv_u64(mut out, "disk_bytes", src.root_dsize()); push_kv_u64(mut out, "apparent_bytes", src.root_asize())
+    push_kv_u64(mut out, "file_count", src.file_count()); push_kv_u64(mut out, "symlink_count", src.symlink_count())
+    push_kv_u64(mut out, "dir_count", src.dir_count()); push_kv_u64(mut out, "error_count", src.error_count()); push_kv_u64(mut out, "scan_ms", opts.scan_ms)
+    out.push_str(",\"top_dirs\":"); push_json_src_rows<S>(src, top_dirs, limit, total, opts.apparent, mut path_buf, mut name_buf, mut out)
+    out.push_str(",\"top_files\":"); push_json_src_rows<S>(src, top_files, limit, total, opts.apparent, mut path_buf, mut name_buf, mut out)
+    out.push_str(",\"entries\":"); push_json_src_rows<S>(src, entries, limit, total, opts.apparent, mut path_buf, mut name_buf, mut out)
+    // A `--top` that hides rows must say so, and name how many there were: a script reading
+    // `entries` otherwise cannot tell a complete list from the first twenty of a million.
+    let total_entries: u64 = src.ranked_entry_count(opts)
+    push_kv_u64(mut out, "total_entries", total_entries)
+    if total_entries > entries.len() { out.push_str(",\"truncated\":true") }
+    if opts.by_ext {
+        out.push_str(",\"by_ext\":[")
+        if !opt_zero(limit) {
+            let exts: Vec<ExtStat> = src.by_ext(opts)
+            let emitted: u64 = 0u64
+            for i in 0..exts.len() {
+                let e: ExtStat = exts[i]
+                if !size_ok(e.bytes, opts) { continue }
+                if emitted > 0u64 { out.push_byte(',') }
+                emitted += 1u64
+                out.push_str("{\"ext\":"); std.json.push_str(mut out, e.ext); out.push_str(",\"bytes\":"); out.push_u64(e.bytes); out.push_str(",\"count\":"); out.push_u64(e.count); out.push_byte('}')
+                if match limit { .Some(k) => emitted == k, .None => false } { break }
+            }
+        }
+        out.push_byte(']')
+    }
+    out.push_str("}\n")
+}
+
+/// `--json`'s answer when the scan root itself cannot be opened: the same document shape, zero
+/// counts and an `"error"` naming the failure, so a script that parses stdout always gets JSON
+/// (the non-zero exit is what says the scan failed).
+pub fn render_json_root_error(root: str, message: str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"root\":"); std.json.push_str(mut out, root)
+    out.push_str(",\"error\":"); std.json.push_str(mut out, message)
+    out.push_str(",\"total_bytes\":0,\"disk_bytes\":0,\"apparent_bytes\":0,\"file_count\":0,\"symlink_count\":0")
+    out.push_str(",\"dir_count\":0,\"error_count\":1,\"scan_ms\":0")
+    out.push_str(",\"top_dirs\":[],\"top_files\":[],\"entries\":[],\"total_entries\":0}\n")
+}
+
+pub fn render_human(t: Tree, opts: ReportOpts, mut out: std.bytes.Bytes) {
+    if opts.tree_view {
+        let total: u64 = t.bytes_of(ROOT_ID, opts.apparent)
+        push_human_header<Tree>(t, opts, mut out)
+        out.push_byte('\n')
+        render_tree_lines(t, opts, total, mut out)
+        if opts.by_ext { push_by_ext_human(t.by_ext(opts), opts.top ?? 20u64, total, opts, mut out) }
+        return
+    }
+    render_human_src<Tree>(t, opts, mut out)
+}
+/// Whether `id` is a `--paths-only` row: visible, unfiltered, big enough and shallow enough.
+/// Every directory keeps its own row (`exact` semantics) and every hardlinked name appears.
+priv fn path_row_ok(t: Tree, id: NodeId, opts: ReportOpts, d: u64) -> bool {
+    let n: Node = t.nodes[id.raw.to_u64()]
+    if n.flags.has(FLAG_DELETED) || !(n.flags.exclude() is ExcludeKind.None) { return false }
+    let sz: u64 = if opts.apparent { n.asize } else { n.dsize }
+    if !size_ok(sz, opts) { return false }
+    depth_ok(d, opts.max_depth)
+}
+
+priv const TIE_ARENA_CAP: u64 = 4u64 * 1024u64 * 1024u64
+
+@derive(Copy)
+priv struct PathSortKey { priv primary: u64, priv name_pfx: u64, priv name_off: u32, priv name_len: u16, priv id: u32 }
+@derive(Copy)
+priv struct TieSortKey { priv pfx: u64, priv off: u64, priv len: u64, priv id: u32 }
+
+@inline(always) priv fn cmp_path_key_tail(nb: [u8], a: PathSortKey, b: PathSortKey) -> std.Ordering {
+    if a.name_len <= 8u16 && b.name_len <= 8u16 { return a.name_len.cmp(b.name_len) }
+    if a.name_len <= 8u16 { return std.Ordering.Less }
+    if b.name_len <= 8u16 { return std.Ordering.Greater }
+    let ao: u64 = a.name_off.to_u64() + 8u64; let bo: u64 = b.name_off.to_u64() + 8u64
+    cmp_byte_slices(nb[ao..(ao + a.name_len.to_u64() - 8u64)], nb[bo..(bo + b.name_len.to_u64() - 8u64)])
+}
+
+@inline(always) priv fn cmp_tie_tail(av: [u8], a: TieSortKey, b: TieSortKey) -> std.Ordering {
+    if a.len > 8u64 && b.len > 8u64 { cmp_byte_slices(av[(a.off + 8u64)..(a.off + a.len)], av[(b.off + 8u64)..(b.off + b.len)]) }
+    else { a.len.cmp(b.len) }
+}
+
+priv fn sort_tie_keys(mut ties: Vec<TieSortKey>, cmp_tail: |TieSortKey, TieSortKey| -> std.Ordering) {
+    let n: u64 = ties.len()
+    if n < 2u64 { return }
+    if n >= 64u64 {
+        ties.sort_by_key(|k: TieSortKey| -> u64 { k.pfx })
+        let lo: u64 = 0u64
+        while lo < n {
+            let p0: u64 = ties[lo].pfx
+            let hi: u64 = lo + 1u64
+            while hi < n && ties[hi].pfx == p0 { hi += 1u64 }
+            if hi - lo > 1u64 { let sl: [TieSortKey] = ties.slice_mut(lo, hi); sl.sort_unstable_by(|a: TieSortKey, b: TieSortKey| -> std.Ordering { cmp_tail(a, b) }) }
+            lo = hi
+        }
+        return
+    }
+    ties.sort_unstable_by(|a: TieSortKey, b: TieSortKey| -> std.Ordering {
+        if a.pfx != b.pfx { if a.pfx < b.pfx { std.Ordering.Less } else { std.Ordering.Greater } } else { cmp_tail(a, b) }
+    })
+}
+
+@inline priv fn push_rel_path_fast(t: Tree, nodes: [Node], nb: [u8], psep: u8, id: NodeId, mut stack: [u32; 64], mut out: std.bytes.Bytes) {
+    if id == ROOT_ID { return }
+    let nd: Node = nodes[id.raw.to_u64()]
+    if nd.parent == ROOT_ID {
+        let no: u64 = nd.name_off.raw.to_u64()
+        out.push_bytes(nb[no..(no + nd.name_len.to_u64())])
+        return
+    }
+    let d: u64 = 0u64; let cur: NodeId = id
+    while cur != ROOT_ID && d < 64u64 { stack[d] = cur.raw; d += 1u64; cur = nodes[cur.raw.to_u64()].parent }
+    if cur != ROOT_ID { t.push_rel_path_into(id, mut out); return }
+    while d > 0u64 {
+        d -= 1u64
+        let cn: Node = nodes[stack[d].to_u64()]
+        let no: u64 = cn.name_off.raw.to_u64()
+        out.push_bytes(nb[no..(no + cn.name_len.to_u64())])
+        if d > 0u64 { out.push_byte(psep) }
+    }
+}
+
+priv fn sort_tie_run_pairwise(t: Tree, keys: Vec<PathSortKey>, lo: u64, hi: u64, mut ids: Vec<NodeId>) {
+    for i in lo..hi { ids[i] = NodeId { raw: keys[i].id } }
+    let pa: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sub: [NodeId] = ids.slice_mut(lo, hi)
+    sub.sort_unstable_by(|a: NodeId, b: NodeId| -> std.Ordering {
+        if a.raw == b.raw { return std.Ordering.Equal }
+        pa.clear(); pb.clear()
+        t.push_rel_path_into(a, mut pa)
+        t.push_rel_path_into(b, mut pb)
+        let pc: std.Ordering = cmp_byte_slices(pa.view_of(), pb.view_of())
+        if !(pc is std.Ordering.Equal) { pc } else { a.raw.cmp(b.raw) }
+    })
+}
+
+priv fn sort_path_ids_ordered(t: Tree, mut ids: Vec<NodeId>, apparent: bool, sort: SortKey) {
+    sort_path_ids_ordered_capped(t, mut ids, apparent, sort, TIE_ARENA_CAP)
+}
+
+priv fn sort_path_ids_ordered_capped(t: Tree, mut ids: Vec<NodeId>, apparent: bool, sort: SortKey, tie_cap: u64) {
+    let n: u64 = ids.len()
+    if n < 2u64 { return }
+    if !(sort is SortKey.Name) {
+        let by_count: bool = sort is SortKey.Count
+        let keys: Vec<PathSortKey> = Vec.with_capacity(n)
+        let nb: [u8] = t.names.bytes.view_of(); let nodes: [Node] = t.nodes.view_of()
+        let pri_sorted: bool = true; let prev_pri: u64 = std.u64.MAX
+        for i in 0..n {
+            let id: NodeId = ids[i]; let nd: Node = nodes[id.raw.to_u64()]
+            let pri: u64 = if by_count { t.items_of(id) } else if apparent { nd.asize } else { nd.dsize }
+            if pri > prev_pri { pri_sorted = false }
+            prev_pri = pri
+            let no: u64 = nd.name_off.raw.to_u64()
+            keys.push(PathSortKey { primary: pri, name_pfx: prefix8_be(nb[no..(no + nd.name_len.to_u64())]), name_off: nd.name_off.raw, name_len: nd.name_len, id: id.raw })
+        }
+        if n >= 64u64 {
+            if !pri_sorted { keys.sort_by_key(|k: PathSortKey| -> u64 { std.u64.MAX - k.primary }) }
+            let plo: u64 = 0u64
+            while plo < n {
+                let p0: u64 = keys[plo].primary; let phi: u64 = plo + 1u64
+                while phi < n && keys[phi].primary == p0 { phi += 1u64 }
+                let rlen: u64 = phi - plo
+                if rlen >= 64u64 {
+                    { let sl: [PathSortKey] = keys.slice_mut(plo, phi); sl.sort_by_key(|k: PathSortKey| -> u64 { k.name_pfx }) }
+                    let qlo: u64 = plo
+                    while qlo < phi {
+                        let f0: u64 = keys[qlo].name_pfx; let l0: u16 = keys[qlo].name_len; let qhi: u64 = qlo + 1u64
+                        let need_tail: bool = l0 > 8u16
+                        while qhi < phi && keys[qhi].name_pfx == f0 {
+                            let ql: u16 = keys[qhi].name_len; if ql != l0 || ql > 8u16 { need_tail = true }
+                            qhi += 1u64
+                        }
+                        if qhi - qlo > 1u64 && need_tail {
+                            let sl: [PathSortKey] = keys.slice_mut(qlo, qhi)
+                            sl.sort_unstable_by(|a: PathSortKey, b: PathSortKey| -> std.Ordering { cmp_path_key_tail(nb, a, b) })
+                        }
+                        qlo = qhi
+                    }
+                } else if rlen > 1u64 {
+                    let sl: [PathSortKey] = keys.slice_mut(plo, phi)
+                    sl.sort_unstable_by(|a: PathSortKey, b: PathSortKey| -> std.Ordering {
+                        if a.name_pfx != b.name_pfx { if a.name_pfx < b.name_pfx { std.Ordering.Less } else { std.Ordering.Greater } }
+                        else { cmp_path_key_tail(nb, a, b) }
+                    })
+                }
+                plo = phi
+            }
+        } else {
+            keys.sort_unstable_by(|a: PathSortKey, b: PathSortKey| -> std.Ordering {
+                if b.primary != a.primary { return if b.primary < a.primary { std.Ordering.Less } else { std.Ordering.Greater } }
+                if a.name_pfx != b.name_pfx { return if a.name_pfx < b.name_pfx { std.Ordering.Less } else { std.Ordering.Greater } }
+                cmp_path_key_tail(nb, a, b)
+            })
+        }
+        let arena: std.bytes.Bytes = std.bytes.Bytes.new(); let ties: Vec<TieSortKey> = []
+        let psep: u8 = dir_trail_sep(std.os.target_os()); let stack: [u32; 64] = [0u32; 64]
+        let lo: u64 = 0u64
+        while lo < n {
+            let k0: PathSortKey = keys[lo]
+            let hi: u64 = lo + 1u64
+            while hi < n && keys[hi].primary == k0.primary && keys[hi].name_pfx == k0.name_pfx && keys[hi].name_len == k0.name_len
+                && (k0.name_len <= 8u16 || (cmp_byte_slices(
+                    nb[(keys[hi].name_off.to_u64() + 8u64)..(keys[hi].name_off.to_u64() + k0.name_len.to_u64())],
+                    nb[(k0.name_off.to_u64() + 8u64)..(k0.name_off.to_u64() + k0.name_len.to_u64())],
+                ) is std.Ordering.Equal))
+            {
+                hi += 1u64
+            }
+            let run: u64 = hi - lo
+            if run == 1u64 {
+                ids[lo] = NodeId { raw: k0.id }
+            } else if run == 2u64 {
+                arena.clear()
+                push_rel_path_fast(t, nodes, nb, psep, NodeId { raw: k0.id }, mut stack, mut arena)
+                let mid: u64 = arena.len()
+                let k1: PathSortKey = keys[lo + 1u64]
+                push_rel_path_fast(t, nodes, nb, psep, NodeId { raw: k1.id }, mut stack, mut arena)
+                let pc: std.Ordering = cmp_byte_slices(arena.view_range(0u64, mid), arena.view_range(mid, arena.len()))
+                if (pc is std.Ordering.Greater) || ((pc is std.Ordering.Equal) && k1.id < k0.id) {
+                    ids[lo] = NodeId { raw: k1.id }; ids[lo + 1u64] = NodeId { raw: k0.id }
+                } else {
+                    ids[lo] = NodeId { raw: k0.id }; ids[lo + 1u64] = NodeId { raw: k1.id }
+                }
+            } else {
+                arena.clear(); ties.clear(); ties.reserve(run)
+                let overflow: bool = false
+                for r in 0..run {
+                    let off: u64 = arena.len()
+                    let nid: u32 = keys[lo + r].id
+                    push_rel_path_fast(t, nodes, nb, psep, NodeId { raw: nid }, mut stack, mut arena)
+                    let end: u64 = arena.len()
+                    if end > tie_cap { overflow = true; break }
+                    ties.push(TieSortKey { pfx: prefix8_be(arena.view_range(off, end)), off, len: end - off, id: nid })
+                }
+                if overflow {
+                    arena = std.bytes.Bytes.new(); ties = []
+                    sort_tie_run_pairwise(t, keys, lo, hi, mut ids)
+                    lo = hi; continue
+                }
+                let av: [u8] = arena.view_of()
+                sort_tie_keys(mut ties, |a: TieSortKey, b: TieSortKey| -> std.Ordering {
+                    let pc: std.Ordering = cmp_tie_tail(av, a, b)
+                    if !(pc is std.Ordering.Equal) { pc } else { a.id.cmp(b.id) }
+                })
+                for r in 0..run { ids[lo + r] = NodeId { raw: ties[r].id } }
+            }
+            lo = hi
+        }
+        return
+    }
+    let cap_bytes: u64 = if n > 1048576u64 { 33554432u64 } else { n * 24u64 }
+    let arena: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap_bytes); let ties: Vec<TieSortKey> = Vec.with_capacity(n)
+    let nodes: [Node] = t.nodes.view_of(); let nb: [u8] = t.names.bytes.view_of(); let psep: u8 = dir_trail_sep(std.os.target_os()); let stack: [u32; 64] = [0u32; 64]
+    for i in 0..n {
+        let off: u64 = arena.len(); push_rel_path_fast(t, nodes, nb, psep, ids[i], mut stack, mut arena); let end: u64 = arena.len()
+        ties.push(TieSortKey { pfx: prefix8_be(arena.view_range(off, end)), off, len: end - off, id: ids[i].raw })
+    }
+    let av: [u8] = arena.view_of()
+    sort_tie_keys(mut ties, |a: TieSortKey, b: TieSortKey| -> std.Ordering {
+        let pc: std.Ordering = cmp_tie_tail(av, a, b)
+        if !(pc is std.Ordering.Equal) { pc } else { a.id.cmp(b.id) }
+    })
+    for i in 0..n { ids[i] = NodeId { raw: ties[i].id } }
+}
+
+/// The `--paths-only` / `-0` rows in order, capped by `--top`: four bytes of node id per row
+/// rather than a 44-byte `ReportRow` copy, which is most of what an unbounded listing cost.
+pub fn collect_path_ids(t: Tree, opts: ReportOpts, limit: Option<u64>) -> Vec<NodeId> {
+    if opt_zero(limit) { return [] }
+    if !t.is_dir(ROOT_ID) {
+        return if path_row_ok(t, ROOT_ID, opts, 0u64) { [ROOT_ID] } else { [] }
+    }
+    let ids: Vec<NodeId> = Vec.with_capacity(t.nodes.len())
+    let has_md: bool = opts.max_depth is .Some(_)
+    for i in 1..t.nodes.len() {
+        let id: NodeId = NodeId { raw: i.to_u32() }
+        let nd: Node = t.nodes[i]
+        if nd.flags.has(FLAG_DELETED) || !(nd.flags.exclude() is ExcludeKind.None) { continue }
+        let sz: u64 = if opts.apparent { nd.asize } else { nd.dsize }
+        if !size_ok(sz, opts) { continue }
+        if has_md && !depth_ok(depth_of(t, id), opts.max_depth) { continue }
+        ids.push(id)
+    }
+    sort_path_ids_ordered(t, mut ids, opts.apparent, opts.sort)
+    ids.truncate(opt_min(limit, ids.len()))
+    ids
+}
+
+pub fn render_paths(t: Tree, opts: ReportOpts, mut out: std.bytes.Bytes) {
+    let ids: Vec<NodeId> = collect_path_ids(t, opts, opts.top)
+    let sep: u8 = if opts.nul_delim { 0u8 } else { 10u8 }
+    for i in 0..ids.len() { t.push_path_into(ids[i], mut out); out.push_byte(sep) }
+}
+
+/// `--paths-only` / `-0` written as each row is reached from the sorted ids: only one path is
+/// ever assembled, so an unbounded listing never holds its own output.
+pub fn render_paths_stream(t: Tree, opts: ReportOpts, mut ob: std.io.StdoutWriter) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ids: Vec<NodeId> = collect_path_ids(t, opts, opts.top)
+    let sep: u8 = if opts.nul_delim { 0u8 } else { 10u8 }
+    let pfx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.root_path.len + 2u64)
+    t.push_root_raw_into(mut pfx); push_path_sep_if_needed(mut pfx)
+    let pv: [u8] = pfx.view_of()
+    let nodes: [Node] = t.nodes.view_of()
+    let nb: [u8] = t.names.bytes.view_of()
+    let psep: u8 = dir_trail_sep(std.os.target_os())
+    let stack: [u32; 64] = [0u32; 64]
+    let batch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66048u64)
+    for i in 0..ids.len() {
+        let id: NodeId = ids[i]
+        if id == ROOT_ID {
+            t.push_root_raw_into(mut batch)
+        } else {
+            batch.push_bytes(pv)
+            push_rel_path_fast(t, nodes, nb, psep, id, mut stack, mut batch)
+        }
+        batch.push_byte(sep)
+        if batch.len() >= 65536u64 { ob.write_bytes(batch.view_of())?; batch.clear() }
+    }
+    if batch.len() > 0u64 { ob.write_bytes(batch.view_of())? }
+}
+pub fn render_json(t: Tree, opts: ReportOpts, mut out: std.bytes.Bytes) { render_json_src<Tree>(t, opts, mut out) }
+pub fn render_human_summary(rep: view SummaryReport, opts: ReportOpts, mut out: std.bytes.Bytes) { render_human_src<SummaryReport>(rep, opts, mut out) }
+pub fn render_paths_summary(rep: view SummaryReport, opts: ReportOpts, mut out: std.bytes.Bytes) { render_paths_src<SummaryReport>(rep, opts, mut out) }
+pub fn render_json_summary(rep: view SummaryReport, opts: ReportOpts, mut out: std.bytes.Bytes) { render_json_src<SummaryReport>(rep, opts, mut out) }
+
+/// Full-subtree total and newest modification time returned by [[render_du_tree_ext]] so
+/// multi-operand `-c` lines aggregate the whole forest even under `-S` or `-s`.
+@derive(Copy)
+pub struct DuTreeTotals { total: u64, max_mtime: Option<i64> }
+
+@derive(Copy)
+priv struct DuExtFrame { priv id: NodeId, priv next: u64, priv depth: u64 }
+
+@inline priv fn is_du_live_node(n: Node) -> bool {
+    !n.flags.has(FLAG_DELETED) && (n.flags.exclude() is ExcludeKind.None)
+}
+
+@inline priv fn is_du_inode_owner(t: Tree, id: NodeId, n: Node) -> bool {
+    if !is_du_live_node(n) { return false }
+    if (n.flags.kind() is EntryKind.Dir) || !n.flags.has(FLAG_HARDLINK) { return true }
+    t.hl.recs[n.aux.to_u64()].first_node == id
+}
+
+priv fn push_du_metric(mut out: std.bytes.Bytes, val: u64, opts: ReportOpts) {
+    if opts.inodes {
+        match opts.block {
+            BlockUnit.Human => push_du_human(mut out, val, opts.si),
+            _ => out.push_u64(val),
+        }
+    } else {
+        push_du_size(mut out, val, opts.block, opts.si)
+    }
+}
+
+priv fn push_du_ext_line(mut out: std.bytes.Bytes, val: u64, mtime: i64, label: [u8], opts: ReportOpts) needs { std.sys.Clock } {
+    push_du_metric(mut out, val, opts)
+    out.push_byte(9u8)
+    if opts.show_time {
+        push_du_time(mut out, mtime)
+        out.push_byte(9u8)
+    }
+    out.push_bytes(label)
+    out.push_byte(10u8)
+}
+
+/// Best available `mtime` (seconds since epoch) for `id`: full signed `i64` `DirMeta.mtime` for
+/// directories and single-file roots (kept in `dirs[0]`), `u32`-clamped seconds (1970..2106) in
+/// `n.aux` for ordinary files, and the recorded `HardlinkRec.mtime` for the canonical credited
+/// name of a hardlinked file (whose `aux` stores its `HardlinkId`). Non-owner hardlink names
+/// return `.None` to match GNU `du --time`.
+priv fn node_du_mtime(t: Tree, id: NodeId, n: Node) -> Option<i64> {
+    if n.flags.kind() is EntryKind.Dir { return .Some(t.dirs[n.aux.to_u64()].mtime) }
+    if id == ROOT_ID && t.dirs.len() > 0u64 { return .Some(t.dirs[0].mtime) }
+    if n.flags.has(FLAG_HARDLINK) {
+        let rec = t.hl.recs[n.aux.to_u64()]
+        if rec.first_node != id { return .None }
+        return if rec.has_mtime { .Some(rec.mtime) } else { .None }
+    }
+    .Some(n.aux.to_i64())
+}
+
+/// `du`-compatible renderer supporting `-S`/`--separate-dirs`, `--inodes`, and `--time` (alone or
+/// combined) in a single O(N) post-order traversal. Matches GNU `du 9.4`: `-S` excludes child
+/// directories from each row's value and mtime, while `total` always reports the full subtree.
+pub fn render_du_tree_ext(t: Tree, opts: ReportOpts, with_total: bool, mut out: std.bytes.Bytes) -> DuTreeTotals needs { std.sys.Clock } {
+    let pbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.root_path.len + 64u64)
+    if !t.is_dir(ROOT_ID) {
+        let rn: Node = t.nodes[0]
+        let live: bool = is_du_live_node(rn)
+        let val: u64 = if opts.inodes { if live { 1u64 } else { 0u64 } } else { t.du_bytes(opts.apparent) }
+        let mt: Option<i64> = if opts.show_time && live {
+            node_du_mtime(t, ROOT_ID, rn)
+        } else {
+            .None
+        }
+        if size_ok(val, opts) {
+            pbuf.clear(); t.push_path_into(ROOT_ID, mut pbuf)
+            push_du_ext_line(mut out, val, mt ?? 0i64, pbuf.view_of(), opts)
+        }
+        if with_total { push_du_ext_line(mut out, val, mt ?? 0i64, b"total", opts) }
+        return DuTreeTotals { total: val, max_mtime: mt }
+    }
+    if t.dirs.len() == 0u64 || !is_du_live_node(t.nodes[0]) {
+        let mt: Option<i64> = if opts.show_time && t.dirs.len() > 0u64 { .Some(t.dirs[0].mtime) } else { .None }
+        if size_ok(0u64, opts) {
+            pbuf.clear(); t.push_path_into(ROOT_ID, mut pbuf)
+            push_du_ext_line(mut out, 0u64, mt ?? 0i64, pbuf.view_of(), opts)
+        }
+        if with_total { push_du_ext_line(mut out, 0u64, mt ?? 0i64, b"total", opts) }
+        return DuTreeTotals { total: 0u64, max_mtime: mt }
+    }
+    let nd: u64 = t.dirs.len()
+    let sub_inodes: Vec<u64> = if opts.inodes { Vec.filled<u64>(nd, 0u64) } else { [] }
+    let sub_mt: Vec<i64> = if opts.show_time { Vec.filled<i64>(nd, 0i64) } else { [] }
+    let sub_has_mt: Vec<bool> = if opts.show_time { Vec.filled<bool>(nd, false) } else { [] }
+    let frames: Vec<DuExtFrame> = [DuExtFrame { id: ROOT_ID, next: 0u64, depth: 0u64 }]
+    while frames.len() > 0u64 {
+        let fi: u64 = frames.len() - 1u64
+        let cur: NodeId = frames[fi].id
+        let depth: u64 = frames[fi].depth
+        let ni: u64 = cur.raw.to_u64()
+        let di: u64 = t.nodes[ni].aux.to_u64()
+        let dm: DirMeta = t.dirs[di]
+        let cs: u64 = dm.child_start.to_u64()
+        let cl: u64 = dm.child_len.to_u64()
+        let next: u64 = frames[fi].next
+        if next < cl {
+            frames[fi].next = next + 1u64
+            let cid: NodeId = t.children[cs + next]
+            let cn: Node = t.nodes[cid.raw.to_u64()]
+            if is_du_live_node(cn) && (cn.flags.kind() is EntryKind.Dir) {
+                frames.push(DuExtFrame { id: cid, next: 0u64, depth: depth + 1u64 })
+            }
+            continue
+        }
+        let _ = try { frames.pop()? } catch { NotFound {} => break }
+        let own_val: u64 = if opts.inodes { 1u64 } else if opts.separate_dirs { if opts.apparent { dm.own_asize } else { dm.own_dsize } } else { 0u64 }
+        let tot_inodes: u64 = own_val
+        let own_mt: i64 = dm.mtime
+        let tot_mt: i64 = dm.mtime
+        if opts.inodes || opts.separate_dirs || opts.show_time {
+            for i in cs..(cs + cl) {
+                let cid: NodeId = t.children[i]
+                let cn: Node = t.nodes[cid.raw.to_u64()]
+                if !is_du_live_node(cn) { continue }
+                if cn.flags.kind() is EntryKind.Dir {
+                    let cdi: u64 = cn.aux.to_u64()
+                    if opts.inodes { tot_inodes = add_sat(tot_inodes, sub_inodes[cdi]) }
+                    if opts.show_time && sub_has_mt[cdi] && sub_mt[cdi] > tot_mt { tot_mt = sub_mt[cdi] }
+                } else {
+                    if opts.inodes {
+                        if is_du_inode_owner(t, cid, cn) {
+                            own_val = add_sat(own_val, 1u64)
+                            tot_inodes = add_sat(tot_inodes, 1u64)
+                        }
+                    } else if opts.separate_dirs {
+                        own_val = add_sat(own_val, if opts.apparent { cn.asize } else { cn.dsize })
+                    }
+                    if opts.show_time {
+                        if node_du_mtime(t, cid, cn) is .Some(cmt) {
+                            if cmt > own_mt { own_mt = cmt }
+                            if cmt > tot_mt { tot_mt = cmt }
+                        }
+                    }
+                }
+            }
+        }
+        if opts.inodes { sub_inodes[di] = tot_inodes }
+        if opts.show_time { sub_mt[di] = tot_mt; sub_has_mt[di] = true }
+        let emit: bool = if opts.summarize { cur == ROOT_ID } else { cur == ROOT_ID || depth_ok(depth, opts.max_depth) }
+        if !emit { continue }
+        let n: Node = t.nodes[ni]
+        let shown_val: u64 = if opts.inodes {
+            if opts.separate_dirs { own_val } else { tot_inodes }
+        } else if opts.separate_dirs {
+            own_val
+        } else if opts.apparent {
+            n.asize
+        } else {
+            n.dsize
+        }
+        if !size_ok(shown_val, opts) { continue }
+        let shown_mt: i64 = if opts.show_time { if opts.separate_dirs { own_mt } else { tot_mt } } else { 0i64 }
+        pbuf.clear(); t.push_path_into(cur, mut pbuf)
+        push_du_ext_line(mut out, shown_val, shown_mt, pbuf.view_of(), opts)
+    }
+    let tree_total: u64 = if opts.inodes { sub_inodes[0] } else { t.du_bytes(opts.apparent) }
+    let tree_mt: Option<i64> = if opts.show_time && sub_has_mt[0] { .Some(sub_mt[0]) } else { .None }
+    if with_total { push_du_ext_line(mut out, tree_total, tree_mt ?? 0i64, b"total", opts) }
+    DuTreeTotals { total: tree_total, max_mtime: tree_mt }
+}
+
+pub fn render_forest_du_ext(f: Forest, opts: ReportOpts, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+    let grand: u64 = 0u64
+    let has_mt: bool = false
+    let grand_mt: i64 = 0i64
+    for i in 0..f.trees.len() {
+        let r: DuTreeTotals = render_du_tree_ext(f.trees[i], opts, false, mut out)
+        grand = add_sat(grand, r.total)
+        if r.max_mtime is .Some(mt) {
+            if !has_mt || mt > grand_mt { has_mt = true; grand_mt = mt }
+        }
+    }
+    if opts.total {
+        push_du_ext_line(mut out, grand, if has_mt { grand_mt } else { 0i64 }, b"total", opts)
+    }
+}

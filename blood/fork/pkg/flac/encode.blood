@@ -1,0 +1,735 @@
+namespace flac
+
+priv const BLOCK_SAMPLES: u64 = 4096
+
+@inline(always)
+priv fn pcm_sample(pcm: [u8], at: u64, width: u64) -> i32 {
+    if width == 2 { std.bytes.load_i16_le(pcm, at).to_i32() }
+    else { std.bytes.load_i24_le(pcm, at) }
+}
+
+/// The caller supplies the active block and a constant width, so the
+/// loop reads one sample at a time without checking the format again.
+@inline(always)
+priv fn unpack_mono(pcm: [u8], width: u64, mut samples: [i32]) {
+    for i in 0..samples.len() { samples[i] = pcm_sample(pcm, i * width, width) }
+}
+
+/// Estimate the average absolute difference after dropping the low
+/// bits that are zero throughout a channel. Zero marks complete silence.
+@inline
+priv fn amplitude(sum: u64, mask: i32, n: u64) -> u64 {
+    if mask == 0 { 0 } else { ((sum / n) >> mask.to_u32().trailing_zeros().to_u64()) + 1 }
+}
+
+@derive(Copy)
+priv struct StereoErrors {
+    left: u64 = 0
+    right: u64 = 0
+    mid: u64 = 0
+    side: u64 = 0
+    count: u64 = 0
+}
+
+@derive(Copy)
+priv struct StereoStats {
+    left: u64
+    right: u64
+    mid: u64
+    side: u64
+    left_bits: i32
+    right_bits: i32
+    mid_bits: i32
+    side_bits: i32
+}
+
+/// Caller ensures left.len() == right.len() <= BLOCK_SAMPLES and pcm.len() == left.len() * 4.
+@overflow(wrap)
+priv fn unpack_stereo_16(pcm: [u8], mut left: [i32], mut right: [i32]) {
+    let n = left.len()
+    let shift = std.simd.i32x8.splat(16)
+    let i = 0u64
+    while i + 8 <= n {
+        let pairs = std.simd.i32x8.load(pcm, i * 4)
+        let lo = (pairs << shift) >> shift
+        let hi = pairs >> shift
+        std.simd.i32x8.store_slice(lo, mut left, i)
+        std.simd.i32x8.store_slice(hi, mut right, i)
+        i += 8
+    }
+    while i < n {
+        let pair = std.bytes.load_i32_le(pcm, i * 4)
+        left[i] = pair.to_i16().to_i32()
+        right[i] = pair >> 16
+        i += 1
+    }
+}
+
+/// Caller ensures 1 <= left.len() == right.len() <= BLOCK_SAMPLES and pcm.len() == left.len() * 6.
+@overflow(wrap)
+priv fn unpack_stereo_24(pcm: [u8], mut left: [i32], mut right: [i32]) {
+    let n = left.len()
+    assert n >= 1 && n <= BLOCK_SAMPLES && right.len() == n && pcm.len() >= n * 6
+    if n > 1 {
+        // For i <= n - 2, i * 6 + 8 <= n * 6 - 4 < pcm.len(), so one 64-bit load covers both samples.
+        for i in 0..(n - 1) {
+            let w = std.bytes.load_u64_le(pcm, i * 6)
+            left[i] = (w.to_i32() << 8) >> 8
+            right[i] = ((w >> 24).to_i32() << 8) >> 8
+        }
+    }
+    let last = (n - 1) * 6
+    left[n - 1] = std.bytes.load_i24_le(pcm, last)
+    right[n - 1] = std.bytes.load_i24_le(pcm, last + 3)
+}
+
+/// Accumulate first-difference magnitudes and used-bit masks for 8- and 16-bit
+/// stereo blocks. At most 4096 pairs keep every u32 sum under 2^29.
+@overflow(wrap)
+priv fn stats_stereo_16(left: [i32], right: [i32]) -> StereoStats {
+    let n = left.len()
+    let a0 = left[0]
+    let b0 = right[0]
+    let l = std.i32.unsigned_abs(a0)
+    let r = std.i32.unsigned_abs(b0)
+    let s = std.i32.unsigned_abs(a0 - b0)
+    let m = std.i32.unsigned_abs((a0 + b0) >> 1)
+    let left_bits = a0
+    let right_bits = b0
+    let mid_bits = (a0 + b0) >> 1
+    let side_bits = a0 - b0
+    for i in 1..n {
+        let a = left[i]
+        let b = right[i]
+        let dl = a - left[i - 1]
+        let dr = b - right[i - 1]
+        left_bits |= a
+        right_bits |= b
+        mid_bits |= (a + b) >> 1
+        side_bits |= a - b
+        l += std.i32.unsigned_abs(dl)
+        r += std.i32.unsigned_abs(dr)
+        s += std.i32.unsigned_abs(dl - dr)
+        m += std.i32.unsigned_abs((dl + dr) >> 1)
+    }
+    StereoStats {
+        left: l.to_u64(),
+        right: r.to_u64(),
+        mid: m.to_u64(),
+        side: s.to_u64(),
+        left_bits,
+        right_bits,
+        mid_bits,
+        side_bits,
+    }
+}
+
+/// Accumulate first-difference magnitudes and used-bit masks for 24-bit
+/// stereo blocks in 64-pair chunks so each inner u32 sum stays below 2^31.
+@overflow(wrap)
+priv fn stats_stereo_24(left: [i32], right: [i32]) -> StereoStats {
+    let n = left.len()
+    assert n >= 1 && n <= BLOCK_SAMPLES && right.len() == n
+    let a0 = left[0]
+    let b0 = right[0]
+    let l = std.i32.unsigned_abs(a0).to_u64()
+    let r = std.i32.unsigned_abs(b0).to_u64()
+    let s = std.i32.unsigned_abs(a0 - b0).to_u64()
+    let m = std.i32.unsigned_abs((a0 + b0) >> 1).to_u64()
+    let left_bits = a0
+    let right_bits = b0
+    let mid_bits = (a0 + b0) >> 1
+    let side_bits = a0 - b0
+    let start = 1u64
+    while start < n {
+        let end = std.num.min<u64>(n, start + 64)
+        let cl = 0u32
+        let cr = 0u32
+        let cs = 0u32
+        let cm = 0u32
+        for i in start..end {
+            let a = left[i]
+            let b = right[i]
+            let dl = a - left[i - 1]
+            let dr = b - right[i - 1]
+            left_bits |= a
+            right_bits |= b
+            mid_bits |= (a + b) >> 1
+            side_bits |= a - b
+            cl += std.i32.unsigned_abs(dl)
+            cr += std.i32.unsigned_abs(dr)
+            cs += std.i32.unsigned_abs(dl - dr)
+            cm += std.i32.unsigned_abs((dl + dr) >> 1)
+        }
+        l += cl.to_u64()
+        r += cr.to_u64()
+        s += cs.to_u64()
+        m += cm.to_u64()
+        start = end
+    }
+    StereoStats { left: l, right: r, mid: m, side: s, left_bits, right_bits, mid_bits, side_bits }
+}
+
+/// Channel decorrelation over exact-length block slices. Inputs fit in
+/// 24 signed bits, so sums and differences stay within 25 signed bits.
+@overflow(wrap)
+priv fn to_left_side(left: [i32], mut right: [i32]) {
+    for i in 0..left.len() { right[i] = left[i] - right[i] }
+}
+
+@overflow(wrap)
+priv fn to_side_right(mut left: [i32], right: [i32]) {
+    for i in 0..left.len() { left[i] -= right[i] }
+}
+
+@overflow(wrap)
+priv fn to_mid_side(mut left: [i32], mut right: [i32]) {
+    for i in 0..left.len() {
+        let a = left[i]
+        let b = right[i]
+        left[i] = (a + b) >> 1
+        right[i] = a - b
+    }
+}
+
+/// Compare fixed orders two and four at the same positions, at most 128
+/// per block. Both channels contain the current block (at least 128 samples).
+@inline
+priv fn stereo_errors(left: [i32], right: [i32], order: u64) -> StereoErrors {
+    let errors = StereoErrors {}
+    let step = left.len() / 128 + 1
+    let i = 4u64
+    while i < left.len() {
+        let dl = left[i] - fixed_prediction_i32(left, i, order)
+        let dr = right[i] - fixed_prediction_i32(right, i, order)
+        // Prediction commutes with subtraction, but each mid sample must
+        // be rounded before predicting it.
+        let mid = [
+            (left[i - 4] + right[i - 4]) >> 1,
+            (left[i - 3] + right[i - 3]) >> 1,
+            (left[i - 2] + right[i - 2]) >> 1,
+            (left[i - 1] + right[i - 1]) >> 1,
+            (left[i] + right[i]) >> 1,
+        ]
+        errors.left += std.i32.unsigned_abs(dl).to_u64()
+        errors.right += std.i32.unsigned_abs(dr).to_u64()
+        errors.mid += std.i32.unsigned_abs(mid[4] - fixed_prediction_i32(mid, 4, order)).to_u64()
+        errors.side += std.i32.unsigned_abs(dl - dr).to_u64()
+        errors.count += 1
+        i += step
+    }
+    errors
+}
+
+/// Estimate independent (1), left/side (8), side/right (9) and mid/side
+/// (10) assignments while unpacking the samples. Products compare sums
+/// of estimated log code lengths.
+@inline(always)
+priv fn stereo(pcm: [u8], width: u64, mut left: [i32], mut right: [i32]) -> u8 {
+    let n = left.len()
+    assert n >= 1 && n <= BLOCK_SAMPLES && right.len() == n && pcm.len() >= n * 2 * width
+    let raw = pcm[..n * 2 * width]
+    let st = if width == 2 {
+        unpack_stereo_16(raw, mut left, mut right)
+        stats_stereo_16(left, right)
+    } else if width == 3 {
+        unpack_stereo_24(raw, mut left, mut right)
+        stats_stereo_24(left, right)
+    } else {
+        unpack_stereo_8(raw, mut left, mut right)
+        stats_stereo_16(left, right)
+    }
+    let l = amplitude(st.left, st.left_bits, n)
+    let r = amplitude(st.right, st.right_bits, n)
+    let m = amplitude(st.mid, st.mid_bits, n)
+    let s = amplitude(st.side, st.side_bits, n)
+    // For an LPC candidate, prefer the shared signal unless a single
+    // channel reduces the estimated amplitude by more than a fifth.
+    let best = std.num.min<u64>(l, r)
+    if m > best && (m * 4 > best * 5 || n < LPC_MIN_SAMPLES) {
+        if l * r <= best * s { return 1 }
+        if l <= r {
+            to_left_side(left, mut right)
+            return 8
+        }
+        to_side_right(mut left, right)
+        return 9
+    }
+    if l * r <= m * s {
+        // Revisit only close calls. A smooth stereo pair can look better
+        // in mid/side at order two, then lose that advantage at order four.
+        if n < LPC_MIN_SAMPLES || best == 0 || m * s * 4 > l * r * 5 { return 1 }
+        for order in [2u64, 4] {
+            let errors = stereo_errors(left, right, order)
+            let a = amplitude(errors.left, st.left_bits, errors.count)
+            let b = amplitude(errors.right, st.right_bits, errors.count)
+            if order == 2 && (a * 5 >= l * 4 || b * 5 >= r * 4) { return 1 }
+            let mid = amplitude(errors.mid, st.mid_bits, errors.count)
+            let side = amplitude(errors.side, st.side_bits, errors.count)
+            if mid * side * 5 >= a * b * 4 { return 1 }
+        }
+    }
+    to_mid_side(mut left, mut right)
+    10
+}
+
+priv fn rate_fields(rate: u32) -> (u64, u64, u64) {
+    for i in 1..SAMPLE_RATES.len() {
+        if SAMPLE_RATES[i] == rate { return (i, 0, 0) }
+    }
+    let hz = rate.to_u64()
+    if hz % 1000 == 0 && hz <= 255000 { return (12, 8, hz / 1000) }
+    if hz <= 65535 { return (13, 16, hz) }
+    if hz % 10 == 0 && hz <= 655350 { return (14, 16, hz / 10) }
+    (0, 0, 0)
+}
+
+priv fn put_number(mut w: Writer, number: u64) {
+    if number < 128 {
+        write_bits(mut w, 8, number)
+        return
+    }
+    let count = 2u64
+    while number >= (1u64 << (5 * count + 1)) { count += 1 }
+    let rest = count - 1
+    write_bits(mut w, 8, (255u64 << (8 - count)) | (number >> (6 * rest)))
+    while rest != 0 {
+        rest -= 1
+        write_bits(mut w, 8, 128 | ((number >> (6 * rest)) & 63))
+    }
+}
+
+priv fn write_header(mut w: Writer, format: Format, block: u64, assignment: u8, index: u64) {
+    let start = w.bytes.len()
+    let (rate, rate_width, extra) = rate_fields(format.sample_rate)
+    let code = if block == BLOCK_SAMPLES { 12u64 } else if block <= 256 { 6u64 } else { 7u64 }
+    write_bits(mut w, 16, 0xfff8)
+    write_bits(mut w, 4, code)
+    write_bits(mut w, 4, rate)
+    write_bits(mut w, 4, assignment.to_u64())
+    // RFC 9639 §9.1.4 bit-depth codes (0 = inherit from STREAMINFO for depths
+    // without a dedicated code; 1 = 8, 2 = 12, 4 = 16, 5 = 20, 6 = 24, 7 = 32).
+    let depth_code = match format.bits_per_sample {
+        8 => 1u64,
+        12 => 2u64,
+        16 => 4u64,
+        20 => 5u64,
+        24 => 6u64,
+        32 => 7u64,
+        _ => 0u64,
+    }
+    write_bits(mut w, 3, depth_code)
+    write_bits(mut w, 1, 0)
+    put_number(mut w, index)
+    if code == 6 { write_bits(mut w, 8, block - 1) }
+    if code == 7 { write_bits(mut w, 16, block - 1) }
+    write_bits(mut w, rate_width, extra)
+    let checksum = crc8(w.bytes.view_of()[start..w.bytes.len()])
+    write_bits(mut w, 8, checksum.to_u64())
+}
+
+/// Encode the 34-byte RFC 9639 §8.2 STREAMINFO block body into `out[0..34]`.
+priv fn write_streaminfo(
+    format: Format, min_frame: u64, max_frame: u64, total: u64, digest: [u8; 16], mut out: [u8],
+) {
+    assert out.len() >= 34
+    std.bytes.store_u16_be_slice(mut out, 0, BLOCK_SAMPLES.to_u16())
+    std.bytes.store_u16_be_slice(mut out, 2, BLOCK_SAMPLES.to_u16())
+    out[4] = ((min_frame >> 16) & 255).to_u8()
+    out[5] = ((min_frame >> 8) & 255).to_u8()
+    out[6] = (min_frame & 255).to_u8()
+    out[7] = ((max_frame >> 16) & 255).to_u8()
+    out[8] = ((max_frame >> 8) & 255).to_u8()
+    out[9] = (max_frame & 255).to_u8()
+    let word = (format.sample_rate.to_u64() << 44)
+        | ((format.channels.to_u64() - 1) << 41)
+        | ((format.bits_per_sample.to_u64() - 1) << 36)
+        | (total & ((1u64 << 36) - 1))
+    std.bytes.store_u64_be_slice(mut out, 10, word)
+    for i in 0..16u64 { out[18 + i] = digest[i] }
+}
+
+@inline(never)
+priv fn unpack_stereo_8(pcm: [u8], mut left: [i32], mut right: [i32]) {
+    for i in 0..left.len() {
+        left[i] = pcm[i * 2].to_i8().to_i32()
+        right[i] = pcm[i * 2 + 1].to_i8().to_i32()
+    }
+}
+
+@inline(never)
+priv fn unpack_channel(pcm: [u8], ch: u64, channels: u64, width: u64, mut samples: [i32]) {
+    let stride = channels * width
+    let base = ch * width
+    for i in 0..samples.len() {
+        let at = i * stride + base
+        samples[i] = if width == 1 { pcm[at].to_i8().to_i32() }
+            else if width == 2 { std.bytes.load_i16_le(pcm, at).to_i32() }
+            else { std.bytes.load_i24_le(pcm, at) }
+    }
+}
+
+/// Out-of-line frame encoder for 8-bit and 3..=8-channel blocks so mono/stereo
+/// 16- and 24-bit encoding keeps its compact hot-path codegen.
+@inline(never)
+priv fn encode_block_extra(
+    mut w: Writer,
+    format: Format,
+    pcm: [u8],
+    block: u64,
+    index: u64,
+    mut left: Vec<i32>,
+    mut right: Vec<i32>,
+    mut errors: Vec<u32>,
+    mut alt: Vec<u32>,
+    mut out: Vec<u8>,
+) {
+    let depth = format.bits_per_sample.to_u64()
+    let width = depth / 8
+    let channels = format.channels.to_u64()
+    if channels == 2 {
+        let assignment = stereo(pcm, 1, mut left.slice_mut(0, block), mut right.slice_mut(0, block))
+        write_header(mut w, format, block, assignment, index)
+        let first_depth = if assignment == 9 { depth + 1 } else { depth }
+        let second_depth = if assignment == 8 || assignment == 10 { depth + 1 } else { depth }
+        write_subframe_into(
+            mut w,
+            left.view_of()[..block],
+            first_depth,
+            mut errors.slice_mut(0, block),
+            mut alt.slice_mut(0, block),
+            mut out.slice_mut(0, out.len()),
+        )
+        write_subframe_into(
+            mut w,
+            right.view_of()[..block],
+            second_depth,
+            mut errors.slice_mut(0, block),
+            mut alt.slice_mut(0, block),
+            mut out.slice_mut(0, out.len()),
+        )
+        return
+    }
+    write_header(mut w, format, block, format.channels - 1, index)
+    for ch in 0..channels {
+        unpack_channel(pcm, ch, channels, width, mut left.slice_mut(0, block))
+        write_subframe_into(
+            mut w,
+            left.view_of()[..block],
+            depth,
+            mut errors.slice_mut(0, block),
+            mut alt.slice_mut(0, block),
+            mut out.slice_mut(0, out.len()),
+        )
+    }
+}
+
+/// Encode a single validated FLAC frame (header, subframes, padding, CRC-16)
+/// into `w` and return its encoded byte length.
+@inline(always)
+priv fn encode_block(
+    mut w: Writer,
+    format: Format,
+    pcm: [u8],
+    block: u64,
+    index: u64,
+    mut left: Vec<i32>,
+    mut right: Vec<i32>,
+    mut errors: Vec<u32>,
+    mut alt: Vec<u32>,
+    mut out: Vec<u8>,
+) -> u64 {
+    let depth = format.bits_per_sample.to_u64()
+    let width = depth / 8
+    let first = w.bytes.len()
+    if format.channels > 2 || width == 1 {
+        encode_block_extra(mut w, format, pcm, block, index, mut left, mut right, mut errors, mut alt, mut out)
+    } else if format.channels == 1 {
+        if width == 2 { unpack_mono(pcm, 2, mut left.slice_mut(0, block)) }
+        else { unpack_mono(pcm, 3, mut left.slice_mut(0, block)) }
+        write_header(mut w, format, block, 0, index)
+        write_subframe_into(
+            mut w,
+            left.view_of()[..block],
+            depth,
+            mut errors.slice_mut(0, block),
+            mut alt.slice_mut(0, block),
+            mut out.slice_mut(0, out.len()),
+        )
+    } else {
+        let assignment = if width == 2 {
+            stereo(pcm, 2, mut left.slice_mut(0, block), mut right.slice_mut(0, block))
+        } else {
+            stereo(pcm, 3, mut left.slice_mut(0, block), mut right.slice_mut(0, block))
+        }
+        write_header(mut w, format, block, assignment, index)
+        let first_depth = if assignment == 9 { depth + 1 } else { depth }
+        let second_depth = if assignment == 8 || assignment == 10 { depth + 1 } else { depth }
+        write_subframe_into(
+            mut w,
+            left.view_of()[..block],
+            first_depth,
+            mut errors.slice_mut(0, block),
+            mut alt.slice_mut(0, block),
+            mut out.slice_mut(0, out.len()),
+        )
+        write_subframe_into(
+            mut w,
+            right.view_of()[..block],
+            second_depth,
+            mut errors.slice_mut(0, block),
+            mut alt.slice_mut(0, block),
+            mut out.slice_mut(0, out.len()),
+        )
+    }
+    pad_byte(mut w)
+    let checksum = crc16(w.bytes.view_of()[first..w.bytes.len()])
+    write_bits(mut w, 16, checksum.to_u64())
+    w.bytes.len() - first
+}
+
+/// Reusable streaming encoder for standalone FLAC frames (such as packets muxed
+/// into Matroska `A_FLAC` or ISO BMFF `fLaC`/`dfLa`, or written incrementally to
+/// a native `.flac` file). Feed complete blocks of `block_size()` (4,096) samples
+/// per channel, ending with an optional shorter final frame (`1..4,096` samples).
+/// Scratch buffers are allocated once in `Encoder.new`; calling `encode_frame_into`
+/// with a buffer reserved to `max_encoded_frame_bytes()` performs no heap allocations.
+pub struct Encoder {
+    priv format: Format
+    priv stride: u64
+    priv block_index: u64
+    priv total: u64
+    priv min_frame: u64
+    priv max_frame: u64
+    priv finished: bool
+    priv md5: StreamMd5
+    priv left: Vec<i32>
+    priv right: Vec<i32>
+    priv left32: Vec<i64>
+    priv right32: Vec<i64>
+    priv errors: Vec<u32>
+    priv alt: Vec<u32>
+    priv stage: Vec<u8>
+}
+
+priv fn is_wide_encode(bps: u8) -> bool {
+    bps == 32 || (bps & 7) != 0
+}
+
+/// Create a streaming FLAC encoder for signed 4–32-bit PCM across 1–8 channels.
+/// Non-byte-multiple depths expect samples sign-extended to `ceil(bits / 8)`
+/// little-endian bytes inside `[-2^(bits-1), 2^(bits-1) - 1]`.
+pub fn Encoder.new(format: Format) -> Encoder fails { Error } {
+    let stride = format.frame_bytes()?
+    let stereo_cap = if format.channels == 2 { BLOCK_SAMPLES } else { 0u64 }
+    let is_32 = is_wide_encode(format.bits_per_sample)
+    let cap_narrow = if is_32 { 0u64 } else { BLOCK_SAMPLES }
+    let cap_narrow_s = if is_32 { 0u64 } else { stereo_cap }
+    let cap_wide = if is_32 { BLOCK_SAMPLES } else { 0u64 }
+    let cap_wide_s = if is_32 { stereo_cap } else { 0u64 }
+    Encoder {
+        format,
+        stride,
+        block_index: 0,
+        total: 0,
+        min_frame: 0xff_ffff,
+        max_frame: 0,
+        finished: false,
+        md5: StreamMd5 {},
+        left: Vec.filled(cap_narrow, 0i32),
+        right: Vec.filled(cap_narrow_s, 0i32),
+        left32: Vec.filled(cap_wide, 0i64),
+        right32: Vec.filled(cap_wide_s, 0i64),
+        errors: Vec.filled(BLOCK_SAMPLES, 0u32),
+        alt: Vec.filled(BLOCK_SAMPLES, 0u32),
+        stage: Vec.filled(RICE_STAGE_LEN, 0u8),
+    }
+}
+
+/// Stream format and total samples per channel encoded so far.
+pub fn Encoder.info(e: Encoder) -> Info {
+    Info { format: e.format, samples_per_channel: e.total }
+}
+
+/// Full frame size in interchannel samples (4,096). Every frame except the final
+/// one must supply exactly this many samples per channel.
+pub fn Encoder.block_size(e: Encoder) -> u64 {
+    BLOCK_SAMPLES
+}
+
+/// Strict upper bound on the byte length of one encoded FLAC frame produced by
+/// this encoder (including frame header, subframe headers, worst-case stereo
+/// decorrelated side-channel extra bit, alignment padding, and CRC-16 footer).
+pub fn Encoder.max_encoded_frame_bytes(e: Encoder) -> u64 {
+    let side_extra = stereo_side_extra(e.format)
+    BLOCK_SAMPLES * e.stride + side_extra + 32
+}
+
+/// Return the 34-byte RFC 9639 §8.2 STREAMINFO block body for frames encoded so
+/// far without mutating encoder state. Before the first frame is encoded,
+/// `min_frame`, `max_frame`, `total`, and the MD5 signature are all zero (unknown).
+pub fn Encoder.streaminfo(e: Encoder) -> [u8; 34] {
+    let out: [u8; 34] = [0; 34]
+    let (min_f, max_f, digest) = if e.total == 0 {
+        (0u64, 0u64, [0u8; 16])
+    } else {
+        (e.min_frame, e.max_frame, md5_digest(e.md5))
+    }
+    write_streaminfo(e.format, min_f, max_f, e.total, digest, mut out)
+    out
+}
+
+/// Return the 42-byte native `fLaC` marker plus single STREAMINFO metadata block
+/// (suitable as a native `.flac` file header or Matroska `A_FLAC` `CodecPrivate`).
+pub fn Encoder.stream_header(e: Encoder) -> [u8; 42] {
+    let out: [u8; 42] = [0; 42]
+    out[0] = 0x66u8 // 'f'
+    out[1] = 0x4cu8 // 'L'
+    out[2] = 0x61u8 // 'a'
+    out[3] = 0x43u8 // 'C'
+    out[4] = 0x80u8 // last metadata block, type STREAMINFO (0)
+    out[7] = 34u8
+    let si = e.streaminfo()
+    for i in 0..34u64 { out[8 + i] = si[i] }
+    out
+}
+
+/// Return the 42-byte ISO BMFF `dfLa` (`FLACSpecificBox`) full-box payload:
+/// version `0`, three zero flag bytes, and a single STREAMINFO metadata block
+/// (RFC 9639 §10.3).
+pub fn Encoder.dfla(e: Encoder) -> [u8; 42] {
+    let out: [u8; 42] = [0; 42]
+    out[4] = 0x80u8 // last metadata block, type STREAMINFO (0)
+    out[7] = 34u8
+    let si = e.streaminfo()
+    for i in 0..34u64 { out[8 + i] = si[i] }
+    out
+}
+
+/// Encode one complete standalone FLAC frame (`1..=4,096` samples per channel)
+/// into `packet`, reusing its capacity. `packet` is cleared on entry and on
+/// error, and a failed call leaves the encoder state unchanged. Non-byte-multiple
+/// depths (`4..=31`, `(bps & 7) != 0`) require sign-extended `ceil(bps / 8)`-byte
+/// little-endian samples within `[-2^(bps-1), 2^(bps-1) - 1]`, and fail with
+/// `Error.InvalidInput` otherwise. Once a frame shorter than `block_size()` is
+/// encoded, any further call fails with `Error.InvalidInput`.
+pub fn Encoder.encode_frame_into(
+    mut e: Encoder, pcm_le: [u8], mut packet: Vec<u8>,
+) -> FrameInfo fails { Error } {
+    packet.clear()
+    if e.finished || pcm_le.len() == 0 || pcm_le.len() % e.stride != 0 {
+        fail .InvalidInput
+    }
+    let block = pcm_le.len() / e.stride
+    if block > BLOCK_SAMPLES || e.total + block >= (1u64 << 36) {
+        fail .InvalidInput
+    }
+    let bps = e.format.bits_per_sample
+    if (bps & 7) != 0 {
+        validate_narrow_pcm(pcm_le, bps.to_u64())?
+    }
+    let index = e.block_index
+    let w = Writer { bytes: packet }
+    let size = if is_wide_encode(bps) {
+        encode_block_32(
+            mut w, e.format, pcm_le, block, index,
+            mut e.left32, mut e.right32, mut e.errors, mut e.alt, mut e.stage,
+        )
+    } else {
+        encode_block(
+            mut w, e.format, pcm_le, block, index,
+            mut e.left, mut e.right, mut e.errors, mut e.alt, mut e.stage,
+        )
+    }
+    packet = w.bytes
+    md5_update(mut e.md5, pcm_le)
+    e.total += block
+    e.block_index = index + 1
+    if block < BLOCK_SAMPLES { e.finished = true }
+    // max_encoded_frame_bytes() <= 131,104 << 2^24 - 1, so size always fits STREAMINFO u24.
+    e.min_frame = std.num.min<u64>(e.min_frame, size)
+    e.max_frame = std.num.max<u64>(e.max_frame, size)
+    FrameInfo { samples_per_channel: block, position: .Frame(index) }
+}
+
+/// Encode one complete standalone FLAC frame (`1..=4,096` samples per channel)
+/// into a new byte buffer.
+pub fn Encoder.encode_frame(mut e: Encoder, pcm_le: [u8]) -> Vec<u8> fails { Error } {
+    let packet = Vec.with_capacity_u8(e.max_encoded_frame_bytes())
+    let _ = e.encode_frame_into(pcm_le, mut packet)?
+    packet
+}
+
+/// Worst-case extra bit per interchannel sample from stereo decorrelation.
+priv fn stereo_side_extra(format: Format) -> u64 {
+    if format.channels == 2 { BLOCK_SAMPLES / 8 } else { 0u64 }
+}
+
+priv fn stream_block_count(total: u64) -> u64 {
+    (total + BLOCK_SAMPLES - 1) / BLOCK_SAMPLES
+}
+
+/// Allocate a native `fLaC` stream buffer (including worst-case stereo side-channel
+/// headroom) and emit the marker plus a placeholder final STREAMINFO metadata block.
+priv fn begin_stream_writer(format: Format, pcm_le: [u8], total: u64, blocks: u64) -> Writer {
+    let side_extra = stereo_side_extra(format)
+    let w = Writer { bytes: Vec.with_capacity_u8(42 + pcm_le.len() + blocks * (side_extra + 32)) }
+    // Last metadata block, type STREAMINFO, 34 bytes. Patch the two frame
+    // sizes in place after writing the frames, without copying the stream.
+    w.bytes.push_bytes(b"fLaC")
+    write_bits(mut w, 32, 0x8000_0022)
+    let digest = std.crypto.md5(pcm_le)
+    let si: [u8; 34] = [0; 34]
+    write_streaminfo(format, 0, 0, total, digest, mut si)
+    w.bytes.push_bytes(si)
+    w
+}
+
+/// Patch `min_frame` and `max_frame` sizes into the placeholder STREAMINFO header.
+priv fn finish_stream_writer(mut w: Writer, min_frame: u64, max_frame: u64) {
+    w.bytes.put_u24_be(12, min_frame.to_u32())
+    w.bytes.put_u24_be(15, max_frame.to_u32())
+}
+
+/// Encode a nonempty sequence of complete signed 4–32-bit interleaved sample frames
+/// across 1–8 channels into a native `fLaC` stream. Non-byte-multiple depths
+/// expect sign-extended little-endian samples in `[-2^(bits-1), 2^(bits-1) - 1]`;
+/// out-of-range values fail with `Error.InvalidInput`.
+pub fn encode(format: Format, pcm_le: [u8]) -> Vec<u8> fails { Error } {
+    let stride = format.frame_bytes()?
+    let total = pcm_le.len() / stride
+    if total == 0 || pcm_le.len() % stride != 0 || total >= (1u64 << 36) { fail .InvalidInput }
+    let bps = format.bits_per_sample
+    if (bps & 7) != 0 {
+        validate_narrow_pcm(pcm_le, bps.to_u64())?
+    }
+    if is_wide_encode(bps) {
+        return encode_stream_32(format, pcm_le, stride, total)
+    }
+
+    let blocks = stream_block_count(total)
+    let w = begin_stream_writer(format, pcm_le, total, blocks)
+
+    let cap = std.num.min<u64>(total, BLOCK_SAMPLES)
+    let stereo_cap = if format.channels == 2 { cap } else { 0u64 }
+    let left = Vec.filled(cap, 0i32)
+    let right = Vec.filled(stereo_cap, 0i32)
+    let errors = Vec.filled(cap, 0u32)
+    let alt = Vec.filled(cap, 0u32)
+    let out = Vec.filled(RICE_STAGE_LEN, 0u8)
+    let min_frame = 0xff_ffffu64
+    let max_frame = 0u64
+    for index in 0..blocks {
+        let start = index * BLOCK_SAMPLES
+        let block = std.num.min<u64>(BLOCK_SAMPLES, total - start)
+        let pcm = pcm_le[start * stride..(start + block) * stride]
+        let size = encode_block(
+            mut w, format, pcm, block, index,
+            mut left, mut right, mut errors, mut alt, mut out,
+        )
+        min_frame = std.num.min<u64>(min_frame, size)
+        max_frame = std.num.max<u64>(max_frame, size)
+    }
+    finish_stream_writer(mut w, min_frame, max_frame)
+    w.bytes
+}

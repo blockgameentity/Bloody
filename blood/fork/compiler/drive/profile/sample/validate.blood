@@ -1,0 +1,766 @@
+/// CPU sampling (`--sample` / `--lines`, `--sampler`, `--folded`) and `--samply` integration for
+/// `blood profile`. Wraps existing OS and LLVM tools (`/usr/bin/sample`, `xctrace`, `perf`,
+/// `tools/prof` `libprof.so` (built via `sh tools/prof/build.sh`), `dsymutil`, `atos`, `llvm-symbolizer`, `addr2line`,
+/// `samply`) via argv arrays — never a shell and never a custom DWARF reader.
+namespace blood.drive;
+
+/// Maximum addresses sent per external symbolizer subprocess invocation.
+pub const PROFILE_SAMPLE_SYM_CHUNK: u64 = 256u64
+
+/// Sentinel delimiter passed to `atos -i -d` so empty in-image slots cannot shift later addresses.
+pub const PROFILE_SAMPLE_ATOS_DELIM: str = "BLOOD_ATOS_DELIM_7f3a9c"
+
+priv const PROFILE_SAMPLE_MAX_PHDR_BYTES: u64 = 65_536u64
+
+/// Duration threshold (ms) below which a 0-sample macOS `/usr/bin/sample` run emits the M1 hint.
+pub const PROFILE_SAMPLE_SHORT_RUN_MS: f64 = 50.0
+
+/// One parsed stack frame before aggregation (raw symbol, optional address/module/source).
+@derive(std.Eq, std.Show)
+pub struct ProfSampleFrame {
+    raw_sym: str,
+    addr: u64 = 0u64,
+    module: str = "",
+    file: str = "",
+    line: u32 = 0u32,
+    col: u32 = 0u32,
+    inlined: bool = false,
+}
+
+/// One aggregated stack entry ordered root-to-leaf (last element is the on-CPU leaf).
+@derive(std.Eq, std.Show)
+pub struct ProfSampleStack {
+    frames: Vec<ProfSampleFrame>,
+    count: u64,
+}
+
+/// Output of any backend parser prior to optional symbolization and final aggregation.
+pub struct ProfSampleParsed {
+    stacks: Vec<ProfSampleStack>,
+    total_samples: u64 = 0u64,
+    lost: u64 = 0u64,
+    freq_hz: u64 = 0u64,
+    load_addr: u64 = 0u64,
+    binary_loads: Map<str, u64> = Map.new<str, u64>(),
+    binary_mmap_ranges: Map<str, (u64, u64)> = Map.new<str, (u64, u64)>(),
+    multi_frame_samples: u64 = 0u64,
+}
+
+/// One symbolized inline frame returned by `atos`, `llvm-symbolizer`, or `addr2line`.
+@derive(std.Eq, std.Show)
+pub struct ProfSymLoc {
+    fn_name: str,
+    file: str = "",
+    line: u32 = 0u32,
+    col: u32 = 0u32,
+}
+
+/// Result of collecting CPU samples for one profiled binary.
+pub struct ProfSampleOutcome {
+    samples: Option<ProfileSamples> = Option.None,
+    failure: Option<ProfileFailure> = Option.None,
+    notes: Vec<str> = [],
+}
+
+struct PsampAppleNode {
+    depth: u64,
+    frame: ProfSampleFrame,
+    count: u64,
+    child_sum: u64,
+    is_thread: bool,
+}
+
+struct PsampFnAcc {
+    sym_key: str,
+    raw_sym: str,
+    fn_name: str,
+    file: str,
+    line: u32,
+    self_samples: u64,
+    incl_samples: u64,
+    callers: Vec<str>,
+    caller_locs: Vec<str>,
+    caller_counts: Vec<u64>,
+}
+
+struct PsampLineAcc {
+    raw_sym: str,
+    fn_name: str,
+    file: str,
+    line: u32,
+    col: u32,
+    inlined_into: Option<str>,
+    samples: u64,
+}
+
+@derive(Eq, Ord)
+struct PsampFnOrder {
+    inv_self: u64,
+    inv_incl: u64,
+    name: str,
+    sym_key: str,
+}
+
+@derive(Eq, Ord)
+struct PsampLineOrder {
+    inv_samples: u64,
+    file: str,
+    line: u32,
+    col: u32,
+    name: str,
+}
+
+@derive(Eq, Ord)
+priv struct PsampCallerOrder {
+    priv inv_count: u64,
+    priv fn_name: str,
+    priv loc: str,
+}
+
+// ---- small pure helpers -------------------------------------------------------------------------
+
+priv fn psamp_sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn psamp_clamp_u32(v: u64) -> u32 {
+    if v > 4294967295u64 { 4294967295u32 } else { v.to_u32() }
+}
+
+priv fn psamp_pct(part: u64, total: u64) -> f64 {
+    if total == 0u64 { return 0.0 }
+    let p = part.to_f64() * 100.0 / total.to_f64()
+    if p > 100.0 { 100.0 } else if p < 0.0 { 0.0 } else { p }
+}
+
+priv fn psamp_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn psamp_trim_start(s: str) -> str {
+    let i = 0u64
+    while i < s.len() && psamp_is_ws(s.byte(i)) { i += 1u64 }
+    if i == 0u64 { s.clone() } else { s[i..s.len()].clone() }
+}
+
+priv fn psamp_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Strict unsigned decimal parser: rejects empty input, signs (`+`/`-`), whitespace, and overflow.
+pub fn prof_sample_parse_u64(raw: str) -> Option<u64> {
+    prof_parse_u64_dec(raw)
+}
+
+/// Strict unsigned hexadecimal parser (optional `0x`/`0X` prefix); rejects signs and overflow.
+pub fn prof_sample_parse_hex_u64(raw: str) -> Option<u64> {
+    let start = if raw.starts_with("0x") || raw.starts_with("0X") { 2u64 } else { 0u64 }
+    if start >= raw.len() { return .None }
+    let acc = 0u64
+    let max_pre = std.u64.MAX >> 4u64
+    for i in start..raw.len() {
+        let .Some(d) = profile_hex_val(raw.byte(i)) else { return .None }
+        if acc > max_pre { return .None }
+        acc = (acc << 4u64) | d
+    }
+    Option.Some(acc)
+}
+
+/// Prefixes paths starting with `-` or `@` with `./` so external tools never treat them as flags
+/// or response-file operands.
+pub fn prof_sample_safe_path(path: str) -> str {
+    profile_safe_arg_path(path)
+}
+
+/// Whether `path` is safe to place in `LD_PRELOAD` (non-empty, no C0/NUL/DEL control chars,
+/// no `:` separator, and no ASCII whitespace).
+pub fn prof_sample_preload_path_valid(path: str) -> bool {
+    if path.len() == 0u64 { return false }
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b <= ' ' || b == 127u8 || b == ':' { return false }
+    }
+    true
+}
+
+/// Whether `argv` and `envp` contain no embedded NUL bytes (and every `envp` entry holds `=`).
+pub fn prof_sample_argv_env_clean(argv: Vec<str>, envp: Vec<str>) -> bool {
+    for a in argv {
+        for i in 0u64..a.len() { if a.byte(i) == 0u8 { return false } }
+    }
+    for e in envp {
+        let has_eq = false
+        for i in 0u64..e.len {
+            let b = e.byte(i)
+            if b == 0u8 { return false }
+            if b == '=' && i > 0u8.to_u64() { has_eq = true }
+        }
+        if !has_eq { return false }
+    }
+    true
+}
+
+priv fn psamp_u16_le(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1u64].to_u64() << 8u64)
+}
+
+/// Whether ELF header bytes `hdr` denote a little-endian `ET_DYN` (PIE) image rather than `ET_EXEC`.
+pub fn prof_sample_elf_is_pie_bytes(hdr: [u8]) -> bool {
+    hdr.len >= 18u64
+        && hdr[0u64] == 0x7Fu8 && hdr[1u64] == 0x45u8 && hdr[2u64] == 0x4Cu8 && hdr[3u64] == 0x46u8
+        && hdr[5u64] == 1u8
+        && psamp_u16_le(hdr, 16u64) == 3u64
+}
+
+/// Computes the ELF64 PIE load bias from a `PERF_RECORD_MMAP{,2}` `mapped_base` (`addr - pgoff`),
+/// its `(pgoff, map_len)` file range, the 64-byte ELF header `ehdr`, and the program header table
+/// `phdrs` starting at `e_phoff`. Subtracts `p_vaddr - p_offset` of the matching `PF_X` `PT_LOAD`
+/// segment (needed for `mold` and default `ld.lld --rosegment`). Returns `None` for non-`ET_DYN`
+/// images, `Some(0)` if subtracting `p_vaddr - p_offset` would underflow, and `Some(mapped_base)`
+/// when no matching ELF64 `PF_X` `PT_LOAD` header is available or adding `p_offset - p_vaddr`
+/// would overflow.
+pub fn prof_sample_elf_pie_load_bias(
+    ehdr: [u8],
+    phdrs: [u8],
+    mapped_base: u64,
+    pgoff: u64,
+    map_len: u64,
+) -> Option<u64> {
+    if !prof_sample_elf_is_pie_bytes(ehdr) { return .None }
+    if mapped_base == 0u64 || ehdr.len() < 64u64 || ehdr[4u64] != 2u8 {
+        return .Some(mapped_base)
+    }
+    let phent = psamp_u16_le(ehdr, 54u64)
+    let phnum = psamp_u16_le(ehdr, 56u64)
+    if phent < 56u64 || phnum == 0u64 { return .Some(mapped_base) }
+    let max_entries = phdrs.len() / phent
+    let count = if phnum < max_entries { phnum } else { max_entries }
+    let best_rank = 0u8
+    let best_vaddr = 0u64
+    let best_offset = 0u64
+    for i in 0u64..count {
+        let off = i * phent
+        let p_type = std.bytes.load_u32_le(phdrs, off).to_u64()
+        let p_flags = std.bytes.load_u32_le(phdrs, off + 4u64).to_u64()
+        if p_type != 1u64 || (p_flags & 1u64) == 0u64 { continue }
+        let p_offset = std.bytes.load_u64_le(phdrs, off + 8u64)
+        let p_vaddr = std.bytes.load_u64_le(phdrs, off + 16u64)
+        let p_filesz = std.bytes.load_u64_le(phdrs, off + 32u64)
+        let p_memsz = std.bytes.load_u64_le(phdrs, off + 40u64)
+        if p_memsz == 0u64 { continue }
+        let rank = if map_len > 0u64 && p_offset >= pgoff && (p_offset - pgoff) < map_len {
+            3u8
+        } else if map_len > 0u64 && p_offset < pgoff && p_filesz > (pgoff - p_offset) {
+            2u8
+        } else {
+            1u8
+        }
+        if rank > best_rank {
+            best_rank = rank
+            best_vaddr = p_vaddr
+            best_offset = p_offset
+            if best_rank == 3u8 { break }
+        }
+    }
+    if best_rank == 0u8 { return .Some(mapped_base) }
+    if best_vaddr >= best_offset {
+        let delta = best_vaddr - best_offset
+        if mapped_base >= delta { Option.Some(mapped_base - delta) }
+        else { Option.Some(0u64) }
+    } else {
+        let delta = best_offset - best_vaddr
+        if mapped_base <= std.u64.MAX - delta { Option.Some(mapped_base + delta) }
+        else { Option.Some(mapped_base) }
+    }
+}
+
+/// Translates a Linux runtime IP `addr` to an ELF address for `llvm-symbolizer`/`addr2line`:
+/// subtracts `load_addr` only for PIE images when `addr >= load_addr`; leaves `ET_EXEC` untouched.
+pub fn prof_sample_adjust_pie_addr(addr: u64, load_addr: u64, is_pie: bool) -> Option<u64> {
+    if !is_pie || load_addr == 0u64 { Option.Some(addr) }
+    else if addr >= load_addr { Option.Some(addr - load_addr) }
+    else { Option.None }
+}
+
+/// Whether a macOS `/usr/bin/sample` non-zero exit with no output file indicates the target exited
+/// before `sample` could attach (rather than a permission/SIP denial or slow-run failure). When a
+/// fast-exiting child is still an unreaped zombie, macOS reports `"unknown reasons, even though it
+/// appears to exist"`; accept that only when `child_exited_early` was confirmed via non-blocking
+/// `waitpid` and no hard permission/SIP/entitlement denial is present.
+pub fn prof_sample_apple_died_fast(stderr: str, eff_ms: f64, child_exited_early: bool) -> bool {
+    if !(eff_ms < PROFILE_SAMPLE_SHORT_RUN_MS) { return false }
+    let low = std.text.ascii_lower_str(stderr.trim())
+    let denied = low.contains("permission denied")
+        || low.contains("operation not permitted")
+        || low.contains("not permitted")
+        || low.contains("not authorized")
+        || low.contains("denied")
+        || low.contains("privileges")
+        || low.contains("system integrity protection")
+        || low.contains("restricted")
+        || low.contains("entitlement")
+        || low.contains("task_for_pid")
+        || low.contains("failed to get task")
+        || low.contains("kern) failure")
+    if denied { return false }
+    if child_exited_early && (low.contains("appears to exist") || low.contains("unknown reasons")) {
+        return true
+    }
+    low.contains("no longer appears to be running")
+        || low.contains("no matching process")
+        || low.contains("no such process")
+        || low.contains("no process")
+        || low.contains("process not found")
+        || low.contains("died")
+        || low.contains("terminated")
+        || low.contains("exited")
+}
+
+/// Whether a user-supplied output path (`--folded`, `--samply --save`) is non-empty and free of
+/// NUL and ASCII control characters.
+pub fn prof_sample_path_valid(path: str) -> bool {
+    path.trim() != "" && prof_asm_arg_safe(path)
+}
+
+/// Formats an `IoError` from a sampling or symbolizer subprocess, distinguishing `EFBIG` (128 MiB
+/// capture cap) from spawn failures.
+pub fn prof_sample_fmt_io_error(tool: str, err: std.sys.IoError) -> str {
+    let detail = prof_asm_fmt_io_error(err)
+    if prof_asm_is_efbig(err) {
+        "$tool: $detail"
+    } else {
+        "failed to run $tool: $detail"
+    }
+}
+
+priv fn psamp_host_atos_arch() -> str {
+    match std.os.host_cpu() {
+        std.os.CpuArch.Aarch64 => "arm64"
+        std.os.CpuArch.X86_64 => "x86_64"
+    }
+}
+
+priv fn psamp_module_matches_bin(module: str, bin_base: str) -> bool {
+    if bin_base == "" || module == "" { return false }
+    let m = if module.len() > 0u64 && module.byte(0u64) == '+' { module[1u64..module.len()].clone() } else { module.clone() }
+    m == bin_base || prof_asm_basename(m) == bin_base
+}
+
+priv fn psamp_sym_key(raw: str) -> str {
+    let t = raw.trim()
+    if t == "" { return "raw:[unknown]" }
+    let stripped = prof_strip_under(t)
+    let hx = prof_sym_hex(stripped)
+    prof_k2_sym_key(hx, stripped)
+}
+
+priv fn psamp_is_unresolved(name: str) -> bool {
+    let t = name.trim()
+    t == "" || t == "??" || t == "???" || t == "[unknown]" || t == "<unknown>" || t == "<deduplicated_symbol>" || t.starts_with("0x") || t.starts_with("0X")
+}
+
+/// Replaces folded-stack delimiters (`;`, ASCII control chars) so every line parses unambiguously.
+priv fn psamp_sanitize_folded_frame(name: str) -> str {
+    let t = name.trim()
+    if t == "" { return "[unknown]" }
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b == ';' { out.push_byte(':') }
+        else if b < ' ' || b == 127u8 { out.push_byte('_') }
+        else { out.push_byte(b) }
+    }
+    (try (out).to_str()).ok() ?? "[unknown]"
+}
+
+/// Returns `(display_name, file)` for a raw symbol using `ProfK2Labels` and `prof_demangle`
+/// (covering legacy `<64hex>` and labeled `<Label>_<32hex>` type-glue symbols and Mach-O `_`).
+pub fn prof_sample_demangle(raw_sym: str, labels: Map<str, (str, str)>) -> (str, str) {
+    let t = raw_sym.trim()
+    if t == "" { return ("[unknown]", "") }
+    // `libprof.so` labels shared-library hits as `libc.so.6!symbol`.
+    if (try std.text.find(t, "!")).ok() is .Some(bang) && !t.starts_with("blood$$") && !t.starts_with("_blood$$") {
+        let lib = t[0u64..bang].clone()
+        let inner = t[(bang + 1u64)..t.len()].clone()
+        if inner != "" {
+            let (di, df) = prof_sample_demangle(inner, labels)
+            if di != inner { return ("$lib!$di", df) }
+        }
+        return (t, "")
+    }
+    let stripped = prof_strip_under(t)
+    let file = ""
+    if stripped.starts_with("blood$$") {
+        let (base, _) = prof_asm_split_cold(stripped)
+        let hx = prof_sym_hex(base)
+        if hx != "" {
+            if labels.get_view(hx) is .Some(lb) { file = lb.1.clone() }
+        }
+    }
+    let dem = prof_asm_demangle_token(t, labels)
+    if dem == t && t.len() > 1u64 && t.byte(0u64) == '_' && (t.starts_with("_blood$$") || t.starts_with("___blood_")) {
+        return (prof_demangle(stripped), file)
+    }
+    (dem, file)
+}
+
+/// Parses `file:line[:col]`, stripping trailing ` (inlined)` and ` (discriminator N)` suffixes.
+pub fn prof_sample_parse_file_line(raw: str) -> (str, u32, u32) {
+    let s = raw.trim()
+    if s == "" { return ("", 0u32, 0u32) }
+    if s.ends_with(" (inlined)") { s = s[0u64..(s.len() - 10u64)].trim() }
+    if (try std.text.rfind(s, " (discriminator")).ok() is .Some(at) {
+        s = s[0u64..at].trim()
+    }
+    if s == "" || s == "??" || s.starts_with("??:") || s == "?" || s.starts_with("?:") {
+        return ("", 0u32, 0u32)
+    }
+    let c1_opt: Option<u64> = (try std.text.rfind(s, ":")).ok()
+    let .Some(c1) = c1_opt else { return ("", 0u32, 0u32) }
+    let tail1 = s[(c1 + 1u64)..s.len()].clone()
+    let .Some(n1) = prof_sample_parse_u64(tail1) else { return ("", 0u32, 0u32) }
+    let left1 = s[0u64..c1].clone()
+    if (try std.text.rfind(left1, ":")).ok() is .Some(c0) {
+        let mid = left1[(c0 + 1u64)..left1.len()].clone()
+        if prof_sample_parse_u64(mid) is .Some(n0) {
+            let file = left1[0u64..c0].clone()
+            if file == "" || file == "??" { return ("", 0u32, 0u32) }
+            return (file, psamp_clamp_u32(n0), psamp_clamp_u32(n1))
+        }
+    }
+    if left1 == "" || left1 == "??" { return ("", 0u32, 0u32) }
+    (left1, psamp_clamp_u32(n1), 0u32)
+}
+
+/// M1 auto-hint when macOS `/usr/bin/sample` captures 0 samples on a sub-50 ms workload.
+pub fn prof_sample_zero_hint(backend: str, wall_ms: f64) -> Option<str> {
+    if backend == "sample" && wall_ms < PROFILE_SAMPLE_SHORT_RUN_MS {
+        Option.Some("0 samples captured (run finished in <50ms); re-run with a longer workload or --sampler=xctrace")
+    } else {
+        Option.None
+    }
+}
+
+/// Install hint when `samply` is missing on `target_os`.
+pub fn prof_sample_missing_samply_msg(target_os: u8) -> str {
+    let hint = blood.drive_core.host_tool_install_hint_for(target_os, "samply")
+    "samply not found; $hint"
+}
+
+// ---- flag validation (shared by cli_parse and exec_profile_v2) ----------------------------------
+
+/// Whether `raw_target` specifies a target distinct from `host_triple`.
+pub fn prof_sample_is_cross_target(raw_target: str, host_triple: str) -> bool {
+    let t = raw_target.trim()
+    if t == "" { return false }
+    let norm = match (try blood.drive_core.Target.parse(t)).ok() {
+        .Some(pt) => pt.triple()
+        .None => t
+    }
+    norm != host_triple
+}
+
+/// Shared bounds and duel/checksum checks for modes that execute the target (`Run` and `Sample`).
+priv fn profile_validate_run_common(req: ProfileRequest) -> Option<(str, str)> {
+    if req.runs > PROFILE_MAX_RUNS {
+        return .Some(("--runs", "--runs must be <= 100000"))
+    }
+    if req.warmup > PROFILE_MAX_WARMUP {
+        return .Some(("--warmup", "--warmup must be <= 100000"))
+    }
+    if req.vs_cmd is .Some(vraw) {
+        if vraw.trim() == "" {
+            return .Some(("--against", "a non-empty --against command"))
+        }
+        if req.threads.len() > 0u64 {
+            return .Some(("--against", "--against cannot be combined with --threads (set BLOOD_THREADS and RAYON_NUM_THREADS to duel at a fixed thread count)"))
+        }
+        if req.runs < PROFILE_DUEL_MIN_RUNS || (req.runs & 1u64) == 1u64 {
+            return .Some(("--runs", "an even --runs >= 6 is required for --against (paired ABBA needs balanced pairs)"))
+        }
+        if profile_split_argv(vraw) is .Err(error) {
+            return .Some(("--against", error))
+        }
+    }
+    if req.no_checksum && req.sums is Option.Some {
+        return .Some(("--no-checksum", "--no-checksum cannot be combined with --sums"))
+    }
+    Option.None
+}
+
+/// Validates `req` (plus `exp` explicit-flag bits from CLI parsing) for `(host_os, host_triple)`.
+/// Single pure source of truth shared by `parse_args`, `exec_profile_v2`, and `profile_profdata`.
+priv fn profile_validate_with(req: ProfileRequest, exp: ProfileExplicit, host_os: u8, host_triple: str) -> Option<(str, str)> {
+    let has_runs = exp.runs || req.runs != PROFILE_DUEL_DEFAULT_RUNS
+    let has_warmup = exp.warmup || req.warmup != PROFILE_DEFAULT_WARMUP
+    let has_bytes = exp.bytes || req.bytes != 0u64
+    let has_limit = exp.limit || req.limit_explicit || req.limit != 15u64
+    let has_allow_exit = exp.allow_exit || req.allow_exit.len() > 0u64
+    let has_fn = exp.fn_filter || req.filter != ""
+    let has_exec_flags = req.sums is Option.Some || req.compare is Option.Some
+        || req.vs_cmd is Option.Some || req.threads.len() > 0u64 || has_runs || has_warmup
+        || has_allow_exit || req.no_checksum || has_bytes
+    match req.mode {
+        ProfileMode.Profdata { path } => {
+            if profdata_path_error(path) is .Some(want) {
+                return .Some(("--profdata", "invalid --profdata: expected $want"))
+            }
+            let pd_runs = exp.runs || (req.runs != PROFILE_DUEL_DEFAULT_RUNS && req.runs != 0u64)
+            let pd_exec = req.sums is Option.Some || req.save is Option.Some || req.compare is Option.Some
+                || req.vs_cmd is Option.Some || req.threads.len() > 0u64 || pd_runs || has_warmup
+                || has_allow_exit || req.no_checksum || has_bytes
+            if req.release_only || req.alloc || pd_exec || req.args.len() > 0u64 {
+                return .Some(("--profdata", "--profdata is inspect-only and cannot be combined with execution/build mode flags or program arguments"))
+            }
+            if profdata_filter_error(req.filter) is .Some(want) {
+                return .Some(("--fn", "invalid --fn: expected $want"))
+            }
+            Option.None
+        }
+        ProfileMode.Prove { profdata, .. } => {
+            if profdata is .Some(path) {
+                if profdata_path_error(path) is .Some(want) {
+                    return .Some(("--profdata", "invalid --profdata: expected $want"))
+                }
+            }
+            if req.release_only || req.alloc || has_exec_flags || req.save is Option.Some || has_fn || req.args.len() > 0u64 {
+                return .Some(("--prove", "--prove checks BIR only and cannot be combined with --static/--asm/--release/run/filter flags or program arguments"))
+            }
+            if req.limit_explicit && req.limit == 0u64 {
+                return .Some(("--limit", "--limit must be positive"))
+            }
+            Option.None
+        }
+        ProfileMode.Static => {
+            if req.args.len() > 0u64 {
+                return .Some(("--static", "--static skips execution and does not accept program arguments"))
+            }
+            if has_exec_flags || req.save is Option.Some {
+                return .Some(("--static", "--against/--threads/--runs/--warmup/--allow-exit/--no-checksum/--bytes/--save/--compare/--sums require a run (omit --static)"))
+            }
+            Option.None
+        }
+        ProfileMode.Asm { diff_asm, .. } => {
+            if req.alloc {
+                return .Some(("--asm", "--asm cannot be combined with --alloc"))
+            }
+            if diff_asm is .Some(raw) && raw.trim() == "" {
+                return .Some(("--diff-asm", "a non-empty PATH or PATH:SYM for --diff-asm"))
+            }
+            if req.filter.trim() == "" {
+                return .Some(("--asm", "--asm requires a non-empty --fn SUBSTR"))
+            }
+            if req.args.len() > 0u64 {
+                return .Some(("--asm", "--asm skips execution and does not accept program arguments"))
+            }
+            if req.limit_explicit && req.limit == 0u64 {
+                return .Some(("--limit", "--limit must be positive"))
+            }
+            if has_exec_flags || req.save is Option.Some {
+                return .Some(("--asm", "--against/--threads/--runs/--warmup/--allow-exit/--no-checksum/--bytes/--save/--compare/--sums require a run (omit --asm)"))
+            }
+            Option.None
+        }
+        ProfileMode.Samply => {
+            if req.alloc || has_exec_flags || has_fn || has_limit {
+                return .Some(("--samply", "--samply cannot be combined with --against/--compare/--threads/--sums/--alloc/--runs/--warmup/--allow-exit/--no-checksum/--bytes/--fn/--limit"))
+            }
+            if req.save is .Some(sp) && !prof_sample_path_valid(sp) {
+                return .Some(("--save", "--save requires a non-empty path without control characters"))
+            }
+            if prof_sample_is_cross_target(req.target, host_triple) {
+                return .Some(("--target", "--samply cannot execute cross-target '${req.target}' on host '$host_triple'"))
+            }
+            Option.None
+        }
+        ProfileMode.Sample { lines, callers, sampler, folded } => {
+            if profile_validate_run_common(req) is .Some(err) { return .Some(err) }
+            let want_callers = callers is Option.Some
+            let want_lines = lines || want_callers
+            if callers is .Some(cs) {
+                if cs.trim() == "" {
+                    return .Some(("--callers", "--callers requires a non-empty function substring"))
+                }
+                if !prof_asm_arg_safe(cs) || cs.starts_with("-") {
+                    return .Some(("--callers", "--callers must not start with '-' or contain control characters"))
+                }
+                if req.filter != "" && req.filter != cs {
+                    return .Some(("--callers", "--callers cannot be combined with --fn (pass the function substring to --callers)"))
+                }
+            }
+            if sampler is .Some(raw) {
+                if raw != "auto" && raw != "sample" && raw != "xctrace" && raw != "perf" && raw != "sigprof" {
+                    return .Some(("--sampler", "unknown --sampler '$raw' (expected auto, sample, xctrace, perf, or sigprof)"))
+                }
+                if want_callers && raw == "sigprof" {
+                    return .Some(("--sampler", "--callers requires call stacks and cannot be combined with --sampler=sigprof (self-time only)"))
+                }
+                if (raw == "sample" || raw == "xctrace") && host_os != 1u8 {
+                    return .Some(("--sampler", "--sampler=$raw is only supported on macOS"))
+                }
+                if (raw == "perf" || raw == "sigprof") && host_os != 0u8 {
+                    return .Some(("--sampler", "--sampler=$raw is only supported on Linux"))
+                }
+            }
+            if folded is .Some(fp) && !prof_sample_path_valid(fp) {
+                return .Some(("--folded", "--folded requires a non-empty path without control characters"))
+            }
+            if req.filter != "" && (!prof_asm_arg_safe(req.filter) || req.filter.starts_with("-")) {
+                return .Some(("--fn", "--fn must not start with '-' or contain control characters"))
+            }
+            let sflag = if want_callers && !lines { "--callers" } else { "--sample" }
+            if req.vs_cmd is Option.Some { return .Some((sflag, "--sample/--lines/--callers cannot be combined with --against")) }
+            if req.compare is Option.Some { return .Some((sflag, "--sample/--lines/--callers cannot be combined with --compare")) }
+            if want_lines && req.save is Option.Some {
+                let lflag = if want_callers && !lines { "--callers" } else { "--lines" }
+                return .Some((lflag, "$lflag cannot be combined with --save (frame-pointer/profile emission alters timing)"))
+            }
+            if prof_sample_is_cross_target(req.target, host_triple) {
+                return .Some(("--target", "--sample/--lines/--callers cannot execute cross-target '${req.target}' on host '$host_triple'"))
+            }
+            Option.None
+        }
+        ProfileMode.Run => profile_validate_run_common(req)
+    }
+}
+
+/// How symbolized DWARF source paths map sealed `std-store` frames:
+/// - `Workspace`: `std/` lives in the local workspace checkout (or standalone `--bin` mode), so
+///   paths under the workspace root are kept as-is and only leading `./` on `./std/...` (from
+///   Apple `DW_AT_comp_dir = "."`) is stripped.
+/// - `SealedStd { project_root }`: `std/` was served from a sealed `std-store` outside
+///   `project_root`, so `<project_root>/std/...` (e.g. from DWARF v4 inlined `std` leaves inside
+///   a user compile unit) and `./std/...` both normalize to canonical `std/...`, while user files
+///   under `project_root` keep their real paths.
+pub enum ProfSymPathMode {
+    Workspace
+    SealedStd { project_root: str }
+}
+
+/// Strips leading `./` segments from `path`.
+priv fn prof_strip_dot_slash(path: str) -> str {
+    let cur = path.clone()
+    while cur.starts_with("./") { cur = cur[2u64..cur.len()].clone() }
+    cur
+}
+
+/// Normalizes one symbolized DWARF source file path according to `mode`.
+pub fn prof_normalize_sym_path(raw: str, mode: ProfSymPathMode) -> str {
+    if raw == "" || raw == "??" { return raw.clone() }
+    let cur = prof_strip_dot_slash(raw)
+    if cur.starts_with("std/") { return cur }
+    let .SealedStd { project_root } = mode else { return raw.clone() }
+    if project_root == "" { return raw.clone() }
+    let root = project_root.clone()
+    while root.len() > 1u64 && root.ends_with("/") { root = root[0u64..(root.len() - 1u64)].clone() }
+    let tail_opt: Option<str> = if root == "/" {
+        if raw.starts_with("/") { .Some(raw[1u64..raw.len()].clone()) } else { .None }
+    } else {
+        let prefix = "$root/"
+        if raw.starts_with(prefix) { .Some(raw[prefix.len()..raw.len()].clone()) } else { .None }
+    }
+    let .Some(tail) = tail_opt else { return raw.clone() }
+    let norm_tail = prof_strip_dot_slash(tail)
+    if norm_tail.starts_with("std/") { norm_tail } else { raw.clone() }
+}
+
+/// Normalizes every symbolized `ProfSymLoc.file` in `sym_map` in place.
+pub fn prof_normalize_sym_map(mut sym_map: Map<u64, Vec<ProfSymLoc>>, mode: ProfSymPathMode) {
+    let keys: Vec<u64> = sym_map.keys()
+    for k in keys {
+        let .Some(frames) = sym_map.get_cloned(k) else { continue }
+        let changed = false
+        for i in 0u64..frames.len() {
+            let norm = prof_normalize_sym_path(frames[i].file, mode)
+            if norm != frames[i].file {
+                frames[i].file = norm
+                changed = true
+            }
+        }
+        if changed { sym_map.insert(k, move frames) }
+    }
+}
+
+/// Normalizes pre-populated `ProfSampleFrame.file` paths (e.g. from `perf script` srcline).
+priv fn prof_normalize_sample_paths(mut parsed: ProfSampleParsed, mode: ProfSymPathMode) {
+    for si in 0u64..parsed.stacks.len() {
+        for fi in 0u64..parsed.stacks[si].frames.len() {
+            let cur = parsed.stacks[si].frames[fi].file
+            if cur == "" { continue }
+            let norm = prof_normalize_sym_path(cur, mode)
+            if norm != cur { parsed.stacks[si].frames[fi].file = norm }
+        }
+    }
+}
+
+/// Normalizes both pre-populated sample frames and symbolized lookup frames according to `mode`.
+pub fn prof_normalize_sample_sources(mut parsed: ProfSampleParsed, mut sym_map: Map<u64, Vec<ProfSymLoc>>, mode: ProfSymPathMode) {
+    prof_normalize_sample_paths(mut parsed, mode)
+    prof_normalize_sym_map(mut sym_map, mode)
+}
+
+/// Normalizes an `llvm-objdump -l` (`; <path>:<line>`) or GNU `objdump -l`
+/// (`<path>:<line>` / `<path>:<line> (discriminator N)`) source header according to `mode`.
+pub fn prof_normalize_asm_source_line(line: str, mode: ProfSymPathMode) -> str {
+    if line == "" || line.starts_with(" ") || line.starts_with("\t") { return line.clone() }
+    let (prefix, body): (str, str) = if line.starts_with("; ") {
+        ("; ", line[2u64..line.len()].clone())
+    } else {
+        ("", line.clone())
+    }
+    let (path, ln, _) = prof_sample_parse_file_line(body)
+    if path == "" || ln == 0u32 { return line.clone() }
+    let norm = prof_normalize_sym_path(path, mode)
+    if norm == path || !body.starts_with(path) { return line.clone() }
+    let suffix = body[path.len()..body.len()].clone()
+    "$prefix$norm$suffix"
+}
+
+/// Validates `req` against an explicit `(host_os, host_triple)`. Returns `Some((flag, reason))`
+/// on the first violation.
+pub fn prof_sample_validate_req_for(req: ProfileRequest, host_os: u8, host_triple: str) -> Option<(str, str)> {
+    profile_validate_with(req, ProfileExplicit {}, host_os, host_triple)
+}
+
+/// Validates `req` against the live running host OS and triple.
+pub fn prof_sample_validate_req(req: ProfileRequest) -> Option<(str, str)> {
+    prof_sample_validate_req_for(req, std.os.target_os(), blood.drive_core.host_target_triple())
+}
+
+// ---- --samply argument builder ------------------------------------------------------------------
+
+/// Resolves the output path for `--samply --save-only` (`None` only when interactive on a TTY with
+/// no `--save` path).
+pub fn prof_samply_resolve_save(is_tty: bool, save: Option<str>, cwd: str) -> Option<str> {
+    match save {
+        .Some(p) => Option.Some(p.clone())
+        .None => if is_tty {
+            Option.None
+        } else if cwd != "" {
+            Option.Some(blood.drive_core.path_join_sep(cwd, "blood-profile.json.gz"))
+        } else {
+            Option.Some("blood-profile.json.gz")
+        }
+    }
+}
+
+/// Builds the `samply` argv vector (excluding `samply` itself) and returns any `--save-only` path.
+pub fn prof_samply_args(bin: str, target_args: Vec<str>, is_tty: bool, save_path: Option<str>) -> (Vec<str>, Option<str>) {
+    let args: Vec<str> = ["record"]
+    let eff_save: Option<str> = if save_path is .Some(p) {
+        Option.Some(p.clone())
+    } else if !is_tty {
+        Option.Some("blood-profile.json.gz")
+    } else {
+        Option.None
+    }
+    if eff_save is .Some(out) {
+        args.push("--save-only")
+        args.push("-o")
+        args.push(prof_sample_safe_path(out))
+    }
+    args.push("--")
+    args.push(prof_sample_safe_path(bin))
+    for a in target_args { args.push(a.clone()) }
+    (args, eff_save)
+}

@@ -1,0 +1,758 @@
+/// Rollback and error reporting for `publish_entries` and `create_xcframework`: clean recovery on
+/// probe, missing-entry, move-aside, and install failures, incomplete-rollback diagnostics on
+/// injected return/restore `Fs.rename` errors, continuing remaining reverse renames after an
+/// earlier rollback rename fails, and preserving unrecovered or leftover XCFramework backups across
+/// retries.
+namespace blood_swift;
+
+@derive(Copy, Eq)
+priv enum PackHeaderMode {
+    CopyInput,
+    LeakTopMap,
+    LeakNestedFile,
+}
+
+priv struct MtRenameState {
+    priv blocked: Vec<str>,
+    priv blocked_exists: Vec<str>,
+    priv blocked_remove_tree: str,
+    priv remove_tree_drop: str,
+    priv log: Vec<str>,
+    priv xcodebuild_runs: u64,
+    priv header_mode: PackHeaderMode,
+}
+
+priv shareable service MtRenameCtrl {
+    fn block(from: str, to: str);
+    fn block_exists(path: str);
+    fn block_remove_tree(path: str, drop_path: str);
+    fn unblock_all();
+    fn record(from: str, to: str) -> bool;
+    fn record_exists(path: str) -> bool;
+    fn record_remove_tree(path: str) -> bool;
+    fn remove_tree_drop() -> str;
+    fn log() -> Vec<str>;
+    fn record_xcodebuild();
+    fn xcodebuild_runs() -> u64;
+    fn set_header_mode(mode: PackHeaderMode)
+    fn header_mode() -> PackHeaderMode
+}
+
+priv layer MtRenameStore(): MtRenameCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MtRenameState>> = std.sync.Shared.new_mutex<MtRenameState>(MtRenameState {
+        blocked: Vec.new<str>(),
+        blocked_exists: Vec.new<str>(),
+        blocked_remove_tree: "",
+        remove_tree_drop: "",
+        log: Vec.new<str>(),
+        xcodebuild_runs: 0u64,
+        header_mode: .CopyInput,
+    })
+
+    fn block(from: str, to: str) {
+        let key: str = "${from}->${to}"
+        std.sync.Shared.with_mutex<MtRenameState, ()>(state, |mut s: MtRenameState| {
+            s.blocked.push(key.clone())
+        })
+    }
+
+    fn block_exists(path: str) {
+        let key: str = path.clone()
+        std.sync.Shared.with_mutex<MtRenameState, ()>(state, |mut s: MtRenameState| {
+            s.blocked_exists.push(key.clone())
+        })
+    }
+
+    fn block_remove_tree(path: str, drop_path: str) {
+        let key: str = path.clone()
+        let drop_key: str = drop_path.clone()
+        std.sync.Shared.with_mutex<MtRenameState, ()>(state, |mut s: MtRenameState| {
+            s.blocked_remove_tree = key.clone()
+            s.remove_tree_drop = drop_key.clone()
+        })
+    }
+
+    fn unblock_all() {
+        std.sync.Shared.with_mutex<MtRenameState, ()>(state, |mut s: MtRenameState| {
+            s.blocked = Vec.new<str>()
+            s.blocked_exists = Vec.new<str>()
+            s.blocked_remove_tree = ""
+            s.remove_tree_drop = ""
+        })
+    }
+
+    fn record(from: str, to: str) -> bool {
+        let key: str = "${from}->${to}"
+        std.sync.Shared.with_mutex<MtRenameState, bool>(state, |mut s: MtRenameState| -> bool {
+            s.log.push(key.clone())
+            s.blocked.contains(key.clone())
+        })
+    }
+
+    fn record_exists(path: str) -> bool {
+        let key: str = path.clone()
+        std.sync.Shared.with_mutex<MtRenameState, bool>(state, |mut s: MtRenameState| -> bool {
+            s.blocked_exists.contains(key.clone())
+        })
+    }
+
+    fn record_remove_tree(path: str) -> bool {
+        let key: str = path.clone()
+        std.sync.Shared.with_mutex<MtRenameState, bool>(state, |mut s: MtRenameState| -> bool {
+            s.blocked_remove_tree.len() > 0u64 && s.blocked_remove_tree == key.clone()
+        })
+    }
+
+    fn remove_tree_drop() -> str {
+        std.sync.Shared.with_mutex<MtRenameState, str>(state, |mut s: MtRenameState| -> str {
+            s.remove_tree_drop.clone()
+        })
+    }
+
+    fn log() -> Vec<str> {
+        std.sync.Shared.with_mutex<MtRenameState, Vec<str>>(state, |mut s: MtRenameState| -> Vec<str> {
+            s.log.clone()
+        })
+    }
+
+    fn record_xcodebuild() {
+        std.sync.Shared.with_mutex<MtRenameState, ()>(state, |mut s: MtRenameState| {
+            s.xcodebuild_runs += 1u64
+        })
+    }
+
+    fn xcodebuild_runs() -> u64 {
+        std.sync.Shared.with_mutex<MtRenameState, u64>(state, |mut s: MtRenameState| -> u64 {
+            s.xcodebuild_runs
+        })
+    }
+
+    fn set_header_mode(mode: PackHeaderMode) {
+        std.sync.Shared.with_mutex(state, { mut s => s.header_mode = mode })
+    }
+
+    fn header_mode() -> PackHeaderMode {
+        std.sync.Shared.with_mutex(state, { s => s.header_mode })
+    }
+}
+
+priv layer MtRenameFs: std.sys.Fs needs { std.sys.Fs, MtRenameCtrl } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if MtRenameCtrl.record(from.clone(), to.clone()) {
+            fail std.sys.io(std.sys.IoKind.Denied, to)
+        }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        if MtRenameCtrl.record_exists(path.clone()) {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.exists(path)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if MtRenameCtrl.record_remove_tree(path.clone()) {
+            let drop_path: str = MtRenameCtrl.remove_tree_drop()
+            if drop_path.len() > 0u64 {
+                std.sys.Fs.remove(drop_path)?
+            }
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.remove_tree(path)?
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
+    ..
+}
+
+priv fn mt_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir_of(path.clone()))?
+    std.sys.write_text(path, text)?
+}
+
+priv fn mt_publish_err(target: str, stage: str, rels: Vec<str>, backup: str) -> str needs { std.sys.Fs } {
+    try {
+        publish_entries(target, stage, rels, backup)?
+        ""
+    } catch {
+        Fault { why, .. } => why,
+    }
+}
+
+priv fn mt_seed_pair() needs { std.sys.Fs } fails { std.sys.IoError } {
+    mt_write("/pkg/Sources/Demo/A.swift", "old-a")?
+    mt_write("/pkg/Package.swift", "old-pkg")?
+    mt_write("/stage/Sources/Demo/A.swift", "new-a")?
+    mt_write("/stage/Package.swift", "new-pkg")?
+}
+
+priv fn mt_demo_header() -> str { "int demo_ok(void);\n" }
+
+priv fn mt_demo_map() -> str { "module CDemo {\nheader \"Demo.h\"\nexport *\n}\n" }
+
+priv fn mt_seed_pack() needs { std.sys.Fs } fails { std.sys.IoError } {
+    mt_write("/headers/Demo.h", mt_demo_header())?
+    mt_write("/headers/module.modulemap", mt_demo_map())?
+    mt_write("/libs/libDemo.a", "stub-archive")?
+    mt_write("/out/Artifacts/CDemo.xcframework/Info.plist", "old-framework")?
+}
+
+priv layer MtPackProc: std.sys.Process needs { std.sys.Fs, MtRenameCtrl } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "/usr/bin/lipo" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "Non-fat file: libDemo.a is architecture: arm64\n",
+                stderr: "",
+            }
+        }
+        if cmd.program == "/usr/bin/otool" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "  platform 1\n  minos 15.0\n",
+                stderr: "",
+            }
+        }
+        if cmd.program == "/usr/bin/xcodebuild" {
+            MtRenameCtrl.record_xcodebuild()
+            let staging_out = ""
+            let headers_in = ""
+            let i: u64 = 0
+            while i + 1 < cmd.args.len() {
+                if cmd.args[i] == "-output" { staging_out = cmd.args[i + 1].clone() }
+                if cmd.args[i] == "-headers" { headers_in = cmd.args[i + 1].clone() }
+                i += 1
+            }
+            if staging_out.len() == 0 || headers_in.len() == 0 {
+                fail std.sys.io(.Invalid, cmd.program)
+            }
+            let out_headers = "${staging_out}/macos-arm64/Headers"
+            mt_write("${staging_out}/Info.plist", "<plist><string>macos-arm64</string><string>arm64</string></plist>")?
+            mt_write("${staging_out}/macos-arm64/libDemo.a", "stub-archive")?
+            try {
+                d_copy_tree(headers_in, out_headers)?
+            } catch {
+                Fault { .. } => fail std.sys.io(.Invalid, cmd.program),
+            }
+            match MtRenameCtrl.header_mode() {
+                .CopyInput => {}
+                .LeakTopMap => mt_write("${out_headers}/module.modulemap", mt_demo_map())?
+                .LeakNestedFile => mt_write("${out_headers}/CDemo/extra.h", "// extra\n")?
+            }
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "",
+                stderr: "",
+            }
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, cmd.program.clone())
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/test" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv fn mt_pack_err(module: str, out: str, headers: str, slices: Vec<Slice>) -> str needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let _ = create_xcframework(module, out, headers, slices)?
+        ""
+    } catch {
+        Fault { why, .. } => why,
+    }
+}
+
+test "publish_entries rolls back cleanly when moving a later entry aside fails" {
+    provide { std.sys.MemFs, MtRenameStore } {
+        mt_seed_pair()?
+        MtRenameCtrl.block("/pkg/Package.swift", "/bak/Package.swift")
+        let why: str = provide { MtRenameFs } {
+            mt_publish_err("/pkg", "/stage", ["Sources/Demo", "Package.swift"], "/bak")
+        }
+        assert why == "cannot move the previous `/pkg/Package.swift` aside; the previous package is unchanged"
+        assert !why.contains("rollback incomplete")
+        assert std.sys.Fs.read_text("/pkg/Sources/Demo/A.swift")? == "old-a"
+        assert std.sys.Fs.read_text("/pkg/Package.swift")? == "old-pkg"
+        assert std.sys.Fs.read_text("/stage/Sources/Demo/A.swift")? == "new-a"
+        assert std.sys.Fs.read_text("/stage/Package.swift")? == "new-pkg"
+        assert !std.sys.Fs.exists("/bak/Sources/Demo")? && !std.sys.Fs.exists("/bak/Package.swift")?
+    }
+}
+
+test "publish_entries rolls back cleanly when installing a later entry fails" {
+    provide { std.sys.MemFs, MtRenameStore } {
+        mt_seed_pair()?
+        MtRenameCtrl.block("/stage/Package.swift", "/pkg/Package.swift")
+        let why: str = provide { MtRenameFs } {
+            mt_publish_err("/pkg", "/stage", ["Sources/Demo", "Package.swift"], "/bak")
+        }
+        assert why == "cannot install `/pkg/Package.swift`; the previous package is restored"
+        assert !why.contains("rollback incomplete")
+        assert std.sys.Fs.read_text("/pkg/Sources/Demo/A.swift")? == "old-a"
+        assert std.sys.Fs.read_text("/pkg/Package.swift")? == "old-pkg"
+        assert std.sys.Fs.read_text("/stage/Sources/Demo/A.swift")? == "new-a"
+        assert std.sys.Fs.read_text("/stage/Package.swift")? == "new-pkg"
+        assert !std.sys.Fs.exists("/bak/Sources/Demo")? && !std.sys.Fs.exists("/bak/Package.swift")?
+    }
+}
+
+test "publish_entries reports incomplete rollback when returning an installed entry fails" {
+    provide { std.sys.MemFs, MtRenameStore } {
+        mt_write("/pkg/b", "old-b")?
+        mt_write("/stage/a", "new-a")?
+        mt_write("/stage/b", "new-b")?
+        MtRenameCtrl.block("/stage/b", "/pkg/b")
+        MtRenameCtrl.block("/pkg/a", "/stage/a")
+        let why: str = provide { MtRenameFs } {
+            mt_publish_err("/pkg", "/stage", ["a", "b"], "/bak")
+        }
+        assert why.contains("cannot install `/pkg/b`")
+        assert why.contains("rollback incomplete")
+        assert why.contains("could not return `/pkg/a` to `/stage/a`: Permission denied")
+        assert why.contains("backup left at `/bak`")
+        assert !why.contains("the previous package is restored") && !why.contains("could not restore")
+        assert std.sys.Fs.read_text("/pkg/a")? == "new-a" && !std.sys.Fs.exists("/stage/a")?
+        assert std.sys.Fs.read_text("/pkg/b")? == "old-b" && std.sys.Fs.read_text("/stage/b")? == "new-b"
+        assert !std.sys.Fs.exists("/bak/b")?
+    }
+}
+
+test "publish_entries reports incomplete rollback when restoring a backed-up entry fails" {
+    provide { std.sys.MemFs, MtRenameStore } {
+        mt_write("/pkg/a", "old-a")?
+        mt_write("/pkg/b", "old-b")?
+        mt_write("/stage/a", "new-a")?
+        mt_write("/stage/b", "new-b")?
+        MtRenameCtrl.block("/pkg/b", "/bak/b")
+        MtRenameCtrl.block("/bak/a", "/pkg/a")
+        let why: str = provide { MtRenameFs } {
+            mt_publish_err("/pkg", "/stage", ["a", "b"], "/bak")
+        }
+        assert why.contains("cannot move the previous `/pkg/b` aside")
+        assert why.contains("rollback incomplete")
+        assert why.contains("could not restore `/bak/a` to `/pkg/a`: Permission denied")
+        assert why.contains("backup left at `/bak`")
+        assert !why.contains("the previous package is unchanged") && !why.contains("could not return")
+        assert !std.sys.Fs.exists("/pkg/a")? && std.sys.Fs.read_text("/bak/a")? == "old-a"
+        assert std.sys.Fs.read_text("/stage/a")? == "new-a"
+        assert std.sys.Fs.read_text("/pkg/b")? == "old-b" && std.sys.Fs.read_text("/stage/b")? == "new-b"
+    }
+}
+
+test "publish_entries continues remaining reverse renames after a rollback rename fails" {
+    provide { std.sys.MemFs, MtRenameStore } {
+        mt_write("/pkg/a", "old-a")?
+        mt_write("/pkg/b", "old-b")?
+        mt_write("/pkg/c", "old-c")?
+        mt_write("/stage/a", "new-a")?
+        mt_write("/stage/b", "new-b")?
+        mt_write("/stage/c", "new-c")?
+        MtRenameCtrl.block("/stage/c", "/pkg/c")
+        MtRenameCtrl.block("/pkg/b", "/stage/b")
+        MtRenameCtrl.block("/bak/b", "/pkg/b")
+        let why: str = provide { MtRenameFs } {
+            mt_publish_err("/pkg", "/stage", ["a", "b", "c"], "/bak")
+        }
+        assert why.contains("cannot install `/pkg/c`")
+        assert why.contains("rollback incomplete")
+        assert why.contains("could not return `/pkg/b` to `/stage/b`: Permission denied; could not restore `/bak/b` to `/pkg/b`: Permission denied")
+        assert why.contains("backup left at `/bak`")
+        let log: Vec<str> = MtRenameCtrl.log()
+        assert log.len() == 11u64
+        assert log[6] == "/pkg/b->/stage/b"
+        assert log[7] == "/pkg/a->/stage/a"
+        assert log[8] == "/bak/c->/pkg/c"
+        assert log[9] == "/bak/b->/pkg/b"
+        assert log[10] == "/bak/a->/pkg/a"
+        assert std.sys.Fs.read_text("/pkg/a")? == "old-a" && std.sys.Fs.read_text("/stage/a")? == "new-a" && !std.sys.Fs.exists("/bak/a")?
+        assert std.sys.Fs.read_text("/pkg/b")? == "new-b" && !std.sys.Fs.exists("/stage/b")? && std.sys.Fs.read_text("/bak/b")? == "old-b"
+        assert std.sys.Fs.read_text("/pkg/c")? == "old-c" && std.sys.Fs.read_text("/stage/c")? == "new-c" && !std.sys.Fs.exists("/bak/c")?
+    }
+}
+
+test "publish_entries rolls back when probing staged Package.swift fails after the first install" {
+    provide { std.sys.MemFs, MtRenameStore } {
+        mt_seed_pair()?
+        MtRenameCtrl.block_exists("/stage/Package.swift")
+        let why: str = provide { MtRenameFs } {
+            mt_publish_err("/pkg", "/stage", ["Sources/Demo", "Package.swift"], "/bak")
+        }
+        assert why == "cannot inspect staged `/stage/Package.swift`: Permission denied; the previous package is restored"
+        assert !why.contains("rollback incomplete")
+        let log: Vec<str> = MtRenameCtrl.log()
+        assert log.len() == 4u64
+        assert log[0u64] == "/pkg/Sources/Demo->/bak/Sources/Demo"
+        assert log[1u64] == "/stage/Sources/Demo->/pkg/Sources/Demo"
+        assert log[2u64] == "/pkg/Sources/Demo->/stage/Sources/Demo"
+        assert log[3u64] == "/bak/Sources/Demo->/pkg/Sources/Demo"
+        assert std.sys.Fs.read_text("/pkg/Sources/Demo/A.swift")? == "old-a"
+        assert std.sys.Fs.read_text("/pkg/Package.swift")? == "old-pkg"
+        assert std.sys.Fs.read_text("/stage/Sources/Demo/A.swift")? == "new-a"
+        assert std.sys.Fs.read_text("/stage/Package.swift")? == "new-pkg"
+        assert !std.sys.Fs.exists("/bak/Sources/Demo")? && !std.sys.Fs.exists("/bak/Package.swift")?
+    }
+}
+
+test "publish_entries rolls back when a listed staged entry is missing or probing the target fails" {
+    provide { std.sys.MemFs, MtRenameStore } {
+        mt_seed_pair()?
+        std.sys.Fs.remove("/stage/Package.swift")?
+        let why_missing: str = provide { MtRenameFs } {
+            mt_publish_err("/pkg", "/stage", ["Sources/Demo", "Package.swift"], "/bak")
+        }
+        assert why_missing == "missing staged entry `/stage/Package.swift`; the previous package is restored"
+        assert std.sys.Fs.read_text("/pkg/Sources/Demo/A.swift")? == "old-a"
+        assert std.sys.Fs.read_text("/pkg/Package.swift")? == "old-pkg"
+        assert std.sys.Fs.read_text("/stage/Sources/Demo/A.swift")? == "new-a"
+        assert !std.sys.Fs.exists("/bak/Sources/Demo")?
+    }
+    provide { std.sys.MemFs, MtRenameStore } {
+        mt_seed_pair()?
+        MtRenameCtrl.block_exists("/pkg/Package.swift")
+        let why_dst: str = provide { MtRenameFs } {
+            mt_publish_err("/pkg", "/stage", ["Sources/Demo", "Package.swift"], "/bak")
+        }
+        assert why_dst == "cannot inspect `/pkg/Package.swift`: Permission denied; the previous package is restored"
+        assert std.sys.Fs.read_text("/pkg/Sources/Demo/A.swift")? == "old-a"
+        assert std.sys.Fs.read_text("/pkg/Package.swift")? == "old-pkg"
+        assert std.sys.Fs.read_text("/stage/Sources/Demo/A.swift")? == "new-a"
+        assert std.sys.Fs.read_text("/stage/Package.swift")? == "new-pkg"
+        assert !std.sys.Fs.exists("/bak/Sources/Demo")? && !std.sys.Fs.exists("/bak/Package.swift")?
+    }
+}
+
+test "create_xcframework reports failed restore and preserves unrecovered backup across retries" {
+    provide { std.sys.MemFs, MtRenameStore } {
+        mt_seed_pack()?
+        let target: str = "/out/Artifacts/CDemo.xcframework"
+        let staging: str = "/out/Artifacts/.CDemo.staging.xcframework"
+        let backup: str = "/out/Artifacts/.CDemo.backup.xcframework"
+        let slices: Vec<Slice> = [Slice { label: "macos-arm64", path: "/libs/libDemo.a" }]
+        MtRenameCtrl.block(staging.clone(), target.clone())
+        MtRenameCtrl.block(backup.clone(), target.clone())
+        let why1: str = provide { MtPackProc } {
+            provide { MtRenameFs } {
+                mt_pack_err("Demo", "/out", "/headers", slices.clone())
+            }
+        }
+        assert why1.contains("cannot install `${target}`: Permission denied")
+        assert why1.contains("rollback incomplete")
+        assert why1.contains("could not restore `${backup}` to `${target}`: Permission denied")
+        assert why1.contains("backup left at `${backup}`")
+        assert MtRenameCtrl.xcodebuild_runs() == 1u64
+        assert !std.sys.Fs.exists(target.clone())?
+        assert !std.sys.Fs.exists(staging.clone())?
+        assert !std.sys.Fs.exists("/out/Artifacts/.CDemo.staging.headers")?
+        assert std.sys.Fs.read_text("${backup}/Info.plist")? == "old-framework"
+
+        MtRenameCtrl.unblock_all()
+        let why2: str = provide { MtPackProc } {
+            provide { MtRenameFs } {
+                mt_pack_err("Demo", "/out", "/headers", slices.clone())
+            }
+        }
+        assert why2.contains("unrecovered backup")
+        assert why2.contains(backup.clone())
+        assert MtRenameCtrl.xcodebuild_runs() == 1u64
+        assert !std.sys.Fs.exists(target.clone())?
+        assert std.sys.Fs.read_text("${backup}/Info.plist")? == "old-framework"
+
+        std.sys.Fs.rename(backup.clone(), target.clone())?
+        assert std.sys.Fs.read_text("${target}/Info.plist")? == "old-framework"
+        let why3: str = provide { MtPackProc } {
+            provide { MtRenameFs } {
+                mt_pack_err("Demo", "/out", "/headers", slices.clone())
+            }
+        }
+        assert why3 == ""
+        assert MtRenameCtrl.xcodebuild_runs() == 2u64
+        let new_plist: str = std.sys.Fs.read_text("${target}/Info.plist")?
+        assert new_plist.contains("<string>macos-arm64</string>")
+        assert !std.sys.Fs.exists(backup.clone())?
+    }
+}
+
+test "create_xcframework preserves valid target and partial backup remnant without advising restore" {
+    provide { std.sys.MemFs, MtRenameStore } {
+        mt_seed_pack()?
+        let target: str = "/out/Artifacts/CDemo.xcframework"
+        let backup: str = "/out/Artifacts/.CDemo.backup.xcframework"
+        let aside: str = "/out/Artifacts/CDemo.backup.aside"
+        let slices: Vec<Slice> = [Slice { label: "macos-arm64", path: "/libs/libDemo.a" }]
+        mt_write("${target}/macos-arm64/libDemo.a", "old-archive")?
+        MtRenameCtrl.block_remove_tree(backup.clone(), "${backup}/Info.plist")
+        let why1: str = provide { MtPackProc } {
+            provide { MtRenameFs } {
+                mt_pack_err("Demo", "/out", "/headers", slices.clone())
+            }
+        }
+        assert why1 == ""
+        assert MtRenameCtrl.xcodebuild_runs() == 1u64
+        let installed_plist: str = std.sys.Fs.read_text("${target}/Info.plist")?
+        assert installed_plist.contains("<string>macos-arm64</string>")
+        assert std.sys.Fs.read_text("${target}/macos-arm64/libDemo.a")? == "stub-archive"
+        assert std.sys.Fs.exists(backup.clone())?
+        assert !std.sys.Fs.exists("${backup}/Info.plist")?
+        assert std.sys.Fs.read_text("${backup}/macos-arm64/libDemo.a")? == "old-archive"
+
+        MtRenameCtrl.unblock_all()
+        let why2: str = provide { MtPackProc } {
+            provide { MtRenameFs } {
+                mt_pack_err("Demo", "/out", "/headers", slices.clone())
+            }
+        }
+        assert why2.contains("leftover backup")
+        assert why2.contains(backup.clone())
+        assert why2.contains(target.clone())
+        assert why2.contains("inspect `${target}`")
+        assert why2.contains("move `${backup}` aside")
+        assert !why2.contains("restore")
+        assert !why2.contains("Restore")
+        assert !why2.contains("unrecovered")
+        assert MtRenameCtrl.xcodebuild_runs() == 1u64
+        assert std.sys.Fs.read_text("${target}/Info.plist")? == installed_plist
+        assert std.sys.Fs.read_text("${target}/macos-arm64/libDemo.a")? == "stub-archive"
+        assert std.sys.Fs.exists(backup.clone())?
+        assert !std.sys.Fs.exists("${backup}/Info.plist")?
+        assert std.sys.Fs.read_text("${backup}/macos-arm64/libDemo.a")? == "old-archive"
+
+        MtRenameCtrl.block_exists(target.clone())
+        let why_probe: str = provide { MtPackProc } {
+            provide { MtRenameFs } {
+                mt_pack_err("Demo", "/out", "/headers", slices.clone())
+            }
+        }
+        assert why_probe.contains("cannot inspect `${target}` while backup exists at `${backup}`: Permission denied")
+        assert !why_probe.contains("restore")
+        assert !why_probe.contains("Restore")
+        assert !why_probe.contains("unrecovered")
+        assert MtRenameCtrl.xcodebuild_runs() == 1u64
+
+        MtRenameCtrl.unblock_all()
+        std.sys.Fs.rename(backup.clone(), aside.clone())?
+        let why3: str = provide { MtPackProc } {
+            provide { MtRenameFs } {
+                mt_pack_err("Demo", "/out", "/headers", slices.clone())
+            }
+        }
+        assert why3 == ""
+        assert MtRenameCtrl.xcodebuild_runs() == 2u64
+        assert !std.sys.Fs.exists(backup.clone())?
+        assert std.sys.Fs.read_text("${target}/Info.plist")? == installed_plist
+        assert std.sys.Fs.read_text("${aside}/macos-arm64/libDemo.a")? == "old-archive"
+    }
+}
+
+test "create_xcframework nests headers under the C module directory and drops staging" {
+    provide { std.sys.MemFs, MtRenameStore } {
+        mt_seed_pack()?
+        mt_write("/headers/stray.txt", "ignore")?
+        mt_write("/out/Artifacts/.CDemo.staging.headers/stale.txt", "old")?
+        let slices: Vec<Slice> = [Slice { label: "macos-arm64", path: "/libs/libDemo.a" }]
+        let why = provide { MtPackProc } {
+            provide { MtRenameFs } {
+                mt_pack_err("Demo", "/out", "/headers", slices)
+            }
+        }
+        let hdr = "/out/Artifacts/CDemo.xcframework/macos-arm64/Headers"
+        assert why == ""
+        assert std.sys.Fs.read_text("${hdr}/CDemo/Demo.h")? == mt_demo_header()
+        assert std.sys.Fs.read_text("${hdr}/CDemo/module.modulemap")? == mt_demo_map()
+        assert !std.sys.Fs.exists("${hdr}/Demo.h")?
+        assert !std.sys.Fs.exists("${hdr}/module.modulemap")?
+        assert !std.sys.Fs.exists("${hdr}/stray.txt")?
+        assert !std.sys.Fs.exists("${hdr}/CDemo/stray.txt")?
+        assert !std.sys.Fs.exists("${hdr}/stale.txt")?
+        assert !std.sys.Fs.exists("/out/Artifacts/.CDemo.staging.headers")?
+    }
+}
+
+test "create_xcframework rejects unexpected top-level and nested header entries" {
+    provide { std.sys.MemFs, MtRenameStore } {
+        mt_seed_pack()?
+        let slices: Vec<Slice> = [Slice { label: "macos-arm64", path: "/libs/libDemo.a" }]
+        let plist = "/out/Artifacts/CDemo.xcframework/Info.plist"
+        MtRenameCtrl.set_header_mode(.LeakTopMap)
+        let why_top = provide { MtPackProc } {
+            provide { MtRenameFs } { mt_pack_err("Demo", "/out", "/headers", slices) }
+        }
+        assert why_top.contains("unexpected `Headers/module.modulemap`")
+        assert !std.sys.Fs.exists("/out/Artifacts/.CDemo.staging.xcframework")?
+        assert !std.sys.Fs.exists("/out/Artifacts/.CDemo.staging.headers")?
+        assert std.sys.Fs.read_text(plist)? == "old-framework"
+
+        MtRenameCtrl.set_header_mode(.LeakNestedFile)
+        let why_nested = provide { MtPackProc } {
+            provide { MtRenameFs } { mt_pack_err("Demo", "/out", "/headers", slices) }
+        }
+        assert why_nested.contains("unexpected `Headers/CDemo/extra.h`")
+        assert !std.sys.Fs.exists("/out/Artifacts/.CDemo.staging.xcframework")?
+        assert !std.sys.Fs.exists("/out/Artifacts/.CDemo.staging.headers")?
+        assert std.sys.Fs.read_text(plist)? == "old-framework"
+    }
+}
+
+priv layer MtBrokenPipeStdio: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { fail std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, path: "<stdout>" } }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv layer MtFullStdio: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 28i32 }, path: "<stdout>" } }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "write_stdout treats BrokenPipe as quiet stop and fails on other IoErrors" {
+    let bp_ok: bool = provide { MtBrokenPipeStdio } { write_stdout("hi\n") }
+    assert bp_ok
+    let full_ok: bool = provide { MtFullStdio } { write_stdout("hi\n") }
+    assert !full_ok
+}
+
+priv layer GenRenameBlockFs(out_abs: str, block_restore: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let pkg_dst: str = "${out_abs}/Package.swift"
+        let prev_prefix: str = "${out_abs}/.blood-swift-previous"
+        let cdemo_dst: str = "${out_abs}/Sources/CDemo"
+        if from == pkg_dst && to.starts_with(prev_prefix) {
+            fail std.sys.io(std.sys.IoKind.Denied, to)
+        }
+        if block_restore && from.starts_with(prev_prefix) && from.ends_with("/Sources/CDemo") && to == cdemo_dst {
+            fail std.sys.io(std.sys.IoKind.Denied, to)
+        }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+priv fn list_backup_dirs(out_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    for e in std.sys.Fs.list(out_dir)? {
+        if e.name.contains("blood-swift-previous") { found.push(e.name.clone()) }
+    }
+    found
+}
+
+priv fn has_stage_dir(out_dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(out_dir)? {
+        if e.name.contains("blood-swift-stage") { return true }
+    }
+    false
+}
+
+priv layer GenStderrStdio(err_buf: std.sync.Shared<std.sync.Mutex<str>>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn eprintln(s: str) {
+        let line: str = s.clone()
+        std.sync.Shared.with_mutex<str, ()>(err_buf, |mut buf: str| {
+            buf.push(line)
+            buf.push("\n")
+        })
+    }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn take_shared_str(move buf: std.sync.Shared<std.sync.Mutex<str>>) -> str {
+    let out: str = std.sync.Shared.with_mutex<str, str>(buf, |mut s: str| -> str { s.clone() })
+    std.sync.Shared.release_mutex<str>(move buf)
+    out
+}
+
+test "cmd_generate removes backup dir on clean rollback and preserves it on incomplete rollback" {
+    if std.os.windows() { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let tmp_base: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let root: str = std.os.temp_dir(tmp_base, "blood-swift-gen-test")?
+        defer { cleanup_dir(root) }
+        let schema_path: str = "${root}/demo.binding"
+        let header_path: str = "${root}/demo.h"
+        let out_clean: str = "${root}/out-clean"
+        let out_dirty: str = "${root}/out-dirty"
+        mt_write(schema_path, DEMO)?
+        mt_write(header_path, HEADER_TEXT)?
+
+        mt_write("${out_clean}/Sources/CDemo/old.txt", "old-c")?
+        mt_write("${out_clean}/Package.swift", "old-pkg")?
+        let out_clean_abs: str = resolve_or(out_clean)
+        let opts_clean: GenerateOpts = GenerateOpts {
+            schema: schema_path.clone(),
+            header: header_path.clone(),
+            out: out_clean.clone(),
+            dylib: .None,
+            release: true,
+            tests: .None,
+            platforms: .None,
+        }
+        let err_clean_buf: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+        let rc_clean: u8 = provide { GenStderrStdio(err_clean_buf), GenRenameBlockFs(out_clean_abs, false) } {
+            cmd_generate(opts_clean)
+        }
+        let err_clean: str = take_shared_str(move err_clean_buf)
+        assert rc_clean == 1u8
+        assert err_clean.contains("cannot move the previous") && !err_clean.contains("rollback incomplete")
+        assert list_backup_dirs(out_clean)?.len() == 0u64
+        assert !has_stage_dir(out_clean)?
+        assert std.sys.Fs.read_text("${out_clean}/Sources/CDemo/old.txt")? == "old-c"
+        assert std.sys.Fs.read_text("${out_clean}/Package.swift")? == "old-pkg"
+
+        mt_write("${out_dirty}/Sources/CDemo/old.txt", "old-c")?
+        mt_write("${out_dirty}/Package.swift", "old-pkg")?
+        let out_dirty_abs: str = resolve_or(out_dirty)
+        let opts_dirty: GenerateOpts = GenerateOpts {
+            schema: schema_path,
+            header: header_path,
+            out: out_dirty.clone(),
+            dylib: .None,
+            release: true,
+            tests: .None,
+            platforms: .None,
+        }
+        let err_dirty_buf: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+        let rc_dirty: u8 = provide { GenStderrStdio(err_dirty_buf), GenRenameBlockFs(out_dirty_abs, true) } {
+            cmd_generate(opts_dirty)
+        }
+        let err_dirty: str = take_shared_str(move err_dirty_buf)
+        assert rc_dirty == 1u8
+        assert err_dirty.contains("rollback incomplete") && err_dirty.contains("backup left at")
+        let backups: Vec<str> = list_backup_dirs(out_dirty)?
+        assert backups.len() == 1u64
+        assert !has_stage_dir(out_dirty)?
+        assert std.sys.Fs.read_text("${out_dirty}/${backups[0u64]}/Sources/CDemo/old.txt")? == "old-c"
+    }
+}
+
+test "create_xcframework rejects invalid module names before touching headers or out" {
+    provide { std.sys.MemFs, MtRenameStore } {
+        mt_write("/headers/module.modulemap", "module C../Escape {\nheader \"../Escape.h\"\nexport *\n}\n")?
+        mt_write("/Escape.h", mt_demo_header())?
+        mt_write("/libs/libDemo.a", "stub-archive")?
+        let slices: Vec<Slice> = [Slice { label: "macos-arm64", path: "/libs/libDemo.a" }]
+        let bad_names: Vec<str> = [
+            "", "demo", "Demo/Sub", "Demo\\Sub", "../Escape", "Demo/..", "..", "Demo.Sub",
+        ]
+        for name in bad_names {
+            let why: str = provide { MtPackProc } {
+                mt_pack_err(name, "/out", "/headers", slices)
+            }
+            assert why.contains("`module`:") && why.contains("UpperCamel")
+            assert !why.contains("module.modulemap")
+        }
+        let kw_why: str = provide { MtPackProc } {
+            mt_pack_err("Self", "/out", "/headers", slices)
+        }
+        assert kw_why.contains("`module`:") && !kw_why.contains("module.modulemap")
+        let ok_why: str = provide { MtPackProc } {
+            mt_pack_err("Demo", "/out", "/missing", [])
+        }
+        assert ok_why.contains("no readable module.modulemap")
+        assert MtRenameCtrl.xcodebuild_runs() == 0u64
+        assert !std.sys.Fs.exists("/out")?
+    }
+}

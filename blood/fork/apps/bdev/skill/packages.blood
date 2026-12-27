@@ -1,0 +1,544 @@
+/// First-party package catalog loader and Markdown router generator.
+///
+/// CLI: `blood-dev gen-packages [--root DIR] [--check] [--out PATH] [--data-out PATH]`.
+///
+/// Reads `pkg/README.md` (categories, `(early)` markers, and 1-line summaries) together with every
+/// non-hidden `pkg/**/package.blood` (parsed strictly by `kaizen_parse_manifest` for `name`, `caps`,
+/// and `ffi`). Row loading (`pkg_catalog_load`) stays separate from Markdown rendering
+/// (`pkg_catalog_render_md`), and `PKG_CATALOG_EXCLUDED` / `pkg_parse_readme_rows` are shared with
+/// `apps/bdev/kaizen/docs_drift.blood` (check 18).
+namespace bdev
+
+/// Source index providing categories, `(early)` markers, and 1-line summaries.
+priv const PKG_README_REL: str = "pkg/README.md"
+
+/// Default generated Markdown router path, relative to the repository root.
+priv const PKG_OUT_REL: str = "skills/blood/references/packages.md"
+
+/// Default generated embedded Blood catalog path, relative to the repository root.
+priv const PKG_DATA_OUT_REL: str = "compiler/drive/packages/catalog_data.blood"
+
+/// Test-only and demo packages excluded from `pkg/README.md` (matches `tools/kaizen-check` check 18).
+priv const PKG_CATALOG_EXCLUDED: [str; 3] = [
+    "abi.export_tests",
+    "bsqlite.acid",
+    "ui.examples",
+]
+
+/// Maximum directory depth walked below `pkg/`.
+priv const PKG_WALK_MAX_DEPTH: u64 = 16u64
+
+/// Maximum byte size accepted for `pkg/README.md` and each `pkg/**/package.blood`.
+priv const PKG_FILE_MAX_BYTES: u64 = 1_048_576u64
+
+/// One public first-party package loaded from `pkg/README.md` and its `package.blood`.
+priv struct PkgCatalogRow {
+    priv name: str,
+    priv category: str,
+    priv early: bool,
+    priv summary: str,
+    priv caps: Vec<str>,
+    priv has_ffi: bool,
+    priv external: bool,
+}
+
+/// One parsed entry from a `- `a`, `b` (early): summary` line in `pkg/README.md`.
+priv struct PkgReadmeEntry {
+    priv name: str,
+    priv category: str,
+    priv early: bool,
+    priv summary: str,
+}
+
+/// One parsed `pkg/**/package.blood` manifest.
+priv struct PkgManifestEntry {
+    priv name: str,
+    priv rel_file: str,
+    priv caps: Option<Vec<str>>,
+    priv has_ffi: bool,
+}
+
+/// Whether `name` is a test-only or demo package excluded from `pkg/README.md`.
+priv fn pkg_catalog_is_excluded(name: str) -> bool {
+    ci_vec_contains(PKG_CATALOG_EXCLUDED, name)
+}
+
+/// Shared check-18 / `gen-packages` message for a manifest missing from `pkg/README.md`.
+priv fn pkg_readme_missing_row_msg(name: str) -> str {
+    "${PKG_README_REL}: no row for package ${name}"
+}
+
+/// Shared check-18 / `gen-packages` message for a `pkg/README.md` row with no manifest.
+priv fn pkg_readme_unknown_pkg_msg(name: str) -> str {
+    "${PKG_README_REL}: no package ${name}"
+}
+
+/// Reads a regular non-symlink UTF-8 file bounded to `PKG_FILE_MAX_BYTES`, failing closed on
+/// symlinks, non-files, oversized inputs, and invalid UTF-8.
+priv fn pkg_read_regular_text(path: str, label: str) -> Result<str, str> needs { std.sys.Fs } {
+    let esc_label: str = bdev_escape_path(label)
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("gen-packages: ${esc_label}: ${kind}"),
+    }
+    if st.kind is std.sys.FileKind.Symlink {
+        return .Err("gen-packages: ${esc_label}: symlink not allowed")
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return .Err("gen-packages: ${esc_label}: not a regular file")
+    }
+    if st.len > PKG_FILE_MAX_BYTES {
+        return .Err("gen-packages: ${esc_label}: exceeds ${PKG_FILE_MAX_BYTES} bytes")
+    }
+    try {
+        .Ok(bdev_read_regular_utf8_nofollow(path, PKG_FILE_MAX_BYTES)?)
+    } catch {
+        BdevReadUtf8Error.Io { kind } => .Err("gen-packages: ${esc_label}: ${kind}"),
+        BdevReadUtf8Error.NotUtf8 { .. } => .Err("gen-packages: ${esc_label}: not UTF-8"),
+    }
+}
+
+/// Parses `pkg/README.md` into ordered `(category, name, early, summary)` entries.
+/// When `strict` is `false` (check 18), rows before any `## ` heading and empty summaries are kept,
+/// and duplicate rows are deduplicated without pushing to `errs`.
+priv fn pkg_parse_readme_rows(text: str, strict: bool, mut errs: Vec<str>) -> Vec<PkgReadmeEntry> {
+    let out: Vec<PkgReadmeEntry> = []
+    let seen: Set<str> = Set.new<str>()
+    let category: str = ""
+    let lineno: u64 = 0u64
+    for raw_line in kaizen_raw_lines(text) {
+        lineno += 1u64
+        let n_raw: u64 = raw_line.len()
+        let line: str = if n_raw > 0u64 && raw_line.byte(n_raw - 1u64) == '\r' {
+            raw_line[0u64..n_raw - 1u64].clone()
+        } else {
+            raw_line.clone()
+        }
+        if line.starts_with("## ") {
+            category = line[3u64..line.len()].trim().clone()
+            continue
+        }
+        if !line.starts_with("- `") { continue }
+        let colon: u64 = std.text.find_from(line, ":", 0u64) ?? line.len()
+        if colon >= line.len() { continue }
+        if strict && category.len() == 0u64 {
+            errs.push("gen-packages: ${PKG_README_REL}:${lineno}: package row before any ## heading")
+            continue
+        }
+        let head: str = line[0u64..colon].clone()
+        let summary: str = line[colon + 1u64..line.len()].trim().clone()
+        if strict && summary.len() == 0u64 {
+            errs.push("gen-packages: ${PKG_README_REL}:${lineno}: empty summary")
+            continue
+        }
+        let parts: Vec<str> = head.split("`")
+        if parts.len() % 2u64 == 0u64 {
+            if strict {
+                errs.push("gen-packages: ${PKG_README_REL}:${lineno}: unclosed backtick before ':'")
+                continue
+            }
+        }
+        let last_sep: u64 = parts.len() - 1u64
+        let any_inline_early: bool = false
+        let si: u64 = 2u64
+        while si < last_sep {
+            if parts[si].contains("(early)") { any_inline_early = true }
+            si += 2u64
+        }
+        let group_early: bool = !any_inline_early && parts.len() % 2u64 == 1u64 && parts[last_sep].contains("(early)")
+        let pi: u64 = 1u64
+        let any_name: bool = false
+        while pi < parts.len() {
+            let name: str = parts[pi].clone()
+            if strict && name.len() == 0u64 {
+                errs.push("gen-packages: ${PKG_README_REL}:${lineno}: empty package name")
+            } else if !seen.insert(name.clone()) {
+                any_name = true
+                if strict {
+                    errs.push("gen-packages: ${PKG_README_REL}:${lineno}: duplicate package '${bdev_escape_path(name)}'")
+                }
+            } else {
+                any_name = true
+                let early: bool = group_early || (pi + 1u64 < parts.len() && parts[pi + 1u64].contains("(early)"))
+                out.push(PkgReadmeEntry {
+                    name,
+                    category: category.clone(),
+                    early,
+                    summary: summary.clone(),
+                })
+            }
+            pi += 2u64
+        }
+        if strict && !any_name {
+            errs.push("gen-packages: ${PKG_README_REL}:${lineno}: no package name before ':'")
+        }
+    }
+    out
+}
+
+/// Recursively collects non-hidden `pkg/**/package.blood` directories in sorted order, refusing
+/// symlinked `package.blood` files and skipping other symlinks without following them.
+priv fn pkg_walk_manifests(
+    abs_dir: str,
+    rel_dir: str,
+    depth: u64,
+    mut out: Vec<str>,
+    mut errs: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > PKG_WALK_MAX_DEPTH {
+        errs.push("gen-packages: ${bdev_escape_path(rel_dir)}: directory depth exceeds ${PKG_WALK_MAX_DEPTH}")
+        return
+    }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(abs_dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            errs.push("gen-packages: ${bdev_escape_path(rel_dir)}: ${kind}")
+            return
+        },
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.len() == 0u64 || e.name.byte(0u64) == '.' { continue }
+        names.push(e.name.clone())
+    }
+    names.sort_by(kz_str_order)
+    for name in names {
+        let child_abs: str = "${abs_dir}/${name}"
+        let child_rel: str = "${rel_dir}/${name}"
+        let st: std.sys.Stat = try { std.sys.Fs.stat(child_abs)? } catch {
+            std.sys.IoError { kind, .. } => {
+                errs.push("gen-packages: ${bdev_escape_path(child_rel)}: ${kind}")
+                continue
+            },
+        }
+        match st.kind {
+            std.sys.FileKind.Dir => {
+                pkg_walk_manifests(child_abs, child_rel, depth + 1u64, mut out, mut errs)
+            },
+            std.sys.FileKind.File => {
+                if name == "package.blood" && depth > 0u64 {
+                    out.push(rel_dir.clone())
+                }
+            },
+            std.sys.FileKind.Symlink => {
+                if name == "package.blood" && depth > 0u64 {
+                    errs.push("gen-packages: ${bdev_escape_path(child_rel)}: symlink not allowed")
+                }
+            },
+            _ => {
+                if name == "package.blood" && depth > 0u64 {
+                    errs.push("gen-packages: ${bdev_escape_path(child_rel)}: not a regular file")
+                }
+            },
+        }
+    }
+}
+
+/// Loads and validates the complete first-party package catalog under `root` in `pkg/README.md`
+/// category and row order, enforcing 1:1 parity with non-excluded `pkg/**/package.blood` files
+/// and requiring an explicit `caps:` field on every public package.
+priv fn pkg_catalog_load(root: str) -> Result<Vec<PkgCatalogRow>, Vec<str>> needs { std.sys.Fs } {
+    if root.len() == 0u64 {
+        return .Err(["gen-packages: root must not be empty"])
+    }
+    let pkg_root: str = "${root}/pkg"
+    let pkg_st: std.sys.Stat = try { std.sys.Fs.stat(pkg_root)? } catch {
+        std.sys.IoError { kind, .. } => return .Err(["gen-packages: pkg: ${kind}"]),
+    }
+    if pkg_st.kind is std.sys.FileKind.Symlink {
+        return .Err(["gen-packages: pkg: symlink not allowed"])
+    }
+    if !(pkg_st.kind is std.sys.FileKind.Dir) {
+        return .Err(["gen-packages: pkg: not a directory"])
+    }
+    let readme_text: str = match pkg_read_regular_text("${root}/${PKG_README_REL}", PKG_README_REL) {
+        .Ok(t) => t,
+        .Err(e) => return .Err([e]),
+    }
+
+    let errs: Vec<str> = []
+    let readme_entries: Vec<PkgReadmeEntry> = pkg_parse_readme_rows(readme_text, true, mut errs)
+    let dirs: Vec<str> = []
+    pkg_walk_manifests(pkg_root, "pkg", 0u64, mut dirs, mut errs)
+
+    let manifests: Vec<PkgManifestEntry> = []
+    let by_name: Map<str, u64> = Map.new<str, u64>()
+    for rel_dir in dirs {
+        let rel_file: str = "${rel_dir}/package.blood"
+        let text: str = match pkg_read_regular_text("${root}/${rel_file}", rel_file) {
+            .Ok(t) => t,
+            .Err(e) => { errs.push(e); continue },
+        }
+        let m: KaizenManifest = kaizen_parse_manifest(rel_dir, text)
+        if m.errors.len() > 0u64 {
+            errs.push("gen-packages: ${bdev_escape_diag(m.errors[0u64])}")
+            continue
+        }
+        let esc_file: str = bdev_escape_path(rel_file)
+        let pkg_name: str = match m.name {
+            .Some(n) => n,
+            .None => { errs.push("gen-packages: ${esc_file}: missing package name"); continue },
+        }
+        if !ci_clean_room_valid_pkg_name(pkg_name) {
+            errs.push("gen-packages: ${esc_file}: invalid package name '${bdev_escape_path(pkg_name)}'")
+            continue
+        }
+        if by_name.contains_str(pkg_name) {
+            errs.push("gen-packages: ${esc_file}: duplicate package name '${bdev_escape_path(pkg_name)}'")
+            continue
+        }
+        let idx: u64 = manifests.len()
+        by_name.insert_str_view(pkg_name.clone(), idx)
+        manifests.push(PkgManifestEntry {
+            name: pkg_name,
+            rel_file,
+            caps: m.caps,
+            has_ffi: m.has_ffi,
+        })
+    }
+
+    let matched: Vec<bool> = []
+    for _ in 0u64..manifests.len() { matched.push(false) }
+
+    let rows: Vec<PkgCatalogRow> = []
+    for re in readme_entries {
+        if pkg_catalog_is_excluded(re.name) {
+            errs.push("gen-packages: ${PKG_README_REL}: lists excluded package '${re.name}'")
+            continue
+        }
+        match by_name.get_cloned_str(re.name) {
+            .None => errs.push("gen-packages: ${pkg_readme_unknown_pkg_msg(bdev_escape_path(re.name))}"),
+            .Some(idx) => {
+                matched[idx] = true
+                let me: PkgManifestEntry = manifests[idx]
+                let esc_me_file: str = bdev_escape_path(me.rel_file)
+                let caps: Vec<str> = match me.caps {
+                    .Some(cs) => cs.clone(),
+                    .None => {
+                        errs.push("gen-packages: ${esc_me_file}: missing explicit caps: field (use caps: [] for pure packages)")
+                        continue
+                    },
+                }
+                for c in caps.view_of() {
+                    if c.contains(",") {
+                        errs.push("gen-packages: ${esc_me_file}: capability name contains ',': '${bdev_escape_path(c)}'")
+                    }
+                }
+                let external: bool = !ci_vec_contains(CI_CLEAN_ROOM_NON_EXTERNAL_PKGS, me.name)
+                rows.push(PkgCatalogRow {
+                    name: me.name.clone(),
+                    category: re.category.clone(),
+                    early: re.early,
+                    summary: re.summary.clone(),
+                    caps,
+                    has_ffi: me.has_ffi,
+                    external,
+                })
+            },
+        }
+    }
+
+    for i in 0u64..manifests.len() {
+        if matched[i] { continue }
+        let name: str = manifests[i].name.clone()
+        if !pkg_catalog_is_excluded(name) {
+            errs.push("gen-packages: ${pkg_readme_missing_row_msg(bdev_escape_path(name))}")
+        }
+    }
+
+    if errs.len() > 0u64 { return .Err(errs) }
+    .Ok(rows)
+}
+
+/// Escapes unescaped `|` bytes for a Markdown table cell without double-escaping `\|`.
+priv fn pkg_escape_cell(text: str) -> str {
+    if !text.contains("|") { return text.clone() }
+    let out: str = ""
+    let n: u64 = text.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let slashes: u64 = 0u64
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b == '\\' {
+            slashes += 1u64
+        } else {
+            if b == '|' && slashes % 2u64 == 0u64 {
+                out.push(text[start..i])
+                out.push("\\|")
+                start = i + 1u64
+            }
+            slashes = 0u64
+        }
+        i += 1u64
+    }
+    if start < n { out.push(text[start..n]) }
+    out
+}
+
+/// Shared FFI classification for both `packages.md` and `catalog_data.blood`.
+@derive(Copy, std.Eq)
+priv enum PkgCatalogFfi {
+    Absent,
+    Own,
+    ViaDep,
+}
+
+/// Classifies whether `row` declares its own `ffi:` block, is listed in
+/// `CI_CLEAN_ROOM_FFI_WRAPPER_PKGS` (forwards a dep's `extern service` in `needs`), or neither.
+/// Transitive `Dep { allow_ffi: true }` edges are not parsed by `kaizen_parse_manifest`.
+priv fn pkg_catalog_ffi(row: PkgCatalogRow) -> PkgCatalogFfi {
+    if row.has_ffi {
+        .Own
+    } else if ci_vec_contains(CI_CLEAN_ROOM_FFI_WRAPPER_PKGS, row.name) {
+        .ViaDep
+    } else {
+        .Absent
+    }
+}
+
+/// Formats the `Authority` column for one package row.
+priv fn pkg_format_authority(row: PkgCatalogRow) -> str {
+    let parts: Vec<str> = []
+    for c in row.caps.view_of() {
+        parts.push("`${c}`")
+    }
+    match pkg_catalog_ffi(row) {
+        .Own => parts.push("`ffi`"),
+        .ViaDep => parts.push("`ffi` (via dep)"),
+        .Absent => (),
+    }
+    if parts.len() == 0u64 { "pure" } else { std.text.join(parts, ", ") }
+}
+
+/// Renders `rows` into `skills/blood/references/packages.md`.
+priv fn pkg_catalog_render_md(rows: [PkgCatalogRow]) -> str {
+    let out: str = ""
+    out.push("<!-- Generated by blood-dev gen-packages from pkg/README.md and pkg/**/package.blood;\n")
+    out.push("     edit those sources, then run:\n")
+    out.push("     blood-dev gen-packages --out skills/blood/references/packages.md \\\n")
+    out.push("       --data-out compiler/drive/packages/catalog_data.blood -->\n")
+    out.push("# First-party packages\n\n")
+    out.push("Reuse a package instead of hand-rolling it, even for small helpers:\n\n")
+    out.push("```sh\n")
+    out.push("blood pkg add <name>\n")
+    out.push("blood map '<name>.*' --docs\n")
+    out.push("```\n\n")
+    out.push("When a package needs capabilities, FFI, or transitive grants, `blood pkg add` prints the exact\n")
+    out.push("`--caps`, `--allow-ffi`, and `Grant` lines before modifying files; re-run with those flags\n")
+    out.push("(and run `blood pkg lock` after adding any `Grant`s; see `blood guide packages`).\n")
+    out.push("Inside the Blood workspace itself, add `Dep { name: \"<name>\" }` with no `source`. Packages marked\n")
+    out.push("`early` have had less testing and change more often; packages marked `workspace-only` cannot be\n")
+    out.push("fetched as external `.Blood` dependencies. In the `Authority` column, `ffi` means the package\n")
+    out.push("declares its own `ffi:` block (not transitive `Dep { allow_ffi: true }`), and `ffi (via dep)`\n")
+    out.push("marks a wrapper that forwards a dependency's `extern service` in its `needs`.\n\n")
+    out.push("> **Unaudited crypto and TLS:** `std.crypto`, BLAKE3 in `std.hash`, `bls`, `kzg`, `merkle`,\n")
+    out.push("> `secp256k1`, `tls`, and packages built on them (such as `jwt`) are early pre-alpha and\n")
+    out.push("> unaudited. Do not use them in production.\n\n")
+    out.push("**Already in `std` (no `pkg add`):** `std.Redacted` (secrets), `std.sync.SingleFlight` (in-flight\n")
+    out.push("dedup), `std.tasks` (structured concurrency, `SimClock`; also `std.sim.SimClock`),\n")
+    out.push("`std.sys.Clock.{Test,Fixed}` (deterministic test clocks), `std.sys.MemFs` (in-memory filesystem\n")
+    out.push("for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI parsing),\n")
+    out.push("`std.compress` (gzip, deflate, zstd), `std.json`, `std.url`, `std.SecureMap` (untrusted keys).\n")
+
+    let cur_cat: str = ""
+    for row in rows {
+        if row.category != cur_cat {
+            cur_cat = row.category.clone()
+            out.push("\n## ${cur_cat}\n\n")
+            out.push("| Package | Purpose | Authority |\n")
+            out.push("|---|---|---|\n")
+        }
+        let label: str = "`${pkg_escape_cell(row.name)}`"
+        if row.early && !row.external {
+            label.push(" (early, workspace-only)")
+        } else if row.early {
+            label.push(" (early)")
+        } else if !row.external {
+            label.push(" (workspace-only)")
+        }
+        let purpose: str = pkg_escape_cell(row.summary)
+        let auth: str = pkg_format_authority(row)
+        out.push("| ${label} | ${purpose} | ${auth} |\n")
+    }
+    out
+}
+
+/// Renders `rows` into `compiler/drive/packages/catalog_data.blood`.
+priv fn pkg_catalog_render_data(rows: [PkgCatalogRow]) -> str {
+    let out: str = ""
+    out.push("// Generated by `blood-dev gen-packages` from `pkg/README.md` and `pkg/**/package.blood`.\n")
+    out.push("// Do not edit by hand; regenerate with:\n")
+    out.push("//   blood-dev gen-packages --data-out compiler/drive/packages/catalog_data.blood\n")
+    out.push("namespace blood.drive\n\n")
+    out.push("/// FFI posture of a first-party catalog entry.\n")
+    out.push("@derive(Copy, std.Eq)\n")
+    out.push("priv enum CatalogFfi {\n    Absent,\n    Own,\n    ViaDep,\n}\n\n")
+    out.push("/// One public first-party package in the offline `blood pkg search` catalog.\n")
+    out.push("priv struct PkgCatalogEntry {\n")
+    out.push("    priv name: str,\n")
+    out.push("    priv category: str,\n")
+    out.push("    priv summary: str,\n")
+    out.push("    /// Sorted, comma-separated capability names (empty when `caps: []`).\n")
+    out.push("    priv caps: str,\n")
+    out.push("    priv early: bool,\n")
+    out.push("    priv external: bool,\n")
+    out.push("    priv ffi: CatalogFfi,\n")
+    out.push("}\n\n")
+    out.push("/// Public first-party packages in `pkg/README.md` category and row order.\n")
+    out.push("priv const PKG_CATALOG: [PkgCatalogEntry; ${rows.len()}] = [\n")
+    for row in rows {
+        let name: str = guide_raw_str(row.name)
+        let cat: str = guide_raw_str(row.category)
+        let sum: str = guide_raw_str(row.summary)
+        let caps: str = guide_raw_str(std.text.join(row.caps, ","))
+        let early: str = if row.early { "true" } else { "false" }
+        let ext: str = if row.external { "true" } else { "false" }
+        let ffi: str = match pkg_catalog_ffi(row) {
+            .Absent => ".Absent",
+            .Own => ".Own",
+            .ViaDep => ".ViaDep",
+        }
+        out.push("    PkgCatalogEntry { name: ${name}, category: ${cat}, summary: ${sum}, caps: ${caps}, early: ${early}, external: ${ext}, ffi: ${ffi} },\n")
+    }
+    out.push("]\n")
+    out
+}
+
+/// Runs `blood-dev gen-packages [--root DIR] [--check] [--out PATH] [--data-out PATH]`; answers the
+/// exit code (`0` clean, `1` input/validation error or drift, `2` output-file I/O or UTF-8 error).
+priv fn run_gen_packages(
+    root_opt: Option<str>,
+    check: bool,
+    out_opt: Option<str>,
+    data_out_opt: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(root) = gen_resolve_root("gen-packages", root_opt) else { return 1u8 }
+    let rows: Vec<PkgCatalogRow> = match pkg_catalog_load(root) {
+        .Ok(v) => v,
+        .Err(errs) => {
+            for e in errs { std.sys.Stdio.eprintln(bdev_escape_diag(e)) }
+            return 1u8
+        },
+    }
+    if check {
+        let md_spec: GenSpec = GenSpec { label: "gen-packages", cmd_prefix: "blood-dev gen-packages" }
+        let data_spec: GenSpec = GenSpec { label: "gen-packages", cmd_prefix: "blood-dev gen-packages", out_flag: "--data-out" }
+        let md_rc: u8 = gen_check_rendered(md_spec, root, out_opt ?? "${root}/${PKG_OUT_REL}", .Ok(pkg_catalog_render_md(rows.view_of())))
+        let data_rc: u8 = gen_check_rendered(data_spec, root, data_out_opt ?? "${root}/${PKG_DATA_OUT_REL}", .Ok(pkg_catalog_render_data(rows.view_of())))
+        return if md_rc > data_rc { md_rc } else { data_rc }
+    }
+    if out_opt is .Some(out_p) && data_out_opt is .Some(data_p) {
+        let flavor: std.path.PathFlavor = std.path.host_flavor()
+        if std.path.normalize_in(flavor, out_p) == std.path.normalize_in(flavor, data_p) {
+            std.sys.Stdio.eprintln("gen-packages: --out and --data-out must be different paths")
+            return 1u8
+        }
+    }
+    if out_opt is .None && data_out_opt is .Some {
+        return gen_write_rendered("gen-packages", data_out_opt, .Ok(pkg_catalog_render_data(rows.view_of())))
+    }
+    let md_rc: u8 = gen_write_rendered("gen-packages", out_opt, .Ok(pkg_catalog_render_md(rows.view_of())))
+    if md_rc == 0u8 && data_out_opt is .Some {
+        return gen_write_rendered("gen-packages", data_out_opt, .Ok(pkg_catalog_render_data(rows.view_of())))
+    }
+    md_rc
+}

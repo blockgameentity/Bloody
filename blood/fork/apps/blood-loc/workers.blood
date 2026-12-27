@@ -1,0 +1,432 @@
+/// Raw `DirFd` + `walk.list_dir_raw` walker with per-worker buffer reuse, zero-alloc byte
+/// extension lookup, inline `openat` + `count_fd`, and unbounded-channel parallel fan-out.
+namespace blood_loc
+
+@derive(Copy)
+struct Selection { mask: u64, hidden: bool, files: bool, relative: bool }
+
+struct Diagnostic { message: str }
+
+struct Results { totals: Vec<Counts>, rows: Vec<FileRow>, diagnostics: Vec<Diagnostic> }
+
+fn Results.empty() -> Results {
+    Results { totals: Vec.filled<Counts>(LANG_COUNT, Counts.zero()), rows: [], diagnostics: [] }
+}
+
+priv fn Results.merge(mut out: Results, move part: Results) {
+    let Results { totals, rows, diagnostics } = move part
+    for id in 0..LANG_COUNT {
+        let acc = out.totals[id]
+        acc.add(totals[id])
+        out.totals[id] = acc
+    }
+    for row in move rows { out.rows.push(move row) }
+    for d in move diagnostics { out.diagnostics.push(move d) }
+}
+
+fn sort_diagnostics(mut errors: Vec<Diagnostic>) {
+    errors.sort_by(|a: Diagnostic, b: Diagnostic| -> std.Ordering { a.message.cmp(b.message) })
+}
+
+/// The language `leaf` counts as, when it has one and the `-t` mask selects it.
+fn Selection.pick_bytes(sel: Selection, leaf: [u8]) -> std.Option<LangId> {
+    let hit = detect_lang(leaf)
+    if hit is std.Option.Some { value: id } {
+        if ((sel.mask >> id.index()) & 1u64) != 0 { return hit }
+    }
+    std.Option.None {}
+}
+
+@derive(Copy) priv struct KeptFile { off: u32, len: u32, idx: u8 }
+
+@derive(Copy) priv struct WalkCfg {
+    sel: Selection, no_ignore: bool, rel_off: u32, lcfg: walk.RawListConfig, iopts: walk.IgnoreOptions,
+}
+
+priv struct RawDirJob { path_cstr: std.bytes.Bytes, depth: u64, dig_id: u64 }
+
+priv struct Pool {
+    ch: std.sync.Channel<RawDirJob>, live: std.sync.Atomic<u64>, dig_mx: std.sync.Mutex<walk.DigBank>,
+}
+
+priv struct WorkerBuf {
+    dent: std.bytes.Bytes, names: std.bytes.Bytes, items: Vec<walk.RawDirItem>,
+    read_buf: std.bytes.Bytes, ig_scratch: walk.EntryScratch,
+    subs: Vec<std.bytes.Bytes>, kept: Vec<KeptFile>,
+}
+
+priv fn WorkerBuf.new() -> WorkerBuf {
+    WorkerBuf {
+        dent: std.bytes.Bytes.new(), names: std.bytes.Bytes.new(), items: [],
+        read_buf: std.bytes.Bytes.new(), ig_scratch: walk.EntryScratch.new(), subs: [], kept: [],
+    }
+}
+
+@inline priv fn cstr_slice(b: std.bytes.Bytes) -> [u8] {
+    b.view_range(0u64, if b.len() > 0u64 { b.len() - 1u64 } else { 0u64 })
+}
+
+priv fn display_path_bytes_posix(raw: [u8]) -> str {
+    if std.bytes.find_byte(raw, 0u64, raw.len, 92u8) >= raw.len {
+        return try { std.bytes.to_str(raw)? } catch {
+            std.Malformed { .. } => std.path.OsPath.from_bytes(raw).display_safe(),
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len + 8u64)
+    let hex: str = "0123456789abcdef"
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw[i]
+        if b == 92u8 {
+            out.push_byte(92u8); out.push_byte(92u8)
+            i = i + 1u64
+        } else if b < 128u8 {
+            out.push_byte(b)
+            i = i + 1u64
+        } else {
+            let w: Option<u64> = try { Option.Some(std.bytes.utf8_step(raw, i)?) } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            match w {
+                .Some(step) => {
+                    out.push_bytes(raw[i..(i + step)])
+                    i = i + step
+                },
+                .None => {
+                    out.push_byte(92u8); out.push_byte(120u8)
+                    out.push_byte(hex.byte((b >> 4u8).to_u64()))
+                    out.push_byte(hex.byte((b & 15u8).to_u64()))
+                    i = i + 1u64
+                },
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats raw path bytes injectively on POSIX (escaping literal `\` as `\\` and ill-formed
+/// UTF-8 bytes as `\xHH` so raw `0x80` never collides with literal `\x80`), keeping valid UTF-8
+/// and `\` separators verbatim on Windows.
+fn display_path_bytes(raw: [u8]) -> str {
+    if std.os.windows() {
+        return try { std.bytes.to_str(raw)? } catch {
+            std.Malformed { .. } => std.path.OsPath.from_bytes(raw).display_safe(),
+        }
+    }
+    display_path_bytes_posix(raw)
+}
+
+priv fn fmt_child(parent: std.bytes.Bytes, leaf: [u8], start: u64, relative: bool) -> str {
+    let f: std.bytes.Bytes = walk.join_path_cstr(parent, leaf)
+    let s: str = display_path_bytes(f.view_range(start, f.len() - 1u64))
+    if relative && std.os.windows() { s.replace_ascii_byte(92u8, 47u8) } else { s }
+}
+
+priv fn push_errno(mut out: Vec<Diagnostic>, path: str, code: i32) {
+    let k: std.sys.IoKind = std.sys.io_of(code, "").kind
+    out.push(Diagnostic { message: "$path: $k" })
+}
+
+priv fn record_counts(mut out: Results, id: LangId, c: Counts, files: bool, move label: str) {
+    let acc: Counts = out.totals[id.index()]
+    acc.add(c)
+    out.totals[id.index()] = acc
+    if files { out.rows.push(FileRow { path: label, lang: id, counts: c }) }
+}
+
+priv fn open_list(
+    root_dir: std.os.DirFd, path_cstr: std.bytes.Bytes, cfg: WalkCfg, mut w: WorkerBuf,
+) -> std.Result<(std.os.DirFd, walk.DirMeta), i32> needs { std.os.Libc, walk.DarwinBulkSys } {
+    let d: std.os.DirFd = try { walk.open_dir_under(root_dir, path_cstr, cfg.rel_off)? }
+        catch { std.os.Errno { code } => return std.Result.Err { error: code } }
+    let dm: walk.DirMeta = try {
+        walk.list_dir_raw(d, cfg.lcfg, |leaf: [u8]| -> bool { cfg.sel.pick_bytes(leaf) is std.Option.Some }, mut w.dent, mut w.names, mut w.items)?
+    } catch {
+        std.os.Errno { code } => {
+            std.os.DirFd.close_quiet(move d)
+            return std.Result.Err { error: code }
+        },
+    }
+    std.Result.Ok { value: (move d, dm) }
+}
+
+/// Extends `dig` for `dir` and splits listed entries into `w.kept` and `w.subs`; returns `true` iff `dig` changed.
+priv fn prep_dir(
+    cfg: WalkCfg, rig: walk.RootIgnore, excludes: [walk.Glob], dir: std.os.DirFd, p: std.bytes.Bytes,
+    depth: u64, dots: walk.DirMeta, is_sub: bool, mut dig: walk.DirIgnore, mut w: WorkerBuf,
+    mut diags: Vec<Diagnostic>,
+) -> bool needs { std.os.Libc } {
+    let pv: [u8] = cstr_slice(p)
+    let dir_rel: [u8] = if cfg.rel_off.to_u64() < pv.len { pv[cfg.rel_off.to_u64()..pv.len] } else { b"" }
+    let dig_changed: bool = false
+    if is_sub && !cfg.no_ignore {
+        let werrs: Vec<str> = []
+        dig_changed = walk.extend_dir_ignore_with_tool_options(
+            mut dig, dir, pv, dir_rel, dots, walk.GitIgnorePolicy.Always,
+            walk.ToolIgnore.Rgignore, cfg.iopts, mut werrs,
+        )
+        for e in move werrs { diags.push(Diagnostic { message: "$e: could not be read" }) }
+    }
+    w.subs.clear()
+    w.kept.clear()
+    let fast: bool = cfg.no_ignore && excludes.len == 0u64
+    for i: u64 in 0..w.items.len() {
+        let it: walk.RawDirItem = w.items[i]
+        let leaf: [u8] = w.names.view_range(it.off.to_u64(), it.off.to_u64() + it.len.to_u64())
+        let is_dir: bool = it.kind is std.sys.FileKind.Dir
+        let fid: u8 = if is_dir { 0u8 }
+            else { match cfg.sel.pick_bytes(leaf) { .Some(id) => id.index().to_u8(), .None => continue } }
+        let is_dot: bool = leaf.len > 0u64 && leaf[0u64] == 46u8
+        let is_git: bool = is_dot && leaf.len == 4u64 && std.bytes.eq(leaf, b".git")
+        if fast {
+            if is_git || ((is_dot || it.hidden) && !cfg.sel.hidden) { continue }
+        } else {
+            let wl: bool = false
+            if excludes.len > 0u64 {
+                w.ig_scratch.reset()
+                match walk.exclude_verdict_entry(excludes, dir_rel, leaf, if is_dir { .Dir } else { .File }, mut w.ig_scratch) {
+                    .Some(true) => continue, .Some(false) => { wl = true }, .None => (),
+                }
+            }
+            let ver: std.Option<bool> = std.Option.None {}
+            if (!wl || is_git) && !cfg.no_ignore {
+                w.ig_scratch.reset()
+                ver = rig.entry_verdict(dig, dir_rel, leaf, if is_dir { .Dir } else { .File }, mut w.ig_scratch)
+            }
+            if is_git && !(ver is std.Option.Some { value: false }) { continue }
+            if (is_dot || it.hidden) && !cfg.sel.hidden && !walk.hidden_allowed(wl, ver) { continue }
+            if !wl && ver is std.Option.Some { value: true } { continue }
+        }
+        if !is_dir { w.kept.push(KeptFile { off: it.off, len: it.len, idx: fid }) }
+        else if depth + 1u64 < walk.MAX_DEPTH { w.subs.push(walk.join_path_cstr(p, leaf)) }
+        else { diags.push(Diagnostic { message: "${fmt_child(p, leaf, 0u64, false)}: could not be read" }) }
+    }
+    dig_changed
+}
+
+priv fn local_eof_dev(dir: std.os.DirFd) -> std.Option<u64> needs { std.os.Libc } {
+    if !std.os.linux() { return std.Option.None {} }
+    let magic: u64 = try { dir.linux_fs_magic()? } catch { std.os.Errno { .. } => return std.Option.None {} }
+    let is_local: bool = magic == 0xEF53u64 || magic == 0x5846_5342u64
+        || magic == 0x9123_683Eu64 || magic == 0x0102_1994u64 || magic == 0x2FC1_2FC1u64
+    if !is_local { return std.Option.None {} }
+    let cst: std.sys.CStat = try { dir.fstatat(".", 0i32)? } catch { std.os.Errno { .. } => return std.Option.None {} }
+    std.Option.Some { value: std.sys.stat_dev(cst) }
+}
+
+priv fn count_kept(
+    cfg: WalkCfg, dir: std.os.DirFd, path_cstr: std.bytes.Bytes, names: std.bytes.Bytes,
+    kept: [KeptFile], mut read_buf: std.bytes.Bytes, mut out: Results,
+) needs { std.os.Libc } {
+    count_kept_with(cfg, dir, path_cstr, names, kept, std.Option.None {}, mut read_buf, mut out)
+}
+
+priv fn count_kept_with(
+    cfg: WalkCfg, dir: std.os.DirFd, path_cstr: std.bytes.Bytes, names: std.bytes.Bytes,
+    kept: [KeptFile], trust_dev: std.Option<u64>, mut read_buf: std.bytes.Bytes, mut out: Results,
+) needs { std.os.Libc } {
+    if kept.len == 0u64 { return }
+    let open_flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let st_off: u64 = if cfg.sel.relative { cfg.rel_off.to_u64() } else { 0u64 }
+    let posix_files: bool = cfg.sel.files && !std.os.windows()
+    let pbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pfx_len: u64 = 0u64
+    if posix_files {
+        let pv: [u8] = cstr_slice(path_cstr)
+        if st_off < pv.len {
+            pbuf.reserve(pv.len - st_off + 64u64)
+            pbuf.push_bytes(pv[st_off..pv.len])
+            if pv[pv.len - 1u64] != 47u8 { pbuf.push_byte(47u8) }
+            pfx_len = pbuf.len()
+        }
+    }
+    let has_tdev: bool = trust_dev is std.Option.Some
+    let tdev: u64 = match trust_dev { std.Option.Some { value } => value, std.Option.None => 0u64 }
+    for i: u64 in 0..kept.len {
+        let kf: KeptFile = kept[i]
+        let (off, len): (u64, u64) = (kf.off.to_u64(), kf.len.to_u64())
+        let lidx: u64 = kf.idx.to_u64()
+        let id: LangId = LANGS[lidx].id
+        let leaf: [u8] = names.view_range(off, off + len)
+        let got: std.Option<Counts> = try {
+            let fd: std.os.Fd = dir.open_at_bytes(leaf, open_flags, 0u32)?
+            defer std.os.close_quiet(move fd)
+            let cst: std.sys.CStat = fd.fstat()?
+            let ftype: u16 = std.sys.stat_mode(cst) & 61440u16
+            if ftype == 16384u16 { fail std.os.Errno { code: std.os.EISDIR } }
+            if ftype != 32768u16 { std.Option.None {} }
+            else if has_tdev && std.sys.stat_dev(cst) == tdev {
+                count_fd_sized(fd, id.spec(), mut read_buf, std.sys.stat_size(cst))?
+            } else { count_fd(fd, id.spec(), mut read_buf)? }
+        } catch {
+            std.os.Errno { code } => {
+                push_errno(mut out.diagnostics, fmt_child(path_cstr, leaf, 0u64, false), code)
+                continue
+            },
+        }
+        if got is std.Option.Some { value: c } {
+            if cfg.sel.files {
+                let label: str = if posix_files {
+                    if pfx_len == 0u64 { display_path_bytes_posix(leaf) }
+                    else { pbuf.truncate(pfx_len); pbuf.push_bytes(leaf); display_path_bytes_posix(pbuf.view_of()) }
+                } else {
+                    fmt_child(path_cstr, leaf, st_off, cfg.sel.relative)
+                }
+                record_counts(mut out, id, c, true, move label)
+            } else {
+                let acc: Counts = out.totals[lidx]
+                acc.add(c)
+                out.totals[lidx] = acc
+            }
+        }
+    }
+}
+
+fn count_root_file(path: std.path.OsPath, id: LangId, files: bool, mut buf: std.bytes.Bytes, mut out: Results)
+    needs { std.sys.Fs } {
+    if buf.cap() == 0u64 { buf = std.bytes.Bytes.with_capacity(READ_CHUNK) }
+    let got: std.Option<Counts> = try { count_file(path, id.spec(), mut buf)? } catch {
+        std.sys.IoError { kind, .. } => return out.diagnostics.push(Diagnostic { message: "${display_path_bytes(path.view_of())}: $kind" }),
+    }
+    if got is .Some(c) { record_counts(mut out, id, c, files, if files { display_path_bytes(path.view_of()) } else { "" }) }
+}
+
+priv fn send_subs(mut subs: Vec<std.bytes.Bytes>, ch: std.sync.Channel<RawDirJob>, depth: u64, dig_id: u64) {
+    while subs.len() > 0u64 {
+        let sp: std.bytes.Bytes = try { subs.pop()? } catch { std.NotFound {} => break }
+        let _ = ch.send(RawDirJob { path_cstr: move sp, depth, dig_id })
+    }
+}
+
+priv fn run_worker(
+    cfg: WalkCfg, root_dir: std.os.DirFd, root_ig: walk.RootIgnore,
+    excludes: [walk.Glob], pool: Pool, move w: WorkerBuf,
+) -> Results needs { std.os.Libc, walk.DarwinBulkSys } {
+    run_worker_with(cfg, root_dir, root_ig, excludes, pool, std.Option.None {}, move w)
+}
+
+priv fn run_worker_with(
+    cfg: WalkCfg, root_dir: std.os.DirFd, root_ig: walk.RootIgnore,
+    excludes: [walk.Glob], pool: Pool, trust_dev: std.Option<u64>, move w: WorkerBuf,
+) -> Results needs { std.os.Libc, walk.DarwinBulkSys } {
+    let out: Results = Results.empty()
+    loop {
+        let RawDirJob { path_cstr, depth, dig_id } = try { pool.ch.recv()? }
+            catch { std.sync.ChannelClosed {} => break }
+        let opened = open_list(root_dir, path_cstr, cfg, mut w)
+        match move opened {
+            std.Result.Err { error: code } => {
+                if dig_id != 0u64 { walk.release_dig(pool.dig_mx, dig_id) }
+                push_errno(mut out.diagnostics, display_path_bytes(cstr_slice(path_cstr)), code)
+            },
+            std.Result.Ok { value: (dir, dots) } => {
+                defer std.os.DirFd.close_quiet(move dir)
+                let dig: walk.DirIgnore = if dig_id != 0u64 {
+                    pool.dig_mx.with(|mut bank: walk.DigBank| -> walk.DirIgnore { bank.snapshot(dig_id) })
+                } else { walk.DirIgnore.root(root_ig.in_repo) }
+                let changed: bool = prep_dir(cfg, root_ig, excludes, dir, path_cstr, depth, dots, true,
+                    mut dig, mut w, mut out.diagnostics)
+                let n_subs: u64 = w.subs.len()
+                let sub_dig: u64 = if changed {
+                    if n_subs > 0u64 && (dig.has_rules() || dig.in_repo != root_ig.in_repo || dig.hide_root_git) {
+                        walk.publish_and_release_dig(pool.dig_mx, move dig, n_subs, dig_id)
+                    } else {
+                        let _ = move dig
+                        if dig_id != 0u64 { walk.release_dig(pool.dig_mx, dig_id) }
+                        0u64
+                    }
+                } else {
+                    let _ = move dig
+                    if dig_id != 0u64 {
+                        if n_subs == 0u64 { walk.release_dig(pool.dig_mx, dig_id) }
+                        else if n_subs > 1u64 { walk.retain_dig(pool.dig_mx, dig_id, n_subs - 1u64) }
+                    }
+                    dig_id
+                }
+                if w.subs.len() > 0u64 {
+                    let _ = pool.live.fetch_add(w.subs.len(), std.sync.Ordering.AcqRel)
+                    send_subs(mut w.subs, pool.ch, depth + 1u64, sub_dig)
+                }
+                count_kept_with(cfg, dir, path_cstr, w.names, w.kept.view_of(), trust_dev, mut w.read_buf, mut out)
+            },
+        }
+        if pool.live.fetch_sub(1u64, std.sync.Ordering.AcqRel) == 1u64 { pool.ch.close() }
+    }
+    out
+}
+
+priv fn fork_down(
+    wi: u64, cfg: WalkCfg, root_dir: std.os.DirFd, root_ig: walk.RootIgnore, excludes: [walk.Glob],
+    pool: Pool, trust_dev: std.Option<u64>, move w0: WorkerBuf, root_cstr: std.bytes.Bytes, mut out: Results,
+) needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+    if wi == 0u64 {
+        count_kept_with(cfg, root_dir, root_cstr, w0.names, w0.kept.view_of(), trust_dev, mut w0.read_buf, mut out)
+        return out.merge(run_worker_with(cfg, root_dir, root_ig, excludes, pool, trust_dev, move w0))
+    }
+    scope {
+        let rest_t: std.tasks.Task<Vec<Results>, std.tasks.NoError> = fork {
+            std.tasks.run_workers<Results>(wi, |_k: u64| -> Results {
+                run_worker_with(cfg, root_dir, root_ig, excludes, pool, trust_dev, WorkerBuf.new())
+            })
+        }
+        count_kept_with(cfg, root_dir, root_cstr, w0.names, w0.kept.view_of(), trust_dev, mut w0.read_buf, mut out)
+        out.merge(run_worker_with(cfg, root_dir, root_ig, excludes, pool, trust_dev, move w0))
+        for part in move std.tasks.Task.join_ok<Vec<Results>>(move rest_t) { out.merge(move part) }
+    }
+}
+
+priv fn make_root_cstr(root: std.path.OsPath) -> std.bytes.Bytes {
+    let b: [u8] = root.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len + 1u64)
+    out.push_bytes(b)
+    out.push_byte(0u8)
+    out
+}
+
+fn walk_root(
+    root: std.path.OsPath, root_depth: u64, sel: Selection, no_ignore: bool, excludes: [walk.Glob],
+    global_ig: std.Option<str>, workers: u64, mut out: Results,
+) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+    let root_cstr: std.bytes.Bytes = make_root_cstr(root)
+    let root_dir: std.os.DirFd = try { std.os.DirFd.open_path_bytes(cstr_slice(root_cstr), true)? }
+        catch { std.os.Errno { code } => return push_errno(mut out.diagnostics, display_path_bytes(root.view_of()), code) }
+    defer std.os.DirFd.close_quiet(move root_dir)
+    let trust_dev: std.Option<u64> = local_eof_dev(root_dir)
+    let lcfg: walk.RawListConfig = walk.RawListConfig {
+        scan_ignore_dots: !no_ignore, sort_entries: false, files_and_dirs_only: true,
+        drop_hidden: !sel.hidden && no_ignore && excludes.len == 0u64, nul_terminate: true,
+        filter_files: true,
+    }
+    let w: WorkerBuf = WorkerBuf.new()
+    let dots: walk.DirMeta = try {
+        walk.list_dir_raw(root_dir, lcfg, |leaf: [u8]| -> bool { sel.pick_bytes(leaf) is std.Option.Some }, mut w.dent, mut w.names, mut w.items)?
+    } catch { std.os.Errno { code } => return push_errno(mut out.diagnostics, display_path_bytes(root.view_of()), code) }
+    let iopts: walk.IgnoreOptions = walk.IgnoreOptions { report_non_utf8: true }
+    let root_ig: walk.RootIgnore = if no_ignore { walk.RootIgnore.empty() } else {
+        let werrs: Vec<str> = []
+        let rig: walk.RootIgnore = walk.build_root_ignore_with_tool_options(
+            cstr_slice(root_cstr), root_dir, dots, walk.GitIgnorePolicy.Always,
+            global_ig, walk.ToolIgnore.Rgignore, iopts, mut werrs,
+        )
+        for e in move werrs { out.diagnostics.push(Diagnostic { message: "$e: could not be read" }) }
+        rig
+    }
+    let ro: u32 = (walk.join_path_cstr(root_cstr, b"x").len() - 2u64).to_u32()
+    let cfg: WalkCfg = WalkCfg { sel, no_ignore, rel_off: ro, lcfg, iopts }
+    let dig0: walk.DirIgnore = walk.DirIgnore.root(root_ig.in_repo)
+    let _ = prep_dir(cfg, root_ig, excludes, root_dir, root_cstr, root_depth, dots, false,
+        mut dig0, mut w, mut out.diagnostics)
+    if w.subs.len() == 0u64 {
+        return count_kept_with(cfg, root_dir, root_cstr, w.names, w.kept.view_of(), trust_dev, mut w.read_buf, mut out)
+    }
+    let pool: Pool = Pool {
+        ch: std.sync.Channel.unbounded<RawDirJob>(), live: std.sync.Atomic.new<u64>(w.subs.len()),
+        dig_mx: std.sync.Mutex.new(walk.DigBank.new()),
+    }
+    send_subs(mut w.subs, pool.ch, root_depth + 1u64, 0u64)
+    fork_down(if workers > 1u64 { workers - 1u64 } else { 0u64 }, cfg, root_dir, root_ig, excludes, pool, trust_dev, move w, root_cstr, mut out)
+    let Pool { ch: c2, live: l2, dig_mx: d2 } = move pool
+    let _ = std.sync.Channel.into_vec<RawDirJob>(move c2)
+    let _ = std.sync.Atomic.into_inner<u64>(move l2)
+    let _ = std.sync.Mutex.into_inner<walk.DigBank>(move d2)
+}

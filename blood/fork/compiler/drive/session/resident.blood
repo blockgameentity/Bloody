@@ -1,0 +1,163 @@
+/// Resident query-session helpers shared between daemon state and K2 query execution.
+namespace blood.drive;
+
+priv fn daemon_close_resident_opt(mut resident: Option<blood.query.ResidentState>) {
+    let taken = std.mem.replace<Option<blood.query.ResidentState>>(mut resident, .None)
+    if move taken is .Some(r) {
+        let st = move r
+        blood.query.ResidentState.close(mut st)
+        resident = .Some(move st)
+    }
+}
+
+priv fn daemon_take_resident_session(
+    mut resident: Option<blood.query.ResidentState>,
+    store_dir: str,
+    backing: blood.store_v2.StdBacking,
+) -> Option<blood.store_v2.Session> needs { std.sys.Fs } {
+    let taken = std.mem.replace<Option<blood.query.ResidentState>>(mut resident, .None)
+    match move taken {
+        .Some(r) => {
+            let st = move r
+            let owner = blood.query.ResidentState.take_session(mut st, store_dir, backing)
+            resident = .Some(move st)
+            move owner
+        }
+        .None => .None
+    }
+}
+
+priv fn qv2_put_resident_session(mut resident: Option<blood.query.ResidentState>, move owner: blood.store_v2.Session) {
+    let taken = std.mem.replace<Option<blood.query.ResidentState>>(mut resident, .None)
+    if move taken is .Some(r) {
+        let st = move r
+        let _ = blood.query.ResidentState.put_session(mut st, move owner)
+        resident = .Some(move st)
+    }
+}
+
+priv fn qv2_put_resident_opt_session(mut resident: Option<blood.query.ResidentState>, move owner: Option<blood.store_v2.Session>) {
+    if move owner is .Some(o) {
+        qv2_put_resident_session(mut resident, move o)
+    }
+}
+
+/// Clears `resident` on `.MissingHead`, `.WrongBranch`, `.StaleBacking`, or `.Superseded`;
+/// keeps it on `.OpenFailed`.
+priv fn daemon_open_finish(
+    mut resident: Option<blood.query.ResidentState>,
+    move opened: Result<blood.store_v2.Session, AdmitOpenError>,
+) -> Result<blood.store_v2.Session, AdmitOpenError> {
+    if opened is .Err(.MissingHead | .WrongBranch | .StaleBacking | .Superseded) {
+        daemon_close_resident_opt(mut resident)
+    }
+    move opened
+}
+
+priv fn daemon_open_frozen(
+    mut resident: Option<blood.query.ResidentState>,
+    store_dir: str,
+    writer: u64,
+    branch: str,
+    backing: blood.store_v2.StdBacking,
+) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.sys.Fs } {
+    if resident is .None {
+        return admit_open_frozen(store_dir, writer, branch, backing)
+    }
+    match move admit_has_head(store_dir) {
+        .Ok(true) => ()
+        .Ok(false) => return daemon_open_finish(mut resident, .Err(.MissingHead)),
+        .Err(err) => return daemon_open_finish(mut resident, .Err(admit_open_error_owned(err))),
+    }
+    if daemon_take_resident_session(mut resident, store_dir, backing) is .Some(owner) {
+        if owner.owner().scope != blood.store_v2.branch_scope(writer, branch) {
+            daemon_close_resident_opt(mut resident)
+            return .Err(.WrongBranch)
+        }
+        if admit_require_backing_ready(owner) is .Err(err) {
+            daemon_close_resident_opt(mut resident)
+            return .Err(admit_open_error_owned(err))
+        }
+        return .Ok(move owner)
+    }
+    daemon_open_finish(mut resident, admit_open_frozen(store_dir, writer, branch, backing))
+}
+
+/// Like `admit_open_store`, reusing a verified resident `Session` when `resident` is `.Some`.
+/// Writable reuse restamps its `owner_label` with the current verb; frozen admissions do not
+/// stamp `owner_label` (matching `admit_open_store`). `create_dir` (when given) must be an
+/// ancestor of `store_dir` so an existing `$store_dir/HEAD` guarantees it already exists on
+/// disk.
+priv fn daemon_open_store(
+    mut resident: Option<blood.query.ResidentState>,
+    mut disk: blood.drive_core.Disk,
+    policy: blood.drive.admit.AdmitPolicy,
+    create_dir: Option<str>,
+    store_dir: str,
+    writer: u64,
+    branch: str,
+    head: StoreHeadMode,
+    owner_label: str,
+    backing: blood.store_v2.StdBacking,
+    stale: StaleBackingPolicy = .Refuse,
+) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if resident is .None {
+        return admit_open_store(
+            mut disk, policy, create_dir, store_dir, writer, branch, head, owner_label,
+            backing, stale,
+        )
+    }
+    if policy.is_frozen() {
+        return daemon_open_frozen(mut resident, store_dir, writer, branch, backing)
+    }
+    let has_head = match move admit_has_head(store_dir) {
+        .Ok(value) => value
+        .Err(err) => return daemon_open_finish(mut resident, .Err(admit_open_error_owned(err))),
+    }
+    if head is .RequireExisting && !has_head {
+        return daemon_open_finish(mut resident, .Err(.MissingHead))
+    }
+    if has_head {
+        if daemon_take_resident_session(mut resident, store_dir, backing) is .Some(owner) {
+            if owner.owner().scope != blood.store_v2.branch_scope(writer, branch) {
+                daemon_close_resident_opt(mut resident)
+                return .Err(.WrongBranch)
+            }
+            owner.set_owner_label(owner_label)
+            match admit_apply_stale_policy(policy, mut owner, writer, branch, owner_label, stale) {
+                .Ok(changed) => {
+                    if changed { daemon_close_resident_opt(mut resident) }
+                    return .Ok(move owner)
+                }
+                .Err(err) => {
+                    daemon_close_resident_opt(mut resident)
+                    return .Err(admit_open_error_owned(err))
+                }
+            }
+        }
+    } else {
+        daemon_close_resident_opt(mut resident)
+    }
+    daemon_open_finish(mut resident, admit_open_store(
+        mut disk, policy, create_dir, store_dir, writer, branch, head, owner_label,
+        backing, stale,
+    ))
+}
+
+/// Consumes `guard` and either returns `cs`'s session and validated cache into `resident` (with OS
+/// pack mappings unmapped) or closes `cs` when running without resident state.
+priv fn qv2_return_query_session(move guard: Qv2SessionGuard, mut resident: Option<blood.query.ResidentState>, move cs: blood.query.QuerySession) {
+    let Qv2SessionGuard { .. } = move guard
+    let taken = std.mem.replace<Option<blood.query.ResidentState>>(mut resident, .None)
+    match move taken {
+        .Some(r) => {
+            let st = move r
+            blood.query.QuerySession.into_resident(move cs, mut st)
+            resident = .Some(move st)
+        }
+        .None => {
+            let dead = move cs
+            dead.close()
+        }
+    }
+}

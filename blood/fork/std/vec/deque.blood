@@ -1,0 +1,308 @@
+/// Double-ended queue (`std.VecDeque<T>`) with O(1) amortized `push_back`, `push_front`,
+/// `pop_back`, and `pop_front`, and O(1) zero-copy `front`, `back`, and `get`.
+namespace std;
+
+/// Smallest non-zero capacity allocated when a deque first grows or is pre-sized.
+priv const VD_MIN_CAP: u64 = 8;
+/// Largest power-of-two slot count (`2^63`) that fits in `u64` without overflow.
+priv const VD_MAX_CAP: u64 = 0x8000_0000_0000_0000;
+
+/// Rebalance state: unidirectional drains reverse the opposite stack in place and swap handles,
+/// while seeing an opposite-end drain switches to balanced half-splitting until `clear()` or an
+/// empty-stack refill sees `<= 1` item, so alternating `pop_front`/`pop_back` stays O(1)
+/// amortized against any sequence.
+priv const VD_MODE_NONE: u8 = 0u8;
+priv const VD_MODE_TO_FRONT: u8 = 1u8;
+priv const VD_MODE_TO_BACK: u8 = 2u8;
+priv const VD_MODE_BALANCED: u8 = 3u8;
+
+/// Double-ended queue backed by two dense `buf<T>` stacks (`front` at `0` reversed, `back` at `1`
+/// forward).
+///
+/// Logical index `i` maps to `ends[0][ends[0].len() - 1 - i]` when `i < ends[0].len()` and to
+/// `ends[1][i - ends[0].len()]` otherwise:
+/// - Both buffers store live `T` values densely with no `Option<T>` wrapper, `Copy`, `Clone`, or
+///   `Default` bound on `T`; element drops and structural `.clone()` follow `buf<T>` directly.
+/// - `front`, `back`, and `get` project directly through `buf.get` into `std.Option<view T>`
+///   without matching through an enum slot payload (which the borrow checker refuses as
+///   `view_escapes`).
+/// - Storing the two handles in a 2-element array lets unidirectional refills exchange them via
+///   `std.slice.swap` (scalar `SwapPlaces` rather than a 24-byte `memcpy`) without taking the
+///   deque's address in a `noinline` refill helper, keeping hot-loop handles register-promotable.
+/// - `cap` is always `0` or a power of two in `VD_MIN_CAP..=VD_MAX_CAP`, and
+///   `ends[0].len() + ends[1].len() <= cap`. `with_capacity` and `clear` reserve both stacks to
+///   `cap`, so pushing, popping, and clearing up to that initial `cap` performs zero extra
+///   allocations; subsequent growth via `push_back`/`push_front` advances `cap` while each stack
+///   grows lazily. Deques created with `new` allocate each stack lazily on `buf.push`, avoiding
+///   an eager cold-helper escape and skipping a second buffer on unidirectional fill-and-drain or
+///   single-item cycles until `push_front`, a balanced split, or `clear`.
+pub struct std.VecDeque<T> {
+    priv ends: [buf<T>; 2],
+    priv cap: u64,
+    priv mode: u8,
+}
+
+/// Smallest power of two at least `max(n, VD_MIN_CAP)`, trapping when `n` exceeds `VD_MAX_CAP`.
+@inline(always)
+priv fn vd_cap_for(n: u64) -> u64 requires n > 0 && n <= VD_MAX_CAP {
+    if n <= VD_MIN_CAP {
+        return VD_MIN_CAP
+    }
+    let cap: u64 = VD_MIN_CAP
+    while cap < n {
+        cap = cap << 1
+    }
+    cap
+}
+
+/// Reverses `s[0..s.len)` in place using `slice.swap`. Marked `@cold` so callers stay under
+/// LLVM's inline/promotion budgets, and manually 4x-unrolled because LLVM skips loop unrolling
+/// inside `cold` functions.
+@cold
+@overflow(wrap)
+priv fn vd_reverse_slice<T>(mut s: [T]) {
+    let n: u64 = s.len
+    if n <= 1 || std.mem.size_of<T>() == 0 {
+        return
+    }
+    let half: u64 = n >> 1
+    let last: u64 = n - 1
+    if half > last {
+        return
+    }
+    let i: u64 = 0
+    while i + 4 <= half {
+        s.swap(i, last - i)
+        s.swap(i + 1, last - i - 1)
+        s.swap(i + 2, last - i - 2)
+        s.swap(i + 3, last - i - 3)
+        i += 4
+    }
+    while i < half {
+        s.swap(i, last - i)
+        i += 1
+    }
+}
+
+/// Swaps `s[0..m)` with `s[m..2m)` in place (caller ensures `s.len == 2m`).
+@cold
+@overflow(wrap)
+priv fn vd_swap_halves_slice<T>(mut s: [T]) {
+    let m: u64 = s.len >> 1
+    if m == 0 || std.mem.size_of<T>() == 0 {
+        return
+    }
+    let i: u64 = 0
+    while i + 4 <= m {
+        s.swap(i, i + m)
+        s.swap(i + 1, i + m + 1)
+        s.swap(i + 2, i + m + 2)
+        s.swap(i + 3, i + m + 3)
+        i += 4
+    }
+    while i < m {
+        s.swap(i, i + m)
+        i += 1
+    }
+}
+
+/// Replenishes empty `d.ends[dst_i]` from `d.ends[src_i]` and pops the oldest element.
+/// Unidirectional refills reverse `src` in place and swap handles (zero allocation and half the
+/// moves). Balanced refills (`k >= 5`) swap the two `m = k >> 1` halves once (parking the final
+/// element when `k` is odd) instead of three reversals, leaving `|front - back| <= 2` (`1` for even `k`, `2` for odd `k`).
+@inline(always)
+@overflow(wrap)
+priv fn vd_pop_empty<T>(mut d: std.VecDeque<T>, src_i: u64, dst_i: u64, dir: u8) -> Option<T> {
+    let k: u64 = d.ends[src_i].len()
+    if k == 0 {
+        d.mode = VD_MODE_NONE
+        return Option<T>.None
+    }
+    if k == 1 {
+        d.mode = VD_MODE_NONE
+        return Option<T>.Some(d.ends[src_i].pop())
+    }
+    if d.mode == VD_MODE_NONE || d.mode == dir {
+        d.mode = dir
+        let s: [T] = d.ends[src_i].slice_mut(0, k)
+        vd_reverse_slice<T>(mut s)
+        std.slice.swap<buf<T>>(mut d.ends, 0, 1)
+        return Option<T>.Some(d.ends[dst_i].pop())
+    }
+    d.mode = VD_MODE_BALANCED
+    let move_n: u64 = k - 1
+    let tail_item: Option<T> = Option<T>.None
+    if k >= 5 {
+        if (k & 1) != 0 {
+            tail_item = Option<T>.Some(d.ends[src_i].pop())
+        }
+        let m: u64 = k >> 1
+        let s: [T] = d.ends[src_i].slice_mut(0, m << 1)
+        vd_swap_halves_slice<T>(mut s)
+        move_n = m - 1
+    }
+    d.ends[dst_i].reserve(move_n)
+    let j: u64 = 0
+    while j < move_n {
+        let x: T = d.ends[src_i].pop()
+        d.ends[dst_i].push(move x)
+        j += 1
+    }
+    let oldest: T = d.ends[src_i].pop()
+    if tail_item is Option.Some(last) {
+        d.ends[src_i].push(move last)
+    }
+    Option<T>.Some(move oldest)
+}
+
+/// An empty deque with zero capacity; allocates nothing until the first push.
+@inline(always)
+pub fn std.VecDeque.new<T>() -> std.VecDeque<T> {
+    std.VecDeque<T> {
+        ends: [std.buf.new<T>(), std.buf.new<T>()],
+        cap: 0,
+        mode: VD_MODE_NONE,
+    }
+}
+
+/// An empty deque with room for at least `n` items (rounded up to a power of two).
+/// Passing `0` allocates nothing, matching `std.VecDeque.new`.
+@inline
+pub fn std.VecDeque.with_capacity<T>(n: u64) -> std.VecDeque<T> {
+    let d: std.VecDeque<T> = std.VecDeque.new<T>()
+    if n > 0 {
+        let cap: u64 = vd_cap_for(n)
+        d.cap = cap
+        d.ends[0].reserve(cap)
+        d.ends[1].reserve(cap)
+    }
+    d
+}
+
+/// The number of items currently in the deque.
+@inline(always)
+@overflow(wrap)
+pub fn std.VecDeque.len<T>(d: std.VecDeque<T>) -> u64 {
+    d.ends[0].len() + d.ends[1].len()
+}
+
+/// Whether the deque currently holds zero items.
+@inline(always)
+pub fn std.VecDeque.is_empty<T>(d: std.VecDeque<T>) -> bool {
+    (d.ends[0].len() | d.ends[1].len()) == 0
+}
+
+/// The logical capacity (`0` or a power of two in `VD_MIN_CAP..=VD_MAX_CAP`), always `>= len()`.
+/// `with_capacity` and `clear` reserve both stacks to this count; `new()` deques (and growth past
+/// the initial reservation via `push_back`/`push_front`) grow each stack lazily via `buf.push`.
+@inline(always)
+pub fn std.VecDeque.capacity<T>(d: std.VecDeque<T>) -> u64 {
+    d.cap
+}
+
+/// Appends `x` to the back of the deque in O(1) amortized time.
+@inline(always)
+@overflow(wrap)
+pub fn std.VecDeque.push_back<T>(mut d: std.VecDeque<T>, move x: T) {
+    let bl: u64 = d.ends[1].len()
+    d.ends[1].push(move x)
+    let n: u64 = bl + d.ends[0].len()
+    if n == d.cap {
+        d.cap = vd_cap_for(n + 1)
+    }
+}
+
+/// Prepends `x` to the front of the deque in O(1) amortized time.
+@inline(always)
+@overflow(wrap)
+pub fn std.VecDeque.push_front<T>(mut d: std.VecDeque<T>, move x: T) {
+    let fl: u64 = d.ends[0].len()
+    d.ends[0].push(move x)
+    let n: u64 = fl + d.ends[1].len()
+    if n == d.cap {
+        d.cap = vd_cap_for(n + 1)
+    }
+}
+
+/// Removes and returns the back item, or `None` when empty, in O(1) amortized time.
+@inline(always)
+pub fn std.VecDeque.pop_back<T>(mut d: std.VecDeque<T>) -> Option<T> {
+    if d.ends[1].len() > 0 {
+        return Option<T>.Some(d.ends[1].pop())
+    }
+    vd_pop_empty<T>(mut d, 0, 1, VD_MODE_TO_BACK)
+}
+
+/// Removes and returns the front item, or `None` when empty, in O(1) amortized time.
+@inline(always)
+pub fn std.VecDeque.pop_front<T>(mut d: std.VecDeque<T>) -> Option<T> {
+    if d.ends[0].len() > 0 {
+        return Option<T>.Some(d.ends[0].pop())
+    }
+    vd_pop_empty<T>(mut d, 1, 0, VD_MODE_TO_FRONT)
+}
+
+/// Borrows the front item in place as `view T` without copying, or `None` when empty.
+@inline
+pub fn std.VecDeque.front<T>(d: std.VecDeque<T>) -> Option<view T> {
+    let fl: u64 = d.ends[0].len()
+    if fl > 0 {
+        return Option<view T>.Some(d.ends[0].get(fl - 1))
+    }
+    if d.ends[1].len() > 0 {
+        return Option<view T>.Some(d.ends[1].get(0))
+    }
+    Option<view T>.None
+}
+
+/// Borrows the back item in place as `view T` without copying, or `None` when empty.
+@inline
+pub fn std.VecDeque.back<T>(d: std.VecDeque<T>) -> Option<view T> {
+    let bl: u64 = d.ends[1].len()
+    if bl > 0 {
+        return Option<view T>.Some(d.ends[1].get(bl - 1))
+    }
+    if d.ends[0].len() > 0 {
+        return Option<view T>.Some(d.ends[0].get(0))
+    }
+    Option<view T>.None
+}
+
+/// Borrows the item at logical index `idx` (`0` is the front) in place as `view T` without
+/// copying, or `None` when `idx >= d.len()`.
+@inline(always)
+@overflow(wrap)
+pub fn std.VecDeque.get<T>(d: std.VecDeque<T>, idx: u64) -> Option<view T> {
+    let fl: u64 = d.ends[0].len()
+    let bl: u64 = d.ends[1].len()
+    if idx >= fl + bl {
+        return Option<view T>.None
+    }
+    if idx < fl {
+        Option<view T>.Some(d.ends[0].get(fl - 1 - idx))
+    } else {
+        Option<view T>.Some(d.ends[1].get(idx - fl))
+    }
+}
+
+/// Removes every item while keeping `capacity()` and ensuring both stacks are reserved to it, so
+/// a deque cleared and refilled up to `capacity()` across rounds reuses its storage without
+/// allocating. An empty zero-capacity deque performs no allocation.
+@inline(always)
+pub fn std.VecDeque.clear<T>(mut d: std.VecDeque<T>) {
+    d.ends[0].truncate(0)
+    d.ends[1].truncate(0)
+    d.mode = VD_MODE_NONE
+    let cap: u64 = d.cap
+    if cap > 0 {
+        d.ends[0].reserve(cap)
+        d.ends[1].reserve(cap)
+    }
+}
+
+/// An empty deque, so `@derive(std.Default)` accepts a `VecDeque<T>` field without extra bounds.
+impl<T> std.Default for std.VecDeque<T> {
+    fn default() -> Self {
+        std.VecDeque.new<T>()
+    }
+}

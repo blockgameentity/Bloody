@@ -1,0 +1,959 @@
+namespace bsqlite
+
+priv fn tw_format_rows(rs: RowSet) -> str {
+    let text = std.bytes.Bytes.new()
+    for r in 0..rs.rows.len() {
+        for c in 0..rs.rows[r].vals.len() {
+            if c > 0 { text.push_byte('\t') }
+            fs_cell(rs.rows[r].vals[c], mut text)
+        }
+        text.push_byte('\n')
+    }
+    text.to_str() ?? "<bad>"
+}
+
+priv fn tw_query_tsv(mut db: Database, sql: str) -> (str, Plan) needs { std.sys.Fs } fails { Error } {
+    let rs = db.query(sql)?
+    let plan = rs.outcome.plan
+    (tw_format_rows(rs), plan)
+}
+
+priv fn tw_query_params_tsv(mut db: Database, sql: str, params: [OwnedVal]) -> (str, Plan) needs { std.sys.Fs } fails { Error } {
+    let rs = db.query_params(sql, params)?
+    let plan = rs.outcome.plan
+    (tw_format_rows(rs), plan)
+}
+
+priv fn tw_integrity_ok(mut db: Database) -> bool needs { std.sys.Fs } fails { Error } {
+    fs_prepared(mut db, "PRAGMA integrity_check", [])? == "ok\n"
+}
+
+priv fn tw_open_err(path: str, scratch: str) -> Option<Error> needs { std.sys.Fs } {
+    match (try Database.open_writer_trusted(path, scratch)) {
+        .Ok(db) => {
+            Database.close(move db)
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn tw_exec_res(mut db: Database, sql: str) -> (Option<i64>, Option<Error>, Option<ConstraintKind>) needs { std.sys.Fs } {
+    let (ok, err): (Option<i64>, Option<Error>) = match (try db.exec(sql)) {
+        .Ok(o) => (.Some(o.changes), .None),
+        .Err(e) => (.None, .Some(e)),
+    }
+    (ok, err, db.last_constraint_kind())
+}
+
+priv fn tw_same_res(
+    a: (Option<i64>, Option<Error>, Option<ConstraintKind>),
+    b: (Option<i64>, Option<Error>, Option<ConstraintKind>),
+) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2
+}
+
+priv fn tw_index_root(path: str, name: str) -> u32 needs { std.sys.Fs } fails { Error } {
+    let p: Pager = Pager.open(path)?
+    defer Pager.close(move p)
+    let s: Schema = load_schema(mut p)?
+    for ix in s.indexes {
+        if name_eq(ix.name, name) { return ix.root }
+    }
+    fail Error.NotFound
+}
+
+priv fn tw_put_empty_idx_interior(mut img: Vec<u8>, pgno: u32, right_child: u32) {
+    let base: u64 = (pgno.to_u64() - 1) * 512
+    for i in 0u64..12u64 { img[base + i] = 0u8 }
+    img[base] = PAGE_INTERIOR_INDEX
+    h_put_be16(mut img, base + 5, 512u16)
+    h_put_be32(mut img, base + 8, right_child)
+}
+
+test "trusted writer: open modes, persistence, admission skip, and header/admit guards" {
+    provide { std.sys.MemFs } {
+        // Default untrusted constructors keep trusted = false everywhere.
+        let ev0 = empty_evidence()
+        assert !ev0.trusted
+        {
+            let dw = Database.open_writer("/tw_def_w.db", "")?
+            defer Database.close(move dw)
+            assert !dw.session.trusted && !dw.session.facts.trusted
+            let _ = dw.exec("CREATE TABLE x(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO x VALUES(1, 'hi');")?
+        }
+        {
+            let dr = Database.open("/tw_def_w.db")?
+            defer Database.close(move dr)
+            assert !dr.session.trusted && !dr.session.facts.trusted
+        }
+        {
+            let drw = Database.open_rw("/tw_def_rw.db")?
+            defer Database.close(move drw)
+            assert !drw.session.trusted && !drw.session.facts.trusted
+        }
+        {
+            let ws = write_session("/tw_def_w.db", "")?
+            defer close_session(move ws)
+            assert !ws.trusted && !ws.facts.trusted
+        }
+
+        // Fresh DB via open_writer_trusted persists across close and standard open.
+        {
+            let db = Database.open_writer_trusted("/tw_fresh.db", "")?
+            defer Database.close(move db)
+            assert db.session.trusted && db.session.facts.trusted
+            let _ = db.exec(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, k TEXT, n INT);
+                 CREATE INDEX ix_k ON items(k);
+                 INSERT INTO items VALUES (1, 'alpha', 10), (2, 'beta', 20);",
+            )?
+            assert tw_integrity_ok(mut db)?
+        }
+        {
+            let ro = Database.open("/tw_fresh.db")?
+            defer Database.close(move ro)
+            assert tw_query_tsv(mut ro, "SELECT id, k, n FROM items ORDER BY id")?.0 == "1\talpha\t10\n2\tbeta\t20\n"
+            assert tw_integrity_ok(mut ro)?
+        }
+
+        // Reopen existing DB via open_writer_trusted skips the full admission walk.
+        std.sys.Fs.write("/tw_basic.db", test_bytes(FIXTURE_BASIC))?
+        let untrusted_reqs: u64 = {
+            let u = Database.open_writer("/tw_basic.db", "")?
+            defer Database.close(move u)
+            assert !u.session.trusted && u.session.pager.observed.claims > 0
+            u.session.pager.requests
+        }
+        {
+            let t = Database.open_writer_trusted("/tw_basic.db", "")?
+            defer Database.close(move t)
+            assert t.session.trusted && t.session.facts.trusted
+            assert t.session.pager.proof is .Closed
+            assert t.session.pager.observed.claims == 0
+            assert t.session.pager.requests < untrusted_reqs
+        }
+
+        // Existing DB update persists to standard reader.
+        {
+            let db = Database.open_writer_trusted("/tw_fresh.db", "")?
+            defer Database.close(move db)
+            assert db.session.trusted && db.session.facts.trusted
+            let _ = db.exec("UPDATE items SET n = 99 WHERE k = 'beta'; INSERT INTO items VALUES (3, 'gamma', 30);")?
+            assert tw_integrity_ok(mut db)?
+        }
+        {
+            let ro = Database.open("/tw_fresh.db")?
+            defer Database.close(move ro)
+            assert tw_query_tsv(mut ro, "SELECT id, k, n FROM items ORDER BY id")?.0 ==
+                "1\talpha\t10\n2\tbeta\t99\n3\tgamma\t30\n"
+        }
+
+        // Multi-table WAL DB opens, commits, and reopens cleanly.
+        {
+            let seed = Database.open_writer("/tw_wal.db", "/")?
+            defer Database.close(move seed)
+            let _ = seed.exec(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE a(id INTEGER PRIMARY KEY, k TEXT);
+                 CREATE INDEX ix_a ON a(k);
+                 CREATE TABLE b(id INTEGER PRIMARY KEY, ref_k TEXT, v INT);
+                 CREATE INDEX ix_b ON b(ref_k);
+                 INSERT INTO a VALUES (1, 's1');
+                 INSERT INTO b VALUES (10, 's1', 5);",
+            )?
+        }
+        {
+            let tw = Database.open_writer_trusted("/tw_wal.db", "/")?
+            defer Database.close(move tw)
+            assert tw.session.trusted && tw.session.facts.trusted
+            let _ = tw.exec(
+                "BEGIN;
+                 INSERT INTO a VALUES (2, 's2');
+                 UPDATE b SET v = 42 WHERE ref_k = 's1';
+                 COMMIT;",
+            )?
+            assert connection_int(mut tw, "SELECT count(*) FROM a")? == 2
+            assert connection_int(mut tw, "SELECT v FROM b WHERE ref_k = 's1'")? == 42
+            assert tw_integrity_ok(mut tw)?
+        }
+        {
+            let ro = Database.open("/tw_wal.db")?
+            defer Database.close(move ro)
+            assert tw_query_tsv(mut ro, "SELECT id, k FROM a ORDER BY id")?.0 == "1\ts1\n2\ts2\n"
+            assert tw_query_tsv(mut ro, "SELECT id, ref_k, v FROM b ORDER BY id")?.0 == "10\ts1\t42\n"
+            assert tw_integrity_ok(mut ro)?
+        }
+
+        // Refresh after a peer writer commits preserves trusted mode and releases locks.
+        if shared_wal_supported() {
+            let a = Database.open_writer_trusted("/tw_wal.db", "/")?
+            defer Database.close(move a)
+            let b = Database.open_writer("/tw_wal.db", "/")?
+            defer Database.close(move b)
+            let _ = b.exec("INSERT INTO a VALUES (3, 's3');")?
+            assert connection_int(mut a, "SELECT count(*) FROM a")? == 3
+            assert a.session.trusted && a.session.facts.trusted
+            assert !a.session.pager.read_lock_held && !a.session.pager.tx_write_lock
+        }
+        if rollback_dynamic_supported() {
+            let a = Database.open_writer_trusted("/tw_fresh.db", "/")?
+            defer Database.close(move a)
+            let b = Database.open_writer("/tw_fresh.db", "/")?
+            defer Database.close(move b)
+            let _ = b.exec("INSERT INTO items VALUES (4, 'delta', 40);")?
+            assert connection_int(mut a, "SELECT count(*) FROM items")? == 4
+            assert a.session.trusted && a.session.facts.trusted
+            assert a.session.pager.main_lock is .None
+        }
+
+        // Path, scratch, header, page-size, version, and unsupported-header checks.
+        assert tw_open_err("/tw_fresh.db", "bad\x00scratch") == .Some(.Usage)
+        let ws_nul: Option<Error> = match (try write_session_trusted("/tw_fresh.db", "bad\x00scratch")) {
+            .Ok(s) => {
+                close_session(move s)
+                .None
+            }
+            .Err(e) => .Some(e),
+        }
+        assert ws_nul == .Some(.Usage)
+        assert tw_open_err("/tw_bad\x00.db", "") == .Some(.Io)
+
+        let base = std.sys.Fs.read("/tw_fresh.db")?
+        let bad_magic = base.clone()
+        bad_magic[0] = 0x58u8
+        std.sys.Fs.write("/tw_bad_magic.db", bad_magic)?
+        assert tw_open_err("/tw_bad_magic.db", "") == .Some(.InvalidHeader)
+
+        let bad_ps = base.clone()
+        bad_ps[16] = 0u8
+        bad_ps[17] = 3u8
+        std.sys.Fs.write("/tw_bad_ps.db", bad_ps)?
+        assert tw_open_err("/tw_bad_ps.db", "") == .Some(.InvalidHeader)
+
+        let bad_ver = base.clone()
+        bad_ver[18] = 1u8
+        bad_ver[19] = 2u8
+        std.sys.Fs.write("/tw_bad_ver.db", bad_ver)?
+        assert tw_open_err("/tw_bad_ver.db", "") == .Some(.InvalidHeader)
+
+        let bad_lr = base.clone()
+        h_put_be32(mut bad_lr, 52, 2u32)
+        std.sys.Fs.write("/tw_bad_lr.db", bad_lr)?
+        assert tw_open_err("/tw_bad_lr.db", "") == .Some(.Unsupported)
+
+        let bad_inc = base.clone()
+        h_put_be32(mut bad_inc, 64, 1u32)
+        std.sys.Fs.write("/tw_bad_inc.db", bad_inc)?
+        assert tw_open_err("/tw_bad_inc.db", "") == .Some(.Unsupported)
+
+        // Direct admit_writer_trusted precondition checks leave facts.trusted false on failure.
+        let p = test_pager("/tw_basic.db", 4)?
+        defer Pager.close(move p)
+        let facts = empty_evidence()
+
+        p.lease.access = .Reader
+        assert (try admit_writer_trusted(mut p, mut facts)) is .Err(.Corrupt)
+        assert !facts.trusted && p.proof is .Needed
+        p.lease.access = .Exclusive
+
+        p.phase = .Opening
+        assert (try admit_writer_trusted(mut p, mut facts)) is .Err(.Corrupt)
+        assert !facts.trusted && p.proof is .Needed
+        p.phase = .Snapshot
+
+        p.edits.heads.count = 1
+        assert (try admit_writer_trusted(mut p, mut facts)) is .Err(.Corrupt)
+        assert !facts.trusted && p.proof is .Needed
+        p.edits.heads.count = 0
+
+        let orig_wv = p.snap.head.header.write_version
+        p.snap.head.header.write_version = if orig_wv == 1u8 { 2u8 } else { 1u8 }
+        assert (try admit_writer_trusted(mut p, mut facts)) is .Err(.Unsupported)
+        assert !facts.trusted && p.proof is .Needed
+        p.snap.head.header.write_version = orig_wv
+
+        admit_writer_trusted(mut p, mut facts)?
+        assert facts.trusted && p.proof is .Closed
+        assert (try admit_writer_trusted(mut p, mut facts)) is .Err(.Corrupt)
+    }
+}
+
+test "trusted writer: COUNT(*) parity vs open_writer and fast-path gating" {
+    provide { std.sys.MemFs } {
+        let schema =
+            "PRAGMA page_size=512;
+             CREATE TABLE ce(id INTEGER PRIMARY KEY, k INT);
+             CREATE INDEX ix_ce ON ce(k);
+             CREATE TABLE c(id INTEGER PRIMARY KEY, k INT, u INT, z INT, s TEXT COLLATE NOCASE, t TEXT, a INT, b INT);
+             CREATE INDEX ix_ck ON c(k);
+             CREATE INDEX ix_cdesc ON c(k DESC);
+             CREATE INDEX ix_cs ON c(s);
+             CREATE INDEX ix_ct ON c(t);
+             CREATE INDEX ix_cab ON c(a, b);
+             CREATE INDEX ix_cpart ON c(u) WHERE u > 0;
+             INSERT INTO c VALUES
+                 (1, 10, 5, 7, 'Alice', '10', 1, 1),
+                 (2, 10, 5, 8, 'alice', '010', 1, 2),
+                 (3, 20, 0, 7, 'ALICE', '20', 1, 3),
+                 (4, NULL, -1, 9, 'bob', '30', 1, 4),
+                 (5, NULL, NULL, NULL, 'Carol', NULL, 1, 5),
+                 (6, 10, 2, 8, 'dave', '40', 2, 1);
+             CREATE TABLE cmulti(id INTEGER PRIMARY KEY, k INT, pad TEXT);
+             CREATE INDEX ix_cm ON cmulti(k);"
+        let ins_m = "INSERT INTO cmulti VALUES"
+        for i in 1i64..201i64 {
+            if i > 1 { ins_m.push(",") }
+            let k = i % 7
+            ins_m.push("($i,$k,'pppppppppppppppppppp')")
+        }
+        {
+            let seed = Database.open_writer("/tw_cnt_seed.db", "")?
+            defer Database.close(move seed)
+            let _ = seed.exec(schema)?
+            let _ = seed.exec(ins_m)?
+        }
+        let img = std.sys.Fs.read("/tw_cnt_seed.db")?
+        std.sys.Fs.write("/tw_cnt_u.db", img)?
+        std.sys.Fs.write("/tw_cnt_t.db", img)?
+
+        let dbu = Database.open_writer("/tw_cnt_u.db", "")?
+        defer Database.close(move dbu)
+        let dbt = Database.open_writer_trusted("/tw_cnt_t.db", "")?
+        defer Database.close(move dbt)
+
+        let queries = [
+            "SELECT count(*) FROM ce",
+            "SELECT count(*) FROM ce WHERE k = 1",
+            "SELECT count(*) FROM c",
+            "SELECT count(*) FROM c NOT INDEXED",
+            "SELECT count(*) FROM c WHERE k = 10",
+            "SELECT count(*) FROM c WHERE k = 999",
+            "SELECT count(*) FROM c INDEXED BY ix_cdesc WHERE k = 10",
+            "SELECT count(*) FROM c WHERE z = 7",
+            "SELECT count(*) FROM c NOT INDEXED WHERE k = 10",
+            "SELECT count(*) FROM c WHERE k = NULL",
+            "SELECT count(*) FROM c WHERE k IS NULL",
+            "SELECT count(*) FROM c WHERE k = '10'",
+            "SELECT count(*) FROM c WHERE k = 10.0",
+            "SELECT count(*) FROM c WHERE k = 'nope'",
+            "SELECT count(*) FROM c WHERE s = 'alice'",
+            "SELECT count(*) FROM c WHERE s = 'ALICE' COLLATE BINARY",
+            "SELECT count(*) FROM c WHERE t = 10",
+            "SELECT count(*) FROM c WHERE u = 5",
+            "SELECT count(*) FROM c WHERE u = -1",
+            "SELECT count(*) FROM c WHERE a = 1",
+            "SELECT count(*) FROM c WHERE a = 1 AND b = 3",
+            "SELECT count(*) FROM c WHERE a = 1 AND b > 2",
+            "SELECT count(*) FROM c WHERE a = 1 AND u = 5",
+            "SELECT count(*) FROM c WHERE k = 10 HAVING count(*) > 99",
+            "SELECT count(*) FROM c WHERE k = 10 HAVING count(*) >= 3",
+            "SELECT a, count(*) FROM c WHERE k = 10 GROUP BY a ORDER BY a",
+            "SELECT DISTINCT count(*) FROM c WHERE k = 10",
+            "SELECT count(*) FROM c WHERE k = 10 LIMIT 0",
+            "SELECT count(*) FROM c WHERE k = 10 LIMIT 1",
+            "SELECT count(*) FROM c WHERE k = 10 LIMIT 1 OFFSET 1",
+            "SELECT count(*) FILTER (WHERE b > 2) FROM c WHERE a = 1",
+            "SELECT count(*) + 1 FROM c WHERE k = 10",
+            "SELECT count(k) FROM c WHERE a = 1",
+            "SELECT count(*) FROM c WHERE k = 10 ORDER BY 1",
+            "SELECT count(*) FROM cmulti",
+            "SELECT count(*) FROM cmulti WHERE k = 3",
+        ]
+
+        for fp in [1u64, 0u64] {
+            let _ = dbu.exec("PRAGMA bsqlite_fast_paths = $fp")?
+            let _ = dbt.exec("PRAGMA bsqlite_fast_paths = $fp")?
+            for sql in queries {
+                let (wu, _) = tw_query_tsv(mut dbu, sql)?
+                let (wt, _) = tw_query_tsv(mut dbt, sql)?
+                assert wt == wu
+            }
+            assert tw_query_params_tsv(mut dbu, "SELECT count(*) FROM c WHERE k = ?1", [.Null])?.0 == "0\n"
+            assert tw_query_params_tsv(mut dbt, "SELECT count(*) FROM c WHERE k = ?1", [.Null])?.0 == "0\n"
+            assert tw_query_params_tsv(mut dbt, "SELECT count(*) FROM c WHERE k = ?1", [.Int(10)])?.0 ==
+                tw_query_params_tsv(mut dbu, "SELECT count(*) FROM c WHERE k = ?1", [.Int(10)])?.0
+            assert tw_query_params_tsv(mut dbt, "SELECT count(*) FROM c WHERE k = ?1", [.Int(999)])?.0 ==
+                tw_query_params_tsv(mut dbu, "SELECT count(*) FROM c WHERE k = ?1", [.Int(999)])?.0
+        }
+
+        // Verify trusted fast_paths = 1 hits Plan.CountStar while untrusted does not, and
+        // clauses ineligible for is_count_star_eq stay off Plan.CountStar.
+        let _ = dbu.exec("PRAGMA bsqlite_fast_paths = 1")?
+        let _ = dbt.exec("PRAGMA bsqlite_fast_paths = 1")?
+        let (_, plan_u) = tw_query_tsv(mut dbu, "SELECT count(*) FROM c WHERE k = 10")?
+        let (_, plan_t) = tw_query_tsv(mut dbt, "SELECT count(*) FROM c WHERE k = 10")?
+        assert !(plan_u is .CountStar) && plan_t is .CountStar
+
+        let (_, plan_comp) = tw_query_tsv(mut dbt, "SELECT count(*) FROM c WHERE a = 1 AND b = 3")?
+        assert plan_comp is .CountStar
+
+        let out_t = Output.memory()
+        let done_t = execute_one(mut dbt.session, "SELECT count(*) FROM c WHERE k = 10", false, mut out_t)?
+        assert done_t.plan is .CountStar && (out_t.buf.to_str() ?? "") == "3\n"
+
+        let rejected = [
+            "SELECT count(*) FROM c NOT INDEXED WHERE k = 10",
+            "SELECT count(*) FROM c WHERE k = NULL",
+            "SELECT count(*) FROM c WHERE u = 5",
+            "SELECT count(*) FROM c WHERE a = 1 AND b > 2",
+            "SELECT count(*) FROM c WHERE a = 1 AND u = 5",
+            "SELECT count(*) FROM c WHERE k = 10 HAVING count(*) >= 3",
+            "SELECT DISTINCT count(*) FROM c WHERE k = 10",
+            "SELECT count(*) FROM c WHERE k = 10 LIMIT 1",
+            "SELECT count(*) FROM c WHERE k = 10 LIMIT 1 OFFSET 1",
+            "SELECT count(*) FILTER (WHERE b > 2) FROM c WHERE a = 1",
+            "SELECT count(*) + 1 FROM c WHERE k = 10",
+            "SELECT count(k) FROM c WHERE a = 1",
+            "SELECT count(*) FROM c WHERE k = 10 ORDER BY 1",
+        ]
+        for sql in rejected {
+            let (_, pt) = tw_query_tsv(mut dbt, sql)?
+            assert !(pt is .CountStar)
+        }
+    }
+}
+
+test "trusted writer: count_index_cells and count_index_eq bounds and error checks" {
+    provide { std.sys.MemFs } {
+        let img_cyc = numbered_pages(8)?
+        tw_put_empty_idx_interior(mut img_cyc, 2, 2)
+        tw_put_empty_idx_interior(mut img_cyc, 3, 4)
+        tw_put_empty_idx_interior(mut img_cyc, 4, 3)
+        let tbl_off: u64 = 4 * 512
+        for i in 0u64..8u64 { img_cyc[tbl_off + i] = 0u8 }
+        img_cyc[tbl_off] = PAGE_LEAF_TABLE
+        h_put_be16(mut img_cyc, tbl_off + 5, 512u16)
+        tw_put_empty_idx_interior(mut img_cyc, 6, 99)
+        std.sys.Fs.write("/tw_cyc.db", img_cyc)?
+        {
+            let p = test_pager("/tw_cyc.db", 4)?
+            defer Pager.close(move p)
+            for bad_root in [0u32, 1u32, 2u32, 3u32, 5u32] {
+                assert (try count_index_cells(mut p, bad_root)) is .Err(.Corrupt)
+            }
+            assert (try count_index_cells(mut p, 99)) is .Err(.Truncated)
+            assert (try count_index_cells(mut p, 6)) is .Err(.Truncated)
+        }
+
+        let img_deep = numbered_pages(40)?
+        for pg in 2u32..35u32 { tw_put_empty_idx_interior(mut img_deep, pg, pg + 1) }
+        let leaf_off: u64 = 34 * 512
+        for i in 0u64..8u64 { img_deep[leaf_off + i] = 0u8 }
+        img_deep[leaf_off] = PAGE_LEAF_INDEX
+        h_put_be16(mut img_deep, leaf_off + 5, 512u16)
+        std.sys.Fs.write("/tw_deep.db", img_deep)?
+        {
+            let p = test_pager("/tw_deep.db", 4)?
+            defer Pager.close(move p)
+            assert (try count_index_cells(mut p, 2)) is .Err(.Corrupt)
+        }
+
+        {
+            let w = Database.open_writer("/tw_eq.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=512; CREATE TABLE s(id INTEGER PRIMARY KEY, k TEXT); CREATE INDEX ixs ON s(k); INSERT INTO s VALUES (1, 'aaa'), (2, 'bbb');")?
+        }
+        let s_root = tw_index_root("/tw_eq.db", "ixs")?
+        {
+            let p = test_pager("/tw_eq.db", 4)?
+            defer Pager.close(move p)
+            let sp = CompositeSpec { eq_count: 0u8, has_range: true, like_byte: 0x61u8 }
+            let like_plan = IndexPlan { root: s_root, arity: 1, access: .Composite(sp) }
+            assert (try count_index_eq(mut p, like_plan, b"")) is .Err(.Unsupported)
+
+            let e = Edge { value: .LitText { off: 0, len: 3 }, inclusive: true }
+            let miss_plan = IndexPlan {
+                root: s_root,
+                arity: 1,
+                access: .Bounded(IndexKey { column: 0, coll: .Binary, desc: false }, .Text, Bounds { lo: .Some(e), hi: .Some(e), equal: true }),
+            }
+            assert count_index_eq(mut p, miss_plan, b"zzz")? == 0
+        }
+    }
+}
+
+test "trusted writer: DML parity across secondary indexes, affinity, DESC, subqueries, and constraints" {
+    provide { std.sys.MemFs } {
+        let schema =
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, u TEXT UNIQUE, k INT, s TEXT COLLATE NOCASE, a INT, b INT, v INT);
+             CREATE INDEX ix_k ON t(k);
+             CREATE INDEX ix_s ON t(s);
+             CREATE INDEX ix_ab ON t(a, b);
+             INSERT INTO t VALUES
+                 (1, 'u1', 10, 'Alice', 1, 2, 0),
+                 (2, 'u2', 10, 'alice', 1, 1, 0),
+                 (3, 'u3', 20, 'bob', 2, 5, 0),
+                 (4, '123', 20, 'Carol', 2, 9, 0),
+                 (5, 'u5', NULL, 'ALICE', 1, 3, 0);
+             CREATE TABLE td(id INTEGER PRIMARY KEY, s TEXT, k INT, v INT);
+             CREATE INDEX ix_ds ON td(s DESC);
+             CREATE INDEX ix_dk ON td(k DESC);
+             INSERT INTO td VALUES (1, 'alpha', 1, 0), (2, 'beta', 2, 0), (3, 'beta', 3, 0), (4, 'gamma', 2, 0);
+             CREATE TABLE wr(pk INT PRIMARY KEY, k TEXT, v INT) WITHOUT ROWID;
+             CREATE INDEX ix_wrk ON wr(k);
+             INSERT INTO wr VALUES (1, 'p1', 0), (2, 'p2', 0), (3, 'p1', 0);
+             CREATE TABLE ref_ids(x INT);
+             INSERT INTO ref_ids VALUES (2), (3), (5), (42);"
+        {
+            let seed = Database.open_writer("/tw_dml_seed.db", "")?
+            defer Database.close(move seed)
+            let _ = seed.exec(schema)?
+        }
+        let img = std.sys.Fs.read("/tw_dml_seed.db")?
+        std.sys.Fs.write("/tw_dml_u.db", img)?
+        std.sys.Fs.write("/tw_dml_t.db", img)?
+
+        let dbu = Database.open_writer("/tw_dml_u.db", "")?
+        defer Database.close(move dbu)
+        let dbt = Database.open_writer_trusted("/tw_dml_t.db", "")?
+        defer Database.close(move dbt)
+
+        // Trusted DML uses bounded secondary-index seeks on matching equality predicates.
+        assert mt_dml_proof(mut dbt.session, "DELETE FROM t WHERE u = 'u2'")? is .Bounded(_, 1)
+        assert mt_dml_proof(mut dbt.session, "DELETE FROM t WHERE k = 10")? is .Bounded(_, 2)
+        assert mt_dml_proof(mut dbt.session, "DELETE FROM t WHERE s = 'alice'")? is .Bounded(_, 3)
+        assert mt_dml_proof(mut dbt.session, "DELETE FROM t WHERE a = 1")? is .Bounded(_, 3)
+        assert mt_dml_proof(mut dbt.session, "DELETE FROM td WHERE s = 'beta'")? is .Bounded(_, 2)
+
+        let steps = [
+            "UPDATE t SET v = v + 1 WHERE u = 'u2'",
+            "UPDATE t SET v = v + 10 WHERE k = 10",
+            "UPDATE t SET v = v + 100 WHERE s = 'ALICE'",
+            "UPDATE t SET v = v + 1000 WHERE a = 1",
+            "UPDATE t SET v = v + 2 WHERE a = 1 AND b = 2",
+            "UPDATE t SET v = v + 3 WHERE k = '10'",
+            "UPDATE t SET v = v + 4 WHERE k = 1.5",
+            "UPDATE t SET v = v + 5 WHERE k = 20.0",
+            "UPDATE t SET v = v + 6 WHERE k = NULL",
+            "UPDATE t SET v = v + 7 WHERE k = 'abc'",
+            "UPDATE t SET v = v + 8 WHERE u = 123",
+            "UPDATE td SET v = v + 5 WHERE s = 'beta'",
+            "DELETE FROM td WHERE k = 2",
+            "UPDATE wr SET v = 99 WHERE k = 'p1'",
+            "UPDATE t SET v = v + 7 WHERE k = 20 AND id IN (SELECT x FROM ref_ids)",
+            "DELETE FROM t WHERE a = 2 AND EXISTS (SELECT 1 FROM ref_ids WHERE ref_ids.x = t.b)",
+            "UPDATE t SET v = (SELECT max(x) FROM ref_ids) WHERE u = 'u1'",
+            "INSERT INTO t VALUES (6, 'u6', 'abc', 'dave', 3, 1, 0)",
+            "UPDATE t SET v = v + 1 WHERE k = 10",
+            "UPDATE t SET v = v + 9 WHERE k = 'abc'",
+            "DELETE FROM t WHERE k = 10",
+            "INSERT INTO t VALUES (7, 'u5', 30, 'erin', 3, 2, 0)",
+            "UPDATE t SET u = 'u6' WHERE id = 5",
+            "INSERT INTO t VALUES (6, 'u9', 30, 'frank', 3, 3, 0)",
+            "INSERT INTO t VALUES (8, 'u8', 30, 'grace', 3, 4, 0)",
+        ]
+        for sql in steps {
+            let ru = tw_exec_res(mut dbu, sql)
+            let rt = tw_exec_res(mut dbt, sql)
+            assert tw_same_res(ru, rt)
+        }
+        assert tw_query_tsv(mut dbu, "SELECT id, u, k, s, a, b, v FROM t ORDER BY id")?.0 ==
+            tw_query_tsv(mut dbt, "SELECT id, u, k, s, a, b, v FROM t ORDER BY id")?.0
+        assert tw_query_tsv(mut dbu, "SELECT id, s, k, v FROM td ORDER BY id")?.0 ==
+            tw_query_tsv(mut dbt, "SELECT id, s, k, v FROM td ORDER BY id")?.0
+        assert tw_query_tsv(mut dbu, "SELECT pk, k, v FROM wr ORDER BY pk")?.0 ==
+            tw_query_tsv(mut dbt, "SELECT pk, k, v FROM wr ORDER BY pk")?.0
+
+        // After storing TEXT 'abc' in INT column k, mixed-affinity guard falls back safely to primary.
+        assert mt_dml_proof(mut dbt.session, "DELETE FROM t WHERE k = 10")? is .Primary
+        assert mt_dml_proof(mut dbt.session, "DELETE FROM t WHERE u = 'u8'")? is .Bounded(_, 1)
+        let u_err = tw_exec_res(mut dbt, "INSERT INTO t VALUES (9, 'u8', 1, 'x', 1, 1, 0)")
+        assert u_err.1 == .Some(.Constraint) && u_err.2 == .Some(.Unique)
+        let pk_err = tw_exec_res(mut dbt, "INSERT INTO t VALUES (8, 'u88', 1, 'x', 1, 1, 0)")
+        assert pk_err.1 == .Some(.Constraint) && pk_err.2 == .Some(.PrimaryKey)
+        assert tw_integrity_ok(mut dbt)?
+    }
+}
+
+test "trusted writer: FK parity across actions, multi-column, self-referencing, and ConstraintKind" {
+    provide { std.sys.MemFs } {
+        let schema =
+            "CREATE TABLE p(id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+             CREATE TABLE c_cas(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE, pcode TEXT REFERENCES p(code));
+             CREATE INDEX ix_cc_pid ON c_cas(pid);
+             CREATE INDEX ix_cc_pc ON c_cas(pcode);
+             CREATE TABLE c_null(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE SET NULL);
+             CREATE INDEX ix_cn_pid ON c_null(pid);
+             CREATE TABLE c_def(id INTEGER PRIMARY KEY, pid INT DEFAULT 0 REFERENCES p(id) ON DELETE SET DEFAULT);
+             CREATE INDEX ix_cd_pid ON c_def(pid);
+             CREATE TABLE c_res(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE RESTRICT);
+             CREATE INDEX ix_cr_pid ON c_res(pid);
+             CREATE TABLE c_noa(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE NO ACTION);
+             CREATE INDEX ix_cna_pid ON c_noa(pid);
+             CREATE TABLE mp(a INT, b INT, PRIMARY KEY(a, b));
+             CREATE TABLE mc(id INTEGER PRIMARY KEY, a INT, b INT, FOREIGN KEY(a, b) REFERENCES mp(a, b) ON DELETE CASCADE);
+             CREATE INDEX ix_mc_a ON mc(a);
+             CREATE TABLE node(id INTEGER PRIMARY KEY, pid INT REFERENCES node(id) ON DELETE CASCADE ON UPDATE CASCADE);
+             CREATE INDEX ix_node_pid ON node(pid);
+             INSERT INTO p VALUES (0, 'p0'), (1, 'p1'), (2, 'p2'), (3, 'p3'), (4, 'p4'), (5, 'p5');
+             INSERT INTO c_cas VALUES (1, 1, 'p0'), (2, 2, 'p0'), (3, 1, NULL);
+             INSERT INTO c_null VALUES (1, 1), (2, 2);
+             INSERT INTO c_def VALUES (1, 1), (2, 2);
+             INSERT INTO c_res VALUES (1, 3);
+             INSERT INTO c_noa VALUES (1, 4);
+             INSERT INTO mp VALUES (1, 1), (1, 2), (2, 1);
+             INSERT INTO mc VALUES (1, 1, 1), (2, 1, 2), (3, 1, NULL), (4, 2, 1);
+             INSERT INTO node VALUES (1, NULL), (2, 1), (3, 2), (4, 4);"
+        {
+            let seed = Database.open_writer("/tw_fk_seed.db", "")?
+            defer Database.close(move seed)
+            let _ = seed.exec(schema)?
+        }
+        let img = std.sys.Fs.read("/tw_fk_seed.db")?
+        std.sys.Fs.write("/tw_fk_u.db", img)?
+        std.sys.Fs.write("/tw_fk_t.db", img)?
+
+        let dbu = Database.open_writer("/tw_fk_u.db", "")?
+        defer Database.close(move dbu)
+        let dbt = Database.open_writer_trusted("/tw_fk_t.db", "")?
+        defer Database.close(move dbt)
+        let _ = dbu.exec("PRAGMA foreign_keys = ON")?
+        let _ = dbt.exec("PRAGMA foreign_keys = ON")?
+
+        let steps = [
+            "INSERT INTO c_cas VALUES (9, 5, 'missing_code')",
+            "INSERT INTO c_cas VALUES (10, 5, 'p5')",
+            "DELETE FROM p WHERE id = 3",
+            "DELETE FROM p WHERE id = 4",
+            "UPDATE p SET id = 11 WHERE id = 1",
+            "DELETE FROM p WHERE id = 2",
+            "DELETE FROM mp WHERE a = 1 AND b = 1",
+            "UPDATE node SET id = 10 WHERE id = 1",
+            "UPDATE node SET id = 40 WHERE id = 4",
+            "UPDATE node SET id = 20, pid = 10 WHERE id = 10",
+            "DELETE FROM node WHERE id = 40",
+            "DELETE FROM node WHERE id = 20",
+        ]
+        for sql in steps {
+            let ru = tw_exec_res(mut dbu, sql)
+            let rt = tw_exec_res(mut dbt, sql)
+            assert tw_same_res(ru, rt)
+        }
+
+        let fk_ins = tw_exec_res(mut dbt, "INSERT INTO c_cas VALUES (99, 5, 'nope')")
+        assert fk_ins.1 == .Some(.Constraint) && fk_ins.2 == .Some(.ForeignKey)
+        let fk_res = tw_exec_res(mut dbt, "DELETE FROM p WHERE id = 3")
+        assert fk_res.1 == .Some(.Constraint) && fk_res.2 == .Some(.ForeignKey)
+        let fk_noa = tw_exec_res(mut dbt, "DELETE FROM p WHERE id = 4")
+        assert fk_noa.1 == .Some(.Constraint) && fk_noa.2 == .Some(.ForeignKey)
+
+        for tbl in [
+            "SELECT id, code FROM p ORDER BY id",
+            "SELECT id, pid, pcode FROM c_cas ORDER BY id",
+            "SELECT id, pid FROM c_null ORDER BY id",
+            "SELECT id, pid FROM c_def ORDER BY id",
+            "SELECT id, a, b FROM mc ORDER BY id",
+            "SELECT id, pid FROM node ORDER BY id",
+        ] {
+            assert tw_query_tsv(mut dbu, tbl)?.0 == tw_query_tsv(mut dbt, tbl)?.0
+        }
+        assert tw_integrity_ok(mut dbt)?
+    }
+}
+
+test "trusted writer: FK actions on unordered secondary index preserve primary-key order" {
+    provide { std.sys.MemFs } {
+        let schema =
+            "CREATE TABLE p(id INTEGER PRIMARY KEY);
+             CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) ON DELETE CASCADE, k INTEGER);
+             CREATE INDEX ix_c_pid_k ON c(pid, k);
+             CREATE TABLE log(id INTEGER PRIMARY KEY);
+             CREATE TRIGGER tr_c_del AFTER DELETE ON c BEGIN
+                 DELETE FROM log WHERE id = OLD.id + 1;
+                 INSERT INTO log VALUES (OLD.id);
+             END;
+             INSERT INTO p VALUES (1);
+             INSERT INTO c VALUES (1, 1, 2), (2, 1, 1);
+             INSERT INTO log VALUES (2);
+
+             CREATE TABLE node(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES node(id) ON UPDATE CASCADE ON DELETE CASCADE, k INTEGER);
+             CREATE INDEX ix_node_pid_k ON node(pid, k);
+             CREATE TABLE nlog(seq INTEGER PRIMARY KEY, op TEXT, old_id INTEGER, new_id INTEGER, old_pid INTEGER, new_pid INTEGER);
+             CREATE TRIGGER tr_node_upd AFTER UPDATE ON node BEGIN
+                 INSERT INTO nlog(op, old_id, new_id, old_pid, new_pid) VALUES ('u', OLD.id, NEW.id, OLD.pid, NEW.pid);
+             END;
+             CREATE TRIGGER tr_node_del AFTER DELETE ON node BEGIN
+                 INSERT INTO nlog(op, old_id, new_id, old_pid, new_pid) VALUES ('d', OLD.id, NULL, OLD.pid, NULL);
+             END;
+             INSERT INTO node VALUES (1, 2, 30), (2, 2, 10), (3, 2, 20), (5, 10, 20), (10, NULL, 99), (15, 10, 10);
+
+             CREATE TABLE wp(id TEXT PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE wc(id TEXT PRIMARY KEY, pid TEXT REFERENCES wp(id) ON DELETE CASCADE, k INTEGER) WITHOUT ROWID;
+             CREATE INDEX ix_wc_pid_k ON wc(pid, k);
+             CREATE TABLE wlog(seq INTEGER PRIMARY KEY, id TEXT);
+             CREATE TRIGGER tr_wc_del AFTER DELETE ON wc BEGIN
+                 INSERT INTO wlog(id) VALUES (OLD.id);
+             END;
+             INSERT INTO wp VALUES ('p1');
+             INSERT INTO wc VALUES ('a', 'p1', 3), ('b', 'p1', 1), ('c', 'p1', 2);"
+        {
+            let seed = Database.open_writer("/tw_fko_seed.db", "")?
+            defer Database.close(move seed)
+            let _ = seed.exec(schema)?
+        }
+        let img = std.sys.Fs.read("/tw_fko_seed.db")?
+        std.sys.Fs.write("/tw_fko_u.db", img)?
+        std.sys.Fs.write("/tw_fko_t.db", img)?
+
+        let dbu = Database.open_writer("/tw_fko_u.db", "")?
+        defer Database.close(move dbu)
+        let dbt = Database.open_writer_trusted("/tw_fko_t.db", "")?
+        defer Database.close(move dbt)
+        let _ = dbu.exec("PRAGMA foreign_keys = ON")?
+        let _ = dbt.exec("PRAGMA foreign_keys = ON")?
+
+        // Composite index visits (2,1,1) before (1,1,2); primary order visits 1 then 2 so log(2) does not collide.
+        let r_del_u = tw_exec_res(mut dbu, "DELETE FROM p WHERE id = 1")
+        let r_del_t = tw_exec_res(mut dbt, "DELETE FROM p WHERE id = 1")
+        assert r_del_u.1 is .None && tw_same_res(r_del_u, r_del_t)
+        assert connection_int(mut dbt, "SELECT count(*) FROM p")? == 0
+        assert connection_int(mut dbt, "SELECT count(*) FROM c")? == 0
+        assert tw_query_tsv(mut dbt, "SELECT id FROM log ORDER BY id")?.0 == "1\n2\n"
+
+        // Self-referencing updates place the moved row at its original locator, and delete skips it.
+        for sql in [
+            "UPDATE node SET id = 20 WHERE id = 2",
+            "UPDATE node SET id = 4, pid = 10 WHERE id = 10",
+            "DELETE FROM node WHERE id = 20",
+            "DELETE FROM wp WHERE id = 'p1'",
+        ] {
+            let ru = tw_exec_res(mut dbu, sql)
+            let rt = tw_exec_res(mut dbt, sql)
+            assert ru.1 is .None && tw_same_res(ru, rt)
+        }
+        let nlog_q = "SELECT op, old_id, coalesce(new_id, -1), coalesce(old_pid, -1), coalesce(new_pid, -1) FROM nlog ORDER BY seq"
+        let want_nlog = "u\t1\t1\t2\t20\nu\t20\t20\t2\t20\nu\t3\t3\t2\t20\nu\t2\t20\t2\t2\nu\t5\t5\t10\t4\nu\t4\t4\t10\t4\nu\t15\t15\t10\t4\nu\t10\t4\t-1\t10\nd\t1\t-1\t20\t-1\nd\t3\t-1\t20\t-1\nd\t20\t-1\t20\t-1\n"
+        assert tw_query_tsv(mut dbu, nlog_q)?.0 == want_nlog
+        assert tw_query_tsv(mut dbt, nlog_q)?.0 == want_nlog
+        assert tw_query_tsv(mut dbt, "SELECT id, pid FROM node ORDER BY id")?.0 == "4\t4\n5\t4\n15\t4\n"
+        assert tw_query_tsv(mut dbt, "SELECT id FROM wlog ORDER BY seq")?.0 == "a\nb\nc\n"
+        assert tw_integrity_ok(mut dbt)?
+    }
+}
+
+test "trusted writer: schema changes and VACUUM preserve trusted mode and index accuracy" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer_trusted("/tw_ddl.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, name TEXT);
+             INSERT INTO t VALUES (1, 10, 'a'), (2, 10, 'b'), (3, 20, 'c');",
+        )?
+        let _ = db.exec("CREATE INDEX ix_k ON t(k);")?
+        assert db.session.trusted && db.session.facts.trusted
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 3
+        let (cnt_k, plan_k) = tw_query_tsv(mut db, "SELECT count(*) FROM t WHERE k = 10")?
+        assert cnt_k == "2\n" && plan_k is .CountStar
+
+        let _ = db.exec("ALTER TABLE t ADD COLUMN tag TEXT DEFAULT 'x';")?
+        assert db.session.trusted && db.session.facts.trusted
+        let _ = db.exec("CREATE INDEX ix_tag ON t(tag); UPDATE t SET tag = 'y' WHERE k = 10;")?
+        assert db.session.trusted && db.session.facts.trusted
+        assert connection_int(mut db, "SELECT count(*) FROM t WHERE tag = 'y'")? == 2
+
+        let _ = db.exec("REINDEX ix_k; REINDEX;")?
+        assert db.session.trusted && db.session.facts.trusted
+        assert connection_int(mut db, "SELECT count(*) FROM t WHERE k = 10")? == 2
+
+        let _ = db.exec("DROP INDEX ix_k;")?
+        assert db.session.trusted && db.session.facts.trusted
+        let _ = db.exec("DELETE FROM t WHERE k = 20;")?
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 2
+
+        let _ = db.exec("VACUUM;")?
+        assert db.session.trusted && db.session.facts.trusted
+        assert connection_int(mut db, "SELECT count(*) FROM t WHERE tag = 'y'")? == 2
+        assert tw_integrity_ok(mut db)?
+    }
+}
+
+test "trusted writer: untrusted open and open_writer never use stale or short secondary index for COUNT(*)" {
+    provide { std.sys.MemFs } {
+        // Stale secondary index: table row 1 changed from 'ztag1' to 'ztag9', index still has 2 'ztag1' entries.
+        {
+            let w = Database.open_writer("/tw_stale.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("CREATE TABLE cs(id INTEGER PRIMARY KEY, k TEXT, tag INT); CREATE INDEX ixcs ON cs(k); INSERT INTO cs VALUES (1, 'ztag1', 77), (2, 'ztag1', 88), (3, 'ztag2', 99);")?
+        }
+        let cs_root = jp_table_root("/tw_stale.db", "cs")?
+        let cs_img = std.sys.Fs.read("/tw_stale.db")?
+        let cs_leaves: Vec<u32> = []
+        jp_collect_table_leaves(cs_img.view_of(), cs_root, mut cs_leaves)?
+        assert jp_patch_in_pages(mut cs_img, cs_leaves.view_of(), [0x7au8, 0x74u8, 0x61u8, 0x67u8, 0x31u8, 77u8], 4, 0x39u8) == 1
+        std.sys.Fs.write("/tw_stale.db", cs_img)?
+        for as_writer in [false, true] {
+            let h = if as_writer { Database.open_writer("/tw_stale.db", "")? } else { Database.open("/tw_stale.db")? }
+            defer Database.close(move h)
+            assert !h.session.trusted && !h.session.facts.trusted
+            for fp in [1u64, 0u64] {
+                let _ = h.exec("PRAGMA bsqlite_fast_paths = $fp")?
+                assert connection_int(mut h, "SELECT count(*) FROM cs WHERE k = 'ztag1'")? == 1
+                assert connection_int(mut h, "SELECT count(*) FROM cs")? == 3
+            }
+        }
+
+        // Short secondary index: table has 3 rows, index only has 1 entry.
+        {
+            let w = Database.open_writer("/tw_short.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=512; CREATE TABLE cm(id INTEGER PRIMARY KEY, k INT); CREATE INDEX ixcm ON cm(k); INSERT INTO cm VALUES (1, 10), (2, 20), (3, 30);")?
+        }
+        let cm_root = tw_index_root("/tw_short.db", "ixcm")?
+        let cm_base = std.sys.Fs.read("/tw_short.db")?
+        let cm_short = cm_base.clone()
+        let short_rows: Vec<WriteRow> = [WriteRow { id: 1, vals: [.Int(10)] }]
+        pack_tree(mut cm_short, 512, cm_root, .Index, short_rows, [], [0, -2])?
+        std.sys.Fs.write("/tw_short.db", cm_short)?
+        for as_writer in [false, true] {
+            let h = if as_writer { Database.open_writer("/tw_short.db", "")? } else { Database.open("/tw_short.db")? }
+            defer Database.close(move h)
+            assert !h.session.trusted && !h.session.facts.trusted
+            for fp in [1u64, 0u64] {
+                let _ = h.exec("PRAGMA bsqlite_fast_paths = $fp")?
+                assert connection_int(mut h, "SELECT count(*) FROM cm")? == 3
+            }
+        }
+        // Contrast: open_writer_trusted trusts the index when fast_paths = 1 (caller-vouched contract).
+        {
+            let ts = Database.open_writer_trusted("/tw_short.db", "")?
+            defer Database.close(move ts)
+            assert connection_int(mut ts, "SELECT count(*) FROM cm")? == 1
+            assert connection_int(mut ts, "SELECT count(*) FROM cm NOT INDEXED")? == 3
+        }
+        {
+            let te = Database.open_writer_trusted("/tw_stale.db", "")?
+            defer Database.close(move te)
+            let (cnt, plan) = tw_query_tsv(mut te, "SELECT count(*) FROM cs WHERE k = 'ztag1'")?
+            assert cnt == "2\n" && plan is .CountStar
+        }
+    }
+}
+
+priv fn tw_query_unsupported(mut db: Database, sql: str, params: [OwnedVal]) -> bool needs { std.sys.Fs } {
+    match (try db.query_params(sql, params)) {
+        .Ok(_) => false,
+        .Err(e) => e is .Unsupported,
+    }
+}
+
+test "partial index: qualified predicate UPDATE maintenance and implied INDEXED BY" {
+    provide { std.sys.MemFs } {
+        for fk_on in [false, true] {
+            let p = if fk_on { "/tw_part_fk.db" } else { "/tw_part_nofk.db" }
+            {
+                let db = Database.open_writer_trusted(p, "")?
+                defer Database.close(move db)
+                let fk_sql = if fk_on { "PRAGMA foreign_keys = ON;" } else { "PRAGMA foreign_keys = OFF;" }
+                let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; $fk_sql")?
+                let _ = db.exec("CREATE TABLE project (id TEXT PRIMARY KEY);")?
+                let _ = db.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, time_updated INTEGER NOT NULL, time_suspended INTEGER, revert TEXT, doorbell INTEGER DEFAULT 0 NOT NULL, FOREIGN KEY (project_id) REFERENCES project(id) ON DELETE CASCADE);")?
+                let _ = db.exec("CREATE INDEX IF NOT EXISTS session_v2_doorbell_idx ON session_v2 (id) WHERE `session_v2`.`doorbell` = 1;")?
+                let _ = db.exec("CREATE INDEX IF NOT EXISTS session_v2_time_suspended_idx ON session_v2 (time_suspended) WHERE `session_v2`.`time_suspended` IS NOT NULL;")?
+                let _ = db.exec("INSERT INTO project (id) VALUES ('p1');")?
+                let _ = db.exec("INSERT INTO session_v2 (id, project_id, time_updated, time_suspended, revert, doorbell) VALUES ('s1', 'p1', 10, NULL, NULL, 0), ('s2', 'p1', 10, NULL, NULL, 1), ('s3', 'p1', 10, 99, NULL, 1), ('s4', 'p1', 10, NULL, 'r', 1);")?
+
+                // UPDATE 0 -> 1 stays visible through both unhinted and INDEXED BY queries,
+                // covering both the `.Selected` (FK off) and `.All` (FK on) write paths.
+                let _ = db.exec_params("UPDATE session_v2 SET doorbell = 1, time_updated = time_updated WHERE id = ?", [OwnedVal.Text(std.bytes.of_str("s1"))])?
+                let ring_hint = "SELECT id FROM session_v2 INDEXED BY session_v2_doorbell_idx WHERE doorbell = 1 AND time_suspended IS NULL AND revert IS NULL ORDER BY id"
+                let (h1, hp1) = tw_query_tsv(mut db, ring_hint)?
+                assert h1 == "s1\ns2\n" && hp1 is .IndexScan
+                let (u1, up1) = tw_query_tsv(mut db, "SELECT id FROM session_v2 WHERE doorbell = 1 AND time_suspended IS NULL AND revert IS NULL ORDER BY id")?
+                assert u1 == "s1\ns2\n" && !(up1 is .IndexScan)
+                // Flipped literal and aliased/qualified column also imply the predicate; IS NOT NULL matches too.
+                let (hf, hfp) = tw_query_tsv(mut db, "SELECT s.id FROM session_v2 AS s INDEXED BY session_v2_doorbell_idx WHERE 1 = s.doorbell AND s.time_suspended IS NULL AND s.revert IS NULL ORDER BY s.id")?
+                assert hf == "s1\ns2\n" && hfp is .IndexScan
+                let (hs, hsp) = tw_query_tsv(mut db, "SELECT id FROM session_v2 INDEXED BY session_v2_time_suspended_idx WHERE time_suspended IS NOT NULL")?
+                assert hs == "s3\n" && hsp is .IndexScan
+                // Leading key narrowing still works alongside the implied partial predicate.
+                let (hk, hkp) = tw_query_tsv(mut db, "SELECT id FROM session_v2 INDEXED BY session_v2_doorbell_idx WHERE doorbell = 1 AND id = 's1'")?
+                assert hk == "s1\n" && hkp is .IndexEq
+                assert tw_integrity_ok(mut db)?
+
+                // UPDATE 1 -> 0 removes the entry from the partial index.
+                let _ = db.exec_params("UPDATE session_v2 SET doorbell = 0, time_updated = time_updated WHERE id = ? AND doorbell = 1 AND revert IS NULL", [OwnedVal.Text(std.bytes.of_str("s2"))])?
+                let (h2, _) = tw_query_tsv(mut db, ring_hint)?
+                assert h2 == "s1\n"
+                assert tw_integrity_ok(mut db)?
+            }
+            let root = tw_index_root(p, "session_v2_doorbell_idx")?
+            let pg = Pager.open(p)?
+            defer Pager.close(move pg)
+            // s1, s3, s4 have doorbell = 1 (s2 was flipped back to 0).
+            assert count_index_cells(mut pg, root)? == 3
+
+            let db2 = Database.open_writer(p, "")?
+            defer Database.close(move db2)
+            assert tw_integrity_ok(mut db2)?
+            let (h3, hp3) = tw_query_tsv(mut db2, "SELECT id FROM session_v2 INDEXED BY session_v2_doorbell_idx WHERE doorbell = 1 ORDER BY id")?
+            assert h3 == "s1\ns3\ns4\n" && hp3 is .IndexScan
+        }
+    }
+}
+
+test "partial index: INDEXED BY reordered conjuncts, prepared params, WITHOUT ROWID, and fail-closed gates" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer_trusted("/tw_part_gates.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, b INT, s TEXT COLLATE NOCASE, ts TEXT);
+             CREATE INDEX ix_ab ON t (id) WHERE `t`.`a` = 1 AND b = 2;
+             CREATE INDEX ix_a ON t (a) WHERE a = 1;
+             CREATE INDEX ix_s ON t (id) WHERE s = 'active';
+             CREATE INDEX ix_s_ep ON t (id) WHERE ((s = 'active') || 'a') = '1A';
+             CREATE INDEX ix_s_ep_nc ON t (id) WHERE ((s COLLATE NOCASE = 'active') || 'a') = '1A';
+             CREATE INDEX ix_d ON t (id) WHERE date(ts) = '2026-01-01';
+             CREATE INDEX ix_gt ON t (id) WHERE a > 0;
+             INSERT INTO t VALUES (1, 1, 2, 'Active', '2026-01-01'), (2, 1, 3, 'active', '2026-01-02'), (3, 0, 2, 'idle', '2026-01-01');
+             CREATE TABLE wr (k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;
+             CREATE INDEX ix_wr ON wr (v) WHERE v = 1;
+             INSERT INTO wr VALUES ('a', 1), ('b', 2);",
+        )?
+        // Reordered compound predicate conjuncts match; partial subset or OR fails closed.
+        let (ab, abp) = tw_query_tsv(mut db, "SELECT id FROM t INDEXED BY ix_ab WHERE b = 2 AND a = 1")?
+        assert ab == "1\n" && abp is .IndexScan
+        assert tw_query_unsupported(mut db, "SELECT id FROM t INDEXED BY ix_ab", [])
+        assert tw_query_unsupported(mut db, "SELECT id FROM t INDEXED BY ix_ab WHERE a = 1", [])
+        assert tw_query_unsupported(mut db, "SELECT id FROM t INDEXED BY ix_a WHERE a = 1 OR b = 2", [])
+        // Arithmetic implication (a = 1 -> a > 0), mismatched literal type, collation override, and Date() fail closed.
+        assert tw_query_unsupported(mut db, "SELECT id FROM t INDEXED BY ix_gt WHERE a = 1", [])
+        assert tw_query_unsupported(mut db, "SELECT id FROM t INDEXED BY ix_a WHERE a = '1'", [])
+        assert tw_query_unsupported(mut db, "SELECT id FROM t INDEXED BY ix_s WHERE s = 'active' COLLATE BINARY", [])
+        assert tw_query_unsupported(mut db, "SELECT id FROM t INDEXED BY ix_s WHERE s COLLATE NOCASE = 'active'", [])
+        let (sm, smp) = tw_query_tsv(mut db, "SELECT id FROM t INDEXED BY ix_s WHERE s = 'active' ORDER BY id")?
+        assert sm == "1\n2\n" && smp is .IndexScan
+        // Folded CmpCol must still match retained EP_Collate facts so explicit COLLATE cannot propagate past the fold.
+        let (epu, _) = tw_query_tsv(mut db, "SELECT id FROM t WHERE ((s COLLATE NOCASE = 'active') || 'a') = '1A' ORDER BY id")?
+        assert epu == "1\n2\n"
+        assert tw_query_unsupported(mut db, "SELECT id FROM t INDEXED BY ix_s_ep WHERE ((s COLLATE NOCASE = 'active') || 'a') = '1A'", [])
+        assert tw_query_unsupported(mut db, "SELECT id FROM t INDEXED BY ix_s_ep_nc WHERE ((s = 'active') || 'a') = '1A'", [])
+        let (epm, epmp) = tw_query_tsv(mut db, "SELECT id FROM t INDEXED BY ix_s_ep_nc WHERE ((s COLLATE NOCASE = 'active') || 'a') = '1A' ORDER BY id")?
+        assert epm == "1\n2\n" && epmp is .IndexScan
+        assert tw_query_unsupported(mut db, "SELECT id FROM t INDEXED BY ix_d WHERE date(ts) = '2026-01-01'", [])
+        // Prepared statement rejects parameterized predicate conjunct, accepts constant predicate + parameterized tail.
+        assert fs_prepared(mut db, "SELECT id FROM t INDEXED BY ix_a WHERE a = 1 AND id = ?", [OwnedVal.Int(1)])? == "1\n"
+        assert (match (try fs_prepared(mut db, "SELECT id FROM t INDEXED BY ix_a WHERE a = ?", [OwnedVal.Int(1)])) { .Ok(_) => false, .Err(e) => e is .Unsupported })
+        // One-shot query_params inlines parameters before planning and never caches the mismatching binding for the same SQL.
+        let qp_sql = "SELECT id FROM t INDEXED BY ix_a WHERE a = ? ORDER BY id"
+        let (qp1, qpp1) = tw_query_params_tsv(mut db, qp_sql, [OwnedVal.Int(1)])?
+        assert qp1 == "1\n2\n" && qpp1 is .IndexEq
+        assert tw_query_unsupported(mut db, qp_sql, [OwnedVal.Int(0)])
+        // COUNT(*) over a partial index stays accurate, including with an unindexed residual filter.
+        let (cnt, cntp) = tw_query_tsv(mut db, "SELECT count(*) FROM t INDEXED BY ix_a WHERE a = 1")?
+        assert cnt == "2\n" && cntp is .IndexEq
+        let (cnt_r, cnt_rp) = tw_query_tsv(mut db, "SELECT count(*) FROM t INDEXED BY ix_a WHERE a = 1 AND b = 2")?
+        assert cnt_r == "1\n" && cnt_rp is .IndexEq
+        // WITHOUT ROWID partial index accepts exact implied predicate and rejects missing/mismatched ones.
+        let (wro, wrp) = tw_query_tsv(mut db, "SELECT k FROM wr INDEXED BY ix_wr WHERE v = 1")?
+        assert wro == "a\n" && wrp is .IndexEq
+        assert tw_query_unsupported(mut db, "SELECT k FROM wr INDEXED BY ix_wr WHERE v = 2", [])
+        // JOIN fails closed instead of using a single-table partial predicate.
+        assert tw_query_unsupported(mut db, "SELECT t.id FROM t INDEXED BY ix_a JOIN wr ON wr.v = t.a WHERE t.a = 1", [])
+        // Empty partial index after flip returns 0 rows cleanly.
+        let _ = db.exec("UPDATE wr SET v = 2 WHERE k = 'a';")?
+        let (wre, wrep) = tw_query_tsv(mut db, "SELECT k FROM wr INDEXED BY ix_wr WHERE v = 1")?
+        assert wre == "" && wrep is .IndexEq
+        assert tw_integrity_ok(mut db)?
+    }
+}

@@ -1,0 +1,586 @@
+namespace blood.find;
+
+test "SurfaceGtIndex and DefGtIndex lazily index Gt nodes and match rhs/widen/wrap rules" {
+    let src = "fn f() { let _ = a > b; let _ = (a < b > c) }"
+    let surf = blood.parse(src)?
+    let sidx = SurfaceGtIndex {}
+    assert !sidx.ready
+    // `a > b`: `b` starts at byte 21; `(a < b > c)`: `c` starts at byte 41.
+    let g1 = enclosing_gt_rhs_span_cached(surf, src, 21u64, 0u64, src.len, mut sidx)
+    assert sidx.ready && g1.hi > g1.lo && src[g1.lo..g1.hi] == "a > b"
+    let g2 = enclosing_gt_rhs_span_cached(surf, src, 41u64, 0u64, src.len, mut sidx)
+    assert g2.hi > g2.lo && g2.wrapped && g2.lhs_hi > g2.lhs_lo
+    let g_miss = enclosing_gt_rhs_span_cached(surf, src, 0u64, 0u64, src.len, mut sidx)
+    assert g_miss.hi == 0u64 && g_miss.lo == 0u64
+
+    // DefGtIndex: `body = "a < b > c; (d > e)"`
+    // expr 0: `a < b` [0..5], expr 1: `c` [8..9], expr 2: `a < b > c` [0..9] (gt at 6)
+    // expr 3: `d` [12..13], expr 4: `e` [16..17], expr 5: `(d > e)` [11..18] (gt at 14, wrapped -> skipped)
+    let body = "a < b > c; (d > e)"
+    let d = dot_test_fn_def([
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Binary { op: std.meta.BinOp.Gt, lhs: std.meta.Expr { id: 0u64 }, rhs: std.meta.Expr { id: 1u64 } },
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Binary { op: std.meta.BinOp.Gt, lhs: std.meta.Expr { id: 3u64 }, rhs: std.meta.Expr { id: 4u64 } },
+    ], 2u64)
+    let spans: Vec<blood.ingest.ExprSpan> = [sp(0u32, 5u32), sp(8u32, 1u32), sp(0u32, 9u32), sp(12u32, 1u32), sp(16u32, 1u32), sp(11u32, 7u32)]
+    let didx = DefGtIndex {}
+    assert !didx.ready
+    // orig_lt inside lhs (2 in [0..5)) widens lhs [0..5] (id 0).
+    let w_lhs = find_gt_widen_span_cached(d, spans, body, 2u64, 6u64, mut didx)
+    assert didx.ready && w_lhs is Option.Some((0u64, 5u64, 0u64))
+    // orig_lt outside lhs (99) widens whole Gt [0..9] (id 2).
+    assert find_gt_widen_span_cached(d, spans, body, 99u64, 6u64, mut didx) is Option.Some((0u64, 9u64, 2u64))
+    // Wrapped whole `(d > e)` is skipped.
+    assert find_gt_widen_span_cached(d, spans, body, 99u64, 14u64, mut didx) is Option.None
+    // Non-matching gt offset returns None.
+    assert find_gt_widen_span_cached(d, spans, body, 2u64, 3u64, mut didx) is Option.None
+}
+
+// --- propagate_outer_node and paste_tail regressions ---
+
+/// Run `propagate_outer_node` to a fixed point after seeding `root` with `seed`.
+priv fn outer_ctx_propagate_seeded(
+    d: blood.Def,
+    spans: Vec<blood.ingest.ExprSpan>,
+    body: str,
+    root: u64,
+    seed: OuterGates,
+) -> Vec<OuterSlot> {
+    let n = d.exprs.len()
+    let slots: Vec<OuterSlot> = Vec.filled(n, free_outer_slot())
+    let wrapped_cache: Vec<u8> = Vec.filled(n, 0u8)
+    let work: Vec<u64> = []
+    let in_work: Vec<bool> = Vec.filled(n, false)
+    slots[root] = OuterSlot { ctx: OuterCtx.Free, gates: seed, ctor: CtorMode.MayTrue }
+    for i in 0..n {
+        propagate_outer_node(d, spans, [], body, i, mut slots, mut wrapped_cache, mut work, mut in_work)
+    }
+    while work.len() > 0u64 {
+        let i = work.pop() ?? break
+        in_work[i] = false
+        propagate_outer_node(d, spans, [], body, i, mut slots, mut wrapped_cache, mut work, mut in_work)
+    }
+    slots
+}
+
+/// Propagate `seed` from `node` (at index 1) to its child `Unit` (at index 0) with no wrapping.
+priv fn outer_ctx_seed_child(move node: std.meta.ExprNode, seed: OuterGates) -> OuterSlot {
+    let exprs: Vec<std.meta.ExprNode> = [std.meta.ExprNode.Unit, move node]
+    let no_spans: Vec<blood.ingest.ExprSpan> = []
+    let slots = outer_ctx_propagate_seeded(dot_test_fn_def(move exprs, 1u64), no_spans, "", 1u64, seed)
+    slots[0u64]
+}
+
+/// Whether `d` contains a `Defer` node (or `Errdefer` when `on_fail` is true).
+priv fn outer_ctx_has_defer(d: blood.Def, on_fail: bool) -> bool {
+    for node in d.exprs {
+        if on_fail {
+            if node is std.meta.ExprNode.Errdefer { .. } { return true }
+        } else {
+            if node is std.meta.ExprNode.Defer { .. } { return true }
+        }
+    }
+    false
+}
+
+test "find replace outer_ctx wraps defer and errdefer actions but leaves body and with_timeout bare" {
+    let (d_out, d_def) = rewrite_resolved_def("fn t() { defer app.wrap(); app.f() }", "app.wrap()", ".cleanup()")?
+    assert d_out == "fn t() { defer (.cleanup()); app.f() }"
+    assert outer_ctx_has_defer(d_def.def, false)
+
+    let (e_out, e_def) = rewrite_resolved_def("fn t() { errdefer app.wrap(); app.f() }", "app.wrap()", ".cleanup()")?
+    assert e_out == "fn t() { errdefer (.cleanup()); app.f() }"
+    assert outer_ctx_has_defer(e_def.def, true)
+
+    assert rewrite_resolved("fn t(x: i64) { defer app.wrap(x); app.f() }", "app.wrap($$x)", "move $$x")? == "fn t(x: i64) { defer (move x); app.f() }"
+    assert rewrite_resolved("fn t() { defer app.wrap(); app.f() }", "app.wrap()", "app.g()")? == "fn t() { defer app.g(); app.f() }"
+    assert rewrite_resolved("fn t() { defer app.f(); app.wrap() }", "app.wrap()", ".A")? == "fn t() { defer app.f(); .A }"
+    assert rewrite_resolved("fn t() { with_timeout(app.wrap()) { app.f() } }", "app.wrap()", ".A")? == "fn t() { with_timeout(.A) { app.f() } }"
+}
+
+test "find replace outer_ctx propagates no_newline_head and no_bare_control matching template" {
+    let bare = OuterGates { no_bare_control: true }
+    let empty = OuterGates {}
+    let no_spans: Vec<blood.ingest.ExprSpan> = []
+
+    // Resolved `return` and `break` seed `no_newline_head` without over-wrapping plain values.
+    let ret_fd = resolve_find_fn(10u64, "fn t(x: i64) -> i64 { return app.wrap(x) }")?
+    let ret_slots = build_outer_ctx(ret_fd.def, ret_fd.spans, ret_fd.open.view_of(), ret_fd.source)
+    let saw_ret = false
+    for node in ret_fd.def.exprs {
+        if node is std.meta.ExprNode.Return { value } {
+            saw_ret = true
+            let sl = ret_slots[value.id]
+            assert sl.gates.no_newline_head && !sl.gates.no_bare_control
+            assert needs_outer_parens("// note\n1", sl.ctx, sl.gates)
+            assert !needs_outer_parens("1", sl.ctx, sl.gates)
+        }
+    }
+    assert saw_ret
+
+    let brk_fd = resolve_find_fn(11u64, "fn t(x: i64) -> i64 { loop { break app.wrap(x) } }")?
+    let brk_slots = build_outer_ctx(brk_fd.def, brk_fd.spans, brk_fd.open.view_of(), brk_fd.source)
+    let saw_brk = false
+    for node in brk_fd.def.exprs {
+        if node is std.meta.ExprNode.Break { value } {
+            saw_brk = true
+            assert brk_slots[value.id].gates.no_newline_head && !brk_slots[value.id].gates.no_bare_control
+        }
+    }
+    assert saw_brk
+
+    // `Return` / `Break` preserve `no_bare_control`, while `ArrayRepeat` drops both gates.
+    let ret_s = outer_ctx_seed_child(std.meta.ExprNode.Return { value: std.meta.Expr { id: 0u64 } }, bare)
+    assert ret_s.gates.no_newline_head && ret_s.gates.no_bare_control
+    let brk_s = outer_ctx_seed_child(std.meta.ExprNode.Break { value: std.meta.Expr { id: 0u64 } }, bare)
+    assert brk_s.gates.no_newline_head && brk_s.gates.no_bare_control
+    let rep_s = outer_ctx_seed_child(std.meta.ExprNode.ArrayRepeat { len: 4u32, value: std.meta.Expr { id: 0u64 } }, bare)
+    assert gates_empty(rep_s.gates)
+
+    // `Defer` / `Errdefer` pass `defer_gates` only to `action`; `WithTimeout` clears gates.
+    let defer_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Defer { action: std.meta.Expr { id: 0u64 }, body: std.meta.Expr { id: 1u64 } },
+    ]
+    let d_slots = outer_ctx_propagate_seeded(dot_test_fn_def(move defer_exprs, 2u64), no_spans, "", 2u64, bare)
+    assert d_slots[0u64].gates.assert_head && d_slots[0u64].gates.no_newline_head && d_slots[0u64].gates.no_bare_control
+    assert gates_empty(d_slots[1u64].gates)
+
+    let errdefer_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Errdefer { action: std.meta.Expr { id: 0u64 }, body: std.meta.Expr { id: 1u64 } },
+    ]
+    let e_slots = outer_ctx_propagate_seeded(dot_test_fn_def(move errdefer_exprs, 2u64), no_spans, "", 2u64, bare)
+    assert e_slots[0u64].gates.assert_head && e_slots[0u64].gates.no_newline_head && e_slots[0u64].gates.no_bare_control
+    assert gates_empty(e_slots[1u64].gates)
+
+    let wt_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.WithTimeout {
+            duration_ty: std.meta.Def { id: 0u64 },
+            timeout_ty: std.meta.Def { id: 0u64 },
+            wait_fn: std.meta.Def { id: 0u64 },
+            duration: std.meta.Expr { id: 0u64 },
+            body: std.meta.Expr { id: 1u64 },
+        },
+    ]
+    let wt_slots = outer_ctx_propagate_seeded(dot_test_fn_def(move wt_exprs, 2u64), no_spans, "", 2u64, bare)
+    assert gates_empty(wt_slots[0u64].gates) && gates_empty(wt_slots[1u64].gates)
+
+    // `Unary`, `FailValue.Result`, `Fail`, pipe `Closure`, and `Assert` forward `no_bare_control`.
+    let un_not = outer_ctx_seed_child(std.meta.ExprNode.Unary { op: std.meta.UnOp.Not, operand: std.meta.Expr { id: 0u64 } }, bare)
+    assert (un_not.ctx is OuterCtx.Unary { op: std.meta.UnOp.Not }) && un_not.gates.no_bare_control && !un_not.gates.neg_direct
+    let un_neg = outer_ctx_seed_child(std.meta.ExprNode.Unary { op: std.meta.UnOp.Neg, operand: std.meta.Expr { id: 0u64 } }, bare)
+    assert (un_neg.ctx is OuterCtx.Unary { op: std.meta.UnOp.Neg }) && un_neg.gates.no_bare_control && un_neg.gates.neg_direct
+    let try_s = outer_ctx_seed_child(std.meta.ExprNode.FailValue { value: std.meta.Expr { id: 0u64 }, on_fail: std.meta.OnFail.Result { result: std.meta.Ty { id: 0u64 } } }, bare)
+    assert (try_s.ctx is OuterCtx.TryOperand) && try_s.gates.no_brace_head && try_s.gates.no_bare_control
+    let no_st = OuterGates { no_struct: true }
+    let try_ns = outer_ctx_seed_child(std.meta.ExprNode.FailValue { value: std.meta.Expr { id: 0u64 }, on_fail: std.meta.OnFail.Result { result: std.meta.Ty { id: 0u64 } } }, no_st)
+    assert try_ns.gates.no_struct && try_ns.gates.no_brace_head
+    let assert_ns = outer_ctx_seed_child(std.meta.ExprNode.Assert { service: std.meta.Def { id: 0u64 }, cond: std.meta.Expr { id: 0u64 } }, no_st)
+    assert assert_ns.gates.no_struct && assert_ns.gates.assert_head
+    let ret_ns = outer_ctx_seed_child(std.meta.ExprNode.Return { value: std.meta.Expr { id: 0u64 } }, no_st)
+    assert ret_ns.gates.no_struct && ret_ns.gates.no_newline_head
+    let fail_s = outer_ctx_seed_child(std.meta.ExprNode.Fail { value: std.meta.Expr { id: 0u64 } }, bare)
+    assert fail_s.gates.fail_head && fail_s.gates.no_bare_control
+    assert needs_outer_parens("opt ?? return", fail_s.ctx, fail_s.gates)
+    let fail_plain = outer_ctx_seed_child(std.meta.ExprNode.Fail { value: std.meta.Expr { id: 0u64 } }, empty)
+    assert fail_plain.gates.fail_head && !fail_plain.gates.no_bare_control
+    assert !needs_outer_parens("opt ?? return", fail_plain.ctx, fail_plain.gates)
+    let pipe_s = outer_ctx_seed_child(std.meta.ExprNode.Closure {
+        closure: std.meta.Closure { params: [], ret: std.meta.Ty { id: 0u64 }, fails: [], body: std.meta.Expr { id: 0u64 }, spelling: std.meta.ClosureSpelling.Pipe },
+    }, bare)
+    assert pipe_s.gates.no_bare_control
+    let blk_s = outer_ctx_seed_child(std.meta.ExprNode.Closure {
+        closure: std.meta.Closure { params: [], ret: std.meta.Ty { id: 0u64 }, fails: [], body: std.meta.Expr { id: 0u64 }, spelling: std.meta.ClosureSpelling.Block },
+    }, bare)
+    assert !blk_s.gates.no_bare_control
+    let assert_s = outer_ctx_seed_child(std.meta.ExprNode.Assert { service: std.meta.Def { id: 0u64 }, cond: std.meta.Expr { id: 0u64 } }, bare)
+    assert (assert_s.ctx is OuterCtx.Assert) && assert_s.gates.assert_head && assert_s.gates.no_bare_control
+
+    // Parenthesized wrappers block inherited `no_bare_control` while keeping `return`'s own gate.
+    let wrap_un_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Unary { op: std.meta.UnOp.Not, operand: std.meta.Expr { id: 0u64 } },
+    ]
+    let wrap_un_spans: Vec<blood.ingest.ExprSpan> = [sp(2u32, 1u32), sp(0u32, 4u32)]
+    let wrap_un = outer_ctx_propagate_seeded(dot_test_fn_def(move wrap_un_exprs, 1u64), wrap_un_spans, "(!x)", 1u64, bare)
+    assert !wrap_un[0u64].gates.no_bare_control
+
+    let wrap_ret_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Return { value: std.meta.Expr { id: 0u64 } },
+    ]
+    let wrap_ret_spans: Vec<blood.ingest.ExprSpan> = [sp(8u32, 1u32), sp(0u32, 10u32)]
+    let wrap_ret = outer_ctx_propagate_seeded(dot_test_fn_def(move wrap_ret_exprs, 1u64), wrap_ret_spans, "(return x)", 1u64, bare)
+    assert wrap_ret[0u64].gates.no_newline_head && !wrap_ret[0u64].gates.no_bare_control
+
+    // Multi-hop propagation flows across `Unary` -> `Fail` -> `Assert` regardless of order.
+    let chain_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Assert { service: std.meta.Def { id: 0u64 }, cond: std.meta.Expr { id: 0u64 } },
+        std.meta.ExprNode.Fail { value: std.meta.Expr { id: 1u64 } },
+        std.meta.ExprNode.Unary { op: std.meta.UnOp.Not, operand: std.meta.Expr { id: 2u64 } },
+    ]
+    let chain = outer_ctx_propagate_seeded(dot_test_fn_def(move chain_exprs, 3u64), no_spans, "", 3u64, bare)
+    assert chain[0u64].gates.no_bare_control && chain[0u64].gates.assert_head
+}
+
+test "find replace paste filter wraps with_timeout and race_ok matching surface_tail_kind" {
+    let kws: Vec<str> = ["with_timeout", "race_ok"]
+    for kw in kws {
+        let spans: Vec<blood.ingest.ExprSpan> = [sp(0u32, kw.len.to_u32())]
+        let caps: Vec<Capture> = [cap("x", 0u64)]
+        let want = "[($kw)\n{ 1 }]"
+        assert fill_free(kw, spans, hit1(0u64, caps), tpl("$$x", "[$$x\n{ 1 }]")?, 0u64) == .Some(want.clone())
+        let kr = parse_expr_root(want)?
+        assert match kr.tree.exprs[kr.id.index()].kind {
+            blood.SurfaceExprKind.List { items } => items.len() == 2u64 && (kr.tree.exprs[items[0u64].index()].kind is blood.SurfaceExprKind.Path)
+            _ => false
+        }
+        assert fill_free(kw, spans, hit1(0u64, caps), tpl("$$x", "if $$x { 1 }")?, 0u64) == .Some("if $kw { 1 }")
+    }
+
+    let wt = "with_timeout"
+    let wt_spans: Vec<blood.ingest.ExprSpan> = [sp(0u32, wt.len.to_u32())]
+    assert fill_free(wt, wt_spans, hit1(0u64, [cap("x", 0u64)]), tpl("$$x", "[$$x\n(1)]")?, 0u64) == .Some("[(with_timeout)\n(1)]")
+    assert fill_free(wt, wt_spans, hit1(0u64, [cap("x", 0u64)]), tpl("$$x", "f($$x(1))")?, 0u64) == .Some("f((with_timeout)(1))")
+    assert fill_free(wt, wt_spans, hit1(0u64, [cap("x", 0u64)]), tpl("$$x", "if $$x(1) { f() }")?, 0u64) == .Some("if with_timeout(1) { f() }")
+
+    let ro = "race_ok"
+    assert fill_free(ro, [sp(0u32, ro.len.to_u32())], hit1(0u64, [cap("x", 0u64)]), tpl("$$x", "[$$x\n(1)]")?, 0u64) == .Some("[race_ok\n(1)]")
+
+    let raw_wt = "r#with_timeout"
+    assert fill_free(raw_wt, [sp(0u32, raw_wt.len.to_u32())], hit1(0u64, [cap("x", 0u64)]), tpl("$$x", "[$$x\n(1)]")?, 0u64) == .Some("[r#with_timeout\n(1)]")
+    let fld_ro = "a.race_ok"
+    assert fill_free(fld_ro, [sp(0u32, fld_ro.len.to_u32())], hit1(0u64, [cap("x", 0u64)]), tpl("$$x", "[$$x\n{ 1 }]")?, 0u64) == .Some("[a.race_ok\n{ 1 }]")
+    let sfx_ro = "my_race_ok"
+    assert fill_free(sfx_ro, [sp(0u32, sfx_ro.len.to_u32())], hit1(0u64, [cap("x", 0u64)]), tpl("$$x", "[$$x\n{ 1 }]")?, 0u64) == .Some("[my_race_ok\n{ 1 }]")
+
+    assert needs_paste_parens("[$$x\n(1)]", 1u64, 3u64, "with_timeout", false, false)
+    assert needs_paste_parens("[$$x\n{ 1 }]", 1u64, 3u64, "with_timeout", false, false)
+    assert needs_paste_parens("[$$x\n{ 1 }]", 1u64, 3u64, "race_ok", false, false)
+    assert !needs_paste_parens("[$$x\n(1)]", 1u64, 3u64, "race_ok", false, false)
+    assert !needs_paste_parens("if $$x { 1 }", 3u64, 5u64, "with_timeout", true, false)
+    assert !needs_paste_parens("if $$x { 1 }", 3u64, 5u64, "race_ok", true, false)
+}
+
+test "scan_literal_end skips escaped r#ident tags before b/c/r literal scanners" {
+    // `brace_block_pat_fields_follow` (via `scan_balanced_brace_end`).
+    assert brace_block_pat_fields_follow(r##"{ r#b"a ${"}"}" } && ok"##, 0u64)
+    assert brace_block_pat_fields_follow(r##"{r#b"a ${"}"}"} && ok"##, 0u64)
+    assert !brace_block_pat_fields_follow(r##"{ r#b"a ${"}"}" } ;"##, 0u64)
+    assert brace_block_pat_fields_follow(r##"{ r#c"a ${"}"}" } && ok"##, 0u64)
+    assert !brace_block_pat_fields_follow(r##"{ r#c"a ${"}"}" } ;"##, 0u64)
+    assert brace_block_pat_fields_follow(r##"{ r#r"\"}x" } && ok"##, 0u64)
+    assert !brace_block_pat_fields_follow(r##"{ r#r"\"}x" } ;"##, 0u64)
+    assert !brace_block_pat_fields_follow(r##"{ r#r"\"} && ok" } ;"##, 0u64)
+    assert !brace_block_pat_fields_follow(r##"{ r#b"é" } ;"##, 0u64)
+    assert brace_block_pat_fields_follow(r##"{ r#b"é" } && ok"##, 0u64)
+    assert brace_block_pat_fields_follow(r##"{ r#"a"}"# } && ok"##, 0u64)
+    assert !brace_block_pat_fields_follow(r##"{ r#"a"}"# } ;"##, 0u64)
+    // Non-ASCII escaped identifiers reject and fail closed.
+    assert brace_block_pat_fields_follow(r##"{ r#é } ;"##, 0u64)
+    assert brace_block_pat_fields_follow(r##"{ r#aé } ;"##, 0u64)
+
+    // `cond_may_read_constructors`.
+    let c_b_yes = r##"if c { r#b"a ${"}"}" } is _"##
+    let c_b_no = r##"if c { r#b"a ${"}"}" } ;"##
+    let c_c_yes = r##"if c { r#c"a ${"}"}" } is _"##
+    let c_r_yes = r##"if c { r#r"\"}x" } is _"##
+    let c_r_no = r##"if c { r#r"\"}x" } ;"##
+    let c_r_is = r##"if r#r"\" is" { 1 } is _"##
+    let c_r_is_no = r##"if r#r"\" is" { 1 } ;"##
+    let c_r_semi = r##"if r#r"\";" { 1 } is _"##
+    let c_utf8_no = r##"if c { r#b"é" } ;"##
+    let c_esc_is = r##"if r#is { 1 } is _"##
+    let c_bad_1 = r##"if c { r#é } ;"##
+    let c_bad_2 = r##"if r#aé { 1 } ;"##
+    assert cond_may_read_constructors(c_b_yes, 3u64, c_b_yes.len)
+    assert !cond_may_read_constructors(c_b_no, 3u64, c_b_no.len)
+    assert cond_may_read_constructors(c_c_yes, 3u64, c_c_yes.len)
+    assert cond_may_read_constructors(c_r_yes, 3u64, c_r_yes.len)
+    assert !cond_may_read_constructors(c_r_no, 3u64, c_r_no.len)
+    assert cond_may_read_constructors(c_r_is, 3u64, c_r_is.len)
+    assert !cond_may_read_constructors(c_r_is_no, 3u64, c_r_is_no.len)
+    assert cond_may_read_constructors(c_r_semi, 3u64, c_r_semi.len)
+    assert !cond_may_read_constructors(c_utf8_no, 3u64, c_utf8_no.len)
+    assert cond_may_read_constructors(c_esc_is, 3u64, c_esc_is.len)
+    assert cond_may_read_constructors(c_bad_1, 3u64, c_bad_1.len)
+    assert cond_may_read_constructors(c_bad_2, 3u64, c_bad_2.len)
+
+    // `scan_trailing_trivia` and `newline_after_prev_expr`.
+    let tr_r = "r#r\"\\\"\"\n\"x\""
+    let (e_r, nl_r, tok_r) = scan_trailing_trivia(tr_r, 8u64)
+    assert e_r == 7u64 && nl_r && tok_r
+    assert newline_after_prev_expr(tr_r, 8u64, false)
+    assert !newline_after_prev_expr(tr_r, 7u64, false)
+
+    let tr_comment = "r#r\"\\\" // \n\"\n\"x\""
+    let (e_cm, nl_cm, tok_cm) = scan_trailing_trivia(tr_comment, 13u64)
+    assert e_cm == 12u64 && nl_cm && tok_cm
+    assert newline_after_prev_expr(tr_comment, 13u64, false)
+
+    let tr_b = "r#b\"a $${\"}\"}\"\n\"x\""
+    let (e_b, nl_b, tok_b) = scan_trailing_trivia(tr_b, 14u64)
+    assert e_b == 13u64 && nl_b && tok_b
+    assert newline_after_prev_expr(tr_b, 14u64, false)
+
+    let tr_utf8 = "r#b\"é\"\n\"x\""
+    let (e_u, nl_u, tok_u) = scan_trailing_trivia(tr_utf8, 8u64)
+    assert e_u == 7u64 && nl_u && tok_u
+    assert newline_after_prev_expr(tr_utf8, 8u64, false)
+
+    let tr_inner_nl = "r#b\"a $${\"\n\"}\""
+    let (e_in, nl_in, tok_in) = scan_trailing_trivia(tr_inner_nl, tr_inner_nl.len)
+    assert e_in == tr_inner_nl.len && !nl_in && tok_in
+    assert !newline_after_prev_expr(tr_inner_nl, tr_inner_nl.len, false)
+}
+
+test "outer_ctx ends_with_range_op and call_arg_ctx scan only the arg gap" {
+    assert ends_with_range_op("a..b", 1u64, 3u64)
+    assert ends_with_range_op("a..=b", 1u64, 4u64)
+    assert ends_with_range_op("a..=b", 0u64, 4u64)
+    assert !ends_with_range_op("a..=b", 1u64, 5u64)
+    assert ends_with_range_op("a ..= // note\nb", 1u64, 14u64)
+    assert ends_with_range_op("a..= /// doc\nb", 1u64, 13u64)
+    assert ends_with_range_op("a.. /// doc\nb", 1u64, 12u64)
+    assert !ends_with_range_op("a.. =b", 1u64, 5u64)
+    assert !ends_with_range_op("a.. /// doc\n=b", 1u64, 13u64)
+    assert !ends_with_range_op("a...b", 1u64, 4u64)
+    assert !ends_with_range_op("a..==b", 1u64, 5u64)
+    assert !ends_with_range_op("a..=>b", 1u64, 5u64)
+    assert !ends_with_range_op("a.m(b)", 1u64, 4u64)
+    assert !ends_with_range_op("a.m( // ..\nb)", 1u64, 11u64)
+    assert !ends_with_range_op("a..b", 1u64, 1u64)
+    assert !ends_with_range_op("a..b", 4u64, 2u64)
+    assert !ends_with_range_op("a..b", 0u64, 99u64)
+    assert trailing_range_kind("a..b", 1u64, 3u64) is .Some(blood.RangeKind.HalfOpen)
+    assert trailing_range_kind("a..=b", 1u64, 4u64) is .Some(blood.RangeKind.Inclusive)
+    assert trailing_range_kind("s[0..= { 1 }]", 3u64, 7u64) is .Some(blood.RangeKind.Inclusive)
+    assert trailing_range_kind("a..= /// doc\nb", 1u64, 13u64) is .Some(blood.RangeKind.Inclusive)
+    assert trailing_range_kind("a.. /// doc\nb", 1u64, 12u64) is .Some(blood.RangeKind.HalfOpen)
+    assert trailing_range_kind("a.. =b", 1u64, 5u64) is .None
+    assert trailing_range_kind("a.. /// doc\n=b", 1u64, 13u64) is .None
+    assert trailing_range_kind("a...b", 1u64, 4u64) is .None
+    assert trailing_range_kind("é..=b", 1u64, 5u64) is .None
+
+    let call_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Call {
+            callee: std.meta.Def { id: 0u64 },
+            type_args: [],
+            has_member: false,
+            member: "",
+            args: [
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 0u64 } },
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 1u64 } },
+            ],
+        },
+    ]
+    let cd = dot_test_fn_def(move call_exprs, 2u64)
+
+    // Unlexable bytes inside `args[0]` are skipped because scanning starts at `args[0]`'s end.
+    assert outer_ctx_arg1_ctx(cd, [sp(0u32, 1u32), sp(3u32, 1u32), sp(0u32, 4u32)], "\"..b") is OuterCtx.Range
+    assert outer_ctx_arg1_ctx(cd, [sp(0u32, 1u32), sp(4u32, 1u32), sp(0u32, 5u32)], "\"..=b") is OuterCtx.Range
+    assert outer_ctx_arg1_ctx(cd, [sp(0u32, 1u32), sp(5u32, 1u32), sp(0u32, 6u32)], "\".. =b") is OuterCtx.Free
+    assert outer_ctx_arg1_ctx(cd, [sp(0u32, 6u32), sp(9u32, 1u32), sp(0u32, 11u32)], "(1..2).m(b)") is OuterCtx.Free
+    assert outer_ctx_arg1_ctx(cd, [sp(2u32, 4u32), sp(8u32, 1u32), sp(0u32, 10u32)], "f(1..2, b)") is OuterCtx.Free
+
+    // Missing or out-of-order `args[0]` spans fall back to the parent start offset `plo`.
+    assert outer_ctx_arg1_ctx(cd, [sp(0u32, 0u32), sp(4u32, 1u32), sp(0u32, 5u32)], "a..=b") is OuterCtx.Range
+    assert outer_ctx_arg1_ctx(cd, [sp(4u32, 1u32), sp(4u32, 1u32), sp(0u32, 5u32)], "a..=b") is OuterCtx.Range
+}
+
+priv fn outer_ctx_arg1_ctx(d: blood.Def, spans: Vec<blood.ingest.ExprSpan>, body: str) -> OuterCtx {
+    let slots = build_outer_ctx(d, spans, [], body)
+    slots[1u64].ctx
+}
+
+test "outer_ctx span_in_brackets narrows to Index.base and hoist Let marks MayTrue" {
+    // 0: base, 1: idx, 2: __idx0, 3: Index, 4: rhs, 5: Assign, 6: Let
+    let h_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Local { name: "a" },
+        std.meta.ExprNode.Local { name: "i" },
+        std.meta.ExprNode.Local { name: "__idx0" },
+        std.meta.ExprNode.Index { base: std.meta.Expr { id: 0u64 }, index: std.meta.Expr { id: 2u64 } },
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Assign { place: std.meta.Expr { id: 3u64 }, value: std.meta.Expr { id: 4u64 } },
+        std.meta.ExprNode.Let { ty: std.meta.Ty { id: 0u64 }, value: std.meta.Expr { id: 1u64 }, name: "__idx0", body: std.meta.Expr { id: 5u64 } },
+    ]
+    let hd = dot_test_fn_def(move h_exprs, 6u64)
+
+    // Unlexable bytes inside `Index.base` are skipped when `base` has a valid span.
+    let h_bad_spans: Vec<blood.ingest.ExprSpan> = [
+        sp(0u32, 1u32), sp(2u32, 1u32), sp(3u32, 0u32), sp(0u32, 4u32), sp(8u32, 1u32), sp(0u32, 9u32), sp(0u32, 9u32),
+    ]
+    assert span_in_brackets(hd, h_bad_spans, "\"[i] += 1", 5u64, 0u64, 9u64, 1u64)
+
+    // Missing `Index.base` span falls back to `blo`.
+    let h_fb_spans: Vec<blood.ingest.ExprSpan> = [
+        sp(0u32, 0u32), sp(2u32, 1u32), sp(3u32, 0u32), sp(0u32, 4u32), sp(8u32, 1u32), sp(0u32, 9u32), sp(0u32, 9u32),
+    ]
+    assert span_in_brackets(hd, h_fb_spans, "a[i] += 1", 5u64, 0u64, 9u64, 1u64)
+
+    // Non-bracketed inner expression (`a[1 + i] += 1`) is rejected.
+    let h_nb_spans: Vec<blood.ingest.ExprSpan> = [
+        sp(0u32, 1u32), sp(6u32, 1u32), sp(7u32, 0u32), sp(0u32, 8u32), sp(12u32, 1u32), sp(0u32, 13u32), sp(0u32, 13u32),
+    ]
+    assert !span_in_brackets(hd, h_nb_spans, "a[1 + i] += 1", 5u64, 0u64, 13u64, 1u64)
+
+    // Multi-index + field-interleaved hoist through `Let` -> `Block { [Assign], Recur }`.
+    let m_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Local { name: "a" },
+        std.meta.ExprNode.Local { name: "i" },
+        std.meta.ExprNode.Local { name: "__idx0" },
+        std.meta.ExprNode.Index { base: std.meta.Expr { id: 0u64 }, index: std.meta.Expr { id: 2u64 } },
+        std.meta.ExprNode.Field { field: "x", base: std.meta.Expr { id: 3u64 } },
+        std.meta.ExprNode.Local { name: "j" },
+        std.meta.ExprNode.Local { name: "__idx1" },
+        std.meta.ExprNode.Index { base: std.meta.Expr { id: 4u64 }, index: std.meta.Expr { id: 6u64 } },
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Assign { place: std.meta.Expr { id: 7u64 }, value: std.meta.Expr { id: 8u64 } },
+        std.meta.ExprNode.Recur { args: [] },
+        std.meta.ExprNode.Block { stmts: [std.meta.Expr { id: 9u64 }], has_tail: true, tail: std.meta.Expr { id: 10u64 } },
+        std.meta.ExprNode.Let { ty: std.meta.Ty { id: 0u64 }, value: std.meta.Expr { id: 5u64 }, name: "__idx1", body: std.meta.Expr { id: 11u64 } },
+        std.meta.ExprNode.Let { ty: std.meta.Ty { id: 0u64 }, value: std.meta.Expr { id: 1u64 }, name: "__idx0", body: std.meta.Expr { id: 12u64 } },
+    ]
+    let md = dot_test_fn_def(move m_exprs, 13u64)
+    let m_spans: Vec<blood.ingest.ExprSpan> = [
+        sp(0u32, 1u32), sp(2u32, 1u32), sp(3u32, 0u32), sp(0u32, 4u32), sp(0u32, 6u32),
+        sp(7u32, 1u32), sp(8u32, 0u32), sp(0u32, 9u32), sp(13u32, 1u32), sp(0u32, 14u32),
+        sp(0u32, 0u32), sp(0u32, 14u32), sp(0u32, 14u32), sp(0u32, 14u32),
+    ]
+    assert span_in_brackets(md, m_spans, "\"[i].x[j] += 1", 12u64, 0u64, 14u64, 1u64)
+    assert span_in_brackets(md, m_spans, "\"[i].x[j] += 1", 11u64, 0u64, 14u64, 5u64)
+
+    // Cyclic `Let` terminates cleanly and falls back to `blo`.
+    let cyc_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Let { ty: std.meta.Ty { id: 0u64 }, value: std.meta.Expr { id: 1u64 }, name: "x", body: std.meta.Expr { id: 0u64 } },
+        std.meta.ExprNode.Local { name: "i" },
+    ]
+    let cyc_d = dot_test_fn_def(move cyc_exprs, 0u64)
+    assert span_in_brackets(cyc_d, [sp(0u32, 9u32), sp(2u32, 1u32)], "a[i] += 1", 0u64, 0u64, 9u64, 1u64)
+
+    // Cyclic `Index` under `Assign` terminates cleanly and falls back to `blo`.
+    let cyc_idx_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Index { base: std.meta.Expr { id: 0u64 }, index: std.meta.Expr { id: 1u64 } },
+        std.meta.ExprNode.Local { name: "i" },
+        std.meta.ExprNode.Assign { place: std.meta.Expr { id: 0u64 }, value: std.meta.Expr { id: 1u64 } },
+    ]
+    let cyc_idx_d = dot_test_fn_def(move cyc_idx_exprs, 2u64)
+    assert span_in_brackets(cyc_idx_d, [sp(0u32, 0u32), sp(2u32, 1u32), sp(0u32, 9u32)], "a[i] += 1", 2u64, 0u64, 9u64, 1u64)
+
+    // Parenthesized hoist `(a[i] += 1)` marks `lbody` `MayTrue` even when joined with `AlwaysFalse`.
+    let par_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Local { name: "a" },
+        std.meta.ExprNode.Local { name: "i" },
+        std.meta.ExprNode.Local { name: "__idx0" },
+        std.meta.ExprNode.Index { base: std.meta.Expr { id: 0u64 }, index: std.meta.Expr { id: 2u64 } },
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Assign { place: std.meta.Expr { id: 3u64 }, value: std.meta.Expr { id: 4u64 } },
+        std.meta.ExprNode.Match { scrutinee: std.meta.Expr { id: 5u64 }, arms: [] },
+        std.meta.ExprNode.Match { scrutinee: std.meta.Expr { id: 4u64 }, arms: [] },
+        std.meta.ExprNode.Let { ty: std.meta.Ty { id: 0u64 }, value: std.meta.Expr { id: 1u64 }, name: "__idx0", body: std.meta.Expr { id: 5u64 } },
+        std.meta.ExprNode.Match { scrutinee: std.meta.Expr { id: 8u64 }, arms: [] },
+    ]
+    let par_d = dot_test_fn_def(move par_exprs, 9u64)
+    let par_spans: Vec<blood.ingest.ExprSpan> = [
+        sp(1u32, 1u32), sp(3u32, 1u32), sp(4u32, 0u32), sp(1u32, 4u32), sp(9u32, 1u32),
+        sp(1u32, 9u32), sp(0u32, 0u32), sp(0u32, 0u32), sp(0u32, 11u32), sp(0u32, 0u32),
+    ]
+    let ps = build_outer_ctx(par_d, par_spans, [], "(a[i] += 1)")
+    assert (ps[1u64].ctx is OuterCtx.Index) && ps[1u64].gates.no_range && (ps[1u64].ctor is CtorMode.MayTrue)
+    assert ps[5u64].ctor is CtorMode.MayTrue
+    assert ps[4u64].ctor is CtorMode.MayTrue
+    assert ps[8u64].ctor is CtorMode.AlwaysFalse
+
+    // Non-bracketed hoist `Let.value` is marked `MayTrue` while same-span `lbody` keeps `AlwaysFalse`.
+    let nb_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Local { name: "a" },
+        std.meta.ExprNode.Local { name: "i" },
+        std.meta.ExprNode.Local { name: "__idx0" },
+        std.meta.ExprNode.Index { base: std.meta.Expr { id: 0u64 }, index: std.meta.Expr { id: 2u64 } },
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Assign { place: std.meta.Expr { id: 3u64 }, value: std.meta.Expr { id: 4u64 } },
+        std.meta.ExprNode.Match { scrutinee: std.meta.Expr { id: 1u64 }, arms: [] },
+        std.meta.ExprNode.Let { ty: std.meta.Ty { id: 0u64 }, value: std.meta.Expr { id: 1u64 }, name: "__idx0", body: std.meta.Expr { id: 5u64 } },
+        std.meta.ExprNode.Match { scrutinee: std.meta.Expr { id: 7u64 }, arms: [] },
+    ]
+    let nb_d = dot_test_fn_def(move nb_exprs, 8u64)
+    let nb_spans: Vec<blood.ingest.ExprSpan> = [
+        sp(0u32, 1u32), sp(6u32, 1u32), sp(7u32, 0u32), sp(0u32, 8u32), sp(12u32, 1u32),
+        sp(0u32, 13u32), sp(0u32, 0u32), sp(0u32, 13u32), sp(0u32, 0u32),
+    ]
+    let nbs = build_outer_ctx(nb_d, nb_spans, [], "a[1 + i] += 1")
+    assert (nbs[1u64].ctor is CtorMode.MayTrue) && !nbs[1u64].gates.no_range
+    assert (nbs[5u64].ctor is CtorMode.AlwaysFalse) && nbs[5u64].gates.no_struct
+
+    // Resolved parenthesized vs bare compound-assignment hoist inside `match` scrutinee.
+    let pfd = resolve_find_fn(12u64, "fn t(a: i64) { match (a[app.f()] += 1) { () => () } }")?
+    let pslots = build_outer_ctx(pfd.def, pfd.spans, pfd.open.view_of(), pfd.source)
+    let saw_par_assign = false
+    for ai in 0..pfd.def.exprs.len() {
+        if pfd.def.exprs[ai] is std.meta.ExprNode.Assign {
+            saw_par_assign = true
+            assert (pslots[ai].ctor is CtorMode.MayTrue) && gates_empty(pslots[ai].gates)
+        }
+    }
+    assert saw_par_assign
+
+    let bfd = resolve_find_fn(13u64, "fn t(a: i64) { match a[app.f()] += 1 { () => () } }")?
+    let bslots = build_outer_ctx(bfd.def, bfd.spans, bfd.open.view_of(), bfd.source)
+    let saw_bare_assign = false
+    for ai in 0..bfd.def.exprs.len() {
+        if bfd.def.exprs[ai] is std.meta.ExprNode.Assign {
+            saw_bare_assign = true
+            assert (bslots[ai].ctor is CtorMode.AlwaysFalse) && bslots[ai].gates.no_struct
+        }
+    }
+    assert saw_bare_assign
+}
+
+test "collect_synthetic_inclusive_nodes narrows gap_lo and handles trailing doc tokens" {
+    let exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Call { callee: std.meta.Def { id: 0u64 }, type_args: [], has_member: false, member: "", args: [std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 2u64 } }] },
+        std.meta.ExprNode.ByteSlice { base: std.meta.Expr { id: 0u64 }, start: std.meta.Expr { id: 1u64 }, end: std.meta.Expr { id: 3u64 } },
+    ]
+
+    // a) `"x[0..={ 1 }]`: the unclosed quote hides base; gap starts after `start` (`0`), so `4..7` is `..=`.
+    let a_spans: Vec<blood.ingest.ExprSpan> = [
+        sp(0u32, 2u32), sp(3u32, 1u32), sp(9u32, 1u32), sp(7u32, 5u32), sp(0u32, 13u32),
+    ]
+    let a = collect_synthetic_inclusive_nodes(exprs, a_spans, "\"x[0..={ 1 }]")
+    assert a.contains(3u64) && a.len() == 1u64
+
+    // b) `"x[..={ 1 }]`: empty `start` falls back to base end, so `2..6` is `[..=`.
+    let b_spans: Vec<blood.ingest.ExprSpan> = [
+        sp(0u32, 2u32), sp(0u32, 0u32), sp(8u32, 1u32), sp(6u32, 5u32), sp(0u32, 12u32),
+    ]
+    let b = collect_synthetic_inclusive_nodes(exprs, b_spans, "\"x[..={ 1 }]")
+    assert b.contains(3u64) && b.len() == 1u64
+
+    // c) `"x[0..f(1)]`: `4..6` is `..`, a half-open range, so a real 1-arg call stays unmarked.
+    let c_spans: Vec<blood.ingest.ExprSpan> = [
+        sp(0u32, 2u32), sp(3u32, 1u32), sp(8u32, 1u32), sp(6u32, 4u32), sp(0u32, 11u32),
+    ]
+    let c = collect_synthetic_inclusive_nodes(exprs, c_spans, "\"x[0..f(1)]")
+    assert c.len() == 0u64
+
+    // d) `s[0..= /// d\n{ 1 }]`: gap `3..13` (`..= /// d\n`) skips the trailing doc token.
+    let d_spans: Vec<blood.ingest.ExprSpan> = [
+        sp(0u32, 1u32), sp(2u32, 1u32), sp(15u32, 1u32), sp(13u32, 5u32), sp(0u32, 19u32),
+    ]
+    let d = collect_synthetic_inclusive_nodes(exprs, d_spans, "s[0..= /// d\n{ 1 }]")
+    assert d.contains(3u64) && d.len() == 1u64
+}

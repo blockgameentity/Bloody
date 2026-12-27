@@ -1,0 +1,212 @@
+/// Regression tests for fast batched pinned reads and targeted `show --callers` (#4057):
+/// repeated-call sync/frozen parity, lazy-vs-full caller parity across free functions,
+/// companions, traits, services, impls, private dots, multi-target queries, already-bound batch
+/// loads, and superseded-pin refusal on batched `PinnedCheckout` reads.
+namespace blood.drive
+
+priv fn callers_frozen_inv(
+    db: str, names: Vec<str>, scope: CallersScope, kind: CallersKind,
+    fmt: blood.diag.RenderFormat,
+) -> CliInvocation {
+    CliInvocation {
+        db: db.clone(), branch: "main", format: fmt, read_only_store: true,
+        cmd: .Show { names: names.clone(), mode: .Callers, all: scope is .All, kind },
+    }
+}
+
+priv fn callers_check_clean(
+    db: str, root: str, id: blood.emit.BinaryIdentity,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+  fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let prof = blood.drive_core.RunProfile.off()
+    let inv = k2r_inv(db.clone(), .Check { names: [] })
+    let res = qv2_run(inv, root, mut QueryStd {}, id, mut prof)?
+    assert res.code == 0
+}
+
+test "frozen show --callers tracks repeated-call removal, stays lazy, and refuses stale pins" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-callers-fast")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        std.sys.Fs.make_dir_all(root)?
+        k2r_put("$root/package.blood", "Package { name: \"example\", entry: \"example.main\" }\n")?
+        k2r_put("$root/extra.blood", "namespace example\npub fn unrelated() -> u64 { 42 }\n")?
+        let id = k2r_identity()?
+        let prof = blood.drive_core.RunProfile.off()
+
+        let src2 = "namespace example\npriv fn make() -> u64 { 21 }\npub fn main() -> u64 {\n"
+        src2.push("    let x = make()\n    let y = make()\n    x + y\n}\n")
+        k2r_put("$root/main.blood", src2)?
+        callers_check_clean(db, root, id)?
+
+        let inv2 = callers_frozen_inv(db, ["example.make"], .Direct, .Calls, .Json)
+        let r2 = qv2_read_run(inv2, root, mut QueryStd {}, id, mut prof)
+        assert r2.code == 0
+        assert r2.text.contains("\"count\":1")
+        assert r2.text.contains("\"example.main\"")
+
+        // Verify lazy open leaves `example.unrelated` unloaded on a direct non-dot query.
+        let inv_tty = callers_frozen_inv(db, ["example.make"], .Direct, .Calls, .Tty)
+        let read = k2r_lazy(inv_tty, root, id)?
+        let res = k2_exec_show_callers(mut read, ["example.make"], false, .Calls, .Tty)
+        assert res.code == 0
+        assert res.text.contains("1 direct")
+        let unrel_loaded = for d in read.defs {
+            if d.display == "example.unrelated" { break d.loaded }
+        } else { true }
+        assert !unrel_loaded
+
+        // Missing target must refuse without hydrating unrelated rows.
+        let read_m = k2r_lazy(inv_tty, root, id)?
+        let res_m = k2_exec_show_callers(mut read_m, ["example.no_such"], false, .Calls, .Tty)
+        assert res_m.code == 2
+        let any_loaded = for d in read_m.defs { if d.loaded { break true } } else { false }
+        assert !any_loaded
+
+        // Remove one call: still 1 caller; the stale pin opened earlier must report Superseded.
+        let src1 = "namespace example\npriv fn make() -> u64 { 21 }\n"
+        src1.push("pub fn main() -> u64 { make() }\n")
+        k2r_put("$root/main.blood", src1)?
+        callers_check_clean(db, root, id)?
+        let stale_scan = try read.pin.scan_form_refs([], [], [])
+        assert stale_scan is .Err(blood.query.QueryFault.Source(.Superseded))
+        let stale_mem = try read.pin.members_named([])
+        assert stale_mem is .Err(blood.query.QueryFault.Source(.Superseded))
+
+        let inv1 = callers_frozen_inv(db, ["example.make"], .Direct, .Calls, .Json)
+        let r1 = qv2_read_run(inv1, root, mut QueryStd {}, id, mut prof)
+        assert r1.code == 0
+        assert r1.text.contains("\"count\":1")
+        assert r1.text.contains("\"example.main\"")
+
+        // Remove both calls: 0 callers.
+        let src0 = "namespace example\npriv fn make() -> u64 { 21 }\npub fn main() -> u64 { 0 }\n"
+        k2r_put("$root/main.blood", src0)?
+        callers_check_clean(db, root, id)?
+        let inv0 = callers_frozen_inv(db, ["example.make"], .Direct, .Calls, .Json)
+        let r0 = qv2_read_run(inv0, root, mut QueryStd {}, id, mut prof)
+        assert r0.code == 0
+        assert r0.text.contains("\"count\":0")
+    }
+}
+
+test "fast callers matches full graph across kinds, services, impls, multi-target, and >64 defs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-callers-parity")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        std.sys.Fs.make_dir_all(root)?
+        k2r_put("$root/package.blood", "Package { name: \"app\" }\n")?
+        let src = "namespace app\n"
+        src.push("pub trait Greet { fn hi(x: Self) -> u64; }\n")
+        src.push("pub service Clock { fn now() -> u64; }\n")
+        src.push("pub struct Boxed { pub v: u64 }\n")
+        src.push("pub fn Boxed.get(b: Boxed) -> u64 { b.v }\n")
+        src.push("impl Greet for Boxed { fn hi(x: Boxed) -> u64 { x.v } }\n")
+        src.push("pub enum Color { Red, Blue }\n")
+        src.push("pub fn Color.code(c: Color) -> u64 { match c { .Red => 1, .Blue => 2 } }\n")
+        src.push("priv struct Local { v: u64 }\n")
+        src.push("priv fn Local.step(x: Local) -> u64 { x.v + 1 }\n")
+        src.push("pub fn free_a() -> u64 { 1 }\n")
+        src.push("pub fn free_b() -> u64 { free_a() }\n")
+        src.push("pub fn use_all(b: Boxed) -> u64 needs { Clock } {\n")
+        src.push("    b.get() + b.hi() + Greet.hi(b) + Color.Red.code() + Local { v: 1 }.step() + Clock.now() + free_b()\n}\n")
+        for i in 0..72 { src.push("pub fn pad_$i() -> u64 { $i }\n") }
+        k2r_put("$root/lib.blood", src)?
+        let id = k2r_identity()?
+        let prof = blood.drive_core.RunProfile.off()
+        callers_check_clean(db, root, id)?
+
+        let full_inv = callers_frozen_inv(db, ["app.free_a"], .Direct, .All, .Json)
+        let full = k2r_full(full_inv, root, id)?
+        k2_ensure_all_dots(mut full)
+        let fg = k2_use_graph(full)
+        let frev = k2_reverse(fg)
+        let kinds = [
+            CallersKind.All, CallersKind.Calls, CallersKind.Types,
+            CallersKind.Traits, CallersKind.Impls,
+        ]
+        let syms: Vec<str> = [
+            "app.free_a", "app.free_b", "app.Boxed.get", "app.Color.code",
+            "app.Greet", "app.Clock", "app.Local.step",
+        ]
+        let impl_rows: Vec<u64> = [i for i in 0..full.defs.len() if full.defs[i].def.kind is .Impl { .. }]
+        assert impl_rows.len() == 1
+        let impl_members = k2_target_dot_members(mut full, impl_rows.view_of())?
+        assert impl_members.contains("hi")
+        syms.push(full.defs[impl_rows[0]].display.clone())
+        for sym in syms {
+            let .Hit { idx } = k2_show_target(full, sym, .Json) else { assert false; return }
+            let disp = full.defs[idx].display.clone()
+            for scope in [CallersScope.Direct, CallersScope.All] {
+                for kind in kinds {
+                    let lib = QueryStd {}
+                    let inv = callers_frozen_inv(db, [sym.clone()], scope, kind, .Json)
+                    let got = qv2_read_run(inv, root, mut lib, id, mut prof)
+                    assert got.code == 0
+                    let hits = k2_caller_hits_with(full, frev, idx, scope, kind)
+                    let rep = CallersReport {
+                        target: disp.clone(), binding: disp.clone(), scope, kind, callers: hits,
+                    }
+                    let want = render_callers(rep, .Json)
+                    assert got.text == want.text
+                }
+            }
+        }
+        // Multi-target query where `free_b` calls `free_a`, compared against `frev` directly.
+        let m_names: Vec<str> = ["app.free_a", "app.free_b"]
+        let m_inv = callers_frozen_inv(db, m_names, .Direct, .Calls, .Json)
+        let m_got = qv2_read_run(m_inv, root, mut QueryStd {}, id, mut prof)
+        let m_reps: Vec<CallersReport> = []
+        for sym in m_names {
+            let .Hit { idx } = k2_show_target(full, sym, .Json) else { assert false; return }
+            let disp = full.defs[idx].display.clone()
+            let hits = k2_caller_hits_with(full, frev, idx, .Direct, .Calls)
+            m_reps.push(CallersReport {
+                target: disp.clone(), binding: disp, scope: .Direct, kind: .Calls, callers: hits,
+            })
+        }
+        let m_want = render_callers_many(m_reps, [], "", .Json)
+        assert m_got.code == 0
+        assert m_got.text == m_want.text
+
+        // Batch-loading 72 unbound `pad_*` rows binds only those rows via `admit_inputs` without
+        // forcing a full-catalog `pin.entries()` (leaving `app.use_all` unbound and unloaded).
+        let lazy_pad = k2r_lazy(full_inv, root, id)?
+        let pad_rows: Vec<u64> = [
+            i for i in 0..lazy_pad.defs.len() if lazy_pad.defs[i].display.starts_with("app.pad_")
+        ]
+        assert pad_rows.len() == 72
+        k2_load(mut lazy_pad, pad_rows)?
+        let use_idx = for i in 0..lazy_pad.defs.len() {
+            if lazy_pad.defs[i].display == "app.use_all" { break i }
+        } else { assert false; return }
+        assert !lazy_pad.defs[use_idx].bound
+        assert !lazy_pad.defs[use_idx].loaded
+
+        // Already-bound slice exceeding `K2_BIND_ENTRIES_MIN` and catalog quarter-size must still
+        // skip `pin.entries()` because `k2_bind_rows` counts *unbound* rows, not `rows.len()`.
+        let lazy_b = k2r_lazy(full_inv, root, id)?
+        let pad_b: Vec<u64> = [
+            i for i in 0..lazy_b.defs.len() if lazy_b.defs[i].display.starts_with("app.pad_")
+        ]
+        k2_bind_ids(mut lazy_b, pad_b.view_of())
+        let need_len = K2_BIND_ENTRIES_MIN + lazy_b.defs.len()
+        let rep_b: Vec<u64> = Vec.with_capacity(need_len + pad_b.len())
+        while rep_b.len() < need_len {
+            for r in pad_b { rep_b.push(r) }
+        }
+        k2_bind_rows(mut lazy_b, rep_b.view_of())?
+        k2_load(mut lazy_b, pad_b)?
+        let use_idx_b = for i in 0..lazy_b.defs.len() {
+            if lazy_b.defs[i].display == "app.use_all" { break i }
+        } else { assert false; return }
+        assert !lazy_b.defs[use_idx_b].bound
+        assert !lazy_b.defs[use_idx_b].loaded
+    }
+}

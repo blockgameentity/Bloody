@@ -1,0 +1,493 @@
+namespace blood.query;
+
+/// A recursive observation has no settled digest yet. Keep the actual ordered sites.
+@derive(Eq, std.Hash, bind.Pack, Copy)
+pub struct Peer { task: u32, facet: blood_core.Facet }
+
+@derive(Eq, Copy)
+pub struct CachedFacet {
+    facet: blood_core.Facet
+    blob: BlobRef
+}
+
+@derive(Eq)
+pub struct Memo {
+    operands: Vec<Vec<u8>> = []
+    rank: u32 = 0
+    ceiling: u32 = 0
+    probe: blood_core.Probe
+    reads: Vec<u32>
+    peers: Vec<Peer>
+    outputs: Vec<CachedFacet>
+}
+
+pub struct Row {
+    ordinal: u32
+    memos: Vec<Memo> = []
+    groups: Vec<GroupLink> = []
+}
+
+/// The directory is admitted only on the first graph read. Opening a seal
+/// needs neither the page table nor any of its compressed payloads.
+pub struct Cache {
+    seed: Option<StdPrefix> = .None
+    certifying: bool = false
+    inputs: Set<blood_core.InputKey> = Set.new()
+    pack_dir: str
+    /// Toolchain-supplied read-only `proofs/<id>` dir for a prefixed image (never from `.blood/`).
+    /// Preserved across `Cache.close` and `cache_unmap_idle` so later reads can lazily remap.
+    std_proof_dir: Option<str> = .None
+    /// Shared read-only host descriptor for `std_proof_dir/proof.lock`, or `STD_PROOF_LEASE_NONE`.
+    priv std_proof_lease: i32 = STD_PROOF_LEASE_NONE
+    borrow_base_dir: str = ""
+    pin: CacheStamp
+    mode: CacheMode
+    options_changed: bool = false
+    instance_changed: bool = false
+    read_only: bool = false
+    foreign: bool = false
+    ancestor: bool = false
+    /// True when `parent`'s roots were proved a strict subset of the request's via created defs.
+    priv ancestor_subset: bool = false
+    seed_parent: bool = false
+    parent: Option<QueryIndex> = .None
+    opened: Option<QueryIndex> = .None
+    image: Option<Image> = .None
+    graph: Directory = Directory {}
+    loaded: Set<u32> = Set.new()
+    blocks: Map<u32, Vec<u8>> = Map.new()
+    ordinals: OrdinalInterner = OrdinalInterner {}
+    library: u32 = 0
+    certified: Set<blood_core.Product> = Set.new()
+    rows: Vec<Row> = []
+    index: Map<u32, u64> = Map.new()
+    dirty: Set<u32> = Set.new()
+    objects: Map<blood_core.OutputKey, blood_core.Output> = Map.new()
+    stats: QueryStats = QueryStats {}
+    maps: MemoMaps = MemoMaps {}
+    raw_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    out_buf: Vec<u8> = []
+    zstd_scratch: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
+    verified_blocks: Set<u32> = Set.new()
+    blocks_lru: Lru<u32> = lru_new<u32>()
+    objects_lru: Lru<blood_core.OutputKey> = lru_new<blood_core.OutputKey>()
+    blocks_bytes: u64 = 0
+    objects_bytes: u64 = 0
+    lru_tick: u64 = 0
+    cache_cap_bytes: u64 = DEFAULT_QUERY_CACHE_BYTES
+}
+
+/// Releases all active pack mappings (memo and interner), any shared `proof.lock` reader lease,
+/// and reusable decode scratch buffers. Safe to call more than once; a later read remaps lazily.
+pub fn Cache.close(mut cache: Cache) {
+    memo_maps_close(mut cache.maps)
+    cache.ordinals.close()
+    std_proof_lease_release(mut cache.std_proof_lease)
+    cache.raw_buf = std.bytes.Bytes.new()
+    cache.out_buf = []
+    cache.zstd_scratch = std.compress.zstd.DecompressScratch.new()
+    cache.borrow_base_dir = ""
+}
+
+/// The resident index of this ordinal, loading its one leaf first.
+pub fn ensure_row(mut cache: Cache, ordinal: u32) -> u64 needs { std.sys.Fs } fails { CacheFault } {
+    if ordinal == 0 || ordinal > MAX_ORDINAL { fail CacheFault.Exhausted }
+    let known = cache.index.get_cloned(ordinal)
+    if known is .Some(at) { return at }
+    if !(cache.mode is .Cold) {
+        pg_load_leaf(mut cache, pg_page_of(ordinal))?
+        let loaded = cache.index.get_cloned(ordinal)
+        if loaded is .Some(at) { return at }
+    }
+    let at = cache.rows.len()
+    cache.index.insert(ordinal, at)
+    cache.rows.push(Row { ordinal })
+    at
+}
+
+/// The stored memo for exactly this probe, or absence. A cold cache answers absence, never I/O.
+pub fn read_memo(mut cache: Cache, probe: blood_core.Probe) -> Option<Memo> needs { std.sys.Fs } fails { CacheFault } {
+    let .Some((at, i)) = read_memo_slot(mut cache, probe)? else { return .None }
+    .Some(cache.rows[at].memos[i].clone())
+}
+
+/// A lazy reader needs just one facet; cloning the whole link memo per unit is quadratic.
+/// Never interns an unseen subject: a subject without an ordinal cannot have a stored memo.
+priv fn read_memo_slot(mut cache: Cache, probe: blood_core.Probe) -> Option<(u64, u64)> needs { std.sys.Fs } fails { CacheFault } {
+    let ordinal = cache.ordinals.find(task_subject(probe.product.subject, probe.product.specialization))?
+    if ordinal == 0 { return .None }
+    let at = ensure_row(mut cache, ordinal)?
+    for i in 0..cache.rows[at].memos.len() {
+        if cache.rows[at].memos[i].probe == probe { return .Some((at, i)) }
+    }
+    .None
+}
+
+/// Presence of one facet inside a borrowed cached memo, without cloning.
+priv fn memo_presence(memo: Memo, facet: blood_core.Facet) -> blood_core.Presence {
+    for out in memo.outputs {
+        if out.facet == facet { return .Present(out.blob.digest) }
+    }
+    .Absent
+}
+
+/// A product has one current trace even if its producer changed domains.
+pub fn replace_memo(mut cache: Cache, task: u64, move memo: Option<Memo>) needs { std.sys.Fs } fails { CacheFault } {
+    let product = task_product(mut cache, task)?
+    replace_memo_of(mut cache, task, product, move memo)?
+}
+
+/// `replace_memo` for a caller that already holds `task`'s product (it interned `task` from
+/// it), so the ordinal table is not resolved a second time. A memo's product and distinct facets
+/// are checked before any row, link or dirty bit changes. Keeps `row.memos` sorted by ascending
+/// `phase_code` (matching `canonical_row`) so serialized memo order ignores edit history.
+priv fn replace_memo_of(mut cache: Cache, task: u64, product: blood_core.Product, move memo: Option<Memo>) needs { std.sys.Fs } fails { CacheFault } {
+    let ordinal = pg_ordinal(task)?
+    if memo is .Some(m) {
+        if m.probe.product != product { fail CacheFault.Invariant }
+        let seen: u64 = 0u64
+        for out in m.outputs {
+            let bit = 1u64 << obs_facet_tag(out.facet).to_u64()
+            if (seen & bit) != 0u64 { fail CacheFault.Invariant }
+            seen = seen | bit
+        }
+    }
+    let at = ensure_row(mut cache, ordinal)?
+    let slot: u64 = 0
+    while slot < cache.rows[at].memos.len() {
+        if cache.rows[at].memos[slot].probe.product != product { slot += 1; continue }
+        let _ = cache.rows[at].memos.remove(slot) ?? fail .Invariant
+    }
+    // A split or deletion can leave a singleton after the wave's initial SCC pass.
+    // `clear_link` changes only a row that holds a group link, and `at` is that row.
+    if !(memo is .Some(m) && m.peers.len() != 0) && cache.rows[at].groups.len() != 0 {
+        clear_link(mut cache, task)?
+    }
+    if memo is .Some(found) {
+        let key = phase_code(product.phase)
+        let pos: u64 = 0
+        while pos < cache.rows[at].memos.len() &&
+            phase_code(cache.rows[at].memos[pos].probe.product.phase) <= key {
+            pos += 1
+        }
+        cache.rows[at].memos.insert(pos, move found) ?? fail .Invariant
+    }
+    pg_mark(mut cache, ordinal)
+}
+
+/// Only the installation pass changes these handles; rows and memo slots stay put.
+priv struct Relocation { priv row: u64, priv memo: u64, priv output: u64, priv old: BlobRef }
+
+priv const PG_ROWS: u32 = 32
+
+priv fn pg_page_of(ordinal: u32) -> u32 { (ordinal - 1) / PG_ROWS }
+
+/// A task is (ordinal << 4) | phase_code. Zero names no row and no phase.
+priv fn pg_ordinal(task: u64) -> u32 fails { CacheFault } {
+    if task == 0 { fail CacheFault.Invariant }
+    let ordinal = task >> 4
+    if ordinal == 0 || ordinal > MAX_ORDINAL.to_u64() { fail CacheFault.Exhausted }
+    ordinal.to_u32()
+}
+
+/// blood_core.Subject has no instance variant: an interned instance subject decodes as the
+/// digest-named group it instantiates. No producer mints one, so no kind is lost in practice.
+priv fn pg_subject_of(tag: InternSubject) -> (blood_core.Subject, Option<blood_core.ContentDigest>) fails { CacheFault } {
+    match tag {
+        .Member(id) => (.Member(id), .None)
+        .Bucket(digest) => (.Bucket(digest), .None)
+        .Group(digest) => (.Group(digest), .None)
+        .Inst(digest) => (.Group(digest), .None)
+        .Asset(digest) => (.Asset(digest), .None)
+        .Root(digest) => (.Root(digest), .None)
+        .Specialized { subject, spec } => (subject, .Some(spec))
+        .Observation { .. } | .Durable(_) | .Guard(_) => fail CacheFault.Damaged
+    }
+}
+
+priv fn pg_mark(mut cache: Cache, ordinal: u32) {
+    if cache.dirty.insert(pg_page_of(ordinal)) { cache.stats.work.pages_dirtied += 1 }
+}
+
+priv fn pg_vacant(row: Row) -> bool {
+    row.memos.len() == 0 && row.groups.len() == 0
+}
+
+priv fn pg_valid_row(row: Row, page: u32) -> bool {
+    if row.ordinal == 0 || row.ordinal > MAX_ORDINAL || pg_page_of(row.ordinal) != page { return false }
+    for i in 0..row.memos.len() {
+        for j in 0..i {
+            if row.memos[i].probe == row.memos[j].probe { return false }
+        }
+    }
+    for i in 0..row.groups.len() {
+        if row.groups[i].task == 0 { return false }
+        for j in 0..i {
+            if row.groups[i].task == row.groups[j].task { return false }
+        }
+    }
+    true
+}
+
+/// Leaf-page `Memo` wire flags (format 13+).
+priv const MEMO_FLAG_DELTA_READS: u8 = 1u8
+priv const MEMO_FLAG_EMPTY_DIAG: u8 = 2u8
+priv const MEMO_FLAG_MASK: u8 = 3u8
+
+priv fn memo_reads_is_sorted(reads: [u32]) -> bool {
+    for i in 1..reads.len {
+        if reads[i] < reads[i - 1] { return false }
+    }
+    true
+}
+
+priv fn pack_memo_outputs(outputs: [CachedFacet], count: u64, mut out: buf<u8>) {
+    bind.Pack.pack(count, mut out)
+    for i in 0..count {
+        bind.Pack.pack(outputs[i].facet, mut out)
+        pack_raw_blob_ref(outputs[i].blob, mut out)
+    }
+}
+
+priv fn unpack_memo_reads_delta(bytes: [u8], mut r: bind.Reader) -> Vec<u32> fails { std.Malformed } {
+    let count: u64 = 0
+    let b: buf<u32> = bind.open_vec_buf<u32>(bytes, mut r, mut count)?
+    defer bind.leave(mut r)
+    let prev: u32 = 0
+    for _ in 0..count {
+        let delta: u32 = bind.Pack.unpack(bytes, mut r)?
+        if delta > std.u32.MAX - prev { fail std.Malformed { at: r.at } }
+        prev += delta
+        b.push(prev)
+    }
+    Vec { items: b }
+}
+
+priv fn unpack_memo_outputs(bytes: [u8], mut r: bind.Reader, trailing_empty_diag: bool) -> Vec<CachedFacet> fails { std.Malformed } {
+    let count: u64 = 0
+    let b: buf<CachedFacet> = bind.open_vec_buf<CachedFacet>(bytes, mut r, mut count)?
+    defer bind.leave(mut r)
+    let seen: u64 = 0u64
+    for _ in 0..count {
+        let facet: blood_core.Facet = bind.Pack.unpack(bytes, mut r)?
+        let blob = unpack_raw_blob_ref(bytes, mut r)?
+        let cf = CachedFacet { facet, blob }
+        let bit = 1u64 << obs_facet_tag(facet).to_u64()
+        if (seen & bit) != 0u64 { fail std.Malformed { at: r.at } }
+        seen = seen | bit
+        if (trailing_empty_diag && facet is .Diagnostics) || (blob.block == INLINE_EMPTY_DIAG_BLOCK && !is_inline_empty_diag(cf)) {
+            fail std.Malformed { at: r.at }
+        }
+        b.push(cf)
+    }
+    if trailing_empty_diag {
+        b.push(CachedFacet { facet: .Diagnostics, blob: empty_diag_vec_ref() })
+    }
+    Vec { items: b }
+}
+
+priv fn pack_memo(memo: Memo, mut out: buf<u8>) {
+    let delta = memo.operands.len() == 0 && memo.reads.len() > 0 && memo_reads_is_sorted(memo.reads.view_of())
+    let n_out = memo.outputs.len()
+    let omit_diag = n_out > 0 && is_inline_empty_diag(memo.outputs[n_out - 1])
+    let flags: u8 = 0u8
+    if delta { flags = flags | MEMO_FLAG_DELTA_READS }
+    if omit_diag { flags = flags | MEMO_FLAG_EMPTY_DIAG }
+    out.push(flags)
+    bind.Pack.pack(memo.operands, mut out)
+    bind.Pack.pack(memo.rank, mut out)
+    bind.Pack.pack(memo.ceiling, mut out)
+    pack_raw_probe(memo.probe, mut out)
+    if delta {
+        bind.Pack.pack(memo.reads.len(), mut out)
+        let prev: u32 = 0
+        for id in memo.reads {
+            bind.Pack.pack(id - prev, mut out)
+            prev = id
+        }
+    } else {
+        bind.Pack.pack(memo.reads, mut out)
+    }
+    bind.Pack.pack(memo.peers, mut out)
+    let kept = if omit_diag { n_out - 1 } else { n_out }
+    pack_memo_outputs(memo.outputs.view_of(), kept, mut out)
+}
+
+priv fn unpack_memo(bytes: [u8], mut r: bind.Reader) -> Memo fails { std.Malformed } {
+    let flags = bind.byte(bytes, mut r)?
+    if flags > MEMO_FLAG_MASK { fail std.Malformed { at: r.at - 1 } }
+    let operands: Vec<Vec<u8>> = bind.Pack.unpack(bytes, mut r)?
+    let rank: u32 = bind.Pack.unpack(bytes, mut r)?
+    let ceiling: u32 = bind.Pack.unpack(bytes, mut r)?
+    let probe = unpack_raw_probe(bytes, mut r)?
+    let delta = (flags & MEMO_FLAG_DELTA_READS) != 0u8
+    if delta && operands.len() != 0 { fail std.Malformed { at: r.at } }
+    let reads: Vec<u32> = if delta { unpack_memo_reads_delta(bytes, mut r)? } else { bind.Pack.unpack<Vec<u32>>(bytes, mut r)? }
+    let peers: Vec<Peer> = bind.Pack.unpack(bytes, mut r)?
+    let outputs = unpack_memo_outputs(bytes, mut r, (flags & MEMO_FLAG_EMPTY_DIAG) != 0u8)?
+    Memo { operands, rank, ceiling, probe, reads, peers, outputs }
+}
+
+priv fn unpack_row_memos(bytes: [u8], mut r: bind.Reader) -> Vec<Memo> fails { std.Malformed } {
+    let count: u64 = 0
+    let b: buf<Memo> = bind.open_vec_buf<Memo>(bytes, mut r, mut count)?
+    defer bind.leave(mut r)
+    for _ in 0..count { b.push(unpack_memo(bytes, mut r)?) }
+    Vec { items: b }
+}
+
+/// Encodes a leaf page's `rows[at[k]]` in `at` order, so a writer packs live rows without copying them.
+priv fn pack_rows_at(rows: [Row], at: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bind.Pack.pack(at.len(), mut out.items)
+    for r in at {
+        let row = rows[r]
+        bind.Pack.pack(row.ordinal, mut out.items)
+        bind.Pack.pack(row.memos.len(), mut out.items)
+        for memo in row.memos { pack_memo(memo, mut out.items) }
+        bind.Pack.pack(row.groups, mut out.items)
+    }
+    out
+}
+
+priv fn unpack_rows_list(bytes: [u8], mut r: bind.Reader) -> Vec<Row> fails { std.Malformed } {
+    let count: u64 = 0
+    let b: buf<Row> = bind.open_vec_buf<Row>(bytes, mut r, mut count)?
+    defer bind.leave(mut r)
+    for _ in 0..count {
+        let ordinal: u32 = bind.Pack.unpack(bytes, mut r)?
+        let memos = unpack_row_memos(bytes, mut r)?
+        let groups: Vec<GroupLink> = bind.Pack.unpack(bytes, mut r)?
+        b.push(Row { ordinal, memos, groups })
+    }
+    Vec { items: b }
+}
+
+priv fn unpack_rows(bytes: [u8], max_bytes: u64) -> Vec<Row> fails { std.Malformed } {
+    let r = query_reader_within(bytes, max_bytes)?
+    let rows = unpack_rows_list(bytes, mut r)?
+    bind.finished(bytes, r)?
+    rows
+}
+
+priv fn pg_validate_leaf_rows(rows: Vec<Row>, number: u32) -> bool {
+    if rows.len() > PG_ROWS.to_u64() { return false }
+    let previous = 0u32
+    for row in rows {
+        if row.ordinal <= previous || !pg_valid_row(row, number) { return false }
+        previous = row.ordinal
+    }
+    true
+}
+
+priv fn pg_admit_leaf_rows(mut cache: Cache, number: u32, move rows: Vec<Row>) fails { CacheFault } {
+    for row in rows { if cache.index.contains(row.ordinal) { fail CacheFault.Damaged } }
+    cache.rows.reserve(rows.len())
+    for row in move rows {
+        cache.index.insert(row.ordinal, cache.rows.len())
+        cache.rows.push(move row)
+    }
+    cache.stats.pages += 1
+    let _ = cache.loaded.insert(number)
+}
+
+priv fn pg_load_leaf(mut cache: Cache, number: u32) needs { std.sys.Fs } fails { CacheFault } {
+    let .Some(image) = cache.image else { return }
+    if cache.loaded.contains(number) { return }
+    load_directory(mut cache)?
+    if cache.graph.leaves.get_cloned(number) is .Some(leaf) {
+        // A failed fold can return to the same reader. Validate the whole page
+        // before making even one row (or a false absence) resident.
+        let raw = cache_read_block(mut cache, image, leaf.block)?
+        let rows = unpack_rows(raw.view_of(), QUERY_UNPACK_LIMIT) ?? fail CacheFault.Damaged
+        if !pg_validate_leaf_rows(rows, number) { fail CacheFault.Damaged }
+        pg_admit_leaf_rows(mut cache, number, move rows)?
+    } else {
+        let _ = cache.loaded.insert(number)
+    }
+}
+
+/// Packs the stored projection list for `probe`'s memo into `out` as `Vec<Projection>`
+/// (`bind.Pack` wire), without cloning the memo or allocating a projection list.
+pub fn pack_memo_projections(mut cache: Cache, probe: blood_core.Probe, mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    let .Some((at, i)) = read_memo_slot(mut cache, probe)? else { return false }
+    let n = cache.rows[at].memos[i].outputs.len()
+    if n == 0u64 { return false }
+    bind.Pack.pack(n, mut out.items)
+    for j in 0..n {
+        let saved = cache.rows[at].memos[i].outputs[j]
+        bind.Pack.pack(blood_core.Projection { facet: saved.facet, digest: saved.blob.digest }, mut out.items)
+    }
+    true
+}
+
+pub struct DirtyMemberEvidence {
+    products_read: u64,
+    entries: Vec<(blood_core.Product, Vec<blood_core.Projection>)>,
+}
+
+/// Products whose memos changed on the clean seal between `base_root` and the current image
+/// root. Walks the run chain backwards and reads only the dirty leaf pages, so a body edit
+/// touches its few rewritten pages instead of every workspace product. Returns `.None` on any
+/// cold/dirty cache, missing base root, over-budget dirty pages or malformed memo.
+pub fn dirty_member_evidence_since(mut cache: Cache, base_root: Span, domains: StageDomains, max_pages: u64) -> Option<DirtyMemberEvidence> needs { std.sys.Fs } fails { CacheFault } {
+    if cache.mode is .Cold || cache.dirty.len() != 0 { return .None }
+    let .Some(image) = cache.image else { return .None }
+    let .Some(seal) = cache.parent else { return .None }
+    if seal.image.root != image.root { return .None }
+    if image.root == base_root {
+        return .Some(DirtyMemberEvidence { products_read: 0u64, entries: [] })
+    }
+    load_directory(mut cache)?
+    if cache.graph.runs.len() == 0 { return .None }
+    let dirty_pages = Set.new<u32>()
+    let found = false
+    let span = image.root
+    let i = cache.graph.runs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if span == base_root {
+            found = true
+            break
+        }
+        for leaf in cache.graph.runs[i].leaves {
+            if dirty_pages.insert(leaf.number) && dirty_pages.len() > max_pages { return .None }
+        }
+        let .Some(prev) = cache.graph.runs[i].previous else { break }
+        span = prev
+    }
+    if !found { return .None }
+    let pages = dirty_pages.items()
+    sort_u32_vec(mut pages)
+    let seen = Set.new<blood_core.Product>()
+    let entries: Vec<(blood_core.Product, Vec<blood_core.Projection>)> = []
+    let products_read: u64 = 0u64
+    for page in pages.view_of() {
+        pg_load_leaf(mut cache, page)?
+        let base_ord = page.to_u64() * PG_ROWS.to_u64() + 1u64
+        for k in 0u64..PG_ROWS.to_u64() {
+            let ord_u64 = base_ord + k
+            if ord_u64 > MAX_ORDINAL.to_u64() { break }
+            let .Some(at) = cache.index.get_cloned(ord_u64.to_u32()) else { continue }
+            let memo_count = cache.rows[at].memos.len()
+            for mi in 0..memo_count {
+                let probe = cache.rows[at].memos[mi].probe
+                if !(probe.product.subject is .Member(_)) || !(probe.product.specialization is .None) { continue }
+                let phase = probe.product.phase
+                if !(phase is .Contract | .Access | .Check) { continue }
+                if probe.domain != domains.at(phase) { continue }
+                if !seen.insert(probe.product) { return .None }
+                let out_len = cache.rows[at].memos[mi].outputs.len()
+                if out_len == 0u64 { return .None }
+                products_read += 1u64
+                let projs = Vec.with_capacity<blood_core.Projection>(out_len)
+                for j in 0..out_len {
+                    let saved = cache.rows[at].memos[mi].outputs[j]
+                    projs.push(blood_core.Projection { facet: saved.facet, digest: saved.blob.digest })
+                }
+                entries.push((probe.product, move projs))
+            }
+        }
+    }
+    .Some(DirtyMemberEvidence { products_read, entries: move entries })
+}

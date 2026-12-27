@@ -1,0 +1,580 @@
+/// Deterministic parser and radial layout engine for Mermaid `pie` charts.
+namespace mermaid
+
+priv const PIE_DEFAULT_RADIUS: f32 = 140.0
+priv const PIE_MIN_RADIUS: f32 = 80.0
+priv const PIE_MAX_RADIUS: f32 = 220.0
+priv const PIE_BASE_FONT_PT: f32 = 12.0
+priv const PIE_SWATCH_GAP: f32 = 8.0
+priv const PIE_SWATCH_RADIUS: f32 = 2.5
+priv const PIE_LEGEND_GAP: f32 = 28.0
+priv const PIE_LEGEND_ROW_GAP: f32 = 6.0
+priv const PIE_TITLE_GAP: f32 = 14.0
+priv const PIE_LABEL_RADIUS_RATIO: f32 = 0.65
+priv const PIE_MIN_LABEL_FRACTION: f64 = 0.03
+priv const PIE_MAX_FAN_SEGMENTS: f64 = 64.0
+priv const PIE_MAX_ARC_PARTS: f64 = 4.0
+priv const PIE_PALETTE_LEN: u64 = 12
+/// Linear sRGB luminance cutoff where `PIE_LIGHT_PALETTE` overtakes `PIE_DARK_PALETTE` in mean
+/// WCAG contrast against the chart surface (and its surface-colored radial dividers).
+priv const PIE_LIGHT_SURFACE_LINEAR_LUMINANCE: f32 = 0.27
+
+priv const PIE_DARK_PALETTE: [u32; 12] = [
+    0x58a6ffff, 0x3fb950ff, 0xd29922ff, 0xf85149ff,
+    0xbc8cffff, 0x39c5cfff, 0xf0883eff, 0xf778baff,
+    0x79c0ffff, 0x56d364ff, 0xe3b341ff, 0xa5a6f6ff,
+]
+
+priv const PIE_LIGHT_PALETTE: [u32; 12] = [
+    0x0969daff, 0x1a7f37ff, 0xbf8700ff, 0xcf222eff,
+    0x8250dfff, 0x1b7c83ff, 0xbc4c00ff, 0xbf3989ff,
+    0x218bffff, 0x2da44eff, 0x9a6700ff, 0x5e6ad2ff,
+]
+
+/// One labeled positive slice in a parsed `Pie` chart.
+@derive(Eq, Show)
+pub struct Pie.Slice {
+    /// Decoded display label for the slice.
+    pub label: str
+    /// Finite, strictly positive slice value.
+    pub value: f64
+}
+
+/// Parsed Mermaid `pie` chart AST.
+@derive(Eq, Show)
+pub struct Pie {
+    /// Optional chart title from front matter, the `pie` header, or a body `title` statement.
+    /// Blank or whitespace-only titles are omitted when rendering a directly constructed `Pie`.
+    pub title: Option<str> = .None
+    /// True when the `pie` header includes `showData`, appending `[value]` to legend labels.
+    pub show_data: bool = false
+    /// Ordered slices with unique labels (first occurrence wins on duplicates).
+    pub slices: Vec<Pie.Slice>
+}
+
+@derive(Copy, Eq)
+priv enum Pie.Theme {
+    Dark
+    Light
+}
+
+@derive(Copy, Eq)
+priv enum Pie.FanClosure {
+    Open
+    FullCircle
+}
+
+priv struct Pie.PercentLabel {
+    priv measured: MeasuredLines
+    priv offset: Pt
+}
+
+priv struct Pie.SliceLayout {
+    priv start_angle: f64
+    priv end_angle: f64
+    priv legend: MeasuredLines
+    priv percent: Option<Pie.PercentLabel>
+}
+
+priv fn Pie.is_decimal_literal(token: str) -> bool {
+    let total_len = token.len()
+    if total_len == 0 { return false }
+    let cursor: u64 = 0
+    let first = token.byte(0)
+    if first == '+' || first == '-' {
+        cursor = 1
+    }
+    let integer_start = cursor
+    while cursor < total_len && ent_is_digit(token.byte(cursor)) { cursor += 1 }
+    if cursor == integer_start { return false }
+    if cursor < total_len && token.byte(cursor) == '.' {
+        cursor += 1
+        let fraction_start = cursor
+        while cursor < total_len && ent_is_digit(token.byte(cursor)) { cursor += 1 }
+        if cursor == fraction_start { return false }
+    }
+    if cursor < total_len && (token.byte(cursor) == 'e' || token.byte(cursor) == 'E') {
+        cursor += 1
+        if cursor < total_len && (token.byte(cursor) == '+' || token.byte(cursor) == '-') {
+            cursor += 1
+        }
+        let exponent_start = cursor
+        while cursor < total_len && ent_is_digit(token.byte(cursor)) { cursor += 1 }
+        if cursor == exponent_start { return false }
+    }
+    cursor == total_len
+}
+
+priv fn Pie.check_value(value: f64, line: u32, col: u32) fails { Error } {
+    if !std.f64.is_finite(value) {
+        fail .Syntax { line, col, message: "pie slice value must be finite" }
+    }
+    if value <= 0.0 {
+        fail .Syntax { line, col, message: "pie slice value must be positive" }
+    }
+}
+
+priv fn Pie.add_to_total(total: f64, value: f64, line: u32, col: u32) -> f64 fails { Error } {
+    let next_total = total + value
+    if !std.f64.is_finite(next_total) {
+        fail .Syntax { line, col, message: "pie slice total overflows f64" }
+    }
+    next_total
+}
+
+priv fn Pie.parse_value(token: str, line: u32, col: u32) -> f64 fails { Error } {
+    if !Pie.is_decimal_literal(token) {
+        fail .Syntax { line, col, message: "invalid numeric value for pie slice" }
+    }
+    let value = std.num.parse_f64(token) catch {
+        std.Malformed => fail .Syntax { line, col, message: "invalid numeric value for pie slice" },
+    }
+    Pie.check_value(value, line, col)?
+    value
+}
+
+priv fn parse_pie_diagram(src: str, limits: Limits, header: HeaderInfo) -> Pie fails { Error } {
+    let budget = ParseBudget {}
+    let title: Option<str> = .None
+    if header.title is .Some(header_title) {
+        charge_label(mut budget, header_title, 1, 1)?
+        title = .Some(header_title.clone())
+    }
+    let slices: Vec<Pie.Slice> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let total: f64 = 0.0
+
+    let total_len = src.len()
+    let cursor = header.body_start
+    let line = header.body_line
+    let line_start = header.body_line_start
+    while cursor < total_len {
+        let (next_cursor, next_line, next_line_start) = skip_stmt_trivia(src, cursor, line, line_start)?
+        cursor = next_cursor
+        line = next_line
+        line_start = next_line_start
+        if cursor >= total_len { break }
+
+        let byte = src.byte(cursor)
+        let stmt_col = source_col(cursor, line_start)
+        if byte == '"' {
+            let (label, after_quote) = read_nonblank_quoted(src, cursor, line, line_start, "pie slice label cannot be empty")?
+            cursor = after_quote
+            while cursor < total_len && ent_is_hspace(src.byte(cursor)) { cursor += 1 }
+            if cursor >= total_len || src.byte(cursor) != ':' {
+                fail .Syntax { line, col: source_col(cursor, line_start), message: "expected ':' after pie slice label" }
+            }
+            cursor += 1
+            while cursor < total_len && ent_is_hspace(src.byte(cursor)) { cursor += 1 }
+            let value_start = cursor
+            let value_col = source_col(cursor, line_start)
+            while cursor < total_len && !flw_is_stmt_end(src, cursor) && !ent_is_hspace(src.byte(cursor)) {
+                cursor += 1
+            }
+            if cursor == value_start {
+                fail .Syntax { line, col: value_col, message: "expected numeric value for pie slice" }
+            }
+            let value_token = src[value_start..cursor]
+            let value = Pie.parse_value(value_token, line, value_col)?
+            while cursor < total_len && ent_is_hspace(src.byte(cursor)) { cursor += 1 }
+            if !flw_is_stmt_end(src, cursor) {
+                fail .Syntax { line, col: source_col(cursor, line_start), message: "unexpected trailing token after pie slice value" }
+            }
+            if seen.contains(label) {
+                continue
+            }
+            if slices.len() >= limits.max_nodes.to_u64() {
+                fail .LimitExceeded { kind: .Nodes, limit: limits.max_nodes.to_u64(), line, col: stmt_col }
+            }
+            charge_label(mut budget, label, line, stmt_col)?
+            total = Pie.add_to_total(total, value, line, value_col)?
+            let _ = seen.insert(label.clone())
+            slices.push(Pie.Slice { label: move label, value })
+            continue
+        }
+
+        if skip_acc_descr_block(src, cursor, line, line_start)? is .Some((next_cursor, next_line, next_line_start)) {
+            cursor = next_cursor
+            line = next_line
+            line_start = next_line_start
+            continue
+        }
+
+        let stmt_start = cursor
+        while cursor < total_len {
+            let current = src.byte(cursor)
+            if ent_is_nl(current) { break }
+            if current == '%' && cursor + 1 < total_len && src.byte(cursor + 1) == '%' { break }
+            if current == ';' && !ent_is_entity_semi(src, cursor, stmt_start) { break }
+            cursor += 1
+        }
+        let stmt: view str = std.text.trim_view(src[stmt_start..cursor])
+        if colon_kw_tail_start(stmt, "accTitle") is .Some { continue }
+        if colon_kw_tail_start(stmt, "accDescr") is .Some { continue }
+        let title_tail_start: Option<u64> = match colon_kw_tail_start(stmt, "title") {
+            .Some(offset) => .Some(offset),
+            .None => if ent_starts_keyword(stmt, 0, "title") { .Some("title".len()) } else { .None },
+        }
+        if title_tail_start is .Some(offset) {
+            let raw_title: view str = std.text.trim_view(stmt[offset..stmt.len()])
+            title = .Some(parse_title_text(raw_title, line, stmt_col, "expected pie chart title", mut budget)?)
+            continue
+        }
+        fail .Syntax { line, col: stmt_col, message: "expected quoted pie slice label or title" }
+    }
+
+    if slices.is_empty() {
+        fail .Syntax { line: header.header_line, col: header.header_col, message: "pie chart has no slices" }
+    }
+
+    Pie {
+        title: move title,
+        show_data: header.show_data,
+        slices: move slices,
+    }
+}
+
+priv fn Pie.relative_luminance(rgba: color.Rgba) -> f32 {
+    let red = clamp_finite(rgba.r, 0.0, 1.0, 0.0)
+    let green = clamp_finite(rgba.g, 0.0, 1.0, 0.0)
+    let blue = clamp_finite(rgba.b, 0.0, 1.0, 0.0)
+    0.2126 * red + 0.7152 * green + 0.0722 * blue
+}
+
+priv fn Pie.theme_for_surface(surface: color.Rgba) -> Pie.Theme {
+    if Pie.relative_luminance(surface) < PIE_LIGHT_SURFACE_LINEAR_LUMINANCE { .Dark } else { .Light }
+}
+
+priv fn Pie.slice_color(index: u64, theme: Pie.Theme) -> color.Rgba {
+    let slot = index % PIE_PALETTE_LEN
+    let bits = match theme {
+        .Dark => PIE_DARK_PALETTE[slot],
+        .Light => PIE_LIGHT_PALETTE[slot],
+    }
+    color.from_rgba_u32(bits)
+}
+
+priv fn Pie.slice_ink(fill: color.Rgba) -> color.Rgba {
+    if Pie.relative_luminance(fill) > 0.179 {
+        color.from_rgba_u32(0x0d1117ff)
+    } else {
+        color.from_rgba_u32(0xffffffff)
+    }
+}
+
+priv fn Pie.rim_point(center_x: f32, center_y: f32, radius: f32, angle: f64) -> Pt {
+    let (sin_a, cos_a) = std.f64.sin_cos(angle)
+    let x = center_x.to_f64() + radius.to_f64() * cos_a
+    let y = center_y.to_f64() + radius.to_f64() * sin_a
+    Pt.new(finite_f32(x.to_f32(), center_x), finite_f32(y.to_f32(), center_y))
+}
+
+priv fn pie_format_legend_label(label: str, value: f64) -> str {
+    let formatted: str = std.text.with_capacity(label.len() + 24)
+    formatted.push(label)
+    formatted.push(" [")
+    std.text.push_f64_shortest_compact(mut formatted, value)
+    formatted.push("]")
+    formatted
+}
+
+priv fn pie_round_percent(fraction: f64) -> u64 {
+    std.f64.clamp(std.f64.round(fraction * 100.0), 0.0, 100.0).to_u64()
+}
+
+priv fn Pie.emit_slice_fan(
+    center: Pt,
+    radius: f32,
+    start_angle: f64,
+    end_angle: f64,
+    closure: Pie.FanClosure,
+    fill_color: color.Rgba,
+    mut tris: Vec<SceneTri>,
+    mut fills: Vec<Fill>,
+) {
+    let sweep = end_angle - start_angle
+    if sweep <= 0.0 { return }
+    let max_step = std.f64.PI / 32.0
+    let segments = std.f64.clamp(std.f64.ceil(sweep / max_step), 1.0, PIE_MAX_FAN_SEGMENTS).to_u64()
+    let from = tris.len().to_u32()
+    let added: u32 = 0
+    let is_full = closure is .FullCircle
+    for step in 0..segments {
+        let angle_a = start_angle + sweep * (step.to_f64() / segments.to_f64())
+        let angle_b = if step + 1 == segments {
+            end_angle
+        } else {
+            start_angle + sweep * ((step + 1).to_f64() / segments.to_f64())
+        }
+        let point_a = Pie.rim_point(center.x, center.y, radius, angle_a)
+        let point_b = Pie.rim_point(center.x, center.y, radius, angle_b)
+        if tri_cross(center, point_a, point_b) <= 0.0 { continue }
+        let sharp_bits: u32 = 0
+        if step > 0 || is_full { sharp_bits |= TRI_SHARP_AB }
+        if step + 1 < segments || is_full { sharp_bits |= TRI_SHARP_CA }
+        tris.push(SceneTri { a: center, b: point_a, c: point_b, sharp_bits })
+        added += 1
+    }
+    if added > 0 {
+        fills.push(.Tris { from, len: added, color: fill_color, layer: 2 })
+    }
+}
+
+priv fn Pie.emit_outer_arcs(
+    center: Pt,
+    radius: f32,
+    start_angle: f64,
+    end_angle: f64,
+    stroke_width: f32,
+    stroke_color: color.Rgba,
+    mut strokes: Vec<Stroke>,
+) {
+    let sweep = end_angle - start_angle
+    if sweep <= 0.0 { return }
+    let parts = std.f64.clamp(std.f64.ceil(sweep / std.f64.HALF_PI), 1.0, PIE_MAX_ARC_PARTS).to_u64()
+    for part in 0..parts {
+        let angle_a = start_angle + sweep * (part.to_f64() / parts.to_f64())
+        let angle_b = if part + 1 == parts {
+            end_angle
+        } else {
+            start_angle + sweep * ((part + 1).to_f64() / parts.to_f64())
+        }
+        let start_f32 = angle_a.to_f32()
+        let end_f32 = angle_b.to_f32()
+        if end_f32 > start_f32 {
+            strokes.push(rte_arc_stroke(center.x, center.y, radius, start_f32, end_f32, stroke_width, 0.0, stroke_color, 2, 0))
+        }
+    }
+}
+
+priv fn layout_pie_diagram<M: TextMeasure>(pie: Pie, style: Style, m: M) -> Scene fails { Error } {
+    let limits = Limits.clamped(style.limits)
+    let count = pie.slices.len()
+    if count == 0 {
+        fail .Syntax { line: 1, col: 1, message: "pie chart has no slices" }
+    }
+    if count > limits.max_nodes.to_u64() {
+        fail .LimitExceeded { kind: .Nodes, limit: limits.max_nodes.to_u64(), line: 1, col: 1 }
+    }
+
+    let budget = ParseBudget {}
+    if pie.title is .Some(title_text) {
+        charge_label(mut budget, title_text, 1, 1)?
+    }
+    let total: f64 = 0.0
+    for index in 0..count {
+        let slice = pie.slices[index]
+        if slice.label.trim_view().is_empty() {
+            fail .Syntax { line: 1, col: 1, message: "pie slice label cannot be empty" }
+        }
+        Pie.check_value(slice.value, 1, 1)?
+        charge_label(mut budget, slice.label, 1, 1)?
+        total = Pie.add_to_total(total, slice.value, 1, 1)?
+    }
+
+    let padding = clamp_finite(style.padding, 0.0, 200.0, 20.0)
+    let stroke_width = clamp_finite(style.stroke_width, 0.25, 16.0, 1.5)
+    let label_font = FontSpec { size_pt: clamp_finite(style.font_pt, 6.0, 48.0, PIE_BASE_FONT_PT), weight: 400 }
+    let percent_font = FontSpec { size_pt: clamp_finite(style.edge_font_pt, 6.0, 48.0, 11.0), weight: 600 }
+    let title_font = FontSpec { size_pt: clamp_finite(style.title_font_pt, 8.0, 64.0, 14.0), weight: 600 }
+
+    let radius = clamp_finite(
+        label_font.size_pt * (PIE_DEFAULT_RADIUS / PIE_BASE_FONT_PT),
+        PIE_MIN_RADIUS,
+        PIE_MAX_RADIUS,
+        PIE_DEFAULT_RADIUS,
+    )
+    let outer_radius = radius + stroke_width * 0.5
+    let swatch_size = clamp_finite(label_font.size_pt, 10.0, 24.0, 12.0)
+
+    let scene_title: Option<str> = .None
+    let title_measured = match pie.title {
+        .Some(title_text) => if title_text.trim_view().is_empty() {
+            MeasuredLines { lines: [], w: 0.0, h: 0.0, line_h: 0.0 }
+        } else {
+            scene_title = .Some(title_text.clone())
+            msr_measure_text(m, title_text, title_font, 0.0)?
+        },
+        .None => MeasuredLines { lines: [], w: 0.0, h: 0.0, line_h: 0.0 },
+    }
+
+    let pie_min_x = -outer_radius
+    let pie_max_x = outer_radius
+    let pie_min_y = -outer_radius
+    let pie_max_y = outer_radius
+    let prepared: Vec<Pie.SliceLayout> = Vec.with_capacity(count)
+    let legend_width: f32 = 0.0
+    let legend_height: f32 = 0.0
+    let origin_angle = -std.f64.HALF_PI
+    let cumulative: f64 = 0.0
+    for index in 0..count {
+        let slice = pie.slices[index]
+        let fraction = slice.value / total
+        let start_angle = origin_angle + (cumulative / total) * std.f64.TAU
+        cumulative += slice.value
+        let end_angle = if index + 1 == count {
+            origin_angle + std.f64.TAU
+        } else {
+            origin_angle + (cumulative / total) * std.f64.TAU
+        }
+
+        let legend_text = if pie.show_data {
+            let formatted = pie_format_legend_label(slice.label, slice.value)
+            if formatted.len() > MAX_LABEL_BYTES {
+                fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_BYTES, line: 1, col: 1 }
+            }
+            charge_label_counts(mut budget, formatted.len() - slice.label.len(), 0, 1, 1)?
+            formatted
+        } else {
+            slice.label.clone()
+        }
+        let legend = msr_measure_text(m, legend_text, label_font, 0.0)?
+        let row_height = std.f32.max(swatch_size, legend.h)
+        let row_width = swatch_size + PIE_SWATCH_GAP + legend.w
+        if row_width > legend_width { legend_width = row_width }
+        if index > 0 { legend_height += PIE_LEGEND_ROW_GAP }
+        legend_height += row_height
+        check_canvas_dim(legend_width)?
+        check_canvas_dim(legend_height)?
+
+        let percent: Option<Pie.PercentLabel> = if count == 1 || fraction >= PIE_MIN_LABEL_FRACTION {
+            let rounded = pie_round_percent(fraction)
+            let percent_text = "${rounded}%"
+            charge_label(mut budget, percent_text, 1, 1)?
+            let measured = msr_measure_text(m, percent_text, percent_font, 0.0)?
+            let offset = if count == 1 {
+                Pt.new(0.0, 0.0)
+            } else {
+                Pie.rim_point(0.0, 0.0, radius * PIE_LABEL_RADIUS_RATIO, start_angle + (end_angle - start_angle) * 0.5)
+            }
+            let half_width = measured.w * 0.5
+            let half_height = measured.h * 0.5
+            pie_min_x = std.f32.min(pie_min_x, offset.x - half_width)
+            pie_max_x = std.f32.max(pie_max_x, offset.x + half_width)
+            pie_min_y = std.f32.min(pie_min_y, offset.y - half_height)
+            pie_max_y = std.f32.max(pie_max_y, offset.y + half_height)
+            .Some(Pie.PercentLabel { measured: move measured, offset })
+        } else {
+            .None
+        }
+
+        prepared.push(Pie.SliceLayout {
+            start_angle,
+            end_angle,
+            legend: move legend,
+            percent: move percent,
+        })
+    }
+
+    let pie_width = pie_max_x - pie_min_x
+    let pie_height = pie_max_y - pie_min_y
+    check_canvas_dim(pie_width)?
+    check_canvas_dim(pie_height)?
+
+    let body_width = pie_width + PIE_LEGEND_GAP + legend_width
+    let content_width = std.f32.max(body_width, title_measured.w)
+    let body_height = std.f32.max(pie_height, legend_height)
+    let title_block_height = if title_measured.h > 0.0 { title_measured.h + PIE_TITLE_GAP } else { 0.0 }
+    let final_width = content_width + padding * 2.0
+    let final_height = title_block_height + body_height + padding * 2.0
+    check_canvas_dim(final_width)?
+    check_canvas_dim(final_height)?
+
+    let body_left = padding + (content_width - body_width) * 0.5
+    let body_top = padding + title_block_height
+    let pie_top = body_top + (body_height - pie_height) * 0.5
+    let center = Pt.new(body_left - pie_min_x, pie_top - pie_min_y)
+    let legend_x = body_left + pie_width + PIE_LEGEND_GAP
+    let legend_y = body_top + (body_height - legend_height) * 0.5
+
+    let theme = Pie.theme_for_surface(style.surface)
+    let closure = if count == 1 { Pie.FanClosure.FullCircle } else { Pie.FanClosure.Open }
+    let fills: Vec<Fill> = Vec.with_capacity(count * 2)
+    let tris: Vec<SceneTri> = Vec.with_capacity(count + 64)
+    let strokes: Vec<Stroke> = Vec.with_capacity(count * 2 + 4)
+    let labels: Vec<Label> = Vec.with_capacity(count * 2 + 1)
+
+    let row_y = legend_y
+    for index in 0..count {
+        let item = prepared[index]
+        let fill_color = Pie.slice_color(index, theme)
+
+        Pie.emit_slice_fan(center, radius, item.start_angle, item.end_angle, closure, fill_color, mut tris, mut fills)
+        if count > 1 {
+            let rim = Pie.rim_point(center.x, center.y, radius, item.start_angle)
+            strokes.push(rte_line_stroke(center, rim, stroke_width, 0.0, style.surface, 2, 0))
+        }
+
+        if item.percent is .Some(percent) {
+            let label_x = center.x + percent.offset.x - percent.measured.w * 0.5
+            let label_y = center.y + percent.offset.y - percent.measured.h * 0.5
+            seq_emit_lines(
+                mut labels,
+                'v',
+                index,
+                percent.measured,
+                label_x,
+                label_y,
+                percent.measured.w,
+                percent_font,
+                .Center,
+                Pie.slice_ink(fill_color),
+                false,
+            )?
+        }
+
+        let row_height = std.f32.max(swatch_size, item.legend.h)
+        fills.push(.Rect {
+            x: legend_x,
+            y: row_y + (row_height - swatch_size) * 0.5,
+            w: swatch_size,
+            h: swatch_size,
+            radius: PIE_SWATCH_RADIUS,
+            corners: .Rounded,
+            color: fill_color,
+            layer: 2,
+        })
+        seq_emit_lines(
+            mut labels,
+            'l',
+            index,
+            item.legend,
+            legend_x + swatch_size + PIE_SWATCH_GAP,
+            row_y + (row_height - item.legend.h) * 0.5,
+            item.legend.w,
+            label_font,
+            .Left,
+            style.text,
+            false,
+        )?
+        row_y += row_height + PIE_LEGEND_ROW_GAP
+    }
+    // Emit outer arcs after all radial dividers so round divider caps never notch the border ring.
+    for item in prepared {
+        Pie.emit_outer_arcs(center, radius, item.start_angle, item.end_angle, stroke_width, style.surface_border, mut strokes)
+    }
+
+    if title_measured.h > 0.0 {
+        let title_x = (final_width - title_measured.w) * 0.5
+        seq_emit_lines(mut labels, 't', 0, title_measured, title_x, padding, title_measured.w, title_font, .Center, style.text, false)?
+    }
+
+    let fit_scale = compute_fit_scale(style, final_width)
+
+    Scene {
+        kind: .Pie,
+        dir: .Down,
+        turned: false,
+        title: move scene_title,
+        width: final_width,
+        height: final_height,
+        fit_scale,
+        nodes: [],
+        edges: [],
+        subgraphs: [],
+        fills: move fills,
+        tris: move tris,
+        strokes: move strokes,
+        labels: move labels,
+    }
+}

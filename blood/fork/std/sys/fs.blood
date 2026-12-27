@@ -1,0 +1,2098 @@
+/// The filesystem's public contract: `std.sys.Fs` (whole-file reads, atomic writes, whole-file
+/// copies, listings, metadata and path mutations), its types, and the machine layer `std.sys.SystemFs` that
+/// answers it over `std.os.Libc` and `std.sys.FsSys`. The raw calls behind both live in
+/// `std/sys/fs/os.blood`, the `struct stat` and directory record layouts in
+/// `std/sys/fs/stat.blood`, and replacing, creating and removing paths in
+/// `std/sys/fs/tree.blood`. Every call retries `EINTR`, and every `Fd` a call opens is
+/// closed on its failure paths, so a failed call leaks no descriptor. `std.os.replace_file` is
+/// the one durable way std replaces a file.
+namespace std;
+
+@derive(std.Eq, Copy)
+pub enum std.sys.FileKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+impl std.Show for std.sys.FileKind {
+    fn show(x: Self, mut s: str) {
+        let label: str = match x {
+            std.sys.FileKind.File => "file",
+            std.sys.FileKind.Dir => "dir",
+            std.sys.FileKind.Symlink => "symlink",
+            std.sys.FileKind.Other => "other",
+        };
+        s.push(label)
+    }
+}
+
+/// Identity while the file is open. POSIX uses (st_dev, st_ino); Windows uses the
+/// complete volume serial and all 16 opaque bytes of FILE_ID_128.
+@derive(Copy, Eq, Ord)
+pub struct std.sys.FileId {
+    dev: u64,
+    low: u64,
+    high: u64 = 0,
+}
+
+/// Metadata for a path or descriptor. Use [[std.sys.Stat.file_id]] to compare files:
+/// the low inode word alone can collide, or even be zero, on ReFS.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.sys.Stat {
+    kind: std.sys.FileKind,
+    len: u64,
+    modified: std.time.Timestamp,
+    inode: u64,
+    inode_hi: u64 = 0,
+    /// Raw `st_mode` word on host filesystems (type + permission bits, non-zero for every real
+    /// POSIX file); `0` on virtual/in-memory layers that do not track POSIX permission bits.
+    mode: u16 = 0u16,
+    /// Device / volume identifier (`st_dev` on POSIX, `FILE_ID_INFO.VolumeSerialNumber` on Win32); `0` on
+    /// single-volume virtual/in-memory layers.
+    dev: u64 = 0u64,
+    /// Status-change timestamp (`ctime`: `st_ctim` on Linux, `st_ctimespec` on Darwin,
+    /// `FILE_BASIC_INFO.ChangeTime` on Win32 falling back to `ftCreationTime` when unavailable or
+    /// on handle-denied fallbacks), saturated to `i64` nanoseconds like `modified`; Unix epoch
+    /// (`ns: 0`) on virtual/in-memory layers and devices without a change timestamp.
+    changed: std.time.Timestamp = std.time.Timestamp { ns: 0 },
+    /// Number of hard links to this inode. `0` means unlinked or unavailable; providers that
+    /// cannot determine the count must leave it at `0`, never assume a single link. For
+    /// directories the count is filesystem-specific (virtual filesystems count live names).
+    pub nlink: u64 = 0,
+}
+
+/// An all-zero file number is unavailable, even on a known device. Device zero is
+/// legitimate (including in-memory filesystems). Two absent identities never prove aliasing.
+pub fn std.sys.Stat.file_id(st: std.sys.Stat) -> Option<std.sys.FileId> {
+    if st.inode == 0 && st.inode_hi == 0 { return .None }
+    .Some(std.sys.FileId { dev: st.dev, low: st.inode, high: st.inode_hi })
+}
+
+/// One entry in a directory listing (`std.sys.Fs.list`): its leaf `name`, kind, and OS hidden
+/// flag (`FILE_ATTRIBUTE_HIDDEN` on Windows; `false` on POSIX/virtual layers).
+@derive(std.Eq, std.Show)
+pub struct std.sys.DirEntry {
+    name: str,
+    kind: std.sys.FileKind,
+    hidden: bool = false,
+}
+
+/// How [[std.sys.Fs.set_times]], [[std.sys.Fs.set_times_nofollow]], and [[std.sys.Fs.set_times_fd]]
+/// update an access or modification timestamp.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.sys.FileTime {
+    /// Leave the timestamp unchanged (`UTIME_OMIT` on POSIX).
+    Omit,
+    /// Set the timestamp to the filesystem's current time (`UTIME_NOW` on POSIX; a deterministic
+    /// per-instance monotonic nanosecond tick starting at `1` on [[std.sys.MemFs]] and
+    /// [[std.sys.SimFs]]).
+    Now,
+    /// Set the timestamp to `value` (nanoseconds since 1970-01-01T00:00:00Z).
+    At { value: std.time.Timestamp },
+}
+
+/// Opaque witness that an open file is a real host descriptor handled by [[std.sys.SystemFs]].
+/// Its `priv` field stays sealed to `std.sys`, so callers outside cannot forge a witness for a
+/// virtual [[std.sys.MemFs]] or [[std.sys.SimFs]] descriptor and bypass [[std.sys.Fs.native_fd]];
+/// the witness keeps the same borrow lifetime as the open `Fd` it was issued from.
+@derive(Copy)
+pub struct std.sys.NativeFileFd {
+    priv inner: std.os.BorrowedFd,
+}
+
+/// File-private constructor behind [[std.sys.SystemFs.native_fd]]; seals witness construction to
+/// the descriptor's file owner without exposing a public unwrap.
+priv fn std.sys.NativeFileFd.from_host(file: view std.os.Fd) -> std.sys.NativeFileFd from { file } {
+    std.sys.NativeFileFd { inner: std.os.Fd.borrow(file) }
+}
+
+/// Sealed, non-copyable token minted by [[std.sys.SystemFs]] to authorize the native file watcher.
+@interior_mut
+pub struct std.sys.NativeWatchToken {
+    priv _sealed: u8,
+    priv _pin: std.Pinned,
+}
+
+/// Reports whether the active [[std.sys.Fs]] layer is the machine's own, so the native file-watcher
+/// helpers may run. Custom and `..`-forwarding layers cannot forge `true`.
+pub fn std.sys.allows_native_watch() -> bool needs { std.sys.Fs } {
+    std.sys.Fs.native_watch_token() is std.Option.Some
+}
+
+/// Host filesystem access: whole-file reads, atomic writes, directory listings, metadata and
+/// path mutations.
+pub shareable service std.sys.Fs default std.sys.SystemFs {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError };
+    /// Appends the whole file at `path` to `into`, so a caller reading many files reuses one
+    /// buffer. A failure leaves the bytes and length of `into` as they were; its capacity may
+    /// have grown.
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError };
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed };
+    /// Replaces `path` with `bytes`. Under [[std.sys.SystemFs]], delegates to
+    /// [[std.os.save_atomic]]: writes a sibling temporary file, flushes file data to stable
+    /// storage (`fsync` or its platform equivalent), atomically renames it over `path`, and syncs
+    /// the parent directory. On POSIX, replacing an existing regular file preserves its `0777`
+    /// mode bits; creating a new file uses mode `0600` masked by `umask`.
+    ///
+    /// [[std.sys.Fs.write_atomic]] also uses a sibling temporary file and atomic rename, but omits
+    /// `fsync`, so use it for fast atomic replacement when power-loss durability is not required.
+    /// [[std.sys.Fs.open]] (or [[std.sys.Fs.open_mode_os]]) with [[std.sys.Fs.write_all]] streams
+    /// directly without temporary files or `fsync`. Use [[std.sys.Fs.write_durable]] for explicit
+    /// [[std.os.SyncMode]] control.
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError };
+    /// What `dir` holds, without `.`, `..` or names that aren't UTF-8. [[std.sys.SystemFs]] sorts it
+    /// by name.
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError };
+    /// Lists `dir` as [[std.sys.Fs.list]] does, plus the raw bytes of any entry name that is not
+    /// valid UTF-8 (`invalid`). UTF-8-only virtual layers inherit empty `invalid` via `list`.
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } { std.os.DirListing { entries: std.sys.Fs.list(dir)?, invalid: std.Vec.new() } }
+    /// Metadata for `path` itself, the entry a symbolic link is rather than its target (`lstat`):
+    /// a link answers `kind = FileKind.Symlink`, so a caller tells the two apart. [[std.sys.Fs.lstat]]
+    /// spells the same guarantee for code where the `lstat` answer is the point.
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError };
+    /// The metadata of the file open as `fd` (`fstat`), in the shape `stat` answers for a path.
+    /// A caller can compare its file_id with the path's without closing the descriptor.
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError };
+    /// Initial byte reservation hint (at most `READ_BACKED_PREALLOC_CAP`) for
+    /// [[std.sys.Fs.read_regular_bounded_fd]] on regular files larger than `READ_PREALLOC_CAP`.
+    /// Defaults to `READ_PREALLOC_CAP` (and `priv` keeps it out of the public surface and implicit
+    /// `..` forwarding); [[std.sys.SystemFs]] answers the block-backed `fstat` hint.
+    priv fn read_prealloc_fd(_fd: std.os.Fd) -> u64 { READ_PREALLOC_CAP }
+    fn remove(path: str) fails { std.sys.IoError };
+    fn rename(from: str, to: str) fails { std.sys.IoError };
+    /// Creates `path` atomically with permission bits `mode` (masked by umask; e.g. `0o700` = `448`
+    /// for private scratch directories). In-memory/simulated layers ignore POSIX mode bits.
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError };
+    fn read_link(path: str) -> str fails { std.sys.IoError };
+    /// Resolves `path` against the working directory, expanding symbolic links and folding `.`
+    /// and `..`. Missing trailing components stay folded after their resolved prefix; an empty
+    /// path or a missing component before `..` fails `NotFound`, a non-directory parent
+    /// (including before `..`) fails `NotDir`, and a symlink cycle fails `ELOOP`. If the path
+    /// or a link in its final component ends in a separator or a `.` component, resolving
+    /// an existing non-directory fails `NotDir`.
+    fn resolve(path: str) -> str fails { std.sys.IoError };
+    /// Whether anything stands at `path` (`lstat`, so a dangling symlink counts). A missing
+    /// entry, or a parent that is no directory, answers `false`; any other failure fails.
+    fn exists(path: str) -> bool fails { std.sys.IoError };
+    /// Makes the directory `path` and every missing one above it, like `mkdir -p`. A directory
+    /// or symlink already standing at a step is fine; anything else in the way fails `Exists`.
+    fn make_dir_all(path: str) fails { std.sys.IoError };
+    /// Removes the file, link or whole directory tree at `path`, like `rm -r`, unlinking a
+    /// symlink and never following it. A `path` that is already gone is done, not a failure.
+    /// When removing an entry inside a directory fails, `IoError.path` names that entry.
+    fn remove_tree(path: str) fails { std.sys.IoError };
+    /// Opens `path` as `how` asks (permission bits `0644` when it creates the file). The
+    /// descriptor is close-on-exec, and `close` is the only way to give it back.
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd from {} fails { std.sys.IoError };
+    /// Reads once from `fd` onto the end of `into` (`std.bytes.Bytes.read_from_fd`): how many
+    /// bytes landed, `0` at end of file.
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
+    /// Writes all of `bytes` to `fd`.
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError };
+    /// Flushes `fd`'s written bytes as `how` asks (`std.os.sync_as`).
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError };
+    /// Takes the advisory lock `how` names on `fd`, or releases it (`Unlock`). A whole-file lock
+    /// request replaces the previous whole-file mode for the same open file description; repeating
+    /// a held mode does not stack another lock. Conversion between shared and exclusive need not be
+    /// atomic: on Linux and Windows the previous lock may be released before the new mode is
+    /// acquired, and if acquiring the new mode then fails, the previous lock is not restored. All
+    /// byte-range modes (`Range*`, including `RangeTestExclusive` and `RangeUnlock`) require
+    /// `len > 0` and `start + len <= std.sys.MAX_FILE_LEN`; `len == 0` or a range past
+    /// `std.sys.MAX_FILE_LEN` fails with `IoKind.Invalid` (`EINVAL`). On Windows, byte-range modes
+    /// overlapping the reserved sentinel byte `0x7FFF_FFFF_0000_0000` also fail with
+    /// `IoKind.Invalid` (`EINVAL`). To test a whole-file lock without waiting, open the file again
+    /// and lock that descriptor with `.ExclusiveNonBlocking`: `IoKind.WouldBlock` means someone
+    /// holds it.
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError };
+    /// The size in bytes of the file open as `fd` (`fstat`).
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError };
+    /// Appends up to `len` bytes of the file open as `fd`, from file offset `at`, to `into`
+    /// (`pread`, so the descriptor's own offset is neither read nor moved): how many landed,
+    /// fewer than `len` only at end of file. A failure leaves `into` as it was.
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
+    /// Writes all of `bytes` to the file open as `fd` starting at file offset `at` (`pwrite`, so
+    /// the descriptor's own offset is neither read nor moved), returning `bytes.len` once all bytes
+    /// have landed. Rejects `at > MAX_FILE_LEN`, `at + bytes.len > MAX_FILE_LEN`, `OpenHow.Append`
+    /// (`Invalid` / `EINVAL`), and read-only descriptors (`io_of(EBADF)`).
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError };
+    /// Cuts or extends the file open as `fd` to exactly `len` bytes (`ftruncate`); an
+    /// extension reads back as zeros.
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError };
+    /// Returns `(pid, nonce)` to seed exclusive sibling temp filenames beside `leaf` in
+    /// [[std.sys.Fs.write_atomic]]: real `(getpid, temp_nonce)` on host filesystems and
+    /// deterministic `(0, 0)` on virtual or simulated filesystems.
+    fn temp_seed(leaf: str) -> (i32, u64);
+    /// Copies the regular file at `from` to `to` under `opts`, answering the bytes copied.
+    /// Never follows symlinks at either end, rejects self-copy/hardlinks, and publishes atomically.
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError };
+    /// Opaque [[std.sys.NativeFileFd]] witness carrying a non-owning borrow of `fd` when it names
+    /// a real OS descriptor handled by [[std.sys.SystemFs]] (`Some`), or `None` for virtual,
+    /// in-memory or simulated layers whose descriptors are not kernel file descriptors.
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> from { fd };
+    /// Whether the caller may create, write, rename and remove entries directly beneath
+    /// this directory and its pinned subdirectories using native descriptor-relative calls.
+    /// A reopened directory must match the still-open `dir` by file identity. Forwarding
+    /// [[std.sys.Fs.native_fd]] alone leaves these mutations under layer control.
+    fn allow_native_child_mutations(_dir: std.os.Fd) -> bool { false }
+    /// Sealed token gating the file-watcher helpers (`std.sys.pal_watch_*`), which call the system
+    /// directly with paths and descriptor numbers of the caller's choosing. Defaults to `None` (and
+    /// `priv` prevents external calls and implicit `..` forwarding), so a layer that narrows
+    /// `std.sys.Fs` turns them off; only [[std.sys.SystemFs]] returns `Some`.
+    priv fn native_watch_token() -> std.Option<std.sys.NativeWatchToken> { std.Option.None }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError };
+    /// Opens lossless `OsPath` `path` as `how` asks with explicit POSIX permission bits `mode`
+    /// when creating a new file (ignored on virtual/in-memory layers).
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd from {} fails { std.sys.IoError };
+    /// Appends the whole file at lossless `OsPath` `path` to `into`.
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError };
+    /// Durably writes `bytes` to lossless `OsPath` `path` (`save_atomic`).
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError };
+    /// Metadata for lossless `OsPath` `path` itself without following a final symbolic link (`lstat`).
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError };
+    /// Metadata for lossless `OsPath` `path` following symbolic links (`stat`).
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError };
+    /// Whether anything stands at lossless `OsPath` `path` (`lstat`, so a dangling symlink counts).
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError };
+    /// Removes the file, symlink, or empty directory at lossless `OsPath` `path`.
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError };
+    /// Atomically renames lossless `OsPath` `from` over `to`.
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError };
+    /// Hard-links lossless `OsPath` `from` to `to`, failing `Exists` if `to` already exists.
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError };
+    /// Creates a symbolic link at `link` pointing to `target` (`symlinkat(2)` on POSIX). Fails
+    /// `ENOSYS` on Windows, WASM, and virtual layers unless overridden (implemented by
+    /// [[std.sys.MemFs]] and [[std.sys.SimFs]]).
+    fn symlink(_target: str, link: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, link) }
+    /// Creates directory at lossless `OsPath` `path` with permission bits `mode`.
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError };
+    /// Flushes directory metadata at lossless `OsPath` `dir` (`""` means working directory `"."`).
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError };
+    /// Maps regular file at lossless `OsPath` `path` read-only as a linear `std.ReadMap`.
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap from {} fails { std.sys.IoError };
+    /// Maps the regular file already open as `fd` read-only over that descriptor, without
+    /// re-resolving any path (no TOCTOU): `SystemFs` maps it directly with one `fstat`, while
+    /// `MemFs`/`SimFs` answer an owned point-in-time snapshot of the open descriptor's bytes.
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap from {} fails { std.sys.IoError };
+    /// Maps the shared-memory regular file already open as `fd` read-only as an aliasing-safe
+    /// `std.SharedReadMap`: another process may write the pages concurrently, so reads go only
+    /// through bounds-checked atomic loads (`load_u32_le`, `load_u64_le`, `copy_out`).
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap from {} fails { std.sys.IoError };
+    /// Reads once from `fd` onto the end of `into`, appending at most `max_bytes` bytes even when
+    /// `into` holds more spare capacity. When `max_bytes == 0`, returns `0` immediately without
+    /// reserving capacity or issuing a read (pass `max_bytes > 0` to distinguish a zero cap from
+    /// EOF). On [[std.sys.SystemFs]], the single read requests
+    /// `min(max_bytes, max(spare, std.sys.READ_SPARE), std.os.IO_MAX)` bytes (never reserving an
+    /// unbounded `max_bytes` upfront and never consuming more than `max_bytes` from a non-seekable
+    /// stream), reusing existing spare capacity without allocating when it already covers the
+    /// request, retrying `EINTR`, and leaving `into`'s length and existing bytes unchanged on EOF
+    /// or error (capacity may have grown). [[std.sys.SimFs]] and [[std.sys.MemFs]] read at most
+    /// `min(max_bytes, std.sys.READ_SPARE)` bytes and advance the descriptor cursor by the exact
+    /// count returned. Layers that do not override this op fail `std.os.ENOTSUP` (even when
+    /// `max_bytes == 0`) rather than calling [[std.sys.Fs.read_some]] and truncating, which would
+    /// discard unread bytes from a non-seekable stream.
+    fn read_some_max(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    /// Atomically exchanges the directory entries at `from` and `to` without following a trailing
+    /// symbolic link on either path (`renameat2(RENAME_EXCHANGE)` on Linux,
+    /// `renameatx_np(RENAME_SWAP)` on macOS). Both paths must already exist on the same filesystem
+    /// and may differ in kind (for example a regular file and a directory, or a file and a
+    /// symbolic link). Exchanging an existing path with itself is a no-op; a missing path leaves
+    /// the other untouched and fails `NotFound`. Never simulates exchange with a non-atomic
+    /// multi-step rename: [[std.sys.SystemFs]] fails `std.os.ENOTSUP` on Windows, `std.os.ENOSYS`
+    /// on WASM, and propagates unsupported-filesystem errors unchanged. Layers that do not
+    /// override this op fail `std.os.ENOTSUP`.
+    fn exchange(_from: str, _to: str) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    /// Sets access and modification timestamps on `path`, following a trailing symbolic link
+    /// (`utimensat(AT_FDCWD, path, times, 0)` on POSIX; `SetFileInformationByHandle(FileBasicInfo)`
+    /// on Windows). Because [[std.sys.Stat]] exposes only `modified`, [[std.sys.MemFs]] and
+    /// [[std.sys.SimFs]] accept `atime` and store only `mtime`. Both virtual layers use a
+    /// deterministic counter updated only by `set_times*`, not wall-clock writes or truncates.
+    /// Fails `ENOSYS` on WASM and on layers that do not override this op.
+    fn set_times(path: str, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSYS, path)
+    }
+    /// Sets access and modification timestamps on `path` without following a trailing symbolic link
+    /// (`utimensat(AT_FDCWD, path, times, AT_SYMLINK_NOFOLLOW)` on POSIX; `FILE_FLAG_OPEN_REPARSE_POINT`
+    /// on Windows), so dangling symbolic links succeed. Fails `ENOSYS` on WASM and on layers that
+    /// do not override this op.
+    fn set_times_nofollow(path: str, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSYS, path)
+    }
+    /// Sets access and modification timestamps on open descriptor `fd` (`futimens(2)` on POSIX;
+    /// `SetFileInformationByHandle(FileBasicInfo)` with a `ReOpenFile` fallback on Windows). Works
+    /// on read-only and directory descriptors on POSIX, Windows, [[std.sys.MemFs]], and
+    /// [[std.sys.SimFs]]. Fails `ENOSYS` on WASM and on layers that do not override this op.
+    fn set_times_fd(_fd: std.os.Fd, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+}
+
+/// The free bytes a descriptor read (`Fs.read_some`, `Net.recv`, `Stdio.read_in`) makes room for
+/// at the end of its `Bytes` before it reads.
+pub const std.sys.READ_SPARE: u64 = 4096;
+
+/// The longest file `std.sys.Fs.truncate` can ask for: `off_t` is signed 64-bit.
+pub const std.sys.MAX_FILE_LEN: u64 = 9223372036854775807;
+
+/// How many bytes `std.sys.Fs.copy_file` moves per read and write when it streams a file: one
+/// fixed buffer, so the memory a copy costs never follows the file's size.
+pub const std.sys.COPY_CHUNK: u64 = 65_536;
+
+/// What a copy does when something already stands at the target path: replace it in one atomic
+/// step, or fail `Exists` and leave it exactly as it was.
+@derive(std.Eq, Copy)
+pub enum std.sys.CopyOverwrite {
+    Replace,
+    FailIfExists,
+}
+
+/// Which permission bits a copy gives the file it lands: the source's own `0o777` bits without
+/// setuid, setgid or sticky (`Preserve`), or the `0o644` a newly created file gets (`Default`).
+@derive(std.Eq, Copy)
+pub enum std.sys.CopyMode {
+    Preserve,
+    Default,
+}
+
+/// The knobs [[std.sys.Fs.copy_file_with]] takes: what to do with a target already there, and
+/// which permission bits the copy lands with. `CopyOptions {}` is a replacing copy that keeps the
+/// source's permission bits.
+@derive(std.Eq, Copy)
+pub struct std.sys.CopyOptions {
+    overwrite: std.sys.CopyOverwrite = std.sys.CopyOverwrite.Replace,
+    mode: std.sys.CopyMode = std.sys.CopyMode.Preserve,
+}
+
+/// How `std.sys.Fs.open` opens a file: to read it, to read it non-blocking so opening a writerless
+/// FIFO never hangs before `Fs.stat_fd` (`ReadNonBlock`), to read and write it in place, to read
+/// and write it making it empty when missing without truncating an existing file
+/// (`ReadWriteCreate`, as a lock file with holder metadata is), to read it making it empty when
+/// missing (`ReadCreate`), or to write it, creating it when it is missing and then truncating it,
+/// appending to it, or refusing one already there (`Exists`).
+///
+/// `ReadNonBlockNoFollow` is `ReadNonBlock` for a name an attacker may have replaced with a link:
+/// the kernel refuses a symlink at the final component (`O_NOFOLLOW`; a reparse point is rejected
+/// under `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) instead of following it.
+///
+/// `ReadWriteCreateNoFollow` is `ReadWriteCreate` for a name an attacker may have replaced with a
+/// link: the kernel refuses a symlink at the final component (`O_NOFOLLOW`; a reparse point is
+/// opened itself under `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) instead of creating the file the
+/// link names. `ReadWriteNoFollow` is the same without `O_CREAT`: a missing path fails
+/// `NotFound` instead of creating a new file. `WriteOnlyNoFollow` is `WriteOnly` with
+/// `O_NOFOLLOW`: it opens an existing file write-only without creating or truncating it and
+/// without following a final-component symlink.
+///
+/// `ReadWriteCreateNew` creates a new file for reading and writing (`O_RDWR | O_CREAT | O_EXCL`),
+/// failing `Exists` when the path already exists (including a dangling symbolic link).
+/// `ReadWriteCreateTrunc` opens a file for reading and writing, creating it when missing and
+/// truncating an existing file to zero length (`O_RDWR | O_CREAT | O_TRUNC`).
+@derive(std.Eq, Copy)
+pub enum std.sys.OpenHow {
+    Read,
+    ReadNonBlock,
+    ReadNonBlockNoFollow,
+    WriteOnly,
+    WriteOnlyNoFollow,
+    ReadWrite,
+    ReadWriteCreate,
+    ReadWriteCreateNoFollow,
+    ReadCreate,
+    Truncate,
+    Append,
+    CreateNew,
+    ReadWriteNoFollow,
+    ReadWriteCreateNew,
+    ReadWriteCreateTrunc,
+}
+
+/// The `open` flags `how` names; `std.os.open` adds close-on-exec.
+pub fn std.sys.open_flags(how: std.sys.OpenHow) -> i32 {
+    match how {
+        std.sys.OpenHow.Read => std.os.O_RDONLY,
+        std.sys.OpenHow.ReadNonBlock => std.os.O_RDONLY | std.os.O_NONBLOCK,
+        std.sys.OpenHow.ReadNonBlockNoFollow => std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(),
+        std.sys.OpenHow.WriteOnly => std.os.O_WRONLY,
+        std.sys.OpenHow.WriteOnlyNoFollow => std.os.O_WRONLY | std.os.o_nofollow(),
+        std.sys.OpenHow.ReadWrite => std.os.O_RDWR,
+        std.sys.OpenHow.ReadWriteCreate => std.os.O_RDWR | std.os.O_CREAT,
+        std.sys.OpenHow.ReadWriteCreateNoFollow => std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow(),
+        std.sys.OpenHow.ReadCreate => std.os.O_RDONLY | std.os.O_CREAT,
+        std.sys.OpenHow.Truncate => std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC,
+        std.sys.OpenHow.Append => std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND,
+        std.sys.OpenHow.CreateNew => std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL,
+        std.sys.OpenHow.ReadWriteNoFollow => std.os.O_RDWR | std.os.o_nofollow(),
+        std.sys.OpenHow.ReadWriteCreateNew => std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL,
+        std.sys.OpenHow.ReadWriteCreateTrunc => std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC,
+    }
+}
+
+/// Converts `t` to a POSIX `timespec`, using floor division for pre-1970 timestamps so
+/// `0 <= nsec < 1_000_000_000` (never colliding with `UTIME_NOW` / `UTIME_OMIT`) across all
+/// `i64` nanosecond values including `i64.MIN`.
+pub fn std.sys.file_time_to_timespec(t: std.sys.FileTime) -> std.os.Timespec {
+    match t {
+        std.sys.FileTime.Omit => std.os.Timespec { sec: 0i64, nsec: std.os.UTIME_OMIT },
+        std.sys.FileTime.Now => std.os.Timespec { sec: 0i64, nsec: std.os.UTIME_NOW },
+        std.sys.FileTime.At { value } => {
+            let q: i64 = value.ns / 1_000_000_000i64;
+            let r: i64 = value.ns % 1_000_000_000i64;
+            if r < 0i64 {
+                std.os.Timespec { sec: q - 1i64, nsec: r + 1_000_000_000i64 }
+            } else {
+                std.os.Timespec { sec: q, nsec: r }
+            }
+        },
+    }
+}
+
+priv fn file_times_os(atime: std.sys.FileTime, mtime: std.sys.FileTime) -> std.os.FileTimes {
+    std.os.FileTimes { access: std.sys.file_time_to_timespec(atime), modified: std.sys.file_time_to_timespec(mtime) }
+}
+
+priv fn system_set_times_path(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime, follow: bool) fails { std.sys.IoError } {
+    try {
+        if std.os.target() is .Windows {
+            std.rt.win_set_times_path(path, atime, mtime, follow)?
+        } else if (std.os.target() is .Linux) && (atime is std.sys.FileTime.Omit) && (mtime is std.sys.FileTime.Omit) {
+            // Linux utimensat(2) returns 0 for two UTIME_OMIT slots without validating the path.
+            provide { std.os.Libc } {
+                let _ = if follow { std.os.stat_bytes(path)? } else { std.os.lstat_bytes(path)? };
+            }
+        } else {
+            let flags: i32 = if follow { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW };
+            provide { std.os.Libc } { std.os.utimens(path, file_times_os(atime, mtime), flags)? }
+        }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+}
+
+priv fn fs_enter_blocking() -> std.rt.BlockToken {
+    if std.os.target() is .Wasm {
+        std.rt.block_token_none()
+    } else {
+        std.rt.enter_blocking(std.rt.BlockKind.Syscall)
+    }
+}
+
+/// True only for blocking flock modes; `RangeShared` and `RangeExclusive` use non-blocking
+/// `F_OFD_SETLK` / `WIN_LOCKFILE_FAIL_IMMEDIATELY`.
+priv fn fs_flock_blocks(how: std.os.FlockMode) -> bool {
+    match how {
+        .Shared | .Exclusive => true,
+        .SharedNonBlocking
+        | .ExclusiveNonBlocking
+        | .RangeShared { .. }
+        | .RangeExclusive { .. }
+        | .RangeTestExclusive { .. }
+        | .RangeUnlock { .. }
+        | .Unlock => false,
+    }
+}
+
+/// The machine's filesystem, through `libc` on every backend but Metal. A failure is an
+/// `IoError` raised here, naming the path. Blocking file, lock, sync, listing, mapping,
+/// path-resolve, make_dir_all and remove_tree operations bracket their host calls with
+/// `std.rt.enter_blocking(.Syscall)` on non-WASM targets, skipping zero-length reads/writes
+/// and non-blocking flock modes; single-step metadata, path-entry and set-times calls stay
+/// unbracketed.
+///
+/// On Windows, non-verbatim paths with any non-`.` / non-`..` component ending in ASCII `'.'` or
+/// `' '`, or with `':'` past the prefix, fail with `IoKind.Invalid` across path-based reads,
+/// writes, mutations, and probes so Win32/NTFS cannot silently redirect them to a sibling entry or
+/// data stream. Pass a strict `\\?\` path to target literal entries or NTFS streams explicitly
+/// (sibling-staged writers still reject `':'` leaves even under `\\?\`).
+pub layer std.sys.SystemFs: std.sys.Fs {
+    /// The file's bytes as one list: the read's buffer handed over whole, not copied byte by
+    /// byte. A failed read fails before any of that, so it copies nothing.
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new();
+        {
+            let tok = fs_enter_blocking();
+            defer std.rt.exit_blocking(tok);
+            let code: i32 = provide { std.os.Libc } { read_code(path, mut b) };
+            if code != 0 {
+                fail io_of(code, path)
+            };
+        }
+        std.bytes.Bytes.into_vec(move b)
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        {
+            let tok = fs_enter_blocking();
+            defer std.rt.exit_blocking(tok);
+            let code: i32 = provide { std.os.Libc } { read_code(path, mut into) };
+            if code != 0 {
+                fail io_of(code, path)
+            };
+        }
+    }
+    /// The file's bytes as an owned `str`: UTF-8 validated and transferred from the read buffer
+    /// without copying. A failed read fails before validation; invalid UTF-8 drops the buffer and
+    /// fails `Malformed`.
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new();
+        {
+            let tok = fs_enter_blocking();
+            defer std.rt.exit_blocking(tok);
+            let code: i32 = provide { std.os.Libc } { read_code(path, mut b) };
+            if code != 0 {
+                fail io_of(code, path)
+            };
+        }
+        std.bytes.Bytes.into_str(move b)?
+    }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        {
+            let tok = fs_enter_blocking();
+            defer std.rt.exit_blocking(tok);
+            let code: i32 = provide { std.os.Libc } { write_atomic(path, bytes) };
+            if code != 0 {
+                fail io_of(code, path)
+            };
+        }
+    }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let out: std.Vec<std.sys.DirEntry> = std.Vec.new();
+        {
+            let tok = fs_enter_blocking();
+            defer std.rt.exit_blocking(tok);
+            let code: i32 = provide { std.os.Libc } { list_into(dir, mut out) };
+            if code != 0 {
+                fail io_of(code, dir)
+            };
+        }
+        out.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+            a.name.cmp(b.name)
+        });
+        out
+    }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        let listing: std.os.DirListing = {
+            let tok = fs_enter_blocking();
+            defer std.rt.exit_blocking(tok);
+            try {
+                provide { std.os.Libc } { std.os.list_dir_lossless(dir)? }
+            } catch {
+                std.os.Errno { code } => fail io_of(code, dir),
+            }
+        };
+        listing.entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+            a.name.cmp(b.name)
+        });
+        listing
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.CStat = try {
+            provide { std.os.Libc } { std.os.lstat(path)? }
+        } catch {
+            std.os.Errno { code } => fail io_of(code, path),
+        };
+        std.sys.stat_meta(st)
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        provide { std.os.Libc } { fstat_meta(fd)? }
+    }
+    fn read_prealloc_fd(fd: std.os.Fd) -> u64 {
+        provide { std.os.Libc } { regular_file_prealloc(fd) }
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        let code: i32 = provide { std.os.Libc } { remove_code(path) };
+        if code != 0 {
+            fail io_of(code, path)
+        };
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { std.os.rename(from, to)? }
+        } catch {
+            std.os.Errno { code } => fail io_of(code, from),
+        }
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        try {
+            if std.os.target() is .Windows {
+                std.rt.win_mkdir(path)?
+            } else {
+                provide { std.sys.FsSys } { std.sys.FsSys.mkdir(path, mode)?; () }
+            }
+        } catch {
+            std.os.Errno { code } => fail io_of(code, path),
+        }
+    }
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { read_link_text(path)? }
+        } catch {
+            std.os.Errno { code } => fail io_of(code, path),
+        }
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path.len == 0 { fail std.sys.io(std.sys.IoKind.NotFound, path) };
+        if std.text.find_byte_in(path, 0, path.len, 0u8) < path.len {
+            fail std.sys.io(std.sys.IoKind.Invalid, path)
+        };
+        let flavor: std.path.PathFlavor = std.path.host_flavor();
+        if flavor is .Windows {
+            win_require_literal_path(path) catch {
+                std.os.Errno { code } => fail io_of(code, path),
+            }
+        }
+        let base: str = if std.sys.resolve_needs_cwd_in(flavor, path) {
+            provide { std.sys.FsSys } { std.sys.cwd()? }
+        } else {
+            ""
+        };
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        let w: std.path.ResolveWalk = std.path.resolve_start_in(flavor, base, path);
+        let need_dir = resolve_needs_dir_in(flavor, path)
+        loop {
+            match std.path.resolve_next(mut w) {
+                std.Option.None {} => break std.path.resolve_finish(w),
+                std.Option.Some { value: cand } => {
+                    let step: LinkStep = try {
+                        match provide { std.os.Libc } { read_link_checked(cand)? } {
+                            LinkTarget.Text { value: link } => LinkStep.Link { target: link },
+                            LinkTarget.NonUtf8 => LinkStep.NonUtf8,
+                        }
+                    } catch {
+                        std.os.Errno { code } => if code == std.os.EINVAL {
+                            if flavor is .Windows {
+                                win_require_literal_path(cand) catch {
+                                    std.os.Errno { code: c } => fail io_of(c, path),
+                                }
+                            }
+                            LinkStep.Plain
+                        } else if code == std.os.ENOENT {
+                            LinkStep.Missing
+                        } else {
+                            fail io_of(code, path)
+                        },
+                    };
+                    match step {
+                        .Link(link) => resolve_follow_link(mut w, link, path, mut need_dir)?,
+                        .NonUtf8 => fail std.sys.io(.Invalid, path),
+                        .Plain => if resolve_next_is_parent(w) || (need_dir && w.queue.is_empty()) {
+                            let st = try { provide { std.os.Libc } { std.os.lstat(cand)? } } catch {
+                                std.os.Errno { code } => fail io_of(code, path),
+                            }
+                            if !(mode_kind(std.sys.stat_mode(st)) is .Dir) {
+                                fail std.sys.io(.NotDir, path)
+                            }
+                        },
+                        .Missing => if resolve_next_is_parent(w) {
+                            fail std.sys.io(.NotFound, path)
+                        },
+                    };
+                    continue
+                },
+            }
+        }
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { std.os.exists(path)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path),
+        }
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        try {
+            provide { std.os.Libc } { std.os.mkdir_all(path)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path),
+        }
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        let failed_rel: Vec<Vec<u8>> = []
+        try {
+            provide { std.os.Libc } { remove_all_tracking(path, mut failed_rel)? }
+        } catch {
+            std.os.Errno { code } => {
+                let shown = remove_tree_error_path_in(
+                    std.path.host_flavor(), path, failed_rel.view_of(),
+                )
+                fail std.sys.io_of(code, shown)
+            }
+        }
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        try {
+            provide { std.os.Libc } { std.os.open(path, std.sys.open_flags(how), 420)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path),
+        }
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        try {
+            provide { std.os.Libc } { into.read_from_fd(fd, std.sys.READ_SPARE)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let tok = if bytes.len > 0u64 { fs_enter_blocking() } else { std.rt.block_token_none() };
+        defer std.rt.exit_blocking(tok);
+        try {
+            provide { std.os.Libc } { std.os.write_all(fd, bytes)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        try {
+            provide { std.os.Libc } { std.os.sync_as(fd, how)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        let tok = if fs_flock_blocks(how) { fs_enter_blocking() } else { std.rt.block_token_none() };
+        defer std.rt.exit_blocking(tok);
+        try {
+            provide { std.os.Libc } { std.os.flock(fd, how)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+    }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        let meta: std.sys.Stat = provide { std.os.Libc } { fstat_meta(fd)? };
+        meta.len
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let start: u64 = into.len();
+        if at > std.sys.MAX_FILE_LEN || len > std.sys.MAX_FILE_LEN - at || len > std.sys.MAX_FILE_LEN - start {
+            fail std.sys.io(std.sys.IoKind.Invalid, "")
+        };
+        if len == 0 { return 0 };
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        let raw: i32 = fd.borrow().raw_fd();
+        try {
+            if std.os.target() is .Windows {
+                std.rt.win_read_at_into(raw, at, len, mut into)?
+            } else {
+                provide { std.os.Libc } {
+                    if len <= READ_STREAM_CHUNK || into.cap() - start >= len {
+                        into.read_at(raw, at, len)?
+                    } else {
+                        let pre: u64 = regular_file_prealloc(fd);
+                        let total: u64 = 0;
+                        let first: bool = true;
+                        loop {
+                            let rem: u64 = len - total;
+                            if rem == 0 { break total };
+                            let step: u64 = if rem > READ_STREAM_CHUNK { READ_STREAM_CHUNK } else { rem };
+                            if first && pre > at {
+                                let avail: u64 = pre - at;
+                                let probe: u64 = if avail < READ_BACKED_PREALLOC_CAP { avail + 1 } else { avail };
+                                step = if rem < probe { rem } else { probe };
+                            };
+                            first = false;
+                            let got: u64 = into.read_at(raw, at + total, step)?;
+                            total = total + got;
+                            if got < step { break total }
+                        }
+                    }
+                }
+            }
+        } catch {
+            std.os.Errno { code } => {
+                into.truncate(start);
+                fail std.sys.io_of(code, "")
+            },
+        }
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        provide { std.os.Libc } { write_at_host(fd.borrow(), at, bytes, true)? }
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        if len > std.sys.MAX_FILE_LEN {
+            fail std.sys.io(std.sys.IoKind.Invalid, "")
+        };
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        let raw: i32 = fd.borrow().raw_fd();
+        if std.os.target() is .Windows {
+            try {
+                std.rt.win_ftruncate(raw, len)?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            };
+            return
+        };
+        loop {
+            let got: std.os.Attempt<()> = try {
+                provide { std.sys.FsSys } { std.sys.FsSys.ftruncate(raw, len.to_i64())? };
+                std.os.Attempt.Done { value: () }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            };
+            match got {
+                std.os.Attempt.Done { value } => break value,
+                std.os.Attempt.Again => continue,
+                std.os.Attempt.Err { code } => fail std.sys.io_of(code, ""),
+            }
+        }
+    }
+    fn temp_seed(leaf: str) -> (i32, u64) {
+        let p: i32 = std.os.current_pid().to_i32();
+        (p, std.rt.temp_nonce(p, leaf))
+    }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        provide { std.os.Libc, std.sys.SystemFs } { fs_copy_host(from, to, opts)? }
+    }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> {
+        std.Option.Some { value: std.sys.NativeFileFd.from_host(fd) }
+    }
+    fn allow_native_child_mutations(_dir: std.os.Fd) -> bool { true }
+    fn native_watch_token() -> std.Option<std.sys.NativeWatchToken> {
+        std.Option.Some { value: std.sys.NativeWatchToken { _sealed: 0u8, _pin: std.Pinned {} } }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { std.os.close(move fd)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        try {
+            provide { std.os.Libc } { std.os.open_bytes(path.view_of(), std.sys.open_flags(how), mode)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
+        }
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        try {
+            provide { std.os.Libc } { std.os.read_file_bytes(path.view_of(), mut into)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
+        }
+    }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        try {
+            provide { std.os.Libc } { std.os.save_atomic_bytes(path.view_of(), bytes.view_of())? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
+        }
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.CStat = try {
+            provide { std.os.Libc } { std.os.lstat_bytes(path.view_of())? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
+        };
+        std.sys.stat_meta(st)
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.CStat = try {
+            provide { std.os.Libc } { std.os.stat_bytes(path.view_of())? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
+        };
+        std.sys.stat_meta(st)
+    }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { std.os.exists_bytes(path.view_of())? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
+        }
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        let code: i32 = provide { std.os.Libc } { remove_code_bytes(path.view_of()) };
+        if code != 0 {
+            fail std.sys.io_of(code, path.display_safe())
+        };
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { std.os.rename_bytes(from.view_of(), to.view_of())? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, from.display_safe()),
+        }
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { std.os.link_bytes(from.view_of(), to.view_of())? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, to.display_safe()),
+        }
+    }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { std.os.symlink(target, link)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, link),
+        }
+    }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { std.os.mkdir_bytes(path.view_of(), mode)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
+        }
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        try {
+            provide { std.os.Libc } { std.os.sync_dir_bytes(dir.view_of())? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, dir.display_safe()),
+        }
+    }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        try {
+            provide { std.os.Libc } { std.os.mmap_ro_bytes(path.view_of())? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
+        }
+    }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { mmap_ro_fd_range(fd.borrow(), std.Option<u64>.None)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+    }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } {
+        provide { std.os.Libc } { fs_mmap_shm_ro_fd(fd)? }
+    }
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if max_bytes == 0u64 { return 0u64 };
+        let spare: u64 = into.cap() - into.len();
+        let budget: u64 = if spare > std.sys.READ_SPARE { spare } else { std.sys.READ_SPARE };
+        let want: u64 = if max_bytes < budget { max_bytes } else { budget };
+        let tok = fs_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        try {
+            provide { std.os.Libc } { into.read_from_fd_upto(fd, want)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+    }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { std.os.exchange(from, to)? }
+        } catch {
+            std.os.Errno { code } => fail io_of(code, from),
+        }
+    }
+    fn set_times(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        system_set_times_path(path, atime, mtime, true)?
+    }
+    fn set_times_nofollow(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        system_set_times_path(path, atime, mtime, false)?
+    }
+    fn set_times_fd(fd: std.os.Fd, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        let raw: i32 = fd.borrow().raw_fd();
+        try {
+            if std.os.target() is .Windows {
+                std.rt.win_set_times_fd(raw, atime, mtime)?
+            } else if (std.os.target() is .Linux) && (atime is std.sys.FileTime.Omit) && (mtime is std.sys.FileTime.Omit) {
+                // Linux futimens(2) returns 0 for two UTIME_OMIT slots without checking closed fds.
+                let _ = provide { std.os.Libc } { fd.borrow().fstat()? };
+            } else {
+                provide { std.os.Libc } { std.os.futimens(raw, file_times_os(atime, mtime))? }
+            }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+    }
+}
+
+priv fn push_vkey_escape(mut out: str, b: u8) {
+    let hex: str = "0123456789abcdef";
+    let hi: u64 = (b >> 4u8).to_u64();
+    let lo: u64 = (b & 15u8).to_u64();
+    out.push_byte(1u8);
+    out.push_byte(hex.byte(hi) & 127u8);
+    out.push_byte(hex.byte(lo) & 127u8);
+}
+
+/// Bijective virtual path key for in-memory/simulated `std.sys.Fs` layers:
+/// - Rejects embedded NUL bytes with `IoKind.Invalid` (`path.display_safe()`).
+/// - Rejects non-UTF-8 `OsPath` bytes when `std.os.target() is .Windows` (Windows).
+/// - Returns valid UTF-8 paths containing no `0x01` byte verbatim so `str` and `OsPath` ops share
+///   the exact same virtual tree entry.
+/// - Escapes `0x01` as `"\x0101"` and each ill-formed UTF-8 byte as `"\x01<hh>"`, keeping POSIX
+///   separators (`'/'`, `'.'`) intact while never colliding with literal `U+FFFD` or `"\xhh"`.
+pub fn std.sys.os_path_vkey(path: std.path.OsPath) -> str fails { std.sys.IoError } {
+    let b: [u8] = path.view_of();
+    if std.bytes.find_byte(b, 0u64, b.len, 0u8) < b.len {
+        fail std.sys.io(std.sys.IoKind.Invalid, path.display_safe())
+    };
+    let fast: std.Option<str> = try {
+        std.Option.Some { value: std.bytes.to_str(b)?.clone() }
+    } catch {
+        std.Malformed { .. } => std.Option.None,
+    };
+    if fast is std.Option.Some { value: s } {
+        if std.bytes.find_byte(b, 0u64, b.len, 1u8) == b.len {
+            return s
+        }
+    } else if std.os.target() is .Windows {
+        fail std.sys.io(std.sys.IoKind.Invalid, path.display_safe())
+    };
+    let out: str = "";
+    let i: u64 = 0u64;
+    while i < b.len {
+        let b0: u8 = b[i];
+        if b0 == 1u8 {
+            push_vkey_escape(mut out, 1u8);
+            i += 1u64;
+            continue
+        };
+        if b0 < 128u8 {
+            out.push_byte(b0);
+            i += 1u64;
+            continue
+        };
+        let w: u64 = if b0 >= 194u8 && b0 <= 223u8 {
+            2u64
+        } else if b0 >= 224u8 && b0 <= 239u8 {
+            3u64
+        } else if b0 >= 240u8 && b0 <= 244u8 {
+            4u64
+        } else {
+            0u64
+        };
+        if w > 0u64 && i + w <= b.len {
+            let chunk: std.Option<str> = try {
+                std.Option.Some { value: std.bytes.to_str(b[i..i + w])?.clone() }
+            } catch {
+                std.Malformed { .. } => std.Option.None,
+            };
+            if chunk is std.Option.Some { value: ch } {
+                out.push(ch);
+                i += w;
+                continue
+            }
+        };
+        push_vkey_escape(mut out, b0);
+        i += 1u64;
+    };
+    out
+}
+
+/// The metadata of the entry at `path` itself, never of what a symbolic link points to: a link
+/// answers `kind = FileKind.Symlink`, which is how `needs { std.sys.Fs }` code tells a link from
+/// its target. Every layer's [[std.sys.Fs.stat]] already answers the `lstat` shape, so this is
+/// the same call under the name that promises it, reachable without `std.os.Libc` or any FFI.
+pub fn std.sys.Fs.lstat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?
+}
+
+/// Opens lossless `OsPath` `path` as `how` asks (permission bits `0644` when creating a file),
+/// routing strictly through the active [[std.sys.Fs]] layer with zero direct `Libc` bypass.
+pub fn std.sys.Fs.open_os(path: std.path.OsPath, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(path, how, 420u32)?
+}
+
+/// Reads the whole file at lossless `OsPath` `path` through [[std.sys.Fs.read_into_os]].
+pub fn std.sys.Fs.read_os(path: std.path.OsPath) -> std.Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new();
+    std.sys.Fs.read_into_os(path, mut b)?;
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Reads and UTF-8 validates the whole file at lossless `OsPath` `path` through
+/// [[std.sys.Fs.read_into_os]], transferring the read buffer without copying.
+pub fn std.sys.Fs.read_text_os(path: std.path.OsPath) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new();
+    std.sys.Fs.read_into_os(path, mut b)?;
+    std.bytes.Bytes.into_str(move b)?
+}
+
+/// Creates one directory through [[std.sys.Fs.create_dir_mode]] with mode `0777` before umask.
+pub fn std.sys.Fs.create_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(path, 511u32)?
+}
+
+/// Creates directory at lossless `OsPath` `path` with default mode `0777` masked by umask.
+pub fn std.sys.Fs.create_dir_os(path: std.path.OsPath) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode_os(path, 511u32)?
+}
+
+/// Linear handle to an exclusive sibling staging file (`.<leaf>.blood-tmp-<pid>-<n>`) created
+/// through [[std.sys.Fs]]. Write chunks with [[write_all]] (or inspect/chmod via [[borrow_fd]]),
+/// then publish atomically with [[commit]], [[commit_durable]], or [[commit_durable_staged]], or
+/// discard with [[abort]]. Any failure before `rename` succeeds closes the descriptor and removes
+/// the temp file, leaving any existing target intact. A failed parent-directory flush after
+/// `rename` leaves the new file in place.
+///
+/// Path-based calls go through the `OsPath` operations of [[std.sys.Fs]] even when opened with
+/// [[std.sys.AtomicFile.create]]: [[std.sys.Fs.open_mode_os]], [[std.sys.Fs.rename_os]],
+/// [[std.sys.Fs.remove_os]] (on cleanup), [[std.sys.Fs.stat_os]] (when `path` ends with a
+/// separator), and [[std.sys.Fs.sync_dir_os]] (on durable commits), not `open`, `rename`,
+/// `remove`, or `stat`. A wrapping `Fs` layer must override those `*_os` operations to intercept
+/// them.
+pub linear struct std.sys.AtomicFile {
+    priv fd: std.os.Fd,
+    priv tmp: std.path.OsPath,
+    priv target: std.path.OsPath,
+    priv dir: std.path.OsPath,
+    priv shown: str,
+}
+
+/// Rejects `leaf` when it is not a single path component under `flavor` (such as a Windows `:`
+/// alternate-data-stream separator past the path prefix), and on Windows rejects embedded NULs and
+/// non-verbatim trailing-dot, space, or stream-colon aliases in `raw`, tagging errors with `path`.
+priv fn std.sys.require_sibling_leaf(
+    flavor: std.path.PathFlavor,
+    leaf: [u8],
+    raw: [u8],
+    path: str,
+) fails { std.sys.IoError } {
+    std.os.validate_single_leaf_bytes_in(flavor is .Windows, leaf) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    if flavor is .Windows {
+        win_require_literal_path(raw) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path),
+        }
+    }
+}
+
+/// Creates an exclusive sibling staging file beside lossless `OsPath` `path` with `mode`
+/// (`OpenHow.CreateNew`, up to 64 seeded attempts via [[std.sys.Fs.temp_seed]]). With
+/// [[std.sys.SystemFs]] on POSIX, the umask applies to `mode`.
+pub fn std.sys.AtomicFile.create_os(path: std.path.OsPath, mode: u32) -> std.sys.AtomicFile
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let shown: str = path.display_safe();
+    let raw: [u8] = path.view_of();
+    if raw.len == 0u64 {
+        fail std.sys.io(std.sys.IoKind.NotFound, shown)
+    };
+    if std.bytes.find_byte(raw, 0u64, raw.len, 0u8) < raw.len {
+        fail std.sys.io(std.sys.IoKind.Invalid, shown)
+    };
+    let flavor: std.path.PathFlavor = std.path.host_flavor();
+    if std.path.is_sep_in(flavor, raw[raw.len - 1u64]) {
+        let st: std.sys.Stat = std.sys.Fs.stat_os(path)?;
+        if st.kind is std.sys.FileKind.Dir {
+            fail std.sys.io(std.sys.IoKind.IsDir, shown)
+        } else {
+            fail std.sys.io(std.sys.IoKind.NotDir, shown)
+        }
+    };
+    let std.Option.Some { value: leaf } = path.file_name_in(flavor) else {
+        fail std.sys.io(std.sys.IoKind.Invalid, shown)
+    };
+    std.sys.require_sibling_leaf(flavor, leaf, raw, shown)?
+    let std.Option.Some { value: dir } = path.parent_in(flavor) else {
+        fail std.sys.io(std.sys.IoKind.Invalid, shown)
+    };
+    let dir_os: std.path.OsPath = std.path.OsPath.from_bytes(dir);
+    let (pid, seed): (i32, u64) = std.sys.Fs.temp_seed(std.path.OsPath.from_bytes(leaf).display_safe());
+    for attempt: u64 in 0..64 {
+        let tmp: std.path.OsPath = std.os.temp_name_bytes_in(flavor, dir, leaf, pid, std.u64.wrapping_add(seed, attempt));
+        let opened: std.Result<std.os.Fd, std.sys.IoError> = try {
+            std.Result.Ok {
+                value: std.sys.Fs.open_mode_os(tmp.clone(), std.sys.OpenHow.CreateNew, mode)?,
+            }
+        } catch {
+            e => std.Result.Err { error: e },
+        };
+        match opened {
+            std.Result.Ok { value: fd } => return std.sys.AtomicFile {
+                fd: move fd,
+                tmp: tmp,
+                target: path.clone(),
+                dir: dir_os,
+                shown: shown,
+            },
+            std.Result.Err { error } => if !(error.kind is std.sys.IoKind.Exists) {
+                fail std.sys.io(error.kind, shown)
+            },
+        }
+    };
+    fail std.sys.io(std.sys.IoKind.Exists, shown)
+}
+
+/// UTF-8 `str` form of [[std.sys.AtomicFile.create_os]].
+pub fn std.sys.AtomicFile.create(path: str, mode: u32) -> std.sys.AtomicFile
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), mode)?
+}
+
+/// Borrows the staging descriptor without consuming `f` (e.g. for `std.os.fchmod`).
+pub fn std.sys.AtomicFile.borrow_fd(f: std.sys.AtomicFile) -> std.os.BorrowedFd {
+    std.os.Fd.borrow(f.fd)
+}
+
+/// Returns a clone of the sibling temp file path.
+pub fn std.sys.AtomicFile.temp_path(f: std.sys.AtomicFile) -> std.path.OsPath {
+    f.tmp.clone()
+}
+
+/// Writes all of `bytes` to `f`'s staging descriptor, tagging failures with the target path.
+/// The caller still owns `f` and must call [[abort]] on failure.
+pub fn std.sys.AtomicFile.write_all(f: std.sys.AtomicFile, bytes: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.write_all(f.fd, bytes)?
+    } catch {
+        e => fail std.sys.io(e.kind, f.shown),
+    }
+}
+
+/// Closes `f`'s descriptor and removes its sibling temp file, ignoring secondary errors.
+pub fn std.sys.AtomicFile.abort(move f: std.sys.AtomicFile) needs { std.sys.Fs } {
+    match f {
+        std.sys.AtomicFile { fd, tmp, target: _, dir: _, shown: _ } => {
+            std.sys.close_quiet(move fd);
+            let _ = try std.sys.Fs.remove_os(tmp);
+        },
+    }
+}
+
+/// Transfers ownership of the staging `(temp_path, fd)` to callers that manage a custom publish
+/// step (such as exclusive hard-link publication).
+pub fn std.sys.AtomicFile.into_parts(move f: std.sys.AtomicFile) -> (std.path.OsPath, std.os.Fd) {
+    match f {
+        std.sys.AtomicFile { fd, tmp, target: _, dir: _, shown: _ } => (tmp, move fd),
+    }
+}
+
+/// Failure stage reported by [[std.sys.AtomicFile.commit_durable_staged]].
+///
+/// Variants split strictly across the `rename` boundary so callers know whether the target path
+/// was already replaced:
+/// - `Sync`, `Close`, and `Rename` fail before publication: the staging descriptor is closed, its
+///   sibling temp file is removed (ignoring secondary errors), any existing target is untouched,
+///   and `error` carries the target's display path.
+/// - `SyncDir` fails after `rename` already replaced the target: the new file stays in place
+///   (never unlinked), and `error` is the exact [[std.sys.IoError]] returned by
+///   [[std.sys.Fs.sync_dir_os]].
+@derive(std.Eq, std.Show)
+pub enum std.sys.AtomicCommitError {
+    /// Flushing the staging descriptor (`Fs.sync`) failed before `rename`.
+    Sync { error: std.sys.IoError },
+    /// Closing the staging descriptor (`Fs.close`) failed before `rename`.
+    Close { error: std.sys.IoError },
+    /// Renaming the staging file over the target (`Fs.rename_os`) failed.
+    Rename { error: std.sys.IoError },
+    /// Flushing the parent directory (`Fs.sync_dir_os`) failed after `rename` succeeded.
+    SyncDir { error: std.sys.IoError },
+}
+
+/// Whether `rename` already replaced the target before the failure (`true` only for `SyncDir`).
+pub fn std.sys.AtomicCommitError.is_published(e: std.sys.AtomicCommitError) -> bool {
+    e is std.sys.AtomicCommitError.SyncDir { .. }
+}
+
+/// Unwraps the underlying [[std.sys.IoError]], discarding which commit stage failed.
+pub fn std.sys.AtomicCommitError.into_io_error(move e: std.sys.AtomicCommitError) -> std.sys.IoError {
+    match move e {
+        .Sync { error } => error,
+        .Close { error } => error,
+        .Rename { error } => error,
+        .SyncDir { error } => error,
+    }
+}
+
+priv fn std.sys.AtomicFile.commit_staged(
+    move f: std.sys.AtomicFile,
+    sync: std.Option<std.os.SyncMode>,
+) needs { std.sys.Fs } fails { std.sys.AtomicCommitError } {
+    match f {
+        std.sys.AtomicFile { fd, tmp, target, dir, shown } => {
+            let sync_dir: bool = sync is .Some(_);
+            {
+                errdefer { let _ = try std.sys.Fs.remove_os(tmp); };
+                if sync is .Some(mode) {
+                    let sync_err: std.Option<std.sys.IoKind> = try {
+                        std.sys.Fs.sync(fd, mode)?;
+                        .None
+                    } catch {
+                        e => .Some(e.kind),
+                    };
+                    if sync_err is .Some(kind) {
+                        std.sys.close_quiet(move fd);
+                        fail std.sys.AtomicCommitError.Sync { error: std.sys.io(kind, shown) }
+                    }
+                };
+                try {
+                    std.sys.Fs.close(move fd)?;
+                } catch {
+                    e => fail std.sys.AtomicCommitError.Close { error: std.sys.io(e.kind, shown) },
+                };
+                try {
+                    std.sys.Fs.rename_os(tmp, target)?;
+                } catch {
+                    e => fail std.sys.AtomicCommitError.Rename { error: std.sys.io(e.kind, shown) },
+                };
+            };
+            if sync_dir {
+                try {
+                    std.sys.Fs.sync_dir_os(dir)?;
+                } catch {
+                    e => fail std.sys.AtomicCommitError.SyncDir { error: e },
+                }
+            }
+        },
+    }
+}
+
+/// Optionally flushes `f`'s descriptor, closes it before rename (required on Windows), renames
+/// the temp file over the target, and (when `sync` is `Some`) flushes the parent directory.
+///
+/// Collapses every failure stage (including a post-rename parent-directory flush failure) into
+/// its underlying [[std.sys.IoError]]; call [[std.sys.AtomicFile.commit_durable_staged]] when you
+/// need to distinguish pre-rename failures from a post-rename `sync_dir` failure.
+pub fn std.sys.AtomicFile.commit_with(
+    move f: std.sys.AtomicFile,
+    sync: std.Option<std.os.SyncMode>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.AtomicFile.commit_staged(move f, sync)?
+    } catch {
+        e => fail std.sys.AtomicCommitError.into_io_error(move e),
+    }
+}
+
+/// Closes and atomically renames `f` over its target without calling `fsync`.
+pub fn std.sys.AtomicFile.commit(move f: std.sys.AtomicFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.AtomicFile.commit_with(move f, .None)?
+}
+
+/// Flushes `f` with `mode`, closes it before rename (required on Windows), atomically renames it
+/// over its target, and flushes the parent directory, reporting the failing stage in
+/// [[std.sys.AtomicCommitError]].
+///
+/// Prefer this over [[std.sys.AtomicFile.commit_durable]] when callers must know whether `rename`
+/// already replaced the target (`SyncDir` means the target is updated and left in place; `Sync`,
+/// `Close`, and `Rename` mean the staging temp was removed and the target was left untouched).
+pub fn std.sys.AtomicFile.commit_durable_staged(move f: std.sys.AtomicFile, mode: std.os.SyncMode)
+    needs { std.sys.Fs } fails { std.sys.AtomicCommitError } {
+    std.sys.AtomicFile.commit_staged(move f, .Some(mode))?
+}
+
+/// Flushes `f` with `mode`, closes it, atomically renames it over its target, and flushes the
+/// parent directory.
+///
+/// Collapses pre-rename (`sync`, `close`, `rename`) and post-rename (`sync_dir`) failures into
+/// their underlying [[std.sys.IoError]]. Call [[std.sys.AtomicFile.commit_durable_staged]] when
+/// you need to distinguish whether `rename` already replaced the target.
+pub fn std.sys.AtomicFile.commit_durable(move f: std.sys.AtomicFile, mode: std.os.SyncMode)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.AtomicFile.commit_durable_staged(move f, mode)?
+    } catch {
+        e => fail std.sys.AtomicCommitError.into_io_error(move e),
+    }
+}
+
+priv fn fs_write_staged_os(
+    path: std.path.OsPath,
+    bytes: [u8],
+    sync: std.Option<std.os.SyncMode>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged: std.sys.AtomicFile = std.sys.AtomicFile.create_os(path, 420u32)?;
+    let write_err: std.Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, bytes)?;
+        std.Option.None
+    } catch {
+        e => std.Option.Some { value: e },
+    };
+    match write_err {
+        std.Option.Some { value: e } => {
+            std.sys.AtomicFile.abort(move staged);
+            fail e
+        },
+        std.Option.None {} => std.sys.AtomicFile.commit_with(move staged, sync)?,
+    }
+}
+
+/// Atomically replaces lossless `OsPath` `path` with `bytes` purely through [[std.sys.Fs]]:
+/// creates an exclusive sibling temp file (`OpenHow.CreateNew`, mode `0644`) seeded via
+/// [[std.sys.Fs.temp_seed]], writes `bytes`, closes it, and renames it over `path`.
+/// Provides rename atomicity without calling `fsync`.
+pub fn std.sys.Fs.write_atomic_os(path: std.path.OsPath, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    fs_write_staged_os(path, bytes, std.Option.None)?
+}
+
+/// Atomically replaces `path` with `bytes` through [[std.sys.Fs]]: creates a sibling temp file
+/// (`OpenHow.CreateNew` / `O_EXCL`, mode `0644` masked by `umask`) seeded via
+/// [[std.sys.Fs.temp_seed]], writes all of `bytes`, closes it, and renames it over `path`
+/// (replacing a symlink without following it). `CreateNew` keeps the temp exclusive, never opening
+/// a planted symlink.
+/// Any failure before `rename` succeeds unlinks the temp file and leaves any existing file at
+/// `path` intact.
+///
+/// Delegates to [[std.sys.AtomicFile]], so path-based calls invoke [[std.sys.Fs.open_mode_os]],
+/// [[std.sys.Fs.rename_os]], [[std.sys.Fs.remove_os]] (on cleanup), and [[std.sys.Fs.stat_os]]
+/// (when `path` ends with a separator) rather than `open`, `rename`, `remove`, or `stat`,
+/// alongside [[std.sys.Fs.temp_seed]], [[std.sys.Fs.write_all]], and [[std.sys.Fs.close]]. A
+/// layer that should see the rename overrides `rename_os` (and likewise for the other `*_os`
+/// operations).
+///
+/// Provides rename atomicity without calling `fsync`; use [[std.sys.Fs.write]] or
+/// [[std.os.save_atomic]] (`std.os.Durability.Synced`) when power-loss durability or mode `0600`
+/// with existing permission preservation is required, or [[std.sys.Fs.write_durable]] for explicit
+/// [[std.os.SyncMode]] control.
+pub fn std.sys.Fs.write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    fs_write_staged_os(std.path.OsPath.from_str(path), bytes, std.Option.None)?
+}
+
+/// Durably replaces `path` with `bytes`: an exclusive sibling temp seeded by
+/// [[std.sys.Fs.temp_seed]], `write_all`, a file flush as `mode` asks ([[std.sys.Fs.sync]]),
+/// **close before rename** so Windows renames a closed handle, the atomic rename, and finally a
+/// parent-directory flush ([[std.sys.Fs.sync_dir_os]]). Any failure before the rename removes the
+/// temp; a failed directory flush leaves the new file in place, never unlinks a published name.
+/// With [[std.sys.SystemFs]] on POSIX, the new file gets mode `0644`, less the umask, and
+/// [[std.os.save_atomic]] keeps an existing regular file's `0777` bits instead.
+///
+/// Like [[std.sys.Fs.write_atomic]], it delegates to [[std.sys.AtomicFile]], so a wrapping `Fs`
+/// layer intercepts its path-based calls through [[std.sys.Fs.open_mode_os]],
+/// [[std.sys.Fs.rename_os]], [[std.sys.Fs.remove_os]], [[std.sys.Fs.stat_os]] (on a trailing
+/// separator), and [[std.sys.Fs.sync_dir_os]] rather than `open`, `rename`, `remove`, or `stat`.
+pub fn std.sys.Fs.write_durable(path: str, bytes: [u8], mode: std.os.SyncMode)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    fs_write_staged_os(std.path.OsPath.from_str(path), bytes, std.Option.Some { value: mode })?
+}
+
+/// Lossless `OsPath` form of [[std.sys.Fs.write_durable]], preserving non-UTF-8 names while
+/// reporting `path.display_safe()` in failures.
+pub fn std.sys.Fs.write_durable_os(path: std.path.OsPath, bytes: [u8], mode: std.os.SyncMode)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    fs_write_staged_os(path, bytes, std.Option.Some { value: mode })?
+}
+
+/// Reads exactly `len` bytes at file offset `at` (`pread`), answering a failure instead of a
+/// short buffer: fewer bytes than asked means the file ended, reported as
+/// `IoKind.UnexpectedEof`, while a real `EIO` keeps its own kind. An out-of-range or
+/// overflowing `(at, len)` fails `IoKind.Invalid` like [[std.sys.Fs.read_at]] and
+/// [[std.sys.Fs.write_at]], so an untrusted offset is an error, not a `requires` trap; the
+/// descriptor's own offset is not read or moved.
+pub fn std.sys.Fs.read_exact_at(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if len > std.sys.MAX_FILE_LEN || at > std.sys.MAX_FILE_LEN - len {
+        fail std.sys.io(std.sys.IoKind.Invalid, "")
+    };
+    let out: std.bytes.Bytes = std.bytes.Bytes.new();
+    let got: u64 = 0u64;
+    while got < len {
+        let want: u64 = len - got;
+        let n: u64 = std.sys.Fs.read_at(fd, at + got, want, mut out)?;
+        if n > want {
+            fail std.sys.io(std.sys.IoKind.Invalid, "")
+        };
+        if n == 0u64 {
+            fail std.sys.io(std.sys.IoKind.UnexpectedEof, "")
+        };
+        got += n
+    };
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Holds advisory lock `mode` on `path` (opened `ReadWriteCreateNoFollow`, so a lock file may be
+/// new without following a trailing symlink, and verified via [[std.sys.Fs.stat_fd]] to be a
+/// regular file before locking) for exactly the call to `f`: the lock is taken before `f` runs
+/// and released by `defer` on every exit, including a failing `f`, before the descriptor is
+/// closed. Answers what `f` answers. The lock file stays where it is.
+@inline
+pub fn std.sys.Fs.with_lock<R>(path: str, mode: std.os.FlockMode, f: || -> R from { f } fails E)
+    -> R needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?;
+    let acquired: std.Option<std.sys.IoError> = try {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is std.sys.FileKind.File) {
+            let kind: std.sys.IoKind = if st.kind is std.sys.FileKind.Dir {
+                std.sys.IoKind.IsDir
+            } else {
+                std.sys.IoKind.Invalid
+            };
+            fail std.sys.io(kind, path)
+        };
+        std.sys.Fs.lock(fd, mode)?;
+        std.Option.None
+    } catch {
+        e => std.Option.Some { value: e.with_path(path) },
+    };
+    if acquired is std.Option.Some { value: e } {
+        std.sys.Fs.close_quiet(move fd);
+        fail e
+    };
+    defer std.sys.Fs.close_quiet(move fd);
+    defer { let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock); };
+    f()?
+}
+
+/// The failure `code` names at `path`, with `ELOOP` read as `Invalid`: `O_NOFOLLOW` reports a
+/// symbolic link it refused (or a chain it would not walk) as `ELOOP`, and a copy never follows
+/// one.
+priv fn fs_copy_errno(code: i32, path: str) -> std.sys.IoError {
+    if code == std.os.ELOOP {
+        std.sys.io(std.sys.IoKind.Invalid, path)
+    } else {
+        std.sys.io_of(code, path)
+    }
+}
+
+/// Fails `path` for a copy when a copy could never mean it: empty (`NotFound`), holding an
+/// embedded NUL (`Invalid`), or ending in a path separator (`'/'`, or `'\\'` on Windows).
+/// For a trailing separator, propagates `Fs.stat` errors (such as `NotFound` for a missing
+/// path); when `Fs.stat` succeeds, fails with `IsDir` for a directory or `NotDir` otherwise.
+priv fn fs_copy_path(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.len == 0 {
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    };
+    if std.text.find_byte_in(path, 0, path.len, 0u8) < path.len {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    };
+    if path.byte(path.len - 1) == '/' || (std.os.target() is .Windows && path.byte(path.len - 1) == 92u8) {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?;
+        if st.kind is std.sys.FileKind.Dir {
+            fail std.sys.io(std.sys.IoKind.IsDir, path)
+        } else {
+            fail std.sys.io(std.sys.IoKind.NotDir, path)
+        }
+    };
+}
+
+/// The permission bits a copied file lands with: the source's own `0o777` bits (`Preserve`,
+/// never setuid/setgid/sticky), or `0o644` (`Default`).
+priv fn fs_copy_mode_bits(mode: std.sys.CopyMode, src_mode: u32) -> u32 {
+    match mode {
+        std.sys.CopyMode.Preserve => src_mode,
+        std.sys.CopyMode.Default => 420u32,
+    }
+}
+
+/// Sets permission bits `want` on `fd`, reporting any failure at `path`.
+priv fn fs_copy_chmod_fd(fd: std.os.Fd, want: u32, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.set_file_mode(fd, want)?
+    } catch {
+        e => fail e.with_path(path),
+    }
+}
+
+/// Streams every remaining byte of `src_fd` into `dst_fd` in [[std.sys.COPY_CHUNK]] reads and
+/// writes, keeping memory constant regardless of file size.
+priv fn fs_copy_stream_fd(src_fd: std.os.Fd, dst_fd: std.os.Fd) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.sys.COPY_CHUNK);
+    let total: u64 = 0;
+    loop {
+        let n: u64 = try {
+            chunk.read_from_fd(src_fd, std.sys.COPY_CHUNK)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        };
+        if n == 0 {
+            break total
+        };
+        try {
+            std.os.write_all(dst_fd, chunk.view_of())?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        };
+        total += n;
+        chunk.truncate(0);
+    }
+}
+
+/// Copies all bytes from `src_fd` into `dst_fd`, preserving holes on Linux when `sparse_size`
+/// is set, else kernel `copy_file_range` when supported, else the 64 KiB streaming loop.
+priv fn fs_copy_bytes_fd(
+    src_fd: std.os.Fd,
+    mut dst_fd: std.os.Fd,
+    sparse_size: Option<u64>,
+) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    if sparse_size is .Some(size) {
+        if copy_sparse_fd(src_fd, mut dst_fd, size)? is .Some(n) { return n }
+    }
+    let ranged: std.Option<u64> = try {
+        std.os.copy_file_range_all(src_fd, dst_fd)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    };
+    match ranged {
+        std.Option.Some { value: n } => n,
+        std.Option.None {} => fs_copy_stream_fd(src_fd, dst_fd)?,
+    }
+}
+
+/// Publishes the already-created temp file `tmp` at `to`: `rename` replaces `to`, while
+/// `FailIfExists` prefers atomic no-replace rename (`renameat2(RENAME_NOREPLACE)` on Linux,
+/// `renameatx_np(RENAME_EXCL)` on macOS, `win_rename_at_noreplace` on Windows, requiring no
+/// hard-link support on ReFS/FAT32/exFAT and never holding a transient `nlink == 2`), falling
+/// back to `link` + best-effort `unlink_quiet(tmp)` only when the host lacks no-replace rename.
+/// Once `link(tmp, to)` publishes `to`, cleanup of `tmp` stays best-effort and never unlinks `to`.
+priv fn fs_copy_publish_host(tmp: str, to: str, overwrite: std.sys.CopyOverwrite) needs { std.os.Libc } fails { std.sys.IoError } {
+    if overwrite is .Replace {
+        try {
+            std.os.rename(tmp, to)?
+        } catch {
+            std.os.Errno { code } => fail fs_copy_errno(code, to),
+        }
+        return
+    }
+    let outcome: RenameNoReplaceOutcome = try {
+        publish_rename_noreplace(tmp, to)?
+    } catch {
+        std.os.Errno { code } => fail fs_copy_errno(code, to),
+    }
+    if outcome is .Renamed { return }
+    try {
+        std.os.link(tmp, to)?
+    } catch {
+        std.os.Errno { code } => fail fs_copy_errno(code, to),
+    }
+    std.os.unlink_quiet(tmp)
+}
+
+/// Finalizes a newly `fclonefileat`-created `tmp`: opens `tmp` with `O_NOFOLLOW`, applies the
+/// requested permission bits via `fchmod`, reads the cloned file's actual byte count via `fstat`,
+/// and publishes `tmp` at `to`. `errdefer` runs only here, after `tmp` is known to exist.
+priv fn fs_copy_finish_clone(tmp: str, to: str, opts: std.sys.CopyOptions, src_mode: u32) -> u64 needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    errdefer std.os.unlink_quiet(tmp);
+    let cloned_len: u64 = {
+        let tmp_fd: std.os.Fd = try {
+            std.os.open(tmp, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+        } catch {
+            std.os.Errno { code } => fail fs_copy_errno(code, tmp),
+        };
+        defer std.os.close_quiet(move tmp_fd);
+        fs_copy_chmod_fd(tmp_fd, fs_copy_mode_bits(opts.mode, src_mode), tmp)?;
+        let st: std.sys.CStat = try {
+            tmp_fd.fstat()?
+        } catch {
+            std.os.Errno { code } => fail fs_copy_errno(code, tmp),
+        };
+        let sz: i64 = std.sys.stat_size(st);
+        if sz > 0 { sz.to_u64() } else { 0u64 }
+    };
+    fs_copy_publish_host(tmp, to, opts.overwrite)?;
+    cloned_len
+}
+
+/// Stages `src_fd`'s bytes into a freshly `O_EXCL`-created `0o600` temp file `tmp`, applies
+/// permission bits via `fchmod`, closes it, and publishes `tmp` at `to`. Answers `None` if `tmp`
+/// already existed so the caller retries a fresh name; `errdefer` is registered strictly AFTER
+/// `open(..., O_EXCL)` creates `tmp`, so an existing file is never unlinked on error.
+priv fn fs_copy_stage_and_publish(
+    src_fd: std.os.Fd,
+    tmp: str,
+    to: str,
+    opts: std.sys.CopyOptions,
+    src_mode: u32,
+    sparse_size: Option<u64>,
+) -> std.Option<u64> needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let opened: std.Result<std.os.Fd, std.sys.IoError> = try {
+        std.Result.Ok { value: std.os.open(tmp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 384u32)? }
+    } catch {
+        std.os.Errno { code } => if code == std.os.EEXIST {
+            return std.Option<u64>.None
+        } else {
+            fail fs_copy_errno(code, to)
+        },
+    };
+    let dst_fd: std.os.Fd = match opened {
+        std.Result.Ok { value } => value,
+        std.Result.Err { error } => fail error,
+    };
+    errdefer std.os.unlink_quiet(tmp);
+    let staged: std.Result<u64, std.sys.IoError> = try {
+        let n: u64 = fs_copy_bytes_fd(src_fd, mut dst_fd, sparse_size)?
+        fs_copy_chmod_fd(dst_fd, fs_copy_mode_bits(opts.mode, src_mode), tmp)?;
+        std.Result.Ok { value: n }
+    } catch {
+        e => std.Result.Err { error: e },
+    };
+    let total: u64 = match staged {
+        std.Result.Ok { value: n } => {
+            try {
+                std.os.close(move dst_fd)?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, to),
+            };
+            n
+        },
+        std.Result.Err { error } => {
+            std.os.close_quiet(move dst_fd);
+            fail std.sys.io(error.kind, to)
+        },
+    };
+    fs_copy_publish_host(tmp, to, opts.overwrite)?;
+    std.Option.Some { value: total }
+}
+
+/// One attempt to land `src_fd` at `to` via sibling temp path `tmp`. Skips `fclonefileat` when
+/// `allow_clone` is `false` (for example when the source carries setuid/setgid/sticky bits
+/// `0o7000`, so those bits never appear on disk even transiently).
+priv fn fs_copy_attempt_host(
+    src_fd: std.os.Fd,
+    tmp: str,
+    to: str,
+    opts: std.sys.CopyOptions,
+    src_mode: u32,
+    allow_clone: bool,
+    sparse_size: Option<u64>,
+) -> std.Option<u64> needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if allow_clone {
+        let cloned: bool = try {
+            std.os.clone_file_fd_to_path(src_fd, tmp)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EEXIST {
+                return std.Option<u64>.None
+            } else {
+                fail fs_copy_errno(code, to)
+            },
+        };
+        if cloned {
+            let n: u64 = fs_copy_finish_clone(tmp, to, opts, src_mode)?;
+            return std.Option.Some { value: n }
+        }
+    };
+    fs_copy_stage_and_publish(src_fd, tmp, to, opts, src_mode, sparse_size)?
+}
+
+/// Host implementation backing [[std.sys.SystemFs]]'s `copy_file_with`: kernel `O_NOFOLLOW` open,
+/// `(st_dev, st_ino)` + canonical self-copy rejection, SUID-safe macOS `fclonefileat` / Linux
+/// sparse-aware `copy_file_range` fast paths with 64 KiB `0o600` staged fallback, `fchmod` mode,
+/// and atomic `rename` / `publish_rename_noreplace` (with `link`+`unlink` fallback) publishing.
+priv fn fs_copy_host(from: str, to: str, opts: std.sys.CopyOptions) -> u64 needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    fs_copy_path(from)?;
+    fs_copy_path(to)?;
+    if std.os.target() is .Windows {
+        let to_check: Result<(), std.os.Errno> = if opts.overwrite is .FailIfExists {
+            try win_require_remove_path(to)
+        } else {
+            try win_require_literal_path(to)
+        }
+        if to_check is .Err(std.os.Errno { code }) {
+            fail fs_copy_errno(code, to)
+        }
+    }
+    // O_NONBLOCK is a no-op on regular files and keeps a planted FIFO from blocking forever before fstat.
+    let src_fd: std.os.Fd = try {
+        std.os.open(from, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK, 0u32)?
+    } catch {
+        std.os.Errno { code } => fail fs_copy_errno(code, from),
+    };
+    defer std.os.close_quiet(move src_fd);
+    let src_st: std.sys.CStat = try {
+        src_fd.fstat()?
+    } catch {
+        std.os.Errno { code } => fail fs_copy_errno(code, from),
+    };
+    let source_stat = std.sys.stat_meta(src_st)
+    let src_kind = source_stat.kind
+    if !(src_kind is std.sys.FileKind.File) {
+        fail std.sys.io(if src_kind is std.sys.FileKind.Dir { std.sys.IoKind.IsDir } else { std.sys.IoKind.Invalid }, from)
+    };
+    let .Some(source) = source_stat.file_id() else { fail std.sys.io(std.sys.IoKind.Invalid, from) }
+    let raw_mode = source_stat.mode
+    let src_mode: u32 = (raw_mode & 511u16).to_u32();
+    // Skip fclonefileat when source has SUID/SGID/sticky (0o7000) so those bits never hit disk.
+    let allow_clone: bool = (raw_mode & 3584u16) == 0u16;
+    let sparse_size = sparse_copy_size(src_st)
+    let flavor = std.path.host_flavor()
+    if std.path.file_name_view_in(flavor, to) is .Some(leaf) {
+        std.sys.require_sibling_leaf(flavor, leaf, to, to)?
+    }
+    let dst_st: std.Option<std.sys.CStat> = try {
+        std.Option.Some { value: std.os.lstat(to)? }
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT {
+            std.Option<std.sys.CStat>.None
+        } else {
+            fail fs_copy_errno(code, to)
+        },
+    };
+    if dst_st is std.Option.Some { value: dst } {
+        if opts.overwrite is std.sys.CopyOverwrite.FailIfExists {
+            fail std.sys.io(std.sys.IoKind.Exists, to)
+        };
+        let target_stat = std.sys.stat_meta(dst)
+        let dst_kind = target_stat.kind
+        if !(dst_kind is std.sys.FileKind.File) {
+            fail std.sys.io(if dst_kind is std.sys.FileKind.Dir { std.sys.IoKind.IsDir } else { std.sys.IoKind.Invalid }, to)
+        };
+        let .Some(target) = target_stat.file_id() else {
+            fail std.sys.io(std.sys.IoKind.Invalid, to)
+        }
+        if source == target { fail std.sys.io(std.sys.IoKind.Invalid, to) }
+    }
+    let from_abs: str = std.sys.Fs.resolve(from)?;
+    let to_abs: str = std.sys.Fs.resolve(to)?;
+    if from_abs == to_abs {
+        fail std.sys.io(std.sys.IoKind.Invalid, to)
+    };
+    let leaf: str = try {
+        std.path.file_name_in(flavor, to)?
+    } catch {
+        std.NotFound {} => fail std.sys.io(std.sys.IoKind.Invalid, to),
+    };
+    let dir: str = try {
+        std.path.parent_in(flavor, to)?
+    } catch {
+        std.NotFound {} => fail std.sys.io(std.sys.IoKind.Invalid, to),
+    };
+    let (pid, seed): (i32, u64) = std.sys.Fs.temp_seed(leaf);
+    let total: u64 = 0;
+    for attempt: u64 in 0..64 {
+        let tmp: str = std.os.temp_name(dir, leaf, pid, std.u64.wrapping_add(seed, attempt));
+        let staged: std.Option<u64> = fs_copy_attempt_host(
+            src_fd, tmp, to, opts, src_mode, allow_clone, sparse_size,
+        )?
+        if staged is std.Option.Some { value: n } {
+            total = n;
+            break
+        }
+    } else {
+        fail std.sys.io(std.sys.IoKind.Exists, to)
+    };
+    total
+}
+
+/// Directory suffixes disappear when `ResolveWalk` splits a path into components.
+priv fn resolve_needs_dir_in(flavor: std.path.PathFlavor, path: str) -> bool {
+    let n = path.len()
+    if n == 0 { return false }
+    let end = if path.byte(n - 1) == '.' { n - 1 } else { n }
+    if end == 0 { return false }
+    let sep = path.byte(end - 1)
+    if flavor is .Windows && sep == '/' {
+        return !std.path.win_kind_seps_literal(std.path.parse_win_prefix(path).kind)
+    }
+    std.path.is_sep_in(flavor, sep)
+}
+
+priv fn resolve_follow_link(
+    mut w: std.path.ResolveWalk,
+    target: str,
+    path: str,
+    mut need_dir: bool,
+) fails { std.sys.IoError } {
+    if w.queue.is_empty() && resolve_needs_dir_in(w.flavor, target) {
+        need_dir = true
+    }
+    std.path.resolve_link(mut w, target, path)?
+}
+
+/// Whether the next unconsumed component of `w` is `..`.
+fn resolve_next_is_parent(w: std.path.ResolveWalk) -> bool {
+    let qlen: u64 = w.queue.len();
+    qlen > 0 && w.queue[qlen - 1] == ".."
+}
+
+/// Whether resolving `path` under `flavor` requires the current working directory as `base`.
+/// On POSIX, only relative paths need `cwd`; on Windows, bare rooted paths (`\foo`, `/foo`) also
+/// need `cwd` to supply their drive/volume prefix, so only paths carrying a Windows prefix skip it.
+pub fn std.sys.resolve_needs_cwd_in(flavor: std.path.PathFlavor, path: str) -> bool {
+    match flavor {
+        std.path.PathFlavor.Posix => !std.path.is_abs_in(std.path.PathFlavor.Posix, path),
+        std.path.PathFlavor.Windows => !std.path.has_win_prefix(path),
+    }
+}
+
+/// Copies the file at `from` to `to` through [[std.sys.Fs]] with default [[std.sys.CopyOptions]]
+/// (`Replace` + `Preserve`), returning the byte count copied.
+pub fn std.sys.Fs.copy_file(from: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
+}
+/// Atomically writes UTF-8 `text` to `path` through `std.sys.Fs.write`.
+pub fn std.sys.write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len);
+    bytes.push_str(text);
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes))?
+}
+
+/// POSIX file mode bitmask (`0o7777`: setuid, setgid, sticky, and rwxrwxrwx permissions).
+priv const FILE_MODE_MASK: u32 = 4095u32;
+
+/// Sets the permission bits of the open file `fd` to `mode & 0o7777` without applying the
+/// process `umask`, gated on the active [[std.sys.Fs]] layer.
+///
+/// Only a descriptor the active layer vouches for with [[std.sys.Fs.native_fd]] reaches the OS
+/// (`fchmod(2)` on POSIX with `EINTR` retry; `FILE_ATTRIBUTE_READONLY` from the `0o222` write
+/// bits on Windows regular files, no-op on Windows directories). Bits above `0o7777` (such as
+/// `S_IFMT` file-type bits) are masked off portably. Virtual descriptors (`MemFs`, `SimFs`, and
+/// other non-native layers) never touch a host descriptor and fail with the `ENOTSUP` kind; a
+/// negative host descriptor fails with the `EBADF` kind.
+pub fn std.sys.set_file_mode(fd: std.os.Fd, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let native: std.sys.NativeFileFd = match std.sys.Fs.native_fd(fd) {
+        .Some(value) => value,
+        .None => fail std.sys.io_of(std.os.ENOTSUP, ""),
+    };
+    let raw: i32 = native.inner.raw_fd();
+    if raw < 0 {
+        fail std.sys.io_of(std.os.EBADF, "")
+    };
+    try {
+        provide { std.os.Libc } { std.os.fchmod(raw, mode & FILE_MODE_MASK)? }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+}
+
+/// Closes `fd` through `std.sys.Fs.close`, ignoring any `IoError`. Intended for `defer` and
+/// error-cleanup paths (`defer std.sys.close_quiet(move fd)`) so a secondary close failure does
+/// not mask the caller's original failure. It names no `std.os.Libc`, so a package with
+/// `caps: [.Fs]` and no `ffi` (or a `.Net`/`.Fs` library above one) closes quietly without a
+/// hand-rolled wrapper.
+pub fn std.sys.close_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.close(move fd)
+}
+
+/// Consume a descriptor in cleanup without masking the original error if close fails.
+pub fn std.sys.Fs.close_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.close_quiet(move fd)
+}
+
+priv fn fs_read_regular_bounded(
+    path: str,
+    max_bytes: u64,
+    how: std.sys.OpenHow,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, how)?
+    } catch {
+        e => fail e.with_path(path),
+    };
+    defer std.sys.Fs.close_quiet(move fd);
+    try {
+        std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)?
+    } catch {
+        e => fail e.with_path(path),
+    }
+}
+
+/// Reads the regular file already open as `fd`, from offset zero, with the same file-kind,
+/// allocation and growth bounds as [[std.sys.Fs.read_regular_bounded]]. The descriptor's own
+/// offset is unchanged; callers can use the same descriptor for identity and contents.
+pub fn std.sys.Fs.read_regular_bounded_fd(fd: std.os.Fd, max_bytes: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?;
+    if !(st.kind is std.sys.FileKind.File) {
+        let kind: std.sys.IoKind = if st.kind is std.sys.FileKind.Dir {
+            std.sys.IoKind.IsDir
+        } else {
+            std.sys.IoKind.Invalid
+        };
+        fail std.sys.io(kind, "")
+    };
+    if st.len > max_bytes {
+        fail std.sys.io(.Invalid, "")
+    };
+    let hint: u64 = if st.len > READ_PREALLOC_CAP {
+        std.num.min(std.sys.Fs.read_prealloc_fd(fd), st.len)
+    } else {
+        st.len
+    }
+    let init_cap: u64 = if hint == 0 {
+        0
+    } else if hint == st.len && hint < max_bytes {
+        hint + 1
+    } else {
+        hint
+    }
+    let out: std.bytes.Bytes = if init_cap == 0u64 {
+        std.bytes.Bytes.new()
+    } else {
+        std.bytes.Bytes.with_capacity(init_cap)
+    };
+    let total: u64 = 0u64;
+    loop {
+        if total >= std.sys.MAX_FILE_LEN {
+            break
+        };
+        let spare: u64 = out.cap() - out.len();
+        if spare == 0u64 && (total == max_bytes || out.cap() == 0u64) {
+            let probe: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64);
+            let extra: u64 = std.sys.Fs.read_at(fd, total, 1u64, mut probe)?;
+            if extra == 0u64 {
+                break
+            };
+            if extra > max_bytes - total || probe.len() > max_bytes {
+                fail std.sys.io(.Invalid, "")
+            };
+            out = probe;
+            total += extra;
+            continue
+        };
+        let rem_allow: u64 = max_bytes - total;
+        let want: u64 = if total < hint {
+            hint - total
+        } else if spare > 0u64 {
+            if spare <= rem_allow { spare } else { rem_allow + 1u64 }
+        } else if rem_allow < READ_STREAM_CHUNK {
+            rem_allow + 1
+        } else {
+            READ_STREAM_CHUNK
+        };
+        let rem_file: u64 = std.sys.MAX_FILE_LEN - total;
+        let step: u64 = if want > rem_file { rem_file } else { want };
+        let n: u64 = std.sys.Fs.read_at(fd, total, step, mut out)?;
+        if n == 0u64 {
+            break
+        };
+        if n > max_bytes - total || out.len() > max_bytes {
+            fail std.sys.io(.Invalid, "")
+        };
+        total += n;
+    };
+    out
+}
+
+/// Reads the regular file at `path` (following symbolic links) into one `Bytes` when its byte
+/// length is at most `max_bytes`, routing strictly through [[std.sys.Fs]]. Opens `path` with
+/// [[std.sys.OpenHow.ReadNonBlock]] once (so a writerless FIFO never hangs on `open`), checks
+/// `Fs.stat_fd` on the open descriptor (failing `IsDir` for a directory and `Invalid` for a FIFO,
+/// socket, device or other non-regular entry), refuses `st.len > max_bytes` with `Invalid` before
+/// allocating a read buffer, and reads bounded ranges + a 1-byte EOF probe through `Fs.read_at` so
+/// small files never pay `READ_SPARE` over-allocation while concurrent growth past `max_bytes` is
+/// still caught. Under [[std.sys.SystemFs]], initial sizing above 16 MiB uses the same block-backed
+/// `fstat` hint (up to 256 MiB) as [[std.sys.Fs.read]], while unbacked sparse files and custom or
+/// forwarding layers cap the initial hint at 16 MiB; when a non-zero hint covers `st.len` and
+/// `st.len < max_bytes`, one extra byte is reserved for the EOF probe. Use
+/// [[std.sys.Fs.read_regular_bounded_nofollow]] to refuse a symbolic link at the final path
+/// component.
+pub fn std.sys.Fs.read_regular_bounded(path: str, max_bytes: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    fs_read_regular_bounded(path, max_bytes, std.sys.OpenHow.ReadNonBlock)?
+}
+
+/// Like [[std.sys.Fs.read_regular_bounded]], but opens `path` with
+/// [[std.sys.OpenHow.ReadNonBlockNoFollow]] so a symbolic link at the final path component is
+/// refused instead of followed (matching `O_NOFOLLOW`; symlinked parent directories are still
+/// traversed by the OS). Propagates the open error (for example `IoKind.Other { code: ELOOP }` on
+/// POSIX and Windows file symlinks, or `IoKind.Invalid` on `SimFs` and `MemFs`) without following
+/// the link, and rejects any non-regular descriptor returned by `Fs.stat_fd` (`IsDir` for a
+/// directory, `Invalid` otherwise, including `FileKind.Symlink`).
+pub fn std.sys.Fs.read_regular_bounded_nofollow(path: str, max_bytes: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    fs_read_regular_bounded(path, max_bytes, std.sys.OpenHow.ReadNonBlockNoFollow)?
+}

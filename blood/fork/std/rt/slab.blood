@@ -1,0 +1,1013 @@
+/// std.rt's small-block slabs: unless `BLOOD_RT_NOCACHE=1`, the 32- and 64-byte classes of
+/// [[buf_block]] and the 16-byte [[SLAB_CLASS_BOX16]] class for `std.Box<T>` carve their fresh
+/// blocks from 16 KiB slabs the thread owns, take its own frees back onto a per-slab free list,
+/// count other threads' frees, and hand a slab back to the host
+/// once every block on it has come back.
+///
+/// Slabs come in 1 MiB chunks a thread maps wherever the host puts them, and whether a block is a
+/// slab's is a range check and one bit ([[slab_holds]]): a free never reads the block to find out,
+/// so a host block, a C caller's block or a `BLOOD_RT_NOCACHE=1` block goes to the host untouched.
+/// The bits live in a two-level radix rooted in [[RtRoot]]: one first-level word per 4 TiB of a
+/// 48-bit address space ([[SLAB_L1_WORDS]]), each the address of a lazily mapped bitmap with one
+/// bit per chunk of that range, so the runtime assumes no address of its own and runs wherever the
+/// host lays memory out (a 39-bit arm64 kernel, a sanitizer's shadow, two runtimes in one process).
+/// A chunk's first slab is its header: how many of its slabs have not gone back, and a chunk every
+/// slab of which went back gives its whole 1 MiB back to the host, or under `BLOOD_RT_SCRUB=1`
+/// keeps it mapped so a late free still traps instead of faulting ([[slab_chunk_unmap]] says what
+/// each mode owes one). That is why at most [[SLAB_CHUNKS]] chunks are mapped at once: a scrub run
+/// never gives a chunk back, and a stock Linux host refuses a process a VMA past
+/// `vm.max_map_count` (65,530).
+namespace std.rt;
+
+/// A slab's size and alignment: 16 KiB (four 4 KiB pages, or one 16 KiB arm64 Darwin page).
+/// [[slab_release]] advises a single slab back to the host only when [[slab_can_madvise]] holds;
+/// larger-page hosts (such as 64 KiB Linux arm64) skip per-slab advice and reclaim the 1 MiB chunk.
+pub const SLAB_BYTES: u64 = 16384u64;
+
+/// The bits [[slab_of]] keeps: `!(SLAB_BYTES - 1)`.
+pub const SLAB_MASK: u64 = 0xFFFF_FFFF_FFFF_C000u64;
+
+/// A chunk, the unit a thread maps: 1 MiB, its first slab the header and 63 slabs after it.
+pub const SLAB_CHUNK_BYTES: u64 = 1048576u64;
+pub const SLAB_CHUNK_MASK: u64 = 0xFFFF_FFFF_FFF0_0000u64;
+pub const SLAB_CHUNK_SHIFT: u64 = 20u64;
+
+/// The most chunks mapped at once: 16 GiB. A plain run gives a chunk back the moment its last slab
+/// does, so the count bounds only the chunks mapped at once; `BLOOD_RT_SCRUB=1` keeps every chunk it
+/// ever mapped ([[slab_chunk_unmap]]), so there it is the whole slab memory a process has. It must
+/// stay under a stock Linux host's `vm.max_map_count` (65,530 VMAs), or the `mmap` that maps a chunk
+/// fails and every slab after it falls back to the host.
+pub const SLAB_CHUNKS: u64 = 16384u64;
+pub const SLAB_CHUNK_SLABS: u64 = 63u64;
+/// Byte offset in chunk header slab 0 holding the original 2 MiB `VirtualAlloc` reservation base on Windows.
+pub const SLAB_CHUNK_RES_BASE: u64 = 8u64;
+
+/// The radix: [[SLAB_L1_WORDS]] first-level words in [[RtRoot]] (`ROOT_SLAB_L1`), each covering
+/// `1 << SLAB_L1_SHIFT` bytes (4 TiB) with a bitmap of [[SLAB_L2_BYTES]] (512 KiB, one bit per chunk,
+/// mapped on first use and paged in only where chunks land). Every chunk lies below `1 << 48`.
+pub const SLAB_L1_WORDS: u64 = 64u64;
+pub const SLAB_L1_SHIFT: u64 = 42u64;
+pub const SLAB_L2_BYTES: u64 = 524288u64;
+pub const SLAB_VA_LIMIT: u64 = 0x1_0000_0000_0000u64;
+
+/// How a released slab's pages go back: `MADV_DONTNEED` (`4`) on Linux, which zeroes and reclaims
+/// them now, and `MADV_FREE_REUSABLE` (`7`) on Darwin, where `4` is a lazy no-op that leaves the
+/// pages counted in the process's resident size until the kernel wants them. Darwin expects a
+/// caller that uses such pages again to claim them first. A released slab itself is
+/// never carved again: [[slab_page]] hands out a kept slab (which [[slab_retire]] kept without
+/// advising) or the chunk's next slab at its cursor, so every released slab lies behind both lists.
+pub const SLAB_MADV_RELEASE: i32 = if std.os.linux() { 4 } else { 7 };
+
+/// Minimum kept-slab admission cap for a non-worker thread, pages and all: 4 MiB. A kept slab
+/// costs no page fault when it is carved again; at 4 or 64 the refaults ate the whole wall-clock
+/// gain on `map_str_insert`.
+pub const SLAB_KEEP: u64 = 256u64;
+/// Upper kept-slab admission cap for a non-worker thread (64 MiB). [[slab_keep_limit]] clamps
+/// `owned / 4` to `[[SLAB_KEEP]]..=[[SLAB_KEEP_MAX]]` so large single-thread heaps avoid repeated
+/// `madvise`/refault churn across back-to-back bursts. Because [[slab_retire]] releases only the
+/// incoming slab when `n >= keep`, a non-worker thread may retain up to `clamp(peak / 4, SLAB_KEEP, SLAB_KEEP_MAX)`
+/// slabs (at most 64 MiB) after a burst until reused or released by [[slab_abandon_all]]
+/// (`buf_flush` / thread exit); this is an admission cap, not a shrinking post-burst RSS ceiling.
+priv const SLAB_KEEP_MAX: u64 = 4096u64;
+/// Kept-slab cap for an active persistent pool worker between waves (512 KiB vs main's 4 MiB floor).
+pub const SLAB_KEEP_WORKER: u64 = 32u64;
+/// Kept-slab cap a persistent pool worker trims down to before parking idle (128 KiB; 1 MiB on 8 threads).
+pub const SLAB_KEEP_IDLE: u64 = 8u64;
+
+/// The `buf<T>` classes below this one carve from slabs (`0 = 32 B`, `1 = 64 B`).
+pub const SLAB_CLASSES: u64 = 2u64;
+/// Dedicated 16-byte slab class used by `std.Box<T>` (`<= 16 B`, `align <= 16`).
+pub const SLAB_CLASS_BOX16: u64 = 2u64;
+/// Total slab-backed classes in `%BufCacheExt` (`32 B`, `64 B`, and `16 B`).
+pub const SLAB_ALL_CLASSES: u64 = 3u64;
+
+/// The header ahead of a slab's first block, a multiple of 64 so every block sits at a multiple of
+/// its own size: 1,000 blocks of 16 bytes, 500 of 32 bytes, or 250 of 64 follow it.
+pub const SLAB_HEADER: u64 = 384u64;
+
+/// A slab's header words. Only the owner writes them, except `SLAB_OWNER`, which every thread
+/// reads and writes atomically, `SLAB_CLASS`, `SLAB_BITS` and `SLAB_REMOTE`, which another
+/// thread's free reads or bumps atomically.
+/// The owner's `%BufCacheExt` table, its identity; zero once the slab is abandoned.
+pub const SLAB_OWNER: u64 = 0u64;
+/// Blocks the owner handed out and has not had back from its own frees.
+pub const SLAB_OUT: u64 = 8u64;
+/// The owner's free list of this slab's blocks, linked through each block's first word.
+pub const SLAB_FREE: u64 = 16u64;
+/// The offset of the first block never handed out.
+pub const SLAB_BUMP: u64 = 24u64;
+/// The neighbours on the owner's ring that holds it; `SLAB_NEXT` also links its kept slabs.
+pub const SLAB_PREV: u64 = 32u64;
+pub const SLAB_NEXT: u64 = 40u64;
+/// Which of the owner's lists holds it: `SLAB_CUR`, `SLAB_AVAIL` or `SLAB_FULL`.
+pub const SLAB_LIST: u64 = 48u64;
+/// The class its blocks belong to plus one, written before any of them exists: a zeroed header
+/// (a fresh page, or one [[slab_release]] cleared) names no class, not class 0.
+pub const SLAB_CLASS: u64 = 56u64;
+/// Frees by other threads, an `i64`: counted up while owned; once abandoned it starts at minus the
+/// blocks still out, and the free that brings it to zero owns the slab ([[slab_abandon]]). It has
+/// the header's second cache line to itself, so those frees never contend with the owner's words.
+pub const SLAB_REMOTE: u64 = 64u64;
+/// One bit per block on the owner's free list, sixteen words (1,024 bits) for up to 1,000 blocks:
+/// the owner writes it, and another thread's free reads it atomically in every mode (`double_free`
+/// is checked on any run).
+pub const SLAB_BITS: u64 = 128u64;
+pub const SLAB_BITS_WORDS: u64 = 16u64;
+/// One bit per block another thread freed (or any thread, once the slab is abandoned), 64 to a
+/// word, the whole word: a second free of the same block finds its bit set and traps `double_free`
+/// before it can count the slab empty under a block still in use. [[slab_mark_remote]] sets the bit
+/// with a compare-and-set, so a second free leaves the word exactly as it found it and no bit ever
+/// carries into its neighbour. A block a peer freed is never handed out again (its free counts in
+/// `SLAB_REMOTE`), so a set bit always means freed. Sixteen words (1,024 bits, bytes `256..384`).
+pub const SLAB_RFREED: u64 = 256u64;
+pub const SLAB_RFREED_PER: u64 = 64u64;
+
+/// Where a thread keeps a slab, and the word its class's head takes in `%BufCacheExt`: the slab
+/// it carves from now (on no ring), the ring of slabs with blocks on their free list, and the ring
+/// of slabs it filled.
+pub const SLAB_CUR: u64 = 0u64;
+pub const SLAB_AVAIL: u64 = 1u64;
+pub const SLAB_FULL: u64 = 2u64;
+
+/// Where `%BufCacheExt` keeps the slab heads, after its fifteen free-list heads.
+pub const SLAB_CELLS_AT: u64 = BUF_CACHE_CLASSES * 8u64;
+/// The rest of the thread's slab words in `%BufCacheExt`: the next slab of its chunk never handed
+/// out and the chunk's end, the slabs it keeps and how many, [[SLAB_SPENT]] once the host
+/// refused it a chunk, and the count of slabs (active + kept) currently owned by this thread.
+pub const SLAB_CURSOR_AT: u64 = SLAB_CELLS_AT + SLAB_ALL_CLASSES * 24u64;
+pub const SLAB_LIMIT_AT: u64 = SLAB_CURSOR_AT + 8u64;
+pub const SLAB_KEPT_AT: u64 = SLAB_CURSOR_AT + 16u64;
+pub const SLAB_KEPT_N_AT: u64 = SLAB_CURSOR_AT + 24u64;
+pub const SLAB_SPENT_AT: u64 = SLAB_CURSOR_AT + 32u64;
+/// Slabs (active + kept) currently owned by this thread (word 29, bytes 232..240 of `%BufCacheExt`).
+priv const SLAB_OWNED_AT: u64 = SLAB_CURSOR_AT + 40u64;
+/// Lazily-allocated host stack of full [[BOX_CACHE_DEPTH]] 16-byte chains (word 30, bytes 240..248).
+pub const BOX_STASH_PTR_AT: u64 = SLAB_CURSOR_AT + 48u64;
+/// Number of full 16-byte chains currently held in [[BOX_STASH_PTR_AT]] (word 31, bytes 248..256).
+pub const BOX_STASH_LEN_AT: u64 = SLAB_CURSOR_AT + 56u64;
+
+/// How many filled slabs a thread checks for one every block of which came back before it takes a
+/// new slab.
+pub const SLAB_SCAN: u64 = 8u64;
+
+/// The `%BufCacheExt` word holding slab class `k`'s `list` head (`k < SLAB_ALL_CLASSES`, `list < 3`).
+@inline(always)
+@overflow(wrap)
+priv fn slab_cell(k: u64, list: u64) -> u64 { SLAB_CELLS_AT + ((k * 3u64 + list) << 3u64) }
+
+/// Log2 byte size of slab class `k < SLAB_ALL_CLASSES`: `4` (16 B) for [[SLAB_CLASS_BOX16]],
+/// `5` (32 B) for `0`, and `6` (64 B) for `1`.
+@inline(always)
+@overflow(wrap)
+priv fn slab_shift(k: u64) -> u64 { if k == SLAB_CLASS_BOX16 { 4u64 } else { 5u64 + k } }
+
+/// Block byte size of slab class `k < SLAB_ALL_CLASSES` (`16`, `32`, or `64`).
+@inline(always)
+@overflow(wrap)
+priv fn slab_block_bytes(k: u64) -> u64 { 1u64 << slab_shift(k) }
+
+@inline
+@overflow(trap)
+priv fn slab_of(addr: u64) -> u64 { addr & SLAB_MASK }
+
+/// Whether `addr` lies in the range slab chunks have ever been mapped in: what [[slab_holds]] asks
+/// first, two loads and no more for every block the host made outside it. The range is a bounding
+/// box, not a reservation, so the host maps its own blocks in the gaps between chunks: no free may
+/// take an answer of `true` here to mean a slab block.
+@inline
+@overflow(wrap)
+priv fn slab_in_range(addr: u64) -> bool {
+    let lo: u64 = rt_atomic_load_u64(root_at(ROOT_SLAB_LO), 0u64)
+    addr - lo < rt_atomic_load_u64(root_at(ROOT_SLAB_HI), 0u64) - lo
+}
+
+/// The bitmap that holds chunk `c`'s bit, or zero when none was mapped for its 4 TiB.
+@inline
+@overflow(wrap)
+priv fn slab_l2(c: u64) -> u64 { rt_atomic_load_u64(root_at(ROOT_SLAB_L1), ((c >> SLAB_L1_SHIFT) & (SLAB_L1_WORDS - 1u64)) << 3u64) }
+
+/// Chunk `c`'s bit's word in its bitmap `l2`, and the bit.
+@inline
+@overflow(wrap)
+priv fn slab_bit_at(c: u64) -> (u64, u64) {
+    let i: u64 = (c >> SLAB_CHUNK_SHIFT) & ((SLAB_L2_BYTES << 3u64) - 1u64);
+    ((i >> 6u64) << 3u64, 1u64 << (i & 63u64))
+}
+
+/// Whether `addr` is a block of a chunk this process mapped for a slab: inside the slab range and its
+/// chunk's bit set ([[slab_chunk_mark]]), which goes on only once the chunk's own `mmap` landed and
+/// clears before it goes back. A host mapping that landed between two chunks leaves no bit, so it
+/// is never read as a slab block; the radix is read, never the block.
+@inline
+@overflow(wrap)
+priv fn slab_holds(addr: u64) -> bool {
+    if !slab_in_range(addr) { return false }
+    let l2: u64 = slab_l2(addr)
+    if l2 == 0u64 { return false }
+    let (at, bit): (u64, u64) = slab_bit_at(addr);
+    (rt_atomic_load_u64(l2, at) & bit) != 0u64
+}
+
+/// The bitmap for chunk `c`'s 4 TiB ([[map_table_once]]).
+@overflow(trap)
+priv fn slab_l2_make(c: u64) -> u64 {
+    map_table_once(root_at(ROOT_SLAB_L1) + (((c >> SLAB_L1_SHIFT) & (SLAB_L1_WORDS - 1u64)) << 3u64), SLAB_L2_BYTES)
+}
+
+/// Widens the slab range to hold chunk `c` (`[c, c + SLAB_CHUNK_BYTES)`), before its bit goes on.
+/// `HI` widens first: [[slab_in_range]] loads `LO` and then `HI`, so a reader that saw the new
+/// `LO` against a stale `HI` would wrap `hi - lo` to ~2^64 and accept every address. Raising `HI`
+/// before lowering `LO` keeps `0 <= lo <= hi <= SLAB_VA_LIMIT` in every interleaving, so the two
+/// loads every free runs can never underflow.
+@overflow(trap)
+priv fn slab_range_widen(c: u64) {
+    loop (hi: u64 = rt_atomic_load_u64(root_at(ROOT_SLAB_HI), 0u64)) {
+        if hi >= c + SLAB_CHUNK_BYTES { break }
+        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(root_at(ROOT_SLAB_HI), hi, c + SLAB_CHUNK_BYTES, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won { break } else { continue(rt_atomic_load_u64(root_at(ROOT_SLAB_HI), 0u64)) }
+    }
+    loop (lo: u64 = rt_atomic_load_u64(root_at(ROOT_SLAB_LO), 0u64)) {
+        if lo != 0u64 && lo <= c { break }
+        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(root_at(ROOT_SLAB_LO), lo, c, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won { break } else { continue(rt_atomic_load_u64(root_at(ROOT_SLAB_LO), 0u64)) }
+    }
+}
+
+/// Sets or clears chunk `c`'s bit in bitmap `l2`: the thread whose own `mmap` won it sets it
+/// ([[slab_chunk_new]]) and the free that hands the chunk back clears it ([[slab_chunk_unmap]]), but
+/// one word's 64 chunks have 64 owners, so it moves with a compare-and-set.
+@overflow(trap)
+priv fn slab_chunk_mark(l2: u64, c: u64, mapped: bool) {
+    let (at, bit): (u64, u64) = slab_bit_at(c)
+    loop (old: u64 = rt_atomic_load_u64(l2, at)) {
+        let want: u64 = if mapped { old | bit } else { old & (bit ^ 0xFFFF_FFFF_FFFF_FFFFu64) }
+        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(l2 + at, old, want, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won { break } else { continue(rt_atomic_load_u64(l2, at)) }
+    }
+}
+
+/// Block `addr`'s index in slab `s` of class `k` (callers enforce `addr >= s + SLAB_HEADER`, `k < SLAB_ALL_CLASSES`).
+@inline(always)
+@overflow(wrap)
+priv fn slab_index(s: u64, addr: u64, k: u64) -> u64 { (addr - s - SLAB_HEADER) >> slab_shift(k) }
+
+/// Whether block `addr` of slab `s` sits on its owner's free list. The word is read atomically
+/// because another thread's free reads it too, before it trusts the bit.
+@inline
+@overflow(trap)
+priv fn slab_listed(s: u64, addr: u64, k: u64) -> bool {
+    if k >= SLAB_ALL_CLASSES || addr < s + SLAB_HEADER || addr - s >= SLAB_BYTES || ((addr - s - SLAB_HEADER) & (slab_block_bytes(k) - 1u64)) != 0u64 { return false }
+    let i: u64 = slab_index(s, addr, k);
+    (rt_atomic_load_u64(s, SLAB_BITS + ((i >> 6u64) << 3u64)) & (1u64 << (i & 63u64))) != 0u64
+}
+
+/// Whether `addr`, freed as a class `k` block, was already freed back to its own slab
+/// ([[slab_freed]]): a block of the slab range, past the slab's header, of a slab this thread owns
+/// of class `k`. Only the `BLOOD_RT_SCRUB=1` free path asks, since it reads the slab's header;
+/// the owner word is read first, atomically, so another thread's slab, whose words its owner
+/// writes unlocked, is never read past it.
+@cold
+@overflow(trap)
+priv fn slab_holds_listed(k: u64, addr: u64) -> bool {
+    if k >= SLAB_ALL_CLASSES || !slab_holds(addr) { return false }
+    let s: u64 = slab_of(addr)
+    addr - s >= SLAB_HEADER && slab_owned(s, tls_get(TLS_BUF_EXT)) && slab_class(s) == k && slab_freed(s, addr, k)
+}
+
+/// [[slab_cacheable]] for a slab class (`k < SLAB_ALL_CLASSES`: 16-, 32-, or 64-byte) with this
+/// thread's `TLS_BUF_EXT` already loaded; unlike [[slab_cacheable]], accepts [[SLAB_CLASS_BOX16]].
+@inline(always)
+@overflow(wrap)
+priv fn slab_cacheable_small(k: u64, addr: u64, table: u64) -> bool {
+    if !slab_holds(addr) { return true }
+    let s: u64 = slab_of(addr)
+    slab_owned(s, table) && !slab_foreign(s, addr, k)
+}
+
+/// Whether a `scrub` free of class `k` block `addr` may sit on this thread's buffer cache: a
+/// block outside the slab range may, and so may a class `k` block of a slab this thread owns.
+/// Every other slab block (another thread's, a released slab's, another class's) goes to
+/// [[slab_give]] instead: a released slab names no class, so the late free of one of its blocks
+/// traps `double_free` there rather than being cached and handed out again. The owner word is read
+/// atomically first, so no foreign slab's words are read.
+@inline
+@overflow(trap)
+priv fn slab_cacheable(k: u64, addr: u64) -> bool {
+    if !slab_holds(addr) { return true }
+    if k >= SLAB_CLASSES { return false }
+    let s: u64 = slab_of(addr)
+    slab_owned(s, tls_get(TLS_BUF_EXT)) && !slab_foreign(s, addr, k)
+}
+
+/// Whether block `addr` of slab `s` is already free: on its owner's list (`SLAB_BITS`) or freed by
+/// another thread (`SLAB_RFREED`). [[slab_mark]] checks both bits as it lists the block.
+@inline
+@overflow(trap)
+priv fn slab_freed(s: u64, addr: u64, k: u64) -> bool {
+    slab_listed(s, addr, k) || slab_remote_freed(s, addr, k)
+}
+
+/// Slab `s`'s class, read atomically: a free on any thread checks it before it knows the owner. A
+/// zeroed header reads `u64::MAX`, no class, so a 32-byte free into a released slab traps too.
+@inline(always)
+@overflow(wrap)
+priv fn slab_class(s: u64) -> u64 { rt_atomic_load_u64(s, SLAB_CLASS) - 1u64 }
+
+/// Makes slab `s` class `k`'s, stored as `k + 1` ([[SLAB_CLASS]]).
+@inline
+@overflow(trap)
+priv fn slab_set_class(s: u64, k: u64) { rt_atomic_store_u64(s, SLAB_CLASS, k + 1u64) }
+
+/// Whether slab `s`'s owner is the thread whose `%BufCacheExt` is `table`; no thread's table is
+/// below 8.
+@inline
+@overflow(trap)
+priv fn slab_owned(s: u64, table: u64) -> bool { table >= 8u64 && rt_atomic_load_u64(s, SLAB_OWNER) == table }
+
+/// Sets or clears block `addr`'s free-list bit. The owner is the word's only writer (a remote free
+/// only reads it, [[slab_listed]], and [[slab_abandon]] clears the owner before any other thread
+/// can free into the slab as its own), so a load and a store, not a locked read-modify-write, keep
+/// every bit. Both are atomic only because a remote free reads the word meanwhile; an acquire load
+/// and a release store are plain moves on x86-64.
+@inline(always)
+@overflow(trap)
+priv fn slab_mark(s: u64, addr: u64, k: u64, listed: bool) {
+    let i: u64 = slab_index(s, addr, k)
+    let off: u64 = (i / SLAB_RFREED_PER) << 3u64
+    let bit: u64 = 1u64 << (i % SLAB_RFREED_PER)
+    let word: u64 = rt_atomic_load_u64(s, SLAB_BITS + off)
+    // Both maps use the same index. Reuse the owner's word for the double-free check.
+    if listed && ((word | rt_atomic_load_u64(s, SLAB_RFREED + off)) & bit) != 0u64 { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+    rt_atomic_store_u64(s, SLAB_BITS + off, if listed { word | bit } else { word & (bit ^ 0xFFFF_FFFF_FFFF_FFFFu64) })
+}
+
+/// A fresh 1 MiB chunk, aligned to its size, wherever the host maps it, its header written and its
+/// bit on; zero when the host refuses one, it lands past `1 << 48`, or [[SLAB_CHUNKS]] are mapped
+/// already. Twice the bytes are asked for and the misaligned ends handed back, so no address is
+/// ever assumed: a chunk is exactly where this thread's own `mmap` put it.
+@overflow(trap)
+priv fn slab_chunk_new() -> u64 {
+    if std.os.target() is .Wasm { return 0u64 }
+    if rt_atomic_add_i64(root_at(ROOT_SLAB_LIVE), 0u64, 1) >= SLAB_CHUNKS.to_i64() {
+        let _ = rt_atomic_add_i64(root_at(ROOT_SLAB_LIVE), 0u64, -1)
+        return 0u64
+    }
+    let span: u64 = SLAB_CHUNK_BYTES << 1u64
+    if std.os.target() is .Windows {
+        let got: u64 = win_opt_ptr_raw(provide { std.rt.WinRtSys } {
+            std.rt.WinRtSys.virtual_alloc(std.Option.None, span, WIN_MEM_RESERVE, WIN_PAGE_NOACCESS)
+        })
+        if got == 0u64 {
+            let _ = rt_atomic_add_i64(root_at(ROOT_SLAB_LIVE), 0u64, -1)
+            return 0u64
+        }
+        let at: u64 = (got + SLAB_CHUNK_BYTES - 1u64) & SLAB_CHUNK_MASK
+        let committed: u64 = if at + SLAB_CHUNK_BYTES <= SLAB_VA_LIMIT {
+            win_opt_ptr_raw(provide { std.rt.WinRtSys } {
+                std.rt.WinRtSys.virtual_alloc(win_opt_ptr(at), SLAB_CHUNK_BYTES, WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
+            })
+        } else { 0u64 }
+        let l2: u64 = if committed != 0u64 { slab_l2_make(at) } else { 0u64 }
+        if l2 == 0u64 {
+            let _ = provide { std.rt.WinRtSys } { std.rt.WinRtSys.virtual_free(win_opt_ptr(got), 0u64, WIN_MEM_RELEASE) }
+            let _ = rt_atomic_add_i64(root_at(ROOT_SLAB_LIVE), 0u64, -1)
+            return 0u64
+        }
+        rt_store_u64(at, SLAB_CHUNK_RES_BASE, got)
+        rt_atomic_store_u64(at, 0u64, SLAB_CHUNK_SLABS)
+        slab_range_widen(at)
+        slab_chunk_mark(l2, at, true)
+        return at
+    }
+    let got: u64 = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(0u64, span, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
+    }
+    let at: u64 = if got == std.rt.MAP_FAILED { 0u64 } else { (got + SLAB_CHUNK_BYTES - 1u64) & SLAB_CHUNK_MASK }
+    if at != 0u64 {
+        provide { std.rt.RtSys } {
+            if at > got { let _ = std.rt.RtSys.munmap(got, at - got) }
+            if got + span > at + SLAB_CHUNK_BYTES { let _ = std.rt.RtSys.munmap(at + SLAB_CHUNK_BYTES, got + span - at - SLAB_CHUNK_BYTES) }
+        }
+    }
+    let l2: u64 = if at != 0u64 && at + SLAB_CHUNK_BYTES <= SLAB_VA_LIMIT { slab_l2_make(at) } else { 0u64 }
+    if l2 == 0u64 {
+        if at != 0u64 { let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(at, SLAB_CHUNK_BYTES) } }
+        let _ = rt_atomic_add_i64(root_at(ROOT_SLAB_LIVE), 0u64, -1)
+        return 0u64
+    }
+    rt_atomic_store_u64(at, 0u64, SLAB_CHUNK_SLABS)
+    slab_range_widen(at)
+    slab_chunk_mark(l2, at, true)
+    at
+}
+
+/// Counts `n` of chunk `c`'s slabs gone back, and hands the chunk back when that was the last.
+@overflow(trap)
+priv fn slab_chunk_drop(c: u64, n: u64) {
+    if rt_atomic_add_i64(c, 0u64, 0 - n.to_i64()) == n.to_i64() { slab_chunk_unmap(c, rt_scrub_enabled()) }
+}
+
+/// Hands chunk `c`, every slab of which went back, its whole 1 MiB back to the host: the mapping
+/// goes, so a run of threads (a fresh one per `par_map` wave) never holds more than it uses. Nothing
+/// reads `c` after this: its count reached zero, so no slab of it is out, and whoever's cursor still
+/// pointed into it has already stopped at the limit that held its slabs.
+///
+/// A plain run gives the range back, so a block of `c` freed after that — a double free, or a use
+/// after free — is not this process's to catch: its bit clears first, and the address faults or
+/// names a block of the next chunk the host maps there ([[slab_foreign]] reads a live header).
+/// Under `scrub` the mapping stays for good, and so does the header a late free reads: that free
+/// traps `double_free` instead of faulting, and the address is never handed out again, so no stale
+/// pointer can land on a live slab. `MADV_DONTNEED` would free the pages but not the VMA (every slab
+/// already advised theirs on the way back where host pages fit in [[SLAB_BYTES]]), and `mprotect(PROT_NONE)` would keep the VMA and turn
+/// that trap into a `SIGSEGV`; [[SLAB_CHUNKS]] keeps the permanent set under the host's VMA limit.
+@overflow(trap)
+priv fn slab_chunk_unmap(c: u64, scrub: bool) {
+    if scrub { return () }
+    slab_chunk_mark(slab_l2(c), c, false)
+    if std.os.target() is .Windows {
+        let res_base: u64 = rt_load_u64(c, SLAB_CHUNK_RES_BASE)
+        provide { std.rt.WinRtSys } { let _ = std.rt.WinRtSys.virtual_free(win_opt_ptr(res_base), 0u64, WIN_MEM_RELEASE) }
+    } else if !(std.os.target() is .Wasm) {
+        provide { std.rt.RtSys } { let _ = std.rt.RtSys.munmap(c, SLAB_CHUNK_BYTES) }
+    }
+    let _ = rt_atomic_add_i64(root_at(ROOT_SLAB_LIVE), 0u64, -1)
+}
+
+/// The [[SLAB_SPENT_AT]] word of a thread the host refused a chunk: it carves from the host from
+/// then on, and never pays another failing `mmap` per slab.
+pub const SLAB_SPENT: u64 = 1u64;
+
+/// Claims a chunk for `table`'s thread; false when none could be had. A host that refuses the
+/// `mmap` spends the thread's chances for good ([[SLAB_SPENT]]); a full set of [[SLAB_CHUNKS]] spends
+/// nothing, since another thread's chunk may go back meanwhile.
+@cold
+@overflow(trap)
+priv fn slab_chunk_claim(table: u64) -> bool {
+    if rt_load_u64(table, SLAB_SPENT_AT) == SLAB_SPENT { return false }
+    let full: bool = rt_atomic_load_u64(root_at(ROOT_SLAB_LIVE), 0u64) >= SLAB_CHUNKS
+    let at: u64 = if full { 0u64 } else { slab_chunk_new() }
+    if at == 0u64 {
+        if !full { rt_store_u64(table, SLAB_SPENT_AT, SLAB_SPENT) }
+        false
+    } else {
+        rt_store_u64(table, SLAB_CURSOR_AT, at + SLAB_BYTES)
+        rt_store_u64(table, SLAB_LIMIT_AT, at + SLAB_CHUNK_BYTES)
+        true
+    }
+}
+
+/// A slab for `table`'s thread: one it kept, else its chunk's next, else a new chunk's first; zero
+/// when no chunk could be had. A chunk a thread filled is given back whole ([[slab_chunk_unmap]]),
+/// so its next one is new, and the only cursor left is one whose chunk has slabs still out: asking
+/// the host for this process's pid here (a syscall since glibc 2.25) bought nothing a cursor inside
+/// its own limit did not already say. A `fork()` copies the cursor and the chunk with it, so a child
+/// keeps carving the chunk it inherited, on its own copy of every page, and takes a fresh chunk when
+/// that one runs out.
+@overflow(trap)
+priv fn slab_page(table: u64) -> u64 {
+    let kept: u64 = rt_load_u64(table, SLAB_KEPT_AT)
+    if kept != 0u64 {
+        rt_store_u64(table, SLAB_KEPT_AT, rt_load_u64(kept, SLAB_NEXT))
+        rt_store_u64(table, SLAB_KEPT_N_AT, rt_load_u64(table, SLAB_KEPT_N_AT) - 1u64)
+        rt_prof_retain_slab_kept(-1)
+        kept
+    } else {
+        let cur: u64 = rt_load_u64(table, SLAB_CURSOR_AT)
+        let mine: bool = cur != 0u64 && cur < rt_load_u64(table, SLAB_LIMIT_AT)
+        if mine || slab_chunk_claim(table) {
+            let at: u64 = rt_load_u64(table, SLAB_CURSOR_AT)
+            rt_store_u64(table, SLAB_CURSOR_AT, at + SLAB_BYTES)
+            rt_store_u64(table, SLAB_OWNED_AT, rt_load_u64(table, SLAB_OWNED_AT) + 1u64)
+            at
+        } else { 0u64 }
+    }
+}
+
+/// Whether releasing a single [[SLAB_BYTES]] slab at `addr` can safely advise or reset its OS
+/// pages without crossing into an adjacent live slab. Fails closed when `addr` is null or
+/// `page_size` is zero, not a power of two, larger than [[SLAB_BYTES]] (such as 64 KiB Linux arm64
+/// pages, where `madvise(MADV_DONTNEED)` rounds up and would zero sibling slabs), or misaligned.
+@overflow(trap)
+priv fn slab_can_madvise(addr: u64, page_size: u64) -> bool {
+    addr != 0u64
+        && page_size != 0u64
+        && (page_size & (page_size - 1u64)) == 0u64
+        && page_size <= SLAB_BYTES
+        && (addr & (page_size - 1u64)) == 0u64
+}
+
+/// Hands slab `s`, which no block of is out, back to the host: its class word first, so the header
+/// a late free reads names no class on a host that keeps the page's bytes (`MADV_FREE_REUSABLE`
+/// does, `MADV_DONTNEED` does not), then its owner, so no thread reads the slab as one of its own
+/// ([[slab_owned]]) where the host keeps the page, then its pages, then its count in its chunk, so
+/// the chunk is never unmapped under a slab still being given back.
+///
+/// When [[slab_can_madvise]] is false (for example 64 KiB Linux arm64 pages or an unknown page
+/// size), per-slab `madvise` / `MEM_RESET` is skipped so adjacent live slabs sharing the OS page
+/// are never discarded; the 1 MiB chunk is still reclaimed by [[slab_chunk_unmap]], and the
+/// cleared class and owner words keep late frees trapping `double_free`.
+@cold
+@overflow(trap)
+priv fn slab_release(s: u64) {
+    rt_atomic_store_u64(s, SLAB_CLASS, 0u64)
+    rt_atomic_store_u64(s, SLAB_OWNER, 0u64)
+    let c: u64 = s & SLAB_CHUNK_MASK
+    if !rt_scrub_enabled() && !(std.os.target() is .Wasm) {
+        let (_, last): (u64, bool) = std.rt.atomic_cas_at<u64>(c, 1u64, 0u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if last { slab_chunk_unmap(c, false); return () }
+    }
+    if std.os.target() is .Windows {
+        if slab_can_madvise(s, rt_page_bytes()) {
+            provide { std.rt.WinRtSys } {
+                let _ = std.rt.WinRtSys.virtual_alloc(win_opt_ptr(s), SLAB_BYTES, WIN_MEM_RESET, WIN_PAGE_READWRITE)
+            }
+        }
+    } else if !(std.os.target() is .Wasm) {
+        if slab_can_madvise(s, rt_page_bytes()) {
+            provide { std.rt.RtSys } { let _ = std.rt.RtSys.madvise(s, SLAB_BYTES, SLAB_MADV_RELEASE); }
+        }
+    }
+    slab_chunk_drop(c, 1u64)
+}
+
+/// Decrements `SLAB_OWNED_AT` saturating at zero so synthetic scratch tables or direct test calls
+/// to [[slab_abandon]] (not carved via [[slab_page]]) cannot underflow.
+@inline
+@overflow(trap)
+priv fn slab_owned_dec(table: u64) {
+    let o: u64 = rt_load_u64(table, SLAB_OWNED_AT)
+    if o > 0u64 { rt_store_u64(table, SLAB_OWNED_AT, o - 1u64) }
+}
+
+/// Kept-slab cap for `table`'s thread: [[SLAB_KEEP_WORKER]] on a persistent pool worker, else
+/// `SLAB_OWNED_AT / 4` clamped to `[[SLAB_KEEP]]..=[[SLAB_KEEP_MAX]]` (4..=64 MiB).
+@inline
+@overflow(trap)
+priv fn slab_keep_limit(table: u64) -> u64 {
+    if (tls_get(TLS_FLAGS) & POOL_WORKER_BIT) != 0u64 {
+        SLAB_KEEP_WORKER
+    } else {
+        let prop: u64 = rt_load_u64(table, SLAB_OWNED_AT) >> 2u64
+        if prop <= SLAB_KEEP { SLAB_KEEP } else if prop >= SLAB_KEEP_MAX { SLAB_KEEP_MAX } else { prop }
+    }
+}
+
+/// The owner's slab `s` every block of which came back: admitted to `SLAB_KEPT` while fewer than
+/// [[slab_keep_limit]] slabs are kept (4..=64 MiB admission cap on non-workers,
+/// [[SLAB_KEEP_WORKER]] on persistent pool workers), else handed back (already-kept slabs stay
+/// cached for reuse until popped, trimmed, or flushed via [[slab_abandon_all]]).
+@cold
+@overflow(trap)
+priv fn slab_retire(table: u64, s: u64, k: u64, scrub: bool) {
+    let n: u64 = rt_load_u64(table, SLAB_KEPT_N_AT)
+    if n < slab_keep_limit(table) {
+        rt_store_u64(s, SLAB_NEXT, rt_load_u64(table, SLAB_KEPT_AT))
+        rt_store_u64(table, SLAB_KEPT_AT, s)
+        rt_store_u64(table, SLAB_KEPT_N_AT, n + 1u64)
+        rt_prof_retain_slab_kept(1)
+    } else {
+        slab_check_listed(s, k, scrub)
+        slab_owned_dec(table)
+        slab_release(s)
+    }
+}
+
+/// Empties slab `s`: no block out, none listed, all of it ahead of the bump.
+@overflow(trap)
+priv fn slab_clear(s: u64) {
+    rt_store_u64(s, SLAB_OUT, 0u64)
+    rt_store_u64(s, SLAB_FREE, 0u64)
+    rt_store_u64(s, SLAB_BUMP, SLAB_HEADER)
+    rt_atomic_store_u64(s, SLAB_REMOTE, 0u64)
+    for w: u64 in 0..SLAB_BITS_WORDS { rt_atomic_store_u64(s, SLAB_BITS + (w << 3u64), 0u64); rt_atomic_store_u64(s, SLAB_RFREED + (w << 3u64), 0u64) }
+}
+
+/// Marks block `addr` of slab `s` freed off its owner's list with one compare-and-set, answering
+/// whether it was already free: by another thread, or by its owner (its listed bit). One
+/// compare-and-set both asks and sets, so two threads freeing the same block never both read it
+/// free, and a second free leaves the word as it found it instead of carrying its bit into the next
+/// block's (an add did, so a third free of one block read it free again and counted it empty).
+@overflow(trap)
+priv fn slab_mark_remote(s: u64, addr: u64, k: u64) -> bool {
+    let i: u64 = slab_index(s, addr, k)
+    slab_set_bit(s, SLAB_RFREED + ((i / SLAB_RFREED_PER) << 3u64), 1u64 << (i % SLAB_RFREED_PER))
+}
+
+/// Sets `bit` in the word at `s + at`, answering whether it was already set: the word is read, its
+/// bit or'd in, and the compare-and-set retried until it lands, so of two threads setting one bit
+/// only one reads it clear and no bit ever reaches its neighbour.
+@overflow(trap)
+priv fn slab_set_bit(s: u64, at: u64, bit: u64) -> bool {
+    loop (old: u64 = rt_atomic_load_u64(s, at)) {
+        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(s + at, old, old | bit, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won { break (old & bit) != 0u64 } else { continue(rt_atomic_load_u64(s, at)) }
+    }
+}
+
+/// Whether block `addr` of slab `s` was freed off its owner's list (set on every free, any mode).
+@overflow(trap)
+priv fn slab_remote_freed(s: u64, addr: u64, k: u64) -> bool {
+    let i: u64 = slab_index(s, addr, k);
+    (rt_atomic_load_u64(s, SLAB_RFREED + ((i / SLAB_RFREED_PER) << 3u64)) & (1u64 << (i % SLAB_RFREED_PER))) != 0u64
+}
+
+/// Under `scrub`, traps `use_after_free` when a block on slab `s`'s free list (class `k`) was
+/// written since its free: [[slab_clear]] is about to forget the list, and with it the evidence.
+/// The walk stops after the most blocks a slab holds.
+@cold
+@overflow(trap)
+priv fn slab_check_listed(s: u64, k: u64, scrub: bool) {
+    if scrub {
+        loop (b: u64 = rt_load_u64(s, SLAB_FREE), left: u64 = SLAB_BYTES >> 4u64) {
+            if b == 0u64 || left == 0u64 { break }
+            else if !slab_block_intact(s, b, k) { rt_trap(TRAP_USE_AFTER_FREE, 0u64); break }
+            else { continue(cache_next(b), left - 1u64) }
+        }
+    }
+}
+
+/// A new empty slab of class `k` owned by `table`'s thread, or zero when none could be had. A
+/// kept slab's free list is checked under its old class before it is reset; a never-used one has none.
+/// The owner word is published last, with release, so a thread that reads it sees the slab whole:
+/// its class and its zeroed remote count.
+@cold
+@overflow(trap)
+priv fn slab_fresh(table: u64, k: u64, scrub: bool) -> u64 {
+    let s: u64 = slab_page(table)
+    if s != 0u64 {
+        slab_check_listed(s, slab_class(s), scrub)
+        slab_set_class(s, k)
+        rt_store_u64(s, SLAB_LIST, SLAB_CUR)
+        rt_store_u64(s, SLAB_PREV, 0u64)
+        rt_store_u64(s, SLAB_NEXT, 0u64)
+        slab_clear(s)
+        rt_atomic_store_u64(s, SLAB_OWNER, table)
+    }
+    s
+}
+
+/// Whether every block slab `s` handed out has come back, by its owner's frees or another's.
+@inline
+@overflow(trap)
+priv fn slab_empty(s: u64) -> bool { rt_load_u64(s, SLAB_OUT) == rt_atomic_load_u64(s, SLAB_REMOTE) }
+
+/// Puts slab `s` at the head of class `k`'s ring `list`.
+@overflow(trap)
+priv fn ring_push(table: u64, k: u64, list: u64, s: u64) {
+    let cell: u64 = slab_cell(k, list)
+    let head: u64 = rt_load_u64(table, cell)
+    if head == 0u64 {
+        rt_store_u64(s, SLAB_PREV, s)
+        rt_store_u64(s, SLAB_NEXT, s)
+    } else {
+        let tail: u64 = rt_load_u64(head, SLAB_PREV)
+        rt_store_u64(s, SLAB_PREV, tail)
+        rt_store_u64(s, SLAB_NEXT, head)
+        rt_store_u64(tail, SLAB_NEXT, s)
+        rt_store_u64(head, SLAB_PREV, s)
+    }
+    rt_store_u64(s, SLAB_LIST, list)
+    rt_store_u64(table, cell, s)
+}
+
+/// Takes slab `s` off class `k`'s ring `list`.
+@overflow(trap)
+priv fn ring_unlink(table: u64, k: u64, list: u64, s: u64) {
+    let cell: u64 = slab_cell(k, list)
+    let next: u64 = rt_load_u64(s, SLAB_NEXT)
+    if next == s { rt_store_u64(table, cell, 0u64) } else {
+        let prev: u64 = rt_load_u64(s, SLAB_PREV)
+        rt_store_u64(prev, SLAB_NEXT, next)
+        rt_store_u64(next, SLAB_PREV, prev)
+        if rt_load_u64(table, cell) == s { rt_store_u64(table, cell, next) }
+    }
+    rt_store_u64(s, SLAB_LIST, SLAB_CUR)
+}
+
+/// A listed block of slab `s` untouched since its free: listed, linked to zero or to a distinct
+/// grid-aligned block of the same slab, and `0xDD` past its link word. Listed first: an address
+/// no slab of this thread holds (or an off-grid pointer near the slab end) is not read at all.
+@cold
+@overflow(trap)
+priv fn slab_block_intact(s: u64, addr: u64, k: u64) -> bool {
+    if !slab_listed(s, addr, k) { false } else {
+        let next: u64 = cache_next(addr)
+        let sz: u64 = slab_block_bytes(k)
+        let mask: u64 = sz - 1u64
+        let next_ok: bool = next == 0u64
+            || (slab_of(next) == s && next != addr && next >= s + SLAB_HEADER && ((next - s - SLAB_HEADER) & mask) == 0u64)
+        next_ok && scrub_intact(addr, 8u64, sz)
+    }
+}
+
+/// One block from slab `s` of class `k`: the first on its free list, else the first never handed
+/// out, else zero when it is full. Under `scrub` a listed block must read as its free left it.
+/// Its sums wrap: the bump stays at most [[SLAB_BYTES]] and the count at most a slab's blocks, so
+/// no trap could fire, and every carve paid three.
+@inline(always)
+@overflow(wrap)
+priv fn slab_pop(s: u64, k: u64, scrub: bool) -> u64 {
+    let free: u64 = rt_load_u64(s, SLAB_FREE)
+    if free != 0u64 {
+        if scrub && !slab_block_intact(s, free, k) { rt_trap(TRAP_USE_AFTER_FREE, 0u64) }
+        rt_store_u64(s, SLAB_FREE, cache_next(free))
+        rt_store_u64(free, 0u64, 0u64)
+        slab_mark(s, free, k, false)
+        rt_store_u64(s, SLAB_OUT, rt_load_u64(s, SLAB_OUT) + 1u64)
+        free
+    } else {
+        let at: u64 = rt_load_u64(s, SLAB_BUMP)
+        let step: u64 = slab_block_bytes(k)
+        if at + step > SLAB_BYTES { 0u64 } else {
+            rt_store_u64(s, SLAB_BUMP, at + step)
+            rt_store_u64(s, SLAB_OUT, rt_load_u64(s, SLAB_OUT) + 1u64)
+            s + at
+        }
+    }
+}
+
+/// The first of class `k`'s filled slabs, among the next [[SLAB_SCAN]], every block of which came
+/// back; zero when none did, and the ring then starts the next look where this one stopped.
+@overflow(trap)
+priv fn slab_find_empty(table: u64, k: u64) -> u64 {
+    let cell: u64 = slab_cell(k, SLAB_FULL)
+    let head: u64 = rt_load_u64(table, cell)
+    if head == 0u64 { 0u64 } else {
+        loop (s: u64 = head, left: u64 = SLAB_SCAN) {
+            if left == 0u64 { rt_store_u64(table, cell, s); break 0u64 }
+            else if slab_empty(s) { break s }
+            else {
+                let next: u64 = rt_load_u64(s, SLAB_NEXT)
+                if next == head { break 0u64 } else { continue(next, left - 1u64) }
+            }
+        }
+    }
+}
+
+/// The slab class `k` carves from next: one with listed blocks, else a filled one all of whose
+/// blocks came back, else a new slab; zero when none could be had. Under `scrub` a slab's listed
+/// blocks are checked before a reset forgets them.
+@cold
+@overflow(trap)
+priv fn slab_next(table: u64, k: u64, scrub: bool) -> u64 {
+    let avail: u64 = rt_load_u64(table, slab_cell(k, SLAB_AVAIL))
+    if avail != 0u64 {
+        ring_unlink(table, k, SLAB_AVAIL, avail)
+        if slab_empty(avail) { slab_check_listed(avail, k, scrub); slab_clear(avail) }
+        avail
+    } else {
+        let empty: u64 = slab_find_empty(table, k)
+        if empty != 0u64 {
+            ring_unlink(table, k, SLAB_FULL, empty)
+            slab_check_listed(empty, k, scrub)
+            slab_clear(empty)
+            empty
+        } else { slab_fresh(table, k, scrub) }
+    }
+}
+
+/// Cold refill arm of [[slab_take]] when no current slab exists or its last block was carved.
+@cold
+@overflow(trap)
+priv fn slab_take_refill(table: u64, cur: u64, k: u64, scrub: bool) -> u64 {
+    if cur != 0 {
+        rt_store_u64(table, slab_cell(k, SLAB_CUR), 0)
+        ring_push(table, k, SLAB_FULL, cur)
+    }
+    let next: u64 = slab_next(table, k, scrub)
+    rt_store_u64(table, slab_cell(k, SLAB_CUR), next)
+    if next == 0u64 { 0u64 } else { slab_pop(next, k, scrub) }
+}
+
+/// Cold first-use or scrubbed arm of [[slab_take]], tail-called so the fast path has no
+/// non-tail calls and never spills callee-saved registers.
+@cold
+@overflow(trap)
+priv fn slab_take_cold(k: u64, scrub: bool) -> u64 {
+    let table: u64 = cache_ext()
+    let cur: u64 = rt_load_u64(table, slab_cell(k, SLAB_CUR))
+    if cur != 0u64 {
+        let got: u64 = slab_pop(cur, k, scrub)
+        if got != 0u64 { return got }
+    }
+    slab_take_refill(table, cur, k, scrub)
+}
+
+/// A fresh block of class `k < SLAB_ALL_CLASSES` (16-, 32-, or 64-byte) from this thread's current
+/// slab, which moves to the filled ring once it has no block left; zero when no slab could be had.
+@inline
+@overflow(trap)
+priv fn slab_take(k: u64, scrub: bool) -> u64 {
+    if scrub { return slab_take_cold(k, true) }
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    if table < 8u64 { return slab_take_cold(k, false) }
+    let cur: u64 = rt_load_u64(table, slab_cell(k, SLAB_CUR))
+    if cur != 0u64 {
+        let got: u64 = slab_pop(cur, k, false)
+        if got != 0u64 { return got }
+    }
+    slab_take_refill(table, cur, k, false)
+}
+
+/// Whether a free of `addr` as a class `k` block names none of slab `s`'s: off its block grid,
+/// or on a slab that names another class. A released slab's header names no class, so a late free of
+/// one of its blocks lands here, and the check that opens [[slab_give]] traps it while the chunk is
+/// the process's: a plain run gives one back, leaving no header to read ([[slab_chunk_unmap]]).
+/// `@inline(always)` keeps this two-line helper inline inside [[buf_free_bytes]] (through
+/// [[cache_give_small]]) in non-LTO builds so LLVM can shrink-wrap the callee-saved prologue off the
+/// fast path.
+@inline(always)
+@overflow(trap)
+priv fn slab_foreign(s: u64, addr: u64, k: u64) -> bool {
+    let off: u64 = std.u64.wrapping_sub(addr, s)
+    off < SLAB_HEADER || ((off - SLAB_HEADER) & (slab_block_bytes(k) - 1u64)) != 0u64 || slab_class(s) != k
+}
+
+/// Returns slab block `addr` of class `k` to its slab: onto the owner's free list when this
+/// thread owns it, else counted in `SLAB_REMOTE`. A block that is not one of the slab's own, of
+/// another class, or already free traps `double_free` on any run that can still read its header,
+/// which is every run until its chunk goes back to the host ([[slab_chunk_unmap]]). The count is
+/// what hands a slab's pages back, so one block freed twice must never count it empty a block early.
+/// Once the count is up nothing reads the header but the free that owns [[slab_release]]: a peer's
+/// free that counted earlier may be between its count and its return, and its slab's pages may
+/// already be the host's.
+@inline
+@overflow(trap)
+priv fn slab_give(k: u64, addr: u64, scrub: bool) {
+    let s: u64 = slab_of(addr)
+    if slab_foreign(s, addr, k) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    if slab_owned(s, table) { slab_give_own(table, s, k, addr, scrub) }
+    else {
+        if slab_give_remote_freed(s, addr, k) || slab_mark_remote(s, addr, k) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+        // Dekker pair with `slab_give_own` and `cache_drain_batch_small`: publish `SLAB_RFREED` before re-checking `SLAB_BITS`
+        // so a racing owner+remote double-free cannot both miss and fire `slab_empty` 1 block early.
+        std.sync.fence(std.sync.Ordering.SeqCst)
+        if slab_listed(s, addr, k) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+        if scrub { rt_scrub_fill(addr, slab_block_bytes(k)) }
+        let prev: i64 = rt_atomic_add_i64(s, SLAB_REMOTE, 1)
+        if prev == -1 { slab_release(s) }
+    }
+}
+
+/// Whether a free of block `addr` from another thread is a double free, setting its [[SLAB_RFREED]]
+/// bit when it is the block's first: its owner listed it ([[SLAB_BITS]]) or a thread freed it. Either
+/// way it never counts into `SLAB_REMOTE` twice, and scrubbing it would overwrite the owner's link.
+@inline
+@overflow(trap)
+priv fn slab_give_remote_freed(s: u64, addr: u64, k: u64) -> bool { slab_listed(s, addr, k) || slab_remote_freed(s, addr, k) }
+
+/// The owner's free of block `addr` into slab `s`: listed (a listed block traps `double_free`),
+/// and the slab is retired ([[slab_retire]]) once every block is back, or goes onto the ring the
+/// next carve looks at first once it has one listed.
+@inline(always)
+@overflow(trap)
+priv fn slab_give_own(table: u64, s: u64, k: u64, addr: u64, scrub: bool) {
+    let out: u64 = rt_load_u64(s, SLAB_OUT)
+    if out == 0u64 || addr - s >= rt_load_u64(s, SLAB_BUMP) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+    slab_mark(s, addr, k, true)
+    // Dekker pair with `slab_give`: publish `SLAB_BITS` before re-checking `SLAB_RFREED`.
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    if slab_remote_freed(s, addr, k) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+    if scrub { rt_scrub_range(addr, 8u64, slab_block_bytes(k)) }
+    rt_store_u64(addr, 0u64, cache_encode_link(addr, rt_load_u64(s, SLAB_FREE)))
+    rt_store_u64(s, SLAB_FREE, addr)
+    rt_store_u64(s, SLAB_OUT, out - 1u64)
+    let list: u64 = rt_load_u64(s, SLAB_LIST)
+    if list != SLAB_CUR {
+        if slab_empty(s) {
+            ring_unlink(table, k, list, s)
+            slab_retire(table, s, k, scrub)
+        } else if list == SLAB_FULL {
+            ring_unlink(table, k, SLAB_FULL, s)
+            ring_push(table, k, SLAB_AVAIL, s)
+        }
+    }
+}
+
+/// Commits a contiguous run of `cnt` blocks from owner slab `s` (already marked in `SLAB_BITS` and
+/// verified absent from `SLAB_RFREED` after a `SeqCst` Dekker fence), updating `SLAB_FREE`,
+/// `SLAB_OUT`, and `s`'s ring/retire state once for the run.
+@inline(always)
+@overflow(trap)
+priv fn slab_finish_own_run(table: u64, s: u64, k: u64, free_head: u64, cnt: u64) {
+    let out: u64 = rt_load_u64(s, SLAB_OUT)
+    if out < cnt { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+    rt_store_u64(s, SLAB_FREE, free_head)
+    rt_store_u64(s, SLAB_OUT, out - cnt)
+    let list: u64 = rt_load_u64(s, SLAB_LIST)
+    if list != SLAB_CUR {
+        if slab_empty(s) {
+            ring_unlink(table, k, list, s)
+            slab_retire(table, s, k, false)
+        } else if list == SLAB_FULL {
+            ring_unlink(table, k, SLAB_FULL, s)
+            ring_push(table, k, SLAB_AVAIL, s)
+        }
+    }
+}
+
+/// Gives up slab `s`: ownerless, so every later free counts `SLAB_REMOTE` up from minus the blocks
+/// still out, and the free that reaches zero hands it to the host (this call, when none is out).
+/// The owner word is cleared before the count moves, and the count's add is this call's last
+/// touch of the slab: no free can reach zero before it, and a peer's free may release the pages
+/// right after it. The add is acquire-release, so every store the owner made, plain ones too,
+/// happens before that peer's release. A peer's free never writes the owner word, and its owner
+/// check answers no on either side of the clear, since its table is not this thread's.
+@overflow(trap)
+priv fn slab_abandon(s: u64) {
+    slab_check_listed(s, slab_class(s), rt_scrub_enabled())
+    let out: u64 = rt_load_u64(s, SLAB_OUT)
+    rt_atomic_store_u64(s, SLAB_OWNER, 0u64)
+    if rt_atomic_add_i64(s, SLAB_REMOTE, 0 - out.to_i64()) == out.to_i64() {
+        slab_release(s)
+    } else {
+        // Live blocks stay out of an ownerless slab: their frees land on threads that are not this
+        // slab's owner, so no one may splice them into a TLS free list. Latching here covers a
+        // single-threaded run (`BLOOD_THREADS=1`), where no worker ever spawned.
+        rt_latch_slow_free()
+    }
+}
+
+/// Abandons every slab on class `k`'s ring `list`, reading each one's neighbour first: an
+/// abandoned slab may go back to the host at once.
+@overflow(trap)
+priv fn slab_abandon_ring(table: u64, k: u64, list: u64) {
+    let cell: u64 = slab_cell(k, list)
+    let head: u64 = rt_load_u64(table, cell)
+    rt_store_u64(table, cell, 0u64)
+    if head != 0u64 {
+        loop (s: u64 = head) {
+            let next: u64 = rt_load_u64(s, SLAB_NEXT)
+            slab_abandon(s)
+            slab_owned_dec(table)
+            if next == head { break } else { continue(next) }
+        }
+    }
+}
+
+/// Abandons filled slabs (so producer-consumer slabs freed by another thread release immediately
+/// or on the last remote free without pinning RSS) and trims `SLAB_KEPT` down to `keep_max`.
+@overflow(trap)
+priv fn slab_trim_pool(table: u64, keep_max: u64) {
+    let scrub: bool = rt_scrub_enabled()
+    box_flush_16(scrub)
+    for k: u64 in 0..SLAB_ALL_CLASSES { slab_abandon_ring(table, k, SLAB_FULL) }
+    let kept_before: u64 = rt_load_u64(table, SLAB_KEPT_N_AT)
+    loop (n: u64 = kept_before) {
+        if n <= keep_max { break }
+        let s: u64 = rt_load_u64(table, SLAB_KEPT_AT)
+        if s == 0u64 { rt_store_u64(table, SLAB_KEPT_N_AT, 0u64); break }
+        rt_store_u64(table, SLAB_KEPT_AT, rt_load_u64(s, SLAB_NEXT))
+        rt_store_u64(table, SLAB_KEPT_N_AT, n - 1u64)
+        slab_check_listed(s, slab_class(s), scrub)
+        slab_owned_dec(table)
+        slab_release(s)
+        continue(n - 1u64)
+    }
+    let kept_after: u64 = rt_load_u64(table, SLAB_KEPT_N_AT)
+    if kept_before > kept_after { rt_prof_retain_slab_kept(-((kept_before - kept_after).to_i64())) }
+}
+
+/// Abandons every slab `table`'s thread owns and hands back the slabs it kept and its chunk's
+/// slabs it never took, for a thread that is ending or flushing: its slab words end zero.
+@overflow(trap)
+priv fn slab_abandon_all(table: u64) {
+    let scrub: bool = rt_scrub_enabled()
+    box_flush_stash_16(table, scrub)
+    for k: u64 in 0..SLAB_ALL_CLASSES {
+        let cur: u64 = rt_load_u64(table, slab_cell(k, SLAB_CUR))
+        rt_store_u64(table, slab_cell(k, SLAB_CUR), 0)
+        if cur != 0 {
+            slab_owned_dec(table)
+            slab_abandon(cur)
+        }
+        slab_abandon_ring(table, k, SLAB_AVAIL)
+        slab_abandon_ring(table, k, SLAB_FULL)
+    }
+    // Detach the kept list and clear owned count before walking so a caught scrub trap never
+    // leaves freed or corrupt slabs reachable on a repeat flush.
+    let kept = rt_load_u64(table, SLAB_KEPT_AT)
+    let kept_n = rt_load_u64(table, SLAB_KEPT_N_AT)
+    rt_store_u64(table, SLAB_KEPT_AT, 0)
+    rt_store_u64(table, SLAB_KEPT_N_AT, 0)
+    rt_store_u64(table, SLAB_OWNED_AT, 0)
+    if kept_n > 0 { rt_prof_retain_slab_kept(-(kept_n.to_i64())) }
+    loop (s = kept) {
+        if s == 0 { break } else {
+            let next = rt_load_u64(s, SLAB_NEXT)
+            slab_check_listed(s, slab_class(s), scrub)
+            slab_release(s)
+            continue(next)
+        }
+    }
+    let cur = rt_load_u64(table, SLAB_CURSOR_AT)
+    let limit = rt_load_u64(table, SLAB_LIMIT_AT)
+    rt_store_u64(table, SLAB_CURSOR_AT, 0)
+    rt_store_u64(table, SLAB_LIMIT_AT, 0)
+    rt_store_u64(table, SLAB_SPENT_AT, 0)
+    if cur != 0 && cur < limit {
+        slab_chunk_drop(cur & SLAB_CHUNK_MASK, (limit - cur) / SLAB_BYTES)
+    }
+}
+

@@ -1,0 +1,419 @@
+/// Nominal layout hashing, structural glue keys, BLAKE3 key derivation, sanitized labels, and
+/// unit glue-tag caching (`GLUE_LABEL_MAX_BYTES` and `TYPE_GLUE_DOMAIN` stay in `llvm_unit_rt.blood`).
+namespace compiler;
+
+/// Whether `memo.syms.nominal_layouts` can be borrowed directly without recomputing from `m`.
+priv fn unit_layouts_ready(m: BirModule, memo: EmitMemo) -> bool {
+    memo.syms.nominal_layouts.len() > 0 || memo.syms.nominal_layouts_ready || (m.structs.len() == 0 && m.enums.len() == 0)
+}
+
+priv fn glue_nominal_hex(m: BirModule, layouts: Map<u32, LayoutHash>, def: u32, digits: u64) -> str {
+    if layouts.get_cloned(def) is Option.Some(lh) { return layout_hex(lh, digits) }
+    nominal_hex(m, def, digits)
+}
+
+pub fn populate_nominal_layouts(m: BirModule, mut memo: EmitMemo) {
+    if memo.mode is LlvmEmitMode.Unit {
+        if memo.glue_tags.len() > 0 { memo.glue_tags.clear() }
+        if memo.syms.nominal_layouts_ready { return }
+        if m.structs.len() > 0 || m.enums.len() > 0 {
+            memo.syms.nominal_layouts = compute_nominal_layouts(layout_env_from_module(m))
+            if memo.syms.nominal_def_labels.len() > 0 {
+                for def in memo.syms.nominal_def_labels.keys_view() {
+                    if memo.syms.nominal_def_labels.get_view(def) is Option.Some(lbl)
+                        && memo.syms.nominal_layouts.get_cloned(def) is Option.Some(lh)
+                    {
+                        record_nominal_label(mut memo.syms.nominal_labels, lh, lbl)
+                    }
+                }
+            }
+        } else {
+            memo.syms.nominal_layouts.clear()
+        }
+        memo.syms.nominal_layouts_ready = true
+        memo.syms.nominal_def_labels_dirty = false
+    }
+}
+
+pub fn push_result_enum_glue_key(mut out: str, m: BirModule, memo: EmitMemo, layouts: Map<u32, LayoutHash>, def: u32, mut seen: Vec<u32>) fails { BodyGap } {
+    let at = memo_enum_row(memo.abi, def) ?? fail BodyGap { reason: "missing result enum def $def" }
+    out.push("ER(")
+    let e = m.enums[at.to_u64()]
+    for v in 0..e.variants.len() {
+        if v > 0 { out.push("|") }
+        let fs = e.variants[v].fields
+        for fi in 0..fs.len() {
+            if fi > 0 { out.push(",") }
+            push_glue_key(mut out, m, memo, layouts, fs[fi].ty, mut seen)?
+        }
+        out.push("#F")
+        let rs = e.variants[v].field_ranges
+        for fi in 0..rs.len() {
+            if fi > 0 { out.push(",") }
+            match rs[fi] { Option.None => out.push("-"), Option.Some(r) => { out.push("r"); out.push_u64(r.start); out.push(":"); out.push_u64(r.end) } }
+        }
+    }
+    if e.group.len() > 0 {
+        out.push("#G")
+        for gd in e.group {
+            if gd == def { out.push(",self") } else { out.push(","); out.push(glue_nominal_hex(m, layouts, gd, 64)) }
+        }
+    }
+    out.push(")")
+}
+
+pub fn push_glue_key(mut out: str, m: BirModule, memo: EmitMemo, layouts: Map<u32, LayoutHash>, ty: u32, mut seen: Vec<u32>) fails { BodyGap } {
+    if ty.to_u64() >= m.types.len() { fail BodyGap { reason: "glue key type $ty out of range" } }
+    if index_in_u32s(seen, ty) is Option.Some {
+        out.push("R:")
+        match m.types[ty.to_u64()] {
+            BirTypeNode.Struct { def } => { out.push("S:"); out.push(glue_nominal_hex(m, layouts, def, FN_HEX_DIGITS)) }
+            BirTypeNode.Enum { def } => { out.push("E:"); out.push(glue_nominal_hex(m, layouts, def, FN_HEX_DIGITS)) }
+            BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Str | BirTypeNode.Simd { .. } =>
+                fail BodyGap { reason: "leaf type $ty in a back-edge" }
+            _ => {
+                if memo.mode is LlvmEmitMode.Unit { fail BodyGap { reason: "unnamed back-edge at type $ty: unit glue tags need a named definition" } }
+                out.push("anon")
+            }
+        }
+        return
+    }
+    let prev_seen = seen.len()
+    seen.push(ty)
+    defer { seen.truncate(prev_seen) }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit => out.push("U")
+        BirTypeNode.Bool => out.push("B")
+        BirTypeNode.Scalar { scalar } => { out.push("K:"); out.push(scalar_spelling(scalar)) }
+        BirTypeNode.Str => out.push("Str")
+        BirTypeNode.Struct { def } => { out.push("S:"); out.push(glue_nominal_hex(m, layouts, def, 64)) }
+        BirTypeNode.Enum { def } => if is_result_enum_in(memo, def) { push_result_enum_glue_key(mut out, m, memo, layouts, def, mut seen)? } else { out.push("E:"); out.push(glue_nominal_hex(m, layouts, def, 64)) }
+        BirTypeNode.Buf { elem } => { out.push("Buf("); push_glue_key(mut out, m, memo, layouts, elem, mut seen)?; out.push(")") }
+        BirTypeNode.Slice { elem } => { out.push("Sl("); push_glue_key(mut out, m, memo, layouts, elem, mut seen)?; out.push(")") }
+        BirTypeNode.View { elem } => { out.push("Vw("); push_glue_key(mut out, m, memo, layouts, elem, mut seen)?; out.push(")") }
+        BirTypeNode.Mut { elem } => { out.push("Mt("); push_glue_key(mut out, m, memo, layouts, elem, mut seen)?; out.push(")") }
+        BirTypeNode.RuntimeCell { kind, elem } => {
+            let k: str = match kind { RuntimeCellKind.Shared => "Sh", RuntimeCellKind.Channel => "Ch", RuntimeCellKind.Sink => "Sk", RuntimeCellKind.SlabArena => "Sa" }
+            out.push("Cell("); out.push(k); out.push(","); push_glue_key(mut out, m, memo, layouts, elem, mut seen)?; out.push(")")
+        }
+        BirTypeNode.Array { elem, len } => { out.push("Arr("); out.push_u64(len.to_u64()); out.push(","); push_glue_key(mut out, m, memo, layouts, elem, mut seen)?; out.push(")") }
+        BirTypeNode.Simd { lane, width } => { out.push("Simd("); out.push(scalar_spelling(lane)); out.push(","); out.push_u64(width.to_u64()); out.push(")") }
+        BirTypeNode.Tuple { items } => {
+            out.push("Tup(")
+            for i in 0..items.len() { if i > 0 { out.push(",") }; push_glue_key(mut out, m, memo, layouts, items[i], mut seen)? }
+            out.push(")")
+        }
+        BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret } => {
+            let head: str = match m.types[ty.to_u64()] {
+                BirTypeNode.Closure { forwards_fails: true } => "ClosureF("
+                BirTypeNode.Closure => "Closure("
+                _ => "Fn("
+            }
+            out.push(head)
+            for i in 0..params.len() { if i > 0 { out.push(",") }; out.push(unit_conv_key(params[i].convention)); out.push(":"); push_glue_key(mut out, m, memo, layouts, params[i].ty, mut seen)? }
+            out.push("->"); push_glue_key(mut out, m, memo, layouts, ret, mut seen)?; out.push(")")
+        }
+    }
+}
+
+pub fn derive_hex64(domain: str, text: str) -> str { derive_hex(domain, text, 64) }
+
+/// The first `digits` hex digits of `text`'s BLAKE3 key derivation under `domain`, hashing the
+/// text's own bytes and writing only the digits a name keeps.
+priv fn derive_hex(domain: str, text: str, digits: u64) -> str {
+    digest_hex(std.hash.blake3_derive_key(domain, text), digits)
+}
+
+priv const GLUE_LABEL_MAX_DEPTH: u64 = 4u64
+
+/// Sanitize a type-glue label to ASCII `[A-Za-z0-9_]`, collapsing runs of non-alphanumeric bytes
+/// into a single `_`, stripping leading/trailing `_`, and capping at `GLUE_LABEL_MAX_BYTES`.
+pub fn sanitize_glue_label(raw: view str) -> str {
+    if raw.len() == 0 { return "" }
+    if glue_label_is_clean(raw) { return raw.to_owned() }
+    let cap = if raw.len() < GLUE_LABEL_MAX_BYTES { raw.len() } else { GLUE_LABEL_MAX_BYTES }
+    let buf: buf<u8> = std.buf.filled<u8>(cap, 95u8)
+    let n: u64 = 0
+    let last_under = true
+    for i in 0..raw.len() {
+        if n >= GLUE_LABEL_MAX_BYTES { break }
+        let b = raw.byte(i)
+        if std.text.is_ascii_alnum(b) {
+            buf.set(n, b)
+            n = n + 1
+            last_under = false
+        } else if !last_under {
+            buf.set(n, 95u8)
+            n = n + 1
+            last_under = true
+        }
+    }
+    if n > 0 && last_under { n = n - 1 }
+    if n == 0 { return "" }
+    std.bytes.to_str(buf.slice_u8(0, n)) ?? ""
+}
+
+/// Whether non-empty `raw` already reads as its own sanitized label: at most
+/// `GLUE_LABEL_MAX_BYTES` bytes of ASCII alphanumerics and single `_`s, opening and closing
+/// on an alphanumeric, so `sanitize_glue_label` returns it unchanged without building a buffer.
+priv fn glue_label_is_clean(raw: view str) -> bool {
+    if raw.len() == 0 || raw.len() > GLUE_LABEL_MAX_BYTES || !std.text.is_ascii_alnum(raw.byte(0)) || !std.text.is_ascii_alnum(raw.byte(raw.len() - 1)) { return false }
+    for i in 1..raw.len() {
+        let b = raw.byte(i)
+        if !std.text.is_ascii_alnum(b) && (b != 95u8 || raw.byte(i - 1) == 95u8) { return false }
+    }
+    true
+}
+
+/// Record a nominal's sanitized label under structural `lh`, keeping the lexicographically
+/// smallest non-empty label so same-layout nominals pick one canonical tag regardless of order.
+pub fn record_nominal_label(mut labels: Map<LayoutHash, str>, lh: LayoutHash, raw: view str) {
+    let clean = sanitize_glue_label(raw)
+    if clean.len() == 0 { return }
+    let replace = match labels.get_view(lh) { Option.Some(prev) => str_less(clean, prev), Option.None => true }
+    if replace { labels.insert(lh, clean) }
+}
+
+/// Record a unit nominal's sanitized label on `es` by both `def` and (when present) `lh`.
+/// Once `es.nominal_layouts_ready` is set, marks `es.nominal_def_labels_dirty` whenever `lh`
+/// does not match `es.nominal_layouts[def]` so `glue_nominal_label` keeps scanning
+/// `nominal_def_labels` (preserving last-write parity on repeated `Option.None` or
+/// distinct-hash updates).
+pub fn record_unit_nominal_label(mut es: EmitSyms, def: u32, lh: Option<LayoutHash>, raw: str) {
+    let clean = sanitize_glue_label(raw)
+    if clean.len() == 0 { return }
+    if lh is Option.Some(h) { record_nominal_label(mut es.nominal_labels, h, clean) }
+    es.nominal_def_labels.insert(def, clean)
+    if es.nominal_layouts_ready
+        && !(lh is Option.Some(got) && es.nominal_layouts.get_cloned(def) is Option.Some(cur) && got == cur)
+    {
+        es.nominal_def_labels_dirty = true
+    }
+}
+
+priv fn glue_nominal_label(memo: EmitMemo, layouts: Map<u32, LayoutHash>, def: u32) -> str {
+    let Option.Some(lh) = layouts.get_cloned(def) else { return "" }
+    if memo.syms.nominal_labels.get_cloned(lh) is Option.Some(lbl) { return lbl }
+    if (memo.syms.nominal_layouts_ready && !memo.syms.nominal_def_labels_dirty) || memo.syms.nominal_def_labels.len() == 0 { return "" }
+    let keys = memo.syms.nominal_def_labels.keys_view()
+    let vals = memo.syms.nominal_def_labels.values_view()
+    let best_idx: Option<u64> = Option<u64>.None
+    for i in 0..keys.len() {
+        let d = keys[i]
+        if layouts.get_cloned(d) is Option.Some(dlh) && dlh == lh {
+            let lbl = vals[i]
+            if lbl.len() > 0 {
+                let better = match best_idx {
+                    Option.None => true
+                    Option.Some(bi) => str_less(lbl, vals[bi])
+                }
+                if better { best_idx = Option.Some(i) }
+            }
+        }
+    }
+    match best_idx {
+        Option.Some(bi) => memo.syms.nominal_def_labels.get_cloned(keys[bi]) ?? ""
+        Option.None => ""
+    }
+}
+
+priv fn push_glue_label(mut out: str, m: BirModule, memo: EmitMemo, layouts: Map<u32, LayoutHash>, ty: u32, depth: u64, mut seen: Vec<u32>) {
+    if depth >= GLUE_LABEL_MAX_DEPTH || out.len() >= GLUE_LABEL_MAX_BYTES { return }
+    if index_in_u32s(seen, ty) is Option.Some { return }
+    seen.push(ty)
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit => out.push("Unit")
+        BirTypeNode.Bool => out.push("bool")
+        BirTypeNode.Scalar { scalar } => out.push(scalar_spelling(scalar))
+        BirTypeNode.Str => out.push("Str")
+        BirTypeNode.Struct { def } => {
+            let lbl = glue_nominal_label(memo, layouts, def)
+            if lbl.len() > 0 { out.push(lbl) }
+        }
+        BirTypeNode.Enum { def } => if is_result_enum_in(memo, def) {
+            out.push("Res")
+            if memo_enum_row(memo.abi, def) is Option.Some(at) {
+                let e = m.enums[at.to_u64()]
+                if e.variants.len() > 0 && e.variants[0].fields.len() > 0 {
+                    out.push("_")
+                    push_glue_label(mut out, m, memo, layouts, e.variants[0].fields[0].ty, depth + 1, mut seen)
+                }
+            }
+        } else {
+            let lbl = glue_nominal_label(memo, layouts, def)
+            if lbl.len() > 0 { out.push(lbl) }
+        }
+        BirTypeNode.Buf { elem } => { out.push("Buf_"); push_glue_label(mut out, m, memo, layouts, elem, depth + 1, mut seen) }
+        BirTypeNode.Slice { elem } => { out.push("Sl_"); push_glue_label(mut out, m, memo, layouts, elem, depth + 1, mut seen) }
+        BirTypeNode.View { elem } => { out.push("Vw_"); push_glue_label(mut out, m, memo, layouts, elem, depth + 1, mut seen) }
+        BirTypeNode.Mut { elem } => { out.push("Mt_"); push_glue_label(mut out, m, memo, layouts, elem, depth + 1, mut seen) }
+        BirTypeNode.RuntimeCell { kind, elem } => {
+            let k: str = match kind { RuntimeCellKind.Shared => "Sh", RuntimeCellKind.Channel => "Ch", RuntimeCellKind.Sink => "Sk", RuntimeCellKind.SlabArena => "Sa" }
+            out.push(k); out.push("_"); push_glue_label(mut out, m, memo, layouts, elem, depth + 1, mut seen)
+        }
+        BirTypeNode.Array { elem, len } => { out.push("Arr"); out.push_u64(len.to_u64()); out.push("_"); push_glue_label(mut out, m, memo, layouts, elem, depth + 1, mut seen) }
+        BirTypeNode.Simd { lane, width } => { out.push("Simd_"); out.push(scalar_spelling(lane)); out.push("x"); out.push_u64(width.to_u64()) }
+        BirTypeNode.Tuple { items } => {
+            out.push("Tup"); out.push_u64(items.len())
+            for i in 0..items.len() {
+                if out.len() >= GLUE_LABEL_MAX_BYTES { break }
+                out.push("_")
+                push_glue_label(mut out, m, memo, layouts, items[i], depth + 1, mut seen)
+            }
+        }
+        BirTypeNode.Fn { .. } => out.push("Fn")
+        BirTypeNode.Closure { .. } => out.push("Clos")
+    }
+    seen.truncate(seen.len() - 1)
+}
+
+/// Legacy unlabeled 256-bit glue tag, kept unchanged for `result_enum_struct_tag` (`%E_R_t_` typedefs).
+pub fn hash_glue_tag(key: str) -> str { "t_${derive_hex64("b2.type-glue.v1", key)}" }
+
+/// Canonical 128-bit glue tag `t_<Label>_<32hex>` (or `t_<32hex>` when `label` is empty after
+/// sanitization), hashed over the full canonical structural `key` under `TYPE_GLUE_DOMAIN`.
+pub fn labeled_glue_tag(key: str, label: str) -> str {
+    let hex32 = derive_hex(TYPE_GLUE_DOMAIN, key, FN_HEX_DIGITS)
+    let clean = sanitize_glue_label(label)
+    if clean.len() > 0 { "t_${clean}_${hex32}" } else { "t_${hex32}" }
+}
+
+priv fn type_glue_tag_with(m: BirModule, memo: EmitMemo, layouts: Map<u32, LayoutHash>, ty: u32) -> str fails { BodyGap } {
+    let key: str = ""; let seen: Vec<u32> = Vec.new()
+    push_glue_key(mut key, m, memo, layouts, ty, mut seen)?
+    let label: str = ""; let lseen: Vec<u32> = Vec.new()
+    push_glue_label(mut label, m, memo, layouts, ty, 0u64, mut lseen)
+    labeled_glue_tag(key, label)
+}
+
+/// Whether `memo` can safely cache unit-mode glue tags against `memo.syms.nominal_layouts`.
+pub fn unit_glue_cache_ready(m: BirModule, memo: EmitMemo) -> bool {
+    memo.mode is LlvmEmitMode.Unit && unit_layouts_ready(m, memo)
+}
+
+/// Memoize `ty`'s unit-mode glue tag on `memo` once nominal layouts are settled. Errors (such as
+/// unnamed cyclic types) are skipped so the emitting call site still reports `BodyGap`.
+pub fn cache_unit_glue_tag(m: BirModule, mut memo: EmitMemo, ty: u32) {
+    if !unit_glue_cache_ready(m, memo) || ty.to_u64() >= m.types.len() || memo.glue_tags.contains(ty) { return }
+    if (try type_glue_tag_with(m, memo, memo.syms.nominal_layouts, ty)).ok() is Option.Some(tag) {
+        memo.glue_tags.insert(ty, tag)
+    }
+}
+
+/// Memoize unit-mode glue tags for every type index in `tys` (such as a unit's interned glue list).
+pub fn cache_unit_glue_tags(m: BirModule, mut memo: EmitMemo, tys: Vec<u32>) {
+    if tys.len() == 0 || !unit_glue_cache_ready(m, memo) { return }
+    for ty in tys {
+        if ty.to_u64() >= m.types.len() || memo.glue_tags.contains(ty) { continue }
+        if (try type_glue_tag_with(m, memo, memo.syms.nominal_layouts, ty)).ok() is Option.Some(tag) {
+            memo.glue_tags.insert(ty, tag)
+        }
+    }
+}
+
+pub fn type_glue_tag_in(m: BirModule, memo: EmitMemo, ty: u32) -> str fails { BodyGap } {
+    if memo.mode is LlvmEmitMode.Unit {
+        if memo.glue_tags.get_cloned(ty) is Option.Some(value) { return value }
+        if unit_layouts_ready(m, memo) { return type_glue_tag_with(m, memo, memo.syms.nominal_layouts, ty)? }
+        let layouts = compute_nominal_layouts(layout_env_from_module(m))
+        return type_glue_tag_with(m, memo, layouts, ty)?
+    }
+    let empty: Map<u32, LayoutHash> = Map.new()
+    type_glue_tag_with(m, memo, empty, ty)?
+}
+
+/// Hash `def`'s legacy v1 result-enum tag once its first `BirTypeNode.Enum` index (if any) is known.
+priv fn result_enum_struct_tag_at(m: BirModule, memo: EmitMemo, layouts: Map<u32, LayoutHash>, def: u32, found: Option<u32>) -> str fails { BodyGap } {
+    let key: str = ""; let seen: Vec<u32> = Vec.new()
+    match found {
+        Option.Some(ty) => push_glue_key(mut key, m, memo, layouts, ty, mut seen)?,
+        Option.None => push_result_enum_glue_key(mut key, m, memo, layouts, def, mut seen)?
+    }
+    "R_${hash_glue_tag(key)}"
+}
+
+pub fn result_enum_struct_tag(m: BirModule, memo: EmitMemo, layouts: Map<u32, LayoutHash>, def: u32) -> str fails { BodyGap } {
+    let found: Option<u32> = for i in 0..m.types.len() {
+        if m.types[i] is BirTypeNode.Enum { def: d } && d == def { break Option<u32>.Some(i.to_u32()) }
+    } else { Option<u32>.None }
+    result_enum_struct_tag_at(m, memo, layouts, def, found)?
+}
+
+/// Map each result-enum `def` in `want` to its first `BirTypeNode.Enum` index in `m.types`.
+priv fn index_result_enum_tys(m: BirModule, want: Map<u32, str>) -> Map<u32, u32> {
+    let n_want = want.len()
+    let index: Map<u32, u32> = Map.with_capacity(n_want)
+    for i in 0..m.types.len() {
+        if m.types[i] is BirTypeNode.Enum { def: d } && want.contains(d) && !index.contains(d) {
+            index.insert(d, i.to_u32())
+            if index.len() == n_want { break }
+        }
+    }
+    index
+}
+
+/// Populate `tags` for every result-enum `def` in `memo.syms.result_enum_tags` under resolved
+/// nominal `layouts`, pre-indexing `m.types` once when more than one result enum is present.
+priv fn fill_result_enum_tags(m: BirModule, memo: EmitMemo, layouts: Map<u32, LayoutHash>, mut tags: Map<u32, str>) fails { BodyGap } {
+    if memo.syms.result_enum_tags.len() > 1u64 {
+        let enum_tys = index_result_enum_tys(m, memo.syms.result_enum_tags)
+        for def in memo.syms.result_enum_tags.keys_view() {
+            tags.insert(def, result_enum_struct_tag_at(m, memo, layouts, def, enum_tys.lookup(def))?)
+        }
+        return
+    }
+    for def in memo.syms.result_enum_tags.keys_view() {
+        tags.insert(def, result_enum_struct_tag(m, memo, layouts, def)?)
+    }
+}
+
+pub fn populate_result_enum_tags(m: BirModule, mut memo: EmitMemo) fails { BodyGap } {
+    if memo.mode is LlvmEmitMode.Unit {
+        if memo.glue_tags.len() > 0 { memo.glue_tags.clear() }
+        if memo.syms.result_enum_tags.len() == 0 { return }
+        let tags: Map<u32, str> = Map.with_capacity(memo.syms.result_enum_tags.len())
+        if unit_layouts_ready(m, memo) {
+            fill_result_enum_tags(m, memo, memo.syms.nominal_layouts, mut tags)?
+        } else {
+            let layouts = compute_nominal_layouts(layout_env_from_module(m))
+            fill_result_enum_tags(m, memo, layouts, mut tags)?
+        }
+        memo.syms.result_enum_tags = tags
+    }
+}
+
+pub fn memo_glue_tag(m: BirModule, memo: EmitMemo, gid: u64, ty: u32) -> str fails { BodyGap } {
+    match memo.mode {
+        LlvmEmitMode.Module => "$gid"
+        LlvmEmitMode.Unit => type_glue_tag_in(m, memo, ty)?
+    }
+}
+
+pub fn unit_glue_tags_in(m: BirModule, memo: EmitMemo, glue: Vec<u32>) -> Vec<str> fails { BodyGap } {
+    let tags: Vec<str> = Vec.with_capacity(glue.len())
+    if glue.len() == 0 { return tags }
+    if memo.mode is LlvmEmitMode.Unit {
+        if unit_layouts_ready(m, memo) {
+            for ty in glue {
+                let tag = match memo.glue_tags.get_cloned(ty) {
+                    Option.Some(value) => value
+                    Option.None => type_glue_tag_with(m, memo, memo.syms.nominal_layouts, ty)?
+                }
+                tags.push(tag)
+            }
+            return tags
+        }
+        let layouts = compute_nominal_layouts(layout_env_from_module(m))
+        for ty in glue {
+            let tag = match memo.glue_tags.get_cloned(ty) {
+                Option.Some(value) => value
+                Option.None => type_glue_tag_with(m, memo, layouts, ty)?
+            }
+            tags.push(tag)
+        }
+        return tags
+    }
+    let empty: Map<u32, LayoutHash> = Map.new()
+    for ty in glue { tags.push(type_glue_tag_with(m, memo, empty, ty)?) }
+    tags
+}

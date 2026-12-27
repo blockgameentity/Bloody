@@ -1,0 +1,724 @@
+/// Process signals as a service: one owned watcher per caller ([[std.sys.SignalWatcher]]), the
+/// signals it names held back from their default action, and a `close` that puts back what this
+/// process changed once the last watcher for a signal closes.
+///
+/// A process-wide refcount table (guarded by a futex lock in `RtRoot`) tracks the 6 watchable
+/// signals across all live watchers so concurrent or overlapping `open`/`close` calls never
+/// clobber dispositions, never steal pending signals from still-open watchers, and restore the
+/// original disposition/mask only on the `1 -> 0` transition. The same table counts each Linux
+/// thread's own opens (for `prior_blocked` and [[std.sys.WatchedSpawn]]) plus a process-wide
+/// per-signal Linux watcher count: because unblocking temporarily installs process-wide `SIG_IGN`
+/// and unblocking a thread while another thread watches the same signal would expose it to
+/// process-directed delivery, a closing thread unblocks its own mask bit only when both its own
+/// count and the process-wide count for that signal reach zero. When an earlier closing thread
+/// skips unblocking while another thread still watches the signal, its slot records that signal in
+/// `deferred_unblock` instead of resetting: subsequent child spawns (`WatchedSpawn`) still unblock
+/// it, a later `open` on that thread clears `deferred_unblock` without recording the leftover block
+/// as `prior_blocked`, and the thread pays back any deferred bit whose process-wide count has
+/// reached zero the next time it enters `Signals.open`, `Signals.close`, or `WatchedSpawn.hold`.
+/// On Linux each thread is tagged with a monotonic non-zero `u64` generation ID stored in a
+/// lazily allocated `pthread_key_create` slot with a thread-exit destructor, so exiting threads
+/// clear their `deferred_unblock` bits (and mark their slot exited if a moved watcher is still
+/// held elsewhere) and recycled TLS addresses never inherit an earlier thread's deferred ownership
+/// or leak 48-byte slots. Because POSIX/Linux `sigprocmask` is strictly per-thread, a still-live
+/// early-closing thread that never re-enters `Signals` or spawns a child after the last watcher
+/// closes cannot be unblocked asynchronously. It also keeps one count of the Linux watchers open across all threads, so a spawn
+/// with none open skips the thread table instead of scanning it. A process holding watchers on more
+/// threads than the table's inline 64 entries links further slabs off its header, so no thread is
+/// ever left uncounted.
+///
+/// Darwin watches with `kqueue`'s `EVFILT_SIGNAL`: `open` registers the `EVFILT_SIGNAL` knote
+/// first and then installs `SIG_IGN` via `sigaction(2)` on `0 -> 1` (saving the full
+/// `{ sa_handler, sa_mask, sa_flags }`), and `close` restores that exact `sigaction` on `1 -> 0`.
+/// Because `SIG_IGN` discards signals already pending before `open`, pre-open pending signals are
+/// not delivered on Darwin (unlike Linux `signalfd`). Also, Darwin `kqueue(2)` has no atomic
+/// `FD_CLOEXEC` flag, so `open` sets `FD_CLOEXEC` via `fcntl` immediately after `kqueue()`
+/// (matching `std/sys/poll.blood`).
+///
+/// `exec` keeps a `SIG_IGN` disposition and `posix_spawn` keeps the calling thread's mask, so a
+/// child process would inherit both from an open watcher. Every `std.sys` spawn reads
+/// [[std.sys.WatchedSpawn]] instead, which starts the child at `SIG_DFL` (Darwin) and clears
+/// (Linux) each watched signal an open watcher installed, whether the spawn runs on the watcher's
+/// own thread or on a worker thread created after it and inheriting its block. A signal the
+/// spawning thread blocked before its own watcher for it opened, or that every open watcher found
+/// already blocked, stays blocked in the child.
+///
+/// Linux watches with `signalfd(2)`: `open` blocks the watched signals in the calling thread's
+/// mask via `sigprocmask(SIG_BLOCK)` (recording the caller's pre-open mask and thread id) and
+/// reads deliveries from a non-blocking `signalfd`; on the process-wide `1 -> 0`, `close` temporarily installs
+/// `SIG_IGN` via `sigaction(2)` across `sigprocmask(SIG_UNBLOCK)` (atomically discarding any
+/// pending deliveries without allocating a descriptor or racing `EAGAIN` -> `SIG_UNBLOCK`) and
+/// then restores the exact prior `sigaction`.
+///
+/// POSIX Linux thread-masking contract: `sigprocmask` updates the calling thread's signal mask,
+/// which newly spawned threads inherit. On Linux, open your signal watcher before spawning worker
+/// threads (or block the watched signals on the main thread at startup) so kernel deliveries are
+/// routed to `signalfd` rather than hitting an unmasked worker thread with the default action.
+///
+/// Covers [[std.sys.Signal]], [[std.sys.WATCHED_SIGNALS]], [[std.sys.SignalWatcher]],
+/// [[std.sys.WatchedSpawn]], [[std.sys.Signals]], [[std.sys.Signals.Live]],
+/// [[std.sys.Signals.TestControl]], [[std.sys.Signals.Test]].
+///
+/// The process.
+namespace std.sys;
+
+/// A process signal a program may watch: the interactive three (`SIGINT`, `SIGTERM`,
+/// `SIGHUP`), the quit key a shell keeps for a core dump (`SIGQUIT`), and the two application
+/// signals (`SIGUSR1`, `SIGUSR2`). `SIGKILL` and `SIGSTOP` can be neither caught nor
+/// ignored, so no watcher names them.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.sys.Signal {
+    Int,
+    Term,
+    Hup,
+    Quit,
+    Usr1,
+    Usr2,
+}
+
+/// Every watched signal, in mask-bit order: bit `i` of a watcher mask is `WATCHED_SIGNALS[i]`,
+/// so `mask_bit`, the number lookup and the `open`/`close` walks all read this one table.
+pub const std.sys.WATCHED_SIGNALS: [std.sys.Signal; 6] = [
+    std.sys.Signal.Int,
+    std.sys.Signal.Term,
+    std.sys.Signal.Hup,
+    std.sys.Signal.Quit,
+    std.sys.Signal.Usr1,
+    std.sys.Signal.Usr2,
+];
+
+/// How many watched signals a mask holds; the bits above them stay zero.
+priv const WATCHED_BITS: u64 = 6;
+
+/// Offsets inside the lazy-initialized, 8-aligned process-wide signal refcount table:
+/// - `0..4`:    `lock: u32` (`0` unlocked, `1` locked, `2` contended; futex-parked)
+/// - `8..32`:   `counts: [u32; 6]` (Darwin/Windows active OS watcher refcount per watched signal)
+/// - `32..80`:  `saved_handler: [u64; 6]` (Darwin `sigaction.sa_handler` captured on `0 -> 1`)
+/// - `80..104`: `saved_mask: [u32; 6]` (Darwin `sigaction.sa_mask` captured on `0 -> 1`)
+/// - `104..128`:`saved_flags: [i32; 6]` (Darwin `sigaction.sa_flags` captured on `0 -> 1`)
+/// - `128..132`:`linux_live_watchers: u32` (Linux watchers open across all threads; `0` lets a
+///   spawn skip the live-watcher thread-table scan)
+/// - `132..136`:`linux_deferred_slots: u32` (Linux thread slots holding a non-zero
+///   `deferred_unblock` mask; `0` skips deferred-unblock lookups on `open`/`close`/spawn)
+/// - `136..144`:`linux_overflow_head: u64` (first overflow slab, `0` while the inline run holds
+///   every thread)
+/// - `144..168`:`linux_counts: [u32; 6]` (Linux active OS watcher refcount per watched signal
+///   across all threads; `linux_close` unblocks via `SIG_IGN` only when this drops to `0`)
+/// - `168..176`:`linux_tid_seq: u64` (monotonic Linux thread generation ID allocator; starts at 1)
+/// - `176..180`:`linux_tls_key: u32` (Linux `pthread_key_t` holding each thread's generation ID)
+/// - `180..184`:`linux_tls_key_state: u32` (`0` uninit, `1` creating, `2` ready)
+/// - `184..256`: Windows `SetConsoleCtrlHandler` state (`pal/win/signals.blood`: `win_epoch` at
+///   `188`, per-signal monotonic `win_seq: [u64; 6]` at `192..240`, close-ack counter and live
+///   watcher counts at `240..252`; the four bytes either side of them stay unused)
+/// - `256..`:   `LINUX_TID_SLOTS` inline Linux thread entries, `LINUX_TID_SLOT_BYTES` each: the
+///   monotonic thread generation `tid` that holds them, the signals it already blocked before its
+///   first watcher (`prior_blocked`), its own watcher count per watched signal, `deferred_unblock`
+///   (bits whose own unblock was deferred), and `exited` (set by the `pthread_key_create`
+///   destructor so a later cross-thread close of a moved watcher never records deferred bits on an
+///   already-exited thread). A thread's entry is freed once all counts and `deferred_unblock` are
+///   zero. A process holding
+///   watchers on more threads than the inline run
+///   links further `LINUX_TID_SLAB_BYTES` slabs off `linux_overflow_head`, so no thread is ever
+///   left without its own entry.
+/// Scoped `SIGPIPE` refcount and full saved `sigaction` block, placed right after the inline Linux
+/// thread run (`3328..3488`, 8-aligned), serialized under `SIG_TBL_LOCK`:
+/// - `+0..4`:   `count: u32` (active `SigpipeGuard` count)
+/// - `+4..8`:   `owned: u32` (`1` iff the `0 -> 1` guard replaced a non-`SIG_IGN` disposition)
+/// - `+8..16`:  `handler: u64`
+/// - `+16..20`: `flags: i32`
+/// - `+20..24`: `darwin_mask: u32`
+/// - `+24..32`: `restorer: u64`
+/// - `+32..160`: `linux_mask: [u64; 16]`
+priv const SIG_TBL_SIGPIPE: u64 = SIG_TBL_LINUX_THREADS + (LINUX_TID_SLOTS * LINUX_TID_SLOT_BYTES);
+priv const SIG_TBL_SIGPIPE_COUNT: u64 = SIG_TBL_SIGPIPE + 0u64;
+priv const SIG_TBL_SIGPIPE_OWNED: u64 = SIG_TBL_SIGPIPE + 4u64;
+priv const SIG_TBL_SIGPIPE_HANDLER: u64 = SIG_TBL_SIGPIPE + 8u64;
+priv const SIG_TBL_SIGPIPE_FLAGS: u64 = SIG_TBL_SIGPIPE + 16u64;
+priv const SIG_TBL_SIGPIPE_DARWIN_MASK: u64 = SIG_TBL_SIGPIPE + 20u64;
+priv const SIG_TBL_SIGPIPE_RESTORER: u64 = SIG_TBL_SIGPIPE + 24u64;
+priv const SIG_TBL_SIGPIPE_LINUX_MASK: u64 = SIG_TBL_SIGPIPE + 32u64;
+priv const SIG_TBL_SIGPIPE_BYTES: u64 = 160u64;
+/// Scoped Darwin `F_SETNOSIGPIPE` refcount slots for stdout (fd `1`, `3488..3496`) and stderr
+/// (fd `2`, `3496..3504`), placed right after `SIG_TBL_SIGPIPE` (8-aligned) and serialized under
+/// `SIG_TBL_LOCK`. Each 8-byte slot holds:
+/// - `+0..4`: `depth: u32` (active concurrent `SystemStdio` no-`SIGPIPE` callers on that fd)
+/// - `+4..8`: `owned: u32` (`1` iff the `0 -> 1` caller saw `F_GETNOSIGPIPE == 0` and set `1`)
+priv const SIG_TBL_STDIO_NOSIGPIPE_DEPTH: u64 = 0
+priv const SIG_TBL_STDIO_NOSIGPIPE_OWNED: u64 = 4
+priv const SIG_TBL_STDIO_NOSIGPIPE_SLOT_BYTES: u64 = 8
+priv const SIG_TBL_STDOUT_NOSIGPIPE: u64 = SIG_TBL_SIGPIPE + SIG_TBL_SIGPIPE_BYTES
+priv const SIG_TBL_STDERR_NOSIGPIPE: u64 =
+    SIG_TBL_STDOUT_NOSIGPIPE + SIG_TBL_STDIO_NOSIGPIPE_SLOT_BYTES
+/// Process-wide Windows interactive console read lock and 3-byte UTF-8 spill buffer, placed right
+/// after `SIG_TBL_STDERR_NOSIGPIPE` (`3504..3520`, 8-aligned). Uses its own 3-state futex lock so
+/// a blocking `ReadConsoleW` never contends with `SIG_TBL_LOCK` signal watchers:
+/// - `+0..4`: `lock: u32` (3-state futex mutex via `sig_futex_lock` / `sig_futex_unlock`)
+/// - `+4..8`: `spill: u32` (packed: byte 0 = `len` in `0..=3`, bytes 1..4 = buffered UTF-8 bytes)
+/// - `+8..16`: `handle: u64` (console `HANDLE` owning the buffered bytes; cleared when empty)
+priv const SIG_TBL_WIN_CONSOLE: u64 = SIG_TBL_STDERR_NOSIGPIPE + SIG_TBL_STDIO_NOSIGPIPE_SLOT_BYTES
+priv const SIG_TBL_WIN_CONSOLE_LOCK: u64 = SIG_TBL_WIN_CONSOLE + 0u64;
+priv const SIG_TBL_WIN_CONSOLE_SPILL: u64 = SIG_TBL_WIN_CONSOLE + 4u64;
+priv const SIG_TBL_WIN_CONSOLE_HANDLE: u64 = SIG_TBL_WIN_CONSOLE + 8u64;
+priv const SIG_TBL_WIN_CONSOLE_BYTES: u64 = 16u64;
+/// Process-wide Windows interactive console write locks and 3-byte UTF-8 spill buffers for
+/// `stdout`, `stderr`, and direct `win_write_handle` calls (`3520..3568`, 8-aligned, three
+/// 16-byte slots). Separate from `SIG_TBL_WIN_CONSOLE_LOCK` so a blocking `ReadConsoleW` never
+/// blocks console writes, and separate per slot so `stdout` and `stderr` never mix trailing bytes
+/// even when they share the same Win32 `HANDLE`.
+priv const SIG_TBL_WIN_CONSOLE_OUT: u64 = SIG_TBL_WIN_CONSOLE + SIG_TBL_WIN_CONSOLE_BYTES
+priv const SIG_TBL_WIN_CONSOLE_OUT_LOCK: u64 = 0
+priv const SIG_TBL_WIN_CONSOLE_OUT_SPILL: u64 = 4
+priv const SIG_TBL_WIN_CONSOLE_OUT_HANDLE: u64 = 8
+priv const SIG_TBL_WIN_CONSOLE_OUT_SLOT_BYTES: u64 = 16
+priv const SIG_TBL_WIN_CONSOLE_OUT_SLOTS: u64 = 3
+priv const SIG_TBL_WIN_CONSOLE_OUT_BYTES: u64 =
+    SIG_TBL_WIN_CONSOLE_OUT_SLOTS * SIG_TBL_WIN_CONSOLE_OUT_SLOT_BYTES
+/// Process-wide 3-state futex lock serializing Windows `FILE_FLAG_OVERLAPPED` disk-file stdio
+/// cursor query, I/O, and advance (8-aligned; shared with stdio `win_lseek` and the `win_pread`
+/// save/restore fallback).
+priv const SIG_TBL_WIN_OVERLAPPED_DISK_LOCK: u64 =
+    SIG_TBL_WIN_CONSOLE_OUT + SIG_TBL_WIN_CONSOLE_OUT_BYTES
+priv const SIG_TBL_WIN_OVERLAPPED_DISK_BYTES: u64 = 8
+priv const SIG_TBL_BYTES: u64 =
+    SIG_TBL_WIN_OVERLAPPED_DISK_LOCK + SIG_TBL_WIN_OVERLAPPED_DISK_BYTES
+priv const SIG_TBL_WORDS: u64 = SIG_TBL_BYTES / 8u64;
+priv const SIG_TBL_ALIGN: u64 = 8u64;
+priv const SIG_TBL_LOCK: u64 = 0u64;
+priv const SIG_TBL_COUNTS: u64 = 8u64;
+priv const SIG_TBL_SAVED_HANDLER: u64 = 32u64;
+priv const SIG_TBL_SAVED_MASK: u64 = 80u64;
+priv const SIG_TBL_SAVED_FLAGS: u64 = 104u64;
+priv const SIG_TBL_LINUX_LIVE: u64 = 128u64;
+priv const SIG_TBL_LINUX_DEFERRED_SLOTS: u64 = 132u64;
+priv const SIG_TBL_LINUX_OVERFLOW_HEAD: u64 = 136u64;
+priv const SIG_TBL_LINUX_COUNTS: u64 = 144u64;
+priv const SIG_TBL_LINUX_TID_SEQ: u64 = 168u64;
+priv const SIG_TBL_LINUX_TLS_KEY: u64 = 176u64;
+priv const SIG_TBL_LINUX_TLS_KEY_STATE: u64 = 180u64;
+priv const LINUX_TLS_KEY_UNINIT: u32 = 0u32;
+priv const LINUX_TLS_KEY_INIT: u32 = 1u32;
+priv const LINUX_TLS_KEY_READY: u32 = 2u32;
+/// Where the inline per-thread Linux entries start, right after the Windows block.
+priv const SIG_TBL_LINUX_THREADS: u64 = 256u64;
+/// How many Linux thread entries one run holds: the inline run in the table header, and the same
+/// number again in every overflow slab.
+priv const LINUX_TID_SLOTS: u64 = 64u64;
+/// One thread entry: `tid: u64`, `prior_blocked: u64`, `counts: [u32; 6]`, `deferred_unblock: u32`,
+/// and `exited: u32`.
+priv const LINUX_TID_SLOT_BYTES: u64 = 48u64;
+priv const LINUX_TID_SLOT_TID: u64 = 0u64;
+priv const LINUX_TID_SLOT_PRIOR: u64 = 8u64;
+priv const LINUX_TID_SLOT_COUNTS: u64 = 16u64;
+priv const LINUX_TID_SLOT_DEFERRED: u64 = 40u64;
+priv const LINUX_TID_SLOT_EXITED: u64 = 44u64;
+/// One overflow slab: `next: u64` then `LINUX_TID_SLOTS` thread entries. Allocated zeroed the
+/// first time a process holds watchers on more threads than the inline run, and kept afterwards,
+/// so a later burst of threads pays no allocation.
+priv const LINUX_TID_SLAB_BYTES: u64 = 8u64 + (LINUX_TID_SLOTS * LINUX_TID_SLOT_BYTES);
+priv const LINUX_TID_SLAB_WORDS: u64 = LINUX_TID_SLAB_BYTES / 8u64;
+priv const LINUX_TID_SLAB_NEXT: u64 = 0u64;
+priv const LINUX_TID_SLAB_SLOTS: u64 = 8u64;
+
+priv fn sig_check_live(ok: bool) requires ok {}
+priv fn sig_raw_tid() -> u64 = @intrinsic("current_tid");
+
+/// Thread-lifetime identity for signal-watcher tracking (and tests): a monotonic non-zero `u64`
+/// bound to `SIG_TBL_LINUX_TLS_KEY` on Linux (returning `0` on TSD failure), and the raw TLS byte
+/// address on non-Linux hosts. Must be called outside `sig_table_lock`.
+priv fn sig_current_tid() -> u64 {
+    if std.os.linux() {
+        try { linux_tid_assign(sig_table_get())? } catch { std.os.Errno { .. } => 0u64 }
+    } else {
+        sig_raw_tid()
+    }
+}
+
+/// Returns the address of the process-wide signal refcount table, allocating and publishing it
+/// once via CAS into `RtRoot[ROOT_SIGNALS_TABLE]`.
+priv fn sig_table_get() -> u64 {
+    let slot: u64 = std.rt.root_at(std.rt.ROOT_SIGNALS_TABLE);
+    let cur: u64 = std.rt.atomic_load_at<u64>(slot, std.sync.Ordering.Acquire);
+    if cur != 0u64 { return cur };
+    let cell: u64 = std.rt.cell_alloc_aligned(SIG_TBL_BYTES, SIG_TBL_ALIGN);
+    sig_check_live(cell != 0u64);
+    for w: u64 in 0u64..SIG_TBL_WORDS {
+        std.rt.atomic_store_at<u64>(cell + (w * 8u64), 0u64, std.sync.Ordering.Relaxed)
+    };
+    let (prev, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+        slot,
+        0u64,
+        cell,
+        std.sync.Ordering.AcqRel,
+        std.sync.Ordering.Acquire,
+    );
+    if won {
+        cell
+    } else {
+        std.rt.cell_free_aligned(cell, SIG_TBL_ALIGN);
+        prev
+    }
+}
+
+/// Acquires a 3-state futex mutex stored at `lock_a`.
+priv fn sig_futex_lock(lock_a: u64) {
+    let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+        lock_a,
+        0u32,
+        1u32,
+        std.sync.Ordering.Acquire,
+        std.sync.Ordering.Relaxed,
+    );
+    if won { return () };
+    loop {
+        let cur: u32 = std.rt.atomic_load_at<u32>(lock_a, std.sync.Ordering.Relaxed);
+        if cur == 0u32 {
+            let (_, ok): (u32, bool) = std.rt.atomic_cas_at<u32>(
+                lock_a,
+                0u32,
+                2u32,
+                std.sync.Ordering.Acquire,
+                std.sync.Ordering.Relaxed,
+            );
+            if ok { break }
+        } else {
+            if cur == 1u32 {
+                let _ = std.rt.atomic_cas_at<u32>(
+                    lock_a,
+                    1u32,
+                    2u32,
+                    std.sync.Ordering.Relaxed,
+                    std.sync.Ordering.Relaxed,
+                );
+            };
+            std.rt.park_u32(lock_a, 2u32)
+        }
+    }
+}
+
+/// Releases a 3-state futex mutex stored at `lock_a` and wakes one waiter if contended.
+priv fn sig_futex_unlock(lock_a: u64) {
+    let prev: u32 = std.rt.atomic_swap_at<u32>(lock_a, 0u32, std.sync.Ordering.Release);
+    if prev == 2u32 {
+        std.rt.wake_one_u32(lock_a)
+    }
+}
+
+/// Acquires the process-wide signal table mutex (3-state futex lock).
+priv fn sig_table_lock(tbl: u64) {
+    sig_futex_lock(tbl + SIG_TBL_LOCK)
+}
+
+/// Releases the process-wide signal table mutex and wakes one waiter if contended.
+priv fn sig_table_unlock(tbl: u64) {
+    sig_futex_unlock(tbl + SIG_TBL_LOCK)
+}
+
+priv fn sig_count_get(tbl: u64, idx: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(tbl + SIG_TBL_COUNTS + (idx * 4u64), std.sync.Ordering.Relaxed)
+}
+
+priv fn sig_count_set(tbl: u64, idx: u64, val: u32) {
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_COUNTS + (idx * 4u64), val, std.sync.Ordering.Relaxed)
+}
+
+/// Linux watchers open across every thread, read and written under the signal table lock.
+priv fn linux_live_watchers_get(tbl: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(tbl + SIG_TBL_LINUX_LIVE, std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_live_watchers_set(tbl: u64, val: u32) {
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_LINUX_LIVE, val, std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_live_watchers_inc(tbl: u64) {
+    linux_live_watchers_set(tbl, linux_live_watchers_get(tbl) + 1u32)
+}
+
+priv fn linux_live_watchers_dec(tbl: u64) {
+    let c: u32 = linux_live_watchers_get(tbl);
+    if c > 0u32 { linux_live_watchers_set(tbl, c - 1u32) }
+}
+
+/// Linux thread slots currently holding a non-zero `deferred_unblock` mask, under the lock.
+priv fn linux_deferred_slots_get(tbl: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(tbl + SIG_TBL_LINUX_DEFERRED_SLOTS, std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_deferred_slots_set(tbl: u64, val: u32) {
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_LINUX_DEFERRED_SLOTS, val, std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_deferred_slots_inc(tbl: u64) {
+    linux_deferred_slots_set(tbl, linux_deferred_slots_get(tbl) + 1u32)
+}
+
+priv fn linux_deferred_slots_dec(tbl: u64) {
+    let c: u32 = linux_deferred_slots_get(tbl);
+    if c > 0u32 { linux_deferred_slots_set(tbl, c - 1u32) }
+}
+
+/// Linux watchers open for watched signal `idx` across every thread, under the signal table lock.
+priv fn linux_sig_count_get(tbl: u64, idx: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(tbl + SIG_TBL_LINUX_COUNTS + (idx * 4u64), std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_sig_count_set(tbl: u64, idx: u64, val: u32) {
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_LINUX_COUNTS + (idx * 4u64), val, std.sync.Ordering.Relaxed)
+}
+
+priv fn sig_saved_darwin_get(tbl: u64, idx: u64) -> std.os.DarwinSigaction {
+    std.os.DarwinSigaction {
+        handler: std.rt.atomic_load_at<u64>(tbl + SIG_TBL_SAVED_HANDLER + (idx * 8u64), std.sync.Ordering.Relaxed),
+        mask: std.rt.atomic_load_at<u32>(tbl + SIG_TBL_SAVED_MASK + (idx * 4u64), std.sync.Ordering.Relaxed),
+        flags: std.rt.atomic_load_at<i32>(tbl + SIG_TBL_SAVED_FLAGS + (idx * 4u64), std.sync.Ordering.Relaxed),
+    }
+}
+
+priv fn sig_saved_darwin_set(tbl: u64, idx: u64, act: std.os.DarwinSigaction) {
+    std.rt.atomic_store_at<u64>(tbl + SIG_TBL_SAVED_HANDLER + (idx * 8u64), act.handler, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_SAVED_MASK + (idx * 4u64), act.mask, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<i32>(tbl + SIG_TBL_SAVED_FLAGS + (idx * 4u64), act.flags, std.sync.Ordering.Relaxed);
+}
+
+/// The number the host gives `s`: `SIGINT` 2, `SIGTERM` 15, `SIGHUP` 1, `SIGQUIT` 3, and
+/// `SIGUSR1`/`SIGUSR2`, whose numbers differ between Linux and Darwin.
+pub fn std.sys.Signal.number(s: std.sys.Signal) -> i32 {
+    match s {
+        std.sys.Signal.Int => std.os.SIGINT,
+        std.sys.Signal.Term => std.os.SIGTERM,
+        std.sys.Signal.Hup => std.os.SIGHUP,
+        std.sys.Signal.Quit => std.os.SIGQUIT,
+        std.sys.Signal.Usr1 => std.os.SIGUSR1,
+        std.sys.Signal.Usr2 => std.os.SIGUSR2,
+    }
+}
+
+/// The watched signal the host number `n` names, or `None` for a signal this service does not
+/// watch (the same table answers the reverse lookup, so a new signal is one row).
+pub fn std.sys.Signal.from_number(n: i32) -> std.Option<std.sys.Signal> {
+    for i in 0..WATCHED_BITS {
+        if std.sys.Signal.number(std.sys.WATCHED_SIGNALS[i]) == n {
+            return std.Option.Some { value: std.sys.WATCHED_SIGNALS[i] }
+        }
+    };
+    std.Option.None
+}
+
+/// `s`'s bit in a watcher mask, as `1u8 << i` for its row in [[std.sys.WATCHED_SIGNALS]].
+pub fn std.sys.Signal.mask_bit(s: std.sys.Signal) -> u8 {
+    let bit: u64 = for i in 0..WATCHED_BITS {
+        if std.sys.WATCHED_SIGNALS[i] == s { break i }
+    } else {
+        0u64
+    };
+    (1u64 << bit).to_u8()
+}
+
+/// The watched signals in `signals` as one mask, deduplicated: a signal named twice is watched
+/// once, because the kernel keeps one registration per signal either way.
+priv fn signal_mask_of(signals: std.Vec<std.sys.Signal>) -> u8 {
+    let mask: u8 = 0u8;
+    for i in 0..signals.len() {
+        mask = mask | std.sys.Signal.mask_bit(signals[i])
+    };
+    mask
+}
+
+/// `mask` as the first word of a `sigset_t`: bit `n - 1` for signal number `n`, which is the
+/// layout both hosts use for the low signals ([[std.sys.SigSet]]).
+priv fn signal_set_word(mask: u8) -> u64 {
+    let word: u64 = 0u64;
+    for i in 0..WATCHED_BITS {
+        if (mask & (1u64 << i).to_u8()) != 0 {
+            word = word | (1u64 << (std.sys.Signal.number(std.sys.WATCHED_SIGNALS[i]) - 1).to_u64())
+        }
+    };
+    word
+}
+
+/// The number of the watched signal whose mask bit is `i`.
+priv fn signal_number_at(i: u64) -> i32 {
+    std.sys.Signal.number(std.sys.WATCHED_SIGNALS[i])
+}
+
+/// One owned signal watcher. `fd` owns the kernel descriptor (`Some(Fd)` for a Darwin `kqueue`
+/// or Linux `signalfd`, `None` for a tape watcher), `mask` holds the watched signals as
+/// [[std.sys.Signal.mask_bit]] bits, `mock_id` is `0` for an OS watcher and `1` or more for
+/// one [[std.sys.Signals.Test]] made, and `owner_tid` is the Linux thread that opened it, the
+/// only thread whose `sigprocmask` state its close may put back. Every op borrows it and `close`
+/// spends it, so one watcher has one owner and a handle used after its close is refused by the
+/// checker.
+pub linear struct std.sys.SignalWatcher {
+    priv fd: std.Option<std.os.Fd>,
+    priv mask: u8,
+    priv mock_id: u64,
+    priv owner_tid: u64,
+    /// Heap-pinned 48-byte `[u64; 6]` per-signal sequence cursor on Windows (`0` on POSIX/mock).
+    priv win_cursor: u64,
+}
+
+/// Private tape-only constructor (`id >= 1`, `fd = None`), sealed to this file so external code
+/// can never forge an OS `SignalWatcher` (`mock_id == 0`) or wrap an arbitrary descriptor.
+priv fn mock_signal_watcher(id: u64, mask: u8) -> std.sys.SignalWatcher requires id >= 1u64 {
+    std.sys.SignalWatcher { fd: std.Option.None, mask, mock_id: id, owner_tid: 0u64, win_cursor: 0u64 }
+}
+
+/// Private tape-only destructor: unpacks a mock watcher's id (and whether it carried an OS handle)
+/// while spending the linear handle. Callers must close OS watchers through `std.sys.Signals.Live`
+/// (`Signals.Test` holds no `Process` capability and fails `Invalid` on a mislayered OS watcher).
+priv fn consume_mock_signal_watcher(move w: std.sys.SignalWatcher) -> (u64, bool) {
+    match w {
+        std.sys.SignalWatcher { fd, mask, mock_id, owner_tid, win_cursor } => {
+            let _ = mask;
+            let _ = owner_tid;
+            let had_os_fd: bool = match fd {
+                std.Option.Some { value: f } => {
+                    let _ = std.os.into_raw(move f);
+                    true
+                },
+                std.Option.None {} => win_cursor != 0u64,
+            };
+            (mock_id, had_os_fd)
+        }
+    }
+}
+
+/// Process signals: `open` holds the signals a caller names and answers the one handle that
+/// reads them, `try_recv` takes one that already arrived, `wait` suspends until one does, and
+/// `close` spends the handle and restores what the process changed once the last watcher for each
+/// signal closes (on Linux, an earlier closing thread defers unblocking its own mask until the
+/// last watcher closes and pays it back the next time that thread enters `Signals.open`,
+/// `Signals.close`, or [[std.sys.WatchedSpawn.hold]]).
+///
+/// Platform notes:
+/// - Darwin registers `EVFILT_SIGNAL` before setting `SIG_IGN` via `sigaction(2)`, preserving
+///   `sa_mask` and `sa_flags` on restore; `SIG_IGN` discards signals already pending before
+///   `open`, and `kqueue()` has a brief non-atomic window before `fcntl(FD_CLOEXEC)` (matching
+///   `std.sys.Poll`).
+/// - Linux blocks the watched signals via `sigprocmask(SIG_BLOCK)` and reads them from a
+///   non-blocking `signalfd`; open watchers before spawning worker threads so the threads
+///   inherit the blocked mask. If an early-closing thread never re-enters `Signals` or spawns a
+///   child after the last watcher closes, POSIX/Linux per-thread `sigprocmask` cannot clear its
+///   mask asynchronously from another thread.
+/// - A child process `std.sys` spawns while a watcher is open (or while the spawning thread still
+///   holds a deferred Linux unblock) inherits neither the Darwin `SIG_IGN` nor the Linux block
+///   ([[std.sys.WatchedSpawn]]).
+pub service std.sys.Signals default std.sys.Signals.Live {
+    /// Watches `signals` and answers the handle that reads them. The named signals no longer run
+    /// their default action (the process no longer dies on a watched `SIGINT`), and `close`
+    /// restores dispositions and the closing thread's mask once the last watcher for each signal
+    /// closes (deferring earlier closing Linux threads until they next enter `Signals` or spawn).
+    fn open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError };
+    /// Non-owning tracked borrow of the watcher's pollable descriptor (tied to `w` via
+    /// `from { w }`), or `None` when the watcher owns no kernel descriptor (a tape's watcher).
+    fn poll_fd(w: view std.sys.SignalWatcher) -> std.Option<std.os.BorrowedFd> from { w };
+    /// One signal that already arrived, or `None` when none is pending. Never blocks.
+    fn try_recv(w: std.sys.SignalWatcher) -> std.Option<std.sys.Signal> fails { std.sys.IoError };
+    /// Suspends until one watched signal arrives or `timeout_ns` passes (`None` waits until one
+    /// does), and answers it, or `None` when the timeout passed or a signal ended the wait early.
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> fails { std.sys.IoError };
+    /// Spends the handle: closes the kernel descriptor and restores dispositions/masks on the
+    /// process-wide `1 -> 0` watcher refcount transition (on Linux, earlier closes defer their
+    /// per-thread unblock until the next `Signals.open`, `Signals.close`, or
+    /// [[std.sys.WatchedSpawn.hold]] on that thread once the count reaches zero). A watcher from
+    /// another layer fails `Invalid`.
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError };
+}
+
+/// `w`'s service close, so a caller holding the handle writes `w.close()`.
+pub fn std.sys.SignalWatcher.close(move w: std.sys.SignalWatcher) needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.close(move w)?
+}
+
+/// What a child spawned now must not inherit from the open watchers, read under the process-wide
+/// signal table lock [[std.sys.WatchedSpawn.hold]] takes and [[std.sys.WatchedSpawn.release]]
+/// gives back around one `posix_spawn`, so no watcher opens or closes in between; a pipe that sets
+/// its own `FD_CLOEXEC` after `pipe()` (Darwin) holds that same lock across the pipe and the flag,
+/// so no child starts inside the window where the end would still be inheritable. Both sets are
+/// `sigset_t` first words: `sigdef` holds the signals a Darwin watcher or an owning
+/// [[std.sys.SigpipeGuard]] (on Linux and Darwin) set to `SIG_IGN` over a disposition that was not
+/// `SIG_IGN` (`exec` keeps `SIG_IGN` but resets a caught handler, so the child gets `SIG_DFL`
+/// either way), and `unblock` the signals a Linux watcher blocked over a mask its thread had left
+/// clear, one a worker thread created after the opener inherits through `pthread_create` included.
+/// A signal the process already ignored (`nohup`, inherited `SIG_IGN`, or permanent
+/// [[std.sys.Process.ignore_sigpipe]]), or that the spawning thread blocked before its own watcher
+/// for it opened, stays so in the child. Linear, so the lock is always given back; open or close
+/// no watcher or `SigpipeGuard` while holding one.
+pub linear struct std.sys.WatchedSpawn {
+    priv tbl: u64,
+    sigdef: u64,
+    unblock: u64,
+}
+
+/// Locks the signal table and answers what a child spawned before [[std.sys.WatchedSpawn.release]]
+/// must not inherit from the watchers and [[std.sys.SigpipeGuard]] guards open now: the Darwin
+/// watcher dispositions, any owning scoped `SIGPIPE` ignore (Linux and Darwin), and the Linux
+/// masks the open watchers installed. Each host answers from one pass under `SIG_TBL_LOCK`: the
+/// Darwin walk reads the per-signal counts and saved handlers, while the Linux one reads the
+/// live-watcher and deferred-slot counts, flushing any eligible deferred unblocks for the calling
+/// thread and reporting both still-deferred and flushed bits in `unblock`.
+pub fn std.sys.WatchedSpawn.hold() -> std.sys.WatchedSpawn {
+    let tbl: u64 = sig_table_get();
+    let tid: u64 = if std.os.linux() { linux_tid_lookup(tbl) } else { 0u64 };
+    sig_table_lock(tbl);
+    let sigdef: u64 = 0u64;
+    let unblock: u64 = if std.os.linux() {
+        let paid: u8 = if tid != 0u64 {
+            provide { std.sys.ProcSys } { linux_flush_deferred_locked(tbl, tid, 0u8) }
+        } else {
+            0u8
+        };
+        linux_spawn_unblock_mask(tbl, tid) | signal_set_word(paid)
+    } else {
+        0u64
+    };
+    if std.os.target() is .MacOs {
+        for i in 0..WATCHED_BITS {
+            if sig_count_get(tbl, i) > 0u32
+                && sig_saved_darwin_get(tbl, i).handler != std.os.SIG_IGN
+            {
+                sigdef = sigdef | (1u64 << (signal_number_at(i) - 1).to_u64())
+            }
+        }
+    };
+    if (std.os.target() is .MacOs || std.os.linux())
+        && sigpipe_count_get(tbl) > 0u32
+        && sigpipe_owned_get(tbl)
+    {
+        sigdef = sigdef | (1u64 << (std.sys.SIGPIPE - 1).to_u64())
+    };
+    std.sys.WatchedSpawn { tbl, sigdef, unblock }
+}
+
+/// Spends `held` and unlocks the signal table [[std.sys.WatchedSpawn.hold]] locked.
+pub fn std.sys.WatchedSpawn.release(move held: std.sys.WatchedSpawn) {
+    match held {
+        std.sys.WatchedSpawn { tbl, sigdef, unblock } => {
+            let _ = sigdef;
+            let _ = unblock;
+            sig_table_unlock(tbl)
+        }
+    }
+}
+
+/// Linear guard that keeps `SIGPIPE` ignored while live, serialized and reference-counted under the
+/// process-wide signal table lock (which holds the full platform `sigaction` saved on `0 -> 1`).
+/// Only when the `0 -> 1` guard replaced a non-`SIG_IGN` disposition (`owned == true`) does the
+/// final `1 -> 0` [[std.sys.SigpipeGuard.restore]] (or [[std.sys.SigpipeGuard.reraise]], which also
+/// sends `SIGPIPE` to this process) put the full saved `sigaction` back (preserving an inherited
+/// `SIG_IGN` such as `trap '' PIPE`).
+pub linear struct std.sys.SigpipeGuard {
+    priv active: bool,
+    priv is_owned: bool,
+}
+
+/// Whether this guard belongs to a `SIG_IGN` installed by `ignore_sigpipe_scoped` (rather than an
+/// inherited `SIG_IGN`, a non-native `Process` layer, or a Windows/WASM no-op). [[std.sys.WatchedSpawn]]
+/// resets `SIGPIPE` to `SIG_DFL` in children while an owning guard is live; callers may also pass
+/// this to `SpawnOptions.reset_sigpipe`.
+pub fn std.sys.SigpipeGuard.owned(g: std.sys.SigpipeGuard) -> bool {
+    g.is_owned
+}
+
+/// The machine's signal watcher: `kqueue`'s `EVFILT_SIGNAL` on Darwin, `signalfd` on Linux,
+/// and `ENOSYS` on any other host. `needs { std.sys.Process }` is the capability its
+/// process-global signal calls carry while the granular `Cap` set has no `Signals` variant.
+/// See [[std.sys.Signals]].
+pub layer std.sys.Signals.Live: std.sys.Signals needs { std.sys.Process } {
+    fn open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        if std.os.linux() {
+            provide { std.os.EpollSys, std.sys.ProcSys } { linux_open(signals)? }
+        } else if std.os.target() is .MacOs {
+            provide { std.os.KqueueSys, std.sys.ProcSys, std.os.Libc } { darwin_open(signals)? }
+        } else if std.os.target() is .Windows {
+            win_signals_open(signals)?
+        } else {
+            fail std.sys.io_of(std.os.ENOSYS, "")
+        }
+    }
+    fn poll_fd(w: view std.sys.SignalWatcher) -> std.Option<std.os.BorrowedFd> {
+        if w.mock_id == 0u64 {
+            std.os.borrow_fd_opt(w.fd)
+        } else {
+            std.Option.None
+        }
+    }
+    fn try_recv(w: std.sys.SignalWatcher) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+        if w.mock_id != 0u64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher")
+        };
+        if std.os.target() is .Windows {
+            if w.win_cursor == 0u64 {
+                fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher")
+            };
+            return win_signals_try_recv(w.win_cursor, w.mask)
+        };
+        let raw: i32 = match w.fd {
+            std.Option.Some { value: f } => f.borrow().raw_fd(),
+            std.Option.None {} => fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher"),
+        };
+        if std.os.linux() {
+            provide { std.os.EpollSys } { linux_try_recv(raw)? }
+        } else if std.os.target() is .MacOs {
+            provide { std.os.KqueueSys } { darwin_try_recv(raw)? }
+        } else {
+            fail std.sys.io_of(std.os.ENOSYS, "")
+        }
+    }
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+        if w.mock_id != 0u64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher")
+        };
+        if std.os.target() is .Windows {
+            if w.win_cursor == 0u64 {
+                fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher")
+            };
+            return win_signals_wait(w.win_cursor, w.mask, timeout_ns)?
+        };
+        let raw: i32 = match w.fd {
+            std.Option.Some { value: f } => f.borrow().raw_fd(),
+            std.Option.None {} => fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher"),
+        };
+        if std.os.linux() {
+            provide { std.os.EpollSys, std.os.Libc } { signal_linux_wait(raw, timeout_ns)? }
+        } else if std.os.target() is .MacOs {
+            provide { std.os.KqueueSys } { signal_darwin_wait(raw, timeout_ns)? }
+        } else {
+            fail std.sys.io_of(std.os.ENOSYS, "")
+        }
+    }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        match w {
+            std.sys.SignalWatcher { fd, mask, mock_id, owner_tid, win_cursor } => {
+                if mock_id != 0u64 {
+                    match fd {
+                        std.Option.Some { value: f } => { let _ = std.os.into_raw(move f); },
+                        std.Option.None {} => (),
+                    };
+                    fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher")
+                };
+                if std.os.linux() {
+                    provide { std.os.Libc, std.sys.ProcSys } {
+                        linux_close(move fd, mask, owner_tid)
+                    }
+                } else if std.os.target() is .MacOs {
+                    provide { std.os.Libc, std.sys.ProcSys } {
+                        darwin_close(move fd, mask)
+                    }
+                } else if std.os.target() is .Windows {
+                    match fd {
+                        std.Option.Some { value: f } => { let _ = std.os.into_raw(move f); },
+                        std.Option.None {} => (),
+                    };
+                    win_signals_close(win_cursor, mask)
+                } else {
+                    match fd {
+                        std.Option.Some { value: f } => { let _ = std.os.into_raw(move f); },
+                        std.Option.None {} => (),
+                    };
+                    fail std.sys.io_of(std.os.ENOSYS, "")
+                }
+            }
+        }
+    }
+}

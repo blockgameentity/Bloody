@@ -1,0 +1,450 @@
+namespace blood.query;
+
+test "host_triple_key tracks triple and machine facts without dev_image or link flags and rejects forged pins" {
+    let base_target = CloseTarget { triple: "aarch64-apple-darwin" }
+    let req = cutoff_request()
+    req.parameters.insert(close_target_key(), blood_core.packed(base_target.clone()))
+    let pinned = copy_parameters(req)?
+    let host_raw = pinned.get_cloned(host_triple_key()) ?? fail NotFound {}
+    let rt_raw = pinned.get_cloned(runtime_target_key()) ?? fail NotFound {}
+    let host = decode_answer<HostTriple>(host_raw.view_of())?
+    assert host.triple == "aarch64-apple-darwin"
+    assert host.arch is compiler.TargetArch.Aarch64
+    assert host.os is compiler.TargetOsKind.MacOs
+    assert host.ptr_width is compiler.PtrWidth.B64
+    assert host.endian is compiler.Endian.Little
+
+    let varied = CloseTarget {
+        dev_image: true
+        options: CloseOptions { located: true, unchecked_bounds: true, recoverable_handles: true }
+        exports: [blood_core.DefId { hi: 7, lo: 9 }]
+        state: .Some(blood_core.DefId { hi: 7, lo: 10 })
+        ..base_target.clone()
+    }
+    let varied_req = cutoff_request()
+    varied_req.parameters.insert(close_target_key(), blood_core.packed(varied))
+    let varied_pinned = copy_parameters(varied_req)?
+    assert varied_pinned.get_cloned(host_triple_key()) == .Some(host_raw.clone())
+    assert varied_pinned.get_cloned(runtime_target_key()) == .Some(rt_raw.clone())
+    assert varied_pinned.get_cloned(close_target_key()) != pinned.get_cloned(close_target_key())
+    assert varied_pinned.get_cloned(instance_target_key()) != pinned.get_cloned(instance_target_key())
+
+    let with_rt = CloseTarget {
+        runtime: [RuntimeRoot { name: blood.link.RT_CLOCK, id: blood_core.DefId { hi: 7, lo: 1 } }]
+        ..base_target.clone()
+    }
+    let rt_req = cutoff_request()
+    rt_req.parameters.insert(close_target_key(), blood_core.packed(with_rt))
+    let rt_pinned = copy_parameters(rt_req)?
+    assert rt_pinned.get_cloned(host_triple_key()) == .Some(host_raw.clone())
+    assert rt_pinned.get_cloned(runtime_target_key()) != .Some(rt_raw)
+
+    let wasm_req = cutoff_request()
+    wasm_req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "wasm32-unknown-unknown" }))
+    let wasm_pinned = copy_parameters(wasm_req)?
+    let wasm_raw = wasm_pinned.get_cloned(host_triple_key()) ?? fail NotFound {}
+    assert wasm_raw != host_raw
+    let wasm = decode_answer<HostTriple>(wasm_raw.view_of())?
+    assert wasm.triple == "wasm32-unknown-unknown"
+    assert wasm.arch is compiler.TargetArch.Wasm32
+    assert wasm.os is compiler.TargetOsKind.Unknown
+    assert wasm.ptr_width is compiler.PtrWidth.B32
+    assert wasm.endian is compiler.Endian.Little
+
+    let linux_req = cutoff_request()
+    linux_req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu" }))
+    let linux_raw = copy_parameters(linux_req)?.get_cloned(host_triple_key()) ?? fail NotFound {}
+    assert linux_raw != host_raw && linux_raw != wasm_raw
+    let linux = decode_answer<HostTriple>(linux_raw.view_of())?
+    assert linux.arch is compiler.TargetArch.X86_64
+    assert linux.os is compiler.TargetOsKind.Linux
+    assert linux.ptr_width is compiler.PtrWidth.B64
+
+    for bad in ["", "not-a-triple"] {
+        assert HostTriple.from_triple(bad) is .None
+        let bad_req = cutoff_request()
+        bad_req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: bad.clone() }))
+        assert copy_parameters(bad_req)?.get_cloned(host_triple_key()) is .None
+    }
+
+    let forged_host = cutoff_request()
+    forged_host.parameters.insert(host_triple_key(), host_raw)
+    assert (try copy_parameters(forged_host)) is .Err(.Invalid)
+
+    let forged_rt = cutoff_request()
+    let empty_rt: Vec<RuntimeRoot> = []
+    forged_rt.parameters.insert(runtime_target_key(), blood_core.packed(empty_rt))
+    assert (try copy_parameters(forged_rt)) is .Err(.Invalid)
+}
+
+@derive(Copy)
+priv struct CachedDeriverStage {
+    priv trait_id: blood_core.DefId
+}
+
+impl blood_core.Stage<WaveRecorder> for CachedDeriverStage {
+    fn produce(stage: Self, mut ctx: WaveRecorder, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        if product == member_product(stage.trait_id, .Behavior) {
+            let bytes = required(mut ctx, .Input(pkg_meta_key("__test_deriver_program")))?
+            return [blood_core.Output { facet: .Behavior, answer: .Ready(bytes) }]
+        }
+        blood_core.Stage.produce(QueryStage<WaveRecorder> {}, mut ctx, product)?
+    }
+}
+
+priv fn host_triple_memo_inputs(mut cs: QuerySession, product: blood_core.Product) -> Vec<blood_core.InputKey> needs { std.sys.Fs } fails { CacheFault, NotFound } {
+    let probe = blood_core.Probe { domain: cs.reader.wave.domains.at(product.phase), product }
+    let memo = read_memo(mut cs.reader.cache, probe)? ?? fail NotFound {}
+    let out: Vec<blood_core.InputKey> = []
+    for ord in memo.reads {
+        if cs.reader.cache.ordinals.observation(ord)? is .Input(key) { out.push(key) }
+    }
+    out
+}
+
+priv fn host_triple_has_key(keys: [blood_core.InputKey], want: blood_core.InputKey) -> bool {
+    for k in keys { if k == want { return true } }
+    false
+}
+
+/// Import `std_src` and `app_src` into `store_dir` without publishing, returning the staged
+/// session, label-to-id map, and discovered `std.rt` runtime roots.
+priv fn stage_derive_fixture(
+    store_dir: str,
+    std_src: str,
+    app_src: str,
+) -> (blood.store_v2.Session, Map<str, blood_core.DefId>, Vec<RuntimeRoot>)
+    needs { std.sys.Fs }
+    fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault }
+{
+    let owner = blood.store_v2.recover_tip(store_dir)?
+    let std_pkg = blood.PkgMeta { id: blood.PackageId.of_root("std"), root: "std", entry: "", trust: .Std, allow_ffi: false }
+    let app_pkg = blood.PkgMeta { id: blood.PackageId.of_root("app"), root: "app", entry: "", trust: .User, allow_ffi: false }
+    let names = Map.new<blood.PackageId, str>()
+    names.insert(std_pkg.id, "std")
+    names.insert(app_pkg.id, "app")
+    let delta = blood.ingest.IngestDelta {
+        pkgs: [std_pkg, app_pkg]
+        ops: [
+            .Upsert { unit: blood.ingest.SourceUnit { path: "std/probe.blood", batch: "std", text: std_src.clone() } }
+            .Upsert { unit: blood.ingest.SourceUnit { path: "app/main.blood", batch: "app", text: app_src.clone() } }
+        ]
+    }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+    let _ = ingest_k2(mut owner, move edits)?
+    let ids = Map.new<str, blood_core.DefId>()
+    let runtime: Vec<RuntimeRoot> = []
+    for e in owner.admit_catalog()? {
+        ids.insert(e.name.label.clone(), e.id)
+        if e.name.ns == "std.rt" {
+            let full = "std.rt.${e.name.label}"
+            if blood.link.rt_known_helper(full) { runtime.push(RuntimeRoot { name: full, id: e.id }) }
+        }
+    }
+    (move owner, ids, runtime)
+}
+
+priv fn host_triple_import_derive(
+    std_src: str,
+    app_src: str,
+) -> (Map<str, blood_core.DefId>, Vec<RuntimeRoot>)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault }
+{
+    let (owner, ids, runtime) = stage_derive_fixture("/store", std_src, app_src)?
+    let cuts = blood.store_v2.Cuts {}
+    owner.publish(mut cuts)?
+    (ids, runtime)
+}
+
+test "expand, deriver, and bake record host_triple_key reads instead of close_target_key" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let app_src = "${LIVE_DERIVER_SRC}\n@derive(FieldCount) struct Row { a: u64, b: u64 }\nfn helper() -> u64 { 21 }\nconst LIT: u64 = 7\nconst CALC: u64 = helper() + helper()\nfn run() -> u64 { LIT + CALC }\n"
+            let (ids, runtime) = host_triple_import_derive(LIVE_DERIVER_STD_SRC, app_src)?
+            let stub_id = ids.get_cloned("FieldCount_for_Row") ?? fail NotFound {}
+            let trait_id = ids.get_cloned("FieldCount") ?? fail NotFound {}
+            let deriver_id = ids.get_cloned("count_fields") ?? fail NotFound {}
+            let lit_id = ids.get_cloned("LIT") ?? fail NotFound {}
+            let calc_id = ids.get_cloned("CALC") ?? fail NotFound {}
+            let run_id = ids.get_cloned("run") ?? fail NotFound {}
+
+            let expand_p = member_product(stub_id, .Expand)
+            let behavior_p = member_product(deriver_id, .Behavior)
+            let trait_beh_p = member_product(trait_id, .Behavior)
+            let lit_p = member_product(lit_id, .Bake)
+            let calc_p = member_product(calc_id, .Bake)
+
+            let base = CloseTarget { triple: "aarch64-apple-darwin", dev_image: false, runtime: runtime.clone() }
+            let bake_q = cutoff_request()
+            bake_q.cache_dir = "/cache-bake"
+            std.sys.Fs.make_dir_all("/cache-bake")?
+            bake_q.scope = .Workspace([expand_p, lit_p, calc_p])
+            bake_q.parameters.insert(close_target_key(), blood_core.packed(base.clone()))
+            let baked = QuerySession.check(blood.store_v2.recover_tip("/store")?, bake_q.clone())?
+            assert baked.is_clean()
+
+            let expand_inputs = host_triple_memo_inputs(mut baked, expand_p)?
+            assert host_triple_has_key(expand_inputs.view_of(), host_triple_key())
+            assert !host_triple_has_key(expand_inputs.view_of(), close_target_key())
+            assert !host_triple_has_key(expand_inputs.view_of(), runtime_target_key())
+
+            let deriver_inputs = host_triple_memo_inputs(mut baked, behavior_p)?
+            assert host_triple_has_key(deriver_inputs.view_of(), host_triple_key())
+            assert host_triple_has_key(deriver_inputs.view_of(), runtime_target_key())
+            assert !host_triple_has_key(deriver_inputs.view_of(), close_target_key())
+
+            let lit_inputs = host_triple_memo_inputs(mut baked, lit_p)?
+            assert host_triple_has_key(lit_inputs.view_of(), host_triple_key())
+            assert !host_triple_has_key(lit_inputs.view_of(), close_target_key())
+            assert !host_triple_has_key(lit_inputs.view_of(), runtime_target_key())
+
+            let calc_inputs = host_triple_memo_inputs(mut baked, calc_p)?
+            assert host_triple_has_key(calc_inputs.view_of(), host_triple_key())
+            assert host_triple_has_key(calc_inputs.view_of(), runtime_target_key())
+            assert !host_triple_has_key(calc_inputs.view_of(), close_target_key())
+
+            // Workspace seal with empty extra roots (matching real `blood check` borrowing).
+            let ws_q = cutoff_request()
+            ws_q.scope = .Workspace([])
+            ws_q.parameters.insert(close_target_key(), blood_core.packed(base.clone()))
+            let ws = QuerySession.check(blood.store_v2.recover_tip("/store")?, ws_q.clone())?
+            assert ws.is_clean() && ws.reader.wave.produced.contains(expand_p)
+
+            // Changing lowering options and exports reuses Expand and Behavior with 0 re-runs.
+            let opt_q = ws_q.clone()
+            opt_q.scope = .Roots([expand_p, behavior_p])
+            opt_q.parameters.insert(close_target_key(), blood_core.packed(CloseTarget {
+                options: CloseOptions { unchecked_bounds: true }, exports: [run_id], ..base.clone()
+            }))
+            let opt = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, opt_q)?
+            assert opt.is_clean() && opt.reader.cache.parent is .Some(_) && opt.reader.cache.options_changed && !opt.reader.cache.instance_changed
+            assert opt.result.stats.passes[phase_code(.Expand)] == 0
+            assert opt.result.stats.passes[phase_code(.Behavior)] == 0
+
+            // Selection cache with options change also reuses Bake with 0 re-runs.
+            let sel_q = cutoff_request()
+            sel_q.cache_dir = "/cache-sel"
+            std.sys.Fs.make_dir_all("/cache-sel")?
+            sel_q.index = .Selection
+            sel_q.scope = .Roots([lit_p, calc_p])
+            sel_q.parameters.insert(close_target_key(), blood_core.packed(base.clone()))
+            let sel_first = run_query(blood.store_v2.recover_tip("/store")?, QueryStage<WaveRecorder> {}, sel_q.clone(), .WhenClean)?
+            assert sel_first.result.issues.len() == 0
+            let sel_opt_q = sel_q.clone()
+            sel_opt_q.parameters.insert(close_target_key(), blood_core.packed(CloseTarget {
+                options: CloseOptions { unchecked_bounds: true }, ..base.clone()
+            }))
+            let sel_opt = run_query(blood.store_v2.recover_tip("/store")?, QueryStage<WaveRecorder> {}, sel_opt_q, .WhenClean)?
+            assert sel_opt.result.issues.len() == 0
+            assert sel_opt.reader.cache.parent is .Some(_) && sel_opt.reader.cache.options_changed
+            assert sel_opt.result.stats.passes[phase_code(.Bake)] == 0
+
+            // Full QueryStage under dev_image: false -> true borrows the workspace seal, keeps
+            // host_triple_key identical, and still re-runs through the separate Phase.Instance
+            // edge because `stage_deriver` reads `Instance(count_fields).CheckedUnit` which shares
+            // `Phase.Instance` with `prepare_unit`'s `instance_target_key()` read.
+            let dev_full_q = ws_q.clone()
+            dev_full_q.scope = .Roots([expand_p])
+            dev_full_q.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { dev_image: true, ..base.clone() }))
+            let dev_full = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, dev_full_q)?
+            assert dev_full.is_clean() && dev_full.reader.cache.parent is .Some(_) && dev_full.reader.cache.instance_changed
+            assert dev_full.reader.wave.parameters.get_cloned(host_triple_key()) == ws.reader.wave.parameters.get_cloned(host_triple_key())
+            assert dev_full.reader.wave.produced.contains(member_product(deriver_id, .Instance))
+
+            // Extract compiled deriver program to verify stage_expand itself under dev_image:
+            // false -> true (both read-only inspect and foreign borrow_dir check) records 0 Expand
+            // re-runs, and does not enter `wave.target_affected`.
+            let trait_probe = blood_core.Probe { domain: bake_q.domains.at(.Behavior), product: trait_beh_p }
+            let trait_memo = read_memo(mut baked.reader.cache, trait_probe)? ?? fail NotFound {}
+            let trait_out = read_blob(mut baked.reader.cache, output_key(trait_beh_p, .Behavior), trait_memo.outputs[0].blob)?
+            let .Ready(deriver_bytes) = trait_out.answer else { fail NotFound {} }
+
+            std.sys.Fs.make_dir_all("/cache-iso")?
+            let iso_stage = CachedDeriverStage { trait_id }
+            let iso_q = cutoff_request()
+            iso_q.cache_dir = "/cache-iso"
+            iso_q.scope = .Workspace([])
+            iso_q.parameters.insert(close_target_key(), blood_core.packed(base.clone()))
+            iso_q.parameters.insert(pkg_meta_key("__test_deriver_program"), deriver_bytes)
+            let iso_base = run_query(blood.store_v2.recover_tip("/store")?, iso_stage, iso_q.clone(), .WhenClean)?
+            assert iso_base.result.issues.len() == 0 && iso_base.reader.wave.produced.contains(expand_p)
+
+            let iso_dev_q = iso_q.clone()
+            iso_dev_q.scope = .Roots([expand_p])
+            iso_dev_q.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { dev_image: true, ..base.clone() }))
+            let iso_dev = run_query(blood.store_v2.recover_tip("/store")?, iso_stage, iso_dev_q.clone(), .ReadOnly)?
+            assert iso_dev.result.issues.len() == 0
+            assert iso_dev.reader.cache.parent is .Some(_) && iso_dev.reader.cache.options_changed && iso_dev.reader.cache.instance_changed
+            assert iso_dev.reader.wave.parameters.get_cloned(host_triple_key()) == iso_base.reader.wave.parameters.get_cloned(host_triple_key())
+            assert !iso_dev.reader.wave.produced.contains(expand_p)
+            assert iso_dev.result.stats.passes[phase_code(.Expand)] == 0
+
+            std.sys.Fs.make_dir_all("/cache-iso-borrow")?
+            let iso_borrow_q = QueryRequest {
+                cache_dir: "/cache-iso-borrow", borrow_dir: .Some("/cache-iso"), copy_answers: false, ..iso_dev_q
+            }
+            let iso_borrow = run_query(blood.store_v2.recover_tip("/store")?, iso_stage, iso_borrow_q, .WhenClean)?
+            assert iso_borrow.result.issues.len() == 0 && iso_borrow.reader.cache.parent is .Some(_)
+            assert !iso_borrow.reader.wave.target_affected.contains(expand_p)
+            assert !iso_borrow.reader.wave.produced.contains(expand_p)
+            assert iso_borrow.result.stats.passes[phase_code(.Expand)] == 0
+
+            // Changing triple / ptr_width (B64 -> B32) changes host_triple_key and re-runs Expand.
+            let iso_wasm_q = iso_q.clone()
+            iso_wasm_q.scope = .Roots([expand_p])
+            iso_wasm_q.parameters.insert(close_target_key(), blood_core.packed(CloseTarget {
+                triple: "wasm32-unknown-unknown", runtime: runtime.clone()
+            }))
+            let iso_wasm = run_query(blood.store_v2.recover_tip("/store")?, iso_stage, iso_wasm_q, .ReadOnly)?
+            assert iso_wasm.result.issues.len() == 0 && iso_wasm.reader.cache.parent is .None
+            assert iso_wasm.reader.wave.parameters.get_cloned(host_triple_key()) != iso_base.reader.wave.parameters.get_cloned(host_triple_key())
+            assert iso_wasm.reader.wave.produced.contains(expand_p)
+            assert iso_wasm.result.stats.passes[phase_code(.Expand)] > 0
+
+            // Full QueryStage also re-runs Expand, Behavior, and Bake cleanly on wasm32 (B32).
+            let wasm_q = ws_q.clone()
+            wasm_q.scope = .Roots([expand_p, lit_p, calc_p])
+            wasm_q.parameters.insert(close_target_key(), blood_core.packed(CloseTarget {
+                triple: "wasm32-unknown-unknown", runtime: runtime.clone()
+            }))
+            let wasm = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, wasm_q)?
+            assert wasm.is_clean() && wasm.reader.cache.parent is .None
+            assert wasm.reader.wave.produced.contains(expand_p)
+            assert wasm.reader.wave.produced.contains(lit_p)
+            assert wasm.reader.wave.produced.contains(calc_p)
+        }
+    }
+}
+
+priv fn w15_sig(seed: u64, move types: Vec<blood.TyNode>, move node: blood.SigNode) -> blood.Sig {
+    blood.Sig { hash: blood.Hash { a: seed, b: 0u64, c: 0u64, d: 0u64 }, generics: [], types: blood.Types { nodes: types }, node }
+}
+
+test "child_instance packs lifted request bytes identically to InstRequest without cloning" {
+    let owner = blood_core.DefId { hi: 11u64, lo: 1u64 }
+    let parent = blood.Hash { a: 42u64, b: 0u64, c: 0u64, d: 0u64 }
+    let key = blood.link.key_blank(blood.DefSubject.Lifted { parent, ordinal: 3u32 }, Option<u32>.None)
+    let target = blood.link.inst_hash_canonical(key)
+    let sig = w15_sig(9u64, [.Unit], .Fn {
+        params: [], ret: blood.TY_ZERO, needs: [], fails: [], has_requires: false,
+        intrinsic: .None, inline: false, budget: .None, from: [],
+    })
+    let cb = InstCallbackEntry {
+        owner_def: parent
+        parent_id: parent
+        ordinal: 3u32
+        target
+        sig: sig.clone()
+        cfg: blood.cfg.Cfg { entry: blood.Ordinal.of(0) }
+        env_slot: [0u32]
+        env_lineages: [blood.DefSubject.Definition { hi: 11u64, lo: 2u64 }]
+        env_defs: [blood.Hash { a: 77u64, b: 0u64, c: 0u64, d: 0u64 }]
+        env_sigs: [sig]
+        env_edges: [[Option<u32>.Some(0u32)]]
+    }
+    let flags = UNIT_FLAG_PROCESS
+    let lifted: Vec<InstCallbackEntry> = [cb.clone()]
+    let call = blood.link.QueuedCallee { key: key.clone(), id: target }
+    let parameters: Vec<(blood_core.InputKey, Vec<u8>)> = []
+    let made = child_instance(owner, parent, flags, lifted, call, mut parameters)?
+    let tier = TestTier.from_flags(flags)
+    let want = blood_core.packed(InstRequest { key, lifted: .Some((cb, tier)) })
+    let .Some(memo) = made.key.specialization else { fail NotFound {} }
+    assert made.id == target && made.key.id == owner && memo == inst_memo_of(want.view_of())
+    assert parameters.len() == 1 && parameters[0].1 == want && parameters[0].0 == inst_key(.Member(owner), memo)
+    let decoded = decode_answer<InstRequest>(parameters[0].1.view_of())?
+    let .Some((got_cb, got_tier)) = decoded.lifted else { fail NotFound {} }
+    assert got_cb.parent_id == parent && got_cb.ordinal == 3u32 && got_cb.target == target
+    assert got_cb.env_slot == [0u32] && got_tier == tier
+}
+
+test "const_sig_index_find matches const_find_sig_row across lineage, fallback, empty and partial tables" {
+    let d0 = blood.Hash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 }
+    let d1 = blood.Hash { a: 2u64, b: 0u64, c: 0u64, d: 0u64 }
+    let d2 = blood.Hash { a: 3u64, b: 0u64, c: 0u64, d: 0u64 }
+    let dm = blood.Hash { a: 99u64, b: 0u64, c: 0u64, d: 0u64 }
+    let l1 = blood.ingest.Lineage { hi: 1u64, lo: 1u64 }
+    let l2 = blood.ingest.Lineage { hi: 1u64, lo: 2u64 }
+    let l3 = blood.ingest.Lineage { hi: 1u64, lo: 3u64 }
+    let lm = blood.ingest.Lineage { hi: 1u64, lo: 99u64 }
+    let origin = blood.NominalOrigin { a: 1u64, b: 1u64 }
+    let s = w15_sig(1u64, [.Unit], .Const { origin, ty: blood.TY_ZERO })
+    let full = blood.Sigs {
+        lineages: [inst_bound(l1), inst_bound(l2), inst_bound(l1), blood.DefSubject.Lifted { parent: d0, ordinal: 0u32 }, inst_bound(l3)]
+        slot: []
+        defs: [d0, d0, d0, d1, d2]
+        sigs: [s.clone(), s.clone(), s.clone(), s.clone(), s.clone()]
+        edges: [[], [], [], [], []]
+    }
+    let idx = const_sig_index_build(full)
+    assert const_sig_index_find(idx, d0, .Some(l1)) == const_find_sig_row(full, d0, .Some(l1))
+    assert const_sig_index_find(idx, d0, .Some(l1)) == .Some(0u64)
+    assert const_sig_index_find(idx, d0, .Some(l2)) == const_find_sig_row(full, d0, .Some(l2))
+    assert const_sig_index_find(idx, d0, .Some(l2)) == .Some(1u64)
+    assert const_sig_index_find(idx, d0, .Some(lm)) == const_find_sig_row(full, d0, .Some(lm))
+    assert const_sig_index_find(idx, d0, .Some(lm)) == .Some(0u64)
+    assert const_sig_index_find(idx, d0, .None) == const_find_sig_row(full, d0, .None)
+    assert const_sig_index_find(idx, d1, .Some(l1)) == const_find_sig_row(full, d1, .Some(l1))
+    assert const_sig_index_find(idx, d1, .None) == .Some(3u64)
+    assert const_sig_index_find(idx, dm, .Some(l1)) == .None
+    assert const_sig_index_find(idx, dm, .None) == .None
+
+    let no_lin = blood.Sigs {
+        lineages: [], slot: [], defs: [d0, d0], sigs: [s.clone(), s.clone()], edges: [[], []]
+    }
+    let idx_no = const_sig_index_build(no_lin)
+    assert const_sig_index_find(idx_no, d0, .Some(l2)) == const_find_sig_row(no_lin, d0, .Some(l2))
+
+    let partial = blood.Sigs {
+        lineages: [inst_bound(l1)], slot: [], defs: [d0, d0], sigs: [s.clone(), s], edges: [[], []]
+    }
+    let idx_part = const_sig_index_build(partial)
+    assert const_sig_index_find(idx_part, d0, .Some(l1)) == const_find_sig_row(partial, d0, .Some(l1))
+    assert const_sig_index_find(idx_part, d0, .Some(l2)) == const_find_sig_row(partial, d0, .Some(l2))
+}
+
+test "const_reject_linear_thunks handles multi-thunk batches when moving env on the final entry" {
+    let origin = blood.NominalOrigin { a: 5u64, b: 6u64 }
+    let ok_h = blood.Hash { a: 300u64, b: 0u64, c: 0u64, d: 0u64 }
+    let lin_h = blood.Hash { a: 301u64, b: 0u64, c: 0u64, d: 0u64 }
+    let cell_h = blood.Hash { a: 302u64, b: 0u64, c: 0u64, d: 0u64 }
+    let c_ok = blood.Hash { a: 310u64, b: 0u64, c: 0u64, d: 0u64 }
+    let c_lin = blood.Hash { a: 311u64, b: 0u64, c: 0u64, d: 0u64 }
+    let c_cell = blood.Hash { a: 312u64, b: 0u64, c: 0u64, d: 0u64 }
+    let ok_struct = w15_sig(300u64, [], .Struct { origin, fields: [], ownership: .Affine })
+    let lin_struct = w15_sig(301u64, [], .Struct { origin: blood.NominalOrigin { a: 5u64, b: 7u64 }, fields: [], ownership: .Linear })
+    let cell_struct = w15_sig(302u64, [], .Struct { origin: blood.NominalOrigin { a: 5u64, b: 8u64 }, fields: [], ownership: .Affine, interior_mut: true })
+    let named0 = blood.TyNode.Named { slot: blood.SlotPath { slots: [0u16] }, args: [] }
+    let const_named = w15_sig(310u64, [named0], .Const { origin, ty: blood.TY_ZERO })
+    let all = blood.Sigs {
+        lineages: [
+            blood.DefSubject.Definition { hi: 9u64, lo: 0u64 }
+            blood.DefSubject.Definition { hi: 9u64, lo: 1u64 }
+            blood.DefSubject.Definition { hi: 9u64, lo: 2u64 }
+            blood.DefSubject.Definition { hi: 9u64, lo: 3u64 }
+            blood.DefSubject.Definition { hi: 9u64, lo: 4u64 }
+            blood.DefSubject.Definition { hi: 9u64, lo: 5u64 }
+        ]
+        slot: []
+        defs: [ok_h, lin_h, cell_h, c_ok, c_lin, c_cell]
+        sigs: [ok_struct, lin_struct, cell_struct, const_named.clone(), const_named.clone(), const_named]
+        edges: [[], [], [], [.Some(0u32)], [.Some(1u32)], [.Some(2u32)]]
+    }
+    let unit_ty = blood.TyTree { types: blood.Types { nodes: [.Unit] }, root: blood.TY_ZERO }
+    let req_ok = ConstEvalRequest { def: c_ok, name: "demo.OK", ty: unit_ty.clone() }
+    let req_lin = ConstEvalRequest { def: c_lin, name: "demo.LIN", ty: unit_ty.clone() }
+    let req_cell = ConstEvalRequest { def: c_cell, name: "demo.CELL", ty: unit_ty }
+    const_reject_linear_thunks(all, [c_ok, c_ok], [req_ok.clone(), req_ok.clone()])?
+    let .Err(e_lin_last) = (try const_reject_linear_thunks(all, [c_ok, c_lin], [req_ok.clone(), req_lin.clone()])) else { assert false; return }
+    assert e_lin_last.why is ExpandWhy.EvalGap { what } && what.contains("linear value")
+    let .Err(e_lin_first) = (try const_reject_linear_thunks(all, [c_lin, c_ok], [req_lin, req_ok.clone()])) else { assert false; return }
+    assert e_lin_first.why is ExpandWhy.EvalGap { what } && what.contains("linear value")
+    let .Err(e_cell_last) = (try const_reject_linear_thunks(all, [c_ok, c_ok, c_cell], [req_ok.clone(), req_ok, req_cell])) else { assert false; return }
+    assert e_cell_last.why is ExpandWhy.EvalGap { what } && what.contains("interior mutability")
+}

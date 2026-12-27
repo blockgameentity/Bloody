@@ -1,0 +1,1206 @@
+/// Lua 5.1 standard library, Lua BitOp, and host function dispatch.
+namespace lua
+
+priv fn arg_at(args: [Val], i: u64) -> Val {
+    if i < args.len() { args[i] } else { .Nil }
+}
+
+priv fn need_table(args: [Val], i: u64, fname: str) -> u32 fails { LuaErr } {
+    if i < args.len() {
+        if args[i] is .Table(tid) {
+            return tid
+        }
+    }
+    fail runtime_err("bad argument to '$fname' (table expected)")
+}
+
+priv fn need_str(mut vm: VmState, args: [Val], i: u64, fname: str) -> u32 fails { LuaErr } {
+    if i < args.len() {
+        match args[i] {
+            .Str(sid) => return sid,
+            .Num(x) => return intern_vec(mut vm, format_num_lua(mut vm.budget, x)?)?,
+            _ => (),
+        }
+    }
+    fail runtime_err("bad argument to '$fname' (string expected)")
+}
+
+priv fn need_num(mut vm: VmState, args: [Val], i: u64, fname: str) -> f64 fails { LuaErr } {
+    if i < args.len() {
+        if value_to_num(mut vm.budget, vm.strings, args[i])? is .Some(x) {
+            return x
+        }
+    }
+    fail runtime_err("bad argument to '$fname' (number expected)")
+}
+
+priv fn need_int(mut vm: VmState, args: [Val], i: u64, fname: str) -> i64 fails { LuaErr } {
+    f64_to_i64(need_num(mut vm, args, i, fname)?)
+}
+
+priv fn opt_int(
+    mut vm: VmState,
+    args: [Val],
+    i: u64,
+    default_v: i64,
+    fname: str,
+) -> i64 fails { LuaErr } {
+    if i >= args.len() || args[i] is .Nil {
+        return default_v
+    }
+    need_int(mut vm, args, i, fname)?
+}
+
+priv fn table_sort(mut vm: VmState, tid: u32, comp: Option<Val>) needs { Host } fails { LuaErr } {
+    let n: u64 = table_rawlen(mut vm, tid)?
+    if n <= 1 {
+        return
+    }
+    let ti = tid.to_u64()
+    let slot_count = std.u64.saturating_add(vm.tables[ti].array.len(), vm.tables[ti].entries.len())
+    if n > slot_count {
+        vm.error_val = .None
+        fail runtime_err("bad argument #1 to 'sort' (array too big)")
+    }
+    budget_charge_steps(mut vm.budget, n)?
+    let mem = std.u64.saturating_mul(n, 32)
+    budget_charge_mem(mut vm.budget, mem)?
+    let sort_res: Result<(), LuaErr> = try {
+        let items: Vec<Val> = Vec.with_capacity(n)
+        for i in 1..(n + 1) {
+            items.push(table_rawget_int(mut vm, tid, i.to_i64())?)
+        }
+        // Bottom-up stable merge sort (zero host recursion, O(n log n)).
+        let width: u64 = 1
+        while width < n {
+            let next: Vec<Val> = Vec.with_capacity(n)
+            let left: u64 = 0
+            while left < n {
+                let mid: u64 = if left + width < n { left + width } else { n }
+                let right: u64 = if left + width * 2 < n { left + width * 2 } else { n }
+                let i: u64 = left
+                let j: u64 = mid
+                while i < mid && j < right {
+                    budget_charge_steps(mut vm.budget, 1)?
+                    // Stable: pick `items[j]` only when `items[j] < items[i]`.
+                    let rhs_less: bool = match comp {
+                        .Some(cf) => {
+                            let cargs: Vec<Val> = []
+                            cargs.push(items[j])
+                            cargs.push(items[i])
+                            let cv: ChargedVals = call_sync(mut vm, cf, move cargs)?
+                            let rv: Val = vals_first(mut vm.budget, move cv)
+                            is_truthy(rv)
+                        },
+                        .None => lua_lt(mut vm, items[j], items[i])?,
+                    }
+                    if rhs_less {
+                        next.push(items[j])
+                        j += 1
+                    } else {
+                        next.push(items[i])
+                        i += 1
+                    }
+                }
+                while i < mid {
+                    next.push(items[i])
+                    i += 1
+                }
+                while j < right {
+                    next.push(items[j])
+                    j += 1
+                }
+                left = right
+            }
+            items = move next
+            width = width * 2
+        }
+        for i in 0..n {
+            table_rawset_int(mut vm, tid, (i + 1).to_i64(), items[i])?
+        }
+    }
+    budget_release_mem(mut vm.budget, mem)
+    sort_res?
+}
+
+priv fn math_frexp(x: f64) -> (f64, f64) {
+    if x == 0.0 || !std.f64.is_finite(x) {
+        return (x, 0.0)
+    }
+    let bits: u64 = x.to_bits()
+    let sign: u64 = bits & 0x8000_0000_0000_0000u64
+    let exp_bits: u64 = (bits >> 52) & 0x7ffu64
+    let e: i64 = 0
+    if exp_bits == 0 {
+        let scaled: f64 = x * std.f64.from_bits((1023u64 + 54u64) << 52)
+        bits = scaled.to_bits()
+        exp_bits = (bits >> 52) & 0x7ffu64
+        e = exp_bits.to_i64() - 1022 - 54
+    } else {
+        e = exp_bits.to_i64() - 1022
+    }
+    let mant_bits: u64 = sign | (0x3feu64 << 52) | (bits & 0x000f_ffff_ffff_ffffu64)
+    (std.f64.from_bits(mant_bits), e.to_f64())
+}
+
+/// Exact IEEE-754 binary64 `m * 2^e` with at most one final rounding into subnormal range.
+/// Intermediate down-scaling steps by `2^-969` (`-1022 + 53`) so normal values stay normal
+/// until the single final multiply.
+priv fn math_ldexp(m_in: f64, e_in: i64) -> f64 {
+    let m: f64 = m_in
+    let e: i64 = e_in
+    if m == 0.0 || !std.f64.is_finite(m) || e == 0 {
+        return m
+    }
+    if e > 1023 {
+        let up: f64 = std.f64.from_bits(2046u64 << 52)
+        m = m * up
+        e -= 1023
+        if e > 1023 {
+            m = m * up
+            e -= 1023
+            if e > 1023 { e = 1023 }
+        }
+    } else if e < -1022 {
+        let down: f64 = std.f64.from_bits((1023u64 - 969u64) << 52)
+        m = m * down
+        e += 969
+        if e < -1022 {
+            m = m * down
+            e += 969
+            if e < -1022 { e = -1022 }
+        }
+    }
+    m * std.f64.from_bits((e + 1023).to_u64() << 52)
+}
+
+@overflow(wrap)
+priv fn rand_range(mut vm: VmState, lo: i64, hi: i64) -> i64 {
+    let span: u64 = hi.to_u64() - lo.to_u64()
+    if span == 0xffff_ffff_ffff_ffffu64 {
+        vm.rng.next().to_i64()
+    } else {
+        (lo.to_u64() + vm.rng.below(span + 1)).to_i64()
+    }
+}
+
+priv fn bit_result(u: u32) -> Vec<Val> {
+    [.Num(u.to_i32().to_i64().to_f64())]
+}
+
+@overflow(wrap)
+priv fn bit_lshift(u: u32, n: u32) -> u32 {
+    u << (n & 31u32)
+}
+
+@overflow(wrap)
+priv fn bit_rshift(u: u32, n: u32) -> u32 {
+    u >> (n & 31u32)
+}
+
+@overflow(wrap)
+priv fn bit_arshift(u: u32, n: u32) -> i32 {
+    u.to_i32() >> (n & 31u32).to_i32()
+}
+
+priv fn bit_tohex(u: u32, n_in: i64) -> Vec<u8> {
+    let case: std.enc.Case = if n_in < 0 { .Upper } else { .Lower }
+    let width = std.num.min(n_in.unsigned_abs(), 8)
+    let out: Vec<u8> = Vec.with_capacity(width)
+    let i = width
+    while i > 0 {
+        i -= 1
+        let shift = (i * 4).to_u32()
+        out.push(std.enc.hex_digit_in((u >> shift).to_u64(), case))
+    }
+    out
+}
+
+/// Bit-exact IEEE-754 binary64 remainder `x - trunc(x / y) * y` (handles huge magnitudes like
+/// `fmod(1e100, 3) == 1`, subnormals, signed zero, infinities, and NaN without float loss).
+priv fn math_fmod(mut budget: Budget, x: f64, y: f64) -> f64 fails { LuaErr } {
+    let ux: u64 = x.to_bits()
+    let uy: u64 = y.to_bits()
+    let sign_mask: u64 = 1 << 63
+    let sx: u64 = ux & sign_mask
+    let uxi: u64 = ux & (sign_mask - 1u64)
+    let uyi: u64 = uy & (sign_mask - 1u64)
+    let inf_bits: u64 = 0x7ff0_0000_0000_0000u64
+    if uyi == 0 || uyi > inf_bits || uxi >= inf_bits {
+        return std.f64.NAN
+    }
+    if uxi <= uyi {
+        if uxi == uyi {
+            return std.f64.from_bits(sx)
+        }
+        return x
+    }
+    let frac_mask: u64 = (1u64 << 52) - 1u64
+    let imp_bit: u64 = 1 << 52
+    let ex: i64 = ((uxi >> 52) & 0x7ffu64).to_i64()
+    let mx: u64 = uxi & frac_mask
+    if ex == 0 {
+        let shift = mx.leading_zeros() - 11
+        mx = mx << shift
+        ex = 1 - shift.to_i64()
+    } else {
+        mx = mx | imp_bit
+    }
+    let ey: i64 = ((uyi >> 52) & 0x7ffu64).to_i64()
+    let my: u64 = uyi & frac_mask
+    if ey == 0 {
+        let shift = my.leading_zeros() - 11
+        my = my << shift
+        ey = 1 - shift.to_i64()
+    } else {
+        my = my | imp_bit
+    }
+    let exponent_gap = (ex - ey).to_u64()
+    budget_charge_steps(mut budget, 1 + exponent_gap / STEP_BYTES_STRIDE)?
+    while ex > ey {
+        if mx >= my {
+            mx -= my
+        }
+        if mx == 0 {
+            return std.f64.from_bits(sx)
+        }
+        mx = mx << 1
+        ex -= 1
+    }
+    if mx >= my {
+        mx -= my
+    }
+    if mx == 0 {
+        return std.f64.from_bits(sx)
+    }
+    if mx < imp_bit {
+        let normalize_shift = mx.leading_zeros() - 11
+        mx = mx << normalize_shift
+        ex -= normalize_shift.to_i64()
+    }
+    if ex > 0 {
+        std.f64.from_bits(sx | (ex.to_u64() << 52) | (mx & frac_mask))
+    } else {
+        let shift: u64 = (1 - ex).to_u64()
+        std.f64.from_bits(sx | (mx >> shift))
+    }
+}
+
+priv fn prepend_ok(mut b: Budget, move cv: ChargedVals) -> ChargedVals fails { LuaErr } {
+    let old_bytes: u64 = cv.bytes
+    let out_bytes = std.u64.saturating_mul(cv.vals.len() + 1, 16)
+    let r: Result<Vec<Val>, LuaErr> = try {
+        budget_charge_mem(mut b, out_bytes)?
+        let out: Vec<Val> = Vec.with_capacity(cv.vals.len() + 1)
+        out.push(.Bool(true))
+        for v in move cv.vals {
+            out.push(v)
+        }
+        out
+    }
+    budget_release_mem(mut b, old_bytes)
+    ChargedVals { vals: r?, bytes: out_bytes }
+}
+
+priv fn call_pcall(
+    mut vm: VmState,
+    move args: Vec<Val>,
+) -> ChargedVals needs { Host } fails { LuaErr } {
+    if args.len() == 0 {
+        fail runtime_err("bad argument #1 to 'pcall' (value expected)")
+    }
+    let callee: Val = args[0]
+    let carg_n: u64 = args.len() - 1
+    let carg_bytes = std.u64.saturating_mul(carg_n, 16)
+    budget_charge_mem(mut vm.budget, carg_bytes)?
+    let cargs: Vec<Val> = Vec.with_capacity(carg_n)
+    for i in 1..args.len() {
+        cargs.push(args[i])
+    }
+    let outcome_res: Result<PcallOutcome, LuaErr> = try { pcall_sync(mut vm, callee, move cargs)? }
+    budget_release_mem(mut vm.budget, carg_bytes)
+    match outcome_res? {
+        .Ok(cv) => prepend_ok(mut vm.budget, move cv)?,
+        .Err(ev) => vals_plain([.Bool(false), ev]),
+    }
+}
+
+priv fn call_xpcall(
+    mut vm: VmState,
+    move args: Vec<Val>,
+) -> ChargedVals needs { Host } fails { LuaErr } {
+    if args.len() < 2 {
+        fail runtime_err("bad argument to 'xpcall' (value expected)")
+    }
+    let callee: Val = args[0]
+    let msgh: Val = args[1]
+    match pcall_sync(mut vm, callee, [])? {
+        .Ok(cv) => prepend_ok(mut vm.budget, move cv)?,
+        .Err(ev) => match pcall_sync(mut vm, msgh, [ev])? {
+            .Ok(hvals) => vals_plain([.Bool(false), vals_first(mut vm.budget, move hvals)]),
+            .Err(_) => vals_plain([.Bool(false), intern_text(mut vm, "error in error handling")?]),
+        },
+    }
+}
+
+priv fn call_select(mut vm: VmState, move args: Vec<Val>) -> ChargedVals fails { LuaErr } {
+    if args.len() == 0 {
+        fail runtime_err("bad argument #1 to 'select' (number expected)")
+    }
+    let n_rest: u64 = args.len() - 1
+    if args[0] is .Str(sid) {
+        if vm.strings[sid.to_u64()].len() > 0 && vm.strings[sid.to_u64()][0] == '#' {
+            return vals_plain([.Num(n_rest.to_f64())])
+        }
+    }
+    let idx: i64 = need_int(mut vm, args, 0, "select")?
+    if idx < 0 {
+        idx = idx + (n_rest.to_i64() + 1)
+    }
+    if idx < 1 {
+        fail runtime_err("bad argument #1 to 'select' (index out of range)")
+    }
+    let start: u64 = idx.to_u64()
+    let out_len: u64 = if start < args.len() { args.len() - start } else { 0 }
+    let out_bytes = std.u64.saturating_mul(out_len, 16)
+    budget_charge_mem(mut vm.budget, out_bytes)?
+    let out: Vec<Val> = Vec.with_capacity(out_len)
+    while start < args.len() {
+        out.push(args[start])
+        start += 1
+    }
+    ChargedVals { vals: move out, bytes: out_bytes }
+}
+
+priv fn call_unpack(mut vm: VmState, move args: Vec<Val>) -> ChargedVals fails { LuaErr } {
+    let tid: u32 = need_table(args, 0, "unpack")?
+    let tlen: u64 = table_rawlen(mut vm, tid)?
+    let i: i64 = opt_int(mut vm, args, 1, 1, "unpack")?
+    let j: i64 = opt_int(mut vm, args, 2, tlen.to_i64(), "unpack")?
+    if i > j {
+        return vals_plain([])
+    }
+    let span: i64 = if j >= 0 && i < 0 && j > std.i64.MAX + i {
+        std.i64.MAX
+    } else {
+        j - i
+    }
+    if span >= 8000 {
+        fail runtime_err("too many results to unpack")
+    }
+    let count: u64 = (span + 1).to_u64()
+    budget_charge_steps(mut vm.budget, count)?
+    let out_bytes = std.u64.saturating_mul(count, 16)
+    budget_charge_mem(mut vm.budget, out_bytes)?
+    let res: Result<Vec<Val>, LuaErr> = try {
+        let out: Vec<Val> = Vec.with_capacity(count)
+        let k: i64 = i
+        while k <= j {
+            out.push(table_rawget_int(mut vm, tid, k)?)
+            if k == j { break }
+            k += 1
+        }
+        out
+    }
+    match res {
+        .Ok(vals) => ChargedVals { vals: move vals, bytes: out_bytes },
+        .Err(e) => {
+            budget_release_mem(mut vm.budget, out_bytes)
+            fail e
+        },
+    }
+}
+
+priv fn call_str_byte(mut vm: VmState, move args: Vec<Val>) -> ChargedVals fails { LuaErr } {
+    let sid: u32 = need_str(mut vm, args, 0, "byte")?
+    let len: u64 = vm.strings[sid.to_u64()].len()
+    let posi: i64 = resolve_rel_pos(opt_int(mut vm, args, 1, 1, "byte")?, len)
+    let pose: i64 = if args.len() >= 3 && !(args[2] is .Nil) {
+        resolve_rel_pos(need_int(mut vm, args, 2, "byte")?, len)
+    } else {
+        posi
+    }
+    let s: i64 = if posi < 1 { 1 } else { posi }
+    let e: i64 = if pose > len.to_i64() { len.to_i64() } else { pose }
+    if s > e {
+        return vals_plain([])
+    }
+    let span: i64 = e - s
+    if span >= 8000 {
+        fail runtime_err("string slice too long")
+    }
+    let count: u64 = (span + 1).to_u64()
+    budget_charge_steps(mut vm.budget, count)?
+    let out_bytes = std.u64.saturating_mul(count, 16)
+    budget_charge_mem(mut vm.budget, out_bytes)?
+    let out: Vec<Val> = Vec.with_capacity(count)
+    let k: i64 = s
+    while k <= e {
+        out.push(.Num(vm.strings[sid.to_u64()][(k - 1).to_u64()].to_i64().to_f64()))
+        if k == e { break }
+        k += 1
+    }
+    ChargedVals { vals: move out, bytes: out_bytes }
+}
+
+priv fn call_host(
+    mut vm: VmState,
+    closure_id: u32,
+    move args: Vec<Val>,
+) -> ChargedVals needs { Host } fails { LuaErr } {
+    let ci: u64 = closure_id.to_u64()
+    let u_name: u64 = vm.closures[ci].upvals[0].to_u64()
+    let name: str = match vm.upvals[u_name] {
+        .Closed(.Str(sid)) => bytes_to_str(vm.strings[sid.to_u64()]),
+        _ => "",
+    }
+    let saved_mem: u64 = vm.budget.mem_bytes
+    let pub_args_res: Result<Vec<Value>, LuaErr> = try {
+        budget_charge_steps(mut vm.budget, 1 + args.len() / 16)?
+        budget_charge_mem(mut vm.budget, std.u64.saturating_mul(args.len(), 32))?
+        let tmp: Vec<Value> = Vec.with_capacity(args.len())
+        for i in 0..args.len() {
+            let visiting: Vec<u32> = []
+            tmp.push(value_to_public(mut vm, args[i], 0, mut visiting)?)
+        }
+        tmp
+    }
+    vm.budget.mem_bytes = saved_mem
+    let pub_args: Vec<Value> = pub_args_res?
+    let host_res: Result<Vec<Value>, Error> = try { Host.call(name, pub_args)? }
+    let raw_vals: Vec<Value> = match host_res {
+        .Ok(vs) => vs,
+        .Err(Error { kind, message }) => {
+            vm.error_val = .None
+            fail LuaErr { kind, msg: message }
+        },
+    }
+    let ret_bytes = reserve_public_vals(mut vm.budget, raw_vals.len())?
+    errdefer budget_release_mem(mut vm.budget, ret_bytes)
+    let out_vals: Vec<Val> = Vec.with_capacity(raw_vals.len())
+    for rv in move raw_vals {
+        out_vals.push(value_from_public(mut vm, rv, 0)?)
+    }
+    ChargedVals { vals: move out_vals, bytes: ret_bytes }
+}
+
+priv fn call_base(
+    mut vm: VmState,
+    native: BaseFn,
+    move args: Vec<Val>,
+) -> Vec<Val> needs { Host } fails { LuaErr } {
+    match native {
+        .Type => {
+            if args.len() == 0 {
+                fail runtime_err("bad argument #1 to 'type' (value expected)")
+            }
+            [intern_text(mut vm, value_type_name(args[0]))?]
+        },
+        .ToString => {
+            if args.len() == 0 {
+                fail runtime_err("bad argument #1 to 'tostring' (value expected)")
+            }
+            [lua_tostring_value(mut vm, args[0])?]
+        },
+        .ToNumber => {
+            if args.len() == 0 {
+                fail runtime_err("bad argument #1 to 'tonumber' (value expected)")
+            }
+            let base_i = opt_int(mut vm, args, 1, 10, "tonumber")?
+            if base_i == 10 {
+                return match value_to_num(mut vm.budget, vm.strings, args[0])? {
+                    .Some(x) => [.Num(x)],
+                    .None => [.Nil],
+                }
+            }
+            if base_i < 2 || base_i > 36 {
+                fail runtime_err("bad argument #2 to 'tonumber' (base out of range)")
+            }
+            let sid: u32 = need_str(mut vm, args, 0, "tonumber")?
+            budget_charge_byte_steps(mut vm.budget, vm.strings[sid.to_u64()].len())?
+            match parse_radix(vm.strings[sid.to_u64()], base_i.to_u8()) {
+                .Some(x) => [.Num(x)],
+                .None => [.Nil],
+            }
+        },
+        .Next => {
+            let tid: u32 = need_table(args, 0, "next")?
+            let k: Val = arg_at(args, 1)
+            match table_next(mut vm, tid, k)? {
+                .Some((ek, ev)) => [ek, ev],
+                .None => [.Nil],
+            }
+        },
+        .Pairs => {
+            let tid: u32 = need_table(args, 0, "pairs")?
+            [.Native(.Base(.Next)), .Table(tid), .Nil]
+        },
+        .Ipairs => {
+            let tid: u32 = need_table(args, 0, "ipairs")?
+            [.Native(.Base(.IpairsAux)), .Table(tid), .Num(0.0)]
+        },
+        .IpairsAux => {
+            let tid: u32 = need_table(args, 0, "ipairs")?
+            let cur: i64 = need_int(mut vm, args, 1, "ipairs")?
+            let max_exact_index: i64 = 1 << 53
+            if cur < -max_exact_index || cur >= max_exact_index {
+                return [.Nil]
+            }
+            let idx: i64 = cur + 1
+            let v: Val = table_rawget_int(mut vm, tid, idx)?
+            if v is .Nil {
+                [.Nil]
+            } else {
+                [.Num(idx.to_f64()), v]
+            }
+        },
+        .RawGet => {
+            let tid: u32 = need_table(args, 0, "rawget")?
+            [table_rawget(mut vm, tid, arg_at(args, 1))?]
+        },
+        .RawSet => {
+            let tid: u32 = need_table(args, 0, "rawset")?
+            if args.len() < 3 {
+                fail runtime_err("bad argument to 'rawset' (value expected)")
+            }
+            table_rawset(mut vm, tid, args[1], args[2])?
+            [.Table(tid)]
+        },
+        .RawEqual => {
+            if args.len() < 2 {
+                fail runtime_err("bad argument to 'rawequal' (value expected)")
+            }
+            [.Bool(values_rawequal(args[0], args[1]))]
+        },
+        .GetMetatable => {
+            if args.len() == 0 {
+                fail runtime_err("bad argument #1 to 'getmetatable' (value expected)")
+            }
+            match get_metatable(vm, args[0]) {
+                .Some(mt) => {
+                    let prot: Val = table_rawget_str(mut vm, mt, "__metatable")?
+                    if !(prot is .Nil) { [prot] } else { [.Table(mt)] }
+                },
+                .None => [.Nil],
+            }
+        },
+        .SetMetatable => {
+            let tid: u32 = need_table(args, 0, "setmetatable")?
+            if args.len() < 2 {
+                fail runtime_err("bad argument #2 to 'setmetatable' (nil or table expected)")
+            }
+            if vm.tables[tid.to_u64()].metatable is .Some(old_mt) {
+                let prot: Val = table_rawget_str(mut vm, old_mt, "__metatable")?
+                if !(prot is .Nil) {
+                    fail runtime_err("cannot change a protected metatable")
+                }
+            }
+            match args[1] {
+                .Nil => vm.tables[tid.to_u64()].metatable = .None,
+                .Table(mt) => vm.tables[tid.to_u64()].metatable = .Some(mt),
+                _ => fail runtime_err("bad argument #2 to 'setmetatable' (nil or table expected)"),
+            }
+            [.Table(tid)]
+        },
+        .Assert => {
+            if args.len() == 0 {
+                fail runtime_err("bad argument #1 to 'assert' (value expected)")
+            }
+            if !is_truthy(args[0]) {
+                if args.len() >= 2 && !(args[1] is .Nil) {
+                    vm.error_val = .Some(args[1])
+                    fail LuaErr { kind: .Runtime, msg: "" }
+                }
+                vm.error_val = .None
+                fail runtime_err("assertion failed!")
+            }
+            args
+        },
+        .Error => {
+            let ev: Val = if args.len() == 0 { .Nil } else { args[0] }
+            vm.error_val = .Some(ev)
+            fail LuaErr { kind: .Runtime, msg: if ev is .Nil { "error" } else { "" } }
+        },
+        .Print => {
+            let out: OutBuf = buf_new()
+            let res: Result<(str, u64), LuaErr> = try {
+                for i in 0..args.len() {
+                    budget_charge_steps(mut vm.budget, 1)?
+                    if i > 0 {
+                        buf_push_byte(mut vm.budget, mut out, '\t')?
+                    }
+                    let sid: u32 = lua_tostring(mut vm, args[i])?
+                    let slen: u64 = vm.strings[sid.to_u64()].len()
+                    buf_charge(mut vm.budget, mut out, slen)?
+                    budget_charge_byte_steps(mut vm.budget, slen)?
+                    out.bytes.push_bytes(vm.strings[sid.to_u64()])
+                }
+                let olen: u64 = out.bytes.len()
+                let max_exp: u64 = if std.bytes.is_valid_utf8(out.bytes) {
+                    olen
+                } else {
+                    std.u64.saturating_mul(olen, 3)
+                }
+                budget_charge_byte_steps(mut vm.budget, olen)?
+                let exp_charge = std.u64.saturating_add(24, max_exp)
+                budget_charge_mem(mut vm.budget, exp_charge)?
+                (bytes_to_str(out.bytes), exp_charge)
+            }
+            let raw_charged: u64 = out.charged
+            out = buf_new()
+            budget_release_mem(mut vm.budget, raw_charged)
+            match res {
+                .Ok((line, exp_charge)) => {
+                    let charge = std.u64.saturating_add(24, line.len())
+                    if exp_charge > charge {
+                        budget_release_mem(mut vm.budget, exp_charge - charge)
+                    } else if charge > exp_charge {
+                        let extra: u64 = charge - exp_charge
+                        if (try budget_charge_mem(mut vm.budget, extra)) is .Err(e) {
+                            budget_release_mem(mut vm.budget, exp_charge)
+                            fail e
+                        }
+                    }
+                    Host.print(line)
+                    vm.output.push(move line)
+                    vm.output_bytes += charge
+                },
+                .Err(e) => fail e,
+            }
+            []
+        },
+        .CollectGarbage => [.Num(0.0)],
+        .Pcall | .Xpcall | .Select | .Unpack | .HostCall => [],
+    }
+}
+
+priv fn call_table(
+    mut vm: VmState,
+    native: TableFn,
+    move args: Vec<Val>,
+) -> Vec<Val> needs { Host } fails { LuaErr } {
+    match native {
+        .Insert => {
+            let tid: u32 = need_table(args, 0, "insert")?
+            let tlen: i64 = table_rawlen(mut vm, tid)?.to_i64()
+            if args.len() == 2 {
+                table_rawset_int(mut vm, tid, tlen + 1, args[1])?
+            } else if args.len() == 3 {
+                let pos_f: f64 = need_num(mut vm, args, 1, "insert")?
+                let is_int: bool = std.f64.is_finite(pos_f) && std.f64.trunc(pos_f) == pos_f
+                if !is_int || pos_f < 1.0 || pos_f > 9007199254740992.0 {
+                    fail runtime_err("bad argument #2 to 'insert' (position out of bounds)")
+                }
+                let pos: i64 = pos_f.to_i64()
+                if pos < 1 || pos > tlen + 1 {
+                    fail runtime_err("bad argument #2 to 'insert' (position out of bounds)")
+                }
+                let i: i64 = tlen + 1
+                while i > pos {
+                    budget_charge_steps(mut vm.budget, 1)?
+                    let prev: Val = table_rawget_int(mut vm, tid, i - 1)?
+                    table_rawset_int(mut vm, tid, i, prev)?
+                    i -= 1
+                }
+                table_rawset_int(mut vm, tid, pos, args[2])?
+            } else {
+                fail runtime_err("wrong number of arguments to 'insert'")
+            }
+            []
+        },
+        .Remove => {
+            let tid: u32 = need_table(args, 0, "remove")?
+            let tlen: i64 = table_rawlen(mut vm, tid)?.to_i64()
+            if args.len() < 2 || args[1] is .Nil {
+                if tlen == 0 {
+                    return []
+                }
+                let old: Val = table_rawget_int(mut vm, tid, tlen)?
+                table_rawset_int(mut vm, tid, tlen, .Nil)?
+                return [old]
+            }
+            let pos_f: f64 = need_num(mut vm, args, 1, "remove")?
+            let is_int: bool = std.f64.is_finite(pos_f) && std.f64.trunc(pos_f) == pos_f
+            if !is_int || pos_f < 0.0 || pos_f > 9007199254740992.0 {
+                fail runtime_err("bad argument #2 to 'remove' (position out of bounds)")
+            }
+            let pos: i64 = pos_f.to_i64()
+            let valid: bool = (tlen > 0 && pos >= 1 && pos <= tlen) || pos == 0 || pos == tlen + 1
+            if !valid {
+                fail runtime_err("bad argument #2 to 'remove' (position out of bounds)")
+            }
+            if pos < 1 || pos > tlen {
+                return []
+            }
+            let old: Val = table_rawget_int(mut vm, tid, pos)?
+            let i: i64 = pos
+            while i < tlen {
+                budget_charge_steps(mut vm.budget, 1)?
+                let nxt: Val = table_rawget_int(mut vm, tid, i + 1)?
+                table_rawset_int(mut vm, tid, i, nxt)?
+                i += 1
+            }
+            table_rawset_int(mut vm, tid, tlen, .Nil)?
+            [old]
+        },
+        .Concat => {
+            let tid: u32 = need_table(args, 0, "concat")?
+            let has_sep: bool = args.len() >= 2 && !(args[1] is .Nil)
+            let sep_id: u32 = if has_sep { need_str(mut vm, args, 1, "concat")? } else { 0 }
+            let sep_len: u64 = if has_sep { vm.strings[sep_id.to_u64()].len() } else { 0 }
+            let tlen: i64 = table_rawlen(mut vm, tid)?.to_i64()
+            let i: i64 = opt_int(mut vm, args, 2, 1, "concat")?
+            let j: i64 = opt_int(mut vm, args, 3, tlen, "concat")?
+            if i > j {
+                return [intern_text(mut vm, "")?]
+            }
+            let out: OutBuf = buf_new()
+            let res: Result<(), LuaErr> = try {
+                let k: i64 = i
+                while k <= j {
+                    budget_charge_steps(mut vm.budget, 1)?
+                    if k > i && sep_len > 0 {
+                        buf_push_bytes(mut vm.budget, mut out, vm.strings[sep_id.to_u64()])?
+                    }
+                    let ev: Val = table_rawget_int(mut vm, tid, k)?
+                    match ev {
+                        .Str(sid) => {
+                            buf_push_bytes(mut vm.budget, mut out, vm.strings[sid.to_u64()])?
+                        },
+                        .Num(x) => {
+                            let nb: Vec<u8> = format_num_lua(mut vm.budget, x)?
+                            buf_push_bytes(mut vm.budget, mut out, nb)?
+                        },
+                        _ => {
+                            let tn: str = value_type_name(ev)
+                            let em: str = "invalid value ($tn) at index $k in table for 'concat'"
+                            fail runtime_err(em)
+                        },
+                    }
+                    if k == j { break }
+                    k += 1
+                }
+            }
+            budget_release_mem(mut vm.budget, out.charged)
+            res?
+            [.Str(intern_vec(mut vm, out.bytes.into_vec())?)]
+        },
+        .Sort => {
+            let tid: u32 = need_table(args, 0, "sort")?
+            let comp: Option<Val> = if args.len() >= 2 && !(args[1] is .Nil) {
+                if args[1] is .Closure(_) || args[1] is .Native(_) {
+                    .Some(args[1])
+                } else {
+                    fail runtime_err("bad argument #2 to 'sort' (function expected)")
+                }
+            } else {
+                .None
+            }
+            table_sort(mut vm, tid, comp)?
+            []
+        },
+        .Maxn => {
+            let tid: u32 = need_table(args, 0, "maxn")?
+            let ti: u64 = tid.to_u64()
+            let max_v: f64 = 0.0
+            let ai = vm.tables[ti].array.len()
+            while ai > 0 {
+                ai -= 1
+                budget_charge_steps(mut vm.budget, 1)?
+                if !(vm.tables[ti].array[ai] is .Nil) {
+                    max_v = (ai + 1).to_f64()
+                    break
+                }
+            }
+            let en: u64 = vm.tables[ti].entries.len()
+            for i in 0..en {
+                budget_charge_steps(mut vm.budget, 1)?
+                if !(vm.tables[ti].entries[i].val is .Nil) {
+                    if vm.tables[ti].entries[i].key is .Num(bits) {
+                        let x: f64 = std.f64.from_bits(bits)
+                        if x > max_v { max_v = x }
+                    }
+                }
+            }
+            [.Num(max_v)]
+        },
+        .Getn => {
+            let tid: u32 = need_table(args, 0, "getn")?
+            [.Num(table_rawlen(mut vm, tid)?.to_f64())]
+        },
+    }
+}
+
+priv fn call_string(
+    mut vm: VmState,
+    native: StringFn,
+    closure_id: u32,
+    move args: Vec<Val>,
+) -> Vec<Val> needs { Host } fails { LuaErr } {
+    match native {
+        .Len => {
+            let sid: u32 = need_str(mut vm, args, 0, "len")?
+            [.Num(vm.strings[sid.to_u64()].len().to_f64())]
+        },
+        .Byte => [],
+        .Char => {
+            let n: u64 = args.len()
+            budget_charge_steps(mut vm.budget, 1 + n)?
+            let cbytes = std.u64.saturating_add(32, n)
+            budget_charge_mem(mut vm.budget, cbytes)?
+            let cres: Result<Vec<u8>, LuaErr> = try {
+                let out: Vec<u8> = Vec.with_capacity(n)
+                for i in 0..n {
+                    let v: i64 = need_int(mut vm, args, i, "char")?
+                    if v < 0 || v > 255 {
+                        fail runtime_err("bad argument to 'char' (invalid value)")
+                    }
+                    out.push(v.to_u8())
+                }
+                out
+            }
+            budget_release_mem(mut vm.budget, cbytes)
+            [.Str(intern_vec(mut vm, cres?)?)]
+        },
+        .Sub => {
+            let sid: u32 = need_str(mut vm, args, 0, "sub")?
+            let len: u64 = vm.strings[sid.to_u64()].len()
+            let posi: i64 = resolve_rel_pos(need_int(mut vm, args, 1, "sub")?, len)
+            let pose: i64 = resolve_rel_pos(opt_int(mut vm, args, 2, -1, "sub")?, len)
+            let s: i64 = if posi < 1 { 1 } else { posi }
+            let e: i64 = if pose > len.to_i64() { len.to_i64() } else { pose }
+            if s > e {
+                return [intern_text(mut vm, "")?]
+            }
+            let from: u64 = (s - 1).to_u64()
+            let to: u64 = e.to_u64()
+            [intern_span(mut vm, sid, from, to)?]
+        },
+        .Rep => {
+            let sid: u32 = need_str(mut vm, args, 0, "rep")?
+            let n_i: i64 = need_int(mut vm, args, 1, "rep")?
+            let unit: u64 = vm.strings[sid.to_u64()].len()
+            if n_i <= 0 || unit == 0 {
+                return [intern_text(mut vm, "")?]
+            }
+            if n_i == 1 {
+                return [.Str(sid)]
+            }
+            let n: u64 = n_i.to_u64()
+            let rem: u64 = budget_remaining_mem(vm.budget)
+            if rem < 32 || n > (rem - 32) / unit {
+                fail limit_err("script exceeded maximum memory limit")
+            }
+            let total: u64 = n * unit
+            budget_charge_byte_steps(mut vm.budget, total)?
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+            for _ in 0..n {
+                budget_charge_steps(mut vm.budget, 1)?
+                out.push_bytes(vm.strings[sid.to_u64()])
+            }
+            [.Str(intern_vec(mut vm, out.into_vec())?)]
+        },
+        .Reverse => {
+            let sid: u32 = need_str(mut vm, args, 0, "reverse")?
+            let n: u64 = vm.strings[sid.to_u64()].len()
+            if n <= 1 {
+                return [.Str(sid)]
+            }
+            budget_check_mem(vm.budget, std.u64.saturating_add(32, n))?
+            budget_charge_byte_steps(mut vm.budget, n)?
+            let out: Vec<u8> = Vec.with_capacity(n)
+            let i: u64 = n
+            while i > 0 {
+                i -= 1
+                out.push(vm.strings[sid.to_u64()][i])
+            }
+            [.Str(intern_vec(mut vm, move out)?)]
+        },
+        .Lower | .Upper => {
+            let is_lower = native is .Lower
+            let sid = need_str(mut vm, args, 0, if is_lower { "lower" } else { "upper" })?
+            let n = vm.strings[sid.to_u64()].len()
+            budget_check_mem(vm.budget, std.u64.saturating_add(32, n))?
+            budget_charge_byte_steps(mut vm.budget, n)?
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0..n {
+                let b = vm.strings[sid.to_u64()][i]
+                out.push(if is_lower { std.text.ascii_lower(b) } else { std.text.ascii_upper(b) })
+            }
+            [.Str(intern_vec(mut vm, move out)?)]
+        },
+        .Format => {
+            let fmt_id: u32 = need_str(mut vm, args, 0, "format")?
+            let farg_bytes = std.u64.saturating_mul(args.len() - 1, 16)
+            budget_charge_mem(mut vm.budget, farg_bytes)?
+            let fargs: Vec<Val> = Vec.with_capacity(args.len() - 1)
+            for i in 1..args.len() {
+                fargs.push(args[i])
+            }
+            let fres: Result<u32, LuaErr> = try { format_string(mut vm, fmt_id, fargs)? }
+            budget_release_mem(mut vm.budget, farg_bytes)
+            [.Str(fres?)]
+        },
+        .Find => {
+            let src_id: u32 = need_str(mut vm, args, 0, "find")?
+            let pat_id: u32 = need_str(mut vm, args, 1, "find")?
+            let init_1: i64 = opt_int(mut vm, args, 2, 1, "find")?
+            let is_plain: bool = if args.len() >= 4 && is_truthy(args[3]) {
+                true
+            } else {
+                budget_charge_byte_steps(mut vm.budget, vm.strings[pat_id.to_u64()].len())?
+                !has_pattern_specials(vm.strings[pat_id.to_u64()])
+            }
+            let mode: PatMode = if is_plain { .FindPlain } else { .FindPattern }
+            find_or_match(mut vm, src_id, pat_id, init_1, mode)?
+        },
+        .Match => {
+            let src_id: u32 = need_str(mut vm, args, 0, "match")?
+            let pat_id: u32 = need_str(mut vm, args, 1, "match")?
+            let init_1: i64 = opt_int(mut vm, args, 2, 1, "match")?
+            find_or_match(mut vm, src_id, pat_id, init_1, .Match)?
+        },
+        .Gmatch => {
+            let src_id: u32 = need_str(mut vm, args, 0, "gmatch")?
+            let pat_id: u32 = need_str(mut vm, args, 1, "gmatch")?
+            let u_src: u32 = new_closed_upval(mut vm, .Str(src_id))?
+            let u_pat: u32 = new_closed_upval(mut vm, .Str(pat_id))?
+            let u_pos: u32 = new_closed_upval(mut vm, .Num(0.0))?
+            let uvs: Vec<u32> = [u_src, u_pat, u_pos]
+            let cid: u32 = push_closure(mut vm, .Native(.String(.GmatchIter)), move uvs)?
+            [.Closure(cid)]
+        },
+        .GmatchIter => {
+            let ci: u64 = closure_id.to_u64()
+            let u_src: u64 = vm.closures[ci].upvals[0].to_u64()
+            let u_pat: u64 = vm.closures[ci].upvals[1].to_u64()
+            let u_pos: u64 = vm.closures[ci].upvals[2].to_u64()
+            let src_id: u32 = match vm.upvals[u_src] {
+                .Closed(.Str(sid)) => sid,
+                _ => return [],
+            }
+            let pat_id: u32 = match vm.upvals[u_pat] {
+                .Closed(.Str(sid)) => sid,
+                _ => return [],
+            }
+            let pos: u64 = match vm.upvals[u_pos] {
+                .Closed(.Num(x)) => x.to_u64(),
+                _ => 0,
+            }
+            match gmatch_step(mut vm, src_id, pat_id, pos)? {
+                .Some((next_pos, caps)) => {
+                    vm.upvals[u_pos] = .Closed(.Num(next_pos.to_f64()))
+                    caps
+                },
+                .None => {
+                    let end: u64 = vm.strings[src_id.to_u64()].len() + 1
+                    vm.upvals[u_pos] = .Closed(.Num(end.to_f64()))
+                    []
+                },
+            }
+        },
+        .Gsub => {
+            let src_id: u32 = need_str(mut vm, args, 0, "gsub")?
+            let pat_id: u32 = need_str(mut vm, args, 1, "gsub")?
+            let replacement = arg_at(args, 2)
+            let def_max: i64 = (vm.strings[src_id.to_u64()].len() + 1).to_i64()
+            let max_n: i64 = opt_int(mut vm, args, 3, def_max, "gsub")?
+            let (res_id, count) = pattern_gsub(mut vm, src_id, pat_id, replacement, max_n)?
+            [.Str(res_id), .Num(count.to_f64())]
+        },
+    }
+}
+
+priv fn call_math(
+    mut vm: VmState,
+    native: MathFn,
+    move args: Vec<Val>,
+) -> Vec<Val> fails { LuaErr } {
+    match native {
+        .Abs => [.Num(std.f64.abs(need_num(mut vm, args, 0, "abs")?))],
+        .Ceil => [.Num(std.f64.ceil(need_num(mut vm, args, 0, "ceil")?))],
+        .Floor => [.Num(std.f64.floor(need_num(mut vm, args, 0, "floor")?))],
+        .Sqrt => [.Num(std.f64.sqrt(need_num(mut vm, args, 0, "sqrt")?))],
+        .Pow => {
+            let x: f64 = need_num(mut vm, args, 0, "pow")?
+            let y: f64 = need_num(mut vm, args, 1, "pow")?
+            [.Num(std.f64.pow(x, y))]
+        },
+        .Exp => [.Num(std.f64.exp(need_num(mut vm, args, 0, "exp")?))],
+        .Log => [.Num(std.f64.ln(need_num(mut vm, args, 0, "log")?))],
+        .Log10 => [.Num(std.f64.log10(need_num(mut vm, args, 0, "log10")?))],
+        .Sin => [.Num(std.f64.sin(need_num(mut vm, args, 0, "sin")?))],
+        .Cos => [.Num(std.f64.cos(need_num(mut vm, args, 0, "cos")?))],
+        .Tan => [.Num(std.f64.tan(need_num(mut vm, args, 0, "tan")?))],
+        .Asin => [.Num(std.f64.asin(need_num(mut vm, args, 0, "asin")?))],
+        .Acos => [.Num(std.f64.acos(need_num(mut vm, args, 0, "acos")?))],
+        .Atan => [.Num(std.f64.atan(need_num(mut vm, args, 0, "atan")?))],
+        .Atan2 => {
+            let y: f64 = need_num(mut vm, args, 0, "atan2")?
+            let x: f64 = need_num(mut vm, args, 1, "atan2")?
+            [.Num(std.f64.atan2(y, x))]
+        },
+        .Min | .Max => {
+            let is_min = native is .Min
+            let name = if is_min { "min" } else { "max" }
+            if args.len() == 0 {
+                if is_min { fail runtime_err("bad argument #1 to 'min' (number expected)") }
+                fail runtime_err("bad argument #1 to 'max' (number expected)")
+            }
+            let best = need_num(mut vm, args, 0, name)?
+            for i in 1..args.len() {
+                let v = need_num(mut vm, args, i, name)?
+                if (is_min && v < best) || (!is_min && v > best) { best = v }
+            }
+            [.Num(best)]
+        },
+        .Fmod => {
+            let x: f64 = need_num(mut vm, args, 0, "fmod")?
+            let y: f64 = need_num(mut vm, args, 1, "fmod")?
+            [.Num(math_fmod(mut vm.budget, x, y)?)]
+        },
+        .Modf => {
+            let x: f64 = need_num(mut vm, args, 0, "modf")?
+            if std.f64.is_nan(x) {
+                return [.Num(std.f64.NAN), .Num(std.f64.NAN)]
+            }
+            if std.f64.is_infinite(x) {
+                return [.Num(x), .Num(std.f64.copysign(0.0, x))]
+            }
+            let ip: f64 = std.f64.trunc(x)
+            [.Num(ip), .Num(std.f64.copysign(x - ip, x))]
+        },
+        .Frexp => {
+            let (m, e) = math_frexp(need_num(mut vm, args, 0, "frexp")?)
+            [.Num(m), .Num(e)]
+        },
+        .Ldexp => {
+            let m: f64 = need_num(mut vm, args, 0, "ldexp")?
+            let e: i64 = need_int(mut vm, args, 1, "ldexp")?
+            [.Num(math_ldexp(m, e))]
+        },
+        .Deg => [.Num(need_num(mut vm, args, 0, "deg")? * (180.0 / std.f64.PI))],
+        .Rad => [.Num(need_num(mut vm, args, 0, "rad")? * (std.f64.PI / 180.0))],
+        .Random => {
+            if args.len() == 0 {
+                return [.Num(vm.rng.unit())]
+            }
+            if args.len() == 1 {
+                let u: i64 = need_int(mut vm, args, 0, "random")?
+                if u < 1 {
+                    fail runtime_err("bad argument #1 to 'random' (interval is empty)")
+                }
+                return [.Num(rand_range(mut vm, 1, u).to_f64())]
+            }
+            if args.len() == 2 {
+                let l: i64 = need_int(mut vm, args, 0, "random")?
+                let u: i64 = need_int(mut vm, args, 1, "random")?
+                if l > u {
+                    fail runtime_err("bad argument #2 to 'random' (interval is empty)")
+                }
+                return [.Num(rand_range(mut vm, l, u).to_f64())]
+            }
+            fail runtime_err("wrong number of arguments to 'random'")
+        },
+        .RandomSeed => {
+            let s: i64 = need_int(mut vm, args, 0, "randomseed")?
+            vm.rng = std.rand.seeded(s.to_u64())
+            []
+        },
+    }
+}
+
+priv fn need_bit(mut vm: VmState, args: [Val], i: u64, fname: str) -> u32 fails { LuaErr } {
+    f64_to_u32_bit(need_num(mut vm, args, i, fname)?)
+}
+
+priv fn call_bit(mut vm: VmState, native: BitFn, move args: Vec<Val>) -> Vec<Val> fails { LuaErr } {
+    let (_, name) = native_info(.Bit(native))
+    let u = need_bit(mut vm, args, 0, name)?
+    match native {
+        .ToBit => bit_result(u),
+        .ToHex => {
+            let n = opt_int(mut vm, args, 1, 8, name)?
+            [.Str(intern_vec(mut vm, bit_tohex(u, n))?)]
+        },
+        .Bnot => bit_result(u ^ 0xffff_ffff),
+        .Bswap => bit_result(std.u32.swap_bytes(u)),
+        .Band | .Bor | .Bxor => {
+            let acc = u
+            for i in 1..args.len() {
+                let rhs = need_bit(mut vm, args, i, name)?
+                acc = if native is .Band { acc & rhs } else if native is .Bor { acc | rhs } else { acc ^ rhs }
+            }
+            bit_result(acc)
+        },
+        .Lshift => bit_result(bit_lshift(u, need_bit(mut vm, args, 1, name)?)),
+        .Rshift => bit_result(bit_rshift(u, need_bit(mut vm, args, 1, name)?)),
+        .Arshift => [.Num(bit_arshift(u, need_bit(mut vm, args, 1, name)?).to_i64().to_f64())],
+        .Rol => bit_result(std.u32.rotate_left(u, need_bit(mut vm, args, 1, name)? & 31)),
+        .Ror => bit_result(std.u32.rotate_right(u, need_bit(mut vm, args, 1, name)? & 31)),
+    }
+}
+
+priv fn call_native(
+    mut vm: VmState,
+    native: Native,
+    closure_id: u32,
+    move args: Vec<Val>,
+) -> ChargedVals needs { Host } fails { LuaErr } {
+    match native {
+        .Base(.Pcall) => call_pcall(mut vm, move args)?,
+        .Base(.Xpcall) => call_xpcall(mut vm, move args)?,
+        .Base(.Select) => call_select(mut vm, move args)?,
+        .Base(.Unpack) => call_unpack(mut vm, move args)?,
+        .Base(.HostCall) => call_host(mut vm, closure_id, move args)?,
+        .String(.Byte) => call_str_byte(mut vm, move args)?,
+        .Base(f) => vals_plain(call_base(mut vm, f, move args)?),
+        .Table(f) => vals_plain(call_table(mut vm, f, move args)?),
+        .String(f) => vals_plain(call_string(mut vm, f, closure_id, move args)?),
+        .Math(f) => vals_plain(call_math(mut vm, f, move args)?),
+        .Bit(f) => vals_plain(call_bit(mut vm, f, move args)?),
+    }
+}
+
+priv fn init_globals(mut vm: VmState) fails { LuaErr } {
+    vm.budget.max_steps = 100_000_000
+    vm.budget.max_mem_bytes = 100_000_000
+    vm.max_tables = 100_000_000
+
+    let g: u32 = new_table(mut vm)?
+    vm.globals = g
+    table_rawset_str(mut vm, g, "_G", .Table(g))?
+    table_rawset_str(mut vm, g, "_VERSION", intern_text(mut vm, "Lua 5.1")?)?
+
+    let tbl_mod: u32 = new_table(mut vm)?
+    let str_mod: u32 = new_table(mut vm)?
+    let math_mod: u32 = new_table(mut vm)?
+    let bit_mod: u32 = new_table(mut vm)?
+
+    for native in registered_builtins() {
+        let (module, leaf) = native_info(native)
+        let target: u32 = match module {
+            .Base => g,
+            .Table => tbl_mod,
+            .String => str_mod,
+            .Math => math_mod,
+            .Bit => bit_mod,
+            .Internal => continue,
+        }
+        table_rawset_str(mut vm, target, leaf, .Native(native))?
+    }
+
+    table_rawset_str(mut vm, g, "table", .Table(tbl_mod))?
+    table_rawset_str(mut vm, g, "string", .Table(str_mod))?
+
+    let str_mt: u32 = new_table(mut vm)?
+    table_rawset_str(mut vm, str_mt, "__index", .Table(str_mod))?
+    vm.string_mt = str_mt
+
+    table_rawset_str(mut vm, math_mod, "pi", .Num(std.f64.PI))?
+    table_rawset_str(mut vm, math_mod, "huge", .Num(std.f64.INFINITY))?
+    table_rawset_str(mut vm, g, "math", .Table(math_mod))?
+    table_rawset_str(mut vm, g, "bit", .Table(bit_mod))?
+
+    vm.budget.steps = 0
+}

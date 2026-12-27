@@ -1,0 +1,714 @@
+/// Owned state shared across hot-reload generations and opaque C-ABI callbacks.
+///
+/// Handles are opaque 64-bit `(image_tag28 << 36) | (slot_gen20 << 16) | slot16` tokens backed by
+/// a process-wide slot table (anchored on [[std.rt.RtRoot]]'s `std.hot` line so hot-reload dylibs
+/// share one table without charging heap allocation budgets): an anonymous 4 MiB `mmap` of 65,536
+/// slots on a host that has one, or — freestanding `wasm32`, where `mmap` answers `MAP_FAILED` —
+/// a zeroed 64 KiB aligned heap carve of 1,024 slots published with its capacity in reserved slot
+/// 0, so bump allocation stays in bounds. Every verb validates slot bounds, 48-bit generation,
+/// 4-state atomic lifecycle (`FREE`/`IDLE`/`TAKEN`/`BUSY`), thread ownership (`current_tid`: a
+/// non-zero per-thread identity; fiber id in the VM), `(size_of<T>(), align_of<T>())`, and a 128-bit box
+/// tag binding nominal type identity (including phantom arguments) to the structural state ABI.
+/// These checks run before touching the heap cell, so arbitrary `u64` values,
+/// stale/recycled handles, same-layout type confusions, and unauthorized cross-thread accesses
+/// never dereference untrusted addresses.
+///
+/// The 28-bit `image_tag` names the handle table itself: it is SplitMix64-folded once per table
+/// from that table's own `mmap` address and the calling image's `RtRoot` address. Two
+/// independently built `--cdylib` images have private `RtRoot`s and private tables, so their tags
+/// differ and even their *first* slot mints a disjoint handle; a handle minted by another image
+/// therefore fails the one full-word tag compare every claim already performs, with no extra load
+/// on the hot path. Hot-reload `--dylib` generations behind one host root share one table and so
+/// one tag, and images that later share one `RtRoot` will too. Inside the generation field only
+/// the 20-bit slot generation advances on release, so a table's image tag never changes and a stale
+/// handle stays invalid across every recycle. It never wraps: the release that would carry it past
+/// `HOT_SLOT_GEN_MAX` (1,048,575 lives) retires the slot instead, parking it `FREE` at slot
+/// generation `0` — which no handle is ever minted with — off the free list for the table's
+/// lifetime, so a generation-1 handle can never alias a later value. A table whose every slot is
+/// live or retired answers the constructors exactly like a full one.
+///
+/// - `box_new<T: std.Storable>` creates a thread-pinned handle for any owned state (no view,
+///   slice, closure, bare `fn`, `linear` handle or unbounded parameter — the box outlives the
+///   frame, and a `fn`'s code pointer names the image that built it).
+/// - `box_new_shared<T: std.Portable + std.Storable>` creates a cross-thread handle any thread may claim
+///   exclusively one at a time via atomic `IDLE -> BUSY -> TAKEN` transitions.
+/// - `try_with_box` / `try_with_box_mut` / `try_box_into_inner` / `try_box_drop` return
+///   `Option.None` / `false` cleanly instead of trapping, suitable for C-ABI entry points.
+/// - `try_box_take` / `try_box_put` are the non-trapping take/put pair for an entry point that
+///   must run code needing its own capabilities between them.
+/// - [[try_box_new]] / [[try_box_new_shared]] answer `Result<u64, T>`: a full slot table hands the
+///   unconsumed value back instead of trapping, so a `linear` `T` never drops on the way out.
+/// - [[try_box_claim]] answers the tri-state [[BoxClaim]] — `Claimed` leases the value, `Busy` names a
+///   live handle of this exact type whose value is checked out, and `Invalid` names a zero, stale,
+///   mistyped, corrupted, or foreign non-shared one — so an entry point learns *why* it was refused.
+///   `box_take` / `box_put` / `try_box_take` / `try_box_put` / `box_into_inner` /
+///   `try_box_into_inner` spell `<T: std.Storable + ?Discard>`, so the linear `T` a
+///   `try_box_new_shared` created can be claimed, put back, and freed through the same verbs.
+namespace std.hot;
+
+/// `std.rt.RtTls` word 33 (byte 264): this thread's head of scoped hot-box borrows
+/// ([[HotLeaseUnwindNode]]s, innermost first) currently holding a `BUSY` lease inside an
+/// `@export` frame. `@__blood_export_unwind` walks it before `_longjmp` and transitions every
+/// matching lease of the unwinding frame from `BUSY` to `TAKEN` (stamping this thread's
+/// `current_tid` as owner, matching `hot_slot_mark_taken`) so a trap in a callback never leaves
+/// a slot permanently `BUSY`.
+pub const TLS_HELD_HOT_LEASE: u64 = 264u64;
+
+/// `std.rt.RtTls` word 34 (byte 272): hot-lease trap-unwind ABI version stamped by
+/// `@__blood_export_enter` (`ExportFrameMode.Host` and `Embedded`) before raising
+/// `TLS_EXPORT_DEPTH`. Remains `0` under a mismatched runtime whose `@__blood_export_unwind`
+/// ignores [[TLS_HELD_HOT_LEASE]]; tracked scoped-borrow claims refuse to flip a slot `BUSY` or
+/// read/write [[TLS_HELD_HOT_LEASE]] unless this word equals [[HOT_LEASE_UNWIND_ABI]].
+pub const TLS_HOT_LEASE_UNWIND_ABI: u64 = 272u64;
+
+/// Protocol version stored in [[TLS_HOT_LEASE_UNWIND_ABI]] by a runtime whose
+/// `@__blood_export_unwind` runs `@__blood_hot_unwind`.
+pub const HOT_LEASE_UNWIND_ABI: u64 = 1u64;
+
+/// The trap-unwind protocol `std.hot` and `compiler/llvm/llvm_crash_unwind.blood`
+/// (`write_hot_unwind`) share, stated once: [[TLS_HELD_HOT_LEASE]], [[TLS_HOT_LEASE_UNWIND_ABI]],
+/// and [[HOT_LEASE_UNWIND_ABI]] above, the five words of [[HotLeaseUnwindNode]], and the slot
+/// owner offset ([[HOT_SLOT_OWNER_OFF]]).
+pub const HOT_LEASE_NODE_PREV: u64 = 0u64;
+pub const HOT_LEASE_NODE_ENTRY: u64 = 8u64;
+pub const HOT_LEASE_NODE_EXPECTED: u64 = 16u64;
+pub const HOT_LEASE_NODE_TAKEN: u64 = 24u64;
+pub const HOT_LEASE_NODE_DEPTH: u64 = 32u64;
+/// Byte size of [[HotLeaseUnwindNode]], the `[5 x i64]` its stack slot is.
+pub const HOT_LEASE_NODE_BYTES: u64 = 40u64;
+/// Byte offset of `owner_tid` inside a 64-byte hot slot (`entry + 40`).
+pub const HOT_SLOT_OWNER_OFF: u64 = 40u64;
+/// Sentinel token returned when no `@export` frame is active (`TLS_EXPORT_DEPTH == 0`) or under
+/// the VM: never equals an 8-byte-aligned stack node address.
+pub const HOT_LEASE_UNWIND_SKIP: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+
+priv fn hot_check(ok: bool) requires ok {}
+
+priv fn hot_type_id_lo<T: ?Discard>() -> u64 = @intrinsic("type_id_lo");
+priv fn hot_type_id_hi<T: ?Discard>() -> u64 = @intrinsic("type_id_hi");
+priv fn hot_state_abi_lo<T: ?Discard>() -> u64 = @intrinsic("state_abi_lo");
+priv fn hot_state_abi_hi<T: ?Discard>() -> u64 = @intrinsic("state_abi_hi");
+
+priv fn hot_words_le(words: [u64; 4]) -> [u8; 32] {
+    let bytes: [u8; 32] = [0u8; 32]
+    for k in 0..4u64 {
+        std.bytes.store_u64_le_slice(mut bytes, k * 8u64, words[k])
+    }
+    bytes
+}
+
+/// A reload can keep the same declaration but change its fields. Conversely, distinct
+/// declarations can have identical fields. Require both identities on every slot access.
+@inline
+priv fn hot_box_tag<T: ?Discard>() -> (u64, u64) {
+    // Call blake3_tag directly so the @inline(always) chain down to g4_mix and rot_lanes_l*
+    // stays within the 5-hop cross-shard leaf depth when LTO is off.
+    let key: [u32; 8] = [BOX_KEY_0, BOX_KEY_1, BOX_KEY_2, BOX_KEY_3, BOX_KEY_4, BOX_KEY_5, BOX_KEY_6, BOX_KEY_7]
+    std.hash.blake3_tag(key, hot_type_id_lo<T>(), hot_type_id_hi<T>(), hot_state_abi_lo<T>(), hot_state_abi_hi<T>())
+}
+
+priv const BOX_DOMAIN: [u32; 8] = std.hash.derive_key_cv_short("blood.hot_box_tag.v1")
+priv const BOX_KEY_0: u32 = BOX_DOMAIN[0]
+priv const BOX_KEY_1: u32 = BOX_DOMAIN[1]
+priv const BOX_KEY_2: u32 = BOX_DOMAIN[2]
+priv const BOX_KEY_3: u32 = BOX_DOMAIN[3]
+priv const BOX_KEY_4: u32 = BOX_DOMAIN[4]
+priv const BOX_KEY_5: u32 = BOX_DOMAIN[5]
+priv const BOX_KEY_6: u32 = BOX_DOMAIN[6]
+priv const BOX_KEY_7: u32 = BOX_DOMAIN[7]
+
+@inline
+priv fn hot_box_tag_from(id_lo: u64, id_hi: u64, abi_lo: u64, abi_hi: u64) -> (u64, u64) {
+    let key: [u32; 8] = [BOX_KEY_0, BOX_KEY_1, BOX_KEY_2, BOX_KEY_3, BOX_KEY_4, BOX_KEY_5, BOX_KEY_6, BOX_KEY_7]
+    std.hash.blake3_tag(key, id_lo, id_hi, abi_lo, abi_hi)
+}
+
+/// The payload begins past the [[std.rt.HotCellHeader]], at the first multiple of its own alignment.
+/// The cell itself is aligned to the same number, so the header's size has to be a power of two.
+@inline
+priv fn hot_off_for(align: u64) -> u64 {
+    let header = std.mem.size_of<std.rt.HotCellHeader>()
+    if align > header { align } else { header }
+}
+
+/// The one allocation core behind every constructor: allocate the cell, reserve a slot, write the
+/// cell header and `value`, publish the slot, and answer the handle. A refused allocation or a full
+/// table frees the fresh cell (when there is one) and hands `value` back unboxed in `.Err`, so a
+/// `linear` `T` never drops or traps on the way out; the trapping constructors turn that answer
+/// into their `hot_check`, the `try_*` ones return it.
+@overflow(trap)
+priv fn box_alloc_and_publish<T: std.Storable + ?Discard>(move value: T, shared: bool) -> Result<u64, T> {
+    box_alloc_and_publish_tag<T>(move value, shared, hot_box_tag<T>())
+}
+
+@overflow(trap)
+priv fn box_alloc_and_publish_tag<T: std.Storable + ?Discard>(move value: T, shared: bool, box_tag: (u64, u64)) -> Result<u64, T> {
+    let align = std.mem.align_of<T>()
+    let size = std.mem.size_of<T>()
+    hot_check(align != 0u64 && (align & (align - 1u64)) == 0u64)
+    let off = hot_off_for(align)
+    hot_check(size <= std.u64.MAX - off)
+    let ptr = std.rt.cell_alloc_aligned(off + size, off)
+    if ptr == 0u64 {
+        // Nothing was reserved yet, so there is nothing to free: the value reaches its owner again
+        // even here, where a `try_*` constructor would otherwise trap the `linear` `T` away.
+        return Result<u64, T>.Err(value)
+    }
+    let (slot, gen): (u64, u64) = std.rt.hot_slot_reserve()
+    if slot == 0u64 {
+        std.rt.cell_free_aligned(ptr, off)
+        return Result<u64, T>.Err(value)
+    }
+    std.rt.cell_store_at<std.rt.HotCellHeader>(ptr, std.rt.HotCellHeader { magic: std.rt.HOT_SLOT_LIVE_MAGIC, gen, size, align })
+    std.rt.cell_store_at<T>(ptr + off, move value)
+    let handle: u64 = std.rt.hot_slot_publish(slot, gen, ptr, size, align, box_tag, shared)
+    Result<u64, T>.Ok(handle)
+}
+
+/// Transfer ownership into the host's shared heap and return a generation-tagged handle.
+/// The returned handle has one owner on the creating thread; copying its integer does not
+/// share ownership. Keep originating images loaded while the value can reference their
+/// constants or code. No thread crossing is permitted (use [`box_new_shared`] for `Portable`
+/// cross-thread C-ABI handles).
+@overflow(trap)
+pub fn box_new<T: std.Storable>(move value: T) -> u64 {
+    match box_alloc_and_publish<T>(move value, false) {
+        .Ok(handle) => handle,
+        .Err(_) => {
+            hot_check(false)
+            0u64
+        },
+    }
+}
+
+/// Non-trapping [`box_new`]: `.Ok` carries the same thread-pinned, generation-tagged handle, and a
+/// full slot table — or a refused cell allocation — answers `.Err` with the unconsumed value instead
+/// of trapping, so a `linear` `T` reaches its owner again to be freed or moved elsewhere.
+@overflow(trap)
+pub fn try_box_new<T: std.Storable + ?Discard>(move value: T) -> Result<u64, T> {
+    box_alloc_and_publish<T>(move value, false)
+}
+
+/// Transfer ownership of a `Portable` value into a generation-tagged handle that any thread may
+/// claim exclusively one at a time. Atomic `IDLE -> BUSY -> TAKEN` transitions with `Release` /
+/// `Acquire` synchronization guarantee strict mutual exclusion and happens-before across threads:
+/// concurrent borrows never race, and [`try_with_box`] / [`try_with_box_mut`] return `Option.None`
+/// cleanly if another thread currently holds the handle.
+@overflow(trap)
+pub fn box_new_shared<T: std.Portable + std.Storable>(move value: T) -> u64 {
+    match box_alloc_and_publish<T>(move value, true) {
+        .Ok(handle) => handle,
+        .Err(_) => {
+            hot_check(false)
+            0u64
+        },
+    }
+}
+
+/// Non-trapping [`box_new_shared`]: `.Ok` carries the same cross-thread handle, and a full slot table
+/// — or a refused cell allocation — answers `.Err` with the unconsumed value instead of trapping, so a
+/// `linear` `Portable` `T` reaches its owner again rather than vanishing in a trap it cannot
+/// recover from.
+@overflow(trap)
+pub fn try_box_new_shared<T: std.Portable + std.Storable + ?Discard>(move value: T) -> Result<u64, T> {
+    box_alloc_and_publish<T>(move value, true)
+}
+
+/// Non-trapping [[box_new_shared]] for a caller holding a precomputed [[BoxKey]]: uses the key's
+/// cached 128-bit box tag instead of recomputing BLAKE3 on every allocation, after checking the
+/// key's nominal type id and structural ABI still match `T` in this image (exactly as
+/// [[try_box_ticket]] does). A stale key from a prior reload, a full slot table, or a refused cell
+/// allocation answers `.Err` with the unconsumed value instead of trapping.
+@inline @overflow(trap)
+pub fn try_box_new_shared_with_key<T: std.Portable + std.Storable + ?Discard>(move value: T, key: BoxKey<T>) -> Result<u64, T> {
+    if !box_key_matches<T>(key) {
+        return Result<u64, T>.Err(value)
+    }
+    box_alloc_and_publish_tag<T>(move value, true, (key.tag_lo, key.tag_hi))
+}
+
+/// Move the value out without copying. Pair immediately with `defer box_put(raw, move value)`,
+/// or prefer [`with_box`] / [`with_box_mut`] / [`try_with_box`] / [`try_with_box_mut`] for
+/// scoped access. Invalid, stale, wrong-type, wrong-thread, corrupted, and already-taken handles trap.
+@overflow(trap)
+pub fn box_take<T: std.Storable + ?Discard>(raw: u64) -> T {
+    let align = std.mem.align_of<T>()
+    let size = std.mem.size_of<T>()
+    let off = hot_off_for(align)
+    let ptr = std.rt.hot_slot_claim(raw, 1u64, off, size, align, hot_box_tag<T>())
+    hot_check(ptr != 0u64)
+    let value: T = std.rt.cell_load_at<T>(ptr + off)
+    std.rt.hot_slot_mark_taken(raw)
+    value
+}
+
+/// Restore the taken value, then mark the box idle. Invalid, stale, wrong-type, wrong-thread,
+/// corrupted, and put-without-take handles trap.
+@overflow(trap)
+pub fn box_put<T: std.Storable + ?Discard>(raw: u64, move value: T) {
+    let align = std.mem.align_of<T>()
+    let size = std.mem.size_of<T>()
+    let off = hot_off_for(align)
+    let ptr = std.rt.hot_slot_claim(raw, 2u64, off, size, align, hot_box_tag<T>())
+    hot_check(ptr != 0u64)
+    std.rt.cell_store_at<T>(ptr + off, move value)
+    std.rt.hot_slot_finish_put(raw)
+}
+
+/// Non-trapping [`box_take`]: leases the value out and leaves the handle TAKEN until
+/// [`try_box_put`], answering `.None` instead of trapping for a null, unmapped/invalid, stale,
+/// already-taken/dropped, wrong-thread, corrupted, or wrong-type handle. This is the take half of
+/// a `--cdylib` entry point that must do capability work between the take and the put:
+/// `try_with_box*` owns no capabilities of its own, so a closure it runs cannot reach a service.
+@overflow(trap)
+pub fn try_box_take<T: std.Storable + ?Discard>(raw: u64) -> Option<T> {
+    let align = std.mem.align_of<T>()
+    let size = std.mem.size_of<T>()
+    let off = hot_off_for(align)
+    let ptr = std.rt.hot_slot_claim(raw, 1u64, off, size, align, hot_box_tag<T>())
+    if ptr == 0u64 { return Option<T>.None }
+    let value: T = std.rt.cell_load_at<T>(ptr + off)
+    std.rt.hot_slot_mark_taken(raw)
+    Option<T>.Some(value)
+}
+
+/// Non-trapping [`box_put`]: restores a value leased by [`try_box_take`] on the same handle and
+/// answers `.None` once it stored it. A handle that is not TAKEN or no longer matches it answers
+/// `.Some { value }`, handing the value back rather than silently dropping it: a lease that lost
+/// its handle (a close that ran meanwhile) still owns whatever the value owns.
+@overflow(trap)
+pub fn try_box_put<T: std.Storable + ?Discard>(raw: u64, move value: T) -> Option<T> {
+    let align = std.mem.align_of<T>()
+    let size = std.mem.size_of<T>()
+    let off = hot_off_for(align)
+    let ptr = std.rt.hot_slot_claim(raw, 2u64, off, size, align, hot_box_tag<T>())
+    if ptr == 0u64 { return Option<T>.Some(value) }
+    std.rt.cell_store_at<T>(ptr + off, move value)
+    std.rt.hot_slot_finish_put(raw)
+    Option<T>.None
+}
+
+/// Result of [`try_box_claim`]: `Claimed` yields the owned value while the slot is marked
+/// `TAKEN` by this thread (pair with `box_put`/`try_box_put`), `Busy` means a valid handle of
+/// matching type is currently claimed by this or another thread, and `Invalid` means a zero,
+/// stale, mistyped, or foreign non-shared handle. `copy` is conditional here, exactly as on
+/// `Option`/`Result`: a `Copy` `T` makes a whole claim `Copy`, while a `linear` `T` keeps it
+/// linear, so only `Claimed` ever carries a value that must be put back.
+@derive(Copy)
+pub enum BoxClaim<T> {
+    Claimed { value: T },
+    Invalid,
+    Busy,
+}
+
+/// The non-trapping claim that says *why* it refused instead of folding every answer into
+/// `Option.None`: `Claimed` leases the value and leaves the handle `TAKEN` for this thread, `Busy`
+/// reports a live handle of this exact type whose value is checked out right now (by this thread, or
+/// by another one for a shared `Portable` handle), and `Invalid` reports a zero, stale, wrong-type,
+/// corrupted, or foreign thread-pinned handle. Only `Claimed` loads the value, so a `Busy` or
+/// `Invalid` answer leaves the owner's slot and cell exactly as it found them.
+@overflow(trap)
+pub fn try_box_claim<T: std.Storable + ?Discard>(raw: u64) -> BoxClaim<T> {
+    let align = std.mem.align_of<T>()
+    let size = std.mem.size_of<T>()
+    let off = hot_off_for(align)
+    let status: u64 = std.rt.hot_slot_claim_status(raw, 1u64, off, size, align, hot_box_tag<T>())
+    if status == std.rt.HOT_CLAIM_INVALID { return BoxClaim<T>.Invalid }
+    if status == std.rt.HOT_CLAIM_BUSY { return BoxClaim<T>.Busy }
+    let value: T = std.rt.cell_load_at<T>(status + off)
+    std.rt.hot_slot_mark_taken(raw)
+    BoxClaim<T>.Claimed { value }
+}
+
+/// A typed box tag. Define a const per payload so repeated claims do not
+/// recompute BLAKE3. Only [[box_key]] can construct a key for T.
+@derive(Copy)
+pub struct BoxKey<T> {
+    priv tag_lo: u64,
+    priv tag_hi: u64,
+    priv id_lo: u64,
+    priv id_hi: u64,
+    priv abi_lo: u64,
+    priv abi_hi: u64,
+}
+
+pub fn box_key<T: std.Storable + ?Discard>() -> BoxKey<T> {
+    let id_lo = hot_type_id_lo<T>()
+    let id_hi = hot_type_id_hi<T>()
+    let abi_lo = hot_state_abi_lo<T>()
+    let abi_hi = hot_state_abi_hi<T>()
+    let (tag_lo, tag_hi) = hot_box_tag_from(id_lo, id_hi, abi_lo, abi_hi)
+    BoxKey<T> { tag_lo, tag_hi, id_lo, id_hi, abi_lo, abi_hi }
+}
+
+/// A key can survive reload inside a phantom-carrying struct (whose structural ABI does not hash
+/// `T`), so verify both nominal type id and structural ABI before trusting its cached tag.
+@inline @overflow(wrap)
+priv fn box_key_matches<T: ?Discard>(key: BoxKey<T>) -> bool {
+    ((key.id_lo ^ hot_type_id_lo<T>())
+        | (key.id_hi ^ hot_type_id_hi<T>())
+        | (key.abi_lo ^ hot_state_abi_lo<T>())
+        | (key.abi_hi ^ hot_state_abi_hi<T>())) == 0u64
+}
+
+/// Exclusive claim of a populated slot before moving its payload out. Consumed
+/// solely by [[box_open]], keeping [[BoxClaim]] free of payload drop glue.
+pub linear struct BoxTicket<T> {
+    priv entry: u64,
+    priv ptr: u64,
+    priv gen: u64,
+    priv pin: std.Pinned,
+}
+
+/// Exclusive ownership of a checked-out cell. The ticket stays on this thread and
+/// must be consumed exactly once, together with a replacement or by retiring it.
+/// Unlike a raw take/put pair, the slot stays BUSY: no raw put (even by the
+/// taker) can publish a second value or invalidate the checked cell address.
+pub linear struct BoxLease<T> {
+    priv entry: u64,
+    priv ptr: u64,
+    priv gen: u64,
+    priv pin: std.Pinned,
+}
+
+/// Claim a slot into exclusive `BUSY` without moving `T` through [[BoxClaim]].
+/// Pair `.Claimed(ticket)` with [[box_open]] to extract `(BoxLease<T>, T)`.
+@inline(always) @overflow(wrap)
+pub fn try_box_ticket<T: std.Storable + ?Discard>(raw: u64, key: BoxKey<T>) -> BoxClaim<BoxTicket<T>> {
+    if !box_key_matches<T>(key) { return .Invalid }
+    let align = std.mem.align_of<T>()
+    let off = hot_off_for(align)
+    let (ptr, entry) = std.rt.hot_slot_lease_idle(raw, off, std.mem.size_of<T>(), align, key.tag_lo, key.tag_hi)
+    if ptr <= std.rt.HOT_CLAIM_BUSY {
+        return if ptr == std.rt.HOT_CLAIM_BUSY { .Busy } else { .Invalid }
+    }
+    .Claimed(BoxTicket<T> { entry, ptr, gen: raw >> 16u64, pin: std.Pinned {} })
+}
+
+/// Move `T` out of a claimed [[BoxTicket]] and return the active [[BoxLease]].
+@inline @overflow(wrap)
+pub fn box_open<T: std.Storable + ?Discard>(move ticket: BoxTicket<T>) -> (BoxLease<T>, T) {
+    let BoxTicket { entry, ptr, gen, .. } = move ticket
+    let value = std.rt.cell_load_at<T>(ptr + hot_off_for(std.mem.align_of<T>()))
+    (BoxLease<T> { entry, ptr, gen, pin: std.Pinned {} }, move value)
+}
+
+/// Like [[try_box_claim]], with a linear ticket instead of a TAKEN transition.
+/// The validated cell remains exclusively held across calls requiring services.
+@inline @overflow(wrap)
+pub fn try_box_lease<T: std.Storable + ?Discard>(raw: u64, key: BoxKey<T>) -> BoxClaim<(BoxLease<T>, T)> {
+    if !box_key_matches<T>(key) { return .Invalid }
+    let align = std.mem.align_of<T>()
+    let off = hot_off_for(align)
+    let (ptr, entry) = std.rt.hot_slot_lease_idle(raw, off, std.mem.size_of<T>(), align, key.tag_lo, key.tag_hi)
+    if ptr <= std.rt.HOT_CLAIM_BUSY {
+        return if ptr == std.rt.HOT_CLAIM_BUSY { .Busy } else { .Invalid }
+    }
+    let value = std.rt.cell_load_at<T>(ptr + off)
+    .Claimed((BoxLease<T> { entry, ptr, gen: raw >> 16u64, pin: std.Pinned {} }, move value))
+}
+
+/// The IDLE owner word never changed. Publish only after restoring the payload.
+@inline @overflow(wrap)
+pub fn box_restore<T: std.Storable + ?Discard>(move lease: BoxLease<T>, move value: T) {
+    let BoxLease { entry, ptr, gen, .. } = move lease
+    std.rt.cell_store_at<T>(ptr + hot_off_for(std.mem.align_of<T>()), move value)
+    std.rt.hot_slot_unclaim_leased(entry, gen)
+}
+
+/// Retire the empty cell directly, without ever publishing a tombstone.
+@inline
+pub fn box_retire<T: std.Storable + ?Discard>(move lease: BoxLease<T>) {
+    let BoxLease { entry, ptr, gen, .. } = move lease
+    let raw = std.rt.hot_raw_from_leased(entry, gen)
+    box_free_empty(raw, ptr, hot_off_for(std.mem.align_of<T>()))
+}
+
+/// [[box_retire]] for a payload that holds secrets: volatile-zeroes the cell's `size_of<T>()`
+/// payload bytes before freeing it. [[box_open]] only loads `T` out, so the cell still holds a
+/// bitwise copy of every key the moved-out value later wipes in its own place.
+@inline @overflow(trap)
+pub fn box_retire_wipe<T: std.Storable + ?Discard>(move lease: BoxLease<T>) {
+    let BoxLease { entry, ptr, gen, .. } = move lease
+    let off = hot_off_for(std.mem.align_of<T>())
+    std.rt.hot_cell_wipe(ptr + off, std.mem.size_of<T>())
+    box_free_empty(std.rt.hot_raw_from_leased(entry, gen), ptr, off)
+}
+
+/// Trapping counterpart to [[try_box_lease]]: claims `raw` directly into exclusive `BUSY` (without
+/// passing through `TAKEN`), trapping via [[hot_check]] when `raw` is null, invalid, stale,
+/// wrong-type, wrong-thread, corrupted, or already claimed.
+@inline @overflow(wrap)
+priv fn box_lease<T: std.Storable + ?Discard>(raw: u64) -> (BoxLease<T>, T) {
+    let align = std.mem.align_of<T>()
+    let off = hot_off_for(align)
+    let (tag_lo, tag_hi) = hot_box_tag<T>()
+    let (ptr, entry) = std.rt.hot_slot_lease_idle(raw, off, std.mem.size_of<T>(), align, tag_lo, tag_hi)
+    hot_check(ptr > std.rt.HOT_CLAIM_BUSY)
+    let value: T = std.rt.cell_load_at<T>(ptr + off)
+    (BoxLease<T> { entry, ptr, gen: raw >> 16u64, pin: std.Pinned {} }, move value)
+}
+
+/// Scoped counterpart to [[box_lease]]: when `depth != 0`, runs the `IDLE -> BUSY` CAS and links
+/// the caller-frame [[HotLeaseUnwindNode]] at `node_a` inside the step-uncounted
+/// [[std.rt.hot_slot_claim_and_link]] boundary so no step-budget trap can strand a newly claimed
+/// slot `BUSY`. `node_a` must stay live until `defer box_restore_checked` finishes.
+@inline @overflow(wrap)
+priv fn box_lease_scoped<T: std.Storable + ?Discard>(raw: u64, node_a: u64, depth: u64, tag: (u64, u64)) -> (BoxLease<T>, T, u64) {
+    let align = std.mem.align_of<T>()
+    let off = hot_off_for(align)
+    let (tag_lo, tag_hi) = tag
+    let (ptr, entry, tok) = std.rt.hot_slot_lease_idle_scoped(raw, off, std.mem.size_of<T>(), align, tag_lo, tag_hi, node_a, depth)
+    hot_check(ptr > std.rt.HOT_CLAIM_BUSY)
+    let value: T = std.rt.cell_load_at<T>(ptr + off)
+    (BoxLease<T> { entry, ptr, gen: raw >> 16u64, pin: std.Pinned {} }, move value, tok)
+}
+
+/// Non-trapping scoped counterpart to [[box_lease_scoped]].
+@inline @overflow(wrap)
+priv fn try_box_lease_scoped<T: std.Storable + ?Discard>(raw: u64, node_a: u64, depth: u64, tag: (u64, u64)) -> BoxClaim<(BoxLease<T>, T, u64)> {
+    let align = std.mem.align_of<T>()
+    let off = hot_off_for(align)
+    let (tag_lo, tag_hi) = tag
+    let (ptr, entry, tok) = std.rt.hot_slot_lease_idle_scoped(raw, off, std.mem.size_of<T>(), align, tag_lo, tag_hi, node_a, depth)
+    if ptr <= std.rt.HOT_CLAIM_BUSY {
+        return if ptr == std.rt.HOT_CLAIM_BUSY { .Busy } else { .Invalid }
+    }
+    let value: T = std.rt.cell_load_at<T>(ptr + off)
+    .Claimed((BoxLease<T> { entry, ptr, gen: raw >> 16u64, pin: std.Pinned {} }, move value, tok))
+}
+
+/// Validates an active `BUSY` lease and its 32-byte cell header before storing `value`, unlinking
+/// [[TLS_HELD_HOT_LEASE]] back to `tok` (when `tok != HOT_LEASE_UNWIND_SKIP`), and publishing
+/// `IDLE` inside the step-uncounted [[std.rt.hot_slot_unclaim_and_unlink]] boundary. Traps via
+/// [[hot_check]] on any mismatch so scoped borrows keep the exit-time integrity check [[box_put]]
+/// enforces without altering [[box_restore]] for direct [[BoxLease]] callers. `tag` must be the
+/// `hot_box_tag<T>()` computed when claiming `lease`.
+@overflow(trap)
+priv fn box_restore_checked<T: std.Storable + ?Discard>(raw: u64, move lease: BoxLease<T>, move value: T, tok: u64, tag: (u64, u64)) {
+    let BoxLease { entry, ptr, gen, .. } = move lease
+    let align = std.mem.align_of<T>()
+    let size = std.mem.size_of<T>()
+    let off = hot_off_for(align)
+    hot_check(std.rt.hot_slot_leased_ok(raw, entry, ptr, gen, off, size, align, tag))
+    std.rt.cell_store_at<T>(ptr + off, move value)
+    if tok != HOT_LEASE_UNWIND_SKIP {
+        std.rt.hot_slot_unclaim_and_unlink(entry, gen, tok)
+    } else {
+        std.rt.hot_slot_unclaim_leased(entry, gen)
+    }
+}
+
+/// One scoped hot-box borrow whose `T` is currently moved out under a `BUSY` lease:
+/// `{ prev, entry, expected_word, taken_word, depth }`, read by `@__blood_hot_unwind` at those
+/// exact five offsets when an `@export` trap `_longjmp`s past the skipped `defer`s. Lives on the
+/// borrowing frame's stack (zero allocation) and is linked into [[TLS_HELD_HOT_LEASE]] only when
+/// [[hot_lease_unwind_depth]] is non-zero. `@repr(C) @interior_mut`: its stack address is taken
+/// via `atomic_addr` and written through raw atomic stores.
+@repr(C) @interior_mut
+priv struct HotLeaseUnwindNode {
+    prev: u64,
+    entry: u64,
+    expected_word: u64,
+    taken_word: u64,
+    depth: u64,
+}
+
+@inline priv fn hot_lease_unwind_node_addr(node: HotLeaseUnwindNode) -> u64 = @intrinsic("atomic_addr");
+
+/// Zeroed stack-slot [[HotLeaseUnwindNode]]. Declare it in the borrow's scope before claiming so
+/// its address stays live until `defer box_restore_checked(..., tok, tag)` completes; take its address
+/// and link it only when [[hot_lease_unwind_depth]] is non-zero, keeping the `depth == 0` fast
+/// path off [[TLS_HELD_HOT_LEASE]].
+@inline
+priv fn hot_lease_unwind_blank() -> HotLeaseUnwindNode {
+    HotLeaseUnwindNode { prev: 0u64, entry: 0u64, expected_word: 0u64, taken_word: 0u64, depth: 0u64 }
+}
+
+/// Current enclosing `@export` frame depth, or `0` outside any `@export` frame or under the VM.
+@inline
+priv fn hot_lease_unwind_depth() -> u64 {
+    if std.perf.steps() == 0u64 { std.rt.tls_get(std.sync.TLS_EXPORT_DEPTH) } else { 0u64 }
+}
+
+/// Checked read-only scoped borrow: moves `T` out, lends an immutable view of `T` to `f`, and
+/// restores `T` on every exit (including early return or failure). Keeps the slot `BUSY` via a
+/// linear lease so even a same-thread `box_put`/`try_box_put` cannot replace the value or return
+/// the slot to `IDLE` while `f` runs, re-validates the leased slot and cell header before storing
+/// or publishing `IDLE` (trapping via [[hot_check]] if either changed), and inside an `@export`
+/// frame links a stack [[HotLeaseUnwindNode]] on [[TLS_HELD_HOT_LEASE]] atomically with the claim
+/// (and unlinks it right before publishing `IDLE`) so a trapped callback transitions
+/// `BUSY -> TAKEN` (owned by this thread) instead of stranding the slot `BUSY`.
+@inline
+pub fn with_box<T: std.Storable + ?Discard, R: ?Discard>(raw: u64, f: |T| -> R from { f }) -> R {
+    let node = hot_lease_unwind_blank()
+    let depth = hot_lease_unwind_depth()
+    let node_a = if depth != 0u64 { hot_lease_unwind_node_addr(node) } else { 0u64 }
+    let tag = hot_box_tag<T>()
+    let (lease, value, tok): (BoxLease<T>, T, u64) = box_lease_scoped<T>(raw, node_a, depth, tag)
+    defer box_restore_checked<T>(raw, move lease, move value, tok, tag)
+    f(value)
+}
+
+/// Checked mutable scoped borrow: moves `T` out, hands `mut T` to `f`, and restores `T` on every
+/// exit (including early return or failure). Keeps the slot `BUSY` via a linear lease so even a
+/// same-thread `box_put`/`try_box_put` cannot replace the value or return the slot to `IDLE` while
+/// `f` runs, re-validates the leased slot and cell header before storing or publishing `IDLE`
+/// (trapping via [[hot_check]] if either changed), and inside an `@export` frame links a stack
+/// [[HotLeaseUnwindNode]] on [[TLS_HELD_HOT_LEASE]] atomically with the claim (and unlinks it
+/// right before publishing `IDLE`) so a trapped callback transitions `BUSY -> TAKEN` (owned by
+/// this thread) instead of stranding the slot `BUSY`.
+@inline
+pub fn with_box_mut<T: std.Storable + ?Discard, R: ?Discard>(raw: u64, f: |mut T| -> R from { f }) -> R {
+    let node = hot_lease_unwind_blank()
+    let depth = hot_lease_unwind_depth()
+    let node_a = if depth != 0u64 { hot_lease_unwind_node_addr(node) } else { 0u64 }
+    let tag = hot_box_tag<T>()
+    let (lease, value, tok): (BoxLease<T>, T, u64) = box_lease_scoped<T>(raw, node_a, depth, tag)
+    defer box_restore_checked<T>(raw, move lease, move value, tok, tag)
+    f(mut value)
+}
+
+/// Non-trapping read-only scoped borrow: like [`with_box`], but returns `Option.None` instead of
+/// trapping when `raw` is null, unmapped/invalid, stale, already taken/dropped, owned by another
+/// thread, corrupted, or holds a different type `T`.
+@inline
+pub fn try_with_box<T: std.Storable + ?Discard, R: ?Discard>(raw: u64, f: |T| -> R from { f }) -> Option<R> {
+    let node = hot_lease_unwind_blank()
+    let depth = hot_lease_unwind_depth()
+    let node_a = if depth != 0u64 { hot_lease_unwind_node_addr(node) } else { 0u64 }
+    let tag = hot_box_tag<T>()
+    match try_box_lease_scoped<T>(raw, node_a, depth, tag) {
+        .Claimed(triple) => {
+            let (lease, value, tok) = move triple
+            defer box_restore_checked<T>(raw, move lease, move value, tok, tag)
+            Option<R>.Some(f(value))
+        },
+        .Invalid => Option<R>.None,
+        .Busy => Option<R>.None,
+    }
+}
+
+/// Non-trapping mutable scoped borrow: like [`with_box_mut`], but returns `Option.None` instead of
+/// trapping when `raw` is null, unmapped/invalid, stale, already taken/dropped, owned by another
+/// thread, corrupted, or holds a different type `T`.
+@inline
+pub fn try_with_box_mut<T: std.Storable + ?Discard, R: ?Discard>(raw: u64, f: |mut T| -> R from { f }) -> Option<R> {
+    let node = hot_lease_unwind_blank()
+    let depth = hot_lease_unwind_depth()
+    let node_a = if depth != 0u64 { hot_lease_unwind_node_addr(node) } else { 0u64 }
+    let tag = hot_box_tag<T>()
+    match try_box_lease_scoped<T>(raw, node_a, depth, tag) {
+        .Claimed(triple) => {
+            let (lease, value, tok) = move triple
+            defer box_restore_checked<T>(raw, move lease, move value, tok, tag)
+            Option<R>.Some(f(mut value))
+        },
+        .Invalid => Option<R>.None,
+        .Busy => Option<R>.None,
+    }
+}
+
+@overflow(trap)
+priv fn box_destroy_claimed<T: std.Storable + ?Discard>(raw: u64, ptr: u64, off: u64) -> T {
+    let value: T = std.rt.cell_load_at<T>(ptr + off)
+    box_free_empty(raw, ptr, off)
+    value
+}
+
+@inline @overflow(trap)
+priv fn box_free_empty(raw: u64, ptr: u64, off: u64) {
+    std.rt.cell_store_at<std.rt.HotCellHeader>(ptr, std.rt.HotCellHeader { magic: std.rt.HOT_SLOT_DEAD_MAGIC, gen: 0, size: 0, align: 0 })
+    std.rt.cell_free_aligned(ptr, off)
+    std.rt.hot_slot_release(raw)
+}
+
+/// Atomically remove `T`, poison and free the backing cell, bump the slot's generation, recycle
+/// the slot (or retire it once its 20-bit generation is spent), and return `T` directly (eliminating dummy replacement values before `box_drop`).
+/// Invalid, stale, wrong-type, wrong-thread, corrupted, and currently-taken handles trap.
+@overflow(trap)
+pub fn box_into_inner<T: std.Storable + ?Discard>(raw: u64) -> T {
+    let align = std.mem.align_of<T>()
+    let size = std.mem.size_of<T>()
+    let off = hot_off_for(align)
+    let ptr = std.rt.hot_slot_claim(raw, 1u64, off, size, align, hot_box_tag<T>())
+    hot_check(ptr != 0u64)
+    box_destroy_claimed<T>(raw, ptr, off)
+}
+
+/// Non-trapping counterpart to [`box_into_inner`]: returns `Option.None` instead of trapping when
+/// `raw` is null, unmapped/invalid, stale, currently taken/dropped, owned by another thread,
+/// corrupted, or holds a different type `T`.
+@overflow(trap)
+pub fn try_box_into_inner<T: std.Storable + ?Discard>(raw: u64) -> Option<T> {
+    let align = std.mem.align_of<T>()
+    let size = std.mem.size_of<T>()
+    let off = hot_off_for(align)
+    let ptr = std.rt.hot_slot_claim(raw, 1u64, off, size, align, hot_box_tag<T>())
+    if ptr == 0u64 { return Option<T>.None }
+    Option<T>.Some(box_destroy_claimed<T>(raw, ptr, off))
+}
+
+/// Destroy the boxed value, poison and free its backing cell, and invalidate the handle by
+/// advancing the slot generation. Drop while taken, on the wrong thread, or with the wrong type
+/// traps; subsequent reuse of `raw` traps deterministically even after the slot is recycled or
+/// retired.
+pub fn box_drop<T: std.Storable>(raw: u64) {
+    let _value: T = box_into_inner<T>(raw)
+}
+
+/// Non-trapping counterpart to [`box_drop`]: destroys the boxed value and returns `true` when
+/// `raw` is a live, idle, type-matching handle owned by this thread (or a shared `Portable` handle),
+/// or returns `false` cleanly without trapping otherwise.
+pub fn try_box_drop<T: std.Storable>(raw: u64) -> bool {
+    try_box_into_inner<T>(raw) is .Some(_)
+}
+
+/// The 256-bit name one hot-reloadable export answers to. `FnToken.of` derives it from the qualified
+/// source path alone (`"app.script.tick"`), so generation two's `app.script.tick` keeps generation
+/// one's name after an edit, while a renamed, deleted or newly inserted function never inherits
+/// another's place. Nothing here is an address, a function index or a link order: a `--dylib`
+/// unload invalidates those, and a name stays true.
+///
+/// This is the reference `std.Storable` admits. `F` is the function's signature, so a token for
+/// `fn(u64) -> u64` cannot answer a lookup in a table of `fn() -> ()`. Carry tokens across
+/// generations in a box (`box_new<Vec<FnToken<F>>>`) and key the active generation's handler table
+/// by them (`Map<FnToken<F>, H>`, ready as a key through the derived `std.Eq` and `std.Hash`): a
+/// handler the reloaded image still has is found under the same token, and one it dropped is absent,
+/// which a caller reports with `FnToken.hex` instead of dispatching a shifted index.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct FnToken<F> { priv a: u64, priv b: u64, priv c: u64, priv d: u64 }
+
+/// Name `qualified` the way every generation of an image names it: BLAKE3 of the path, its 32 digest
+/// bytes as four little-endian words. Naming allocates nothing and reads no address.
+pub fn FnToken.of<F>(qualified: str) -> FnToken<F> {
+    let digest: [u8; 32] = std.hash.blake3(qualified)
+    FnToken {
+        a: std.bytes.load_u64_le(digest, 0u64),
+        b: std.bytes.load_u64_le(digest, 8u64),
+        c: std.bytes.load_u64_le(digest, 16u64),
+        d: std.bytes.load_u64_le(digest, 24u64),
+    }
+}
+
+/// The token's 64 lowercase hex digits: BLAKE3's digest of its qualified path, which is also what a
+/// missing-handler diagnostic prints.
+pub fn FnToken.hex<F>(t: FnToken<F>) -> str {
+    std.enc.hex_32(hot_words_le([t.a, t.b, t.c, t.d]))
+}
+/// Test-only inspection helpers private to `std.hot`.
+priv fn hot_debug_cell_ptr(raw: u64) -> u64 { std.rt.hot_slot_peek_ptr(raw) }
+priv fn hot_debug_slot_state(raw: u64) -> u64 { std.rt.hot_slot_peek_state(raw) }
+priv fn hot_debug_slot_gen(raw: u64) -> u64 { raw >> 16u64 }
+priv fn hot_debug_img_tag(raw: u64) -> u64 { raw >> 36u64 }
+priv fn hot_debug_img_tag_of(tbase: u64) -> u64 { std.rt.hot_img_tag(tbase) }
+priv fn hot_debug_gen_next(gen: u64) -> u64 { std.rt.hot_gen_next(gen) }
+priv fn hot_debug_slot_gen20(raw: u64) -> u64 { (raw >> 16u64) & 0xF_FFFFu64 }
+priv fn hot_debug_slot_index(raw: u64) -> u64 { raw & 0xFFFFu64 }
+priv fn hot_debug_table_base() -> u64 {
+    let state_at: u64 = std.rt.root_at(std.rt.ROOT_HOT_TBL_STATE)
+    if std.rt.atomic_load_at<u32>(state_at, std.sync.Ordering.Acquire) != 2u32 {
+        return 0u64
+    }
+    std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_HOT_TBL_BASE), std.sync.Ordering.Acquire)
+}

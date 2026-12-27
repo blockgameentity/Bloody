@@ -1,0 +1,1095 @@
+/// Tests for `std/sim/env.blood`: deterministic `SimClock`, tape-backed
+/// `SimRandom`, unified `Env` controller & `std.sim.SimHost` bundle, and bit-for-bit identical
+/// distributed protocol replay from a single `std.Tape`.
+namespace std.sim;
+
+@derive(std.Eq, std.Show)
+priv struct ProtoTranscript {
+    session_id: Vec<u8>,
+    nonces: Vec<Vec<u8>>,
+    replies: Vec<str>,
+    timestamps: Vec<u64>,
+    wall_ns: i64,
+    recovered_wal: str,
+    end_mono_ns: u64,
+    sleeps: u64,
+    hostname: str,
+    env_mode: str,
+}
+
+priv fn env_send_str(fd: std.os.Fd, s: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    std.sys.Net.send(fd, b.view_of())?
+}
+
+priv fn env_accept_nb_retry(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let got: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            e => .Err(e),
+        }
+        match got {
+            .Ok(fd) => break fd,
+            .Err(e) => {
+                let is_again: bool = match e.kind {
+                    .WouldBlock => true,
+                    _ => false,
+                }
+                if !is_again { fail std.sys.io(e.kind, e.path) }
+            }
+        }
+    }
+}
+
+priv fn env_close_net(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.close(move fd)
+}
+
+priv fn env_put_durable(path: str, data: Vec<u8>, sync_file: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    let err: Option<std.sys.IoError> = try {
+        if data.len() > 0 { std.sys.Fs.write_all(fd, data.view_of())? }
+        if sync_file { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? };
+        .None
+    } catch { e => .Some(e) }
+    std.sys.Fs.close(move fd)?
+    if err is .Some(e) { fail e }
+}
+
+priv fn env_sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(dir, std.sys.OpenHow.Read)?
+    let err: Option<std.sys.IoError> = try {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?;
+        .None
+    } catch { e => .Some(e) }
+    std.sys.Fs.close(move fd)?
+    if err is .Some(e) { fail e }
+}
+
+priv fn env_recv_line(fd: std.os.Fd, mut p: std.sys.Poller, timeout_ns: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let evs: Vec<std.sys.PollEvent> = []
+    for _ in 0..64 {
+        let ready: u64 = std.sys.Poll.wait(mut p, mut evs, .Some(timeout_ns))?
+        if ready == 0 {
+            return .None
+        }
+        let step: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv(fd, mut buf)?) } catch { e => .Err(e) }
+        match step {
+            .Ok(0) => break,
+            .Ok(_) => {
+                if buf.len() > 0 && buf.byte(buf.len() - 1) == '\n' { break }
+            }
+            .Err(e) => {
+                let is_again: bool = match e.kind {
+                    .WouldBlock => true,
+                    _ => false,
+                }
+                if !is_again { fail std.sys.io(e.kind, e.path) }
+            }
+        }
+    }
+    if buf.len() == 0 { .None } else { .Some(buf.to_str()?) }
+}
+
+/// A self-contained distributed client/server + durable WAL simulation using every service in
+/// `std.sim.SimHost` (`Fs`, `Net`, `Poll`, `Clock`, `Random`, `Env`, `Stdio`,
+/// `Process`) driven exclusively by one `std.Tape`.
+priv fn run_distributed_proto() -> ProtoTranscript needs {
+    TapeCtrl,
+    ClockCtrl,
+    NetCtrl,
+    Disk,
+    EnvCtrl,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.test.Asserts,
+} fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    Env.set_hostname("sim-node-1")
+    Env.set_var("PROTO_MODE", "strict-wal")
+    Env.push_arg("--sim")
+    ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+
+    let hostname: str = std.sys.Env.hostname()?
+    let env_mode: str = std.sys.Env.var("PROTO_MODE") ?? ""
+    assert (std.sys.Env.arg(0) ?? "") == "--sim"
+    assert std.sys.Clock.zone_offset(std.sys.Clock.wall())? == 0
+    assert std.sys.Process.pid() == 1
+    let boot_msg: Vec<u8> = std.bytes.of_str("boot\n"); std.sys.Stdio.write_out(boot_msg.view_of())?
+    std.sys.Stdio.eprintln("starting sim node")
+
+    // Durable WAL directory setup on SimFs.
+    std.sys.Fs.make_dir_all("/wal")?
+    env_put_durable("/wal/log", [], true)?
+    env_sync_dir("/wal")?
+
+    // Random session ID from tape-backed SimRandom.
+    let session_id: Vec<u8> = std.sys.Random.bytes(16)?
+
+    // Start simulated TCP server with tape-driven short I/O, jittered delay, and transient EAGAIN.
+    let port: u16 = 9500
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4 })?
+    defer env_close_net(move listener)
+    let c1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer env_close_net(move c1)
+    let s1: std.os.Fd = std.sys.Net.accept_nonblocking(listener)?
+    defer env_close_net(move s1)
+    std.sys.Net.set_nonblocking(c1, true)?
+
+    Env.set_net_faults(NetFaults {
+        short_io: true,
+        eagain_one_in: 3,
+        base_delay_ns: 5_000_000,
+        max_jitter_ns: 10_000_000,
+    })
+
+    let sp: std.sys.Poller = std.sys.Poll.open()?
+    let cp: std.sys.Poller = std.sys.Poll.open()?
+    std.sys.Poll.register(mut sp, s1.raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut cp, c1.raw, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+
+    let nonces: Vec<Vec<u8>> = []
+    let replies: Vec<str> = []
+    let timestamps: Vec<u64> = []
+
+    // Round 1 & 2: send requests with jittered latency + short I/O, flush WAL, receive replies.
+    for round in 0..2u64 {
+        let nonce: Vec<u8> = std.sys.Random.bytes(8)?
+        let tag: u8 = nonce[0]
+        nonces.push(move nonce)
+        let msg: str = "put:${round}:${tag}\n"
+        env_send_str(c1, msg)?
+
+        let got_req: str = env_recv_line(s1, mut sp, 100_000_000)? ?? "missing"
+        env_put_durable("/wal/log", std.bytes.of_str(got_req), true)?
+        let ack_t: u64 = std.sys.Clock.now()
+        timestamps.push(ack_t)
+        env_send_str(s1, "ack:${round}@${ack_t}\n")?
+
+        let rep: str = env_recv_line(c1, mut cp, 100_000_000)? ?? "timeout"
+        replies.push(rep)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+
+    // Write an unflushed tail record, then simulate a tape-driven power-loss crash + partition!
+    env_put_durable("/wal/log", std.bytes.of_str("unflushed:x\n"), false)?
+    let ep_srv: Endpoint = Endpoint.loopback(port)
+    let ep_any: Endpoint = Endpoint.host(SIMNET_LOOPBACK)
+    Env.partition_both(ep_any, ep_srv)
+    env_send_str(c1, "during-cut\n")?
+    assert env_recv_line(s1, mut sp, 40_000_000)? is .None
+
+    // Crash disk using the shared tape, then heal network and reconnect!
+    Env.disk_crash()
+    Env.heal_both(ep_any, ep_srv)
+    let recovered_wal: str = std.sys.Fs.read_text("/wal/log")?
+
+    let c2: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: 20_000_000 }))?
+    defer env_close_net(move c2)
+    let s2: std.os.Fd = env_accept_nb_retry(listener)?
+    defer env_close_net(move s2)
+    std.sys.Net.set_nonblocking(c2, true)?
+    std.sys.Poll.deregister(mut sp, s1.raw)?
+    std.sys.Poll.deregister(mut cp, c1.raw)?
+    std.sys.Poll.register(mut sp, s2.raw, std.sys.Token { raw: 3 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut cp, c2.raw, std.sys.Token { raw: 4 }, std.sys.Interest.of(.Readable))?
+
+    env_send_str(c2, "after-recover\n")?
+    let post_req: str = env_recv_line(s2, mut sp, 100_000_000)? ?? "missing"
+    let post_t: u64 = std.sys.Clock.now()
+    timestamps.push(post_t)
+    env_send_str(s2, "ok:${post_req}")?
+    replies.push(env_recv_line(c2, mut cp, 100_000_000)? ?? "timeout")
+
+    let wall_ns: i64 = std.sys.Clock.wall().ns
+    let end_mono_ns: u64 = Env.now_ns()
+    let sleeps: u64 = ClockCtrl.sleeps()
+
+    std.sys.Poll.close(mut cp)?
+    std.sys.Poll.close(mut sp)?
+
+    ProtoTranscript {
+        session_id,
+        nonces,
+        replies,
+        timestamps,
+        wall_ns,
+        recovered_wal,
+        end_mono_ns,
+        sleeps,
+        hostname,
+        env_mode,
+    }
+}
+
+test "SimClock now, wall and sleep share one virtual clock with skew and auto-step" {
+    provide { SimClockStore, SimClock } {
+        assert std.sys.Clock.now() == 0
+        ClockCtrl.set_wall_base(1_000_000_000)
+        assert std.sys.Clock.wall().ns == 1_000_000_000
+
+        std.sys.Clock.sleep(std.time.nanos(250_000))
+        assert std.sys.Clock.now() == 250_000
+        assert std.sys.Clock.wall().ns == 1_000_250_000
+        assert ClockCtrl.sleeps() == 1
+
+        // Wall-clock skew moves wall time without breaking monotonic clock.
+        ClockCtrl.set_wall_skew(-500_000)
+        assert std.sys.Clock.now() == 250_000
+        assert std.sys.Clock.wall().ns == 999_750_000
+
+        // Auto-step advances monotonic reading on each call.
+        ClockCtrl.set_step(10)
+        assert std.sys.Clock.now() == 250_000
+        assert std.sys.Clock.now() == 250_010
+        assert std.sys.Clock.now() == 250_020
+        assert std.sys.Clock.zone_offset(std.sys.Clock.wall())? == 0
+    }
+}
+
+test "SimRandom advances statefully across calls and replays bit-for-bit from std.Tape" {
+    let a1: Vec<u8> = []
+    let a2: Vec<u8> = []
+    let a3: Vec<u8> = []
+    let u: u64 = 0
+    let draws: Vec<u64> = []
+
+    provide { SimTapeStore, SimRandom } {
+        TapeCtrl.seed(9001)
+        a1 = std.sys.Random.bytes(16)?
+        a2 = std.sys.Random.bytes(16)?
+        a3 = std.sys.Random.bytes(13)?
+        u = std.rand.below(1000)?
+        assert std.sys.Random.bytes(0)?.len() == 0
+        draws = TapeCtrl.draws()
+    }
+    assert a1.len() == 16 && a2.len() == 16 && a3.len() == 13 && a1 != a2 && u < 1000
+
+    provide { SimTapeStore, SimRandom } {
+        TapeCtrl.load_strict(draws)
+        assert std.sys.Random.bytes(16)? == a1
+        assert std.sys.Random.bytes(16)? == a2
+        assert std.sys.Random.bytes(13)? == a3
+        assert std.rand.below(1000)? == u
+        assert std.sys.Random.bytes(0)?.len() == 0
+        assert TapeCtrl.check_exact() is .None
+    }
+}
+
+test "std.sim.SimHost replays an entire distributed protocol bit-for-bit from one std.Tape and bt1_ token" {
+    let run1: Option<ProtoTranscript> = .None
+    let token: str = ""
+    provide { SimTapeStore, SimClockStore, SimNetStore, SimDisk, SimEnvStore, SimHost } {
+        Env.seed(20261209)
+        run1 = .Some(run_distributed_proto()?)
+        token = Env.replay_token("sim_env_proto", 20261209)
+    }
+    let .Some(t1) = run1 else { assert false; return }
+    assert t1.replies.len() == 3
+    assert t1.replies[2] == "ok:after-recover\n"
+    assert t1.sleeps == 2 && t1.end_mono_ns >= 50_000_000
+    assert t1.hostname == "sim-node-1" && t1.env_mode == "strict-wal"
+    // Both flushed WAL records must survive the tape-driven disk crash.
+    assert t1.recovered_wal.contains("put:0:") && t1.recovered_wal.contains("put:1:")
+
+    // Decode the bt1_ witness token and replay TWICE strictly: must match bit-for-bit with zero drift.
+    let rep: std.tape.Replay = std.tape.decode_token(token)?
+    assert rep.suite == "sim_env_proto" && rep.seed == 20261209 && rep.draws.len() > 0
+
+    for _ in 0..2 {
+        provide { SimTapeStore, SimClockStore, SimNetStore, SimDisk, SimEnvStore, SimHost } {
+            Env.replay_strict(rep.draws)
+            let t2: ProtoTranscript = run_distributed_proto()?
+            assert t2 == t1
+            assert Env.check_exact() is .None
+        }
+    }
+
+    // A different seed produces a distinct execution (random IDs/nonces & jittered timings).
+    provide { SimTapeStore, SimClockStore, SimNetStore, SimDisk, SimEnvStore, SimHost } {
+        Env.seed(7)
+        let t_other: ProtoTranscript = run_distributed_proto()?
+        assert t_other.session_id != t1.session_id
+    }
+}
+test "Env advance_ns, step_partition, disk_faults_from_tape, and clamping replay compose cleanly" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, SimDisk, SimEnvStore, SimHost } {
+        Env.seed(55)
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9600), std.sys.ListenOptions { backlog: 4 })?
+        defer env_close_net(move listener)
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9600), .None)?
+        defer env_close_net(move client)
+        let server: std.os.Fd = std.sys.Net.accept(listener)?
+        defer env_close_net(move server)
+
+        Env.set_net_faults(NetFaults { base_delay_ns: 30_000_000 })
+        env_send_str(client, "tick")?
+        assert std.sys.Net.readable(server)? == 0
+        Env.advance_ns(15_000_000)
+        assert std.sys.Net.readable(server)? == 0 && Env.now_ns() == 15_000_000
+        Env.advance_ns(15_000_000)
+        assert std.sys.Net.readable(server)? == 4 && Env.now_ns() == 30_000_000
+
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv(server, mut rx)? == 4 && rx.to_str()? == "tick"
+
+        // Choice-0 clamping replay disables tape-drawn disk faults and partition flips.
+        Env.replay([0u64, 0u64, 0u64])
+        Env.disk_faults_from_tape(4, 128)
+        let ep_a: Endpoint = Endpoint.loopback(9600)
+        let ep_b: Endpoint = Endpoint.host(SIMNET_LOOPBACK)
+        assert !Env.step_partition(ep_b, ep_a, 2)
+        std.sys.Fs.write("/ok", [1u8, 2, 3])?
+        assert std.sys.Fs.read("/ok")? == [1u8, 2, 3]
+    }
+}
+
+test "std.sim.SimHost distributed protocol replays bit-for-bit for any seed" (seed: u64) {
+    let run1: Option<ProtoTranscript> = .None
+    let draws: Vec<u64> = []
+    provide { SimTapeStore, SimClockStore, SimNetStore, SimDisk, SimEnvStore, SimHost } {
+        Env.seed(seed)
+        run1 = .Some(run_distributed_proto()?)
+        draws = Env.draws()
+    }
+    let .Some(t1) = run1 else { assert false; return }
+    assert t1.replies.len() == 3 && t1.replies[2] == "ok:after-recover\n"
+    assert t1.recovered_wal.contains("put:0:") && t1.recovered_wal.contains("put:1:")
+    provide { SimTapeStore, SimClockStore, SimNetStore, SimDisk, SimEnvStore, SimHost } {
+        Env.replay_strict(draws)
+        let t2: ProtoTranscript = run_distributed_proto()?
+        assert t2 == t1
+        assert Env.check_exact() is .None
+    }
+}
+
+test "Env seed, replay, and replay_strict reset sockets, in-flight chunks, partitions, and ephemeral ports" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, SimDisk, SimEnvStore, SimHost } {
+        Env.seed(101)
+        let l1: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let l1_raw: i32 = l1.raw
+        defer env_close_net(move l1)
+        let port1: u16 = std.sys.Net.local_port(l1)?
+        assert port1 == SIMNET_EPHEMERAL_BASE
+
+        let c1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port1), .None)?
+        defer env_close_net(move c1)
+        let s1: std.os.Fd = std.sys.Net.accept(l1)?
+        defer env_close_net(move s1)
+
+        Env.set_net_faults(NetFaults { base_delay_ns: 50_000_000 })
+        env_send_str(c1, "leftover")?
+        Env.partition_both(Endpoint.loopback(port1), Endpoint.host(SIMNET_LOOPBACK))
+        Env.advance_ns(10_000_000)
+        assert NetCtrl.open_socket_count() == 3 && NetCtrl.in_flight_count() == 1 && NetCtrl.partition_count() == 2
+
+        // Env.seed clears all SimNet state and resets ephemeral port counter.
+        Env.seed(202)
+        assert Env.now_ns() == 0
+        assert NetCtrl.open_socket_count() == 0 && NetCtrl.in_flight_count() == 0 && NetCtrl.partition_count() == 0
+        let stale_ebadf: bool = try {
+            let _ = NetCtrl.local_port(l1_raw)?
+            false
+        } catch {
+            e => match e.kind { .Other { code } => code == std.os.EBADF, _ => false },
+        }
+        assert stale_ebadf
+
+        let l2: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer env_close_net(move l2)
+        assert std.sys.Net.local_port(l2)? == SIMNET_EPHEMERAL_BASE
+        let c2: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(SIMNET_EPHEMERAL_BASE), .None)?
+        defer env_close_net(move c2)
+        let s2: std.os.Fd = std.sys.Net.accept(l2)?
+        defer env_close_net(move s2)
+        Env.set_net_faults(NetFaults { base_delay_ns: 40_000_000 })
+        env_send_str(c2, "queued-before-replay")?
+        assert NetCtrl.in_flight_count() == 1
+
+        // Env.replay clears sockets, in-flight chunks, faults, and resets ephemeral ports.
+        Env.replay([])
+        assert NetCtrl.open_socket_count() == 0 && NetCtrl.in_flight_count() == 0
+        let l3: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer env_close_net(move l3)
+        assert std.sys.Net.local_port(l3)? == SIMNET_EPHEMERAL_BASE
+
+        // Env.replay_strict also clears sockets, in-flight chunks, and resets ephemeral ports.
+        Env.replay_strict([])
+        assert NetCtrl.open_socket_count() == 0 && NetCtrl.in_flight_count() == 0
+        let l4: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer env_close_net(move l4)
+        assert std.sys.Net.local_port(l4)? == SIMNET_EPHEMERAL_BASE
+    }
+}
+
+test "SimEnvStore, Stdio.Null, and Process.Test work together" {
+    provide { SimEnvStore, SimSysEnv, std.sys.Stdio.Null, std.sys.Process.Test } {
+        assert std.sys.Env.hostname()? == "sim-host"
+        assert std.sys.Env.var("MISSING") is .None
+        assert std.sys.Env.arg(0) is .None
+        assert std.sys.Env.arg_bytes(0) is .None
+
+        Env.set_hostname("node-a")
+        Env.set_var("K", "V")
+        Env.push_arg("--flag")
+        assert std.sys.Env.hostname()? == "node-a"
+        assert std.sys.Env.var("K") == .Some("V")
+        assert std.sys.Env.arg(0) == .Some("--flag")
+        let raw = std.sys.Env.arg_bytes(0) ?? fail NotFound {}
+        assert raw.view_of().eq(b"--flag")
+
+        let buf = std.bytes.Bytes.new()
+        assert std.sys.Stdio.read_in(mut buf)? == 0u64 && !std.sys.Stdio.is_tty(1)
+        std.sys.Stdio.write_out(b"ok")?
+        std.sys.Stdio.write_err_bytes(b"err")?
+        std.sys.Stdio.eprintln("line")
+
+        assert std.sys.Process.pid() == 1
+        let out = std.sys.Process.run_status(std.sys.command("true"))?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+        assert (try std.sys.Process.run_status(std.sys.command(""))).ok() is .None
+        assert (try std.sys.Process.self_path()).ok() is .None
+        let kill_code: i32 = try { std.sys.Process.kill(99, 0)?; 0 } catch { e => e.code }
+        assert kill_code == std.os.ESRCH
+        assert out.stdout == "" && out.stderr == ""
+        assert !std.sys.allows_native_spawn()
+        std.sys.Process.ignore_sigpipe()
+        std.sys.Process.exit(0)
+    }
+}
+
+test "Env.advance converts Duration, clamps negatives to zero, and delivers due SimNet chunks" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, SimDisk, SimEnvStore, SimHost } {
+        Env.seed(77)
+        let (client, server): (std.os.Fd, std.os.Fd) = SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+
+        Env.set_net_faults(NetFaults { base_delay_ns: 5_000_000 })
+        env_send_str(client, "ping")?
+        assert std.sys.Net.readable(server)? == 0 && Env.now_ns() == 0
+
+        // Zero and negative durations (including i64.MIN) clamp to 0 and do not advance time.
+        Env.advance(std.time.nanos(0))
+        assert Env.now_ns() == 0 && std.sys.Net.readable(server)? == 0
+        Env.advance(std.time.millis(-5))
+        assert Env.now_ns() == 0 && std.sys.Net.readable(server)? == 0
+        Env.advance(std.time.Duration { ns: std.i64.MIN })
+        assert Env.now_ns() == 0 && std.sys.Net.readable(server)? == 0
+
+        // Advancing by 5 ms delivers the delayed chunk.
+        Env.advance(std.time.millis(5))
+        assert Env.now_ns() == 5_000_000 && std.sys.Net.readable(server)? == 4
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv(server, mut rx)? == 4 && rx.to_str()? == "ping"
+
+        // Further positive advance and post-advance negative clamping.
+        Env.advance(std.time.seconds(1))
+        assert Env.now_ns() == 1_005_000_000
+        Env.advance(std.time.millis(-5))
+        Env.advance(std.time.Duration { ns: std.i64.MIN })
+        assert Env.now_ns() == 1_005_000_000
+
+        // Zero/negative advance still runs deliver_due for chunks already due at now.
+        let due_msg: Vec<u8> = std.bytes.of_str("now")
+        assert NetCtrl.send_chunk(client.raw, due_msg, Env.now_ns() - 10, NetDecision { delay_ns: 10 })? == 3
+        assert NetCtrl.in_flight_count() == 1
+        Env.advance(std.time.millis(-1))
+        assert NetCtrl.in_flight_count() == 0 && std.sys.Net.readable(server)? == 3
+    }
+}
+
+priv fn env_gen_random_sample() -> (bool, Vec<u8>) needs { std.Gen, std.sys.Random } fails { std.os.Errno } {
+    (std.Gen.bool(), std.sys.Random.bytes(4)?)
+}
+
+test "Env.open_gen shares one tape between Gen and SimRandom and replays strictly" {
+    let first: Option<(bool, Vec<u8>)> = .None
+    let draws: Vec<u64> = []
+    let h = std.gen.open(std.gen.State { tape: std.tape.fresh(20261221), events: [] })
+    defer { let _ = std.gen.close(move h) }
+    provide { SimTapeStore, SimClockStore, SimNetStore, SimRandom, std.Gen.Memory(h) } {
+        Env.seed(20261221)
+        let lease = Env.open_gen()
+        defer { Env.close_gen(move lease) }
+        first = .Some(provide { std.Gen.FromTape } { env_gen_random_sample()? })
+        draws = Env.draws()
+    }
+    let .Some(sample) = first else { assert false; return }
+    assert sample.1.len() == 4 && draws.len() == 5
+
+    let h2 = std.gen.open(std.gen.State { tape: std.Tape.replaying_strict(draws), events: [] })
+    defer { let _ = std.gen.close(move h2) }
+    provide { SimTapeStore, SimClockStore, SimNetStore, SimRandom, std.Gen.Memory(h2) } {
+        let lease = Env.open_gen()
+        defer { Env.close_gen(move lease) }
+        let replay = provide { std.Gen.FromTape } { env_gen_random_sample()? }
+        assert Env.check_exact() is .None
+        assert replay == sample
+    }
+}
+
+test "Env.close_gen forwards Gen.sometimes observations to the outer Gen layer" {
+    let h = std.gen.open(std.gen.State { tape: std.tape.fresh(4), events: [] })
+    provide { SimTapeStore, SimClockStore, SimNetStore, SimRandom, std.Gen.Memory(h) } {
+        Env.seed(8)
+        let lease = Env.open_gen()
+        provide { std.Gen.FromTape } {
+            std.Gen.sometimes("cov", false)
+            std.Gen.sometimes("cov", true)
+        }
+        Env.close_gen(move lease)
+    }
+    let final_st = std.gen.close(move h)
+    assert final_st.events.len() == 1u64 && final_st.events[0].label == "cov" && final_st.events[0].hit
+}
+
+test "Env.open_gen and close_gen restore the tape on fails and re-enable TapeCtrl.seed" {
+    let h = std.gen.open(std.gen.State { tape: std.tape.fresh(31), events: [] })
+    provide { SimTapeStore, SimClockStore, SimNetStore, SimRandom, std.Gen.Memory(h) } {
+        Env.seed(31)
+        assert Env.draws().len() == 0u64
+        let outcome: Option<std.NotFound> = try {
+            let lease = Env.open_gen()
+            defer { Env.close_gen(move lease) }
+            provide { std.Gen.FromTape } {
+                let _ = std.Gen.bool()
+                fail std.NotFound {}
+            }
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert outcome is .Some
+        assert Env.draws().len() == 0u64
+        Env.seed(32)
+        assert Env.draws().len() == 0u64
+    }
+    let final_st = std.gen.close(move h)
+    assert std.Tape.used_draws(final_st.tape).len() == 1u64
+}
+
+test "std.Gen.FromTape shares the SimTapeStore tape and replays strictly" {
+    let first: Option<(bool, Vec<u8>)> = .None
+    let draws: Vec<u64> = []
+    provide { SimTapeStore, SimClockStore, SimNetStore, SimRandom, std.Gen.FromTape } {
+        Env.seed(77)
+        first = .Some(env_gen_random_sample()?)
+        draws = Env.draws()
+    }
+    let .Some(sample) = first else { assert false; return }
+    assert sample.1.len() == 4 && draws.len() == 5
+    provide { SimTapeStore, SimClockStore, SimNetStore, SimRandom, std.Gen.FromTape } {
+        Env.replay_strict(draws)
+        let replay = env_gen_random_sample()?
+        assert replay == sample
+        assert Env.check_exact() is .None
+    }
+}
+
+test "TapeCtrl.record_sometimes is a no-op outside an open_gen runner" {
+    provide { SimTapeStore } {
+        TapeCtrl.record_sometimes("ignored", true)
+        let t = std.tape.fresh(0)
+        let (prev, lease_id) = TapeCtrl.enter_gen(move t)
+        TapeCtrl.record_sometimes("kept", true)
+        let (updated, events) = TapeCtrl.leave_gen(move prev, lease_id)
+        let _ = updated
+        assert events.len() == 1u64 && events[0].label == "kept" && events[0].hit
+    }
+}
+
+test "Env.open_gen refuses Env.seed, TapeCtrl.seed, load, and load_strict while active" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("assertion_failed", || {
+            let h = std.gen.open(std.gen.State { tape: std.tape.fresh(0), events: [] })
+            provide { SimTapeStore, SimClockStore, SimNetStore, std.Gen.Memory(h) } {
+                Env.seed(1u64)
+                let lease = Env.open_gen()
+                Env.seed(2u64)
+                Env.close_gen(move lease)
+            }
+            let _ = std.gen.close(move h)
+        });
+        std.test.expect_trap_msg("assertion_failed", || {
+            let h = std.gen.open(std.gen.State { tape: std.tape.fresh(0), events: [] })
+            provide { SimTapeStore, SimClockStore, SimNetStore, std.Gen.Memory(h) } {
+                Env.seed(1u64)
+                let lease = Env.open_gen()
+                TapeCtrl.seed(2u64)
+                Env.close_gen(move lease)
+            }
+            let _ = std.gen.close(move h)
+        });
+        std.test.expect_trap_msg("assertion_failed", || {
+            let h = std.gen.open(std.gen.State { tape: std.tape.fresh(0), events: [] })
+            provide { SimTapeStore, SimClockStore, SimNetStore, std.Gen.Memory(h) } {
+                Env.seed(1u64)
+                let lease = Env.open_gen()
+                TapeCtrl.load([])
+                Env.close_gen(move lease)
+            }
+            let _ = std.gen.close(move h)
+        });
+        std.test.expect_trap_msg("assertion_failed", || {
+            let h = std.gen.open(std.gen.State { tape: std.tape.fresh(0), events: [] })
+            provide { SimTapeStore, SimClockStore, SimNetStore, std.Gen.Memory(h) } {
+                Env.seed(1u64)
+                let lease = Env.open_gen()
+                TapeCtrl.load_strict([])
+                Env.close_gen(move lease)
+            }
+            let _ = std.gen.close(move h)
+        })
+    }
+}
+
+test "TapeCtrl traps on seed, load_tape, and pick while a tape is taken" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("assertion_failed", || {
+            provide { SimTapeStore } {
+                let _ = TapeCtrl.take_tape()
+                TapeCtrl.seed(1u64)
+            }
+        });
+        std.test.expect_trap_msg("assertion_failed", || {
+            provide { SimTapeStore } {
+                let _ = TapeCtrl.take_tape()
+                let t = std.tape.fresh(0)
+                TapeCtrl.load_tape(move t)
+            }
+        });
+        std.test.expect_trap_msg("assertion_failed", || {
+            provide { SimTapeStore } {
+                let _ = TapeCtrl.take_tape()
+                let _ = TapeCtrl.pick(4u64)
+            }
+        })
+        std.test.expect_trap_msg("assertion_failed") {
+            provide { SimTapeStore } {
+                let (t, tok) = TapeCtrl.take_tape()
+                let _ = TapeCtrl.take_tape()
+                TapeCtrl.put_tape(move t, tok)
+            }
+        }
+        std.test.expect_trap_msg("assertion_failed") {
+            provide { SimTapeStore } {
+                let (t, tok) = TapeCtrl.take_tape()
+                TapeCtrl.record_sometimes("standalone", true)
+                TapeCtrl.put_tape(move t, tok)
+            }
+        }
+        std.test.expect_trap_msg("assertion_failed") {
+            provide { SimTapeStore, std.Gen.FromTape } {
+                let (prev, lease_id) = TapeCtrl.enter_gen(std.tape.fresh(0))
+                let (t, tok) = std.Gen.take_tape()
+                std.Gen.sometimes("inner", true)
+                std.Gen.put_tape(move t, tok)
+                let _ = TapeCtrl.leave_gen(move prev, lease_id)
+            }
+        }
+        std.test.expect_trap_msg("assertion_failed") {
+            let h = std.gen.open(std.gen.State { tape: std.tape.fresh(0), events: [] })
+            provide { SimTapeStore, std.Gen.Memory(h) } {
+                let lease = Env.open_gen()
+                // Calling the outer Gen while Env.open_gen holds its checkout must trap.
+                std.Gen.sometimes("outer", true)
+                Env.close_gen(move lease)
+            }
+            let _ = std.gen.close(move h)
+        }
+    }
+}
+
+test "TapeCtrl traps on put_tape without take_tape and load_tape while runner_owned" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("assertion_failed", || {
+            provide { SimTapeStore } {
+                let t = std.tape.fresh(0)
+                TapeCtrl.put_tape(move t, 0u64)
+            }
+        });
+        std.test.expect_trap_msg("assertion_failed", || {
+            provide { SimTapeStore } {
+                let t = std.tape.fresh(0)
+                TapeCtrl.put_tape(move t, 1u64)
+            }
+        });
+        std.test.expect_trap_msg("assertion_failed", || {
+            provide { SimTapeStore } {
+                let (_held, tok) = TapeCtrl.take_tape()
+                let wrong = if tok == 1u64 { 2u64 } else { 1u64 }
+                TapeCtrl.put_tape(std.tape.fresh(0), wrong)
+            }
+        });
+        std.test.expect_trap_msg("assertion_failed", || {
+            provide { SimTapeStore } {
+                let t = std.tape.fresh(0)
+                let _ = TapeCtrl.enter_gen(move t)
+                let t2 = std.tape.fresh(1)
+                TapeCtrl.load_tape(move t2)
+            }
+        })
+    }
+}
+
+test "Env.close_gen traps when a lease from another SimTapeStore is closed inside a nested store" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.test.TrapChild } {
+        // Matching gen_token with a mismatched lease_id: closing lease_a inside store B must trap.
+        std.test.expect_trap_msg("assertion_failed", || {
+            let h_a = std.gen.open(std.gen.State { tape: std.Tape.replaying([1u64]), events: [] })
+            let h_b = std.gen.open(std.gen.State { tape: std.Tape.replaying([0u64]), events: [] })
+            provide { SimTapeStore, SimClockStore, SimNetStore, std.Gen.Memory(h_a) } {
+                Env.seed(111u64)
+                let lease_a = Env.open_gen()
+                provide { SimTapeStore, SimClockStore, SimNetStore, std.Gen.Memory(h_b) } {
+                    Env.seed(222u64)
+                    let lease_b = Env.open_gen()
+                    provide { std.Gen.Memory(h_a) } {
+                        Env.close_gen(move lease_a)
+                    }
+                    let _ = std.u64.black_box(1u64) / std.u64.black_box(0u64)
+                    Env.close_gen(move lease_b)
+                }
+            }
+            let _ = std.gen.close(move h_a)
+            let _ = std.gen.close(move h_b)
+        });
+        // Matching gen_token with a mismatched lease_id: closing store B's lease inside store A must trap.
+        std.test.expect_trap_msg("assertion_failed", || {
+            let h_a = std.gen.open(std.gen.State { tape: std.Tape.replaying([1u64]), events: [] })
+            let h_b = std.gen.open(std.gen.State { tape: std.Tape.replaying([0u64]), events: [] })
+            provide { SimTapeStore, SimClockStore, SimNetStore, std.Gen.Memory(h_a) } {
+                Env.seed(111u64)
+                let lease_a = Env.open_gen()
+                let lease_b: GenLease = provide { SimTapeStore, SimClockStore, SimNetStore, std.Gen.Memory(h_b) } {
+                    Env.seed(222u64)
+                    Env.open_gen()
+                }
+                provide { std.Gen.Memory(h_b) } {
+                    Env.close_gen(move lease_b)
+                }
+                let _ = std.u64.black_box(1u64) / std.u64.black_box(0u64)
+                Env.close_gen(move lease_a)
+            }
+            let _ = std.gen.close(move h_a)
+            let _ = std.gen.close(move h_b)
+        })
+    }
+}
+
+test "Env.close_gen traps when a lease is returned to a different std.Gen instance" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.test.TrapChild } {
+        // Matching lease_id in store B with a mismatched gen_token: closing into Memory(h_a) must trap.
+        std.test.expect_trap_msg("assertion_failed", || {
+            let h_a = std.gen.open(std.gen.State { tape: std.Tape.replaying([1u64]), events: [] })
+            let h_b = std.gen.open(std.gen.State { tape: std.Tape.replaying([0u64]), events: [] })
+            provide { SimTapeStore, SimClockStore, SimNetStore, std.Gen.Memory(h_a) } {
+                Env.seed(111u64)
+                let lease_a = Env.open_gen()
+                provide { SimTapeStore, SimClockStore, SimNetStore, std.Gen.Memory(h_b) } {
+                    Env.seed(222u64)
+                    let lease_b = Env.open_gen()
+                    provide { std.Gen.Memory(h_a) } {
+                        Env.close_gen(move lease_b)
+                    }
+                    let _ = std.u64.black_box(1u64) / std.u64.black_box(0u64)
+                    Env.close_gen(move lease_a)
+                }
+            }
+            let _ = std.gen.close(move h_a)
+            let _ = std.gen.close(move h_b)
+        });
+        // Matching lease_id in store A with a mismatched gen_token: closing into Memory(h_b) must trap.
+        std.test.expect_trap_msg("assertion_failed", || {
+            let h_a = std.gen.open(std.gen.State { tape: std.Tape.replaying([1u64]), events: [] })
+            let h_b = std.gen.open(std.gen.State { tape: std.Tape.replaying([0u64]), events: [] })
+            provide { SimTapeStore, SimClockStore, SimNetStore, std.Gen.Memory(h_a) } {
+                Env.seed(111u64)
+                let lease_a = Env.open_gen()
+                let lease_b: GenLease = provide { SimTapeStore, SimClockStore, SimNetStore, std.Gen.Memory(h_b) } {
+                    Env.seed(222u64)
+                    Env.open_gen()
+                }
+                provide { std.Gen.Memory(h_b) } {
+                    Env.close_gen(move lease_a)
+                }
+                let _ = std.u64.black_box(1u64) / std.u64.black_box(0u64)
+                Env.close_gen(move lease_b)
+            }
+            let _ = std.gen.close(move h_a)
+            let _ = std.gen.close(move h_b)
+        })
+    }
+}
+
+test "nested SimTapeStore Gen leases close in LIFO order and restore both tapes" {
+    let h_a = std.gen.open(std.gen.State { tape: std.Tape.replaying([1u64, 0u64]), events: [] })
+    let h_b = std.gen.open(std.gen.State { tape: std.Tape.replaying([0u64, 0u64]), events: [] })
+    let a_before: u64 = 0u64
+    let a_after: u64 = 0u64
+    let a_gen: bool = false
+    let b_before: u64 = 0u64
+    let b_after: u64 = 0u64
+    let b_gen: bool = true
+    provide { SimTapeStore, SimClockStore, SimNetStore, SimRandom, std.Gen.Memory(h_a) } {
+        Env.replay([5u64, 6u64])
+        a_before = TapeCtrl.pick(100u64)
+        let lease_a = Env.open_gen()
+        a_gen = provide { std.Gen.FromTape } { std.Gen.bool() }
+        provide { SimTapeStore, SimClockStore, SimNetStore, SimRandom, std.Gen.Memory(h_b) } {
+            Env.replay([9u64, 10u64])
+            b_before = TapeCtrl.pick(100u64)
+            let lease_b = Env.open_gen()
+            b_gen = provide { std.Gen.FromTape } { std.Gen.bool() }
+            Env.close_gen(move lease_b)
+            b_after = TapeCtrl.pick(100u64)
+        }
+        Env.close_gen(move lease_a)
+        a_after = TapeCtrl.pick(100u64)
+    }
+    let final_a = std.gen.close(move h_a)
+    let final_b = std.gen.close(move h_b)
+    assert a_before == 5u64 && a_after == 6u64
+    assert b_before == 9u64 && b_after == 10u64
+    assert a_gen && !b_gen
+    assert std.Tape.used_draws(final_a.tape).len() == 1u64
+    assert std.Tape.used_draws(final_b.tape).len() == 1u64
+    assert final_a.tape.draws[0] == 1u64
+    assert final_b.tape.draws[0] == 0u64
+}
+
+test "Env.close_gen traps when called inside the FromTape provide scope" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("assertion_failed", || {
+            let h = std.gen.open(std.gen.State { tape: std.tape.fresh(0), events: [] })
+            provide { SimTapeStore, SimClockStore, SimNetStore, std.Gen.Memory(h) } {
+                Env.seed(1u64)
+                let lease = Env.open_gen()
+                provide { std.Gen.FromTape } {
+                    Env.close_gen(move lease)
+                }
+            }
+            let _ = std.gen.close(move h)
+        })
+    }
+}
+
+@tag("concurrency-repro")
+@timeout(ms: 2000)
+test "SimTapeStore and Gen.FromTape do not race-trap on concurrent PoolTasks draws" {
+    if std.os.target_os() == 3u8 { return }
+    let drawing = std.sync.WaitFlag.new()
+    defer drawing.close()
+    let done = std.sync.WaitFlag.new()
+    defer done.close()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, SimTapeStore, SimDisk, SimRandom, std.Gen.FromTape } {
+        if std.tasks.Tasks.width() < 2 { return }
+        let (started, worker_ok, worker_calls) = scope {
+            // 12 bytes exercises both TapeCtrl.uint_span (1 word) and TapeCtrl.pick (4 tail bytes).
+            let worker = fork {
+                let ok = (try std.sys.Random.bytes(12)) is .Ok(first) && first.len() == 12
+                let calls: u64 = if ok { 1 } else { 0 }
+                drawing.notify_all()
+                while !done.is_set() {
+                    if (try std.sys.Random.bytes(12)) is .Ok(chunk) && chunk.len() == 12 {
+                        calls += 1
+                    } else {
+                        ok = false
+                    }
+                    // Semaphore is unfair; pause briefly between bursts so the parent is not starved.
+                    if calls % 16 == 0 { let _ = done.wait_timeout(50_000) }
+                }
+                (ok, calls)
+            }
+            let started = drawing.wait_timeout(1_000_000_000)
+            // Each Gen draw and disk op checks the tape out; concurrent SimRandom draws must wait.
+            for i in 0..1000 {
+                let _ = std.Gen.bool()
+                if i % 20 == 0 {
+                    Env.disk_faults_from_tape(4, 128)
+                    Env.disk_crash()
+                    std.Gen.sometimes("overlap", true)
+                }
+            }
+            // Set even when the worker started late, so the join below always returns.
+            done.notify_all()
+            let (worker_ok, worker_calls) = match std.tasks.Task.join(move worker) { .Ok(v) => v, .Err(_) => (false, 0u64) }
+            (started, worker_ok, worker_calls)
+        }
+        assert started && worker_ok && worker_calls >= 1
+        assert TapeCtrl.draws().len() >= 1000 + 50 * 2 + worker_calls * 5
+    }
+}
+
+@tag("concurrency-repro")
+@timeout(ms: 2000)
+test "SimTapeStore blocks a concurrent worker behind take_tape until put_tape" {
+    if std.os.target_os() == 3u8 { return }
+    let entering = std.sync.WaitFlag.new()
+    defer entering.close()
+    let picked = std.sync.WaitFlag.new()
+    defer picked.close()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, SimTapeStore } {
+        if std.tasks.Tasks.width() < 2 { return }
+        TapeCtrl.load([7, 1])
+        let (entered, early, parent_val, worker_val) = scope {
+            let (t, tok) = TapeCtrl.take_tape()
+            let worker = fork {
+                entering.notify_all()
+                let v = TapeCtrl.pick(2)
+                picked.notify_all()
+                v
+            }
+            let entered = entering.wait_timeout(1_000_000_000)
+            let early = picked.wait_timeout(20_000_000)
+            let parent_val = t.pick(10)
+            // Always return the tape before joining so the worker cannot deadlock.
+            TapeCtrl.put_tape(move t, tok)
+            let worker_val = std.tasks.Task.join(move worker)
+            (entered, early, parent_val, worker_val)
+        }
+        assert entered && !early && picked.is_set()
+        assert parent_val == 7 && worker_val is .Ok(1)
+        assert TapeCtrl.draws() == [7, 1]
+    }
+}
+
+test "tape property drives SimTapeStore and Gen.FromTape in the VM" (seed: u64, bound: u8, mut t: std.Tape) {
+    // Keep a used scalar width parameter so this stays VM-only: plain Auto refuses if
+    // SimTapeStore loses vm_safe, while implied-native check runs skip it as vm-only.
+    assert std.perf.steps() != 0
+    let n = t.pick((bound % 8).to_u64() + 1) + 1
+    let h = std.gen.open(std.gen.State { tape: std.tape.fresh(seed), events: [] })
+    defer { let _ = std.gen.close(move h) }
+    provide { SimTapeStore, std.Gen.Memory(h) } {
+        TapeCtrl.seed(seed)
+        assert TapeCtrl.pick(n) < n
+        let lease = Env.open_gen()
+        defer { Env.close_gen(move lease) }
+        provide { std.Gen.FromTape } {
+            let _ = std.Gen.bool()
+            let (tp, tok) = TapeCtrl.take_tape()
+            TapeCtrl.put_tape(move tp, tok)
+            std.Gen.sometimes("vm_taped", true)
+        }
+        assert TapeCtrl.draws().len() == 1
+    }
+}
+
+priv fn sample_uniform(move tape: std.Tape) -> (Vec<u8>, Vec<u8>, Vec<u64>, Vec<u64>) fails { std.os.Errno } {
+    provide { SimTapeStore, SimRandom } {
+        TapeCtrl.load_tape(move tape)
+        let block = std.sys.Random.bytes(512)?
+        let tail = std.sys.Random.bytes(13)?
+        let spans: Vec<u64> = [
+            TapeCtrl.uint_span(10, 1000),
+            TapeCtrl.uint_span(0, std.u64.MAX),
+            TapeCtrl.uint_span(50, 10),
+        ]
+        (block, tail, spans, TapeCtrl.draws())
+    }
+}
+
+test "SimRandom and TapeCtrl.uint_span match fresh on fresh_biased and replay strictly" {
+    let seed = 20261224
+    // Sanity-check that std.Tape.uint_span itself diverges on this seed under fresh_biased.
+    let raw_fresh = std.tape.fresh(seed)
+    let raw_biased = std.tape.fresh_biased(seed)
+    let diverged = for _ in 0..64 {
+        if raw_fresh.uint_span(0, std.u64.MAX) != raw_biased.uint_span(0, std.u64.MAX) {
+            break true
+        }
+    } else {
+        false
+    }
+    assert diverged
+
+    let (fresh_block, fresh_tail, fresh_spans, fresh_draws) = sample_uniform(std.tape.fresh(seed))?
+    let (biased_block, biased_tail, biased_spans, biased_draws) = sample_uniform(std.tape.fresh_biased(seed))?
+    assert biased_block == fresh_block
+    assert biased_tail == fresh_tail
+    assert biased_spans == fresh_spans
+    assert biased_draws == fresh_draws
+    assert biased_spans[2] == 50
+    // 512 / 8 = 64 words, 13 = 1 word + 5 tail bytes, plus 3 uint_span calls.
+    assert biased_draws.len() == 73
+
+    provide { SimTapeStore, SimRandom } {
+        TapeCtrl.load_strict(biased_draws)
+        assert std.sys.Random.bytes(512)? == fresh_block
+        assert std.sys.Random.bytes(13)? == fresh_tail
+        assert TapeCtrl.uint_span(10, 1000) == fresh_spans[0]
+        assert TapeCtrl.uint_span(0, std.u64.MAX) == fresh_spans[1]
+        assert TapeCtrl.uint_span(50, 10) == 50
+        assert TapeCtrl.check_exact() is .None
+    }
+}
+
+test "TapeCtrl.uint_span returns lo and SimRandom yields zeros on a zeros tape" {
+    provide { SimTapeStore, SimRandom } {
+        TapeCtrl.load_tape(std.tape.zeros())
+        assert std.sys.Random.bytes(16)? == Vec.filled(16, 0)
+        assert TapeCtrl.uint_span(7, 99) == 7
+        assert TapeCtrl.uint_span(0, std.u64.MAX) == 0
+        assert TapeCtrl.draws().len() == 4
+    }
+}
+
+test "Env.open_gen keeps Gen edge bias while SimRandom stays uniform and replays strictly" {
+    let seed = 20261224
+    let gen_fresh = std.gen.open(std.gen.State { tape: std.tape.fresh(seed) })
+    defer { let _ = std.gen.close(move gen_fresh) }
+    let gen_biased = std.gen.open(std.gen.State { tape: std.tape.fresh_biased(seed) })
+    defer { let _ = std.gen.close(move gen_biased) }
+    let fresh_bytes: Vec<u8> = []
+    let biased_bytes: Vec<u8> = []
+    let fresh_gen: Vec<u64> = []
+    let biased_gen: Vec<u64> = []
+    provide { SimTapeStore, SimRandom, std.Gen.Memory(gen_fresh) } {
+        let lease = Env.open_gen()
+        defer { Env.close_gen(move lease) }
+        fresh_bytes = std.sys.Random.bytes(256)?
+        provide { std.Gen.FromTape } {
+            for _ in 0..64 { fresh_gen.push(std.Gen.range(0, std.u64.MAX)) }
+        }
+    }
+    let biased_draws: Vec<u64> = []
+    provide { SimTapeStore, SimRandom, std.Gen.Memory(gen_biased) } {
+        let lease = Env.open_gen()
+        defer { Env.close_gen(move lease) }
+        biased_bytes = std.sys.Random.bytes(256)?
+        provide { std.Gen.FromTape } {
+            for _ in 0..64 { biased_gen.push(std.Gen.range(0, std.u64.MAX)) }
+        }
+        biased_draws = Env.draws()
+    }
+    assert biased_bytes == fresh_bytes
+    assert biased_gen != fresh_gen
+    assert biased_draws.len() == 96
+
+    let gen_replay = std.gen.open(std.gen.State { tape: std.Tape.replaying_strict(biased_draws) })
+    defer { let _ = std.gen.close(move gen_replay) }
+    provide { SimTapeStore, SimRandom, std.Gen.Memory(gen_replay) } {
+        let lease = Env.open_gen()
+        defer { Env.close_gen(move lease) }
+        assert std.sys.Random.bytes(256)? == biased_bytes
+        provide { std.Gen.FromTape } {
+            for i in 0..64 { assert std.Gen.range(0, std.u64.MAX) == biased_gen[i] }
+        }
+        assert Env.check_exact() is .None
+    }
+}

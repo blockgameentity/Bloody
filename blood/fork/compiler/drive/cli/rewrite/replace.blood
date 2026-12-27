@@ -1,0 +1,1138 @@
+/// Typed `.Replace { pattern, to }` planning for `blood rewrite`, backed by `blood.find.plan` and
+/// `qv2_b2b_prepare_with_program` (sharing `find_build_def` and `CheckCore` dot-site resolution
+/// with `blood lint --fix`).
+///
+/// Runs after `.Rename` (passing spliced post-`.Rename` files as in-memory `Qv2Override`s) and
+/// before `.Pass`. Keeps `blood rewrite` on `StorePolicy.NoStore` when no `.Replace` rule is set;
+/// with `.Replace`, resolves any existing workspace store strictly read-only (falling back to a
+/// removed temporary scratch store when no `HEAD` exists) without creating or mutating it.
+namespace blood.drive
+
+priv fn needs_replace(m: blood.rewrite.Migration) -> bool {
+    for rule in m.rules { if rule is .Replace { return true } }
+    false
+}
+
+priv fn has_rename_or_note(m: blood.rewrite.Migration) -> bool {
+    for rule in m.rules { if rule is .Rename | .Note { return true } }
+    false
+}
+
+priv fn read_replace_snapshot(
+    mut disk: blood.drive_core.Disk, root: str, rel: str, max_bytes: u64,
+) -> SnapshotRead needs { std.os.Libc, std.sys.Fs } {
+    match move read_checkout_snapshot(mut disk, root, rel, .Some(max_bytes)) {
+        .PathDenied { reason: .ManifestDenied } if check_edit_path(rel) is .Err(.ManifestDenied) =>
+            read_manifest_name_readonly(mut disk, root, rel, max_bytes)
+        other => move other
+    }
+}
+
+/// Read one local file snapshot with `O_NOFOLLOW` (allowing path-only `ManifestDenied` names
+/// read-only so matches are refused later by `rewrite_process_file`) and verify `expected` digest.
+priv fn read_replace_text(
+    mut disk: blood.drive_core.Disk, root: str, rel: str, max_bytes: u64,
+    expected: Option<blood_core.ContentDigest>, fmt: blood.diag.RenderFormat,
+) -> Result<str, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    let snap = match move read_replace_snapshot(mut disk, root, rel, max_bytes) {
+        .Ready { snap } => snap
+        .PathDenied { reason } => return .Err(rewrite_error("path_denied", "`$rel` ${edit_path_error_text(reason)}", fmt, 1))
+        .TooBig => return .Err(rewrite_error("file_too_large", "`$rel` exceeds $max_bytes bytes", fmt, 1))
+        .Unreadable => return .Err(rewrite_error("read_failed", "cannot read `$rel` as a regular UTF-8 file", fmt, 1))
+    }
+    if expected is .Some(want) && blood.query.as_digest(blood.ingest.source_digest(snap.text)) != want {
+        return .Err(rewrite_error("stale_file", "`$rel` changed during rewrite; re-run `blood rewrite`", fmt, 1))
+    }
+    .Ok(snap.text)
+}
+
+priv struct ReplaceCatalog {
+    priv ns: blood.find.NameSpace
+    priv static_owners: Set<blood_core.DefId>
+    priv owner_ops: Map<blood_core.DefId, Vec<str>>
+    priv display_by_id: Map<blood_core.DefId, str>
+    priv probed: Set<blood_core.DefId>
+}
+
+priv fn hydrate_replace_def(input: blood.query.MemberInput) -> Option<blood.Def> fails { blood.query.QueryFault } {
+    try { .Some(blood.ingest.hydrate_slot_def(input.form, input.targets)?) } catch {
+        blood.Unsupported { .. } => .None
+        blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
+    }
+}
+
+priv fn label_leaf(label: str) -> str {
+    try { let p = std.text.rfind(label, ".")?; label[(p + 1)..label.len()].clone() }
+    catch { NotFound {} => label.clone() }
+}
+
+/// Build an exact-binding, public-only `blood.find.NameSpace` plus catalog-wide `display_by_id`
+/// (all entries, including `priv` and out-of-scope defs, so repeated-hole printing and typed holes
+/// never see empty names). Shares `blood.find.push_def_names` and `NameSpace.of`'s `testing_alias`
+/// indexing with `Scope.of`, hydrating only `Trait`/`Service`/`Impl` (or group-member) entries.
+priv fn build_replace_catalog(
+    mut cs: blood.query.QuerySession, entries: [blood_core.DefEntry], raw_rules: [(str, str)],
+) -> ReplaceCatalog needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let need_all_owners = false
+    for (pat, _) in raw_rules {
+        if need_all_owners { break }
+        if (try blood.find.parse_stmts(pat)) is .Ok((tree, _)) {
+            for ex in tree.exprs {
+                let wants = match ex.kind {
+                    .DotCall { recv, .. } => blood.resolve.segments(tree, recv) is .None
+                    .Hole { ty: .Some(_), .. } => true
+                    _ => false
+                }
+                if wants { need_all_owners = true; break }
+            }
+        }
+    }
+    let out: Vec<blood.find.NameEntry> = []
+    let static_owners = Set.new<blood_core.DefId>()
+    let owner_ops = Map.new<blood_core.DefId, Vec<str>>()
+    let display_by_id = Map.with_capacity<blood_core.DefId, str>(entries.len())
+    let probed = Set.new<blood_core.DefId>()
+    for e in entries {
+        if e.name.label == "" { continue }
+        let display = blood.declared_join(e.name.ns, e.name.label)
+        display_by_id.insert(e.id, display.clone())
+        let leaf = label_leaf(e.name.label)
+        let mentioned = for (pat, _) in raw_rules { if pat.contains(leaf) { break true } } else { false }
+        if !mentioned && !need_all_owners { continue }
+        let .Some(input) = cs.member_at(e.id)? else { continue }
+        let _ = probed.insert(e.id)
+        let is_pub = input.visibility is .Public
+        let tag = blood.ingest.form_template_tag(input.form.canon)
+        if !(tag is .Some(.Trait | .Service | .Impl)) {
+            if is_pub && mentioned && !(tag is .Some(.Test)) {
+                let kind: blood.find.NameEntry.Kind = if tag is .Some(.Const) { .Const } else { .Item }
+                out.push(blood.find.NameEntry { display, id: e.id, stem: input.form.stem, kind })
+            }
+            continue
+        }
+        let .Some(def) = hydrate_replace_def(input)? else { continue }
+        let is_owner = blood.check.is_static_owner_kind(def.kind)
+        if is_pub && !(def.kind is .Test) && (mentioned || is_owner) {
+            blood.find.push_def_names(mut out, mut static_owners, display, e.id, def.stem, def.kind)
+        } else if is_owner {
+            let _ = static_owners.insert(e.id)
+        }
+        if is_owner {
+            let op_names: Vec<str> = match def.kind {
+                .Trait { ops, .. } | .Service { ops, .. } => [op.name.clone() for op in ops]
+                .Impl { ops, .. } => [op.name.clone() for op in ops]
+                _ => []
+            }
+            if op_names.len() > 0 { owner_ops.insert(e.id, move op_names) }
+        }
+    }
+    ReplaceCatalog { ns: blood.find.NameSpace.of(out, .Exact), static_owners, owner_ops, display_by_id, probed }
+}
+
+/// Probe unmentioned static-owner refs inside `fdefs` (for `subject_from_scope` normalization) and,
+/// when `has_typed_hole` is set, append 1-hop referenced out-of-scope callee defs for `expr_ty`.
+priv fn enrich_replace_scope_refs(
+    mut cs: blood.query.QuerySession, display_by_id: Map<blood_core.DefId, str>,
+    has_typed_hole: bool, mut probed: Set<blood_core.DefId>,
+    mut static_owners: Set<blood_core.DefId>, mut fdefs: Vec<blood.find.FindDef>,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let seen = Set.new<blood_core.DefId>()
+    let owner_refs: Vec<blood_core.DefId> = []
+    let callee_refs: Vec<blood_core.DefId> = []
+    for fd in fdefs { let _ = seen.insert(fd.id) }
+    for fd in fdefs {
+        if fd.open.len() > 0 {
+            for ex in fd.def.exprs {
+                if blood.check.dot_owner_call_ref(ex, fd.def.exprs) is .Some(oref)
+                    && oref.id < fd.def.refs.len() && fd.def.refs[oref.id] is .External { slot }
+                    && slot.to_u64() < fd.slots.len()
+                {
+                    let oid = fd.slots[slot.to_u64()]
+                    if (oid.hi != 0 || oid.lo != 0) && !seen.contains(oid) && probed.insert(oid) {
+                        owner_refs.push(oid)
+                    }
+                }
+            }
+        }
+        if !has_typed_hole { continue }
+        for sid in fd.slots {
+            if (sid.hi != 0 || sid.lo != 0) && seen.insert(sid) { callee_refs.push(sid) }
+        }
+        for ds in fd.dot_sites {
+            for c in ds.dots {
+                if blood.slot_lineage_words(c.target) is .Some((hi, lo)) {
+                    let tid = blood_core.DefId { hi, lo }
+                    if seen.insert(tid) { callee_refs.push(tid) }
+                }
+            }
+        }
+    }
+    for oid in owner_refs {
+        let .Some(input) = cs.member_at(oid)? else { continue }
+        if blood.ingest.form_template_tag(input.form.canon) is .Some(.Trait | .Service | .Impl) {
+            let _ = static_owners.insert(oid)
+        }
+    }
+    for rid in callee_refs {
+        let .Some(input) = cs.member_at(rid)? else { continue }
+        if !(blood.ingest.form_template_tag(input.form.canon) is .Some(.Trait | .Service | .Impl | .Fn)) { continue }
+        let slots = find_slot_ids(input.targets.view_of())
+        let private = input.visibility is .Private
+        let .Some(def) = hydrate_replace_def(input)? else { continue }
+        let stem = def.stem
+        fdefs.push(blood.find.FindDef {
+            id: rid, display: display_by_id.get_cloned(rid) ?? "", path: "", stem, source: "",
+            spans: [], prefix: 0u32, locals: [], type_params: [], def, open: [], dots: [], slots, private,
+        })
+    }
+}
+
+/// Whether an unbound `.Replace` symbol belongs to `std`, a bare receiver member, or a package or
+/// namespace present in this workspace (so `--to` holds `toolchain:` past a possibly removed
+/// symbol while still advancing past rules for optional packages the workspace does not use).
+priv fn unbound_may_be_removed(
+    program: blood.drive_core.PkgProgram, entries: [blood_core.DefEntry], name: str,
+) -> bool {
+    let parts = name.split(".")
+    if parts.len() < 2 { return true }
+    let head = parts[0]
+    if head == "std" { return true }
+    for p in program.pkgs {
+        if (program.names.get_cloned(p.id) ?? p.name.clone()) == head { return true }
+    }
+    let prefix = "$head."
+    for e in entries { if e.name.ns == head || e.name.ns.starts_with(prefix) { return true } }
+    false
+}
+
+/// One enclosing same-rule `.Replace` match deferred in favor of an inner match, tracked across
+/// passes by its `raw_rules` index, owning `DefName`, and half-open file byte range `[from, to)`
+/// in the current post-pass text.
+priv struct DeferredSite {
+    priv raw_rule: u64
+    priv def_name: blood_core.DefName
+    priv path: str
+    priv from: u64
+    priv to: u64
+}
+
+@derive(Copy, Eq)
+priv enum DeferredStatus { Unmatched, Resolved, StillDeferred }
+
+/// Sorted disjoint, non-empty `SpanEdit` ranges with cumulative `(old, new)` byte-length prefix
+/// sums for `O(log E)` span shifting.
+priv struct FileEditIndex {
+    priv spans: Vec<(u64, u64)> = []
+    priv pref: Vec<(u64, u64)> = []
+}
+
+@derive(Copy)
+priv struct RuleSpanRow {
+    priv rule: u64
+    priv from: u64
+    priv to: u64
+    priv min_to: u64
+}
+
+/// Sorted `(rule, from, to)` rows with per-rule suffix-minimum `to` for `O(log N)`
+/// strict-containment queries (handles disjoint, duplicate, and nested spans).
+priv struct RuleSpanIndex {
+    priv rows: Vec<RuleSpanRow> = []
+}
+
+priv struct BuiltReplaceDef {
+    priv name: blood_core.DefName
+    priv path: str
+    priv base: u64
+    priv body_len: u64
+}
+
+priv struct ReplaceSummary {
+    priv deferred: u32 = 0
+    priv skipped: u32 = 0
+    priv unmapped: u32 = 0
+    priv stage_rejected: bool = false
+    priv noted_unchecked: Set<blood_core.DefName> = Set.new()
+    priv notes: Vec<RewriteNoteJson> = []
+}
+
+priv fn add_u32_len(cur: u32, n: u64) -> u32 {
+    let add = if n > std.u32.MAX.to_u64() { std.u32.MAX } else { n.to_u32() }
+    std.u32.saturating_add(cur, add)
+}
+
+priv fn build_file_edit_index(edits: [blood.rewrite.SpanEdit]) -> FileEditIndex {
+    let order: Vec<u64> = [i for i in 0..edits.len()]
+    order.sort_by { a, b => edits[a].lo.cmp(edits[b].lo).then(edits[a].hi.cmp(edits[b].hi)) }
+    let n = order.len()
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(n)
+    let pref: Vec<(u64, u64)> = Vec.with_capacity(n + 1)
+    pref.push((0u64, 0u64))
+    let (acc_old, acc_new) = (0u64, 0u64)
+    for idx in order {
+        let e = edits[idx]
+        spans.push((e.lo, e.hi))
+        acc_old += e.hi - e.lo
+        acc_new += e.after.len()
+        pref.push((acc_old, acc_new))
+    }
+    FileEditIndex { spans, pref }
+}
+
+/// Shift half-open `[from, to)` through disjoint, non-empty edits in `O(log E)`. Returns `.None`
+/// when an edit equals, encloses, crosses, or fully covers `[from, to)`.
+priv fn shift_deferred_span(idx: FileEditIndex, from: u64, to: u64) -> Option<(u64, u64)> {
+    if from >= to { return .None }
+    let xs = idx.spans.view_of()
+    if xs.len() == 0 { return .Some((from, to)) }
+    let l = xs.partition_point { sp => sp.1 <= from }
+    let r = xs.partition_point { sp => sp.0 < to }
+    if l > r || (l < r && (xs[l].0 < from || xs[r - 1].1 > to)) { return .None }
+    let (before_old, before_new) = idx.pref[l]
+    let (end_old, end_new) = idx.pref[r]
+    let (inside_old, inside_new) = (end_old - before_old, end_new - before_new)
+    if before_old > from || inside_old >= to - from { return .None }
+    let new_from = (from - before_old) + before_new
+    .Some((new_from, new_from + ((to - from - inside_old) + inside_new)))
+}
+
+priv fn push_rule_span(
+    mut map: Map<str, Vec<(u64, u64, u64)>>, path: str, rule: u64, from: u64, to: u64,
+) {
+    let i = map.ensure_str(path, [])
+    map.push_at(i, (rule, from, to))
+}
+
+priv fn build_rule_span_index(move spans: Vec<(u64, u64, u64)>) -> RuleSpanIndex {
+    let rows: Vec<RuleSpanRow> = [RuleSpanRow { rule: sp.0, from: sp.1, to: sp.2, min_to: sp.2 } for sp in spans]
+    rows.sort_by { a, b => a.rule.cmp(b.rule).then(a.from.cmp(b.from)).then(a.to.cmp(b.to)) }
+    let n = rows.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if i + 1 < n && rows[i + 1].rule == rows[i].rule && rows[i + 1].min_to < rows[i].min_to {
+            rows[i].min_to = rows[i + 1].min_to
+        }
+    }
+    RuleSpanIndex { rows }
+}
+
+priv fn has_strict_inner_rule_span(idx: RuleSpanIndex, rule: u64, from: u64, to: u64) -> bool {
+    let xs = idx.rows.view_of()
+    let i = xs.partition_point { r => r.rule < rule || (r.rule == rule && r.from < from) }
+    if i < xs.len() && xs[i].rule == rule && xs[i].from == from && xs[i].to < to { return true }
+    let k = xs.partition_point { r => r.rule < rule || (r.rule == rule && r.from <= from) }
+    k < xs.len() && xs[k].rule == rule && xs[k].min_to <= to
+}
+
+priv fn file_has_inner_rule_span(
+    mut cache: Map<str, RuleSpanIndex>, mut raw: Map<str, Vec<(u64, u64, u64)>>,
+    site: DeferredSite,
+) -> bool {
+    if !cache.contains(site.path) {
+        cache.insert(site.path.clone(), build_rule_span_index(raw.remove(site.path) ?? []))
+    }
+    match cache.get_view(site.path) {
+        .Some(idx) => has_strict_inner_rule_span(idx, site.raw_rule, site.from, site.to)
+        .None => false
+    }
+}
+
+priv fn apply_replace_passes(
+    move cur: str, passes: [Vec<blood.rewrite.SpanEdit>],
+) -> str fails { blood.rewrite.Error } {
+    for edits in passes {
+        cur = blood.rewrite.apply_span_edits(cur, edits.clone())?
+    }
+    cur
+}
+
+/// Append accumulated `.Replace` notes and record remaining `deferred`/`skipped` counts on `rp` so
+/// `blood rewrite --to` holds the `toolchain:` pin instead of skipping them.
+priv fn record_replace_summary(migration_path: str, move summary: ReplaceSummary, mut rp: RewritePlan) {
+    for n in move summary.notes { rp.notes.push(n) }
+    if summary.unmapped > 0 {
+        rp.notes.push(RewriteNoteJson {
+            path: migration_path.clone(), line: 1, col: 1, symbol: "",
+            message: "skipped ${summary.unmapped} `.Replace` edit(s) that could not be safely finalized in place",
+        })
+    }
+    if summary.skipped > 0 {
+        rp.notes.push(RewriteNoteJson {
+            path: migration_path.clone(), line: 1, col: 1, symbol: "",
+            message: "skipped ${summary.skipped} definition(s) during `.Replace` scan (could not print definition for repeated-hole matching)",
+        })
+        rp.skipped_replace = summary.skipped
+    }
+    if summary.deferred > 0 {
+        let tail = if summary.stage_rejected {
+            "follow-up pass could not resolve rewritten code; resolve missing definitions, then re-run `blood rewrite`"
+        } else {
+            "resolve any remaining errors or skipped inner matches, then re-run `blood rewrite`"
+        }
+        rp.notes.push(RewriteNoteJson {
+            path: migration_path.clone(), line: 1, col: 1, symbol: "",
+            message: "deferred ${summary.deferred} enclosing nested `.Replace` match(es); $tail",
+        })
+        rp.deferred_replace = summary.deferred
+    }
+}
+
+/// Reason to hold `toolchain:` after `.Replace` under `blood rewrite --to`, if any rule or match
+/// remained unbound, deferred, or scan-skipped.
+priv fn replace_pin_hold_reason(rp: RewritePlan) -> Option<str> {
+    let parts: Vec<str> = []
+    if rp.unbound_replace.len() > 0 {
+        parts.push("skipped unbound symbol(s) (${std.text.join(rp.unbound_replace, ", ")})")
+    }
+    if rp.deferred_replace > 0 {
+        parts.push("deferred ${rp.deferred_replace} enclosing nested match(es)")
+    }
+    if rp.skipped_replace > 0 {
+        parts.push("skipped ${rp.skipped_replace} definition(s) during scan")
+    }
+    if parts.len() == 0 { .None } else { .Some("`.Replace` ${std.text.join(parts, ", ")}") }
+}
+
+priv fn flush_replace_blocked(
+    mut disk: blood.drive_core.Disk, root: str, max_bytes: u64,
+    mut rp: RewritePlan, move blocked: Vec<RewriteBlockedJson>,
+) needs { std.os.Libc, std.sys.Fs } {
+    for (rel, pf) in rp.files.entries_cloned() {
+        if pf.notes.len() > 0 {
+            let base_text = match move read_replace_snapshot(mut disk, root, rel, max_bytes) {
+                .Ready { snap } => snap.text
+                _ => ""
+            }
+            for n in pf.notes { rp.notes.push(to_note_json(rel, base_text, n)) }
+        }
+    }
+    blocked.sort(); blocked.dedup()
+    rp.files = std.BTreeMap.new()
+    rp.blocked = move blocked
+}
+
+priv fn push_replace_note(
+    mut notes: Vec<RewriteNoteJson>, post_texts: Map<str, str>,
+    rel: str, at: u64, symbol: str, message: str,
+) {
+    let note = blood.rewrite.Migration.Note { at: .Some(at), symbol: symbol.clone(), message: message.clone() }
+    match post_texts.get_view(rel) {
+        .Some(text) => notes.push(to_note_json(rel, text, note))
+        .None => notes.push(to_note_json(rel, "", note))
+    }
+}
+
+priv fn push_comment_skipped_note(
+    mut notes: Vec<RewriteNoteJson>, post_texts: Map<str, str>, base: u64, ce: blood.find.Edit,
+) {
+    let at = if ce.lo <= std.u64.MAX - base { base + ce.lo } else { base }
+    push_replace_note(mut notes, post_texts, ce.path, at, ce.symbol, "skipped `.Replace`: comment inside matched span would be lost")
+}
+
+priv enum DeferredPlanResult {
+    Ready { edits: Vec<(Option<u64>, blood.find.Edit)>, still_deferred: Vec<DeferredSite>, unmatched: u64 }
+    Blocked { item: RewriteBlockedJson, unsettled: u64 }
+}
+
+/// Re-plan strictly the shifted `pending` deferred sites (one `blood.find.plan` call per owning
+/// definition with `Rule.only_spans`), so unrelated or already-rewritten calls are never revisited.
+/// Any site that no longer matches (e.g. newly unchecked open dot-call or typed hole, missing
+/// `expr_ty`, changed inner type, `skipped`/`unmapped`, or widened generic edit) stays counted as
+/// unmatched so `--to` fails closed and holds `toolchain:`.
+priv fn plan_deferred_sites(
+    scope: blood.find.Scope, built_defs: [BuiltReplaceDef], raw_rules: [(str, str)],
+    bound_raw_set: Set<u64>, pending: [DeferredSite], migration_path: str,
+    post_texts: Map<str, str>, fmt: blood.diag.RenderFormat,
+    mut blocked_by_file: Map<str, Vec<(u64, u64, u64)>>, mut summary: ReplaceSummary,
+) -> Result<DeferredPlanResult, blood.diag.Rendered> {
+    let rows_by_name = Map.new<blood_core.DefName, Vec<u64>>()
+    for row in 0..built_defs.len() {
+        let list: Vec<u64> = rows_by_name.remove(built_defs[row].name) ?? []
+        list.push(row)
+        rows_by_name.insert(built_defs[row].name.clone(), move list)
+    }
+    let sites_by_row: Vec<Vec<u64>> = [Vec.new<u64>() for _ in 0..built_defs.len()]
+    for si in 0..pending.len() {
+        let s = pending[si]
+        let .Some(cands) = rows_by_name.get_view(s.def_name) else { continue }
+        for row in cands.view_of() {
+            let bd = built_defs[row]
+            if bd.path == s.path && bd.base <= s.from && s.from < s.to && s.to - bd.base <= bd.body_len {
+                sites_by_row[row].push(si)
+                break
+            }
+        }
+    }
+    let statuses: Vec<DeferredStatus> = Vec.filled(pending.len(), .Unmatched)
+    let edits: Vec<(Option<u64>, blood.find.Edit)> = []
+    for row in 0..built_defs.len() {
+        let row_sites = sites_by_row[row]
+        if row_sites.len() == 0 { continue }
+        let base = built_defs[row].base
+        let spans_by_rule: std.BTreeMap<u64, Vec<blood.find.Rule.Span>> = std.BTreeMap.new()
+        let site_at = Map.new<(u64, u64, u64), u64>()
+        for si in row_sites {
+            let s = pending[si]
+            if !bound_raw_set.contains(s.raw_rule) { continue }
+            let from = s.from - base
+            let to = s.to - base
+            let key = (s.raw_rule, from, to)
+            if !site_at.contains(key) { site_at.insert(key, si) }
+            let list: Vec<blood.find.Rule.Span> = spans_by_rule.remove(s.raw_rule) ?? []
+            list.push(blood.find.Rule.Span { from, to })
+            spans_by_rule.insert(s.raw_rule, move list)
+        }
+        let def_rules: Vec<blood.find.Rule> = []
+        let def_raw_idx: Vec<u64> = []
+        let span_entries = spans_by_rule.entries_cloned()
+        for (ri, spans) in move span_entries {
+            let (pattern, to) = raw_rules[ri]
+            def_raw_idx.push(ri)
+            def_rules.push(blood.find.Rule {
+                pattern: pattern.clone(), into: .Each { to: to.clone() }, only_spans: .Some(move spans),
+            })
+        }
+        if def_rules.len() == 0 { continue }
+        let fplan = match (try blood.find.plan(scope, def_rules, .Some([row]))) {
+            .Ok(p) => p
+            .Err(blood.find.RewriteFault { why }) => match why {
+                .Pattern | .Unfilled => return .Err(rewrite_error("invalid_migration", "$migration_path: ${why.text()}", fmt, 2))
+                .Overlap { symbol } | .Unmapped { symbol } => {
+                    let unsettled: u64 = 0
+                    for st in statuses { if !(st is .Resolved) { unsettled += 1 } }
+                    return .Ok(.Blocked { item: to_blocked_json(migration_path, "", .None, symbol, why.text()), unsettled })
+                }
+            }
+        }
+        summary.unmapped = std.u32.saturating_add(summary.unmapped, fplan.unmapped)
+        summary.skipped = std.u32.saturating_add(summary.skipped, fplan.skipped)
+        // Mark `deferred` before `edits` so an inner edit widened to an enclosing span cannot
+        // falsely mark the still-deferred outer site as resolved.
+        for de in fplan.deferred {
+            if de.rule < def_raw_idx.len()
+                && site_at.get_cloned((def_raw_idx[de.rule], de.lo, de.hi)) is .Some(si)
+            {
+                statuses[si] = .StillDeferred
+            }
+        }
+        for ce in fplan.comment_skipped {
+            push_comment_skipped_note(mut summary.notes, post_texts, base, ce)
+            if ce.rule < def_raw_idx.len() {
+                let rr = def_raw_idx[ce.rule]
+                if site_at.get_cloned((rr, ce.lo, ce.hi)) is .Some(si) && statuses[si] is .Unmatched {
+                    statuses[si] = .Resolved
+                    push_rule_span(mut blocked_by_file, pending[si].path, rr, pending[si].from, pending[si].to)
+                }
+            }
+        }
+        for pe in move fplan.edits {
+            let rr: Option<u64> = if pe.rule < def_raw_idx.len() { .Some(def_raw_idx[pe.rule]) } else { .None }
+            if rr is .Some(r) && site_at.get_cloned((r, pe.lo, pe.hi)) is .Some(si)
+                && statuses[si] is .Unmatched
+            {
+                statuses[si] = .Resolved
+            }
+            edits.push((rr, move pe))
+        }
+    }
+    let still_deferred: Vec<DeferredSite> = []
+    let unmatched: u64 = 0
+    for si in 0..pending.len() {
+        match statuses[si] {
+            .Resolved => ()
+            .StillDeferred => still_deferred.push(pending[si].clone())
+            .Unmatched => {
+                let s = pending[si]
+                push_rule_span(mut blocked_by_file, s.path, s.raw_rule, s.from, s.to)
+                unmatched += 1
+            }
+        }
+    }
+    .Ok(.Ready { edits, still_deferred, unmatched })
+}
+
+priv fn plan_replace_with_read(
+    mut disk: blood.drive_core.Disk, root: str, migration_path: str, raw_rules: [(str, str)],
+    filters: [(str, str)], max_bytes: u64, digest_mode: DigestMode, pass: u64,
+    pending: [DeferredSite], is_release_to: bool, fmt: blood.diag.RenderFormat,
+    mut read: Qv2Read, mut post_texts: Map<str, str>, mut summary: ReplaceSummary,
+    mut rp: RewritePlan,
+) -> Result<Vec<DeferredSite>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    let batch_by_path = match reconcile_rewrite_digests(read.program, read.observed, digest_mode, fmt, mut rp) {
+        .Ok(b) => b
+        .Err(err) => return .Err(err)
+    }
+
+    let active_rule_set = Set.new<u64>()
+    let active_defs = Set.new<blood_core.DefName>()
+    if pass > 0 {
+        for s in pending {
+            let _ = active_rule_set.insert(s.raw_rule)
+            let _ = active_defs.insert(s.def_name.clone())
+        }
+    }
+    let active_raw: Vec<u64> = []
+    let catalog_rules: Vec<(str, str)> = []
+    for ri in 0..raw_rules.len() {
+        if pass == 0 || active_rule_set.contains(ri) {
+            active_raw.push(ri)
+            catalog_rules.push((raw_rules[ri].0.clone(), raw_rules[ri].1.clone()))
+        }
+    }
+
+    let cat = match (try build_replace_catalog(mut read.cs, read.entries.view_of(), catalog_rules.view_of())) {
+        .Ok(v) => v
+        .Err(fault) => return .Err(rewrite_error("resolve_failed", qv2_b2b_qfault(fault, .Compact).text.trim(), fmt, 1, [], .Multi))
+    }
+    let ReplaceCatalog { ns, static_owners, owner_ops, display_by_id, probed } = move cat
+
+    // Compile against exact public catalog names; skip and note absent symbols (holding `--to` pin
+    // when the symbol's package is present), and fail closed with exit 2 on invalid rules.
+    let bound_rules: Vec<blood.find.Rule> = []
+    let bound_raw_idx: Vec<u64> = []
+    let bound_raw_set = Set.new<u64>()
+    let want_members = Set.new<str>()
+    let has_typed_hole = false
+    for ri in active_raw {
+        let (pattern, to) = raw_rules[ri]
+        match (try blood.find.Pattern.parse_with(pattern, ns)) {
+            .Ok(pat) => {
+                for node in pat.nodes {
+                    match node {
+                        .Call { member, .. } => if member != "" { let _ = want_members.insert(member.clone()) }
+                        .Hole { ty, .. } => if ty.len() > 0 { has_typed_hole = true }
+                        _ => ()
+                    }
+                }
+                let _ = bound_raw_set.insert(ri)
+                if pass == 0 {
+                    bound_raw_idx.push(ri)
+                    bound_rules.push(blood.find.Rule { pattern: pattern.clone(), into: .Each { to: to.clone() } })
+                }
+            }
+            .Err(blood.find.PatFault { why: .Unbound { name } }) => {
+                if pass == 0 {
+                    rp.notes.push(RewriteNoteJson {
+                        path: migration_path.clone(), line: 1, col: 1, symbol: name.clone(),
+                        message: "skipped `.Replace` `$pattern`: no public definition is named `$name`",
+                    })
+                }
+                if is_release_to && unbound_may_be_removed(read.program, read.entries.view_of(), name)
+                    && !rp.unbound_replace.contains(name)
+                {
+                    rp.unbound_replace.push(name)
+                }
+            }
+            .Err(blood.find.PatFault { why }) => {
+                return .Err(rewrite_error("invalid_migration", "$migration_path: .Replace `$pattern`: ${why.text()}", fmt, 2))
+            }
+        }
+    }
+    if bound_raw_set.len() == 0 {
+        summary.deferred = add_u32_len(summary.deferred, pending.len())
+        return .Ok([])
+    }
+
+    let entry_at = Map.with_capacity<blood_core.DefId, u64>(read.entries.len())
+    for i in 0..read.entries.len() { entry_at.insert(read.entries[i].id, i) }
+    // Join `read.decls` to `read.entries` by `DefName` (as in `lint/run.blood`): `V2Decl.lineage`
+    // is the ingest lineage, whereas `QuerySession` and `CheckCore` are keyed by `DefEntry.id`.
+    let wanted_names = Set.new<blood_core.DefName>()
+    for d in read.decls {
+        if (pass == 0 || active_defs.contains(d.name))
+            && rp.digests.contains(d.path) && matches_any_filter(d.path, filters)
+        {
+            let _ = wanted_names.insert(d.name.clone())
+        }
+    }
+    let names = Map.new<blood_core.DefId, str>()
+    let eols = Map.new<str, str>()
+    let fdefs: Vec<blood.find.FindDef> = []
+    let built_defs: Vec<BuiltReplaceDef> = []
+    let row_by_id = Map.new<blood_core.DefId, u64>()
+    let dot_mode = FindDotMode.CheckedMembers { members: want_members, owner_ops, scan_all: has_typed_hole }
+
+    for entry in read.entries {
+        if !wanted_names.contains(entry.name) { continue }
+        let id = entry.id
+        let display = lint_k2_name(read.entries.view_of(), entry_at, id, mut names)
+        let built_opt = match (try find_build_def(
+            mut read.cs, read.sites, read.entries.view_of(), entry_at, id, entry.name, display, dot_mode, mut names,
+        )) {
+            .Ok(v) => v
+            .Err(fault) => return .Err(rewrite_error("resolve_failed", qv2_b2b_qfault(fault, .Compact).text.trim(), fmt, 1, [], .Multi))
+        }
+        let .Some(built) = built_opt else { continue }
+        let FindDefBuilt { def: fd, path, anchor, unchecked_dots, .. } = move built
+        if fd.def.kind is .Impl { derive_site: .Some(_), .. } { continue }
+        if !rp.digests.contains(path) || !matches_any_filter(path, filters) { continue }
+        let eol = match eols.get_cloned(path) {
+            .Some(e) => e
+            .None => {
+                let existing: Option<str> = match post_texts.get_view(path) { .Some(cur) => .Some(ws_line_ending(cur)), .None => .None }
+                let found = match existing {
+                    .Some(e) => e
+                    .None => {
+                        let text = match read_replace_text(mut disk, root, path, max_bytes, rp.digests.get_cloned(path), fmt) {
+                            .Ok(t) => t
+                            .Err(err) => return .Err(err)
+                        }
+                        let e = ws_line_ending(text)
+                        post_texts.insert(path.clone(), move text)
+                        e
+                    }
+                }
+                eols.insert(path.clone(), found.clone())
+                found
+            }
+        }
+        if eol == "\r\n" { fd.eol = eol }
+        let base = anchor.file_byte_lo.to_u64()
+        let pfx = fd.prefix.to_u64()
+        let body_len = if pfx <= fd.source.len() { fd.source.len() - pfx } else { 0u64 }
+        if unchecked_dots && summary.noted_unchecked.insert(entry.name.clone()) {
+            push_replace_note(mut summary.notes, post_texts, path, base, display, "skipped open dot-call `.Replace` check: definition did not type-check")
+        }
+        row_by_id.insert(id, built_defs.len())
+        built_defs.push(BuiltReplaceDef { name: entry.name.clone(), path, base, body_len })
+        fdefs.push(move fd)
+    }
+
+    let in_scope_count = fdefs.len()
+    if (try enrich_replace_scope_refs(
+        mut read.cs, display_by_id, has_typed_hole, mut probed, mut static_owners, mut fdefs,
+    )) is .Err(fault) {
+        return .Err(rewrite_error("resolve_failed", qv2_b2b_qfault(fault, .Compact).text.trim(), fmt, 1, [], .Multi))
+    }
+    let has_extra = fdefs.len() > in_scope_count
+    let scope = blood.find.Scope.with_catalog(move fdefs, move ns, move static_owners, move display_by_id)
+    let blocked_by_file = Map.new<str, Vec<(u64, u64, u64)>>()
+    let hold_all_deferred = false
+    let (planned_edits, raw_deferred, unmatched_count) = if pass == 0 {
+        let only: Option<Vec<u64>> = if has_extra { .Some([i for i in 0..in_scope_count]) } else { .None }
+        let fplan = match (try blood.find.plan(scope, bound_rules, only)) {
+            .Ok(p) => p
+            .Err(blood.find.RewriteFault { why }) => match why {
+                .Pattern | .Unfilled => return .Err(rewrite_error("invalid_migration", "$migration_path: ${why.text()}", fmt, 2))
+                .Overlap { symbol } | .Unmapped { symbol } => {
+                    flush_replace_blocked(mut disk, root, max_bytes, mut rp, [to_blocked_json(migration_path, "", .None, symbol, why.text())])
+                    return .Ok([])
+                }
+            }
+        }
+        summary.unmapped = std.u32.saturating_add(summary.unmapped, fplan.unmapped)
+        summary.skipped = std.u32.saturating_add(summary.skipped, fplan.skipped)
+        // `Plan.unmapped` carries no spans, so fail closed on pass 0 rather than letting an outer
+        // deferred match advance past an unmapped same-rule inner match (pass > 0 tracks `.Unmatched`).
+        if fplan.unmapped > 0 { hold_all_deferred = true }
+        for ce in fplan.comment_skipped {
+            let base_opt: Option<u64> = match row_by_id.get_cloned(ce.id) { .Some(r) => .Some(built_defs[r].base), .None => .None }
+            let base = base_opt ?? 0u64
+            push_comment_skipped_note(mut summary.notes, post_texts, base, ce)
+            let text_len = match post_texts.get_view(ce.path) { .Some(t) => t.len(), .None => 0u64 }
+            if base_opt is .Some(_) && ce.rule < bound_raw_idx.len() && ce.lo < ce.hi
+                && base <= text_len && ce.hi <= text_len - base
+            {
+                push_rule_span(mut blocked_by_file, ce.path, bound_raw_idx[ce.rule], base + ce.lo, base + ce.hi)
+            } else { hold_all_deferred = true }
+        }
+        let defs: Vec<DeferredSite> = []
+        let lost: u64 = 0
+        for de in fplan.deferred {
+            let mapped: Option<DeferredSite> = match row_by_id.get_cloned(de.id) {
+                .Some(r) => {
+                    let bd = built_defs[r]
+                    let text_len = match post_texts.get_view(de.path) { .Some(t) => t.len(), .None => 0u64 }
+                    if de.rule < bound_raw_idx.len() && de.lo < de.hi && de.hi <= bd.body_len
+                        && bd.base <= text_len && de.hi <= text_len - bd.base
+                    {
+                        .Some(DeferredSite {
+                            raw_rule: bound_raw_idx[de.rule], def_name: bd.name.clone(),
+                            path: de.path.clone(), from: bd.base + de.lo, to: bd.base + de.hi,
+                        })
+                    } else { .None }
+                }
+                .None => .None
+            }
+            match move mapped {
+                .Some(site) => defs.push(move site)
+                .None => { lost += 1; hold_all_deferred = true }
+            }
+        }
+        let tagged: Vec<(Option<u64>, blood.find.Edit)> = Vec.with_capacity(fplan.edits.len())
+        for pe in move fplan.edits {
+            let rr: Option<u64> = if pe.rule < bound_raw_idx.len() { .Some(bound_raw_idx[pe.rule]) } else { .None }
+            tagged.push((rr, move pe))
+        }
+        (move tagged, move defs, lost)
+    } else {
+        match plan_deferred_sites(
+            scope, built_defs.view_of(), raw_rules, bound_raw_set, pending,
+            migration_path, post_texts, fmt, mut blocked_by_file, mut summary,
+        ) {
+            .Ok(.Ready { edits, still_deferred, unmatched }) => (move edits, move still_deferred, unmatched)
+            .Ok(.Blocked { item, unsettled }) => {
+                summary.deferred = add_u32_len(summary.deferred, unsettled)
+                flush_replace_blocked(mut disk, root, max_bytes, mut rp, [item])
+                return .Ok([])
+            }
+            .Err(err) => return .Err(err)
+        }
+    }
+
+    let by_file: std.BTreeMap<str, Vec<blood.rewrite.SpanEdit>> = std.BTreeMap.new()
+    let resolved_by_file = Map.new<str, Vec<(u64, u64, u64)>>()
+    let blocked: Vec<RewriteBlockedJson> = []
+    for (raw_rule, pe) in planned_edits {
+        let .Some(row) = row_by_id.get_cloned(pe.id) else { hold_all_deferred = true; continue }
+        let base = built_defs[row].base
+        let .Some(text) = post_texts.get_view(pe.path) else { hold_all_deferred = true; continue }
+        let in_bounds = pe.lo < pe.hi && base <= text.len() && pe.hi <= text.len() - base
+        let (lo, hi) = if in_bounds { (base + pe.lo, base + pe.hi) } else { (0u64, 0u64) }
+        if pe.after == pe.before {
+            if in_bounds {
+                if raw_rule is .Some(rr) { push_rule_span(mut resolved_by_file, pe.path, rr, lo, hi) }
+            } else { hold_all_deferred = true }
+            continue
+        }
+        if !in_bounds || !blood.rewrite.is_edit_boundary(text, lo)
+            || !blood.rewrite.is_edit_boundary(text, hi) || text[lo..hi] != pe.before
+        {
+            blocked.push(to_blocked_json(pe.path, text, .None, pe.symbol, "`.Replace` span does not match current source bytes"))
+            continue
+        }
+        if raw_rule is .Some(rr) { push_rule_span(mut resolved_by_file, pe.path, rr, lo, hi) }
+        let list: Vec<blood.rewrite.SpanEdit> = by_file.remove(pe.path) ?? []
+        list.push(blood.rewrite.SpanEdit { lo, hi, after: pe.after.clone() })
+        by_file.insert(pe.path.clone(), move list)
+    }
+
+    // Splice and parse-check every edited file before committing.
+    let file_entries = by_file.entries_cloned()
+    for (rel, edits) in move file_entries {
+        let .Some(text) = post_texts.get_cloned(rel) else { continue }
+        let spliced = match (try blood.rewrite.apply_span_edits(text, edits.clone())) {
+            .Ok(s) => s
+            .Err(blood.rewrite.Error { message, at, .. }) => {
+                blocked.push(to_blocked_json(rel, text, at, "", "`.Replace` produced invalid edits: $message"))
+                continue
+            }
+        }
+        if (try blood.resolve.parse_for_unit(rel, batch_by_path.get_cloned(rel) ?? "", spliced, "")) is .Err {
+            blocked.push(to_blocked_json(rel, text, .None, "", "`.Replace` output failed to parse"))
+            continue
+        }
+        let pf = rp.files.remove(rel) ?? PlannedFile {}
+        pf.replace_passes.push(move edits)
+        rp.files.insert(move rel, move pf)
+    }
+    summary.deferred = add_u32_len(summary.deferred, unmatched_count)
+    if blocked.len() > 0 {
+        summary.deferred = add_u32_len(summary.deferred, raw_deferred.len())
+        flush_replace_blocked(mut disk, root, max_bytes, mut rp, move blocked)
+        return .Ok([])
+    }
+
+    // Revisit only deferred sites with a resolved (applied or no-op) same-rule inner edit and no
+    // blocked (comment-skipped, unmatched, or pass-0 unmapped) same-rule inner match, indexing
+    // each referenced file once for `O((E + D + M) log(E + D + M + 1))` shifting and containment checks per pass.
+    if hold_all_deferred || raw_deferred.len() == 0 {
+        summary.deferred = add_u32_len(summary.deferred, raw_deferred.len())
+        return .Ok([])
+    }
+    let edit_idx = Map.new<str, FileEditIndex>()
+    let resolved_idx = Map.new<str, RuleSpanIndex>()
+    let blocked_idx = Map.new<str, RuleSpanIndex>()
+    let kept: Vec<(DeferredSite, u64, u64)> = []
+    let dropped_by_file = Map.new<str, Vec<(u64, u64, u64)>>()
+    let any_dropped = false
+    for site in move raw_deferred {
+        let has_blocked = file_has_inner_rule_span(mut blocked_idx, mut blocked_by_file, site)
+        let can_advance = !has_blocked && file_has_inner_rule_span(mut resolved_idx, mut resolved_by_file, site)
+        let shifted: Option<(u64, u64)> = if can_advance {
+            if !edit_idx.contains(site.path) {
+                let built = match by_file.get_view(site.path) {
+                    .Some(edits) => build_file_edit_index(edits.view_of())
+                    .None => FileEditIndex {}
+                }
+                edit_idx.insert(site.path.clone(), move built)
+            }
+            match edit_idx.get_view(site.path) {
+                .Some(idx) => shift_deferred_span(idx, site.from, site.to)
+                .None => .Some((site.from, site.to))
+            }
+        } else { .None }
+        match shifted {
+            .Some((from, to)) => kept.push((move site, from, to))
+            .None => {
+                if !has_blocked {
+                    push_rule_span(mut dropped_by_file, site.path, site.raw_rule, site.from, site.to)
+                    any_dropped = true
+                }
+                summary.deferred = std.u32.saturating_add(summary.deferred, 1u32)
+            }
+        }
+    }
+    // Also hold any outer site enclosing a same-rule site dropped above (e.g. clobbered by a
+    // widened edit or cross-rule generic merge); strict containment is transitive, so 1 pass holds.
+    let dropped_idx = Map.new<str, RuleSpanIndex>()
+    let next_pending: Vec<DeferredSite> = []
+    for (site, from, to) in move kept {
+        if any_dropped && file_has_inner_rule_span(mut dropped_idx, mut dropped_by_file, site) {
+            summary.deferred = std.u32.saturating_add(summary.deferred, 1u32)
+        } else {
+            site.from = from
+            site.to = to
+            next_pending.push(move site)
+        }
+    }
+    .Ok(next_pending)
+}
+
+/// Whether `reconcile_rewrite_digests` populates `rp.digests` from a first capture or verifies
+/// against digests pinned by an earlier rewrite phase.
+@derive(Copy, Eq)
+priv enum DigestMode { Seed, Verify }
+
+/// Which already-planned rewrite edits `build_planned_overrides` splices into memory.
+@derive(Copy, Eq)
+priv enum PlannedStage { PostRename, PostReplace }
+
+/// Reconcile pre-override captured local file digests against `rp.digests` (`.Verify`), or populate
+/// `rp.digests` (`.Seed`). Returns each local file's batch name.
+priv fn reconcile_rewrite_digests(
+    program: blood.drive_core.PkgProgram, observed: Map<str, blood_core.ContentDigest>,
+    mode: DigestMode, fmt: blood.diag.RenderFormat, mut rp: RewritePlan,
+) -> Result<Map<str, str>, blood.diag.Rendered> {
+    let local_observed: std.BTreeMap<str, blood_core.ContentDigest> = std.BTreeMap.new()
+    let batch_by_path = Map.new<str, str>()
+    for mf in program.files {
+        if blood.drive_core.pkg_external_dir(mf.path) { continue }
+        batch_by_path.insert(mf.path.clone(), mf.batch.clone())
+        let .Some(dig) = observed.get_cloned(mf.path) else {
+            return .Err(rewrite_error("resolve_failed", "workspace capture omitted digest for `${mf.path}`", fmt, 1))
+        }
+        local_observed.insert(mf.path.clone(), dig)
+    }
+    match mode {
+        .Verify => {
+            if local_observed.len() != rp.digests.len() {
+                return .Err(rewrite_error("stale_file", "workspace files changed during rewrite; re-run `blood rewrite`", fmt, 1))
+            }
+            for (rel, dig) in local_observed.entries_cloned() {
+                if rp.digests.get_cloned(rel) != .Some(dig) {
+                    return .Err(rewrite_error("stale_file", "`$rel` changed during rewrite; re-run `blood rewrite`", fmt, 1))
+                }
+            }
+        }
+        .Seed => { rp.digests = move local_observed }
+    }
+    .Ok(batch_by_path)
+}
+
+/// Splice already-planned `.Rename` (and, on `.PostReplace`, `.Replace`) edits into in-memory
+/// `Qv2Override`s while verifying each file's pinned digest.
+priv fn build_planned_overrides(
+    mut disk: blood.drive_core.Disk, root: str, max_bytes: u64, fmt: blood.diag.RenderFormat,
+    rp: RewritePlan, stage: PlannedStage,
+) -> Result<(Vec<Qv2Override>, Map<str, str>), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    let overrides: Vec<Qv2Override> = []
+    let post_texts = Map.new<str, str>()
+    for (rel, pf) in rp.files.entries_cloned() {
+        let has_rep = stage is .PostReplace && pf.replace_passes.len() > 0
+        if pf.edits.len() == 0 && !has_rep { continue }
+        let cur = match read_replace_text(mut disk, root, rel, max_bytes, rp.digests.get_cloned(rel), fmt) {
+            .Ok(t) => t
+            .Err(err) => return .Err(err)
+        }
+        if pf.edits.len() > 0 {
+            cur = match (try blood.rewrite.apply_span_edits(cur, pf.edits.clone())) {
+                .Ok(s) => s
+                .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_error("invalid_edit", "`$rel`: $message", fmt, 1))
+            }
+        }
+        if has_rep {
+            cur = match (try apply_replace_passes(move cur, pf.replace_passes.view_of())) {
+                .Ok(s) => s
+                .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_error("invalid_edit", "`$rel`: $message", fmt, 1))
+            }
+        }
+        overrides.push(Qv2Override { path: rel.clone(), text: cur.clone() })
+        post_texts.insert(rel.clone(), move cur)
+    }
+    .Ok((overrides, post_texts))
+}
+
+priv struct RewriteCheckEnv {
+    priv id: blood.emit.BinaryIdentity
+    priv lib: QueryStd
+    priv check_inv: CliInvocation
+    priv head_mode: StoreHeadMode
+}
+
+priv fn rewrite_check_invocation(opts: RewriteOptions) -> CliInvocation {
+    CliInvocation {
+        db: opts.db.clone(), branch: DRIVE_DEFAULT_BRANCH, format: .Compact,
+        db_explicit: opts.db_explicit, db_from_flag: opts.db_from_flag,
+        slot: opts.slot.clone(), cmd: .Check { names: [] }, verb: "rewrite",
+    }
+}
+
+/// Resolve the workspace store strictly read-only (or allocate a temporary scratch store when no
+/// `HEAD` exists) for `.Replace` and `leading-dot`. Callers must `defer`-release the returned
+/// lease and remove any returned scratch directory.
+priv fn open_rewrite_check_env(
+    mut disk: blood.drive_core.Disk, root: str, opts: RewriteOptions, fmt: blood.diag.RenderFormat,
+) -> Result<(RewriteCheckEnv, Option<blood.drive_core.WorkspaceStore.Lease>, Option<str>), blood.diag.Rendered>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    let base_inv = rewrite_check_invocation(opts)
+    let warn: DotBloodWarn = if fmt is .Json { .Suppress } else { .EmitStderr }
+    // Validate the store and cache-dir overrides before resolving compiler identity (which may
+    // create `v1/bin-id`).
+    let (resolved, store_lease) = match move cli_resolve_invocation_db_leased(
+        mut disk, base_inv, .ReadOnly, .AbsentEmpty, warn, .Some(root.clone()),
+    ) {
+        .Ok(pair) => move pair
+        .Err(refusal) => return .Err(rewrite_error("resolve_failed", refusal.text.trim(), fmt, refusal.code, [], .Multi))
+    }
+    let id = match resolve_rewrite_identity(resolved.identity_access) {
+        .Ok(v) => v
+        .Err(msg) => {
+            release_cli_store_lease(move store_lease)
+            return .Err(rewrite_error("resolve_failed", msg, fmt, 1))
+        }
+    }
+    let lib = match load_rewrite_std(mut disk, root, resolved.identity_access) {
+        .Ok(v) => v
+        .Err(msg) => {
+            release_cli_store_lease(move store_lease)
+            return .Err(rewrite_error("resolve_failed", msg, fmt, 1))
+        }
+    }
+    lib.frozen = true
+    let has_head = if resolved.db == "" { false } else {
+        let sdir = k2_store_dir(resolved.db)
+        match move admit_has_head(sdir) {
+            .Ok(true) => {
+                // Fall back to a scratch store when `resolved.db` is pinned to another
+                // std-store; keep `true` on probe errors so corrupt pins still fail closed.
+                let st: Option<blood.store_v2.BackingStatus> =
+                    try blood.store_v2.probe_backing(sdir, query_std_backing(lib))
+                !(st is .Some(.Unavailable))
+            }
+            .Ok(false) => false
+            .Err(err) => {
+                release_cli_store_lease(move store_lease)
+                return .Err(rewrite_error("resolve_failed", admit_open_error_text(err, sdir), fmt, 1))
+            }
+        }
+    }
+    let scratch_db: Option<str> = .None
+    let (use_db, head_mode): (str, StoreHeadMode) = if has_head {
+        (resolved.db.clone(), .RequireExisting)
+    } else {
+        let dir = match (try blood.drive_core.scratch_work_dir("blood-rewrite")) {
+            .Ok(d) => d
+            .Err(blood.drive_core.IoFailed { path, code }) => {
+                release_cli_store_lease(move store_lease)
+                return .Err(rewrite_error("resolve_failed", blood.drive_core.io_code_text(path, code), fmt, 1))
+            }
+        }
+        scratch_db = .Some(dir.clone())
+        (dir, .CreateIfMissing)
+    }
+    let check_inv = CliInvocation { db: use_db, ..base_inv }
+    .Ok((RewriteCheckEnv { id, lib, check_inv, head_mode }, move store_lease, scratch_db))
+}
+
+priv fn prepare_rewrite_read(
+    mut env: RewriteCheckEnv, root: str, move program: blood.drive_core.PkgProgram,
+    overrides: Vec<Qv2Override>, fmt: blood.diag.RenderFormat,
+) -> Result<Qv2Read, Qv2PrepareError> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let prof = blood.drive_core.RunProfile.off()
+    let prep = try {
+        qv2_b2b_prepare_with_program(
+            env.check_inv, root, mut env.lib, env.id, .Check { names: [] }, .Named([]), .None,
+            overrides, .Some(move program), env.head_mode, mut prof,
+        )?
+    } catch {
+        blood.drive_core.IoFailed { path, code } =>
+            return .Err(.Fatal(rewrite_error("resolve_failed", blood.drive_core.io_code_text(path, code), fmt, 1)))
+        blood.drive_core.BackingRefused { dir, .. } =>
+            return .Err(.Fatal(rewrite_error("resolve_failed", "the workspace store at `$dir` was refused", fmt, 1)))
+    }
+    match move prep {
+        .Ok(r) => .Ok(r)
+        .Err(.StageRejected { rendered, observed }) =>
+            .Err(.StageRejected { rendered: rewrite_error("resolve_failed", rendered.text.trim(), fmt, 1, [], .Multi), observed })
+        .Err(.Fatal(rendered)) =>
+            .Err(.Fatal(rewrite_error("resolve_failed", rendered.text.trim(), fmt, 1, [], .Multi)))
+    }
+}
+
+/// Plan `.Replace` rules from `migration` onto `rp` using the strictly discovered `program` (after
+/// `.Rename` when `had_rename_plan` is `true`, or standalone for `.Replace`-only migrations).
+priv fn apply_replace_plan(
+    mut disk: blood.drive_core.Disk, root: str, move program: blood.drive_core.PkgProgram,
+    migration_path: str, migration: blood.rewrite.Migration, filters: [(str, str)],
+    opts: RewriteOptions, had_rename_plan: bool, fmt: blood.diag.RenderFormat, mut rp: RewritePlan,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc } {
+    let raw_rules: Vec<(str, str)> = []
+    for rule in migration.rules {
+        if rule is .Replace { pattern, to } { raw_rules.push((pattern.clone(), to.clone())) }
+    }
+    if raw_rules.len() == 0 { return .Ok(()) }
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let (env, store_lease, scratch_db) = match move open_rewrite_check_env(mut disk, root, opts, fmt) {
+            .Ok(triple) => move triple
+            .Err(err) => return .Err(err)
+        }
+        defer release_cli_store_lease(move store_lease)
+        defer { if scratch_db is .Some(dir) { std.os.remove_all(dir) ?? () } }
+        // Run up to `MAX_FIX_PASSES` in-memory passes (matching `blood lint --fix`), revisiting
+        // only shifted enclosing sites deferred by the prior pass (strictly shrinking `pending`).
+        let summary = ReplaceSummary {}
+        let pending: Vec<DeferredSite> = []
+        let is_release_to = opts.target is .To
+        for pass in 0..MAX_FIX_PASSES {
+            let (overrides, post_texts) = if pass > 0 || had_rename_plan {
+                let stage: PlannedStage = if pass > 0 { .PostReplace } else { .PostRename }
+                match build_planned_overrides(mut disk, root, opts.max_file_bytes, fmt, rp, stage) {
+                    .Ok(pair) => pair
+                    .Err(err) => return .Err(err)
+                }
+            } else { (Vec.new<Qv2Override>(), Map.new<str, str>()) }
+            let read = match prepare_rewrite_read(mut env, root, program.clone(), overrides, fmt) {
+                .Ok(r) => r
+                .Err(.StageRejected { rendered, observed }) => {
+                    if pass == 0 { return .Err(rendered) }
+                    // Keep earlier valid passes when a replacement targets a symbol not yet present
+                    // in the current checkout; remaining `pending` sites note and hold `--to`.
+                    if reconcile_rewrite_digests(program, observed, .Verify, fmt, mut rp) is .Err(err) {
+                        return .Err(err)
+                    }
+                    summary.stage_rejected = true
+                    break
+                }
+                .Err(.Fatal(rendered)) => return .Err(rendered)
+            }
+            let digest_mode: DigestMode = if pass > 0 || had_rename_plan { .Verify } else { .Seed }
+            let step = plan_replace_with_read(
+                mut disk, root, migration_path, raw_rules.view_of(), filters,
+                opts.max_file_bytes, digest_mode, pass, pending.view_of(), is_release_to, fmt,
+                mut read, mut post_texts, mut summary, mut rp,
+            )
+            read.cs.close()
+            pending = match move step {
+                .Ok(next) => next
+                .Err(err) => return .Err(err)
+            }
+            if rp.blocked.len() > 0 || pending.len() == 0 { break }
+        }
+        summary.deferred = add_u32_len(summary.deferred, pending.len())
+        record_replace_summary(migration_path, move summary, mut rp)
+        .Ok(())
+    }
+}

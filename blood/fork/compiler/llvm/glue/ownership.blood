@@ -1,0 +1,795 @@
+/// Rendering the ownership decisions. Register numbers, slot numbers, and glue IDs are three
+/// separate spaces. Glue IDs are shared between functions, assigned on first use.
+namespace compiler;
+
+@derive(Copy)
+pub enum ValueStorage { Slot, Register }
+@derive(Copy)
+pub enum DropStorage { Keep, Clear }
+@derive(Copy)
+pub enum CopyMode { Deep, Move }
+/// Whether `replace_value` drops the destination's existing owned value before writing.
+@derive(Copy)
+priv enum ReplaceOld { Uninit, Drop }
+/// How `replace_value` acquires `src`. Unlike `CopyMode.Move` on `finish_copy` and
+/// `init_value` (which falls back to `glue_retain` unless `moving(...)` holds),
+/// `ReplaceSrc.Move` is unconditional and calls `mark_move` directly; callers must
+/// confirm `moving(...)` or `BirValueUse.Consume` first.
+@derive(Copy)
+priv enum ReplaceSrc { Clone, Move }
+
+priv const GLUE_INDEX_THRESHOLD: u64 = 8u64
+
+priv struct GlueInternIndex {
+    /// Open-addressed index backing `ids` without duplicating its `u32` keys.
+    priv rows: TableIndex = TableIndex.new()
+}
+
+pub fn glue_id(mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: AbiMemo, ty: u32) -> u64 {
+    intern_glue_indexed(mut fe.glue, mut fe.glue_index, m, mut memo, ty)
+}
+
+priv fn intern_glue_indexed(mut ids: Vec<u32>, mut idx: GlueInternIndex, m: BirModule, mut memo: AbiMemo, ty: u32) -> u64 {
+    let n = ids.len()
+    if n >= GLUE_INDEX_THRESHOLD || !idx.rows.is_empty() {
+        let id = idx.rows.intern<u32>(mut ids, ty)
+        if id < n { return id }
+    } else {
+        for i in 0..n { if ids[i] == ty { return i } }
+        ids.push(ty)
+    }
+    let kids = owned_children_memo(m, memo, ty)
+    for j in 0..kids.len() {
+        let kid = kids[j]
+        if owns_buf(m, kid, mut memo) { let _ = intern_glue_indexed(mut ids, mut idx, m, mut memo, kid) }
+    }
+    n
+}
+
+pub fn glue_retain(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, ptr: str) fails { BodyGap } {
+    if owns_buf(m, ty, mut memo.abi) {
+        let id = glue_id(mut fe, c, m, mut memo.abi, ty)
+        let tag = memo_glue_tag(m, memo, id, ty)?
+        let str_guarded = emit_guarded_str_glue_if_eligible(mut out, mut fe, m, memo, ty, tag, ptr, GlueOp.Retain)
+        if !str_guarded && !emit_guarded_enum_glue_if_eligible(mut out, mut fe, m, mut memo, ty, tag, ptr, GlueOp.Retain) {
+            inst_ir2(mut out, fe, "  call void @__blood_retain_~0(ptr nonnull ~1)", tag, ptr)
+        }
+    }
+}
+
+/// Points the borrowed copy at `dst` back at the `str` bytes of its lender at `src` ([[rehome_borrowed_strs]]).
+pub fn glue_rehome(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, dst: str, src: str) fails { BodyGap } {
+    let id = glue_id(mut fe, c, m, mut memo.abi, ty)
+    let tag = memo_glue_tag(m, memo, id, ty)?
+    inst_ir3(mut out, fe, "  call void @__blood_rehome_~0(ptr nonnull ~1, ptr nonnull ~2)", tag, dst, src)
+}
+
+/// Whether tagged enum `e`'s variant `vi` owns storage that its retain or drop glue visits: a
+/// recursive cell owns its heap node, and an inline variant owns when any field reaches a buffer.
+priv fn variant_needs_glue(m: BirModule, mut memo: AbiMemo, e: BirEnumDef, vi: u64) -> bool {
+    is_cell(e, m, vi.to_u32()) || owning_variant(m, mut memo, e, vi)
+}
+
+@derive(Copy)
+priv enum StrCapGuardStyle { Inline { n: u64 }, Glue }
+
+/// The one `str` capacity guard: index the `cap` field at `ci` of the `sty` handle at `ptr`,
+/// load it, and branch to `slow` or `fast` under the drop-versus-retain predicate stated once
+/// on [[emit_guarded_niche_glue_if_eligible]]. Shared by [[emit_guarded_str_glue_if_eligible]]
+/// (inline, `%srcp_N` / `%sdcp_N` names, carrying `fe`'s `!dbg` metadata) and `write_type_glue_in`'s
+/// `__blood_retain_*` / `__blood_drop_*` bodies (passed `plain_frame()`, exact `%cp` / `%cap`
+/// names).
+/// Inline 16:1 branch weights matching LLVM's `cold`-call heuristic (94.12% / 5.88%) without
+/// needing reserved `!0`/`!1` nodes or propagating `cold` to callers with known-heap strings.
+priv const STR_GUARD_FAST_THEN_PROF: str = "!{!\"branch_weights\", i32 16, i32 1}"
+priv const STR_GUARD_FAST_ELSE_PROF: str = "!{!\"branch_weights\", i32 1, i32 16}"
+
+priv fn push_str_cap_guard_ir(mut out: str, fe: FnEmitter, ptr: str, sty: str, ci: u64, kind: GlueOp, style: StrCapGuardStyle, slow: str, fast: str) {
+    let (cp, cap) = match (kind, style) {
+        (GlueOp.Drop, StrCapGuardStyle.Inline { n }) => (ir_id("%sdcp_", n), ir_id("%sdcap_", n))
+        (GlueOp.Retain, StrCapGuardStyle.Inline { n }) => (ir_id("%srcp_", n), ir_id("%srcap_", n))
+        (_, StrCapGuardStyle.Glue) => ("%cp", "%cap")
+    }
+    push_ir_gep_field(mut out, fe, cp, sty, ptr, ci)
+    push_ir_load(mut out, fe, cap, "i64", cp, 8)
+    match kind {
+        GlueOp.Drop => {
+            let stat = match style { StrCapGuardStyle.Inline { n } => ir_id("%sdst_", n), StrCapGuardStyle.Glue => "%stat" }
+            push_ir_icmp(mut out, fe, stat, IcmpPred.Sle, "i64", cap, "0")
+            inst_ir4(
+                mut out, fe, "  br i1 ~0, label %~1, label %~2, !prof ~3",
+                stat, fast, slow, STR_GUARD_FAST_THEN_PROF,
+            )
+        }
+        GlueOp.Retain => {
+            let (own, bor, deep) = match style {
+                StrCapGuardStyle.Inline { n } => (ir_id("%srown_", n), ir_id("%srbor_", n), ir_id("%srdeep_", n))
+                StrCapGuardStyle.Glue => ("%own", "%bor", "%deep")
+            }
+            push_ir_icmp(mut out, fe, own, IcmpPred.Sgt, "i64", cap, "0")
+            push_ir_icmp(mut out, fe, bor, IcmpPred.Eq, "i64", cap, str_cap_borrowed_word())
+            inst_ir3(mut out, fe, "  ~0 = or i1 ~1, ~2", deep, own, bor)
+            inst_ir4(
+                mut out, fe, "  br i1 ~0, label %~1, label %~2, !prof ~3",
+                deep, slow, fast, STR_GUARD_FAST_ELSE_PROF,
+            )
+        }
+    }
+}
+
+/// Inline `cap` fast-path guard around the `alwaysinline` `@__blood_retain_t_Str` /
+/// `@__blood_drop_t_Str` glue calls. Mirrors [[emit_flat_buf_drop_if_eligible]] and
+/// [[emit_guarded_enum_glue_if_eligible]] so non-LTO shards (where those glue bodies are external
+/// `declare`s) skip calls under [[push_str_cap_guard_ir]]'s predicate (stated once on
+/// [[emit_guarded_niche_glue_if_eligible]]), and `SROAPass` / `InstCombine` fold constant `""`
+/// stores/drops away.
+priv fn emit_guarded_str_glue_if_eligible(mut out: str, mut fe: FnEmitter, m: BirModule, memo: EmitMemo, ty: u32, tag: str, ptr: str, kind: GlueOp) -> bool {
+    if ty.to_u64() >= m.types.len() || !(m.types[ty.to_u64()] is BirTypeNode.Str) { return false }
+    let pw = memo.abi.ptr
+    let sty = str_handle_ty(pw)
+    let ci = str_cap_idx(pw)
+    let n = fresh_tmp(mut fe)
+    let call_lbl = if kind is GlueOp.Drop { ir_id("sdfr_", n) } else { ir_id("srcl_", n) }
+    let done_lbl = if kind is GlueOp.Drop { ir_id("sddn_", n) } else { ir_id("srdn_", n) }
+    push_str_cap_guard_ir(mut out, fe, ptr, sty, ci, kind, StrCapGuardStyle.Inline { n }, call_lbl, done_lbl)
+    push_ir_label(mut out, call_lbl)
+    let verb = glue_op_name(kind)
+    inst_ir3(mut out, fe, "  call void @__blood_~0_~1(ptr nonnull ~2)", verb, tag, ptr)
+    push_ir_br(mut out, fe, done_lbl)
+    push_ir_label(mut out, done_lbl)
+    true
+}
+
+/// Inline niche-word guard around `__blood_drop_$tag` / `__blood_retain_$tag` glue for an eligible
+/// payload-niche enum whose only owning variant is its dataful one. A top-of-range `str` capacity
+/// niche (`niche.first >= 0x8000_0000_0000_0000`) reuses [[emit_guarded_str_glue_if_eligible]]'s
+/// `str` capacity predicate ([[push_str_cap_guard_ir]]): `Drop` skips every signed `cap <= 0` in
+/// one signed compare (static `cap == 0`, SSO, borrowed `STR_CAP_BORROWED`, and any high-bit niche
+/// `>= 0x8000_0000_0000_0000`), whereas `Retain` calls the glue for heap-owned `cap > 0` and
+/// borrowed `STR_CAP_BORROWED` strings (which must clone their bytes) via a two-part check
+/// (`cap > 0 || cap == STR_CAP_BORROWED`), NOT a single signed compare, skipping static
+/// `cap == 0` and other negative capacities (SSO and niches `!= STR_CAP_BORROWED`). So `None` at
+/// `STR_NICHE_FIRST`, `Some("")`, and SSO skip both ops, a borrowed `Some` drops nothing but
+/// still retains, and a synthetic niche whose value equals `STR_CAP_BORROWED` still conservatively
+/// calls `Retain` glue while `Drop` skips every signed `cap <= 0`. Every other eligible
+/// payload-niche enum emits the inline niche-word guard via [[push_niche_live_ir]].
+priv fn emit_guarded_niche_glue_if_eligible(mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: EmitMemo, def: u32, layout: EnumLayout, niche: NicheEncoding, tag: str, ptr: str, kind: GlueOp) -> bool {
+    if layout.payload_offset != 0 || !(layout.tag == niche.scalar) { return false }
+    let Option.Some(row) = memo_enum_row(memo.abi, def) else { return false }
+    let e = m.enums[row.to_u64()]
+    let dv = niche.dataful_variant.to_u64()
+    if dv >= e.variants.len() || !variant_needs_glue(m, mut memo.abi, e, dv) { return false }
+    for vi in 0..e.variants.len() {
+        if vi != dv && variant_needs_glue(m, mut memo.abi, e, vi) { return false }
+    }
+    let Option.Some(pay) = niche_payload_ty(m, memo.abi, def, layout) else { return false }
+    let tops = niche_run_tops(m, mut memo.abi, e, layout)
+    if pay.to_u64() < m.types.len() && m.types[pay.to_u64()] is BirTypeNode.Str && memo.abi.ptr is PtrWidth.B64 && niche.offset == 16 && niche.scalar is BirScalar.U64 && niche.first >= 0x8000_0000_0000_0000u64 && tops {
+        return emit_guarded_str_glue_if_eligible(mut out, mut fe, m, memo, pay, tag, ptr, kind)
+    }
+    let ity = llvm_scalar(layout.tag)
+    let n = fresh_tmp(mut fe)
+    let ednp = ir_id("%ednp_", n)
+    let ednw = ir_id("%ednw_", n)
+    let edwn = ir_id("%edwn_", n)
+    let verb = glue_op_name(kind)
+    let erp = ir_id(if kind is GlueOp.Drop { "edrp_" } else { "errp_" }, n)
+    let eddn = ir_id(if kind is GlueOp.Drop { "eddn_" } else { "erdn_" }, n)
+    inst_ir3(mut out, fe, "  %ednp_~0 = getelementptr inbounds i8, ptr ~1, i64 ~2", ir_id("", n), ptr, ir_id("", niche.offset))
+    push_ir_load(mut out, fe, ednw, ity, ednp, layout.tag_size)
+    push_niche_live_ir(mut out, fe, ity, niche, tops, NicheLiveStyle.Inline { n })
+    push_ir_cond_br(mut out, fe, edwn, erp, eddn)
+    push_ir_label(mut out, erp)
+    inst_ir3(mut out, fe, "  call void @__blood_~0_~1(ptr nonnull ~2)", verb, tag, ptr)
+    push_ir_br(mut out, fe, eddn)
+    push_ir_label(mut out, eddn)
+    true
+}
+
+/// Inline guard around `__blood_drop_$tag` / `__blood_retain_$tag` glue for enums that can skip their glue on non-owning
+/// values: `is_cell_niche` enums check for a non-null cell pointer, eligible payload-niche
+/// (`niche_in_payload`) enums when only the dataful variant owns memory check the niche word
+/// (reusing [[emit_guarded_str_glue_if_eligible]] for top-of-range `str` capacity niches with
+/// `niche.first >= 0x8000_0000_0000_0000`; see [[emit_guarded_niche_glue_if_eligible]] for the
+/// drop-versus-retain capacity predicate, and emitting the inline niche-word guard via
+/// [[push_niche_live_ir]] for all other eligible niche-in-payload enums), and tagged enums mixing owning
+/// and plain variants guard on the tag. Keeps `noinline` enum glue out of the hot path for
+/// non-owning variants (such as `Ok(Copy)` on a `Result`) without changing fieldless, all-owning,
+/// or large multi-variant enums. Emits either drop or retain glue according to `kind`.
+priv fn emit_guarded_enum_glue_if_eligible(mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: EmitMemo, ty: u32, tag: str, ptr: str, kind: GlueOp) -> bool {
+    let BirTypeNode.Enum { def } = m.types[ty.to_u64()] else { return false }
+    let Option.Some(layout) = enum_layout(m, mut memo.abi, def) else { return false }
+    let verb = glue_op_name(kind)
+    let call_pfx = if kind is GlueOp.Drop { "edrp_" } else { "errp_" }
+    let done_pfx = if kind is GlueOp.Drop { "eddn_" } else { "erdn_" }
+    if is_cell_niche(m, memo.abi, def, layout) {
+        let n = fresh_tmp(mut fe)
+        let edp = ir_id("%edp_", n)
+        let edwn = ir_id("%edwn_", n)
+        let erp = ir_id(call_pfx, n)
+        let eddn = ir_id(done_pfx, n)
+        push_ir_load(mut out, fe, edp, "ptr", ptr, ptr_bytes(memo.abi.ptr))
+        push_ir_icmp(mut out, fe, edwn, IcmpPred.Ne, "ptr", edp, "null")
+        push_ir_cond_br(mut out, fe, edwn, erp, eddn)
+        push_ir_label(mut out, erp)
+        inst_ir3(mut out, fe, "  call void @__blood_~0_~1(ptr nonnull ~2)", verb, tag, ptr)
+        push_ir_br(mut out, fe, eddn)
+        push_ir_label(mut out, eddn)
+        return true
+    }
+    let uses_cell = niche_uses_payload_cell(m, mut memo.abi, def, layout)
+    if layout.encoding is EnumEncoding.Niche { niche } && uses_cell {
+        return emit_guarded_niche_glue_if_eligible(mut out, mut fe, m, mut memo, def, layout, niche, tag, ptr, kind)
+    }
+    if !(layout.encoding is EnumEncoding.Tagged) || uses_cell { return false }
+    let Option.Some(row) = memo_enum_row(memo.abi, def) else { return false }
+    let e = m.enums[row.to_u64()]
+    let nv = e.variants.len()
+    if nv < 2 { return false }
+    let no: u64 = 0
+    let np: u64 = 0
+    let last_owned: u64 = 0
+    let last_plain: u64 = 0
+    let ok_plain = false
+    for vi in 0..nv {
+        if variant_needs_glue(m, mut memo.abi, e, vi) { no = no + 1; last_owned = vi }
+        else { if vi == 0 { ok_plain = true }; np = np + 1; last_plain = vi }
+    }
+    if no == 0 || np == 0 || (no > 4 && np > 4) { return false }
+    // Only the tag slot of `%E_` is indexed below, so request the head alone after all early
+    // exits to avoid emitting unused `%E_` or `%EV_` typedefs and variant-field structs.
+    let Option.Some(tagged) = tagged_enum_head(m, mut memo, def) else { return false }
+    let n = fresh_tmp(mut fe)
+    let edtp = ir_id("%edtp_", n)
+    let edtg = ir_id("%edtg_", n)
+    let ety = enum_type_name(tagged)
+    let tag_lty = llvm_scalar(tagged.layout.tag)
+    let cold_drop = ok_plain && is_result_enum_in(memo, def)
+    push_ir_gep_field(mut out, fe, edtp, ety, ptr, 0)
+    push_ir_load(mut out, fe, edtg, tag_lty, edtp, tagged.layout.tag_size)
+    if no == 1 || np == 1 {
+        let pred = if no == 1 { "eq" } else { "ne" }
+        let target = if no == 1 { last_owned } else { last_plain }
+        let prof = if cold_drop { cold_branch_prof(ColdEdge.Then) } else { "" }
+        let target_str = ir_id("", target)
+        emit_ir3(mut out, fe, "  %edwn_~n = icmp ~0 ~1 %edtg_~n, ~2\n", n, pred, tag_lty, target_str)
+        emit_ir3(mut out, fe, "  br i1 %edwn_~n, label %~0~n, label %~1~n~2\n", n, call_pfx, done_pfx, prof)
+    } else {
+        let list_owned = no <= np
+        let def_pfx = if list_owned { done_pfx } else { call_pfx }
+        let arm_pfx = if list_owned { call_pfx } else { done_pfx }
+        let prof: str = if cold_drop {
+            let def_w = if list_owned { "10000" } else { "1" }
+            ", !prof !{!\"branch_weights\", i32 $def_w"
+        } else { "" }
+        out.push("  switch "); out.push(tag_lty); out.push(" "); out.push(edtg); out.push(", label %"); out.push(def_pfx); out.push_u64(n); out.push(" [\n")
+        for vi in 0..nv {
+            if variant_needs_glue(m, mut memo.abi, e, vi) == list_owned {
+                out.push("    "); out.push(tag_lty); out.push(" "); out.push_u64(vi); out.push(", label %"); out.push(arm_pfx); out.push_u64(n); out.push("\n")
+                if cold_drop { prof.push(if !list_owned && vi == 0 { ", i32 10000" } else { ", i32 1" }) }
+            }
+        }
+        if cold_drop { prof.push("}") }
+        inst_ir1(mut out, fe, "  ]~0", prof)
+    }
+    push_ir_label_id(mut out, call_pfx, n)
+    inst_ir3(mut out, fe, "  call void @__blood_~0_~1(ptr nonnull ~2)", verb, tag, ptr)
+    let eddn_end = ir_id(done_pfx, n)
+    push_ir_br(mut out, fe, eddn_end)
+    push_ir_label(mut out, eddn_end)
+    true
+}
+
+@derive(Copy)
+priv enum FlatBufFreeStyle { Inline { n: u64 }, Glue }
+
+/// Emit the 8-instruction flat-buffer (`!owns_buf`) capacity check and `noinline`
+/// `std.rt.buf_free_sized` call ending at the `done` label, shared by `emit_flat_buf_drop_if_eligible`
+/// (carrying `fe`'s `!dbg` metadata) and `write_buf_type_glue_in` (passed `plain_frame()`).
+priv fn push_flat_buf_free_ir(mut out: str, fe: FnEmitter, ptr: str, free_sym: str, sz: u64, style: FlatBufFreeStyle) {
+    let ht = handle_ty()
+    let (cp, cap, stat, done, free_blk, dp, pi) = match style {
+        FlatBufFreeStyle.Inline { n } => ("bdcp_$n", "bdcap_$n", "bdst_$n", "bddn_$n", "bdfr_$n", "bdp_$n", "bdpi_$n")
+        FlatBufFreeStyle.Glue => ("cp", "cap", "stat", "done", "free_blk", "ptr", "fpi")
+    }
+    inst_ir3(mut out, fe, "  %~0 = getelementptr inbounds ~1, ptr ~2, i64 0, i32 2", cp, ht, ptr)
+    inst_ir2(mut out, fe, "  %~0 = load i64, ptr %~1, align 8", cap, cp)
+    inst_ir2(mut out, fe, "  %~0 = icmp eq i64 %~1, 0", stat, cap)
+    inst_ir3(mut out, fe, "  br i1 %~0, label %~1, label %~2", stat, done, free_blk)
+    push_ir_label(mut out, free_blk)
+    inst_ir2(mut out, fe, "  %~0 = load ptr, ptr ~1, align 8", dp, ptr)
+    inst_ir2(mut out, fe, "  %~0 = ptrtoint ptr %~1 to i64", pi, dp)
+    // Keep `noinline` without `cold`: a buffer LLVM knows is live always frees, and call-site
+    // `cold` would then make it compile the whole caller `cold minsize`.
+    inst_ir4(mut out, fe, "  call fastcc i8 ~0(i64 %~1, i64 %~2, i64 ~3) noinline", free_sym, pi, cap, ir_id("", sz))
+    push_ir_br(mut out, fe, done)
+    push_ir_label(mut out, done)
+}
+
+/// Whether `ty` is `std.Box<T>` or up to 4 single-field non-union struct wrappers around one.
+priv fn ty_wraps_std_box(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
+    let cur = ty
+    for _ in 0u64..5u64 {
+        if cur.to_u64() >= m.types.len() { return false }
+        let BirTypeNode.Struct { def } = m.types[cur.to_u64()] else { return false }
+        let Option.Some(at) = memo_struct_row(memo, def) else { return false }
+        let s = m.structs[at.to_u64()]
+        if s.repr is BirRepr.Union || s.fields.len() != 1u64 { return false }
+        if is_std_box_struct(s.fields, s.field_ranges, m.types) { return true }
+        cur = s.fields[0].ty
+    }
+    false
+}
+
+/// Emit the capacity check and `noinline` `std.rt.buf_free_sized` call directly for flat
+/// (`!owns_buf`) buffers and their single-field struct wrappers (such as `std.Vec<T>`). Keeping the
+/// slot pointer out of a `@__blood_drop_t_*` call lets LLVM's `SROAPass` promote the 24-byte
+/// buffer handle to SSA scalars before `IPSCCPPass` runs (which precedes `AlwaysInlinerPass` in
+/// `default<O3>`), sharing `push_flat_buf_free_ir` with `write_buf_type_glue_in`.
+priv fn emit_flat_buf_drop_if_eligible(mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: EmitMemo, ty: u32, ptr: str) -> bool fails { BodyGap } {
+    if ty_wraps_std_box(m, memo.abi, ty) { return false }
+    let Option.Some(elem) = unwrap_buf_elem(m, ty) else { return false }
+    if elem.to_u64() >= m.types.len() || owns_buf(m, elem, mut memo.abi) { return false }
+    let free_sym = rt_symbol_in(m, memo, "std.rt.buf_free_sized")?
+    let sz = type_size_align(m, mut memo.abi, elem).size
+    let n = fresh_tmp(mut fe)
+    push_flat_buf_free_ir(mut out, fe, ptr, free_sym, sz, FlatBufFreeStyle.Inline { n })
+    true
+}
+
+priv fn emit_drop_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, ptr: str) fails { BodyGap } {
+    if emit_flat_buf_drop_if_eligible(mut out, mut fe, m, mut memo, ty, ptr)? { return }
+    let id = glue_id(mut fe, c, m, mut memo.abi, ty)
+    let tag = memo_glue_tag(m, memo, id, ty)?
+    let str_guarded = emit_guarded_str_glue_if_eligible(mut out, mut fe, m, memo, ty, tag, ptr, GlueOp.Drop)
+    if !str_guarded && !emit_guarded_enum_glue_if_eligible(mut out, mut fe, m, mut memo, ty, tag, ptr, GlueOp.Drop) {
+        inst_ir2(mut out, fe, "  call void @__blood_drop_~0(ptr nonnull ~1)", tag, ptr)
+    }
+}
+
+pub fn glue_drop(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, ptr: str) fails { BodyGap } {
+    if owns_buf(m, ty, mut memo.abi) { emit_drop_call(mut out, mut fe, c, m, mut memo, ty, ptr)? }
+}
+
+pub fn zero_value(mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, ptr: str, cell: ValueStorage) {
+    let node = m.types[ty.to_u64()]
+    if node is BirTypeNode.Buf {
+        if fe.ptr_width is PtrWidth.B32 { push_ir_store(mut out, fe, "i64", "0", ptr, 8) }
+        push_ir_store(mut out, fe, handle_ty(), "zeroinitializer", ptr, 8)
+    } else if node is BirTypeNode.Str {
+        push_ir_store(mut out, fe, llvm_ty(m, mut memo, ty), "zeroinitializer", ptr, 8)
+    } else if node is BirTypeNode.RuntimeCell {
+        push_ir_store(mut out, fe, "ptr", "null", ptr, type_size_align(m, mut memo.abi, ty).align)
+    } else if node is BirTypeNode.Enum { def } && enum_abi_kind(m, mut memo.abi, def) is Option.Some(EnumAbiKind.CellPtr) {
+        push_ir_store(mut out, fe, "ptr", "null", ptr, ptr_bytes(memo.abi.ptr))
+    } else if cell is ValueStorage.Register && word_pair(m, mut memo.abi, ty) is Option.Some {
+        push_ir_store(mut out, fe, "{ i64, i64 }", "zeroinitializer", ptr, 8)
+    } else {
+        let sa = type_size_align(m, mut memo.abi, ty)
+        if sa.size != 0 {
+            push_ir_memset_zero(mut out, fe, ptr, sa.align, sa.size)
+        }
+    }
+}
+
+pub fn drop_reg(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, reg: u32) fails { BodyGap } {
+    if reg_dead(fe, reg) { return }
+    let flags = c.ownership.regs[reg.to_u64()]
+    if !flags.borrowed {
+        let ty = body_reg_ty(c, reg)
+        let owned = owns_buf(m, ty, mut memo.abi)
+        if owned || flags.needs_zero {
+            let ptr = "%areg_$reg"
+            if owned { emit_drop_call(mut out, mut fe, c, m, mut memo, ty, ptr)? }
+            if flags.needs_zero { zero_value(mut out, fe, c, m, mut memo, ty, ptr, ValueStorage.Register) }
+        }
+    }
+}
+
+pub fn post_kills(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, info: InstOwnership, op: BirOp) fails { BodyGap } {
+    let nd = info.dead_uses.len()
+    if nd > 0 && !(op is BirOp.Call || op is BirOp.CallFn) {
+        let has_moved = fe.moved.len() > 0
+        for j in 0..nd {
+            let r = info.dead_uses[j]
+            if !has_moved || !has_index(fe.moved, r) { drop_reg(mut out, mut fe, c, m, mut memo, r)? }
+        }
+    }
+    if fe.moved.len() > 0 { fe.moved.clear() }
+    if info.unused_def is Option.Some(value) { drop_reg(mut out, mut fe, c, m, mut memo, value)? }
+}
+
+pub fn slot_ptr(fe: FnEmitter, slot: u32) -> str fails { BodyGap } {
+    match fe.frame.slots[slot.to_u64()] {
+        .Ptr { name } | .SsaView { cell: name, .. } => name.clone()
+        .Dead => fail BodyGap { reason: "dead slot $slot has no storage" }
+        _ => fail BodyGap { reason: "expected owned slot" }
+    }
+}
+
+pub fn drop_slot(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, slot: u32, clear: DropStorage) fails { BodyGap } {
+    let si = slot.to_u64()
+    let flags = c.ownership.slots[si]
+    if !flags.borrowed {
+        let ty = c.f.slots[si].ty
+        if owns_buf(m, ty, mut memo.abi) && !(fe.states[si] is SlotState.Uninit) && staged_def(c, slot) is Option.None {
+            let p = slot_ptr(fe, slot)?
+            emit_drop_call(mut out, mut fe, c, m, mut memo, ty, p)?
+            if clear is DropStorage.Clear && flags.needs_zero { zero_value(mut out, fe, c, m, mut memo, ty, p, ValueStorage.Slot) }
+        }
+    }
+}
+
+pub fn cleanup_slots(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo) fails { BodyGap } {
+    step_restore(mut out, mut fe)
+    deadline_restore(mut out, mut fe)
+    for j in 0..c.f.slots.len() {
+        let s = c.f.slots[j]
+        if dropped_at_return(s) { drop_slot(mut out, mut fe, c, m, mut memo, s.id, DropStorage.Keep)? }
+    }
+    for k in 0..fe.stack_caps.len() {
+        let sc = fe.stack_caps[k]
+        let n = fresh_tmp(mut fe)
+        let nid = ir_id("", n)
+        inst_ir2(mut out, fe, "  %scon_~0 = load i1, ptr ~1, align 1", nid, sc.live)
+        inst_ir1(mut out, fe, "  br i1 %scon_~0, label %scdrop_~0, label %scdone_~0", nid)
+        push_ir_label_id(mut out, "scdrop_", n)
+        glue_drop(mut out, mut fe, c, m, mut memo, sc.ty, sc.cell)?
+        inst_ir1(mut out, fe, "  br label %scdone_~0", nid)
+        push_ir_label_id(mut out, "scdone_", n)
+        if sc.head is Option.Some(hd) {
+            let pal = ptr_bytes(memo.abi.ptr)
+            let pals = ir_id("", pal)
+            let sa = type_size_align(m, mut memo.abi, sc.ty)
+            let (val_off, _, wide) = stack_cap_node_layout(pal, sa.size, sa.align)
+            let m_id = fresh_tmp(mut fe)
+            let mid = ir_id("", m_id)
+            let has_unwind = sc.unwind_node is Option.Some
+            if has_unwind {
+                inst_ir3(mut out, fe, "  %sccur0_~0 = load ptr, ptr ~1, align ~2", mid, hd, pals)
+                inst_ir1(mut out, fe, "  %scnil0_~0 = icmp eq ptr %sccur0_~0, null", mid)
+                inst_ir1(mut out, fe, "  br i1 %scnil0_~0, label %scend_~0, label %scloop_~0", mid)
+            } else {
+                inst_ir1(mut out, fe, "  br label %scloop_~0", mid)
+            }
+            let done_lbl: str = if has_unwind { "scunl_$m_id" } else { "scend_$m_id" }
+            push_ir_label_id(mut out, "scloop_", m_id)
+            inst_ir3(mut out, fe, "  %sccur_~0 = load ptr, ptr ~1, align ~2", mid, hd, pals)
+            inst_ir1(mut out, fe, "  %scnil_~0 = icmp eq ptr %sccur_~0, null", mid)
+            inst_ir2(mut out, fe, "  br i1 %scnil_~0, label %~1, label %scfree_~0", mid, done_lbl)
+            push_ir_label_id(mut out, "scfree_", m_id)
+            inst_ir2(mut out, fe, "  %scnxt_~0 = load ptr, ptr %sccur_~0, align ~1", mid, pals)
+            if has_unwind {
+                // Keep the active block reachable with bit 0 set during `glue_drop` so a recoverable
+                // trap inside the drop frees it via `@__blood_stack_cap_unwind` without re-dropping it.
+                inst_ir1(mut out, fe, "  %sctag_~0 = getelementptr i8, ptr %sccur_~0, i64 1", mid)
+                inst_ir3(mut out, fe, "  store ptr %sctag_~0, ptr ~1, align ~2", mid, hd, pals)
+            } else {
+                inst_ir3(mut out, fe, "  store ptr %scnxt_~0, ptr ~1, align ~2", mid, hd, pals)
+            }
+            if wide {
+                inst_ir2(mut out, fe, "  %scvpp_~0 = getelementptr inbounds i8, ptr %sccur_~0, i64 ~1", mid, pals)
+                inst_ir2(mut out, fe, "  %scvp_~0 = load ptr, ptr %scvpp_~0, align ~1", mid, pals)
+            } else {
+                inst_ir2(mut out, fe, "  %scvp_~0 = getelementptr inbounds i8, ptr %sccur_~0, i64 ~1", mid, ir_id("", val_off))
+            }
+            glue_drop(mut out, mut fe, c, m, mut memo, sc.ty, "%scvp_$m_id")?
+            if has_unwind {
+                inst_ir3(mut out, fe, "  store ptr %scnxt_~0, ptr ~1, align ~2", mid, hd, pals)
+            }
+            inst_ir1(mut out, fe, "  call void @free(ptr %sccur_~0)", mid)
+            fe.looped = true
+            inst_ir1(mut out, fe, "  br label %scloop_~0", mid)
+            if sc.unwind_node is Option.Some(un) {
+                push_ir_label_id(mut out, "scunl_", m_id)
+                inst_ir3(mut out, fe, "  %scppp_~0 = getelementptr inbounds ~1, ptr ~2, i64 0, i32 1", mid, STACK_CAP_NODE_TY, un)
+                inst_ir2(mut out, fe, "  %scpp_~0 = load ptr, ptr %scppp_~0, align ~1", mid, pals)
+                inst_ir3(mut out, fe, "  %scun_~0 = load ptr, ptr ~1, align ~2", mid, un, pals)
+                inst_ir2(mut out, fe, "  store ptr %scun_~0, ptr %scpp_~0, align ~1", mid, pals)
+                inst_ir1(mut out, fe, "  %scuh_~0 = icmp ne ptr %scun_~0, null", mid)
+                inst_ir1(mut out, fe, "  br i1 %scuh_~0, label %scufix_~0, label %scend_~0", mid)
+                push_ir_label_id(mut out, "scufix_", m_id)
+                inst_ir2(mut out, fe, "  %scunpp_~0 = getelementptr inbounds ~1, ptr %scun_~0, i64 0, i32 1", mid, STACK_CAP_NODE_TY)
+                inst_ir2(mut out, fe, "  store ptr %scpp_~0, ptr %scunpp_~0, align ~1", mid, pals)
+                inst_ir1(mut out, fe, "  br label %scend_~0", mid)
+            }
+            push_ir_label_id(mut out, "scend_", m_id)
+        }
+    }
+}
+
+/// How a function closes its returns: every return block drops its own slots, or every return
+/// branches into one shared %ret_cleanup block that runs the drops once.
+pub enum RetEpilogue { Inline, Shared { slots: Vec<u32> } }
+
+/// One return block's branch into the shared epilogue: the block it comes from and the value it
+/// carries (empty for an sret return, whose value is already written).
+pub struct RetArm { pred: str, value: str }
+
+/// A function's return path: the epilogue it may share and the arms that feed it.
+pub struct RetEmit { plan: RetEpilogue = RetEpilogue.Inline, arms: Vec<RetArm> = Vec.new() }
+
+/// The slots a return block drops, in slot order: cleanup_slots read statically over the block's
+/// own end-of-block slot states.
+priv fn rc_block_end_states(ownership: FnOwnership, b: u64) -> Vec<SlotState> {
+    if b >= ownership.blocks.len() { return Vec.new() }
+    let st = ownership.blocks[b].entry.clone()
+    let insts = ownership.blocks[b].insts
+    for j in 0..insts.len() {
+        let ch = insts[j].changes
+        for k in 0..ch.len() {
+            let si = ch[k].slot.to_u64()
+            if si < st.len() { st[si] = ch[k].state }
+        }
+    }
+    st
+}
+
+pub fn return_drops(m: BirModule, mut memo: AbiMemo, c: FnCtx, b: u64) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.new()
+    let end_st = rc_block_end_states(c.ownership, b)
+    for j in 0..c.f.slots.len() {
+        let s = c.f.slots[j]
+        let si = s.id.to_u64()
+        if !dropped_at_return(s) || c.ownership.slots[si].borrowed || staged_def(c, s.id) is Option.Some { continue }
+        if !owns_buf(m, s.ty, mut memo) { continue }
+        let st = if si < end_st.len() { end_st[si] } else { SlotState.Maybe }
+        if st is SlotState.Uninit { continue }
+        ids.push(s.id)
+    }
+    ids
+}
+
+/// The epilogue a function may share: two or more returns that drop the same two or more slots run
+/// their cleanup once instead of K times. A return dropping a different set (one path moved a
+/// local, another did not) keeps its own drops, so no slot is dropped twice or leaked.
+pub fn return_epilogue(m: BirModule, mut memo: AbiMemo, c: FnCtx) -> RetEpilogue {
+    if c.ownership.slots.len() < c.f.slots.len() || c.ownership.blocks.len() != c.f.blocks.len() { return RetEpilogue.Inline }
+    let first: Option<Vec<u32>> = Option.None
+    let returns: u64 = 0
+    for b in 0..c.f.blocks.len() {
+        if !(c.f.blocks[b].term is BirTerminator.Return) { continue }
+        returns = returns + 1
+        let ids = return_drops(m, mut memo, c, b)
+        if ids.len() < 2 { return RetEpilogue.Inline }
+        match first {
+            Option.None => first = Option.Some(ids)
+            Option.Some(seen) => if !same_slots(seen, ids) { return RetEpilogue.Inline }
+        }
+    }
+    match first {
+        Option.Some(ids) => if returns >= 2 { RetEpilogue.Shared { slots: ids } } else { RetEpilogue.Inline }
+        Option.None => RetEpilogue.Inline
+    }
+}
+
+priv fn same_slots(a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Close one return carrying $value of type $ty (empty for an sret return, which ends ret void):
+/// its own drops and ret, or a branch into the shared epilogue. The arm block is the one predecessor
+/// its phi may name: a step charge, check exit or string push before the return splits "bb_N".
+pub fn push_return(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, pred: str, value: str, ty: str, mut ret: RetEmit) fails { BodyGap } {
+    if ret.plan is RetEpilogue.Inline {
+        cleanup_slots(mut out, mut fe, c, m, mut memo)?
+        if ty == "" { inst_push(mut out, fe, "  ret void") } else { inst_ir2(mut out, fe, "  ret ~0 ~1", ty, value) }
+    } else {
+        let arm: str = "ret_arm_$pred"
+        push_ir_br(mut out, fe, arm)
+        push_ir_label(mut out, arm)
+        if ty != "" { ret.arms.push(RetArm { pred: arm.clone(), value: value.clone() }) }
+        push_ir_br(mut out, fe, "ret_cleanup")
+    }
+}
+
+/// One phi over the arms, carrying the return value into the shared epilogue in registers.
+priv fn push_ret_phi(mut out: str, mut fe: FnEmitter, ty: str, ret: RetEmit) -> str {
+    let phi: str = ""
+    for a in ret.arms {
+        if phi != "" { phi.push(", ") }
+        phi.push("[ "); phi.push(a.value); phi.push(", %"); phi.push(a.pred); phi.push(" ]")
+    }
+    let n = fresh_tmp(mut fe)
+    let retc = ir_id("%retc_", n)
+    inst_ir3(mut out, fe, "  ~0 = phi ~1 ~2", retc, ty, phi)
+    retc
+}
+
+/// Emit the shared %ret_cleanup block: the phi, the drops every return would have emitted, and the
+/// one ret. The slot state makes cleanup_slots drop exactly the shared set, nothing else.
+pub fn push_return_epilogue(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ret: RetEmit) fails { BodyGap } {
+    let ids: Vec<u32> = match ret.plan {
+        RetEpilogue.Shared { slots } => slots.clone()
+        RetEpilogue.Inline => return
+    }
+    out.push("ret_cleanup:\n")
+    let value: str = ""
+    match c.abi.ret {
+        RetAbi.Coerced => { value = push_ret_phi(mut out, mut fe, WORD_PAIR_TY, ret) }
+        RetAbi.Scalar { value: av } => { let llvm_ty = llvm_value_ty(av); value = push_ret_phi(mut out, mut fe, llvm_ty, ret) }
+        RetAbi.Sret { .. } => ()
+    }
+    let st: Vec<SlotState> = Vec.new()
+    for i in 0..c.f.slots.len() { st.push(SlotState.Uninit) }
+    for s in ids { st[s.to_u64()] = SlotState.Init }
+    fe.states = st
+    cleanup_slots(mut out, mut fe, c, m, mut memo)?
+    match c.abi.ret {
+        RetAbi.Coerced => inst_ir1(mut out, fe, "  ret { i64, i64 } ~0", value)
+        RetAbi.Scalar { value: av } => { let llvm_ty = llvm_value_ty(av); inst_ir2(mut out, fe, "  ret ~0 ~1", llvm_ty, value) }
+        RetAbi.Sret { .. } => inst_push(mut out, fe, "  ret void")
+    }
+}
+
+pub fn moving(fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: AbiMemo, r: u32) -> bool {
+    if !owns_buf(m, body_reg_ty(c, r), mut memo) || c.ownership.regs[r.to_u64()].borrowed { return false }
+    let Option.Some((bi, ii)) = inst_ownership_pos(c, fe) else { return false }
+    has_index(c.ownership.blocks[bi].insts[ii].single_use_dead, r)
+}
+
+pub fn mark_move(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, r: u32) {
+    fe.moved.push(r)
+    if c.ownership.regs[r.to_u64()].needs_zero { zero_value(mut out, fe, c, m, mut memo, body_reg_ty(c, r), "%areg_$r", ValueStorage.Register) }
+}
+
+pub fn finish_copy(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, src: u32, ptr: str, movable: CopyMode) fails { BodyGap } {
+    if movable is CopyMode.Move && moving(fe, c, m, mut memo.abi, src) { mark_move(mut out, mut fe, c, m, mut memo, src) }
+    else { glue_retain(mut out, mut fe, c, m, mut memo, body_reg_ty(c, src), ptr)? }
+}
+
+pub fn init_value(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, src: u32, ptr: str, movable: CopyMode) fails { BodyGap } {
+    push_store(mut out, mut fe, c, m, mut memo, src, ptr)?
+    finish_copy(mut out, mut fe, c, m, mut memo, src, ptr, movable)?
+}
+
+/// Deep-copy-safe overwrite of `dst_ptr` from register `src`: when copying (not moving) over an
+/// existing owned value, clones `src` into an entry-block staging cell BEFORE dropping `dst_ptr`
+/// so `src` stays intact and self-borrowing assignments (e.g. `x = x.field`) never use-after-free.
+/// `ReplaceSrc.Move` is unconditional (see `ReplaceSrc`).
+priv fn replace_value(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, src: u32, dst_ptr: str, old: ReplaceOld, mode: ReplaceSrc) fails { BodyGap } {
+    if !owns_buf(m, ty, mut memo.abi) {
+        push_store(mut out, mut fe, c, m, mut memo, src, dst_ptr)?
+    } else {
+        match (old, mode) {
+            (ReplaceOld.Drop, ReplaceSrc.Move) => {
+                glue_drop(mut out, mut fe, c, m, mut memo, ty, dst_ptr)?
+                push_store(mut out, mut fe, c, m, mut memo, src, dst_ptr)?
+                mark_move(mut out, mut fe, c, m, mut memo, src)
+            }
+            (ReplaceOld.Uninit, ReplaceSrc.Move) => {
+                push_store(mut out, mut fe, c, m, mut memo, src, dst_ptr)?
+                mark_move(mut out, mut fe, c, m, mut memo, src)
+            }
+            (ReplaceOld.Uninit, ReplaceSrc.Clone) => {
+                push_store(mut out, mut fe, c, m, mut memo, src, dst_ptr)?
+                glue_retain(mut out, mut fe, c, m, mut memo, ty, dst_ptr)?
+            }
+            (ReplaceOld.Drop, ReplaceSrc.Clone) => {
+                let n = fresh_tmp(mut fe)
+                let (lty, al): (str, u64) = stored_ty_align(m, mut memo, ty)
+                let sa = type_size_align(m, mut memo.abi, ty)
+                let tmp = "%rpl_$n"
+                c_push_entry_alloca(mut fe, tmp, lty, al)
+                push_store(mut out, mut fe, c, m, mut memo, src, tmp)?
+                glue_retain(mut out, mut fe, c, m, mut memo, ty, tmp)?
+                glue_drop(mut out, mut fe, c, m, mut memo, ty, dst_ptr)?
+                push_memcpy(mut out, fe, dst_ptr, sa.align, tmp, sa.align, sa.size)
+            }
+        }
+    }
+}
+
+/// The generated op selects the load, never a last-use query. Loan effects have no
+/// machine instruction. Other families must reach their own lowering, not a no-op.
+/// A projected Take leaves its root occupied: the solver drops the remaining fields.
+pub fn push_ownership_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, op: OwnershipOp) fails { BodyGap } {
+    match op {
+        OwnershipOp.Read { dst, access, loan: _ } => push_place_load(mut out, mut fe, c, m, mut memo, dst, access_place(access), false)?
+        OwnershipOp.Copy { dst, access } => { let retain = owns_buf(m, body_reg_ty(c, dst), mut memo.abi); push_place_load(mut out, mut fe, c, m, mut memo, dst, access_place(access), retain)? }
+        OwnershipOp.Take { dst, access } => match access {
+            BirMem.Root { at } => if at.projections.len() == 0 { push_take_slot(mut out, fe, c, m, mut memo, dst, at.root)? } else {
+                invalidate_union_caps(mut out, fe, at)
+                let (ptr, ty, compact) = walk_storage(mut out, mut fe, c, m, mut memo, at, false)?
+                if compact is .Some(count) {
+                    copy_c_words(mut out, mut fe, CWordCopy.Load, count, ptr, ir_id("%areg_", dst.to_u64()))
+                    return
+                }
+                if place_has_union_field(at) { push_frozen_load(mut out, mut fe, c, m, mut memo, dst, ptr)? }
+                else { push_load(mut out, fe, c, m, mut memo, dst, ptr)? }
+                if owns_buf(m, ty, mut memo.abi) { zero_value(mut out, fe, c, m, mut memo, ty, ptr, ValueStorage.Slot) }
+            }
+            _ => fail BodyGap { reason: "take requires a whole slot" }
+        }
+        OwnershipOp.Lend { loan: _, access, kind: _, parent: _ } => invalidate_union_caps(mut out, fe, access_place(access))
+        OwnershipOp.LendValue { loan: _, src: _, parent: _ } | OwnershipOp.End { loan: _ } => ()
+        _ => fail BodyGap { reason: "not an ownership load or loan" }
+    }
+}
+
+/// A partial owner has one unconditional Drop per remaining field. Its root flag
+/// stays occupied until the solver's last field drop empties the counted root.
+pub fn push_solved_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, op: OwnershipOp) fails { BodyGap } {
+    match op {
+        OwnershipOp.Fill { access, src } if staged_whole(c, access_place(access)) => {
+            invalidate_union_caps(mut out, fe, access_place(access))
+            fe.moved.push(operand_reg(src))
+        }
+        OwnershipOp.Drop { access, .. } if staged_whole(c, access_place(access)) => invalidate_union_caps(mut out, fe, access_place(access))
+        OwnershipOp.CopyReg { dst, src } => push_copy(mut out, mut fe, c, m, mut memo, dst, operand_reg(src), src is BirValueUse.Acquire)?
+        OwnershipOp.Fill { access, src } | OwnershipOp.Replace { access, src } => {
+            let place = access_place(access)
+            invalidate_union_caps(mut out, fe, place)
+            if op is OwnershipOp.Fill && place.projections.len() == 0 && fe.frame.slots[place.root.to_u64()] is SlotStorage.IndirectPtr {
+                let sreg = operand_reg(src)
+                if (src is BirValueUse.Inspect || !owns_buf_or_unknown(m, c.f.slots[place.root.to_u64()].ty, mut memo.abi)) && reg_borrow_place_slot(fe, sreg) is Option.Some(value) && value == place.root { return }
+                fail BodyGap { reason: "non-borrow fill into indirect borrowed pointer slot" }
+            }
+            let (ptr, ty, compact) = walk_storage(mut out, mut fe, c, m, mut memo, place, true)?
+            let r = operand_reg(src)
+            if compact is .Some(count) {
+                copy_c_words(mut out, mut fe, CWordCopy.Store, count, ptr, ir_id("%areg_", r.to_u64()))
+                return
+            }
+            let is_replace = op is OwnershipOp.Replace
+            match src {
+                BirValueUse.Acquire | BirValueUse.Consume => replace_value(mut out, mut fe, c, m, mut memo, ty, r, ptr, if is_replace { ReplaceOld.Drop } else { ReplaceOld.Uninit }, if src is BirValueUse.Consume { ReplaceSrc.Move } else { ReplaceSrc.Clone })?
+                BirValueUse.Inspect => {
+                    if is_replace { glue_drop(mut out, mut fe, c, m, mut memo, ty, ptr)? }
+                    push_store(mut out, mut fe, c, m, mut memo, r, ptr)?
+                }
+            }
+            if (place_has_union_field(place) || place_targets_union_slice(fe, place)) && ty_may_have_padding(m, mut memo.abi, ty, 0) {
+                let sa = type_size_align(m, mut memo.abi, ty)
+                if sa.size > 0 { push_frozen_copy(mut out, mut fe, ptr, sa.align, ptr, sa.align, sa.size) }
+            }
+            if c.f.slots[place.root.to_u64()].guarded { push_ir_store(mut out, fe, "i1", "true", ir_id("%full_", place.root.to_u64()), 1) }
+        }
+        OwnershipOp.Drop { access, flag } => {
+            let place = access_place(access)
+            invalidate_union_caps(mut out, fe, place)
+            let id = place.root
+            let slot = c.f.slots[id.to_u64()]
+            if place.projections.len() != 0 {
+                if flag is Option.Some { fail BodyGap { reason: "projected drop flag" } }
+                let (ptr, ty) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
+                glue_drop(mut out, mut fe, c, m, mut memo, ty, ptr)?
+                if owns_buf(m, ty, mut memo.abi) { zero_value(mut out, fe, c, m, mut memo, ty, ptr, ValueStorage.Slot) }
+            } else if slot.ownership is BirSlotOwn.Lexical {
+                let ptr = slot_ptr(fe, id)?
+                let guarded = flag is Option.Some
+                let n = if guarded { fresh_tmp(mut fe) } else { 0 }
+                if guarded {
+                    let full = ir_id("%full_", id.to_u64())
+                    let occupied = ir_id("%occupied_", n)
+                    let destroy = ir_id("destroy_", n)
+                    let empty = ir_id("empty_", n)
+                    push_ir_load(mut out, fe, occupied, "i1", full, 1)
+                    push_ir_cond_br(mut out, fe, occupied, destroy, empty)
+                    push_ir_label(mut out, destroy)
+                }
+                glue_drop(mut out, mut fe, c, m, mut memo, slot.ty, ptr)?
+                if slot.guarded {
+                    let full = ir_id("%full_", id.to_u64())
+                    push_ir_store(mut out, fe, "i1", "false", full, 1)
+                }
+                if guarded {
+                    let empty = ir_id("empty_", n)
+                    push_ir_br(mut out, fe, empty)
+                    push_ir_label(mut out, empty)
+                }
+            } else { drop_slot(mut out, mut fe, c, m, mut memo, id, DropStorage.Clear)? }
+        }
+        OwnershipOp.DropValue { src } => {
+            if src is BirValueUse.Inspect { fail BodyGap { reason: "drop value requires an owning use" } }
+            let r = operand_reg(src)
+            if owns_buf(m, body_reg_ty(c, r), mut memo.abi) {
+                drop_reg(mut out, mut fe, c, m, mut memo, r)?
+                fe.moved.push(r)
+            }
+        }
+        _ => push_ownership_load(mut out, mut fe, c, m, mut memo, op)?
+    }
+}

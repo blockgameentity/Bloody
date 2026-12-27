@@ -1,0 +1,266 @@
+namespace blood.own;
+
+pub struct RpoCfg {
+    order: Vec<blood.cfg.BlockId>
+    rpo_index: Vec<u32>
+    reached: Vec<bool>
+    preds: Vec<Vec<blood.cfg.BlockId>>
+    succs: Vec<Vec<blood.cfg.BlockId>>
+    op_block: Vec<blood.cfg.BlockId>
+    use_consumer: Vec<blood.cfg.OpId>
+}
+pub struct LiveValSlabs {
+    num_locals: u32
+    num_temps: u32
+    word_stride: u32
+    entry_words: Vec<u64>
+    exit_words: Vec<u64>
+    after_op_dead_use: Vec<bool>
+}
+/// One linear failure type refusal recorded by `mode_admit_fails`.
+pub struct LinearError { site: blood.Site, slot: Option<blood.SlotPath> = Option<blood.SlotPath>.None }
+
+pub struct ModeResult {
+    rpo: RpoCfg
+    /// Reachable blocks that lie on a cycle, including self-loops.
+    cyclic: Vec<bool>
+    live_val: LiveValSlabs
+    temp_val_id: Vec<ValId>
+    local_val_id: Vec<Option<ValId>>
+    /// Each temp's settled mode: never `Conflict`, which the solve refuses.
+    temp_mode: Vec<ValMode>
+    local_storage: Vec<StorageMode>
+    releases: Vec<blood.Release>
+    op_arena_stack: Vec<Vec<blood.cfg.BlockId>>
+    term_arena_stack: Vec<Vec<blood.cfg.BlockId>>
+    /// Temps naming constant data (a `const` or a text literal): a borrow of one never dies.
+    const_temps: Vec<bool>
+    /// Where the body declares or raises a linear error: the rules reject each (`fails { E }`
+    /// needs `E: std.Discard`).
+    linear_errors: Vec<LinearError> = []
+}
+
+priv fn mode_bad(site: blood.Site) -> blood.Unsupported {
+    blood.Unsupported { site, feature: blood.Feature.Construct { what: blood.Construct.Malformed } }
+}
+priv fn own_put<I: blood.Ordinal, V>(mut col: blood.Column<I, V>, id: I, move value: V, site: blood.Site) fails { blood.Unsupported } {
+    try { blood.put(mut col, id, move value)? } catch { NotFound {} => fail mode_bad(site) }
+}
+@derive(Copy)
+priv enum SpanDir { Forward, Reverse }
+priv fn own_span_site(span: Option<u32>) -> blood.Site { match span { Option.Some(value) => blood.Site.Expr { id: value }, Option.None => blood.Site.Whole } }
+priv fn own_block_span(g: blood.cfg.Cfg, bi: u64, dir: SpanDir) -> Option<u32> {
+    if bi >= g.blocks.rows.len() { return Option.None }
+    let blk = g.blocks.rows[bi]
+    if dir is SpanDir.Reverse {
+        if blk.term_span is Option.Some(value) { return Option.Some(value) }
+        return for d in 0..blk.ops.len() { if g.op_span(blk.ops[blk.ops.len() - 1 - d]) is Option.Some(value) { break Option.Some(value) } } else { Option<u32>.None }
+    }
+    for op in blk.ops { if g.op_span(op) is Option.Some(value) { return Option.Some(value) } }
+    blk.term_span
+}
+priv fn own_body_span(g: blood.cfg.Cfg) -> Option<u32> {
+    let entry = blood.Ordinal.index(g.entry)
+    if own_block_span(g, entry, SpanDir.Forward) is Option.Some(value) { return Option.Some(value) }
+    for bi in 0..g.blocks.rows.len() { if bi != entry && own_block_span(g, bi, SpanDir.Forward) is Option.Some(value) { return Option.Some(value) } }
+    for i in 0..g.spans.rows.len() { if g.spans.rows[i] is Option.Some(value) { return Option.Some(value) } }
+    Option.None
+}
+priv fn own_nearest_block_span(g: blood.cfg.Cfg, bi: u64, dir: SpanDir) -> Option<u32> {
+    if own_block_span(g, bi, dir) is Option.Some(value) { return Option.Some(value) }
+    if bi < g.blocks.rows.len() {
+        let bid: blood.cfg.BlockId = blood.Ordinal.of(bi)
+        for pi in 0..g.blocks.rows.len() { if pi != bi && blood.cfg.term_targets(g.blocks.rows[pi].term).contains(bid) && own_block_span(g, pi, SpanDir.Reverse) is Option.Some(value) { return Option.Some(value) } }
+        for to in blood.cfg.term_targets(g.blocks.rows[bi].term) { let si = blood.Ordinal.index(to); if si != bi && own_block_span(g, si, SpanDir.Forward) is Option.Some(value) { return Option.Some(value) } }
+    }
+    own_body_span(g)
+}
+priv fn own_op_fallback_span(g: blood.cfg.Cfg, op: blood.cfg.OpId) -> Option<u32> {
+    if g.op_span(op) is Option.Some(value) { return Option.Some(value) }
+    for bi in 0..g.blocks.rows.len() {
+        let ops = g.blocks.rows[bi].ops
+        for pos in 0..ops.len() {
+            if ops[pos] != op { continue }
+            for d in 0..pos { if g.op_span(ops[pos - 1 - d]) is Option.Some(value) { return Option.Some(value) } }
+            for k2 in (pos + 1)..ops.len() { if g.op_span(ops[k2]) is Option.Some(value) { return Option.Some(value) } }
+            return own_nearest_block_span(g, bi, SpanDir.Reverse)
+        }
+    }
+    own_body_span(g)
+}
+/// Fill missing op/terminator spans in O(ops + blocks) so ownership refusals keep a real `Site.Expr`.
+priv fn own_backfill_spans(mut g: blood.cfg.Cfg) fails { blood.Unsupported } {
+    let nops = g.ops.rows.len(); let nblk = g.blocks.rows.len()
+    let need_op = g.spans.rows.len() < nops || (for i in 0..nops { if g.spans.rows[i] is Option.None { break true } } else { false })
+    let need_term = for b in 0..nblk { if g.blocks.rows[b].term_span is Option.None { break true } } else { false }
+    if !need_op && !need_term { return }
+    let Option.Some(body_sp) = own_body_span(g) else { return }
+    let filled: Vec<Option<u32>> = [g.op_span(blood.Ordinal.of(i)) for i in 0..nops]
+    let terms: Vec<Option<u32>> = [g.blocks.rows[b].term_span for b in 0..nblk]
+    for b in 0..nblk {
+        let ops = g.blocks.rows[b].ops; let last: Option<u32> = Option.None
+        for op in ops { let oi = blood.Ordinal.index(op); if oi < nops { if filled[oi] is Option.Some { last = filled[oi] } else if last is Option.Some { filled[oi] = last } } }
+        let next: Option<u32> = terms[b]
+        for d in 0..ops.len() { let oi = blood.Ordinal.index(ops[ops.len() - 1 - d]); if oi < nops { if filled[oi] is Option.Some { next = filled[oi] } else if next is Option.Some { filled[oi] = next } } }
+        if terms[b] is Option.None && last is Option.Some { terms[b] = last }
+    }
+    let pred_sp: Vec<Option<u32>> = Vec.filled(nblk, Option<u32>.None)
+    for b in 0..nblk {
+        if terms[b] is Option.Some { for to in blood.cfg.term_targets(g.blocks.rows[b].term) { let si = blood.Ordinal.index(to); if si < nblk && si != b && pred_sp[si] is Option.None { pred_sp[si] = terms[b] } } }
+    }
+    for b in 0..nblk {
+        if terms[b] is Option.Some { continue }
+        let succ_sp: Option<u32> = for to in blood.cfg.term_targets(g.blocks.rows[b].term) { let si = blood.Ordinal.index(to); if si < nblk && si != b && own_block_span(g, si, SpanDir.Forward) is Option.Some(value) { break Option.Some(value) } } else { Option<u32>.None }
+        let sp = Option<u32>.Some(pred_sp[b] ?? (succ_sp ?? body_sp))
+        terms[b] = sp
+        for op in g.blocks.rows[b].ops { let oi = blood.Ordinal.index(op); if oi < nops && filled[oi] is Option.None { filled[oi] = sp } }
+    }
+    if need_op { let cols = blood.Column.new<blood.cfg.OpId, Option<u32>>(); for i in 0..nops { cols.append(Option<u32>.Some(filled[i] ?? body_sp)) }; g.spans = cols }
+    if need_term {
+        for b in 0..nblk {
+            if g.blocks.rows[b].term_span is Option.None {
+                let blk = g.blocks.rows[b].clone()
+                let sp = Option<u32>.Some { value: terms[b] ?? body_sp }
+                blk.term_span = sp
+                own_put(mut g.blocks, blood.Ordinal.of(b), move blk, own_span_site(sp))?
+            }
+        }
+    }
+}
+/// Where a point of the body is in the source: its op or terminator, else the nearest spanned neighbor.
+priv fn own_point_site(g: blood.cfg.Cfg, at: blood.cfg.Point) -> blood.Site {
+    match at {
+        blood.cfg.Point.BeforeOp { op } | blood.cfg.Point.AfterOp { op } => own_span_site(own_op_fallback_span(g, op))
+        blood.cfg.Point.BlockEntry { block } => own_span_site(own_nearest_block_span(g, blood.Ordinal.index(block), SpanDir.Forward))
+        blood.cfg.Point.BeforeTerm { block } => own_span_site(own_nearest_block_span(g, blood.Ordinal.index(block), SpanDir.Reverse))
+    }
+}
+/// The most chained cuts `mode_cut_source` follows to the slice they are cut from.
+priv const MODE_CUT_DEPTH: u64 = 16
+
+/// The locals that lend rather than own: borrowed non-parameter locals. Live frees one leaf by
+/// leaf, never as a whole enum, and the plan makes it a lending slot (`LendingTemp`) unless a
+/// register stored into it owns its value; then the plan drops each enum whose variant is not
+/// known whole (`plan_whole_enum_drops`).
+priv fn mode_lending_locals(g: blood.cfg.Cfg, mode: ModeResult) -> Vec<bool> {
+    let pc = g.header.param_count.to_u64()
+    [i >= pc && mode.local_storage[i] is StorageMode.Borrowed for i in 0..mode.local_storage.len()]
+}
+
+/// Temps that borrow their lender's value in place: an `Op.Read` with `Release.Read` (not a
+/// written `.copy()`) or a borrowed `BufGet`. Such a temp owns nothing it frees.
+priv fn mode_in_place_temps(g: blood.cfg.Cfg, domains: BodyDomains, mode: ModeResult) -> Vec<bool> {
+    let temp_in_place = Vec.filled(g.temps.rows.len(), false)
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Read { dst, site } => {
+                let ui = blood.Ordinal.index(site)
+                if mode.releases[ui] == blood.Release.Read && g.uses.rows[ui].how != blood.cfg.Use.Copy {
+                    temp_in_place[blood.Ordinal.index(dst)] = true
+                }
+            }
+            blood.cfg.Op.Intrinsic { dst, row: blood.intrinsics.IntrinsicId.BufGet } => {
+                if domains_buf_holder(domains, blood.Ordinal.of(oi)) is Option.None {
+                    temp_in_place[blood.Ordinal.index(dst)] = true
+                }
+            }
+            _ => ()
+        }
+    }
+    temp_in_place
+}
+
+@inline
+priv fn mode_has_borrowed_local(g: blood.cfg.Cfg, mode: ModeResult) -> bool {
+    let nl = mode.local_storage.len()
+    let pc = g.header.param_count.to_u64()
+    if pc >= nl { return false }
+    for i in pc..nl {
+        if mode.local_storage[i] is StorageMode.Borrowed { return true }
+    }
+    false
+}
+
+/// Non-parameter `StorageMode.Borrowed` locals whose every definition borrows in place (`Op.Read`
+/// with `Release.Read`, borrowed `BufGet`, or non-moving `Op.Bind`) rather than constructing or
+/// receiving an owned value such as an `Op.Make` of a reference-holding linear bits struct.
+priv fn mode_in_place_borrow_locals(g: blood.cfg.Cfg, domains: BodyDomains, mode: ModeResult) -> Vec<bool> {
+    if !mode_has_borrowed_local(g, mode) { return Vec.filled(mode.local_storage.len(), false) }
+    mode_in_place_locals_of(g, mode, mode_in_place_temps(g, domains, mode))
+}
+
+@derive(Copy)
+priv enum LocalWriteState { Unwritten, InPlace, Owned }
+@inline
+priv fn LocalWriteState.record(state: LocalWriteState, in_place: bool) -> LocalWriteState {
+    if !in_place { LocalWriteState.Owned } else if state is .Unwritten { LocalWriteState.InPlace } else { state }
+}
+
+/// `mode_in_place_borrow_locals` given `mode_in_place_temps` already worked out.
+priv fn mode_in_place_locals_of(g: blood.cfg.Cfg, mode: ModeResult, temp_in_place: Vec<bool>) -> Vec<bool> {
+    let nl = mode.local_storage.len()
+    if !mode_has_borrowed_local(g, mode) { return Vec.filled(nl, false) }
+    let pc = g.header.param_count.to_u64()
+    let writes = Vec.filled(nl, LocalWriteState.Unwritten)
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Fill { dst, src } => {
+                let pi = blood.Ordinal.index(dst)
+                if g.places.rows[pi].root is blood.cfg.Root.Local { local } {
+                    let li = blood.Ordinal.index(local)
+                    let in_place = g.places.rows[pi].steps.len() == 0 && temp_in_place[blood.Ordinal.index(src)]
+                    writes[li] = writes[li].record(in_place)
+                }
+            }
+            blood.cfg.Op.Bind { local, site } => {
+                let li = blood.Ordinal.index(local)
+                writes[li] = writes[li].record(!mode_bind_moves(g, mode.temp_mode, site))
+            }
+            _ => ()
+        }
+    }
+    [i >= pc && (mode.local_storage[i] is StorageMode.Borrowed) && (writes[i] is LocalWriteState.InPlace) for i in 0..nl]
+}
+/// What a local's settled storage says of the value it holds: lent when it holds borrows.
+pub fn StorageMode.value(s: StorageMode) -> ValMode {
+    match s {
+        StorageMode.Static => ValMode.Static
+        StorageMode.Borrowed | StorageMode.OwnedLending => ValMode.Lent
+        StorageMode.Owned => ValMode.Own
+    }
+}
+/// A root's settled mode: a local's through its storage, a temp's own, the arena lent.
+priv fn mode_root_mode(m: ModeResult, root: blood.cfg.Root) -> ValMode {
+    match root {
+        blood.cfg.Root.Local { local } => m.local_storage[blood.Ordinal.index(local)].value()
+        blood.cfg.Root.Temp { temp } => m.temp_mode[blood.Ordinal.index(temp)]
+        blood.cfg.Root.Arena => ValMode.Lent
+    }
+}
+@inline
+priv fn mode_mark_local_root(mut out: Vec<bool>, root: blood.cfg.Root) {
+    if root is blood.cfg.Root.Local { local } && blood.Ordinal.index(local) < out.len() { out[blood.Ordinal.index(local)] = true }
+}
+/// Locals a projected store or a `mut` use changes in place (`let q = p; q.b = 99`). Such a
+/// local never lends: `verify_bir_own` lets a lending slot take only whole-slot stores of values
+/// it does not own (`own_lending_bind`), so its bind copies instead.
+priv fn mode_written_in_place(g: blood.cfg.Cfg) -> Vec<bool> {
+    let out = Vec.filled(g.locals.rows.len(), false)
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Fill { dst, .. } = g.ops.rows[oi] else { continue }
+        let pi = blood.Ordinal.index(dst)
+        if g.places.rows[pi].steps.len() != 0 { mode_mark_local_root(mut out, g.places.rows[pi].root) }
+    }
+    for ui in 0..g.uses.rows.len() {
+        if g.uses.rows[ui].how is blood.cfg.Use.Mut {
+            let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+            mode_mark_local_root(mut out, g.places.rows[pi].root)
+        }
+    }
+    out
+}
+
+/// Non-zero `Unsupported.rule` wire code for `ValMode.Conflict` (a temp or local joining lent
+/// and owned values), disjoint from `PartialGap` (`1..=7` in the low byte) and
+/// `blood.BIR_OWN_RULE_BASE` (`101..=114`).
+priv const MODE_CONFLICT_RULE: u32 = 200u32

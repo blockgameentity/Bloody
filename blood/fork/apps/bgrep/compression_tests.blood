@@ -1,0 +1,1568 @@
+/// Archive decoding, streaming, external tools and compressed search.
+namespace bgrep
+
+/// Encodes `body` as a pure-Blood gzip member and writes it to `root/name`.
+priv fn archive_write_gz(root: str, name: str, body: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p: str = t_host_join(root, name)
+    std.sys.Fs.write(p, std.compress.gzip.compress(body))?
+    p.clone()
+}
+
+/// Encodes `body` as a pure-Blood zstd frame and writes it to `root/name`.
+priv fn archive_write_zst(root: str, name: str, body: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p: str = t_host_join(root, name)
+    std.sys.Fs.write(p, std.compress.zstd.compress(body))?
+    p.clone()
+}
+
+/// Formats `"path":{"text":<json-escaped path>}` via `std.json.push_str`, matching `output.blood`.
+priv fn archive_json_path(path: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("\"path\":{\"text\":")
+    std.json.push_str(mut b, path)
+    b.push_str("}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Runs `tool flags -- src` with stdout captured into `out_path`; whether it succeeded.
+priv fn compress_with(tool: str, flags: [str], src: str, out_path: str) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(tool)
+    for a in flags { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, src)
+    cmd.stdout = std.sys.Stream.File { path: out_path.clone() }
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        match out.status {
+            std.sys.Exit.Code { code } => { assert code == 0; true },
+            _ => { assert false; false },
+        }
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false,
+        std.sys.IoError { .. } => { assert false; false },
+    }
+}
+
+/// Searches `paths` in order through one [[Ctx]], as `main` does for explicit roots.
+priv fn archive_zip_seq(paths: Vec<str>, argv: [str]) -> (bool, str) needs { std.os.Libc, std.sys.Process } fails { Fault, regex.Refused, std.os.Errno, NotFound } {
+    let opts: Options = t_opts(argv)?
+    let e: Engine = Engine.new(opts)?
+    let color: bool = opts.color is std.sys.ColorMode.Always
+    let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ctx: Ctx = Ctx.new(opts.before, opts.after)
+    let matched: bool = false
+    for i in 0..paths.len() {
+        let hit: FileHit = search_compressed_path(paths[i], opts, e, color, file_shape(opts), mut sink, mut ctx, SinkMode.Buffer)?
+        if hit.matched { matched = true }
+    }
+    (matched, std.text.from_utf8_lossy(sink.view_of()))
+}
+
+/// Counts NUL bytes, so a raw binary dump cannot pass for text.
+priv fn count_nuls(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len { if s.byte(i) == 0u8 { n = n + 1 } }
+    n
+}
+
+/// Runs a `-z` directory search through the live parallel walker: `(matched, had_error, stdout)`.
+priv fn search_archive_dir(root: str, argv: [str]) -> (bool, bool, str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { Fault, regex.Refused, std.os.Errno } {
+    let (res, out) = t_walk_result(root, argv)?
+    (res.matched, res.had_error, out)
+}
+
+/// One `-z` walk at `workers`, with the totals it accumulated. Two runs of the same tree differ
+/// only in `elapsed_ns`, which callers never compare: everything else is what the pool must keep
+/// identical however many workers split the directory.
+priv fn archive_dir_at(
+    root: str, argv: [str], workers: u64,
+) -> (ParDirOutcome, Totals, str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { Fault, regex.Refused, std.os.Errno } {
+    let opts: Options = t_opts(argv)?
+    let e: Engine = Engine.new(opts)?
+    let totals: Totals = Totals {}
+    let sink: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let ctx: Ctx = Ctx.new(opts.before, opts.after)
+    let excludes: Vec<walk.Glob> = walk_excludes(opts.globs)
+    let out: ParDirOutcome = par_search_dir(root, RootPrefix.Keep, .None, excludes.view_of(), opts, e, false, workers, SinkMode.Buffer, mut totals, mut sink, mut ctx)?
+    (out, totals, std.text.from_utf8_lossy(sink.view_of()))
+}
+
+/// `out`'s lines sorted, so an unsorted (`-j > 1`) run's batch interleaving can be compared with
+/// `-j 1`: the default `--sort=none` stream promises the same lines, never one arrival order.
+priv fn archive_lines_eq(a: str, b: str) -> bool {
+    let x: Vec<str> = a.split("\n")
+    let y: Vec<str> = b.split("\n")
+    x.sort_by(|p: str, q: str| -> std.Ordering { p.cmp(q) })
+    y.sort_by(|p: str, q: str| -> std.Ordering { p.cmp(q) })
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if x[i] != y[i] { return false } }
+    true
+}
+
+/// Writes `body` twice: `name.gz` as a gzip member and `name.zst` as a zstd frame.
+priv fn archive_write_both(root: str, name: str, body: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _g: str = archive_write_gz(root, "${name}.gz", body)?
+    let _z: str = archive_write_zst(root, "${name}.zst", body)?
+    ()
+}
+
+test "-z and --search-zip parse in every spelling, and --no-search-zip turns it back off" {
+    assert (t_opts(["-z", "needle"])?).search_zip
+    assert (t_opts(["--search-zip", "needle"])?).search_zip
+    assert !(t_opts(["needle"])?).search_zip
+    // Last flag wins, like every other bgrep boolean pair.
+    assert !(t_opts(["-z", "--no-search-zip", "needle"])?).search_zip
+    assert (t_opts(["--no-search-zip", "-z", "needle"])?).search_zip
+    assert help_text().contains("--search-zip")
+    assert VERSION_TEXT == "bgrep ${VERSION_TRIPLE}"
+}
+
+test "-z decodes gzip and zstd into the plain slice search (explicit roots)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zw-exp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let body: Vec<u8> = std.bytes.of_str("needle in gz\nsecond needle line\nplain\n")
+        let gz: str = archive_write_gz(root, "a.txt.gz", body.view_of())?
+        let zst: str = archive_write_zst(root, "a.txt.zst", body.view_of())?
+
+        let (hg, outg) = t_zip(gz, ["-z", "needle"])?
+        assert hg.matched && hg.matched_lines == 2
+        assert outg == "$gz:needle in gz\n$gz:second needle line\n"
+
+        let (hz, outz) = t_zip(zst, ["-z", "needle"])?
+        assert hz.matched && hz.matched_lines == 2
+        assert outz == "$zst:needle in gz\n$zst:second needle line\n"
+
+        // `-c` and `-l` and `--json` ride the same slice matcher, so they need no `-z` knowledge.
+        let (hc, outc) = t_zip(gz, ["-z", "-c", "needle"])?
+        assert hc.matched && outc == "$gz:2\n"
+        let (hl, outl) = t_zip(gz, ["-z", "-l", "needle"])?
+        assert hl.matched && outl == "$gz\n"
+        let (hj, outj) = t_zip(gz, ["-z", "--json", "needle"])?
+        assert hj.matched && hj.matches == 2
+        assert outj.contains(archive_json_path(gz))
+        assert outj.contains("needle in gz")
+        assert outj.contains("\"type\":\"match\"")
+    }
+}
+
+test "-z walks a directory: plain files pass through, gzip and zstd decode, -l and --json agree" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zw-dir")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let plain: str = t_text(root, "b_plain.txt", "needle plain\n")?
+        let src: str = t_text(root, "a_src.txt", "needle compressed\n")?
+        let comp_body: Vec<u8> = std.bytes.of_str("needle compressed\n")
+        let gz: str = archive_write_gz(root, "c_gz.txt.gz", comp_body.view_of())?
+        let zst: str = archive_write_zst(root, "d_zst.txt.zst", comp_body.view_of())?
+
+        let (matched, bad, out) = search_archive_dir(root, ["-z", "--sort", "path", "needle"])?
+        assert matched && !bad
+        assert out == "$src:needle compressed\n$plain:needle plain\n$gz:needle compressed\n$zst:needle compressed\n"
+
+        let (_m1, _b1, out_l) = search_archive_dir(root, ["-z", "-l", "--sort", "path", "needle"])?
+        assert out_l == "$src\n$plain\n$gz\n$zst\n"
+        let (_m2, _b2, out_c) = search_archive_dir(root, ["-z", "-c", "--sort", "path", "needle"])?
+        assert out_c == "$src:1\n$plain:1\n$gz:1\n$zst:1\n"
+        let (_m3, _b3, out_j) = search_archive_dir(root, ["-z", "--json", "--sort", "path", "needle"])?
+        assert out_j.contains(archive_json_path(gz))
+        assert out_j.contains("\"text\":\"needle compressed\\n\"")
+        // And the same tree without `-z` sees only the plain file's text.
+        let (_m4, _b4, out_off) = search_archive_dir(root, ["--sort", "path", "needle", "-g", "*.txt"])?
+        assert out_off == "$src:needle compressed\n$plain:needle plain\n"
+    }
+}
+
+// Issue #11: a flat directory of archives was ONE 64-file work item, so the pool started one
+// worker and `-j 1`, `-j 8` and `-j 16` all measured the same wall time. `-z` now splits a
+// directory's files at [[PAR_ZIP_BATCH_FILES]], and these tests hold every observable to the
+// single-threaded answer.
+test "-z fans a flat archive tree across workers with identical output and counts (issue #11)" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zw-par")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        // Eight names, each written as a gzip member and a zstd frame: 16 archives, two matching
+        // lines each, in ONE flat directory.
+        let k: u64 = 0
+        while k < 8 {
+            let body: Vec<u8> = std.bytes.of_str("needle one ${k}\nfiller ${k}\nneedle two ${k}\n")
+            archive_write_both(root, "w${k}", body.view_of())?
+            k += 1
+        }
+
+        // The fan-out rule itself: `-z` splits at [[PAR_ZIP_BATCH_FILES]] for both walkers, so a
+        // 16-archive directory is more work items than any test's worker count; a plain run keeps
+        // its plain batch sizes and this test could not observe the difference.
+        let zo: Options = t_opts(["-z", "needle"])?
+        let po: Options = t_opts(["needle"])?
+        assert walk_batch_files(zo, PAR_BATCH_FILES) == PAR_ZIP_BATCH_FILES
+        assert walk_batch_files(zo, SORT_BATCH_FILES) == PAR_ZIP_BATCH_FILES
+        assert walk_batch_files(po, PAR_BATCH_FILES) == PAR_BATCH_FILES
+        assert walk_batch_files(po, SORT_BATCH_FILES) == SORT_BATCH_FILES
+        assert 16u64 / PAR_ZIP_BATCH_FILES >= 8u64
+
+        // `--sort=path` is the deterministic order, so more workers must not move one byte.
+        let (s1, st1, sout1) = archive_dir_at(root, ["-z", "--sort", "path", "needle"], 1)?
+        let (s8, st8, sout8) = archive_dir_at(root, ["-z", "--sort", "path", "needle"], 8)?
+        assert s1.matched && !s1.had_error && s8.matched && !s8.had_error
+        assert sout8 == sout1
+        assert st1.searches == 16 && st8.searches == 16
+        assert st1.matched_files == 16 && st8.matched_files == 16
+        assert st1.lines == 32 && st8.lines == 32
+        assert st1.bytes > 0 && st1.bytes == st8.bytes
+        assert st1.matches == st8.matches
+        assert st1.bytes_printed == st8.bytes_printed
+
+        // The default `--sort=none` stream promises the same lines, never one arrival order.
+        let (u1, ut1, uout1) = archive_dir_at(root, ["-z", "needle"], 1)?
+        let (u8, ut8, uout8) = archive_dir_at(root, ["-z", "needle"], 8)?
+        assert u1.matched && !u1.had_error && u8.matched && !u8.had_error
+        assert archive_lines_eq(uout1, uout8)
+        assert ut1.searches == ut8.searches && ut1.matched_files == ut8.matched_files
+        assert ut1.lines == ut8.lines && ut1.bytes == ut8.bytes && ut1.matches == ut8.matches
+        assert ut1.bytes_printed == ut8.bytes_printed
+
+        // -l, -c, -m 1 and -q keep their own contract at either pool size.
+        let (l1, _lt1, lout1) = archive_dir_at(root, ["-z", "-l", "--sort", "path", "needle"], 1)?
+        let (l8, _lt8, lout8) = archive_dir_at(root, ["-z", "-l", "--sort", "path", "needle"], 8)?
+        assert l1.matched && l8.matched && lout8 == lout1
+        assert std.text.count(lout1, "\n") == 16
+
+        let (c1, ct1, cout1) = archive_dir_at(root, ["-z", "-c", "--sort", "path", "needle"], 1)?
+        let (c8, ct8, cout8) = archive_dir_at(root, ["-z", "-c", "--sort", "path", "needle"], 8)?
+        assert c1.matched && c8.matched && cout8 == cout1
+        assert std.text.count(cout1, "\n") == 16
+        assert ct1.lines == 32 && ct8.lines == 32
+
+        let (_m1, mt1, mout1) = archive_dir_at(root, ["-z", "-m", "1", "--sort", "path", "needle"], 1)?
+        let (_m8, mt8, mout8) = archive_dir_at(root, ["-z", "-m", "1", "--sort", "path", "needle"], 8)?
+        assert mout8 == mout1 && mt1.lines == 16 && mt8.lines == 16
+
+        let (q1, _qt1, qout1) = archive_dir_at(root, ["-z", "-q", "--sort", "path", "needle"], 1)?
+        let (q8, _qt8, qout8) = archive_dir_at(root, ["-z", "-q", "--sort", "path", "needle"], 8)?
+        assert q1.matched && q8.matched && !q1.had_error && !q8.had_error
+        assert qout1 == "" && qout8 == ""
+    }
+}
+
+test "-z multi-file worker parity keeps the walked binary NUL rule (issue #11)" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zw-par-bin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        // A walked compressed file stops at its first decoded NUL: the line before it is searched,
+        // the line after it never prints. A bigger pool must not change that verdict.
+        let body: Vec<u8> = std.bytes.of_str("needle before\n")
+        body.push(0u8)
+        let tail: Vec<u8> = std.bytes.of_str("needle after\nmore\n")
+        body.push_bytes(tail.view_of())
+        archive_write_both(root, "bin", body.view_of())?
+        let plain: Vec<u8> = std.bytes.of_str("needle text\n")
+        archive_write_both(root, "txt", plain.view_of())?
+
+        let (b1, bt1, bout1) = archive_dir_at(root, ["-z", "--sort", "path", "needle"], 1)?
+        let (b8, bt8, bout8) = archive_dir_at(root, ["-z", "--sort", "path", "needle"], 8)?
+        assert b1.matched && b8.matched && !b1.had_error && !b8.had_error
+        assert bout8 == bout1
+        assert bt1.searches == bt8.searches && bt1.matched_files == bt8.matched_files
+        assert bt1.lines == bt8.lines && bt1.bytes == bt8.bytes && bt1.matches == bt8.matches
+        assert bout1.contains("needle before")
+        assert !bout1.contains("needle after")
+
+        let (_u1, _ut1, uout1) = archive_dir_at(root, ["-z", "needle"], 1)?
+        let (_u8, _ut8, uout8) = archive_dir_at(root, ["-z", "needle"], 8)?
+        assert archive_lines_eq(uout1, uout8)
+    }
+}
+
+test "-z reports a corrupt gzip on stderr and exits 2, and a walk gets a clean reason" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zw-bad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let bad: str = t_text(root, "bad.txt.gz", "this is not gzip data\n")?
+
+        let zopts: Options = t_opts(["-z", "needle"])?
+        let zeng: Engine = Engine.new(zopts)?
+        let zsink: std.bytes.Bytes = std.bytes.Bytes.new()
+        let zctx: Ctx = Ctx.new(0, 0)
+        let code: i32 = try {
+            let _h: FileHit = search_compressed_path(bad, zopts, zeng, false, Shape.Plain, mut zsink, mut zctx, SinkMode.Buffer)?
+            -1
+        } catch {
+            std.os.Errno { code } => code,
+            NotFound {} => -2,
+        }
+        assert is_zip_err(code)
+        assert zip_err_message(code) == "not a valid compressed file"
+        assert fmt_errno_msg(bad, code) == "bgrep: $bad: not a valid compressed file"
+
+        // The CLI's own exit code: a decode refusal is `had_error`, never a silent miss.
+        let res: RunResult = run_with_args(["-z", "needle", bad.clone()], [])?
+        assert res.had_error && !res.matched
+        assert exit_code_for(RunResult { matched: res.matched, had_error: res.had_error, quiet: false }) == 2u8
+
+        // A walk diagnoses the same file and still searches its siblings.
+        let ok: str = t_text(root, "ok.txt", "needle fine\n")?
+        // A walk diagnoses the corrupt file and still searches its sibling; the refusal is what
+        // reaches stderr (once) and forces exit 2.
+        let (matched, had_error, out) = search_archive_dir(root, ["-z", "--sort", "path", "needle"])?
+        assert matched && had_error
+        assert out == "$ok:needle fine\n"
+    }
+}
+
+test "-z walks and reads bzip2 files through the tool fallback" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zw-bz2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let src: str = t_text(root, "src.txt", "needle bz2\n")?
+        let bz: str = t_host_join(root, "a.txt.bz2")
+        let made: bool = compress_with("bzip2", ["-z", "-c"], src, bz)
+        if made {
+            // Explicit: the tool runs in process-list order and the decoded bytes are searched.
+            let (hit, out) = t_zip(bz, ["-z", "needle"])?
+            assert hit.matched && out == "$bz:needle bz2\n"
+            // Walked: the worker provides the process layer for this call, so the tool runs and the
+            // decoded bytes stream through the same search (this used to report a worker refusal).
+            let (matched, had_error, out_w) = search_archive_dir(root, ["-z", "--sort", "path", "needle"])?
+            assert matched && !had_error
+            assert out_w == "$bz:needle bz2\n$src:needle bz2\n"
+        }
+    }
+}
+
+test "-z starts a fresh -A/-B/-C window for every explicit compressed file" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zw-ctx")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let b1: Vec<u8> = std.bytes.of_str("m1 needle\nm2\nm3\n")
+        let b2: Vec<u8> = std.bytes.of_str("m4\nneedle late\nm6\n")
+        let g1: str = archive_write_gz(root, "a.txt.gz", b1.view_of())?
+        let g2: str = archive_write_gz(root, "b.txt.gz", b2.view_of())?
+
+        // Two explicit `.gz` roots through one `Ctx`: the second file's leading context line and
+        // its `--` gap survive, which they do not when the first file's window leaks into it.
+        let (m, out) = archive_zip_seq([g1.clone(), g2.clone()], ["-z", "-C", "1", "needle"])?
+        assert m
+        assert out == "$g1:m1 needle\n$g1-m2\n--\n$g2-m4\n$g2:needle late\n$g2-m6\n"
+    }
+}
+
+test "-z runs the real NUL check on decoded bytes instead of dumping them" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zw-bin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        // `BM\n` then a NUL then `xyz\n`: the explicit-binary fixture, gzipped.
+        let head: Vec<u8> = std.bytes.of_str("BM\n")
+        let tail: Vec<u8> = std.bytes.of_str("xyz\n")
+        let body: Vec<u8> = Vec.new()
+        body.push_bytes(head.view_of())
+        body.push(0u8)
+        body.push_bytes(tail.view_of())
+        let gz: str = archive_write_gz(root, "bin.txt.gz", body.view_of())?
+
+        // The decoded bytes are binary, so the matcher takes ripgrep's explicit-binary path: the
+        // notice (offset 3, right after `BM\n`) and no raw NUL byte in stdout.
+        let (hb, outb) = t_zip(gz, ["-z", "BM"])?
+        assert hb.matched
+        assert outb.contains("binary file matches (found \"\\0\" byte around offset 3)")
+        assert count_nuls(outb) == 0
+        assert !outb.contains("xyz")
+
+        // The same file without `-z` is the existing plain-file verdict; `-a` still prints raw text.
+        let (ha, outa) = t_zip(gz, ["-z", "-a", "BM"])?
+        assert ha.matched && outa.contains("BM")
+        // A pattern the decoded text never holds reports nothing at all, never NULs.
+        let (hm, outm) = t_zip(gz, ["-z", "needle"])?
+        assert !hm.matched && outm.len == 0
+    }
+}
+
+test "-z counts and records every match after a NUL in the decoded stream" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zw-nul-count")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        // Eight NUL bytes then two matching lines, gzipped. The decoded bytes are binary, and every
+        // match past the NUL must still count: the plain explicit-binary file of the same bytes
+        // answers 2, so `-z` answers 2 too (the old single binary hit said 1).
+        let src: str = std.path.join(root, "zero.txt")
+        let body: Vec<u8> = Vec.with_capacity(64)
+        let z: u64 = 0
+        while z < 8 { body.push(0u8); z = z + 1 }
+        let two: Vec<u8> = std.bytes.of_str("needle\nneedle\n")
+        body.push_bytes(two.view_of())
+        std.sys.Fs.write(src, body)?
+        let gz: str = std.path.join(root, "zero.txt.gz")
+        assert compress_with("gzip", ["-c"], src, gz)
+
+        let (hc, outc) = t_zip(gz, ["-z", "-c", "needle"])?
+        assert hc.matched && hc.matched_lines == 2
+        assert outc == "$gz:2\n"
+        let (hcm, outcm) = t_zip(gz, ["-z", "--count-matches", "needle"])?
+        assert hcm.matched && outcm == "$gz:2\n"
+        let (hl, outl) = t_zip(gz, ["-z", "-l", "needle"])?
+        assert hl.matched && outl == "$gz\n"
+        let (hj, outj) = t_zip(gz, ["-z", "--json", "needle"])?
+        assert hj.matched && hj.matched_lines == 2 && hj.matches == 2
+        assert outj.contains("\"binary_offset\":0")
+        assert outj.contains("\"type\":\"match\"")
+        let (hd, outd) = t_zip(gz, ["-z", "needle"])?
+        assert hd.matched && count_nuls(outd) == 0
+        assert outd.contains("binary file matches (found \"\\0\" byte around offset 0)")
+
+        // 199 needles: nothing is lost to the old single-hit shortcut.
+        let many: str = std.path.join(root, "many.txt")
+        let big: Vec<u8> = Vec.with_capacity(4096)
+        let i: u64 = 0
+        while i < 8 { big.push(0u8); i = i + 1 }
+        let line: Vec<u8> = std.bytes.of_str("needle\n")
+        let j: u64 = 0
+        while j < 199 { big.push_bytes(line.view_of()); j = j + 1 }
+        std.sys.Fs.write(many, big)?
+        let mgz: str = std.path.join(root, "many.txt.gz")
+        assert compress_with("gzip", ["-c"], many, mgz)
+        let (hm, outm) = t_zip(mgz, ["-z", "-c", "needle"])?
+        assert hm.matched && outm == "$mgz:199\n"
+    }
+}
+
+/// Writes `body` verbatim and returns its path.
+priv fn compressed_write(root: str, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p: str = std.path.join(root, name)
+    std.sys.Fs.write(p, std.bytes.of_str(body))?
+    p.clone()
+}
+
+/// Writes raw `bytes` and returns their path.
+priv fn compressed_write_bytes(root: str, name: str, bytes: Vec<u8>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p: str = std.path.join(root, name)
+    std.sys.Fs.write(p, bytes)?
+    p.clone()
+}
+
+/// A body of repeated `needle` lines at least `size` bytes long.
+priv fn compressed_needle_body(size: u64) -> Vec<u8> {
+    let line: str = "needle line with some padding text\n"
+    let block: Vec<u8> = Vec.with_capacity(4096u64)
+    while block.len() < 4096u64 {
+        for i in 0..line.len { block.push(line.byte(i)) }
+    }
+    let body: Vec<u8> = Vec.with_capacity(size)
+    while body.len() < size {
+        let room: u64 = size - body.len()
+        if room >= block.len() {
+            body.push_bytes(block.view_of())
+        } else {
+            body.push_bytes(block.view_of()[0..room])
+        }
+    }
+    body
+}
+
+test "v016 -z streams a large gzip and a zero bomb in O(1) memory" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-z16-mem")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let big: str = compressed_write_bytes(root, "big.txt", compressed_needle_body(8_388_608u64))?
+        let big_gz: str = std.path.join(root, "big.txt.gz")
+        assert compress_with("gzip", ["-c"], big, big_gz)
+
+        // The old path decoded the whole file into one Vec (>= the 8 MiB of output). Streaming
+        // through 64 KiB chunks must stay far below that.
+        let h0: u64 = std.perf.heap_bytes()
+        let (hit, _out) = t_zip(big_gz, ["-z", "-c", "needle"])?
+        let h1: u64 = std.perf.heap_bytes()
+        assert hit.matched
+        assert hit.matched_lines > 200_000u64
+        assert (if h1 >= h0 { h1 - h0 } else { 0u64 }) < 4_194_304u64
+
+        // A zero bomb decodes no line at all: binary detection stops at the first NUL in the first
+        // chunk, so even a huge member costs one chunk of memory.
+        let zeros: std.bytes.Bytes = std.bytes.Bytes.zeroed(8_388_608u64)
+        let bomb: str = compressed_write_bytes(root, "bomb.bin", zeros.into_vec())?
+        let bomb_gz: str = std.path.join(root, "bomb.bin.gz")
+        assert compress_with("gzip", ["-c"], bomb, bomb_gz)
+        let b0: u64 = std.perf.heap_bytes()
+        let (bhit, bout) = t_zip(bomb_gz, ["-z", "needle"])?
+        let b1: u64 = std.perf.heap_bytes()
+        assert !bhit.matched && bout.len == 0
+        assert (if b1 >= b0 { b1 - b0 } else { 0u64 }) < 2_097_152u64
+    }
+}
+
+test "v016 -z emits matches decoded before a late truncation or CRC failure, and -l still lists" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-z16-late")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let body: Vec<u8> = compressed_needle_body(262_144u64)
+        let src: str = compressed_write_bytes(root, "src.txt", body)?
+        let full: str = std.path.join(root, "full.txt.gz")
+        assert compress_with("gzip", ["-c"], src, full)
+        let gz: Vec<u8> = std.sys.Fs.read(full)?
+        assert gz.len() > 8u64
+
+        // Drop the 4-byte ISIZE: every line decoded before it must still reach the sink.
+        let cut: Vec<u8> = Vec.with_capacity(gz.len() - 4u64)
+        cut.push_bytes(gz.view_of()[0..gz.len() - 4u64])
+        let trunc: str = compressed_write_bytes(root, "trunc.txt.gz", cut)?
+        let tsink: std.bytes.Bytes = std.bytes.Bytes.new()
+        let tctx: Ctx = Ctx.new(0, 0)
+        let topts: Options = t_opts(["-z", "needle"])?
+        let teng: Engine = Engine.new(topts)?
+        try {
+            let _h: FileHit = search_compressed_path(trunc, topts, teng, false, file_shape(topts), mut tsink, mut tctx, SinkMode.Buffer)?
+        } catch {
+            std.os.Errno { code } => assert is_zip_err(code),
+            NotFound {} => assert false,
+        }
+        // The complete first line is real output, not an error: the old whole-file decode lost it.
+        assert tsink.len() > 0u64
+        assert std.text.contains(std.text.from_utf8_lossy(tsink.view_of()), "needle line with some padding text\n")
+
+        // `-l` still lists the path when the match came before the failure, and exits 2.
+        let lsink: std.bytes.Bytes = std.bytes.Bytes.new()
+        let lctx: Ctx = Ctx.new(0, 0)
+        let lopts: Options = t_opts(["-z", "-l", "needle"])?
+        let leng: Engine = Engine.new(lopts)?
+        let lpath: str = try {
+            let lh: FileHit = search_compressed_path(trunc, lopts, leng, false, file_shape(lopts), mut lsink, mut lctx, SinkMode.Buffer)?
+            assert lh.matched
+            "ok"
+        } catch {
+            std.os.Errno { code } => if is_zip_err(code) { "ok" } else { "bad" },
+            NotFound {} => "missing",
+        }
+        assert lpath == "ok"
+        assert std.text.from_utf8_lossy(lsink.view_of()) == "$trunc\n"
+
+        // A flipped trailer byte (ISIZE) is the same contract for a checksum failure.
+        let bad: Vec<u8> = Vec.with_capacity(gz.len())
+        bad.push_bytes(gz.view_of())
+        bad[bad.len() - 1u64] = bad[bad.len() - 1u64] ^ 0xffu8
+        let badpath: str = compressed_write_bytes(root, "badcrc.txt.gz", bad)?
+        let bsink: std.bytes.Bytes = std.bytes.Bytes.new()
+        let bctx: Ctx = Ctx.new(0, 0)
+        let bopts: Options = t_opts(["-z", "needle"])?
+        let beng: Engine = Engine.new(bopts)?
+        try {
+            let _h: FileHit = search_compressed_path(badpath, bopts, beng, false, file_shape(bopts), mut bsink, mut bctx, SinkMode.Buffer)?
+        } catch {
+            std.os.Errno { code } => assert is_zip_err(code),
+            NotFound {} => assert false,
+        }
+        assert bsink.len() > 0u64
+        assert std.text.contains(std.text.from_utf8_lossy(bsink.view_of()), "needle line with some padding text\n")
+    }
+}
+
+test "v016 -z sniffs magic, so uppercase and extensionless compressed files decode in a walk" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-z16-magic")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let src: str = compressed_write(root, "src.txt", "needle magic\n")?
+        let upper: str = std.path.join(root, "B.GZ")
+        let plain: str = std.path.join(root, "noext")
+        let xz: str = std.path.join(root, "C.XZ")
+        assert compress_with("gzip", ["-c"], src, upper)
+        assert compress_with("gzip", ["-c"], src, plain)
+        let have_xz: bool = compress_with("xz", ["-c"], src, xz)
+
+        // The explicit gate and the walked gate both read the leading bytes, not a lowercase name.
+        assert zip_file_is_compressed(upper)
+        assert zip_file_is_compressed(plain)
+        let (matched, had_error, out) = search_archive_dir(root, ["-z", "--sort", "path", "needle"])?
+        assert matched && !had_error
+        assert out.contains("$upper:needle magic\n")
+        assert out.contains("$plain:needle magic\n")
+        if have_xz {
+            assert zip_file_is_compressed(xz)
+            assert out.contains("$xz:needle magic\n")
+        }
+    }
+}
+
+test "v016 -z tolerates zero padding after a complete gzip member" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-z16-pad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let src: str = compressed_write(root, "pad.txt", "needle padded\n")?
+        let gz: str = std.path.join(root, "pad.txt.gz")
+        assert compress_with("gzip", ["-c"], src, gz)
+        let raw: Vec<u8> = std.sys.Fs.read(gz)?
+        let padded: Vec<u8> = Vec.with_capacity(raw.len() + 4u64)
+        padded.push_bytes(raw.view_of())
+        padded.push(0u8)
+        padded.push(0u8)
+        padded.push(0u8)
+        let padpath: str = compressed_write_bytes(root, "pad2.txt.gz", padded)?
+        let (hit, out) = t_zip(padpath, ["-z", "needle"])?
+        assert hit.matched && out == "$padpath:needle padded\n"
+    }
+}
+
+test "v016 -z applies -E and BOM transcoding to the decoded bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-z16-enc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let text: str = "needle utf16 line\n"
+        let le: Vec<u8> = Vec.with_capacity(text.len * 2u64 + 2u64)
+        le.push(0xffu8); le.push(0xfeu8)
+        for i in 0..text.len { le.push(text.byte(i)); le.push(0u8) }
+        let be: Vec<u8> = Vec.with_capacity(text.len * 2u64 + 2u64)
+        be.push(0xfeu8); be.push(0xffu8)
+        for i in 0..text.len { be.push(0u8); be.push(text.byte(i)) }
+        let le_src: str = compressed_write_bytes(root, "le.txt", le)?
+        let be_src: str = compressed_write_bytes(root, "be.txt", be)?
+        let le_gz: str = std.path.join(root, "le.txt.gz")
+        let be_gz: str = std.path.join(root, "be.txt.gz")
+        assert compress_with("gzip", ["-c"], le_src, le_gz)
+        assert compress_with("gzip", ["-c"], be_src, be_gz)
+
+        let (hle, ole) = t_zip(le_gz, ["-z", "-E", "auto", "needle"])?
+        assert hle.matched && ole.contains("needle utf16 line")
+        let (hbe, obe) = t_zip(be_gz, ["-z", "-E", "auto", "needle"])?
+        assert hbe.matched && obe.contains("needle utf16 line")
+    }
+}
+
+test "v016 -z decodes bzip2 and xz inside a directory walk and on stdin" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-z16-tools")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let src: str = compressed_write(root, "a_src.txt", "needle tool walk\n")?
+        let bz: str = std.path.join(root, "b.txt.bz2")
+        let xx: str = std.path.join(root, "c.txt.xz")
+        let have_bz: bool = compress_with("bzip2", ["-z", "-c"], src, bz)
+        let have_xz: bool = compress_with("xz", ["-c"], src, xx)
+        if have_bz || have_xz {
+            let (matched, had_error, out) = search_archive_dir(root, ["-z", "--sort", "path", "needle"])?
+            assert matched && !had_error
+            assert out.contains("$src:needle tool walk\n")
+            if have_bz { assert out.contains("$bz:needle tool walk\n") }
+            if have_xz { assert out.contains("$xx:needle tool walk\n") }
+        }
+        // The stdin path wraps the same decoded stream: bytes already in memory, tool through a
+        // private temporary file, searched exactly like a piped plain stream.
+        if have_bz {
+            let bytes: Vec<u8> = std.sys.Fs.read(bz)?
+            let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+            let ctx: Ctx = Ctx.new(0, 0)
+            let opts: Options = t_opts(["-z", "needle"])?
+            let head: Vec<u8> = Vec.with_capacity(4u64)
+            for i in 0..4u64 { head.push(bytes.view_of()[i]) }
+            let h: FileHit = search_compressed_stdin("<stdin>", opts, Engine.new(opts)?, false, file_shape(opts), std.bytes.Bytes.from_vec(bytes), head.view_of(), mut sink, mut ctx, SinkMode.Buffer)?
+            assert h.matched
+            assert std.text.contains(std.text.from_utf8_lossy(sink.view_of()), "needle tool walk\n")
+        }
+    }
+}
+
+test "v016 -z --null-data and -U feed the decoded bytes through the plain record/multiline paths" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-z16-record")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        // NUL-separated records, one of which holds an inner newline: --null-data must match
+        // record by record across the decoded chunks, exactly as it does for a plain file.
+        let rec: Vec<u8> = std.bytes.of_str("alpha\0beta\nneedle here\0gamma needle\0")
+        let recpath: str = compressed_write_bytes(root, "rec.bin", rec)?
+        let rec_gz: str = std.path.join(root, "rec.bin.gz")
+        assert compress_with("gzip", ["-c"], recpath, rec_gz)
+        let (hr, or) = t_zip(rec_gz, ["-z", "--null-data", "needle"])?
+        assert hr.matched && hr.matched_lines == 2u64
+        assert or.contains("beta\nneedle here")
+        assert or.contains("gamma needle")
+        // A multiline pattern spans a decoded newline under -U.
+        let ml: str = compressed_write(root, "ml.txt", "first\nsecond\nthird\n")?
+        let ml_gz: str = std.path.join(root, "ml.txt.gz")
+        assert compress_with("gzip", ["-c"], ml, ml_gz)
+        let (hm, om) = t_zip(ml_gz, ["-z", "-U", "first\nsecond"])?
+        assert hm.matched
+        assert om.contains("first")
+        assert om.contains("second")
+    }
+}
+
+test "v016 -z explicit binary scans NULs whole for -c/--json and hides post-NUL lines otherwise" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-z16-nul")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let body: Vec<u8> = std.bytes.of_str("\0\0needle\n")
+        let src: str = compressed_write_bytes(root, "nul.bin", body)?
+        let gz: str = std.path.join(root, "nul.bin.gz")
+        assert compress_with("gzip", ["-c"], src, gz)
+        // Default human output: the notice only, never a post-NUL line, never a raw NUL.
+        let (hd, od) = t_zip(gz, ["-z", "needle"])?
+        assert hd.matched
+        assert count_nuls(od) == 0u64
+        assert !od.contains("needle\n")
+        assert od.contains("binary file matches (found \"\\0\" byte around offset 0)")
+        // -c counts the full decoded scan, not one synthetic binary hit.
+        let (hc, oc) = t_zip(gz, ["-z", "-c", "needle"])?
+        assert hc.matched && hc.matched_lines == 1u64 && oc == "$gz:1\n"
+        // --json reports the first NUL and the whole decoded length as bytes_searched (9 bytes).
+        let (hj, oj) = t_zip(gz, ["-z", "--json", "needle"])?
+        assert hj.matched && hj.matches == 1u64
+        assert oj.contains("\"binary_offset\":0")
+        assert oj.contains("\"bytes_searched\":9")
+    }
+}
+
+/// Whole `needle` lines per copy of [[ZL_BODY]] (`compressed_needle_body` repeats 35-byte lines in
+/// 118-line, 4130-byte blocks, so 254 blocks end on a line break).
+priv const ZL_LINES: u64 = 29_972
+priv const ZL_BODY: u64 = 1_049_020
+
+/// Copies of the one-stream archive concatenated into one multi-stream file: 130 MiB decoded,
+/// past `std.sys.MAX_CAPTURE_BYTES` (128 MiB), which every tool-only `-z` read used to hit.
+priv const ZL_COPIES: u64 = 130
+
+/// Writes `copies` back-to-back copies of the archive at `one` (xz and bzip2 both decode
+/// concatenated streams as one) and returns the new path.
+priv fn large_archive_concat(root: str, name: str, one: str, copies: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let unit: Vec<u8> = std.sys.Fs.read(one)?
+    let all: Vec<u8> = Vec.with_capacity(unit.len() * copies)
+    for _i in 0..copies { all.push_bytes(unit.view_of()) }
+    compressed_write_bytes(root, name, all)?
+}
+
+test "zlarge -z streams a tool archive past the capture ceiling on every path in bounded memory" {
+    if std.os.target_os() == 2u8 { return }
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zlarge")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let src: str = compressed_write_bytes(root, "unit.txt", compressed_needle_body(ZL_BODY))?
+        let one: str = std.path.join(root, "unit.xz")
+        if compress_with("xz", ["-c", "-1"], src, one) {
+            let sub: str = std.path.join(root, "walk")
+            std.sys.Fs.create_dir(sub)?
+            let big: str = large_archive_concat(sub, "big.log.xz", one, ZL_COPIES)?
+            let want: u64 = ZL_LINES * ZL_COPIES
+
+            // Explicit root: the old capture stopped at 128 MiB with `OutputTooLarge`; the pipe
+            // never holds more than one 64 KiB step of decoded output.
+            let h0: u64 = std.perf.heap_bytes()
+            let (hit, out) = t_zip(big, ["-z", "-c", "needle"])?
+            let h1: u64 = std.perf.heap_bytes()
+            assert hit.matched && hit.matched_lines == want
+            assert out == "$big:$want\n"
+            assert (if h1 >= h0 { h1 - h0 } else { 0u64 }) < 4_194_304u64
+
+            // Walk worker: the same archive found by the parallel walker.
+            let (matched, had_error, wout) = search_archive_dir(sub, ["-z", "-c", "needle"])?
+            assert matched && !had_error
+            assert wout == "$big:$want\n"
+
+            // Stdin: the archive bytes are in memory and the tool reads a private temporary file.
+            let bytes: Vec<u8> = std.sys.Fs.read(big)?
+            let head: Vec<u8> = Vec.with_capacity(8u64)
+            head.push_bytes(bytes.view_of()[0..8])
+            let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+            let ctx: Ctx = Ctx.new(0, 0)
+            let opts: Options = t_opts(["-z", "-c", "needle"])?
+            let sh: FileHit = search_compressed_stdin("<stdin>", opts, Engine.new(opts)?, false, file_shape(opts), std.bytes.Bytes.from_vec(bytes), head.view_of(), mut sink, mut ctx, SinkMode.Buffer)?
+            assert sh.matched_lines == want
+        }
+    }
+}
+
+/// Concatenates four copies of the archive at `unit`, cuts the file inside the third stream, and
+/// searches the cut: `(error code, decoded lines reported)`.
+priv fn large_archive_cut_search(root: str, unit: str, name: str, cutname: str) -> (i32, u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, Fault } {
+    let whole: str = large_archive_concat(root, name, unit, 4u64)?
+    let all: Vec<u8> = std.sys.Fs.read(whole)?
+    let keep: u64 = all.len() * 5u64 / 8u64
+    let cut: Vec<u8> = Vec.with_capacity(keep)
+    cut.push_bytes(all.view_of()[0..keep])
+    let cutpath: str = compressed_write_bytes(root, cutname, cut)?
+    let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ctx: Ctx = Ctx.new(0, 0)
+    let opts: Options = t_opts(["-z", "needle"])?
+    let code: i32 = try {
+        let _h: FileHit = search_compressed_path(cutpath, opts, Engine.new(opts)?, false, file_shape(opts), mut sink, mut ctx, SinkMode.Buffer)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+        NotFound {} => -1,
+        regex.Refused { .. } => -1,
+    }
+    (code, std.text.count(std.text.from_utf8_lossy(sink.view_of()), "\n"))
+}
+
+test "zlarge -z reports the prefix of a truncated tool archive and refuses it as a tool failure" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zlarge-cut")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let src: str = compressed_write_bytes(root, "unit.txt", compressed_needle_body(ZL_BODY))?
+        // A truncated archive is the tool's failure, never a size cap, and the lines it did decode
+        // before the cut (two whole copies at least) are real output: the old capture discarded
+        // them with the exit status.
+        let one: str = std.path.join(root, "unit.xz")
+        if compress_with("xz", ["-c", "-1"], src, one) {
+            let (code, lines) = large_archive_cut_search(root, one, "many.xz", "cut.xz")?
+            assert code == zip_err_code(DecompressError.ToolFailed)
+            assert lines >= 2u64 * ZL_LINES && lines < 4u64 * ZL_LINES
+        }
+        let one_bz: str = std.path.join(root, "unit.bz2")
+        if compress_with("bzip2", ["-z", "-c"], src, one_bz) {
+            let (code, lines) = large_archive_cut_search(root, one_bz, "many.bz2", "cut.bz2")?
+            assert code == zip_err_code(DecompressError.ToolFailed)
+            assert lines >= 2u64 * ZL_LINES && lines < 4u64 * ZL_LINES
+        }
+    }
+}
+
+test "zlarge a tool stream stopped early is killed and reaped" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zlarge-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let src: str = compressed_write_bytes(root, "unit.txt", compressed_needle_body(ZL_BODY))?
+        let one: str = std.path.join(root, "unit.xz")
+        if compress_with("xz", ["-c", "-1"], src, one) {
+            let big: str = large_archive_concat(root, "stop.xz", one, 16u64)?
+            let fd = std.os.open(big, 0, 0)?
+            defer std.os.close_quiet(move fd)
+            let head: Vec<u8> = std.bytes.of_str("")
+            head.push_bytes(XZ_MAGIC)
+            let s: DecompressStream = stream_from_fd(fd.borrow(), head.view_of(), big.clone(), 0)?
+            let out: Vec<u8> = []
+            let first: Option<u64> = stream_next(mut s, mut out, STREAM_CHUNK)?
+            assert first is .Some
+            let pid: i32 = s.tool.pid
+            assert pid > 0
+            zip_stream_close(mut s)
+            assert s.tool.pid == 0 && s.tool.pipe == -1
+            // Reaped, not a zombie: signal 0 to the old pid finds no process.
+            let gone: bool = provide { std.sys.ProcSys } { std.sys.ProcSys.kill(pid, 0) != 0 }
+            assert gone
+            // Closing twice is harmless.
+            zip_stream_close(mut s)
+        }
+    }
+}
+
+/// `n` bytes of deterministic SplitMix64 hex text in 64-byte lines, every 97th a `needle` line.
+priv fn large_archive_noise(n: u64) -> Vec<u8> {
+    let hex: str = "0123456789abcdef"
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let rng: std.rand.Rng = std.rand.seeded(0x9e3779b97f4a7c15u64)
+    let line: u64 = 0
+    let tag: Vec<u8> = std.bytes.of_str("needle ")
+    while out.len() + 64u64 <= n {
+        line += 1u64
+        if line % 97u64 == 0u64 {
+            out.push_bytes(tag.view_of())
+            for _i in 0..56u64 { out.push(0x2eu8) }
+        } else {
+            let word: u64 = 0u64
+            for i in 0..63u64 {
+                let shift: u64 = (i & 15u64) * 4u64
+                if shift == 0u64 { word = rng.next() }
+                out.push(hex.byte((word >> shift) & 15u64))
+            }
+        }
+        out.push(0x0au8)
+    }
+    out
+}
+
+test "zlarge -z decodes a zstd --long archive whose matches reach past 8 MiB" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zlarge-long")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        // 12 MiB of incompressible text written twice: the only way to shrink the second copy is a
+        // 12 MiB back-reference, which std's default 8 MiB window refuses as corrupt.
+        let unit: Vec<u8> = large_archive_noise(12_582_912u64)
+        let per: u64 = std.text.count(std.text.from_utf8_lossy(unit.view_of()), "needle")
+        let twice: Vec<u8> = Vec.with_capacity(unit.len() * 2u64)
+        twice.push_bytes(unit.view_of())
+        twice.push_bytes(unit.view_of())
+        let src: str = compressed_write_bytes(root, "twice.txt", twice)?
+        let zst: str = std.path.join(root, "twice.txt.zst")
+        if compress_with("zstd", ["-q", "-1", "--long=27", "-c"], src, zst) {
+            let packed: Vec<u8> = std.sys.Fs.read(zst)?
+            // The tool did find the long match (otherwise this test proves nothing).
+            assert packed.len() < unit.len() * 3u64 / 2u64
+            let (hit, out) = t_zip(zst, ["-z", "-c", "needle"])?
+            assert hit.matched_lines == 2u64 * per
+            assert out == "$zst:${2u64 * per}\n"
+        }
+    }
+}
+
+/// `fcntl`'s plain duplicate-at-or-above command (`F_DUPFD`, `0` on Linux and Darwin): with
+/// descriptor `0` free, duplicating at or above `0` lands exactly there.
+priv const ZL_F_DUPFD: i32 = 0
+
+/// Decodes `archive` with `kind`'s tool while the archive is open on descriptor `0`, the way a
+/// parent run with stdin closed (`<&-`) hands bgrep its first opened file, then puts the runner's
+/// own descriptor `0` back: the decoded text, or the refusal's name (`"raced"` if another thread
+/// took the free slot first).
+priv fn large_archive_decode_on_stdin(kind: Compression, archive: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() == 2u8 { return "required" }
+    let saved: i32 = try { std.os.Libc.fcntl(0, F_DUPFD_CLOEXEC, 3)? } catch { std.os.Errno { .. } => -1 }
+    let fd = std.os.open(archive, 0, 0)?
+    defer std.os.close_quiet(move fd)
+    if saved >= 0 { std.sys.close_raw(0) }
+    let low: i32 = std.os.Libc.fcntl(fd.borrow().raw_fd(), ZL_F_DUPFD, 0)?
+    let text: str = if low != 0 { "raced" } else {
+        try {
+            let child: ToolChild = provide { std.sys.ProcSys } { spawn_tool(kind, 0)? }
+            let s: DecompressStream = tool_stream(kind, child, 0)
+            let out: Vec<u8> = []
+            let _n: u64 = stream_read_all(mut s, mut out)?
+            std.text.from_utf8_lossy(out.view_of())
+        } catch {
+            DecompressError.ToolMissing => "missing",
+            DecompressError.ToolFailed => "failed",
+            DecompressError.ToolRequired => "required",
+            DecompressError.BadMagic => "bad",
+            DecompressError.Corrupt => "corrupt",
+            DecompressError.ChecksumMismatch => "checksum",
+            DecompressError.Truncated => "truncated",
+            DecompressError.OutputTooLarge => "large",
+            std.os.Errno { .. } => "errno",
+        }
+    }
+    std.sys.close_raw(low)
+    if saved >= 0 {
+        let _back: i32 = std.os.Libc.fcntl(saved, ZL_F_DUPFD, 0)?
+        std.sys.close_raw(saved)
+    }
+    text
+}
+
+test "zlarge a tool archive opened on a closed stdio descriptor still reaches the tool" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zlarge-fd0")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let want: str = "alpha\nneedle on fd zero\nomega\n"
+        let src: str = compressed_write(root, "low.txt", want)?
+        // The stdio actions used to open /dev/null over descriptor 0 before duplicating the
+        // archive from it: xz and bzip2 then refused, and lz4 decoded nothing and exited 0, a
+        // silent miss. Each tool here must decode the exact text.
+        let xz: str = std.path.join(root, "low.txt.xz")
+        if compress_with("xz", ["-c"], src, xz) {
+            let got: str = large_archive_decode_on_stdin(Compression.Xz, xz)?
+            assert got == want || got == "raced"
+        }
+        let bz: str = std.path.join(root, "low.txt.bz2")
+        if compress_with("bzip2", ["-z", "-c"], src, bz) {
+            let got: str = large_archive_decode_on_stdin(Compression.Bzip2, bz)?
+            assert got == want || got == "raced"
+        }
+        let lz: str = std.path.join(root, "low.txt.lz4")
+        if compress_with("lz4", ["-q", "-c"], src, lz) {
+            let got: str = large_archive_decode_on_stdin(Compression.Lz4, lz)?
+            assert got == want || got == "raced"
+        }
+    }
+}
+
+test "zlarge -z decodes a .Z archive through uncompress on stdin" {
+    if std.os.target_os() == 2u8 { return }
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zlarge-dotz")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let src: str = compressed_write(root, "s.txt", "alpha\nneedle dot z\nomega\n")?
+        let sub: str = std.path.join(root, "walk")
+        std.sys.Fs.create_dir(sub)?
+        let zp: str = std.path.join(sub, "s.txt.Z")
+        // BSD uncompress appends `.Z` to any path operand (`/dev/fd/3.Z`), so the archive must
+        // arrive as stdin. Skipped where no `compress` exists to make the fixture.
+        if compress_with("compress", ["-c"], src, zp) {
+            let (hit, out) = t_zip(zp, ["-z", "needle"])?
+            assert hit.matched && out == "$zp:needle dot z\n"
+            let (matched, had_error, wout) = search_archive_dir(sub, ["-z", "needle"])?
+            assert matched && !had_error && wout == "$zp:needle dot z\n"
+        }
+    }
+}
+
+priv const BIG_LEN: u64 = 1_320_000
+priv const ZSTD_HELLO: [u8; 24] = b"\x28\xb5\x2f\xfd\x04\x58\x59\x00\x00\x68\x65\x6c\x6c\x6f\x20\x7a\x73\x74\x64\x0a\x6c\x57\xf9\x51"
+
+priv const ZSTD_MULTI: [u8; 65] = b"\x28\xb5\x2f\xfd\x04\x58\x59\x00\x00\x68\x65\x6c\x6c\x6f\x20\x7a\x73\x74\x64\x0a\x6c\x57\xf9\x51\x50\x2a\x4d\x18\x07\x00\x00\x00\x73\x6b\x69\x70\x20\x6d\x65\x28\xb5\x2f\xfd\x04\x58\x69\x00\x00\x73\x65\x63\x6f\x6e\x64\x20\x66\x72\x61\x6d\x65\x0a\x9e\x39\x73\xab"
+
+priv const ZSTD_CORRUPT: [u8; 24] = b"\x28\xb5\x2f\xfd\x04\x58\x59\x00\x00\x68\x65\x6c\x93\x6f\x20\x7a\x73\x74\x64\x0a\x6c\x57\xf9\x51"
+
+priv const ZSTD_TRUNC: [u8; 20] = b"\x28\xb5\x2f\xfd\x04\x58\x59\x00\x00\x68\x65\x6c\x6c\x6f\x20\x7a\x73\x74\x64\x0a"
+
+priv const GZIP_HELLO: [u8; 31] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xcb\x48\xcd\xc9\xc9\x57\x48\xaf\xca\x2c\xe0\x02\x00\x39\x7c\x63\x56\x0b\x00\x00\x00"
+
+priv const GZIP_MULTI: [u8; 59] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x4b\xcb\x2c\x2a\x2e\x51\x48\xaf\xe2\x02\x00\x8b\xa5\x68\x24\x09\x00\x00\x00\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x2b\x4e\x4d\xce\xcf\x4b\x51\x48\xaf\xe2\x02\x00\x0c\xbc\x79\x4d\x0a\x00\x00\x00"
+
+priv const GZIP_CORRUPT: [u8; 31] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xcb\x48\xcd\xc9\xc9\x57\x48\xaf\xca\x2c\xe0\x02\x00\x39\x7c\x63\xa9\x0b\x00\x00\x00"
+
+priv const BZIP2_HELLO: [u8; 55] = b"\x42\x5a\x68\x39\x31\x41\x59\x26\x53\x59\xab\x6b\xa1\xf1\x00\x00\x02\xd9\x80\x00\x10\x40\x00\x10\x00\x12\x64\xc0\x10\x20\x00\x31\x00\xd3\x4d\x04\x00\x1e\xa3\xef\x4e\x51\xa2\x07\x8b\xb9\x22\x9c\x28\x48\x55\xb5\xd0\xf8\x80"
+
+priv const XZ_HELLO: [u8; 76] = b"\xfd\x37\x7a\x58\x5a\x00\x00\x04\xe6\xd6\xb4\x46\x04\xc0\x0d\x09\x21\x01\x16\x00\x00\x00\x00\x00\x00\x00\x00\x00\x5f\x4f\x33\xe4\x01\x00\x08\x68\x65\x6c\x6c\x6f\x20\x78\x7a\x0a\x00\x00\x00\x00\xc1\x49\x3a\xfa\x63\x52\x14\x5a\x00\x01\x29\x09\x64\x92\x1c\x1d\x1f\xb6\xf3\x7d\x01\x00\x00\x00\x00\x04\x59\x5a"
+
+priv const LZ4_TEST_HEADER: [u8; 16] = b"\x04\x22\x4d\x18\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+priv const ZSTD_BIG: [u8; 175] = b"\x28\xb5\x2f\xfd\x04\x58\x5c\x01\x00\x14\x02\x62\x67\x72\x65\x70\x20\x64\x65\x63\x6f\x6d\x70\x72\x65\x73\x73\x65\x73\x20\x74\x68\x69\x73\x20\x6c\x6f\x67\x20\x6c\x69\x6e\x65\x0a\x01\x00\xe1\xfe\x27\xb9\x7a\x02\x4c\x00\x00\x08\x69\x01\x00\xfc\xff\x39\x10\x02\x4c\x00\x00\x08\x6f\x01\x00\xfc\xff\x39\x10\x02\x4c\x00\x00\x08\x69\x01\x00\xfc\xff\x39\x10\x02\x4c\x00\x00\x08\x73\x01\x00\xfc\xff\x39\x10\x02\x4c\x00\x00\x08\x65\x01\x00\xfc\xff\x39\x10\x02\x4c\x00\x00\x08\x6f\x01\x00\xfc\xff\x39\x10\x02\x4c\x00\x00\x08\x20\x01\x00\xfc\xff\x39\x10\x02\x4c\x00\x00\x08\x67\x01\x00\xfc\xff\x39\x10\x02\x4c\x00\x00\x08\x6e\x01\x00\xfc\xff\x39\x10\x02\x45\x00\x00\x08\x67\x01\x00\x3c\x84\x07\x42\xc1\x3a\x2f\x5a"
+
+priv const GZIP_BIG: [u8; 3904] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xed\xca\xc1\x0d\x80\x20\x10\x00\xb0\xbf\x53\xdc\x6c\xe8\x45\x49\x50\x08\xb8\x7f\x5c\xc1\x01\xda\x77\xcb\x39\x73\xc4\x91\x7b\xbf\xc7\xcc\xb5\x72\xc5\x7b\xd5\x15\xad\x9f\xd1\xea\x93\x5b\x11\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\x10\x04\x41\xf8\x17\x3e\x57\x7b\x81\x86\x40\x24\x14\x00"
+
+priv fn vec_of(v: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(v)
+    out
+}
+
+priv fn text_of(v: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+priv fn fault_code(e: DecompressError) -> u64 {
+    match e {
+        DecompressError.BadMagic => 1,
+        DecompressError.Corrupt => 2,
+        DecompressError.ChecksumMismatch => 3,
+        DecompressError.Truncated => 4,
+        DecompressError.OutputTooLarge => 5,
+        DecompressError.ToolMissing => 6,
+        DecompressError.ToolFailed => 7,
+        DecompressError.ToolRequired => 8,
+    }
+}
+
+test "bgrep detects every compression by magic and by suffix" {
+    assert detect_compression(GZIP_HELLO, b"x") is Compression.Gzip
+    assert name_is_compressed(b"archive.Z") && !name_is_compressed(b"plain.z")
+    assert detect_compression(b"plain", b"plain.z") is Compression.None
+    assert detect_compression(b"plain", b"archive.Z") is Compression.Compress
+    assert detect_compression(ZSTD_HELLO, b"x") is Compression.Zstd
+    assert detect_compression(ZSTD_MULTI, b"x") is Compression.Zstd
+    let skippable: [u8; 8] = [0x50, 0x2a, 0x4d, 0x18, 0x00, 0x00, 0x00, 0x00]
+    assert detect_compression(skippable, b"x") is Compression.Zstd
+    assert detect_compression(BZIP2_HELLO, b"x") is Compression.Bzip2
+    assert detect_compression(XZ_HELLO, b"x") is Compression.Xz
+    assert detect_compression(LZ4_TEST_HEADER, b"x") is Compression.Lz4
+    assert detect_compression(b"\x1f\x9d", b"x") is Compression.Compress
+    assert detect_compression(b"plain text", b"notes.txt") is Compression.None
+    assert detect_compression(GZIP_HELLO[0..0], b"a.gz") is Compression.Gzip
+    assert detect_compression(GZIP_HELLO[0..0], b"a.zst") is Compression.Zstd
+    assert detect_compression(GZIP_HELLO[0..0], b"a.zstd") is Compression.Zstd
+    assert detect_compression(GZIP_HELLO[0..0], b"a.bz2") is Compression.Bzip2
+    assert detect_compression(GZIP_HELLO[0..0], b"a.xz") is Compression.Xz
+    assert detect_compression(GZIP_HELLO[0..0], b"a.lz4") is Compression.Lz4
+    assert detect_compression(GZIP_HELLO[0..0], b"a.Z") is Compression.Compress
+}
+
+test "bgrep decompresses gzip and zstd in process" {
+    provide { std.os.Libc } {
+        let got = decompress_bytes(vec_of(GZIP_HELLO), GZIP_HELLO, "a.gz", 0)?
+        assert text_of(got) == "hello gzip\n"
+        let got2 = decompress_bytes(vec_of(ZSTD_HELLO), ZSTD_HELLO, "a.zst", 0)?
+        assert text_of(got2) == "hello zstd\n"
+    }
+}
+
+test "bgrep decodes concatenated gzip members and zstd frames with a skippable frame" {
+    provide { std.os.Libc } {
+        let got = decompress_bytes(vec_of(GZIP_MULTI), GZIP_MULTI, "a.gz", 0)?
+        assert text_of(got) == "first gz\nsecond gz\n"
+        let got2 = decompress_bytes(vec_of(ZSTD_MULTI), ZSTD_MULTI, "a.zst", 0)?
+        assert text_of(got2) == "hello zstd\nsecond frame\n"
+    }
+}
+
+test "bgrep decompresses a large gzip and zstd payload with bounded staging" {
+    provide { std.os.Libc } {
+        let gz = decompress_bytes(vec_of(GZIP_BIG), GZIP_BIG, "big.gz", 0)?
+        assert gz.len() == BIG_LEN
+        let zs = decompress_bytes(vec_of(ZSTD_BIG), ZSTD_BIG, "big.zst", 0)?
+        assert zs.len() == BIG_LEN
+        for i in 0..64 {
+            assert gz[i] == zs[i]
+        }
+        assert gz[0] == 'b'
+        assert gz[BIG_LEN - 1] == '\n'
+    }
+}
+
+test "bgrep passes plain bytes through" {
+    provide { std.os.Libc } {
+        let plain: Vec<u8> = b"plain text line\n"
+        let got = decompress_bytes(move plain, b"plain text line\n", "notes.txt", 0)?
+        assert text_of(got) == "plain text line\n"
+    }
+}
+
+/// Decodes an in-memory buffer and reports `(output, fault code)`, folding the unrelated errno
+/// arm into 9 so one code compares in every refusal case.
+priv fn decode_code(move bytes: Vec<u8>, head: [u8], path: str, max_out: u64) -> (Vec<u8>, u64) needs { std.os.Libc } {
+    let out: Vec<u8> = []
+    let code: u64 = try {
+        let got = decompress_bytes(move bytes, head, path, max_out)?
+        out.push_bytes(got.view_of())
+        0
+    } catch {
+        e => fault_code(e),
+    }
+    (out, code)
+}
+
+test "bgrep refuses corrupt, truncated and oversized compressed input" {
+    provide { std.os.Libc } {
+        let (_, c1) = decode_code(vec_of(GZIP_CORRUPT), GZIP_CORRUPT, "bad.gz", 0)
+        assert c1 == 3
+        let (_, c2) = decode_code(vec_of(ZSTD_CORRUPT), ZSTD_CORRUPT, "bad.zst", 0)
+        assert c2 == 2 || c2 == 3
+        let (_, c3) = decode_code(vec_of(GZIP_HELLO[0..14]), GZIP_HELLO[0..14], "cut.gz", 0)
+        assert c3 == 4
+        let (_, c4) = decode_code(vec_of(ZSTD_TRUNC), ZSTD_TRUNC, "cut.zst", 0)
+        assert c4 == 4
+        let (_, c5) = decode_code(vec_of(GZIP_BIG), GZIP_BIG, "bomb.gz", 1_000)
+        assert c5 == 5
+    }
+}
+
+test "bgrep refuses tool-only formats held in memory" {
+    provide { std.os.Libc } {
+        let (_, code) = decode_code(vec_of(BZIP2_HELLO), BZIP2_HELLO, "a.bz2", 0)
+        assert code == 8
+    }
+}
+
+test "bgrep streams gzip from a descriptor in bounded chunks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zgz")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let path: str = std.path.join(base, "big.gz")
+        std.sys.Fs.write(path, vec_of(GZIP_BIG))?
+        let fd = std.os.open(path, 0, 0)?
+        defer std.os.close_quiet(move fd)
+        let borrowed = fd.borrow()
+        let s = stream_from_fd(move borrowed, GZIP_BIG, path, 0)?
+        let out: Vec<u8> = []
+        let total: u64 = 0
+        while true {
+            out.clear()
+            match stream_next(mut s, mut out, 4_096)? {
+                .Some(n) => {
+                    assert n > 0 && n <= 4_096
+                    total += n
+                },
+                .None => break,
+            }
+        }
+        assert total == BIG_LEN
+    }
+}
+
+test "bgrep streams zstd from a descriptor in bounded chunks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zzs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let path: str = std.path.join(base, "big.zst")
+        std.sys.Fs.write(path, vec_of(ZSTD_BIG))?
+        let fd = std.os.open(path, 0, 0)?
+        defer std.os.close_quiet(move fd)
+        let borrowed = fd.borrow()
+        let s = stream_from_fd(move borrowed, ZSTD_BIG, path, 0)?
+        let out: Vec<u8> = []
+        let total: u64 = 0
+        while true {
+            out.clear()
+            match stream_next(mut s, mut out, 65_536)? {
+                .Some(n) => total += n,
+                .None => break,
+            }
+        }
+        assert total == BIG_LEN
+    }
+}
+
+test "bgrep streams a plain file through unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-plain")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let path: str = std.path.join(base, "notes.txt")
+        let plain: Vec<u8> = b"plain text line\n"
+        std.sys.Fs.write(path, plain)?
+        let fd = std.os.open(path, 0, 0)?
+        defer std.os.close_quiet(move fd)
+        let borrowed = fd.borrow()
+        let s = stream_from_fd(move borrowed, b"plain text line\n", path, 0)?
+        let out: Vec<u8> = []
+        let _total: u64 = stream_read_all(mut s, mut out)?
+        assert text_of(out) == "plain text line\n"
+    }
+}
+
+/// A fallback kind's tool outcome as text: the decoded payload, or "missing"/"failed".
+priv fn tool_text(fixture: [u8], head: [u8], path: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { std.sys.IoError, std.os.Errno, DecompressError } {
+    let bytes = vec_of(fixture)
+    std.sys.Fs.write(path, bytes)?
+    let fd = std.os.open(path, 0, 0)?
+    defer std.os.close_quiet(move fd)
+    let s = stream_from_fd(move fd.borrow(), head, path, 0)?
+    let out: Vec<u8> = []
+    let result: str = try {
+        let _total: u64 = stream_read_all(mut s, mut out)?
+        text_of(out)
+    } catch {
+        DecompressError.ToolMissing => "missing",
+        DecompressError.ToolFailed => "failed",
+        DecompressError.ToolRequired => "required",
+        DecompressError.BadMagic => "bad",
+        DecompressError.Corrupt => "corrupt",
+        DecompressError.ChecksumMismatch => "checksum",
+        DecompressError.Truncated => "truncated",
+        DecompressError.OutputTooLarge => "large",
+        std.os.Errno { .. } => "errno",
+    }
+    result
+}
+
+test "bgrep runs bzip2 and xz fallbacks when their tools exist" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-tools")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let bz_path: str = std.path.join(base, "a.bz2")
+        let bz_text: str = try {
+            tool_text(BZIP2_HELLO, BZIP2_HELLO, bz_path)?
+        } catch {
+            DecompressError.ToolMissing => "missing",
+            DecompressError.ToolFailed => "failed",
+            DecompressError.ToolRequired => "required",
+            DecompressError.BadMagic => "bad", DecompressError.Corrupt => "corrupt",
+            DecompressError.ChecksumMismatch => "checksum", DecompressError.Truncated => "truncated",
+            DecompressError.OutputTooLarge => "large",
+            std.sys.IoError { .. } => "io", std.os.Errno { .. } => "errno",
+        }
+        assert bz_text == "hello bzip2\n" || bz_text == "missing"
+        let xz_path: str = std.path.join(base, "a.xz")
+        let xz_text: str = try {
+            tool_text(XZ_HELLO, XZ_HELLO, xz_path)?
+        } catch {
+            DecompressError.ToolMissing => "missing",
+            DecompressError.ToolFailed => "failed",
+            DecompressError.ToolRequired => "required",
+            DecompressError.BadMagic => "bad", DecompressError.Corrupt => "corrupt",
+            DecompressError.ChecksumMismatch => "checksum", DecompressError.Truncated => "truncated",
+            DecompressError.OutputTooLarge => "large",
+            std.sys.IoError { .. } => "io", std.os.Errno { .. } => "errno",
+        }
+        assert xz_text == "hello xz\n" || xz_text == "missing"
+        let lz_path: str = std.path.join(base, "a.lz4")
+        let lz_text: str = try {
+            tool_text(LZ4_TEST_HEADER, LZ4_TEST_HEADER, lz_path)?
+        } catch {
+            DecompressError.ToolMissing => "missing",
+            DecompressError.ToolFailed => "failed",
+            DecompressError.ToolRequired => "required",
+            DecompressError.BadMagic => "bad", DecompressError.Corrupt => "corrupt",
+            DecompressError.ChecksumMismatch => "checksum", DecompressError.Truncated => "truncated",
+            DecompressError.OutputTooLarge => "large",
+            std.sys.IoError { .. } => "io", std.os.Errno { .. } => "errno",
+        }
+        assert lz_text == "missing" || lz_text == "failed" || lz_text == "io"
+    }
+}
+
+/// Appends `n` bits of `value` (LSB first) to an in-progress byte, flushing whole bytes.
+priv fn bits_put(mut out: Vec<u8>, acc0: u64, nb0: u64, value: u64, n: u64) -> (u64, u64) {
+    let acc: u64 = acc0
+    let nb: u64 = nb0
+    for k in 0..n {
+        acc |= ((value >> k) & 1u64) << nb
+        nb += 1
+        if nb == 8 {
+            out.push(acc.to_u8())
+            acc = 0
+            nb = 0
+        }
+    }
+    (acc, nb)
+}
+
+/// A gzip member whose body is one final fixed-Huffman block of `count` copies of 'a'. Each copy
+/// costs its eight-bit code, so compressed bytes are about as many as decoded ones: the stream
+/// spans many 64 KiB reads while a 4 KiB step consumes only a sliver of one read.
+priv fn literal_gz(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let head: [u8; 10] = [0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0x03]
+    out.push_bytes(head)
+    let acc: u64 = 0
+    let nb: u64 = 0
+    let pair = bits_put(mut out, acc, nb, 1u64 | (1u64 << 1), 3)
+    acc = pair.0
+    nb = pair.1
+    // 'a' is symbol 97, whose fixed code is 0x30 + 97 = 0x91; LSB-first that is 0x89.
+    let reversed: u64 = 0x89
+    let payload: Vec<u8> = []
+    for _i in 0..count { payload.push(97u8) }
+    let crc: u32 = std.hash.crc32(payload.view_of())
+    for _i in 0..count {
+        let next = bits_put(mut out, acc, nb, reversed, 8)
+        acc = next.0
+        nb = next.1
+    }
+    let end = bits_put(mut out, acc, nb, 0u64, 7)
+    acc = end.0
+    nb = end.1
+    if nb > 0 { out.push(acc.to_u8()) }
+    let tail: [u8; 8] = [
+        crc.to_u8(),
+        (crc >> 8).to_u8(),
+        (crc >> 16).to_u8(),
+        (crc >> 24).to_u8(),
+        (count & 0xff).to_u8(),
+        ((count >> 8) & 0xff).to_u8(),
+        ((count >> 16) & 0xff).to_u8(),
+        ((count >> 24) & 0xff).to_u8(),
+    ]
+    out.push_bytes(tail)
+    out
+}
+
+test "bgrep streams small gzip members under a tiny step cap without losing a byte" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-tiny")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let path: str = std.path.join(base, "tiny.gz")
+        let encoded: Vec<u8> = []
+        encoded.push_bytes(GZIP_HELLO)
+        encoded.push_bytes(GZIP_MULTI)
+        std.sys.Fs.write(path, encoded)?
+        let fd = std.os.open(path, 0, 0)?
+        defer std.os.close_quiet(move fd)
+        let s = stream_from_fd(fd.borrow(), GZIP_HELLO, path, 0)?
+        let want: str = "hello gzip\nfirst gz\nsecond gz\n"
+        let got: Vec<u8> = []
+        let steps: u64 = 0
+        while true {
+            let chunk: Vec<u8> = []
+            match stream_next(mut s, mut chunk, 8)? {
+                .Some(n) => {
+                    assert n > 0 && n <= 8
+                    got.push_bytes(chunk.view_of())
+                    steps += 1
+                },
+                .None => break,
+            }
+        }
+        assert steps > 0
+        assert got.len() == want.len
+        for i in 0..got.len() { assert got[i] == want.byte(i) }
+    }
+}
+
+test "bgrep keeps the gzip decoder's staged input bounded across many reads" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-staged")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let path: str = std.path.join(base, "literal.gz")
+        let encoded: Vec<u8> = literal_gz(262_144)
+        assert encoded.len() > 3 * STREAM_CHUNK
+        std.sys.Fs.write(path, encoded)?
+        let fd = std.os.open(path, 0, 0)?
+        defer std.os.close_quiet(move fd)
+        let s = stream_from_fd(fd.borrow(), GZIP_HELLO, path, 0)?
+        let total: u64 = 0
+        let peak: u64 = 0
+        while true {
+            let chunk: Vec<u8> = []
+            match stream_next(mut s, mut chunk, 4_096)? {
+                .Some(n) => {
+                    assert n > 0 && n <= 4_096
+                    total += n
+                    let staged: u64 = s.gz.staged_input()
+                    if staged > peak { peak = staged }
+                },
+                .None => break,
+            }
+        }
+        assert total == 262_144
+        assert peak <= 2 * STREAM_CHUNK
+    }
+}
+
+/// Compresses `raw` to `out_path` with bzip2 (`-z -c` to stdout), answering whether the tool ran.
+priv fn bzip2_into(raw: str, out_path: str) -> bool needs { std.sys.Process } {
+    compress_with("bzip2", ["-z", "-c"], raw, out_path)
+}
+
+test "bgrep fallback tools keep non UTF-8 bytes byte exact, cap output, and take a path with --" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-bytes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let raw_path: str = std.path.join(base, "raw.bin")
+        let payload: [u8; 4] = [0xff, 0xfe, 0x00, 0x80]
+        let raw: Vec<u8> = []
+        raw.push_bytes(payload)
+        std.sys.Fs.write(raw_path, raw)?
+        let bz_path: str = std.path.join(base, "raw.bin.bz2")
+        let dash_name: str = "-f.bz2"
+        let dash_path: str = std.path.join(base, dash_name)
+        let have: bool = bzip2_into(raw_path, bz_path)
+        let have_dash: bool = bzip2_into(raw_path, dash_path)
+        if have {
+            // Exact bytes: a lossy UTF-8 decode would turn each of these into U+FFFD.
+            let fd = std.os.open(bz_path, 0, 0)?
+            defer std.os.close_quiet(move fd)
+            let s = stream_from_fd(fd.borrow(), BZIP2_HELLO, bz_path.clone(), 0)?
+            let out: Vec<u8> = []
+            let _total: u64 = stream_read_all(mut s, mut out)?
+            assert out.len() == 4
+            for i in 0..4 { assert out[i] == payload[i] }
+            let fd_cap = std.os.open(bz_path, 0, 0)?
+            defer std.os.close_quiet(move fd_cap)
+            let capped = try {
+                let s2 = stream_from_fd(fd_cap.borrow(), BZIP2_HELLO, bz_path.clone(), 2)?
+                let out2: Vec<u8> = []
+                let _ = stream_read_all(mut s2, mut out2)?
+                0u64
+            } catch {
+                DecompressError.OutputTooLarge => 5u64,
+                _ => ?,
+            }
+            assert capped == 5
+        }
+        if have_dash {
+            // The tool runs from the file's directory with the bare name "-f.bz2": without `--` as
+            // the end of options, bzip2 would read that name as flags.
+            let cmd: std.sys.Command = tool_command(Compression.Bzip2, dash_name)
+            std.sys.in_dir(mut cmd, base)
+            cmd.stderr = std.sys.Stream.Null
+            let output: std.sys.BytesOutput = std.sys.run_bytes(cmd, 0)?
+            assert output.stdout.len() == 4
+            for i in 0..4 { assert output.stdout[i] == payload[i] }
+        }
+    }
+}
+
+test "bgrep pure Blood gzip and zstd throughput stays far above a megabyte per second" {
+    provide { std.os.Libc } {
+        let start = std.perf.now_ns()
+        let total: u64 = 0
+        for _round in 0..8 {
+            let gz = decompress_bytes(vec_of(GZIP_BIG), GZIP_BIG, "big.gz", 0)?
+            total += gz.len()
+            let zs = decompress_bytes(vec_of(ZSTD_BIG), ZSTD_BIG, "big.zst", 0)?
+            total += zs.len()
+        }
+        let elapsed = std.perf.now_ns() - start
+        assert total == BIG_LEN * 16
+        assert elapsed > 0
+        assert elapsed < 8_000_000_000
+    }
+}
+
+test "-z with --null-data and -U caps decompressed output at ZIP_WHOLE_MAX_BYTES with OutputTooLarge" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bgrep-zipcap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+
+        // A tiny multi-frame zstd bomb (~6 KiB) that expands to 130 MiB (> the 128 MiB cap).
+        let zeros: Vec<u8> = Vec.filled<u8>(1_048_576u64, 0u8)
+        let frame: Vec<u8> = std.compress.zstd.compress(zeros.view_of())
+        let bomb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frame.len() * 130u64)
+        for _i in 0..130u64 { bomb.push_bytes(frame.view_of()) }
+        let zst: str = t_host_join(root, "bomb.zst")
+        std.sys.Fs.write(zst, bomb.into_vec())?
+
+        let want_code: i32 = zip_err_code(DecompressError.OutputTooLarge)
+        for flag in ["--null-data", "-U"] {
+            let opts: Options = t_opts(["-z", flag.clone(), "zz\\nqq"])?
+            let eng: Engine = Engine.new(opts)?
+            let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+            let ctx: Ctx = Ctx.new(0, 0)
+            let code: i32 = try {
+                let _ = search_compressed_path(zst, opts, eng, false, file_shape(opts), mut sink, mut ctx, SinkMode.Buffer)?
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+                NotFound {} => -2i32,
+            }
+            assert code == want_code
+            assert zip_err_message(code) == "decompressed output exceeds the size cap"
+        }
+    }
+}
+
+test "walked -z -q uses the directory entry name for compression suffix detection" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_bgrep_zq_bad")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let bad: str = t_host_join(root, "bad.gz")
+        std.sys.Fs.write(bad, std.bytes.of_str("needle in plain text pretending to be gz\n"))?
+        let opts: Options = t_opts(["-z", "-q", "needle", root.clone()])?
+        let eng: Engine = Engine.new(opts)?
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let dir: std.os.DirFd = std.os.DirFd.open_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let names: std.bytes.Bytes = std.bytes.Bytes.new()
+        names.push_str("bad.gz")
+        names.push_byte(0u8)
+        let fcfg: WalkFileCfg = WalkFileCfg { color: false, shape: file_shape(opts), early_64k: false, sink_mode: .Buffer }
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+        let ctx: Ctx = Ctx.new(0, 0)
+        let log: FragmentLog = FragmentLog {}
+        // Under -z -q, shown is empty b"", yet bad.gz must still be recognized as .gz and fail decode
+        // rather than falling through as plain text and returning a false-positive match.
+        match search_walked_in_dir(dir, names, 0, 6, b"", opts, eng, fcfg, b"", mut scratch, mut out, mut ctx, mut log) {
+            .Done { res } => match res {
+                .Err(code) => assert code != 0i32,
+                .Ok(_) => assert false,
+            },
+            .Huge { fd: hfd, .. } => { std.os.close_quiet(move hfd); assert false },
+        }
+    }
+}
+
+test "w33dec: detect_compression distinguishes LZ4 and Zstd after skippable frames" {
+    let skip_lz4: [u8; 12] = [0x50, 0x2a, 0x4d, 0x18, 0x00, 0x00, 0x00, 0x00, 0x04, 0x22, 0x4d, 0x18]
+    assert detect_compression(skip_lz4, b"x") is Compression.Lz4
+    let skip2_lz4: [u8; 22] = [
+        0x51, 0x2a, 0x4d, 0x18, 0x02, 0x00, 0x00, 0x00, 0xaa, 0xbb,
+        0x5f, 0x2a, 0x4d, 0x18, 0x00, 0x00, 0x00, 0x00,
+        0x04, 0x22, 0x4d, 0x18,
+    ]
+    assert detect_compression(skip2_lz4, b"x.zst") is Compression.Lz4
+    let skip_zstd: [u8; 12] = [0x50, 0x2a, 0x4d, 0x18, 0x00, 0x00, 0x00, 0x00, 0x28, 0xb5, 0x2f, 0xfd]
+    assert detect_compression(skip_zstd, b"x.lz4") is Compression.Zstd
+    let skip_long: [u8; 12] = [0x50, 0x2a, 0x4d, 0x18, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00]
+    assert detect_compression(skip_long, b"data.lz4") is Compression.Lz4
+    assert detect_compression(skip_long, b"data.LZ4") is Compression.Lz4
+    assert detect_compression(skip_long, b"data.bin") is Compression.Zstd
+    let skip_only: [u8; 8] = [0x50, 0x2a, 0x4d, 0x18, 0x00, 0x00, 0x00, 0x00]
+    assert detect_compression(skip_only, b"x") is Compression.Zstd
+}

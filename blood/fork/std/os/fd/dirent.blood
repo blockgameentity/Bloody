@@ -1,0 +1,773 @@
+/// Streaming raw directory cursor (`RawDirent`, `DirCursor`), `remove_tree_at_bytes`, and `list_dir*` helpers.
+namespace std;
+
+// ============================================================================
+// Streaming raw directory cursor (`RawDirent` + `DirCursor`) & `remove_tree_at_bytes`
+// ============================================================================
+
+/// Zero-copy coordinates of one non-dot entry inside a `DirCursor` buffer (`buf[name_off..name_off + name_len]`,
+/// guaranteed NUL-terminated at `buf[name_off + name_len] == 0`). `dtype` is the kernel `DT_*` byte
+/// (`0` = `DT_UNKNOWN`, `4` = `DT_DIR`, `8` = `DT_REG`, `10` = `DT_LNK`).
+@derive(std.Eq, std.Show, Copy)
+pub struct std.os.RawDirent {
+    pub name_off: u64,
+    pub name_len: u64,
+    pub dtype: u8,
+    pub hidden: bool = false,
+    pub ino: u64 = 0u64,
+}
+
+/// Streaming zero-allocation cursor over raw `getdents64` / `__getdirentries64` chunks read into a
+/// caller-owned `std.bytes.Bytes` scratch buffer. Skips `.` and `..`, validates record framing and
+/// trailing NUL bytes, and supports arbitrary non-UTF-8 entry names.
+@derive(Copy)
+pub struct std.os.DirCursor {
+    priv seek: i64,
+    priv filled: u64,
+    priv at: u64,
+    priv layout: std.sys.DirentLayout,
+}
+
+/// Creates a fresh `DirCursor` positioned at the start of an open `DirFd`.
+pub fn std.os.DirCursor.new() -> std.os.DirCursor {
+    std.os.DirCursor { seek: 0i64, filled: 0u64, at: 0u64, layout: std.sys.dirent_layout() }
+}
+
+/// Byte count filled into `buf` by the most recent `DirCursor.read_chunk` call.
+pub fn std.os.DirCursor.chunk_bytes(cur: std.os.DirCursor) -> u64 {
+    cur.filled
+}
+
+/// A cursor over bytes some reader already filled into `buf[0..filled]`, positioned at record
+/// offset `at`: parallel workers decode disjoint record ranges of one shared chunk without a
+/// second `getdents` call.
+pub fn std.os.DirCursor.over(filled: u64, at: u64) -> std.os.DirCursor {
+    std.os.DirCursor { seek: 0i64, filled, at, layout: std.sys.dirent_layout() }
+}
+
+/// The cursor's byte offset: the start of the record the next `next_in_chunk` decodes.
+pub fn std.os.DirCursor.at(cur: std.os.DirCursor) -> u64 {
+    cur.at
+}
+
+priv fn read_dents_raw_fd(raw_fd: i32, mut buf: [u8], mut seek: std.sys.DirSeek) -> i64 fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        return std.rt.win_read_dents(raw_fd, mut buf)?
+    }
+    loop {
+        let got: std.os.Attempt<i64> = try {
+            provide { std.os.FdAtSys } {
+                let n: i64 = if std.os.linux() {
+                    std.os.getdents64(raw_fd, mut buf)?
+                } else if std.os.target() is .MacOs {
+                    std.os.FdAtSys.getdirentries(raw_fd, mut buf, mut seek)?
+                } else {
+                    fail std.os.Errno { code: std.os.ENOSYS }
+                }
+                std.os.Attempt.Done { value: n }
+            }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        if std.os.settle(got)? is std.Option.Some { value: n } { break n }
+    }
+}
+
+priv const DIR_CURSOR_MIN_CHUNK: u64 = 4096u64
+priv const DIR_CURSOR_MAX_CHUNK: u64 = 2_147_483_647u64
+
+/// Clamps a directory-read chunk size into `4096..=2_147_483_647` (matching `getdents64` / Darwin `INT_MAX`).
+priv fn dir_cursor_chunk_cap(chunk_cap: u64) -> u64 {
+    if chunk_cap < DIR_CURSOR_MIN_CHUNK {
+        DIR_CURSOR_MIN_CHUNK
+    } else if chunk_cap > DIR_CURSOR_MAX_CHUNK {
+        DIR_CURSOR_MAX_CHUNK
+    } else {
+        chunk_cap
+    }
+}
+
+/// Reads the next chunk of packed kernel dirents (`<= chunk_cap` bytes, clamped to
+/// `4096..=2_147_483_647`) from `dir` into `buf`, returning `true` when at least one byte was read
+/// and `false` at EOF.
+pub fn std.os.DirCursor.read_chunk(
+    mut cur: std.os.DirCursor, dir: std.os.DirFd, mut buf: std.bytes.Bytes, chunk_cap: u64,
+) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let cap: u64 = dir_cursor_chunk_cap(chunk_cap)
+    if buf.len() < cap { buf = std.bytes.Bytes.zeroed(cap) }
+    let seek_box: std.sys.DirSeek = std.sys.DirSeek { pos: cur.seek }
+    let n: i64 = {
+        let slice: [u8] = buf.slice_mut(0u64, cap)
+        read_dents_raw_fd(dir.raw, mut slice, mut seek_box)?
+    }
+    cur.seek = seek_box.pos
+    cur.at = 0u64
+    if n <= 0i64 {
+        cur.filled = 0u64
+        false
+    } else {
+        cur.filled = n.to_u64()
+        true
+    }
+}
+
+@inline
+priv fn is_dot_or_dotdot_bytes(buf: std.bytes.Bytes, name_at: u64, max_end: u64) -> bool {
+    if buf.byte(name_at) != '.' { return false }
+    if name_at + 1u64 < max_end && buf.byte(name_at + 1u64) == 0u8 { return true }
+    name_at + 2u64 < max_end && buf.byte(name_at + 1u64) == '.' && buf.byte(name_at + 2u64) == 0u8
+}
+
+priv fn decode_dirent_at(
+    buf: std.bytes.Bytes, filled: u64, at: u64, layout: std.sys.DirentLayout,
+) -> (u64, u64, u64, u8, bool) fails { std.os.Errno } {
+    if filled > buf.len() || filled - at < layout.name_at {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let reclen: u64 = dirent_len(buf.byte(at + layout.rec_at), buf.byte(at + layout.rec_at + 1u64))
+    if reclen < layout.name_at || reclen > filled - at {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let name_at: u64 = at + layout.name_at
+    let rec_end: u64 = at + reclen
+    let namlen: u64 = match layout.namlen_at {
+        std.Option.None {} => std.bytes.find_byte(buf.view_range(0u64, rec_end), name_at, rec_end, 0u8) - name_at,
+        std.Option.Some { value: len_at } => dirent_len(buf.byte(at + len_at), buf.byte(at + len_at + 1u64)),
+    }
+    if namlen == 0u64 || layout.name_at + namlen >= reclen || buf.byte(name_at + namlen) != 0u8 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let hidden: bool = (std.os.target() is .Windows) && (buf.byte(at + 8u64) & 1u8) != 0u8
+    (reclen, name_at, namlen, buf.byte(at + layout.type_at), hidden)
+}
+
+/// Scans the currently loaded chunk `buf[0..cur.filled]` in L1 cache without advancing `cur`,
+/// returning `true` iff any entry in the chunk has exact name `target` (e.g. `"CACHEDIR.TAG"`).
+pub fn std.os.DirCursor.chunk_has_name(cur: std.os.DirCursor, buf: std.bytes.Bytes, target: str) -> bool {
+    let want_len: u64 = target.len
+    if want_len == 0u64 || cur.filled == 0u64 || cur.filled > buf.len() { return false }
+    let tb: [u8] = target
+    if std.bytes.find_byte(tb, 0u64, want_len, 0u8) < want_len { return false }
+    let at: u64 = 0u64
+    while at < cur.filled {
+        if cur.filled - at < cur.layout.name_at { return false }
+        let reclen: u64 = dirent_len(buf.byte(at + cur.layout.rec_at), buf.byte(at + cur.layout.rec_at + 1u64))
+        if reclen < cur.layout.name_at || reclen > cur.filled - at { return false }
+        let name_at: u64 = at + cur.layout.name_at
+        let rec_end: u64 = at + reclen
+        if cur.layout.name_at + want_len < reclen
+            && buf.byte(name_at) == target.byte(0u64)
+            && buf.byte(name_at + want_len) == 0u8
+        {
+            let namlen: u64 = match cur.layout.namlen_at {
+                std.Option.None {} => want_len,
+                std.Option.Some { value: len_at } => dirent_len(buf.byte(at + len_at), buf.byte(at + len_at + 1u64)),
+            }
+            if namlen == want_len {
+                let eq: bool = for k in 1..want_len {
+                    if buf.byte(name_at + k) != target.byte(k) { break false }
+                } else { true }
+                if eq && name_at + want_len < rec_end { return true }
+            }
+        }
+        at += reclen
+    }
+    false
+}
+
+/// Yields the next non-dot `RawDirent` from the currently loaded chunk `buf[0..cur.filled]`, or
+/// `None` when the chunk is exhausted. Fails `EINVAL` on a malformed dirent record.
+pub fn std.os.DirCursor.next_in_chunk(
+    mut cur: std.os.DirCursor, buf: std.bytes.Bytes,
+) -> std.Option<std.os.RawDirent> fails { std.os.Errno } {
+    while cur.at < cur.filled {
+        let at: u64 = cur.at
+        let (reclen, name_at, namlen, dtype, hidden) = decode_dirent_at(buf, cur.filled, at, cur.layout)?
+        cur.at = at + reclen
+        if !is_dot_or_dotdot_bytes(buf, name_at, at + reclen) {
+            let ino: u64 = if std.os.target() is .Linux { std.bytes.load_u64_le(buf.view_of(), at) } else { 0u64 }
+            return .Some(std.os.RawDirent { name_off: name_at, name_len: namlen, dtype, hidden, ino })
+        }
+    }
+    .None
+}
+
+/// Yields the next non-dot `RawDirent` from `dir`, refilling `buf` (`chunk_cap` bytes) as needed.
+pub fn std.os.DirCursor.next(
+    mut cur: std.os.DirCursor, dir: std.os.DirFd, mut buf: std.bytes.Bytes, chunk_cap: u64,
+) -> std.Option<std.os.RawDirent> needs { std.os.Libc } fails { std.os.Errno } {
+    loop {
+        if cur.next_in_chunk(buf)? is .Some(d) { return .Some(d) }
+        if !cur.read_chunk(dir, mut buf, chunk_cap)? { return .None }
+    }
+}
+
+@cold
+priv fn validate_leaf_long(is_windows: bool, leaf: [u8]) -> bool {
+    let n: u64 = leaf.len
+    if is_windows {
+        std.bytes.find_byte3(leaf, 0u64, n, 0u8, '/', '\\') == n && std.bytes.find_byte(leaf, 0u64, n, ':') == n
+    } else {
+        std.bytes.find_byte2(leaf, 0u64, n, 0u8, '/') == n
+    }
+}
+
+/// Whether `leaf` is exactly one path component under `is_windows`'s rules, failing `EINVAL`
+/// when it is not: empty, `.`, `..` and a NUL are never a leaf, and neither is a separator
+/// (`/` always; `\` on Windows) nor a Windows drive colon — so `..\victim`, `sub\leaf`,
+/// `C:\victim`, `C:foo` and `\\server\share` can never reach a descriptor-relative call. A
+/// POSIX name may hold a backslash and a colon, and both stay legal there.
+///
+/// The rule arrives as `is_windows: bool` instead of being read here because `std.os` sits below
+/// `std.path`: [[validate_single_leaf_bytes]] states this build's flavour once, and a caller above
+/// both layers (a `*at` helper over a foreign filesystem) states its own.
+@inline
+pub fn std.os.validate_single_leaf_bytes_in(is_windows: bool, leaf: [u8]) fails { std.os.Errno } {
+    if leaf.len == 0u64 { fail std.os.Errno { code: std.os.EINVAL } }
+    if leaf[0] == '.' && (leaf.len == 1u64 || (leaf.len == 2u64 && leaf[1] == '.')) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let n: u64 = leaf.len
+    if n >= 24u64 {
+        if !validate_leaf_long(is_windows, leaf) { fail std.os.Errno { code: std.os.EINVAL } }
+        return
+    }
+    for i in 0..n {
+        let b: u8 = leaf[i]
+        if b == 0u8 || b == '/' || (is_windows && (b == '\\' || b == ':')) {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+    }
+}
+
+/// [[std.os.validate_single_leaf_bytes_in]] under this build's path rules, so `*at_bytes` helpers
+/// refuse the same leaves `std.path` would read as more than one component.
+priv fn validate_single_leaf_bytes(leaf: [u8]) fails { std.os.Errno } {
+    std.os.validate_single_leaf_bytes_in(std.os.windows(), leaf)?
+}
+
+@derive(Copy)
+priv struct RmChildSpan { priv off: u64, priv len: u16, priv dtype: u8 }
+
+/// Maximum concurrently open `DirFd`s held during one `DirFd.remove_tree_at_bytes` descent;
+/// deeper subtrees (and `EMFILE` hits under tight `RLIMIT_NOFILE`) unwind and re-descend
+/// iteratively via `open_dir_chain_borrowed` using at most 2 open descriptors.
+priv const RM_TREE_MAX_OPEN_DIRS: u64 = 64u64
+
+@derive(Copy)
+priv enum RmByteEntry {
+    Done,
+    NotDir,
+    Deferred,
+}
+
+@derive(Copy)
+priv enum RmDirHint {
+    KnownDir,
+    ProbeDir,
+}
+
+priv fn clone_byte_segs(segs: std.Vec<std.Vec<u8>>) -> std.Vec<std.Vec<u8>> {
+    let out: std.Vec<std.Vec<u8>> = std.Vec.with_capacity(segs.len())
+    for i: u64 in 0..segs.len() { out.push(segs[i].clone()) }
+    out
+}
+
+priv fn clone_byte_segs_with(base: std.Vec<std.Vec<u8>>, leaf: [u8]) -> std.Vec<std.Vec<u8>> {
+    let out: std.Vec<std.Vec<u8>> = std.Vec.with_capacity(base.len() + 1u64)
+    for i: u64 in 0..base.len() { out.push(base[i].clone()) }
+    let leaf_v: std.Vec<u8> = std.Vec.with_capacity(leaf.len)
+    leaf_v.push_bytes(leaf)
+    out.push(move leaf_v)
+    out
+}
+
+/// Re-opens `root/segs[0]/.../segs[count-1]` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` at every
+/// component, holding at most 2 open descriptors regardless of depth and never following symlinks.
+priv fn open_dir_chain_borrowed(
+    root: std.os.BorrowedDirFd,
+    segs: std.Vec<std.Vec<u8>>,
+    count: u64,
+    mut failed_len: u64,
+) -> std.os.DirFd
+    needs { std.os.Libc }
+    fails { std.os.Errno }
+{
+    let first: std.os.DirFd = try {
+        root.open_dir_at_nofollow_bytes(segs[0].view_of())?
+    } catch {
+        std.os.Errno { code } => {
+            failed_len = 1
+            fail std.os.Errno { code }
+        }
+    }
+    loop (cur: std.os.DirFd = move first, i: u64 = 1) {
+        if i >= count { break cur }
+        let next: std.os.DirFd = try { cur.open_dir_at_nofollow_bytes(segs[i].view_of())? } catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move cur)
+                failed_len = i + 1
+                fail std.os.Errno { code }
+            }
+        }
+        std.os.DirFd.close_quiet(move cur)
+        continue(move next, i + 1)
+    }
+}
+
+priv fn open_dir_chain_bytes(
+    root: std.os.DirFd,
+    segs: std.Vec<std.Vec<u8>>,
+    count: u64,
+    mut failed_len: u64,
+) -> std.os.DirFd
+    needs { std.os.Libc }
+    fails { std.os.Errno }
+{
+    open_dir_chain_borrowed(root.borrow_dir(), segs, count, mut failed_len)?
+}
+
+priv fn unlink_at_bytes_ok_borrowed(dir: std.os.BorrowedDirFd, leaf: [u8], flags: i32)
+    needs { std.os.Libc }
+    fails { std.os.Errno }
+{
+    let code: i32 = try { dir.unlink_at_bytes(leaf, flags)?; 0 } catch {
+        std.os.Errno { code } => code,
+    }
+    if code != 0 && code != std.os.ENOENT { fail std.os.Errno { code } }
+}
+
+/// Unlinks `leaf` under `dir`, ignoring `ENOENT` and appending `leaf` to `rel` on failure.
+priv fn unlink_at_bytes_ok(
+    dir: std.os.DirFd,
+    leaf: [u8],
+    flags: i32,
+    mut rel: std.Vec<std.Vec<u8>>,
+)
+    needs { std.os.Libc }
+    fails { std.os.Errno }
+{
+    try { unlink_at_bytes_ok_borrowed(dir.borrow_dir(), leaf, flags)? } catch {
+        std.os.Errno { code } => {
+            rel.push(std.slice.to_vec(leaf))
+            fail std.os.Errno { code }
+        }
+    }
+}
+
+priv fn rmdir_chain_borrowed(
+    root: std.os.BorrowedDirFd,
+    segs: std.Vec<std.Vec<u8>>,
+    mut failed_len: u64,
+)
+    needs { std.os.Libc }
+    fails { std.os.Errno }
+{
+    let n: u64 = segs.len()
+    if n == 0 { return }
+    failed_len = n
+    if n == 1 {
+        unlink_at_bytes_ok_borrowed(root, segs[0].view_of(), std.os.AT_REMOVEDIR)?
+        return
+    }
+    let parent_len: u64 = n - 1
+    let err: i32 = try {
+        let pdir: std.os.DirFd = open_dir_chain_borrowed(root, segs, parent_len, mut failed_len)?
+        defer std.os.DirFd.close_quiet(move pdir)
+        unlink_at_bytes_ok_borrowed(pdir.borrow_dir(), segs[parent_len].view_of(), std.os.AT_REMOVEDIR)?
+        0
+    } catch { std.os.Errno { code } => code }
+    if err != 0 && err != std.os.ENOENT { fail std.os.Errno { code: err } }
+}
+
+priv fn rmdir_chain_bytes(
+    root: std.os.DirFd,
+    segs: std.Vec<std.Vec<u8>>,
+    mut failed_len: u64,
+)
+    needs { std.os.Libc }
+    fails { std.os.Errno }
+{
+    rmdir_chain_borrowed(root.borrow_dir(), segs, mut failed_len)?
+}
+
+priv fn is_dir_at_bytes(dir: std.os.DirFd, child: [u8]) -> bool needs { std.os.Libc } {
+    try {
+        mode_kind(std.sys.stat_mode(dir.fstatat_bytes(child, std.os.AT_SYMLINK_NOFOLLOW)?)) is std.sys.FileKind.Dir
+    } catch { std.os.Errno { .. } => false }
+}
+
+priv fn rm_try_rmdir_or_defer_bytes(
+    dir: std.os.DirFd,
+    child: [u8],
+    hint: RmDirHint,
+    rel: std.Vec<std.Vec<u8>>,
+    mut deep: std.Vec<std.Vec<std.Vec<u8>>>,
+) -> RmByteEntry needs { std.os.Libc } fails { std.os.Errno } {
+    let rcode: i32 = try { dir.unlink_at_bytes(child, std.os.AT_REMOVEDIR)?; 0 } catch {
+        std.os.Errno { code } => code,
+    }
+    if rcode == 0 || rcode == std.os.ENOENT {
+        RmByteEntry.Done
+    } else if rcode == std.os.ENOTDIR {
+        RmByteEntry.NotDir
+    } else if rcode == std.os.ENOTEMPTY || rcode == std.os.EEXIST {
+        deep.push(clone_byte_segs_with(rel, child))
+        RmByteEntry.Deferred
+    } else if hint is RmDirHint.ProbeDir && !is_dir_at_bytes(dir, child) {
+        RmByteEntry.NotDir
+    } else {
+        fail std.os.Errno { code: rcode }
+    }
+}
+
+priv fn rm_dir_entry_at_bytes(
+    dir: std.os.DirFd,
+    child: [u8],
+    open_depth: u64,
+    hint: RmDirHint,
+    mut dent_buf: std.bytes.Bytes,
+    mut rel: std.Vec<std.Vec<u8>>,
+    mut deep: std.Vec<std.Vec<std.Vec<u8>>>,
+    mut hit_emfile: bool,
+) -> RmByteEntry needs { std.os.Libc } fails { std.os.Errno } {
+    let fast: i32 = try { dir.unlink_at_bytes(child, std.os.AT_REMOVEDIR)?; 0 } catch {
+        std.os.Errno { code } => code,
+    }
+    if fast == 0 || fast == std.os.ENOENT { return RmByteEntry.Done }
+    if fast == std.os.ENOTDIR { return RmByteEntry.NotDir }
+    if fast != std.os.ENOTEMPTY && fast != std.os.EEXIST {
+        if hint is RmDirHint.ProbeDir && !is_dir_at_bytes(dir, child) { return RmByteEntry.NotDir }
+        rel.push(std.slice.to_vec(child))
+        fail std.os.Errno { code: fast }
+    }
+    if open_depth >= RM_TREE_MAX_OPEN_DIRS || hit_emfile {
+        deep.push(clone_byte_segs_with(rel, child))
+        return RmByteEntry.Deferred
+    }
+    let opened: bool = false
+    let sub_def: bool = false
+    let err: i32 = try {
+        let sub: std.os.DirFd = dir.open_dir_at_nofollow_bytes(child)?
+        opened = true
+        let saved_len: u64 = rel.len()
+        let child_v: std.Vec<u8> = std.Vec.with_capacity(child.len)
+        child_v.push_bytes(child)
+        rel.push(move child_v)
+        sub_def = rm_clear_dir_fd_bytes(move sub, open_depth + 1u64, mut dent_buf, mut rel, mut deep, mut hit_emfile)?
+        rel.truncate(saved_len)
+        0
+    } catch { std.os.Errno { code } => code }
+    if err == 0 {
+        if sub_def {
+            RmByteEntry.Deferred
+        } else {
+            unlink_at_bytes_ok(dir, child, std.os.AT_REMOVEDIR, mut rel)?
+            RmByteEntry.Done
+        }
+    } else if !opened && err == std.os.ENOENT {
+        RmByteEntry.Done
+    } else if !opened && (err == std.os.ENOTDIR || err == std.os.ELOOP) {
+        RmByteEntry.NotDir
+    } else if !opened && err == std.os.EMFILE && open_depth > 1u64 {
+        let res: RmByteEntry = try {
+            rm_try_rmdir_or_defer_bytes(dir, child, hint, rel, mut deep)?
+        } catch {
+            std.os.Errno { code } => {
+                rel.push(std.slice.to_vec(child))
+                fail std.os.Errno { code }
+            }
+        }
+        if res is RmByteEntry.Deferred { hit_emfile = true }
+        res
+    } else {
+        if !opened { rel.push(std.slice.to_vec(child)) }
+        fail std.os.Errno { code: err }
+    }
+}
+
+priv fn rm_clear_dir_fd_bytes(
+    move sub: std.os.DirFd,
+    open_depth: u64,
+    mut dent_buf: std.bytes.Bytes,
+    mut rel: std.Vec<std.Vec<u8>>,
+    mut deep: std.Vec<std.Vec<std.Vec<u8>>>,
+    mut hit_emfile: bool,
+) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    defer std.os.DirFd.close_quiet(move sub)
+    let names: std.bytes.Bytes = std.bytes.Bytes.new()
+    let kids: std.Vec<RmChildSpan> = []
+    let cur: std.os.DirCursor = std.os.DirCursor.new()
+    while cur.next(sub, mut dent_buf, 8192u64)? is .Some(d) {
+        if d.name_len > 65535u64 { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+        let off: u64 = names.len()
+        names.push_bytes(dent_buf.view_range(d.name_off, d.name_off + d.name_len))
+        kids.push(RmChildSpan { off, len: d.name_len.to_u16(), dtype: d.dtype })
+    }
+    let deferred: bool = false
+    for i in 0..kids.len() {
+        let k: RmChildSpan = kids[i]
+        let fo: u64 = k.off
+        let fl: u64 = k.len.to_u64()
+        let child: [u8] = names.view_range(fo, fo + fl)
+        let is_dir: bool = if k.dtype == 4u8 {
+            true
+        } else if k.dtype == 8u8 || k.dtype == 10u8 {
+            false
+        } else {
+            let st_res: std.Option<std.sys.CStat> = try {
+                std.Option.Some { value: sub.fstatat_bytes(child, std.os.AT_SYMLINK_NOFOLLOW)? }
+            } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.ENOENT {
+                        .None
+                    } else {
+                        rel.push(std.slice.to_vec(child))
+                        fail std.os.Errno { code }
+                    }
+                }
+            }
+            match st_res {
+                std.Option.Some { value: cst } => mode_kind(std.sys.stat_mode(cst)) is std.sys.FileKind.Dir,
+                std.Option.None => continue,
+            }
+        }
+        if is_dir {
+            match rm_dir_entry_at_bytes(sub, child, open_depth, RmDirHint.KnownDir, mut dent_buf, mut rel, mut deep, mut hit_emfile)? {
+                RmByteEntry.Done => (),
+                RmByteEntry.NotDir => unlink_at_bytes_ok(sub, child, 0, mut rel)?,
+                RmByteEntry.Deferred => deferred = true,
+            }
+        } else {
+            let code: i32 = try { sub.unlink_at_bytes(child, 0)?; 0 } catch {
+                std.os.Errno { code } => code,
+            }
+            if code == std.os.EISDIR || code == std.os.EPERM {
+                let hint: RmDirHint = if code == std.os.EISDIR { RmDirHint.KnownDir } else { RmDirHint.ProbeDir }
+                match rm_dir_entry_at_bytes(sub, child, open_depth, hint, mut dent_buf, mut rel, mut deep, mut hit_emfile)? {
+                    RmByteEntry.Done => (),
+                    RmByteEntry.NotDir => {
+                        rel.push(std.slice.to_vec(child))
+                        fail std.os.Errno { code }
+                    }
+                    RmByteEntry.Deferred => deferred = true,
+                }
+            } else if code != 0 && code != std.os.ENOENT {
+                rel.push(std.slice.to_vec(child))
+                fail std.os.Errno { code }
+            }
+        }
+    }
+    deferred
+}
+
+priv fn rm_drain_deferred_bytes_borrowed(
+    parent: std.os.BorrowedDirFd,
+    root_leaf: [u8],
+    mut dent_buf: std.bytes.Bytes,
+    move initial_deep: std.Vec<std.Vec<std.Vec<u8>>>,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let init: std.Vec<std.Vec<std.Vec<u8>>> = move initial_deep
+    let work: std.Vec<std.Vec<std.Vec<u8>>> = std.Vec.with_capacity(init.len() + 1u64)
+    let root_seg: std.Vec<u8> = std.Vec.with_capacity(root_leaf.len)
+    root_seg.push_bytes(root_leaf)
+    work.push([move root_seg])
+    while init.len() > 0u64 {
+        let d: std.Vec<std.Vec<u8>> = try { init.pop()? } catch { std.NotFound {} => break }
+        work.push(move d)
+    }
+    while work.len() > 0u64 {
+        let anchor: std.Vec<std.Vec<u8>> = try { work.pop()? } catch { std.NotFound {} => break }
+        let opened: bool = false
+        let sub_deep: std.Vec<std.Vec<std.Vec<u8>>> = []
+        let more: bool = false
+        let failed_len: u64 = 0
+        let err: i32 = try {
+            let adir: std.os.DirFd = open_dir_chain_borrowed(
+                parent, anchor, anchor.len(), mut failed_len,
+            )?
+            opened = true
+            let rel: std.Vec<std.Vec<u8>> = clone_byte_segs(anchor)
+            let hit_emfile: bool = false
+            more = rm_clear_dir_fd_bytes(move adir, 1u64, mut dent_buf, mut rel, mut sub_deep, mut hit_emfile)?
+            0
+        } catch { std.os.Errno { code } => code }
+        if err == 0 {
+            if more {
+                work.push(move anchor)
+                while sub_deep.len() > 0u64 {
+                    let sd: std.Vec<std.Vec<u8>> = try { sub_deep.pop()? } catch { std.NotFound {} => break }
+                    work.push(move sd)
+                }
+            } else {
+                rmdir_chain_borrowed(parent, anchor, mut failed_len)?
+            }
+        } else if !opened && err == std.os.ENOENT {
+            ()
+        } else {
+            fail std.os.Errno { code: err }
+        }
+    }
+}
+
+/// Recursively removes directory subtree `leaf` (raw single-component leaf bytes, arbitrary
+/// non-UTF-8, safe past `PATH_MAX`) relative to `parent` without ever following symlinks. A leaf
+/// that is more than one component under this host's rules (`..\victim`, `C:\victim`,
+/// `\\server\share` on Windows) fails `EINVAL` before the first call.
+/// Holds at most `RM_TREE_MAX_OPEN_DIRS` (64) open directory descriptors and one shared 8 KiB
+/// dirent scratch buffer, unwinding and re-descending iteratively on deep trees or `EMFILE`.
+pub fn std.os.BorrowedDirFd.remove_tree_at_bytes(parent: std.os.BorrowedDirFd, leaf: [u8])
+    needs { std.os.Libc }
+    fails { std.os.Errno }
+{
+    validate_single_leaf_bytes(leaf)?
+    let fast_rm: i32 = try { parent.unlink_at_bytes(leaf, std.os.AT_REMOVEDIR)?; 0 } catch {
+        std.os.Errno { code } => code,
+    }
+    if fast_rm == 0 || fast_rm == std.os.ENOENT { return }
+    if fast_rm != std.os.ENOTEMPTY && fast_rm != std.os.EEXIST {
+        fail std.os.Errno { code: fast_rm }
+    }
+    let dent_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(8192u64)
+    let deep: std.Vec<std.Vec<std.Vec<u8>>> = []
+    let leaf_v: std.Vec<u8> = std.Vec.with_capacity(leaf.len)
+    leaf_v.push_bytes(leaf)
+    let rel: std.Vec<std.Vec<u8>> = [move leaf_v]
+    let hit_emfile: bool = false
+    let sub: std.os.DirFd = parent.open_dir_at_nofollow_bytes(leaf)?
+    let deferred: bool = rm_clear_dir_fd_bytes(move sub, 1u64, mut dent_buf, mut rel, mut deep, mut hit_emfile)?
+    if deferred {
+        rm_drain_deferred_bytes_borrowed(parent, leaf, mut dent_buf, move deep)?
+    } else {
+        unlink_at_bytes_ok_borrowed(parent, leaf, std.os.AT_REMOVEDIR)?
+    }
+}
+
+/// Recursively removes directory subtree `leaf` relative to `parent` without following symlinks.
+/// See [[std.os.BorrowedDirFd.remove_tree_at_bytes]].
+pub fn std.os.DirFd.remove_tree_at_bytes(parent: std.os.DirFd, leaf: [u8])
+    needs { std.os.Libc }
+    fails { std.os.Errno }
+{
+    parent.borrow_dir().remove_tree_at_bytes(leaf)?
+}
+
+/// Classifies dirent `name` under open directory `raw` from kernel `d_type` `t`, falling back to
+/// `fstatat(AT_SYMLINK_NOFOLLOW)` only when `t == 0` (`DT_UNKNOWN`). Avoids `std.path.join` so
+/// scoped `fork` workers stay strictly on shareable `FdAtSys` + `UnameSys`.
+priv fn entry_kind_at(raw: i32, t: u8, name: str) -> std.sys.FileKind {
+    if t == 8u8 {
+        std.sys.FileKind.File
+    } else if t == 4u8 {
+        std.sys.FileKind.Dir
+    } else if t == 10u8 {
+        std.sys.FileKind.Symlink
+    } else if t == 0u8 {
+        let st: std.sys.CStat = std.sys.zero_stat()
+        try {
+            fstatat_raw(raw, name, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+            mode_kind(std.sys.stat_mode(st))
+        } catch {
+            std.os.Errno { code: _ } => std.sys.FileKind.Other,
+        }
+    } else {
+        std.sys.FileKind.Other
+    }
+}
+
+/// Decodes one packed `getdents64` / `__getdirentries64` buffer `buf[0..n]` into `out`.
+priv fn push_packed_at(raw: i32, buf: [u8], n: u64, mut out: std.Vec<std.sys.DirEntry>) -> i32 {
+    let layout: std.sys.DirentLayout = std.sys.dirent_layout()
+    loop (at: u64 = 0) {
+        if at == n { break 0 }
+        if n > buf.len || n - at < layout.name_at { break std.os.EINVAL }
+        let reclen: u64 = dirent_len(buf[at + layout.rec_at], buf[at + layout.rec_at + 1])
+        if reclen < layout.name_at || reclen > n - at { break std.os.EINVAL }
+        let namlen: u64 = match layout.namlen_at {
+            std.Option.None {} => packed_namlen(buf, at, layout, reclen),
+            std.Option.Some { value: len_at } => dirent_len(buf[at + len_at], buf[at + len_at + 1]),
+        }
+        if namlen == 0 || layout.name_at + namlen > reclen { break std.os.EINVAL }
+        let start: u64 = at + layout.name_at
+        if !dot_entry(namlen, buf[start], buf[start + namlen - 1]) {
+            if (try std.bytes.to_str(buf[start..start + namlen])) is std.Result.Ok { value: name } {
+                let kind: std.sys.FileKind = entry_kind_at(raw, buf[at + layout.type_at], name)
+                let hidden: bool = (std.os.target() is .Windows) && (buf[at + 8u64] & 1u8) != 0u8
+                out.push(std.sys.DirEntry { name, kind, hidden })
+            }
+        }
+        continue(at + reclen)
+    }
+}
+
+/// Reads entries directly from open directory descriptor `raw` via `FdAtSys` (or Win32 `FileIdBothDirectoryInfo`), retrying `EINTR`.
+priv fn list_dir_fd_raw(raw: i32, mut out: std.Vec<std.sys.DirEntry>) -> i32 {
+    provide { Arena } {
+        let buf: [u8] = std.slice.new<u8>(32768, 0)
+        let base: std.sys.DirSeek = std.sys.DirSeek { pos: 0 }
+        loop {
+            let got: std.os.Attempt<i64> = try {
+                if std.os.target() is .Windows {
+                    std.os.Attempt.Done { value: std.rt.win_read_dents(raw, mut buf)? }
+                } else {
+                    provide { std.os.FdAtSys } {
+                        std.os.Attempt.Done {
+                            value: if std.os.linux() {
+                                std.os.getdents64(raw, mut buf)?
+                            } else if std.os.target() is .MacOs {
+                                std.os.FdAtSys.getdirentries(raw, mut buf, mut base)?
+                            } else {
+                                fail std.os.Errno { code: std.os.ENOSYS }
+                            },
+                        }
+                    }
+                }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            }
+            match got {
+                std.os.Attempt.Err { code } => break code,
+                std.os.Attempt.Again => continue,
+                std.os.Attempt.Done { value: n } => {
+                    if n <= 0 { break 0 }
+                    let code: i32 = push_packed_at(raw, buf, n.to_u64(), mut out)
+                    if code != 0 { break code } else { continue }
+                },
+            }
+        }
+    }
+}
+
+/// Appends the entries of `dir` to `out` without sorting, skipping `.`, `..`, and non-UTF-8
+/// names, reading directly from `dir` (`getdents64` / `getdirentries`) with zero extra
+/// `open`/`close`. Reads from `dir`'s current cursor (call once right after opening; relative
+/// `*at` calls leave the cursor untouched). `DT_UNKNOWN` entries are classified via
+/// `fstatat(AT_SYMLINK_NOFOLLOW)`. A failure leaves `out` at its prior length.
+pub fn std.os.BorrowedDirFd.list_dir_into(dir: std.os.BorrowedDirFd, mut out: std.Vec<std.sys.DirEntry>) needs { std.os.Libc } fails { std.os.Errno } {
+    let base: u64 = out.len()
+    let code: i32 = list_dir_fd_raw(dir.raw_fd(), mut out)
+    if code != 0 {
+        out.truncate(base)
+        fail std.os.Errno { code }
+    }
+}
+
+/// Appends the entries of `dir` to `out` without sorting, skipping `.`, `..`, and non-UTF-8
+/// names; see [[std.os.BorrowedDirFd.list_dir_into]] for cursor and `DT_UNKNOWN` semantics.
+pub fn std.os.DirFd.list_dir_into(dir: std.os.DirFd, mut out: std.Vec<std.sys.DirEntry>) needs { std.os.Libc } fails { std.os.Errno } {
+    dir.borrow_dir().list_dir_into(mut out)?
+}
+
+/// Lists the entries of `dir` without sorting, skipping `.`, `..`, and non-UTF-8 names; see
+/// [[std.os.BorrowedDirFd.list_dir_into]] for cursor and `DT_UNKNOWN` semantics.
+pub fn std.os.BorrowedDirFd.list_dir(dir: std.os.BorrowedDirFd) -> std.Vec<std.sys.DirEntry> needs { std.os.Libc } fails { std.os.Errno } {
+    let out: std.Vec<std.sys.DirEntry> = std.Vec.new()
+    dir.list_dir_into(mut out)?
+    out
+}
+
+/// Lists the entries of `dir` without sorting, skipping `.`, `..`, and non-UTF-8 names; see
+/// `std.os.DirFd.list_dir_into` for cursor and `DT_UNKNOWN` semantics.
+pub fn std.os.DirFd.list_dir(dir: std.os.DirFd) -> std.Vec<std.sys.DirEntry> needs { std.os.Libc } fails { std.os.Errno } {
+    dir.borrow_dir().list_dir()?
+}

@@ -1,0 +1,1186 @@
+/// Tests for `lock.blood`: a lock renders canonically and reads back unchanged, the
+/// minimum-version fold resolves a diamond, the tree digest is deterministic and exact, and a lock can
+/// narrow what `package.blood` granted but never widen it.
+namespace blood.drive_core;
+
+pub const LOCK_H1: str = "blake3:7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069"
+pub const LOCK_H2: str = "blake3:af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+
+/// What `validate_locked_deps` says, or "none" when it passes.
+priv fn lt_refusal(pkg: PackageManifest, lock: PackageLock) -> str needs { std.test.Asserts } {
+    try { validate_locked_deps(pkg, lock)?; "none" } catch {
+        ManifestError.LockRefused { what, .. } => what.clone()
+        _ => { assert false; "other" }
+    }
+}
+
+/// `text` as the bytes a disk write takes.
+priv fn lt_bytes(text: str) -> Vec<u8> { [text.byte(i) for i in 0..text.len()] }
+
+/// Hash `entries` in ascending `rel_path` order through `PkgTreeHasher`.
+priv fn lt_tree_digest(entries: Vec<TreeEntry>) -> blood.Hash fails { ManifestError } {
+    let h = PkgTreeHasher.new()
+    for e in entries {
+        h.begin_entry(e.rel_path, e.bytes.len())?
+        h.write(e.bytes.view_of())
+    }
+    h.finish()
+}
+
+test "a package lock renders canonically and reads back as itself" {
+    let lock = PackageLock { deps: [
+        LockedDep { name: "http", url: "https://github.com/example-org/blood-http", version: "1.2.0", rev: "9629873", hash: LOCK_H2, path: "pkg/http", caps: [Cap.Net] },
+        LockedDep { name: "ui", url: "https://github.com/example-org/blood-ui", rev: "v0.4.0", hash: LOCK_H1, caps: [Cap.Clock, Cap.Stdio], allow_ffi: true },
+    ] }
+    let text = render_package_lock(lock.clone())
+    let back = parse_package_lock(text.clone())?
+    assert back == lock
+    let reversed = PackageLock { deps: [lock.deps[1].clone(), lock.deps[0].clone()] }
+    assert render_package_lock(reversed) == text && back.deps[0].name == "http"
+}
+
+test "a lock dep needs a rev and a blake3 tree hash" {
+    let source = """
+Lock { deps: [LockedDep { name: "http", rev: "v1" }] }
+"""
+    let refused: bool = try { let _ = parse_package_lock(source)?; false } catch {
+        ManifestError.MissingField { tag, name, .. } => tag == "LockedDep" && name == "hash"
+        _ => ?
+    }
+    assert refused
+    let mixed = """
+Lock { deps: [LockedDep { name: "http", rev: "v1", hash: "blake3:XYZ" }] }
+"""
+    let bad: bool = try { let _ = parse_package_lock(mixed)?; false } catch {
+        ManifestError.WrongShape { field, .. } => field == "hash"
+        _ => ?
+    }
+    assert bad
+}
+
+test "a dep names its rev and tree hash, and a hash that is not blake3 is refused" {
+    let git_dep = """
+Package { name: "app", deps: [Dep { name: "http", source: .Git { url: "https://github.com/example-org/blood-http", rev: "v1.2.0", hash: "blake3:7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069" }, caps: [.Net] }] }
+"""
+    let got = pkg_decode(git_dep)?
+    assert got.deps[0].source is DepSource.Git { rev: "v1.2.0", hash, .. } && hash == LOCK_H1
+    let upper = "blake3:7F83B1657FF1FC53B92DC18148A1D65DFC2D4B1FA3D677284ADDD200126D9069"
+    for bad in ["blake3:short", upper, "sha256:7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069", "7f83b165"] {
+        let src = "Package { name: ${lock_quote("x")}, deps: [Dep { name: ${lock_quote("d")}, source: .Git { url: ${lock_quote("https://example.test/d")}, hash: ${lock_quote(bad.clone())} } }] }\n"
+        let refused: bool = try { let _ = pkg_decode(src)?; false } catch {
+            ManifestError.WrongShape { field, .. } => field == "hash"
+            _ => ?
+        }
+        assert refused
+    }
+}
+
+test "the minimum-version fold picks the latest named version and unions a diamond caps" {
+    let picks = mvs_resolve([
+        MvsReq { name: "http", version: "1.2.0", caps: [Cap.Net] },
+        MvsReq { name: "ui", version: "0.1.0" },
+        MvsReq { name: "http", version: "1.4.0", caps: [Cap.Fs] },
+        MvsReq { name: "http", version: "1.4.0", caps: [Cap.Clock], rev: "9629873" },
+    ])?
+    assert picks.len() == 2
+    assert picks[0].name == "http" && picks[0].version == "1.4.0" && picks[0].rev == "9629873"
+    assert picks[0].caps.len() == 3 && picks[0].caps.contains(Cap.Net) && picks[0].caps.contains(Cap.Clock)
+    assert picks[1].name == "ui" && picks[1].version == "0.1.0"
+}
+
+test "two pins for one name and version that disagree are refused" {
+    let refused: bool = try { let _ = mvs_resolve([MvsReq { name: "http", version: "1.0.0", hash: LOCK_H1 }, MvsReq { name: "http", version: "1.0.0", hash: LOCK_H2 }])?; false } catch {
+        ManifestError.PinConflict { name, version, field } => name == "http" && version == "1.0.0" && field == "hash"
+        _ => ?
+    }
+    assert refused
+    let agreed = mvs_resolve([MvsReq { name: "http", version: "1.0.0", hash: LOCK_H1 }, MvsReq { name: "http", version: "1.0.0", hash: LOCK_H1 }])?
+    assert agreed.len() == 1 && agreed[0].hash == LOCK_H1
+    // Two subdirectories of one repository are two different packages, never one pin.
+    let subdirs: bool = try { let _ = mvs_resolve([MvsReq { name: "img", version: "1.0.0", hash: LOCK_H1, path: "pkg/image" }, MvsReq { name: "img", version: "1.0.0", hash: LOCK_H1, path: "pkg/watch" }])?; false } catch {
+        ManifestError.PinConflict { name, version, field } => name == "img" && version == "1.0.0" && field == "path"
+        _ => ?
+    }
+    assert subdirs
+}
+
+test "a lock never grants more than the manifest edge, and a pin must be the locks" {
+    let pkg = """
+Package { name: "app", deps: [
+    Dep { name: "http", source: .Git { url: "https://example.test/http", rev: "v1", hash: "blake3:7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069" }, caps: [.Net] }
+    Dep { name: "ui", allow_ffi: true }
+] }
+"""
+    let manifest = pkg_decode(pkg)?
+    let ok = PackageLock { deps: [
+        LockedDep { name: "http", url: "https://example.test/http", rev: "v1", hash: LOCK_H1, caps: [Cap.Net] },
+        LockedDep { name: "ui", rev: "v2", hash: LOCK_H2, allow_ffi: true },
+    ] }
+    assert lt_refusal(manifest.clone(), ok) == "none"
+    let cap = PackageLock { deps: [LockedDep { name: "http", url: "https://example.test/http", rev: "v1", hash: LOCK_H1, caps: [Cap.Net, Cap.Fs] }] }
+    assert lt_refusal(manifest.clone(), cap) == "capability Fs"
+    let ffi = PackageLock { deps: [LockedDep { name: "http", url: "https://example.test/http", rev: "v1", hash: LOCK_H1, allow_ffi: true }] }
+    assert lt_refusal(manifest.clone(), ffi) == "allow_ffi"
+    let hash = PackageLock { deps: [LockedDep { name: "http", url: "https://example.test/http", rev: "v1", hash: LOCK_H2 }] }
+    assert lt_refusal(manifest.clone(), hash) == "the hash pin"
+    let rev = PackageLock { deps: [LockedDep { name: "http", url: "https://example.test/http", rev: "v2", hash: LOCK_H1 }] }
+    assert lt_refusal(manifest.clone(), rev) == "the rev pin"
+    let stranger = PackageLock { deps: [LockedDep { name: "net", rev: "v1", hash: LOCK_H1 }] }
+    assert lt_refusal(manifest.clone(), stranger) == "the dep has no locked entry"
+}
+
+test "a package tree digest is deterministic, byte- and path-exact, and refuses traversal" {
+    let a = lt_tree_digest([TreeEntry { rel_path: "package.blood", bytes: [3u8] }, TreeEntry { rel_path: "src/a.blood", bytes: [1u8, 2u8] }])?
+    let b = lt_tree_digest([TreeEntry { rel_path: "package.blood", bytes: [3u8] }, TreeEntry { rel_path: "src/a.blood", bytes: [1u8, 2u8] }])?
+    assert a == b
+    let moved = lt_tree_digest([TreeEntry { rel_path: "package.blood", bytes: [3u8] }, TreeEntry { rel_path: "src/b.blood", bytes: [1u8, 2u8] }])?
+    assert moved != a
+    let split_boundary = lt_tree_digest([TreeEntry { rel_path: "package.blood", bytes: [3u8, 1u8] }, TreeEntry { rel_path: "src/a.blood", bytes: [2u8] }])?
+    assert split_boundary != a
+    let tampered = lt_tree_digest([TreeEntry { rel_path: "package.blood", bytes: [3u8] }, TreeEntry { rel_path: "src/a.blood", bytes: [1u8, 3u8] }])?
+    assert tampered != a
+    for bad in ["../escape", "/abs", "a/../../b", "a//b", "./a", "src\\a.blood"] {
+        let refused: bool = try { let h = PkgTreeHasher.new(); h.begin_entry(bad, 0)?; false } catch {
+            ManifestError.UnsafeLink { field, .. } => field == "rel_path"
+            _ => ?
+        }
+        assert refused
+    }
+}
+
+test "a checkout package.lock is read and gated against its package.blood" {
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir("/tmp", "b2-pkg-lock")?
+        defer { let _ = try std.os.remove_all(root) }
+        let d = system_disk()
+        disk_make_dir(mut d, "$root/src")?
+        let ws = """
+Workspace { members: ["."] }
+"""
+        disk_replace(mut d, "$root/workspace.blood", lt_bytes(ws))?
+        let pkg = """
+Package { name: "app", deps: [Dep { name: "http", source: .Git { url: "https://example.test/http", rev: "v1.2.0" }, caps: [.Net] }] }
+"""
+        disk_replace(mut d, "$root/package.blood", lt_bytes(pkg))?
+        disk_replace(mut d, "$root/src/app.blood", [])?
+        let lock = "Lock { deps: [LockedDep { name: ${lock_quote("http")}, url: ${lock_quote("https://example.test/http")}, rev: ${lock_quote("v1.2.0")}, hash: ${lock_quote(LOCK_H1)}, caps: [.Net] }] }\n"
+        disk_replace(mut d, "$root/package.lock", lt_bytes(lock))?
+        let missing = try { let _ = pkg_discover(mut d, root.clone())?.files; false } catch {
+            WorkspaceFault.Malformed { at, .. } => at.contains("blood pkg fetch")
+            _ => ?
+        }
+        assert missing
+        let widened = "Lock { deps: [LockedDep { name: ${lock_quote("http")}, url: ${lock_quote("https://example.test/http")}, rev: ${lock_quote("v1.2.0")}, hash: ${lock_quote(LOCK_H1)}, caps: [.Net, .Fs] }] }\n"
+        disk_replace(mut d, "$root/package.lock", lt_bytes(widened))?
+        let refused: bool = try { let _ = pkg_discover(mut d, root.clone())?.files; false } catch {
+            WorkspaceFault.Malformed { path, .. } => path.starts_with("package.lock")
+            _ => ?
+        }
+        assert refused
+    }
+}
+
+test "a lock refuses an unconfined path before any fetch reads it" {
+    for bad in ["../etc", "/etc", "pkg/../etc", "pkg//alpha", "./pkg/alpha", "pkg\\image"] {
+        let lock = "Lock { deps: [LockedDep { name: ${lock_quote("img")}, url: ${lock_quote("https://example.com/mono")}, rev: ${lock_quote("v1")}, hash: ${lock_quote(LOCK_H1)}, path: ${lock_quote(bad.clone())} }] }\n"
+        let refused: bool = try { let _ = parse_package_lock(lock)?; false } catch {
+            ManifestError.WrongShape { field, .. } => field == "path"
+            _ => ?
+        }
+        assert refused
+    }
+    let ok = "Lock { deps: [LockedDep { name: ${lock_quote("img")}, url: ${lock_quote("https://example.com/mono")}, rev: ${lock_quote("v1")}, hash: ${lock_quote(LOCK_H1)}, path: ${lock_quote("pkg/image")} }] }\n"
+    assert parse_package_lock(ok)?.deps[0].path == "pkg/image"
+}
+
+test "mvs refuses a path conflict across versions instead of picking the later path" {
+    let refused: bool = try { let _ = mvs_resolve([MvsReq { name: "img", version: "1.0.0", hash: LOCK_H1, path: "pkg/image" }, MvsReq { name: "img", version: "2.0.0", hash: LOCK_H2, path: "pkg/watch" }])?; false } catch {
+        ManifestError.PinConflict { name, field, .. } => name == "img" && field == "path"
+        _ => ?
+    }
+    assert refused
+    // One repository path at two floors is one package, and the later version wins as before.
+    let same = mvs_resolve([MvsReq { name: "img", version: "1.0.0", hash: LOCK_H1, path: "pkg/image" }, MvsReq { name: "img", version: "1.2.0", hash: LOCK_H2, path: "pkg/image" }])?
+    assert same.len() == 1 && same[0].version == "1.2.0" && same[0].path == "pkg/image" && same[0].hash == LOCK_H2
+    // An empty path is the repository root, never a wildcard for any subdirectory.
+    let root_vs_sub: bool = try { let _ = mvs_resolve([MvsReq { name: "img", version: "1.0.0", path: "" }, MvsReq { name: "img", version: "2.0.0", path: "pkg/image" }])?; false } catch {
+        ManifestError.PinConflict { field, .. } => field == "path"
+        _ => ?
+    }
+    assert root_vs_sub
+}
+
+test "lock hardening: overflow semver, duplicate lock deps and duplicate tree paths fail closed" {
+    let ov: bool = try { let _ = mvs_resolve([MvsReq { name: "a", version: "99999999999999999999999.0.0" }])?; false } catch {
+        ManifestError.BadNumber { field, .. } => field == "version"
+        _ => ?
+    }
+    assert ov
+    let dup_lock = "Lock { deps: [LockedDep { name: ${lock_quote("a")}, rev: ${lock_quote("1")}, hash: ${lock_quote(LOCK_H1)} }, LockedDep { name: ${lock_quote("a")}, rev: ${lock_quote("1")}, hash: ${lock_quote(LOCK_H1)} }] }\n"
+    let dl: bool = try { let _ = parse_package_lock(dup_lock)?; false } catch {
+        ManifestError.LockRefused { dep, .. } => dep == "a"
+        _ => ?
+    }
+    assert dl
+    let dt: bool = try { let _ = lt_tree_digest([TreeEntry { rel_path: "a.blood", bytes: [1u8] }, TreeEntry { rel_path: "a.blood", bytes: [2u8] }])?; false } catch {
+        ManifestError.UnsafeLink { field, .. } => field == "rel_path"
+        _ => ?
+    }
+    assert dt
+}
+
+test "lock quote escapes a literal dollar so a manifest string reads it back" {
+    let lock = PackageLock { deps: [LockedDep { name: "$$x", url: "https://e.com/$$y", rev: "$$r", hash: LOCK_H1 }] }
+    let text = render_package_lock(lock.clone())
+    assert text.contains("name: \"$$$$x\"")
+    let back = parse_package_lock(text.clone())?
+    assert back == lock
+    assert back.deps[0].name == "$$x" && back.deps[0].url == "https://e.com/$$y"
+}
+
+test "lock round-trips a control byte and refuses a NUL in a tree path" {
+    let lock = PackageLock { deps: [LockedDep { name: "a", rev: "v1", hash: LOCK_H1, url: "a\tb" }] }
+    assert parse_package_lock(render_package_lock(lock.clone()))? == lock
+    let nul: bool = try { let h = PkgTreeHasher.new(); h.begin_entry("src/a\0../x", 0)?; false } catch {
+        ManifestError.UnsafeLink { field, .. } => field == "rel_path"
+        _ => ?
+    }
+    assert nul
+}
+
+test "a package tree digest refuses Windows drive-prefixed paths" {
+    for bad in ["C:/outside/file", "C:outside", "c:/a", "c:rel/file", "c:", "Z:"] {
+        let refused: bool = try { let h = PkgTreeHasher.new(); h.begin_entry(bad, 0)?; false } catch {
+            ManifestError.UnsafeLink { field, text, .. } => field == "rel_path" && text == bad
+            _ => ?
+        }
+        assert refused
+    }
+    let payload: Vec<u8> = [1u8]
+    let lib = PkgTreeHasher.new()
+    lib.begin_entry("src/lib.blood", 1)?
+    lib.write(payload.view_of())
+    let lib_hash = lib.finish()
+    for good in ["a", "1:2", "foo:bar"] {
+        let h = PkgTreeHasher.new()
+        h.begin_entry(good, 1)?
+        h.write(payload.view_of())
+        assert h.finish() != lib_hash
+    }
+}
+
+test "a lock writes its caps in canonical word order" {
+    let merged = lock_caps_merge([Cap.Net], [Cap.Fs, Cap.Clock])
+    assert merged.len() == 3 && merged[0] == Cap.Clock && merged[1] == Cap.Fs && merged[2] == Cap.Net
+    let lock = PackageLock { deps: [LockedDep { name: "ui", rev: "v1", hash: LOCK_H1, caps: [Cap.Stdio, Cap.Clock] }] }
+    assert render_package_lock(lock).contains("caps: [.Clock, .Stdio]")
+}
+
+test "a leading-zero version is refused and MVS pins belong to their version" {
+    let zeros: bool = try { let _ = mvs_resolve([MvsReq { name: "a", version: "01.0.0" }])?; false } catch {
+        ManifestError.BadNumber { field, .. } => field == "version"
+        _ => ?
+    }
+    assert zeros
+    let picks = mvs_resolve([MvsReq { name: "a", version: "1.0.0", hash: LOCK_H1 }, MvsReq { name: "a", version: "1.2.0", hash: LOCK_H2 }])?
+    assert picks[0].version == "1.2.0" && picks[0].hash == LOCK_H2
+    let kept = mvs_resolve([MvsReq { name: "a", version: "1.0.0", rev: "v1" }, MvsReq { name: "a", version: "1.2.0" }])?
+    assert kept[0].rev == ""
+}
+
+/// Whether `mvs_resolve` refuses two incompatible versions `a` and `b` for one package.
+priv fn lt_mvs_incompatible(a: str, b: str) -> bool needs { std.test.Asserts } {
+    try { let _ = mvs_resolve([MvsReq { name: "http", version: a.clone() }, MvsReq { name: "http", version: b.clone() }])?; false } catch {
+        ManifestError.LockRefused { dep, what } => dep == "http" && what == "incompatible versions ${a} and ${b}"
+        _ => { assert false; false }
+    }
+}
+
+test "mvs folds compatible semver floors and refuses incompatible lines" {
+    let minor = mvs_resolve([MvsReq { name: "http", version: "1.2.0" }, MvsReq { name: "http", version: "1.5.0" }])?
+    assert minor.len() == 1 && minor[0].version == "1.5.0"
+    let zero_patch = mvs_resolve([MvsReq { name: "http", version: "0.2.1" }, MvsReq { name: "http", version: "0.2.4" }])?
+    assert zero_patch.len() == 1 && zero_patch[0].version == "0.2.4"
+    let zero_zero = mvs_resolve([MvsReq { name: "http", version: "0.0.2" }, MvsReq { name: "http", version: "0.0.2" }])?
+    assert zero_zero.len() == 1 && zero_zero[0].version == "0.0.2"
+    assert lt_mvs_incompatible("1.2.0", "2.0.0")
+    assert lt_mvs_incompatible("2.0.0", "1.2.0")
+    assert lt_mvs_incompatible("0.9.0", "1.0.0")
+    assert lt_mvs_incompatible("0.1.0", "0.2.0")
+    assert lt_mvs_incompatible("0.0.1", "0.0.2")
+}
+
+test "validate_locked_deps rejects a locked version on an incompatible semver line" {
+    let v1 = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"http\", source: .Git { url: \"https://github.com/example-org/blood-http\", version: \"1.0.0\" } }] }\n")?
+    assert lt_refusal(v1, PackageLock { deps: [LockedDep { name: "http", url: "https://github.com/example-org/blood-http", version: "1.5.0", rev: "v1", hash: LOCK_H1 }] }) == "none"
+    assert lt_refusal(v1, PackageLock { deps: [LockedDep { name: "http", url: "https://github.com/example-org/blood-http", version: "2.0.0", rev: "v2", hash: LOCK_H1 }] }) == "incompatible version 2.0.0 for 1.0.0"
+    let v01 = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"http\", source: .Git { url: \"https://github.com/example-org/blood-http\", version: \"0.1.0\" } }] }\n")?
+    assert lt_refusal(v01, PackageLock { deps: [LockedDep { name: "http", url: "https://github.com/example-org/blood-http", version: "0.1.4", rev: "v0", hash: LOCK_H1 }] }) == "none"
+    assert lt_refusal(v01, PackageLock { deps: [LockedDep { name: "http", url: "https://github.com/example-org/blood-http", version: "0.2.0", rev: "v0", hash: LOCK_H1 }] }) == "incompatible version 0.2.0 for 0.1.0"
+    let v001 = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"http\", source: .Git { url: \"https://github.com/example-org/blood-http\", version: \"0.0.1\" } }] }\n")?
+    assert lt_refusal(v001, PackageLock { deps: [LockedDep { name: "http", url: "https://github.com/example-org/blood-http", version: "0.0.1", rev: "v0", hash: LOCK_H1 }] }) == "none"
+    assert lt_refusal(v001, PackageLock { deps: [LockedDep { name: "http", url: "https://github.com/example-org/blood-http", version: "0.0.2", rev: "v0", hash: LOCK_H1 }] }) == "incompatible version 0.0.2 for 0.0.1"
+}
+
+test "a lock keeps the edge it was granted, its source and its version floor, and needs every declared dep" {
+    let pkg = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"http\", source: .Git { url: \"https://github.com/example-org/blood-http\", version: \"1.2.0\" } }] }\n")?
+    let ok = PackageLock { deps: [LockedDep { name: "http", url: "https://github.com/example-org/blood-http", version: "1.2.0", rev: "v1", hash: LOCK_H1 }] }
+    assert lt_refusal(pkg.clone(), ok) == "none"
+    let moved = PackageLock { deps: [LockedDep { name: "http", url: "https://evil.example/x", version: "1.2.0", rev: "v1", hash: LOCK_H1 }] }
+    assert lt_refusal(pkg.clone(), moved) == "the url"
+    let low = PackageLock { deps: [LockedDep { name: "http", url: "https://github.com/example-org/blood-http", version: "1.1.0", rev: "v1", hash: LOCK_H1 }] }
+    assert lt_refusal(pkg.clone(), low) == "the version floor"
+    let floorless = PackageLock { deps: [LockedDep { name: "http", url: "https://github.com/example-org/blood-http", rev: "v1", hash: LOCK_H1 }] }
+    assert lt_refusal(pkg.clone(), floorless) == "the version floor"
+    let empty = PackageLock { deps: [] }
+    assert lt_refusal(pkg.clone(), empty) == "the dep has no locked entry"
+}
+
+test "every edge naming a dep is gated, never only the last one written" {
+    let pkg = PackageManifest { name: "app", deps: [DepSpec { name: "http", source: DepSource.Git { rev: "v1" } }, DepSpec { name: "http", source: DepSource.Git { rev: "v2" } }] }
+    let lock = PackageLock { deps: [LockedDep { name: "http", rev: "v2", hash: LOCK_H1 }] }
+    assert lt_refusal(pkg, lock) == "the rev pin"
+}
+
+test "transitive locked deps are admitted only with no ambient powers" {
+    let root = PackageManifest { name: "app" }
+    assert lt_refusal(root, PackageLock { deps: [LockedDep { name: "c", rev: "v1", hash: LOCK_H1 }] }) == "none"
+    for d in [
+        LockedDep { name: "c", rev: "v1", hash: LOCK_H1, caps: [Cap.Net] },
+        LockedDep { name: "c", rev: "v1", hash: LOCK_H1, allow_ffi: true }
+    ] { assert lt_refusal(root, PackageLock { deps: [d.clone()] }).contains("transitive") }
+}
+
+test "lock quote round-trips multi-byte UTF-8 and NUL, and mvs canonicalizes duplicate caps" {
+    let lock = PackageLock { deps: [LockedDep { name: "café", url: "https://e.com/😀/a\0b", rev: "v1-α", hash: LOCK_H1 }] }
+    let text = render_package_lock(lock.clone())
+    assert text.contains("\\0")
+    assert parse_package_lock(text)? == lock
+    let merged = lock_caps_merge([Cap.Net, Cap.Net, Cap.Clock], [Cap.Clock, Cap.Fs])
+    assert merged == [Cap.Clock, Cap.Fs, Cap.Net]
+    let single = mvs_resolve([MvsReq { name: "http", version: "1.0.0", caps: [Cap.Stdio, Cap.Clock, Cap.Stdio] }])?
+    assert single.len() == 1 && single[0].caps == [Cap.Clock, Cap.Stdio]
+}
+
+test "validate_locked_deps rejects cross-variant source contamination across Git, Path and Workspace deps" {
+    // LockedDep.source() classifies Pinned and Git cleanly.
+    assert LockedDep { name: "a", rev: "v1", hash: LOCK_H1 }.source() == LockedSource.Pinned
+    assert LockedDep { name: "a", url: "https://example.com/a", rev: "v1", hash: LOCK_H1 }.source() == LockedSource.Git { url: "https://example.com/a" }
+
+    // Git dep rejects a url-less pin.
+    let git_pkg = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"http\", source: .Git { url: \"https://github.com/example-org/blood-http\", rev: \"v1\" } }] }\n")?
+    let git_pinned_only = PackageLock { deps: [LockedDep { name: "http", rev: "v1", hash: LOCK_H1 }] }
+    assert lt_refusal(git_pkg, git_pinned_only) == "the url"
+
+    // Path dep rejects url contamination.
+    let path_pkg = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"local\", source: .Path { path: \"../local\" } }] }\n")?
+    let path_with_url = PackageLock { deps: [LockedDep { name: "local", url: "https://evil.example/local", rev: "v1", hash: LOCK_H1 }] }
+    assert lt_refusal(path_pkg, path_with_url) == "unexpected url on path dep"
+
+    // A Git subdirectory pin is part of the source identity: the lock's path must match the edge.
+    let sub_pkg = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"img\", source: .Git { url: \"https://example.com/mono\", rev: \"v1\", path: \"pkg/image\" } }] }\n")?
+    let sub_ok = PackageLock { deps: [LockedDep { name: "img", url: "https://example.com/mono", rev: "v1", hash: LOCK_H1, path: "pkg/image" }] }
+    assert lt_refusal(sub_pkg.clone(), sub_ok) == "none"
+    let sub_root = PackageLock { deps: [LockedDep { name: "img", url: "https://example.com/mono", rev: "v1", hash: LOCK_H1 }] }
+    assert lt_refusal(sub_pkg.clone(), sub_root) == "the path"
+    let sub_other = PackageLock { deps: [LockedDep { name: "img", url: "https://example.com/mono", rev: "v1", hash: LOCK_H1, path: "pkg/watch" }] }
+    assert lt_refusal(sub_pkg, sub_other) == "the path"
+
+    // Workspace dep rejects url contamination.
+    let ws_pkg = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"core\" }] }\n")?
+    let ws_with_url = PackageLock { deps: [LockedDep { name: "core", url: "https://evil.example/core", rev: "v1", hash: LOCK_H1 }] }
+    assert lt_refusal(ws_pkg, ws_with_url) == "unexpected url on workspace dep"
+}
+
+/// The `app → http → tls` shape: the root imports `http` alone, and `grant` is its `grants` list.
+priv fn lt_grant_root(grant: str) -> PackageManifest fails { blood.Rejected, ManifestError } {
+    pkg_decode("Package { name: \"app\", deps: [Dep { name: \"http\", source: .Git { url: \"https://example.test/blood\", rev: \"v1\", path: \"pkg/http\" } }], grants: [$grant] }")?
+}
+
+test "a transitive allow_ffi holds only under a root Grant without a hash pin, and the lock renders multi-line" {
+    let http = LockedDep { name: "http", url: "https://example.test/blood", rev: "v1", hash: LOCK_H1, path: "pkg/http" }
+    let tls = LockedDep { name: "tls", url: "https://example.test/blood", rev: "v1", hash: LOCK_H2, path: "pkg/tls", allow_ffi: true }
+    let lock = PackageLock { deps: [http.clone(), tls.clone()] }
+    // Refused by default: a parent requesting FFI for its child is not the root approving it.
+    let bare = lt_grant_root("")?
+    assert bare.grants.len() == 0
+    let bare_err = lt_refusal(bare, lock.clone())
+    assert bare_err.contains("unless a root Grant approves") && bare_err.contains(LOCK_H2)
+    assert bare_err.contains("Grant { via:") && !bare_err.contains("pin:")
+    // Approved by name along a chain that starts at a root Dep; a lock may hold less, and a
+    // routine tree-hash update keeping the same or narrower authority stays approved (package.lock
+    // is the single source of exact tree-hash pinning).
+    let ok = lt_grant_root("Grant { via: [\"http\", \"tls\"], allow_ffi: true }")?
+    assert ok.grants.len() == 1 && ok.grants[0].via[1] == "tls" && ok.grants[0].allow_ffi
+    assert lt_refusal(ok.clone(), lock.clone()) == "none"
+    assert lt_refusal(ok.clone(), PackageLock { deps: [http.clone(), LockedDep { allow_ffi: false, ..tls.clone() }] }) == "none"
+    assert lt_refusal(ok.clone(), PackageLock { deps: [http.clone(), LockedDep { hash: LOCK_H1, ..tls.clone() }] }) == "none"
+    // No ambient inheritance: another name or a wider ask (same or updated hash) fails closed.
+    let other_err = lt_refusal(ok.clone(), PackageLock { deps: [http.clone(), LockedDep { name: "tlz", ..tls.clone() }] })
+    assert other_err.contains("unless a root Grant approves") && !other_err.contains("pin:")
+    assert lt_refusal(ok.clone(), PackageLock { deps: [http.clone(), LockedDep { hash: LOCK_H1, caps: [Cap.Net], ..tls.clone() }] }) == "capability Net beyond its root Grant"
+    let caps_only = lt_grant_root("Grant { via: [\"http\", \"tls\"], caps: [.Net] }")?
+    assert lt_refusal(caps_only, PackageLock { deps: [http.clone(), LockedDep { hash: LOCK_H1, ..tls.clone() }] }) == "allow_ffi beyond its root Grant"
+    let stray = lt_grant_root("Grant { via: [\"ui\", \"tls\"], allow_ffi: true }")?
+    assert lt_refusal(stray, lock.clone()).contains("must start at a root Dep")
+    let direct = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"http\", source: .Git { url: \"https://example.test/blood\", rev: \"v1\" } }, Dep { name: \"tls\", source: .Git { url: \"https://example.test/blood\", rev: \"v1\" } }], grants: [Grant { via: [\"http\", \"tls\"], allow_ffi: true }] }")?
+    assert lt_refusal(direct, PackageLock { deps: [LockedDep { name: "http", url: "https://example.test/blood", rev: "v1", hash: LOCK_H1 }, LockedDep { name: "tls", url: "https://example.test/blood", rev: "v1", hash: LOCK_H2 }] }) == "a direct dependency's authority stays on its Dep edge, not a grant; remove Grant { via: [\"http\", \"tls\"], allow_ffi: true } from grants"
+    // Callbacks on a granted package ride the same grant, and a grant without them approves none.
+    let cb = lt_grant_root("Grant { via: [\"http\", \"tls\"], allow_ffi: true, allow_callbacks: [\"tls_cb\"] }")?
+    assert root_callbacks(cb, tls.clone()).len() == 1 && root_callbacks(ok, tls.clone()).len() == 0
+    let with_cb = PackageLock { deps: [http.clone(), LockedDep { hash: LOCK_H1, allow_callbacks: ["tls_cb"], ..tls.clone() }] }
+    validate_locked_callbacks(cb, with_cb.clone())?
+    assert (try { validate_locked_callbacks(ok, with_cb)?; false } catch { ManifestError.LockRefused { what, .. } => what == "callback tls_cb beyond its root Grant", _ => ? })
+    // The lock records no grant and renders multi-line entries without empty placeholder fields.
+    let text = render_package_lock(lock.clone())
+    assert text == "Lock {\n  deps: [\n    LockedDep {\n      name: \"http\"\n      url: \"https://example.test/blood\"\n      rev: \"v1\"\n      hash: \"${LOCK_H1}\"\n      path: \"pkg/http\"\n    }\n    LockedDep {\n      name: \"tls\"\n      url: \"https://example.test/blood\"\n      rev: \"v1\"\n      hash: \"${LOCK_H2}\"\n      path: \"pkg/tls\"\n      allow_ffi: true\n    }\n  ]\n}\n"
+    assert parse_package_lock(text)? == lock
+}
+
+test "root_callbacks stamps a Grant's callbacks only on a matching entry holding allow_ffi" {
+    let http = LockedDep { name: "http", url: "https://example.test/blood", rev: "v1", hash: LOCK_H1, path: "pkg/http" }
+    let tls = LockedDep { name: "tls", url: "https://example.test/blood", rev: "v1", hash: LOCK_H2, path: "pkg/tls", allow_ffi: true }
+    let cb = lt_grant_root("Grant { via: [\"http\", \"tls\"], allow_ffi: true, allow_callbacks: [\"tls_cb\"] }")?
+    // Per case: original tree with FFI, upgraded tree with FFI, upgraded tree without FFI, and
+    // original tree without FFI. The first two take the callback; each stamped lock passes both gates.
+    let picks: Vec<LockedDep> = [
+        tls.clone(),
+        LockedDep { hash: LOCK_H1, ..tls.clone() },
+        LockedDep { hash: LOCK_H1, allow_ffi: false, ..tls.clone() },
+        LockedDep { allow_ffi: false, ..tls.clone() },
+    ]
+    for i in 0..picks.len() {
+        let stamped = root_callbacks(cb, picks[i].clone())
+        assert stamped.len() == (if i < 2u64 { 1u64 } else { 0u64 })
+        let lock = PackageLock { deps: [http.clone(), LockedDep { allow_callbacks: stamped, ..picks[i].clone() }] }
+        assert lt_refusal(cb, lock) == "none"
+        validate_locked_callbacks(cb, lock)?
+    }
+    // An ungranted package name takes no callback and fails closed on its missing grant.
+    let other = LockedDep { name: "tlz", ..tls.clone() }
+    assert root_callbacks(cb, other.clone()).len() == 0
+    assert lt_refusal(cb, PackageLock { deps: [http, other] }).contains("unless a root Grant approves")
+}
+
+test "a Grant names a chain of two or more packages and some authority, once per package, and rejects pin" {
+    for bad in [
+        "Grant { via: [\"tls\"], allow_ffi: true }",
+        "Grant { via: [\"http\", \"http\"], allow_ffi: true }",
+        "Grant { via: [\"http\", \"tls\"] }",
+        "Grant { via: [\"http\", \"tls\"], caps: [.Net], allow_callbacks: [\"tls_cb\"] }",
+    ] {
+        assert (try { let _ = lt_grant_root(bad)?; false } catch { ManifestError.WrongShape { .. } => true, _ => ? })
+    }
+    assert (try { let _ = lt_grant_root("Grant { via: [\"http\", \"tls\"], pin: \"${LOCK_H2}\", allow_ffi: true }")?; false } catch { ManifestError.UnknownField { tag, name, .. } => tag == "Grant" && name == "pin", _ => ? })
+    let twice = "Grant { via: [\"http\", \"tls\"], allow_ffi: true }, Grant { via: [\"http\", \"x\", \"tls\"], caps: [.Net] }"
+    assert (try { let _ = lt_grant_root(twice)?; false } catch { ManifestError.DuplicateKey { field, key, .. } => field == "grants" && key == "tls", _ => ? })
+}
+
+test "pkg_symbols_gate keeps vouched=true for a root workspace member matching its checkout basename" {
+    provide { std.os.Libc } {
+        let d = mem_files()
+        let root = "/tmp/myrepo"
+        disk_replace(mut d, "$root/workspace.blood", lt_bytes("Workspace { members: [\".\"] }\n"))?
+        disk_replace(mut d, "$root/package.blood", lt_bytes("Package {\n  name: \"app\"\n  entry: \"app.main\"\n  ffi: .Some { value: Ffi { symbols: [] } }\n  unloaded: [\"myrepo/*\"]\n  batches: [Batch { name: \"app\", include: [\"main.blood\"] }]\n}\n"))?
+        disk_replace(mut d, "$root/myrepo/dummy.blood", lt_bytes("namespace app;\nfn dummy() -> u64 { 0 }\n"))?
+        disk_replace(mut d, "$root/main.blood", lt_bytes("namespace app;\nextern service Bad { fn system() -> i32 = \"system\"; }\nfn main() -> u64 { 0 }\n"))?
+        let refused: bool = try { let _ = pkg_native_link(mut d, root.clone(), "main.blood", "linux-x64")?; false } catch {
+            WorkspaceFault.Malformed { path, at } => path == "package.blood" && at.contains("main.blood") && at.contains("system")
+            _ => ?
+        }
+        assert refused
+        disk_replace(mut d, "$root/main.blood", lt_bytes("namespace app;\nfn main() -> u64 { 0 }\n"))?
+        let _ = pkg_native_link(mut d, root.clone(), "main.blood", "linux-x64")?
+
+        // `include: ["myrepo/evil.blood", ...]` must scan `myrepo/evil.blood`, not a root decoy `evil.blood`,
+        // and must not fail with `NamesNothing` when the decoy is absent.
+        disk_replace(mut d, "$root/package.blood", lt_bytes("Package {\n  name: \"app\"\n  entry: \"app.main\"\n  ffi: .Some { value: Ffi { symbols: [] } }\n  batches: [Batch { name: \"app\", include: [\"myrepo/evil.blood\", \"main.blood\"] }]\n}\n"))?
+        disk_replace(mut d, "$root/evil.blood", lt_bytes("namespace app;\nfn decoy() -> u64 { 0 }\n"))?
+        disk_replace(mut d, "$root/myrepo/evil.blood", lt_bytes("namespace app;\nextern service Bad { fn system() -> i32 = \"system\"; }\n"))?
+        let decoy_refused: bool = try { let _ = pkg_native_link(mut d, root.clone(), "main.blood", "linux-x64")?; false } catch {
+            WorkspaceFault.Malformed { path, at } => path == "package.blood" && at.contains("myrepo/evil.blood") && at.contains("system")
+            _ => ?
+        }
+        assert decoy_refused
+        disk_remove(mut d, "$root/evil.blood")
+        disk_replace(mut d, "$root/myrepo/evil.blood", lt_bytes("namespace app;\nfn ok() -> u64 { 0 }\n"))?
+        let _ = pkg_native_link(mut d, root, "main.blood", "linux-x64")?
+    }
+}
+
+priv fn lt_make_bytes(n: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push(((i * 31u64 + seed.to_u64()) & 255u64).to_u8()) }
+    out
+}
+
+test "PkgTreeHasher matches one-shot framed blood.pkg.tree.v1 digest across split writes and rejects bad order" {
+    let b0 = lt_make_bytes(0, 1u8)
+    let b1 = lt_make_bytes(65535, 3u8)
+    let b2 = lt_make_bytes(65536, 7u8)
+    let b3 = lt_make_bytes(131073, 11u8)
+    // Reference one-shot digest using the sorted concatenation format (0u8 regular-file tag).
+    let raw = std.bytes.Bytes.new()
+    for (p, bs) in [("a.blood", b0.view_of()), ("src/a.blood", b1.view_of()), ("src/b.blood", b2.view_of()), ("src/z.blood", b3.view_of())] {
+        raw.push_u64_le(p.len())
+        raw.push_str(p)
+        raw.push_byte(0u8)
+        raw.push_u64_le(bs.len())
+        raw.push_bytes(bs)
+    }
+    let want = blood.digest("blood.pkg.tree.v1", raw.view_of())
+
+    // Stream with uneven chunk sizes across chunk boundaries.
+    let h = PkgTreeHasher.new()
+    for (p, bs) in [("a.blood", b0.view_of()), ("src/a.blood", b1.view_of()), ("src/b.blood", b2.view_of()), ("src/z.blood", b3.view_of())] {
+        h.begin_entry(p, bs.len())?
+        let off: u64 = 0
+        while off < bs.len() {
+            let step: u64 = if off % 2 == 0 { 1009 } else { 4099 }
+            let end = if off + step < bs.len() { off + step } else { bs.len() }
+            h.write(bs[off..end])
+            off = end
+        }
+    }
+    assert h.finish().eq(want)
+
+    // Unsorted and duplicate paths are refused.
+    let bad_ord = PkgTreeHasher.new()
+    bad_ord.begin_entry("b.blood", 0)?
+    assert (try { bad_ord.begin_entry("a.blood", 0)?; false } catch { ManifestError.UnsafeLink { .. } => true, _ => ? })
+    let bad_dup = PkgTreeHasher.new()
+    bad_dup.begin_entry("a.blood", 0)?
+    assert (try { bad_dup.begin_entry("a.blood", 0)?; false } catch { ManifestError.UnsafeLink { .. } => true, _ => ? })
+}
+const LOCK_COMMIT: str = "0123456789abcdef0123456789abcdef01234567"
+
+test "lockfile v1 fields omit when default, round-trip, and render identically" {
+    let minimal = PackageLock { deps: [
+        LockedDep { name: "http", url: "https://example.test/http", rev: "v1.0.0", hash: LOCK_H1 },
+    ] }
+    let min_text = render_package_lock(minimal.clone())
+    assert !min_text.contains("schema_version")
+    assert !min_text.contains("root_digest")
+    assert !min_text.contains("version:")
+    assert !min_text.contains("ref:")
+    assert !min_text.contains("commit:")
+    assert !min_text.contains("path:")
+    assert !min_text.contains("test_only")
+    assert !min_text.contains("caps:")
+    assert !min_text.contains("allow_ffi:")
+    assert !min_text.contains("allow_callbacks:")
+    assert !min_text.contains("deps: []")
+    let parsed_min = parse_package_lock(min_text.clone())?
+    assert parsed_min == minimal && parsed_min.schema_version == 1
+    let empty_text = render_package_lock(PackageLock { deps: [] })
+    assert empty_text == "Lock {\n  deps: []\n}\n"
+    assert parse_package_lock(empty_text)? == PackageLock { deps: [] }
+
+    let explicit_v1 = "Lock {\n  schema_version: 1,\n  root_digest: \"${LOCK_H1}\",\n  deps: [\n    LockedDep { name: \"verify\", url: \"https://example.test/verify\", version: \"0.2.0-rc.1\", ref: \"refs/tags/v0.2.0-rc.1\", rev: \"v0.2.0-rc.1\", commit: \"${LOCK_COMMIT}\", hash: \"${LOCK_H2}\", path: \"pkg/verify\", deps: [\"tls\", \"core\", \"tls\"], test_only: true, caps: [], allow_ffi: false }\n  ]\n}\n"
+    let v1 = parse_package_lock(explicit_v1)?
+    assert v1.schema_version == 1 && v1.root_digest == LOCK_H1
+    assert v1.deps.len() == 1
+    assert v1.deps[0].ref == "refs/tags/v0.2.0-rc.1"
+    assert v1.deps[0].commit == LOCK_COMMIT
+    assert v1.deps[0].deps == ["core", "tls"]
+    assert v1.deps[0].test_only
+
+    let rendered = render_package_lock(v1.clone())
+    assert !rendered.contains("schema_version")
+    assert !rendered.contains("caps:")
+    assert !rendered.contains("allow_ffi:")
+    assert rendered.contains("root_digest: \"${LOCK_H1}\"")
+    assert rendered.contains("ref: \"refs/tags/v0.2.0-rc.1\"")
+    assert rendered.contains("commit: \"${LOCK_COMMIT}\"")
+    assert rendered.contains("deps: [\"core\", \"tls\"]")
+    assert rendered.contains("test_only: true")
+    assert render_package_lock(v1.clone()) == rendered
+    assert parse_package_lock(rendered.clone())? == v1
+
+    let unsorted = PackageLock {
+        schema_version: 1,
+        root_digest: LOCK_H1,
+        deps: [LockedDep { deps: ["tls", "core", "core"], ..v1.deps[0].clone() }],
+    }
+    assert render_package_lock(unsorted) == rendered
+
+    let future_text = render_package_lock(PackageLock { schema_version: 2, deps: [] })
+    assert future_text == "Lock {\n  schema_version: 2\n  deps: []\n}\n"
+    let future_bad: bool = try { let _ = parse_package_lock(future_text)?; false } catch {
+        ManifestError.WrongShape { field, .. } => field == "schema_version"
+        _ => ?
+    }
+    assert future_bad
+}
+
+test "parse_package_lock refuses invalid schema_version, root_digest, commit, and empty deps" {
+    for bad_ver in ["0", "2", "99", "18446744073709551615", "-1", "\"1\"", "true", "[]"] {
+        let src = "Lock { schema_version: ${bad_ver}, deps: [] }\n"
+        let refused: bool = try { let _ = parse_package_lock(src)?; false } catch {
+            ManifestError.WrongShape { field, .. } => field == "schema_version"
+            _ => ?
+        }
+        assert refused
+    }
+    for bad_num in ["01", "1.0", "1u64", "0x1"] {
+        let src = "Lock { schema_version: ${bad_num}, deps: [] }\n"
+        let refused: bool = try { let _ = parse_package_lock(src)?; false } catch {
+            ManifestError.BadNumber { field, .. } => field == "schema_version"
+            _ => ?
+        }
+        assert refused
+    }
+    let overflow_ver: bool = try { let _ = parse_package_lock("Lock { schema_version: 99999999999999999999999, deps: [] }\n")?; false } catch {
+        blood.Rejected { .. } => true
+        _ => ?
+    }
+    assert overflow_ver
+    for bad_digest in ["blake3:short", "blake3:7F83B1657FF1FC53B92DC18148A1D65DFC2D4B1FA3D677284ADDD200126D9069", "sha256:7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069"] {
+        let src = "Lock { root_digest: ${lock_quote(bad_digest)}, deps: [] }\n"
+        let refused: bool = try { let _ = parse_package_lock(src)?; false } catch {
+            ManifestError.WrongShape { field, .. } => field == "root_digest"
+            _ => ?
+        }
+        assert refused
+    }
+    let upper_commit = "0123456789ABCDEF0123456789abcdef01234567"
+    let short_commit = "0123456789abcdef0123456789abcdef0123456"
+    let long_commit = "0123456789abcdef0123456789abcdef012345678"
+    let nonhex_commit = "0123456789abcdef0123456789abcdef0123456g"
+    for bad_commit in ["abc", short_commit, long_commit, upper_commit, nonhex_commit] {
+        let src = "Lock { deps: [LockedDep { name: \"http\", rev: \"v1\", commit: ${lock_quote(bad_commit)}, hash: ${lock_quote(LOCK_H1)} }] }\n"
+        let refused: bool = try { let _ = parse_package_lock(src)?; false } catch {
+            ManifestError.WrongShape { field, .. } => field == "commit"
+            _ => ?
+        }
+        assert refused
+    }
+    for bad_deps in ["[\"\"]", "[\"core\", \"\"]"] {
+        let src = "Lock { deps: [LockedDep { name: \"http\", rev: \"v1\", hash: ${lock_quote(LOCK_H1)}, deps: ${bad_deps} }] }\n"
+        let refused: bool = try { let _ = parse_package_lock(src)?; false } catch {
+            ManifestError.WrongShape { field, .. } => field == "deps"
+            _ => ?
+        }
+        assert refused
+    }
+}
+
+test "semver pre-release ordering follows SemVer 2.0 and handles arbitrarily long numeric ids" {
+    let spec_chain: Vec<str> = [
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0",
+    ]
+    let parsed_spec: Vec<LockSemver> = [lock_semver(s)? for s in spec_chain]
+    for i in 0..parsed_spec.len() {
+        assert !lock_later(parsed_spec[i], parsed_spec[i])
+        for j in (i + 1)..parsed_spec.len() {
+            assert !lock_later(parsed_spec[i], parsed_spec[j])
+            assert lock_later(parsed_spec[j], parsed_spec[i])
+        }
+    }
+
+    let edge_chain: Vec<str> = [
+        "1.0.0-0",
+        "1.0.0-9",
+        "1.0.0-10",
+        "1.0.0-18446744073709551615",
+        "1.0.0-18446744073709551616",
+        "1.0.0-99999999999999999999999999999",
+        "1.0.0-100000000000000000000000000000",
+        "1.0.0--",
+        "1.0.0-01a",
+        "1.0.0-0a",
+        "1.0.0-A",
+        "1.0.0-a",
+        "1.0.0-alpha-11",
+        "1.0.0-alpha-2",
+        "1.0.0-alpha-2.0",
+        "1.0.0-alpha-2.1",
+        "1.0.0",
+        "1.0.1-alpha",
+        "1.0.1",
+    ]
+    let parsed_edge: Vec<LockSemver> = [lock_semver(s)? for s in edge_chain]
+    for i in 0..parsed_edge.len() {
+        for j in (i + 1)..parsed_edge.len() {
+            assert !lock_later(parsed_edge[i], parsed_edge[j])
+            assert lock_later(parsed_edge[j], parsed_edge[i])
+        }
+    }
+}
+
+test "semver rejects malformed pre-release identifiers and build metadata" {
+    for bad in [
+        "1.0.0-",
+        "1.0.0-a..b",
+        "1.0.0-.a",
+        "1.0.0-a.",
+        "1.0.0-01",
+        "1.0.0-00",
+        "1.0.0-a.01",
+        "1.0.0-a_b",
+        "1.0.0-a b",
+        "1.0.0-a+1",
+        "1.0.0+build",
+        "1-alpha.0.0",
+        "1.0-alpha.0",
+        "-1.0.0",
+    ] {
+        let refused: bool = try { let _ = mvs_resolve([MvsReq { name: "http", version: bad.clone() }])?; false } catch {
+            ManifestError.BadNumber { field, .. } => field == "version"
+            _ => ?
+        }
+        assert refused
+    }
+}
+
+test "mvs and floor checks handle pre-releases while rejecting incompatible lines" {
+    let to_rel = mvs_resolve([MvsReq { name: "http", version: "1.0.0-alpha.1", caps: [Cap.Net] }, MvsReq { name: "http", version: "1.0.0", caps: [Cap.Clock] }])?
+    assert to_rel.len() == 1 && to_rel[0].version == "1.0.0" && to_rel[0].caps == [Cap.Clock, Cap.Net]
+    let from_rel = mvs_resolve([MvsReq { name: "http", version: "1.0.0" }, MvsReq { name: "http", version: "1.0.0-alpha.1" }])?
+    assert from_rel.len() == 1 && from_rel[0].version == "1.0.0"
+    let pre_up = mvs_resolve([MvsReq { name: "http", version: "1.0.0-alpha.1" }, MvsReq { name: "http", version: "1.0.0-beta.1" }])?
+    assert pre_up.len() == 1 && pre_up[0].version == "1.0.0-beta.1"
+    let num_up = mvs_resolve([MvsReq { name: "http", version: "1.0.0-beta.2" }, MvsReq { name: "http", version: "1.0.0-beta.11" }])?
+    assert num_up.len() == 1 && num_up[0].version == "1.0.0-beta.11"
+    let zero_minor = mvs_resolve([MvsReq { name: "http", version: "0.1.0-alpha.1" }, MvsReq { name: "http", version: "0.1.0" }])?
+    assert zero_minor.len() == 1 && zero_minor[0].version == "0.1.0"
+    let zero_patch = mvs_resolve([MvsReq { name: "http", version: "0.0.1-alpha.1" }, MvsReq { name: "http", version: "0.0.1" }])?
+    assert zero_patch.len() == 1 && zero_patch[0].version == "0.0.1"
+    let pin_conflict: bool = try { let _ = mvs_resolve([MvsReq { name: "http", version: "1.0.0-rc.1", hash: LOCK_H1 }, MvsReq { name: "http", version: "1.0.0-rc.1", hash: LOCK_H2 }])?; false } catch {
+        ManifestError.PinConflict { field, .. } => field == "hash"
+        _ => ?
+    }
+    assert pin_conflict
+    assert lt_mvs_incompatible("1.0.0-alpha.1", "2.0.0-alpha.1")
+    assert lt_mvs_incompatible("0.9.0", "1.0.0-alpha.1")
+    assert lt_mvs_incompatible("0.1.0-alpha.1", "0.2.0-alpha.1")
+    assert lt_mvs_incompatible("0.0.1-alpha.1", "0.0.2-alpha.1")
+
+    let pre_floor = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"http\", source: .Git { url: \"https://example.test/http\", version: \"1.0.0-alpha.1\" } }] }\n")?
+    assert lt_refusal(pre_floor.clone(), PackageLock { deps: [LockedDep { name: "http", url: "https://example.test/http", version: "1.0.0-beta.1", rev: "v1", hash: LOCK_H1 }] }) == "none"
+    assert lt_refusal(pre_floor.clone(), PackageLock { deps: [LockedDep { name: "http", url: "https://example.test/http", version: "1.0.0", rev: "v1", hash: LOCK_H1 }] }) == "none"
+    assert lt_refusal(pre_floor, PackageLock { deps: [LockedDep { name: "http", url: "https://example.test/http", version: "2.0.0-alpha.1", rev: "v2", hash: LOCK_H1 }] }) == "incompatible version 2.0.0-alpha.1 for 1.0.0-alpha.1"
+    let rel_floor = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"http\", source: .Git { url: \"https://example.test/http\", version: \"1.0.0\" } }] }\n")?
+    assert lt_refusal(rel_floor, PackageLock { deps: [LockedDep { name: "http", url: "https://example.test/http", version: "1.0.0-rc.1", rev: "v1", hash: LOCK_H1 }] }) == "the version floor"
+}
+test "validates tag and branch lock pins, rejects ref smuggling, and checks version floors" {
+    let other_commit = "fedcba9876543210fedcba9876543210fedcba98"
+    let tag_pkg = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"http\", source: .Git { url: \"https://example.test/http\", tag: \"v1.0.0\" } }] }\n")?
+    let tag_ok = LockedDep { name: "http", url: "https://example.test/http", ref: "refs/tags/v1.0.0", rev: LOCK_COMMIT, commit: LOCK_COMMIT, hash: LOCK_H1 }
+    assert lt_refusal(tag_pkg, PackageLock { deps: [tag_ok.clone()] }) == "none"
+    assert lt_refusal(tag_pkg, PackageLock { deps: [LockedDep { commit: "", ..tag_ok.clone() }] }) == "none"
+    assert lt_refusal(tag_pkg, PackageLock { deps: [LockedDep { ref: "", ..tag_ok.clone() }] }) == "the ref pin"
+    assert lt_refusal(tag_pkg, PackageLock { deps: [LockedDep { ref: "refs/heads/v1.0.0", ..tag_ok.clone() }] }) == "the ref pin"
+    assert lt_refusal(tag_pkg, PackageLock { deps: [LockedDep { ref: "refs/tags/v1.1.0", ..tag_ok.clone() }] }) == "the ref pin"
+    assert lt_refusal(tag_pkg, PackageLock { deps: [LockedDep { rev: "v1.0.0", ..tag_ok.clone() }] }) == "the rev pin"
+    assert lt_refusal(tag_pkg, PackageLock { deps: [LockedDep { commit: other_commit.clone(), ..tag_ok.clone() }] }) == "the commit pin"
+
+    let branch_pkg = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"http\", source: .Git { url: \"https://example.test/http\", branch: \"main\" } }] }\n")?
+    let branch_ok = LockedDep { name: "http", url: "https://example.test/http", ref: "refs/heads/main", rev: LOCK_COMMIT, commit: LOCK_COMMIT, hash: LOCK_H1 }
+    assert lt_refusal(branch_pkg, PackageLock { deps: [branch_ok.clone()] }) == "none"
+    assert lt_refusal(branch_pkg, PackageLock { deps: [LockedDep { commit: "", ..branch_ok.clone() }] }) == "none"
+    assert lt_refusal(branch_pkg, PackageLock { deps: [LockedDep { ref: "refs/tags/main", ..branch_ok.clone() }] }) == "the ref pin"
+    assert lt_refusal(branch_pkg, PackageLock { deps: [LockedDep { ref: "refs/heads/dev", ..branch_ok.clone() }] }) == "the ref pin"
+    assert lt_refusal(branch_pkg, PackageLock { deps: [LockedDep { rev: "main", ..branch_ok.clone() }] }) == "the rev pin"
+    assert lt_refusal(branch_pkg, PackageLock { deps: [LockedDep { commit: other_commit.clone(), ..branch_ok.clone() }] }) == "the commit pin"
+
+    // Direct rev pin rejects smuggled ref; changing tag to rev requires clearing ref.
+    let rev_pkg = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"http\", source: .Git { url: \"https://example.test/http\", rev: \"v1.0.0\" } }] }\n")?
+    assert lt_refusal(rev_pkg, PackageLock { deps: [LockedDep { name: "http", url: "https://example.test/http", rev: "v1.0.0", commit: LOCK_COMMIT, hash: LOCK_H1 }] }) == "none"
+    assert lt_refusal(rev_pkg, PackageLock { deps: [LockedDep { name: "http", url: "https://example.test/http", ref: "refs/tags/v1.0.0", rev: "v1.0.0", hash: LOCK_H1 }] }) == "unexpected ref on rev-pinned dep"
+
+    // Direct 40-char rev pin rejects mismatched commit.
+    let sha_pkg = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"http\", source: .Git { url: \"https://example.test/http\", rev: \"${LOCK_COMMIT}\" } }] }\n")?
+    assert lt_refusal(sha_pkg, PackageLock { deps: [LockedDep { name: "http", url: "https://example.test/http", rev: LOCK_COMMIT, commit: LOCK_COMMIT, hash: LOCK_H1 }] }) == "none"
+    assert lt_refusal(sha_pkg, PackageLock { deps: [LockedDep { name: "http", url: "https://example.test/http", rev: LOCK_COMMIT, commit: other_commit.clone(), hash: LOCK_H1 }] }) == "the commit pin"
+
+    // Workspace deps reject non-empty ref.
+    let ws_pkg = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"ui\" }] }\n")?
+    assert lt_refusal(ws_pkg, PackageLock { deps: [LockedDep { name: "ui", ref: "refs/tags/v1", rev: "v1", hash: LOCK_H1 }] }) == "unexpected ref on workspace dep"
+
+    // validate_locked_deps rejects branch: "HEAD".
+    let head_branch_pkg = PackageManifest { name: "app", deps: [DepSpec { name: "http", source: DepSource.Git { url: "https://example.test/http", branch: "HEAD" } }] }
+    assert lt_refusal(head_branch_pkg, PackageLock { deps: [LockedDep { ref: "refs/heads/HEAD", ..branch_ok.clone() }] }) == "a valid Git branch name"
+
+    // parse_package_lock rejects unsafe ref names and refs/heads/HEAD.
+    for bad_ref in ["-x", "refs/tags/a..b", "refs/tags/a b", "refs/tags/x.lock", "refs/heads/HEAD"] {
+        let src = "Lock { deps: [LockedDep { name: \"http\", ref: ${lock_quote(bad_ref)}, rev: \"v1\", hash: ${lock_quote(LOCK_H1)} }] }\n"
+        assert (try { let _ = parse_package_lock(src)?; false } catch {
+            ManifestError.WrongShape { field, .. } => field == "ref"
+            _ => ?
+        })
+    }
+
+    // MVS propagates ref and commit and rejects conflicts on equal (name, version).
+    let up = mvs_resolve([
+        MvsReq { name: "http", version: "1.0.0", rev: LOCK_COMMIT, ref: "refs/tags/v1.0.0", commit: LOCK_COMMIT },
+        MvsReq { name: "http", version: "1.2.0", rev: other_commit.clone(), ref: "refs/tags/v1.2.0", commit: other_commit.clone() },
+    ])?
+    assert up[0].ref == "refs/tags/v1.2.0" && up[0].commit == other_commit
+    let fill = mvs_resolve([
+        MvsReq { name: "http", version: "1.0.0", rev: LOCK_COMMIT, commit: LOCK_COMMIT },
+        MvsReq { name: "http", version: "1.0.0", rev: LOCK_COMMIT, ref: "refs/tags/v1.0.0" },
+    ])?
+    assert fill[0].ref == "refs/tags/v1.0.0" && fill[0].commit == LOCK_COMMIT
+    assert (try {
+        let _ = mvs_resolve([
+            MvsReq { name: "http", version: "1.0.0", ref: "refs/tags/v1.0.0" },
+            MvsReq { name: "http", version: "1.0.0", ref: "refs/heads/main" },
+        ])?
+        false
+    } catch { ManifestError.PinConflict { field, .. } => field == "ref", _ => ? })
+    assert (try {
+        let _ = mvs_resolve([
+            MvsReq { name: "http", version: "1.0.0", commit: LOCK_COMMIT },
+            MvsReq { name: "http", version: "1.0.0", commit: other_commit },
+        ])?
+        false
+    } catch { ManifestError.PinConflict { field, .. } => field == "commit", _ => ? })
+
+    // Shared compatible version floor helpers.
+    assert lock_version_satisfies_floor("1.2.0", "1.2.0")
+    assert lock_version_satisfies_floor("1.2.0", "1.5.0")
+    assert !lock_version_satisfies_floor("1.2.0", "1.1.0")
+    assert !lock_version_satisfies_floor("1.2.0", "2.0.0")
+    assert lock_version_satisfies_floor("0.1.0", "0.1.3")
+    assert !lock_version_satisfies_floor("0.1.0", "0.2.0")
+    assert lock_version_satisfies_floor("0.0.2", "0.0.2")
+    assert !lock_version_satisfies_floor("0.0.2", "0.0.3")
+    assert !lock_version_satisfies_floor("1.0.0", "")
+    assert !lock_version_satisfies_floor("not-a-semver", "1.0.0")
+    assert (try { lock_check_version_floor("http", "bad", "1.0.0")?; false } catch {
+        ManifestError.BadNumber { field, .. } => field == "version"
+        _ => ?
+    })
+}
+
+/// Encode the outcome of `mvs_resolve` as a stable tag for error-ordering assertions.
+priv fn lt_mvs_outcome(reqs: Vec<MvsReq>) -> str fails { ManifestError } {
+    try {
+        let _ = mvs_resolve(reqs)?
+        "ok"
+    } catch {
+        ManifestError.PinConflict { name, version, field } => "pin:${name}:${version}:${field}"
+        ManifestError.BadNumber { field, text, .. } => "bad:${field}:${text}"
+        ManifestError.LockRefused { dep, what } => "refused:${dep}:${what}"
+        _ => ?
+    }
+}
+
+/// Append `count` distinct padding requirements named `pad-00`, `pad-01`, ...
+priv fn lt_mvs_pad_append(mut out: Vec<MvsReq>, count: u64) {
+    for i in 0u64..count {
+        let label = if i < 10u64 { "pad-0${i}" } else { "pad-${i}" }
+        out.push(MvsReq { name: label, version: "1.0.0" })
+    }
+}
+
+/// Zero-padded `pkg-NN` name for deterministic sorted-output checks.
+priv fn lt_mvs_pkg_name(i: u64) -> str {
+    if i < 10u64 { "pkg-0${i}" } else { "pkg-${i}" }
+}
+
+test "mvs handles empty input, threshold boundaries 16 and 17, and indexed duplicate merges" {
+    let empty: Vec<MvsReq> = []
+    assert mvs_resolve(empty)?.len() == 0u64
+
+    // Distinct packages inserted in reverse order at exact threshold 16, 17, and 40.
+    for count in [16u64, 17u64, 40u64] {
+        let reqs: Vec<MvsReq> = []
+        for k in 0u64..count {
+            let idx = count - 1u64 - k
+            reqs.push(MvsReq { name: lt_mvs_pkg_name(idx), version: "1.0.${idx}" })
+        }
+        let picks = mvs_resolve(reqs)?
+        assert picks.len() == count
+        for i in 0u64..count {
+            assert picks[i].name == lt_mvs_pkg_name(i)
+            assert picks[i].version == "1.0.${i}"
+        }
+    }
+
+    // Exact 16- and 17-entry boundary: conflict and upgrade at the final index.
+    for pad in [14u64, 15u64] {
+        let conflict: Vec<MvsReq> = []
+        lt_mvs_pad_append(mut conflict, pad)
+        conflict.push(MvsReq { name: "z-pkg", version: "1.0.0", hash: LOCK_H1 })
+        conflict.push(MvsReq { name: "z-pkg", version: "1.0.0", hash: LOCK_H2 })
+        assert lt_mvs_outcome(conflict)? == "pin:z-pkg:1.0.0:hash"
+
+        let upgrade: Vec<MvsReq> = []
+        lt_mvs_pad_append(mut upgrade, pad)
+        upgrade.push(MvsReq { name: "z-pkg", version: "1.0.0", rev: "v1" })
+        upgrade.push(MvsReq { name: "z-pkg", version: "1.3.0", hash: LOCK_H2 })
+        let picks = mvs_resolve(upgrade)?
+        assert picks.len() == pad + 1u64
+        let last = picks[pad]
+        assert last.name == "z-pkg" && last.version == "1.3.0" && last.hash == LOCK_H2 && last.rev == ""
+    }
+
+    // Matching pins, empty + non-empty pin merging, and multi-version selection across both paths.
+    for pad in [0u64, 20u64] {
+        let reqs: Vec<MvsReq> = [
+            MvsReq { name: "m-pkg", version: "1.1.0", caps: [Cap.Net], rev: "lower-rev", path: "pkg/m" },
+            MvsReq { name: "a-pkg", version: "0.2.0", caps: [Cap.Fs], path: "pkg/a" },
+            MvsReq { name: "m-pkg", version: "1.4.0", caps: [Cap.Clock], path: "pkg/m" },
+            MvsReq { name: "m-pkg", version: "1.4.0", hash: LOCK_H1, ref: "refs/tags/v1.4.0", path: "pkg/m" },
+            MvsReq { name: "m-pkg", version: "1.4.0", hash: LOCK_H1, rev: LOCK_COMMIT, commit: LOCK_COMMIT, path: "pkg/m" },
+            MvsReq { name: "m-pkg", version: "1.2.0", rev: "ignored-mid", path: "pkg/m" },
+            MvsReq { name: "a-pkg", version: "0.2.5", caps: [Cap.Stdio], path: "pkg/a" },
+        ]
+        lt_mvs_pad_append(mut reqs, pad)
+        let picks = mvs_resolve(reqs)?
+        assert picks.len() == 2u64 + pad
+        assert picks[0].name == "a-pkg" && picks[0].version == "0.2.5" && picks[0].path == "pkg/a"
+        assert picks[0].caps == [Cap.Fs, Cap.Stdio]
+        assert picks[1].name == "m-pkg" && picks[1].version == "1.4.0" && picks[1].path == "pkg/m"
+        assert picks[1].hash == LOCK_H1 && picks[1].rev == LOCK_COMMIT && picks[1].ref == "refs/tags/v1.4.0" && picks[1].commit == LOCK_COMMIT
+        assert picks[1].caps == [Cap.Clock, Cap.Net]
+    }
+}
+
+test "mvs preserves exact pin-conflict and semver error ordering below and above threshold" {
+    let h3 = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+    let other_commit = "fedcba9876543210fedcba9876543210fedcba98"
+
+    for pad in [0u64, 20u64] {
+        // Three entries sharing (name, version): conflict between 0 and 1 fires before 1 and 2.
+        let three: Vec<MvsReq> = [
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H1 },
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H2, rev: "r1" },
+            MvsReq { name: "a", version: "1.0.0", hash: h3.clone(), rev: "r2" },
+        ]
+        lt_mvs_pad_append(mut three, pad)
+        assert lt_mvs_outcome(three)? == "pin:a:1.0.0:hash"
+
+        // Empty pin at index 0 merges with index 1; conflict fires between 1 and 2.
+        let empty_first: Vec<MvsReq> = [
+            MvsReq { name: "a", version: "1.0.0" },
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H1 },
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H2 },
+        ]
+        lt_mvs_pad_append(mut empty_first, pad)
+        assert lt_mvs_outcome(empty_first)? == "pin:a:1.0.0:hash"
+
+        // Earliest conflicting prior index j wins over a later j with an earlier-listed field.
+        let rev_before_hash: Vec<MvsReq> = [
+            MvsReq { name: "a", version: "1.0.0", rev: "r1" },
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H1 },
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H2, rev: "r2" },
+        ]
+        lt_mvs_pad_append(mut rev_before_hash, pad)
+        assert lt_mvs_outcome(rev_before_hash)? == "pin:a:1.0.0:rev"
+
+        // Path is active on the first entry (including empty root path), so j = 0 beats j = 1 hash.
+        let path_before_hash: Vec<MvsReq> = [
+            MvsReq { name: "a", version: "1.0.0", path: "" },
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H1, path: "" },
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H2, path: "pkg/a" },
+        ]
+        lt_mvs_pad_append(mut path_before_hash, pad)
+        assert lt_mvs_outcome(path_before_hash)? == "pin:a:1.0.0:path"
+
+        // Tie-breaking at the same j = 0 follows hash, rev, ref, commit, path.
+        let tie_all: Vec<MvsReq> = [
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H1, rev: "r1", ref: "refs/tags/v1", commit: LOCK_COMMIT, path: "p1" },
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H2, rev: "r2", ref: "refs/tags/v2", commit: other_commit.clone(), path: "p2" },
+        ]
+        lt_mvs_pad_append(mut tie_all, pad)
+        assert lt_mvs_outcome(tie_all)? == "pin:a:1.0.0:hash"
+
+        let tie_commit_path: Vec<MvsReq> = [
+            MvsReq { name: "a", version: "1.0.0", commit: LOCK_COMMIT, path: "p1" },
+            MvsReq { name: "a", version: "1.0.0", commit: other_commit.clone(), path: "p2" },
+        ]
+        lt_mvs_pad_append(mut tie_commit_path, pad)
+        assert lt_mvs_outcome(tie_commit_path)? == "pin:a:1.0.0:commit"
+
+        // Across distinct (name, version) pairs, the earliest second index i reports first.
+        let earliest_i: Vec<MvsReq> = [
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H1 },
+            MvsReq { name: "b", version: "1.0.0", hash: LOCK_H1 },
+            MvsReq { name: "b", version: "1.0.0", hash: LOCK_H2 },
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H2 },
+        ]
+        lt_mvs_pad_append(mut earliest_i, pad)
+        assert lt_mvs_outcome(earliest_i)? == "pin:b:1.0.0:hash"
+
+        // A conflict on a lower version is still rejected when a higher version appears later.
+        let superseded_conflict: Vec<MvsReq> = [
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H1 },
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H2 },
+            MvsReq { name: "a", version: "1.5.0", hash: LOCK_H1 },
+        ]
+        lt_mvs_pad_append(mut superseded_conflict, pad)
+        assert lt_mvs_outcome(superseded_conflict)? == "pin:a:1.0.0:hash"
+
+        // Pre-semver pin validation runs before parsing invalid versions.
+        let pin_before_bad_ver: Vec<MvsReq> = [
+            MvsReq { name: "bad-pkg", version: "not-a-semver" },
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H1 },
+            MvsReq { name: "a", version: "1.0.0", hash: LOCK_H2 },
+        ]
+        lt_mvs_pad_append(mut pin_before_bad_ver, pad)
+        assert lt_mvs_outcome(pin_before_bad_ver)? == "pin:a:1.0.0:hash"
+
+        let same_bad_ver: Vec<MvsReq> = [
+            MvsReq { name: "a", version: "not-a-semver", hash: LOCK_H1 },
+            MvsReq { name: "a", version: "not-a-semver", hash: LOCK_H2 },
+        ]
+        lt_mvs_pad_append(mut same_bad_ver, pad)
+        assert lt_mvs_outcome(same_bad_ver)? == "pin:a:not-a-semver:hash"
+
+        // Without pin conflicts, the earliest invalid semver fails first.
+        let first_bad_ver: Vec<MvsReq> = [
+            MvsReq { name: "z", version: "1.0.0" },
+            MvsReq { name: "m", version: "bad-first" },
+            MvsReq { name: "a", version: "bad-second" },
+        ]
+        lt_mvs_pad_append(mut first_bad_ver, pad)
+        assert lt_mvs_outcome(first_bad_ver)? == "bad:version:bad-first"
+
+        // Path conflict across distinct versions reports the first-seen version.
+        let cross_ver_path: Vec<MvsReq> = [
+            MvsReq { name: "img", version: "1.0.0", path: "pkg/a" },
+            MvsReq { name: "img", version: "1.2.0", path: "pkg/b" },
+        ]
+        lt_mvs_pad_append(mut cross_ver_path, pad)
+        assert lt_mvs_outcome(cross_ver_path)? == "pin:img:1.0.0:path"
+
+        // Incompatible version lines fail with the first-seen and conflicting versions.
+        let incompat: Vec<MvsReq> = [
+            MvsReq { name: "http", version: "1.0.0" },
+            MvsReq { name: "http", version: "2.0.0" },
+        ]
+        lt_mvs_pad_append(mut incompat, pad)
+        assert lt_mvs_outcome(incompat)? == "refused:http:incompatible versions 1.0.0 and 2.0.0"
+    }
+}
+
+test "parse_package_lock rejects a retired forge field on LockedDep" {
+    let source = """
+Lock { deps: [LockedDep { name: "x", forge: "https://example.com", rev: "1.0.0", hash: "blake3:7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069" }] }
+"""
+    let refused: bool = try { let _ = parse_package_lock(source)?; false } catch {
+        ManifestError.UnknownField { tag, name, .. } => tag == "LockedDep" && name == "forge"
+        _ => ?
+    }
+    assert refused
+}
+
+priv const LT_OURS: str = "https://example.com/ours.git"
+priv const LT_THEIRS: str = "https://example.com/theirs.git"
+
+priv fn lt_names_refused(deps: Vec<(str, str)>) -> bool fails { WorkspaceFault } {
+    let lock = PackageLock { deps: [LockedDep { name: d.0.clone(), url: d.1.clone(), hash: LOCK_H1 } for d in deps] }
+    try { pkg_locked_names_ok(lock)?; false } catch {
+        WorkspaceFault.Malformed { .. } => true
+        _ => ?
+    }
+}
+
+test "locked package names reject uppercase, non-ASCII, reserved roots, and cross-repo nesting" {
+    for name in ["User", "Role", "Vec", "Option", "shapes.Level", "_x", "9lives", "a..b", "a-b", ".a", "a.", "", "ѕtd"] {
+        assert lt_names_refused([(name.clone(), LT_OURS)])?
+    }
+    for name in ["std", "std.crypto", "core", "blood", "compiler", "cli", "bind", "ws", "str", "u64", "f16", "bool", "buf", "buf.item", "simd", "dyn", "self", "str.extra"] {
+        assert lt_names_refused([(name.clone(), LT_OURS)])?
+    }
+    assert lt_names_refused([("http", LT_OURS), ("http.url", LT_THEIRS)])?
+    assert lt_names_refused([("http", ""), ("http.url", "")])?
+    assert !lt_names_refused([("ui", LT_OURS), ("ui.app", LT_OURS), ("tls", LT_OURS), ("tls.io", LT_OURS)])?
+    assert !lt_names_refused([("url", LT_OURS), ("blood_core", LT_THEIRS), ("strings", LT_THEIRS), ("h3", LT_THEIRS)])?
+}
+
+priv fn lt_gate_refused(local_members: Vec<PkgFound>, external: Vec<PkgFound>) -> bool fails { WorkspaceFault } {
+    try { manifest_check_caps_gate(local_members, external, [], Option.None)?; false } catch {
+        WorkspaceFault.Malformed { .. } => true
+        _ => ?
+    }
+}
+
+test "manifest_check_caps_gate allows unlisted root matching a member name and rejects external overlap" {
+    let ext = ".blood/pkgs/0000000000000000000000000000000000000000000000000000000000000001"
+    let listed = PkgFound { dir: "compiler", manifest: PackageManifest { name: "blood" } }
+    let unlisted_root = PkgFound { dir: ".", manifest: PackageManifest { name: "blood" } }
+    let app = PkgFound { dir: "app", manifest: PackageManifest { name: "app" } }
+    let app_sub = PkgFound { dir: "sub", manifest: PackageManifest { name: "app.sub" } }
+    assert !lt_gate_refused([listed.clone(), unlisted_root.clone()], [])?
+    assert !lt_gate_refused([listed, unlisted_root], [PkgFound { dir: ext.clone(), manifest: PackageManifest { name: "url" } }])?
+    assert lt_gate_refused([app.clone()], [PkgFound { dir: ext.clone(), manifest: PackageManifest { name: "app" } }])?
+    assert lt_gate_refused([app.clone()], [PkgFound { dir: ext.clone(), manifest: PackageManifest { name: "app.std" } }])?
+    assert lt_gate_refused([app_sub], [PkgFound { dir: ext.clone(), manifest: PackageManifest { name: "app" } }])?
+    assert lt_gate_refused([app.clone()], [PkgFound { dir: ext.clone(), manifest: PackageManifest { name: "buf" } }])?
+    assert lt_gate_refused([app.clone()], [PkgFound { dir: ext.clone(), manifest: PackageManifest { name: "url", unloaded: ["../escape.blood"] } }])?
+    assert lt_gate_refused([app.clone()], [PkgFound { dir: ext.clone(), manifest: PackageManifest { name: "url", unloaded: ["app/lib.blood"] } }])?
+    assert lt_gate_refused([app.clone()], [PkgFound { dir: ext.clone(), manifest: PackageManifest { name: "url", batches: [Batch { name: "b", include: ["../escape.blood"] }] } }])?
+    assert lt_gate_refused([app.clone()], [PkgFound { dir: ext.clone(), manifest: PackageManifest { name: "url", batches: [Batch { name: "b", exclude: ["app/lib.blood"] }] } }])?
+    assert !lt_gate_refused([app], [PkgFound { dir: ext.clone(), manifest: PackageManifest { name: "url", unloaded: ["$ext/extra.blood"], batches: [Batch { name: "b", include: ["$ext/a.blood"], exclude: ["$ext/b.blood"] }] } }])?
+}
+
+test "parse_package_lock accepts CRLF line endings and render_package_lock emits canonical LF and POSIX paths (#633)" {
+    let lock = PackageLock { deps: [
+        LockedDep {
+            name: "http",
+            url: "https://github.com/example-org/blood.git",
+            version: "0.1.0",
+            rev: LOCK_COMMIT,
+            commit: LOCK_COMMIT,
+            hash: LOCK_H1,
+            path: "pkg/http",
+            deps: ["schedule", "tls.io"],
+            caps: [Cap.Clock, Cap.Fs, Cap.Net],
+        },
+        LockedDep {
+            name: "tls.io",
+            url: "https://github.com/example-org/blood.git",
+            version: "0.1.0",
+            rev: LOCK_COMMIT,
+            commit: LOCK_COMMIT,
+            hash: LOCK_H2,
+            path: "pkg/tls/io",
+            caps: [Cap.Fs, Cap.Net],
+        },
+    ] }
+    let lf_text = render_package_lock(lock)
+    assert !lf_text.contains("\r")
+    assert lf_text.contains("path: \"pkg/http\"") && lf_text.contains("path: \"pkg/tls/io\"")
+    assert !lf_text.contains("\\")
+
+    let crlf_text = std.text.replace(lf_text, "\n", "\r\n")
+    assert crlf_text.contains("\r\n")
+    let parsed_crlf = parse_package_lock(crlf_text)?
+    let parsed_lf = parse_package_lock(lf_text)?
+    assert parsed_crlf == parsed_lf
+    assert render_package_lock(parsed_crlf) == lf_text
+
+    let crlf_with_comments = "// Windows CRLF comment\r\n${std.text.replace(lf_text, "\n", "\r\n")}"
+    assert parse_package_lock(crlf_with_comments)? == parsed_lf
+}
+
+test "lock_grant_hint and validate_locked_deps report missing capabilities sorted and deduplicated" {
+    let hint = lock_grant_hint(
+        "leaf",
+        [Cap.Stdio, Cap.Clock, Cap.Fs, Cap.Clock],
+        true,
+        ["cb_b", "cb_a", "cb_b"],
+        ["mid", "leaf"],
+    )
+    assert hint == "Grant { via: [\"mid\", \"leaf\"], caps: [.Clock, .Fs, .Stdio], allow_ffi: true, allow_callbacks: [\"cb_a\", \"cb_b\"] }"
+
+    let http = LockedDep { name: "http", url: "https://example.test/blood", rev: "v1", hash: LOCK_H1, path: "pkg/http" }
+    let tls = LockedDep { name: "tls", url: "https://example.test/blood", rev: "v1", hash: LOCK_H2, path: "pkg/tls", caps: [Cap.Net, Cap.Clock, Cap.Fs, Cap.Clock] }
+    let partial_grant = lt_grant_root("Grant { via: [\"http\", \"tls\"], caps: [.Fs] }")?
+    assert lt_refusal(partial_grant, PackageLock { deps: [http, tls] }) == "capabilities Clock, Net beyond its root Grant"
+
+    let direct = pkg_decode("Package { name: \"app\", deps: [Dep { name: \"log\", source: .Git { url: \"https://example.test/log.git\", rev: \"v1\" }, caps: [.Env] }] }\n")?
+    let wide = PackageLock { deps: [LockedDep { name: "log", url: "https://example.test/log.git", rev: "v1", hash: LOCK_H1, caps: [Cap.Stdio, Cap.Clock, Cap.Env] }] }
+    assert lt_refusal(direct, wide) == "capabilities Clock, Stdio"
+}

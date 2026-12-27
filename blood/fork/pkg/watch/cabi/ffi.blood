@@ -1,0 +1,393 @@
+/// The C11 `@export` ABI for hosts that are not Blood (an Electron main process, a Rust daemon).
+/// One opaque `u64` handle owns one `std.sync.Shared<std.sync.Mutex<FfiWatch>>` in `std.hot`. Calls
+/// briefly clone the `Shared` reference without leaving the `std.hot` slot `TAKEN`, so a concurrent
+/// `blood_watch_close` while `blood_watch_next` is blocked retires the slot immediately and defers
+/// closing the underlying `Watch` until `blood_watch_next` returns. Zero OS branches.
+///
+/// Wire format of `blood_watch_next` (little-endian), repeated until the buffer or the batch ends:
+///
+///     [0]      kind   u8   1 = create, 2 = update, 3 = delete, 4 = overflow
+///     [1]      flags  u8   reserved, always 0
+///     [2..4]   pad    u16  reserved, always 0
+///     [4..8]   len    u32  path byte length, or the root id for an overflow record
+///     [8..]    path   len bytes, not NUL-terminated
+///
+/// `blood_watch_next` returns the bytes written. Records that do not fit are kept in the handle and
+/// delivered on the next call, in order, so a small buffer loses nothing; pass at least
+/// `8 + PATH_MAX` bytes to always make progress.
+namespace watch.cabi
+
+/// Overflow carries a root id, never a path. ABI v1 tags are one-based.
+@derive(Copy, Eq)
+priv enum WireKind { Event(watch.Kind), Overflow }
+
+priv const WIRE_KINDS: [WireKind; 4] = [
+    .Event(.Create), .Event(.Update), .Event(.Delete), .Overflow,
+]
+
+priv fn wire_tag(kind: WireKind) -> u8 {
+    let i: u64 = 0
+    while WIRE_KINDS[i] != kind { i += 1 }
+    (i + 1).to_u8()
+}
+
+priv fn wire_kind(tag: u8) -> Option<WireKind> {
+    if tag == 0 || tag.to_u64() > WIRE_KINDS.len() { return .None }
+    .Some(WIRE_KINDS[tag.to_u64() - 1])
+}
+
+priv const WIRE_HDR: u64 = 8u64
+
+/// Partial-batch wire bytes kept per handle across `blood_watch_next` calls.
+priv struct WireBuf {
+    priv bytes: std.bytes.Bytes,
+    priv at: u64,
+}
+
+priv fn wire_buf_new() -> WireBuf {
+    WireBuf { bytes: std.bytes.Bytes.with_capacity(0u64), at: 0u64 }
+}
+
+priv struct FfiWatch {
+    priv inner: Option<watch.Watch>,
+    priv wire: WireBuf,
+    priv closed: bool,
+}
+
+/// A checked-out `Watch` plus its in-progress wire bytes, held only while `blood_watch_next` is
+/// inside a blocking call.
+priv struct Checkout {
+    priv w: watch.Watch,
+    priv wire: WireBuf,
+}
+
+priv const FFI_WATCH_KEY: std.hot.BoxKey<std.sync.Shared<std.sync.Mutex<FfiWatch>>> =
+    std.hot.box_key<std.sync.Shared<std.sync.Mutex<FfiWatch>>>()
+
+priv const FFI_BUSY_MAX_RETRIES: u64 = 20_000u64
+
+priv fn ffi_backoff(spins: u64) needs { std.sys.Clock } {
+    if spins < 64u64 {
+        let _ = std.u64.black_box(spins)
+    } else {
+        std.sys.Clock.sleep(std.time.nanos(50_000u64))
+    }
+}
+
+priv fn ffi_take_inner(mut st: FfiWatch) -> Option<watch.Watch> {
+    let cur: Option<watch.Watch> = std.mem.replace<Option<watch.Watch>>(mut st.inner, .None)
+    cur
+}
+
+/// Clones the handle's `Shared` state box under a brief scoped borrow, retrying only while another
+/// caller holds the transient `BUSY` lease for its own clone.
+priv fn ffi_share(handle: u64) -> Option<std.sync.Shared<std.sync.Mutex<FfiWatch>>> needs { std.sys.Clock } {
+    if handle == 0u64 { return .None }
+    loop (spins: u64 = 0u64) {
+        match std.hot.try_with_box<
+            std.sync.Shared<std.sync.Mutex<FfiWatch>>,
+            std.sync.Shared<std.sync.Mutex<FfiWatch>>,
+        >(handle, |s: std.sync.Shared<std.sync.Mutex<FfiWatch>>| -> std.sync.Shared<std.sync.Mutex<FfiWatch>> {
+            s.share()
+        }) {
+            .Some(s) => return .Some(move s),
+            .None => match std.hot.try_box_lease<std.sync.Shared<std.sync.Mutex<FfiWatch>>>(handle, FFI_WATCH_KEY) {
+                .Claimed { value: pair } => {
+                    let (lease, s) = move pair
+                    let copy: std.sync.Shared<std.sync.Mutex<FfiWatch>> = s.share()
+                    std.hot.box_restore(move lease, move s)
+                    return .Some(move copy)
+                },
+                .Invalid => return .None,
+                .Busy => {
+                    if spins >= FFI_BUSY_MAX_RETRIES { return .None }
+                    ffi_backoff(spins)
+                    continue(spins + 1u64)
+                },
+            },
+        }
+    }
+}
+
+/// Moves the `Watch` and its partial wire bytes out of `state` if open and idle, returning `None`
+/// if closed or busy.
+priv fn ffi_checkout(state: view std.sync.Shared<std.sync.Mutex<FfiWatch>>) -> Option<Checkout> {
+    std.sync.Shared.with_mutex<FfiWatch, Option<Checkout>>(state, |mut st: FfiWatch| -> Option<Checkout> {
+        if st.closed { return .None }
+        match ffi_take_inner(mut st) {
+            .Some(w) => {
+                let wb: WireBuf = std.mem.replace<WireBuf>(mut st.wire, wire_buf_new())
+                .Some(Checkout { w: move w, wire: move wb })
+            },
+            .None => .None,
+        }
+    })
+}
+
+/// Returns the checked-out pair to `state`, or closes the `Watch` immediately (outside the mutex)
+/// if `c_close` retired the handle while it was checked out. Returns `true` when `Watch` was
+/// closed.
+priv fn ffi_checkin(state: view std.sync.Shared<std.sync.Mutex<FfiWatch>>, move held: Checkout) -> bool needs { std.sys.Fs } {
+    let Checkout { w, wire } = move held
+    let to_close: Option<watch.Watch> = std.sync.Shared.with_mutex<FfiWatch, Option<watch.Watch>>(state, |mut st: FfiWatch| -> Option<watch.Watch> {
+        if st.closed {
+            let _ = move wire
+            .Some(move w)
+        } else {
+            let old: Option<watch.Watch> = std.mem.replace<Option<watch.Watch>>(mut st.inner, .Some(move w))
+            st.wire = move wire
+            old
+        }
+    })
+    match move to_close {
+        .Some(owned) => {
+            watch.Watch.close(move owned)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Last release of a C-ABI handle: disposes a `Watch` still parked in the slot instead of
+/// dropping a linear value, so linear `Watch` ownership is honoured even through `std.hot`.
+priv fn ffi_release(move state: std.sync.Shared<std.sync.Mutex<FfiWatch>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with<FfiWatch>(move state, |move st: FfiWatch| {
+        let FfiWatch { inner, wire, closed } = move st
+        let _ = closed
+        let _ = move wire
+        match move inner {
+            .Some(w) => watch.Watch.close(move w),
+            .None => (),
+        }
+    })
+}
+
+/// ABI version (`1`).
+@export("blood_watch_abi_version")
+pub fn c_abi_version() -> u32 { 1u32 }
+
+priv fn wire_push(mut b: std.bytes.Bytes, kind: WireKind, aux: u32, path: [u8]) {
+    b.push_byte(wire_tag(kind))
+    b.push_byte(0u8)
+    b.push_u16_le(0u16)
+    b.push_u32_le(aux)
+    b.push_bytes(path)
+}
+
+/// Encodes one batch: overflow records first (so a consumer rescans before applying changes), then
+/// the coalesced events in first-seen order.
+priv fn encode_batch(mut wire: std.bytes.Bytes, ofs: Vec<watch.Overflow>, events: Vec<watch.Event>) {
+    let i: u64 = 0u64
+    while i < ofs.len() {
+        wire_push(mut wire, .Overflow, ofs[i].root_id, b"")
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < events.len() {
+        let e: watch.Event = events[k]
+        wire_push(mut wire, .Event(e.kind), e.path.len.to_u32(), e.path)
+        k += 1u64
+    }
+}
+
+/// Decodes `raw` strictly as UTF-8 in a single pass, returning `None` on malformed bytes.
+priv fn strict_utf8(raw: [u8]) -> Option<str> {
+    try {
+        Option.Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+/// Opens one recursive watch over `root` and returns an opaque handle, or `0` on failure.
+/// `root` and `ignore` must be valid UTF-8 (invalid bytes return `0`). `ignore` is a
+/// newline-separated `walk.Ignore` rule list (empty is fine; CRLF or LF); `coalesce_ms` is the
+/// burst window (`0` delivers immediately).
+@export("blood_watch_open")
+pub fn c_open(root: [u8], coalesce_ms: u32, ignore: [u8]) -> u64 {
+    let path: str = match strict_utf8(root) {
+        .Some(value) => value,
+        .None => return 0u64,
+    }
+    let cfg: watch.Config = watch.Config.new()
+    cfg.coalesce_ms = coalesce_ms.to_u64()
+    let lo: u64 = 0u64
+    while lo < ignore.len {
+        let hi: u64 = std.bytes.find_byte(ignore, lo, ignore.len, '\n')
+        let end: u64 = hi
+        if end > lo && ignore[end - 1u64] == '\r' { end -= 1u64 }
+        if end > lo {
+            let raw: [u8] = ignore[lo..end]
+            let pat: str = match strict_utf8(raw) {
+                .Some(value) => value,
+                .None => return 0u64,
+            }
+            if pat.len > 0u64 { cfg.ignore.push(pat) }
+        }
+        lo = hi + 1u64
+    }
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let w: watch.Watch = try {
+            watch.Watch.open(move cfg)?
+        } catch {
+            std.sys.IoError { .. } => return 0u64,
+        }
+        match w.attach(path) {
+            .Some(_) => {
+                let state: std.sync.Shared<std.sync.Mutex<FfiWatch>> = std.sync.Shared.new_mutex<FfiWatch>(FfiWatch {
+                    inner: .Some(move w),
+                    wire: wire_buf_new(),
+                    closed: false,
+                })
+                match std.hot.try_box_new_shared_with_key<std.sync.Shared<std.sync.Mutex<FfiWatch>>>(move state, FFI_WATCH_KEY) {
+                    .Ok(h) => h,
+                    .Err(unboxed) => {
+                        let owned: std.sync.Shared<std.sync.Mutex<FfiWatch>> = move unboxed
+                        let w_back: Option<watch.Watch> = std.sync.Shared.with_mutex<FfiWatch, Option<watch.Watch>>(owned, |mut st: FfiWatch| -> Option<watch.Watch> {
+                            st.closed = true
+                            ffi_take_inner(mut st)
+                        })
+                        match move w_back {
+                            .Some(w0) => watch.Watch.close(move w0),
+                            .None => (),
+                        }
+                        ffi_release(move owned)
+                        0u64
+                    },
+                }
+            },
+            .None => {
+                watch.Watch.close(move w)
+                0u64
+            },
+        }
+    }
+}
+
+/// Copies as many complete records as fit in `out`, keeping leftover records for the next call.
+priv fn wire_drain(mut wire: WireBuf, mut out: [u8]) -> i64 {
+    let at: u64 = 0u64
+    while wire.at < wire.bytes.len() {
+        let src: [u8] = wire.bytes.view_of()
+        let len: u64 = if wire_kind(src[wire.at]) is .Some(.Overflow) {
+            0u64
+        } else {
+            std.bytes.load_u32_le(src, wire.at + 4u64).to_u64()
+        }
+        let total: u64 = WIRE_HDR + len
+        if at + total > out.len { break }
+        let j: u64 = 0u64
+        while j < total {
+            out[at + j] = src[wire.at + j]
+            j += 1u64
+        }
+        at += total
+        wire.at += total
+    }
+    if wire.at >= wire.bytes.len() {
+        wire.bytes.clear()
+        wire.at = 0u64
+    }
+    at.to_i64()
+}
+
+/// Fills `out` with as many complete records as fit, fetching a fresh batch first when the
+/// handle's wire buffer is drained. Leftover records stay in the handle for the next call.
+priv fn next_into(mut w: watch.Watch, mut wire: WireBuf, timeout_ms: u32, mut out: [u8]) -> i64 needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if wire.at >= wire.bytes.len() {
+        wire.bytes.clear()
+        wire.at = 0u64
+        let events: Vec<watch.Event> = Vec.with_capacity(64u64)
+        let ofs: Vec<watch.Overflow> = Vec.with_capacity(4u64)
+        let _ = w.next_batch(mut events, timeout_ms.to_u64())?
+        let _ = w.take_overflow(mut ofs)
+        encode_batch(mut wire.bytes, ofs, events)
+    }
+    wire_drain(mut wire, mut out)
+}
+
+/// Blocks up to `timeout_ms` and writes as many complete records as fit in `out`. Returns the byte
+/// count, or `-1` for a handle that is null, stale, closed, busy on another thread, not a `Watch`,
+/// or whose watcher reported a backend fault (a dead kernel descriptor fails here rather than
+/// masquerading as a quiet `0`).
+@export("blood_watch_next")
+pub fn c_next(handle: u64, timeout_ms: u32, mut out: [u8]) -> i64 {
+    let state: std.sync.Shared<std.sync.Mutex<FfiWatch>> = provide { std.sys.Clock.Live } {
+        match ffi_share(handle) {
+            .Some(s) => move s,
+            .None => return -1i64,
+        }
+    }
+    defer { provide { std.sys.SystemFs } { ffi_release(move state) } }
+    let held: Checkout = match ffi_checkout(state) {
+        .Some(v) => move v,
+        .None => return -1i64,
+    }
+    let Checkout { w, wire } = move held
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Clock.Live } {
+        let n: i64 = try {
+            next_into(mut w, mut wire, timeout_ms, mut out)?
+        } catch {
+            std.sys.IoError { .. } => -1i64,
+        }
+        let _ = ffi_checkin(state, Checkout { w: move w, wire: move wire })
+        n
+    }
+}
+
+/// The number of live kernel watches (`DirSlab.count()` on Linux; live root handles on Windows),
+/// or `-1` for a handle that is not live or currently busy in `blood_watch_next`.
+@export("blood_watch_count")
+pub fn c_count(handle: u64) -> i32 {
+    let state: std.sync.Shared<std.sync.Mutex<FfiWatch>> = provide { std.sys.Clock.Live } {
+        match ffi_share(handle) {
+            .Some(s) => move s,
+            .None => return -1i32,
+        }
+    }
+    defer { provide { std.sys.SystemFs } { ffi_release(move state) } }
+    std.sync.Shared.with_mutex<FfiWatch, i32>(state, |mut st: FfiWatch| -> i32 {
+        if st.closed { return -1i32 }
+        match st.inner {
+            .Some(w) => {
+                let n: u64 = w.count()
+                if n > 2147483647u64 { 2147483647i32 } else { n.to_i32() }
+            },
+            .None => -1i32,
+        }
+    })
+}
+
+/// Retires the handle immediately and closes all kernel handles (or marks the watch closed so an
+/// in-flight `blood_watch_next` closes it upon return). Safe on `0` and already-closed handles.
+@export("blood_watch_close")
+pub fn c_close(handle: u64) {
+    if handle == 0u64 { return }
+    let state: std.sync.Shared<std.sync.Mutex<FfiWatch>> = provide { std.sys.Clock.Live } {
+        loop (spins: u64 = 0u64) {
+            match std.hot.try_box_lease<std.sync.Shared<std.sync.Mutex<FfiWatch>>>(handle, FFI_WATCH_KEY) {
+                .Claimed { value: pair } => {
+                    let (lease, s) = move pair
+                    std.hot.box_retire(move lease)
+                    break move s
+                },
+                .Invalid => return,
+                .Busy => {
+                    // Wait through transient `s.share()` leases (never abandon a void close on a
+                    // descheduled reader, which would leak the slot and OS descriptors).
+                    ffi_backoff(spins)
+                    continue(spins + 1u64)
+                },
+            }
+        }
+    }
+    defer { provide { std.sys.SystemFs } { ffi_release(move state) } }
+    let to_close: Option<watch.Watch> = std.sync.Shared.with_mutex<FfiWatch, Option<watch.Watch>>(state, |mut st: FfiWatch| -> Option<watch.Watch> {
+        st.closed = true
+        ffi_take_inner(mut st)
+    })
+    match move to_close {
+        .Some(w) => provide { std.sys.SystemFs } { watch.Watch.close(move w) },
+        .None => (),
+    }
+}

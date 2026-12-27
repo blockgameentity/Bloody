@@ -1,0 +1,873 @@
+namespace bsqlite_fuzz;
+
+// Fuzz-only decode entry points for pkg/bsqlite. They feed arbitrary bytes
+// straight into SQLite's header, varint, serial, record and page decoders
+// without constructing a pager or touching a filesystem capability.
+
+/// Decode one local record payload through every record reader.
+priv fn decode_payload(payload: [u8]) {
+    let types: Vec<u64> = []
+    let offs: Vec<u64> = []
+    for need in [0u64, 1u64, 2u64, 4u64, 8u64, 32u64, 33u64, 64u64] {
+        let _ = try bsqlite.internal.record_scan(payload, need, mut types, mut offs)
+    }
+    let total = std.num.min(payload.len + 4096u64, 98_307u64)
+    for need in [1u64, 4u64, 8u64, 32u64] {
+        let _ = try bsqlite.internal.record_prefix(payload, total, need, mut types, mut offs)
+    }
+    let checked = bsqlite.Rec { types: [], offs: [], body: 0u64 }
+    let _ = try bsqlite.internal.checked_record(payload, payload.len, mut checked)
+    let _ = try bsqlite.internal.checked_record(payload, total, mut checked)
+    let _ = try bsqlite.internal.record_header_len(payload)
+
+    for need in [1u64, 4u64, 8u64] {
+        let rec = bsqlite.Rec { types: [], offs: [], body: 0u64 }
+        if (try bsqlite.internal.rec_fill(payload, need, mut rec)) is .Ok(_) {
+            let cap = std.num.min(rec.types.len(), 32u64)
+            for i in 0..cap {
+                let _ = try bsqlite.internal.rec_val(payload, rec, i)
+            }
+        }
+    }
+
+    let affinities: [bsqlite.Affinity; 6] = [
+        bsqlite.Affinity.None, bsqlite.Affinity.Blob, bsqlite.Affinity.Text,
+        bsqlite.Affinity.Integer, bsqlite.Affinity.Real, bsqlite.Affinity.Numeric,
+    ]
+    let fallbacks: [bsqlite.Val; 6] = [
+        bsqlite.Val.Null,
+        bsqlite.Val.Int(0),
+        bsqlite.Val.Int(-1),
+        bsqlite.Val.Real(0.0),
+        bsqlite.Val.Text { off: 0u32, len: 0u32 },
+        bsqlite.Val.Blob { off: 0u32, len: 0u32 },
+    ]
+    for aff in affinities {
+        for col in 0..8u64 {
+            for fb in fallbacks {
+                let _ = try bsqlite.internal.decode_local_col(payload, col, aff, fb)
+            }
+        }
+    }
+
+    let base: u64 = if payload.len > 0 { payload[0].to_u64() } else { 0u64 }
+    for t in 0..14u64 {
+        let _ = try bsqlite.internal.serial_len(t)
+        for off in [0u64, 1u64, payload.len] {
+            let _ = try bsqlite.internal.val_from_serial(payload, t, off)
+        }
+    }
+    for k in 0..16u64 {
+        let _ = try bsqlite.internal.serial_len(base + k)
+        let _ = try bsqlite.internal.val_from_serial(payload, base + k, 0)
+    }
+}
+
+/// Decode a cell's local payload slice and run `checked_record` against its logical total.
+priv fn decode_cell(page: [u8], usable: u64, payload_off: u64, local: u64, total: u64) {
+    let take = std.num.min(local, total)
+    let bound = std.num.min(usable, page.len)
+    if take == 0 || payload_off > bound || take > bound - payload_off {
+        return
+    }
+    let slice = page[payload_off..(payload_off + take)]
+    decode_payload(slice)
+    if total != take {
+        let checked = bsqlite.Rec { types: [], offs: [], body: 0u64 }
+        let _ = try bsqlite.internal.checked_record(slice, total, mut checked)
+    }
+}
+
+/// Exercise interior and leaf cell decoders at `off` within `usable` bytes of `page`.
+priv fn probe_cell_at(page: [u8], off: u64, usable: u64) {
+    let _ = try bsqlite.internal.interior_table_child(page, off)
+    let _ = try bsqlite.internal.interior_table_key(page, off)
+    if (try bsqlite.internal.table_leaf_cell(page, off, usable)) is .Ok(cell) {
+        decode_cell(page, usable, cell.payload_off, cell.local, cell.total)
+    }
+    if (try bsqlite.internal.index_leaf_cell(page, off, usable)) is .Ok(cell) {
+        decode_cell(page, usable, cell.payload_off, cell.local, cell.total)
+    }
+    if (try bsqlite.internal.index_interior_cell(page, off, usable)) is .Ok(cell) {
+        decode_cell(page, usable, cell.payload_off, cell.local, cell.total)
+    }
+}
+
+/// Map a raw reserved-byte sample into `[0, max_reserved]` so `usable = page_len - reserved`
+/// stays at or above `MIN_USABLE_SIZE` whenever the page is large enough, while still
+/// exercising `reserved > 0` on shorter buffers without underflow.
+priv fn derive_reserved(page_len: u64, raw: u64) -> u64 {
+    if page_len > bsqlite.internal.MIN_USABLE_SIZE {
+        let max_res = std.num.min(255u64, page_len - bsqlite.internal.MIN_USABLE_SIZE)
+        raw % (max_res + 1u64)
+    } else if page_len > 1u64 {
+        raw % page_len
+    } else {
+        0u64
+    }
+}
+
+/// Exercise `local_payload_size` overflow splits (and padded 512-byte cell bounds on short
+/// inputs) even when the fuzzer input is shorter than `MIN_USABLE_SIZE` (480 bytes).
+priv fn fuzz_local_payload_splits(bytes: [u8], raw_reserved: u64) {
+    let b0: u64 = if bytes.len > 0 { bytes[0].to_u64() } else { 0u64 }
+    let b1: u64 = if bytes.len > 1 { bytes[1].to_u64() } else { 0u64 }
+    let b2: u64 = if bytes.len > 2 { bytes[2].to_u64() } else { 0u64 }
+    let b3: u64 = if bytes.len > 3 { bytes[3].to_u64() } else { 0u64 }
+
+    let ps = bsqlite.internal.MIN_PAGE_SIZE << (b0 & 7u64)
+    let u_res = ps - derive_reserved(ps, raw_reserved)
+    let u_raw = (b0 << 8) | b1
+    let t_wide = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    let t_varint = match (try bsqlite.internal.varint(bytes, 0)) {
+        .Ok(r) => r.0,
+        .Err(_) => bytes.len,
+    }
+
+    let usables: [u64; 9] = [
+        0u64,
+        bsqlite.internal.MIN_USABLE_SIZE - 1u64,
+        bsqlite.internal.MIN_USABLE_SIZE,
+        bsqlite.internal.MIN_PAGE_SIZE,
+        u_res,
+        ps,
+        u_raw,
+        bsqlite.internal.MAX_PAGE_SIZE,
+        bsqlite.internal.MAX_PAGE_SIZE + 1u64,
+    ]
+    let totals: [u64; 12] = [
+        0u64, 1u64, 34u64, 35u64, 94u64, 95u64, 445u64, 446u64,
+        t_varint, t_wide, 2_147_483_647u64, std.u64.MAX,
+    ]
+    let kinds: [bsqlite.PayloadKind; 2] = [bsqlite.PayloadKind.Table, bsqlite.PayloadKind.Index]
+    for kind in kinds {
+        for u in usables {
+            for t in totals {
+                let local = bsqlite.internal.local_payload_size(kind, t, u)
+                if u >= bsqlite.internal.MIN_USABLE_SIZE && u <= bsqlite.internal.MAX_PAGE_SIZE {
+                    assert local <= t
+                    assert local <= u - 35u64
+                } else {
+                    assert local == t
+                }
+            }
+        }
+    }
+
+    if bytes.len >= 3 && bytes.len < bsqlite.internal.MIN_PAGE_SIZE {
+        let padded: Vec<u8> = []
+        for b in bytes {
+            padded.push(b)
+        }
+        while padded.len() < bsqlite.internal.MIN_PAGE_SIZE {
+            padded.push(0u8)
+        }
+        let pad_slice = padded.view_of()
+        let pad_usable = bsqlite.internal.MIN_PAGE_SIZE - (raw_reserved % 33u64)
+        probe_cell_at(pad_slice, 0, pad_usable)
+    }
+}
+
+/// Feed every byte-level record decoder: headers, varints, serial types,
+/// prefix scans, full record scans and per-column decodes.
+priv fn decode_record(bytes: [u8]) -> i32 {
+    let _ = try bsqlite.internal.parse_header(bytes)
+    let limit = std.num.min(bytes.len, 16u64)
+    for at in 0..limit {
+        let _ = try bsqlite.internal.varint(bytes, at)
+    }
+    if bytes.len > 0 {
+        let _ = try bsqlite.internal.varint(bytes, bytes.len - 1)
+    }
+    let _ = try bsqlite.internal.varint(bytes, bytes.len)
+    decode_payload(bytes)
+    1
+}
+
+/// Feed page-level decoders: header, page layout, cell pointer arrays,
+/// table and index cell headers, reserved trailers, and local record payloads.
+priv fn decode_page(bytes: [u8], page_size: u32) -> i32 {
+    let requested = page_size.to_u64()
+    let limit = if requested == 0 {
+        std.num.min(bytes.len, bsqlite.internal.MAX_PAGE_SIZE)
+    } else {
+        std.num.min(bytes.len, std.num.min(requested, bsqlite.internal.MAX_PAGE_SIZE))
+    }
+    let page = bytes[0..limit]
+    if (try bsqlite.internal.parse_header(bytes)) is .Ok(h) {
+        let _ = h.page_size + h.page_count + h.schema_cookie.to_u64() + bsqlite.internal.usable_size(h)
+    }
+    if page.len >= 100 {
+        let _ = try bsqlite.internal.parse_header(page)
+    }
+    let raw_reserved: u64 = if page.len > 20 {
+        page[20].to_u64()
+    } else if page.len > 2 {
+        page[2].to_u64()
+    } else {
+        0u64
+    }
+    let reserved = derive_reserved(page.len, raw_reserved)
+    let usable = page.len - reserved
+    let usable_page = page[0..usable]
+
+    let hdrs: [u64; 2] = [0u64, 100u64]
+    for hdr in hdrs {
+        if hdr >= usable { continue }
+        let _ = try bsqlite.internal.page_type(usable_page, hdr)
+        let _ = try bsqlite.internal.page_right_child(usable_page, hdr)
+        let ncells = match (try bsqlite.internal.page_ncells(usable_page, hdr)) {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+        let cap = std.num.min(ncells, 32u64)
+        for i in 0..cap {
+            if (try bsqlite.internal.page_cell_off(usable_page, hdr, i)) is .Ok(off) {
+                probe_cell_at(page, off, usable)
+            }
+        }
+        if cap == 0 {
+            probe_cell_at(page, hdr, usable)
+        }
+    }
+    if page_size > 0 || bytes.len < 2 {
+        fuzz_local_payload_splits(bytes, raw_reserved)
+    }
+    1
+}
+
+// ABI status mirrors bsqlite: 0 is a Blood trap caught at the export boundary,
+// 1 is a completed decode. The C harness turns 0 into an abort for libFuzzer.
+@export("bsqlite_fuzz_decode_record")
+pub fn c_decode_record(bytes: [u8]) -> i32 {
+    decode_record(bytes)
+}
+
+@export("bsqlite_fuzz_decode_page")
+pub fn c_decode_page(bytes: [u8], page_size: u32) -> i32 {
+    decode_page(bytes, page_size)
+}
+
+// Self-test hook: the fault-injection entry that proves a Blood trap crosses
+// the cdylib export boundary as status 0 instead of being mistaken for success.
+@export("bsqlite_fuzz_trap_probe")
+pub fn c_trap_probe(index: u32) -> i32 {
+    let one: [u8; 1] = b"\x00"
+    let _ = one[index.to_u64()]
+    1
+}
+
+priv const FUZZ_MAX_SQL_BYTES: u64 = 65_536
+priv const FUZZ_MAX_IMAGE_BYTES: u64 = 262_144
+priv const FUZZ_MAX_WAL_BYTES: u64 = 262_144
+priv const FUZZ_MAX_STEPS: u32 = 128
+priv const FUZZ_MAX_STMTS: u32 = 32
+priv const FUZZ_MAX_WAL_FRAMES: u64 = 256
+priv const FUZZ_SHM_BYTES: u64 = 32_768
+priv const FUZZ_SHM_FIRST: u64 = 4062
+priv const FUZZ_SHM_DMS_LOCK: u64 = 128
+priv const FUZZ_ABI_OK: i32 = 1
+priv const FUZZ_ABI_ROW: i32 = 100
+priv const FUZZ_ABI_RESOURCE_LIMIT: i32 = -18
+priv const FUZZ_ABI_READER: u32 = 1
+priv const FUZZ_ABI_WRITER: u32 = 6
+
+priv fn fuzz_slice_vec(bytes: [u8], max_len: u64) -> Vec<u8> {
+    let take = std.num.min(bytes.len, max_len)
+    let out: Vec<u8> = []
+    for i in 0..take {
+        out.push(bytes[i])
+    }
+    out
+}
+
+priv fn fuzz_has_nul(bytes: [u8]) -> bool {
+    for i in 0..bytes.len {
+        if bytes[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn fuzz_sample_val(tag: u8, seed: [u8]) -> bsqlite.OwnedVal {
+    let kind = tag % 5u8
+    let sub = tag / 5u8
+    if kind == 0u8 {
+        bsqlite.OwnedVal.Null
+    } else if kind == 1u8 {
+        let v: i64 = match sub % 5u8 {
+            0u8 => 0i64,
+            1u8 => -1i64,
+            2u8 => 9_223_372_036_854_775_807i64,
+            3u8 => -9_223_372_036_854_775_807i64 - 1i64,
+            _ => sub.to_i64() - 25i64,
+        }
+        bsqlite.OwnedVal.Int(v)
+    } else if kind == 2u8 {
+        let v: f64 = match sub % 4u8 {
+            0u8 => 0.0,
+            1u8 => -0.0,
+            2u8 => 1.5,
+            _ => -1e100,
+        }
+        bsqlite.OwnedVal.Real(v)
+    } else if kind == 3u8 {
+        let raw = fuzz_slice_vec(seed, 16u64)
+        bsqlite.OwnedVal.Text(raw)
+    } else {
+        bsqlite.OwnedVal.Blob(fuzz_slice_vec(seed, 16u64))
+    }
+}
+
+priv fn fuzz_finish_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(_) => (),
+        .WrongOwner(orphan) => {
+            bsqlite.internal.release_statement(move orphan)
+            assert false
+        }
+    }
+}
+
+priv fn fuzz_touch_col(st: bsqlite.Statement, col: u32) {
+    let _: () = try {
+        let _ = bsqlite.Statement.column(st, col)?
+        ()
+    } catch {
+        _ => ()
+    }
+}
+
+priv fn fuzz_val_text(v: bsqlite.OwnedVal, max_len: u64) -> Option<Vec<u8>> {
+    match v {
+        .Text(b) => {
+            let s = b.view_of()
+            if s.len == 0 || s.len > max_len || fuzz_has_nul(s) {
+                .None
+            } else {
+                .Some(fuzz_slice_vec(s, max_len))
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn fuzz_col_text(st: bsqlite.Statement, col: u32, max_len: u64) -> Option<Vec<u8>> {
+    try {
+        fuzz_val_text(bsqlite.Statement.column(st, col)?, max_len)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn fuzz_run_prepared(mut db: bsqlite.Database, sql: str, seed: [u8]) needs { std.sys.Fs } {
+    let st = match (try bsqlite.Database.prepare(mut db, sql)) {
+        .Ok(s) => move s,
+        .Err(_) => return,
+    }
+    let nparams = std.num.min(bsqlite.Statement.parameter_count(st), 16u32)
+    for i in 0..nparams {
+        let tag: u8 = if seed.len > i.to_u64() { seed[i.to_u64()] } else { i.to_u8() }
+        let _ = try bsqlite.Statement.bind(mut st, i + 1u32, fuzz_sample_val(tag, seed))
+    }
+    let ncols = std.num.min(bsqlite.Statement.column_count(st), 64u32)
+    for c in 0..ncols {
+        let _ = try bsqlite.Statement.column_name(st, c)
+    }
+    let steps: u32 = 0u32
+    while steps < FUZZ_MAX_STEPS {
+        steps += 1u32
+        match (try bsqlite.Statement.step(mut st, mut db)) {
+            .Ok(.Row) => {
+                for c in 0..ncols {
+                    fuzz_touch_col(st, c)
+                }
+            }
+            .Ok(.Done) => break,
+            .Err(_) => break,
+        }
+    }
+    fuzz_finish_stmt(move st, mut db)
+}
+
+priv fn fuzz_build_quoted_query(prefix: [u8], name: [u8], suffix: [u8]) -> Option<str> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(prefix)
+    buf.push_byte('"')
+    for i in 0..name.len {
+        let b = name[i]
+        if b == 0u8 { return .None }
+        if b == '"' { buf.push_byte('"') }
+        buf.push_byte(b)
+    }
+    buf.push_byte('"')
+    buf.push_bytes(suffix)
+    match (try std.text.from_utf8_slice(buf.view_of())) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn fuzz_probe_open_db(mut db: bsqlite.Database, seed: [u8]) needs { std.sys.Fs } {
+    fuzz_run_prepared(mut db, "PRAGMA page_size", seed)
+    fuzz_run_prepared(mut db, "PRAGMA page_count", seed)
+    fuzz_run_prepared(mut db, "PRAGMA freelist_count", seed)
+    fuzz_run_prepared(mut db, "PRAGMA journal_mode", seed)
+    fuzz_run_prepared(mut db, "PRAGMA schema_version", seed)
+    fuzz_run_prepared(mut db, "PRAGMA integrity_check", seed)
+    fuzz_run_prepared(mut db, "PRAGMA foreign_key_check", seed)
+
+    let names: Vec<Vec<u8>> = []
+    match (try bsqlite.Database.prepare(mut db, "SELECT type, name, tbl_name, rootpage, sql FROM sqlite_master LIMIT 16")) {
+        .Ok(st) => {
+            let steps: u32 = 0u32
+            while steps < FUZZ_MAX_STEPS {
+                steps += 1u32
+                match (try bsqlite.Statement.step(mut st, mut db)) {
+                    .Ok(.Row) => {
+                        let kind = fuzz_col_text(st, 0u32, 16u64)
+                        let name = fuzz_col_text(st, 1u32, 128u64)
+                        fuzz_touch_col(st, 2u32)
+                        fuzz_touch_col(st, 3u32)
+                        fuzz_touch_col(st, 4u32)
+                        if names.len() < 8u64 {
+                            if kind is .Some(k) && name is .Some(n) {
+                                let kv = k.view_of()
+                                if std.bytes.eq(kv, b"table") || std.bytes.eq(kv, b"view") {
+                                    names.push(n)
+                                }
+                            }
+                        }
+                    }
+                    .Ok(.Done) => break,
+                    .Err(_) => break,
+                }
+            }
+            fuzz_finish_stmt(move st, mut db)
+        }
+        .Err(_) => (),
+    }
+
+    for i in 0..names.len() {
+        let nm = names[i].view_of()
+        if fuzz_build_quoted_query(b"SELECT * FROM ", nm, b" LIMIT 32") is .Some(q) {
+            fuzz_run_prepared(mut db, q, seed)
+        }
+        if fuzz_build_quoted_query(b"SELECT count(*) FROM ", nm, b"") is .Some(q) {
+            fuzz_run_prepared(mut db, q, seed)
+        }
+        if fuzz_build_quoted_query(b"PRAGMA table_info(", nm, b")") is .Some(q) {
+            fuzz_run_prepared(mut db, q, seed)
+        }
+        if fuzz_build_quoted_query(b"PRAGMA index_list(", nm, b")") is .Some(q) {
+            fuzz_run_prepared(mut db, q, seed)
+        }
+    }
+}
+
+/// Exercise lexer, standalone SQL parsers, C ABI prepare/step/finalize handles,
+/// and bounded multi-statement execution on a fresh in-memory database.
+priv fn fuzz_sql(data: [u8]) -> i32 {
+    if data.len > FUZZ_MAX_SQL_BYTES { return 1 }
+
+    // Direct lexer and pragma parser cover raw bytes, including invalid UTF-8.
+    let _ = try bsqlite.internal.tokenize(data)
+    let _ = try bsqlite.internal.parse_pragma(data)
+
+    // Exercise the C ABI registry path directly under std.sys.Fs.Empty and verify every
+    // handle closes without exhausting HOT slots.
+    provide { std.sys.Fs.Empty } {
+        let empty: [u8; 0] = []
+        let db_h: u64 = 0u64
+        let open_rc = bsqlite.internal.abi_open_volume(empty, FUZZ_ABI_WRITER, mut db_h)
+        assert open_rc != FUZZ_ABI_RESOURCE_LIMIT
+        if open_rc == FUZZ_ABI_OK {
+            let st_h: u64 = 0u64
+            let prep_rc = bsqlite.internal.abi_prepare(db_h, data, mut st_h)
+            if prep_rc == FUZZ_ABI_OK {
+                let steps: u32 = 0u32
+                while steps < FUZZ_MAX_STEPS {
+                    steps += 1u32
+                    let step_rc = bsqlite.internal.abi_step(st_h)
+                    if step_rc != FUZZ_ABI_ROW { break }
+                }
+                let _ = bsqlite.internal.abi_finish(st_h)
+            } else {
+                let msg: [u8; 64] = [0u8; 64]
+                let needed: u64 = 0u64
+                let _ = bsqlite.internal.read_diagnostic(db_h, mut msg, mut needed)
+            }
+            let close_rc = bsqlite.internal.close_handle(db_h)
+            assert close_rc == FUZZ_ABI_OK
+        }
+    }
+
+    let sql: str = match (try std.text.from_utf8_slice(data)) {
+        .Ok(s) => s,
+        .Err(_) => return 1,
+    }
+    let _ = try bsqlite.internal.parse_select(sql)
+    let _ = bsqlite.internal.parse_create_table(sql)
+
+    provide { std.sys.Fs.Empty } {
+        let empty: [u8; 0] = []
+        let db = match (try bsqlite.Database.open_memory(empty, .Exclusive)) {
+            .Ok(d) => move d,
+            .Err(_) => return 1,
+        }
+        bsqlite.Database.set_clock_wall_ns(mut db, 1_700_000_000_000_000_000i64)
+        bsqlite.Database.set_zone_offset_s(mut db, 0i64)
+
+        let ran: u32 = 0u32
+        let at: u64 = 0u64
+        while at < data.len && ran < FUZZ_MAX_STMTS {
+            let start = bsqlite.internal.lex_at(data, at)
+            if start.kind == bsqlite.internal.TK_END { break }
+            if bsqlite.internal.tok_punct(data, start, ';') {
+                at = bsqlite.internal.tok_after(start)
+                continue
+            }
+            let end = match (try bsqlite.internal.next_sql(data, start.off)) {
+                .Ok(r) => r.0,
+                .Err(_) => {
+                    if ran == 0u32 {
+                        fuzz_run_prepared(mut db, sql, data)
+                    }
+                    break
+                }
+            }
+            if end > start.off {
+                if (try std.text.from_utf8_slice(data[start.off..end])) is .Ok(stmt_sql) {
+                    fuzz_run_prepared(mut db, stmt_sql, data)
+                }
+                ran += 1u32
+            }
+            if end >= data.len { break }
+            at = end + 1u64
+        }
+        if ran == 0u32 && data.len == 0u64 {
+            fuzz_run_prepared(mut db, sql, data)
+        }
+        bsqlite.Database.close(move db)
+    }
+    1
+}
+
+priv fn fuzz_probe_image_bytes(img: [u8]) needs { std.sys.Fs } {
+    match (try bsqlite.Database.open_memory(img, .Reader)) {
+        .Ok(db) => {
+            fuzz_probe_open_db(mut db, img)
+            bsqlite.Database.close(move db)
+        }
+        .Err(_) => (),
+    }
+    match (try bsqlite.Database.open_memory(img, .Exclusive)) {
+        .Ok(db) => {
+            fuzz_run_prepared(mut db, "PRAGMA integrity_check", img)
+            bsqlite.Database.close(move db)
+        }
+        .Err(_) => (),
+    }
+}
+
+priv fn fuzz_image_is_aligned(data: [u8]) -> bool {
+    match (try bsqlite.internal.parse_header(data)) {
+        .Ok(h) => {
+            if h.page_size == 0u64 { return false }
+            let pages = if h.page_count != 0u64 { h.page_count } else { data.len / h.page_size }
+            pages != 0u64 && pages * h.page_size == data.len
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Open raw SQLite database images (plus a header-aligned copy when raw bytes
+/// do not yet carry a matching 100-byte header) and run bounded schema, scan,
+/// and integrity queries while closing every handle each iteration.
+priv fn fuzz_image(data: [u8]) -> i32 {
+    if data.len > FUZZ_MAX_IMAGE_BYTES { return 1 }
+    let _ = try bsqlite.internal.parse_header(data)
+
+    let aligned = fuzz_image_is_aligned(data)
+    provide { std.sys.Fs.Empty } {
+        let db_h: u64 = 0u64
+        let open_rc = bsqlite.internal.abi_open_volume(data, FUZZ_ABI_READER, mut db_h)
+        if open_rc == FUZZ_ABI_OK {
+            let close_rc = bsqlite.internal.close_handle(db_h)
+            assert close_rc == FUZZ_ABI_OK
+        } else if open_rc == FUZZ_ABI_RESOURCE_LIMIT {
+            // Untrusted images can legitimately fail open with ResourceLimit
+            // (e.g. oversized catalog expressions). Probe an empty volume so
+            // only actual std.hot slot exhaustion traps the harness.
+            let empty: [u8; 0] = []
+            let probe_h: u64 = 0u64
+            let probe_rc = bsqlite.internal.abi_open_volume(empty, FUZZ_ABI_WRITER, mut probe_h)
+            assert probe_rc != FUZZ_ABI_RESOURCE_LIMIT
+            if probe_rc == FUZZ_ABI_OK {
+                let close_rc = bsqlite.internal.close_handle(probe_h)
+                assert close_rc == FUZZ_ABI_OK
+            }
+        }
+        fuzz_probe_image_bytes(data)
+
+        if !aligned && data.len >= bsqlite.internal.MIN_PAGE_SIZE {
+            let ps: u64 = bsqlite.internal.MIN_PAGE_SIZE << (data[16].to_u64() & 7u64)
+            while ps > data.len && ps > bsqlite.internal.MIN_PAGE_SIZE {
+                ps = ps / 2u64
+            }
+            let pages = data.len / ps
+            if pages > 0u64 {
+                let total = pages * ps
+                let buf = std.bytes.Bytes.new()
+                buf.push_bytes(data[0..total])
+                buf.copy_from_slice(0u64, bsqlite.internal.DB_MAGIC, 0u64, bsqlite.internal.DB_MAGIC_LEN)
+                let raw_ps: u16 = if ps == bsqlite.internal.MAX_PAGE_SIZE { 1u16 } else { ps.to_u16() }
+                buf.put_u16_be(16u64, raw_ps)
+                let ver: u8 = 1u8 + (data[18] & 1u8)
+                buf.set(18u64, ver)
+                buf.set(19u64, ver)
+                let max_res = std.num.min(255u64, ps - bsqlite.internal.MIN_USABLE_SIZE)
+                let res: u8 = if data[20].to_u64() > max_res { max_res.to_u8() } else { data[20] }
+                buf.set(20u64, res)
+                buf.set(21u64, 64u8)
+                buf.set(22u64, 32u8)
+                buf.set(23u64, 32u8)
+                buf.copy_from_slice(92u64, data[24..28], 0u64, 4u64)
+                buf.put_u32_be(28u64, pages.to_u32())
+                buf.put_u32_be(44u64, (data[47] % 5u8).to_u32())
+                buf.put_u32_be(56u64, bsqlite.internal.SQLITE_TEXT_UTF8)
+                fuzz_probe_image_bytes(buf.view_of())
+            }
+        }
+    }
+    1
+}
+
+priv fn fuzz_make_wal_main(page_size: u64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.resize(page_size, 0u8)
+    buf.copy_from_slice(0u64, bsqlite.internal.DB_MAGIC, 0u64, bsqlite.internal.DB_MAGIC_LEN)
+    let raw_ps: u16 = if page_size == bsqlite.internal.MAX_PAGE_SIZE { 1u16 } else { page_size.to_u16() }
+    buf.put_u16_be(16u64, raw_ps)
+    buf.set(18u64, 2u8)
+    buf.set(19u64, 2u8)
+    buf.set(20u64, 0u8)
+    buf.set(21u64, 64u8)
+    buf.set(22u64, 32u8)
+    buf.set(23u64, 32u8)
+    buf.put_u32_be(24u64, 1u32)
+    buf.put_u32_be(28u64, 1u32)
+    buf.put_u32_be(44u64, 4u32)
+    buf.put_u32_be(56u64, bsqlite.internal.SQLITE_TEXT_UTF8)
+    buf.put_u32_be(92u64, 1u32)
+    buf.put_u32_be(96u64, 3045001u32)
+    // Empty leaf table b-tree header for sqlite_master on page 1.
+    buf.set(100u64, 0x0du8)
+    let cell_start: u16 = if page_size == bsqlite.internal.MAX_PAGE_SIZE { 0u16 } else { page_size.to_u16() }
+    buf.put_u16_be(105u64, cell_start)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn fuzz_build_shm(h: bsqlite.WalHeader, committed: bsqlite.Frontier, wal: [u8], seed: [u8], mutate_hash: bool) -> Option<Vec<u8>> {
+    if wal.len < bsqlite.internal.WAL_HEADER_LEN { return .None }
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_u32_le(bsqlite.internal.WAL_VERSION)
+    hdr.push_u32_le(0u32)
+    hdr.push_u32_le(1u32)
+    hdr.push_byte(1u8)
+    hdr.push_byte(if h.big_endian { 1u8 } else { 0u8 })
+    let raw_ps: u16 = if h.page_size == bsqlite.internal.MAX_PAGE_SIZE { 1u16 } else { h.page_size.to_u16() }
+    hdr.push_u16_le(raw_ps)
+    hdr.push_u32_le(committed.frames)
+    hdr.push_u32_le(committed.pages)
+    hdr.push_u32_le(committed.sum.a)
+    hdr.push_u32_le(committed.sum.b)
+    hdr.push_bytes(wal[16..24])
+    let (x, y) = bsqlite.internal.wal_cksum(hdr.view_of(), 0u32, 0u32, false)
+    hdr.push_u32_le(x)
+    hdr.push_u32_le(y)
+
+    let shm = std.bytes.Bytes.new()
+    shm.push_bytes(hdr.view_of())
+    shm.push_bytes(hdr.view_of())
+    shm.resize(104u64, 0u8)
+    shm.resize(120u64, 255u8)
+    shm.resize(FUZZ_SHM_BYTES, 0u8)
+
+    let stride = bsqlite.internal.WAL_FRAME_HEADER_LEN + h.page_size
+    let n = std.num.min(committed.frames.to_u64(), std.num.min(FUZZ_MAX_WAL_FRAMES, FUZZ_SHM_FIRST))
+    for k in 0..n {
+        let off = bsqlite.internal.WAL_HEADER_LEN + k * stride
+        if off + 4u64 > wal.len { break }
+        let pgno = match (try bsqlite.internal.be32(wal, off)) {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        let _ = try bsqlite.internal.shm_append(mut shm, 0u64, k + 1u64, pgno)
+    }
+    if mutate_hash && seed.len >= 32u64 {
+        let take = std.num.min(seed.len - 32u64, 64u64)
+        for i in 0..take {
+            shm.set(16_384u64 + i, seed[32u64 + i])
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move shm))
+}
+
+priv fn fuzz_probe_wal_shm_memfs(h: bsqlite.WalHeader, committed: bsqlite.Frontier, wal: [u8]) {
+    provide { std.sys.MemFs } {
+        let main = fuzz_make_wal_main(h.page_size)
+        let wal_vec = fuzz_slice_vec(wal, FUZZ_MAX_WAL_BYTES)
+        if (try std.sys.Fs.write("/db", main)) is .Err(_) { return }
+        if (try std.sys.Fs.write("/db-wal", wal_vec)) is .Err(_) { return }
+
+        // Offline recovery path (no -shm present).
+        match (try bsqlite.Database.open("/db")) {
+            .Ok(db) => {
+                fuzz_run_prepared(mut db, "PRAGMA integrity_check", wal)
+                fuzz_run_prepared(mut db, "SELECT name FROM sqlite_master LIMIT 16", wal)
+                bsqlite.Database.close(move db)
+            }
+            .Err(_) => (),
+        }
+
+        // Live -shm path with a shared DMS lock matching a valid published header.
+        if committed.frames > 0u32 && committed.frames.to_u64() <= FUZZ_SHM_FIRST {
+            if fuzz_build_shm(h, committed, wal, wal, false) is .Some(shm_vec) {
+                let _ = try std.sys.Fs.write("/db-shm", shm_vec)
+                match (try std.sys.Fs.open("/db-shm", .ReadWrite)) {
+                    .Ok(dms) => {
+                        let _ = try std.sys.Fs.lock(dms, .RangeShared { start: FUZZ_SHM_DMS_LOCK, len: 1u64 })
+                        match (try bsqlite.Database.open("/db")) {
+                            .Ok(db) => {
+                                fuzz_run_prepared(mut db, "SELECT name FROM sqlite_master LIMIT 16", wal)
+                                fuzz_run_prepared(mut db, "PRAGMA integrity_check", wal)
+                                bsqlite.Database.close(move db)
+                            }
+                            .Err(_) => (),
+                        }
+                        std.sys.close_quiet(move dms)
+                    }
+                    .Err(_) => (),
+                }
+            }
+            if fuzz_build_shm(h, committed, wal, wal, true) is .Some(bad_shm) {
+                let _ = try std.sys.Fs.write("/db-shm", bad_shm)
+                match (try std.sys.Fs.open("/db-shm", .ReadWrite)) {
+                    .Ok(dms) => {
+                        let _ = try std.sys.Fs.lock(dms, .RangeShared { start: FUZZ_SHM_DMS_LOCK, len: 1u64 })
+                        match (try bsqlite.Database.open("/db")) {
+                            .Ok(db) => {
+                                fuzz_run_prepared(mut db, "SELECT name FROM sqlite_master LIMIT 16", wal)
+                                bsqlite.Database.close(move db)
+                            }
+                            .Err(_) => (),
+                        }
+                        std.sys.close_quiet(move dms)
+                    }
+                    .Err(_) => (),
+                }
+            }
+        }
+
+        // Writer adoption / stale -shm invalidation path.
+        match (try bsqlite.Database.open_writer("/db", "/")) {
+            .Ok(db) => {
+                fuzz_run_prepared(mut db, "PRAGMA page_count", wal)
+                bsqlite.Database.close(move db)
+            }
+            .Err(_) => (),
+        }
+    }
+}
+
+/// Exercise WAL checksums, header/frame decoding, index building, SHM index
+/// parsing/hash-table updates, and MemFs-backed WAL/SHM replay.
+priv fn fuzz_wal(data: [u8]) -> i32 {
+    if data.len > FUZZ_MAX_WAL_BYTES { return 1 }
+
+    let _ = bsqlite.internal.wal_cksum(data, 0u32, 0u32, false)
+    let _ = bsqlite.internal.wal_cksum(data, 0u32, 0u32, true)
+    let _ = try bsqlite.internal.inspect_index(data)
+
+    let h = match (try bsqlite.internal.parse_wal_header(data)) {
+        .Ok(hdr) => hdr,
+        .Err(_) => return 1,
+    }
+
+    let stride = bsqlite.internal.WAL_FRAME_HEADER_LEN + h.page_size
+    let init_sum = bsqlite.Pair { a: h.cksum1, b: h.cksum2 }
+    let r = bsqlite.Rolling {
+        header: h,
+        checked: 0u32,
+        sum: init_sum,
+        committed: bsqlite.Frontier { frames: 0u32, pages: 0u32, sum: init_sum },
+    }
+    let at: u64 = bsqlite.internal.WAL_HEADER_LEN
+    let count: u64 = 0u64
+    while count < FUZZ_MAX_WAL_FRAMES && stride <= data.len - at {
+        match (try bsqlite.internal.check_frame(mut r, data[at..(at + stride)])) {
+            .Ok(.Some(_)) => {
+                at += stride
+                count += 1u64
+            }
+            _ => break,
+        }
+    }
+
+    let frames: std.SecureMap<u32, u64> = std.SecureMap.with_key<u32, u64>(std.crypto.SipKey.from_bytes([0u8; 16]))
+    let info = bsqlite.WalInfo { page_size: 0u64, frames: 0u64, last_db_size: 0u64, valid: false }
+    let _ = try bsqlite.internal.build_index(data, h.page_size, mut frames, mut info)
+    let other_ps: u64 = if h.page_size == 4096u64 { 512u64 } else { 4096u64 }
+    let _ = try bsqlite.internal.build_index(data, other_ps, mut frames, mut info)
+
+    // Exercise SHM region prepare/append/rebuild helpers on a valid region buffer.
+    if count > 0u64 {
+        let shm_buf = std.bytes.Bytes.new()
+        shm_buf.resize(FUZZ_SHM_BYTES, 0u8)
+        let n = std.num.min(count, 32u64)
+        let _ = try bsqlite.internal.shm_region_prepare(mut shm_buf, 0u64, 1u64)
+        for k in 0..n {
+            let pgno = match (try bsqlite.internal.be32(data, bsqlite.internal.WAL_HEADER_LEN + k * stride)) {
+                .Ok(v) => v,
+                .Err(_) => 1u32,
+            }
+            let _ = try bsqlite.internal.shm_append_prepared(mut shm_buf, 0u64, k + 1u64, pgno)
+        }
+        // Prepare at slot 2 while n >= 2 entries exist to exercise
+        // shm_region_prepare's stale-hash rebuild across all n slots, then
+        // reset at slot 1 and exercise shm_append's rebuild path too.
+        if n >= 2u64 {
+            let _ = try bsqlite.internal.shm_region_prepare(mut shm_buf, 0u64, 2u64)
+        }
+        let _ = try bsqlite.internal.shm_region_prepare(mut shm_buf, 0u64, 1u64)
+        if n >= 2u64 {
+            let _ = try bsqlite.internal.shm_append(mut shm_buf, 0u64, 1u64, 1u32)
+            let _ = try bsqlite.internal.shm_append(mut shm_buf, 0u64, 2u64, 2u32)
+            let _ = try bsqlite.internal.shm_append(mut shm_buf, 0u64, 2u64, 3u32)
+        }
+    }
+
+    // Exercise inspect_index on a valid checksummed header matching the WAL.
+    if fuzz_build_shm(h, r.committed, data, data, false) is .Some(shm_vec) {
+        let _ = try bsqlite.internal.inspect_index(shm_vec.view_of())
+    }
+
+    fuzz_probe_wal_shm_memfs(h, r.committed, data)
+    1
+}
+
+@export("bsqlite_fuzz_sql")
+pub fn c_fuzz_sql(data: [u8]) -> i32 {
+    fuzz_sql(data)
+}
+
+@export("bsqlite_fuzz_image")
+pub fn c_fuzz_image(data: [u8]) -> i32 {
+    fuzz_image(data)
+}
+
+@export("bsqlite_fuzz_wal")
+pub fn c_fuzz_wal(data: [u8]) -> i32 {
+    fuzz_wal(data)
+}

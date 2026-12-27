@@ -1,0 +1,926 @@
+/// std.tape: the recorded choice stream behind property tests, `@derive(std.Draw)`, chaos service
+/// fakes and `std.sim`. One `std.Tape` records every choice a run made, so a failing run can be
+/// replayed exactly and shrunk by `std.tape.ShrinkCursor` to a smaller tape that
+/// still fails.
+/// Choice `0` is always the simplest value or variant, so lowering choices shrinks values, and a
+/// recorded draw past its width reads as choice `0`, so a narrowed tape still replays.
+namespace std;
+
+/// The draws of one collection element: slots `start..end` of the tape, counted by the length
+/// draw at `len_slot`, so a shrink pass can delete the element in a single try.
+@derive(Copy)
+pub struct std.tape.Span {
+    len_slot: u64,
+    start: u64,
+    end: u64,
+}
+
+/// How a tape reads its record: a fresh run draws and records each choice; a shrink candidate
+/// replays a mutated prefix and clamps a draw past its width; a user's `bt1_` witness is strict.
+@derive(Copy)
+pub enum std.tape.TapeMode { Explore, ShrinkCandidate, StrictReplay }
+
+/// The first draw a strict replay could not honor: its slot and width (`0` when a draw ran past EOF).
+@derive(Copy)
+pub struct std.tape.Drift { at: u64, width: u64 }
+
+/// One named witness note recorded by `std.Tape.show` while `tracing` is enabled.
+@derive(std.Eq, std.Show)
+pub struct std.tape.Note {
+    name: str,
+    value: str,
+}
+
+/// The choice stream a run draws from: the recorded draws, the spans elements marked while they
+/// were drawn, the read cursor, the nesting depth, the rejected mark, the fresh-draw stream, how
+/// the record is read, and the first drift a strict replay met.
+pub struct std.Tape {
+    draws: Vec<u64>,
+    spans: Vec<std.tape.Span>,
+    at: u64,
+    depth: u64,
+    rejected: bool,
+    rng: std.rand.Rng,
+    mode: std.tape.TapeMode,
+    bad: Option<std.tape.Drift>,
+    /// When nonzero, `StrictReplay` stops appending EOF `0` draws once `draws.len() >= max_draws`
+    /// and `draw_limit_hit` returns true once `at >= max_draws`.
+    max_draws: u64 = 0u64,
+    /// Sticky flag set when `draw_limit_hit` returned true under the current `max_draws` ceiling,
+    /// so shrinkers reject candidates that aborted cooperatively before attempting an over-cap draw.
+    draw_limit_triggered: bool = false,
+    /// When `true`, `std.Tape.show` formats and appends named notes to `notes` for the final
+    /// shrunk witness replay; defaults to `false` so normal trials and shrinking do no work.
+    tracing: bool = false,
+    /// Named notes captured by `std.Tape.show` while `tracing` is `true` (empty with no heap
+    /// allocation when unused).
+    notes: Vec<std.tape.Note> = [],
+    /// When `true` in `Explore` mode, every fresh raw choice draw (`pick`, `pick_any`, and
+    /// `pick_span_off`) records and returns offset `0` (pre-populated `draws` entries follow normal
+    /// replay rules (in-range values as stored; out-of-width entries in `pick` clamp to `0`, while
+    /// `pick_any` accepts any `u64`)), so the first trial of a property campaign probes an all-zero
+    /// choice tape: `uint_span` maps offset `0` to `lo`, `int_span` maps offset `0` to the value in
+    /// `lo..=hi` closest to `0` (`0` only when `0` is in range), and `bool`/`enter` return `false`.
+    zeros_only: bool = false,
+    /// When `true`, fresh `Explore` span draws (`uint_span` / `int_span`) snap to boundary edges
+    /// one time in eight; defaults to `false` so `fresh` stays 100% uniform. Opt-in through
+    /// `fresh_biased`.
+    bias_edges: bool = false,
+}
+
+/// Sets an upper bound on EOF recording for `StrictReplay` (`0` disables the limit).
+pub fn std.Tape.set_draw_limit(mut t: std.Tape, limit: u64) {
+    t.max_draws = limit
+    t.draw_limit_triggered = false
+}
+
+/// Whether the next draw on `t` would reach or pass its configured draw limit.
+/// Call only immediately before attempting another draw; returning `true` marks
+/// `t.draw_limit_triggered` so strict shrinkers do not adopt a cooperatively truncated run.
+pub fn std.Tape.draw_limit_hit(mut t: std.Tape) -> bool {
+    if t.max_draws > 0u64 && t.at >= t.max_draws {
+        t.draw_limit_triggered = true
+        true
+    } else {
+        false
+    }
+}
+
+/// A fresh tape drawing from the seeded stream: every run with the same seed makes the same
+/// choices, so a found failure can be reproduced exactly. All draws stay 100% uniform
+/// (`bias_edges` defaults to `false`).
+pub fn std.tape.fresh(seed: u64) -> std.Tape {
+    std.Tape { draws: [], spans: [], at: 0, depth: 0, rejected: false, rng: std.rand.seeded(seed), mode: std.tape.TapeMode.Explore, bad: Option.None }
+}
+
+/// A fresh tape that adds opt-in boundary bias on fresh `Explore` span draws: `uint_span` and
+/// `int_span` snap to boundary edges one time in eight. `pick`, `pick_any` and past-record
+/// shrink draws stay uniform. Used by default by `blood test` for `prop` runs after attempt 0
+/// (and for non-default, non-replay `prop` runs); `std.tape.fresh` stays uniform.
+/// `bias_edges` is a defaulted bookkeeping field (`false` in `fresh`). VM materialization mirrors
+/// `bias_edges`, `zeros_only`, and `tracing` one-way from the host tape on entry
+/// (see `tape_materialize` in `compiler/eval/vm_fibers/tape_wire.blood`).
+pub fn std.tape.fresh_biased(seed: u64) -> std.Tape {
+    std.Tape { draws: [], spans: [], at: 0, depth: 0, rejected: false, rng: std.rand.seeded(seed), mode: std.tape.TapeMode.Explore, bad: Option.None, bias_edges: true }
+}
+
+/// A fresh `Explore` tape whose fresh raw choice draws (`pick`, `pick_any`, and
+/// `pick_span_off`) record and return offset `0` (pre-populated `draws` entries follow normal
+/// replay rules (in-range values as stored; out-of-width entries in `pick` clamp to `0`, while
+/// `pick_any` accepts any `u64`)), probing an all-zero choice tape: `uint_span` yields `lo`,
+/// `int_span` yields the value in `lo..=hi` closest to `0`, and `bool`/`enter` yield `false`, so
+/// all-zero values are drawn only when `0` is in range. Used by default by `blood test` for
+/// attempt 0 of default `prop` runs so the simplest input is probed first (before `fresh_biased`
+/// on subsequent attempts). `zeros_only` is a defaulted bookkeeping field (`false` in `fresh`).
+/// VM materialization mirrors `bias_edges`, `zeros_only`, and `tracing` one-way from the host
+/// tape on entry (see `tape_materialize` in `compiler/eval/vm_fibers/tape_wire.blood`).
+pub fn std.tape.zeros() -> std.Tape {
+    std.Tape { draws: [], spans: [], at: 0, depth: 0, rejected: false, rng: std.rand.seeded(0), mode: std.tape.TapeMode.Explore, bad: Option.None, zeros_only: true }
+}
+
+/// A tape that replays `draws` exactly: recorded draws are read in order, and any draw past the
+/// record comes from the seeded stream at seed 0, so a truncated tape still runs deterministically.
+/// Borrows the draws and copies them once into the tape's own record: the tape owns its record,
+/// because a run past the record appends to it, while the caller keeps its candidate list — two
+/// owners of one list, one of them recording, so the copy is inherent.
+pub fn std.Tape.replaying(draws: Vec<u64>) -> std.Tape {
+    std.Tape { draws: draws.clone(), spans: [], at: 0, depth: 0, rejected: false, rng: std.rand.seeded(0), mode: std.tape.TapeMode.ShrinkCandidate, bad: Option.None }
+}
+
+/// A tape that replays `draws` exactly: a draw past its width, a draw past the record, or a draw
+/// the run leaves unread is a drift `check_exact` names, so a `bt1_` witness that no longer
+/// matches the run is refused instead of silently taking another branch. `replaying` still clamps.
+pub fn std.Tape.replaying_strict(draws: Vec<u64>) -> std.Tape {
+    std.Tape { draws: draws.clone(), spans: [], at: 0, depth: 0, rejected: false, rng: std.rand.seeded(0), mode: std.tape.TapeMode.StrictReplay, bad: Option.None }
+}
+
+/// Whether a strict replay tape read every recorded draw with no drift (allocation-free).
+priv fn tape_is_exact(t: std.Tape) -> bool {
+    t.bad is .None && t.at == t.draws.len()
+}
+
+/// Why a strict replay no longer matches its witness, in one sentence; None when it read it exactly.
+pub fn std.tape.check_exact(t: std.Tape) -> Option<str> {
+    if tape_is_exact(t) { return .None }
+    match t.bad {
+        .Some(value) => .Some(if value.width == 0 { "witness ended before draw ${value.at}" } else { "witness draw ${value.at} does not fit width ${value.width}" })
+        .None => .Some("witness holds ${t.draws.len()} draws, the run read ${t.at}")
+    }
+}
+
+/// One recorded choice among `0..n`: a recorded draw is replayed (a recorded draw past its width
+/// reads as choice `0`, the simplest), and a draw past the record is drawn uniformly from the
+/// stream and recorded — but a strict replay notes the drift and reads `0` instead of inventing
+/// a choice. On a fresh draw, a `zeros_only` `Explore` tape records and returns `0`. Boundary
+/// bias is opt-in through `fresh_biased` and applies only in `uint_span` and `int_span`, never here.
+pub fn std.Tape.pick(mut t: std.Tape, n: u64) -> u64 requires n >= 1 {
+    let v: u64 = if t.at < t.draws.len() {
+        let old: u64 = t.draws[t.at]
+        if old < n { old } else { t.drift(n); 0 }
+    } else if t.mode is std.tape.TapeMode.StrictReplay {
+        t.drift(0)
+        if t.max_draws == 0u64 || t.draws.len() < t.max_draws {
+            t.draws.push(0)
+        }
+        0
+    } else {
+        let x: u64 = if t.mode is std.tape.TapeMode.Explore && t.zeros_only {
+            0u64
+        } else {
+            t.rng.below(n)
+        }
+        t.draws.push(x)
+        x
+    }
+    t.at = t.at.saturating_add(1u64)
+    v
+}
+
+/// Notes the first draw a strict replay could not honor; a clamping tape notes nothing.
+pub fn std.Tape.drift(mut t: std.Tape, width: u64) {
+    if t.mode is std.tape.TapeMode.StrictReplay && t.bad is .None { t.bad = Option.Some(std.tape.Drift { at: t.at, width }) }
+}
+
+/// Candidate edges an `Explore` draw snaps to on its one-in-eight boundary-bias branch, sorted
+/// ascending so `explore_boundary_below` can take the prefix strictly below its width `n`.
+/// The top three entries map a 0-centered `int_span(i64.MIN, i64.MAX)` draw directly to
+/// `i64.MAX`, `i64.MIN + 1`, and `i64.MIN`.
+priv const EXPLORE_EDGES_U64: [u64; 20] = [
+    0u64, 1u64, 2u64, 127u64, 128u64, 255u64, 256u64, 32767u64, 32768u64, 65535u64, 65536u64,
+    0x7FFF_FFFFu64, 0x8000_0000u64, 0xFFFF_FFFFu64, 0x7FFF_FFFF_FFFF_FFFEu64,
+    0x7FFF_FFFF_FFFF_FFFFu64, 0x8000_0000_0000_0000u64, 0xFFFF_FFFF_FFFF_FFFDu64,
+    0xFFFF_FFFF_FFFF_FFFEu64, 0xFFFF_FFFF_FFFF_FFFFu64,
+]
+
+/// A boundary-biased full-width `u64` choice: one of `EXPLORE_EDGES_U64` uniformly, no allocation.
+priv fn explore_boundary_u64(mut rng: std.rand.Rng) -> u64 {
+    EXPLORE_EDGES_U64[rng.below(EXPLORE_EDGES_U64.len)]
+}
+
+/// A boundary-biased choice in `0..n` for `n > 2`: uniformly among `EXPLORE_EDGES_U64` entries
+/// strictly below `n` (including `0`, `1`, and `2` when they fit), `n / 2`, `n - 3`, `n - 2`,
+/// `n - 1`, and an optional nearer-endpoint `extra_edge` when it fits, keeping the candidates
+/// unique in a fixed stack array of 25 slots with no heap allocation (20 edges plus 4 extras plus
+/// 1 optional endpoint). Always returns a value strictly below `n`. Including `n - 3` maps a
+/// 0-centered `int_span(i32.MIN, i32.MAX)` draw directly to `i32.MAX` (`n - 3`),
+/// `i32.MIN + 1` (`n - 2`), and `i32.MIN` (`n - 1`).
+priv fn explore_boundary_below(mut rng: std.rand.Rng, n: u64, extra_edge: Option<u64>) -> u64 requires n > 2u64 {
+    let cands: [u64; 25] = [0u64; 25]
+    let count: u64 = 0u64
+    for i in 0..EXPLORE_EDGES_U64.len {
+        let e: u64 = EXPLORE_EDGES_U64[i]
+        if e >= n { break }
+        cands[count] = e
+        count = count + 1u64
+    }
+    let extras: [u64; 4] = [n / 2u64, n - 3u64, n - 2u64, n - 1u64]
+    for i in 0..4u64 {
+        let e: u64 = extras[i]
+        let seen: bool = false
+        for j in 0..count {
+            if cands[j] == e { seen = true }
+        }
+        if !seen {
+            cands[count] = e
+            count = count + 1u64
+        }
+    }
+    if extra_edge is Option.Some(e) {
+        if e < n {
+            let seen: bool = false
+            for j in 0..count {
+                if cands[j] == e { seen = true }
+            }
+            if !seen {
+                cands[count] = e
+                count = count + 1u64
+            }
+        }
+    }
+    cands[rng.below(count)]
+}
+
+/// One recorded full-width `u64` choice across `0..=std.u64.MAX`, for spans of width `2^64`.
+/// Every recorded `u64` fits; a strict replay past the end records a drift with `width: 0`.
+/// A draw past the record is uniform from the stream (a `zeros_only` `Explore` tape returns
+/// and records `0`). Boundary bias is opt-in through `fresh_biased` and applies only in
+/// `uint_span` and `int_span`, never here.
+pub fn std.Tape.pick_any(mut t: std.Tape) -> u64 {
+    let v: u64 = if t.at < t.draws.len() {
+        t.draws[t.at]
+    } else if t.mode is std.tape.TapeMode.StrictReplay {
+        t.drift(0)
+        if t.max_draws == 0u64 || t.draws.len() < t.max_draws {
+            t.draws.push(0)
+        }
+        0
+    } else {
+        let x: u64 = if t.mode is std.tape.TapeMode.Explore && t.zeros_only {
+            0u64
+        } else {
+            t.rng.next()
+        }
+        t.draws.push(x)
+        x
+    }
+    t.at = t.at.saturating_add(1u64)
+    v
+}
+
+/// One span draw through `pick_span_off`: on a fresh `Explore` draw of a `bias_edges` tape
+/// (`fresh_biased`, not `zeros_only`, `span >= 2`) one time in eight it records and returns a
+/// boundary edge from `explore_boundary_u64` / `explore_boundary_below` (including the optional
+/// nearer-endpoint `extra_edge` when the span crosses zero asymmetrically); otherwise it
+/// delegates to `pick_any` (full `u64` span) or `pick(span + 1)`, both 100% uniform (or `0` on a
+/// fresh draw when `zeros_only` is `true`). Replay reads, `StrictReplay`, `ShrinkCandidate`, and
+/// `zeros_only` never take the biased branch.
+priv fn pick_span_off(mut t: std.Tape, span: u64, extra_edge: Option<u64>) -> u64 {
+    if t.at >= t.draws.len() && t.mode is std.tape.TapeMode.Explore && !t.zeros_only && t.bias_edges && span >= 2u64 && (t.rng.next() & 7u64) == 0u64 {
+        let x: u64 = if span == std.u64.MAX { explore_boundary_u64(mut t.rng) } else { explore_boundary_below(mut t.rng, span + 1u64, extra_edge) }
+        t.draws.push(x)
+        t.at = t.at.saturating_add(1u64)
+        x
+    } else if span == std.u64.MAX {
+        t.pick_any()
+    } else {
+        t.pick(span + 1u64)
+    }
+}
+
+/// A choice in `lo..=hi`, both ends included, through one draw (overflow-safe across full `u64`).
+/// Raw draw `0` maps to `lo`. On a `fresh_biased` tape, fresh `Explore` draws with `span >= 2`
+/// (at least three values) snap to boundary edges one time in eight; `fresh` stays 100% uniform.
+/// No optional zero-crossing nearer-endpoint edge applies here.
+pub fn std.Tape.uint_span(mut t: std.Tape, lo: u64, hi: u64) -> u64 requires lo <= hi {
+    let span: u64 = hi - lo
+    let off: u64 = pick_span_off(mut t, span, Option.None)
+    lo + off
+}
+
+/// A signed choice in `lo..=hi`, both ends included, through one draw (overflow-safe across full
+/// `i64`). Choices are 0-centered: draw `0` is always the value in `lo..=hi` closest to `0`, and
+/// when the span crosses `0` the order zig-zags `0, 1, -1, 2, -2, ...` outward from `0` before
+/// continuing to the farther end, so lowering a draw never increases `|x|` and `fresh_biased`'s
+/// boundary edges land on `i64.MAX`, `i64.MIN + 1`, and `i64.MIN` directly. An asymmetric
+/// zero-crossing span also offers the optional nearer-endpoint edge (the exact zig-zag offset of
+/// `-m` when `hi > -lo`, or `+m` when `hi <= -lo`). On a `fresh_biased` tape, fresh
+/// `Explore` draws snap to boundary edges one time in eight; `fresh` stays 100% uniform. A
+/// strictly positive span stays monotone from `lo`, and a strictly negative span stays monotone
+/// from `hi`.
+pub fn std.Tape.int_span(mut t: std.Tape, lo: i64, hi: i64) -> i64 requires lo <= hi {
+    let span: u64 = hi.to_u64().wrapping_sub(lo.to_u64())
+    if lo >= 0i64 {
+        let off: u64 = pick_span_off(mut t, span, Option.None)
+        lo.to_u64().wrapping_add(off).to_i64()
+    } else if hi <= 0i64 {
+        let off: u64 = pick_span_off(mut t, span, Option.None)
+        hi.to_u64().wrapping_sub(off).to_i64()
+    } else {
+        let pos: u64 = hi.to_u64()
+        let neg: u64 = 0u64.wrapping_sub(lo.to_u64())
+        let m: u64 = std.num.min<u64>(pos, neg)
+        // `m <= i64.MAX`, so `2 * m <= u64.MAX - 1` never overflows.
+        let both: u64 = m << 1u64
+        let nearer: u64 = if pos > neg { both } else { both - 1u64 }
+        let off: u64 = pick_span_off(mut t, span, Option.Some(nearer))
+        if off == 0u64 {
+            0i64
+        } else if off <= both {
+            if (off & 1u64) != 0u64 {
+                ((off >> 1u64) + 1u64).to_i64()
+            } else {
+                0u64.wrapping_sub(off >> 1u64).to_i64()
+            }
+        } else {
+            let mag: u64 = m.wrapping_add(off - both)
+            if pos > neg { mag.to_i64() } else { 0u64.wrapping_sub(mag).to_i64() }
+        }
+    }
+}
+
+/// Draws whether to enter a nested value: choice `0` skips and `1` enters (stepping `depth` up;
+/// a `leave` steps it back). Keeping `0` as the skip choice matches the zero-is-simplest rule so
+/// nested structures shrink away whole and an all-zero tape does not recurse.
+pub fn std.Tape.enter(mut t: std.Tape) -> bool {
+    let go: bool = t.pick(2) != 0
+    if go { t.depth = t.depth + 1 }
+    go
+}
+
+/// Steps the nesting depth up by one without drawing a choice, paired with `leave`.
+pub fn std.Tape.step_in(mut t: std.Tape) {
+    t.depth = t.depth + 1
+}
+/// Steps back out of a nested value; a leave without an enter stays at depth 0.
+pub fn std.Tape.leave(mut t: std.Tape) {
+    if t.depth > 0 { t.depth = t.depth - 1 }
+}
+
+/// Marks this run as rejected without stopping execution. `blood test` skips a rejected trial
+/// (and saves no witness) only when it returns cleanly; a later trap, failed `assert`, or returned
+/// error still fails the trial, so callers should return early.
+pub fn std.Tape.reject(mut t: std.Tape) {
+    t.rejected = true
+}
+
+/// Marks this run as rejected when `cond` is `false`. Does not return early or abort the trial; in
+/// `blood test`, callers must return early before any `assert`, error, or trapping operation (see
+/// [[std.Tape.reject]]).
+@inline
+pub fn std.Tape.assume(mut t: std.Tape, cond: bool) {
+    if !cond { t.reject() }
+}
+
+/// Draws a boolean choice (`false` for `0`, `true` for `1`), matching `std.Draw for bool`.
+@inline
+pub fn std.Tape.bool(mut t: std.Tape) -> bool {
+    t.pick(2u64) != 0u64
+}
+
+/// Enables or disables `std.Tape.show` witness-note recording without clearing earlier notes.
+@inline
+pub fn std.Tape.set_tracing(mut t: std.Tape, enabled: bool) {
+    t.tracing = enabled
+}
+
+/// Returns a read-only slice of the witness notes recorded on `t` so far, in call order.
+@inline
+pub fn std.Tape.trace(t: std.Tape) -> [std.tape.Note] {
+    t.notes.view_of()
+}
+
+/// Records `(name, value)` as a witness note when `t.tracing` is `true`; does nothing and
+/// performs no formatting or allocation when `t.tracing` is `false`.
+pub fn std.Tape.show<T: std.Show>(mut t: std.Tape, name: str, value: T) {
+    if t.tracing {
+        t.notes.push(std.tape.Note { name: name.clone(), value: std.text.show<T>(value) })
+    }
+}
+
+/// Records that slots `start..(the tape's cursor)` are the draws of one element of the collection
+/// whose length was drawn at slot `len_slot`, so a later shrink can delete that element in one
+/// try and step the length down with it.
+pub fn std.Tape.mark(mut t: std.Tape, len_slot: u64, start: u64) {
+    t.spans.push(std.tape.Span { len_slot: len_slot, start: start, end: t.at })
+}
+
+/// The draws the run actually read (`0..min(t.at, t.draws.len())`), so a witness never carries an
+/// unread tail.
+pub fn std.Tape.used_draws(t: std.Tape) -> Vec<u64> {
+    let n: u64 = std.num.min<u64>(t.at, t.draws.len())
+    if n == t.draws.len() { return t.draws.clone() }
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n { out.push(t.draws[i]) }
+    out
+}
+
+/// `draws` with slot `at` replaced by `v`: one shrink candidate.
+pub fn std.tape.replace_slot(draws: Vec<u64>, at: u64, v: u64) -> Vec<u64> {
+    let out: Vec<u64> = draws.clone()
+    if at < out.len() { out[at] = v }
+    out
+}
+
+/// `draws` without the span `s`, with the length draw at `s.len_slot` stepped down by the one
+/// element removed: one shrink candidate. An inverted span (`s.start > s.end`), one ending past
+/// the record (`s.end > n`), or one enclosing its own length slot (`s.start <= s.len_slot &&
+/// s.len_slot < s.end`), names no valid element deletion: it deletes nothing and leaves
+/// `len_slot` alone. A zero-width span at the record's end is still real (`s.start == s.end` for
+/// an element that drew nothing), so it steps the length down without dropping a slot.
+pub fn std.tape.delete_span(draws: Vec<u64>, s: std.tape.Span) -> Vec<u64> {
+    let n: u64 = draws.len()
+    if s.start > s.end || s.end > n || (s.len_slot >= s.start && s.len_slot < s.end) { return draws.clone() }
+    let out: Vec<u64> = Vec.with_capacity<u64>(n - (s.end - s.start))
+    for i in 0..n {
+        if i < s.start || i >= s.end {
+            if i == s.len_slot && draws[i] > 0 {
+                out.push(draws[i] - 1)
+            } else {
+                out.push(draws[i])
+            }
+        }
+    }
+    out
+}
+
+/// Strict ShortLex order on draw sequences: `cand` is strictly smaller than `best` when it is
+/// shorter, or equal length and lexicographically smaller at the first differing slot.
+pub fn std.tape.shortlex_lt(cand: Vec<u64>, best: Vec<u64>) -> bool {
+    std.tape.shortlex_lt_slice(cand.view_of(), best.view_of())
+}
+
+/// Shared slice form of `std.tape.shortlex_lt` so callers holding `[u64]` avoid allocating.
+priv fn std.tape.shortlex_lt_slice(cand: [u64], best: [u64]) -> bool {
+    if cand.len() != best.len() { return cand.len() < best.len() }
+    for i in 0..cand.len() {
+        if cand[i] != best[i] { return cand[i] < best[i] }
+    }
+    false
+}
+
+/// What one `bt1_` replay token says: the suite, the seed that found the bug, and the tape that
+/// replays it.
+pub struct std.tape.Replay {
+    suite: str,
+    seed: u64,
+    draws: Vec<u64>,
+}
+
+/// Maximum total draws [[std.tape.decode_token]] expands into memory (8 MiB of `u64`), bounding
+/// allocation on compact `z<k>` zero runs.
+priv const REPLAY_TOKEN_MAX_DRAWS: u64 = 1_048_576
+
+/// The replay token for one found failure: `bt1_`, the suite's byte length, the suite, the seed
+/// that found the bug, and the tape's draws separated by `_`. Each maximal run of `k >= 2`
+/// consecutive zero draws is encoded losslessly as `z<k>` so `StrictReplay` keeps the exact draw
+/// count; a single zero stays `0` and non-zero draws stay decimal. The length prefix lets a suite
+/// name hold `_` or `-` and still split unambiguously. Encoding does not enforce
+/// [[std.tape.decode_token]]'s `1_048_576`-draw ceiling.
+pub fn std.tape.replay_token(name: str, seed: u64, draws: Vec<u64>) -> str {
+    let out: str = "bt1_${name.len()}_${name}_${seed}"
+    let count: u64 = draws.len()
+    let index: u64 = 0
+    while index < count {
+        out.push_byte('_')
+        let draw: u64 = draws[index]
+        if draw == 0 {
+            let run_end: u64 = index + 1
+            while run_end < count && draws[run_end] == 0 {
+                run_end += 1
+            }
+            let run_len: u64 = run_end - index
+            if run_len >= 2 {
+                out.push_byte('z')
+                out.push_u64(run_len)
+            } else {
+                out.push_byte('0')
+            }
+            index = run_end
+        } else {
+            out.push_u64(draw)
+            index += 1
+        }
+    }
+    out
+}
+
+fn parse_token_u64(token: str, start: u64, end: u64) -> u64 fails { std.Malformed, std.Overflow } {
+    try {
+        std.num.parse_u64(token[start..end])?
+    } catch {
+        std.Malformed { at } => fail std.Malformed { at: start + at },
+        std.Overflow {} => fail std.Overflow {},
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TokenDraw {
+    ZeroRun(u64),
+    Value(u64),
+}
+
+priv fn parse_token_draw(token: str, start: u64, end: u64, prev_zero: bool) -> TokenDraw fails { std.Malformed, std.Overflow } {
+    if start < end && token.byte(start) == 'z' {
+        if prev_zero { fail std.Malformed { at: start } }
+        let count_start: u64 = start + 1
+        if count_start >= end { fail std.Malformed { at: count_start } }
+        let first: u8 = token.byte(count_start)
+        if first < '1' || first > '9' { fail std.Malformed { at: count_start } }
+        let run_len: u64 = parse_token_u64(token, count_start, end)?
+        if run_len < 2 { fail std.Malformed { at: start } }
+        return .ZeroRun(run_len)
+    }
+    let value: u64 = parse_token_u64(token, start, end)?
+    if value == 0 && prev_zero { fail std.Malformed { at: start } }
+    .Value(value)
+}
+
+/// Reads a `bt1_` replay token back, expanding `z<k>` zero runs (`k >= 2`, first digit `1..=9`).
+/// Anything without the `bt1_` prefix, with a bad payload shape, a non-decimal number, a malformed
+/// `z<k>` run (empty, `+`, leading `0`, or `k < 2`), or non-canonical adjacent zero draw fields
+/// (`_0_0`, `_0_z2`, `_z2_0`, `_z2_z3`) fails `std.Malformed` at the offending byte; a `0` seed
+/// followed by a `0` or `z<k>` draw stays valid. Any `u64` overflow or decoded length above
+/// `1_048_576` draws fails `std.Overflow`. All draw fields are validated and counted before
+/// allocating the output `Vec`, so rejected tokens never expand `z<k>` runs.
+pub fn std.tape.decode_token(token: str) -> std.tape.Replay fails { std.Malformed, std.Overflow } {
+    if !token.starts_with("bt1_") { fail std.Malformed { at: 0 } }
+    let length: u64 = token.len()
+    let cut: u64 = std.text.find_from(token, "_", 4) ?? length
+    if cut >= length { fail std.Malformed { at: 4 } }
+    let n: u64 = parse_token_u64(token, 4, cut)?
+    let from: u64 = cut + 1
+    if n >= length - from || token.byte(from + n) != '_' { fail std.Malformed { at: from } }
+    let pos: u64 = from + n + 1
+    let seed_end: u64 = std.text.find_from(token, "_", pos) ?? length
+    let seed: u64 = parse_token_u64(token, pos, seed_end)?
+    let total: u64 = 0
+    let at: u64 = seed_end
+    let prev_zero: bool = false
+    while at < length {
+        let field_start: u64 = at + 1
+        let field_end: u64 = std.text.find_from(token, "_", field_start) ?? length
+        match parse_token_draw(token, field_start, field_end, prev_zero)? {
+            .ZeroRun(run_len) => {
+                if run_len > REPLAY_TOKEN_MAX_DRAWS - total { fail std.Overflow {} }
+                total += run_len
+                prev_zero = true
+            }
+            .Value(value) => {
+                if total >= REPLAY_TOKEN_MAX_DRAWS { fail std.Overflow {} }
+                total += 1
+                prev_zero = value == 0
+            }
+        }
+        at = field_end
+    }
+    let draws: Vec<u64> = Vec.with_capacity(total)
+    let fill_at: u64 = seed_end
+    while fill_at < length {
+        let field_start: u64 = fill_at + 1
+        let field_end: u64 = std.text.find_from(token, "_", field_start) ?? length
+        match parse_token_draw(token, field_start, field_end, false)? {
+            .ZeroRun(run_len) => {
+                for _ in 0..run_len {
+                    draws.push(0)
+                }
+            }
+            .Value(value) => draws.push(value),
+        }
+        fill_at = field_end
+    }
+    std.tape.Replay { suite: token[from..from + n].clone(), seed, draws }
+}
+
+namespace std.rt
+
+/// Magic word at byte 0 of a 64-byte property-test progress slot: little-endian encoding of
+/// ASCII `BLDPSLOT`.
+pub const PROP_SLOT_MAGIC: u64 = 0x544f_4c53_5044_4c42
+/// Format version (schema stamp) stored in bits 32..64 of the meta word of a progress slot.
+pub const PROP_SLOT_VERSION: u32 = 2
+/// Size in bytes of the little-endian progress-slot record.
+pub const PROP_SLOT_BYTES: u64 = 64
+/// Kind byte for an in-progress property trial (yields a seed-only witness if the child dies).
+pub const PROP_SLOT_KIND_ACTIVE: u8 = 1
+/// Kind byte for a completed property campaign.
+pub const PROP_SLOT_KIND_DONE: u8 = 2
+/// Kind byte for a strict-replay drift detected at trial close.
+pub const PROP_SLOT_KIND_DRIFT: u8 = 3
+/// Kind byte for a harness-side property-loop error (e.g. tape open or slot write failure).
+pub const PROP_SLOT_KIND_ERROR: u8 = 4
+/// Exit code emitted by the native `-p` loop when writing a terminal `Error` or `Drift` progress
+/// slot fails, so the runner distinguishes failed status publication from a stale `Active` trial
+/// exiting with code 2.
+pub const PROP_SLOT_ERROR_EXIT: u8 = 125
+/// Flag bit recording that the zero-probe trial ran.
+pub const PROP_SLOT_FLAG_ZERO_PROBE: u8 = 1
+/// Flag bit recording that a strict-replay trial confirmed exact tape consumption before exit.
+pub const PROP_SLOT_FLAG_EXACT: u8 = 2
+/// Bitmask of all defined v2 progress-slot flag bits.
+priv const PROP_SLOT_FLAGS_MASK: u8 = 3
+
+/// Lifecycle state of a progress slot: an active trial (seed-only if the worker terminates
+/// abruptly), a completed campaign, a strict-replay drift detected at trial close, or a
+/// harness-side property-loop error.
+@derive(std.Eq, Copy, std.Show)
+pub enum PropSlot.Kind { Active, Done, Drift, Error }
+
+/// One property-test progress record as stored in a 64-byte regular-file slot (v2 layout):
+/// `magic` (0..8), `meta` (8..16: `kind` in byte 8, `flags` in byte 9, `error_tag` in bytes 10..12,
+/// `version` in bytes 12..16), `nonce` (16..24), `trial` (24..32), `seed` (32..40), `accepted`
+/// (40..48), `rejected` (48..56), and `mix64(fnv1a(buf[0..56]))` checksum (56..64).
+/// `error_tag` is `0` when absent or a 1-based `fails` variant tag.
+@derive(std.Eq, Copy, std.Show)
+pub struct PropSlot {
+    pub kind: PropSlot.Kind,
+    pub zero_probe: bool = false,
+    pub exact: bool = false,
+    pub error_tag: u16 = 0,
+    pub nonce: u64,
+    pub trial: u64,
+    pub seed: u64,
+    pub accepted: u64,
+    pub rejected: u64,
+}
+
+priv fn prop_slot_kind_from_byte(kind: u8) -> Option<PropSlot.Kind> {
+    if kind == PROP_SLOT_KIND_ACTIVE {
+        .Some(.Active)
+    } else if kind == PROP_SLOT_KIND_DONE {
+        .Some(.Done)
+    } else if kind == PROP_SLOT_KIND_DRIFT {
+        .Some(.Drift)
+    } else if kind == PROP_SLOT_KIND_ERROR {
+        .Some(.Error)
+    } else {
+        .None
+    }
+}
+
+/// Encodes `slot` as 64 little-endian bytes: magic, meta (version, error_tag, flags, kind), nonce,
+/// trial, seed, accepted, rejected, and a `mix64(fnv1a(...))` checksum over the first 56 bytes.
+pub fn PropSlot.encode(slot: PropSlot) -> [u8; 64] {
+    let buf: [u8; 64] = [0; 64]
+    let kind_byte = match slot.kind {
+        .Active => PROP_SLOT_KIND_ACTIVE,
+        .Done => PROP_SLOT_KIND_DONE,
+        .Drift => PROP_SLOT_KIND_DRIFT,
+        .Error => PROP_SLOT_KIND_ERROR,
+    }
+    let flags: u8 = (if slot.zero_probe { PROP_SLOT_FLAG_ZERO_PROBE } else { 0 })
+        | (if slot.exact { PROP_SLOT_FLAG_EXACT } else { 0 })
+    let meta = (PROP_SLOT_VERSION.to_u64() << 32)
+        | (slot.error_tag.to_u64() << 16)
+        | (flags.to_u64() << 8)
+        | kind_byte.to_u64()
+    std.bytes.store_u64_le_slice(mut buf, 0, PROP_SLOT_MAGIC)
+    std.bytes.store_u64_le_slice(mut buf, 8, meta)
+    std.bytes.store_u64_le_slice(mut buf, 16, slot.nonce)
+    std.bytes.store_u64_le_slice(mut buf, 24, slot.trial)
+    std.bytes.store_u64_le_slice(mut buf, 32, slot.seed)
+    std.bytes.store_u64_le_slice(mut buf, 40, slot.accepted)
+    std.bytes.store_u64_le_slice(mut buf, 48, slot.rejected)
+    let sum = std.hash.mix64(std.hash.fnv1a(buf[0..56]))
+    std.bytes.store_u64_le_slice(mut buf, 56, sum)
+    buf
+}
+
+/// Decodes one 64-byte progress slot, checking its length, magic, checksum, version, flags, and
+/// kind. Any malformed byte fails `std.Malformed` at the offending byte offset.
+pub fn PropSlot.decode(bytes: [u8]) -> PropSlot fails { std.Malformed } {
+    if bytes.len() != PROP_SLOT_BYTES { fail std.Malformed { at: 0 } }
+    let magic = std.bytes.load_u64_le(bytes, 0)
+    if magic != PROP_SLOT_MAGIC { fail std.Malformed { at: 0 } }
+    let want = std.hash.mix64(std.hash.fnv1a(bytes[0..56]))
+    let got = std.bytes.load_u64_le(bytes, 56)
+    if got != want { fail std.Malformed { at: 56 } }
+    let meta = std.bytes.load_u64_le(bytes, 8)
+    let ver = meta >> 32
+    if ver != PROP_SLOT_VERSION.to_u64() { fail std.Malformed { at: 12 } }
+    let error_tag = ((meta >> 16) & 0xFFFF).to_u16()
+    let flags = ((meta >> 8) & 0xFF).to_u8()
+    if (flags | PROP_SLOT_FLAGS_MASK) != PROP_SLOT_FLAGS_MASK { fail std.Malformed { at: 9 } }
+    let .Some(kind) = prop_slot_kind_from_byte((meta & 0xFF).to_u8()) else {
+        fail std.Malformed { at: 8 }
+    }
+    PropSlot {
+        kind,
+        zero_probe: (flags & PROP_SLOT_FLAG_ZERO_PROBE) != 0,
+        exact: (flags & PROP_SLOT_FLAG_EXACT) != 0,
+        error_tag,
+        nonce: std.bytes.load_u64_le(bytes, 16),
+        trial: std.bytes.load_u64_le(bytes, 24),
+        seed: std.bytes.load_u64_le(bytes, 32),
+        accepted: std.bytes.load_u64_le(bytes, 40),
+        rejected: std.bytes.load_u64_le(bytes, 48),
+    }
+}
+
+/// Fresh `Explore` tape with boundary bias enabled.
+pub const std.rt.PROP_TAPE_MODE_FRESH_BIASED: u8 = 0u8;
+/// Fresh `Explore` tape probing the all-zero choice tape.
+pub const std.rt.PROP_TAPE_MODE_ZEROS: u8 = 1u8;
+/// Fresh uniform `Explore` tape.
+pub const std.rt.PROP_TAPE_MODE_FRESH: u8 = 2u8;
+/// Strict replay tape decoded from a `bt1_` token.
+pub const std.rt.PROP_TAPE_MODE_REPLAY: u8 = 3u8;
+/// Status bit returned by `std.rt.prop_tape_close` when the tape was marked rejected.
+pub const std.rt.PROP_TAPE_CLOSE_REJECTED: u8 = 1
+/// Status bit returned by `std.rt.prop_tape_close` when a `StrictReplay` tape drifted.
+pub const std.rt.PROP_TAPE_CLOSE_DRIFTED: u8 = 2
+/// Status bit returned by `std.rt.prop_tape_close` when a `StrictReplay` tape read every draw without drift.
+pub const std.rt.PROP_TAPE_CLOSE_EXACT: u8 = 4
+
+/// Upper bound on scanning a NUL-terminated C-string passed through the native ABI.
+priv const PROP_CSTR_MAX_BYTES: u64 = 16_777_216u64;
+
+@overflow(trap)
+priv fn prop_rt_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
+
+/// Scans a non-empty NUL-terminated C-string at `addr` into a fresh `Vec<u8>` in one pass,
+/// returning `Option.None` when it is empty, when no NUL appears within `PROP_CSTR_MAX_BYTES`
+/// bytes, or when the scan would pass `u64.MAX`. The caller must pass a valid non-null readable
+/// C-string pointer; every read stays at `addr + n` for `n <= u64.MAX - addr`, so the bound never
+/// wraps and a byte changing between a length scan and a copy cannot smuggle an embedded NUL.
+priv fn prop_rt_cstr_bytes(addr: u64) -> Option<Vec<u8>> {
+    let max_off: u64 = std.u64.MAX - addr
+    let out: Vec<u8> = Vec.new<u8>()
+    let n: u64 = 0u64
+    let terminated: bool = false
+    while n < PROP_CSTR_MAX_BYTES {
+        let b: u8 = prop_rt_load_u8(addr, n)
+        if b == 0u8 {
+            terminated = true
+            break
+        }
+        out.push(b)
+        if n == max_off { return Option.None }
+        n = n + 1u64
+    }
+    if !terminated || out.len() == 0u64 { return Option.None }
+    Option.Some(move out)
+}
+
+/// Opens a progress-slot file at raw OS-byte `path` as
+/// `O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW` (so a final-component symlink is never truncated),
+/// boxes the linear `std.os.Fd` in an aligned heap cell, and returns the cell address or
+/// `0u64`. The cell is allocated before opening so OOM or a heap-budget trap never creates or
+/// truncates the slot file or leaks an open descriptor.
+priv fn prop_rt_slot_open_inner(path: [u8]) -> u64 needs { std.os.Libc } {
+    let size: u64 = std.mem.size_of<i32>()
+    let align: u64 = std.mem.align_of<i32>()
+    let ptr: u64 = std.rt.cell_alloc_aligned(size, align)
+    if ptr == 0u64 { return 0u64 }
+    let flags: i32 = std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC | std.os.o_nofollow()
+    let fd: std.os.Fd = try {
+        std.os.open_bytes(path, flags, 384u32)?
+    } catch {
+        std.os.Errno { .. } => {
+            std.rt.cell_free_aligned(ptr, align)
+            return 0u64
+        },
+    }
+    std.rt.cell_store_at<i32>(ptr, std.os.into_raw(move fd))
+    ptr
+}
+
+/// Allocates and initializes a `std.Tape` according to `mode`, returning its heap cell address, or
+/// `0u64` for an invalid mode, null/oversized/invalid-UTF-8 replay token, or malformed `bt1_`
+/// token. The tape's mode is `fresh_biased(seed)`, `zeros()`, `fresh(seed)`, or
+/// `replaying_strict(draws)`. This is the compiler-only `std.rt` ABI: when `mode` is
+/// `PROP_TAPE_MODE_REPLAY`, `token_cstr` must be `0u64` or point to a readable NUL-terminated
+/// buffer. A returned non-zero handle is uniquely owned and must be closed at most once via
+/// `std.rt.prop_tape_close`.
+pub fn std.rt.prop_tape_open(seed: u64, mode: u8, token_cstr: u64) -> u64 {
+    if mode > std.rt.PROP_TAPE_MODE_REPLAY { return 0u64 }
+    let tape: std.Tape = match mode {
+        0u8 => std.tape.fresh_biased(seed),
+        1u8 => std.tape.zeros(),
+        2u8 => std.tape.fresh(seed),
+        _ => {
+            if token_cstr == 0u64 { return 0u64 }
+            let scanned: Option<Vec<u8>> = prop_rt_cstr_bytes(token_cstr)
+            let raw: Vec<u8> = match move scanned {
+                Option.Some(value) => value,
+                Option.None => return 0u64,
+            }
+            let token: str = try {
+                raw.into_str()?
+            } catch {
+                std.Malformed { .. } => return 0u64,
+            }
+            let replay: std.tape.Replay = try {
+                std.tape.decode_token(token)?
+            } catch {
+                std.Malformed { .. } => return 0u64,
+                std.Overflow {} => return 0u64,
+            }
+            let std.tape.Replay { draws, .. } = move replay
+            std.Tape.replaying_strict(draws)
+        },
+    }
+    let size: u64 = std.mem.size_of<std.Tape>()
+    let align: u64 = std.mem.align_of<std.Tape>()
+    let ptr: u64 = std.rt.cell_alloc_aligned(size, align)
+    if ptr == 0u64 { return 0u64 }
+    std.rt.cell_store_at<std.Tape>(ptr, move tape)
+    ptr
+}
+
+/// Moves the `std.Tape` out of its heap cell, frees the cell, drops the tape, and returns a
+/// status bitmask: `PROP_TAPE_CLOSE_REJECTED` (1) when the rejection mark was set, and for a
+/// `StrictReplay` tape exactly one of `PROP_TAPE_CLOSE_EXACT` (4) when every draw was read without drift or
+/// `PROP_TAPE_CLOSE_DRIFTED` (2) otherwise; non-`StrictReplay` tapes set neither exactness bit.
+/// `0u64` is a safe no-op returning `0u8`; any non-zero `ptr` must be a live, uniquely owned
+/// handle returned by `std.rt.prop_tape_open` and must never be reused or closed again afterward.
+pub fn std.rt.prop_tape_close(ptr: u64) -> u8 {
+    if ptr == 0u64 { return 0u8 }
+    let tape: std.Tape = std.rt.cell_load_at<std.Tape>(ptr)
+    let flags: u8 = if tape.rejected { std.rt.PROP_TAPE_CLOSE_REJECTED } else { 0u8 }
+    let out: u8 = if tape.mode is .StrictReplay {
+        flags | (if std.tape_is_exact(tape) { std.rt.PROP_TAPE_CLOSE_EXACT } else { std.rt.PROP_TAPE_CLOSE_DRIFTED })
+    } else {
+        flags
+    }
+    let align: u64 = std.mem.align_of<std.Tape>()
+    std.rt.cell_free_aligned(ptr, align)
+    out
+}
+
+/// Opens (creating or truncating) the progress-slot file named by the readable NUL-terminated
+/// C-string at `path_cstr`, returning an opaque heap-boxed `std.os.Fd` handle or `0u64` on any
+/// error. `path_cstr` must point to a readable NUL-terminated non-empty path; opening uses
+/// `O_NOFOLLOW`, so a final-component symlink is never truncated. A returned non-zero handle is
+/// uniquely owned and must be closed at most once via `std.rt.prop_slot_close`.
+pub fn std.rt.prop_slot_open(path_cstr: u64) -> u64 {
+    if path_cstr == 0u64 { return 0u64 }
+    let scanned: Option<Vec<u8>> = prop_rt_cstr_bytes(path_cstr)
+    let path: Vec<u8> = match move scanned {
+        Option.Some(value) => value,
+        Option.None => return 0u64,
+    }
+    provide { std.os.Libc } {
+        prop_rt_slot_open_inner(path.view_of())
+    }
+}
+
+/// Writes one 64-byte `PropSlot` at offset `0` of the open slot `handle`. Returns `0u8` when all
+/// 64 bytes are written, else `1u8` for a null handle, invalid `kind`/`flags`, or short or failed
+/// write; the boxed descriptor stays owned by `handle` in every case. Any non-zero `handle` must
+/// be a live, uniquely owned handle returned by `std.rt.prop_slot_open`.
+pub fn std.rt.prop_slot_write(
+    handle: u64,
+    kind: u8,
+    flags: u8,
+    nonce: u64,
+    trial: u64,
+    seed: u64,
+    accepted: u64,
+    rejected: u64,
+) -> u8 {
+    if handle == 0 { return 1 }
+    let .Some(slot_kind) = prop_slot_kind_from_byte(kind) else { return 1 }
+    if (flags | PROP_SLOT_FLAGS_MASK) != PROP_SLOT_FLAGS_MASK { return 1 }
+    let slot = PropSlot {
+        kind: slot_kind,
+        zero_probe: (flags & PROP_SLOT_FLAG_ZERO_PROBE) != 0,
+        exact: (flags & PROP_SLOT_FLAG_EXACT) != 0,
+        nonce,
+        trial,
+        seed,
+        accepted,
+        rejected,
+    }
+    let encoded = PropSlot.encode(slot)
+    let ok: bool = provide { std.os.Libc } {
+        let raw: i32 = std.rt.cell_load_at<i32>(handle)
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        let off: u64 = 0u64
+        let done: bool = true
+        while off < PROP_SLOT_BYTES && done {
+            let chunk: [u8] = encoded[off..PROP_SLOT_BYTES]
+            let n: u64 = try {
+                fd.pwrite_non_append(chunk, off)?
+            } catch {
+                std.os.Errno { .. } => 0u64,
+            }
+            if n == 0 || n > PROP_SLOT_BYTES - off { done = false } else { off = off + n }
+        }
+        let _: i32 = std.os.into_raw(move fd)
+        done
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+/// Closes the boxed descriptor at `handle`, frees its cell, and ignores close errors. `0u64` is a
+/// safe no-op; any non-zero `handle` must be a live, uniquely owned handle returned by
+/// `std.rt.prop_slot_open` and must never be reused or closed again afterward.
+pub fn std.rt.prop_slot_close(handle: u64) {
+    if handle == 0u64 { return }
+    let raw: i32 = std.rt.cell_load_at<i32>(handle)
+    provide { std.os.Libc } {
+        std.os.close_quiet(std.os.from_raw(raw))
+    }
+    let align: u64 = std.mem.align_of<i32>()
+    std.rt.cell_free_aligned(handle, align)
+}

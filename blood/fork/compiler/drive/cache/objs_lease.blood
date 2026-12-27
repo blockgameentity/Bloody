@@ -1,0 +1,481 @@
+/// Shared reader lease and turnstile for the host `objs/` cache root.
+///
+/// Lock hierarchy (see `roots.blood` for the full order):
+///   1. `<cache>/.prune.lock` (pruner mutex, exclusive)
+///   2. `v1/locks/<key>.lock` (workspace slot resolution)
+///   3. `v1/ws/<key>/f<N>/.prune.lock` (workspace store lease)
+///   4. `objs/.gate.lock` -> `objs/.lease.lock` (shared object cache turnstile and lease)
+///   5. Per-entry sibling locks (`thinlto/<part>.lock`, `dev-provider/*.lock`)
+///
+/// Builders briefly acquire a shared file lock on `.gate.lock`, acquire a shared file lock on
+/// `.lease.lock`, immediately release `.gate.lock`, and hold `.lease.lock` only across
+/// `emit -> link -> dsymutil` (releasing it before `host_cache_auto_prune_if_under`). Under
+/// `HostCacheAccess.ReadOnly` (`--frozen`), neither `objs/` nor either lock file is created; an
+/// existing `.lease.lock` is still opened read-only and locked shared.
+///
+/// Pruners scan unlocked and run Tier 0 and Tier 1 `v1/ws` eviction without touching `.lease.lock`.
+/// On the first Tier 2 `objs/`-tree item, the pruner probes `.lease.lock` with
+/// `ExclusiveNonBlocking`. Only when `.lease.lock` is busy and the cache is still over cap with
+/// either `objs_bytes > 1.25 * max_bytes` or an over-cap busy streak older than 30 minutes does the
+/// pruner drop any cached `v1/ws` store lock, take `.gate.lock` exclusively, wait for in-flight
+/// builders to drain on `.lease.lock`, and immediately release `.gate.lock`. Neither lock file is
+/// ever unlinked.
+namespace blood.drive
+
+priv const OBJS_GATE_LOCK_LEAF: str = ".gate.lock"
+priv const OBJS_LEASE_LOCK_LEAF: str = ".lease.lock"
+/// Over-cap busy streak before a pruner engages `objs/.gate.lock` to stop writer starvation.
+priv const OBJS_GATE_OVERDUE_NS: i64 = 1_800_000_000_000i64
+/// 1-byte `.prune.lock` stamp written when no `objs/` eviction was deferred while over cap.
+priv const PRUNE_STAMP_CLEAN: u8 = 49u8
+/// 9-byte `.prune.lock` stamp tag (`'2'` + little-endian `i64` `first_busy_ns`).
+priv const PRUNE_STAMP_OBJS_BUSY: u8 = 50u8
+priv const PRUNE_STAMP_BUSY_LEN: u64 = 9u64
+
+/// Whether a `HostCacheRoot` participates in the shared `objs/.lease.lock` domain.
+@derive(Copy, std.Eq)
+priv enum ObjsLeaseRole {
+    Unleased
+    Owner
+    Child
+}
+
+priv fn merge_objs_lease_role(a: ObjsLeaseRole, b: ObjsLeaseRole) -> ObjsLeaseRole {
+    if a is .Owner || b is .Owner {
+        .Owner
+    } else if a is .Child || b is .Child {
+        .Child
+    } else {
+        .Unleased
+    }
+}
+
+/// Entry kinds stored beneath a shared `objs/` root that require `objs/.lease.lock` to evict.
+priv fn is_objs_leased_kind(kind: HostCacheEntryKind) -> bool {
+    kind is .Objs | .ObjReceipts | .ThinLto | .DevProvider | .DevProviderObjs | .DevX64Provider
+}
+
+/// Whether an entry classified as `kind` under `spec` requires `objs/.lease.lock` to evict and
+/// counts toward `objs_bytes`. On a physically merged root, `hc_classify_entry_name_kind` checks
+/// `k2-std` before `dev-provider` and `thinlto`, so `.K2Std` entries whose names also match an
+/// enabled `dev-provider` or `thinlto` grammar stay leased.
+priv fn item_needs_objs_lease(spec: HostCacheRoot, kind: HostCacheEntryKind, name: str) -> bool {
+    if spec.objs_lease is .Unleased { return false }
+    if is_objs_leased_kind(kind) { return true }
+    kind is .K2Std && (
+        (spec.allow_dev_provider && host_cache_pkgs_entry_ok(name))
+            || (spec.allow_thinlto && host_cache_thinlto_entry_ok(name))
+    )
+}
+
+@derive(Copy, std.Eq)
+priv enum DirLockOpen {
+    ReadOnly
+    ReadWriteExisting
+    ReadWriteCreate
+}
+
+@derive(Copy, std.Eq)
+priv enum DirLockModeCheck {
+    OwnerOnly
+    OwnerPrivate
+}
+
+priv linear enum DirLockOutcome {
+    Acquired(std.os.Fd)
+    Busy
+    Missing
+    Unavailable
+}
+
+priv fn dir_lock_stat_ok(st: std.sys.CStat, mode_check: DirLockModeCheck) -> bool {
+    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.File) || !hc_owned_by_euid(st) {
+        return false
+    }
+    if mode_check is .OwnerPrivate {
+        if std.sys.stat_nlink(st) != 1 { return false }
+        if !(std.os.target() is .Windows | .Wasm) {
+            return (std.sys.stat_mode(st) & blood.dev.GROUP_OTHER_WRITE_MASK) == 0
+        }
+    }
+    true
+}
+
+priv fn unlock_and_close_raw(raw: i32) needs { std.os.Libc, std.sys.Fs } {
+    if raw < 0i32 { return }
+    let fd = std.os.from_raw(raw)
+    hc_fs_lock(fd, .Unlock) ?? ()
+    std.os.close_quiet(move fd)
+}
+
+/// Opens `lock_name` under `root` without following symlinks (never unlinking it, so blocking
+/// waiters are not raced), checks regular-file ownership (plus `nlink == 1` and POSIX `go-w` under
+/// `.OwnerPrivate`), acquires `flock_mode`, and confirms the path still names the same `FileId`
+/// after locking. Routes through `std.sys.Fs.lock` so `SystemFs` brackets blocking waits.
+/// Callers may unlink the file while holding an exclusive lock only when every opener of that lock
+/// re-verifies `FileId` after locking (as `v1/locks/<key>.lock` does).
+priv fn acquire_dir_lock(
+    root: std.os.DirFd,
+    lock_name: str,
+    open_how: DirLockOpen,
+    mode_check: DirLockModeCheck,
+    flock_mode: std.os.FlockMode,
+) -> DirLockOutcome needs { std.os.Libc, std.sys.Fs } {
+    if std.os.target() is .Wasm || !hc_lock_leaf_ok(lock_name) {
+        return .Unavailable
+    }
+    let lock_raw = std.bytes.of_str(lock_name)
+    let opened = match open_how {
+        .ReadWriteCreate => try hc_open_lock_file(root.raw_fd(), lock_raw.view_of())
+        .ReadWriteExisting => try root.open_at_bytes(
+            lock_raw.view_of(),
+            std.os.O_RDWR | std.os.O_NONBLOCK | std.os.o_nofollow(),
+            0u32,
+        )
+        .ReadOnly => try root.open_at_bytes(
+            lock_raw.view_of(),
+            std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(),
+            0u32,
+        )
+    }
+    let lock_fd = match move opened {
+        .Ok(fd) => fd
+        .Err(std.os.Errno { code }) => {
+            return if code == std.os.ENOENT { .Missing } else { .Unavailable }
+        }
+    }
+    let .Ok(lst) = (try lock_fd.borrow().fstat()) else {
+        std.os.close_quiet(move lock_fd)
+        return .Unavailable
+    }
+    if !dir_lock_stat_ok(lst, mode_check) {
+        std.os.close_quiet(move lock_fd)
+        return .Unavailable
+    }
+    let .Some(lid) = hc_dir_id_from_stat(lst) else {
+        std.os.close_quiet(move lock_fd)
+        return .Unavailable
+    }
+    if (try hc_fs_lock(lock_fd, flock_mode)) is .Err(err) {
+        std.os.close_quiet(move lock_fd)
+        return if err.kind is .WouldBlock { .Busy } else { .Unavailable }
+    }
+    let .Ok(ps) = (try root.fstatat_bytes(lock_raw.view_of(), std.os.AT_SYMLINK_NOFOLLOW)) else {
+        unlock_and_close_raw(std.os.into_raw(move lock_fd))
+        return .Unavailable
+    }
+    if !dir_lock_stat_ok(ps, mode_check) {
+        unlock_and_close_raw(std.os.into_raw(move lock_fd))
+        return .Unavailable
+    }
+    let .Some(fid) = hc_dir_id_from_stat(ps) else {
+        unlock_and_close_raw(std.os.into_raw(move lock_fd))
+        return .Unavailable
+    }
+    if !hc_win_file_id_eq(fid, lid) {
+        unlock_and_close_raw(std.os.into_raw(move lock_fd))
+        return .Unavailable
+    }
+    .Acquired(move lock_fd)
+}
+
+/// Held shared file lock on `objs/.lease.lock` (or empty when `raw < 0`).
+/// Must be consumed by `release_objs_read_lease` (typically via `defer`).
+priv linear struct ObjsReadLease {
+    priv raw: i32 = HC_FD_NONE
+    /// True only when a `.ReadOnly` open passed safe-root checks, saw no unusable `.gate.lock`,
+    /// found `.lease.lock` missing, and confirmed the directory is non-writable (so a pruner
+    /// cannot create `.lease.lock` or unlink entries).
+    priv ro_unwritable: bool = false
+}
+
+priv fn objs_read_lease_is_held(lease: ObjsReadLease) -> bool {
+    lease.raw >= 0i32
+}
+
+/// Releases a shared `objs/.lease.lock` early while leaving `lease` empty for a deferred
+/// [[release_objs_read_lease]] (idempotent, used before `host_cache_auto_prune_if_under`).
+priv fn release_objs_read_lease_early(mut lease: ObjsReadLease) needs { std.os.Libc, std.sys.Fs } {
+    let raw = lease.raw
+    lease.raw = HC_FD_NONE
+    unlock_and_close_raw(raw)
+}
+
+/// Consumes `lease` and releases its shared `objs/.lease.lock` if still held.
+priv fn release_objs_read_lease(move lease: ObjsReadLease) needs { std.os.Libc, std.sys.Fs } {
+    let ObjsReadLease { raw, .. } = move lease
+    unlock_and_close_raw(raw)
+}
+
+priv fn acquire_objs_shared_lock(
+    dir: std.os.DirFd,
+    leaf: str,
+    access: blood.emit.HostCacheAccess,
+) -> DirLockOutcome needs { std.os.Libc, std.sys.Fs } {
+    if access is .ReadOnly {
+        return acquire_dir_lock(dir, leaf, .ReadOnly, .OwnerPrivate, .Shared)
+    }
+    match acquire_dir_lock(dir, leaf, .ReadWriteCreate, .OwnerPrivate, .Shared) {
+        .Unavailable => acquire_dir_lock(dir, leaf, .ReadOnly, .OwnerPrivate, .Shared)
+        other => move other
+    }
+}
+
+priv fn open_objs_lease_dir_raw(
+    valid: str,
+    access: blood.emit.HostCacheAccess,
+    mut ctx: HcSafeRootCtx,
+) -> i32 needs { std.os.Libc, std.sys.Fs } {
+    let first = try hc_open_safe_root_raw(valid, mut ctx)
+    let .Ok(raw) = first else { return HC_FD_NONE }
+    if raw >= 0i32 || access is .ReadOnly { return raw }
+    if (try blood.drive_core.ensure_cache_dir(valid)) is .Err(_) { return HC_FD_NONE }
+    (try hc_open_safe_root_raw(valid, mut ctx)).ok() ?? HC_FD_NONE
+}
+
+/// Best-effort shared reader lease on `host_cache` across `emit -> link -> dsymutil`.
+/// Validates `host_cache` with the same safe-root rules as cache pruning; returns an unheld lease
+/// when `host_cache` is absent, disabled, invalid, unwritable without an existing lock file, or on
+/// WASM. Under `.ReadOnly`, never creates directories or lock files.
+priv fn acquire_objs_read_lease(
+    host_cache: Option<str>,
+    access: blood.emit.HostCacheAccess,
+) -> ObjsReadLease needs { std.os.Libc, std.sys.Fs } {
+    if std.os.target() is .Wasm { return ObjsReadLease {} }
+    let .Some(dir) = host_cache else { return ObjsReadLease {} }
+    if dir == "" || dir.trim() != dir { return ObjsReadLease {} }
+    let env = hc_current_env()
+    if hc_strip_base_for(env.flavor, dir) is .None { return ObjsReadLease {} }
+    let ctx = hc_ctx_new(move env)
+    let .Some(valid) = hc_ctx_validate_root(dir, mut ctx) else { return ObjsReadLease {} }
+    let dir_raw = open_objs_lease_dir_raw(valid, access, mut ctx)
+    if dir_raw < 0i32 { return ObjsReadLease {} }
+    let dir_fd = std.os.DirFd.from_raw(dir_raw)
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let gate_raw: i32 = match acquire_objs_shared_lock(dir_fd, OBJS_GATE_LOCK_LEAF, access) {
+        .Acquired(gfd) => std.os.into_raw(move gfd)
+        .Missing => HC_FD_NONE
+        .Busy | .Unavailable => return ObjsReadLease {}
+    }
+    defer unlock_and_close_raw(gate_raw)
+    match acquire_objs_shared_lock(dir_fd, OBJS_LEASE_LOCK_LEAF, access) {
+        .Acquired(lfd) => ObjsReadLease { raw: std.os.into_raw(move lfd) }
+        .Missing => {
+            let ro_ok = access is .ReadOnly
+                && blood.drive_core.is_cache_dir_usable(valid, [], .ReadOnly)
+                && !blood.drive_core.is_cache_dir_usable(valid, [], .ReadWrite)
+            ObjsReadLease { ro_unwritable: ro_ok }
+        }
+        .Busy | .Unavailable => ObjsReadLease {}
+    }
+}
+
+/// Gate `host_cache` on a held [[ObjsReadLease]] before direct-publishing or direct-linking from
+/// `objs/`. Under `.ReadWrite`, an unheld lease drops `host_cache` to `.None` (warning on stderr
+/// when warnings are allowed) so builders never link an unleased object across a concurrent prune.
+/// Under `.ReadOnly`, an unheld lease is kept only for a validated non-writable directory missing
+/// `.lease.lock`; a writable directory without `.lease.lock` drops to `.None` and misses cleanly
+/// into scratch.
+priv fn leased_host_cache(
+    host_cache: Option<str>,
+    access: blood.emit.HostCacheAccess,
+    lease: ObjsReadLease,
+) -> Option<str> needs { std.os.Libc } {
+    let .Some(dir) = host_cache else { return .None }
+    if std.os.target() is .Wasm || objs_read_lease_is_held(lease) {
+        return .Some(dir.clone())
+    }
+    if access is .ReadOnly {
+        return if lease.ro_unwritable { .Some(dir.clone()) } else { .None }
+    }
+    if dir != "" {
+        let tail = "using local store"
+        let msg = "blood: warning: shared object cache lease unavailable for $dir; $tail"
+        emit_auto_prune_warning(k2_sanitize_terminal_text(move msg, false))
+    }
+    .None
+}
+
+/// Whether a pruner facing a busy `objs/.lease.lock` should engage `objs/.gate.lock` and wait for
+/// in-flight builders to drain. Never triggers once `remaining_bytes <= max_bytes` (the 85%..100%
+/// low-water margin).
+priv fn objs_gate_wanted(
+    objs_bytes: u64,
+    max_bytes: u64,
+    remaining_bytes: u64,
+    busy_since_ns: Option<i64>,
+    now_ns: i64,
+) -> bool {
+    if remaining_bytes <= max_bytes { return false }
+    let high_water = hc_sat_add_u64(max_bytes, max_bytes / 4u64)
+    if objs_bytes > high_water { return true }
+    match busy_since_ns {
+        .Some(since) => since <= now_ns && since < hc_sub_ns_sat(now_ns, OBJS_GATE_OVERDUE_NS)
+        .None => false
+    }
+}
+
+/// Computes the next `first_busy_ns` persisted in `.prune.lock` after a prune pass finishes.
+priv fn next_objs_busy_since(
+    objs_skipped_busy: bool,
+    remaining_bytes: u64,
+    max_bytes: u64,
+    prev: Option<i64>,
+    now_ns: i64,
+) -> Option<i64> {
+    if !objs_skipped_busy || remaining_bytes <= max_bytes { return .None }
+    match prev {
+        .Some(since) if since <= now_ns => .Some(since)
+        _ => .Some(now_ns)
+    }
+}
+
+/// Reads the persisted `first_busy_ns` from an exclusively held `.prune.lock`, if present.
+priv fn read_prune_busy_since(lock: std.os.Fd) -> Option<i64> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    let .Ok(n) = (try std.sys.Fs.read_at(lock, 0u64, PRUNE_STAMP_BUSY_LEN + 1u64, mut buf)) else {
+        return .None
+    }
+    if n != PRUNE_STAMP_BUSY_LEN || buf.len() != PRUNE_STAMP_BUSY_LEN { return .None }
+    let v = buf.view_of()
+    if v[0] != PRUNE_STAMP_OBJS_BUSY { return .None }
+    .Some(std.bytes.load_i64_le(v, 1u64))
+}
+
+priv fn read_prune_busy_since_raw(raw: i32) -> Option<i64> needs { std.os.Libc, std.sys.Fs } {
+    if raw < 0i32 { return .None }
+    let lock = std.os.from_raw(raw)
+    defer { let _: i32 = std.os.into_raw(move lock) }
+    read_prune_busy_since(lock)
+}
+
+/// Writes the `.prune.lock` cooldown stamp (1 byte `'1'` when clean, or 9 bytes `'2'` + LE `i64`
+/// `first_busy_ns` when `objs/` eviction stayed deferred while over cap) and truncates `lock`.
+/// Best-effort: a failed `write_at` never truncates a newly created 0-byte lock file.
+priv fn stamp_prune_lock(lock: std.os.Fd, busy_since_ns: Option<i64>) needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    match busy_since_ns {
+        .Some(since) => {
+            buf.push_byte(PRUNE_STAMP_OBJS_BUSY)
+            buf.push_u64_le(since.to_u64())
+        }
+        .None => buf.push_byte(PRUNE_STAMP_CLEAN)
+    }
+    let bytes = buf.view_of()
+    if (try std.sys.Fs.write_at(lock, 0u64, bytes)) is .Ok(written) && written > 0u64 {
+        std.sys.Fs.truncate(lock, written) ?? ()
+    }
+}
+
+priv fn stamp_prune_lock_raw(raw: i32, busy_since_ns: Option<i64>) needs { std.os.Libc, std.sys.Fs } {
+    if raw < 0i32 { return }
+    let lock = std.os.from_raw(raw)
+    defer { let _: i32 = std.os.into_raw(move lock) }
+    stamp_prune_lock(lock, busy_since_ns)
+}
+
+@derive(Copy, std.Eq)
+priv enum ObjsPruneLeaseState {
+    Untried
+    Held
+    Busy
+    Unavailable
+}
+
+/// Lazy exclusive `objs/.lease.lock` state for one Tier 2 prune pass.
+priv linear struct ObjsPruneLease {
+    priv owner_raw: i32 = HC_FD_NONE
+    priv lease_raw: i32 = HC_FD_NONE
+    priv state: ObjsPruneLeaseState = .Untried
+    priv objs_bytes: u64 = 0u64
+    priv busy_since_ns: Option<i64> = .None
+}
+
+priv fn release_objs_prune_lease(move lease: ObjsPruneLease) needs { std.os.Libc, std.sys.Fs } {
+    let ObjsPruneLease { owner_raw: _, lease_raw, state: _, objs_bytes: _, busy_since_ns: _ } = move lease
+    unlock_and_close_raw(lease_raw)
+}
+
+/// Ensures the pruner holds an exclusive lock on `objs/.lease.lock` before unlinking an item under
+/// the shared `objs/` tree. Probes non-blocking first; only engages `objs/.gate.lock` when
+/// [[objs_gate_wanted]] holds, after dropping any cached `v1/ws` store lock.
+priv fn ensure_objs_prune_lease(
+    mut lease: ObjsPruneLease,
+    mut held_ws: WsHeldFmt,
+    max_bytes: u64,
+    remaining_bytes: u64,
+    now_ns: i64,
+    mut report: HostCachePruneReport,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    match lease.state {
+        .Held => return true
+        .Busy | .Unavailable => return false
+        .Untried => ()
+    }
+    if lease.owner_raw < 0i32 {
+        lease.state = .Unavailable
+        return false
+    }
+    let owner = std.os.DirFd.from_raw(lease.owner_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move owner) }
+    // Match `acquire_objs_read_lease`: refuse to prune on the fast path when an existing
+    // `.gate.lock` is not an owner-private single-link regular file (or cannot be inspected).
+    match (try owner.fstatat(OBJS_GATE_LOCK_LEAF, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Ok(gst) => {
+            if !dir_lock_stat_ok(gst, .OwnerPrivate) {
+                lease.state = .Unavailable
+                return false
+            }
+        }
+        .Err(std.os.Errno { code }) => {
+            if code != std.os.ENOENT {
+                lease.state = .Unavailable
+                return false
+            }
+        }
+    }
+    match acquire_dir_lock(owner, OBJS_LEASE_LOCK_LEAF, .ReadWriteCreate, .OwnerPrivate, .ExclusiveNonBlocking) {
+        .Acquired(fd) => {
+            lease.lease_raw = std.os.into_raw(move fd)
+            lease.state = .Held
+            return true
+        }
+        .Missing | .Unavailable => {
+            lease.state = .Unavailable
+            return false
+        }
+        .Busy => ()
+    }
+    if !objs_gate_wanted(lease.objs_bytes, max_bytes, remaining_bytes, lease.busy_since_ns, now_ns) {
+        lease.state = .Busy
+        report.skipped_busy_stores = report.skipped_busy_stores + 1
+        return false
+    }
+    // Never hold a cached `v1/ws` store lock while waiting on the `objs/` turnstile.
+    ws_held_close(mut held_ws)
+    let gate_raw = match acquire_dir_lock(owner, OBJS_GATE_LOCK_LEAF, .ReadWriteCreate, .OwnerPrivate, .Exclusive) {
+        .Acquired(gfd) => std.os.into_raw(move gfd)
+        .Busy | .Missing | .Unavailable => {
+            lease.state = .Unavailable
+            return false
+        }
+    }
+    defer unlock_and_close_raw(gate_raw)
+    match acquire_dir_lock(owner, OBJS_LEASE_LOCK_LEAF, .ReadWriteCreate, .OwnerPrivate, .Exclusive) {
+        .Acquired(lfd) => {
+            lease.lease_raw = std.os.into_raw(move lfd)
+            lease.state = .Held
+            true
+        }
+        .Busy | .Missing | .Unavailable => {
+            lease.state = .Unavailable
+            false
+        }
+    }
+}
+
+/// Outcome of one unlocked-scan prune pass, carrying whether `objs/` eviction was deferred busy.
+priv struct PrunePassOutcome {
+    priv report: HostCachePruneReport
+    priv objs_skipped_busy: bool = false
+}

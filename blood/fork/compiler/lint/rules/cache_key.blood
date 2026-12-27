@@ -1,0 +1,1333 @@
+/// Opt-in cache-key soundness rules (`blood-lint.json`: `{"cache_keys": true}`) for non-test
+/// `compiler/` and `pkg/core/` definitions, enforcing the invariants in `docs/invariants.md`.
+///
+/// All eight rules are `LintTier.Correctness` and `Severity.Advice` so existing code stays
+/// warning-clean while `blood-dev ci ratchet-diff --ratchet lint --include-advice` flags newly
+/// introduced findings. Seven rules are `RuleScope.Intrinsic`; `CacheKeyDuplicateDomain` is
+/// `RuleScope.WholeBranch` and is computed by the driver over `collect_cache_domains` plus
+/// `duplicate_cache_domain_findings`. `quote` templates, `test` items, and derived `impl`s are
+/// skipped.
+namespace blood.lint
+
+/// Four owner files (`pkg/core/{identity,cache}.blood`, `compiler/ir/hash.blood`,
+/// `compiler/store_v2/wal.blood`) chosen from the canonical owners in `docs/invariants.md`.
+/// Raw BLAKE3 calls and `blood.*` domain literals are allowed here; `b2.*`/`k2.*` or unprefixed
+/// domain literals and duplicate domain literals are still reported.
+priv const CACHE_KEY_OWNER_PATHS: [str; 4] = [
+    "pkg/core/identity.blood",
+    "pkg/core/cache.blood",
+    "compiler/ir/hash.blood",
+    "compiler/store_v2/wal.blood",
+]
+
+priv const SORT_WAIVER_MARKER: str = "cache-key: order-independent:"
+priv const FULL_DIGEST_HEX_DIGITS: u64 = 64
+priv const FULL_DIGEST_BYTES: u64 = 32
+
+priv const CACHE_KEY_RULES: [RuleId; 8] = [
+    .CacheKeySortInHash,
+    .CacheKeyDomainLiteral,
+    .CacheKeyDuplicateDomain,
+    .CacheKeyRawBlake3,
+    .CacheKeyPushStrInHash,
+    .CacheKeyZeroHashInHash,
+    .CacheKeyTruncatedDigest,
+    .CacheKeySilentSomePack,
+]
+
+priv const CACHE_KEY_HASH_CONTEXT_MASK: RuleMask = rule_mask_or(
+    rule_mask_or(rule_bit(.CacheKeySortInHash), rule_bit(.CacheKeyPushStrInHash)),
+    rule_bit(.CacheKeyZeroHashInHash),
+)
+
+priv const CACHE_KEY_EXPR_MASK: RuleMask = rule_mask_or(
+    CACHE_KEY_HASH_CONTEXT_MASK,
+    rule_mask_or(
+        rule_mask_or(rule_bit(.CacheKeyRawBlake3), rule_bit(.CacheKeyTruncatedDigest)),
+        rule_bit(.CacheKeySilentSomePack),
+    ),
+)
+
+priv const CACHE_KEY_DOMAIN_MASK: RuleMask = rule_mask_or(
+    rule_bit(.CacheKeyDomainLiteral),
+    rule_bit(.CacheKeyDuplicateDomain),
+)
+
+priv const CACHE_KEY_ALL_MASK: RuleMask = rule_mask_or(
+    CACHE_KEY_EXPR_MASK,
+    CACHE_KEY_DOMAIN_MASK,
+)
+
+/// One cache-key domain string literal occurrence used by `CacheKeyDuplicateDomain`.
+pub struct CacheDomainSite {
+    pub domain: str
+    pub def_name: str
+    pub path: str
+    pub site: blood.Site
+}
+
+@derive(Copy, Eq)
+priv enum DomainCollectMode {
+    Skip
+    Collect
+}
+
+@derive(Copy, Eq)
+priv enum CacheKeyFileRole {
+    Owner
+    Other
+}
+
+@derive(Copy, Eq)
+priv enum DomainContext {
+    General
+    DomainConst
+}
+
+@derive(Copy, Eq)
+priv enum DigestSliceKind {
+    Hex
+    Bytes
+}
+
+@derive(Copy, Eq)
+priv enum CallResolution {
+    Resolved
+    UncheckedOpen
+}
+
+@derive(Copy)
+priv struct SortWaiver {
+    priv line: u64
+    priv comment_only: bool
+}
+
+priv struct CacheKeyCalleeIndex {
+    priv hashes: CalleeSlotIndex = callee_slot_index_empty()
+    priv sorts: CalleeSlotIndex = callee_slot_index_empty()
+}
+
+/// Whether `path` is enabled for any cache-key rule in `PATH_GATES` (non-test `compiler/` and
+/// `pkg/core/`).
+pub fn is_cache_key_path(path: str) -> bool {
+    if path.len() == 0 { return false }
+    for rule in CACHE_KEY_RULES {
+        if path_rule_enabled(rule, path) { return true }
+    }
+    false
+}
+
+priv fn is_cache_key_def_kind(def: blood.Def) -> bool {
+    match def.kind {
+        .Test | .Struct | .Enum | .Bundle | .Unsupported | .Impl { derive_site: .Some, .. } => false
+        _ => true
+    }
+}
+
+priv fn is_cache_key_mask_enabled(cfg: LintConfig, path: str, mask: RuleMask) -> bool {
+    if !cfg.cache_keys || path.len() == 0 { return false }
+    let allowed = cfg_allowed_mask(cfg)
+    if !rule_mask_any_enabled(mask, allowed) { return false }
+    rule_mask_any_enabled(mask, cache_key_allowed_mask(allowed, path))
+}
+
+/// Helper-fact mode for every caller in `path` under `cfg` (strictly a function of `(cfg, path)`
+/// so a single per-run helper-fact cache never stores a partial entry).
+pub fn cache_key_helper_mode(cfg: LintConfig, path: str) -> HelperFacts.Mode {
+    if is_cache_key_mask_enabled(cfg, path, CACHE_KEY_HASH_CONTEXT_MASK) {
+        .AllChecked
+    } else {
+        .ChecksOnly
+    }
+}
+
+/// Whether `def` in `path` needs same-file hashing/sorting callee summaries under `cfg`.
+pub fn cache_key_needs_callees(cfg: LintConfig, path: str, def: blood.Def) -> bool {
+    def.exprs.len() != 0
+        && is_cache_key_def_kind(def)
+        && !(cache_key_helper_mode(cfg, path) is .ChecksOnly)
+}
+
+/// Whether either domain-literal rule (`CacheKeyDomainLiteral` or `CacheKeyDuplicateDomain`) is
+/// enabled for `path` under `cfg`.
+pub fn cache_key_needs_domains(cfg: LintConfig, path: str) -> bool {
+    is_cache_key_mask_enabled(cfg, path, CACHE_KEY_DOMAIN_MASK)
+}
+
+/// Whether `source` in `path` may carry a `CacheKeySortInHash` waiver comment requiring
+/// per-expression spans under `cfg`.
+pub fn cache_key_needs_spans(cfg: LintConfig, path: str, source: str) -> bool {
+    cfg.cache_keys
+        && path.len() != 0
+        && !LintConfig.is_allowed(cfg, .CacheKeySortInHash)
+        && path_rule_enabled(.CacheKeySortInHash, path)
+        && source.contains(SORT_WAIVER_MARKER)
+}
+
+priv fn cache_key_allowed_mask(allowed_mask: RuleMask, path: str) -> RuleMask {
+    let effective = allowed_mask
+    for rule in CACHE_KEY_RULES {
+        if rule_on(effective, rule) && !path_rule_enabled(rule, path) {
+            effective = rule_mask_or(effective, rule_bit(rule))
+        }
+    }
+    effective
+}
+
+priv fn is_cache_key_owner_path(path: str) -> bool {
+    let offset = path_strip_dot_slash(path)
+    for owner in CACHE_KEY_OWNER_PATHS {
+        if str_eq_at(path, offset, owner) { return true }
+    }
+    false
+}
+
+priv fn is_raw_blake3_name(name: str) -> bool {
+    match name {
+        "std.hash.blake3"
+        | "std.hash.blake3_keyed"
+        | "std.hash.blake3_derive_key"
+        | "std.hash.blake3_derive_key_from_cv"
+        | "std.hash.blake3_tag"
+        | "std.hash.derive_key_cv"
+        | "std.hash.derive_key_cv_short"
+        | "std.hash.blake3_chunk_cv"
+        | "std.hash.blake3_subtree_cv"
+        | "std.hash.blake3_parent_cv"
+        | "std.hash.blake3_parent_root"
+        | "std.hash.Blake3.new"
+        | "std.hash.Blake3.keyed"
+        | "std.hash.Blake3.derive_key"
+        | "std.hash.Blake3.derive_key_from_cv"
+        | "std.hash.Blake3.update"
+        | "std.hash.Blake3.push_subtree_cv"
+        | "std.hash.Blake3.finish"
+        | "std.hash.Blake3.finish_into" => true
+        _ => false
+    }
+}
+
+priv fn is_hash_callee_name(name: str) -> bool {
+    if blood.ingest.vis_is_private(name) {
+        return is_hash_callee_label(blood.ingest.vis_label(name))
+    }
+    is_hash_callee_label(name)
+}
+
+priv fn is_hash_callee_label(name: str) -> bool {
+    if is_raw_blake3_name(name) { return true }
+    match name {
+        "blood.digest"
+        | "blood.digest_from_cv"
+        | "blood.member_hash"
+        | "blood.derived_def_hash"
+        | "blood_core.digest"
+        | "blood_core.input_digest"
+        | "blood_core.request_id"
+        | "blood_core.cache_key"
+        | "blood_core.judgment"
+        | "blood_core.facet_digest"
+        | "blood_core.streamed_facet_digest"
+        | "blood_core.ready_digest"
+        | "blood_core.projection"
+        | "blood_core.domain"
+        | "blood_core.blob_id"
+        | "blood_core.path_id"
+        | "blood_core.content_hash"
+        | "blood_core.Snapshot.id"
+        | "blood.store_v2.envelope"
+        | "blood.store_v2.wal_frame"
+        | "blood.store_v2.wal_address"
+        | "blood.store_v2.head_bytes" => true
+        _ => false
+    }
+}
+
+priv fn is_domain_arg_callee_name(name: str) -> bool {
+    match name {
+        "blood.digest"
+        | "blood_core.digest"
+        | "std.hash.blake3_derive_key"
+        | "std.hash.Blake3.derive_key"
+        | "std.hash.derive_key_cv"
+        | "std.hash.derive_key_cv_short"
+        | "blood.store_v2.envelope"
+        | "blood.store_v2.open_envelope"
+        | "blood.store_v2.payload" => true
+        _ => false
+    }
+}
+
+priv const STD_SORT_PREFIXES: [str; 3] = ["std.Vec.", "std.slice.", "std.sort."]
+
+priv fn is_sort_member_name(member: str) -> bool {
+    member == "sort" || member.starts_with("sort_")
+}
+
+priv fn is_sort_callee_name(name: str) -> bool {
+    for prefix in STD_SORT_PREFIXES {
+        if name.starts_with(prefix) {
+            return is_sort_member_name(name[prefix.len()..name.len()])
+        }
+    }
+    false
+}
+
+priv fn is_push_str_callee_name(name: str, resolution: CallResolution) -> bool {
+    match name {
+        "std.buf.push_str"
+        | "std.Vec.push_str"
+        | "std.Vec.push_str_range"
+        | "std.bytes.Bytes.push_str"
+        | "std.bytes.Bytes.push_str_range"
+        | "std.text.Builder.push_str"
+        | "std.text.Builder.push_str_range" => true
+        "push_str" | "push_str_range" => resolution is .UncheckedOpen
+        _ => false
+    }
+}
+
+priv fn is_zero_hash_callee_name(name: str) -> bool {
+    name == "blood.zero_hash" || name == "blood_core.ContentDigest.zero"
+}
+
+/// Resolve a `Def` reference name through `PerfIndex`, falling back to `subject.env.names` for an
+/// external slot when `subject.presentation` is absent.
+priv fn cache_key_def_name_view(
+    subject: LintSubject,
+    index: PerfIndex,
+    expr_id: u32,
+    target: std.meta.Def,
+) -> view str from { subject, index } {
+    let base: view str = perf_call_base_view(subject, index, expr_id, target)
+    if base.len() != 0 { return base }
+    if target.id < subject.def.refs.len() && subject.def.refs[target.id] is .External { slot } {
+        if def_slot_env_row(subject, slot) is .Some(row) {
+            if subject.env.names.get_view(row) is .Some(name) { return name }
+        }
+    }
+    ""
+}
+
+priv fn is_pack_call(
+    subject: LintSubject,
+    index: PerfIndex,
+    base: str,
+    word: str,
+    args: [std.meta.CallArg],
+) -> bool {
+    if perf_joined_eq(base, word, "bind.Pack.pack")
+        || perf_joined_eq(base, word, "bind.pack_u8_buf")
+        || perf_joined_eq(base, word, "bind.pack_u8_vec")
+        || perf_joined_eq(base, word, "blood_core.ContentDigest.append_le")
+        || perf_joined_eq(base, word, "std.hash.Blake3.update")
+        || perf_joined_eq(base, word, "std.hash.Blake3.push_subtree_cv")
+    {
+        return true
+    }
+    if word != "pack" || base.len() != 0 || subject.checked is .Some { return false }
+    // Unchecked drafts only: receiver-syntax `value.pack(mut out)` has no resolved trait yet, and
+    // `bind.Pack.pack(value, mut out)` stays an open dot call on the trait receiver `args[0]`
+    // (`open_member` in `compiler/resolve/call.blood`). Checked calls resolve through `PerfIndex`
+    // (including `Callee.Op` on unsealed driver drafts) and match `bind.Pack.pack` above.
+    if args.len() == 2 && args[1].convention is .Inout {
+        return true
+    }
+    if args.len() == 3 && args[2].convention is .Inout {
+        let receiver_id = args[0].value.id
+        if receiver_id < subject.def.exprs.len() && receiver_id <= std.u32.MAX.to_u64() {
+            if subject.def.exprs[receiver_id] is .Def { target, .. } {
+                return cache_key_def_name_view(subject, index, receiver_id.to_u32(), target) == "bind.Pack"
+            }
+        }
+    }
+    false
+}
+
+/// `(expected_arity, width_arg_index)` for digest hex formatters taking a digit-count argument.
+priv fn width_hex_arg_spec(name: str) -> Option<(u64, u64)> {
+    match name {
+        "compiler.hash_hex"
+        | "compiler.digest_hex"
+        | "compiler.layout_hex"
+        | "compiler.state_abi_hex"
+        | "compiler.symbol_hex" => .Some((2, 1))
+        "compiler.nominal_hex" => .Some((3, 2))
+        "compiler.hash32_hex" => .Some((5, 4))
+        _ => .None
+    }
+}
+
+priv fn is_hex_call_name(name: str) -> bool {
+    if width_hex_arg_spec(name) is .Some
+        || name == "blood.Hash.hex"
+        || name == "std.enc.hex_32"
+        || name == "std.enc.hex_str"
+        || name == "std.enc.hex_str_in"
+        || name == "blood.eval.hash_hex"
+        || name == "blood.drive.qv2_hex"
+    {
+        return true
+    }
+    let leaf = cache_key_name_leaf(name)
+    match leaf {
+        "hex" | "to_hex" | "hex_32" | "hex_str" | "hash_hex" | "digest_hex" | "hash32_hex"
+        | "qv2_hex" | "symbol_hex" | "layout_hex" | "state_abi_hex" | "nominal_hex" => true
+        _ => false
+    }
+}
+
+priv fn is_digest_bytes_call_name(name: str) -> bool {
+    match name {
+        "blood.hash_to_bytes"
+        | "compiler.hash_bytes"
+        | "std.hash.blake3"
+        | "std.hash.blake3_keyed"
+        | "std.hash.blake3_derive_key"
+        | "std.hash.blake3_derive_key_from_cv"
+        | "std.hash.blake3_parent_root"
+        | "std.hash.Blake3.finish" => true
+        _ => false
+    }
+}
+
+priv fn digest_slice_kind_for_call(name: str) -> Option<DigestSliceKind> {
+    if is_hex_call_name(name) { return .Some(.Hex) }
+    if is_digest_bytes_call_name(name) { return .Some(.Bytes) }
+    .None
+}
+
+priv fn cache_key_name_leaf(name: str) -> view str from { name } {
+    name[leaf_start(name)..name.len()]
+}
+
+priv fn is_hex_identifier(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower == "hex" || lower.starts_with("hex_") || lower.ends_with("_hex") || lower.contains("_hex_")
+}
+
+priv fn is_domain_const_label(def_name: str) -> bool {
+    let label = blood.ingest.vis_label(def_name)
+    let leaf = cache_key_name_leaf(label)
+    leaf == "DOMAIN" || leaf.ends_with("_DOMAIN")
+}
+
+priv fn is_domain_char(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '.' || byte == '_' || byte == '-'
+}
+
+/// Matches `^(blood|b2|k2)\.[A-Za-z0-9._-]+(\.|/)v[0-9]+$` on decoded string literal text.
+priv fn is_versioned_domain(text: str) -> bool {
+    let prefix_len: u64 = if text.starts_with("blood.") {
+        6
+    } else if text.starts_with("b2.") || text.starts_with("k2.") {
+        3
+    } else {
+        return false
+    }
+    let length = text.len()
+    let digit_start = length
+    while digit_start > prefix_len && std.text.is_ascii_digit(text.byte(digit_start - 1)) {
+        digit_start -= 1
+    }
+    if digit_start == length || digit_start < prefix_len + 3 { return false }
+    if text.byte(digit_start - 1) != 'v' { return false }
+    let separator = text.byte(digit_start - 2)
+    if separator != '.' && separator != '/' { return false }
+    let stem_end = digit_start - 2
+    for index in prefix_len..stem_end {
+        if !is_domain_char(text.byte(index)) { return false }
+    }
+    true
+}
+
+priv fn expr_string_literal(exprs: [std.meta.ExprNode], expr_id: u64) -> Option<view str> from { exprs } {
+    if expr_id >= exprs.len() { return .None }
+    match exprs[expr_id] {
+        .Str { value } => .Some(value)
+        .Lit { lit: .Str { value } } => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn expr_const_u64(exprs: Vec<std.meta.ExprNode>, expr: std.meta.Expr) -> Option<u64> {
+    if id_const_u64(exprs, expr) is .Some(value) { return .Some(value) }
+    if id_const_i64(exprs, expr) is .Some(value) && value >= 0 { return .Some(value.to_u64()) }
+    .None
+}
+
+priv fn is_unit_expr(exprs: [std.meta.ExprNode], expr: std.meta.Expr) -> bool {
+    if expr.id >= exprs.len() { return false }
+    match exprs[expr.id] {
+        .Unit | .Lit { lit: .Unit } => true
+        _ => false
+    }
+}
+
+priv fn is_empty_else(exprs: [std.meta.ExprNode], expr: std.meta.Expr) -> bool {
+    let current = expr
+    loop (steps: u64 = 0) {
+        if steps >= 16 || current.id >= exprs.len() { break false }
+        match exprs[current.id] {
+            .Unit | .Lit { lit: .Unit } => break true
+            .Block { stmts, has_tail, tail } => {
+                if stmts.len() != 0 { break false }
+                if !has_tail { break true }
+                current = tail
+                continue(steps + 1)
+            }
+            _ => break false
+        }
+    }
+}
+
+priv const SOME_COND_WALK_BUDGET: u64 = 256
+
+priv fn is_some_pat(def: blood.Def, pat: std.meta.Pat, depth: u64, mut budget: u64) -> bool {
+    if budget == 0 || depth >= 16 || pat.id >= def.pats.len() { return false }
+    budget -= 1
+    match def.pats[pat.id] {
+        .Variant { variant, .. } => variant == "Some"
+        .Bare { name } => name == "Some"
+        .Or { alts } => {
+            for alt in alts {
+                if budget == 0 { return false }
+                if is_some_pat(def, alt, depth + 1, mut budget) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn is_some_cond_walk(def: blood.Def, cond: std.meta.Expr, depth: u64, mut budget: u64) -> bool {
+    if budget == 0 || depth >= 16 || cond.id >= def.exprs.len() { return false }
+    budget -= 1
+    match def.exprs[cond.id] {
+        .Is { pattern, .. } => is_some_pat(def, pattern, 0, mut budget)
+        .Binary { op: .And, lhs, rhs } => {
+            if is_some_cond_walk(def, lhs, depth + 1, mut budget) { return true }
+            is_some_cond_walk(def, rhs, depth + 1, mut budget)
+        }
+        _ => false
+    }
+}
+
+priv fn is_some_cond(def: blood.Def, cond: std.meta.Expr) -> bool {
+    let budget = SOME_COND_WALK_BUDGET
+    is_some_cond_walk(def, cond, 0, mut budget)
+}
+
+/// Exact syntactic equality for place receivers so `record.hex[0..record.hex.len()]` is treated as
+/// full-length while `record.hex[0..hex.len()]` is still flagged.
+priv fn is_same_place(exprs: Vec<std.meta.ExprNode>, left: std.meta.Expr, right: std.meta.Expr) -> bool {
+    if id_same_place(exprs, left, right) { return true }
+    let peeled_left = id_peel_block_move(exprs, left)
+    let peeled_right = id_peel_block_move(exprs, right)
+    if peeled_left.id >= exprs.len() || peeled_right.id >= exprs.len() { return false }
+    match (exprs[peeled_left.id], exprs[peeled_right.id]) {
+        (.Def { target: left_def, .. }, .Def { target: right_def, .. }) => left_def.id == right_def.id
+        _ => false
+    }
+}
+
+priv fn is_len_of(
+    exprs: Vec<std.meta.ExprNode>,
+    index: PerfIndex,
+    end: std.meta.Expr,
+    base: std.meta.Expr,
+) -> bool {
+    if end.id >= exprs.len() || end.id > std.u32.MAX.to_u64() { return false }
+    match exprs[end.id] {
+        .Field { field, base: receiver } => field == "len" && is_same_place(exprs, receiver, base)
+        .Call { has_member, member, args, .. } => {
+            if args.len() != 1 { return false }
+            let word: view str = perf_dot_member_or_empty(index.open_dot, end.id.to_u32(), has_member, member)
+            word == "len" && is_same_place(exprs, args[0].value, base)
+        }
+        _ => false
+    }
+}
+
+priv fn draft_slot_name(def: blood.Def, slot_names: [str], target: std.meta.Def) -> view str from { slot_names } {
+    if target.id >= def.refs.len() { return "" }
+    if def.refs[target.id] is .External { slot } {
+        let slot_index = slot.to_u64()
+        if slot_index < slot_names.len() { return slot_names[slot_index] }
+    }
+    ""
+}
+
+priv fn push_expr_root(mut roots: Vec<u32>, expr_len: u64, expr: std.meta.Expr) {
+    if expr.id < expr_len && expr.id <= std.u32.MAX.to_u64() {
+        roots.push(expr.id.to_u32())
+    }
+}
+
+priv fn push_fn_expr_roots(mut roots: Vec<u32>, expr_len: u64, func: blood.DefFn) {
+    if func.intrinsic is .Some { return }
+    for clause in func.pre { push_expr_root(mut roots, expr_len, clause) }
+    for clause in func.post { push_expr_root(mut roots, expr_len, clause) }
+    push_expr_root(mut roots, expr_len, func.body)
+}
+
+/// Push every non-quote, non-test, non-derived root expression of `def` onto `roots` (excluding
+/// parameter defaults and `struct`/`enum` field defaults), shared by `def_root_call_slots`,
+/// `collect_cache_domains`, and `check_cache_key_rules`.
+priv fn push_def_expr_roots(mut roots: Vec<u32>, def: blood.Def) {
+    let expr_len = def.exprs.len()
+    match def.kind {
+        .Fn { func } => push_fn_expr_roots(mut roots, expr_len, func)
+        .Const { value, .. } => push_expr_root(mut roots, expr_len, value)
+        .Impl { ops, derive_site: .None, .. } => {
+            for op in ops { push_fn_expr_roots(mut roots, expr_len, op.func) }
+        }
+        .Layer { steps, ops, .. } => {
+            for step in steps {
+                match step {
+                    .Let { state } => push_expr_root(mut roots, expr_len, state.value)
+                    .Cleanup { action, .. } => push_expr_root(mut roots, expr_len, action)
+                }
+            }
+            for op in ops { push_fn_expr_roots(mut roots, expr_len, op.func) }
+        }
+        .Service { ops, defaults: .Some(methods), .. }
+        | .Trait { ops, defaults: .Some(methods), .. } => {
+            for index in 0..ops.len() {
+                if methods.body(index) is .Some(body) { push_expr_root(mut roots, expr_len, body) }
+            }
+        }
+        .Refined { rule, .. } => push_expr_root(mut roots, expr_len, rule)
+        .Struct | .Enum | .Test | .Bundle | .Impl | .Service | .Trait | .Unsupported => ()
+    }
+}
+
+/// Collect every cache-key domain string literal in `def` (in ascending expression-id order),
+/// skipping `quote` templates, `test` items, derived `impl`s, parameter defaults, and
+/// `struct`/`enum` field defaults. Explicit domain contexts
+/// (`DOMAIN`/`*_DOMAIN` constants and the first argument of domain-taking digest/envelope calls)
+/// are recorded regardless of literal contents, including empty and multiline strings.
+pub fn collect_cache_domains(
+    def_name: str,
+    path: str,
+    def: blood.Def,
+    open: [blood.Open],
+    slot_names: [str],
+) -> Vec<CacheDomainSite> {
+    if def.exprs.len() == 0 || !is_cache_key_def_kind(def) { return [] }
+    let open_dot = if open.len() != 0 { perf_build_open_dot(open) } else { Map.new<u32, str>() }
+    collect_cache_domains_with_open(def_name, path, def, open_dot, slot_names)
+}
+
+priv fn collect_cache_domains_with_open(
+    def_name: str,
+    path: str,
+    def: blood.Def,
+    open_dot: Map<u32, str>,
+    slot_names: [str],
+) -> Vec<CacheDomainSite> {
+    let expr_len = def.exprs.len()
+    if expr_len == 0 || !is_cache_key_def_kind(def) { return [] }
+    let domain_context: DomainContext = if def.kind is .Const && is_domain_const_label(def_name) {
+        .DomainConst
+    } else {
+        .General
+    }
+    let stack: Vec<u32> = []
+    push_def_expr_roots(mut stack, def)
+    if stack.len() == 0 { return [] }
+    let seen = Vec.filled(expr_len, false)
+    let domain_arg_exprs = Set.new<u32>()
+    loop {
+        let current_id = stack.pop() ?? break ()
+        let current = current_id.to_u64()
+        if current >= expr_len || seen[current] { continue }
+        seen[current] = true
+        if def.exprs[current] is .Call { callee, has_member, member, args, .. } {
+            if args.len() > 0 && args[0].value.id <= std.u32.MAX.to_u64() {
+                let base: view str = draft_slot_name(def, slot_names, callee)
+                let word: view str = perf_dot_member_or_empty(open_dot, current_id, has_member, member)
+                if base.len() != 0 && is_domain_arg_callee_name(perf_join_call_name(base, word)) {
+                    let _ = domain_arg_exprs.insert(args[0].value.id.to_u32())
+                }
+            }
+        }
+        blood.push_expr_children(mut stack, def.exprs[current])
+    }
+    let out: Vec<CacheDomainSite> = []
+    for index in 0..seen.len() {
+        if !seen[index] { continue }
+        let .Some(value) = expr_string_literal(def.exprs.view_of(), index) else { continue }
+        let expr_id = index.to_u32()
+        let is_domain = is_versioned_domain(value)
+            || domain_context is .DomainConst
+            || domain_arg_exprs.contains(expr_id)
+        if is_domain {
+            out.push(CacheDomainSite {
+                domain: value.to_owned(),
+                def_name: def_name.clone(),
+                path: path.clone(),
+                site: .Expr { id: expr_id },
+            })
+        }
+    }
+    out
+}
+
+priv fn domain_site_expr_id(site: blood.Site) -> u64 {
+    match site {
+        .Expr { id } => id.to_u64()
+        .Text { lo, .. } => lo.to_u64()
+        .Whole | .Decl => 0
+    }
+}
+
+priv fn is_domain_site_before(left: CacheDomainSite, right: CacheDomainSite) -> bool {
+    let path_ord = left.path.cmp(right.path)
+    if !(path_ord is .Equal) { return path_ord is .Less }
+    let left_label = blood.ingest.vis_label(left.def_name)
+    let right_label = blood.ingest.vis_label(right.def_name)
+    let label_ord = left_label.cmp(right_label)
+    if !(label_ord is .Equal) { return label_ord is .Less }
+    let name_ord = left.def_name.cmp(right.def_name)
+    if !(name_ord is .Equal) { return name_ord is .Less }
+    domain_site_expr_id(left.site) < domain_site_expr_id(right.site)
+}
+
+/// Quote and escape a decoded domain literal for single-line diagnostics (including `\n`, `\r`,
+/// ASCII controls, and DEL) while keeping `CacheDomainSite.domain` raw for equality.
+priv fn format_domain_literal(domain: str) -> str {
+    let buffer = std.bytes.Bytes.with_capacity(domain.len() + 2)
+    std.json.push_str_with(mut buffer, domain, std.json.PutStrOptions { escape_del: true })
+    buffer.into_str_lossy()
+}
+
+priv fn format_duplicate_domain_message(target: CacheDomainSite, other: CacheDomainSite) -> str {
+    let quoted = format_domain_literal(target.domain)
+    let other_label = blood.ingest.vis_label(other.def_name)
+    if target.def_name == other.def_name && target.path == other.path {
+        "cache domain literal $quoted appears more than once in `$other_label` (${other.path})"
+    } else {
+        "cache domain literal $quoted is also declared in `$other_label` (${other.path})"
+    }
+}
+
+/// Emit `CacheKeyDuplicateDomain` for every entry in `selected` whose `domain` also appears at
+/// another site in `selected` or `others` (no owner-file exemption). Callers must pass disjoint
+/// `selected` and `others` site lists so a site is never compared against itself.
+pub fn duplicate_cache_domain_findings(
+    selected: [CacheDomainSite],
+    others: [CacheDomainSite],
+) -> Vec<LintFinding> {
+    if selected.len() == 0 { return [] }
+    // Keep the two lexicographically smallest occurrences per domain across `selected` (tagged
+    // `index`) and `others` (tagged `selected.len() + index`) so every selected site finds its
+    // smallest distinct peer in O(n) without quadratic scanning.
+    let selected_len = selected.len()
+    let total = selected_len + others.len()
+    let first_by_domain = Map.new<str, u64>()
+    let second_by_domain = Map.new<str, u64>()
+    for global_index in 0..total {
+        let item: view CacheDomainSite = if global_index < selected_len {
+            selected[global_index]
+        } else {
+            others[global_index - selected_len]
+        }
+        match first_by_domain.get_cloned(item.domain) {
+            .None => { first_by_domain.insert(item.domain.clone(), global_index) }
+            .Some(first_index) => {
+                let first_item: view CacheDomainSite = if first_index < selected_len {
+                    selected[first_index]
+                } else {
+                    others[first_index - selected_len]
+                }
+                if is_domain_site_before(item, first_item) {
+                    second_by_domain.insert(item.domain.clone(), first_index)
+                    first_by_domain.insert(item.domain.clone(), global_index)
+                } else {
+                    let replace_second = match second_by_domain.get_cloned(item.domain) {
+                        .None => true
+                        .Some(second_index) => {
+                            let second_item: view CacheDomainSite = if second_index < selected_len {
+                                selected[second_index]
+                            } else {
+                                others[second_index - selected_len]
+                            }
+                            is_domain_site_before(item, second_item)
+                        }
+                    }
+                    if replace_second {
+                        second_by_domain.insert(item.domain.clone(), global_index)
+                    }
+                }
+            }
+        }
+    }
+    let severity = rule_meta(.CacheKeyDuplicateDomain).severity
+    let out: Vec<LintFinding> = []
+    for index in 0..selected_len {
+        let target = selected[index]
+        let .Some(first_index) = first_by_domain.get_cloned(target.domain) else { continue }
+        let peer_candidate: Option<u64> = if first_index != index {
+            .Some(first_index)
+        } else {
+            second_by_domain.get_cloned(target.domain)
+        }
+        let .Some(peer_index) = peer_candidate else { continue }
+        let peer: view CacheDomainSite = if peer_index < selected_len {
+            selected[peer_index]
+        } else {
+            others[peer_index - selected_len]
+        }
+        out.push(LintFinding {
+            rule: .CacheKeyDuplicateDomain,
+            severity,
+            def_name: target.def_name.clone(),
+            site: target.site,
+            message: format_duplicate_domain_message(target, peer),
+            suggestion: .Some("reuse one shared `const` for the same format, or pick a distinct `blood.<area>.<name>.v1` domain"),
+        })
+    }
+    out
+}
+
+priv fn build_cache_key_callee_index(subject: LintSubject) -> CacheKeyCalleeIndex {
+    if subject.callees.len() == 0 { return CacheKeyCalleeIndex {} }
+    let hash_slots = Set.new<u16>()
+    let sort_slots = Set.new<u16>()
+    for summary in subject.callees {
+        if summary.path != subject.path { continue }
+        if summary.hashes { let _ = hash_slots.insert(summary.slot) }
+        // A same-file callee that already hashes is checked (or waived) at its own sort edge;
+        // only sort-only helpers propagate into callers so wrappers do not cascade.
+        if summary.sorts && !summary.hashes { let _ = sort_slots.insert(summary.slot) }
+    }
+    CacheKeyCalleeIndex {
+        hashes: callee_slot_index_from_slots(subject, move hash_slots),
+        sorts: callee_slot_index_from_slots(subject, move sort_slots),
+    }
+}
+
+/// True at the terminating byte of a `\n`, `\r\n`, or standalone `\r` line break, matching
+/// `lex_skip` (`compiler/syntax/parse/lex.blood`) without double-counting CRLF across span slices.
+@inline
+priv fn is_line_break_end(bytes: [u8], pos: u64) -> bool {
+    let byte = bytes[pos]
+    byte == '\n' || (byte == '\r' && !(pos + 1 < bytes.len() && bytes[pos + 1] == '\n'))
+}
+
+priv fn scan_waiver_trivia_gap(
+    source: str,
+    bytes: [u8],
+    gap_lo: u64,
+    gap_hi: u64,
+    mut line: u64,
+    mut line_has_token: bool,
+    mut out: Vec<SortWaiver>,
+) {
+    let at = gap_lo
+    while at < gap_hi {
+        let byte = bytes[at]
+        if is_line_break_end(bytes, at) {
+            line += 1
+            line_has_token = false
+            at += 1
+        } else if blood.lex_line_comment_at(bytes, at, gap_hi) {
+            let text_start = at + 2
+            let end = std.bytes.find_byte2(bytes, text_start, gap_hi, '\n', '\r')
+            if std.text.is_char_boundary(source, text_start) && std.text.is_char_boundary(source, end) {
+                let comment = source[text_start..end].trim()
+                if comment.starts_with(SORT_WAIVER_MARKER) {
+                    let reason = comment[SORT_WAIVER_MARKER.len()..comment.len()].trim()
+                    if reason.len() > 0 {
+                        out.push(SortWaiver { line, comment_only: !line_has_token })
+                    }
+                }
+            }
+            at = end
+        } else if at + 2 <= gap_hi && byte == '/' && bytes[at + 1] == '/' {
+            // Skip `///` doc comments so a marker inside doc prose cannot waive a sort.
+            at = std.bytes.find_byte2(bytes, at + 2, gap_hi, '\n', '\r')
+        } else {
+            // Match `lex_skip`: space and ASCII 9..=13 (`\t`, `\n`, VT, FF, `\r`) are whitespace.
+            if byte != ' ' && !(byte >= '\t' && byte <= '\r') {
+                line_has_token = true
+            }
+            at += 1
+        }
+    }
+}
+
+/// Collect real `// cache-key: order-independent: <reason>` comments strictly from trivia gaps
+/// between tokens produced by `blood.parse_lex_for_parse` (Blood has no block comments).
+/// Fails closed (returns empty) if `source` fails to lex.
+priv fn collect_sort_waivers(source: str) -> Vec<SortWaiver> {
+    if !source.contains(SORT_WAIVER_MARKER) { return [] }
+    let .Ok(tokens) = (try blood.parse_lex_for_parse(source)) else { return [] }
+    let bytes: [u8] = source
+    let total = bytes.len()
+    let out: Vec<SortWaiver> = []
+    let cursor: u64 = 0
+    let line: u64 = 1
+    let line_has_token = false
+    for token in tokens {
+        let token_start = std.num.min(token.span.lo.to_u64(), total)
+        let token_end = std.num.min(token.span.hi.to_u64(), total)
+        if token_start > cursor {
+            scan_waiver_trivia_gap(source, bytes, cursor, token_start, mut line, mut line_has_token, mut out)
+            cursor = token_start
+        }
+        if token_end > cursor {
+            for pos in cursor..token_end {
+                if is_line_break_end(bytes, pos) {
+                    line += 1
+                    line_has_token = false
+                } else if bytes[pos] != '\r' {
+                    line_has_token = true
+                }
+            }
+            cursor = token_end
+        }
+    }
+    if cursor < total {
+        scan_waiver_trivia_gap(source, bytes, cursor, total, mut line, mut line_has_token, mut out)
+    }
+    out
+}
+
+priv fn is_sort_call_waived(subject: LintSubject, expr_id: u32, mut waivers: Option<Vec<SortWaiver>>) -> bool {
+    if subject.source.len() == 0 || subject.expr_spans.len() == 0 { return false }
+    let prefix = subject.source_prefix.to_u64()
+    if prefix > subject.source.len() || !std.text.is_char_boundary(subject.source, prefix) { return false }
+    let span_index = expr_id.to_u64()
+    if span_index >= subject.expr_spans.len() { return false }
+    let span = subject.expr_spans[span_index]
+    if span.len == 0 { return false }
+    let body_source = subject.source[prefix..subject.source.len()]
+    let rel_lo = span.rel_lo.to_u64()
+    let span_len = span.len.to_u64()
+    if rel_lo > body_source.len() || span_len > body_source.len() - rel_lo { return false }
+    if waivers is .None {
+        waivers = .Some(collect_sort_waivers(body_source))
+    }
+    let .Some(items) = waivers else { return false }
+    if items.len() == 0 { return false }
+    let body_bytes: [u8] = body_source
+    let call_line: u64 = 1
+    for pos in 0..rel_lo {
+        if is_line_break_end(body_bytes, pos) { call_line += 1 }
+    }
+    let call_end_line = call_line
+    let rel_last = rel_lo + span_len - 1
+    for pos in rel_lo..rel_last {
+        if is_line_break_end(body_bytes, pos) { call_end_line += 1 }
+    }
+    for waiver in items {
+        if waiver.line == call_line || waiver.line == call_end_line { return true }
+        if call_line > 1 && waiver.line == call_line - 1 && waiver.comment_only { return true }
+    }
+    false
+}
+
+priv fn has_pack_call(subject: LintSubject, index: PerfIndex, root: std.meta.Expr) -> bool {
+    let exprs = subject.def.exprs
+    let expr_len = exprs.len()
+    if root.id >= expr_len || root.id > std.u32.MAX.to_u64() { return false }
+    let seen = Set.new<u32>()
+    let stack: Vec<u32> = [root.id.to_u32()]
+    loop {
+        let current_id = stack.pop() ?? break ()
+        let current = current_id.to_u64()
+        if current >= expr_len || !seen.insert(current_id) { continue }
+        if exprs[current] is .Call { callee, has_member, member, args, .. } {
+            let base: view str = perf_call_base_view(subject, index, current_id, callee)
+            let word: view str = perf_dot_member_or_empty(index.open_dot, current_id, has_member, member)
+            if is_pack_call(subject, index, base, word, args.view_of()) { return true }
+        }
+        blood.push_expr_children(mut stack, exprs[current])
+    }
+    false
+}
+
+priv fn collect_digest_local_slots(
+    subject: LintSubject,
+    index: PerfIndex,
+    locals: Option<blood.PresLocalTable>,
+    visited: [u32],
+) -> Map<u32, DigestSliceKind> {
+    let out = Map.new<u32, DigestSliceKind>()
+    let .Some(table) = locals else { return out }
+    let exprs = subject.def.exprs
+    for expr_id in visited {
+        let .Let { value, .. } = exprs[expr_id.to_u64()] else { continue }
+        if value.id >= exprs.len() || value.id > std.u32.MAX.to_u64() { continue }
+        let .Call { callee, has_member, member, .. } = exprs[value.id] else { continue }
+        let call_name = perf_call_name(subject, index, value.id.to_u32(), callee, has_member, member)
+        let .Some(kind) = digest_slice_kind_for_call(call_name) else { continue }
+        if table.expr_at(expr_id.to_u64()) is .Some(slot) {
+            out.insert(slot, kind)
+        }
+    }
+    out
+}
+
+priv fn digest_slice_kind_for_base(
+    subject: LintSubject,
+    index: PerfIndex,
+    locals: Option<blood.PresLocalTable>,
+    digest_slots: Map<u32, DigestSliceKind>,
+    base: std.meta.Expr,
+) -> Option<DigestSliceKind> {
+    let exprs = subject.def.exprs
+    if base.id >= exprs.len() || base.id > std.u32.MAX.to_u64() { return .None }
+    match exprs[base.id] {
+        .Call { callee, has_member, member, .. } => {
+            let call_name = perf_call_name(subject, index, base.id.to_u32(), callee, has_member, member)
+            digest_slice_kind_for_call(call_name)
+        }
+        .Local { name } => {
+            if locals is .Some(table) && table.expr_at(base.id) is .Some(slot) {
+                if digest_slots.get_cloned(slot) is .Some(kind) { return .Some(kind) }
+                if subject.presentation is .Some(pres) && slot.to_u64() < pres.locals.len() {
+                    return if is_hex_identifier(pres.locals[slot.to_u64()]) { .Some(.Hex) } else { .None }
+                }
+            }
+            if is_hex_identifier(name) { .Some(.Hex) } else { .None }
+        }
+        .Param => {
+            if locals is .Some(table)
+                && table.expr_at(base.id) is .Some(slot)
+                && subject.presentation is .Some(pres)
+                && slot.to_u64() < pres.locals.len()
+                && is_hex_identifier(pres.locals[slot.to_u64()])
+            {
+                return .Some(.Hex)
+            }
+            .None
+        }
+        .Field { field, .. } => if is_hex_identifier(field) { .Some(.Hex) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn check_cache_key_slice(
+    subject: LintSubject,
+    index: PerfIndex,
+    locals: Option<blood.PresLocalTable>,
+    digest_slots: Map<u32, DigestSliceKind>,
+    expr_id: u32,
+    base: std.meta.Expr,
+    start: std.meta.Expr,
+    end: std.meta.Expr,
+    mut out: LintReport,
+) {
+    let exprs = subject.def.exprs
+    let .Some(kind) = digest_slice_kind_for_base(subject, index, locals, digest_slots, base) else { return }
+    let full_len = match kind {
+        .Hex => FULL_DIGEST_HEX_DIGITS
+        .Bytes => FULL_DIGEST_BYTES
+    }
+    let start_const: Option<u64> = if is_unit_expr(exprs.view_of(), start) {
+        .Some(0)
+    } else {
+        expr_const_u64(exprs, start)
+    }
+    let end_is_open = is_unit_expr(exprs.view_of(), end) || is_len_of(exprs, index, end, base)
+    let end_const = expr_const_u64(exprs, end)
+    // Constant-start slices must preserve at least `full_len` bytes/digits (so `0..`, `0..len`,
+    // `0..64`, and `2..66` stay quiet while `2..18`, `16..`, and `0..other.len()` are flagged).
+    // Dynamic-start slices are flagged only when a constant end is strictly below `full_len`.
+    let may_truncate = match start_const {
+        .Some(lo) => {
+            if end_is_open {
+                lo > 0
+            } else if end_const is .Some(hi) {
+                hi < lo || hi - lo < full_len
+            } else {
+                true
+            }
+        }
+        .None => end_const is .Some(hi) && hi < full_len
+    }
+    if !may_truncate { return }
+    let unit = match kind {
+        .Hex => "64 hex digits"
+        .Bytes => "32 bytes"
+    }
+    flag_finding(
+        mut out,
+        .CacheKeyTruncatedDigest,
+        subject.def_name,
+        .Expr { id: expr_id },
+        "digest slice may truncate a 256-bit digest below $unit",
+        "keep the full $unit for cache lookup keys and paths",
+    )
+}
+
+priv fn has_hash_call(
+    subject: LintSubject,
+    index: PerfIndex,
+    callees: CacheKeyCalleeIndex,
+    visited: [u32],
+) -> bool {
+    let exprs = subject.def.exprs
+    for expr_id in visited {
+        if exprs[expr_id.to_u64()] is .Call { callee, has_member, member, .. } {
+            if callee_slot_index_matches(callees.hashes, subject, expr_id) { return true }
+            let call_name = perf_call_name(subject, index, expr_id, callee, has_member, member)
+            if is_hash_callee_name(call_name) { return true }
+        }
+    }
+    false
+}
+
+priv fn check_cache_key_root(
+    subject: LintSubject,
+    index: PerfIndex,
+    callees: CacheKeyCalleeIndex,
+    allowed_mask: RuleMask,
+    role: CacheKeyFileRole,
+    locals: Option<blood.PresLocalTable>,
+    visited: [u32],
+    mut waivers: Option<Vec<SortWaiver>>,
+    mut out: LintReport,
+) {
+    let exprs = subject.def.exprs
+    let in_hash_body = rule_mask_any_enabled(CACHE_KEY_HASH_CONTEXT_MASK, allowed_mask)
+        && has_hash_call(subject, index, callees, visited)
+    let has_slice = if rule_on(allowed_mask, .CacheKeyTruncatedDigest) {
+        for expr_id in visited {
+            if exprs[expr_id.to_u64()] is .ByteSlice { break true }
+        } else { false }
+    } else { false }
+    let digest_slots = if has_slice {
+        collect_digest_local_slots(subject, index, locals, visited)
+    } else {
+        Map.new<u32, DigestSliceKind>()
+    }
+    let is_unchecked = subject.checked is .None
+    for expr_id in visited {
+        match exprs[expr_id.to_u64()] {
+            .Call { callee, has_member, member, args, .. } => {
+                let base: view str = perf_call_base_view(subject, index, expr_id, callee)
+                let word: view str = perf_dot_member_or_empty(index.open_dot, expr_id, has_member, member)
+                let call_name = perf_join_call_name(base, word)
+                let resolution: CallResolution = if is_unchecked && base.len() == 0 { .UncheckedOpen } else { .Resolved }
+                if role is .Other && rule_on(allowed_mask, .CacheKeyRawBlake3) && is_raw_blake3_name(call_name) {
+                    flag_finding(
+                        mut out,
+                        .CacheKeyRawBlake3,
+                        subject.def_name,
+                        .Expr { id: expr_id },
+                        "raw BLAKE3 call `$call_name` outside the exempt digest and store owner files",
+                        "call `blood_core.digest`, `blood.digest`, or `blood.store_v2.envelope` (see `docs/invariants.md`)",
+                    )
+                }
+                if rule_on(allowed_mask, .CacheKeyTruncatedDigest) {
+                    if width_hex_arg_spec(call_name) is .Some((arity, width_index)) && args.len() == arity {
+                        let is_full = expr_const_u64(exprs, args[width_index].value) is .Some(digits)
+                            && digits >= FULL_DIGEST_HEX_DIGITS
+                        if !is_full {
+                            flag_finding(
+                                mut out,
+                                .CacheKeyTruncatedDigest,
+                                subject.def_name,
+                                .Expr { id: expr_id },
+                                "`$call_name` does not pass a constant width of at least 64 hex digits",
+                                "pass `64` (full 256-bit digest) for cache lookup keys and paths",
+                            )
+                        }
+                    }
+                }
+                if in_hash_body {
+                    let is_sort = is_sort_callee_name(call_name)
+                        || (resolution is .UncheckedOpen && is_sort_member_name(word))
+                        || callee_slot_index_matches(callees.sorts, subject, expr_id)
+                    if rule_on(allowed_mask, .CacheKeySortInHash) && is_sort && !is_sort_call_waived(subject, expr_id, mut waivers) {
+                        flag_finding(
+                            mut out,
+                            .CacheKeySortInHash,
+                            subject.def_name,
+                            .Expr { id: expr_id },
+                            "hashing function `${subject.label()}` calls `$call_name`, which can erase input order",
+                            "preserve input order, or add `// cache-key: order-independent: <reason>` on this call's first or closing line, or the preceding comment-only line",
+                        )
+                    }
+                    if rule_on(allowed_mask, .CacheKeyPushStrInHash) && is_push_str_callee_name(call_name, resolution) {
+                        flag_finding(
+                            mut out,
+                            .CacheKeyPushStrInHash,
+                            subject.def_name,
+                            .Expr { id: expr_id },
+                            "hashing function `${subject.label()}` calls unframed `$call_name`",
+                            "use length-framed packing (`bind.Pack.pack`) so adjacent fields cannot collide",
+                        )
+                    }
+                    if rule_on(allowed_mask, .CacheKeyZeroHashInHash) && is_zero_hash_callee_name(call_name) {
+                        flag_finding(
+                            mut out,
+                            .CacheKeyZeroHashInHash,
+                            subject.def_name,
+                            .Expr { id: expr_id },
+                            "hashing function `${subject.label()}` uses zero-digest sentinel `$call_name`",
+                            "represent absence with `Option` and an explicit presence tag instead of a zero digest",
+                        )
+                    }
+                }
+            }
+            .Def { target, .. } => {
+                let name: view str = cache_key_def_name_view(subject, index, expr_id, target)
+                if role is .Other && rule_on(allowed_mask, .CacheKeyRawBlake3) && is_raw_blake3_name(name) {
+                    flag_finding(
+                        mut out,
+                        .CacheKeyRawBlake3,
+                        subject.def_name,
+                        .Expr { id: expr_id },
+                        "raw BLAKE3 reference `$name` outside the exempt digest and store owner files",
+                        "use `blood_core.digest`, `blood.digest`, or `blood.store_v2.envelope` (see `docs/invariants.md`)",
+                    )
+                }
+                if in_hash_body && rule_on(allowed_mask, .CacheKeyZeroHashInHash) && is_zero_hash_callee_name(name) {
+                    flag_finding(
+                        mut out,
+                        .CacheKeyZeroHashInHash,
+                        subject.def_name,
+                        .Expr { id: expr_id },
+                        "hashing function `${subject.label()}` references zero-digest sentinel `$name`",
+                        "represent absence with `Option` and an explicit presence tag instead of a zero digest",
+                    )
+                }
+            }
+            .ByteSlice { base, start, end } => {
+                if rule_on(allowed_mask, .CacheKeyTruncatedDigest) {
+                    check_cache_key_slice(subject, index, locals, digest_slots, expr_id, base, start, end, mut out)
+                }
+            }
+            .If { cond, then_branch, else_branch } => {
+                // Syntactic heuristic: flags a missing or empty `else` branch only; a non-empty
+                // `else` (such as a tag-writing helper, byte push, or early exit) is not inspected
+                // for whether it writes to the same sink.
+                if rule_on(allowed_mask, .CacheKeySilentSomePack)
+                    && is_some_cond(subject.def, cond)
+                    && is_empty_else(exprs.view_of(), else_branch)
+                    && has_pack_call(subject, index, then_branch)
+                {
+                    flag_finding(
+                        mut out,
+                        .CacheKeySilentSomePack,
+                        subject.def_name,
+                        .Expr { id: expr_id },
+                        "`if ... is .Some` packs or hashes a value with a missing or empty `else` branch",
+                        "pack an explicit presence tag in both branches (or `bind.Pack.pack` the `Option` directly)",
+                    )
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Entry point called from `lint_core` when `cfg.cache_keys` is enabled. Reuses `shared_index` when
+/// an earlier pass already built it, populating it in place only when expression rules run on a
+/// non-empty root list so later passes can reuse it. Returns collected domain literal sites when `domain_mode`
+/// is `.Collect` and `CacheKeyDuplicateDomain` is enabled and in scope for `subject.path`, sharing
+/// one domain-collection pass with `CacheKeyDomainLiteral`.
+priv fn check_cache_key_rules(
+    subject: LintSubject,
+    allowed_mask: RuleMask,
+    fallback_slots: [str],
+    domain_mode: DomainCollectMode,
+    mut shared_index: Option<PerfIndex>,
+    mut out: LintReport,
+) -> Vec<CacheDomainSite> {
+    if subject.path.len() == 0 || subject.def.exprs.len() == 0 { return [] }
+    if !rule_mask_any_enabled(CACHE_KEY_ALL_MASK, allowed_mask) { return [] }
+    if !is_cache_key_def_kind(subject.def) { return [] }
+    let effective_allowed = cache_key_allowed_mask(allowed_mask, subject.path)
+    let want_literal = rule_on(effective_allowed, .CacheKeyDomainLiteral)
+    let want_dup = domain_mode is .Collect && rule_on(effective_allowed, .CacheKeyDuplicateDomain)
+    let need_expr_rules = rule_mask_any_enabled(CACHE_KEY_EXPR_MASK, effective_allowed)
+    if !want_literal && !want_dup && !need_expr_rules { return [] }
+    let role: CacheKeyFileRole = if is_cache_key_owner_path(subject.path) { .Owner } else { .Other }
+    let roots: Vec<u32> = []
+    if need_expr_rules {
+        push_def_expr_roots(mut roots, subject.def)
+    }
+    let run_expr_rules = need_expr_rules && roots.len() != 0
+    if run_expr_rules && shared_index is .None {
+        shared_index = .Some(perf_index(subject))
+    }
+    let collected_domains: Vec<CacheDomainSite> = if want_literal || want_dup {
+        let env_slots: Vec<str> = []
+        let slot_names: [str] = match subject.presentation {
+            .Some(pres) => pres.slots.view_of()
+            .None => if fallback_slots.len() != 0 {
+                fallback_slots
+            } else {
+                if subject.env.names.len() != 0 {
+                    for slot_index in 0..subject.def.slots.len() {
+                        if slot_index > std.u16.MAX.to_u64() { break }
+                        let resolved = match def_slot_env_row(subject, slot_index.to_u16()) {
+                            .Some(row) if row < subject.env.names.len() => subject.env.names[row].clone()
+                            _ => ""
+                        }
+                        env_slots.push(resolved)
+                    }
+                }
+                env_slots.view_of()
+            }
+        }
+        let domains = match shared_index {
+            .Some(existing) => collect_cache_domains_with_open(subject.def_name, subject.path, subject.def, existing.open_dot, slot_names)
+            .None => collect_cache_domains(subject.def_name, subject.path, subject.def, subject.open.view_of(), slot_names)
+        }
+        if want_literal {
+            for item in domains {
+                if role is .Owner && item.domain.len() > 6 && item.domain.starts_with("blood.") { continue }
+                let quoted = format_domain_literal(item.domain)
+                let message = match role {
+                    .Owner => "cache domain literal $quoted does not use the `blood.*` prefix"
+                    .Other => "cache domain literal $quoted declared outside the exempt digest and store owner files"
+                }
+                let suggestion = match role {
+                    .Owner => "name new cache domains `blood.*` (not `b2.*` or `k2.*`) and bump the version when inputs change"
+                    .Other => "reuse an existing cache owner (`pkg/core/{identity,cache}.blood`, `compiler/ir/hash.blood`, `compiler/store_v2/wal.blood`) and name new domains `blood.*`"
+                }
+                flag_finding(mut out, .CacheKeyDomainLiteral, subject.def_name, item.site, message, suggestion)
+            }
+        }
+        if want_dup { move domains } else { [] }
+    } else {
+        []
+    }
+    if !run_expr_rules { return collected_domains }
+    let .Some(index) = shared_index else { return collected_domains }
+    let callees = if rule_mask_any_enabled(CACHE_KEY_HASH_CONTEXT_MASK, effective_allowed) {
+        build_cache_key_callee_index(subject)
+    } else {
+        CacheKeyCalleeIndex {}
+    }
+    let has_any_slice = if rule_on(effective_allowed, .CacheKeyTruncatedDigest) {
+        for node in subject.def.exprs {
+            if node is .ByteSlice { break true }
+        } else { false }
+    } else { false }
+    let locals: Option<blood.PresLocalTable> = if has_any_slice {
+        lint_scoped_pres_locals(subject.def)
+    } else {
+        .None
+    }
+    let seen = Vec.filled(subject.def.exprs.len(), false)
+    let stack: Vec<u32> = []
+    let visited: Vec<u32> = []
+    let waivers: Option<Vec<SortWaiver>> = .None
+    for root_id in roots {
+        visited.clear()
+        mark_reachable_exprs(subject.def.exprs.view_of(), std.meta.Expr { id: root_id.to_u64() }, mut seen, mut stack, mut visited)
+        for expr_id in visited { seen[expr_id.to_u64()] = false }
+        if visited.len() == 0 { continue }
+        visited.sort()
+        check_cache_key_root(subject, index, callees, effective_allowed, role, locals, visited.view_of(), mut waivers, mut out)
+    }
+    collected_domains
+}

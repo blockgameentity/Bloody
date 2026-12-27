@@ -1,0 +1,1174 @@
+/// `lint_core`, the pass `lint_intrinsic_with_domains` and test-only `lint` share: it matches
+/// `subject.def.kind` once, runs the single flat expression scan, hands each body to
+/// `walk_rules.blood`, and each checked CFG to `copy_rules.blood`. Strictly high-signal semantic
+/// checks (`docs/style.md`): zero formatting lints and zero arbitrary line- or
+/// length-budget heuristics.
+namespace blood.lint;
+
+/// The shared bound on every walk's nesting (closure bodies, expression fuel): no rule silently
+/// stops reaching a body the others still judge.
+pub const MAX_LINT_DEPTH: u64 = 512u64
+
+priv fn lint_walk_budget(expr_len: u64, pat_len: u64) -> u64 {
+    let base = if expr_len > std.u64.MAX - pat_len { std.u64.MAX } else { expr_len + pat_len }
+    let scaled = if base > std.u64.MAX / 4u64 { std.u64.MAX } else { base * 4u64 }
+    if scaled > std.u64.MAX - 512u64 { std.u64.MAX } else { scaled + 512u64 }
+}
+
+@derive(Copy)
+priv struct FlatFlags { priv has_quote: bool, priv has_sleep_call: bool, priv has_task_sleep: bool }
+
+@derive(Copy)
+priv struct ScanMask {
+    priv swallow: bool
+    priv silent: bool
+    priv redundant_is: bool
+    priv dup_match: bool
+    priv wildcard_enum: bool
+    priv feat_other: bool
+    priv want_sleep: bool
+    priv blocking_sleep: bool
+    priv irrefutable_let_assert: bool
+    priv diverging_binary: bool
+}
+
+/// Whether `e` is the bare `assert false` fallback emitted by `let assert <pat> = <expr>`.
+/// `blood.resolve` (`destructure_else`) keeps a `Block` wrapper around user-written
+/// `else { assert ... }` in `LetPat` so it stays distinct without source spans on `Def`.
+priv fn expr_is_assert_false(exprs: Vec<std.meta.ExprNode>, e: std.meta.Expr) -> bool {
+    if e.id >= exprs.len() { return false }
+    let std.meta.ExprNode.Assert { cond, .. } = exprs[e.id] else { return false }
+    if cond.id >= exprs.len() { return false }
+    match exprs[cond.id] {
+        std.meta.ExprNode.Bool { value } => !value
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Bool { value } } => !value
+        _ => false
+    }
+}
+
+/// Resolve `subject.def`'s `slot` to its row in `subject.env` by delegating to
+/// `def_slot_env_row_in`, handling both followed lineage handles and target hashes.
+priv fn def_slot_env_row(subject: LintSubject, slot: u16) -> Option<u64> {
+    def_slot_env_row_in(subject.def, subject.env, slot)
+}
+
+priv fn def_is_single_variant_enum(subject: LintSubject, d: std.meta.Def) -> bool {
+    if d.id >= subject.def.refs.len() { return false }
+    let blood.DefRef.External { slot } = subject.def.refs[d.id] else { return false }
+    let Option.Some(row) = def_slot_env_row(subject, slot) else { return false }
+    if row >= subject.env.sig_count() { return false }
+    let sig = subject.env.sig_view(row)
+    match sig.node {
+        blood.SigNode.Enum { variants, .. } => variants.len() == 1u64
+        _ => false
+    }
+}
+
+/// Whether `root` matches every value of its type (bounded so cyclic/malformed arenas stay safe).
+priv fn pat_is_irrefutable(subject: LintSubject, root: std.meta.Pat) -> bool {
+    let budget: u64 = 256u64
+    pat_is_irrefutable_walk(subject, root, mut budget)
+}
+
+priv fn pat_is_irrefutable_walk(subject: LintSubject, p: std.meta.Pat, mut budget: u64) -> bool {
+    if budget == 0u64 || p.id >= subject.def.pats.len() { return false }
+    budget -= 1u64
+    match subject.def.pats[p.id] {
+        std.meta.PatNode.Wildcard | std.meta.PatNode.Bind { .. } => true
+        std.meta.PatNode.Lit { lit: std.meta.Literal.Unit } => true
+        std.meta.PatNode.Tuple { items } => {
+            for it in items { if !pat_is_irrefutable_walk(subject, it, mut budget) { return false } }
+            true
+        }
+        std.meta.PatNode.Struct { fields, .. } => {
+            for f in fields { if !pat_is_irrefutable_walk(subject, f.pat, mut budget) { return false } }
+            true
+        }
+        std.meta.PatNode.Variant { ty, fields, .. } => {
+            if !def_is_single_variant_enum(subject, ty) { return false }
+            for f in fields { if !pat_is_irrefutable_walk(subject, f.pat, mut budget) { return false } }
+            true
+        }
+        std.meta.PatNode.Or { alts } => {
+            for alt in alts { if pat_is_irrefutable_walk(subject, alt, mut budget) { return true } }
+            false
+        }
+        // `PatNode.Bare` carries no `DefRef` and open-draft `DefRef.Open` carries no owner map; skip rather than guess by variant name.
+        _ => false
+    }
+}
+
+priv fn run_flat_scan(subject: LintSubject, expr_len: u64, mask: ScanMask, mut out: LintReport) -> FlatFlags {
+    let hq = false
+    let hsc = false
+    let has_task = false
+    let has_time_sleep = false
+    let coalesce_spines: Option<Vec<bool>> = .None
+    let pattern_roots: Option<Map<u32, str>> = .None
+    for i in 0..expr_len {
+        match subject.def.exprs[i] {
+            std.meta.ExprNode.Quote { .. } => { hq = true }
+            std.meta.ExprNode.Try { arms, .. } => {
+                if mask.swallow || mask.silent {
+                    check_try_arms(subject, arms, mask.swallow, mask.silent, mut out)
+                }
+                if mask.dup_match && arms.len() != 0 {
+                    check_match_duplicates(subject, arms, ArmContext.Catch, mut out)
+                }
+            }
+            std.meta.ExprNode.Destructure { pattern, else_body: Option.Some(eb), .. } => {
+                if mask.irrefutable_let_assert && expr_is_assert_false(subject.def.exprs, eb) && pat_is_irrefutable(subject, pattern) {
+                    flag_finding(mut out, RuleId.IrrefutableLetAssert, subject.def_name, blood.Site.Expr { id: i.to_u32() },
+                        "irrefutable `let assert` pattern always matches; remove `assert`",
+                        "replace `let assert` with plain `let`")
+                }
+            }
+            .Binary { op, lhs, rhs } => {
+                if mask.diverging_binary {
+                    check_diverging_binary(subject, i.to_u32(), op, lhs, rhs, mut coalesce_spines, mut out)
+                }
+            }
+            std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+                if mask.redundant_is {
+                    check_redundant_is_before_match(subject, i.to_u32(), cond, then_branch, else_branch, mut out)
+                }
+            }
+            std.meta.ExprNode.Match { scrutinee, arms } => {
+                if mask.dup_match && arms.len() != 0 {
+                    check_match_duplicates(subject, arms, ArmContext.Match, mut out)
+                }
+                if mask.wildcard_enum { check_wildcard_enum_match(subject, scrutinee, arms, mut pattern_roots, mut out) }
+            }
+            std.meta.ExprNode.EnumInit { ty, variant, .. } => {
+                if mask.feat_other && variant == "Other" && slot_leaf_eq(subject, ty, "Feature") {
+                    flag_finding(mut out, RuleId.FeatureOther, subject.def_name, blood.Site.Expr { id: i.to_u32() },
+                        "`Feature.Other` hides the construct this stage refused",
+                        "name the feature: `Feature.Construct { what: Construct.X }`, or the one that stopped the stage")
+                }
+            }
+            std.meta.ExprNode.Call { callee, has_member, member, .. } => {
+                if mask.want_sleep && !hsc && ft_call_is_sleep(subject, callee, has_member, member) {
+                    hsc = true
+                }
+                if mask.blocking_sleep && !has_time_sleep && call_is_blocking_time_sleep(subject, callee, has_member) {
+                    has_time_sleep = true
+                }
+            }
+            std.meta.ExprNode.Scope { .. }
+            | std.meta.ExprNode.All { .. }
+            | std.meta.ExprNode.Race { .. }
+            | std.meta.ExprNode.Fork { .. }
+            | std.meta.ExprNode.WithTimeout { .. } => {
+                if mask.blocking_sleep { has_task = true }
+            }
+            _ => ()
+        }
+    }
+    if mask.want_sleep && !hsc {
+        hsc = for o: blood.Open in subject.open {
+            if o is blood.Open.DotCall { member, .. } && leaf_eq(member, "sleep") { break true }
+        } else { false }
+    }
+    FlatFlags { has_quote: hq, has_sleep_call: hsc, has_task_sleep: has_task && has_time_sleep }
+}
+
+priv fn check_ops_todo(subject: LintSubject, ops: Vec<blood.DefOp>, mut out: LintReport) {
+    for op in ops {
+        if op.func.todo is .Some(note) {
+            flag_finding(mut out, RuleId.TodoLeftInProd, subject.def_name, blood.Site.Whole,
+                "`@todo(\"$note\")` left in non-test method `${subject.label()}.${op.name}`",
+                "finish the implementation and remove `@todo` before shipping")
+        }
+    }
+}
+
+/// Which paths a path-scoped rule judges: a rule with rows here fires only inside one of its
+/// prefixes and nowhere else. `AmbientLibc` is the syscall boundary the http and ui packages
+/// own; `FeatureOther` is the compiler, the only stage that names a construct a stage refused.
+priv struct PathGate { priv rule: RuleId, priv prefix: str }
+
+priv const PATH_GATES: [PathGate; 41] = [
+    PathGate { rule: RuleId.AmbientLibc, prefix: "pkg/http/" },
+    PathGate { rule: RuleId.AmbientLibc, prefix: "pkg/ui/" },
+    PathGate { rule: RuleId.FeatureOther, prefix: "compiler/" },
+    PathGate { rule: RuleId.WildcardEnumMatch, prefix: "compiler/" },
+    PathGate { rule: RuleId.BannedKnobName, prefix: "std/" },
+    PathGate { rule: RuleId.BannedKnobName, prefix: "pkg/" },
+    PathGate { rule: RuleId.ErrorOtherVariant, prefix: "std/" },
+    PathGate { rule: RuleId.ErrorOtherVariant, prefix: "pkg/" },
+    PathGate { rule: RuleId.MultiLetterGeneric, prefix: "std/" },
+    PathGate { rule: RuleId.EndianSuffixMissing, prefix: "std/" },
+    PathGate { rule: RuleId.EndianSuffixMissing, prefix: "pkg/" },
+    PathGate { rule: RuleId.RetiredStdAlias, prefix: "std/" },
+    PathGate { rule: RuleId.RetiredStdAlias, prefix: "pkg/" },
+    PathGate { rule: RuleId.LexStutterError, prefix: "std/" },
+    PathGate { rule: RuleId.LexStutterError, prefix: "pkg/" },
+    PathGate { rule: RuleId.LexStutterType, prefix: "std/" },
+    PathGate { rule: RuleId.LexStutterType, prefix: "pkg/" },
+    PathGate { rule: RuleId.LexBannedSuffix, prefix: "std/" },
+    PathGate { rule: RuleId.LexBannedSuffix, prefix: "pkg/" },
+    PathGate { rule: RuleId.LexOfPrefix, prefix: "std/" },
+    PathGate { rule: RuleId.LexOfPrefix, prefix: "pkg/" },
+    PathGate { rule: RuleId.LexMakeConstructor, prefix: "std/" },
+    PathGate { rule: RuleId.LexMakeConstructor, prefix: "pkg/" },
+    PathGate { rule: RuleId.DeriveOutputConcat, prefix: "std/" },
+    PathGate { rule: RuleId.DeriveOutputConcat, prefix: "pkg/" },
+    PathGate { rule: .CacheKeySortInHash, prefix: "compiler/" },
+    PathGate { rule: .CacheKeySortInHash, prefix: "pkg/core/" },
+    PathGate { rule: .CacheKeyDomainLiteral, prefix: "compiler/" },
+    PathGate { rule: .CacheKeyDomainLiteral, prefix: "pkg/core/" },
+    PathGate { rule: .CacheKeyDuplicateDomain, prefix: "compiler/" },
+    PathGate { rule: .CacheKeyDuplicateDomain, prefix: "pkg/core/" },
+    PathGate { rule: .CacheKeyRawBlake3, prefix: "compiler/" },
+    PathGate { rule: .CacheKeyRawBlake3, prefix: "pkg/core/" },
+    PathGate { rule: .CacheKeyPushStrInHash, prefix: "compiler/" },
+    PathGate { rule: .CacheKeyPushStrInHash, prefix: "pkg/core/" },
+    PathGate { rule: .CacheKeyZeroHashInHash, prefix: "compiler/" },
+    PathGate { rule: .CacheKeyZeroHashInHash, prefix: "pkg/core/" },
+    PathGate { rule: .CacheKeyTruncatedDigest, prefix: "compiler/" },
+    PathGate { rule: .CacheKeyTruncatedDigest, prefix: "pkg/core/" },
+    PathGate { rule: .CacheKeySilentSomePack, prefix: "compiler/" },
+    PathGate { rule: .CacheKeySilentSomePack, prefix: "pkg/core/" },
+]
+
+/// Whether path-scoped rule `id` judges `path`: it fires only inside a prefix `PATH_GATES` lists
+/// for it, so a rule with no row never fires.
+priv fn path_rule_enabled(id: RuleId, path: str) -> bool {
+    for i in 0..PATH_GATES.len {
+        if std.Eq.eq(PATH_GATES[i].rule, id) && lint_under(path, PATH_GATES[i].prefix) { break true }
+    } else { false }
+}
+
+/// Visit `checked.cfg`, every op CFG in `checked.ops`, and `checked.step_cfg` when present.
+priv fn each_checked_cfg(checked: blood.Checked, visit: blood.cfg.Cfg -> ()) {
+    visit(checked.cfg)
+    for op in checked.ops { visit(op) }
+    if checked.step_cfg is Option.Some(sc) { visit(sc) }
+}
+
+/// Visit `checked.cfg`, every op CFG in `checked.ops`, and `checked.step_cfg` when present,
+/// stopping as soon as `pred` returns `true`.
+priv fn any_checked_cfg(checked: blood.Checked, pred: blood.cfg.Cfg -> bool) -> bool {
+    if pred(checked.cfg) { return true }
+    for op in checked.ops {
+        if pred(op) { return true }
+    }
+    checked.step_cfg is .Some(sc) && pred(sc)
+}
+
+/// Shared implementation for `lint_intrinsic_with_domains` and test-only `lint` / `lint_intrinsic`
+/// without cloning `subject` or `cfg`. Matches `subject.def.kind` once and returns
+/// `(report, is_fn, complete, cache_domains)`.
+priv fn lint_core(
+    subject: LintSubject,
+    cfg: LintConfig,
+    intrinsic_only: bool,
+    fallback_slots: [str],
+    domain_mode: DomainCollectMode,
+) -> (LintReport, bool, bool, Vec<CacheDomainSite>) {
+    let out = LintReport.empty()
+    let allowed_mask = cfg_allowed_mask(cfg)
+    let has_copy_rules = rule_mask_any_enabled(COPY_RULES_MASK, allowed_mask)
+    let has_body_rules = rule_mask_any_enabled(BODY_RULES_MASK, allowed_mask)
+
+    let check_bool = rule_on(allowed_mask, RuleId.BoolParamFlag)
+    let check_str_params = rule_on(allowed_mask, RuleId.SwappableStrParams)
+    let check_todo = rule_on(allowed_mask, RuleId.TodoLeftInProd)
+    let check_ambient = rule_on(allowed_mask, RuleId.AmbientLibc) && path_rule_enabled(RuleId.AmbientLibc, subject.path)
+    let check_dead_arena = rule_on(allowed_mask, RuleId.DeadProvideArena)
+    let check_unused_needs_on = rule_on(allowed_mask, RuleId.UnusedNeeds)
+    let check_unused_fails_on = rule_on(allowed_mask, RuleId.UnusedFails)
+    let check_unused_pure_on = rule_on(allowed_mask, RuleId.UnusedPureResult)
+    let check_hash_mul = rule_on(allowed_mask, RuleId.UncheckedHashMul)
+    let check_redundant_wrap = rule_on(allowed_mask, RuleId.RedundantOverflowWrap)
+    let check_bare_interp = rule_on(allowed_mask, .BareInterpAccess)
+        && subject.source.len() != 0
+        && subject.expr_spans.len() != 0
+    let check_perf_idioms_on = rule_on(allowed_mask, RuleId.CloneThenClear)
+        || rule_on(allowed_mask, RuleId.ReversePopDrain)
+        || rule_on(allowed_mask, RuleId.WhilePushGrow)
+        || rule_on(allowed_mask, RuleId.MapDoubleProbe)
+        || rule_on(allowed_mask, RuleId.ManualForElse)
+    if rule_on(allowed_mask, RuleId.UnsafeTextPushByte) { check_unsafe_text_push_byte(subject, mut out) }
+    if rule_on(allowed_mask, RuleId.SilentTryDiscard) { check_silent_try_discard(subject, mut out) }
+    if subject.visibility is Visibility.Public { check_std_naming(subject, allowed_mask, cfg.lexicon, mut out) }
+    let shared_perf_index = check_perf_rules(subject, allowed_mask, mut out)
+
+    let scan = ScanMask {
+        swallow: rule_on(allowed_mask, RuleId.EmptyCatchSwallow),
+        silent: rule_on(allowed_mask, RuleId.SilentCatch),
+        redundant_is: rule_on(allowed_mask, RuleId.RedundantIsBeforeMatch),
+        dup_match: rule_on(allowed_mask, RuleId.DuplicateMatchArm),
+        wildcard_enum: rule_on(allowed_mask, RuleId.WildcardEnumMatch) && path_rule_enabled(RuleId.WildcardEnumMatch, subject.path),
+        feat_other: rule_on(allowed_mask, RuleId.FeatureOther) && path_rule_enabled(RuleId.FeatureOther, subject.path),
+        want_sleep: rule_on(allowed_mask, RuleId.SleepInTest) && (subject.def.kind is blood.DefKind.Test),
+        blocking_sleep: rule_on(allowed_mask, RuleId.BlockingSleepInTask),
+        irrefutable_let_assert: rule_on(allowed_mask, RuleId.IrrefutableLetAssert),
+        diverging_binary: rule_on(allowed_mask, .DivergingBinaryOperand),
+    }
+
+    let (has_pres, locals_len) = match subject.presentation {
+        .Some(p) => (true, p.locals.len())
+        .None => (false, 0u64)
+    }
+    let expr_len = subject.def.exprs.len()
+    let fuel = if expr_len + 64u64 < MAX_LINT_DEPTH { expr_len + 64u64 } else { MAX_LINT_DEPTH }
+    let budget = lint_walk_budget(expr_len, subject.def.pats.len())
+
+    let need_quote_scan = has_copy_rules || check_dead_arena || check_hash_mul || check_perf_idioms_on
+    let need_flat = expr_len != 0 && (need_quote_scan || scan.swallow || scan.silent || scan.redundant_is || scan.dup_match || scan.wildcard_enum || scan.feat_other || scan.want_sleep || scan.blocking_sleep || scan.irrefutable_let_assert || scan.diverging_binary)
+    let ff = if need_flat {
+        run_flat_scan(subject, expr_len, scan, mut out)
+    } else {
+        FlatFlags { has_quote: false, has_sleep_call: false, has_task_sleep: false }
+    }
+    if ff.has_task_sleep { check_blocking_sleep_in_task(subject, mut out) }
+    let track_quote = need_quote_scan && ff.has_quote
+    let need_body_walk = has_body_rules || track_quote
+
+    let is_fn = false
+    let needs_body = false
+    let synthetic: Set<u32> = Set.new<u32>()
+    let cursor: u64 = 0
+    match subject.def.kind {
+        blood.DefKind.Fn { func } => {
+            is_fn = true
+            needs_body = !(func.intrinsic is Option.Some)
+            if check_bool && subject.visibility is Visibility.Public {
+                check_bool_param_flag_fn(subject, func, mut out)
+            }
+            if check_str_params && needs_body {
+                check_swappable_str_params_fn(subject, func, mut out)
+            }
+            if check_todo && func.todo is .Some(note) {
+                flag_finding(mut out, RuleId.TodoLeftInProd, subject.def_name, blood.Site.Whole,
+                    "`@todo(\"$note\")` left in non-test definition `${subject.label()}`",
+                    "finish the implementation and remove `@todo` before shipping")
+            }
+            if check_ambient { flag_ambient_libc_in(subject, func.services, mut out) }
+            if need_body_walk {
+                let frames: Vec<Frame> = []
+                walk_fn_body(subject, WalkBodyOpts { allowed_mask, track_quote, has_pres, locals_len }, mut cursor, func, mut budget, mut frames, mut synthetic, mut out)
+            }
+        }
+        blood.DefKind.Test { params, body, guard, .. } => {
+            needs_body = true
+            if need_body_walk {
+                let ctx = body_ctx(WalkBodyOpts { allowed_mask, track_quote, has_pres, locals_len }, 0u64, params.len())
+                cursor = params.len()
+                let frames: Vec<Frame> = []
+                walk_expr(subject, ctx, mut cursor, body, fuel, mut budget, mut frames, mut synthetic, mut out)
+                if guard is Option.Some(g) {
+                    frames.clear()
+                    walk_expr(subject, ctx, mut cursor, g, fuel, mut budget, mut frames, mut synthetic, mut out)
+                }
+            }
+            check_fake_test(subject, body, allowed_mask, ff.has_sleep_call, mut out)
+        }
+        blood.DefKind.Const { value, .. } => {
+            if need_body_walk {
+                let ctx = body_ctx(WalkBodyOpts { allowed_mask, track_quote, has_pres, locals_len }, 0u64, 0u64)
+                let frames: Vec<Frame> = []
+                walk_expr(subject, ctx, mut cursor, value, fuel, mut budget, mut frames, mut synthetic, mut out)
+            }
+        }
+        blood.DefKind.Impl { ops, .. } => {
+            needs_body = true
+            if check_todo { check_ops_todo(subject, ops, mut out) }
+            if need_body_walk {
+                let frames: Vec<Frame> = []
+                let slices = SliceWriteIndex {}
+                for op in ops {
+                    walk_fn_body_with(subject, WalkBodyOpts { allowed_mask, track_quote, has_pres, locals_len }, mut cursor, op.func, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                }
+            }
+        }
+        blood.DefKind.Layer { params, services, steps, ops, .. } => {
+            needs_body = true
+            if check_todo { check_ops_todo(subject, ops, mut out) }
+            if check_ambient { flag_ambient_libc_in(subject, services, mut out) }
+            if need_body_walk {
+                cursor = params.len()
+                let empty_ctx = body_ctx(WalkBodyOpts { allowed_mask, track_quote, has_pres, locals_len }, 0u64, 0u64)
+                let frames: Vec<Frame> = []
+                let slices = SliceWriteIndex {}
+                for step in steps {
+                    match step {
+                        blood.LayerStep.Let { state: st } => {
+                            walk_expr_with(subject, empty_ctx, mut cursor, st.value, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                            cursor = cursor + 1
+                        }
+                        blood.LayerStep.Cleanup { action, .. } => walk_expr_with(subject, empty_ctx, mut cursor, action, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                    }
+                }
+                for op in ops {
+                    walk_fn_body_with(subject, WalkBodyOpts { allowed_mask, track_quote, has_pres, locals_len }, mut cursor, op.func, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                }
+            }
+        }
+        blood.DefKind.Service { ops, defaults: .Some(methods), .. }
+        | blood.DefKind.Trait { ops, defaults: .Some(methods), .. } => {
+            needs_body = true
+            if need_body_walk {
+                let frames: Vec<Frame> = []
+                let slices = SliceWriteIndex {}
+                // Every declared op takes its formals in declaration order, bodied or not, as
+                // resolve numbers them (`pres_walk`).
+                for i in 0..ops.len() {
+                    let ctx = body_ctx(WalkBodyOpts { allowed_mask, track_quote, has_pres, locals_len }, cursor, ops[i].params.len())
+                    cursor = cursor + ops[i].params.len()
+                    if methods.body(i) is .Some(body) {
+                        frames.clear()
+                        walk_expr_with(subject, ctx, mut cursor, body, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                    }
+                }
+            }
+        }
+        blood.DefKind.Refined { .. } => { needs_body = true }
+        _ => ()
+    }
+
+    let has_synthetic = synthetic.len() != 0
+    if check_perf_idioms_on {
+        check_perf_idioms(subject, allowed_mask, has_synthetic, synthetic, mut shared_perf_index, mut out)
+    }
+    let cache_domains: Vec<CacheDomainSite> = if cfg.cache_keys {
+        check_cache_key_rules(subject, allowed_mask, fallback_slots, domain_mode, mut shared_perf_index, mut out)
+    } else {
+        []
+    }
+    let has_checked = match subject.checked {
+        .Some(checked) => {
+            if has_copy_rules {
+                let seen: Set<u32> = Set.new<u32>()
+                each_checked_cfg(checked, |g| {
+                    // Blockless graphs (e.g. layer `step_cfg` after `state_finish_steps`) judge
+                    // only `RedundantSelfCopy` and still recurse into their closures.
+                    check_cfg_copies_root_cfg(subject, allowed_mask, has_synthetic, synthetic, g, MAX_LINT_DEPTH, mut seen, mut out)
+                })
+            }
+            if check_dead_arena {
+                let arena_seen: Set<u32> = Set.new<u32>()
+                each_checked_cfg(checked, |g| {
+                    if g.blocks.rows.len() != 0 || g.closures.rows.len() != 0 {
+                        check_dead_provide_arena(subject, g, has_synthetic, synthetic, MAX_LINT_DEPTH, mut arena_seen, mut out)
+                    }
+                })
+            }
+            if check_unused_needs_on && is_fn && subject.sig is .Some(sig) {
+                check_unused_needs(subject, sig, checked, mut out)
+            }
+            if check_unused_fails_on && is_fn {
+                check_unused_fails(subject, checked, mut out)
+            }
+            if check_unused_pure_on {
+                check_unused_pure_result(subject, checked, mut out)
+            }
+            if check_hash_mul {
+                check_unchecked_hash_mul(subject, checked, has_synthetic, synthetic, mut out)
+            }
+            if check_redundant_wrap {
+                check_redundant_overflow_wrap(subject, checked, mut out)
+            }
+            if check_bare_interp {
+                check_bare_interp_access(subject, checked, mut shared_perf_index, mut out)
+            }
+            true
+        }
+        .None => false
+    }
+
+    if !intrinsic_only && subject.wiring is Wiring.TestOnly && rule_on(allowed_mask, RuleId.UnwiredExport) {
+        if unwired_finding_for(subject.def_name, subject.visibility, is_fn, subject.wiring) is .Some(value) {
+            LintReport.push(mut out, value)
+        }
+    }
+
+    let has_sig = match subject.sig {
+        .Some(sig) => {
+            if !is_fn && !needs_body && rule_on(allowed_mask, RuleId.UnmarkedCopy) && (intrinsic_only || !LintConfig.keeps_affine(cfg, subject.def_name)) {
+                check_unmarked_copy_sig(subject, sig, mut out)
+            }
+            if !is_fn && !needs_body && rule_on(allowed_mask, RuleId.LargeCopyStruct) {
+                check_large_copy_struct(subject, sig, mut out)
+            }
+            true
+        }
+        .None => false
+    }
+
+    report_sort_in_place(mut out)
+    (out, is_fn, has_sig && (!needs_body || has_checked), cache_domains)
+}
+
+/// Build the presentation-local lookup table for `def` using the shared lint step budget.
+priv fn lint_scoped_pres_locals(def: blood.Def) -> Option<blood.PresLocalTable> {
+    let total = def.exprs.len() + def.pats.len()
+    let limit = if total > 1_000_000 { 16_016_384 } else { total * 16 + 16_384 }
+    blood.scoped_pres_locals(def, MAX_LINT_DEPTH, limit)
+}
+
+/// Resolve the peeled index of `id` inside `types.nodes` without cloning `TyNode`.
+pub fn peel_sig_ty_idx(types: blood.Types, id: blood.TyId) -> Option<u64> {
+    let cur = id
+    let n = types.nodes.len()
+    loop (steps: u64 = 0) {
+        let idx = blood.Ordinal.index(cur)
+        if steps >= 16 || idx >= n { break Option<u64>.None }
+        match types.nodes[idx] {
+            blood.TyNode.View { elem } | blood.TyNode.Mut { elem } => { cur = elem; continue(steps + 1) }
+            _ => break Option<u64>.Some(idx)
+        }
+    }
+}
+
+/// Whether `id` peels to `std.meta.TyNode.Bool` without cloning `TyNode`.
+priv fn def_ty_is_bool(types: Vec<std.meta.TyNode>, id: std.meta.Ty) -> bool {
+    push_ty_peel(types, id) is .Some(idx) && types[idx] is std.meta.TyNode.Bool
+}
+
+/// Whether `label` names a dotted companion function (`fn Type.method`), whose `priv fn` form is
+/// file-local rather than shared across sibling files in the same namespace (`docs/style.md`).
+/// Uses parent-segment case (`snake_case` namespaces vs `UpperCamel` owners), since K2
+/// presentations store the full qualified name in `Presentation.name`.
+priv fn is_companion_fn(label: str) -> bool {
+    let leaf = leaf_start(label)
+    let (seg_start, seg_end) = sn_parent_segment(label, leaf)
+    seg_start < seg_end && std.text.is_ascii_upper(label.byte(seg_start))
+}
+
+/// Rule 1: `BoolParamFlag` — public function taking 2+ `bool` parameters.
+priv fn check_bool_param_flag_fn(subject: LintSubject, func: blood.DefFn, mut out: LintReport) {
+    if func.params.len() < 2 { return }
+    let bool_count: u64 = match subject.sig {
+        .Some(sig) => match sig.node {
+            blood.SigNode.Fn { params, .. } => {
+                if params.len() < 2 { return }
+                let n: u64 = 0
+                for p in params {
+                    if peel_sig_ty_idx(sig.types, p.ty) is .Some(idx) && sig.types.nodes[idx] is blood.TyNode.Bool {
+                        n = n + 1
+                    }
+                }
+                n
+            }
+            _ => 0
+        }
+        .None => {
+            let n: u64 = 0
+            for p in func.params {
+                let pty = match p.binder { std.meta.Binder.View { ty } | std.meta.Binder.Mut { ty } | std.meta.Binder.Move { ty } => ty }
+                if def_ty_is_bool(subject.def.types, pty) { n = n + 1 }
+            }
+            n
+        }
+    }
+    if bool_count >= 2 {
+        let label = subject.label()
+        let hint = if is_companion_fn(label) {
+            "group the flags into a named struct or an enum that makes invalid combinations unrepresentable, or move a same-namespace helper to a free `priv fn` (`priv fn` on a method is file-local)"
+        } else {
+            "mark a same-namespace internal helper `priv fn`, or group the flags into a named struct or an enum that makes invalid combinations unrepresentable"
+        }
+        flag_finding(mut out, RuleId.BoolParamFlag, subject.def_name, blood.Site.Whole,
+            "public function `$label` takes $bool_count `bool` parameters (bare `fn` without `priv` is public API); multiple boolean flags are easy to transpose at call sites",
+            hint)
+    }
+}
+
+/// Whether `origin` is a sealed `std.ffi` pointer or callback-context handle (`std.ffi.Ptr`,
+/// `std.ffi.MutPtr`, `std.ffi.CFn`, or `std.ffi.Ctx`).
+@inline
+priv fn is_ffi_handle_origin(origin: blood.NominalOrigin) -> bool {
+    blood.check.is_foreign_ptr_origin(origin) || origin == blood.STD_FFI_CTX_ORIGIN
+}
+
+/// Key for one compound `TyNode` inside `home`'s `blood.Types` table (`std.u32.MAX` for the root
+/// declaration, otherwise a dependency row in `blood.Sigs`).
+@derive(Copy, Eq, std.Hash)
+priv struct FfiTyKey {
+    priv home: u32
+    priv idx: u64
+}
+
+/// Visited nominal rows and verified handle-free compound `(home, TyId)` nodes for one
+/// [[check_unmarked_copy_sig]] walk, keeping shared `Sig.types` DAGs linear.
+priv struct FfiHandleSeen {
+    priv rows: Set<u32>
+    priv clean_tys: Set<FfiTyKey>
+}
+
+/// Whether `ty` (in `types`, resolving nominal slots from `home` in `env`, or `std.u32.MAX` for
+/// the root declaration) holds a `std.ffi.{Ptr,MutPtr,CFn,Ctx}` value directly or through tuples,
+/// fixed-size arrays, type arguments, or nested nominal fields. Borrowed views, slices, and
+/// function/closure types are not descended into. Reaching the depth cap (32) returns `true` so
+/// deeply nested or cyclic types conservatively suppress the advice. Finished handle-free compound
+/// `(home, TyId)` nodes are recorded in `seen.clean_tys` (leaves are skipped to avoid allocating on
+/// plain structs; cycles are not inserted before finishing, so they still hit the depth cap).
+priv fn ty_has_ffi_handle(
+    env: blood.Sigs,
+    home: u32,
+    types: blood.Types,
+    ty: blood.TyId,
+    mut seen: FfiHandleSeen,
+    depth: u64,
+) -> bool {
+    if depth >= 32u64 { return true }
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return false }
+    let compound = types.nodes[idx] is .Array | .Tuple | .Named | .Variant
+    let key = FfiTyKey { home, idx }
+    if compound && seen.clean_tys.contains(key) { return false }
+    let found = match types.nodes[idx] {
+        .Array { elem, .. } => ty_has_ffi_handle(env, home, types, elem, mut seen, depth + 1u64)
+        .Tuple { items } => {
+            for item in items {
+                if ty_has_ffi_handle(env, home, types, item, mut seen, depth + 1u64) { return true }
+            }
+            false
+        }
+        .Named { slot, args } => {
+            for a in args {
+                if ty_has_ffi_handle(env, home, types, a, mut seen, depth + 1u64) { return true }
+            }
+            match blood.row_from(env, home, slot) {
+                .Some(row) => row_has_ffi_handle(env, row, mut seen, depth + 1u64)
+                .None => false
+            }
+        }
+        .Variant { slot, .. } => match blood.row_from(env, home, slot) {
+            .Some(row) => row_has_ffi_handle(env, row, mut seen, depth + 1u64)
+            .None => false
+        }
+        .Unit | .Never | .Bool | .Int | .Float | .Str | .Infer | .Param
+        | .View | .Mut | .Slice | .Buf | .Simd | .Fn | .Closure => false
+    }
+    if compound && !found { let _ = seen.clean_tys.insert(key) }
+    found
+}
+
+priv fn node_has_ffi_handle(
+    env: blood.Sigs,
+    home: u32,
+    types: blood.Types,
+    node: blood.SigNode,
+    mut seen: FfiHandleSeen,
+    depth: u64,
+) -> bool {
+    match node {
+        .Struct { fields, .. } => fields_have_ffi_handle(env, home, types, fields, mut seen, depth)
+        .Enum { variants, .. } => {
+            for v in variants {
+                if fields_have_ffi_handle(env, home, types, v.fields, mut seen, depth) { return true }
+            }
+            false
+        }
+        .Refined { base, .. } => ty_has_ffi_handle(env, home, types, base, mut seen, depth)
+        .Fn | .Const | .Test | .Service | .Layer | .Trait | .Impl | .Bundle => false
+    }
+}
+
+priv fn row_has_ffi_handle(env: blood.Sigs, row: u32, mut seen: FfiHandleSeen, depth: u64) -> bool {
+    if depth >= 32u64 { return true }
+    if row == std.u32.MAX || row.to_u64() >= env.sig_count() || !seen.rows.insert(row) { return false }
+    let sig = env.sig_view(row.to_u64())
+    if sig.node is .Struct { origin, .. } && is_ffi_handle_origin(origin) { return true }
+    node_has_ffi_handle(env, row, sig.types, sig.node, mut seen, depth + 1u64)
+}
+
+priv fn fields_have_ffi_handle(
+    env: blood.Sigs,
+    home: u32,
+    types: blood.Types,
+    fields: Vec<blood.SigField>,
+    mut seen: FfiHandleSeen,
+    depth: u64,
+) -> bool {
+    for f in fields {
+        if ty_has_ffi_handle(env, home, types, f.ty, mut seen, depth) { return true }
+    }
+    false
+}
+
+priv fn check_unmarked_copy_sig(subject: LintSubject, sig: blood.Sig, mut out: LintReport) {
+    let is_struct = match sig.node {
+        blood.SigNode.Struct { interior_mut, .. } => {
+            // An `@interior_mut` struct must never be `copy`: a bitwise copy of a live cell is a
+            // second cell, so advising `copy` here would be the bug this rule exists to prevent.
+            if interior_mut { return }
+            true
+        }
+        blood.SigNode.Enum { .. } => false
+        _ => return
+    }
+    if !blood.check.sig_copy_ready(subject.def, subject.env, sig.types, sig.node) { return }
+    // Skip types holding raw FFI pointer or callback-context handles: they commonly wrap an owned
+    // foreign resource and must opt into `@derive(Copy)` explicitly.
+    let seen = FfiHandleSeen { rows: Set.new<u32>(), clean_tys: Set.new<FfiTyKey>() }
+    if node_has_ffi_handle(subject.env, std.u32.MAX, sig.types, sig.node, mut seen, 0u64) { return }
+    // Do not offer `@derive(Copy)` when layout is unavailable (missing transitive signature or
+    // trait-bound row, or layout overflow) or above the 64-byte Copy limit (at `()` for generics).
+    let .Some(bytes) = nominal_erased_layout_bytes(sig, subject.env) else { return }
+    if bytes > LARGE_COPY_STRUCT_MAX_BYTES { return }
+    let word = if is_struct { "struct" } else { "enum" }
+    flag_finding(mut out, RuleId.UnmarkedCopy, subject.def_name, blood.Site.Whole, "`$word` holds only values that copy, and is not declared `@derive(Copy)`",
+        "add `@derive(Copy)` if copying is intended; to keep it move-only, use `linear $word` (must be consumed) or list `${subject.label()}` under `\"affine\"` in `blood-lint.json`")
+}
+
+/// Whether `path` is inside `prefix` (any leading `./` segments aside), and no test file. Zero alloc.
+priv fn lint_under(path: str, prefix: str) -> bool {
+    let off: u64 = path_strip_dot_slash(path)
+    str_starts_with_at(path, off, prefix) && !uw_is_test_file_at(path, off)
+}
+
+/// Whether `e` unconditionally exits control flow without yielding a value.
+/// Reuses `push_expr_diverges` so `?` (`Propagate`) stays non-diverging.
+priv fn operand_diverges(subject: LintSubject, e: std.meta.Expr) -> bool {
+    push_expr_diverges(subject, e, 256) || expr_is_assert_false(subject.def.exprs, e)
+}
+
+/// Mark every expression on the direct fallback or left binary spine of a `??`.
+priv fn collect_coalesce_spines(exprs: Vec<std.meta.ExprNode>) -> Vec<bool> {
+    let n = exprs.len()
+    let seen = Vec.filled(n, false)
+    for node in exprs {
+        if node is .FailValue { on_fail: .Default { fallback }, .. } {
+            loop (cur: u64 = fallback.id) {
+                if cur >= n || seen[cur] { break }
+                seen[cur] = true
+                match exprs[cur] {
+                    .Binary { lhs, .. } => continue(lhs.id)
+                    _ => break
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// Warn when a binary operator has an operand that never yields a value.
+/// Short-circuiting `&&` and `||` only warn on a diverging left operand so
+/// `cond || (return false)` stays quiet.
+priv fn check_diverging_binary(
+    subject: LintSubject,
+    expr_id: u32,
+    op: std.meta.BinOp,
+    lhs: std.meta.Expr,
+    rhs: std.meta.Expr,
+    mut coalesce_spines: Option<Vec<bool>>,
+    mut out: LintReport,
+) {
+    let left_diverges = operand_diverges(subject, lhs)
+    let right_diverges = !left_diverges && !(op is .And | .Or) && operand_diverges(subject, rhs)
+    if !left_diverges && !right_diverges { return }
+    let on_coalesce_spine = if left_diverges {
+        if coalesce_spines is .None {
+            coalesce_spines = .Some(collect_coalesce_spines(subject.def.exprs))
+        }
+        match coalesce_spines {
+            .Some(spines) => spines[expr_id.to_u64()]
+            .None => false
+        }
+    } else {
+        false
+    }
+    let (message, suggestion) = if on_coalesce_spine {
+        (
+            "binary operator binds tighter than `??` and its left operand never returns, so this operation never runs",
+            "parenthesize the `??` expression, such as `(a ?? return b) * c`, or remove the unreachable operation",
+        )
+    } else {
+        (
+            "binary operator has a diverging operand, so this operation never produces a value",
+            "remove the unreachable operation",
+        )
+    }
+    flag_finding(mut out, .DivergingBinaryOperand, subject.def_name, .Expr { id: expr_id }, message, suggestion)
+}
+
+/// One value a `match` or `try`/`catch` arm's pattern denotes. `classify_simple_pat` reads it once
+/// per alternative, so the pairwise check (a short match) and the seen-set check (a long one) both
+/// ask this value, and its spellings are the finding's text. A `U64` and a non-negative `I64` are
+/// one `Uint`; a fieldless variant carries the `key` it is seen by (its resolved definition
+/// reference — external slot, `SelfRef`, or mutual-group member — so distinct types sharing a leaf
+/// name never collide, leaving out-of-bounds or `Open` owners unclassified) and the `display` the
+/// arm writes, both short enough to stay inline text.
+priv enum SimplePat {
+    Wildcard,
+    Bool { value: bool },
+    Uint { value: u64 },
+    NegInt { value: i64 },
+    Text { value: str },
+    UnitVariant { key: str, display: str },
+    Const { key: str, display: str },
+}
+
+@derive(Copy)
+priv enum ArmContext { Match, Catch }
+
+@derive(Copy)
+priv enum BareOwner {
+    /// `try`/`catch` arms can name distinct error types and reject bare variants.
+    Forbidden,
+    /// `match` arms with no single resolved `PatNode.Variant` owner; bare variants share the
+    /// scrutinee's type and key as `vb:<name>`.
+    Unqualified,
+    /// `match` arms whose resolved `PatNode.Variant` patterns all share `owner`.
+    Resolved { owner: blood.DefRef },
+}
+
+@derive(Copy)
+priv enum BareOwnerScan { Empty, One { owner: blood.DefRef }, Conflict }
+
+priv fn def_ref_eq(a: blood.DefRef, b: blood.DefRef) -> bool {
+    match a {
+        blood.DefRef.External { slot: x } => b is blood.DefRef.External { slot: y } && x == y
+        blood.DefRef.SelfRef => b is blood.DefRef.SelfRef
+        blood.DefRef.Member { index: x } => b is blood.DefRef.Member { index: y } && x == y
+        blood.DefRef.Open => false
+    }
+}
+
+priv fn def_ref_key(r: blood.DefRef) -> Option<str> {
+    match r {
+        blood.DefRef.External { slot } => .Some("e:${slot.to_u64()}")
+        blood.DefRef.SelfRef => .Some("s")
+        blood.DefRef.Member { index } => .Some("m:${index}")
+        blood.DefRef.Open => .None
+    }
+}
+
+priv fn scan_bare_owner(
+    subject: LintSubject,
+    p: std.meta.Pat,
+    fuel: u64,
+    mut budget: u64,
+    mut state: BareOwnerScan,
+) {
+    if state is BareOwnerScan.Conflict || fuel == 0 || budget == 0 || p.id >= subject.def.pats.len() { return }
+    budget -= 1
+    match subject.def.pats[p.id] {
+        std.meta.PatNode.Variant { ty, .. } => {
+            if ty.id >= subject.def.refs.len() { return }
+            let r = subject.def.refs[ty.id]
+            if r is blood.DefRef.Open { return }
+            match state {
+                BareOwnerScan.Empty => state = BareOwnerScan.One { owner: r }
+                BareOwnerScan.One { owner } => if !def_ref_eq(owner, r) { state = BareOwnerScan.Conflict }
+                BareOwnerScan.Conflict => ()
+            }
+        }
+        std.meta.PatNode.Or { alts } => {
+            for alt in alts {
+                if state is BareOwnerScan.Conflict || budget == 0 { break }
+                scan_bare_owner(subject, alt, fuel - 1, mut budget, mut state)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Resolve the single enum owner shared by `arms` in a `match` so `Color.Red` and bare `.Red` /
+/// `Red` share one key without conflating distinct owners in an ill-typed parsed `match`.
+priv fn match_bare_owner(subject: LintSubject, arms: Vec<std.meta.MatchArm>) -> BareOwner {
+    let budget = lint_walk_budget(0, subject.def.pats.len())
+    let state = BareOwnerScan.Empty
+    for arm in arms {
+        if state is BareOwnerScan.Conflict || budget == 0 { break }
+        scan_bare_owner(subject, arm.pat, MAX_LINT_DEPTH, mut budget, mut state)
+    }
+    match state {
+        BareOwnerScan.One { owner } => BareOwner.Resolved { owner }
+        BareOwnerScan.Empty | BareOwnerScan.Conflict => BareOwner.Unqualified
+    }
+}
+
+priv fn classify_signed_pat(value: i64) -> SimplePat {
+    if value >= 0i64 { SimplePat.Uint { value: value.to_u64() } } else { SimplePat.NegInt { value } }
+}
+
+/// One `std.meta.Literal` as a comparable `SimplePat`, or `None` for uncomparable or out-of-range
+/// forms (floats, unit, `Char`, or unsuffixed integers outside `i64.MIN..=u64.MAX`).
+priv fn classify_simple_lit(lit: std.meta.Literal) -> Option<SimplePat> {
+    match lit {
+        std.meta.Literal.Bool { value } => Option<SimplePat>.Some(SimplePat.Bool { value })
+        std.meta.Literal.U8 { value } => Option<SimplePat>.Some(SimplePat.Uint { value: value.to_u64() })
+        std.meta.Literal.U16 { value } => Option<SimplePat>.Some(SimplePat.Uint { value: value.to_u64() })
+        std.meta.Literal.U32 { value } => Option<SimplePat>.Some(SimplePat.Uint { value: value.to_u64() })
+        std.meta.Literal.U64 { value } => Option<SimplePat>.Some(SimplePat.Uint { value })
+        std.meta.Literal.I8 { value } => Option<SimplePat>.Some(classify_signed_pat(value.to_i64()))
+        std.meta.Literal.I16 { value } => Option<SimplePat>.Some(classify_signed_pat(value.to_i64()))
+        std.meta.Literal.I32 { value } => Option<SimplePat>.Some(classify_signed_pat(value.to_i64()))
+        std.meta.Literal.I64 { value } => Option<SimplePat>.Some(classify_signed_pat(value))
+        std.meta.Literal.Int { high, low } => {
+            if high == 0i64 { Option<SimplePat>.Some(SimplePat.Uint { value: low }) }
+            else if high == -1i64 && low >= 9223372036854775808u64 { Option<SimplePat>.Some(SimplePat.NegInt { value: low.to_i64() }) }
+            else { Option<SimplePat>.None }
+        }
+        std.meta.Literal.Str { value } => Option<SimplePat>.Some(SimplePat.Text { value: value.clone() })
+        _ => Option<SimplePat>.None
+    }
+}
+
+/// The one `PatNode` switch: `p` as a comparable value, or `None` when two arms cannot repeat it.
+priv fn classify_simple_pat(subject: LintSubject, p: std.meta.Pat, bare_owner: BareOwner) -> Option<SimplePat> {
+    if p.id >= subject.def.pats.len() { return Option<SimplePat>.None }
+    match subject.def.pats[p.id] {
+        std.meta.PatNode.Wildcard => Option<SimplePat>.Some(SimplePat.Wildcard)
+        std.meta.PatNode.Lit { lit } => classify_simple_lit(lit)
+        std.meta.PatNode.Bool { value } => Option<SimplePat>.Some(SimplePat.Bool { value })
+        std.meta.PatNode.U64 { value } => Option<SimplePat>.Some(SimplePat.Uint { value })
+        std.meta.PatNode.I64 { value } => Option<SimplePat>.Some(classify_signed_pat(value))
+        std.meta.PatNode.Str { value } => Option<SimplePat>.Some(SimplePat.Text { value: value.clone() })
+        std.meta.PatNode.Variant { ty, variant, fields } => {
+            if fields.len() != 0 || ty.id >= subject.def.refs.len() { return .None }
+            let r = subject.def.refs[ty.id]
+            let .Some(owner_key) = def_ref_key(r) else { return .None }
+            let display = match r {
+                blood.DefRef.External { slot } => {
+                    let at = slot.to_u64()
+                    match subject.presentation {
+                        .Some(pres) if at < pres.slots.len() && pres.slots[at] != "" => {
+                            let leaf = lm_leaf(pres.slots[at])
+                            "${leaf}.${variant}"
+                        }
+                        _ => ".${variant}"
+                    }
+                }
+                blood.DefRef.SelfRef => "Self.${variant}"
+                blood.DefRef.Member | blood.DefRef.Open => ".${variant}"
+            }
+            .Some(SimplePat.UnitVariant { key: "v${owner_key}.${variant}", display })
+        }
+        std.meta.PatNode.Bare { name } => {
+            let key = match bare_owner {
+                BareOwner.Forbidden => return .None
+                BareOwner.Unqualified => "vb:${name}"
+                BareOwner.Resolved { owner } => match def_ref_key(owner) {
+                    .Some(owner_key) => "v${owner_key}.${name}"
+                    .None => "vb:${name}"
+                }
+            }
+            .Some(SimplePat.UnitVariant { key, display: ".${name}" })
+        }
+        std.meta.PatNode.Const { ty, name } => {
+            if ty.id >= subject.def.refs.len() { return .None }
+            let .Some(owner_key) = def_ref_key(subject.def.refs[ty.id]) else { return .None }
+            .Some(SimplePat.Const { key: "c${owner_key}", display: name.clone() })
+        }
+        _ => Option<SimplePat>.None
+    }
+}
+
+/// Whether `a` and `b` denote the same pattern, ignoring spelling differences in `display`
+/// (such as `Color.Red` vs `.Red`, or `K` vs `demo.K`).
+priv fn simple_pat_eq(a: SimplePat, b: SimplePat) -> bool {
+    match a {
+        SimplePat.Wildcard => b is SimplePat.Wildcard
+        SimplePat.Bool { value: x } => b is SimplePat.Bool { value: y } && x == y
+        SimplePat.Uint { value: x } => b is SimplePat.Uint { value: y } && x == y
+        SimplePat.NegInt { value: x } => b is SimplePat.NegInt { value: y } && x == y
+        SimplePat.Text { value: x } => b is SimplePat.Text { value: y } && x == y
+        SimplePat.UnitVariant { key: x, .. } => b is SimplePat.UnitVariant { key: y, .. } && x == y
+        SimplePat.Const { key: x, .. } => b is SimplePat.Const { key: y, .. } && x == y
+    }
+}
+
+/// The canonical key of `p`: two arms of one `match` share a key exactly when `simple_pat_eq` says
+/// their patterns are one value.
+priv fn simple_pat_key(p: SimplePat) -> str {
+    match p {
+        SimplePat.Wildcard => "w"
+        SimplePat.Bool { value } => if value { "b:1" } else { "b:0" }
+        SimplePat.Uint { value } => "n:$value"
+        SimplePat.NegInt { value } => "i:$value"
+        SimplePat.Text { value } => "s:$value"
+        SimplePat.UnitVariant { key, .. } | SimplePat.Const { key, .. } => key.clone()
+    }
+}
+
+/// The spelling a finding shows: the pattern as the arm writes it.
+priv fn simple_pat_display(p: SimplePat) -> str {
+    match p {
+        SimplePat.Wildcard => "_"
+        SimplePat.Bool { value } => if value { "true" } else { "false" }
+        SimplePat.Uint { value } => "$value"
+        SimplePat.NegInt { value } => "$value"
+        SimplePat.Text { value } => "\"$value\""
+        SimplePat.UnitVariant { display, .. } | SimplePat.Const { display, .. } => display.clone()
+    }
+}
+
+/// Collect every simply classified alternative of `p`, setting `complete` to `false` whenever an
+/// alternative is unclassifiable, empty, or cut short by `fuel` or `budget` so nested or cyclic
+/// pattern arenas stay bounded and partial arms are never treated as wholly covered.
+priv fn collect_simple_pats(subject: LintSubject, p: std.meta.Pat, bare_owner: BareOwner, fuel: u64, mut budget: u64, mut out: Vec<SimplePat>, mut complete: bool) {
+    if fuel == 0u64 || budget == 0u64 || p.id >= subject.def.pats.len() {
+        complete = false
+        return
+    }
+    budget = budget - 1u64
+    match subject.def.pats[p.id] {
+        std.meta.PatNode.Or { alts } => {
+            if alts.len() == 0 {
+                complete = false
+                return
+            }
+            for alt in alts {
+                if budget == 0u64 {
+                    complete = false
+                    break ()
+                }
+                collect_simple_pats(subject, alt, bare_owner, fuel - 1u64, mut budget, mut out, mut complete)
+            }
+        }
+        _ => {
+            if classify_simple_pat(subject, p, bare_owner) is .Some(sp) { out.push(move sp) } else { complete = false }
+        }
+    }
+}
+
+/// All simply classified alternatives of `arm`, plus whether every branch was classified without
+/// hitting a walk bound. A guarded arm is left untouched (empty).
+priv fn simple_arm_pats(subject: LintSubject, arm: std.meta.MatchArm, bare_owner: BareOwner) -> (Vec<SimplePat>, bool) {
+    let out: Vec<SimplePat> = []
+    if arm.has_guard || arm.pat.id >= subject.def.pats.len() { return (out, false) }
+    let complete = true
+    match subject.def.pats[arm.pat.id] {
+        std.meta.PatNode.Or { .. } => {
+            let budget = lint_walk_budget(0u64, subject.def.pats.len())
+            collect_simple_pats(subject, arm.pat, bare_owner, MAX_LINT_DEPTH, mut budget, mut out, mut complete)
+        }
+        _ => {
+            if classify_simple_pat(subject, arm.pat, bare_owner) is .Some(sp) { out.push(move sp) } else { complete = false }
+        }
+    }
+    (out, complete)
+}
+
+@derive(Copy)
+priv enum DupArmKind { WholeArm, Partial, WithinArm }
+
+@derive(Copy)
+priv enum DupFirst { None, Earlier { at: u64 }, Within { at: u64 } }
+
+@derive(Copy)
+priv struct DupScan { priv first: DupFirst, priv has_new: bool }
+
+priv fn dup_scan_record(mut scan: DupScan, at: u64, from_earlier: bool) {
+    if scan.first is DupFirst.None {
+        scan.first = if from_earlier { DupFirst.Earlier { at } } else { DupFirst.Within { at } }
+    }
+}
+
+/// Report `arm` as repeating pattern `p` (spelled as the arm writes it): suggest deleting the whole
+/// arm only when every branch of `arm` was already covered by earlier unguarded arms.
+priv fn report_duplicate_arm(subject: LintSubject, arm: std.meta.MatchArm, p: SimplePat, kind: DupArmKind, mut out: LintReport) {
+    let key = simple_pat_display(p)
+    let site = blood.Site.Expr { id: arm.body.id.to_u32() }
+    match kind {
+        DupArmKind.WholeArm => flag_finding(mut out, RuleId.DuplicateMatchArm, subject.def_name, site,
+            "match arm repeats pattern `$key`; the earlier arm always wins",
+            "delete the arm, or narrow its pattern or give it a guard")
+        DupArmKind.Partial => flag_finding(mut out, RuleId.DuplicateMatchArm, subject.def_name, site,
+            "match arm repeats pattern `$key`; the earlier arm always wins",
+            "remove the duplicate pattern from this arm")
+        DupArmKind.WithinArm => flag_finding(mut out, RuleId.DuplicateMatchArm, subject.def_name, site,
+            "match arm repeats pattern `$key` within the same arm",
+            "remove the duplicate pattern from this arm")
+    }
+}
+
+priv fn dup_scan_report(subject: LintSubject, arm: std.meta.MatchArm, cur: Vec<SimplePat>, complete: bool, scan: DupScan, mut out: LintReport) {
+    match scan.first {
+        DupFirst.None => ()
+        DupFirst.Earlier { at } => {
+            let kind = if !scan.has_new && complete { DupArmKind.WholeArm } else { DupArmKind.Partial }
+            report_duplicate_arm(subject, arm, cur[at], kind, mut out)
+        }
+        DupFirst.Within { at } => {
+            report_duplicate_arm(subject, arm, cur[at], DupArmKind.WithinArm, mut out)
+        }
+    }
+}
+
+/// Rule 16: two unguarded arms of one `match` or `try`/`catch` with the same simple pattern
+/// (including inside `|` alternatives), or an unguarded arm repeating an alternative within itself.
+priv fn check_match_duplicates(subject: LintSubject, arms: Vec<std.meta.MatchArm>, ctx: ArmContext, mut out: LintReport) {
+    let n = arms.len()
+    if n == 0 { return }
+    if n == 1u64 {
+        let p = arms[0].pat
+        if arms[0].has_guard || p.id >= subject.def.pats.len() { return }
+        if !(subject.def.pats[p.id] is std.meta.PatNode.Or { .. }) { return }
+    }
+    let bare_owner = match ctx {
+        ArmContext.Match => match_bare_owner(subject, arms)
+        ArmContext.Catch => BareOwner.Forbidden
+    }
+    if n <= 12u64 {
+        // A short match compares classified alternatives pairwise without a seen-map.
+        let prev: Vec<SimplePat> = []
+        for a in 0..n {
+            let (cur, complete) = simple_arm_pats(subject, arms[a], bare_owner)
+            let m = cur.len()
+            if m == 0 { continue }
+            let scan = DupScan { first: DupFirst.None, has_new: false }
+            for i in 0..m {
+                let in_prev = for bp in prev { if simple_pat_eq(cur[i], bp) { break true } } else { false }
+                if in_prev {
+                    dup_scan_record(mut scan, i, true)
+                } else {
+                    let in_arm = for j in 0..i { if simple_pat_eq(cur[i], cur[j]) { break true } } else { false }
+                    if in_arm { dup_scan_record(mut scan, i, false) } else { scan.has_new = true }
+                }
+                if !(scan.first is DupFirst.None) && scan.has_new { break () }
+            }
+            dup_scan_report(subject, arms[a], cur, complete, scan, mut out)
+            if scan.has_new && a + 1u64 < n { prev.append_move(move cur) }
+        }
+        return
+    }
+    let seen: Map<str, u64> = Map.with_capacity<str, u64>(n)
+    for a in 0..n {
+        let (cur, complete) = simple_arm_pats(subject, arms[a], bare_owner)
+        let m = cur.len()
+        if m == 0 { continue }
+        let more_arms = a + 1u64 < n
+        if m == 1u64 {
+            let key = simple_pat_key(cur[0])
+            if seen.contains_str(key) {
+                let kind = if complete { DupArmKind.WholeArm } else { DupArmKind.Partial }
+                report_duplicate_arm(subject, arms[a], cur[0], kind, mut out)
+            } else if more_arms {
+                seen.insert(move key, a)
+            }
+            continue
+        }
+        let scan = DupScan { first: DupFirst.None, has_new: false }
+        for i in 0..m {
+            let key = simple_pat_key(cur[i])
+            match seen.lookup_str(key) {
+                .Some(first_arm) => dup_scan_record(mut scan, i, first_arm < a)
+                .None => {
+                    scan.has_new = true
+                    if more_arms || (scan.first is DupFirst.None && i + 1u64 < m) {
+                        seen.insert(move key, a)
+                    }
+                }
+            }
+            if !more_arms && !(scan.first is DupFirst.None) && (scan.has_new || !complete) { break () }
+        }
+        dup_scan_report(subject, arms[a], cur, complete, scan, mut out)
+    }
+}
+
+priv fn flag_ambient_libc_in(subject: LintSubject, services: Vec<std.meta.Def>, mut out: LintReport) {
+    for s in services {
+        if slot_leaf_eq(subject, s, "Libc") {
+            flag_finding(mut out, RuleId.AmbientLibc, subject.def_name, blood.Site.Whole,
+                "`needs { std.os.Libc }` puts this stage on the syscall boundary the store and terminal own",
+                "call the `std.sys` service this file needs instead of `std.os.Libc`")
+        }
+    }
+}

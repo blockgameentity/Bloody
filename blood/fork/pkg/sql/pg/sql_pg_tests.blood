@@ -1,0 +1,3148 @@
+/// Deterministic unit and in-memory end-to-end tests for `pkg/sql/pg` over `std.sim.SimNet`,
+/// `std.sim.SimPoll`, and `std.sim.SimClock` (zero external PostgreSQL daemon, zero OS sockets).
+namespace sql.pg
+
+// --- Wire-protocol helpers (matching `pkg/pg/conn_tests.blood`) ---
+
+priv fn srv_msg(tag: u8, body: [u8], mut out: Vec<u8>) {
+    out.push_byte(tag)
+    out.push_u32_be((body.len() + 4u64).to_u32())
+    out.push_bytes(body)
+}
+
+priv fn srv_auth_ok(mut out: Vec<u8>) {
+    srv_msg('R', [0u8, 0u8, 0u8, 0u8], mut out)
+}
+
+priv fn srv_key(pid: u32, key: u32, mut out: Vec<u8>) {
+    let b: Vec<u8> = []
+    b.push_u32_be(pid)
+    b.push_u32_be(key)
+    srv_msg('K', b.view_of(), mut out)
+}
+
+priv fn srv_ready(status: u8, mut out: Vec<u8>) {
+    srv_msg('Z', [status], mut out)
+}
+
+priv fn srv_cmd_complete(tag: str, mut out: Vec<u8>) {
+    let b: Vec<u8> = []
+    b.push_str(tag)
+    b.push_byte(0u8)
+    srv_msg('C', b.view_of(), mut out)
+}
+
+priv fn srv_err(code: str, msg: str, detail: str, constraint: str, position: u32, mut out: Vec<u8>) {
+    let b: Vec<u8> = []
+    b.push_byte('V')
+    b.push_str("ERROR")
+    b.push_byte(0u8)
+    b.push_byte('C')
+    b.push_str(code)
+    b.push_byte(0u8)
+    b.push_byte('M')
+    b.push_str(msg)
+    b.push_byte(0u8)
+    if detail.len() > 0u64 {
+        b.push_byte('D')
+        b.push_str(detail)
+        b.push_byte(0u8)
+    }
+    if constraint.len() > 0u64 {
+        b.push_byte('n')
+        b.push_str(constraint)
+        b.push_byte(0u8)
+    }
+    if position > 0u32 {
+        b.push_byte('P')
+        b.push_str(std.text.show(position))
+        b.push_byte(0u8)
+    }
+    b.push_byte(0u8)
+    srv_msg('E', b.view_of(), mut out)
+}
+
+priv struct MockCol {
+    priv name: str,
+    priv oid: u32,
+}
+
+priv struct MockResultSpec {
+    priv cols: Vec<MockCol>,
+    priv rows: Vec<Vec<Option<str>>>,
+    priv tag: str,
+}
+
+priv fn srv_result(spec: MockResultSpec, mut out: Vec<u8>) {
+    let ncols: u64 = spec.cols.len()
+    if ncols > 0u64 {
+        let rd: Vec<u8> = []
+        rd.push_u16_be(ncols.to_u16())
+        for i in 0u64..ncols {
+            rd.push_str(spec.cols[i].name)
+            rd.push_byte(0u8)
+            rd.push_u32_be(0u32)
+            rd.push_u16_be((i + 1u64).to_u16())
+            rd.push_u32_be(spec.cols[i].oid)
+            rd.push_u16_be(0xffffu16)
+            rd.push_u32_be(0xffff_ffffu32)
+            rd.push_u16_be(0u16)
+        }
+        srv_msg('T', rd.view_of(), mut out)
+    }
+    for r in 0u64..spec.rows.len() {
+        let row: Vec<Option<str>> = spec.rows[r].clone()
+        let dr: Vec<u8> = []
+        dr.push_u16_be(row.len().to_u16())
+        for c in 0u64..row.len() {
+            match row[c] {
+                .None => dr.push_u32_be(0xffff_ffffu32),
+                .Some(s) => {
+                    dr.push_u32_be(s.len().to_u32())
+                    dr.push_str(s)
+                }
+            }
+        }
+        srv_msg('D', dr.view_of(), mut out)
+    }
+    srv_cmd_complete(spec.tag, mut out)
+}
+
+priv fn srv_one_col_row(name: str, oid: u32, val: Option<str>, tag: str, mut out: Vec<u8>) {
+    let spec: MockResultSpec = MockResultSpec {
+        cols: [MockCol { name: name.clone(), oid }],
+        rows: [[val.clone()]],
+        tag: tag.clone(),
+    }
+    srv_result(spec, mut out)
+}
+
+priv fn read_u16_be_raw(buf: [u8], mut pos: u64) -> u16 {
+    let hi: u16 = buf[pos].to_u16()
+    let lo: u16 = buf[pos + 1u64].to_u16()
+    pos += 2u64
+    (hi << 8u16) | lo
+}
+
+priv fn read_u32_be_raw(buf: [u8], mut pos: u64) -> u32 {
+    let b0: u32 = buf[pos].to_u32()
+    let b1: u32 = buf[pos + 1u64].to_u32()
+    let b2: u32 = buf[pos + 2u64].to_u32()
+    let b3: u32 = buf[pos + 3u64].to_u32()
+    pos += 4u64
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+priv fn read_cstr_raw(buf: [u8], mut pos: u64) -> str {
+    let start: u64 = pos
+    while pos < buf.len() && buf[pos] != 0u8 {
+        pos += 1u64
+    }
+    let s: str = std.bytes.to_str(buf[start..pos]) ?? ""
+    if pos < buf.len() { pos += 1u64 }
+    s
+}
+
+// --- Deterministic single-threaded mock PostgreSQL server layered over `SimNet` ---
+
+priv struct MockErrSpec {
+    priv code: str,
+    priv msg: str,
+    priv detail: str,
+    priv constraint: str,
+    priv position: u32,
+}
+
+priv struct MockBoundParam {
+    priv binary: bool,
+    priv val: Option<str>,
+}
+
+priv struct MockConn {
+    priv client_fd: i32,
+    priv server_fd: i32,
+    priv client_open: bool,
+    priv server_open: bool,
+    priv conn_id: u64,
+    priv started: bool,
+    priv rx: Vec<u8>,
+    priv tx_status: u8,
+    priv prepared: Map<str, str>,
+    priv prepared_oids: Map<str, Vec<u32>>,
+    priv unnamed_sql: str,
+    priv unnamed_oids: Vec<u32>,
+    priv portal_stmt: str,
+    priv portal_sql: str,
+    priv in_pipeline_abort: bool,
+}
+
+priv struct MockPgState {
+    priv listener: i32,
+    priv port: u16,
+    priv next_conn_id: u64,
+    priv total_connects: u64,
+    priv total_closes: u64,
+    priv conns: Vec<MockConn>,
+    priv events: Vec<str>,
+    priv canned: Vec<MockResultSpec>,
+    priv canned_pos: u64,
+    priv next_err: Option<MockErrSpec>,
+    priv next_startup_err: Option<MockErrSpec>,
+    priv close_on_next_exec: bool,
+    priv advance_on_close_ns: u64,
+    priv commit_tag_override: str,
+    priv commit_err_stay_failed: bool,
+    priv commit_err_idle: bool,
+    priv rollback_err_once: bool,
+    priv last_parse_oids: Vec<u32>,
+    priv last_bound: Vec<MockBoundParam>,
+    priv hold_query_sql: str,
+    priv gate_timed_out: bool,
+    priv max_recv_chunk_conn: u64,
+    priv max_recv_chunk: u64,
+    priv reject_send_conn: u64,
+    priv rejected_sends: u64,
+}
+
+priv fn mock_find_conn(conns: Vec<MockConn>, cfd: i32) -> Option<u64> {
+    for i in 0u64..conns.len() {
+        if conns[i].client_open && conns[i].client_fd == cfd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mock_consume_prefix(mut v: Vec<u8>, n: u64) {
+    if n >= v.len() {
+        v.clear()
+        return
+    }
+    let rest: Vec<u8> = std.slice.to_vec(v.view_of()[n..])
+    v = move rest
+}
+
+priv fn mock_run_sql_reply(
+    mut st: MockPgState,
+    idx: u64,
+    sql_text: str,
+    want_desc: bool,
+    mut reply: Vec<u8>,
+) -> bool {
+    if st.commit_err_stay_failed && sql_text == "COMMIT" {
+        st.commit_err_stay_failed = false
+        st.conns[idx].tx_status = 'E'
+        srv_err("40001", "could not serialize access", "", "", 0u32, mut reply)
+        return true
+    }
+    if st.commit_err_idle && sql_text == "COMMIT" {
+        st.commit_err_idle = false
+        st.conns[idx].tx_status = 'I'
+        srv_err("23505", "deferred duplicate key value", "", "items_pkey", 0u32, mut reply)
+        return true
+    }
+    if st.rollback_err_once && sql_text == "ROLLBACK" {
+        st.rollback_err_once = false
+        st.conns[idx].tx_status = 'E'
+        srv_err("08006", "rollback failed", "", "", 0u32, mut reply)
+        return true
+    }
+    let err_opt: Option<MockErrSpec> = std.mem.replace<Option<MockErrSpec>>(mut st.next_err, .None)
+    if err_opt is .Some(es) {
+        if st.conns[idx].tx_status == 'T' {
+            st.conns[idx].tx_status = 'E'
+        }
+        srv_err(es.code, es.msg, es.detail, es.constraint, es.position, mut reply)
+        return true
+    }
+    if std.text.starts_with(sql_text, "BEGIN") {
+        st.conns[idx].tx_status = 'T'
+        srv_cmd_complete("BEGIN", mut reply)
+        return false
+    }
+    if sql_text == "COMMIT" {
+        let was_failed: bool = st.conns[idx].tx_status == 'E'
+        st.conns[idx].tx_status = 'I'
+        if st.commit_tag_override.len() > 0u64 {
+            let tag: str = std.mem.replace<str>(mut st.commit_tag_override, "")
+            srv_cmd_complete(tag, mut reply)
+        } else if was_failed {
+            srv_cmd_complete("ROLLBACK", mut reply)
+        } else {
+            srv_cmd_complete("COMMIT", mut reply)
+        }
+        return false
+    }
+    if std.text.starts_with(sql_text, "ROLLBACK TO SAVEPOINT ") {
+        if st.conns[idx].tx_status == 'E' {
+            st.conns[idx].tx_status = 'T'
+        }
+        srv_cmd_complete("ROLLBACK", mut reply)
+        return false
+    }
+    if sql_text == "ROLLBACK" {
+        st.conns[idx].tx_status = 'I'
+        srv_cmd_complete("ROLLBACK", mut reply)
+        return false
+    }
+    if std.text.starts_with(sql_text, "NOTIFY ") {
+        srv_cmd_complete("NOTIFY", mut reply)
+        return false
+    }
+    if st.conns[idx].tx_status == 'E' {
+        srv_err("25P02", "current transaction is aborted", "", "", 0u32, mut reply)
+        return true
+    }
+    if std.text.starts_with(sql_text, "SAVEPOINT ") {
+        srv_cmd_complete("SAVEPOINT", mut reply)
+        return false
+    }
+    if std.text.starts_with(sql_text, "RELEASE SAVEPOINT ") {
+        srv_cmd_complete("RELEASE", mut reply)
+        return false
+    }
+
+    if st.canned_pos < st.canned.len() {
+        let spec: MockResultSpec = st.canned[st.canned_pos].clone()
+        st.canned_pos += 1u64
+        if want_desc {
+            srv_result(spec, mut reply)
+        } else {
+            srv_cmd_complete(spec.tag, mut reply)
+        }
+        return false
+    }
+    if sql_text == "SELECT conn_id" {
+        let cid: u64 = st.conns[idx].conn_id
+        if want_desc {
+            srv_one_col_row("conn_id", pg.INT8, .Some(std.text.show(cid)), "SELECT 1", mut reply)
+        } else {
+            srv_cmd_complete("SELECT 1", mut reply)
+        }
+        return false
+    }
+    if sql_text == "SELECT 1" {
+        if want_desc {
+            srv_one_col_row("one", pg.INT4, .Some("1"), "SELECT 1", mut reply)
+        } else {
+            srv_cmd_complete("SELECT 1", mut reply)
+        }
+        return false
+    }
+    if std.text.starts_with(sql_text, "INSERT") && !sql_text.contains("RETURNING") {
+        srv_cmd_complete("INSERT 0 1", mut reply)
+        return false
+    }
+    if std.text.starts_with(sql_text, "UPDATE") && !sql_text.contains("RETURNING") {
+        srv_cmd_complete("UPDATE 1", mut reply)
+        return false
+    }
+    if std.text.starts_with(sql_text, "DELETE") && !sql_text.contains("RETURNING") {
+        srv_cmd_complete("DELETE 1", mut reply)
+        return false
+    }
+    if want_desc {
+        srv_one_col_row("ok", pg.INT8, .Some("1"), "SELECT 1", mut reply)
+    } else {
+        srv_cmd_complete("OK", mut reply)
+    }
+    false
+}
+
+priv fn srv_rows_only(rows: Vec<Vec<Option<str>>>, tag: str, mut out: Vec<u8>) {
+    for r in 0u64..rows.len() {
+        let row: Vec<Option<str>> = rows[r].clone()
+        let dr: Vec<u8> = []
+        dr.push_u16_be(row.len().to_u16())
+        for c in 0u64..row.len() {
+            match row[c] {
+                .None => dr.push_u32_be(0xffff_ffffu32),
+                .Some(s) => {
+                    dr.push_u32_be(s.len().to_u32())
+                    dr.push_str(s)
+                }
+            }
+        }
+        srv_msg('D', dr.view_of(), mut out)
+    }
+    srv_cmd_complete(tag, mut out)
+}
+
+priv fn mock_run_exec_body(mut st: MockPgState, idx: u64, esql: str, mut reply: Vec<u8>) -> bool {
+    let err_opt: Option<MockErrSpec> = std.mem.replace<Option<MockErrSpec>>(mut st.next_err, .None)
+    if err_opt is .Some(es) {
+        if st.conns[idx].tx_status == 'T' {
+            st.conns[idx].tx_status = 'E'
+        }
+        srv_err(es.code, es.msg, es.detail, es.constraint, es.position, mut reply)
+        return true
+    }
+    if std.text.starts_with(esql, "BEGIN") {
+        st.conns[idx].tx_status = 'T'
+        srv_cmd_complete("BEGIN", mut reply)
+        return false
+    }
+    if esql == "COMMIT" {
+        st.conns[idx].tx_status = 'I'
+        srv_cmd_complete("COMMIT", mut reply)
+        return false
+    }
+    if std.text.starts_with(esql, "ROLLBACK TO SAVEPOINT ") {
+        if st.conns[idx].tx_status == 'E' { st.conns[idx].tx_status = 'T' }
+        srv_cmd_complete("ROLLBACK", mut reply)
+        return false
+    }
+    if esql == "ROLLBACK" {
+        st.conns[idx].tx_status = 'I'
+        srv_cmd_complete("ROLLBACK", mut reply)
+        return false
+    }
+    if st.conns[idx].tx_status == 'E' {
+        srv_err("25P02", "current transaction is aborted", "", "", 0u32, mut reply)
+        return true
+    }
+    if std.text.starts_with(esql, "SAVEPOINT ") {
+        srv_cmd_complete("SAVEPOINT", mut reply)
+        return false
+    }
+    if std.text.starts_with(esql, "RELEASE SAVEPOINT ") {
+        srv_cmd_complete("RELEASE", mut reply)
+        return false
+    }
+
+    if st.canned_pos < st.canned.len() {
+        let spec: MockResultSpec = st.canned[st.canned_pos].clone()
+        st.canned_pos += 1u64
+        srv_rows_only(spec.rows, spec.tag, mut reply)
+        return false
+    }
+    if esql == "SELECT conn_id" {
+        let cid: u64 = st.conns[idx].conn_id
+        srv_rows_only([[.Some(std.text.show(cid))]], "SELECT 1", mut reply)
+        return false
+    }
+    if esql == "SELECT 1" {
+        srv_rows_only([[.Some("1")]], "SELECT 1", mut reply)
+        return false
+    }
+    if std.text.starts_with(esql, "INSERT") && !esql.contains("RETURNING") {
+        srv_cmd_complete("INSERT 0 1", mut reply)
+        return false
+    }
+    if std.text.starts_with(esql, "UPDATE") && !esql.contains("RETURNING") {
+        srv_cmd_complete("UPDATE 1", mut reply)
+        return false
+    }
+    if std.text.starts_with(esql, "DELETE") && !esql.contains("RETURNING") {
+        srv_cmd_complete("DELETE 1", mut reply)
+        return false
+    }
+    srv_rows_only([[.Some("1")]], "SELECT 1", mut reply)
+    false
+}
+
+priv fn mock_process_rx(mut st: MockPgState, idx: u64) -> (Vec<u8>, bool, bool) {
+    let reply: Vec<u8> = []
+    let close_now: bool = false
+    let hit_gate: bool = false
+    let empty: [u8; 0] = []
+    while true {
+        let buf: [u8] = st.conns[idx].rx.view_of()
+        if !st.conns[idx].started {
+            if buf.len() < 4u64 { break }
+            let p0: u64 = 0u64
+            let slen: u64 = read_u32_be_raw(buf, mut p0).to_u64()
+            if buf.len() < slen { break }
+            mock_consume_prefix(mut st.conns[idx].rx, slen)
+            let serr_opt: Option<MockErrSpec> = std.mem.replace<Option<MockErrSpec>>(mut st.next_startup_err, .None)
+            if serr_opt is .Some(es) {
+                srv_err(es.code, es.msg, es.detail, es.constraint, es.position, mut reply)
+                close_now = true
+                break
+            }
+            st.conns[idx].started = true
+            let cid: u64 = st.conns[idx].conn_id
+            srv_auth_ok(mut reply)
+            srv_key(cid.to_u32(), 42u32, mut reply)
+            srv_ready('I', mut reply)
+            continue
+        }
+        if buf.len() < 5u64 { break }
+        let tag: u8 = buf[0u64]
+        let p0: u64 = 1u64
+        let flen: u64 = read_u32_be_raw(buf, mut p0).to_u64()
+        let total: u64 = flen + 1u64
+        if buf.len() < total { break }
+        let body: Vec<u8> = std.slice.to_vec(buf[5u64..total])
+        mock_consume_prefix(mut st.conns[idx].rx, total)
+        let cid: u64 = st.conns[idx].conn_id
+        let bv: [u8] = body.view_of()
+
+        if tag == 'X' {
+            st.events.push("TERMINATE:${cid}")
+            close_now = true
+            break
+        }
+        if st.conns[idx].in_pipeline_abort && tag != 'S' {
+            continue
+        }
+        if tag == 'Q' {
+            let pos: u64 = 0u64
+            let qsql: str = read_cstr_raw(bv, mut pos)
+            st.events.push("QUERY:${cid}:${qsql}")
+            if st.hold_query_sql.len() > 0u64 && st.hold_query_sql == qsql {
+                st.hold_query_sql = ""
+                hit_gate = true
+            }
+            if st.close_on_next_exec {
+                st.close_on_next_exec = false
+                close_now = true
+                break
+            }
+            let _ = mock_run_sql_reply(mut st, idx, qsql, true, mut reply)
+            let z: u8 = st.conns[idx].tx_status
+            srv_ready(z, mut reply)
+        } else if tag == 'P' {
+            let pos: u64 = 0u64
+            let name: str = read_cstr_raw(bv, mut pos)
+            let psql: str = read_cstr_raw(bv, mut pos)
+            let noids: u64 = read_u16_be_raw(bv, mut pos).to_u64()
+            let oids: Vec<u32> = Vec.with_capacity<u32>(noids)
+            for _ in 0u64..noids {
+                oids.push(read_u32_be_raw(bv, mut pos))
+            }
+            st.last_parse_oids = oids.clone()
+            st.events.push("PARSE:${cid}:${name}:${psql}")
+            if name.len() == 0u64 {
+                st.conns[idx].unnamed_sql = psql
+                st.conns[idx].unnamed_oids = move oids
+            } else {
+                st.conns[idx].prepared.insert(name.clone(), psql)
+                st.conns[idx].prepared_oids.insert(name, move oids)
+            }
+            srv_msg('1', empty, mut reply)
+        } else if tag == 'B' {
+            let pos: u64 = 0u64
+            let _portal: str = read_cstr_raw(bv, mut pos)
+            let sname: str = read_cstr_raw(bv, mut pos)
+            let npf: u64 = read_u16_be_raw(bv, mut pos).to_u64()
+            let pfmts: Vec<u16> = Vec.with_capacity<u16>(npf)
+            for _ in 0u64..npf {
+                pfmts.push(read_u16_be_raw(bv, mut pos))
+            }
+            let np: u64 = read_u16_be_raw(bv, mut pos).to_u64()
+            let bound: Vec<MockBoundParam> = Vec.with_capacity<MockBoundParam>(np)
+            for pi in 0u64..np {
+                let is_bin: bool = if npf == 1u64 {
+                    pfmts[0u64] == 1u16
+                } else if npf == np {
+                    pfmts[pi] == 1u16
+                } else {
+                    false
+                }
+                let raw_len: u32 = read_u32_be_raw(bv, mut pos)
+                if raw_len == 0xffff_ffffu32 {
+                    bound.push(MockBoundParam { binary: is_bin, val: .None })
+                } else {
+                    let clen: u64 = raw_len.to_u64()
+                    let text: str = std.bytes.to_str(bv[pos..(pos + clen)]) ?? ""
+                    pos += clen
+                    bound.push(MockBoundParam { binary: is_bin, val: .Some(move text) })
+                }
+            }
+            st.last_bound = move bound
+            st.events.push("BIND:${cid}:${sname}")
+            let resolved: Option<str> = if sname.len() == 0u64 {
+                .Some(st.conns[idx].unnamed_sql.clone())
+            } else {
+                st.conns[idx].prepared.get_cloned_str(sname)
+            }
+            match resolved {
+                .Some(rsql) => {
+                    st.conns[idx].portal_stmt = sname
+                    st.conns[idx].portal_sql = rsql
+                    srv_msg('2', empty, mut reply)
+                }
+                .None => {
+                    srv_err("26000", "prepared statement does not exist", "", "", 0u32, mut reply)
+                    st.conns[idx].in_pipeline_abort = true
+                }
+            }
+        } else if tag == 'D' {
+            let dsql: str = st.conns[idx].portal_sql.clone()
+            let cols: Vec<MockCol> = if st.canned_pos < st.canned.len() {
+                st.canned[st.canned_pos].cols.clone()
+            } else if dsql == "SELECT conn_id" {
+                [MockCol { name: "conn_id", oid: pg.INT8 }]
+            } else if dsql == "SELECT 1" {
+                [MockCol { name: "one", oid: pg.INT4 }]
+            } else if (std.text.starts_with(dsql, "INSERT") || std.text.starts_with(dsql, "UPDATE") || std.text.starts_with(dsql, "DELETE")) && !dsql.contains("RETURNING") {
+                []
+            } else {
+                [MockCol { name: "ok", oid: pg.INT8 }]
+            }
+            if cols.len() == 0u64 {
+                srv_msg('n', empty, mut reply)
+            } else {
+                let rd: Vec<u8> = []
+                rd.push_u16_be(cols.len().to_u16())
+                for i in 0u64..cols.len() {
+                    rd.push_str(cols[i].name)
+                    rd.push_byte(0u8)
+                    rd.push_u32_be(0u32)
+                    rd.push_u16_be((i + 1u64).to_u16())
+                    rd.push_u32_be(cols[i].oid)
+                    rd.push_u16_be(0xffffu16)
+                    rd.push_u32_be(0xffff_ffffu32)
+                    rd.push_u16_be(0u16)
+                }
+                srv_msg('T', rd.view_of(), mut reply)
+            }
+        } else if tag == 'E' {
+            let esql: str = st.conns[idx].portal_sql.clone()
+            let ename: str = st.conns[idx].portal_stmt.clone()
+            st.events.push("EXEC:${cid}:${ename}:${esql}")
+            if st.hold_query_sql.len() > 0u64 && st.hold_query_sql == esql {
+                st.hold_query_sql = ""
+                hit_gate = true
+            }
+            if st.close_on_next_exec {
+                st.close_on_next_exec = false
+                close_now = true
+                break
+            }
+            let failed: bool = mock_run_exec_body(mut st, idx, esql, mut reply)
+            if failed {
+                st.conns[idx].in_pipeline_abort = true
+            }
+        } else if tag == 'C' {
+            let kind: u8 = bv[0u64]
+            let pos: u64 = 1u64
+            let cname: str = read_cstr_raw(bv, mut pos)
+            if kind == 'S' {
+                st.events.push("CLOSE_STMT:${cid}:${cname}")
+                let _ = st.conns[idx].prepared.remove(cname.clone())
+                let _ = st.conns[idx].prepared_oids.remove(cname)
+            }
+            srv_msg('3', empty, mut reply)
+        } else if tag == 'S' {
+            st.events.push("SYNC:${cid}")
+            st.conns[idx].in_pipeline_abort = false
+            let z: u8 = st.conns[idx].tx_status
+            srv_ready(z, mut reply)
+        }
+    }
+    (move reply, close_now, hit_gate)
+}
+
+priv fn mock_open() -> std.sync.Shared<std.sync.Mutex<MockPgState>> needs { std.sim.NetCtrl } fails { std.sys.IoError } {
+    let lfd: i32 = std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 32 })?
+    let port: u16 = std.sim.NetCtrl.local_port(lfd)?
+    std.sync.Shared.new_mutex<MockPgState>(MockPgState {
+        listener: lfd,
+        port,
+        next_conn_id: 1u64,
+        total_connects: 0u64,
+        total_closes: 0u64,
+        conns: [],
+        events: [],
+        canned: [],
+        canned_pos: 0u64,
+        next_err: .None,
+        next_startup_err: .None,
+        close_on_next_exec: false,
+        advance_on_close_ns: 0u64,
+        commit_tag_override: "",
+        commit_err_stay_failed: false,
+        commit_err_idle: false,
+        rollback_err_once: false,
+        last_parse_oids: [],
+        last_bound: [],
+        hold_query_sql: "",
+        gate_timed_out: false,
+        max_recv_chunk_conn: 0,
+        max_recv_chunk: 0,
+        reject_send_conn: 0,
+        rejected_sends: 0,
+    })
+}
+
+priv fn mock_close(move sh: std.sync.Shared<std.sync.Mutex<MockPgState>>) needs { std.sim.NetCtrl, std.sim.ClockCtrl } {
+    let now: u64 = std.sim.ClockCtrl.peek_ns()
+    let (lfd, sfds): (i32, Vec<i32>) = std.sync.Shared.with_mutex<MockPgState, (i32, Vec<i32>)>(sh, |mut st: MockPgState| -> (i32, Vec<i32>) {
+        let out: Vec<i32> = []
+        for i in 0u64..st.conns.len() {
+            if st.conns[i].server_open {
+                st.conns[i].server_open = false
+                out.push(st.conns[i].server_fd)
+            }
+        }
+        (st.listener, move out)
+    })
+    for i in 0u64..sfds.len() {
+        std.sim.NetCtrl.close(sfds[i], now) ?? ()
+    }
+    std.sim.NetCtrl.close(lfd, now) ?? ()
+    std.sync.Shared.release_mutex<MockPgState>(move sh)
+}
+
+priv const GATE_WAIT_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+priv fn mock_drive(
+    sh: std.sync.Shared<std.sync.Mutex<MockPgState>>,
+    gate_entered: std.sync.Channel<u8>,
+    gate_release: std.sync.Channel<u8>,
+    cfd: i32,
+) needs { std.sim.NetCtrl, std.sim.ClockCtrl } {
+    let now: u64 = std.sim.ClockCtrl.peek_ns()
+    let sfd_opt: Option<i32> = std.sync.Shared.with_mutex<MockPgState, Option<i32>>(sh, |mut st: MockPgState| -> Option<i32> {
+        match mock_find_conn(st.conns, cfd) {
+            .Some(idx) => if st.conns[idx].server_open { .Some(st.conns[idx].server_fd) } else { .None },
+            .None => .None,
+        }
+    })
+    let sfd: i32 = match sfd_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    let avail: u64 = std.sim.NetCtrl.readable(sfd, now) ?? 0u64
+    if avail == 0u64 { return }
+    let dec: std.sim.NetDecision = std.sim.NetDecision {}
+    let incoming: Vec<u8> = std.sim.NetCtrl.recv_chunk(sfd, avail, now, dec) ?? []
+    let (reply, close_now, adv_ns, hit_gate): (Vec<u8>, bool, u64, bool) = std.sync.Shared.with_mutex<MockPgState, (Vec<u8>, bool, u64, bool)>(sh, |mut st: MockPgState| -> (Vec<u8>, bool, u64, bool) {
+        match mock_find_conn(st.conns, cfd) {
+            .Some(idx) => {
+                st.conns[idx].rx.push_bytes(incoming.view_of())
+                let (rep, cn, hg): (Vec<u8>, bool, bool) = mock_process_rx(mut st, idx)
+                let adv: u64 = 0u64
+                if cn {
+                    st.conns[idx].server_open = false
+                    adv = st.advance_on_close_ns
+                    st.advance_on_close_ns = 0u64
+                }
+                (move rep, cn, adv, hg)
+            }
+            .None => ([], false, 0u64, false),
+        }
+    })
+    if hit_gate {
+        let _ = std.sync.Channel.try_send<u8>(gate_entered, 1u8)
+        let released: bool = std.sync.Channel.recv_timeout<u8>(gate_release, GATE_WAIT_TIMEOUT_NS) is .Ok(_)
+        if !released {
+            std.sync.Shared.with_mutex<MockPgState, ()>(sh, |mut st: MockPgState| {
+                st.gate_timed_out = true
+            })
+        }
+    }
+    if reply.len() > 0u64 {
+        let _ = std.sim.NetCtrl.send_chunk(sfd, reply, std.sim.ClockCtrl.peek_ns(), std.sim.NetDecision {}) ?? 0u64
+    }
+    if adv_ns > 0u64 {
+        std.sim.ClockCtrl.advance(adv_ns)
+    }
+    if close_now {
+        std.sim.NetCtrl.close(sfd, std.sim.ClockCtrl.peek_ns()) ?? ()
+    }
+}
+
+priv fn mock_accept_if_listener(
+    sh: std.sync.Shared<std.sync.Mutex<MockPgState>>,
+    addr: std.sys.SocketAddr,
+    cfd: i32,
+    now: u64,
+) needs { std.sim.NetCtrl } fails { std.sys.IoError } {
+    let (lfd, lport): (i32, u16) = std.sync.Shared.with_mutex<MockPgState, (i32, u16)>(sh, |mut st: MockPgState| -> (i32, u16) {
+        (st.listener, st.port)
+    })
+    if addr != std.sys.SocketAddr.localhost(lport) {
+        return
+    }
+    let sfd: i32 = try {
+        std.sim.NetCtrl.accept(lfd, false, now, false)?
+    } catch {
+        e => {
+            std.sim.NetCtrl.close(cfd, now) ?? ()
+            fail e
+        }
+    }
+    std.sync.Shared.with_mutex<MockPgState, ()>(sh, |mut st: MockPgState| {
+        let cid: u64 = st.next_conn_id
+        st.next_conn_id += 1u64
+        st.total_connects += 1u64
+        st.events.push("CONNECT:${cid}")
+        st.conns.push(MockConn {
+            client_fd: cfd,
+            server_fd: sfd,
+            client_open: true,
+            server_open: true,
+            conn_id: cid,
+            started: false,
+            rx: [],
+            tx_status: 'I',
+            prepared: Map.new(),
+            prepared_oids: Map.new(),
+            unnamed_sql: "",
+            unnamed_oids: [],
+            portal_stmt: "",
+            portal_sql: "",
+            in_pipeline_abort: false,
+        })
+    })
+}
+
+priv service MockPg {
+    fn port() -> u16
+    fn connects() -> u64
+    fn closes() -> u64
+    fn events() -> Vec<str>
+    fn clear_events()
+    fn push_result(cols: Vec<MockCol>, rows: Vec<Vec<Option<str>>>, tag: str)
+    fn set_next_err(code: str, msg: str, detail: str, constraint: str, position: u32)
+    fn set_next_startup_err(code: str, msg: str)
+    fn set_close_on_next_exec()
+    fn set_close_on_next_exec_after(ns: u64)
+    fn set_commit_tag_override(tag: str)
+    fn set_commit_err_stay_failed()
+    fn set_commit_err_idle()
+    fn set_rollback_err_once()
+    fn last_parse_oids() -> Vec<u32>
+    fn last_bound() -> Vec<MockBoundParam>
+    fn arm_query_gate(sql_text: str)
+    fn wait_query_gate() -> bool
+    fn release_query_gate()
+    fn gate_timed_out() -> bool
+    fn send_all_servers(bytes: Vec<u8>)
+    fn close_all_servers()
+    fn set_max_recv_chunk(conn_id: u64, limit: u64)
+    fn set_reject_send_conn(conn_id: u64)
+    fn rejected_sends() -> u64
+}
+
+priv fn mock_send_decision(sh: std.sync.Shared<std.sync.Mutex<MockPgState>>, cfd: i32) -> std.sim.NetDecision {
+    let reject = std.sync.Shared.with_mutex<MockPgState, bool>(sh) { mut st =>
+        if st.reject_send_conn != 0 &&
+            mock_find_conn(st.conns, cfd) is .Some(idx) &&
+            st.conns[idx].conn_id == st.reject_send_conn {
+            st.rejected_sends += 1
+            true
+        } else {
+            false
+        }
+    }
+    std.sim.NetDecision { inject_eagain: reject }
+}
+
+priv fn open_gate_chan() -> std.sync.Channel<u8> {
+    std.sync.Channel.new<u8>(1u64)
+}
+
+priv fn close_gate_chan(move ch: std.sync.Channel<u8>) {
+    std.sync.Channel.release<u8>(move ch)
+}
+
+priv layer MockPgNet(): std.sys.Net, MockPg needs { std.sim.NetCtrl, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    let sh: std.sync.Shared<std.sync.Mutex<MockPgState>> = mock_open()?
+    defer mock_close(move sh)
+    let gate_entered: std.sync.Channel<u8> = open_gate_chan()
+    defer close_gate_chan(move gate_entered)
+    let gate_release: std.sync.Channel<u8> = open_gate_chan()
+    defer close_gate_chan(move gate_release)
+
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(std.sim.NetCtrl.socket(family, kind)?)
+    }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(std.sim.NetCtrl.listen(addr, options)?)
+    }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(std.sim.NetCtrl.accept(listener.borrow().raw_fd(), false, std.sim.ClockCtrl.peek_ns(), false)?)
+    }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(std.sim.NetCtrl.accept(listener.borrow().raw_fd(), true, std.sim.ClockCtrl.peek_ns(), false)?)
+    }
+    fn connect(addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let now: u64 = std.sim.ClockCtrl.peek_ns()
+        let cfd: i32 = std.sim.NetCtrl.connect(addr, now, false)?
+        mock_accept_if_listener(sh, addr, cfd, now)?
+        std.os.from_raw(cfd)
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let now: u64 = std.sim.ClockCtrl.peek_ns()
+        let (cfd, connected): (i32, bool) = std.sim.NetCtrl.connect_start(addr, now, false, 0u64)?
+        if connected {
+            mock_accept_if_listener(sh, addr, cfd, now)?
+            std.os.TcpConnectStart.Connected { fd: std.os.from_raw(cfd) }
+        } else {
+            std.os.TcpConnectStart.InProgress { fd: std.os.from_raw(cfd) }
+        }
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sim.NetCtrl.connect_finish(fd.borrow().raw_fd(), std.sim.ClockCtrl.peek_ns())?
+    }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        std.sim.NetCtrl.set_nonblocking(fd.borrow().raw_fd(), on)?
+    }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        std.sim.NetCtrl.local_port(fd.borrow().raw_fd())?
+    }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let cfd = fd.borrow().raw_fd()
+        let dec = mock_send_decision(sh, cfd)
+        let now: u64 = std.sim.ClockCtrl.peek_ns()
+        let _ = std.sim.NetCtrl.send_chunk(cfd, std.slice.to_vec(bytes), now, dec)?
+        mock_drive(sh, gate_entered, gate_release, cfd)
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if from >= tx.len() { return 0u64 }
+        let cfd = fd.borrow().raw_fd()
+        let dec = mock_send_decision(sh, cfd)
+        let now: u64 = std.sim.ClockCtrl.peek_ns()
+        let n = std.sim.NetCtrl.send_chunk(cfd, std.slice.to_vec(tx.view_of()[from..]), now, dec)?
+        mock_drive(sh, gate_entered, gate_release, cfd)
+        n
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let total: u64 = a.len() + b.len()
+        if total == 0u64 { return 0u64 }
+        let cfd = fd.borrow().raw_fd()
+        let dec = mock_send_decision(sh, cfd)
+        let all: Vec<u8> = Vec.with_capacity<u8>(total)
+        all.push_bytes(a)
+        all.push_bytes(b)
+        let now: u64 = std.sim.ClockCtrl.peek_ns()
+        let n = std.sim.NetCtrl.send_chunk(cfd, all, now, dec)?
+        mock_drive(sh, gate_entered, gate_release, cfd)
+        n
+    }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } {
+        .None
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
+        let cfd = fd.borrow().raw_fd()
+        let now: u64 = std.sim.ClockCtrl.peek_ns()
+        let cap: u64 = if spare == 0u64 { 1u64 } else { spare }
+        let limit = std.sync.Shared.with_mutex<MockPgState, u64>(sh) { mut st =>
+            if st.max_recv_chunk != 0 &&
+                mock_find_conn(st.conns, cfd) is .Some(idx) &&
+                st.conns[idx].conn_id == st.max_recv_chunk_conn {
+                st.max_recv_chunk
+            } else {
+                0
+            }
+        }
+        if limit > 0 && cap > limit { cap = limit }
+        let got = std.sim.NetCtrl.recv_chunk(cfd, cap, now, std.sim.NetDecision {})?
+        if got.len() > 0u64 { into.push_bytes(got.view_of()) }
+        got.len()
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        std.sim.NetCtrl.readable(fd.borrow().raw_fd(), std.sim.ClockCtrl.peek_ns())?
+    }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sim.NetCtrl.shutdown_write(fd.borrow().raw_fd(), std.sim.ClockCtrl.peek_ns(), 0u64)?
+    }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        std.sim.NetCtrl.bind(fd.borrow().raw_fd(), addr)?
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sim.NetCtrl.send_to(fd.borrow().raw_fd(), addr, std.slice.to_vec(bytes), std.sim.ClockCtrl.peek_ns(), std.sim.NetDecision {})?
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let (info, payload): (std.sys.DatagramInfo, Vec<u8>) = std.sim.NetCtrl.recv_from(fd.borrow().raw_fd(), max, std.sim.ClockCtrl.peek_ns(), std.sim.NetDecision {})?
+        if payload.len() > 0u64 { into.push_bytes(payload.view_of()) }
+        info
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw: i32 = std.os.into_raw(move fd)
+        let now: u64 = std.sim.ClockCtrl.peek_ns()
+        let pair_sfd: Option<i32> = std.sync.Shared.with_mutex<MockPgState, Option<i32>>(sh, |mut st: MockPgState| -> Option<i32> {
+            match mock_find_conn(st.conns, raw) {
+                .Some(idx) => {
+                    st.total_closes += 1u64
+                    st.conns[idx].client_open = false
+                    if st.conns[idx].server_open {
+                        st.conns[idx].server_open = false
+                        .Some(st.conns[idx].server_fd)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
+        })
+        if pair_sfd is .Some(sfd) {
+            std.sim.NetCtrl.close(sfd, now) ?? ()
+        }
+        std.sim.NetCtrl.close(raw, now)?
+    }
+
+    fn port() -> u16 {
+        std.sync.Shared.with_mutex<MockPgState, u16>(sh, |mut st: MockPgState| -> u16 { st.port })
+    }
+    fn connects() -> u64 {
+        std.sync.Shared.with_mutex<MockPgState, u64>(sh, |mut st: MockPgState| -> u64 { st.total_connects })
+    }
+    fn closes() -> u64 {
+        std.sync.Shared.with_mutex<MockPgState, u64>(sh, |mut st: MockPgState| -> u64 { st.total_closes })
+    }
+    fn events() -> Vec<str> {
+        std.sync.Shared.with_mutex<MockPgState, Vec<str>>(sh, |mut st: MockPgState| -> Vec<str> { st.events.clone() })
+    }
+    fn clear_events() {
+        std.sync.Shared.with_mutex<MockPgState, ()>(sh, |mut st: MockPgState| { st.events.clear() })
+    }
+    fn push_result(cols: Vec<MockCol>, rows: Vec<Vec<Option<str>>>, tag: str) {
+        std.sync.Shared.with_mutex<MockPgState, ()>(sh, |mut st: MockPgState| {
+            st.canned.push(MockResultSpec { cols: cols.clone(), rows: rows.clone(), tag: tag.clone() })
+        })
+    }
+    fn set_next_err(code: str, msg: str, detail: str, constraint: str, position: u32) {
+        std.sync.Shared.with_mutex<MockPgState, ()>(sh, |mut st: MockPgState| {
+            st.next_err = .Some(MockErrSpec {
+                code: code.clone(),
+                msg: msg.clone(),
+                detail: detail.clone(),
+                constraint: constraint.clone(),
+                position,
+            })
+        })
+    }
+    fn set_next_startup_err(code: str, msg: str) {
+        std.sync.Shared.with_mutex<MockPgState, ()>(sh, |mut st: MockPgState| {
+            st.next_startup_err = .Some(MockErrSpec {
+                code: code.clone(),
+                msg: msg.clone(),
+                detail: "",
+                constraint: "",
+                position: 0u32,
+            })
+        })
+    }
+    fn set_close_on_next_exec() {
+        std.sync.Shared.with_mutex<MockPgState, ()>(sh, |mut st: MockPgState| { st.close_on_next_exec = true })
+    }
+    fn set_close_on_next_exec_after(ns: u64) {
+        std.sync.Shared.with_mutex<MockPgState, ()>(sh, |mut st: MockPgState| {
+            st.close_on_next_exec = true
+            st.advance_on_close_ns = ns
+        })
+    }
+    fn set_commit_tag_override(tag: str) {
+        std.sync.Shared.with_mutex<MockPgState, ()>(sh, |mut st: MockPgState| { st.commit_tag_override = tag.clone() })
+    }
+    fn set_commit_err_stay_failed() {
+        std.sync.Shared.with_mutex<MockPgState, ()>(sh, |mut st: MockPgState| { st.commit_err_stay_failed = true })
+    }
+    fn set_commit_err_idle() {
+        std.sync.Shared.with_mutex<MockPgState, ()>(sh, |mut st: MockPgState| { st.commit_err_idle = true })
+    }
+    fn set_rollback_err_once() {
+        std.sync.Shared.with_mutex<MockPgState, ()>(sh, |mut st: MockPgState| { st.rollback_err_once = true })
+    }
+    fn last_parse_oids() -> Vec<u32> {
+        std.sync.Shared.with_mutex<MockPgState, Vec<u32>>(sh, |mut st: MockPgState| -> Vec<u32> { st.last_parse_oids.clone() })
+    }
+    fn last_bound() -> Vec<MockBoundParam> {
+        std.sync.Shared.with_mutex<MockPgState, Vec<MockBoundParam>>(sh, |mut st: MockPgState| -> Vec<MockBoundParam> { st.last_bound.clone() })
+    }
+    fn arm_query_gate(sql_text: str) {
+        let scratch: Vec<u8> = []
+        let _ = std.sync.Channel.drain<u8>(gate_entered, mut scratch)
+        scratch.clear()
+        let _ = std.sync.Channel.drain<u8>(gate_release, mut scratch)
+        std.sync.Shared.with_mutex<MockPgState, ()>(sh, |mut st: MockPgState| {
+            st.hold_query_sql = sql_text.clone()
+            st.gate_timed_out = false
+        })
+    }
+    fn wait_query_gate() -> bool {
+        std.sync.Channel.recv_timeout<u8>(gate_entered, GATE_WAIT_TIMEOUT_NS) is .Ok(_)
+    }
+    fn release_query_gate() {
+        let _ = std.sync.Channel.try_send<u8>(gate_release, 1u8)
+    }
+    fn gate_timed_out() -> bool {
+        std.sync.Shared.with_mutex<MockPgState, bool>(sh, |mut st: MockPgState| -> bool { st.gate_timed_out })
+    }
+    fn send_all_servers(bytes: Vec<u8>) {
+        assert bytes.len() > 0
+        let now = std.sim.ClockCtrl.peek_ns()
+        let sfds = std.sync.Shared.with_mutex<MockPgState, Vec<i32>>(sh) { mut st =>
+            let out: Vec<i32> = []
+            for conn in st.conns {
+                if conn.server_open { out.push(conn.server_fd) }
+            }
+            out
+        }
+        assert sfds.len() > 0
+        for fd in sfds {
+            match (try std.sim.NetCtrl.send_chunk(fd, bytes, now, std.sim.NetDecision {})) {
+                .Ok(sent) => assert sent == bytes.len(),
+                .Err => assert false,
+            }
+        }
+    }
+    fn close_all_servers() {
+        let now = std.sim.ClockCtrl.peek_ns()
+        let sfds = std.sync.Shared.with_mutex<MockPgState, Vec<i32>>(sh) { mut st =>
+            let out: Vec<i32> = []
+            for conn in mut st.conns {
+                if conn.server_open {
+                    conn.server_open = false
+                    out.push(conn.server_fd)
+                }
+            }
+            out
+        }
+        assert sfds.len() > 0
+        for fd in sfds {
+            assert (try std.sim.NetCtrl.close(fd, now)) is .Ok
+        }
+    }
+    fn set_max_recv_chunk(conn_id: u64, limit: u64) {
+        std.sync.Shared.with_mutex<MockPgState, ()>(sh) { mut st =>
+            st.max_recv_chunk_conn = conn_id
+            st.max_recv_chunk = limit
+        }
+    }
+    fn set_reject_send_conn(conn_id: u64) {
+        std.sync.Shared.with_mutex<MockPgState, ()>(sh) { mut st =>
+            st.reject_send_conn = conn_id
+        }
+    }
+    fn rejected_sends() -> u64 {
+        std.sync.Shared.with_mutex<MockPgState, u64>(sh) { mut st => st.rejected_sends }
+    }
+}
+
+priv fn test_pg_cfg(port: u16) -> pg.Config {
+    pg.Config {
+        host: "127.0.0.1",
+        port,
+        user: "alice",
+        password: "secret",
+        database: "app",
+        sslmode: .Disable,
+    }
+}
+
+priv fn test_pool_cfg(port: u16, max_size: u64, cache_cap: u64) -> PoolConfig {
+    PoolConfig {
+        pg: test_pg_cfg(port),
+        max_size,
+        acquire_timeout_ms: 0u64,
+        stmt_cache: if cache_cap == 0u64 { .Off } else { .Lru { cap: cache_cap } },
+    }
+}
+
+priv fn has_event(evs: [str], want: str) -> bool {
+    for i in 0u64..evs.len() {
+        if evs[i] == want { return true }
+    }
+    false
+}
+
+priv fn count_prefix(evs: [str], prefix: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..evs.len() {
+        if std.text.starts_with(evs[i], prefix) { n += 1u64 }
+    }
+    n
+}
+
+priv fn tq(s: str, params: [sql.Val]) -> sql.Query {
+    let b: sql.QueryBuilder = sql.begin(params.len(), s.len())
+    let parts: Vec<str> = std.text.split(s, "?")
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            b.push_val(params[i - 1u64].clone())
+        }
+        b.lit(parts[i])
+    }
+    b.finish()
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct ItemRow {
+    priv id: i64,
+    priv name: str,
+    priv active: bool,
+    priv note: Option<str>,
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct RichRow {
+    priv b: bool,
+    priv i2: i64,
+    priv i4: i64,
+    priv i8: i64,
+    priv f4: f64,
+    priv f8: f64,
+    priv txt: str,
+    priv raw: Vec<u8>,
+    priv uid: str,
+    priv js: str,
+    priv ts: str,
+    priv empty: Option<str>,
+}
+
+// --- Pure unit tests ---
+
+test "translate_placeholders rewrites bare and numbered ? while skipping literals, comments, and $N" {
+    assert translate_placeholders("SELECT 1")? == "SELECT 1"
+    assert translate_placeholders("SELECT * FROM t WHERE a = ? AND b = ?")? == "SELECT * FROM t WHERE a = $1 AND b = $2"
+    assert translate_placeholders("SELECT ?2, ?1, ?2")? == "SELECT $2, $1, $2"
+    assert translate_placeholders("SELECT 'a?b', 'it''s ?', E'e\\'s ?', \"c?d\", $$$$e?f$$$$, $$tag$$g?h$$tag$$ WHERE x = ?")?
+        == "SELECT 'a?b', 'it''s ?', E'e\\'s ?', \"c?d\", $$$$e?f$$$$, $$tag$$g?h$$tag$$ WHERE x = $1"
+    assert translate_placeholders("SELECT E'a'\n'b\\'?$1', ?")?
+        == "SELECT E'a'\n'b\\'?$1', $1"
+    assert translate_placeholders("SELECT -- ?\n/* ? /* ? */ */ ?")? == "SELECT -- ?\n/* ? /* ? */ */ $1"
+    // Already uses $1 -> JSONB ? operator stays intact.
+    assert translate_placeholders("SELECT * FROM t WHERE id = $1 AND data ? 'key'")?
+        == "SELECT * FROM t WHERE id = $1 AND data ? 'key'"
+    assert translate_placeholders("SELECT 'only literal ?'")? == "SELECT 'only literal ?'"
+    assert (try translate_placeholders("SELECT 'unterminated ?")).err() == .Some(.Syntax { at: 7u64 })
+    assert (try translate_placeholders("SELECT /* nested /* ? */")).err() == .Some(.Syntax { at: 7u64 })
+    assert (try translate_placeholders("SELECT $$t$$no end ?")).err() == .Some(.Syntax { at: 7u64 })
+    // Mixed ?N and bare ? advances next_idx past the highest seen ?N (SQLite semantics).
+    assert translate_placeholders("a = ?1 AND b = ?")? == "a = $1 AND b = $2"
+    assert translate_placeholders("?3, ?")? == "$3, $4"
+    assert translate_placeholders("?2, ?, ?1")? == "$2, $3, $1"
+    assert translate_placeholders("?1, ?1, ?")? == "$1, $1, $2"
+    assert (try translate_placeholders("?32767, ?")).err() == .Some(.Usage)
+    // Non-ASCII dollar-quote tags and $ inside unquoted identifiers.
+    assert translate_placeholders("UPDATE t SET m = $$é$$?$$é$$ WHERE id = ?1")?
+        == "UPDATE t SET m = $$é$$?$$é$$ WHERE id = $1"
+    assert translate_placeholders("SELECT a$1 FROM t WHERE id = ?")?
+        == "SELECT a$1 FROM t WHERE id = $1"
+    assert translate_placeholders("SELECT a$$tag$$ FROM t WHERE id = ?")?
+        == "SELECT a$$tag$$ FROM t WHERE id = $1"
+    assert (try translate_placeholders("SELECT $$é$$no end ?")).err() == .Some(.Syntax { at: 7u64 })
+    assert (try translate_placeholders("SELECT ?0")).err() == .Some(.Usage)
+}
+
+test "map_sqlstate and map_pg_error cover PostgreSQL SQLSTATE codes and client errors" {
+    assert map_sqlstate("23505", 0u32) == .UniqueViolation
+    assert map_sqlstate("23503", 0u32) == .ForeignKeyViolation
+    assert map_sqlstate("23502", 0u32) == .Constraint
+    assert map_sqlstate("23514", 0u32) == .Constraint
+    assert map_sqlstate("23P01", 0u32) == .Constraint
+    assert map_sqlstate("40001", 0u32) == .Busy
+    assert map_sqlstate("40P01", 0u32) == .Busy
+    assert map_sqlstate("55P03", 0u32) == .Busy
+    assert map_sqlstate("53300", 0u32) == .Busy
+    assert map_sqlstate("57014", 0u32) == .Timeout
+    assert map_sqlstate("42601", 12u32) == .Syntax { at: 11u64 }
+    assert map_sqlstate("42601", 0u32) == .Syntax { at: 0u64 }
+    assert map_sqlstate("42P01", 0u32) == .Usage
+    assert map_sqlstate("0A000", 0u32) == .Usage
+    assert map_sqlstate("22P02", 0u32) == .Decode
+    assert map_sqlstate("25P02", 0u32) == .Transaction
+    assert map_sqlstate("08006", 0u32) == .Connection
+    assert map_sqlstate("28P01", 0u32) == .Connection
+    assert map_sqlstate("57P01", 0u32) == .Connection
+    assert map_sqlstate("XX000", 0u32) == .Internal
+
+    assert map_pg_error(.Closed) == .Connection
+    assert map_pg_error(.Io("Operation timed out")) == .Timeout
+    assert map_pg_error(.Io("Broken pipe")) == .Connection
+    assert map_pg_error(.Tls("TLS handshake timed out")) == .Timeout
+    assert map_pg_error(.Tls("bad cert")) == .Connection
+    assert map_pg_error(.Auth("bad pw")) == .Connection
+    assert map_pg_error(.Config("bad")) == .Usage
+    assert map_pg_error(.Unsupported("ipv6")) == .Usage
+    assert map_pg_error(.Codec("bad bool")) == .Decode
+    assert map_pg_error(.Protocol("framing")) == .Internal
+}
+
+test "val conversions, tx_begin_sql, DialectCaps, config validation, and password redaction" {
+    assert tx_begin_sql(.Deferred) == "BEGIN"
+    assert tx_begin_sql(.Immediate) == "BEGIN ISOLATION LEVEL READ COMMITTED"
+    assert tx_begin_sql(.Exclusive) == "BEGIN ISOLATION LEVEL SERIALIZABLE"
+    assert tx_begin_sql(.ReadOnly) == "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"
+
+    assert effective_prepare(0u64, .Auto) == .None
+    assert effective_prepare(7u64, .Auto) == .Auto
+    assert effective_prepare(0u64, .None) == .None
+    assert effective_prepare(7u64, .None) == .None
+
+    let caps: sql.DialectCaps = sql.Dialect.Postgres.caps()
+    assert caps.dialect == .Postgres
+    assert caps.dollar_params
+    assert caps.quote_byte == '"'
+    assert caps.has_returning
+    assert caps.has_any_array
+    assert caps.has_on_conflict
+    assert !caps.nulls_first_on_asc
+    assert caps.has_set_default
+
+    let p_null: pg.Param = val_to_pg_param(.Null)?
+    assert p_null.oid == pg.UNSPECIFIED && p_null.bytes is .None
+    let p_bool: pg.Param = val_to_pg_param(.Bool(true))?
+    assert p_bool.oid == pg.BOOL && p_bool.bytes == .Some(['t'])
+    let p_int: pg.Param = val_to_pg_param(.Int(-42i64))?
+    assert p_int.oid == pg.INT8 && p_int.bytes == .Some(std.bytes.of_str("-42"))
+    let p_txt: pg.Param = val_to_pg_param(.Text("hi"))?
+    assert p_txt.oid == pg.UNSPECIFIED && p_txt.bytes == .Some(std.bytes.of_str("hi"))
+    let p_bin: pg.Param = val_to_pg_param(.Bytes([0xdeu8, 0xadu8]))?
+    assert p_bin.oid == pg.BYTEA && p_bin.bytes == .Some(std.bytes.of_str("\\xdead"))
+    let p_ext: pg.Param = val_to_pg_param(sql.ext(.Postgres, pg.JSONB, false, std.bytes.of_str("{}")))?
+    assert p_ext.oid == pg.JSONB && !p_ext.binary && p_ext.bytes == .Some(std.bytes.of_str("{}"))
+    assert (try val_to_pg_param(sql.ext(.Sqlite, 1u32, false, []))).err() == .Some(.Usage)
+
+    let bin_jsonb: pg.FieldDesc = pg.FieldDesc { name: "j", table_oid: 0u32, col_attr: 1i16, type_oid: pg.JSONB, type_size: -1i16, type_mod: -1i32, format: 1u16 }
+    assert pg_cell_to_val(bin_jsonb, .Some([1u8, 123u8, 125u8]))? == sql.ext(.Postgres, pg.JSONB, true, [1u8, 123u8, 125u8])
+    let bin_bytea: pg.FieldDesc = pg.FieldDesc { name: "b", table_oid: 0u32, col_attr: 1i16, type_oid: pg.BYTEA, type_size: -1i16, type_mod: -1i32, format: 1u16 }
+    assert pg_cell_to_val(bin_bytea, .Some([1u8, 2u8]))? == .Bytes([1u8, 2u8])
+    let txt_bytea: pg.FieldDesc = pg.FieldDesc { name: "b", table_oid: 0u32, col_attr: 1i16, type_oid: pg.BYTEA, type_size: -1i16, type_mod: -1i32, format: 0u16 }
+    assert pg_cell_to_val(txt_bytea, .Some(std.bytes.of_str("\\xdeAD")))? == .Bytes([0xdeu8, 0xadu8])
+    assert pg_cell_to_val(txt_bytea, .Some(std.bytes.of_str("\\000\\\\\\377hi")))? == .Bytes([0x00u8, 0x5cu8, 0xffu8, 'h', 'i'])
+    assert pg_cell_to_val(txt_bytea, .Some(std.bytes.of_str("")))? == .Bytes([])
+    assert (try pg_cell_to_val(txt_bytea, .Some(std.bytes.of_str("\\400")))).err() == .Some(.Decode)
+    assert (try pg_cell_to_val(txt_bytea, .Some(std.bytes.of_str("\\12")))).err() == .Some(.Decode)
+    let txt_field: pg.FieldDesc = pg.FieldDesc { name: "s", table_oid: 0u32, col_attr: 1i16, type_oid: pg.TEXT, type_size: -1i16, type_mod: -1i32, format: 0u16 }
+    assert (try pg_cell_to_val(txt_field, .Some([0xffu8, 0xfeu8]))).err() == .Some(.Decode)
+    let bad_res: pg.QueryResult = pg.QueryResult { fields: [txt_field], rows: [[]], rows_affected: 0i64, command_tag: "SELECT 1" }
+    assert (try pg_result_to_rows(move bad_res)).err() == .Some(.Decode)
+
+    let pcfg: PoolConfig = PoolConfig.from_pg(test_pg_cfg(5432u16))
+    let shown: str = std.text.show(pcfg)
+    assert shown.contains("<REDACTED>")
+    assert !shown.contains("secret")
+
+    let zero_cfg: PoolConfig = PoolConfig { pg: test_pg_cfg(5432u16), max_size: 0u64 }
+    let r_zero: Result<Pool, sql.Error> = try Pool.open(zero_cfg)
+    match move r_zero {
+        .Err(e) => assert e == .Usage,
+        .Ok(p) => {
+            provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } { p.close() }
+            assert false
+        }
+    }
+    let bad_min: PoolConfig = PoolConfig { pg: test_pg_cfg(5432u16), max_size: 2u64, min_idle: 3u64 }
+    let r_min: Result<Pool, sql.Error> = try Pool.open(bad_min)
+    match move r_min {
+        .Err(e) => assert e == .Usage,
+        .Ok(p) => {
+            provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } { p.close() }
+            assert false
+        }
+    }
+}
+
+// --- End-to-end tests over `MockPgNet` (`SimNet` + `SimPoll` + `SimClock`) ---
+
+test "sql.Db query, exec, returning, exec_script, placeholder translation, and Value round-trips" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            provide { Open(test_pool_cfg(port, 4u64, DEFAULT_STMT_CACHE_CAP)) } {
+                assert sql.Db.dialect() == .Postgres
+                assert sql.Db.dialect().caps().has_set_default
+
+                sql.exec_script("CREATE TABLE items(id BIGSERIAL PRIMARY KEY, name TEXT)")?
+                let inserted: i64 = sql.exec(
+                    "INSERT INTO items(name, active, note, payload, raw, score, ext_j) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        sql.text("alpha"),
+                        sql.bool(true),
+                        sql.null(),
+                        sql.int(7i64),
+                        sql.bytes([0x01u8, 0xabu8]),
+                        sql.real(2.5f64),
+                        sql.ext(.Postgres, pg.JSONB, false, std.bytes.of_str("{\"k\":1}")),
+                    ],
+                )?
+                assert inserted == 1i64
+                let evs: Vec<str> = MockPg.events()
+                assert has_event(evs.view_of(), "PARSE:1::INSERT INTO items(name, active, note, payload, raw, score, ext_j) VALUES($1, $2, $3, $4, $5, $6, $7)")
+                let bound: Vec<MockBoundParam> = MockPg.last_bound()
+                assert bound.len() == 7u64
+                assert bound[0u64].val == .Some("alpha")
+                assert bound[1u64].val == .Some("t")
+                assert bound[2u64].val is .None
+                assert bound[3u64].val == .Some("7")
+                assert bound[4u64].val == .Some("\\x01ab")
+                assert bound[6u64].val == .Some("{\"k\":1}")
+                let oids: Vec<u32> = MockPg.last_parse_oids()
+                assert oids[0u64] == pg.UNSPECIFIED && oids[1u64] == pg.BOOL && oids[3u64] == pg.INT8 && oids[4u64] == pg.BYTEA && oids[6u64] == pg.JSONB
+
+                MockPg.push_result(
+                    [
+                        MockCol { name: "id", oid: pg.INT8 },
+                        MockCol { name: "name", oid: pg.TEXT },
+                        MockCol { name: "active", oid: pg.BOOL },
+                        MockCol { name: "note", oid: pg.TEXT },
+                    ],
+                    [[.Some("10"), .Some("alpha"), .Some("t"), .None]],
+                    "INSERT 0 1",
+                )
+                let created: ItemRow = sql.returning_one<ItemRow>("INSERT INTO items(name) VALUES($1) RETURNING id, name, active, note", [sql.text("alpha")])?
+                assert created == ItemRow { id: 10i64, name: "alpha", active: true, note: .None }
+
+                MockPg.push_result(
+                    [
+                        MockCol { name: "b", oid: pg.BOOL },
+                        MockCol { name: "i2", oid: pg.INT2 },
+                        MockCol { name: "i4", oid: pg.INT4 },
+                        MockCol { name: "i8", oid: pg.INT8 },
+                        MockCol { name: "f4", oid: pg.FLOAT4 },
+                        MockCol { name: "f8", oid: pg.FLOAT8 },
+                        MockCol { name: "txt", oid: pg.VARCHAR },
+                        MockCol { name: "raw", oid: pg.BYTEA },
+                        MockCol { name: "uid", oid: pg.UUID },
+                        MockCol { name: "js", oid: pg.JSONB },
+                        MockCol { name: "ts", oid: pg.TIMESTAMPTZ },
+                        MockCol { name: "empty", oid: pg.TEXT },
+                    ],
+                    [[
+                        .Some("f"),
+                        .Some("-3"),
+                        .Some("42"),
+                        .Some("9000000000"),
+                        .Some("1.5"),
+                        .Some("3.25"),
+                        .Some("hello"),
+                        .Some("\\xcafe"),
+                        .Some("550e8400-e29b-41d4-a716-446655440000"),
+                        .Some("{\"a\":2}"),
+                        .Some("2026-12-19T12:00:00Z"),
+                        .None,
+                    ]],
+                    "SELECT 1",
+                )
+                let rich: RichRow = sql.query_one<RichRow>("SELECT b, i2, i4, i8, f4, f8, txt, raw, uid, js, ts, empty FROM rich WHERE id = ?", [sql.int(1i64)])?
+                assert !rich.b && rich.i2 == -3i64 && rich.i4 == 42i64 && rich.i8 == 9_000_000_000i64
+                assert rich.f4 == 1.5f64 && rich.f8 == 3.25f64 && rich.txt == "hello"
+                assert rich.raw == [0xcau8, 0xfeu8]
+                assert rich.uid == "550e8400-e29b-41d4-a716-446655440000"
+                assert rich.js == "{\"a\":2}" && rich.ts == "2026-12-19T12:00:00Z" && rich.empty is .None
+
+                MockPg.push_result([MockCol { name: "id", oid: pg.INT8 }, MockCol { name: "name", oid: pg.TEXT }, MockCol { name: "active", oid: pg.BOOL }, MockCol { name: "note", oid: pg.TEXT }], [], "SELECT 0")
+                assert (sql.query_opt<ItemRow>("SELECT id, name, active, note FROM items WHERE id = ?", [sql.int(999i64)])?) is .None
+                assert MockPg.connects() == 1u64
+            }
+            let url: str = "postgres://alice:secret@127.0.0.1:${port}/app?sslmode=disable"
+            {
+                let up: Pool = Pool.open_url(url)?
+                defer up.close()
+                provide { Pooled(up) } {
+                    assert sql.scalar<i64>("SELECT 1", [])? == 1i64
+                }
+            }
+            let single_cfg: PoolConfig = PoolConfig { pg: test_pg_cfg(port), max_size: 1u64 }
+            provide { Open(single_cfg) } {
+                assert sql.scalar<i64>("SELECT 1", [])? == 1i64
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "SQLSTATE errors map accurately and Pg.last_server_error retains full diagnostics" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            provide { Open(test_pool_cfg(port, 2u64, 8u64)) } {
+                assert Pg.last_server_error() is .None
+
+                MockPg.set_next_err("23505", "duplicate key value", "Key (email)=(a@b) already exists.", "users_email_key", 0u32)
+                assert (try sql.exec("INSERT INTO users(email) VALUES(?)", [sql.text("a@b")])).err() == .Some(.UniqueViolation)
+                let last: Option<pg.ServerError> = Pg.last_server_error()
+                assert last is .Some(_)
+                if last is .Some(srv) {
+                    assert srv.code == "23505" && srv.constraint == "users_email_key" && srv.detail == "Key (email)=(a@b) already exists."
+                }
+
+                MockPg.set_next_err("23503", "fk", "", "fk_org", 0u32)
+                assert (try sql.exec("INSERT INTO u VALUES(1)", [])).err() == .Some(.ForeignKeyViolation)
+
+                MockPg.set_next_err("23502", "not null", "", "", 0u32)
+                assert (try sql.exec("INSERT INTO u VALUES(NULL)", [])).err() == .Some(.Constraint)
+
+                MockPg.set_next_err("23514", "check", "", "chk_pos", 0u32)
+                assert (try sql.exec("INSERT INTO u VALUES(-1)", [])).err() == .Some(.Constraint)
+
+                MockPg.set_next_err("40001", "serialization", "", "", 0u32)
+                assert (try sql.exec("UPDATE u SET x = 1", [])).err() == .Some(.Busy)
+
+                MockPg.set_next_err("40P01", "deadlock", "", "", 0u32)
+                assert (try sql.exec("UPDATE u SET x = 2", [])).err() == .Some(.Busy)
+
+                MockPg.set_next_err("57014", "statement timeout", "", "", 0u32)
+                assert (try sql.exec("SELECT pg_sleep(10)", [])).err() == .Some(.Timeout)
+
+                MockPg.set_next_err("42601", "syntax error", "", "", 8u32)
+                assert (try sql.exec("SELEC 1", [])).err() == .Some(.Syntax { at: 7u64 })
+
+                assert sql.scalar<i64>("SELECT conn_id", [])? == 1i64
+
+                MockPg.set_close_on_next_exec()
+                assert (try sql.scalar<i64>("SELECT 1", [])).err() == .Some(.Connection)
+                assert sql.scalar<i64>("SELECT conn_id", [])? == 2i64
+                assert Pg.stats().invalidated == 1u64
+
+                // A failed cleanup ROLLBACK on an already-failed tx keeps the primary error snapshot.
+                let tx_failed: u64 = sql.Db.begin(.Deferred)?
+                MockPg.set_next_err("23505", "duplicate key value", "", "users_email_key", 0u32)
+                assert (try sql.Db.run(.In(tx_failed), .Exec, "INSERT INTO u VALUES(1)", [], 0u64)).err() == .Some(.UniqueViolation)
+                MockPg.set_rollback_err_once()
+                assert (try sql.Db.rollback(tx_failed)).err() == .Some(.Connection)
+                let pinned: Option<pg.ServerError> = Pg.last_server_error()
+                assert pinned is .Some(_)
+                if pinned is .Some(srv) {
+                    assert srv.code == "23505"
+                }
+
+                // A failed ROLLBACK on a still-healthy InTx tx does update the snapshot.
+                let tx_ok: u64 = sql.Db.begin(.Deferred)?
+                MockPg.set_rollback_err_once()
+                assert (try sql.Db.rollback(tx_ok)).err() == .Some(.Connection)
+                let replaced: Option<pg.ServerError> = Pg.last_server_error()
+                assert replaced is .Some(_)
+                if replaced is .Some(srv) {
+                    assert srv.code == "08006"
+                }
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+
+priv fn assert_last_pg_code(want: str) needs { Pg } {
+    let last: Option<pg.ServerError> = Pg.last_server_error()
+    assert last is .Some(_)
+    if last is .Some(srv) {
+        assert srv.code == want
+    }
+}
+
+priv fn savepoint_fails_preserving_primary() -> Result<(), sql.Error> needs { sql.Db, Pg, MockPg } {
+    let res: Result<(), sql.Error> = try {
+        sql.savepoint() {
+            MockPg.set_next_err("23503", "foreign key violation", "", "orders_user_fkey", 0u32)
+            let failure_res: Result<(), sql.Error> = try {
+                let _ = sql.exec("INSERT INTO u VALUES(1)", [])?
+                .Ok(())
+            } catch { e => .Err(e) }
+            let failure: sql.Error = match failure_res {
+                .Err(e) => e,
+                .Ok(()) => sql.Error.Internal,
+            }
+            assert failure == sql.Error.ForeignKeyViolation
+            MockPg.set_next_err("57P01", "admin shutdown", "", "", 0u32)
+            fail failure
+        }?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert_last_pg_code("23503")
+    res
+}
+
+test "failed InTx savepoint rollback preserves primary server error only while TxStatus.Failed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            provide { Open(test_pool_cfg(port, 1u64, 8u64)) } {
+                // (a) Failed sql.InTx savepoint rollback preserves the primary 23505 while Failed.
+                let tx_failed: u64 = sql.Db.begin(.Deferred)?
+                provide { sql.InTx(tx_failed) } {
+                    let sp: u64 = sql.Db.begin(.Deferred)?
+                    MockPg.set_next_err("23505", "duplicate key value", "", "users_email_key", 0u32)
+                    assert (try sql.exec("INSERT INTO u VALUES(1)", [])).err() == .Some(.UniqueViolation)
+                    MockPg.set_next_err("57P01", "admin shutdown", "", "", 0u32)
+                    assert (try sql.Db.rollback(sp)).err() == .Some(.Connection)
+                    assert_last_pg_code("23505")
+                }
+                assert_last_pg_code("23505")
+                // Poisoned InTx teardown rolled tx_failed back cleanly, retiring it.
+                assert (try sql.Db.rollback(tx_failed)).err() == .Some(.Transaction)
+
+                // (b) sql.savepoint() end-to-end preserves 23503 when its armed rollback fails.
+                let tx_sp: u64 = sql.Db.begin(.Deferred)?
+                provide { sql.InTx(tx_sp) } {
+                    let res: Result<(), sql.Error> = savepoint_fails_preserving_primary()
+                    assert res.err() == .Some(.ForeignKeyViolation)
+                    assert_last_pg_code("23503")
+                }
+                assert_last_pg_code("23503")
+                assert (try sql.Db.rollback(tx_sp)).err() == .Some(.Transaction)
+
+                // (b2) Sealed InTx -> ReadOnly -> QueryBudget -> Open (inherited in_tx_savepoint ->
+                // run_savepoint) preserves 23505 without charging QueryBudget or tripping ReadOnly,
+                // while direct Db.run_savepoint is still blocked by ReadOnly.
+                let tx_mw: u64 = sql.Db.begin(.ReadOnly)?
+                provide { sql.QueryBudget(1u64) } {
+                    provide { sql.ReadOnly } {
+                        provide { sql.InTx(tx_mw) } {
+                            let sp_mw: u64 = sql.Db.begin(.ReadOnly)?
+                            assert sql.QueryBudgetCtrl.used() == 0u64
+                            MockPg.set_next_err("23505", "duplicate key value", "", "users_email_key", 0u32)
+                            assert (try sql.Db.run(.Auto, .Query, "SELECT 1", [], 0u64)).err() == .Some(.UniqueViolation)
+                            assert sql.QueryBudgetCtrl.used() == 1u64
+                            MockPg.set_next_err("57P01", "admin shutdown", "", "", 0u32)
+                            assert (try sql.Db.run_savepoint(sp_mw, .Rollback, 9u64)).err() == .Some(.Usage)
+                            assert (try sql.Db.rollback(sp_mw)).err() == .Some(.Connection)
+                            assert sql.QueryBudgetCtrl.used() == 1u64
+                            assert_last_pg_code("23505")
+                        }
+                    }
+                }
+                assert_last_pg_code("23505")
+                assert (try sql.Db.rollback(tx_mw)).err() == .Some(.Transaction)
+
+                // (c) Raw Db.run SQL while Failed now overwrites last_server_error.
+                let tx_raw: u64 = sql.Db.begin(.Deferred)?
+                MockPg.set_next_err("23505", "duplicate key value", "", "users_email_key", 0u32)
+                assert (try sql.Db.run(.In(tx_raw), .Exec, "INSERT INTO u VALUES(1)", [], 0u64)).err() == .Some(.UniqueViolation)
+                assert_last_pg_code("23505")
+
+                // Exact raw savepoint rollback string while Failed still overwrites.
+                MockPg.set_next_err("57P01", "admin shutdown", "", "", 0u32)
+                assert (try sql.Db.run(.In(tx_raw), .Exec, "ROLLBACK TO SAVEPOINT sp_1", [], 0u64)).err() == .Some(.Connection)
+                assert_last_pg_code("57P01")
+
+                // Direct Db.run_savepoint Rollback while Failed preserves 57P01 (seq == 0 fails Usage).
+                assert (try sql.Db.run_savepoint(tx_raw, .Save, 0u64)).err() == .Some(.Usage)
+                MockPg.set_next_err("57P02", "crash shutdown", "", "", 0u32)
+                assert (try sql.Db.run_savepoint(tx_raw, .Rollback, 9u64)).err() == .Some(.Connection)
+                assert_last_pg_code("57P01")
+
+                // Non-exact savepoint name overwrites.
+                MockPg.set_next_err("25P02", "current transaction is aborted", "", "", 0u32)
+                assert (try sql.Db.run(.In(tx_raw), .Exec, "ROLLBACK TO SAVEPOINT user_sp", [], 0u64)).err() == .Some(.Transaction)
+                assert_last_pg_code("25P02")
+
+                // Non-empty params overwrite.
+                MockPg.set_next_err("57P02", "crash shutdown", "", "", 0u32)
+                assert (try sql.Db.run(.In(tx_raw), .Exec, "ROLLBACK TO SAVEPOINT sp_1", [sql.int(1i64)], 0u64)).err() == .Some(.Connection)
+                assert_last_pg_code("57P02")
+
+                // Non-zero stmt_id overwrites.
+                MockPg.set_next_err("57P03", "cannot connect now", "", "", 0u32)
+                assert (try sql.Db.run(.In(tx_raw), .Exec, "ROLLBACK TO SAVEPOINT sp_1", [], 1u64)).err() == .Some(.Connection)
+                assert_last_pg_code("57P03")
+
+                // Direct SavepointOp.Save while Failed is rejected with 25P02 and overwrites.
+                assert (try sql.Db.run_savepoint(tx_raw, .Save, 10u64)).err() == .Some(.Transaction)
+                assert_last_pg_code("25P02")
+                sql.Db.rollback(tx_raw)?
+
+                // Open -> InTx: create sp_rel before entering Failed, then verify direct
+                // Db.run_savepoint(.Rollback, 9) preserves 23505 (hitting sql.pg's override),
+                // direct SavepointOp.Save overwrites with 25P02, and RELEASE overwrites with 40001.
+                let tx_rel: u64 = sql.Db.begin(.Deferred)?
+                provide { sql.InTx(tx_rel) } {
+                    let sp_rel: u64 = sql.Db.begin(.Deferred)?
+                    MockPg.set_next_err("23505", "duplicate key value", "", "users_email_key", 0u32)
+                    assert (try sql.Db.run(.In(sp_rel), .Exec, "INSERT INTO u VALUES(1)", [], 0u64)).err() == .Some(.UniqueViolation)
+                    assert_last_pg_code("23505")
+                    MockPg.set_next_err("57P01", "admin shutdown", "", "", 0u32)
+                    assert (try sql.Db.run_savepoint(sp_rel, .Rollback, 9u64)).err() == .Some(.Connection)
+                    assert_last_pg_code("23505")
+                    assert (try sql.Db.run_savepoint(sp_rel, .Save, 10u64)).err() == .Some(.Transaction)
+                    assert_last_pg_code("25P02")
+                    MockPg.set_next_err("40001", "serialization failure", "", "", 0u32)
+                    assert (try sql.Db.commit(sp_rel)).err() == .Some(.Busy)
+                    assert_last_pg_code("40001")
+                }
+                sql.Db.rollback(tx_rel)?
+
+                // TxScope.Auto raw savepoint rollback overwrites (after tx_raw releases the sole pool slot).
+                MockPg.set_next_err("08006", "connection failure", "", "", 0u32)
+                assert (try sql.Db.run(.Auto, .Exec, "ROLLBACK TO SAVEPOINT sp_1", [], 0u64)).err() == .Some(.Connection)
+                assert_last_pg_code("08006")
+
+                // (d) Failed InTx savepoint rollback from an active transaction overwrites.
+                let tx_ok: u64 = sql.Db.begin(.Deferred)?
+                provide { sql.InTx(tx_ok) } {
+                    let sp_ok: u64 = sql.Db.begin(.Deferred)?
+                    MockPg.set_next_err("3B001", "no such savepoint", "", "", 0u32)
+                    assert (try sql.Db.rollback(sp_ok)).err() == .Some(.Internal)
+                    assert_last_pg_code("3B001")
+                }
+                assert_last_pg_code("3B001")
+                assert (try sql.Db.rollback(tx_ok)).err() == .Some(.Transaction)
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "LRU stmt_cache handles hits, stmt_id SQL mismatch, eviction Close, clear_stmt_caches, and PgBouncer cap=0" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            provide { Open(test_pool_cfg(port, 1u64, 2u64)) } {
+                let _ = sql.Db.run(.Auto, .Query, "SELECT a FROM t WHERE id = ?", [sql.int(1i64)], 10u64)?
+                let _ = sql.Db.run(.Auto, .Query, "SELECT a FROM t WHERE id = ?", [sql.int(2i64)], 10u64)?
+                let ev1: Vec<str> = MockPg.events()
+                assert count_prefix(ev1.view_of(), "PARSE:1:s1:") == 1u64
+                assert count_prefix(ev1.view_of(), "BIND:1:s1") == 2u64
+
+                MockPg.clear_events()
+                let _ = sql.Db.run(.Auto, .Query, "SELECT b FROM t WHERE id = ?", [sql.int(3i64)], 10u64)?
+                let ev_col: Vec<str> = MockPg.events()
+                assert has_event(ev_col.view_of(), "PARSE:1::SELECT b FROM t WHERE id = $1")
+                assert has_event(ev_col.view_of(), "BIND:1:")
+
+                let _ = sql.Db.run(.Auto, .Query, "SELECT c FROM t WHERE id = $1", [sql.int(1i64)], 20u64)?
+                let _ = sql.Db.run(.Auto, .Query, "SELECT a FROM t WHERE id = $1", [sql.int(4i64)], 10u64)?
+                MockPg.clear_events()
+                let _ = sql.Db.run(.Auto, .Query, "SELECT d FROM t WHERE id = $1", [sql.int(5i64)], 30u64)?
+                let ev_evict: Vec<str> = MockPg.events()
+                assert has_event(ev_evict.view_of(), "CLOSE_STMT:1:s2")
+                assert has_event(ev_evict.view_of(), "PARSE:1:s3:SELECT d FROM t WHERE id = $1")
+
+                MockPg.clear_events()
+                let _ = sql.Db.run(.Auto, .Query, "SELECT a FROM t WHERE id = $1", [sql.int(6i64)], 0u64)?
+                let ev_bypass: Vec<str> = MockPg.events()
+                assert has_event(ev_bypass.view_of(), "PARSE:1::SELECT a FROM t WHERE id = $1")
+
+                Pg.clear_stmt_caches()
+                MockPg.clear_events()
+                let _ = sql.Db.run(.Auto, .Query, "SELECT a FROM t WHERE id = $1", [sql.int(7i64)], 10u64)?
+                let ev_clr: Vec<str> = MockPg.events()
+                assert count_prefix(ev_clr.view_of(), "CLOSE_STMT:1:") == 2u64
+                assert count_prefix(ev_clr.view_of(), "PARSE:1:s4:") == 1u64
+            }
+
+            MockPg.clear_events()
+            provide { Open(test_pool_cfg(port, 1u64, 0u64)) } {
+                let _ = sql.Db.run(.Auto, .Query, "SELECT 1", [], 42u64)?
+                let _ = sql.Db.run(.Auto, .Query, "SELECT 1", [], 42u64)?
+                let ev_pgb: Vec<str> = MockPg.events()
+                assert count_prefix(ev_pgb.view_of(), "PARSE:2::SELECT 1") == 2u64
+                assert count_prefix(ev_pgb.view_of(), "CLOSE_STMT:") == 0u64
+            }
+
+            MockPg.clear_events()
+            let pgb_cfg: PoolConfig = PoolConfig {
+                pg: test_pg_cfg(port),
+                max_size: 1u64,
+                acquire_timeout_ms: 0u64,
+                stmt_cache: .Off,
+            }
+            provide { Open(pgb_cfg) } {
+                let _ = sql.Db.run(.Auto, .Exec, "UPDATE t SET x = 1", [], 77u64)?
+                let ev_pn: Vec<str> = MockPg.events()
+                assert has_event(ev_pn.view_of(), "PARSE:3::UPDATE t SET x = 1")
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+priv fn nested_tx_insert(val: i64, fail_dup: bool) needs { sql.Db, MockPg } fails { sql.Error } {
+    sql.tx(|mut inner: sql.Tx| -> () {
+        if fail_dup {
+            MockPg.set_next_err("23505", "dup", "", "", 0u32)
+        }
+        let _ = inner.exec(tq("INSERT INTO t VALUES(?)", [sql.int(val)]))?
+    })?
+}
+
+test "transactions commit, roll back, support InTx savepoints, and preserve InTx stmt_id" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            provide { Open(test_pool_cfg(port, 2u64, 16u64)) } {
+                sql.tx(|mut t: sql.Tx| -> () {
+                    let _ = t.exec(tq("INSERT INTO t VALUES(?)", [sql.int(1i64)]))?
+                    let tid: u64 = t.id()
+                    provide { sql.InTx(tid) } {
+                        let qb: sql.QueryBuilder = sql.begin(0u64, 16u64)
+                        qb.lit("SELECT 1")
+                        let q: sql.Query = qb.finish()
+                        assert q.scalar<i64>()? == 1i64
+
+                        assert (try sql.exec_script("SELECT 1")).err() == .Some(.Usage)
+
+                        nested_tx_insert(2i64, false)?
+
+                        let inner_res: Result<(), sql.Error> = try {
+                            nested_tx_insert(2i64, true)?
+                            .Ok(())
+                        } catch { e => .Err(e) }
+                        assert inner_res.err() == .Some(.UniqueViolation)
+
+                        let b: sql.Batch = sql.batch()
+                        let s1: sql.ExecSlot = b.exec(sql.frag("INSERT INTO t VALUES(3)"))
+                        let br: sql.BatchResults = b.run()?
+                        assert br.exec(s1)? == 1i64
+                    }
+                })?
+                let evs: Vec<str> = MockPg.events()
+                assert has_event(evs.view_of(), "QUERY:1:BEGIN")
+                assert has_event(evs.view_of(), "PARSE:1:s2:SELECT 1")
+                assert has_event(evs.view_of(), "BIND:1:s2")
+                assert has_event(evs.view_of(), "EXEC:1::SAVEPOINT sp_1")
+                assert has_event(evs.view_of(), "EXEC:1::RELEASE SAVEPOINT sp_1")
+                assert has_event(evs.view_of(), "EXEC:1::SAVEPOINT sp_2")
+                assert has_event(evs.view_of(), "EXEC:1::ROLLBACK TO SAVEPOINT sp_2")
+                assert has_event(evs.view_of(), "EXEC:1::RELEASE SAVEPOINT sp_2")
+                assert has_event(evs.view_of(), "QUERY:1:COMMIT")
+                assert MockPg.connects() == 1u64
+
+                MockPg.clear_events()
+                let rb_res: Result<(), sql.Error> = try {
+                    sql.tx(|mut t: sql.Tx| -> () {
+                        let _ = t.exec(sql.frag("INSERT INTO t VALUES(4)"))?
+                        fail sql.Error.Usage
+                    })?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                assert rb_res.err() == .Some(.Usage)
+                assert has_event(MockPg.events().view_of(), "QUERY:1:ROLLBACK")
+                assert sql.scalar<i64>("SELECT conn_id", [])? == 1i64
+
+                MockPg.clear_events()
+                let tx_id: u64 = Pg.begin_with(pg.TxOptions { isolation: .Serializable, read_only: true, deferrable: true })?
+                assert has_event(MockPg.events().view_of(), "QUERY:1:BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE")
+                let tx2: u64 = sql.Db.begin(.ReadOnly)?
+                assert has_event(MockPg.events().view_of(), "QUERY:2:BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")
+                assert (try sql.Db.begin(.Deferred)).err() == .Some(.Busy)
+                sql.Db.commit(tx_id)?
+                sql.Db.rollback(tx2)?
+                assert (try sql.Db.commit(tx_id)).err() == .Some(.Transaction)
+
+                let tx3: u64 = sql.Db.begin(.Deferred)?
+                MockPg.set_commit_tag_override("ROLLBACK")
+                assert (try sql.Db.commit(tx3)).err() == .Some(.Transaction)
+
+                let tx4: u64 = sql.Db.begin(.Deferred)?
+                MockPg.set_commit_err_stay_failed()
+                assert (try sql.Db.commit(tx4)).err() == .Some(.Busy)
+                sql.Db.rollback(tx4)?
+
+                let tx5: u64 = sql.Db.begin(.Deferred)?
+                let _ = sql.Db.run(.In(tx5), .Exec, "COMMIT", [], 0u64)?
+                assert (try sql.Db.run(.In(tx5), .Query, "SELECT 1", [], 0u64)).err() == .Some(.Transaction)
+
+                let inv_before: u64 = Pg.stats().invalidated
+                let tx6: u64 = sql.Db.begin(.Deferred)?
+                MockPg.set_rollback_err_once()
+                assert (try sql.Db.rollback(tx6)).err() == .Some(.Connection)
+                assert Pg.stats().invalidated == inv_before + 1u64
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "Tx and InTx preserve stmt_id and cache named statements unless StmtCache is Off" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            MockPg.clear_events()
+            provide { Open(test_pool_cfg(port, 1u64, 8u64)) } {
+                let q_tx: sql.Query = sql.frag("SELECT 1")
+                sql.tx(|mut t: sql.Tx| -> () {
+                    assert t.scalar<i64>(q_tx)? == 1i64
+                    assert t.scalar<i64>(q_tx)? == 1i64
+                    let q_none: sql.Query = sql.frag("SELECT 1").with_prepare(sql.PrepareMode.Never)
+                    assert t.scalar<i64>(q_none)? == 1i64
+                    let tid: u64 = t.id()
+                    provide { sql.InTx(tid) } {
+                        // Distinct SQL gives a distinct auto-hash stmt_id; mock returns canned 1.
+                        let q_in: sql.Query = sql.frag("SELECT 2")
+                        assert q_in.scalar<i64>()? == 1i64
+                        assert q_in.scalar<i64>()? == 1i64
+                    }
+                })?
+                let evs: Vec<str> = MockPg.events()
+                assert has_event(evs.view_of(), "QUERY:1:BEGIN")
+                assert count_prefix(evs.view_of(), "PARSE:1:s1:SELECT 1") == 1u64
+                assert count_prefix(evs.view_of(), "BIND:1:s1") == 2u64
+                assert count_prefix(evs.view_of(), "PARSE:1::SELECT 1") == 1u64
+                assert count_prefix(evs.view_of(), "PARSE:1:s2:SELECT 2") == 1u64
+                assert count_prefix(evs.view_of(), "BIND:1:s2") == 2u64
+                assert has_event(evs.view_of(), "QUERY:1:COMMIT")
+            }
+
+            MockPg.clear_events()
+            provide { Open(test_pool_cfg(port, 1u64, 0u64)) } {
+                let q_tx: sql.Query = sql.frag("SELECT 1")
+                sql.tx(|mut t: sql.Tx| -> () {
+                    assert t.scalar<i64>(q_tx)? == 1i64
+                    let tid: u64 = t.id()
+                    provide { sql.InTx(tid) } {
+                        // Distinct SQL gives a distinct auto-hash stmt_id; mock returns canned 1.
+                        let q_in: sql.Query = sql.frag("SELECT 2")
+                        assert q_in.scalar<i64>()? == 1i64
+                    }
+                })?
+                let evs: Vec<str> = MockPg.events()
+                assert count_prefix(evs.view_of(), "PARSE:2::SELECT 1") == 1u64
+                assert count_prefix(evs.view_of(), "PARSE:2::SELECT 2") == 1u64
+                assert count_prefix(evs.view_of(), "PARSE:2:s") == 0u64
+                assert count_prefix(evs.view_of(), "BIND:2:s") == 0u64
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "Pool reuse, dirty discard, TTL/lifetime expiry, warmup, test_on_checkout, and close" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            let cfg: PoolConfig = PoolConfig {
+                pg: test_pg_cfg(port),
+                max_size: 2u64,
+                min_idle: 1u64,
+                idle_ttl_ns: 100u64,
+                max_lifetime_ns: 500u64,
+                acquire_timeout_ms: 0u64,
+                stmt_cache: .Lru { cap: 8u64 },
+                test_on_checkout: true,
+            }
+            {
+                let p: Pool = Pool.open(cfg)?
+                defer p.close()
+                assert p.warmup()? == 1u64
+                assert p.stats().idle == 1u64 && p.stats().in_use == 0u64
+
+                let inv0: u64 = {
+                    let l1: Lease = p.acquire()?
+                    defer p.release(move l1)
+                    assert p.stats().hits == 1u64
+                    let l2: Lease = p.acquire()?
+                    assert p.stats().misses == 2u64 && p.stats().in_use == 2u64
+                    let r3: Result<Lease, sql.Error> = try p.acquire()
+                    match move r3 {
+                        .Err(e) => assert e == .Busy,
+                        .Ok(l3) => { p.discard(move l3); assert false }
+                    }
+                    let _ = try l2.conn.simple_query("BEGIN")
+                    assert l2.conn.tx_status() == .InTx
+                    let base: u64 = p.stats().invalidated
+                    p.release(move l2)
+                    assert p.stats().invalidated == base + 1u64
+                    assert p.stats().idle == 0u64
+                    base
+                }
+                assert p.stats().idle == 1u64
+
+                provide { Pooled(p) } {
+                    assert (try sql.exec("BEGIN", [])).err() == .Some(.Transaction)
+                    assert Pg.stats().invalidated == inv0 + 2u64
+                    assert Pg.stats().idle == 0u64
+
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 3i64
+                    assert Pg.stats().idle == 1u64
+
+                    // test_on_checkout probe fails when server closes idle conn -> transparently replaces with conn 4.
+                    MockPg.set_close_on_next_exec()
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 4i64
+                    assert Pg.stats().invalidated == inv0 + 3u64
+
+                    let _uncommitted: u64 = sql.Db.begin(.Deferred)?
+                }
+            }
+            assert MockPg.closes() == MockPg.connects()
+
+            let ttl_cfg: PoolConfig = PoolConfig {
+                pg: test_pg_cfg(port),
+                max_size: 2u64,
+                min_idle: 1u64,
+                idle_ttl_ns: 100u64,
+                max_lifetime_ns: 500u64,
+                acquire_timeout_ms: 0u64,
+            }
+            {
+                let tp: Pool = Pool.open(ttl_cfg)?
+                defer tp.close()
+                {
+                    let tl1: Lease = tp.acquire()?
+                    defer tp.release(move tl1)
+                    let tl2: Lease = tp.acquire()?
+                    tp.release(move tl2)
+                }
+                // After 200ns, idle_ttl_ns evicts 1 entry while preserving min_idle = 1.
+                std.sim.ClockCtrl.advance(200u64)
+                assert tp.evict_expired() == 1u64
+                assert tp.stats().idle == 1u64 && tp.stats().evicted_idle == 1u64
+                // After 600ns total, max_lifetime_ns evicts even the min_idle entry.
+                std.sim.ClockCtrl.advance(400u64)
+                assert tp.evict_expired() == 1u64
+                assert tp.stats().idle == 0u64 && tp.stats().evicted_lifetime == 1u64
+            }
+
+            let no_r: Pool = Pool.open(test_pool_cfg(port, 1u64, 4u64))?
+            match move (try no_r.acquire_with_roots()) {
+                .Err(e) => assert e == .Usage,
+                .Ok(lx) => { no_r.discard(move lx); assert false }
+            }
+            no_r.close()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "LiveWithRoots works without std.sys.TlsRoots and sql.Batch pipelines behind one Sync" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            let roots: tls.TrustStore = tls.TrustStore.new()
+            provide { OpenWithRoots(test_pool_cfg(port, 2u64, 8u64), move roots) } {
+                let eb: sql.Batch = sql.batch()
+                let er: sql.BatchResults = eb.run()?
+                assert er.is_empty()
+
+                MockPg.clear_events()
+                MockPg.push_result([], [], "INSERT 0 1")
+                MockPg.push_result(
+                    [MockCol { name: "id", oid: pg.INT8 }, MockCol { name: "name", oid: pg.TEXT }, MockCol { name: "active", oid: pg.BOOL }, MockCol { name: "note", oid: pg.TEXT }],
+                    [[.Some("1"), .Some("first"), .Some("t"), .None]],
+                    "SELECT 1",
+                )
+                MockPg.push_result(
+                    [MockCol { name: "id", oid: pg.INT8 }, MockCol { name: "name", oid: pg.TEXT }, MockCol { name: "active", oid: pg.BOOL }, MockCol { name: "note", oid: pg.TEXT }],
+                    [[.Some("2"), .Some("second"), .Some("f"), .Some("hi")]],
+                    "INSERT 0 1",
+                )
+                let b: sql.Batch = sql.batch()
+                let s_exec: sql.ExecSlot = b.exec(sql.frag("INSERT INTO items VALUES(1)"))
+                let s_q: sql.OneSlot<ItemRow> = b.query_one<ItemRow>(sql.frag("SELECT id, name, active, note FROM items WHERE id = 1"))
+                let s_ret: sql.OneSlot<ItemRow> = b.returning_one<ItemRow>(sql.frag("INSERT INTO items VALUES(2) RETURNING id, name, active, note"))
+                let res: sql.BatchResults = b.run()?
+                assert res.exec(s_exec)? == 1i64
+                assert res.one<ItemRow>(s_q)?.name == "first"
+                assert res.one<ItemRow>(s_ret)?.note == .Some("hi")
+                assert count_prefix(MockPg.events().view_of(), "SYNC:1") == 1u64
+
+                MockPg.set_next_err("23505", "batch dup", "", "pk_items", 0u32)
+                let bf: sql.Batch = sql.batch()
+                let _ = bf.exec(sql.frag("INSERT INTO items VALUES(1)"))
+                let _ = bf.exec(sql.frag("INSERT INTO items VALUES(2)"))
+                assert (try bf.run()).err() == .Some(.UniqueViolation)
+                if Pg.last_server_error() is .Some(srv) {
+                    assert srv.code == "23505" && srv.constraint == "pk_items"
+                } else {
+                    assert false
+                }
+
+                MockPg.clear_events()
+                let bad_ops: [sql.BatchOp; 1] = [
+                    sql.BatchOp { kind: .Exec, sql: "INSERT INTO t VALUES(?)", params: [sql.ext(.Mysql, 1u32, false, [])], stmt_id: 0u64 },
+                ]
+                assert (try sql.Db.run_batch(.Auto, bad_ops)).err() == .Some(.Usage)
+                assert MockPg.events().len() == 0u64
+
+                MockPg.clear_events()
+                Pg.notify("events", "hello")?
+                assert has_event(MockPg.events().view_of(), "QUERY:1:NOTIFY \"events\", 'hello'")
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "Batch.run_in pipelines inside BEGIN behind one Sync" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            provide { Open(test_pool_cfg(port, 2u64, 8u64)) } {
+                MockPg.clear_events()
+                MockPg.push_result([], [], "INSERT 0 1")
+                MockPg.push_result(
+                    [MockCol { name: "id", oid: pg.INT8 }, MockCol { name: "name", oid: pg.TEXT }, MockCol { name: "active", oid: pg.BOOL }, MockCol { name: "note", oid: pg.TEXT }],
+                    [[.Some("7"), .Some("in-tx"), .Some("t"), .None]],
+                    "SELECT 1",
+                )
+                sql.tx(|mut t: sql.Tx| -> () {
+                    let b: sql.Batch = sql.batch()
+                    let s_exec: sql.ExecSlot = b.exec(sql.frag("INSERT INTO items VALUES(1)"))
+                    let s_q: sql.OneSlot<ItemRow> = b.query_one<ItemRow>(sql.frag("SELECT id, name, active, note FROM items WHERE id = 1"))
+                    let br: sql.BatchResults = b.run_in(t)?
+                    assert br.exec(s_exec)? == 1i64
+                    assert br.one<ItemRow>(s_q)? == ItemRow { id: 7i64, name: "in-tx", active: true, note: .None }
+                })?
+                let evs: Vec<str> = MockPg.events()
+                assert has_event(evs.view_of(), "QUERY:1:BEGIN")
+                assert count_prefix(evs.view_of(), "PARSE:1:s") == 2u64
+                assert count_prefix(evs.view_of(), "PARSE:1::") == 0u64
+                assert count_prefix(evs.view_of(), "SYNC:1") == 1u64
+                assert has_event(evs.view_of(), "QUERY:1:COMMIT")
+                assert MockPg.connects() == 1u64
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "R2: driver opt-outs, cross-pool tx_id isolation, warmup with existing idle, and timeout deadline" {
+    // Saturation arithmetic never overflows on huge acquire_timeout_ms.
+    assert std.u64.saturating_mul(0u64, NS_PER_MS) == 0u64
+    assert std.u64.saturating_mul(25u64, NS_PER_MS) == 25_000_000u64
+    let max_ms: u64 = std.u64.MAX / NS_PER_MS
+    assert std.u64.saturating_mul(max_ms, NS_PER_MS) == max_ms * NS_PER_MS
+    assert std.u64.saturating_mul(max_ms + 1u64, NS_PER_MS) == std.u64.MAX
+    assert std.u64.saturating_mul(std.u64.MAX, NS_PER_MS) == std.u64.MAX
+    assert std.time.nanos(std.u64.saturating_mul(std.u64.MAX, NS_PER_MS)).ns == std.i64.MAX
+    assert std.u64.saturating_add(std.u64.MAX - 5u64, 10u64) == std.u64.MAX
+
+    // >32,767 binds fails with sql.Error.Usage (not Internal).
+    let too_many: Vec<sql.Val> = Vec.with_capacity<sql.Val>(MAX_PARAMS + 1u64)
+    for _ in 0u64..(MAX_PARAMS + 1u64) {
+        too_many.push(.Null)
+    }
+    assert (try vals_to_pg_params(too_many.view_of())).err() == .Some(.Usage)
+
+    // PoolConfig.from_pg preserves explicit prepare: .None and caps max_cached_stmts.
+    let cfg_default: pg.Config = test_pg_cfg(5432u16)
+    let from_def: PoolConfig = PoolConfig.from_pg(cfg_default)
+    assert from_def.stmt_cache == .Lru { cap: DEFAULT_STMT_CACHE_CAP }
+
+    let cfg_small: pg.Config = test_pg_cfg(5432u16)
+    cfg_small.max_cached_stmts = 16u64
+    assert PoolConfig.from_pg(cfg_small).stmt_cache == .Lru { cap: 16u64 }
+
+    let cfg_optout: pg.Config = test_pg_cfg(5432u16)
+    cfg_optout.prepare = .None
+    cfg_optout.max_cached_stmts = 0u64
+    assert PoolConfig.from_pg(cfg_optout).stmt_cache is .Off
+    let cfg_prep_only: pg.Config = test_pg_cfg(5432u16)
+    cfg_prep_only.prepare = .None
+    assert PoolConfig.from_pg(cfg_prep_only).stmt_cache is .Off
+    let cfg_zero_only: pg.Config = test_pg_cfg(5432u16)
+    cfg_zero_only.max_cached_stmts = 0u64
+    assert PoolConfig.from_pg(cfg_zero_only).stmt_cache is .Off
+    assert sql.StmtCache.Lru { cap: 5u64 }.cap()? == 5u64
+    let shown_cfg: str = ""
+    std.Show.show(from_def, mut shown_cfg)
+    assert shown_cfg.contains("stmt_cache: ") && shown_cfg.contains("Lru") && shown_cfg.contains("64")
+
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let bad_lru: PoolConfig = PoolConfig { pg: test_pg_cfg(5432u16), stmt_cache: .Lru { cap: 0u64 } }
+            assert (try { let p = Pool.open(bad_lru)?; p.close() }).err() == .Some(.Usage)
+            assert (try sql.StmtCache.Lru { cap: 0u64 }.cap()).err() == .Some(.Usage)
+            assert sql.StmtCache.Off.cap()? == 0u64
+            let port: u16 = MockPg.port()
+
+            // Direct PoolConfig { pg: pg_none, .. } preserves prepare: .None fail-closed.
+            let pg_none: pg.Config = test_pg_cfg(port)
+            pg_none.prepare = .None
+            MockPg.clear_events()
+            provide { Open(PoolConfig { pg: pg_none, max_size: 1u64 }) } {
+                let _ = sql.Db.run(.Auto, .Query, "SELECT 1", [], 101u64)?
+                let _ = sql.Db.run(.Auto, .Query, "SELECT 1", [], 101u64)?
+                let evs: Vec<str> = MockPg.events()
+                assert count_prefix(evs.view_of(), "PARSE:1::SELECT 1") == 2u64
+            }
+
+            // Direct PoolConfig { pg: pg_zero, .. } also preserves
+            // max_cached_stmts: 0 fail-closed.
+            let pg_zero: pg.Config = test_pg_cfg(port)
+            pg_zero.max_cached_stmts = 0u64
+            MockPg.clear_events()
+            provide { Open(PoolConfig { pg: pg_zero, max_size: 1u64 }) } {
+                let _ = sql.Db.run(.Auto, .Query, "SELECT 1", [], 102u64)?
+                let evs: Vec<str> = MockPg.events()
+                assert has_event(evs.view_of(), "PARSE:2::SELECT 1")
+            }
+
+            // Open(PoolConfig.from_pg(...)) preserves prepare: .None and max_cached_stmts: 0.
+            let pg_both: pg.Config = test_pg_cfg(port)
+            pg_both.prepare = .None
+            pg_both.max_cached_stmts = 0u64
+            MockPg.clear_events()
+            provide { Open(PoolConfig.from_pg(pg_both)) } {
+                let _ = sql.Db.run(.Auto, .Exec, "UPDATE t SET x = 1", [], 103u64)?
+                let _ = sql.Db.run(.Auto, .Exec, "UPDATE t SET x = 1", [], 103u64)?
+                let evs: Vec<str> = MockPg.events()
+                assert count_prefix(evs.view_of(), "PARSE:3::UPDATE t SET x = 1") == 2u64
+            }
+
+            // Transaction IDs do not alias across independently opened pools.
+            {
+                let pa: Pool = Pool.open(test_pool_cfg(port, 2u64, 4u64))?
+                defer pa.close()
+                let pb: Pool = Pool.open(test_pool_cfg(port, 2u64, 4u64))?
+                defer pb.close()
+
+                let tx_a: u64 = provide { Pooled(pa) } { sql.Db.begin(.Deferred)? }
+                let tx_b: u64 = provide { Pooled(pb) } { sql.Db.begin(.Deferred)? }
+                assert tx_a != 0u64 && tx_b != 0u64 && tx_a != tx_b
+
+                provide { Pooled(pb) } {
+                    assert (try sql.Db.commit(tx_a)).err() == .Some(.Transaction)
+                    assert (try sql.Db.rollback(tx_a)).err() == .Some(.Transaction)
+                    assert (try sql.Db.run(.In(tx_a), .Exec, "INSERT INTO t VALUES(1)", [], 0u64)).err() == .Some(.Transaction)
+                    assert (try sql.Db.run(.In(tx_a), .Query, "SELECT 1", [], 0u64)).err() == .Some(.Transaction)
+                    sql.Db.commit(tx_b)?
+                }
+                provide { Pooled(pa) } {
+                    sql.Db.commit(tx_a)?
+                }
+            }
+
+            // Warmup holds existing idle connections so min_idle = 2 with 1 idle
+            // opens 1 new connection.
+            {
+                let wcfg: PoolConfig = PoolConfig {
+                    pg: test_pg_cfg(port),
+                    max_size: 4u64,
+                    min_idle: 2u64,
+                    acquire_timeout_ms: 0u64,
+                }
+                let wp: Pool = Pool.open(wcfg)?
+                defer wp.close()
+                let first: Lease = wp.acquire()?
+                wp.release(move first)
+                assert wp.stats().idle == 1u64
+                let before_connects: u64 = MockPg.connects()
+                let added: u64 = wp.warmup()?
+                assert added == 1u64
+                assert wp.stats().idle == 2u64
+                assert MockPg.connects() == before_connects + 1u64
+                assert wp.warmup()? == 0u64
+                assert MockPg.connects() == before_connects + 1u64
+            }
+
+            // Huge acquire_timeout_ms succeeds without trapping; a single deadline
+            // bounds probe retries.
+            {
+                let huge_cfg: PoolConfig = PoolConfig {
+                    pg: test_pg_cfg(port),
+                    max_size: 1u64,
+                    acquire_timeout_ms: std.u64.MAX,
+                }
+                let hp: Pool = Pool.open(huge_cfg)?
+                defer hp.close()
+                let hl: Lease = hp.acquire()?
+                hp.release(move hl)
+            }
+            {
+                let dcfg: PoolConfig = PoolConfig {
+                    pg: test_pg_cfg(port),
+                    max_size: 2u64,
+                    acquire_timeout_ms: 10u64,
+                    test_on_checkout: true,
+                }
+                let dp: Pool = Pool.open(dcfg)?
+                defer dp.close()
+                let dl: Lease = dp.acquire()?
+                dp.release(move dl)
+                let before_c: u64 = MockPg.connects()
+                MockPg.set_close_on_next_exec_after(20_000_000u64)
+                match move (try dp.acquire()) {
+                    .Err(e) => assert e == .Timeout,
+                    .Ok(extra) => { dp.discard(move extra); assert false }
+                }
+                // Deadline expired during probe -> must not dial a replacement connection.
+                assert MockPg.connects() == before_c
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "Pool.warmup propagates server 53300 Busy without leaking leases or permits" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            let cfg: PoolConfig = PoolConfig {
+                pg: test_pg_cfg(port),
+                max_size: 2u64,
+                min_idle: 2u64,
+                acquire_timeout_ms: 0u64,
+            }
+            {
+                let p: Pool = Pool.open(cfg)?
+                defer p.close()
+                let first: Lease = p.acquire()?
+                p.release(move first)
+                assert p.stats().idle == 1u64 && p.stats().in_use == 0u64
+
+                MockPg.set_next_startup_err("53300", "too many connections")
+                assert (try p.warmup()).err() == .Some(.Busy)
+                assert p.stats().idle == 1u64 && p.stats().in_use == 0u64
+                match p.last_server_error() {
+                    .Some(srv) => assert srv.code == "53300",
+                    .None => assert false,
+                }
+
+                // Both permits remain available, and local max_size exhaustion still stops warmup cleanly.
+                let l1: Lease = p.acquire()?
+                defer p.release(move l1)
+                assert p.warmup()? == 1u64
+                assert p.stats().idle == 1u64 && p.stats().in_use == 1u64
+                let l2: Lease = p.acquire()?
+                defer p.release(move l2)
+                assert p.stats().idle == 0u64 && p.stats().in_use == 2u64
+                assert p.warmup()? == 0u64
+            }
+            assert MockPg.closes() == MockPg.connects()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "pg.ServerError.clone preserves all fields" {
+    let orig: pg.ServerError = pg.ServerError {
+        severity: "ERROR",
+        code: "23505",
+        message: "duplicate key value violates unique constraint",
+        detail: "Key (email)=(a@example.com) already exists.",
+        hint: "Use ON CONFLICT DO NOTHING.",
+        position: 42u32,
+        schema: "public",
+        table: "users",
+        column: "email",
+        constraint: "users_email_key",
+    }
+    let cloned: pg.ServerError = orig.clone()
+    assert cloned == orig
+    assert cloned.severity == "ERROR"
+    assert cloned.code == "23505"
+    assert cloned.message == orig.message
+    assert cloned.detail == orig.detail
+    assert cloned.hint == orig.hint
+    assert cloned.position == 42u32
+    assert cloned.schema == "public"
+    assert cloned.table == "users"
+    assert cloned.column == "email"
+    assert cloned.constraint == "users_email_key"
+}
+
+priv fn helper_commit_err(tx_id: u64) -> Option<sql.Error> needs { sql.Db } {
+    (try sql.Db.commit(tx_id)).err()
+}
+
+priv fn helper_rollback_err(tx_id: u64) -> Option<sql.Error> needs { sql.Db } {
+    (try sql.Db.rollback(tx_id)).err()
+}
+
+priv fn helper_exec_script_err(script: str) -> Option<sql.Error> needs { sql.Db } {
+    (try sql.Db.exec_script(script)).err()
+}
+
+priv fn helper_tx_exec_err(tx_id: u64, sql_text: str) -> Option<sql.Error> needs { sql.Db } {
+    (try sql.Db.run(.In(tx_id), .Exec, sql_text, [], 0u64)).err()
+}
+
+priv fn assert_portable_shareable<T: ?Discard + std.Portable + std.Shareable>() {}
+
+priv fn assert_portable<T: ?Discard + std.Portable>() {}
+
+priv fn assert_all_tx_ops_err(tx_id: u64, want: sql.Error) needs { sql.Db } {
+    assert (try sql.Db.run(.In(tx_id), .Exec, "SELECT 1", [], 0u64)).err() == .Some(want)
+    assert (try sql.Db.run(.In(tx_id), .Query, "SELECT 1", [], 0u64)).err() == .Some(want)
+    assert (try sql.Db.run(.In(tx_id), .Returning, "SELECT 1", [], 0u64)).err() == .Some(want)
+    assert (try sql.Db.run_batch(.In(tx_id), [])).err() == .Some(want)
+    assert (try sql.Db.commit(tx_id)).err() == .Some(want)
+    assert (try sql.Db.rollback(tx_id)).err() == .Some(want)
+}
+
+test "commit and rollback keep active tx slot in_flight and report Busy while wire frame is in flight" {
+    assert_portable_shareable<Pool>()
+    assert_portable<Lease>()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            provide { Open(test_pool_cfg(port, 2u64, 16u64)) } {
+                // 1. Concurrent callers observe Busy while COMMIT is in flight, then Transaction once retired.
+                let tx1: u64 = sql.Db.begin(.Deferred)?
+                MockPg.arm_query_gate("COMMIT")
+                let res1: Result<Option<sql.Error>, std.tasks.NoError> = scope {
+                    let f = fork { helper_commit_err(tx1) }
+                    {
+                        defer MockPg.release_query_gate()
+                        assert MockPg.wait_query_gate()
+                        assert_all_tx_ops_err(tx1, .Busy)
+                    }
+                    std.tasks.Task.join<Option<sql.Error>, std.tasks.NoError>(move f)
+                }
+                match res1 {
+                    .Ok(err) => assert err == .None,
+                    .Err(_) => assert false,
+                }
+                assert !MockPg.gate_timed_out()
+                assert_all_tx_ops_err(tx1, .Transaction)
+
+                // 2. Concurrent callers observe Busy while ROLLBACK is in flight, then Transaction once retired.
+                let tx2: u64 = sql.Db.begin(.Deferred)?
+                MockPg.arm_query_gate("ROLLBACK")
+                let res2: Result<Option<sql.Error>, std.tasks.NoError> = scope {
+                    let f = fork { helper_rollback_err(tx2) }
+                    {
+                        defer MockPg.release_query_gate()
+                        assert MockPg.wait_query_gate()
+                        assert_all_tx_ops_err(tx2, .Busy)
+                    }
+                    std.tasks.Task.join<Option<sql.Error>, std.tasks.NoError>(move f)
+                }
+                match res2 {
+                    .Ok(err) => assert err == .None,
+                    .Err(_) => assert false,
+                }
+                assert !MockPg.gate_timed_out()
+                assert_all_tx_ops_err(tx2, .Transaction)
+
+                // 3. Failed COMMIT staying in Failed reports Busy while in flight, restores in-place, and allows rollback.
+                let tx3: u64 = sql.Db.begin(.Deferred)?
+                MockPg.set_commit_err_stay_failed()
+                MockPg.arm_query_gate("COMMIT")
+                let res3: Result<Option<sql.Error>, std.tasks.NoError> = scope {
+                    let f = fork { helper_commit_err(tx3) }
+                    {
+                        defer MockPg.release_query_gate()
+                        assert MockPg.wait_query_gate()
+                        assert_all_tx_ops_err(tx3, .Busy)
+                    }
+                    std.tasks.Task.join<Option<sql.Error>, std.tasks.NoError>(move f)
+                }
+                match res3 {
+                    .Ok(err) => assert err == .Some(.Busy),
+                    .Err(_) => assert false,
+                }
+                assert !MockPg.gate_timed_out()
+                assert (try sql.Db.commit(tx3)).err() == .Some(.Transaction)
+                sql.Db.rollback(tx3)?
+                assert_all_tx_ops_err(tx3, .Transaction)
+                assert Pg.stats().in_use == 0u64
+            }
+            assert MockPg.closes() == MockPg.connects()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "Db.run validates SQL and params before acquiring a connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            let cfg: PoolConfig = PoolConfig {
+                pg: test_pg_cfg(port),
+                max_size: 1u64,
+                acquire_timeout_ms: 0u64,
+                stmt_cache: .Lru { cap: 16u64 },
+            }
+            {
+                let p: Pool = Pool.open(cfg)?
+                defer p.close()
+                provide { Pooled(p) } {
+                    // Fresh pool: rejected with Usage/Syntax without dialing any connection.
+                    assert (try sql.Db.run(.Auto, .Query, "SELECT ?", [sql.ext(.Sqlite, 1u32, false, [])], 1u64)).err() == .Some(.Usage)
+                    assert (try sql.Db.run(.Auto, .Exec, "INSERT INTO t VALUES(?)", [sql.ext(.Sqlite, 1u32, false, [])], 2u64)).err() == .Some(.Usage)
+                    assert (try sql.Db.run(.Auto, .Query, "SELECT 'unterminated ?", [sql.int(1i64)], 3u64)).err() == .Some(.Syntax { at: 7u64 })
+                    assert (try sql.Db.run(.Auto, .Exec, "SELECT 'unterminated ?", [sql.int(1i64)], 4u64)).err() == .Some(.Syntax { at: 7u64 })
+                    assert MockPg.connects() == 0u64
+                    assert p.stats().in_use == 0u64 && p.stats().idle == 0u64
+
+                    // Full pool (max_size = 1, acquire_timeout_ms = 0): valid calls fail Busy, invalid fail Usage/Syntax first.
+                    let held: Lease = p.acquire()?
+                    defer p.release(move held)
+                    assert MockPg.connects() == 1u64
+                    assert (try sql.Db.run(.Auto, .Query, "SELECT 1", [], 0u64)).err() == .Some(.Busy)
+                    assert (try sql.Db.run(.Auto, .Query, "SELECT ?", [sql.ext(.Mysql, 1u32, false, [])], 1u64)).err() == .Some(.Usage)
+                    assert (try sql.Db.run(.Auto, .Exec, "INSERT INTO t VALUES(?)", [sql.ext(.Mysql, 1u32, false, [])], 2u64)).err() == .Some(.Usage)
+                    assert (try sql.Db.run(.Auto, .Query, "SELECT 'unterminated ?", [sql.int(1i64)], 3u64)).err() == .Some(.Syntax { at: 7u64 })
+                    assert (try sql.Db.run(.Auto, .Exec, "SELECT 'unterminated ?", [sql.int(1i64)], 4u64)).err() == .Some(.Syntax { at: 7u64 })
+
+                    // Stale tx_id in Db.run scope still reports Transaction ahead of input validation.
+                    assert (try sql.Db.run(.In(999_999u64), .Query, "SELECT ?", [sql.ext(.Sqlite, 1u32, false, [])], 0u64)).err() == .Some(.Transaction)
+                    assert (try sql.Db.run(.In(999_999u64), .Exec, "SELECT ?", [sql.ext(.Sqlite, 1u32, false, [])], 0u64)).err() == .Some(.Transaction)
+                    assert MockPg.connects() == 1u64
+                }
+            }
+            assert MockPg.closes() == MockPg.connects()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "put_tx_back_in_state and restore_active_tx discard instead of resurrecting retired slots" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            let cfg: PoolConfig = PoolConfig {
+                pg: test_pg_cfg(port),
+                max_size: 2u64,
+                acquire_timeout_ms: 0u64,
+            }
+            {
+                let p: Pool = Pool.open(cfg)?
+                defer p.close()
+                let l1: Lease = p.acquire()?
+                let l2: Lease = match move (try p.acquire()) {
+                    .Ok(l) => move l,
+                    .Err(e) => { p.release(move l1); fail e }
+                }
+
+                // Absent slot: returns .Some(tx) without inserting.
+                let tx1: ActiveTx = active_tx_new(move l1)
+                let (back1, present1): (Option<ActiveTx>, bool) = std.sync.Shared.with_mutex<PoolState, (Option<ActiveTx>, bool)>(
+                    p.inner,
+                    |mut st: PoolState| -> (Option<ActiveTx>, bool) {
+                        let out: Option<ActiveTx> = put_tx_back_in_state(mut st, 42u64, move tx1)
+                        let has: bool = has_active_tx_in_state(st, 42u64)
+                        (move out, has)
+                    },
+                )
+                assert !present1
+                let l1_back: Lease = match move back1 {
+                    .Some(tx) => active_tx_unpack(move tx),
+                    .None => {
+                        p.discard(move l2)
+                        assert false
+                        return
+                    }
+                }
+
+                // Present but not in_flight slot: returns .Some(tx) without overwriting.
+                let ins_tx: ActiveTx = active_tx_new(move l1_back)
+                let extra_tx: ActiveTx = active_tx_new(move l2)
+                let (dup, back2): (Option<ActiveTx>, Option<ActiveTx>) = std.sync.Shared.with_mutex<PoolState, (Option<ActiveTx>, Option<ActiveTx>)>(
+                    p.inner,
+                    |mut st: PoolState| -> (Option<ActiveTx>, Option<ActiveTx>) {
+                        let prev: Option<ActiveTx> = insert_tx_in_state(mut st, 42u64, move ins_tx)
+                        let out: Option<ActiveTx> = put_tx_back_in_state(mut st, 42u64, move extra_tx)
+                        (move prev, move out)
+                    },
+                )
+                let dup_none: bool = dup is .None
+                discard_opt_tx(p, move dup)
+                assert dup_none
+                let l2_back: Lease = match move back2 {
+                    .Some(tx) => active_tx_unpack(move tx),
+                    .None => {
+                        assert false
+                        return
+                    }
+                }
+
+                // retire_active_tx ignores 0u64 and idle (!in_flight) slots.
+                retire_active_tx(p, 0u64)
+                retire_active_tx(p, 42u64)
+                let still_present: bool = std.sync.Shared.with_mutex<PoolState, bool>(
+                    p.inner,
+                    |mut st: PoolState| -> bool { has_active_tx_in_state(st, 42u64) },
+                )
+                assert still_present
+
+                // Retire slot 42 cleanly and release l1_back.
+                let taken: Lease = match move (try take_active_tx(p, 42u64)) {
+                    .Ok(t) => move t,
+                    .Err(e) => { p.discard(move l2_back); fail e }
+                }
+                retire_active_tx(p, 42u64)
+                p.release(move taken)
+
+                // restore_active_tx on absent/retired slot discards cleanly without resurrecting tx_id.
+                let inv_before: u64 = p.stats().invalidated
+                restore_active_tx(p, 42u64, move l2_back)
+                assert p.stats().invalidated == inv_before + 1u64
+                assert p.stats().in_use == 0u64
+                assert (try pool_commit(p, 42u64)).err() == .Some(.Transaction)
+
+                // Both pool permits are still available after discard.
+                let a: Lease = p.acquire()?
+                let b: Lease = match move (try p.acquire()) {
+                    .Ok(l) => move l,
+                    .Err(e) => { p.release(move a); fail e }
+                }
+                p.release(move a)
+                p.release(move b)
+            }
+            assert MockPg.closes() == MockPg.connects()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "failed commit returning ReadyForQuery Idle reports Busy while gated, retires tx, and reuses idle conn" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            provide { Open(test_pool_cfg(port, 2u64, 16u64)) } {
+                let tx: u64 = sql.Db.begin(.Deferred)?
+                let connects_before: u64 = MockPg.connects()
+                let inv_before: u64 = Pg.stats().invalidated
+                MockPg.set_commit_err_idle()
+                MockPg.arm_query_gate("COMMIT")
+                let res: Result<Option<sql.Error>, std.tasks.NoError> = scope {
+                    let f = fork { helper_commit_err(tx) }
+                    {
+                        defer MockPg.release_query_gate()
+                        assert MockPg.wait_query_gate()
+                        assert_all_tx_ops_err(tx, .Busy)
+                    }
+                    std.tasks.Task.join<Option<sql.Error>, std.tasks.NoError>(move f)
+                }
+                match res {
+                    .Ok(err) => assert err == .Some(.UniqueViolation),
+                    .Err(_) => assert false,
+                }
+                assert !MockPg.gate_timed_out()
+                assert_all_tx_ops_err(tx, .Transaction)
+                let st: pool.Stats = Pg.stats()
+                assert st.in_use == 0u64 && st.idle == 1u64 && st.invalidated == inv_before
+                let _ = sql.Db.run(.Auto, .Exec, "SELECT 1", [], 0u64)?
+                assert MockPg.connects() == connects_before
+            }
+            assert MockPg.closes() == MockPg.connects()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "warmup_with_roots and PooledWithRoots omit std.sys.TlsRoots, borrow pool, and reject rootless pools" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            let cfg: PoolConfig = PoolConfig {
+                pg: test_pg_cfg(port),
+                max_size: 2u64,
+                min_idle: 1u64,
+                acquire_timeout_ms: 0u64,
+                stmt_cache: .Lru { cap: 8u64 },
+            }
+            {
+                let roots: tls.TrustStore = tls.TrustStore.new()
+                let p: Pool = Pool.open_with_roots(cfg, move roots)?
+                defer p.close()
+                assert p.warmup_with_roots()? == 1u64
+                assert p.stats().idle == 1u64 && MockPg.connects() == 1u64
+
+                provide { PooledWithRoots(p) } {
+                    assert sql.Db.dialect() == .Postgres
+                    let _ = sql.Db.run(.Auto, .Exec, "SELECT 1", [], 0u64)?
+                }
+                // PooledWithRoots must not close the borrowed pool on exit.
+                assert MockPg.closes() == 0u64
+                assert p.stats().idle == 1u64
+                assert p.warmup_with_roots()? == 0u64
+                provide { PooledWithRoots(p) } {
+                    let _ = sql.Db.run(.Auto, .Exec, "SELECT 2", [], 0u64)?
+                }
+                assert MockPg.connects() == 1u64
+            }
+            {
+                let no_r: Pool = Pool.open(cfg)?
+                defer no_r.close()
+                assert (try no_r.warmup_with_roots()).err() == .Some(.Usage)
+                let pw_res: Result<(), sql.Error> = try {
+                    provide { PooledWithRoots(no_r) } { () }
+                    .Ok(())
+                } catch { e => .Err(e) }
+                assert pw_res.err() == .Some(.Usage)
+                assert MockPg.connects() == 1u64
+            }
+            assert MockPg.closes() == MockPg.connects()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "PoolState tx_index and tx_free reuse slots and enforce zero/duplicate/in-flight invariants" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            let cfg: PoolConfig = PoolConfig {
+                pg: test_pg_cfg(port),
+                max_size: 8u64,
+                acquire_timeout_ms: 0u64,
+            }
+            {
+                let p: Pool = Pool.open(cfg)?
+                defer p.close()
+                for k: u64 in 1u64..=8u64 {
+                    let l: Lease = p.acquire()?
+                    let tx: ActiveTx = active_tx_new(move l)
+                    let prev: Option<ActiveTx> = std.sync.Shared.with_mutex<PoolState, Option<ActiveTx>>(
+                        p.inner, |mut st: PoolState| -> Option<ActiveTx> { insert_tx_in_state(mut st, k, move tx) },
+                    )
+                    let is_none: bool = prev is .None
+                    discard_opt_tx(p, move prev)
+                    assert is_none
+                }
+                // Retire slots 2 and 5, verify has_active_tx_in_state(0) is false even with freed slots.
+                for k: u64 in [2u64, 5u64] {
+                    let l: Lease = take_active_tx(p, k)?
+                    let busy_ok: bool = match move (try take_active_tx(p, k)) { .Ok(l2) => { p.discard(move l2); false }, .Err(_) => true }
+                    assert busy_ok
+                    retire_active_tx(p, k)
+                    p.release(move l)
+                }
+                let (has0, has2, has3, len_before, free_before): (bool, bool, bool, u64, u64) = std.sync.Shared.with_mutex<PoolState, (bool, bool, bool, u64, u64)>(
+                    p.inner, |mut st: PoolState| -> (bool, bool, bool, u64, u64) {
+                        (has_active_tx_in_state(st, 0u64), has_active_tx_in_state(st, 2u64), has_active_tx_in_state(st, 3u64), st.active_txs.len(), st.tx_free.len())
+                    },
+                )
+                assert !has0 && !has2 && has3 && len_before == 8u64 && free_before == 2u64
+
+                // Reject duplicate active id and id 0 without consuming a free slot.
+                let ldup: Lease = p.acquire()?
+                let tdup: ActiveTx = active_tx_new(move ldup)
+                let dup_ret: Option<ActiveTx> = std.sync.Shared.with_mutex<PoolState, Option<ActiveTx>>(
+                    p.inner, |mut st: PoolState| -> Option<ActiveTx> { insert_tx_in_state(mut st, 3u64, move tdup) },
+                )
+                let ldup2: Lease = match move dup_ret { .Some(t) => active_tx_unpack(move t), .None => { assert false; return } }
+                let tzero: ActiveTx = active_tx_new(move ldup2)
+                let zero_ret: Option<ActiveTx> = std.sync.Shared.with_mutex<PoolState, Option<ActiveTx>>(
+                    p.inner, |mut st: PoolState| -> Option<ActiveTx> { insert_tx_in_state(mut st, 0u64, move tzero) },
+                )
+                let lre: Lease = match move zero_ret { .Some(t) => active_tx_unpack(move t), .None => { assert false; return } }
+
+                // Re-inserting 2 new IDs reuses the 2 freed slots without growing active_txs.
+                let tre1: ActiveTx = active_tx_new(move lre)
+                let prev1: Option<ActiveTx> = std.sync.Shared.with_mutex<PoolState, Option<ActiveTx>>(
+                    p.inner, |mut st: PoolState| -> Option<ActiveTx> { insert_tx_in_state(mut st, 99u64, move tre1) },
+                )
+                let ok1: bool = prev1 is .None; discard_opt_tx(p, move prev1); assert ok1
+                let lre2: Lease = p.acquire()?
+                let tre2: ActiveTx = active_tx_new(move lre2)
+                let prev2: Option<ActiveTx> = std.sync.Shared.with_mutex<PoolState, Option<ActiveTx>>(
+                    p.inner, |mut st: PoolState| -> Option<ActiveTx> { insert_tx_in_state(mut st, 100u64, move tre2) },
+                )
+                let ok2: bool = prev2 is .None; discard_opt_tx(p, move prev2); assert ok2
+                let (len_after, free_after, has99, has100): (u64, u64, bool, bool) = std.sync.Shared.with_mutex<PoolState, (u64, u64, bool, bool)>(
+                    p.inner, |mut st: PoolState| -> (u64, u64, bool, bool) {
+                        (st.active_txs.len(), st.tx_free.len(), has_active_tx_in_state(st, 99u64), has_active_tx_in_state(st, 100u64))
+                    },
+                )
+                assert len_after == 8u64 && free_after == 0u64 && has99 && has100
+            }
+            assert MockPg.closes() == MockPg.connects()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "concurrent clear_stmt_caches and immediate acquire Busy during in-flight query" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            provide { Open(test_pool_cfg(port, 1u64, 16u64)) } {
+                // Warm conn 1 and cache statement s1 at cache_epoch 0.
+                let _ = sql.Db.run(.Auto, .Query, "SELECT a FROM t WHERE id = ?", [sql.int(1i64)], 10u64)?
+                let ev_warm: Vec<str> = MockPg.events()
+                assert count_prefix(ev_warm.view_of(), "PARSE:1:s1:") == 1u64
+
+                // Hold conn 1 in flight at cache_epoch 0 while bumping cache_epoch and probing immediate acquire.
+                MockPg.arm_query_gate("SELECT 1")
+                let res: Result<Option<sql.Error>, std.tasks.NoError> = scope {
+                    let f = fork { helper_exec_script_err("SELECT 1") }
+                    {
+                        defer MockPg.release_query_gate()
+                        assert MockPg.wait_query_gate()
+                        let st: pool.Stats = Pg.stats()
+                        assert st.in_use == 1u64 && st.idle == 0u64
+                        assert (try sql.Db.run(.Auto, .Exec, "SELECT 2", [], 0u64)).err() == .Some(.Busy)
+                        assert (try sql.Db.begin(.Deferred)).err() == .Some(.Busy)
+                        Pg.clear_stmt_caches()
+                    }
+                    std.tasks.Task.join<Option<sql.Error>, std.tasks.NoError>(move f)
+                }
+                match res {
+                    .Ok(err) => assert err == .None,
+                    .Err(_) => assert false,
+                }
+                assert !MockPg.gate_timed_out()
+
+                // Conn 1 returned with stale epoch 0; its next checkout must close s1 and re-parse as s2.
+                MockPg.clear_events()
+                let _ = sql.Db.run(.Auto, .Query, "SELECT a FROM t WHERE id = ?", [sql.int(2i64)], 10u64)?
+                let ev_after: Vec<str> = MockPg.events()
+                assert MockPg.connects() == 1u64
+                assert has_event(ev_after.view_of(), "CLOSE_STMT:1:s1")
+                assert count_prefix(ev_after.view_of(), "PARSE:1:s2:") == 1u64
+            }
+            assert MockPg.closes() == MockPg.connects()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "extended tx query keeps active tx slot in_flight and reports Busy without blocking other pool conns" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            provide { Open(test_pool_cfg(port, 2u64, 16u64)) } {
+                let tx: u64 = sql.Db.begin(.Deferred)?
+                MockPg.arm_query_gate("SELECT 1")
+                let res: Result<Option<sql.Error>, std.tasks.NoError> = scope {
+                    let f = fork { helper_tx_exec_err(tx, "SELECT 1") }
+                    {
+                        defer MockPg.release_query_gate()
+                        assert MockPg.wait_query_gate()
+                        assert_all_tx_ops_err(tx, .Busy)
+                        assert (try sql.Db.run(.Auto, .Exec, "SELECT 2", [], 0u64)).err() == .None
+                    }
+                    std.tasks.Task.join<Option<sql.Error>, std.tasks.NoError>(move f)
+                }
+                match res {
+                    .Ok(err) => assert err == .None,
+                    .Err(_) => assert false,
+                }
+                assert !MockPg.gate_timed_out()
+                sql.Db.commit(tx)?
+                assert_all_tx_ops_err(tx, .Transaction)
+                assert Pg.stats().in_use == 0u64
+            }
+            assert MockPg.closes() == MockPg.connects()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+@derive(Copy)
+priv enum WantAppliedCache {
+    Usage,
+    Off,
+    Lru(u64),
+}
+
+@derive(Copy)
+priv struct StmtCacheCase {
+    priv prepare: pg.PrepareMode,
+    priv max_cached: u64,
+    priv pool_cache: sql.StmtCache,
+    priv want_from_pg: sql.StmtCache,
+    priv want_applied: WantAppliedCache,
+}
+
+test "PoolConfig.from_pg and apply_stmt_cache_config agree fail-closed across config matrix" {
+    let cases: Vec<StmtCacheCase> = [
+        // prepare: .None always disables regardless of max_cached_stmts; Lru { cap: 0 } still fails Usage.
+        StmtCacheCase { prepare: .None, max_cached: 0u64, pool_cache: .Off, want_from_pg: .Off, want_applied: .Off },
+        StmtCacheCase { prepare: .None, max_cached: 0u64, pool_cache: .Lru { cap: 0u64 }, want_from_pg: .Off, want_applied: .Usage },
+        StmtCacheCase { prepare: .None, max_cached: 0u64, pool_cache: .Lru { cap: 16u64 }, want_from_pg: .Off, want_applied: .Off },
+        StmtCacheCase { prepare: .None, max_cached: 32u64, pool_cache: .Off, want_from_pg: .Off, want_applied: .Off },
+        StmtCacheCase { prepare: .None, max_cached: 32u64, pool_cache: .Lru { cap: 0u64 }, want_from_pg: .Off, want_applied: .Usage },
+        StmtCacheCase { prepare: .None, max_cached: 32u64, pool_cache: .Lru { cap: 16u64 }, want_from_pg: .Off, want_applied: .Off },
+        StmtCacheCase { prepare: .None, max_cached: 64u64, pool_cache: .Off, want_from_pg: .Off, want_applied: .Off },
+        StmtCacheCase { prepare: .None, max_cached: 64u64, pool_cache: .Lru { cap: 0u64 }, want_from_pg: .Off, want_applied: .Usage },
+        StmtCacheCase { prepare: .None, max_cached: 64u64, pool_cache: .Lru { cap: 16u64 }, want_from_pg: .Off, want_applied: .Off },
+        StmtCacheCase { prepare: .None, max_cached: 500u64, pool_cache: .Off, want_from_pg: .Off, want_applied: .Off },
+        StmtCacheCase { prepare: .None, max_cached: 500u64, pool_cache: .Lru { cap: 0u64 }, want_from_pg: .Off, want_applied: .Usage },
+        StmtCacheCase { prepare: .None, max_cached: 500u64, pool_cache: .Lru { cap: 16u64 }, want_from_pg: .Off, want_applied: .Off },
+        // prepare: .Auto with max_cached_stmts: 0 also fails closed.
+        StmtCacheCase { prepare: .Auto, max_cached: 0u64, pool_cache: .Off, want_from_pg: .Off, want_applied: .Off },
+        StmtCacheCase { prepare: .Auto, max_cached: 0u64, pool_cache: .Lru { cap: 0u64 }, want_from_pg: .Off, want_applied: .Usage },
+        StmtCacheCase { prepare: .Auto, max_cached: 0u64, pool_cache: .Lru { cap: 16u64 }, want_from_pg: .Off, want_applied: .Off },
+        // prepare: .Auto with positive max_cached_stmts caps from_pg at DEFAULT_STMT_CACHE_CAP and honors pool_cache.
+        StmtCacheCase { prepare: .Auto, max_cached: 32u64, pool_cache: .Off, want_from_pg: .Lru { cap: 32u64 }, want_applied: .Off },
+        StmtCacheCase { prepare: .Auto, max_cached: 32u64, pool_cache: .Lru { cap: 0u64 }, want_from_pg: .Lru { cap: 32u64 }, want_applied: .Usage },
+        StmtCacheCase { prepare: .Auto, max_cached: 32u64, pool_cache: .Lru { cap: 16u64 }, want_from_pg: .Lru { cap: 32u64 }, want_applied: .Lru(16u64) },
+        StmtCacheCase { prepare: .Auto, max_cached: 64u64, pool_cache: .Off, want_from_pg: .Lru { cap: DEFAULT_STMT_CACHE_CAP }, want_applied: .Off },
+        StmtCacheCase { prepare: .Auto, max_cached: 64u64, pool_cache: .Lru { cap: 0u64 }, want_from_pg: .Lru { cap: DEFAULT_STMT_CACHE_CAP }, want_applied: .Usage },
+        StmtCacheCase { prepare: .Auto, max_cached: 64u64, pool_cache: .Lru { cap: 16u64 }, want_from_pg: .Lru { cap: DEFAULT_STMT_CACHE_CAP }, want_applied: .Lru(16u64) },
+        StmtCacheCase { prepare: .Auto, max_cached: 500u64, pool_cache: .Off, want_from_pg: .Lru { cap: DEFAULT_STMT_CACHE_CAP }, want_applied: .Off },
+        StmtCacheCase { prepare: .Auto, max_cached: 500u64, pool_cache: .Lru { cap: 0u64 }, want_from_pg: .Lru { cap: DEFAULT_STMT_CACHE_CAP }, want_applied: .Usage },
+        StmtCacheCase { prepare: .Auto, max_cached: 500u64, pool_cache: .Lru { cap: 16u64 }, want_from_pg: .Lru { cap: DEFAULT_STMT_CACHE_CAP }, want_applied: .Lru(16u64) },
+    ]
+    for i in 0u64..cases.len() {
+        let c: StmtCacheCase = cases[i]
+        let cfg: pg.Config = test_pg_cfg(5432u16)
+        cfg.prepare = c.prepare
+        cfg.max_cached_stmts = c.max_cached
+
+        let disabled: bool = pg_stmt_cache_disabled(cfg)
+        assert disabled == (c.want_from_pg is .Off)
+
+        let from_pg: PoolConfig = PoolConfig.from_pg(cfg)
+        assert from_pg.stmt_cache == c.want_from_pg
+
+        let rt: pg.Config = apply_stmt_cache_config(from_pg.pg, from_pg.stmt_cache)?
+        match c.want_from_pg {
+            .Off => {
+                assert rt.prepare is .None
+                assert rt.max_cached_stmts == 0u64
+            },
+            .Lru { cap } => {
+                assert rt.prepare is .Auto
+                assert rt.max_cached_stmts == cap
+            },
+        }
+
+        match c.want_applied {
+            .Usage => assert (try apply_stmt_cache_config(cfg, c.pool_cache)).err() == .Some(.Usage),
+            .Off => {
+                let out: pg.Config = apply_stmt_cache_config(cfg, c.pool_cache)?
+                assert out.prepare is .None
+                assert out.max_cached_stmts == 0u64
+            },
+            .Lru(cap) => {
+                assert !disabled
+                let out: pg.Config = apply_stmt_cache_config(cfg, c.pool_cache)?
+                assert out.prepare is .Auto
+                assert out.max_cached_stmts == cap
+            },
+        }
+    }
+}
+
+priv fn make_notice_body(msg: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_byte('V')
+    body.push_str("NOTICE")
+    body.push_byte(0)
+    body.push_byte('M')
+    body.push_str(msg)
+    body.push_byte(0)
+    body.push_byte(0)
+    body
+}
+
+priv fn make_param_body(name: str, value: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_str(name)
+    body.push_byte(0)
+    body.push_str(value)
+    body.push_byte(0)
+    body
+}
+
+priv fn make_notification_body(pid: u32, channel: str, payload: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(pid)
+    body.push_str(channel)
+    body.push_byte(0)
+    body.push_str(payload)
+    body.push_byte(0)
+    body
+}
+
+test "Pool discards server-closed idle connections without test_on_checkout" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port = MockPg.port()
+            let cfg = PoolConfig {
+                pg: test_pg_cfg(port),
+                max_size: 3,
+                min_idle: 3,
+                acquire_timeout_ms: 0,
+            }
+            {
+                let p = Pool.open(cfg)?
+                defer p.close()
+                let warmed = p.warmup()?
+                assert warmed == 3
+                assert p.stats().idle == 3
+                assert MockPg.connects() == 3
+
+                provide { Pooled(p) } {
+                    // Record a prior server error to confirm discarding dead idle conns does not overwrite it.
+                    MockPg.set_next_err("23505", "duplicate key value", "", "u_pkey", 0)
+                    assert (try sql.exec("INSERT INTO u VALUES(1)", [])).err() == .Some(.UniqueViolation)
+                    assert_last_pg_code("23505")
+                    MockPg.clear_events()
+
+                    // 1. pg_terminate_backend on all 3 idle conns (57P01 ErrorResponse + TCP FIN).
+                    let term: Vec<u8> = []
+                    srv_err("57P01", "terminating connection due to administrator command", "", "", 0, mut term)
+                    MockPg.send_all_servers(term)
+                    MockPg.close_all_servers()
+
+                    // All 5 queries succeed immediately; the 3 dead conns are evicted abortively and conn 4 handles all 5.
+                    for _ in 0..5 {
+                        assert sql.scalar<i64>("SELECT conn_id", [])? == 4
+                    }
+                    assert Pg.stats().invalidated == 3
+                    assert MockPg.connects() == 4
+                    assert_last_pg_code("23505")
+                    let ev1 = MockPg.events()
+                    assert !has_event(ev1.view_of(), "TERMINATE:1")
+                    assert !has_event(ev1.view_of(), "TERMINATE:2")
+                    assert !has_event(ev1.view_of(), "TERMINATE:3")
+
+                    // 2. ErrorResponse without TCP FIN still discards conn 4 abortively.
+                    MockPg.set_reject_send_conn(4)
+                    MockPg.send_all_servers(term)
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 5
+                    assert Pg.stats().invalidated == 4
+                    assert MockPg.rejected_sends() == 0
+                    assert !has_event(MockPg.events().view_of(), "TERMINATE:4")
+                    MockPg.set_reject_send_conn(0)
+
+                    // 3. Silent TCP FIN (no ErrorResponse) on conn 5.
+                    MockPg.close_all_servers()
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 6
+                    assert Pg.stats().invalidated == 5
+                    assert !has_event(MockPg.events().view_of(), "TERMINATE:5")
+
+                    // 4. Benign NoticeResponse, ParameterStatus, and NotificationResponse are recorded into Conn's inbox.
+                    let nbody = make_notice_body("heads up")
+                    let pbody = make_param_body("application_name", "updated")
+                    let abody = make_notification_body(42, "ch", "ok")
+                    let benign: Vec<u8> = []
+                    srv_msg('N', nbody.view_of(), mut benign)
+                    srv_msg('S', pbody.view_of(), mut benign)
+                    srv_msg('A', abody.view_of(), mut benign)
+                    MockPg.send_all_servers(benign)
+                    let lease = p.acquire()?
+                    assert lease.conn.server_param("application_name") == .Some("updated")
+                    let notices = lease.conn.drain_notices()
+                    assert notices.len() == 1
+                    assert notices[0].message == "heads up"
+                    let notifications = lease.conn.drain_notifications()
+                    assert notifications.len() == 1
+                    assert notifications[0].pid == 42
+                    assert notifications[0].channel == "ch"
+                    assert notifications[0].payload == "ok"
+                    p.release(move lease)
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 6
+                    assert Pg.stats().invalidated == 5
+
+                    // 5. Exactly 64 mixed async frames survive on conn 6.
+                    let ok64: Vec<u8> = []
+                    for _ in 0..22 { srv_msg('N', nbody.view_of(), mut ok64) }
+                    for _ in 0..21 { srv_msg('S', pbody.view_of(), mut ok64) }
+                    for _ in 0..21 { srv_msg('A', abody.view_of(), mut ok64) }
+                    MockPg.send_all_servers(ok64)
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 6
+                    assert Pg.stats().invalidated == 5
+
+                    // 6. 64 async frames followed by TCP FIN still detects EOF and discards conn 6.
+                    MockPg.send_all_servers(ok64)
+                    MockPg.close_all_servers()
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 7
+                    assert Pg.stats().invalidated == 6
+                    assert !has_event(MockPg.events().view_of(), "TERMINATE:6")
+
+                    // 7. Notice-only flood (65 frames) on conn 7 closes abortively without writing to a backpressured peer.
+                    let nflood: Vec<u8> = []
+                    for _ in 0..65 { srv_msg('N', nbody.view_of(), mut nflood) }
+                    MockPg.set_reject_send_conn(7)
+                    MockPg.send_all_servers(nflood)
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 8
+                    assert Pg.stats().invalidated == 7
+                    assert MockPg.rejected_sends() == 0
+                    assert !has_event(MockPg.events().view_of(), "TERMINATE:7")
+                    MockPg.set_reject_send_conn(0)
+
+                    // 8. Mixed flood (20 notices + 20 params + 25 notifications = 65) on conn 8 closes abortively.
+                    let mflood: Vec<u8> = []
+                    for _ in 0..20 { srv_msg('N', nbody.view_of(), mut mflood) }
+                    for _ in 0..20 { srv_msg('S', pbody.view_of(), mut mflood) }
+                    for _ in 0..25 { srv_msg('A', abody.view_of(), mut mflood) }
+                    MockPg.set_reject_send_conn(8)
+                    MockPg.send_all_servers(mflood)
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 9
+                    assert Pg.stats().invalidated == 8
+                    assert MockPg.rejected_sends() == 0
+                    assert !has_event(MockPg.events().view_of(), "TERMINATE:8")
+                    MockPg.set_reject_send_conn(0)
+
+                    // 9. Incomplete fatal ErrorResponse (leading 'E' byte only, no FIN) discards conn 9 immediately.
+                    MockPg.send_all_servers(['E'])
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 10
+                    assert Pg.stats().invalidated == 9
+                    assert !has_event(MockPg.events().view_of(), "TERMINATE:9")
+
+                    // 10. Stray ReadyForQuery while idle discards conn 10 immediately.
+                    let stray: Vec<u8> = []
+                    srv_ready('I', mut stray)
+                    MockPg.send_all_servers(stray)
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 11
+                    assert Pg.stats().invalidated == 10
+                    assert !has_event(MockPg.events().view_of(), "TERMINATE:10")
+
+                    // 11. Oversized declared async frame header (> 64 KiB) discards conn 11 immediately.
+                    let huge_hdr: Vec<u8> = []
+                    huge_hdr.push_byte('N')
+                    huge_hdr.push_u32_be(100_000)
+                    MockPg.send_all_servers(huge_hdr)
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 12
+                    assert Pg.stats().invalidated == 11
+                    assert !has_event(MockPg.events().view_of(), "TERMINATE:11")
+
+                    // 12. Malformed async frame header (length < 4) discards conn 12 immediately.
+                    let bad_hdr: Vec<u8> = []
+                    bad_hdr.push_byte('N')
+                    bad_hdr.push_u32_be(3)
+                    MockPg.send_all_servers(bad_hdr)
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 13
+                    assert Pg.stats().invalidated == 12
+                    assert !has_event(MockPg.events().view_of(), "TERMINATE:12")
+
+                    // 13. Trickled partial notice (> 8 reads) closes conn 13 abortively under backpressure.
+                    let full_n: Vec<u8> = []
+                    srv_msg('N', nbody.view_of(), mut full_n)
+                    assert full_n.len() > 10
+                    let trickle = std.slice.to_vec(full_n.view_of()[0..10])
+                    MockPg.set_max_recv_chunk(13, 1)
+                    MockPg.set_reject_send_conn(13)
+                    MockPg.send_all_servers(trickle)
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 14
+                    assert Pg.stats().invalidated == 13
+                    assert MockPg.rejected_sends() == 0
+                    assert !has_event(MockPg.events().view_of(), "TERMINATE:13")
+                    MockPg.set_max_recv_chunk(0, 0)
+                    MockPg.set_reject_send_conn(0)
+
+                    // 14. In-budget partial notice stays buffered across checkout and completes on the next checkout.
+                    let part1 = std.slice.to_vec(full_n.view_of()[0..6])
+                    let part2 = std.slice.to_vec(full_n.view_of()[6..])
+                    MockPg.send_all_servers(part1)
+                    let l2 = p.acquire()?
+                    assert l2.conn.drain_notices().len() == 0
+                    MockPg.send_all_servers(part2)
+                    p.release(move l2)
+                    let l3 = p.acquire()?
+                    let completed = l3.conn.drain_notices()
+                    assert completed.len() == 1
+                    assert completed[0].message == "heads up"
+                    p.release(move l3)
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 14
+                    assert Pg.stats().invalidated == 13
+                }
+            }
+            // Healthy conn 14 receives Terminate on normal pool close, confirming the check above is live.
+            assert has_event(MockPg.events().view_of(), "TERMINATE:14")
+            assert MockPg.closes() == MockPg.connects()
+
+            // 15. Byte budget respects Config.max_pipeline_rx_bytes when smaller than 64 KiB.
+            let pg_small = test_pg_cfg(port)
+            pg_small.max_pipeline_rx_bytes = 256
+            let cfg_small = PoolConfig {
+                pg: pg_small,
+                max_size: 1,
+                min_idle: 1,
+                acquire_timeout_ms: 0,
+            }
+            {
+                let ps = Pool.open(cfg_small)?
+                defer ps.close()
+                let _ = ps.warmup()?
+                provide { Pooled(ps) } {
+                    let cid_before = sql.scalar<i64>("SELECT conn_id", [])?
+                    let big_n: Vec<u8> = []
+                    let big_body = make_notice_body(std.text.repeat("x", 300))
+                    srv_msg('N', big_body.view_of(), mut big_n)
+                    MockPg.set_reject_send_conn(cid_before.to_u64())
+                    MockPg.send_all_servers(big_n)
+                    let cid_after = sql.scalar<i64>("SELECT conn_id", [])?
+                    assert cid_after == cid_before + 1
+                    assert Pg.stats().invalidated == 1
+                    assert MockPg.rejected_sends() == 0
+                    assert !has_event(MockPg.events().view_of(), "TERMINATE:${cid_before}")
+                    MockPg.set_reject_send_conn(0)
+
+                    // Cumulative byte budget: 20 small notices (< 64 frames) totaling > 256 bytes.
+                    let many_n: Vec<u8> = []
+                    let small_body = make_notice_body("0123456789")
+                    for _ in 0..20 { srv_msg('N', small_body.view_of(), mut many_n) }
+                    assert many_n.len() > 256
+                    MockPg.set_reject_send_conn(cid_after.to_u64())
+                    MockPg.send_all_servers(many_n)
+                    let cid_third = sql.scalar<i64>("SELECT conn_id", [])?
+                    assert cid_third == cid_after + 1
+                    assert Pg.stats().invalidated == 2
+                    assert MockPg.rejected_sends() == 0
+                    assert !has_event(MockPg.events().view_of(), "TERMINATE:${cid_after}")
+                    MockPg.set_reject_send_conn(0)
+                }
+            }
+            assert MockPg.closes() == MockPg.connects()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}

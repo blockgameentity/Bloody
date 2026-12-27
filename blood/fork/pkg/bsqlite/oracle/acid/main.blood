@@ -1,0 +1,1033 @@
+/// Linux and Apple Darwin interop and crash oracle for `bsqlite`.
+/// Drives the pinned `sqlite3` executable and `bsqlite` CLI as separate processes
+/// with no SQLite library bindings.
+namespace bsqlite.acid;
+
+priv struct Fail {
+    priv msg: str,
+}
+
+priv struct EnvCtx {
+    priv blood: str,
+    priv sqlite: str,
+    priv probe: str,
+    priv darwin: bool,
+}
+
+priv struct RunOut {
+    priv exit: std.sys.Exit,
+    priv stdout: Vec<u8>,
+    priv stderr: Vec<u8>,
+}
+
+priv struct FileSnap {
+    priv suffix: str,
+    priv present: bool,
+    priv data: Vec<u8>,
+}
+
+priv struct NamedSnap {
+    priv name: str,
+    priv data: Vec<u8>,
+}
+
+priv struct TraceHit {
+    priv syscall: str,
+    priv nth: u64,
+    priv suffix: str,
+}
+
+priv struct CutSpec {
+    priv event: str,
+    priv side: str,
+    priv pos: i64,
+}
+
+priv struct KillCase {
+    priv name: str,
+    priv template: Option<str>,
+    priv sql: str,
+    priv query: str,
+    priv before: Vec<u8>,
+    priv after: Vec<u8>,
+    priv cuts: Vec<CutSpec>,
+}
+
+priv struct ChildPipe {
+    priv child: std.sys.IoChild,
+    priv out: std.bytes.Bytes,
+    priv pos: u64,
+}
+
+priv struct WorkerStats {
+    priv correct: u64,
+    priv busy: u64,
+    priv silent: u64,
+    priv unexpected: u64,
+    priv overlap: u64,
+    priv examples: Vec<str>,
+}
+
+priv const NS_SEC: u64 = 1_000_000_000u64
+
+priv const PROBE_C: str = r#"// Test-only syscall cut points for a locally built Darwin CLI.
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static int logfd = -1;
+static const char *cut;
+static int remaining;
+__attribute__((constructor)) static void begin(void) {
+    cut = getenv("BSQLITE_CUT");
+    remaining = cut ? atoi(getenv("BSQLITE_NTH")) : -1;
+    logfd = open(getenv("BSQLITE_TRACE"), O_CREAT|O_WRONLY|O_EXCL|O_CLOEXEC, 0600);
+    if (logfd < 0) _exit(120);
+}
+static void record(const char *event, int fd, const char *name, int full) {
+    if (logfd < 0) return;
+    int saved = errno;
+    char path[PATH_MAX];
+    if (!name && fcntl(fd, F_GETPATH, path) != 0) _exit(121);
+    if (dprintf(logfd, "%s(%d<%s>%s)\n", event, fd, name ? name : path,
+                full ? ", F_FULLFSYNC" : "") < 0) _exit(122);
+    if (cut && strcmp(event,cut)==0 && --remaining==0) {
+        dprintf(logfd, "killed by SIGKILL\n");
+        kill(getpid(), SIGKILL);
+        _exit(123);
+    }
+    errno = saved;
+}
+static ssize_t probed_write(int f,const void *p,size_t n,off_t at) {
+    record("pwrite64",f,NULL,0);
+    return pwrite(f,p,n,at);
+}
+static int probed_resize(int f,off_t n) { record("ftruncate",f,NULL,0); return ftruncate(f,n); }
+static int probed_sync(int f) { record("fsync",f,NULL,0); return fsync(f); }
+static int probed_unlink(const char *p) { record("unlink",-1,p,0); return unlink(p); }
+static int probed_fcntl(int f,int cmd,...) {
+    if (cmd == F_FULLFSYNC) {
+        record("fsync",f,NULL,1);
+        int rc = fcntl(f,cmd,0);
+        int saved = errno;
+        if (logfd >= 0) dprintf(logfd,"F_FULLFSYNC returned %d\n",rc);
+        errno = saved;
+        return rc;
+    }
+    if (cmd == F_GETFD || cmd == F_GETFL) return fcntl(f,cmd);
+    va_list ap;
+    va_start(ap,cmd);
+    int rc;
+    if (cmd == F_OFD_GETLK || cmd == F_OFD_SETLK || cmd == F_GETLK || cmd == F_SETLK || cmd == F_GETPATH)
+        rc = fcntl(f,cmd,va_arg(ap,void *));
+    else
+        rc = fcntl(f,cmd,va_arg(ap,int));
+    va_end(ap);
+    return rc;
+}
+#define PROBE(hook,original) \
+    __attribute__((used,section("__DATA,__interpose"))) \
+    static const struct { const void *newfn,*oldfn; } pair_##original = { (const void *)hook,(const void *)original }
+PROBE(probed_write,pwrite);
+PROBE(probed_resize,ftruncate);
+PROBE(probed_sync,fsync);
+PROBE(probed_unlink,unlink);
+PROBE(probed_fcntl,fcntl);
+"#
+
+priv fn die(msg: str) -> Fail {
+    Fail { msg: msg.clone() }
+}
+
+priv fn ensure(cond: bool, msg: str) fails { Fail } {
+    if !cond {
+        fail Fail { msg: msg.clone() }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    b.push_str(line)
+    b.push_byte(10u8)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch { e => std.sys.Stdio.eprintln("acid: stdout: ${e.kind.message()}") }
+}
+
+priv fn io_fail(ctx: str, e: std.sys.IoError) -> Fail {
+    Fail { msg: "$ctx: ${e.kind.message()} (${e.path})" }
+}
+
+priv fn preview(data: [u8], limit: u64) -> str {
+    let n: u64 = if data.len > limit { limit } else { data.len }
+    std.text.from_utf8_lossy(data[0u64..n])
+}
+
+priv fn tail_str(s: str, limit: u64) -> str {
+    let n: u64 = s.len()
+    if n <= limit { s.clone() } else { s[n - limit..n].clone() }
+}
+
+priv fn exit_str(e: std.sys.Exit) -> str {
+    match e {
+        .Code { code } => "code($code)",
+        .Signal { number } => "signal($number)",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn is_ok(e: std.sys.Exit) -> bool {
+    e is std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn is_code(e: std.sys.Exit, want: u8) -> bool {
+    match e {
+        .Code { code } => code == want,
+        _ => false,
+    }
+}
+
+priv fn is_sigkill(e: std.sys.Exit) -> bool {
+    match e {
+        .Signal { number } => number == 9u8,
+        .Code { code } => code == 137u8,
+        _ => false,
+    }
+}
+
+priv fn is_sigkill_exact(e: std.sys.Exit) -> bool {
+    match e {
+        .Signal { number } => number == 9u8,
+        _ => false,
+    }
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn bytes_eq_v(a: Vec<u8>, b: Vec<u8>) -> bool {
+    std.bytes.eq(a.view_of(), b.view_of())
+}
+
+priv fn bytes_eq_s(a: Vec<u8>, b: str) -> bool {
+    let bv: Vec<u8> = std.bytes.of_str(b)
+    std.bytes.eq(a.view_of(), bv.view_of())
+}
+
+priv fn bytes_contains_s(a: [u8], needle: str) -> bool {
+    let nv: Vec<u8> = std.bytes.of_str(needle)
+    if nv.len() == 0u64 { return true }
+    std.bytes.find(a, 0u64, a.len, nv.view_of()) < a.len
+}
+
+priv fn bytes_starts_s(a: [u8], prefix: str) -> bool {
+    let pv: Vec<u8> = std.bytes.of_str(prefix)
+    std.bytes.starts_with(a, pv.view_of())
+}
+
+priv fn bytes_count_nonoverlap(hay: [u8], needle: [u8]) -> u64 {
+    if needle.len == 0u64 { return 0u64 }
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    while at + needle.len <= hay.len {
+        let pos: u64 = std.bytes.find(hay, at, hay.len, needle)
+        if pos >= hay.len { break }
+        count = count + 1u64
+        at = pos + needle.len
+    }
+    count
+}
+
+priv fn concat_bytes(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len + b.len)
+    out.push_bytes(a)
+    out.push_bytes(b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn prefix_bytes(a: str, b: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len)
+    out.push_str(a)
+    out.push_bytes(b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn u16_be(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 8u64) | b[at + 1u64].to_u64()
+}
+
+priv fn u32_be(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 24u64)
+        | (b[at + 1u64].to_u64() << 16u64)
+        | (b[at + 2u64].to_u64() << 8u64)
+        | b[at + 3u64].to_u64()
+}
+
+priv fn u32_le(b: [u8], at: u64) -> u64 {
+    b[at].to_u64()
+        | (b[at + 1u64].to_u64() << 8u64)
+        | (b[at + 2u64].to_u64() << 16u64)
+        | (b[at + 3u64].to_u64() << 24u64)
+}
+
+priv fn any_nonzero(b: [u8], from: u64, to: u64) -> bool {
+    for i: u64 in from..to {
+        if b[i] != 0u8 { return true }
+    }
+    false
+}
+
+priv fn split_byte(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let raw: [u8] = s
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == sep {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out.push(s[start..raw.len].clone())
+    out
+}
+
+priv fn join_str(parts: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for i: u64 in 0u64..parts.len() {
+        if i > 0u64 { out.push(sep) }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn trim_bytes_str(b: [u8]) -> str {
+    std.text.trim(std.text.from_utf8_lossy(b))
+}
+
+priv fn parse_i64_req(s: str, ctx: str) -> i64 fails { Fail } {
+    try { std.text.parse_i64(std.text.trim(s))? } catch {
+        _ => fail Fail { msg: "$ctx: invalid integer '$s'" },
+    }
+}
+
+priv fn parse_u64_req(s: str, ctx: str) -> u64 fails { Fail } {
+    try { std.text.parse_u64(std.text.trim(s))? } catch {
+        _ => fail Fail { msg: "$ctx: invalid unsigned integer '$s'" },
+    }
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    let t: str = std.text.trim(s)
+    if t.len() == 0u64 { return .None }
+    try { .Some(std.text.parse_i64(t)?) } catch {
+        std.Malformed => .None,
+        std.Overflow => .None,
+    }
+}
+
+// ── Filesystem helpers ────────────────────────────────────────────────────────
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.exists(path)? } catch { e => fail io_fail("exists", e) }
+}
+
+priv fn fs_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.read(path)? } catch { e => fail io_fail("read", e) }
+}
+
+priv fn fs_read_lossy(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let b: Vec<u8> = fs_read(path)?
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn fs_write(path: str, move data: Vec<u8>) needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.write(path, data)? } catch { e => fail io_fail("write", e) }
+}
+
+priv fn fs_write_slice(path: str, data: [u8]) needs { std.sys.Fs } fails { Fail } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len)
+    b.push_bytes(data)
+    fs_write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn fs_write_str(path: str, s: str) needs { std.sys.Fs } fails { Fail } {
+    fs_write(path, bytes_of(s))?
+}
+
+priv fn fs_touch(path: str) needs { std.sys.Fs } fails { Fail } {
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)? } catch {
+        e => fail io_fail("touch", e),
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn fs_size(path: str) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { e => fail io_fail("stat", e) }
+    st.len
+}
+
+priv fn fs_unlink_ok(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists(path)).ok() ?? false {
+        let _ = (try std.sys.Fs.remove(path)).ok()
+    }
+}
+
+priv fn fs_mkdir(path: str) needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.create_dir(path)? } catch { e => fail io_fail("mkdir", e) }
+}
+
+priv fn fs_copy(from: str, to: str) needs { std.sys.Fs } fails { Fail } {
+    let _ = try { std.sys.Fs.copy_file(from, to)? } catch { e => fail io_fail("copy", e) }
+}
+
+priv fn fs_link(from: str, to: str) needs { std.sys.Fs } fails { Fail } {
+    try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+    } catch { e => fail io_fail("link", e) }
+}
+
+priv fn fs_symlink(target: str, link: str) needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.symlink(target, link)? } catch { e => fail io_fail("symlink", e) }
+}
+
+priv fn fs_chmod(path: str, mode: u32) needs { std.sys.Fs } fails { Fail } {
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        e => fail io_fail("chmod open", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.set_file_mode(fd, mode)? } catch { e => fail io_fail("chmod", e) }
+}
+
+priv fn fs_chmod_quiet(path: str, mode: u32) needs { std.sys.Fs, std.sys.Stdio } {
+    try { fs_chmod(path, mode)? } catch { Fail { msg } => std.sys.Stdio.eprintln("acid: chmod cleanup: $msg") }
+}
+
+priv fn fs_list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.list(dir)? } catch { e => fail io_fail("list", e) }
+}
+
+priv fn try_lock(fd: std.os.Fd, mode: std.os.FlockMode) -> bool needs { std.sys.Fs } fails { Fail } {
+    try {
+        std.sys.Fs.lock(fd, mode)?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .WouldBlock => false,
+            _ => fail Fail { msg: "lock: ${kind.message()} ($path)" },
+        },
+    }
+}
+
+priv fn files_snap(db: str) -> Vec<FileSnap> needs { std.sys.Fs } fails { Fail } {
+    let suffixes: [str; 4] = ["", "-wal", "-shm", "-journal"]
+    let out: Vec<FileSnap> = Vec.new()
+    for i: u64 in 0u64..4u64 {
+        let s: str = suffixes[i].clone()
+        let p: str = "$db$s"
+        if fs_exists(p)? {
+            out.push(FileSnap { suffix: s, present: true, data: fs_read(p)? })
+        } else {
+            out.push(FileSnap { suffix: s, present: false, data: Vec.new() })
+        }
+    }
+    out
+}
+
+priv fn snap_eq(a: Vec<FileSnap>, b: Vec<FileSnap>) -> bool {
+    if a.len() != b.len() { return false }
+    for i: u64 in 0u64..a.len() {
+        if a[i].suffix != b[i].suffix || a[i].present != b[i].present { return false }
+        if !bytes_eq_v(a[i].data, b[i].data) { return false }
+    }
+    true
+}
+
+priv fn snap_get(snaps: Vec<FileSnap>, suffix: str) -> Vec<u8> fails { Fail } {
+    for i: u64 in 0u64..snaps.len() {
+        if snaps[i].suffix == suffix && snaps[i].present {
+            return snaps[i].data.clone()
+        }
+    }
+    fail Fail { msg: "missing snapshot sidecar '$suffix'" }
+}
+
+priv fn snap_only_empty_main(snaps: Vec<FileSnap>) -> bool {
+    for i: u64 in 0u64..snaps.len() {
+        if snaps[i].suffix == "" {
+            if !snaps[i].present || snaps[i].data.len() != 0u64 { return false }
+        } else {
+            if snaps[i].present { return false }
+        }
+    }
+    true
+}
+
+priv fn copy_db(src: str, dst: str) needs { std.sys.Fs } fails { Fail } {
+    let suffixes: [str; 4] = ["", "-journal", "-shm", "-wal"]
+    for i: u64 in 0u64..4u64 {
+        let s: str = suffixes[i]
+        let f: str = "$src$s"
+        if fs_exists(f)? {
+            fs_copy(f, "$dst$s")?
+        }
+    }
+}
+
+priv fn write_snap(snaps: Vec<FileSnap>, dst: str) needs { std.sys.Fs } fails { Fail } {
+    for i: u64 in 0u64..snaps.len() {
+        if snaps[i].present {
+            fs_write("$dst${snaps[i].suffix}", snaps[i].data.clone())?
+        }
+    }
+}
+
+priv fn inventory(folder: str, prefix: str) -> Vec<NamedSnap> needs { std.sys.Fs } fails { Fail } {
+    let entries: Vec<std.sys.DirEntry> = fs_list(folder)?
+    let names: Vec<str> = Vec.new()
+    for i: u64 in 0u64..entries.len() {
+        if std.text.starts_with(entries[i].name, prefix) {
+            names.push(entries[i].name.clone())
+        }
+    }
+    names.sort()
+    let out: Vec<NamedSnap> = Vec.new()
+    for i: u64 in 0u64..names.len() {
+        let nm: str = names[i].clone()
+        out.push(NamedSnap { name: nm.clone(), data: fs_read("$folder/$nm")? })
+    }
+    out
+}
+
+priv fn inv_eq(a: Vec<NamedSnap>, b: Vec<NamedSnap>) -> bool {
+    if a.len() != b.len() { return false }
+    for i: u64 in 0u64..a.len() {
+        if a[i].name != b[i].name { return false }
+        if !bytes_eq_v(a[i].data, b[i].data) { return false }
+    }
+    true
+}
+
+// ── Environment & process helpers ─────────────────────────────────────────────
+
+priv fn env_copy() -> Vec<str> needs { std.sys.Env } {
+    let raw: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
+    let out: Vec<str> = Vec.with_capacity(raw.len() + 4u64)
+    for entry in raw {
+        let k: str = std.text.from_utf8_lossy(entry.key.view_of())
+        let v: str = std.text.from_utf8_lossy(entry.value.view_of())
+        out.push("${k}=${v}")
+    }
+    out
+}
+
+priv fn env_unset(mut env: Vec<str>, key: str) {
+    let pat: str = "$key="
+    let kept: Vec<str> = Vec.with_capacity(env.len())
+    for i: u64 in 0u64..env.len() {
+        if !std.text.starts_with(env[i], pat) {
+            kept.push(env[i].clone())
+        }
+    }
+    env = move kept
+}
+
+priv fn env_set(mut env: Vec<str>, key: str, val: str) {
+    env_unset(mut env, key)
+    env.push("$key=$val")
+}
+
+priv fn mk_cmd(argv: Vec<str>, cwd: str, env: Option<Vec<str>>, timeout_sec: u64) -> std.sys.Command {
+    let c: std.sys.Command = std.sys.command(argv[0u64])
+    for i: u64 in 1u64..argv.len() {
+        std.sys.arg(mut c, argv[i])
+    }
+    if cwd.len() > 0u64 {
+        std.sys.in_dir(mut c, cwd)
+    }
+    c.env = env.clone()
+    if timeout_sec > 0u64 {
+        std.sys.timeout(mut c, timeout_sec * NS_SEC)
+    }
+    c
+}
+
+priv fn run_raw(
+    argv: Vec<str>,
+    stdin: [u8],
+    cwd: str,
+    env: Option<Vec<str>>,
+    timeout_sec: u64,
+) -> RunOut needs { std.sys.Process } fails { Fail } {
+    let c: std.sys.Command = mk_cmd(argv, cwd, env, timeout_sec)
+    let child: std.sys.IoChild = try { std.sys.spawn_io(c, std.sys.SpawnOptions.piped())? } catch {
+        e => fail io_fail("spawn ${argv[0u64]}", e),
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let step: Option<str> = try {
+        if stdin.len > 0u64 {
+            child.write_all(stdin)?
+        }
+        child.close_stdin()
+        loop {
+            let n: u64 = child.read_stdout_some(mut out)?
+            if n == 0u64 { break }
+        }
+        loop {
+            let n: u64 = child.read_stderr_some(mut err_b)?
+            if n == 0u64 { break }
+        }
+        .None
+    } catch {
+        e => .Some("io ${argv[0u64]}: ${e.kind.message()}"),
+    }
+    match step {
+        .Some(msg) => {
+            std.sys.IoChild.abort(move child)
+            fail Fail { msg }
+        },
+        .None => (),
+    }
+    let exit: std.sys.Exit = try { std.sys.IoChild.close_exit(move child)? } catch {
+        e => fail io_fail("wait ${argv[0u64]}", e),
+    }
+    RunOut {
+        exit,
+        stdout: std.bytes.Bytes.into_vec(move out),
+        stderr: std.bytes.Bytes.into_vec(move err_b),
+    }
+}
+
+priv fn spawn_pipe(argv: Vec<str>, cwd: str, timeout_sec: u64, drop_stdout: bool) -> ChildPipe needs { std.sys.Process } fails { Fail } {
+    let c: std.sys.Command = mk_cmd(argv, cwd, .None, timeout_sec)
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    if drop_stdout {
+        opts.stdout = std.sys.Stream.Null
+    }
+    let child: std.sys.IoChild = try { std.sys.spawn_io(c, opts)? } catch {
+        e => fail io_fail("spawn ${argv[0u64]}", e),
+    }
+    ChildPipe { child, out: std.bytes.Bytes.new(), pos: 0u64 }
+}
+
+priv fn cp_abort(move cp: ChildPipe) needs { std.sys.Process } {
+    let ChildPipe { child, out: _, pos: _ } = move cp
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn cp_read_byte(mut cp: ChildPipe, timeout_sec: u64) -> Option<u8> fails { Fail } {
+    while cp.pos >= cp.out.len() {
+        let n: u64 = try { cp.child.read_stdout_within(mut cp.out, timeout_sec * NS_SEC)? } catch {
+            e => fail io_fail("read_byte", e),
+        }
+        if n == 0u64 { return .None }
+    }
+    let b: u8 = cp.out.byte(cp.pos)
+    cp.pos = cp.pos + 1u64
+    .Some(b)
+}
+
+priv fn cp_read_line(mut cp: ChildPipe, timeout_sec: u64) -> Option<Vec<u8>> fails { Fail } {
+    loop {
+        let view: [u8] = cp.out.view_of()
+        let nl: u64 = std.bytes.find_byte(view, cp.pos, view.len, 10u8)
+        if nl < view.len {
+            let end: u64 = nl + 1u64
+            let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - cp.pos)
+            line.push_bytes(view[cp.pos..end])
+            cp.pos = end
+            if cp.pos == view.len {
+                cp.out.clear()
+                cp.pos = 0u64
+            }
+            return .Some(std.bytes.Bytes.into_vec(move line))
+        }
+        let n: u64 = try { cp.child.read_stdout_within(mut cp.out, timeout_sec * NS_SEC)? } catch {
+            e => fail io_fail("read_line", e),
+        }
+        if n == 0u64 {
+            if cp.pos < cp.out.len() {
+                let v2: [u8] = cp.out.view_of()
+                let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v2.len - cp.pos)
+                line.push_bytes(v2[cp.pos..v2.len])
+                cp.out.clear()
+                cp.pos = 0u64
+                return .Some(std.bytes.Bytes.into_vec(move line))
+            }
+            return .None
+        }
+    }
+}
+
+priv fn cp_drain_stderr(mut cp: ChildPipe) -> Vec<u8> {
+    let err_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let r: u64 = try { cp.child.read_stderr_within(mut err_b, 2u64 * NS_SEC)? } catch { std.sys.IoError { .. } => 0u64 }
+        if r == 0u64 { break }
+    }
+    std.bytes.Bytes.into_vec(move err_b)
+}
+
+priv fn cp_send_until(mut cp: ChildPipe, sql: str, marker: str, timeout_sec: u64) -> Vec<str> fails { Fail } {
+    let payload: str = "$sql\n.print $marker\n"
+    let pv: Vec<u8> = bytes_of(payload)
+    try { cp.child.write_all(pv.view_of())? } catch { e => fail io_fail("send write", e) }
+    let want: str = "$marker\n"
+    let rows: Vec<str> = Vec.new()
+    loop {
+        match cp_read_line(mut cp, timeout_sec)? {
+            .None => {
+                let eb: Vec<u8> = cp_drain_stderr(mut cp)
+                fail Fail { msg: "unexpected EOF before '$marker' on '${preview(pv.view_of(), 120u64)}': ${preview(eb.view_of(), 400u64)}" }
+            },
+            .Some(line) => {
+                if bytes_eq_s(line, want) {
+                    return rows
+                }
+                rows.push(trim_bytes_str(line.view_of()))
+            },
+        }
+    }
+}
+
+priv fn cp_finish(move cp: ChildPipe, timeout_sec: u64) -> RunOut needs { std.sys.Process } fails { Fail } {
+    let ChildPipe { child, out, pos } = move cp
+    let res_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if pos < out.len() {
+        let v: [u8] = out.view_of()
+        res_out.push_bytes(v[pos..v.len])
+    }
+    let err_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let step: Option<str> = try {
+        child.close_stdin()
+        loop {
+            let n: u64 = child.read_stdout_within(mut res_out, timeout_sec * NS_SEC)?
+            if n == 0u64 { break }
+        }
+        loop {
+            let n: u64 = child.read_stderr_within(mut err_b, timeout_sec * NS_SEC)?
+            if n == 0u64 { break }
+        }
+        .None
+    } catch { e => .Some("finish io: ${e.kind.message()}") }
+    match step {
+        .Some(msg) => {
+            std.sys.IoChild.abort(move child)
+            fail Fail { msg }
+        },
+        .None => (),
+    }
+    let exit: std.sys.Exit = try { std.sys.IoChild.close_exit(move child)? } catch {
+        e => fail io_fail("finish wait", e),
+    }
+    RunOut {
+        exit,
+        stdout: std.bytes.Bytes.into_vec(move res_out),
+        stderr: std.bytes.Bytes.into_vec(move err_b),
+    }
+}
+
+priv fn cp_kill_wait(move cp: ChildPipe, timeout_sec: u64) -> std.sys.Exit needs { std.sys.Process } fails { Fail } {
+    let ChildPipe { child, out: _, pos: _ } = move cp
+    let polled: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+    match polled {
+        .Some(ex) => {
+            std.sys.IoChild.abort(move child)
+            ex
+        },
+        .None => {
+            let pid: u32 = child.pid()
+            if pid > 0u32 {
+                let _ = (try std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)).ok()
+            }
+            let waited: Option<std.sys.Exit> = try { child.wait_within(timeout_sec * NS_SEC)? } catch { std.sys.IoError { .. } => .None }
+            std.sys.IoChild.abort(move child)
+            match waited {
+                .Some(ex) => ex,
+                .None => std.sys.Exit.Unknown,
+            }
+        },
+    }
+}
+
+priv fn cmd_blood(ctx: EnvCtx, db: str) -> Vec<str> {
+    [ctx.blood.clone(), db.clone()]
+}
+
+priv fn cmd_sqlite(ctx: EnvCtx, db: str) -> Vec<str> {
+    [
+        ctx.sqlite.clone(),
+        "-init",
+        "/dev/null",
+        "-bail",
+        "-batch",
+        "-noheader",
+        "-cmd",
+        ".mode list --escape off",
+        "-cmd",
+        r#".separator "\t""#,
+        db.clone(),
+    ]
+}
+
+priv fn run_blood_opt(ctx: EnvCtx, db: str, sql: str, ok: bool) -> Vec<u8> needs { std.sys.Process } fails { Fail } {
+    let sv: Vec<u8> = bytes_of(sql)
+    let r: RunOut = run_raw(cmd_blood(ctx, db), sv.view_of(), "", .None, 120u64)?
+    ensure(is_ok(r.exit) == ok,
+        "blood expected ok=$ok got ${exit_str(r.exit)} sql='${preview(sv.view_of(), 200u64)}' err='${preview(r.stderr.view_of(), 600u64)}'")?
+    r.stdout
+}
+
+priv fn run_blood(ctx: EnvCtx, db: str, sql: str) -> Vec<u8> needs { std.sys.Process } fails { Fail } {
+    run_blood_opt(ctx, db, sql, true)?
+}
+
+/// Run a writable bsqlite script against `db` while holding a stock sqlite3
+/// read transaction open so `wal_close` leaves `-wal` intact, then copy `db`
+/// and `-wal` (without `-shm`) to `dst` before closing the sqlite3 reader.
+priv fn run_blood_keep_wal(ctx: EnvCtx, db: str, dst: str, sql: str) needs { std.sys.Fs, std.sys.Process } fails { Fail } {
+    let suffixes: [str; 4] = ["", "-wal", "-shm", "-journal"]
+    for i: u64 in 0u64..4u64 { fs_unlink_ok("$dst${suffixes[i]}") }
+    let holder: ChildPipe = spawn_pipe([ctx.sqlite.clone(), "-batch", "-bail", db.clone()], "", 30u64, false)?
+    let step_err: Option<str> = try {
+        let _ = cp_send_until(mut holder, "BEGIN; SELECT count(*) FROM sqlite_schema;", "done", 15u64)?
+        let _ = run_blood(ctx, db, sql)?
+        fs_copy(db, dst)?
+        if fs_exists("$db-wal")? { fs_copy("$db-wal", "$dst-wal")? }
+        let _ = cp_send_until(mut holder, "COMMIT;", "done", 15u64)?
+        .None
+    } catch { Fail { msg } => .Some(msg) }
+    if step_err is .Some(msg) {
+        cp_abort(move holder)
+        fail Fail { msg }
+    }
+    let fin: RunOut = cp_finish(move holder, 15u64)?
+    ensure(is_ok(fin.exit), "keep_wal holder exit ${exit_str(fin.exit)}: ${preview(fin.stderr.view_of(), 200u64)}")?
+}
+
+priv fn run_sqlite(ctx: EnvCtx, db: str, sql: str) -> Vec<u8> needs { std.sys.Process } fails { Fail } {
+    let sv: Vec<u8> = bytes_of(sql)
+    let r: RunOut = run_raw(cmd_sqlite(ctx, db), sv.view_of(), "", .None, 120u64)?
+    ensure(is_ok(r.exit),
+        "sqlite3 failed ${exit_str(r.exit)} sql='${preview(sv.view_of(), 200u64)}' err='${preview(r.stderr.view_of(), 600u64)}'")?
+    r.stdout
+}
+
+priv fn check(ctx: EnvCtx, db: str, query: str, expected: [u8]) needs { std.sys.Process } fails { Fail } {
+    let actual: Vec<u8> = run_blood(ctx, db, query)?
+    ensure(std.bytes.eq(actual.view_of(), expected),
+        "Blood mismatch on '$query': got='${preview(actual.view_of(), 256u64)}' want='${preview(expected, 256u64)}'")?
+    let data: Vec<u8> = run_sqlite(ctx, db, "PRAGMA integrity_check; PRAGMA foreign_key_check; $query")?
+    let want: Vec<u8> = prefix_bytes("ok\n", expected)
+    ensure(bytes_eq_v(data, want),
+        "sqlite3 mismatch on '$query': got='${preview(data.view_of(), 400u64)}' want='${preview(expected, 256u64)}'")?
+}
+
+priv fn check_s(ctx: EnvCtx, db: str, query: str, expected: str) needs { std.sys.Process } fails { Fail } {
+    let ev: Vec<u8> = bytes_of(expected)
+    check(ctx, db, query, ev.view_of())?
+}
+
+priv fn both(ctx: EnvCtx, db: str, ref_db: str, sql: str) needs { std.sys.Process } fails { Fail } {
+    let want: Vec<u8> = run_sqlite(ctx, ref_db, sql)?
+    let got: Vec<u8> = run_blood(ctx, db, sql)?
+    ensure(bytes_eq_v(got, want),
+        "parity mismatch on '${tail_str(sql, 200u64)}': got='${preview(got.view_of(), 256u64)}' want='${preview(want.view_of(), 256u64)}'")?
+}
+
+priv fn build_probe(ctx: EnvCtx) needs { std.sys.Process } fails { Fail } {
+    let argv: Vec<str> = ["xcrun", "clang", "-Wall", "-Werror", "-dynamiclib", "-o", ctx.probe.clone(), "-x", "c", "-"]
+    let pv: Vec<u8> = bytes_of(PROBE_C)
+    let r: RunOut = run_raw(argv, pv.view_of(), "", .None, 120u64)?
+    ensure(is_ok(r.exit), "build_probe failed ${exit_str(r.exit)}: ${preview(r.stderr.view_of(), 600u64)}")?
+}
+
+priv fn traced(
+    ctx: EnvCtx,
+    db: str,
+    sql: str,
+    log: str,
+    event: Option<str>,
+    nth: Option<u64>,
+) -> RunOut needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fail } {
+    let events: str = "pwrite64,fsync,ftruncate,unlink"
+    fs_unlink_ok(log)
+    let env: Vec<str> = env_copy()
+    let argv: Vec<str> = Vec.new()
+    if ctx.darwin {
+        env_set(mut env, "DYLD_INSERT_LIBRARIES", ctx.probe)
+        env_set(mut env, "BSQLITE_TRACE", log)
+        match event {
+            .Some(ev) => {
+                let n: u64 = nth ?? 0u64
+                env_set(mut env, "BSQLITE_CUT", ev)
+                env_set(mut env, "BSQLITE_NTH", "$n")
+            },
+            .None => {
+                env_unset(mut env, "BSQLITE_CUT")
+                env_unset(mut env, "BSQLITE_NTH")
+            },
+        }
+    } else {
+        argv.push("strace")
+        argv.push(if event is .Some { "-q" } else { "-qq" })
+        argv.push("-yy")
+        argv.push("-s")
+        argv.push("32")
+        argv.push("-o")
+        argv.push(log.clone())
+        argv.push("-e")
+        argv.push("trace=$events")
+        match event {
+            .Some(ev) => {
+                let n: u64 = nth ?? 0u64
+                argv.push("-e")
+                argv.push("inject=$ev:signal=SIGKILL:when=$n")
+            },
+            .None => (),
+        }
+    }
+    argv.push(ctx.blood.clone())
+    argv.push(db.clone())
+    let sv: Vec<u8> = bytes_of(sql)
+    run_raw(argv, sv.view_of(), "", .Some(env), 120u64)?
+}
+// ── Test suites ───────────────────────────────────────────────────────────────
+
+priv fn oracle(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    let db: str = "$folder/new.db"
+    let ref_db: str = "$folder/ref.db"
+    both(ctx, db, ref_db, r#"
+      PRAGMA journal_mode=WAL;
+      BEGIN IMMEDIATE;
+      CREATE TABLE t(id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE UNIQUE,
+          a INTEGER DEFAULT 4 NOT NULL CHECK(a>0), raw BLOB);
+      CREATE TABLE w(v TEXT, a INTEGER, b TEXT, PRIMARY KEY (b DESC, a)) WITHOUT ROWID;
+      CREATE INDEX by_a ON t(a DESC,code);
+      CREATE UNIQUE INDEX ux ON w(v);
+      INSERT INTO t(id,code,raw) VALUES(-9,'red',x'0001'),(42,'green',x'ff'),(NULL,'blue',NULL)
+          RETURNING id,code,a,hex(raw);
+      INSERT OR IGNORE INTO t(code) VALUES('RED'),('yellow');
+      INSERT OR REPLACE INTO t(id,code,a) VALUES(17,'green',7);
+      SAVEPOINT s;
+      DROP TABLE w;
+      DELETE FROM t;
+      ROLLBACK TO s;
+      RELEASE s;
+      INSERT INTO w SELECT code,a,code FROM t;
+      UPDATE t SET a=a+3,code=upper(code) WHERE id>=17;
+      DELETE FROM t WHERE id=43;
+      COMMIT;
+      BEGIN DEFERRED; DROP INDEX ux; DROP TABLE t; ROLLBACK;
+      SELECT * FROM w ORDER BY b,a;
+      SELECT id,code,a,hex(raw) FROM t ORDER BY id;
+    "#)?
+    ensure(!fs_exists("$db-wal")? && !fs_exists("$db-shm")?, "expected wal and shm removed on close")?
+    ensure(fs_size(db)? > 4096u64, "expected checkpointed pages in main")?
+    let bad_sqls: [str; 5] = [
+        "INSERT INTO t(code) VALUES('fresh'),('red') RETURNING id",
+        "UPDATE t SET a=0",
+        "INSERT INTO t(code,a) VALUES('fresh',NULL)",
+        "INSERT INTO w VALUES('red',99,'z')",
+        "BEGIN; DELETE FROM t; INSERT INTO t(a) VALUES(-3); COMMIT",
+    ]
+    for i: u64 in 0u64..5u64 {
+        ensure(run_blood_opt(ctx, db, bad_sqls[i], false)?.len() == 0u64, "expected empty stdout on failure")?
+    }
+    let query: str = "SELECT id,code,a,hex(raw) FROM t ORDER BY id; SELECT v,a,b FROM w ORDER BY b,a;"
+    let want_q: Vec<u8> = run_sqlite(ctx, ref_db, query)?
+    check(ctx, db, query, want_q.view_of())?
+    let c_edit: str = "INSERT INTO t(id,code,a) VALUES(100,'violet',9); UPDATE w SET v=v||'_c' WHERE a=4;"
+    let _ = run_sqlite(ctx, ref_db, c_edit)?
+    let _ = run_sqlite(ctx, db, c_edit)?
+    both(ctx, db, ref_db, r#"
+      SAVEPOINT x; UPDATE t SET a=a+1 WHERE id=100; DELETE FROM w WHERE a=7; RELEASE x;
+      DROP INDEX ux; CREATE UNIQUE INDEX ux_new ON w(v DESC);
+      SELECT id FROM t INDEXED BY by_a WHERE a=10;
+    "#)?
+    let want_q2: Vec<u8> = run_sqlite(ctx, ref_db, query)?
+    check(ctx, db, query, want_q2.view_of())?
+    say("new + C edit + Blood edit: parity, integrity_check=ok, foreign_key_check=empty")
+
+    let src: str = "$folder/live.db"
+    let snap: str = "$folder/snapshot.db"
+    let snap_in: Vec<u8> = bytes_of("PRAGMA journal_mode=WAL; CREATE TABLE x(id INTEGER PRIMARY KEY,v TEXT); INSERT INTO x VALUES(1,'c');\n.shell cp live.db snapshot.db\n.shell cp live.db-wal snapshot.db-wal\n")
+    let sr: RunOut = run_raw([ctx.sqlite.clone(), "-batch", "-bail", src], snap_in.view_of(), folder, .None, 120u64)?
+    ensure(is_ok(sr.exit), "snapshot sqlite failed: ${preview(sr.stderr.view_of(), 400u64)}")?
+    let log: str = "$snap-wal"
+    let prefix: Vec<u8> = fs_read(log)?
+    ensure(bytes_eq_s(run_blood(ctx, snap, "SELECT v FROM x")?, "c\n"), "snapshot read")?
+    let snap_after: str = "$folder/snapshot-after.db"
+    run_blood_keep_wal(ctx, snap, snap_after, "INSERT INTO x VALUES(2,'blood')")?
+    let after_log: Vec<u8> = fs_read("$snap_after-wal")?
+    ensure(after_log.len() > prefix.len() && std.bytes.starts_with(after_log.view_of(), prefix.view_of()),
+        "WAL prefix did not stay intact")?
+    check_s(ctx, snap_after, "SELECT id,v FROM x ORDER BY id", "1\tc\n2\tblood\n")?
+    check_s(ctx, snap, "SELECT id,v FROM x ORDER BY id", "1\tc\n2\tblood\n")?
+    say("C WAL -> Blood append -> C: intact prefix, parity, integrity_check=ok, foreign_key_check=empty")
+
+    let sizes: [u64; 3] = [512u64, 4096u64, 65536u64]
+    let large: str = std.text.repeat("Z", 130000u64)
+    let cnt_ids: u64 = 0u64
+    let sum_ids: u64 = 0u64
+    let sum_len: u64 = 0u64
+    for i: u64 in 1u64..12001u64 {
+        if i % 7u64 != 0u64 {
+            cnt_ids = cnt_ids + 1u64
+            sum_ids = sum_ids + i
+            sum_len = sum_len + 57u64 + (if i % 3u64 == 0u64 { 1u64 } else { 0u64 })
+        }
+    }
+    let want_seed: str = "$cnt_ids\t$sum_ids\t$sum_len\n"
+    for si: u64 in 0u64..3u64 {
+        let size: u64 = sizes[si]
+        let pdb: str = "$folder/page$size.db"
+        let init: str = "PRAGMA page_size=$size; CREATE TABLE seed(id INTEGER PRIMARY KEY, s TEXT, r REAL);\n          CREATE INDEX sort_s ON seed(s DESC);\n          WITH RECURSIVE x(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM x WHERE i<12000)\n          INSERT INTO seed SELECT i,printf('%07d',i)||hex(zeroblob(25)), i/8.0 FROM x;"
+        let _ = run_sqlite(ctx, pdb, init)?
+        let _ = run_blood(ctx, pdb, "BEGIN EXCLUSIVE; UPDATE seed SET s=s||'!' WHERE id%3=0; DELETE FROM seed WHERE id%7=0; COMMIT;")?
+        check_s(ctx, pdb, "SELECT count(*),sum(id),sum(length(s)) FROM seed;", want_seed)?
+        let _ = run_sqlite(ctx, pdb, "INSERT INTO seed VALUES(14000,'c',1.25);")?
+        ensure(bytes_eq_s(run_blood(ctx, pdb, "PRAGMA journal_mode;")?, "delete\n"), "expected delete")?
+        ensure(!fs_exists("$pdb-wal")?, "unexpected -wal")?
+        let tr_out: Vec<u8> = run_blood(ctx, pdb, "PRAGMA journal_mode=WAL; INSERT INTO seed VALUES(15000,'$large',3.25); PRAGMA wal_checkpoint(TRUNCATE);")?
+        ensure(bytes_eq_s(tr_out, "wal\n0\t0\t0\n"), "expected truncate checkpoint output")?
+        ensure(!fs_exists("$pdb-wal")? && !fs_exists("$pdb-shm")?, "expected wal and shm removed on close")?
+        check_s(ctx, pdb, "SELECT id,length(s),r FROM seed WHERE id>=14000 ORDER BY id;", "14000\t1\t1.25\n15000\t130000\t3.25\n")?
+        let _ = run_blood(ctx, pdb, "DELETE FROM seed WHERE id>9;")?
+        let fc_s: Vec<u8> = run_sqlite(ctx, pdb, "PRAGMA freelist_count;")?
+        let count: u64 = parse_u64_req(std.text.from_utf8_lossy(fc_s.view_of()), "freelist_count")?
+        ensure(count > 0u64, "expected freelist_count > 0")?
+        let _ = run_blood(ctx, pdb, "VACUUM MAIN;")?
+        check_s(ctx, pdb, "SELECT count(*) FROM seed;", "8\n")?
+        ensure(bytes_eq_s(run_sqlite(ctx, pdb, "PRAGMA freelist_count;")?, "0\n"), "expected freelist 0")?
+        say("C-created page_size=$size: parity, integrity_check=ok, foreign_key_check=empty, freelist=$count -> 0")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let args: Vec<str> = std.os.args()
+        if args.len() != 2u64 {
+            std.sys.Stdio.eprintln("usage: acid.sh bsqlite sqlite3")
+            return 2u8
+        }
+        try {
+            run_all(args[0u64].clone(), args[1u64].clone())?
+            0u8
+        } catch {
+            Fail { msg } => {
+                std.sys.Stdio.eprintln("acid: $msg")
+                1u8
+            },
+        }
+    }
+}

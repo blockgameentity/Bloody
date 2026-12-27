@@ -1,0 +1,1409 @@
+/// A scoped query can change without ever accepting a workspace head. Compare
+/// the offered graph to the actual image under its lock, not a query parent.
+namespace blood.emit;
+
+priv const IMAGE_PROVIDER_DOMAIN: str = "b2.query.image-provider.v4"
+priv const IMAGE_PROVIDER_CV: [u32; 8] = std.hash.derive_key_cv_short(IMAGE_PROVIDER_DOMAIN)
+
+/// The provider fingerprint also names every unit's step-effect clearing bit
+/// (`counted || step_impure`): counted units and uncounted bodies that can reach counted code
+/// change the frozen declarations the provider emits, and clearing a direct callee's effects
+/// happens after unit stamps are packed. A `(counted, step_impure)` transition between
+/// `(true, true)` and `(false, true)` keeps the same provider fingerprint because both clear
+/// the callee's declaration; `row.stamp` seals `counted` itself via `stage_unit`, and
+/// [[selection_diff_with]] checks every member's stamp before reusing a body.
+pub fn selection_provider(link: blood.query.LinkInputs) -> blood.Hash {
+    let hasher = std.hash.Blake3.derive_key_from_cv(IMAGE_PROVIDER_CV)
+    let cover: Vec<u8> = Vec.with_capacity_u8(EMIT_SHARD_STREAM_FLUSH + 256u64)
+    bind.Pack.pack(link.request, mut cover.items)
+    bind.Pack.pack(link.cases, mut cover.items)
+    emit_stream_flush(mut cover, mut hasher)
+    let unit_ids = Set.with_capacity<blood.link.UnitId>(link.units.len())
+    for row in link.units { let _ = unit_ids.insert(row.id) }
+    for node in link.graph {
+        // A baked object or callback can change the provider without changing
+        // its physical ABI. Neither may be added by a direct delta.
+        if !unit_ids.contains(node.summary.id) || node.summary.flags.bits & blood.query.UNIT_FLAG_CCALL != 0 {
+            bind.Pack.pack(1u8, mut cover.items)
+            bind.Pack.pack((node.summary.id, node.summary.unit_digest), mut cover.items)
+            emit_stream_flush(mut cover, mut hasher)
+        }
+    }
+    bind.Pack.pack(0u8, mut cover.items)
+    let cone = Map.with_capacity<blood.Hash, bool>(link.units.len())
+    for row in link.units { cone.insert(row.memo, row.counted || row.step_impure) }
+    let cone_keys = cone.keys_view()
+    let cone_vals = cone.values_view()
+    let order: Vec<u64> = [i for i in 0u64..cone.len()]
+    if order.len() > 1u64 {
+        order.sort_unstable_by(|a: u64, b: u64| -> std.Ordering {
+            if blood.hash_before(cone_keys[a], cone_keys[b]) { std.Ordering.Less }
+            else if blood.hash_before(cone_keys[b], cone_keys[a]) { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+    }
+    bind.Pack.pack(order.len(), mut cover.items)
+    for idx in order {
+        // `Pack for str` encodes a 64-byte lower-case hex string as `64u8` + its 64 ASCII bytes.
+        cover.push(64u8)
+        cone_keys[idx].push_hex(mut cover.items)
+        bind.Pack.pack(cone_vals[idx], mut cover.items)
+        emit_stream_flush(mut cover, mut hasher)
+    }
+    if cover.len() > 0u64 { hasher.update(cover.view_of()) }
+    blood.hash_from_bytes(hasher.finish())
+}
+
+/// `row.counted` is sealed into `row.stamp` via `stage_unit` (while `selection_provider` seals
+/// `row.counted || row.step_impure` for frozen callee declarations),
+/// while `row.process` is folded into `uses` during direct lowering. The trailing `(true, true)`
+/// export-cone flags match [[selection_full_export_cones]] so K2 provider `@export` wrappers stay
+/// conservative (`ExportFrameNeed.Full`) across direct-callee edits without rebuilding the image.
+priv fn selected_stamp_into_with(
+    row: blood.query.DevRow,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    mut buf: Vec<u8>,
+    mut hasher: std.hash.Blake3,
+) -> blood.Hash {
+    dev_source_stamp_view_into(row.stamp, row.process, true, true, false, sources.get_view(row.id), mut buf, mut hasher)
+}
+
+priv fn selected_stamp_into(
+    row: blood.query.DevRow,
+    selection: DevSelection,
+    mut buf: Vec<u8>,
+    mut hasher: std.hash.Blake3,
+) -> blood.Hash {
+    selected_stamp_into_with(row, selection.sources, mut buf, mut hasher)
+}
+
+/// K2 settles program BIR. A resident provider has the same hidden symbols
+/// but needs dlopen-safe TLS, just as on the ordinary direct emitter path.
+priv fn selection_resident(mut input: compiler.UnitInput, target: compiler.LlvmTarget) {
+    input.rt_mode = .Resident
+    for rt_decl in mut input.rt_decls {
+        if compiler.rt_sig(rt_decl.sym) is .Some(row) && row.shape is .Global { ty, storage: .Tls, align, .. } {
+            let sym = rt_decl.sym.clone()
+            rt_decl.line = compiler.rt_global_decl_for(.Resident, target, sym, ty, .Tls, align)
+        }
+    }
+}
+
+/// Returns pre-built `UnitInput`s with empty `leaves`; re-lowered callers stage `inlined_deps == []`,
+/// which is a subset of their persisted `hot.inlined_deps`, so `dev_hot_patch` patches in place and
+/// retains the old superset (conservatively re-invalidating until the next cold build re-inlines).
+priv fn selection_inputs(
+    mut cs: blood.query.QuerySession,
+    request: DevContract,
+    apple_objc: bool,
+    all_rows: Vec<blood.query.DevRow>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    rows: Vec<blood.query.DevRow>,
+    cc: CcIdentity,
+) -> Vec<compiler.UnitInput> needs { std.sys.Fs } fails { EmitFault } {
+    // Check the live pin even when nothing has to be recompiled.
+    let inputs = try {
+        match request.selection {
+            .Single(product) => cs.selected_inputs(product, rows)?
+            .Batch(batch) => cs.selected_batch_inputs(batch, rows)?
+        }
+    } catch { _ => fail EmitFault.BodyGap { item: "query", reason: "unavailable settled units" } }
+    let target = compiler.target_from_triple(request.target) ?? fail EmitFault.BodyGap { item: "query", reason: "invalid target" }
+    let isa = compiler.simd_isa_for(target, cc.flags.view_of())
+    if rows.len() == 0u64 { return inputs }
+    let cone_names = Set.new<str>()
+    for row in all_rows {
+        if row.counted || row.step_impure {
+            let name = dev_step_cone_unit_name(row.id)
+            if name.len > 0 { let _ = cone_names.insert(name); () }
+        }
+    }
+    for i in 0..rows.len() {
+        if inputs[i].target != request.target || !(inputs[i].rt_mode is .Program) {
+            fail EmitFault.BodyGap { item: rows[i].owner.clone(), reason: "incompatible selected unit" }
+        }
+        if request.backend is .X64 { selection_resident(mut inputs[i], target) }
+        dev_clear_step_cone_input(mut inputs[i], cone_names)
+        inputs[i].source = sources.get_cloned(rows[i].id)
+        inputs[i].target_attrs = emit_target_cpu_attrs(cc)
+        inputs[i].simd_isa = isa
+        // Query settles a unit once for every program that reaches it, so stamp the program's
+        // `apple_objc` unwind bit here for hot patches; otherwise hoisted glue emits an
+        // `attributes #0` row without `uwtable` beside the provider's row with it.
+        inputs[i].apple_objc = apple_objc
+    }
+    inputs
+}
+
+/// `selected_stamp_into_with` seals `(true, true, false)` for `(uses_arena_cone, uses_frame_cone, elide_heap_deadline)` and
+/// `selection_provider` omits those transitive cones, so a direct-lowered callee entering an
+/// arena or frame cone later patches in place without rebuilding the provider. Force both flags
+/// `true` on every K2 provider unit (matching `UnitInput`'s conservative default) so declined
+/// `@export` wrappers keep `ExportFrameNeed.Full` and never stay stale as `Lean`.
+priv fn selection_full_export_cones(mut units: Map<blood.query.CloseNode, DirectFnUnit>) {
+    units.for_each_mut(|_node: blood.query.CloseNode, mut u: DirectFnUnit| -> () {
+        u.uses_arena_cone = true
+        u.uses_frame_cone = true
+        u.elide_heap_deadline = false
+    })
+}
+
+/// Every retained body (including each optimized reader) is checked against
+/// the complete stamp set. Never infer old membership from the changed set.
+priv fn selection_diff_with(
+    provider: blood.Hash,
+    all_rows: Vec<blood.query.DevRow>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    dir: DevDirectory,
+) -> Option<(DevGraphStamps, Vec<blood.query.DevRow>)> {
+    if dir.provider != provider { return .None }
+    let graph = DevGraphStamps { provider_stamp: dir.provider, callees: Map.with_capacity<blood.Hash, DevCalleeStamp>(all_rows.len()) }
+    let changed: Vec<blood.query.DevRow> = []
+    let changed_set = Set.new<blood.Hash>()
+    let inlined_rows: Vec<(u64, blood.Hash)> = []
+    let stamp_buf: Vec<u8> = Vec.with_capacity_u8(512u64)
+    let stamp_hasher = std.hash.Blake3.derive_key_from_cv(DEV_BODY_CV)
+    let body_vals = dir.bodies.values_view()
+    for i in 0u64..all_rows.len() {
+        let row = all_rows[i]
+        let id = row.memo
+        let stamp = selected_stamp_into_with(row, sources, mut stamp_buf, mut stamp_hasher)
+        let unchanged = false
+        let has_inlined = false
+        if dir.bodies.index_of_opt(id) is .Some(bi) {
+            if body_vals[bi].owner != row.owner || body_vals[bi].signature != row.signature { return .None }
+            if body_vals[bi].stamp == stamp {
+                unchanged = true
+                has_inlined = body_vals[bi].inlined_deps.len() > 0u64
+            } else if body_vals[bi].symbol == "" {
+                return .None
+            }
+        }
+        graph.callees.insert(id, DevCalleeStamp { signature: row.signature, stamp })
+        if unchanged {
+            if has_inlined { inlined_rows.push((i, id)) }
+            continue
+        }
+        let _ = changed_set.insert(id)
+        graph.changes.push(DevChange { id, owner: row.owner.clone(), process: row.process })
+        changed.push(row.clone())
+    }
+    if graph.callees.len() != all_rows.len() { return .None }
+    for (i, id) in inlined_rows {
+        if changed_set.contains(id) { continue }
+        let row = all_rows[i]
+        let .Some(bi) = dir.bodies.index_of_opt(id) else { continue }
+        if body_vals[bi].inlined_deps.len() == 0u64 { continue }
+        let stale = for dep in body_vals[bi].inlined_deps {
+            if dev_dep_stale(dir, graph, dep) { break true }
+        } else { false }
+        if stale {
+            if body_vals[bi].symbol == "" { return .None }
+            let _ = changed_set.insert(id)
+            graph.changes.push(DevChange { id, owner: row.owner.clone(), process: row.process })
+            changed.push(row.clone())
+        }
+    }
+    .Some((graph, changed))
+}
+
+/// Seam invoked immediately before direct native selection commits to the external-toolchain
+/// provider path (checking or reusing a cached provider snapshot in `selection_hot_eligible`, or
+/// resolving `dev_provider_cc` in `selection_cold`). Never fires when standalone or direct
+/// dynamic Layer 1 emission succeeds.
+pub service DevProviderProbe {
+    fn before_provider();
+}
+
+/// No-op [[DevProviderProbe]] for callers that already probed eagerly or skip build receipts.
+pub layer NoDevProviderProbe: DevProviderProbe {
+    fn before_provider() {}
+}
+
+/// Re-verify any cached external-toolchain provider snapshot (`standalone_entry` and `dynamic`
+/// are `None`) across standalone, direct Layer 1, and ordinary streams: `contract.clang` must
+/// still resolve to `seal.tool`, its effective x64 linker and `libLLVM` generations must still
+/// match `seal.x64_tools`, the live `CcIdentity` must match `idx.cc`, and the driver must not
+/// drift mid-probe so an older provider (including one cached across a `B -> A -> B` symlink
+/// retarget) cannot be reused under a newer seal.
+priv fn selection_hot_cc_matches(
+    contract: DevContract,
+    seal: DevSeal,
+    idx: DevSnapshot,
+) -> bool needs { std.os.Libc } {
+    let x64_check: DevX64ToolCheck = if idx.image is .X64 { .LiveProbe } else { .NonX64 }
+    let .Some(live_cc) = dev_hot_verify_cc(
+        contract.clang, contract.target, seal.tool, seal.generation, seal.x64_tools, x64_check,
+    ) else { return false }
+    live_cc == idx.cc
+}
+
+priv fn dev_strict(opts_strict: bool) -> bool needs { std.os.Libc } {
+    opts_strict || blood.drive_core.env_is_one("BLOOD_DEV_STRICT")
+}
+
+/// Validate that `idx` matches the stream's execution mode. Every branch that reuses an
+/// external-toolchain provider snapshot runs [[DevProviderProbe.before_provider]] first and then
+/// re-checks the opened seal with [[dev_hot_seal_current]] so an in-place tool or artifact swap
+/// between `dev_hot_open` and the probe cannot pair a stale provider with fresh pre/post proofs.
+priv fn selection_hot_eligible(contract: DevContract, stream: DevStream, seal: DevSeal, idx: DevSnapshot, strict: bool = false) -> bool needs { std.os.Libc, DevProviderProbe } {
+    if stream.standalone {
+        if idx.standalone_entry is .Some { return idx.dynamic is .None }
+        if dev_strict(strict) { return false }
+        if idx.dynamic is .Some { return idx.layer1 is .Some }
+        DevProviderProbe.before_provider()
+        return dev_hot_seal_current(stream, seal) && selection_hot_cc_matches(contract, seal, idx)
+    }
+    if idx.standalone_entry is .Some { return false }
+    if stream.no_cc_layer1 {
+        if idx.dynamic is .Some { return idx.layer1 is .Some }
+        DevProviderProbe.before_provider()
+        return dev_hot_seal_current(stream, seal) && selection_hot_cc_matches(contract, seal, idx)
+    }
+    if idx.dynamic is .None {
+        DevProviderProbe.before_provider()
+        return dev_hot_seal_current(stream, seal) && selection_hot_cc_matches(contract, seal, idx)
+    }
+    false
+}
+
+/// Open a hot snapshot, diff the selection against its directory, and pull settled inputs with
+/// the snapshot's persisted `apple_objc` bit. `selection_provider` seals every `UNIT_FLAG_CCALL`
+/// unit by `unit_digest` and the exact reachable unit-id set, so reachable C/ObjC calls cannot
+/// flip `apple_objc` without missing the provider and falling back to a cold image.
+priv fn selection_patch_open_with(
+    mut cs: blood.query.QuerySession,
+    contract: DevContract,
+    all_rows: Vec<blood.query.DevRow>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    stream: DevStream,
+    strict: bool = false,
+) -> Option<(DevHot, DevSnapshot, DevGraphStamps, Vec<compiler.UnitInput>)> needs { std.os.Libc, std.sys.Fs, DevProviderProbe } fails { EmitFault } {
+    let (hot, idx) = dev_hot_open(stream) ?? return .None
+    if !selection_hot_eligible(contract, stream, hot.seal, idx, strict) { return .None }
+    let (graph, changed) = selection_diff_with(contract.provider, all_rows, sources, idx.directory) ?? return .None
+    let inputs = selection_inputs(
+        mut cs, contract, idx.apple_objc, all_rows, sources, changed, idx.cc,
+    )?
+    .Some((hot, idx, graph, inputs))
+}
+
+/// A published direct native image paired with the exact `OUTPUT_FILE_DOMAIN` digests of the
+/// executable (and arm64 runtime companion) produced by this invocation, so receipt installation
+/// rejects any concurrent overwrite of `out` or its companions.
+pub struct DevPublished {
+    image: DevImage
+    primary_digest: Option<blood.Hash> = .None
+    companions: Map<str, blood.Hash> = Map.new()
+    /// True when the published Linux x64 executable is a direct dynamic PIE ELF linked against Layer 1.
+    dynamic_layer1: bool = false
+    /// True when `dynamic_layer1` binds a user-private `0700` Layer 1 cache (not sealed `std-store`).
+    dynamic_layer1_private: bool = false
+    /// Pinned external-toolchain identity for provider-backed publications; `None` for direct
+    /// standalone and dynamic Layer 1 outputs or when pinning failed.
+    provider_tool: Option<DevProviderTool> = .None
+    /// Effective provider `CcIdentity` for provider-backed publications; `None` when
+    /// `provider_tool` is `None`.
+    provider_cc: Option<CcIdentity> = .None
+}
+
+/// BLAKE3 digest domain used by `stamp_output_file` and `DevPublished`.
+pub fn dev_output_file_domain() -> str { OUTPUT_FILE_DOMAIN }
+
+priv const DEV_ARM64_MAX_RECEIPT_BYTES: u64 = 1_048_576u64
+
+priv fn dev_hash_verified_file(path: str, want_id: Option<(u64, u64, i64)>, want_gen: Option<ToolGeneration>, want_blake3_hex: Option<str>) -> Option<blood.Hash> needs { std.os.Libc } {
+    let .Some((fd, st, len)) = emit_open_regular_file(path) else { return .None }
+    defer { std.os.close_quiet(move fd) }
+    if std.sys.stat_uid(st) != blood.dev.worker_uid() { return .None }
+    if want_id is .Some((ino, want_len, modified)) {
+        if std.sys.stat_ino(st) != ino || len != want_len || std.sys.stat_meta(st).modified.ns != modified { return .None }
+    }
+    let gen = tool_generation(st)
+    if want_gen is .Some(expected) && gen != expected { return .None }
+    let raw_fd = fd.borrow().raw_fd()
+    let digest = match want_blake3_hex {
+        .Some(want_hex) => {
+            let plain = std.hash.Blake3.new()
+            let .Some(d) = emit_stream_output_fd(raw_fd, len, |bytes: [u8]| { plain.update(bytes) }) else { return .None }
+            if std.enc.hex_32(plain.finish()) != want_hex { return .None }
+            d
+        }
+        .None => emit_stream_output_fd(raw_fd, len, |_| ())?
+    }
+    let after = try { fd.fstat()? } catch { std.os.Errno { .. } => return .None }
+    if tool_generation(after) != gen { return .None }
+    .Some(digest)
+}
+
+priv fn dev_arm64_receipt_digest(rpath: str) -> Option<str> needs { std.os.Libc } {
+    let dir_hash = blood.drive_core.path_basename(rpath)
+    if dir_hash == "" { return .None }
+    let .Some((fd, st, len)) = emit_open_regular_file("$rpath/receipt") else { return .None }
+    defer { std.os.close_quiet(move fd) }
+    if std.sys.stat_uid(st) != blood.dev.worker_uid() { return .None }
+    if len == 0u64 || len > DEV_ARM64_MAX_RECEIPT_BYTES { return .None }
+    let gen = tool_generation(st)
+    let raw = std.bytes.Bytes.with_capacity(len)
+    let got: u64 = try { raw.read_at(fd.borrow().raw_fd(), 0u64, len)? } catch { std.os.Errno { .. } => return .None }
+    if got != len { return .None }
+    let after = try { fd.fstat()? } catch { std.os.Errno { .. } => return .None }
+    if tool_generation(after) != gen { return .None }
+    let receipt = (try blood.dev.decode<blood.dev_arm64.ProviderReceipt>(raw.view_of())).ok() ?? return .None
+    if receipt.hash != dir_hash || receipt.digest.len != 64u64 { return .None }
+    .Some(receipt.digest)
+}
+
+priv fn dev_arm64_published(move image: blood.dev_arm64.Image, out: str, want_runtime: Option<ToolGeneration>) -> DevPublished needs { std.os.Libc } {
+    let companions = Map.new<str, blood.Hash>()
+    let primary_digest: Option<blood.Hash> = if out != "" && image.path == out && image.inode != 0u64 {
+        dev_hash_verified_file(out, .Some((image.inode, image.mach.size, image.modified)), .None, .None)
+    } else { .None }
+    if out != "" && primary_digest is .Some(_) && want_runtime is .Some(_) {
+        if dev_arm64_receipt_digest(image.imports.rpath) is .Some(want_hex) {
+            let dy_path = "${image.imports.rpath}/${blood.dev_arm64.DEV_DYLIB}"
+            if dev_hash_verified_file(dy_path, .None, want_runtime, .Some(want_hex)) is .Some(dh) {
+                companions.insert(dy_path, dh)
+            }
+        }
+    }
+    DevPublished { image: .Arm64(image), primary_digest, companions }
+}
+
+/// Re-verify `exports.pack` (read and decoded once) and the digest-bound Layer 1 shared library
+/// through one pinned directory descriptor before `selection_patch_with` reports either in
+/// `DevPublished.companions`. On the dynamic path, `publish_dynamic_digest` verifies and hashes
+/// the companion copy beside the output executable separately.
+priv fn selection_verify_layer1_binding(lb: DevLayer1Binding) -> Option<blood.dev.Layer1Exports> needs { std.os.Libc } {
+    if lb.lib_path != "${lb.dir}/${lb.lib_name}" || lb.exports_path != "${lb.dir}/${blood.dev.LAYER1_EXPORTS_NAME}" {
+        return .None
+    }
+    let (manifest, lib_out, exp_out) = blood.dev_x64.read_verified_layer1_binding_output(
+        lb.dir, lb.lib_name, .None, lb.exports_digest, lb.require_private, OUTPUT_FILE_DOMAIN,
+    )?
+    if lib_out != lb.lib_out || exp_out != lb.exports_out { return .None }
+    .Some(manifest)
+}
+
+/// Stage an arm64 delta and confirm `dev_hot_deps_fit_map` before `patch_objects` writes to disk.
+priv fn selection_arm64_delta(move inputs: Vec<compiler.UnitInput>, graph: DevGraphStamps, hot: DevHot, mut dir: DevDirectory, mut image: blood.dev_arm64.Image) -> bool needs { std.os.Libc } fails { EmitFault } {
+    if inputs.len() == 0 { return graph.changes.len() == 0 && dev_delta_fits(dir, graph) }
+    let (plan, staged) = dev_stage_units(move inputs, graph, dir, image.functions, false)? ?? return false
+    if !dev_glue_fits(dir, emit_glue_refs(plan.pool.defs.values_view())) { return false }
+    if !dev_hot_deps_fit_map(hot, staged, graph.changes) { return false }
+    let _ = blood.dev_arm64.patch_objects(mut image, plan.objects) ?? return false
+    for id in staged.keys_view() {
+        if staged.lookup(id) is .Some(body) { dir.bodies.insert(id, body) }
+    }
+    true
+}
+
+priv fn selection_patch_with(
+    mut cs: blood.query.QuerySession,
+    contract: DevContract,
+    all_rows: Vec<blood.query.DevRow>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    stream: DevStream,
+    path: str,
+    start: u64,
+    strict: bool = false,
+) -> Option<DevPublished> needs { std.os.Libc, std.sys.Fs, DevProviderProbe } fails { EmitFault } {
+    let (hot, idx, graph, inputs) = selection_patch_open_with(
+        mut cs, contract, all_rows, sources, stream, strict,
+    )? ?? return .None
+    let sealed_runtime = hot.seal.runtime
+    let is_provider = idx.standalone_entry is .None && idx.dynamic is .None
+    let sealed_tool: Option<DevProviderTool> = if is_provider {
+        .Some(DevProviderTool {
+            tool: hot.seal.tool.clone(),
+            generation: hot.seal.generation,
+            x64_tools: hot.seal.x64_tools.clone(),
+        })
+    } else {
+        .None
+    }
+    let changed_len = inputs.len()
+    let ack: Option<blood.dev_x64.Ack> = .None
+    let primary_digest: Option<blood.Hash> = .None
+    let dyn_companion: Option<(str, blood.Hash)> = .None
+    idx.image = match move idx.image {
+        .X64(image) => {
+            if !(contract.backend is .X64) { return .None }
+            if contract.selection is .Batch(batch) && !(image.roots is .Tests(slots) && slots.len() == batch.products.len()) { return .None }
+            if !x64_project_delta(move inputs, graph, mut idx.directory, mut idx.entries, mut image)? { return .None }
+            if !dev_hot_deps_fit(hot, idx.directory, graph.changes) { return .None }
+            let output = if stream.testing { "" } else { path.clone() }
+            let published = if idx.standalone_entry is .Some(entry_slot) {
+                if output == "" { return .None }
+                // Any const add/edit/remove misses `selection_provider` above; a function edit
+                // that pulls in an unstaged const or unsupported symbol declines here and falls
+                // through to `selection_cold`.
+                let (a, d) = blood.dev_x64.publish_standalone_digest(image, entry_slot, idx.standalone_consts, output, OUTPUT_FILE_DOMAIN) ?? return .None
+                primary_digest = .Some(d)
+                a
+            } else if idx.dynamic is .Some(dyn_elf) {
+                if output == "" { return .None }
+                let .Some(lb) = idx.layer1 else { return .None }
+                let manifest = selection_verify_layer1_binding(lb) ?? return .None
+                // Any const add/edit/remove misses `selection_provider`; a function edit pulling
+                // an unsupported import or relocation declines here and falls through to `selection_cold`.
+                let (a, d, cp, co) = blood.dev_x64.publish_dynamic_digest(image, dyn_elf.entry_slot, dyn_elf.ret_u8, dyn_elf.consts, lb.dir, lb.require_private, manifest, dyn_elf.interp, output, OUTPUT_FILE_DOMAIN) ?? return .None
+                if co != lb.lib_out { return .None }
+                primary_digest = .Some(d)
+                dyn_companion = .Some((cp, co))
+                a
+            } else {
+                if !blood.dev_x64.verify_provider(image.root, image.provider) { return .None }
+                if idx.layer1 is .Some(lb) {
+                    if selection_verify_layer1_binding(lb) is .None { return .None }
+                }
+                let (a, d) = x64_publish_digest(image, output) ?? return .None
+                primary_digest = d
+                a
+            }
+            ack = .Some(published)
+            DevImage.X64(image)
+        }
+        .Arm64(image) => {
+            if !(contract.backend is .Arm64) { return .None }
+            dev_warm(mut image)
+            if !selection_arm64_delta(move inputs, graph, hot, mut idx.directory, mut image)? { return .None }
+            DevImage.Arm64(image)
+        }
+    }
+    let written = dev_hot_patch(stream, idx, move hot, graph.changes) ?? return .None
+    match move idx.image {
+        .X64(image) => {
+            let a = ack ?? return .None
+            let is_dyn = idx.dynamic is .Some
+            let route: X64Route = if idx.standalone_entry is .Some { .Standalone } else if is_dyn { .Dynamic } else { .Query }
+            let companions = Map.new<str, blood.Hash>()
+            let dyn_private = false
+            if idx.layer1 is .Some(lb) {
+                companions.insert(lb.lib_path, lb.lib_out)
+                companions.insert(lb.exports_path, lb.exports_out)
+                dyn_private = lb.require_private
+            }
+            if is_dyn && dyn_companion is .Some((cp, co)) {
+                companions.insert(cp, co)
+            }
+            x64_report(image, a, changed_len, route, 0, true, false, "hot_bytes=$written", start)
+            let provider_cc: Option<CcIdentity> = if is_provider { .Some(idx.cc) } else { .None }
+            .Some(DevPublished { image: .X64(image), primary_digest, companions, dynamic_layer1: is_dyn, dynamic_layer1_private: is_dyn && dyn_private, provider_tool: sealed_tool, provider_cc })
+        }
+        .Arm64(image) => {
+            dev_reuse_stats(image, "query", start)
+            let snap_out = if stream.testing { path.clone() } else { stream.path.clone() }
+            let snap = selection_snapshot(move image, snap_out)?
+            let published = dev_arm64_published(move snap, snap_out, .Some(sealed_runtime))
+            if is_provider {
+                published.provider_tool = sealed_tool
+                published.provider_cc = .Some(idx.cc)
+            }
+            .Some(published)
+        }
+    }
+}
+
+priv fn selection_snapshot(move image: blood.dev_arm64.Image, path: str) -> blood.dev_arm64.Image needs { std.os.Libc } fails { EmitFault } {
+    if path == "" || image.path == path { return image }
+    if dev_canonical_output_path(path) is .Some(canon) && image.path == canon { return image }
+    try { blood.dev_arm64.snapshot(image, path)? } catch { e => fail dev_arm64_error(e) }
+}
+
+priv fn selection_same_provider_tool(is_x64: bool, clang: str, target: str, move expected: Option<DevProviderTool>) -> Option<DevProviderTool> needs { std.os.Libc } {
+    let .Some(pin) = move expected else { return .None }
+    let .Some(live) = dev_capture_provider_tool(is_x64, clang, target) else { return .None }
+    if live == pin { .Some(pin) } else { .None }
+}
+
+priv fn selection_pinned_provider_tool(indexed: bool, has_stream: bool, is_x64: bool, clang: str, target: str, move pub_tool: Option<DevProviderTool>) -> Option<DevProviderTool> needs { std.os.Libc } {
+    if indexed { return move pub_tool }
+    if has_stream { return .None }
+    selection_same_provider_tool(is_x64, clang, target, move pub_tool)
+}
+priv struct SelectionPrepared {
+    priv prep: DevPreparedSelection
+    /// Digest of `Layer1Index.units` passed when `prep.checked` was built, or `.None` when built
+    /// without Layer 1.
+    priv checked_layer1: Option<blood.Hash>
+}
+
+/// Deterministic digest of `Layer1Index.units`, the only `Layer1Index` field read by
+/// `dev_closure_labels_with`.
+priv fn selection_layer1_units_digest(idx: Layer1Index) -> blood.Hash {
+    let keys = compiler.sorted_text(idx.units.keys_view())
+    let buf: Vec<u8> = []
+    bind.Pack.pack(keys.len(), mut buf.items)
+    for key in keys {
+        bind.Pack.pack(key, mut buf.items)
+        bind.Pack.pack(idx.units.lookup(key), mut buf.items)
+    }
+    blood.digest("b2.emit.selection-layer1-units.v1", buf.view_of())
+}
+
+/// Lowered Layer-1 partition kept when [[selection_try_dynamic_layer1]] declines at
+/// [[x64_layer1_check]], so [[selection_project_cold]] skips a second
+/// `emit_build_direct_input` and `dev_partition_with` when the provider `CcIdentity`
+/// shares the same CPU/SIMD codegen attributes and Layer-1 unit digest.
+priv struct SelectionDynamicReused {
+    priv cc: CcIdentity
+    priv l1_digest: blood.Hash
+    priv checked: DevClosure
+    priv ctx: DirectWorkerCtx
+    priv inp: DirectEmitInput
+    priv units: DevUnits
+    priv lower: u64
+    priv native: u64
+}
+
+priv enum SelectionDynamicAttempt {
+    Published(DevPublished)
+    Declined { prepared: Option<SelectionPrepared>, layer1: (ResolvedLayer1, Layer1Index), reused: Option<SelectionDynamicReused> }
+}
+
+priv struct SelectionStagedDynamic {
+    priv image: blood.dev_x64.Image
+    priv entries: Map<str, blood.dev.Entry>
+    priv entry_slot: u32
+    priv const_ids: Vec<blood.Hash>
+    priv dir: DevDirectory
+    priv exports_digest: blood.Hash
+    priv lowered: u64
+    priv ret_u8: bool
+    priv elf_bytes: Vec<u8>
+}
+
+/// Verify a published Layer 1 shared library and sibling `exports.pack` against `exports_digest`,
+/// record both output digests in `companions`, and return the pinned snapshot binding.
+priv fn selection_build_layer1_binding(
+    move l1: ResolvedLayer1,
+    exports_digest: blood.Hash,
+    mut companions: Map<str, blood.Hash>,
+) -> DevLayer1Binding needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let require_private = !l1.from_std_store
+    let (l1_out, exp_out) = blood.dev_x64.verified_layer1_binding_output_digests(
+        l1.dir, l1.manifest.lib_name, l1.manifest.lib_digest, exports_digest, require_private, OUTPUT_FILE_DOMAIN,
+    ) ?? fail blood.dev.Fallback { reason: "layer 1 runtime changed during publish" }
+    let exports_path = "${l1.dir}/${blood.dev.LAYER1_EXPORTS_NAME}"
+    companions.insert(l1.lib_path.clone(), l1_out)
+    companions.insert(exports_path.clone(), exp_out)
+    DevLayer1Binding {
+        dir: l1.dir,
+        lib_name: l1.manifest.lib_name,
+        lib_path: l1.lib_path,
+        lib_out: l1_out,
+        exports_path,
+        exports_digest,
+        exports_out: exp_out,
+        require_private,
+    }
+}
+
+priv fn selection_try_standalone(
+    mut cs: blood.query.QuerySession,
+    mut selection: DevSelection,
+    env: SelectionStandaloneEnv,
+    mut dir: DevDirectory,
+    mut prepared: Option<SelectionPrepared>,
+    mut reused: Option<(DirectWorkerCtx, DirectEmitInput, DevUnits, u64, u64)>,
+) -> Option<DevPublished> needs { std.os.Libc, std.sys.Fs } fails { EmitFault, DevColdDecline } {
+    let prep = try {
+        dev_prepare_selection(mut cs, mut selection, mut dir, env.start)?
+    } catch {
+        blood.dev.Fallback { reason } => fail DevColdDecline { kind: .Closure, reason }
+        e => fail e
+    }
+    let attempt = try {
+        dev_try_standalone_prepared(
+            prep, selection, env.scc, env.host_cache, env.host_cache_access, dir, env.start,
+        )?
+    } catch {
+        blood.dev.Fallback { reason } => fail DevColdDecline { kind: .Transient, reason }
+        e => fail e
+    }
+    match move attempt {
+        .Ready { projection, dir: sdir } => {
+            let built: Result<(DevSnapshot, blood.dev_x64.Ack, blood.Hash, u64, str), blood.dev.Fallback> = try {
+                let DevProjection { objects, consts, request, timings, .. } = move projection
+                let lowered = objects.len()
+                let (image, entries, entry_slot, const_ids) = x64_install_standalone(move objects, consts, sdir, prep.roots, request.cache)?
+                let (ack, digest) = blood.dev_x64.publish_standalone_digest(image, entry_slot, const_ids, env.path, OUTPUT_FILE_DOMAIN)?
+                let idx = DevSnapshot { cc: env.scc.to_owned(), directory: sdir, entries, image: .X64(image), standalone_entry: .Some(entry_slot), standalone_consts: const_ids }
+                .Ok((idx, ack, digest, lowered, timings))
+            } catch {
+                blood.dev.Fallback { reason } => .Err(blood.dev.Fallback { reason })
+            }
+            match move built {
+                .Ok((idx, ack, digest, lowered, timings)) => {
+                    let indexed = dev_hot_create(env.stream, idx, "")
+                    if idx.image is .X64(x) { x64_report(x, ack, lowered, .Standalone, 0, indexed, false, timings, env.start) }
+                    return .Some(DevPublished { image: idx.image, primary_digest: .Some(digest) })
+                }
+                .Err(err) => {
+                    if dev_strict(env.strict) {
+                        fail DevColdDecline { kind: .Transient, reason: err.reason.clone() }
+                    }
+                    dev_stats("backend=x64 standalone_decline=${err.reason}")
+                    prepared = .Some(SelectionPrepared { prep, checked_layer1: .None })
+                }
+            }
+        }
+        .Declined { reason, reused: kept } => {
+            if dev_strict(env.strict) { fail DevColdDecline { kind: .Transient, reason } }
+            dev_stats("backend=x64 standalone_decline=$reason")
+            prepared = .Some(SelectionPrepared { prep, checked_layer1: .None })
+            reused = kept
+        }
+    }
+    .None
+}
+
+priv fn selection_load_fast_layer1(c: DevContract, host_cache_access: HostCacheAccess) -> Option<(ResolvedLayer1, Layer1Index)> needs { std.os.Libc } {
+    match c.std_dev_runtime {
+        .Some(r) if r.from_std_store || host_cache_access is .ReadWrite => {
+            match load_verified_layer1(r.dir, .Some(r.exports_digest), !r.from_std_store, r.from_std_store) {
+                .Some(l1) if l1.manifest.target == c.target => .Some((l1, layer1_index(l1.manifest)))
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn selection_stage_dynamic_layer1(
+    dinp: DirectEmitInput,
+    move dunits: DevUnits,
+    layer1_consts: Vec<blood.dev_x64.StandaloneConst>,
+    l1_glue: Vec<ParGlueRef>,
+    dir: DevDirectory,
+    roots: DevRoots,
+    ret_u8: bool,
+    l1: ResolvedLayer1,
+    interp: str,
+) -> Result<SelectionStagedDynamic, blood.dev.Fallback> needs { std.os.Libc } {
+    try {
+        let raw_root = dev_provider_cache_dir(true, dinp.objs_dir, dinp.host_cache, dinp.host_cache_access)
+        let root = blood.dev_x64.cache_root(raw_root)?
+        let ddir = dir.clone()
+        let direct = dev_bind_symbols(mut ddir, dunits.direct, dunits.inlined_deps)
+        if direct.items_view().len != dunits.objects.len() {
+            fail blood.dev.Fallback { reason: "missing direct member" }
+        }
+        for g in l1_glue { ddir.glue.insert_str_view(g.sym, g.def) }
+        let exports_digest = blood.digest(blood.dev.LAYER1_EXPORTS_DOMAIN, blood.dev.layer1_encode_exports(l1.manifest).view_of())
+        let provider = blood.dev_x64.dynamic_provider(l1.manifest.lib_digest, exports_digest)
+        let lowered = dunits.objects.len()
+        let (image, entries, entry_slot, const_ids) = x64_install_dynamic(move dunits.objects, layer1_consts, ddir, roots, root, provider)?
+        let elf_bytes = blood.dev_x64.build_dynamic_elf(image, entry_slot, ret_u8, const_ids, l1.manifest, interp)?
+        .Ok(SelectionStagedDynamic { image, entries, entry_slot, const_ids, dir: ddir, exports_digest, lowered, ret_u8, elf_bytes })
+    } catch {
+        blood.dev.Fallback { reason } => .Err(blood.dev.Fallback { reason })
+    }
+}
+
+/// Borrowed output destination and report metadata for [[selection_publish_dynamic_layer1]].
+@derive(Copy)
+priv struct SelectionDynamicTarget {
+    priv stream: view Option<DevStream>
+    priv path: view str
+    priv dextra: view str
+    priv apple_objc: bool
+}
+
+priv fn selection_publish_dynamic_layer1(
+    move staged: SelectionStagedDynamic,
+    move l1: ResolvedLayer1,
+    move dcc: CcIdentity,
+    move interp: str,
+    target: SelectionDynamicTarget,
+    timings: DevProviderTimings,
+) -> DevPublished needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let SelectionDynamicTarget { stream, path, dextra, apple_objc } = target
+    let DevProviderTimings { start, planned, verified, lower: dlower, native: dnative } = timings
+    let SelectionStagedDynamic { image, entries, entry_slot, const_ids, dir: ddir, exports_digest, lowered, ret_u8, elf_bytes } = move staged
+    // Companion install or output refusal fails closed out of `selection_cold`
+    // rather than silently falling through to the S3c thin shim.
+    let (ack, digest, inst_so_path, inst_so_out) = blood.dev_x64.publish_dynamic_bytes(
+        image.bodies.len(), elf_bytes.view_of(), l1.dir, !l1.from_std_store, l1.manifest, path, OUTPUT_FILE_DOMAIN,
+    )?
+    let companions = Map.new<str, blood.Hash>()
+    let snap_l1 = selection_build_layer1_binding(move l1, exports_digest, mut companions)?
+    if inst_so_out != snap_l1.lib_out {
+        fail blood.dev.Fallback { reason: "layer 1 companion digest mismatch" }
+    }
+    companions.insert(inst_so_path, inst_so_out)
+    let require_private = snap_l1.require_private
+    let dyn_meta = DevDynamicElf { entry_slot, ret_u8, consts: const_ids, interp }
+    let idx = DevSnapshot {
+        cc: dcc, directory: ddir, entries, image: .X64(image),
+        apple_objc,
+        layer1: .Some(snap_l1), dynamic: .Some(dyn_meta),
+    }
+    let indexed = dev_hot_create(stream, idx, "")
+    let rendered = std.rt.monotonic_ns()
+    let timings = "plan_ns=${planned - start} verify_ns=${verified - planned} lower_ns=${dnative - dlower} project_ns=${dnative - verified} render_ns=${rendered - dnative} layer1=1 dynamic=1 $dextra"
+    if idx.image is .X64(x) { x64_report(x, ack, lowered, .Dynamic, 0, indexed, false, timings, start) }
+    DevPublished { image: idx.image, primary_digest: .Some(digest), companions, dynamic_layer1: true, dynamic_layer1_private: require_private }
+}
+
+/// [[x64_dynamic_cc]] carrying the resolved non-native CPU flag (zero subprocesses) so
+/// [[dev_cc_same_codegen]] matches `dev_provider_cc` on default Linux x86-64 builds when
+/// [[selection_try_dynamic_layer1]] declines. `BLOOD_CPU=native` keeps empty flags and skips
+/// reuse rather than spawning a probe on the fast dynamic path.
+priv fn selection_dynamic_cc(clang: str, target: str) -> CcIdentity needs { std.os.Libc } {
+    let dcc = x64_dynamic_cc(target)
+    let raw_cpu = cc_cpu_override()
+    if !cc_is_native_cpu_override(raw_cpu) {
+        let norm = cc_target_normalized(target)
+        let resolved = cc_resolve_cpu_override_for_host(clang, norm, raw_cpu, blood.drive_core.physical_host_target())
+        emit_cc_cpu_flags(norm, resolved, mut dcc.flags)
+    }
+    dcc
+}
+
+priv fn selection_decline_dynamic(
+    reason: str,
+    move prep: DevPreparedSelection,
+    had_prepared: bool,
+    existing_l1: Option<blood.Hash>,
+    move l1: ResolvedLayer1,
+    move l1_idx: Layer1Index,
+    move reused: Option<SelectionDynamicReused> = .None,
+) -> SelectionDynamicAttempt needs { std.os.Libc } {
+    dev_stats("backend=x64 dynamic_decline=$reason")
+    // When this call built `prep` with `l1_idx`, `prep.checked` stayed untouched (only its clone
+    // `dyn_checked` was partitioned), so tag it for reuse in `selection_project_cold`.
+    let checked_layer1: Option<blood.Hash> = if !had_prepared { .Some(selection_layer1_units_digest(l1_idx)) } else { existing_l1 }
+    .Declined { prepared: .Some(SelectionPrepared { prep, checked_layer1 }), layer1: (l1, l1_idx), reused }
+}
+
+/// Borrowed contract, output destination, cache policy, and start time for
+/// [[selection_try_dynamic_layer1]].
+@derive(Copy)
+priv struct SelectionDynamicCtx {
+    priv c: view DevContract
+    priv stream: view Option<DevStream>
+    priv path: view str
+    priv host_cache: view Option<str>
+    priv start: u64
+    priv host_cache_access: HostCacheAccess
+}
+
+priv fn selection_try_dynamic_layer1(
+    mut cs: blood.query.QuerySession,
+    mut selection: DevSelection,
+    ctx: SelectionDynamicCtx,
+    mut dir: DevDirectory,
+    move prepared: Option<SelectionPrepared>,
+    move l1: ResolvedLayer1,
+    move l1_idx: Layer1Index,
+) -> SelectionDynamicAttempt needs { std.os.Libc, std.sys.Fs } fails { EmitFault, DevColdDecline } {
+    let SelectionDynamicCtx { c, stream, path, host_cache, start, host_cache_access } = ctx
+    let .Some(interp) = blood.dev_x64.host_dynamic_interp(c.target) else {
+        dev_stats("backend=x64 dynamic_decline=missing host dynamic linker")
+        return .Declined { prepared, layer1: (l1, l1_idx), reused: .None }
+    }
+    let had_prepared = prepared is .Some(_)
+    let (prep, existing_l1) = match move prepared {
+        .Some(existing) => (existing.prep, existing.checked_layer1)
+        .None => {
+            let fresh = try {
+                dev_prepare_selection_with(
+                    mut cs, mut selection, mut dir, start, .Some(l1_idx.clone()),
+                )?
+            } catch {
+                blood.dev.Fallback { reason } => fail DevColdDecline { kind: .Closure, reason }
+                e => fail e
+            }
+            (fresh, Option<blood.Hash>.None)
+        }
+    }
+    let dcc = selection_dynamic_cc(c.clang, c.target)
+    let dyn_checked = if !had_prepared || (existing_l1 is .Some(have) && have == selection_layer1_units_digest(l1_idx)) {
+        prep.checked.clone()
+    } else {
+        let dc = dev_closure_labels_with(prep.prog, .Some(l1_idx.clone()))?
+        dev_checked_closure(prep.prog, move dc)?
+    }
+    if dyn_checked.decline != "" {
+        return selection_decline_dynamic(dyn_checked.decline, move prep, had_prepared, existing_l1, move l1, move l1_idx)
+    }
+    let (_, dinp, _, _) = emit_build_direct_input(prep.prog.clone(), c.purpose, c.clang, dcc, c.cache, c.emitter, c.jobs, host_cache)?
+    dinp.host_cache_access = host_cache_access
+    selection_full_export_cones(mut dinp.fn_units)
+    let dctx = emit_direct_worker_ctx_take(mut dinp.table)?
+    let dlower = std.rt.monotonic_ns()
+    let dunits = dev_partition_with(mut dyn_checked, dctx, mut dinp, selection.sources, .None, true)?
+    let dnative = std.rt.monotonic_ns()
+    let dextra = "workers=${dunits.workers} std=${dunits.std_units} companion=${dunits.companion_units} gaps=${dev_gaps(dunits)}"
+    let (layer1_consts, l1_glue) = match x64_layer1_check(dev_bundle_summary(prep.prog), dinp, dunits, dyn_checked.simple_main_no_site, l1, l1_idx) {
+        .Ok((consts, _, _, glue)) => (consts, glue)
+        .Err(why) => {
+            let kept = SelectionDynamicReused {
+                cc: move dcc, l1_digest: selection_layer1_units_digest(l1_idx), checked: move dyn_checked, ctx: dctx,
+                inp: move dinp, units: move dunits, lower: dlower, native: dnative,
+            }
+            return selection_decline_dynamic(why, move prep, had_prepared, existing_l1, move l1, move l1_idx, .Some(move kept))
+        }
+    }
+    match selection_stage_dynamic_layer1(dinp, move dunits, layer1_consts, l1_glue, dir, prep.roots, dyn_checked.simple_main_ret_u8, l1, interp) {
+        .Ok(staged) => {
+            let published = try {
+                selection_publish_dynamic_layer1(
+                    move staged, move l1, move dcc, move interp,
+                    SelectionDynamicTarget {
+                        stream, path, dextra, apple_objc: dinp.table.apple_objc,
+                    },
+                    DevProviderTimings {
+                        start, planned: prep.planned, verified: prep.verified,
+                        lower: dlower, native: dnative,
+                    },
+                )?
+            } catch {
+                blood.dev.Fallback { reason } => fail DevColdDecline { kind: .Transient, reason }
+            }
+            .Published(published)
+        }
+        .Err(err) => selection_decline_dynamic(err.reason, move prep, had_prepared, existing_l1, move l1, move l1_idx)
+    }
+}
+
+priv fn selection_resolve_provider_layer1(c: DevContract, host_cache: Option<str>, host_cache_access: HostCacheAccess) -> Option<(ResolvedLayer1, Layer1Index)> needs { std.os.Libc, std.sys.Fs } {
+    let l1_cache = dev_layer1_cache_dir(c.cache, host_cache, host_cache_access)
+    match dev_resolve_layer1_x64(c.std_dev_runtime, .None, .None, l1_cache, c.clang, c.target, c.emitter, c.jobs, host_cache_access) {
+        .Some(l1) => {
+            let idx = layer1_index(l1.manifest)
+            .Some((l1, idx))
+        }
+        .None => .None
+    }
+}
+
+priv fn selection_project_cold(
+    mut cs: blood.query.QuerySession,
+    mut selection: DevSelection,
+    env: SelectionProjectEnv,
+    mut dir: DevDirectory,
+    move prepared: Option<SelectionPrepared>,
+    move reused: Option<(DirectWorkerCtx, DirectEmitInput, DevUnits, u64, u64)>,
+    move layer1_opt: Option<(ResolvedLayer1, Layer1Index)>,
+    move dyn_reused: Option<SelectionDynamicReused> = .None,
+) -> (DevRoots, DevProjection)
+    needs { std.os.Libc, std.sys.Fs } fails { EmitFault, DevColdDecline } {
+    match move prepared {
+        .Some(SelectionPrepared { prep, checked_layer1 }) => {
+            let DevPreparedSelection { prog, checked: prep_checked, roots, planned, verified } = move prep
+            let llvm_target = compiler.target_from_triple(env.c.target) ?? fail EmitFault.BodyGap { item: "query", reason: "invalid target" }
+            let bundle = dev_bundle_summary(prog)
+            let proj = match move layer1_opt {
+                .Some((l1, l1_idx)) => {
+                    let l1_digest = selection_layer1_units_digest(l1_idx)
+                    match move dyn_reused {
+                        .Some(r) if llvm_target is .X86_64Linux && r.l1_digest == l1_digest && dev_cc_same_codegen(llvm_target, r.cc, env.cc) => {
+                            if r.units.objects.len() == 0u64 {
+                                let extra = "workers=${r.units.workers} std=${r.units.std_units} companion=${r.units.companion_units} gaps=${dev_gaps(r.units)}"
+                                fail DevColdDecline {
+                                    kind: .Partition, reason: "no direct functions: $extra",
+                                }
+                            }
+                            { let _dead = move prog; let _dead_checked = move prep_checked }
+                            let inp = move r.inp
+                            inp.cc = env.cc.to_owned()
+                            inp.host_cache = env.host_cache.to_owned()
+                            inp.host_cache_access = env.host_cache_access
+                            try {
+                                dev_finish_provider_with(
+                                    DevProviderTarget {
+                                        bundle, ctx: r.ctx, backend: "x64", x64: true,
+                                    },
+                                    move r.checked, move inp, move r.units,
+                                    move selection.sources.clone(), mut dir,
+                                    DevProviderTimings {
+                                        start: env.start, planned, verified,
+                                        lower: r.lower, native: r.native,
+                                    },
+                                    .Some((l1, l1_idx)),
+                                )?
+                            } catch {
+                                blood.dev.Fallback { reason } => {
+                                    fail DevColdDecline { kind: .Transient, reason }
+                                }
+                                e => fail e
+                            }
+                        }
+                        _ => {
+                            let checked = if checked_layer1 is .Some(have) && have == l1_digest {
+                                move prep_checked
+                            } else {
+                                { let _dead = move prep_checked }
+                                let check = dev_closure_labels_with(prog, .Some(l1_idx.clone()))?
+                                dev_checked_closure(prog, move check)?
+                            }
+                            if checked.decline != "" {
+                                fail DevColdDecline { kind: .Closure, reason: checked.decline }
+                            }
+                            let (_, inp, _, _) = emit_build_direct_input(move prog, env.c.purpose, env.c.clang, env.cc, env.c.cache, env.c.emitter, env.c.jobs, env.host_cache)?
+                            inp.host_cache_access = env.host_cache_access
+                            let job = DevProjectJob { publish: .SelectionClosed, start: env.start, planned, verified }
+                            dev_project_checked_with(bundle, move checked, move inp, move selection.sources.clone(), move job, mut dir, .Some((l1, l1_idx)))?
+                        }
+                    }
+                }
+                .None => match move reused {
+                    .Some((ctx, inp, units, lower, native)) if checked_layer1 is .None && dev_cc_same_codegen(llvm_target, env.scc, env.cc) => {
+                        { let _dead = move prog }
+                        inp.cc = env.cc.to_owned()
+                        try {
+                            dev_finish_provider(
+                                DevProviderTarget { bundle, ctx, backend: "x64", x64: true },
+                                move prep_checked, move inp, move units,
+                                move selection.sources.clone(), mut dir,
+                                DevProviderTimings {
+                                    start: env.start, planned, verified, lower, native,
+                                },
+                            )?
+                        } catch {
+                            blood.dev.Fallback { reason } => {
+                                fail DevColdDecline { kind: .Transient, reason }
+                            }
+                            e => fail e
+                        }
+                    }
+                    _ => {
+                        let checked = if checked_layer1 is .None {
+                            move prep_checked
+                        } else {
+                            { let _dead = move prep_checked }
+                            let check = dev_closure_labels_with(prog, .None)?
+                            dev_checked_closure(prog, move check)?
+                        }
+                        if checked.decline != "" {
+                            fail DevColdDecline { kind: .Closure, reason: checked.decline }
+                        }
+                        let (_, inp, _, _) = emit_build_direct_input(move prog, env.c.purpose, env.c.clang, env.cc, env.c.cache, env.c.emitter, env.c.jobs, env.host_cache)?
+                        inp.host_cache_access = env.host_cache_access
+                        let job = DevProjectJob {
+                            publish: .SelectionClosed, start: env.start, planned, verified,
+                        }
+                        dev_project_checked_with(
+                            bundle, move checked, move inp, move selection.sources.clone(),
+                            move job, mut dir, .None,
+                        )?
+                    }
+                }
+            }
+            (roots, proj)
+        }
+        .None => dev_select_projection_layer1(mut cs, mut selection, env.cc, mut dir, env.start, env.host_cache, env.host_cache_access, layer1_opt)?
+    }
+}
+
+priv fn selection_publish_x64_provider(
+    c: DevContract,
+    stream: Option<DevStream>,
+    path: str,
+    move cc: CcIdentity,
+    move pre_tool: Option<DevProviderTool>,
+    move dir: DevDirectory,
+    move roots: DevRoots,
+    move projection: DevProjection,
+    start: u64,
+) -> DevPublished needs { std.os.Libc, std.sys.Fs } fails { EmitFault, blood.dev.Fallback } {
+    let lowered = projection.objects.len()
+    let timings = projection.timings.clone()
+    if cc.trust is .Unverified { fail blood.dev.Fallback { reason: "unverified compiler default config" } }
+    let apple_objc = projection.request.source.rt.apple_objc
+    let pin = pre_tool.clone() ?? fail blood.dev.Fallback { reason: "provider toolchain changed or could not be pinned" }
+    let (image, entries, tools, used_l1) = x64_install(move projection, dir, roots, cc, move pin)?
+    let output = if c.purpose is .Test { "" } else { path.clone() }
+    let (ack, primary_digest) = x64_publish_digest(image, output)?
+    let companions = Map.new<str, blood.Hash>()
+    let snap_l1: Option<DevLayer1Binding> = match move used_l1 {
+        .Some(l1) => {
+            let exports_digest = blood.digest(blood.dev.LAYER1_EXPORTS_DOMAIN, blood.dev.layer1_encode_exports(l1.manifest).view_of())
+            .Some(selection_build_layer1_binding(move l1, exports_digest, mut companions)?)
+        }
+        .None => .None
+    }
+    let pub_tool = pre_tool.clone()
+    let idx = DevSnapshot { cc: cc.clone(), directory: dir, entries, image: .X64(image), apple_objc, layer1: snap_l1 }
+    let indexed = dev_hot_create_with(stream, idx, c.clang, move pre_tool)
+    if idx.image is .X64(x) { x64_report(x, ack, lowered, .Cold, tools, indexed, false, timings, start) }
+    let provider_tool = selection_pinned_provider_tool(indexed, stream is .Some, true, c.clang, c.target, move pub_tool)
+    let provider_cc: Option<CcIdentity> = if provider_tool is .Some(_) { .Some(cc) } else { .None }
+    DevPublished { image: idx.image, primary_digest, companions, provider_tool, provider_cc }
+}
+
+priv fn selection_arm64_fault_decline(move err: blood.dev.BackendFault) -> DevColdDecline {
+    // `provision` also reports staged-provider Mach-O verification failures and driver-pin
+    // mismatches as `InvalidIr`, so only `LayoutOverflow` is cached across runs.
+    let kind: DevDeclineKind = if err is .LayoutOverflow(_) { .Layout } else { .Transient }
+    DevColdDecline { kind, reason: blood.dev.fault_text(err) }
+}
+
+priv fn selection_publish_arm64_provider(
+    c: DevContract,
+    stream: Option<DevStream>,
+    path: str,
+    move package: DevPackage,
+    move cc: CcIdentity,
+    move pre_tool: Option<DevProviderTool>,
+    move dir: DevDirectory,
+    move projection: DevProjection,
+    start: u64,
+) -> DevPublished needs { std.os.Libc, std.sys.Fs } fails { EmitFault, DevColdDecline } {
+    let lowered = projection.objects.len()
+    let timings = projection.timings.clone()
+    if cc.trust is .Unverified { fail DevColdDecline { kind: .Transient, reason: "unverified compiler default config" } }
+    let apple_objc = projection.request.source.rt.apple_objc
+    let output = if stream is .Some(held) { held.path.clone() } else { path.clone() }
+    let staged = DevPlan.Projected { objects: projection.objects, directory: dir }
+    let request = projection.request
+    dev_attach(mut request, move package)
+    let cold = try { dev_cold(move staged, output, move request, c.fence)? } catch {
+        blood.dev.BackendFault.InvalidIr(text) => {
+            fail selection_arm64_fault_decline(.InvalidIr(text))
+        }
+        blood.dev.BackendFault.Io(text) => fail selection_arm64_fault_decline(.Io(text))
+        blood.dev.BackendFault.Unsupported(text) => {
+            fail selection_arm64_fault_decline(.Unsupported(text))
+        }
+        blood.dev.BackendFault.LayoutOverflow(text) => {
+            fail selection_arm64_fault_decline(.LayoutOverflow(text))
+        }
+        e => fail e
+    }
+    let built = cold ?? fail DevColdDecline { kind: .Layout, reason: "cold target" }
+    let pub_tool = pre_tool.clone()
+    let idx = DevSnapshot { cc: cc.clone(), directory: built.directory, image: .Arm64(built.image), apple_objc }
+    let indexed = dev_hot_create_with(stream, idx, c.clang, move pre_tool)
+    let .Arm64(image) = idx.image else {
+        fail DevColdDecline { kind: .Transient, reason: "bad target" }
+    }
+    dev_stats("backend=arm64 mode=cold route=query indexed=$indexed $timings functions=$lowered bytes=${image.stats.bytes_compiled} pages=${image.stats.pages_rehashed} total_ns=${std.rt.monotonic_ns() - start}")
+    let sealed_runtime = dev_generation("${image.imports.rpath}/${blood.dev_arm64.DEV_DYLIB}")
+    let snap_out = match stream {
+        .Some(held) => if held.testing { path.clone() } else { held.path.clone() }
+        .None => path.clone()
+    }
+    let snap = selection_snapshot(move image, snap_out)?
+    let published = dev_arm64_published(move snap, snap_out, sealed_runtime)
+    let provider_tool = selection_pinned_provider_tool(indexed, stream is .Some, false, c.clang, c.target, move pub_tool)
+    if provider_tool is .Some(_) {
+        published.provider_cc = .Some(cc)
+    }
+    published.provider_tool = provider_tool
+    published
+}
+
+priv struct SelectionDeclinePin {
+    priv cc: Option<DevDeclineCc> = .None
+    priv layer1_ref: bool = false
+}
+
+priv fn selection_cold(
+    mut cs: blood.query.QuerySession,
+    mut selection: DevSelection,
+    stream: Option<DevStream>,
+    path: str,
+    move package: DevPackage,
+    host_cache: Option<str>,
+    host_cache_access: HostCacheAccess,
+    start: u64,
+    strict: bool,
+    mut decline_pin: SelectionDeclinePin,
+) -> DevPublished
+    needs { std.os.Libc, std.sys.Fs, DevProviderProbe } fails { EmitFault, DevColdDecline } {
+    let c = selection.contract.clone()
+    let dir = DevDirectory { provider: c.provider }
+    let prepared: Option<SelectionPrepared> = .None
+    let reused: Option<(DirectWorkerCtx, DirectEmitInput, DevUnits, u64, u64)> = .None
+    let scc = x64_standalone_cc(c.target)
+    if c.backend is .X64 && c.selection is .Single && c.purpose is .Dev && path != "" && x64_standalone_requested() {
+        if selection_try_standalone(
+            mut cs, mut selection,
+            SelectionStandaloneEnv { stream, path, scc, host_cache, host_cache_access, start, strict },
+            mut dir, mut prepared, mut reused,
+        )? is .Some(published) {
+            return published
+        }
+    }
+    let layer1_eligible = c.backend is .X64 && c.selection is .Single && c.purpose is .Dev && package.args.len() == 0u64 && package.dependencies.len() == 0u64
+    // Direct dynamic PIE fast path against a verified Layer 1 runtime (zero clang/lld/worker).
+    let fast_l1: Option<(ResolvedLayer1, Layer1Index)> = if layer1_eligible && path != "" { selection_load_fast_layer1(c, host_cache_access) } else { .None }
+    let dyn_reused: Option<SelectionDynamicReused> = .None
+    let fast_l1: Option<(ResolvedLayer1, Layer1Index)> = match move fast_l1 {
+        .Some((l1, l1_idx)) => match selection_try_dynamic_layer1(
+            mut cs, mut selection,
+            SelectionDynamicCtx { c, stream, path, host_cache, start, host_cache_access },
+            mut dir, move prepared, move l1, move l1_idx,
+        )? {
+            .Published(published) => return published
+            .Declined { prepared: next_prepared, layer1, reused: next_reused } => {
+                prepared = next_prepared
+                dyn_reused = next_reused
+                .Some(layer1)
+            }
+        }
+        .None => .None
+    }
+    DevProviderProbe.before_provider()
+    let raw_pre_tool = dev_capture_provider_tool(c.backend is .X64, c.clang, c.target)
+    let cc = dev_provider_cc(c.clang, c.target)?
+    if cc.trust is .Unverified {
+        fail DevColdDecline { kind: .Transient, reason: "unverified compiler default config" }
+    }
+    let pre_tool = selection_same_provider_tool(c.backend is .X64, c.clang, c.target, move raw_pre_tool)
+    decline_pin.cc = match pre_tool {
+        .Some(pin) => .Some(DevDeclineCc { tool: pin.clone(), cc_digest: cc_identity_digest(cc) })
+        .None => .None
+    }
+    decline_pin.layer1_ref = layer1_eligible && c.std_dev_runtime is .Some(_)
+    let layer1_opt: Option<(ResolvedLayer1, Layer1Index)> = match move fast_l1 {
+        .Some(pair) => .Some(pair)
+        .None => if layer1_eligible { selection_resolve_provider_layer1(c, host_cache, host_cache_access) } else { .None }
+    }
+    let (roots, projection) = selection_project_cold(
+        mut cs, mut selection,
+        SelectionProjectEnv { c, scc, cc, host_cache, host_cache_access, start },
+        mut dir, move prepared, move reused, move layer1_opt, move dyn_reused,
+    )?
+    if c.backend is .X64 {
+        return try {
+            selection_publish_x64_provider(
+                c, stream, path, move cc, move pre_tool, move dir, move roots, move projection,
+                start,
+            )?
+        } catch {
+            blood.dev.Fallback { reason } => fail DevColdDecline { kind: .Transient, reason }
+            e => fail e
+        }
+    }
+    selection_publish_arm64_provider(c, stream, path, move package, move cc, move pre_tool, move dir, move projection, start)?
+}
+
+priv fn selection_decline_units_digest(
+    rows: Vec<blood.query.DevRow>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+) -> blood.Hash {
+    // Tag `1u8` separates decline unit digests from tag-`0u8` `DevHotReceipt` checks.
+    let buf = blood.codec.pack(1u8)
+    bind.Pack.pack(rows.len(), mut buf.items)
+    for row in rows {
+        bind.Pack.pack(row.id, mut buf.items)
+        bind.Pack.pack(row.memo, mut buf.items)
+        bind.Pack.pack(row.owner, mut buf.items)
+        bind.Pack.pack(row.signature, mut buf.items)
+        bind.Pack.pack(row.stamp, mut buf.items)
+        bind.Pack.pack(row.process, mut buf.items)
+        bind.Pack.pack(row.counted, mut buf.items)
+        match sources.get_view(row.id) {
+            .Some(src) => {
+                bind.Pack.pack(1u8, mut buf.items)
+                bind.Pack.pack(src, mut buf.items)
+            }
+            .None => bind.Pack.pack(0u8, mut buf.items)
+        }
+    }
+    blood.digest(DEV_SEAL_DOMAIN, buf.view_of())
+}
+
+priv fn selection_cached_decline(
+    contract: DevContract,
+    rows: Vec<blood.query.DevRow>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    stream: DevStream,
+    strict: bool,
+) -> Option<str> needs { std.os.Libc } {
+    let .Some(.Declined(decline)) = dev_hot_read_receipt(stream) else { return .None }
+    if decline.key.provider != contract.provider || decline.key.fence != contract.fence {
+        return .None
+    }
+    // Match `selection_hot_eligible`: under strict standalone, re-run so the caller gets the
+    // standalone-specific decline rather than a cached provider-path decline.
+    if stream.standalone && decline.cc_digest is .Some && dev_strict(strict) { return .None }
+    if decline.key.units != selection_decline_units_digest(rows, sources) { return .None }
+    let is_x64 = contract.backend is .X64
+    if !dev_hot_decline_current(stream, decline, is_x64, contract.clang, contract.target) {
+        return .None
+    }
+    .Some(decline.reason)
+}
+
+/// Record a cacheable cold decline in `.k2.receipt`. Transient declines (and `Partition` declines
+/// gated on an on-disk Layer 1 ref) leave any existing receipt untouched.
+priv fn selection_record_decline(
+    stream: Option<DevStream>,
+    contract: DevContract,
+    rows: Vec<blood.query.DevRow>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    kind: DevDeclineKind,
+    reason: str,
+    move pin_ctx: SelectionDeclinePin,
+) -> bool needs { std.os.Libc } {
+    let .Some(held) = stream else { return false }
+    let pinned: Option<DevDeclineCc> = match kind {
+        .Closure => .None
+        .Partition => {
+            if pin_ctx.layer1_ref { return false }
+            let .Some(pin) = move pin_ctx.cc else { return false }
+            .Some(pin)
+        }
+        .Layout => {
+            let .Some(pin) = move pin_ctx.cc else { return false }
+            .Some(pin)
+        }
+        .Transient => return false
+    }
+    let key = DevDeclineKey {
+        provider: contract.provider,
+        fence: contract.fence,
+        units: selection_decline_units_digest(rows, sources),
+    }
+    dev_hot_seal_decline(
+        held, move key, contract.backend is .X64, contract.clang, contract.target,
+        move pinned, reason,
+    )
+}
+
+priv fn selection_decline_published(reason: str, strict: bool = false) -> Option<DevPublished> needs { std.os.Libc } fails { EmitFault } {
+    dev_stats("backend=llvm decline=$reason")
+    if dev_strict(strict) { fail EmitFault.BodyGap { item: "dev", reason: reason.clone() } }
+    .None
+}
+
+priv fn selection_decline(reason: str, strict: bool = false) -> Option<DevImage> needs { std.os.Libc } fails { EmitFault } {
+    let _ = selection_decline_published(reason, strict)?
+    .None
+}
+
+@derive(bind.Pack)
+priv struct DevBatchStreamKey {
+    priv domain: str
+    priv products: Vec<blood_core.Product>
+}
+
+priv fn dev_image_backend(purpose: blood.drive_core.EmitPurpose, req_target: str, opts: ConductBuildOptions, strict: bool) -> Option<DevBackend> needs { std.os.Libc } fails { EmitFault } {
+    let backend: DevBackend = if dev_x64_candidate(purpose, req_target, opts) { .X64 }
+        else if dev_arm64_candidate(purpose, req_target, opts) { .Arm64 }
+        else { let _ = selection_decline_published("target", strict)?; return .None }
+    if backend is .X64 && dev_has_native(opts) { let _ = selection_decline_published("package native inputs", strict)?; return .None }
+    if opts.target != req_target || opts.objs_dir == "" { let _ = selection_decline_published("target or object cache", strict)?; return .None }
+    let objs_fd = emit_ensure_real_dir(opts.objs_dir)?
+    std.os.DirFd.close_quiet(move objs_fd)
+    .Some(backend)
+}
+
+priv fn dev_image_contract(cs: blood.query.QuerySession, move target: DevTarget, backend: DevBackend, purpose: blood.drive_core.EmitPurpose, opts: ConductBuildOptions, identity: BinaryIdentity, provider: blood.Hash) -> DevContract {
+    DevContract {
+        selection: target, backend, purpose, emitter: identity.emitter.clone(), target: opts.target.clone(),
+        clang: opts.cc_path.clone(), cache: opts.objs_dir.clone(), jobs: opts.jobs,
+        fence: blood.digest("b2.query.image.v1", blood_core.packed(cs.result.evaluated)), provider,
+        std_dev_runtime: opts.std_dev_runtime.clone(),
+    }
+}
+
+priv fn dev_image_for(mut cs: blood.query.QuerySession, move contract: DevContract, single_rows: Vec<blood.query.DevRow>, stream: Option<DevStream>, opts: ConductBuildOptions, path: str, sources: Map<blood.link.UnitId, compiler.UnitSource>, move package: DevPackage, start: u64, strict: bool) -> Option<DevPublished> needs { std.os.Libc, std.sys.Fs, DevProviderProbe } fails { EmitFault } {
+    if contract.backend is .Arm64 && !package.proved {
+        return selection_decline_published("unprovable package link inputs", strict)?
+    }
+    let fd: Option<blood.host.Lock> = if stream is .Some(held) {
+        .Some(dev_lock(held) ?? return selection_decline_published("image lock", strict)?)
+    } else { .None }
+    defer { dev_unlock(move fd) }
+    let cache_decline = package.native_pin is .None
+        && package.dependencies.len() == 0u64 && package.args.len() == 0u64
+    if stream is .Some(held) && !blood.drive_core.env_is_one("BLOOD_DEV_FRESH") {
+        let hit = match contract.selection {
+            .Single(_) => selection_patch_with(
+                mut cs, contract, single_rows, sources, held, path, start, strict,
+            )?
+            .Batch(b) => selection_patch_with(
+                mut cs, contract, b.link.units, sources, held, path, start, strict,
+            )?
+        }
+        if hit is .Some(published) { return .Some(published) }
+        if cache_decline {
+            let cached = match contract.selection {
+                .Single(_) => selection_cached_decline(
+                    contract, single_rows, sources, held, strict,
+                )
+                .Batch(b) => selection_cached_decline(
+                    contract, b.link.units, sources, held, strict,
+                )
+            }
+            if cached is .Some(reason) { return selection_decline_published(reason, strict)? }
+        }
+    }
+    let rows: Vec<blood.query.DevRow> = match contract.selection {
+        .Single(_) => single_rows.clone()
+        .Batch(b) => b.link.units.clone()
+    }
+    let selection = DevSelection { contract, rows, sources: sources.clone() }
+    let decline_pin = SelectionDeclinePin {}
+    try {
+        .Some(selection_cold(
+            mut cs, mut selection, stream, path, move package,
+            opts.host_cache, opts.host_cache_access, start, strict, mut decline_pin,
+        )?)
+    } catch {
+        DevColdDecline { kind, reason } => {
+            if cache_decline {
+                let _ = selection_record_decline(
+                    stream, selection.contract, selection.rows, sources,
+                    kind, reason, move decline_pin,
+                )
+            }
+            selection_decline_published(reason, strict)?
+        }
+        e => fail e
+    }
+}
+
+/// Assemble or patch one direct native image for a single product, forwarding the caller's
+/// [[DevProviderProbe]] so a caller that skips the eager pre-probe under
+/// [[dev_x64_no_cc_modes]] captures it right before provider fallback.
+pub fn dev_selection_image(mut cs: blood.query.QuerySession, product: blood_core.Product, link: blood.query.LinkInputs, purpose: blood.drive_core.EmitPurpose, opts: ConductBuildOptions, identity: BinaryIdentity, path: str, sources: Map<blood.link.UnitId, compiler.UnitSource>, move package: DevPackage) -> Option<DevPublished> needs { std.os.Libc, std.sys.Fs, DevProviderProbe } fails { EmitFault } {
+    let start = std.rt.monotonic_ns()
+    let strict = dev_strict(opts.strict)
+    let .Some(backend) = dev_image_backend(purpose, link.request.target, opts, strict)? else { return .None }
+    let stream = dev_stream_for(product, purpose, opts, identity.emitter, identity.image, path, true)
+    let contract = dev_image_contract(cs, .Single(product), backend, purpose, opts, identity, selection_provider(link))
+    dev_image_for(mut cs, move contract, link.units, stream, opts, path, sources, move package, start, strict)?
+}
+
+/// Assemble or patch one direct native image for a canonical `SelectedTestBatch`, keyed by the
+/// batch's full sorted product list rather than a filtered subset.
+pub fn dev_selection_batch_image(mut cs: blood.query.QuerySession, move batch: blood.query.SelectedTestBatch, purpose: blood.drive_core.EmitPurpose, opts: ConductBuildOptions, identity: BinaryIdentity, path: str, sources: Map<blood.link.UnitId, compiler.UnitSource>, move package: DevPackage) -> Option<DevImage> needs { std.os.Libc, std.sys.Fs } fails { EmitFault } {
+    if batch.products.len() == 0 || !(batch.link.request.roots is .Tests { tests } && tests.len() == batch.products.len()) {
+        return selection_decline("invalid test batch", dev_strict(opts.strict))?
+    }
+    provide { NoDevProviderProbe } {
+        let start = std.rt.monotonic_ns()
+        let strict = dev_strict(opts.strict)
+        let .Some(backend) = dev_image_backend(purpose, batch.link.request.target, opts, strict)? else { return .None }
+        let stream = dev_stream_for(DevBatchStreamKey { domain: "b2.query.test-cohort-stream.v1", products: batch.products.clone() }, purpose, opts, identity.emitter, identity.image, path, false)
+        let provider = selection_provider(batch.link)
+        let contract = dev_image_contract(cs, .Batch(batch), backend, purpose, opts, identity, provider)
+        let empty_rows: Vec<blood.query.DevRow> = []
+        match dev_image_for(mut cs, move contract, empty_rows, stream, opts, path, sources, move package, start, strict)? {
+            .Some(pub_img) => .Some(pub_img.image)
+            .None => .None
+        }
+    }
+}
+
+priv fn dev_warm(mut image: blood.dev_arm64.Image) {
+    image.stats = blood.dev_arm64.BackendStats {
+        compile_ns: 0, patch_ns: 0, sign_ns: 0, total_ns: 0, bytes_compiled: 0,
+        pages_rehashed: 0, total_pages: image.stats.total_pages, functions_compiled: 0, overflowed_slot: false,
+    }
+}
+
+priv fn dev_reuse_stats(image: blood.dev_arm64.Image, route: str, start: u64) needs { std.os.Libc } {
+    let t = image.stats
+    let mode = if t.functions_compiled == 0 { "warm" } else { "patch" }
+    let kept = image.functions.len() - t.functions_compiled
+    dev_stats("backend=arm64 mode=$mode route=$route verified=${t.functions_compiled} functions=${t.functions_compiled} kept=$kept bytes=${t.bytes_compiled} pages=${t.pages_rehashed} total_pages=${t.total_pages} overflow=${t.overflowed_slot} patch_ns=${t.patch_ns} sign_ns=${t.sign_ns} total_ns=${std.rt.monotonic_ns() - start}")
+}

@@ -1,0 +1,359 @@
+/// Shared workload definitions, strict CLI parsing, deterministic payloads and
+/// order-independent parity digests, HTTP/1.1 reply framing, and latency stats.
+namespace bench.io_uring
+
+priv const SEED_ROWS: u64 = 1000u64
+priv const GRPC_ECHO_PATH: str = "/bench.Echo/Unary"
+priv const GRPC_PAYLOAD_LEN: u64 = 32u64
+priv const HTTP_OK_BODY: str = "ok"
+priv const MAX_REPLY_BUF: u64 = 65_536u64
+priv const MAX_SHARDS: u64 = 64u64
+priv const MAX_THREADS: u64 = 64u64
+priv const MAX_STREAMS: u64 = 128u64
+priv const MAX_CONNS: u64 = 65_536u64
+
+@derive(Copy, std.Eq, std.Show, std.Name, cli.Value)
+priv enum Workload {
+    @cli.Value(name: "http_app")
+    HttpApp
+    @cli.Value(name: "http_exchange")
+    HttpExchange
+    @cli.Value(name: "http_worker")
+    HttpWorker
+    @cli.Value(name: "grpc_unary")
+    GrpcUnary
+}
+
+@derive(Copy, std.Eq, std.Show, cli.Value)
+priv enum Backend {
+    Uring
+    Poll
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Phase {
+    Warmup
+    Timed
+}
+
+priv struct ServeConfig {
+    priv workload: Workload
+    priv backend: Backend
+    priv port: u16
+    priv shards: u64
+    priv workers: u64
+    priv max_conns: u64
+    priv ready_file: Option<std.path.OsPath>
+}
+
+@derive(Copy)
+priv struct LoadConfig {
+    priv workload: Workload
+    priv port: u16
+    priv conns: u64
+    priv threads: u64
+    priv streams: u64
+    priv warmup: u64
+    priv requests: u64
+    priv timeout: std.time.Duration
+}
+
+@derive(cli.Command)
+@cli.Command(name: "io-uring-bench", about: "Linux io_uring vs std.sys.Poll loopback benchmark")
+priv enum RawCommand {
+    @cli.Command(help: "Report Linux and io_uring availability as JSON")
+    Probe,
+    @cli.Command(help: "Run a benchmark server workload on loopback")
+    Serve {
+        @cli.Command(default: "http_app", value_name: "NAME", help: "Benchmark workload")
+        workload: Workload,
+        @cli.Command(default: "uring", value_name: "BACKEND", help: "Server reactor backend")
+        backend: Backend,
+        @cli.Command(default: "0", value_name: "PORT", help: "TCP port to bind (0 for ephemeral)")
+        port: u64,
+        @cli.Command(default: "1", value_name: "N", help: "Reactor shards (1..=64)")
+        shards: u64,
+        @cli.Command(default: "2", value_name: "N", help: "WorkerPool tasks per shard for http_worker (1..=64)")
+        workers: u64,
+        @cli.Command(default: "4096", value_name: "N", help: "Max concurrent connections per shard for HTTP workloads (1..=65536; unused by grpc_unary)")
+        max_conns: u64,
+        @cli.Command(value_name: "PATH", help: "Write 'READY port=<p>' atomically once bound")
+        ready_file: Option<std.path.OsPath>,
+    },
+    @cli.Command(help: "Run the loopback load generator and emit a JSON report")
+    Load {
+        @cli.Command(default: "http_app", value_name: "NAME", help: "Benchmark workload")
+        workload: Workload,
+        @cli.Command(value_name: "PORT", help: "Server TCP port (1..=65535)")
+        port: u64,
+        @cli.Command(default: "64", value_name: "N", help: "Total persistent client connections (1..=65536)")
+        conns: u64,
+        @cli.Command(default: "2", value_name: "N", help: "Client Poll worker threads (1..=64)")
+        threads: u64,
+        @cli.Command(default: "16", value_name: "N", help: "Concurrent HTTP/2 streams per connection for grpc_unary (1..=128)")
+        streams: u64,
+        @cli.Command(default: "2000", value_name: "N", help: "Warmup requests before the timed barrier (0..=100000000)")
+        warmup: u64,
+        @cli.Command(default: "50000", value_name: "N", help: "Timed requests (1..=100000000)")
+        requests: u64,
+        @cli.Command(default: "30000", value_name: "MS", help: "Total client timeout in milliseconds (1..=3600000)")
+        timeout_ms: u64,
+    },
+}
+
+priv enum Command {
+    Probe
+    Serve(ServeConfig)
+    Load(LoadConfig)
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum RunError.Kind {
+    Execution
+    Parity
+}
+
+@derive(std.Eq, std.Show)
+priv struct RunError {
+    priv kind: RunError.Kind = .Execution
+    priv message: str
+}
+
+priv fn run_error_from_io(prefix: str, kind: std.sys.IoKind) -> RunError {
+    RunError { message: "${prefix}: ${kind.message()}" }
+}
+
+priv fn parity_error(move message: str) -> RunError {
+    RunError { kind: .Parity, message }
+}
+
+@derive(Copy, std.Json, std.Eq)
+priv struct ProbeReport {
+    priv linux: bool
+    priv uring_available: bool
+}
+
+@derive(std.Json, std.Eq)
+priv struct LoadReport {
+    priv workload: str
+    priv conns: u64
+    priv threads: u64
+    priv streams: u64
+    priv warmup: u64
+    priv requests: u64
+    priv completed: u64
+    priv errors: u64
+    priv elapsed_ns: u64
+    priv rps: f64
+    priv p50_us: u64
+    priv p95_us: u64
+    priv p99_us: u64
+    priv min_us: u64
+    priv max_us: u64
+    priv digest: str
+    priv expected_digest: str
+    priv outcome: str
+    priv parity_ok: bool
+    priv error: Option<str>
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum ReplyStep {
+    NeedMore
+    Complete { status: u16, body_start: u64, body_len: u64, total: u64 }
+    Invalid
+}
+
+priv fn check_range(flag: str, val: u64, min_val: u64, max_val: u64) -> u64 fails { cli.Usage } {
+    if val < min_val || val > max_val {
+        fail cli.refuse("${flag} must be in ${min_val}..=${max_val} (got ${val})")
+    }
+    val
+}
+
+priv fn parse_command_bytes(args: [std.bytes.Bytes]) -> Command fails { cli.Usage } {
+    let raw: RawCommand = cli.parse_bytes<RawCommand>(args)?
+    match move raw {
+        .Probe => .Probe
+        .Serve { workload, backend, port, shards, workers, max_conns, ready_file } => {
+            if ready_file is .Some(p) && p.is_empty() {
+                fail cli.refuse("--ready-file must not be empty")
+            }
+            .Serve(ServeConfig {
+                workload,
+                backend,
+                port: check_range("--port", port, 0u64, 65535u64)?.to_u16(),
+                shards: check_range("--shards", shards, 1u64, MAX_SHARDS)?,
+                workers: check_range("--workers", workers, 1u64, MAX_THREADS)?,
+                max_conns: check_range("--max-conns", max_conns, 1u64, MAX_CONNS)?,
+                ready_file,
+            })
+        }
+        .Load { workload, port, conns, threads, streams, warmup, requests, timeout_ms } => {
+            let tms: u64 = check_range("--timeout-ms", timeout_ms, 1u64, 3_600_000u64)?
+            .Load(LoadConfig {
+                workload,
+                port: check_range("--port", port, 1u64, 65535u64)?.to_u16(),
+                conns: check_range("--conns", conns, 1u64, MAX_CONNS)?,
+                threads: check_range("--threads", threads, 1u64, MAX_THREADS)?,
+                streams: check_range("--streams", streams, 1u64, MAX_STREAMS)?,
+                warmup: check_range("--warmup", warmup, 0u64, 100_000_000u64)?,
+                requests: check_range("--requests", requests, 1u64, 100_000_000u64)?,
+                timeout: std.time.millis(tms.to_i64()),
+            })
+        }
+    }
+}
+
+priv fn item_id_for(seq: u64) -> u64 {
+    (seq % SEED_ROWS) + 1u64
+}
+
+priv fn item_group(id: u64) -> i64 {
+    (id.to_i64() * 37i64) % 100i64
+}
+
+priv fn item_value(id: u64) -> i64 {
+    ((id.to_i64() * 1103515245i64 + 12345i64) / 65536i64) % 10000i64
+}
+
+priv fn expected_item_body(id: u64) -> str {
+    "${id}:${item_value(id)}:tag-${item_group(id)}"
+}
+
+/// Parses `id=<1..=SEED_ROWS>` with no trailing bytes or allocation.
+priv fn parse_item_query(query: [u8]) -> Option<u64> {
+    if query.len() < 4u64 || query[0u64] != 'i' || query[1u64] != 'd' || query[2u64] != '=' {
+        return .None
+    }
+    let at: u64 = 3u64
+    let parsed: Option<u64> = try std.bytes.parse_u64(query, 10u8, mut at)
+    let .Some(id) = parsed else { return .None }
+    if at != query.len() || id < 1u64 || id > SEED_ROWS { return .None }
+    .Some(id)
+}
+
+@inline
+priv fn mix_u64(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(std.hash.FNV_PRIME)
+}
+
+/// Deterministic 32-byte gRPC echo payload embedding `seq` in the leading 8 bytes.
+priv fn make_grpc_payload(seq: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let words: [u64; 4] = [
+        seq,
+        std.hash.mix64(seq ^ 0x9e3779b97f4a7c15u64),
+        std.hash.mix64(seq ^ 0xbf58476d1ce4e5b9u64),
+        std.hash.mix64(seq ^ 0x94d049bb133111ebu64),
+    ]
+    for w in 0u64..4u64 {
+        std.bytes.store_u64_be_slice(mut out, w * 8u64, words[w])
+    }
+    out
+}
+
+/// Per-reply hash summed with `wrapping_add` so the trial digest is order-independent.
+priv fn digest_entry(seq: u64, status: u16, body: [u8]) -> u64 {
+    let h: u64 = mix_u64(std.hash.FNV_BASIS, seq)
+    h = mix_u64(h, status.to_u64())
+    h = mix_u64(h, body.len())
+    std.hash.mix64(std.hash.fnv1a_from(h, body))
+}
+
+priv fn expected_digest(workload: Workload, requests: u64) -> u64 {
+    let acc: u64 = 0u64
+    match workload {
+        .HttpApp | .HttpExchange => {
+            for seq in 0u64..requests {
+                acc = acc.wrapping_add(digest_entry(seq, 200u16, HTTP_OK_BODY))
+            }
+        }
+        .HttpWorker => {
+            let table: Vec<str> = build_item_table()
+            for seq in 0u64..requests {
+                let body: str = table[seq % SEED_ROWS].clone()
+                acc = acc.wrapping_add(digest_entry(seq, 200u16, body))
+            }
+        }
+        .GrpcUnary => {
+            for seq in 0u64..requests {
+                let payload: [u8; 32] = make_grpc_payload(seq)
+                acc = acc.wrapping_add(digest_entry(seq, 200u16, payload))
+            }
+        }
+    }
+    acc
+}
+
+priv fn format_digest(d: u64) -> str {
+    let raw = std.bytes.Bytes.with_capacity(8u64)
+    raw.push_u64_be(d)
+    std.enc.hex_str(raw.view_of())
+}
+
+/// Frames one non-pipelined HTTP/1.1 response from `rx` using
+/// `http.parse_reply_head_span`, rejecting any unsolicited trailing bytes.
+priv fn step_http_reply(rx: [u8]) -> ReplyStep {
+    let end: u64 = std.bytes.find(rx, 0u64, rx.len(), b"\r\n\r\n")
+    if end == rx.len() {
+        return if rx.len() > MAX_REPLY_BUF { .Invalid } else { .NeedMore }
+    }
+    let head: http.ReplyHeadSpan = match (try http.parse_reply_head_span(rx, false)) {
+        .Ok(h) => h
+        .Err(_) => return .Invalid
+    }
+    let body_len: u64 = match head.framing {
+        .Empty => 0u64
+        .Sized { len } => len
+        .Chunked | .UntilClose => return .Invalid
+    }
+    if head.body_start > MAX_REPLY_BUF || body_len > MAX_REPLY_BUF - head.body_start { return .Invalid }
+    let total: u64 = head.body_start + body_len
+    if rx.len() < total { return .NeedMore }
+    if rx.len() > total { return .Invalid }
+    .Complete { status: head.status, body_start: head.body_start, body_len, total }
+}
+
+/// Partitions `0..total` into `parts` contiguous disjoint `(start, count)` slices.
+priv fn split_range(total: u64, parts: u64, index: u64) -> (u64, u64) {
+    if parts == 0u64 || index >= parts { return (0u64, 0u64) }
+    let base: u64 = total / parts
+    let rem: u64 = total % parts
+    let start: u64 = index * base + std.num.min<u64>(index, rem)
+    let count: u64 = base + (if index < rem { 1u64 } else { 0u64 })
+    (start, count)
+}
+
+/// Rounds nanoseconds to the nearest microsecond without overflowing `u64`.
+@inline
+priv fn ns_to_us(ns: u64) -> u64 {
+    ns / 1000u64 + (if ns % 1000u64 >= 500u64 { 1u64 } else { 0u64 })
+}
+
+/// Nearest-rank percentile of a sorted nanosecond slice, rounded to microseconds.
+priv fn percentile_us(sorted_ns: [u64], pct: u64) -> u64 {
+    let n: u64 = sorted_ns.len()
+    if n == 0u64 { return 0u64 }
+    let clamped: u64 = std.num.min<u64>(pct, 100u64)
+    let idx: u64 = if clamped == 0u64 {
+        0u64
+    } else {
+        let rank: u64 = (n * clamped + 99u64) / 100u64
+        std.num.min<u64>(rank - 1u64, n - 1u64)
+    }
+    ns_to_us(sorted_ns[idx])
+}
+
+priv fn build_item_table() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(SEED_ROWS)
+    for id in 1u64..=SEED_ROWS {
+        out.push(expected_item_body(id))
+    }
+    out
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str("${s}\n")
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes.view_of())?
+}

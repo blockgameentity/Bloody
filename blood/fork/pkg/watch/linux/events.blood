@@ -1,0 +1,550 @@
+/// Parked-event replay, event dispatch, and ingest entry points.
+namespace watch
+
+priv fn LinuxWatch.replay_parked_events(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    parked_dir: u32,
+    parked_gen: u32,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let todo: Vec<ParkedEvent> = Vec.with_capacity(4u64)
+    let local_names: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = lw.parked_evs.len()
+    let kept: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let pe: ParkedEvent = lw.parked_evs[i]
+        if pe.parked_dir == parked_dir && pe.parked_gen == parked_gen {
+            let new_off: u32 = local_names.len().to_u32()
+            if pe.name_len > 0u32 {
+                let from: u64 = pe.name_off.to_u64()
+                local_names.push_bytes(lw.parked_names.view_range(from, from + pe.name_len.to_u64()))
+            }
+            todo.push(ParkedEvent {
+                parked_dir: pe.parked_dir,
+                parked_gen: pe.parked_gen,
+                dir: pe.dir,
+                dir_gen: pe.dir_gen,
+                wd: pe.wd,
+                mask: pe.mask,
+                cookie: pe.cookie,
+                name_off: new_off,
+                name_len: pe.name_len,
+            })
+        } else {
+            if kept < i { lw.parked_evs[kept] = pe }
+            kept += 1u64
+        }
+        i += 1u64
+    }
+    if kept < n { lw.parked_evs.truncate(kept) }
+    if lw.parked_evs.len() == 0u64 { lw.parked_names.clear() }
+    let ti: u64 = 0u64
+    while ti < todo.len() {
+        let pe: ParkedEvent = todo[ti]
+        ti += 1u64
+        if !lw.dirs.is_live(pe.dir) || slab_gen(lw.dirs, pe.dir) != pe.dir_gen { continue }
+        let sev: InotifyEvent = InotifyEvent {
+            wd: pe.wd,
+            mask: pe.mask,
+            cookie: pe.cookie,
+            name_off: pe.name_off,
+            name_len: pe.name_len,
+            total: 0u32,
+        }
+        lw.handle_dir_in(mut core, pe.dir, sev, local_names.view_of(), local_names.len())
+        if lw.need_overflow { return }
+    }
+}
+
+priv fn LinuxWatch.finish_reclaimed(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    pub_root: u32,
+    slab_root: u32,
+    moved: u32,
+    overflowed: bool,
+    dest_ignored: bool,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if overflowed {
+        slab_mark_sync_pending(mut lw.dirs, moved)
+        lw.has_sync_pending = true
+        if lw.parked_evs.len() > 0u64 { drop_parked_events_for(mut lw, moved) }
+        if dest_ignored {
+            queue_deferred_kind(mut lw, slab_root, pub_root, moved, DeferredKind.SyncPruneNotify)
+        } else {
+            core.push_overflow(pub_root)
+            queue_deferred_kind(mut lw, slab_root, pub_root, moved, DeferredKind.SyncPrune)
+        }
+    } else if lw.parked_evs.len() > 0u64 {
+        lw.replay_parked_events(mut core, moved, slab_gen(lw.dirs, moved))
+    }
+}
+
+priv fn LinuxWatch.handle_dir_in(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    dir: u32,
+    ev: InotifyEvent,
+    buf: [u8],
+    next_off: u64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if lw.need_overflow { return }
+    // Suspend records inside a departing MOVED_FROM (or parked) subtree until MOVED_TO moves them
+    // or after_batch drops them, so outside detours and sibling roots never emit phantom events.
+    // Drop a parked overwrite target immediately on `IN_ATTRIB` (link-count drop when an open fd
+    // delays `IN_IGNORED`), `IN_DELETE_SELF`, or `IN_UNMOUNT` so a later rename of the replacement
+    // directory cannot reclaim the dead target; buffer other events on a parked subtree so a
+    // reclaimed `RENAME_EXCHANGE` partner replays them under its new path instead of losing them.
+    if is_moving(lw, dir) {
+        if ev.name_len == 0u32 && (ev.mask & (IN_DELETE_SELF | IN_UNMOUNT | IN_ATTRIB)) != 0u32 && is_parked(lw, dir) {
+            lw.drop_tracked_subtree(mut core, dir)
+        } else {
+            handle_moving_event(mut lw, mut core, dir, ev, buf, next_off)
+        }
+        return
+    }
+    if lw.has_sync_pending && slab_in_sync_pending_subtree(lw.dirs, dir) {
+        if ev.name_len == 0u32 && (ev.mask & IN_MOVE_SELF) != 0u32 && lw.landed.len() > 0u64 {
+            mark_landed_move_self(mut lw, dir)
+        }
+        return
+    }
+    let mask: u32 = ev.mask
+    let name: [u8] = buf[ev.name_off.to_u64()..ev.name_off.to_u64() + ev.name_len.to_u64()]
+    let is_dir: bool = (mask & IN_ISDIR) != 0u32
+    let slab_root: u32 = lw.dirs.root_of(dir)
+    if slab_root == NO_DIR { return }
+    let pub_root: u32 = match pub_id_of_slab(lw, slab_root) {
+        .Some(pid) => pid,
+        .None => return,
+    }
+    if name.len == 0u64 {
+        if (mask & IN_MOVE_SELF) != 0u32 && lw.landed.len() > 0u64 {
+            mark_landed_move_self(mut lw, dir)
+        }
+        if dir != slab_root && lw.reconcile.len() > 0u64 && lw.dirs.write_rel(dir, slab_root, mut lw.rel) {
+            if core.is_ignored_ancestors(pub_root, lw.rel.view_of(), true) { return }
+        }
+        if (mask & IN_ATTRIB) != 0u32 { emit_self(mut lw, mut core, dir, Kind.Update) }
+        if (mask & (IN_DELETE_SELF | IN_UNMOUNT)) != 0u32 { emit_self(mut lw, mut core, dir, Kind.Delete) }
+        if (mask & IN_MOVE_SELF) != 0u32 && dir == slab_root {
+            core.push_overflow(pub_root)
+            let wds_before: u64 = lw.dirs.wds.len()
+            drop_subtree_in(mut lw, slab_root, pub_root)
+            retire_root(mut lw, mut core, slab_root, pub_root)
+            if lw.dirs.wds.len() < wds_before && lw.deferred_new.len() > 0u64 && lw.has_blind_root {
+                notify_deferred_grow(mut lw, mut core, NO_DIR, true)
+            }
+        }
+        return
+    }
+    let _ = lw.dirs.write_rel(dir, slab_root, mut lw.rel)
+    join_rel(mut lw.tmp, lw.rel.view_of(), name)
+    let ignored: bool = if lw.reconcile.len() > 0u64 {
+        core.is_ignored_ancestors(pub_root, lw.tmp.view_of(), is_dir)
+    } else {
+        core.is_ignored(pub_root, lw.tmp.view_of(), is_dir)
+    }
+    if ignored {
+        // Keep tracking renames of temporarily-retained watches so a move out still drops them at
+        // batch end and a same-batch move back preserves their watch descriptor.
+        if is_dir && ev.cookie != 0u32 {
+            if (mask & IN_MOVED_FROM) != 0u32 && lw.reconcile.len() > 0u64 {
+                mark_renamed(mut lw, ev.cookie, slab_root, dir, name, buf, next_off)
+            } else if (mask & IN_MOVED_TO) != 0u32 && lw.renamed.len() > 0u64 {
+                match take_renamed(mut lw, ev.cookie, slab_root) {
+                    .Some((moved, overflowed)) => {
+                        if move_renamed(mut lw, slab_root, moved, dir, name) {
+                            queue_reconcile(mut lw, slab_root, pub_root, moved)
+                            lw.finish_reclaimed(mut core, pub_root, slab_root, moved, overflowed, true)
+                        } else {
+                            lw.drop_tracked_subtree(mut core, moved)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+        return
+    }
+    if (mask & (IN_CREATE | IN_MOVED_TO)) != 0u32 {
+        if is_dir {
+            let handled: bool = false
+            if (mask & IN_MOVED_TO) != 0u32 && ev.cookie != 0u32 {
+                match take_renamed(mut lw, ev.cookie, slab_root) {
+                    .Some((moved, overflowed)) => {
+                        if move_renamed(mut lw, slab_root, moved, dir, name) {
+                            if core_has_ignore_rules(core, pub_root) {
+                                queue_reconcile(mut lw, slab_root, pub_root, moved)
+                            }
+                            emit_entry(mut lw, mut core, dir, name, Kind.Create)
+                            lw.finish_reclaimed(mut core, pub_root, slab_root, moved, overflowed, false)
+                            handled = true
+                        } else {
+                            lw.drop_tracked_subtree(mut core, moved)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            if !handled {
+                let from_create: bool = (mask & IN_CREATE) != 0u32 && (mask & IN_MOVED_TO) == 0u32
+                let move_cookie: u32 = if from_create { 0u32 } else { ev.cookie }
+                let dir_gen: u32 = slab_gen(lw.dirs, dir)
+                let _ = new_dir_inner(mut lw, mut core, pub_root, slab_root, dir, name, from_create, move_cookie, buf, next_off)
+                if !lw.need_overflow && lw.dirs.is_live(dir) && slab_gen(lw.dirs, dir) == dir_gen {
+                    emit_entry(mut lw, mut core, dir, name, Kind.Create)
+                }
+            }
+        } else {
+            emit_entry(mut lw, mut core, dir, name, Kind.Create)
+        }
+    } else if (mask & (IN_DELETE | IN_MOVED_FROM)) != 0u32 {
+        emit_entry(mut lw, mut core, dir, name, Kind.Delete)
+        if is_dir && ev.cookie != 0u32 {
+            mark_renamed(mut lw, ev.cookie, slab_root, dir, name, buf, next_off)
+        }
+    } else if (mask & (IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE)) != 0u32 {
+        emit_entry(mut lw, mut core, dir, name, Kind.Update)
+    }
+}
+
+priv fn notify_dropped_descendants(mut lw: LinuxWatch, mut core: Core, dir: u32, notify_self: bool) {
+    if !notify_self && !lw.has_blind_root { return }
+    let slab_root: u32 = slab_flag_root(lw.dirs, dir, DIR_ROOT)
+    if slab_root == NO_DIR || !slab_has_child(lw.dirs, dir) { return }
+    let base_ov: bool = slab_is_rotated(lw.dirs, dir) || is_root_blind(lw, slab_root)
+    let desc: Vec<u32> = Vec.with_capacity(8u64)
+    slab_collect_subtree(lw.dirs, dir, false, mut desc)
+    let i: u64 = desc.len()
+    while i > 0u64 {
+        i -= 1u64
+        let cid: u32 = desc[i]
+        let cwd: i32 = lw.dirs.record(cid).wd
+        if cwd < 0i32 { continue }
+        let src_ov: bool = base_ov || slab_is_rotated(lw.dirs, cid)
+        let mroot: u32 = if !src_ov && lw.renamed.len() > 0u64 { slab_moving_root(lw.dirs, cid) } else { NO_DIR }
+        let ri: u64 = 0u64
+        while mroot != NO_DIR && ri < lw.renamed.len() {
+            let held: Renamed = lw.renamed[ri]
+            ri += 1u64
+            if held.dir == mroot && renamed_live_slot(lw, held) {
+                src_ov = !(held.state is RenameState.Moving) && !(held.state is RenameState.InnerParked) && !((held.state is RenameState.InnerMoving) && held.cookie != 0u32)
+                break
+            }
+        }
+        if notify_self && src_ov { push_root_blind_overflow(mut lw, mut core, slab_root) }
+        if lw.has_blind_root { notify_foreign_blind_overflow(mut lw, mut core, slab_root, cwd, src_ov) }
+    }
+}
+
+priv fn LinuxWatch.drop_tracked_subtree(mut lw: LinuxWatch, mut core: Core, dir: u32) needs { std.sys.Fs } {
+    let slab_root: u32 = slab_flag_root(lw.dirs, dir, DIR_ROOT)
+    let rec_pub: u32 = if slab_root != NO_DIR { pub_id_of_slab(lw, slab_root) ?? 0u32 } else { 0u32 }
+    notify_dropped_descendants(mut lw, mut core, dir, true)
+    drop_subtree_in(mut lw, dir, rec_pub)
+}
+
+/// Drops `DIR_ROTATED` records sharing `wd` once their stale `IN_IGNORED` has drained, leaving any
+/// replacement non-rotated live records bound to `wd` untouched.
+priv fn drop_rotated_on_wd(mut lw: LinuxWatch, mut core: Core, wd: i32) needs { std.sys.Fs } {
+    if lw.dirs.dir_of_wd(wd) is .None { return }
+    let targets: Vec<u32> = std.mem.take(mut lw.wd_hits)
+    defer lw.wd_hits = move targets
+    lw.dirs.dirs_of_wd(wd, mut targets)
+    let has_live: bool = false
+    let has_rot: bool = false
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let d: u32 = targets[i]
+        i += 1u64
+        if lw.dirs.is_live(d) && lw.dirs.record(d).wd == wd {
+            if slab_is_rotated(lw.dirs, d) { has_rot = true } else { has_live = true }
+        }
+    }
+    if !has_live || !has_rot { return }
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        let dir: u32 = targets[ti]
+        ti += 1u64
+        if !lw.dirs.is_live(dir) || lw.dirs.record(dir).wd != wd || !slab_is_rotated(lw.dirs, dir) { continue }
+        let _ = lw.dirs.set_wd(dir, -1i32)
+        lw.drop_tracked_subtree(mut core, dir)
+    }
+}
+
+priv fn retire_ignored_targets(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    wd: i32,
+    targets: Vec<u32>,
+    record_pruned: bool,
+    already_unbound: bool,
+) needs { std.sys.Fs } {
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        let dir: u32 = targets[ti]
+        ti += 1u64
+        if !lw.dirs.is_live(dir) || (!already_unbound && lw.dirs.record(dir).wd != wd) { continue }
+        let has_child: bool = already_unbound && slab_has_child(lw.dirs, dir)
+        if has_child { lw.need_overflow = true }
+        let was_root: bool = (lw.dirs.record(dir).flags & DIR_ROOT) != 0u16
+        if was_root {
+            if !already_unbound { let _ = lw.dirs.set_wd(dir, -1i32) }
+            let pub_id: u32 = pub_id_of_slab(lw, dir) ?? 0u32
+            let rec_pub: u32 = if record_pruned { pub_id } else { 0u32 }
+            if already_unbound && pub_id != 0u32 { core.push_overflow(pub_id) }
+            if lw.has_blind_root { notify_dropped_descendants(mut lw, mut core, dir, false) }
+            let before_drop: u64 = lw.dirs.count()
+            drop_subtree_in(mut lw, dir, rec_pub)
+            retire_root(mut lw, mut core, dir, rec_pub)
+            if already_unbound && lw.dirs.count() + 1u64 < before_drop { lw.need_overflow = true }
+        } else if already_unbound || slab_is_rotated(lw.dirs, dir) || (lw.renamed.len() > 0u64 && (is_moving(lw, dir) || has_renamed_descendant(lw, dir))) {
+            // When `already_unbound` is true (early retirement of a recycled `wd`), always drop
+            // the full subtree even for an ordinary directory so no live child keeps `parent`
+            // pointing at the freed slab slot when the replacement directory reuses it, and emit
+            // overflow on the owning root when any live descendant existed (`need_overflow` is set
+            // above because a descendant's `wd` may still be retained by another root or an
+            // earlier batch chunk with queued pre-move events).
+            let notify_pub: u32 = if has_child {
+                let sr: u32 = slab_flag_root(lw.dirs, dir, DIR_ROOT)
+                if sr != NO_DIR { pub_id_of_slab(lw, sr) ?? 0u32 } else { 0u32 }
+            } else {
+                0u32
+            }
+            let ov_before: u64 = core.overflows.len()
+            if !already_unbound { let _ = lw.dirs.set_wd(dir, -1i32) }
+            if record_pruned {
+                lw.drop_tracked_subtree(mut core, dir)
+            } else {
+                drop_subtree_in(mut lw, dir, 0u32)
+            }
+            if notify_pub != 0u32 {
+                let already_ov: bool = false
+                let oi: u64 = ov_before
+                while oi < core.overflows.len() {
+                    if core.overflows[oi].root_id == notify_pub {
+                        already_ov = true
+                        break
+                    }
+                    oi += 1u64
+                }
+                if !already_ov { core.push_overflow(notify_pub) }
+            }
+        } else {
+            detach_dir(mut lw, dir)
+        }
+    }
+}
+
+/// Unbinds every stale slab record currently bound to `wd` after `IN_MASK_CREATE` confirmed the
+/// kernel allocated a brand-new watch on `wd`, recording its un-drained marker and optional
+/// `pruned_wds` owner without detaching subtrees yet, and requests overflow recovery when any
+/// unbound owner has a live descendant (whose `wd` may still be retained elsewhere with queued
+/// pre-move events).
+priv fn unbind_recycled_wd(mut lw: LinuxWatch, wd: i32, mut targets: Vec<u32>) -> bool {
+    targets.clear()
+    if wd < 0i32 || (lw.dirs.dir_of_wd(wd) is .None) { return false }
+    lw.dirs.dirs_of_wd(wd, mut targets)
+    let any_live: bool = false
+    let pruned_pub: u32 = 0u32
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let d: u32 = targets[i]
+        i += 1u64
+        if lw.dirs.is_live(d) && lw.dirs.record(d).wd == wd {
+            any_live = true
+            let has_child: bool = slab_has_child(lw.dirs, d)
+            if has_child { lw.need_overflow = true }
+            if pruned_pub == 0u32 {
+                let is_root: bool = (lw.dirs.record(d).flags & DIR_ROOT) != 0u16
+                if is_root {
+                    pruned_pub = pub_id_of_slab(lw, d) ?? 0u32
+                } else if slab_is_rotated(lw.dirs, d) || (lw.renamed.len() > 0u64 && (is_moving(lw, d) || has_renamed_descendant(lw, d))) || has_child {
+                    let sr: u32 = slab_flag_root(lw.dirs, d, DIR_ROOT)
+                    if sr != NO_DIR { pruned_pub = pub_id_of_slab(lw, sr) ?? 0u32 }
+                }
+            }
+            let _ = lw.dirs.set_wd(d, -1i32)
+        }
+    }
+    if !any_live { return false }
+    note_pending_ignored(mut lw, wd)
+    if pruned_pub != 0u32 { lw.pruned_wds.put(wd, pruned_pub) }
+    true
+}
+
+/// Retires any stale slab record still bound to `wd` after `IN_MASK_CREATE` confirmed the kernel
+/// allocated a brand-new watch on `wd`, unbinding every record before dropping subtrees so
+/// `detach_all` never removes the replacement watch, and accounting for its un-drained marker.
+priv fn retire_recycled_wd(mut lw: LinuxWatch, mut core: Core, wd: i32) needs { std.sys.Fs } {
+    if wd < 0i32 { return }
+    let deferred: Option<DeferredWatchRm> = take_batch_deferred_rm(mut lw.batch_deferred_rm, wd)
+    if lw.dirs.dir_of_wd(wd) is .None {
+        if deferred is .Some(entry) {
+            note_pending_ignored(mut lw, wd)
+            if entry.record_pub != 0u32 { lw.pruned_wds.put(wd, entry.record_pub) }
+        }
+        return
+    }
+    let targets: Vec<u32> = Vec.with_capacity(2u64)
+    if unbind_recycled_wd(mut lw, wd, mut targets) {
+        if deferred is .Some(entry) {
+            if entry.record_pub != 0u32 && (lw.pruned_wds.get(wd) is .None) {
+                lw.pruned_wds.put(wd, entry.record_pub)
+            }
+        }
+        retire_ignored_targets(mut lw, mut core, wd, targets, true, true)
+    } else if deferred is .Some(entry) {
+        note_pending_ignored(mut lw, wd)
+        if entry.record_pub != 0u32 { lw.pruned_wds.put(wd, entry.record_pub) }
+    }
+}
+
+priv fn LinuxWatch.handle_event(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    ev: InotifyEvent,
+    buf: [u8],
+    next_off: u64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if lw.need_overflow { return }
+    let mask: u32 = ev.mask
+    // While an earlier detached watch on `ev.wd` still has a queued `IN_IGNORED`, the FIFO queue
+    // guarantees `ev` belongs to that predecessor, not to a replacement watch reusing `ev.wd`.
+    if lw.pending_ignored.len() > 0u64 && (lw.pending_ignored.get(ev.wd) is .Some) {
+        if (mask & IN_IGNORED) != 0u32 {
+            if consume_pending_ignored(mut lw.pending_ignored, ev.wd) {
+                let _ = lw.pruned_wds.remove(ev.wd)
+                drop_rotated_on_wd(mut lw, mut core, ev.wd)
+            }
+        } else if lw.pruned_wds.len() > 0u64 && (ev.name_len > 0u32 || (mask & (IN_ATTRIB | IN_DELETE_SELF | IN_UNMOUNT)) != 0u32) {
+            notify_pruned_wd(mut lw, mut core, ev.wd, mask)
+        }
+        return
+    }
+    let targets: Vec<u32> = std.mem.take(mut lw.wd_hits)
+    defer lw.wd_hits = move targets
+    lw.dirs.dirs_of_wd(ev.wd, mut targets)
+    if targets.len() == 0u64 {
+        if lw.pruned_wds.len() > 0u64 {
+            if (mask & IN_IGNORED) != 0u32 {
+                let _ = lw.pruned_wds.remove(ev.wd)
+            } else if ev.name_len > 0u32 || (mask & (IN_ATTRIB | IN_DELETE_SELF | IN_UNMOUNT)) != 0u32 {
+                notify_pruned_wd(mut lw, mut core, ev.wd, mask)
+            }
+        }
+        return
+    }
+    if (mask & IN_IGNORED) != 0u32 {
+        retire_ignored_targets(mut lw, mut core, ev.wd, targets, true, false)
+        return
+    }
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        let dir: u32 = targets[ti]
+        ti += 1u64
+        if !lw.dirs.is_live(dir) || lw.dirs.record(dir).wd != ev.wd { continue }
+        lw.handle_dir_in(mut core, dir, ev, buf, next_off)
+        if lw.need_overflow { return }
+    }
+}
+
+priv fn count_events(filled: [u8]) -> u64 {
+    let total: u64 = filled.len
+    let off: u64 = 0u64
+    let got: u64 = 0u64
+    while off + INOTIFY_HDR <= total {
+        let ev: InotifyEvent = parse_event(filled, off)
+        got += 1u64
+        if ev.total == 0u32 || off + ev.total.to_u64() > total { break }
+        off += ev.total.to_u64()
+    }
+    got
+}
+
+priv fn ingest_slice(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    filled: [u8],
+    allow_defer: bool,
+    defer_overflow: bool,
+) -> (u64, bool) needs { std.sys.Fs, std.sys.Clock } {
+    if lw.need_overflow {
+        lw.need_overflow = false
+        let skipped: u64 = count_events(filled)
+        if !defer_overflow { lw.overflow(mut core) }
+        return (skipped, true)
+    }
+    let total: u64 = filled.len
+    let off: u64 = 0u64
+    let got: u64 = 0u64
+    while off + INOTIFY_HDR <= total {
+        let ev: InotifyEvent = parse_event(filled, off)
+        let stop: bool = ev.total == 0u32 || off + ev.total.to_u64() > total
+        let next_off: u64 = if stop { total } else { off + ev.total.to_u64() }
+        if (ev.mask & IN_Q_OVERFLOW) != 0u32 {
+            got += 1u64
+            // Skip remaining queued events in this batch so the overflow walk reads the settled
+            // disk state once instead of replaying post-marker renames on top of it.
+            if !stop { got += count_events(filled[next_off..total]) }
+            if !defer_overflow { lw.overflow(mut core) }
+            return (got, true)
+        }
+        let is_dir_from: bool = (ev.mask & IN_MOVED_FROM) != 0u32 && (ev.mask & IN_ISDIR) != 0u32 && ev.cookie != 0u32
+        if !stop && is_dir_from {
+            match moved_from_lookahead(lw, ev, filled, next_off) {
+                MovedFromLookahead.Ready => (),
+                MovedFromLookahead.Overflow => {
+                    got += count_events(filled[off..total])
+                    if !defer_overflow { lw.overflow(mut core) }
+                    return (got, true)
+                },
+                MovedFromLookahead.NeedMore => {
+                    if allow_defer {
+                        got += count_events(filled[off..total])
+                        if (total - off) <= AMBIG_BUF_CAP {
+                            lw.ambig_buf.push_bytes(filled[off..total])
+                            return (got, false)
+                        }
+                        if !defer_overflow { lw.overflow(mut core) }
+                        return (got, true)
+                    }
+                },
+            }
+        }
+        got += 1u64
+        lw.handle_event(mut core, ev, filled, next_off)
+        if lw.need_overflow {
+            lw.need_overflow = false
+            if !stop { got += count_events(filled[next_off..total]) }
+            if !defer_overflow { lw.overflow(mut core) }
+            return (got, true)
+        }
+        if stop { break }
+        off = next_off
+    }
+    (got, false)
+}
+
+priv fn ingest_chunk(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    filled: [u8],
+    defer_overflow: bool,
+) -> (u64, bool) needs { std.sys.Fs, std.sys.Clock } {
+    if lw.ambig_buf.len() > 0u64 {
+        let new_count: u64 = count_events(filled)
+        let merged: std.bytes.Bytes = std.mem.take(mut lw.ambig_buf)
+        if filled.len > 0u64 { merged.push_bytes(filled) }
+        let (_, hit_ov): (u64, bool) = ingest_slice(mut lw, mut core, merged.view_of(), true, defer_overflow)
+        return (new_count, hit_ov)
+    }
+    ingest_slice(mut lw, mut core, filled, true, defer_overflow)
+}
+
+pub fn LinuxWatch.ingest(mut lw: LinuxWatch, mut core: Core, filled: [u8]) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let (got, _): (u64, bool) = ingest_chunk(mut lw, mut core, filled, false)
+    got
+}

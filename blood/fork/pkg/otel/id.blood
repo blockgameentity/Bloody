@@ -1,0 +1,313 @@
+/// OpenTelemetry trace-flag bits, W3C `TraceState`, always-valid `TraceContext`, package `Error`,
+/// and fast PRNG-backed `IdGenerator` over `std.log.{TraceId, SpanId, SpanContext}`.
+namespace otel;
+
+/// Maximum number of `tracestate` list members permitted by W3C Trace Context.
+pub const TRACESTATE_MAX_ENTRIES: u64 = 32u64;
+
+/// Maximum length in bytes of a `tracestate` key or value.
+pub const TRACESTATE_MAX_FIELD_LEN: u64 = 256u64;
+
+/// Errors raised by `pkg/otel` parsing, encoding, and configuration operations.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    InvalidTraceId { detail: str },
+    InvalidSpanId { detail: str },
+    InvalidTraceState { detail: str },
+    InvalidBaggage { detail: str },
+    Proto { err: proto.Error },
+    Encode { detail: str },
+    InvalidConfig { detail: str },
+    Shutdown,
+}
+
+/// Sampled trace-flag bit (`0x01`, W3C Trace Context).
+pub const TRACE_FLAG_SAMPLED: u8 = 1u8
+
+/// Random trace-id flag bit (`0x02`, W3C Trace Context Level 2).
+/// Preserved on version-`00` `traceparent` headers; `std.log.SpanContext.parse_traceparent`
+/// masks future versions (`01..=fe`) to `TRACE_FLAG_SAMPLED` per Level 1.
+pub const TRACE_FLAG_RANDOM: u8 = 2u8
+
+/// One vendor key-value entry in W3C `tracestate`.
+@derive(std.Eq, std.Show)
+pub struct TraceStateEntry {
+    pub key: str,
+    pub value: str,
+}
+
+/// Ordered list of vendor-specific W3C `tracestate` entries (at most 32).
+@derive(std.Eq, std.Show)
+pub struct TraceState {
+    priv entries: Vec<TraceStateEntry> = [],
+}
+
+/// An empty `TraceState` (zero heap allocations).
+@inline(always)
+pub fn TraceState.empty() -> TraceState {
+    TraceState { entries: [] }
+}
+
+/// Whether `ts` holds no entries.
+@inline(always)
+pub fn TraceState.is_empty(ts: TraceState) -> bool {
+    ts.entries.len() == 0u64
+}
+
+/// Number of entries in `ts`.
+@inline(always)
+pub fn TraceState.len(ts: TraceState) -> u64 {
+    ts.entries.len()
+}
+
+/// Borrowed slice of entries in wire order (most recently updated first).
+@inline(always)
+pub fn TraceState.entries(ts: TraceState) -> [TraceStateEntry] {
+    ts.entries.view_of()
+}
+
+/// Looks up the value for `key`, or `None` when absent.
+pub fn TraceState.get(ts: TraceState, key: str) -> Option<str> {
+    for i in 0..ts.entries.len() {
+        if ts.entries[i].key == key {
+            return .Some(ts.entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+@inline(always)
+priv fn is_tracestate_lcalpha(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+@inline(always)
+priv fn is_tracestate_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline(always)
+priv fn is_tracestate_key_char(b: u8) -> bool {
+    is_tracestate_lcalpha(b) || is_tracestate_digit(b) || b == 95u8 || b == 45u8 || b == 42u8 || b == 47u8
+}
+
+/// Validates raw W3C `tracestate` key bytes (pure ASCII, zero allocations).
+priv fn is_valid_tracestate_key_bytes(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    if n == 0u64 || n > TRACESTATE_MAX_FIELD_LEN {
+        return false
+    }
+    let at_pos: Option<u64> = .None
+    for i in 0..n {
+        if b[i] == 64u8 {
+            if at_pos is .Some(_) { return false }
+            at_pos = .Some(i)
+        }
+    }
+    match at_pos {
+        .None => {
+            if !is_tracestate_lcalpha(b[0u64]) { return false }
+            for i in 1..n {
+                if !is_tracestate_key_char(b[i]) { return false }
+            }
+            true
+        },
+        .Some(at) => {
+            let tenant_len: u64 = at
+            let sys_len: u64 = n - at - 1u64
+            if tenant_len == 0u64 || tenant_len > 241u64 { return false }
+            if sys_len == 0u64 || sys_len > 14u64 { return false }
+            if !(is_tracestate_lcalpha(b[0u64]) || is_tracestate_digit(b[0u64])) { return false }
+            for i in 1..tenant_len {
+                if !is_tracestate_key_char(b[i]) { return false }
+            }
+            if !is_tracestate_lcalpha(b[at + 1u64]) { return false }
+            for i in (at + 2u64)..n {
+                if !is_tracestate_key_char(b[i]) { return false }
+            }
+            true
+        },
+    }
+}
+
+/// Validates a W3C `tracestate` key (simple key `<= 256` or `tenant@system` `<= 241 + 1 + 14`).
+@inline
+pub fn is_valid_tracestate_key(key: str) -> bool {
+    is_valid_tracestate_key_bytes(key)
+}
+
+/// Validates raw W3C `tracestate` value bytes (`1..=256` printable ASCII excluding `,` and `=`,
+/// with no trailing space; zero allocations).
+priv fn is_valid_tracestate_value_bytes(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    if n == 0u64 || n > TRACESTATE_MAX_FIELD_LEN {
+        return false
+    }
+    let last: u8 = b[n - 1u64]
+    if last <= 32u8 || last > 126u8 || last == 44u8 || last == 61u8 {
+        return false
+    }
+    for i in 0..(n - 1u64) {
+        let c: u8 = b[i]
+        if c < 32u8 || c > 126u8 || c == 44u8 || c == 61u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a W3C `tracestate` value (`1..=256` printable ASCII excluding `,` and `=`,
+/// with no trailing space).
+@inline
+pub fn is_valid_tracestate_value(value: str) -> bool {
+    is_valid_tracestate_value_bytes(value)
+}
+
+/// Inserts or updates `(key, value)` at the front of `ts`, enforcing W3C key/value syntax
+/// and the 32-entry limit (dropping the oldest tail entry if inserting a new key when full).
+pub fn TraceState.insert(mut ts: TraceState, key: str, value: str) fails { Error } {
+    if !is_valid_tracestate_key(key) {
+        fail Error.InvalidTraceState { detail: "invalid tracestate key" }
+    }
+    if !is_valid_tracestate_value(value) {
+        fail Error.InvalidTraceState { detail: "invalid tracestate value" }
+    }
+    let existing: Option<u64> = .None
+    for i in 0..ts.entries.len() {
+        if ts.entries[i].key == key {
+            existing = .Some(i)
+            break
+        }
+    }
+    let cap: u64 = std.num.min<u64>(ts.entries.len() + 1u64, TRACESTATE_MAX_ENTRIES)
+    let next: Vec<TraceStateEntry> = Vec.with_capacity<TraceStateEntry>(cap)
+    next.push(TraceStateEntry { key: key.clone(), value: value.clone() })
+    for i in 0..ts.entries.len() {
+        if next.len() >= TRACESTATE_MAX_ENTRIES { break }
+        let skip: bool = match existing {
+            .Some(idx) => i == idx,
+            .None => false,
+        }
+        if !skip {
+            next.push(ts.entries[i].clone())
+        }
+    }
+    ts.entries = move next
+}
+
+/// Removes `key` from `ts` when present, preserving the relative order of remaining entries.
+pub fn TraceState.delete(mut ts: TraceState, key: str) {
+    let found: Option<u64> = .None
+    for i in 0..ts.entries.len() {
+        if ts.entries[i].key == key {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        let next: Vec<TraceStateEntry> = Vec.with_capacity<TraceStateEntry>(ts.entries.len() - 1u64)
+        for i in 0..ts.entries.len() {
+            if i != idx {
+                next.push(ts.entries[i].clone())
+            }
+        }
+        ts.entries = move next
+    }
+}
+
+/// Exact encoded byte length of `ts` as a W3C `tracestate` header value (0 when empty).
+pub fn TraceState.wire_len(ts: TraceState) -> u64 {
+    let entries: [TraceStateEntry] = ts.entries()
+    let n: u64 = entries.len()
+    if n == 0u64 { return 0u64 }
+    let total: u64 = n - 1u64 // commas
+    for i in 0..n {
+        total += entries[i].key.len() + 1u64 + entries[i].value.len()
+    }
+    total
+}
+
+/// Appends the W3C `tracestate` header value into `out`.
+pub fn TraceState.push_header(ts: TraceState, mut out: std.bytes.Bytes) {
+    let n: u64 = ts.entries.len()
+    for i in 0..n {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str(ts.entries[i].key)
+        out.push_byte(61u8)
+        out.push_str(ts.entries[i].value)
+    }
+}
+
+/// Formats `ts` as a W3C `tracestate` header value (empty string when empty).
+pub fn TraceState.to_header(ts: TraceState) -> str {
+    if ts.entries.len() == 0u64 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ts.entries.len() * 24u64)
+    ts.push_header(mut out)
+    out.into_str() ?? ""
+}
+
+/// Always-valid distributed trace context pairing a non-zero `std.log.SpanContext`
+/// (`traceparent`) with W3C `TraceState` (`tracestate`).
+@derive(std.Eq, std.Show)
+pub struct TraceContext {
+    pub span: std.log.SpanContext,
+    pub trace_state: TraceState = TraceState.empty(),
+}
+
+/// Encodes the OTLP v1.3+ 32-bit `flags` word from W3C `flags` and the `is_remote` bit.
+@inline(always)
+priv fn encode_otlp_flags(flags: u8, is_remote: bool) -> u32 {
+    let base: u32 = flags.to_u32() | 0x0000_0100u32
+    if is_remote { base | 0x0000_0200u32 } else { base }
+}
+
+/// Encodes the OTLP v1.3+ `Span.flags` / `Link.flags` 32-bit word for `ctx`.
+@inline(always)
+pub fn TraceContext.otlp_flags(ctx: TraceContext) -> u32 {
+    encode_otlp_flags(ctx.span.flags, ctx.span.is_remote)
+}
+
+/// Fast SplitMix64-based generator for non-zero `std.log.TraceId` and `std.log.SpanId` values.
+/// Seed once from `std.sys.Random` (`IdGenerator.from_random`) for production use or pass an
+/// explicit seed (`IdGenerator.seeded`) for deterministic tests and benchmarks.
+@derive(std.Eq, std.Show)
+pub struct IdGenerator {
+    priv rng: std.rand.Rng,
+}
+
+/// Deterministic `IdGenerator` initialized from `seed`.
+@inline(always)
+pub fn IdGenerator.seeded(seed: u64) -> IdGenerator {
+    IdGenerator { rng: std.rand.seeded(seed) }
+}
+
+/// Production `IdGenerator` seeded from 8 bytes of OS entropy via `std.sys.Random`.
+/// Fails with `std.os.Errno { code: std.os.EIO }` if `std.sys.Random.bytes` does not return
+/// exactly 8 bytes.
+pub fn IdGenerator.from_random() -> IdGenerator needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(8)?
+    if raw.len() != 8 { fail std.os.Errno { code: std.os.EIO } }
+    IdGenerator { rng: std.rand.seeded(std.bytes.load_u64_le(raw.view_of(), 0)) }
+}
+
+/// Draws a non-zero 128-bit `std.log.TraceId`.
+/// SplitMix64 is a full-period bijection on `u64`, so two consecutive draws are never both zero.
+@inline
+pub fn IdGenerator.next_trace_id(mut g: IdGenerator) -> std.log.TraceId {
+    loop {
+        let hi: u64 = g.rng.next()
+        let lo: u64 = g.rng.next()
+        if std.log.TraceId.from_u64s(hi, lo) is .Some(id) { return id }
+    }
+}
+
+/// Draws a non-zero 64-bit `std.log.SpanId`.
+/// SplitMix64 yields zero once per `2^64` draws, so this skips at most one draw.
+@inline
+pub fn IdGenerator.next_span_id(mut g: IdGenerator) -> std.log.SpanId {
+    loop {
+        if std.log.SpanId.from_u64(g.rng.next()) is .Some(id) { return id }
+    }
+}

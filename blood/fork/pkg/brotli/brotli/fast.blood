@@ -1,0 +1,614 @@
+/// Chunk cursor state and specialized slack-guarded fast decode loops.
+namespace brotli
+
+/// Why [[decode_chunk]] returned from a chunked output slice.
+@derive(Eq, Copy)
+priv enum ChunkExit { Done, NeedLit, NeedMatch, NeedDict }
+
+/// Which stage of an in-flight command [[decode_chunk_slow_one]] resumes.
+@derive(Eq, Copy)
+priv enum Pending { None, Lit, Dist, Match }
+
+/// Cursor state shared between fast and slow chunk steps.
+priv struct ChunkState {
+    priv b: Bits
+    priv pos: u64
+    priv p1: u8
+    priv p2: u8
+    priv lblk_cur: u64
+    priv lblk_cnt: u64
+    priv iblk_cur: u64
+    priv iblk_cnt: u64
+    priv dblk_cur: u64
+    priv dblk_cnt: u64
+    priv made: u64
+    priv pending: Pending
+    priv p_cmd_expl: bool
+    priv p_ilen: u64
+    priv p_clen: u64
+    priv p_dist: u64
+    priv exit: ChunkExit
+    priv lt0: u32
+    priv lt1: u32
+    priv lt2: u32
+    priv lt3: u32
+    priv lt4: u32
+    priv lt5: u32
+    priv lt6: u32
+    priv lt7: u32
+    priv ct0: u32
+    priv ct1: u32
+    priv ct2: u32
+    priv ct3: u32
+    priv ct4: u32
+    priv ct5: u32
+    priv ct6: u32
+    priv ct7: u32
+}
+
+/// Cold overlap-safe / long LZ77 match copy into `dst[pos..pos + len]`.
+/// Caller guarantees `1 <= dist <= pos` and `pos + len <= dst.len`.
+@cold
+@overflow(wrap)
+priv fn copy_match_cold(mut dst: [u8], pos: u64, dist: u64, len: u64) {
+    let w_len: u64 = dst.len
+    if pos > w_len || len > w_len - pos || dist == 0u64 || dist > pos { return }
+    let end: u64 = pos + len
+    let at: u64 = pos
+    if dist >= 32u64 {
+        if w_len >= 32u64 {
+            let lim32: u64 = w_len - 32u64
+            while at < end && at <= lim32 {
+                let v: simd<u8, 32> = std.simd.u8x32.load(dst, at - dist)
+                std.simd.u8x32.store(v, mut dst, at)
+                at += 32u64
+            }
+        }
+        while at < end {
+            dst[at] = dst[at - dist]
+            at += 1u64
+        }
+        return
+    }
+    if dist >= 16u64 {
+        if w_len >= 16u64 {
+            let lim16: u64 = w_len - 16u64
+            while at < end && at <= lim16 {
+                let v: simd<u8, 16> = std.simd.u8x16.load(dst, at - dist)
+                std.simd.u8x16.store(v, mut dst, at)
+                at += 16u64
+            }
+        }
+        while at < end {
+            dst[at] = dst[at - dist]
+            at += 1u64
+        }
+        return
+    }
+    if dist >= 8u64 {
+        while end - at >= 8u64 {
+            let word: u64 = std.bytes.load_u64_le(dst, at - dist)
+            std.bytes.store_u64_le_slice(mut dst, at, word)
+            at += 8u64
+        }
+    } else if dist == 1u64 {
+        let b: u8 = dst[pos - 1u64]
+        if end - at >= 32u64 {
+            let lane32: simd<u8, 32> = std.simd.u8x32.splat(b)
+            while end - at >= 32u64 {
+                std.simd.u8x32.store(lane32, mut dst, at)
+                at += 32u64
+            }
+        }
+        if end - at >= 16u64 {
+            std.simd.u8x16.store(std.simd.u8x16.splat(b), mut dst, at)
+            at += 16u64
+        }
+        if end - at >= 8u64 {
+            std.bytes.store_u64_le_slice(mut dst, at, b.to_u64() * 0x0101_0101_0101_0101u64)
+            at += 8u64
+        }
+        while at < end {
+            dst[at] = b
+            at += 1u64
+        }
+        return
+    } else {
+        let stride: u64 = dist
+        while stride < 16u64 && at < end {
+            let rem: u64 = end - at
+            let step: u64 = if rem < stride { rem } else { stride }
+            let stop: u64 = at + step
+            while at < stop {
+                dst[at] = dst[at - dist]
+                at += 1u64
+            }
+            stride <<= 1u64
+        }
+        if stride >= 16u64 {
+            while end - at >= 16u64 {
+                let v: simd<u8, 16> = std.simd.u8x16.load(dst, at - stride)
+                std.simd.u8x16.store(v, mut dst, at)
+                at += 16u64
+            }
+        }
+        while end - at >= 8u64 {
+            let word: u64 = std.bytes.load_u64_le(dst, at - stride)
+            std.bytes.store_u64_le_slice(mut dst, at, word)
+            at += 8u64
+        }
+    }
+    while at < end {
+        dst[at] = dst[at - dist]
+        at += 1u64
+    }
+}
+
+/// Loads the two most recent output bytes emitted since `base` from `dst[0..pos]`.
+@inline(always)
+@overflow(wrap)
+priv fn load_prev2(dst: [u8], pos: u64, base: u64) -> (u8, u8) {
+    let produced: u64 = pos - base
+    if produced >= 2u64 {
+        let w16: u16 = std.bytes.load_u16_le(dst, pos - 2u64)
+        ((w16 >> 8u16).to_u8(), (w16 & 255u16).to_u8())
+    } else if produced == 1u64 {
+        (dst[pos - 1u64], 0u8)
+    } else {
+        (0u8, 0u8)
+    }
+}
+
+/// Syncs `st` and `d.dist` on exit from a fast loop.
+@inline
+@overflow(wrap)
+priv fn save_fast_state(
+    mut d: Decoder,
+    mut st: ChunkState,
+    dst: [u8],
+    pos: u64,
+    start_pos: u64,
+    at: u64,
+    buffer: u64,
+    count: u64,
+    lblk_cnt: u64,
+    iblk_cnt: u64,
+    dblk_cnt: u64,
+    dring: [u64; 4],
+    didx: u64,
+) {
+    let (p1, p2): (u8, u8) = load_prev2(dst, pos, d.base)
+    st.b = Bits { at: at, buffer: buffer, count: count }
+    st.pos = pos
+    st.p1 = p1
+    st.p2 = p2
+    st.lblk_cnt = lblk_cnt
+    st.iblk_cnt = iblk_cnt
+    st.dblk_cnt = dblk_cnt
+    st.made = st.made + (pos - start_pos)
+    d.dist[0u64] = dring[didx & 3u64]
+    d.dist[1u64] = dring[(didx - 1u64) & 3u64]
+    d.dist[2u64] = dring[(didx - 2u64) & 3u64]
+    d.dist[3u64] = dring[(didx - 3u64) & 3u64]
+}
+
+/// Outcome of one slack-guarded fast-loop pass: `Ok` leaves `st` synced for completion or
+/// slow-path handoff via [[decode_chunk_slow_one]]; `InvalidStream` hit a non-positive shifted
+/// distance without syncing `st`.
+@derive(Eq, Copy)
+priv enum FastExit { Ok, InvalidStream }
+
+/// Non-accumulating 64-bit refill (Giesen variant 4): returns >= 57 valid LSBs starting at `bitpos`.
+@inline(always)
+@overflow(wrap)
+priv fn peek_bp(input: [u8], bitpos: u64) -> u64 {
+    std.bytes.load_u64_le(input, bitpos >> 3u64) >> (bitpos & 7u64)
+}
+
+/// Converts a `bitpos` cursor back to canonical `Bits` (`count in 0..8`).
+@inline
+@overflow(wrap)
+priv fn bp_to_bits(input: [u8], bitpos: u64) -> (u64, u64, u64) {
+    let ba: u64 = bitpos >> 3u64
+    let bo: u64 = bitpos & 7u64
+    if bo == 0u64 {
+        (ba, 0u64, 0u64)
+    } else if ba < input.len {
+        (ba + 1u64, (input[ba] >> bo.to_u8()).to_u64(), 8u64 - bo)
+    } else {
+        (ba, 0u64, 0u64)
+    }
+}
+
+/// Inline lookup of one fused `u64` command plus insert/copy lengths with overlapped refill.
+/// Caller guarantees `cmd_tbl.len >= 2048`, `(bp >> 3) <= input.len - 24`, and `buffer` has >= 8 valid LSBs.
+@inline(always)
+@overflow(wrap)
+priv fn decode_cmd_bp(
+    input: [u8],
+    cmd_tbl: [u64],
+    mut bp: u64,
+    mut buffer: u64,
+    mut rlim: u64,
+) -> (u64, u64, u64) {
+    let root: u64 = cmd_tbl[buffer & ROOT_MASK]
+    buffer = peek_bp(input, bp)
+    rlim = bp + 42u64
+    let cl0: u64 = root & 15u64
+    let pack: u64 = if cl0 > ROOT_BITS {
+        let cmask0: u64 = (1u64 << ((cl0 - ROOT_BITS) & 63u64)) - 1u64
+        cmd_tbl[((root >> 4u64) + ((buffer >> ROOT_BITS) & cmask0)) & 2047u64]
+    } else {
+        root
+    }
+    let cl: u64 = pack & 15u64
+    buffer >>= cl
+    let iex: u64 = (pack >> 9u64) & 31u64
+    let cex: u64 = (pack >> 4u64) & 31u64
+    let ilen: u64 = ((pack >> 16u64) & 0xffffu64) + (buffer & ((1u64 << (iex & 63u64)) - 1u64))
+    buffer >>= iex
+    bp += cl + iex
+    if (pack & (1u64 << 15u64)) != 0u64 {
+        buffer = peek_bp(input, bp)
+        rlim = bp + 42u64
+    }
+    let clen: u64 = ((pack >> 32u64) & 0xffffu64) + (buffer & ((1u64 << (cex & 63u64)) - 1u64))
+    buffer >>= cex
+    bp += cex
+    (ilen, clen, pack >> 48u64)
+}
+
+/// Inline lookup of one explicit distance from power-of-two-sized `pool` (`pmask == pool.len - 1`).
+/// Returns `(dcode, dist)`; `dist == 0` signals an invalid non-positive shifted short distance.
+@inline(always)
+@overflow(wrap)
+priv fn decode_dist_bp(
+    input: [u8],
+    pool: [u16],
+    pmask: u64,
+    doff: u64,
+    npostfix: u64,
+    ndirect: u64,
+    dring: [u64; 4],
+    didx: u64,
+    mut bp: u64,
+    mut buffer: u64,
+) -> (u64, u64) {
+    let de0: u64 = pool[(doff + (buffer & ROOT_MASK)) & pmask].to_u64()
+    buffer = peek_bp(input, bp)
+    let dl0: u64 = de0 & 15u64
+    let de: u64 = if dl0 > ROOT_BITS {
+        let dmask: u64 = (1u64 << ((dl0 - ROOT_BITS) & 63u64)) - 1u64
+        pool[(doff + (de0 >> 4u64) + ((buffer >> ROOT_BITS) & dmask)) & pmask].to_u64()
+    } else {
+        de0
+    }
+    let dl: u64 = de & 15u64
+    buffer >>= dl
+    bp += dl
+    let dc: u64 = de >> 4u64
+    let dist: u64 = if dc >= 16u64 + ndirect {
+        let adj: u64 = dc - ndirect - 16u64
+        if npostfix == 0u64 {
+            let pk: u64 = DIST0_LUT[adj & 63u64].to_u64()
+            let nb: u64 = pk & 31u64
+            let d: u64 = (pk >> 5u64) + ndirect + (buffer & ((1u64 << nb) - 1u64))
+            buffer >>= nb
+            bp += nb
+            d
+        } else {
+            let hc: u64 = adj >> npostfix
+            let lc: u64 = adj & ((1u64 << (npostfix & 63u64)) - 1u64)
+            let nb: u64 = 1u64 + (hc >> 1u64)
+            let off: u64 = ((2u64 + (hc & 1u64)) << nb) - 4u64
+            let d: u64 = ((off + (buffer & ((1u64 << (nb & 63u64)) - 1u64))) << npostfix) + lc + ndirect + 1u64
+            buffer >>= nb
+            bp += nb
+            d
+        }
+    } else if dc >= 16u64 {
+        dc - 15u64
+    } else {
+        let bv: u64 = dring[(didx - DIST_ROFF[dc].to_u64()) & 3u64]
+        let dv: u64 = bv + DIST_DELTA[dc].to_i64().to_u64()
+        if dv - 1u64 >= 0x8000_0000_0000_0000u64 { return (dc, 0u64) }
+        dv
+    }
+    (dc, dist)
+}
+
+/// Fast non-overlapping wild-store match copy (64-byte slack in `dst`): writes 32 bytes first
+/// (plus a second 32 bytes only when `clen > 32`) before 16-byte and 8-byte doubled paths.
+@inline(always)
+@overflow(wrap)
+priv fn copy_match_fast(mut dst: [u8], pos: u64, rem_w: u64, dist: u64, clen: u64) -> bool {
+    let _ = rem_w
+    let dlen: u64 = dst.len
+    if dlen >= 64u64 && pos <= dlen - 64u64 && dist <= pos {
+        let src: u64 = pos - dist
+        if dist >= 32u64 && clen <= 64u64 {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, src), mut dst, pos)
+            if clen > 32u64 {
+                std.simd.u8x32.store(std.simd.u8x32.load(dst, src + 32u64), mut dst, pos + 32u64)
+            }
+            return true
+        }
+        if dist >= 16u64 && clen <= 32u64 {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, src), mut dst, pos)
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, src + 16u64), mut dst, pos + 16u64)
+            return true
+        }
+        if dist >= 8u64 && clen <= 16u64 {
+            std.bytes.store_u64_le_slice(mut dst, pos, std.bytes.load_u64_le(dst, src))
+            std.bytes.store_u64_le_slice(mut dst, pos + 8u64, std.bytes.load_u64_le(dst, src + 8u64))
+            return true
+        }
+    }
+    false
+}
+
+/// Decodes one literal from power-of-two `pool[loff..]` using a `bitpos` cursor (`>= 15` valid bits in `buffer`).
+@inline(always)
+@overflow(wrap)
+priv fn hlit_pool_bp(pool: [u16], pmask: u64, loff: u64, mut buffer: u64, mut bp: u64) -> u64 {
+    let le: u64 = pool[(loff + (buffer & ROOT_MASK)) & pmask].to_u64()
+    let ll: u64 = le & 15u64
+    if ll > ROOT_BITS {
+        let lmask: u64 = (1u64 << ((ll - ROOT_BITS) & 63u64)) - 1u64
+        le = pool[(loff + (le >> 4u64) + ((buffer >> ROOT_BITS) & lmask)) & pmask].to_u64()
+        ll = le & 15u64
+    }
+    buffer >>= ll
+    bp += ll
+    (le >> 4u64) & 255u64
+}
+
+/// Decodes one literal from power-of-two `pool[loff..]` with an overlapped `peek_bp` refill.
+@inline(always)
+@overflow(wrap)
+priv fn hlit_pool_bp_ov(input: [u8], pool: [u16], pmask: u64, loff: u64, mut buffer: u64, mut bp: u64) -> u64 {
+    let le: u64 = pool[(loff + (buffer & ROOT_MASK)) & pmask].to_u64()
+    buffer = peek_bp(input, bp)
+    let ll: u64 = le & 15u64
+    if ll > ROOT_BITS {
+        let lmask: u64 = (1u64 << ((ll - ROOT_BITS) & 63u64)) - 1u64
+        le = pool[(loff + (le >> 4u64) + ((buffer >> ROOT_BITS) & lmask)) & pmask].to_u64()
+        ll = le & 15u64
+    }
+    buffer >>= ll
+    bp += ll
+    (le >> 4u64) & 255u64
+}
+
+@derive(Copy)
+priv enum FastLitMode { Uni, Utf8, Ctx }
+
+/// Shared slack-guarded fast command loop specialized via `mode` under `@inline(always)`.
+@inline(always)
+@overflow(wrap)
+priv fn decode_fast_loop(
+    input: [u8],
+    pool: [u16],
+    cmd_tbl: [u64],
+    d_cmap: [u32],
+    mode: FastLitMode,
+    lit_f: [u16],
+    ctx_tbl: [u32],
+    l_mode: u8,
+    mut dst: [u8],
+    mut d: Decoder,
+    npostfix: u64,
+    ndirect: u64,
+    mut st: ChunkState,
+) -> FastExit {
+    let dst_len: u64 = dst.len
+    if input.len < 24u64 || input.len > (1u64 << 60u64) || dst_len < 64u64 || cmd_tbl.len < 2048u64 || d_cmap.len < 4u64 || pool.len < ROOT_SIZE || (pool.len & (pool.len - 1u64)) != 0u64 { return FastExit.Ok }
+    match mode {
+        .Uni => if lit_f.len < 2048u64 { return FastExit.Ok },
+        .Utf8 => if ctx_tbl.len < 1024u64 || pool.len > 1_048_576u64 { return FastExit.Ok },
+        .Ctx => if ctx_tbl.len < 64u64 { return FastExit.Ok },
+    }
+    let dst_safe: u64 = dst_len - 64u64
+    let base: u64 = d.base
+    if st.pos > dst_safe || st.pos < base { return FastExit.Ok }
+    let pmask: u64 = pool.len - 1u64
+    let in_safe: u64 = input.len - 24u64
+    let in_lit_safe_b: u64 = (input.len - 16u64) << 3u64
+    let start_pos: u64 = st.pos
+    let pos: u64 = start_pos
+    let window: u64 = d.window
+    let bp: u64 = (st.b.at << 3u64) - st.b.count
+    let buffer: u64 = 0u64
+    let lblk_cnt: u64 = st.lblk_cnt
+    let iblk_cnt: u64 = st.iblk_cnt
+    let dblk_cnt: u64 = st.dblk_cnt
+    let dring: [u64; 4] = [d.dist[3u64], d.dist[2u64], d.dist[1u64], d.dist[0u64]]
+    let didx: u64 = 3u64
+    let d0: u64 = d.dist[0u64]
+    if (bp >> 3u64) > in_safe { return FastExit.Ok }
+    buffer = peek_bp(input, bp)
+    let rlim: u64 = bp + 42u64
+    while pos <= dst_safe && (bp >> 3u64) <= in_safe && iblk_cnt > 0u64 {
+        let (ilen, clen, dtag): (u64, u64, u64) = decode_cmd_bp(input, cmd_tbl, mut bp, mut buffer, mut rlim)
+        iblk_cnt -= 1u64
+        if ilen > 0u64 {
+            if ilen > dst_len - pos || ilen > lblk_cnt || bp > in_lit_safe_b || ilen > ((in_lit_safe_b - bp) >> 4u64) {
+                st.p_cmd_expl = dtag != 0u64; st.p_ilen = ilen; st.p_clen = clen; st.pending = Pending.Lit
+                break
+            }
+            let end_l: u64 = pos + ilen
+            match mode {
+                .Uni => if end_l <= dst.len {
+                    while pos < end_l {
+                        let le: u64 = lit_f[buffer & 1023u64].to_u64()
+                        buffer = peek_bp(input, bp)
+                        let ll: u64 = le & 15u64
+                        if ll > 10u64 {
+                            let lm: u64 = (1u64 << ((ll - 10u64) & 63u64)) - 1u64
+                            le = lit_f[((le >> 4u64) + ((buffer >> 10u64) & lm)) & 2047u64].to_u64()
+                            ll = le & 15u64
+                        }
+                        buffer >>= ll
+                        bp += ll
+                        dst[pos] = (le >> 4u64).to_u8()
+                        pos += 1u64
+                    }
+                },
+                .Utf8 => {
+                    let prod_u: u64 = pos - base
+                    let (up1, up2): (u64, u64) = if prod_u >= 2u64 && pos <= dst.len {
+                        (dst[pos - 1u64].to_u64(), dst[pos - 2u64].to_u64())
+                    } else if prod_u == 1u64 && pos <= dst.len {
+                        (dst[pos - 1u64].to_u64(), 0u64)
+                    } else {
+                        (0u64, 0u64)
+                    }
+                    let c2_init: u64 = LUT_UTF8[up2 & 255u64].to_u64() & 0x300u64
+                    let e0: u64 = ctx_tbl[(c2_init | (up1 & 255u64)) & 1023u64].to_u64()
+                    let loff: u64 = e0 >> 12u64
+                    let c2s: u64 = e0 & 0x300u64
+                    if end_l <= dst.len {
+                        let ch0: u64 = hlit_pool_bp_ov(input, pool, pmask, loff, mut buffer, mut bp)
+                        dst[pos] = ch0.to_u8()
+                        pos += 1u64
+                        let prev_ch: u64 = ch0
+                        while pos < end_l {
+                            let e: u64 = ctx_tbl[(c2s | prev_ch) & 1023u64].to_u64()
+                            loff = e >> 12u64
+                            c2s = e & 0x300u64
+                            let ch: u64 = hlit_pool_bp_ov(input, pool, pmask, loff, mut buffer, mut bp)
+                            dst[pos] = ch.to_u8()
+                            pos += 1u64
+                            prev_ch = ch
+                        }
+                    }
+                },
+                .Ctx => {
+                    let prod: u64 = pos - base
+                    let p1: u8 = if prod >= 1u64 { dst[pos - 1u64] } else { 0u8 }
+                    if end_l <= dst.len {
+                        if l_mode == 0u8 {
+                            while pos < end_l {
+                                let loff: u64 = ctx_tbl[(p1 & 63u8).to_u64()].to_u64()
+                                let ch: u8 = hlit_pool_bp(pool, pmask, loff, mut buffer, mut bp).to_u8()
+                                if bp > rlim { buffer = peek_bp(input, bp); rlim = bp + 42u64 }
+                                dst[pos] = ch; pos += 1u64; p1 = ch
+                            }
+                        } else if l_mode == 1u8 {
+                            while pos < end_l {
+                                let loff: u64 = ctx_tbl[(p1 >> 2u8).to_u64()].to_u64()
+                                let ch: u8 = hlit_pool_bp(pool, pmask, loff, mut buffer, mut bp).to_u8()
+                                if bp > rlim { buffer = peek_bp(input, bp); rlim = bp + 42u64 }
+                                dst[pos] = ch; pos += 1u64; p1 = ch
+                            }
+                        } else {
+                            let p2: u8 = if prod >= 2u64 { dst[pos - 2u64] } else { 0u8 }
+                            while pos < end_l {
+                                let cid: u64 = ((LUT2[p1].to_u64() << 3u64) | LUT2[p2].to_u64()) & 63u64
+                                let loff: u64 = ctx_tbl[cid].to_u64()
+                                let ch: u8 = hlit_pool_bp(pool, pmask, loff, mut buffer, mut bp).to_u8()
+                                if bp > rlim { buffer = peek_bp(input, bp); rlim = bp + 42u64 }
+                                dst[pos] = ch; pos += 1u64; p2 = p1; p1 = ch
+                            }
+                        }
+                    }
+                },
+            }
+            lblk_cnt -= ilen
+            if pos > dst_safe {
+                st.p_cmd_expl = dtag != 0u64; st.p_clen = clen; st.pending = Pending.Dist
+                break
+            }
+        }
+        let dcode: u64 = 0u64
+        let dist: u64 = d0
+        if dtag != 0u64 {
+            if dblk_cnt == 0u64 {
+                st.p_cmd_expl = true; st.p_clen = clen; st.pending = Pending.Dist
+                break
+            }
+            dblk_cnt -= 1u64
+            let doff: u64 = d_cmap[(dtag - 1u64) & 3u64].to_u64()
+            let (dc, ds): (u64, u64) = decode_dist_bp(input, pool, pmask, doff, npostfix, ndirect, dring, didx, mut bp, mut buffer)
+            if ds == 0u64 { return FastExit.InvalidStream }
+            dcode = dc
+            dist = ds
+        }
+        let produced: u64 = pos - base
+        let maxdist: u64 = if produced < window { produced } else { window }
+        let rem_w: u64 = dst_len - pos
+        if dist > maxdist {
+            let dr: i64 = dict_step_inline(mut dst[0u64..dst_len], pos, dist, maxdist, clen, rem_w, rem_w)
+            if dr < 0 {
+                st.p_clen = clen; st.p_dist = dist; st.pending = Pending.Match
+                break
+            }
+            pos += dr.to_u64()
+            continue
+        }
+        didx += if dcode != 0u64 { 1u64 } else { 0u64 }; dring[didx & 3u64] = dist; d0 = dist
+        if !copy_match_fast(mut dst, pos, rem_w, dist, clen) {
+            if clen > rem_w {
+                st.p_clen = clen; st.p_dist = dist; st.pending = Pending.Match
+                break
+            }
+            copy_match_cold(mut dst[0u64..dst_len], pos, dist, clen)
+        }
+        pos += clen
+    }
+    let (ea, eb, ec): (u64, u64, u64) = bp_to_bits(input, bp)
+    save_fast_state(mut d, mut st, dst, pos, start_pos, ea, eb, ec, lblk_cnt, iblk_cnt, dblk_cnt, dring, didx)
+    FastExit.Ok
+}
+
+/// Slack-guarded fast command loop specialized for a uniform (single-tree) literal block.
+@overflow(wrap)
+priv fn decode_fast_uni(
+    input: [u8],
+    pool: [u16],
+    cmd_tbl: [u64],
+    d_cmap: [u32],
+    lit_f: [u16],
+    mut dst: [u8],
+    mut d: Decoder,
+    npostfix: u64,
+    ndirect: u64,
+    mut st: ChunkState,
+) -> FastExit {
+    decode_fast_loop(input, pool, cmd_tbl, d_cmap, .Uni, lit_f, [], 0u8, mut dst, mut d, npostfix, ndirect, mut st)
+}
+
+/// Slack-guarded fast command loop specialized for non-uniform UTF-8 literal context mode.
+@overflow(wrap)
+priv fn decode_fast_utf8(
+    input: [u8],
+    pool: [u16],
+    cmd_tbl: [u64],
+    d_cmap: [u32],
+    utf8_ctx: [u32],
+    mut dst: [u8],
+    mut d: Decoder,
+    npostfix: u64,
+    ndirect: u64,
+    mut st: ChunkState,
+) -> FastExit {
+    decode_fast_loop(input, pool, cmd_tbl, d_cmap, .Utf8, [], utf8_ctx, 0u8, mut dst, mut d, npostfix, ndirect, mut st)
+}
+
+/// Slack-guarded fast command loop for non-uniform LSB6, MSB6, and Signed literal context modes.
+@overflow(wrap)
+priv fn decode_fast_ctx(
+    input: [u8],
+    pool: [u16],
+    cmd_tbl: [u64],
+    d_cmap: [u32],
+    l_cmap: [u32],
+    l_mode: u8,
+    mut dst: [u8],
+    mut d: Decoder,
+    npostfix: u64,
+    ndirect: u64,
+    mut st: ChunkState,
+) -> FastExit {
+    decode_fast_loop(input, pool, cmd_tbl, d_cmap, .Ctx, [], l_cmap, l_mode, mut dst, mut d, npostfix, ndirect, mut st)
+}

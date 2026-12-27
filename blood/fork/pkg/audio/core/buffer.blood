@@ -1,0 +1,641 @@
+/// Stereo 48 kHz `Buffer`, nanosecond-to-frame clocks, equal-power panning, onset detection,
+/// mono/stereo 16-bit TPDF PCM, byte-preserving raw 16-bit PCM, 24-bit TPDF PCM, and 32-bit IEEE float RIFF/WAVE encoding, and
+/// 8/16/24/32-bit PCM plus 32-bit float decoding (including mono fold-down for multichannel input).
+namespace audio
+
+pub const SR: u32 = 48000u32
+pub const SR_F32: f32 = 48000.0
+pub const SR_F64: f64 = 48000.0
+pub const QUANTUM: u64 = 64
+
+/// Typed error for WAV codec and score parsing/IO boundaries.
+@derive(Eq, Show)
+pub struct Error {
+    detail: str
+}
+
+priv fn sound_err(msg: str) -> Error {
+    Error { detail: msg.clone() }
+}
+
+/// Interleaved stereo PCM buffer (`samples.len() == frames * 2`, `[L0, R0, L1, R1, ...]`).
+pub struct Buffer {
+    sample_rate: u32
+    samples: Vec<f32>
+}
+
+/// Mono clip with source format metadata. PCM is normalized; finite float samples retain their range.
+pub struct WavClip {
+    sample_rate: u32
+    source_channels: u16
+    bits_per_sample: u16
+    samples: Vec<f32>
+}
+
+/// Allocates a zero-filled stereo `Buffer` of `frames` stereo frames at `sample_rate`.
+pub fn Buffer.silent(sample_rate: u32, frames: u64) -> Buffer {
+    let sr = if sample_rate == 0u32 { SR } else { sample_rate }
+    Buffer { sample_rate: sr, samples: Vec.filled(frames * 2, 0.0) }
+}
+
+pub fn Buffer.frames(buf: Buffer) -> u64 {
+    buf.samples.len() / 2
+}
+
+/// Whether every sample of `buf`'s whole stereo frames is finite (no `NaN` or `±Inf`).
+pub fn Buffer.all_finite(buf: Buffer) -> bool {
+    for i in 0..(buf.frames() * 2) {
+        if !std.f32.is_finite(buf.samples[i]) { return false }
+    }
+    true
+}
+
+/// Converts nanoseconds to exact rounded sample frame at `sr`.
+pub fn ns_to_frame(ns: u64, sr: u32) -> u64 {
+    let rate = if sr == 0u32 { SR } else { sr }
+    resampled_frames(ns, 1_000_000_000u32, rate)
+}
+
+/// Converts sample frame index at `sr` back to nanoseconds.
+pub fn frame_to_ns(frame: u64, sr: u32) -> u64 {
+    let rate = if sr == 0u32 { SR } else { sr }
+    (frame.to_f64() * 1_000_000_000.0 / rate.to_f64() + 0.5).to_u64()
+}
+
+pub fn ms_to_ns(ms: f64) -> u64 {
+    if !(ms > 0.0) { 0 } else { (ms * 1_000_000.0 + 0.5).to_u64() }
+}
+
+/// Decibels to linear amplitude (`10^(db / 20)`).
+pub fn db_to_lin(db: f32) -> f32 {
+    if db <= -120.0 { 0.0 } else { fast_exp2(db * 0.16609640) }
+}
+
+/// Positive linear amplitude to dBFS (`20 * log10(amp)`), returning `-120.0` for silence.
+pub fn lin_to_db(amp: f64) -> f32 {
+    if !(amp > 1.0e-6) { -120.0 } else { (20.0 * std.f64.log10(amp)).to_f32() }
+}
+
+/// Equal-power stereo pan gains `(gain_l, gain_r)` for `pan in [-1.0, +1.0]` (`(1.0, 1.0)` at `0.0`).
+pub fn equal_power_pan(pan: f32) -> (f32, f32) {
+    let p = clamp_f32(pan, -1.0, 1.0)
+    // angle in [0, 0.25] of full turn -> sin/cos in [0, pi/2]
+    let u_sin = (p + 1.0) * 0.125
+    let u_cos = wrap01(u_sin + 0.25)
+    (fast_sin01(u_cos) * SQRT2_F32, fast_sin01(u_sin) * SQRT2_F32)
+}
+
+/// First stereo frame where `|sample| >= 10%` of the clip's peak (strips pre-roll before transient).
+pub fn Buffer.onset_frame(clip: Buffer) -> u64 {
+    let s: [f32] = clip.samples.view_of()
+    let n = clip.frames() * 2u64
+    let vpk = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.abs(std.simd.f32x8.load_slice(s, i))
+        vpk = std.simd.f32x8.max(vpk, v)
+        i += 8u64
+    }
+    let pk: f32 = std.simd.f32x8.reduce_max(vpk)
+    while i < n {
+        let v = s[i].abs()
+        if v > pk { pk = v }
+        i += 1u64
+    }
+    if pk <= 1.0e-6 { return 0u64 }
+    let thresh = pk * 0.10
+    let vt = std.simd.f32x8.splat(thresh)
+    let j: u64 = 0u64
+    while j + 8u64 <= n {
+        let m = (std.simd.f32x8.abs(std.simd.f32x8.load_slice(s, j)) >= vt).bitmask()
+        if m != 0 { return (j + m.trailing_zeros().to_u64()) / 2u64 }
+        j += 8u64
+    }
+    while j < n {
+        if s[j].abs() >= thresh { return j / 2u64 }
+        j += 1u64
+    }
+    0u64
+}
+
+pub fn Buffer.onset_ns(clip: Buffer) -> u64 {
+    frame_to_ns(clip.onset_frame(), clip.sample_rate)
+}
+
+priv fn wav_tag_eq(b: [u8], off: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    off + 4 <= b.len && b[off] == c0 && b[off + 1] == c1 && b[off + 2] == c2 && b[off + 3] == c3
+}
+
+/// Validates the 14-byte tail of `KSDATAFORMAT_SUBTYPE_PCM` / `IEEE_FLOAT`:
+/// `00 00 00 00 10 00 80 00 00 AA 00 38 9B 71` at `off`.
+priv fn wav_ks_tail_ok(data: [u8], off: u64) -> bool {
+    off + 14 <= data.len
+        && data[off] == 0x00u8 && data[off + 1] == 0x00u8
+        && data[off + 2] == 0x00u8 && data[off + 3] == 0x00u8
+        && data[off + 4] == 0x10u8 && data[off + 5] == 0x00u8
+        && data[off + 6] == 0x80u8 && data[off + 7] == 0x00u8
+        && data[off + 8] == 0x00u8 && data[off + 9] == 0xaau8
+        && data[off + 10] == 0x00u8 && data[off + 11] == 0x38u8
+        && data[off + 12] == 0x9bu8 && data[off + 13] == 0x71u8
+}
+
+priv const WAV_PCM8_BIAS: i32 = 128
+priv const WAV_PCM8_SCALE: f32 = 128.0
+priv const WAV_PCM16_SCALE: f32 = 32768.0
+priv const WAV_PCM24_SCALE: f32 = 8388608.0
+priv const WAV_PCM32_SCALE: f64 = 2_147_483_648.0
+
+@inline
+priv fn wav_decode_pcm8(data: [u8], off: u64) -> f32 {
+    (data[off].to_i32() - WAV_PCM8_BIAS).to_f32() / WAV_PCM8_SCALE
+}
+
+@inline
+priv fn wav_decode_pcm16(data: [u8], off: u64) -> f32 {
+    std.bytes.load_i16_le(data, off).to_f32() / WAV_PCM16_SCALE
+}
+
+@inline
+priv fn wav_decode_pcm24(data: [u8], off: u64) -> f32 {
+    std.bytes.load_i24_le(data, off).to_f32() / WAV_PCM24_SCALE
+}
+
+@inline
+priv fn wav_decode_pcm32(data: [u8], off: u64) -> f32 {
+    (std.bytes.load_i32_le(data, off).to_f64() / WAV_PCM32_SCALE).to_f32()
+}
+
+priv fn wav_decode_sample(data: [u8], off: u64, fmt_code: u16, bits: u16) -> f32 {
+    if fmt_code == 3u16 {
+        std.f32.from_bits(std.bytes.load_u32_le(data, off))
+    } else if bits == 8u16 {
+        wav_decode_pcm8(data, off)
+    } else if bits == 16u16 {
+        wav_decode_pcm16(data, off)
+    } else if bits == 24u16 {
+        wav_decode_pcm24(data, off)
+    } else {
+        wav_decode_pcm32(data, off)
+    }
+}
+
+@derive(Copy)
+priv struct WavInfo {
+    priv fmt_code: u16
+    priv channels: u16
+    priv sample_rate: u32
+    priv bits_per_sample: u16
+    priv bps: u64
+    priv frame_bytes: u64
+    priv data_off: u64
+    priv frames: u64
+}
+
+priv fn wav_parse_info(data: [u8]) -> WavInfo fails { Error } {
+    if data.len < 44 || !wav_tag_eq(data, 0, 'R', 'I', 'F', 'F') || !wav_tag_eq(data, 8, 'W', 'A', 'V', 'E') {
+        fail sound_err("invalid RIFF/WAVE header")
+    }
+    let riff_sz = std.bytes.load_u32_le(data, 4).to_u64()
+    let riff_unknown = riff_sz == std.u32.MAX_U64
+    let riff_end = if riff_unknown { data.len() } else { 8 + riff_sz }
+    if riff_end < 44 || riff_end > data.len() {
+        fail sound_err("invalid RIFF/WAVE size")
+    }
+    let fmt_code: u16 = 0u16
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let block_align: u16 = 0
+    let bits_per_sample: u16 = 0u16
+    let valid_bits: u16 = 0
+    let has_fmt = false
+    let data_off: u64 = 0
+    let data_len: u64 = 0
+    let has_data = false
+    let data_unknown = false
+
+    let pos: u64 = 12
+    while pos < riff_end {
+        if riff_end - pos < 8u64 { fail sound_err("truncated WAV chunk header") }
+        let chunk_sz = std.bytes.load_u32_le(data, pos + 4).to_u64()
+        let body = pos + 8u64
+        let avail = riff_end - body
+        let chunk_unknown = riff_unknown && chunk_sz == std.u32.MAX_U64
+        if wav_tag_eq(data, pos, 'f', 'm', 't', ' ') {
+            if chunk_sz < 16 || chunk_sz > avail || chunk_unknown {
+                fail sound_err("truncated WAV fmt chunk")
+            }
+            let raw_fmt = std.bytes.load_u16_le(data, body)
+            channels = std.bytes.load_u16_le(data, body + 2)
+            sample_rate = std.bytes.load_u32_le(data, body + 4)
+            block_align = std.bytes.load_u16_le(data, body + 12)
+            bits_per_sample = std.bytes.load_u16_le(data, body + 14)
+            if raw_fmt == 0xFFFEu16 {
+                if chunk_sz < 40u64 { fail sound_err("truncated WAV extensible fmt chunk") }
+                let cb_size = std.bytes.load_u16_le(data, body + 16).to_u64()
+                if cb_size < 22 || 18 + cb_size > chunk_sz {
+                    fail sound_err("invalid WAV extensible fmt size")
+                }
+                if !wav_ks_tail_ok(data, body + 26) { fail sound_err("unsupported WAV extensible subformat") }
+                valid_bits = std.bytes.load_u16_le(data, body + 18)
+                fmt_code = std.bytes.load_u16_le(data, body + 24)
+            } else {
+                valid_bits = bits_per_sample
+                fmt_code = raw_fmt
+            }
+            has_fmt = true
+        } else if wav_tag_eq(data, pos, 'd', 'a', 't', 'a') {
+            if chunk_unknown && !has_data {
+                // Non-seekable writers (such as ffmpeg writing to a pipe) leave both RIFF and
+                // data sizes at 0xFFFFFFFF; read remaining bytes to EOF and check frame alignment.
+                data_off = body
+                data_len = avail
+                has_data = true
+                data_unknown = true
+                break
+            }
+            if chunk_sz > avail { fail sound_err("truncated WAV data chunk") }
+            data_off = body
+            data_len = chunk_sz
+            has_data = true
+        } else if chunk_unknown {
+            fail sound_err("truncated WAV chunk")
+        }
+        let step = chunk_sz + (chunk_sz & 1u64)
+        if step > avail { fail sound_err("truncated WAV chunk") }
+        pos = body + step
+    }
+
+    if riff_unknown && !data_unknown {
+        fail sound_err("invalid RIFF/WAVE size")
+    }
+    if !has_fmt || !has_data {
+        fail sound_err("WAV missing fmt or data chunk")
+    }
+    if sample_rate == 0u32 || channels == 0u16 {
+        fail sound_err("WAV requires mono or stereo with non-zero sample rate")
+    }
+    let is_pcm = fmt_code == 1u16
+        && (bits_per_sample == 8u16 || bits_per_sample == 16u16 || bits_per_sample == 24u16 || bits_per_sample == 32u16)
+    let is_f32 = fmt_code == 3u16 && bits_per_sample == 32u16
+    if !is_pcm && !is_f32 {
+        fail sound_err("unsupported WAV format (need 8/16/24/32-bit PCM or 32-bit float)")
+    }
+    // Per WAVEFORMATEXTENSIBLE, wValidBitsPerSample must not exceed the container width;
+    // 0 stays accepted because some writers leave the informational precision field unset.
+    if valid_bits > bits_per_sample {
+        fail sound_err("invalid WAV valid bits per sample")
+    }
+    let bps = (bits_per_sample / 8u16).to_u64()
+    let frame_bytes = channels.to_u64() * bps
+    // PCM and extensible WAV require nBlockAlign == nChannels * (wBitsPerSample / 8); plain 32-bit
+    // IEEE float is decoded only in that packed layout too. Wider plain-PCM blocks (such as 24-bit
+    // in 4-byte frames) are ambiguous across LSB-aligned, MSB-aligned, and scaled-float layouts, so
+    // fail closed; compare in u64 to reject u16 wrap.
+    if block_align.to_u64() != frame_bytes {
+        fail sound_err("invalid WAV block align")
+    }
+    if frame_bytes == 0u64 || data_len % frame_bytes != 0 {
+        fail sound_err("incomplete WAV frame")
+    }
+    WavInfo {
+        fmt_code
+        channels
+        sample_rate
+        bits_per_sample
+        bps
+        frame_bytes
+        data_off
+        frames: data_len / frame_bytes
+    }
+}
+
+priv fn wav_decode_sample_checked(data: [u8], off: u64, info: WavInfo) -> f32 fails { Error } {
+    let value = wav_decode_sample(data, off, info.fmt_code, info.bits_per_sample)
+    if info.fmt_code == 3u16 && !std.f32.is_finite(value) {
+        fail sound_err("non-finite WAV sample")
+    }
+    value
+}
+
+/// Decodes a RIFF/WAVE byte slice to an interleaved stereo `Buffer` (mono duplicates both
+/// channels). Accepts mono or stereo 8/16/24/32-bit PCM, 32-bit float, and
+/// `WAVE_FORMAT_EXTENSIBLE` (with `cbSize >= 22` fitting inside `fmt ` and
+/// `wValidBitsPerSample <= wBitsPerSample`, decoding left-aligned samples at container width).
+/// Rejects headers where `nBlockAlign != nChannels * (wBitsPerSample / 8)`. Accepts streamed WAVs
+/// whose `RIFF` and `data` sizes are both `0xFFFFFFFF`, reading remaining bytes to EOF and failing
+/// if they are not frame-aligned. Multi-channel input uses [[decode_wav_mono]]. Keeps the file's
+/// sample rate.
+pub fn decode_wav(data: [u8]) -> Buffer fails { Error } {
+    let info = wav_parse_info(data)?
+    if info.channels != 1u16 && info.channels != 2u16 {
+        fail sound_err("WAV requires mono or stereo with non-zero sample rate")
+    }
+    let samples: Vec<f32> = Vec.with_capacity(info.frames * 2)
+    let off0 = info.data_off
+    let frames = info.frames
+    let stereo = info.channels == 2u16
+    if info.fmt_code == 1u16 && info.bits_per_sample == 16u16 {
+        if stereo {
+            for fi in 0..frames {
+                let base = off0 + fi * 4u64
+                samples.push(wav_decode_pcm16(data, base))
+                samples.push(wav_decode_pcm16(data, base + 2u64))
+            }
+        } else {
+            for fi in 0..frames {
+                let v = wav_decode_pcm16(data, off0 + fi * 2u64)
+                samples.push(v)
+                samples.push(v)
+            }
+        }
+    } else if info.fmt_code == 1u16 && info.bits_per_sample == 24u16 {
+        if stereo {
+            for fi in 0..frames {
+                let base = off0 + fi * 6u64
+                samples.push(wav_decode_pcm24(data, base))
+                samples.push(wav_decode_pcm24(data, base + 3u64))
+            }
+        } else {
+            for fi in 0..frames {
+                let v = wav_decode_pcm24(data, off0 + fi * 3u64)
+                samples.push(v)
+                samples.push(v)
+            }
+        }
+    } else if info.fmt_code == 1u16 && info.bits_per_sample == 8u16 {
+        if stereo {
+            for fi in 0..frames {
+                let base = off0 + fi * 2u64
+                samples.push(wav_decode_pcm8(data, base))
+                samples.push(wav_decode_pcm8(data, base + 1u64))
+            }
+        } else {
+            for fi in 0..frames {
+                let v = wav_decode_pcm8(data, off0 + fi)
+                samples.push(v)
+                samples.push(v)
+            }
+        }
+    } else if info.fmt_code == 1u16 && info.bits_per_sample == 32u16 {
+        if stereo {
+            for fi in 0..frames {
+                let base = off0 + fi * 8u64
+                samples.push(wav_decode_pcm32(data, base))
+                samples.push(wav_decode_pcm32(data, base + 4u64))
+            }
+        } else {
+            for fi in 0..frames {
+                let v = wav_decode_pcm32(data, off0 + fi * 4u64)
+                samples.push(v)
+                samples.push(v)
+            }
+        }
+    } else {
+        for fi in 0..frames {
+            let base = off0 + fi * info.frame_bytes
+            let l = wav_decode_sample_checked(data, base, info)?
+            let r = if stereo { wav_decode_sample_checked(data, base + info.bps, info)? } else { l }
+            samples.push(l)
+            samples.push(r)
+        }
+    }
+    Buffer { sample_rate: info.sample_rate, samples }
+}
+
+/// Decodes a RIFF/WAVE byte slice into a mono `WavClip`, averaging all source channels equally.
+/// Accepts any non-zero channel count with 8/16/24/32-bit PCM or 32-bit float, including
+/// `WAVE_FORMAT_EXTENSIBLE` with a valid PCM or IEEE-float subformat GUID, `cbSize >= 22` fitting
+/// inside `fmt `, and `wValidBitsPerSample <= wBitsPerSample` (decoded at container width, which is
+/// reported in `bits_per_sample`). Rejects headers where
+/// `nBlockAlign != nChannels * (wBitsPerSample / 8)` (including products exceeding `u16`). Accepts
+/// streamed WAVs whose `RIFF` and `data` sizes are both `0xFFFFFFFF`, reading remaining bytes to
+/// EOF and failing if they are not frame-aligned.
+pub fn decode_wav_mono(data: [u8]) -> WavClip fails { Error } {
+    let info = wav_parse_info(data)?
+    let samples: Vec<f32> = Vec.with_capacity(info.frames)
+    let off0 = info.data_off
+    let frames = info.frames
+    if info.fmt_code == 1u16 && info.channels == 1u16 {
+        if info.bits_per_sample == 16u16 {
+            for fi in 0..frames {
+                samples.push(wav_decode_pcm16(data, off0 + fi * 2u64))
+            }
+        } else if info.bits_per_sample == 24u16 {
+            for fi in 0..frames {
+                samples.push(wav_decode_pcm24(data, off0 + fi * 3u64))
+            }
+        } else if info.bits_per_sample == 8u16 {
+            for fi in 0..frames {
+                samples.push(wav_decode_pcm8(data, off0 + fi))
+            }
+        } else {
+            for fi in 0..frames {
+                samples.push(wav_decode_pcm32(data, off0 + fi * 4u64))
+            }
+        }
+    } else if info.fmt_code == 1u16 && info.channels == 2u16 && info.bits_per_sample == 16u16 {
+        for fi in 0..frames {
+            let base = off0 + fi * 4u64
+            let l = wav_decode_pcm16(data, base).to_f64()
+            let r = wav_decode_pcm16(data, base + 2u64).to_f64()
+            samples.push(((l + r) / 2.0).to_f32())
+        }
+    } else if info.fmt_code == 1u16 && info.channels == 2u16 && info.bits_per_sample == 24u16 {
+        for fi in 0..frames {
+            let base = off0 + fi * 6u64
+            let l = wav_decode_pcm24(data, base).to_f64()
+            let r = wav_decode_pcm24(data, base + 3u64).to_f64()
+            samples.push(((l + r) / 2.0).to_f32())
+        }
+    } else if info.channels == 1u16 {
+        for fi in 0..frames {
+            let base = off0 + fi * info.frame_bytes
+            samples.push(wav_decode_sample_checked(data, base, info)?)
+        }
+    } else {
+        let ch = info.channels.to_u64()
+        let inv_ch = ch.to_f64()
+        for fi in 0..frames {
+            let base = off0 + fi * info.frame_bytes
+            let sum: f64 = 0.0
+            for c in 0..ch {
+                sum = sum + wav_decode_sample_checked(data, base + c * info.bps, info)?.to_f64()
+            }
+            samples.push((sum / inv_ch).to_f32())
+        }
+    }
+    WavClip {
+        sample_rate: info.sample_rate
+        source_channels: info.channels
+        bits_per_sample: info.bits_per_sample
+        samples
+    }
+}
+
+priv const WAV_FORMAT_PCM: u16 = 1u16
+priv const WAV_FORMAT_IEEE_FLOAT: u16 = 3u16
+
+priv fn write_wav_header(
+    mut out: Vec<u8>,
+    sr: u32,
+    channels: u16,
+    frames: u64,
+    bits: u16,
+    format_tag: u16,
+) fails { Error } {
+    if sr == 0u32 || channels == 0u16 || bits == 0u16 || (bits & 7u16) != 0u16 {
+        fail sound_err("invalid WAV header parameters")
+    }
+    let block_align_u64 = channels.to_u64() * (bits / 8u16).to_u64()
+    if block_align_u64 > std.u16.MAX.to_u64() {
+        fail sound_err("WAV block align exceeds header limit")
+    }
+    let block_align = block_align_u64.to_u16()
+    // Check before multiplying, narrowing or reserving the payload. RIFF counts everything after
+    // its 8-byte header, including the trailing pad byte required on odd-length data chunks.
+    let max_even_data = std.u32.MAX_U64 - 37u64
+    if frames > max_even_data / block_align_u64 {
+        fail sound_err("WAV payload exceeds RIFF size limit")
+    }
+    if sr > std.u32.MAX / block_align.to_u32() {
+        fail sound_err("WAV byte rate exceeds header limit")
+    }
+    let data_bytes = (frames * block_align_u64).to_u32()
+    let pad = data_bytes & 1u32
+    out.reserve(44 + data_bytes.to_u64() + pad.to_u64())
+    out.push('R'); out.push('I'); out.push('F'); out.push('F')
+    out.push_u32_le(36u32 + data_bytes + pad)
+    out.push('W'); out.push('A'); out.push('V'); out.push('E')
+    out.push('f'); out.push('m'); out.push('t'); out.push(' ')
+    out.push_u32_le(16u32)
+    out.push_u16_le(format_tag)
+    out.push_u16_le(channels)
+    out.push_u32_le(sr)
+    out.push_u32_le(sr * block_align.to_u32())
+    out.push_u16_le(block_align)
+    out.push_u16_le(bits)
+    out.push('d'); out.push('a'); out.push('t'); out.push('a')
+    out.push_u32_le(data_bytes)
+}
+
+priv fn wav_effective_sr(sample_rate: u32) -> u32 {
+    if sample_rate == 0u32 { SR } else { sample_rate }
+}
+
+/// Reject corrupt input before clipping and dithering, just as float WAV decoding does.
+priv fn wav_pcm_sample(x: f32, limit: f64) -> f64 fails { Error } {
+    if !std.f32.is_finite(x) { fail sound_err("non-finite WAV sample") }
+    clamp_f64(x.to_f64(), -limit, limit)
+}
+
+priv fn encode_pcm_samples_i16(mut out: Vec<u8>, samples: [f32]) fails { Error } {
+    let rng: u64 = 0xD17E_5F3A_9C12_4B8Du64
+    for i in 0..samples.len() {
+        let clamped = wav_pcm_sample(samples[i], 0.99996)?
+        let tpdf = (rng_u01(mut rng) - rng_u01(mut rng)).to_f64()
+        let q = std.f64.floor(clamped * 32767.0 + tpdf + 0.5).to_i32()
+        if q > 32767 { q = 32767 }
+        if q < -32767 { q = -32767 }
+        out.push_u16_le((q & 0xFFFF).to_u16())
+    }
+}
+
+priv fn encode_pcm_samples_i24(mut out: Vec<u8>, samples: [f32]) fails { Error } {
+    let rng: u64 = 0x24B1_77DF_5004_D5A1u64
+    for i in 0..samples.len() {
+        let clamped = wav_pcm_sample(samples[i], 0.9999998)?
+        let tpdf = (rng_u01(mut rng) - rng_u01(mut rng)).to_f64()
+        let q = std.f64.floor(clamped * 8388607.0 + tpdf + 0.5).to_i32()
+        if q > 8388607 { q = 8388607 }
+        if q < -8388607 { q = -8388607 }
+        let u = (q & 0xFFFFFF).to_u32()
+        out.push((u & 0xFFu32).to_u8())
+        out.push(((u >> 8) & 0xFFu32).to_u8())
+        out.push(((u >> 16) & 0xFFu32).to_u8())
+    }
+}
+
+priv fn encode_f32_samples(mut out: Vec<u8>, samples: [f32]) fails { Error } {
+    for i in 0..samples.len() {
+        let x = samples[i]
+        if !std.f32.is_finite(x) { fail sound_err("non-finite WAV sample") }
+        out.push_u32_le(std.f32.to_bits(x))
+    }
+}
+
+/// Encodes `buf` as deterministic 16-bit signed PCM WAV with fixed-seed `splitmix64` TPDF dither.
+pub fn encode_wav_i16(buf: Buffer) -> Vec<u8> fails { Error } {
+    let frames = buf.samples.len() / 2
+    let out: Vec<u8> = []
+    write_wav_header(mut out, wav_effective_sr(buf.sample_rate), 2u16, frames, 16u16, WAV_FORMAT_PCM)?
+    encode_pcm_samples_i16(mut out, buf.samples.view_of()[0..(frames * 2)])?
+    out
+}
+
+/// Encodes `buf` as deterministic studio 24-bit signed PCM WAV with TPDF dither.
+pub fn encode_wav_i24(buf: Buffer) -> Vec<u8> fails { Error } {
+    let frames = buf.samples.len() / 2
+    let out: Vec<u8> = []
+    write_wav_header(mut out, wav_effective_sr(buf.sample_rate), 2u16, frames, 24u16, WAV_FORMAT_PCM)?
+    encode_pcm_samples_i24(mut out, buf.samples.view_of()[0..(frames * 2)])?
+    out
+}
+
+/// Encodes `buf` as an interleaved stereo 32-bit IEEE float WAV without clipping finite values.
+/// A `sample_rate` of `0` defaults to [[SR]]. Fails with [[Error]] on `NaN` or infinity.
+pub fn encode_wav_f32(buf: Buffer) -> Vec<u8> fails { Error } {
+    let frames = buf.samples.len() / 2
+    let out: Vec<u8> = []
+    write_wav_header(mut out, wav_effective_sr(buf.sample_rate), 2u16, frames, 32u16, WAV_FORMAT_IEEE_FLOAT)?
+    encode_f32_samples(mut out, buf.samples.view_of()[0..(frames * 2)])?
+    out
+}
+
+/// Encodes mono `samples` as deterministic 16-bit signed PCM WAV with fixed-seed `splitmix64` TPDF dither.
+/// A `sample_rate` of `0` defaults to [[SR]].
+pub fn encode_wav_mono_i16(samples: [f32], sample_rate: u32) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    write_wav_header(mut out, wav_effective_sr(sample_rate), 1u16, samples.len(), 16u16, WAV_FORMAT_PCM)?
+    encode_pcm_samples_i16(mut out, samples)?
+    out
+}
+
+/// Encodes mono `samples` as deterministic studio 24-bit signed PCM WAV with TPDF dither.
+/// A `sample_rate` of `0` defaults to [[SR]].
+pub fn encode_wav_mono_i24(samples: [f32], sample_rate: u32) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    write_wav_header(mut out, wav_effective_sr(sample_rate), 1u16, samples.len(), 24u16, WAV_FORMAT_PCM)?
+    encode_pcm_samples_i24(mut out, samples)?
+    if (out.len() & 1u64) != 0u64 { out.push(0u8) }
+    out
+}
+
+/// Encodes mono `samples` as a 32-bit IEEE float WAV without clipping finite values.
+/// A `sample_rate` of `0` defaults to [[SR]]. Fails with [[Error]] on `NaN` or infinity.
+pub fn encode_wav_mono_f32(samples: [f32], sample_rate: u32) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    write_wav_header(mut out, wav_effective_sr(sample_rate), 1u16, samples.len(), 32u16, WAV_FORMAT_IEEE_FLOAT)?
+    encode_f32_samples(mut out, samples)?
+    out
+}
+
+/// Encodes interleaved signed 16-bit PCM `samples` (`samples.len() == frames * channels`) as a
+/// little-endian RIFF/WAVE file verbatim, with no float conversion, clipping, or dither (preserving
+/// the full `i16` range including `std.i16.MIN`). A `sample_rate` of `0` defaults to [[SR]]. Fails
+/// with [[Error]] when `channels == 0`, `samples.len()` is not a multiple of `channels`, or the
+/// WAV header limits overflow.
+pub fn encode_wav_pcm16(samples: [i16], sample_rate: u32, channels: u16) -> Vec<u8> fails { Error } {
+    if channels == 0u16 {
+        fail sound_err("invalid WAV header parameters")
+    }
+    let ch = channels.to_u64()
+    if samples.len() % ch != 0u64 {
+        fail sound_err("PCM16 WAV sample count is not a multiple of channel count")
+    }
+    let out: Vec<u8> = []
+    write_wav_header(mut out, wav_effective_sr(sample_rate), channels, samples.len() / ch, 16u16, WAV_FORMAT_PCM)?
+    for s in samples {
+        out.push_u16_le((s.to_i32() & 0xFFFF).to_u16())
+    }
+    out
+}

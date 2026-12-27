@@ -1,0 +1,987 @@
+/// Spawning one child over `posix_spawn` and polling the pipes it writes: command validation,
+/// the start calls `run_child` and a batched run share, and the poll loop that feeds both
+/// captured streams until each reaches end of file.
+namespace std;
+
+/// Runs `cmd`: opens its file streams, spawns it, drains both captured streams, reaps it and
+/// closes every descriptor it opened. A drain that fails kills the child before the blocking reap
+/// (and, with a budget, its whole process group), so a program that never exits cannot hold the
+/// caller on a run already failing, and a timed-out child takes what it started with it.
+priv fn run_child(cmd: std.sys.Command) -> std.sys.Output needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    // A run with a budget leads its own process group, so a stream that fails or a budget that
+    // expires can kill every process the child started with it. A run without one stays in the
+    // caller's group, so the terminal's Ctrl-C keeps reaching the child.
+    let group: SpawnGroup = if cmd.timeout_ns > 0u64 { SpawnGroup.OwnGroup } else { SpawnGroup.None };
+    let child: std.sys.Child = started_child_in(cmd, group)?;
+    let out_bytes: Vec<u8> = Vec.new();
+    let err_bytes: Vec<u8> = Vec.new();
+    let drain_err: Option<std.sys.IoError> = try {
+        drain(mut child, cmd.program, std.sys.MAX_CAPTURE_BYTES, mut out_bytes, mut err_bytes)?;
+        Option.None
+    } catch {
+        std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+    };
+    match drain_err {
+        Option.Some(value) => {
+            let phase: std.sys.ChildPhase = child.phase;
+            if phase is std.sys.ChildPhase.Spawned { pid } { kill_tree(pid, child.grouped) };
+            let _ = abandon(mut child);
+            fail value
+        }
+        Option.None => {
+            let status: std.sys.Exit = abandon(mut child);
+            if child.spent {
+                fail std.sys.io(std.sys.IoKind.TimedOut, cmd.program)
+            };
+            let now: u64 = std.rt.monotonic_ns();
+            let elapsed_ms: u64 = if now > child.budget.started { (now - child.budget.started) / 1000000u64 } else { 0u64 };
+            std.sys.Output {
+                status,
+                stdout: std.sys.decode_utf8_lossy(out_bytes),
+                stderr: std.sys.decode_utf8_lossy(err_bytes),
+                elapsed_ms,
+            }
+        },
+    }
+}
+
+/// A finished run whose captured stdout is exactly the bytes the child wrote: no UTF-8 decoding
+/// stands between a tool's binary output and its caller, which `Output`'s `str` fields cannot promise.
+pub struct std.sys.BytesOutput {
+    status: std.sys.Exit,
+    stdout: Vec<u8>,
+    /// The child's stderr, byte for byte: a caller that forwards output (a finder's `-x`) hands
+    /// the child's own bytes on, never a UTF-8 decode of them.
+    stderr: Vec<u8> = Vec.new(),
+    /// The child wrote more than the capture limit, so this run stopped reading, killed it, and
+    /// kept only the bytes inside the limit.
+    truncated: bool = false,
+    timed_out: bool = false,
+    elapsed_ms: u64 = 0,
+    /// The command could not start at all, so this slot never ran: another child in the same wave
+    /// still finishes and answers its own bytes, and a caller forwarding output reports this one.
+    spawn: Option<std.sys.IoError> = Option.None,
+}
+
+/// Runs `cmd` and captures its stdout as raw bytes, keeping at most `limit` bytes (`0` means
+/// `std.sys.MAX_CAPTURE_BYTES`). A program that writes past the limit is killed and answered with
+/// `truncated = true` instead of buffering the rest. `stderr` is captured the same way and
+/// returned in `BytesOutput.stderr` on POSIX and Windows.
+pub fn std.sys.run_bytes(cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.allows_native_spawn() {
+        fail std.sys.io(std.sys.IoKind.Denied, cmd.program)
+    };
+    if cmd.program.len == 0 {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    };
+    if std.os.target() is .Windows {
+        return win_run_child_bytes(cmd, limit)?
+    };
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, cmd.program)
+    } else {
+        provide { std.os.Libc, std.sys.ProcSys } { run_child_bytes(cmd, limit)? }
+    }
+}
+
+/// `run_bytes`'s body: spawn, drain under `limit`, reap. On a cap overflow the partially captured
+/// output comes back with `truncated` set; any other drain failure kills the child and propagates.
+priv fn run_child_bytes(cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    let group: SpawnGroup = if cmd.timeout_ns > 0u64 { SpawnGroup.OwnGroup } else { SpawnGroup.None };
+    let child: std.sys.Child = started_child_in(cmd, group)?;
+    let cap: u64 = if limit == 0u64 { std.sys.MAX_CAPTURE_BYTES } else { limit };
+    let out_bytes: Vec<u8> = Vec.new();
+    let err_bytes: Vec<u8> = Vec.new();
+    let too_large: bool = false;
+    let drain_err: Option<std.sys.IoError> = try {
+        drain(mut child, cmd.program, cap, mut out_bytes, mut err_bytes)?;
+        Option.None
+    } catch {
+        std.sys.IoError { kind, path } => {
+            match kind {
+                std.sys.IoKind.Other { code } => {
+                    if code == CAPTURE_TOO_BIG_ERRNO { too_large = true }
+                },
+                _ => (),
+            }
+            Option.Some(std.sys.io(kind, path))
+        },
+    };
+    let status = match drain_err {
+        Option.Some(e) => {
+            let phase: std.sys.ChildPhase = child.phase;
+            if phase is std.sys.ChildPhase.Spawned { pid } { kill_tree(pid, child.grouped) };
+            let status: std.sys.Exit = abandon(mut child);
+            if !too_large { fail e };
+            status
+        },
+        Option.None => {
+            let status: std.sys.Exit = abandon(mut child);
+            if child.spent {
+                fail std.sys.io(std.sys.IoKind.TimedOut, cmd.program)
+            };
+            status
+        },
+    }
+    let now = std.rt.monotonic_ns()
+    let elapsed_ms = if now > child.budget.started { (now - child.budget.started) / 1_000_000u64 } else { 0u64 }
+    std.sys.BytesOutput {
+        status,
+        stdout: out_bytes,
+        stderr: err_bytes,
+        truncated: too_large,
+        timed_out: child.spent,
+        elapsed_ms,
+    }
+}
+
+/// Checks `cmd`'s file streams and starts it: a child that runs, or a failure after whatever the
+/// start opened is closed and reaped. With a `group` mask it leads its own process group.
+/// Whether `s` holds an embedded NUL byte (`\0`), which C FFI paths/argv/envp cannot carry.
+priv fn has_nul(s: str) -> bool {
+    std.text.find_byte_in(s, 0, s.len, 0u8) < s.len
+}
+
+/// Rejects embedded NUL bytes across `cmd` and malformed `cmd.env` entries (requiring `=` at
+/// index `>= 1`) before opening pipes, opening `Stream.File` targets, or crossing into C
+/// `posix_spawn*` FFI.
+priv fn validate_command(cmd: std.sys.Command) fails { std.sys.IoError } {
+    if has_nul(cmd.program) {
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    };
+    if has_nul(cmd.cwd) {
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.cwd)
+    };
+    for i in 0..cmd.args.len() {
+        if has_nul(cmd.args[i]) {
+            fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+        }
+    };
+    if cmd.env is Option.Some(env) {
+        for i in 0..env.len() {
+            let e: str = env[i];
+            let eq: u64 = std.text.find_byte_in(e, 0, e.len, 61u8);
+            if has_nul(e) || eq == 0 || eq >= e.len {
+                fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+            }
+        }
+    };
+    if cmd.stdout is std.sys.Stream.MergeStdout {
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    };
+    if cmd.stdout is std.sys.Stream.File { path, .. } && has_nul(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    };
+    if cmd.stderr is std.sys.Stream.File { path, .. } && has_nul(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    };
+    if cmd.raw_win_args is Option.Some(raw) && has_nul(raw) {
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    };
+}
+
+priv fn started_child(cmd: std.sys.Command, group: Option<std.sys.SigSet>) -> std.sys.Child needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    let grp: SpawnGroup = match group {
+        Option.Some(mask) => SpawnGroup.Masked { mask },
+        Option.None => SpawnGroup.None,
+    };
+    started_child_in(cmd, grp)?
+}
+
+priv fn started_child_in(cmd: std.sys.Command, group: SpawnGroup) -> std.sys.Child needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    validate_command(cmd)?;
+    let child: std.sys.Child = std.sys.Child {
+        actions: std.sys.SpawnActions { words: [0; 12] },
+        out: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+        err: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+        phase: std.sys.ChildPhase.Built,
+        budget: std.sys.RunBudget { started: std.rt.monotonic_ns(), limit_ns: cmd.timeout_ns },
+    };
+    try {
+        spawn_child(mut child, cmd, SpawnStdin.Null, group)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            abandon(mut child);
+            fail std.sys.io(kind, path)
+        },
+    };
+    child
+}
+
+
+
+/// Reads what every child in `active` has ready, waiting at most `wait_ns` (`None` with no
+/// deadline), and returns how many streams it read. The batch's one [[std.sys.Poll]] queue watches
+/// every stream from its spawn to its close, so a window costs one wait however many children it
+/// holds and no step pays for a queue of its own.
+priv fn drain_window(
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut active: Vec<std.sys.BatchSlot>,
+    wait_ns: Option<u64>,
+) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let moved: u64 = 0;
+    let failed: Option<std.sys.IoError> = provide { std.sys.Poll.Live } {
+        let outcome: Option<std.sys.IoError> = try {
+            if open_streams(active) > 0 {
+                let _ = std.sys.Poll.wait(mut poller, mut events, wait_ns)?;
+                moved = read_events(mut active, events)?
+            };
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+        };
+        outcome
+    };
+    match failed {
+        Option.Some(value) => fail value,
+        Option.None => moved,
+    }
+}
+
+/// How many read ends `active` still holds open, so a window with none sleeps or reaps rather than
+/// waiting on a queue that can report nothing.
+priv fn open_streams(active: Vec<std.sys.BatchSlot>) -> u64 {
+    let open: u64 = 0;
+    for i in 0..active.len() {
+        let child: std.sys.Child = active[i].child;
+        if raw_of(child.out.read) >= 0 {
+            open = open + 1
+        };
+        if raw_of(child.err.read) >= 0 {
+            open = open + 1
+        }
+    };
+    open
+}
+
+/// Registers the open streams of the child at batch entry `index` with the batch's queue, under
+/// tokens that name the entry and stream. Closing a stream removes it from the queue, so nothing
+/// deregisters on the way out.
+priv fn register_child(mut poller: std.sys.Poller, index: u64, child: std.sys.Child) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.Poll.Live } {
+        let out_fd: i32 = raw_of(child.out.read);
+        if out_fd >= 0 {
+            std.sys.Poll.register(mut poller, out_fd, stream_token(index, false), std.sys.Interest.of(.Readable))?;
+        };
+        let err_fd: i32 = raw_of(child.err.read);
+        if err_fd >= 0 {
+            std.sys.Poll.register(mut poller, err_fd, stream_token(index, true), std.sys.Interest.of(.Readable))?;
+        };
+        true
+    }
+}
+
+/// The token one stream of batch entry `index` is registered under: the entry and which of its two
+/// streams, so a ready event names its reader without a map beside the queue.
+priv fn stream_token(index: u64, err: bool) -> std.sys.Token {
+    let bit: u64 = if err { 1 } else { 0 };
+    std.sys.Token { raw: index * 2 + bit }
+}
+
+/// The batch entry `token` names.
+priv fn stream_slot(token: std.sys.Token) -> u64 {
+    token.raw / 2
+}
+
+/// The window position of the child at batch entry `index`, or `None` once it was reaped.
+priv fn slot_of(active: Vec<std.sys.BatchSlot>, index: u64) -> Option<u64> {
+    for at in 0..active.len() {
+        if active[at].index == index { break Option.Some(at) }
+    } else {
+        Option.None
+    }
+}
+
+/// Whether `token` names a child's `err` stream rather than its `out`.
+priv fn stream_err(token: std.sys.Token) -> bool {
+    token.raw % 2 == 1
+}
+
+/// Whether `ev` says its stream can be read now: a hangup or a refusal reads as ready, because a
+/// read then answers end of file or the error at once instead of blocking.
+priv fn stream_ready(ev: std.sys.PollEvent) -> bool {
+    ev.readable || ev.hangup || ev.error
+}
+
+/// Reads each stream `events` reports ready into that slot's own buffer, closing it at end of
+/// file, and returns how many it read. The bytes land where they will be decoded, so a child's
+/// output is copied once however many chunks it takes (never once per chunk, which is quadratic
+/// in the output length). A slot that ends a stream mid-wait still answers the other stream's
+/// event.
+priv fn read_events(mut active: Vec<std.sys.BatchSlot>, events: Vec<std.sys.PollEvent>) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let moved: u64 = 0;
+    for k in 0..events.len() {
+        let ev: std.sys.PollEvent = events[k];
+        if stream_ready(ev) {
+            match slot_of(active, stream_slot(ev.token)) {
+                Option.None => (),
+                Option.Some(at) => {
+                    if read_stream_at(mut active, at, stream_err(ev.token))? {
+                        moved = moved + 1
+                    }
+                },
+            }
+        }
+    };
+    moved
+}
+
+/// Reads one ready stream of the slot at `at` into that slot's buffer in place, closing the read
+/// end at end of file; answers whether the slot held the stream (a slot that ended it since the
+/// event was queued holds none).
+priv fn read_stream_at(mut active: Vec<std.sys.BatchSlot>, at: u64, err: bool) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let child: std.sys.Child = active[at].child;
+    let fd: i32 = if err { raw_of(child.err.read) } else { raw_of(child.out.read) };
+    if fd < 0 { return false };
+    let ended: bool = if err {
+        read_chunk(fd, mut active[at].err)? == 0
+    } else {
+        read_chunk(fd, mut active[at].out)? == 0
+    };
+    if ended {
+        if err { close_read(mut child.err) } else { close_read(mut child.out) };
+        active[at].child = child
+    };
+    true
+}
+
+/// How long `drain_window` may wait for a stream to be ready: `Some 0` only when a budget is
+/// already spent (so the kill lands next step), otherwise the soonest remaining budget clamped to
+/// `1..=50` milliseconds, and 50 with no budget, so a signal the batch holds back is seen within
+/// 50 milliseconds. A child that closed both streams still runs: `reap_window` sees its exit on the
+/// next step, so answering 0 for it spun the poll at full CPU until it exited.
+priv fn window_wait_ns(active: Vec<std.sys.BatchSlot>) -> Option<u64> {
+    let now: u64 = std.rt.monotonic_ns();
+    let min_ns: u64 = 50000000;
+    let due_now: bool = for i in 0..active.len() {
+        let child: std.sys.Child = active[i].child;
+        if child.budget.limit_ns > 0 {
+            let spent: u64 = if now > child.budget.started { now - child.budget.started } else { 0 };
+            if spent >= child.budget.limit_ns {
+                break true
+            };
+            let left: u64 = child.budget.limit_ns - spent;
+            let clamped: u64 = if left < 1000000 { 1000000 } else if left > 50000000 { 50000000 } else { left };
+            if clamped < min_ns {
+                min_ns = clamped
+            }
+        }
+    } else {
+        false
+    };
+    Option.Some(if due_now { 0 } else { min_ns })
+}
+
+/// Reaps each child in `active` that ended, writing its `BytesOutput` into
+/// `results` at its place, appending its index to `finished`, and taking it out of the window;
+/// returns how many it reaped. A child the host still reports running past its budget gets
+/// `SIGKILL`, so it ends as `Exit.Signal`; one that exited zero at the budget's edge keeps that
+/// exit, never a timeout. A reaped child leaves `active` in the same iteration that reaped it,
+/// before the next child is looked at, so an error anywhere later leaves `active` holding only
+/// what is still open and running: the caller's cleanup never closes a descriptor twice or
+/// signals a pid already reaped ([[abandon_window]]).
+priv fn reap_window(
+    mut active: Vec<std.sys.BatchSlot>,
+    mut results: Vec<std.sys.BytesOutput>,
+    mut finished: Vec<u64>,
+) -> u64 needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    let reaped: u64 = 0;
+    let i: u64 = 0;
+    while i < active.len() {
+        match ended(mut active, i)? {
+            Option.Some(status) => {
+                let slot: std.sys.BatchSlot = active.swap_remove(i) ?? break;
+                results[slot.index] = std.sys.BytesOutput {
+                    status,
+                    stdout: slot.out,
+                    stderr: slot.err,
+                    timed_out: slot.child.spent,
+                    elapsed_ms: {
+                        let now: u64 = std.rt.monotonic_ns();
+                        if now > slot.child.budget.started { (now - slot.child.budget.started) / 1000000u64 } else { 0u64 }
+                    },
+                };
+                finished.push(slot.index);
+                reaped = reaped + 1
+            },
+            Option.None => { kill_if_spent(mut active[i].child); i = i + 1 },
+        }
+    };
+    reaped
+}
+
+/// How the child at window position `at` ended, closing what it still holds; `None` while it
+/// still runs. `waitpid` answers first, ahead of the pipes, because a child a grandchild outlives
+/// has ended all the same: every byte it wrote is already in its pipes, so they are read out here
+/// and closed ([[drain_ready]]), and nothing it left behind can hold the batch. A reaped pid leaves
+/// `Spawned` before its pipes are read, so nothing signals it again; each stream closes as it drains.
+priv fn ended(mut active: Vec<std.sys.BatchSlot>, at: u64) -> Option<std.sys.Exit> needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    let phase: std.sys.ChildPhase = active[at].child.phase;
+    let exit: Option<std.sys.Exit> = match phase {
+        std.sys.ChildPhase.Spawned { pid } => poll_exit(pid)?,
+        std.sys.ChildPhase.Reaped { exit, .. } => Option.Some(exit),
+        std.sys.ChildPhase.Built => Option.Some(std.sys.Exit.Unknown),
+    };
+    if exit is Option.Some(status) {
+        active[at].child.phase = match phase {
+            std.sys.ChildPhase.Spawned { pid } => reaped_phase(pid, active[at].child.grouped, status),
+            std.sys.ChildPhase.Reaped { .. } => phase,
+            std.sys.ChildPhase.Built => std.sys.ChildPhase.Reaped { exit: status, pgid: Option.None },
+        };
+        let out_fd: i32 = raw_of(active[at].child.out.read);
+        if out_fd >= 0 { drain_ready(out_fd, mut active[at].out)?; close_read(mut active[at].child.out) };
+        let err_fd: i32 = raw_of(active[at].child.err.read);
+        if err_fd >= 0 { drain_ready(err_fd, mut active[at].err)?; close_read(mut active[at].child.err) };
+        let _ = abandon(mut active[at].child)
+    };
+    exit
+}
+
+/// Reads what `raw` already holds into `out` and answers at once, waiting for no writer: a pipe a
+/// child wrote to and a grandchild still holds open carries that child's last bytes and none more.
+/// The descriptor is non-blocking for the drain, so a stream with nothing left answers `EAGAIN`
+/// instead of waiting for a writer that may never close it.
+priv fn drain_ready(raw: i32, mut out: Vec<u8>) -> () needs { std.os.Libc } fails { std.sys.IoError } {
+    drain_ready_limited(raw, mut out, std.sys.MAX_CAPTURE_BYTES, "")?
+}
+
+/// Non-blocking pipe drain bounded to at most `limit` total bytes in `out` (failing `EFBIG` past it).
+priv fn drain_ready_limited(raw: i32, mut out: Vec<u8>, limit: u64, path: str) -> () needs { std.os.Libc } fails { std.sys.IoError } {
+    provide { Arena } {
+        let buf: [u8] = std.slice.new<u8>(std.sys.READ_CHUNK, 0);
+        try { std.os.fcntl_nonblocking(raw, true)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) };
+        loop {
+            let n: u64 = try { std.sys.read_raw(raw, mut buf)? } catch {
+                std.os.Errno { code } => if code == std.os.EAGAIN { break } else { fail std.sys.io_of(code, path) },
+            };
+            if n == 0 { break };
+            append_captured(mut out, buf[0..n], limit, path)?;
+            continue
+        }
+    }
+}
+
+/// Sends `SIGKILL` to a running `child` whose budget is spent and to its process group, marks it
+/// `spent` (so its `Output` reads `timed_out` rather than a bare signal), clears its budget, and
+/// closes its read pipes so a grandchild still holding stdout/stderr cannot hold the batch open.
+priv fn kill_if_spent(mut child: std.sys.Child) needs { std.os.Libc, std.sys.ProcSys } {
+    let phase: std.sys.ChildPhase = child.phase;
+    let budget: std.sys.RunBudget = child.budget;
+    match phase {
+        std.sys.ChildPhase.Spawned { pid } => {
+            let now: u64 = std.rt.monotonic_ns();
+            let spent: u64 = if now > budget.started { now - budget.started } else { 0 };
+            if budget.limit_ns > 0 && spent >= budget.limit_ns {
+                kill_tree(pid, child.grouped);
+                child.spent = true;
+                child.budget.limit_ns = 0;
+                close_read(mut child.out);
+                close_read(mut child.err)
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Kills, closes and reaps every child left in `active` (each one's whole process group), for a
+/// batch that is failing or was told to stop.
+priv fn abandon_window(mut active: Vec<std.sys.BatchSlot>) needs { std.os.Libc, std.sys.ProcSys } {
+    for i in 0..active.len() {
+        let phase: std.sys.ChildPhase = active[i].child.phase;
+        if phase is std.sys.ChildPhase.Spawned { pid } {
+            kill_tree(pid, active[i].child.grouped)
+        };
+        let _ = abandon(mut active[i].child);
+    }
+}
+
+/// One `WNOHANG` look at `pid`: how it ended, `None` while it runs, and `Unknown` only when the
+/// host has no answer for it because another waiter reaped it (`ECHILD`). A signal that interrupts
+/// the look is retried here, so it never reads as an end, and a refusal the host does report
+/// (`EINVAL`, `EBADF`) fails as the `waitpid` it is: no error re-enters as an `Exit`.
+priv fn poll_exit(pid: std.sys.SpawnPid) -> Option<std.sys.Exit> needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { return Option.Some(std.sys.Exit.Unknown) };
+    if std.os.target() is .Wasm { return Option.Some(std.sys.Exit.Unknown) };
+    let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 };
+    loop {
+        let got: std.os.Attempt<i32> = try {
+            std.os.Attempt.Done { value: std.sys.ProcSys.wait(pid.value, mut st, std.sys.WNOHANG)? }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted<i32>(code),
+        };
+        match got {
+            std.os.Attempt.Done { value } => {
+                if value == pid.value {
+                    break Option.Some(std.sys.wait_exit(st.value))
+                };
+                if value < 0 {
+                    break Option.Some(std.sys.Exit.Unknown)
+                };
+                break Option.None
+            },
+            std.os.Attempt.Again => continue,
+            std.os.Attempt.Err { code } => if code == std.os.ECHILD {
+                break Option.Some(std.sys.Exit.Unknown)
+            } else {
+                fail std.sys.io_of(code, "waitpid")
+            },
+        }
+    }
+}
+
+/// Opens a `Stream.File` destination once with `O_WRONLY | O_CREAT | O_CLOEXEC` (adding
+/// `O_APPEND` when `append` is `true`, and omitting `O_TRUNC` so a sibling stream or spawn-action
+/// failure never erases an existing file), relocates it above stdio (`>= 3`, preserving
+/// `FD_CLOEXEC`), and stores it in `ends.write` for `spawn_child` to truncate once setup succeeds
+/// (when `append` is `false`) and duplicate via `dup2`. Returns whether a new descriptor was
+/// opened.
+priv fn open_stream_file_notrunc(mut ends: std.sys.PipeEnds, s: std.sys.Stream) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOSYS, "") };
+    if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, "") };
+    match s {
+        std.sys.Stream.File { path, append } => {
+            let append_flag: i32 = if append { std.os.O_APPEND } else { 0i32 };
+            let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC | append_flag;
+            let raw: i32 = try {
+                let opened: std.os.Fd = std.os.open(path, flags, std.sys.MODE_FILE.to_u32())?;
+                std.os.into_raw(move opened)
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            };
+            let lifted: i32 = try {
+                lift_above_stdio(raw)?
+            } catch {
+                std.os.Errno { code } => {
+                    std.sys.close_raw(raw);
+                    fail std.sys.io_of(code, path)
+                },
+            };
+            ends.write = end_of(lifted);
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Truncates `ends.write` to zero bytes when `s` is a non-append `Stream.File` referring to a
+/// regular file, leaving append streams, FIFOs, character devices (such as `/dev/null`), and
+/// terminals untouched to match POSIX `O_TRUNC` / `O_APPEND` semantics.
+priv fn truncate_regular_stream(ends: std.sys.PipeEnds, s: std.sys.Stream) needs { std.os.Libc } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOSYS, "") };
+    if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, "") };
+    let raw: i32 = raw_of(ends.write);
+    if raw < 0 { return };
+    if s is std.sys.Stream.File { path, append } && !append {
+        let st: std.sys.CStat = std.sys.zero_stat();
+        let code: i32 = fstat_code(raw, mut st);
+        if code != 0 {
+            fail std.sys.io_of(code, path)
+        };
+        if mode_kind(std.sys.stat_mode(st)) is std.sys.FileKind.File {
+            try {
+                ftruncate_raw(raw, 0i64)?
+            } catch {
+                std.os.Errno { code: err } => fail std.sys.io_of(err, path),
+            }
+        }
+    }
+}
+
+/// Builds `child`'s file targets, pipes and actions and starts `cmd` in it, in a process group of
+/// its own with `group` its signal mask when one is given. Each `Stream.File` is opened once
+/// without `O_TRUNC` via `open_stream_file_notrunc` (`O_CLOEXEC`, relocated above stdio).
+/// Non-append regular files are truncated only once all stream, pipe, and action setup succeeds,
+/// and equal `stdout` and `stderr` file streams share one descriptor. Every failure leaves
+/// `child` owning what it opened, for `abandon`.
+priv fn spawn_child(mut child: std.sys.Child, cmd: std.sys.Command, stdin_mode: SpawnStdin, group: SpawnGroup) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    let cwd_mode: SpawnCwdMode = if (std.os.target() is .Linux)
+        && cmd.cwd.len() > 0
+        && !linux_has_addchdir()
+    {
+        .LinuxFork
+    } else {
+        .PosixSpawn
+    }
+    spawn_child_with_mode(mut child, cmd, stdin_mode, group, cwd_mode)?
+}
+
+/// Runs [[spawn_child]] with an explicit working-directory launch mode so Linux fallback tests can
+/// exercise the `fork` + `chdir` + `execve` branch on hosts that also provide `addchdir_np`.
+priv fn spawn_child_with_mode(
+    mut child: std.sys.Child,
+    cmd: std.sys.Command,
+    stdin_mode: SpawnStdin,
+    group: SpawnGroup,
+    cwd_mode: SpawnCwdMode,
+) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOSYS, cmd.program) };
+    if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, cmd.program) };
+    let share_file: bool = is_file(cmd.stdout) && cmd.stdout.eq(cmd.stderr);
+    let opened_out = open_stream_file_notrunc(mut child.out, cmd.stdout)?
+    let opened_err = if share_file {
+        false
+    } else {
+        open_stream_file_notrunc(mut child.err, cmd.stderr)?
+    }
+    if is_capture(cmd.stdout) {
+        pipe_into(mut child.out, cmd.program)?
+    };
+    if is_capture(cmd.stderr) {
+        pipe_into(mut child.err, cmd.program)?
+    };
+    let use_linux_fork_cwd = cwd_mode is .LinuxFork
+    let fork_fds = linux_fork_fds_closed()
+    defer linux_fork_fds_close(move fork_fds)
+    if use_linux_fork_cwd {
+        let stderr_mode: ForkStderr = if share_file || (cmd.stderr is .MergeStdout) {
+            .MergeStdout
+        } else {
+            .Separate
+        }
+        try {
+            linux_prepare_fork_fds(mut fork_fds, child, cmd, stdin_mode, stderr_mode)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, cmd.program),
+        }
+    } else {
+        let init: i32 = std.sys.ProcSys.actions_init(mut child.actions);
+        if init != 0 {
+            fail std.sys.io_of(init, cmd.program)
+        };
+        child.actions_live = true;
+        let in_rc: i32 = match stdin_mode {
+            SpawnStdin.Inherit => 0,
+            SpawnStdin.Null => std.sys.ProcSys.actions_open(mut child.actions, 0, "/dev/null", std.os.O_RDONLY, 0),
+            SpawnStdin.Pipe { raw } => std.sys.ProcSys.actions_dup(mut child.actions, raw, 0),
+        };
+        if in_rc != 0 {
+            fail std.sys.io_of(in_rc, cmd.program)
+        };
+        let out_rc: i32 = stream_action(mut child, cmd.stdout, 1);
+        if out_rc != 0 {
+            fail std.sys.io_of(out_rc, named_stream(cmd.stdout, cmd.program))
+        };
+        let err_rc: i32 = if share_file || (cmd.stderr is std.sys.Stream.MergeStdout) {
+            std.sys.ProcSys.actions_dup(mut child.actions, 1, 2)
+        } else {
+            stream_action(mut child, cmd.stderr, 2)
+        };
+        if err_rc != 0 {
+            fail std.sys.io_of(err_rc, named_stream(cmd.stderr, cmd.program))
+        };
+        // Add `chdir` after stream opens so relative `Stream.File` paths open against the caller's
+        // working directory (matching `open_stream_file_notrunc` and `std.sys.Stream`).
+        if cmd.cwd.len > 0 {
+            let cd: i32 = std.sys.actions_dir(mut child.actions, cmd.cwd);
+            if cd != 0 {
+                fail std.sys.io_of(cd, cmd.program)
+            }
+        };
+    };
+    let pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 };
+    let argv: Vec<str> = Vec.with_capacity(cmd.args.len() + 1u64);
+    argv.push(cmd.program.clone());
+    for i in 0..cmd.args.len() {
+        argv.push(cmd.args[i].clone());
+    }
+    let envp: Vec<str> = match cmd.env {
+        Option.Some(value) => value.clone(),
+        Option.None => inherited_env_without_profile_stats(),
+    };
+    if opened_out {
+        truncate_regular_stream(child.out, cmd.stdout)?
+    };
+    if opened_err {
+        truncate_regular_stream(child.err, cmd.stderr)?
+    };
+    let rc: i32 = if use_linux_fork_cwd {
+        linux_fork_exec_prepared(mut pid, mut fork_fds, cmd, group, argv, envp)
+    } else {
+        let actions: std.sys.SpawnActions = child.actions;
+        let spawned_rc: i32 = spawn_in(mut pid, cmd.program, actions, group, argv, envp);
+        close_actions(mut child);
+        spawned_rc
+    };
+    if rc != 0 {
+        fail std.sys.io_of(rc, cmd.program)
+    };
+    child.phase = std.sys.ChildPhase.Spawned { pid };
+    child.grouped = spawn_group_is_grouped(group);
+    close_write(mut child.out);
+    close_write(mut child.err)
+}
+
+/// `posix_spawnp` with `actions`, optionally placing the child in a new session
+/// (`POSIX_SPAWN_SETSID` when `detached`, omitting `POSIX_SPAWN_SETPGROUP`) or its own process
+/// group (and setting its initial signal mask for `SpawnGroup.Masked`): returns `0` or the failing
+/// `errno`.
+///
+/// The child never inherits what an open `SignalWatcher` or owning `SigpipeGuard` did to this
+/// process ([[std.sys.WatchedSpawn]]): `POSIX_SPAWN_SETSIGDEF` resets the `SIG_IGN` they installed
+/// (Darwin watchers and Linux/Darwin owning `SigpipeGuard`), which `exec` keeps, and on Linux
+/// `POSIX_SPAWN_SETSIGMASK` clears the signals a watcher blocked from the child's mask. The signal
+/// table stays locked across the spawn, so no watcher or guard opens or closes in between.
+priv fn spawn_in(mut pid: std.sys.SpawnPid, path: str, actions: std.sys.SpawnActions, group: SpawnGroup, argv: Vec<str>, envp: Vec<str>) -> i32 needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows { return std.os.ENOSYS };
+    if std.os.target() is .Wasm { return std.os.ENOSYS };
+    let acts: Option<std.sys.SpawnActions> = Option.Some(actions);
+    let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold();
+    defer std.sys.WatchedSpawn.release(move held);
+    let child_mask: Option<std.sys.SigSet> = if group is SpawnGroup.Masked { mask } {
+        Option.Some(mask)
+    } else if held.unblock != 0u64 {
+        Option.Some(thread_mask())
+    } else {
+        Option.None
+    };
+    let extra_sigdef: u64 = if spawn_group_reset_sigpipe(group) { 1u64 << (std.sys.SIGPIPE - 1).to_u64() } else { 0u64 };
+    let sigdef_bits: u64 = held.sigdef | extra_sigdef;
+    let setsid_flag: i16 = if spawn_group_is_detached(group) { std.sys.SPAWN_SETSID } else { 0i16 };
+    let pgroup_flag: i16 = if setsid_flag == 0i16 && spawn_group_is_grouped(group) { std.sys.SPAWN_SETPGROUP } else { 0i16 };
+    let mask_flag: i16 = if child_mask is Option.Some { .. } { std.sys.SPAWN_SETSIGMASK } else { 0i16 };
+    let sigdef_flag: i16 = if sigdef_bits != 0u64 { std.sys.SPAWN_SETSIGDEF } else { 0i16 };
+    let attr_flags: i16 = setsid_flag | pgroup_flag | mask_flag | sigdef_flag;
+    if attr_flags == 0i16 {
+        return try { std.sys.ProcSys.spawn_attrs(mut pid, path, acts, Option.None, argv, envp)? } catch { std.os.Errno { code } => code }
+    };
+    let attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0; 48] };
+    let init: i32 = std.sys.ProcSys.attrs_init(mut attrs);
+    if init != 0 {
+        return init
+    };
+    let flags: i32 = std.sys.ProcSys.attrs_flags(mut attrs, attr_flags);
+    let pgroup: i32 = if flags != 0 || pgroup_flag == 0i16 { flags } else { std.sys.ProcSys.attrs_pgroup(mut attrs, 0) };
+    let masked: i32 = if pgroup != 0 {
+        pgroup
+    } else if child_mask is Option.Some(mask) {
+        let m: std.sys.SigSet = mask;
+        m.words[0] = m.words[0] & (~held.unblock);
+        std.sys.ProcSys.attrs_sigmask(mut attrs, mut m)
+    } else {
+        0
+    };
+    let defaulted: i32 = if masked != 0 || sigdef_flag == 0i16 {
+        masked
+    } else {
+        let d: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+        d.words[0] = sigdef_bits;
+        std.sys.ProcSys.attrs_sigdefault(mut attrs, mut d)
+    };
+    let set: std.sys.SpawnAttrs = attrs;
+    let rc: i32 = if defaulted != 0 {
+        defaulted
+    } else {
+        try { std.sys.ProcSys.spawn_attrs(mut pid, path, acts, Option.Some(set), argv, envp)? } catch { std.os.Errno { code } => code }
+    };
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs);
+    rc
+}
+
+/// This thread's signal mask, read without changing it (`SIG_BLOCK` of an empty set).
+priv fn thread_mask() -> std.sys.SigSet needs { std.sys.ProcSys } {
+    let none: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+    let now: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+    if std.os.target() is .Windows { return now };
+    if std.os.target() is .Wasm { return now };
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut none, mut now);
+    now
+}
+
+/// Sends `SIGKILL` to `pid`'s process group when it leads one (`grouped`), so a child that is
+/// killed takes every process it started with it. `pid` is signalled alone only when that group
+/// signal found no group: signalling an unreaped leader again can hit a pid the host recycled.
+priv fn kill_tree(pid: std.sys.SpawnPid, grouped: bool) needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows { return };
+    if std.os.target() is .Wasm { return };
+    if pid.value <= 0 { return };
+    if grouped && std.sys.ProcSys.kill(0 - pid.value, std.sys.SIGKILL) == 0 { return };
+    let _ = std.sys.ProcSys.kill(pid.value, std.sys.SIGKILL);
+}
+
+/// Builds `ChildPhase.Reaped` for a leader that just exited. Retains `pgid = Some(pid)` only when
+/// `grouped` is true, `pid > 0`, the exit was reported by `waitpid` (not `Unknown` / `ECHILD`),
+/// and `kill(-pid, 0)` does not return `ESRCH`, so an already-empty or recycled group is never
+/// recorded.
+priv fn reaped_phase(pid: std.sys.SpawnPid, grouped: bool, exit: std.sys.Exit) -> std.sys.ChildPhase needs { std.sys.ProcSys } {
+    let pgid: std.Option<i32> = if grouped
+        && pid.value > 0
+        && !(exit is std.sys.Exit.Unknown)
+        && !(std.os.target() is .Windows | .Wasm)
+    {
+        let alive: bool = try {
+            let _ = std.sys.ProcSys.send_signal(0 - pid.value, 0)?
+            true
+        } catch {
+            std.os.Errno { code } => code != std.os.ESRCH,
+        }
+        if alive { std.Option.Some { value: pid.value } } else { std.Option.None }
+    } else {
+        std.Option.None
+    }
+    std.sys.ChildPhase.Reaped { exit, pgid }
+}
+
+/// Sends `SIGKILL` to `child`: if still `Spawned`, delegates to [[kill_tree]]; if already `Reaped`
+/// with a retained process-group id `pgid`, signals only the process group (`-pgid`, never the
+/// positive reaped leader pid) and clears `pgid` to `None`.
+priv fn kill_child_phase(mut child: std.sys.Child) needs { std.sys.ProcSys } {
+    match child.phase {
+        std.sys.ChildPhase.Spawned { pid } => kill_tree(pid, child.grouped),
+        std.sys.ChildPhase.Reaped { exit, pgid } => {
+            if pgid is std.Option.Some { value: pg } && pg > 0 && !(std.os.target() is .Windows | .Wasm) {
+                let _ = std.sys.ProcSys.kill(0 - pg, std.sys.SIGKILL)
+                child.phase = std.sys.ChildPhase.Reaped { exit, pgid: std.Option.None }
+            }
+        },
+        std.sys.ChildPhase.Built => (),
+    }
+}
+
+/// Adds `stream` to `child`'s actions as the child's descriptor `fd`: `Capture` duplicates this
+/// run's pipe, `Null` opens `/dev/null`, `File` opens its path, and `Inherit` leaves `fd` alone.
+priv fn stream_action(mut child: std.sys.Child, stream: std.sys.Stream, fd: i32) -> i32 needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows { return std.os.ENOSYS };
+    if std.os.target() is .Wasm { return std.os.ENOSYS };
+    match stream {
+        std.sys.Stream.Capture {} => {
+            let end: std.sys.PipeEnd = if fd == 1 { child.out.write } else { child.err.write };
+            let from: i32 = match end {
+                std.sys.PipeEnd.Open { raw } => raw,
+                std.sys.PipeEnd.Closed => -1,
+            };
+            std.sys.ProcSys.actions_dup(mut child.actions, from, fd)
+        },
+        std.sys.Stream.Null {} => std.sys.ProcSys.actions_open(mut child.actions, fd, "/dev/null", std.os.O_WRONLY, 0),
+        std.sys.Stream.File { path, append } => {
+            let end: std.sys.PipeEnd = if fd == 1 { child.out.write } else { child.err.write };
+            match end {
+                std.sys.PipeEnd.Open { raw } => std.sys.ProcSys.actions_dup(mut child.actions, raw, fd),
+                std.sys.PipeEnd.Closed => if has_nul(path) {
+                    std.os.EINVAL
+                } else {
+                    let mode_flag: i32 = if append { std.os.O_APPEND } else { std.os.O_TRUNC };
+                    std.sys.ProcSys.actions_open(
+                        mut child.actions,
+                        fd,
+                        path,
+                        std.os.O_WRONLY | std.os.O_CREAT | mode_flag,
+                        std.sys.MODE_FILE,
+                    )
+                },
+            }
+        },
+        std.sys.Stream.Inherit {} => 0,
+        std.sys.Stream.MergeStdout {} => if fd == 2 {
+            std.sys.ProcSys.actions_dup(mut child.actions, 1, 2)
+        } else {
+            std.os.EINVAL
+        },
+    }
+}
+
+/// `F_DUPFD_CLOEXEC`'s number on each POSIX host, for [[lift_above_stdio]]'s relocation.
+priv const F_DUPFD_CLOEXEC: i32 = if std.os.linux() { 1030 } else { 67 };
+
+/// Relocates a pipe descriptor below `3` to `>= 3` with `FD_CLOEXEC` set so `posix_spawn`'s
+/// `dup2(..., 0/1/2)` actions never self-dup (leaving `FD_CLOEXEC` set on Darwin) or clobber
+/// another pending pipe end when the parent closed stdin/stdout/stderr. An `EINTR` from the
+/// `fcntl` is retried.
+priv fn lift_above_stdio(raw: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows { fail std.os.Errno { code: std.os.ENOSYS } };
+    if std.os.target() is .Wasm { fail std.os.Errno { code: std.os.ENOSYS } };
+    if raw >= 3 { return raw };
+    let moved: i32 = fcntl_retry(raw, F_DUPFD_CLOEXEC, 3)?;
+    std.sys.close_raw(raw);
+    moved
+}
+
+/// Fills `ends` with a pipe whose ends are close-on-exec, so the child keeps only the descriptors
+/// its actions duplicate. Linux makes them so in one call (`pipe2(..., O_CLOEXEC)`), which is
+/// atomic and takes no lock, so a `posix_spawn` on another thread never sees the ends between the
+/// pipe and its flags and concurrent batch spawns never contend on the signal table. Darwin has no
+/// `pipe2` in its headers and sets the flag after, so there the signal-table lock
+/// [[std.sys.WatchedSpawn.hold]] takes is held across the pipe and both flags, and `spawn_in`
+/// holds that same lock across `posix_spawn`, so no Darwin child starts inside that window. Every
+/// caller builds its pipes before `spawn_in` takes the lock, so this hold is never recursive. When
+/// any step fails, `ends` keeps the descriptors that were made so `abandon` closes them, and the
+/// run fails naming `program`.
+priv fn pipe_into(mut ends: std.sys.PipeEnds, program: str) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOSYS, program) };
+    if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, program) };
+    let pair: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 };
+    let err: Option<std.os.Errno> = try {
+        if std.os.linux() {
+            std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?;
+        } else {
+            // Darwin only: the lock covers the pipe and both flags, so no child starts between.
+            let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold();
+            defer std.sys.WatchedSpawn.release(move held);
+            std.sys.ProcSys.pipe(mut pair)?;
+            std.sys.close_on_exec(pair.read)?;
+            std.sys.close_on_exec(pair.write)?;
+        };
+        pair.read = lift_above_stdio(pair.read)?;
+        pair.write = lift_above_stdio(pair.write)?;
+        Option<std.os.Errno>.None
+    } catch {
+        e => Option<std.os.Errno>.Some(e),
+    };
+    ends.read = end_of(pair.read);
+    ends.write = end_of(pair.write);
+    match err {
+        Option.Some(errno) => fail std.sys.io_of(errno.code, program),
+        Option.None => (),
+    }
+}
+
+/// A raw descriptor as one pipe end: `Open`, or `Closed` for the `-1` none, the door the C-ABI
+/// `PipePair` crosses through.
+priv fn end_of(raw: i32) -> std.sys.PipeEnd {
+    if raw >= 0 { std.sys.PipeEnd.Open { raw } } else { std.sys.PipeEnd.Closed }
+}
+
+/// Marks descriptor `raw` close-on-exec, so no child keeps it past its own actions, retrying
+/// `EINTR`. No-op on Windows (where `win_fd_table` handles are created non-inheritable) and WASM.
+pub fn std.sys.close_on_exec(raw: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows { return };
+    if std.os.target() is .Wasm { return };
+    let _ = fcntl_retry(raw, std.os.F_SETFD, std.os.FD_CLOEXEC)?;
+}
+
+/// Whether a `KEY=VALUE` entry is one of `blood profile`'s internal stats-channel variables.
+priv fn is_profile_stats_env(kv: str) -> bool {
+    kv.starts_with("BLOOD_PROFILE_STATS_FD=")
+        || kv.starts_with("BLOOD_PROFILE_ALLOC_SITES=")
+        || kv.starts_with("BLOOD_PROFILE_STATS_PPID=")
+}
+
+/// The host's environment, one `KEY=VALUE` entry each, read in one pass via [`std.rt.env_at`]
+/// optionally dropping `blood profile` stats-channel variables (when `drop_profile_stats` is true) so descendant processes spawned with
+/// `cmd.env = None` cannot write into a profiled parent's (or reused) descriptor.
+priv fn read_inherited_env(drop_profile_stats: bool) -> Vec<str> needs { std.sys.ProcSys } {
+    let env: Vec<str> = Vec.new();
+    loop (i: u64 = 0) {
+        match std.rt.env_at(i) {
+            Option.Some(value) => {
+                if !drop_profile_stats || !is_profile_stats_env(value) {
+                    env.push(value);
+                };
+                continue(i + 1)
+            },
+            Option.None => break,
+        }
+    };
+    env
+}
+
+priv fn inherited_env_without_profile_stats() -> Vec<str> needs { std.sys.ProcSys } {
+    read_inherited_env(true)
+}
+
+/// The host's environment, one `KEY=VALUE` entry each, for a child's explicit `envp`, read in
+/// one pass via [`std.rt.env_at`], which returns an owned copy of each entry and `None` past the
+/// last one.
+pub fn std.sys.inherited_env() -> Vec<str> needs { std.sys.ProcSys } {
+    read_inherited_env(false)
+}

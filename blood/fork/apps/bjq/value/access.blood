@@ -1,0 +1,536 @@
+/// Object lookups, previews, faults, indexing/slicing/iteration, and binary ops for `value.blood`.
+namespace bjq;
+
+/// Index of the last member named `key` in `keys`, or `None` when absent.
+priv fn object_find_idx(keys: buf<str>, key: str) -> Option<u64> {
+    object_find_before(keys, key, keys.len())
+}
+
+priv fn object_find_before(keys: buf<str>, key: str, limit: u64) -> Option<u64> {
+    let i: u64 = limit
+    while i > 0u64 {
+        i = i - 1u64
+        if keys.get(i) == key { return Option.Some(i) }
+    }
+    Option.None
+}
+
+/// The last value `key` names in an object, distinguishing an explicit `null` from a missing key.
+priv fn object_find(v: Value, key: str) -> Option<Value> {
+    match v {
+        Value.Object(obj) => match json_obj_find_idx(obj, key) {
+            Option.Some(i) => Option.Some(clone_value(obj.values.get(i))),
+            Option.None => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+/// The last value `key` names in an object, or null: jq keeps one member per key and the last
+/// one written wins.
+priv fn object_get(v: Value, key: str) -> Value {
+    match object_find(v, key) {
+        Option.Some { value } => value,
+        Option.None => Value.Null,
+    }
+}
+
+/// jq 1.8.2 formats value previews in errors into a 30-byte C buffer including
+/// the terminator (`limit = 29`). The resulting sentence is also the value a catch receives.
+priv fn describe(v: Value) -> str {
+    "${type_name(v)} (${preview_json(v, 29)})"
+}
+
+/// Leave room for an ellipsis and the closing delimiter. `limit` excludes
+/// the NUL in jq's buffer. Don't split the last UTF-8 code point.
+priv fn clip_preview(move text: str, close: str, limit: u64) -> str {
+    if text.len <= limit { return move text }
+    let n = limit - 3 - close.len
+    while n > 0 && (text.byte(n) & 192) == 128 { n -= 1 }
+    "${text[0..n]}...${close}"
+}
+
+priv fn push_json_str_bounded(mut out: std.bytes.Bytes, value: str, limit: u64) {
+    let n = std.num.min(value.len, limit + 1)
+    while n < value.len && (value.byte(n) & 192) == 128 { n += 1 }
+    push_json_str(mut out, value[0..n])
+}
+
+/// Compact JSON prefix writer bounded by `limit + 1` bytes so error previews on deep or huge
+/// values finish in `O(limit)` time and stack while matching `to_json_text` byte-for-byte.
+priv fn render_preview(v: Value, limit: u64, mut out: std.bytes.Bytes) {
+    if out.len() > limit { return }
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => {
+            let t = value.text
+            if t.len > limit + 1 && t.byte(0) != '+' && t != "NaN" && !needs_dec_reformat(t, 0, t.len) {
+                out.push_str(t[0..limit + 1])
+            } else {
+                push_number_text(mut out, t)
+            }
+        },
+        .Str { value } => push_json_str_bounded(mut out, value, limit),
+        .List { items } => {
+            if items.len() == 0 { out.push_str("[]"); return }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if out.len() > limit { return }
+                if i > 0 { out.push_byte(',') }
+                render_preview(items.get(i), limit, mut out)
+            }
+            out.push_byte(']')
+        },
+        .Object(JsonObj { keys, values, .. }) => {
+            if keys.len() == 0 { out.push_str("{}"); return }
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if out.len() > limit { return }
+                if i > 0 { out.push_byte(',') }
+                push_json_str_bounded(mut out, keys.get(i), limit)
+                out.push_byte(':')
+                render_preview(values.get(i), limit, mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn preview_string(value: str, limit: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    push_json_str_bounded(mut out, value, limit)
+    clip_preview(out.to_str() ?? "", "\"", limit)
+}
+
+priv fn preview_json(v: Value, limit: u64) -> str {
+    if v is .Str(value) { return preview_string(value, limit) }
+    let close = if v is .List { "]" } else if v is .Object { "}" } else { "" }
+    let out = std.bytes.Bytes.with_capacity(64)
+    render_preview(v, limit, mut out)
+    clip_preview(out.to_str() ?? "", close, limit)
+}
+
+priv fn arithmetic_fault(a: Value, b: Value, how: str) -> Fault {
+    runtime("${describe(a)} and ${describe(b)} cannot be ${how}")
+}
+
+priv fn bad_index_type_fault(owner_kind: str, key: Value) -> Fault {
+    runtime("Cannot index ${owner_kind} with ${describe(key)}")
+}
+
+priv fn bad_index_fault(owner: Value, key: Value) -> Fault {
+    bad_index_type_fault(type_name(owner), key)
+}
+
+priv fn fail_field_type(kind: str, name: str) fails { Fault } {
+    let key = preview_string(name, 29)
+    fail runtime("Cannot index ${kind} with string ($key)")
+}
+
+priv fn fail_field(input: Value, name: str) fails { Fault } {
+    if input is .Object | .Null { return }
+    fail_field_type(type_name(input), name)?
+}
+
+priv fn fail_index_i64_type(kind: str, index: i64) fails { Fault } {
+    fail runtime("Cannot index ${kind} with number (${i64_text(index)})")
+}
+
+priv fn fail_index_i64(input: Value, index: i64) fails { Fault } {
+    if !(input is .List | .Null) { fail_index_i64_type(type_name(input), index)? }
+}
+
+priv fn fail_index_num_text(input: Value, text: str) fails { Fault } {
+    if !(input is .List | .Null) {
+        fail bad_index_fault(input, Value.Number { value: std.json.Number { text: text.clone() } })
+    }
+}
+
+priv fn fail_index_nan(input: Value) fails { Fault } {
+    if !(input is .List | .Null) { fail runtime("Cannot index ${type_name(input)} with number (null)") }
+}
+
+priv fn fail_index_step(input: Value, step: PathStep) fails { Fault } {
+    if input is .List | .Null { return }
+    match step {
+        .Idx { at, spelling: .None } => fail_index_i64_type(type_name(input), at)?,
+        .Idx { spelling: .Some(text), .. } => fail_index_num_text(input, text)?,
+        .NaN => fail_index_nan(input)?,
+        _ => fail bad_index_fault(input, path_step_value(step)),
+    }
+}
+
+priv fn slice_step_object(start: Option<SliceBound>, end: Option<SliceBound>) -> Value {
+    let obj = ObjAccum.new()
+    obj.set("start", path_bound(start))
+    obj.set("end", path_bound(end))
+    obj.into_value()
+}
+
+priv fn fail_slice_raw(
+    input: Value,
+    from: Option<SliceBound>,
+    to: Option<SliceBound>,
+    raw: Option<Value>,
+) fails { Fault } {
+    if input is .List | .Str | .Null { return }
+    let key = match raw {
+        .Some(obj) => clone_value(obj),
+        .None => slice_step_object(from, to),
+    }
+    let err = bad_index_fault(input, key)
+    drop_value_iter(move key)
+    fail err
+}
+
+priv fn fail_iterate(input: Value) fails { Fault } {
+    if !(input is .List | .Object) { fail runtime("Cannot iterate over ${describe(input)}") }
+}
+
+priv fn resolve_index(len: u64, index: i64) -> Option<u64> {
+    let n: i64 = len.to_i64()
+    if index < 0i64 && index < 0i64 - n { return Option.None }
+    let at: i64 = if index < 0i64 { index + n } else { index }
+    if at < 0i64 || at >= n { Option.None } else { Option.Some(at.to_u64()) }
+}
+
+/// `input.key`: null when the key is missing, an error when the input is not an object, and
+/// `.None` when the step was written `?`.
+@inline
+priv fn field_one(input: Value, name: str, optional: bool) -> Option<Value> fails { Fault } {
+    match input {
+        .Object(obj) => match json_obj_find_idx(obj, name) {
+            .Some(i) => .Some(clone_value(obj.values.get(i))),
+            .None => .Some(.Null),
+        },
+        .Null => .Some(.Null),
+        _ => {
+            if !optional { fail_field(input, name)? }
+            .None
+        },
+    }
+}
+
+priv fn field_into(input: Value, name: str, optional: bool, mut out: buf<Value>) fails { Fault } {
+    if field_one(input, name, optional)? is .Some(v) { out.push(move v) }
+}
+
+/// `input[i]`: negative counts from the end, an index outside the array is null.
+@inline
+priv fn index_one(input: Value, index: i64, optional: bool) -> Option<Value> fails { Fault } {
+    match input {
+        .List { items } => match resolve_index(items.len(), index) {
+            .Some(at) => .Some(clone_value(items.get(at))),
+            .None => .Some(.Null),
+        },
+        .Null => .Some(.Null),
+        _ => {
+            if !optional { fail_index_i64(input, index)? }
+            .None
+        },
+    }
+}
+
+priv fn index_into(input: Value, index: i64, optional: bool, mut out: buf<Value>) fails { Fault } {
+    if index_one(input, index, optional)? is .Some(v) { out.push(move v) }
+}
+
+/// Owned `input.key`: extracts the selected value in O(1) without cloning its subtree and drops
+/// any remaining siblings iteratively so deep `.a.a.a...` chains stay O(depth).
+priv fn field_owned_into(move input: Value, name: str, optional: bool, mut out: buf<Value>) fails { Fault } {
+    match move input {
+        .Object(obj) => {
+            let ks = move obj.keys
+            let vs = move obj.values
+            let idx = move obj.index
+            match obj_parts_find_idx(ks, idx, name) {
+                .Some(i) => {
+                    out.push(take_slot(mut vs, i))
+                    drop_value_iter(list_of(move vs))
+                },
+                .None => {
+                    drop_value_iter(list_of(move vs))
+                    out.push(.Null)
+                },
+            }
+        },
+        .Null => out.push(.Null),
+        .List { items } => {
+            drop_value_iter(list_of(move items))
+            if !optional { fail_field_type("array", name)? }
+        },
+        .Bool { .. } => if !optional { fail_field_type("boolean", name)? },
+        .Number { .. } => if !optional { fail_field_type("number", name)? },
+        .Str { .. } => if !optional { fail_field_type("string", name)? },
+    }
+}
+
+/// Owned `input[i]`: extracts the selected element in O(1) without cloning its subtree.
+priv fn index_owned_into(move input: Value, index: i64, optional: bool, mut out: buf<Value>) fails { Fault } {
+    match move input {
+        .List { items } => {
+            let b = move items
+            match resolve_index(b.len(), index) {
+                .Some(at) => {
+                    out.push(take_slot(mut b, at))
+                    drop_value_iter(list_of(move b))
+                },
+                .None => {
+                    drop_value_iter(list_of(move b))
+                    out.push(.Null)
+                },
+            }
+        },
+        .Null => out.push(.Null),
+        .Object(obj) => {
+            let ks = move obj.keys
+            let vs = move obj.values
+            drop_object_buffers(move ks, move vs)
+            if !optional { fail_index_i64_type("object", index)? }
+        },
+        .Bool { .. } => if !optional { fail_index_i64_type("boolean", index)? },
+        .Number { .. } => if !optional { fail_index_i64_type("number", index)? },
+        .Str { .. } => if !optional { fail_index_i64_type("string", index)? },
+    }
+}
+
+/// Dynamic `input[key]`: string indexes object/null, number indexes array/null (`NaN` -> `null`),
+/// and container/boolean/null keys follow jq 1.8.2's `jv_get` slice/subarray/fault contract.
+priv fn dyn_index_one(input: Value, key: Value, optional: bool) -> Option<Value> fails { Fault } {
+    match key {
+        .Str { value } => field_one(input, value, optional)?,
+        .Number { value } => {
+            if (input is .List | .Null) && exact_int_key(value.text) is .Some(idx) {
+                return index_one(input, idx, optional)?
+            }
+            if is_nan_text(value.text) {
+                return match input {
+                    .List | .Null => .Some(.Null),
+                    _ => {
+                        if !optional { fail_index_nan(input)? }
+                        .None
+                    },
+                }
+            }
+            if input is .List | .Null {
+                index_one(input, index_int_of(value.text), optional)?
+            } else {
+                if !optional { fail_index_num_text(input, value.text)? }
+                .None
+            }
+        },
+        other => read_child_borrowed(input, dynamic_step(other), optional)?,
+    }
+}
+
+priv fn dyn_index_into(input: Value, key: Value, optional: bool, mut out: buf<Value>) fails { Fault } {
+    if dyn_index_one(input, key, optional)? is .Some(v) { out.push(move v) }
+}
+
+priv fn clamp_bound(bound: i64, n: i64) -> i64 {
+    // `i64.MIN + n` would overflow; a bound that far below zero clamps to 0.
+    let b: i64 = if bound >= 0i64 { bound }
+        else if bound < 0i64 - n { return 0i64 }
+        else { bound + n }
+    if b > n { n } else { b }
+}
+
+priv fn resolve_slice_lo(bound: Option<SliceBound>, n: i64) -> i64 {
+    match bound {
+        .None => 0i64,
+        .Some(.Int(v)) => clamp_bound(v, n),
+        .Some(.Float(raw)) => {
+            if raw != raw { return 0i64 }
+            let nf: f64 = n.to_f64()
+            let s: f64 = if raw < 0.0 { raw + nf } else { raw }
+            if s <= 0.0 { 0i64 }
+            else if s >= nf { n }
+            else { std.f64.floor(s).to_i64() }
+        },
+    }
+}
+
+priv fn resolve_slice_hi(bound: Option<SliceBound>, n: i64) -> i64 {
+    match bound {
+        .None => n,
+        .Some(.Int(v)) => clamp_bound(v, n),
+        .Some(.Float(raw)) => {
+            if raw != raw { return n }
+            let nf: f64 = n.to_f64()
+            let e: f64 = if raw < 0.0 { raw + nf } else { raw }
+            if e <= 0.0 { 0i64 }
+            else if e >= nf { n }
+            else { std.f64.ceil(e).to_i64() }
+        },
+    }
+}
+
+@inline
+priv fn slice_bound_of_text(text: str) -> SliceBound {
+    if exact_int_key(text) is .Some(n) { return .Int(n) }
+    if is_plain_int(text) { return .Int(int_of(text)) }
+    .Float(text_f64(text))
+}
+
+/// `input[from:to]` on an array or a string, its bounds clamped to the length (with jq 1.8's
+/// `floor(start)` / `ceil(end)` rounding for floats), negative counting from the end.
+priv fn slice_one_raw(
+    input: Value,
+    from: Option<SliceBound>,
+    to: Option<SliceBound>,
+    raw: Option<Value>,
+    optional: bool,
+) -> Option<Value> fails { Fault } {
+    match input {
+        .List { items } => {
+            let n: i64 = items.len().to_i64()
+            let lo: i64 = resolve_slice_lo(from, n)
+            let hi: i64 = resolve_slice_hi(to, n)
+            let sliced = std.buf.new<Value>()
+            if lo < hi {
+                sliced.reserve((hi - lo).to_u64())
+                for i: i64 in lo..hi { sliced.push(clone_value(items.get(i.to_u64()))) }
+            }
+            .Some(.List { items: sliced })
+        },
+        .Str { value } => {
+            let from_nonneg: Option<u64> = match from {
+                .None => .Some(0),
+                .Some(.Int(f)) if f >= 0 => .Some(f.to_u64()),
+                _ => .None,
+            }
+            if from_nonneg is .Some(lo_u) {
+                match to {
+                    .None => {
+                        let a = char_byte_from(value, 0, lo_u)
+                        return .Some(.Str { value: value[a..value.len()].clone() })
+                    },
+                    .Some(.Int(t)) if t >= 0 => {
+                        let hi_u = t.to_u64()
+                        if lo_u >= hi_u { return .Some(.Str { value: "" }) }
+                        let a = char_byte_from(value, 0, lo_u)
+                        let b = char_byte_from(value, a, hi_u - lo_u)
+                        return .Some(.Str { value: value[a..b].clone() })
+                    },
+                    _ => (),
+                }
+            }
+            let n_u = std.text.char_count(value)
+            let n = n_u.to_i64()
+            let lo = resolve_slice_lo(from, n)
+            let hi = resolve_slice_hi(to, n)
+            if lo >= hi { return .Some(.Str { value: "" }) }
+            let lo_u = lo.to_u64()
+            let hi_u = hi.to_u64()
+            if n_u == value.len() {
+                return .Some(.Str { value: value[lo_u..hi_u].clone() })
+            }
+            let a = char_byte_from(value, 0, lo_u)
+            let b = char_byte_from(value, a, hi_u - lo_u)
+            .Some(.Str { value: value[a..b].clone() })
+        },
+        .Null => .Some(.Null),
+        _ => {
+            if !optional { fail_slice_raw(input, from, to, raw)? }
+            .None
+        },
+    }
+}
+
+priv fn slice_into_raw(
+    input: Value,
+    from: Option<SliceBound>,
+    to: Option<SliceBound>,
+    raw: Option<Value>,
+    optional: bool,
+    mut out: buf<Value>,
+) fails { Fault } {
+    if slice_one_raw(input, from, to, raw, optional)? is .Some(v) {
+        out.push(move v)
+    }
+}
+
+priv fn slice_into(
+    input: Value,
+    from: Option<SliceBound>,
+    to: Option<SliceBound>,
+    optional: bool,
+    mut out: buf<Value>,
+) fails { Fault } {
+    slice_into_raw(input, from, to, .None, optional, mut out)?
+}
+
+/// Byte offset `delta` codepoints after byte offset `start_byte` (capped at `s.len()`).
+priv fn char_byte_from(s: str, start_byte: u64, delta: u64) -> u64 {
+    let bytes: [u8] = s
+    if start_byte >= bytes.len() || delta == 0 {
+        return if start_byte > bytes.len() { bytes.len() } else { start_byte }
+    }
+    let rem = bytes.len() - start_byte
+    let span = if delta < rem { delta } else { rem }
+    let end = start_byte + span
+    if std.bytes.is_ascii(bytes[start_byte..end]) { return end }
+    let i: u64 = start_byte
+    let c: u64 = 0
+    while i < bytes.len() && c < delta {
+        i += std.text.scalar_len(bytes[i])
+        c += 1
+    }
+    if i > bytes.len() { bytes.len() } else { i }
+}
+
+/// `.[]`: the elements of an array or the values of an object, in written order.
+priv fn iterate_into(input: Value, optional: bool, want: u64, mut out: buf<Value>) fails { Fault } {
+    match input {
+        Value.List { items } => {
+            out.reserve(items.len())
+            for i in 0..items.len() {
+                if want > 0u64 && out.len() >= want { return }
+                out.push(clone_value(items.get(i)))
+            }
+        },
+        Value.Object(JsonObj { keys: _, values }) => {
+            out.reserve(values.len())
+            for i in 0..values.len() {
+                if want > 0u64 && out.len() >= want { return }
+                out.push(clone_value(values.get(i)))
+            }
+        },
+        _ => if !optional { fail_iterate(input)? },
+    }
+}
+
+/// `.[]` taking ownership of `input`, moving every element directly into `out` with zero clones.
+priv fn iterate_owned_into(move input: Value, optional: bool, mut out: buf<Value>) fails { Fault } {
+    if !optional { fail_iterate(input)? }
+    match move input {
+        Value.List { items } => move_buf_into(move items, mut out),
+        Value.Object(obj) => { let vs = move obj.values; move_buf_into(move vs, mut out) },
+        _ => (),
+    }
+}
+
+priv fn is_cmp_op(op: BinOp) -> bool {
+    (op is BinOp.Eq) || (op is BinOp.Ne) || (op is BinOp.Lt)
+        || (op is BinOp.Le) || (op is BinOp.Gt) || (op is BinOp.Ge)
+}
+
+priv fn eval_cmp_op(op: BinOp, a: Value, b: Value) -> bool {
+    if op is BinOp.Eq { return value_eq(a, b) }
+    if op is BinOp.Ne { return !value_eq(a, b) }
+    let order = value_cmp_at(a, b, 0, .Relation)
+    if op is BinOp.Lt { return order is std.Ordering.Less }
+    if op is BinOp.Le { return !(order is std.Ordering.Greater) }
+    if op is BinOp.Gt { return order is std.Ordering.Greater }
+    !(order is std.Ordering.Less)
+}
+
+priv fn binary(op: BinOp, a: Value, b: Value) -> Value fails { Fault } {
+    if is_cmp_op(op) { return Value.Bool { value: eval_cmp_op(op, a, b) } }
+    if op is BinOp.Add { return value_add(a, b)? }
+    if op is BinOp.Sub { return value_sub(a, b)? }
+    if op is BinOp.Mul { return value_mul(a, b)? }
+    if op is BinOp.Div { return value_div(a, b)? }
+    value_mod(a, b)?
+}

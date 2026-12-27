@@ -1,0 +1,612 @@
+/// Regression tests verifying initial response metadata is emitted ahead of queued data frames
+/// even when queued after `send_message` inside the same callback, while enforcing once-only,
+/// post-commit, post-finish and queue-limit rules.
+namespace grpc;
+
+fn sm_try_initial(mut call: ServerCall, move meta: Metadata) -> Option<Status> {
+    try {
+        call.send_initial_metadata(move meta)?
+        .None
+    } catch {
+        st => .Some(st),
+    }
+}
+
+fn sm_try_message(mut call: ServerCall, move payload: Vec<u8>) -> Option<Status> {
+    try {
+        call.send_message(move payload)?
+        .None
+    } catch {
+        st => .Some(st),
+    }
+}
+
+fn sm_code_tag(err: Option<Status>) -> str {
+    match err {
+        .None => "ok",
+        .Some(st) => match st.code {
+            .Internal => "internal",
+            .Cancelled => "cancelled",
+            .ResourceExhausted => "resource_exhausted",
+            _ => "other",
+        },
+    }
+}
+
+fn sm_kv(key: str, value: str) -> Metadata fails { Status } {
+    let md = Metadata.new()
+    md.append(key, value)?
+    md
+}
+
+fn sm_new_call(stream: u32) -> ServerCall {
+    ServerCall.new(
+        stream,
+        "/sm.v1.Svc/Call",
+        Metadata.new(),
+        .Identity,
+        .None,
+        EnvelopeLimits.default(),
+        .Open,
+    )
+}
+
+test "ServerCall queues initial metadata before buffered messages and enforces limits" {
+    let call = sm_new_call(1u32)
+    call.send_message([10u8])?
+    call.send_message([20u8, 21u8])?
+    call.set_trailing_metadata(sm_kv("x-trail", "early")?)
+    call.send_initial_metadata(sm_kv("x-init", "late-ok")?)?
+    call.set_trailing_metadata(sm_kv("x-trail", "final")?)
+    call.finish(Status.ok())
+    let actions: Vec<ServerAction> = call.take_actions()
+    assert actions.len() == 4
+    match actions[0] {
+        .InitialMetadata { metadata } => assert (metadata.get("x-init") ?? "") == "late-ok",
+        _ => assert false,
+    }
+    match actions[1] {
+        .Message { payload } => assert std.bytes.eq(payload.view_of(), [10u8]),
+        _ => assert false,
+    }
+    match actions[2] {
+        .Message { payload } => assert std.bytes.eq(payload.view_of(), [20u8, 21u8]),
+        _ => assert false,
+    }
+    match actions[3] {
+        .Trailers { status, metadata } => {
+            assert status.code is .Ok
+            assert (metadata.get("x-trail") ?? "") == "final"
+        },
+        _ => assert false,
+    }
+
+    // Repeated send_initial_metadata before and after send_message fails Internal without corruption.
+    let before = sm_new_call(3u32)
+    before.send_initial_metadata(sm_kv("x-init", "first")?)?
+    assert sm_code_tag(sm_try_initial(mut before, sm_kv("x-init", "second")?)) == "internal"
+    before.send_message([1u8])?
+    assert sm_code_tag(sm_try_initial(mut before, sm_kv("x-init", "third")?)) == "internal"
+    let before_actions: Vec<ServerAction> = before.take_actions()
+    assert before_actions.len() == 2
+    match before_actions[0] {
+        .InitialMetadata { metadata } => assert (metadata.get("x-init") ?? "") == "first",
+        _ => assert false,
+    }
+    match before_actions[1] {
+        .Message { payload } => assert std.bytes.eq(payload.view_of(), [1u8]),
+        _ => assert false,
+    }
+
+    // Repeated send_initial_metadata after send_message -> send_initial_metadata fails Internal.
+    let after = sm_new_call(5u32)
+    after.send_message([2u8])?
+    after.send_initial_metadata(sm_kv("x-init", "kept")?)?
+    assert sm_code_tag(sm_try_initial(mut after, sm_kv("x-init", "overwrite")?)) == "internal"
+    let after_actions: Vec<ServerAction> = after.take_actions()
+    assert after_actions.len() == 2
+    match after_actions[0] {
+        .InitialMetadata { metadata } => assert (metadata.get("x-init") ?? "") == "kept",
+        _ => assert false,
+    }
+    match after_actions[1] {
+        .Message { payload } => assert std.bytes.eq(payload.view_of(), [2u8]),
+        _ => assert false,
+    }
+    // Second send_initial_metadata after take_actions still rejects as Internal.
+    assert sm_code_tag(sm_try_initial(mut after, sm_kv("x-init", "post-drain")?)) == "internal"
+
+    // send_initial_metadata after finish fails Cancelled (whether or not metadata was queued before).
+    let closed_empty = sm_new_call(7u32)
+    closed_empty.finish(Status.ok())
+    assert sm_code_tag(sm_try_initial(mut closed_empty, sm_kv("x-init", "closed")?)) == "cancelled"
+
+    let closed_sent = sm_new_call(9u32)
+    closed_sent.send_initial_metadata(sm_kv("x-init", "ok")?)?
+    closed_sent.finish(Status.ok())
+    assert sm_code_tag(sm_try_initial(mut closed_sent, sm_kv("x-init", "closed")?)) == "cancelled"
+
+    // Queue limit: 64 buffered messages reject initial metadata; 63 allow it and move it to index 0.
+    let full = sm_new_call(11u32)
+    for _i in 0..64u64 {
+        full.send_message([])?
+    }
+    assert sm_code_tag(sm_try_initial(mut full, sm_kv("x-init", "overflow")?)) == "resource_exhausted"
+    assert full.take_actions().len() == 64
+
+    let edge = sm_new_call(13u32)
+    for i in 0..63u64 {
+        edge.send_message([i.to_u8()])?
+    }
+    edge.send_initial_metadata(sm_kv("x-init", "fits")?)?
+    assert sm_code_tag(sm_try_message(mut edge, [])) == "resource_exhausted"
+    edge.finish(Status.ok())
+    let edge_actions: Vec<ServerAction> = edge.take_actions()
+    assert edge_actions.len() == 65
+    match edge_actions[0] {
+        .InitialMetadata { metadata } => assert (metadata.get("x-init") ?? "") == "fits",
+        _ => assert false,
+    }
+    match edge_actions[1] {
+        .Message { payload } => assert payload.len() == 1 && payload[0] == 0u8,
+        _ => assert false,
+    }
+    match edge_actions[63] {
+        .Message { payload } => assert payload.len() == 1 && payload[0] == 62u8,
+        _ => assert false,
+    }
+    match edge_actions[64] {
+        .Trailers { status, .. } => assert status.code is .Ok,
+        _ => assert false,
+    }
+}
+
+struct SmService {
+    stream_dup_same: str = "",
+    after_finish: str = "",
+}
+
+impl ServerHandler for SmService {
+    fn start(mut h: Self, mut call: ServerCall) fails { Status } {
+        let _ = h
+        let p: str = call.path()
+        if p == "/sm/meta-then-msg" || p == "/sm/msg-then-meta-finish"
+            || p == "/sm/two-msgs-then-meta-finish" || p == "/sm/msg-then-meta-stream"
+            || p == "/sm/meta-only-finish" || p == "/sm/trailers-only"
+            || p == "/sm/msg-then-meta-fail" || p == "/sm/commit-then-late-meta"
+            || p == "/sm/finish-then-meta" || p == "/sm/probe" {
+            return
+        }
+        fail Status.unimplemented("unknown method: ${p}")
+    }
+
+    fn message(mut h: Self, mut call: ServerCall, payload: Vec<u8>) fails { Status } {
+        let _ = payload
+        let p: str = call.path()
+        if p == "/sm/meta-then-msg" {
+            let md = sm_kv("x-init", "before")?
+            md.append_bytes("x-init-bin", b"\x01\x02")?
+            call.send_initial_metadata(move md)?
+            let body: Vec<u8> = []
+            body.push_bytes(b"one")
+            call.send_message(move body)?
+            call.set_trailing_metadata(sm_kv("x-tail", "t1")?)
+            call.finish(Status.ok())
+            return
+        }
+        if p == "/sm/msg-then-meta-finish" {
+            let body: Vec<u8> = []
+            body.push_bytes(b"first")
+            call.send_message(move body)?
+            let md = sm_kv("x-init", "after")?
+            md.append_bytes("x-init-bin", b"\x03\x04\x05")?
+            call.send_initial_metadata(move md)?
+            call.set_trailing_metadata(sm_kv("x-tail", "t2")?)
+            call.finish(Status.ok())
+            return
+        }
+        if p == "/sm/two-msgs-then-meta-finish" {
+            let m1: Vec<u8> = []
+            m1.push_bytes(b"m1")
+            let m2: Vec<u8> = []
+            m2.push_bytes(b"m2")
+            call.send_message(move m1)?
+            call.send_message(move m2)?
+            call.set_trailing_metadata(sm_kv("x-tail", "t3")?)
+            call.send_initial_metadata(sm_kv("x-init", "after-two")?)?
+            call.finish(Status.ok())
+            return
+        }
+        if p == "/sm/msg-then-meta-stream" {
+            let s1: Vec<u8> = []
+            s1.push_bytes(b"s1")
+            call.send_message(move s1)?
+            call.send_initial_metadata(sm_kv("x-init", "stream-late")?)?
+            h.stream_dup_same = sm_code_tag(sm_try_initial(mut call, sm_kv("x-init", "dup")?))
+            return
+        }
+        if p == "/sm/meta-only-finish" {
+            call.send_initial_metadata(sm_kv("x-init", "only")?)?
+            call.set_trailing_metadata(sm_kv("x-tail", "t-only")?)
+            call.finish(Status.ok())
+            return
+        }
+        if p == "/sm/trailers-only" {
+            call.finish(Status.ok())
+            return
+        }
+        if p == "/sm/msg-then-meta-fail" {
+            let body: Vec<u8> = []
+            body.push_bytes(b"partial")
+            call.send_message(move body)?
+            call.send_initial_metadata(sm_kv("x-init", "before-err")?)?
+            fail Status.aborted("stop")
+        }
+        if p == "/sm/commit-then-late-meta" {
+            let body: Vec<u8> = []
+            body.push_bytes(b"committed")
+            call.send_message(move body)?
+            return
+        }
+        if p == "/sm/finish-then-meta" {
+            call.finish(Status.ok())
+            h.after_finish = sm_code_tag(sm_try_initial(mut call, sm_kv("x-init", "too-late")?))
+            return
+        }
+        if p == "/sm/probe" {
+            call.set_trailing_metadata(sm_kv("x-after-finish", h.after_finish)?)
+            call.finish(Status.ok())
+            return
+        }
+    }
+
+    fn half_close(mut h: Self, mut call: ServerCall) fails { Status } {
+        let p: str = call.path()
+        if p == "/sm/msg-then-meta-stream" {
+            let sent: bool = call.has_sent_headers()
+            let dup_after: str = sm_code_tag(sm_try_initial(mut call, sm_kv("x-init", "post-commit")?))
+            let tail = Metadata.new()
+            tail.append("x-dup-same", h.stream_dup_same)?
+            tail.append("x-dup-after", dup_after)?
+            tail.append("x-sent", if sent { "true" } else { "false" })?
+            call.set_trailing_metadata(move tail)
+            let s2: Vec<u8> = []
+            s2.push_bytes(b"s2")
+            call.send_message(move s2)?
+            call.finish(Status.ok())
+            return
+        }
+        if p == "/sm/commit-then-late-meta" {
+            let sent: bool = call.has_sent_headers()
+            let late: str = sm_code_tag(sm_try_initial(mut call, sm_kv("x-init", "late")?))
+            let tail = Metadata.new()
+            tail.append("x-late-err", late)?
+            tail.append("x-sent", if sent { "true" } else { "false" })?
+            call.set_trailing_metadata(move tail)
+            call.finish(Status.ok())
+            return
+        }
+    }
+
+    fn cancel(mut h: Self, mut call: ServerCall, cause: CancelCause) {
+        let _ = h
+        let _ = call
+        let _ = cause
+    }
+}
+
+struct SmTrace {
+    headers_count: u64 = 0,
+    trailers_only_count: u64 = 0,
+    trailers_count: u64 = 0,
+    data_before_headers: bool = false,
+    data_after_trailers: bool = false,
+    reset: bool = false,
+    terminal: bool = false,
+    initial_headers: Vec<http.H2Field> = [],
+    trailers: Vec<http.H2Field> = [],
+    data: Vec<u8> = [],
+}
+
+fn sm_req_headers(port: u16, path: str) -> Vec<http.H2Field> {
+    [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "127.0.0.1:${port}"),
+        http.H2Field.new(":path", path),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+        http.H2Field.new("te", "trailers"),
+    ]
+}
+
+fn sm_field(fields: Vec<http.H2Field>, name: str) -> str {
+    for f in fields {
+        if f.named(name) { return std.bytes.to_str(f.value.view_of()) ?? "" }
+    }
+    ""
+}
+
+fn sm_has_field(fields: Vec<http.H2Field>, name: str) -> bool {
+    for f in fields {
+        if f.named(name) { return true }
+    }
+    false
+}
+
+fn sm_check(ok: bool, label: str) -> () fails { Status } {
+    if !ok { fail Status.internal(label) }
+}
+
+fn sm_h2_connect(port: u16) -> http.H2Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { http.FetchError } {
+    let url: http.Url = try {
+        http.parse_url("http://127.0.0.1:${port}/")?
+    } catch {
+        http.BadUrl { url } => fail http.FetchError.BadUrl { url },
+    }
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10_000)
+    http.H2Socket.connect(url, policy, roots, http.H2Config.streaming(), deadline)?
+}
+
+fn sm_pump_trace(
+    mut sock: http.H2Socket,
+    id: u32,
+    mut trace: SmTrace,
+    deadline: u64,
+    stop_after_data_bytes: u64,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error } {
+    for _turn in 0..4096u64 {
+        if trace.terminal { break }
+        if stop_after_data_bytes > 0 && trace.headers_count > 0
+            && trace.data.len() >= stop_after_data_bytes {
+            break
+        }
+        let keep_going: bool = match sock.poll_stream(deadline)? {
+            .Event(event) => {
+                match event {
+                    http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+                        if stream == id {
+                            if end_stream {
+                                trace.trailers_only_count += 1
+                                trace.trailers = headers
+                                trace.terminal = true
+                            } else {
+                                if trace.headers_count == 0 {
+                                    trace.initial_headers = headers
+                                }
+                                trace.headers_count += 1
+                            }
+                        }
+                    },
+                    http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+                        if stream == id {
+                            if trace.headers_count == 0 { trace.data_before_headers = true }
+                            if trace.trailers_count > 0 { trace.data_after_trailers = true }
+                            trace.data.push_bytes(bytes.view_of())
+                            sock.release_stream_capacity(id, bytes.len())?
+                            if end_stream { trace.terminal = true }
+                        }
+                    },
+                    http.H2StreamEvent.Trailers { stream, trailers } => {
+                        if stream == id {
+                            trace.trailers_count += 1
+                            trace.trailers = trailers
+                            trace.terminal = true
+                        }
+                    },
+                    http.H2StreamEvent.Reset { stream, .. } => {
+                        if stream == id {
+                            trace.reset = true
+                            trace.terminal = true
+                        }
+                    },
+                    http.H2StreamEvent.Informational { .. } | http.H2StreamEvent.GoAway { .. } => (),
+                }
+                true
+            },
+            .Progress => true,
+            .Timeout => false,
+            .Eof => false,
+        }
+        if !keep_going { break }
+    }
+}
+
+fn sm_call_once(mut sock: http.H2Socket, port: u16, path: str, deadline: u64) -> SmTrace
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error, Status } {
+    let id: u32 = sock.open_stream(sm_req_headers(port, path), false)?
+    let req: Vec<u8> = frame_message(b"go", .Identity, EnvelopeLimits.default())?
+    sock.send_data(id, req.view_of(), true)?
+    let trace = SmTrace {}
+    sm_pump_trace(mut sock, id, mut trace, deadline, 0)?
+    trace
+}
+
+fn sm_deframe(raw: Vec<u8>) -> Vec<Vec<u8>> fails { Status } {
+    let deframer = Deframer.new(.Identity, EnvelopeLimits.default())
+    let out: Vec<Vec<u8>> = []
+    deframer.feed(raw.view_of(), mut out)?
+    deframer.finish()?
+    out
+}
+
+fn sm_fetch_text(err: http.FetchError) -> str {
+    let text: str = ""
+    err.show(mut text)
+    text
+}
+
+fn sm_accept_server(listener: std.os.Fd, timeout_ns: u64) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let peer: std.os.Fd = try {
+        std.sys.Net.accept(listener)?
+    } catch {
+        err => return .Err("accept failed: ${err}"),
+    }
+    let socket: http.H2Socket = try {
+        http.H2Socket.accept(move peer, http.H2Config.streaming())?
+    } catch {
+        err => return .Err("h2 accept failed: ${sm_fetch_text(err)}"),
+    }
+    let conn = ServerConnection.new(move socket, SmService {})
+    let started: u64 = std.sys.Clock.now()
+    while !conn.is_closed() && std.sys.Clock.now() - started < timeout_ns {
+        let until: u64 = std.sys.Clock.now() + 2_000_000
+        conn.poll(until)
+    }
+    let clean: bool = conn.is_closed()
+    conn.close()
+    if clean { .Ok(()) } else { .Err("server connection did not close") }
+}
+
+fn sm_run_client_checks(mut sock: http.H2Socket, port: u16, deadline: u64) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error, Status } {
+    // 1. Baseline: send_initial_metadata -> send_message -> finish.
+    let r1: SmTrace = sm_call_once(mut sock, port, "/sm/meta-then-msg", deadline)?
+    sm_check(r1.terminal && !r1.reset, "r1 terminal")?
+    sm_check(r1.headers_count == 1 && r1.trailers_only_count == 0 && r1.trailers_count == 1, "r1 frame counts")?
+    sm_check(!r1.data_before_headers && !r1.data_after_trailers, "r1 order")?
+    let h1: ResponseHead = parse_response_headers(r1.initial_headers)?
+    sm_check((h1.metadata.get("x-init") ?? "") == "before", "r1 x-init")?
+    sm_check(match h1.metadata.get_bin("x-init-bin") { .Some(b) => std.bytes.eq(b.view_of(), b"\x01\x02"), .None => false }, "r1 x-init-bin")?
+    let m1: Vec<Vec<u8>> = sm_deframe(r1.data)?
+    sm_check(m1.len() == 1 && std.bytes.eq(m1[0].view_of(), b"one"), "r1 payload")?
+    sm_check(sm_field(r1.trailers, "grpc-status") == "0" && sm_field(r1.trailers, "x-tail") == "t1", "r1 trailers")?
+
+    // 2. Regression: send_message -> send_initial_metadata -> finish in same callback.
+    let r2: SmTrace = sm_call_once(mut sock, port, "/sm/msg-then-meta-finish", deadline)?
+    sm_check(r2.terminal && !r2.reset, "r2 terminal")?
+    sm_check(r2.headers_count == 1 && r2.trailers_only_count == 0 && r2.trailers_count == 1, "r2 frame counts")?
+    sm_check(!r2.data_before_headers && !r2.data_after_trailers, "r2 order")?
+    let h2: ResponseHead = parse_response_headers(r2.initial_headers)?
+    sm_check((h2.metadata.get("x-init") ?? "") == "after", "r2 x-init")?
+    sm_check(match h2.metadata.get_bin("x-init-bin") { .Some(b) => std.bytes.eq(b.view_of(), b"\x03\x04\x05"), .None => false }, "r2 x-init-bin")?
+    let m2: Vec<Vec<u8>> = sm_deframe(r2.data)?
+    sm_check(m2.len() == 1 && std.bytes.eq(m2[0].view_of(), b"first"), "r2 payload")?
+    sm_check(sm_field(r2.trailers, "grpc-status") == "0" && sm_field(r2.trailers, "x-tail") == "t2", "r2 trailers")?
+
+    // 3. Multiple messages then send_initial_metadata then finish in same callback.
+    let r3: SmTrace = sm_call_once(mut sock, port, "/sm/two-msgs-then-meta-finish", deadline)?
+    sm_check(r3.terminal && !r3.reset, "r3 terminal")?
+    sm_check(r3.headers_count == 1 && r3.trailers_only_count == 0 && r3.trailers_count == 1, "r3 frame counts")?
+    sm_check(!r3.data_before_headers && !r3.data_after_trailers, "r3 order")?
+    let h3: ResponseHead = parse_response_headers(r3.initial_headers)?
+    sm_check((h3.metadata.get("x-init") ?? "") == "after-two", "r3 x-init")?
+    let m3: Vec<Vec<u8>> = sm_deframe(r3.data)?
+    sm_check(m3.len() == 2 && std.bytes.eq(m3[0].view_of(), b"m1") && std.bytes.eq(m3[1].view_of(), b"m2"), "r3 payloads")?
+    sm_check(sm_field(r3.trailers, "grpc-status") == "0" && sm_field(r3.trailers, "x-tail") == "t3", "r3 trailers")?
+
+    // 4. Streaming: send_message -> send_initial_metadata without finish; headers + data arrive
+    //    before client half-close; duplicate calls in same and later callbacks fail Internal.
+    let sid4: u32 = sock.open_stream(sm_req_headers(port, "/sm/msg-then-meta-stream"), false)?
+    let req4: Vec<u8> = frame_message(b"go", .Identity, EnvelopeLimits.default())?
+    sock.send_data(sid4, req4.view_of(), false)?
+    let r4 = SmTrace {}
+    sm_pump_trace(mut sock, sid4, mut r4, deadline, 7u64)?
+    sm_check(!r4.terminal && !r4.reset && r4.headers_count == 1 && !r4.data_before_headers, "r4 mid")?
+    let h4_mid: ResponseHead = parse_response_headers(r4.initial_headers)?
+    sm_check((h4_mid.metadata.get("x-init") ?? "") == "stream-late", "r4 x-init mid")?
+    let m4_mid: Vec<Vec<u8>> = sm_deframe(r4.data)?
+    sm_check(m4_mid.len() == 1 && std.bytes.eq(m4_mid[0].view_of(), b"s1"), "r4 payload mid")?
+    sock.send_data(sid4, [], true)?
+    sm_pump_trace(mut sock, sid4, mut r4, deadline, 0)?
+    sm_check(r4.terminal && !r4.reset && r4.headers_count == 1 && r4.trailers_count == 1, "r4 end")?
+    sm_check(!r4.data_before_headers && !r4.data_after_trailers, "r4 order")?
+    let m4: Vec<Vec<u8>> = sm_deframe(r4.data)?
+    sm_check(m4.len() == 2 && std.bytes.eq(m4[1].view_of(), b"s2"), "r4 payload end")?
+    sm_check(sm_field(r4.trailers, "x-dup-same") == "internal", "r4 dup same")?
+    sm_check(sm_field(r4.trailers, "x-dup-after") == "internal", "r4 dup after")?
+    sm_check(sm_field(r4.trailers, "x-sent") == "true", "r4 has_sent_headers")?
+    sm_check(sm_field(r4.trailers, "grpc-status") == "0", "r4 status")?
+
+    // 5. send_initial_metadata + finish with no message emits HEADERS then TRAILERS (not trailers-only).
+    let r5: SmTrace = sm_call_once(mut sock, port, "/sm/meta-only-finish", deadline)?
+    sm_check(r5.terminal && !r5.reset, "r5 terminal")?
+    sm_check(r5.headers_count == 1 && r5.trailers_only_count == 0 && r5.trailers_count == 1, "r5 frame counts")?
+    sm_check(r5.data.len() == 0, "r5 no data")?
+    sm_check(!sm_has_field(r5.initial_headers, "grpc-status"), "r5 no status in initial")?
+    let h5: ResponseHead = parse_response_headers(r5.initial_headers)?
+    sm_check((h5.metadata.get("x-init") ?? "") == "only", "r5 x-init")?
+    sm_check(sm_field(r5.trailers, "grpc-status") == "0" && sm_field(r5.trailers, "x-tail") == "t-only", "r5 trailers")?
+
+    // 6. Control: finish with no metadata and no message stays Trailers-Only.
+    let r6: SmTrace = sm_call_once(mut sock, port, "/sm/trailers-only", deadline)?
+    sm_check(r6.terminal && !r6.reset && r6.headers_count == 0 && r6.trailers_only_count == 1 && r6.trailers_count == 0, "r6 frame counts")?
+    sm_check(sm_field(r6.trailers, "grpc-status") == "0", "r6 status")?
+
+    // 7. send_message -> send_initial_metadata -> handler returns error status.
+    let r7: SmTrace = sm_call_once(mut sock, port, "/sm/msg-then-meta-fail", deadline)?
+    sm_check(r7.terminal && !r7.reset && r7.headers_count == 1 && r7.trailers_count == 1, "r7 frame counts")?
+    sm_check(!r7.data_before_headers && !r7.data_after_trailers, "r7 order")?
+    let h7: ResponseHead = parse_response_headers(r7.initial_headers)?
+    sm_check((h7.metadata.get("x-init") ?? "") == "before-err", "r7 x-init")?
+    let m7: Vec<Vec<u8>> = sm_deframe(r7.data)?
+    sm_check(m7.len() == 1 && std.bytes.eq(m7[0].view_of(), b"partial"), "r7 payload")?
+    sm_check(sm_field(r7.trailers, "grpc-status") == "10", "r7 aborted")?
+
+    // 8. send_message committed on earlier callback -> later send_initial_metadata fails Internal.
+    let r8: SmTrace = sm_call_once(mut sock, port, "/sm/commit-then-late-meta", deadline)?
+    sm_check(r8.terminal && !r8.reset && r8.headers_count == 1 && r8.trailers_count == 1, "r8 frame counts")?
+    sm_check(!sm_has_field(r8.initial_headers, "x-init"), "r8 no x-init")?
+    let m8: Vec<Vec<u8>> = sm_deframe(r8.data)?
+    sm_check(m8.len() == 1 && std.bytes.eq(m8[0].view_of(), b"committed"), "r8 payload")?
+    sm_check(sm_field(r8.trailers, "x-sent") == "true" && sm_field(r8.trailers, "x-late-err") == "internal", "r8 late err")?
+    sm_check(sm_field(r8.trailers, "grpc-status") == "0", "r8 status")?
+
+    // 9. send_initial_metadata after finish inside callback fails Cancelled.
+    let r9: SmTrace = sm_call_once(mut sock, port, "/sm/finish-then-meta", deadline)?
+    sm_check(r9.terminal && !r9.reset && sm_field(r9.trailers, "grpc-status") == "0", "r9 status")?
+    let probe: SmTrace = sm_call_once(mut sock, port, "/sm/probe", deadline)?
+    sm_check(probe.terminal && !probe.reset && sm_field(probe.trailers, "x-after-finish") == "cancelled", "r9 probe")?
+}
+
+fn sm_client(port: u16) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let sock: http.H2Socket = try {
+        sm_h2_connect(port)?
+    } catch {
+        err => return .Err("connect failed: ${sm_fetch_text(err)}"),
+    }
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10_000)
+    let result: Result<(), str> = try {
+        sm_run_client_checks(mut sock, port, deadline)?
+        .Ok(())
+    } catch {
+        Status { message, .. } => .Err(message),
+        http.H2Error { code, stream } => .Err("h2 error stream=${stream} code=${code.to_u32()}"),
+        err => .Err("fetch error: ${sm_fetch_text(err)}"),
+    }
+    http.H2Socket.close(move sock)
+    result
+}
+
+test "server emits initial metadata before data frames regardless of callback call order" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let outcome: (str, str) = scope {
+            let task: std.tasks.Task<Result<(), str>, std.tasks.NoError> = fork {
+                sm_client(port)
+            }
+            let server_res: Result<(), str> = sm_accept_server(listener, 8_000_000_000)
+            let server_err: str = match server_res { .Ok(()) => "", .Err(msg) => msg }
+            let joined: Result<Result<(), str>, std.tasks.NoError> = std.tasks.Task.join<Result<(), str>, std.tasks.NoError>(move task)
+            let client_err: str = match joined {
+                .Ok(.Ok(())) => "",
+                .Ok(.Err(msg)) => msg,
+                .Err { .. } => "join error",
+            }
+            (server_err, client_err)
+        }
+        assert outcome.0 == ""
+        assert outcome.1 == ""
+    }
+}

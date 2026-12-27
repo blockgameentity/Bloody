@@ -1,0 +1,761 @@
+/// blood-tools: a tiny adoption switcher that flips everyday Unix tools (rg, fd, du, jq, awk)
+/// over to their pure-Blood drop-ins with one line of shell or a directory of PATH shims.
+/// Zero unsafe, zero .copy(), no compiler required.
+namespace blood_tools
+
+/// The one release number every --version and --help line derives from.
+pub const VERSION: str = "0.2.1"
+
+/// The marker every shim file carries so unshim/status can tell our file from a foreign one.
+const MARKER: str = "# blood-tools-shim"
+
+@derive(Copy, Eq)
+pub enum Tier {
+    Ready,
+    Preview,
+}
+
+/// One row of the single tool registry: the standard name, its Blood replacement, its tier, and
+/// whether exit code 3 also triggers pre-I/O fallback (bjq answers missing builtins and
+/// uncompilable filters with exit 3).
+pub struct ToolSpec {
+    standard: str,
+    blood: str,
+    tier: Tier,
+    exit3: bool,
+}
+
+/// The one tool registry every subcommand reads. Order is the order --only/--all and the status
+/// table present tools in; Ready is the default drop-in set.
+pub const TOOLS: [ToolSpec; 5] = [
+    ToolSpec { standard: "rg", blood: "bgrep", tier: Tier.Ready, exit3: false },
+    ToolSpec { standard: "fd", blood: "bfd", tier: Tier.Ready, exit3: false },
+    ToolSpec { standard: "du", blood: "bdu", tier: Tier.Preview, exit3: false },
+    ToolSpec { standard: "jq", blood: "bjq", tier: Tier.Preview, exit3: true },
+    ToolSpec { standard: "awk", blood: "bawk", tier: Tier.Preview, exit3: false },
+]
+
+/// A typed index into [[TOOLS]]. Only [[ToolId.named]], [[ToolId.all]] and [[ToolId.ready]] mint
+/// one, so every id names a real registry row and no subcommand indexes TOOLS by a bare integer.
+@derive(Copy, Eq)
+pub struct ToolId { priv raw: u64 }
+
+/// The registry row for a standard or b-star name; fails Unknown on any other name.
+pub fn ToolId.named(name: str) -> ToolId fails { Fault } {
+    for i in 0..TOOLS.len {
+        if TOOLS[i].standard == name || TOOLS[i].blood == name { return ToolId { raw: i } }
+    }
+    fail Fault.Unknown { name: name.clone() }
+}
+
+/// Every registered tool, in registry order.
+pub fn ToolId.all() -> Vec<ToolId> {
+    let out: Vec<ToolId> = Vec.new()
+    for i in 0..TOOLS.len { out.push(ToolId { raw: i }) }
+    out
+}
+
+/// The drop-in ready set (the default when neither --only nor --all is given), in registry order.
+pub fn ToolId.ready() -> Vec<ToolId> {
+    let out: Vec<ToolId> = Vec.new()
+    for i in 0..TOOLS.len {
+        if TOOLS[i].tier is Tier.Ready { out.push(ToolId { raw: i }) }
+    }
+    out
+}
+
+/// The standard tool's name, e.g. rg.
+pub fn ToolId.standard(id: ToolId) -> str {
+    TOOLS[id.raw].standard.clone()
+}
+
+/// The Blood drop-in's name, e.g. bgrep.
+pub fn ToolId.blood(id: ToolId) -> str {
+    TOOLS[id.raw].blood.clone()
+}
+
+/// The tool's tier.
+pub fn ToolId.tier(id: ToolId) -> Tier {
+    TOOLS[id.raw].tier
+}
+
+/// Whether exit 3 is also a pre-I/O fallback candidate for this tool.
+pub fn ToolId.exit3(id: ToolId) -> bool {
+    TOOLS[id.raw].exit3
+}
+
+/// Why a subcommand could not answer, every one exit 2: Usage is a bad command line, with the
+/// message to print; Unknown names an unrecognised tool; Shell names a shell init cannot target.
+pub enum Fault {
+    Usage { msg: str },
+    Unknown { name: str },
+    Shell { name: str },
+}
+
+/// One status row, filled from the registry, the filesystem and the fallback log. Its fields are
+/// the keys of each `tools` entry in the `status --json` document.
+@derive(std.Json)
+pub struct StatusRow {
+    standard: str,
+    blood: str,
+    tier: str,
+    installed: bool,
+    shimmed: bool,
+    fallbacks: u64,
+}
+
+const AFTER_HELP: str = "With no --only/--all, init and shim use the drop-in ready set: rg fd.\n--all covers: rg fd du jq awk (or bgrep bfd bdu bjq bawk).\n\nShims run the Blood tool and fall back to the real one on a missing binary, or on a pre-I/O\nexit 2 (jq also on exit 3) when stdout is still empty and stdin is untouched (/dev/null,\nempty file, or a regular file with an unchanged offset). Mid-run errors and non-seekable stdin\n(TTYs, pipes, FIFOs, sockets) keep the Blood tool's output and exit code without replaying. Blood's stderr stays out of\na run the real tool answered; set BLOOD_SHIM_OFF=1 to bypass and BLOOD_SHIM_LOG to move the\nfallback log.\n\nVersion $VERSION."
+
+pub const HELP: str = "blood-tools - swap everyday Unix tools to pure-Blood drop-ins\n\nusage: blood-tools <command> [options]\n\ncommands:\n  init <zsh|bash|fish> [--only rg,fd] [--all]      print a shell snippet to eval/source\n  shim [tool...] [--all] [--no-fallback] [--dir DIR]  install PATH shims\n  unshim [tool...] [--all] [--dir DIR]               remove blood-tools shims\n  status [--json] [--dir DIR] [--log FILE]           what is installed, shimmed and failing over\n\n$AFTER_HELP\n"
+
+// ---------------------------------------------------------------------------------------------
+// Small string helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Single-quote s for POSIX sh, closing and reopening around any embedded single quote.
+pub fn shell_quote(s: str) -> str {
+    let inner: str = std.text.replace(s, "'", "'\\''")
+    "'$inner'"
+}
+
+/// The human tier label.
+pub fn tier_label(t: Tier) -> str {
+    match t {
+        Tier.Ready => "ready",
+        Tier.Preview => "preview",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Selection
+// ---------------------------------------------------------------------------------------------
+
+/// The registry-order tools for names (standard or b-star), de-duplicated; fails Unknown.
+pub fn resolve_names(names: Vec<str>) -> Vec<ToolId> fails { Fault } {
+    let want: [bool; 5] = [false; 5]
+    for nm in names {
+        let id: ToolId = ToolId.named(nm)?
+        want[id.raw] = true
+    }
+    let out: Vec<ToolId> = Vec.new()
+    for id in ToolId.all() {
+        if want[id.raw] { out.push(id) }
+    }
+    out
+}
+
+/// Parse a comma-separated --only list into registry-order tools; fails Unknown on a bad name.
+/// Empty fields are ignored.
+pub fn resolve_only(csv: str) -> Vec<ToolId> fails { Fault } {
+    let names: Vec<str> = Vec.new()
+    let i: u64 = 0
+    let start: u64 = 0
+    loop {
+        if i > csv.len { break }
+        let at_end: bool = i == csv.len
+        let is_comma: bool = if at_end { false } else { csv.byte(i) == 44 }
+        if at_end || is_comma {
+            let nm: str = csv[start..i].trim()
+            if nm.len > 0 { names.push(nm) }
+            start = i + 1
+        }
+        i += 1
+    }
+    resolve_names(names)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// init
+// ---------------------------------------------------------------------------------------------
+
+/// Render the shell snippet for shell (zsh, bash or fish) aliasing ids under an interactive-only
+/// guard, each behind a command -v check on the Blood binary.
+pub fn init_snippet(shell: str, ids: Vec<ToolId>) -> str fails { Fault } {
+    if !(shell == "zsh" || shell == "bash" || shell == "fish") {
+        fail Fault.Shell { name: shell.clone() }
+    }
+    let b: str = ""
+    if shell == "zsh" {
+        b.push("# blood-tools init zsh - pure-Blood drop-in tools (interactive shells only)\n")
+        b.push("if [[ -o interactive ]]; then\n")
+        for id in ids {
+            let sname: str = id.standard()
+            let bname: str = id.blood()
+            b.push("  command -v $bname >/dev/null 2>&1 && alias $sname='$bname'\n")
+        }
+        b.push("fi\n")
+    } else if shell == "bash" {
+        b.push("# blood-tools init bash - pure-Blood drop-in tools (interactive shells only)\n")
+        b.push(r"case $- in")
+        b.push("\n  *i*)\n")
+        for id in ids {
+            let sname: str = id.standard()
+            let bname: str = id.blood()
+            b.push("    command -v $bname >/dev/null 2>&1 && alias $sname='$bname'\n")
+        }
+        b.push("    ;;\nesac\n")
+    } else {
+        b.push("# blood-tools init fish - pure-Blood drop-in tools (interactive shells only)\n")
+        b.push("if status is-interactive\n")
+        for id in ids {
+            let sname: str = id.standard()
+            let bname: str = id.blood()
+            b.push("    command -v $bname >/dev/null 2>&1; and alias $sname $bname\n")
+        }
+        b.push("end\n")
+    }
+    b
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shims
+// ---------------------------------------------------------------------------------------------
+
+// A second shim dir earlier on PATH would exec its own shim and bounce forever, so the tool search
+// skips a candidate whose line 2 is our header. Only the tool search probes at all: no shim is ever
+// written under a Blood name, so the blood lookup below never reads a candidate. dd bounds the read
+// to one KiB, which is where line 2 of every shim we write ends, so a real binary costs one read
+// and a marker further down a file is never taken for a shim. Where dd is absent or fails, `read`
+// takes the first two lines through builtins alone so a candidate is never taken unread.
+priv const SHIM_FIND_HEAD: str = r#"self=$0
+case $self in /*) ;; *) self=$(pwd)/$self ;; esac
+find_cmd() {
+    old_ifs=$IFS
+    IFS=:
+    case $- in *f*) restore_f='' ;; *) restore_f=1; set -f ;; esac
+    out=''
+    for d in $PATH; do
+        [ -n "$d" ] || d=.
+        case "$d" in "$shim_dir") continue ;; esac
+        c=$d/$1
+        [ -f "$c" ] && [ -x "$c" ] || continue
+        [ "$c" -ef "$self" ] && continue
+        if [ "$1" = "$tool" ]; then
+            { hdr=$(dd if="$c" bs=1024 count=1 2>/dev/null); } 2>/dev/null
+            if [ $? -ne 0 ]; then
+                l1= l2=
+                { IFS= read -r l1 && IFS= read -r l2; } 2>/dev/null <"$c"
+                hdr="$l1
+$l2"
+            fi
+            line2=''
+            case "$hdr" in *"
+"*) second=${hdr#*
+}; line2=${second%%
+*} ;; esac
+"#
+
+priv const SHIM_FIND_TAIL: str = r#"        fi
+        out=$c
+        break
+    done
+    [ -n "$restore_f" ] && set +f
+    IFS=$old_ifs
+    printf '%s' "$out"
+}
+"#
+
+// A shell reports a redirection it cannot open itself before applying that command's 2>/dev/null,
+// so the append is grouped: a log path under a missing directory or an unset HOME stays silent.
+priv const SHIM_FALLBACK_FN: str = r#"shim_fallback() {
+    log=${BLOOD_SHIM_LOG:-${HOME:+$HOME/.local/state/blood/shim-fallback.log}}
+    [ -n "$log" ] || return 0
+    d=$(dirname "$log" 2>/dev/null) || d=''
+    [ -n "$d" ] && mkdir -p "$d" 2>/dev/null
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || ts=unknown
+    { printf '%s tool=%s blood=%s reason=%s\n' "$ts" "$tool" "$blood" "$1" >> "$log"; } 2>/dev/null
+    return 0
+}
+"#
+
+// Read the current file offset of stdin via /proc/self/fdinfo/0 (Linux) without redirecting fd 0,
+// printing nothing when unavailable or non-numeric so callers fail closed.
+priv const SHIM_FD0_POS_FN: str = r#"fd0_pos() {
+    [ -r /proc/self/fdinfo/0 ] || return 0
+    _info=$(cat /proc/self/fdinfo/0 2>/dev/null) || return 0
+    _nl='
+'
+    _buf="$_nl$_info$_nl"
+    case "$_buf" in
+        *"${_nl}pos:"*)
+            _rest=${_buf#*"${_nl}pos:"}
+            _val=${_rest%%"$_nl"*}
+            ;;
+        *) return 0 ;;
+    esac
+    while :; do
+        case "$_val" in
+            [[:blank:]]*) _val=${_val#?} ;;
+            *) break ;;
+        esac
+    done
+    case "$_val" in ''|*[!0-9]*) return 0 ;; esac
+    printf '%s' "$_val"
+}
+"#
+
+priv const SHIM_BYPASS: str = r#"if [ "${BLOOD_SHIM_OFF:-0}" = "1" ]; then
+    real=$(find_cmd "$tool")
+    if [ -n "$real" ]; then exec "$real" "$@"; fi
+    echo "blood-tools: $tool not found on PATH" >&2
+    exit 127
+fi
+blood_path=$(find_cmd "$blood")
+"#
+
+priv const SHIM_MISSING_FALLBACK: str = r#"if [ -z "$blood_path" ]; then
+    real=$(find_cmd "$tool")
+    if [ -n "$real" ]; then shim_fallback missing; exec "$real" "$@"; fi
+    echo "blood-tools: neither $blood nor $tool is on PATH" >&2
+    exit 127
+fi
+"#
+
+// Pre-I/O fallback guard (fail-closed):
+// 1. Stdin must be safe to replay: /dev/null, a regular file whose fd 0 offset can be read and
+//    later verified unchanged, or an empty regular file (rechecked before fallback when
+//    /proc/self/fdinfo/0 is absent; mutable files appended concurrently are not snapshotted).
+//    TTYs, pipes, FIFOs, sockets, and untrackable non-empty files are treated as non-seekable and
+//    exec the Blood tool directly (preserving isatty(1), paying zero wrapper overhead, and never
+//    replaying consumed interactive or piped input).
+// 2. Stdout passes through a one-byte probe pipe (`dd bs=1 count=1` then `cat && exec cat`), so
+//    output streams live without buffering to disk while `$cleanf` is created only when `dd`
+//    succeeds at byte-0 EOF (catching even a single NUL byte). Any probe or `cat` write failure
+//    sets `relay_rc`, blocks fallback, and exits with `relay_rc` when the Blood tool exited 0.
+//    Stderr is parked in `$errf` and replayed verbatim on every path that does not fall back. If
+//    the guard directory or required helpers (`mktemp`, `dd`, `cat`, `rm`) are unavailable, the
+//    shim fails closed and execs the Blood tool.
+// 3. Note: a standalone POSIX sh wrapper cannot observe arbitrary filesystem side effects (such as
+//    awk `print > file`) that happen before an exit 2 with empty stdout.
+priv const SHIM_GUARD_RUN: str = r#"in_fd=''
+if [ -e /dev/fd/0 ]; then
+    in_fd=/dev/fd/0
+elif [ -e /dev/stdin ]; then
+    in_fd=/dev/stdin
+fi
+in_mode=unsafe
+in_pos0=''
+if [ -n "$in_fd" ] && [ "$in_fd" -ef /dev/null ] 2>/dev/null; then
+    in_mode=safe
+elif [ -n "$in_fd" ] && [ -f "$in_fd" ] 2>/dev/null; then
+    if command -v cat >/dev/null 2>&1; then
+        in_pos0=$(fd0_pos)
+    fi
+    if [ -n "$in_pos0" ]; then
+        in_mode=file
+    elif [ ! -s "$in_fd" ] 2>/dev/null; then
+        in_mode=empty
+    fi
+fi
+if [ "$in_mode" = "unsafe" ]; then
+    exec "$blood_path" "$@"
+fi
+tmpdir=${TMPDIR:-/tmp}
+while [ "$tmpdir" != "/" ] && [ "${tmpdir%/}" != "$tmpdir" ]; do tmpdir=${tmpdir%/}; done
+work=''
+trap 'if [ -n "$work" ]; then rm -rf -- "$work"; fi' EXIT
+trap 'if [ -n "$work" ]; then rm -rf -- "$work"; fi; trap - INT EXIT; kill -INT $$' INT
+trap 'if [ -n "$work" ]; then rm -rf -- "$work"; fi; trap - TERM EXIT; kill -TERM $$' TERM
+trap 'if [ -n "$work" ]; then rm -rf -- "$work"; fi; trap - HUP EXIT; kill -HUP $$' HUP
+if command -v mktemp >/dev/null 2>&1 && command -v dd >/dev/null 2>&1 && command -v cat >/dev/null 2>&1 && command -v rm >/dev/null 2>&1; then
+    case "$tmpdir" in
+        /) work=$(mktemp -d "/blood-shim.XXXXXX" 2>/dev/null) || work='' ;;
+        *) work=$(mktemp -d "$tmpdir/blood-shim.XXXXXX" 2>/dev/null) || work='' ;;
+    esac
+fi
+if [ -z "$work" ]; then
+    trap - EXIT INT TERM HUP
+    exec "$blood_path" "$@"
+fi
+errf="$work/err"
+outf="$work/out"
+rcf="$work/rc"
+cleanf="$work/clean"
+relay_rc=0
+(
+    "$blood_path" "$@" 2>"$errf"
+    { printf '%s\n' "$?" >"$rcf"; } 2>/dev/null
+) | (
+    if dd bs=1 count=1 of="$outf" 2>/dev/null; then
+        if [ -s "$outf" ]; then
+            cat "$outf" && exec cat
+        else
+            { : >"$cleanf"; } 2>/dev/null || :
+        fi
+    else
+        probe_rc=$?
+        if [ -s "$outf" ]; then
+            cat "$outf" || :
+        fi
+        cat || :
+        exit "$probe_rc"
+    fi
+) || relay_rc=$?
+rc=''
+if [ -r "$rcf" ]; then
+    IFS= read -r rc <"$rcf" || rc=''
+fi
+case "$rc" in
+    ''|*[!0-9]*) rc=1 ;;
+esac
+fb=''
+if [ "$relay_rc" -eq 0 ] && [ -f "$cleanf" ]; then
+    case "$rc" in
+"#
+
+priv const SHIM_FB_TAIL: str = r#"    esac
+    if [ -n "$fb" ]; then
+        case "$in_mode" in
+            safe) ;;
+            empty) [ ! -s "$in_fd" ] 2>/dev/null || fb='' ;;
+            file) [ "$(fd0_pos)" = "$in_pos0" ] || fb='' ;;
+            *) fb='' ;;
+        esac
+    fi
+fi
+if [ -n "$fb" ]; then
+    real=$(find_cmd "$tool")
+    if [ -n "$real" ]; then
+        rm -rf -- "$work"
+        trap - EXIT INT TERM HUP
+        shim_fallback "$fb"
+        exec "$real" "$@"
+    fi
+fi
+if [ -s "$errf" ]; then
+    cat "$errf" >&2
+fi
+rm -rf -- "$work"
+trap - EXIT INT TERM HUP
+if [ "$rc" -eq 0 ] && [ "$relay_rc" -ne 0 ]; then
+    exit "$relay_rc"
+fi
+exit "$rc"
+"#
+
+priv const SHIM_NO_FALLBACK: str = r#"if [ -z "$blood_path" ]; then
+    echo "blood-tools: $blood not found on PATH" >&2
+    exit 127
+fi
+exec "$blood_path" "$@"
+"#
+
+/// Render the POSIX /bin/sh shim for tool id living in shim_dir. The shim resolves the
+/// real standard tool next on PATH (skipping shim_dir, itself and any other shim, so it can never
+/// loop), honours BLOOD_SHIM_OFF=1, and with fallback execs the real tool when the Blood binary is
+/// missing or returns a pre-I/O fallback status (exit 2, plus exit 3 when [[ToolId.exit3]] is
+/// true; never 1, so a real no-match stays a no-match). Fallback is gated fail-closed on empty
+/// stdout (via a streaming one-byte probe pipe) and untouched stdin (/dev/null, empty file, or
+/// a regular file whose offset is unchanged), parking stderr in a private temp directory so a run
+/// the real tool answered drops Blood's diagnostic while every non-fallback path replays it
+/// verbatim. Static shell fragments use raw strings so interpolated paths (such as shim_dir) are
+/// never post-processed for sentinel bytes.
+pub fn shim_script(id: ToolId, shim_dir: str, fallback: bool) -> str {
+    let sname: str = id.standard()
+    let bname: str = id.blood()
+    let qdir: str = shell_quote(shim_dir)
+    let b: str = "#!/bin/sh\n$MARKER v1 ($sname -> $bname)\n# Generated by blood-tools; remove it with: blood-tools unshim $sname\ntool='$sname'\nblood='$bname'\nshim_dir=$qdir\n"
+    b.push(SHIM_FIND_HEAD)
+    b.push("            case ")
+    b.push(r#""$line2""#)
+    b.push(" in '$MARKER'|'$MARKER '*) continue ;; esac\n")
+    b.push(SHIM_FIND_TAIL)
+    if fallback {
+        b.push(SHIM_FALLBACK_FN)
+        b.push(SHIM_FD0_POS_FN)
+    }
+    b.push(SHIM_BYPASS)
+    if fallback {
+        b.push(SHIM_MISSING_FALLBACK)
+        b.push(SHIM_GUARD_RUN)
+        b.push("        2) fb='exit2' ;;\n")
+        if id.exit3() {
+            b.push("        3) fb='exit3' ;;\n")
+        }
+        b.push(SHIM_FB_TAIL)
+    } else {
+        b.push(SHIM_NO_FALLBACK)
+    }
+    b
+}
+/// Private creation mode (`0o600`) for a sibling staging file before publication.
+const STAGE_MODE: u32 = 384u32
+
+/// Final POSIX executable mode (`0o755`) applied to a staged file before publication.
+const EXEC_MODE: u32 = 493u32
+
+/// Low 12 POSIX permission and special mode bits (`0o7777`) verified on the staged descriptor.
+const FILE_MODE_BITS: u16 = 4095u16
+
+// ---------------------------------------------------------------------------------------------
+// Subcommands
+// ---------------------------------------------------------------------------------------------
+
+/// Print s to stdout, answering whether the write succeeded.
+pub fn emit(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        let bytes: Vec<u8> = std.bytes.of_str(s)
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn emit_ok(s: str) -> u8 needs { std.sys.Stdio } {
+    if emit(s) { 0u8 } else { 1u8 }
+}
+
+fn usage(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-tools: $msg")
+    std.sys.Stdio.eprintln("try: blood-tools --help")
+    2u8
+}
+
+/// The known-tools hint line derived directly from [[TOOLS]], so the registry stays the one list.
+pub fn known_tools_line() -> str {
+    let stds: str = ""
+    let bloods: str = ""
+    for id in ToolId.all() {
+        if stds.len > 0 {
+            stds.push(" ")
+            bloods.push(" ")
+        }
+        stds.push(id.standard())
+        bloods.push(id.blood())
+    }
+    "  known: $stds (or $bloods)"
+}
+
+fn unknown_tool(name: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-tools: unknown tool '$name'")
+    std.sys.Stdio.eprintln(known_tools_line())
+    2u8
+}
+
+/// Swap everyday Unix tools to pure-Blood drop-ins.
+@derive(cli.Command)
+pub enum Command {
+    /// Print a shell snippet to eval/source (zsh, bash, or fish).
+    @cli.Command(help: "Print a shell snippet to eval/source")
+    Init {
+        @cli.Command(positional: true, value_name: "SHELL", help: "Target shell: zsh, bash, or fish")
+        shell: str,
+        @cli.Command(last_wins: true, value_name: "TOOLS", conflicts: "all", help: "Comma-separated list of tools to alias")
+        only: Option<str>,
+        @cli.Command(conflicts: "only", help: "Alias every registered tool (rg, fd, du, jq, awk)")
+        all: bool,
+    },
+    /// Install PATH shims.
+    @cli.Command(help: "Install PATH shims")
+    Shim {
+        @cli.Command(conflicts: "tools", help: "Install shims for every registered tool")
+        all: bool,
+        @cli.Command(help: "Disable automatic fallback to the upstream binary")
+        no_fallback: bool,
+        @cli.Command(last_wins: true, value_name: "DIR", help: "Shim directory (default: BLOOD_SHIM_DIR or ~/.blood/shims)")
+        dir: Option<str>,
+        @cli.Command(positional: true, value_name: "TOOL", conflicts: "all", help: "Tools to shim (default: ready set rg fd)")
+        tools: Vec<str>,
+    },
+    /// Remove blood-tools shims.
+    @cli.Command(help: "Remove blood-tools shims")
+    Unshim {
+        @cli.Command(conflicts: "tools", help: "Remove every blood-tools shim in DIR")
+        all: bool,
+        @cli.Command(last_wins: true, value_name: "DIR", help: "Shim directory (default: BLOOD_SHIM_DIR or ~/.blood/shims)")
+        dir: Option<str>,
+        @cli.Command(positional: true, value_name: "TOOL", conflicts: "all", help: "Tools to remove (default: all blood-tools shims)")
+        tools: Vec<str>,
+    },
+    /// Report what is installed, shimmed, and failing over.
+    @cli.Command(help: "What is installed, shimmed, and failing over")
+    Status {
+        @cli.Command(help: "Emit machine-readable RFC 8259 JSON")
+        json: bool,
+        @cli.Command(last_wins: true, value_name: "DIR", help: "Shim directory (default: BLOOD_SHIM_DIR or ~/.blood/shims)")
+        dir: Option<str>,
+        @cli.Command(last_wins: true, value_name: "FILE", help: "Fallback log file (default: BLOOD_SHIM_LOG)")
+        log: Option<str>,
+    },
+    /// Print usage information.
+    @cli.Command(hidden: true, help: "Print usage information")
+    Help,
+    /// Print version information.
+    @cli.Command(hidden: true, help: "Print version information")
+    Version,
+}
+
+/// The `std.cli` specification for `blood-tools`, carrying version and footer help.
+pub fn cli_spec() -> cli.Spec {
+    cli.with_after_help(
+        cli.with_version(cli.describe<Command>("blood-tools"), "blood-tools $VERSION"),
+        AFTER_HELP,
+    )
+}
+
+/// Parse `blood-tools` command-line arguments (without `argv[0]`) through `std.cli`.
+pub fn parse_cli(args: Vec<str>) -> Command fails { cli.Usage } {
+    let m: cli.Matches = cli.matches(cli_spec(), args)?
+    cli.Command.decode<Command>(m, cli.ROOT_CMD)?
+}
+
+/// The shim dir --dir, BLOOD_SHIM_DIR or HOME names, or a Usage fault for cmd when none does.
+fn shim_dir_or_fail(cmd: str, opt: Option<str>) -> str needs { std.sys.Env } fails { Fault } {
+    match resolve_dir(opt) {
+        Option.Some(d) => d,
+        Option.None => fail Fault.Usage { msg: "$cmd: no shim dir; set HOME or pass --dir" },
+    }
+}
+
+fn run_init(shell: str, only: Option<str>, all: bool) -> u8 needs { std.sys.Stdio } fails { Fault } {
+    let ids: Vec<ToolId> = match only {
+        Option.Some(csv) => {
+            let picked: Vec<ToolId> = resolve_only(csv)?
+            if picked.len() == 0 {
+                fail Fault.Usage { msg: "init: --only needs at least one tool" }
+            }
+            picked
+        },
+        Option.None => if all { ToolId.all() } else { ToolId.ready() },
+    }
+    emit_ok(init_snippet(shell, ids)?)
+}
+
+priv fn run_shim(all: bool, no_fallback: bool, dir_opt: Option<str>, tools: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Fault } {
+    let dir: str = shim_dir_or_fail("shim", dir_opt)?
+    let ids: Vec<ToolId> = if all {
+        ToolId.all()
+    } else if tools.len() == 0 {
+        ToolId.ready()
+    } else {
+        resolve_names(tools)?
+    }
+    shim_apply(dir, ids, !no_fallback)
+}
+
+/// What [[remove_shims]] does with a named file that exists but is not one of our shims.
+@derive(Copy)
+enum Foreign {
+    /// Leave it quietly: a sweep of the whole shim dir meets every file in it.
+    Skip,
+    /// Leave it, say so, and fail the run: the caller named that tool.
+    Refuse,
+}
+
+/// Remove every shim among names in abs and report how many went. Returns 0 on full success, 1
+/// when a removal failed or a Foreign.Refuse file was left.
+fn remove_shims(abs: str, names: Vec<str>, foreign: Foreign) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let removed: u64 = 0
+    let bad: bool = false
+    for nm in names {
+        let path: str = "$abs/$nm"
+        if is_shim(path.clone()) {
+            try {
+                std.sys.Fs.remove(path.clone())?
+                removed += 1
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("blood-tools: could not remove $path: $kind")
+                    bad = true
+                },
+            }
+        } else if (foreign is Foreign.Refuse) && (std.sys.Fs.exists(path.clone()) ?? false) {
+            std.sys.Stdio.eprintln("blood-tools: refusing to delete non-shim file: $path")
+            bad = true
+        }
+    }
+    let _ = emit("removed $removed shim(s) from $abs\n")
+    if bad { 1u8 } else { 0u8 }
+}
+
+fn run_unshim(all: bool, dir_opt: Option<str>, tools: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Fault } {
+    let abs: str = absolute_dir(shim_dir_or_fail("unshim", dir_opt)?)
+    if all || tools.len() == 0 {
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(abs.clone())? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.NotFound {
+                    std.sys.Stdio.eprintln("blood-tools: no shim dir $abs ($kind)")
+                    return 0u8
+                }
+                std.sys.Stdio.eprintln("blood-tools: could not read shim dir $abs: $kind")
+                return 1u8
+            },
+        }
+        let names: Vec<str> = Vec.new()
+        for e in entries { names.push(e.name.clone()) }
+        remove_shims(abs, names, Foreign.Skip)
+    } else {
+        let names: Vec<str> = Vec.new()
+        for id in resolve_names(tools)? { names.push(id.standard()) }
+        remove_shims(abs, names, Foreign.Refuse)
+    }
+}
+
+fn run_status(json: bool, dir_opt: Option<str>, log_opt: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let dir: str = match resolve_dir(dir_opt) {
+        Option.Some(d) => absolute_dir(d),
+        Option.None => "",
+    }
+    let log: str = resolve_log(log_opt)
+    let log_text: str = read_optional(log.clone())
+    let rows: Vec<StatusRow> = build_rows(dir.clone(), log_text)
+    if json {
+        emit_ok(render_json(move rows, move dir, move log))
+    } else {
+        emit_ok(render_table(rows))
+    }
+}
+
+/// Run a parsed [[Command]]; domain refusals surface as [[Fault]].
+fn run_command(cmd: Command) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Fault } {
+    match cmd {
+        Command.Init { shell, only, all } => run_init(shell, only, all)?,
+        Command.Shim { all, no_fallback, dir, tools } => run_shim(all, no_fallback, dir, tools)?,
+        Command.Unshim { all, dir, tools } => run_unshim(all, dir, tools)?,
+        Command.Status { json, dir, log } => run_status(json, dir, log),
+        Command.Help => emit_ok(cli.help(cli_spec(), cli.ROOT_CMD, cli.HelpLevel.Long)),
+        Command.Version => emit_ok("blood-tools $VERSION\n"),
+    }
+}
+
+fn report_usage(move u: cli.Usage) -> u8 needs { std.sys.Stdio } {
+    let code: u8 = u.code
+    let text: str = cli.show(move u)
+    if code == 0 {
+        emit_ok(text)
+    } else {
+        std.sys.Stdio.eprintln(text.trim_end())
+        code
+    }
+}
+
+fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let parsed: Result<Command, cli.Usage> = try {
+        Result<Command, cli.Usage>.Ok { value: parse_cli(args)? }
+    } catch {
+        u => Result<Command, cli.Usage>.Err { error: u },
+    }
+    let cmd: Command = match parsed {
+        .Ok(c) => c,
+        .Err(u) => return report_usage(move u),
+    }
+    try { run_command(cmd)? } catch {
+        Fault.Usage { msg } => usage(msg),
+        Fault.Unknown { name } => unknown_tool(name),
+        Fault.Shell { name } => usage("init: unsupported shell '$name' (want zsh, bash or fish)"),
+    }
+}
+pub fn dispatch_raw(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args: Vec<str> = try { cli.decode_words(raw)? } catch {
+        err => return usage(err.message()),
+    }
+    dispatch(args)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        dispatch_raw(raw_args.view_of())
+    }
+}

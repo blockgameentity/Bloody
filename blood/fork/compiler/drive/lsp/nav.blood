@@ -1,0 +1,1500 @@
+/// Shared Surface AST type-annotation and lexical-scope navigation index for `blood lsp`.
+///
+/// Builds one sorted interval table (`LspDocNav`) per open document snapshot in a single walk
+/// over the document's parsed `blood.Surface`, resolving:
+/// - explicit type, trait, service, error, layer, bundle, and nominal-pattern references to
+///   indexed workspace and dependency definitions (`LspNavTarget.Def`), and
+/// - lexical parameter and local variable uses (including block/sequential shadowing,
+///   destructuring patterns, `for`/`match`/`try`/`catch`/`if is`/`while is`/closures/`loop`/
+///   comprehensions/layer state) to their exact declaration identifier spans (`LspNavTarget.Local`).
+namespace blood.drive;
+
+priv const LSP_NAV_MAX_DEPTH: u32 = 256u32
+
+/// Target resolved by `lsp_doc_nav_lookup` for `textDocument/definition` and `textDocument/hover`.
+@derive(Copy, Eq)
+priv enum LspNavTarget {
+    /// Jump to an indexed workspace/dependency definition (`be.defs[def_index]`).
+    Def { def_index: u64 }
+    /// Jump to a lexical parameter or local binding span within the same open snapshot.
+    Local { span: blood.lsp.ByteSpan }
+}
+
+/// One resolved navigable source span inside an open document snapshot.
+@derive(Copy, Eq)
+priv struct LspNavSpan {
+    span: blood.lsp.ByteSpan
+    target: LspNavTarget
+}
+
+@derive(Copy, Eq)
+priv enum LspFieldHeadKind {
+    Qualified
+    VariantOnly
+}
+
+/// One projection step from a `match`, `is`, or `let`-pattern scrutinee to a nested pattern.
+priv enum LspPatStep {
+    Tuple { index: u64 }
+    /// Field inside a struct or enum-variant pattern (`head` is the final segment of the enclosing
+    /// pattern path).
+    Field { head: str, field: str, head_kind: LspFieldHeadKind }
+}
+
+/// A leading-dot enum variant pattern (e.g. `.Leader`, `.Some(x)`) recorded during surface
+/// navigation so post-check enrichment can attach its resolved enum owner from `Check`'s `Cfg`.
+priv struct LspImplicitPat {
+    /// File-absolute byte span of the enclosing `match`, `is`, or `let`-pattern expression.
+    priv anchor: blood.lsp.ByteSpan
+    /// File-absolute byte span of the leading-dot variant head (e.g. `.Leader`, `.Some`).
+    priv span: blood.lsp.ByteSpan
+    /// Variant name without the leading dot.
+    priv variant: str
+    /// Projection path from `anchor`'s scrutinee to this pattern.
+    priv steps: Vec<LspPatStep>
+}
+
+/// Sorted interval table of explicit type and lexical-local navigation spans for one snapshot.
+priv struct LspDocNav {
+    spans: Vec<LspNavSpan> = []
+    max_hi: Vec<u64> = []
+    priv implicit_pats: Vec<LspImplicitPat> = []
+}
+
+/// Workspace/dependency type-name lookup table built alongside `be.defs` during `lsp_index_from_read`.
+///
+/// Mirrors `blood.resolve`'s visibility separation:
+/// - `by_pub`: public definitions keyed by qualified `display`.
+/// - `by_file_priv`: private definitions keyed by `"$rel\n$display"`, visible only in their declaring file.
+/// - `by_pkg_unqual_priv`: private definitions keyed by `"$pkg\n$ns\n$label"`, visible by unqualified short
+///   name across sibling files in the same package and namespace, never via qualified paths.
+priv struct LspTypeResolver {
+    by_pub: Map<str, u64> = Map.new()
+    by_file_priv: Map<str, u64> = Map.new()
+    by_pkg_unqual_priv: Map<str, u64> = Map.new()
+    tags: Map<u64, str> = Map.new()
+    prelude: Map<str, str> = Map.new()
+}
+
+/// File and package origin of a document being indexed for navigation.
+priv struct LspNavOrigin {
+    rel: str
+    pkg: str
+}
+
+/// Type-index registration record for one workspace or dependency definition.
+priv struct LspTypeEntry {
+    origin: LspNavOrigin
+    ns: str
+    label: str
+    display: str
+    tag: str
+    is_private: bool
+    def_index: u64
+}
+
+/// Lexical scope stack for parameter/local bindings and enclosing generic type parameters.
+priv struct LspNavCtx {
+    origin: LspNavOrigin
+    raw: Vec<u8>
+    priv resolver: view LspTypeResolver
+    /// In-scope `(name, binder_span)` stack; newest/innermost binding is last.
+    locals: Vec<(str, blood.lsp.ByteSpan)> = []
+    /// In-scope generic type parameter names shadowing module-level types.
+    type_params: Vec<str> = []
+    /// Resolved `Self` target inside `struct`/`enum`/`trait`/`impl`/companion declarations.
+    self_target: Option<u64> = .None
+    /// Written target path when inside an `impl` for a direct `.Path` type (for `Self.<suffix>` companion and variant pattern paths).
+    priv self_path: Option<str> = .None
+    /// File-absolute span of the enclosing `match`, `is`, or `let`-pattern being walked.
+    priv pat_anchor: Option<blood.lsp.ByteSpan> = .None
+    /// Active projection steps below `pat_anchor`'s scrutinee.
+    priv pat_steps: Vec<LspPatStep> = []
+    out: Vec<LspNavSpan> = []
+    priv implicit_pats: Vec<LspImplicitPat> = []
+}
+
+/// Whether `tag` names a definition valid in explicit type, trait, service, layer, bundle, or
+/// error positions.
+priv fn lsp_is_type_nav_tag(tag: str) -> bool {
+    tag == "struct"
+        || tag == "enum"
+        || tag == "refined"
+        || tag == "trait"
+        || tag == "service"
+        || tag == "layer"
+        || tag == "bundle"
+}
+
+priv fn lsp_type_resolver_new() -> LspTypeResolver {
+    LspTypeResolver { prelude: blood.resolve.std_prelude() }
+}
+
+priv fn lsp_type_resolver_add(mut r: LspTypeResolver, entry: LspTypeEntry) {
+    if !lsp_is_type_nav_tag(entry.tag) || entry.display.len() == 0u64 { return }
+    r.tags.insert(entry.def_index, entry.tag.clone())
+    if entry.is_private {
+        if entry.origin.rel.len() > 0u64 {
+            r.by_file_priv.insert("${entry.origin.rel}\n${entry.display}", entry.def_index)
+        }
+        if entry.origin.pkg.len() > 0u64 && entry.label.len() > 0u64 && !entry.label.contains(".") {
+            let unqual_k = "${entry.origin.pkg}\n${entry.ns}\n${entry.label}"
+            if !r.by_pkg_unqual_priv.contains_str(unqual_k) {
+                r.by_pkg_unqual_priv.insert(unqual_k, entry.def_index)
+            }
+        }
+    } else if !r.by_pub.contains_str(entry.display) {
+        r.by_pub.insert(entry.display.clone(), entry.def_index)
+    }
+}
+
+/// Probes only the declaring file's own private items and public definitions (never sibling-file
+/// `priv` items), matching Blood's qualified-name visibility rules.
+priv fn lsp_type_resolver_probe_qualified(r: LspTypeResolver, origin: LspNavOrigin, key: str) -> Option<u64> {
+    if origin.rel.len() > 0u64 {
+        if r.by_file_priv.get_cloned_str("${origin.rel}\n$key") is .Some(di) {
+            return .Some(di)
+        }
+    }
+    r.by_pub.get_cloned_str(key)
+}
+
+priv fn lsp_type_resolver_lookup_direct(r: LspTypeResolver, origin: LspNavOrigin, item_ns: str, name: str) -> Option<u64> {
+    if name.len() == 0u64 { return .None }
+    let abs_std = name.starts_with("std.")
+    if !name.contains(".") {
+        // Unqualified short name: declaring-file priv -> same-package same-namespace priv ->
+        // same-namespace pub -> root declaring-file priv -> root pub -> prelude.
+        if !abs_std {
+            let qual = blood.declared_join(item_ns, name)
+            if origin.rel.len() > 0u64 {
+                if r.by_file_priv.get_cloned_str("${origin.rel}\n$qual") is .Some(di) {
+                    return .Some(di)
+                }
+            }
+            if origin.pkg.len() > 0u64 {
+                if r.by_pkg_unqual_priv.get_cloned_str("${origin.pkg}\n$item_ns\n$name") is .Some(di) {
+                    return .Some(di)
+                }
+            }
+            if item_ns.len() > 0u64 {
+                if r.by_pub.get_cloned_str(qual) is .Some(di) {
+                    return .Some(di)
+                }
+            }
+        }
+        if lsp_type_resolver_probe_qualified(r, origin, name) is .Some(di) {
+            return .Some(di)
+        }
+        if !abs_std {
+            if r.prelude.get_cloned_str(name) is .Some(pkey) {
+                if r.by_pub.get_cloned_str(pkey) is .Some(di) {
+                    return .Some(di)
+                }
+            }
+        }
+        return .None
+    }
+    // Qualified name (`a.B`): sibling-file `priv` items are never visible by qualified path;
+    // only declaring-file `priv` and `pub` items match.
+    if !abs_std && item_ns.len() > 0u64 {
+        let qual = blood.declared_join(item_ns, name)
+        if lsp_type_resolver_probe_qualified(r, origin, qual) is .Some(di) {
+            return .Some(di)
+        }
+    }
+    if lsp_type_resolver_probe_qualified(r, origin, name) is .Some(di) {
+        return .Some(di)
+    }
+    if !abs_std {
+        if k2_first_dot(name) is .Some(dot_at) {
+            let head = name[0u64..dot_at]
+            let tail = name[dot_at + 1u64..name.len()]
+            if r.prelude.get_cloned_str(head) is .Some(pbase) {
+                if r.by_pub.get_cloned_str("$pbase.$tail") is .Some(di) {
+                    return .Some(di)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn k2_first_dot(s: str) -> Option<u64> {
+    let raw = std.bytes.of_str(s)
+    for i in 0u64..raw.len() {
+        if raw[i] == 46u8 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn lsp_last_segment(name: str) -> str {
+    match k2_last_dot(name) {
+        .Some(at) => if at + 1u64 < name.len() { name[at + 1u64..name.len()].clone() } else { "" }
+        .None => name.clone()
+    }
+}
+
+/// Resolves a written type/nominal path `name` in `(rel, item_ns)`, including `E.Variant`
+/// variant types/patterns pointing to their owning `enum`.
+priv fn lsp_type_resolver_resolve(r: LspTypeResolver, origin: LspNavOrigin, item_ns: str, name: str) -> Option<u64> {
+    if blood.find.is_builtin_type_name(name) { return .None }
+    if lsp_type_resolver_lookup_direct(r, origin, item_ns, name) is .Some(di) {
+        return .Some(di)
+    }
+    if k2_last_dot(name) is .Some(dot_at) && dot_at > 0u64 && dot_at + 1u64 < name.len() {
+        let owner = name[0u64..dot_at].clone()
+        let member = name[dot_at + 1u64..name.len()].clone()
+        if blood.resolve.nominal_spelling(lsp_last_segment(owner), member) {
+            if lsp_type_resolver_lookup_direct(r, origin, item_ns, owner) is .Some(di) {
+                if r.tags.get_view(di) is .Some(tag) && tag == "enum" {
+                    return .Some(di)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn lsp_nav_skip_ws_comments(raw: [u8], start: u64, limit: u64) -> u64 {
+    let p = start
+    while p < limit {
+        let b = raw[p]
+        if lsp_is_hspace(b) || b == 10u8 {
+            p += 1u64
+        } else if p + 1u64 < limit && b == 47u8 && raw[p + 1u64] == 47u8 {
+            p += 2u64
+            while p < limit && raw[p] != 10u8 { p += 1u64 }
+        } else if p + 1u64 < limit && b == 47u8 && raw[p + 1u64] == 42u8 {
+            p += 2u64
+            let depth: u64 = 1u64
+            while p + 1u64 < limit && depth > 0u64 {
+                if raw[p] == 47u8 && raw[p + 1u64] == 42u8 {
+                    depth += 1u64
+                    p += 2u64
+                } else if raw[p] == 42u8 && raw[p + 1u64] == 47u8 {
+                    depth -= 1u64
+                    p += 2u64
+                } else {
+                    p += 1u64
+                }
+            }
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn lsp_nav_match_kw(raw: [u8], pos: u64, limit: u64, kw: str) -> Option<u64> {
+    let kb = std.bytes.of_str(kw)
+    let m = kb.len()
+    if pos + m > limit { return .None }
+    for j in 0u64..m {
+        if raw[pos + j] != kb[j] { return .None }
+    }
+    if pos + m < limit && lsp_is_ident_byte(raw[pos + m]) { return .None }
+    .Some(pos + m)
+}
+
+priv fn lsp_nav_read_ident_span(raw: [u8], pos: u64, limit: u64) -> Option<blood.lsp.ByteSpan> {
+    let p = pos
+    if p + 2u64 <= limit && raw[p] == 114u8 && raw[p + 1u64] == 35u8 {
+        p += 2u64
+    }
+    let id_lo = p
+    while p < limit && lsp_is_ident_byte(raw[p]) {
+        p += 1u64
+    }
+    if p == id_lo { return .None }
+    .Some(blood.lsp.ByteSpan.new(pos, p))
+}
+
+priv fn lsp_nav_ident_matches(raw: [u8], span: blood.lsp.ByteSpan, name: str) -> bool {
+    let lo = span.lo
+    let hi = span.hi
+    if lo + 2u64 <= hi && raw[lo] == 114u8 && raw[lo + 1u64] == 35u8 {
+        lo += 2u64
+    }
+    let nb: [u8] = name
+    if hi - lo != nb.len() { return false }
+    for j in 0u64..nb.len() {
+        if raw[lo + j] != nb[j] { return false }
+    }
+    true
+}
+
+/// Extracts the exact identifier span of a `SurfaceParam` or `SurfaceClosureParam` binder,
+/// skipping any leading attributes and `mut`/`move` modifier keywords.
+priv fn lsp_nav_param_name_span(raw: [u8], span: blood.TextSpan, name: str) -> Option<blood.lsp.ByteSpan> {
+    if name.len() == 0u64 || name == "_" { return .None }
+    let lim = if span.hi.to_u64() < raw.len() { span.hi.to_u64() } else { raw.len() }
+    let p = span.lo.to_u64()
+    if p >= lim { return .None }
+    while p < lim {
+        p = lsp_nav_skip_ws_comments(raw, p, lim)
+        if p < lim && raw[p] == 64u8 {
+            p = lsp_skip_attr(raw, p, lim)
+        } else {
+            break
+        }
+    }
+    p = lsp_nav_skip_ws_comments(raw, p, lim)
+    if lsp_nav_match_kw(raw, p, lim, "mut") is .Some(next) {
+        p = lsp_nav_skip_ws_comments(raw, next, lim)
+    } else if lsp_nav_match_kw(raw, p, lim, "move") is .Some(next) {
+        p = lsp_nav_skip_ws_comments(raw, next, lim)
+    }
+    let id_sp = lsp_nav_read_ident_span(raw, p, lim) ?? return .None
+    if lsp_nav_ident_matches(raw, id_sp, name) { .Some(id_sp) } else { .None }
+}
+
+/// Extracts the exact identifier span of a written `let name ...` binding (returning `.None`
+/// for synthetic compiler-hoisted `Let` nodes that do not start with a `let` keyword).
+priv fn lsp_nav_let_binder_span(raw: [u8], span: blood.TextSpan, name: str) -> Option<blood.lsp.ByteSpan> {
+    if name.len() == 0u64 || name == "_" { return .None }
+    let lim = if span.hi.to_u64() < raw.len() { span.hi.to_u64() } else { raw.len() }
+    let p = lsp_nav_skip_ws_comments(raw, span.lo.to_u64(), lim)
+    let after_let = lsp_nav_match_kw(raw, p, lim, "let") ?? return .None
+    let q = lsp_nav_skip_ws_comments(raw, after_let, lim)
+    let id_sp = lsp_nav_read_ident_span(raw, q, lim) ?? return .None
+    if lsp_nav_ident_matches(raw, id_sp, name) { .Some(id_sp) } else { .None }
+}
+
+/// Clamps `span` to `raw` and skips leading whitespace, comments, and outer `(`.
+priv fn lsp_nav_strip_outer_parens(raw: [u8], span: blood.TextSpan) -> (u64, u64) {
+    let lim = if span.hi.to_u64() < raw.len() { span.hi.to_u64() } else { raw.len() }
+    let p = span.lo.to_u64()
+    while p < lim {
+        p = lsp_nav_skip_ws_comments(raw, p, lim)
+        if p < lim && raw[p] == '(' {
+            p += 1
+        } else {
+            break
+        }
+    }
+    (p, lim)
+}
+
+/// Extracts the exact dotted head span of a written type or nominal pattern path (stopping
+/// before `<...>` type arguments, `{...}` fields, or `(...)` payloads, and stripping outer `(`).
+priv fn lsp_nav_head_span(raw: [u8], span: blood.TextSpan) -> Option<blood.lsp.ByteSpan> {
+    let (p, lim) = lsp_nav_strip_outer_parens(raw, span)
+    if p >= lim { return .None }
+    let first = lsp_nav_read_ident_span(raw, p, lim) ?? return .None
+    let head_lo = first.lo
+    let head_hi = first.hi
+    p = first.hi
+    while p < lim {
+        let q = lsp_nav_skip_ws_comments(raw, p, lim)
+        if q < lim && raw[q] == '.' {
+            let r = lsp_nav_skip_ws_comments(raw, q + 1, lim)
+            if lsp_nav_read_ident_span(raw, r, lim) is .Some(seg) {
+                head_hi = seg.hi
+                p = seg.hi
+                continue
+            }
+        }
+        break
+    }
+    .Some(blood.lsp.ByteSpan.new(head_lo, head_hi))
+}
+
+/// Extracts the exact leading-dot variant head span (`.Variant`, stopping before `(` or `{`,
+/// and stripping outer `(`) for an implicit enum variant pattern.
+priv fn lsp_nav_implicit_head_span(raw: [u8], span: blood.TextSpan) -> Option<blood.lsp.ByteSpan> {
+    let (p, lim) = lsp_nav_strip_outer_parens(raw, span)
+    if p >= lim || raw[p] != '.' { return .None }
+    let head_lo = p
+    let r = lsp_nav_skip_ws_comments(raw, p + 1, lim)
+    let seg = lsp_nav_read_ident_span(raw, r, lim) ?? return .None
+    .Some(blood.lsp.ByteSpan.new(head_lo, seg.hi))
+}
+
+priv fn lsp_nav_bind_local(mut ctx: LspNavCtx, name: str, span: blood.lsp.ByteSpan) {
+    if name.len() == 0u64 || name == "_" || span.len() == 0u64 { return }
+    ctx.locals.push((name.clone(), span))
+}
+
+priv fn lsp_nav_truncate_locals(mut ctx: LspNavCtx, mark: u64) {
+    while ctx.locals.len() > mark {
+        let _ = ctx.locals.pop() ?? break
+    }
+}
+
+priv fn lsp_nav_truncate_type_params(mut ctx: LspNavCtx, mark: u64) {
+    while ctx.type_params.len() > mark {
+        let _ = ctx.type_params.pop() ?? break
+    }
+}
+
+priv fn lsp_nav_lookup_local(ctx: LspNavCtx, name: str) -> Option<blood.lsp.ByteSpan> {
+    let i = ctx.locals.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ctx.locals[i].0 == name {
+            return .Some(ctx.locals[i].1)
+        }
+    }
+    .None
+}
+
+priv fn lsp_nav_has_type_param(ctx: LspNavCtx, name: str) -> bool {
+    let i = ctx.type_params.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ctx.type_params[i] == name { return true }
+    }
+    false
+}
+
+priv fn lsp_nav_resolve_name(ctx: LspNavCtx, item_ns: str, name: str) -> Option<u64> {
+    if !name.contains(".") && lsp_nav_has_type_param(ctx, name) { return .None }
+    lsp_type_resolver_resolve(ctx.resolver, ctx.origin, item_ns, name)
+}
+
+priv fn lsp_nav_emit_target(mut ctx: LspNavCtx, target: Option<u64>, span: blood.TextSpan) {
+    if target is .Some(di) {
+        if lsp_nav_head_span(ctx.raw.view_of(), span) is .Some(hsp) {
+            ctx.out.push(LspNavSpan { span: hsp, target: .Def { def_index: di } })
+        }
+    }
+}
+
+priv fn lsp_nav_emit_type_path(mut ctx: LspNavCtx, item_ns: str, name: str, span: blood.TextSpan) {
+    if name.len() == 0 { return }
+    let target = if name == "Self" { ctx.self_target } else { lsp_nav_resolve_name(ctx, item_ns, name) }
+    lsp_nav_emit_target(mut ctx, target, span)
+}
+
+/// Emit a navigation span for a nominal pattern head, reusing `blood.resolve.pat_rewrite_self_head`
+/// to substitute `Self.<suffix>` against `ctx.self_path` before calling `lsp_type_resolver_resolve`
+/// (leaving type annotations such as `r#Self.Payload` literal). Bare `Self` retains pre-existing
+/// `ctx.self_target` resolution outside direct-`.Path` impls.
+priv fn lsp_nav_emit_pat_path(mut ctx: LspNavCtx, item_ns: str, name: str, span: blood.TextSpan) {
+    if name == "Self" {
+        lsp_nav_emit_type_path(mut ctx, item_ns, name, span)
+        return
+    }
+    let owner = if ctx.self_path is .Some(o) { o } else { "" }
+    match blood.resolve.pat_rewrite_self_head(name, owner) {
+        .Other => lsp_nav_emit_type_path(mut ctx, item_ns, name, span),
+        .OutsideImpl => (),
+        .Substituted(rewritten) => {
+            let target = lsp_type_resolver_resolve(ctx.resolver, ctx.origin, item_ns, rewritten)
+            lsp_nav_emit_target(mut ctx, target, span)
+        }
+    }
+}
+
+priv fn lsp_nav_walk_ty(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str, tid: blood.SurfaceTyId, depth: u32) {
+    if depth >= LSP_NAV_MAX_DEPTH { return }
+    let idx = blood.Ordinal.index(tid)
+    if idx >= surf.types.len() { return }
+    let node = surf.types[idx]
+    let next = depth + 1u32
+    match node.kind {
+        .Unit | .Simd { .. } => ()
+        .Path { name, args } => {
+            lsp_nav_emit_type_path(mut ctx, item_ns, name, node.span)
+            for a in args {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, a, next)
+            }
+        }
+        .Slice { elem } | .Buf { elem } | .Array { elem, .. } | .View { elem } => {
+            lsp_nav_walk_ty(mut ctx, surf, item_ns, elem, next)
+        }
+        .Any { ty } => lsp_nav_walk_ty(mut ctx, surf, item_ns, ty, next)
+        .Tuple { items } => {
+            for t in items {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, t, next)
+            }
+        }
+        .Fn { params, ret } => {
+            for p in params {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, p.ty, next)
+            }
+            if ret is .Some(r) {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, r, next)
+            }
+        }
+        .Closure { params, ret, .. } => {
+            for p in params {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, p.ty, next)
+            }
+            if ret is .Some(r) {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, r, next)
+            }
+        }
+        .Splice { expr } => lsp_nav_walk_expr(mut ctx, surf, item_ns, expr, next)
+    }
+}
+
+priv fn lsp_nav_push_generics(mut ctx: LspNavCtx, generics: Vec<blood.SurfaceGeneric>) {
+    for g in generics {
+        if g.name.len() > 0 {
+            ctx.type_params.push(g.name.clone())
+        }
+    }
+}
+
+priv fn lsp_nav_walk_generic_bounds(
+    mut ctx: LspNavCtx,
+    surf: blood.Surface,
+    item_ns: str,
+    generics: Vec<blood.SurfaceGeneric>,
+    depth: u32,
+) {
+    for g in generics {
+        for b in g.bounds {
+            lsp_nav_walk_ty(mut ctx, surf, item_ns, b, depth)
+        }
+        for r in g.relaxed {
+            lsp_nav_walk_ty(mut ctx, surf, item_ns, r, depth)
+        }
+        if g.default is .Some(d) {
+            lsp_nav_walk_ty(mut ctx, surf, item_ns, d, depth)
+        }
+    }
+}
+
+priv fn lsp_nav_walk_generics(
+    mut ctx: LspNavCtx,
+    surf: blood.Surface,
+    item_ns: str,
+    generics: Vec<blood.SurfaceGeneric>,
+    depth: u32,
+) {
+    lsp_nav_push_generics(mut ctx, generics)
+    lsp_nav_walk_generic_bounds(mut ctx, surf, item_ns, generics, depth)
+}
+
+priv fn lsp_nav_walk_impl_header(
+    mut ctx: LspNavCtx,
+    surf: blood.Surface,
+    item_ns: str,
+    generics: Vec<blood.SurfaceGeneric>,
+    trait_ty: blood.SurfaceTyId,
+    for_ty: blood.SurfaceTyId,
+    depth: u32,
+) {
+    lsp_nav_push_generics(mut ctx, generics)
+    let self_target = lsp_nav_resolve_type_head(ctx, surf, item_ns, for_ty)
+    let for_idx = blood.Ordinal.index(for_ty)
+    let self_path: Option<str> = if self_target is .Some(_) && for_idx < surf.types.len() {
+        if surf.types[for_idx].kind is .Path { name, .. } { .Some(name.clone()) } else { .None }
+    } else {
+        .None
+    }
+    ctx.self_target = self_target
+    ctx.self_path = self_path.clone()
+    lsp_nav_walk_generic_bounds(mut ctx, surf, item_ns, generics, depth)
+    lsp_nav_walk_ty(mut ctx, surf, item_ns, trait_ty, depth)
+    ctx.self_target = .None
+    ctx.self_path = .None
+    lsp_nav_walk_ty(mut ctx, surf, item_ns, for_ty, depth)
+    ctx.self_target = self_target
+    ctx.self_path = move self_path
+}
+
+priv fn lsp_nav_walk_fails_row(
+    mut ctx: LspNavCtx,
+    surf: blood.Surface,
+    item_ns: str,
+    fails_row: blood.FailsRow,
+    depth: u32,
+) {
+    match fails_row {
+        .None => ()
+        .Declared { errors } | .Forwarded { errors } => {
+            for e in errors {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, e, depth)
+            }
+        }
+    }
+}
+
+priv fn lsp_nav_walk_pat(
+    mut ctx: LspNavCtx,
+    surf: blood.Surface,
+    item_ns: str,
+    pid: blood.SurfacePatId,
+    is_test: bool,
+    bind_locals: bool,
+    emit_heads: bool,
+    depth: u32,
+) {
+    if depth >= LSP_NAV_MAX_DEPTH { return }
+    let idx = blood.Ordinal.index(pid)
+    if idx >= surf.pats.len() { return }
+    let pat = surf.pats[idx]
+    let next = depth + 1u32
+    match pat.kind {
+        .Wildcard | .Lit { .. } => ()
+        .Name { path } => {
+            if !path.contains(".") {
+                if is_test && blood.pat_bare_name(path) {
+                    if emit_heads {
+                        lsp_nav_emit_pat_path(mut ctx, item_ns, path, pat.span)
+                    }
+                } else if bind_locals {
+                    let sp = lsp_nav_head_span(ctx.raw.view_of(), pat.span)
+                        ?? blood.lsp.ByteSpan.new(pat.span.lo.to_u64(), pat.span.hi.to_u64())
+                    lsp_nav_bind_local(mut ctx, path, sp)
+                }
+            } else if emit_heads {
+                lsp_nav_emit_pat_path(mut ctx, item_ns, path, pat.span)
+            }
+        }
+        .Variant { path, fields, .. } => {
+            let leading = path.starts_with(".")
+            if emit_heads {
+                if !leading && !blood.resolve.pat_bare_positional(path, fields) {
+                    lsp_nav_emit_pat_path(mut ctx, item_ns, path, pat.span)
+                } else if leading && is_test {
+                    if ctx.pat_anchor is .Some(anchor) {
+                        let vname = path[1..path.len()]
+                        if vname.len() > 0 && !vname.contains(".") {
+                            let raw_v = ctx.raw.view_of()
+                            if lsp_nav_implicit_head_span(raw_v, pat.span) is .Some(hsp) {
+                                ctx.implicit_pats.push(LspImplicitPat {
+                                    anchor,
+                                    span: hsp,
+                                    variant: vname.clone(),
+                                    steps: ctx.pat_steps.clone(),
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            if fields.len() > 0 && emit_heads && ctx.pat_anchor is .Some(_) {
+                // `k2_last_dot` ignores index-0 dots, so strip a leading `.` first.
+                let seg = lsp_last_segment(path)
+                let head = if leading && seg.starts_with(".") {
+                    seg[1..seg.len()].clone()
+                } else {
+                    seg.clone()
+                }
+                let step_mark = ctx.pat_steps.len()
+                for f in fields {
+                    ctx.pat_steps.push(.Field {
+                        head: head.clone(),
+                        field: f.name.clone(),
+                        head_kind: if leading { .VariantOnly } else { .Qualified },
+                    })
+                    lsp_nav_walk_pat(
+                        mut ctx, surf, item_ns, f.pat, is_test && !f.shorthand, bind_locals, emit_heads, next,
+                    )
+                    ctx.pat_steps.truncate(step_mark)
+                }
+            } else {
+                for f in fields {
+                    lsp_nav_walk_pat(
+                        mut ctx, surf, item_ns, f.pat, is_test && !f.shorthand, bind_locals, emit_heads, next,
+                    )
+                }
+            }
+        }
+        .Tuple { items } => {
+            if items.len() > 0 && emit_heads && ctx.pat_anchor is .Some(_) {
+                let step_mark = ctx.pat_steps.len()
+                for i in 0..items.len() {
+                    ctx.pat_steps.push(.Tuple { index: i })
+                    lsp_nav_walk_pat(
+                        mut ctx, surf, item_ns, items[i], is_test, bind_locals, emit_heads, next,
+                    )
+                    ctx.pat_steps.truncate(step_mark)
+                }
+            } else {
+                for it in items {
+                    lsp_nav_walk_pat(
+                        mut ctx, surf, item_ns, it, is_test, bind_locals, emit_heads, next,
+                    )
+                }
+            }
+        }
+        .Or { alts } => {
+            for k in 0u64..alts.len() {
+                lsp_nav_walk_pat(mut ctx, surf, item_ns, alts[k], is_test, bind_locals && k == 0u64, emit_heads, next)
+            }
+        }
+        .Splice { expr } => {
+            if emit_heads {
+                let scope = lsp_nav_push_pat_scope(mut ctx, .None)
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, expr, next)
+                lsp_nav_pop_pat_scope(mut ctx, move scope)
+            }
+        }
+        .QuoteVariant { owner, variant, fields, .. } => {
+            let scope = lsp_nav_push_pat_scope(mut ctx, .None)
+            if emit_heads {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, owner, next)
+                if variant is .Some(v) {
+                    lsp_nav_walk_expr(mut ctx, surf, item_ns, v, next)
+                }
+            }
+            for f in fields {
+                lsp_nav_walk_pat(mut ctx, surf, item_ns, f.pat, is_test && !f.shorthand, bind_locals, emit_heads, next)
+            }
+            lsp_nav_pop_pat_scope(mut ctx, move scope)
+        }
+    }
+}
+
+/// Binds `is`-pattern locals exported on the true edge of `cond` (`Is` and `&&`), matching
+/// `blood.resolve.condition_walk`.
+priv fn lsp_nav_bind_cond_true(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str, eid: blood.SurfaceExprId, depth: u32) {
+    if depth >= LSP_NAV_MAX_DEPTH { return }
+    let cap = LSP_NAV_MAX_DEPTH.to_u64()
+    let idx = blood.resolve.peel_single_block(surf, eid, cap).index()
+    if idx >= surf.exprs.len() { return }
+    let next = depth + 1u32
+    match surf.exprs[idx].kind {
+        .Is { pat, .. } => lsp_nav_walk_pat(mut ctx, surf, item_ns, pat, true, true, false, next)
+        .Binary { op: std.meta.BinOp.And, lhs, rhs } => {
+            lsp_nav_bind_cond_true(mut ctx, surf, item_ns, lhs, next)
+            lsp_nav_bind_cond_true(mut ctx, surf, item_ns, rhs, next)
+        }
+        _ => ()
+    }
+}
+
+/// Binds `is`-pattern locals exported on the false edge of `lhs` in `lhs || rhs` (`!(e is P)` and
+/// nested `||`), matching `blood.resolve.condition_or_scope`.
+priv fn lsp_nav_bind_cond_or(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str, eid: blood.SurfaceExprId, depth: u32) {
+    if depth >= LSP_NAV_MAX_DEPTH { return }
+    let cap = LSP_NAV_MAX_DEPTH.to_u64()
+    let idx = blood.resolve.peel_single_block(surf, eid, cap).index()
+    if idx >= surf.exprs.len() { return }
+    let next = depth + 1u32
+    match surf.exprs[idx].kind {
+        .Unary { op: std.meta.UnOp.Not, operand } => {
+            let oidx = blood.resolve.peel_single_block(surf, operand, cap).index()
+            if oidx < surf.exprs.len() && surf.exprs[oidx].kind is .Is { pat, .. } {
+                lsp_nav_walk_pat(mut ctx, surf, item_ns, pat, true, true, false, next)
+            }
+        }
+        .Binary { op: std.meta.BinOp.Or, lhs, rhs } => {
+            lsp_nav_bind_cond_or(mut ctx, surf, item_ns, lhs, next)
+            lsp_nav_bind_cond_or(mut ctx, surf, item_ns, rhs, next)
+        }
+        _ => ()
+    }
+}
+
+priv struct LspPatScope {
+    priv anchor: Option<blood.lsp.ByteSpan>
+    priv steps: Vec<LspPatStep>
+}
+
+priv fn lsp_nav_push_pat_scope(
+    mut ctx: LspNavCtx,
+    anchor: Option<blood.lsp.ByteSpan>,
+) -> LspPatScope {
+    let prev = LspPatScope {
+        anchor: ctx.pat_anchor,
+        steps: std.mem.take(mut ctx.pat_steps),
+    }
+    ctx.pat_anchor = anchor
+    prev
+}
+
+priv fn lsp_nav_pop_pat_scope(mut ctx: LspNavCtx, move scope: LspPatScope) {
+    ctx.pat_anchor = scope.anchor
+    ctx.pat_steps = move scope.steps
+}
+
+priv fn lsp_nav_walk_arms(
+    mut ctx: LspNavCtx,
+    surf: blood.Surface,
+    item_ns: str,
+    arms: Vec<blood.SurfaceArm>,
+    pat_anchor: Option<blood.lsp.ByteSpan>,
+    depth: u32,
+) {
+    for arm in arms {
+        let mark = ctx.locals.len()
+        let scope = lsp_nav_push_pat_scope(mut ctx, pat_anchor)
+        lsp_nav_walk_pat(mut ctx, surf, item_ns, arm.pat, true, true, true, depth)
+        lsp_nav_pop_pat_scope(mut ctx, move scope)
+        if arm.guard is .Some(g) {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, g, depth)
+        }
+        lsp_nav_walk_expr(mut ctx, surf, item_ns, arm.body, depth)
+        lsp_nav_truncate_locals(mut ctx, mark)
+    }
+}
+
+priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str, eid: blood.SurfaceExprId, depth: u32) {
+    if depth >= LSP_NAV_MAX_DEPTH { return }
+    let chain_mark = ctx.locals.len()
+    let cur = eid
+    let steps: u64 = 0u64
+    let max_steps = surf.exprs.len()
+    loop {
+        let idx = blood.Ordinal.index(cur)
+        if idx >= max_steps || steps >= max_steps { break }
+        steps += 1u64
+        let expr = surf.exprs[idx]
+        let next = depth + 1u32
+        match expr.kind {
+        .Lit { .. } | .Pinned { .. } | .ImplicitVariant { .. } => ()
+        .Path { name } => {
+            if lsp_nav_lookup_local(ctx, name) is .Some(def_sp) {
+                let use_sp = blood.lsp.ByteSpan.new(expr.span.lo.to_u64(), expr.span.hi.to_u64())
+                if use_sp.len() > 0u64 {
+                    ctx.out.push(LspNavSpan { span: use_sp, target: .Local { span: def_sp } })
+                }
+            }
+        }
+        .Format { parts, .. } => {
+            for part in parts {
+                if part is .Hole { expr: he } {
+                    lsp_nav_walk_expr(mut ctx, surf, item_ns, he, next)
+                }
+            }
+        }
+        .TaggedFormat { tag, parts, .. } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, tag, next)
+            for part in parts {
+                if part is .Hole { expr: he } {
+                    lsp_nav_walk_expr(mut ctx, surf, item_ns, he, next)
+                }
+            }
+        }
+        .Unary { operand, .. } | .Propagate { operand } | .TryResult { operand } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, operand, next)
+        }
+        .Fail { value } | .Move { value } | .Repeat { value, .. } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, value, next)
+        }
+        .Assert { cond } => lsp_nav_walk_expr(mut ctx, surf, item_ns, cond, next)
+        .Fork { body } | .Scope { body, .. } | .Quote { body } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, body, next)
+        }
+        .Splice { expr: se } | .SpliceList { expr: se } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, se, next)
+        }
+        .Return { value } | .Break { value } => {
+            if value is .Some(v) {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, v, next)
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, lhs, next)
+            match op {
+                std.meta.BinOp.And => {
+                    let mark = ctx.locals.len()
+                    lsp_nav_bind_cond_true(mut ctx, surf, item_ns, lhs, next)
+                    lsp_nav_walk_expr(mut ctx, surf, item_ns, rhs, next)
+                    lsp_nav_truncate_locals(mut ctx, mark)
+                }
+                std.meta.BinOp.Or => {
+                    let mark = ctx.locals.len()
+                    lsp_nav_bind_cond_or(mut ctx, surf, item_ns, lhs, next)
+                    lsp_nav_walk_expr(mut ctx, surf, item_ns, rhs, next)
+                    lsp_nav_truncate_locals(mut ctx, mark)
+                }
+                _ => lsp_nav_walk_expr(mut ctx, surf, item_ns, rhs, next)
+            }
+        }
+        .Field { base, .. } => {
+            // Walk only `base`; never resolve the field name against lexical locals.
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, base, next)
+        }
+        .Call { callee, type_args, args } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, callee, next)
+            for t in type_args {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, t, next)
+            }
+            for a in args {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, a.value, next)
+            }
+        }
+        .DotCall { recv, type_args, args, .. } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, recv, next)
+            for t in type_args {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, t, next)
+            }
+            for a in args {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, a.value, next)
+            }
+        }
+        .Applied { base, type_args } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, base, next)
+            for t in type_args {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, t, next)
+            }
+        }
+        .Index { base, index } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, base, next)
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, index, next)
+        }
+        .ByteSlice { base, lo, hi } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, base, next)
+            if lo is .Some(l) { lsp_nav_walk_expr(mut ctx, surf, item_ns, l, next) }
+            if hi is .Some(h) { lsp_nav_walk_expr(mut ctx, surf, item_ns, h, next) }
+        }
+        .Is { value, pat } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, value, next)
+            let anchor = blood.lsp.ByteSpan.new(expr.span.lo.to_u64(), expr.span.hi.to_u64())
+            let scope = lsp_nav_push_pat_scope(mut ctx, .Some(anchor))
+            lsp_nav_walk_pat(mut ctx, surf, item_ns, pat, true, false, true, next)
+            lsp_nav_pop_pat_scope(mut ctx, move scope)
+        }
+        .Closure { params, ret, body } => {
+            for p in params {
+                if p.ty is .Some(t) {
+                    lsp_nav_walk_ty(mut ctx, surf, item_ns, t, next)
+                }
+            }
+            if ret is .Some(r) {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, r, next)
+            }
+            let mark = ctx.locals.len()
+            for p in params {
+                if lsp_nav_param_name_span(ctx.raw.view_of(), p.span, p.name) is .Some(sp) {
+                    lsp_nav_bind_local(mut ctx, p.name, sp)
+                }
+            }
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, body, next)
+            lsp_nav_truncate_locals(mut ctx, mark)
+        }
+        .Provide { items, body } => {
+            for it in items {
+                let vi = blood.Ordinal.index(it.value)
+                if vi < surf.exprs.len() && surf.exprs[vi].kind is .Assign { place, value } {
+                    let pi = blood.Ordinal.index(place)
+                    if pi < surf.exprs.len() && blood.resolve.segments(surf, place) is .Some(parts) {
+                        let name = std.text.join(parts, ".")
+                        // `control_providers` looks up the LHS service in an empty scope (no locals
+                        // or type params) and requires a direct item definition.
+                        let target = lsp_type_resolver_lookup_direct(ctx.resolver, ctx.origin, item_ns, name)
+                        lsp_nav_emit_target(mut ctx, target, surf.exprs[pi].span)
+                    } else {
+                        lsp_nav_walk_expr(mut ctx, surf, item_ns, place, next)
+                    }
+                    lsp_nav_walk_expr(mut ctx, surf, item_ns, value, next)
+                } else {
+                    lsp_nav_walk_expr(mut ctx, surf, item_ns, it.value, next)
+                }
+            }
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, body, next)
+        }
+        .Hole { ty, .. } => {
+            if ty is .Some(t) {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, t, next)
+            }
+        }
+        .QuoteRecord { head, fields } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, head, next)
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, fields, next)
+        }
+        .SpliceField { base, name } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, base, next)
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, name, next)
+        }
+        .QuoteMatch { scrutinee, arms } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, scrutinee, next)
+            for qa in arms {
+                match qa {
+                    .Arm { arm } => {
+                        let mark = ctx.locals.len()
+                        lsp_nav_walk_pat(mut ctx, surf, item_ns, arm.pat, true, true, true, next)
+                        if arm.guard is .Some(g) { lsp_nav_walk_expr(mut ctx, surf, item_ns, g, next) }
+                        lsp_nav_walk_expr(mut ctx, surf, item_ns, arm.body, next)
+                        lsp_nav_truncate_locals(mut ctx, mark)
+                    }
+                    .Splice { expr: se } => lsp_nav_walk_expr(mut ctx, surf, item_ns, se, next)
+                }
+            }
+        }
+        .Construct { head, fields, update } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, head, next)
+            for f in fields {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, f.value, next)
+            }
+            if update is .Some(u) {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, u, next)
+            }
+        }
+        .Default { operand, fallback } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, operand, next)
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, fallback, next)
+        }
+        .Assign { place, value } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, place, next)
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, value, next)
+        }
+        .List { items } | .Tuple { items } => {
+            for it in items {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, it, next)
+            }
+        }
+        .All { arms } | .Race { arms, .. } => {
+            for arm in arms {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, arm, next)
+            }
+        }
+        .Recur { args } => {
+            for a in args {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, a, next)
+            }
+        }
+        .Defer { action, body } | .Errdefer { action, body } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, action, next)
+            cur = body
+            continue
+        }
+        .WithTimeout { duration, body } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, duration, next)
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, body, next)
+        }
+        .Let { name, ty, value, body } => {
+            if ty is .Some(t) {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, t, next)
+            }
+            // Walk RHS before binding `name` so `let x = x + 1` resolves RHS `x` to the prior `x`.
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, value, next)
+            if lsp_nav_let_binder_span(ctx.raw.view_of(), expr.span, name) is .Some(sp) {
+                lsp_nav_bind_local(mut ctx, name, sp)
+            }
+            cur = body
+            continue
+        }
+        .LetPat { pat, ty, value, otherwise, body } => {
+            if ty is .Some(t) {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, t, next)
+            }
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, value, next)
+            if otherwise is .Some(o) {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, o, next)
+            }
+            let anchor = blood.lsp.ByteSpan.new(expr.span.lo.to_u64(), expr.span.hi.to_u64())
+            let scope = lsp_nav_push_pat_scope(mut ctx, .Some(anchor))
+            lsp_nav_walk_pat(mut ctx, surf, item_ns, pat, true, true, true, next)
+            lsp_nav_pop_pat_scope(mut ctx, move scope)
+            cur = body
+            continue
+        }
+        .Block { stmts, tail } => {
+            for st in stmts {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, st, next)
+            }
+            if tail is .Some(t) {
+                cur = t
+                continue
+            }
+        }
+        .If { cond, then_branch, else_branch } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, cond, next)
+            let mark = ctx.locals.len()
+            lsp_nav_bind_cond_true(mut ctx, surf, item_ns, cond, next)
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, then_branch, next)
+            lsp_nav_truncate_locals(mut ctx, mark)
+            if else_branch is .Some(eb) {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, eb, next)
+            }
+        }
+        .While { cond, body } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, cond, next)
+            let mark = ctx.locals.len()
+            lsp_nav_bind_cond_true(mut ctx, surf, item_ns, cond, next)
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, body, next)
+            lsp_nav_truncate_locals(mut ctx, mark)
+        }
+        .Match { scrutinee, arms } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, scrutinee, next)
+            let anchor = blood.lsp.ByteSpan.new(expr.span.lo.to_u64(), expr.span.hi.to_u64())
+            lsp_nav_walk_arms(mut ctx, surf, item_ns, arms, .Some(anchor), next)
+        }
+        .Try { body, arms, .. } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, body, next)
+            lsp_nav_walk_arms(mut ctx, surf, item_ns, arms, .None, next)
+        }
+        .For { pat, ty, start, end, body, otherwise, .. } => {
+            if ty is .Some(t) {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, t, next)
+            }
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, start, next)
+            if end is .Some(e) {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, e, next)
+            }
+            if otherwise is .Some(o) {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, o, next)
+            }
+            let mark = ctx.locals.len()
+            lsp_nav_walk_pat(mut ctx, surf, item_ns, pat, false, true, true, next)
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, body, next)
+            lsp_nav_truncate_locals(mut ctx, mark)
+        }
+        .Comprehension { item, pat, ty, source, end, filter, .. } => {
+            if ty is .Some(t) {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, t, next)
+            }
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, source, next)
+            if end is .Some(e) {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, e, next)
+            }
+            let mark = ctx.locals.len()
+            lsp_nav_walk_pat(mut ctx, surf, item_ns, pat, false, true, true, next)
+            if filter is .Some(f) {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, f, next)
+                lsp_nav_bind_cond_true(mut ctx, surf, item_ns, f, next)
+            }
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, item, next)
+            lsp_nav_truncate_locals(mut ctx, mark)
+        }
+        .TailLoop { init, body } => {
+            let search_lo = expr.span.lo.to_u64()
+            let bound_inits: Vec<(str, blood.lsp.ByteSpan)> = []
+            for entry in init {
+                let hi_bound: u64 = match entry.ty {
+                    .Some(t) => {
+                        lsp_nav_walk_ty(mut ctx, surf, item_ns, t, next)
+                        let ti = blood.Ordinal.index(t)
+                        if ti < surf.types.len() { surf.types[ti].span.lo.to_u64() } else { search_lo }
+                    }
+                    .None => {
+                        let vi = blood.Ordinal.index(entry.value)
+                        if vi < surf.exprs.len() { surf.exprs[vi].span.lo.to_u64() } else { search_lo }
+                    }
+                }
+                if entry.name.len() > 0u64 && entry.name != "_" && hi_bound > search_lo && hi_bound <= ctx.raw.len() {
+                    if lsp_find_last_ident(ctx.raw.view_of(), entry.name, search_lo, hi_bound) is .Some(sp) {
+                        bound_inits.push((entry.name.clone(), sp))
+                    }
+                }
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, entry.value, next)
+                let vi = blood.Ordinal.index(entry.value)
+                if vi < surf.exprs.len() {
+                    search_lo = surf.exprs[vi].span.hi.to_u64()
+                }
+            }
+            let mark = ctx.locals.len()
+            for bi in bound_inits {
+                lsp_nav_bind_local(mut ctx, bi.0, bi.1)
+            }
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, body, next)
+            lsp_nav_truncate_locals(mut ctx, mark)
+        }
+        }
+        break
+    }
+    lsp_nav_truncate_locals(mut ctx, chain_mark)
+}
+
+priv fn lsp_nav_resolve_type_head(ctx: LspNavCtx, surf: blood.Surface, item_ns: str, tid: blood.SurfaceTyId) -> Option<u64> {
+    let idx = blood.Ordinal.index(tid)
+    if idx >= surf.types.len() { return .None }
+    match surf.types[idx].kind {
+        .Path { name, .. } => lsp_nav_resolve_name(ctx, item_ns, name)
+        .View { elem } => lsp_nav_resolve_type_head(ctx, surf, item_ns, elem)
+        _ => .None
+    }
+}
+
+priv fn lsp_nav_walk_params(
+    mut ctx: LspNavCtx,
+    surf: blood.Surface,
+    item_ns: str,
+    params: Vec<blood.SurfaceParam>,
+    depth: u32,
+) {
+    for p in params {
+        lsp_nav_walk_ty(mut ctx, surf, item_ns, p.ty, depth)
+        if p.default is .Some(def_e) {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, def_e, depth)
+        }
+    }
+}
+
+priv fn lsp_nav_bind_params(mut ctx: LspNavCtx, params: Vec<blood.SurfaceParam>) {
+    for p in params {
+        if lsp_nav_param_name_span(ctx.raw.view_of(), p.span, p.name) is .Some(sp) {
+            lsp_nav_bind_local(mut ctx, p.name, sp)
+        }
+    }
+}
+
+priv fn lsp_nav_walk_item(
+    mut ctx: LspNavCtx,
+    surf: blood.Surface,
+    parent_ns: str,
+    item: blood.SurfaceItem,
+    is_member: bool,
+    depth: u32,
+) {
+    if depth >= LSP_NAV_MAX_DEPTH { return }
+    let item_ns = if item.ns.len() > 0u64 { item.ns } else { parent_ns }
+    let next = depth + 1u32
+    let tp_mark = ctx.type_params.len()
+    let prev_self = ctx.self_target
+    let prev_self_path = ctx.self_path.clone()
+    if !is_member {
+        // Set `Self` for top-level nominal items and dotted companion functions (`Item.get`).
+        ctx.self_path = .None
+        if blood.is_companion_owner_decl(item.kind) && item.name.len() > 0u64 {
+            ctx.self_target = lsp_type_resolver_lookup_direct(ctx.resolver, ctx.origin, item_ns, item.name)
+        } else if k2_last_dot(item.name) is .Some(dot_at) && dot_at > 0u64 {
+            let owner = item.name[0u64..dot_at]
+            ctx.self_target = lsp_type_resolver_lookup_direct(ctx.resolver, ctx.origin, item_ns, owner)
+        } else {
+            ctx.self_target = .None
+        }
+    }
+    lsp_nav_walk_generics(mut ctx, surf, item_ns, item.generics, next)
+    match item.kind {
+        .Fn { generics, params, ret, needs_row, fails_row, body } => {
+            lsp_nav_walk_generics(mut ctx, surf, item_ns, generics, next)
+            lsp_nav_walk_params(mut ctx, surf, item_ns, params, next)
+            if ret is .Some(r) { lsp_nav_walk_ty(mut ctx, surf, item_ns, r, next) }
+            if needs_row is .Some(needs_tys) {
+                for nt in needs_tys { lsp_nav_walk_ty(mut ctx, surf, item_ns, nt, next) }
+            }
+            lsp_nav_walk_fails_row(mut ctx, surf, item_ns, fails_row, next)
+            let loc_mark = ctx.locals.len()
+            lsp_nav_bind_params(mut ctx, params)
+            for c in item.contracts {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, c.cond, next)
+            }
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, body, next)
+            lsp_nav_truncate_locals(mut ctx, loc_mark)
+        }
+        .Sig { generics, params, ret, needs_row, fails_row } => {
+            lsp_nav_walk_generics(mut ctx, surf, item_ns, generics, next)
+            lsp_nav_walk_params(mut ctx, surf, item_ns, params, next)
+            if ret is .Some(r) { lsp_nav_walk_ty(mut ctx, surf, item_ns, r, next) }
+            if needs_row is .Some(needs_tys) {
+                for nt in needs_tys { lsp_nav_walk_ty(mut ctx, surf, item_ns, nt, next) }
+            }
+            lsp_nav_walk_fails_row(mut ctx, surf, item_ns, fails_row, next)
+            let loc_mark = ctx.locals.len()
+            lsp_nav_bind_params(mut ctx, params)
+            for c in item.contracts {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, c.cond, next)
+            }
+            lsp_nav_truncate_locals(mut ctx, loc_mark)
+        }
+        .Struct { fields } => {
+            for f in fields {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, f.ty, next)
+                if f.default is .Some(de) { lsp_nav_walk_expr(mut ctx, surf, item_ns, de, next) }
+            }
+        }
+        .Enum { variants } => {
+            for v in variants {
+                for f in v.fields {
+                    lsp_nav_walk_ty(mut ctx, surf, item_ns, f.ty, next)
+                    if f.default is .Some(de) { lsp_nav_walk_expr(mut ctx, surf, item_ns, de, next) }
+                }
+            }
+        }
+        .Const { ty, value } => {
+            lsp_nav_walk_ty(mut ctx, surf, item_ns, ty, next)
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, value, next)
+        }
+        .Test { params, body, guard, .. } => {
+            lsp_nav_walk_params(mut ctx, surf, item_ns, params, next)
+            let loc_mark = ctx.locals.len()
+            lsp_nav_bind_params(mut ctx, params)
+            if guard is .Some(g) { lsp_nav_walk_expr(mut ctx, surf, item_ns, g, next) }
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, body, next)
+            lsp_nav_truncate_locals(mut ctx, loc_mark)
+        }
+        .Trait { generics, members } => {
+            lsp_nav_walk_generics(mut ctx, surf, item_ns, generics, next)
+            for mid in members {
+                let mi = blood.Ordinal.index(mid)
+                if mi < surf.members.len() {
+                    lsp_nav_walk_item(mut ctx, surf, item_ns, surf.members[mi], true, next)
+                }
+            }
+        }
+        .Service { members, default_layer, .. } => {
+            if default_layer is .Some(dl) {
+                lsp_nav_walk_ty(mut ctx, surf, item_ns, dl, next)
+            }
+            for mid in members {
+                let mi = blood.Ordinal.index(mid)
+                if mi < surf.members.len() {
+                    lsp_nav_walk_item(mut ctx, surf, item_ns, surf.members[mi], true, next)
+                }
+            }
+        }
+        .Layer { params, services, needs_row, fails_row, members, .. } => {
+            lsp_nav_walk_params(mut ctx, surf, item_ns, params, next)
+            for sv in services { lsp_nav_walk_ty(mut ctx, surf, item_ns, sv, next) }
+            if needs_row is .Some(needs_tys) {
+                for nt in needs_tys { lsp_nav_walk_ty(mut ctx, surf, item_ns, nt, next) }
+            }
+            lsp_nav_walk_fails_row(mut ctx, surf, item_ns, fails_row, next)
+            let loc_mark = ctx.locals.len()
+            lsp_nav_bind_params(mut ctx, params)
+            let op_members: Vec<blood.SurfaceMemberId> = []
+            for mid in members {
+                let mi = blood.Ordinal.index(mid)
+                if mi < surf.members.len() {
+                    let mem = surf.members[mi]
+                    match mem.kind {
+                        .LayerLet { ty, value } => {
+                            lsp_nav_walk_ty(mut ctx, surf, item_ns, ty, next)
+                            lsp_nav_walk_expr(mut ctx, surf, item_ns, value, next)
+                            let sp = blood.lsp.ByteSpan.new(mem.name_span.lo.to_u64(), mem.name_span.hi.to_u64())
+                            lsp_nav_bind_local(mut ctx, mem.name, sp)
+                        }
+                        .Cleanup { action, .. } => {
+                            lsp_nav_walk_expr(mut ctx, surf, item_ns, action, next)
+                        }
+                        _ => op_members.push(mid)
+                    }
+                }
+            }
+            for mid in op_members {
+                lsp_nav_walk_item(mut ctx, surf, item_ns, surf.members[blood.Ordinal.index(mid)], true, next)
+            }
+            lsp_nav_truncate_locals(mut ctx, loc_mark)
+        }
+        .LayerLet { ty, value } => {
+            lsp_nav_walk_ty(mut ctx, surf, item_ns, ty, next)
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, value, next)
+        }
+        .Bundle { items } => {
+            for t in items { lsp_nav_walk_ty(mut ctx, surf, item_ns, t, next) }
+        }
+        .Impl { generics, trait_ty, for_ty, members } => {
+            lsp_nav_walk_impl_header(mut ctx, surf, item_ns, generics, trait_ty, for_ty, next)
+            for mid in members {
+                let mi = blood.Ordinal.index(mid)
+                if mi < surf.members.len() {
+                    lsp_nav_walk_item(mut ctx, surf, item_ns, surf.members[mi], true, next)
+                }
+            }
+        }
+        .DerivedImpl { generics, trait_ty, for_ty } => {
+            lsp_nav_walk_impl_header(mut ctx, surf, item_ns, generics, trait_ty, for_ty, next)
+        }
+        .Alias { ty, rule } => {
+            lsp_nav_walk_ty(mut ctx, surf, item_ns, ty, next)
+            if rule is .Some(r) {
+                lsp_nav_walk_expr(mut ctx, surf, item_ns, r, next)
+            }
+        }
+        .Cleanup { action, .. } => {
+            lsp_nav_walk_expr(mut ctx, surf, item_ns, action, next)
+        }
+    }
+    ctx.self_target = prev_self
+    ctx.self_path = move prev_self_path
+    lsp_nav_truncate_type_params(mut ctx, tp_mark)
+}
+
+priv fn lsp_nav_cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn lsp_nav_cmp_span(a: LspNavSpan, b: LspNavSpan) -> Ordering {
+    match lsp_nav_cmp_u64(a.span.lo, b.span.lo) {
+        Ordering.Equal => lsp_nav_cmp_u64(a.span.hi, b.span.hi)
+        ord => ord
+    }
+}
+
+priv fn lsp_nav_better(cand: blood.lsp.ByteSpan, cur: blood.lsp.ByteSpan) -> bool {
+    let cl = cand.len()
+    let bl = cur.len()
+    if cl != bl { return cl < bl }
+    cand.lo > cur.lo
+}
+
+/// Builds a sorted `LspDocNav` for one open document text using `resolver`.
+priv fn lsp_build_doc_nav(origin: LspNavOrigin, text: str, resolver: LspTypeResolver) -> LspDocNav {
+    let .Ok(surf) = (try blood.resolve.parse_for_path(origin.rel, text)) else {
+        return LspDocNav {}
+    }
+    let ctx = LspNavCtx {
+        origin: origin.clone(),
+        raw: std.bytes.of_str(text),
+        resolver,
+    }
+    for it in surf.items {
+        lsp_nav_walk_item(mut ctx, surf, surf.ns, it, false, 0u32)
+    }
+    let (dedup, max_hi) = lsp_nav_finalize_spans(move ctx.out)
+    LspDocNav { spans: dedup, max_hi, implicit_pats: move ctx.implicit_pats }
+}
+
+/// Sorts, drops empty spans, deduplicates identical entries, and builds prefix `max_hi`.
+priv fn lsp_nav_finalize_spans(move spans: Vec<LspNavSpan>) -> (Vec<LspNavSpan>, Vec<u64>) {
+    if spans.len() > 1u64 {
+        spans.sort_by(|a: LspNavSpan, b: LspNavSpan| -> Ordering { lsp_nav_cmp_span(a, b) })
+    }
+    // Deduplicate exact identical `(span, target)` entries (e.g., compound-assignment `x += 1`
+    // cloning the LHS place expression).
+    let dedup: Vec<LspNavSpan> = Vec.with_capacity(spans.len())
+    for sp in spans {
+        if sp.span.len() == 0u64 { continue }
+        if dedup.len() > 0u64 && dedup[dedup.len() - 1u64] == sp { continue }
+        dedup.push(sp)
+    }
+    let max_hi: Vec<u64> = Vec.with_capacity(dedup.len())
+    let running: u64 = 0u64
+    for i in 0u64..dedup.len() {
+        let hi = dedup[i].span.hi
+        if i == 0u64 || hi > running { running = hi }
+        max_hi.push(running)
+    }
+    (dedup, max_hi)
+}
+
+/// Merges post-check navigation spans into `nav`, keeping sorted/dedup invariants.
+priv fn lsp_doc_nav_merge_spans(mut nav: LspDocNav, move extra: Vec<LspNavSpan>) {
+    if extra.len() == 0 { return }
+    let combined = std.mem.take(mut nav.spans)
+    combined.append_move(move extra)
+    let (dedup, max_hi) = lsp_nav_finalize_spans(move combined)
+    nav.spans = move dedup
+    nav.max_hi = move max_hi
+}
+
+/// Looks up the innermost navigation span at `offset` (strict half-open `[lo, hi)` beats
+/// boundary touch `[lo, hi]`, matching `blood.lsp.FileIndex.lookup`).
+priv fn lsp_doc_nav_lookup(nav: LspDocNav, offset: u64) -> Option<LspNavSpan> {
+    let n = nav.spans.len()
+    if n == 0u64 { return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if nav.spans[mid].span.lo <= offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let i = lo
+    let best_strict: Option<LspNavSpan> = .None
+    let best_touch: Option<LspNavSpan> = .None
+    while i > 0u64 {
+        let pos = i - 1u64
+        if nav.max_hi[pos] < offset { break }
+        let cand = nav.spans[pos]
+        if cand.span.contains(offset) {
+            best_strict = match best_strict {
+                .None => .Some(cand)
+                .Some(cur) => if lsp_nav_better(cand.span, cur.span) { .Some(cand) } else { .Some(cur) }
+            }
+        } else if best_strict is .None && cand.span.touches(offset) {
+            best_touch = match best_touch {
+                .None => .Some(cand)
+                .Some(cur) => if lsp_nav_better(cand.span, cur.span) { .Some(cand) } else { .Some(cur) }
+            }
+        }
+        i = pos
+    }
+    match best_strict {
+        .Some(v) => .Some(v)
+        .None => best_touch
+    }
+}

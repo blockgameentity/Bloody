@@ -1,0 +1,1027 @@
+/// Bounded PostgreSQL connection pool reusing `pkg/pool.Pool<T>`, paired with a semaphore for
+/// bounded acquire waits, active transaction tracking, and automatic discard of unhealthy
+/// (closed or non-`Idle`) connections on release.
+namespace sql.pg
+
+/// Default maximum number of live connections in a `Pool`.
+pub const DEFAULT_MAX_SIZE: u64 = 10u64
+
+/// Default acquire wait timeout (in milliseconds) when a `Pool` is at capacity
+/// (matching `pkg/sql.sqlite.DEFAULT_BUSY_TIMEOUT_MS`).
+pub const DEFAULT_ACQUIRE_TIMEOUT_MS: u64 = 5_000u64
+
+/// Configuration governing a bounded `Pool`.
+/// `std.Show` delegates `pg` to `pg.Config`'s `Show` impl, keeping `password` redacted.
+@derive(Show)
+pub struct PoolConfig {
+    /// Underlying `pkg/pg` connection configuration.
+    /// `max_cached_stmts` and `prepare` are derived from `stmt_cache` below (failing closed if
+    /// `pg` itself disables prepared statements via `prepare: .None` or `max_cached_stmts: 0`).
+    pub pg: pg.Config,
+    /// Maximum number of live connections (`idle + in_use`). Must be at least `1`.
+    pub max_size: u64 = DEFAULT_MAX_SIZE,
+    /// Minimum number of idle connections preserved against `idle_ttl_ns` eviction (never against
+    /// `max_lifetime_ns`). Must be `<= max_size`.
+    pub min_idle: u64 = 0u64,
+    /// Maximum idle duration in nanoseconds before an idle connection expires (`0` disables).
+    pub idle_ttl_ns: u64 = 0u64,
+    /// Maximum total age in nanoseconds since creation before a connection expires (`0` disables).
+    pub max_lifetime_ns: u64 = 0u64,
+    /// Maximum wait time in milliseconds when acquiring from a full pool.
+    /// `0` performs an immediate non-blocking acquire (failing `sql.Error.Busy` when full).
+    /// Non-zero values wait up to this duration and fail `sql.Error.Timeout` on expiry.
+    pub acquire_timeout_ms: u64 = DEFAULT_ACQUIRE_TIMEOUT_MS,
+    /// Per-connection prepared-statement cache policy (defaults to LRU capacity
+    /// `DEFAULT_STMT_CACHE_CAP`). Set to `sql.StmtCache.Off` when connecting through PgBouncer
+    /// transaction pooling. Passing `Lru { cap: 0 }` fails with `sql.Error.Usage`.
+    pub stmt_cache: sql.StmtCache = .Lru { cap: DEFAULT_STMT_CACHE_CAP },
+    /// When `true`, additionally probes each reused idle connection with `SELECT 1` before
+    /// returning it to catch half-open connections where no EOF or reset has arrived yet. Reused
+    /// connections always undergo a bounded, best-effort non-blocking check (`pg.Conn.check_idle`)
+    /// to discard connections with currently observable closure, unexpected frames, or excessive
+    /// async traffic without a round trip. Defaults to `false`.
+    pub test_on_checkout: bool = false,
+}
+
+/// Construct a default `PoolConfig` around `config`, preserving explicit `prepare: .None`
+/// and `max_cached_stmts` (capped at `DEFAULT_STMT_CACHE_CAP`) opt-outs for PgBouncer safety.
+pub fn PoolConfig.from_pg(config: pg.Config) -> PoolConfig {
+    let stmt_cache: sql.StmtCache = if pg_stmt_cache_disabled(config) {
+        .Off
+    } else {
+        .Lru { cap: std.num.min<u64>(config.max_cached_stmts, DEFAULT_STMT_CACHE_CAP) }
+    }
+    PoolConfig {
+        pg: config.clone(),
+        stmt_cache,
+    }
+}
+
+/// Project `config`'s sizing and expiration fields into a `pool.Config`.
+pub fn PoolConfig.to_pool_config(config: PoolConfig) -> pool.Config {
+    pool.Config {
+        max_size: config.max_size,
+        min_idle: config.min_idle,
+        idle_ttl_ns: config.idle_ttl_ns,
+        max_lifetime_ns: config.max_lifetime_ns,
+    }
+}
+
+/// One checked-out PostgreSQL connection paired with its linear `pool.LeaseTicket`.
+/// Must be consumed via `Pool.release` or `Pool.discard`.
+pub linear struct Lease {
+    pub conn: pg.Conn,
+    priv ticket: pool.LeaseTicket,
+    priv cache_epoch: u64,
+}
+
+priv fn lease_new(move conn: pg.Conn, move ticket: pool.LeaseTicket, cache_epoch: u64) -> Lease {
+    Lease { conn: move conn, ticket: move ticket, cache_epoch }
+}
+
+priv fn lease_unpack(move lease: Lease) -> (pg.Conn, pool.LeaseTicket, u64) {
+    let Lease { conn, ticket, cache_epoch } = move lease
+    (move conn, move ticket, cache_epoch)
+}
+
+priv linear struct PooledConn {
+    priv conn: pg.Conn,
+    priv cache_epoch: u64,
+}
+
+priv fn pooled_conn_new(move conn: pg.Conn, cache_epoch: u64) -> PooledConn {
+    PooledConn { conn: move conn, cache_epoch }
+}
+
+priv fn pooled_conn_unpack(move pc: PooledConn) -> (pg.Conn, u64) {
+    let PooledConn { conn, cache_epoch } = move pc
+    (move conn, cache_epoch)
+}
+
+priv linear struct ActiveTx {
+    priv lease: Lease,
+}
+
+priv fn active_tx_new(move lease: Lease) -> ActiveTx {
+    ActiveTx { lease: move lease }
+}
+
+priv fn active_tx_unpack(move tx: ActiveTx) -> Lease {
+    let ActiveTx { lease } = move tx
+    move lease
+}
+
+priv struct ActiveTxSlot {
+    priv id: u64,
+    priv in_flight: bool,
+    priv entry: Option<ActiveTx>,
+}
+
+priv struct PoolState {
+    priv pool: pool.Pool<PooledConn>,
+    priv cache_epoch: u64,
+    priv active_txs: Vec<ActiveTxSlot>,
+    priv tx_index: std.Map<u64, u64>,
+    priv tx_free: Vec<u64>,
+    priv last_err: Option<pg.ServerError>,
+}
+
+/// Bounded, thread-safe PostgreSQL connection pool backed by `pkg/pool.Pool`.
+/// Backed by `std.sync.Shared` so a local `Pool` can be borrowed directly into `provide { Pooled(p) }`
+/// and shared across forked tasks (linear by its `Shared` fields; left without `linear` so
+/// structural `Shareable` holds, matching `pkg/sql.sqlite.Pool`).
+/// Must be closed with `Pool.close` once all external `Lease` handles have been returned.
+pub struct Pool {
+    priv config: pg.Config,
+    priv roots: Option<tls.TrustStore>,
+    priv max_size: u64,
+    priv min_idle: u64,
+    priv acquire_timeout_ms: u64,
+    priv test_on_checkout: bool,
+    priv permits: std.sync.Shared<std.sync.Semaphore>,
+    priv inner: std.sync.Shared<std.sync.Mutex<PoolState>>,
+}
+
+/// Fail-closed `TlsRoots` layer used solely when `Pool.roots` is verified `Some`, allowing
+/// `OpenWithRoots`, `PooledWithRoots`, `Pool.acquire_with_roots`, and `Pool.warmup_with_roots`
+/// to omit `std.sys.TlsRoots` from their `needs`.
+priv layer UnusedTlsRoots: std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, "explicit TrustStore configured")
+    }
+}
+
+priv fn trap_unreachable_shared(bad: bool) requires !bad {}
+
+priv fn unwrap_sole_state(move sh: std.sync.Shared<std.sync.Mutex<PoolState>>) -> PoolState {
+    loop (cur: std.sync.Shared<std.sync.Mutex<PoolState>> = move sh) {
+        match move std.sync.Shared.try_unwrap_mutex<PoolState>(move cur) {
+            .Ok(st) => break move st,
+            .Err(still) => {
+                // Unreachable: `Pool.inner` is private and never cloned.
+                trap_unreachable_shared(true)
+                continue(move still)
+            }
+        }
+    }
+}
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+
+priv fn map_pool_error(e: pool.Error) -> sql.Error {
+    match e {
+        .Full => .Busy,
+        .Closed => .Connection,
+        .InvalidConfig => .Usage,
+        .KeyLimitReached => .Usage,
+    }
+}
+
+priv fn is_conn_idle(c: pg.Conn) -> bool {
+    !c.is_closed() && (c.tx_status() is .Idle)
+}
+
+priv fn close_pooled_vec(move conns: Vec<PooledConn>) needs { std.sys.Net, std.sys.Poll } {
+    for pc in move conns {
+        let (conn, _): (pg.Conn, u64) = pooled_conn_unpack(move pc)
+        conn.close()
+    }
+}
+
+priv fn rollback_and_close_conn(move conn: pg.Conn) needs { std.sys.Net, std.sys.Poll } {
+    if !conn.is_closed() && !(conn.tx_status() is .Idle) {
+        let res: Result<Vec<pg.QueryResult>, pg.Error> = try conn.simple_query("ROLLBACK")
+        match res {
+            .Ok(_) => conn.close(),
+            .Err(_) => conn.close(),
+        }
+        return
+    }
+    conn.close()
+}
+
+priv fn sem_release(permits: std.sync.Shared<std.sync.Semaphore>, n: u64) {
+    if n == 0u64 { return }
+    std.sync.Shared.with<std.sync.Semaphore, ()>(permits, |s: std.sync.Semaphore| {
+        s.release(n)
+    })
+}
+
+priv fn sem_try_acquire_one(permits: std.sync.Shared<std.sync.Semaphore>) -> bool {
+    std.sync.Shared.with<std.sync.Semaphore, bool>(permits, |s: std.sync.Semaphore| -> bool {
+        s.try_acquire_one()
+    })
+}
+
+priv fn sem_acquire_timeout_ns(permits: std.sync.Shared<std.sync.Semaphore>, wait_ns: u64) -> bool {
+    let dur: std.time.Duration = std.time.nanos(wait_ns)
+    std.sync.Shared.with<std.sync.Semaphore, bool>(permits, |s: std.sync.Semaphore| -> bool {
+        s.acquire_timeout(1u64, dur)
+    })
+}
+
+priv fn record_server_error(p: Pool, srv: pg.ServerError) {
+    std.sync.Shared.with_mutex<PoolState, ()>(p.inner, |mut st: PoolState| {
+        st.last_err = .Some(srv.clone())
+    })
+}
+
+priv fn record_and_map_pg_error(p: Pool, e: pg.Error) -> sql.Error {
+    if e is .Server(srv) {
+        record_server_error(p, srv)
+    }
+    map_pg_error(e)
+}
+
+@derive(Copy)
+priv enum ErrRecord { Record, Preserve }
+
+priv fn record_err_with(p: Pool, e: pg.Error, policy: ErrRecord) -> sql.Error {
+    match policy {
+        .Record => record_and_map_pg_error(p, e),
+        .Preserve => map_pg_error(e),
+    }
+}
+
+priv fn open_pool_inner(config: PoolConfig, move roots: Option<tls.TrustStore>) -> Pool fails { sql.Error } {
+    let pg_cfg: pg.Config = apply_stmt_cache_config(config.pg, config.stmt_cache)?
+    try { pg.validate_config(pg_cfg)? } catch { e => fail map_pg_error(e) }
+    let pcfg: pool.Config = config.to_pool_config()
+    let raw_pool: pool.Pool<PooledConn> = try {
+        pool.Pool.new<PooledConn>(pcfg)?
+    } catch {
+        e => fail map_pool_error(e)
+    }
+    let state: PoolState = PoolState {
+        pool: move raw_pool,
+        cache_epoch: 0u64,
+        active_txs: [],
+        tx_index: std.Map.new<u64, u64>(),
+        tx_free: [],
+        last_err: .None,
+    }
+    Pool {
+        config: move pg_cfg,
+        roots: move roots,
+        max_size: config.max_size,
+        min_idle: config.min_idle,
+        acquire_timeout_ms: config.acquire_timeout_ms,
+        test_on_checkout: config.test_on_checkout,
+        permits: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(config.max_size)),
+        inner: std.sync.Shared.new_mutex<PoolState>(move state),
+    }
+}
+
+/// Validate `config` and create a new lazy `Pool` using system TLS trust roots when TLS is
+/// negotiated. Connections are opened on demand during `acquire` (or via `warmup`).
+pub fn Pool.open(config: PoolConfig) -> Pool fails { sql.Error } {
+    open_pool_inner(config, .None)?
+}
+
+/// Parse `url` via `pg.Config.from_url` and open a default-sized lazy `Pool`.
+pub fn Pool.open_url(url: str) -> Pool fails { sql.Error } {
+    let pg_cfg: pg.Config = try { pg.Config.from_url(url)? } catch { e => fail map_pg_error(e) }
+    open_pool_inner(PoolConfig.from_pg(pg_cfg), .None)?
+}
+
+/// Validate `config` and create a new lazy `Pool` backed by an explicit `tls.TrustStore`.
+pub fn Pool.open_with_roots(config: PoolConfig, move roots: tls.TrustStore) -> Pool fails { sql.Error } {
+    open_pool_inner(config, .Some(move roots))?
+}
+
+/// Returns a point-in-time snapshot of the underlying `pkg/pool` occupancy and counters.
+pub fn Pool.stats(p: Pool) -> pool.Stats {
+    std.sync.Shared.with_mutex<PoolState, pool.Stats>(p.inner, |mut st: PoolState| -> pool.Stats {
+        st.pool.stats()
+    })
+}
+
+/// Returns the most recent `pg.ServerError` (including exact SQLSTATE, message, detail, hint,
+/// constraint, table, column, schema, and position) observed on `p`, if any.
+/// Shared across callers of the pool; concurrent errors overwrite the stored snapshot.
+/// A failed rollback (`Db.rollback`) while the transaction is already in `TxStatus.Failed`
+/// (whether automatic `defer` cleanup or an explicit call) and a failed `sql.Db.run_savepoint`
+/// rollback (`SavepointOp.Rollback`, also used by `sql.InTx`'s package-private `in_tx_savepoint`
+/// hook) while in `TxStatus.Failed` do not overwrite the stored snapshot (preserving
+/// the primary server error). Raw `Db.run` SQL (including `ROLLBACK TO SAVEPOINT sp_<digits>`),
+/// `SavepointOp.Save` / `SavepointOp.Release`, and failed `Db.rollback` or savepoint rollbacks from an active (non-failed)
+/// transaction still update the stored snapshot.
+pub fn Pool.last_server_error(p: Pool) -> Option<pg.ServerError> {
+    std.sync.Shared.with_mutex<PoolState, Option<pg.ServerError>>(p.inner, |mut st: PoolState| -> Option<pg.ServerError> {
+        st.last_err.clone()
+    })
+}
+
+/// Schedule prepared-statement cache clearing across all pooled connections on their next checkout.
+pub fn Pool.clear_stmt_caches(p: Pool) {
+    std.sync.Shared.with_mutex<PoolState, ()>(p.inner, |mut st: PoolState| {
+        st.cache_epoch += 1u64
+    })
+}
+
+/// Evict and close all idle connections expired as of `std.sys.Clock.now()` (respecting
+/// `min_idle` for `idle_ttl_ns`, never for `max_lifetime_ns`), returning the number closed.
+pub fn Pool.evict_expired(p: Pool) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let evicted: Vec<PooledConn> = std.sync.Shared.with_mutex<PoolState, Vec<PooledConn>>(p.inner, |mut st: PoolState| -> Vec<PooledConn> {
+        st.pool.evict_expired(now_ns)
+    })
+    let count: u64 = evicted.len()
+    close_pooled_vec(move evicted)
+    count
+}
+
+/// Close `p`, best-effort rolling back and closing any uncommitted active transactions, draining
+/// and closing all idle and retired connections, and consuming the pool.
+/// Traps if any external `Lease` (outside active transactions) is still checked out.
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
+    let Pool { permits, inner, .. } = move p
+    std.sync.Shared.release<std.sync.Semaphore>(move permits)
+    let state: PoolState = unwrap_sole_state(move inner)
+    let PoolState { pool: pg_pool, active_txs, .. } = move state
+    let idle: Vec<PooledConn> = pg_pool.close()
+    for slot in move active_txs {
+        let ActiveTxSlot { entry, .. } = move slot
+        match move entry {
+            .Some(tx) => {
+                let lease: Lease = active_tx_unpack(move tx)
+                let (conn, ticket, _): (pg.Conn, pool.LeaseTicket, u64) = lease_unpack(move lease)
+                pg_pool.discard(move ticket)
+                rollback_and_close_conn(move conn)
+            }
+            .None => (),
+        }
+    }
+    let rest: Vec<PooledConn> = pg_pool.into_idle()
+    close_pooled_vec(move idle)
+    close_pooled_vec(move rest)
+}
+
+priv fn dial_fresh_conn(p: Pool) -> Result<pg.Conn, pg.Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let cfg: pg.Config = p.config.clone()
+    match p.roots {
+        .Some(r) => {
+            let roots_copy: tls.TrustStore = r.clone()
+            try { .Ok(pg.connect_with_roots(cfg, move roots_copy)?) } catch { e => .Err(move e) }
+        }
+        .None => {
+            try { .Ok(pg.connect(cfg)?) } catch { e => .Err(move e) }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum AcquireWait {
+    Immediate,
+    Until(u64),
+}
+
+priv fn compute_acquire_wait(timeout_ms: u64) -> AcquireWait needs { std.sys.Clock } {
+    if timeout_ms == 0u64 {
+        .Immediate
+    } else {
+        .Until(std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, NS_PER_MS)))
+    }
+}
+
+/// Distinguishes local pool/permit exhaustion (`Full`) from driver/server errors so `warmup`
+/// stops cleanly at `max_size` without swallowing server `sql.Error.Busy` (e.g. SQLSTATE `53300`).
+priv linear enum AcquireStep {
+    Acquired { lease: Lease, is_new: bool },
+    Full,
+}
+
+priv fn take_permit(permits: std.sync.Shared<std.sync.Semaphore>, wait: AcquireWait) -> bool needs { std.sys.Clock } fails { sql.Error } {
+    match wait {
+        .Immediate => sem_try_acquire_one(permits),
+        .Until(deadline_ns) => {
+            let now: u64 = std.sys.Clock.now()
+            if now >= deadline_ns {
+                fail sql.Error.Timeout
+            }
+            let rem_ns: u64 = deadline_ns - now
+            if !sem_acquire_timeout_ns(permits, rem_ns) {
+                fail sql.Error.Timeout
+            }
+            true
+        }
+    }
+}
+
+priv fn discard_ticket_only(p: Pool, move ticket: pool.LeaseTicket) {
+    std.sync.Shared.with_mutex<PoolState, ()>(p.inner, |mut st: PoolState| {
+        st.pool.discard(move ticket)
+    })
+    sem_release(p.permits, 1u64)
+}
+
+priv fn probe_conn(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !is_conn_idle(conn) { return false }
+    let res: Result<Vec<pg.QueryResult>, pg.Error> = try conn.simple_query("SELECT 1")
+    match res {
+        .Ok(_) => is_conn_idle(conn),
+        .Err(_) => false,
+    }
+}
+
+priv fn pop_or_reserve(mut st: PoolState, now_ns: u64) -> (Result<pool.AcquireOutcome<PooledConn>, pool.Error>, Vec<PooledConn>, u64) {
+    let outcome: Result<pool.AcquireOutcome<PooledConn>, pool.Error> = try {
+        .Ok(st.pool.acquire(now_ns)?)
+    } catch {
+        e => .Err(e)
+    }
+    let retired: Vec<PooledConn> = st.pool.drain_retired()
+    (move outcome, move retired, st.cache_epoch)
+}
+
+priv fn acquire_inner(p: Pool, wait: AcquireWait) -> AcquireStep needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let max_attempts: u64 = if p.max_size < std.u64.MAX { p.max_size + 1u64 } else { std.u64.MAX }
+    let attempt: u64 = 0u64
+    while attempt < max_attempts {
+        attempt += 1u64
+        if !take_permit(p.permits, wait)? {
+            return .Full
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        let (outcome, retired, cur_epoch): (Result<pool.AcquireOutcome<PooledConn>, pool.Error>, Vec<PooledConn>, u64) =
+            std.sync.Shared.with_mutex<PoolState, (Result<pool.AcquireOutcome<PooledConn>, pool.Error>, Vec<PooledConn>, u64)>(
+                p.inner,
+                |mut st: PoolState| -> (Result<pool.AcquireOutcome<PooledConn>, pool.Error>, Vec<PooledConn>, u64) {
+                    pop_or_reserve(mut st, now_ns)
+                },
+            )
+        close_pooled_vec(move retired)
+        match move outcome {
+            .Err(pe) => {
+                sem_release(p.permits, 1u64)
+                if pe is .Full {
+                    return .Full
+                }
+                fail map_pool_error(pe)
+            }
+            .Ok(.Reused { value: pc, ticket }) => {
+                let (conn, cache_epoch): (pg.Conn, u64) = pooled_conn_unpack(move pc)
+                let ok = conn.check_idle() && (!p.test_on_checkout || probe_conn(mut conn))
+                if !ok {
+                    conn.close()
+                    discard_ticket_only(p, move ticket)
+                    continue
+                }
+                let next_epoch: u64 = cache_epoch
+                if next_epoch != cur_epoch {
+                    conn.clear_stmt_cache()
+                    next_epoch = cur_epoch
+                }
+                return .Acquired { lease: lease_new(move conn, move ticket, next_epoch), is_new: false }
+            }
+            .Ok(.Create { ticket }) => {
+                match move dial_fresh_conn(p) {
+                    .Err(pg_err) => {
+                        discard_ticket_only(p, move ticket)
+                        fail record_and_map_pg_error(p, pg_err)
+                    }
+                    .Ok(conn) => {
+                        if !is_conn_idle(conn) {
+                            conn.close()
+                            discard_ticket_only(p, move ticket)
+                            fail sql.Error.Connection
+                        }
+                        return .Acquired { lease: lease_new(move conn, move ticket, cur_epoch), is_new: true }
+                    }
+                }
+            }
+        }
+    }
+    fail sql.Error.Connection
+}
+
+/// Check out a healthy, idle `Lease` from `p`, waiting up to a single `acquire_timeout_ms`
+/// deadline across any probe-failure retries. Expired idle entries are closed outside the pool
+/// lock. Any reused connection that is closed, fails the bounded non-blocking liveness check, is
+/// non-`Idle`, or fails `test_on_checkout` is discarded and replaced automatically.
+pub fn Pool.acquire(p: Pool) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let wait: AcquireWait = compute_acquire_wait(p.acquire_timeout_ms)
+    let step: AcquireStep = acquire_inner(p, wait)?
+    match move step {
+        .Acquired { lease, .. } => move lease,
+        .Full => fail sql.Error.Busy,
+    }
+}
+
+priv fn require_pool_roots(p: Pool) fails { sql.Error } {
+    if p.roots is .None {
+        fail sql.Error.Usage
+    }
+}
+
+/// Like `Pool.acquire`, requiring that `p` was opened with an explicit `tls.TrustStore` via
+/// `Pool.open_with_roots` so callers do not need `std.sys.TlsRoots`.
+/// Fails with `sql.Error.Usage` if `p` has no explicit `TrustStore`.
+pub fn Pool.acquire_with_roots(p: Pool) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    require_pool_roots(p)?
+    provide { UnusedTlsRoots } {
+        p.acquire()?
+    }
+}
+
+priv fn return_or_discard(
+    mut st: PoolState,
+    move ticket: pool.LeaseTicket,
+    move pc: PooledConn,
+    healthy: bool,
+    now_ns: u64,
+) -> (Option<PooledConn>, Vec<PooledConn>) {
+    let leftover: Option<PooledConn> = st.pool.release_if_healthy(move ticket, move pc, healthy, now_ns)
+    let retired: Vec<PooledConn> = st.pool.drain_retired()
+    (move leftover, move retired)
+}
+
+priv fn release_lease_inner(p: Pool, move lease: Lease, force_discard: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (conn, ticket, cache_epoch): (pg.Conn, pool.LeaseTicket, u64) = lease_unpack(move lease)
+    let healthy: bool = !force_discard && is_conn_idle(conn)
+    let now_ns: u64 = if healthy { std.sys.Clock.now() } else { 0u64 }
+    let pc: PooledConn = pooled_conn_new(move conn, cache_epoch)
+    let (leftover, retired): (Option<PooledConn>, Vec<PooledConn>) =
+        std.sync.Shared.with_mutex<PoolState, (Option<PooledConn>, Vec<PooledConn>)>(
+            p.inner,
+            |mut st: PoolState| -> (Option<PooledConn>, Vec<PooledConn>) {
+                return_or_discard(mut st, move ticket, move pc, healthy, now_ns)
+            },
+        )
+    match move leftover {
+        .Some(dropped) => {
+            let (dc, _): (pg.Conn, u64) = pooled_conn_unpack(move dropped)
+            dc.close()
+        }
+        .None => (),
+    }
+    close_pooled_vec(move retired)
+    sem_release(p.permits, 1u64)
+}
+
+/// Return `lease` to `p`. If the connection is closed, non-`Idle` (`InTx` or `Failed`), or has
+/// exceeded `max_lifetime_ns`, it is closed and its slot is discarded rather than returned to the
+/// idle stack.
+pub fn Pool.release(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    release_lease_inner(p, move lease, false)
+}
+
+/// Close `lease`'s connection and release its pool slot unconditionally (never returning it to
+/// the idle stack). Use after modifying session-scoped state such as `LISTEN`.
+pub fn Pool.discard(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    release_lease_inner(p, move lease, true)
+}
+
+/// Pre-open connections up to `min_idle` (capped by `max_size`), returning the number of newly
+/// opened connections. Holds existing idle leases while dialing new ones so already-idle
+/// connections are not re-counted as newly opened, stops without blocking on local `max_size`
+/// exhaustion, and releases all held leases before propagating driver/server dial errors
+/// (including `sql.Error.Busy` such as PostgreSQL `53300`).
+pub fn Pool.warmup(p: Pool) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let deficit: u64 = std.sync.Shared.with_mutex<PoolState, u64>(p.inner, |mut st: PoolState| -> u64 {
+        st.pool.idle_deficit()
+    })
+    if deficit == 0u64 || p.min_idle == 0u64 { return 0u64 }
+    let held: Vec<Lease> = Vec.with_capacity<Lease>(p.min_idle)
+    let created: u64 = 0u64
+    let first_err: Option<sql.Error> = .None
+    while held.len() < p.min_idle {
+        match move (try acquire_inner(p, .Immediate)) {
+            .Ok(.Acquired { lease, is_new }) => {
+                if is_new { created += 1u64 }
+                held.push(move lease)
+            }
+            .Ok(.Full) => break,
+            .Err(e) => {
+                first_err = .Some(e)
+                break
+            }
+        }
+    }
+    for lease in move held {
+        p.release(move lease)
+    }
+    if first_err is .Some(e) { fail e }
+    created
+}
+
+/// Like `Pool.warmup`, requiring that `p` was opened with an explicit `tls.TrustStore` via
+/// `Pool.open_with_roots` so callers do not need `std.sys.TlsRoots`.
+/// Fails with `sql.Error.Usage` if `p` has no explicit `TrustStore`.
+pub fn Pool.warmup_with_roots(p: Pool) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    require_pool_roots(p)?
+    provide { UnusedTlsRoots } {
+        p.warmup()?
+    }
+}
+
+// --- Active transaction registry & runtime-unique non-zero transaction IDs ---
+
+@inline
+priv fn next_tx_id() -> u64 {
+    let id: u64 = std.sync.next_unique_id()
+    if id == 0u64 { std.sync.next_unique_id() } else { id }
+}
+
+priv linear enum TxInsert {
+    Inserted(u64),
+    Exhausted(ActiveTx),
+}
+
+priv fn has_active_tx_in_state(st: PoolState, id: u64) -> bool {
+    id != 0u64 && st.tx_index.contains(id)
+}
+
+priv fn alloc_and_insert_tx_in_state(mut st: PoolState, move tx: ActiveTx) -> TxInsert {
+    let id: u64 = next_tx_id()
+    if id == 0u64 || has_active_tx_in_state(st, id) {
+        return .Exhausted(move tx)
+    }
+    let prev: Option<ActiveTx> = insert_tx_in_state(mut st, id, move tx)
+    match move prev {
+        .Some(dup) => .Exhausted(move dup),
+        .None => .Inserted(id),
+    }
+}
+
+priv linear enum TxTake {
+    Found(ActiveTx),
+    Missing,
+    Busy,
+}
+
+priv fn insert_tx_in_state(mut st: PoolState, id: u64, move tx: ActiveTx) -> Option<ActiveTx> {
+    if id == 0u64 || st.tx_index.contains(id) {
+        return .Some(move tx)
+    }
+    if st.tx_free.len() > 0u64 {
+        let i: u64 = st.tx_free.pop() ?? st.active_txs.len()
+        if i < st.active_txs.len() {
+            st.active_txs[i].id = id
+            st.tx_index.insert(id, i)
+            return std.mem.replace<Option<ActiveTx>>(mut st.active_txs[i].entry, .Some(move tx))
+        }
+    }
+    let i: u64 = st.active_txs.len()
+    st.active_txs.push(ActiveTxSlot { id, in_flight: false, entry: .Some(move tx) })
+    st.tx_index.insert(id, i)
+    .None
+}
+
+priv fn take_tx_in_state(mut st: PoolState, tx_id: u64) -> TxTake {
+    if tx_id == 0u64 { return .Missing }
+    let .Some(i) = st.tx_index.get_cloned(tx_id) else { return .Missing }
+    if st.active_txs[i].in_flight {
+        return .Busy
+    }
+    let got: Option<ActiveTx> = std.mem.replace<Option<ActiveTx>>(mut st.active_txs[i].entry, .None)
+    match move got {
+        .Some(tx) => {
+            st.active_txs[i].in_flight = true
+            .Found(move tx)
+        }
+        .None => .Missing,
+    }
+}
+
+priv fn put_tx_back_in_state(mut st: PoolState, tx_id: u64, move tx: ActiveTx) -> Option<ActiveTx> {
+    if tx_id == 0u64 { return .Some(move tx) }
+    let .Some(i) = st.tx_index.get_cloned(tx_id) else { return .Some(move tx) }
+    if !st.active_txs[i].in_flight { return .Some(move tx) }
+    st.active_txs[i].in_flight = false
+    std.mem.replace<Option<ActiveTx>>(mut st.active_txs[i].entry, .Some(move tx))
+}
+
+priv fn retire_tx_in_state(mut st: PoolState, tx_id: u64) {
+    if tx_id == 0u64 { return }
+    let .Some(i) = st.tx_index.get_cloned(tx_id) else { return }
+    if !st.active_txs[i].in_flight { return }
+    st.active_txs[i].id = 0u64
+    st.active_txs[i].in_flight = false
+    let _ = st.tx_index.remove(tx_id)
+    st.tx_free.push(i)
+}
+
+priv fn discard_opt_tx(p: Pool, move opt: Option<ActiveTx>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move opt {
+        .Some(tx) => {
+            let lease: Lease = active_tx_unpack(move tx)
+            release_lease_inner(p, move lease, true)
+        }
+        .None => (),
+    }
+}
+
+priv fn take_active_tx(p: Pool, tx_id: u64) -> Lease fails { sql.Error } {
+    let got: TxTake = std.sync.Shared.with_mutex<PoolState, TxTake>(p.inner, |mut st: PoolState| -> TxTake {
+        take_tx_in_state(mut st, tx_id)
+    })
+    match move got {
+        .Found(tx) => active_tx_unpack(move tx),
+        .Missing => fail sql.Error.Transaction,
+        .Busy => fail sql.Error.Busy,
+    }
+}
+
+priv fn restore_active_tx(p: Pool, tx_id: u64, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx: ActiveTx = active_tx_new(move lease)
+    let leftover: Option<ActiveTx> = std.sync.Shared.with_mutex<PoolState, Option<ActiveTx>>(p.inner, |mut st: PoolState| -> Option<ActiveTx> {
+        put_tx_back_in_state(mut st, tx_id, move tx)
+    })
+    discard_opt_tx(p, move leftover)
+}
+
+priv fn retire_active_tx(p: Pool, tx_id: u64) {
+    std.sync.Shared.with_mutex<PoolState, ()>(p.inner, |mut st: PoolState| {
+        retire_tx_in_state(mut st, tx_id)
+    })
+}
+
+/// After a `TxScope.In` statement, retain `lease` while the connection is open and still in a
+/// transaction (`InTx` or `Failed`, so `ROLLBACK` or `ROLLBACK TO SAVEPOINT` can run). If the
+/// connection closed or returned to `Idle` (for example via an explicit `COMMIT`/`ROLLBACK` SQL
+/// statement), retire `tx_id` immediately and release or discard the lease once.
+priv fn finish_tx_step(p: Pool, tx_id: u64, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let closed: bool = lease.conn.is_closed()
+    let idle: bool = !closed && (lease.conn.tx_status() is .Idle)
+    if closed || idle {
+        retire_active_tx(p, tx_id)
+        release_lease_inner(p, move lease, closed)
+    } else {
+        restore_active_tx(p, tx_id, move lease)
+    }
+}
+
+// --- Layer helpers (called by `layer.blood`) ---
+
+priv fn finish_non_tx_lease(p: Pool, move lease: Lease) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dangling: bool = !lease.conn.is_closed() && !(lease.conn.tx_status() is .Idle)
+    let discard: bool = dangling || lease.conn.is_closed()
+    release_lease_inner(p, move lease, discard)
+    dangling
+}
+
+priv fn finish_non_tx_pg<T>(p: Pool, move lease: Lease, move ran: Result<T, pg.Error>) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let dangling: bool = finish_non_tx_lease(p, move lease)
+    match move ran {
+        .Err(pe) => fail record_and_map_pg_error(p, pe),
+        .Ok(val) => {
+            if dangling { fail sql.Error.Transaction }
+            move val
+        }
+    }
+}
+
+priv fn finish_tx_stmt_with<T>(p: Pool, tx_id: u64, move lease: Lease, move pre: Result<Result<T, pg.Error>, sql.Error>, policy: ErrRecord) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    finish_tx_step(p, tx_id, move lease)
+    match move pre {
+        .Err(e) => fail e,
+        .Ok(.Err(pe)) => fail record_err_with(p, pe, policy),
+        .Ok(.Ok(val)) => move val,
+    }
+}
+
+priv fn take_open_tx(p: Pool, tx_id: u64) -> Lease needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let lease: Lease = take_active_tx(p, tx_id)?
+    if lease.conn.is_closed() {
+        retire_active_tx(p, tx_id)
+        release_lease_inner(p, move lease, true)
+        fail sql.Error.Connection
+    }
+    move lease
+}
+
+priv fn release_idle_or_fail(p: Pool, move lease: Lease, ok: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let idle: bool = is_conn_idle(lease.conn)
+    release_lease_inner(p, move lease, !idle)
+    if !idle || !ok { fail sql.Error.Transaction }
+}
+
+priv fn pool_run_tx_exec(
+    p: Pool,
+    tx_id: u64,
+    query: str,
+    params: [sql.Val],
+    stmt_id: u64,
+    pg_prep: pg.PrepareMode,
+    preserve_on_failed: bool,
+) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let lease: Lease = take_active_tx(p, tx_id)?
+    let policy: ErrRecord = if preserve_on_failed && (lease.conn.tx_status() is .Failed) { .Preserve } else { .Record }
+    let pre: Result<Result<i64, pg.Error>, sql.Error> = try {
+        let (pg_sql, pg_params): (str, Vec<pg.Param>) = prepare_stmt_inputs(query, params)?
+        .Ok(try lease.conn.exec(pg_sql, pg_params.view_of(), stmt_id, pg_prep))
+    } catch { e => .Err(e) }
+    finish_tx_stmt_with(p, tx_id, move lease, move pre, policy)?
+}
+
+priv fn pool_run_savepoint(p: Pool, tx_id: u64, op: sql.SavepointOp, seq: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    if seq == 0u64 { fail sql.Error.Usage }
+    let sql_text: str = sql.internal.savepoint_op_sql(op, seq)
+    let pg_prep: pg.PrepareMode = effective_prepare(0u64, p.config.prepare)
+    let _ = pool_run_tx_exec(p, tx_id, sql_text, [], 0u64, pg_prep, op is sql.SavepointOp.Rollback)?
+}
+
+priv fn pool_run(
+    p: Pool,
+    tx: sql.TxScope,
+    kind: sql.BatchKind,
+    query: str,
+    params: [sql.Val],
+    stmt_id: u64,
+) -> sql.BatchOut needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let pg_prep: pg.PrepareMode = effective_prepare(stmt_id, p.config.prepare)
+    match tx {
+        .Auto => {
+            let (pg_sql, pg_params): (str, Vec<pg.Param>) = prepare_stmt_inputs(query, params)?
+            let lease: Lease = p.acquire()?
+            match kind {
+                .Exec => {
+                    let ran: Result<i64, pg.Error> = try lease.conn.exec(pg_sql, pg_params.view_of(), stmt_id, pg_prep)
+                    .Exec { changes: finish_non_tx_pg(p, move lease, move ran)? }
+                }
+                .Query | .Returning => {
+                    let ran: Result<pg.QueryResult, pg.Error> = try lease.conn.query(pg_sql, pg_params.view_of(), stmt_id, pg_prep)
+                    .Rows { rows: pg_result_to_rows(finish_non_tx_pg(p, move lease, move ran)?)? }
+                }
+            }
+        }
+        .In(tx_id) => {
+            match kind {
+                .Exec => {
+                    .Exec { changes: pool_run_tx_exec(p, tx_id, query, params, stmt_id, pg_prep, false)? }
+                }
+                .Query | .Returning => {
+                    let lease: Lease = take_active_tx(p, tx_id)?
+                    let pre: Result<Result<pg.QueryResult, pg.Error>, sql.Error> = try {
+                        let (pg_sql, pg_params): (str, Vec<pg.Param>) = prepare_stmt_inputs(query, params)?
+                        .Ok(try lease.conn.query(pg_sql, pg_params.view_of(), stmt_id, pg_prep))
+                    } catch { e => .Err(e) }
+                    .Rows { rows: pg_result_to_rows(finish_tx_stmt_with(p, tx_id, move lease, move pre, .Record)?)? }
+                }
+            }
+        }
+    }
+}
+
+priv fn pool_exec_script(p: Pool, script: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let lease: Lease = p.acquire()?
+    let ran: Result<Vec<pg.QueryResult>, pg.Error> = try { .Ok(lease.conn.simple_query(script)?) } catch { e => .Err(move e) }
+    let _ = finish_non_tx_pg(p, move lease, move ran)?
+}
+
+priv fn build_pipeline(ops: [sql.BatchOp], pool_mode: pg.PrepareMode) -> pg.Pipeline fails { sql.Error } {
+    let pipeline: pg.Pipeline = pg.Pipeline.new()
+    errdefer pipeline.discard()
+    for i in 0u64..ops.len() {
+        push_batch_op(mut pipeline, ops[i], pool_mode)?
+    }
+    move pipeline
+}
+
+priv fn decode_pipeline_results(p: Pool, move results: Vec<pg.PipelineResult>) -> Vec<sql.BatchOut> fails { sql.Error } {
+    let out: Vec<sql.BatchOut> = Vec.with_capacity<sql.BatchOut>(results.len())
+    for item in move results {
+        match move item {
+            .Exec { rows_affected } => out.push(.Exec { changes: rows_affected }),
+            .Query(res) => out.push(.Rows { rows: pg_result_to_rows(move res)? }),
+            .Error(srv) => {
+                record_server_error(p, srv)
+                fail map_server_error(srv)
+            }
+            .Aborted => fail sql.Error.Transaction,
+        }
+    }
+    out
+}
+
+priv fn pool_run_batch(p: Pool, tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    match tx {
+        .Auto => {
+            if ops.len() == 0u64 { return [] }
+            let pipeline: pg.Pipeline = build_pipeline(ops, p.config.prepare)?
+            let lease: Lease = match move (try p.acquire()) {
+                .Ok(l) => move l,
+                .Err(e) => { pipeline.discard(); fail e }
+            }
+            let ran: Result<Vec<pg.PipelineResult>, pg.Error> = try {
+                .Ok(lease.conn.run_pipeline(move pipeline)?)
+            } catch {
+                e => .Err(move e)
+            }
+            let dangling: bool = finish_non_tx_lease(p, move lease)
+            let results: Vec<pg.PipelineResult> = match move ran {
+                .Err(pe) => fail record_and_map_pg_error(p, pe),
+                .Ok(rs) => rs,
+            }
+            let out: Vec<sql.BatchOut> = decode_pipeline_results(p, move results)?
+            if dangling { fail sql.Error.Transaction }
+            out
+        }
+        .In(tx_id) => {
+            let lease: Lease = take_active_tx(p, tx_id)?
+            if ops.len() == 0u64 {
+                finish_tx_step(p, tx_id, move lease)
+                return []
+            }
+            let pre: Result<Result<Vec<pg.PipelineResult>, pg.Error>, sql.Error> = try {
+                let pipeline: pg.Pipeline = build_pipeline(ops, p.config.prepare)?
+                .Ok(try { .Ok(lease.conn.run_pipeline(move pipeline)?) } catch { e => .Err(move e) })
+            } catch { e => .Err(e) }
+            let results: Vec<pg.PipelineResult> = finish_tx_stmt_with(p, tx_id, move lease, move pre, .Record)?
+            decode_pipeline_results(p, move results)?
+        }
+    }
+}
+
+priv fn pool_begin_sql(p: Pool, begin_sql: str) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let lease: Lease = p.acquire()?
+    let started: Result<Vec<pg.QueryResult>, pg.Error> = try {
+        .Ok(lease.conn.simple_query(begin_sql)?)
+    } catch {
+        e => .Err(move e)
+    }
+    match move started {
+        .Err(pe) => {
+            release_lease_inner(p, move lease, false)
+            fail record_and_map_pg_error(p, pe)
+        }
+        .Ok(_) => (),
+    }
+    if lease.conn.is_closed() || !(lease.conn.tx_status() is .InTx) {
+        release_lease_inner(p, move lease, true)
+        fail sql.Error.Transaction
+    }
+    let tx: ActiveTx = active_tx_new(move lease)
+    let ins: TxInsert = std.sync.Shared.with_mutex<PoolState, TxInsert>(p.inner, |mut st: PoolState| -> TxInsert {
+        alloc_and_insert_tx_in_state(mut st, move tx)
+    })
+    match move ins {
+        .Inserted(id) => id,
+        .Exhausted(rej) => {
+            discard_opt_tx(p, .Some(move rej))
+            fail sql.Error.Transaction
+        }
+    }
+}
+
+priv fn pool_begin(p: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    pool_begin_sql(p, tx_begin_sql(mode))?
+}
+
+priv fn pool_begin_with(p: Pool, options: pg.TxOptions) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    pool_begin_sql(p, pg.format_begin_sql(options))?
+}
+
+priv fn pool_commit(p: Pool, tx_id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let lease: Lease = take_open_tx(p, tx_id)?
+    if lease.conn.tx_status() is .Failed {
+        restore_active_tx(p, tx_id, move lease)
+        fail sql.Error.Transaction
+    }
+    if !(lease.conn.tx_status() is .InTx) {
+        retire_active_tx(p, tx_id)
+        release_lease_inner(p, move lease, false)
+        fail sql.Error.Transaction
+    }
+    let ran: Result<Vec<pg.QueryResult>, pg.Error> = try { .Ok(lease.conn.simple_query("COMMIT")?) } catch { e => .Err(move e) }
+    match move ran {
+        .Ok(results) => {
+            retire_active_tx(p, tx_id)
+            release_idle_or_fail(p, move lease, results.len() == 1u64 && results[0u64].command_tag == "COMMIT")?
+        }
+        .Err(pe) => {
+            let mapped: sql.Error = record_and_map_pg_error(p, pe)
+            finish_tx_step(p, tx_id, move lease)
+            fail mapped
+        }
+    }
+}
+
+priv fn pool_rollback(p: Pool, tx_id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let lease: Lease = take_open_tx(p, tx_id)?
+    if lease.conn.tx_status() is .Idle {
+        retire_active_tx(p, tx_id)
+        release_lease_inner(p, move lease, false)
+        return
+    }
+    let was_failed: bool = lease.conn.tx_status() is .Failed
+    let ran: Result<Vec<pg.QueryResult>, pg.Error> = try { .Ok(lease.conn.simple_query("ROLLBACK")?) } catch { e => .Err(move e) }
+    match move ran {
+        .Ok(_) => {
+            retire_active_tx(p, tx_id)
+            release_idle_or_fail(p, move lease, true)?
+        }
+        .Err(pe) => {
+            retire_active_tx(p, tx_id)
+            release_lease_inner(p, move lease, true)
+            fail record_err_with(p, pe, if was_failed { .Preserve } else { .Record })
+        }
+    }
+}
+
+priv fn pool_notify(p: Pool, channel: str, payload: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let lease: Lease = p.acquire()?
+    let ran: Result<(), pg.Error> = try { lease.conn.notify(channel, payload)?; .Ok(()) } catch { e => .Err(move e) }
+    finish_non_tx_pg(p, move lease, move ran)?
+}

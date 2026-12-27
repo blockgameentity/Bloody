@@ -1,0 +1,705 @@
+/// Shared adaptation walk state, buffer and aggregate preflight, and iterative guest-value checks.
+namespace blood.eval
+
+priv struct MaWalk {
+    priv memo: Map<u64, (Val, bool, PlanCost)> = Map.new(),
+    priv check_memo: Map<u64, PlanCost> = Map.new(),
+    priv work: u64 = 0,
+    priv root_str_bytes: Map<u64, u64> = Map.new(),
+    priv diff_chains: Map<u64, DiffChain> = Map.new(),
+    priv cloned_str_bytes: u64 = 0,
+    priv src_cells: u64 = std.u64.MAX,
+    priv src_banks: u64 = std.u64.MAX,
+    priv src_byte_banks: u64 = std.u64.MAX,
+}
+
+priv fn ma_charge(mut w: MaWalk, n: u64) fails { Gap } {
+    plan_walk_charge(mut w.work, n, .Adapt)?
+}
+
+priv fn ma_add_exp(a: u64, b: u64) -> u64 fails { Gap } {
+    if a > MA_MAX_WORK || b > MA_MAX_WORK - a {
+        fail Gap { what: "reflection: expanded value exceeds ${MA_MAX_WORK} nodes" }
+    }
+    a + b
+}
+
+priv fn ma_add_str_bytes(a: u64, b: u64) -> u64 fails { Gap } {
+    if a > VM_MAX_BYTES || b > VM_MAX_BYTES - a {
+        fail Gap { what: "reflection: expanded string bytes exceed ${VM_MAX_BYTES}" }
+    }
+    a + b
+}
+
+priv fn ma_check_height(depth: u64, height: u64) fails { Gap } {
+    if depth > MA_MAX_DEPTH || height > MA_MAX_DEPTH - depth {
+        fail Gap { what: "reflection: value nesting exceeds ${MA_MAX_DEPTH}" }
+    }
+}
+
+@derive(Copy)
+priv struct MaBufHead {
+    priv len: u64,
+    priv is_diff: bool,
+    priv is_bytes: bool,
+    priv view_hops: u64,
+    priv view_clamped: bool,
+}
+
+@derive(Copy)
+priv struct MaBufPreflight { priv is_bytes: bool, priv str_bytes: u64, priv extra_exp: u64 }
+
+/// Bounds an already-validated source cell's indirect buffer bank to banks present before
+/// adaptation started. Callers must bounds-check `cid` via `heap_check_id` / `ma_check_src_id`.
+priv fn ma_check_src_bank(h: Heap, cid: CellId, w: MaWalk) fails { Gap } {
+    match h.cells[cid.raw.to_u64()] {
+        .Prefix { bank, .. } => {
+            if bank.raw.to_u64() >= w.src_banks {
+                fail Gap { what: "reflection: missing buffer bank ${bank.raw}" }
+            }
+        },
+        .Bytes { bank, .. } => {
+            if bank.to_u64() >= w.src_byte_banks {
+                fail Gap { what: "reflection: missing byte bank ${bank}" }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn ma_buf_head_root(h: Heap, cid: CellId, mut w: MaWalk) -> MaBufHead fails { Gap } {
+    ma_check_src_bank(h, cid, w)?
+    let (n, is_bytes, _) = plan_value_root_info(h, mut w.work, mut w.diff_chains, cid, .BufferOnly, .Adapt)?
+    MaBufHead { len: n, is_diff: false, is_bytes, view_hops: 0, view_clamped: false }
+}
+
+priv fn ma_check_view_arena(h: Heap, base: CellId) fails { Gap } {
+    if heap_arena_bank(h, base) is .Some(ab) && h.banks[ab.raw.to_u64()].len() == 0 {
+        fail Gap { what: "restored arena slice" }
+    }
+}
+
+/// Bounds a single `CellId` to source cells present before adaptation started, so synthesized
+/// output cells appended during `ma_apply` can never be read back as guest input.
+priv fn ma_check_src_id(h: Heap, w: MaWalk, id: CellId) -> CellId fails { Gap } {
+    let cid = heap_check_id(h, id)?
+    if cid.raw.to_u64() >= w.src_cells {
+        fail Gap { what: "cell ${id.raw} outside heap" }
+    }
+    cid
+}
+
+/// Rejects a `Val.StrRef` whose backing cell or byte bank is invalid or was synthesized after
+/// `ma_apply` started (`>= w.src_cells` / `>= w.src_byte_banks`).
+@inline
+priv fn ma_check_src_str(h: Heap, w: MaWalk, v: Val) fails { Gap } {
+    if v is .StrRef { id, start, len, .. } {
+        let cid = ma_check_src_id(h, w, id)?
+        ma_check_src_bank(h, cid, w)?
+        let _ = heap_str_ref_bank(h, cid, start, len)?
+    }
+}
+
+priv fn ma_check_field_str(h: Heap, w: MaWalk, cell_id: CellId, k: u64) fails { Gap } {
+    match h.cells[cell_id.raw.to_u64()] {
+        .Plain(.Record(fields)) | .Plain(.Enum { fields, .. }) => {
+            if k < fields.len() { ma_check_src_str(h, w, fields[k])? }
+        }
+        _ => (),
+    }
+}
+
+priv fn ma_check_holder_str(h: Heap, w: MaWalk, holder: CellId, k: u64) fails { Gap } {
+    match h.cells[holder.raw.to_u64()] {
+        .Diff { old, .. } => ma_check_src_str(h, w, old)?,
+        .Prefix { bank, .. } => {
+            let bk = bank.raw.to_u64()
+            if bk < h.banks.len() && k < h.banks[bk].len() {
+                ma_check_src_str(h, w, h.banks[bk][k])?
+            }
+        }
+        .Plain(.Buf(items)) => if k < items.len() { ma_check_src_str(h, w, items[k])? },
+        .Plain(.Record(fields)) => if k < fields.len() { ma_check_src_str(h, w, fields[k])? },
+        _ => (),
+    }
+}
+
+priv fn ma_check_buf_view_str_at(h: Heap, w: MaWalk, bview: HeapBufView, i: u64) fails { Gap } {
+    match bview {
+        .Bytes | .Scalars | .Ids => (),
+        .Plain { cell, start } => ma_check_holder_str(h, w, cell, start + i)?,
+        .Prefix { bank, start } => {
+            let bk = bank.raw.to_u64()
+            if bk < h.banks.len() && start + i < h.banks[bk].len() {
+                ma_check_src_str(h, w, h.banks[bk][start + i])?
+            }
+        }
+        .Held { holders, start } => if i < holders.len() {
+            ma_check_holder_str(h, w, holders[i], start + i)?
+        },
+    }
+}
+
+priv fn ma_check_buf_view_strs(
+    h: Heap,
+    w: MaWalk,
+    buf_id: CellId,
+    bview: HeapBufView,
+    n_len: u64,
+) fails { Gap } {
+    if bview is .Bytes | .Scalars { return }
+    if bview is .Ids {
+        let (holders, held, newest) = heap_buf_holders_range(h, buf_id, 0, n_len)?
+        let .View { base, start, len: vlen } = h.cells[newest.raw.to_u64()] else { return }
+        let take = if vlen < n_len { vlen } else { n_len }
+        let base_view: HeapBufView = if take > 0 {
+            heap_buf_inspect_view(h, base, start, take, take)?
+        } else { .Scalars }
+        for i in 0..n_len {
+            if held[i] {
+                ma_check_holder_str(h, w, holders[i], i)?
+            } else if i < take {
+                ma_check_buf_view_str_at(h, w, base_view, i)?
+            }
+        }
+        return
+    }
+    for i in 0..n_len { ma_check_buf_view_str_at(h, w, bview, i)? }
+}
+
+/// Pre-checks `Diff`/`View` chain cells stay within `w.src_cells` and bank-backed leaves stay
+/// within `w.src_banks` / `w.src_byte_banks`, so synthesized output cells and banks appended
+/// during `ma_apply` are never read as guest input. Bounded by cycle detection, the remaining
+/// uncached `Diff` work budget (matching `plan_check_chain`'s charge-before-next), and at most
+/// `view_budget` followed `View` hops (the plan check rejects View-over-View without
+/// dereferencing the second base). When no synthesized cells or banks exist yet, returns
+/// immediately.
+priv fn ma_check_buf_chain_src_cells(h: Heap, w: MaWalk, start: CellId, view_budget: u64) fails { Gap } {
+    if w.src_cells >= h.cells.len()
+        && w.src_banks >= h.banks.len()
+        && w.src_byte_banks >= h.bytes.len()
+    {
+        return
+    }
+    let limit = h.cells.len()
+    let visited: Set<u64> = []
+    let diff_budget = std.u64.saturating_sub(MA_MAX_WORK, w.work)
+    let diff_hops = 0
+    let view_hops = 0
+    let at = start
+    for _step in 0..limit {
+        let cur = ma_check_src_id(h, w, at)?
+        match h.cells[cur.raw.to_u64()] {
+            .Prefix | .Bytes => {
+                ma_check_src_bank(h, cur, w)?
+                return
+            },
+            .Diff { next, .. } => {
+                if w.diff_chains.get_view(cur.raw.to_u64()) is .Some { return }
+                if !visited.insert(cur.raw.to_u64()) { return }
+                if diff_hops >= diff_budget { return }
+                diff_hops += 1
+                at = next
+            },
+            .View { base, .. } => {
+                if view_hops >= view_budget { return }
+                view_hops += 1
+                at = base
+            },
+            _ => return,
+        }
+    }
+}
+
+/// Validates a `Vec` buffer cell's kind, indirect bank, or `View` base chain before reading its
+/// length or materializing it. Non-`View`/non-`Diff` buffer roots delegate to
+/// `plan_value_root_info`; `View` lengths clamp like `heap_buf_len` so `heap_buf_inspect`
+/// reports length mismatches identically.
+priv fn ma_preflight_buf_head(h: Heap, buf_id: CellId, mut w: MaWalk) -> MaBufHead fails { Gap } {
+    let cid = ma_check_src_id(h, w, buf_id)?
+    match h.cells[cid.raw.to_u64()] {
+        .Bytes | .Prefix => ma_buf_head_root(h, cid, mut w)?,
+        .Plain(cell) => match cell {
+            .Buf | .Bytes => ma_buf_head_root(h, cid, mut w)?,
+            _ => fail Gap { what: "reflection: expected Vec buffer cell" },
+        },
+        .View { base, start, len } => {
+            ma_check_buf_chain_src_cells(h, w, base, 0)?
+            let (avail, is_bytes, hops) = plan_check_view_base(h, mut w.work, mut w.diff_chains, base, start, len, .Adapt)?
+            ma_check_view_arena(h, base)?
+            if len == 0 && start > avail {
+                fail Gap { what: "buffer view outside its bank" }
+            }
+            let n = if start >= avail { 0 } else if len > avail - start { avail - start } else { len }
+            // Preserve is_bytes from plan_check_view_base so non-u8 Vec guards reject byte-backed
+            // Views, including View -> Bytes and View -> Diff -> Bytes.
+            MaBufHead { len: n, is_diff: false, is_bytes, view_hops: hops, view_clamped: len != n }
+        }
+        .Diff { len, .. } => MaBufHead { len, is_diff: true, is_bytes: false, view_hops: 0, view_clamped: false },
+    }
+}
+
+/// Rejects an invalid source id or any `Diff` cell in an aggregate/`Vec` position before callers
+/// read it through `heap_newest_checked`.
+priv fn ma_check_non_diff(h: Heap, w: MaWalk, id: CellId) -> CellId fails { Gap } {
+    let cid = ma_check_src_id(h, w, id)?
+    if h.cells[cid.raw.to_u64()] is .Diff {
+        fail Gap { what: "reflection: unexpected diff cell for aggregate" }
+    }
+    cid
+}
+
+/// Host string bytes of direct non-cell items in an inspected non-`Diff` `HeapBufView`.
+priv fn ma_buf_view_str_bytes(h: Heap, bview: HeapBufView, n_len: u64) -> u64 fails { Gap } {
+    if bview is .Bytes | .Scalars { return 0 }
+    let sum: u64 = 0
+    for i in 0..n_len {
+        sum = ma_add_str_bytes(sum, plan_buf_view_str_bytes(h, bview, i))?
+    }
+    sum
+}
+
+/// Charges `view_hops` and `len * (hops - 1)` call-wide work for a `View` base chain before
+/// materializing it, returning the view hop weight folded into expanded node cost.
+priv fn ma_charge_view_hops(mut w: MaWalk, len: u64, hops: u64) -> u64 fails { Gap } {
+    if hops == 0 { return 0 }
+    ma_charge(mut w, hops)?
+    plan_charge_view_extra(mut w.work, len, hops, .Adapt)?
+}
+
+/// Rejects a clamped `View` before `heap_try_get`: charges its declared span and view hops, then
+/// validates the raw view against `n_len` without copying `len * depth`.
+priv fn ma_check_clamped_view(h: Heap, buf_id: CellId, head: MaBufHead, n_len: u64, mut w: MaWalk) fails { Gap } {
+    let .View { base, start, len } = h.cells[buf_id.raw.to_u64()] else { return }
+    if len == n_len { return }
+    ma_charge(mut w, len)?
+    let _ = ma_charge_view_hops(mut w, len, head.view_hops)?
+    let _ = heap_buf_inspect_view(h, base, start, len, n_len)?
+}
+
+@derive(Copy)
+priv enum StringBudget { Skip, Collect }
+
+/// Charges call-wide work for a `Diff` chain or a `View` over a `Diff` base and validates the
+/// chain before `heap_buf_inspect` / `heap_try_get`. A non-byte `Diff` also returns its root
+/// plus overwritten host string bytes when `strings` is `StringBudget.Collect`, capped at `VM_MAX_BYTES`.
+priv fn ma_buf_str_preflight(h: Heap, buf_id: CellId, head: MaBufHead, mut w: MaWalk, strings: StringBudget) -> MaBufPreflight fails { Gap } {
+    if head.is_diff {
+        ma_check_buf_chain_src_cells(h, w, buf_id, 1)?
+        let chain = plan_check_chain(h, mut w.work, mut w.diff_chains, buf_id, .AllowView, .Adapt)?
+        if h.cells[chain.root.raw.to_u64()] is .View { base, .. } {
+            ma_check_view_arena(h, base)?
+        }
+        let tail = if chain.root_len > head.len { chain.root_len - head.len } else { 0 }
+        ma_charge(mut w, chain.depth)?
+        ma_charge(mut w, tail)?
+        let view_extra = ma_charge_view_hops(mut w, chain.root_len, chain.root_view_hops)?
+        let extra_exp = ma_add_exp(ma_add_exp(chain.depth, tail)?, view_extra)?
+        if chain.is_bytes || strings is .Skip {
+            return MaBufPreflight { is_bytes: chain.is_bytes, str_bytes: 0, extra_exp }
+        }
+        let rstr = plan_value_root_str_bytes(h, mut w.root_str_bytes, chain.root, chain.root_len)?
+        let sum = ma_add_str_bytes(rstr, chain.diff_str_bytes)?
+        return MaBufPreflight { is_bytes: false, str_bytes: sum, extra_exp }
+    }
+    let view_extra = ma_charge_view_hops(mut w, head.len, head.view_hops)?
+    MaBufPreflight { is_bytes: head.is_bytes, str_bytes: 0, extra_exp: view_extra }
+}
+
+/// Charges an aggregate's field count and, for guest -> host, debits host string bytes for every
+/// field before `heap_*` clones its field vector, so dropped guest string fields still spend the
+/// call-wide clone budget.
+priv fn ma_preflight_agg_str(h: Heap, agg_cid: CellId, mut w: MaWalk, strings: StringBudget) fails { Gap } {
+    match h.cells[agg_cid.raw.to_u64()] {
+        .Plain(cell) => match cell {
+            .Record(fields) | .Enum { fields, .. } => {
+                ma_charge(mut w, fields.len())?
+                if strings is .Collect {
+                    for x in fields {
+                        w.cloned_str_bytes = ma_add_str_bytes(w.cloned_str_bytes, val_mat_str_bytes(x))?
+                    }
+                }
+            },
+            _ => (),
+        },
+        _ => (),
+    }
+}
+
+@derive(Copy)
+priv enum MaCheckRowSrc {
+    Root,
+    Node { nid: u32 },
+    EnumArm { nid: u32, arm_idx: u64 },
+}
+
+@derive(Copy)
+priv enum MaCheckWrap {
+    RowOnly,
+    Node { key: u64, depth: u64 },
+}
+
+@derive(Copy)
+priv struct MaCheckRowState {
+    priv cell_id: CellId,
+    priv depth: u64,
+    priv next_idx: u64,
+    priv cost: PlanCost,
+}
+
+@derive(Copy)
+priv struct MaCheckVecState {
+    priv elem: u32,
+    priv depth: u64,
+    priv key: u64,
+    priv next_idx: u64,
+    priv n_len: u64,
+    priv cost: PlanCost,
+}
+
+@derive(Copy)
+priv enum MaCheckFrame {
+    Row { src: MaCheckRowSrc, wrap: MaCheckWrap, state: MaCheckRowState },
+    Vec { state: MaCheckVecState },
+    Option { key: u64, depth: u64 },
+}
+
+@derive(Copy)
+priv enum MaCheckRun {
+    Node { nid: u32, id: Option<CellId>, depth: u64 },
+    Row { src: MaCheckRowSrc, wrap: MaCheckWrap, state: MaCheckRowState },
+    Vec { state: MaCheckVecState },
+    Done { cost: PlanCost },
+}
+
+priv fn ma_check_node_done(depth: u64, key: u64, cost: PlanCost, mut w: MaWalk) -> MaCheckRun fails { Gap } {
+    ma_check_height(depth, cost.height)?
+    w.check_memo.insert(key, cost)
+    .Done(cost)
+}
+
+priv fn ma_check_empty_row() -> MaRowPlan {
+    let slots: Vec<MaSlot> = []
+    MaRowPlan { src_len: 0, slots, same_order: true }
+}
+
+priv fn ma_check_row_begin(
+    owner: str,
+    row: MaRowPlan,
+    cell_id: CellId,
+    arity: u64,
+    depth: u64,
+    mut w: MaWalk,
+) -> MaCheckRowState fails { Gap } {
+    if arity != row.src_len {
+        fail Gap { what: "reflection: expected ${row.src_len} fields on `${owner}`, got ${arity}" }
+    }
+    ma_charge(mut w, row.slots.len())?
+    MaCheckRowState {
+        cell_id,
+        depth,
+        next_idx: 0,
+        cost: PlanCost { height: 0, expanded: 0, str_bytes: 0 },
+    }
+}
+
+priv fn ma_check_enter(
+    h: Heap,
+    plan: MaPlan,
+    nid: u32,
+    id: Option<CellId>,
+    depth: u64,
+    mut frames: Vec<MaCheckFrame>,
+    mut views: Vec<HeapBufView>,
+    mut w: MaWalk,
+) -> MaCheckRun fails { Gap } {
+    if plan.nodes[nid.to_u64()] is .Identity {
+        return .Done(PlanCost { height: 0, expanded: 1, str_bytes: 0 })
+    }
+    if depth > MA_MAX_DEPTH {
+        fail Gap { what: "reflection: value nesting exceeds ${MA_MAX_DEPTH}" }
+    }
+    let .Some(cid) = id else {
+        ma_charge(mut w, 1)?
+        fail Gap { what: "expected heap cell" }
+    }
+    let key = (nid.to_u64() << 32) | cid.raw.to_u64()
+    if w.check_memo.get_cloned(key) is .Some(cc) {
+        ma_check_height(depth, cc.height)?
+        return .Done(cc)
+    }
+    ma_charge(mut w, 1)?
+    let run: MaCheckRun = match plan.nodes[nid.to_u64()] {
+        .Identity => {
+            let cost = PlanCost { height: 0, expanded: 1, str_bytes: 0 }
+            ma_check_node_done(depth, key, cost, mut w)?
+        },
+        .Vec { elem, is_u8 } => {
+            let rec_id = heap_record_check(h, ma_check_non_diff(h, w, cid)?, 1)?
+            let .Some(raw_buf_id) = heap_field_cell_id(h, rec_id, 0) else {
+                fail Gap { what: "expected heap cell" }
+            }
+            let buf_id = ma_check_src_id(h, w, raw_buf_id)?
+            let head = ma_preflight_buf_head(h, buf_id, mut w)?
+            let n_len = head.len
+            // Reachable for undrifted Vec<Identity> plans checked via ma_check_guest.
+            let elem_identity = plan.nodes[elem.to_u64()] is .Identity
+            if head.view_clamped { ma_check_clamped_view(h, buf_id, head, n_len, mut w)? }
+            if n_len == 0 {
+                let pf = ma_buf_str_preflight(h, buf_id, head, mut w, .Collect)?
+                let bytes_backed = pf.is_bytes
+                if bytes_backed && !is_u8 { fail Gap { what: "reflection: expected heap cell" } }
+                let str_bytes = if head.is_diff && !pf.is_bytes { pf.str_bytes } else { 0 }
+                let expanded = ma_add_exp(1, pf.extra_exp)?
+                let cost = PlanCost { height: 1, expanded, str_bytes }
+                return ma_check_node_done(depth, key, cost, mut w)?
+            }
+            ma_charge(mut w, n_len)?
+            let pf = ma_buf_str_preflight(h, buf_id, head, mut w, .Collect)?
+            let bytes_backed = pf.is_bytes
+            if bytes_backed && !is_u8 { fail Gap { what: "reflection: expected heap cell" } }
+            let base_exp = ma_add_exp(1, pf.extra_exp)?
+            let flat_exp = ma_add_exp(base_exp, n_len)?
+            let bview = heap_buf_inspect(h, buf_id, n_len)?
+            if elem_identity {
+                if !head.is_bytes && !pf.is_bytes {
+                    ma_check_buf_view_strs(h, w, buf_id, bview, n_len)?
+                }
+                let str_bytes: u64 = if head.is_diff {
+                    if pf.is_bytes { 0 } else { pf.str_bytes }
+                } else if head.is_bytes {
+                    0
+                } else {
+                    ma_buf_view_str_bytes(h, bview, n_len)?
+                }
+                let cost = PlanCost { height: 1, expanded: flat_exp, str_bytes }
+                return ma_check_node_done(depth, key, cost, mut w)?
+            }
+            if bview is .Bytes {
+                if !is_u8 { fail Gap { what: "reflection: expected heap cell" } }
+                let cost = PlanCost { height: 1, expanded: flat_exp, str_bytes: 0 }
+                return ma_check_node_done(depth, key, cost, mut w)?
+            }
+            let sum_str = if head.is_diff && !pf.is_bytes { pf.str_bytes } else { 0 }
+            views.push(move bview)
+            .Vec(MaCheckVecState { elem, depth, key, next_idx: 0, n_len, cost: PlanCost { height: 0, expanded: base_exp, str_bytes: sum_str } })
+        },
+        .Option { src_none, src_some, elem, .. } => {
+            let (cell_id, tag, arity) = heap_enum_head(h, ma_check_non_diff(h, w, cid)?)?
+            if tag == src_none {
+                if arity != 0 { fail Gap { what: "reflection: expected 0 fields on Option.None, got ${arity}" } }
+                let cost = PlanCost { height: 1, expanded: 1, str_bytes: 0 }
+                ma_check_node_done(depth, key, cost, mut w)?
+            } else if tag == src_some {
+                if arity != 1 { fail Gap { what: "reflection: expected 1 field on Option.Some, got ${arity}" } }
+                if plan.nodes[elem.to_u64()] is .Identity {
+                    ma_check_field_str(h, w, cell_id, 0)?
+                    let str_bytes = ma_add_str_bytes(0, plan_field_str_bytes(h.cells, cell_id, 0))?
+                    let cost = PlanCost { height: 1, expanded: 2, str_bytes }
+                    return ma_check_node_done(depth, key, cost, mut w)?
+                }
+                let child_opt = heap_field_cell_id(h, cell_id, 0)
+                frames.push(.Option { key, depth })
+                .Node { nid: elem, id: child_opt, depth: depth + 1 }
+            } else {
+                fail Gap { what: "reflection: unknown Option variant tag ${tag}" }
+            }
+        },
+        .FalliblePlan => fail Gap { what: "reflection: FalliblePlan cannot be checked without walking" },
+        .Struct { owner, row } => {
+            let cell_id = heap_record_check(h, ma_check_non_diff(h, w, cid)?, row.src_len)?
+            let state = ma_check_row_begin(owner, row, cell_id, row.src_len, depth, mut w)?
+            .Row { src: .Node(nid), wrap: .Node { key, depth }, state }
+        },
+        .Enum { owner, arms } => {
+            let (cell_id, tag, arity) = heap_enum_head(h, ma_check_non_diff(h, w, cid)?)?
+            let ti = tag.to_u64()
+            if ti >= arms.len() {
+                fail Gap { what: "reflection: unknown variant tag ${tag} on `${owner}`" }
+            }
+            match arms[ti] {
+                .Missing(name) => fail Gap { what: "reflection: missing variant `${name}` on `${owner}`" },
+                .Map { row, .. } => {
+                    let state = ma_check_row_begin(owner, row, cell_id, arity, depth, mut w)?
+                    .Row { src: .EnumArm { nid, arm_idx: ti }, wrap: .Node { key, depth }, state }
+                },
+            }
+        },
+    }
+    run
+}
+
+priv fn ma_check_vec_step(
+    h: Heap,
+    state: MaCheckVecState,
+    mut frames: Vec<MaCheckFrame>,
+    mut views: Vec<HeapBufView>,
+    mut w: MaWalk,
+) -> MaCheckRun fails { Gap } {
+    let st = state
+    if st.next_idx < st.n_len {
+        let idx = st.next_idx
+        st.next_idx = idx + 1
+        let child_opt = heap_buf_view_cell_id(h, views[views.len() - 1], idx)
+        frames.push(.Vec(st))
+        return .Node { nid: st.elem, id: child_opt, depth: st.depth + 1 }
+    }
+    let _ = views.try_pop()
+    ma_check_node_done(st.depth, st.key, plan_cost_lift(st.cost), mut w)?
+}
+
+priv fn ma_check_row_advance(
+    h: Heap,
+    plan: MaPlan,
+    row: MaRowPlan,
+    src: MaCheckRowSrc,
+    wrap: MaCheckWrap,
+    state: MaCheckRowState,
+    mut frames: Vec<MaCheckFrame>,
+    mut w: MaWalk,
+) -> MaCheckRun fails { Gap } {
+    let st = state
+    while st.next_idx < row.slots.len() {
+        let idx = st.next_idx
+        st.next_idx = idx + 1
+        match row.slots[idx] {
+            .Copy { src: field_src, node } => {
+                if plan.nodes[node.to_u64()] is .Identity {
+                    ma_check_field_str(h, w, st.cell_id, field_src.to_u64())?
+                    let str_bytes = plan_field_str_bytes(h.cells, st.cell_id, field_src.to_u64())
+                    plan_cost_fold(mut st.cost, PlanCost { height: 0, expanded: 1, str_bytes })?
+                } else {
+                    let child_opt = heap_field_cell_id(h, st.cell_id, field_src.to_u64())
+                    frames.push(.Row { src, wrap, state: st })
+                    return .Node { nid: node, id: child_opt, depth: st.depth + 1 }
+                }
+            },
+            .Fill(fill) => {
+                st.cost.expanded = ma_add_exp(st.cost.expanded, 1)?
+                if plan.direction is .GuestToHost {
+                    if fill is .Str(value) {
+                        let sb = str_host_bytes(value.len())
+                        if sb != 0 { st.cost.str_bytes = ma_add_str_bytes(st.cost.str_bytes, sb)? }
+                    }
+                }
+            },
+        }
+    }
+    match wrap {
+        .RowOnly => .Done(st.cost),
+        .Node { key, depth } => {
+            ma_check_node_done(depth, key, plan_cost_wrap(st.cost)?, mut w)?
+        },
+    }
+}
+
+priv fn ma_check_row_step(
+    h: Heap,
+    plan: MaPlan,
+    root_row: MaRowPlan,
+    src: MaCheckRowSrc,
+    wrap: MaCheckWrap,
+    state: MaCheckRowState,
+    mut frames: Vec<MaCheckFrame>,
+    mut w: MaWalk,
+) -> MaCheckRun fails { Gap } {
+    match src {
+        .Root => ma_check_row_advance(h, plan, root_row, src, wrap, state, mut frames, mut w)?,
+        .Node(nid) => match plan.nodes[nid.to_u64()] {
+            .Struct { row, .. } => ma_check_row_advance(h, plan, row, src, wrap, state, mut frames, mut w)?,
+            _ => fail Gap { what: "reflection: expected struct node for row" },
+        },
+        .EnumArm { nid, arm_idx } => match plan.nodes[nid.to_u64()] {
+            .Enum { arms, .. } => match arms[arm_idx] {
+                .Map { row, .. } => ma_check_row_advance(h, plan, row, src, wrap, state, mut frames, mut w)?,
+                .Missing => fail Gap { what: "reflection: expected mapped enum variant for row" },
+            },
+            _ => fail Gap { what: "reflection: expected enum node for row" },
+        },
+    }
+}
+
+priv fn ma_check_resume(frame: MaCheckFrame, ccost: PlanCost, mut w: MaWalk) -> MaCheckRun fails { Gap } {
+    match frame {
+        .Option { key, depth } => {
+            ma_check_node_done(depth, key, plan_cost_wrap(ccost)?, mut w)?
+        },
+        .Row { src, wrap, state } => {
+            let st = state
+            plan_cost_fold(mut st.cost, ccost)?
+            .Row { src, wrap, state: st }
+        },
+        .Vec(state) => {
+            let st = state
+            plan_cost_fold(mut st.cost, ccost)?
+            .Vec(st)
+        },
+    }
+}
+
+priv fn ma_check_run(
+    h: Heap,
+    plan: MaPlan,
+    root_row: MaRowPlan,
+    start: MaCheckRun,
+    mut w: MaWalk,
+) -> PlanCost fails { Gap } {
+    let frames: Vec<MaCheckFrame> = []
+    let views: Vec<HeapBufView> = []
+    let cur: MaCheckRun = start
+    loop {
+        match cur {
+            .Done(cost) => {
+                let .Some(frame) = frames.try_pop() else { return cost }
+                cur = ma_check_resume(frame, cost, mut w)?
+            },
+            .Node { nid, id, depth } => {
+                cur = ma_check_enter(h, plan, nid, id, depth, mut frames, mut views, mut w)?
+            },
+            .Row { src, wrap, state } => {
+                cur = ma_check_row_step(h, plan, root_row, src, wrap, state, mut frames, mut w)?
+            },
+            .Vec(state) => {
+                cur = ma_check_vec_step(h, state, mut frames, mut views, mut w)?
+            },
+        }
+    }
+}
+
+priv fn ma_check_guest_row(
+    h: Heap,
+    plan: MaPlan,
+    owner: str,
+    row: MaRowPlan,
+    cell_id: CellId,
+    arity: u64,
+    mut w: MaWalk,
+    depth: u64,
+) -> PlanCost fails { Gap } {
+    let state = ma_check_row_begin(owner, row, cell_id, arity, depth, mut w)?
+    ma_check_run(h, plan, row, .Row { src: .Root, wrap: .RowOnly, state }, mut w)?
+}
+
+priv fn ma_check_guest_opt_cost(
+    h: Heap,
+    plan: MaPlan,
+    nid: u32,
+    id_opt: Option<CellId>,
+    mut w: MaWalk,
+    depth: u64,
+) -> PlanCost fails { Gap } {
+    let root_row = ma_check_empty_row()
+    ma_check_run(h, plan, root_row, .Node { nid, id: id_opt, depth }, mut w)?
+}
+
+/// Read-only memoized height, expanded-node, and host string-byte check for retained
+/// (undrifted) guest subtrees. Allocates zero heap cells and clones no `Val`s, preventing a
+/// shared DAG inside an unchanged subtree (mixed-drift or identical-layout `DerivePlan`) from
+/// bypassing `MA_MAX_DEPTH`, `MA_MAX_WORK`, or `VM_MAX_BYTES` inside `plan_of`.
+priv fn ma_check_guest(h: Heap, plan: MaPlan, nid: u32, v: Val, mut w: MaWalk, depth: u64) -> PlanCost fails { Gap } {
+    if plan.nodes[nid.to_u64()] is .Identity {
+        ma_check_src_str(h, w, v)?
+        return plan_value_leaf(v)?
+    }
+    ma_check_guest_opt_cost(h, plan, nid, heap_val_cell_id(v), mut w, depth)?
+}

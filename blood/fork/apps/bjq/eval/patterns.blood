@@ -1,0 +1,648 @@
+/// Streaming destructuring pattern walker shared across `as`, `foreach`, `reduce`, and `path`.
+namespace bjq;
+
+@derive(Copy)
+priv enum BindConflict { KeepFirst, Overwrite }
+
+@derive(Copy)
+priv enum PatternArms {
+    Single,
+    Choice { count: u64, width: u64 },
+}
+
+priv fn bind_cell(mut row: Vec<Option<Value>>, slot: u64, move v: Value, conflict: BindConflict) {
+    if row.len() < slot {
+        let pad = slot - row.len()
+        row.reserve(pad + 1)
+        for _ in 0..pad { row.push(.None) }
+    }
+    if row.len() == slot {
+        row.push(.Some(move v))
+    } else if conflict is .Overwrite || row[slot] is .None {
+        let prev = std.mem.replace(mut row[slot], .Some(move v))
+        drop_opt_value_iter(move prev)
+    } else {
+        drop_value_iter(move v)
+    }
+}
+
+priv fn clone_opt_row(row: Vec<Option<Value>>) -> Vec<Option<Value>> {
+    let out: Vec<Option<Value>> = Vec.with_capacity(row.len())
+    for cell in row {
+        out.push(match cell {
+            .Some(v) => .Some(clone_value(v)),
+            .None => .None,
+        })
+    }
+    move out
+}
+
+priv fn drop_opt_row(mut row: Vec<Option<Value>>) {
+    while row.len() > 0 { drop_opt_value_iter(row.items.pop()) }
+}
+
+priv fn finish_opt_row(move row: Vec<Option<Value>>, width: u64) -> Vec<Value> {
+    let n = if row.len() > width { row.len() } else { width }
+    let out: Vec<Value> = Vec.with_capacity(n)
+    for cell in mut row {
+        let taken = std.mem.replace(mut cell, .None)
+        out.push(match move taken {
+            .Some(v) => move v,
+            .None => .Null,
+        })
+    }
+    if out.len() < width {
+        let pad = width - out.len()
+        for _ in 0..pad { out.push(.Null) }
+    }
+    move out
+}
+
+@derive(Copy)
+priv enum PatNodeKind {
+    Var { slot: u64 },
+    Array { len: u64 },
+    Object { len: u64 },
+    Choice,
+}
+
+@derive(Copy)
+priv enum PatBody {
+    Bind { body: NodeId },
+    Foreach { fold: u64, update: NodeId, extract: Option<NodeId> },
+    Reduce { fold: u64, update: NodeId },
+    PathBind { op_slot: u64, body: NodeId },
+}
+
+/// Value carried by a [[PatternTask]]: `.Root` borrows the caller's `item` without cloning it
+/// unless a branching computed key suspends into [[PatKeyFrame]].
+priv enum PatVal {
+    Root,
+    Owned(Value),
+}
+
+priv fn pat_val_take(move pv: PatVal, root: Value) -> Value {
+    match move pv {
+        .Root => clone_value(root),
+        .Owned(v) => move v,
+    }
+}
+
+priv fn pat_val_clone_owned(pv: PatVal) -> PatVal fails { Fault } {
+    match pv {
+        .Owned(v) => .Owned(clone_value(v)),
+        .Root => fail runtime("internal: unmaterialized root in saved pattern task"),
+    }
+}
+
+priv fn drop_pat_val(move pv: PatVal) {
+    if move pv is .Owned(v) { drop_value_iter(move v) }
+}
+
+priv enum PatternTask {
+    Match { path: Vec<u64>, val: PatVal },
+    ArrayRest { path: Vec<u64>, next: u64, parent: PatVal },
+    ObjRest { path: Vec<u64>, next: u64, len: u64, parent: PatVal },
+}
+
+priv struct PatKeyFrame {
+    priv owner: NodeId,
+    priv arm: Option<u64>,
+    priv parent: Value,
+    priv pat_path: Vec<u64>,
+    priv tasks: Vec<PatternTask>,
+    priv row: Vec<Option<Value>>,
+    priv width: u64,
+    priv conflict: BindConflict,
+    priv env: u64,
+    priv body: PatBody,
+    priv input: Value,
+}
+
+priv fn clone_pattern_tasks(tasks: Vec<PatternTask>) -> Vec<PatternTask> fails { Fault } {
+    let out: Vec<PatternTask> = Vec.with_capacity(tasks.len())
+    errdefer { drop_pattern_tasks(mut out) }
+    for task in tasks {
+        let cloned: PatternTask = match task {
+            .Match { path, val } => .Match { path: path.clone(), val: pat_val_clone_owned(val)? },
+            .ArrayRest { path, next, parent } => .ArrayRest {
+                path: path.clone(),
+                next,
+                parent: pat_val_clone_owned(parent)?,
+            },
+            .ObjRest { path, next, len, parent } => .ObjRest {
+                path: path.clone(),
+                next,
+                len,
+                parent: pat_val_clone_owned(parent)?,
+            },
+        }
+        out.push(move cloned)
+    }
+    move out
+}
+
+priv fn materialize_pattern_tasks(move tasks: Vec<PatternTask>, root: Value) -> Vec<PatternTask> {
+    for task in mut tasks {
+        match task {
+            .Match { val: .Root, .. } => {
+                let prev = std.mem.replace(mut task, .Match { path: [], val: .Root })
+                let .Match { path, .. } = move prev else { continue }
+                task = .Match { path: move path, val: .Owned(clone_value(root)) }
+            },
+            .ArrayRest { parent: .Root, .. } => {
+                let prev = std.mem.replace(mut task, .Match { path: [], val: .Root })
+                let .ArrayRest { path, next, .. } = move prev else { continue }
+                task = .ArrayRest { path: move path, next, parent: .Owned(clone_value(root)) }
+            },
+            .ObjRest { parent: .Root, .. } => {
+                let prev = std.mem.replace(mut task, .Match { path: [], val: .Root })
+                let .ObjRest { path, next, len, .. } = move prev else { continue }
+                task = .ObjRest { path: move path, next, len, parent: .Owned(clone_value(root)) }
+            },
+            _ => (),
+        }
+    }
+    move tasks
+}
+
+priv fn drop_pattern_tasks(mut tasks: Vec<PatternTask>) {
+    while tasks.len() > 0 {
+        match tasks.items.pop() {
+            .Match { val, .. } => drop_pat_val(move val),
+            .ArrayRest { parent, .. } => drop_pat_val(move parent),
+            .ObjRest { parent, .. } => drop_pat_val(move parent),
+        }
+    }
+}
+
+priv fn pop_pat_key_frame(mut ast: Ast, slot: u64) {
+    while ast.pat_keys.len() > slot {
+        let frame = ast.pat_keys.items.pop()
+        drop_value_iter(move frame.parent)
+        drop_pattern_tasks(mut frame.tasks)
+        drop_opt_row(mut frame.row)
+        drop_value_iter(move frame.input)
+    }
+}
+
+priv fn push_child_path(base: Vec<u64>, idx: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(base.len() + 1)
+    for step in base { out.push(step) }
+    out.push(idx)
+    move out
+}
+
+priv fn pat_kind_of(pat: Pattern) -> PatNodeKind {
+    match pat {
+        .Var { slot } => .Var { slot },
+        .Array { parts } => .Array { len: parts.len() },
+        .Object { fields } => .Object { len: fields.len() },
+        .Choice => .Choice,
+    }
+}
+
+@derive(Copy)
+priv enum PatQuery {
+    Kind,
+    ChildKind { idx: u64 },
+    FieldKey { idx: u64 },
+}
+
+priv enum PatLookup {
+    Kind(PatNodeKind),
+    FieldKey(Key),
+}
+
+priv fn pat_walk_in(
+    pat: Pattern,
+    path: [u64],
+    at: u64,
+    query: PatQuery,
+) -> PatLookup fails { Fault } {
+    if at < path.len() {
+        let idx = path[at]
+        return match pat {
+            .Array { parts } => pat_walk_in(parts[idx], path, at + 1, query)?,
+            .Object { fields } => pat_walk_in(fields[idx].pat, path, at + 1, query)?,
+            _ => fail runtime("internal: invalid pattern traversal"),
+        }
+    }
+    match query {
+        .Kind => .Kind(pat_kind_of(pat)),
+        .ChildKind { idx } => match pat {
+            .Array { parts } => .Kind(pat_kind_of(parts[idx])),
+            .Object { fields } => .Kind(pat_kind_of(fields[idx].pat)),
+            _ => fail runtime("internal: invalid pattern child lookup"),
+        },
+        .FieldKey { idx } => match pat {
+            .Object { fields } => .FieldKey(match fields[idx].key {
+                .Name { text } => .Name { text: text.clone() },
+                .Expr { node } => .Expr { node },
+            }),
+            _ => fail runtime("internal: invalid pattern field lookup"),
+        },
+    }
+}
+
+priv fn pat_lookup(
+    ast: Ast,
+    owner: NodeId,
+    arm: Option<u64>,
+    path: [u64],
+    query: PatQuery,
+) -> PatLookup fails { Fault } {
+    match ast.nodes[owner.raw] {
+        .Bind { pattern, .. } | .Foreach { pattern, .. } | .Reduce { pattern, .. } => match arm {
+            .Some(i) => match pattern {
+                .Choice { arms, .. } => pat_walk_in(arms[i], path, 0, query)?,
+                _ => fail runtime("internal: pattern arm outside choice"),
+            },
+            .None => pat_walk_in(pattern, path, 0, query)?,
+        },
+        _ => fail runtime("internal: pattern owner is not a binding"),
+    }
+}
+
+priv fn pat_kind_at(
+    ast: Ast,
+    owner: NodeId,
+    arm: Option<u64>,
+    path: [u64],
+    child: Option<u64>,
+) -> PatNodeKind fails { Fault } {
+    let query = match child {
+        .Some(idx) => PatQuery.ChildKind { idx },
+        .None => PatQuery.Kind,
+    }
+    let .Kind(kind) = pat_lookup(ast, owner, arm, path, query)? else {
+        fail runtime("internal: unexpected pattern kind lookup")
+    }
+    kind
+}
+
+priv fn pat_field_key_at(
+    ast: Ast,
+    owner: NodeId,
+    arm: Option<u64>,
+    path: [u64],
+    field_idx: u64,
+) -> Key fails { Fault } {
+    let .FieldKey(key) = pat_lookup(ast, owner, arm, path, .FieldKey { idx: field_idx })? else {
+        fail runtime("internal: unexpected pattern key lookup")
+    }
+    move key
+}
+
+priv fn pattern_arms(ast: Ast, owner: NodeId) -> PatternArms {
+    match ast.nodes[owner.raw] {
+        .Bind { pattern, .. } | .Foreach { pattern, .. } | .Reduce { pattern, .. } => match pattern {
+            .Choice { arms, width } => .Choice { count: arms.len(), width },
+            _ => .Single,
+        },
+        _ => .Single,
+    }
+}
+
+priv fn run_pat_key_limited(
+    mut ast: Ast,
+    slot: u64,
+    move key: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let got = std.buf.new<Value>()
+    defer { drain_buf_iter(mut got) }
+    try { dyn_index_into(ast.pat_keys[slot].parent, key, false, mut got)? } catch {
+        err => { drop_value_iter(move key); fail err },
+    }
+    drop_value_iter(move key)
+    let owner = ast.pat_keys[slot].owner
+    let arm = ast.pat_keys[slot].arm
+    let next_tasks = clone_pattern_tasks(ast.pat_keys[slot].tasks)?
+    next_tasks.push(.Match { path: ast.pat_keys[slot].pat_path.clone(), val: .Owned(got.pop()) })
+    let next_row = clone_opt_row(ast.pat_keys[slot].row)
+    let width = ast.pat_keys[slot].width
+    let conflict = ast.pat_keys[slot].conflict
+    let env = ast.pat_keys[slot].env
+    let body = ast.pat_keys[slot].body
+    // Check `input` out of `ast.pat_keys[slot]` instead of deep-cloning it on every yielded key:
+    // `conts[at..]` is strictly outer to this `PatternKey` frame, so inner keys push higher slots
+    // and cannot re-enter `slot`.
+    let input = std.mem.replace(mut ast.pat_keys[slot].input, .Null)
+    let failed: Option<Fault> = try {
+        stream_pattern_tasks(
+            mut ast, owner, arm, .Null, move next_tasks, move next_row, width, conflict,
+            env, body, conts, at, input, stop, mut sink,
+        )?
+        .None
+    } catch { err => .Some(err) }
+    ast.pat_keys[slot].input = move input
+    if failed is .Some(err) { fail err }
+}
+
+priv fn run_pattern_body(
+    mut ast: Ast,
+    env: u64,
+    body: PatBody,
+    move vars: Vec<Value>,
+    conts: Vec<Cont>,
+    at: u64,
+    input: Value,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    match body {
+        .Bind { body: body_id } => {
+            let prev = ast.cur
+            let frame = push_frame(mut ast, env, move vars, [])
+            defer { pop_frame(mut ast, frame, prev) }
+            eval_stage_limited(mut ast, body_id, conts, at, input, stop, mut sink)?
+        },
+        .Foreach { fold, update, extract } => {
+            let prev = ast.cur
+            let frame = push_frame(mut ast, env, move vars, [])
+            defer { pop_frame(mut ast, frame, prev) }
+            run_fold_value(mut ast, fold, update, extract, conts, at, stop, mut sink)?
+        },
+        .Reduce { fold, update } => {
+            let prev = ast.cur
+            let frame = push_frame(mut ast, env, move vars, [])
+            defer { pop_frame(mut ast, frame, prev) }
+            reduce_fold_step(mut ast, fold, update)?
+        },
+        .PathBind { op_slot, body: body_id } => {
+            run_path_bind_body(mut ast, op_slot, body_id, env, move vars, mut sink)?
+        },
+    }
+}
+
+priv fn advance_obj_field(
+    ast: Ast,
+    owner: NodeId,
+    arm: Option<u64>,
+    move path: Vec<u64>,
+    next: u64,
+    len: u64,
+    move parent: PatVal,
+    move child_val: Value,
+    conflict: BindConflict,
+    mut row: Vec<Option<Value>>,
+    mut tasks: Vec<PatternTask>,
+) fails { Fault } {
+    let child_kind = try { pat_kind_at(ast, owner, arm, path.view_of(), .Some(next))? } catch {
+        err => {
+            drop_pat_val(move parent)
+            drop_value_iter(move child_val)
+            fail err
+        },
+    }
+    if child_kind is .Var { slot } {
+        bind_cell(mut row, slot, move child_val, conflict)
+        if next + 1 < len {
+            tasks.push(.ObjRest { path: move path, next: next + 1, len, parent: move parent })
+        } else {
+            drop_pat_val(move parent)
+        }
+    } else {
+        let child_path = push_child_path(path, next)
+        if next + 1 < len {
+            tasks.push(.ObjRest { path: move path, next: next + 1, len, parent: move parent })
+        } else {
+            drop_pat_val(move parent)
+        }
+        tasks.push(.Match { path: move child_path, val: .Owned(move child_val) })
+    }
+}
+
+/// Streams a destructuring pattern depth-first into `body`: array elements run right-to-left,
+/// object fields run left-to-right, single-value computed keys advance iteratively without
+/// recursion, and branching computed keys stream through `ContKind.PatternKey` so a cutoff stops
+/// before later keys or inputs run.
+priv fn stream_pattern_tasks(
+    mut ast: Ast,
+    owner: NodeId,
+    arm: Option<u64>,
+    root: Value,
+    move tasks: Vec<PatternTask>,
+    move row: Vec<Option<Value>>,
+    width: u64,
+    conflict: BindConflict,
+    env: u64,
+    body: PatBody,
+    conts: Vec<Cont>,
+    at: u64,
+    input: Value,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    defer {
+        drop_pattern_tasks(mut tasks)
+        drop_opt_row(mut row)
+    }
+    loop {
+        if sink_reached(sink, stop) { return }
+        if tasks.len() == 0 {
+            let vars = finish_opt_row(std.mem.replace(mut row, []), width)
+            run_pattern_body(mut ast, env, body, move vars, conts, at, input, stop, mut sink)?
+            return
+        }
+        let task = tasks.items.pop()
+        match move task {
+            .Match { path, val } => match try { pat_kind_at(ast, owner, arm, path.view_of(), .None)? } catch {
+                err => { drop_pat_val(move val); fail err },
+            } {
+                .Var { slot } => bind_cell(mut row, slot, pat_val_take(move val, root), conflict),
+                .Array { len } => if len == 0 {
+                    drop_pat_val(move val)
+                } else {
+                    tasks.push(.ArrayRest { path: move path, next: len, parent: move val })
+                },
+                .Object { len } => if len == 0 {
+                    drop_pat_val(move val)
+                } else {
+                    tasks.push(.ObjRest { path: move path, next: 0, len, parent: move val })
+                },
+                .Choice => {
+                    drop_pat_val(move val)
+                    fail runtime("a pattern alternative must be outermost")
+                },
+            },
+            .ArrayRest { path, next, parent } => {
+                let idx = next - 1
+                let got = std.buf.new<Value>()
+                defer { drain_buf_iter(mut got) }
+                try {
+                    match parent {
+                        .Root => index_into(root, idx.to_i64(), false, mut got)?,
+                        .Owned(pv) => index_into(pv, idx.to_i64(), false, mut got)?,
+                    }
+                } catch {
+                    err => { drop_pat_val(move parent); fail err },
+                }
+                let child_kind = try { pat_kind_at(ast, owner, arm, path.view_of(), .Some(idx))? } catch {
+                    err => { drop_pat_val(move parent); fail err },
+                }
+                let child_val = got.pop()
+                if child_kind is .Var { slot } {
+                    bind_cell(mut row, slot, move child_val, conflict)
+                    if idx > 0 {
+                        tasks.push(.ArrayRest { path: move path, next: idx, parent: move parent })
+                    } else {
+                        drop_pat_val(move parent)
+                    }
+                } else {
+                    let child_path = push_child_path(path, idx)
+                    if idx > 0 {
+                        tasks.push(.ArrayRest { path: move path, next: idx, parent: move parent })
+                    } else {
+                        drop_pat_val(move parent)
+                    }
+                    tasks.push(.Match { path: move child_path, val: .Owned(move child_val) })
+                }
+            },
+            .ObjRest { path, next, len, parent } => {
+                let field_key = try { pat_field_key_at(ast, owner, arm, path.view_of(), next)? } catch {
+                    err => { drop_pat_val(move parent); fail err },
+                }
+                match move field_key {
+                    .Name { text } => {
+                        let got = std.buf.new<Value>()
+                        defer { drain_buf_iter(mut got) }
+                        try {
+                            match parent {
+                                .Root => field_into(root, text, false, mut got)?,
+                                .Owned(pv) => field_into(pv, text, false, mut got)?,
+                            }
+                        } catch {
+                            err => { drop_pat_val(move parent); fail err },
+                        }
+                        advance_obj_field(
+                            ast, owner, arm, move path, next, len, move parent,
+                            got.pop(), conflict, mut row, mut tasks,
+                        )?
+                    },
+                    .Expr { node } if !multiple(ast.flow, node) => {
+                        let keys = std.buf.new<Value>()
+                        defer { drain_buf_iter(mut keys) }
+                        try {
+                            match parent {
+                                .Root => eval_into(mut ast, node, root, mut keys)?,
+                                .Owned(pv) => eval_into(mut ast, node, pv, mut keys)?,
+                            }
+                        } catch {
+                            err => { drop_pat_val(move parent); fail err },
+                        }
+                        if keys.len() == 0 {
+                            drop_pat_val(move parent)
+                            return
+                        }
+                        let got = std.buf.new<Value>()
+                        defer { drain_buf_iter(mut got) }
+                        try {
+                            match parent {
+                                .Root => dyn_index_into(root, keys.get(0), false, mut got)?,
+                                .Owned(pv) => dyn_index_into(pv, keys.get(0), false, mut got)?,
+                            }
+                        } catch {
+                            err => { drop_pat_val(move parent); fail err },
+                        }
+                        advance_obj_field(
+                            ast, owner, arm, move path, next, len, move parent,
+                            got.pop(), conflict, mut row, mut tasks,
+                        )?
+                    },
+                    .Expr { node } => {
+                        if ast.products >= ast.max_depth {
+                            drop_pat_val(move parent)
+                            fail runtime("recursion limit exceeded")
+                        }
+                        ast.products += 1
+                        defer { ast.products -= 1 }
+                        let owned_parent = pat_val_take(move parent, root)
+                        let child_path = push_child_path(path, next)
+                        let key_parent = clone_value(owned_parent)
+                        if next + 1 < len {
+                            tasks.push(.ObjRest { path: move path, next: next + 1, len, parent: .Owned(clone_value(owned_parent)) })
+                        }
+                        let saved_tasks = materialize_pattern_tasks(std.mem.replace(mut tasks, []), root)
+                        let slot = ast.pat_keys.len()
+                        ast.pat_keys.push(PatKeyFrame {
+                            owner,
+                            arm,
+                            parent: move owned_parent,
+                            pat_path: move child_path,
+                            tasks: move saved_tasks,
+                            row: std.mem.replace(mut row, []),
+                            width,
+                            conflict,
+                            env,
+                            body,
+                            input: clone_value(input),
+                        })
+                        defer { pop_pat_key_frame(mut ast, slot) }
+                        let key_conts = conts_prefix(Cont { id: node, env, kind: .PatternKey { slot } }, conts, at)
+                        try {
+                            eval_stage_limited(mut ast, node, key_conts, 0, key_parent, stop, mut sink)?
+                        } catch {
+                            err => { drop_value_iter(move key_parent); fail err },
+                        }
+                        drop_value_iter(move key_parent)
+                        return
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn retry_pattern(mut ast: Ast, move err: Fault, attempt: u64, count: u64) fails { Fault } {
+    if !(err.kind is .Runtime) || attempt + 1 == count { fail err }
+    drop_opt_value_iter(take_error_value(mut ast))
+}
+
+priv fn run_pattern_arms(
+    mut ast: Ast,
+    owner: NodeId,
+    env: u64,
+    body: PatBody,
+    conts: Vec<Cont>,
+    at: u64,
+    input: Value,
+    item: Value,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let arms = pattern_arms(ast, owner)
+    let (count, width, conflict): (u64, u64, BindConflict) = match arms {
+        .Single => (1, 0, .KeepFirst),
+        .Choice { count, width } => (count, width, .Overwrite),
+    }
+    for i in 0..count {
+        // `?//` retries even if the *body* raised the fault. Values it
+        // already emitted remain in the sink. An empty result is success.
+        let arm: Option<u64> = if arms is .Choice { .. } { .Some(i) } else { .None }
+        let saved_try_esc = ast.try_escape
+        let saved_path_esc: PathEscape = if body is .PathBind { op_slot, .. } {
+            path_op_escape(ast, op_slot)
+        } else {
+            .Open
+        }
+        let failed: Option<Fault> = try {
+            let tasks: Vec<PatternTask> = [.Match { path: [], val: .Root }]
+            stream_pattern_tasks(
+                mut ast, owner, arm, item, move tasks, [], width, conflict,
+                env, body, conts, at, input, stop, mut sink,
+            )?
+            .None
+        } catch { err => .Some(err) }
+        let .Some(err) = failed else { return }
+        retry_pattern(mut ast, err, i, count)?
+        ast.try_escape = saved_try_esc
+        if body is .PathBind { op_slot, .. } {
+            path_op_restore_escape(mut ast, op_slot, saved_path_esc)
+        }
+    }
+}

@@ -1,0 +1,947 @@
+namespace flac
+
+priv fn subframe_put_bits(mut buf: [u8], pos: u64, width: u64, value: u64) -> u64 {
+    let i = 0u64
+    while i < width {
+        let bit_index = pos + i
+        let byte_index = bit_index >> 3u64
+        let bit_in_byte = 7u64 - (bit_index & 7u64)
+        let shift = width - 1u64 - i
+        if ((value >> shift) & 1u64) != 0u64 {
+            buf[byte_index] = buf[byte_index] | (1u64 << bit_in_byte).to_u8()
+        }
+        i += 1u64
+    }
+    pos + width
+}
+
+priv fn subframe_put_unary(mut buf: [u8], pos: u64, zeros: u64) -> u64 {
+    subframe_put_bits(mut buf, pos, zeros + 1, 1)
+}
+
+priv fn subframe_result(data: [u8], depth: u64, mut samples: [i64]) -> Result<(), Error> {
+    let bits = Bits { pos: 0u64 }
+    try {
+        .Ok(read_subframe(mut bits, data, depth, mut samples)?)
+    } catch { e => .Err(e) }
+}
+
+priv fn sf_fill_lpc_coeffs(order: u64, shift: i64, mut coeffs: [i64]) {
+    for j in 0..order {
+        let sign = if ((j + order) & 1) == 0 { 1i64 } else { -1i64 }
+        let mag = if shift == 0 {
+            1u64
+        } else {
+            1u64 + ((j + order + shift.to_u64()) % 3u64)
+        }
+        coeffs[j] = sign * mag.to_i64()
+    }
+}
+
+priv fn sf_fill_lpc_samples(order: u64, shift: i64, mut samples: [i64]) {
+    let ord = order.to_i64()
+    for i in 0..samples.len() {
+        if i < order {
+            let k = i.to_i64()
+            samples[i] = ((k * 17 + ord * 3 + shift * 2) % 41) - 20
+        } else {
+            let r = (i - order).to_i64()
+            samples[i] = ((r * 5 + ord * 2 + shift) % 13) - 6
+        }
+    }
+}
+
+priv fn ref_restore_lpc(mut samples: [i64], coeffs: [i64], shift: i64, limit: i64) -> bool {
+    let order = coeffs.len()
+    for i in order..samples.len() {
+        let sum = 0i64
+        for j in 0..order {
+            sum += coeffs[j] * samples[i - order + j]
+        }
+        let value = (sum >> shift) + samples[i]
+        if value < -limit || value >= limit { return false }
+        samples[i] = value
+    }
+    true
+}
+
+priv fn sf_restore_result(mut samples: [i64], coeffs: [i64], shift: i64, limit: i64) -> Result<(), Error> {
+    try { .Ok(restore_lpc(mut samples, coeffs, shift, limit)?) } catch { e => .Err(e) }
+}
+
+priv fn sf_check_lpc_bounds(order: u64, offset: u64, value: i64, limit: i64, expect_ok: bool, general: bool) {
+    let coeffs: [i64; 32] = [0; 32]
+    let n = if general || order < 6 { order + 8 } else { 2 * order + 4 }
+    let target = order + offset
+    let fixed: [i64; 48] = [0; 48]
+    fixed[target] = value
+    let ok = if general {
+        restore_lpc_general(mut fixed[0..n], coeffs[0..order], 0, limit)
+    } else {
+        restore_lpc_fixed(order, mut fixed[0..n], coeffs[0..order], 0, limit)
+    }
+    assert ok == expect_ok
+    assert fixed[target] == value
+    let restored: [i64; 48] = [0; 48]
+    restored[target] = value
+    let r = sf_restore_result(mut restored[0..n], coeffs[0..order], 0, limit)
+    if expect_ok {
+        assert r is .Ok(())
+    } else {
+        assert r is .Err(.Malformed)
+    }
+}
+
+priv fn sf_zigzag_decode(value: u64) -> i64 {
+    let half = (value >> 1).to_i64()
+    if (value & 1) != 0 { -half - 1 } else { half }
+}
+
+priv fn ref_read_rice(data: [u8], start: u64, k: u64, mut samples: [i64]) -> u64 fails { Error } {
+    let pos = start
+    let end = data.len() * 8
+    let mask = (1u64 << k) - 1
+    for sample in mut samples {
+        let q = 0u64
+        let found = false
+        while !found {
+            if pos >= end { fail .Truncated }
+            let byte_q = data[pos >> 3].to_u64()
+            let bit = (byte_q >> (7u64 - (pos & 7u64))) & 1u64
+            pos += 1
+            if bit == 1u64 {
+                found = true
+            } else {
+                q += 1
+            }
+        }
+        if q > (4_294_967_294u64 >> k) { fail .Malformed }
+        let tail = 0u64
+        let j = 0u64
+        while j < k {
+            if pos >= end { fail .Truncated }
+            let byte_t = data[pos >> 3].to_u64()
+            let tail_bit = (byte_t >> (7u64 - (pos & 7u64))) & 1u64
+            tail = (tail << 1) | tail_bit
+            pos += 1
+            j += 1
+        }
+        let value = (q << k) | (tail & mask)
+        if value > 4_294_967_294u64 { fail .Malformed }
+        let half = (value >> 1).to_i64()
+        sample = if (value & 1u64) != 0 { -half - 1 } else { half }
+    }
+    pos
+}
+
+priv fn sf_put_rice(mut w: Writer, residuals: [i64], k: u64) {
+    let mask = (1u64 << k) - 1
+    for r in residuals {
+        let mag = r.unsigned_abs()
+        let value = if r >= 0 { mag << 1 } else { (mag << 1) - 1 }
+        write_unary(mut w, value >> k)
+        write_bits(mut w, k, value & mask)
+    }
+}
+
+priv fn sf_encode_rice(residuals: [i64], k: u64) -> Vec<u8> {
+    let w = Writer { bytes: [], held: 0, used: 0 }
+    sf_put_rice(mut w, residuals, k)
+    pad_byte(mut w)
+    move w.bytes
+}
+
+priv fn sf_partition_result(data: [u8], k: u64, mut samples: [i64]) -> Result<u64, Error> {
+    let b = Bits { pos: 0u64 }
+    try {
+        read_partition(mut b, data, k, mut samples)?
+        .Ok(b.pos)
+    } catch { e => .Err(e) }
+}
+
+priv fn sf_fast_partition_result(data: [u8], k: u64, mut samples: [i64]) -> Result<u64, Error> {
+    let b = Bits { pos: 0u64 }
+    try {
+        read_partition_fast(mut b, data, k, mut samples)?
+        .Ok(b.pos)
+    } catch { e => .Err(e) }
+}
+
+priv fn ref_pack_16(assignment: u8, a: [i64], b: [i64], mut dest: [u8]) -> u64 {
+    let n = a.len()
+    let oob = 0u64
+    for i in 0..n {
+        let left = a[i]
+        let right = if assignment == 0 { 0i64 } else { b[i] }
+        if assignment == 8 { right = left - b[i] }
+        else if assignment == 9 { left += right }
+        else if assignment == 10 {
+            right = left - (b[i] >> 1)
+            left = right + b[i]
+        }
+        if assignment == 0 {
+            if left < -32768 || left > 32767 { oob = 1 }
+            dest[i * 2] = left.to_u8()
+            dest[i * 2 + 1] = (left >> 8).to_u8()
+        } else {
+            if left < -32768 || left > 32767 || right < -32768 || right > 32767 { oob = 1 }
+            dest[i * 4] = left.to_u8()
+            dest[i * 4 + 1] = (left >> 8).to_u8()
+            dest[i * 4 + 2] = right.to_u8()
+            dest[i * 4 + 3] = (right >> 8).to_u8()
+        }
+    }
+    oob
+}
+
+priv fn ref_pack_24(assignment: u8, a: [i64], b: [i64], mut dest: [u8]) -> u64 {
+    let n = a.len()
+    if n == 0 { return 0u64 }
+    let oob = 0u64
+    for i in 0..n {
+        let left = a[i]
+        let right = if assignment == 0 { 0i64 } else { b[i] }
+        if assignment == 8 { right = left - b[i] }
+        else if assignment == 9 { left += right }
+        else if assignment == 10 {
+            right = left - (b[i] >> 1)
+            left = right + b[i]
+        }
+        if assignment == 0 {
+            if left < -8388608 || left > 8388607 { oob = 1 }
+            dest[i * 3] = left.to_u8()
+            dest[i * 3 + 1] = (left >> 8).to_u8()
+            dest[i * 3 + 2] = (left >> 16).to_u8()
+        } else {
+            if left < -8388608 || left > 8388607 || right < -8388608 || right > 8388607 { oob = 1 }
+            dest[i * 6] = left.to_u8()
+            dest[i * 6 + 1] = (left >> 8).to_u8()
+            dest[i * 6 + 2] = (left >> 16).to_u8()
+            dest[i * 6 + 3] = right.to_u8()
+            dest[i * 6 + 4] = (right >> 8).to_u8()
+            dest[i * 6 + 5] = (right >> 16).to_u8()
+        }
+    }
+    oob
+}
+
+priv fn sf_check_pack_16(assignment: u8, a: [i64], b: [i64], expect_oob: bool) {
+    let n = a.len()
+    let need = if assignment == 0 { n * 2 } else { n * 4 }
+    let got: [u8; 32] = [0xAAu8; 32]
+    let want: [u8; 32] = [0xAAu8; 32]
+    let got_oob = pack_16(assignment, a, b, mut got[0..need])
+    let want_oob = ref_pack_16(assignment, a, b, mut want[0..need])
+    assert (got_oob != 0) == expect_oob
+    assert (want_oob != 0) == expect_oob
+    assert std.bytes.eq(got[0..need], want[0..need])
+    assert got[need] == 0xAAu8
+}
+
+priv fn sf_check_pack_24(assignment: u8, a: [i64], b: [i64], expect_oob: bool) {
+    let n = a.len()
+    let need = if assignment == 0 { n * 3 } else { n * 6 }
+    let got: [u8; 48] = [0xAAu8; 48]
+    let want: [u8; 48] = [0xAAu8; 48]
+    let got_oob = pack_24(assignment, a, b, mut got[0..need])
+    let want_oob = ref_pack_24(assignment, a, b, mut want[0..need])
+    assert (got_oob != 0) == expect_oob
+    assert (want_oob != 0) == expect_oob
+    assert std.bytes.eq(got[0..need], want[0..need])
+    assert got[need] == 0xAAu8
+}
+
+priv fn sf_make_stereo(assignment: u8, left: [i64], right: [i64], mut a: [i64], mut b: [i64]) {
+    for i in 0..left.len() {
+        let l = left[i]
+        let r = right[i]
+        if assignment == 8 {
+            a[i] = l
+            b[i] = l - r
+        } else if assignment == 9 {
+            a[i] = l - r
+            b[i] = r
+        } else if assignment == 10 {
+            a[i] = (l + r) >> 1
+            b[i] = l - r
+        } else {
+            a[i] = l
+            b[i] = r
+        }
+    }
+}
+
+test "subframe constant verbatim and wasted bits" {
+    let constant_data: [u8; 2] = [0x00u8, 0xfd]
+    let constant: [i64; 3] = [0; 3]
+    let constant_bits = Bits { pos: 0u64 }
+    read_subframe(mut constant_bits, constant_data, 8, mut constant)?
+    assert constant_bits.pos == 16
+    assert constant[0] == -3 && constant[1] == -3 && constant[2] == -3
+
+    let verbatim_data: [u8; 3] = [0x02u8, 0x01, 0xff]
+    let verbatim: [i64; 2] = [0; 2]
+    let verbatim_bits = Bits { pos: 0u64 }
+    read_subframe(mut verbatim_bits, verbatim_data, 8, mut verbatim)?
+    assert verbatim_bits.pos == 24
+    assert verbatim[0] == 1 && verbatim[1] == -1
+
+    let wasted_data: [u8; 2] = [0x01u8, 0x7d]
+    let wasted: [i64; 2] = [0; 2]
+    let wasted_bits = Bits { pos: 0u64 }
+    read_subframe(mut wasted_bits, wasted_data, 8, mut wasted)?
+    assert wasted_bits.pos == 16
+    assert wasted[0] == -12 && wasted[1] == -12
+}
+
+test "subframe fixed order 4 predictor" {
+    let buf: [u8; 32] = [0; 32]
+    let pos: u64 = 0
+    pos = subframe_put_bits(mut buf, pos, 1, 0)
+    pos = subframe_put_bits(mut buf, pos, 6, 12)
+    pos = subframe_put_bits(mut buf, pos, 1, 0)
+    pos = subframe_put_bits(mut buf, pos, 8, 1)
+    pos = subframe_put_bits(mut buf, pos, 8, 2)
+    pos = subframe_put_bits(mut buf, pos, 8, 3)
+    pos = subframe_put_bits(mut buf, pos, 8, 4)
+    pos = subframe_put_bits(mut buf, pos, 2, 0)
+    pos = subframe_put_bits(mut buf, pos, 4, 0)
+    pos = subframe_put_bits(mut buf, pos, 4, 0)
+    pos = subframe_put_unary(mut buf, pos, 0)
+    pos = subframe_put_unary(mut buf, pos, 0)
+    let samples: [i64; 6] = [0; 6]
+    let bits = Bits { pos: 0u64 }
+    read_subframe(mut bits, buf, 8, mut samples)?
+    assert bits.pos == pos
+    assert samples[0] == 1 && samples[1] == 2 && samples[2] == 3
+    assert samples[3] == 4 && samples[4] == 5 && samples[5] == 6
+}
+
+test "subframe lpc predictor and rice residual" {
+    let buf: [u8; 32] = [0; 32]
+    let pos: u64 = 0
+    pos = subframe_put_bits(mut buf, pos, 1, 0)
+    pos = subframe_put_bits(mut buf, pos, 6, 33)
+    pos = subframe_put_bits(mut buf, pos, 1, 0)
+    pos = subframe_put_bits(mut buf, pos, 8, 10)
+    pos = subframe_put_bits(mut buf, pos, 8, 8)
+    pos = subframe_put_bits(mut buf, pos, 4, 2)
+    pos = subframe_put_bits(mut buf, pos, 5, 1)
+    pos = subframe_put_bits(mut buf, pos, 3, 2)
+    pos = subframe_put_bits(mut buf, pos, 3, 7)
+    pos = subframe_put_bits(mut buf, pos, 2, 0)
+    pos = subframe_put_bits(mut buf, pos, 4, 0)
+    pos = subframe_put_bits(mut buf, pos, 4, 2)
+    pos = subframe_put_unary(mut buf, pos, 1)
+    pos = subframe_put_bits(mut buf, pos, 2, 0)
+    pos = subframe_put_unary(mut buf, pos, 0)
+    pos = subframe_put_bits(mut buf, pos, 2, 1)
+    pos = subframe_put_unary(mut buf, pos, 0)
+    pos = subframe_put_bits(mut buf, pos, 2, 0)
+    let samples: [i64; 5] = [0; 5]
+    let bits = Bits { pos: 0u64 }
+    read_subframe(mut bits, buf, 8, mut samples)?
+    assert bits.pos == pos
+    assert samples[0] == 10 && samples[1] == 8 && samples[2] == 5
+    assert samples[3] == 0 && samples[4] == -3
+}
+
+test "subframe rice2 partitions with escapes" {
+    let buf: [u8; 48] = [0; 48]
+    let pos: u64 = 0
+    pos = subframe_put_bits(mut buf, pos, 1, 0)
+    pos = subframe_put_bits(mut buf, pos, 6, 8)
+    pos = subframe_put_bits(mut buf, pos, 1, 0)
+    pos = subframe_put_bits(mut buf, pos, 2, 1)
+    pos = subframe_put_bits(mut buf, pos, 4, 1)
+    pos = subframe_put_bits(mut buf, pos, 5, 31)
+    pos = subframe_put_bits(mut buf, pos, 5, 4)
+    pos = subframe_put_bits(mut buf, pos, 4, 15)
+    pos = subframe_put_bits(mut buf, pos, 4, 2)
+    pos = subframe_put_bits(mut buf, pos, 4, 0)
+    pos = subframe_put_bits(mut buf, pos, 4, 14)
+    pos = subframe_put_bits(mut buf, pos, 5, 1)
+    pos = subframe_put_unary(mut buf, pos, 1)
+    pos = subframe_put_bits(mut buf, pos, 1, 0)
+    pos = subframe_put_unary(mut buf, pos, 1)
+    pos = subframe_put_bits(mut buf, pos, 1, 1)
+    pos = subframe_put_unary(mut buf, pos, 0)
+    pos = subframe_put_bits(mut buf, pos, 1, 0)
+    pos = subframe_put_unary(mut buf, pos, 3)
+    pos = subframe_put_bits(mut buf, pos, 1, 0)
+    let samples: [i64; 8] = [0; 8]
+    let bits = Bits { pos: 0u64 }
+    read_subframe(mut bits, buf, 8, mut samples)?
+    assert bits.pos == pos
+    assert samples[0] == -1 && samples[1] == 2 && samples[2] == 0 && samples[3] == -2
+    assert samples[4] == 1 && samples[5] == -2 && samples[6] == 0 && samples[7] == 3
+}
+
+test "subframe rejects invalid and truncated coding" {
+    let bad_first: [u8; 1] = [0x80u8]
+    let samples: [i64; 1] = [0; 1]
+    assert subframe_result(bad_first, 8, mut samples) is .Err(.Malformed)
+    let reserved: [u8; 1] = [0x04u8]
+    assert subframe_result(reserved, 8, mut samples) is .Err(.Malformed)
+    let truncated: [u8; 1] = [0x00u8]
+    assert subframe_result(truncated, 8, mut samples) is .Err(.Truncated)
+    let shallow: [u8; 2] = [0x01u8, 0xff]
+    assert subframe_result(shallow, 1, mut samples) is .Err(.Malformed)
+
+    let neg: [u8; 16] = [0; 16]
+    let pos: u64 = 0
+    pos = subframe_put_bits(mut neg, pos, 1, 0)
+    pos = subframe_put_bits(mut neg, pos, 6, 32)
+    pos = subframe_put_bits(mut neg, pos, 1, 0)
+    pos = subframe_put_bits(mut neg, pos, 8, 0)
+    pos = subframe_put_bits(mut neg, pos, 4, 0)
+    pos = subframe_put_bits(mut neg, pos, 5, 31)
+    let neg_samples: [i64; 2] = [0; 2]
+    assert subframe_result(neg, 8, mut neg_samples) is .Err(.Malformed)
+
+    let prec: [u8; 16] = [0; 16]
+    let prec_pos: u64 = 0
+    prec_pos = subframe_put_bits(mut prec, prec_pos, 1, 0)
+    prec_pos = subframe_put_bits(mut prec, prec_pos, 6, 32)
+    prec_pos = subframe_put_bits(mut prec, prec_pos, 1, 0)
+    prec_pos = subframe_put_bits(mut prec, prec_pos, 8, 0)
+    prec_pos = subframe_put_bits(mut prec, prec_pos, 4, 15)
+    let prec_samples: [i64; 2] = [0; 2]
+    assert subframe_result(prec, 8, mut prec_samples) is .Err(.Malformed)
+
+    let part: [u8; 8] = [0; 8]
+    let part_pos: u64 = 0
+    part_pos = subframe_put_bits(mut part, part_pos, 1, 0)
+    part_pos = subframe_put_bits(mut part, part_pos, 6, 8)
+    part_pos = subframe_put_bits(mut part, part_pos, 1, 0)
+    part_pos = subframe_put_bits(mut part, part_pos, 2, 0)
+    part_pos = subframe_put_bits(mut part, part_pos, 4, 1)
+    let part_samples: [i64; 3] = [0; 3]
+    assert subframe_result(part, 8, mut part_samples) is .Err(.Malformed)
+
+    let ovf: [u8; 8] = [0; 8]
+    let ovf_pos: u64 = 0
+    ovf_pos = subframe_put_bits(mut ovf, ovf_pos, 1, 0)
+    ovf_pos = subframe_put_bits(mut ovf, ovf_pos, 6, 8)
+    ovf_pos = subframe_put_bits(mut ovf, ovf_pos, 1, 0)
+    ovf_pos = subframe_put_bits(mut ovf, ovf_pos, 2, 0)
+    ovf_pos = subframe_put_bits(mut ovf, ovf_pos, 4, 0)
+    ovf_pos = subframe_put_bits(mut ovf, ovf_pos, 4, 15)
+    ovf_pos = subframe_put_bits(mut ovf, ovf_pos, 5, 9)
+    ovf_pos = subframe_put_bits(mut ovf, ovf_pos, 9, 200)
+    let ovf_samples: [i64; 1] = [0; 1]
+    assert subframe_result(ovf, 8, mut ovf_samples) is .Err(.Malformed)
+
+    let trunc: [u8; 3] = [0; 3]
+    let trunc_pos: u64 = 0
+    trunc_pos = subframe_put_bits(mut trunc, trunc_pos, 1, 0)
+    trunc_pos = subframe_put_bits(mut trunc, trunc_pos, 6, 8)
+    trunc_pos = subframe_put_bits(mut trunc, trunc_pos, 1, 0)
+    trunc_pos = subframe_put_bits(mut trunc, trunc_pos, 2, 0)
+    trunc_pos = subframe_put_bits(mut trunc, trunc_pos, 4, 0)
+    trunc_pos = subframe_put_bits(mut trunc, trunc_pos, 4, 0)
+    trunc_pos = subframe_put_bits(mut trunc, trunc_pos, 1, 1)
+    let trunc_samples: [i64; 2] = [0; 2]
+    assert subframe_result(trunc, 8, mut trunc_samples) is .Err(.Truncated)
+}
+
+test "Rice refills on word boundaries and at the last byte" {
+    // k=0: one exactly 64-bit code, two short codes, a long run and
+    // the final code at the end of the buffer.
+    let data: [u8; 17] = [0, 0, 0, 0, 0, 0, 0, 1, 192, 0, 0, 0, 0, 0, 0, 0, 3]
+    let b = Bits {}
+    let decoded: [i64; 5] = [0; 5]
+    read_partition(mut b, data, 0, mut decoded)?
+    assert b.pos == 136
+    assert decoded == [-32i64, 0, 0, 34, 0]
+}
+
+test "LPC fixed and general predictors match scalar reference" {
+    let shifts: [i64; 3] = [0, 5, 11]
+    let limit = 1_073_741_824i64
+    let coeffs: [i64; 32] = [0; 32]
+    for order in 1..=12u64 {
+        for shift in shifts {
+            sf_fill_lpc_coeffs(order, shift, mut coeffs)
+            let n = order + 20
+            let base: [i64; 48] = [0; 48]
+            sf_fill_lpc_samples(order, shift, mut base[0..n])
+            let expected = base
+            let fixed = base
+            let routed = base
+            let ref_ok = ref_restore_lpc(mut expected[0..n], coeffs[0..order], shift, limit)
+            let fixed_ok = restore_lpc_fixed(order, mut fixed[0..n], coeffs[0..order], shift, limit)
+            let r = sf_restore_result(mut routed[0..n], coeffs[0..order], shift, limit)
+            assert ref_ok
+            assert fixed_ok == ref_ok
+            assert r is .Ok(())
+            for i in 0..n {
+                assert fixed[i] == expected[i]
+                assert routed[i] == expected[i]
+            }
+        }
+    }
+    let general_orders: [u64; 2] = [13, 32]
+    for order in general_orders {
+        for shift in shifts {
+            sf_fill_lpc_coeffs(order, shift, mut coeffs)
+            let n = order + 12
+            let base: [i64; 48] = [0; 48]
+            sf_fill_lpc_samples(order, shift, mut base[0..n])
+            let expected = base
+            let general = base
+            let routed = base
+            let ref_ok = ref_restore_lpc(mut expected[0..n], coeffs[0..order], shift, limit)
+            let general_ok = restore_lpc_general(mut general[0..n], coeffs[0..order], shift, limit)
+            let r = sf_restore_result(mut routed[0..n], coeffs[0..order], shift, limit)
+            assert ref_ok
+            assert general_ok == ref_ok
+            assert r is .Ok(())
+            for i in 0..n {
+                assert general[i] == expected[i]
+                assert routed[i] == expected[i]
+            }
+        }
+    }
+}
+
+test "LPC predictions with zero residuals leave warm-up samples unchanged" {
+    let coeffs: [i64; 32] = [0; 32]
+    for order in 1..=12u64 {
+        sf_fill_lpc_coeffs(order, 5, mut coeffs)
+        let base: [i64; 48] = [0; 48]
+        sf_fill_lpc_samples(order, 5, mut base[0..order])
+        let expected = base
+        let fixed = base
+        let routed = base
+        let ref_ok = ref_restore_lpc(mut expected[0..order], coeffs[0..order], 5, 32768)
+        let fixed_ok = restore_lpc_fixed(order, mut fixed[0..order], coeffs[0..order], 5, 32768)
+        let r = sf_restore_result(mut routed[0..order], coeffs[0..order], 5, 32768)
+        assert ref_ok && fixed_ok
+        assert r is .Ok(())
+        for i in 0..order {
+            assert fixed[i] == expected[i]
+            assert routed[i] == expected[i]
+        }
+    }
+}
+
+test "LPC restored samples enforce half-open limit bounds" {
+    let limit = 32768i64
+    let offsets: [u64; 2] = [0, 5]
+    for order in [1u64, 4u64, 5u64] {
+        for offset in offsets {
+            sf_check_lpc_bounds(order, offset, -limit, limit, true, false)
+            sf_check_lpc_bounds(order, offset, limit - 1, limit, true, false)
+            sf_check_lpc_bounds(order, offset, -limit - 1, limit, false, false)
+            sf_check_lpc_bounds(order, offset, limit, limit, false, false)
+        }
+    }
+    // Exercise every unrolled main-loop lane (0..order) and scalar tail lane (order..order + 4).
+    for order in [6u64, 8u64, 12u64] {
+        for offset in 0..(order + 4) {
+            sf_check_lpc_bounds(order, offset, -limit, limit, true, false)
+            sf_check_lpc_bounds(order, offset, limit - 1, limit, true, false)
+            sf_check_lpc_bounds(order, offset, -limit - 1, limit, false, false)
+            sf_check_lpc_bounds(order, offset, limit, limit, false, false)
+        }
+    }
+    for offset in offsets {
+        sf_check_lpc_bounds(13, offset, -limit, limit, true, true)
+        sf_check_lpc_bounds(13, offset, limit - 1, limit, true, true)
+        sf_check_lpc_bounds(13, offset, -limit - 1, limit, false, true)
+        sf_check_lpc_bounds(13, offset, limit, limit, false, true)
+    }
+}
+
+test "Rice partitions match scalar reference at k 24 and 25" {
+    let residuals: [i64; 20] = [
+        -1, 0, 1, -2, 3, -7, 15, -31, 63, -127,
+        255, -511, 1023, -2047, 4095, 1_000_000_000, -8191, 16_777_215,
+        -16_777_216, 33_554_431,
+    ]
+    let ks: [u64; 2] = [24, 25]
+    for k in ks {
+        let encoded = sf_encode_rice(residuals[0..20], k)
+        let expected: [i64; 20] = [0; 20]
+        let expected_pos = ref_read_rice(encoded.view_of(), 0, k, mut expected)?
+        let routed: [i64; 20] = [0; 20]
+        let routed_bits = Bits { pos: 0u64 }
+        read_partition(mut routed_bits, encoded.view_of(), k, mut routed)?
+        assert routed_bits.pos == expected_pos
+        let fast: [i64; 20] = [0; 20]
+        let fast_bits = Bits { pos: 0u64 }
+        read_partition_fast(mut fast_bits, encoded.view_of(), k, mut fast)?
+        assert fast_bits.pos == expected_pos
+        for i in 0..20 {
+            assert routed[i] == residuals[i]
+            assert fast[i] == residuals[i]
+            assert expected[i] == residuals[i]
+        }
+    }
+    let prefix_writer = Writer { bytes: [], held: 0, used: 0 }
+    write_bits(mut prefix_writer, 5, 17)
+    sf_put_rice(mut prefix_writer, residuals[0..20], 24)
+    pad_byte(mut prefix_writer)
+    let prefixed = move prefix_writer.bytes
+    let expected: [i64; 20] = [0; 20]
+    let expected_pos = ref_read_rice(prefixed.view_of(), 5, 24, mut expected)?
+    let routed: [i64; 20] = [0; 20]
+    let routed_bits = Bits { pos: 5u64 }
+    read_partition(mut routed_bits, prefixed.view_of(), 24, mut routed)?
+    assert routed_bits.pos == expected_pos
+    let fast: [i64; 20] = [0; 20]
+    let fast_bits = Bits { pos: 5u64 }
+    read_partition_fast(mut fast_bits, prefixed.view_of(), 24, mut fast)?
+    assert fast_bits.pos == expected_pos
+    for i in 0..20 {
+        assert routed[i] == residuals[i]
+        assert fast[i] == residuals[i]
+        assert expected[i] == residuals[i]
+    }
+}
+
+test "Rice code widths 63 64 and 65 decode identically" {
+    let ks: [u64; 4] = [1, 8, 24, 25]
+    let widths: [u64; 3] = [63, 64, 65]
+    for k in ks {
+        for width in widths {
+            let q = width - 1 - k
+            let mask = (1u64 << k) - 1
+            let tail = ((width * 3) + k) & mask
+            let value = (q << k) | tail
+            let residual = sf_zigzag_decode(value)
+            let residuals: [i64; 1] = [residual]
+            let encoded = sf_encode_rice(residuals[0..1], k)
+            let expected: [i64; 1] = [0; 1]
+            let expected_pos = ref_read_rice(encoded.view_of(), 0, k, mut expected)?
+            assert expected_pos == width
+            let got: [i64; 1] = [0; 1]
+            let got_bits = Bits { pos: 0u64 }
+            read_partition(mut got_bits, encoded.view_of(), k, mut got)?
+            assert got_bits.pos == expected_pos
+            assert got[0] == residual
+            let fast: [i64; 1] = [0; 1]
+            let fast_bits = Bits { pos: 0u64 }
+            read_partition_fast(mut fast_bits, encoded.view_of(), k, mut fast)?
+            assert fast_bits.pos == expected_pos
+            assert fast[0] == residual
+            assert expected[0] == residual
+        }
+    }
+}
+
+test "Rice partitions reject truncated streams" {
+    let residuals: [i64; 2] = [1, -1]
+    let ks: [u64; 2] = [24, 25]
+    for k in ks {
+        let encoded = sf_encode_rice(residuals[0..2], k)
+        let cut: Vec<u8> = []
+        for i in 0..(encoded.len() - 1u64) {
+            cut.push(encoded[i])
+        }
+        let samples: [i64; 2] = [0; 2]
+        let r = sf_partition_result(cut.view_of(), k, mut samples)
+        assert r is .Err(.Truncated)
+        let fast_samples: [i64; 2] = [0; 2]
+        let fr = sf_fast_partition_result(cut.view_of(), k, mut fast_samples)
+        assert fr is .Err(.Truncated)
+    }
+}
+
+test "pack_16 packs mono and stereo little-endian bytes" {
+    let left: [i64; 6] = [-32768, 32767, 0, -1, 12345, -23456]
+    let right: [i64; 6] = [32767, -32768, 0, 1, -12345, 23456]
+    let zeros: [i64; 6] = [0; 6]
+    sf_check_pack_16(0, left[0..6], zeros[0..6], false)
+    let assignments: [u8; 3] = [8, 9, 10]
+    for assignment in assignments {
+        let a: [i64; 6] = [0; 6]
+        let b: [i64; 6] = [0; 6]
+        sf_make_stereo(assignment, left[0..6], right[0..6], mut a[0..6], mut b[0..6])
+        sf_check_pack_16(assignment, a[0..6], b[0..6], false)
+    }
+}
+
+test "pack_16 rejects out-of-range reconstructed samples at first and last" {
+    let left: [i64; 6] = [-100, 200, -300, 400, -500, 600]
+    let right: [i64; 6] = [50, -60, 70, -80, 90, -100]
+    let zeros: [i64; 6] = [0; 6]
+    let assignments: [u8; 3] = [8, 9, 10]
+    let positions: [u64; 2] = [0, 5]
+    for assignment in assignments {
+        for pos in positions {
+            let a: [i64; 6] = [0; 6]
+            let b: [i64; 6] = [0; 6]
+            sf_make_stereo(assignment, left[0..6], right[0..6], mut a[0..6], mut b[0..6])
+            if assignment == 8 {
+                a[pos] = -32768
+                b[pos] = 1
+            } else if assignment == 9 {
+                a[pos] = 1
+                b[pos] = 32767
+            } else {
+                a[pos] = 32767
+                b[pos] = 2
+            }
+            sf_check_pack_16(assignment, a[0..6], b[0..6], true)
+        }
+    }
+    let mono: [i64; 6] = [0; 6]
+    mono[0] = 32768
+    sf_check_pack_16(0, mono[0..6], zeros[0..6], true)
+    mono[0] = 0
+    mono[5] = -32769
+    sf_check_pack_16(0, mono[0..6], zeros[0..6], true)
+}
+
+test "pack_24 packs odd and even stereo little-endian bytes" {
+    let left: [i64; 6] = [-8_388_608, 8_388_607, 0, -1, 1, 1_234_567]
+    let right: [i64; 6] = [8_388_607, -8_388_608, 0, 1, -1, -7_654_321]
+    let zeros: [i64; 6] = [0; 6]
+    let lengths: [u64; 2] = [5, 6]
+    for n in lengths {
+        sf_check_pack_24(0, left[0..n], zeros[0..n], false)
+        let assignments: [u8; 3] = [8, 9, 10]
+        for assignment in assignments {
+            let a: [i64; 6] = [0; 6]
+            let b: [i64; 6] = [0; 6]
+            sf_make_stereo(assignment, left[0..n], right[0..n], mut a[0..n], mut b[0..n])
+            sf_check_pack_24(assignment, a[0..n], b[0..n], false)
+        }
+    }
+}
+
+test "pack_24 rejects out-of-range samples in main loop and tail" {
+    let left: [i64; 6] = [-100, 200, -300, 400, -500, 600]
+    let right: [i64; 6] = [50, -60, 70, -80, 90, -100]
+    let zeros: [i64; 6] = [0; 6]
+    let assignments: [u8; 3] = [8, 9, 10]
+    let positions: [u64; 2] = [0, 5]
+    for assignment in assignments {
+        for pos in positions {
+            let a: [i64; 6] = [0; 6]
+            let b: [i64; 6] = [0; 6]
+            sf_make_stereo(assignment, left[0..6], right[0..6], mut a[0..6], mut b[0..6])
+            if assignment == 8 {
+                a[pos] = -8_388_608
+                b[pos] = 1
+            } else if assignment == 9 {
+                a[pos] = 1
+                b[pos] = 8_388_607
+            } else {
+                a[pos] = 8_388_607
+                b[pos] = 2
+            }
+            sf_check_pack_24(assignment, a[0..6], b[0..6], true)
+        }
+    }
+    let mono: [i64; 6] = [0; 6]
+    mono[0] = 8_388_608
+    sf_check_pack_24(0, mono[0..6], zeros[0..6], true)
+    mono[0] = 0
+    mono[5] = -8_388_609
+    sf_check_pack_24(0, mono[0..6], zeros[0..6], true)
+}
+
+test "decode rejects stereo reconstruction outside sample range" {
+    let left: [i64; 4] = [-32768, 0, 0, 0]
+    let side: [i64; 4] = [1, 0, 0, 0]
+    let pcm: [u8; 16] = [0; 16]
+    let stream = build_stereo_stream(8, left, side, 16, 17, pcm)
+    let dst: Vec<u8> = []
+    let r: Result<Format, Error> = try { .Ok(decode_into(stream.view_of(), 64, mut dst)?) } catch { e => .Err(e) }
+    assert r is .Err(.Malformed)
+    assert dst.len() == 0
+}
+
+priv fn write_rice_codes(mut w: Writer, codes: [u64], k: u64) -> u64 {
+    let mask = (1u64 << k) - 1
+    let bits = 0u64
+    for c in codes {
+        let q = c >> k
+        write_unary(mut w, q)
+        if k != 0 { write_bits(mut w, k, c & mask) }
+        bits += q + 1 + k
+    }
+    bits
+}
+
+test "read_partition_fast matches batch-window edges" {
+    let configs: [(u64, u64); 7] = [
+        (4, 0), (4, 8), (4, 10), (3, 11), (3, 15), (2, 16), (2, 24),
+    ]
+    for cfg in configs {
+        let (step, k) = cfg
+        let mask = (1u64 << k) - 1
+        let prefix = 1 + k
+        for skip in 0..8u64 {
+            let avail = 64 - skip
+            for extra in [0u64, 1u64] {
+                let codes: Vec<u64> = []
+                for j in 0..step {
+                    let q = if j + 1 == step { avail - step * prefix + extra } else { 0u64 }
+                    let tail = ((j + 1) * 0x1357_9bdfu64 + skip * 17) & mask
+                    codes.push((q << k) | tail)
+                }
+                for j in 0..step {
+                    codes.push(((j + 5) * 0x2468_ace1u64) & mask)
+                }
+                let w = Writer { bytes: [] }
+                if skip != 0 { write_bits(mut w, skip, 0x55u64 & ((1u64 << skip) - 1)) }
+                let total_bits = skip + write_rice_codes(mut w, codes.view_of(), k)
+                pad_byte(mut w)
+                // Add 8 trailing bytes so the following group stays within index <= safe.
+                for _ in 0..8u64 { w.bytes.push(0x3cu8) }
+                let out = Vec.filled(codes.len(), 0i64)
+                let b = Bits { pos: skip }
+                read_partition_fast(mut b, w.bytes.view_of(), k, mut out)?
+                assert b.pos == total_bits
+                for j in 0..codes.len() { assert out[j] == unfold(codes[j])? }
+            }
+        }
+    }
+}
+
+test "read_partition_fast handles tight 8-byte partition" {
+    let wt = Writer { bytes: [] }
+    let tight: [u64; 4] = [0x155u64, 0x2aau64, 0x333u64, (20u64 << 10) | 0x0f0u64]
+    let tight_bits = write_rice_codes(mut wt, tight, 10)
+    assert tight_bits == 64 && wt.used == 0 && wt.bytes.len() == 8
+    let out_t: [i64; 4] = [0; 4]
+    assert sf_fast_partition_result(wt.bytes.view_of(), 10, mut out_t) is .Ok(64)
+    for j in 0..4u64 { assert out_t[j] == unfold(tight[j])? }
+}
+
+test "read_partition_fast handles 63- and 64-bit shift boundaries" {
+    // k = 0: l0 = 63 (64 - l0 == 1) and l0 = 64 (l0 & 63 == 0);
+    // k = 24: q0 = 39 gives l0 = 64 (l0 & 63 == 0).
+    let shift_cases: [(u64, u64); 3] = [(0, 62), (0, 63), (24, (39u64 << 24) | 0xabc_defu64)]
+    for sc in shift_cases {
+        let (k, first) = sc
+        let mask = (1u64 << k) - 1
+        let codes: [u64; 5] = [
+            first,
+            0x111_111u64 & mask,
+            0x222_222u64 & mask,
+            0x333_333u64 & mask,
+            0x444_444u64 & mask,
+        ]
+        let w = Writer { bytes: [] }
+        let total_bits = write_rice_codes(mut w, codes, k)
+        pad_byte(mut w)
+        for _ in 0..8u64 { w.bytes.push(0xa5u8) }
+        let out: [i64; 5] = [0; 5]
+        let res = sf_fast_partition_result(w.bytes.view_of(), k, mut out)
+        assert res is .Ok(got) && got == total_bits
+        for j in 0..5u64 { assert out[j] == unfold(codes[j])? }
+    }
+}
+
+test "read_partition_fast restarts batching after overshift spike" {
+    // q = 70 makes w0 == 0 (l0 >= 65), forcing read_rice_slow before resuming.
+    for k in [0u64, 10u64, 15u64, 24u64] {
+        let mask = (1u64 << k) - 1
+        let codes: Vec<u64> = []
+        codes.push((70u64 << k) | (0x5a_5a5au64 & mask))
+        for j in 0..8u64 { codes.push(((j & 1) << k) | ((j * 97 + 13) & mask)) }
+        let ws = Writer { bytes: [] }
+        let total_bits = write_rice_codes(mut ws, codes.view_of(), k)
+        pad_byte(mut ws)
+        let unpadded_len = ws.bytes.len()
+        // Pad the valid decode buffer so index <= safe still holds after the spike (including k = 0).
+        for _ in 0..8u64 { ws.bytes.push(0xa5u8) }
+        assert ((70 + 1 + k) >> 3) <= ws.bytes.len() - 8
+        let out_s = Vec.filled(codes.len(), 0i64)
+        let ok = sf_fast_partition_result(ws.bytes.view_of(), k, mut out_s)
+        assert ok is .Ok(got) && got == total_bits
+        for j in 0..codes.len() { assert out_s[j] == unfold(codes[j])? }
+
+        let out_bad = Vec.filled(codes.len(), 0i64)
+        let trunc = ws.bytes.view_of()[..unpadded_len - 1]
+        assert trunc.len() >= 8
+        assert sf_fast_partition_result(trunc, k, mut out_bad) is .Err(.Truncated)
+    }
+}
+
+test "read_partition_fast falls back to scalar at tail guard" {
+    let tail_buf: [u8; 8] = [0x80, 0xc0, 0, 0, 0, 0, 0, 0]
+    let out_eof: [i64; 2] = [0; 2]
+    let be = Bits { pos: 8 }
+    read_partition_fast(mut be, tail_buf, 0, mut out_eof)?
+    assert be.pos == 10 && out_eof[0] == 0 && out_eof[1] == 0
+
+    let empty: Vec<i64> = []
+    let b0 = Bits { pos: 3 }
+    read_partition_fast(mut b0, tail_buf, 0, mut empty)?
+    assert b0.pos == 3
+
+    let one: [i64; 1] = [0]
+    assert sf_fast_partition_result(tail_buf, 0, mut one) is .Ok(1)
+    assert one[0] == 0
+}
+
+test "LPC hybrid f64x2 matches integer reference at max 2^32 and 15-bit bounds" {
+    let limit = 1i64 << 32
+    let shifts: [i64; 4] = [0, 15, 31, 63]
+    for order in 4..=12u64 {
+        for mode in 0..3u64 {
+            let coeffs: [i64; 12] = [0; 12]
+            for j in 0..order {
+                coeffs[j] = if mode == 0 {
+                    -16384i64
+                } else if mode == 1 {
+                    16383i64
+                } else if (j & 1) == 0 {
+                    -16384i64
+                } else {
+                    16383i64
+                }
+            }
+            for shift in shifts {
+                for extra in [0u64, 1u64, order - 1, order, order + 1, 2 * order + 3] {
+                    let n = order + extra
+                    let base: [i64; 40] = [0; 40]
+                    for j in 0..order {
+                        base[j] = if ((j + mode) & 1) == 0 { -limit } else { limit - 1 }
+                    }
+                    for j in order..n {
+                        base[j] = if ((j * 7 + mode) & 1) == 0 { -1_073_741_823i64 } else { 1_073_741_823i64 }
+                    }
+                    // Drive extreme same-sign float sums (+10 * 2^46 for mode 0, -10 * 16383 * 2^32 for mode 1).
+                    if (mode == 0 || mode == 1) && shift == 31 {
+                        for j in 0..order { base[j] = -limit }
+                        for j in order..n { base[j] = 0i64 }
+                    }
+                    let expected = base
+                    let fixed = base
+                    let routed = base
+                    let ref_ok = ref_restore_lpc(mut expected[0..n], coeffs[0..order], shift, limit)
+                    let fixed_ok = restore_lpc_fixed(order, mut fixed[0..n], coeffs[0..order], shift, limit)
+                    let r = sf_restore_result(mut routed[0..n], coeffs[0..order], shift, limit)
+                    assert fixed_ok == ref_ok
+                    if ref_ok {
+                        assert r is .Ok(())
+                    } else {
+                        assert r is .Err(.Malformed)
+                    }
+                    for j in 0..n {
+                        assert fixed[j] == expected[j]
+                        assert routed[j] == expected[j]
+                    }
+                }
+            }
+        }
+    }
+    // Verify bias_x2_to_i64 on exact +/-10 * 2^46 and -1/0/+1 around F64_INT_BIAS.
+    let bias = pair_x2(0.0, F64_INT_BIAS)
+    let p_neg = pair_x2(-16384.0, -16384.0)
+    let lim_f = -4_294_967_296.0
+    assert dot5_x2(p_neg, p_neg, p_neg, p_neg, p_neg, bias, lim_f, lim_f, lim_f, lim_f, lim_f, lim_f, lim_f, lim_f, lim_f, lim_f) == 703_687_441_776_640i64
+    // +16384 is 1 above 15-bit signed max (16383) to verify the exact symmetric -10 * 2^46 bound.
+    let p_pos = pair_x2(16384.0, 16384.0)
+    assert dot5_x2(p_pos, p_pos, p_pos, p_pos, p_pos, bias, lim_f, lim_f, lim_f, lim_f, lim_f, lim_f, lim_f, lim_f, lim_f, lim_f) == -703_687_441_776_640i64
+    assert dot2_x2(pair_x2(1.0, -1.0), pair_x2(1.0, 0.0), bias, 1.0, 2.0, 0.0, 0.0) == -1i64
+    assert dot2_x2(pair_x2(1.0, -1.0), pair_x2(1.0, 0.0), bias, 1.0, 1.0, 0.0, 0.0) == 0i64
+    assert dot2_x2(pair_x2(1.0, 1.0), pair_x2(1.0, -1.0), bias, 1.0, 0.0, 0.0, 0.0) == 1i64
+}

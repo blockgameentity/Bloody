@@ -1,0 +1,710 @@
+/// Deterministic unit and synthetic-tape tests for [[std.rt.ClotmonState]], its PSI keep-alive,
+/// the `blood.tasks.stats.v1` wire formatter and the stats env parser.
+namespace std.rt;
+
+fn clotest_snap(now_ns: u64, proc_cpu_ns: u64, psi_bp: u32) -> std.sys.TelemetrySnapshot {
+    std.sys.TelemetrySnapshot {
+        now_ns,
+        logical_cpus: 16,
+        perf_cpus: 16,
+        psi_some_avg10_bp: psi_bp,
+        proc_cpu_ns,
+    }
+}
+
+fn clotest_json_of(out: [u8], n: u64) -> str {
+    std.text.from_utf8_lossy(out[0..n])
+}
+
+test "clotmon idle cadence backs off from 20 us to 10 ms and disarms to sleep" {
+    let c = ClotmonState.new(ClotmonConfig.default(), 1)
+    let t0 = 1_000_000
+    let hot = ClotmonObs { queued_tasks: 1, runnable_ps: 1 }
+    let t = c.tick(t0, hot)
+    assert t.armed && t.next_sleep_ns == 20_000
+    // Queued work keeps the base cadence and never backs off.
+    let t2 = c.tick(t0 + 20_000, hot)
+    assert t2.armed && t2.next_sleep_ns == 20_000
+
+    // No queued work but a blocked or idle-runnable P backs off exponentially, then caps.
+    let blocked = ClotmonObs { blocked_ps: 1 }
+    let want: [u64; 11] = [20_000, 40_000, 80_000, 160_000, 320_000, 640_000, 1_280_000, 2_560_000, 5_120_000, 10_000_000, 10_000_000]
+    let now = t0 + 40_000
+    for w in want {
+        now += 1_000
+        let tb = c.tick(now, blocked)
+        assert tb.armed && tb.next_sleep_ns == w
+    }
+    let runnable_only = ClotmonObs { runnable_ps: 2 }
+    let tr = c.tick(now + 1_000, runnable_only)
+    assert tr.armed && tr.next_sleep_ns == 10_000_000
+
+    // A queued arrival resets the backoff to the base.
+    let th = c.tick(now + 2_000, hot)
+    assert th.armed && th.next_sleep_ns == 20_000
+
+    // Zero queued, zero runnable and zero blocked disarms into an indefinite sleep.
+    let idle = ClotmonObs {}
+    let ti = c.tick(now + 3_000, idle)
+    assert !ti.armed && ti.next_sleep_ns == 0 && ti.event == ClotmonEvent.None
+    assert !c.armed() && c.next_sleep_ns() == 0
+    // A new queued arrival re-arms immediately.
+    let ta = c.tick(now + 4_000, hot)
+    assert ta.armed && ta.next_sleep_ns == 20_000
+}
+
+test "clotmon starvation hatch emits wake without trapping and honors release and EAGAIN invariants" {
+    let c = ClotmonState.new(ClotmonConfig.default(), 3)
+    let t0 = 10_000_000_000
+    let work = ClotmonObs { queued_tasks: 1, runnable_ps: 1, tasks_completed: 100 }
+    let b = c.tick(t0, work)
+    assert b.event == ClotmonEvent.None
+    let almost = c.tick(t0 + 999_999_999, work)
+    assert almost.event == ClotmonEvent.None
+    let wake = c.tick(t0 + 1_000_000_000, work)
+    assert wake.event == ClotmonEvent.StarvationWake && wake.starvation_wake
+    assert c.snapshot().starvation_wakes == 1 && c.snapshot().handoffs_clotmon == 1
+    // Rate-limited to one hatch per starvation interval, still without traps.
+    let quiet = c.tick(t0 + 1_500_000_000, work)
+    assert quiet.event == ClotmonEvent.None
+    let wake2 = c.tick(t0 + 2_000_000_000, work)
+    assert wake2.event == ClotmonEvent.StarvationWake && c.snapshot().starvation_wakes == 2
+    // Completion clears the episode and starts the next 1 s window.
+    let done = ClotmonObs { queued_tasks: 1, runnable_ps: 1, tasks_completed: 101 }
+    let p = c.tick(t0 + 2_100_000_000, done)
+    assert p.event == ClotmonEvent.None
+    let p9 = c.tick(t0 + 3_099_999_999, done)
+    assert p9.event == ClotmonEvent.None
+    let p10 = c.tick(t0 + 3_100_000_000, done)
+    assert p10.event == ClotmonEvent.StarvationWake && c.snapshot().starvation_wakes == 3
+
+    // carrier_release_no_wake suppresses the same-window hatch; the next check can still fire.
+    let r = ClotmonState.new(ClotmonConfig.default(), 4)
+    let r0 = 5_000_000_000
+    let robs = ClotmonObs { queued_tasks: 1, runnable_ps: 1, tasks_completed: 50 }
+    let rb = r.tick(r0, robs)
+    assert rb.event == ClotmonEvent.None
+    let rel = ClotmonObs { queued_tasks: 1, runnable_ps: 1, tasks_completed: 50, carrier_release_no_wake: true }
+    let rsup = r.tick(r0 + 1_000_000_000, rel)
+    assert rsup.event == ClotmonEvent.None && r.snapshot().starvation_wakes == 0
+    let rfire = r.tick(r0 + 1_000_000_000, robs)
+    assert rfire.event == ClotmonEvent.StarvationWake && r.snapshot().starvation_wakes == 1
+
+    // EAGAIN no-rewake suppresses the hatch while set; clearing it lets the next tick check.
+    let e = ClotmonState.new(ClotmonConfig.default(), 5)
+    let e0 = 7_000_000_000
+    let eb = e.tick(e0, robs)
+    assert eb.event == ClotmonEvent.None
+    let eagain = ClotmonObs { queued_tasks: 1, runnable_ps: 1, tasks_completed: 50, eagain_no_rewake: true }
+    let esup = e.tick(e0 + 1_000_000_000, eagain)
+    assert esup.event == ClotmonEvent.None && e.snapshot().starvation_wakes == 0
+    let efire = e.tick(e0 + 1_000_000_000, robs)
+    assert efire.event == ClotmonEvent.StarvationWake && e.snapshot().starvation_wakes == 1
+
+    // Hostile counters, backwards clocks and zero intervals never trap.
+    let h = ClotmonState.new(ClotmonConfig { starvation_ns: 0 }, 6)
+    let h0 = 8_000_000_000
+    let hb = h.tick(h0, ClotmonObs { queued_tasks: 1, tasks_completed: std.u64.MAX })
+    assert hb.starvation_wake
+    let hr = h.tick(h0 + 1, ClotmonObs { queued_tasks: 1, tasks_completed: 0 })
+    assert hr.event == ClotmonEvent.None
+    let hback = h.tick(h0 - 1_000_000, ClotmonObs { queued_tasks: 1, tasks_completed: 0 })
+    assert hback.event == ClotmonEvent.None
+}
+
+test "clotmon starvation interval starts on empty-to-nonempty arrival" {
+    let c = ClotmonState.new(ClotmonConfig.default(), 24)
+    let idle = c.tick(0, ClotmonObs {})
+    assert !idle.armed && idle.event == ClotmonEvent.None
+    let work = ClotmonObs { queued_tasks: 1, runnable_ps: 1, tasks_completed: 0 }
+    let arrival = c.tick(2_000_000_000, work)
+    assert arrival.event == ClotmonEvent.None && !arrival.starvation_wake
+    assert c.snapshot().starvation_wakes == 0
+    let almost = c.tick(2_999_999_999, work)
+    assert almost.event == ClotmonEvent.None
+    let wake = c.tick(3_000_000_000, work)
+    assert wake.event == ClotmonEvent.StarvationWake && wake.starvation_wake
+    assert c.snapshot().starvation_wakes == 1
+    // Completion while queued remains nonempty still restarts the interval from that tick.
+    let done = ClotmonObs { queued_tasks: 1, runnable_ps: 1, tasks_completed: 1 }
+    let completed = c.tick(4_000_000_000, done)
+    assert completed.event == ClotmonEvent.None
+    let again = c.tick(5_000_000_000, done)
+    assert again.event == ClotmonEvent.StarvationWake && c.snapshot().starvation_wakes == 2
+}
+
+test "clotmon controller epochs delegate in ObserveOnly by default and only Active applies sheds" {
+    let cfg = ClotmonConfig.default()
+    assert cfg.ctl.mode == CtlMode.ObserveOnly
+    let c = ClotmonState.new(cfg, 19)
+    let work = ClotmonObs { queued_tasks: 1, runnable_ps: 16, tasks_completed: 0 }
+    let t0 = 1_000_000_000
+    let t = c.tick_with_snapshot(t0, work, clotest_snap(t0, 0, 3000))
+    assert t.ctl_due && t.controller_stepped
+    assert t.ctl_applied == 16 && t.ctl_recommended == 16
+    assert t.ctl_mode == CtlMode.ObserveOnly && t.ctl_reason == CtlReason.Init
+    assert c.snapshot().ctl_steps == 1
+    assert !c.controller_due(t0)
+    let between = c.tick_with_snapshot(t0 + 5_000_000, work, clotest_snap(t0 + 5_000_000, 0, 3000))
+    assert !between.ctl_due && !between.controller_stepped && between.ctl_applied == 16
+
+    // Feed sustained PSI pressure at the controller's own jittered epochs.
+    let now = t.next_ctl_ns
+    let prev_now = t0
+    let proc_cpu: u64 = 0
+    let lowest: u32 = 16
+    let min_gap: u64 = std.u64.MAX
+    let max_gap: u64 = 0
+    for e: u32 in 0..8 {
+        let dt = now - prev_now
+        assert dt >= 207_000_000 && dt <= 253_000_000
+        if dt < min_gap { min_gap = dt }
+        if dt > max_gap { max_gap = dt }
+        proc_cpu += dt * 4000 / 1000
+        t = c.tick_with_snapshot(now, work, clotest_snap(now, proc_cpu, 3000))
+        assert t.ctl_due && t.controller_stepped
+        assert t.ctl_applied == 16 && t.ctl_mode == CtlMode.ObserveOnly
+        assert !t.ctl_resized
+        if t.ctl_recommended < lowest { lowest = t.ctl_recommended }
+        let next_gap = t.next_ctl_ns - now
+        assert next_gap >= 207_000_000 && next_gap <= 253_000_000
+        prev_now = now
+        now = t.next_ctl_ns
+        assert c.snapshot().ctl_steps == e.to_u64() + 2
+    }
+    let snap = c.snapshot()
+    assert lowest < 16 && snap.ctl_recommended == lowest && snap.ctl_applied == 16
+    assert snap.ctl_p_eff == 16 && snap.ctl_c_eff_pm == 16000
+    assert min_gap < max_gap
+
+    // The same tape in Active mode applies the shed, proving ObserveOnly was the only gate.
+    let active = ClotmonState.new(ClotmonConfig { ctl: CtlConfig { mode: CtlMode.Active } }, 19)
+    let a0 = 1_000_000_000
+    let at = active.tick_with_snapshot(a0, work, clotest_snap(a0, 0, 3000))
+    let anow = at.next_ctl_ns
+    let aprev = a0
+    let apcpu: u64 = 0
+    let resized = false
+    for _ in 0u32..6 {
+        let dt = anow - aprev
+        apcpu += dt * 4000 / 1000
+        at = active.tick_with_snapshot(anow, work, clotest_snap(anow, apcpu, 3000))
+        assert at.ctl_mode == CtlMode.Active
+        if at.ctl_resized { resized = true }
+        aprev = anow
+        anow = at.next_ctl_ns
+    }
+    assert resized && active.snapshot().ctl_applied < 16
+}
+
+test "clotmon Active controller merges obs mem_pressure_high before growing" {
+    let active = ClotmonState.new(ClotmonConfig { ctl: CtlConfig { mode: CtlMode.Active } }, 28)
+    let a0 = 1_000_000_000
+    let work = ClotmonObs { queued_tasks: 1, runnable_ps: 16, tasks_completed: 0 }
+    let at = active.tick_with_snapshot(a0, work, clotest_snap(a0, 0, 3000))
+    assert at.ctl_applied == 16
+    let now = at.next_ctl_ns
+    let prev = a0
+    let proc_cpu: u64 = 0
+    for _ in 0..2 {
+        let dt = now - prev
+        proc_cpu += dt * 16
+        at = active.tick_with_snapshot(now, work, clotest_snap(now, proc_cpu, 3000))
+        prev = now
+        now = at.next_ctl_ns
+    }
+    assert at.ctl_applied == 12 && at.ctl_reason == CtlReason.PsiPressure
+    // Snapshot pressure is clear while the cheap observation flags hard pressure: never grow.
+    let mem_obs = ClotmonObs { queued_tasks: 1, runnable_ps: 16, tasks_completed: 0, mem_pressure_high: true }
+    let saw_mem = false
+    let grew = false
+    for _ in 0..8 {
+        let dt = now - prev
+        proc_cpu += dt * 16
+        let before_applied = at.ctl_applied
+        at = active.tick_with_snapshot(now, mem_obs, clotest_snap(now, proc_cpu, 0))
+        if at.ctl_applied > before_applied { grew = true }
+        if at.ctl_reason == CtlReason.MemPressure { saw_mem = true }
+        assert at.ctl_applied <= 12
+        prev = now
+        now = at.next_ctl_ns
+    }
+    assert saw_mem && !grew
+    assert at.ctl_applied == 12 && active.snapshot().ctl_recommended == 12
+}
+
+test "clotmon starvation_wake is the primary event and mutex_contended reaches the controller decision" {
+    let t0 = 1_000_000_000
+    let work = ClotmonObs { queued_tasks: 1, runnable_ps: 16 }
+    let c = ClotmonState.new(ClotmonConfig.default(), 29)
+    let calm = c.tick(t0, work)
+    assert !calm.starvation_wake && calm.event == ClotmonEvent.None
+    let wake = c.tick(t0 + CLOTMON_STARVATION_NS, work)
+    assert wake.starvation_wake && wake.event == ClotmonEvent.StarvationWake
+
+    // Two identical epochs that differ only in the lock flag: only the contended one reports it.
+    for contended in [false, true] {
+        let m = ClotmonState.new(ClotmonConfig.default(), 30)
+        let first = m.controller_step(t0, clotest_snap(t0, 0, 0), work)
+        assert first.reason == CtlReason.Init
+        let now = t0 + first.next_epoch_ns
+        let obs = ClotmonObs { queued_tasks: 1, runnable_ps: 16, mutex_contended: contended }
+        let d = m.controller_step(now, clotest_snap(now, 0, 0), obs)
+        let want = if contended { CtlReason.MutexContended } else { CtlReason.Steady }
+        assert d.reason == want && d.applied_target == 16
+    }
+}
+
+test "clotmon non-stepped tick clears stale ctl_resized" {
+    let active = ClotmonState.new(ClotmonConfig { ctl: CtlConfig { mode: CtlMode.Active } }, 23)
+    let t0 = 1_000_000_000
+    let work = ClotmonObs { queued_tasks: 1, runnable_ps: 16, tasks_completed: 0 }
+    let at = active.tick_with_snapshot(t0, work, clotest_snap(t0, 0, 3000))
+    let now = at.next_ctl_ns
+    let prev = t0
+    let proc_cpu: u64 = 0
+    for _ in 0..2 {
+        let dt = now - prev
+        proc_cpu += dt * 16
+        at = active.tick_with_snapshot(now, work, clotest_snap(now, proc_cpu, 3000))
+        prev = now
+        now = at.next_ctl_ns
+    }
+    assert at.controller_stepped && at.ctl_resized && at.ctl_applied == 12
+    let between = active.tick_with_snapshot(prev + 1_000_000, work, clotest_snap(prev + 1_000_000, proc_cpu, 3000))
+    assert !between.controller_stepped && !between.ctl_due && !between.ctl_resized
+    let plain = active.tick(prev + 2_000_000, work)
+    assert !plain.ctl_due && !plain.ctl_resized
+}
+
+test "clotmon controller rollback clamps deadline and saturated deadline does not repeat" {
+    let c = ClotmonState.new(ClotmonConfig.default(), 21)
+    let work = ClotmonObs { queued_tasks: 1, runnable_ps: 16, tasks_completed: 0 }
+    let t0 = 10_000_000_000
+    let first = c.tick_with_snapshot(t0, work, clotest_snap(t0, 0, 0))
+    assert first.controller_stepped && first.next_ctl_ns > t0
+    let old_deadline = first.next_ctl_ns
+    let back = t0 - 5_000_000_000
+    assert c.controller_due(back)
+    let rolled = c.tick(back, work)
+    assert rolled.ctl_due && rolled.next_ctl_ns == back
+    let stepped = c.tick_with_snapshot(back, work, clotest_snap(back, 0, 0))
+    assert stepped.controller_stepped && stepped.ctl_due
+    assert stepped.next_ctl_ns > back && stepped.next_ctl_ns < old_deadline
+    let gap = stepped.next_ctl_ns - back
+    assert gap >= 207_000_000 && gap <= 253_000_000
+
+    // A saturated deadline at u64.MAX steps once, then never repeats at the same timestamp.
+    let s = ClotmonState.new(ClotmonConfig.default(), 22)
+    let max_now = std.u64.MAX
+    let max_snap = clotest_snap(max_now, 0, 0)
+    let saturated = s.tick_with_snapshot(max_now, work, max_snap)
+    assert saturated.ctl_due && saturated.controller_stepped
+    assert saturated.next_ctl_ns == std.u64.MAX && !s.controller_due(max_now)
+    let steps = s.snapshot().ctl_steps
+    let again = s.tick_with_snapshot(max_now, work, max_snap)
+    assert !again.ctl_due && !again.controller_stepped && again.next_ctl_ns == std.u64.MAX
+    assert s.snapshot().ctl_steps == steps
+    let plain = s.tick(max_now, work)
+    assert !plain.ctl_due && !plain.controller_stepped && s.snapshot().ctl_steps == steps
+    // Rolling back from the saturated deadline reschedules instead of staying muted forever.
+    let after_rollback = s.tick(1000, work)
+    assert after_rollback.ctl_due && after_rollback.next_ctl_ns == 1000
+}
+
+test "clotmon PSI keep-alive shrinks monotonically within bounds and never divides by zero" {
+    let base: u64 = 5_000_000_000
+    assert clotmon_keepalive_ns(base, 0, false) == base
+    assert clotmon_keepalive_ns(base, 5000, false) == 2_500_000_000
+    assert clotmon_keepalive_ns(base, 10000, false) == 0
+    assert clotmon_keepalive_ns(base, 20000, false) == 0
+    assert clotmon_keepalive_ns(base, 0, true) == 0
+    assert clotmon_keepalive_ns(base, 3000, true) == 0
+    assert clotmon_keepalive_ns(0, 0, false) == 0
+    assert clotmon_keepalive_ns(std.u64.MAX, 0, false) == std.u64.MAX
+    assert clotmon_keepalive_ns(std.u64.MAX, 5000, false) == std.u64.MAX / 2
+    let prev = base
+    for bp: u32 in 0..=10000 {
+        let v = clotmon_keepalive_ns(base, bp, false)
+        assert v <= prev && v <= base
+        prev = v
+    }
+    assert prev == 0
+    // The state snapshot tracks the scaled deadline and collapses under hard memory pressure.
+    let c = ClotmonState.new(ClotmonConfig.default(), 8)
+    let t = c.tick(10, ClotmonObs { blocked_ps: 1, mem_pressure_bp: 7500 })
+    assert t.keepalive_ns == 1_250_000_000 && c.keepalive_ns() == 1_250_000_000
+    let high = c.tick(20, ClotmonObs { blocked_ps: 1, mem_pressure_high: true })
+    assert high.keepalive_ns == 0 && c.keepalive_ns() == 0
+    let d = ClotmonState.new(ClotmonConfig.default(), 9)
+    let s = std.sys.TelemetrySnapshot { mem_pressure_high: true }
+    let th = d.tick_with_snapshot(30, ClotmonObs { blocked_ps: 1 }, s)
+    assert th.keepalive_ns == 0 && d.snapshot().keepalive_ns == 0
+}
+
+fn clotest_stats_fixture() -> TasksStats {
+    TasksStats {
+        tasks_forked: 1,
+        tasks_completed: 2,
+        tasks_stolen: 3,
+        steal_misses: 4,
+        lifo_hits: 5,
+        global_polls: 6,
+        handoffs_explicit: 7,
+        handoffs_aba_retries: 9,
+        active_workers: 10,
+        target_concurrency: 11,
+        recommended_concurrency: 12,
+        blocked_workers: 13,
+        spawned_threads: 14,
+        trimmed_threads: 15,
+        throttle_events: 16,
+        steal_shrink_events: 17,
+        backpressure_waits: 18,
+        backpressure_wait_ns: 19,
+        queue_depth_peak: 20,
+        coop_yields: 21,
+        wake_lag_p99_ns: 18446744073709551615,
+    }
+}
+
+test "blood.tasks.stats.v1 golden JSON line, zero and max values, escaping and buffer sizing" {
+    let stats = clotest_stats_fixture()
+    let snap = std.sys.TelemetrySnapshot {
+        now_ns: 5,
+        logical_cpus: 16,
+        perf_cpus: 12,
+        quota_us: 150000,
+        period_us: 100000,
+        nr_periods: 7,
+        nr_throttled: 3,
+        throttled_us: 9000,
+        psi_some_avg10_bp: 1234,
+        pids_max: 128,
+        pids_current: 5,
+        proc_cpu_ns: 42,
+        cpu_total_ticks: 600,
+        cpu_steal_ticks: 30,
+        cpu_steal_pm: 100,
+        mem_pressure_high: true,
+        jobserver_ceiling: 4,
+    }
+    let cm = ClotmonSnapshot {
+        armed: true,
+        backoff_ns: 40960,
+        next_sleep_ns: 20480,
+        starvation_wakes: 1,
+        handoffs_clotmon: 4,
+        keepalive_ns: 2500000000,
+        ctl_mode: CtlMode.ObserveOnly,
+        ctl_applied: 16,
+        ctl_recommended: 12,
+        ctl_p_eff: 16,
+        ctl_c_eff_pm: 16000,
+        ctl_phase: CtlPhase.Drain,
+        ctl_reason: CtlReason.PsiPressure,
+        ctl_steps: 4,
+        next_ctl_ns: 1000000000,
+        ticks: 9,
+    }
+    let buf: [u8; 4096] = [0; 4096]
+    let n = tasks_stats_write_json(mut buf, stats, snap, cm)
+    assert n > 0 && n < 4096
+    let j = clotest_json_of(buf, n)
+    let want = "{\"schema\":\"blood.tasks.stats.v1\",\"tasks_forked\":1,\"tasks_completed\":2,\"tasks_stolen\":3,\"steal_misses\":4,\"lifo_hits\":5,\"global_polls\":6,\"handoffs_explicit\":7,\"handoffs_clotmon\":4,\"handoffs_aba_retries\":9,\"active_workers\":10,\"target_concurrency\":11,\"recommended_concurrency\":12,\"blocked_workers\":13,\"spawned_threads\":14,\"trimmed_threads\":15,\"throttle_events\":16,\"steal_shrink_events\":17,\"backpressure_waits\":18,\"backpressure_wait_ns\":19,\"queue_depth_peak\":20,\"coop_yields\":21,\"wake_lag_p99_ns\":18446744073709551615,\"now_ns\":5,\"logical_cpus\":16,\"perf_cpus\":12,\"quota_us\":150000,\"period_us\":100000,\"nr_periods\":7,\"nr_throttled\":3,\"throttled_us\":9000,\"psi_some_avg10_bp\":1234,\"pids_max\":128,\"pids_current\":5,\"proc_cpu_ns\":42,\"cpu_total_ticks\":600,\"cpu_steal_ticks\":30,\"cpu_steal_pm\":100,\"mem_pressure_high\":true,\"jobserver_ceiling\":4,\"clotmon_armed\":true,\"clotmon_backoff_ns\":40960,\"clotmon_sleep_ns\":20480,\"clotmon_retakes\":0,\"clotmon_starvation_wakes\":1,\"clotmon_keepalive_ns\":2500000000,\"clotmon_ctl_mode\":\"observe_only\",\"clotmon_ctl_applied\":16,\"clotmon_ctl_recommended\":12,\"clotmon_ctl_p_eff\":16,\"clotmon_ctl_c_eff_pm\":16000,\"clotmon_ctl_phase\":\"drain\",\"clotmon_ctl_reason\":\"psi_pressure\",\"clotmon_ctl_steps\":4,\"clotmon_next_ctl_ns\":1000000000,\"clotmon_ticks\":9}\n"
+    assert j == want
+    let well_formed: bool = try { let _ = std.json.format_pretty(j)?; true } catch { std.json.Bad { .. } => false }
+    assert well_formed
+
+    // Zero-valued record: every key present with its zero/default value.
+    let zbuf: [u8; 4096] = [0; 4096]
+    let zn = tasks_stats_write_json(mut zbuf, TasksStats {}, std.sys.TelemetrySnapshot {}, ClotmonSnapshot {})
+    assert zn > 0 && zn < 4096
+    let zj = clotest_json_of(zbuf, zn)
+    let zwant = "{\"schema\":\"blood.tasks.stats.v1\",\"tasks_forked\":0,\"tasks_completed\":0,\"tasks_stolen\":0,\"steal_misses\":0,\"lifo_hits\":0,\"global_polls\":0,\"handoffs_explicit\":0,\"handoffs_clotmon\":0,\"handoffs_aba_retries\":0,\"active_workers\":0,\"target_concurrency\":0,\"recommended_concurrency\":0,\"blocked_workers\":0,\"spawned_threads\":0,\"trimmed_threads\":0,\"throttle_events\":0,\"steal_shrink_events\":0,\"backpressure_waits\":0,\"backpressure_wait_ns\":0,\"queue_depth_peak\":0,\"coop_yields\":0,\"wake_lag_p99_ns\":0,\"now_ns\":0,\"logical_cpus\":1,\"perf_cpus\":0,\"quota_us\":0,\"period_us\":100000,\"nr_periods\":0,\"nr_throttled\":0,\"throttled_us\":0,\"psi_some_avg10_bp\":0,\"pids_max\":0,\"pids_current\":0,\"proc_cpu_ns\":0,\"cpu_total_ticks\":0,\"cpu_steal_ticks\":0,\"cpu_steal_pm\":0,\"mem_pressure_high\":false,\"jobserver_ceiling\":0,\"clotmon_armed\":false,\"clotmon_backoff_ns\":0,\"clotmon_sleep_ns\":0,\"clotmon_retakes\":0,\"clotmon_starvation_wakes\":0,\"clotmon_keepalive_ns\":0,\"clotmon_ctl_mode\":\"observe_only\",\"clotmon_ctl_applied\":0,\"clotmon_ctl_recommended\":0,\"clotmon_ctl_p_eff\":0,\"clotmon_ctl_c_eff_pm\":0,\"clotmon_ctl_phase\":\"cruise\",\"clotmon_ctl_reason\":\"init\",\"clotmon_ctl_steps\":0,\"clotmon_next_ctl_ns\":0,\"clotmon_ticks\":0}\n"
+    assert zj == zwant
+
+    // Max values on every numeric field stay decimal and parseable.
+    let max_stats = TasksStats {
+        tasks_forked: std.u64.MAX,
+        tasks_completed: std.u64.MAX,
+        tasks_stolen: std.u64.MAX,
+        steal_misses: std.u64.MAX,
+        lifo_hits: std.u64.MAX,
+        global_polls: std.u64.MAX,
+        handoffs_explicit: std.u64.MAX,
+        handoffs_aba_retries: std.u64.MAX,
+        active_workers: std.u64.MAX,
+        target_concurrency: std.u64.MAX,
+        recommended_concurrency: std.u64.MAX,
+        blocked_workers: std.u64.MAX,
+        spawned_threads: std.u64.MAX,
+        trimmed_threads: std.u64.MAX,
+        throttle_events: std.u64.MAX,
+        steal_shrink_events: std.u64.MAX,
+        backpressure_waits: std.u64.MAX,
+        backpressure_wait_ns: std.u64.MAX,
+        queue_depth_peak: std.u64.MAX,
+        coop_yields: std.u64.MAX,
+        wake_lag_p99_ns: std.u64.MAX,
+    }
+    let max_snap = std.sys.TelemetrySnapshot {
+        now_ns: std.u64.MAX,
+        logical_cpus: std.u32.MAX,
+        perf_cpus: std.u32.MAX,
+        quota_us: std.u64.MAX,
+        period_us: std.u64.MAX,
+        nr_periods: std.u64.MAX,
+        nr_throttled: std.u64.MAX,
+        throttled_us: std.u64.MAX,
+        psi_some_avg10_bp: std.u32.MAX,
+        pids_max: std.u64.MAX,
+        pids_current: std.u64.MAX,
+        proc_cpu_ns: std.u64.MAX,
+        cpu_total_ticks: std.u64.MAX,
+        cpu_steal_ticks: std.u64.MAX,
+        cpu_steal_pm: std.u32.MAX,
+        mem_pressure_high: true,
+        jobserver_ceiling: std.u32.MAX,
+    }
+    let max_cm = ClotmonSnapshot {
+        armed: true,
+        backoff_ns: std.u64.MAX,
+        next_sleep_ns: std.u64.MAX,
+        starvation_wakes: std.u64.MAX,
+        handoffs_clotmon: std.u64.MAX,
+        keepalive_ns: std.u64.MAX,
+        ctl_mode: CtlMode.Active,
+        ctl_applied: std.u32.MAX,
+        ctl_recommended: std.u32.MAX,
+        ctl_p_eff: std.u32.MAX,
+        ctl_c_eff_pm: std.u32.MAX,
+        ctl_phase: CtlPhase.ProbeUp,
+        ctl_reason: CtlReason.MutexContended,
+        ctl_steps: std.u64.MAX,
+        next_ctl_ns: std.u64.MAX,
+        ticks: std.u64.MAX,
+    }
+    let mbuf: [u8; 4096] = [0; 4096]
+    let mn = tasks_stats_write_json(mut mbuf, max_stats, max_snap, max_cm)
+    assert mn > 0 && mn < 4096
+    let mj = clotest_json_of(mbuf, mn)
+    assert mj.contains("\"handoffs_clotmon\":18446744073709551615")
+    assert mj.contains("\"wake_lag_p99_ns\":18446744073709551615")
+    assert mj.contains("\"now_ns\":18446744073709551615")
+    assert mj.contains("\"logical_cpus\":4294967295")
+    assert mj.contains("\"clotmon_ctl_mode\":\"active\"") && mj.contains("\"clotmon_ctl_phase\":\"probe_up\"")
+    assert mj.contains("\"clotmon_ctl_reason\":\"mutex_contended\"")
+    let max_well: bool = try { let _ = std.json.format_pretty(mj)?; true } catch { std.json.Bad { .. } => false }
+    assert max_well
+
+    // Buffer too small returns 0 (never partial success); disabled emit leaves bytes untouched.
+    let tiny: [u8; 32] = [0; 32]
+    assert tasks_stats_write_json(mut tiny, stats, snap, cm) == 0
+    let off_buf: [u8; 64] = [0xAA; 64]
+    let off = TasksStatsConfig.off()
+    assert tasks_stats_emit(mut off_buf, off, stats, snap, cm) == 0
+    assert off_buf[0] == 0xAA && off_buf[63] == 0xAA
+    let on_buf: [u8; 4096] = [0; 4096]
+    let on_cfg = parse_tasks_stats_env(.Some { value: "1" }, .None)
+    let on_n = tasks_stats_emit(mut on_buf, on_cfg, stats, snap, cm)
+    assert on_n == n && clotest_json_of(on_buf, on_n) == want
+
+    // Live ClotmonState counters match the serialized handoffs_clotmon value.
+    let live = ClotmonState.new(ClotmonConfig.default(), 11)
+    let live_obs = ClotmonObs { queued_tasks: 1, runnable_ps: 1 }
+    let _ = live.tick(10_000_000, live_obs)
+    let _ = live.tick(1_010_000_000, live_obs)
+    let live_cm = live.snapshot()
+    assert live_cm.starvation_wakes == 1 && live_cm.handoffs_clotmon == 1
+    let lbuf: [u8; 4096] = [0; 4096]
+    let ln = tasks_stats_write_json(mut lbuf, TasksStats {}, std.sys.TelemetrySnapshot {}, live_cm)
+    assert ln > 0 && ln < 4096
+    let lj = clotest_json_of(lbuf, ln)
+    assert lj.contains("\"handoffs_clotmon\":1,") && lj.contains("\"clotmon_retakes\":0,\"clotmon_starvation_wakes\":1,")
+
+    // JSON string escaping covers quotes, backslashes, controls and UTF-8.
+    let ebuf: [u8; 64] = [0; 64]
+    let en = clotmon_json_put_str(mut ebuf, 0, "a\"b\\c\n\u{1}é")
+    assert en > 0 && en < 64
+    assert clotest_json_of(ebuf, en) == "\"a\\\"b\\\\c\\n\\u0001é\""
+}
+
+fn clotest_sink_is(c: TasksStatsConfig, sink: TasksStatsSink) -> bool {
+    match c.sink {
+        TasksStatsSink.Off => match sink { TasksStatsSink.Off => true, _ => false },
+        TasksStatsSink.StdErr => match sink { TasksStatsSink.StdErr => true, _ => false },
+        TasksStatsSink.Fd { fd } => match sink {
+            TasksStatsSink.Fd { fd: want } => fd == want,
+            _ => false,
+        },
+    }
+}
+
+test "BLOOD_TASKS_STATS env parsing covers unset, empty, 1, stderr, fd number and invalid" {
+    let none: Option<str> = .None
+    let unset = parse_tasks_stats_env(none, none)
+    assert !unset.enabled() && unset.sink_fd() == -1 && clotest_sink_is(unset, TasksStatsSink.Off)
+
+    let empty = parse_tasks_stats_env(.Some { value: "" }, none)
+    assert !empty.enabled()
+    let blank = parse_tasks_stats_env(.Some { value: "  \t\n" }, .Some { value: " \r" })
+    assert !blank.enabled()
+
+    let one = parse_tasks_stats_env(.Some { value: "1" }, none)
+    assert one.enabled() && one.sink_fd() == 2 && clotest_sink_is(one, TasksStatsSink.StdErr)
+    let one_blank_fd = parse_tasks_stats_env(.Some { value: "1" }, .Some { value: "" })
+    assert one_blank_fd.enabled() && clotest_sink_is(one_blank_fd, TasksStatsSink.StdErr)
+
+    let err = parse_tasks_stats_env(.Some { value: "stderr" }, none)
+    assert err.enabled() && err.sink_fd() == 2 && clotest_sink_is(err, TasksStatsSink.StdErr)
+    let err_ws = parse_tasks_stats_env(.Some { value: "  stderr \n" }, none)
+    assert err_ws.enabled() && clotest_sink_is(err_ws, TasksStatsSink.StdErr)
+
+    let fd7 = parse_tasks_stats_env(none, .Some { value: "7" })
+    assert fd7.enabled() && fd7.sink_fd() == 7 && clotest_sink_is(fd7, TasksStatsSink.Fd { fd: 7 })
+    let fd_ws = parse_tasks_stats_env(.Some { value: "1" }, .Some { value: " 9\t" })
+    assert fd_ws.enabled() && fd_ws.sink_fd() == 9 && clotest_sink_is(fd_ws, TasksStatsSink.Fd { fd: 9 })
+    let raw_fd = parse_tasks_stats_env(.Some { value: "12" }, none)
+    assert raw_fd.enabled() && raw_fd.sink_fd() == 12 && clotest_sink_is(raw_fd, TasksStatsSink.Fd { fd: 12 })
+    let fd_max = parse_tasks_stats_env(none, .Some { value: "2147483647" })
+    assert fd_max.enabled() && fd_max.sink_fd() == 2147483647
+    let fd2 = parse_tasks_stats_env(none, .Some { value: "2" })
+    assert fd2.enabled() && fd2.sink_fd() == 2 && clotest_sink_is(fd2, TasksStatsSink.Fd { fd: 2 })
+
+    let off_zero = parse_tasks_stats_env(.Some { value: "0" }, none)
+    assert !off_zero.enabled()
+    let off_word = parse_tasks_stats_env(.Some { value: "off" }, none)
+    assert !off_word.enabled()
+    let off_false = parse_tasks_stats_env(.Some { value: "false" }, none)
+    assert !off_false.enabled()
+
+    for bad in ["yes", "true", "stderr!", "2x", "-1", "1.5", "18446744073709551616", "999999999999999999999"] {
+        let c = parse_tasks_stats_env(.Some { value: bad.clone() }, none)
+        assert !c.enabled() && c.sink_fd() == -1
+    }
+    for bad_fd in ["abc", "0", "-2", "2x", "stderr", "2147483648", "999999999999999999999"] {
+        let c = parse_tasks_stats_env(.Some { value: "1" }, .Some { value: bad_fd.clone() })
+        assert !c.enabled() && c.sink_fd() == -1
+    }
+}
+
+test "clotmon hostile config, observations and snapshots never trap" {
+    let cfg = ClotmonConfig {
+        sleep_base_ns: 0,
+        sleep_max_ns: 0,
+        starvation_ns: 0,
+        keepalive_base_ns: 0,
+    }
+    let c = ClotmonState.new(cfg, 0)
+    let hostile = ClotmonObs {
+        queued_tasks: 1,
+        runnable_ps: std.u32.MAX,
+        blocked_ps: std.u32.MAX,
+        tasks_completed: std.u64.MAX,
+        mem_pressure_bp: std.u32.MAX,
+        mem_pressure_high: true,
+    }
+    let t = c.tick(std.u64.MAX, hostile)
+    assert t.armed && t.next_sleep_ns == 1
+    assert t.starvation_wake && t.event == ClotmonEvent.StarvationWake
+    assert c.snapshot().keepalive_ns == 0
+    // Empty queue disarms even after a backwards clock.
+    let t2 = c.tick(1, ClotmonObs {})
+    assert !t2.armed && t2.next_sleep_ns == 0
+    let snap = std.sys.TelemetrySnapshot {
+        now_ns: std.u64.MAX,
+        logical_cpus: std.u32.MAX,
+        perf_cpus: std.u32.MAX,
+        quota_us: std.u64.MAX,
+        period_us: 0,
+        psi_some_avg10_bp: std.u32.MAX,
+        pids_max: std.u64.MAX,
+        pids_current: std.u64.MAX,
+        proc_cpu_ns: std.u64.MAX,
+        cpu_total_ticks: std.u64.MAX,
+        cpu_steal_ticks: std.u64.MAX,
+        cpu_steal_pm: std.u32.MAX,
+        mem_pressure_high: true,
+        jobserver_ceiling: std.u32.MAX,
+    }
+    let d = c.tick_with_snapshot(std.u64.MAX, hostile, snap)
+    assert d.ctl_due && d.controller_stepped && d.ctl_applied >= 1
+    assert d.next_ctl_ns == std.u64.MAX
+    let tiny: [u8; 1] = [0; 1]
+    assert tasks_stats_write_json(mut tiny, TasksStats {}, std.sys.TelemetrySnapshot {}, ClotmonSnapshot {}) == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clotmon_zero_alloc(
+    raw_on: Option<str>,
+    raw_off: Option<str>,
+    fd_raw: Option<str>,
+    stats: TasksStats,
+    snap: std.sys.TelemetrySnapshot,
+    cm: ClotmonSnapshot,
+    mut out: [u8],
+    mut emit_out: [u8],
+    mut tiny: [u8],
+) -> u64 {
+    if clotmon_keepalive_ns(5_000_000_000, 5000, false) != 2_500_000_000 { return 0 }
+    if clotmon_keepalive_ns(5_000_000_000, 3000, true) != 0 { return 0 }
+
+    let on_config = parse_tasks_stats_env(raw_on, .None)
+    let fd_config = parse_tasks_stats_env(raw_on, fd_raw)
+    let off_config = parse_tasks_stats_env(raw_off, .None)
+    if !on_config.enabled() || on_config.sink_fd() != 2 { return 0 }
+    if !fd_config.enabled() || fd_config.sink_fd() != 9 { return 0 }
+    if off_config.enabled() || off_config.sink_fd() != -1 { return 0 }
+
+    let n = tasks_stats_write_json(mut out, stats, snap, cm)
+    if n == 0 || n >= out.len() { return 0 }
+    if tasks_stats_write_json(mut tiny, stats, snap, cm) != 0 { return 0 }
+
+    if tasks_stats_emit(mut emit_out, off_config, stats, snap, cm) != 0 { return 0 }
+    if emit_out[0] != 0xAA { return 0 }
+    if tasks_stats_emit(mut emit_out, on_config, stats, snap, cm) != n { return 0 }
+    if !std.bytes.eq(out[0..n], emit_out[0..n]) { return 0 }
+    n
+}
+
+test "clotmon keepalive, env parsing and stats formatting do not allocate on the heap" {
+    let raw_on: Option<str> = .Some("  stderr \n")
+    let raw_off: Option<str> = .Some("off")
+    let fd_raw: Option<str> = .Some(" 9\t")
+    let stats = TasksStats {
+        tasks_forked: 12,
+        tasks_completed: 10,
+        tasks_stolen: 3,
+        active_workers: 4,
+        wake_lag_p99_ns: std.u64.MAX,
+    }
+    let snap = clotest_snap(5_000, 42, 1234)
+    let cm = ClotmonSnapshot {
+        armed: true,
+        backoff_ns: 40_960,
+        next_sleep_ns: 20_480,
+        starvation_wakes: 1,
+        handoffs_clotmon: 4,
+        keepalive_ns: 2_500_000_000,
+        ctl_mode: .Active,
+        ctl_applied: 8,
+        ctl_recommended: 6,
+        ctl_p_eff: 16,
+        ctl_c_eff_pm: 16_000,
+        ctl_phase: .Drain,
+        ctl_reason: .PsiPressure,
+        ctl_steps: 4,
+        next_ctl_ns: 1_000_000_000,
+        ticks: 9,
+    }
+    let out: [u8; 4096] = [0; 4096]
+    let emit_out: [u8; 4096] = [0xAA; 4096]
+    let tiny: [u8; 32] = [0; 32]
+    let n = clotmon_zero_alloc(
+        raw_on, raw_off, fd_raw, stats, snap, cm, mut out, mut emit_out, mut tiny,
+    )
+    assert n > 0
+    assert out[0] == '{'
+    assert out[n - 1] == '\n'
+}

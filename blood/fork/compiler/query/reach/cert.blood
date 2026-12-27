@@ -1,0 +1,354 @@
+namespace blood.query;
+
+/// A clean selection only needs to rule out edges into its visited cone.
+/// A dirty selection must prove isolation from *any* local edit, including
+/// changes to inputs a durable root read through a replayed provider.
+priv enum ReachGoal { Unvisited(Set<blood_core.DefId>), Isolated }
+
+priv fn reach_missing_durable(
+    mut cache: Cache, seal: ReachSeal, members: ReachMembers, goal: ReachGoal
+) -> Vec<blood_core.Product> needs { std.sys.Fs } fails { ReachMiss } {
+    let missing: Vec<blood_core.Product> = []
+    for e in members.rows {
+        if !seal.durable.contains(e.name.pkg) { continue }
+        if (seal.lifted || goal is .Unvisited) && seal.prefix.contains(e.id) { continue }
+        let p = member_product(e.id, .Check)
+        let ord = cache.ordinals.find(task_subject(p.subject, p.specialization)) ?? fail .Miss
+        if ord != 0 && ord <= seal.ceiling {
+            let slot = read_memo_slot(mut cache, seal.probe(p)) ?? fail .Miss
+            if slot is .Some((at, i)) && reach_complete(cache.rows[at].memos[i]) { continue }
+        }
+        missing.push(p)
+    }
+    missing
+}
+
+/// None is an observed absence; an unreadable cell fails the proof.
+priv fn reach_input_digest(
+    mut base: blood.store_v2.Session, fence: blood_core.PublishFence, key: blood_core.InputKey
+) -> Option<blood_core.ContentDigest> needs { std.sys.Fs } fails { ReachMiss } {
+    let cell = base.fetch_input(fence, key) ?? fail .Miss
+    match cell.bytes {
+        .Some(raw) => .Some(blood_core.input_digest(raw))
+        .None => .None
+    }
+}
+
+priv struct ReachRecord {
+    priv checked: u64 = 0
+    priv candidates: Map<blood_core.InputKey, Option<blood_core.ContentDigest>> = Map.new()
+    priv extra: Map<blood_core.InputKey, Option<blood_core.ContentDigest>> = Map.new()
+    priv env: Map<blood_core.InputKey, Option<blood_core.ContentDigest>> = Map.new()
+    priv replayed: Vec<(blood_core.Product, blood_core.ContentDigest)> = []
+}
+
+/// The digest of what a wave reads for `.Environment` key `key`. `copy_parameters` pins every
+/// such row the request carries (the link root mode, the host triple, the runtime and instance
+/// targets, and the caller's own rows) into `pinned`, and `admit_input` answers any other as
+/// absent, so `None` here is that same observed absence, never a guess.
+priv fn reach_env_digest(pinned: Map<blood_core.InputKey, Vec<u8>>, key: blood_core.InputKey) -> Option<blood_core.ContentDigest> {
+    match pinned.get_view(key) {
+        .Some(raw) => .Some(blood_core.input_digest(raw.view_of()))
+        .None => .None
+    }
+}
+
+/// The `.Environment` rows a wave over `rq` pins (`copy_parameters`).
+priv fn reach_env_pinned(rq: QueryRequest) -> Map<blood_core.InputKey, Vec<u8>> fails { ReachMiss } {
+    (try copy_parameters(rq)).ok() ?? fail .Miss
+}
+
+/// A cert holds only under the `.Environment` rows it was proved under.
+priv fn reach_check_cert_env(cert: CachedDurableCert, pinned: Map<blood_core.InputKey, Vec<u8>>) fails { ReachMiss } {
+    for (key, expected) in cert.env_inputs {
+        if reach_env_digest(pinned, key) != expected { fail .Miss }
+    }
+}
+
+/// Both materialized and replayed tasks may probe a local signature
+/// without creating an edge. Remember the exact inputs that made it safe.
+priv fn reach_record_input(
+    mut base: blood.store_v2.Session, seal: ReachSeal, members: ReachMembers,
+    pinned: Map<blood_core.InputKey, Vec<u8>>, key: blood_core.InputKey, mut record: ReachRecord
+) needs { std.sys.Fs } fails { ReachMiss } {
+    match key.kind {
+        .Environment => if !record.env.contains(key) { record.env.insert(key, reach_env_digest(pinned, key)) }
+        .Parameter => if key.argument is .None { fail .Miss }
+        .Form | .Binding => {
+            let .Member(id) = key.subject else { fail .Miss }
+            if members.durable(seal, id)? || record.extra.contains(key) { return }
+            record.extra.insert(key, reach_input_digest(mut base, seal.pin.fence, key)?)
+        }
+        .Candidates => if !record.candidates.contains(key) {
+            record.candidates.insert(key, reach_input_digest(mut base, seal.pin.fence, key)?)
+        }
+        .Membership | .AssetBytes | .AssetMetadata => fail .Miss
+    }
+}
+
+priv fn reach_require_durable(seal: ReachSeal, members: ReachMembers, subject: blood_core.Subject) fails { ReachMiss } {
+    let .Member(id) = subject else { fail .Miss }
+    if !members.durable(seal, id)? { fail .Miss }
+}
+
+priv fn reach_fresh_input(
+    mut base: blood.store_v2.Session, seal: ReachSeal, members: ReachMembers, wave: Wave,
+    key: blood_core.InputKey, mut record: ReachRecord
+) needs { std.sys.Fs } fails { ReachMiss } {
+    if key.kind is .Parameter {
+        let raw = wave.parameters.get_view(key) ?? fail .Miss
+        if key.argument != .Some(blood_core.digest(INSTANCE_DOMAIN, raw.view_of())) { fail .Miss }
+    }
+    reach_record_input(mut base, seal, members, wave.parameters, key, mut record)?
+}
+
+priv fn reach_record_reads(
+    mut base: blood.store_v2.Session, seal: ReachSeal, members: ReachMembers, wave: Wave,
+    entry: blood_core.CacheEntry, mut queue: Set<blood_core.Product>, mut record: ReachRecord
+) needs { std.sys.Fs } fails { ReachMiss } {
+    for peer in entry.peers {
+        reach_require_durable(seal, members, peer.provider.subject)?
+        if !wave.produced.contains(peer.provider) { let _ = queue.insert(peer.provider) }
+    }
+    for r in entry.key.reads {
+        match r.selector {
+            .Output(k) => {
+                let .Member(id) = k.provider.subject else { fail .Miss }
+                let fresh = wave.produced.contains(k.provider)
+                let emits = reach_provider_kind(entry.key.probe.product.phase, k) is .Some
+                if !members.durable(seal, id)? && (fresh || emits) { fail .Miss }
+                if !fresh { let _ = queue.insert(k.provider) }
+            }
+            .Input(k) => reach_fresh_input(mut base, seal, members, wave, k, mut record)?
+        }
+    }
+}
+
+priv fn reach_replayed_slot(
+    mut cache: Cache, seal: ReachSeal, p: blood_core.Product
+) -> (u32, u64, u64) needs { std.sys.Fs } fails { ReachMiss } {
+    let ord = reach_ordinal(mut cache, p, seal.ceiling)?
+    let (at, i) = reach_slot(mut cache, seal.probe(p))?
+    if !reach_complete(cache.rows[at].memos[i]) { fail .Miss }
+    (ord, at, i)
+}
+
+priv fn reach_enqueue_output(
+    mut cache: Cache, task: u32, mut queue: Set<blood_core.Product>
+) -> bool needs { std.sys.Fs } fails { ReachMiss } {
+    let child = task_product(mut cache, task.to_u64()) ?? fail .Miss
+    queue.insert(child)
+}
+
+/// Close transitive replay reads and SCCs in encounter order. A library
+/// marker covers only the exact high tier of the opened cache.
+priv fn reach_validate_durable_replayed(
+    mut cache: Cache, mut base: blood.store_v2.Session, seal: ReachSeal, members: ReachMembers,
+    pinned: Map<blood_core.InputKey, Vec<u8>>, mut queue: Set<blood_core.Product>, mut record: ReachRecord
+) needs { std.sys.Fs } fails { ReachMiss } {
+    let seen_rings = Set.new<u64>()
+    let peers: Vec<u64> = []
+    let at: u64 = 0
+    while at < queue.len() {
+        let p = queue.items_view()[at]
+        at += 1
+        let .Member(id) = p.subject else { fail .Miss }
+        if !members.by_id.contains(id) { fail .Miss }
+        let (ord, row, i) = reach_replayed_slot(mut cache, seal, p)?
+        let memo = cache.rows[row].memos[i].clone()
+        record.replayed.push((p, reach_memo_outputs_digest(memo.outputs.view_of())))
+        if memo.peers.len() != 0 {
+            peers.clear()
+            reach_collect_ring(
+                mut cache, reach_task(ord, p.phase), seal, .Required, mut seen_rings, mut peers,
+            )?
+            for task in peers {
+                let peer = task_product(mut cache, task) ?? fail .Miss
+                let _ = queue.insert(peer)
+            }
+        }
+        for word in memo.reads {
+            if cache.library != 0 && word == cache.library { continue }
+            let obs = cache.ordinals.observation(word) ?? fail .Miss
+            match obs {
+                .Library(_) => fail .Miss
+                .Input(key) => reach_record_input(mut base, seal, members, pinned, key, mut record)?
+                .Output { task, .. } => { let _ = reach_enqueue_output(mut cache, task, mut queue)? }
+            }
+        }
+    }
+}
+
+priv fn reach_check_providers(
+    entry: blood_core.CacheEntry, caller: blood_core.DefId, visited: Set<blood_core.DefId>
+) fails { ReachMiss } {
+    let phase = entry.key.probe.product.phase
+    for peer in entry.peers {
+        if reach_provider_kind(phase, peer) is .Some((id, _)) && id != caller && visited.contains(id) { fail .Miss }
+    }
+    for r in entry.key.reads {
+        let .Output(k) = r.selector else { continue }
+        if reach_provider_kind(phase, k) is .Some((id, _)) && id != caller && visited.contains(id) { fail .Miss }
+    }
+}
+
+priv fn reach_verify_missing_durable(
+    mut cache: Cache, mut base: blood.store_v2.Session, seal: ReachSeal, members: ReachMembers,
+    rq: QueryRequest, move missing: Vec<blood_core.Product>, goal: ReachGoal
+) -> ReachRecord needs { std.sys.Fs } fails { ReachMiss } {
+    if missing.len() == 0 { return ReachRecord {} }
+    let snap = pin_delta(mut base, .Some(seal.pin.fence.head)) ?? fail .Miss
+    let start = cache.stats.checks
+    let wave = reach_wave(mut cache, mut base, rq, .BranchGreen, move missing, move snap)?
+    if wave.gap is .Some || wave.issues.len() != 0 { fail .Miss }
+    let record = ReachRecord {}
+    let queue = Set.new<blood_core.Product>()
+    for p in wave.produced.items_view() {
+        if reach_phase(p.phase) is .Ignored || !(p.subject is .Member) {
+            if goal is .Isolated { fail .Miss }
+            continue
+        }
+        let .Member(caller) = p.subject else { fail .Miss }
+        if goal is .Isolated && !members.durable(seal, caller)? { fail .Miss }
+        let rows = wave.computed.get_view(p) ?? fail .Miss
+        let edges = reach_output_evidence(rows.view_of())?
+        for (target, _) in edges {
+            if target == caller { continue }
+            match goal {
+                .Unvisited(visited) => if visited.contains(target) { fail .Miss }
+                .Isolated => if !members.durable(seal, target)? { fail .Miss }
+            }
+        }
+        let entry = wave.planner.dependencies(seal.pin, seal.probe(p)) ?? fail .Miss
+        match goal {
+            .Unvisited(visited) => reach_check_providers(entry, caller, visited)?
+            .Isolated => reach_record_reads(mut base, seal, members, wave, entry, mut queue, mut record)?
+        }
+    }
+    reach_validate_durable_replayed(mut cache, mut base, seal, members, wave.parameters, mut queue, mut record)?
+    record.checked = reach_checks(cache, start, wave.produced.len())
+    record
+}
+
+priv fn reach_check_unvisited(
+    mut cache: Cache, mut owner: blood.store_v2.Session, seal: ReachSeal,
+    members: ReachMembers, rq: QueryRequest, move visited: Set<blood_core.DefId>
+) -> u64 needs { std.sys.Fs } fails { ReachMiss } {
+    let goal = ReachGoal.Unvisited(move visited)
+    let missing = reach_missing_durable(mut cache, seal, members, goal)?
+    let record = reach_verify_missing_durable(mut cache, mut owner, seal, members, rq, move missing, goal)?
+    record.checked
+}
+
+priv fn reach_memo_outputs_digest(outputs: [CachedFacet]) -> blood_core.ContentDigest {
+    let pairs: Vec<(blood_core.Facet, blood_core.ContentDigest)> = [(o.facet, o.blob.digest) for o in outputs]
+    pairs.sort_by_key(|p: (blood_core.Facet, blood_core.ContentDigest)| -> Vec<u8> { blood_core.packed(p.0) })
+    let raw = blood_core.packed(pairs)
+    blood_core.digest("b2.query.reach.memo-outs.v1", raw.view_of())
+}
+
+priv fn reach_match_inputs(
+    mut base: blood.store_v2.Session, fence: blood_core.PublishFence,
+    inputs: [(blood_core.InputKey, Option<blood_core.ContentDigest>)]
+) needs { std.sys.Fs } fails { ReachMiss } {
+    for (key, expected) in inputs {
+        if reach_input_digest(mut base, fence, key)? != expected { fail .Miss }
+    }
+}
+
+/// Failure here discards only the old certificate. The freshly opened
+/// cache can still prove the missing roots with a new read-only wave.
+priv fn reach_revalidate_cert(
+    mut cache: Cache, mut base: blood.store_v2.Session, seal: ReachSeal,
+    cert: CachedDurableCert, missing: [blood_core.DefId], pinned: Map<blood_core.InputKey, Vec<u8>>
+) needs { std.sys.Fs } fails { ReachMiss } {
+    if cert.is_lifted != seal.lifted { fail .Miss }
+    reach_check_cert_env(cert, pinned)?
+    let covered = Set.with_capacity<blood_core.DefId>(cert.missing.len())
+    for id in cert.missing { let _ = covered.insert(id) }
+    for id in missing { if !covered.contains(id) { fail .Miss } }
+    for (p, expected) in cert.replayed {
+        let (_, at, i) = reach_replayed_slot(mut cache, seal, p)?
+        if reach_memo_outputs_digest(cache.rows[at].memos[i].outputs.view_of()) != expected { fail .Miss }
+    }
+    reach_match_inputs(mut base, seal.pin.fence, cert.candidates)?
+    reach_match_inputs(mut base, seal.pin.fence, cert.extra_inputs)?
+}
+
+priv fn reach_check_cert_inputs(cert: CachedDurableCert, touched: Set<blood_core.InputKey>) fails { ReachMiss } {
+    for (key, _) in cert.candidates {
+        if key.kind is .Candidates && touched.contains(key) { fail .Miss }
+    }
+    for (key, _) in cert.extra_inputs { if touched.contains(key) { fail .Miss } }
+}
+
+priv fn reach_sorted_inputs(
+    inputs: Map<blood_core.InputKey, Option<blood_core.ContentDigest>>
+) -> Vec<(blood_core.InputKey, Option<blood_core.ContentDigest>)> {
+    let pairs = [(k, inputs.get_cloned(k) ?? .None) for k in inputs.keys_view()]
+    pairs.sort_by_key(|entry: (blood_core.InputKey, Option<blood_core.ContentDigest>)| -> Vec<u8> {
+        blood_core.packed(entry.0)
+    })
+    pairs
+}
+
+priv fn reach_finish_cert(
+    move record: ReachRecord, move missing: Vec<blood_core.DefId>, move cert: CachedDurableCert,
+    touched: Set<blood_core.InputKey>, save: bool
+) -> (u64, Option<CachedDurableCert>) fails { ReachMiss } {
+    for k in touched.items_view() {
+        if (k.kind is .Candidates && record.candidates.contains(k)) || record.extra.contains(k) { fail .Miss }
+    }
+    if !save { return (record.checked, .None) }
+    missing.sort()
+    record.replayed.sort_by_key(|entry: (blood_core.Product, blood_core.ContentDigest)| -> Vec<u8> {
+        blood_core.packed(entry.0)
+    })
+    cert.missing = move missing
+    cert.candidates = reach_sorted_inputs(record.candidates)
+    cert.extra_inputs = reach_sorted_inputs(record.extra)
+    cert.env_inputs = reach_sorted_inputs(record.env)
+    cert.replayed = move record.replayed
+    (record.checked, .Some(move cert))
+}
+
+priv fn reach_durable_cert(
+    mut base: blood.store_v2.Session, seal: ReachSeal, members: ReachMembers,
+    digest: blood_core.ContentDigest, rq: QueryRequest, touched: Set<blood_core.InputKey>,
+    move cached: Option<CachedDurableCert>, save: bool
+) -> (u64, Option<CachedDurableCert>) needs { std.sys.Fs } fails { ReachMiss } {
+    if !seal.skips_roots() { return (0, .None) }
+    let pinned = reach_env_pinned(rq)?
+    // Only .Default skips roots, and always has exactly rq.durable. A cert from another pinned
+    // environment falls through and is revalidated below, where it fails.
+    if cached is .Some(c) && c.pin == .Some(seal.pin) && c.seal_digest == digest && c.is_lifted == seal.lifted
+        && (try reach_check_cert_env(c, pinned)) is .Ok
+    {
+        reach_check_cert_inputs(c, touched)?
+        return (0, .None)
+    }
+    // The candidate wave may have advanced its reader. Prove the base
+    // separately and reject a workspace seal that changed in between.
+    let (cache, _) = reach_open_workspace_cache(seal.pin, rq)?
+    defer cache.close()
+    if reach_seal_digest(cache)? != digest || (cache.library != 0) != seal.lifted { fail .Miss }
+    let missing = reach_missing_durable(mut cache, seal, members, .Isolated)?
+    let cert = CachedDurableCert { pin: .Some(seal.pin), seal_digest: digest, is_lifted: seal.lifted }
+    if missing.len() == 0 {
+        return (0, if save { .Some(move cert) } else { .None })
+    }
+    let ids: Vec<blood_core.DefId> = []
+    for p in missing {
+        let .Member(id) = p.subject else { fail .Miss }
+        ids.push(id)
+    }
+    if move cached is .Some(old) && (try reach_revalidate_cert(mut cache, mut base, seal, old, ids, pinned)) is .Ok {
+        reach_check_cert_inputs(old, touched)?
+        if !save { return (0, .None) }
+        old.pin = .Some(seal.pin)
+        old.seal_digest = digest
+        return (0, .Some(move old))
+    }
+    let record = reach_verify_missing_durable(mut cache, mut base, seal, members, rq, move missing, .Isolated)?
+    reach_finish_cert(move record, move ids, move cert, touched, save)?
+}

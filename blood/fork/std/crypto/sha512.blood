@@ -1,0 +1,712 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// FIPS 180-4 SHA-512 and SHA-384 streaming and one-shot digests.
+///
+/// Zero heap allocations. Block compression runs on ARMv8.2 SHA-512 instructions through
+/// `try_crypto_sha512_blocks` when the target has them, and otherwise on pure-Blood explicit-SIMD
+/// message schedules (8 `simd<u64, 4>` vectors for 2-block pairs, 8 `simd<u64, 2>` vectors for
+/// single blocks) interleaved with unrolled scalar compression carrying `bc = b ^ c`, with
+/// a compact 16-round-rolled tail compressor paired with 2-block runs so pair + tail stays under
+/// 32 KiB L1i, and DSE-proof stack zeroization on every schedule buffer (`std.mem.volatile_zero`,
+/// `std.mem.volatile_zero_slice`),
+/// padding block, and running state (`Sha512.wipe`). Shared by `std.crypto.ed25519`, `hmac`,
+/// `hkdf`, and `pkg/tls`.
+namespace std.crypto;
+
+priv fn sha512_blocks_hw_raw(mut state: [u64], blocks: [u8]) -> bool = @intrinsic("try_crypto_sha512_blocks");
+
+priv fn s5_u64x4_from(a: [u64; 4]) -> simd<u64, 4> = @intrinsic("simd_from_array");
+priv fn s5_u64x4_splat(x: u64) -> simd<u64, 4> = @intrinsic("simd_splat");
+priv fn s5_u64x4_lane(v: simd<u64, 4>, i: u64) -> u64 = @intrinsic("simd_lane");
+priv fn s5_u64x4_store_slice(v: simd<u64, 4>, mut dst: [u64], at: u64) = @intrinsic("simd_store_slice");
+priv fn s5_u64x2_from(a: [u64; 2]) -> simd<u64, 2> = @intrinsic("simd_from_array");
+priv fn s5_u64x2_splat(x: u64) -> simd<u64, 2> = @intrinsic("simd_splat");
+priv fn s5_u64x2_lane(v: simd<u64, 2>, i: u64) -> u64 = @intrinsic("simd_lane");
+priv fn s5_u64x2_load(bytes: [u8], at: u64) -> simd<u64, 2> = @intrinsic("simd_load");
+priv fn s5_u64x2_store_slice(v: simd<u64, 2>, mut dst: [u64], at: u64) = @intrinsic("simd_store_slice");
+priv fn s5_u64x2_load_slice(src: [u64], at: u64) -> simd<u64, 2> = @intrinsic("simd_load_slice");
+priv fn s5_u64x4_store(v: simd<u64, 4>, mut dst: [u8], at: u64) = @intrinsic("simd_store");
+priv fn s5_u64x2_store(v: simd<u64, 2>, mut dst: [u8], at: u64) = @intrinsic("simd_store");
+
+/// Compresses the `blocks.len / 128` complete 128-byte blocks of `blocks` into the 8-word
+/// chaining state `state` with ARMv8.2 `FEAT_SHA512` (direct on Apple Silicon macOS, a cached
+/// `AT_HWCAP` probe on AArch64 Linux) and answers `true`. Answers `false` without touching
+/// `state` everywhere else (x86-64, Wasm32, Windows ARM64, CPUs without the feature, and the BIR
+/// VM), so the caller runs [[sha512_compress_soft]]. The message schedule stays in vector
+/// registers, so there is no stack schedule to wipe. Wrapped so callers can pass `mut` on a
+/// `[u64; 8]` through array-to-slice coercion.
+priv fn sha512_compress_hw(mut state: [u64], blocks: [u8]) -> bool {
+    sha512_blocks_hw_raw(mut state, blocks)
+}
+
+/// SHA-384 initial hash value (FIPS 180-4 §5.3.4): fractional parts of `sqrt(p_9..p_16)`.
+priv const SHA384_IV: [u64; 8] = [
+    0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+    0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+]
+
+/// SHA-512 initial hash value (FIPS 180-4 §5.3.5): fractional parts of `sqrt(p_1..p_8)`.
+priv const SHA512_IV: [u64; 8] = [
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+]
+
+/// Round constants (FIPS 180-4 §4.2.3): first 64 bits of the cube roots of the first 80 primes.
+/// Stored contiguously so constant-indexed pairs fold directly into RIP-relative vector adds.
+priv const SHA512_K: [u64; 80] = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc, 0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2, 0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65, 0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4, 0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df, 0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30, 0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8, 0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec, 0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178, 0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c, 0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+]
+
+/// A running FIPS 180-4 SHA-512 digest (64-byte output).
+@derive(Copy)
+pub struct Sha512 {
+    priv state: [u64; 8]
+    priv block: [u8; 128]
+    priv fill: u64
+    priv total: u64
+    priv wiped: bool
+}
+
+/// A running FIPS 180-4 SHA-384 digest (48-byte output), distinct from `Sha512` so SHA-384 and
+/// SHA-512 IVs and output widths cannot be cross-called.
+@derive(Copy)
+pub struct Sha384 {
+    priv inner: Sha512
+}
+
+/// Explicit 4-lane vector `sigma0` / `sigma1` and schedule step for 2-block pairs
+/// (lanes 0..1 hold block 0 words `t, t+1`, lanes 2..3 hold block 1 words `t, t+1`).
+/// Plain `@inline` keeps the cross-shard BINSEC mirror pool untouched while still inlining locally.
+@inline @overflow(wrap)
+priv fn sha512_s0_v4(x: simd<u64, 4>) -> simd<u64, 4> { ((((x >> 7u64) ^ (x >> 1u64)) ^ (x >> 8u64)) ^ (x << 63u64)) ^ (x << 56u64) }
+@inline @overflow(wrap)
+priv fn sha512_s1_v4(x: simd<u64, 4>) -> simd<u64, 4> { ((((x >> 6u64) ^ (x >> 19u64)) ^ (x >> 61u64)) ^ (x << 45u64)) ^ (x << 3u64) }
+
+@inline @overflow(wrap)
+priv fn sha512_step_v4(x0: simd<u64, 4>, x1: simd<u64, 4>, x4: simd<u64, 4>, x5: simd<u64, 4>, x7: simd<u64, 4>) -> simd<u64, 4> {
+    let wm15: simd<u64, 4> = s5_u64x4_from([s5_u64x4_lane(x0, 1), s5_u64x4_lane(x1, 0), s5_u64x4_lane(x0, 3), s5_u64x4_lane(x1, 2)])
+    let wm7: simd<u64, 4> = s5_u64x4_from([s5_u64x4_lane(x4, 1), s5_u64x4_lane(x5, 0), s5_u64x4_lane(x4, 3), s5_u64x4_lane(x5, 2)])
+    (x0 + wm7) + (sha512_s0_v4(wm15) + sha512_s1_v4(x7))
+}
+
+@inline @overflow(wrap)
+priv fn sha512_k_v4(k: u64) -> simd<u64, 4> requires k + 2 <= 80 {
+    let k0: u64 = SHA512_K[k]
+    let k1: u64 = SHA512_K[k + 1]
+    s5_u64x4_from([k0, k1, k0, k1])
+}
+
+/// Canonical 64-bit lane byte-swap lowered to `llvm.bswap.v4i64` (`vpshufb` on AVX2, scalar `bswap` on SSE2).
+@inline @overflow(wrap)
+priv fn sha512_bswap_v4(v: simd<u64, 4>) -> simd<u64, 4> {
+    let a: simd<u64, 4> = (v >> 32u64) | (v << 32u64)
+    let m16: simd<u64, 4> = s5_u64x4_splat(0x0000ffff0000ffffu64)
+    let b: simd<u64, 4> = ((a >> 16u64) & m16) | ((a & m16) << 16u64)
+    let m8: simd<u64, 4> = s5_u64x4_splat(0x00ff00ff00ff00ffu64)
+    ((b >> 8u64) & m8) | ((b & m8) << 8u64)
+}
+
+@inline @overflow(wrap)
+priv fn sha512_load_v4(win: [u8], off: u64) -> simd<u64, 4> requires off + 144 <= win.len {
+    let a: simd<u64, 2> = s5_u64x2_load(win, off)
+    let b: simd<u64, 2> = s5_u64x2_load(win, off + 128)
+    sha512_bswap_v4(s5_u64x4_from([s5_u64x2_lane(a, 0), s5_u64x2_lane(a, 1), s5_u64x2_lane(b, 0), s5_u64x2_lane(b, 1)]))
+}
+
+/// Explicit 2-lane vector `sigma0` / `sigma1` and schedule step for single blocks.
+@inline @overflow(wrap)
+priv fn sha512_s0_v2(x: simd<u64, 2>) -> simd<u64, 2> { ((((x >> 7u64) ^ (x >> 1u64)) ^ (x >> 8u64)) ^ (x << 63u64)) ^ (x << 56u64) }
+@inline @overflow(wrap)
+priv fn sha512_s1_v2(x: simd<u64, 2>) -> simd<u64, 2> { ((((x >> 6u64) ^ (x >> 19u64)) ^ (x >> 61u64)) ^ (x << 45u64)) ^ (x << 3u64) }
+
+@inline @overflow(wrap)
+priv fn sha512_step_v2(x0: simd<u64, 2>, x1: simd<u64, 2>, x4: simd<u64, 2>, x5: simd<u64, 2>, x7: simd<u64, 2>) -> simd<u64, 2> {
+    let wm15: simd<u64, 2> = s5_u64x2_from([s5_u64x2_lane(x0, 1), s5_u64x2_lane(x1, 0)])
+    let wm7: simd<u64, 2> = s5_u64x2_from([s5_u64x2_lane(x4, 1), s5_u64x2_lane(x5, 0)])
+    (x0 + wm7) + (sha512_s0_v2(wm15) + sha512_s1_v2(x7))
+}
+
+@inline @overflow(wrap)
+priv fn sha512_k_v2(k: u64) -> simd<u64, 2> requires k + 2 <= 80 {
+    s5_u64x2_from([SHA512_K[k], SHA512_K[k + 1]])
+}
+
+@inline @overflow(wrap)
+priv fn sha512_bswap_v2(v: simd<u64, 2>) -> simd<u64, 2> {
+    let a: simd<u64, 2> = (v >> 32u64) | (v << 32u64)
+    let m16: simd<u64, 2> = s5_u64x2_splat(0x0000ffff0000ffffu64)
+    let b: simd<u64, 2> = ((a >> 16u64) & m16) | ((a & m16) << 16u64)
+    let m8: simd<u64, 2> = s5_u64x2_splat(0x00ff00ff00ff00ffu64)
+    ((b >> 8u64) & m8) | ((b & m8) << 8u64)
+}
+
+@inline @overflow(wrap)
+priv fn sha512_load_v2(win: [u8], off: u64) -> simd<u64, 2> requires off + 16 <= win.len {
+    sha512_bswap_v2(s5_u64x2_load(win, off))
+}
+
+/// One SHA-512 round carrying `bc = b ^ c` from the prior round so `maj(a, b, c)` evaluates as
+/// `((a ^ b) & (b ^ c)) ^ b` (4 instructions instead of 6 on x86-64 without APX), updating `bc = a ^ b`.
+@inline(always) @overflow(wrap)
+priv fn sha512_round(a: u64, b: u64, mut d: u64, e: u64, f: u64, g: u64, mut h: u64, mut bc: u64, kw: u64) {
+    let big1: u64 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41)
+    let ch: u64 = (e & f) ^ (~e & g)
+    let t1: u64 = ((h + kw) + ch) + big1
+    let big0: u64 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39)
+    let ab: u64 = a ^ b
+    let maj: u64 = (ab & bc) ^ b
+    bc = ab
+    d = d + t1; h = t1 + (big0 + maj)
+}
+
+@inline(always) @overflow(wrap)
+priv fn sha512_r8(mut a: u64, mut b: u64, mut c: u64, mut d: u64, mut e: u64, mut f: u64, mut g: u64, mut h: u64, mut bc: u64,
+                  k0: u64, k1: u64, k2: u64, k3: u64, k4: u64, k5: u64, k6: u64, k7: u64) {
+    sha512_round(a, b, mut d, e, f, g, mut h, mut bc, k0); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, k1)
+    sha512_round(g, h, mut b, c, d, e, mut f, mut bc, k2); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, k3)
+    sha512_round(e, f, mut h, a, b, c, mut d, mut bc, k4); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, k5)
+    sha512_round(c, d, mut f, g, h, a, mut b, mut bc, k6); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, k7)
+}
+
+/// Pure-Blood 2-block (256-byte) SHA-384/512 compressor: keeps the 16-word rolling schedule for
+/// both blocks in 8 `simd<u64, 4>` vectors (lanes 0..1 = block 0, lanes 2..3 = block 1), interleaves
+/// 1 vector schedule step every 2 unrolled scalar rounds into five 256-byte chunks `w0..w4` (1,280 B)
+/// during block 0 with literal offsets, caches the chaining state in `s0..s7`, then compresses
+/// block 1 directly from `w0..w4`. Fixed-size byte chunks wipe inline via `std.mem.volatile_zero`
+/// with zero `memset@plt` or `volatile_zero_slice` calls.
+@overflow(wrap)
+priv fn sha512_compress_pairs(mut state: [u64; 8], blocks: [u8]) requires blocks.len >= 256 {
+    let w0: [u8; 256] = [0u8; 256]; let w1: [u8; 256] = [0u8; 256]; let w2: [u8; 256] = [0u8; 256]; let w3: [u8; 256] = [0u8; 256]; let w4: [u8; 256] = [0u8; 256]
+    let s0: u64 = state[0]; let s1: u64 = state[1]; let s2: u64 = state[2]; let s3: u64 = state[3]
+    let s4: u64 = state[4]; let s5: u64 = state[5]; let s6: u64 = state[6]; let s7: u64 = state[7]
+    let end: u64 = blocks.len & ~255u64
+    let at: u64 = 0
+    while true {
+        let win: [u8] = blocks[at..at + 256]
+        let x0: simd<u64, 4> = sha512_load_v4(win, 0); let x1: simd<u64, 4> = sha512_load_v4(win, 16)
+        let x2: simd<u64, 4> = sha512_load_v4(win, 32); let x3: simd<u64, 4> = sha512_load_v4(win, 48)
+        let x4: simd<u64, 4> = sha512_load_v4(win, 64); let x5: simd<u64, 4> = sha512_load_v4(win, 80)
+        let x6: simd<u64, 4> = sha512_load_v4(win, 96); let x7: simd<u64, 4> = sha512_load_v4(win, 112)
+        s5_u64x4_store(x0 + sha512_k_v4(0), mut w0, 0); s5_u64x4_store(x1 + sha512_k_v4(2), mut w0, 32)
+        s5_u64x4_store(x2 + sha512_k_v4(4), mut w0, 64); s5_u64x4_store(x3 + sha512_k_v4(6), mut w0, 96)
+        s5_u64x4_store(x4 + sha512_k_v4(8), mut w0, 128); s5_u64x4_store(x5 + sha512_k_v4(10), mut w0, 160)
+        s5_u64x4_store(x6 + sha512_k_v4(12), mut w0, 192); s5_u64x4_store(x7 + sha512_k_v4(14), mut w0, 224)
+        let a: u64 = s0; let b: u64 = s1; let c: u64 = s2; let d: u64 = s3
+        let e: u64 = s4; let f: u64 = s5; let g: u64 = s6; let h: u64 = s7
+        let bc: u64 = b ^ c
+        sha512_round(a, b, mut d, e, f, g, mut h, mut bc, std.bytes.load_u64_le(w0, 0)); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, std.bytes.load_u64_le(w0, 8)); x0 = sha512_step_v4(x0, x1, x4, x5, x7); s5_u64x4_store(x0 + sha512_k_v4(16), mut w1, 0)
+        sha512_round(g, h, mut b, c, d, e, mut f, mut bc, std.bytes.load_u64_le(w0, 32)); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, std.bytes.load_u64_le(w0, 40)); x1 = sha512_step_v4(x1, x2, x5, x6, x0); s5_u64x4_store(x1 + sha512_k_v4(18), mut w1, 32)
+        sha512_round(e, f, mut h, a, b, c, mut d, mut bc, std.bytes.load_u64_le(w0, 64)); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, std.bytes.load_u64_le(w0, 72)); x2 = sha512_step_v4(x2, x3, x6, x7, x1); s5_u64x4_store(x2 + sha512_k_v4(20), mut w1, 64)
+        sha512_round(c, d, mut f, g, h, a, mut b, mut bc, std.bytes.load_u64_le(w0, 96)); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, std.bytes.load_u64_le(w0, 104)); x3 = sha512_step_v4(x3, x4, x7, x0, x2); s5_u64x4_store(x3 + sha512_k_v4(22), mut w1, 96)
+        sha512_round(a, b, mut d, e, f, g, mut h, mut bc, std.bytes.load_u64_le(w0, 128)); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, std.bytes.load_u64_le(w0, 136)); x4 = sha512_step_v4(x4, x5, x0, x1, x3); s5_u64x4_store(x4 + sha512_k_v4(24), mut w1, 128)
+        sha512_round(g, h, mut b, c, d, e, mut f, mut bc, std.bytes.load_u64_le(w0, 160)); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, std.bytes.load_u64_le(w0, 168)); x5 = sha512_step_v4(x5, x6, x1, x2, x4); s5_u64x4_store(x5 + sha512_k_v4(26), mut w1, 160)
+        sha512_round(e, f, mut h, a, b, c, mut d, mut bc, std.bytes.load_u64_le(w0, 192)); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, std.bytes.load_u64_le(w0, 200)); x6 = sha512_step_v4(x6, x7, x2, x3, x5); s5_u64x4_store(x6 + sha512_k_v4(28), mut w1, 192)
+        sha512_round(c, d, mut f, g, h, a, mut b, mut bc, std.bytes.load_u64_le(w0, 224)); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, std.bytes.load_u64_le(w0, 232)); x7 = sha512_step_v4(x7, x0, x3, x4, x6); s5_u64x4_store(x7 + sha512_k_v4(30), mut w1, 224)
+        sha512_round(a, b, mut d, e, f, g, mut h, mut bc, std.bytes.load_u64_le(w1, 0)); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, std.bytes.load_u64_le(w1, 8)); x0 = sha512_step_v4(x0, x1, x4, x5, x7); s5_u64x4_store(x0 + sha512_k_v4(32), mut w2, 0)
+        sha512_round(g, h, mut b, c, d, e, mut f, mut bc, std.bytes.load_u64_le(w1, 32)); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, std.bytes.load_u64_le(w1, 40)); x1 = sha512_step_v4(x1, x2, x5, x6, x0); s5_u64x4_store(x1 + sha512_k_v4(34), mut w2, 32)
+        sha512_round(e, f, mut h, a, b, c, mut d, mut bc, std.bytes.load_u64_le(w1, 64)); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, std.bytes.load_u64_le(w1, 72)); x2 = sha512_step_v4(x2, x3, x6, x7, x1); s5_u64x4_store(x2 + sha512_k_v4(36), mut w2, 64)
+        sha512_round(c, d, mut f, g, h, a, mut b, mut bc, std.bytes.load_u64_le(w1, 96)); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, std.bytes.load_u64_le(w1, 104)); x3 = sha512_step_v4(x3, x4, x7, x0, x2); s5_u64x4_store(x3 + sha512_k_v4(38), mut w2, 96)
+        sha512_round(a, b, mut d, e, f, g, mut h, mut bc, std.bytes.load_u64_le(w1, 128)); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, std.bytes.load_u64_le(w1, 136)); x4 = sha512_step_v4(x4, x5, x0, x1, x3); s5_u64x4_store(x4 + sha512_k_v4(40), mut w2, 128)
+        sha512_round(g, h, mut b, c, d, e, mut f, mut bc, std.bytes.load_u64_le(w1, 160)); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, std.bytes.load_u64_le(w1, 168)); x5 = sha512_step_v4(x5, x6, x1, x2, x4); s5_u64x4_store(x5 + sha512_k_v4(42), mut w2, 160)
+        sha512_round(e, f, mut h, a, b, c, mut d, mut bc, std.bytes.load_u64_le(w1, 192)); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, std.bytes.load_u64_le(w1, 200)); x6 = sha512_step_v4(x6, x7, x2, x3, x5); s5_u64x4_store(x6 + sha512_k_v4(44), mut w2, 192)
+        sha512_round(c, d, mut f, g, h, a, mut b, mut bc, std.bytes.load_u64_le(w1, 224)); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, std.bytes.load_u64_le(w1, 232)); x7 = sha512_step_v4(x7, x0, x3, x4, x6); s5_u64x4_store(x7 + sha512_k_v4(46), mut w2, 224)
+        sha512_round(a, b, mut d, e, f, g, mut h, mut bc, std.bytes.load_u64_le(w2, 0)); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, std.bytes.load_u64_le(w2, 8)); x0 = sha512_step_v4(x0, x1, x4, x5, x7); s5_u64x4_store(x0 + sha512_k_v4(48), mut w3, 0)
+        sha512_round(g, h, mut b, c, d, e, mut f, mut bc, std.bytes.load_u64_le(w2, 32)); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, std.bytes.load_u64_le(w2, 40)); x1 = sha512_step_v4(x1, x2, x5, x6, x0); s5_u64x4_store(x1 + sha512_k_v4(50), mut w3, 32)
+        sha512_round(e, f, mut h, a, b, c, mut d, mut bc, std.bytes.load_u64_le(w2, 64)); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, std.bytes.load_u64_le(w2, 72)); x2 = sha512_step_v4(x2, x3, x6, x7, x1); s5_u64x4_store(x2 + sha512_k_v4(52), mut w3, 64)
+        sha512_round(c, d, mut f, g, h, a, mut b, mut bc, std.bytes.load_u64_le(w2, 96)); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, std.bytes.load_u64_le(w2, 104)); x3 = sha512_step_v4(x3, x4, x7, x0, x2); s5_u64x4_store(x3 + sha512_k_v4(54), mut w3, 96)
+        sha512_round(a, b, mut d, e, f, g, mut h, mut bc, std.bytes.load_u64_le(w2, 128)); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, std.bytes.load_u64_le(w2, 136)); x4 = sha512_step_v4(x4, x5, x0, x1, x3); s5_u64x4_store(x4 + sha512_k_v4(56), mut w3, 128)
+        sha512_round(g, h, mut b, c, d, e, mut f, mut bc, std.bytes.load_u64_le(w2, 160)); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, std.bytes.load_u64_le(w2, 168)); x5 = sha512_step_v4(x5, x6, x1, x2, x4); s5_u64x4_store(x5 + sha512_k_v4(58), mut w3, 160)
+        sha512_round(e, f, mut h, a, b, c, mut d, mut bc, std.bytes.load_u64_le(w2, 192)); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, std.bytes.load_u64_le(w2, 200)); x6 = sha512_step_v4(x6, x7, x2, x3, x5); s5_u64x4_store(x6 + sha512_k_v4(60), mut w3, 192)
+        sha512_round(c, d, mut f, g, h, a, mut b, mut bc, std.bytes.load_u64_le(w2, 224)); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, std.bytes.load_u64_le(w2, 232)); x7 = sha512_step_v4(x7, x0, x3, x4, x6); s5_u64x4_store(x7 + sha512_k_v4(62), mut w3, 224)
+        sha512_round(a, b, mut d, e, f, g, mut h, mut bc, std.bytes.load_u64_le(w3, 0)); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, std.bytes.load_u64_le(w3, 8)); x0 = sha512_step_v4(x0, x1, x4, x5, x7); s5_u64x4_store(x0 + sha512_k_v4(64), mut w4, 0)
+        sha512_round(g, h, mut b, c, d, e, mut f, mut bc, std.bytes.load_u64_le(w3, 32)); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, std.bytes.load_u64_le(w3, 40)); x1 = sha512_step_v4(x1, x2, x5, x6, x0); s5_u64x4_store(x1 + sha512_k_v4(66), mut w4, 32)
+        sha512_round(e, f, mut h, a, b, c, mut d, mut bc, std.bytes.load_u64_le(w3, 64)); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, std.bytes.load_u64_le(w3, 72)); x2 = sha512_step_v4(x2, x3, x6, x7, x1); s5_u64x4_store(x2 + sha512_k_v4(68), mut w4, 64)
+        sha512_round(c, d, mut f, g, h, a, mut b, mut bc, std.bytes.load_u64_le(w3, 96)); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, std.bytes.load_u64_le(w3, 104)); x3 = sha512_step_v4(x3, x4, x7, x0, x2); s5_u64x4_store(x3 + sha512_k_v4(70), mut w4, 96)
+        sha512_round(a, b, mut d, e, f, g, mut h, mut bc, std.bytes.load_u64_le(w3, 128)); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, std.bytes.load_u64_le(w3, 136)); x4 = sha512_step_v4(x4, x5, x0, x1, x3); s5_u64x4_store(x4 + sha512_k_v4(72), mut w4, 128)
+        sha512_round(g, h, mut b, c, d, e, mut f, mut bc, std.bytes.load_u64_le(w3, 160)); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, std.bytes.load_u64_le(w3, 168)); x5 = sha512_step_v4(x5, x6, x1, x2, x4); s5_u64x4_store(x5 + sha512_k_v4(74), mut w4, 160)
+        sha512_round(e, f, mut h, a, b, c, mut d, mut bc, std.bytes.load_u64_le(w3, 192)); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, std.bytes.load_u64_le(w3, 200)); x6 = sha512_step_v4(x6, x7, x2, x3, x5); s5_u64x4_store(x6 + sha512_k_v4(76), mut w4, 192)
+        sha512_round(c, d, mut f, g, h, a, mut b, mut bc, std.bytes.load_u64_le(w3, 224)); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, std.bytes.load_u64_le(w3, 232)); x7 = sha512_step_v4(x7, x0, x3, x4, x6); s5_u64x4_store(x7 + sha512_k_v4(78), mut w4, 224)
+        sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(w4, 0), std.bytes.load_u64_le(w4, 8), std.bytes.load_u64_le(w4, 32), std.bytes.load_u64_le(w4, 40), std.bytes.load_u64_le(w4, 64), std.bytes.load_u64_le(w4, 72), std.bytes.load_u64_le(w4, 96), std.bytes.load_u64_le(w4, 104))
+        sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(w4, 128), std.bytes.load_u64_le(w4, 136), std.bytes.load_u64_le(w4, 160), std.bytes.load_u64_le(w4, 168), std.bytes.load_u64_le(w4, 192), std.bytes.load_u64_le(w4, 200), std.bytes.load_u64_le(w4, 224), std.bytes.load_u64_le(w4, 232))
+        s0 = s0 + a; s1 = s1 + b; s2 = s2 + c; s3 = s3 + d
+        s4 = s4 + e; s5 = s5 + f; s6 = s6 + g; s7 = s7 + h
+        a = s0; b = s1; c = s2; d = s3; e = s4; f = s5; g = s6; h = s7; bc = b ^ c
+        sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(w0, 16), std.bytes.load_u64_le(w0, 24), std.bytes.load_u64_le(w0, 48), std.bytes.load_u64_le(w0, 56), std.bytes.load_u64_le(w0, 80), std.bytes.load_u64_le(w0, 88), std.bytes.load_u64_le(w0, 112), std.bytes.load_u64_le(w0, 120))
+        sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(w0, 144), std.bytes.load_u64_le(w0, 152), std.bytes.load_u64_le(w0, 176), std.bytes.load_u64_le(w0, 184), std.bytes.load_u64_le(w0, 208), std.bytes.load_u64_le(w0, 216), std.bytes.load_u64_le(w0, 240), std.bytes.load_u64_le(w0, 248))
+        sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(w1, 16), std.bytes.load_u64_le(w1, 24), std.bytes.load_u64_le(w1, 48), std.bytes.load_u64_le(w1, 56), std.bytes.load_u64_le(w1, 80), std.bytes.load_u64_le(w1, 88), std.bytes.load_u64_le(w1, 112), std.bytes.load_u64_le(w1, 120))
+        sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(w1, 144), std.bytes.load_u64_le(w1, 152), std.bytes.load_u64_le(w1, 176), std.bytes.load_u64_le(w1, 184), std.bytes.load_u64_le(w1, 208), std.bytes.load_u64_le(w1, 216), std.bytes.load_u64_le(w1, 240), std.bytes.load_u64_le(w1, 248))
+        sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(w2, 16), std.bytes.load_u64_le(w2, 24), std.bytes.load_u64_le(w2, 48), std.bytes.load_u64_le(w2, 56), std.bytes.load_u64_le(w2, 80), std.bytes.load_u64_le(w2, 88), std.bytes.load_u64_le(w2, 112), std.bytes.load_u64_le(w2, 120))
+        sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(w2, 144), std.bytes.load_u64_le(w2, 152), std.bytes.load_u64_le(w2, 176), std.bytes.load_u64_le(w2, 184), std.bytes.load_u64_le(w2, 208), std.bytes.load_u64_le(w2, 216), std.bytes.load_u64_le(w2, 240), std.bytes.load_u64_le(w2, 248))
+        sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(w3, 16), std.bytes.load_u64_le(w3, 24), std.bytes.load_u64_le(w3, 48), std.bytes.load_u64_le(w3, 56), std.bytes.load_u64_le(w3, 80), std.bytes.load_u64_le(w3, 88), std.bytes.load_u64_le(w3, 112), std.bytes.load_u64_le(w3, 120))
+        sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(w3, 144), std.bytes.load_u64_le(w3, 152), std.bytes.load_u64_le(w3, 176), std.bytes.load_u64_le(w3, 184), std.bytes.load_u64_le(w3, 208), std.bytes.load_u64_le(w3, 216), std.bytes.load_u64_le(w3, 240), std.bytes.load_u64_le(w3, 248))
+        sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(w4, 16), std.bytes.load_u64_le(w4, 24), std.bytes.load_u64_le(w4, 48), std.bytes.load_u64_le(w4, 56), std.bytes.load_u64_le(w4, 80), std.bytes.load_u64_le(w4, 88), std.bytes.load_u64_le(w4, 112), std.bytes.load_u64_le(w4, 120))
+        sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(w4, 144), std.bytes.load_u64_le(w4, 152), std.bytes.load_u64_le(w4, 176), std.bytes.load_u64_le(w4, 184), std.bytes.load_u64_le(w4, 208), std.bytes.load_u64_le(w4, 216), std.bytes.load_u64_le(w4, 240), std.bytes.load_u64_le(w4, 248))
+        s0 = s0 + a; s1 = s1 + b; s2 = s2 + c; s3 = s3 + d
+        s4 = s4 + e; s5 = s5 + f; s6 = s6 + g; s7 = s7 + h
+        at = at + 256; if at >= end { break }
+    }
+    state[0] = s0; state[1] = s1; state[2] = s2; state[3] = s3
+    state[4] = s4; state[5] = s5; state[6] = s6; state[7] = s7
+    std.mem.volatile_zero(mut w0); std.mem.volatile_zero(mut w1); std.mem.volatile_zero(mut w2); std.mem.volatile_zero(mut w3); std.mem.volatile_zero(mut w4)
+}
+
+/// Pure-Blood single-block (128-byte) SHA-384/512 compressor: keeps the 16-word rolling schedule
+/// in 8 `simd<u64, 2>` vectors and a 128-byte rolling `wk[16]` scratchpad, interleaving 1 vector
+/// step every 2 unrolled scalar rounds and wiping `wk` via `std.mem.volatile_zero_slice` on exit.
+@overflow(wrap)
+priv fn sha512_compress_one(mut state: [u64; 8], win: [u8]) requires win.len >= 128 {
+    let wk: [u64; 16] = [0u64; 16]
+    let x0: simd<u64, 2> = sha512_load_v2(win, 0); let x1: simd<u64, 2> = sha512_load_v2(win, 16)
+    let x2: simd<u64, 2> = sha512_load_v2(win, 32); let x3: simd<u64, 2> = sha512_load_v2(win, 48)
+    let x4: simd<u64, 2> = sha512_load_v2(win, 64); let x5: simd<u64, 2> = sha512_load_v2(win, 80)
+    let x6: simd<u64, 2> = sha512_load_v2(win, 96); let x7: simd<u64, 2> = sha512_load_v2(win, 112)
+    s5_u64x2_store_slice(x0 + sha512_k_v2(0), mut wk, 0); s5_u64x2_store_slice(x1 + sha512_k_v2(2), mut wk, 2)
+    s5_u64x2_store_slice(x2 + sha512_k_v2(4), mut wk, 4); s5_u64x2_store_slice(x3 + sha512_k_v2(6), mut wk, 6)
+    s5_u64x2_store_slice(x4 + sha512_k_v2(8), mut wk, 8); s5_u64x2_store_slice(x5 + sha512_k_v2(10), mut wk, 10)
+    s5_u64x2_store_slice(x6 + sha512_k_v2(12), mut wk, 12); s5_u64x2_store_slice(x7 + sha512_k_v2(14), mut wk, 14)
+
+    let a: u64 = state[0]; let b: u64 = state[1]; let c: u64 = state[2]; let d: u64 = state[3]
+    let e: u64 = state[4]; let f: u64 = state[5]; let g: u64 = state[6]; let h: u64 = state[7]
+    let bc: u64 = b ^ c
+    sha512_round(a, b, mut d, e, f, g, mut h, mut bc, wk[0]); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, wk[1]); x0 = sha512_step_v2(x0, x1, x4, x5, x7); s5_u64x2_store_slice(x0 + sha512_k_v2(16), mut wk, 0)
+    sha512_round(g, h, mut b, c, d, e, mut f, mut bc, wk[2]); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, wk[3]); x1 = sha512_step_v2(x1, x2, x5, x6, x0); s5_u64x2_store_slice(x1 + sha512_k_v2(18), mut wk, 2)
+    sha512_round(e, f, mut h, a, b, c, mut d, mut bc, wk[4]); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, wk[5]); x2 = sha512_step_v2(x2, x3, x6, x7, x1); s5_u64x2_store_slice(x2 + sha512_k_v2(20), mut wk, 4)
+    sha512_round(c, d, mut f, g, h, a, mut b, mut bc, wk[6]); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, wk[7]); x3 = sha512_step_v2(x3, x4, x7, x0, x2); s5_u64x2_store_slice(x3 + sha512_k_v2(22), mut wk, 6)
+    sha512_round(a, b, mut d, e, f, g, mut h, mut bc, wk[8]); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, wk[9]); x4 = sha512_step_v2(x4, x5, x0, x1, x3); s5_u64x2_store_slice(x4 + sha512_k_v2(24), mut wk, 8)
+    sha512_round(g, h, mut b, c, d, e, mut f, mut bc, wk[10]); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, wk[11]); x5 = sha512_step_v2(x5, x6, x1, x2, x4); s5_u64x2_store_slice(x5 + sha512_k_v2(26), mut wk, 10)
+    sha512_round(e, f, mut h, a, b, c, mut d, mut bc, wk[12]); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, wk[13]); x6 = sha512_step_v2(x6, x7, x2, x3, x5); s5_u64x2_store_slice(x6 + sha512_k_v2(28), mut wk, 12)
+    sha512_round(c, d, mut f, g, h, a, mut b, mut bc, wk[14]); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, wk[15]); x7 = sha512_step_v2(x7, x0, x3, x4, x6); s5_u64x2_store_slice(x7 + sha512_k_v2(30), mut wk, 14)
+    sha512_round(a, b, mut d, e, f, g, mut h, mut bc, wk[0]); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, wk[1]); x0 = sha512_step_v2(x0, x1, x4, x5, x7); s5_u64x2_store_slice(x0 + sha512_k_v2(32), mut wk, 0)
+    sha512_round(g, h, mut b, c, d, e, mut f, mut bc, wk[2]); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, wk[3]); x1 = sha512_step_v2(x1, x2, x5, x6, x0); s5_u64x2_store_slice(x1 + sha512_k_v2(34), mut wk, 2)
+    sha512_round(e, f, mut h, a, b, c, mut d, mut bc, wk[4]); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, wk[5]); x2 = sha512_step_v2(x2, x3, x6, x7, x1); s5_u64x2_store_slice(x2 + sha512_k_v2(36), mut wk, 4)
+    sha512_round(c, d, mut f, g, h, a, mut b, mut bc, wk[6]); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, wk[7]); x3 = sha512_step_v2(x3, x4, x7, x0, x2); s5_u64x2_store_slice(x3 + sha512_k_v2(38), mut wk, 6)
+    sha512_round(a, b, mut d, e, f, g, mut h, mut bc, wk[8]); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, wk[9]); x4 = sha512_step_v2(x4, x5, x0, x1, x3); s5_u64x2_store_slice(x4 + sha512_k_v2(40), mut wk, 8)
+    sha512_round(g, h, mut b, c, d, e, mut f, mut bc, wk[10]); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, wk[11]); x5 = sha512_step_v2(x5, x6, x1, x2, x4); s5_u64x2_store_slice(x5 + sha512_k_v2(42), mut wk, 10)
+    sha512_round(e, f, mut h, a, b, c, mut d, mut bc, wk[12]); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, wk[13]); x6 = sha512_step_v2(x6, x7, x2, x3, x5); s5_u64x2_store_slice(x6 + sha512_k_v2(44), mut wk, 12)
+    sha512_round(c, d, mut f, g, h, a, mut b, mut bc, wk[14]); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, wk[15]); x7 = sha512_step_v2(x7, x0, x3, x4, x6); s5_u64x2_store_slice(x7 + sha512_k_v2(46), mut wk, 14)
+    sha512_round(a, b, mut d, e, f, g, mut h, mut bc, wk[0]); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, wk[1]); x0 = sha512_step_v2(x0, x1, x4, x5, x7); s5_u64x2_store_slice(x0 + sha512_k_v2(48), mut wk, 0)
+    sha512_round(g, h, mut b, c, d, e, mut f, mut bc, wk[2]); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, wk[3]); x1 = sha512_step_v2(x1, x2, x5, x6, x0); s5_u64x2_store_slice(x1 + sha512_k_v2(50), mut wk, 2)
+    sha512_round(e, f, mut h, a, b, c, mut d, mut bc, wk[4]); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, wk[5]); x2 = sha512_step_v2(x2, x3, x6, x7, x1); s5_u64x2_store_slice(x2 + sha512_k_v2(52), mut wk, 4)
+    sha512_round(c, d, mut f, g, h, a, mut b, mut bc, wk[6]); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, wk[7]); x3 = sha512_step_v2(x3, x4, x7, x0, x2); s5_u64x2_store_slice(x3 + sha512_k_v2(54), mut wk, 6)
+    sha512_round(a, b, mut d, e, f, g, mut h, mut bc, wk[8]); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, wk[9]); x4 = sha512_step_v2(x4, x5, x0, x1, x3); s5_u64x2_store_slice(x4 + sha512_k_v2(56), mut wk, 8)
+    sha512_round(g, h, mut b, c, d, e, mut f, mut bc, wk[10]); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, wk[11]); x5 = sha512_step_v2(x5, x6, x1, x2, x4); s5_u64x2_store_slice(x5 + sha512_k_v2(58), mut wk, 10)
+    sha512_round(e, f, mut h, a, b, c, mut d, mut bc, wk[12]); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, wk[13]); x6 = sha512_step_v2(x6, x7, x2, x3, x5); s5_u64x2_store_slice(x6 + sha512_k_v2(60), mut wk, 12)
+    sha512_round(c, d, mut f, g, h, a, mut b, mut bc, wk[14]); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, wk[15]); x7 = sha512_step_v2(x7, x0, x3, x4, x6); s5_u64x2_store_slice(x7 + sha512_k_v2(62), mut wk, 14)
+    sha512_round(a, b, mut d, e, f, g, mut h, mut bc, wk[0]); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, wk[1]); x0 = sha512_step_v2(x0, x1, x4, x5, x7); s5_u64x2_store_slice(x0 + sha512_k_v2(64), mut wk, 0)
+    sha512_round(g, h, mut b, c, d, e, mut f, mut bc, wk[2]); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, wk[3]); x1 = sha512_step_v2(x1, x2, x5, x6, x0); s5_u64x2_store_slice(x1 + sha512_k_v2(66), mut wk, 2)
+    sha512_round(e, f, mut h, a, b, c, mut d, mut bc, wk[4]); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, wk[5]); x2 = sha512_step_v2(x2, x3, x6, x7, x1); s5_u64x2_store_slice(x2 + sha512_k_v2(68), mut wk, 4)
+    sha512_round(c, d, mut f, g, h, a, mut b, mut bc, wk[6]); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, wk[7]); x3 = sha512_step_v2(x3, x4, x7, x0, x2); s5_u64x2_store_slice(x3 + sha512_k_v2(70), mut wk, 6)
+    sha512_round(a, b, mut d, e, f, g, mut h, mut bc, wk[8]); sha512_round(h, a, mut c, d, e, f, mut g, mut bc, wk[9]); x4 = sha512_step_v2(x4, x5, x0, x1, x3); s5_u64x2_store_slice(x4 + sha512_k_v2(72), mut wk, 8)
+    sha512_round(g, h, mut b, c, d, e, mut f, mut bc, wk[10]); sha512_round(f, g, mut a, b, c, d, mut e, mut bc, wk[11]); x5 = sha512_step_v2(x5, x6, x1, x2, x4); s5_u64x2_store_slice(x5 + sha512_k_v2(74), mut wk, 10)
+    sha512_round(e, f, mut h, a, b, c, mut d, mut bc, wk[12]); sha512_round(d, e, mut g, h, a, b, mut c, mut bc, wk[13]); x6 = sha512_step_v2(x6, x7, x2, x3, x5); s5_u64x2_store_slice(x6 + sha512_k_v2(76), mut wk, 12)
+    sha512_round(c, d, mut f, g, h, a, mut b, mut bc, wk[14]); sha512_round(b, c, mut e, f, g, h, mut a, mut bc, wk[15]); x7 = sha512_step_v2(x7, x0, x3, x4, x6); s5_u64x2_store_slice(x7 + sha512_k_v2(78), mut wk, 14)
+    sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, wk[0], wk[1], wk[2], wk[3], wk[4], wk[5], wk[6], wk[7])
+    sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, wk[8], wk[9], wk[10], wk[11], wk[12], wk[13], wk[14], wk[15])
+    state[0] = state[0] + a; state[1] = state[1] + b; state[2] = state[2] + c; state[3] = state[3] + d
+    state[4] = state[4] + e; state[5] = state[5] + f; state[6] = state[6] + g; state[7] = state[7] + h
+    std.mem.volatile_zero_slice(mut wk)
+}
+
+/// Compact 16-round-rolled single-block compressor paired with [[sha512_compress_pairs]] on odd
+/// trailing blocks so the pair + tail code working set fits inside a 32 KiB L1i cache, wiping
+/// `wk` inline via `std.mem.volatile_zero` on exit.
+@overflow(wrap)
+priv fn sha512_compress_one_compact(mut state: [u64; 8], win: [u8]) requires win.len >= 128 {
+    let wk: [u8; 128] = [0u8; 128]
+    let x0: simd<u64, 2> = sha512_load_v2(win, 0); let x1: simd<u64, 2> = sha512_load_v2(win, 16)
+    let x2: simd<u64, 2> = sha512_load_v2(win, 32); let x3: simd<u64, 2> = sha512_load_v2(win, 48)
+    let x4: simd<u64, 2> = sha512_load_v2(win, 64); let x5: simd<u64, 2> = sha512_load_v2(win, 80)
+    let x6: simd<u64, 2> = sha512_load_v2(win, 96); let x7: simd<u64, 2> = sha512_load_v2(win, 112)
+    s5_u64x2_store(x0 + s5_u64x2_load_slice(SHA512_K, 0), mut wk, 0); s5_u64x2_store(x1 + s5_u64x2_load_slice(SHA512_K, 2), mut wk, 16)
+    s5_u64x2_store(x2 + s5_u64x2_load_slice(SHA512_K, 4), mut wk, 32); s5_u64x2_store(x3 + s5_u64x2_load_slice(SHA512_K, 6), mut wk, 48)
+    s5_u64x2_store(x4 + s5_u64x2_load_slice(SHA512_K, 8), mut wk, 64); s5_u64x2_store(x5 + s5_u64x2_load_slice(SHA512_K, 10), mut wk, 80)
+    s5_u64x2_store(x6 + s5_u64x2_load_slice(SHA512_K, 12), mut wk, 96); s5_u64x2_store(x7 + s5_u64x2_load_slice(SHA512_K, 14), mut wk, 112)
+    let a: u64 = state[0]; let b: u64 = state[1]; let c: u64 = state[2]; let d: u64 = state[3]
+    let e: u64 = state[4]; let f: u64 = state[5]; let g: u64 = state[6]; let h: u64 = state[7]
+    let bc: u64 = b ^ c
+    let k: u64 = 16
+    while k < 80 {
+        sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(wk, 0), std.bytes.load_u64_le(wk, 8), std.bytes.load_u64_le(wk, 16), std.bytes.load_u64_le(wk, 24), std.bytes.load_u64_le(wk, 32), std.bytes.load_u64_le(wk, 40), std.bytes.load_u64_le(wk, 48), std.bytes.load_u64_le(wk, 56))
+        sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(wk, 64), std.bytes.load_u64_le(wk, 72), std.bytes.load_u64_le(wk, 80), std.bytes.load_u64_le(wk, 88), std.bytes.load_u64_le(wk, 96), std.bytes.load_u64_le(wk, 104), std.bytes.load_u64_le(wk, 112), std.bytes.load_u64_le(wk, 120))
+        x0 = sha512_step_v2(x0, x1, x4, x5, x7); s5_u64x2_store(x0 + s5_u64x2_load_slice(SHA512_K, k + 0), mut wk, 0)
+        x1 = sha512_step_v2(x1, x2, x5, x6, x0); s5_u64x2_store(x1 + s5_u64x2_load_slice(SHA512_K, k + 2), mut wk, 16)
+        x2 = sha512_step_v2(x2, x3, x6, x7, x1); s5_u64x2_store(x2 + s5_u64x2_load_slice(SHA512_K, k + 4), mut wk, 32)
+        x3 = sha512_step_v2(x3, x4, x7, x0, x2); s5_u64x2_store(x3 + s5_u64x2_load_slice(SHA512_K, k + 6), mut wk, 48)
+        x4 = sha512_step_v2(x4, x5, x0, x1, x3); s5_u64x2_store(x4 + s5_u64x2_load_slice(SHA512_K, k + 8), mut wk, 64)
+        x5 = sha512_step_v2(x5, x6, x1, x2, x4); s5_u64x2_store(x5 + s5_u64x2_load_slice(SHA512_K, k + 10), mut wk, 80)
+        x6 = sha512_step_v2(x6, x7, x2, x3, x5); s5_u64x2_store(x6 + s5_u64x2_load_slice(SHA512_K, k + 12), mut wk, 96)
+        x7 = sha512_step_v2(x7, x0, x3, x4, x6); s5_u64x2_store(x7 + s5_u64x2_load_slice(SHA512_K, k + 14), mut wk, 112)
+        k = k + 16
+    }
+    sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(wk, 0), std.bytes.load_u64_le(wk, 8), std.bytes.load_u64_le(wk, 16), std.bytes.load_u64_le(wk, 24), std.bytes.load_u64_le(wk, 32), std.bytes.load_u64_le(wk, 40), std.bytes.load_u64_le(wk, 48), std.bytes.load_u64_le(wk, 56))
+    sha512_r8(mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut bc, std.bytes.load_u64_le(wk, 64), std.bytes.load_u64_le(wk, 72), std.bytes.load_u64_le(wk, 80), std.bytes.load_u64_le(wk, 88), std.bytes.load_u64_le(wk, 96), std.bytes.load_u64_le(wk, 104), std.bytes.load_u64_le(wk, 112), std.bytes.load_u64_le(wk, 120))
+    state[0] = state[0] + a; state[1] = state[1] + b; state[2] = state[2] + c; state[3] = state[3] + d
+    state[4] = state[4] + e; state[5] = state[5] + f; state[6] = state[6] + g; state[7] = state[7] + h
+    std.mem.volatile_zero(mut wk)
+}
+
+/// Compresses one trailing 128-byte block adjacent to a pair call: hardware SHA-512 when present,
+/// else [[sha512_compress_one_compact]] to keep the pair + tail working set inside L1i.
+@inline
+priv fn sha512_compress_tail(mut state: [u64; 8], win: [u8]) requires win.len >= 128 {
+    if sha512_compress_hw(mut state, win) { return }
+    sha512_compress_one_compact(mut state, win)
+}
+
+/// SHA-384/512 block compressor (FIPS 180-4 §6.4.2) over the `blocks.len / 128` complete blocks:
+/// hardware SHA-512 through [[sha512_compress_hw]] when present, else [[sha512_compress_soft]].
+@inline
+priv fn sha512_compress_blocks(mut state: [u64; 8], blocks: [u8]) {
+    if sha512_compress_hw(mut state, blocks) { return }
+    sha512_compress_soft(mut state, blocks)
+}
+
+/// Pure-Blood SHA-384/512 block compressor (FIPS 180-4 §6.4.2): compresses standalone single blocks
+/// with the unrolled [[sha512_compress_one]], and 2-block runs via [[sha512_compress_pairs]] with
+/// any trailing odd block routed through [[sha512_compress_one_compact]] for L1i locality.
+@inline @overflow(wrap)
+priv fn sha512_compress_soft(mut state: [u64; 8], blocks: [u8]) {
+    let n: u64 = blocks.len
+    if n < 256 {
+        if n >= 128 { sha512_compress_one(mut state, blocks[0..128]) }
+        return
+    }
+    let pairs: u64 = n & ~255u64
+    sha512_compress_pairs(mut state, blocks[0..pairs])
+    if (n - pairs) >= 128 { sha512_compress_one_compact(mut state, blocks[pairs..pairs + 128]) }
+}
+
+/// Loop-free overlapping zero-fill for `len <= 128` bytes at `dst[at..at + len]`, avoiding `memset@plt`.
+@inline @overflow(wrap)
+priv fn sha512_zero_lt128(mut dst: [u8], at: u64, len: u64)
+    requires at <= dst.len && len <= dst.len - at {
+    let z32: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let z16: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+    if len >= 64 {
+        std.simd.u8x32.store(z32, mut dst, at); std.simd.u8x32.store(z32, mut dst, at + 32)
+        std.simd.u8x32.store(z32, mut dst, at + len - 64); std.simd.u8x32.store(z32, mut dst, at + len - 32)
+    } else if len >= 32 {
+        std.simd.u8x32.store(z32, mut dst, at); std.simd.u8x32.store(z32, mut dst, at + len - 32)
+    } else if len >= 16 {
+        std.simd.u8x16.store(z16, mut dst, at); std.simd.u8x16.store(z16, mut dst, at + len - 16)
+    } else if len >= 8 {
+        std.bytes.store_u64_le_slice(mut dst, at, 0u64); std.bytes.store_u64_le_slice(mut dst, at + len - 8, 0u64)
+    } else if len >= 4 {
+        std.bytes.store_u32_le_slice(mut dst, at, 0u32); std.bytes.store_u32_le_slice(mut dst, at + len - 4, 0u32)
+    } else if len > 0 {
+        dst[at] = 0u8; dst[at + (len >> 1)] = 0u8; dst[at + len - 1] = 0u8
+    }
+}
+
+/// Loop-free overlapping copy for `src.len <= 128` into `dst[dst_at..dst_at + src.len]`,
+/// preventing `memcpy@plt` synthesis under ThinLTO.
+@inline(always) @overflow(wrap)
+priv fn sha512_copy_lt128(mut dst: [u8], dst_at: u64, src: [u8])
+    requires src.len <= 128 && dst_at <= dst.len && src.len <= dst.len - dst_at {
+    let n: u64 = src.len
+    if n >= 64 {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, 0), mut dst, dst_at); std.simd.u8x32.store(std.simd.u8x32.load(src, 32), mut dst, dst_at + 32)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, n - 64), mut dst, dst_at + n - 64); std.simd.u8x32.store(std.simd.u8x32.load(src, n - 32), mut dst, dst_at + n - 32)
+    } else if n >= 32 {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, 0), mut dst, dst_at); std.simd.u8x32.store(std.simd.u8x32.load(src, n - 32), mut dst, dst_at + n - 32)
+    } else if n >= 16 {
+        std.simd.u8x16.store(std.simd.u8x16.load(src, 0), mut dst, dst_at); std.simd.u8x16.store(std.simd.u8x16.load(src, n - 16), mut dst, dst_at + n - 16)
+    } else if n >= 8 {
+        std.bytes.store_u64_le_slice(mut dst, dst_at, std.bytes.load_u64_le(src, 0)); std.bytes.store_u64_le_slice(mut dst, dst_at + n - 8, std.bytes.load_u64_le(src, n - 8))
+    } else if n >= 4 {
+        std.bytes.store_u32_le_slice(mut dst, dst_at, std.bytes.load_u32_le(src, 0)); std.bytes.store_u32_le_slice(mut dst, dst_at + n - 4, std.bytes.load_u32_le(src, n - 4))
+    } else if n > 0 {
+        dst[dst_at] = src[0]; dst[dst_at + (n >> 1)] = src[n >> 1]; dst[dst_at + n - 1] = src[n - 1]
+    }
+}
+
+@inline
+priv fn sha512_from_iv(iv: [u64; 8]) -> Sha512 {
+    Sha512 { state: iv, block: [0u8; 128], fill: 0, total: 0, wiped: false }
+}
+
+/// Starts an empty SHA-512 digest.
+@inline
+pub fn Sha512.new() -> Sha512 {
+    sha512_from_iv(SHA512_IV)
+}
+
+/// Starts an empty SHA-384 digest (SHA-512 compression with FIPS 180-4 §5.3.4 IV).
+@inline
+pub fn Sha384.new() -> Sha384 {
+    Sha384 { inner: sha512_from_iv(SHA384_IV) }
+}
+
+/// Absorbs `data` of any length in 128-byte blocks. Refuses a wiped state: call
+/// [[Sha384.reset]] first to start a new message.
+@inline
+pub fn Sha384.update(mut h: Sha384, data: [u8]) requires !h.inner.wiped {
+    h.inner.update(data)
+}
+
+/// Overwrites the chaining state and partial block of `h` in place, resets counters, and marks
+/// `h` wiped. Idempotent: wiping an already wiped state is always safe.
+@inline
+pub fn Sha384.wipe(mut h: Sha384) {
+    h.inner.wipe()
+}
+
+/// Restarts `h` from the FIPS 180-4 SHA-384 initial hash value after wiping its old state, so a
+/// digest that was finished or wiped can absorb a new message.
+pub fn Sha384.reset(mut h: Sha384) {
+    h.inner.reset_with_iv(SHA384_IV)
+}
+
+/// Whether `h` has been finished or wiped and requires [[Sha384.reset]] before reuse.
+@inline
+pub fn Sha384.is_wiped(h: Sha384) -> bool {
+    h.inner.is_wiped()
+}
+
+/// Slow block-boundary path for [[Sha512.update]]; marked `@inline(never)` so ThinLTO keeps
+/// `Sha512.update` a callee-saved-free leaf on short buffered chunks.
+@inline(never)
+priv fn sha512_update_blocks(mut h: Sha512, data: [u8]) {
+    let n: u64 = data.len
+    let next_total: u64 = h.total + n
+    let at: u64 = 0
+    if h.fill > 0 {
+        let room: u64 = 128 - h.fill
+        sha512_copy_lt128(mut h.block, h.fill, data[0..room])
+        sha512_compress_blocks(mut h.state, h.block)
+        h.fill = 0
+        at = room
+    }
+    let full: u64 = (n - at) & ~127u64
+    if full > 0 {
+        let end: u64 = at + full
+        sha512_compress_blocks(mut h.state, data[at..end])
+        at = end
+    }
+    if at < n {
+        let tail: u64 = n - at
+        sha512_copy_lt128(mut h.block, 0, data[at..n])
+        h.fill = tail
+    }
+    h.total = next_total
+}
+
+/// Absorbs `data` of any length in 128-byte blocks. Refuses a wiped state: call
+/// [[Sha512.reset]] first to start a new message.
+pub fn Sha512.update(mut h: Sha512, data: [u8]) requires !h.wiped {
+    let n: u64 = data.len
+    if n == 0 { return }
+    let fill: u64 = h.fill
+    if n < 128 - fill {
+        sha512_copy_lt128(mut h.block, fill, data)
+        h.fill = fill + n
+        h.total = h.total + n
+        return
+    }
+    sha512_update_blocks(mut h, data)
+}
+
+/// Overwrites the chaining state and partial block of `h` in place, resets counters, and marks
+/// `h` wiped. Idempotent: wiping an already wiped state is always safe.
+pub fn Sha512.wipe(mut h: Sha512) {
+    std.mem.volatile_zero(mut h.block)
+    std.mem.volatile_zero_slice(mut h.state)
+    h.fill = 0
+    h.total = 0
+    h.wiped = true
+}
+
+/// Wipes `h` and installs `iv`, clearing `wiped` (shared by [[Sha384.reset]] and [[Sha512.reset]]).
+priv fn Sha512.reset_with_iv(mut h: Sha512, iv: [u64; 8]) {
+    h.wipe()
+    h.state = iv
+    h.wiped = false
+}
+
+/// Restarts `h` from the FIPS 180-4 SHA-512 initial hash value after wiping its old state, so a
+/// digest that was finished or wiped can absorb a new message.
+pub fn Sha512.reset(mut h: Sha512) {
+    h.reset_with_iv(SHA512_IV)
+}
+
+/// Whether `h` has been finished or wiped and requires [[Sha512.reset]] before reuse.
+@inline
+pub fn Sha512.is_wiped(h: Sha512) -> bool {
+    h.wiped
+}
+
+@inline(always) @overflow(wrap)
+priv fn sha512_store_digest(st: [u64; 8], words: u64, mut out: [u8]) requires words <= 8 && out.len >= words * 8 {
+    if words == 6 || words == 8 {
+        std.bytes.store_u64_le_slice(mut out, 0, st[0].swap_bytes()); std.bytes.store_u64_le_slice(mut out, 8, st[1].swap_bytes())
+        std.bytes.store_u64_le_slice(mut out, 16, st[2].swap_bytes()); std.bytes.store_u64_le_slice(mut out, 24, st[3].swap_bytes())
+        std.bytes.store_u64_le_slice(mut out, 32, st[4].swap_bytes()); std.bytes.store_u64_le_slice(mut out, 40, st[5].swap_bytes())
+        if words == 8 {
+            std.bytes.store_u64_le_slice(mut out, 48, st[6].swap_bytes()); std.bytes.store_u64_le_slice(mut out, 56, st[7].swap_bytes())
+        }
+    } else {
+        for i in 0..words { std.bytes.store_u64_le_slice(mut out, i * 8, st[i].swap_bytes()) }
+    }
+}
+
+/// Pads `h` in place (128-bit bit length, FIPS 180-4 §5.1.2), writes the first `words`
+/// big-endian 64-bit state words (`6` for SHA-384, `8` for SHA-512) into `out`, and wipes `h`.
+@overflow(wrap)
+priv fn sha512_pad_write(mut h: Sha512, words: u64, mut out: [u8])
+    requires words <= 8 && out.len >= words * 8 {
+    let fill: u64 = h.fill
+    h.block[fill] = 0x80u8
+    let pos: u64 = fill + 1
+    if pos > 112 {
+        sha512_zero_lt128(mut h.block, pos, 128 - pos)
+        sha512_compress_blocks(mut h.state, h.block)
+        hmac_zero_64(mut h.block, 0)
+        sha512_zero_lt128(mut h.block, 64, 48)
+    } else {
+        sha512_zero_lt128(mut h.block, pos, 112 - pos)
+    }
+    std.bytes.store_u64_le_slice(mut h.block, 112, (h.total >> 61).swap_bytes())
+    std.bytes.store_u64_le_slice(mut h.block, 120, h.total.wrapping_mul(8).swap_bytes())
+    sha512_compress_blocks(mut h.state, h.block)
+    sha512_store_digest(h.state, words, mut out)
+    h.wipe()
+}
+
+/// Finishes a SHA-512 state in place into `out` and wipes `h`.
+pub fn Sha512.finish_into_wipe(mut h: Sha512, mut out: [u8]) requires !h.wiped && out.len >= 64 {
+    sha512_pad_write(mut h, 8, mut out)
+}
+
+/// Finishes a SHA-384 state in place into `out` and wipes `h`.
+pub fn Sha384.finish_into_wipe(mut h: Sha384, mut out: [u8]) requires !h.inner.wiped && out.len >= 48 {
+    sha512_pad_write(mut h.inner, 6, mut out)
+}
+
+/// Writes the SHA-512 digest of everything absorbed so far into `out`, leaving `h` usable.
+pub fn Sha512.finish_into(h: Sha512, mut out: [u8]) requires !h.wiped && out.len == 64 {
+    let c: Sha512 = h
+    sha512_pad_write(mut c, 8, mut out)
+}
+
+/// Writes the SHA-384 digest of everything absorbed so far into `out`, leaving `h` usable.
+pub fn Sha384.finish_into(h: Sha384, mut out: [u8]) requires !h.inner.wiped && out.len == 48 {
+    let c: Sha512 = h.inner
+    sha512_pad_write(mut c, 6, mut out)
+}
+
+/// Finishes a SHA-512 state in place, wipes `h`, and returns the 64-byte digest.
+pub fn Sha512.finish(mut h: Sha512) -> [u8; 64] requires !h.wiped {
+    let out: [u8; 64] = [0u8; 64]
+    sha512_pad_write(mut h, 8, mut out)
+    out
+}
+
+/// Finishes a SHA-384 state in place, wipes `h`, and returns the 48-byte digest.
+pub fn Sha384.finish(mut h: Sha384) -> [u8; 48] requires !h.inner.wiped {
+    let out: [u8; 48] = [0u8; 48]
+    sha512_pad_write(mut h.inner, 6, mut out)
+    out
+}
+
+/// Multi-block one-shot path (`data.len >= 112`): batches the padded two-block tail (or an odd
+/// trailing full block paired with a single-block padded tail) into one 256-byte pair call, routes
+/// any lone single block paired with a 256-byte call through [[sha512_compress_tail]], sizes the
+/// single-block padded tail buffer to 128 bytes, skips zero-length copies, and wipes `blk` via
+/// `volatile_zero` before return. Marked `@inline(never)` so ThinLTO keeps the `< 112` B frame of
+/// [[sha512_oneshot_into]] compact.
+@inline(never) @overflow(wrap)
+priv fn sha512_oneshot_long(mut st: [u64; 8], data: [u8]) requires data.len >= 112 {
+    let n: u64 = data.len
+    let full: u64 = n & ~127u64
+    let rem: u64 = n - full
+    if rem >= 112 {
+        if full == 128 {
+            sha512_compress_tail(mut st, data[0..128])
+        } else if full > 0 {
+            sha512_compress_blocks(mut st, data[0..full])
+        }
+        let blk: [u8; 256] = [0u8; 256]
+        sha512_copy_lt128(mut blk, 0, data[full..n])
+        blk[rem] = 0x80u8
+        std.bytes.store_u64_le_slice(mut blk, 240, (n >> 61).swap_bytes())
+        std.bytes.store_u64_le_slice(mut blk, 248, n.wrapping_mul(8).swap_bytes())
+        sha512_compress_blocks(mut st, blk)
+        std.mem.volatile_zero(mut blk)
+    } else if (full & 128u64) != 0 {
+        let even: u64 = full - 128
+        if even > 0 { sha512_compress_blocks(mut st, data[0..even]) }
+        let blk: [u8; 256] = [0u8; 256]
+        std.simd.u8x32.store(std.simd.u8x32.load(data, even), mut blk, 0)
+        std.simd.u8x32.store(std.simd.u8x32.load(data, even + 32), mut blk, 32)
+        std.simd.u8x32.store(std.simd.u8x32.load(data, even + 64), mut blk, 64)
+        std.simd.u8x32.store(std.simd.u8x32.load(data, even + 96), mut blk, 96)
+        if rem > 0 { sha512_copy_lt128(mut blk, 128, data[full..n]) }
+        blk[128 + rem] = 0x80u8
+        std.bytes.store_u64_le_slice(mut blk, 240, (n >> 61).swap_bytes())
+        std.bytes.store_u64_le_slice(mut blk, 248, n.wrapping_mul(8).swap_bytes())
+        sha512_compress_blocks(mut st, blk)
+        std.mem.volatile_zero(mut blk)
+    } else {
+        if full > 0 { sha512_compress_blocks(mut st, data[0..full]) }
+        let blk: [u8; 128] = [0u8; 128]
+        if rem > 0 { sha512_copy_lt128(mut blk, 0, data[full..n]) }
+        blk[rem] = 0x80u8
+        std.bytes.store_u64_le_slice(mut blk, 112, (n >> 61).swap_bytes())
+        std.bytes.store_u64_le_slice(mut blk, 120, n.wrapping_mul(8).swap_bytes())
+        sha512_compress_tail(mut st, blk)
+        std.mem.volatile_zero(mut blk)
+    }
+}
+
+@overflow(wrap)
+priv fn sha512_oneshot_into(iv: [u64; 8], words: u64, data: [u8], mut out: [u8])
+    requires words <= 8 && out.len >= words * 8 {
+    let st: [u64; 8] = iv
+    let n: u64 = data.len
+    if n < 112 {
+        let blk: [u8; 128] = [0u8; 128]
+        sha512_copy_lt128(mut blk, 0, data)
+        blk[n] = 0x80u8
+        std.bytes.store_u64_le_slice(mut blk, 120, n.wrapping_mul(8).swap_bytes())
+        sha512_compress_blocks(mut st, blk)
+        std.mem.volatile_zero(mut blk)
+    } else {
+        sha512_oneshot_long(mut st, data)
+    }
+    sha512_store_digest(st, words, mut out)
+    std.mem.volatile_zero_slice(mut st)
+}
+
+/// Computes SHA-512(`data`) directly into `out` in one call, wiping temporary stack state.
+pub fn sha512_into(data: [u8], mut out: [u8]) requires out.len == 64 {
+    sha512_oneshot_into(SHA512_IV, 8, data, mut out)
+}
+
+/// Computes SHA-384(`data`) directly into `out` in one call, wiping temporary stack state.
+pub fn sha384_into(data: [u8], mut out: [u8]) requires out.len == 48 {
+    sha512_oneshot_into(SHA384_IV, 6, data, mut out)
+}
+
+/// Computes SHA-384(`data`) in one call, wiping temporary stack state.
+pub fn sha384(data: [u8]) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    sha512_oneshot_into(SHA384_IV, 6, data, mut out)
+    out
+}
+
+/// Computes SHA-512(`data`) in one call, wiping temporary stack state.
+pub fn sha512(data: [u8]) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    sha512_oneshot_into(SHA512_IV, 8, data, mut out)
+    out
+}

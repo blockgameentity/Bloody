@@ -1,0 +1,414 @@
+/// macOS `FSEvents` backend for `pkg/watch`. One stream per root (`FSEventStreamCreate` over the
+/// canonical path, delivering per-file events on a serial `dispatch_queue`), a pinned record ring
+/// per stream filled by the framework's callback, one non-blocking wakeup pipe for the whole
+/// watcher, and the `O(1)` attach an `FSEvents` watcher gets from the kernel: one subscription per
+/// root instead of a watch per directory.
+///
+/// The framework reports the kernel's canonical paths — the on-disk case and Unicode form APFS
+/// stores — so a root is canonicalized with `F_GETPATH` on its own descriptor once at attach
+/// (`/var`, a `USERS` spelling of `/Users` and an NFD spelling of a name APFS stores in NFC all
+/// come back as the one name `FSEvents` will ever say), and every record is matched against that
+/// prefix, filtered through the shared `walk.Ignore` engine, and fed into the shared `Coalescer`.
+///
+/// Two `FSEvents` quirks decide the kind mapping. `ItemCreated` is sticky: macOS sets
+/// `ItemCreated | ItemModified` (`0x19100`) both on a file born while watching and on the first
+/// write to a file that already existed, so the file's own birth time, measured against the
+/// stream's start, is what separates a create from an update. And `RootChanged` says the watched
+/// directory itself moved, which ends that stream: the root is reported once as an overflow and its
+/// stream is retired instead of draining a ring that will never fill again.
+namespace watch
+
+/// One rooted stream: the public root id, the pinned context its callback writes into, and the
+/// canonical path every record is measured against.
+priv struct DarwinRoot {
+    priv pub_id: u32,
+    priv ctx: std.sys.DarwinWatchCtx,
+    priv root: str,
+}
+
+/// Move an owned boxed handle out of `slot`, leaving `.None` behind (shared by `windows.blood`).
+priv fn watch_box_take<T: std.Storable>(mut slot: Option<std.Box<T>>) -> Option<T> {
+    let old: Option<std.Box<T>> = std.mem.replace<Option<std.Box<T>>>(mut slot, .None)
+    match move old {
+        .Some(inner) => .Some(std.Box.take(mut inner)),
+        .None => .None,
+    }
+}
+
+/// Owned macOS backend state: the framework handles (`None` once closed), one stream per root, the
+/// raw-byte paths each stream has announced (in the same order as `roots`), and the two scratch
+/// buffers a record is walked through.
+pub struct DarwinWatch {
+    priv h: Option<std.Box<std.sys.DarwinWatchHandles>>,
+    priv roots: Vec<DarwinRoot>,
+    priv known: Vec<std.Map<Vec<u8>, bool>>,
+    priv path: std.bytes.Bytes,
+    priv rel: std.bytes.Bytes,
+}
+
+pub fn DarwinWatch.open() -> DarwinWatch needs { std.sys.Fs } fails { std.sys.IoError } {
+    DarwinWatch {
+        h: .Some(std.Box.new(std.sys.pal_watch_darwin_open()?)),
+        roots: Vec.with_capacity(4u64),
+        known: Vec.with_capacity(4u64),
+        path: std.bytes.Bytes.with_capacity(256u64),
+        rel: std.bytes.Bytes.with_capacity(256u64),
+    }
+}
+
+pub fn DarwinWatch.count(dw: DarwinWatch) -> u64 { dw.roots.len() }
+
+/// What a record's path looks like right now, which is the half of the kind decision flags cannot
+/// carry: `@parcel/watcher` asks the filesystem and its own remembered tree the same question, and
+/// the birth time is what tells a create from the first change to a file that was already there.
+@derive(std.Eq, std.Show, Copy)
+priv enum DarwinSighted {
+    /// Nothing stands at the path: it was removed, or it is the half of a rename that left.
+    Gone,
+    /// The path stands and this watcher has announced it before.
+    Known,
+    /// The path stands, this watcher has never announced it, and the entry itself was born after the
+    /// stream started: a create, not an edit.
+    Newborn,
+    /// The path stands, this watcher has never announced it, and the entry was born before the
+    /// stream started: it was already there, so a `Created | Modified` record about it is an update.
+    PreExisting,
+}
+
+/// Maps one event's flags to the kind the shared coalescer records, disambiguating the way
+/// `@parcel/watcher` does. An event whose flags carry exactly one action is that action. An event
+/// that carries several is ambiguous — macOS sets `ItemCreated | ItemModified` (`0x19100`) both on
+/// a file born while watching and on the first write to a file that existed before the stream
+/// started, and keeps `ItemRenamed` on a path whose last recorded change was a rename — so it is
+/// decided by the filesystem and by what this watcher has announced: a path that is gone is a
+/// delete, a path shaped like an existing name is an update, and a path this watcher has never seen
+/// is a create only when the entry was born after the stream started or arrived by a rename.
+priv fn darwin_kind_of(flags: u32, sighted: DarwinSighted) -> Option<Kind> {
+    let removed: bool = (flags & std.sys.PAL_WATCH_DARWIN_ITEM_REMOVED) != 0u32
+    let created: bool = (flags & std.sys.PAL_WATCH_DARWIN_ITEM_CREATED) != 0u32
+    // The `kFSEventStreamEventFlag*` bits that say something happened to a path's contents or to its
+    // metadata (inode, owner, xattrs, Finder info) rather than to its place in the tree: an update.
+    let meta: u32 = std.sys.PAL_WATCH_DARWIN_ITEM_MODIFIED
+        | std.sys.PAL_WATCH_DARWIN_ITEM_INODE_META_MOD
+        | std.sys.PAL_WATCH_DARWIN_ITEM_FINDER_INFO_MOD
+        | std.sys.PAL_WATCH_DARWIN_ITEM_CHANGE_OWNER
+        | std.sys.PAL_WATCH_DARWIN_ITEM_XATTR_MOD
+    let modified: bool = (flags & meta) != 0u32
+    let renamed: bool = (flags & std.sys.PAL_WATCH_DARWIN_ITEM_RENAMED) != 0u32
+    if !(removed || created || modified || renamed) { return .None }
+    if removed && !(created || modified || renamed) { return .Some(Kind.Delete) }
+    if created && !(removed || modified || renamed) { return .Some(Kind.Create) }
+    if modified && !(created || removed || renamed) { return .Some(Kind.Update) }
+    match sighted {
+        DarwinSighted.Gone => .Some(Kind.Delete),
+        DarwinSighted.Known => .Some(Kind.Update),
+        DarwinSighted.Newborn => .Some(Kind.Create),
+        // The path was here before the stream: `Created | Modified` is its first edit, and
+        // `Renamed | Modified` is an atomic save replacing it — both updates. A lone `Renamed` is the
+        // arriving half of a move, which creates the new name whatever the inode's birth time says.
+        DarwinSighted.PreExisting => if renamed && !modified { .Some(Kind.Create) } else { .Some(Kind.Update) },
+    }
+}
+
+/// Whether `st` names an entry born after stream `ctx` started. Flags cannot answer this: macOS
+/// reports `ItemCreated | ItemModified` for a file born while watching and for the first change to
+/// a file that was already there, and the entry's own birth time is the one fact that separates
+/// them (a rename keeps it, so `darwin_kind_of` checks the rename bit first).
+priv fn darwin_born_after(st: std.sys.CStat, since_ns: i64) -> bool {
+    match std.sys.stat_birth(st) {
+        .Some(born) => {
+            born.sec.wrapping_mul(1_000_000_000i64).wrapping_add(born.nsec) > since_ns
+        },
+        // A kernel or file system that states no birth time cannot tell the two apart; a create is
+        // the kinder guess, since the next event for a known path still reports the update.
+        .None => true,
+    }
+}
+
+/// Whether one record says the watched directory itself moved
+/// (`kFSEventStreamEventFlagRootChanged`): `FSEvents` ends that stream, so the record is not about
+/// a path inside the root at all.
+priv fn darwin_root_changed(flags: u32) -> bool {
+    (flags & std.sys.PAL_WATCH_DARWIN_ROOT_CHANGED) != 0u32
+}
+
+/// Writes `path` with `root` and the one separator after it removed into `rel`, answering whether
+/// `path` is under `root` at all. A root that is its own separator (`/`) needs no separator after
+/// it, and `/repo` never claims `/repository` as a child of itself.
+priv fn darwin_strip_root(path: [u8], root: [u8], mut rel: std.bytes.Bytes) -> bool {
+    rel.clear()
+    if root.len == 0u64 || root.len > path.len { return false }
+    if !std.bytes.eq(path[0u64..root.len], root) { return false }
+    let at: u64 = root.len
+    if at < path.len && root[root.len - 1u64] != '/' {
+        if path[at] != '/' { return false }
+        at += 1u64
+    }
+    rel.push_bytes(path[at..path.len])
+    true
+}
+
+pub fn DarwinWatch.attach(mut dw: DarwinWatch, mut core: Core, root_arg: str) -> Option<u32> needs { std.sys.Fs } {
+    if dw.h is .None { return .None }
+    // `FSEvents` reports the kernel's own path for every record, so the root is canonicalized the
+    // same way: `F_GETPATH` answers the on-disk case and Unicode form (`MyDir` for `mydir`, the
+    // NFC APFS stores for an NFD spelling), which `Fs.resolve` does not — it keeps the caller's
+    // spelling, and a root spelled differently would match no record ever. A root that cannot be
+    // canonicalized cannot be watched, and saying so beats a watcher that is silently blind.
+    let root: str = if std.os.target_os() == 1u8 {
+        match std.sys.pal_watch_darwin_canonical(root_arg) {
+            .Some(value) => value,
+            .None => {
+                core.watch_errors += 1u64
+                return .None
+            },
+        }
+    } else {
+        try {
+            std.sys.Fs.resolve(root_arg)?
+        } catch {
+            std.sys.IoError { .. } => {
+                core.watch_errors += 1u64
+                return .None
+            },
+        }
+    }
+    // The framework will happily stream a path that is not a directory (or not there at all), so
+    // the root is checked once here instead of reporting nothing forever.
+    let st: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(root)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match st {
+        .Some(value) => {
+            if !(value.kind is std.sys.FileKind.Dir) {
+                core.watch_errors += 1u64
+                return .None
+            }
+        },
+        .None => {
+            core.watch_errors += 1u64
+            return .None
+        },
+    }
+    let i: u64 = 0u64
+    while i < dw.roots.len() {
+        let held: view DarwinRoot = dw.roots[i]
+        if held.root == root { return .Some(held.pub_id) }
+        i += 1u64
+    }
+    let opened: Option<std.sys.DarwinWatchCtx> = if dw.h is .Some(v) { std.sys.pal_watch_darwin_stream_open(std.Box.view(v), root) } else { .None }
+    let ctx: std.sys.DarwinWatchCtx = match opened {
+        .Some(value) => value,
+        .None => {
+            core.watch_errors += 1u64
+            return .None
+        },
+    }
+    let pub_id: u32 = core.alloc_root_id()
+    core.add_root_ignore(pub_id, root)
+    dw.roots.push(DarwinRoot { pub_id, ctx: move ctx, root })
+    dw.known.push(std.Map.new<Vec<u8>, bool>())
+    .Some(pub_id)
+}
+
+/// Records one event the callback left in `idx`'s ring, answering whether the stream ended: an
+/// overflow flag becomes one `Overflow`, a `RootChanged` flag reports the root and ends the
+/// stream, and any other path is filtered through the root's `walk.Ignore` before it reaches the
+/// coalescer. The path's announced-ness moves with every kind, which is what turns the framework's
+/// sticky create bit into an update for a file this watcher already knows.
+priv fn DarwinWatch.emit(mut dw: DarwinWatch, mut core: Core, idx: u64, rec: std.sys.DarwinWatchRecord) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let r: view DarwinRoot = dw.roots[idx]
+    if darwin_root_changed(rec.flags) {
+        // The directory itself moved: `FSEvents` ends this stream here, so the record is about the
+        // root, not a path inside it. The root is reported once for the consumer's rescan and
+        // `pump` retires the stream; nothing after it can be believed.
+        core.push_overflow(r.pub_id)
+        return true
+    }
+    if (rec.flags & std.sys.PAL_WATCH_DARWIN_LOST) != 0u32 {
+        core.push_overflow(r.pub_id)
+        return false
+    }
+    if !darwin_strip_root(dw.path.view_of(), r.root, mut dw.rel) { return false }
+    let is_dir: bool = (rec.flags & std.sys.PAL_WATCH_DARWIN_ITEM_IS_DIR) != 0u32
+    if core.is_ignored_ancestors(r.pub_id, dw.rel.view_of(), is_dir) { return false }
+    // One raw-byte `lstat` per event: whether the path stands separates the two halves of a
+    // rename, and the entry's birth time separates a create from the first change to a file that
+    // already existed, without treating non-UTF-8 paths as absent.
+    let since_ns: i64 = std.sys.pal_watch_darwin_started_ns(r.ctx)
+    let sighted: DarwinSighted = darwin_sight_path(dw.path.view_of(), dw.known[idx], since_ns)
+    let kind: Kind = match darwin_kind_of(rec.flags, sighted) {
+        .Some(k) => k,
+        .None => return false,
+    }
+    darwin_record_known(mut dw.known[idx], dw.path.view_of(), kind)
+    let now: u64 = std.sys.Clock.now()
+    core.record(now, dw.path.view_of(), kind)
+    false
+}
+
+/// Probes raw OS-byte `path` with `lstat` and classifies it against `known` and `since_ns`
+/// without requiring valid UTF-8.
+priv fn darwin_sight_path(path: [u8], known: std.Map<Vec<u8>, bool>, since_ns: i64) -> DarwinSighted needs { std.os.Libc } {
+    let st: Option<std.sys.CStat> = try {
+        Option.Some(std.os.lstat_bytes(path)?)
+    } catch {
+        std.os.Errno { .. } => Option.None,
+    }
+    match st {
+        .Some(stat) => {
+            if std.Map.index_of_slice_opt(known, path) is .Some {
+                DarwinSighted.Known
+            } else if darwin_born_after(stat, since_ns) {
+                DarwinSighted.Newborn
+            } else {
+                DarwinSighted.PreExisting
+            }
+        },
+        .None => DarwinSighted.Gone,
+    }
+}
+
+/// Updates the raw-byte announced-path set for `path` after `kind` is chosen, allocating a key
+/// only when inserting a new path or removing an existing one.
+priv fn darwin_record_known(mut known: std.Map<Vec<u8>, bool>, path: [u8], kind: Kind) {
+    let present: bool = std.Map.index_of_slice_opt(known, path) is .Some
+    if kind == Kind.Delete {
+        if present {
+            let key: Vec<u8> = std.slice.to_vec(path)
+            let _ = std.Map.remove(mut known, key)
+        }
+    } else if !present {
+        let key: Vec<u8> = std.slice.to_vec(path)
+        std.Map.insert(mut known, move key, true)
+    }
+}
+
+/// What one root's ring held when it was drained: how many records were taken, and whether one said
+/// the watched directory itself moved (which ends the stream).
+@derive(Copy)
+priv struct DarwinDrain {
+    priv got: u64,
+    priv ended: bool,
+}
+
+/// Empties one root's ring into the coalescer until it is empty or a record ends the stream, then
+/// raises an overflow when the callback had to drop a record for want of room.
+priv fn DarwinWatch.drain(mut dw: DarwinWatch, mut core: Core, idx: u64) -> DarwinDrain needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let r: view DarwinRoot = dw.roots[idx]
+    let got: u64 = 0u64
+    let ended: bool = false
+    loop {
+        match std.sys.pal_watch_darwin_next(r.ctx, mut dw.path) {
+            .Some(value) => {
+                ended = dw.emit(mut core, idx, value)
+                got += 1u64
+                if ended { break () }
+            },
+            .None => break (),
+        }
+    }
+    if !ended && std.sys.pal_watch_darwin_take_overrun(r.ctx) > 0u64 {
+        core.push_overflow(r.pub_id)
+    }
+    DarwinDrain { got, ended }
+}
+
+pub fn DarwinWatch.pump(mut dw: DarwinWatch, mut core: Core) -> u64 needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    if dw.h is .None { return 0u64 }
+    let got: u64 = 0u64
+    let i: u64 = 0u64
+    while i < dw.roots.len() {
+        let d: DarwinDrain = dw.drain(mut core, i)
+        got += d.got
+        if d.ended {
+            // `detach` drops the root, so index `i` now names the next one.
+            dw.detach(mut core, i)
+        } else {
+            i += 1u64
+        }
+    }
+    got
+}
+
+/// Retires a root whose directory itself moved (`RootChanged`): `FSEvents` ends that stream and
+/// never reports for the old descriptor again, so the one `Overflow` already queued is all it
+/// can say. The stream is stopped, the queue barrier proves no callback is still running, the pinned
+/// ring is freed, and the root is forgotten: a consumer that wants the path back attaches it again,
+/// which opens a stream over wherever the directory is now.
+priv fn DarwinWatch.detach(mut dw: DarwinWatch, mut core: Core, idx: u64) needs { std.sys.Fs } {
+    // The last root takes the empty slot: `pub_id` is what a consumer holds, never the index.
+    let last: u64 = dw.roots.len() - 1u64
+    if idx < last {
+        dw.roots.swap(idx, last)
+        dw.known.swap(idx, last)
+    }
+    let removed: DarwinRoot = match (try dw.roots.pop()).ok() {
+        .Some(value) => value,
+        .None => return,
+    }
+    dw.known.truncate(last)
+    let DarwinRoot { pub_id, ctx, root: _ } = move removed
+    if dw.h is .Some(v) {
+        let h: view std.sys.DarwinWatchHandles = std.Box.view(v)
+        std.sys.pal_watch_darwin_stream_stop(h, ctx)
+        std.sys.pal_watch_darwin_queue_barrier(h)
+    }
+    std.sys.pal_watch_darwin_ctx_free(move ctx)
+    core.forget_root(pub_id)
+}
+
+pub fn DarwinWatch.poll_once(mut dw: DarwinWatch, mut core: Core, timeout_ns: u64) -> u64 needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ready: bool = if dw.h is .Some(v) { std.sys.pal_watch_darwin_wait(std.Box.view(v), ns_to_ms_i32(timeout_ns))? } else { return 0u64 }
+    if !ready { return 0u64 }
+    dw.pump(mut core)
+}
+
+/// Reports one `Overflow` per live root. An `FSEvents` stream keeps delivering after the
+/// kernel drops a batch, so there is nothing to re-arm: the consumer rescans.
+pub fn DarwinWatch.overflow(mut dw: DarwinWatch, mut core: Core) needs { std.sys.Fs } {
+    if dw.h is .None { return }
+    let i: u64 = 0u64
+    while i < dw.roots.len() {
+        core.push_overflow(dw.roots[i].pub_id)
+        i += 1u64
+    }
+}
+
+/// Nothing to re-arm: `FSEvents` watches a subtree by subscription, and a dropped batch arrives as
+/// an event flag rather than as a watch that has to be installed again.
+pub fn DarwinWatch.rescan(dw: DarwinWatch) -> u64 {
+    let _ = dw.roots.len()
+    0u64
+}
+
+/// Nothing to poll: `FSEvents` reports the root's move itself, as `RootChanged`, which `emit`
+/// turns into the root's overflow and `pump` follows by retiring the stream.
+pub fn DarwinWatch.check_root_moves(dw: DarwinWatch, mut core: Core) {
+    let _ = dw.roots.len()
+    let _ = core.watch_errors
+}
+
+/// Zero-UAF, idempotent teardown: clears `dw.h` once, stops and lets go every stream, meets the
+/// serial queue with one synchronous no-op (so no callback the framework already dispatched can
+/// still be running), and only then frees the pinned rings, releases the queue and closes the pipe.
+pub fn DarwinWatch.close(mut dw: DarwinWatch) needs { std.sys.Fs } {
+    let h: std.sys.DarwinWatchHandles = match watch_box_take(mut dw.h) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let i: u64 = 0u64
+    while i < dw.roots.len() {
+        let r: view DarwinRoot = dw.roots[i]
+        std.sys.pal_watch_darwin_stream_stop(h, r.ctx)
+        i += 1u64
+    }
+    std.sys.pal_watch_darwin_queue_barrier(h)
+    while (try dw.roots.pop()).ok() is .Some(r) {
+        std.sys.pal_watch_darwin_ctx_free(move r.ctx)
+    }
+    dw.known.clear()
+    std.sys.pal_watch_darwin_close(move h)
+}

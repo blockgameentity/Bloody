@@ -1,0 +1,1064 @@
+namespace blood.query;
+
+/// The library certificate has no owner, fence or project verdict. A branch
+/// can adopt the contents, never the identity, of its private certifier.
+pub struct StdSource {
+    dir: str
+    // Optional directory holding `genesis.k2` when proofs live in a user cache
+    // separate from the sysroot bundle; authenticated by `backing_genesis_delta`.
+    pub genesis_dir: str = ""
+    priv key: blood_core.ContentDigest
+    // An untrusted prefetch hint, never a list of roots or changed inputs.
+    used: Set<u64> = Set.new()
+}
+
+pub fn referenced_std(edits: Vec<blood_core.EditOp>) -> Set<u64> {
+    let used = Set.new<u64>()
+    for edit in edits {
+        let .CreateDef { body, .. } = edit else { continue }
+        for target in body.slots {
+            if target is .Bound(id) && id.hi == LIBRARY_WRITER { let _ = used.insert(id.lo) }
+        }
+    }
+    used
+}
+
+@derive(bind.Pack, Copy)
+struct StdProgram { lo: u64, digest: blood_core.ContentDigest, size: u64 }
+
+@derive(Eq, bind.Pack, Copy)
+pub struct StdPrefix {
+    members: u32
+    intern_len: u32
+    intern_digest: blood_core.ContentDigest
+    intern_size: u64
+    memo_size: u64
+    memo_root: Span
+}
+
+@derive(bind.Pack)
+struct StdProof {
+    key: blood_core.ContentDigest
+    tree: blood_core.SnapshotId
+    prefix: StdPrefix
+    library: u32
+    root: Span
+    programs: Vec<StdProgram>
+    summaries: blood_core.ContentDigest
+    summary_size: u64
+    hints: Vec<u8>
+}
+
+priv const STD_PROOF_DOMAIN: str = "b2.query.std-proof.v5"
+
+priv fn std_target_differs(
+    target: CloseTarget,
+    params: Map<blood_core.InputKey, Vec<u8>>,
+) -> bool {
+    target.dev_image || target.exports.len() != 0 || target.ffi_packages.len() != 0 ||
+        target.native_callbacks.len() != 0 || target.state is .Some(_) ||
+        params.contains(close_root_mode_key())
+}
+
+@derive(Copy, Eq)
+priv enum StdQuestionMode { Seed, Prefix }
+
+priv fn std_question_for(
+    request: QueryRequest,
+    mode: StdQuestionMode,
+) -> Option<QueryRequest> {
+    if request.mode is .Cold || request.durable.len() == 0 || request.upstream is .None {
+        return .None
+    }
+    if !seal_domains_ok(request.domains) ||
+        !request.ban.permits(request.ban, request.domains.check.space)
+    {
+        return .None
+    }
+    if mode is .Seed {
+        if request.copy_answers || request.collect_dependencies { return .None }
+        match request.scope {
+            .Default(skip) if skip == request.durable => ()
+            .Roots(_) => ()
+            _ => return .None
+        }
+        for input in request.parameters.keys_view() {
+            if input.kind is .Parameter && !(input.subject is .Group(_)) { return .None }
+        }
+    }
+    let q = QueryRequest {
+        cache_dir: "", scope: .Roots([]), copy_answers: false, mode: .Incremental,
+        durable: request.durable.clone(), upstream: request.upstream,
+        domains: request.domains, ban: request.ban,
+    }
+    let key = close_target_key()
+    let target_raw = request.parameters.get_cloned(key) ?? return .None
+    let target = blood_core.unpacked<CloseTarget>(target_raw) ?? return .None
+    // Prebuilt proofs are certified at `dev_image: false`, empty `exports`/`ffi_packages`/
+    // `native_callbacks`, `state: .None`, and no `close_root_mode_key()`.
+    // Normalize only those so `triple`, `runtime`, and `options` remain bound.
+    // Restrict normalized seeding hits to `.Roots(_)` because `QuerySession.output` skips
+    // `memo_holds` when `workspace_roots(scope)` is true (`.Default(_)`).
+    if mode is .Seed {
+        if request.parameters.get_view(close_root_mode_key()) is .Some(mode_raw) {
+            let _ = blood_core.unpacked<LinkRootMode>(mode_raw.view_of()) ?? return .None
+        }
+    }
+    if std_target_differs(target, request.parameters) {
+        if mode is .Seed && !(request.scope is .Roots(_)) { return .None }
+        target.dev_image = false
+        target.exports = []
+        target.ffi_packages = []
+        target.native_callbacks = []
+        target.state = .None
+        target_raw = blood_core.packed(target)
+    }
+    q.parameters.insert(key, target_raw)
+    for pkg in request.durable {
+        let name = pkg_meta_key(pkg)
+        q.parameters.insert(name, request.parameters.get_cloned(name) ?? return .None)
+    }
+    .Some(move q)
+}
+
+priv fn std_question(request: QueryRequest) -> Option<QueryRequest> {
+    std_question_for(request, .Seed)
+}
+
+priv fn std_key_of(request: QueryRequest, q: QueryRequest) -> blood_core.ContentDigest {
+    let raw: Vec<u8> = []
+    bind.Pack.pack(
+        (request.domains.check.space.toolchain, request.upstream, blood_core.CACHE_FORMAT),
+        mut raw.items,
+    )
+    bind.Pack.pack(SEAL_DOMAIN, mut raw.items)
+    bind.Pack.pack((request.domains, request.ban, seal_coverage(q)), mut raw.items)
+    blood_core.digest("b2.query.std-key.v1", raw.view_of())
+}
+
+/// Both cache formats are inputs. Neither a phase wire change nor a new
+/// query seal interpretation can inherit a certificate from an older tool.
+priv fn std_key(request: QueryRequest) -> Option<blood_core.ContentDigest> {
+    let q = std_question(request) ?? return .None
+    .Some(std_key_of(request, q))
+}
+
+priv fn std_source_at(root: str, key: blood_core.ContentDigest) -> StdSource {
+    let id = std.text.to_hex(blood_core.packed(key))
+    StdSource { dir: "$root/proofs/$id", key }
+}
+
+pub fn StdSource.for_request(request: QueryRequest, root: str) -> Option<StdSource> {
+    let key = std_key(request) ?? return .None
+    .Some(std_source_at(root, key))
+}
+
+/// Computes the `proofs/<id>` source for an already-prefixed workspace cache.
+/// Shares the normalized key projection with [[StdSource.for_request]] while
+/// skipping seeding-only guards (`copy_answers`, `collect_dependencies`,
+/// non-group parameters, and `.Default` scope restrictions).
+pub fn StdSource.for_prefix(request: QueryRequest, root: str) -> Option<StdSource> {
+    let q = std_question_for(request, .Prefix) ?? return .None
+    .Some(std_source_at(root, std_key_of(request, q)))
+}
+
+/// Returns a `StdSource` pointing at `"$root/proofs/<id>"` for `s`'s existing
+/// proof key without re-hashing. `genesis_dir` and `used` start at their defaults.
+pub fn StdSource.in_root(s: StdSource, root: str) -> StdSource {
+    std_source_at(root, s.key)
+}
+
+/// The cache root that owns `dir = "$root/proofs/$id"` under `flavor`, or `.None`
+/// when `dir` is not a non-dot proofs leaf with a non-root parent cache directory.
+priv fn std_source_root_in(flavor: std.path.PathFlavor, dir: str) -> Option<str> {
+    let _ = (try std.path.file_name_in(flavor, dir)).ok() ?? return .None
+    let parent = (try std.path.parent_in(flavor, dir)).ok() ?? return .None
+    let leaf = (try std.path.file_name_in(flavor, parent)).ok() ?? return .None
+    if leaf != "proofs" { return .None }
+    let root = (try std.path.parent_in(flavor, parent)).ok() ?? return .None
+    if root == "" || std.path.is_root_in(flavor, root) || (try std.path.file_name_in(flavor, root)).ok() is .None {
+        return .None
+    }
+    if flavor is .Windows && !std.path.win_prefix_is_complete(root, std.path.parse_win_prefix(root)) {
+        return .None
+    }
+    .Some(move root)
+}
+
+priv fn std_source_root_flavor_for(target_os: u8, dir: str) -> std.path.PathFlavor {
+    if target_os == 2u8 && dir.len >= 2 && (dir.byte(0) == '/' || dir.byte(0) == '\\') && (dir.byte(1) == '/' || dir.byte(1) == '\\') {
+        .Windows
+    } else {
+        borrow_path_flavor_for(target_os, dir)
+    }
+}
+
+/// The cache root that owns `dir = "$root/proofs/$id"`, or `.None` when `dir`
+/// is not a proofs leaf with a non-root parent directory.
+priv fn std_source_root(dir: str) -> Option<str> {
+    std_source_root_in(std_source_root_flavor_for(std.os.target_os(), dir), dir)
+}
+
+fn StdPrefix.valid(p: StdPrefix) -> bool {
+    p.members != 0 && p.members < p.intern_len && seal_intern_ok(p.intern_len, p.intern_digest) &&
+        p.memo_size != 0 && p.intern_size > INTERN_HEADER &&
+        p.memo_root.valid(p.memo_size) && p.memo_root.len.to_u64() == p.memo_size - p.memo_root.at
+}
+
+priv fn std_stat(path: str, size: u64) -> std.sys.Stat needs { std.sys.Fs } fails { CacheFault } {
+    let st = std.sys.Fs.lstat(path) ?? fail CacheFault.Missing
+    if !(st.kind is .File) || st.len != size { fail CacheFault.Damaged }
+    st
+}
+
+/// Requires `path` to be a real directory (not a symlink or file).
+/// The caller-owned pin directory is assumed trusted; `std.sys.Fs` has no
+/// descriptor-relative `*at` ops, matching `blood.store_v2`'s path-based pin pattern.
+priv fn std_require_dir(path: str) needs { std.sys.Fs } fails { CacheFault } {
+    let trimmed = std.path.trim_dir_in(std.path.host_flavor(), path)
+    let st = std.sys.Fs.lstat(trimmed) ?? fail CacheFault.Storage
+    if !(st.kind is .Dir) { fail CacheFault.Damaged }
+}
+
+priv fn map_store_pack_fault(fault: blood.store_v2.DiskFault) -> CacheFault {
+    match fault {
+        .Superseded => .Stale
+        .Corrupt | .Interrupted | .Limit | .Unavailable => .Storage
+    }
+}
+
+/// Flush an already-verified regular file at `path` with `SyncMode.Stable` without
+/// following symlinks, creating, or truncating it.
+priv fn std_sync_regular_stable(path: str, expected: std.sys.Stat) needs { std.sys.Fs } fails { CacheFault } {
+    try {
+        blood.store_v2.sync_regular_pack(path, expected, .Stable)?
+    } catch {
+        std.sys.IoError { .. } => fail CacheFault.Storage
+        fault => fail map_store_pack_fault(fault)
+    }
+}
+
+fn StdPrefix.check(p: StdPrefix, dir: str) needs { std.sys.Fs } fails { CacheFault } {
+    verify_intern_base("$dir/intern.pack", p.intern_size, p.intern_len, p.intern_digest)?
+    verify_pack_span("$dir/memo.pack", PackExpect { min_len: p.memo_size, exact: true }, 0, p.memo_root)?
+}
+
+priv fn StdSource.read_proof(s: StdSource) -> StdProof needs { std.sys.Fs } fails { CacheFault } {
+    let (_, raw) = blood.store_v2.read_bounded("${s.dir}/std.proof", 4 * 1024 * 1024) ?? fail CacheFault.Missing
+    let proof = blood.store_v2.open_envelope<StdProof>(STD_PROOF_DOMAIN, raw) ?? fail CacheFault.Damaged
+    let p = proof.prefix
+    if s.key != proof.key || !p.valid() || proof.library.to_u64() != 2 * p.members.to_u64() + 1 || proof.library > p.intern_len { fail CacheFault.Stale }
+    if proof.root != p.memo_root { fail CacheFault.Damaged }
+    proof
+}
+
+priv fn StdSource.stat_extras(s: StdSource, programs: [StdProgram], members: u32, summary_size: u64) needs { std.sys.Fs } fails { CacheFault } {
+    for d in programs {
+        if d.lo == 0 || d.lo > members.to_u64() { fail CacheFault.Damaged }
+        let _ = std_stat("${s.dir}/behavior-${d.lo}", d.size)?
+    }
+    let _ = std_stat("${s.dir}/std.front", summary_size)?
+}
+
+fn StdSource.open(s: StdSource) -> StdProof needs { std.sys.Fs } fails { CacheFault } {
+    let proof = s.read_proof()?
+    proof.prefix.check(s.dir)?
+    s.stat_extras(proof.programs.view_of(), proof.prefix.members, proof.summary_size)?
+    proof
+}
+
+pub fn StdSource.ready(s: StdSource) -> bool needs { std.sys.Fs } { (try s.open()).ok() is .Some(_) }
+
+/// Guard all dependencies, not just those lifted by compact_memo. A
+/// negative name lookup is every bit as significant as a positive one.
+priv fn certifiable(mut cache: Cache, wave: Wave) -> bool needs { std.sys.Fs } {
+    for key in cache.inputs.items() {
+        match key.kind {
+            .Form | .Binding => {
+                let .Member(id) = key.subject else { return false }
+                if !(is_library(mut cache, id) ?? false) { return false }
+            }
+            .Candidates => if (cache.ordinals.intern(.Guard(key)) ?? 0) == 0 { return false }
+            .Environment => if !wave.parameters.contains(key) { return false }
+            .Parameter => {
+                let .Some(raw) = wave.parameters.get_view(key) else { return false }
+                if key.argument != .Some(blood_core.digest(INSTANCE_DOMAIN, raw.view_of())) { return false }
+            }
+            _ => return false
+        }
+    }
+    for i in 0..cache.rows.len() {
+        for j in 0..cache.rows[i].memos.len() {
+            let product = cache.rows[i].memos[j].probe.product
+            let .Member(id) = product.subject else { return false }
+            if !(is_library(mut cache, id) ?? false) { return false }
+            // Ranks are local to the solving wave, never comparable between
+            // the isolated library and the project that consumes its proofs.
+            cache.rows[i].memos[j].rank = 0
+            cache.rows[i].memos[j].ceiling = 0
+        }
+    }
+    true
+}
+
+/// Compares two directory paths after stripping clean Windows verbatim prefixes
+/// and normalizing under `.Windows` whenever either path selects `.Windows` via
+/// [[std_source_root_flavor_for]]. This keeps Windows `//server/share` UNC
+/// paths and drive-anchored `Fs.resolve` outputs case-insensitive while keeping
+/// single-`/` virtual-FS paths `.Posix`.
+priv fn std_alias_paths_equal_for(target_os: u8, a: str, b: str) -> bool {
+    let flavor: std.path.PathFlavor =
+        if std_source_root_flavor_for(target_os, a) is .Windows ||
+            std_source_root_flavor_for(target_os, b) is .Windows {
+            .Windows
+        } else {
+            .Posix
+        }
+    let (raw_a, raw_b) = if flavor is .Windows {
+        (
+            blood.drive_core.strip_win_verbatim(a) ?? a.clone(),
+            blood.drive_core.strip_win_verbatim(b) ?? b.clone(),
+        )
+    } else {
+        (a.clone(), b.clone())
+    }
+    let norm_a = std.path.normalize_in(flavor, raw_a)
+    let norm_b = std.path.normalize_in(flavor, raw_b)
+    borrow_same_path(flavor, norm_a, norm_b)
+}
+
+priv fn std_dirs_alias_with(
+    a: str,
+    b: str,
+    target_os: u8,
+) -> bool needs { std.sys.Fs } {
+    if a == b || a.len() == 0 || b.len() == 0 { return true }
+    if std_alias_paths_equal_for(target_os, a, b) { return true }
+    let st_a = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a))
+    let st_b = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b))
+    match (st_a, st_b) {
+        (.Ok(sa), .Ok(sb)) => {
+            if !(sa.kind is .Dir) || !(sb.kind is .Dir) { return true }
+            match (sa.file_id(), sb.file_id()) {
+                (.Some(fa), .Some(fb)) => fa == fb
+                _ => true
+            }
+        }
+        (.Err(e), _) if !(e.kind is .NotFound) => true
+        (_, .Err(e)) if !(e.kind is .NotFound) => true
+        _ => false
+    }
+}
+
+/// Returns true if `work` and `dir` may refer to the same directory (or cannot be
+/// verified distinct), failing strictly closed when either directory lacks a
+/// `FileId` so `StdSource.certify` staging and `errdefer` cleanup can never
+/// overwrite or remove published files in `dir`.
+priv fn std_work_aliases_dir(work: str, dir: str) -> bool needs { std.sys.Fs } {
+    std_dirs_alias_with(work, dir, std.os.target_os())
+}
+
+/// Whether every requested runtime root names the same `LIBRARY_WRITER` member
+/// in `rows` at `id.lo - 1`. Rejects stale runtime IDs from another store
+/// before allocating a certifier cache or decoding library forms.
+priv fn std_runtime_matches_rows(
+    runtime: [RuntimeRoot],
+    rows: [blood_core.DefEntry],
+) -> bool {
+    let members = rows.len()
+    for rt in runtime {
+        if rt.id.hi != LIBRARY_WRITER || rt.id.lo == 0 || rt.id.lo > members {
+            return false
+        }
+        let row = rows[rt.id.lo - 1]
+        if row.id != rt.id || blood.declared_join(row.name.ns, row.name.label) != rt.name {
+            return false
+        }
+    }
+    true
+}
+
+/// Certify against exactly the same genesis tree, but with no project
+/// bindings or parameters. Only a clean, completely published wave can
+/// supply pages. Its HEAD stays in the disposable working directory.
+pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, request: QueryRequest, work: str, workers: u64) needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+    if std_key(request) != .Some(s.key) || std_work_aliases_dir(work, s.dir) { fail QueryFault.Invalid }
+    let q = std_question(request) ?? fail QueryFault.Invalid
+    let (base, delta) = owner.genesis_delta(q.upstream ?? fail QueryFault.Invalid) ?? fail QueryFault.Invalid
+    if base != owner.current() || delta.touched.len() != 0 { fail QueryFault.Invalid }
+    let target_raw = q.parameters.get_view(close_target_key()) ?? fail QueryFault.Invalid
+    let target = blood_core.unpacked<CloseTarget>(target_raw.view_of()) ?? fail QueryFault.Invalid
+    let rows = owner.admit_catalog() ?? fail QueryFault.Unavailable
+    let members = rows.len()
+    if !std_runtime_matches_rows(target.runtime.view_of(), rows.view_of()) {
+        fail QueryFault.Invalid
+    }
+    let pin = CacheStamp.of(owner)
+    q.workers = workers
+    q.cache_dir = work.clone()
+    let cache = engine_fresh(pin, q)
+    defer cache.close()
+    cache.certifying = true
+    let roots: Vec<blood_core.Product> = []
+    let extra: Vec<blood_core.Product> = []
+    let traits: Vec<blood_core.DefId> = []
+    for i in 0..members {
+        let id = rows[i].id
+        if id.hi != LIBRARY_WRITER || id.lo != i + 1 || !q.durable.contains(rows[i].name.pkg) { fail QueryFault.Invalid }
+        if (cache.ordinals.intern(.Member(id)) ?? 0).to_u64() != id.lo { fail QueryFault.Invalid }
+        roots.push(member_product(id, .Check))
+        roots.push(member_product(id, .Access))
+        // Trait derivers and constant initializers run programs. Ordinary
+        // check roots alone need not demand every executable in the library.
+        let value = fetch_input(mut owner, pin.fence, blood.store_v2.member(id, .Form))?
+        let form = decode_answer<blood_core.DefContent>(value.bytes ?? fail QueryFault.Invalid) ?? fail QueryFault.Invalid
+        let member = decode_form(rows[i].name.clone(), form) ?? fail QueryFault.Invalid
+        let def = expand_hydrate(member) ?? fail QueryFault.Invalid
+        match def.kind {
+            .Trait { deriver_fn: .Some(_), .. } => {
+                extra.push(member_product(id, .Behavior))
+                traits.push(id)
+            }
+            .Const { .. } => extra.push(member_product(id, .Bake))
+            _ => ()
+        }
+        if def.kind is .Trait | .Impl | .Struct | .Enum | .Fn | .Service | .Layer | .Refined | .Const {
+            extra.push(member_product(id, .Emit))
+        }
+    }
+    roots.append_move(move extra)
+    q.scope = .Roots(move roots)
+    let view = pin_delta(mut owner, .None)?
+    let wave = run_wave(mut cache, mut owner, QueryStage<WaveRecorder> {}, q, .WhenClean, move view)?
+    if wave.issues.len() != 0 || wave.pending.len() != 0 || wave.gap is .Some(_) || cache.stats.completed != members || cache.stats.failed_roots != 0 {
+        if cache.stats.prof.on {
+            let sample = ""
+            let shown: u64 = 0
+            for iss in wave.issues {
+                if iss.blocked && shown != 0 { continue }
+                let who = if iss.member.lo >= 1 && iss.member.lo <= members { display_name(rows[iss.member.lo - 1].name) } else { "${iss.member.hi}:${iss.member.lo}" }
+                let detail = match (try decode_answer<blood.drive_core.Fault>(iss.fault)).ok() {
+                    .Some(f) => {
+                        let st = blood.drive_core.stage_name(f.stage)
+                        let why = match f.why {
+                            .Rejected { diags } => if diags.len() != 0 {
+                                let code = blood.code_name(diags[0].code)
+                                let a0 = if diags[0].args.len() != 0 {
+                                    match diags[0].args[0] { .Word { text } => ": $text", _ => "" }
+                                } else { "" }
+                                "rejected[$code]$a0"
+                            } else { "rejected(0)" },
+                            .Unsupported { gap } => "unsupported[${blood.feature_name(gap.feature)}]",
+                            .UnknownIntrinsic { op } => "intrinsic[$op]",
+                            .MissingDef { .. } => "missing_def",
+                            .NeedsCallee { .. } => "needs_callee",
+                            .Malformed { at } => "malformed@$at",
+                            .Cycle => "cycle",
+                        }
+                        " $st/$why"
+                    },
+                    .None => "",
+                }
+                if shown != 0 { sample.push(" | ") }
+                sample.push("$who(blk=${iss.blocked})$detail")
+                shown = shown + 1
+                if shown >= 3 { break }
+            }
+            provide { std.sys.SystemStdio } {
+                std.sys.Stdio.eprintln("certify std unsettled: issues=${wave.issues.len()} pending=${wave.pending.len()} gap=${wave.gap is .Some(_)} completed=${cache.stats.completed}/$members failed_roots=${cache.stats.failed_roots} sample=[$sample]")
+            }
+        }
+        fail QueryFault.Unsettled
+    }
+    if cache.library.to_u64() != 2 * members + 1 || !certifiable(mut cache, wave) { fail QueryFault.Cache(.Invariant) }
+    let hints = std_hints(cache.ordinals)
+    let summaries = summary_table(wave, members)
+    // Stage `behavior-*` and `std.front` inside `$work` until commit, fence,
+    // install, and seal checks succeed so failures never clobber a prior proof.
+    if std_work_aliases_dir(work, s.dir) { fail QueryFault.Invalid }
+    let staged: Vec<str> = []
+    errdefer {
+        let i = 0u64
+        while i < staged.len() {
+            let _ = try std.sys.Fs.remove("$work/${staged[i]}")
+            i += 1
+        }
+    }
+    let programs: Vec<StdProgram> = []
+    for id in traits {
+        let product = member_product(id, .Behavior)
+        let rows = wave.computed.get_view(product) ?? fail QueryFault.MissingMemo
+        for out in rows.view_of() {
+            if out.facet != .Behavior { continue }
+            let .Ready(raw) = out.answer else { fail QueryFault.MissingFacet }
+            let name = "behavior-${id.lo}"
+            let path = "$work/$name"
+            if !staged.contains(name) { staged.push(move name) }
+            std.sys.Fs.write_durable(path, raw, std.os.SyncMode.Stable) ?? fail QueryFault.Cache(.Storage)
+            let st = std.sys.Fs.lstat(path) ?? fail QueryFault.Cache(.Storage)
+            programs.push(StdProgram { lo: id.lo, digest: blood_core.projection(out).digest, size: st.len })
+        }
+    }
+    let front = "$work/std.front"
+    staged.push("std.front")
+    std.sys.Fs.write_durable(front, summaries, std.os.SyncMode.Stable) ?? fail QueryFault.Cache(.Storage)
+    let stat = std.sys.Fs.lstat(front) ?? fail QueryFault.Cache(.Storage)
+    engine_commit(mut owner, q)?
+    if owner.owner() != pin.fence { fail QueryFault.Source(.Superseded) }
+    let moved: Vec<Relocation> = []
+    try { install_log(mut cache, q, owner.owner(), mut wave, mut moved)? } catch { fault => { cache.close(); fail QueryFault.Cache(fault) } }
+    // Release active pack mappings before renaming `$work/*.pack` (required on Windows).
+    cache.close()
+    let seal = cache.parent ?? fail QueryFault.MissingSeal
+    if seal.pin != CacheStamp.of(owner) || !seal_shape_ok(seal) || seal.image.length != seal.image.base { fail QueryFault.Invalid }
+    let st = std.sys.Fs.lstat("$work/intern.pack") ?? fail QueryFault.Cache(.Storage)
+    if !(st.kind is .File) { fail QueryFault.Cache(.Damaged) }
+    let memo_st = std.sys.Fs.lstat("$work/memo.pack") ?? fail QueryFault.Cache(.Storage)
+    if !(memo_st.kind is .File) || memo_st.len != seal.image.length { fail QueryFault.Cache(.Damaged) }
+    try { std_sync_regular_stable("$work/intern.pack", st)? } catch { fault => fail QueryFault.Cache(fault) }
+    try { std_sync_regular_stable("$work/memo.pack", memo_st)? } catch { fault => fail QueryFault.Cache(fault) }
+    let prefix = StdPrefix {
+        members: members.to_u32(), intern_len: seal.intern_len, intern_digest: seal.intern_digest,
+        intern_size: st.len, memo_size: seal.image.length, memo_root: seal.image.root
+    }
+    let proof = StdProof {
+        key: s.key, tree: base.id(), prefix, library: seal.library, root: seal.image.root, hints, programs,
+        summaries: blood_core.digest(SUMMARY_DOMAIN, summaries), summary_size: stat.len
+    }
+    let body = blood.store_v2.envelope(STD_PROOF_DOMAIN, blood_core.packed(proof))
+    try { std_require_dir(s.dir)? } catch { fault => fail QueryFault.Cache(fault) }
+    // Rename atomically so concurrent readers of prior packs are never mutated in place.
+    for name in staged.view_of() {
+        std.sys.Fs.rename("$work/$name", "${s.dir}/$name") ?? fail QueryFault.Cache(.Storage)
+    }
+    std.sys.Fs.rename("$work/intern.pack", "${s.dir}/intern.pack") ?? fail QueryFault.Cache(.Storage)
+    std.sys.Fs.rename("$work/memo.pack", "${s.dir}/memo.pack") ?? fail QueryFault.Cache(.Storage)
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(s.dir)) ?? fail QueryFault.Cache(.Storage)
+    std.sys.Fs.write_durable("${s.dir}/std.proof", body, std.os.SyncMode.Stable) ?? fail QueryFault.Cache(.Storage)
+}
+
+priv fn seed_std_prepare(
+    mut ordinals: OrdinalInterner, mut owner: blood.store_v2.Session, fence: blood_core.PublishFence,
+    request: QueryRequest, source: StdSource, summary_digest: blood_core.ContentDigest,
+    programs: Vec<StdProgram>, delta: blood.store_v2.Changes
+) -> Option<Vec<blood_core.Product>> needs { std.sys.Fs } {
+    let roots: Vec<blood_core.Product> = []
+    let seen = Set.new<blood_core.Product>()
+    for key in delta.touched {
+        if key.subject is .Member(id) {
+            if id.hi == LIBRARY_WRITER { return .None }
+            if key.kind is .Binding {
+                let value = fetch_input(mut owner, fence, key) ?? return .None
+                let name = decode_answer<blood_core.DefName>(value.bytes ?? return .None) ?? return .None
+                if request.durable.contains(name.pkg) { return .None }
+            }
+            if request.scope is .Default(_) { seed_key(mut roots, mut seen, key) }
+        }
+        if key.kind is .Candidates && (ordinals.find(.Guard(key)) ?? 1) != 0 { return .None }
+    }
+    if request.scope is .Roots(wanted) { roots = wanted.clone() }
+    for root in roots { let _ = ordinals.task(root) ?? return .None }
+    if roots.len() != 0 {
+        let (_, summaries) = blood.store_v2.read_bounded("${source.dir}/std.front", blood.codec.DERIVED_FRAME_MAX) ?? return .None
+        if blood_core.digest(SUMMARY_DOMAIN, summaries) != summary_digest { return .None }
+        for d in programs {
+            if !source.used.contains(d.lo) { continue }
+            let (_, raw) = blood.store_v2.read_bounded("${source.dir}/behavior-${d.lo}", blood.codec.DERIVED_FRAME_MAX) ?? return .None
+            let out = blood_core.Output { facet: .Behavior, answer: .Ready(move raw) }
+            if blood_core.projection(out).digest != d.digest { return .None }
+            let .Ready(bytes) = out.answer else { return .None }
+            let slot = 8 + ((d.lo - 1) * FRONT_COLUMNS + 7) * 8
+            if slot + 8 > summaries.len() { return .None }
+            let at = summaries.len()
+            summaries.push_bytes(bytes.view_of())
+            std.bytes.store_u32_le(mut summaries.items, slot, at.to_u32())
+            std.bytes.store_u32_le(mut summaries.items, slot + 4, bytes.len().to_u32())
+        }
+        let _ = owner.swap_table(move summaries)
+    }
+    .Some(move roots)
+}
+
+priv fn std_genesis_fallback(source: StdSource, primary: Option<str>) -> Option<str> {
+    if source.genesis_dir == "" { return .None }
+    if primary is .Some(sr) && sr == source.genesis_dir { return .None }
+    .Some(source.genesis_dir.clone())
+}
+
+/// Look up the verified backing-genesis delta for `upstream` and `want_tree`, checking `primary`
+/// before `fallback`.
+priv fn std_backing_genesis_delta(
+    mut owner: blood.store_v2.Session,
+    upstream: blood_core.ContentDigest,
+    primary: Option<str>,
+    fallback: Option<str>,
+    want_tree: blood_core.SnapshotId,
+) -> Option<(blood_core.Snapshot, blood.store_v2.Changes)> needs { std.sys.Fs } {
+    if primary is .Some(sr) {
+        if owner.backing_genesis_delta(upstream, LIBRARY_WRITER, sr, want_tree) is .Some(gd) {
+            return .Some(gd)
+        }
+    }
+    if fallback is .Some(fb) {
+        return owner.backing_genesis_delta(upstream, LIBRARY_WRITER, fb, want_tree)
+    }
+    .None
+}
+
+/// Whether `owner` is backed by the exact `want_tree` genesis snapshot for `upstream` with every
+/// `LIBRARY_WRITER` definition and binding untouched. Revokes `swap_table` authorization on exit.
+pub fn std_backing_intact(
+    mut owner: blood.store_v2.Session,
+    upstream: blood_core.ContentDigest,
+    primary: Option<str>,
+    fallback: Option<str>,
+    want_tree: blood_core.SnapshotId,
+) -> bool needs { std.sys.Fs } {
+    let got = std_backing_genesis_delta(mut owner, upstream, primary, fallback, want_tree)
+    owner.clear_backing_genesis_table()
+    let .Some((_, delta)) = got else { return false }
+    for key in delta.touched {
+        if key.subject is .Member(id) && id.hi == LIBRARY_WRITER { return false }
+    }
+    true
+}
+
+priv fn std_try_backing_genesis(
+    mut owner: blood.store_v2.Session, upstream: blood_core.ContentDigest,
+    source: StdSource, want_tree: blood_core.SnapshotId,
+) -> Option<(blood_core.Snapshot, blood.store_v2.Changes)> needs { std.sys.Fs } {
+    let primary = std_source_root(source.dir)
+    let fallback = std_genesis_fallback(source, primary)
+    std_backing_genesis_delta(mut owner, upstream, primary, fallback, want_tree)
+}
+
+priv fn std_verify_backing_table(
+    mut owner: blood.store_v2.Session, upstream: blood_core.ContentDigest,
+    source: StdSource, want_tree: blood_core.SnapshotId,
+) needs { std.sys.Fs } {
+    let primary = std_source_root(source.dir)
+    if primary is .Some(sr) && owner.verify_backing_genesis_table(upstream, LIBRARY_WRITER, sr, want_tree) {
+        return
+    }
+    if std_genesis_fallback(source, primary) is .Some(fb) {
+        let _ = owner.verify_backing_genesis_table(upstream, LIBRARY_WRITER, fb, want_tree)
+    } else {
+        owner.clear_backing_genesis_table()
+    }
+}
+
+/// Sentinel stored in `Cache.std_proof_lease` when no shared `proof.lock` fd is held.
+priv const STD_PROOF_LEASE_NONE: i32 = -1i32
+
+/// Releases a shared `proof.lock` descriptor returned by [[std_proof_lease_acquire]]
+/// (always a real host descriptor verified via `Fs.native_fd`). Safe to call repeatedly.
+priv fn std_proof_lease_release(mut raw: i32) {
+    if raw < 0i32 { return }
+    let fd = std.os.from_raw(raw)
+    raw = STD_PROOF_LEASE_NONE
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.lock(fd, .Unlock) ?? ()
+        std.sys.close_quiet(move fd)
+    }
+}
+
+/// Acquires a non-blocking shared read-only lock on an existing `$dir/proof.lock`
+/// without creating it (safe on read-only packaged sysroots). Returns
+/// [[STD_PROOF_LEASE_NONE]] when `dir` is `.None` or empty, on Wasm, when
+/// `proof.lock` is absent, or when `Fs.native_fd` reports a virtual filesystem
+/// layer. Re-checks `lstat` after locking so a concurrent pruner rename or unlink
+/// fails closed with `CacheFault.Stale`.
+priv fn std_proof_lease_acquire(
+    dir: Option<str>,
+) -> i32 needs { std.sys.Fs } fails { CacheFault } {
+    if std.os.target() is .Wasm { return STD_PROOF_LEASE_NONE }
+    let .Some(root) = dir else { return STD_PROOF_LEASE_NONE }
+    if root.len() == 0 { return STD_PROOF_LEASE_NONE }
+    let path = "$root/proof.lock"
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return STD_PROOF_LEASE_NONE }
+            fail CacheFault.Stale
+        }
+    }
+    let fd_st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(st) if st.kind is .File => st
+        _ => {
+            std.sys.close_quiet(move fd)
+            fail CacheFault.Stale
+        }
+    }
+    if std.sys.Fs.native_fd(fd) is .None {
+        std.sys.close_quiet(move fd)
+        return STD_PROOF_LEASE_NONE
+    }
+    if (try std.sys.Fs.lock(fd, .SharedNonBlocking)) is .Err(_) {
+        std.sys.close_quiet(move fd)
+        fail CacheFault.Stale
+    }
+    let still_same = match (try std.sys.Fs.lstat(path)) {
+        .Ok(path_st) => path_st.kind is .File && borrow_file_ids_equal(path_st, fd_st)
+        .Err(_) => false
+    }
+    if !still_same {
+        std.sys.Fs.lock(fd, .Unlock) ?? ()
+        std.sys.close_quiet(move fd)
+        fail CacheFault.Stale
+    }
+    std.os.into_raw(move fd)
+}
+
+/// K2 derives the difference from the mounted roots. It is not a history
+/// edge, and the conductor still runs a Reconcile at the project's own pin.
+fn seed_std(mut cache: Cache, mut owner: blood.store_v2.Session, request: QueryRequest) -> Option<QueryRequest> needs { std.sys.Fs } {
+    if cache.parent is .Some(_) { return .None }
+    owner.clear_backing_genesis_table()
+    if request.staged_from is .Some(from) && cache.opened is .Some(seal) &&
+        seal.image.prefix is .None && seal.pin.fence.scope == from.fence.scope
+    {
+        return .None
+    }
+    let .Some(source) = request.proofs else { return .None }
+    if cache.mode is .Cold || std_key(request) != .Some(source.key) { return .None }
+    let target_raw = request.parameters.get_view(close_target_key()) ?? return .None
+    let target = blood_core.unpacked<CloseTarget>(target_raw.view_of()) ?? return .None
+    let options_changed = std_target_differs(target, request.parameters)
+    let instance_changed = target.dev_image
+    let start = std.rt.monotonic_ns()
+    let lease_guard = (try std_proof_lease_acquire(.Some(source.dir.clone()))).ok() ?? return .None
+    defer std_proof_lease_release(mut lease_guard)
+    let proof = source.read_proof() ?? return .None
+    let p = proof.prefix
+    if proof.hints.len() != (p.intern_len.to_u64() * 2 + 1) * 8 { return .None }
+    let upstream = request.upstream ?? return .None
+    let (base, delta) = if request.staged_genesis is .Some(sg) {
+        if !(owner.owner().generation.value <= 1 && sg.upstream == upstream && sg.target == owner.current().id()) {
+            return .None
+        }
+        (sg.base, sg.delta.clone())
+    } else {
+        match owner.genesis_delta(upstream) {
+            .Some(gd) => gd,
+            .None => std_try_backing_genesis(mut owner, upstream, source, proof.tree) ?? return .None,
+        }
+    }
+    if base.id() != proof.tree {
+        owner.clear_backing_genesis_table()
+        return .None
+    }
+    if request.staged_genesis is .Some(_) && owner.owner().generation.value == 1 {
+        std_verify_backing_table(mut owner, upstream, source, proof.tree)
+    }
+    if (try source.stat_extras(proof.programs.view_of(), p.members, proof.summary_size)).ok() is .None {
+        owner.clear_backing_genesis_table()
+        return .None
+    }
+    if (try verify_pack_span("${source.dir}/memo.pack", PackExpect { min_len: p.memo_size, exact: true }, 0, p.memo_root)).ok() is .None {
+        owner.clear_backing_genesis_table()
+        return .None
+    }
+    // Verify and open the immutable base `intern.pack` once instead of verifying in `open`
+    // and immediately reopening with `OrdinalInterner.open`.
+    let ordinals = open_intern_base("${source.dir}/intern.pack", p.intern_size, p.intern_len, p.intern_digest) ?? {
+        owner.clear_backing_genesis_table()
+        return .None
+    }
+    ordinals.lookup = move proof.hints
+    ordinals.members = p.members
+    let .Some(roots) = seed_std_prepare(mut ordinals, mut owner, cache.pin.fence, request, source, proof.summaries, proof.programs, delta) else {
+        owner.clear_backing_genesis_table()
+        ordinals.close()
+        return .None
+    }
+    if request.staged_genesis is .Some(_) && std_source_root(source.dir) is .None && source.genesis_dir == "" {
+        owner.clear_backing_genesis_table()
+    }
+    let image = Image {
+        slot: .Main, tail: .None, base: p.memo_size, base_stamp: 0,
+        length: p.memo_size, stamp: 0, root: proof.root, base_root: proof.root
+    }
+    cache.close()
+    cache.std_proof_lease = lease_guard
+    lease_guard = STD_PROOF_LEASE_NONE
+    cache.seed = .Some(p)
+    // Match `borrow_workspace_seal_at`: the caller's live wave keeps its own
+    // `CloseTarget`, while `std.proof` was certified at `dev_image: false, exports: [], ffi_packages: [], native_callbacks: [], state: .None`.
+    cache.options_changed = options_changed
+    cache.instance_changed = instance_changed
+    cache.pack_dir = source.dir.clone()
+    cache.borrow_base_dir = ""
+    cache.std_proof_dir = .Some(source.dir.clone())
+    cache.image = .Some(image)
+    cache.library = proof.library
+    cache.ordinals = move ordinals
+    cache.stats.std_prefix = p.intern_len.to_u64()
+    cache.stats.std_ns = std.rt.monotonic_ns() - start
+    // Only the root scheduler sees this reduced request. Seal the original
+    // question, including its package tier, parameters and workspace scope.
+    .Some(QueryRequest {
+        scope: .Roots(move roots), cache_dir: request.cache_dir.clone(), parameters: request.parameters.clone(),
+        domains: request.domains, ban: request.ban, mode: request.mode, sync: request.sync,
+        index: request.index, profile: request.profile, copy_answers: false, workers: request.workers,
+        std_proof_dir: .Some(source.dir.clone()),
+    })
+}
+
+priv fn memo_reads_input(mut cache: Cache, reads: [u32], key: blood_core.InputKey) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    let foreign = cache.ordinals.find(.Observation { node: .Input(key), foreign: true })?
+    let local = cache.ordinals.find(.Observation { node: .Input(key), foreign: false })?
+    if foreign == 0 && local == 0 { return false }
+    for r in reads {
+        if (foreign != 0 && r == foreign) || (local != 0 && r == local) { return true }
+    }
+    false
+}
+
+priv fn memo_reads_changed_target(mut cache: Cache, memo: Memo) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    if !cache.options_changed && !cache.instance_changed { return false }
+    if memo.reads.len() == 1 && memo.reads[0] == cache.library { return false }
+    if cache.options_changed && (
+        memo_reads_input(mut cache, memo.reads.view_of(), close_target_key())? ||
+        memo_reads_input(mut cache, memo.reads.view_of(), close_root_mode_key())?
+    ) { return true }
+    if cache.instance_changed && memo_reads_input(mut cache, memo.reads.view_of(), instance_target_key())? { return true }
+    false
+}
+
+priv fn seed_phase_stale(cache: Cache, phase: blood_core.Phase) -> bool {
+    (cache.instance_changed && phase is .Instance) ||
+        (cache.options_changed && phase is .Unit | .CountedUnit | .Link | .Test)
+}
+
+priv fn replay_std(mut cache: Cache, mut wave: Wave, product: blood_core.Product) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    let .Some(p) = cache.seed else { return false }
+    if cache.parent is .Some(_) || wave.computed.contains(product) { return false }
+    // `std.proof` is certified at `dev_image: false, exports: [], ffi_packages: [], native_callbacks: [], state: .None`.
+    // Never replay phases or memos sensitive to those normalized `CloseTarget` fields.
+    if seed_phase_stale(cache, product.phase) || wave.target_affected.contains(product) { return false }
+    let .Member(id) = product.subject else { return false }
+    if id.hi != LIBRARY_WRITER || id.lo == 0 || id.lo > p.members.to_u64() { return false }
+    if product.specialization is .Some(spec) {
+        let .Some(raw) = wave.parameters.get_view(inst_key(product.subject, spec)) else { return false }
+        if blood_core.digest(INSTANCE_DOMAIN, raw.view_of()) != spec { return false }
+    }
+    let probe = blood_core.Probe { product, domain: wave.domains.at(product.phase) }
+    try {
+        let .Some(memo) = read_memo(mut cache, probe)? else { return false }
+        if memo.outputs.len() == 0 || memo_reads_changed_target(mut cache, memo)? { return false }
+        replay_outputs(mut cache, mut wave, memo)?
+    } catch { fault => fail QueryFault.Cache(fault) }
+    cache.stats.std_replayed += 1
+    true
+}
+
+/// Returns true only when `dir` exists as a real directory (never following a
+/// symlink); absent entries return `false`, and symlinks/non-directories are
+/// skipped so single-link enforcement never traverses outside the workspace cache.
+priv fn is_real_dir_if_present(dir: str) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    let trimmed = std.path.trim_dir_in(std.path.host_flavor(), dir)
+    match (try std.sys.Fs.lstat(trimmed)) {
+        .Ok(st) => st.kind is .Dir
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+        .Err(_) => fail CacheFault.Storage
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SpareDirPolicy {
+    CreateIfMissing,
+    RequireExisting,
+}
+
+/// Ensures `dir` is a real, non-symlink directory for a `Spare` slot before any
+/// mutation (opening memo/intern files). Rejects a planted
+/// symlink or non-directory at `dir` with `CacheFault.Storage`; creates `dir`
+/// under `CreateIfMissing` and re-verifies `lstat` is a real directory.
+priv fn ensure_real_spare_dir(dir: str, policy: SpareDirPolicy) needs { std.sys.Fs } fails { CacheFault } {
+    let trimmed = std.path.trim_dir_in(std.path.host_flavor(), dir)
+    match (try std.sys.Fs.lstat(trimmed)) {
+        .Ok(st) => if !(st.kind is .Dir) { fail CacheFault.Storage }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            if policy is .RequireExisting { fail CacheFault.Storage }
+            std.sys.Fs.make_dir_all(dir) ?? fail CacheFault.Storage
+            if !is_real_dir_if_present(dir)? { fail CacheFault.Storage }
+        }
+        .Err(_) => fail CacheFault.Storage
+    }
+}
+
+/// Detach one multi-linked pack at `path` matching `expected` onto a private
+/// `SyncMode.Stable` inode, mapping concurrent drift to `CacheFault.Stale` and
+/// I/O or corruption failures to `CacheFault.Storage`.
+priv fn detach_shared_pack(path: str, expected: std.sys.Stat)
+needs { std.sys.Fs } fails { CacheFault } {
+    try {
+        blood.store_v2.detach_shared_pack_at(path, expected, .Stable)?
+    } catch {
+        std.sys.IoError { .. } => fail .Storage
+        fault => fail map_store_pack_fault(fault)
+    }
+}
+
+/// Detach `path` onto a private `SyncMode.Stable` inode when `nlink > 1`.
+/// Callers holding active mappings of `path` must close them first.
+priv fn detach_shared_pack_if_linked(path: str) needs { std.sys.Fs } fails { CacheFault } {
+    let shared = blood.store_v2.shared_linked_pack_stat(path) ?? fail .Storage
+    if shared is .Some(expected) {
+        detach_shared_pack(path, expected)?
+    }
+}
+
+/// Verifies an already-open pack descriptor still names a single-link regular
+/// file matching `path` via [[blood.store_v2.verify_single_link_pack]].
+priv fn verify_single_link_pack_fd(fd: std.os.Fd, path: str)
+needs { std.sys.Fs } fails { CacheFault } {
+    let fd_stat = std.sys.Fs.stat_fd(fd) ?? fail .Storage
+    try {
+        blood.store_v2.verify_single_link_pack(path, fd_stat)?
+    } catch {
+        std.sys.IoError { .. } => fail .Storage
+        fault => fail map_store_pack_fault(fault)
+    }
+}
+
+/// One cold lookup per observation must not scan an entire hint bucket
+/// from the library. Pack a direct rehash of the sole immutable frame.
+/// A hint hit is still checked against the authenticated subject page.
+priv fn std_hints(ix: OrdinalInterner) -> Vec<u8> {
+    let size = ix.from_ord.len() * 2 + 1
+    let table = Vec.filled(size * 8, 0u8)
+    for i in 0..ix.from_ord.len() {
+        let h = std.Hash.hash(ix.from_ord[i])
+        let slot = h % size
+        while std.bytes.load_u32_le(table, slot * 8 + 4) != 0 { slot = (slot + 1) % size }
+        std.bytes.store_u32_le(mut table.items, slot * 8, (h >> 32).to_u32())
+        std.bytes.store_u32_le(mut table.items, slot * 8 + 4, (i + 1).to_u32())
+    }
+    table
+}
+
+fn OrdinalInterner.std_find(mut ix: OrdinalInterner, subject: InternSubject) -> u32 needs { std.sys.Fs } fails { CacheFault } {
+    let dense: Option<blood_core.DefId> = match subject { .Member(id) => .Some(id), .Durable(id) => .Some(id), _ => .None }
+    if dense is .Some(id) {
+        if id.hi != LIBRARY_WRITER || id.lo == 0 || id.lo > ix.members.to_u64() { return 0 }
+        if subject is .Member(_) { return id.lo.to_u32() }
+        return ix.members + id.lo.to_u32()
+    }
+    let h = std.Hash.hash(subject)
+    let size = ix.lookup.len() / 8
+    let slot = h % size
+    for _ in 0..size {
+        let id = std.bytes.load_u32_le(ix.lookup, slot * 8 + 4)
+        if id == 0 { return 0 }
+        if id > ix.prefix { fail CacheFault.Damaged }
+        if std.bytes.load_u32_le(ix.lookup, slot * 8) == (h >> 32).to_u32() && ix.resolve(id)? == .Some(subject) {
+            ix.to_ord.insert(subject, id)
+            return id
+        }
+        slot = (slot + 1) % size
+    }
+    fail CacheFault.Damaged
+}
+
+priv const SUMMARY_DOMAIN: str = "b2.query.std-front.v2"
+priv const FRONT_COLUMNS: u64 = 9
+
+priv fn front_column(phase: blood_core.Phase, facet: blood_core.Facet) -> Option<u64> {
+    match (phase, facet) {
+        (.Contract, .Signature) => .Some(0)
+        (.Contract, .Effects) => .Some(1)
+        (.Contract, .Abi) => .Some(2)
+        (.Access, .ControlFlowLoan) => .Some(3)
+        (.Access, .EmbeddedBody) => .Some(4)
+        (.Bake, .BakedValue) => .Some(5)
+        (.Emit, .Behavior) => .Some(6)
+        (.Behavior, .Behavior) => .Some(7)
+        (.Contract, .Fields) => .Some(8)
+        _ => .None
+    }
+}
+
+/// Workers cannot open files or mutate the coordinator's memo graph. An
+/// authenticated dense projection of the common small queries is sufficient
+/// for checking a caller, and needs neither peer traversal nor a pool retry.
+priv fn summary_table(wave: Wave, members: u64) -> Vec<u8> {
+    let table = Vec.filled(8 + members * FRONT_COLUMNS * 8, 0u8)
+    std.bytes.store_u64_le(mut table.items, 0, members)
+    for i in 0..wave.computed.len() {
+        let p = wave.computed.keys.get(i)
+        let .Member(id) = p.subject else { continue }
+        if p.specialization is .Some(_) || id.hi != LIBRARY_WRITER || id.lo == 0 || id.lo > members { continue }
+        if p.phase is .Behavior { continue }
+        if p.phase is .Access {
+            let slot = 8 + ((id.lo - 1) * FRONT_COLUMNS + 4) * 8
+            std.bytes.store_u32_le(mut table.items, slot, 1u32)
+        }
+        for out in wave.computed.values.get(i) {
+            let col = front_column(p.phase, out.facet) ?? continue
+            let .Ready(raw) = out.answer else { continue }
+            let slot = 8 + ((id.lo - 1) * FRONT_COLUMNS + col) * 8
+            let at = table.len()
+            table.push_bytes(raw.view_of())
+            std.bytes.store_u32_le(mut table.items, slot, at.to_u32())
+            std.bytes.store_u32_le(mut table.items, slot + 4, raw.len().to_u32())
+        }
+    }
+    table
+}
+
+priv fn clear_front_slot(mut table: Vec<u8>, base: u64, col: u64) {
+    let slot = base + col * 8
+    std.bytes.store_u32_le(mut table.items, slot, 0u32)
+    std.bytes.store_u32_le(mut table.items, slot + 4, 0u32)
+}
+
+/// Clear every `std.front` slot whose provider is in `affected` (keeping columns in lockstep with
+/// `front_column`). Called after `mark_target_readers` on a seeded wave whose `CloseTarget` differs
+/// from the certified proof, so every `std_summary` caller misses and recomputes instead of serving
+/// a memo whose transitive `.Instance` dependency is stale or about to be retired.
+priv fn mask_std_front(mut table: Vec<u8>, affected: Set<blood_core.Product>) {
+    if table.len() < 8 { return }
+    let count = std.bytes.load_u64_le(table, 0)
+    if count > (table.len() - 8) / (FRONT_COLUMNS * 8) { return }
+    for p in affected.items_view() {
+        let .Member(id) = p.subject else { continue }
+        if p.specialization is .Some(_) || id.hi != LIBRARY_WRITER || id.lo == 0 || id.lo > count { continue }
+        let base = 8 + (id.lo - 1) * FRONT_COLUMNS * 8
+        match p.phase {
+            .Contract => {
+                clear_front_slot(mut table, base, 0)
+                clear_front_slot(mut table, base, 1)
+                clear_front_slot(mut table, base, 2)
+                clear_front_slot(mut table, base, 8)
+            }
+            .Access => {
+                clear_front_slot(mut table, base, 3)
+                clear_front_slot(mut table, base, 4)
+            }
+            .Bake => clear_front_slot(mut table, base, 5)
+            .Emit => clear_front_slot(mut table, base, 6)
+            .Behavior => clear_front_slot(mut table, base, 7)
+            _ => ()
+        }
+    }
+}
+
+priv fn std_summary(table: [u8], key: blood_core.OutputKey) -> Option<SettledRead> {
+    let .Some((pos, end)) = std_summary_span(table, key)? else {
+        return .Some(SettledRead { seen: .Absent, answer: .None })
+    }
+    let out = blood_core.Output { facet: key.facet, answer: .Ready(table[pos..end].to_vec()) }
+    let seen = blood_core.Presence.Present(blood_core.projection(out).digest)
+    .Some(SettledRead { seen, answer: .Some(move out.answer) })
+}
+
+/// A first use of a large library deriver can spend longer unpacking the
+/// linked function frames than running the program. Decode them independently
+/// with the wire reader, then resume (and validate) the original envelope as
+/// for an ordinary in-wave hit. Joining in frame order preserves the first
+/// error and no worker has access to the recorder or any query state.
+priv fn open_program(raw: [u8]) -> compiler.BirWire fails { std.Malformed } {
+    compiler.read_envelope_parallel(raw, compiler.WIRE_VERSION, 256 * 1024)?
+}
